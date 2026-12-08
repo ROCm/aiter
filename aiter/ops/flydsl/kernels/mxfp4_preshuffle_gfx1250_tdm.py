@@ -244,6 +244,7 @@ def build_gemm_a8w4_tdm_task(
     tdm_snop=0,
     k_waves=1,
     explicit_vgpr_partition=None,
+    ep_scatter_panel_elems=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -491,6 +492,12 @@ def build_gemm_a8w4_tdm_task(
     )
     assert static_n >= 0 and (not static_n or fixed_n_ep)
     streaming_ep_rows = fixed_n_ep
+    defer_ep_handoff = bool(
+        fixed_n_ep
+        and (static_n, K, n_experts, ep_slot_stride_bytes,
+             ep_destination_stride, persistent_workers)
+        == (7168, 2048, 65, 14336, 8192 * 9, 4096)
+    )
     ep_publish_one_row = bool(fixed_n_ep and (static_n, K, n_experts, ep_slot_stride_bytes, ep_destination_stride, persistent_workers) == (7168, 2048, 65, 14336, 8192 * 9, 4096))
     if persistent_workers:
         assert cluster_m == 1
@@ -589,7 +596,15 @@ def build_gemm_a8w4_tdm_task(
     # operands without requiring the resident register layout.
     # The peeled first K128 has no predecessor WMMA. Keep its hints
     # clear, and enable reuse only in paths that peel initialization.
-    mma_operand_reuse = row_major_mma_reuse
+    # CDNA5 ISA 7.12: reuse hints retain an operand for the next
+    # same-opcode WMMA. The accepted snake-N order already preserves
+    # A at each M boundary and B within each M row. Leave the peeled
+    # initialization WMMAs and every LDS/Tensor fence unchanged.
+    # The first WMMA of every emitted segment also has clear hints,
+    # including conservative CFG paths into a steady block.
+    # Scope first-hint clearing to G2; retain G1's accepted hints.
+    g2_operand_reuse = defer_ep_handoff
+    mma_operand_reuse = row_major_mma_reuse or g2_operand_reuse
     checked_recip_expert = (
         use_spec_prefill_opt
         and explicit_vgpr_partition
@@ -642,6 +657,11 @@ def build_gemm_a8w4_tdm_task(
         and not ep_quant_bits
         and ep_slot_stride_bytes in (10240, 14336)
     )
+    if ep_scatter_panel_elems:
+        assert enable_ep_scatter and not ep_quant_bits
+        assert ep_scatter_panel_elems in (256, 512)
+        assert ep_slot_stride_bytes % (2 * ep_scatter_panel_elems) == 0
+        assert ep_scatter_panel_elems % tile_n == 0
     partial_m_variants = compact_m_variants and not compact_ep_prefill
     # The short-tile K loop has no separate drain phase. Its S1F hook must
     # issue the claim here before epi_start resolves it, just once per item.
@@ -817,6 +837,7 @@ def build_gemm_a8w4_tdm_task(
         "_epscatter"
         + ("_fixedn_checkedexpert_g2epstream_v2_wm4" if fixed_n_ep else "")
         + ("_g2caploop_pw4096" if fixed_n_ep and persistent_workers == 4096 else "")
+        + ("_epmetabeforewait" if defer_ep_handoff else "")
         if enable_ep_scatter
         else ""
     )
@@ -836,7 +857,7 @@ def build_gemm_a8w4_tdm_task(
     _interleaved_lds_load = "_interleavelds" if interleaved_lds_load_on else ""
     _epq = f"_epq{ep_quant_bits}" if ep_quant_bits else ""
     if dense_ep_stride:
-        _epq += f"_epunit2048_pitch{ep_slot_stride_bytes}"
+        _epq += f"_epunit{2 * ep_scatter_panel_elems if ep_scatter_panel_elems else 2048}_pitch{ep_slot_stride_bytes}"
     _persistent = (
         f"_pw{persistent_workers}" + (f"_n{static_n}" if static_n else "")
         if persistent_workers
@@ -850,6 +871,7 @@ def build_gemm_a8w4_tdm_task(
     _g1opt += "_c27rawsteadyb4" if s1f_pinned_prefill and (K, n_experts, num_buffers) == (7168, 65, 4) else ""
     _g1opt += "_g2Mgroup64" if fixed_n_ep and (static_n, K, n_experts, ep_slot_stride_bytes, ep_destination_stride, persistent_workers) == (7168, 2048, 65, 14336, 8192 * 9, 4096) else ""
     _g1opt += "_g2publishwm1" if ep_publish_one_row else ""
+    _g1opt += f"_g2panel{ep_scatter_panel_elems}" if ep_scatter_panel_elems else ""
     c47_target_g2 = bool(enable_ep_scatter and explicit_vgpr_partition and a_preshuffled and a_is_fp4 and not stage1_act and not ep_quant_bits and (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, static_n, K, n_experts, ep_world_size, ep_slot_stride_bytes, ep_destination_stride, persistent_workers) == (256, 256, 256, 2, 2, 4, 7168, 2048, 65, 4, 14336, 8192 * 9, 4096))
     _g1opt += "_c47g2WindowKernel" if c47_target_g2 else ""
     _early_timeout = "_et0" if not tdm_early_timeout else ""
@@ -867,6 +889,7 @@ def build_gemm_a8w4_tdm_task(
         f"{_explicit_vgpr_partition}{_planar_lds}"
         f"{_interleaved_lds_load}{_persistent}{_drain}{_early_timeout}{_malign}{_kwaves}{_g1opt}"
     )
+
 
     # Compile the static path directly, preserving its launch ABI and the
     # compiler's knowledge of block IDs. Only persistent workers need a helper
@@ -2057,11 +2080,13 @@ def build_gemm_a8w4_tdm_task(
                         reuseA=(
                             mma_operand_reuse
                             and not initialize_acc
+                            and (not g2_operand_reuse or mma_index > start_mma)
                             and wn_raw + 1 == wmma_n_rep
                             and i + 1 < (len(wm_list) if end is None else end)
                         ),
                         reuseB=(
                             not initialize_acc
+                            and (not g2_operand_reuse or mma_index > start_mma)
                             and wn_raw + 1 < wmma_n_rep
                             and (mma_operand_reuse)
                         ),
@@ -2653,6 +2678,15 @@ def build_gemm_a8w4_tdm_task(
                     _rm_weight_rows.append(
                         _weight_valid.select(_weight, fx.Float32(0.0))
                     )
+            if const_expr(defer_ep_handoff):
+                # CDNA5 ISA 10.11.1: TENSORcnt is per wave. Metadata
+                # may overlap the previous scatter, but input TDM
+                # aliases its C LDS. No LDS input issue precedes this
+                # complete-payload wait and all-wave handoff.
+                tdm_ops.tensor_wait(0)
+                rocdl.s_wait_dscnt(0)
+                rocdl.s_barrier_signal(-1)
+                rocdl.s_barrier_wait(-1)
             if const_expr(tdm_as_in_prologue):
                 issue_as_prologue()
                 # The first normal pipeline fence covers this oldest TDM load.
@@ -3096,8 +3130,9 @@ def build_gemm_a8w4_tdm_task(
                 elem_bytes = 1 if ep_quant_bits else 2
                 _row_elems = C_ROW_BYTES if ep_quant_bits else STORE_N
                 _lds_row_elems = _lds_row_bytes if ep_quant_bits else STORE_PITCH
-                _address_unit_bytes = 2048 if dense_ep_stride else ep_slot_stride_bytes
-                _slot_units = ep_slot_stride_bytes // _address_unit_bytes
+                _address_unit_bytes = (2 * ep_scatter_panel_elems if ep_scatter_panel_elems
+                                       else (2048 if dense_ep_stride else ep_slot_stride_bytes))
+                _slot_units = 1 if ep_scatter_panel_elems else ep_slot_stride_bytes // _address_unit_bytes
                 _stride_elems = _address_unit_bytes // elem_bytes
                 _GRP = SCATTER_GROUP_ROWS
                 _ngrp = scatter_groups
@@ -3126,6 +3161,12 @@ def build_gemm_a8w4_tdm_task(
                 if const_expr(ep_quant_bits):
                     # The tile's first chunk in the slot.
                     _gboff = blk_n64 // COMBINE_CHUNK * EP_CHUNK_BYTES
+                elif const_expr(ep_scatter_panel_elems):
+                    _gboff = (
+                        fx.Int64(blk_n // ep_scatter_panel_elems)
+                        * fx.Int64(ep_destination_stride * ep_scatter_panel_elems)
+                        + fx.Int64(blk_n % ep_scatter_panel_elems)
+                    ) * fx.Int64(elem_bytes)
                 else:
                     _gboff = blk_n * elem_bytes
                 _passes = scatter_passes
@@ -3179,7 +3220,11 @@ def build_gemm_a8w4_tdm_task(
                         ),
                         global_byte_offset=_gboff,
                     )
-                    tensor_store_gather(desc)
+                    # Shader Programming Guide 4.2, Table 20:
+                    # NT_WB=7 retains dirty data in the far cache.
+                    # Keep SYS=24 and every Tensor/WG completion guard.
+                    tensor_store_gather(
+                        desc, cache_policy=31 if defer_ep_handoff else 0)
 
             # -- Activate + stage to LDS --
             if const_expr(stage1_quant_out and stage1_act):
@@ -3688,8 +3733,8 @@ def build_gemm_a8w4_tdm_task(
                 workgroup_barrier()
             if const_expr(enable_ep_scatter):
                 if const_expr(streaming_ep_rows):
-                    # Same final payload completion as the original scatter path.
-                    tdm_ops.tensor_wait(0)
+                    if const_expr(not defer_ep_handoff):
+                        tdm_ops.tensor_wait(0)
                 else:
                     # EP gemm2-fused scatter via TDM gather-store. cco's flat symmetric
                     # VA is peer_va = winBase + pe*perRankSize + off, and comb_inp slots
@@ -3703,9 +3748,10 @@ def build_gemm_a8w4_tdm_task(
                     _row_elems = C_ROW_BYTES if ep_quant_bits else STORE_N
                     _lds_row_elems = _lds_row_bytes if ep_quant_bits else STORE_PITCH
                     _address_unit_bytes = (
-                        2048 if dense_ep_stride else ep_slot_stride_bytes
+                        2 * ep_scatter_panel_elems if ep_scatter_panel_elems
+                        else (2048 if dense_ep_stride else ep_slot_stride_bytes)
                     )
-                    _slot_units = ep_slot_stride_bytes // _address_unit_bytes
+                    _slot_units = 1 if ep_scatter_panel_elems else ep_slot_stride_bytes // _address_unit_bytes
                     _stride_elems = _address_unit_bytes // elem_bytes
                     _GRP = SCATTER_GROUP_ROWS
                     _ngrp = scatter_groups
@@ -3734,6 +3780,12 @@ def build_gemm_a8w4_tdm_task(
                     if const_expr(ep_quant_bits):
                         # The tile's first chunk in the slot.
                         _gboff = blk_n64 // COMBINE_CHUNK * EP_CHUNK_BYTES
+                    elif const_expr(ep_scatter_panel_elems):
+                        _gboff = (
+                            fx.Int64(blk_n // ep_scatter_panel_elems)
+                            * fx.Int64(ep_destination_stride * ep_scatter_panel_elems)
+                            + fx.Int64(blk_n % ep_scatter_panel_elems)
+                        ) * fx.Int64(elem_bytes)
                     else:
                         _gboff = blk_n * elem_bytes
                     _passes = scatter_passes
@@ -3867,7 +3919,7 @@ def build_gemm_a8w4_tdm_task(
                 # Same region as drain_start / epi_start (inside has_work).
                 item_hooks[0]["epi_end"]()
 
-        if const_expr(persistent_workers > 0):
+        if const_expr(persistent_workers > 0 and not defer_ep_handoff):
             if const_expr(raw_drain or defer_c_wait):
                 # LDS hand-off only (S1F: the next item's slot). The output
                 # store no longer reads what the next prologue writes: either
@@ -3889,6 +3941,7 @@ def build_gemm_a8w4_tdm_task(
         "prologue_stages": _pro_stages,
         "c_ep_off": C_EP_OFF,
         "c_q_off": C_Q_OFF,
+        "defer_ep_handoff": defer_ep_handoff,
         "cached_ep_bases": c47_target_g2,
     }
     return gemm_task, block, _kname, cluster_m, layout
@@ -3950,6 +4003,7 @@ def launch_gemm_a8w4_tdm(
     quant_payload_preshuffled: Constexpr[int] = -1,
     static_n: Constexpr[int] = 0,
     explicit_vgpr_partition: Constexpr[int] = int(SUPPORT_EXPLICIT_VGPR_PARTITION),
+    ep_scatter_panel_elems: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -4017,6 +4071,7 @@ def launch_gemm_a8w4_tdm(
         k_waves=k_waves,
         static_n=static_n,
         explicit_vgpr_partition=explicit_vgpr_partition,
+        ep_scatter_panel_elems=ep_scatter_panel_elems,
     )
 
     cache_ep_before_loop = layout.get("cached_ep_bases", False)
@@ -4087,6 +4142,13 @@ def launch_gemm_a8w4_tdm(
             tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)
             for task_id in range(fx.block_idx.x, tasks, persistent_workers):
                 run_task(task_id, rows)
+            if const_expr(layout["defer_ep_handoff"]):
+                # There is no following task to retire the last scatter.
+                # Every wave drains its TDM before this WG exits.
+                tdm_ops.tensor_wait(0)
+                rocdl.s_wait_dscnt(0)
+                rocdl.s_barrier_signal(-1)
+                rocdl.s_barrier_wait(-1)
         else:
             run_task(fx.block_idx.x, i32_m)
 

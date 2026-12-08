@@ -118,6 +118,15 @@ class _FusedScatterCombine:
     def __init__(self, config: MegaMoEConfig, caps=None):
         self.config = config
         self.res = None
+        # Producer and both BF16 consumers share this physical arena ABI.
+        # Enable the accepted panel on its validated EP4 T8192 S1F shape.
+        self._bf16_panel_elems = 256 if (
+            config.stage1_fused
+            and (config.hidden_dim, config.geometry.inter_dim,
+                 config.experts_per_rank, config.topk, config.world_size,
+                 config.max_tokens_per_rank) == (7168, 2048, 65, 9, 4, 8192)
+            and config.combine_slot_stride_for(0) == 14336
+        ) else 0
         self._tiles = {
             bits: _combine_tile(
                 topk=config.topk, hidden_dim=config.hidden_dim, quant_bits=bits
@@ -174,6 +183,8 @@ class _FusedScatterCombine:
                         hidden_dim=config.hidden_dim,
                         slot_stride_nbytes=config.combine_slot_stride_for(bits),
                         add_shared=add_shared,
+                        panel_elems=self._bf16_panel_elems,
+                        storage_slots=config.max_tokens_per_rank * config.topk,
                     )
                     continue
                 self._reduces[bits, add_shared] = _make_combine_fused_reduce(
@@ -194,6 +205,8 @@ class _FusedScatterCombine:
                 hidden_dim=config.hidden_dim,
                 slot_stride_nbytes=config.combine_slot_stride_for(0),
                 block_threads=128,
+                panel_elems=self._bf16_panel_elems,
+                storage_slots=config.max_tokens_per_rank * config.topk,
             )
         self._sync = _make_combine_fused_sync(
             rank=config.rank,
@@ -212,6 +225,7 @@ class _FusedScatterCombine:
             world_size=config.world_size,
             source_token_map=batch.routing.source_token_map,
             source_token_count=batch.routing.token_count,
+            combine_panel_elems=(self._bf16_panel_elems if quant_bits == 0 else 0),
             **(batch.grouping.scatter_fields() if grouped else {}),
             combine_quant_bits=quant_bits,
         )

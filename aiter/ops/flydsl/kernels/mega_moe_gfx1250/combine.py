@@ -153,6 +153,8 @@ def _make_combine_direct_reduce(
     slot_stride_nbytes,
     add_shared=False,
     block_threads=0,
+    panel_elems=0,
+    storage_slots=0,
 ):
     """Stage B for the bf16 wire without the LDS round trip.
 
@@ -179,6 +181,11 @@ def _make_combine_direct_reduce(
     if slot_stride_nbytes % 16:
         raise ValueError("the slot stride must keep each lane's b128 aligned")
     stride_e = slot_stride_nbytes // 2
+    if panel_elems:
+        if hidden_dim % panel_elems or storage_slots <= 0:
+            raise ValueError('combine panels require complete columns and storage slots')
+        if stride_e != hidden_dim or storage_slots % topk:
+            raise ValueError('combine panels require a dense BF16 slot arena')
 
     @flyc.kernel(known_block_size=[lanes, 1, 1])
     def ep_combine_fused(
@@ -215,13 +222,21 @@ def _make_combine_direct_reduce(
                 route_tok = fx.Int32(
                     fx.rocdl.readfirstlane(fx.Int32.ir_type, tok.ir_value())
                 )
-            in_off = fx.Int64(tok) * fx.Int64(topk * stride_e) + fx.Int64(e0)
+            if const_expr(panel_elems):
+                # N panels, then logical origin slots, then local columns.
+                in_off = (
+                    fx.Int64(e0 // panel_elems) * fx.Int64(storage_slots * panel_elems)
+                    + fx.Int64(tok) * fx.Int64(topk * panel_elems)
+                    + fx.Int64(e0 % panel_elems)
+                )
+            else:
+                in_off = fx.Int64(tok) * fx.Int64(topk * stride_e) + fx.Int64(e0)
             row_off = fx.Int64(tok) * fx.Int64(hidden_dim) + fx.Int64(e0)
             # All loads first, so a lane has topk (+1) b128 in flight at once.
             raws = [
                 fx.Vector(
                     fx.generic_load(
-                        fx.add_offset(inp_iter, in_off + k * stride_e),
+                        fx.add_offset(inp_iter, in_off + k * (panel_elems or stride_e)),
                         count=8,
                         nontemporal=True,
                     )

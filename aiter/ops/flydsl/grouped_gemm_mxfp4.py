@@ -394,6 +394,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         *layout_spec,
         *launch_spec,
         explicit_vgpr_partition,
+        int(stage2_scatter.combine_panel_elems) if enable_ep_scatter else 0,
         specialization_key=(
             gemm_spec,
             route_spec,
@@ -403,6 +404,7 @@ def flydsl_grouped_gemm_a8w4_masked(
             layout_spec,
             launch_spec,
             explicit_vgpr_partition,
+            int(stage2_scatter.combine_panel_elems) if enable_ep_scatter else 0,
             out.device,
         ),
     )
