@@ -441,6 +441,49 @@ def check_small_m_layout_fallback():
     ), f"strided B on the small-M row of {(m, n, k)}: {err:.2%} outside tolerance"
 
 
+def check_small_m_bias_and_strided_a():
+    """Bias and a column-slice A compile separate kernel variants: run both for each policy on a shipped config."""
+    picked = {}
+    for m, n, k, name in _small_m_rows():
+        params = get_flydsl_hgemm_kernel_params(name)
+        if m > 1 and params["policy"] not in picked:
+            picked[params["policy"]] = (m, n, k, name, params)
+    for policy, (m, n, k, name, params) in sorted(picked.items()):
+        extra = {
+            key: params[key] for key in ("k_stagger", "b_non_temporal") if key in params
+        }
+        extra.update(small_m_hgemm_kwargs(params))
+        kwargs = {
+            key: params[key]
+            for key in ("block_m", "block_n", "block_k", "stages", "split_k")
+            + ("m_waves", "n_waves", "k_waves", "group_m")
+        }
+        torch.manual_seed(SEED)
+        wide = torch.empty((m, k + 128), dtype=dtypes.bf16, device="cuda").uniform_(
+            -1, 1
+        )
+        w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+        # Large next to A @ W.T (about sqrt(K)), so a dropped or misplaced bias falls far outside the tolerance.
+        bias = torch.empty((n,), dtype=dtypes.bf16, device="cuda").uniform_(-1000, 1000)
+        atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+        for what, a, b in (
+            ("bias", wide[:, :k].contiguous(), bias),
+            ("column-slice A", wide[:, 64 : 64 + k], None),
+            ("bias + column-slice A", wide[:, 64 : 64 + k], bias),
+        ):
+            ref = run_torch(a, w, dtypes.bf16).float()
+            if b is not None:
+                ref = (ref + b.float()).to(dtypes.bf16).float()
+            out = torch.randn((m, n), dtype=dtypes.bf16, device="cuda")
+            y = flydsl_hgemm(a, w, out=out, bias=b, policy=policy, **kwargs, **extra)
+            err = checkAllclose(
+                ref, y.float(), rtol=rtol, atol=atol, msg=f"small-M {policy} {what}"
+            )
+            assert (
+                err == 0
+            ), f"{name} with {what}: {err:.2%} of elements outside tolerance"
+
+
 def check_small_m_exact_m():
     """A small-M row is compiled for its M: a smaller M that pads up to it must not get that row."""
     from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
@@ -1696,6 +1739,7 @@ def _run_small_m_checks():
     )
     check_small_m_exact_m()
     check_small_m_layout_fallback()
+    check_small_m_bias_and_strided_a()
 
 
 def main():
