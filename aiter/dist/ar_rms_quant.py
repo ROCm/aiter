@@ -70,6 +70,11 @@ class GroupQuant(NamedTuple):
     group_size: int
     quant_dtype: torch.dtype
     scale_dtype: torch.dtype
+    # the preshuffled GEMM operand layout instead of row-major: values
+    # ``shuffle_weight(layout=(16, 16))`` of the rows padded to 16, scales
+    # ``shuffle_scale_a16w4`` of the rows padded to 32 (``quant_shape`` /
+    # ``scale_shape``; the padding rows are not written)
+    shuffled: bool = False
 
 
 # The group quants, by route: those routed through
@@ -77,7 +82,20 @@ class GroupQuant(NamedTuple):
 GROUP_QUANTS = {
     # OCP MXFP8: E4M3 values, one E8M0 scale per 32 (per_1x32_mx_quant_hip's).
     "mxfp8": GroupQuant(32, fp8, fp8_e8m0),
+    # the same bytes as the preshuffled GEMM operand (``shuffle=True``)
+    "mxfp8_shuffled": GroupQuant(32, fp8, fp8_e8m0, shuffled=True),
 }
+# route -> its preshuffled-operand route (``shuffle=True``)
+SHUFFLED_ROUTES = {"mxfp8": "mxfp8_shuffled"}
+
+
+def shuffled_route(route: str) -> str:
+    """The route of ``route`` with ``shuffle=True`` (MXFP8 only)."""
+    shuffled = SHUFFLED_ROUTES.get(route)
+    if shuffled is None:
+        raise ValueError(f"shuffle=True is MXFP8-only, got {route}")
+    return shuffled
+
 
 # Lookup sets for trace-safe dispatch: `enum == enum` graph-breaks Dynamo, so
 # match on int `.value` / string membership instead.
@@ -159,8 +177,22 @@ def canonical_quant_type(quant_type, quant_dtype=None) -> str:
     return route
 
 
+def _pad(rows: int, to: int) -> int:
+    return -(-rows // to) * to
+
+
+def quant_shape(quant: GroupQuant, shape) -> tuple:
+    """The values of an input of 2-D ``shape`` (shuffled: rows padded to 16)."""
+    if quant.shuffled:
+        return (_pad(shape[0], 16), shape[1])
+    return tuple(shape)
+
+
 def scale_shape(quant: GroupQuant, shape) -> tuple:
-    """The scales of an output of ``shape``: one per group of the last dim."""
+    """The scales of an output of ``shape``: one per group of the last dim
+    (shuffled: rows padded to 32)."""
+    if quant.shuffled:
+        return (_pad(shape[0], 32), shape[1] // quant.group_size)
     return tuple(shape[:-1]) + (shape[-1] // quant.group_size,)
 
 
@@ -168,4 +200,9 @@ def check_input(name: str, quant: GroupQuant, x: torch.Tensor) -> None:
     if x.dim() != 2 or x.shape[-1] % quant.group_size:
         raise ValueError(
             f"{name} takes a 2-D input with hidden divisible by {quant.group_size}"
+        )
+    if quant.shuffled and x.shape[-1] % (8 * quant.group_size):
+        # shuffle_scale_a16w4 tiles the scale columns by 8 (256 values)
+        raise ValueError(
+            f"{name} with shuffle=True takes hidden divisible by {8 * quant.group_size}"
         )

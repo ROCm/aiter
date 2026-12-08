@@ -1013,9 +1013,10 @@ class FlyQuickAllReduceRMSNorm:
         gemma_norm: bool = False,
         out=None,
         residual_out=None,
-        mxfp8: bool = False,
+        mxfp8: bool | str = False,
     ) -> bool:
-        """Whether ``allreduce_rmsnorm`` (``mxfp8``: ``allreduce_rmsnorm_mxfp8``) would serve this call now
+        """Whether ``allreduce_rmsnorm`` (``mxfp8``: ``allreduce_rmsnorm_mxfp8``, ``"shuffled"``: with
+        ``shuffled=True``) would serve this call now
         (``out`` / ``residual_out`` are the caller's destinations, if any). Never raises.
 
         The mesh and the ring serve any call their geometry has a build for. A
@@ -1560,12 +1561,16 @@ class FlyQuickAllReduceRMSNorm:
             None,
         )
 
-    def allreduce_rmsnorm_mxfp8(self, inp, residual_in, weight, eps, *, stream=None):
+    def allreduce_rmsnorm_mxfp8(
+        self, inp, residual_in, weight, eps, *, stream=None, shuffled=False
+    ):
         """``(codes, scales, residual_out)``: Gemma ``allreduce_rmsnorm``'s output as group-32 MXFP8 (E4M3 codes,
-        row-major E8M0 scales), in the same launch. The registered (``pull``) schedule only; check ``accepts(...,
-        gemma_norm=True, mxfp8=True)`` first."""
+        row-major E8M0 scales; ``shuffled``: the preshuffled GEMM operand layout, see
+        ``PullAllReduceRMSNorm.allreduce_rmsnorm_mxfp8``), in the same launch. The registered (``pull``) schedule
+        only; check ``accepts(..., gemma_norm=True, mxfp8=True)`` (``mxfp8="shuffled"``) first.
+        """
         return self._registered_engine.allreduce_rmsnorm_mxfp8(
-            inp, residual_in, weight, eps, stream=stream
+            inp, residual_in, weight, eps, stream=stream, shuffled=shuffled
         )
 
     def allreduce_rmsnorm_mxfp4(
@@ -1679,6 +1684,7 @@ class FlyQuickAllReduceRMSNorm:
         payload_range=None,
         mxfp4: bool = False,
         mxfp8: bool = False,
+        mxfp8_shuffled: bool = False,
     ) -> None:
         """Build hidden dim and JIT-compile its engine binaries and load them
         onto the device, without launching any of them.
@@ -1694,12 +1700,16 @@ class FlyQuickAllReduceRMSNorm:
         ``FlyDSLAllReduceRMSNorm`` calls it via ``preload_fly_engines`` to keep
         the JIT and the module load off the first real call, which may be
         inside a HIP graph capture. ``mxfp8``: the registered (``pull``) schedule
-        also builds its MXFP8-output kernels (``allreduce_rmsnorm_mxfp8``).
+        also builds its MXFP8-output kernels (``allreduce_rmsnorm_mxfp8``), ``mxfp8_shuffled``: and their
+        preshuffled-operand variants.
         """
         hidden = int(hidden)
         if self._registered_engine is not None:
             self._registered_engine.preload(
-                hidden, payload_range=payload_range, mxfp8=mxfp8
+                hidden,
+                payload_range=payload_range,
+                mxfp8=mxfp8,
+                mxfp8_shuffled=mxfp8_shuffled,
             )
             return
         self._build_hidden(hidden, mxfp4)

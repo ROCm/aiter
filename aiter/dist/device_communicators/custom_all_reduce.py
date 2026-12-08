@@ -1677,10 +1677,10 @@ class CustomAllreduce:
         inp: torch.Tensor,
         residual_inp: torch.Tensor,
         weight: torch.Tensor,
-        mxfp8: bool = False,
+        mxfp8: bool | str = False,
     ) -> bool:
         """Whether the pull Gemma fused AR+RMSNorm serves this call (``mxfp8``:
-        with its group-32 MXFP8 output): only inside a graph capture entered
+        with its group-32 MXFP8 output, ``"shuffled"``: in the preshuffled layout): only inside a graph capture entered
         through ``capture()``. Never raises."""
         if getattr(self, "_fly_pull", None) is None:
             return False
@@ -1692,11 +1692,15 @@ class CustomAllreduce:
         residual_inp: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
+        shuffled: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(codes, scales, residual_out)`` of the pull Gemma fused
         AR+RMSNorm: E4M3 codes and row-major E8M0 scales, the bytes of
-        ``per_1x32_mx_quant_hip`` of its bf16 output."""
-        return self._fly_pull.fly_pull_rms_mxfp8(inp, residual_inp, weight, eps)
+        ``per_1x32_mx_quant_hip`` of its bf16 output (``shuffled``: the same
+        bytes in the preshuffled GEMM operand layout)."""
+        return self._fly_pull.fly_pull_rms_mxfp8(
+            inp, residual_inp, weight, eps, shuffled
+        )
 
     def fly_pull_rmsnorm(
         self,
