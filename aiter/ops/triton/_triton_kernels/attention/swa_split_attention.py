@@ -127,29 +127,26 @@ def _swa_split_attention_kernel(
 
     for j in range(loop_lo, loop_hi):
         seq_offset = j * TILE_SIZE + offs_t
-        tile_mask = seq_offset < max_seq_prefix_len
-        physical_block_idx = tl.load(
-            block_table_ptr + seq_offset // BLOCK_SIZE, mask=tile_mask, other=0
-        ).to(tl.int64)
-        slot = seq_offset % BLOCK_SIZE
+        # slots past the visible prefix read its last key instead (masked in S below)
+        load_offset = tl.minimum(seq_offset, max_seq_prefix_len - 1)
+        physical_block_idx = tl.load(block_table_ptr + load_offset // BLOCK_SIZE).to(
+            tl.int64
+        )
+        slot = load_offset % BLOCK_SIZE
         # K, V : (TILE_SIZE, HEAD_SIZE), rows contiguous in the cache
         K = tl.load(
             key_cache_ptr
             + physical_block_idx[:, None] * stride_k_cache_0
             + slot[:, None] * stride_k_cache_1
             + kv_head_idx * stride_k_cache_2
-            + offs_d[None, :],
-            mask=tile_mask[:, None],
-            other=0.0,
+            + offs_d[None, :]
         )
         V = tl.load(
             value_cache_ptr
             + physical_block_idx[:, None] * stride_v_cache_0
             + slot[:, None] * stride_v_cache_1
             + kv_head_idx * stride_v_cache_2
-            + offs_d[None, :],
-            mask=tile_mask[:, None],
-            other=0.0,
+            + offs_d[None, :]
         )
 
         seq_mask = (seq_offset[None, :] <= query_abs_pos) & (
@@ -175,7 +172,8 @@ def _swa_split_attention_kernel(
         acc += tl.dot(P.to(V.dtype), V)
 
     if DIRECT:
-        acc = acc / L[:, None]
+        # a row with no visible key (L = 0) gets 0, as in the reduce
+        acc = tl.where(L[:, None] > 0.0, acc / L[:, None], 0.0)
         tl.store(
             output_ptr
             + query_row[:, None] * output_stride_0
