@@ -2001,6 +2001,11 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
             if(lane == 0)
                 partial[s][wv] = v;
         }
+        // and their row sums, before the poll too
+        lamport_lds_barrier();
+#pragma unroll
+        for(int s = 2; s < NSTAT; ++s)
+            st[s] = lamport_wave_sum(lane < block / kLamportWave ? partial[s][lane] : 0.f);
     }
 
     pack scratch[PACKS][ngpus - 1];
@@ -2119,7 +2124,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
         // lane g reads wave g's partials (independent loads), then a butterfly:
         // a serial loop over the waves is 18 x 28 dependent LDS reads
 #pragma unroll
-        for(int s = 0; s < NSTAT; ++s)
+        for(int s = 0; s < 2; ++s)
             st[s] = lamport_wave_sum(lane < waves ? partial[s][lane] : 0.f);
         // the softmax of the Gluon kernel, lane-local
         const float logit_p = st[0] * rsqrtf(st[1] * inv_h + eps);
