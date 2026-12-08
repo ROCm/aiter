@@ -1,0 +1,11 @@
+{
+    "any": {
+        "BLOCK_SIZE_M": 256,
+        "BLOCK_SIZE_N": 256,
+        "BLOCK_SIZE_K": 32,
+        "GROUP_SIZE_M": 4,
+        "num_warps": 8,
+        "NUM_XCDS": 8,
+        "NBUF": 3
+    }
+}

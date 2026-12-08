@@ -23,21 +23,30 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd.cdna4 import async_copy as cdna4_async_copy
 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 # ---------------------------------------------------------------------------
-# Shared constants
+# Config loading
 # ---------------------------------------------------------------------------
 
-_BLOCK_SIZE_M = 256
-_BLOCK_SIZE_N = 256
-_BLOCK_SIZE_K = 64  # fprop / dgrad
-_NUM_WARPS = 8
-_NUM_XCDS = 8
-_GROUP_SIZE_M = 4
-_NBUF = 2  # fprop / dgrad
 
-_WGRAD_BLOCK_SIZE_K = 32
-_WGRAD_NBUF = 3
+@cache
+def _get_gmm_config(config_name: str) -> dict:
+    cfg_dir = resolve_config_dir("gmm", config_name, backend="gluon")
+    cfg = load_config_json(f"{cfg_dir}/DEFAULT.json")
+    return cfg["any"]
+
+
+def _fprop_config() -> dict:
+    return _get_gmm_config("GMM-FPROP")
+
+
+def _dgrad_config() -> dict:
+    return _get_gmm_config("GMM-DGRAD")
+
+
+def _wgrad_config() -> dict:
+    return _get_gmm_config("GMM-WGRAD")
 
 
 # ---------------------------------------------------------------------------
@@ -491,6 +500,11 @@ def gmm_fprop(
         N must be a multiple of 256. K must be a multiple of 64.
         K // 64 must be at least 2.
     """
+    cfg = _fprop_config()
+    bm = cfg["BLOCK_SIZE_M"]
+    bn = cfg["BLOCK_SIZE_N"]
+    bk = cfg["BLOCK_SIZE_K"]
+
     assert x.ndim == 2 and w.ndim == 3, "x must be [GM, K], w must be [G, N, K]"
     GM, K = x.shape
     G, N, K_w = w.shape
@@ -500,11 +514,9 @@ def gmm_fprop(
     assert (
         w.stride(0) == N * K and w.stride(1) == K and w.stride(2) == 1
     ), "w must be contiguous [G, N, K]"
-    assert N % _BLOCK_SIZE_N == 0, f"N={N} must be a multiple of {_BLOCK_SIZE_N}"
-    assert K % _BLOCK_SIZE_K == 0, f"K={K} must be a multiple of {_BLOCK_SIZE_K}"
-    assert (
-        K // _BLOCK_SIZE_K >= 2
-    ), f"need >= 2 K-tiles for the split-M epilogue (K={K}, BK={_BLOCK_SIZE_K})"
+    assert N % bn == 0, f"N={N} must be a multiple of {bn}"
+    assert K % bk == 0, f"K={K} must be a multiple of {bk}"
+    assert K // bk >= 2, f"need >= 2 K-tiles for the split-M epilogue (K={K}, BK={bk})"
 
     if y is None:
         y = torch.empty((GM, N), device=x.device, dtype=x.dtype)
@@ -524,13 +536,13 @@ def gmm_fprop(
         N=N,
         K=K,
         NUM_CUS=num_cus,
-        GROUP_SIZE_M=_GROUP_SIZE_M,
-        BLOCK_SIZE_M=_BLOCK_SIZE_M,
-        BLOCK_SIZE_N=_BLOCK_SIZE_N,
-        BLOCK_SIZE_K=_BLOCK_SIZE_K,
-        NUM_XCDS=_NUM_XCDS,
-        NBUF=_NBUF,
-        num_warps=_NUM_WARPS,
+        GROUP_SIZE_M=cfg["GROUP_SIZE_M"],
+        BLOCK_SIZE_M=bm,
+        BLOCK_SIZE_N=bn,
+        BLOCK_SIZE_K=bk,
+        NUM_XCDS=cfg["NUM_XCDS"],
+        NBUF=cfg["NBUF"],
+        num_warps=cfg["num_warps"],
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
     )
     return y
@@ -930,6 +942,11 @@ def gmm_dgrad(
         K must be a multiple of 256. N must be a multiple of 64.
         N // 64 must be at least 2.
     """
+    cfg = _dgrad_config()
+    bm = cfg["BLOCK_SIZE_M"]
+    bn = cfg["BLOCK_SIZE_N"]
+    bk = cfg["BLOCK_SIZE_K"]
+
     assert dy.ndim == 2 and w.ndim == 3, "dy must be [GM, N], w must be [G, N, K]"
     GM, N = dy.shape
     G, N_w, K = w.shape
@@ -939,11 +956,11 @@ def gmm_dgrad(
     assert (
         w.stride(0) == N * K and w.stride(1) == K and w.stride(2) == 1
     ), "w must be contiguous [G, N, K]"
-    assert K % _BLOCK_SIZE_N == 0, f"K={K} must be a multiple of {_BLOCK_SIZE_N}"
-    assert N % _BLOCK_SIZE_K == 0, f"N={N} must be a multiple of {_BLOCK_SIZE_K}"
+    assert K % bn == 0, f"K={K} must be a multiple of {bn}"
+    assert N % bk == 0, f"N={N} must be a multiple of {bk}"
     assert (
-        N // _BLOCK_SIZE_K >= 2
-    ), f"need >= 2 contraction tiles for the split-M epilogue (N={N}, BK={_BLOCK_SIZE_K})"
+        N // bk >= 2
+    ), f"need >= 2 contraction tiles for the split-M epilogue (N={N}, BK={bk})"
 
     if dx is None:
         dx = torch.empty((GM, K), device=dy.device, dtype=dy.dtype)
@@ -963,13 +980,13 @@ def gmm_dgrad(
         N=N,
         K=K,
         NUM_CUS=num_cus,
-        GROUP_SIZE_M=_GROUP_SIZE_M,
-        BLOCK_SIZE_M=_BLOCK_SIZE_M,
-        BLOCK_SIZE_N=_BLOCK_SIZE_N,
-        BLOCK_SIZE_K=_BLOCK_SIZE_K,
-        NUM_XCDS=_NUM_XCDS,
-        NBUF=_NBUF,
-        num_warps=_NUM_WARPS,
+        GROUP_SIZE_M=cfg["GROUP_SIZE_M"],
+        BLOCK_SIZE_M=bm,
+        BLOCK_SIZE_N=bn,
+        BLOCK_SIZE_K=bk,
+        NUM_XCDS=cfg["NUM_XCDS"],
+        NBUF=cfg["NBUF"],
+        num_warps=cfg["num_warps"],
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
     )
     return dx
@@ -997,7 +1014,8 @@ _gmm_wgrad_kernel_repr = make_kernel_repr(
 
 def _wgrad_swizzle_params(N: int, K: int, num_cus: int) -> tuple[int, int]:
     """XCD swizzle parameters for wgrad."""
-    tpg = (N // _BLOCK_SIZE_M) * (K // _BLOCK_SIZE_N)
+    cfg = _wgrad_config()
+    tpg = (N // cfg["BLOCK_SIZE_M"]) * (K // cfg["BLOCK_SIZE_N"])
     if num_cus == _num_cus() and 0.9 <= tpg / num_cus <= 1.5:
         return 4, 2
     return 0, 1
@@ -1005,10 +1023,10 @@ def _wgrad_swizzle_params(N: int, K: int, num_cus: int) -> tuple[int, int]:
 
 @gluon.jit(repr=_gmm_wgrad_kernel_repr)
 def _gmm_wgrad_gfx950_kernel(
-    dy_ptr,              # [GM, N]  bf16
-    x_ptr,               # [GM, K]  bf16
-    dw_ptr,              # [G, N, K] fp32
-    group_sizes_ptr,     # [G] int32
+    dy_ptr,  # [GM, N]  bf16
+    x_ptr,  # [GM, K]  bf16
+    dw_ptr,  # [G, N, K] fp32
+    group_sizes_ptr,  # [G] int32
     G: gl.constexpr,
     N: gl.constexpr,
     K: gl.constexpr,
@@ -1044,53 +1062,73 @@ def _gmm_wgrad_gfx950_kernel(
 
     # ---- MFMA + operand layouts ----
     mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4, instr_shape=[16, 16, 32], transposed=True,
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
         warps_per_cta=[2, 4],
     )
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0, parent=mfma_layout, k_width=8,
+        operand_index=0,
+        parent=mfma_layout,
+        k_width=8,
     )
     dot_b_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1, parent=mfma_layout, k_width=8,
+        operand_index=1,
+        parent=mfma_layout,
+        k_width=8,
     )
 
     # Global-load blocked layouts: fast dimension must match memory
     # contiguity. A (dY^T) has stride 1 in dim 0, B (X) in dim 1.
     gload_a: gl.constexpr = gl.BlockedLayout(
-        [8, 1], [32, 2], [1, 8], [0, 1],
+        [8, 1],
+        [32, 2],
+        [1, 8],
+        [0, 1],
     )
     gload_b: gl.constexpr = gl.BlockedLayout(
-        [1, 8], [2, 32], [8, 1], [1, 0],
+        [1, 8],
+        [2, 32],
+        [8, 1],
+        [1, 0],
     )
 
     # Padded shared memory layouts (from reference TTGIR)
     shared_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[512, 16]], [BLOCK_SIZE_M, BLOCK_SIZE_K], [0, 1],
+        [[512, 16]],
+        [BLOCK_SIZE_M, BLOCK_SIZE_K],
+        [0, 1],
     )
     shared_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[512, 16]], [BLOCK_SIZE_K, BLOCK_SIZE_N], [1, 0],
+        [[512, 16]],
+        [BLOCK_SIZE_K, BLOCK_SIZE_N],
+        [1, 0],
     )
 
     # Allocate LDS for double-buffered pipeline
     smemA = gl.allocate_shared_memory(
-        dy_ptr.type.element_ty, [NBUF, BLOCK_SIZE_M, BLOCK_SIZE_K], shared_a,
+        dy_ptr.type.element_ty,
+        [NBUF, BLOCK_SIZE_M, BLOCK_SIZE_K],
+        shared_a,
     )
     smemB = gl.allocate_shared_memory(
-        x_ptr.type.element_ty, [NBUF, BLOCK_SIZE_K, BLOCK_SIZE_N], shared_b,
+        x_ptr.type.element_ty,
+        [NBUF, BLOCK_SIZE_K, BLOCK_SIZE_N],
+        shared_b,
     )
 
     # Pre-compute offset templates for async copies
     # A (dY^T): gload_a shape [BLOCK_SIZE_M, BLOCK_SIZE_K]
     # SliceLayout(dim, parent) removes dim
-    an_layout: gl.constexpr = gl.SliceLayout(1, gload_a)   # keep dim 0 (BLOCK_SIZE_M)
-    am_layout: gl.constexpr = gl.SliceLayout(0, gload_a)   # keep dim 1 (BLOCK_SIZE_K)
+    an_layout: gl.constexpr = gl.SliceLayout(1, gload_a)  # keep dim 0 (BLOCK_SIZE_M)
+    am_layout: gl.constexpr = gl.SliceLayout(0, gload_a)  # keep dim 1 (BLOCK_SIZE_K)
     offs_n = gl.arange(0, BLOCK_SIZE_M, layout=an_layout)
     offs_m = gl.arange(0, BLOCK_SIZE_K, layout=am_layout)
     at_off = (offs_n[:, None] * stride_dyn + offs_m[None, :] * stride_dym).to(gl.int32)
 
     # B (X): gload_b shape [BLOCK_SIZE_K, BLOCK_SIZE_N]
-    bm_layout: gl.constexpr = gl.SliceLayout(1, gload_b)   # keep dim 0 (BLOCK_SIZE_K)
-    bk_layout: gl.constexpr = gl.SliceLayout(0, gload_b)   # keep dim 1 (BLOCK_SIZE_N)
+    bm_layout: gl.constexpr = gl.SliceLayout(1, gload_b)  # keep dim 0 (BLOCK_SIZE_K)
+    bk_layout: gl.constexpr = gl.SliceLayout(0, gload_b)  # keep dim 1 (BLOCK_SIZE_N)
     offs_bm = gl.arange(0, BLOCK_SIZE_K, layout=bm_layout)
     offs_bk = gl.arange(0, BLOCK_SIZE_N, layout=bk_layout)
     bx_off = (offs_bm[:, None] * stride_xm + offs_bk[None, :] * stride_xk).to(gl.int32)
@@ -1174,20 +1212,28 @@ def _gmm_wgrad_gfx950_kernel(
 
                 # Prologue: prefetch tiles 0 and 1
                 cdna4_async_copy.buffer_load_to_shared(
-                    smemA.index(0), at_base, at_off,
+                    smemA.index(0),
+                    at_base,
+                    at_off,
                 )
                 cdna4_async_copy.buffer_load_to_shared(
-                    smemB.index(0), bx_base, bx_off,
+                    smemB.index(0),
+                    bx_base,
+                    bx_off,
                 )
                 cdna4_async_copy.commit_group()
                 at_base += BLOCK_SIZE_K * stride_dym
                 bx_base += BLOCK_SIZE_K * stride_xm
 
                 cdna4_async_copy.buffer_load_to_shared(
-                    smemA.index(1), at_base, at_off,
+                    smemA.index(1),
+                    at_base,
+                    at_off,
                 )
                 cdna4_async_copy.buffer_load_to_shared(
-                    smemB.index(1), bx_base, bx_off,
+                    smemB.index(1),
+                    bx_base,
+                    bx_off,
                 )
                 cdna4_async_copy.commit_group()
                 at_base += BLOCK_SIZE_K * stride_dym
@@ -1207,19 +1253,27 @@ def _gmm_wgrad_gfx950_kernel(
                             last_m_b = (num_kt - 1) * BLOCK_SIZE_K + offs_bm
                             m_mask_b = last_m_b < Mg
                             cdna4_async_copy.buffer_load_to_shared(
-                                smemA.index(g_idx), at_base, at_off,
+                                smemA.index(g_idx),
+                                at_base,
+                                at_off,
                                 mask=m_mask_a[None, :],
                             )
                             cdna4_async_copy.buffer_load_to_shared(
-                                smemB.index(g_idx), bx_base, bx_off,
+                                smemB.index(g_idx),
+                                bx_base,
+                                bx_off,
                                 mask=m_mask_b[:, None],
                             )
                         else:
                             cdna4_async_copy.buffer_load_to_shared(
-                                smemA.index(g_idx), at_base, at_off,
+                                smemA.index(g_idx),
+                                at_base,
+                                at_off,
                             )
                             cdna4_async_copy.buffer_load_to_shared(
-                                smemB.index(g_idx), bx_base, bx_off,
+                                smemB.index(g_idx),
+                                bx_base,
+                                bx_off,
                             )
                         cdna4_async_copy.commit_group()
                         at_base += BLOCK_SIZE_K * stride_dym
@@ -1259,13 +1313,14 @@ def _gmm_wgrad_gfx950_kernel(
             )
             rn = gl.arange(0, 64, layout=store_n_layout)
             rk = gl.arange(0, BLOCK_SIZE_N, layout=store_k_layout)
-            part_off = (
-                rn[:, None] * stride_dwn + rk[None, :] * stride_dwk
-            ).to(gl.int32)
+            part_off = (rn[:, None] * stride_dwn + rk[None, :] * stride_dwk).to(
+                gl.int32
+            )
             for part_i in gl.static_range(0, BLOCK_SIZE_M, 64):
                 if ACCUM:
                     old = gl.amd.cdna4.buffer_load(
-                        dw_base, offsets=part_off,
+                        dw_base,
+                        offsets=part_off,
                     )
                 part_c = gl.amd.slice(acc, [64, BLOCK_SIZE_N], [part_i, 0])
                 part_c = gl.convert_layout(part_c, store_layout)
@@ -1284,8 +1339,8 @@ def _gmm_wgrad_gfx950_kernel(
 
 
 def gmm_wgrad(
-    dy: torch.Tensor,       # [GM, N]  bf16
-    x: torch.Tensor,        # [GM, K]  bf16
+    dy: torch.Tensor,  # [GM, N]  bf16
+    x: torch.Tensor,  # [GM, K]  bf16
     group_sizes: torch.Tensor,  # [G] int32
     *,
     dw: torch.Tensor | None = None,  # [G, N, K]
@@ -1308,6 +1363,11 @@ def gmm_wgrad(
     Limits:
         N must be a multiple of 256. K must be a multiple of 256.
     """
+    cfg = _wgrad_config()
+    bm = cfg["BLOCK_SIZE_M"]
+    bn = cfg["BLOCK_SIZE_N"]
+    bk = cfg["BLOCK_SIZE_K"]
+
     assert dy.ndim == 2 and x.ndim == 2, "dy must be [GM, N], x must be [GM, K]"
     GM, N = dy.shape
     GM_x, K = x.shape
@@ -1315,15 +1375,15 @@ def gmm_wgrad(
     (G,) = group_sizes.shape
     assert dy.stride(0) == N and dy.stride(1) == 1, "dy must be contiguous [GM, N]"
     assert x.stride(0) == K and x.stride(1) == 1, "x must be contiguous [GM, K]"
-    assert N % _BLOCK_SIZE_M == 0, f"N={N} must be a multiple of {_BLOCK_SIZE_M}"
-    assert K % _BLOCK_SIZE_N == 0, f"K={K} must be a multiple of {_BLOCK_SIZE_N}"
+    assert N % bm == 0, f"N={N} must be a multiple of {bm}"
+    assert K % bn == 0, f"K={K} must be a multiple of {bn}"
 
     if dw is None:
         dw = torch.empty((G, N, K), device=dy.device, dtype=torch.float32)
     assert dw.shape == (G, N, K)
-    assert dw.stride(0) == N * K and dw.stride(1) == K and dw.stride(2) == 1, (
-        "dw must be contiguous [G, N, K]"
-    )
+    assert (
+        dw.stride(0) == N * K and dw.stride(1) == K and dw.stride(2) == 1
+    ), "dw must be contiguous [G, N, K]"
 
     if num_cus is None:
         num_cus = _num_cus()
@@ -1339,16 +1399,16 @@ def gmm_wgrad(
         N=N,
         K=K,
         NUM_CUS=num_cus,
-        GROUP_SIZE_M=_GROUP_SIZE_M,
-        BLOCK_SIZE_M=_BLOCK_SIZE_M,
-        BLOCK_SIZE_N=_BLOCK_SIZE_N,
-        BLOCK_SIZE_K=_WGRAD_BLOCK_SIZE_K,
-        NUM_XCDS=_NUM_XCDS,
-        NBUF=_WGRAD_NBUF,
+        GROUP_SIZE_M=cfg["GROUP_SIZE_M"],
+        BLOCK_SIZE_M=bm,
+        BLOCK_SIZE_N=bn,
+        BLOCK_SIZE_K=bk,
+        NUM_XCDS=cfg["NUM_XCDS"],
+        NBUF=cfg["NBUF"],
         ACCUM=accum,
         L2_WINDOW=l2_window,
         XCD_CHUNK=xcd_chunk,
-        num_warps=_NUM_WARPS,
+        num_warps=cfg["num_warps"],
     )
     _gmm_wgrad_gfx950_kernel[grid](
         **_base_kwargs,
