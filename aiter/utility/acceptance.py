@@ -19,7 +19,10 @@ The terms of the bound:
 * ``mag`` is the same reference run on the absolute values of its inputs. For a
   GEMM it is ``|A| @ |B|.T``. For stage 2 of fused MoE it is ``sum(|w|*|y|)``.
 * ``u_out`` is the largest relative half ulp of the output dtype. ``U_OUT``
-  holds it per dtype. It is ``2**-(mantissa bits + 1)``.
+  holds it for fp32, fp16 and bf16. It is ``2**-(mantissa bits + 1)``. It holds
+  in the normal range. An fp16 output with ``|ref|`` below 6.1e-5 is subnormal,
+  and its error can exceed ``u_out*|ref|``. fp8 and fp4 outputs are not judged
+  by this helper. ``u_out_for`` raises for them.
 * ``acc`` is the accumulation error of the recipe. The caller passes it as a
   relative number. ``accumulation_error`` builds it from three plain values:
   the accumulation depth, ``bf16_roundings`` and ``acc_floor``.
@@ -33,9 +36,11 @@ is ``aiter.ops.flydsl.acceptance_terms.hgemm_bf16_roundings``. It raises
 ``ValueError`` for a kernel that nobody measured.
 
 Where each term comes from. The status is theory (derived, no fit), fitted
-(a constant measured on gfx950 rows, plus a margin) or margin (a safety factor
-that is not tight). Measurements: one gfx950 (MI355X) run of the shipped BF16 and
-MXFP8 tuned rows, 2026-12.
+(a constant measured on gfx950 rows, plus a margin), chosen (a value picked
+between a measured value and a fault size) or margin (a safety factor that no
+data sets). Measurements: one gfx950 (MI355X) run of the shipped BF16 and MXFP8
+tuned rows, 2026-12. The same rows set the fitted and chosen constants, so
+"0 rejected" on them does not test those constants.
 
 * ``u_out*|ref|``: theory. A correct rounding is at most half an ulp. Correct
   kernels reach z = 0.99, and none goes above 1.
@@ -44,12 +49,14 @@ MXFP8 tuned rows, 2026-12.
   at large K (the real fp32 error at K = 7168 is 2500 times smaller).
 * ``bf16_roundings * 2**-8 * mag``: theory for the count, taken from the kernel
   source. Each rounding of a partial sum to bf16 costs at most ``2**-8`` of the
-  partial. The absolute partials sum to at most ``mag``, so all the partials
-  together cost one rounding, and each extra bf16 add costs one more. For
-  slice-K the count is ``k_waves - 1``. The need on gfx950 is 0.07 to 0.28 of
-  one rounding, so the count is 14 to 25 times too wide. For split-K the count
-  is ``2 * split_k`` and stage 2 uses ``2 * topk``. Those two are margin: the
-  measured need is 0.24 of one rounding, and stage 2 passes with one rounding in total.
+  partial. The absolute partials sum to at most ``mag``, so rounding all of
+  them costs one rounding. The last bf16 add is the output rounding, and the
+  ``u_out`` term holds it. The other ``k_waves - 2`` adds cost one rounding
+  each. That gives ``k_waves - 1`` for slice-K. The need on gfx950 is 0.07 to
+  0.28 of one rounding, so the count is 14 to 25 times the need. For split-K the
+  count is ``2 * split_k`` and stage 2 uses ``2 * topk``. Those two are margin:
+  the measured need for split-K is at most 0.24 of one rounding, and stage 2
+  passes with one rounding in total.
 * ``acc_floor * mag``: fitted. It is the error of a multiply-accumulate unit
   that is worse than fp32. The MXFP8 floor is ``2**-13``. The measured error is
   ``2**-16`` to ``2**-14.2``, so the margin is 2.3 times.
@@ -58,20 +65,23 @@ MXFP8 tuned rows, 2026-12.
 
 A candidate is accepted when all three checks hold:
 
-1. Every element of ``out`` and ``ref`` is finite. NaN and inf reject at once.
+1. Every element of ``out``, ``ref`` and ``mag`` is finite. NaN and inf reject at once.
 2. ``max z <= 1``. No element may exceed its bound.
 3. ``|sum(e*ref) / sum(ref*ref)| <= slope_cap``. This finds a scale error that
    stays inside every per-element bound. The check is theory: a scale error ``c``
    gives a slope of ``c``, and noise gives a slope near 0. The default cap is
-   ``1e-3``. That value is fitted: correct kernels reach 4e-5 at large sizes and
-   a 0.5% scale error gives 5.6e-3. A tiny output has a noisy slope. The spread
+   ``1e-3``. That value is chosen. On gfx950 shipped rows with 748 or more
+   outputs the largest slope of a correct kernel is 5.3e-4 (A16W16) and 1.7e-4
+   (MX), so the cap is 1.9 times the largest. A 0.5% scale error gives 5.6e-3.
+   A tiny output has a noisy slope. The spread
    of the slope is ``u_out/sqrt(numel)``, which is theory. The default cap is
    never below ``7`` times that spread. The factor 7 is margin: measured spreads
    are 0.75 to 1.46 times the theory value and the worst of 900 draws is 6.2.
    At 32 elements and bf16 the cap is ``4.8e-3``. From about 750 elements on, the
    cap is ``1e-3``.
 
-The RMS of z is reported by ``bound_stats`` and is not a check.
+The RMS of z is reported by ``bound_stats`` and is not a check. A cap on it
+would need data for each recipe, and none exists yet. A NaN slope never passes.
 
 How a caller passes depth and magnitude, for a GEMM with an fp32 accumulator,
 bf16 output, and split-K partials rounded to bf16 in ``n`` steps::
@@ -84,7 +94,8 @@ bf16 output, and split-K partials rounded to bf16 in ``n`` steps::
 For stage 2 with a bf16 atomic add over ``topk`` routes, pass
 ``bf16_roundings=2 * topk``.
 
-Quantized stage 1 outputs keep their own check (half a step of the block scale).
+This helper does not judge fp8 or fp4 outputs. Quantized stage 1 outputs need
+their own check (half a step of the block scale).
 """
 
 import math
@@ -98,16 +109,11 @@ SLOPE_NOISE = 7.0
 _ACC_FP32_ULP = 2.0**-24
 _ACC_BF16_ULP = 2.0**-8
 
-# 2**-(mantissa bits + 1) for each output dtype. Names that this torch lacks are skipped.
+# 2**-(mantissa bits + 1) for each output dtype. The normal range only (see the module docstring).
 _U_OUT_BY_NAME = {
     "float32": 2.0**-24,
     "float16": 2.0**-11,
     "bfloat16": 2.0**-8,
-    "float8_e4m3fn": 2.0**-4,
-    "float8_e4m3fnuz": 2.0**-4,
-    "float8_e5m2": 2.0**-3,
-    "float8_e5m2fnuz": 2.0**-3,
-    "float4_e2m1fn_x2": 2.0**-2,
 }
 U_OUT = {getattr(torch, n): u for n, u in _U_OUT_BY_NAME.items() if hasattr(torch, n)}
 
@@ -160,14 +166,20 @@ def bound_stats(out, ref, mag, u_out: float, acc: float) -> BoundStats:
     """
     if not (out.shape == ref.shape == mag.shape):
         raise ValueError(f"shape mismatch: {out.shape}, {ref.shape}, {mag.shape}")
+    if ref.numel() == 0:
+        raise ValueError("empty tensors have no verdict")
+    if bool((mag < 0).any()):
+        raise ValueError("mag must not be negative")
     ref = ref.float()
     err = out.float() - ref
     bound = element_bound(ref, mag, u_out, acc).clamp_min(
         torch.finfo(torch.float32).tiny
     )
     z = err.abs() / bound
-    energy = (ref * ref).sum(dtype=torch.float64).item()
-    slope = (err * ref).sum(dtype=torch.float64).item() / energy if energy else 0.0
+    # fp64 products: an fp32 product underflows below 1e-19 and overflows above 1e19.
+    ref_d = ref.double()
+    energy = (ref_d * ref_d).sum().item()
+    slope = (err.double() * ref_d).sum().item() / energy if energy else 0.0
     return BoundStats(z.amax().item(), z.square().mean().sqrt().item(), slope)
 
 
@@ -187,6 +199,6 @@ def accept(
         return Verdict(False, stats.max_z, "bound")
     if slope_cap is None:
         slope_cap = default_slope_cap(u_out, ref.numel())
-    if abs(stats.slope) > slope_cap:
+    if not abs(stats.slope) <= slope_cap:
         return Verdict(False, stats.max_z, "slope")
     return Verdict(True, stats.max_z, "ok")
