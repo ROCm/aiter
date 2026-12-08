@@ -77,9 +77,11 @@ def build_batch_prefill(
     BLOCK_M, BLOCK_N = block_m, block_n
     M = BLOCK_M // NUM_WAVES  # MFMA M = N, also the query rows of one wave
     assert M in (16, 32)
-    # A/B operand elements per lane: 8 for the 16x16x32 and 32x32x16 MFMAs. fp8 at M = 32
-    # takes gfx950's f8f6f4 32x32x64 MFMA (32 a lane): its 32x32x16 runs at the bf16 rate.
-    SCALED = FP8 and M == 32
+    # A/B operand elements per lane: 8 for the 16x16x32 and 32x32x16 MFMAs. fp8 takes
+    # gfx950's f8f6f4 MFMA (32 a lane: 16x16x128, 32x32x64) wherever the head dim and
+    # block_n are multiples of its K: the fp8 16x16x32 and 32x32x16 run at the bf16 rate.
+    KD_F8F6F4 = 32 * WAVE // M
+    SCALED = FP8 and D % KD_F8F6F4 == 0 and BLOCK_N % KD_F8F6F4 == 0
     LANE_K = 32 if SCALED else 8
     KD = LANE_K * WAVE // M  # MFMA K
     K_RD = min(LANE_K, VEC)  # elements per LDS read of a K operand
@@ -337,8 +339,8 @@ def build_batch_prefill(
                 rocdl.asyncmark()
 
             # K read: row lm + b*M, chunks ks*KD/VEC + h*LANE_K/VEC + j (disjoint bits) XOR
-            # swz(row), from element k_half of the chunk (fp8 at M = 16: two lanes per
-            # chunk; at M = 32: two chunks per lane).
+            # swz(row), from element k_half of the chunk (fp8: two lanes per chunk, or two
+            # chunks per lane with the f8f6f4 MFMA).
             k_lane = (h * LANE_K // VEC) ^ swz(lm % SWZ)
             k_half = h * LANE_K % VEC
             # 64-bit transposed V^T read within a 16-lane group: lane l16 addresses row

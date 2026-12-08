@@ -1157,7 +1157,9 @@ def flydsl_mha_batch_prefill(
     blocks_128 = batch * num_heads * ((max_seqlen_q + 127) // 128)
     small = blocks_128 < 0.8 * get_cu_num_device(q.device.index)
     block_m = 128 if head_dim <= 128 and not small else 64
-    block_n = block_m
+    # fp8 at head dim >= 128 takes 128-key tiles: at 64 rows they let it use the 16x16x128
+    # f8f6f4 MFMA, 20-27% faster than the 16x16x32 fp8 one.
+    block_n = 128 if fp8 and head_dim >= 128 else block_m
     exe = build_batch_prefill(
         num_heads,
         num_kv_heads,
