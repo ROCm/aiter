@@ -196,9 +196,9 @@ def _mxmoe_fallback(p) -> bool:
 
 
 def _pt_fp8_flydsl_default(p) -> bool:
-    """The legacy untuned per_Token fp8 default runs the FlyDSL `_pt` pair instead of
-    CK 2-stage (gfx950 with 256 CUs, few tokens; `_pt_fp8_flydsl_is_default`). A
-    SiLU clamp overrides the 1-stage ASM choice in legacy dispatch."""
+    """Match the untuned gfx950 per_Token fp8 FlyDSL pair on 256 CUs.
+    A SiLU clamp overrides the 1-stage ASM choice in legacy dispatch.
+    """
     # fused_moe imports this package, so it is imported here.
     from aiter.fused_moe import _pt_fp8_flydsl_is_default
 
