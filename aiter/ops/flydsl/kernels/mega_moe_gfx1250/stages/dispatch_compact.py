@@ -63,7 +63,7 @@ def _compact_gemm_align_m(
     tile disagree.
     """
 
-    tile_m, tile_m2, _, _ = _compact_gemm_tiles(config, recv_bound)
+    tile_m, tile_m2, _, _, _ = _compact_gemm_tiles(config, recv_bound)
     return max(tile_m, tile_m2)
 
 
@@ -76,11 +76,13 @@ def _env_int(name: str) -> int | None:
 
 def _compact_gemm_tiles(
     config: "MegaMoEConfig", recv_bound: int | None = None
-) -> tuple[int, int, int, int]:
-    """``(tile_m, tile_m2, m_warp2, tdm_b_th)`` fused_moe resolves for this recv
-    bound, before it clamps both tiles to the plan alignment. ``tdm_b_th`` is
-    the row's weight TDM temporal hint after ``AITER_TDM_B_TH``, which the
-    stage-1 kernel's embedded GEMM1 takes too.
+) -> tuple[int, int, int, int, int]:
+    """``(tile_m, tile_m2, m_warp2, tdm_b_th, tdm_as_in_prologue)`` fused_moe
+    resolves for this recv bound, before it clamps both tiles to the plan
+    alignment. ``tdm_b_th`` is the row's weight TDM temporal hint after
+    ``AITER_TDM_B_TH`` and ``tdm_as_in_prologue`` its A-scale prologue flag
+    after ``AITER_GROUPED_GEMM_AS_PROLOGUE``, which the stage-1 kernel's
+    embedded GEMM1 takes too.
 
     A thin caller of ``resolve_tdm_tiles``, the same CSV row + ``AITER_TDM_*``
     env overrides ``grouped_gemm_gfx1250_a8w4`` resolves (off this recv bound,
@@ -94,10 +96,10 @@ def _compact_gemm_tiles(
     launcher key are computed from this, so it has to name the tiles GEMM1
     later receives; the GEMM1 hook rejects a launch where it does not.
     """
-    from aiter.ops.flydsl.grouped_gemm_mxfp4 import _select_tdm_b_th
+    from aiter.ops.flydsl.grouped_gemm_mxfp4 import _select_bool_env, _select_tdm_b_th
     from aiter.ops.flydsl.grouped_moe_gfx1250 import resolve_tdm_tiles
 
-    tile_m, m_warp, tile_m2, m_warp2, b_th = 64, 1, None, None, 0
+    tile_m, m_warp, tile_m2, m_warp2, b_th, as_pro = 64, 1, None, None, 0, 0
     if config.dispatch_wire in ("fp4", "fp8"):
         csv_m = config.max_recv if recv_bound is None else int(recv_bound)
         _, tdm_kw = resolve_tdm_tiles(
@@ -119,6 +121,7 @@ def _compact_gemm_tiles(
         tile_m2 = tdm_kw.get("tile_m2", tile_m)
         m_warp2 = tdm_kw.get("m_warp2", m_warp)
         b_th = tdm_kw.get("tdm_b_th", b_th)
+        as_pro = int(bool(tdm_kw.get("tdm_as_in_prologue", 0)))
     tile_m2 = tile_m if tile_m2 is None else tile_m2
     m_warp2 = m_warp if m_warp2 is None else m_warp2
     ov_m, ov_m2 = _env_int("AITER_TDM_TILE_M"), _env_int("AITER_TDM_TILE_M2")
@@ -138,7 +141,8 @@ def _compact_gemm_tiles(
         # prefill tile; fused_moe's own GEMM1 tile is then clamped below it.
         bound = config.max_recv if recv_bound is None else int(recv_bound)
         tile_m = max(tile_m, s1f_prefill_tile(config, bound))
-    return int(tile_m), int(tile_m2), int(m_warp2), _select_tdm_b_th(b_th)
+    as_pro = int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", as_pro))
+    return int(tile_m), int(tile_m2), int(m_warp2), _select_tdm_b_th(b_th), as_pro
 
 
 _OVERRIDE_LOGGED: set = set()
@@ -203,6 +207,7 @@ class _CompactStep:
     g1_tile_m: int = 0
     quant_wmma_rep: int = 0
     g1_tdm_b_th: int = 0  # GEMM1's weight TDM temporal hint
+    g1_tdm_as_in_prologue: int = 0  # GEMM1's A-scale prologue
 
 
 class _CompactDispatch(_Dispatch):
@@ -687,7 +692,9 @@ class _CompactDispatch(_Dispatch):
 
         config, geo = self.config, self.compact
         bound = max(1, min(int(recv_bound), config.max_recv))
-        tile_m, tile_m2, m_warp2, b_th = _compact_gemm_tiles(config, recv_bound=bound)
+        tile_m, tile_m2, m_warp2, b_th, as_pro = _compact_gemm_tiles(
+            config, recv_bound=bound
+        )
         # The arena holds rows for the capacity tile, and the CSV tiles are not
         # monotonic in the token bucket, so a smaller bound can still name a
         # wider tile. Clamping keeps every step inside the allocated rows.
@@ -707,6 +714,7 @@ class _CompactDispatch(_Dispatch):
             g1_tile_m=min(tile_m, align_m),
             quant_wmma_rep=max(1, tile_m2 // max(1, m_warp2) // 16),
             g1_tdm_b_th=b_th,
+            g1_tdm_as_in_prologue=as_pro,
         )
 
     def align_m_for(self, recv_token_bound: int | None) -> int:
@@ -742,7 +750,12 @@ class _CompactDispatch(_Dispatch):
             steps.setdefault(int(st.align_m), st)
             if not self.fusion.step_reasons(st):
                 self.fusion.launch_keys.add(
-                    (int(st.align_m), int(st.quant_wmma_rep), int(st.g1_tdm_b_th))
+                    (
+                        int(st.align_m),
+                        int(st.quant_wmma_rep),
+                        int(st.g1_tdm_b_th),
+                        int(st.g1_tdm_as_in_prologue),
+                    )
                 )
         max_tok = min(int(config.max_tokens_per_rank), limit)
         widths = {}

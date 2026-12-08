@@ -831,13 +831,20 @@ def test_compact_gemm_tiles_matches_resolve_tdm_tiles(monkeypatch, wire, recv_bo
         "m_warp": "2",
         "m_warp2": "4",
         "tdm_b_th": "3",
+        "tdm_as_in_prologue": "1",
     }
+    monkeypatch.delenv("AITER_GROUPED_GEMM_AS_PROLOGUE", raising=False)
     calls = _fake_find_grouped_config(monkeypatch, GM, row)
-    tile_m, tile_m2, m_warp2, tdm_b_th = _compact_gemm_tiles(
+    tile_m, tile_m2, m_warp2, tdm_b_th, as_pro = _compact_gemm_tiles(
         config, recv_bound=recv_bound
     )
     assert (tile_m, tile_m2, m_warp2) == (32, 48, 4)
     assert tdm_b_th == 3
+    assert as_pro == 1
+    # AITER_GROUPED_GEMM_AS_PROLOGUE overrides the row's A-scale prologue.
+    monkeypatch.setenv("AITER_GROUPED_GEMM_AS_PROLOGUE", "0")
+    assert _compact_gemm_tiles(config, recv_bound=recv_bound)[4] == 0
+    monkeypatch.delenv("AITER_GROUPED_GEMM_AS_PROLOGUE")
     # The compact dispatch always passes its own recv bound (the arena capacity
     # when not given) as both the CSV token count and split_m, EP-agnostic topk,
     # ep_fused=True, and the wire's own q_dtype_a (never the bf16 one).
@@ -859,7 +866,7 @@ def test_compact_gemm_tiles_tile_m_env_override_skips_s1f_widening(mori, monkeyp
 
     config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 16, 8)
     _fake_find_grouped_config(monkeypatch, GM, {"tile_m": "16"})
-    tile_m, tile_m2, _, _ = _compact_gemm_tiles(config, recv_bound=8)
+    tile_m, tile_m2, _, _, _ = _compact_gemm_tiles(config, recv_bound=8)
     assert tile_m == COMPACT_TILE  # the env override, not the CSV row's 16
     assert tile_m2 == COMPACT_TILE
 

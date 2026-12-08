@@ -44,7 +44,9 @@ _QUANT_FUSE_BLOCKS = int(os.environ.get("AITER_MEGA_QUANT_FUSE", "128"))
 # Smallest m-tile the flag region is sized for (one flag per tile/source).
 _S1F_MIN_TILE_M = 16
 #: The GEMM1 tile n / k every stage-1 variant embeds (M256 uses 2x2 waves;
-#: smaller M tiles use 1x4).
+#: smaller M tiles use 1x4). The CSV row's tile_n / tile_k / num_buffers only
+#: tune the unfused GEMM1, so the stage-1 kernel keeps its own; only the row's
+#: tile_m has to match.
 _S1F_TILE_N, _S1F_TILE_K = 256, 256
 #: Stage-1 variants by GEMM1 tile_m: (pipeline buffers, CTAs per CU).
 #:
@@ -53,6 +55,8 @@ _S1F_TILE_N, _S1F_TILE_K = 256, 256
 #: * 32 rows (EP2 tpr 256 / 512): its own flag tile too, with the 16-row
 #:   layout; the tuned GEMM1 picks tile 32 there.
 #: * 64 rows: ~230 VGPRs, 133,632 B of arena, two CTAs per CU.
+#: * 96 rows: between the 64 and 128 variants, two CTAs per CU; its flag
+#:   tiles are 32 rows (``s1f_flag_m``).
 #: * 128 rows: twice the accumulators (398 VGPRs, no spills) in 162,816 B.
 #:   Two still fit: 2 x 163,840 B is exactly the 320 KB of LDS and two waves
 #:   of 398 VGPRs a SIMD.
@@ -62,7 +66,14 @@ _S1F_TILE_N, _S1F_TILE_K = 256, 256
 #: Every worker CTA has to be resident at once -- the producers hand tiles to
 #: consumers inside one launch -- so a variant whose CTAs per CU exceeds what
 #: VGPRs and LDS allow would hang, not just run slow.
-_S1F_VARIANTS = {16: (4, 2), 32: (4, 2), 64: (3, 2), 128: (3, 2), 256: (3, 1)}
+_S1F_VARIANTS = {
+    16: (4, 2),
+    32: (4, 2),
+    64: (3, 2),
+    96: (3, 2),
+    128: (3, 2),
+    256: (3, 1),
+}
 #: GEMM1 (m_warp, n_warp) per tile_m (default 1x4). 2x2 at 256 rows takes the
 #: GEMM body's pinned-VGPR / wmma_2x4 prefill schedule (waves_per_eu=1, which
 #: the one-CTA-per-CU 256 variant already implies). Only with packed A (see
@@ -98,6 +109,8 @@ _S1F_MAX_RECV = 4096
 #: 4096 tokens this compiles a few more plan widths (7 instead of 4 at 8192).
 #: EP8 and EP16 run fused 8-16% faster than unfused from 1024 tokens/rank up
 #: to a 131072 bound (EP8 1014 vs 1207 us/layer at 8192, EP16 1174 vs 1405).
+#: DSR1 EP4 with its shared expert fused (top-9) runs the 256-tile S1F past
+#: 4096 as well: 798 vs 899 us/layer at 4096 tokens/rank, 384 vs 422 at 1536.
 _S1F_MAX_RECV_BY_SHAPE: dict = {
     (2, 6): 1 << 30,
     (4, 6): 1 << 30,
@@ -107,6 +120,7 @@ _S1F_MAX_RECV_BY_SHAPE: dict = {
     (16, 6): 1 << 30,
     (2, 7): 1 << 30,
     (4, 7): 1 << 30,
+    (4, 9): 1 << 30,
 }
 
 
@@ -174,6 +188,70 @@ def _s1f_warps(config, tile_m: int) -> tuple:
     if not _s1f_packed_a_ok(config):
         return 1, 4
     return _S1F_WARPS.get(int(tile_m), (1, 4))
+
+
+#: Per-XCC GEMM1 queues (``make_s1f_stage1(xcc_queues=1)``) up to this tile_m;
+#: 0 keeps them off. They cut the XCCs reading each decode m-tile's A, yet the
+#: stage-1 kernel ran 5-9 us slower with them at tile_m 32-96 (EP4, DSV4.1
+#: Flash and DeepSeek-R1) on unplaced weights.
+_S1F_XCC_QUEUE_MAX_TILE_M = 0
+#: Placed W1: per-IOD-domain GEMM1 queues from this tile_m on. At tile_m 32
+#: they ran the stage-1 kernel ~7% slower than the global order on unplaced
+#: weights, so smaller tiles keep the global order.
+_S1F_LOC_QUEUE_MIN_TILE_M = 128
+#: Placed W1 below _S1F_LOC_QUEUE_MIN_TILE_M without the fixed-stride walk
+#: (``_s1f_loc_static``) takes the per-XCC queues, kept domain-aware: DSV4.1
+#: Flash EP4 stage 1 at tpr 192 (tile_m 32) 83.4 vs 90.3 us and tpr 384
+#: (tile_m 64) 90.1 vs 95.0 against the global order.
+
+
+def _s1f_mode(name: str) -> str:
+    mode = os.environ.get(name, "auto").strip() or "auto"
+    if mode not in ("auto", "0", "1"):
+        raise ValueError(f"{name} must be auto, 0 or 1, got {mode!r}")
+    return mode
+
+
+def _s1f_xcc_queues(tile_m: int, iod_loc: int = 0) -> int:
+    """``AITER_MEGA_S1F_XCC_QUEUE``: auto (default), 0 or 1."""
+    mode = _s1f_mode("AITER_MEGA_S1F_XCC_QUEUE")
+    if mode == "auto":
+        t = int(tile_m)
+        if iod_loc and t < _S1F_LOC_QUEUE_MIN_TILE_M:
+            return 1
+        return int(t <= _S1F_XCC_QUEUE_MAX_TILE_M)
+    return int(mode)
+
+
+def _s1f_loc_queues(tile_m: int, xcc_queues: int) -> int:
+    """``AITER_MEGA_S1F_LOC_QUEUE``: auto (default), 0 or 1. Auto keeps the
+    per-XCC queues domain-aware."""
+    mode = _s1f_mode("AITER_MEGA_S1F_LOC_QUEUE")
+    if mode == "auto":
+        return int(bool(xcc_queues) or int(tile_m) >= _S1F_LOC_QUEUE_MIN_TILE_M)
+    return int(mode)
+
+
+#: Placed W1: the domain queues walked with a fixed stride instead of claims
+#: up to these tokens per rank (a producer bucket edge) and tile_m. EP4, LOC1,
+#: stage-1 kernel: DSR1 (top-9) 87.7 -> 80.5 us at 192 tokens/rank (tile_m
+#: 128), DSV4.1 Flash 86.3 -> 78.2 at 192 (32) and 98.2 -> 89.7 at 768 (96);
+#: at 4096 it ran 12% slower on both, at 1536 12% slower with tile_m 256.
+_S1F_LOC_STATIC_MAX_TOKENS = 1024
+_S1F_LOC_STATIC_MAX_TILE_M = 128
+
+
+def _s1f_loc_static(tile_m: int, tokens: int, xcc_queues: int) -> int:
+    """``AITER_MEGA_S1F_LOC_STATIC``: auto (default), 0 or 1."""
+    if xcc_queues:
+        return 0
+    mode = _s1f_mode("AITER_MEGA_S1F_LOC_STATIC")
+    if mode == "auto":
+        return int(
+            int(tokens) <= _S1F_LOC_STATIC_MAX_TOKENS
+            and int(tile_m) <= _S1F_LOC_STATIC_MAX_TILE_M
+        )
+    return int(mode)
 
 
 def read_s1f_mode() -> bool:
@@ -284,7 +362,8 @@ class _Stage1Fusion:
         self.cu = 0
         self.tiles: set[int] = set()
         self.tile_cap = 0
-        # (align_m, quant_wmma_rep, tdm_b_th) of every step bound that runs the kernel.
+        # (align_m, quant_wmma_rep, tdm_b_th, tdm_as_in_prologue) of every step
+        # bound that runs the kernel.
         self.launch_keys: set = set()
         self.step = None
         self.wire = None
@@ -546,15 +625,28 @@ class _Stage1Fusion:
         self,
         *,
         tile_m,
-        producers,
+        tokens,
         group_m,
         stage1_act,
         quant_wmma_rep,
-        block_runs,
         tdm_b_th,
+        tdm_as_in_prologue=0,
+        iod_loc=0,
     ):
-        from .s1f_stage1 import make_s1f_stage1
+        from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
+        producers, block_runs = self._variant(tokens)
+        # The domain queues hand each IOD domain half the n-tiles; with an odd
+        # count a placed W1 is still read placed, in the global order.
+        inter = self.d.config.geometry.inter_dim
+        loc_q = iod_loc if s1f_domain_queues_fit(inter, _S1F_TILE_N) else 0
+        xcc_queues = _s1f_xcc_queues(tile_m)
+        loc_static = _s1f_loc_static(tile_m, tokens, xcc_queues) if loc_q else 0
+        if loc_q and not loc_static:
+            xcc_queues = _s1f_xcc_queues(tile_m, loc_q)
+        loc_queues = (
+            int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if loc_q else 0
+        )
         key = (
             tile_m,
             producers,
@@ -563,6 +655,11 @@ class _Stage1Fusion:
             quant_wmma_rep,
             block_runs,
             tdm_b_th,
+            tdm_as_in_prologue,
+            xcc_queues,
+            iod_loc,
+            loc_queues,
+            loc_static,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -570,6 +667,11 @@ class _Stage1Fusion:
             num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
             m_warp, n_warp = _s1f_warps(config, tile_m)
             launch = make_s1f_stage1(
+                tdm_as_in_prologue=tdm_as_in_prologue,
+                xcc_queues=xcc_queues,
+                iod_loc=iod_loc,
+                loc_queues=loc_queues,
+                loc_static=loc_static,
                 rank=config.rank,
                 npes=config.world_size,
                 experts_per_rank=config.experts_per_rank,
@@ -627,7 +729,16 @@ class _Stage1Fusion:
         _run_compiled(launch, *args, specialization_key=spec)
 
     def _precompile(
-        self, launch_args, *, tile_m, group_m, stage1_act, quant_wmma_rep, tdm_b_th
+        self,
+        launch_args,
+        *,
+        tile_m,
+        group_m,
+        stage1_act,
+        quant_wmma_rep,
+        tdm_b_th,
+        tdm_as_in_prologue=0,
+        iod_loc=0,
     ):
         from .compact_plan import compact_run_buffer_dwords
 
@@ -650,15 +761,15 @@ class _Stage1Fusion:
         )
         seen = set()
         for tok in (1, 129, 1025, 2049):
-            producers, block_runs = self._variant(tok)
             launch = self._launcher(
                 tile_m=tile_m,
-                producers=producers,
+                tokens=tok,
                 group_m=group_m,
                 stage1_act=stage1_act,
                 quant_wmma_rep=quant_wmma_rep,
-                block_runs=block_runs,
                 tdm_b_th=tdm_b_th,
+                tdm_as_in_prologue=tdm_as_in_prologue,
+                iod_loc=iod_loc,
             )
             if id(launch) not in seen:
                 seen.add(id(launch))
@@ -718,7 +829,7 @@ class _Stage1Fusion:
         align_m = int(self.d._step.align_m)
         wire_row = int(self.d.compact.wire_row)
         got = {
-            "tile": (tile_m, tile_n, tile_k),
+            "tile_m": int(tile_m),
             "out_is_f16": int(out_is_f16),
             "a_is_fp4": int(a_is_fp4),
             "bias": bias is not None,
@@ -728,7 +839,7 @@ class _Stage1Fusion:
             "variant": align_m,
         }
         want = {
-            "tile": (align_m, _S1F_TILE_N, _S1F_TILE_K),
+            "tile_m": align_m,
             "out_is_f16": 0,
             "a_is_fp4": 1,
             "bias": False,
@@ -737,13 +848,11 @@ class _Stage1Fusion:
             "a_strides": (wire_row, wire_row),
             "variant": align_m if align_m in _S1F_VARIANTS else sorted(_S1F_VARIANTS),
         }
-        # The stage-1 kernel runs its own 256x256 n/k tiles.
-        got["tile"], want["tile"] = got["tile"][:1], want["tile"][:1]
         config = self.d.config
         prefill = s1f_prefill_tile(config, self.d._step.recv_bound)
         if prefill == align_m and int(tile_m) <= align_m:
             # fused_moe keeps the CSV GEMM1 tile; this step widened it.
-            got["tile"] = (align_m,)
+            got["tile_m"] = align_m
         bad = {k: (got[k], want[k]) for k in want if got[k] != want[k]}
         if bad or stage1_act not in (1, 2) or quant_scale is None:
             raise RuntimeError(
@@ -753,11 +862,15 @@ class _Stage1Fusion:
                 "the tiles fused_moe does"
             )
         tokens = int(step["token_count"])
-        producers, block_runs = self._variant(tokens)
         group_m = _S1F_GROUP_M
         bufs = {**self.d._slot_bufs(step["slot"])}
         if stream is None:
             stream = torch.cuda.current_stream()
+        # A W1 placed by moe_shuffle_weight_scale at load time is read placed,
+        # the GEMM1 queues handing each XCC its IOD's n-tiles.
+        from aiter.ops.flydsl.iod_locality import lookup
+
+        loc_phase, _, loc_group = lookup(w, w_scales, N, K, _S1F_TILE_N, _S1F_TILE_K)
 
         def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
@@ -768,6 +881,7 @@ class _Stage1Fusion:
                 self._packed_scales() if packed else a_scales.view(torch.int32),
                 w_scales.view(torch.int32),
                 quant_scale.view(torch.uint8),
+                quant_scale.view(torch.uint8) if loc_phase is None else loc_phase,
                 ptr_arg(psum_t),
                 self.d.res.arena.handle,
                 step["payload_ptr"],
@@ -783,17 +897,22 @@ class _Stage1Fusion:
                 fx.Stream(stream),
             )
 
+        # The placed W1's domain group; 0: not placed.
+        loc = int(loc_group)
         # The first eager launch builds the launcher of every step bound that
         # can run the kernel, so a bucket first seen in a graph capture does
-        # not JIT-compile there. The precompile launches are collective.
+        # not JIT-compile there. The precompile launches are collective. Each
+        # bound carries its own CSV row's GEMM1 TDM knobs (B hint, A-scale
+        # prologue), the ones fused_moe passes this hook.
         b_th = int(self.d._step.g1_tdm_b_th)
-        keys = {(t, int(stage1_act), q, b) for t, q, b in self.launch_keys}
-        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th))
+        asp = int(self.d._step.g1_tdm_as_in_prologue)
+        keys = {(t, int(stage1_act), q, b, ap, loc) for t, q, b, ap in self.launch_keys}
+        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp, loc))
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
         ):
-            for t, act, q, b in sorted(keys - self.precompiled):
-                self.precompiled.add((t, act, q, b))
+            for t, act, q, b, ap, lg in sorted(keys - self.precompiled):
+                self.precompiled.add((t, act, q, b, ap, lg))
                 self._precompile(
                     launch_args,
                     tile_m=t,
@@ -801,15 +920,18 @@ class _Stage1Fusion:
                     stage1_act=act,
                     quant_wmma_rep=q,
                     tdm_b_th=b,
+                    tdm_as_in_prologue=ap,
+                    iod_loc=lg,
                 )
         launch = self._launcher(
             tile_m=align_m,
-            producers=producers,
+            tokens=tokens,
             group_m=group_m,
             stage1_act=int(stage1_act),
             quant_wmma_rep=int(quant_wmma_rep),
-            block_runs=block_runs,
             tdm_b_th=b_th,
+            tdm_as_in_prologue=asp,
+            iod_loc=loc,
         )
         self._run(
             launch,
