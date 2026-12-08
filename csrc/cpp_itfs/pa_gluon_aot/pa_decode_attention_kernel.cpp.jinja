@@ -10,7 +10,7 @@ void {{func_name}}(void* exp_sums_ptr,           // [num_seqs, num_kv_heads, max
                     void* value_cache_ptr,        // [num_blocks, num_kv_heads, head_size, kv_block_size] or [num_blocks, num_kv_heads, kv_block_size // x, head_size, x]
                     void* block_tables_ptr,       // [num_seqs, max_num_blocks_per_seq]
                     void* sequence_lengths_ptr,   // [num_seqs]
-                    double softmax_scale,
+                    float softmax_scale,
                     void* query_scale,            // [num_seqs, query_length, num_kv_heads, query_group_size, 1](per-token) or [1](per-tensor) or None
                     void* key_scale,              // [num_blocks, num_kv_heads, kv_block_size, 1]
                     void* value_scale,            // [num_blocks, num_kv_heads, kv_block_size, 1]
@@ -57,7 +57,7 @@ void {{func_name}}(void* exp_sums_ptr,           // [num_seqs, num_kv_heads, max
                     void* value_cache_ptr,        // [num_blocks, num_kv_heads, head_size, kv_block_size] or [num_blocks, num_kv_heads, kv_block_size // x, head_size, x]
                     void* block_tables_ptr,       // [num_seqs, max_num_blocks_per_seq]
                     void* sequence_lengths_ptr,   // [num_seqs]
-                    double softmax_scale,
+                    float softmax_scale,
                     void* query_scale,            // [num_seqs, query_length, num_kv_heads, query_group_size, 1](per-token) or [1](per-tensor) or None
                     void* key_scale,              // [num_blocks, num_kv_heads, kv_block_size, 1]
                     void* value_scale,            // [num_blocks, num_kv_heads, kv_block_size, 1]
