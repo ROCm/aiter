@@ -3364,6 +3364,9 @@ void
         return;
     }}
     AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
+    // splitk_reduce_kernel runs one grid.y block per output row.
+    AITER_CHECK((int64_t)batch * M <= 65535,
+                "{k.name}: split-K reduce requires batch * M <= 65535 (M=", M, " batch=", batch, ")");
     const int padded_m = tm * {bm}, padded_n = tn * {bn};
     const size_t partial_numel = (size_t)S * batch * padded_m * padded_n;
     // splitk_reduce_kernel addresses the partials (and, smaller, Y) through 32-bit

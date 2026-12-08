@@ -765,6 +765,16 @@ def check_plain_python_contract():
     _raises("split-K reduce", plan, 503, 32768, 16384, 512, 1, 2)
     _raises("split-K reduce", plan, 503, 32769, 65536, 512, 1, 2)
     assert plan(503, 16384, 16384, 512, 1, 2)[0] == 2
+    # The split-K reduce runs one grid.y block per output row: batch * M <= 65535.
+    rows = "batch * M <= 65535"
+    _raises(rows, plan, 503, 65537, 128, 512, 1, 2)
+    _raises(rows, plan, 503, 32768, 128, 512, 2, 2)
+    _raises(rows, pick, 65537, 128, 512, 1, split_k=2)
+    _raises(rows, pick, 32768, 128, 512, 2, split_k=2)
+    assert plan(503, 65535, 128, 512, 1, 2)[0] == 2
+    assert plan(503, 65537, 128, 512, 1, 0) == (1, 0)
+    assert kids[pick(65535, 128, 512, 1, split_k=2)].kernel_tag == small
+    pick(65537, 128, 512, 1)
 
     # Operand dtype and id types, checked before the fp4x2 view / int().
     M, N, K = 32, 64, 256

@@ -27,7 +27,8 @@ is calibrated on CU256 only): 100-105 persistent, 110-115 one
 tile per block, 130 persistent without M/N boundary handling (the pre-compiled
 2x2 pipeline, ``gen_co/gfx950/a4w4``), 500-504 the JIT-built 1x4 small-tile pipeline
 (split-K through ``split_k`` and a Torch workspace; the fp32 partials must stay
-below 4 GiB, the range the shared split-K reduce kernel addresses). Launched
+below 4 GiB, the range the shared split-K reduce kernel addresses, and
+batch * M <= 65535, one reduce block per output row). Launched
 through ``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="plain"``) or
 :func:`gemm_afp4wfp4_opus`.
 
@@ -60,6 +61,8 @@ _INT32_MAX = 2**31 - 1
 # splitk_reduce_kernel (splitk_reduce_gfx950.cuh) addresses the fp32 partials
 # through one 32-bit buffer range.
 _SPLITK_PARTIAL_BYTES_MAX = 2**32 - 1
+# ... and runs one grid.y block per output row (batch * M of them).
+_SPLITK_REDUCE_ROWS_MAX = 65535
 
 
 # ---- Low-level backend -------------------------------------------------------
@@ -141,6 +144,12 @@ def _a4w4_plan(
             )
         if S == 1:
             return 1, 0
+        if batch * M > _SPLITK_REDUCE_ROWS_MAX:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: split_k={S} needs batch * M <= "
+                f"{_SPLITK_REDUCE_ROWS_MAX} (one split-K reduce block per output "
+                f"row), got M={M} batch={batch}; do not split K"
+            )
         padded = _cdiv(M, inst.B_M) * inst.B_M * _cdiv(N, inst.B_N) * inst.B_N
         if 4 * S * batch * padded > _SPLITK_PARTIAL_BYTES_MAX:
             raise ValueError(

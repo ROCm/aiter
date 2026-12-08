@@ -40,7 +40,7 @@ from ..gemm_op_common import (
     with_mxscale_w_scale_block,
 )
 from ._arch import GFX942, GFX950, GFX1250
-from .gemm_op_a4w4 import _check_a4w4_shape
+from .gemm_op_a4w4 import _SPLITK_REDUCE_ROWS_MAX, _check_a4w4_shape
 from .launch_plan import (
     A16W16LaunchPlan,
     _get_cached_a8w8_mxscale_bmm_plan,
@@ -1089,9 +1089,16 @@ def a4w4_heuristic_kid(
     ``split_k`` > 1 (the caller splits K that many ways): only the small-tile kids
     split K, so the .co kids are not candidates. Their estimate then counts
     split_k blocks per tile, each over K / split_k; this extension of the model is
-    not calibrated (the fit above is for unsplit launches).
+    not calibrated (the fit above is for unsplit launches). They share one split-K
+    reduce kernel, which takes batch * M <= 65535 rows: more raises here.
     """
     _check_a4w4_shape(M, N, K, batch)
+    if split_k > 1 and batch * M > _SPLITK_REDUCE_ROWS_MAX:
+        raise ValueError(
+            f"no OPUS a4w4 kid splits K for M={M} batch={batch}: split_k={split_k} "
+            f"needs batch * M <= {_SPLITK_REDUCE_ROWS_MAX} (one split-K reduce "
+            "block per output row); do not split K"
+        )
     kids = get_registry("a4w4", gfx, cu_num)
     if not kids:
         raise ValueError(
