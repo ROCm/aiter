@@ -580,7 +580,8 @@ def test_fmoe(
         a2_scale = None
     else:
         if static_a2_scale is not None:
-            out1_ref_for_quant = torch.clamp(out1_ref, -448.0, 448.0)
+            clamp_bound = 448.0 * static_a2_scale
+            out1_ref_for_quant = torch.clamp(out1_ref, -clamp_bound, clamp_bound)
         else:
             out1_ref_for_quant = out1_ref
         a2_qt, a2_scale = torch_quant(
