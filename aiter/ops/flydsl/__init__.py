@@ -107,6 +107,14 @@ _LAZY_IMPORTS = {
     "flydsl_mhc_seam": (".mhc_seam_kernels", "flydsl_mhc_seam"),
     "flydsl_mhc_seam_pack_fn": (".mhc_seam_kernels", "flydsl_mhc_seam_pack_fn"),
     "flydsl_mla_reduce_v1": (".mla_reduce_kernels", "flydsl_mla_reduce_v1"),
+    "flydsl_mla_sparse_prefill_v41": (
+        ".sparse_mla_v41",
+        "flydsl_mla_sparse_prefill_v41",
+    ),
+    "flydsl_mla_sparse_prefill_v41_supported": (
+        ".sparse_mla_v41",
+        "flydsl_mla_sparse_prefill_v41_supported",
+    ),
     "flydsl_moe_stage1": (".moe_kernels", "flydsl_moe_stage1"),
     "flydsl_moe_stage2": (".moe_kernels", "flydsl_moe_stage2"),
     "flydsl_pa_mqa_logits_fp4": (
@@ -339,6 +347,8 @@ __all__ = [
     "flydsl_mhc_seam",
     "flydsl_mhc_seam_pack_fn",
     "flydsl_mla_reduce_v1",
+    "flydsl_mla_sparse_prefill_v41",
+    "flydsl_mla_sparse_prefill_v41_supported",
     "flydsl_moe_stage1",
     "flydsl_moe_stage2",
     "flydsl_pa_mqa_logits_fp4",

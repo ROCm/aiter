@@ -23,6 +23,7 @@ a bad argument raises ValueError.
 
 import functools
 import math
+import os
 import struct
 from numbers import Real
 from typing import NamedTuple
@@ -53,6 +54,10 @@ MD_NAME = "module_mla_sparse_prefill_asm"
 
 # Baked into the asm code object.
 _ASM_HEADS = 128
+
+# Opt-in: the gfx950 fp8 v4.1 path runs the FlyDSL kernel
+# (aiter.ops.flydsl.sparse_mla_v41) for the calls it covers; the rest keep opus.
+_FLYDSL_V41 = os.environ.get("AITER_FLYDSL_MLA_SPARSE_V41", "0") == "1"
 
 
 def _check_backend(op: str, backend: str | None, backends: tuple) -> None:
@@ -674,6 +679,22 @@ def _v41_tensor_layout(q, q_scale, unified_kv, unified_kv_scale, kv, kv_scale):
     return "contiguous" if all(t.is_contiguous() for t in tensors) else "row_strided"
 
 
+@functools.cache
+def _flydsl_v41():
+    """The FlyDSL v4.1 entry points, or None (warned once) when FlyDSL is unusable."""
+    try:
+        from .flydsl.sparse_mla_v41 import (
+            flydsl_mla_sparse_prefill_v41,
+            flydsl_mla_sparse_prefill_v41_supported,
+        )
+    except ImportError as exc:
+        logger.warning(
+            f"AITER_FLYDSL_MLA_SPARSE_V41: FlyDSL is unavailable ({exc}); using opus"
+        )
+        return None
+    return flydsl_mla_sparse_prefill_v41_supported, flydsl_mla_sparse_prefill_v41
+
+
 def _opus_sparse_prefill_v41(
     q,
     q_scale,
@@ -729,6 +750,10 @@ def _opus_sparse_prefill_v41(
         kv_indptr_extend,
         attn_sink,
     )
+    if _FLYDSL_V41 and gfx == "gfx950" and prefix_dtype == dtypes.fp8:
+        flydsl = _flydsl_v41()
+        if flydsl is not None and flydsl[0](*args, softmax_scale, num_kv_splits, out):
+            return flydsl[1](*args, softmax_scale, out, num_kv_splits)
     nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
     fit = _opus_split_fit(gfx, variant, h)
     num_kv_splits = _kv_splits(num_kv_splits, fit, n, h, nnz)
