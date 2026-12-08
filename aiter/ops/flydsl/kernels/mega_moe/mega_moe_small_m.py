@@ -945,7 +945,8 @@ def compile_mega_moe_stage1(
     a_dtype: str = "fp8", act: str = "silu", v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256),
     n_major: int = 0, comb_fp8_flat: bool = False,
     local_counts: bool = False, g1_pair: bool = False, g2_wide_fp8: bool = False,
-    n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False,
+    n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False, g2_steal: bool = False,
+    g2_cut_last: bool = False,
 ):
     arch = get_gfx_runtime()
     if arch != "gfx950":
@@ -1070,7 +1071,8 @@ def compile_mega_moe_stage1(
         shared_add=bool(v41_shared), hot_reducers=int(comb_hot_reducers))
     # The GEMM2 scratch words (the claim result, the plan word) are written while GEMM1 runs: past its A buffers.
     g2_scratch_off = max(g2_lay["bytes"], g1_a_bytes)
-    lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + 16 + 15) // 16 * 16)
+    # g2_steal: 8 words past the scratch words (the XCDs' unclaimed GEMM2 units).
+    lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + 16 + (32 if g2_steal else 0) + 15) // 16 * 16)
     # The shared units run before and after the routed work, in the pool.
     if v41_shared:
         lds_pool_bytes = max(lds_pool_bytes, v41_shared_lds_bytes(model_dim=model_dim, inter_dim=inter_dim,
@@ -1119,6 +1121,18 @@ def compile_mega_moe_stage1(
     # weights of such grouped units through the cache. A reordering of the units: every tile computes as before.
     # bf16_rows_always (FusedStage1Knobs.bf16_rows_always): every rank sends BF16 GEMM2 rows.
     assert 0 <= en_order < 8, "en_order takes bits 1, 2 and 4"
+    # g2_steal (FusedStage2Knobs.g2_steal): an XCD's claim word counts its own CTAs' claims in its low half and the
+    # other XCDs' GEMM2 claims from the back of its slice in its high half. Each half counts at most the slice's
+    # GEMM1 + GEMM2 units (about 2k at the largest small-input capacity, 512 rows a rank), well under 1 << 16.
+    G2_STEAL = bool(g2_steal)
+    assert not G2_STEAL or (G2_EARLY_K == 0 and N_MAJOR < 2 and not (en_order & 2)), (
+        "g2_steal: no early_k, n_major 2 or en_order bit 2")
+    # g2_cut_last (FusedStage2Knobs.g2_cut_last): an XCD claims the GEMM2 units of the m-tile its slice start cuts
+    # after its whole m-tiles. That m-tile's other part is the previous XCD's last GEMM1 work, so claimed first its
+    # units wait for it. A reordering of the slice's units: every unit computes as before.
+    G2_CUT_LAST = bool(g2_cut_last)
+    assert not G2_CUT_LAST or (G2_EARLY_K == 0 and N_MAJOR < 2 and not (en_order & 2)), (
+        "g2_cut_last: no early_k, n_major 2 or en_order bit 2")
 
     @fx.struct
     class SharedStorage:
@@ -1143,7 +1157,7 @@ def compile_mega_moe_stage1(
         f"{'_b16ra' if bf16_rows_always else ''}{f'_en{en_order}' if en_order else ''}"
         f"{f'_ek{G2_EARLY_K}p{G2_EARLY_P}' if G2_EARLY_K else ''}"
         f"{'_stw' if stream_w else ''}"
-        f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
+        f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}{'_g2s' if G2_STEAL else ''}{'_g2cl' if G2_CUT_LAST else ''}"
         f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}"
         f"{'_afp4' if a_fp4 else ''}"
         f"{'_px' if sh_prod_xcd else ''}"
@@ -1564,6 +1578,32 @@ def compile_mega_moe_stage1(
         def _cut_own(m):
             return (m == cut_lo) | (m == cut_hi)
 
+        def _xcd_slice(xc):
+            # (GEMM1 units, GEMM2 base, GEMM2 units) of XCD xc's slice.
+            lo = ((xc * total_work) // fx.Int32(8)) & fx.Int32(-cut_tiles)
+            hi = ((xc + fx.Int32(1)) * total_work) // fx.Int32(8) & fx.Int32(-cut_tiles)
+            g2b = (lo * fx.Int32(g2_n_blocks)) // fx.Int32(N_TILES)
+            return hi - lo, g2b, (hi * fx.Int32(g2_n_blocks)) // fx.Int32(N_TILES) - g2b
+
+        def _g2_pos(i, g2b, g2u):
+            # g2_cut_last: the slice position of its i-th GEMM2 unit: the whole m-tiles, then the units of the m-tile
+            # the slice start cuts (k), then those of the m-tile its end cuts (j). A bijection on [0, g2u).
+            k = g2u - g2u
+            if const_expr(G2_CUT_LAST):
+                head = g2b % fx.Int32(g2_n_blocks)
+                k = (head != fx.Int32(0)).select(fx.Int32(g2_n_blocks) - head, fx.Int32(0))
+                k = (k < g2u).select(k, g2u)
+                j = (g2b + g2u) % fx.Int32(g2_n_blocks)
+                j = (j < g2u - k).select(j, g2u - k)
+                full = g2u - j - k
+                i = (i < full).select(i + k, (i < full + k).select(i - full, i))
+            return i
+
+        steal_total = shard_work
+        if const_expr(G2_STEAL):
+            _sw, _g2b, _g2u = _xcd_slice(work_shard)
+            steal_total = shard_work + _g2u
+
         def _n_major_unit(unit, base, end, nt):
             # The unit at position ``unit - base`` of the n-major order of [base, end) (nt units an m-tile): its
             # whole m-tiles column by column, then the units of the m-tiles its ends cut.
@@ -1698,6 +1738,11 @@ def compile_mega_moe_stage1(
                                 a_work_head + fx.Int64(work_shard) * fx.Int64(64), fx.Int32(1)
                             )
                         )
+                # g2_steal: the high half counts the GEMM2 units other XCDs took from the back of the slice.
+                steal_back = fx.Int32(0)
+                if const_expr(G2_STEAL):
+                    steal_back = local_work >> fx.Int32(16)
+                    local_work = local_work & fx.Int32(0xFFFF)
                 # Count the previous tile of this CTA (its stores completed before the loop-end barrier)
                 # next to the work fetch, so the two atomics share one round trip.
                 if pend_m >= fx.Int32(0):
@@ -1722,7 +1767,11 @@ def compile_mega_moe_stage1(
                     fx.ptr_store(second, work2_ptr)
                 # The shard's GEMM2 units follow its GEMM1 units on the same counter: the fetch that ends
                 # GEMM1 is this CTA's first GEMM2 unit.
-                fx.ptr_store(local_work - shard_work, g2_scratch)
+                g2_first = local_work - shard_work
+                if const_expr(G2_STEAL):
+                    # Past the units taken from the back: no GEMM2 unit of the slice is left (g2_steal_none).
+                    g2_first = (local_work + steal_back < steal_total).select(g2_first, fx.Int32(1 << 20))
+                fx.ptr_store(g2_first, g2_scratch)
                 fx.ptr_store(Vec.from_elements([work], fx.Int32), work_scratch)
             fx.barrier()
             work = Vec(work_scratch_view.load())[0]
@@ -1863,10 +1912,20 @@ def compile_mega_moe_stage1(
         # GEMM2 waits for the plan CTA's flag (its first unit drops the L1 after its ready wait).
         if tid == fx.Int32(0):
             comm_ops.spin_until_shifted_eq_i64(_disp_ptr(DispatchSlot.PLAN_NV), launch_epoch, shift=32)
+        g2_own = fx.Int32(1)
         while g2_active:
             fx.barrier()
             if tid == fx.Int32(0):
-                if g2_fetch != fx.Int32(0):
+                if const_expr(G2_STEAL):
+                    if (g2_fetch != fx.Int32(0)) & (g2_own != fx.Int32(0)):
+                        raw = fx.Int32(comm_ops.atomic_add_agent(g2_head, fx.Int32(1)))
+                        own_f = raw & fx.Int32(0xFFFF)
+                        fx.ptr_store((own_f + (raw >> fx.Int32(16)) < steal_total).select(
+                            own_f - g2_claim_base, fx.Int32(1 << 20)), g2_scratch)
+                    if g2_own == fx.Int32(0):
+                        # (The scratch word holds the last steal's result.)
+                        fx.ptr_store(fx.Int32(1 << 20), g2_scratch)
+                elif g2_fetch != fx.Int32(0):
                     fx.ptr_store(fx.Int32(comm_ops.atomic_add_agent(g2_head, fx.Int32(1))) - g2_claim_base,
                         g2_scratch)
                 # GEMM1 wrote the unit's m-tile through this XCD's L2 (a cut m-tile: the other XCD wrote it back
@@ -1875,8 +1934,57 @@ def compile_mega_moe_stage1(
                 comm_ops.invalidate_l1()
             fx.barrier()
             g2_local = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(g2_scratch).ir_value()))
-            if g2_local < g2_units:
-                g2_u = g2_base + g2_local
+            g2_u = g2_base + g2_local
+            if const_expr(G2_CUT_LAST):
+                g2_u = g2_base + _g2_pos(g2_local, g2_base, g2_units)
+            g2_run = (g2_local < g2_units).select(fx.Int32(1), fx.Int32(0))
+            if const_expr(G2_STEAL):
+                # The slice has no unclaimed GEMM2 unit: take the last unclaimed one of the slice with the most
+                # (only a slice whose GEMM1 units are all claimed, so its last m-tiles are under way). The units
+                # are those the slice's CTAs would run: same tiles, same bits.
+                g2_own = g2_run
+                stolen = fx.Int32(-1)
+                if g2_local >= g2_units:
+                    if tid < fx.Int32(8):
+                        v_sw, _v_g2b, v_g2u = _xcd_slice(tid)
+                        v_raw = fx.Int32(comm_ops.atomic_add_agent(
+                            a_work_head + fx.Int64(tid) * fx.Int64(64), fx.Int32(0)))
+                        v_f = v_raw & fx.Int32(0xFFFF)
+                        v_left = v_sw + v_g2u - v_f - (v_raw >> fx.Int32(16))
+                        v_left = ((v_f >= v_sw) & (v_left > fx.Int32(0)) & (tid != work_shard)).select(
+                            v_left, fx.Int32(0))
+                        fx.ptr_store(v_left, lds_typed_ptr(fx.Int32(g2_scratch_off + 16) + tid * fx.Int32(4), T.i32,
+                            align=4))
+                    fx.barrier()
+                    if tid == fx.Int32(0):
+                        best = fx.Int32(0)
+                        best_v = fx.Int32(0)
+                        for vv in range_constexpr(8):
+                            left = fx.ptr_load(lds_typed_ptr(fx.Int32(g2_scratch_off + 16 + 4 * vv), T.i32, align=4))
+                            take = left > best
+                            best = take.select(left, best)
+                            best_v = take.select(fx.Int32(vv), best_v)
+                        res = fx.Int32(-1)
+                        if best > fx.Int32(0):
+                            b_sw, b_g2b, b_g2u = _xcd_slice(best_v)
+                            s_raw = fx.Int32(comm_ops.atomic_add_agent(
+                                a_work_head + fx.Int64(best_v) * fx.Int64(64), fx.Int32(1 << 16)))
+                            s_b = s_raw >> fx.Int32(16)
+                            s_ok = (s_b < b_g2u) & ((s_raw & fx.Int32(0xFFFF)) + s_b < b_sw + b_g2u)
+                            # A lost race (-2) looks again.
+                            res = s_ok.select(b_g2b + _g2_pos(b_g2u - fx.Int32(1) - s_b, b_g2b, b_g2u), fx.Int32(-2))
+                            if s_ok:
+                                # The unit's m-tile was written through the other XCD's L2 and written back
+                                # before its ready epoch (the last count's agent-scope release store), and no load
+                                # of this CU reaches it before _run_g2's ready wait: drop this XCD's non-coherent
+                                # L2 lines once here (none of the m-tile should be there), as the loop top does for L1.
+                                comm_ops.fence_agent_acquire()
+                        fx.ptr_store(res, g2_scratch)
+                    fx.barrier()
+                    stolen = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(g2_scratch).ir_value()))
+                    g2_u = stolen
+                    g2_run = (stolen >= fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+            if g2_run != fx.Int32(0):
                 g2_cw = None
                 g2_pos = g2_u
                 if const_expr(N_MAJOR > 1):
@@ -1894,6 +2002,8 @@ def compile_mega_moe_stage1(
                 g2_m = g2_u // fx.Int32(g2_n_blocks)
                 _run_g2(g2_m, g2_u - g2_m * fx.Int32(g2_n_blocks), g2_cw)
             g2_active = g2_local < g2_units
+            if const_expr(G2_STEAL):
+                g2_active = (g2_run != fx.Int32(0)) | (stolen == fx.Int32(-2))
             g2_fetch = fx.Int32(1)
 
         def reset_running_addr():
@@ -2021,6 +2131,8 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
         # (Passed only when set: the other configs keep their kernels' cache keys.)
         **({"bf16_rows_always": True} if k1.bf16_rows_always else {}),
         **({"en_order": k1.en_order} if k1.en_order else {}),
+        **({"g2_steal": True} if k2.g2_steal else {}),
+        **({"g2_cut_last": True} if k2.g2_cut_last else {}),
     )
     # fmt: on
 
