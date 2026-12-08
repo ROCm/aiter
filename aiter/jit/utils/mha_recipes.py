@@ -1,20 +1,39 @@
+# ck-tile fmha generate.py target for each gfx9 build arch that has a
+# validated CK FMHA kernel set. Keep this list explicit: an arch that is not
+# in the list keeps the generate.py default.
+_CK_FMHA_GFX9_TARGETS = {
+    "gfx942": "gfx942",
+    "gfx950": "gfx950",
+}
+
+
 def _ck_targets_flag() -> str:
-    """Return ``--targets <runtime arch>`` when the runtime GPU is not gfx9.
+    """Return the ``--targets`` option for ck-tile's fmha ``generate.py``.
 
     ck-tile's ``generate.py`` defaults to ``--targets gfx9,gfx950``, so any
     non-gfx9 host (gfx10/11/12) ends up with an empty kernel set and ``mha_fwd``
-    fails at dispatch with "invalid argument for fmha_fwd". For gfx9 hosts we
-    keep the default (covers both gfx942 and gfx950 like before).
+    fails at dispatch with "invalid argument for fmha_fwd". For these hosts,
+    return the runtime arch.
+
+    On gfx9, the default also generates the instances of the gfx9 target that
+    is not built. hipcc compiles only for the build archs (GPU_ARCHS, or the
+    detected arch for "native"), so these instances cannot run, but they add
+    build time. When all build archs are in ``_CK_FMHA_GFX9_TARGETS``, return
+    only their targets. For other build archs, keep the default.
     """
     try:
-        from chip_info import get_gfx
+        from chip_info import get_gfx, get_gfx_list
 
         gfx = get_gfx()
+        build_archs = get_gfx_list()
     except Exception:  # noqa: BLE001
         return ""
-    if gfx.startswith("gfx9"):
+    if not gfx.startswith("gfx9"):
+        return f" --targets {gfx}"
+    targets = [_CK_FMHA_GFX9_TARGETS.get(arch) for arch in build_archs]
+    if not targets or None in targets:
         return ""
-    return f" --targets {gfx}"
+    return " --targets " + ",".join(dict.fromkeys(targets))
 
 
 def compose_mha_fwd_variant_suffix_and_filter(
