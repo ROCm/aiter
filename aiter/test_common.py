@@ -82,9 +82,19 @@ def perftest(
                 # from the profiling call.
                 if wanted > 1 and 2 * passed <= free_memory:
                     pristine = copy.deepcopy((args, kwargs))
-                iter_used_memory, inputSize, _, _ = device_memory_profiling(
-                    func, *args, **kwargs
-                )
+                profile = None
+                try:
+                    profile = device_memory_profiling(func, *args, **kwargs)
+                except RuntimeError as e:
+                    if pristine is None or not _is_oom(e):
+                        raise
+                # The snapshot took what the call needed, so size it without one, as
+                # main does. Outside the except, so the failed call's frames are freed.
+                if profile is None:
+                    pristine = None
+                    torch.cuda.empty_cache()
+                    profile = device_memory_profiling(func, *args, **kwargs)
+                iter_used_memory, inputSize, _, _ = profile
                 # The timed loop ends on the caller's tensors, and that output is what
                 # gets validated, so it must not keep what the sizing call wrote.
                 if pristine is not None:
@@ -280,6 +290,13 @@ def _device_tensor_bytes(args, kwargs, device_index=None):
 
 _warned_unrotatable = set()
 _warned_memory_capped = set()
+
+
+def _is_oom(exc):
+    """The test `mp_tuner` uses to label a candidate `oom_runtime`."""
+    return isinstance(exc, torch.cuda.OutOfMemoryError) or (
+        "out of memory" in str(exc).lower()
+    )
 
 
 def _func_label(func):

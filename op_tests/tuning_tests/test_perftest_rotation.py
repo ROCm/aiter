@@ -7,6 +7,7 @@ Run: python3 -m unittest op_tests.tuning_tests.test_perftest_rotation -v
 """
 
 import copy
+import gc
 import types
 import unittest
 from unittest.mock import patch
@@ -352,6 +353,54 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
                     perftest(num_iters=40)(lambda x, out: out.copy_(x))(x, out)
                 top_level = [c for c in spy.call_args_list if len(c.args) == 1]
                 self.assertEqual(len(top_level), deepcopies)
+
+    def _size_with(self, fail):
+        """Run perftest with a sizing call that raises `fail(held)`, `held` being the
+        bytes allocated beyond the caller's own when it runs."""
+        x = torch.ones(16384, device="cuda")
+        out = torch.zeros_like(x)
+        benchmark_cache.llc_flush_buffer(torch.cuda.current_device())
+        # Earlier tests leave tensors in cycles, freed whenever the collector runs.
+        gc.collect()
+        baseline = torch.cuda.memory_allocated()
+        held = []
+        real = device_memory_profiling
+
+        def sizing(func, *args, **kwargs):
+            gc.collect()
+            held.append(torch.cuda.memory_allocated() - baseline)
+            error = fail(held[-1])
+            if error is not None:
+                raise error
+            return real(func, *args, **kwargs)
+
+        # 128 KiB passed against a 256 KiB LLC wants four slots, so a snapshot is taken.
+        with (
+            patch.object(test_common, "flush_llc"),
+            patch.object(test_common, "llc_bytes", return_value=256 << 10),
+            patch.object(test_common, "device_memory_profiling", side_effect=sizing),
+        ):
+            perftest(num_iters=8)(lambda x, out: out.copy_(x))(x, out)
+        self.assertTrue(torch.equal(out, x))
+        return held
+
+    def test_sizing_call_oom_retries_without_the_snapshot(self):
+        # The workspace fits only while no snapshot is held, as on main.
+        def fail(held):
+            if held:
+                return torch.cuda.OutOfMemoryError("HIP out of memory")
+
+        held = self._size_with(fail)
+        self.assertEqual(len(held), 2)
+        self.assertGreater(held[0], 0)
+        self.assertEqual(held[1], 0)
+
+    def test_other_sizing_errors_are_not_retried(self):
+        def fail(held):
+            return RuntimeError("invalid argument")
+
+        with self.assertRaisesRegex(RuntimeError, "invalid argument"):
+            self._size_with(fail)
 
     def test_flush_buffer_is_twice_the_llc_and_kept(self):
         device = torch.cuda.current_device()
