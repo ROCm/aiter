@@ -2601,6 +2601,8 @@ def mha_v4_kv_splits(
     which is how a dense call of those operands slices: every query tile walks every key,
     under its own merge constant.
     """
+    if not causal and causal_block != 1:
+        raise ValueError("causal_block sizes the causal mask; pass causal=True")
     work_groups = max(batch * query_heads * -(-query_length // _MHA_V4_Q_TILE), 1)
     cus = torch.cuda.get_device_properties(device).multi_processor_count
     if causal:

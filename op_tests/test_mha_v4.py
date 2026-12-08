@@ -4403,6 +4403,11 @@ def test_mha_v4_dense_kv_slices_auto_follows_the_grid(
     assert picked == [mxfp4, mxfp8], picked
 
 
+def test_mha_v4_kv_splits_refuses_causal_block_without_causal():
+    with expect_raises(ValueError, match="pass causal=True"):
+        mha_v4_kv_splits(1, 4096, 16, 4096, causal_block=4096)
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 @parametrize("recipe", ["mxfp4", "mxfp6", "mxfp8"])
 def test_mha_v4_mx_hd256_kv_splits_auto_slices_what_it_can(recipe):
