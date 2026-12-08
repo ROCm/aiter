@@ -72,7 +72,8 @@ jobs:
     if: >-
       needs.ci-gate.outputs.should_run == 'true' &&
       (!github.event.pull_request || github.event.pull_request.draft == false) &&
-      github.event.action != 'labeled'
+      github.event.action != 'labeled' &&
+      github.ref == 'refs/heads/main'
     name: OPUS Tests (${{ matrix.runner == 'linux-aiter-oci-mi300x-1' && 'MI300X' || 'MI350X DPX' }})
     needs: [ci-gate, check-signal, ci_config]
     env:
@@ -80,7 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(github.ref == 'refs/heads/main' && '["linux-aiter-do-mi350x-dpx-1","linux-aiter-oci-mi300x-1"]' || '["linux-aiter-do-mi350x-dpx-1"]') }}
+        runner: ["linux-aiter-oci-mi300x-1"]
     runs-on: ${{ matrix.runner }}
     container:
       image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
@@ -134,3 +135,120 @@ jobs:
           path: latest_test.log
           if-no-files-found: warn
           retention-days: 7
+
+  opus-docker:
+    if: >-
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (!github.event.pull_request || github.event.pull_request.draft == false) &&
+      github.event.action != 'labeled'
+    name: OPUS Tests (${{ matrix.runner == 'linux-aiter-oci-mi300x-1' && 'MI300X' || 'MI350X DPX' }})
+    needs: [ci-gate, check-signal, ci_config]
+    env:
+      DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ["linux-aiter-do-mi350x-dpx-1"]
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Docker login
+        if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
+        env:
+          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
+          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+        run: |
+          for attempt in 1 2 3; do
+            if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
+              echo "Docker login succeeded on attempt ${attempt}"
+              exit 0
+            fi
+            echo "Docker login attempt ${attempt} failed"
+            if [ "${attempt}" != 3 ]; then
+              sleep 10
+            fi
+          done
+          echo "Docker login failed after 3 attempts, continuing anyway"
+          exit 0
+      - name: Run the container
+        run: |
+          set -ex
+          echo "Starting container: aiter_opus_test"
+
+          if [ -f "/etc/podinfo/gha-render-devices" ]; then
+            DEVICE_FLAG=$(cat /etc/podinfo/gha-render-devices)
+          else
+            DEVICE_FLAG="--device /dev/dri"
+          fi
+          echo "Using GPU device flags: ${DEVICE_FLAG}"
+
+          docker run -dt \
+          --device=/dev/kfd $DEVICE_FLAG \
+          --shm-size=16G \
+          --network=host \
+          --group-add $(getent group render | cut -d: -f3) \
+          --group-add $(getent group video | cut -d: -f3) \
+          -v "${{ github.workspace }}:/workspace" \
+          -w /workspace \
+          --name aiter_opus_test \
+          ${{ env.DOCKER_IMAGE }}
+
+      - name: Show OPUS test environment
+        run: |
+          set -ex
+          docker exec \
+          -w /workspace \
+          aiter_opus_test \
+          bash -lc "python3 -c \"import torch; print(torch.__version__)\" && hipcc --version"
+
+      - name: Verify DPX 1-GPU visibility
+        if: ${{ matrix.runner == 'linux-aiter-do-mi350x-dpx-1' }}
+        run: |
+          set -euo pipefail
+          docker exec \
+          -w /workspace \
+          aiter_opus_test \
+          bash -lc '
+            set -euo pipefail
+            echo "=== /dev/dri render devices ==="
+            ls -l /dev/dri/renderD* || true
+            python3 - <<'"'"'PY'"'"'
+          import torch
+
+          count = torch.cuda.device_count()
+          print(f"torch.cuda.is_available={torch.cuda.is_available()}")
+          print(f"torch.cuda.device_count={count}")
+          for idx in range(count):
+              print(f"torch.cuda.device[{idx}]={torch.cuda.get_device_name(idx)}")
+          if count != 1:
+              raise SystemExit(f"Expected exactly 1 visible GPU on DPX 1-GPU runner, got {count}")
+          PY
+          '
+
+      - name: OPUS tests
+        timeout-minutes: 30
+        run: |
+          set -ex
+          docker exec \
+          -w /workspace \
+          aiter_opus_test \
+          bash -lc "set -o pipefail && ./op_tests/opus/run_tests.sh 2>&1 | tee latest_test.log"
+
+      - name: Upload OPUS test logs
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: opus-test-log-${{ matrix.runner }}
+          path: latest_test.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Cleanup container
+        if: always()
+        run: |
+          docker rm -f aiter_opus_test || true

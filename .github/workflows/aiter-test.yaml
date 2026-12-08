@@ -578,6 +578,7 @@ jobs:
     outputs:
       shard_count: 8
       standard_matrix: ${{ steps.standard_matrix.outputs.matrix }}
+      standard_docker_matrix: ${{ steps.standard_matrix.outputs.docker_matrix }}
       expected_standard_runners: ${{ steps.standard_matrix.outputs.expected_runners }}
     steps:
       - name: Checkout code
@@ -623,18 +624,28 @@ jobs:
           if run_mi300x:
               runners.append(("linux-aiter-oci-mi300x-1", "MI300X"))
 
-          matrix = [
-              {
-                  "runner": runner,
-                  "label": label,
-                  "shard_total": 8,
-                  "shard_idx": shard_idx,
-              }
-              for runner, label in runners
-              for shard_idx in range(8)
-          ]
+          def build(selected):
+              return [
+                  {
+                      "runner": runner,
+                      "label": label,
+                      "shard_total": 8,
+                      "shard_idx": shard_idx,
+                  }
+                  for runner, label in selected
+                  for shard_idx in range(8)
+              ]
+
+          # MI300 runners start the job as a container; the other runner
+          # pools still use the Docker daemon, so they run in a separate job.
+          matrix = build([r for r in runners if r[0] == "linux-aiter-oci-mi300x-1"])
+          docker_matrix = build([r for r in runners if r[0] != "linux-aiter-oci-mi300x-1"])
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               print(f"matrix={json.dumps(matrix, separators=(',', ':'))}", file=f)
+              print(
+                  f"docker_matrix={json.dumps(docker_matrix, separators=(',', ':'))}",
+                  file=f,
+              )
               print(
                   "expected_runners="
                   + " ".join(runner for runner, _label in runners),
@@ -736,7 +747,8 @@ jobs:
     if: >-
       needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x')
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x') &&
+      needs.split_aiter_tests.outputs.standard_matrix != '[]'
     name: Standard Tests (1 GPU)
     needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
     env:
@@ -1087,6 +1099,428 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  standard-docker:
+    if: >-
+      needs.ci-gate.outputs.should_run == 'true' &&
+      needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x') &&
+      needs.split_aiter_tests.outputs.standard_docker_matrix != '[]'
+    name: Standard Tests (1 GPU, Docker runners)
+    needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
+    env:
+      DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
+      TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.split_aiter_tests.outputs.standard_docker_matrix) }}
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Network preflight before Aiter test artifact downloads
+        if: ${{ startsWith(runner.name, 'linux-aiter-mi35x-1-') }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set +e
+
+          echo "=== Runner info ==="
+          echo "RUNNER_NAME=${RUNNER_NAME}"
+          echo "RUNNER_OS=${RUNNER_OS}"
+          echo "hostname=$(hostname -f 2>/dev/null || hostname)"
+          date -u
+
+          echo "=== DNS check ==="
+          getent hosts github.com || true
+          getent hosts api.github.com || true
+          getent hosts productionresultssa4.blob.core.windows.net || true
+          getent hosts productionresultssa8.blob.core.windows.net || true
+
+          echo "=== GitHub and Azure Blob connectivity check ==="
+          for url in \
+            https://api.github.com/rate_limit \
+            https://github.com/ROCm/aiter \
+            https://productionresultssa4.blob.core.windows.net/ \
+            https://productionresultssa8.blob.core.windows.net/
+          do
+            curl -L -o /dev/null -sS \
+              --connect-timeout 10 \
+              --max-time 30 \
+              -w "url=${url} code=%{http_code} dns=%{time_namelookup}s connect=%{time_connect}s tls=%{time_appconnect}s ttfb=%{time_starttransfer}s total=%{time_total}s speed=%{speed_download}B/s\n" \
+              "$url" || true
+          done
+
+      - name: Download test shard lists
+        id: download_aiter_shards
+        uses: actions/download-artifact@v8
+        timeout-minutes: 15
+        with:
+          name: aiter_shards
+
+      - name: List test shard files
+        run: |
+          ls -l aiter_shard_*.list
+
+      - name: Export test file list for this shard as env
+        id: set_shard_files
+        run: |
+          echo "AITER_TEST=$(cat aiter_shard_${{ matrix.shard_idx }}.list)" >> $GITHUB_ENV
+          echo "$AITER_TEST"
+
+      - name: Restore Aiter wheel cache
+        id: restore_aiter_wheel
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
+        with:
+          path: aiter_wheels
+          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+
+      - name: Download Aiter wheel artifact
+        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true'
+        id: download_aiter_wheel
+        uses: actions/download-artifact@v8
+        timeout-minutes: 30
+        continue-on-error: true
+        with:
+          name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py3.12
+          path: aiter_wheels
+
+      - name: Retry Download Aiter wheel artifact
+        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel.outcome == 'failure'
+        id: retry_aiter_wheel
+        uses: actions/download-artifact@v8
+        timeout-minutes: 30
+        with:
+          name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py3.12
+          path: aiter_wheels
+
+      - name: Ensure zstd for Triton wheel cache
+        if: ${{ runner.os == 'Linux' }}
+        run: ./.github/scripts/ensure_zstd.sh
+
+      - name: Restore Triton wheel cache
+        id: restore_triton_wheel
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
+        with:
+          path: triton_wheels
+          key: ${{ needs.prepare_triton_wheel.outputs.cache_key }}
+
+      - name: Download Triton wheel artifact
+        if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
+        id: download_triton_wheel
+        uses: actions/download-artifact@v8
+        timeout-minutes: 30
+        continue-on-error: true
+        with:
+          name: ${{ env.TRITON_WHEEL_ARTIFACT_NAME }}
+          path: triton_wheels
+
+      - name: Resolve CK submodule SHA
+        id: ck_submodule
+        if: ${{ github.event_name != 'schedule' }}
+        run: |
+          set -euo pipefail
+          ck_path="3rdparty/composable_kernel"
+          ck_sha="$(git ls-tree HEAD "${ck_path}" | awk '{print $3}')"
+          if [ -z "${ck_sha}" ]; then
+            echo "::error::Unable to resolve CK submodule SHA"
+            exit 1
+          fi
+          echo "path=${ck_path}" >> "$GITHUB_OUTPUT"
+          echo "sha=${ck_sha}" >> "$GITHUB_OUTPUT"
+          echo "CK submodule SHA: ${ck_sha}"
+
+      - name: Clear CK submodule checkout
+        if: ${{ github.event_name != 'schedule' }}
+        run: |
+          rm -rf 3rdparty/composable_kernel .git/modules/3rdparty/composable_kernel
+
+      - name: Restore CK submodule cache
+        id: restore_ck_submodule
+        if: ${{ github.event_name != 'schedule' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
+        with:
+          path: |
+            .git/modules/3rdparty/composable_kernel
+            3rdparty/composable_kernel
+          key: ${{ runner.os }}-ck-submodule-${{ steps.ck_submodule.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-ck-submodule-${{ steps.ck_submodule.outputs.sha }}-
+
+      - name: Speedtest after Aiter test cache or artifact download failure
+        if: ${{ always() && startsWith(runner.name, 'linux-aiter-mi35x-1-') && (steps.download_aiter_shards.outcome == 'failure' || steps.restore_aiter_wheel.outcome == 'failure' || steps.retry_aiter_wheel.outcome == 'failure' || steps.restore_triton_wheel.outcome == 'failure' || steps.download_triton_wheel.outcome == 'failure' || steps.restore_ck_submodule.outcome == 'failure') }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set +e
+
+          echo "=== Runner info ==="
+          echo "RUNNER_NAME=${RUNNER_NAME}"
+          echo "RUNNER_OS=${RUNNER_OS}"
+          echo "hostname=$(hostname -f 2>/dev/null || hostname)"
+          date -u
+
+          echo "=== speedtest-cli ==="
+          python3 -m pip install --user --disable-pip-version-check speedtest-cli || true
+          speedtest_bin="$(python3 -m site --user-base)/bin/speedtest-cli"
+          timeout 120 "$speedtest_bin" --simple --secure || true
+
+      - name: Docker login
+        if: ${{ !github.event.pull_request || !github.event.pull_request.head.repo.fork }}
+        env:
+          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
+          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+        run: |
+          for attempt in 1 2 3; do
+            if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
+              echo "Docker login succeeded on attempt ${attempt}"
+              exit 0
+            fi
+            echo "Docker login attempt ${attempt} failed"
+            if [ "${attempt}" != 3 ]; then
+              sleep 10
+            fi
+          done
+          echo "Docker login failed after 3 attempts, continuing anyway"
+          exit 0
+
+      - name: Run the container
+        run: |
+          set -ex
+          echo "Starting container: aiter_test"
+
+          if [ -f "/etc/podinfo/gha-render-devices" ]; then
+            DEVICE_FLAG=$(cat /etc/podinfo/gha-render-devices)
+          else
+            DEVICE_FLAG="--device /dev/dri"
+          fi
+
+          IMAGE_TAG=${{ env.DOCKER_IMAGE }}
+
+          docker run -dt \
+          --device=/dev/kfd $DEVICE_FLAG \
+          --shm-size=16G \
+          --network=host \
+          --group-add $(getent group render | cut -d: -f3) \
+          --group-add $(getent group video | cut -d: -f3) \
+          -e AITER_TEST="${AITER_TEST}" \
+          -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
+          -v "${{ github.workspace }}:/workspace" \
+          -w /workspace \
+          --name aiter_test \
+          $IMAGE_TAG
+
+      - name: Check GPU visibility
+        run: |
+          set -euo pipefail
+          if docker exec \
+            -w /workspace \
+            aiter_test \
+            bash -lc './.github/scripts/aiter_gpu_visibility_check.sh'; then
+            echo "GPU visibility check completed"
+          else
+            status=$?
+            echo "::warning::GPU visibility check failed with exit code ${status}; continuing"
+          fi
+
+      - name: Sync CK submodule
+        id: sync_ck_submodule
+        run: |
+          set -ex
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            echo "Nightly build: syncing latest CK from develop branch..."
+            git submodule set-branch --branch develop 3rdparty/composable_kernel
+            git submodule sync
+            git submodule update --init --recursive --remote --jobs 4
+          else
+            echo "Using pinned CK commit..."
+            ck_path="3rdparty/composable_kernel"
+            ck_sha="${{ steps.ck_submodule.outputs.sha }}"
+            git submodule sync "${ck_path}"
+            if [ "${{ steps.restore_ck_submodule.outcome }}" = "success" ] && \
+              [ -n "${{ steps.restore_ck_submodule.outputs.cache-hit }}" ] && \
+              git -C "${ck_path}" rev-parse --git-dir >/dev/null 2>&1 && \
+              git -C "${ck_path}" cat-file -e "${ck_sha}^{commit}" >/dev/null 2>&1; then
+              echo "Using restored CK submodule cache for ${ck_sha}"
+              echo "fetched=false" >> "$GITHUB_OUTPUT"
+              git -C "${ck_path}" checkout --detach "${ck_sha}"
+              git -C "${ck_path}" submodule update --init --recursive --depth 1 --jobs 4
+            else
+              echo "CK submodule cache miss or invalid restore; fetching ${ck_sha}"
+              rm -rf "${ck_path}" ".git/modules/${ck_path}"
+              git submodule update --init --recursive --depth 1 --jobs 4 "${ck_path}"
+              echo "fetched=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Save CK submodule cache
+        if: ${{ github.event_name != 'schedule' && steps.sync_ck_submodule.outputs.fetched == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .git/modules/3rdparty/composable_kernel
+            3rdparty/composable_kernel
+          key: ${{ runner.os }}-ck-submodule-${{ steps.ck_submodule.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Install Aiter wheel
+        run: |
+          set -euo pipefail
+          ls -lh aiter_wheels
+          shopt -s nullglob
+          wheels=(aiter_wheels/*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one Aiter wheel artifact, found ${#wheels[@]}"
+            exit 1
+          fi
+          AITER_WHEEL_PATH="/workspace/${wheels[0]}"
+          echo "Installing Aiter wheel: ${AITER_WHEEL_PATH}"
+          docker exec \
+          -w /workspace \
+          aiter_test \
+          bash -lc "
+            pip uninstall -y amd-aiter aiter || true
+            pip install -r requirements.txt
+            pip install --upgrade pandas pyzmq einops numpy==1.26.2
+            pip install --upgrade 'pybind11>=3.0.1'
+            pip install --upgrade 'ninja>=1.11.1'
+            pip install tabulate
+            pip install '${AITER_WHEEL_PATH}'
+            pip show amd-aiter
+          "
+
+      - name: Sync prebuilt kernels into source tree
+        run: |
+          set -euo pipefail
+          docker exec -i \
+          -w /workspace \
+          aiter_test \
+          python3 - <<'PY'
+          from importlib.metadata import distribution
+          from pathlib import Path
+          from shutil import copy2
+
+          dist = distribution("amd-aiter")
+          installed_jit = Path(dist.locate_file("aiter/jit")).resolve()
+          workspace_jit = Path("/workspace/aiter/jit").resolve()
+
+          kernels = sorted(installed_jit.glob("*.so"))
+          if not kernels:
+              raise SystemExit(f"No prebuilt kernels found in {installed_jit}")
+
+          workspace_jit.mkdir(parents=True, exist_ok=True)
+          for kernel in kernels:
+              copy2(kernel, workspace_jit / kernel.name)
+
+          # Source imports discover the FlyDSL cache under their own jit dir:
+          # JIT artifacts (<kernel>/*.pkl) and export_to_c AOT entries
+          # (aot/<fingerprint>/<cache>/*.o). Reuse the wheel's cache instead of
+          # compiling the CSV sweep again.
+          installed_cache = installed_jit / "flydsl_cache"
+          workspace_cache = workspace_jit / "flydsl_cache"
+          if installed_cache.is_dir() and not workspace_cache.exists():
+              workspace_cache.symlink_to(installed_cache, target_is_directory=True)
+              print(f"Linked FlyDSL cache from {installed_cache} to {workspace_cache}")
+
+          print(
+              f"Synced {len(kernels)} prebuilt kernels from {installed_jit} "
+              f"to {workspace_jit}"
+          )
+          PY
+
+      - name: Install triton
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
+        run: |
+          # Ensure install_triton.sh is available even when the PR branch
+          # was created before the script was added to main (#2959).
+          # The workflow file always comes from the base branch, so we
+          # materialize the script from the base ref when missing.
+          if [ ! -f .github/scripts/install_triton.sh ]; then
+            mkdir -p .github/scripts
+            curl -fsSL \
+              "https://raw.githubusercontent.com/${{ github.repository }}/${BASE_REF}/.github/scripts/install_triton.sh" \
+              -o .github/scripts/install_triton.sh
+            chmod +x .github/scripts/install_triton.sh
+          fi
+          docker exec -w /workspace aiter_test \
+            bash -c "./.github/scripts/install_triton.sh && pip show triton"
+
+      - name: Show Aiter version
+        run: |
+          set -ex
+          docker exec \
+          -w /workspace \
+          aiter_test \
+          bash -c "pip show amd-aiter || true"
+
+      - name: Tests
+        timeout-minutes: 120
+        env:
+          AITER_MOE_2STAGE_FULL_MATRIX: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+              && matrix.label == 'MI35X'
+              && 'true' || 'false' }}
+        run: |
+          set -ex
+          docker exec \
+          -w /workspace \
+          -e AITER_MOE_2STAGE_FULL_MATRIX \
+          aiter_test \
+          bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"
+
+      - name: Collect test logs
+        if: always()
+        run: |
+          echo "Collecting test logs..."
+          echo "Aiter Operator Tests Summary:" >> $GITHUB_STEP_SUMMARY
+          python3 ./.github/scripts/collect_logs.py latest_test.log >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload test logs
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: standard-test-log-${{ matrix.runner }}-shard-${{ matrix.shard_idx }}
+          path: |
+            latest_test.log
+            tuned_op_bench.csv
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload MoE 2-stage full matrix log
+        if: >-
+          always() &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          matrix.label == 'MI35X'
+        uses: actions/upload-artifact@v7
+        with:
+          name: moe-2stage-full-matrix-log-${{ github.run_id }}
+          path: full_matrix.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Cleanup container
+        if: always()
+        run: |
+          docker rm -f aiter_test || true
+          # Self-hosted runners are persistent: drop the registry credentials
+          # written by the "Docker login" step so they do not outlive this job
+          # (SEC-00837 / ROCM-26712).
+          docker logout || true
+
   standard-test-finish:
     if: >-
       always() &&
@@ -1095,7 +1529,7 @@ jobs:
       (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x')
     name: Standard Test Results
     runs-on: ubuntu-latest
-    needs: [detect_aiter_test_scope, ci-gate, split_aiter_tests, standard]
+    needs: [detect_aiter_test_scope, ci-gate, split_aiter_tests, standard, standard-docker]
     steps:
       - name: Download all test logs
         uses: actions/download-artifact@v8
@@ -1112,6 +1546,7 @@ jobs:
       - name: Summarize Standard Test Results
         env:
           STANDARD_RESULT: ${{ needs.standard.result }}
+          STANDARD_DOCKER_RESULT: ${{ needs['standard-docker'].result }}
           EXPECTED_RUNNERS: ${{ needs.split_aiter_tests.outputs.expected_standard_runners }}
         run: |
           set -euo pipefail
@@ -1135,7 +1570,13 @@ jobs:
             done
           done
 
-          if [ "${STANDARD_RESULT}" != "success" ]; then
+          standard_ok=true
+          for r in "${STANDARD_RESULT}" "${STANDARD_DOCKER_RESULT}"; do
+            if [ "${r}" != "success" ] && [ "${r}" != "skipped" ]; then
+              standard_ok=false
+            fi
+          done
+          if [ "${standard_ok}" != "true" ]; then
             echo "Standard tests did not all pass; Aiter Test Gate owns merge blocking for this workflow." >> "$GITHUB_STEP_SUMMARY"
           elif [ "${missing}" -eq 0 ]; then
             echo "All expected standard test logs were found." >> "$GITHUB_STEP_SUMMARY"
@@ -1492,7 +1933,7 @@ jobs:
       github.event.action != 'labeled' &&
       github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    needs: [detect_aiter_test_scope, ci-gate, standard]
+    needs: [detect_aiter_test_scope, ci-gate, standard, standard-docker]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -1671,6 +2112,7 @@ jobs:
       - prepare_triton_wheel
       - detect_multigpu_test_scope
       - standard
+      - standard-docker
       - multi-gpu
     steps:
       - name: Evaluate Aiter test gate
@@ -1691,6 +2133,9 @@ jobs:
           SPLIT_RESULT: ${{ needs.split_aiter_tests.result }}
           TRITON_RESULT: ${{ needs.prepare_triton_wheel.result }}
           STANDARD_RESULT: ${{ needs.standard.result }}
+          STANDARD_DOCKER_RESULT: ${{ needs['standard-docker'].result }}
+          STANDARD_MATRIX: ${{ needs.split_aiter_tests.outputs.standard_matrix }}
+          STANDARD_DOCKER_MATRIX: ${{ needs.split_aiter_tests.outputs.standard_docker_matrix }}
           MULTIGPU_RESULT: ${{ needs['multi-gpu'].result }}
         run: |
           set -euo pipefail
@@ -1748,7 +2193,15 @@ jobs:
 
           if [ "${RUN_TESTS}" = "true" ]; then
             check_result "split_aiter_tests" "${SPLIT_RESULT}"
+            # A job with no runners in its matrix is skipped on purpose.
+            if [ "${STANDARD_MATRIX}" = "[]" ] && [ "${STANDARD_RESULT}" = "skipped" ]; then
+              STANDARD_RESULT=success
+            fi
+            if [ "${STANDARD_DOCKER_MATRIX}" = "[]" ] && [ "${STANDARD_DOCKER_RESULT}" = "skipped" ]; then
+              STANDARD_DOCKER_RESULT=success
+            fi
             check_result "standard" "${STANDARD_RESULT}"
+            check_result "standard-docker" "${STANDARD_DOCKER_RESULT}"
           fi
 
           if [ "${multigpu_required}" = "true" ]; then
