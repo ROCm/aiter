@@ -607,6 +607,12 @@ def _build_launcher(
     return _launch
 
 
+def _grid_m(compact: bool, L: int, n_groups: int, max_seq_len: int) -> int:
+    if compact:
+        return L // BLOCK_M + n_groups
+    return (max_seq_len + BLOCK_M - 1) // BLOCK_M
+
+
 def _launch_grid(compact, grid_m, n_groups, n_blocks):
     if compact:
         return (grid_m, 1, n_blocks)
@@ -630,17 +636,7 @@ def _max_grid_dims(device_index: int) -> tuple[int, int, int]:
     return tuple(dims)
 
 
-def _check_launch(
-    *,
-    grid: tuple[int, int, int],
-    n_groups: int,
-    max_seq_len: int,
-    L: int,
-    K: int,
-    N: int,
-    compact: bool,
-    device_index: int,
-) -> None:
+def _check_grid(grid: tuple[int, int, int], compact: bool, device_index: int) -> None:
     if compact:
         names = (f"A.shape[0] // {BLOCK_M} + n_groups", "1", f"N / {BLOCK_N}")
     else:
@@ -664,6 +660,20 @@ def _check_launch(
             f"{workgroups} workgroups overflow the kernel's Int32 workgroup index "
             f"(max {_INT32_MAX})"
         )
+
+
+def _check_launch(
+    *,
+    grid: tuple[int, int, int],
+    n_groups: int,
+    max_seq_len: int,
+    L: int,
+    K: int,
+    N: int,
+    compact: bool,
+    device_index: int,
+) -> None:
+    _check_grid(grid, compact, device_index)
     if n_groups * N > _INT32_MAX:
         raise ValueError(
             f"n_groups * N = {n_groups * N} overflows the kernel's Int32 BIAS "
@@ -778,12 +788,7 @@ def jagged_dense_bmm(
     B = B.view(n_groups * K, N)
     block_k = int(block_k)
     compact = not uniform_seqlen
-    if compact:
-        # Slot-count bound from A.shape[0] >= SEQ_OFFSETS[-1]; reading
-        # SEQ_OFFSETS[-1] would need a host sync.
-        grid_m = A.shape[0] // BLOCK_M + n_groups
-    else:
-        grid_m = (max_seq_len + BLOCK_M - 1) // BLOCK_M
+    grid_m = _grid_m(compact, A.shape[0], n_groups, max_seq_len)
 
     with torch.cuda.device(A.device):
         n_xcd = get_num_xcds()

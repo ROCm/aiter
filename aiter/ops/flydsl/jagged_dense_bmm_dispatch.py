@@ -29,6 +29,9 @@ from .kernels.jagged_dense_bmm_gen import (
     ARCH_TRAITS,
     BLOCK_M,
     BLOCK_N,
+    _check_grid,
+    _grid_m,
+    _launch_grid,
     check_config,
     jagged_dense_bmm,
 )
@@ -218,6 +221,27 @@ def _validate(C, A, B, BIAS, SEQ_OFFSETS, n_groups: int, stream) -> tuple[int, i
     return N, K
 
 
+def _auto_dense_grid(
+    L: int, n_groups: int, N: int, max_seq_len: int, device_index: int
+) -> bool:
+    if max_seq_len <= BLOCK_M:
+        return True
+    dense_m = _grid_m(False, L, n_groups, max_seq_len)
+    compact_m = _grid_m(True, L, n_groups, max_seq_len)
+    if 2 * compact_m > dense_m * n_groups:
+        return True
+
+    n_blocks = N // BLOCK_N
+    _check_grid(_launch_grid(False, dense_m, n_groups, n_blocks), False, device_index)
+    try:
+        _check_grid(
+            _launch_grid(True, compact_m, n_groups, n_blocks), True, device_index
+        )
+    except ValueError:
+        return True
+    return False
+
+
 def jagged_dense_bmm_dispatched(
     C,
     A,
@@ -227,7 +251,7 @@ def jagged_dense_bmm_dispatched(
     n_groups: int,
     max_seq_len: int,
     stream=None,
-    uniform_seqlen: bool = True,
+    uniform_seqlen: bool | None = None,
     xcd_c: int | None = None,
     xcd_w: int | None = None,
     block_k: int | None = None,
@@ -247,18 +271,18 @@ def jagged_dense_bmm_dispatched(
         BIAS: ``(n_groups, N)`` or ``(n_groups * N,)`` bf16.
         SEQ_OFFSETS: ``(n_groups + 1,)`` int32 prefix sum of group lengths,
             read on the device only.
-        n_groups: In the dense grid, this must fit the device's grid z limit
-            (65536 on gfx942). The compact grid does not use z for groups.
-        max_seq_len: For the dense grid, must bound the longest group. This
-            bound is not checked, and too small a value can omit rows.
-            For the compact grid, this is only a tuning-table key.
+        n_groups: In dense or auto mode, this must fit the device's grid z
+            limit (65536 on gfx942). The compact grid uses z for N tiles.
+        max_seq_len: In dense or auto mode, must be positive for nonempty A
+            and bound the longest group. The bound is not checked.
+            In explicit compact mode, this is only a tuning-table key.
         stream: Defaults to the current torch stream on A's device. A
             ``torch.cuda.Stream`` must be on A's device. One launch and no
             host sync, so the call can be captured in a graph.
-        uniform_seqlen: ``True`` (default) selects the dense grid and supports
-            unequal lengths. ``False`` selects the compact grid, which can
-            reduce the workgroup count for skewed lengths. The compact
-            grid uses z for N tiles, which must fit the device's grid z limit.
+        uniform_seqlen: ``True`` selects dense (even for unequal lengths);
+            ``False`` selects compact. ``None`` (default) keeps the dense
+            shape limits and selects compact only if it fits and uses at most
+            half as many workgroups, based on host shapes and ``max_seq_len``.
         xcd_c, xcd_w, block_k: Override the tuned config.
 
     Raises ``ValueError`` before launch, with C untouched, for a grid past
@@ -273,8 +297,12 @@ def jagged_dense_bmm_dispatched(
     BIAS = BIAS.view(-1)
     if A.shape[0] == 0:
         return
-    if uniform_seqlen and max_seq_len < 1:
+    if (uniform_seqlen is None or uniform_seqlen) and max_seq_len < 1:
         raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len}")
+    if uniform_seqlen is None:
+        uniform_seqlen = _auto_dense_grid(
+            A.shape[0], n_groups, output_n, max_seq_len, A.device.index
+        )
     cfg = resolve_config(
         n_groups=n_groups,
         reduction_k=reduction_k,

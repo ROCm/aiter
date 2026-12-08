@@ -26,6 +26,7 @@ from aiter.jit.utils.chip_info import (
 )
 from aiter.ops.flydsl import jagged_dense_bmm_dispatch as jdbba_dispatch
 from aiter.ops.flydsl.jagged_dense_bmm_dispatch import jagged_dense_bmm_dispatched
+from aiter.ops.flydsl.kernels import jagged_dense_bmm_gen as jdbba_kernel
 from aiter.ops.flydsl.kernels.jagged_dense_bmm_gen import _LAUNCHERS, BLOCK_N
 from aiter.test_common import (
     assertAllclose,
@@ -104,7 +105,9 @@ def _nan_out(L, N, dtype):
     return torch.full((L, N), float("nan"), dtype=dtype, device="cuda")
 
 
-def _launch(d, out, B, Mi, uniform, **kwargs):
+def _launch(d, out, B, Mi, uniform=None, **kwargs):
+    if uniform is not None:
+        kwargs["uniform_seqlen"] = uniform
     jagged_dense_bmm_dispatched(
         out,
         d["jagged"],
@@ -113,7 +116,6 @@ def _launch(d, out, B, Mi, uniform, **kwargs):
         d["seq_offsets"],
         B,
         Mi,
-        uniform_seqlen=uniform,
         **kwargs,
     )
     return out
@@ -285,6 +287,55 @@ def _offsets(lengths):
     for n in lengths:
         off.append(off[-1] + n)
     return torch.tensor(off, dtype=torch.int32)
+
+
+@benchmark()
+def test_jdbba_auto_grid(
+    lengths, uniform, expected, dtype, N=256, grid_z=None, max_seq_len=None
+):
+    B = len(lengths)
+    if max_seq_len is None:
+        max_seq_len = max(lengths)
+    d = _build_inputs(B, 64, N, max_seq_len, "skew", dtype, _offsets(lengths))
+    out = _nan_out(d["L"], N, dtype)
+    launch = functools.partial(_launch, d, out, B, max_seq_len, uniform)
+    limit = (
+        contextlib.nullcontext()
+        if grid_z is None
+        else mock.patch.object(
+            jdbba_kernel, "_max_grid_dims", return_value=(INT32_MAX, 1, grid_z)
+        )
+    )
+    ret = {
+        "lengths": lengths,
+        "N": N,
+        "max_seq_len": max_seq_len,
+        "grid_z": "device" if grid_z is None else grid_z,
+        "requested": {None: "auto", True: "dense", False: "compact"}[uniform],
+        "gfx": get_gfx_runtime(),
+    }
+    with (
+        limit,
+        mock.patch.object(
+            jdbba_dispatch, "resolve_config", wraps=jdbba_dispatch.resolve_config
+        ) as config,
+        mock.patch.object(
+            jdbba_dispatch, "jagged_dense_bmm", wraps=jdbba_dispatch.jagged_dense_bmm
+        ) as kernel,
+    ):
+        if expected in ("grid z", "max_seq_len"):
+            ret.update(_expect_rejected(launch, out, f"auto grid {lengths}", expected))
+            return ret
+        launch()
+    if expected == "empty":
+        config.assert_not_called()
+        kernel.assert_not_called()
+        return {**ret, "launched": False}
+    dense = expected == "dense"
+    for call in (config, kernel):
+        call.assert_called_once()
+        assert call.call_args.kwargs["uniform_seqlen"] is dense, f"expected {expected}"
+    return {**ret, "selected": expected, "err": _check(d, out, dtype, expected)}
 
 
 def _bad_count(got, ref):
@@ -935,6 +986,37 @@ def main():
     ):
         rows.append(test_jdbba_limit_invalid(*case, dtype))
     _summarize("jagged_dense_bmm launch limits", rows)
+
+    rows = []
+    strong_skew = (0, 512, 0, 1)
+    short_skew = (128, 1, 0, 0)
+    for dtype in args.dtype:
+        rows.extend(
+            (
+                test_jdbba_auto_grid(strong_skew, None, "compact", dtype),
+                test_jdbba_auto_grid(strong_skew, True, "dense", dtype),
+                test_jdbba_auto_grid((512, 128, 0, 0), None, "dense", dtype),
+                test_jdbba_auto_grid((128, 127, 128, 128), None, "dense", dtype),
+                test_jdbba_auto_grid(short_skew, None, "dense", dtype),
+                test_jdbba_auto_grid(short_skew, False, "compact", dtype),
+                test_jdbba_auto_grid((1,), None, "dense", dtype, grid_z=1),
+                test_jdbba_auto_grid((1,), False, "grid z", dtype, grid_z=1),
+                test_jdbba_auto_grid(
+                    strong_skew, None, "dense", dtype, N=5 * BLOCK_N, grid_z=4
+                ),
+                test_jdbba_auto_grid(strong_skew, None, "grid z", dtype, grid_z=2),
+                test_jdbba_auto_grid(strong_skew, False, "compact", dtype, grid_z=2),
+                test_jdbba_auto_grid((1,), None, "max_seq_len", dtype, max_seq_len=0),
+                test_jdbba_auto_grid((1,), False, "compact", dtype, max_seq_len=0),
+                test_jdbba_auto_grid((0,), None, "empty", dtype),
+            )
+        )
+    for label, key in (
+        ("selection", "err"),
+        ("rejection", "error"),
+        ("empty input", "launched"),
+    ):
+        _summarize(f"jagged_dense_bmm auto grid {label}", [r for r in rows if key in r])
 
     rows = []
     for dtype, regime in itertools.product(args.dtype, args.regime):
