@@ -32,12 +32,12 @@ BAD_IDS = [
 def _expert_map(n_expts_tot, n_ranks, rank, placement):
     n_local = n_expts_tot // n_ranks
     if placement == "linear":
-        owned = torch.arange(rank * n_local, (rank + 1) * n_local)
+        owned = torch.arange(rank * n_local, (rank + 1) * n_local, device="cuda")
     else:  # round_robin
-        owned = torch.arange(rank, n_expts_tot, n_ranks)
-    emap = torch.full((n_expts_tot,), -1, dtype=torch.int32)
-    emap[owned] = torch.arange(n_local, dtype=torch.int32)
-    return emap.cuda(), n_local
+        owned = torch.arange(rank, n_expts_tot, n_ranks, device="cuda")
+    emap = torch.full((n_expts_tot,), -1, dtype=torch.int32, device="cuda")
+    emap[owned] = torch.arange(n_local, dtype=torch.int32, device="cuda")
+    return emap, n_local
 
 
 def _block_m(n_gates, n_expts_tot):
@@ -46,7 +46,9 @@ def _block_m(n_gates, n_expts_tot):
 
 def _routes(n_tokens, n_expts_tot, topk, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    logits = torch.randn(n_tokens, n_expts_tot, device="cuda", generator=g)
+    logits = torch.randn(
+        n_tokens, n_expts_tot, dtype=torch.float32, device="cuda", generator=g
+    )
     w, ids = torch.topk(logits.softmax(-1), topk, dim=-1)
     return ids.to(torch.int32).contiguous(), w.contiguous()
 
@@ -117,7 +119,7 @@ def test_ep_sort_routing_all_padding(
     emap, n_local = _expert_map(n_expts_tot, n_ranks, rank % n_ranks, "linear")
     fill = PADDING_ID if bad_id == PADDING_ID else n_expts_tot + 3
     ids = torch.full((n_tokens, topk), fill, dtype=torch.int32, device="cuda")
-    w = torch.rand(n_tokens, topk, device="cuda")
+    w = torch.rand(n_tokens, topk, dtype=torch.float32, device="cuda")
     block_m = _block_m(ids.numel(), n_expts_tot)
     out = _run(ids, w, emap, n_local, block_m)
     _check(out, ids, w, emap, n_local, block_m)
@@ -138,7 +140,7 @@ def test_ep_sort_routing_mixed(
     emap, n_local = _expert_map(n_expts_tot, n_ranks, rank, placement)
     ids, w = _routes(n_tokens, n_expts_tot, topk, seed=n_tokens + rank)
     g = torch.Generator(device="cuda").manual_seed(1)
-    slot = torch.rand(ids.shape, device="cuda", generator=g)
+    slot = torch.rand(ids.shape, dtype=torch.float32, device="cuda", generator=g)
     ids[slot < 0.2] = PADDING_ID
     ids[(slot >= 0.2) & (slot < 0.25)] = n_expts_tot
     ids[n_tokens // 2 :: 3] = PADDING_ID  # whole padding rows
@@ -161,7 +163,7 @@ def test_ep_sort_routing_cuda_graph_replay(rank, n_tokens):
     emap, n_local = _expert_map(n_expts_tot, n_ranks, rank, "linear")
     block_m = _block_m(n_tokens * topk, n_expts_tot)
     ids = torch.empty(n_tokens, topk, dtype=torch.int32, device="cuda")
-    w = torch.empty(n_tokens, topk, device="cuda")
+    w = torch.empty(n_tokens, topk, dtype=torch.float32, device="cuda")
 
     def load(kind, seed):
         new_ids, new_w = _routes(n_tokens, n_expts_tot, topk, seed)
