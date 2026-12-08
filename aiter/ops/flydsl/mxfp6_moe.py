@@ -306,6 +306,12 @@ def _check_call(x, weights, topk_weight, topk_ids, config) -> None:
             f"hidden_states must be contiguous bf16 [T, {H}], got {x.dtype} "
             f"{tuple(shape)}"
         )
+    # the combine (moe_gather_reduce) writes the output with 32-bit buffer offsets
+    if shape[0] * H * 2 >= 2**32:
+        raise ValueError(
+            f"hidden_states [{shape[0]}, {H}]: the bf16 output must stay below 4 GiB, "
+            "the combine addresses it with 32-bit buffer offsets"
+        )
     # float ids are refused, not cast: they are the routing weights of a call with
     # its two routing arguments swapped
     ids_shape = topk_ids.shape
@@ -372,12 +378,12 @@ def flydsl_mxfp6_moe(
         RuntimeError: not on gfx950.
         TypeError: weights not a Mxfp6MoeWeights, config not a Mxfp6MoeConfig.
         ValueError: a tensor of another dtype, shape or device than above, or not
-            contiguous; a layer of more than 1024 experts (MAX_EXPERTS); a config
-            whose stages do not run on its routing tiles, or that the kernels
-            cannot run with the layer's activations (mxfp6_moe_policy.check_config);
-            from the stage wrappers (flydsl_mxfp6_moe_stage1), a config that does
-            not fit the prepared weights, or token / routed rows of 4 GiB - 4 KiB or
-            more.
+            contiguous; an output of 4 GiB or more; a layer of more than 1024 experts
+            (MAX_EXPERTS); a config whose stages do not run on its routing tiles, or
+            that the kernels cannot run with the layer's activations
+            (mxfp6_moe_policy.check_config); from the stage wrappers
+            (flydsl_mxfp6_moe_stage1), a config that does not fit the prepared
+            weights, or token / routed rows of 4 GiB - 4 KiB or more.
     """
     if torch.compiler.is_compiling():
         # the host code below reads raw pointers

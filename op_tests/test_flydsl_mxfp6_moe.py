@@ -887,6 +887,7 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
         )
 
         # the kernels read raw pointers: every tensor outside the contract is refused
+        huge = -(-(2**31) // hidden)  # tokens of a 4 GiB bf16 output
         refusals = {
             "fp32 hidden_states": {
                 "hidden_states": _empty(tokens, hidden, dtype=dtypes.fp32)
@@ -945,6 +946,12 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
                 ),
                 "topk_weight": good["topk_weight"].cpu(),
                 "topk_ids": good["topk_ids"].cpu(),
+            },
+            # the combine (moe_gather_reduce) writes the output with 32-bit offsets
+            "an output of 4 GiB": {
+                "hidden_states": _empty(huge, hidden, dtype=dtypes.bf16),
+                "topk_weight": _empty(huge, topk, dtype=dtypes.fp32),
+                "topk_ids": _empty(huge, topk, dtype=torch.int32),
             },
         }
         for name, kw in refusals.items():
