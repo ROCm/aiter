@@ -290,7 +290,9 @@ def build_gemm_a8w4_tdm_task(
       before the activation epilogue; ``epi_end`` after the output store is
       issued, before the closing barrier. With ``raw_drain`` no VMEM wait
       sits between them, so a load issued at one is still in flight at the
-      next.
+      next. An optional ``b_wait`` runs on the waves that own no A / A-scale
+      load (with ``a_ready``), once their prologue loads are issued and
+      before the first fence.
     - ``raw_drain``: the drain fences, the epilogue's restage fence and the
       closing barrier wait only for tensorcnt and dscnt (``s_barrier_signal /
       wait``) instead of ``gpu.barrier``'s loadcnt/storecnt drain. They order
@@ -2127,6 +2129,24 @@ def build_gemm_a8w4_tdm_task(
                     if owns(tuple(sorted(set(waves[0]) | set(waves[2])))):
                         a_ready[0]()
 
+            # The waves that own no A / A-scale load (the S1F B owners).
+            b_waves = tuple(
+                w for w in range(num_waves) if w not in set(waves[0]) | set(waves[2])
+            )
+
+            def b_wait_gate():
+                # S1F ``b_wait`` hook: the waves that own no A / A-scale load
+                # run it once their prologue loads are issued, before the first
+                # fence, while the A owners may still wait for the tile's rows.
+                if const_expr(  # noqa: SIM102
+                    item_hooks is not None
+                    and a_ready is not None
+                    and "b_wait" in item_hooks[0]
+                    and len(b_waves) > 0
+                ):
+                    if owns(b_waves):
+                        item_hooks[0]["b_wait"]()
+
             def run_mainloop(interleaved_lds_load):
                 # Post-compute wins for decode and for shallow pipelines: at
                 # num_buffers<=2 mid-compute prefetches one tile and under-overlaps.
@@ -2135,6 +2155,7 @@ def build_gemm_a8w4_tdm_task(
                     a_ready_gate()
                     for i in range_constexpr(num_buffers):
                         issue(i, i)
+                    b_wait_gate()
                     init_accumulators()
                     n_steady = K_TILES - num_buffers
                     if const_expr(next_stage_on):
@@ -2205,6 +2226,7 @@ def build_gemm_a8w4_tdm_task(
                     a_ready_gate()
                     for i in range_constexpr(PRE):
                         issue(i, i)
+                    b_wait_gate()
                     init_accumulators()
                     n_steady = K_TILES - PRE
                     if const_expr(next_stage_on):

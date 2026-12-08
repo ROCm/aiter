@@ -68,6 +68,7 @@ producer block-claim heads 64 KB away.
 from __future__ import annotations
 
 import inspect
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -222,8 +223,42 @@ POLL_SLEEP = 64
 POLL_SCOPE = SCOPE_SYS
 
 
+def _env_int(name: str):
+    v = os.environ.get(name, "").strip()
+    return int(v) if v else None
+
+
+#: Tuning overrides, read when a kernel is built (each value is in the kernel
+#: name): ``AITER_S1F_POLL_SLEEP`` (s_sleep units between flag polls),
+#: ``AITER_S1F_PRODUCERS`` / ``AITER_S1F_BLOCK_RUNS`` (every bucket).
+POLL_SLEEP = _env_int("AITER_S1F_POLL_SLEEP") or POLL_SLEEP
+if not 1 <= POLL_SLEEP <= 127:
+    raise ValueError(f"AITER_S1F_POLL_SLEEP={POLL_SLEEP} must be in [1, 127]")
+
+#: Diagnostics: ``AITER_S1F_TRACE=1`` builds the kernel with per-CTA
+#: timestamps (the steady counter's low 32 bits) in the control block, past
+#: its heads: per block id, TRACE_STRIDE words of [entry, producer done, exit,
+#: items], then (begin, A ready, end, item code) for its first TRACE_ITEMS
+#: items. The last launch's values stay; ``s1f_ctl`` dumps them at exit.
+S1F_TRACE = os.environ.get("AITER_S1F_TRACE", "0") == "1"
+TRACE_ITEMS = 15
+TRACE_STRIDE = 4 + 4 * TRACE_ITEMS
+TRACE_OFF = (CTL_END + 63) // 64 * 64
+TRACE_CTAS = 1024
+#: A control-block word no launch uses (between the per-XCC heads and the
+#: producer heads): the W1 prefetch folds its loads into a store here that
+#: only an impossible value takes.
+CTL_SINK = 1024
+#: k-tiles per wait-time W1 prefetch batch: 2 x 4 blocks x 4 = 32 loads of
+#: 16 B a lane in flight (tile_n 256, tile_k 256), then a readiness check.
+PF_KT = 2
+
+
 def s1f_ctl_words(*, npes: int, tile_cap: int) -> int:
-    """i32 words of the stage-1 control block (heads and the entry ticket)."""
+    """i32 words of the stage-1 control block (heads and the entry ticket,
+    plus the trace when ``AITER_S1F_TRACE=1``)."""
+    if S1F_TRACE:
+        return TRACE_OFF + TRACE_CTAS * TRACE_STRIDE
     return CTL_END
 
 
@@ -252,12 +287,14 @@ def _tpr_bucket(tokens_per_rank: int) -> int:
 
 def s1f_producers(tokens_per_rank: int) -> int:
     """Producer CTAs per rank for this step's tokens per rank."""
-    return S1F_PRODUCERS[_tpr_bucket(tokens_per_rank)]
+    env = _env_int("AITER_S1F_PRODUCERS")
+    return env if env is not None else S1F_PRODUCERS[_tpr_bucket(tokens_per_rank)]
 
 
 def s1f_block_runs(tokens_per_rank: int) -> int:
     """Runs per claimed block for this step's tokens per rank."""
-    return S1F_BLOCK_RUNS[_tpr_bucket(tokens_per_rank)]
+    env = _env_int("AITER_S1F_BLOCK_RUNS")
+    return env if env is not None else S1F_BLOCK_RUNS[_tpr_bucket(tokens_per_rank)]
 
 
 def _now():
@@ -495,6 +532,16 @@ def _load_i32_lds_volatile(addr_i32):
             syncscope="workgroup",
         )
     )
+
+
+def _item_hooks(drain_start, epi_start, epi_end, b_wait, pref_kb):
+    """The GEMM body's per-item hooks (``item_hooks``); ``b_wait`` only with
+    the wait-time W1 prefetch. Built outside the kernel's loop body, where a
+    dict store would read as loop state to the AST rewriter."""
+    hooks = {"drain_start": drain_start, "epi_start": epi_start, "epi_end": epi_end}
+    if pref_kb:
+        hooks["b_wait"] = b_wait
+    return hooks
 
 
 class _PCtx:
@@ -1316,6 +1363,8 @@ def make_s1f_stage1(
     a_preshuffled=0,
     b_placed=0,
     loc_group=1,
+    trace=None,
+    pref_kb=0,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1369,7 +1418,26 @@ def make_s1f_stage1(
     ``ticket_span`` (default ``workers``): entry tickets per launch, the same
     for every variant sharing one control block. ``ctas_per_cu``: how many
     CTAs of this grid share a CU, for the LDS residency check.
+
+    ``trace`` (default ``AITER_S1F_TRACE``): per-CTA timestamps in the control
+    block (see TRACE_OFF).
+
+    ``pref_kb`` (0: off): while a consumer's static first item waits for its
+    rows, its waves read up to that many KB of the item's W1 slice -- the
+    k-tiles past the GEMM's LDS prologue, in k order -- into the cache, so
+    that the k-loop finds them there once the rows land. HBM is otherwise
+    idle then: the B owners have issued their LDS prologue and wait at the
+    first fence. Wave 0 reads between flag checks, wave 1 between LDS token
+    checks, the B owners (the GEMM body's ``b_wait`` hook) until the token
+    says the rows landed; each stops at the first check that finds them, so
+    an item whose rows are already there pays one flag check.
     """
+    TRACE = S1F_TRACE if trace is None else bool(trace)
+    PREF_KB = int(pref_kb)
+    if PREF_KB < 0:
+        raise ValueError(f"pref_kb={pref_kb} must be >= 0")
+    if PREF_KB and (int(tile_n) % 64 or (int(tile_k) // 2 * 16) % (WAVE * 16)):
+        raise ValueError(f"W1 prefetch needs 4 x 16-row blocks, tile {tile_n}x{tile_k}")
     if WAVE != 32:
         raise ValueError("S1F requires gfx1250 wave32")
     R, S, D = int(run_rows), S1F_SLOTS, int(depth)
@@ -1610,6 +1678,8 @@ def make_s1f_stage1(
             + f"_poll{POLL}"
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
+            + (f"_pf{PREF_KB}" if PREF_KB else "")
+            + ("_tr" if TRACE else "")
             + f"_{g1_name}"
         )
 
@@ -1690,6 +1760,26 @@ def make_s1f_stage1(
             gen = _uniform(comm_ops.load_i32_lds(fx.Int64(bc)))
             tword = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(4))))
             bid = fx.Int32(fx.block_idx.x)
+            if const_expr(TRACE):
+                rsrc_tr = create_buffer_resource_from_addr(
+                    addr_ctl + fx.Int64(TRACE_OFF * 4),
+                    num_records_bytes=4 * TRACE_CTAS * TRACE_STRIDE,
+                )
+                tr_row = bid * fx.Int32(TRACE_STRIDE)
+
+            def tr_put(word, val, on):
+                """One trace word of this CTA (AITER_S1F_TRACE), where ``on``."""
+                if const_expr(TRACE):
+                    buffer_store(
+                        fx.Int32(val), rsrc_tr, tr_row + fx.Int32(word), mask=on
+                    )
+
+            def tr_now():
+                if const_expr(TRACE):
+                    return _i32_lo(_now())
+                return fx.Int32(0)
+
+            tr_put(0, tr_now(), tid == fx.Int32(0))
             xcc = bid & fx.Int32(N_XCC - 1)
             # Block-id roles: the P / 8 lowest block ids of every XCC
             # produce, so dispatch order makes the producers resident
@@ -1783,6 +1873,7 @@ def make_s1f_stage1(
                         wts_cap=max_routes,
                     )
                 )
+                tr_put(1, tr_now(), tid == fx.Int32(0))
 
             # ================= GEMM1 consumer role (every CTA) =================
             # An item is the tile (m, n), coded
@@ -2116,6 +2207,40 @@ def make_s1f_stage1(
                     return ready_of(fv, ts[0])
                 return ready_sub(fv, ts)
 
+            def tile_ready_now(m, mask):
+                """Wave 0, one non-blocking look at m-tile m's flags (as the
+                waits in a_ready read them): 1 when every source in ``mask``
+                has published this generation."""
+                if const_expr(SUB > 1):
+                    return ready_sub(flag_load_sub(m), tinfo_words(m))
+                if const_expr(POLL):
+                    bits = ready_bits(flag_load(m), mask)
+                    return fx.Int32(
+                        (bits == fx.Int32((1 << npes) - 1)).select(
+                            fx.Int32(1), fx.Int32(0)
+                        )
+                    )
+                need = fx.Int32(
+                    (lane < fx.Int32(npes)).select(
+                        (mask >> lane) & fx.Int32(1), fx.Int32(0)
+                    )
+                )
+                src = fx.Int32(
+                    (lane < fx.Int32(npes - 1)).select(lane, fx.Int32(npes - 1))
+                )
+                cur = fx.Int32(
+                    comm_ops.load_i32_global_system(
+                        my_win
+                        + fx.Int64(off_tile_flag)
+                        + fx.Int64(m) * fx.Int64(FLAG_STRIDE)
+                        + fx.Int64(src) * fx.Int64(4)
+                    )
+                )
+                bad = fx.Int32(
+                    ballot(T.i32, (need != fx.Int32(0)) & (cur != fx.Int32(gen)))
+                )
+                return fx.Int32((bad == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0)))
+
             # ---- the first item ----
             code = fx.Int32(-1)
             tinfo = fx.Int32(0)
@@ -2149,6 +2274,68 @@ def make_s1f_stage1(
             if code >= fx.Int32(0):
                 tinfo = tinfo_m(code >> fx.Int32(_ITEM_N_BITS))
 
+            if const_expr(PREF_KB):
+                # Wait-time W1 prefetch (pref_kb): while a consumer's first
+                # item waits for its rows, its four waves read the item's W1
+                # slice past the LDS prologue into the cache, k-tile pairs in k
+                # order, wave w taking the 16-row blocks w, w + 4, ...; each
+                # wave stops at the first check that finds the rows landed.
+                # Real loads, folded into one word that only an impossible
+                # value stores, so none of them is dropped.
+                PF_KT_B = (tile_k // 2) * 16
+                PF_KP16 = (model_dim // 2) * 16
+                PF_BLKS = tile_n // 16
+                PF_PRO = (
+                    g1_buffers if (tile_m <= 32 or g1_buffers <= 2) else g1_buffers - 1
+                )
+                PF_NK = min(
+                    model_dim // tile_k - PF_PRO,
+                    (PREF_KB * 1024) // (PF_BLKS * PF_KT_B),
+                )
+                PF_NB = PF_NK // PF_KT
+                assert PF_BLKS % 4 == 0 and PF_KT_B % (WAVE * 16) == 0
+                pf_first = static_ok != fx.Int32(0)
+                w1_base_pf = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_w1)))
+
+            def pf_batch(rsrc_pf, pb):
+                """This wave's loads of prefetch batch ``pb`` (PF_KT k-tiles of
+                its PF_BLKS / 4 blocks), folded into one word."""
+                kt0 = (fx.Int32(PF_PRO) + pb * fx.Int32(PF_KT)) * fx.Int32(PF_KT_B)
+                lane_b = kt0 + wave * fx.Int32(PF_KP16) + lane * fx.Int32(16)
+                vs = [
+                    fx.Vector(
+                        buffer_load(
+                            rsrc_pf,
+                            (
+                                lane_b
+                                + fx.Int32(
+                                    kk * PF_KT_B + bb * 4 * PF_KP16 + c * WAVE * 16
+                                )
+                            )
+                            >> fx.Int32(2),
+                            vec_width=4,
+                            dtype=T.i32,
+                        )
+                    )
+                    for kk in range(PF_KT)
+                    for bb in range(PF_BLKS // 4)
+                    for c in range(PF_KT_B // (WAVE * 16))
+                ]
+                acc = fx.Int32(0)
+                for v4 in vs:
+                    acc = acc ^ fx.Int32(v4[0])
+                return acc
+
+            def pf_sink(acc):
+                # Through the bounded resource: a masked lane's store goes to
+                # offset 0x7FFFFFFF, dropped only past num_records.
+                buffer_store(
+                    acc,
+                    rsrc_ctl_b,
+                    fx.Int32(CTL_SINK),
+                    mask=acc == fx.Int32(0x5A5A5A5A) + i32_m,
+                )
+
             def set_holders(meta, ready_fn, hooks):
                 # The GEMM body reads these when it is inlined below; a
                 # subscript store directly in a loop body would make the AST
@@ -2162,8 +2349,27 @@ def make_s1f_stage1(
                 m = code >> fx.Int32(_ITEM_N_BITS)
                 n = code & fx.Int32(_ITEM_N_MASK)
                 mask = tinfo & fx.Int32(_SRC_MASK)
+                tr_on = is_t0 & (seq < fx.Int32(TRACE_ITEMS))
+                tr_w = fx.Int32(4) + seq * fx.Int32(4)
+                tr_put(tr_w, tr_now(), tr_on)
+                tr_put(tr_w + fx.Int32(3), code, tr_on)
+                pf_on = None
+                pf_rsrc = None
+                if const_expr(PREF_KB):
+                    # Only a consumer's static first item: it waits for the
+                    # dispatch, later ones mostly find their rows landed.
+                    pf_on = pf_first & (seq == fx.Int32(0)) & (ready == fx.Int32(0))
+                    pf_e = (tinfo >> fx.Int32(_EXP_SHIFT)) & fx.Int32(0xFF)
+                    pf_rsrc = create_buffer_resource_from_addr(
+                        w1_base_pf
+                        + fx.Int64(pf_e * fx.Int32(N1) + n * fx.Int32(tile_n))
+                        * fx.Int64(model_dim // 2),
+                        num_records_bytes=int(tile_n) * (int(model_dim) // 2),
+                    )
 
-                def a_ready(m=m, mask=mask, ready=ready, seq=seq):
+                def a_ready(
+                    m=m, mask=mask, ready=ready, seq=seq, pf_on=pf_on, pf_rsrc=pf_rsrc
+                ):
                     # A / A-scale owner waves only (0 and 1): wave 0 polls the
                     # tile's flags unless the previous item pre-checked them;
                     # wave 1 waits for wave 0's LDS token.
@@ -2171,6 +2377,20 @@ def make_s1f_stage1(
                         if is_w0:
                             if (mask == fx.Int32(0)) | (mask >= fx.Int32(1 << npes)):
                                 _trap()
+                            if const_expr(PREF_KB):  # noqa: SIM102
+                                if pf_on:
+                                    # Prefetch batches while the rows are out;
+                                    # the poll below then returns at once.
+                                    ok_pf = tile_ready_now(m, mask)
+                                    pb = fx.Int32(0)
+                                    acc_pf = fx.Int32(0)
+                                    while (ok_pf == fx.Int32(0)) & (
+                                        pb < fx.Int32(PF_NB)
+                                    ):
+                                        acc_pf = acc_pf ^ pf_batch(pf_rsrc, pb)
+                                        pb = pb + fx.Int32(1)
+                                        ok_pf = tile_ready_now(m, mask)
+                                    pf_sink(acc_pf)
                             if const_expr(SUB > 1):
                                 ts = tinfo_words(m)
                                 ok = ready_sub(flag_load_sub(m), ts)
@@ -2211,6 +2431,16 @@ def make_s1f_stage1(
                             if lane == fx.Int32(0):
                                 comm_ops.store_i32_lds(fx.Int64(bc_tok), seq)
                         else:
+                            if const_expr(PREF_KB):  # noqa: SIM102
+                                if pf_on:
+                                    cur_pf = _load_i32_lds_volatile(bc_tok)
+                                    pb1 = fx.Int32(0)
+                                    acc_pf1 = fx.Int32(0)
+                                    while (cur_pf != seq) & (pb1 < fx.Int32(PF_NB)):
+                                        acc_pf1 = acc_pf1 ^ pf_batch(pf_rsrc, pb1)
+                                        pb1 = pb1 + fx.Int32(1)
+                                        cur_pf = _load_i32_lds_volatile(bc_tok)
+                                    pf_sink(acc_pf1)
                             it1 = fx.Int32(0)
                             cur = _load_i32_lds_volatile(bc_tok)
                             while (cur != seq) & (it1 < fx.Int32(SPIN_LIMIT * 64)):
@@ -2219,6 +2449,11 @@ def make_s1f_stage1(
                                 it1 = it1 + fx.Int32(1)
                             if it1 >= fx.Int32(SPIN_LIMIT * 64):
                                 _trap()
+                    tr_put(
+                        fx.Int32(5) + seq * fx.Int32(4),
+                        tr_now(),
+                        is_w0 & (lane == fx.Int32(0)) & (seq < fx.Int32(TRACE_ITEMS)),
+                    )
 
                 # Per-item holder, bound explicitly (not closed over) so each
                 # item's hooks see their own iteration's values.
@@ -2251,17 +2486,26 @@ def make_s1f_stage1(
                             rdy = fx.Int32(0)
                         publish_slot(c, ti, rdy, xq_n)
 
+                def b_wait(seq=seq, pf_on=pf_on, pf_rsrc=pf_rsrc):
+                    # B owners, prologue issued: prefetch until wave 0's LDS
+                    # token says the rows landed (or the slice is read).
+                    if pf_on:
+                        cur_b = _load_i32_lds_volatile(bc_tok)
+                        pb2 = fx.Int32(0)
+                        acc_pf2 = fx.Int32(0)
+                        while (cur_b != seq) & (pb2 < fx.Int32(PF_NB)):
+                            acc_pf2 = acc_pf2 ^ pf_batch(pf_rsrc, pb2)
+                            pb2 = pb2 + fx.Int32(1)
+                            cur_b = _load_i32_lds_volatile(bc_tok)
+                        pf_sink(acc_pf2)
+
                 set_holders(
                     (
                         (tinfo >> fx.Int32(_EXP_SHIFT)) & fx.Int32(0xFF),
                         (tinfo >> fx.Int32(_ROW_SHIFT)) & fx.Int32(_ROW_MASK),
                     ),
                     a_ready,
-                    {
-                        "drain_start": drain_start,
-                        "epi_start": epi_start,
-                        "epi_end": epi_end,
-                    },
+                    _item_hooks(drain_start, epi_start, epi_end, b_wait, PREF_KB),
                 )
                 g1_task(
                     arg_a2,
@@ -2282,8 +2526,11 @@ def make_s1f_stage1(
                     m,
                     n,
                 )
+                tr_put(tr_w + fx.Int32(2), tr_now(), tr_on)
                 code, tinfo, ready, queue = read_slot()
                 seq = seq + fx.Int32(1)
+            tr_put(2, tr_now(), is_t0)
+            tr_put(3, seq, is_t0)
             # Retire the last item's deferred C / e8m0 stores before exit.
             TDM.tdm_wait(0)
             comm_ops.waitcnt_stores()
