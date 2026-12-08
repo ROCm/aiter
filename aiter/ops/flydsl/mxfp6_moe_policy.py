@@ -514,8 +514,9 @@ def clear_tuned_configs() -> None:
     select_config.cache_clear()
 
 
-# cached: tiny calls (~75 us) are host-bound
-@functools.cache
+# cached: tiny calls (~75 us) are host-bound; bounded, as a server sees every token
+# count
+@functools.lru_cache(maxsize=4096)
 def select_config(
     *,
     tokens: int,
