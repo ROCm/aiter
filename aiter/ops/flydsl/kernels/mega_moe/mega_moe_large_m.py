@@ -3404,7 +3404,9 @@ def compile_mega_moe_stage1(
             model_dim=model_dim, inter_dim=inter_dim, bm=SH_BM, g1_cols=SH_G1_COLS, nw=NUM_WAVES))
     G1_OUT_CACHE = 17
     # Every Stage2/Combine spec field is part of the JIT identity.
-    S2_KEY = hashlib.sha1(repr((tuple(fused_stage2), fused_combine)).encode()).hexdigest()[:10]
+    S2_KEY = hashlib.sha1(
+        repr((tuple(fused_stage2), fused_combine)).encode(), usedforsecurity=False
+    ).hexdigest()[:10]
     assert int(fused_g2_chunk) >= 1
     # G2 claim granularity: C1 claims one m-major unit; C>1 claims C contiguous units of the n-major
     # linearization (unit = n_block * total_m + m_block), so one CTA runs consecutive m-blocks on one
