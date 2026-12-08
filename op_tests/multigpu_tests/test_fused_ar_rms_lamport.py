@@ -14,6 +14,11 @@ Candidates, all with the same (out, residual_out), and the scale with FP8 (-q 1)
   car_ar+norm    custom allreduce + rmsnorm2d_fwd_with_add (+ per-token quant), the
                  route below 4 MiB before the Lamport kernel
   rccl+norm      RCCL allreduce + rmsnorm2d_fwd_with_add (+ per-token quant)
+With MXFP8 out (-q 2, quant_type="mxfp8"), a table of its own: prod_route, lamport
+(the MXFP8 Lamport kernel) and car_ar+norm+quant (custom allreduce,
+rmsnorm2d_fwd_with_add, per_1x32_mx_quant_hip), with the bits of the Lamport
+kernel against lamport_fused_ar_rms and then the quant, and those of the route
+against the candidate it takes.
 
 Correctness: every candidate against a torch reference (an error ratio of 5%,
 checkAllclose's tol_err_ratio, fails), and the Lamport kernel bit for bit
@@ -42,6 +47,7 @@ import torch.distributed as dist
 
 import aiter
 from aiter import dtypes
+from aiter.dist.ar_rms_quant import GROUP_QUANTS
 from aiter.dist.communication_op import (
     tensor_model_parallel_fused_allreduce_rmsnorm,
     tensor_model_parallel_fused_allreduce_rmsnorm_quant,
@@ -57,6 +63,7 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.ops.quant import per_1x32_mx_quant_hip
 from aiter.test_common import checkAllclose
 
 SUPPORTED_GFX = ["gfx1250"]
@@ -274,6 +281,48 @@ def test_case(ca, tp, rank, m, n, dtype, quant):
     return ret
 
 
+def mxfp8_quant(out, res_out):
+    spec = GROUP_QUANTS["mxfp8"]
+    q, scale = per_1x32_mx_quant_hip(
+        out, quant_dtype=spec.quant_dtype, scale_type=spec.scale_dtype
+    )
+    return q, res_out, scale
+
+
+def test_mxfp8_case(ca, tp, rank, m, n, dtype):
+    """One (m, n) with MXFP8 out: every candidate's time, the Lamport kernel's
+    bits vs lamport_fused_ar_rms and then the quant, the route's vs the candidate
+    it takes (-1: a route that is neither)."""
+    x, _, residual, weight = make_inputs(tp, rank, n * 1000 + m, m, n, dtype)
+    cands = {
+        "prod_route": lambda: tensor_model_parallel_fused_allreduce_rmsnorm_quant(
+            x, residual, weight, EPS, quant_type="mxfp8"
+        )
+    }
+    lamport = ca.should_lamport_ar_rms(x, residual, weight, n)
+    two_shot = lamport and ca.lamport_ar_rms_two_shot(x)
+    if lamport:
+        cands["lamport"] = lambda: ca.lamport_fused_ar_rms_quant(
+            x, residual, weight, EPS, quant=GROUP_QUANTS["mxfp8"]
+        )
+    cands["car_ar+norm+quant"] = lambda: mxfp8_quant(
+        *norm_with_add(ca.custom_all_reduce(x), residual, weight)
+    )
+    ret = {"tp": tp, "m": m, "n": n, "quant": 2, "KB": m * n * x.element_size() / 1024}
+    ret["two_shot"] = two_shot
+    ret["lamport bitdiff"] = ret["prod_route bitdiff"] = -1
+    if lamport:
+        ret["lamport bitdiff"] = pair_mismatch(
+            cands["lamport"](),
+            mxfp8_quant(*ca.lamport_fused_ar_rms(x, residual, weight, EPS)),
+        )
+        taken = "car_ar+norm+quant" if two_shot else "lamport"
+        ret["prod_route bitdiff"] = pair_mismatch(cands["prod_route"](), cands[taken]())
+    for name, fn in cands.items():
+        ret[f"{name} us"] = time_graph(fn)
+    return ret
+
+
 def check_mixed_sequence(ca, tp, rank, dtype):
     """Shapes and bf16/FP8 change call to call on the one inbox, eager and in a
     graph, against car_fused bit for bit. Returns the worst mismatch and the
@@ -351,7 +400,11 @@ def worker(tp, rank, ms, ns, dtype, quants, init_method):
     dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
 
     rows = [
-        test_case(ca, tp, rank, m, n, dtype, quant)
+        (
+            test_mxfp8_case(ca, tp, rank, m, n, dtype)
+            if quant == 2
+            else test_case(ca, tp, rank, m, n, dtype, quant)
+        )
         for quant, n, m in itertools.product(quants, ns, ms)
     ]
     mixed = (
@@ -416,9 +469,9 @@ def main():
         "--quant",
         type=int,
         nargs="*",
-        choices=[0, 1],
+        choices=[0, 1, 2],
         default=[0, 1],
-        help="0: bf16/fp16 out, 1: per-token FP8 out",
+        help="0: bf16/fp16 out, 1: per-token FP8 out, 2: MXFP8 out",
     )
     args = parser.parse_args()
     ngpus = torch.cuda.device_count()
@@ -431,7 +484,7 @@ def main():
             if tp > ngpus:
                 aiter.logger.warning("tp%d needs %d GPUs, have %d", tp, tp, ngpus)
                 continue
-            quants = [bool(q) for q in args.quant]
+            quants = [q if q == 2 else bool(q) for q in args.quant]
             tp_rows, tp_mixed = run_tp(tp, args.m, args.n, dtype, quants)
             rows += tp_rows
             if tp_mixed:
@@ -440,7 +493,7 @@ def main():
             df = pd.DataFrame([r for r in rows if r["quant"] == quant])
             aiter.logger.info(
                 "lamport fused ar + rmsnorm%s %s summary (markdown):\n%s",
-                " + per-token FP8" if quant else "",
+                ("", " + per-token FP8", " + MXFP8")[int(quant)],
                 dtype,
                 df.drop(columns="quant").to_markdown(index=False, floatfmt=".3g"),
             )
@@ -451,6 +504,7 @@ def main():
                 pd.DataFrame(mixed).to_markdown(index=False),
             )
         bad += [r for r in rows if r["lamport bitdiff"] > 0]
+        bad += [r for r in rows if r.get("prod_route bitdiff", 0) > 0]
         # an error ratio at checkAllclose's tol_err_ratio fails, as it does there
         bad += [r for r in rows if any(r[k] >= 0.05 for k in r if k.endswith(" err"))]
         bad += [r for r in mixed if r["max bitdiff"] > 0]
