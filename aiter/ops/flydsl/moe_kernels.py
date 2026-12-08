@@ -4089,12 +4089,9 @@ def flydsl_moe_fused_quant_preshuffle(
         and ep_psum_params is None
     ):
         raise ValueError("clear_counter is only taken by the A-preshuffle scatter")
-    _clear_ptr = (
-        clear_counter.reshape(-1)
-        if clear_counter is not None
-        else torch.empty(0, dtype=torch.int32, device=grouped_in.device)
-    )
-    _clear_len = int(_clear_ptr.numel())
+    # No counter: a null pointer the kernel never reads (no placeholder tensor).
+    _clear_ptr = clear_counter.reshape(-1) if clear_counter is not None else None
+    _clear_len = 0 if _clear_ptr is None else int(_clear_ptr.numel())
     if _clear_len > 512:
         raise ValueError("clear_counter longer than one scatter workgroup")
     # A quantizing EP dispatch (fp8 or fp4) already put the payload and its e8m0

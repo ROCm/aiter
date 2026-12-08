@@ -52,6 +52,8 @@ def test_forwarded_values_follow_registered_schema(monkeypatch):
             assert value is None if name == "ep_source_token_map" else value == 0
         elif name == "block_size_M":
             assert value == -1
+        elif name.startswith("mxfp8_copy_"):
+            assert value is None  # unpacked from mxfp8_copy_out (unset)
         elif name in ("activation", "quant_type"):
             assert value == public[name].value
         else:
@@ -164,7 +166,7 @@ def test_internal_positional_order_matches_parameter_names():
     names = [n.arg for n in internal.args.args]
     assert not call.keywords and len(call.args) == len(names)
     for name, value in zip(names, call.args):
-        if name.startswith("ep_") or name == "quant_type_a":
+        if name.startswith(("ep_", "mxfp8_copy_")) or name == "quant_type_a":
             continue  # runtime identity tested above
         if name in ("activation", "quant_type"):
             assert isinstance(value, ast.Attribute) and value.attr == "value"

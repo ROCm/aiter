@@ -56,7 +56,7 @@ from .pa_decode.pipeline_nvfp4 import (
     _ROW,
     _SROW,
     _TOKENS,
-    WAVE_SLOT_BYTES,
+    NVFP4_SLOT_BYTES as WAVE_SLOT_BYTES,
     _e8m0_pow2,
     _f32_bits,
     _pow2,

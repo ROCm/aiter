@@ -83,6 +83,7 @@ def test_host_placeholder_alias_and_live_mask(masked, monkeypatch):
     monkeypatch.setattr(mk, "_get_compiled_fused_quant_preshuffle", lambda **kw: marker)
     monkeypatch.setattr(mk, "_dispatch_compiled", lambda *args: seen.append(args))
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+    monkeypatch.setattr(mk, "current_stream_arg", lambda: object())
 
     def unexpected_empty(*args, **kwargs):
         pytest.fail("provided outputs must not allocate an unused mask")

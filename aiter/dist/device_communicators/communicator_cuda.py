@@ -137,7 +137,7 @@ _AR2S_RMS_MIN_BYTES = int(
 _AR2S_RMS_MAX_TOTAL_BYTES = int(
     os.environ.get("AITER_AR2S_RMS_MAX_TOTAL", str(288 << 20))
 )
-# fused_allreduce_rmsnorm_mxfp8_quant in that range: ar2s quantizes to MXFP8
+# fused_allreduce_rmsnorm_group_quant ("mxfp8") in that range: ar2s quantizes to MXFP8
 # in its own epilogue (bit-identical to ar2s + per_1x32_mx_quant_hip) instead
 # of writing bf16 for a separate quant kernel. AITER_AR2S_MXFP8=0 keeps the two.
 # Off by default: measured level with ar2s + per_1x32_mx_quant_hip (14336 rows, TP4: 318.7 vs 317.7 us), the
@@ -1887,6 +1887,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
 # The AR + norm entry points a MoE layer's output feeds (the next layer's input AR, the final norm's):
 # they also write that layer's residual tap, if one was registered (residual output index 1).
 CudaCommunicator.fused_allreduce_rmsnorm = _with_residual_tap(CudaCommunicator.fused_allreduce_rmsnorm, 1)
-CudaCommunicator.fused_allreduce_rmsnorm_mxfp8_quant = _with_residual_tap(
-    CudaCommunicator.fused_allreduce_rmsnorm_mxfp8_quant, 1
+CudaCommunicator.fused_allreduce_rmsnorm_group_quant = _with_residual_tap(
+    CudaCommunicator.fused_allreduce_rmsnorm_group_quant, 1
 )
