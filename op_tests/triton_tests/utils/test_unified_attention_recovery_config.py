@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""CPU-side dispatch checks for the packaged gfx950 attention configs."""
+"""CPU-side dispatch checks for the packaged gfx950 and gfx1250 attention configs."""
 
 from types import SimpleNamespace
 
@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from aiter.ops.triton.utils import unified_attention_utils as config_utils
+from aiter.ops.triton.utils.types import e4m3_dtype
 
 
 class _BlockTableMetadata:
@@ -220,4 +221,52 @@ def test_non_prefill_configs_skip_prefill_metadata(monkeypatch, op, backend):
     assert isinstance(config, dict)
     assert "matched:" in config_utils.explain(
         op, params, backend=backend, arch="gfx950"
+    )
+
+
+def _gptoss_params(q, k, dtype, sliding_window=0, head_size=64, group=8):
+    return SimpleNamespace(
+        head_size=head_size,
+        head_size_v=head_size,
+        max_seqlen_q=q,
+        max_seqlen_k=k,
+        sliding_window=sliding_window,
+        shuffled_kv_cache=True,
+        q_dtype=dtype,
+        kv_cache_dtype=dtype,
+        block_size=64,
+        num_2d_prgms=4096,
+        num_sms=256,
+        num_queries_per_kv=group,
+    )
+
+
+# (BLOCK_M, LOOP_VARIANT, NUM_BUFFERS) of the gfx1250 attn_2d entry a call selects.
+@pytest.mark.parametrize(
+    "q, k, dtype, sliding_window, head_size, group, expected",
+    [
+        # gpt-oss-120b long-context prefill: Q_GEQ_9216 entries
+        (9216, 9216, e4m3_dtype, 0, 64, 8, (256, 3, 3)),
+        (16384, 49999, e4m3_dtype, 0, 64, 8, (256, 3, 3)),
+        (9216, 70000, e4m3_dtype, 0, 64, 8, (256, 3, 3)),
+        (9216, 9216, torch.bfloat16, 0, 64, 8, (256, 2, 2)),
+        (9216, 70000, e4m3_dtype, 128, 64, 8, (64, 0, 2)),
+        (9216, 9216, torch.bfloat16, 128, 64, 8, (64, 0, 2)),
+        # one row below the Q_GEQ_9216 bound, another head size, another GQA group
+        (9215, 70000, e4m3_dtype, 0, 64, 8, (128, 2, 2)),
+        (9215, 70000, torch.bfloat16, 0, 64, 8, (128, 2, 2)),
+        (16384, 49999, e4m3_dtype, 0, 128, 8, (128, 2, 2)),
+        (16384, 49999, e4m3_dtype, 0, 64, 4, (128, 2, 2)),
+    ],
+)
+def test_gfx1250_gptoss_long_prefill_config_selected(
+    q, k, dtype, sliding_window, head_size, group, expected
+):
+    params = _gptoss_params(q, k, dtype, sliding_window, head_size, group)
+    config = config_utils.get_unified_attention_config(
+        "attn_2d", params, backend="gluon", arch="gfx1250"
+    )
+    selected = (config["BLOCK_M"], config["LOOP_VARIANT"], config["NUM_BUFFERS"])
+    assert selected == expected, config_utils.explain(
+        "attn_2d", params, backend="gluon", arch="gfx1250"
     )
