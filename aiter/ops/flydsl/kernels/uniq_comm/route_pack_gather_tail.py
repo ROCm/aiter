@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Frozen helpers for the retained receive route+pack configuration.
-
-Only the fixed public route_pack factory selects these helpers.
-Function bodies retain the validated constexpr branches, memory
-completion waits and publication protocol.
-"""
+"""Gather partial M32 blocks and write their canonical APRE padding."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -24,7 +19,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 )
 
 from .route_pack_barriers import stage_barrier
-from .route_pack_output_banks import keep_fragments as keep_output_operands
+from .route_pack_output_lds_pipeline import keep_fragments as keep_output_operands
 from .route_pack_output_lds_pipeline import store_lds_pipeline
 from .route_pack_output_scale_vectors import store_wave_scales
 
@@ -48,47 +43,7 @@ def payload_offset(
 
 
 @flyc.jit
-def store_scale_vectors(
-    output_scales: fx.Pointer,
-    staging: fx.Pointer,
-    destination: fx.Int32,
-    rows: fx.Constexpr[int],
-    words: fx.Constexpr[int],
-    pitch: fx.Constexpr[int],
-    threads: fx.Constexpr[int],
-    output_cpol: fx.Constexpr[int],
-    zero: fx.Constexpr[bool],
-):
-    """Four adjacent M128 rows form one naturally aligned global B128 store."""
-    # Named subgroups own local thread ranges and disjoint M16 outputs.
-    # Ordinary full-WG calls fold this modulo with known_block_size.
-    tid = fx.thread_idx.x % threads
-    os = view(output_scales, fx.Int32, unit_elems=4, unit_stride=1)
-    for part in range_constexpr((rows * words // 4 + threads - 1) // threads):
-        unit = part * threads + tid
-        if unit < rows * words // 4:
-            row, column = (unit % (rows // 4)) * 4, unit // (rows // 4)
-            values = []
-            for item in range_constexpr(4):
-                value = fx.Int32(0x7F7F7F7F)
-                if const_expr(not zero):
-                    value = fx.Int32(staging[(row + item) * pitch + column])
-                values.append(value)
-            offset = (
-                (destination // 128 * words + column) * 128 + destination % 128 + row
-            )
-            store(
-                os,
-                offset,
-                fx.Vector.from_elements(values, fx.Int32),
-                fx.Int32,
-                4,
-                cache_modifier=output_cpol,
-            )
-
-
-@flyc.jit
-def copy_blocks(
+def gather_tail(
     payload: fx.Pointer,
     scales: fx.Pointer,
     output: fx.Pointer,

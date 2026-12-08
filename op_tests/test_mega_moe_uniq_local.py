@@ -4,7 +4,6 @@
 """Single-GPU checks for retained unique-communication MoE kernels."""
 
 import argparse
-import itertools
 import math
 
 import flydsl.compiler as flyc
@@ -24,7 +23,6 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 from aiter.ops.flydsl.kernels.uniq_comm.combine_routed import build_routed_combine
 from aiter.ops.flydsl.kernels.uniq_comm.quant_preshuffle import build_quant_preshuffle
 from aiter.ops.flydsl.kernels.uniq_comm.route_pack import build_route_pack
-from aiter.ops.flydsl.kernels.uniq_comm.route_preshuffle import build_route_preshuffle
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 CANARY_BYTES = 256
@@ -140,7 +138,7 @@ class RouteCase:
         for key, (shape, dtype) in shapes.items():
             self.storages[key], self.out[key] = guarded(shape, dtype, self.device)
 
-    def callback(self, single_launch):
+    def callback(self):
         dimensions = {
             "rank": self.owner,
             "world": 4,
@@ -150,91 +148,56 @@ class RouteCase:
             "route_k": 8,
             "capacity": self.capacity,
         }
-        kernels = (build_route_pack if single_launch else build_route_preshuffle)(
-            **dimensions
-        )
+        kernels = build_route_pack(**dimensions)
         scratch = {}
         sizes = {
             "buckets": kernels["bucket_entries"],
-            "histogram": kernels.get("histogram_entries", kernels["chunks"] * 64),
+            "histogram": kernels["histogram_entries"],
+            "prefix": kernels["prefix_entries"],
+            "state": kernels["state_entries"],
         }
-        if single_launch:
-            sizes.update(
-                prefix=kernels["prefix_entries"], state=kernels["state_entries"]
+        placeholder = flyc.from_c_void_p(fx.Uint8, 0)
+        with CompilationContext.compile_hints(kernels["compile_hints"]):
+            handle = flyc.compile(
+                kernels["run"], *([placeholder] * 17), fx.Stream(None)
             )
-            placeholder = flyc.from_c_void_p(fx.Uint8, 0)
-            with CompilationContext.compile_hints(kernels["compile_hints"]):
-                handle = flyc.compile(
-                    kernels["run"], *([placeholder] * 17), fx.Stream(None)
-                )
-            assert (
-                kernels["workers"]
-                <= handle.max_blocks_per_cu()
-                * torch.cuda.get_device_properties(self.device).multi_processor_count
-            ), "cooperative residency"
+        assert (
+            kernels["workers"]
+            <= handle.max_blocks_per_cu()
+            * torch.cuda.get_device_properties(self.device).multi_processor_count
+        ), "cooperative residency"
         for key, size in sizes.items():
-            self.storages[f"{single_launch} {key}"], scratch[key] = guarded(
+            self.storages[key], scratch[key] = guarded(
                 (size,), torch.int32, self.device
             )
-        if single_launch:
-            scratch["state"].zero_()
+        scratch["state"].zero_()
         out = self.out
 
         def run():
-            if single_launch:
-                values = [
-                    self.ids,
-                    self.q,
-                    self.scales,
-                    self.weights,
-                    scratch["buckets"],
-                    scratch["histogram"],
-                    scratch["prefix"],
-                    out["counts"],
-                    out["starts"],
-                    out["ends"],
-                    out["cursors"],
-                    out["routes"],
-                    out["inverse"],
-                    out["row_weights"],
-                    out["q"],
-                    out["scales"],
-                    scratch["state"],
-                ]
-                with CompilationContext.compile_hints(kernels["compile_hints"]):
-                    _run_compiled(
-                        kernels["run"],
-                        *(ptr_arg(v) for v in values),
-                        current_stream_arg(),
-                    )
-            else:
+            values = [
+                self.ids,
+                self.q,
+                self.scales,
+                self.weights,
+                scratch["buckets"],
+                scratch["histogram"],
+                scratch["prefix"],
+                out["counts"],
+                out["starts"],
+                out["ends"],
+                out["cursors"],
+                out["routes"],
+                out["inverse"],
+                out["row_weights"],
+                out["q"],
+                out["scales"],
+                scratch["state"],
+            ]
+            with CompilationContext.compile_hints(kernels["compile_hints"]):
                 _run_compiled(
-                    kernels["bucket"],
-                    ptr_arg(self.ids),
-                    ptr_arg(out["routes"]),
-                    ptr_arg(out["inverse"]),
-                    ptr_arg(scratch["buckets"]),
-                    ptr_arg(scratch["histogram"]),
+                    kernels["run"],
+                    *(ptr_arg(v) for v in values),
                     current_stream_arg(),
-                )
-                values = [
-                    self.q,
-                    self.scales,
-                    self.weights,
-                    scratch["buckets"],
-                    scratch["histogram"],
-                    out["counts"],
-                    out["starts"],
-                    out["ends"],
-                    out["cursors"],
-                    out["routes"],
-                    out["inverse"],
-                    out["row_weights"],
-                    out["q"],
-                    out["scales"],
-                ]
-                _run_compiled(
-                    kernels["pack"], *(ptr_arg(v) for v in values), current_stream_arg()
                 )
             return out["q"]
 
@@ -374,9 +337,9 @@ def test_quant(tokens=8192, hidden=7168):
 
 
 @benchmark()
-def test_route(owner, single_launch):
+def test_route(owner):
     case = RouteCase(owner)
-    fn = case.callback(single_launch)
+    fn = case.callback()
     original = {
         key: getattr(case, key).clone() for key in ("ids", "q", "scales", "weights")
     }
@@ -479,16 +442,10 @@ def main():
     parser.add_argument(
         "--owners", type=int, nargs="+", choices=range(4), default=[0, 3]
     )
-    parser.add_argument(
-        "--single-launch", type=int, nargs="+", choices=(0, 1), default=[0, 1]
-    )
     args = parser.parse_args()
     for mode in args.modes:
         rows = (
-            [
-                test_route(owner, bool(single))
-                for owner, single in itertools.product(args.owners, args.single_launch)
-            ]
+            [test_route(owner) for owner in args.owners]
             if mode == "route"
             else [(test_quant if mode == "quant" else test_combine)()]
         )

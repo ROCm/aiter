@@ -70,12 +70,10 @@ Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            --stage1_fused --stage2_fused --dispatch_wire --combine --combine_quant
            -tpr -hd -id -e -k --fused_shared_experts --routing --zipf_s -q
            --data-init --seed --warmup --iters --prof_replays --rmsnorm_backend
-           --uniq_route_single_launch
 
     The unique-comm receive route defaults to the retained
     namedinput_async_i20_b8p2_liveprefix_m32 single launch at its supported
-    shape. --uniq_route_single_launch false selects the original two-kernel
-    bucket + prefix/preshuffle path for an otherwise identical comparison.
+    shape.
 
 ``--data-init`` / ``--scale-init`` / ``--seed`` are the shared ubench knobs from
 ``aiter.benchmark_data_init.add_data_init_args``. ``--scale-init`` is accepted
@@ -93,7 +91,6 @@ import os
 import sys
 import tempfile
 import time
-from dataclasses import replace
 
 import pandas as pd
 import torch
@@ -696,12 +693,9 @@ class DeviceMoEPipeline:
         stage2_fused=True,
         combine_quant="none",
         rmsnorm_backend="hip",
-        uniq_route_single_launch=True,
     ):
         if rmsnorm_backend not in ("hip", "torch"):
             raise ValueError(f"unsupported RMSNorm backend: {rmsnorm_backend}")
-        if type(uniq_route_single_launch) is not bool:
-            raise TypeError("uniq_route_single_launch must be a bool")
         self.dist_ctx = dist_ctx
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
         self.spec = spec
@@ -714,8 +708,7 @@ class DeviceMoEPipeline:
         self.stage2_fused = stage2_fused
         self.combine_quant = combine_quant
         self.rmsnorm_backend = rmsnorm_backend
-        self.uniq_route_single_launch = uniq_route_single_launch
-        self.uniq_route_single_launch_active = False
+        self.uniq_route_configuration = None
         self.rmsnorm_weight = None
         self.EPR = E // dist_ctx.world
         self.n_shared = 0 if sw1 is None else sw1.shape[0]
@@ -780,7 +773,13 @@ class DeviceMoEPipeline:
             experts=self.E + self.n_shared * self.dist_ctx.world,
             topk=self.topk + self.n_shared,
             max_tokens_per_rank=self.ct,
-            shared_experts_per_rank=self.n_shared,
+            # E/topk/ids already encode shared slots. Older main lacks this
+            # optional metadata used to select the unique-comm profile.
+            **(
+                {"shared_experts_per_rank": self.n_shared}
+                if "shared_experts_per_rank" in MegaMoEGeometry.__dataclass_fields__
+                else {}
+            ),
         )
         # The communicator carries nothing but this op's arena.
         uid = Communicator.get_unique_id() if r == 0 else None
@@ -791,20 +790,14 @@ class DeviceMoEPipeline:
             uid,
             per_rank_vmm=MegaMoEGfx1250.required_vmm_bytes(recipe, geometry),
         )
-        from aiter.ops.flydsl.uniq_moe_gfx1250 import DEFAULT_TUNING
-
-        unique_comm_tuning = replace(
-            DEFAULT_TUNING, route_single_launch=self.uniq_route_single_launch
-        )
         self.mega = MegaMoEGfx1250.from_recipe(
             recipe,
             geometry,
             communicator=self.comm,
-            unique_comm_tuning=unique_comm_tuning,
         )
         unique = getattr(self.mega, "_uniq", None)
-        self.uniq_route_single_launch_active = (
-            unique is not None and unique.route_single is not None
+        self.uniq_route_configuration = (
+            unique.route["configuration"] if unique is not None else None
         )
         self.comm.barrier()
 
@@ -1356,7 +1349,6 @@ def main():
             f"dispatch_wire={spec['dispatch_wire']} "
             f"combine_quant={args.combine_quant} "
             f"rmsnorm_backend={args.rmsnorm_backend} "
-            f"uniq_route_single_launch={args.uniq_route_single_launch} "
             f"force_a8w4={os.environ['AITER_FORCE_A8W4']} "
             f"gate={spec['gate_mode'].name} fused_shared_experts={n_shared} "
             f"routing={args.routing}"
@@ -1515,7 +1507,6 @@ def main():
             stage2_fused=stage2_fused,
             combine_quant=combine_quant,
             rmsnorm_backend=args.rmsnorm_backend,
-            uniq_route_single_launch=args.uniq_route_single_launch,
         )
         pipe.setup(x0)
         if not profile_pass:
@@ -1608,8 +1599,7 @@ def main():
                     "stage2_fused": stage2_fused,
                     "combine_quant": combine_quant,
                     "rmsnorm_backend": args.rmsnorm_backend,
-                    "uniq_route_single_launch": args.uniq_route_single_launch,
-                    "uniq_route_single_launch_active": pipe.uniq_route_single_launch_active,
+                    "uniq_route_configuration": pipe.uniq_route_configuration,
                     "data_init": data_dist,
                     "seed": args.seed,
                     "world_size": dist_ctx.world,
@@ -1773,15 +1763,6 @@ def _parse_args():
         help="device RMSNorm: hip (AITER) or torch (original baseline); "
         "the fp32 reference always uses torch",
     )
-    p.add_argument(
-        "--uniq_route_single_launch",
-        type=str.lower,
-        choices=("true", "false"),
-        default="true",
-        help="unique-comm receive routing: true (default) enables the retained "
-        "namedinput_async_i20_b8p2_liveprefix_m32 fusion at its supported shape; "
-        "false keeps the original bucket + prefix/preshuffle kernels",
-    )
     # The shared ubench data-init knobs: --data-init, --scale-init and --seed.
     # default_dist=norm reproduces the historical N(0,1)*0.1 weights, which is
     # what the _ACC_TOL budget was calibrated against.
@@ -1867,7 +1848,6 @@ def _parse_args():
         "Falls back to $COMBINE_QUANT.",
     )
     args = p.parse_args()
-    args.uniq_route_single_launch = args.uniq_route_single_launch == "true"
     if args.shared_experts is not None:
         p.error(
             "--shared_experts (a dense shared FFN added after the MoE) is gone; "

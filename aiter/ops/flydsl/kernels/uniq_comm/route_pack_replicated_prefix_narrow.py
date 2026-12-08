@@ -23,7 +23,6 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 )
 
 from .route_pack_barriers import compiler_barrier, stage_barrier
-from .route_pack_copy_task_schedule import copy_task_number
 from .route_pack_protocol import CPOL_DEV
 
 
@@ -40,10 +39,8 @@ def finish_prefix(
     threads: fx.Constexpr[int],
     source_base: fx.Constexpr[int],
     mode: fx.Constexpr[int],
-    task_order: fx.Constexpr[int] = 0,
 ):
     tid, bid, lane = fx.thread_idx.x, fx.block_idx.x, fx.thread_idx.x % 32
-    virtual = copy_task_number(bid, task_order)
     groups, count_base, end_base = threads // 64, 64, 128
     # Typed initial values also cover SSA joins introduced for mode1's
     # runtime first-wave branch by the FlyDSL AST rewriter.
@@ -76,7 +73,7 @@ def finish_prefix(
         if tid < 64:
             fx.ptr_store(end, metadata + end_base + tid)
             fx.ptr_store(local_prefix, metadata + tid)
-            if virtual % quota == 0:
+            if bid % quota == 0:
                 store(
                     view(prefix),
                     expert * 64 + tid,
@@ -86,7 +83,7 @@ def finish_prefix(
             if bid == 0:
                 store(view(starts), tid, end - padded, cache_modifier=CPOL_DEV)
                 store(view(ends), tid, end, cache_modifier=CPOL_DEV)
-        if (virtual % quota == 0) & (tid == 0):
+        if (bid % quota == 0) & (tid == 0):
             total = fx.Int32(metadata[count_base + expert])
             store(view(counts), expert, total, cache_modifier=CPOL_DEV)
             store(view(cursors), expert, total, cache_modifier=CPOL_DEV)
@@ -117,7 +114,7 @@ def finish_prefix(
                     chunk_carry = fx.gpu.shuffle_idx(local_prefix, 31, 32)
                     fx.ptr_store(end, metadata + end_base + index)
                     fx.ptr_store(local_prefix, metadata + index)
-                    if virtual % quota == 0:
+                    if bid % quota == 0:
                         store(
                             view(prefix),
                             expert * 64 + index,
@@ -171,7 +168,7 @@ def finish_prefix(
                 fx.ptr_store(end1, metadata + end_base + lane + 32)
                 fx.ptr_store(chunk0, metadata + lane)
                 fx.ptr_store(chunk1, metadata + lane + 32)
-                if virtual % quota == 0:
+                if bid % quota == 0:
                     store(
                         view(prefix),
                         expert * 64 + lane,
@@ -214,7 +211,6 @@ def scan_replicated_prefix_narrow(
     prefetch: fx.Constexpr[int],
     scan_mode: fx.Constexpr[int],
     vector_load: fx.Constexpr[bool],
-    task_order: fx.Constexpr[int] = 0,
 ):
     tid = fx.thread_idx.x
     if const_expr(vector_load):
@@ -280,5 +276,4 @@ def scan_replicated_prefix_narrow(
         threads,
         source_base,
         scan_mode,
-        task_order,
     )

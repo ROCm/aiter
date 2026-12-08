@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Frozen helpers for the retained receive route+pack configuration.
-
-Only the fixed public route_pack factory selects these helpers.
-Function bodies retain the validated constexpr branches, memory
-completion waits and publication protocol.
-"""
+"""Gather full-live FP4 rows into APRE layout with two named-barrier cohorts."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -16,18 +11,19 @@ from flydsl.expr import range_constexpr
 
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64
 
-from .route_pack_barriers import compiler_barrier, stage_barrier
-from .route_pack_copy_named_subgroups import (
+from .route_pack_barriers import (
     BARRIER_POINTER_TYPE,
     allocate_named_barrier,
+    compiler_barrier,
     named_lds_barrier,
+    stage_barrier,
 )
 from .route_pack_output_lds_pipeline import store_lds_pipeline
 from .route_pack_output_scale_vectors import store_wave_scales
 
 
 @flyc.jit
-def copy_named_async_live(
+def gather_async(
     payload: fx.Pointer,
     scales: fx.Pointer,
     output: fx.Pointer,

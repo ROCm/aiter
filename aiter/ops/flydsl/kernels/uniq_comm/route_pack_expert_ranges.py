@@ -11,10 +11,9 @@ completion waits and publication protocol.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
-from .route_pack_copy_blocks import copy_blocks
-from .route_pack_copy_grouped_async_live import copy_grouped_async_live
-from .route_pack_copy_named_async_live import copy_named_async_live
-from .route_pack_copy_padding_zeros import fill_padding_stage
+from .route_pack_gather_async import gather_async
+from .route_pack_gather_tail import gather_tail
+from .route_pack_padding import fill_padding_stage
 from .route_pack_radix_sources import prepare_radix_sources
 
 
@@ -52,20 +51,14 @@ def copy_expert_range(
     output_banks: fx.Constexpr[int],
     coarse: fx.Vector,
     radix: fx.Constexpr[int],
-    stage_tail_banks: fx.Constexpr[int] = 0,
     output_lds_lookahead: fx.Constexpr[int] = 0,
     payload_scale_mode: fx.Constexpr[int] = 0,
-    async_input_grouped_rows: fx.Constexpr[int] = 0,
-    async_input_payload_layout: fx.Constexpr[int] = 0,
 ):
     span = ((padded + quota * rows - 1) // (quota * rows)) * rows
     begin = start + worker * span
     limit = fx.min(begin + span, start + padded)
-    _held_tail = fx.Vector.filled(max(1, stage_tail_banks) * 5, 0, fx.Int32)
-    _plan_first, _plan_second = fx.Int32(0), fx.Int32(0)
     for destination in range(begin, limit, batch_rows):
         actual_rows = fx.min(batch_rows, limit - destination)
-        _source_planned = fx.Int32(0)
         prepare_radix_sources(
             metadata,
             buckets,
@@ -89,10 +82,8 @@ def copy_expert_range(
             chunks,
         )
         live_rows = total - (destination - start)
-        _pipeline_batch = actual_rows <= 0
         stages = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, actual_rows // rows))
         first_stage = fx.Int32(0)
-        named_rows = actual_rows
         named_rows = fx.Int32(
             fx.rocdl.readfirstlane(
                 fx.Int32.ir_type,
@@ -101,7 +92,7 @@ def copy_expert_range(
         )
         complete = fx.Int32(named_rows > 0)
         if complete != 0:
-            copy_named_async_live(
+            gather_async(
                 payload,
                 scales,
                 output,
@@ -120,6 +111,8 @@ def copy_expert_range(
             first_stage = fx.Int32(
                 fx.rocdl.readfirstlane(fx.Int32.ir_type, named_rows // rows)
             )
+        # All complete M32 blocks were consumed by the named cohorts.
+        # The remaining stages contain a partial M32 block or pure padding.
         for item in range(first_stage, stages):
             stage_live = fx.Int32(
                 fx.rocdl.readfirstlane(
@@ -138,29 +131,8 @@ def copy_expert_range(
                     pad,
                     output_cpol,
                 )
-            elif stage_live >= rows:
-                copy_grouped_async_live(
-                    payload,
-                    scales,
-                    output,
-                    output_scales,
-                    staging,
-                    metadata + source_base + item * rows,
-                    destination + item * rows,
-                    fx.Int32(item + 1 == stages),
-                    hidden,
-                    rows,
-                    threads,
-                    pad,
-                    async_input_grouped_rows,
-                    output_banks,
-                    output_lds_lookahead,
-                    input_cpol,
-                    output_cpol,
-                    async_input_payload_layout,
-                )
             else:
-                copy_blocks(
+                gather_tail(
                     payload,
                     scales,
                     output,

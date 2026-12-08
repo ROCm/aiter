@@ -10,7 +10,6 @@ completion waits and publication protocol.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_copy_load as load,
@@ -22,7 +21,6 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_buf_tensor as view,
 )
 
-from .route_pack_copy_task_schedule import copy_task_number
 from .route_pack_early_private_histogram import await_histograms
 from .route_pack_expert_ranges import copy_expert_range
 from .route_pack_histogram_overlap import (
@@ -52,8 +50,6 @@ def build_route_cooperative(
         )
     if type(rank) is not int or not 0 <= rank < world:
         raise ValueError("rank must identify one of the four EP ranks")
-    async_input_grouped_rows = 2
-    async_input_payload_layout = 0
     atomic_bucket_counter_base = 642
     atomic_bucket_flags = 770
     atomic_bucket_shards = 4
@@ -62,7 +58,6 @@ def build_route_cooperative(
     chunk_size = 4096
     chunks = 64
     copy_rows = 32
-    copy_task_order = 0
     count_base = 64
     count_vector = 8
     early_hist_flags = 774
@@ -70,7 +65,6 @@ def build_route_cooperative(
     end_base = 128
     entries = 262144
     input_cpol = 20
-    k_parts = 1
     metadata_entries = 706
     output_banks = 8
     output_cpol = 17
@@ -82,15 +76,12 @@ def build_route_cooperative(
     prefix_gate = 129
     prefix_workers = 64
     producer_histogram_groups = 8
-    range_slice_hidden = 0
-    range_slices = 1
     replicated_prefix_prefetch = 8
     replicated_prefix_scan_mode = 2
     replicated_prefix_vector_load = False
     reservation_words = 8
     source_base = 192
     source_radix = 8
-    stage_tail_banks = 0
     staging_entries = 30720
     tdm_pad = 4
     threads = 512
@@ -121,7 +112,6 @@ def build_route_cooperative(
         state: fx.Pointer,
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
-        copy_bid = copy_task_number(bid, copy_task_order)
         allocator = fx.SharedAllocator()
         metadata = allocator.allocate(fx.Array[fx.Int32, metadata_entries]).peek()
         staging = allocator.allocate(fx.Array[fx.Int32, staging_entries]).peek()
@@ -191,14 +181,13 @@ def build_route_cooperative(
             starts,
             ends,
             metadata.ptr,
-            copy_bid // (workers // experts),
+            bid // (workers // experts),
             workers // experts,
             threads,
             source_base,
             replicated_prefix_prefetch,
             replicated_prefix_scan_mode,
             replicated_prefix_vector_load,
-            copy_task_order,
         )
         # This mode has no readers of prefix flags/gate during the launch.
         # Keep their serial-replay bookkeeping without a cross-WG wait.
@@ -227,11 +216,9 @@ def build_route_cooperative(
                 4,
                 cache_modifier=CPOL_DEV,
             )
-        worker_quota = workers // (
-            experts * (range_slices if const_expr(range_slice_hidden) else k_parts)
-        )
-        expert = copy_bid // (worker_quota * k_parts)
-        worker = copy_bid // k_parts % worker_quota
+        worker_quota = workers // experts
+        expert = bid // worker_quota
+        worker = bid % worker_quota
         total = fx.Int32(
             fx.rocdl.readfirstlane(
                 fx.Int32.ir_type, fx.Int32(metadata.ptr[count_base + expert])
@@ -279,11 +266,8 @@ def build_route_cooperative(
             output_banks,
             coarse_prefix,
             source_radix,
-            stage_tail_banks,
             output_lds_lookahead,
             payload_scale_mode,
-            async_input_grouped_rows,
-            async_input_payload_layout,
         )
         # The ordinary fixed-batch loop has no tasks in this backend.
         _dev_release()

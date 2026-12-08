@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Frozen helpers for the retained receive route+pack configuration.
-
-Only the fixed public route_pack factory selects these helpers.
-Function bodies retain the validated constexpr branches, memory
-completion waits and publication protocol.
-"""
+"""Write canonical FP4 zeros and ScaleA padding for expert-aligned rows."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx

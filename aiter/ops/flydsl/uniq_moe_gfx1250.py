@@ -10,8 +10,6 @@ Routed weights are applied inside GEMM2. Other profiles use the existing
 MegaMoE implementation.
 """
 
-from dataclasses import dataclass
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -35,20 +33,10 @@ from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter_rendezvous_tdm import (
     build_reduce_scatter_rendezvous,
 )
 from aiter.ops.flydsl.kernels.uniq_comm.route_pack import build_route_pack
-from aiter.ops.flydsl.kernels.uniq_comm.route_preshuffle import build_route_preshuffle
 from aiter.ops.flydsl.kernels.uniq_comm.shared_dispatch import build_shared128_fused
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.uniq_grouped_gemm_mxfp4 import flydsl_grouped_gemm_a8w4_masked
 from aiter.ops.flydsl.uniq_sdma import SdmaContext, prepare_sdma
-
-
-@dataclass(frozen=True)
-class UniqueCommTuning:
-    # The only retained comparison selects one or two receive-route launches.
-    route_single_launch: bool = True
-
-
-DEFAULT_TUNING = UniqueCommTuning()
 
 
 def supports_unique_comm(recipe, geometry):
@@ -102,9 +90,8 @@ def required_unique_vmm(geometry, granularity):
 
 
 class UniqueCommMoE:
-    def __init__(self, geometry, communicator, tuning=None):
+    def __init__(self, geometry, communicator):
         g = geometry
-        self.tuning = DEFAULT_TUNING if tuning is None else tuning
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.tokens, self.hidden, self.inter = (
             g.max_tokens_per_rank,
@@ -205,7 +192,6 @@ class UniqueCommMoE:
             80, dtype=torch.int64, device=self.device
         )
         self.quant_pack = build_quant_preshuffle(tokens=self.tokens, hidden=self.hidden)
-        self.route_single = self.route_fused = None
         dimensions = {
             "rank": g.rank,
             "world": g.world_size,
@@ -215,46 +201,31 @@ class UniqueCommMoE:
             "route_k": self.route_k,
             "capacity": self.capacity,
         }
-        if self.tuning.route_single_launch:
-            self.route_single = build_route_pack(**dimensions)
-            placeholder = flyc.from_c_void_p(fx.Uint8, 0)
-            with CompilationContext.compile_hints(self.route_single["compile_hints"]):
-                handle = flyc.compile(
-                    self.route_single["run"], *([placeholder] * 17), fx.Stream(None)
-                )
-            resident_limit = handle.max_blocks_per_cu() * cu_count
-            if self.route_single["workers"] > resident_limit:
-                raise ValueError(
-                    f"Route+pack grid {self.route_single['workers']} exceeds residency {resident_limit}"
-                )
-            self.route_buckets = self._empty(
-                (self.route_single["bucket_entries"],), torch.int32
+        self.route = build_route_pack(**dimensions)
+        placeholder = flyc.from_c_void_p(fx.Uint8, 0)
+        with CompilationContext.compile_hints(self.route["compile_hints"]):
+            handle = flyc.compile(
+                self.route["run"], *([placeholder] * 17), fx.Stream(None)
             )
-            self.route_histogram = self._empty(
-                (self.route_single["histogram_entries"],), torch.int32
+        resident_limit = handle.max_blocks_per_cu() * cu_count
+        if self.route["workers"] > resident_limit:
+            raise ValueError(
+                f"Route+pack grid {self.route['workers']} exceeds residency {resident_limit}"
             )
-            self.route_prefix = self._empty(
-                (self.route_single["prefix_entries"],), torch.int32
-            )
-            # Tickets toggle on serial eager/graph replays, never per-step reset.
-            self.route_state = torch.zeros(
-                self.route_single["state_entries"],
-                dtype=torch.int32,
-                device=self.device,
-            )
-        else:
-            self.route_fused = build_route_preshuffle(**dimensions)
-            self.route_buckets = self._empty(
-                (self.route_fused["bucket_entries"],), torch.int32
-            )
-            self.route_histogram = self._empty(
-                (self.route_fused["chunks"], self.experts), torch.int32
-            )
+        self.route_buckets = self._empty((self.route["bucket_entries"],), torch.int32)
+        self.route_histogram = self._empty(
+            (self.route["histogram_entries"],), torch.int32
+        )
+        self.route_prefix = self._empty((self.route["prefix_entries"],), torch.int32)
+        # Tickets toggle on serial eager/graph replays, never per-step reset.
+        self.route_state = torch.zeros(
+            self.route["state_entries"], dtype=torch.int32, device=self.device
+        )
         self._weight_views = self._weight_key = None
         logger.info(
             "unique-comm: S292/D268 C512/M64, shared=128 WG dispatch=128 WG; "
-            "reset16; route_single_launch=%s; SR02 scatter-ready fused",
-            self.route_single is not None,
+            "reset16; route=%s; SR02 scatter-ready fused",
+            self.route["configuration"],
         )
 
     def _empty(self, shape, dtype):
@@ -377,46 +348,16 @@ class UniqueCommMoE:
         )
 
     def _route_inputs(self):
-        if self.route_single is not None:
-            with CompilationContext.compile_hints(self.route_single["compile_hints"]):
-                _run_compiled(
-                    self.route_single["run"],
-                    ptr_arg(self.recv_ids),
-                    ptr_arg(self.recv_q),
-                    ptr_arg(self.recv_s),
-                    ptr_arg(self.recv_weights),
-                    ptr_arg(self.route_buckets),
-                    ptr_arg(self.route_histogram),
-                    ptr_arg(self.route_prefix),
-                    ptr_arg(self.counts),
-                    ptr_arg(self.starts),
-                    ptr_arg(self.ends),
-                    ptr_arg(self.cursors),
-                    ptr_arg(self.routes),
-                    ptr_arg(self.inverse),
-                    ptr_arg(self.row_weights),
-                    ptr_arg(self.a1),
-                    ptr_arg(self.s1),
-                    ptr_arg(self.route_state),
-                    current_stream_arg(),
-                )
-        elif self.route_fused is not None:
+        with CompilationContext.compile_hints(self.route["compile_hints"]):
             _run_compiled(
-                self.route_fused["bucket"],
+                self.route["run"],
                 ptr_arg(self.recv_ids),
-                ptr_arg(self.routes),
-                ptr_arg(self.inverse),
-                ptr_arg(self.route_buckets),
-                ptr_arg(self.route_histogram),
-                current_stream_arg(),
-            )
-            _run_compiled(
-                self.route_fused["pack"],
                 ptr_arg(self.recv_q),
                 ptr_arg(self.recv_s),
                 ptr_arg(self.recv_weights),
                 ptr_arg(self.route_buckets),
                 ptr_arg(self.route_histogram),
+                ptr_arg(self.route_prefix),
                 ptr_arg(self.counts),
                 ptr_arg(self.starts),
                 ptr_arg(self.ends),
@@ -426,6 +367,7 @@ class UniqueCommMoE:
                 ptr_arg(self.row_weights),
                 ptr_arg(self.a1),
                 ptr_arg(self.s1),
+                ptr_arg(self.route_state),
                 current_stream_arg(),
             )
 

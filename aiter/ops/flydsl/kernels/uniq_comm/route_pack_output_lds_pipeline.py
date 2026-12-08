@@ -10,6 +10,7 @@ completion waits and publication protocol.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
@@ -20,7 +21,32 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 )
 
 from .route_pack_barriers import compiler_barrier
-from .route_pack_output_banks import keep_fragments
+
+
+@flyc.jit
+def keep_fragments(
+    values: fx.Vector,
+    words: fx.Constexpr[int],
+    offsets: fx.Vector,
+    offset_words: fx.Constexpr[int],
+):
+    # No instruction is emitted. The explicit operands extend SSA liveness
+    # beyond the next LDS loads, and the memory clobber preserves that order.
+    # LLVM must still protect XNACK replay operands when banks are reused;
+    # this does not remove any XCNT, DS, Tensor or DEV publication wait.
+    operands = []
+    for item in range_constexpr(words):
+        operands.append(values[item].ir_value())
+    for item in range_constexpr(offset_words):
+        operands.append(offsets[item].ir_value())
+    llvm.InlineAsmOp(
+        res=None,
+        operands_=operands,
+        asm_string="",
+        constraints="v," * (words + offset_words) + "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+    )
 
 
 @flyc.jit
