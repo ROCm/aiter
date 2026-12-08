@@ -63,16 +63,16 @@ def quad_umax_f32(m):
     return m.bitcast(fx.Float32)
 
 
-def swap_max_f32(m, offsets=(16, 32)):
-    """max of ``m`` over the lanes ``lane ^ off`` (16, 32): both halves of a permlane swap of two copies."""
+def swap_max_f32(m):
+    """max of ``m`` over the lanes ``lane ^ 16`` and ``lane ^ 32``: both halves of a permlane swap of two copies."""
     from flydsl._mlir import ir
     from flydsl._mlir.dialects import llvm as _llvm
     from flydsl.expr.typing import T
 
     pair = ir.Type.parse("!llvm.struct<(i32, i32)>")
-    for off in offsets:
+    for permlane_swap in (fx.rocdl.permlane16_swap, fx.rocdl.permlane32_swap):
         v = fx.Float32(m).bitcast(fx.Int32).ir_value()
-        swap = (fx.rocdl.permlane16_swap if off == 16 else fx.rocdl.permlane32_swap)(pair, v, v, False, False)
+        swap = permlane_swap(pair, v, v, False, False)
         a = fx.Int32(_llvm.extractvalue(T.i32, swap, [0])).bitcast(fx.Float32)
         b = fx.Int32(_llvm.extractvalue(T.i32, swap, [1])).bitcast(fx.Float32)
         m = a.maximumf(b)

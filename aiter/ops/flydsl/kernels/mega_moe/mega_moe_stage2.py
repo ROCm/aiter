@@ -154,7 +154,9 @@ def _fp8_scale_e8m0(local_max, qmax_inv_bits=0x3B124925):
 
 def _fp8_scale_e8m0_tight(local_max, qmax_inv_bits=0x3B124925):
     """_fp8_scale_e8m0 in four instructions: the mantissa carry rounds the exponent up, and a zero max gives 0."""
-    working_bits = (local_max * fx.Int32(qmax_inv_bits).bitcast(fx.Float32)).bitcast(fx.Uint32)
+    working_bits = (local_max * fx.Int32(qmax_inv_bits).bitcast(fx.Float32)).bitcast(
+        fx.Uint32
+    )
     e8m0 = (working_bits + fx.Uint32(0x7FFFFF)) >> fx.Uint32(23)
     return (e8m0 > fx.Uint32(0xFF)).select(fx.Uint32(0xFF), e8m0).bitcast(fx.Int32)
 
@@ -395,8 +397,7 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
     # all passes are in flight together instead of one dependent chain per store.
     stores = []
     for it in range_constexpr(BM // rows_per_pass):
-        # spread: a pass takes every (BM // rows_per_pass)-th row, so its stores go to the rows' several peers
-        # when consecutive tile rows share one (slots grouped by source rank).
+        # spread: as _scatter_fp8_rows_wide.
         row = row0 * fx.Int32(BM // rows_per_pass) + fx.Int32(it) if spread else row0 + fx.Int32(it * rows_per_pass)
         p = meta.packed[row]
         weight = meta.weight[row]

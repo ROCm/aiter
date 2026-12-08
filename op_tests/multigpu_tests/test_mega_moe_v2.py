@@ -1590,7 +1590,9 @@ def _routes_accuracy(ctx, args):
                 tpr, rank, ctx.x, ctx.w, ctx.ids, experts, pad
             )
             max_tokens = max(max(tpr), 1)
-            out_g = _routed(moe, xi, wi, ii, max_tokens, _small_route(moe, max_tokens)).clone()
+            out_g = _routed(
+                moe, xi, wi, ii, max_tokens, _small_route(moe, max_tokens)
+            ).clone()
             _barrier()
             out_m = _staged_forward(moe, xi, wi, ii).clone()
             _barrier()

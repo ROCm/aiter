@@ -117,7 +117,18 @@ class _Ring:
             [lo[i] for i in range(4)] + [hi[i] for i in range(4)], fx.Int32
         )
 
-    def run(self, *, issue, load_w, read_a, read_sa, mma, w_ring, a_ahead=True, sa_halves=False):
+    def run(
+        self,
+        *,
+        issue,
+        load_w,
+        read_a,
+        read_sa,
+        mma,
+        w_ring,
+        a_ahead=True,
+        sa_halves=False
+    ):
         """The unrolled K loop. ``load_w(k)`` returns step ``k``'s weight loads as
         thunks and a ``finish`` giving its weights; ``w_ring`` holds the first ``pf``
         steps' weights, loaded by the caller. ``a_ahead`` False: a row tile's activation
@@ -137,7 +148,11 @@ class _Ring:
         issue(nbuf - 1)
         for k in range(kt):
             w = w_ring.pop(0)
-            sa = read_sa(k, 0, mr // 2) + [None] * (mr - mr // 2) if sa_halves else read_sa(k)
+            sa = (
+                read_sa(k, 0, mr // 2) + [None] * (mr - mr // 2)
+                if sa_halves
+                else read_sa(k)
+            )
             pieces, finish = load_w(k + pf) if k + pf < kt else ([], None)
             gap = max(1, mr * self.n_mma // max(len(pieces), 1))
             n = 0
@@ -217,7 +232,8 @@ def make_ring_gemm1(
 ):
     """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
     intermediate columns), traced in the kernel by the returned ``tile``; its output
-    m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight)."""
+    m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight).
+    """
     tile_rows = tile_rows or bm
     n_wave = tile_n // nw
     ni = n_wave // 32
@@ -339,10 +355,16 @@ def make_ring_gemm1(
         w_soff = not a_fp4 and ring.mr > 4
         if w_soff:
             w_blk = [
-                [(blk0 + fx.Int32(2 * j + gu)) * fx.Int32(model_dim * 2) for gu in range(2)]
+                [
+                    (blk0 + fx.Int32(2 * j + gu)) * fx.Int32(model_dim * 2)
+                    for gu in range(2)
+                ]
                 for j in range(ni)
             ]
-            sw_blk = [((blk0 >> fx.Int32(1)) + fx.Int32(j)) * fx.Int32(model_dim // 4) for j in range(ni)]
+            sw_blk = [
+                ((blk0 >> fx.Int32(1)) + fx.Int32(j)) * fx.Int32(model_dim // 4)
+                for j in range(ni)
+            ]
 
         def load_w(k):
             box = [[None] * 2 for _ in range(ni)]
@@ -352,7 +374,9 @@ def make_ring_gemm1(
 
                     def piece(j=j, gu=gu):
                         if w_soff:
-                            box[j][gu] = _load_w(wbuf, lane, w_blk[j][gu] + fx.Int32(k * 256), w_cm)
+                            box[j][gu] = _load_w(
+                                wbuf, lane, w_blk[j][gu] + fx.Int32(k * 256), w_cm
+                            )
                         else:
                             box[j][gu] = _load_w(wbuf, w_unit[j][gu], k * 256, w_cm)
 
@@ -362,7 +386,13 @@ def make_ring_gemm1(
                 def scales():
                     if w_soff:
                         sw_pairs[k // 2] = [
-                            _load_w(swbuf, lane, sw_blk[j] + fx.Int32((k // 2) * 64), sw_cm, 1)
+                            _load_w(
+                                swbuf,
+                                lane,
+                                sw_blk[j] + fx.Int32((k // 2) * 64),
+                                sw_cm,
+                                1,
+                            )
                             for j in range(ni)
                         ]
                         return
@@ -469,7 +499,6 @@ def make_ring_gemm1(
                             Vec(acc[mi][(2 * g + t) * 2 + 1])[v],
                             act,
                             swiglu_limit,
-                            fast=bool(tight & 4),
                             afn=bool(tight & 1),
                         )
                         for v in range(4)
@@ -486,7 +515,11 @@ def make_ring_gemm1(
                 for t in range(2):
                     q0 = y[t][0] * quant
                     lo = rocdl.cvt_pk_fp8_f32(
-                        T.i32, q0, y[t][1] * quant, q0.bitcast(fx.Int32) if tight & 2 else fx.Int32(0), False
+                        T.i32,
+                        q0,
+                        y[t][1] * quant,
+                        q0.bitcast(fx.Int32) if tight & 2 else fx.Int32(0),
+                        False,
                     )
                     pk = fx.Int32(
                         rocdl.cvt_pk_fp8_f32(

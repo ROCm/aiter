@@ -115,7 +115,8 @@ class ATileLoader:
 
     def per_unit(self, zero):
         """Take the thread id plus ``zero`` (0, opaque per unit) from here on: what the next tile derives from it
-        is computed in that tile, not once ahead of the tile loop (where it is spilled and reloaded per tile)."""
+        is computed in that tile, not once ahead of the tile loop (where it is spilled and reloaded per tile).
+        """
         self._tx = fx.thread_idx.x + zero
 
     def for_tile(self, tile_row_base_i32, row_map=None, srcs=None):
