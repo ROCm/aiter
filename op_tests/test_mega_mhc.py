@@ -150,6 +150,30 @@ def make_inputs(t, h, device="cuda", seed=0):
     return residual, y, fn, scale, base, post, comb, pre, weight
 
 
+def test_gfx942_per_token_norm():
+    import pytest
+
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx942":
+        pytest.skip("requires the gfx942 ASM seam")
+
+    for rows in (0, 1, 48):
+        r, y, fn, scale, base, post, comb, pre, weight = make_inputs(rows, 5120)
+        args = (r, fn, scale, base, *ARGS, pre)
+        kw = dict(sublayer_out=y, post_layer_mix=post, comb_res_mix=comb, norm_weight=weight)
+        reference = mega_mhc(*args, **kw)
+        result = mega_mhc(*args, **kw, out_dtype="fp8_per_token")
+        for index in (0, 1, 2, 4):
+            assert torch.equal(reference[index], result[index])
+        q, scales = result[3]
+        assert q.dtype == torch.float8_e4m3fnuz and q.shape == (rows, 5120)
+        assert scales.dtype == torch.float32 and scales.shape == (rows, 1)
+        if rows:
+            norm = reference[3].float()
+            # BF16 reference includes the rounding that the fused quantizer skips.
+            torch.testing.assert_close(scales, norm.abs().amax(1, keepdim=True) / 240, rtol=0.004, atol=1e-8)
+            torch.testing.assert_close(q.float() * scales, norm, rtol=0.07, atol=0.001)
+
+
 def reference_for(args, kw):
     reference_kw = dict(kw)
     if kw["pre_mix"] is None:

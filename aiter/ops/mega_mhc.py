@@ -34,6 +34,9 @@ __all__ = [
 
 _STREAM_HIDDEN_SIZES = (5120, 7168)
 
+#: The out_dtype values mega_mhc takes ("fp8_per_token": gfx942 ASM seam only).
+MEGA_MHC_OUT_DTYPES = ("bf16", "mxfp8", "fp8_per_token")
+
 _STREAM_VARIANTS = (
     "decode4",
     "decode_small",
@@ -689,6 +692,13 @@ def mega_mhc(
     the scale bytes with .view(torch.float8_e8m0fnu) for consumers that require
     E8M0. The same workspace supports both output modes, including graph replay.
 
+    out_dtype="fp8_per_token" (gfx942 ASM seam only: raw FP32 fn, post-mix,
+    H=5120) returns (q, scale) in place of norm: the RMSNorm quantized per row
+    by aiter's rmsnorm_quant, q the FP8 (T, H) values (aiter dtypes.fp8) and
+    scale the FP32 (T, 1) per-row scale amax / FP8 max, the pair a per-token
+    FP8 GEMM reads. No BF16 norm is written. It quantizes the FP32 norm, where
+    norm + dynamic_per_token_scaled_quant would quantize its BF16 rounding.
+
     res_preshuffle=True (gfx1250 only): residual and the returned residual are
     in the aiter.ops.mhc.mhc_res_shuffle layout with ks=32, that is
     resS[k // 32][stream][token][k % 32] in the same (T, 4, H) shape.
@@ -698,8 +708,8 @@ def mega_mhc(
         raise ValueError("residual must be a GPU (T, 4, H) tensor")
     t, _, h = residual.shape
     device = residual.device
-    if out_dtype not in ("bf16", "mxfp8"):
-        raise ValueError("out_dtype must be 'bf16' or 'mxfp8'")
+    if out_dtype not in MEGA_MHC_OUT_DTYPES:
+        raise ValueError("out_dtype must be 'bf16', 'mxfp8' or 'fp8_per_token'")
     _require_tensor(residual, "residual", (t, 4, h), torch.bfloat16, device)
     if w_preshuffle_bf16:
         _require_tensor(fn, "fn", (h // 32, 4, 3, 4, 16, 4), torch.int32, device)
@@ -759,7 +769,7 @@ def mega_mhc(
 
             if (
                 has_post
-                and out_dtype == "bf16"
+                and out_dtype in ("bf16", "fp8_per_token")
                 and mhc_fused_post_pre_delayed_asm_supported(h, 4, arch)
             ):
                 return _mega_mhc_asm(
@@ -779,8 +789,14 @@ def mega_mhc(
                     norm_weight,
                     norm_eps,
                     residual_out,
+                    per_token=out_dtype == "fp8_per_token",
                 )
             fn = mega_mhc_shuffle_fn(fn)
+        if out_dtype == "fp8_per_token":
+            raise RuntimeError(
+                "Mega-MHC fp8_per_token requires the gfx942 ASM seam: raw FP32 fn, "
+                "post-mix and an ASM-supported H"
+            )
         if workspace is None:
             scratch = _prepare_scratch(device, t, h)
         else:
@@ -938,18 +954,28 @@ def _mega_mhc_asm(
     norm_weight,
     norm_eps,
     residual_out,
+    per_token=False,
 ):
-    """gfx942 H=5120 path of mega_mhc: ASM seam kernels, then aiter.rms_norm."""
+    """gfx942 H=5120 path of mega_mhc: ASM seam kernels, then aiter.rms_norm
+    (or rmsnorm_quant's per-row FP8 with ``per_token``)."""
+    from ..utility import dtypes
     from .mhc import _mhc_seam_asm_launch
-    from .rmsnorm import rms_norm
+    from .rmsnorm import rms_norm, rmsnorm_quant
 
     t, _, h = residual.shape
     device = residual.device
     post_out = torch.empty((t, 4, 1), device=device, dtype=torch.float32)
     comb_out = torch.empty((t, 4, 4), device=device, dtype=torch.float32)
     next_pre = torch.empty((t, 4), device=device, dtype=torch.float32)
+    if per_token:
+        quant = torch.empty((t, h), device=device, dtype=dtypes.fp8)
+        scale = torch.empty((t, 1), device=device, dtype=torch.float32)
     if not t:
-        norm = torch.empty((0, h), device=device, dtype=torch.bfloat16)
+        norm = (
+            (quant, scale)
+            if per_token
+            else torch.empty((0, h), device=device, dtype=torch.bfloat16)
+        )
         return residual_out, post_out, comb_out, norm, next_pre
     layer_input = torch.empty((t, h), device=device, dtype=torch.bfloat16)
     _mhc_seam_asm_launch(
@@ -972,6 +998,9 @@ def _mega_mhc_asm(
         hc_post_mult_value,
         sinkhorn_repeat,
     )
+    if per_token:
+        rmsnorm_quant(quant, layer_input, scale, norm_weight, norm_eps)
+        return residual_out, post_out, comb_out, (quant, scale), next_pre
     norm = rms_norm(layer_input, norm_weight, norm_eps)
     return residual_out, post_out, comb_out, norm, next_pre
 
