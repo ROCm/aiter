@@ -84,6 +84,23 @@ def quantize_with(yq, sq):
     return (yq * s).to(dtypes.fp8)
 
 
+@contextmanager
+def count_flydsl_calls():
+    """Counts launches of the FlyDSL entry the dispatch resolves."""
+    calls = []
+    real = fd_mod.flydsl_dual_rmsnorm_mxfp8_quant
+
+    def counted(*a, **kw):
+        calls.append(1)
+        return real(*a, **kw)
+
+    fd_mod.flydsl_dual_rmsnorm_mxfp8_quant = counted
+    try:
+        yield calls
+    finally:
+        fd_mod.flydsl_dual_rmsnorm_mxfp8_quant = real
+
+
 def byte_mismatch(a, b):
     return (a.view(torch.uint8) != b.view(torch.uint8)).sum().item()
 
@@ -103,8 +120,9 @@ def test_dual_rmsnorm_mxfp8(m, kq, kk, layout):
     outs = {}
     nbytes = (q.numel() + k.numel()) * 2 + m * (kq + kq // 32 + kk * 2)
     for name, on in (("triton", False), ("flydsl", True)):
-        with flydsl_env(on):
+        with flydsl_env(on), count_flydsl_calls() as calls:
             (yq, sq, yk), us = run_perftest(call)
+        assert bool(calls) == on, f"{name}: FlyDSL ran={bool(calls)}"
         outs[name] = (yq, sq, yk)
         # The kernel's codes against the fp32 reference quantized with the
         # kernel's own scales (an rsqrt ulp may move a rare value across a tie).
@@ -130,58 +148,57 @@ def test_dual_rmsnorm_mxfp8(m, kq, kk, layout):
 
 @benchmark()
 def test_dispatch(case):
-    """The env switch, its fallback and the edge cases a caller can hit."""
+    """The env switch, its fallbacks and the edge cases a caller can hit; every
+    case must give Triton's bytes, through FlyDSL exactly when expected."""
     m, (kq, kk) = 300, DSV41_DIMS
     q, k, wq, wk = make_inputs(m, kq, kk, "slice", seed=1)
-    calls = []
-    real = fd_mod.flydsl_dual_rmsnorm_mxfp8_quant
-
-    def counted(*a, **kw):
-        calls.append(1)
-        return real(*a, **kw)
-
-    if case == "default_off":  # unset env: Triton only
-        env = None
-    elif case == "empty":  # T = 0
-        q, k, env = q[:0], k[:0], True
-    elif case == "one_row_strided":  # T = 1 view with an odd row stride
-        x = torch.randn(1, 4096).to(dtypes.bf16)
-        q, k, env = x[:, 8 : 8 + kq], x[:, 2048 : 2048 + kk], True
-    elif case == "out_buffers":  # caller-provided outputs, strided yk
-        env = True
-    elif case == "fp16_fallback":  # unsupported dtype: Triton serves it
+    env, expect, bufs = True, True, None
+    if case == "default_off":  # env unset: Triton only
+        env, expect = None, False
+    elif case == "empty":  # T = 0: served without a launch
+        q, k = q[:0], k[:0]
+    elif case == "one_row_odd_stride":  # T = 1, row stride 4099 (moot)
+        x = torch.randn(1, 4099).to(dtypes.bf16)
+        q, k = x[:, 8 : 8 + kq], x[:, 2048 : 2048 + kk]
+    elif case == "odd_stride_fallback":  # rows not 16 B aligned: Triton
+        x = torch.randn(m, 4099).to(dtypes.bf16)
+        q, k, expect = x[:, :kq], x[:, kq : kq + kk], False
+    elif case == "strided_out_buffers":  # caller outputs, all row-strided
+        bufs = True
+    elif case == "fp16_fallback":  # unsupported dtype: Triton
         q, k, wq, wk = (t.to(dtypes.fp16) for t in (q, k, wq, wk))
-        env = True
+        expect = False
     elif case == "misaligned_fallback":  # q row not 16 B aligned: Triton
         x = torch.randn(m, 1800).to(dtypes.bf16)
-        q, k, env = x[:, 1 : 1 + kq], x[:, 1 + kq : 1 + kq + kk], True
+        q, k, expect = x[:, 1 : 1 + kq], x[:, 1 + kq : 1 + kq + kk], False
+    elif case == "other_device":  # operands off the current device
+        if torch.cuda.device_count() < 2:
+            return {"flydsl ran": "skipped (1 GPU)", "bytes != triton": 0}
+        dev = torch.device("cuda", 1)
+        q, k, wq, wk = (t.to(dev) for t in (q, k, wq, wk))
     else:
         raise ValueError(case)
-    expect_flydsl = env is True and not case.endswith("_fallback")
 
     def run(on):
         out = {}
-        if case == "out_buffers":
+        if bufs:
             out = {
-                "yq": torch.empty(m, kq, dtype=dtypes.fp8),
-                "sq": torch.empty(m, kq // 32, dtype=torch.uint8),
+                "yq": torch.empty(m, kq + 64, dtype=dtypes.fp8)[:, :kq],
+                "sq": torch.empty(m, kq // 32 + 8, dtype=torch.uint8)[:, : kq // 32],
                 "yk": torch.empty(m, kk + 64, dtype=dtypes.bf16)[:, :kk],
             }
         with flydsl_env(on):
             r = fused_dual_rmsnorm_mxfp8_quant(
                 q, k, wq, wk, EPS, eps_k=EPS, amax_floor=AMAX_FLOOR, **out
             )
-        if out:
-            assert all(a is b for a, b in zip(r, out.values()))
+        for name, t in out.items():
+            assert r[("yq", "sq", "yk").index(name)] is t
         return r
 
-    fd_mod.flydsl_dual_rmsnorm_mxfp8_quant = counted
-    try:
+    with count_flydsl_calls() as calls:
         got = run(env)
-    finally:
-        fd_mod.flydsl_dual_rmsnorm_mxfp8_quant = real
     ref = run(False)
-    assert bool(calls) == expect_flydsl, f"{case}: FlyDSL ran={bool(calls)}"
+    assert bool(calls) == expect, f"{case}: FlyDSL ran={bool(calls)}"
     assert all(a.shape == b.shape and a.dtype == b.dtype for a, b in zip(got, ref))
     mism = sum(byte_mismatch(a, b) for a, b in zip(got, ref))
     assert mism == 0, f"{case}: {mism} bytes differ from Triton"
@@ -211,8 +228,8 @@ def main():
         "--dims",
         type=dtypes.str2tuple,
         nargs="*",
-        default=[DSV41_DIMS, (1024, 256), (2048, 2048)],
-        help="(KQ, KK); DSV4.1 is 1280,512",
+        default=[DSV41_DIMS, (1024, 256), (1280, 320), (1280, 1024), (2048, 2048)],
+        help="(KQ, KK); DSV4.1 is 1280,512 (others: 1..8 K columns per thread)",
     )
     parser.add_argument(
         "-l", "--layout", type=str, nargs="*", default=["slice", "contig"]
@@ -225,10 +242,12 @@ def main():
         default=[
             "default_off",
             "empty",
-            "one_row_strided",
-            "out_buffers",
+            "one_row_odd_stride",
+            "odd_stride_fallback",
+            "strided_out_buffers",
             "fp16_fallback",
             "misaligned_fallback",
+            "other_device",
         ],
     )
     args = parser.parse_args()

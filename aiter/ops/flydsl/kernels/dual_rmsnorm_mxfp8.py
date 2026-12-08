@@ -24,7 +24,7 @@ kernel's, so for the DSV4.1 shapes the outputs are bit-identical to it.
 # Do not add `from __future__ import annotations`: flydsl detects runtime
 # parameters from the annotation objects (see rot_quant.py).
 
-from functools import cache
+from functools import cache, lru_cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -32,7 +32,7 @@ import torch
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 
 from .tensor_shim import (
@@ -102,6 +102,8 @@ def _wave_sum_lane63(x):
         x = x + _dpp_f32(x, _DPP_ROW_SHR + s)
     x = x + _dpp_f32(x, _DPP_ROW_BCAST15, row_mask=0xA)
     x = x + _dpp_f32(x, _DPP_ROW_BCAST31, row_mask=0xC)
+    # No typed fx cross-lane read exists for a fixed lane; v_readlane is the
+    # instruction Triton's reduction ends with too.
     raw = rocdl.readlane(T.i32, x.bitcast(fx.Int32).ir_value(), fx.Int32(63).ir_value())
     return fx.Int32(raw).bitcast(fx.Float32)
 
@@ -188,7 +190,7 @@ def _build_dual_rmsnorm_mxfp8(KQ: int, KK: int):
             buf_copy_store(yk_t, tid, yk_vec, fx.BFloat16, VK)
 
         # Q: normed fp32 -> group amax over the lane quad -> e8m0 -> fp8, in
-        # the lanes that own columns (waves past KQ // 8 skip it entirely).
+        # the lanes that own columns (lanes from KQ // 8 on skip it).
         if tid < KQ // VQ:
             yq_vals = [(xq[i] * inv_q) * gq[i] for i in range_constexpr(VQ)]
             amax = amax_floor
@@ -202,6 +204,8 @@ def _build_dual_rmsnorm_mxfp8(KQ: int, KK: int):
             e = fx.floor(_hw(rocdl.log, p2)) - fx.Float32(8.0)
             e = fx.maxnumf(fx.Float32(-127.0), fx.minnumf(fx.Float32(127.0), e))
             scale = _hw(rocdl.exp2, fx.Float32(0.0) - e)
+            # v_cvt_pk_fp8_f32 (RNE, OCP e4m3fn): the conversion Triton's
+            # .to(float8e4nv) emits on gfx950; fx has no packed fp8 convert.
             words = []
             for w in range_constexpr(VQ // 4):
                 v = [yq_vals[4 * w + j] * scale for j in range_constexpr(4)]
@@ -259,7 +263,10 @@ def _build_dual_rmsnorm_mxfp8(KQ: int, KK: int):
     return launch
 
 
-_E8M0 = getattr(torch, "float8_e8m0fnu", torch.uint8)
+@lru_cache(maxsize=16)
+def _gfx_of(index: int) -> str:
+    """Arch of the device the operands live on (not the current device)."""
+    return get_gfx_runtime_for_device(index)
 
 
 def _row_bytes(t: torch.Tensor) -> int:
@@ -312,7 +319,7 @@ def flydsl_dual_rmsnorm_mxfp8_quant_supported(
         return False
     for t, cols, dtypes, align in (
         (yq, KQ, (torch.float8_e4m3fn,), VQ),
-        (sq, KQ // MX_GROUP, (torch.uint8, _E8M0), 1),
+        (sq, KQ // MX_GROUP, (torch.uint8,), 1),
         (yk, KK, (torch.bfloat16,), vk * 2),
     ):
         if t is None:
@@ -323,7 +330,7 @@ def flydsl_dual_rmsnorm_mxfp8_quant_supported(
             return False
     if not q.is_cuda or any(t.device != q.device for t in (k, q_weight, k_weight)):
         return False
-    return get_gfx_runtime() == "gfx950"
+    return _gfx_of(q.device.index) == "gfx950"
 
 
 def flydsl_dual_rmsnorm_mxfp8_quant(
@@ -341,6 +348,10 @@ def flydsl_dual_rmsnorm_mxfp8_quant(
     """FlyDSL ``fused_dual_rmsnorm_mxfp8_quant``: same arguments and outputs.
 
     The operands must pass :func:`flydsl_dual_rmsnorm_mxfp8_quant_supported`.
+    Compiled on the JIT path at the first call per (KQ, KK, device): warm it up
+    before CUDA-graph capture, as the model runner's warm-up pass does. With
+    NaN/inf inputs the outputs are unspecified (as with Triton) and may differ
+    from Triton's bytes.
     Returns ``yq [M, KQ]`` fp8 e4m3fn, ``sq [M, KQ // 32]`` e8m0 bytes (uint8)
     and ``yk [M, KK]`` bf16, allocating the ones not given.
     """

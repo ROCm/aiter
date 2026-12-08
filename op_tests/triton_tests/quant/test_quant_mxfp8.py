@@ -405,6 +405,47 @@ def test_dual_rmsnorm_mxfp8_quant_default_eps_k():
     torch.testing.assert_close(yk_a, yk_b)
 
 
+@pytest.mark.parametrize("M", [0, 1, 6, 255, 2048])
+@pytest.mark.parametrize("layout", ["slice", "contig"])
+def test_dual_rmsnorm_mxfp8_quant_flydsl(M: int, layout: str, monkeypatch):
+    """AITER_FLYDSL_DUAL_RMSNORM_MXFP8=1 on gfx950: the FlyDSL kernel serves
+    the DeepSeek-V4.1 shape (q/kv slices of one [M, 1792] bf16 projection) with
+    Triton's bytes."""
+    if arch_info.get_arch() != "gfx950":
+        pytest.skip("FlyDSL dual_rmsnorm_mxfp8 is gfx950-only")
+    from aiter.ops.flydsl.kernels import dual_rmsnorm_mxfp8 as fd_mod
+
+    torch.manual_seed(13)
+    KQ, KK, eps = 1280, 512, 1e-6
+    x = torch.randn((M, KQ + KK), dtype=torch.bfloat16, device="cuda") * 3
+    q, k = x[:, :KQ], x[:, KQ:]
+    if layout == "contig":
+        q, k = q.contiguous(), k.contiguous()
+    q_weight = torch.randn((KQ,), dtype=torch.bfloat16, device="cuda") * 0.5 + 1.0
+    k_weight = torch.randn((KK,), dtype=torch.bfloat16, device="cuda") * 0.5 + 1.0
+
+    def run():
+        return fused_dual_rmsnorm_mxfp8_quant(
+            q, k, q_weight, k_weight, eps, amax_floor=1e-10
+        )
+
+    monkeypatch.setenv("AITER_FLYDSL_DUAL_RMSNORM_MXFP8", "0")
+    ref = run()
+    calls = []
+    real = fd_mod.flydsl_dual_rmsnorm_mxfp8_quant
+    monkeypatch.setattr(
+        fd_mod,
+        "flydsl_dual_rmsnorm_mxfp8_quant",
+        lambda *a, **kw: calls.append(1) or real(*a, **kw),
+    )
+    monkeypatch.setenv("AITER_FLYDSL_DUAL_RMSNORM_MXFP8", "1")
+    got = run()
+    assert calls, "the FlyDSL kernel did not serve the call"
+    for a, b in zip(got, ref):
+        assert a.shape == b.shape and a.dtype == b.dtype
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
 # -----------------------------------------------------------------------------
 # fused_flatten_mxfp8_quant
 # -----------------------------------------------------------------------------

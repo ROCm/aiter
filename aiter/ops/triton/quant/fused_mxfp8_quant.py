@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import os
+import warnings
 
 import torch
 import triton
@@ -117,25 +119,39 @@ def _flydsl_dual_rmsnorm_mxfp8_enabled() -> bool:
     return os.environ.get("AITER_FLYDSL_DUAL_RMSNORM_MXFP8", "") == "1"
 
 
+@functools.cache
+def _flydsl_dual_rmsnorm_mxfp8_module():
+    """The FlyDSL kernel module, or None where it cannot load (no FlyDSL,
+    an incompatible version, ...): resolved once, warned about once."""
+    try:
+        from aiter.ops.flydsl.kernels import dual_rmsnorm_mxfp8
+    except Exception as e:  # noqa: BLE001 - any failure means: keep Triton
+        warnings.warn(
+            f"AITER_FLYDSL_DUAL_RMSNORM_MXFP8=1 but the FlyDSL kernel is "
+            f"unavailable ({type(e).__name__}: {e}); using Triton",
+            stacklevel=3,
+        )
+        return None
+    return dual_rmsnorm_mxfp8
+
+
 def _fused_dual_rmsnorm_mxfp8_quant_flydsl(
     q, k, q_weight, k_weight, eps_q, eps_k, yq, sq, yk, amax_floor
 ):
     """The FlyDSL gfx950 kernel's outputs when it is enabled and serves these
-    operands (bf16, unit column stride, ...), else None: the caller runs Triton."""
-    if not _flydsl_dual_rmsnorm_mxfp8_enabled():
+    operands (bf16, unit column stride, ...), else None: the caller runs Triton.
+
+    Not under torch.compile tracing: the support check reads data pointers,
+    and the eager call inside the compiled graph still takes this path.
+    """
+    if not _flydsl_dual_rmsnorm_mxfp8_enabled() or torch.compiler.is_compiling():
         return None
-    try:
-        from aiter.ops.flydsl.kernels.dual_rmsnorm_mxfp8 import (
-            flydsl_dual_rmsnorm_mxfp8_quant,
-            flydsl_dual_rmsnorm_mxfp8_quant_supported,
-        )
-    except ImportError:  # no FlyDSL in this environment
-        return None
-    if not flydsl_dual_rmsnorm_mxfp8_quant_supported(
+    mod = _flydsl_dual_rmsnorm_mxfp8_module()
+    if mod is None or not mod.flydsl_dual_rmsnorm_mxfp8_quant_supported(
         q, k, q_weight, k_weight, yq, sq, yk
     ):
         return None
-    return flydsl_dual_rmsnorm_mxfp8_quant(
+    return mod.flydsl_dual_rmsnorm_mxfp8_quant(
         q, k, q_weight, k_weight, eps_q, eps_k, yq, sq, yk, amax_floor
     )
 
@@ -320,8 +336,9 @@ def fused_dual_rmsnorm_mxfp8_quant(
     one it allocated.
 
     A provider therefore serves the allocating form only. The buffered form
-    runs AITER's own Triton kernel, which is what it asked for by naming the
-    buffers to write.
+    runs AITER's own kernel, which is what it asked for by naming the
+    buffers to write: Triton, or with ``AITER_FLYDSL_DUAL_RMSNORM_MXFP8=1``
+    the FlyDSL gfx950 kernel where it supports the operands (same bytes).
     """
     if yq is None and sq is None and yk is None:
         return _fused_dual_rmsnorm_mxfp8_quant_routed(
