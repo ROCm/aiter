@@ -51,6 +51,7 @@ _PR_SET_PDEATHSIG = 1  # <linux/prctl.h>
 
 _CU_NUM_TO_ARCH = {
     80: "gfx942",
+    228: "gfx942",
     304: "gfx942",
     256: "gfx950",
 }

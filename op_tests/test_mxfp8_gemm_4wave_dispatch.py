@@ -48,6 +48,15 @@ def test_launch_plan():
     # 384 parents: 128 left over -> 128x256 sub-tiles (2 per parent)
     assert launch_plan(4096, 6144, 256, True) == [((4, 4), 0, 256), ((2, 4), 256, 256)]
     assert launch_plan(3072, 6144, 256, False) == [((4, 4), 0, 256), ((2, 2), 256, 128)]
+    # 128 CUs over 4 XCDs: 140 parents leave 12, dealt 4 at a time (8 at a time on 8 XCDs)
+    assert launch_plan(35840, 256, 128, True, 4) == [
+        ((4, 4), 0, 128),
+        ((2, 2), 128, 48),
+    ]
+    assert launch_plan(35840, 256, 128, True, 8) == [
+        ((4, 4), 0, 128),
+        ((2, 2), 128, 64),
+    ]
 
 
 def _scale_case(m, k, seed=0):
