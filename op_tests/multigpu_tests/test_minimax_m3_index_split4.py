@@ -680,13 +680,14 @@ def main():
         (16, 142000, 1536, (0, 1), "random"),
         (16, 3000, 600, (1, 2), "random"),  # short, ragged, rows < 16 live blocks
         (4, 300000, 2400, (0, 1), "random"),  # > 1792 live blocks: window loop
-        (16, 20000, 600, (0, 1), "tied"),
         # runs per rank at both sides of the unit / half / whole boundaries, rank 0
         # one run more with longer=1 (ranks in different modes in one call)
         (13, 4 * 64 * BLK, 600, (0, 1), "random", 0),  # 52 runs: units
         (13, 4 * 64 * BLK + BLK, 600, (0, 1), "random", 1),  # 53 on rank 0: half
         (8, 25 * 64 * BLK, 1664, (0, 1), "random", 0),  # 200 runs: half runs
         (8, 25 * 64 * BLK + BLK, 1664, (0, 1), "random", 1),  # 201 on rank 0: whole
+        # last: the gates below reuse this case's (600-wide) buffers
+        (16, 20000, 600, (0, 1), "tied"),
     ]
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with Pool(WORLD) as pool:
