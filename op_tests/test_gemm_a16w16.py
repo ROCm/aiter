@@ -17,7 +17,7 @@ from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.gemm_op_a16w16 import _SEMA_SHAPE, get_semaphore_workspace
 from aiter.ops.shuffle import shuffle_weight
-from aiter.test_common import benchmark, checkAllclose, perftest
+from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
 from aiter.tuned_gemm import (
     get_GEMM_A16W16_config,
     hipb_gemm,
@@ -191,6 +191,122 @@ def test_gemm(dtype, m, n, k, bias=False, otype=None, scaleA=None, scaleB=None):
     checkAllclose(b, a, catastrophic_check=True)
     ret["triton us"] = us
 
+    return ret
+
+
+# Dense projections of Muse Spark Open 816B (TP4): fused QKV+gate, pooler and
+# unpooler, as (N, K).
+FP8_ROWWISE_NK = [(4608, 8192), (4096, 8192), (8192, 4096)]
+FP8_ROWWISE_M = [1, 8, 80, 160, 168, 700, 1024, 2774]
+# M at which the other scale layouts and per-tensor scales also run.
+FP8_SCALE_LAYOUT_M = (1, 80, 700)
+FP8_SCALE_LAYOUTS = ["[N, 1]", "[N]", "[1, N]", "per-tensor"]
+
+
+def fp8_rowwise_inputs(m, n, k):
+    """fp8 operands and their per-token / per-channel scales.
+
+    Every third activation row is 1e-3 of the others and every third from the
+    third is zero, and every fifth weight channel is 1e-3 of the others, so a
+    wrong low-magnitude or zero row cannot hide behind the large ones.
+    """
+    torch.manual_seed(0)
+    x = torch.randn(m, k, dtype=dtypes.bf16, device="cuda")
+    x[1::3] *= 1e-3
+    x[2::3] = 0
+    w = torch.randn(n, k, dtype=dtypes.bf16, device="cuda")
+    w[1::5] *= 1e-3
+    xq, xs = aiter.pertoken_quant(x, quant_dtype=dtypes.fp8)  # xs: [m, 1]
+    wq, ws = aiter.pertoken_quant(w, quant_dtype=dtypes.fp8)  # ws: [n, 1]
+    return xq, xs, wq, ws
+
+
+def fp8_rowwise_reference(xq, xs, wq, ws):
+    """The dequantized FP32 product and its tolerance per element.
+
+    The fp8 operands are exact in FP32, so a correct result differs from this
+    one only by the BF16 rounding of the output (unit roundoff 2^-8 of |ref|)
+    and the order of the two FP32 sums (2 sqrt(K) 2^-24 of the sum of |terms|
+    each). A zero row gets a zero tolerance, a low-magnitude row one of its own
+    magnitude.
+    """
+    x = xq.float() * xs.float().reshape(-1, 1)
+    w = wq.float() * ws.float().reshape(-1, 1)
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        ref = x @ w.t()
+        terms = x.abs() @ w.abs().t()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+    tol = 2**-8 * ref.abs() + 4 * xq.shape[1] ** 0.5 * 2**-24 * terms
+    return ref, tol
+
+
+def fp8_rowwise_err(out, ref, tol, msg):
+    """Fraction of elements outside the tolerance; NaN and Inf are outside."""
+    bad = ~((out.float() - ref).abs() <= tol)
+    num = int(bad.sum().item())
+    if num:
+        i = tuple(bad.nonzero()[0].tolist())
+        aiter.logger.error(
+            f"{msg}: {num} of {bad.numel()} elements outside the FP32 reference "
+            f"tolerance, e.g. at {i}: {out[i].item()} vs {ref[i].item()} "
+            f"(tolerance {tol[i].item():.3e})"
+        )
+    return num / bad.numel()
+
+
+def run_fp8_torch(xq, wq, scale_a, scale_b):
+    return torch._scaled_mm(
+        xq, wq.t(), scale_a=scale_a, scale_b=scale_b, out_dtype=dtypes.bf16
+    )
+
+
+def run_fp8_tgemm(xq, wq, scale_a, scale_b):
+    return tgemm.mm(xq, wq, otype=dtypes.bf16, scale_a=scale_a, scale_b=scale_b)
+
+
+@benchmark()
+def test_gemm_fp8_rowwise(m, n, k, scales="[N, 1]"):
+    """tgemm.mm on fp8 with per-token x per-channel scales, the per-channel
+    scale laid out as ``scales``, or with per-tensor scales; both it and
+    torch._scaled_mm are timed and checked against the FP32 reference."""
+    xq, xs, wq, ws = fp8_rowwise_inputs(m, n, k)
+    if scales == "per-tensor":
+        scale_a, scale_b = xs.max().view(1), ws.max().view(1)
+        torch_scales = (scale_a, scale_b)
+    else:
+        scale_a = xs
+        scale_b = {"[N, 1]": ws, "[N]": ws.view(-1), "[1, N]": ws.view(1, -1)}[scales]
+        torch_scales = (xs, ws.view(1, -1))
+    ref, tol = fp8_rowwise_reference(xq, scale_a, wq, scale_b)
+    config = get_GEMM_A16W16_config(
+        m,
+        n,
+        k,
+        False,
+        str(dtypes.fp8),
+        str(dtypes.bf16),
+        True,
+        False,
+        per_tensor_scales=scales == "per-tensor",
+    )
+    # FLOPs = 2 m n k; bytes = fp8 operands + BF16 output + FP32 scales.
+    flops = 2 * m * n * k
+    nbytes = m * k + n * k + 2 * m * n + 4 * (scale_a.numel() + scale_b.numel())
+    ret = {"tgemm row": f"{config['libtype']} {config['solidx']}"}
+    for name, func, sa, sb in (
+        ("torch", run_fp8_torch, *torch_scales),
+        ("tgemm", run_fp8_tgemm, scale_a, scale_b),
+    ):
+        out, us = run_perftest(func, xq, wq, sa, sb, num_iters=TEST_NUM_ITERS)
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = fp8_rowwise_err(
+            out, ref, tol, f"{name} {(m, n, k)} {scales}"
+        )
     return ret
 
 
@@ -831,11 +947,20 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g"],
+    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g", "fp8_rowwise"],
     default=["normal", "asm_4g"],
     help="""Select test to run.
     e.g.: -t normal asm_4g    # default
           or -t skinny
+          or -t fp8_rowwise    # fp8 with per-token x per-channel (and
+                               # per-tensor) scales against an FP32 reference;
+                               # a numerical failure exits nonzero. Shapes from
+                               # -mnk, else the Muse Spark Open 816B TP4 dense
+                               # projections. Tuned rows come from the default
+                               # table, or from AITER_CONFIG_GEMM_BF16, which
+                               # replaces the default table and the
+                               # model_configs/ scan: pass the default file and
+                               # yours, separated by ":", to keep both.
           or -t out    # tgemm.mm(out=) on every backend
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
@@ -858,8 +983,9 @@ parser.add_argument(
     type=dtypes.str2tuple,
     nargs="+",
     const=None,
-    default=[(128, 32, 8192), (64, 256, 5120)],  # (64, 256, 5120) in tuned_gemm.csv
-    help="""Shape of mnk.
+    default=None,
+    help="""Shape of mnk. Default for -t normal: 128,32,8192 64,256,5120
+    (64, 256, 5120 is in tuned_gemm.csv).
     e.g. -mnk 128,32,8192""",
 )
 parser.add_argument(
@@ -904,11 +1030,12 @@ parser.add_argument(
 args = parser.parse_args()
 
 df = []
+fp8_failures = []
 for test in args.test:
     if test == "normal":
         for dtype in args.dtype:
             for otype in args.otype:
-                for m, n, k in args.mnk:
+                for m, n, k in args.mnk or [(128, 32, 8192), (64, 256, 5120)]:
                     if args.graph:
                         check_graph(dtype, m, n, k, otype)
                     ret = test_gemm(
@@ -935,8 +1062,22 @@ for test in args.test:
     elif test == "asm_4g":
         test_asm_last_tile_at_allocation_end()
         test_asm_4gib_operands()
+    elif test == "fp8_rowwise":
+        cases = [(mnk, "[N, 1]") for mnk in args.mnk or []] or [
+            ((m, n, k), scales)
+            for n, k in FP8_ROWWISE_NK
+            for m in FP8_ROWWISE_M
+            for scales in (FP8_SCALE_LAYOUTS if m in FP8_SCALE_LAYOUT_M else ["[N, 1]"])
+        ]
+        for (m, n, k), scales in cases:
+            ret = test_gemm_fp8_rowwise(m, n, k, scales=scales)
+            df.append(ret)
+            if any(v for key, v in ret.items() if key.endswith(" err")):
+                fp8_failures.append(((m, n, k), scales))
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("gemm_a16w16 summary (markdown):\n%s", df_md)
 if args.graph:
     aiter.logger.info("all graph capture/replay checks passed")
+if fp8_failures:
+    raise SystemExit(f"fp8_rowwise: numerical failures in {fp8_failures}")
