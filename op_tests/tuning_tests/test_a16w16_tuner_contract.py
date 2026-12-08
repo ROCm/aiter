@@ -15,6 +15,7 @@ import glob
 import importlib.util
 import os
 import runpy
+import subprocess
 import sys
 import types
 import unittest
@@ -25,9 +26,14 @@ import pandas as pd
 import torch
 
 import aiter.tuned_gemm as tuned
+import csrc.gemm_a16w16.gemm_a16w16_tune as probe_module
 from aiter.test_common import checkAllclose
 from aiter.utility.base_tuner import GemmCommonTuner
-from csrc.gemm_a16w16.gemm_a16w16_tune import GemmA16W16Tuner
+from csrc.gemm_a16w16.gemm_a16w16_tune import (
+    GemmA16W16Tuner,
+    generate_data,
+    selection_probe,
+)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CSRC_WRAPPER = os.path.join(ROOT, "csrc", "gemm_a16w16", "gemm_tuner.py")
@@ -259,30 +265,6 @@ class TestOpusErrRatio(unittest.TestCase):
         self.assertGreater(len(ratios), 0)
         self.assertLessEqual(max(ratios), limit)
 
-    def test_nan_output_is_above_the_limit_of_both_tuners(self):
-        opus_overrides = [
-            key.value
-            for key in self._class_value("ARG_DEFAULTS").keys
-            if isinstance(key, ast.Constant)
-        ]
-        self.assertNotIn("errRatio", opus_overrides)
-        limits = {
-            "GemmA16W16Tuner": GemmA16W16Tuner.ARG_DEFAULTS["errRatio"],
-            "OpusGemmA16W16Tuner": GemmCommonTuner.ARG_DEFAULTS["errRatio"],
-        }
-        reference = torch.randn(64, 128).to(torch.bfloat16)
-        candidates = {
-            "half NaN": _half_nan(reference),
-            "all NaN": torch.full_like(reference, float("nan")),
-        }
-        for tuner, limit in limits.items():
-            for name, candidate in candidates.items():
-                with self.subTest(tuner=tuner, candidate=name):
-                    ratio = checkAllclose(
-                        reference, candidate, atol=5e-2, rtol=5e-2, printLog=False
-                    )
-                    self.assertGreater(ratio, limit)
-
 
 def _half_nan(reference):
     out = reference.clone()
@@ -290,18 +272,103 @@ def _half_nan(reference):
     return out
 
 
+def _all_nan(reference):
+    return torch.full_like(reference, float("nan"))
+
+
 def _scaled(reference):
     return reference * 2
 
 
+class TestSelectionProbe(unittest.TestCase):
+    """The probe limit and the ``-m`` entry, on CPU with a stub for the op."""
+
+    ROW: ClassVar[dict] = {
+        "M": 64,
+        "N": 128,
+        "K": 256,
+        "bias": False,
+        "dtype": "torch.bfloat16",
+        "outdtype": "torch.bfloat16",
+        "scaleAB": False,
+        "bpreshuffle": False,
+        "err_ratio": 0.0,
+    }
+
+    def _probe(self, corrupt, **row):
+        def stub_op(inp, weights, **kwargs):
+            out = torch.nn.functional.linear(inp.float(), weights.float()).to(
+                torch.bfloat16
+            )
+            return corrupt(out)
+
+        def run_perftest(func, *args, **kwargs):
+            kwargs.pop("num_warmup", None)
+            kwargs.pop("num_iters", None)
+            return func(*args, **kwargs), 1.0
+
+        def generate_on_cpu(*args, **kwargs):
+            kwargs["device"] = "cpu"
+            return generate_data(*args, **kwargs)
+
+        with (
+            mock.patch.object(probe_module, "generate_data", generate_on_cpu),
+            mock.patch("aiter.tuned_gemm.gemm_a16w16", stub_op),
+            mock.patch("aiter.test_common.run_perftest", run_perftest),
+        ):
+            return selection_probe({**self.ROW, **row}, warmup=1, iters=2)
+
+    @staticmethod
+    def _wrong_fraction(out):
+        out = out.clone()
+        out.view(-1)[::12] += 100
+        return out
+
+    def test_a_correct_output_passes(self):
+        result = self._probe(lambda out: out)
+        self.assertEqual(result["err_ratio"], 0.0)
+        self.assertEqual(result["latency_us"], 1.0)
+
+    def test_a_nan_output_is_rejected(self):
+        for name, wrong in (("half NaN", _half_nan), ("all NaN", _all_nan)):
+            with self.subTest(candidate=name), self.assertRaises(AssertionError):
+                self._probe(wrong)
+
+    def test_the_limit_is_the_row_err_ratio_plus_the_margin(self):
+        with self.assertRaises(AssertionError):
+            self._probe(self._wrong_fraction, err_ratio=0.0)
+        result = self._probe(self._wrong_fraction, err_ratio=0.05)
+        self.assertGreater(result["err_ratio"], 0.05)
+
+    def test_the_module_entry_reaches_the_probe_runner(self):
+        environment = dict(os.environ, PYTHONPATH=ROOT)
+        environment.pop("AITER_SELECTION_PROBE_REQUEST", None)
+        done = subprocess.run(
+            [sys.executable, "-m", PROBE_MODULE, "--_selection_probe"],
+            cwd=ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=300,
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("AITER_SELECTION_PROBE_REQUEST", done.stderr)
+
+
 class TestWrongCandidateIsRejected(unittest.TestCase):
-    """The gate both tuners hand to mp_tuner: a half-NaN output and a 2x output
-    are far above the default error ratio."""
+    """The gate both tuners hand to mp_tuner: a NaN output and a 2x output are far
+    above the default error ratio. Both tuners use the same default (see
+    TestOpusErrRatio). The worker status is checked on a GPU only."""
 
     def test_error_ratio_is_above_the_default_on_cpu(self):
         limit = GemmCommonTuner.ARG_DEFAULTS["errRatio"]
         reference = torch.randn(64, 128).to(torch.bfloat16)
-        for name, wrong in (("half NaN", _half_nan), ("2x", _scaled)):
+        for name, wrong in (
+            ("half NaN", _half_nan),
+            ("all NaN", _all_nan),
+            ("2x", _scaled),
+        ):
             with self.subTest(candidate=name):
                 ratio = checkAllclose(
                     reference, wrong(reference), atol=5e-2, rtol=5e-2, printLog=False
