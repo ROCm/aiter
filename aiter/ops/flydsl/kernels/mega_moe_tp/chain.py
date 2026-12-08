@@ -6,7 +6,7 @@
 MoE with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4), gfx950. Reached through
 ``MegaMoeTP.small_weights`` / ``small_ok`` / ``forward_small`` (``aiter.ops.flydsl.mega_moe_tp``).
 
-``forward_small`` runs five ordinary launches, none of them a sort:
+``forward_small`` runs four (five above ``FUSED_SUM_ROWS`` rows) ordinary launches, none of them a sort:
 
 1. the router GEMM: split-K gate GEMM (fp32 gate, bf16x3) -> fp32 partials,
 2. the top-k: biased sigmoid top-4 with the routed scale folded into the weights. The MXFP4 (routed) / MXFP8
@@ -15,8 +15,9 @@ MoE with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4), 
 3. GEMM1: routed gate / up (+ SwiGLU-OAI, limit 7, + MXFP4 quant) with the shared expert's folded in; it builds
    its expert blocks from the ids,
 4. GEMM2: routed down (+ top-k weighting) with the shared expert's folded in (3 and 4: ``expert_gemms``, kernels
-   in ``chain_gemm.py``),
-5. the four weighted slot rows plus the shared expert summed to BF16 (``moe_slots_shared_reduce``).
+   in ``chain_gemm.py``); up to ``FUSED_SUM_ROWS`` rows it also sums the four weighted slot rows plus the shared
+   expert to BF16 as they are written,
+5. above ``FUSED_SUM_ROWS`` rows, that sum as its own launch (``moe_slots_shared_reduce``).
 
 The launch config of a row count is ``small_cfg(rows)``: the row of the nearest tuned count from it up in
 configs/mega_moe_tp_chain_tuned.csv (``AITER_CONFIG_MEGA_MOE_TP_CHAIN``) for the device's gfx / cu_num. A device or
@@ -61,6 +62,9 @@ from .chain_router import (
 from .common import device_key, nearest, tuned_rows
 
 SMALL_ROWS = (8, 128)
+# up to this many rows GEMM2's launch also sums the slot and shared rows (GEMM1's launch writes their sentinel);
+# above it the sentinel fill costs GEMM1 more than the separate reduce launch (gfx950, 128 rows: +2.3 us / layer)
+FUSED_SUM_ROWS = 64
 # The kernels issue ``mfma_f32_16x16x32_bf16`` and the scaled MFMA (gfx950 only) on 64-lane waves.
 SUPPORTED_ARCH = "gfx950"
 
@@ -617,7 +621,8 @@ def route_quant_small(
 @dataclass(frozen=True)
 class ExpertPlan:
     """Compiled launchers + grid sizes of the GEMM pair for ``n`` rows: ``rows`` the bound of GEMM1's 16-row
-    expert-block table, ``nsh1`` / ``nsh2`` the shared expert's workgroups leading each launch.
+    expert-block table, ``nsh1`` / ``nsh2`` the shared expert's workgroups leading each launch, ``fused`` whether
+    GEMM2's launch also sums the slot and shared rows (``FUSED_SUM_ROWS``).
     """
 
     n: int
@@ -626,6 +631,7 @@ class ExpertPlan:
     nsh2: int
     k1: object
     k2: object
+    fused: bool
 
 
 @functools.cache
@@ -637,6 +643,7 @@ def get_plan(n: int, cfg: ExpertCfg) -> ExpertPlan:
     bm = 16  # rows per routed tile
     # rows per folded shared down tile: at most the routed tile's rows
     g2_bm = min(cfg.sh_bm, bm)
+    fused = n <= FUSED_SUM_ROWS
     return ExpertPlan(
         n=n,
         rows=max_sorted_rows(n, E, TOPK, bm),
@@ -649,10 +656,12 @@ def get_plan(n: int, cfg: ExpertCfg) -> ExpertPlan:
             sh_pf=cfg.sh_pf,
             pairs=id_pairs_for(n),
             prio=cfg.g1_prio,
+            fill=fused,
         ),
         k2=compile_gemm2_shared_first(
-            tn=cfg.g2_tn, bm=bm, pf=cfg.g2_pf, sh_tn=cfg.sh_tn, sh_bm=g2_bm
+            tn=cfg.g2_tn, bm=bm, pf=cfg.g2_pf, sh_tn=cfg.sh_tn, sh_bm=g2_bm, fused=fused
         ),
+        fused=fused,
     )
 
 
@@ -669,8 +678,8 @@ def expert_gemms(plan, xq, xs, q8, s8, w, shared, topk_ids, topk_w):
         topk_ids, topk_w: (n, 4) int32 ids / float32 weights.
 
     Returns:
-        ``(slots, shared_out)``: (n, 4, H) BF16 weighted routed slot rows (rows of ids outside [0, E) are not
-        written) and (n, H) BF16 shared-expert output, for the caller's slot + shared reduction.
+        (n, H) BF16: the weighted routed slot rows plus the shared expert (a slot of an id outside [0, E), a
+        dropped route, adds zero).
     """
     n, rows, dev = plan.n, plan.rows, xq.device
     u8 = lambda t: t.view(torch.uint8).view(-1)
@@ -682,12 +691,13 @@ def expert_gemms(plan, xq, xs, q8, s8, w, shared, topk_ids, topk_w):
     nv = torch.empty(rows, device=dev, dtype=torch.int32)
     q = torch.empty((rows, 384), device=dev, dtype=torch.uint8)
     s = torch.empty((rows, 24), device=dev, dtype=torch.uint8)
-    # a slot row is written only for an id in [0, E): the caller's reduction masks dropped routes
-    # (``moe_slots_shared_reduce(..., topk_ids=, num_experts=)``); zero-filling here costs ~2-4 us per layer
+    # a slot row is written only for an id in [0, E): the reduce masks dropped routes by their ids. Fused, GEMM1's
+    # trailing workgroups fill the slot / shared rows with the sentinel GEMM2's in-launch reduce waits on
     out = torch.empty((n, 4, H), device=dev, dtype=torch.bfloat16)
     hq = torch.empty((n, 768), device=dev, dtype=torch.uint8)
     hs = torch.empty((n, 24), device=dev, dtype=torch.uint8)
     sh_out = torch.empty((n, H), device=dev, dtype=torch.bfloat16)
+    fin = torch.empty((n, H), device=dev, dtype=torch.bfloat16)
     ids = topk_ids.view(-1)
     _launch(
         plan.k1,
@@ -707,6 +717,8 @@ def expert_gemms(plan, xq, xs, q8, s8, w, shared, topk_ids, topk_w):
         ss13,
         hq.view(-1),
         hs.view(-1),
+        out.view(-1),
+        sh_out.view(-1),
         n,
         rows,
         plan.nsh1,
@@ -727,11 +739,15 @@ def expert_gemms(plan, xq, xs, q8, s8, w, shared, topk_ids, topk_w):
         sw2,
         ss2,
         sh_out.view(-1),
+        ids,
+        fin.view(-1),
         n,
         rows,
         plan.nsh2,
     )
-    return out, sh_out
+    if plan.fused:
+        return fin
+    return moe_slots_shared_reduce(out, sh_out, fin, topk_ids=topk_ids, num_experts=E)
 
 
 # ---------------------------------------------------------------- forward
@@ -795,7 +811,7 @@ def forward_small(
             f"MegaMoeTP.forward_small: {_router_reject(x, num_valid_rows)}"
         )
     (xq, xs), (q8, s8), topk_weight, topk_ids = routed
-    slots, shared = expert_gemms(
+    return expert_gemms(
         get_plan(rows, cfg[0]),
         xq,
         xs,
@@ -806,8 +822,6 @@ def forward_small(
         topk_ids,
         topk_weight,
     )
-    # dropped routes (ids outside [0, E)) leave their GEMM2 slot rows unwritten: the reduction masks them
-    return moe_slots_shared_reduce(slots, shared, topk_ids=topk_ids, num_experts=E)
 
 
 __all__ = [

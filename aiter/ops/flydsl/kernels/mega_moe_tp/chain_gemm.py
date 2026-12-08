@@ -28,6 +28,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from .. import buffer_ops
 from ..minimax_m3_moe_prefill.moe_mxfp4.gemm1_prefill import _swiglu_oai
 from ..moe_sorting_onewg import _raw, _wave_incl_scan_i32
 from .chain_router import _buf, _buf_load, _buf_store, _e8m0_fp8
@@ -42,6 +43,11 @@ from .common import (
 )
 
 H, I, E, TOPK = 6144, 768, 128, 4
+# GEMM2's slot / shared rows are reduced inside its launch: SC1 (write-through) stores and loads, and the
+# 0xFFFF_FFFF sentinel GEMM1's trailing workgroups write over them (no bf16 pair the tiles write is 0xFFFF_FFFF)
+SC1 = 16
+SUM_COLS = 2048  # columns per reduce workgroup (256 threads x 8 bf16)
+SUM_WGS = H // SUM_COLS  # reduce workgroups per row
 
 # ---------------------------------------------------------------- tile primitives
 
@@ -362,9 +368,10 @@ def compile_shared_gemm1(*, kw=1, pf=3, bm=16):
 
 
 @functools.cache
-def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
+def compile_shared_gemm2(*, tn=256, bm=16, pf=2, sc1=False):
     """The body ``tile(base, bid, A, AS, W, WS, OUT, m)`` of a down-GEMM tile of ``bm`` rows x ``tn`` columns with
-    ``pf`` K-steps in flight; the output goes through its ``lds_bytes`` of LDS from ``base``.
+    ``pf`` K-steps in flight; the output goes through its ``lds_bytes`` of LDS from ``base``. ``sc1``: write-through
+    stores (read by a reduce in the same launch).
     """
     # tn 64: one 16-column subtile per wave, so the wave's half of a 32-column scale word is runtime (wave parity);
     # its bytes are shifted into the even slot
@@ -382,7 +389,12 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
             sr = _buf(AS, m * (I // 32))
             wr = _buf(W, H * I, width=4)
             sw = _buf(WS, H * (I // 32))
-            out = _buf(OUT, m * H * 2)
+            if const_expr(sc1):
+                out = buffer_ops.create_buffer_resource(
+                    OUT, max_size=False, num_records_bytes=m * H * 2
+                )
+            else:
+                out = _buf(OUT, m * H * 2)
             ad = [
                 ((mb * bm + mi * 16 + l16) * I + q16 * 16) // 4
                 for mi in range_constexpr(mr)
@@ -441,9 +453,18 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2):
                     col = tx % 32 * 2 + c * 64
                     v = Vec(lds_ld(base, (row * tn + col) * 4, T.vec(2, T.f32), 8))
                     pk = v.to(fx.BFloat16).bitcast(fx.Int32)[0]
-                    _buf_store(
-                        out, (token * H + nb * tn + col) // 2, pk, mask=token < m
-                    )
+                    if const_expr(sc1):
+                        buffer_ops.buffer_store(
+                            pk,
+                            out,
+                            (token * H + nb * tn + col) // 2,
+                            mask=token < m,
+                            cache_modifier=SC1,
+                        )
+                    else:
+                        _buf_store(
+                            out, (token * H + nb * tn + col) // 2, pk, mask=token < m
+                        )
 
     tile.lds_bytes = bm * tn * 4
     return tile
@@ -586,7 +607,7 @@ def compile_routed_gemm1_id_rows(*, pf=3, pairs=256, prio=None):
 
 
 @functools.cache
-def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
+def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2, sc1=False):
     assert tn in (128, 256, 512) and bm == 16
     ni, mr = tn // 64, bm // 16
 
@@ -610,7 +631,12 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
                 base_byte_offset=fx.Int64(expert) * (H * I // 2),
             )
             sw = _buf(WS, E * H * (I // 32))
-            out = _buf(OUT, m * 4 * H * 2)
+            if const_expr(sc1):
+                out = buffer_ops.create_buffer_resource(
+                    OUT, max_size=False, num_records_bytes=m * 4 * H * 2
+                )
+            else:
+                out = _buf(OUT, m * 4 * H * 2)
             ad = [
                 ((mb * bm + mi * 16 + l16) * (I // 2) + q16 * 16) // 4
                 for mi in range_constexpr(mr)
@@ -676,14 +702,122 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2):
                     col = tx % 32 * 2 + c * 64
                     v = Vec(lds_ld(base, (row * tn + col) * 4, T.vec(2, T.f32), 8))
                     pk = (v * weight).to(fx.BFloat16).bitcast(fx.Int32)[0]
-                    _buf_store(
-                        out,
-                        ((token * 4 + slot) * H + nb * tn + col) // 2,
-                        pk,
-                        mask=token < m,
-                    )
+                    if const_expr(sc1):
+                        buffer_ops.buffer_store(
+                            pk,
+                            out,
+                            ((token * 4 + slot) * H + nb * tn + col) // 2,
+                            mask=token < m,
+                            cache_modifier=SC1,
+                        )
+                    else:
+                        _buf_store(
+                            out,
+                            ((token * 4 + slot) * H + nb * tn + col) // 2,
+                            pk,
+                            mask=token < m,
+                        )
 
     return routed_tile
+
+
+def _sentinel_fill(fid, P, S, m):
+    """Reduce workgroup ``fid``'s (row, 2048 columns) of the slot rows ``P`` [m, 4, H] and shared rows ``S``
+    [m, H] set to the 0xFFFF_FFFF sentinel (GEMM1's trailing workgroups, for the next launch's reduce).
+    """
+    tx = fx.thread_idx.x
+    row, chunk = fid // SUM_WGS, fid % SUM_WGS
+    col = chunk * SUM_COLS + tx * 8
+    pr = buffer_ops.create_buffer_resource(
+        P, max_size=False, num_records_bytes=m * 4 * H * 2
+    )
+    sr = buffer_ops.create_buffer_resource(
+        S, max_size=False, num_records_bytes=m * H * 2
+    )
+    neg = Vec.filled(4, -1, fx.Int32)
+    for k in range_constexpr(4):
+        buffer_ops.buffer_store(neg, pr, ((row * 4 + k) * H + col) // 2)
+    buffer_ops.buffer_store(neg, sr, (row * H + col) // 2)
+
+
+@flyc.jit
+def _slots_shared_sum(sid, P, S, O, IDS, m):
+    """Reduce workgroup ``sid``: (row, 2048 columns) of ``O = bf16(sum_k fp32(P[row, k]) + fp32(S[row]))``
+    once its operands are written, the slots summed in order 0..3 then the shared row, in fp32
+    (``moe_slots_shared_reduce``'s bits). The payload is its own ready flag (the sentinel); a slot whose id is
+    outside [0, E) (a dropped route: never written) is not waited for and adds zero. The wait is bounded (a lost
+    write gives a wrong output, never a hung GPU)."""
+    tx = fx.thread_idx.x
+    row, chunk = sid // SUM_WGS, sid % SUM_WGS
+    col = chunk * SUM_COLS + tx * 8
+    pr = buffer_ops.create_buffer_resource(
+        P, max_size=False, num_records_bytes=m * 4 * H * 2
+    )
+    sr = buffer_ops.create_buffer_resource(
+        S, max_size=False, num_records_bytes=m * H * 2
+    )
+    out = buffer_ops.create_buffer_resource(
+        O, max_size=False, num_records_bytes=m * H * 2
+    )
+    ir_ = buffer_ops.create_buffer_resource(
+        IDS, max_size=False, num_records_bytes=m * 4 * 4
+    )
+    keep = []
+    for k in range_constexpr(4):
+        eid = fx.Int32(
+            buffer_ops.buffer_load(ir_, row * 4 + k, vec_width=1, dtype=fx.Int32)
+        )
+        keep.append(((eid >= 0) & (eid < E)).select(fx.Int32(-1), fx.Int32(0)))
+
+    def ld():
+        vs = [
+            buffer_ops.buffer_load(
+                pr,
+                ((row * 4 + k) * H + col) // 2,
+                vec_width=4,
+                dtype=fx.Int32,
+                cache_modifier=SC1,
+            )
+            for k in range_constexpr(4)
+        ]
+        vs.append(
+            buffer_ops.buffer_load(
+                sr,
+                (row * H + col) // 2,
+                vec_width=4,
+                dtype=fx.Int32,
+                cache_modifier=SC1,
+            )
+        )
+        return vs
+
+    def ready(vs):
+        ok = fx.Int32(1)
+        for j in range_constexpr(5):
+            vv = Vec(vs[j])
+            for i in range_constexpr(4):
+                pending = fx.Int32(vv[i]) == fx.Int32(-1)
+                if const_expr(j < 4):
+                    pending = pending & (keep[j] != fx.Int32(0))
+                ok = pending.select(fx.Int32(0), ok)
+        return ok
+
+    # the loads that saw every operand written are the operands (loop-carried); one carried predicate
+    results = ld()
+    it = fx.Int32(0)
+    got = ready(results)
+    while got == 0:
+        fx.rocdl.s_sleep(1)
+        results = ld()
+        it = it + 1
+        got = (it >= fx.Int32(1 << 20)).select(fx.Int32(1), ready(results))
+    acc = Vec.filled(8, 0.0, fx.Float32)
+    for k in range_constexpr(4):
+        acc = acc + (Vec(results[k]) & keep[k]).bitcast(fx.BFloat16).to(fx.Float32)
+    sh = Vec(results[4]).bitcast(fx.BFloat16).to(fx.Float32)
+    buffer_ops.buffer_store(
+        (acc + sh).to(fx.BFloat16).bitcast(fx.Int32), out, (row * H + col) // 2
+    )
 
 
 # ---------------------------------------------------------------- launches
@@ -698,14 +832,17 @@ def compile_gemm1_shared_first(
     sh_pf=2,
     pairs=256,
     prio=None,
+    fill=False,
 ):
     """Routed GEMM1 launch whose first ``nsh`` workgroups run the shared expert's MXFP8 gate/up tiles.
 
-    Launch signature: ``(A, AS, W, WS, Q, S, IDS, EIDS, NV, A8, AS8, W8, WS8, Q8, S8, m, rows, nsh, stream)``
-    with ``A/AS`` the MXFP4 activations + e8m0 scales, ``W/WS`` the routed w13 + scales, ``Q/S`` the
+    Launch signature: ``(A, AS, W, WS, Q, S, IDS, EIDS, NV, A8, AS8, W8, WS8, Q8, S8, PF, SF, m, rows, nsh,
+    stream)`` with ``A/AS`` the MXFP4 activations + e8m0 scales, ``W/WS`` the routed w13 + scales, ``Q/S`` the
     MXFP4 SwiGLU output rows + scales, ``(IDS, EIDS, NV)`` = (``topk_ids``, block->expert map and
     row table, both written here: no sort launch), ``prio`` the prologue issue priority of the routed waves,
-    and ``*8`` the shared expert's MXFP8 operands. Grid = ``rows // bm * (I // 32) + nsh``.
+    ``*8`` the shared expert's MXFP8 operands and ``PF / SF`` GEMM2's (m, 4, H) slot / (m, H) shared rows, which
+    with ``fill`` ``3 * m`` trailing workgroups fill with the sentinel of GEMM2's in-launch reduce (unread
+    otherwise). Grid = ``nsh + rows // bm * (I // 32)`` (+ ``3 * m`` with ``fill``).
     """
     assert sh_bm in (16, 32, 64) and sh_kw in (1, 2, 4)
     assert pairs in (64, 128, 256, 512)
@@ -723,6 +860,8 @@ def compile_gemm1_shared_first(
         tier += f"_prio{prio[0]}{prio[1]}"
     tier += "_w13split"
     name = f"aiter_moe_gemm1_a4w4_swiglu_quant_h6144_i768_bm{bm}_tn{tn}_kw4_pf{pf}{tier}_shared_a8w8{sh_name}_first"
+    if fill:
+        name += "_fill"
     sh_tile = compile_shared_gemm1(kw=sh_kw, pf=sh_pf, bm=sh_bm)
     routed_tile = compile_routed_gemm1_id_rows(pf=pf, pairs=pairs, prio=prio)
 
@@ -747,6 +886,8 @@ def compile_gemm1_shared_first(
         WS8: fx.Tensor,
         Q8: fx.Tensor,
         S8: fx.Tensor,
+        PF: fx.Tensor,
+        SF: fx.Tensor,
         m: fx.Int32,
         rows: fx.Int32,
         nsh: fx.Int32,
@@ -754,10 +895,22 @@ def compile_gemm1_shared_first(
         smem = fx.SharedAllocator().allocate(Shared).peek()
         base = fx.Int32(fx.ptrtoint(smem.raw.ptr))
         bid = fx.Int32(fx.block_idx.x)
-        if bid < nsh:
-            sh_tile(base, bid, A8, AS8, W8, WS8, Q8, S8, m)
-        if bid >= nsh:
-            routed_tile(base, bid - nsh, A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows)
+        if const_expr(fill):
+            nrt = rows // bm * (I // tn)
+            if bid < nsh:
+                sh_tile(base, bid, A8, AS8, W8, WS8, Q8, S8, m)
+            else:
+                if bid < nsh + nrt:
+                    routed_tile(
+                        base, bid - nsh, A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows
+                    )
+                else:
+                    _sentinel_fill(bid - nsh - nrt, PF, SF, m)
+        else:
+            if bid < nsh:
+                sh_tile(base, bid, A8, AS8, W8, WS8, Q8, S8, m)
+            if bid >= nsh:
+                routed_tile(base, bid - nsh, A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows)
 
     @flyc.jit
     def launch_gemm1_shared_first(
@@ -776,15 +929,38 @@ def compile_gemm1_shared_first(
         WS8: fx.Tensor,
         Q8: fx.Tensor,
         S8: fx.Tensor,
+        PF: fx.Tensor,
+        SF: fx.Tensor,
         m: fx.Int32,
         rows: fx.Int32,
         nsh: fx.Int32,
         stream: fx.Stream,
     ):
         kernel(
-            A, AS, W, WS, Q, S, IDS, EIDS, NV, A8, AS8, W8, WS8, Q8, S8, m, rows, nsh
+            A,
+            AS,
+            W,
+            WS,
+            Q,
+            S,
+            IDS,
+            EIDS,
+            NV,
+            A8,
+            AS8,
+            W8,
+            WS8,
+            Q8,
+            S8,
+            PF,
+            SF,
+            m,
+            rows,
+            nsh,
         ).launch(
-            grid=(rows // bm * (I // tn) + nsh, 1, 1), block=(256, 1, 1), stream=stream
+            grid=(rows // bm * (I // tn) + nsh + (SUM_WGS * m if fill else 0), 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
         )
 
     launch_gemm1_shared_first.kernel_name = name
@@ -792,19 +968,27 @@ def compile_gemm1_shared_first(
 
 
 @functools.cache
-def compile_gemm2_shared_first(*, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16):
-    """Routed GEMM2 launch whose first ``nsh`` workgroups run the shared expert's MXFP8 down tiles.
+def compile_gemm2_shared_first(
+    *, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16, fused=False
+):
+    """Routed GEMM2 launch whose first ``nsh`` workgroups run the shared expert's MXFP8 down tiles and, with
+    ``fused``, whose last ``3 * m`` workgroups reduce the slot and shared rows to the layer's output as they are
+    written.
 
-    Launch signature: ``(A, AS, W, WS, OUT, IDS, WT, EIDS, A8, AS8, W8, WS8, OUT8, m, rows, nsh, stream)``;
-    ``OUT`` is (m, 4, H) BF16 slot rows (weighted), ``OUT8`` the shared expert's (m, H) BF16.
-    ``IDS`` is GEMM1's published row table (its ``NV``), ``EIDS`` its block->expert map and ``WT`` the
-    flat (token, slot) top-k weights.
+    Launch signature: ``(A, AS, W, WS, OUT, IDS, WT, EIDS, A8, AS8, W8, WS8, OUT8, TK, FIN, m, rows, nsh,
+    stream)``; ``OUT`` is (m, 4, H) BF16 slot rows (weighted), ``OUT8`` the shared expert's (m, H) BF16 (with
+    ``fused`` both sentinel-filled by a ``fill`` GEMM1 launch); ``FIN`` the (m, H) BF16 sum (``fused`` only). ``IDS`` is GEMM1's published row table (its
+    ``NV``), ``EIDS`` its block->expert map, ``WT`` the flat (token, slot) top-k weights and ``TK`` the topk ids.
+    The reduce workgroups have the highest ids, so they are dispatched only after every tile they wait for.
     """
     assert bm == 16 and sh_bm in (16, 32, 64)
     sh_name = "" if sh_bm == 16 else f"_bm{sh_bm}"
-    name = f"aiter_moe_gemm2_a4w4_partials_h6144_i768_bm{bm}_tn{tn}_pf{pf}_id_rows_shared_a8w8{sh_name}_tn{sh_tn}_first"
-    sh_tile = compile_shared_gemm2(tn=sh_tn, bm=sh_bm, pf=2)
-    routed_tile = compile_routed_gemm2_id_rows(tn=tn, bm=bm, pf=pf)
+    name = (
+        f"aiter_moe_gemm2_a4w4{'' if fused else '_partials'}_h6144_i768_bm{bm}_tn{tn}_pf{pf}_id_rows_shared_a8w8"
+        f"{sh_name}_tn{sh_tn}_first{'_sum' if fused else ''}"
+    )
+    sh_tile = compile_shared_gemm2(tn=sh_tn, bm=sh_bm, pf=2, sc1=fused)
+    routed_tile = compile_routed_gemm2_id_rows(tn=tn, bm=bm, pf=pf, sc1=fused)
     lds = max(bm * tn * 4, sh_tile.lds_bytes)
 
     @fx.struct
@@ -826,6 +1010,8 @@ def compile_gemm2_shared_first(*, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16):
         W8: fx.Tensor,
         WS8: fx.Tensor,
         OUT8: fx.Tensor,
+        TK: fx.Tensor,
+        FIN: fx.Tensor,
         m: fx.Int32,
         rows: fx.Int32,
         nsh: fx.Int32,
@@ -833,10 +1019,24 @@ def compile_gemm2_shared_first(*, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         base = fx.Int32(fx.ptrtoint(smem.raw.ptr))
         bid = fx.Int32(fx.block_idx.x)
-        if bid < nsh:
-            sh_tile(base, bid, A8, AS8, W8, WS8, OUT8, m)
-        if bid >= nsh:
-            routed_tile(base, bid - nsh, A, AS, W, WS, OUT, IDS, WT, EIDS, m, rows)
+        if const_expr(fused):
+            nrt = rows // bm * (H // tn)
+            # one if / else chain: no role's stores lie on another role's path (keeps the block-table loads
+            # scalar)
+            if bid < nsh:
+                sh_tile(base, bid, A8, AS8, W8, WS8, OUT8, m)
+            else:
+                if bid < nsh + nrt:
+                    routed_tile(
+                        base, bid - nsh, A, AS, W, WS, OUT, IDS, WT, EIDS, m, rows
+                    )
+                else:
+                    _slots_shared_sum(bid - nsh - nrt, OUT, OUT8, FIN, TK, m)
+        else:
+            if bid < nsh:
+                sh_tile(base, bid, A8, AS8, W8, WS8, OUT8, m)
+            if bid >= nsh:
+                routed_tile(base, bid - nsh, A, AS, W, WS, OUT, IDS, WT, EIDS, m, rows)
 
     @flyc.jit
     def launch_gemm2_shared_first(
@@ -853,15 +1053,36 @@ def compile_gemm2_shared_first(*, tn=256, bm=16, pf=2, sh_tn=256, sh_bm=16):
         W8: fx.Tensor,
         WS8: fx.Tensor,
         OUT8: fx.Tensor,
+        TK: fx.Tensor,
+        FIN: fx.Tensor,
         m: fx.Int32,
         rows: fx.Int32,
         nsh: fx.Int32,
         stream: fx.Stream,
     ):
         kernel(
-            A, AS, W, WS, OUT, IDS, WT, EIDS, A8, AS8, W8, WS8, OUT8, m, rows, nsh
+            A,
+            AS,
+            W,
+            WS,
+            OUT,
+            IDS,
+            WT,
+            EIDS,
+            A8,
+            AS8,
+            W8,
+            WS8,
+            OUT8,
+            TK,
+            FIN,
+            m,
+            rows,
+            nsh,
         ).launch(
-            grid=(rows // bm * (H // tn) + nsh, 1, 1), block=(256, 1, 1), stream=stream
+            grid=(rows // bm * (H // tn) + nsh + (SUM_WGS * m if fused else 0), 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
         )
 
     launch_gemm2_shared_first.kernel_name = name
