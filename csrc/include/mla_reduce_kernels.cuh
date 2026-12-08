@@ -2206,7 +2206,9 @@ struct MlaReduceRowsConfig
 {
     // (row, split) partials kept in flight per thread.
     static constexpr int32_t kInFlight = 8;
-    static constexpr int32_t kWgPerCu  = 16;
+    // 20 against 16: 0.5-7% faster at QH96 decode / verify reduces of 60-190 MiB (q5, 16-32
+    // requests, gfx1250); 24-64 were mixed.
+    static constexpr int32_t kWgPerCu  = 20;
     static constexpr int32_t kMaxRows  = 16;
 };
 
