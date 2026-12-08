@@ -6,7 +6,8 @@
 Arms are the adaptive kernel (`adaptive`), the single-launch kernel (`single`),
 the FlyDSL one-block kernel (`oneblock`) and the C++ one-block kernel (`hip`).
 `main` is not timed: each record names the arm main's dispatch picks for the
-cell, so its time is that arm's. Every arm is checked against `torch.topk`
+cell where the adaptive bands decline it, so its time is that arm's. Every arm is
+checked against `torch.topk`
 after the eager call and, untimed after the timers, after each of 3 replays of
 a one-call graph, the output poisoned before each.
 
@@ -351,6 +352,13 @@ class Arms:
             x, 1, sl, out, cell.rows, x.stride(0), x.stride(1), cell.k,
             bool(cell.stable), None,
         )  # fmt: skip
+        if backend == topk.BACKEND_ADAPTIVE:
+            # Adaptive is timed against what runs where its bands decline: no
+            # `seq_lens` declines them and leaves the single-launch bands, and the
+            # tensor contract this call passed covers that kernel too.
+            backend = self.gate.decode_backend_for_shape(
+                x, None, cell.rows, cell.k, bool(cell.stable)
+            )
         if backend == topk.BACKEND_SINGLE:
             return "single"
         if backend != topk.BACKEND_DEFAULT:

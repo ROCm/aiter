@@ -57,8 +57,8 @@ BACKEND_DEFAULT = "default"
 BACKEND_SINGLE = "single"
 BACKEND_ADAPTIVE = "adaptive"
 
-# Which shapes the adaptive kernel is fastest for. One entry, with names in
-# place of the numbers:
+# Which shapes go to the adaptive kernel. One entry, with names in place of the
+# numbers:
 #
 #   (arch, cu_count): {
 #       stable: {
@@ -71,131 +71,192 @@ BACKEND_ADAPTIVE = "adaptive"
 #
 # Every k in a group shares its bands. Bounds are inclusive, and a max_width of
 # None means no upper bound: (4_096, 4_096, 128, 512) admits width 4096 at 128
-# to 512 rows. The row minimum is not decoration: one row of a narrow buffer
-# goes to a one-block kernel, which has no grid to fill while the adaptive
-# kernel pays for having one.
+# to 512 rows. Bands of one group may share a width but never a (width, rows)
+# point. The row minimum is not decoration: on a few rows of a narrow buffer a
+# one-block kernel, which has no grid to fill, can beat the adaptive kernel.
 #
 # Keyed by CU count as well as arch: one arch name spans several, and the grid
 # these were measured against is built from that count. A pair the table does
 # not name is routed by the single-launch gate below alone.
 #
-# A cell is admitted only when this kernel is the fastest of the four decode
-# kernels (adaptive, single-launch, FlyDSL one-block, C++ one-block) and at least
-# 1.05x faster than the kernel the gate would pick without it, on a full buffer
-# and on a padded one bounded at its live length. With the bound at the buffer
-# width, as under graph capture, it must also not be slower than that kernel at
-# any live length, on every buffer that rounds up to the band's width
-# (`decode_adaptive_gate_width`), not only on the width itself: the gate sees
-# neither, and that kernel can change between two measured widths. Every entry
-# assumes the caller declares `max_row_len`.
+# A point (measured width, row count, k group) stays only while this kernel is
+# not slower than the kernel the gate would pick without it, at any live length,
+# on every buffer that rounds up to that width (`decode_adaptive_gate_width`),
+# with the bound at the buffer width as under graph capture: the gate sees
+# neither the live length nor the exact width, and that kernel can change
+# between two measured widths. A point joins only if each such buffer, full,
+# also wins by 1.05x. A caller that states no bound is looked up at its buffer
+# width, which is that case.
 _ADAPTIVE_BANDS_BY_K_GROUP = {
     ("gfx942", 80): {
         True: {
             (256,): (
-                (32_768, 32_768, 256, 512),
-                (65_536, 65_536, 1, 8),
-                (131_072, 131_072, 1, 16),
-                (262_144, 262_144, 1, 8),
-                (1_048_576, 1_048_576, 1, 2),
+                (4_096, 32_768, 1, 512),
+                (65_536, 65_536, 1, 16),
+                (65_536, 65_536, 64, 512),
+                (131_072, 1_048_576, 1, 512),
             ),
             (512, 1024, 2048): (
-                (32_768, 32_768, 1, 4),
+                (16_384, 32_768, 1, 512),
                 (65_536, 65_536, 1, 16),
+                (65_536, 65_536, 64, 512),
+                (131_072, 131_072, 1, 512),
+                (262_144, 262_144, 1, 8),
+                (262_144, 1_048_576, 32, 512),
+                (524_288, 1_048_576, 1, 4),
             ),
             (4096,): (
-                (32_768, 65_536, 128, 512),
-                (262_144, 262_144, 1, 16),
-                (1_048_576, 1_048_576, 1, 16),
+                (8_192, 8_192, 256, 256),
+                (16_384, 16_384, 256, 256),
+                (20_000, 20_000, 256, 256),
+                (32_768, 32_768, 32, 64),
+                (32_768, 32_768, 256, 256),
+                (65_536, 65_536, 64, 64),
+                (65_536, 65_536, 256, 256),
+                (131_072, 131_072, 256, 256),
+                (262_144, 262_144, 64, 64),
+                (262_144, 262_144, 256, 256),
+                (262_144, 1_048_576, 1, 16),
             ),
         },
         False: {
             (256,): (
-                (32_768, 32_768, 128, 512),
-                (65_536, 65_536, 1, 16),
-                (131_072, 131_072, 1, 8),
-                (262_144, 262_144, 1, 4),
-                (1_048_576, 1_048_576, 1, 2),
+                (4_096, 32_768, 1, 512),
+                (65_536, 131_072, 1, 16),
+                (65_536, 131_072, 64, 512),
+                (262_144, 262_144, 1, 16),
+                (262_144, 262_144, 64, 512),
+                (524_288, 1_048_576, 1, 512),
             ),
             (512, 1024, 2048): (
+                (4_096, 8_192, 1, 1),
+                (4_096, 8_192, 4, 64),
+                (16_384, 16_384, 1, 2),
+                (16_384, 16_384, 8, 512),
+                (20_000, 20_000, 1, 1),
+                (20_000, 20_000, 4, 4),
+                (20_000, 20_000, 32, 512),
                 (32_768, 32_768, 1, 2),
-                (65_536, 65_536, 1, 16),
-                (131_072, 262_144, 1, 8),
-                (1_048_576, 1_048_576, 1, 2),
+                (32_768, 32_768, 32, 512),
+                (65_536, 65_536, 1, 4),
+                (65_536, 65_536, 16, 16),
+                (65_536, 65_536, 64, 128),
+                (65_536, 65_536, 512, 512),
+                (131_072, 131_072, 64, 64),
+                (131_072, 131_072, 512, 512),
+                (262_144, 262_144, 1, 1),
+                (262_144, 262_144, 64, 64),
+                (262_144, 262_144, 512, 512),
+                (524_288, 524_288, 1, 2),
+                (524_288, 1_048_576, 64, 512),
+                (1_048_576, 1_048_576, 1, 4),
             ),
-            (4096,): ((1_048_576, 1_048_576, 1, 16),),
+            (4096,): (
+                (4_096, 4_096, 32, 64),
+                (8_192, 8_192, 8, 64),
+                (8_192, 20_000, 1, 1),
+                (16_384, 16_384, 8, 64),
+                (20_000, 20_000, 4, 64),
+                (32_768, 32_768, 64, 64),
+                (1_048_576, 1_048_576, 1, 16),
+            ),
         },
     },
     ("gfx942", 228): {
         True: {
             (256,): (
-                (4_096, 4_096, 256, 512),
-                (8_192, 20_000, 1, 512),
-                (32_768, 32_768, 1, 4),
-                (65_536, 131_072, 1, 16),
-                (262_144, 524_288, 1, 8),
-                (1_048_576, 1_048_576, 1, 2),
+                (4_096, 65_536, 1, 512),
+                (131_072, 131_072, 1, 32),
+                (131_072, 131_072, 128, 512),
+                (262_144, 1_048_576, 1, 512),
             ),
             (512, 1024, 2048): (
-                (4_096, 16_384, 256, 512),
-                (20_000, 20_000, 1, 512),
-                (32_768, 32_768, 1, 4),
-                (65_536, 65_536, 1, 8),
-                (524_288, 524_288, 1, 2),
-                (1_048_576, 1_048_576, 1, 1),
+                (16_384, 32_768, 1, 512),
+                (65_536, 65_536, 1, 32),
+                (65_536, 65_536, 128, 512),
+                (131_072, 131_072, 1, 8),
+                (131_072, 131_072, 32, 512),
+                (262_144, 262_144, 32, 32),
+                (262_144, 262_144, 128, 512),
+                (262_144, 1_048_576, 1, 4),
+                (524_288, 1_048_576, 32, 512),
             ),
             (4096,): (
-                (8_192, 65_536, 256, 512),
-                (262_144, 524_288, 1, 16),
-                (1_048_576, 1_048_576, 1, 8),
+                (8_192, 1_048_576, 128, 128),
+                (262_144, 1_048_576, 1, 16),
             ),
         },
         False: {
             (256,): (
-                (4_096, 8_192, 1, 512),
-                (16_384, 16_384, 1, 8),
-                (20_000, 32_768, 1, 4),
-                (65_536, 131_072, 1, 16),
-                (262_144, 1_048_576, 1, 4),
+                (4_096, 65_536, 1, 512),
+                (131_072, 131_072, 1, 32),
+                (131_072, 131_072, 128, 512),
+                (262_144, 524_288, 1, 512),
+                (1_048_576, 1_048_576, 1, 16),
+                (1_048_576, 1_048_576, 64, 512),
             ),
             (512, 1024, 2048): (
-                (8_192, 8_192, 1, 2),
+                (4_096, 4_096, 2, 8),
+                (4_096, 8_192, 64, 128),
+                (8_192, 8_192, 1, 8),
+                (16_384, 16_384, 1, 4),
+                (16_384, 16_384, 16, 512),
+                (20_000, 20_000, 2, 4),
+                (20_000, 20_000, 16, 512),
                 (32_768, 32_768, 1, 2),
-                (65_536, 131_072, 1, 16),
-                (262_144, 524_288, 1, 8),
-                (1_048_576, 1_048_576, 1, 2),
+                (32_768, 32_768, 64, 512),
+                (65_536, 65_536, 1, 2),
+                (65_536, 1_048_576, 128, 512),
+                (262_144, 262_144, 1, 2),
+                (524_288, 524_288, 1, 8),
+                (1_048_576, 1_048_576, 1, 4),
             ),
             (4096,): (
-                (8_192, 20_000, 256, 512),
+                (8_192, 20_000, 1, 4),
+                (8_192, 32_768, 64, 128),
                 (1_048_576, 1_048_576, 1, 4),
             ),
         },
     },
     ("gfx950", 256): {
         True: {
-            (512, 1024, 2048): (
-                # Admitted against the one-workgroup kernel; planes 8193..20000
-                # now take the faster one-block kernel instead, so this band's
-                # 1.05x rule is unverified until it is re-fitted.
-                (20_000, 20_000, 1, 128),
-                (524_288, 524_288, 1, 2),
-            ),
-            (4096,): (
-                (262_144, 262_144, 1, 32),
-                (524_288, 1_048_576, 1, 8),
-            ),
-        },
-        False: {
             (256,): (
-                (4_096, 4_096, 1, 256),
-                (8_192, 8_192, 1, 16),
+                (4_096, 8_192, 1, 256),
+                (16_384, 16_384, 32, 32),
             ),
             (512, 1024, 2048): (
                 (262_144, 262_144, 1, 4),
                 (524_288, 1_048_576, 1, 2),
             ),
             (4096,): (
-                (524_288, 524_288, 1, 4),
-                (1_048_576, 1_048_576, 1, 2),
+                (262_144, 262_144, 1, 32),
+                (524_288, 1_048_576, 1, 128),
+            ),
+        },
+        False: {
+            (256,): (
+                (4_096, 4_096, 1, 1),
+                (4_096, 4_096, 64, 256),
+                (8_192, 8_192, 1, 1),
+                (8_192, 8_192, 16, 512),
+                (16_384, 16_384, 1, 512),
+                (20_000, 20_000, 1, 2),
+                (20_000, 20_000, 64, 64),
+                (32_768, 32_768, 1, 256),
+                (65_536, 65_536, 64, 128),
+                (65_536, 65_536, 512, 512),
+                (65_536, 131_072, 1, 16),
+                (262_144, 262_144, 1, 4),
+                (524_288, 524_288, 1, 16),
+                (1_048_576, 1_048_576, 1, 4),
+                (1_048_576, 1_048_576, 512, 512),
+            ),
+            (512, 1024, 2048): (
+                (262_144, 524_288, 1, 16),
+                (1_048_576, 1_048_576, 1, 8),
+            ),
+            (4096,): (
+                (262_144, 1_048_576, 1, 16),
             ),
         },
     },
@@ -233,9 +294,9 @@ def _decode_backend(
     """Which of the four decode kernels is fastest for this shape.
 
     The two tables read different lengths and must keep doing so. The adaptive
-    bands read `adaptive_width`, the caller's bound rounded up to a measured
-    width, because that kernel is configured from it; `None` means no bound
-    was stated, or none a band can speak for, and declines them. The
+    bands read `adaptive_width`, the caller's bound (the width when none is
+    stated) rounded up to a measured width, because that kernel is configured
+    from it; `None` means no band can speak for it, and declines them. The
     single-launch bands read the physical `width` they were fitted on, so a
     bound never moves a call between the single-launch kernel and the one-block
     path.
@@ -287,35 +348,31 @@ def decode_adaptive_gate_width(width: int, max_row_len: int) -> int | None:
     return next((w for w in _ADAPTIVE_WIDTHS if w >= bound), _ADAPTIVE_WIDTHS[-1])
 
 
-def decode_adaptive_width(width: int, max_row_len: int) -> int:
+def _decode_row_bound(width: int, max_row_len: int | None) -> int:
+    """The row length bound the adaptive path is sized for.
+
+    `None`, or a bound below 1, is no bound, and the buffer width stands in.
+    """
+    return width if max_row_len is None or max_row_len < 1 else max_row_len
+
+
+def decode_adaptive_width(width: int, max_row_len: int | None) -> int:
     """The row length the adaptive path is configured on.
 
     A decode buffer is allocated once at the model's maximum context, so its
     physical width says what a row *could* hold and `seq_lens` says what it
-    does. `seq_lens` is device-resident and this runs on the host, so the only
-    way the host learns the live length is for the caller to state a bound.
+    does. `seq_lens` is device-resident and this runs on the host, so the host
+    learns no more than the width unless the caller states a tighter bound.
 
     The config takes the gate's width, so an admitted shape runs the config its
     band was measured with, but never past the buffer: a config sized beyond
     the rows the buffer can hold launches workgroups that find nothing to read.
     A bound the gate declines, reached only by forcing the backend, is
     configured on itself.
-
-    `top_k_per_row_decode` holds the `max_row_len` contract. It is required here:
-    the gate declines the adaptive path when the caller states no bound (see
-    `decode_backend_for_shape`), so `None` reaching this function is a bug. The
-    physical width is not a fallback, because the bands were admitted assuming
-    a configuration sized to the bound.
     """
-    if max_row_len is None:
-        raise ValueError(
-            "max_row_len is required to configure the adaptive path; the gate "
-            "declines when it is None, so this path should be unreachable"
-        )
-    if max_row_len < 1:
-        raise ValueError(f"max_row_len must be positive, got {max_row_len}")
-    gated = decode_adaptive_gate_width(width, max_row_len)
-    return min(width, max_row_len if gated is None else gated)
+    bound = _decode_row_bound(width, max_row_len)
+    gated = decode_adaptive_gate_width(width, bound)
+    return min(width, bound if gated is None else gated)
 
 
 def decode_backend_for_shape(
@@ -350,13 +407,13 @@ def decode_backend_for_shape(
         num_rows,
         k,
         values is None,
-        # No bound means the host cannot size the adaptive config, and no
-        # `seq_lens` leaves the adaptive kernel nothing to read row lengths from,
-        # so either declines it; the single-launch bands still see the width.
-        # A bound below 1 is no bound: it holds only for a batch of empty rows.
+        # No `seq_lens` leaves the adaptive kernel nothing to read row lengths
+        # from, so it declines; the single-launch bands still see the width.
         (
             None
-            if max_row_len is None or max_row_len < 1 or seq_lens is None
-            else decode_adaptive_gate_width(width, max_row_len)
+            if seq_lens is None
+            else decode_adaptive_gate_width(
+                width, _decode_row_bound(width, max_row_len)
+            )
         ),
     )

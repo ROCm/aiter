@@ -468,11 +468,11 @@ def _adaptive_plan(
     device: int,
 ) -> tuple:
     """The adaptive launcher on GPU `device`, its scratch slots and its launch scalars
-    (grid, parts, parts_magic, short_max, compact_min) for one shape, so a call
+    (grid, parts, parts_magic, short_max, compact_min, alone_max) for one shape, so a call
     computes none of it.
     """
     cfg = _adaptive.decode_adaptive_config(
-        rows, seq, k, ordered=ordered, cu_count=cu_count
+        rows, seq, k, ordered=ordered, cu_count=cu_count, arch=get_gfx_runtime()
     )
     launcher = _launcher_on(
         _adaptive.create_topk_per_row_decode_adaptive_kernel(
@@ -480,7 +480,14 @@ def _adaptive_plan(
         ),
         device,
     )
-    launch = (cfg.grid, cfg.parts, cfg.parts_magic, cfg.short_max, cfg.compact_min)
+    launch = (
+        cfg.grid,
+        cfg.parts,
+        cfg.parts_magic,
+        cfg.short_max,
+        cfg.compact_min,
+        cfg.alone_max,
+    )
     return launcher, cfg.scratch_slots, launch
 
 
@@ -667,10 +674,7 @@ def _decode_with_backend(
         return
     stream = torch.cuda.current_stream(logits.device)
 
-    # Without a bound the gate can only answer single or default, and both run the
-    # single-launch kernel below, so it is not asked. Below 1 is no bound, as in
-    # the gate.
-    if backend is None and max_row_len is not None and max_row_len >= 1:
+    if backend is None:
         # The tensor contract was enforced above, so only the shape is asked.
         backend = decode_backend_for_shape(
             logits,
@@ -684,10 +688,8 @@ def _decode_with_backend(
         )
 
     if backend == BACKEND_ADAPTIVE:
-        # Only the adaptive path takes a host-side config, and it is reached only
-        # when the gate admitted the call, which needs `max_row_len`. So the
-        # width is computed here, not before the gate: `decode_adaptive_width`
-        # requires a bound and a `None` reaching it is a bug, not a fallback.
+        # Only the adaptive path takes a host-side config, so its width is
+        # computed here, not before the gate.
         cfg_width = decode_adaptive_width(width, max_row_len)
         _run_adaptive(
             logits,

@@ -1484,14 +1484,13 @@ def top_k_per_row_decode(
     candidate and a consumer that ranks these scores needs no extra mask.
 
     `max_row_len` is an upper bound on every `seqLens` entry, for a `logits`
-    buffer sized to a maximum context that decode only partly fills. Stating it
-    opts the call into the adaptive path; `None`, or a bound below 1, declines
-    that path only.
+    buffer sized to a maximum context that decode only partly fills. `None`, or
+    a bound below 1, means the buffer width.
 
     It sizes the kernel, never the read: rows are still read to `seqLens`. A
     bound below a live row stays exact but runs slower; one far above builds a
-    larger kernel than needed. Under graph capture pass the model's maximum
-    context, since a bound that picks a new config compiles on its first call.
+    larger kernel than needed. Under graph capture leave it `None`, since a
+    bound that picks a new config compiles on its first call.
 
     Packed rows: ``logits`` is a flat buffer, row r's scores at element
     ``row_starts[r]`` [numRows] i32 (``stride0`` / ``stride1`` unused), the
