@@ -49,11 +49,12 @@ def _views(pages):
 EDGE_SCALES = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x7E, 0x38, 0x30, 0x40]
 
 
-def _case(batch, S, ctx, seed, device, mb=None, edge=False):
+def _case(batch, S, ctx, seed, device, mb=None, edge=False, longer=None):
     """The same inputs on every rank (one generator seed): pages, table, lengths
     and every rank's index-q rows; this rank takes head ``rank``. ``mb``: a score
     bound (block-table width) wider than the context; ``edge``: scale bytes from
-    EDGE_SCALES."""
+    EDGE_SCALES; ``longer`` (0 / 1): every request ``ctx - longer * BLK`` tokens
+    but the first, ``ctx`` (a per-rank run count, rank 0 one more with 1)."""
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     blocks = -(-ctx // BLK)
@@ -83,6 +84,9 @@ def _case(batch, S, ctx, seed, device, mb=None, edge=False):
     if batch > 2:
         lens[1] = 1
         lens[2] = min(BLK * 64 + 3, ctx)  # a chunk edge
+    if longer is not None:
+        lens.fill_(ctx - longer * BLK)
+        lens[0] = ctx
     seq = lens.to(torch.int32)
     iq = (torch.randn(batch * S, WORLD, 128, device=device, generator=g) * 2).to(
         torch.float8_e4m3fn
@@ -151,9 +155,10 @@ def rank_main(rank, init_method, cases, perf):
     from aiter.ops.flydsl import minimax_m3_index_split4 as M
 
     report = []
-    for batch, S, ctx, mb, edge in cases:
+    for batch, S, ctx, mb, edge, *longer in cases:
+        longer = longer[0] if longer else None
         pages, table, seq, iq, nb = _case(
-            batch, S, ctx, 1000 + batch * 10 + S, device, mb, edge
+            batch, S, ctx, 1000 + batch * 10 + S, device, mb, edge, longer
         )
         iq_head = iq[:, rank : rank + 1].contiguous()
         ref = _reference(pages, table, seq, iq_head, S, nb)
@@ -628,7 +633,7 @@ def main():
         print("skip: gfx950 only")
         return
     # (requests, rows a request, context): below the bound and S 4 (one-GPU scorer),
-    # the small (<= 32) and wide kernels, the unit / run splits, the max
+    # the small (<= 32) and wide kernels, the unit / half / run splits, the max
     cases = [
         # (requests, rows a request, context, score bound or None, edge scales)
         (16, 8, 142000, None, False),  # below the request bound
@@ -640,6 +645,13 @@ def main():
         (40, 8, 70000, None, True),  # zero / subnormal / saturating scales
         (64, 8, 142000, None, False),
         (256, 8, 9000, 600, False),  # the most requests
+        # runs per rank at both sides of the unit / half / whole boundaries
+        # (52 / 53, 200 / 201): every request k 64-block chunks, the first one
+        # block longer with longer=1 (rank 0 one run more than the others)
+        (52, 8, 64 * BLK, 600, False, 0),  # 52 runs: units
+        (52, 8, 64 * BLK + BLK, 600, False, 1),  # 53 on rank 0: half runs
+        (40, 8, 5 * 64 * BLK, 600, False, 0),  # 200 runs: half runs
+        (40, 8, 5 * 64 * BLK + BLK, 600, False, 1),  # 201 on rank 0: whole runs
     ]
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with Pool(WORLD) as pool:
