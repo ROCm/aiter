@@ -759,19 +759,11 @@ def pull_mxfp8_enabled() -> bool:
     return os.environ.get(PULL_MXFP8_ENV, "").strip() == "1"
 
 
-PULL_MXFP8_SHUFFLED_ENV = "AITER_FLY_AR_PULL_MXFP8_SHUFFLED"
-
-
 def pull_mxfp8_shuffled_enabled() -> bool:
-    """Whether the pull engine also builds its preshuffled-operand MXFP8 kernels (opt-in on top of
-    ``AITER_FLY_AR_PULL_MXFP8=1``: ``AITER_FLY_AR_PULL_MXFP8_SHUFFLED=1``, a third set of cold JIT builds).
-    Off, a shuffled MXFP8 call takes the AR + RMSNorm, the quant and the shuffle."""
-    import os
-
-    return (
-        pull_mxfp8_enabled()
-        and os.environ.get(PULL_MXFP8_SHUFFLED_ENV, "").strip() == "1"
-    )
+    """Whether the pull engine also builds its preshuffled-operand MXFP8 kernels: wherever it builds the
+    MXFP8-output ones (no switch of its own; a caller asking for ``shuffle=True`` gets the in-launch output
+    where every rank built them, else the AR + RMSNorm, the quant and the relayout)."""
+    return pull_mxfp8_enabled()
 
 
 def agree_pull_mxfp8(engine, group) -> None:
