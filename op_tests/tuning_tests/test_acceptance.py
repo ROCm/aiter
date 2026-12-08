@@ -148,9 +148,9 @@ class TestGemmEmulation(unittest.TestCase):
 
 class TestSlopeCap(unittest.TestCase):
     def test_default_cap_scales_with_output_size(self):
-        self.assertAlmostEqual(default_slope_cap(UB, 32), 4 * UB / math.sqrt(32))
+        self.assertAlmostEqual(default_slope_cap(UB, 32), 7 * UB / math.sqrt(32))
         self.assertEqual(default_slope_cap(UB, 1 << 20), SLOPE_CAP)
-        self.assertEqual(default_slope_cap(UB, 0), 4 * UB)
+        self.assertEqual(default_slope_cap(UB, 0), 7 * UB)
 
     def test_small_output_has_a_wider_cap(self):
         g = torch.Generator().manual_seed(5)
@@ -293,6 +293,12 @@ class TestDtypeTable(unittest.TestCase):
         self.assertEqual(accumulation_error(1024), 1024 * 2.0**-24)
         self.assertEqual(accumulation_error(0, 16), 16 * 2.0**-8)
         self.assertEqual(accumulation_error(8, 2), 8 * 2.0**-24 + 2 * 2.0**-8)
+        self.assertEqual(accumulation_error(8, 0, 2.0**-13), 8 * 2.0**-24 + 2.0**-13)
+
+    def test_accumulation_error_rejects_a_negative_term(self):
+        for args in ((-1,), (8, -1), (8, 0, -1e-6)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                accumulation_error(*args)
 
     def test_fp16_output_scales_the_bound(self):
         a = torch.randn(16, 64).half().float()
@@ -334,6 +340,68 @@ class TestDeterminism(unittest.TestCase):
         _check(out, ref, mag, accumulation_error(256))
         for after, was in zip((out, ref, mag), before):
             self.assertTrue(torch.equal(after, was))
+
+
+class TestFlydslDeclarations(unittest.TestCase):
+    """The kernel declares its terms. The helper has no kernel names."""
+
+    @staticmethod
+    def _p(policy="ft", k_waves=1, split_k=1, out_dtype="bf16"):
+        return {
+            "policy": policy,
+            "k_waves": k_waves,
+            "split_k": split_k,
+            "out_dtype": out_dtype,
+        }
+
+    def test_values(self):
+        from aiter.ops.flydsl.acceptance_terms import hgemm_bf16_roundings as n
+
+        self.assertEqual(n(self._p()), 0)
+        self.assertEqual(n(self._p(k_waves=2)), 1)
+        self.assertEqual(n(self._p(k_waves=4)), 3)
+        self.assertEqual(n(self._p(k_waves=8)), 7)
+        self.assertEqual(n(self._p(split_k=4)), 8)
+        self.assertEqual(n(self._p(k_waves=2, split_k=4)), 9)
+        self.assertEqual(n(self._p("ht", split_k=2)), 4)
+        self.assertEqual(n(self._p("sk", k_waves=4)), 0)
+        self.assertEqual(n(self._p("rk", split_k=5)), 0)
+        self.assertEqual(n(self._p(k_waves=4, out_dtype="fp32")), 0)
+
+    def test_unmeasured_kernels_raise(self):
+        from aiter.ops.flydsl.acceptance_terms import hgemm_bf16_roundings as n
+
+        for params in (
+            self._p(k_waves=3),
+            self._p(k_waves=16),
+            self._p("ht", k_waves=2),
+            self._p("tdm"),
+            self._p(out_dtype="fp16"),
+        ):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                n(params)
+
+    def test_real_kernel_name(self):
+        from aiter.ops.flydsl.acceptance_terms import hgemm_bf16_roundings as n
+        from aiter.ops.flydsl.gemm_kernels import get_flydsl_hgemm_kernel_params
+
+        name = "flydsl_hgemm_abf16_wbf16_bf16_t16x16x256x4_ks1_w1x1x2_bias0_ktail0_gm0_pft_gfx950"
+        params = get_flydsl_hgemm_kernel_params(name)
+        self.assertIsNotNone(params)
+        self.assertEqual(n(params), 1)
+
+    def test_slice_k_kernel_fails_without_its_term(self):
+        m, n_, k = 8, 64, 1024
+        g = torch.Generator().manual_seed(11)
+        a = torch.randn(m, k, generator=g).bfloat16().float()
+        b = torch.randn(n_, k, generator=g).bfloat16().float()
+        ref, mag = a.double() @ b.double().T, a.abs().double() @ b.abs().double().T
+        half = [(a[:, i::2] @ b[:, i::2].T).bfloat16().float() for i in (0, 1)]
+        out = (half[0] + half[1]).bfloat16().float()
+        ref, mag = ref.float(), mag.float()
+        with_term = accumulation_error(k, 1)
+        self.assertFalse(_check(out, ref, mag, accumulation_error(k)).passed)
+        self.assertTrue(_check(out, ref, mag, with_term).passed)
 
 
 if __name__ == "__main__":
