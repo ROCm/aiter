@@ -2300,10 +2300,11 @@ def test_claims_split_mxfp4_weights_by_activation_format(monkeypatch):
 
 def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     from aiter.moev2.migration import a8w4, local
+    from aiter.moev2.segments import grouped_gfx1250
     from aiter.ops.flydsl.moe_common import GateMode
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(local, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx950")
     for name in (
         "AITER_USE_GROUPED_GEMM",
         "GPU_ARCHS",
@@ -2330,9 +2331,17 @@ def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     assert a8w4.claims({**call, "w2_scale": None})
     ep = torch.ones(call["w1"].shape[0], dtype=torch.int32)
     assert a8w4.claims({**call, "expert_mask": ep, "doweight_stage1": True})
+    # Without tokens the grouped branch returns before refusing that pair.
+    no_tokens = {
+        "topk_ids": call["topk_ids"][:0],
+        "topk_weight": call["topk_weight"][:0],
+    }
+    assert a8w4.why_not(
+        {**call, **no_tokens, "expert_mask": ep, "doweight_stage1": True}
+    ) == ("interleaved gate/up on legacy's grouped gfx1250 path")
     assert not a8w4.claims({**call, "expert_mask": ep})
     monkeypatch.delenv("GPU_ARCHS")
-    monkeypatch.setattr(local, "get_gfx", lambda: "gfx1250-strict")
+    monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx1250-strict")
     assert not a8w4.claims(call)
     monkeypatch.setenv("AITER_DISABLE_GROUPED_A8W4", "1")
     assert a8w4.claims(call)
@@ -3260,11 +3269,12 @@ def test_fhmoe_call_raises_the_legacy_api_errors():
 
 
 def _fhmoe_claims_call(monkeypatch):
-    from aiter.moev2.migration import fhmoe, local
+    from aiter.moev2.migration import fhmoe
+    from aiter.moev2.segments import grouped_gfx1250
     from aiter.ops.flydsl.moe_common import GateMode
 
     monkeypatch.setattr(fhmoe, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(local, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx950")
     for name in (
         "AITER_USE_GROUPED_GEMM",
         "GPU_ARCHS",
