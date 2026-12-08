@@ -148,9 +148,9 @@ class TestGemmEmulation(unittest.TestCase):
 
 class TestSlopeCap(unittest.TestCase):
     def test_default_cap_scales_with_output_size(self):
-        self.assertAlmostEqual(default_slope_cap(UB, 32), 4 * UB / math.sqrt(32))
+        self.assertAlmostEqual(default_slope_cap(UB, 32), 7 * UB / math.sqrt(32))
         self.assertEqual(default_slope_cap(UB, 1 << 20), SLOPE_CAP)
-        self.assertEqual(default_slope_cap(UB, 0), 4 * UB)
+        self.assertEqual(default_slope_cap(UB, 0), 7 * UB)
 
     def test_small_output_has_a_wider_cap(self):
         g = torch.Generator().manual_seed(5)
@@ -365,6 +365,7 @@ class TestFlydslDeclarations(unittest.TestCase):
         self.assertEqual(n(self._p(k_waves=2, split_k=4)), 9)
         self.assertEqual(n(self._p("ht", split_k=2)), 4)
         self.assertEqual(n(self._p("sk", k_waves=4)), 0)
+        self.assertEqual(n(self._p("rk", split_k=5)), 0)
         self.assertEqual(n(self._p(k_waves=4, out_dtype="fp32")), 0)
 
     def test_unmeasured_kernels_raise(self):
@@ -374,7 +375,6 @@ class TestFlydslDeclarations(unittest.TestCase):
             self._p(k_waves=3),
             self._p(k_waves=16),
             self._p("ht", k_waves=2),
-            self._p("rg"),
             self._p("tdm"),
             self._p(out_dtype="fp16"),
         ):

@@ -23,10 +23,11 @@ MX_SCALED_MFMA_ACC_FLOOR = 2.0**-13
 # when block_k allows them, so a hand-written tuned row can select them.
 _FT_MEASURED_K_WAVES = (1, 2, 4, 8)
 
-# Policies whose output has no rounding step beyond the final one and split-K.
-# `sk` sums its k_waves fp32 partials in LDS (kernel docstring, 53 shipped rows
-# and 64 swept configs). `bs` is measured on 21 shipped rows.
-_NO_PARTIAL_ROUNDING = ("sk", "bs")
+# Policies that keep every partial in fp32 until the one output rounding.
+# `sk` sums its k_waves fp32 partials in LDS (71 shipped rows, 64 swept configs).
+# `rk` sums its fp32 split partials in split order (kernel docstring, 10 shipped
+# rows). `bs` has 21 shipped rows. `rg` has 5.
+_NO_PARTIAL_ROUNDING = ("sk", "bs", "rg", "rk")
 
 
 def hgemm_bf16_roundings(params: dict) -> int:
@@ -41,8 +42,9 @@ def hgemm_bf16_roundings(params: dict) -> int:
     * Slice-K. Each wave rounds its fp32 partial to bf16 in LDS and the waves
       add in bf16 (``gemm_a16w16_gfx950.py``, the ``frag_C_out`` store and the
       ``c_val + peer`` loop). The partials sum to at most ``mag``, so the count
-      is ``k_waves - 1``. THEORY for the count. The kernel equals a slice-K
-      emulation in 100.00% of elements at k_waves 2, 4 and 8.
+      is ``k_waves - 1``. The count comes from theory and the source. The kernel
+      equals a slice-K emulation in at least 99.98% of elements at k_waves 2, 4
+      and 8.
     * Split-K. Each split adds its bf16 partial with an atomic. The count is
       ``2 * split_k``. That is a worst case with a margin: the measured need is
       at most 0.28 of one rounding and ``2 * split_k`` gave max z 0.05.
@@ -56,7 +58,7 @@ def hgemm_bf16_roundings(params: dict) -> int:
         )
     if policy in _NO_PARTIAL_ROUNDING:
         return 0
-    if policy not in ("ft", "ht", "hti", "rk"):
+    if policy not in ("ft", "ht", "hti"):
         raise ValueError(f"no measured acceptance terms for policy {policy!r}")
     if policy == "ft":
         if k_waves not in _FT_MEASURED_K_WAVES:

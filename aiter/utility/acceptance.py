@@ -28,30 +28,48 @@ The terms of the bound:
 The helper does not know any kernel. The kernel, or the code that picks the
 kernel, declares ``bf16_roundings`` and ``acc_floor`` and the tuner passes them
 in. A declaration names the evidence for its value. Fail loudly on a kernel
-that has no measured value. Do not pass a guess.
+that has no measured value. Do not pass a guess. The FlyDSL A16W16 declaration
+is ``aiter.ops.flydsl.acceptance_terms.hgemm_bf16_roundings``. It raises
+``ValueError`` for a kernel that nobody measured.
 
-Where each term comes from:
+Where each term comes from. The status is theory (derived, no fit), fitted
+(a constant measured on gfx950 rows, plus a margin) or margin (a safety factor
+that is not tight). Measurements: one gfx950 (MI355X) run of the shipped BF16 and
+MXFP8 tuned rows, 2026-12.
 
-* ``u_out*|ref|``: theory. It is the half ulp of the output rounding.
+* ``u_out*|ref|``: theory. A correct rounding is at most half an ulp. Correct
+  kernels reach z = 0.99, and none goes above 1.
 * ``depth * 2**-24 * mag``: theory. It is the worst-case error of an fp32
-  accumulator.
-* ``bf16_roundings * 2**-8 * mag``: theory for the count, from the kernel
+  accumulator. It is needed: without it 231 of 617 sampled rows fail. It is loose
+  at large K (the real fp32 error at K = 7168 is 2500 times smaller).
+* ``bf16_roundings * 2**-8 * mag``: theory for the count, taken from the kernel
   source. Each rounding of a partial sum to bf16 costs at most ``2**-8`` of the
-  partial. The absolute partials sum to at most ``mag``, so the cost of all
-  partials together is one rounding.
+  partial. The absolute partials sum to at most ``mag``, so all the partials
+  together cost one rounding, and each extra bf16 add costs one more. For
+  slice-K the count is ``k_waves - 1``. The need on gfx950 is 0.07 to 0.28 of
+  one rounding, so the count is 14 to 25 times too wide. For split-K the count
+  is ``2 * split_k`` and stage 2 uses ``2 * topk``. Those two are margin: the
+  measured need is 0.24 of one rounding, and stage 2 passes with one rounding in total.
 * ``acc_floor * mag``: fitted. It is the error of a multiply-accumulate unit
-  that is worse than fp32. It has a measured value and a safety margin.
-* ``2**-24 * max|ref|``: theory. It keeps the bound above zero.
+  that is worse than fp32. The MXFP8 floor is ``2**-13``. The measured error is
+  ``2**-16`` to ``2**-14.2``, so the margin is 2.3 times.
+* ``2**-24 * max|ref|``: margin. It guards a zero ``mag``. No sampled row
+  depends on it.
 
 A candidate is accepted when all three checks hold:
 
 1. Every element of ``out`` and ``ref`` is finite. NaN and inf reject at once.
 2. ``max z <= 1``. No element may exceed its bound.
 3. ``|sum(e*ref) / sum(ref*ref)| <= slope_cap``. This finds a scale error that
-   stays inside every per-element bound. The default cap is ``1e-3``. A tiny
-   output has a noisy slope, so the default cap is never below
-   ``4*u_out/sqrt(numel)``. At 32 elements and bf16 that is ``2.8e-3``. Above
-   about 250 elements the cap is ``1e-3``.
+   stays inside every per-element bound. The check is theory: a scale error ``c``
+   gives a slope of ``c``, and noise gives a slope near 0. The default cap is
+   ``1e-3``. That value is fitted: correct kernels reach 4e-5 at large sizes and
+   a 0.5% scale error gives 5.6e-3. A tiny output has a noisy slope. The spread
+   of the slope is ``u_out/sqrt(numel)``, which is theory. The default cap is
+   never below ``7`` times that spread. The factor 7 is margin: measured spreads
+   are 0.75 to 1.46 times the theory value and the worst of 900 draws is 6.2.
+   At 32 elements and bf16 the cap is ``4.8e-3``. From about 750 elements on, the
+   cap is ``1e-3``.
 
 The RMS of z is reported by ``bound_stats`` and is not a check.
 
@@ -76,7 +94,7 @@ import torch
 
 FLOOR = 2.0**-24
 SLOPE_CAP = 1e-3
-SLOPE_NOISE = 4.0
+SLOPE_NOISE = 7.0
 _ACC_FP32_ULP = 2.0**-24
 _ACC_BF16_ULP = 2.0**-8
 
