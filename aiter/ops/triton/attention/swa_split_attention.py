@@ -19,10 +19,10 @@ SWA_SPLIT_MAX_SEQLEN_Q = 8
 # gfx1250 (MI455X) launch, tuned on 24 q / 4 KV heads, d 64, window 2048, bf16:
 # query blocks x KV heads up to -> (NUM_SEGMENTS, TILE_SIZE, num_warps, reduce BLOCK_H).
 _SWA_SPLIT_LAUNCH = (
-    (4, (32, 32, 4, 8)),
-    (16, (16, 32, 4, 8)),
-    (64, (8, 32, 4, 8)),
-    (1 << 30, (4, 32, 4, 8)),
+    (16, (32, 32, 4, 2)),
+    (32, (16, 32, 4, 2)),
+    (128, (8, 32, 2, 2)),
+    (1 << 30, (4, 32, 2, 4)),
 )
 
 
