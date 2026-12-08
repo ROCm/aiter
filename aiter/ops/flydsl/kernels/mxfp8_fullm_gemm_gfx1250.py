@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Full-M native-MXFP8 GEMM on gfx1250 for M of 48..128 rows.
+"""Full-M native-MXFP8 GEMM on gfx1250 for M of 48..160 rows.
 
 out[M, N] (bf16) = A[M, K] (e4m3, row-major, + row-major e8m0 per 32) x W[N, K]^T
 ((16, 16)-preshuffled e4m3 + 32x4-shuffled e8m0).
@@ -55,9 +55,19 @@ A_PAD = 16  # LDS row pad of an activation chunk
 T_ROW = 16 * 4 + 16  # LDS row of a partial tile: 16 FP32 columns + pad
 CPOL_NT = 1
 # (cn, ks) cluster shapes other kernels of this GEMM already launch on MI455X
-CLUSTER_SHAPES = ((1, 1), (2, 1), (1, 2), (2, 2), (4, 1), (1, 4), (4, 2), (2, 4))
+CLUSTER_SHAPES = (
+    (1, 1),
+    (2, 1),
+    (1, 2),
+    (2, 2),
+    (4, 1),
+    (1, 4),
+    (4, 2),
+    (2, 4),
+    (1, 3),
+)
 # (wn, wk) wave splits that ran on MI455X
-WAVE_SHAPES = ((1, 4), (2, 2), (2, 4), (3, 2), (3, 4))
+WAVE_SHAPES = ((1, 4), (2, 2), (2, 4), (3, 2), (3, 4), (2, 1), (4, 1), (4, 2))
 
 
 def fullm_rank_steps(K, ks, u=0):
@@ -93,8 +103,10 @@ def fullm_lds_layout(N, K, tile_m, ks, nb, wk, u=0):
 
 def fullm_config_error(N, K, tile_m, ks, cn, nb, wn, wk, D, u=0):
     """Why (N, K, config) cannot run, or None. Kept to what ran on MI455X."""
-    if tile_m % 16 or not 48 <= tile_m <= 128:
-        return f"tile_m={tile_m}: 48..128, a multiple of 16"
+    # nothing in the kernel caps tile_m (the VGPR and LDS checks below grow with
+    # it); 160 bounds what has run on MI455X
+    if tile_m % 16 or not 48 <= tile_m <= 160:
+        return f"tile_m={tile_m}: 48..160, a multiple of 16"
     if (cn, ks) not in CLUSTER_SHAPES:
         return f"cluster cn={cn} x ks={ks} is not one of {CLUSTER_SHAPES}"
     if N % 32 or K % (ks * A_KC) or K > 16384:
@@ -106,6 +118,12 @@ def fullm_config_error(N, K, tile_m, ks, cn, nb, wn, wk, D, u=0):
         return f"nb={nb} (1..12) x cn={cn} must divide {nblk} 16-column blocks"
     if (wn, wk) not in WAVE_SHAPES or nb % wn:
         return f"waves {wn}x{wk} (one of {WAVE_SHAPES}, wn dividing nb={nb})"
+    if wn * wk == 2 and tile_m > 128:
+        # two waves keep far more live than the count below once tile_m passes
+        # 128: on MI455X (FlyDSL 0.5.0) 3 of 18 such kernels at 144 / 160 rows
+        # spilled and 4 more took 983..1023 of a wave's 1024 VGPRs; none of 36
+        # at 64..128 rows did (951 at most)
+        return f"waves {wn}x{wk} at tile_m={tile_m}: two waves run 128 rows at most"
     runs = fullm_rank_steps(K, ks, u)
     if any(n < 4 or n % 4 or n % wk for _, n in runs):
         return f"K runs {runs}: whole 4-step chunks, a multiple of wk={wk}"
@@ -178,10 +196,19 @@ def launch_mxfp8_fullm_gemm(
     sa_opsel = mbt % 2 == 0
     n_slices = NBLK // nb
     TILE_F = tile_m * nb * 4  # float4s of a workgroup tile
-    OWN_F = TILE_F // ks  # a rank's share in the balanced split
     PLANE = tile_m * nb * T_ROW  # bytes of one partial plane in LDS
     nthr = W * WAVE
-    own_it = (OWN_F + nthr - 1) // nthr
+
+    def share(r):
+        """(first float4, float4s) of rank r's share of the tile in the balanced
+        split: r * TILE_F // ks onwards, so the shares differ by at most one
+        float4 when ks does not divide the tile (ks 3)."""
+        lo = r * TILE_F // ks
+        return lo, (r + 1) * TILE_F // ks - lo
+
+    def share_it(r):
+        return (share(r)[1] + nthr - 1) // nthr
+
     tile_it = (TILE_F + nthr - 1) // nthr
     slab_f = n_slices * ks * TILE_F
     kernel_name = (
@@ -570,8 +597,8 @@ def launch_mxfp8_fullm_gemm(
             if const_expr(ks > 1):
                 for d in range_constexpr(1, ks):
                     o = (r + d) % ks
-                    for i in range_constexpr(own_it):
-                        f, ok = thread_f(o * OWN_F, i, OWN_F)
+                    for i in range_constexpr(share_it(o)):
+                        f, ok = thread_f(share(o)[0], i, share(o)[1])
                         buf_copy_store(
                             slab_buf,
                             masked(slab_index(r, f), ok, OOB16),
@@ -581,15 +608,15 @@ def launch_mxfp8_fullm_gemm(
                             cache_modifier=0,
                         )
             mine = [
-                plane_sum(thread_f(r * OWN_F, i, OWN_F)[0])
-                for i in range_constexpr(own_it)
+                plane_sum(thread_f(share(r)[0], i, share(r)[1])[0])
+                for i in range_constexpr(share_it(r))
             ]
             if const_expr(ks > 1):
                 release_and_signal()
                 cluster_wait()
             parts = []
-            for i in range_constexpr(own_it):
-                f = thread_f(r * OWN_F, i, OWN_F)[0]
+            for i in range_constexpr(share_it(r)):
+                f = thread_f(share(r)[0], i, share(r)[1])[0]
                 row_parts = []
                 for rr in range_constexpr(ks):
                     if const_expr(rr == r):
@@ -607,8 +634,8 @@ def launch_mxfp8_fullm_gemm(
                             )
                         )
                 parts.append(row_parts)
-            for i in range_constexpr(own_it):
-                f, ok = thread_f(r * OWN_F, i, OWN_F)
+            for i in range_constexpr(share_it(r)):
+                f, ok = thread_f(share(r)[0], i, share(r)[1])
                 tot = parts[i][0]
                 for rr in range_constexpr(1, ks):
                     tot = tot + parts[i][rr]

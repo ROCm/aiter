@@ -17,10 +17,14 @@ kernel here (``flydsl_mxfp8_32_bpreshuffle_skdec_*``): ``t`` rows a workgroup,
 ``w`` waves, ``d`` K steps of weight loads in flight a wave, ``_mc`` the cluster's
 activation by multicast.
 
-The full-M kernel (kernels/mxfp8_fullm_gemm_gfx1250.py, M 48..128) is a third
+The full-M kernel (kernels/mxfp8_fullm_gemm_gfx1250.py, M 48..160) is a third
 (``flydsl_mxfp8_32_bpreshuffle_fullm_*``): ``t`` rows (all of M) a workgroup, a
 cluster of ``ks`` K ranks x ``cn`` ranks sharing the activation by multicast, ``nb``
 16-column blocks a workgroup, ``wn`` x ``wk`` waves, ``d`` K steps in flight.
+
+The fixed-table entry ``mxfp8_decode_gemm`` (``mxfp8_decode_gemm_supported`` /
+``mxfp8_decode_gemm_config``) stays beside the tuned kernels: ATOM's MiniMax-M3
+TP4 o_proj calls it directly (ATOM_M3_FAST_OPROJ).
 """
 
 from __future__ import annotations
@@ -356,14 +360,16 @@ def run_gemm_a8w8_mxfp8_32_skdec_gfx1250(
     return Out
 
 
-# ---- full-M kernel (M 48..128): every row in one workgroup, K split in a cluster ----
+# ---- full-M kernel (M 48..160): every row in one workgroup, K split in a cluster ----
 MX32_FULLM_NAME_PREFIX = "flydsl_mxfp8_32_bpreshuffle_fullm"
 _FULLM_NAME_RE = re.compile(
     rf"^{re.escape(MX32_FULLM_NAME_PREFIX)}_t(?P<tile_m>\d+)_ks(?P<ks>\d+)"
     r"_cn(?P<cn>\d+)_nb(?P<nb>\d+)_wn(?P<wn>\d+)_wk(?P<wk>\d+)_d(?P<D>\d+)"
     r"(?:_u(?P<u>\d+))?$"
 )
-_FULLM_MIN_M = 48
+# Past 128 rows (the decode kernels' limit) one pass over the weights still
+# beats the multi-tile GEMMs while the M tile fits the activation ring.
+_FULLM_MIN_M, _FULLM_MAX_M = 48, 160
 
 
 def mxfp8_32_fullm_kernel_name(tile_m, ks, cn, nb, wn, wk, D, u=0) -> str:
@@ -391,25 +397,31 @@ def mxfp8_32_fullm_kernel_launchable(kernel_name: str, M: int, N: int, K: int) -
     return fullm_config_error(N, K, **cfg) is None
 
 
-# (cn, ks, wn, wk, depths, uneven splits) the tuner offers; a 4-wide multicast
-# beats a 2-wide one wherever both fit, so ks 1 and 2 take cn 4
+# (cn, ks, wn, wk, depths, K splits) the tuner offers; a 4-wide multicast beats
+# a 2-wide one wherever both fit, so ks 1 and 2 take cn 4. ks 2 also splits K
+# evenly: past 128 rows the activation ring is too short for an uneven split.
 _FULLM_SHAPES = (
-    (4, 2, 1, 4, (2, 3), (1, 2)),
+    (4, 2, 1, 4, (2, 3), (0, 1, 2)),
     (2, 4, 2, 2, (2, 3), (0,)),
     (2, 4, 2, 4, (1, 2), (0,)),
     (2, 4, 1, 4, (1, 2), (0,)),
     (4, 1, 1, 4, (2, 3), (0,)),
     (4, 1, 2, 2, (2, 3), (0,)),
+    (1, 3, 2, 2, (2, 3, 4), (0,)),
+    (1, 3, 4, 1, (2, 4, 6), (0,)),
+    (1, 3, 4, 2, (2, 3), (0,)),
+    (1, 3, 2, 1, (2, 4, 6), (0,)),
+    (1, 3, 2, 4, (1, 2), (0,)),
 )
 
 
 def mxfp8_32_fullm_candidates(M: int, N: int, K: int) -> list[str]:
-    """Full-M kernelNames the tuner times for M 48..128: a tile of M rounded up to
+    """Full-M kernelNames the tuner times for M 48..160: a tile of M rounded up to
     16 rows; per cluster shape the fewest 16-column blocks a workgroup that keep
     the grid at most 256 workgroups; a few wave splits, weight-load depths and
-    (ks 2) uneven K splits. Shapes whose activation slice does not fit in LDS
-    drop out through the config check."""
-    if not _FULLM_MIN_M <= M <= _CANDIDATE_MAX_M or N % 32 or K % 512:
+    (ks 2) even and uneven K splits. Shapes whose activation slice does not fit
+    in LDS drop out through the config check."""
+    if not _FULLM_MIN_M <= M <= _FULLM_MAX_M or N % 32 or K % 512:
         return []
     tile_m = (M + 15) // 16 * 16
     nblk = N // 16
@@ -476,3 +488,95 @@ def run_gemm_a8w8_mxfp8_32_fullm_gfx1250(
         specialization_key=("mxfp8_32_fullm", XQ.device, n, k) + spec,
     )  # fmt: skip
     return Out
+
+
+# ---- fixed-table decode GEMM (ATOM_M3_FAST_OPROJ) ----
+
+# (N, K) -> [(max rows, (tile_m, nb, ks, kw, wn, wdepth, wcpol, atdm))];
+# graph-replay sweeps on MI455X, 32 cold weight copies (bench_dg.py /
+# validate_k3.py). 16 K-waves of one K step each put every weight load of a
+# workgroup in flight at once; non-temporal weight loads (wcpol 1); the activation
+# by TDM (atdm 1). Past 128 rows the tuned GEMM is as fast and keeps the call.
+# Up to 16 rows: 16-row tiles of 32 columns (192 workgroups): -0.3..-0.55 us a
+# call against the 32-row x 48-column tiles (same K order, same bytes).
+_TABLE = {
+    (6144, 2048): [
+        (16, (16, 2, 1, 16, 1, 1, 1, 1)),
+        (64, (32, 3, 1, 16, 1, 1, 1, 1)),
+        (128, (32, 6, 1, 16, 1, 1, 1, 1)),
+    ],
+}
+
+
+def mxfp8_decode_gemm_config(m: int, n: int, k: int):
+    """The kernel config for ``m`` rows of an (n, k) GEMM, or None (not served)."""
+    for max_rows, cfg in _TABLE.get((n, k), ()):
+        if 0 < m <= max_rows:
+            return cfg
+    return None
+
+
+def mxfp8_decode_gemm_supported(m: int, n: int, k: int) -> bool:
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return (
+        get_gfx_runtime() == "gfx1250" and mxfp8_decode_gemm_config(m, n, k) is not None
+    )
+
+
+def mxfp8_decode_gemm(
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    out: torch.Tensor | None = None,
+    *,
+    config: tuple | None = None,
+) -> torch.Tensor:
+    """out[M, N] bf16 = x [M, K] (e4m3, unit column stride, 16-byte row stride) with
+    x_scale [M, K / 32] (e8m0, row-major) times w [N, K] ((16, 16)-preshuffled e4m3)
+    with w_scale (32x4-shuffled e8m0, shuffle_mxfp8_bpreshuffle_scale)."""
+    import flydsl.expr as fx
+
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+    m, k = x.shape
+    n = w.shape[0]
+    cfg = config or mxfp8_decode_gemm_config(m, n, k)
+    if cfg is None:
+        raise ValueError(f"mxfp8_decode_gemm: no config for M={m} N={n} K={k}")
+    if (
+        x.dtype != torch.float8_e4m3fn
+        or tuple(w.shape) != (n, k)
+        or x.stride(1) != 1
+        or x.stride(0) % 16
+        or tuple(x_scale.shape) != (m, k // 32)
+        or not x_scale.is_contiguous()
+        or tuple(w_scale.shape) != (n, k // 32)
+        or not (w.is_contiguous() and w_scale.is_contiguous())
+    ):
+        raise ValueError("mxfp8_decode_gemm: operand shapes / strides")
+    if out is None:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    elif (
+        out.dtype != torch.bfloat16
+        or tuple(out.shape) != (m, n)
+        or not out.is_contiguous()
+    ):
+        raise ValueError("mxfp8_decode_gemm: out must be a contiguous bf16 [M, N]")
+    if m == 0:
+        return out
+    cfg = tuple(cfg) + (0,) * (8 - len(cfg))
+    tile_m, nb, ks, kw, wn, wdepth, wcpol, atdm = cfg
+    mpad = (m + tile_m - 1) // tile_m * tile_m
+    slab = _slab(x.device, ks * mpad * n) if ks > 1 else out
+    stream = torch.cuda.current_stream(x.device)
+    spec = (n, k, tile_m, nb, ks, kw, wn, wdepth, wcpol, atdm)
+    _run_compiled(
+        _launcher.lazy(),
+        ptr_arg(x), ptr_arg(x_scale), ptr_arg(w), ptr_arg(w_scale), ptr_arg(out), ptr_arg(slab),
+        m, x.stride(0), mpad, fx.Stream(stream),
+        *spec,
+        specialization_key=("mxfp8_decode_gemm", x.device.index) + spec,
+    )  # fmt: skip
+    return out
