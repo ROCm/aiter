@@ -85,7 +85,14 @@ _LUT_BYTES = 8 * (_MAX_DELTA + 1)
 # pairs first; Qwen TP2 (H 2560, 10 pairs) 0.97x / 0.94x / 0.97x. With PREQUANT it gains nothing (Qwen TP2 M 16 / 32
 # within 1%) and keeps all pairs first; decode_dedup_a8w4's deduplicated kernel takes it where
 # moe_a8w4.DECODE_DD_GATEUP_PREFETCH_MIN_TOPK_I says.
-GATEUP_PREFETCH_PAIRS = 6
+GATEUP_PREFETCH_PAIRS = 4
+# Occupancy hint paired with GATEUP_PREFETCH_PAIRS=4 (without PREQUANT): trims 88 -> 80 VGPRs with
+# zero scratch spills (6 waves/SIMD = 24 waves/CU on gfx942), cutting Cold-MALL Gate/Up decode latency.
+GATEUP_WAVES_PER_EU = 6
+# Token-per-XCD remapping when M >= XCDS and M % XCDS == 0: assigns token t to XCD (t % XCDS) with
+# inner (expert, N) order so each XCD streams contiguous N-tiles per expert, keeps x[t] local in L2,
+# and finishes on the fast shared-expert slots together with zero tail skew.
+GATEUP_XCD_TOK_REMAP = True
 
 
 # 64-K blocks (per wave, over its rounds in order) whose loads the slot-pair Down issues before staging its
@@ -1280,6 +1287,9 @@ def compile_a8w4_gateup_decode_mixed(
         not SHARED and I_REAL % (16 * BLOCKS) == 0
     ), f"unsupported real I {I_REAL}"
     NJ_RUN = I_REAL // 16 if PAD else NJ  # the grid's channel blocks
+    GX = NJ if SHARED else (NJ_RUN // BLOCKS)
+    XCDS = a8w4.XCDS
+    XCD_TOK_REMAP = GATEUP_XCD_TOK_REMAP
     THREADS = 256 * BLOCKS
     X_PAIRS = K // 2  # bf16 pairs of a token row
     X_DWORDS = (
@@ -1332,8 +1342,22 @@ def compile_a8w4_gateup_decode_mixed(
         tid = gpu.thread_idx.x
         lane = tid % 64
         wave = _wave_index(tid)
-        j = fx.Int32(gpu.block_idx.x)
-        y = fx.Int32(gpu.block_idx.y)
+        j_d = fx.Int32(gpu.block_idx.x)
+        y_d = fx.Int32(gpu.block_idx.y)
+        if const_expr(XCD_TOK_REMAP):
+            use_xcd = (M >= XCDS) & ((M % XCDS) == 0)
+            xcd = j_d % XCDS
+            pos = j_d // XCDS
+            j_r = pos % GX
+            r1 = pos // GX
+            sl_r = r1 % SLOTS
+            t_loc = r1 // SLOTS
+            y_r = (t_loc * XCDS + xcd) * SLOTS + sl_r
+            j = use_xcd.select(j_r, j_d)
+            y = use_xcd.select(y_r, y_d)
+        else:
+            j = j_d
+            y = y_d
         token = y // SLOTS
         s = y - token * SLOTS
         shared = (s >= R) if SHARED else _never()
@@ -1621,6 +1645,16 @@ def compile_a8w4_gateup_decode_mixed(
             ):
                 pad_row[fx.Int32(tid) + (I_REAL - first_pad)] = fx.Float32(0.0)
 
+    def _launch_grid(M):
+        if const_expr(XCD_TOK_REMAP):
+            use_xcd = (M >= XCDS) & ((M % XCDS) == 0)
+            return (
+                use_xcd.select(M * (GX * SLOTS), fx.Int32(GX)),
+                use_xcd.select(fx.Int32(1), M * SLOTS),
+                1,
+            )
+        return (GX, M * SLOTS, 1)
+
     if SHARED and PREQUANT:
 
         @flyc.jit
@@ -1649,7 +1683,7 @@ def compile_a8w4_gateup_decode_mixed(
                 p_shared_scale,
                 M,
                 p_x_scale,
-            ).launch(grid=(NJ, M * SLOTS, 1), block=(256, 1, 1), stream=stream)
+            ).launch(grid=_launch_grid(M), block=(256, 1, 1), stream=stream)
 
     elif SHARED:
 
@@ -1677,7 +1711,7 @@ def compile_a8w4_gateup_decode_mixed(
                 p_shared,
                 p_shared_scale,
                 M,
-            ).launch(grid=(NJ, M * SLOTS, 1), block=(256, 1, 1), stream=stream)
+            ).launch(grid=_launch_grid(M), block=(256, 1, 1), stream=stream)
 
     else:
 
@@ -1705,11 +1739,13 @@ def compile_a8w4_gateup_decode_mixed(
                 p_out,  # unread
                 M,
             ).launch(
-                grid=(NJ_RUN // BLOCKS, M * SLOTS, 1),
+                grid=_launch_grid(M),
                 block=(THREADS, 1, 1),
                 stream=stream,
             )
 
+    if not PREQUANT and GATEUP_WAVES_PER_EU:
+        return flyc.compile[{"waves_per_eu": GATEUP_WAVES_PER_EU}](launch)
     return launch
 
 
