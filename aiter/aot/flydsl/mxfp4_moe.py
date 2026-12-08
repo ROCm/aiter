@@ -100,8 +100,8 @@ def _job_key(job: dict) -> tuple:
             job["native_scale_layout"],
             job["num_waves"],
             job["k_wave"],
-            job["bf16_act_quant"],
             job.get("unsorted", False),
+            job["bf16_act_quant"],
         )
     return (
         2,
