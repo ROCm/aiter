@@ -329,6 +329,9 @@ _LAMPORT_AR_RMS_GRAIN = 512
 # block (kLamportRowMaxThreads), in elements of a 2-byte dtype.
 _LAMPORT_AR_RMS_HIDDEN_GRAIN = 256
 _LAMPORT_AR_RMS_MAX_HIDDEN = 8192
+# Fused AR + AttnRes row cap: MI455X TP4 hidden 7168, faster than custom AR +
+# Gluon AttnRes up to 128 rows, slower from 256 (20.8 vs 16.5 us, nb8)
+_LAMPORT_AR_ATTN_RES_MAX_ROWS = 128
 
 
 def _resolve_lamport_ar_rms_max_size(
@@ -2680,12 +2683,14 @@ class CustomAllreduce:
         )
 
     def should_lamport_ar_attn_res(self, inp: torch.Tensor, num_blocks: int) -> bool:
-        """Whether lamport_fused_ar_attn_res takes this call (shapes only)."""
+        """Whether lamport_fused_ar_attn_res takes this call (shapes only): up to
+        _LAMPORT_AR_ATTN_RES_MAX_ROWS rows, where it beats AR + Gluon AttnRes."""
         if self.disabled or self._lamport_max_bytes <= 0:
             return False
         return (
             inp.dtype in (torch.float16, torch.bfloat16)
             and inp.dim() == 2
+            and inp.shape[0] <= _LAMPORT_AR_ATTN_RES_MAX_ROWS
             and inp.is_contiguous()
             and inp.shape[1] % 512 == 0
             and inp.shape[1] <= _LAMPORT_AR_RMS_MAX_HIDDEN
