@@ -15,6 +15,8 @@ A rank's head shape -- q heads, kv heads, index-q heads and the hidden size (TP4
 16, 1, 1 or 4 under the indexer CP, 6144; TP1 / DP attention: 64, 4, 4, 6144) -- is
 served where ``_CHAIN_ROWS`` has rows for it; any other shape or row count keeps
 the unfused GEMM + fused_qknorm_idxrqknorm (``mxfp8_qkv_chain_supported`` False).
+The TP1 rows are opt-in: ``AITER_QKV_CHAIN_TP1=1`` (default off, read once), so a
+decode node under DP attention keeps the unfused pair until it is switched on.
 Rows for a new shape come from ``python op_tests/test_mxfp8_qkv_norm_rope_nvfp4_insert.py``
 (its sweep prints the winning configs against the unfused path).
 """
@@ -22,6 +24,7 @@ Rows for a new shape come from ``python op_tests/test_mxfp8_qkv_norm_rope_nvfp4_
 from __future__ import annotations
 
 import functools
+import os
 import struct
 
 import torch
@@ -77,6 +80,15 @@ _CHAIN_ROWS = {
     ],
 }
 MAX_TOKENS = max(r for rows in _CHAIN_ROWS.values() for r, _ in rows)
+# Head shapes whose rows are served only where their env switch is on (default
+# off): the TP1 / DP-attention rows change which kernels a decode node runs.
+_OPT_IN_ENV = {(64, 4, 4, K_DIM): "AITER_QKV_CHAIN_TP1"}
+
+
+@functools.cache
+def _opted_in(env: str) -> bool:
+    """Whether the switch ``env`` is on (read once a process)."""
+    return os.environ.get(env, "0").strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def mxfp8_qkv_chain_config(
@@ -90,6 +102,9 @@ def mxfp8_qkv_chain_config(
     """The chain config for ``m`` tokens of a rank's head shape (10 fields), or None
     where the unfused GEMM + fused_qknorm_idxrqknorm keeps the call."""
     key = (num_heads, num_kv_heads, num_index_heads, hidden_size)
+    env = _OPT_IN_ENV.get(key)
+    if env is not None and not _opted_in(env):
+        return None
     for max_rows, cfg in _CHAIN_ROWS.get(key, ()):
         if 0 < m <= max_rows:
             return cfg
@@ -101,7 +116,8 @@ def mxfp8_qkv_chain_supported(
     hidden_size: int, num_index_heads: int = 1,
 ) -> bool:  # fmt: skip
     """Whether the fused chain takes this call: gfx1250, 128-wide heads with rotary
-    64, and a ``_CHAIN_ROWS`` row for the rank's head shape at ``m`` tokens."""
+    64, and a ``_CHAIN_ROWS`` row for the rank's head shape at ``m`` tokens (an
+    opt-in shape's rows only with its switch on, ``_OPT_IN_ENV``)."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     return (

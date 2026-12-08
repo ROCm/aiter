@@ -14,7 +14,9 @@ TP2 (32, 2, 2) and TP1 / DP attention (64, 4, 4).
     and nothing else of the pools (pad slots -1 included);
   * a second launch without qkv_out writes the same bytes (deterministic).
 A head shape without table rows runs the TP4 rows' configs (their legality does not
-depend on the heads).
+depend on the heads). The TP1 rows are opt-in (AITER_QKV_CHAIN_TP1=1): without it
+the checks run the TP1 shape on the TP4 rows' configs and the sweep still times every
+candidate; with it they run the table's TP1 rows.
 
 Run the checks with: python -m pytest -q op_tests/test_mxfp8_qkv_norm_rope_nvfp4_insert.py
 Sweep configs against the unfused path (prints _CHAIN_ROWS rows for a head shape):
@@ -176,24 +178,33 @@ def test_fused_chain(m, heads):
 
 
 @pytest.mark.parametrize("heads", [TP4, TP4_CP, TP1])
-def test_supported_follows_the_table(heads):
+@pytest.mark.parametrize("opted_in", [False, True])
+def test_supported_follows_the_table(heads, opted_in, monkeypatch):
     """The chain takes a head shape exactly where its table has rows: TP4 always,
-    any other shape only once rows for it are added."""
-    from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import (
-        _CHAIN_ROWS,
-        MAX_TOKENS,
-        mxfp8_qkv_chain_supported,
-    )
+    any other shape only once rows for it are added -- and an opt-in shape (TP1:
+    AITER_QKV_CHAIN_TP1) only with its switch on."""
+    import aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 as chain
 
     nq, nkv, niq = heads
-    rows = _CHAIN_ROWS.get((nq, nkv, niq, K), [])
-    top = max((r for r, _ in rows), default=0)
-    for m in (1, 8, 96, top, top + 1, MAX_TOKENS + 1):
-        want = 0 < m <= top
-        assert mxfp8_qkv_chain_supported(m, nq, nkv, D, ROT, K, num_index_heads=niq) == want, m
-    # 128-wide heads and rotary 64 only
-    assert not mxfp8_qkv_chain_supported(8, nq, nkv, 64, ROT, K, num_index_heads=niq)
-    assert not mxfp8_qkv_chain_supported(8, nq, nkv, D, 128, K, num_index_heads=niq)
+    env = chain._OPT_IN_ENV.get((nq, nkv, niq, K))
+    assert (env is not None) == (heads == TP1)
+    if env is not None:
+        monkeypatch.setenv(env, "1" if opted_in else "0")
+    supported = chain.mxfp8_qkv_chain_supported
+    chain._opted_in.cache_clear()  # the switch is read once a process
+    try:
+        rows = chain._CHAIN_ROWS.get((nq, nkv, niq, K), [])
+        top = max((r for r, _ in rows), default=0)
+        if env is not None and not opted_in:
+            top = 0  # switched off: the unfused pair keeps every row count
+        for m in (1, 8, 96, top, top + 1, chain.MAX_TOKENS + 1):
+            want = 0 < m <= top
+            assert supported(m, nq, nkv, D, ROT, K, num_index_heads=niq) == want, m
+        # 128-wide heads and rotary 64 only
+        assert not supported(8, nq, nkv, 64, ROT, K, num_index_heads=niq)
+        assert not supported(8, nq, nkv, D, 128, K, num_index_heads=niq)
+    finally:
+        chain._opted_in.cache_clear()
 
 
 # ---- config sweep against the unfused path (python op_tests/test_...py) ----
