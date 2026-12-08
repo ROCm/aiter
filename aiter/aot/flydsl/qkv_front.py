@@ -9,7 +9,9 @@
 and for 65-128 rows the split-K GEMM per row-table tile plus the reduce-insert kernel, so a serving process would
 otherwise JIT each of them on its first decode batch of that size. This module replays the entry itself on FakeTensors
 inside :func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``) at 128 rows, bisected down to 1 row where the
-runtime switches kernels. The split factor ``ks`` is the default (3); another ``ks`` is a caller's override.
+runtime switches kernels. The split factor ``ks`` is the default (3); another ``ks`` is a caller's override. A second
+job replays the 1-64 rows again with ``activation_layout="shuffled"`` (the pull AR's preshuffled MXFP8 output), whose
+cooperative kernel is a separate build per row tile.
 
 Usage:
     python -m aiter.aot.flydsl.qkv_front
@@ -28,17 +30,29 @@ DEFAULT_CSVS: list[str] = []
 AOT_ARCH_DEFAULT = "gfx950"
 _CU_NUM = 256
 _MIN_ROWS, _MAX_ROWS = 1, 128
+# the one-launch tier, the only one that reads a shuffled activation (``qkv_chain.COOP_ROWS``)
+_COOP_MAX_ROWS = 64
 
 
 def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
+    cu_num = _replay.job_cu_num(args, _CU_NUM)
     return [
         {
             "kernel_name": "qkv_front_n2560_k6144",
             "gfx": AOT_ARCH_DEFAULT,
-            "cu_num": _replay.job_cu_num(args, _CU_NUM),
+            "cu_num": cu_num,
             "m": _MAX_ROWS,
             "m_low": _MIN_ROWS,
-        }
+        },
+        # the shuffled activation: the one-launch tier only
+        {
+            "kernel_name": "qkv_front_n2560_k6144_ashuf",
+            "gfx": AOT_ARCH_DEFAULT,
+            "cu_num": cu_num,
+            "m": _COOP_MAX_ROWS,
+            "m_low": _MIN_ROWS,
+            "activation_layout": "shuffled",
+        },
     ]
 
 
@@ -51,9 +65,14 @@ def replay(job: dict) -> None:
         return torch.empty(shape, dtype=dtype, device="cuda")
 
     m, k = job["m"], 6144
+    layout = job.get("activation_layout", "row")
+    # a shuffled operand: codes padded to 16 rows, scales to 32
+    code_rows, scale_rows = (
+        (m, m) if layout == "row" else (-(-m // 16) * 16, -(-m // 32) * 32)
+    )
     qkv_chain_insert(
-        empty(m, k, dtype=torch.float8_e4m3fn),
-        empty(m, k // 32, dtype=torch.uint8),
+        empty(code_rows, k, dtype=torch.float8_e4m3fn),
+        empty(scale_rows, k // 32, dtype=torch.uint8),
         empty(N, k, dtype=torch.float8_e4m3fn),
         empty(N, k // 32, dtype=torch.uint8),
         m,
@@ -67,6 +86,7 @@ def replay(job: dict) -> None:
         empty(m, 2048, dtype=torch.bfloat16),
         empty(m, 128, dtype=torch.float8_e4m3fn),
         eps=1e-6,
+        **({"activation_layout": layout} if layout != "row" else {}),
     )
 
 
