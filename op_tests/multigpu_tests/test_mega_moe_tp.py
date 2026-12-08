@@ -45,6 +45,9 @@ SEED = 123
 # rel_l2 gate vs the torch reference (pass: rel_l2 <= 0.1, as op_tests/multigpu_tests/
 # test_mega_moe_v2.py), for every comm format: fp8 / bf16 comm, MXFP8 all-reduce second hop
 RTOL = 0.10
+# the small chain (forward_small) vs torch with the chain's activation rounding: batch and
+# worst row
+SMALL_RTOL = 0.02
 GRAPH_CALLS, PERF_ITERS, PERF_WARMUP = 10, 20, 3
 
 QUANT_TYPE = aiter.QuantType.per_1x32
@@ -172,6 +175,38 @@ def _quant_mxfp8(w):
     return q.view(N, K), (e + 127).to(torch.uint8).view(dtypes.fp8_e8m0)
 
 
+def _e8m0_f32(e):
+    return torch.ldexp(torch.ones_like(e, dtype=torch.float32), e - 127)
+
+
+def even_mxfp4(y):
+    """The small chain's MXFP4 activation quant, dequantized, per 32 columns: the even e8m0
+    (amax's exponent plus half an e2m1 ulp, minus 2, at least 1), then round to nearest even
+    onto the e2m1 grid, saturating at 6."""
+    g = y.view(*y.shape[:-1], -1, 32)
+    amax = g.abs().amax(-1, keepdim=True)
+    s = _e8m0_f32(((amax.view(torch.int32) - 0xE00000) >> 23).clamp(min=1))
+    q = (g / s).abs().clamp(max=6.0).contiguous()
+    edges = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=y.device)
+    up = torch.tensor([0, 1, 0, 1, 0, 1, 0], device=y.device, dtype=torch.bool)
+    idx = torch.searchsorted(edges, q)
+    at = idx.clamp(max=6)
+    idx = idx + ((idx < 7) & (q == edges[at]) & up[at]).long()  # ties to the even code
+    grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=y.device)
+    return (grid[idx] * torch.sign(g) * s).view_as(y)
+
+
+def even_mxfp8(y):
+    """The small chain's MXFP8 activation quant, dequantized, per 32 columns: e8m0 =
+    ceil_pow2(amax / 448) (at least 1), the values to e4m3 (saturating)."""
+    g = y.view(*y.shape[:-1], -1, 32)
+    u = (g.abs().amax(-1, keepdim=True) / 448.0).view(torch.int32)
+    e = (u >> 23) & 255
+    s = _e8m0_f32(torch.where(((u & 0x7FFFFF) != 0) & (e < 255), e + 1, e).clamp(min=1))
+    q = (g / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+    return (q * s).view_as(y)
+
+
 def build_shared(shape: ModelShape, wt: Weights, ctx: Ctx, seed: int) -> Weights:
     """The shared expert (the last one) as MXFP8, this rank's inter slice: the layer's
     tensors (shuffle_weight_mega_fp8 + e8m0_shuffle) and the torch reference's [1, ...]
@@ -231,10 +266,13 @@ def route(rows, shape: ModelShape, kind: str, gen: torch.Generator, device):
 
 
 @torch.no_grad()
-def torch_partial(shape, wt: Weights, x, w, ids, a16=False):
-    """a16: bf16 activations (a16w4) instead of MXFP4 ones"""
+def torch_partial(shape, wt: Weights, x, w, ids, a16=False, act=None):
+    """a16: bf16 activations (a16w4) instead of MXFP4 ones; act: the activations (x and the
+    hidden one) through this quant-dequant instead (the small chain's rounding)"""
     beta = situ(shape) or (1.0, 1.0)
     quant = aiter.get_torch_quant(QUANT_TYPE)
+    if act is not None:
+        a16, x = True, act(x.float()).to(x.dtype)
     a1, a1s = (x, None) if a16 else quant(x, quant_dtype=FP4)
     out1 = torch_moe_stage1(
         a1,
@@ -242,7 +280,7 @@ def torch_partial(shape, wt: Weights, x, w, ids, a16=False):
         wt.w2_ref,
         w,
         ids,
-        dtype=dtypes.bf16,
+        dtype=torch.float32 if act is not None else dtypes.bf16,
         activation=shape.act,
         quant_type=QUANT_TYPE,
         a1_scale=a1s,
@@ -253,6 +291,8 @@ def torch_partial(shape, wt: Weights, x, w, ids, a16=False):
         situ_beta=beta[0],
         situ_linear_beta=beta[1],
     )
+    if act is not None:
+        out1 = act(out1)
     a2, a2s = (out1, None) if a16 else quant(out1, quant_dtype=FP4)
     return torch_moe_stage2(
         a2.view(x.shape[0], w.shape[1], -1),
@@ -279,10 +319,21 @@ class Case:
 
 
 def make_case(
-    shape, wt, ctx, mode, tokens, kind, seed, mask=0.0, a16=False, shared=None
+    shape,
+    wt,
+    ctx,
+    mode,
+    tokens,
+    kind,
+    seed,
+    mask=0.0,
+    a16=False,
+    shared=None,
+    edit_ids=None,
 ) -> Case:
     """a16: the reference on bf16 activations; shared: the last expert's MXFP8 weights
-    (build_shared), its routes' reference on them"""
+    (build_shared), its routes' reference on them; edit_ids (ag_rs): applied to this
+    rank's routing ids"""
     m = tokens // ctx.world
     if mode == "ag_rs":
         gen = torch.Generator(device=ctx.device).manual_seed(seed + 7919 * ctx.rank)
@@ -290,6 +341,8 @@ def make_case(
             (m, shape.model_dim), dtype=dtypes.bf16, device=ctx.device, generator=gen
         )
         w, ids = route(m, shape, kind, gen, ctx.device)
+        if edit_ids is not None:
+            ids = edit_ids(ids)
     else:
         gen = torch.Generator(device=ctx.device).manual_seed(seed)
         x = torch.randn(
@@ -310,6 +363,10 @@ def make_case(
         ids = torch.where(sel < mask / 2, -1, torch.where(bad, shape.experts + 3, ids))
         ids = ids.to(torch.int32).contiguous()
         w_ref = torch.where(bad, 0.0, w)
+        ids_ref = torch.where(bad, 0, ids_ref).to(torch.int32)
+    if edit_ids is not None:  # (out-of-range ids: masked routes)
+        bad = (ids < 0) | (ids >= shape.experts)
+        w_ref = torch.where(bad, 0.0, w_ref)
         ids_ref = torch.where(bad, 0, ids_ref).to(torch.int32)
     if mode == "ag_rs":
         parts = []
@@ -741,6 +798,119 @@ def case_tail(shape, wt, ctx, S):
     return e_q
 
 
+# The regression cases' per-rank gate: checkAllclose in fp32 at the accuracy test's
+# tolerances (rtol 0.1, atol 0.1 x the rank's reference RMS), at most CLOSE_MISS of each
+# rank's elements outside. rel_l2 pools every rank's error and reference energy, so one
+# corrupted row on one rank hides in it. At 8 rows per rank (m3, glm5, TP8): correct
+# outputs <= 0.13% outside; one token's smallest route dropped 3-7%, one row 50% off ~10%.
+CLOSE_MISS = 0.01
+
+
+def _rank_miss(y, c) -> float:
+    """the largest fraction of a rank's output elements outside the tolerances"""
+    ref = c.ref.to(dtypes.fp32)
+    atol = 0.1 * float(ref.pow(2).mean().sqrt())
+    miss = checkAllclose(ref, y.to(dtypes.fp32), rtol=0.1, atol=atol, printLog=False)
+    return _rank_max(miss)
+
+
+def _check_ranks(y, c, what) -> float:
+    e, miss = rel_l2(y, c.ref), _rank_miss(y, c)
+    if not (e <= RTOL and miss <= CLOSE_MISS):
+        raise CaseFailure(
+            f"{what}: rel_l2={e:.4f}, worst rank {miss:.2%} of its elements outside "
+            f"checkAllclose (max {CLOSE_MISS:.0%})"
+        )
+    return e
+
+
+def _meta_tag(epoch):
+    # communication.py's meta_tag: word 1 of a small-M routing-meta packet
+    return (epoch & 0x3FFFFFFF) | 0x40000000
+
+
+def _meta_collision(ids, words):
+    """ids with words[w] in one route of each token, at a route index that is w mod 4
+    (m * topk a multiple of 4: on every rank); values out of [0, experts) are masked routes.
+    An LB launch gathers the ids into the routing-meta plane of its epoch's parity, where
+    small-M's 16-byte packets have their arrival words on these routes (1: the tag, 3: the
+    epoch): a small-M launch on that plane must not take them for its packets."""
+    out = ids.cpu().clone()
+    m, k = out.shape
+    for t in range(m):
+        row = out[t]
+        for w, value in words.items():
+            s = (w - t * k) % 4
+            if s >= k:
+                continue
+            hit = (row == value).nonzero()
+            if hit.numel():
+                row[hit[0, 0]] = row[s]
+            row[s] = value
+    return out.to(ids.device).contiguous()
+
+
+def case_smallm_after_lb(shape, wt, ctx, S):
+    # A new instance runs its n-th launch at epoch n: LB at 2 and 6, small-M otherwise; 4
+    # and 8 read the meta planes 2 and 6 wrote (_meta_collision). Launch 2's batch has
+    # expert 4 in the packets' word 1; launch 6's the masked id 8's tag in word 1 and expert
+    # 8 in word 3 (masked ids are any out-of-range value: the plane stores them as -1).
+    lb_m = 128
+    layer = new_layer(shape, wt, ctx, "ag_rs", lb_m, lb_min=lb_m * ctx.world)
+    plan = [layer.launch_config(m) for m in (8, lb_m)]
+    if not (plan[0].sm and plan[1].lb):
+        layer.close()
+        return f"skipped (schedules {plan})"
+    lb_words = {2: {1: 4}, 6: {1: _meta_tag(8), 3: 8}}
+    worst = 0.0
+    for i, m in enumerate((8, lb_m, 8, 8, 8, lb_m, 8, 8)):
+        words = lb_words.get(i + 1)
+        edit = (lambda ids, w=words: _meta_collision(ids, w)) if words else None
+        c = make_case(
+            shape, wt, ctx, "ag_rs", m * ctx.world, "random", SEED + i, edit_ids=edit
+        )
+        try:
+            y = call(layer, c)
+        except CaseFailure as exc:
+            raise CaseFailure(f"launch {i + 1} (M={m}): {exc}") from None
+        worst = max(worst, _check_ranks(y, c, f"launch {i + 1} (M={m})"))
+    layer.close()
+    return worst
+
+
+def case_prepare_smallm(shape, wt, ctx, S):
+    # prepare runs one warm-up launch per count and tail variant; its last two (count 32's
+    # tails, LB) leave their ids, i % experts at route i, in both meta planes. The forwards
+    # after it run at epochs n + 1, n + 2, ...; one launch at epoch 1 mod 4 on those planes
+    # finds an id equal to its epoch in its packets' arrival word: one or two warm-ups of
+    # count 1 first put n + 1 or n + 2 there. Then the same small-M forward six times: the
+    # reference, bitwise repeatable.
+    layer = new_layer(shape, wt, ctx, "ag_rs", 128)
+    counts = list(range(1, 33))
+    if not layer.tail_ok(counts[-1]):
+        layer.close()
+        return "skipped (no fused tail at 32 local tokens)"
+    n = sum(1 + 2 * layer.tail_ok(m) for m in counts)
+    for _ in range({1: 2, 2: 1}.get(n % 4, 0)):
+        layer.prepare([1])
+    layer.prepare(counts, tail=True, tail_bf16=True)
+    c = make_case(shape, wt, ctx, "ag_rs", 8 * ctx.world, "random", SEED)
+    first, worst = None, 0.0
+    for i in range(6):
+        try:
+            y = call(layer, c).clone()
+        except CaseFailure as exc:
+            raise CaseFailure(f"forward {i + 1} after prepare: {exc}") from None
+        worst = max(worst, _check_ranks(y, c, f"forward {i + 1} after prepare"))
+        first = y if first is None else first
+        if not ctx.all_ok(torch.equal(y, first)):
+            raise CaseFailure(
+                f"forward {i + 1} after prepare: differs bitwise from forward 1 on a rank"
+            )
+    layer.close()
+    return worst
+
+
 SPRS_EPS = 1e-6
 # SpRsNorm's fused router: experts, top-k, routed scaling, shared-expert weight
 SPRS_ROUTER = (128, 4, 2.0, 0.5)
@@ -818,6 +988,79 @@ def case_empty(shape, wt, ctx, S, mode):
     if tuple(y.shape) != (0, shape.model_dim):
         raise CaseFailure(f"m=0 returned shape {tuple(y.shape)}")
     check(call(layer, c).clone(), c, RTOL, "call after m=0")
+
+
+def case_small(shape, wt, ctx, S):
+    """Decode-size steps without the persistent kernel (MegaMoeTP.forward_small: the
+    routed experts top-(k - 1) from its own router + the MXFP8 shared expert, a4w4): this
+    rank's partial vs torch at 8 / 64 / 128 rows, and its host-side operand checks."""
+    H, E, K, dev = shape.model_dim, shape.experts - 1, shape.topk - 1, ctx.device
+    sh = build_shared(shape, wt, ctx, SEED)
+    gen = torch.Generator(device=dev).manual_seed(SEED + 53 + ctx.rank)
+    gate = torch.randn((E, H), device=dev, generator=gen) * H**-0.5
+    bias = torch.randn((E,), device=dev, generator=gen) * 0.1
+    small = MegaMoeTP.small_weights(
+        sh.w1_ref[0], sh.w1_scale_ref, sh.w2_ref[0], sh.w2_scale_ref, gate, bias
+    )
+    if small is None:
+        raise CaseSkip("no small chain for this shape / tp / device")
+    n1, n2 = E * 2 * wt.inter, E * H
+    w1_ref, w2_ref = wt.w1_ref[:E].contiguous(), wt.w2_ref[:E].contiguous()
+    w1s_ref, w2s_ref = wt.w1_scale_ref[:n1], wt.w2_scale_ref[:n2]
+    rt = Weights(
+        wt.inter,
+        shuffle_weight(w1_ref, layout=(16, 16)),
+        fp4_utils.e8m0_shuffle(w1s_ref),
+        shuffle_weight(w2_ref, layout=(16, 16)),
+        fp4_utils.e8m0_shuffle(w2s_ref),
+        w1_ref,
+        w1s_ref,
+        w2_ref,
+        w2s_ref,
+    )
+    routed = (rt.w1, rt.w1_scale, rt.w2, rt.w2_scale)
+    worst = 0.0
+    for rows in (8, 64, 128):
+        if not MegaMoeTP.small_ok(rows):
+            raise CaseFailure(f"small_ok({rows}) is False with small weights built")
+        x = torch.randn((rows, H), dtype=dtypes.bf16, device=dev, generator=gen)
+        # the chain's router: top-(k - 1) of sigmoid + bias, the sigmoids renormalized, x 2
+        sig = torch.sigmoid(x.float() @ gate.T)
+        ids = (sig + bias).topk(K, dim=-1).indices
+        w = sig.gather(1, ids)
+        w = (w / w.sum(dim=-1, keepdim=True) * 2.0).contiguous()
+        ids = ids.to(torch.int32).contiguous()
+        one, zero = torch.ones_like(w[:, :1]), torch.zeros_like(ids[:, :1])
+        # the chain's own activation rounding on both sides (MXFP4 routed, MXFP8 shared)
+        ref = torch_partial(shape, rt, x, w, ids, act=even_mxfp4)
+        ref = ref + torch_partial(shape, sh, x, one, zero, act=even_mxfp8)
+        y = MegaMoeTP.forward_small(x, *routed, small, 2.0)
+        torch.cuda.synchronize()
+        e = rel_l2(y, ref)
+        # (the worst row too: one bad row of many hides in the batch norm)
+        row = (y.float() - ref).norm(dim=1) / ref.norm(dim=1)
+        e_row = _rank_max(row.max().item())
+        if not (e <= SMALL_RTOL and e_row <= SMALL_RTOL):
+            raise CaseFailure(f"rows={rows}: rel_l2={e:.4f}, worst row {e_row:.4f}")
+        worst = max(worst, e)
+        # pad rows (num_valid_rows): not read, returned as zeros; the valid rows as without them
+        nv = rows - 3
+        x_pad = x.clone()
+        x_pad[nv:] = float("nan")
+        valid = torch.tensor([nv], dtype=torch.int32, device=dev)
+        y_pad = MegaMoeTP.forward_small(x_pad, *routed, small, 2.0, valid)
+        torch.cuda.synchronize()
+        bad = int((y_pad[nv:] != 0).any()) + int(not torch.equal(y_pad[:nv], y[:nv]))
+        if _rank_max(bad):
+            raise CaseFailure(f"rows={rows}: num_valid_rows={nv} changed the output")
+    fs = MegaMoeTP.forward_small
+    expect_raise(lambda: fs(x.float(), *routed, small), "fp32 hidden states")
+    expect_raise(lambda: fs(x[:7], *routed, small), "7 rows")
+    expect_raise(lambda: fs(x, *routed, dict(small, gate=None)), "small without gate")
+    half = rt.w1.view(E // 2, 4 * wt.inter, H // 2)  # this layer's bytes, other experts
+    half.is_shuffled = True
+    expect_raise(lambda: fs(x, half, *routed[1:], small), "E / 2 routed weights")
+    return worst
 
 
 def expect_raise(fn, what, errors=(ValueError, TypeError)):
@@ -1022,12 +1265,17 @@ CASES = {
     "masked ids": case_masked,
     "m=0": case_empty,
 }
-# model-level cases (fused tail: ag_rs only; the others build their own layers)
+# model-level cases (fused tail, small-M after LB / prepare: ag_rs only; the others build
+# their own layers)
 MODEL_CASES = {
     "fused tail": case_tail,
+    "small-M after LB": case_smallm_after_lb,
+    "prepare, then small-M": case_prepare_smallm,
     "host validation": case_validation,
+    "small chain": case_small,
     "cross-rank checks": case_checked,
 }
+AG_RS_CASES = ("fused tail", "small-M after LB", "prepare, then small-M")
 
 
 @benchmark()
@@ -1209,7 +1457,7 @@ def main() -> int:
         for mode, case in itertools.product(args.modes, CASES):
             rows["feature cases"].append(_run(test_mega_moe_tp_case, model, mode, case))
         for case in MODEL_CASES:
-            if case != "fused tail" or "ag_rs" in args.modes:
+            if case not in AG_RS_CASES or "ag_rs" in args.modes:
                 rows["feature cases"].append(
                     _run(test_mega_moe_tp_case, model, "ag_rs", case)
                 )

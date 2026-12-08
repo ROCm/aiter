@@ -61,8 +61,9 @@ def _kv_lens() -> dict[float, int]:
     return lens
 
 
-def default_jobs() -> list[dict]:
-    """One job per kernel key the router can select for the Qwen3-VL shape."""
+def default_jobs(cu_num: int = _CU_NUM) -> list[dict]:
+    """One job per kernel key the router can select for the Qwen3-VL shape,
+    for a device with ``cu_num`` CUs."""
     # The router's own bucket set: every key it can select needs an artifact.
     from aiter.ops.flydsl.unified_attention_kernels import _SCAN_LANES, _buckets_for
 
@@ -92,7 +93,7 @@ def default_jobs() -> list[dict]:
                                             )
                                         ),
                                         "gfx": AOT_ARCH_DEFAULT,
-                                        "cu_num": _CU_NUM,
+                                        "cu_num": cu_num,
                                         "group": group,
                                         "causal": causal,
                                         "out_dtype_str": out_dtype,
@@ -173,8 +174,8 @@ def describe(job: dict) -> str:
     )
 
 
-def collect_jobs(_csv_paths: list[str], _args) -> list:
-    return default_jobs()
+def collect_jobs(_csv_paths: list[str], args) -> list:
+    return default_jobs(_replay.job_cu_num(args, _CU_NUM))
 
 
 def main() -> None:
