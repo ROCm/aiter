@@ -365,7 +365,7 @@ def fused_recurrent_kda(
         )
 
     num_slots = 1
-    if is_paged and ssm_state_indices.ndim > 1 and not use_conv:
+    if is_paged and ssm_state_indices.ndim > 1 and (cache_state_updates or not use_conv):
         num_slots = ssm_state_indices.shape[-1]
     grid = (triton.cdiv(V, BV) * N * HV,)
     fused_recurrent_kda_packed_decode_kernel[grid](
