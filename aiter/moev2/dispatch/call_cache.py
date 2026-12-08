@@ -284,6 +284,7 @@ STATE = (
     "explain",
     "presort_registered",
     "legacy_grouped_gfx1250",
+    "legacy_mxfp4_a8w4_small_m",
     "gfx942_a8w4_layout",
 )
 
@@ -296,6 +297,7 @@ def _state(call):
         overrides.explain(),
         getattr(presorted_moe._PRESORTED_MOE, "aux", None) is not None,
         _local().legacy_grouped_gfx1250(call),
+        _local().legacy_mxfp4_a8w4_small_m(call),
         _local().gfx942_a8w4_layout(call),
     )
 

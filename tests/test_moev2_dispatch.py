@@ -2331,6 +2331,59 @@ def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     assert a8w4.claims(call)
 
 
+def test_a8w4_leaves_legacy_small_m_gluon_calls_to_legacy(monkeypatch):
+    from aiter.moev2.migration import a8w4, local
+    from aiter.moev2.segments import gluon_small_m
+    from aiter.moev2.shapes import get_inter_dim
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(local, "get_gfx", lambda: "gfx950")
+    monkeypatch.delenv("AITER_USE_GROUPED_GEMM", raising=False)
+    gate_args = []
+    gate_result = [True]
+
+    def gate(**kwargs):
+        gate_args.append(kwargs)
+        return gate_result[0]
+
+    # The check itself needs the DSV4-Pro shape on a gfx950 GPU; this test checks that
+    # v2 asks legacy's check with the values legacy derives, and follows its answer.
+    monkeypatch.setattr(gluon_small_m, "_mxfp4_a8w4_small_m_direct_supported", gate)
+    base = {
+        **_a4w4_op_call(),
+        "quant_dtype_a": dtypes.fp8,
+        "gate_mode": GateMode.INTERLEAVE.value,
+        "w1_scale": torch.empty(1),
+        "w2_scale": torch.empty(1),
+        "swiglu_limit": 10.0,
+    }
+
+    def with_tokens(tokens):
+        return {
+            **base,
+            "hidden_states": torch.empty(tokens, 64, dtype=dtypes.bf16),
+            "topk_weight": torch.empty(tokens, 2),
+            "topk_ids": torch.zeros(tokens, 2, dtype=torch.int32),
+        }
+
+    for tokens in (1, 2):
+        call = with_tokens(tokens)
+        assert not a8w4.claims(call)
+        assert a8w4.why_not(call) == "1- and 2-token a8w4 on legacy's Gluon path"
+    assert a8w4.claims(with_tokens(3))
+    assert len(gate_args) == 4  # 3 tokens returns before the legacy check
+    args = gate_args[-1]
+    assert args["shape"] == (*get_inter_dim(base["w1"].shape, base["w2"].shape), 2)
+    assert args["q_dtype_a"] == dtypes.fp8
+    assert args["gate_mode"] == GateMode.INTERLEAVE
+    assert args["block_size_M"] is None
+    assert args["swiglu_limit"] == 10.0
+    assert all(value is None for value in args["must_be_unset"])
+    gate_result[0] = False
+    assert a8w4.claims(with_tokens(1))
+
+
 def test_why_not_names_the_per_path_refusals(monkeypatch):
     from aiter.moev2.migration import a4w4, a16w4, a16w16, local
 

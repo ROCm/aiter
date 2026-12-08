@@ -19,7 +19,9 @@ shipped row wins a lookup with one), and any other tuned row are declined back t
 legacy code. Interleaved calls that legacy's grouped gfx1250 branch takes (a gfx1250
 build, or AITER_USE_GROUPED_GEMM with gfx1250 named by the build variables or
 AITER_FORCE_GFX1250; both weight scales set, not expert_mask with `doweight_stage1`, and
-not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed.
+not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed, nor are the 1- and 2-token
+calls that legacy runs on its Gluon kernels (`segments/gluon_small_m.py`; they move here
+after the migration).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -99,6 +101,8 @@ def why_not(call):
     )
     if reason is None and local.legacy_grouped_gfx1250(call):
         reason = "interleaved gate/up on legacy's grouped gfx1250 path"
+    if reason is None and local.legacy_mxfp4_a8w4_small_m(call):
+        reason = "1- and 2-token a8w4 on legacy's Gluon path"
     return reason
 
 
