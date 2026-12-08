@@ -1354,6 +1354,11 @@ def gemm_a8w8_bpreshuffle_splitk_reduce(
     return y
 
 
+# The names the MiniMax-M3.1 gfx1250 stack (ATOM's split-K partials consumer) uses.
+splitk_partials = gemm_a8w8_bpreshuffle_splitk_partials
+reduce_splitk_partials = gemm_a8w8_bpreshuffle_splitk_reduce
+
+
 # Only ``out`` is written, so it is the only argument declared mutable; the
 # default mutates_args="unknown" would mark every input as written and make
 # torch.compile copy them back. Returning nothing keeps the op free of outputs

@@ -65,6 +65,23 @@ def _fused_qknorm_idxrqknorm_hip(
     pass
 
 
+_GFX1250 = None
+
+
+def _is_gfx1250() -> bool:
+    global _GFX1250
+    if _GFX1250 is None:
+        _GFX1250 = get_gfx_runtime() == "gfx1250"
+    return _GFX1250
+
+
+def _deferred_front_parked() -> bool:
+    """Whether gemm_a8w8_qkv_front parked a projection on this thread (left parked)."""
+    from .gemm_a8w8_qkv_front import _STATE
+
+    return getattr(_STATE, "deferred", None) is not None
+
+
 def _take_deferred_front(qkv: Tensor):
     from .gemm_a8w8_qkv_front import take_deferred
 
@@ -347,7 +364,12 @@ def fused_qknorm_idxrqknorm(
     v_scale: Tensor | None = None,
     asm_layout: bool = False,
     skip_index_branch: bool = False,
+    qkv_partials: Tensor | None = None,
+    index_scale: Tensor | None = None,
 ) -> None:
+    # gfx1250 runs its own module (fused_qknorm_idxrqknorm_gfx1250.py): wave32 tuning, the
+    #   split-K partials input (qkv_partials) and the NVFP4 row layout with byte scale planes
+    #   (k_scale / v_scale / index_scale uint8 or e4m3). Those two arguments are gfx1250 only.
     # The main K/V caches are always passed as separate kv_cache_k / kv_cache_v
     # tensors. asm_layout selects the in-cache addressing: page-16 SHUFFLE
     # (asm_layout=True) vs plain page-128 (asm_layout=False, where kv_cache_k /
@@ -372,6 +394,43 @@ def fused_qknorm_idxrqknorm(
     #   converts; nvfp4 (like mxfp4) is refused off gfx950.
     # q_out may be an e4m3 tensor (fp8 or uint8, insert mode): unit-scale e4m3 cast, saturating
     #   (+-inf too; NaN stays NaN), written instead of the bf16 q (as index_q_out).
+    if _is_gfx1250() and not _deferred_front_parked():
+        from .fused_qknorm_idxrqknorm_gfx1250 import fused_qknorm_idxrqknorm_gfx1250
+
+        return fused_qknorm_idxrqknorm_gfx1250(
+            qkv,
+            q_norm_weight,
+            k_norm_weight,
+            cos_sin_cache,
+            positions,
+            num_heads,
+            num_kv_heads,
+            rotary_dim,
+            eps,
+            index_q_norm_weight,
+            index_k_norm_weight,
+            num_index_heads,
+            slot_mapping,
+            kv_cache_k,
+            kv_cache_v,
+            index_cache,
+            block_size,
+            q_out,
+            index_q_out,
+            index_slot_mapping,
+            kv_cache_dtype,
+            index_cache_dtype,
+            k_scale,
+            v_scale,
+            asm_layout,
+            skip_index_branch,
+            qkv_partials,
+            index_scale,
+        )
+    if qkv_partials is not None or index_scale is not None:
+        raise RuntimeError(
+            "fused_qknorm_idxrqknorm: qkv_partials / index_scale are gfx1250 only"
+        )
     if index_cache_dtype is None:
         index_cache_dtype = (
             "fp8"
