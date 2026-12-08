@@ -86,6 +86,7 @@ def build_sage_attn_module_gfx11(
     unsafe_fp_math=True,
     fast_fp_math=True,
     v_transposed=False,
+    q_block_rows=None,
 ):
     """Build the gfx11 Sage attention forward kernel.
 
@@ -96,8 +97,7 @@ def build_sage_attn_module_gfx11(
         out_dtype_str: O type, "f16" or "bf16" (``None``: the V type).
         kv_tail: mask keys at or past ``seq_kv``. Pass False only when the KV
             length is a multiple of ``block_n``.
-        num_waves: waves per workgroup; each wave owns 16 query rows. The Q
-            scale block is ``16 * num_waves`` rows.
+        num_waves: waves per workgroup; each wave owns 16 query rows.
         block_n: keys per main-loop tile (multiple of 16); also the K scale block.
         vt_rows: keys packed per LDS write in the V -> V^T transpose (2, 4, 8).
         double_buffer: ping-pong the K/V^T tile in LDS (one barrier per tile).
@@ -109,6 +109,10 @@ def build_sage_attn_module_gfx11(
             ``num_heads`` is GQA / MQA.
         return_lse: also write the natural-log softmax log-sum-exp of every query
             row, fp32 ``[batch, num_heads, seq_q]``, to the ``LSE`` launch argument.
+        q_block_rows: query rows per Q scale (the ``BLKQ`` of the quantization),
+            default ``16 * num_waves``. One of ``q_block_rows`` and ``16 * num_waves``
+            must divide the other; a workgroup that spans several Q scale blocks
+            reads one scale per wave.
 
     Returns:
         ``launch(Q, K, V, O, q_scale, k_scale, batch, seq_q, seq_kv, stream=...,
@@ -117,7 +121,7 @@ def build_sage_attn_module_gfx11(
     The builder does not check launch arguments. The wrapper does; a direct
     caller must guarantee ``seq_q, seq_kv >= 1``, every batch slice of Q / K /
     V / O below 2 GiB (32-bit buffer offsets), 16-byte aligned tensors, and the
-    scale shapes ``[batch, heads, ceil(seq_q / (16 num_waves))]`` and
+    scale shapes ``[batch, heads, ceil(seq_q / q_block_rows)]`` and
     ``[batch, kv_heads, ceil(seq_kv / block_n)]``.
     """
     if head_dim % 16 != 0 or head_dim <= 0:
@@ -142,6 +146,12 @@ def build_sage_attn_module_gfx11(
     HEAD_GROUP = head_group if head_group >= 1 and num_heads % head_group == 0 else 1
     ND = D // WMMA_MNK
     BLOCK_M = WMMA_MNK * num_waves
+    QBLK = BLOCK_M if q_block_rows is None else int(q_block_rows)
+    if QBLK % WMMA_MNK != 0 or QBLK < WMMA_MNK or (BLOCK_M % QBLK and QBLK % BLOCK_M):
+        raise ValueError(
+            f"q_block_rows={QBLK} must be a multiple of 16 that divides or is a "
+            f"multiple of the workgroup's {BLOCK_M} rows"
+        )
     BLOCK_N = block_n
     NK = BLOCK_N // WMMA_MNK
     THREADS = num_waves * WAVE_SIZE
@@ -189,6 +199,7 @@ def build_sage_attn_module_gfx11(
         f"{'_lse' if return_lse else ''}"
         f"{'_db' if double_buffer else ''}"
         f"{'_vt' if V_TRANSPOSED else ''}"
+        f"{'_q' + str(QBLK) if QBLK != BLOCK_M else ''}"
     )
     KERNEL_NAME = (
         f"sage_attn_gfx11_h{H}_d{D}_{dtype_str}"
@@ -336,8 +347,14 @@ def build_sage_attn_module_gfx11(
         q_base_dw = (q_row * TOK + head * D) // 4
         q_vecs = [g_load16b(q_buf, q_base_dw + 4 * c) for c in range_constexpr(ND)]
 
-        # Block scales: one Q scale per workgroup, one K scale per KV tile.
-        q_desc = fx.Float32(qs_buf[(bat * H + head) * n_qblk + qblk])
+        # Block scales: one Q scale per QBLK query rows (one per wave when the
+        # workgroup spans several Q scale blocks), one K scale per KV tile.
+        if const_expr(QBLK == BLOCK_M):
+            q_desc = fx.Float32(qs_buf[(bat * H + head) * n_qblk + qblk])
+        else:
+            n_qs = (seq_q + (QBLK - 1)) // QBLK
+            qs_idx = (qblk * BLOCK_M + wave * 16) // QBLK
+            q_desc = fx.Float32(qs_buf[(bat * H + head) * n_qs + qs_idx])
         ks_row = (bat * HKV + kv_head) * n_kv_tiles
 
         if const_expr(causal):
@@ -724,6 +741,7 @@ def build_sage_attn_module_gfx11(
         )
 
     _launch.block_m = BLOCK_M
+    _launch.q_block_rows = QBLK
     _launch.block_n = BLOCK_N
     _launch.double_buffer = double_buffer
     _launch.kernel_name = KERNEL_NAME

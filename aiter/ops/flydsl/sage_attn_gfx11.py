@@ -35,6 +35,7 @@ def _get_kernel(
     out_dtype_str: str,
     kv_tail: bool,
     num_waves: int,
+    q_block_rows: int,
     block_n: int,
     vt_rows: int,
     head_group: int | None,
@@ -53,6 +54,7 @@ def _get_kernel(
         out_dtype_str=out_dtype_str,
         kv_tail=kv_tail,
         num_waves=num_waves,
+        q_block_rows=q_block_rows,
         block_n=block_n,
         vt_rows=vt_rows,
         head_group=head_group,
@@ -74,6 +76,7 @@ def flydsl_sage_attn_gfx11(
     causal: bool = False,
     block_m: int = 256,
     block_n: int = 32,
+    num_waves: int | None = None,
     vt_rows: int | None = None,
     head_group: int | None = None,
     waves_per_eu: int | None = None,
@@ -97,9 +100,13 @@ def flydsl_sage_attn_gfx11(
             ``seq_pad`` is ``seq_k`` rounded up to a multiple of ``block_n``
             and the padding is zero (``sage_quant_gfx11`` builds it).
         causal: causal masking (self-attention only).
-        block_m, block_n: query rows per workgroup (16 per wave) and keys per
-            tile; they must equal the ``BLKQ`` / ``BLKK`` the scales were
+        block_m, block_n: the Q scale block and the K scale block (keys per
+            tile); they must equal the ``BLKQ`` / ``BLKK`` the scales were
             produced with.
+        num_waves: waves per workgroup, 16 query rows each (default
+            ``block_m / 16``: one Q scale block per workgroup). ``16 * num_waves``
+            and ``block_m`` must divide one another. gfx1151 runs 16 waves at
+            head dim 64 with 48 K / V heads and more (see ``fav3_sage``).
         vt_rows: keys packed per LDS write of the V transpose (2, 4, 8;
             default 4 from ``block_n`` 64, else 2).
         head_group: heads walked together in the block order (``None`` = all).
@@ -142,6 +149,14 @@ def flydsl_sage_attn_gfx11(
         raise ValueError(
             f"block_m must be a multiple of 16 in [16, 512] and block_n a "
             f"multiple of 16, got {block_m} / {block_n}"
+        )
+    if num_waves is None:
+        num_waves = block_m // 16
+    rows = 16 * num_waves
+    if not 16 <= rows <= 512 or (rows % block_m and block_m % rows):
+        raise ValueError(
+            f"num_waves must give a workgroup of 16 to 512 rows that divides or is "
+            f"a multiple of block_m ({block_m}), got {num_waves}"
         )
     if vt_rows is None:
         vt_rows = 4 if block_n >= 64 else 2
@@ -213,7 +228,8 @@ def flydsl_sage_attn_gfx11(
         _V_DTYPES[v.dtype],
         _V_DTYPES[out_dtype],
         seq_k % block_n != 0,
-        block_m // 16,
+        num_waves,
+        block_m,
         block_n,
         vt_rows,
         head_group,

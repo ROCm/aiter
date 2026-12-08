@@ -32,7 +32,7 @@ _GFX11_FLYDSL_ARCHS = ("gfx1100", "gfx1151")
 _GFX11_LDS_BYTES = 64 * 1024
 
 
-def _gfx11_kernel_options(config, causal) -> dict:
+def _gfx11_kernel_options(config, causal, head_dim, kv_heads) -> dict:
     """Per-part build options of the gfx11 FlyDSL kernel beyond the table's tiles.
 
     Non-causal calls walk one head at a time in the block order, which keeps a
@@ -43,15 +43,28 @@ def _gfx11_kernel_options(config, causal) -> dict:
     1 x 4117 x 8 on gfx1100). gfx1100 (96 CUs) also takes a single LDS buffer,
     so two workgroups share a CU, and ``waves_per_eu`` 4 (0.92 against 0.96 ms
     at 1 x 4096 x 8 x 128); gfx1151 keeps the double-buffered tiles and the
-    table's ``waves_per_eu``.
+    table's ``waves_per_eu``, and at head dim 64 with K rows of 3 KB and more
+    (48 K / V heads and up) runs 16 waves per workgroup, two of the table's
+    128-row Q scale blocks, which halves the K / V tile traffic: with 8 waves
+    those shapes fall from 35 to 29 TFLOPS (1 x 8192 x 48 x 64: 28.0 against
+    23.8 ms; 1 x 17776 x 48 x 64: 156.5 against 118.4; 64 heads 34.1 against
+    31.8), while 6 to 40 and 56 heads, batch 2 x 24 heads and head dim 128 run
+    8 waves at full speed, 1 to 3% faster than 16.
     """
     head_group = None if causal else 1
     if arch_info.get_arch() == "gfx1100":
         return {"double_buffer": False, "waves_per_eu": 4, "head_group": head_group}
+    blkq = int(config["BLOCK_M"])
+    wide = (
+        head_dim <= 64
+        and kv_heads * head_dim >= 3072
+        and (256 % blkq == 0 or blkq % 256 == 0)
+    )
     return {
         "double_buffer": True,
         "waves_per_eu": int(config.get("waves_per_eu", 1)),
         "head_group": head_group,
+        "num_waves": 16 if wide else None,
     }
 
 
@@ -339,7 +352,7 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
                 causal=causal,
                 block_m=BLKQ,
                 block_n=BLKK,
-                **_gfx11_kernel_options(config, causal),
+                **_gfx11_kernel_options(config, causal, head_dim, num_kv_heads),
                 v_transposed=True,
                 out_dtype=torch.bfloat16,
                 return_lse=return_lse,
@@ -683,7 +696,7 @@ def fav3_sage_func(
             causal=causal,
             block_m=BLKQ,
             block_n=BLKK,
-            **_gfx11_kernel_options(config, causal),
+            **_gfx11_kernel_options(config, causal, head_size_qk, nheads_k),
             v_transposed=True,
             out_dtype=torch.bfloat16,
             return_lse=return_lse,

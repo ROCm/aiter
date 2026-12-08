@@ -13,6 +13,7 @@ import torch.nn.functional as F
 
 from aiter.ops.triton.attention.fav3_sage import (
     _GFX11_FLYDSL_ARCHS,
+    _gfx11_kernel_options,
     fav3_sage_func,
     fav3_sage_wrapper_func,
     get_sage_fwd_configs,
@@ -257,6 +258,47 @@ def test_bshd_v_path_matches_transposed():
         **common,
     )
     torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_waves_independent_of_q_block(causal):
+    """A workgroup may span several Q scale blocks (16 waves over the 128-row
+    blocks, the gfx1151 option at head dim 64) or a part of one; the output is
+    identical, the kernel reads one Q scale per wave."""
+    q, k, v = _inputs(1, 2117, 2117, 4, 4, 64, seed=3)
+    q8, qs, k8, ks, v16, _vs = _quant(q, k, v)
+    v_t = sage_v_transposed_gfx11(v16, BLOCK_N)
+    common = {"causal": causal, "block_m": BLOCK_M, "block_n": BLOCK_N}
+    base = flydsl_sage_attn_gfx11(q8, qs, k8, ks, v_t, v_transposed=True, **common)
+    for num_waves in (16, 4):
+        out = flydsl_sage_attn_gfx11(
+            q8, qs, k8, ks, v_t, v_transposed=True, num_waves=num_waves, **common
+        )
+        torch.testing.assert_close(out, base, atol=0, rtol=0)
+    with pytest.raises(ValueError, match="num_waves"):
+        flydsl_sage_attn_gfx11(
+            q8, qs, k8, ks, v_t, v_transposed=True, num_waves=6, **common
+        )
+
+
+def test_route_option_wide_heads():
+    """gfx1151 asks for 16 waves exactly at head dim 64 with K rows of 3 KB and
+    more (48 K / V heads and up); gfx1100 never does."""
+    cfg = get_sage_fwd_configs(block_m=BLOCK_M, block_n=BLOCK_N)
+    waves = {
+        (heads, d): _gfx11_kernel_options(cfg, False, d, heads).get("num_waves")
+        for heads, d in ((48, 64), (64, 64), (24, 64), (40, 64), (48, 128))
+    }
+    if arch_info.get_arch() == "gfx1151":
+        assert waves == {
+            (48, 64): 16,
+            (64, 64): 16,
+            (24, 64): None,
+            (40, 64): None,
+            (48, 128): None,
+        }
+    else:
+        assert all(w is None for w in waves.values())
 
 
 def test_quantization_and_path_are_deterministic():
