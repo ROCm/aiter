@@ -1037,9 +1037,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 input_, res_inp_, weight_, eps, shuffled=True
             )
             return out, res_out, scale
-        row = {v: k for k, v in ar_rms_quant.SHUFFLED_ROUTES.items()}[quant]
         out, res_out, scale = self.fused_allreduce_rmsnorm_group_quant(
-            input_, res_inp_, weight_, eps, row, prefill_support, gemma_norm
+            input_, res_inp_, weight_, eps, "mxfp8", prefill_support, gemma_norm
         )
         return _shuffled_triplet(out, res_out, scale, spec)
 

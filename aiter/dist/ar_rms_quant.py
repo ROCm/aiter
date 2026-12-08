@@ -85,16 +85,6 @@ GROUP_QUANTS = {
     # the same bytes as the preshuffled GEMM operand (``shuffle=True``)
     "mxfp8_shuffled": GroupQuant(32, fp8, fp8_e8m0, shuffled=True),
 }
-# route -> its preshuffled-operand route (``shuffle=True``)
-SHUFFLED_ROUTES = {"mxfp8": "mxfp8_shuffled"}
-
-
-def shuffled_route(route: str) -> str:
-    """The route of ``route`` with ``shuffle=True`` (MXFP8 only)."""
-    shuffled = SHUFFLED_ROUTES.get(route)
-    if shuffled is None:
-        raise ValueError(f"shuffle=True is MXFP8-only, got {route}")
-    return shuffled
 
 
 # Lookup sets for trace-safe dispatch: `enum == enum` graph-breaks Dynamo, so

@@ -156,8 +156,6 @@ class PullAllReduceRMSNorm:
         # caller clears it on every rank unless all of them built its kernels,
         # `mxfp8_loaded`).
         self.mxfp8_enabled = True
-        # the preshuffled-operand MXFP8 output, as ``mxfp8_enabled`` (`mxfp8_loaded(shuffled=True)`)
-        self.mxfp8_shuffled_enabled = True
         self._preloaded = ()
         for ladder in self._ladders.values():
             self._check_ladder(ladder)
@@ -402,8 +400,6 @@ class PullAllReduceRMSNorm:
                     return False
         if mxfp8 and not self.mxfp8_enabled:
             return False
-        if mxfp8 == K.SHUFFLED and not self.mxfp8_shuffled_enabled:
-            return False
         if not launcher_loaded(self._launcher(rows, mxfp8)[0]):
             return False  # not preloaded: a capture cannot JIT-compile
         if self.rung(rows).kernel == "oneshot":
@@ -454,27 +450,22 @@ class PullAllReduceRMSNorm:
             stream,
         )
 
-    def mxfp8_loaded(self, shuffled: bool = False) -> bool:
-        """Whether the MXFP8 variant (``shuffled``: the preshuffled-operand one) of every kernel ``preload`` loaded
-        is loaded too (the rungs its window and payload range reach; ``accepts`` serves no other). Local, no
-        collective."""
-        variant = K.SHUFFLED if shuffled else True
+    def mxfp8_loaded(self) -> bool:
+        """Whether both MXFP8 variants (row-major and preshuffled) of every kernel ``preload`` loaded are loaded
+        too (the rungs its window and payload range reach; ``accepts`` serves no other). Local, no collective.
+        """
         return bool(self._preloaded) and all(
             launcher_loaded(self._launcher(rows, variant)[0])
             for rows in self._preloaded
+            for variant in (True, K.SHUFFLED)
         )
 
     def preload(
-        self,
-        hidden: int = HIDDEN,
-        *,
-        payload_range=None,
-        mxfp8: bool = False,
-        mxfp8_shuffled: bool = False,
+        self, hidden: int = HIDDEN, *, payload_range=None, mxfp8: bool = False
     ) -> None:
         """JIT-compile every tier kernel and load it onto the device without launching (graph capture cannot
-        compile); ``mxfp8``: their MXFP8-output variants too, ``mxfp8_shuffled``: and the preshuffled-operand MXFP8
-        variants. Local to the rank; no collective.
+        compile); ``mxfp8``: their MXFP8-output variants too (row-major and preshuffled). Local to the rank; no
+        collective.
         """
         if not self.supports_hidden(hidden):
             raise ValueError(f"the pull schedule serves hidden={HIDDEN}, got {hidden}")
@@ -496,12 +487,7 @@ class PullAllReduceRMSNorm:
         # the first row of each reachable rung (`mxfp8_loaded`)
         self._preloaded = tuple(seen.values())
         with torch.cuda.device(self._device_index):
-            variants = [False]
-            if mxfp8:
-                variants.append(True)
-                if mxfp8_shuffled:
-                    variants.append(K.SHUFFLED)
-            for variant in variants:
+            for variant in (False, True, K.SHUFFLED)[: 1 + 2 * bool(mxfp8)]:
                 for rows in seen.values():
                     launch, bufoff, cntoff = self._launcher(rows, variant)
                     args = self._args(

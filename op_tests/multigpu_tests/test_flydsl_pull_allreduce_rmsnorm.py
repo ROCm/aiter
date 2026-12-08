@@ -332,7 +332,7 @@ def _worker_mxfp8(rank, port):
     eng = FlyQuickAllReduceRMSNorm(
         group=group, device=device, rank=rank, world_size=WORLD, algorithm="pull"
     )
-    eng.preload(HIDDEN, mxfp8=True, mxfp8_shuffled=True)
+    eng.preload(HIDDEN, mxfp8=True)
     from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight
 
     def shuffled(q, s, rows):

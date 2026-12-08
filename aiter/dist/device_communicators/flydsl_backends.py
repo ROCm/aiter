@@ -759,21 +759,11 @@ def pull_mxfp8_enabled() -> bool:
     return os.environ.get(PULL_MXFP8_ENV, "").strip() == "1"
 
 
-def pull_mxfp8_shuffled_enabled() -> bool:
-    """Whether the pull engine also builds its preshuffled-operand MXFP8 kernels: wherever it builds the
-    MXFP8-output ones (no switch of its own; a caller asking for ``shuffle=True`` gets the in-launch output
-    where every rank built them, else the AR + RMSNorm, the quant and the relayout)."""
-    return pull_mxfp8_enabled()
-
-
 def agree_pull_mxfp8(engine, group) -> None:
     """The MXFP8 output only where every rank built its kernels (collective)."""
     pull = engine._registered_engine
     if pull is not None:
         pull.mxfp8_enabled = all_ranks_agree(pull.mxfp8_loaded(), group)
-        pull.mxfp8_shuffled_enabled = all_ranks_agree(
-            pull_mxfp8_shuffled_enabled() and pull.mxfp8_loaded(shuffled=True), group
-        )
 
 
 def _pull_digest(*, link: str, arch: str, window, ladders) -> int:
@@ -892,11 +882,7 @@ class FlyDSLPullAllReduceRMSNorm:
                     h for h in self._hiddens if engine.supports_hidden(h)
                 )
                 for hidden in self._hiddens:
-                    engine.preload(
-                        hidden,
-                        mxfp8=pull_mxfp8_enabled(),
-                        mxfp8_shuffled=pull_mxfp8_shuffled_enabled(),
-                    )
+                    engine.preload(hidden, mxfp8=pull_mxfp8_enabled())
             except Exception:
                 logger.warning(
                     "%s disabled: compiling its kernels failed.",

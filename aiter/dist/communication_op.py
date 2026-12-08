@@ -153,7 +153,9 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     # under torch.compile instead of falling to the untraced pybind path.
     quant_type = ar_rms_quant.canonical_quant_type(quant_type, quant_dtype)
     if shuffle:
-        quant_type = ar_rms_quant.shuffled_route(quant_type)
+        if quant_type != "mxfp8":
+            raise ValueError("shuffle is MXFP8-only")
+        quant_type = "mxfp8_shuffled"
     if hadamard_rotate and quant_type != "mxfp4":
         raise ValueError("hadamard_rotate is MXFP4-only")
 
