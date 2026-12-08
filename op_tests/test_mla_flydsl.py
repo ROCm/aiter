@@ -106,7 +106,7 @@ ASM_PADDED_HEADS = {96: 128}
 # below it a longer query is cut into several qo tiles.
 PLANNER_PACKED_Q_BUDGET = 128
 # FP8 shapes eligible for row packing.
-ROW_PACKED_SHAPES = ((96, 5),)
+ROW_PACKED_SHAPES = ((96, 4), (96, 5))
 ROW_PACK_MIN_BATCHES = 16
 
 

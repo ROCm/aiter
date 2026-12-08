@@ -1,7 +1,8 @@
 # MLA code objects exported from the four-wave FlyDSL persistent page-size-1
 # FP8 decode kernel. qSeqLen 0 matches any query length; an exact qSeqLen takes
 # precedence. causal selects masking, lse writes final LSE, and cprr selects
-# round-robin context parallelism.
+# round-robin context parallelism. FlyDSL builds the row-packed QH96 kernel the
+# same for qSeqLen 4 and 5: the 16mx24 objects are the 16mx30 ones renamed.
 qType,kvType,Gqa,qSeqLen,causal,lse,cprr,dyn_lds,knl_name,co_name
 fp8,fp8,64,1,0,0,0,265216,_ZN5aiter37mla_a8w8_qh64_1tg_16mx4_64nx1_msk0_psE,mla_a8w8_qh64_1tg_16mx4_64nx1_msk0_ps.co
 fp8,fp8,64,1,0,1,0,265216,_ZN5aiter41mla_a8w8_qh64_1tg_16mx4_64nx1_msk0_lse_psE,mla_a8w8_qh64_1tg_16mx4_64nx1_msk0_lse_ps.co
@@ -41,6 +42,10 @@ fp8,fp8,96,0,1,0,0,265216,_ZN5aiter32mla_a8w8_qh96_1tg_16mx6_64nx1_psE,mla_a8w8_
 fp8,fp8,96,0,1,1,0,265216,_ZN5aiter36mla_a8w8_qh96_1tg_16mx6_64nx1_lse_psE,mla_a8w8_qh96_1tg_16mx6_64nx1_lse_ps.co
 fp8,fp8,96,0,1,0,1,265216,_ZN5aiter37mla_a8w8_qh96_1tg_16mx6_64nx1_cprr_psE,mla_a8w8_qh96_1tg_16mx6_64nx1_cprr_ps.co
 fp8,fp8,96,0,1,1,1,265216,_ZN5aiter41mla_a8w8_qh96_1tg_16mx6_64nx1_lse_cprr_psE,mla_a8w8_qh96_1tg_16mx6_64nx1_lse_cprr_ps.co
+fp8,fp8,96,4,0,0,0,265216,_ZN5aiter38mla_a8w8_qh96_1tg_16mx24_64nx1_msk0_psE,mla_a8w8_qh96_1tg_16mx24_64nx1_msk0_ps.co
+fp8,fp8,96,4,0,1,0,265216,_ZN5aiter42mla_a8w8_qh96_1tg_16mx24_64nx1_msk0_lse_psE,mla_a8w8_qh96_1tg_16mx24_64nx1_msk0_lse_ps.co
+fp8,fp8,96,4,1,0,0,265216,_ZN5aiter33mla_a8w8_qh96_1tg_16mx24_64nx1_psE,mla_a8w8_qh96_1tg_16mx24_64nx1_ps.co
+fp8,fp8,96,4,1,1,0,265216,_ZN5aiter37mla_a8w8_qh96_1tg_16mx24_64nx1_lse_psE,mla_a8w8_qh96_1tg_16mx24_64nx1_lse_ps.co
 fp8,fp8,96,5,0,0,0,265216,_ZN5aiter38mla_a8w8_qh96_1tg_16mx30_64nx1_msk0_psE,mla_a8w8_qh96_1tg_16mx30_64nx1_msk0_ps.co
 fp8,fp8,96,5,0,1,0,265216,_ZN5aiter42mla_a8w8_qh96_1tg_16mx30_64nx1_msk0_lse_psE,mla_a8w8_qh96_1tg_16mx30_64nx1_msk0_lse_ps.co
 fp8,fp8,96,5,1,0,0,265216,_ZN5aiter33mla_a8w8_qh96_1tg_16mx30_64nx1_psE,mla_a8w8_qh96_1tg_16mx30_64nx1_ps.co
