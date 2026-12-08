@@ -649,23 +649,19 @@ def parse_args() -> argparse.Namespace:
         sys.exit(1)
 
 
-# Fprop / Dgrad / Wgrad benchmark.
+# Gluon grouped GEMM benchmark.
 # ------------------------------------------------------------------------------
 
+# Shapes shared by fprop, dgrad, and wgrad benchmarks.
+# N and K must be multiples of 256 (output tile) and 64 (contraction tile).
 # fmt: off
-FPROP_SHAPES: list[tuple[int, int, int, int]] = [
-    #   GM,    N,    K,   G
-    (16384, 8192, 4096, 16),
-]
-
-DGRAD_SHAPES: list[tuple[int, int, int, int]] = [
-    #   GM,    N,    K,   G
-    (16384, 8192, 4096, 16),
-]
-
-WGRAD_SHAPES: list[tuple[int, int, int, int]] = [
-    #   GM,    N,    K,   G
-    (16384, 8192, 4096, 16),
+GLUON_GMM_SHAPES: list[tuple[int, int, int, int]] = [
+    #  GM,    N,    K,   G
+    (16384, 8192, 4096,  16),
+    ( 8192, 4096, 4096,   8),
+    (16384, 6144, 3072,  32),
+    ( 4096, 4096, 4096,   4),
+    (  256, 4096, 4096,  16),  # small M per group
 ]
 # fmt: on
 
@@ -682,7 +678,7 @@ def benchmark_gmm_fprop(
 ) -> None:
     """Benchmark the gfx950 Gluon fprop grouped GEMM kernel."""
     device = torch.device("cuda")
-    shapes = [bench_shape] if bench_shape is not None else FPROP_SHAPES
+    shapes = [bench_shape] if bench_shape is not None else GLUON_GMM_SHAPES
 
     logger.info("Benchmarking Gluon fprop GMM (gfx950):")
     print(f"{'inputs':32} {'latency (ms)':>12} {'TFLOP/s':>8}", end="")
@@ -731,7 +727,7 @@ def benchmark_gmm_dgrad(
 ) -> None:
     """Benchmark the gfx950 Gluon dgrad grouped GEMM kernel."""
     device = torch.device("cuda")
-    shapes = [bench_shape] if bench_shape is not None else DGRAD_SHAPES
+    shapes = [bench_shape] if bench_shape is not None else GLUON_GMM_SHAPES
 
     logger.info("Benchmarking Gluon dgrad GMM (gfx950):")
     print(f"{'inputs':32} {'latency (ms)':>12} {'TFLOP/s':>8}", end="")
@@ -781,7 +777,7 @@ def benchmark_gmm_wgrad(
 ) -> None:
     """Benchmark the gfx950 Gluon wgrad grouped GEMM kernel."""
     device = torch.device("cuda")
-    shapes = [bench_shape] if bench_shape is not None else WGRAD_SHAPES
+    shapes = [bench_shape] if bench_shape is not None else GLUON_GMM_SHAPES
 
     logger.info("Benchmarking Gluon wgrad GMM (gfx950), accum=%s:", accum)
     print(f"{'inputs':32} {'latency (ms)':>12} {'TFLOP/s':>8}", end="")
