@@ -109,6 +109,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "FP8_P_LOG2",
     ],
 )
 
@@ -145,6 +146,7 @@ class AttentionConfig:
     SLOT_SIZE: tl.constexpr
     NUM_SLOTS: tl.constexpr
     NUM_SEGMENTS_PER_SEQ: tl.constexpr
+    FP8_P_LOG2: tl.constexpr
     RCP_LN2: tl.constexpr
     KV_CACHE_MODIFIER: tl.constexpr
     stride_k_cache_3: tl.constexpr
@@ -173,6 +175,7 @@ class AttentionConfig:
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        FP8_P_LOG2=0,
     ):
         self.NUM_QUERY_HEADS = tl.constexpr(NUM_QUERY_HEADS)
         self.NUM_QUERIES_PER_KV = tl.constexpr(NUM_QUERIES_PER_KV)
@@ -195,6 +198,8 @@ class AttentionConfig:
         self.SLOT_SIZE = tl.constexpr(min(TILE_SIZE, BLOCK_SIZE))
         self.NUM_SLOTS = tl.constexpr(TILE_SIZE // min(TILE_SIZE, BLOCK_SIZE))
         self.NUM_SEGMENTS_PER_SEQ = tl.constexpr(NUM_SEGMENTS_PER_SEQ)
+        # log2 of the factor P takes before its FP8 cast (softmax_update)
+        self.FP8_P_LOG2 = tl.constexpr(FP8_P_LOG2)
         # needed to use exp2 (exp2 -> exp conversion)
         self.RCP_LN2 = tl.constexpr(1.4426950408889634)
         self.KV_CACHE_MODIFIER = tl.constexpr(".cg" if ALL_DECODE else "")
@@ -782,7 +787,17 @@ class AttentionProgram:
         m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
 
         # P : (BLOCK_M, TILE_SIZE)
-        P = tl.math.exp2(S - m_j[:, None])
+        # With an FP8 query, compute_pv casts P to the FP8 dtype, where e4m3
+        # (e4m3fnuz: normals from 2^-7) flushes probabilities under about 2^-10
+        # of the row max to zero while L still counts them, which biases long,
+        # diffuse rows toward zero. Against m_j - FP8_P_LOG2, P lies in
+        # [0, 2^FP8_P_LOG2] and keeps 2^-FP8_P_LOG2 more range; L carries the
+        # same factor (its sink seed too), so acc / L cancels it, and the split
+        # partials store M - FP8_P_LOG2 with L. One subtraction per row.
+        if self.cfg.FP8_P_LOG2 > 0:
+            P = tl.math.exp2(S - (m_j - self.cfg.FP8_P_LOG2)[:, None])
+        else:
+            P = tl.math.exp2(S - m_j[:, None])
 
         # l_j : (BLOCK_M,)
         l_j = tl.sum(P, axis=1)
@@ -882,7 +897,8 @@ class AttentionProgram:
             + segm_idx
         )
         row_mask = self.query_mask_0 & self.query_mask_1
-        tl.store(segm_max_ptr + segm_offset, M, mask=row_mask)
+        # (M, L) keep the true log-sum-exp: L carries 2^FP8_P_LOG2
+        tl.store(segm_max_ptr + segm_offset, M - cfg.FP8_P_LOG2, mask=row_mask)
         tl.store(segm_expsum_ptr + segm_offset, L, mask=row_mask)
 
 
@@ -996,6 +1012,7 @@ def kernel_unified_attention(
     num_stages: tl.constexpr = 2,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    FP8_P_LOG2: tl.constexpr = 0,  # int, see AttentionProgram.softmax_update
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
@@ -1052,6 +1069,7 @@ def kernel_unified_attention(
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        FP8_P_LOG2,
     )
 
     if ALL_DECODE:
@@ -1149,7 +1167,8 @@ def kernel_unified_attention(
     block_table_offset = seq_idx * block_table_stride
 
     M = initial_row_max(cfg, sink_ptr, query_offset_1, query_mask_1, segm_idx)
-    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    # P (and so L) carry the factor 2^FP8_P_LOG2, the sink's term included
+    L = tl.full([BLOCK_M], 1.0 * (2**FP8_P_LOG2), dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, V_HEAD_SIZE_PADDED], dtype=tl.float32)
 
     if NUM_SEGMENTS_PER_SEQ == 1:
