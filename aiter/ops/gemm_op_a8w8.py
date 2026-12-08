@@ -2360,6 +2360,139 @@ def gemm_a8w8_blockscale_bpreshuffle(
     )
 
 
+# --------------------------------------------------------------------------- #
+# gate_up GEMM -> SiTUv2-and-mul -> per-1x128 E8M0 FP8 quant (the next GEMM's
+# input) in one gfx1250 FlyDSL launch: Kimi-K3's shared expert.
+# --------------------------------------------------------------------------- #
+_SITU_QUANT_TUNED_FILE = (
+    Path(__file__).resolve().parents[1]
+    / "configs/model_configs/kimik3_a8w8_mxscale_situ_quant_tuned.csv"
+)
+# Untuned M: rows by tile_m, all fitting K = 7168 (generic kernels, tile_n 128;
+# the fastest of the candidates timed at M 64, 96, 112 and 144 / 160).
+_SITU_QUANT_DEFAULTS = (
+    (64, "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x256_mw2_nw2_nb4_sk2_cm1_cn2_fsk"),
+    (96, "flydsl_mxfp8_128_bpreshuffle_wmma_t96x128x256_mw2_nw2_nb4_sk2_cm1_cn4_fsk"),
+    (128, "flydsl_mxfp8_128_bpreshuffle_wmma_t128x128x256_mw2_nw2_nb4_sk2_cm1_cn4_fsk"),
+    (160, "flydsl_mxfp8_128_bpreshuffle_wmma_t160x128x256_mw2_nw2_nb3_sk2_cm1_cn4_fsk"),
+)
+
+
+@functools.cache
+def _load_situ_quant_tuned() -> dict:
+    """{(gfx, cu_num, M, N, K): kernelName} of the fused SiTUv2-quant GEMM; the
+    file is AITER_CONFIG_GEMM_A8W8_MXSCALE_SITU_QUANT when set."""
+    import os
+
+    path = Path(
+        os.getenv("AITER_CONFIG_GEMM_A8W8_MXSCALE_SITU_QUANT", "")
+        or _SITU_QUANT_TUNED_FILE
+    )
+    if not path.is_file():
+        return {}
+    df = pd.read_csv(path)
+    if "us" in df:
+        df = df.sort_values("us", kind="stable")
+    df = df.drop_duplicates(["gfx", "cu_num", "M", "N", "K"])
+    return {
+        (str(r.gfx), int(r.cu_num), int(r.M), int(r.N), int(r.K)): str(r.kernelName)
+        for r in df.itertuples()
+    }
+
+
+@functools.lru_cache(maxsize=1024)
+def get_situ_quant_kernel(m: int, n: int, k: int) -> str:
+    """kernelName of the fused SiTUv2-quant GEMM at M (or a padded M), else the
+    default for the smallest tile_m that covers M in one tile (the largest
+    tile_m past that)."""
+    gfx, cu_num = get_gfx(), get_cu_num()
+    if base_gfx_arch(gfx) != gfx:
+        gfx = base_gfx_arch(gfx)
+    row, _ = find_padded_m_row(
+        _load_situ_quant_tuned(), lambda pm: (gfx, cu_num, pm, n, k), m, n, k
+    )
+    if row is not None:
+        return row
+    for tile_m, name in _SITU_QUANT_DEFAULTS:
+        if m <= tile_m:
+            return name
+    return _SITU_QUANT_DEFAULTS[-1][1]
+
+
+def _gemm_a8w8_blockscale_bpreshuffle_situ_quant_fake(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    beta: float,
+    linear_beta: float | None = None,
+    transpose_scale: bool = True,
+) -> tuple[Tensor, Tensor]:
+    m, n = XQ.shape[0], WQ.shape[0]
+    return (
+        torch.empty((m, n // 2), dtype=dtypes.fp8, device=XQ.device),
+        torch.empty((m, n // 256), dtype=dtypes.fp8_e8m0, device=XQ.device),
+    )
+
+
+# Functional (outputs allocated inside), like per_1x128_e8m0_quant: Inductor
+# cannot functionalize a mutation of an E8M0 tensor.
+@torch_compile_guard(
+    gen_fake=_gemm_a8w8_blockscale_bpreshuffle_situ_quant_fake, mutates_args=[]
+)
+def gemm_a8w8_blockscale_bpreshuffle_situ_quant(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    beta: float,
+    linear_beta: float | None = None,
+    transpose_scale: bool = True,
+) -> tuple[Tensor, Tensor]:
+    """``per_1x128_e8m0_quant(situ_and_mul(gemm_a8w8_blockscale_bpreshuffle(...)))``
+    in one launch (gfx1250).
+
+    XQ ``[M, K]`` e4m3 and x_scale ``(M, K // 128)`` E8M0 with column-major bytes
+    (``per_group_quant_hip(transpose_scale=True)``); WQ ``[N, K]`` e4m3,
+    16x16-preshuffled, rows ``[gate; up]``; w_scale ``(N // 128, K // 128)`` E8M0.
+    SiTUv2: ``beta * tanh(g / beta) * sigmoid(g)`` times
+    ``linear_beta * tanh(u / linear_beta)`` (``u`` when linear_beta is None).
+
+    Returns ``(fp8 [M, N // 2], E8M0 scale (M, N // 256))``, the scale bytes
+    column-major when ``transpose_scale`` (what the next blockscale bpreshuffle
+    GEMM reads), else row-major -- the bytes ATOM's
+    ``situ_and_mul_fp8_e8m0_quant`` writes for the bf16 output of the same GEMM
+    configuration.
+    """
+    m, k = XQ.shape
+    n = WQ.shape[0]
+    groups = n // 256
+    out = torch.empty((m, n // 2), dtype=dtypes.fp8, device=XQ.device)
+    scale = torch.empty(
+        (groups, m) if transpose_scale else (m, groups),
+        dtype=torch.uint8,
+        device=XQ.device,
+    )
+    if m:
+        from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+            run_gemm_a8w8_mxfp8_128_situ_quant_gfx1250,
+        )
+
+        run_gemm_a8w8_mxfp8_128_situ_quant_gfx1250(
+            XQ,
+            WQ,
+            x_scale,
+            w_scale,
+            out,
+            scale.view(-1),
+            get_situ_quant_kernel(m, n, k),
+            beta=beta,
+            linear_beta=linear_beta,
+            scale_transposed=transpose_scale,
+        )
+    return out, scale.view(m, groups).view(dtypes.fp8_e8m0)
+
+
 def _abpreshuffle_config_from_bpreshuffle(m: int, n: int, k: int, w_scale) -> dict:
     """Fall back to the bpreshuffle winner for a shape with no A-preshuffle row.
 
