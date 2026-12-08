@@ -511,6 +511,7 @@ def fused_recurrent_kda_packed_decode_kernel(
     K_LAYOUT: gl.constexpr = gl.SliceLayout(0 if STATE_V_FIRST else 1, STATE_LAYOUT)
     V_LAYOUT: gl.constexpr = gl.SliceLayout(1 if STATE_V_FIRST else 0, STATE_LAYOUT)
 
+    REPLAY_AHEAD: gl.constexpr = 1 < NUM_SLOTS <= 8 and NUM_SLOTS_P2 > 1
     NV: gl.constexpr = V // BV
     pid = gl.program_id(0)
     i_v = pid % NV
@@ -525,9 +526,6 @@ def fused_recurrent_kda_packed_decode_kernel(
     else:
         bos = i_n * T
         n_tok = T
-    if n_tok == 0:
-        return
-
     if IS_CONTINUOUS_BATCHING:
         idx_p = state_indices_ptr + i_n * stride_indices_seq
         if NUM_SLOTS_P2 == 1:
@@ -546,11 +544,14 @@ def fused_recurrent_kda_packed_decode_kernel(
     off_k = gl.arange(0, K, layout=K_LAYOUT)
     off_v = gl.arange(0, BV, layout=V_LAYOUT)
 
-    if PAD_SLOT_GUARD and _slot(idx_p, row, cols, seed, NUM_SLOTS_P2) <= 0:
-        zero = gl.full([BV], 0.0, o_ptr.dtype.element_ty, V_LAYOUT)
-        o_z = o_ptr + bos.to(gl.int64) * stride_o_token + i_hv * V + i_v * BV
-        for t in range(n_tok):
-            gl.amd.gfx1250.buffer_store(zero, o_z + t * stride_o_token, off_v)
+    if PAD_SLOT_GUARD:  # one branch on all entry loads: they share one wait
+        if (_slot(idx_p, row, cols, seed, NUM_SLOTS_P2) <= 0) | (n_tok == 0):
+            zero = gl.full([BV], 0.0, o_ptr.dtype.element_ty, V_LAYOUT)
+            o_z = o_ptr + bos.to(gl.int64) * stride_o_token + i_hv * V + i_v * BV
+            for t in range(n_tok):
+                gl.amd.gfx1250.buffer_store(zero, o_z + t * stride_o_token, off_v)
+            return
+    elif n_tok == 0:
         return
 
     col = 0 if STATE_V_FIRST else i_v * BV
@@ -748,7 +749,23 @@ def fused_recurrent_kda_packed_decode_kernel(
             a_n = gl.zeros([K], gl.float32, K_LAYOUT)
             k_n = gl.zeros([K], gl.float32, K_LAYOUT)
             e_n = gl.zeros([BV], gl.float32, V_LAYOUT)
-            if seed > 0:  # no replay (e.g. T=1): skip the record loads
+            if REPLAY_AHEAD:  # every replayed record in flight with the state load
+                recs = ()
+                for j in gl.static_range(1, NUM_SLOTS):
+                    a_j, k_j, e_j = a_n, k_n, e_n
+                    if j <= seed:
+                        r_p = (
+                            state_ptr
+                            + _slot(idx_p, row, cols, j, NUM_SLOTS_P2).to(gl.int64)
+                            * stride_state_slot
+                            + i_hv * V * K
+                            + i_v * (2 * K + BV)
+                        )
+                        a_j = gl.load(r_p + off_k)
+                        k_j = gl.load(r_p + K + off_k)
+                        e_j = gl.load(r_p + 2 * K + off_v)
+                    recs = recs + ((a_j, k_j, e_j),)
+            elif seed > 0:  # no replay (e.g. T=1): skip the record loads
                 a_n = gl.load(r_p + off_k)
                 k_n = gl.load(r_p + K + off_k)
                 e_n = gl.load(r_p + 2 * K + off_v)
@@ -768,7 +785,16 @@ def fused_recurrent_kda_packed_decode_kernel(
                 nxt = _conv_qkv_finish(
                     nxt, conv_loads, hb, stride_cs_pos, W - 2, True, K_LAYOUT, V_LAYOUT
                 )
-        if CACHE_STATE_UPDATES and IS_SPEC_DECODING:
+        if CACHE_STATE_UPDATES and IS_SPEC_DECODING and REPLAY_AHEAD:
+            for j in gl.static_range(1, NUM_SLOTS):
+                if j <= seed:
+                    a_r, k_r, e_r = recs[j - 1]
+                    if STATE_V_FIRST:
+                        S = gl.fma(e_r[:, None], k_r[None, :], S * a_r[None, :])
+                    else:
+                        S = gl.fma(k_r[:, None], e_r[None, :], S * a_r[:, None])
+            gl.barrier()
+        elif CACHE_STATE_UPDATES and IS_SPEC_DECODING:
             for j in range(1, seed + 1):
                 a_r, k_r, e_r = (
                     a_n.to(gl.float32),
