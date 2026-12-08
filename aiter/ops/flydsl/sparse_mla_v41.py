@@ -175,8 +175,8 @@ def flydsl_mla_sparse_prefill_v41_supported(
         if q.dim() != 3 or q.shape[2] != HEAD_DIM:
             return False
         rows, heads = q.shape[0], q.shape[1]
-        if not (
-            1 <= heads <= HEAD_TILE or (heads % HEAD_TILE == 0 and heads <= MAX_HEADS)
+        if heads < 1 or not (
+            heads <= HEAD_TILE or (heads % HEAD_TILE == 0 and heads <= MAX_HEADS)
         ):
             return False
         if q.dtype != torch.float8_e4m3fn or not q.is_contiguous() or q.data_ptr() % 16:
@@ -212,7 +212,8 @@ def flydsl_mla_sparse_prefill_v41_supported(
             softmax_scale, (int, float)
         ):
             return False
-        if not math.isfinite(softmax_scale):
+        # The scale becomes an fp32 constant of the kernel.
+        if not math.isfinite(softmax_scale) or abs(softmax_scale) > 3.0e38:
             return False
         if num_kv_splits is not None and not 1 <= num_kv_splits <= _MAX_SPLITS:
             return False
@@ -237,7 +238,7 @@ def flydsl_mla_sparse_prefill_v41_supported(
             attn_sink,
         )
         return all(t.device == q.device for t in tensors)
-    except (AttributeError, IndexError, RuntimeError, TypeError):
+    except (AttributeError, IndexError, OverflowError, RuntimeError, TypeError):
         return False
 
 

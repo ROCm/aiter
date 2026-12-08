@@ -687,7 +687,7 @@ def _flydsl_v41():
             flydsl_mla_sparse_prefill_v41,
             flydsl_mla_sparse_prefill_v41_supported,
         )
-    except ImportError as exc:
+    except Exception as exc:  # noqa: BLE001 -- any import failure falls back to opus
         logger.warning(
             f"AITER_FLYDSL_MLA_SPARSE_V41: FlyDSL is unavailable ({exc}); using opus"
         )

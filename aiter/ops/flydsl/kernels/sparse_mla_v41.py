@@ -596,9 +596,9 @@ def build_sparse_mla_v41_attn(
             for ht in range_constexpr(NT):
                 mn = moved.select(fx.maxnumf(m_row[ht], tile_maxes[ht]), m_row[ht])
                 m_new.append(mn)
-                rescale.append(fx.exp2(m_row[ht] - mn, fastmath="fast"))
+                rescale.append(fx.exp2(m_row[ht] - mn, fastmath="afn"))
                 probs = [
-                    fx.exp2(raws[ht][v] * fx.Float32(temperature) - mn, fastmath="fast")
+                    fx.exp2(raws[ht][v] * fx.Float32(temperature) - mn, fastmath="afn")
                     for v in range_constexpr(4)
                 ]
                 p_bf.append(
@@ -777,8 +777,8 @@ def build_sparse_mla_v41_attn(
                         fx.add_offset(_gptr(sink_ptr, fx.Float32, 4), _head(ht))
                     ) * fx.Float32(LOG2E)
                 m_final = fx.maxnumf(m_row[ht], sink)
-                alpha = fx.exp2(m_row[ht] - m_final, fastmath="fast")
-                l_final = l_row[ht] * alpha + fx.exp2(sink - m_final, fastmath="fast")
+                alpha = fx.exp2(m_row[ht] - m_final, fastmath="afn")
+                l_final = l_row[ht] * alpha + fx.exp2(sink - m_final, fastmath="afn")
                 scale = (l_final > zero_f).select(alpha / l_final, zero_f)
                 o_row = (fx.Int32(HEAD_TILE * ht) + s) * fx.Int32(O_ROW_BYTES)
                 for n in range_constexpr(DIM_TILES):
@@ -990,10 +990,10 @@ def build_sparse_mla_v41_reduce(*, heads: int, num_splits: int):
         for sp in range_constexpr(NS):
             m_max = fx.maxnumf(m_max, m_sp[sp])
         m_safe = (m_max > neg_inf).select(m_max, zero_f)
-        l_sum = fx.exp2(sink_h - m_safe, fastmath="fast")
+        l_sum = fx.exp2(sink_h - m_safe, fastmath="afn")
         o_sum = fx.Vector.filled(CHUNK, 0.0, fx.Float32)
         for sp in range_constexpr(NS):
-            w = l_sp[sp] * fx.exp2(m_sp[sp] - m_safe, fastmath="fast")
+            w = l_sp[sp] * fx.exp2(m_sp[sp] - m_safe, fastmath="afn")
             l_sum = l_sum + w
             o_sum = o_sum + o_sp[sp] * _splat(w)  # partial O is normalized by its l
         inv = (l_sum > zero_f).select(fx.Float32(1.0) / l_sum, zero_f)

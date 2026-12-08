@@ -9,13 +9,14 @@ causal window of up to 128 rows of the chunk; decode: the request's ring) and a
 per-head fp32 sink; bf16 output.
 
 Every case checks, against the FP32 reference on the dequantized operands, the
-FlyDSL output's worst error normalized by the reference's absolute max (OPUS's
-error printed beside it; both compute P in bf16), and the fraction of elements
-outside ``atol + rtol * |ref|``. Cases: decode T = 1, 4, 6, 32, 128, 512 (rows in
-requests of 6 sharing a ring), prefill T = 1000, 2048, 8192, 16384, ragged rows
-(empty, short, non-multiple-of-64 lists), each source alone, H = 8, 16, 32, forced
-split counts, the packed 528-byte row layout, T = 0, and the dispatch through
-``mla_sparse_prefill_v41`` under ``AITER_FLYDSL_MLA_SPARSE_V41``.
+FlyDSL output's worst error normalized per (row, head) by that reference row's
+absolute max (OPUS's error printed beside it; both compute P in bf16), and the
+fraction of elements outside ``atol + rtol * |ref|``. Cases: decode T = 1, 4, 6,
+32, 128, 512 (rows in requests of 6 sharing a ring), prefill T = 1000, 2048, 8192,
+16384, ragged rows (no key at all, short, non-multiple-of-64 lists), each source
+alone, H = 8, 16, 32, 48, the three KV tile sizes, forced split counts (empty
+splits included), the packed 528-byte row layout, T = 0, declined calls, and the
+dispatch through ``mla_sparse_prefill_v41`` under ``AITER_FLYDSL_MLA_SPARSE_V41``.
 
 ``--perf`` times FlyDSL against OPUS on the inventory's shapes (topk 512 + window
 128, random pool rows), each as 20 back-to-back calls replayed from one CUDA graph.
@@ -121,6 +122,10 @@ def make_case(
                 if t % 3
                 else (0, 1, 63, 65)[t % 4]
             )
+        # Ragged calls also carry rows with no key from either source.
+        empty_row = ragged and t % 7 == 3
+        if empty_row:
+            k = 0
         if mode == "decode":
             base = req_topk.setdefault(
                 t // 6, torch.randperm(POOL_ROWS, generator=g)[:topk]
@@ -134,9 +139,10 @@ def make_case(
         if mode == "decode":
             ring = (t // 6) * win
             w = win if not ragged else int(torch.randint(1, win + 1, (1,), generator=g))
+            w = 0 if empty_row else w
             ext.append(list(range(ring, ring + w)) if extend else [])
         else:
-            w = min(t + 1, win)
+            w = 0 if empty_row else min(t + 1, win)
             ext.append(list(range(t - w + 1, t + 1)) if extend else [])
     kv_rows = max(n, 1) if mode == "prefill" else max(-(-n // 6), 1) * win
     kv, kv_s = _rows(kv_rows, packed=packed)
@@ -206,16 +212,23 @@ def check(name, args, num_kv_splits=None, opus=True):
     ref = reference(*args)
     fly = _fly(args, num_kv_splits).float()
     amax = ref.abs().max().item() or 1.0
-    err = ((fly - ref).abs().max().item()) / amax
-    bad = (
-        ((fly - ref).abs() > ATOL_NORM * amax + RTOL * ref.abs()).float().mean().item()
-    )
+    # Errors are normalized per (row, head) by that output row's max, so short rows
+    # with large outputs do not hide errors in long rows with small ones. Rows with
+    # no key at all must come out exactly 0.
+    row_max = ref.abs().amax(-1, keepdim=True).clamp_min(1e-3 * amax)
+
+    def norm_err(x):
+        return ((x - ref).abs() / row_max).max().item()
+
+    err = norm_err(fly)
+    bad = ((fly - ref).abs() > ATOL_NORM * row_max + RTOL * ref.abs()).float()
+    bad = bad.mean().item()
     finite = bool(torch.isfinite(fly).all())
     line = f"{name:<34} max|ref| {amax:8.3f}  flydsl err {err:.2e} mismatch {bad:.1e}"
     if opus:
         o = _opus(args, num_kv_splits).float()
-        line += f"  | opus err {((o - ref).abs().max().item()) / amax:.2e}"
-        line += f"  flydsl-vs-opus {((fly - o).abs().max().item()) / amax:.2e}"
+        line += f"  | opus err {norm_err(o):.2e}"
+        line += f"  flydsl-vs-opus {((fly - o).abs() / row_max).max().item():.2e}"
     print(line, flush=True)
     assert finite, name
     assert err <= TOL_NORM and bad <= MISMATCH, (name, err, bad)
@@ -246,6 +259,11 @@ CASES = [
     ("decode T=6 splits=3", 6, {"mode": "decode"}, 3),
     ("prefill T=64 splits=2", 64, {}, 2),
     ("prefill T=600 splits=1", 600, {}, 1),
+    ("decode T=6 splits=32 (empty splits)", 6, {"mode": "decode"}, 32),
+    ("decode T=30 ragged splits=8", 30, {"mode": "decode", "ragged": True}, 8),
+    ("prefill T=512 H=16 (kv tile 32)", 512, {"h": 16}, None),
+    ("prefill T=64 auto (kv tile 128)", 64, {}, None),
+    ("prefill T=200 H=48", 200, {"h": 48}, None),
 ]
 
 
@@ -270,7 +288,6 @@ def test_declines():
     for i, bad in (
         (10, None),  # no sink
         (10, args[10].bfloat16()),  # non-fp32 sink
-        (0, torch.zeros(8, 128, D, dtype=torch.float8_e4m3fn, device="cuda")),  # H=128
         (0, args[0].transpose(0, 1).contiguous().transpose(0, 1)),  # non-contiguous Q
         (2, args[2].view(torch.uint8)),  # not e4m3 (an NVFP4 prefix comes as uint8)
         (11, torch.tensor(D**-0.5)),  # tensor scale
@@ -278,6 +295,15 @@ def test_declines():
         call = list(args)
         call[i] = bad
         assert not F.flydsl_mla_sparse_prefill_v41_supported(*call), i
+    h128 = list(args)  # H=128, every per-head input consistent
+    h128[0] = torch.zeros(8, 128, D, dtype=torch.float8_e4m3fn, device="cuda")
+    h128[1] = torch.zeros(8, 128, 16, dtype=torch.uint8, device="cuda").view(
+        torch.float8_e8m0fnu
+    )
+    h128[10] = torch.zeros(128, device="cuda")
+    assert not F.flydsl_mla_sparse_prefill_v41_supported(*h128)
+    h0 = list(make_case(8, h=0))
+    assert not F.flydsl_mla_sparse_prefill_v41_supported(*h0)
     assert not F.flydsl_mla_sparse_prefill_v41_supported(*args, 33)
     strided = torch.empty(8, 64, 2 * D, dtype=torch.bfloat16, device="cuda")[..., :D]
     assert not F.flydsl_mla_sparse_prefill_v41_supported(*args, None, strided)
@@ -287,11 +313,17 @@ def test_dispatch():
     """``AITER_FLYDSL_MLA_SPARSE_V41`` routes the public op; off, OPUS serves it."""
     args = make_case(40, mode="decode")
     flag = msp._FLYDSL_V41
+
+    def call():
+        # out= takes the native path (no plugin routing), where the switch lives.
+        out = torch.empty(40, 64, D, dtype=torch.bfloat16, device="cuda")
+        return msp.mla_sparse_prefill_v41(*args, out=out)
+
     try:
         msp._FLYDSL_V41 = True
-        on = msp.mla_sparse_prefill_v41(*args)
+        on = call()
         msp._FLYDSL_V41 = False
-        off = msp.mla_sparse_prefill_v41(*args)
+        off = call()
     finally:
         msp._FLYDSL_V41 = flag
     assert torch.equal(on, _fly(args)), "the switch must run the FlyDSL kernel"
