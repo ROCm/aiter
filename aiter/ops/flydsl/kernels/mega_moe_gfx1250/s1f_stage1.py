@@ -242,13 +242,24 @@ if not 1 <= POLL_SLEEP <= 127:
 #: items. The last launch's values stay; ``s1f_ctl`` dumps them at exit.
 S1F_TRACE = os.environ.get("AITER_S1F_TRACE", "0") == "1"
 TRACE_ITEMS = 15
-TRACE_STRIDE = 4 + 4 * TRACE_ITEMS
+#: Header words: 0 entry, 1 producer done, 2 exit, 3 items, 4 first item's
+#: flag polls; producers: 5 first claim, 6 first gather landed, 7 / 9 storer
+#: 0 / 1 first store issued, 8 / 10 their first flag published, 11 / 12 their
+#: last flag published, 13 runs in the table, 14 run blocks this CTA claimed.
+TRACE_HDR = 16
+TRACE_STRIDE = TRACE_HDR + 4 * TRACE_ITEMS
 TRACE_OFF = (CTL_END + 63) // 64 * 64
 TRACE_CTAS = 1024
 #: A control-block word no launch uses (between the per-XCC heads and the
 #: producer heads): the W1 prefetch folds its loads into a store here that
 #: only an impossible value takes.
 CTL_SINK = 1024
+#: Storer idle retire (AITER_S1F_RETIRE_IDLE, 0: off): a storer that has
+#: polled this many times (s_sleep 1 each) without a new op retires its
+#: oldest in-flight op -- waits for its stores and publishes the tile flag
+#: if it completes the piece -- instead of holding it until its slots are
+#: all in flight, which delays a tile's flag by up to an op period.
+S1F_RETIRE_IDLE = _env_int("AITER_S1F_RETIRE_IDLE") or 0
 #: k-tiles per wait-time W1 prefetch batch: 2 x 4 blocks x 4 = 32 loads of
 #: 16 B a lane in flight (tile_n 256, tile_k 256), then a readiness check.
 PF_KT = 2
@@ -639,6 +650,9 @@ def s1f_produce(pc):
     )
     tid, topk, wave, win_base = pc.tid, pc.topk, pc.wave, pc.win_base
     win_stride, wts_cap = pc.win_stride, pc.wts_cap
+    # Trace hooks (AITER_S1F_TRACE; no-ops otherwise).
+    tr, tr_now = pc.tr, pc.tr_now
+    RETIRE_IDLE = pc.RETIRE_IDLE
     slot_bytes = R * row_stride
     mb = s1f_producer_lds(run_rows=R, row_stride=row_stride)
     MB_REC, MB_SM, MB_FULL, MB_FREE = mb["REC"], mb["SM"], mb["FULL"], mb["FREE"]
@@ -768,6 +782,8 @@ def s1f_produce(pc):
         )
         n_runs = _uniform(n_runs)
         n_blk = (n_runs + fx.Int32(RBK - 1)) // fx.Int32(RBK)
+        tr(5, tr_now(), lane == fx.Int32(0))
+        tr(13, n_runs, lane == fx.Int32(0))
         kb = fx.Int32(0)
         ps = fx.Int32(0)
         nblk = fx.Int32(0)
@@ -971,6 +987,7 @@ def s1f_produce(pc):
         if lane == fx.Int32(0):
             _vst(ring + fx.Int32(MB_NBLK), nblk)
             _vst(ring + fx.Int32(MB_RTOT), kb)
+        tr(14, nblk, lane == fx.Int32(0))
 
     # ===================== W0: loader (one TDM gather per op) =====================
     if wave == fx.Int32(0):
@@ -1076,6 +1093,7 @@ def s1f_produce(pc):
                             ring + fx.Int32(MB_FULL) + _sidx(h) * fx.Int32(4),
                             h + fx.Int32(1),
                         )
+                    tr(6, tr_now(), (lane == fx.Int32(0)) & (h == fx.Int32(0)))
                     h = h + fx.Int32(1)
                     infl = infl - fx.Int32(1)
                 else:
@@ -1163,6 +1181,13 @@ def s1f_produce(pc):
                         flag_va(pinfo & fx.Int32(15), pinfo >> fx.Int32(4)),
                         gen,
                     )
+                t_pub = tr_now()
+                tr(
+                    fx.Int32(8) + sid * fx.Int32(2),
+                    t_pub,
+                    (lane == fx.Int32(0)) & (hh == sid),
+                )
+                tr(fx.Int32(11) + sid, t_pub, lane == fx.Int32(0))
                 pub = fx.Int32(1)
             return pub
 
@@ -1281,6 +1306,11 @@ def s1f_produce(pc):
                             cache_policy=SCOPE_SYS,
                         )
                         s_nop(0)
+                        tr(
+                            fx.Int32(7) + sid * fx.Int32(2),
+                            tr_now(),
+                            (lane == fx.Int32(0)) & (k == sid),
+                        )
                     # the op's ep_rowmap entries (meta, w), one lane
                     # per row, SCOPE_SYS relaxed: retired with the op
                     dest_s = (hdr >> fx.Int32(4)) & fx.Int32(15)
@@ -1299,6 +1329,12 @@ def s1f_produce(pc):
                     k = next_op(k)
                     spin = fx.Int32(0)
             else:
+                if const_expr(RETIRE_IDLE):  # noqa: SIM102
+                    # idle: publish what is in flight (see S1F_RETIRE_IDLE)
+                    if (infl > fx.Int32(0)) & (spin >= fx.Int32(RETIRE_IDLE)):
+                        vs = vs + retire(h, infl, vs)
+                        h = next_op(h)
+                        infl = infl - fx.Int32(1)
                 fx.rocdl.s_sleep(1)
                 spin = spin + fx.Int32(1)
                 if spin >= fx.Int32(MB_SPIN):
@@ -1365,6 +1401,7 @@ def make_s1f_stage1(
     loc_group=1,
     trace=None,
     pref_kb=0,
+    retire_idle=None,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1420,7 +1457,8 @@ def make_s1f_stage1(
     CTAs of this grid share a CU, for the LDS residency check.
 
     ``trace`` (default ``AITER_S1F_TRACE``): per-CTA timestamps in the control
-    block (see TRACE_OFF).
+    block (see TRACE_OFF). ``retire_idle`` (default ``AITER_S1F_RETIRE_IDLE``,
+    0: off): idle polls after which a storer retires its oldest op.
 
     ``pref_kb`` (0: off): while a consumer's static first item waits for its
     rows, its waves read up to that many KB of the item's W1 slice -- the
@@ -1433,6 +1471,7 @@ def make_s1f_stage1(
     an item whose rows are already there pays one flag check.
     """
     TRACE = S1F_TRACE if trace is None else bool(trace)
+    RETIRE_IDLE = int(S1F_RETIRE_IDLE if retire_idle is None else retire_idle)
     PREF_KB = int(pref_kb)
     if PREF_KB < 0:
         raise ValueError(f"pref_kb={pref_kb} must be >= 0")
@@ -1679,6 +1718,7 @@ def make_s1f_stage1(
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
             + (f"_pf{PREF_KB}" if PREF_KB else "")
+            + (f"_ri{RETIRE_IDLE}" if RETIRE_IDLE else "")
             + ("_tr" if TRACE else "")
             + f"_{g1_name}"
         )
@@ -1871,6 +1911,9 @@ def make_s1f_stage1(
                         win_base=win_base,
                         win_stride=win_stride,
                         wts_cap=max_routes,
+                        tr=tr_put,
+                        tr_now=tr_now,
+                        RETIRE_IDLE=RETIRE_IDLE,
                     )
                 )
                 tr_put(1, tr_now(), tid == fx.Int32(0))
@@ -2350,7 +2393,7 @@ def make_s1f_stage1(
                 n = code & fx.Int32(_ITEM_N_MASK)
                 mask = tinfo & fx.Int32(_SRC_MASK)
                 tr_on = is_t0 & (seq < fx.Int32(TRACE_ITEMS))
-                tr_w = fx.Int32(4) + seq * fx.Int32(4)
+                tr_w = fx.Int32(TRACE_HDR) + seq * fx.Int32(4)
                 tr_put(tr_w, tr_now(), tr_on)
                 tr_put(tr_w + fx.Int32(3), code, tr_on)
                 pf_on = None
@@ -2428,6 +2471,9 @@ def make_s1f_stage1(
                                 )
                             if (spent & fx.Int32(0xFFFFFF)) >= fx.Int32(SPIN_LIMIT):
                                 _trap()
+                            tr_put(
+                                4, spent, (lane == fx.Int32(0)) & (seq == fx.Int32(0))
+                            )
                             if lane == fx.Int32(0):
                                 comm_ops.store_i32_lds(fx.Int64(bc_tok), seq)
                         else:
@@ -2450,7 +2496,7 @@ def make_s1f_stage1(
                             if it1 >= fx.Int32(SPIN_LIMIT * 64):
                                 _trap()
                     tr_put(
-                        fx.Int32(5) + seq * fx.Int32(4),
+                        fx.Int32(TRACE_HDR + 1) + seq * fx.Int32(4),
                         tr_now(),
                         is_w0 & (lane == fx.Int32(0)) & (seq < fx.Int32(TRACE_ITEMS)),
                     )
