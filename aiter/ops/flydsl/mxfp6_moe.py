@@ -331,11 +331,15 @@ def _check_call(x, weights, topk_weight, topk_ids, config) -> None:
             f"{topk_weight.dtype} {tuple(topk_weight.shape)} strides "
             f"{topk_weight.stride()}"
         )
+    # weights may be prepared on the CPU, but the kernels read GPU pointers
     dev = weights.w1_frags.device
-    if not (x.device == topk_weight.device == topk_ids.device == dev):
+    if dev.type != "cuda" or not (
+        x.device == topk_weight.device == topk_ids.device == dev
+    ):
         raise ValueError(
             f"hidden_states ({x.device}), topk_weight ({topk_weight.device}) and "
-            f"topk_ids ({topk_ids.device}) must be on the weights' device, {dev}"
+            f"topk_ids ({topk_ids.device}) must be on the weights' device, a GPU; "
+            f"got {dev}"
         )
 
 

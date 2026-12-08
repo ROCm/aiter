@@ -933,6 +933,19 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
             "a layer of 1025 experts": {
                 "weights": _empty_layer(hidden, inter, mk.MAX_EXPERTS + 1, afmt)
             },
+            # weights may be prepared on the CPU; the kernels need GPU tensors
+            "everything on the CPU": {
+                "hidden_states": good["hidden_states"].cpu(),
+                "weights": dataclasses.replace(
+                    st,
+                    w1_frags=st.w1_frags.cpu(),
+                    w1_scales=st.w1_scales.cpu(),
+                    w2_frags=st.w2_frags.cpu(),
+                    w2_scales=st.w2_scales.cpu(),
+                ),
+                "topk_weight": good["topk_weight"].cpu(),
+                "topk_ids": good["topk_ids"].cpu(),
+            },
         }
         for name, kw in refusals.items():
             got[f"{name} refused"] = _refused(call, **kw)
