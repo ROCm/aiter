@@ -15,6 +15,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import itertools
 import math
 import os
@@ -1077,14 +1078,78 @@ def bench_topk_gating_unaligned(num_experts, num_tokens, topk, score_func, dtype
 
 
 # ---------------------------------------------------------------------------
-# FlyDSL sqrtsoftplus router (gfx950, E=384 top-6 / E=128 top-3) vs HIP
+# FlyDSL sqrtsoftplus router (E=384 top-6 / E=128 top-3) vs HIP: gfx950 by
+# default, gfx1250 (E=384 top-6) behind AITER_FLYDSL_SQRTSOFTPLUS_TOPK=1, which
+# these sections turn on
 # ---------------------------------------------------------------------------
 
+_FLYDSL_SQRTSOFTPLUS_ARCHS = ("gfx950", "gfx1250")
 _FLYDSL_SQRTSOFTPLUS_SHAPES = ((384, 6), (128, 3))
-_FLYDSL_SQRTSOFTPLUS_TOKENS = (1, 2, 5, 8, 16, 18, 24, 30, 42, 64, 96, 128, 256, 4096)
+# decode 1..512 and the DeepSeek-V4.1 EP4 prefill rows 2048..16384 included
+_FLYDSL_SQRTSOFTPLUS_TOKENS = (
+    1, 2, 5, 8, 16, 18, 24, 30, 42, 64, 96, 128, 256, 512, 2048, 4096, 8192, 16384,
+)  # fmt: skip
 
 
-def _sqrtsoftplus_logits(kind, num_experts, num_tokens):
+def _flydsl_sqrtsoftplus_shapes():
+    """The (experts, top-k) the FlyDSL kernel takes on this arch."""
+    if get_gfx_runtime() == "gfx1250":
+        from aiter.ops.flydsl.kernels.topk.sqrtsoftplus_topk_gfx1250 import (
+            SQRTSOFTPLUS_TOPK_GFX1250_SHAPES,
+        )
+
+        return SQRTSOFTPLUS_TOPK_GFX1250_SHAPES
+    return _FLYDSL_SQRTSOFTPLUS_SHAPES
+
+
+def _flydsl_sqrtsoftplus_taken(w, i, logits, bias, renorm, scale, nvr):
+    """Whether aiter.topk_gating routes this call to the FlyDSL kernel."""
+    from aiter.ops.topk import _use_flydsl_sqrtsoftplus_topk
+
+    return _use_flydsl_sqrtsoftplus_topk(
+        w, i, logits, bias, renorm, scale, "sqrtsoftplus", 0, nvr
+    )
+
+
+def _flydsl_sqrtsoftplus_dtypes():
+    """The (logits, bias) dtypes the FlyDSL kernel takes on this arch."""
+    if get_gfx_runtime() == "gfx1250":
+        return tuple(
+            itertools.product(
+                (torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)
+            )
+        )
+    return ((torch.bfloat16, torch.float32),)
+
+
+@contextlib.contextmanager
+def _flydsl_sqrtsoftplus_on():
+    """The gfx1250 opt-in, AITER_FLYDSL_SQRTSOFTPLUS_TOPK=1 (read at import), for
+    the duration of a section. gfx950 takes the kernel without it."""
+    from aiter.ops.flydsl import sqrtsoftplus_topk as mod
+
+    saved = mod._GFX1250_OPT_IN
+    mod._GFX1250_OPT_IN = True
+    try:
+        yield
+    finally:
+        mod._GFX1250_OPT_IN = saved
+
+
+def _flydsl_sqrtsoftplus_default_kept():
+    """Without the opt-in, gfx1250 keeps the HIP kernel."""
+    from aiter.ops.flydsl import sqrtsoftplus_topk as mod
+
+    if get_gfx_runtime() != "gfx1250" or mod._GFX1250_OPT_IN:
+        return True
+    w = torch.empty(8, 6, device="cuda")
+    i = torch.empty(8, 6, dtype=torch.int32, device="cuda")
+    x = _sqrtsoftplus_logits("random", 384, 8)
+    bias = torch.zeros(384, device="cuda")
+    return not _flydsl_sqrtsoftplus_taken(w, i, x, bias, True, 1.5, None)
+
+
+def _sqrtsoftplus_logits(kind, num_experts, num_tokens, dtype=torch.bfloat16):
     g = torch.Generator(device="cuda").manual_seed(num_experts * 7919 + num_tokens)
     x = torch.randn(num_tokens, num_experts, device="cuda", generator=g) * 3
     if kind == "ties":
@@ -1099,18 +1164,29 @@ def _sqrtsoftplus_logits(kind, num_experts, num_tokens):
         x[::5] = float("nan")
         x[1::7] = -1e30
         x[1::7, :2] = 1.0
-    return x.to(torch.bfloat16)
+    return x.to(dtype)
 
 
-def bench_topk_gating_flydsl_sqrtsoftplus(num_experts, topk, num_tokens, kind):
+def bench_topk_gating_flydsl_sqrtsoftplus(
+    num_experts,
+    topk,
+    num_tokens,
+    kind,
+    dtype=torch.bfloat16,
+    bias_dtype=torch.float32,
+):
     """aiter.topk_gating (the FlyDSL kernel on these shapes) against the HIP
-    topk_gating_kernel_opt it replaces: ids, weights and pad rows must be equal
-    bit for bit, with and without num_valid_rows, scale and renorm swept."""
-    from aiter.ops.flydsl.sqrtsoftplus_topk import sqrtsoftplus_topk_supported
-
-    logits = _sqrtsoftplus_logits(kind, num_experts, num_tokens)
+    kernel it replaces: ids, weights and pad rows must be equal bit for bit, with
+    and without num_valid_rows, scale and renorm swept. Ties therefore resolve as
+    in HIP (lowest e % (wave * lists a lane), then the sort network's order). On
+    random logits the selection and weights are also checked against torch."""
+    logits = _sqrtsoftplus_logits(kind, num_experts, num_tokens, dtype)
     g = torch.Generator(device="cuda").manual_seed(num_tokens)
     bias = torch.randn(num_experts, device="cuda", generator=g) * 0.1
+    if kind == "ties":
+        # a coarse bias keeps score + bias tied across lanes, lists and list slots
+        bias = (bias * 20).round() / 20
+    bias = bias.to(bias_dtype)
 
     def outputs():
         return (
@@ -1120,6 +1196,7 @@ def bench_topk_gating_flydsl_sqrtsoftplus(num_experts, topk, num_tokens, kind):
 
     bad = 0
     taken = True
+    ref_mism, ref_err = 0, 0.0
     for scale, renorm, valid in (
         (1.0, True, None),
         (1.5, True, num_tokens // 2),
@@ -1133,8 +1210,8 @@ def bench_topk_gating_flydsl_sqrtsoftplus(num_experts, topk, num_tokens, kind):
         )
         w_fly, i_fly = outputs()
         w_hip, i_hip = outputs()
-        taken &= sqrtsoftplus_topk_supported(
-            w_fly, i_fly, logits, bias, renorm, scale, "sqrtsoftplus", 0, nvr
+        taken &= _flydsl_sqrtsoftplus_taken(
+            w_fly, i_fly, logits, bias, renorm, scale, nvr
         )
         aiter.topk_gating(
             w_fly,
@@ -1151,6 +1228,12 @@ def bench_topk_gating_flydsl_sqrtsoftplus(num_experts, topk, num_tokens, kind):
         )
         bad += not torch.equal(i_fly, i_hip)
         bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
+        if kind == "random" and valid is None and renorm:
+            w_ref, i_ref = ref_softplus(logits, bias, topk, renorm, scale)
+            ref_mism += _count_routing_mismatches(
+                i_fly, i_ref, _selection_scores(logits, bias, "softplus"), topk
+            )
+            ref_err = max(ref_err, _max_weight_error(w_fly, i_fly, w_ref, i_ref))
 
     w, i = outputs()
     _, us_fly = run_perftest(
@@ -1164,9 +1247,46 @@ def bench_topk_gating_flydsl_sqrtsoftplus(num_experts, topk, num_tokens, kind):
         "k": topk,
         "T": num_tokens,
         "input": kind,
+        "x": str(dtype).removeprefix("torch."),
+        "bias": str(bias_dtype).removeprefix("torch."),
         "flydsl taken": taken,
         "flydsl us": us_fly,
         "hip us": us_hip,
+        "bad": bad,
+        "ref mism": ref_mism,
+        "ref w err": ref_err,
+    }
+
+
+def bench_topk_gating_flydsl_sqrtsoftplus_layout(num_experts, topk, num_tokens, layout):
+    """Strided and misaligned views against HIP, bit for bit, and whether the
+    FlyDSL kernel takes them: a row stride past the experts and output rows
+    wider than top-k ("strided"), a logits base one element off ("offset": the
+    gfx1250 kernel's paired loads need two-element alignment, so it must fall
+    back there), one row at an odd stride ("row"). bf16 logits, fp32 bias."""
+    T, E = num_tokens, num_experts
+    pad = {"strided": 16, "offset": 2, "row": 1}[layout]
+    base = _sqrtsoftplus_logits("random", E + pad, T)
+    logits = base[:, 1 : E + 1] if layout == "offset" else base[:, :E]
+    g = torch.Generator(device="cuda").manual_seed(T + 3)
+    bias = torch.randn(E, device="cuda", generator=g) * 0.1
+    width = topk + 2 if layout == "strided" else topk
+    w_fly = torch.full((T, width), 7.0, device="cuda")[:, :topk]
+    i_fly = torch.full((T, width), 7, dtype=torch.int32, device="cuda")[:, :topk]
+    w_hip, i_hip = w_fly.clone(), i_fly.clone()
+    taken = _flydsl_sqrtsoftplus_taken(w_fly, i_fly, logits, bias, True, 1.5, None)
+    aiter.topk_gating(w_fly, i_fly, logits, bias, True, 1.5, "sqrtsoftplus")
+    topk_gating_fwd(w_hip, i_hip, logits, bias, True, 1.5, "sqrtsoftplus", 0, None)
+    bad = int(not torch.equal(i_fly, i_hip))
+    bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
+    expect = not (layout == "offset" and get_gfx_runtime() == "gfx1250")
+    return {
+        "E": E,
+        "k": topk,
+        "T": T,
+        "layout": layout,
+        "flydsl taken": taken,
+        "taken expected": expect,
         "bad": bad,
     }
 
@@ -1189,11 +1309,18 @@ def _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device):
     from aiter.ops.flydsl.kernels.topk.sqrtsoftplus_topk import (
         build_sqrtsoftplus_topk_module,
     )
+    from aiter.ops.flydsl.kernels.topk.sqrtsoftplus_topk_gfx1250 import (
+        build_sqrtsoftplus_topk_gfx1250_module,
+    )
     from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
 
-    exe = _launcher_on(
-        build_sqrtsoftplus_topk_module(num_experts, topk, False, renorm), device
-    )
+    if get_gfx_runtime() == "gfx1250":
+        launcher = build_sqrtsoftplus_topk_gfx1250_module(
+            num_experts, topk, False, renorm, "bf16", "f32"
+        )
+    else:
+        launcher = build_sqrtsoftplus_topk_module(num_experts, topk, False, renorm)
+    exe = _launcher_on(launcher, device)
     return exe, getattr(exe, "_cf", None), len(getattr(exe, "_mem_cache", {}))
 
 
@@ -1620,27 +1747,63 @@ def main():
             print(errors.to_string(index=False))
             failed_sections.append("unaligned")
 
-    # -- FlyDSL sqrtsoftplus router vs HIP, bit for bit (gfx950 only) --------
+    # -- FlyDSL sqrtsoftplus router vs HIP, bit for bit (gfx950, gfx1250) -----
     # Fixed shapes: the two router geometries the FlyDSL kernel serves.
     if "flydsl-sqrtsoftplus" in sections:
-        if get_gfx_runtime() != "gfx950":
-            print("SKIP: flydsl-sqrtsoftplus needs gfx950")
+        if get_gfx_runtime() not in _FLYDSL_SQRTSOFTPLUS_ARCHS:
+            print("SKIP: flydsl-sqrtsoftplus needs gfx950 or gfx1250")
         else:
-            df = pd.DataFrame(
-                [
-                    bench_topk_gating_flydsl_sqrtsoftplus(E, k, T, kind)
-                    for (E, k), T, kind in itertools.product(
-                        _FLYDSL_SQRTSOFTPLUS_SHAPES,
-                        _FLYDSL_SQRTSOFTPLUS_TOKENS,
-                        ("random", "ties", "special"),
-                    )
-                ]
-            )
+            if not _flydsl_sqrtsoftplus_default_kept():
+                print("\nERROR: gfx1250 took the FlyDSL router without the opt-in")
+                failed_sections.append("flydsl-sqrtsoftplus")
+            with _flydsl_sqrtsoftplus_on():
+                df = pd.DataFrame(
+                    [
+                        bench_topk_gating_flydsl_sqrtsoftplus(E, k, T, kind, *dts)
+                        for (E, k), T, kind, dts in itertools.product(
+                            _flydsl_sqrtsoftplus_shapes(),
+                            _FLYDSL_SQRTSOFTPLUS_TOKENS,
+                            ("random", "ties", "special"),
+                            _flydsl_sqrtsoftplus_dtypes(),
+                        )
+                    ]
+                )
             aiter.logger.info(
                 "topk_gating FlyDSL sqrtsoftplus vs HIP (markdown):\n%s",
                 df.to_markdown(index=False),
             )
-            errors = df[(df["bad"] > 0) | (~df["flydsl taken"])]
+            errors = df[
+                (df["bad"] > 0)
+                | (~df["flydsl taken"])
+                | (df["ref mism"] > 0)
+                | (df["ref w err"] > _WEIGHT_TOL)
+            ]
+            with _flydsl_sqrtsoftplus_on():
+                layouts = pd.DataFrame(
+                    [
+                        bench_topk_gating_flydsl_sqrtsoftplus_layout(E, k, T, layout)
+                        for (E, k), T, layout in itertools.product(
+                            _flydsl_sqrtsoftplus_shapes(),
+                            (1, 18, 256),
+                            ("strided", "offset", "row"),
+                        )
+                        if layout != "row" or T == 1
+                    ]
+                )
+            aiter.logger.info(
+                "topk_gating FlyDSL sqrtsoftplus views vs HIP (markdown):\n%s",
+                layouts.to_markdown(index=False),
+            )
+            layout_errors = layouts[
+                (layouts["bad"] > 0)
+                | (layouts["flydsl taken"] != layouts["taken expected"])
+            ]
+            if len(layout_errors) > 0:
+                print(
+                    f"\nERROR: {len(layout_errors)} flydsl-sqrtsoftplus view(s) failed!"
+                )
+                print(layout_errors.to_string(index=False))
+                errors = pd.concat([errors, layout_errors])
             if len(errors) > 0:
                 print(f"\nERROR: {len(errors)} flydsl-sqrtsoftplus config(s) failed!")
                 print(errors.to_string(index=False))
@@ -1648,17 +1811,18 @@ def main():
 
     # -- FlyDSL sqrtsoftplus router: special routed_scaling_factor, one build --
     if "flydsl-sqrtsoftplus-scale" in sections:
-        if get_gfx_runtime() != "gfx950":
-            print("SKIP: flydsl-sqrtsoftplus-scale needs gfx950")
+        if get_gfx_runtime() not in _FLYDSL_SQRTSOFTPLUS_ARCHS:
+            print("SKIP: flydsl-sqrtsoftplus-scale needs gfx950 or gfx1250")
         else:
-            df = pd.DataFrame(
-                [
-                    bench_topk_gating_flydsl_sqrtsoftplus_scale(E, k, T, renorm)
-                    for (E, k), T, renorm in itertools.product(
-                        _FLYDSL_SQRTSOFTPLUS_SHAPES, (1, 18, 256), (True, False)
-                    )
-                ]
-            )
+            with _flydsl_sqrtsoftplus_on():
+                df = pd.DataFrame(
+                    [
+                        bench_topk_gating_flydsl_sqrtsoftplus_scale(E, k, T, renorm)
+                        for (E, k), T, renorm in itertools.product(
+                            _flydsl_sqrtsoftplus_shapes(), (1, 18, 256), (True, False)
+                        )
+                    ]
+                )
             aiter.logger.info(
                 "topk_gating FlyDSL sqrtsoftplus scale sweep vs HIP (markdown):\n%s",
                 df.to_markdown(index=False),
@@ -1675,17 +1839,18 @@ def main():
     if "flydsl-sqrtsoftplus-device" in sections:
         if torch.cuda.device_count() < 2:
             print("SKIP: flydsl-sqrtsoftplus-device needs 2 GPUs")
-        elif get_gfx_runtime() != "gfx950":
-            print("SKIP: flydsl-sqrtsoftplus-device needs gfx950")
+        elif get_gfx_runtime() not in _FLYDSL_SQRTSOFTPLUS_ARCHS:
+            print("SKIP: flydsl-sqrtsoftplus-device needs gfx950 or gfx1250")
         else:
-            df = pd.DataFrame(
-                [
-                    bench_topk_gating_flydsl_sqrtsoftplus_device(E, k, T)
-                    for (E, k), T in itertools.product(
-                        _FLYDSL_SQRTSOFTPLUS_SHAPES, (1, 18, 256)
-                    )
-                ]
-            )
+            with _flydsl_sqrtsoftplus_on():
+                df = pd.DataFrame(
+                    [
+                        bench_topk_gating_flydsl_sqrtsoftplus_device(E, k, T)
+                        for (E, k), T in itertools.product(
+                            _flydsl_sqrtsoftplus_shapes(), (1, 18, 256)
+                        )
+                    ]
+                )
             aiter.logger.info(
                 "topk_gating FlyDSL sqrtsoftplus cross-device vs HIP (markdown):\n%s",
                 df.to_markdown(index=False),

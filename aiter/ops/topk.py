@@ -223,8 +223,10 @@ def _use_flydsl_herd(
 
 
 # The FlyDSL sqrtsoftplus router (flydsl/sqrtsoftplus_topk.py) takes the DeepSeek-V4 /
-# V4.1 shapes on gfx950: 384 experts top-6 and 128 experts top-3, bit for bit the HIP
-# topk_gating_kernel_opt. Verified and faster up to this many rows; larger stay on HIP.
+# V4.1 shapes bit for bit the HIP kernel of the arch: 384 experts top-6 and 128
+# experts top-3 on gfx950 by default, 384 / 6 on gfx1250 with
+# AITER_FLYDSL_SQRTSOFTPLUS_TOPK=1.
+# Verified up to this many rows; larger stay on HIP.
 _FLYDSL_SQRTSOFTPLUS_MAX_M = 16384
 
 

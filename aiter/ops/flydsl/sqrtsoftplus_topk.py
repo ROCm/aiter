@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""``topk_gating(score_func="sqrtsoftplus")`` on gfx950 for the DeepSeek-V4 / V4.1
-router shapes (384 experts top-6, 128 experts top-3), through the FlyDSL kernel
-in ``kernels/topk/sqrtsoftplus_topk.py``. Outputs are bit for bit those of the
-HIP ``topk_gating_kernel_opt``. One wave a row: on MI355X in a CUDA graph a call
-takes 2.4 instead of 2.9 us (384 / 6) and 2.0 instead of 2.5 us (128 / 3) at
-8..256 rows, and is also faster up to 16384 rows."""
+"""``topk_gating(score_func="sqrtsoftplus")`` for the DeepSeek-V4 / V4.1 router
+shapes (384 experts top-6, 128 experts top-3) through FlyDSL, bit for bit the HIP
+kernel the arch would run:
+
+- gfx950: ``kernels/topk/sqrtsoftplus_topk.py`` (wave64, bf16 logits, fp32 bias),
+  taken by default. One wave a row: on MI355X in a CUDA graph a call takes 2.4
+  instead of 2.9 us (384 / 6) and 2.0 instead of 2.5 us (128 / 3) at 8..256 rows,
+  and is also faster up to 16384 rows.
+- gfx1250: ``kernels/topk/sqrtsoftplus_topk_gfx1250.py`` (wave32, 384 / 6 only,
+  bf16 or fp32 logits, fp32 or bf16 bias), opt-in with
+  ``AITER_FLYDSL_SQRTSOFTPLUS_TOPK=1``; without it gfx1250 keeps the HIP kernel."""
+
+import functools
+import os
 
 import torch
 
@@ -17,6 +25,33 @@ from .kernels.topk.sqrtsoftplus_topk import (
     build_sqrtsoftplus_topk_module,
 )
 from .kernels.topk.topk_launch import _launcher_on
+
+# gfx1250 opt-in, read once at import as the other FlyDSL routing switches.
+_GFX1250_OPT_IN = os.environ.get("AITER_FLYDSL_SQRTSOFTPLUS_TOPK", "0") == "1"
+
+_GFX1250_DTYPES = {torch.bfloat16: "bf16", torch.float32: "f32"}
+
+
+@functools.cache
+def _gfx1250_kernel():
+    # Imported on first use: the wave32 kernel stays out of other archs' imports,
+    # so a failure there cannot take the gfx950 path down with it.
+    from .kernels.topk import sqrtsoftplus_topk_gfx1250
+
+    return sqrtsoftplus_topk_gfx1250
+
+
+def _gfx1250_supported(gating_output, correction_bias, rows, experts, topk) -> bool:
+    return (
+        (experts, topk) in _gfx1250_kernel().SQRTSOFTPLUS_TOPK_GFX1250_SHAPES
+        and gating_output.dtype in _GFX1250_DTYPES
+        and correction_bias.dtype in _GFX1250_DTYPES
+        # two adjacent experts a lane, read as one access: rows and bias aligned
+        # to two elements
+        and gating_output.data_ptr() % (2 * gating_output.element_size()) == 0
+        and (rows == 1 or gating_output.stride(0) % 2 == 0)
+        and correction_bias.data_ptr() % (2 * correction_bias.element_size()) == 0
+    )
 
 
 def sqrtsoftplus_topk_supported(
@@ -31,6 +66,9 @@ def sqrtsoftplus_topk_supported(
     num_valid_rows: torch.Tensor | None,
 ) -> bool:
     """Whether this ``topk_gating`` call is the kernel's. Metadata only, nothing is read."""
+    arch = get_gfx_runtime()
+    if not (arch == "gfx950" or (arch == "gfx1250" and _GFX1250_OPT_IN)):
+        return False
     if score_func != "sqrtsoftplus" or num_shared_experts != 0:
         return False
     if type(need_renorm) is not bool or type(routed_scaling_factor) not in (int, float):
@@ -56,11 +94,9 @@ def sqrtsoftplus_topk_supported(
         return False
     if (
         rows < 1
-        or gating_output.dtype != torch.bfloat16
         or gating_output.stride(1) != 1
         or (rows > 1 and gating_output.stride(0) < experts)
         or correction_bias.shape != (experts,)
-        or correction_bias.dtype != torch.float32
         or correction_bias.stride(0) != 1
         or topk_indices.shape[0] != rows
         or topk_weights.shape[0] != rows
@@ -72,7 +108,9 @@ def sqrtsoftplus_topk_supported(
         or (rows > 1 and topk_weights.stride(0) != topk_indices.stride(0))
         or (rows > 1 and topk_indices.stride(0) < topk)
         # buffer offsets are 32-bit
-        or rows * max(gating_output.stride(0), experts) >= 2**30
+        or rows * max(gating_output.stride(0), experts) * gating_output.element_size()
+        >= 2**31
+        or rows * max(topk_indices.stride(0), topk) * 4 >= 2**31
     ):
         return False
     if num_valid_rows is not None and (
@@ -83,7 +121,11 @@ def sqrtsoftplus_topk_supported(
         or not num_valid_rows.is_contiguous()
     ):
         return False
-    return get_gfx_runtime() == "gfx950"
+    if arch == "gfx1250":
+        return _gfx1250_supported(gating_output, correction_bias, rows, experts, topk)
+    return (
+        gating_output.dtype == torch.bfloat16 and correction_bias.dtype == torch.float32
+    )
 
 
 def sqrtsoftplus_topk(
@@ -115,9 +157,19 @@ def sqrtsoftplus_topk(
         return
     rows, experts = gating_output.shape
     topk = topk_indices.shape[1]
-    launcher = build_sqrtsoftplus_topk_module(
-        experts, topk, num_valid_rows is not None, bool(need_renorm)
-    )
+    if get_gfx_runtime() == "gfx1250":
+        launcher = _gfx1250_kernel().build_sqrtsoftplus_topk_gfx1250_module(
+            experts,
+            topk,
+            num_valid_rows is not None,
+            bool(need_renorm),
+            _GFX1250_DTYPES[gating_output.dtype],
+            _GFX1250_DTYPES[correction_bias.dtype],
+        )
+    else:
+        launcher = build_sqrtsoftplus_topk_module(
+            experts, topk, num_valid_rows is not None, bool(need_renorm)
+        )
     # Unread without a count; any device tensor stands in for the argument.
     nvr = num_valid_rows if num_valid_rows is not None else correction_bias
     # One launcher a GPU: a FlyDSL build is loaded on the GPU that first ran it.
