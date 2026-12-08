@@ -115,9 +115,62 @@ def _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs):
     tdm.async_gather(tail, row, tail_bufs.index(nb))
 
 
+@gluon.jit
+def _q_pack(
+    nope_row,
+    pe_row,
+    q_smem,
+    qt_smem,
+    h0,
+    stride_h,
+    pe_stride_h,
+    H: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+):
+    """bf16 Q -> the packed record's bytes in LDS, as _k3_mla_640_pack_kernel
+    writes them (same bits): nine 64-wide groups, one E8M0 scale each."""
+    G_L: gl.constexpr = gl.BlockedLayout(
+        [1, 2 * BLOCK_H], [BLOCK_H, 32 // BLOCK_H], [1, 1], [1, 0]
+    )
+    h = h0 + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, G_L))
+    c = gl.arange(0, 64, layout=gl.SliceLayout(0, G_L))
+    live = (h < H)[:, None] & (c >= 0)[None, :]
+    qs_smem = qt_smem.reinterpret(dtype=gl.uint8)
+    es = ()
+    for g in gl.static_range(9):
+        if g < 8:
+            offs = h[:, None] * stride_h + (g * 64 + c)[None, :]
+            x = gl.amd.cdna4.buffer_load(nope_row, offs.to(gl.int32), live, 0.0)
+        else:
+            offs = h[:, None] * pe_stride_h + c[None, :]
+            x = gl.amd.cdna4.buffer_load(pe_row, offs.to(gl.int32), live, 0.0)
+        x = x.to(gl.float32)
+        amax = gl.max(gl.abs(x), axis=1).to(gl.int32, bitcast=True)
+        p2 = ((amax + 0x200000).to(gl.uint32, bitcast=True) & 0xFF800000).to(
+            gl.float32, bitcast=True
+        )
+        e = gl.minimum(gl.maximum(gl.floor(gl.log2(p2)) - 8, -127.0), 127.0)
+        y = (x * gl.exp2(-e)[:, None]).to(gl.float8e4nv)
+        if g < 8:
+            q_smem.slice(g * 64, 64, dim=1).store(y)
+        else:
+            qt_smem.slice(0, 64, dim=1).store(y)
+        es = es + ((e.to(gl.int32) + 127).to(gl.uint8),)
+    for k in gl.static_range(4):  # scale bytes: each group's twice
+        e0, e1 = es[2 * k], es[2 * k + 1]
+        sc = gl.reshape(gl.join(gl.join(e0, e1), gl.join(e0, e1)), [BLOCK_H, 4])
+        qs_smem.slice(64 + 4 * k, 4, dim=1).store(sc)
+    z = gl.zeros_like(es[8])
+    sc = gl.reshape(gl.join(gl.join(es[8], z), gl.join(es[8], z)), [BLOCK_H, 4])
+    qs_smem.slice(80, 4, dim=1).store(sc)
+
+
 _pa_decode_sparse_fp8_repr = make_kernel_repr(
     "_pa_decode_sparse_fp8",
-    ["BLOCK_H", "BLOCK_K", "KV_SPLITS", "NBUF", "HAS_INVALID", "HAS_LSE", "REQ_TOPK"],
+    [
+        "BLOCK_H", "BLOCK_K", "KV_SPLITS", "NBUF", "HAS_INVALID", "HAS_LSE", "REQ_TOPK",
+        "Q_BF16",
+    ],  # fmt: skip
 )
 
 
@@ -166,6 +219,10 @@ def _pa_decode_sparse_fp8(
     IDENT_ROWS: gl.constexpr,
     REQ_TOPK: gl.constexpr,
     num_warps: gl.constexpr,
+    q_pe_ptr=None,
+    qpe_stride_t=0,
+    qpe_stride_h=0,
+    Q_BF16: gl.constexpr = False,
 ):
     """fp8_k3_mla_640 sparse MLA, one wave per (query, head block, KV split).
 
@@ -277,14 +334,15 @@ def _pa_decode_sparse_fp8(
         ),
     )
     q_row = q_ptr + t * q_stride_t
-    q_desc = tdm.make_tensor_descriptor(
-        q_row, [H, NOPE], [q_stride_h, 1], [BLOCK_H, NOPE], q_smem.layout
-    )
-    qt_desc = tdm.make_tensor_descriptor(
-        q_row + NOPE, [H, TAIL], [q_stride_h, 1], [BLOCK_H, TAIL], qt_smem.layout
-    )
-    tdm.async_load(q_desc, [h0, 0], q_smem)
-    tdm.async_load(qt_desc, [h0, 0], qt_smem)
+    if not Q_BF16:
+        q_desc = tdm.make_tensor_descriptor(
+            q_row, [H, NOPE], [q_stride_h, 1], [BLOCK_H, NOPE], q_smem.layout
+        )
+        qt_desc = tdm.make_tensor_descriptor(
+            q_row + NOPE, [H, TAIL], [q_stride_h, 1], [BLOCK_H, TAIL], qt_smem.layout
+        )
+        tdm.async_load(q_desc, [h0, 0], q_smem)
+        tdm.async_load(qt_desc, [h0, 0], qt_smem)
     for j in gl.static_range(NBUF + REQ_TOPK):
         tdm.async_load(slot_desc, [0, (tile_start + j) * BLOCK_K], slot_bufs.index(j))
     tdm.async_wait(0)
@@ -304,6 +362,11 @@ def _pa_decode_sparse_fp8(
             slot_bufs.index(NBUF - 1), bt_row, max_blocks, MAIN_BLOCK_SIZE
         )
 
+    if Q_BF16:  # quantize Q here, under the first gathers: no pack launch
+        _q_pack(
+            q_row, q_pe_ptr + t * qpe_stride_t, q_smem, qt_smem, h0, q_stride_h,
+            qpe_stride_h, H, BLOCK_H,
+        )  # fmt: skip
     qs_smem = qt_smem.reinterpret(dtype=gl.uint8).slice(ROPE, 32, dim=1)
     rope_q = gl.arange(0, TAIL, layout=gl.SliceLayout(0, Q_L)) < ROPE
     q_r = gl.where(rope_q[None, :], qt_smem.load(Q_L), 0.0)

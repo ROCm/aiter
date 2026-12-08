@@ -219,7 +219,10 @@ def test_ragged_packed_q(kv_splits, invalid):
     kw = {"kv_splits": kv_splits, "has_invalid": invalid > 0}
     assert run(packed, cache, indptr, indices, out=out, **kw)[0] is out
     assert_attn_close(out, ref)
+    # bf16 q, whole or as a strided (q_nope, q_pe) pair, is quantized in-kernel
     assert torch.equal(out, run(q, cache, indptr, indices, **kw)[0])
+    pair = (q[..., :NOPE], q[..., NOPE:].contiguous())
+    assert torch.equal(out, run(pair, cache, indptr, indices, **kw)[0])
 
 
 def test_identity_rows():
