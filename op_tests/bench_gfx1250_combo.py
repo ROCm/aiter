@@ -321,7 +321,6 @@ os.environ.setdefault("ENABLE_CK", "0")
 # FlyDSL MoE env vars — must be set before importing aiter / moe test module.
 os.environ.setdefault("AITER_USE_GROUPED_GEMM", "1")
 os.environ.setdefault("AITER_GROUPED_DEBUG", "0")
-os.environ.setdefault("FLYDSL_DUMP_IR", "1")
 # Needed at import for the log format the kernel-table parser reads; in-process
 # cases turn it off while they time (see _ut_timing).
 _LOG_MORE_FROM_CALLER = "AITER_LOG_MORE" in os.environ
@@ -1459,10 +1458,10 @@ def _run_child(
 ):
     """Run a child UT with its output captured and surface only its results.
 
-    Child UTs print their own progress, aiter INFO lines and (with FlyDSL) a
-    couple of thousand IR-dump lines, which buries the numbers. Capture all of
-    it, echo what `extract` pulls out, and fall back to the tail of the output
-    when the child fails or emits nothing recognisable.
+    Child UTs print their own progress, aiter INFO lines and compiler output,
+    which buries the numbers. Capture all of it, echo what `extract` pulls
+    out, and fall back to the tail of the output when the child fails or emits
+    nothing recognisable.
 
     ut_timing runs a `python ut.py ...` command under _UT_TIMING_CHILD.
     """
@@ -1899,6 +1898,7 @@ def _run_a16w16_dsv41(args):
     2-D activation, with the layer's output dtype."""
     _unused_scale_init(args, "a16w16")
     otypes = {"bf16": torch.bfloat16, "fp32": torch.float32}
+    out_bytes = {"bf16": 2, "fp32": 4}
     rows = []
     for data_init in args.data_init or ["norm"]:
         gen = make_generator(args.seed)
@@ -1939,6 +1939,10 @@ def _run_a16w16_dsv41(args):
                 # (20261208, aiter 26f7ca3bd) it makes the next fp32 reference
                 # GEMM (hipBLASLt) fault, at the draft lm_head's M=320..560.
                 row.update({"us": float(us), "TFLOPS": 2.0 * M * n * K / us / 1e6})
+                # Bytes moved: bf16 A and W once each, plus the output in its
+                # dtype (fp32 for the compressor's wkv_gate).
+                nbytes = (M * K + n * K) * 2 + M * n * out_bytes[otype]
+                row["TB/s"] = nbytes / us / 1e6
                 row["err"] = err
                 if err is not None and float(err) > _A16W16_MAX_ERR:
                     row["err_msg"] = f"WRONG RESULT: err={float(err):g}"
@@ -1948,7 +1952,7 @@ def _run_a16w16_dsv41(args):
     _print_table(
         "gemm_a16w16_tuned (V4.1)",
         rows,
-        keep=["layer", "data_init", "M", "N", "K", "out", "us", "TFLOPS"]
+        keep=["layer", "data_init", "M", "N", "K", "out", "us", "TFLOPS", "TB/s"]
         + ["kernel", "err"],
     )
 
@@ -2109,6 +2113,14 @@ def run_a8w8_bmm(args):
             row = {"data_init": data_init, "scale_init": scale_init, "M": m}
             row.update({"batch": groups, "N": n, "K": k})
             flops = 2.0 * m * groups * n * k
+            # Bytes moved per entry: A as fp8 codes + e8m0 1x32 scales, B as
+            # fp8 codes + e8m0 32x32 scales, and the output: bf16 for the bf16
+            # entry, fp8 codes + e8m0 1x32 scales for fused_quant.
+            in_bytes = m * groups * k * (1 + 1 / 32) + groups * n * k * (1 + 1 / 1024)
+            out_bytes = {
+                "bf16": m * groups * n * 2,
+                "fused_quant": m * groups * n * (1 + 1 / 32),
+            }
             try:
                 x = fill_fp8((m, groups, k), data_init, gen)
                 x_scale = fill_scale_e8m0((m, groups, k // 32), scale_init, gen)
@@ -2128,6 +2140,7 @@ def run_a8w8_bmm(args):
                     )
                     row["bf16 us"] = float(us)
                     row["bf16 TFLOPS"] = flops / us / 1e6
+                    row["bf16 TB/s"] = (in_bytes + out_bytes["bf16"]) / us / 1e6
                     row["bf16 err"] = checkAllclose(
                         y.float(), ref, msg=f"a8w8_bmm bf16 m={m}"
                     )
@@ -2141,6 +2154,9 @@ def run_a8w8_bmm(args):
                         )
                         row["fused_quant us"] = float(us)
                         row["fused_quant TFLOPS"] = flops / us / 1e6
+                        row["fused_quant TB/s"] = (
+                            (in_bytes + out_bytes["fused_quant"]) / us / 1e6
+                        )
                         # The codes must be quantize_fp8 of the bf16 output:
                         # within e4m3's half ulp, or its subnormal step.
                         scale = e8m0_to_f32(y_scale).view(m, -1, 1)
@@ -2174,10 +2190,12 @@ def run_a8w8_bmm(args):
             "K",
             "fused_quant us",
             "fused_quant TFLOPS",
+            "fused_quant TB/s",
             "fused_quant kernel",
             "fused_quant err",
             "bf16 us",
             "bf16 TFLOPS",
+            "bf16 TB/s",
             "bf16 kernel",
             "bf16 err",
         ],
@@ -2207,10 +2225,6 @@ def run_mega_moe(args):
     # different allocator. The same error also prints "Hint: Increase via
     # MORI_SHMEM_HEAP_SIZE" -- that hint is what points the wrong way.
     env.update({"MORI_V2_KERNEL_BACKEND": "hip", "MEGA_DISPATCH": "mori"})
-    # No IR dump (kernels=False reads no names from it): FlyDSL names the dump
-    # directory after the kernel, and the S1F prefill-tile kernels (tokens/rank
-    # 8192+) have names past NAME_MAX, so the dump's mkdir kills every rank.
-    env["FLYDSL_DUMP_IR"] = "0"
     # AITER_FORCE_A8W4 selects the grouped kernel's ACTIVATION dtype (0 -> fp4,
     # 1 -> fp8); the weights are mxfp4 either way and -q only picks their layout,
     # so the env var and the quant key have to move together.
