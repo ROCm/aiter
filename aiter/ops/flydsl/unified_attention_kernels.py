@@ -35,9 +35,11 @@ from .kernels.fmha_gfx950.flash_attn_fp8_gfx950 import (
 )
 from .kernels.fmha_gfx950.pipeline import (
     BN64_BLOCK_M,
-    KV_SUBPAGE_SIZES as _SUBPAGE_SIZES,
     bn64_num_workgroups,
     paged_kv_strides_error,
+)
+from .kernels.fmha_gfx950.pipeline import (
+    KV_SUBPAGE_SIZES as _SUBPAGE_SIZES,
 )
 
 __all__ = ["flydsl_unified_attention", "packed_bn64_workgroups"]
@@ -874,28 +876,29 @@ def flydsl_unified_attention(
     ):
         return None
 
-    if max_seqlen_q == 1:
-        if not run_only and _pa_decode_ok(
-            max_seqlen_q, shuffled_kv_cache, out, num_seqs
-        ):
-            return _route_pa_decode(
-                q,
-                k,
-                v,
-                out,
-                seqused_k,
-                max_seqlen_k,
-                softmax_scale,
-                block_table,
-                q_descale,
-                k_descale,
-                v_descale,
-                num_kv_heads=num_kv_heads,
-                num_seqs=num_seqs,
-            )
-        # Decode that pa_decode does not take (flag unset, linear cache, env off,
-        # B > 4096) runs on the fmha kernel below as 1-token varlen rows. Auto
-        # causal decode reaches here only when forced.
+    if (
+        max_seqlen_q == 1
+        and not run_only
+        and _pa_decode_ok(max_seqlen_q, shuffled_kv_cache, out, num_seqs)
+    ):
+        return _route_pa_decode(
+            q,
+            k,
+            v,
+            out,
+            seqused_k,
+            max_seqlen_k,
+            softmax_scale,
+            block_table,
+            q_descale,
+            k_descale,
+            v_descale,
+            num_kv_heads=num_kv_heads,
+            num_seqs=num_seqs,
+        )
+    # Decode that pa_decode does not take (flag unset, linear cache, env off,
+    # B > 4096) runs on the fmha kernel below as 1-token varlen rows. Auto
+    # causal decode reaches here only when forced.
 
     # One query-length-1 row caps M at (B-1)*S+1, so a larger M has no decode rows.
     # Possibly mixed: BN64 pads decode rows to full tiles, slower than the fallback.
