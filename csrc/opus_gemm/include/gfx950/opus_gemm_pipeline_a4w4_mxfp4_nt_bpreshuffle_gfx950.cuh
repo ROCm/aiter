@@ -382,15 +382,15 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_nt_bpreshuffle_body(opus_gemm_mx
     // M / N boundary: rows of A / B / C past the matrix are outside the buffer range (loads return 0, stores are
     // dropped); C columns past N are masked per 16 B copy.  The tile base is 64-bit and every range spans this tile
     // only (rows_in <= B_M, cols_in <= B_N), so neither the base nor a 32-bit range overflows on a > 4 GiB operand.
-    const int rows_in = T::BOUNDARY ? opus_mxfp4_bpreshuffle_min(kargs.m - row, T::B_M) : T::B_M;
-    const int cols_in = T::BOUNDARY ? opus_mxfp4_bpreshuffle_min(kargs.n - col, T::B_N) : T::B_N;
+    const int rows_in = opus_mxfp4_bpreshuffle_min(kargs.m - row, T::B_M);
+    const int cols_in = opus_mxfp4_bpreshuffle_min(kargs.n - col, T::B_N);
     const int a_k0 = kt0 * T::B_K_BYTES, b_k0 = kt0 * T::B_K_BYTES * T::W_N, sf_k0 = kt0 * 256;
     auto g_a = make_gmem(reinterpret_cast<const D_AB*>(kargs.ptr_a) + batch_id * kargs.stride_a_batch + static_cast<long long>(row) * kargs.stride_a + a_k0,
-                         T::BOUNDARY ? static_cast<unsigned int>(rows_in) * static_cast<unsigned int>(kargs.stride_a) - a_k0 : 0xffffffffu);
+                         static_cast<unsigned int>(rows_in) * static_cast<unsigned int>(kargs.stride_a) - a_k0);
     auto g_b = make_gmem(reinterpret_cast<const D_AB*>(kargs.ptr_b) + batch_id * kargs.stride_b_batch + static_cast<long long>(col) * kargs.stride_b + b_k0,
-                         T::BOUNDARY ? static_cast<unsigned int>(cols_in) * static_cast<unsigned int>(kargs.stride_b) - b_k0 : 0xffffffffu);
+                         static_cast<unsigned int>(cols_in) * static_cast<unsigned int>(kargs.stride_b) - b_k0);
     auto g_c = make_gmem(reinterpret_cast<D_C*>(kargs.ptr_c) + batch_id * kargs.stride_c_batch + static_cast<long long>(row) * kargs.stride_c + col,
-                         T::BOUNDARY ? static_cast<unsigned int>(rows_in) * static_cast<unsigned int>(kargs.stride_c) * 2u : 0xffffffffu);
+                         static_cast<unsigned int>(rows_in) * static_cast<unsigned int>(kargs.stride_c) * 2u);
     // e8m0_shuffle scales: the tile's 32-row blocks; blocks past the matrix are outside the range (read as 0).
     auto g_sfa = make_gmem(reinterpret_cast<const D_SF*>(kargs.ptr_sfa) + batch_id * kargs.stride_sfa_batch + static_cast<long long>(row / 32) * kargs.stride_sfa + sf_k0,
                            static_cast<unsigned int>(opus_mxfp4_bpreshuffle_ceil_div(rows_in, 32) * kargs.stride_sfa - sf_k0));

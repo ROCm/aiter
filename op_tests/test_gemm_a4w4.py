@@ -546,8 +546,8 @@ def opus_a4w4_kid_sweep(dtype=dtypes.bf16):
     """gfx950: every registered OPUS a4w4 kid once against the torch reference.
 
     The tuned CSV reaches only some kids and always with splitK=0, so this also
-    takes M off the tile grid (nob kids need whole tiles) and forces split_k=2 on
-    the split-K and small-tile kids.
+    takes M off the tile grid and forces split_k=2 on the split-K and small-tile
+    kids.
     """
     from aiter.ops.opus import opus_gemm
     from csrc.opus_gemm.opus_gemm_common import get_registry
@@ -560,9 +560,8 @@ def opus_a4w4_kid_sweep(dtype=dtypes.bf16):
     K = 2048
     rows = []
     for kid, inst in sorted(kids.items()):
-        nob = inst.co_variant == "nob"
-        M = 4 * inst.B_M if nob else 3 * inst.B_M + 17
-        N = 4 * inst.B_N if nob else 2 * inst.B_N + 16
+        M = 3 * inst.B_M + 17
+        N = 2 * inst.B_N + 16
         x = torch.randn((M, K), dtype=dtype)
         w = torch.randn((N, K), dtype=dtype)
         _, x_scales = quant_func(x, shuffle=False)
@@ -643,8 +642,6 @@ def check_opus_bmm(K=512, dtype=dtypes.bf16):
             XQ, WQ, ref = torch.stack(xq), torch.stack(wq), torch.stack(ref)
             x_scale, w_scale = torch.stack(xs), torch.stack(ws)
             for kid, inst in sorted(kids.items()):
-                if inst.co_variant == "nob" and (M % inst.B_M or N % inst.B_N):
-                    continue  # nob kids need whole tiles
                 small = inst.kernel_tag == "a4w4_mxfp4_nt_bpreshuffle_small"
                 for split_k in (0, 2) if small else (0,):
                     y = torch.full((B, M, N), float("nan"), dtype=dtype)
@@ -668,49 +665,7 @@ def check_opus_bmm(K=512, dtype=dtypes.bf16):
                     )
 
 
-def check_opus_nob_padded_m(M=2047, N=32768, K=512, dtype=dtypes.bf16):
-    """M pads up to a tuned _nob row (2048); M is not a whole tile, so gemm_a4w4
-    must launch the bounded twin."""
-    from aiter.ops import opus
-    from aiter.ops.gemm_op_a4w4 import get_GEMM_config
-    from csrc.opus_gemm.opus_gemm_common import get_registry
-
-    config = get_GEMM_config(M, N, K)
-    if config is None or not str(config["kernelName"]).endswith("_nob"):
-        return  # no such tuned row on this gfx / cu_num
-    quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
-    x = torch.randn((M, K), dtype=dtype)
-    w = torch.randn((N, K), dtype=dtype)
-    _, x_scales = quant_func(x, shuffle=False)
-    _, w_scales = quant_func(w, shuffle=False)
-    x, x_scales_shuffle = quant_func(x, shuffle=True)
-    w, w_scales_shuffle = quant_func(w, shuffle=True)
-    ref = run_torch(x, w, x_scales.view(torch.uint8), w_scales.view(torch.uint8), dtype)
-    kids, real = [], opus.opus_gemm
-    opus.opus_gemm = lambda *a, **kw: kids.append(kw["kid"]) or real(*a, **kw)
-    try:
-        y = gemm_a4w4(
-            x,
-            shuffle_weight(w, layout=(16, 16)),
-            x_scales_shuffle,
-            w_scales_shuffle,
-            dtype=dtype,
-        )
-    finally:
-        opus.opus_gemm = real
-    registry = get_registry("a4w4", get_gfx(), get_cu_num())
-    assert (
-        len(kids) == 1 and registry[kids[0]].co_variant != "nob"
-    ), f"M={M} on tuned row {config['kernelName']} launched kid {kids}"
-    checkAllclose(
-        ref.float(),
-        y[:M].float(),
-        msg=f"gemm_a4w4 padded M={M} N={N} K={K}",
-        catastrophic_check=True,
-    )
-
-
-def check_bpreshuffle_large_offset(kids=(0, 10, 30), M=65792, N=32768, K=256):
+def check_bpreshuffle_large_offset(kids=(0, 10), M=65792, N=32768, K=256):
     """Pre-compiled bpreshuffle kids on a Y of > 2^31 elements: (M - 256) * N = 2^31,
     so the last tile row's offset overflows 32-bit arithmetic. Only the first and
     last rows are compared against the reference (the full one would need 8 GiB)."""
@@ -856,8 +811,7 @@ def main():
             (3072, 8192, 28672),
             # gfx950 OPUS rows reached only through the padded-M lookup
             # (M -> tuned M, kid): small-tile 3 -> 4 (415), one-tile 65 -> 128 (13),
-            # split-K 97 -> 112 (22), persistent 129 -> 256 (1); the nob -> bounded
-            # twin switch runs in check_opus_nob_padded_m.
+            # split-K 97 -> 112 (22), persistent 129 -> 256 (1).
             (3, 512, 4096),
             (65, 32768, 512),
             (97, 51200, 5120),
@@ -942,7 +896,6 @@ def main():
                 "opus a4w4 kid sweep (markdown):\n%s", sweep.to_markdown(index=False)
             )
         check_opus_bmm()
-        check_opus_nob_padded_m()
 
     if gfx1250:
         return  # the split-K test runs the gfx950 256x256 kernels

@@ -2811,15 +2811,14 @@ def _a4w4_bpreshuffle_co_instance_from_json(arch, entry):
 
 
 # a4w4_mxfp4_nt_bpreshuffle_co variant -> traits MODE (0 persistent, 1 one tile per block,
-# 2 split-K); "nob" is the persistent kernel without M/N boundary handling.
-A4W4_BPRESHUFFLE_CO_MODE = {"": 0, "np": 1, "sk": 2, "nob": 0}
+# 2 split-K).
+A4W4_BPRESHUFFLE_CO_MODE = {"": 0, "np": 1, "sk": 2}
 
 
 def a4w4_bpreshuffle_co_traits_args(instance):
-    """``opus_mxfp4_nt_bpreshuffle_traits`` arguments of one a4w4 CO kid (B_M, B_N, MODE, BOUNDARY)."""
-    boundary = "false" if instance.co_variant == "nob" else "true"
+    """``opus_mxfp4_nt_bpreshuffle_traits`` arguments of one a4w4 CO kid (B_M, B_N, MODE)."""
     mode = A4W4_BPRESHUFFLE_CO_MODE[instance.co_variant]
-    return f"{instance.B_M}, {instance.B_N}, {mode}, {boundary}"
+    return f"{instance.B_M}, {instance.B_N}, {mode}"
 
 
 _CO_FAMILY_TAGS = {"gfx1250": _A16W16_CO_TAGS, "gfx950": _A4W4_BPRESHUFFLE_CO_TAGS}

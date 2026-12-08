@@ -14,8 +14,8 @@
 Any M; N % 16 == 0; K % 256 == 0. Output bf16 [M, N] (or [batch, M, N]).
 
 Local kids (``a4w4/gfx950/<CU>``, bpreshuffle): 0-5 persistent, 10-15 one tile
-per block, 21-25 split-K, 30 persistent without M/N boundary handling (the
-pre-compiled 2x2 pipeline, ``gen_co/gfx950/a4w4_bpreshuffle``), 410-416 the
+per block, 21-25 split-K (the pre-compiled 2x2 pipeline,
+``gen_co/gfx950/a4w4_bpreshuffle``), 410-416 the
 JIT-built 1x4 small-tile pipeline (split-K through ``split_k`` and a Torch
 workspace). Launched through ``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``,
 ``layout="bpreshuffle"``); ``aiter.gemm_a4w4`` dispatches tuned-CSV rows whose
@@ -41,6 +41,8 @@ A4W4_FAMILY = "a4w4"
 # [S][batch][padded_M][padded_N] fp32, M / N padded to whole tiles. The reduce kernel
 # indexes them with 32-bit offsets, so the partials stay under 4 GiB.
 _BPRESHUFFLE_SK_MAX_NUMEL = (2**32 - 1) // 4
+# It runs one output row per grid.y block, and HIP caps grid.y at 65535.
+_BPRESHUFFLE_SK_MAX_ROWS = 65535
 # The small-tile kids put a [256 B handle] in front of the partials.
 _BPRESHUFFLE_SMALL_WS_HEADER_NUMEL = 64
 
@@ -105,6 +107,11 @@ def _a4w4_bpreshuffle_plan(
     padded = batch * _cdiv(M, inst.B_M) * inst.B_M * _cdiv(N, inst.B_N) * inst.B_N
 
     def partials(S: int) -> int:
+        if batch * M > _BPRESHUFFLE_SK_MAX_ROWS:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: split-K reduce requires batch * M <= "
+                f"{_BPRESHUFFLE_SK_MAX_ROWS} (M={M} batch={batch} split_k={S})"
+            )
         if S * padded > _BPRESHUFFLE_SK_MAX_NUMEL:
             raise ValueError(
                 f"OPUS a4w4 kid {kid}: split-K workspace of {S * padded} fp32 "
@@ -121,10 +128,6 @@ def _a4w4_bpreshuffle_plan(
         if S == 1:
             return 1, 0
         return S, _BPRESHUFFLE_SMALL_WS_HEADER_NUMEL + partials(S)
-    if inst.co_variant == "nob" and (M % inst.B_M or N % inst.B_N):
-        raise ValueError(
-            f"OPUS a4w4 kid {kid} needs M % {inst.B_M} == 0 and N % {inst.B_N} == 0"
-        )
     if A4W4_BPRESHUFFLE_CO_MODE[inst.co_variant] != 2:
         if split_k > 1:
             raise ValueError(
@@ -140,6 +143,7 @@ def _a4w4_bpreshuffle_plan(
                 if tiles * s <= cu_num
                 and K % (s * inst.B_K) == 0
                 and s * padded <= _BPRESHUFFLE_SK_MAX_NUMEL
+                and batch * M <= _BPRESHUFFLE_SK_MAX_ROWS
             ),
             1,
         )

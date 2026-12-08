@@ -57,8 +57,7 @@ __host__ __device__ inline int opus_mxfp4_bpreshuffle_min(int a, int b) { return
 //        next tile's prologue); 1 = one tile per block (grid = tiles, no cross-tile code); 2 = split-K, one (tile, K segment)
 //        per block; S > 1: the blocks store fp32 partials to a workspace and splitk_reduce_kernel
 //        (splitk_reduce_gfx950.cuh), launched after this kernel, sums them into C.
-// BOUNDARY_: false drops the M / N boundary handling (M % B_M == 0 and N % B_N == 0 required).
-template<int BLOCK_SIZE_, typename BLOCK_, typename DTYPE_, typename VEC_, typename GROUP_, int MODE_ = 0, bool BOUNDARY_ = true>
+template<int BLOCK_SIZE_, typename BLOCK_, typename DTYPE_, typename VEC_, typename GROUP_, int MODE_ = 0>
 struct opus_gemm_a4w4_mxfp4_nt_bpreshuffle_traits_gfx950 {
     using BLOCK = opus::remove_cvref_t<BLOCK_>;
     using DTYPE = opus::remove_cvref_t<DTYPE_>;
@@ -67,7 +66,7 @@ struct opus_gemm_a4w4_mxfp4_nt_bpreshuffle_traits_gfx950 {
 
     static constexpr int BLOCK_SIZE = BLOCK_SIZE_;
     static constexpr int MODE = MODE_;
-    static constexpr bool PERSIST = MODE_ == 0, SPLITK = MODE_ == 2, BOUNDARY = BOUNDARY_;
+    static constexpr bool PERSIST = MODE_ == 0, SPLITK = MODE_ == 2;
     static_assert(MODE_ >= 0 && MODE_ <= 2, "a4w4 bpreshuffle pipeline: persistent (0), one tile per block (1) or split-K (2)");
     static_assert(!(MODE_ == 2 && opus::get<0>(BLOCK{}) == 256 && opus::get<1>(BLOCK{}) == 256), "split-K 256x256 runs out of VGPRs (86 spilled); use a smaller tile");
     static_assert(BLOCK_SIZE == 256, "4 waves");
@@ -154,10 +153,10 @@ struct opus_gemm_a4w4_mxfp4_nt_bpreshuffle_traits_gfx950 {
     static_assert(LDS_BYTES <= 163840);
 };
 
-// Shorthand used by gen_co/co_kernels_gfx950_a4w4_bpreshuffle.json: opus_mxfp4_nt_bpreshuffle_traits<B_M, B_N, MODE, BOUNDARY>.
-template<int BM, int BN, int MODE = 0, bool BOUNDARY = true>
+// Shorthand used by gen_co/co_kernels_gfx950_a4w4_bpreshuffle.json: opus_mxfp4_nt_bpreshuffle_traits<B_M, B_N, MODE>.
+template<int BM, int BN, int MODE = 0>
 using opus_mxfp4_nt_bpreshuffle_traits = opus_gemm_a4w4_mxfp4_nt_bpreshuffle_traits_gfx950<256, opus::seq<BM, BN, 256>,
-    opus::tuple<opus::fp4_t, opus::fp4_t, opus::bf16_t, opus::fp32_t, opus::e8m0_t>, opus::seq<16, 16, 4>, opus::seq<1, 1, 32>, MODE, BOUNDARY>;
+    opus::tuple<opus::fp4_t, opus::fp4_t, opus::bf16_t, opus::fp32_t, opus::e8m0_t>, opus::seq<16, 16, 4>, opus::seq<1, 1, 32>, MODE>;
 
 // Split-K workspace (S > 1), fp32 elements: [S][batch][padded_M][padded_N], M / N padded to whole tiles -- the layout
 // splitk_reduce_kernel reads.

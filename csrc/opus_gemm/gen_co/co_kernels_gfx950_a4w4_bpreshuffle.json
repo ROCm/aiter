@@ -7,8 +7,7 @@
     "gfx950 entries (tag a4w4_mxfp4_nt_bpreshuffle_co: MXFP4 x MXFP4 NT, 1x32 e8m0 scales, 2x2 waves):",
     "  kid            local to the a4w4/gfx950/CU namespace.",
     "  wave_layout    [T_M, T_N] (2x2).",
-    "  variant        \"\" persistent, \"np\" one tile per block, \"sk\" split-K, \"nob\"",
-    "                 persistent without M/N boundary handling; also the name suffix:",
+    "  variant        \"\" persistent, \"np\" one tile per block, \"sk\" split-K; also the name suffix:",
     "                 opus_gemm_gfx950_a4w4_mxfp4_nt_bpreshuffle_co_{B_M}x{B_N}x{B_K}[_{variant}].",
     "  block_size, tile, launch_bounds and device_flags as in co_kernels.json."
   ],
@@ -386,28 +385,6 @@
         "-ffast-math"
       ],
       "variant": "sk"
-    },
-    {
-      "kid": 30,
-      "tag": "a4w4_mxfp4_nt_bpreshuffle_co",
-      "block_size": 256,
-      "tile": [
-        256,
-        256,
-        256
-      ],
-      "wave_layout": [
-        2,
-        2
-      ],
-      "launch_bounds": [
-        256,
-        1
-      ],
-      "device_flags": [
-        "-ffast-math"
-      ],
-      "variant": "nob"
     }
   ]
 }

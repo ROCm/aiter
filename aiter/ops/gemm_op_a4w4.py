@@ -394,11 +394,8 @@ def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
     gfx, cu_num = _device_arch_and_cu(A.device)
     if (gfx, cu_num) != (get_gfx(), get_cu_num()):
         return None
-    kid, inst = _opus_a4w4_kid(name, gfx, cu_num)
-    # A row tuned at a padded M also serves the smaller M that pad up to it; a
-    # no-bounds-check (nob) tile only fits whole tiles, so run its bounded twin.
-    if inst.co_variant == "nob" and (m % inst.B_M or n % inst.B_N):
-        kid, _ = _opus_a4w4_kid(name.removesuffix("_nob"), gfx, cu_num)
+    # A row tuned at a padded M also serves the smaller M that pad up to it.
+    kid, _ = _opus_a4w4_kid(name, gfx, cu_num)
     from .opus import opus_gemm
 
     # out is padded to 32 rows; the kernel writes the first m.

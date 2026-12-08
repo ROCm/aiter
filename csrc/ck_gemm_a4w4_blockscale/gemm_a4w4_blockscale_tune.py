@@ -138,11 +138,7 @@ def opus_candidates(M, N, K):
         registry = get_registry("a4w4", gfx, cu_num)
     except ValueError:  # no OPUS a4w4 table for this CU count (e.g. a CPX partition)
         return {}
-    return {
-        inst.name: kid
-        for kid, inst in sorted(registry.items())
-        if inst.co_variant != "nob" or (M % inst.B_M == 0 and N % inst.B_N == 0)
-    }
+    return {inst.name: kid for kid, inst in sorted(registry.items())}
 
 
 def preshuffle_candidates(M, N, K, backends, split_k):

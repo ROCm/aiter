@@ -3259,9 +3259,12 @@ _A4W4_BPRESHUFFLE_KARGS = """
     auto stream = aiter::getCurrentHIPStream();"""
 
 
-# splitk_reduce_kernel indexes the workspace with 32-bit element offsets and a 32-bit byte range.
+# splitk_reduce_kernel indexes the workspace with 32-bit element offsets and a 32-bit byte range,
+# and runs one output row per grid.y block (HIP caps grid.y at 65535).
 _A4W4_BPRESHUFFLE_REDUCE_LIMIT = """        AITER_CHECK({numel} <= UINT32_MAX / sizeof(float), "{name}: split-K workspace of ", {numel},
-                    " fp32 elements exceeds the reduce kernel's 4 GiB range; use a smaller splitK");"""
+                    " fp32 elements exceeds the reduce kernel's 4 GiB range; use a smaller splitK");
+        AITER_CHECK((int64_t)batch * M <= 65535,
+                    "{name}: split-K reduce requires batch * M <= 65535 (M=", M, " batch=", batch, ")");"""
 
 
 def _record_a4w4_bpreshuffle_host(cg, k, uses_splitk_reduce=False):
@@ -3321,10 +3324,6 @@ def gen_a4w4_bpreshuffle_co_instance(
         mode_code = f"""AITER_CHECK(splitK <= 1, "{k.name} does not split K (splitK=", splitK, ")");"""
         if mode == 0:  # persistent: at most one block per CU
             mode_code += "\n    grid_x = tiles < cus ? tiles : cus;"
-        if variant == "nob":
-            mode_code += f"""
-    AITER_CHECK(M % {k.B_M} == 0 && N % {k.B_N} == 0,
-                "{k.name} needs M % {k.B_M} == 0 and N % {k.B_N} == 0 (M=", M, " N=", N, ")");"""
     kargs_code = _A4W4_BPRESHUFFLE_KARGS.format(kargs_name=kargs_name)
     signature = _A4W4_BPRESHUFFLE_SIGNATURE.format(name=k.name)
     INSTANCE_IMPL = f"""{instance_impl_preamble()}

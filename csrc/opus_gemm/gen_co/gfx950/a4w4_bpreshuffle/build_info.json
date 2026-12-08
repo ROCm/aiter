@@ -35,7 +35,7 @@
         256,
         256
       ],
-      "traits_args": "256, 256, 0, true",
+      "traits_args": "256, 256, 0",
       "undefined_symbols": [],
       "variant": "",
       "vgpr_count": 512,
@@ -66,7 +66,7 @@
         128,
         256
       ],
-      "traits_args": "256, 128, 0, true",
+      "traits_args": "256, 128, 0",
       "undefined_symbols": [],
       "variant": "",
       "vgpr_count": 448,
@@ -97,7 +97,7 @@
         256,
         256
       ],
-      "traits_args": "128, 256, 0, true",
+      "traits_args": "128, 256, 0",
       "undefined_symbols": [],
       "variant": "",
       "vgpr_count": 448,
@@ -128,7 +128,7 @@
         128,
         256
       ],
-      "traits_args": "128, 128, 0, true",
+      "traits_args": "128, 128, 0",
       "undefined_symbols": [],
       "variant": "",
       "vgpr_count": 416,
@@ -159,7 +159,7 @@
         256,
         256
       ],
-      "traits_args": "192, 256, 0, true",
+      "traits_args": "192, 256, 0",
       "undefined_symbols": [],
       "variant": "",
       "vgpr_count": 480,
@@ -190,7 +190,7 @@
         192,
         256
       ],
-      "traits_args": "256, 192, 0, true",
+      "traits_args": "256, 192, 0",
       "undefined_symbols": [],
       "variant": "",
       "vgpr_count": 480,
@@ -221,7 +221,7 @@
         256,
         256
       ],
-      "traits_args": "256, 256, 1, true",
+      "traits_args": "256, 256, 1",
       "undefined_symbols": [],
       "variant": "np",
       "vgpr_count": 512,
@@ -252,7 +252,7 @@
         128,
         256
       ],
-      "traits_args": "256, 128, 1, true",
+      "traits_args": "256, 128, 1",
       "undefined_symbols": [],
       "variant": "np",
       "vgpr_count": 448,
@@ -283,7 +283,7 @@
         256,
         256
       ],
-      "traits_args": "128, 256, 1, true",
+      "traits_args": "128, 256, 1",
       "undefined_symbols": [],
       "variant": "np",
       "vgpr_count": 448,
@@ -314,7 +314,7 @@
         128,
         256
       ],
-      "traits_args": "128, 128, 1, true",
+      "traits_args": "128, 128, 1",
       "undefined_symbols": [],
       "variant": "np",
       "vgpr_count": 416,
@@ -345,7 +345,7 @@
         256,
         256
       ],
-      "traits_args": "192, 256, 1, true",
+      "traits_args": "192, 256, 1",
       "undefined_symbols": [],
       "variant": "np",
       "vgpr_count": 480,
@@ -376,7 +376,7 @@
         192,
         256
       ],
-      "traits_args": "256, 192, 1, true",
+      "traits_args": "256, 192, 1",
       "undefined_symbols": [],
       "variant": "np",
       "vgpr_count": 480,
@@ -407,7 +407,7 @@
         128,
         256
       ],
-      "traits_args": "256, 128, 2, true",
+      "traits_args": "256, 128, 2",
       "undefined_symbols": [],
       "variant": "sk",
       "vgpr_count": 448,
@@ -438,7 +438,7 @@
         256,
         256
       ],
-      "traits_args": "128, 256, 2, true",
+      "traits_args": "128, 256, 2",
       "undefined_symbols": [],
       "variant": "sk",
       "vgpr_count": 448,
@@ -469,7 +469,7 @@
         128,
         256
       ],
-      "traits_args": "128, 128, 2, true",
+      "traits_args": "128, 128, 2",
       "undefined_symbols": [],
       "variant": "sk",
       "vgpr_count": 416,
@@ -500,7 +500,7 @@
         256,
         256
       ],
-      "traits_args": "192, 256, 2, true",
+      "traits_args": "192, 256, 2",
       "undefined_symbols": [],
       "variant": "sk",
       "vgpr_count": 480,
@@ -531,41 +531,10 @@
         192,
         256
       ],
-      "traits_args": "256, 192, 2, true",
+      "traits_args": "256, 192, 2",
       "undefined_symbols": [],
       "variant": "sk",
       "vgpr_count": 480,
-      "vgpr_spill_count": 0
-    },
-    {
-      "co_sha256": "840645f0f22ad33c2e9033161737ad3242455686150ab557d2be6a5350ecf416",
-      "device_flags": [
-        "-ffast-math"
-      ],
-      "elf_flags": 1359,
-      "elf_machine": 224,
-      "elf_processor_id": 79,
-      "group_segment_fixed_size": 163840,
-      "kernarg_segment_size": 136,
-      "kid": 30,
-      "launch_bounds": [
-        256,
-        1
-      ],
-      "offload_arch": "gfx950",
-      "sgpr_count": 106,
-      "sgpr_spill_count": 28,
-      "status": "ready",
-      "symbol": "opus_gemm_gfx950_a4w4_mxfp4_nt_bpreshuffle_co_256x256x256_nob",
-      "tile": [
-        256,
-        256,
-        256
-      ],
-      "traits_args": "256, 256, 0, false",
-      "undefined_symbols": [],
-      "variant": "nob",
-      "vgpr_count": 512,
       "vgpr_spill_count": 0
     }
   ],
