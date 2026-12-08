@@ -5563,7 +5563,7 @@ class LargeMRuntime:
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", swiglu_limit: float = 0.0,
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
-        quant_buffers=None):
+        quant_buffers=None, device: int | None = None):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
@@ -5617,7 +5617,7 @@ class LargeMRuntime:
         self._v41_shared = self.swiglu_limit > 0 and v41_shared_in_layout(
             self.world_size, self.epr, self.model_dim, self.inter_dim
         )
-        self.dev = torch.device("cuda", rank)
+        self.dev = torch.device("cuda", rank if device is None else device)
         self.max_recv = self.world_size * self.mtpr
         self._s1_scale_dim = self.model_dim // 32
         # fmt: off
@@ -5629,7 +5629,7 @@ class LargeMRuntime:
             gm_scheme=mega_scheme, gm_compact=self.GM_COMPACT,
             gm_indexed_payload=self.indexed_payload(world_size=self.world_size, model_dim=self.model_dim,
                 inter_dim=self.inter_dim, experts=self.experts, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype),
-            max_total_recv_tokens=self.world_size)
+            max_total_recv_tokens=self.world_size, device=self.dev.index)
         # fmt: on
         self.comb_op = FlyDSLDispatchCombineIntraNodeOp(
             self.comb_cfg, gm_payload_arena=payload_arena, combine_input=combine_input
@@ -5895,13 +5895,23 @@ class LargeMRuntime:
         self.bind_weights(w1, w1_scale, w2, w2_scale)
         self.select_layer_state(layer_slot)
 
-    def _select_config(self, tokens: int) -> MegaMoEConfig:
-        config = select_fused_config(
+    def _config_for(self, tokens: int) -> MegaMoEConfig:
+        return select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
             model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
         )
+
+    def _select_config(self, tokens: int) -> MegaMoEConfig:
+        config = self._config_for(tokens)
         self._active_config = config
         return config
+
+    def launch_config(self, max_tokens: int | None = None) -> MegaMoEConfig:
+        """Config of a call whose largest EP rank has ``max_tokens`` rows. Launch geometry, tile_m and producer
+        counts are part of the cross-rank wire protocol, so every rank selects the config of the call's EP-wide
+        max_tokens (the MTPR without it), at least LARGE_M_MIN_TOKENS."""
+        tokens = self.mtpr if max_tokens is None else int(max_tokens)
+        return self._config_for(max(tokens, LARGE_M_MIN_TOKENS))
 
     def _run_fused_stage1(self, x, wts, scales, topk_ids, stream, config: MegaMoEConfig, *, preload=False,
         comb_out=None, shared=None):
@@ -6047,14 +6057,10 @@ class LargeMRuntime:
         shared=None):
         if not 0 <= run_tokens <= self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} outside [0, {self.mtpr}]")
-        if max_tokens is None:
-            max_tokens = self.mtpr
-        elif not run_tokens <= max_tokens <= self.mtpr:
+        if max_tokens is not None and not run_tokens <= max_tokens <= self.mtpr:
             raise ValueError(f"max_tokens={max_tokens} must be in [{run_tokens}, {self.mtpr}]")
-        # Launch geometry, tile_m and producer counts are part of the cross-rank wire protocol, so every rank
-        # selects the config of the call's EP-wide max_tokens, at least LARGE_M_MIN_TOKENS (the MTPR config
-        # without it).
-        config = self._select_config(max(int(max_tokens), LARGE_M_MIN_TOKENS))
+        config = self.launch_config(max_tokens)
+        self._active_config = config
         if shared is not None:
             # The dense launches write the rows (None), or this call's kernel computes them (shared_fused).
             sh_split = self._shared_fused_split(config, run_tokens)

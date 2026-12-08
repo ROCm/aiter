@@ -296,12 +296,14 @@ def _quantize_fp8_fake(input: Tensor) -> tuple[Tensor, Tensor]:
     )
 
 
-# Enough (batch*head, chunk) blocks to spread the sample over the GPU at few heads, but few
-# enough chunks that the gate pass folds them quickly.
-_K_SMOOTH_TARGET_BLOCKS = 512
-_K_SMOOTH_MAX_CHUNKS = 32
-# The moments kernel's 256 threads cover at least 16 rows per pass.
-_K_SMOOTH_MIN_CHUNK_ROWS = 16
+# The sample is summed in chunks of rows, and their count fixes the order of the fp32 sums. It
+# follows the sequence and the head dimension, never the batch, so a sequence gets the same mean
+# in any batch. The count allows 16 passes of the moments kernel per chunk, whose 256 threads cover
+# 2048 / head_dim rows per pass, for a sample of sample_rows rows; the sample can hold nearly twice
+# that, so a chunk is 16 to 32 passes: a few heads still spread over the GPU, without many short
+# blocks at a large batch.
+_K_SMOOTH_CHUNK_PASSES = 16
+_K_SMOOTH_PASS_ELEMENTS = 2048
 
 
 @compile_ops("module_mha_v4_quant", develop=True)
@@ -341,14 +343,8 @@ def k_smooth_mean(k: Tensor, sample_rows: int, min_common: float) -> Tensor:
     mean = k.new_empty((batch, heads, head_dim), dtype=torch.float32)
     if sequence == 0 or batch * heads == 0:
         return mean.zero_()
-    chunks = max(
-        1,
-        min(
-            _K_SMOOTH_MAX_CHUNKS,
-            -(-_K_SMOOTH_TARGET_BLOCKS // (batch * heads)),
-            -(-min(sequence, sample_rows) // _K_SMOOTH_MIN_CHUNK_ROWS),
-        ),
-    )
+    chunk_rows = _K_SMOOTH_CHUNK_PASSES * _K_SMOOTH_PASS_ELEMENTS // head_dim
+    chunks = -(-min(sequence, sample_rows) // chunk_rows)
     partial = k.new_empty((batch * heads, chunks, head_dim + 1), dtype=torch.float32)
     # The develop bridge passes the current device's stream; make that K's device.
     with torch.cuda.device(k.device):
