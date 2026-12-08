@@ -665,10 +665,11 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     the rest past `num_valid_ids` is `torch.empty`), `reverse_sorted` as the id at each
     position it gives, MX scales at the routed rows and the `K / 32` groups
     (`_sorted_scale_defined`), and other sorted buffers at the routed rows (stage 1
-    skips block padding). `[token, topk, inter]` buffers are compared at the routed
-    slots that are local (stage 1 skips the others), the fp8 rows and fp32 scales of
-    the ASM 1x128 stage 1 buffer each in its own dtype (`_split_1x128_out`), and nothing
-    for the output buffer, for the `out` argument of a stage 1 that writes a buffer of
+    skips block padding). `[token, topk, inter]` buffers are compared at the slots in
+    the sorted ids (stage 1 writes no others: not the slots of experts that are not
+    local, nor the repeats of an expert in one token's top-k), the fp8 rows and fp32
+    scales of the ASM 1x128 stage 1 buffer each in its own dtype (`_split_1x128_out`),
+    and nothing for the output buffer, for the `out` argument of a stage 1 that writes a buffer of
     its own (`_own_stage1_buffer`), nor for the output of a split-K stage 1 (accumulated
     with atomics). The sort buffers, MX scales, fp4 values and every integer tensor must
     be bitwise equal, but for the integer tensors after a stage 1 legacy does not repeat
@@ -774,9 +775,14 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         model_dim = call["hidden_states"].shape[-1]
         _, _, inter_dim = get_inter_dim(call["w1"].shape, call["w2"].shape)
     slots = None if expert_mask is None else expert_mask[topk_ids.long()].bool()
+    if "legacy" in views:
+        view = views["legacy"]
+        ids = view["ids"][view["routed"]].long()
+        slots = torch.zeros(topk_ids.shape, dtype=torch.bool, device=topk_ids.device)
+        slots[ids & 0xFFFFFF, ids >> 24] = True
 
     def routed(t):
-        """`t` at the local routed slots if it is a `[token, topk, ...]` buffer."""
+        """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer."""
         if t.dim() == 3 and t.shape[:2] == topk_ids.shape and slots is not None:
             return _bits(t)[slots].view(t.dtype)
         return t

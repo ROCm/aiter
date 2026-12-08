@@ -144,6 +144,11 @@ def _record_fmoe_g1u1_launches(launches):
         aiter.fmoe_g1u1 = real
 
 
+# One fp32 scale per 128x128 weight block and per 1x128 activation block. A tuned
+# FlyDSL row names per_1x128; per_128x128 is the same data under the test's name.
+_BLOCK_SCALE_QUANTS = (aiter.QuantType.per_128x128, aiter.QuantType.per_1x128)
+
+
 @benchmark()
 def test_fmoe(
     dtype,
@@ -260,7 +265,7 @@ def test_fmoe(
         w2_qt, w2_scale = per_1x32_f8_scale_f8_quant(
             w2, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
         )
-    elif qType == aiter.QuantType.per_128x128:
+    elif qType in _BLOCK_SCALE_QUANTS:
 
         def weight_per_128x128_quant(weight, quant_dtype):
             E, dim1, dim2 = weight.shape
@@ -315,7 +320,7 @@ def test_fmoe(
             reference_aq_dtype = runtime_aq_dtype
 
     # Quant-ing a
-    if qType == aiter.QuantType.per_128x128:
+    if qType in _BLOCK_SCALE_QUANTS:
         a1_qt, a1_scale = aiter.pertoken_quant(
             input.view(token, -1, 128), quant_dtype=AQDType
         )
@@ -510,9 +515,11 @@ def test_fmoe(
                 or getattr(w2_qt_aiter, "is_shuffled", False),
                 gateMode,
             )
-            if metadata.fuse_quant == "fp4":
+            kn1 = str(getattr(metadata.stage1, "keywords", {}).get("kernelName1", ""))
+            if metadata.fuse_quant == "fp4" and "_bf16q" not in kn1:
                 # Fused Swiglu MXFP4 quantizes the f32 activation directly.
                 # Keep the torch reference at f32 until the quantization step.
+                # A _bf16q GEMM1 rounds to bf16 first, like the bf16 reference.
                 stage1_ref_dtype = dtypes.fp32
 
     # --ref-dtype fp32: keep the reference intermediate in fp32 so the a2 mxfp4
@@ -542,7 +549,7 @@ def test_fmoe(
     )
 
     # ######################## stage 2 start ###########
-    if qType == aiter.QuantType.per_128x128:
+    if qType in _BLOCK_SCALE_QUANTS:
         a2_qt, a2_scale = aiter.pertoken_quant(
             out1_ref.view(token, -1, 128), quant_dtype=AQDType
         )
