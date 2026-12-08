@@ -93,12 +93,13 @@ def _generate_pool_inputs(
             layout="TN",
             transpose_bm=True,
         )
-        q_pe = torch.randn((T, QH, rope_dim), dtype=dtype, device=device)
         if token_major_q:
             # Views of one (T, QH, nope + rope) tensor, as the fp4 inputs above.
             q = torch.randn((T, QH, nope_dim + rope_dim), dtype=dtype, device=device)
             q_nope, q_pe = q.split((nope_dim, rope_dim), dim=-1)
             q_nope = q_nope.transpose(0, 1)
+        else:
+            q_pe = torch.randn((T, QH, rope_dim), dtype=dtype, device=device)
 
     _, _, _, _, _, positions, _, cos, sin = generate_rope_inputs(
         1,
