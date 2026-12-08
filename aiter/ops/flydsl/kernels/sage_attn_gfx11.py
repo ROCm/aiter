@@ -33,7 +33,9 @@ import math as host_math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import llvm as _llvm
+from flydsl._mlir.dialects.rocdl import cvt_pkrtz as _cvt_pkrtz
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -446,9 +448,15 @@ def build_sage_attn_module_gfx11(
                 ra = ra + 0x7FFF + (ra.shrui(fx.Int32(16)) & 1)
                 rb = rb + 0x7FFF + (rb.shrui(fx.Int32(16)) & 1)
                 return fx.Int32(fx.rocdl.perm_b32(rb, ra, fx.Int32(0x07060302)))
-            return Vec.from_elements([a.to(elem), b.to(elem)], elem).bitcast(fx.Int32)[
-                0
-            ]
+            # v_cvt_pkrtz_f16_f32: both halves in one instruction (round toward
+            # zero; P is in [0, 1] and l sums the unrounded fp32 values).
+            return Vec(
+                _cvt_pkrtz(
+                    _ir.VectorType.get([2], fx.Float16.ir_type),
+                    a.ir_value(),
+                    b.ir_value(),
+                )
+            ).bitcast(fx.Int32)[0]
 
         # Lane L holds keys 2*si + L/16 of its query; the B operand wants all 16 keys
         # in order. After swapping packed pairs with lane L^16, one v_perm_b32 per
@@ -515,7 +523,9 @@ def build_sage_attn_module_gfx11(
                 accf = Vec(s_accs[kb], dtype=fx.Int32).to(fx.Float32)
                 row = []
                 for si in range_constexpr(8):
-                    x = fx.Float32(accf[si]) * score_scale
+                    # raw i32 score as f32; the scale is applied once per row to
+                    # the max and folded into the exp2 argument below
+                    x = fx.Float32(accf[si])
                     if const_expr(causal or kv_tail):
                         key = j32 * BLOCK_N + kb * 16 + 2 * si + hh
                     if const_expr(causal):
@@ -532,7 +542,8 @@ def build_sage_attn_module_gfx11(
                     if const_expr(kb != 0 or si != 0):
                         m_loc = fx.maxnumf(m_loc, s_vals[kb][si])
             m_loc = fx.maxnumf(m_loc, m_loc.shuffle_xor(16, WAVE_SIZE))
-            m_new = fx.maxnumf(m_old, m_loc)
+            # the block scales are positive, so the max commutes with the scaling
+            m_new = fx.maxnumf(m_old, m_loc * score_scale)
             alpha = _exp2(m_old - m_new)
             neg_m = fx.Float32(0.0) - m_new
             l_new = l_old * alpha
@@ -552,7 +563,7 @@ def build_sage_attn_module_gfx11(
                 ]
                 own = []
                 for si in range_constexpr(8):
-                    p = _exp2(s_vals[kb][si] + neg_m)
+                    p = _exp2(fx.fma(s_vals[kb][si], score_scale, neg_m))
                     l_new = l_new + p
                     own.append(p)
                 ownp = [

@@ -27,9 +27,32 @@ _FALLBACK_ARCH = "gfx942"
 
 
 _GFX11_FLYDSL_ENV = "AITER_SAGE_GFX11_FLYDSL"
-# gfx11 parts the FlyDSL Sage kernel was measured on (RDNA3.5 Radeon 8060S).
-_GFX11_FLYDSL_ARCHS = ("gfx1151",)
+# gfx11 parts the FlyDSL Sage kernel was measured on (Radeon Pro W7900, Radeon 8060S).
+_GFX11_FLYDSL_ARCHS = ("gfx1100", "gfx1151")
 _GFX11_LDS_BYTES = 64 * 1024
+
+
+def _gfx11_kernel_options(config, causal) -> dict:
+    """Per-part build options of the gfx11 FlyDSL kernel beyond the table's tiles.
+
+    Non-causal calls walk one head at a time in the block order, which keeps a
+    head's K / V in the cache while its query blocks run (1 x 32760 x 12 x 128:
+    82.6 against 92.1 ms on gfx1100, 176.6 against 188.4 ms on gfx1151; neutral
+    at 16384 and below). Causal calls keep all heads interleaved: their heavy
+    diagonal blocks then spread over the machine (0.56 against 0.66 ms at
+    1 x 4117 x 8 on gfx1100). gfx1100 (96 CUs) also takes a single LDS buffer,
+    so two workgroups share a CU, and ``waves_per_eu`` 4 (0.92 against 0.96 ms
+    at 1 x 4096 x 8 x 128); gfx1151 keeps the double-buffered tiles and the
+    table's ``waves_per_eu``.
+    """
+    head_group = None if causal else 1
+    if arch_info.get_arch() == "gfx1100":
+        return {"double_buffer": False, "waves_per_eu": 4, "head_group": head_group}
+    return {
+        "double_buffer": True,
+        "waves_per_eu": int(config.get("waves_per_eu", 1)),
+        "head_group": head_group,
+    }
 
 
 def _gfx11_flydsl_route(
@@ -316,7 +339,7 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
                 causal=causal,
                 block_m=BLKQ,
                 block_n=BLKK,
-                waves_per_eu=int(config.get("waves_per_eu", 1)),
+                **_gfx11_kernel_options(config, causal),
                 v_transposed=True,
                 out_dtype=torch.bfloat16,
                 return_lse=return_lse,
@@ -660,7 +683,7 @@ def fav3_sage_func(
             causal=causal,
             block_m=BLKQ,
             block_n=BLKK,
-            waves_per_eu=int(config.get("waves_per_eu", 1)),
+            **_gfx11_kernel_options(config, causal),
             v_transposed=True,
             out_dtype=torch.bfloat16,
             return_lse=return_lse,

@@ -41,6 +41,7 @@ def _get_kernel(
     waves_per_eu: int | None,
     return_lse: bool,
     v_transposed: bool,
+    double_buffer: bool,
 ):
     # device_index participates in the cache key: the builder observes the
     # active device.
@@ -59,6 +60,7 @@ def _get_kernel(
         num_kv_heads=num_kv_heads,
         return_lse=return_lse,
         v_transposed=v_transposed,
+        double_buffer=double_buffer,
     )
 
 
@@ -80,6 +82,7 @@ def flydsl_sage_attn_gfx11(
     lse: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
     v_transposed: bool = False,
+    double_buffer: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Sage attention forward on gfx11 for pre-quantized inputs.
 
@@ -107,6 +110,9 @@ def flydsl_sage_attn_gfx11(
         out, lse: optional contiguous output tensors.
         out_dtype: f16 or bf16 output (default: V's type).
         v_transposed: V is given as ``[batch, kv_heads, head_dim, seq_pad]``.
+        double_buffer: ping-pong the K / V^T tiles in LDS (one barrier per tile,
+            twice the LDS); False fits two workgroups per CU at ``block_n`` 64,
+            which measured faster on gfx1100.
 
     Returns ``out``, or ``(out, lse)`` with ``return_lse``.
     """
@@ -214,6 +220,7 @@ def flydsl_sage_attn_gfx11(
         waves_per_eu,
         return_lse,
         v_transposed,
+        double_buffer,
     )
     exe(
         q,
