@@ -54,7 +54,7 @@ _TRITON_GE_36 = Version(triton.__version__) >= Version("3.6.0")
 _gluon_gfx1250_attn_fwd = None
 if get_arch() == "gfx1250":
     try:
-        from aiter.ops.triton._gluon_kernels.gfx1250.attention.mha import (
+        from aiter.ops.triton._gluon_kernels.gfx1250.attention.mha_bf16 import (
             _attn_fwd as _gluon_gfx1250_attn_fwd,
         )
     except Exception:  # noqa: BLE001 - any import/compile issue falls back to Triton
