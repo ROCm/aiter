@@ -5707,7 +5707,7 @@ def compile_mega_moe_stage1(
             else:
                 g2_active = g2_unit_b >= fx.Int32(0)
 
-        if const_expr(G2_DEFER):
+        if const_expr(G2_DEFER):  # noqa: SIM102
             # The last unit's close.
             if g2_pend_m >= fx.Int32(0):
                 g2_pfold = g2_pend_fold != fx.Int32(0)
