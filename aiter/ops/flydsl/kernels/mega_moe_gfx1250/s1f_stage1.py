@@ -278,6 +278,9 @@ S1F_RETIRE_IDLE = _env_int("AITER_S1F_RETIRE_IDLE") or 0
 #: (S1F trace, tpr 96 uniform, 4 ranks: first gather landed 3.8 -> 3.0 us,
 #: first tile flag 8.8 -> 8.0 us, consumers' rows ready p50 11.9 -> 11.1 us).
 S1F_BPRO_DELAY_NS = _env_int("AITER_S1F_BPRO_DELAY_NS") or 0
+#: Diagnostic for the pull prototype (AITER_S1F_PULL_DIAG_LOCAL=1, wrong rows by
+#: design): every pull reads this rank's own staging, so no remote reads.
+PULL_DIAG_LOCAL = (_env_int("AITER_S1F_PULL_DIAG_LOCAL") or 0) == 1
 #: k-tiles per wait-time W1 prefetch batch: 2 x 4 blocks x 4 = 32 loads of
 #: 16 B a lane in flight (tile_n 256, tile_k 256), then a readiness check.
 PF_KT = 2
@@ -1106,7 +1109,8 @@ def s1f_produce(pc):
                     soff_k = _uniform(fx.Int32(e0[3]))
                     src_va = (
                         win_base
-                        + fx.Int64(dest) * win_stride
+                        + fx.Int64(fx.Int32(rank) if PULL_DIAG_LOCAL else dest)
+                        * win_stride
                         + fx.Int64(off_pull_stage)
                         + fx.Int64(soff_k) * fx.Int64(row_stride)
                     )
@@ -1895,6 +1899,7 @@ def make_s1f_stage1(
             + (f"_ri{RETIRE_IDLE}" if RETIRE_IDLE else "")
             + (f"_bp{BPD}" if BPD else "")
             + ("_pull" if pull else "")
+            + ("_dl" if (pull and PULL_DIAG_LOCAL) else "")
             + ("_tr" if TRACE else "")
             + f"_{g1_name}"
         )
