@@ -119,7 +119,11 @@ __device__ __forceinline__ int32_t mla_v12_tile_passes(const MlaMetadataV1Kernel
 }
 
 static constexpr int32_t kMlaV12PackTileTokens   = 64;
-static constexpr int32_t kMlaV12PackMinTiles     = 12;
+// Packing saves KV passes in stage 1 but gives every work item all of a request's query
+// rows: about four times the fp32 partials, and a reduce ~13-16 us slower (QH96 q4 / q5,
+// 16-24 requests, gfx1250). A batch must save about 40 tiles per CU to repay that; 12
+// packed q5 at 20 x 64K (+0.9%) and 24 x 48K (+2.8%), and q4 down to 16 x 48K (+10%).
+static constexpr int32_t kMlaV12PackMinTiles     = 40;
 static constexpr int32_t kMlaV12PackTilesPerItem = 20;
 
 template <typename Traits>
