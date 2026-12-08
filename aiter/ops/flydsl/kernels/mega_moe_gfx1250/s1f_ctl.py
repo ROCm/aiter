@@ -101,6 +101,7 @@ def _env_int(name: str):
 #: 256 producers, 1 run, poll 16 -> 91.5 / 92.3. A run block's chain (claim,
 #: gather, remote store, flag) is ~8-9 us, so the dispatch is latency-bound
 #: and spreading it over more producers lands the first tiles sooner.
+#: Off by default: AITER_S1F_DECODE_DISPATCH=1 turns the table on.
 _S1F_DECODE_MAX_TOK = 128
 _S1F_DECODE_DISPATCH: dict = {(16, 3584, 112): (256, 1, 16)}
 
@@ -707,7 +708,11 @@ class _Stage1Fusion:
         config = self.d.config
         shape = (int(config.topk), int(config.hidden_dim), int(config.experts_per_rank))
         decode = _S1F_DECODE_DISPATCH.get(shape)
-        if decode is None or int(tokens) > _S1F_DECODE_MAX_TOK:
+        if (
+            decode is None
+            or int(tokens) > _S1F_DECODE_MAX_TOK
+            or os.environ.get("AITER_S1F_DECODE_DISPATCH", "0") != "1"
+        ):
             return producers, block_runs, None
         p, rb, ps = decode
         if _env_int("AITER_S1F_PRODUCERS") is None:
