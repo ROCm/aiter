@@ -571,7 +571,9 @@ class FusedStage2Knobs:
     fast_next: bool = False
     # Large-input fused kernel: a GEMM2 unit leaves its peer stores in flight; the CTA's next unit drains them and
     # runs the close (RMW, closing unit's scale and arrival sends) after its K-loop, from a second LDS copy of the
-    # route rows; the CTA's last unit closes after the claim loop. Outputs are unchanged.
+    # route rows; the CTA's last unit closes after the claim loop. Outputs are unchanged. Off in every tune: on EP8
+    # V4-Pro A8W4 at MTPR 16384 (gfx950, 8 ranks, 3 rounds) it measured 0.996x with the 64-row units (zipf 0.988x,
+    # hot expert 1.002x) and 0.997x on top of the 128-row units (zipf 1.000x), not a robust gain.
     defer_close: bool = False
     # With unit128: 1 reads each A operand one MFMA group ahead of its use.
     unit128_a_look: int = 0
@@ -596,7 +598,10 @@ class FusedStage2Knobs:
     comb_split: int = 1
     # Large-input fused kernel (BM64 1-stage GEMM2 with a_dma_uniform): each K-step issues the next step's B and
     # A-scale loads at its top, two steps an iteration in ping-pong registers (gemm2_compute_v2 b_pp), so its MFMAs
-    # no longer wait for loads issued in the same step. Only the load timing changes, not what a unit computes.
+    # no longer wait for loads issued in the same step. Only the load timing changes, not what a unit computes. Off in
+    # every tune: on EP8 V4-Pro A8W4 (gfx950, 8 ranks, MTPR 8192 / 16384 / 32768) it measured 0.972x alone, but
+    # 0.956x against 0.950x without it on top of khalf_pipe + xcd_n2: its early B loads contend for bandwidth with
+    # the GEMM1 CTAs, which khalf_pipe makes faster.
     b_pp: bool = False
 
 
@@ -2684,8 +2689,8 @@ def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
     K-half-major GEMM1 K-steps (khalf_pipe: no B drain and register copies at each step top) and the 16-m-tile xcd_n
     groups (xcd_n2: every W1 tile an XCD streams serves 8 or 16 of its m-tiles), on top of the EP8 V4.1-Flash
     prefill knobs (a_look, w_early, ...): 0.96x of the time without them (0.958-0.964x). khalf_pipe alone gives
-    0.97x; w_early makes no difference under it. The ping-pong GEMM2 B prefetch (FusedStage2Knobs.b_pp) stays off
-    (it lost on top of khalf_pipe before these knobs).
+    0.97x; w_early makes no difference under it. The ping-pong GEMM2 B prefetch (FusedStage2Knobs.b_pp) stays off:
+    on top of khalf_pipe + xcd_n2 it measured 1.006x.
     """
     return replace(
         config,
@@ -2802,7 +2807,9 @@ def _fused_config(
         ):
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
-                config = _with_v4_pro_a8w4_g2_unit128(_with_v4_pro_a8w4_gemm_pipe(config))
+                config = _with_v4_pro_a8w4_g2_unit128(
+                    _with_v4_pro_a8w4_gemm_pipe(config)
+                )
             if layout == K26_EP8_LAYOUT:
                 # skip_pad keeps one byte a claimed GEMM2 "m" in the A-scale LDS bytes. With unit128 the claims
                 # walk m-tiles (half the m-blocks), so the top-8 routes at MTPR 32768 fit too.

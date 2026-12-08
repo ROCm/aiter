@@ -297,7 +297,9 @@ def test_large_m_capacities_share_one_tune(layout, quant):
             tuned = min(bucket, 16384)
             if mtpr == MAX_MTPR_CLASS and layout == "v4_pro_ep8" and quant == "a8w4":
                 a4w4 = select_fused_config(tuned, 16384, quant="a4w4", **shape)
-                assert config == cfg._with_v4_pro_a8w4_gemm_pipe(cfg._with_h7168_xcd_n_schedule(a4w4)), bucket
+                assert config == cfg._with_v4_pro_a8w4_gemm_pipe(
+                    cfg._with_h7168_xcd_n_schedule(a4w4)
+                ), bucket
                 continue
             reference = select_fused_config(tuned, 16384, quant=quant, **shape)
             if mtpr == 1024 and layout == "v41_flash_ep8" and quant == "a8w4":
@@ -721,7 +723,8 @@ def test_kimi_k26_large_m_capacities():
             )
             if mtpr == MAX_MTPR_CLASS:
                 assert config.fused_stage1.dedup_rows, bucket
-            assert config.fused_stage2.skip_pad and config.fused_stage2.unit128 == 1, (mtpr, bucket)
+            k2 = config.fused_stage2
+            assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
             assert config == tuned, (mtpr, bucket)
 
 
