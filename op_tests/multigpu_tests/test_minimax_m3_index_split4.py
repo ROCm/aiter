@@ -445,11 +445,14 @@ def topk_rank_main(rank, init_method, cases):
     from aiter.ops.flydsl import minimax_m3_index_split4 as M
 
     report = []
-    for batch, ctx, mb, pins, kind in cases:
-        pages, table, seq, iq, nb = _case(batch, FS, ctx, 2000 + ctx % 997, dev, mb)
+    for batch, ctx, mb, pins, kind, *longer in cases:
+        longer = longer[0] if longer else None
+        pages, table, seq, iq, nb = _case(
+            batch, FS, ctx, 2000 + ctx % 997, dev, mb, longer=longer
+        )
         if kind == "tied":
             pages[:, :8192] = 0  # every score equal: the exact path
-        if batch > 3:
+        if batch > 3 and longer is None:
             seq[3] = 1000  # 8 live blocks, fewer than 16
         iq_b = (torch.randn_like(iq, dtype=torch.float32) * 3).to(iq.dtype)
         heads = [x[:, rank : rank + 1].contiguous() for x in (iq, iq_b)]
@@ -678,6 +681,12 @@ def main():
         (16, 3000, 600, (1, 2), "random"),  # short, ragged, rows < 16 live blocks
         (4, 300000, 2400, (0, 1), "random"),  # > 1792 live blocks: window loop
         (16, 20000, 600, (0, 1), "tied"),
+        # runs per rank at both sides of the unit / half / whole boundaries, rank 0
+        # one run more with longer=1 (ranks in different modes in one call)
+        (13, 4 * 64 * BLK, 600, (0, 1), "random", 0),  # 52 runs: units
+        (13, 4 * 64 * BLK + BLK, 600, (0, 1), "random", 1),  # 53 on rank 0: half
+        (8, 25 * 64 * BLK, 1664, (0, 1), "random", 0),  # 200 runs: half runs
+        (8, 25 * 64 * BLK + BLK, 1664, (0, 1), "random", 1),  # 201 on rank 0: whole
     ]
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with Pool(WORLD) as pool:

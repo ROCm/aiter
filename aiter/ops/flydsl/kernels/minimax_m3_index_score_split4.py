@@ -702,8 +702,9 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
             w0 = fx.Int32(0)
             while w0 < nslots:
                 # the window's pages, one per lane: page s is item pid + (s / qdv) *
-                # grid's: a run's block 4 w + s % 4, or unit u's block 4 u + w (run
-                # k = item / 4), of request rj (binary search in the prefix)
+                # grid's: a run's block 4 w + s % 4, half h's block 8 h + 2 w + s % 2
+                # (run k = item / 2), or unit u's block 4 u + w (run k = item / 4),
+                # of request rj (binary search in the prefix)
                 s = w0 + lane
                 it = pid + (s >> qsh) * i32_nwg
                 k = it >> (2 - qsh)
@@ -862,9 +863,9 @@ def compile_score_push(ql: int, small: bool, topk: bool = False, pins: bool = Fa
                     done = (j >= 0) if UNIT else (e == qdv - 1)
                     if done:
                         # the item's pages meet in LDS ([slot][group][col][wave]: a
-                        # unit's 4 B or a run quarter's 16 B per wave); wave m % NW
-                        # stores 16 B per lane: a unit's 4 blocks (lanes kl 0) or
-                        # quarter kl of the run
+                        # unit's 4 B, a half's 8 B or a run quarter's 16 B per wave);
+                        # wave m % NW stores 16 B per lane: a unit's 4 blocks (lanes
+                        # kl 0), quarter kl of the half (lanes kl 0, 1) or of the run
                         m = (w0 + j) >> qsh
                         slot = m % 2
                         vsets = [[v00, v01, v02, v03], [v10, v11, v12, v13]]
