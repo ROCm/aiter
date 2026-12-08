@@ -383,8 +383,9 @@ _REFUSE_CASES = [
 def test_refused_layouts():
     """Layouts the kernels cannot write or read correctly are refused with the
     host check's message. A failed check in this module ends the process, so
-    each call runs in a child process."""
-    rets = []
+    each call runs in a child process. A case that is not refused fails the
+    script, so a regression in the host checks cannot exit 0."""
+    rets, not_refused = [], []
     for case, call, message in _REFUSE_CASES:
         child = subprocess.run(
             [sys.executable, "-c", _REFUSE_SETUP + call],
@@ -398,7 +399,9 @@ def test_refused_layouts():
             aiter.logger.info(f"{case}: refused as expected")
         else:
             aiter.logger.error(f"{case}: not refused (exit {child.returncode})")
+            not_refused.append(case)
         rets.append({"op": f"refuse_{case}", "err": 0 if refused else 1})
+    assert not not_refused, f"host checks did not refuse: {', '.join(not_refused)}"
     return rets
 
 
