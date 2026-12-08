@@ -10,16 +10,19 @@ _CK_FMHA_GFX9_TARGETS = {
 def _ck_targets_flag() -> str:
     """Return the ``--targets`` option for ck-tile's fmha ``generate.py``.
 
-    ck-tile's ``generate.py`` defaults to ``--targets gfx9,gfx950``, so any
-    non-gfx9 host (gfx10/11/12) ends up with an empty kernel set and ``mha_fwd``
-    fails at dispatch with "invalid argument for fmha_fwd". For these hosts,
-    return the runtime arch.
+    ck-tile's ``generate.py`` defaults to ``--targets gfx9,gfx950``. For a
+    non-gfx9 arch (gfx10/11/12), this default gives an empty kernel set, and
+    ``mha_fwd`` fails at dispatch with "invalid argument for fmha_fwd". Thus,
+    when ``get_gfx()`` gives a non-gfx9 arch, return that arch. ``get_gfx()``
+    gives the build arch, not the arch of the live GPU: the last arch in
+    GPU_ARCHS, or the detected arch for "native".
 
-    On gfx9, the default also generates the instances of the gfx9 target that
-    is not built. hipcc compiles only for the build archs (GPU_ARCHS, or the
-    detected arch for "native"), so these instances cannot run, but they add
-    build time. When all build archs are in ``_CK_FMHA_GFX9_TARGETS``, return
-    only their targets. For other build archs, keep the default.
+    For a gfx9 arch, the default also generates the instances of the gfx9
+    target that is not built. hipcc compiles only for the build archs
+    (GPU_ARCHS, or the detected arch for "native"), so these instances cannot
+    run, but they add build time. When all build archs are in
+    ``_CK_FMHA_GFX9_TARGETS``, return only their targets. For other build
+    archs, and when the arch detection fails, return "" to keep the default.
     """
     try:
         from chip_info import get_gfx, get_gfx_list
