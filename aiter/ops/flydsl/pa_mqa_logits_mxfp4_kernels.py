@@ -91,7 +91,7 @@ def _plan_overrides(fd_page, max_rows, max_seqs, max_qlen, max_seq_len) -> dict:
     if fd_page == MFMA_GROUP_ROWS and max_seqs == 1 and 1 < max_rows <= _FEW_ROWS:
         return {
             "rows_per_wave": 1,
-            "num_warps": min(max_rows, max_qlen),
+            "num_warps": max_qlen,
             "workgroups": min(_FEW_ROWS_WORKGROUPS, max(1, steps // 2) * max_rows),
         }
     return {}
@@ -121,13 +121,23 @@ def flydsl_mqa_logits_mxfp4(
     max_seqs: int,
     max_qlen: int,
     max_seq_len: int,
+    block_table_width: int,
     out: torch.Tensor,
     out_offsets: torch.Tensor | None = None,
     weight_scale: float = 1.0,
 ) -> torch.Tensor:
-    """Paged MQA logits of ``q``'s rows into ``out`` (the module docstring);
-    the operands as ``mqa_logits_mxfp4`` checked them. The bounds are the
-    config's (``mqa_logits_mxfp4_config``)."""
+    """Paged MQA logits of ``q``'s rows into ``out`` (the module docstring) on
+    the current stream of ``q``'s device; the operands as
+    ``mqa_logits_mxfp4`` checked them, the bounds the config's
+    (``mqa_logits_mxfp4_config``). ``block_tables`` is read up to
+    ``block_table_width`` columns, the kernel's compile-time bound, so tables
+    of any width (at least that) share one kernel. The grid holds a
+    workgroup for each of the M tiles ``max_qlen`` allows: a sequence of more
+    rows than ``max_qlen`` (outside the config's contract) may go unscored.
+    """
+    rows = row_ends.numel()
+    if rows == 0:
+        return out
     fd_page, fd_ppb = _fd_pages(page_size, pages_per_block)
     plan = make_fp4_mqa_plan(
         num_seqs=max_seqs,
@@ -139,9 +149,7 @@ def flydsl_mqa_logits_mxfp4(
         pages_per_block=fd_ppb,
         **_plan_overrides(fd_page, max_rows, max_seqs, max_qlen, max_seq_len),
     )
-    if out_offsets is not None:
-        # a flat out: the kernel addresses it by element
-        rows = row_ends.numel()
+    with torch.cuda.device(q.device):
         flydsl_pa_mqa_logits_fp4_rowgroup(
             plan,
             q.view(torch.uint8),
@@ -153,25 +161,14 @@ def flydsl_mqa_logits_mxfp4(
             query_start_loc,
             row_ends,
             weight_scale=weight_scale,
-            out=out.view(-1),
-            out_offsets=out_offsets[:rows],
+            # flat: the kernel addresses out by element from out_offsets
+            out=out if out_offsets is None else out.view(-1),
+            out_offsets=None if out_offsets is None else out_offsets.view(-1)[:rows],
             kv_layout="mfma",
+            max_blocks_per_seq=block_table_width,
+            stream=torch.cuda.current_stream(q.device),
         )
-        return out
-    return flydsl_pa_mqa_logits_fp4_rowgroup(
-        plan,
-        q.view(torch.uint8),
-        q_scale,
-        kv_cache.view(torch.uint8),
-        kv_scale,
-        block_tables,
-        weights,
-        query_start_loc,
-        row_ends,
-        weight_scale=weight_scale,
-        out=out,
-        kv_layout="mfma",
-    )
+    return out
 
 
 __all__ = ["flydsl_mqa_logits_mxfp4", "flydsl_mqa_logits_mxfp4_supported"]

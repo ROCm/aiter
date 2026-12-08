@@ -1783,6 +1783,7 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
     out_offsets: torch.Tensor | None = None,
     stream: torch.cuda.Stream | None = None,
     kv_layout: str = "preshuffle",
+    max_blocks_per_seq: int | None = None,
 ) -> torch.Tensor:
     """Logits of every query row against its sequence's keys, from 8- or
     64-row pages, as ``plan`` (`make_fp4_mqa_plan`) launches it.
@@ -1813,6 +1814,8 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
                     in the OPUS gfx950 layout (module docstring), the plane a
                     whole number of 64-row groups, contiguous; a page is a
                     group (page 64) or an aligned eighth of one (page 8)
+    max_blocks_per_seq  table columns the kernel reads at most (a
+                    compile-time bound; ``block_tables.shape[1]`` by default)
 
     Work is shared out by length, a long sequence's M tiles getting more
     workgroups than a short one's, by each workgroup from the lengths: no
@@ -1824,7 +1827,7 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
     if kv_layout == "mfma":
         groups = kv_cache.numel() // MFMA_GROUP_BYTES
         assert heads == plan.heads and head_dim == 128, (heads, head_dim)
-        assert kv_cache.numel() == groups * MFMA_GROUP_BYTES
+        assert groups > 0 and kv_cache.numel() == groups * MFMA_GROUP_BYTES
         assert kv_scale.numel() == groups * MFMA_GROUP_SCALE_BYTES
         assert kv_cache.is_contiguous() and kv_scale.is_contiguous()
         assert q_scale.numel() == num_rows * heads * head_dim // 32
@@ -1842,6 +1845,7 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
     # the last sequence's are not read
     assert block_tables.dtype == torch.int32 and block_tables.stride(1) == 1
     assert block_tables.shape[0] >= batch
+    assert max_blocks_per_seq is None or max_blocks_per_seq <= block_tables.shape[1]
     assert query_start_loc.dtype == torch.int32 and query_start_loc.is_contiguous()
     assert row_ends.dtype == torch.int32 and row_ends.shape == (num_rows,)
     assert weights.shape[0] >= num_rows and weights.shape[1] == heads
@@ -1853,7 +1857,7 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
         head_dim=head_dim,
         tile_m=plan.tile_m,
         rows_per_wave=plan.rows_per_wave,
-        max_blocks_per_seq=block_tables.shape[1],
+        max_blocks_per_seq=max_blocks_per_seq or block_tables.shape[1],
         bt_stride=block_tables.stride(0),
         num_warps=plan.num_warps,
         weights_bf16=weights.dtype == torch.bfloat16,

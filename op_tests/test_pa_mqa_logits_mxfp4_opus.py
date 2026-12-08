@@ -565,6 +565,10 @@ def run_ways(model, rows: Rows):
     # Preallocated, as the model passes it.
     out = torch.empty(n, rows.width, dtype=torch.float32)
     for (name, (cfg, build)), path in itertools.product(ways(case).items(), BACKENDS):
+        with backend(path):
+            if path == "flydsl" and not M._flydsl_takes(cfg):
+                continue  # the call would run OPUS
+        label = f"{name} {path}" if len(BACKENDS) > 1 else name
         # Built once a forward, outside the layers (and the timing), as V4 does.
         schedule = schedule_for(cfg, case, build)
         out.fill_(float("-inf"))
@@ -574,15 +578,13 @@ def run_ways(model, rows: Rows):
             _, us = run_perftest(
                 launch_scheduled, case, cfg, out, schedule, num_iters=50, num_warmup=10
             )
-        if len(BACKENDS) > 1 and path != "opus":
-            name = f"{name} {path}"
         got = torch.cat([out[r, : ref.numel()] for r, ref in zip(sample, refs)])
         err = checkAllclose(
-            ref_cat, got, rtol=REL_TOL, atol=tol, msg=f"{rows.label} {name}: "
+            ref_cat, got, rtol=REL_TOL, atol=tol, msg=f"{rows.label} {label}: "
         )
         tails = [out[r, ref.numel() :] for r, ref in zip(sample, refs)]
         if not all(bool(torch.isneginf(t).all()) for t in tails):
-            aiter.logger.error("%s %s: wrote past a row's window", rows.label, name)
+            aiter.logger.error("%s %s: wrote past a row's window", rows.label, label)
             err = 1.0
         col = f"{name} " if ALL_KERNELS else ""
         if len(BACKENDS) > 1 and path != "opus":

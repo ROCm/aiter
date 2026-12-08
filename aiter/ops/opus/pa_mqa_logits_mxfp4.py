@@ -792,14 +792,59 @@ def _flydsl_op():
     return flydsl_mqa_logits_mxfp4_supported, flydsl_mqa_logits_mxfp4
 
 
-def _flydsl_launch(cfg: MqaLogitsConfig):
-    """The FlyDSL launch when the switch is on and it takes `cfg`, else None."""
+def _flydsl_takes(cfg: MqaLogitsConfig) -> bool:
+    """Whether the switch is on and the FlyDSL kernel takes `cfg`."""
     if cfg.arch != GFX950 or os.environ.get(_FLYDSL_ENV, "0") != "1":
-        return None
+        return False
     op = _flydsl_op()
-    if op is None or not op[0](cfg.heads, cfg.page_size, cfg.pages_per_block):
-        return None
-    return op[1]
+    return op is not None and op[0](cfg.heads, cfg.page_size, cfg.pages_per_block)
+
+
+# The FlyDSL launch as a tensor custom op, as _mqa_logits_mxfp4_launch is: torch.compile sees one
+# opaque call that writes `out` only.
+@torch_compile_guard(mutates_args=["out"], device="cuda", gen_fake=_launch_fake)
+def _mqa_logits_mxfp4_flydsl(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    kv_cache: torch.Tensor,
+    kv_scale: torch.Tensor,
+    weights: torch.Tensor,
+    block_tables: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    row_ends: torch.Tensor,
+    out: torch.Tensor,
+    out_offsets: torch.Tensor,
+    heads: int,
+    page_size: int,
+    pages_per_block: int,
+    max_rows: int,
+    max_seqs: int,
+    max_qlen: int,
+    max_seq_len: int,
+    block_table_width: int,
+    weight_scale: float,
+) -> None:
+    _flydsl_op()[1](
+        q,
+        q_scale,
+        kv_cache,
+        kv_scale,
+        weights,
+        block_tables,
+        query_start_loc,
+        row_ends,
+        heads=heads,
+        page_size=page_size,
+        pages_per_block=pages_per_block,
+        max_rows=max_rows,
+        max_seqs=max_seqs,
+        max_qlen=max_qlen,
+        max_seq_len=max_seq_len,
+        block_table_width=block_table_width,
+        out=out,
+        out_offsets=out_offsets if out_offsets.numel() > 0 else None,
+        weight_scale=weight_scale,
+    )
 
 
 def _prefill_parts(
@@ -987,11 +1032,10 @@ def mqa_logits_mxfp4(
             "tensors; a schedule is bound to the very tensors it was built from"
         )
 
-    flydsl = _flydsl_launch(cfg)
-    if flydsl is not None:
+    if _flydsl_takes(cfg):
         # Same windows, same stores; the FlyDSL kernel shares the work out itself, so a schedule
         # (checked above) has nothing to add.
-        return flydsl(
+        _mqa_logits_mxfp4_flydsl(
             q,
             q_scale,
             kv_cache,
@@ -1000,17 +1044,19 @@ def mqa_logits_mxfp4(
             block_tables,
             query_start_loc,
             row_ends,
-            heads=cfg.heads,
-            page_size=cfg.page_size,
-            pages_per_block=cfg.pages_per_block,
-            max_rows=cfg.max_rows,
-            max_seqs=cfg.max_seqs,
-            max_qlen=cfg.max_qlen,
-            max_seq_len=cfg.max_seq_len,
-            out=out,
-            out_offsets=out_offsets,
-            weight_scale=weight_scale,
+            out,
+            cfg._empty_i32 if out_offsets is None else out_offsets,
+            cfg.heads,
+            cfg.page_size,
+            cfg.pages_per_block,
+            cfg.max_rows,
+            cfg.max_seqs,
+            cfg.max_qlen,
+            cfg.max_seq_len,
+            cfg.block_table_width,
+            float(weight_scale),
         )
+        return out
 
     cta_target, parts = 1, 1
     if schedule is not None:
