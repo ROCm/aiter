@@ -97,6 +97,39 @@ class Mxfp6MoeWeights:
     w1_bytes: int
     w2_bytes: int
 
+    def __post_init__(self):
+        # the kernels read raw pointers: a layer is checked once, when it is made
+        _check_layer(self)
+
+
+def _check_layer(w: Mxfp6MoeWeights) -> None:
+    """Raises ValueError unless w's four tensors are one prepared layer of its shape
+    and formats, on one device."""
+    _check_formats(w.a_fmt, w.w_fmt)
+    E, H, I = w.experts, w.model_dim, w.inter_dim
+    tensors = (w.w1_frags, w.w1_scales, w.w2_frags, w.w2_scales)
+    ok = E > 0 and H > 0 and I > 0 and H % 128 == 0 and I % 128 == 0
+    if ok:
+        shapes, bn1, bn2 = _layer_shapes(E, H, I, w.a_fmt)
+        ok = (
+            tuple(t.shape for t in tensors) == shapes
+            and (w.slab_n1, w.slab_n2) == (bn1, bn2)
+            and tuple(t.dtype for t in tensors) == (torch.uint8, torch.int32) * 2
+            and all(t.is_contiguous() for t in tensors)
+        )
+    if not ok:
+        raise ValueError(
+            "w1_frags, w1_scales, w2_frags and w2_scales must be one prepared layer of "
+            f"{E} experts, hidden {H} and inter {I} for {w.a_fmt} activations (slabs "
+            f"{w.slab_n1} / {w.slab_n2}), got "
+            + ", ".join(f"{t.dtype} {tuple(t.shape)}" for t in tensors)
+        )
+    # get_device(): the index, -1 on the CPU
+    if len({t.get_device() for t in tensors}) != 1:
+        raise ValueError(
+            "w1_frags, w1_scales, w2_frags and w2_scales must be on one device"
+        )
+
 
 def _layer_shapes(E: int, H: int, I: int, a_fmt: str):
     """(shapes of w1_frags, w1_scales, w2_frags, w2_scales; slab_n1, slab_n2) of a
@@ -531,22 +564,7 @@ def _layer(w1, w2, w1_scale, w2_scale, a_fmt: str, w_fmt: str) -> Mxfp6MoeWeight
             "MXFP6 weights take w1_scale and w2_scale, the w1_scales and w2_scales "
             "of the prepared layer"
         )
-    ok = w1.dim() == 5 and w2.dim() == 5
-    if ok:
-        E, H, I = w1.shape[0], 128 * w1.shape[2], 128 * w2.shape[2]
-        ok = E > 0 and H > 0 and I > 0
-    if ok:
-        shapes, bn1, bn2 = _layer_shapes(E, H, I, a_fmt)
-        ok = (
-            (w1.shape, w1_scale.shape, w2.shape, w2_scale.shape) == shapes
-            and w1.dtype == w2.dtype == torch.uint8
-            and w1_scale.dtype == w2_scale.dtype == torch.int32
-            and w1.is_contiguous()
-            and w2.is_contiguous()
-            and w1_scale.is_contiguous()
-            and w2_scale.is_contiguous()
-        )
-    if not ok:
+    if w1.dim() != 5 or w2.dim() != 5:
         raise ValueError(
             "w1, w1_scale, w2 and w2_scale must be the w1_frags, w1_scales, w2_frags "
             "and w2_scales of one prepared layer (Mxfp6MoeWeights), got "
@@ -554,10 +572,9 @@ def _layer(w1, w2, w1_scale, w2_scale, a_fmt: str, w_fmt: str) -> Mxfp6MoeWeight
                 f"{t.dtype} {tuple(t.shape)}" for t in (w1, w1_scale, w2, w2_scale)
             )
         )
-    # get_device(): the index, -1 on the CPU
-    dev = w1.get_device()
-    if not (dev == w2.get_device() == w1_scale.get_device() == w2_scale.get_device()):
-        raise ValueError("w1, w2, w1_scale and w2_scale must be on one device")
+    # the rest of the layer is checked when it is made (Mxfp6MoeWeights)
+    E, H, I = w1.shape[0], 128 * w1.shape[2], 128 * w2.shape[2]
+    _, bn1, bn2 = _layer_shapes(E, H, I, a_fmt)
     return Mxfp6MoeWeights(
         experts=E,
         model_dim=H,

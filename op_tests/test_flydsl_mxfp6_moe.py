@@ -969,6 +969,20 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
         }
         for name, kw in refusals.items():
             got[f"{name} refused"] = _refused(call, **kw)
+        # a layer is checked when it is made: the kernels read its raw pointers
+        bad_layers = {
+            "w1_scales on the CPU": {"w1_scales": st.w1_scales.cpu()},
+            "truncated w2_scales": {"w2_scales": st.w2_scales[:, :-1]},
+            "int64 w1_scales": {"w1_scales": st.w1_scales.long()},
+            "strided w2_frags": {
+                "w2_frags": _empty(*st.w2_frags.shape[:-1], 2 * 1536)[..., ::2]
+            },
+            "another slab width": {"slab_n1": 2 * st.slab_n1},
+        }
+        for name, fields in bad_layers.items():
+            got[f"a layer with {name} refused"] = _refused(
+                dataclasses.replace, st, **fields
+            )
         # the launchers read raw pointers: they refuse a view, not copy it
         got["strided ids refused by the router"] = _raises(
             ValueError,
