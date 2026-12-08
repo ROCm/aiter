@@ -2753,11 +2753,12 @@ def run_batch_prefill_kv_blockscale(
     return profile_result
 
 
-# mha_batch_prefill_func runs a FlyDSL kernel on gfx950 for bf16/fp16 linear KV with the
-# SGLang page table, at these head dims (aiter/ops/flydsl/fmha_kernels.py,
+# mha_batch_prefill_func runs a FlyDSL kernel on gfx950 for bf16/fp16 and fp8 per-tensor
+# linear KV with the SGLang page table, at these head dims (aiter/ops/flydsl/fmha_kernels.py,
 # flydsl_mha_batch_prefill). (num_qo_heads, num_kv_heads): MHA and GQA 4.
 _FLYDSL_BATCH_PREFILL_HEAD_DIMS = (64, 128, 256)
 _FLYDSL_BATCH_PREFILL_HEADS = ((8, 8), (8, 2))
+_FLYDSL_BATCH_PREFILL_QUANTS = ("none", "pertensor")
 
 
 @contextlib.contextmanager
@@ -2804,11 +2805,14 @@ def test_batch_prefill_flydsl(
     head_dim,
     causal,
     dtype,
+    quant,
     return_lse,
 ):
     """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_BATCH_PREFILL=1) on the call
     SGLang makes: linear KV ([slots, Hk, D] at page 1), shuffled pages, SGLang 1D table,
-    per-sequence lengths. Each candidate must have run its own backend."""
+    per-sequence lengths. quant="pertensor" quantizes Q, K and V to fp8 with one descale
+    each (dtype is the bf16 output's) and grades against the dequantized inputs. Each
+    candidate must have run its own backend."""
     torch.manual_seed(19378)
     qo_lens = build_qo_lens(batch_size, qo_len)
     kv_lens = build_kv_lens(batch_size, kv_len, qo_lens)
@@ -2817,19 +2821,39 @@ def test_batch_prefill_flydsl(
     kv = build_paged_kv_cache(
         batch_size, kv_len, page_size, num_kv_heads, head_dim, kv_lens, -5, 5, dtype
     )
-    k_cache, v_cache = split_kv_pages(kv["kv_data"])
+    kv_data, q_ref, kv_ref, ref_dtype = kv["kv_data"], q, kv["kv_data_fp32"], dtype
+    kwargs = {
+        "causal": causal,
+        "kv_last_page_lens": kv["kv_last_page_len_cpu"].cuda(),
+        "return_lse": return_lse,
+    }
+    if quant == "pertensor":
+        # V at half of K's range, so that swapped K and V descales show.
+        kv_ref = kv_ref * torch.tensor([1.0, 0.5], device="cuda").view(1, 2, 1, 1, 1)
+        fp8_max = torch.finfo(dtypes.fp8).max
+        q_descale = (q.abs().amax().float() / fp8_max).reshape(1)
+        kv_descale = kv_ref.abs().amax(dim=(0, 2, 3, 4)) / fp8_max  # (k, v)
+        q = (q.float() / q_descale).to(dtypes.fp8)
+        kv_data = (kv_ref / kv_descale.view(1, 2, 1, 1, 1)).to(dtypes.fp8)
+        q_ref = q.float() * q_descale
+        kv_ref = kv_data.float() * kv_descale.view(1, 2, 1, 1, 1)
+        ref_dtype = torch.float32
+        kwargs.update(
+            q_descale=q_descale, k_descale=kv_descale[:1], v_descale=kv_descale[1:]
+        )
+    k_cache, v_cache = split_kv_pages(kv_data)
     if page_size == 1:
         k_cache, v_cache = k_cache.squeeze(1), v_cache.squeeze(1)
     ref = build_reference_output(
-        q,
+        q_ref,
         q_indptr_cpu,
-        kv["kv_data_fp32"],
+        kv_ref,
         kv["kv_indices_cpu"],
         kv["kv_indptr_cpu"],
         kv["kv_last_page_len_cpu"],
         num_kv_heads,
         head_dim,
-        dtype,
+        ref_dtype,
         causal,
         0.0,
         return_lse=return_lse,
@@ -2845,11 +2869,6 @@ def test_batch_prefill_flydsl(
         int(qo_lens.max()),
         int(kv_lens.max()),
     )
-    kwargs = {
-        "causal": causal,
-        "kv_last_page_lens": kv["kv_last_page_len_cpu"].cuda(),
-        "return_lse": return_lse,
-    }
 
     total_flops = sum(
         flops(1, sq, sk, head_dim, head_dim, num_qo_heads, num_kv_heads, causal)
@@ -2857,17 +2876,25 @@ def test_batch_prefill_flydsl(
     )
     # Q in, O out, and the K/V rows the sequences use.
     total_bytes = (
-        2 * q.numel() + 2 * int(kv_lens.sum()) * num_kv_heads * head_dim
-    ) * q.element_size()
+        q.numel() * (q.element_size() + dtype.itemsize)
+        + 2 * int(kv_lens.sum()) * num_kv_heads * head_dim * q.element_size()
+    )
 
-    rtol, atol = get_tolerances(dtype)
+    # fp8: P is rounded to e4m3 (relative error up to 2**-4) before the PV product, as in
+    # CK, while the reference keeps it in fp32.
+    rtol, atol = (6e-2, 6e-2) if quant == "pertensor" else get_tolerances(dtype)
     candidates = {"flydsl": "0", "ck": "1"}
     # CK is no candidate where it fails on gfx950 with HIP 7.15: its page-16 causal kernel
     # gives intermittent wrong output (should_skip_rocm72_issue matches ROCm 7.2 only), and
     # its hd64 kernel can raise a GPU memory access fault at every page size (page 16 at
     # seqlen 1024, page 1 at seqlen 4096, intermittently page 1024 causal bf16 MHA in CI;
     # bf16 and fp16, MHA and GQA). The fault kills the process, so the whole file fails.
-    if (page_size == 16 and causal) or head_dim == 64:
+    # CK builds no fp8 kernel with the LSE.
+    if (
+        (page_size == 16 and causal)
+        or head_dim == 64
+        or (quant == "pertensor" and return_lse)
+    ):
         del candidates["ck"]
     ret = {"gfx": get_gfx_runtime()}
     for name, disable in candidates.items():
@@ -2880,6 +2907,7 @@ def test_batch_prefill_flydsl(
         assert (served[0] > 0) == (
             name == "flydsl"
         ), f"{name}: the FlyDSL kernel served {served[0]} calls"
+        assert out.dtype == dtype, f"{name}: output dtype {out.dtype}"
         err = checkAllclose(
             o_ref.to(dtypes.fp32),
             out.to(dtypes.fp32),
@@ -2925,16 +2953,37 @@ def test_batch_prefill_flydsl_gate():
         "indices": torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
         "kv_last_page_lens": torch.tensor([128], dtype=torch.int32, device="cuda"),
     }
+    one = torch.ones(1, device="cuda")
+    q8, k8 = q.to(dtypes.fp8), k.to(dtypes.fp8)
+    fp8 = {"q": q8, "k": k8, "v": k8, "q_descale": one, "k_descale": one}
+    # fp8 hd256 page 64 with a power-of-two GQA ratio: the C++ dispatch's ASM kernel.
+    asm_fp8 = {
+        "q": torch.randn(sq, hq, 256, device="cuda").to(dtypes.fp8),
+        "k": torch.randn(sk // 64, 64, hk, 256, device="cuda").to(dtypes.fp8),
+        "indptr": torch.tensor([0, sk // 64], dtype=torch.int32, device="cuda"),
+        "indices": torch.arange(sk // 64, dtype=torch.int32, device="cuda"),
+        "kv_last_page_lens": torch.tensor([64], dtype=torch.int32, device="cuda"),
+        "q_descale": one,
+        "k_descale": one,
+        "v_descale": one,
+    }
+    asm_fp8["v"] = asm_fp8["k"]
     assert gate() is not None, "the FlyDSL gate declined a supported call"
     _, lse = gate(return_lse=True)
     assert lse.shape == (hq, sq) and lse.dtype == torch.float32
     # The ASM kernel has no LSE.
     assert gate(return_lse=True, **page128) is not None
+    assert gate(v_descale=one, **fp8).dtype == torch.bfloat16
     declined = {
         "soft cap": gate(logits_soft_cap=30.0),
         "sink": gate(sink_size=4),
         "window": gate(window_size=(64, -1)),
-        "fp8": gate(q_descale=torch.ones(1, device="cuda")),
+        "descales with bf16": gate(q_descale=one, k_descale=one, v_descale=one),
+        "fp8 without v descale": gate(**fp8),
+        "fp8 kv_block_descale": gate(
+            q=q8, k=k8, v=k8, q_descale=one, kv_block_descale=one.expand(sk, hk, 2)
+        ),
+        "asm fp8 hd256 page 64": gate(**asm_fp8),
         "vllm block table": gate(block_table=indptr.view(1, -1)),
         # Every workgroup reads one page id before it checks its length.
         "empty page table": gate(
@@ -4322,18 +4371,23 @@ if __name__ == "__main__":
                 head_dim,
                 causal,
                 dtype,
+                quant,
                 return_lse,
             )
-            for page_size, causal, dtype, (hq, hk), head_dim, return_lse in (
+            for page_size, causal, dtype, quant, (hq, hk), head_dim, return_lse in (
                 itertools.product(
                     args.pagesize,
                     args.causal,
                     args.dtype,
+                    _FLYDSL_BATCH_PREFILL_QUANTS,
                     _FLYDSL_BATCH_PREFILL_HEADS,
                     _FLYDSL_BATCH_PREFILL_HEAD_DIMS,
                     args.return_lse,
                 )
             )
+            # fp8 has a bf16 output, and its hd256 page 64 goes to the ASM kernel.
+            if quant == "none"
+            or (dtype == torch.bfloat16 and (head_dim, page_size) != (256, 64))
         ]
         aiter.logger.info(
             "FlyDSL vs CK batch prefill (markdown):\n%s",

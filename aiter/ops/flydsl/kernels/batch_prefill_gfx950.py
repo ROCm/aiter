@@ -3,7 +3,8 @@
 """FlyDSL batch-prefill (paged KV) forward for gfx950.
 
 Same contract as ``aiter.mha_batch_prefill_func`` for the subset SGLang hits by
-default: bf16/fp16, linear KV cache (3D ``[slots, Hk, D]`` page 1, or 4D
+default: bf16/fp16, or fp8 (e4m3fn) Q/K/V with per-tensor descales and a bf16 output,
+linear KV cache (3D ``[slots, Hk, D]`` page 1, or 4D
 ``[pages, page_size, Hk, D]``), SGLang 1D page table (``kv_indptr`` counts pages,
 ``kv_page_indices`` holds page ids), bottom-right causal, GQA, optionally the softmax LSE
 (natural log, ``[Hq, total_q]``). The launch wrapper and its feature gate are
@@ -18,7 +19,10 @@ Algorithm:
   * S^T = K Q^T and O^T = V^T P^T, so each lane holds the scores / output of
     exactly one query row (lane % M) and the softmax state never moves between
     lanes except for the row max / sum over the 64 / M lanes sharing a row;
-  * online softmax in base 2.
+  * online softmax in base 2;
+  * fp8: the q and k descales fold into the softmax scale and the v descale into the
+    output scale; P enters the PV MFMA in fp8 at 2**FP8_P_SHIFT times its value, and l
+    carries the same factor.
 """
 
 import functools
@@ -31,20 +35,22 @@ from flydsl.expr import as_ir_value, const_expr, gpu, ptrtoint, range_constexpr,
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from .tensor_shim import torch_to_fx_dtype
+
 LOG2E = math.log2(math.e)
 LN2 = math.log(2.0)
 WAVE = 64
 NUM_WAVES = 4
 THREADS = NUM_WAVES * WAVE
-LANE_K = (
-    8  # A/B operand elements per lane of gfx950 16x16x32 and 32x32x16 bf16/f16 MFMA
-)
+LANE_K = 8  # A/B operand elements per lane of the 16x16x32 and 32x32x16 MFMAs
 # Lazy rescale threshold (log2 units). At 0 a tile rescales whenever a row gets a new max,
 # which is bit-identical to eager rescaling: the row's top P is exactly 1.0 in bf16. 8 is
 # 1-3% faster but leaves the top P rounded while l sums it unrounded, up to 1.6x CK's error.
+# fp8 relies on 0: a larger threshold lets P exceed the fp8 range.
 RESCALE_LOG2 = 0.0
-
-_ELEM = {torch.bfloat16: fx.BFloat16, torch.float16: fx.Float16}
+# fp8 P is rounded at 2**FP8_P_SHIFT times its softmax value: the row's top P is 256, exact
+# in e4m3, and probabilities down to 2**-14 stay in e4m3's normal range.
+FP8_P_SHIFT = 8.0
 
 
 @functools.cache
@@ -63,10 +69,12 @@ def build_batch_prefill(
     D = head_dim
     GROUP = num_heads // num_kv_heads
     PAGE = page_size
-    elem = _ELEM[dtype]
-    out_elem = elem
+    FP8 = dtype == torch.float8_e4m3fn
+    elem = torch_to_fx_dtype(dtype)
+    out_elem = fx.BFloat16 if FP8 else elem
     VEC = 128 // elem.width  # elements per 16-byte global load / LDS DMA chunk
     TR_N = 64 // elem.width  # keys per lane of a 64-bit transposed LDS read of V
+    P_SHIFT = FP8_P_SHIFT if FP8 else 0.0
     BLOCK_M, BLOCK_N = block_m, block_n
     M = BLOCK_M // NUM_WAVES  # MFMA M = N, also the query rows of one wave
     assert M in (16, 32)
@@ -84,12 +92,27 @@ def build_batch_prefill(
     assert BLOCK_N % KD == 0 and BLOCK_N * CHUNKS % THREADS == 0
     SCALE_LOG2E = softmax_scale * LOG2E
     RED_SHIFTS = [s for s in (16, 32) if s >= M]
+    R4 = 4 * GROUPS if ACC >= 8 else M  # key distance of PV operand slots e and e + 4
 
     def swz(x):
         """XOR key of LDS row x (x < SWZ): x rotated left by one bit."""
         if isinstance(x, int):
             return ((x << 1) | (x >> (SWZ_BITS - 1))) & (SWZ - 1)
         return ((x << fx.Int32(1)) | (x >> fx.Int32(SWZ_BITS - 1))) & fx.Int32(SWZ - 1)
+
+    if FP8:
+        # An fp8 row is D bytes, so 256 / D rows share one 256-byte bank line: the key of
+        # row x is its line index, with bits 0 and 1 swapped at D = 128 so that the two
+        # neighbouring chunks a V^T read takes of rows {0..3, 8..11} + 4h differ above bit 0.
+        SWZ = 16
+        LINE_SHIFT = (256 // D).bit_length() - 1
+
+        def swz(x):
+            c = (lambda v: v) if isinstance(x, int) else fx.Int32
+            j = x >> c(LINE_SHIFT)
+            if D == 128:
+                j = (j & c(4)) | ((j & c(1)) << c(1)) | ((j >> c(1)) & c(1))
+            return j
 
     # LDS DMA lands lane i of a wave at base + 16 * i, so K / V rows are unpadded:
     # 16-byte chunk s of row r holds global chunk s ^ swz(r % SWZ). The rotation keeps
@@ -124,6 +147,9 @@ def build_batch_prefill(
         # ~0.5 us at the start of every workgroup on small grids).
         Lse: fx.Pointer,
         lse_s_head: fx.Int32,
+        QDescale: fx.Pointer,
+        KDescale: fx.Pointer,
+        VDescale: fx.Pointer,
     ):
         def gptr(base, off, ty, align):
             pt = fx.PointerType.get(
@@ -146,6 +172,9 @@ def build_batch_prefill(
 
         def load_i32(base, idx):
             return gload(base, idx, 1, fx.Int32)[0]
+
+        def load_f32(ptr):
+            return fx.Float32(gload(fx.Int64(ptrtoint(ptr)), 0, 1, fx.Float32)[0])
 
         def imin(a, b):
             return fx.Int32((a < b).select(a, b))
@@ -172,7 +201,7 @@ def build_batch_prefill(
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
 
-        tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans16_64b(), elem)
+        tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans(elem.width, 64), elem)
 
         def lds_load_tr(base, off):
             frag = fx.make_rmem_tensor(TR_N, elem)
@@ -293,20 +322,31 @@ def build_batch_prefill(
                 # completion; wait_asyncmark(n) waits for all but the last n groups.
                 rocdl.asyncmark()
 
-            # K read: row lm + b*M, chunk ks*KD/8 + h (disjoint bits), XOR swz(row).
-            k_lane = h ^ swz(lm % SWZ)
-            # ds_read_b64_tr_b16 within a 16-lane group: lane l16 addresses row R + l16 // 4,
-            # cols C + 4 * (l16 % 4) + [0..3], and receives col C + l16 of rows R + [0..3].
-            # Here R = key base + 4h and C = the group's 16 of this wave's M V^T rows, so the
-            # lane reads row key_base + y, chunk (dt*M/8 + v_chunk) ^ swz(row), half v_half.
-            y = h * 4 + l16 // 4
-            v_lane = ((lm // 16) * 2 + (l16 % 4) // 2) ^ swz(y % SWZ)
-            v_half = (l16 % 4) % 2 * 4
+            # K read: row lm + b*M, chunk ks*KD/VEC + h*LANE_K/VEC (disjoint bits) XOR
+            # swz(row), from element k_half of the chunk (fp8: two lanes per chunk).
+            k_lane = (h * LANE_K // VEC) ^ swz(lm % SWZ)
+            k_half = h * LANE_K % VEC
+            # 64-bit transposed V^T read within a 16-lane group: lane l16 addresses row
+            # R + e, e = l16 // (16 / TR_N), and TR_N elements from col (l16 % (16 / TR_N))
+            # * TR_N of the group's 16 V^T rows; it receives col l16 of the TR_N rows. Row e
+            # holds the key of PV operand slot e, R + (e // 4) * R4 + e % 4, R = key base +
+            # 4h. v_col is that col among the wave's M V^T rows, so the lane reads row
+            # key_base + y, chunk (dt*M/VEC + v_col/VEC) ^ swz(row), from element v_half.
+            e = l16 // (16 // TR_N)
+            y = h * 4 + e // 4 * R4 + e % 4
+            v_col = (lm // 16) * 16 + l16 % (16 // TR_N) * TR_N
+            v_lane = (v_col // VEC) ^ swz(y % SWZ)
+            v_half = v_col % VEC
 
             neg_inf = fx.Float32(float("-inf"))
             f_zero = fx.Float32(0.0)
             zero_acc = Vec.filled(ACC, 0.0, fx.Float32)
+            # Softmax scale in log2 units; fp8 folds the q and k descales in. The v descale
+            # is read here too: a read at the end costs every workgroup its latency (~2%).
             c_scale = fx.Float32(SCALE_LOG2E)
+            if const_expr(FP8):
+                c_scale = c_scale * load_f32(QDescale) * load_f32(KDescale)
+                v_descale = load_f32(VDescale)
             width = fx.Int32(WAVE)
 
             def row_reduce(x, op):
@@ -385,7 +425,8 @@ def build_batch_prefill(
                     s = zero_acc
                     for ks in range_constexpr(K_STEPS):
                         k_chunk = fx.Int32(ks * (KD // VEC)) ^ k_lane
-                        k_a = lds_load(k_lds, (lm + b * M) * D + k_chunk * VEC, LANE_K)
+                        k_off = (lm + b * M) * D + k_chunk * VEC + k_half
+                        k_a = lds_load(k_lds, k_off, LANE_K)
                         s = mfma(k_a, q_frag[ks], s)
                     for v in range_constexpr(ACC):
                         if const_expr(masked):
@@ -409,7 +450,10 @@ def build_batch_prefill(
                 o_acc = [Vec(o) for o in o_out]
                 m_new = fx.Float32(m_out)
                 l_new = fx.Float32(l_out)
-                neg_m = f_zero - fx.Float32((m_new == neg_inf).select(f_zero, m_new))
+                # fp8 P carries a 2**P_SHIFT factor.
+                neg_m = fx.Float32(P_SHIFT) - fx.Float32(
+                    (m_new == neg_inf).select(f_zero, m_new)
+                )
 
                 p = [
                     fx.Float32(fx.exp2(fx.math.fma(xi, c_scale, neg_m), fastmath="afn"))
@@ -469,6 +513,8 @@ def build_batch_prefill(
             rocdl.wait_asyncmark(0)
             l_sum = row_reduce(fx.Float32(results[1]), lambda a, b: a + b)
             inv = fx.Float32((l_sum > f_zero).select(fx.Float32(1.0) / l_sum, f_zero))
+            if const_expr(FP8):
+                inv = inv * v_descale
             inv4 = Vec.from_elements([inv], fx.Float32).broadcast_to(4)
 
             o_off = fx.Int64(q_beg + q_row) * fx.Int64(o_s_tok) + fx.Int64(
@@ -476,12 +522,13 @@ def build_batch_prefill(
             ) * fx.Int64(o_s_head)
             if q_ok:
                 if const_expr(return_lse):
-                    # m is the row max in log2 units, so LSE = m ln 2 + ln l; -inf for a
-                    # row that sees no key, as CK. Every lane of the row stores the same
-                    # value: a branch to one lane cost ~1 us (4%) on small grids.
+                    # m is the row max in log2 units and l carries P's 2**P_SHIFT, so
+                    # LSE = (m - P_SHIFT) ln 2 + ln l; -inf for a row that sees no key, as
+                    # CK. Every lane of the row stores the same value: a branch to one lane
+                    # cost ~1 us (4%) on small grids.
+                    m_fin = fx.Float32(results[0]) - fx.Float32(P_SHIFT)
                     lse = (l_sum > f_zero).select(
-                        fx.Float32(results[0]) * fx.Float32(LN2) + fx.log(l_sum),
-                        neg_inf,
+                        m_fin * fx.Float32(LN2) + fx.log(l_sum), neg_inf
                     )
                     lse_off = fx.Int64(head) * fx.Int64(lse_s_head) + fx.Int64(
                         q_beg + q_row
@@ -523,6 +570,9 @@ def build_batch_prefill(
         num_q_tiles: fx.Int32,
         Lse: fx.Pointer,
         lse_s_head: fx.Int32,
+        QDescale: fx.Pointer,
+        KDescale: fx.Pointer,
+        VDescale: fx.Pointer,
         batch: fx.Int32,
         stream: fx.Stream,
     ):
@@ -548,6 +598,9 @@ def build_batch_prefill(
             num_q_tiles,
             Lse,
             lse_s_head,
+            QDescale,
+            KDescale,
+            VDescale,
         ).launch(
             grid=(num_heads, fx.Int64(num_q_tiles), fx.Int64(batch)),
             block=(THREADS, 1, 1),
