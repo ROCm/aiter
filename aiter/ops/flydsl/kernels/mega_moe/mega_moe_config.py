@@ -2545,13 +2545,24 @@ def _tune_v41_flash_ep8_a4w4_large(
     return config
 
 
+# Smallest EP8 V4.1-Flash A8W4 large-input bucket whose GEMM1 runs K-half-major (_tune_v41_flash_ep8_a8w4_large).
+_V41_FLASH_EP8_A8W4_KHALF_MIN_BUCKET = 8192
+
+
 def _tune_v41_flash_ep8_a8w4_large(
     config: MegaMoEConfig, bucket: int, mtpr: int
 ) -> MegaMoEConfig:
     """A8W4 EP8 DeepSeek-V4.1-Flash large-input kernel on top of _tune_v41_flash_ep8_large: the smallest capacity
     takes the A4W4 decode tune of its buckets (_tune_v41_flash_ep8_a4w4_large, its in-kernel shared expert
     included), measured on gfx950 on recorded decode routing and uniform routing at 630 and 720 rows a rank.
+
+    From 8192 tokens the GEMM1 K-steps run K-half-major (khalf_pipe, as the EP8 V4-Pro A8W4 tune). Measured on
+    gfx950 at bs = MTPR 8192 / 16384 / 32768 (8 ranks; uniform, zipf 1.0 and hot-expert routing, 3 alternating
+    rounds; outputs unchanged bit for bit): 0.980x (0.974-0.985x a point, every round below 1.0). A4W4 gained
+    0.996x (not taken); the 128-row GEMM2 units of mode 1 (unit128 1, against the tune's mode 2) lost 1.015x.
     """
+    if bucket >= _V41_FLASH_EP8_A8W4_KHALF_MIN_BUCKET:
+        return replace(config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True))
     if mtpr > 1024 or bucket >= EP8_PREFILL_MIN_BUCKET:
         return config
     config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)

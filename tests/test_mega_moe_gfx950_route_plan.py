@@ -829,9 +829,9 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 
 # The EP8 V4.1-Flash fused configs (_tune_v41_flash_ep8_small / _large). On a mismatch the assertion shows the
 # current table. Pinned with the ring GEMM cores at every small-input bucket and the per-bucket table
-# (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens.
+# (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens; repinned with the A8W4 K-half GEMM1 from 8192 tokens.
 _V41EP8_FUSED_DIGEST = (
-    "417b6f141936df6499b8bb0aea97c7a22c02c166b02438385184d8f234eff2bc"
+    "93b73dfb618f79e7f84daced3f3db00a81396808a59c7d65df62b6012351cc10"
 )
 
 
@@ -1530,10 +1530,13 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                                 config.fused_stage1,
                                 shared_fused=reference.fused_stage1.shared_fused,
                                 shared_kernel_16ths=16,
+                                khalf_pipe=False,
                             ),
                         )
                         == reference
                     ), (mtpr, bucket)
+                    # A8W4 GEMM1 runs K-half-major from 8192 tokens.
+                    assert config.fused_stage1.khalf_pipe == (bucket >= 8192), (mtpr, bucket)
                     assert config.fused_stage1.plan_spread == prefill
                     assert config.fused_stage2.unit128 == (2 if prefill else 0)
                     assert not config.fused_stage2.ret_merge
