@@ -10,6 +10,7 @@ import torch
 
 import aiter
 import aiter.fused_moe as fused_moe_module
+import aiter.moev2.segments.flydsl as flydsl_segment
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import cktile_moe_stage2, get_2stage_cfgs
 from aiter.jit.utils.chip_info import get_gfx
@@ -181,6 +182,168 @@ def test_mxfp4_takeover_requires_both_weights_shuffled():
     assert _stage_backend(meta.stage2) == "cktile"
 
 
+# SiLU with bf16 activations and MXFP4 weights has no CK2stages instance, and
+# CK-Tile's stage 2 needs inter_dim % 256 == 0: on gfx950 it runs on the a16w4
+# FlyDSL kernels in either gate/up layout (Qwen3-30B-A3B: 384 at TP2, 768 at TP1).
+@_SKIP
+@pytest.mark.parametrize("inter_dim", [384, 512, 768])
+@pytest.mark.parametrize(
+    ("gate_mode", "gate_up_interleave"),
+    [
+        (GateMode.SEPARATED, False),
+        (GateMode.SEPARATED, None),
+        (GateMode.INTERLEAVE, True),
+        (GateMode.INTERLEAVE, None),
+    ],
+    ids=["separated", "separated-untagged", "interleave", "interleave-untagged"],
+)
+def test_mxfp4_silu_bf16_dispatches_to_a16w4_flydsl(
+    monkeypatch, inter_dim, gate_mode, gate_up_interleave
+):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    try:
+        meta = _dispatch(
+            model_dim=2048,
+            inter_dim=inter_dim,
+            activation=ActivationType.Silu,
+            gate_mode=gate_mode,
+            gate_up_interleave=gate_up_interleave,
+        )
+    finally:
+        get_2stage_cfgs.cache_clear()
+    assert meta.stage1.func is fused_moe_module._flydsl_stage1_wrapper
+    assert meta.stage2.func is fused_moe_module._flydsl_stage2_wrapper
+    assert meta.stage1.keywords["kernelName"].startswith("flydsl_moe1_abf16_wfp4_")
+    assert meta.stage2.keywords["kernelName"].startswith("flydsl_moe2_abf16_wfp4_")
+    assert meta.stage1.keywords["activation"] == ActivationType.Silu
+    assert meta.stage1.keywords["gate_mode"] == gate_mode.value
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    ("gfx", "kwargs"),
+    [
+        ("gfx942", {}),
+        ("gfx950", {"q_dtype_a": dtypes.fp4x2}),
+        ("gfx950", {"q_dtype_a": dtypes.fp8, "gate_mode": GateMode.INTERLEAVE}),
+        ("gfx950", {"gate_up_interleave": True}),
+        ("gfx950", {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": False}),
+        ("gfx950", {"both_weights_shuffled": False}),
+        ("gfx950", {"dtype": dtypes.fp16}),
+    ],
+    ids=[
+        "gfx942",
+        "a4w4",
+        "a8w4",
+        "separated-mode-interleaved-tag",
+        "interleave-mode-separated-tag",
+        "half-shuffled",
+        "fp16-output",
+    ],
+)
+def test_mxfp4_silu_keeps_route_outside_a16w4(monkeypatch, gfx, kwargs):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    try:
+        meta = _dispatch(model_dim=2048, activation=ActivationType.Silu, **kwargs)
+    finally:
+        get_2stage_cfgs.cache_clear()
+    stage1_kn = getattr(meta.stage1, "keywords", {}).get("kernelName", "")
+    assert not str(stage1_kn).startswith("flydsl_moe1_abf16_")
+    assert "gate_mode" not in getattr(meta.stage1, "keywords", {})
+
+
+class _Stage(Exception):
+    pass
+
+
+# Stage 1 of the a16w4 port reads bf16 A and stage 2 its bf16 sorted intermediate:
+# neither operand may be quantized to MXFP4 on the way.
+@_SKIP
+@pytest.mark.parametrize("gate_mode", [GateMode.SEPARATED, GateMode.INTERLEAVE])
+def test_silu_a16w4_keeps_both_operands_bf16(monkeypatch, gate_mode):
+    experts, topk, model_dim, inter_dim, tokens, block_m = 4, 2, 256, 256, 4, 32
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    seen = {}
+    sorted_size = experts * block_m
+
+    def stage1(a1, *args, a1_scale=None, **kwargs):
+        seen["stage1"] = (a1.dtype, tuple(a1.shape), a1_scale)
+        seen["gate_mode"] = kwargs.get("gate_mode")
+        return torch.zeros((sorted_size, inter_dim), dtype=dtypes.bf16)
+
+    def stage2(a2, *args, a2_scale=None, **kwargs):
+        seen["stage2"] = (a2.dtype, tuple(a2.shape), a2_scale)
+        raise _Stage
+
+    monkeypatch.setattr(fused_moe_module, "_flydsl_stage1_wrapper", stage1)
+    monkeypatch.setattr(fused_moe_module, "_flydsl_stage2_wrapper", stage2)
+    get_2stage_cfgs.cache_clear()
+    hidden, w1, w2, weights, ids = _a16w4_call_tensors(
+        tokens=tokens,
+        experts=experts,
+        topk=topk,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+    )
+    try:
+        with pytest.raises(_Stage):
+            fused_moe_module.fused_moe_2stages(
+                hidden,
+                w1,
+                w2,
+                topk,
+                ids,
+                weights,
+                ids,
+                ids,
+                torch.empty_like(hidden),
+                True,
+                block_m,
+                activation=ActivationType.Silu,
+                quant_type=QuantType.per_1x32,
+                q_dtype_a=dtypes.bf16,
+                q_dtype_w=dtypes.fp4x2,
+                gate_mode=gate_mode.value,
+            )
+    finally:
+        get_2stage_cfgs.cache_clear()
+    assert seen["stage1"] == (dtypes.bf16, (tokens, model_dim), None)
+    assert seen["gate_mode"] == gate_mode.value
+    assert seen["stage2"] == (dtypes.bf16, (sorted_size, inter_dim), None)
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    ("call", "why"),
+    [
+        ({"bias1": torch.zeros((4, 512))}, "per-expert bias"),
+        ({"expert_mask": torch.ones(4, dtype=torch.int32)}, "expert-parallel"),
+    ],
+    ids=["bias", "ep"],
+)
+def test_silu_a16w4_rejects_what_the_kernels_cannot_run(monkeypatch, call, why):
+    # _a16w4_flydsl_route reads the arch through its own module.
+    monkeypatch.setattr(flydsl_segment, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    hidden, w1, w2, weights, ids = _a16w4_call_tensors(tokens=4)
+    with pytest.raises(NotImplementedError, match=f"SiLU is not supported: {why}"):
+        fused_moe_module._fused_moe_impl(
+            hidden,
+            w1,
+            w2,
+            weights,
+            ids,
+            activation=ActivationType.Silu.value,
+            quant_type=QuantType.per_1x32.value,
+            quant_dtype_a=dtypes.bf16,
+            dtype=dtypes.bf16,
+            **call,
+        )
+
+
 @_SKIP
 @pytest.mark.parametrize(
     "kernel_name2",
@@ -289,6 +452,21 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
         "flydsl",
     )
     assert meta.block_m == A16W4_ROW["block_m"]
+
+
+# Only gfx950 SiLU calls keep A in bf16, so only they may run an abf16 row.
+@_SKIP
+@pytest.mark.parametrize(("gfx", "n_discards"), [("gfx950", 0), ("gfx942", 1)])
+def test_a16w4_flydsl_tuned_row_serves_silu_on_gfx950(monkeypatch, gfx, n_discards):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: gfx)
+    meta, discarded = _dispatch_tuned(
+        monkeypatch, A16W4_ROW, activation=ActivationType.Silu
+    )
+    assert len(discarded) == n_discards
+    stage1_kn = getattr(meta.stage1, "keywords", {}).get("kernelName", "")
+    assert (stage1_kn == A16W4_ROW["kernelName1"]) == (n_discards == 0)
+    if n_discards:
+        assert "SiLU on gfx950" in discarded[0]
 
 
 @_SKIP
@@ -631,10 +809,10 @@ def _fallback_rows_with_kn1_prefix(fallback, *prefixes):
 # _flydsl_stage1_wrapper parses tile parameters from the kernel name and compiles
 # with the caller's activation, so tuned FlyDSL rows can serve cross-activation
 # fallback matches — but only for activations whose operand preparation matches
-# the row's A dtype. For abf16 rows that is Swiglu and SiTUv2 (the two bf16
-# passthrough preps); other activations are discarded by get_2stage_cfgs. A
-# supported caller can still violate the sorting layout (block_size_M vs the
-# row's block_m).
+# the row's A dtype. For abf16 rows that is Swiglu, SiTUv2 and, on gfx950, SiLU
+# (the bf16 passthrough preps); other activations are discarded by
+# get_2stage_cfgs. A supported caller can still violate the sorting layout
+# (block_size_M vs the row's block_m).
 @_SKIP
 @pytest.mark.parametrize(
     ("block_size_M", "want_discards"),
@@ -698,12 +876,11 @@ def _fallback_lookup(monkeypatch, token, activation, **kwargs):
     return meta, _a16w4_discards(warnings)
 
 
-# The a16w4 stage 1 launches with w_layout="standard" and no bias argument for
-# every activation, so a cross-activation fallback match must be rejected when
-# the caller's weights are interleaved -- and kept when the layout matches.
-# A SiLU caller is rejected outright: the a16w4 operand preparation keeps A in
-# bf16 only for SiTUv2 and re-routed Swiglu, so a SiLU match would hand packed
-# fp4x2 A + e8m0 scales to the bf16 stage-1 wrapper.
+# The a16w4 stage 1 launches tuned rows with w_layout="standard" and no bias
+# argument for every activation, so a cross-activation fallback match must be
+# rejected when the caller's weights are interleaved -- and kept when the layout
+# matches. A gfx950 SiLU caller keeps the row too: its operand preparation keeps
+# A in bf16, as for SiTUv2 and re-routed Swiglu.
 @_SKIP
 @pytest.mark.parametrize(
     ("activation", "call", "want_discards", "want_msg"),
@@ -715,9 +892,20 @@ def _fallback_lookup(monkeypatch, token, activation, **kwargs):
             1,
             "bias or interleaved",
         ),
-        (ActivationType.Silu, {}, 1, "supports only Swiglu and SiTUv2"),
+        (ActivationType.Silu, {}, 0, None),
+        (
+            ActivationType.Silu,
+            {"gate_up_interleave": True, "gate_mode": GateMode.INTERLEAVE},
+            1,
+            "bias or interleaved",
+        ),
     ],
-    ids=["situv2-plain-kept", "situv2-interleave-discarded", "silu-plain-discarded"],
+    ids=[
+        "situv2-plain-kept",
+        "situv2-interleave-discarded",
+        "silu-plain-kept",
+        "silu-interleave-discarded",
+    ],
 )
 def test_fallback_cross_activation_match_validates_layout(
     monkeypatch, activation, call, want_discards, want_msg
