@@ -423,6 +423,8 @@ jobs:
     needs: [ci-gate, check-signal, prechecks, ci_config]
     runs-on: aiter-gfx1100
     continue-on-error: true
+    permissions:
+      contents: read
     env:
       BASE_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_CACHE_DIR: ${{ github.workspace }}/.triton-cache
@@ -434,13 +436,14 @@ jobs:
       options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video --shm-size 32g --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Triton JIT cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .triton-cache
           key: triton-RDNA3-${{ github.sha }}
@@ -484,7 +487,7 @@ jobs:
       - name: Upload benchmark results
         if: ${{ success() && github.event_name != 'push' }}
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: flash-attention-triton-benchmark-RDNA3
           path: |
