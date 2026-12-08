@@ -950,7 +950,8 @@ def _get_config(
     backend: str = "triton",
 ):
     cfg_dir = resolve_config_dir("attention", "MHA", backend=backend)
-    config = load_config_json(f"{cfg_dir}/DEFAULT.json")
+    cfg_file = "bf16.json" if backend == "gluon" else "DEFAULT.json"
+    config = load_config_json(f"{cfg_dir}/{cfg_file}")
     fwd_cfg = config["fwd"]
     has_dropout_or_fp32 = enable_dropout or dtype == torch.float32
     # TODO: pe + dropout is not tuned on every arch.
