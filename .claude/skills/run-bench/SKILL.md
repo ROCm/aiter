@@ -65,10 +65,22 @@ To add a model suite, see the `add-bench-suite` skill.
 
 - Shapes are one rank of the V4.1-Flash DEP4 recipe (EP4 + DP attention, 64 heads
   a rank); token counts are per rank.
-- `mega_moe` rows come in pairs: `default` is bench_mega_moe.py's own setup,
-  `recipe` adds the recipe's MegaMoE environment (fp4 dispatch wire, S1F, compact
-  route, IOD-local weights). It needs four GPUs, and mori main: with the 1111
-  image's mori (47df0dad) the default (stage 1 unfused) rows hang.
+- The main model's token axis (GEMM M, MoE / Mega MoE tokens a rank, MLA
+  decode batch) is decode steps of 1, 8, 16, 32, 64, 96, 112, 128, 256 and 512
+  sequences x 6 DSpark rows (capture-ladder points; c2560 on D16 runs at 112,
+  672 tokens) plus a lone token, then prefill chunks 4096/8192/16384. topk and
+  score_qk_fp4 decode, and the LM heads, take those sequences. MLA decode
+  sweeps every KV pool at 8 / 112 / 512 sequences and 4K/16K/64K rows at the
+  rest. The prefill-only sweeps (MLA prefill, topk / score_qk_fp4 prefill) keep
+  their own tiers.
+- `mega_moe` runs only the recipe's S1F+Mega on the fp4 wire (base+Mega, stage 1
+  unfused, is disabled for now; with the 1111 image's mori 47df0dad it hangs,
+  so it needs mori main). It needs four GPUs. The recipe environment sets no
+  `AITER_S1F_MAX_RECV`: aiter main leaves EP4 top-6 uncapped, so every tier runs
+  `s1f_stage1_*` as the P and D servers do (a 4096 / 6144 cap sent 4096+ back to
+  dispatch + GEMM1). Known gap: `AITER_MOE_LOC=1` (IOD-local expert weights,
+  `_loc_` kernels in production) is not on aiter main, so it is set to mirror
+  the recipe but has no effect; the rows run without IOD-local weights.
 - MLA decode / prefill run bf16 (opus, triton) and v41_fp4 (asm) at 64 heads.
   Decode adds the DSpark draft layers' bf16 opus call: 5 rows a sequence, each
   over its sequence's 128-row window plus the 5 block rows; `batch` is

@@ -239,7 +239,9 @@ SUITE_OPS = {
             "op": "mega_moe",
             "shape": (
                 "EP4 over 4 GPUs: 384 experts, top-6, hidden 5120, inter 2304, "
-                "40 layers. base+Mega and the recipe's S1F+Mega on an fp4 wire."
+                "40 layers. The recipe's S1F+Mega on an fp4 wire, uncapped S1F "
+                "receive (stage 1 fused at every tier). Without IOD-local "
+                "weights: AITER_MOE_LOC is not on aiter main."
             ),
             "dtype": "a4w4_mxfp4",
             "ut": "op_tests/multigpu_tests/bench_mega_moe.py under torchrun x4",
@@ -252,7 +254,9 @@ SUITE_OPS = {
                 "64 query heads (DP attention), head dim 512, one KV head. "
                 "KV pool = compressed history (1K..64K tokens at ratio 2 or 1, "
                 "512..65536 rows); each token reads its top-512 plus a 128-token "
-                "window. DSpark draft table: 5 rows a sequence (batch = seqs x 5, "
+                "window. Decode batch = sequences x 6 (1, 8, 16 .. 512 sequences "
+                "plus a lone token): every pool at 8 / 112 / 512 sequences, "
+                "4K/16K/64K rows at the rest. DSpark draft table: 5 rows a sequence (batch = seqs x 5, "
                 "seqs = ATOM's capture ladder 1..8, 16..512), each reading its "
                 "sequence's last 128 target rows "
                 "from a 133-row ring a sequence plus the 5 block rows. The "
@@ -285,7 +289,8 @@ SUITE_OPS = {
             "shape": (
                 "32 index heads, dim 128. Full layers (ratio 2) and candidate "
                 "layers, one table a mode: prefill 16384 rows as 1 or 2 sequences "
-                "at 16K..128K contexts; decode batch 64 and 256 at MTP 1 and 6, "
+                "at 16K..128K contexts; decode batch 1, 8, 16 .. 512 sequences at "
+                "MTP 1 and 6, "
                 "16K/64K/128K contexts. Candidate rows that re-read their pages "
                 "from L2 (prefill, MTP 6) show TFLOPS only."
             ),
@@ -298,7 +303,7 @@ SUITE_OPS = {
             "op": "topk",
             "shape": (
                 "k=512, stable, indices only. Prefill rows of causal length; "
-                "decode batch x 6 rows over 16384 (candidate) and 20480 (full "
+                "decode sequences (1, 8, 16 .. 512) x 6 rows over 16384 (candidate) and 20480 (full "
                 "layer) columns. Rows are 2-D, not packed as ATOM passes them."
             ),
             "dtype": "fp32 scores",
@@ -312,7 +317,8 @@ SUITE_OPS = {
                 "(N, K): attention wqkv_a 1792x5120, wq_b 32768x1280, wo_b "
                 "5120x8192; indexer wq_b 4096x1280; shared expert gate_up "
                 "4608x5120 and w2 5120x2304; DSpark main_proj 5120x15360. "
-                "M = tokens a rank."
+                "M = tokens a rank: decode steps (sequences x 6, 1..3072) and "
+                "prefill 4096/8192/16384."
             ),
             "dtype": "fp8 e4m3 A and W, e8m0 scales 1x32 (A) and 32x32 (W), bf16 out",
             "ut": (

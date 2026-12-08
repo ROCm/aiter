@@ -94,18 +94,22 @@ same thing to every op:
                     contexts; prefill: 16384 rows as a batch of 1..8 sequences
                     at 16K..128K contexts, which does not follow the variable.
                     See _SCORE_QK_FP4_SUITES.
-    --dsv41 moe,    tokens/rank, powers of 2 up to 16384.
-    mega_moe
-    --dsv41         the same plus 384/768/1536 (decode at max-num-seqs
-    mla_v4_*        64/128/256, 6 tokens a sequence); decode stops at 2048.
-                    KV pools 512..65536 rows. See _DSV41_TOKENS, _DSV41_MLA_POOLS.
+    --dsv41 GEMMs,  tokens/rank: decode steps of 1, 8, 16, 32, 64, 96, 112,
+    moe, mega_moe   128, 256 and 512 sequences x 6 DSpark rows plus a lone
+                    token (1, 6, 48 .. 3072), and prefill 4096/8192/16384. The
+                    LM heads take those sequences instead and ignore the
+                    variable. See _DSV41_DECODE_SEQS, _DSV41_STEP_TOKENS,
+                    _DSV41_A16W16.
+    --dsv41         decode: the decode steps above, at every KV pool
+    mla_v4_*        (512..65536 rows) for 8 / 112 / 512 sequences and at
+                    4K/16K/64K rows for the rest; see _DSV41_MLA_DECODE_FULL.
+                    Prefill: powers of 2 up to 16384 plus 384/768/1536 at every
+                    pool. See _DSV41_TOKENS, _DSV41_MLA_POOLS.
                     The DSpark draft decode case takes ATOM's capture ladder
                     (1..8, 16..512) x 5 rows instead and runs in-process; see
                     _DSV41_DRAFT_SEQS.
-    --dsv41 GEMMs   the same tiers plus 576/672, the decode graphs of the PD
-                    c2560 trace; the LM heads take sequences 1..256 instead
-                    and ignore the variable. See _DSV41_GEMM_TOKENS,
-                    _DSV41_A16W16.
+    --dsv41 topk,   decode: the decode sequences above (rows = seqs x 6);
+    score_qk_fp4    prefill as for mla_v4_prefill / score_qk_fp4.
     --dsr1 moe,     per-GPU decode batch up to 16384, plus 1536, the recipe's
     mla_decode      max_num_seqs; MoE starts at 4, MLA decode at 1. See
                     _DSR1_MOE_BATCH and _DSR1_BATCH.
@@ -543,6 +547,14 @@ _SCORE_QK_KV_LENGTHS = (
 )
 
 
+# DeepSeek-V4.1-Flash decode (DEP4, DSpark).
+# Decode sequences a rank: points of the CUDA graph capture ladder the main
+# model runs at (ATOM's default, see _DSV41_DRAFT_SEQS) up to max-num-seqs 512,
+# with the PD c2560 decode trace's 96 / 112. A decode step's target forward
+# verifies 1 + 5 DSpark tokens a sequence, so its tokens per rank are seqs x 6.
+_DSV41_DECODE_SEQS = (1, 8, 16, 32, 64, 96, 112, 128, 256, 512)
+_DSV41_VERIFY_ROWS = 6
+
 # score_qk_fp4 is the MXFP4 OPUS kernel for the same op, timed through its public
 # API as the model calls it (op_tests/test_pa_mqa_logits_mxfp4_opus.py: the op
 # picks its kernel; V4 decode passes one schedule a forward, built outside the
@@ -556,7 +568,8 @@ _SCORE_QK_KV_LENGTHS = (
 #            sequences each scoring its chunk of 16384 / batch rows that ends at
 #            the context.
 #   decode   each sequence scores its last MTP rows, 1 and 4 for V4, 1 and 6 for
-#            V4.1 (DSpark's verify depth), at a few batch tiers.
+#            V4.1 (DSpark's verify depth), at a few batch tiers (V4.1: its
+#            decode sequences, _DSV41_DECODE_SEQS).
 # A candidate row reads only the pages picked for it, and at MTP 6 and in prefill
 # a request's rows pick largely the same pages and re-read them from L2. The UT's
 # TB/s counts each row's reads, so for those candidate-layer rows it is no HBM
@@ -567,7 +580,12 @@ _SCORE_QK_FP4_DECODE_CTX = ("16384", "65536", "131072")
 # 16384 rows), and the decode MTP depths and batch tiers.
 _SCORE_QK_FP4_SUITES = {
     "dsv4": (("v4",), (1, 2, 4, 8), ("1", "4"), _tokens((16, 64, 256, 1024))),
-    "dsv41": (("v41-full", "v41-cand"), (1, 2), ("1", "6"), _tokens((64, 256))),
+    "dsv41": (
+        ("v41-full", "v41-cand"),
+        (1, 2),
+        ("1", "6"),
+        _tokens(_DSV41_DECODE_SEQS),
+    ),
 }
 # Was unset, which let the UT sweep its own 27-value default down to M=1. Two
 # reasons to set it. First, M here is the token count of one step, so the small
@@ -692,25 +710,35 @@ _MOE_CONFIG = {
 }
 # DeepSeek-V4.1-Flash on its DEP4 recipe (serve_dep4.sh: -tp 4 with expert
 # parallel and DP attention, 16384-token prefill chunks, DSpark verifying 6
-# tokens a sequence). Tokens per rank: powers of 2 up to the chunk, plus decode
-# at max-num-seqs 64/128/256, i.e. 384/768/1536.
+# tokens a sequence). The prefill-only sweeps (mla_v4_prefill, prefill topk)
+# take tokens per rank as powers of 2 up to the chunk, plus 384/768/1536.
 _DSV41_TOKENS = _tokens(tuple(sorted({*(1 << i for i in range(15)), 384, 768, 1536})))
-# Decode never carries more than 256 x 6 tokens a rank.
-_DSV41_DECODE_TOKENS = tuple(t for t in _DSV41_TOKENS if t <= 2048)
-# MoE and Mega MoE sweep powers of 2 only.
-_DSV41_MOE_TOKENS = _tokens(tuple(1 << i for i in range(15)))
+# The main model's token axis: decode steps (seqs x 6, plus a lone token) and
+# prefill chunks. GEMM M, MoE / Mega MoE tokens a rank and the MLA decode batch.
+_DSV41_DECODE_TOKENS = _tokens(
+    (1, *(_DSV41_VERIFY_ROWS * s for s in _DSV41_DECODE_SEQS))
+)
+_DSV41_STEP_TOKENS = _tokens(
+    (1, *(_DSV41_VERIFY_ROWS * s for s in _DSV41_DECODE_SEQS), 4096, 8192, 16384)
+)
 # 384 routed experts over EP4; the recipe keeps the shared expert out of the MoE.
 _DSV41_MOE_CONFIG = {
     "experts": 96,
-    "tokens": _DSV41_MOE_TOKENS,
+    "tokens": _DSV41_STEP_TOKENS,
     "topk": 6,
     "model_dim": 5120,
     "inter_dim": 2304,
     "activation": "silu",
     "use_bias": False,
 }
-# What the recipe adds on top of bench_mega_moe.py's defaults; its
-# AITER_S1F_MAX_RECV is 4096, 6144 past max-num-seqs 128.
+# What the recipe (serve_dep4.sh, prefill and decode alike) adds on top of
+# bench_mega_moe.py's defaults. No AITER_S1F_MAX_RECV: aiter main bounds the
+# stage-1 fused receive itself (s1f_ctl.s1f_max_recv, uncapped at EP4 top-6),
+# so every tier runs S1F as the servers do. Aiter main no longer reads the
+# S1F_BLOCK_RUNS / ANY_TILE / TDM_COMPACT_ROUTE_* values (they are its built-in
+# defaults now), and has no AITER_MOE_LOC (IOD-local expert weights) at all:
+# that one is kept to mirror the recipe but does nothing here, so these rows
+# run without the recipe's IOD-local weights.
 _DSV41_MEGA_RECIPE_ENV = {
     "MEGA_DISPATCH_WIRE": "fp4",
     "AITER_MEGA_S1F": "1",
@@ -721,11 +749,11 @@ _DSV41_MEGA_RECIPE_ENV = {
     "AITER_MOE_LOC": "1",
 }
 # Indexer top-k as ATOM calls it: k=512, stable, indices only. Decode rows are
-# batch x 6 (DSpark) over a candidate layer's 2048 x 8 = 16384 columns and a
+# sequences x 6 (DSpark) over a candidate layer's 2048 x 8 = 16384 columns and a
 # full layer's 40960-token context at ratio 2 (20480; score_qk's 32K/16K average).
 _DSV41_TOPK_K = 512
-_DSV41_TOPK_NEXT_N = 6
-_DSV41_TOPK_BATCH = _tokens((1, 2, 4, 8, 16, 32, 64, 128, 256))
+_DSV41_TOPK_NEXT_N = _DSV41_VERIFY_ROWS
+_DSV41_TOPK_BATCH = _tokens(_DSV41_DECODE_SEQS)
 _DSV41_TOPK_WIDTHS = (16384, 20480)
 # V4.1-Flash keeps all 64 heads on each rank; its MLA runs bf16 or fp4 KV.
 _DSV41_MLA_CASES = (
@@ -737,16 +765,15 @@ _DSV41_MLA_CASES = (
 _DSV41_MLA_POOLS = tuple(
     sorted({ctx // r for ctx in (1 << i for i in range(10, 17)) for r in (2, 1)})
 )
+# Decode sweeps every pool at 8 / 112 / 512 sequences (the smallest batch, the
+# c2560 trace's and max-num-seqs), and only these at its other batches.
+_DSV41_MLA_DECODE_FULL = (48, 672, 3072)
+_DSV41_MLA_DECODE_POOLS = (4096, 16384, 65536)
 _DSV41_MLA_TOPK = ("512",)
 # V4.1's dense GEMMs, at the shapes and through the entry points ATOM (950cbf58,
 # atom/models/deepseek_v41) runs them on one DEP4 rank. DP attention keeps all
 # 64 heads and the whole shared expert on every rank, so nothing here is
-# TP-sharded. M is the rank's token count: the suite's tiers plus 576 / 672,
-# the decode graphs (96 / 112 sequences x 6 DSpark rows) the PD c2560 decode
-# trace ran at.
-_DSV41_GEMM_TOKENS = _tokens(
-    tuple(sorted({*(1 << i for i in range(15)), 384, 576, 672, 768, 1536}))
-)
+# TP-sharded. M is the rank's token count, _DSV41_STEP_TOKENS.
 # MXFP8 linears: FP8 e4m3 weights with 32x32 e8m0 block scales, activations
 # quantized per 1x32. ATOM calls aiter.gemm_a8w8_blockscale(isBpreshuffled=True)
 # on the (16, 16)-shuffled weight (atom/model_ops/blockscale.py
@@ -775,19 +802,19 @@ _DSV41_WO_A = (8, 1024, 4096)  # (groups, N, K)
 # (ATOM_DP_LM_HEAD_MODE=allgather gathers all 4 ranks' 6 rows a sequence and
 # projects onto 129280 / 4 = 32320 columns); DSpark's draft head reads the full
 # vocab for 5 rows a sequence.
-_DSV41_HEAD_SEQS = (1, 4, 16, 32, 64, 96, 112, 128, 256)
+_DSV41_HEAD_SEQS = _DSV41_DECODE_SEQS
 _DSV41_A16W16 = (
     # The router's GEMM. At M <= 16 ATOM runs its own fixed-order router GEMV
     # (atom/model_ops/deepseek_v41/router.py) instead, so those M stay out.
-    ("gate", 384, 5120, "bf16", tuple(m for m in _DSV41_GEMM_TOKENS if m > 16)),
-    ("indexer weights_proj", 32, 5120, "bf16", _DSV41_GEMM_TOKENS),
+    ("gate", 384, 5120, "bf16", tuple(m for m in _DSV41_STEP_TOKENS if m > 16)),
+    ("indexer weights_proj", 32, 5120, "bf16", _DSV41_STEP_TOKENS),
     # The ratio-2 compressor's fused [wkv; wgate], FP32 out (layers 2, 8, 14),
     # and the ratio-1 compressor's wkv (layer 20).
-    ("compressor wkv_gate", 1024, 5120, "fp32", _DSV41_GEMM_TOKENS),
-    ("compressor wkv", 512, 5120, "bf16", _DSV41_GEMM_TOKENS),
+    ("compressor wkv_gate", 1024, 5120, "fp32", _DSV41_STEP_TOKENS),
+    ("compressor wkv", 512, 5120, "bf16", _DSV41_STEP_TOKENS),
     # The index key from the compressed latent: its M is the compressed rows
     # of the step, which the token count only bounds.
-    ("indexer wk", 128, 512, "bf16", _DSV41_GEMM_TOKENS),
+    ("indexer wk", 128, 512, "bf16", _DSV41_STEP_TOKENS),
     (
         "lm_head (DP-sharded)",
         32320,
@@ -1802,7 +1829,7 @@ def run_a8w8_blockscale(args):
                 sys.executable,
                 "op_tests/test_gemm_a8w8_blockscale.py",
                 "-m",
-                *map(str, _DSV41_GEMM_TOKENS),
+                *map(str, _DSV41_STEP_TOKENS),
                 "-nk",
                 *(f"{n},{k}" for n, k in _DSV41_A8W8_NK),
                 "--ck_preshuffle",
@@ -2078,7 +2105,7 @@ def run_a8w8_bmm(args):
         fused = batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported(
             tuple(w_scale.shape), n, k
         )
-        for m in _DSV41_GEMM_TOKENS:
+        for m in _DSV41_STEP_TOKENS:
             row = {"data_init": data_init, "scale_init": scale_init, "M": m}
             row.update({"batch": groups, "N": n, "K": k})
             flops = 2.0 * m * groups * n * k
@@ -2189,11 +2216,12 @@ def run_mega_moe(args):
     base_mega = ("base+Mega", ("--stage2_fused", "both"), {})
     if args.suite == "dsv41":
         shape = ("5120", "2304", "40")
-        tokens_list = _DSV41_MOE_TOKENS
+        tokens_list = _DSV41_STEP_TOKENS
         quants = (("a4w4_mxfp4", "0"),)
         configs = (
+            # base_mega (stage 1 unfused) is disabled for --dsv41 for now.
             # Stage 1 unfused needs mori main: 47df0dad (1111 image) hangs here.
-            base_mega,
+            # base_mega,
             (
                 "recipe S1F+Mega fp4 wire",
                 (
@@ -2247,8 +2275,6 @@ def run_mega_moe(args):
     ) in itertools.product(tokens_list, quants, configs, data_inits):
         init_label = data_init or "native-default"
         case_env = {**env, "AITER_FORCE_A8W4": force_a8w4, **config_env}
-        if config_env:
-            case_env["AITER_S1F_MAX_RECV"] = "6144" if tokens > 768 else "4096"
         _run_child(
             f"mega_moe (tokens/rank={tokens}, {quant}, {label}, "
             f"init={init_label}, seed={args.seed})",
@@ -2798,17 +2824,26 @@ def run_mla_v4_decode(args):
         )
 
     if args.suite == "dsv41":
+        full = [n for n in _DSV41_DECODE_TOKENS if n in _DSV41_MLA_DECODE_FULL]
+        few = [n for n in _DSV41_DECODE_TOKENS if n not in full]
         for prec, backends in _DSV41_MLA_CASES:
-            run_ep_case(
-                "V4.1",
-                _DSV41_MLA_POOLS,
-                _DSV41_MLA_TOPK,
-                _MLA_V41_ASM_HEADS,
-                (prec,),
-                backends,
-                f"mla_v4 decode (V4.1, H64, {prec}, top-512 + window 128)",
-                batches=_DSV41_DECODE_TOKENS,
-            )
+            # One child per pool set; the report merges the two same-name tables.
+            for batches, pools in (
+                (full, _DSV41_MLA_POOLS),
+                (few, _DSV41_MLA_DECODE_POOLS),
+            ):
+                if not batches:
+                    continue
+                run_ep_case(
+                    "V4.1",
+                    pools,
+                    _DSV41_MLA_TOPK,
+                    _MLA_V41_ASM_HEADS,
+                    (prec,),
+                    backends,
+                    f"mla_v4 decode (V4.1, H64, {prec}, top-512 + window 128)",
+                    batches=batches,
+                )
         with _keep_going("mla_v4_decode [DSpark draft]"):
             _run_dsv41_draft_mla(args)
         return
