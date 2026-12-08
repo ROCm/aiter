@@ -213,12 +213,12 @@ __device__ __forceinline__ void norm_row(const opus::u32x4_t (&xv)[C],
             s                      = __builtin_fmaf(v[1], v[1], s);
         }
     s = wave_reduce<float, Sum, WS, false>(s, Sum{});
-    opus::fp32x2_t xw[C][4];
+    opus::fp32x2_t wf[C][4];
 #pragma unroll
     for(int i = 0; i < C; ++i)
 #pragma unroll
         for(int j = 0; j < 4; ++j)
-            xw[i][j] = bf16x2_to_f32(xv[i][j]) * bf16x2_to_f32(wv[i][j]);
+            wf[i][j] = bf16x2_to_f32(wv[i][j]);
     s             = wave_bcast<WS>(s, WS - 1);
     const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
     auto go       = opus::make_gmem(out, nbytes);
@@ -228,7 +228,12 @@ __device__ __forceinline__ void norm_row(const opus::u32x4_t (&xv)[C],
         opus::u32x4_t o;
 #pragma unroll
         for(int j = 0; j < 4; ++j)
-            o[j] = f32x2_to_bf16x2(xw[i][j] * r);
+        {
+            // (x * r) * w, as fused_qk_rmsnorm_kernel: x * w first overflows to inf for |x| near the bf16 maximum,
+            // which r = 0 (an overflowing sum of squares) turns into NaN
+#pragma clang fp reassociate(off)
+            o[j] = f32x2_to_bf16x2((bf16x2_to_f32(xv[i][j]) * r) * wf[i][j]);
+        }
         go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * WS + lane) * 16, 0, opus::number<kStoreSC1>{});
     }
 }
