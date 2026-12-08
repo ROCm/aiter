@@ -3453,8 +3453,11 @@ def build_gemm_a8w4_tdm_task(
                                 )
 
             # -- Shared LDS -> global --
-            # Unlike standalone GEMM, fused quant also uses a TDM output store.
-            flush_lds_store(fx.Int32(fx.ptrtoint(base_ptr)) + fx.Int32(wave) * 4)
+            # Preserve native STREAM's production LDS-to-TDM handoff below.
+            # The standalone workaround writes scratch at the arena head,
+            # where native G1 keeps its packed payload and scales.
+            if const_expr(not native_stream):
+                flush_lds_store(fx.Int32(fx.ptrtoint(base_ptr)) + fx.Int32(wave) * 4)
             # dscnt-only barrier: the store reads LDS, not the e8m0 scales still
             # in flight, so their storecnt wait moves past the store below.
             if const_expr(stage1_quant_out and stage1_act):

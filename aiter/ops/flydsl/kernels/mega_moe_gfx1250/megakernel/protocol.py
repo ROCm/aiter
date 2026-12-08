@@ -524,7 +524,7 @@ def gemm_queue(kc, n_mt):
     the rank's total units)."""
     COMPACT, DEFER_SC, EPR = kc.COMPACT, kc.DEFER_SC, kc.EPR
     SCATTER_ASYNC = kc.SCATTER_ASYNC
-    EPR_CH, G, GATE_P, GATE_R, H = kc.EPR_CH, kc.G, kc.GATE_P, kc.GATE_R, kc.H
+    EPR_CH, G, H = kc.EPR_CH, kc.G, kc.H
     MT_PER_E, N1, NT1, NT2 = kc.MT_PER_E, kc.N1, kc.NT1, kc.NT2
     POLL_SL, TM, addr_ctl = kc.POLL_SL, kc.TM, kc.addr_ctl
     alive, arg_a2, arg_a2_scale = kc.alive, kc.arg_a2, kc.arg_a2_scale
@@ -538,7 +538,7 @@ def gemm_queue(kc, n_mt):
     PSH = 8 if kc.STREAM else 0
     meta2_holder, par, ready1_holder = kc.meta2_holder, kc.par, kc.ready1_holder
     ready2_holder, rsrc_ctl, spin_end = kc.ready2_holder, kc.rsrc_ctl, kc.spin_end
-    spin_fail, wait_gate = kc.spin_fail, kc.wait_gate
+    spin_fail = kc.spin_fail
     STREAM, npes = kc.STREAM, kc.npes
     SUB, TILE_CAP = kc.SUB, kc.TILE_CAP
     peer_va, rank = kc.peer_va, kc.rank
@@ -778,14 +778,6 @@ def gemm_queue(kc, n_mt):
                 wait_tiles(i)
 
             set_meta1((e_, rows), a_ready1)
-
-            def a_ready1():
-                # The rows of every rank have landed (CTA 0 saw
-                # every src_done): only A owners wait, the W1
-                # prologue streams meanwhile.
-                wait_gate(GATE_P if COMPACT else GATE_R, GATE_STRIDE, 7)
-
-            set_meta1((e_, rows), a_ready1)
             # G2 C lies outside its input arena but aliases G1 input.
             # Every wave retires its previous scatter before G1 writes
             # any LDS; G2-to-G2 keeps the existing deferred restage.
@@ -833,17 +825,8 @@ def gemm_queue(kc, n_mt):
             e_, mt_idx, rows, n = order_expert(v, G2_ITEMS_PER_M, kc.GM2)
             i = mt_idx
             n = g2_queue + n * fx.Int32(4)
-            # GEMM2's epilogue loads its rows' rowmap pairs before
-            # a_ready: every wave waits for the m-tile's flags first
-            # (set long since, but by another CTA's GEMM1 item).
-            # The narrow delayed-rowmap task instead acquires G1
-            # ready and crosses its original input join first. G1
-            # publication already includes dispatch rowmap readiness.
-            # GEMM2's epilogue loads its rows' rowmap pairs before
-            # a_ready, and compact / EARLY start the queue before
-            # the peers' rows land: every wave waits for them
-            # first. Once open, the gate costs one load per item.
-            wait_gate(GATE_P if COMPACT else GATE_R, GATE_STRIDE, 7)
+            # Delayed rowmap reads follow the GEMM1-ready input join, whose
+            # publication already includes this m-tile's dispatch readiness.
 
             def a_ready(i=i):
                 rdy_w = fx.Int32(CTL_G1 + G1_READY) + i * fx.Int32(G1_STRIDE)
