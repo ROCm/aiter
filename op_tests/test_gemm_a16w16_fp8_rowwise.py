@@ -1,220 +1,205 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""fp8 GEMMs with per-token x per-channel scales through `tgemm.mm`.
+"""Dispatch-only regressions for fp8 GEMMs with per-token x per-channel scales.
 
-Checks, on the shapes of `model_configs/muse_spark_open_mi350p_bf16_tuned_gemm.csv`:
+Numerical acceptance and timing are in ``test_gemm_a16w16.py -t fp8_rowwise``.
+This file checks only which backend and row ``tgemm.mm`` takes:
 
-1. correctness against `torch._scaled_mm` at every M of ``--ms``, whichever row
-   or default the lookup picks;
-2. the three per-channel scale layouts (``[N]``, ``[N, 1]``, ``[1, N]``) give
-   one result, and per-tensor scales, which the hipBLASLt rows were not tuned
-   for, a correct one;
-3. on gfx950 with 128 CUs, the tuned M rows resolve to their hipBLASLt solution
-   where the installed hipBLASLt runs the row's kernel at its index (else to any
-   other candidate), and a lookup for 256 CUs does not see them;
-4. a row whose kernel name the installed hipBLASLt does not run at its index
-   falls back to the default.
+1. with an in-test table holding a real hipBLASLt fp8 solution: per-token x
+   per-channel scales run the row, per-tensor scales (the kernels were tuned in
+   hipBLASLt's vector scale mode) do not, a row whose kernel name the installed
+   hipBLASLt does not run at its index falls back, and a lookup for another CU
+   count does not see the row;
+2. with a deployment's table in ``AITER_CONFIG_GEMM_BF16``: every fp8
+   per-token x per-channel row for this GPU resolves to its row (or, when the
+   installed hipBLASLt runs another kernel at the row's index, to another
+   candidate), and is not used for per-tensor scales or another CU count.
+   Without ``AITER_CONFIG_GEMM_BF16`` this part is skipped.
 
-``--bench`` prints BF16, `torch._scaled_mm` and `tgemm.mm` times per shape and M.
+``AITER_CONFIG_GEMM_BF16`` replaces the default table and the ``model_configs/``
+scan. A deployment that wants to keep the default rows passes the default file
+and its own, separated by ``:``::
+
+    AITER_CONFIG_GEMM_BF16=aiter/configs/bf16_tuned_gemm.csv:<table>.csv \\
+        python op_tests/test_gemm_a16w16_fp8_rowwise.py
 """
 
-import argparse
 import csv
 import os
-import random
 import sys
+from unittest import mock
 
 import torch
-import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes
 from aiter import tuned_gemm as tg
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.test_common import run_perftest
 
-TABLE = os.path.join(
-    os.path.dirname(os.path.abspath(aiter.__file__)),
-    "configs",
-    "model_configs",
-    "muse_spark_open_mi350p_bf16_tuned_gemm.csv",
-)
-SHAPES = [(4608, 8192), (4096, 8192), (8192, 4096)]
-FP8 = "torch.float8_e4m3fn"
-BF16 = "torch.bfloat16"
+FP8 = str(dtypes.fp8)
+BF16 = str(dtypes.bf16)
+M, N, K = 64, 1024, 1024
 
 
-def table_rows():
-    """{(N, K): {M: (libtype, solidx, kernelName)}} of the tuned table."""
+def lookup(m, n, k, cu_num=None, per_tensor_scales=False):
+    cfg = tg.get_GEMM_A16W16_config(
+        m,
+        n,
+        k,
+        False,
+        FP8,
+        BF16,
+        True,
+        False,
+        get_gfx_runtime(),
+        cu_num,
+        per_tensor_scales,
+    )
+    return cfg["libtype"], int(cfg["solidx"])
+
+
+def operands(m, n, k):
+    torch.manual_seed(0)
+    xq, xs = aiter.pertoken_quant(
+        torch.randn(m, k, device="cuda", dtype=dtypes.bf16), quant_dtype=dtypes.fp8
+    )
+    wq, ws = aiter.pertoken_quant(
+        torch.randn(n, k, device="cuda", dtype=dtypes.bf16), quant_dtype=dtypes.fp8
+    )
+    return xq, xs, wq, ws
+
+
+def dispatched(xq, wq, scale_a, scale_b):
+    """(libtype, solidx) of the backend ``tgemm.mm`` runs."""
+    calls = []
+
+    def recorder(libtype, func):
+        def wrapper(inp, weights, solidx, *args, **kwargs):
+            calls.append((libtype, int(solidx)))
+            return func(inp, weights, solidx, *args, **kwargs)
+
+        return wrapper
+
+    sol_map = {lib: recorder(lib, func) for lib, func in tg.solMap.items()}
+    with mock.patch.dict(tg.solMap, sol_map):
+        tg.tgemm.mm(xq, wq, otype=dtypes.bf16, scale_a=scale_a, scale_b=scale_b)
+    return calls[-1]
+
+
+def check_in_test_table():
+    """Dispatch against an in-test table holding a real hipBLASLt solution."""
+    fails = 0
+    gfx, cu_num = get_gfx_runtime(), get_cu_num()
+    xq, xs, wq, ws = operands(M, N, K)
+    tg.hipb_create_extension()
+    sols = aiter.hipb_findallsols(
+        xq, wq.t(), out_dtype=dtypes.bf16, scaleA=xs, scaleB=ws.view(1, -1)
+    )
+    if not sols:
+        print("in-test table: skipped, hipBLASLt has no fp8 solution for the shape")
+        return 0
+    sol = int(sols[0])
+    name = aiter.getHipblasltKernelName(sol)
+    key = (gfx, cu_num, M, N, K, False, FP8, BF16, True, False)
+    cases = {
+        "a row the installed hipBLASLt runs": {"kernelName": name},
+        "a row naming another kernel at its index": {"kernelName": "not-this-kernel"},
+    }
+    for case, extra in cases.items():
+        row = {"libtype": "hipblaslt", "solidx": sol, "splitK": 0, **extra}
+        stale = extra["kernelName"] != name
+        table = {key: row}
+        with mock.patch.object(tg, "get_GEMM_A16W16_config_", lambda t=table: t):
+            tg.get_GEMM_A16W16_config.cache_clear()
+            tg._hipblaslt_solution_matches.cache_clear()
+            try:
+                expect = ("torch", 0) if stale else ("hipblaslt", sol)
+                checks = {
+                    "per-token x per-channel": (
+                        dispatched(xq, wq, xs, ws),
+                        expect,
+                    ),
+                    "per-tensor": (
+                        dispatched(xq, wq, xs.max().view(1), ws.max().view(1)),
+                        ("torch", 0),
+                    ),
+                    "another CU count": (
+                        lookup(M, N, K, cu_num=cu_num + 1),
+                        ("torch", 0),
+                    ),
+                }
+            finally:
+                tg.get_GEMM_A16W16_config.cache_clear()
+                tg._hipblaslt_solution_matches.cache_clear()
+        for what, (got, want) in checks.items():
+            if got != want:
+                fails += 1
+                print(f"FAIL in-test table, {case}, {what}: ran {got}, expected {want}")
+    print(f"in-test table (hipBLASLt solution {sol}): {fails} failures")
+    return fails
+
+
+def deployment_rows():
+    """fp8 per-token x per-channel rows for this GPU in AITER_CONFIG_GEMM_BF16."""
+    paths = [p for p in os.environ["AITER_CONFIG_GEMM_BF16"].split(os.pathsep) if p]
+    gfx, cu_num = get_gfx_runtime(), str(get_cu_num())
     rows = {}
-    with open(TABLE) as f:
-        for r in csv.DictReader(f):
-            rows.setdefault((int(r["N"]), int(r["K"])), {})[int(r["M"])] = (
-                r["libtype"],
-                int(r["solidx"]),
-                r["kernelName"],
-            )
+    for path in paths:
+        with open(path) as f:
+            for r in csv.DictReader(f):
+                if (r.get("gfx"), r["cu_num"], r["dtype"], r["outdtype"]) != (
+                    gfx,
+                    cu_num,
+                    FP8,
+                    BF16,
+                ) or r["scaleAB"] != "True":
+                    continue
+                if r["bias"] != "False" or r["bpreshuffle"] != "False":
+                    continue
+                key = (int(r["M"]), int(r["N"]), int(r["K"]))
+                rows[key] = (r["libtype"], int(r["solidx"]), r["kernelName"])
     return rows
 
 
-def default_ms():
-    ms = list(range(1, 521))
-    bounds = sorted({m for shape in table_rows().values() for m in shape})
-    edges = {b + d for b in bounds for d in (-1, 0, 1) if 1 <= b + d <= 8192}
-    rng = random.Random(0)
-    extra = {rng.randint(521, 8192) for _ in range(40)}
-    return sorted(set(ms) | {m for m in edges | extra if m > 520})
-
-
-def quantize(n, k, m_max, device):
-    torch.manual_seed(0)
-    w = torch.randn(n, k, device=device, dtype=dtypes.bf16)
-    wq, ws = aiter.pertoken_quant(w, quant_dtype=dtypes.fp8)  # ws: [N, 1]
-    x = torch.randn(m_max, k, device=device, dtype=dtypes.bf16)
-    xq, xs = aiter.pertoken_quant(x, quant_dtype=dtypes.fp8)  # xs: [M, 1]
-    return wq, ws, xq, xs
-
-
-def reference(xq, xs, wq, ws):
-    return torch._scaled_mm(
-        xq,
-        wq.t(),
-        scale_a=xs.view(-1, 1),
-        scale_b=ws.view(1, -1),
-        out_dtype=dtypes.bf16,
-    )
-
-
-def rel_err(out, ref):
-    return ((out.float() - ref.float()).abs().max() / ref.float().abs().max()).item()
-
-
-def lookup(m, n, k, cu_num=None):
-    return tg.get_GEMM_A16W16_config(
-        m, n, k, False, FP8, BF16, True, False, get_gfx_runtime(), cu_num
-    )
-
-
-def check_correctness(ms, tol):
-    fails = 0
-    for n, k in SHAPES:
-        wq, ws, xq_all, xs_all = quantize(n, k, max(ms), "cuda")
-        # An exact match (error 0.0) must not compare M against None.
-        worst = (-1.0, 0)
-        for m in ms:
-            xq, xs = xq_all[:m], xs_all[:m]
-            out = tg.tgemm.mm(xq, wq, otype=dtypes.bf16, scale_a=xs, scale_b=ws)
-            err = rel_err(out, reference(xq, xs, wq, ws))
-            worst = max(worst, (err, m))
-            if not err <= tol:  # also a NaN error
-                fails += 1
-                print(f"FAIL N={n} K={k} M={m}: max relative error {err:.3e}")
-        print(f"N={n} K={k}: {len(ms)} M, worst {worst[0]:.3e} at M={worst[1]}")
-        # One result whatever the per-channel scale's layout.
-        for m in (1, 8, 80, 160, 1000):
-            xq, xs = xq_all[:m], xs_all[:m]
-            outs = [
-                tg.tgemm.mm(xq, wq, otype=dtypes.bf16, scale_a=xs, scale_b=s)
-                for s in (ws, ws.view(-1), ws.view(1, -1))
-            ]
-            if not all(torch.equal(outs[0], o) for o in outs[1:]):
-                fails += 1
-                print(f"FAIL N={n} K={k} M={m}: scale_b layouts disagree")
-            # Per-tensor scales must not run a kernel tuned for vector scales.
-            sa, sb = xs.max().view(1), ws.max().view(1)
-            out = tg.tgemm.mm(xq, wq, otype=dtypes.bf16, scale_a=sa, scale_b=sb)
-            ref = torch._scaled_mm(
-                xq, wq.t(), scale_a=sa, scale_b=sb, out_dtype=dtypes.bf16
-            )
-            err = rel_err(out, ref)
-            if not err <= tol:
-                fails += 1
-                print(f"FAIL N={n} K={k} M={m}: per-tensor relative error {err:.3e}")
-    return fails
-
-
-def check_lookup():
-    if get_gfx_runtime() != "gfx950" or get_cu_num() != 128:
-        print(f"lookup checks skipped: {get_gfx_runtime()} with {get_cu_num()} CUs")
+def check_deployment_table():
+    if not os.environ.get("AITER_CONFIG_GEMM_BF16"):
+        print(
+            "deployment table: skipped, AITER_CONFIG_GEMM_BF16 is not set "
+            "(pass the default table and yours, separated by ':')"
+        )
+        return 0
+    rows = deployment_rows()
+    if not rows:
+        print(
+            f"deployment table: skipped, no fp8 per-token x per-channel rows for "
+            f"{get_gfx_runtime()} with {get_cu_num()} CUs in AITER_CONFIG_GEMM_BF16"
+        )
         return 0
     fails = 0
-    for (n, k), sols in table_rows().items():
-        for m, (libtype, sol, name) in sols.items():
-            cfg = lookup(m, n, k)
-            picked = (cfg["libtype"], int(cfg["solidx"]))
-            if libtype != "hipblaslt" or tg._hipblaslt_solution_matches(sol, name):
-                ok = picked == (libtype, sol)
-            else:
-                # The installed hipBLASLt runs another kernel at this index.
-                ok = picked != (libtype, sol)
-            if not ok:
-                fails += 1
-                print(f"FAIL N={n} K={k} M={m}: picked {cfg}, row has {libtype} {sol}")
-            other = lookup(m, n, k, cu_num=256)
-            if (
-                libtype == "hipblaslt"
-                and other.get("libtype") == "hipblaslt"
-                and int(other["solidx"]) == sol
-            ):
-                fails += 1
-                print(f"FAIL N={n} K={k} M={m}: a 256-CU lookup picked the 128-CU row")
-    # A row naming another kernel than this hipBLASLt runs at its index.
-    n, k = SHAPES[0]
-    m = min(m for m, (lib, _, _) in table_rows()[(n, k)].items() if lib == "hipblaslt")
-    real = tg.getHipblasltKernelName
-    try:
-        tg.getHipblasltKernelName = lambda solidx: "not-this-kernel"
-        tg._hipblaslt_solution_matches.cache_clear()
-        tg.get_GEMM_A16W16_config.cache_clear()
-        cfg = lookup(m, n, k)
-        if cfg["libtype"] == "hipblaslt":
+    other_cu = get_cu_num() + 1
+    for (m, n, k), (libtype, sol, name) in sorted(rows.items()):
+        row = (libtype, sol)
+        usable = libtype != "hipblaslt" or tg._hipblaslt_solution_matches(sol, name)
+        picked = lookup(m, n, k)
+        if (picked == row) != usable:
             fails += 1
-            print(f"FAIL: a row with a stale kernel name was used: {cfg}")
-    finally:
-        tg.getHipblasltKernelName = real
-        tg._hipblaslt_solution_matches.cache_clear()
-        tg.get_GEMM_A16W16_config.cache_clear()
-    print(f"lookup checks: {fails} failures")
+            print(f"FAIL N={n} K={k} M={m}: picked {picked}, row has {row}")
+        if libtype != "hipblaslt":
+            continue
+        for what, got in (
+            ("per-tensor scales", lookup(m, n, k, per_tensor_scales=True)),
+            (f"{other_cu} CUs", lookup(m, n, k, cu_num=other_cu)),
+        ):
+            if got == row:
+                fails += 1
+                print(f"FAIL N={n} K={k} M={m}: a lookup for {what} picked {row}")
+    print(f"deployment table ({len(rows)} rows): {fails} failures")
     return fails
-
-
-def bench(ms):
-    print("N K M | bf16 us | _scaled_mm us | tgemm.mm us | libtype solidx")
-    for n, k in SHAPES:
-        wq, ws, xq_all, xs_all = quantize(n, k, max(ms), "cuda")
-        w = torch.randn(n, k, device="cuda", dtype=dtypes.bf16)
-        x = torch.randn(max(ms), k, device="cuda", dtype=dtypes.bf16)
-        for m in ms:
-            xq, xs = xq_all[:m], xs_all[:m]
-            _, t_bf16 = run_perftest(F.linear, x[:m], w, testGraph=True)
-            _, t_ref = run_perftest(reference, xq, xs, wq, ws, testGraph=True)
-            _, t_tg = run_perftest(
-                tg.tgemm.mm,
-                xq,
-                wq,
-                otype=dtypes.bf16,
-                scale_a=xs,
-                scale_b=ws,
-                testGraph=True,
-            )
-            cfg = lookup(m, n, k)
-            print(
-                f"{n} {k} {m} | {t_bf16:.1f} | {t_ref:.1f} | {t_tg:.1f} | "
-                f"{cfg['libtype']} {cfg['solidx']}"
-            )
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--ms", type=lambda s: [int(v) for v in s.split(",")])
-    p.add_argument("--tol", type=float, default=1e-3)
-    p.add_argument("--bench", action="store_true")
-    args = p.parse_args()
-    if args.bench:
-        bench(args.ms or [8, 16, 32, 64, 80, 96, 128, 160, 256, 512, 1024, 2774])
-        return 0
-    fails = check_correctness(args.ms or default_ms(), args.tol) + check_lookup()
+    fails = check_in_test_table() + check_deployment_table()
     print("PASS" if not fails else f"FAIL: {fails}")
     return 1 if fails else 0
 
