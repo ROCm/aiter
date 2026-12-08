@@ -2369,11 +2369,12 @@ _SITU_QUANT_TUNED_FILE = (
     / "configs/model_configs/kimik3_a8w8_mxscale_situ_quant_tuned.csv"
 )
 # Untuned M: rows by tile_m, all fitting K = 7168 (generic kernels, tile_n 128;
-# the 96 / 128 rows were the fastest of the candidates timed at M 96 / 112).
+# the fastest of the candidates timed at M 64, 96, 112 and 144 / 160).
 _SITU_QUANT_DEFAULTS = (
     (64, "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x256_mw2_nw2_nb4_sk2_cm1_cn2_fsk"),
     (96, "flydsl_mxfp8_128_bpreshuffle_wmma_t96x128x256_mw2_nw2_nb4_sk2_cm1_cn4_fsk"),
     (128, "flydsl_mxfp8_128_bpreshuffle_wmma_t128x128x256_mw2_nw2_nb4_sk2_cm1_cn4_fsk"),
+    (160, "flydsl_mxfp8_128_bpreshuffle_wmma_t160x128x256_mw2_nw2_nb3_sk2_cm1_cn4_fsk"),
 )
 
 
