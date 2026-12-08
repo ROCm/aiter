@@ -75,7 +75,11 @@ To add a model suite, see the `add-bench-suite` skill.
   sequences x 5. It runs in-process (`pa_sparse_prefill_opus`, ATOM's entry)
   so `run_perftest` rotates input copies; the UT child re-reads cached inputs
   and came out ~30% fast. Production drafts at the DP-max batch padded to the
-  capture ladder: the c2560 decode trace's 93-101 sequences ran at 112.
+  capture ladder, so the table sweeps that ladder (ATOM's default: 1..8, then
+  every 16 to 512). Seqs a rank = the sequences decoding on it (at most
+  concurrency / D DP ranks, capped by max-num-seqs; requests in prefill or KV
+  transfer do not count), rounded up the ladder over the DP max: c2560 on D16
+  allows 160 a rank, the trace held 93-101 and ran at 112.
 - The GEMM ops call the entry points ATOM calls, so the tuned tables pick the
   kernels a server runs: `a8w8_blockscale` is every MXFP8 linear (32x32 e8m0
   weight scales) through the UT's bpreshuffle call, `a8w8_bmm` the attention's

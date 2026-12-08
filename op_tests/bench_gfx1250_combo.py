@@ -99,8 +99,9 @@ same thing to every op:
     --dsv41         the same plus 384/768/1536 (decode at max-num-seqs
     mla_v4_*        64/128/256, 6 tokens a sequence); decode stops at 2048.
                     KV pools 512..65536 rows. See _DSV41_TOKENS, _DSV41_MLA_POOLS.
-                    The DSpark draft decode case takes sequences 1..256 x 5
-                    rows instead and runs in-process; see _DSV41_DRAFT_SEQS.
+                    The DSpark draft decode case takes ATOM's capture ladder
+                    (1..8, 16..512) x 5 rows instead and runs in-process; see
+                    _DSV41_DRAFT_SEQS.
     --dsv41 GEMMs   the same tiers plus 576/672, the decode graphs of the PD
                     c2560 trace; the LM heads take sequences 1..256 instead
                     and ignore the variable. See _DSV41_GEMM_TOKENS,
@@ -988,11 +989,15 @@ _MLA_V4_SWA_WINDOW = 128
 # row reads the last 128 target rows (sliding_window) of the sequence's
 # gathered ring, 128 + 5 speculative slots, plus all 5 block rows. No
 # compressed history and no top-k. The draft runs at DraftGraph's running_bs,
-# the DP-max batch padded up the capture ladder (1..8, then steps of 16), pads
-# repeating the last sequence: the PD c2560 decode trace's ranks held 93-101
-# sequences and ran at 112. Sequences: ladder points incl. the suite's
-# 64/128/256 and the trace's 96/112.
-_DSV41_DRAFT_SEQS = (1, 16, 32, 64, 96, 112, 128, 256)
+# the DP-max batch padded up the capture ladder, pads repeating the last
+# sequence, so these are exactly the batches it can run at: ATOM's default
+# ladder with no --cudagraph-capture-sizes (config.capture_sizes: 1..8, then
+# steps of 16 up to cuda_graph_sizes 512, which is also the default
+# max-num-seqs). Seqs a rank = the sequences decoding on it (at most
+# concurrency / D DP ranks, capped by max-num-seqs; requests still in prefill or
+# KV transfer do not count), rounded up the ladder over the DP max: c2560 on
+# D16 allows 160 a rank, the trace's ranks held 93-101 and ran at 112.
+_DSV41_DRAFT_SEQS = (*range(1, 9), *range(16, 513, 16))
 _DSV41_DRAFT_WIDTH = 5
 _DSV41_DRAFT_RING = _MLA_V4_SWA_WINDOW + _DSV41_DRAFT_WIDTH
 

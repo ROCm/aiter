@@ -253,10 +253,13 @@ SUITE_OPS = {
                 "KV pool = compressed history (1K..64K tokens at ratio 2 or 1, "
                 "512..65536 rows); each token reads its top-512 plus a 128-token "
                 "window. DSpark draft table: 5 rows a sequence (batch = seqs x 5, "
-                "seqs 1..256), each reading its sequence's last 128 target rows "
+                "seqs = ATOM's capture ladder 1..8, 16..512), each reading its "
+                "sequence's last 128 target rows "
                 "from a 133-row ring a sequence plus the 5 block rows. The "
-                "draft runs at the DP-max batch padded to the capture ladder "
-                "(c2560 decode: 112)."
+                "draft runs at the DP-max batch padded to the capture ladder: "
+                "seqs = sequences decoding a rank (at most concurrency / D DP "
+                "ranks, capped by max-num-seqs), rounded up the ladder over the DP "
+                "max (c2560 on D16: 93-101 in flight, run at 112)."
             ),
             "dtype": "bf16 (opus, triton); v41_fp4 (asm); draft bf16 (opus)",
             "ut": (
