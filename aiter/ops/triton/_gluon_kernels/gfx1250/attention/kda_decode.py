@@ -341,13 +341,18 @@ def _conv_qkv_ahead(
     for t in gl.static_range(1, NUM_SLOTS):  # all inputs in flight at once
         xt = ()
         for qkv in gl.static_range(3):
-            if qkv == 2:
-                x_ptr = v_ptr + t * stride_v
+            if qkv == 2:  # token step in the offset: one buffer resource per input
+                x_ptr, x_step = v_ptr, t * stride_v
+            elif qkv == 0:
+                x_ptr, x_step = q_ptr, t * stride_q
             else:
-                x_ptr = q_ptr + t * stride_q if qkv == 0 else k_ptr + t * stride_k
+                x_ptr, x_step = k_ptr, t * stride_k
             xt = xt + (
                 gl.amd.gfx1250.buffer_load(
-                    x_ptr, loads[qkv][10], mask=loads[qkv][9] & (t < n_tok), other=0
+                    x_ptr,
+                    loads[qkv][10] + x_step,
+                    mask=loads[qkv][9] & (t < n_tok),
+                    other=0,
                 ),
             )
         xs = xs + (xt,)
@@ -926,8 +931,8 @@ def fused_recurrent_kda_packed_decode_kernel(
                     b_flat = 0.0
                 for t in gl.static_range(NUM_SLOTS):
                     g_t = gl.amd.gfx1250.buffer_load(
-                        g_p + t * stride_g_token,
-                        ch_k,
+                        g_p,
+                        ch_k + t * stride_g_token,
                         mask=(ch_k >= 0) & (t < n_tok),
                         other=0,
                     )
@@ -943,8 +948,8 @@ def fused_recurrent_kda_packed_decode_kernel(
                     ca.index(t).store(a_t)
                     if USE_RMS_GATE:
                         og_t = gl.amd.gfx1250.buffer_load(
-                            og_p + t * stride_og_token,
-                            ch_v,
+                            og_p,
+                            ch_v + t * stride_og_token,
                             mask=(ch_v >= 0) & (t < n_tok),
                             other=0,
                         )
