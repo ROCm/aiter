@@ -1352,6 +1352,22 @@ def test_mha_v4_rejects_unsupported_contracts():
         )
 
 
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 validation")
+@parametrize(
+    ("batch", "kv_splits"),
+    [
+        param(9, 1, id="output_past_4gib"),
+        param(1, 16, id="kv_split_partials_past_4gib"),
+    ],
+)
+def test_mha_v4_rejects_buffers_past_4gib(batch, kv_splits):
+    # 512 MiB of BF16 per batch: the ninth batch, or the ninth slice of one, starts at 4 GiB.
+    q = torch.empty((batch, 16384, 128, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.empty((batch, 16384, 8, 128), device="cuda", dtype=torch.bfloat16)
+    with expect_raises(RuntimeError, match="past the 4 GiB"):
+        mha_v4(q, k, k, *(AttentionFormat.BF16,) * 3, kv_splits=kv_splits)
+
+
 @skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 LSE")
 @parametrize(
     ("q_format", "v_format", "scale_modes"),

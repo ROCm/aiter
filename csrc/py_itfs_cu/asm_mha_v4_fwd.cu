@@ -629,6 +629,26 @@ uint32_t byte_stride(const at::Tensor& tensor, int64_t dim, const char* name)
     return fit_u32(tensor.stride(dim) * tensor.element_size(), name);
 }
 
+// The dense, block-sparse and Sol-Attn objects add a work-group's batch, head and tile offsets
+// in 32-bit arithmetic before the 64-bit base, so past 4 GiB of one buffer they wrap onto its
+// start without faulting. Each stride fitting 32 bits does not bound their sum.
+void check_offsets_fit(const at::Tensor& tensor, const char* name)
+{
+    int64_t last = 0;
+    for(int64_t dim = 0; dim < tensor.dim(); ++dim)
+    {
+        last += (tensor.size(dim) - 1) * tensor.stride(dim);
+    }
+    const int64_t span = tensor.numel() == 0 ? 0 : (last + 1) * tensor.element_size();
+    TORCH_CHECK(span <= (int64_t{1} << 32),
+                "MHA v4 ",
+                name,
+                " spans ",
+                span,
+                " bytes, past the 4 GiB its kernel can address; launch fewer batches (or "
+                "kv_splits) at a time");
+}
+
 // Load the row's code object once per process and launch it on the current stream. One cache
 // serves every mode: a row is one (arch, symbol, object) whichever launcher dispatches it.
 void launch_row(const std::string& arch,
@@ -1069,6 +1089,13 @@ void populate_dense_kernarg(FmhaV4Kernarg& args,
     const bool bf16_qk = recipe.q_format == format_id(AttentionFormat::Bf16);
     const bool bf16_v  = recipe.v_format == format_id(AttentionFormat::Bf16);
 
+    check_offsets_fit(q, "Q");
+    check_offsets_fit(k, "K");
+    check_offsets_fit(v, "V");
+    check_offsets_fit(q_descale, "Q descale");
+    check_offsets_fit(k_descale, "K descale");
+    check_offsets_fit(v_descale, "V descale");
+    check_offsets_fit(out, "output");
     args.ptr_o.value         = out.data_ptr();
     args.ptr_q.value         = q.data_ptr();
     args.ptr_k.value         = k.data_ptr();
