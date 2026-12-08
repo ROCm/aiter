@@ -1039,9 +1039,16 @@ def fused_recurrent_kda_packed_decode_kernel(
                                 + i_hv * V * K
                                 + i_v * (2 * K + BV)
                             )
-                            gl.store(r_p + off_k, a)
-                            gl.store(r_p + K + off_k, kv)
-                            gl.store(r_p + 2 * K + off_v, err)
+                            if STATE_V_FIRST:  # one replica of each broadcast row stores
+                                rk = r_p + off_k[None, :] + off_v[:, None] * 0
+                                rv = r_p + 2 * K + off_v[:, None] + off_k[None, :] * 0
+                                gl.store(rk, a[None, :], mask=off_v[:, None] == 0)
+                                gl.store(rk + K, kv[None, :], mask=off_v[:, None] == 0)
+                                gl.store(rv, err[:, None], mask=off_k[None, :] == 0)
+                            else:
+                                gl.store(r_p + off_k, a)
+                                gl.store(r_p + K + off_k, kv)
+                                gl.store(r_p + 2 * K + off_v, err)
                 elif USE_TDM_STORE:
                     if store_ok:
                         _TDM.async_wait(TDM_STORE_BUFS - 1)
