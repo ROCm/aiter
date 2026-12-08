@@ -1260,39 +1260,45 @@ def sol_prepare_pooled(
     beta: float | torch.Tensor,
     BLOCK_M: int = SOL_ATTN_TS_QO,
     BLOCK_N: int = SOL_ATTN_TS_KV,
-    k_packed_format: str = "mxfp4",
-    v_packed_format: str = "mxfp4_fp6_p",
+    k_packed_format: str | None = "mxfp4",
+    v_packed_format: str | None = "mxfp4_fp6_p",
     k_rotated: bool = True,
     force_block_mask: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """
-    :func:`sol_prepare` for a call whose pooled operands are already taken, for a packed K and V:
-    the Q tile means and the K/V block means, as the sol_attn_pool_mxfp4_* kernels take them from
-    the codes on a receiver that never holds the BF16 tensors. Routes on q_mean . k_mean and packs
-    k_mean and v_mean for the kernel as sol_prepare packs the means of its sources; returns the
-    same dict, without the variance entries.
+    :func:`sol_prepare` for a call whose pooled operands are already taken: the Q tile means and the
+    K/V block means, as a receiver that never holds the BF16 tensors takes them from the codes (the
+    sol_attn_pool_mx kernels for a packed operand, the block mean of the stored codes for an
+    addressable one). Routes on q_mean . k_mean, packs a packed operand's mean for the kernel as
+    sol_prepare packs the mean of its source, and hands an addressable one's on as it is; returns
+    the same dict, without the variance entries.
 
     Means of the dequantized codes carry the operands' rounding, which means of the BF16 sources do
     not. Measured on Wan2.2 I2V's MXFP4 Sol-Attn calls, the selection then differs in 0.3-0.6 % of
     the (tile, block) pairs and the output moves 0.3-0.9 % (relative L2), while its error against
     dense attention stays where sol_prepare's leaves it.
 
-    q_mean: (batch, num_q_tiles, nheads_q, d) fp32, in any positive scale and in k_mean's basis.
-    k_mean, v_mean: (batch, num_kv_blocks, nheads_kv, d) fp32, a short last block taken over its
-        real tokens; num_kv_blocks = ceil(seqlen_k / BLOCK_N).
-    k_rotated: k_mean is in the basis K's packer rotates to, as when pooled from K's codes. It is
-        rotated back first, so the packer's rotation lands it where the kernel reads it; routing
-        is invariant to the rotation shared with Q.
+    q_mean: (batch, num_q_tiles, nheads_q, d) fp32, in any positive scale and in K's basis.
+    k_mean, v_mean: (batch, num_kv_blocks, nheads_kv, d), a short last block taken over its real
+        tokens; num_kv_blocks = ceil(seqlen_k / BLOCK_N). fp32 for an operand with a packed format;
+        for one without (None, an addressable FP8 operand), the block mean of its stored codes in
+        their own dtype, as _sol_attn_pool_reuse_descale takes it, which keeps the source's
+        per-tensor or per-channel descale.
+    k_rotated: a packed K's k_mean is in the basis K's packer rotates to, as when pooled from K's
+        codes. It is rotated back first, so the packer's rotation lands it where the kernel reads
+        it; routing is invariant to the rotation shared with Q.
     """
     from aiter.ops.mha_v4_quant import rotate_activation_hd128
 
-    if k_packed_format not in SOL_ATTN_PACKED_K_FORMATS:
+    if k_packed_format is not None and k_packed_format not in SOL_ATTN_PACKED_K_FORMATS:
         raise ValueError(
-            f"k_packed_format must be one of {SOL_ATTN_PACKED_K_FORMATS}, got {k_packed_format!r}"
+            f"k_packed_format must be one of {SOL_ATTN_PACKED_K_FORMATS} or None, got "
+            f"{k_packed_format!r}"
         )
-    if v_packed_format not in SOL_ATTN_PACKED_V_FORMATS:
+    if v_packed_format is not None and v_packed_format not in SOL_ATTN_PACKED_V_FORMATS:
         raise ValueError(
-            f"v_packed_format must be one of {SOL_ATTN_PACKED_V_FORMATS}, got {v_packed_format!r}"
+            f"v_packed_format must be one of {SOL_ATTN_PACKED_V_FORMATS} or None, got "
+            f"{v_packed_format!r}"
         )
     batch, num_q_tiles, nhead_q, d = q_mean.shape
     num_kv_blocks = (seqlen_k + BLOCK_N - 1) // BLOCK_N
@@ -1305,16 +1311,27 @@ def sol_prepare_pooled(
     if nhead_q % k_mean.shape[2] != 0:
         raise ValueError("nheads_q must be a multiple of nheads_kv")
 
-    # Rounded as sol_prepare rounds a packed K's pooled source, and routed on that.
-    k_routing = k_mean.to(torch.bfloat16)
-    pooled_k = k_routing
-    if k_rotated:
-        # The normalized Hadamard is its own inverse.
-        pooled_k = torch.empty_like(k_routing)
-        rotate_activation_hd128(pooled_k, k_routing.contiguous())
-    mean_k, mean_k_scale = _sol_attn_pack_k(pooled_k, k_packed_format, BLOCK_N)
-    pooled_v = v_mean.to(torch.bfloat16)
-    mean_v, mean_v_scale = _sol_attn_pack_fp6_p_v(pooled_v, v_packed_format, BLOCK_N)
+    if k_packed_format is None:
+        # The kernel reads the pooled codes under K's own descale, and routing scores them as
+        # sol_prepare scores an addressable K.
+        mean_k, mean_k_scale, pooled_k = k_mean, None, None
+        k_routing = k_mean
+    else:
+        # Rounded as sol_prepare rounds a packed K's pooled source, and routed on that.
+        k_routing = k_mean.to(torch.bfloat16)
+        pooled_k = k_routing
+        if k_rotated:
+            # The normalized Hadamard is its own inverse.
+            pooled_k = torch.empty_like(k_routing)
+            rotate_activation_hd128(pooled_k, k_routing.contiguous())
+        mean_k, mean_k_scale = _sol_attn_pack_k(pooled_k, k_packed_format, BLOCK_N)
+    if v_packed_format is None:
+        mean_v, mean_v_scale, pooled_v = v_mean, None, None
+    else:
+        pooled_v = v_mean.to(torch.bfloat16)
+        mean_v, mean_v_scale = _sol_attn_pack_fp6_p_v(
+            pooled_v, v_packed_format, BLOCK_N
+        )
 
     block_attn_mask = _sol_attn_route(
         q_mean, k_routing, beta, partial_tail=seqlen_k % BLOCK_N != 0

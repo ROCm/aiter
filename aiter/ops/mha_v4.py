@@ -61,8 +61,10 @@ from aiter.ops.mha_v4_quant import (
     rotate_activation_hd128,
     rotate_activation_mxfp6_quant,
 )
-from aiter.ops.triton.attention.sol_attn_pool_mxfp4 import sol_attn_pool_mxfp4_qkv
+from aiter.ops.triton.attention.sol_attn_pool_mx import sol_attn_pool_mx_qkv
 from aiter.ops.triton.attention.utils import (
+    _sol_attn_pool_q,
+    _sol_attn_pool_reuse_descale,
     block_attn_mask_to_ragged_lut,
     lse_merge,
     sol_prepare,
@@ -74,6 +76,7 @@ __all__ = (
     "MHA_V4_BLOCK_SPARSE_MODES",
     "MHA_V4_LOG2E",
     "MHA_V4_SOL_MODE",
+    "MHA_V4_SOL_PREQUANTIZED_RECIPES",
     "MHA_V4_SPARSE_MODE",
     "AttentionFormat",
     "AttentionPack",
@@ -3576,6 +3579,35 @@ def _mha_v4_sol_mx(
     )
 
 
+# The (Q, K, V) formats mha_v4_sol_prequantized serves, and the packed formats sol_prepare_pooled
+# packs K's and V's means in: None for an FP8 operand, whose codes are element addressable.
+_SOL_PREQUANTIZED_PACKED = {
+    (AttentionFormat.MXFP4, AttentionFormat.MXFP4, AttentionFormat.MXFP4): (
+        "mxfp4",
+        "mxfp4_fp6_p",
+    ),
+    (AttentionFormat.MXFP6, AttentionFormat.MXFP6, AttentionFormat.MXFP6): (
+        "mxfp6",
+        "mxfp6_fp6_p",
+    ),
+    (AttentionFormat.MXFP6, AttentionFormat.MXFP6, AttentionFormat.MXFP4): (
+        "mxfp6",
+        "mxfp4_fp6_p",
+    ),
+    (AttentionFormat.FP8, AttentionFormat.FP8, AttentionFormat.MXFP6): (
+        None,
+        "mxfp6_fp6_p",
+    ),
+    **{
+        (AttentionFormat.MXFP6, AttentionFormat.MXFP6, fp8): ("mxfp6", None)
+        for fp8 in _FP8_FORMATS
+    },
+}
+MHA_V4_SOL_PREQUANTIZED_RECIPES = tuple(_SOL_PREQUANTIZED_PACKED)
+# The formats sol_attn_pool_mx_qkv pools from the codes; the others are FP8, pooled as stored.
+_SOL_POOL_FORMATS = {AttentionFormat.MXFP4: "mxfp4", AttentionFormat.MXFP6: "mxfp6"}
+
+
 def mha_v4_sol_prequantized(
     q: Tensor,
     k: Tensor,
@@ -3597,29 +3629,42 @@ def mha_v4_sol_prequantized(
     """Non-causal Sol-Attn MHA v4 over operands quantized beforehand, as Attention A2A's input hop
     delivers them: no BF16 Q/K/V is needed.
 
-    The MXFP4 recipe for now, its operands as quantize_mxfp4_q (with
-    mha_v4_q_multiplier(softmax_scale) folded in), quantize_mxfp4_k and quantize_v_mxfp4_fp6_p pack
-    them, K and V viewed through mxfp4_k_view and mxfp4_v_view at the call's real key length.
-    mha_v4_sol routes and pools an MX operand on its BF16 input; here the Q tile means and the K/V
-    block means are taken from the codes instead (sol_attn_pool_mxfp4_qkv) and handed to
+    The recipes of mha_v4_sol with an MX operand (MHA_V4_SOL_PREQUANTIZED_RECIPES: MXFP4, MXFP6,
+    f6f4, f6f8 and f8f6), their operands as mha_v4_sol's quantizers pack them, K and V at the call's
+    real key length:
+
+    - an MXFP4 Q and K by quantize_mxfp4_q (with mha_v4_q_multiplier(softmax_scale) folded in) and
+      quantize_mxfp4_k, K viewed through mxfp4_k_view;
+    - an MXFP6 Q and K by quantize_mxfp6_q (the multiplier folded in) and quantize_mxfp6_k, K
+      viewed through mxfp6_k_view (k_descale its scale image);
+    - f8f6's FP8 Q and K by quantize_fp8_rotated, per-tensor descales;
+    - an MX V by quantize_v_mxfp4_fp6_p, viewed through mxfp4_v_view, or quantize_v_mxfp6_fp6_p;
+    - f6f8's FP8 V by quantize_v_fp8, per-channel descales.
+
+    mha_v4_sol routes and pools a packed MX operand on its BF16 input; here the Q tile means and
+    the K/V block means are taken from the codes instead (sol_attn_pool_mx_qkv) and handed to
     sol_prepare_pooled. They carry the codes' rounding, so the selection and the pooled correction
-    differ slightly from mha_v4_sol's on the same inputs (see sol_prepare_pooled). K is not
-    smoothed: its codes are already fixed.
+    differ slightly from mha_v4_sol's on the same inputs (see sol_prepare_pooled). An FP8 operand
+    routes and pools on its codes, as in mha_v4_sol. K is not smoothed: its codes are already
+    fixed.
 
     beta, softmax_scale, out, return_lse, block_tile, kv_range_tokens and sorted_dispatch as for
     mha_v4_sol.
     """
-    if not (q_format == k_format == v_format == AttentionFormat.MXFP4):
+    packed = _SOL_PREQUANTIZED_PACKED.get((q_format, k_format, v_format))
+    if packed is None:
         raise NotImplementedError(
-            "mha_v4_sol_prequantized serves the MXFP4 recipe only; got "
-            f"Q={q_format.name}, K={k_format.name}, V={v_format.name}"
+            "mha_v4_sol_prequantized serves the Sol-Attn recipes with an MX operand (MXFP4, MXFP6, "
+            f"f6f4, f6f8, f8f6); got Q={q_format.name}, K={k_format.name}, V={v_format.name}"
         )
+    k_packed_format, v_packed_format = packed
     if return_lse:
         _check_lse_capable(q_format, v_format)
     scale_modes = scale_modes_for_formats(q_format, k_format, v_format)
-    operands = mha_v4_operands(
-        q_format, k_format, v_format, *scale_modes, AttentionPack.V_FOR_FP6_P
+    v_pack = (
+        AttentionPack.DEFAULT if v_packed_format is None else AttentionPack.V_FOR_FP6_P
     )
+    operands = mha_v4_operands(q_format, k_format, v_format, *scale_modes, v_pack)
     tile = (
         mha_v4_block_tile(operands, MHA_V4_SOL_MODE)
         if block_tile is None
@@ -3628,13 +3673,34 @@ def mha_v4_sol_prequantized(
     _check_block_tile(q_format, k_format, v_format, operands, MHA_V4_SOL_MODE, tile)
     if softmax_scale is None:
         softmax_scale = 128**-0.5
+    qk_pooled = _SOL_POOL_FORMATS.get(q_format)
+    v_pooled = _SOL_POOL_FORMATS.get(v_format)
+    q_mean, k_mean, v_mean = sol_attn_pool_mx_qkv(
+        q,
+        q_descale,
+        k,
+        k_descale,
+        v,
+        v_descale,
+        *tile,
+        q_format=qk_pooled,
+        k_format=qk_pooled,
+        v_format=v_pooled,
+    )
+    if qk_pooled is None:
+        q_mean = _sol_attn_pool_q(q, tile[0])
+        k_mean = _sol_attn_pool_reuse_descale(k, tile[1])
+    if v_pooled is None:
+        v_mean = _sol_attn_pool_reuse_descale(v, tile[1])
     plan = sol_prepare_pooled(
-        *sol_attn_pool_mxfp4_qkv(q, q_descale, k, k_descale, v, v_descale, *tile),
+        q_mean,
+        k_mean,
+        v_mean,
         k.shape[1],
         beta,
         *tile,
-        k_packed_format="mxfp4",
-        v_packed_format="mxfp4_fp6_p",
+        k_packed_format=k_packed_format,
+        v_packed_format=v_packed_format,
     )
     return mha_v4_packed(
         q,
@@ -3661,5 +3727,5 @@ def mha_v4_sol_prequantized(
         block_tile=tile,
         kv_range_tokens=kv_range_tokens,
         sorted_dispatch=sorted_dispatch,
-        v_pack=AttentionPack.V_FOR_FP6_P,
+        v_pack=v_pack,
     )
