@@ -140,6 +140,8 @@ def check_merges_only_written_splits(
         qk_rope_head_dim,
         torch.bfloat16,
         is_causal=causal,
+        q_scale=scale,
+        kv_scale=scale,
     )
 
     for shape in (
@@ -232,7 +234,14 @@ def ref_masked_attention(
     scale: float,
     dtype,
     is_causal=True,
+    q_scale=None,
+    kv_scale=None,
+    fp8_p_scale=None,
 ) -> torch.Tensor:
+    if q_scale is not None:
+        scale = scale * q_scale
+    if kv_scale is not None:
+        scale = scale * kv_scale
     attn_weights = torch.einsum("qhd,khd->hqk", query.float(), key.float()) * scale
     if is_causal:
         s_q = query.shape[0]
@@ -243,9 +252,18 @@ def ref_masked_attention(
         attn_bias.masked_fill_(temp_mask.logical_not(), float("-inf"))
         attn_weights += attn_bias
     lse = attn_weights.logsumexp(dim=-1)
-    attn_weights = torch.softmax(attn_weights, dim=-1)
+    m = attn_weights.max(-1).values
+    attn_weights_exp = torch.exp(attn_weights - m.unsqueeze(-1))
+    denom = attn_weights_exp.sum(-1)
+    if fp8_p_scale is not None:
+        attn_weights_exp = (attn_weights_exp * fp8_p_scale).to(dtypes.fp8).float()
 
-    out = torch.einsum("hqk,khd->qhd", attn_weights.float(), value.float())
+    out = torch.einsum("hqk,khd->qhd", attn_weights_exp, value.float())
+    out = out / denom.transpose(0, 1).unsqueeze(-1)
+    if fp8_p_scale is not None:
+        out = out / fp8_p_scale
+    if kv_scale is not None:
+        out = out * kv_scale
     return out.to(dtype), lse
 
 
@@ -286,7 +304,10 @@ def torch_mla_extend(
     qk_rope_head_dim,
     dtype,
     is_causal=True,
+    q_scale=None,
+    kv_scale=None,
 ):
+    fp8_p_scale = 1.0 if q.dtype == dtypes.fp8 else None
     qs = torch.tensor_split(q, qo_indptr.tolist()[1:])
     kvc = torch.index_select(kvc_cache, 0, kv_indices)
     kvs = torch.tensor_split(kvc, kv_indptr.tolist()[1:])
@@ -299,7 +320,17 @@ def torch_mla_extend(
         q = qs[i]
         k = kvc
         v, _ = torch.split(kvc, [kv_lora_rank, qk_rope_head_dim], dim=-1)
-        o, lse = ref_masked_attention(q, k, v, sm_scale, dtype, is_causal=is_causal)
+        o, lse = ref_masked_attention(
+            q,
+            k,
+            v,
+            sm_scale,
+            dtype,
+            is_causal=is_causal,
+            q_scale=q_scale,
+            kv_scale=kv_scale,
+            fp8_p_scale=fp8_p_scale,
+        )
         os.append(o)
         lses.append(lse)
     o = torch.concat(os)
@@ -453,42 +484,6 @@ def test_mla(
             dtype=out_dtype,
         )
 
-        # #triton version
-        # prefix_indptr = kv_indptr - qo_indptr
-        # tmp = kv_indptr[1:] - seq_lens_qo
-        # tmp_inpptr, _ = torch.concat([kv_indptr[1:], tmp]).sort()
-        # prefix_kv_indices = kv_indices.tensor_split(tmp_inpptr.tolist())
-        # extend_kv_indices = torch.concat(
-        #     [el for i, el in enumerate(prefix_kv_indices) if i % 2 == 1]
-        # )
-        # prefix_kv_indices = torch.concat(
-        #     [el for i, el in enumerate(prefix_kv_indices) if i % 2 == 0]
-        # )
-        # extend_kvc = torch.index_select(kv_buffer, 0, extend_kv_indices)
-        # out_triton = torch.empty((total_qo, nhead, v_head_dim), dtype=dtype).fill_(-1)
-        # _, us_triton = run_perftest(
-        #     mla_extend_ref.extend_attention_fwd,
-        #     q,
-        #     extend_kvc,
-        #     extend_kvc[..., :kv_lora_rank],
-        #     out_triton,
-        #     kv_buffer,
-        #     kv_buffer[..., :kv_lora_rank],
-        #     qo_indptr,
-        #     prefix_indptr,
-        #     prefix_kv_indices,
-        #     None,
-        #     None,
-        #     max_seqlen_qo,
-        #     sm_scale,
-        #     num_iters=5,
-        # )
-        # checkAllclose(
-        #     out_ref,
-        #     out_triton,
-        #     msg=f"mla_prefill-absorb    [torch vs    triton]:{us_torch:>8.2f} us vs {us_triton:>8.2f} us......",
-        # )
-
         out_asm = torch.empty((total_qo, nhead, v_head_dim), dtype=out_dtype).fill_(-1)
         (_attn_logits, _attn_lse), us_asm = run_perftest(
             aiter.mla.mla_prefill_fwd,
@@ -552,40 +547,6 @@ def test_mla(
         dtype=out_dtype,
     )
 
-    # Triton implementation
-    # if decode_qlen == 1:
-    #     if qk_head_dim != v_head_dim:
-    #         out_triton = q.new_empty((total_q, nhead, v_head_dim)).fill_(-1)
-    #     else:
-    #         out_triton = torch.empty_like(q)
-
-    #     num_kv_splits = 16
-    #     attn_logits = torch.empty(
-    #         (total_q, nhead, num_kv_splits, v_head_dim + 1),
-    #         dtype=dtypes.fp32,
-    #     )
-    #     _, us_ref = run_perftest(
-    #         mla_decode_ref.decode_attention_fwd,
-    #         q,
-    #         kv_buffer,
-    #         kv_buffer[..., :kv_lora_rank],
-    #         out_triton,
-    #         kv_indptr,
-    #         kv_indices,
-    #         attn_logits,
-    #         num_kv_splits,
-    #         sm_scale,
-    #         num_iters=5,
-    #     )
-    #     # logits_ref, lse_ref = attn_logits.split([v_head_dim, 1], dim=-1)
-    #     # logits_ref = rearrange(logits_ref, "bs h sp d -> bs sp h d")
-    #     # lse_ref = rearrange(lse_ref, "bs h sp d -> bs sp h d")
-    #     checkAllclose(
-    #         out_ref,
-    #         out_triton,
-    #         msg=f"mla_decode-absorb    [golden vs    triton]:{us_torch_decode:>8.2f} us vs {us_ref:>8.2f} us......",
-    #     )
-
     def test_absorb_decode_bf16():
         kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
         out_asm = torch.empty((total_q, nhead, v_head_dim), dtype=out_dtype).fill_(-1)
@@ -627,20 +588,37 @@ def test_mla(
         kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
         out_asm = torch.empty((total_q, nhead, v_head_dim), dtype=out_dtype).fill_(-1)
 
-        q_fp8 = q.to(dtype)
-        q_scale = None
-        if dtype == dtypes.fp8:
-            q_scale = torch.ones([1], dtype=torch.float, device="cuda")
-        else:
+        if dtype != dtypes.fp8:
             aiter.logger.info("don't support this case.")
             return None, 1e12
 
-        kv_buffer_fp8 = kv_buffer.to(kvtype)
-        kv_scale = torch.ones([1], dtype=torch.float, device="cuda")
+        # Pass distinct q and kv scales to catch mishandling
+        q_fp8, q_scale = aiter.per_tensor_quant(q, quant_dtype=dtypes.fp8)
+        kv_buffer_fp8, kv_scale = aiter.per_tensor_quant(
+            kv_buffer,
+            quant_dtype=kvtype,
+            dtypeMax=0.75 * torch.finfo(kvtype).max,
+        )
+
+        # Reference: dequantize the same fp8 tensors with the same scales.
+        out_ref_fp8, _lse_ref_fp8 = torch_mla_extend(
+            q_fp8,
+            kv_buffer_fp8,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            sm_scale,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            is_causal=is_causal,
+            dtype=out_dtype,
+            q_scale=q_scale,
+            kv_scale=kv_scale,
+        )
 
         (_attn_logits, _attn_lse), us_asm_decode = run_perftest(
             aiter.mla.mla_decode_fwd,
-            q_fp8 if dtype == dtypes.fp8 else q,
+            q_fp8,
             kv_buffer_fp8.view(num_page, page_size, nhead_kv, qk_head_dim),
             out_asm,
             qo_indptr,
@@ -657,18 +635,13 @@ def test_mla(
             causal=is_causal,
         )
 
-        # print(f"{out_ref.view(total_q, -1)=}")
-        # print(f"{out_asm.view(total_q, -1)=}")
-        # checkAllclose(logits_ref, attn_logits,
-        #               msg=f'attn_logits [golden vs aiter_asm]')
-        # checkAllclose(lse_ref, attn_lse, msg="attn_lse    [golden vs aiter_asm]")
         err = checkAllclose(
-            out_ref,
+            out_ref_fp8,
             out_asm,
-            msg=f"mla_decode-absorb_fp8    [golden vs aiter_asm]: {us_asm_decode:>8.2f} us......",
+            msg=f"mla_decode-absorb_fp8    [golden fp8 vs aiter_asm]: {us_asm_decode:>8.2f} us......",
         )
 
-        cal_diff(out_ref, out_asm, "out", True)
+        cal_diff(out_ref_fp8, out_asm, "out", True)
         return err, us_asm_decode
 
     def test_absorb_decode_gluon():
@@ -742,9 +715,32 @@ def test_mla(
             )
             o_arg = out_gluon.view(batch_size, nhead, v_head_dim)
 
-        kv_c = kv_buffer.view(-1, qk_head_dim)
         if name == "bh16bn128":
-            kv_c = kv_c.to(dtypes.fp8)
+            # Make KV scale distinct from q to catch scaling errors
+            kv_fp8, kv_scale_t = aiter.per_tensor_quant(
+                kv_buffer,
+                quant_dtype=dtypes.fp8,
+                dtypeMax=0.75 * torch.finfo(dtypes.fp8).max,
+            )
+            kv_c = kv_fp8.view(-1, qk_head_dim)
+            kv_scale = kv_scale_t.item()
+            out_ref_g, lse_ref_g = torch_mla_extend(
+                q,
+                kv_fp8,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                sm_scale,
+                kv_lora_rank,
+                qk_rope_head_dim,
+                is_causal=is_causal,
+                dtype=out_dtype,
+                kv_scale=kv_scale_t,
+            )
+        else:
+            kv_c = kv_buffer.view(-1, qk_head_dim)
+            kv_scale = 1.0
+            out_ref_g, lse_ref_g = out_ref, lse_ref
 
         if not varlen:
             page_table = kv_indices[:total_kv].view(batch_size, ctx_lens)
@@ -765,20 +761,22 @@ def test_mla(
             seq_info,
             sm_scale,
             use_2d_view=use_2d_view,
-            kv_scale=1.0,
+            kv_scale=kv_scale,
             min_kv_seq_len=ctx_lens,
             return_lse=return_lse,
         )
 
         err = checkAllclose(
-            out_ref,
+            out_ref_g,
             out_gluon,
             msg=f"mla_decode-absorb    [golden vs gluon_{name}]: {us_decode:>8.2f} us......",
         )
-        cal_diff(out_ref, out_gluon, f"out_gluon_{name}", use_fp8=(name == "bh16bn128"))
+        cal_diff(
+            out_ref_g, out_gluon, f"out_gluon_{name}", use_fp8=(name == "bh16bn128")
+        )
         if return_lse and lse is not None:
             checkAllclose(
-                lse_ref,
+                lse_ref_g,
                 lse.reshape(total_q, nhead),
                 msg=f"mla_decode-absorb    [lse_ref vs gluon_{name}_lse]: {us_decode:>8.2f} us......",
             )
