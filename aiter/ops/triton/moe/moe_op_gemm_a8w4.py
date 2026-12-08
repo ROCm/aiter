@@ -374,6 +374,7 @@ def _omar_auto_options(
         "lpt_order": False,
         "fuse_w_scales": False,
         "fold_tdm_x": False,
+        "pn_ring": False,
     }
     block_m, block_k = config["block_m"], config["block_k"]
     split_ok = (
@@ -422,6 +423,7 @@ def _omar_auto_options(
                 x_res=True,
                 y_split=fixed + y_tile > budget,
                 fuse_w_scales=config["num_warps"] >= 4,
+                pn_ring=fixed + y_tile <= budget,
             )
             # No fold (fold_res) and no split of the last round: both slower under real K3.1
             # routing (graph, T=6912: 795 vs 766 us, 764 vs 756 us).
@@ -661,6 +663,8 @@ def moe_gemm_a8w4(
     x_early: bool = False,
     # Tile overrides for the tail launch: block_n, block_k, num_buffers, num_warps.
     tail_config: dict | None = None,
+    # "omar" only, with persist_n: the TDM ring runs across N tiles (next N tile requested in the K loop).
+    pn_ring: bool = False,
 ):
     """
     Y[:, :] = 0.
@@ -1054,6 +1058,7 @@ def moe_gemm_a8w4(
             lpt_order = auto["lpt_order"]
             fuse_w_scales = auto["fuse_w_scales"] or fuse_w_scales
             fold_tdm_x = auto["fold_tdm_x"]
+            pn_ring = auto["pn_ring"] or pn_ring
             if gather_indx is None and not persist_n:
                 # Rows read in place and no resident path: the split-K options alone
                 # measure the same as the stock kernel there (GEMM2: 305 vs 307 us) and
@@ -1125,6 +1130,7 @@ def moe_gemm_a8w4(
                 "Y_SPLIT": 2 if y_split is True else int(y_split),
                 "XG": int(xg),
                 "FOLD_RES": int(fold_res) if persist_n else 0,
+                "PN_RING": bool(pn_ring) and bool(persist_n),
                 "FOLD_TDM_X": bool(fold_tdm_x)
                 and bool(fold_res)
                 and bool(fuse_w_scales),
