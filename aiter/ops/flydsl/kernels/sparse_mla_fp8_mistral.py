@@ -504,7 +504,10 @@ def build(topk):
         fx.rocdl.s_setprio(1)
         phase_barrier()
 
-        madd1 = mask_add(read_slots(fx.Int32(1))[2])
+        # tile 1's key mask from the prologue's read of its ids: the id ring slot 1 must not be read after this
+        # barrier, since M(1) DMAs tile 5's ids into the same slot ((1 + 4) % 4) with no barrier in between (an LDS
+        # WAR rocjitsu reported; forcing the order on hardware corrupted rows of 65-320 valid keys)
+        madd1 = mask_add(slots1[2])
         init = [m0, l0] + acc0 + madd1 + [kvg + fx.Int32(TILE_BYTES)] + ([nbar[0]] if const_expr(BARRIER_COUNT) else [])
         for t, st in range(fx.Int32(1), n_run, fx.Int32(1), init=init):
             m_i = fx.Float32(st[0])
@@ -524,7 +527,7 @@ def build(topk):
             fx.rocdl.sched_barrier(0)
             fx.rocdl.wait_asyncmark(0)
             fx.rocdl.sched_barrier(0)
-            # ids of tile t + 4 -> ring slot t % 4 (last read in M(t - 1)): issued here, in the QK result's hazard
+            # ids of tile t + 4 -> ring slot t % 4 (last read in M(t - 1); tile 1's in the prologue): issued here, in the QK result's hazard
             # window, instead of in V's DMA burst; V's asyncmark marks it with the tile DMA
             xs = qk_publish(cbase, None, madd, mid=lambda: dma_idx(t + fx.Int32(4)))
             vo_n = tile_voffs(slot_n)  # V's DMA offsets, under the mx write's latency
