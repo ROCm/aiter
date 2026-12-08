@@ -574,8 +574,12 @@ def test_fmoe(
         a2_qt = out1_ref
         a2_scale = None
     else:
+        if static_a2_scale is not None:
+            out1_ref_for_quant = torch.clamp(out1_ref, -448.0, 448.0)
+        else:
+            out1_ref_for_quant = out1_ref
         a2_qt, a2_scale = torch_quant(
-            out1_ref, scale=static_a2_scale, quant_dtype=AQDType
+            out1_ref_for_quant, scale=static_a2_scale, quant_dtype=AQDType
         )
     a2_qt = a2_qt.view(token, topk, -1)
 
