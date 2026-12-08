@@ -989,7 +989,12 @@ def launch_gemm_a8w8_256x256(
             rocdl.sched_mfma(1)
             rocdl.sched_dsrd(DS_PER_FRAG)
 
-        WAR_Q0, WAR_Q1, WAR_Q2, WAR_Q3 = (4, 15), (0, 11), (4, 11), (3, 10)
+        WAR_Q = [
+            (4, 15),
+            (0, 11),
+            (4, 11),
+            (3, 10),
+        ]  # per quadrant: MMA slots that issue loads
         WAR_WAIT_AT = 3
         WAR_PERM_AT = 11
 
@@ -1151,7 +1156,7 @@ def launch_gemm_a8w8_256x256(
                 ]
             return head + early, tail
 
-        def _compute_stage_lean(
+        def _k_step(
             stage,
             next_stage,
             future_slot,
@@ -1166,7 +1171,8 @@ def launch_gemm_a8w8_256x256(
             pref_gate=None,
             first_hook=None,
         ):
-            """One K-tile, four 64x64 quadrants, at most three fragment groups live."""
+            """One K-tile as four quadrants (each a half_m x half_n block of WMMAs), at most three
+            fragment groups live."""
             if const_expr(WAR_SCHED):
                 # The previous K-step already broadcast the scale bytes.
                 sa_k = [seed_sa[sm].load()[0] for sm in range_constexpr(N_SA)]
@@ -1386,82 +1392,34 @@ def launch_gemm_a8w8_256x256(
                 l2_at = {WAR_WAIT_AT: _wait_refill}
                 if const_expr(has_next):
                     l2_at = {WAR_WAIT_AT: lambda: (_wait_refill(), _seed_scales())}
+                cur_a, cur_b = _mk("a", "a1"), _mk("b", "b1")
+                a1, b1 = nxt["a1"], nxt["b1"]
                 if const_expr(parity == 0):
-                    _run(
-                        0,
-                        0,
-                        a0,
-                        b0,
-                        i_fast,
-                        _spread(_mk("b", "b1"), *WAR_Q0),
-                        head=_prep,
-                        free=WAR_Q0[0],
-                    )
-                    _run(
-                        0,
-                        half_n,
-                        a0,
-                        nxt["b1"],
-                        i_fast,
-                        _spread(_mk("a", "a1"), *WAR_Q1),
-                    )
-                    _run(
-                        half_m,
-                        half_n,
-                        nxt["a1"],
-                        nxt["b1"],
-                        j_fast,
-                        _spread(_seed("a"), *WAR_Q2),
-                        pre=_sig,
-                        at=l2_at,
-                    )
-                    _run(
-                        half_m,
-                        0,
-                        nxt["a1"],
-                        b0,
-                        diag_last,
-                        _spread(_seed("b"), *WAR_Q3),
-                        at=l3_at,
-                    )
+                    # (A0,B0) -> (A0,B1) -> (A1,B1) -> (A1,B0); load b1, a1, then seed a, b.
+                    quads = [
+                        (0, 0, a0, b0, i_fast, cur_b),
+                        (0, half_n, a0, b1, i_fast, cur_a),
+                        (half_m, half_n, a1, b1, j_fast, _seed("a")),
+                        (half_m, 0, a1, b0, diag_last, _seed("b")),
+                    ]
                 else:
-                    _run(
-                        0,
-                        0,
-                        a0,
-                        b0,
-                        j_fast,
-                        _spread(_mk("a", "a1"), *WAR_Q0),
-                        head=_prep,
-                        free=WAR_Q0[0],
-                    )
-                    _run(
-                        half_m,
-                        0,
-                        nxt["a1"],
-                        b0,
-                        j_fast,
-                        _spread(_mk("b", "b1"), *WAR_Q1),
-                    )
-                    _run(
-                        half_m,
-                        half_n,
-                        nxt["a1"],
-                        nxt["b1"],
-                        i_fast,
-                        _spread(_seed("b"), *WAR_Q2),
-                        pre=_sig,
-                        at=l2_at,
-                    )
-                    _run(
-                        0,
-                        half_n,
-                        a0,
-                        nxt["b1"],
-                        diag_last,
-                        _spread(_seed("a"), *WAR_Q3),
-                        at=l3_at,
-                    )
+                    # (A0,B0) -> (A1,B0) -> (A1,B1) -> (A0,B1); load a1, b1, then seed b, a.
+                    quads = [
+                        (0, 0, a0, b0, j_fast, cur_a),
+                        (half_m, 0, a1, b0, j_fast, cur_b),
+                        (half_m, half_n, a1, b1, i_fast, _seed("b")),
+                        (0, half_n, a0, b1, diag_last, _seed("a")),
+                    ]
+                hooks = [
+                    {"head": _prep, "free": WAR_Q[0][0]},
+                    {},
+                    {"pre": _sig, "at": l2_at},
+                    {"at": l3_at},
+                ]
+                for (wm0, wn0, act, wt, order, loads), span, hook in zip(
+                    quads, WAR_Q, hooks
+                ):
+                    _run(wm0, wn0, act, wt, order, _spread(loads, *span), **hook)
                 return
 
             n_slots = half_m * half_n
@@ -1497,85 +1455,31 @@ def launch_gemm_a8w8_256x256(
             sched_fence = lambda: rocdl.sched_barrier(0)
             # Mid-K: dense from slot 0. Else WAR gap (start=4) on 256/half=4.
             q0_start = (
-                0
-                if const_expr(DENSE_MIDK)
-                else (4 if const_expr(ASM_PIPE_ACTIVE and half_m == 4) else 0)
+                4
+                if const_expr(ASM_PIPE_ACTIVE and half_m == 4 and not DENSE_MIDK)
+                else 0
             )
             q1_fast = const_expr(parity == 0 if mx32 else parity == 1)
+            cur_a, cur_b = _mk("a", "a1"), _mk("b", "b1")
+            a1, b1 = nxt["a1"], nxt["b1"]
             if const_expr(parity == 0):
                 # (A0,B0) -> (A0,B1) -> (A1,B1) -> (A1,B0); produce b1 then a1.
-                _quad(
-                    0,
-                    0,
-                    a0,
-                    b0,
-                    _seq(_mk("b", "b1"), start=q0_start),
-                    False,
-                )
-                _quad(
-                    0,
-                    half_n,
-                    a0,
-                    nxt["b1"],
-                    _seq(_mk("a", "a1")),
-                    q1_fast,
-                    pre=sched_fence,
-                )
-                _quad(
-                    half_m,
-                    half_n,
-                    nxt["a1"],
-                    nxt["b1"],
-                    q2,
-                    True,
-                    pre=_sig,
-                )
-                _quad(
-                    half_m,
-                    0,
-                    nxt["a1"],
-                    b0,
-                    q3,
-                    True,
-                    pre=sched_fence,
-                )
+                quads = [
+                    (0, 0, a0, b0, _seq(cur_b, q0_start), False, None),
+                    (0, half_n, a0, b1, _seq(cur_a), q1_fast, sched_fence),
+                    (half_m, half_n, a1, b1, q2, True, _sig),
+                    (half_m, 0, a1, b0, q3, True, sched_fence),
+                ]
             else:
                 # (A0,B0) -> (A1,B0) -> (A1,B1) -> (A0,B1); produce a1 then b1.
-                _quad(
-                    0,
-                    0,
-                    a0,
-                    b0,
-                    _seq(_mk("a", "a1"), start=q0_start),
-                    True,
-                )
-                _quad(
-                    half_m,
-                    0,
-                    nxt["a1"],
-                    b0,
-                    _seq(_mk("b", "b1")),
-                    q1_fast,
-                    pre=sched_fence,
-                )
-                _quad(
-                    half_m,
-                    half_n,
-                    nxt["a1"],
-                    nxt["b1"],
-                    q2,
-                    False,
-                    pre=_sig,
-                )
-                _quad(
-                    0,
-                    half_n,
-                    a0,
-                    nxt["b1"],
-                    q3,
-                    False,
-                    pre=sched_fence,
-                )
+                quads = [
+                    (0, 0, a0, b0, _seq(cur_a, q0_start), True, None),
+                    (half_m, 0, a1, b0, _seq(cur_b), q1_fast, sched_fence),
+                    (half_m, half_n, a1, b1, q2, False, _sig),
+                    (0, half_n, a0, b1, q3, False, sched_fence),
+                ]
+            for wm0, wn0, act, wt, produce, n_fast, pre in quads:
+                _quad(wm0, wn0, act, wt, produce, n_fast, pre)
 
         SUPERS = K_TILES // KPAIR
         last_delta = (SUPERS - 1) * tdm_global_step
@@ -1702,11 +1606,6 @@ def launch_gemm_a8w8_256x256(
             for c in range_constexpr(num_buffers)
         ]
 
-        def _stage_args(g, rev_delta, fence_outstanding):
-            slot = g // KPAIR
-            delta = _min_i32(rev_delta + slot_delta[slot], last_delta)
-            return (g, (g + 1) % UNROLL, slot, delta, fence_outstanding)
-
         def _run_steady(owner_parity):
             for rev in range(n_full):
                 rev_delta = (rev * num_buffers) * tdm_global_step
@@ -1717,14 +1616,17 @@ def launch_gemm_a8w8_256x256(
                         _deferred_slots()
 
                 for g in range_constexpr(UNROLL):
-                    args = _stage_args(g, rev_delta, num_buffers - 2)
-                    boundary = g % KPAIR == KPAIR - 1
-                    _compute_stage_lean(
-                        *args,
-                        True,
-                        boundary,
-                        owner_parity,
-                        (rev, g // KPAIR),
+                    kslot = g // KPAIR
+                    _k_step(
+                        g,
+                        (g + 1) % UNROLL,
+                        kslot,
+                        _min_i32(rev_delta + slot_delta[kslot], last_delta),
+                        num_buffers - 2,
+                        has_next=True,
+                        boundary=g % KPAIR == KPAIR - 1,
+                        parity=owner_parity,
+                        sa_super=(rev, kslot),
                         first_hook=(
                             _first_refill if const_expr(BB_OK and g == 0) else None
                         ),
@@ -1752,21 +1654,18 @@ def launch_gemm_a8w8_256x256(
         rocdl.sched_barrier(0)
         for g in range_constexpr(UNROLL):
             if g < drain_s * KPAIR:
-                _compute_stage_lean(
+                kslot = g // KPAIR
+                prefetch = const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT))
+                _k_step(
                     g,
                     (g + 1) % UNROLL,
-                    g // KPAIR,
-                    (
-                        pref_delta[g // KPAIR]
-                        if const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT))
-                        else None
-                    ),
-                    num_buffers - 2 - g // KPAIR,
-                    g < UNROLL - 1,
-                    g % KPAIR == KPAIR - 1,
-                    0,
-                    (fx.Int32(n_full), g // KPAIR),
-                    prefetch=const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT)),
+                    kslot,
+                    pref_delta[kslot] if prefetch else None,
+                    num_buffers - 2 - kslot,
+                    has_next=g < UNROLL - 1,
+                    boundary=g % KPAIR == KPAIR - 1,
+                    sa_super=(fx.Int32(n_full), kslot),
+                    prefetch=prefetch,
                     fence_extra=DRAIN_PREF_BEFORE[g],
                     pref_gate=pref_bb if const_expr(BB_OK and g == BB_SLOT) else None,
                 )
