@@ -2064,11 +2064,25 @@ def compile_mixed_moe_gemm1_common(
                             tok_pt = (fx.Uint32(tid_pt) < fx.Uint32(tokens_i32)).select(
                                 tid_pt, fx.Int32(0)
                             )
-                            row_scales.append(
-                                buffer_ops.buffer_load(
-                                    pt_ax_rsrc, tok_pt, vec_width=1, dtype=T.f32
-                                )
+                            row_sc = buffer_ops.buffer_load(
+                                pt_ax_rsrc, tok_pt, vec_width=1, dtype=T.f32
                             )
+                            if const_expr(doweight_stage1):
+                                # The routed weight scales gate and up BEFORE the
+                                # activation (CK / torch_moe_stage1), not its result.
+                                if const_expr(
+                                    epilogue_pf is not None
+                                    and epilogue_pf[1] is not None
+                                ):
+                                    row_sc = row_sc * epilogue_pf[1][mi * 4 + ii]
+                                else:
+                                    row_sc = row_sc * buffer_ops.buffer_load(
+                                        sorted_w_rsrc,
+                                        sorted_row_pt,
+                                        vec_width=1,
+                                        dtype=f32,
+                                    )
+                            row_scales.append(row_sc)
                         row_vec = fx.Vector.from_elements(row_scales, f32_t)
                         for ni in range_constexpr(num_acc_n):
                             aidx = mi * num_acc_n + ni
@@ -2173,7 +2187,8 @@ def compile_mixed_moe_gemm1_common(
                 if const_expr(lds_out is None):
                     raise RuntimeError("CShuffle epilogue requires lds_out")
 
-                apply_weight = doweight_stage1 and not is_splitk
+                # per_token already weighted gate / up before the activation.
+                apply_weight = doweight_stage1 and not is_splitk and not per_token
 
                 def write_row_to_lds(
                     *,
