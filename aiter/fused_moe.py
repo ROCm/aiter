@@ -102,6 +102,7 @@ from aiter.moev2.segments.defaults import (
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
     _can_reroute_mxfp4_to_flydsl,
+    _check_a16wmix_runtime_limits,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_route_output_nbytes,
@@ -111,6 +112,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _flydsl_v2_stage2_wrapper,
     _get_flydsl_moe_kernels,
     _get_padding_for_flydsl,
+    _gfx942_mxfp4_a16w4_unsupported_reasons,
     _is_flydsl_stage2,
     _mxfp4_scale_u8,
     _needs_swiglu_bias_support,
@@ -1556,30 +1558,31 @@ def _fused_moe_impl(
             f"FHMoE block_size_M={block_size_M} does not match the selected "
             f"kernel block size {metadata.block_m}"
         )
-    # a16w16 tiles size moe_sorting and both gemms. A caller block_size_M that
-    # disagrees used to let stage1 run on the wrong layout; stage2 then raised
-    # FlyDSL stage2 sorting layout mismatch. Reject here, same as FHMoE.
-    # Not a general FlyDSL rule: some a16w4 names advertise sort_block_m !=
-    # tile_m via _sbm. a16w16 has no such suffix, so tile_m is the sort size.
-    _a16w16_kn1 = str(
+    # a16wmix (a16w16/a16w4/a16wint4) tiles size moe_sorting and both gemms. A
+    # caller block_size_M that disagrees used to let stage1 run on the wrong
+    # layout; stage2 then raised FlyDSL stage2 sorting layout mismatch. Reject
+    # here, same as FHMoE. Not a general FlyDSL rule: some a4w4/a8w4 names
+    # advertise sort_block_m != tile_m via _sbm; a16wmix has no such suffix.
+    _a16wmix_kn1 = str(
         getattr(metadata.stage1, "keywords", {}).get("kernelName", "") or ""
     )
-    if (
-        _a16w16_kn1.startswith("flydsl_moe1_abf16_wbf16_")
-        and block_size_M is not None
-        and int(block_size_M) != int(metadata.block_m)
-    ):
-        raise ValueError(
-            f"a16w16 block_size_M={block_size_M} does not match kernel tile "
-            f"{metadata.block_m}; moe_sorting and both gemm tiles share this size"
-        )
+    _check_a16wmix_runtime_limits(
+        _a16wmix_kn1,
+        block_size_M=block_size_M,
+        block_m=metadata.block_m,
+        M=M,
+        topk=topk,
+        global_E=global_E,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+    )
     if any(getattr(t, "a8w4_gfx942_layout", False) for t in (w1, w1_scale)) and not any(
-        k in _a16w16_kn1 for k in ("pertokenMXfp4Fp8_g1u1_novs_situv2", "_g942")
+        k in _a16wmix_kn1 for k in ("pertokenMXfp4Fp8_g1u1_novs_situv2", "_g942")
     ):
         raise ValueError(
             "W1 / W1 scale are relaid for the gfx942 a8w4 stage 1 "
             "(a8w4_gfx942_layout), which only the gfx942 1-stage asm kernel reads, "
-            f"but stage 1 is {_a16w16_kn1 or metadata.stage1}; "
+            f"but stage 1 is {_a16wmix_kn1 or metadata.stage1}; "
             "is AITER_SITUV2_A8W4=1 set?"
         )
     block_size_M = metadata.block_m if block_size_M is None else block_size_M
@@ -1700,6 +1703,16 @@ def _fused_moe_impl(
     # the expanded-scale path only.
     fused_compact_scale = False
     if herd_topk:
+        herd_sort_output = (
+            None
+            if (
+                not runtime_stage2_reduce
+                and _is_flydsl_stage2(metadata.stage2)
+                and output is not None
+                and output.data_ptr() % 4 != 0
+            )
+            else output
+        )
         (
             sorted_ids,
             sorted_weights,
@@ -1718,7 +1731,7 @@ def _fused_moe_impl(
             None,
             None,
             accumulate=not runtime_stage2_reduce,
-            output=output,
+            output=herd_sort_output,
             herd_topk=herd_topk,
             herd_routed_scaling_factor=herd_routed_scaling_factor,
         )
@@ -1838,6 +1851,16 @@ def _fused_moe_impl(
             # The reducer overwrites the final output, including masked rows.
             # An empty buffer also suppresses the sort's EP zero-fill.
             sort_output = torch.empty((0, 0), dtype=dtype, device=topk_ids.device)
+        elif (
+            not runtime_stage2_reduce
+            and _is_flydsl_stage2(metadata.stage2)
+            and sort_output is not None
+            and sort_output.data_ptr() % 4 != 0
+        ):
+            # Atomic BF16 GEMM2 uses 4-byte packed atomics and faults on an
+            # output at an odd bf16 element; allocate an aligned scratch
+            # moe_buf and let _return_output copy back to output.
+            sort_output = None
         sorting_ret = moe_sorting(
             topk_ids,
             topk_weight,
@@ -3826,9 +3849,10 @@ def get_2stage_cfgs(
                 "per-expert bias or interleaved gate/up weights; using default "
                 "heuristics"
             )
-        elif kn1.startswith("flydsl_moe1_abf16_wfp4_") and activation not in (
-            ActivationType.Swiglu,
-            ActivationType.Situv2,
+        elif (
+            gfx != "gfx942"
+            and kn1.startswith("flydsl_moe1_abf16_wfp4_")
+            and activation not in (ActivationType.Swiglu, ActivationType.Situv2)
         ):
             # The a16w4 operand preparation keeps A in bf16 only for SiTUv2 and
             # the Swiglu shapes re-routed off CK-Tile (_is_a16w4_* above the
@@ -4031,11 +4055,29 @@ def get_2stage_cfgs(
 
     if cfg is not None:
         kn2 = str(cfg.get("kernelName2", "") or "").strip()
-        if cktile_mxfp4_unsafe and _is_cktile_mxfp4_stage2_name(kn2):
+        if (
+            cktile_mxfp4_unsafe
+            or (
+                gfx == "gfx942"
+                and q_type == QuantType.per_1x32
+                and q_dtype_w == dtypes.fp4x2
+            )
+        ) and _is_cktile_mxfp4_stage2_name(kn2):
             cfg = None
             logger.warning(
                 "[fused_moe] discarding unsafe CK-Tile MXFP4 stage2 config "
                 f"for inter_dim={inter_dim}; using default heuristics"
+            )
+        elif (
+            gfx == "gfx942"
+            and q_type == QuantType.per_1x32
+            and q_dtype_w == dtypes.fp4x2
+            and ("ck2stages" in kn1 or "ck2stages" in kn2)
+        ):
+            cfg = None
+            logger.warning(
+                f"[fused_moe] discarding unsupported gfx942 MXFP4 CK2stages config "
+                f"({kn1!r}, {kn2!r}); using default heuristics"
             )
         elif kn2.startswith("opus_"):
             opus_supported, opus_reason = _opus_a8w4.cfg_is_supported(
@@ -4088,6 +4130,63 @@ def get_2stage_cfgs(
     weights_shuffled = (
         is_shuffled if opus_weights_shuffled is None else opus_weights_shuffled
     )
+
+    def _raise_gfx942_mxfp4_unsupported():
+        _gfx942_mxfp4_unsupported = _gfx942_mxfp4_a16w4_unsupported_reasons(
+            dtype=dtype,
+            q_dtype_a=q_dtype_a,
+            q_dtype_a2=q_dtype_a2,
+            input_dtype=input_dtype,
+            has_activation_scales=has_activation_scales,
+            has_input_activation_scales=_has_input_activation_scales,
+            activation=activation,
+            gate_mode=gate_mode,
+            gate_up_interleave=gate_up_interleave,
+            is_shuffled=weights_shuffled,
+            use_g1u1=use_g1u1,
+            doweight_stage1=doweight_stage1,
+            has_stage1_bias=has_stage1_bias,
+            has_stage2_bias=has_stage2_bias,
+            is_ep=is_ep,
+            has_stage2_scatter=has_stage2_scatter,
+            expert=expert,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+        )
+        if _gfx942_mxfp4_unsupported:
+            raise NotImplementedError(
+                "gfx942 MXFP4 (per_1x32 fp4x2) MoE only supports the FlyDSL a16w4 "
+                "(bf16 activation) backend (or tuned gfx942 a8w4 rows) and does "
+                "not support: " + "; ".join(_gfx942_mxfp4_unsupported)
+            )
+        return True
+
+    _is_a8w4_gfx942_candidate = (
+        gfx == "gfx942"
+        and q_type == QuantType.per_1x32
+        and q_dtype_w == dtypes.fp4x2
+        and q_dtype_a == dtypes.fp8
+        and cfg is not None
+        and not bypass_tuned_config
+        and (
+            (
+                cfg.get("run_1stage", False)
+                and "pertokenMXfp4Fp8_g1u1_novs_situv2" in kernel_name1
+            )
+            or (
+                not cfg.get("run_1stage", False)
+                and _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(kernel_name1)
+            )
+        )
+    )
+    _is_a16w4_gfx942 = False
+    if (
+        gfx == "gfx942"
+        and q_type == QuantType.per_1x32
+        and q_dtype_w == dtypes.fp4x2
+        and not _is_a8w4_gfx942_candidate
+    ):
+        _is_a16w4_gfx942 = _raise_gfx942_mxfp4_unsupported()
     try:
         full_impl = (
             None if bypass_tuned_config else resolve_fused_moe_impl(kernel_name1)
@@ -4276,6 +4375,8 @@ def get_2stage_cfgs(
                 f"[fused_moe] discarding gfx942 MXFP8 x MXFP4 1-stage asm config "
                 f"for {keys}: unsupported {unsupported}; using default heuristics"
             )
+    if _is_a8w4_gfx942_candidate and cfg is None:
+        _raise_gfx942_mxfp4_unsupported()
 
     use_non_temporal_load = False
     if cfg is None or bypass_tuned_config:
@@ -4649,7 +4750,13 @@ def get_2stage_cfgs(
     # Correct shapes keep their existing routing. Unsafe shapes leave CK-Tile
     # only when the target FlyDSL kernel accepts the shape and weight layout.
     # Calls with no safe fallback are rejected before the CK-Tile launch.
-    cktile_mxfp4_ok = not (cktile_mxfp4_unsafe and flydsl_can_take_over)
+    # gfx942 has no CK-Tile FP4 instances (#ifndef __gfx942__ in
+    # csrc/ck_tile_gemm_moe_2stages/gen_instances.py) and no classic CK2stages
+    # a16w4 instances; route supported gfx942 MXFP4 calls to FlyDSL a16w4 and
+    # reject unsupported combinations explicitly.
+    cktile_mxfp4_ok = gfx != "gfx942" and not (
+        cktile_mxfp4_unsafe and flydsl_can_take_over
+    )
     if (
         gate_mode != GateMode.SEPARATED
         and dtype in [dtypes.bf16, dtypes.fp16]
@@ -4790,7 +4897,7 @@ def get_2stage_cfgs(
         and use_g1u1
         and not doweight_stage1
     )
-    _is_a16w4 = _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted
+    _is_a16w4 = _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted or _is_a16w4_gfx942
     use_mxfp4_flydsl = _is_a16w4 or (
         dtype in [dtypes.bf16, dtypes.fp16]
         and q_type == QuantType.per_1x32
@@ -4861,8 +4968,16 @@ def get_2stage_cfgs(
         # w-dtype "fp4" => mxfp4 weight; "fp8" => mxfp8 weight (a8w8).
         _w_type = "fp8" if q_dtype_w == dtypes.fp8 else "fp4"
         _s2_tk = pick_flydsl_stage2_tile_k(inter_dim)
+        _s1_tk = 256
         # Per token tier: (tile_m, stage1 suffix, stage2 suffix).
-        if token < 2048:
+        if _is_a16w4 and gfx == "gfx942":
+            # gfx942 has 64 KiB of LDS, and a16w-mix needs 128 KiB at
+            # BM=128 x TILE_K=256. Keep stage1 at TILE_K=128 (no waves_per_eu
+            # cap) and cap BM at 64; at BM=16 gemm2 streams W loads (b_nt=2).
+            _tile_m = 16 if token < 1024 else 32 if token < 16384 else 64
+            _s1_tk, _s1_sfx = 128, ""
+            _s2_sfx = "_bnt2" if _tile_m == 16 else ""
+        elif token < 2048:
             _tile_m, _s1_sfx, _s2_sfx = 32, "_w2", "_bnt2"
         elif token < 4096:
             _tile_m, _s1_sfx, _s2_sfx = 64, "_w3_bnt0", ""
@@ -4871,7 +4986,7 @@ def get_2stage_cfgs(
         else:
             _tile_m, _s1_sfx, _s2_sfx = 64, "_w4_bnt0", ""
         _base_kn1 = flydsl_kernel_name(
-            1, _a_type, _w_type, _out_type, _tile_m, 128, 256
+            1, _a_type, _w_type, _out_type, _tile_m, 128, _s1_tk
         )
         _base_kn2 = flydsl_kernel_name(
             2, _a_type, _w_type, _out_type, _tile_m, 128, _s2_tk, "atomic"
@@ -5318,16 +5433,11 @@ def fused_moe_2stages(
         a1_scale = None
     elif (
         quant_type == QuantType.per_1x32
-        and dtype in [dtypes.bf16, dtypes.fp16]
+        and dtype in (dtypes.bf16, dtypes.fp16)
         and w1.dtype == dtypes.fp4x2
         and (
-            q_dtype_a in [dtypes.bf16, dtypes.fp16]
-            and (
-                activation
-                in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
-                or gate_mode == GateMode.INTERLEAVE
-            )
-            or (q_dtype_a in [dtypes.fp4x2] and metadata.ksplit > 1 and is_shuffled)
+            q_dtype_a in (dtypes.bf16, dtypes.fp16)
+            or (q_dtype_a == dtypes.fp4x2 and metadata.ksplit > 1 and is_shuffled)
         )
     ):
         a1 = hidden_states.to(dtype)
@@ -5592,12 +5702,10 @@ def fused_moe_2stages(
         a2 = a2.view(token_num, topk, -1)
     elif (
         quant_type == QuantType.per_1x32
-        and dtype in [dtypes.bf16, dtypes.fp16]
+        and dtype in (dtypes.bf16, dtypes.fp16)
         and w1.dtype == dtypes.fp4x2
         and (
-            q_dtype_a in [dtypes.bf16, dtypes.fp16]
-            and activation
-            in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
+            q_dtype_a in (dtypes.bf16, dtypes.fp16)
             or (metadata.ksplit > 1 and is_shuffled)
         )
     ):

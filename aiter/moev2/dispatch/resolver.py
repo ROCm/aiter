@@ -33,12 +33,15 @@ from ..execute.metadata import AsmMoeMode, MOEMetadata
 from ..segments.asm import _retarget_asm_activation, stage2_block_m
 from ..segments.base import NO_OPTIONS, Params, UntunedFallback
 from ..segments.ck import _require_shuffled_gfx950_fp8
+from ..segments.ck_tile import _is_cktile_mxfp4_stage2_name
 from ..segments.defaults import (
     BLOCK_SIZE_M,
     default_block_m,
     default_ksplit,
     use_nt,
 )
+from ..segments.flydsl import _gfx942_mxfp4_a16w4_unsupported_reasons
+from ..segments.mxfp4 import mxfp4_row_rejection
 from ..segments.whole_graph import FusedMoeImplResolutionError, resolve_fused_moe_impl
 from . import kernel_names, overrides, profile, ranking, tuned
 from .buf import CALL_INPUT
@@ -498,6 +501,35 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
 
     if not plans:
         return declined("no feasible plan")
+    if (
+        problem.arch == "gfx942"
+        and problem.quant_type == QuantType.per_1x32
+        and problem.w1.dtype == dtypes.fp4x2
+    ):
+        s, layout = problem.shape, problem.layout
+        reasons = _gfx942_mxfp4_a16w4_unsupported_reasons(
+            dtype=problem.out_dtype,
+            q_dtype_a=problem.act_in.dtype,
+            q_dtype_a2=None if problem.inter is None else problem.inter.dtype,
+            input_dtype=problem.in_dtype,
+            has_activation_scales="act_scales" in problem.features,
+            has_input_activation_scales="a1_scale" in problem.features,
+            activation=problem.activation.activation,
+            gate_mode=problem.gate_mode,
+            gate_up_interleave=layout.gate_up_interleave,
+            is_shuffled=problem.fully_shuffled,
+            use_g1u1=layout.g1u1,
+            doweight_stage1="doweight_stage1" in problem.features,
+            has_stage1_bias="bias1" in problem.features,
+            has_stage2_bias="bias2" in problem.features,
+            is_ep=problem.is_ep,
+            has_stage2_scatter="scatter" in problem.features,
+            expert=s.experts,
+            model_dim=s.model_dim,
+            inter_dim=s.inter_dim,
+        )
+        if reasons:
+            return declined("gfx942 MXFP4 unsupported: " + "; ".join(reasons))
     keys = problem.log_keys()
     logs = []
     cfg = select_row(problem, logs)
@@ -602,6 +634,33 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             note(f"tuned row discarded: {warning}")
             cfg = None
         matched = None
+        if (
+            cfg is not None
+            and not cfg.get("run_1stage", False)
+            and problem.arch == "gfx942"
+            and problem.quant_type == QuantType.per_1x32
+            and problem.w1.dtype == dtypes.fp4x2
+        ):
+            kn1_raw = str(cfg.get("kernelName1", "") or "").strip()
+            kn2_raw = str(cfg.get("kernelName2", "") or "").strip()
+            rejection = mxfp4_row_rejection(problem, cfg)
+            warning = None if rejection is None else rejection.warning
+            if warning is None and _is_cktile_mxfp4_stage2_name(kn2_raw):
+                warning = (
+                    "[fused_moe] discarding unsafe CK-Tile MXFP4 stage2 config "
+                    f"for inter_dim={problem.shape.inter_dim}; using default heuristics"
+                )
+            elif warning is None and ("ck2stages" in kn1_raw or "ck2stages" in kn2_raw):
+                warning = (
+                    f"[fused_moe] discarding unsupported gfx942 MXFP4 CK2stages config "
+                    f"({kn1_raw!r}, {kn2_raw!r}); using default heuristics"
+                )
+            if warning is not None:
+                if problem.extras.get("tuned_table") is not None:
+                    return declined("gfx942 MXFP4 row discarded for a dedicated table")
+                logs.append((WARNING, warning))
+                note(f"tuned row discarded: {warning}")
+                cfg = None
         if cfg is not None:
             matched = match_row(plans, cfg)
             if isinstance(matched, str):

@@ -779,6 +779,138 @@ def _needs_swiglu_bias_support(dtype, quant_type):
     return dtype in [dtypes.bf16, dtypes.fp16] and quant_type == QuantType.per_1x32
 
 
+def _gfx942_mxfp4_a16w4_unsupported_reasons(
+    *,
+    dtype,
+    q_dtype_a,
+    q_dtype_a2=None,
+    input_dtype=None,
+    has_activation_scales=False,
+    has_input_activation_scales=False,
+    activation,
+    gate_mode,
+    gate_up_interleave,
+    is_shuffled,
+    use_g1u1,
+    doweight_stage1,
+    has_stage1_bias,
+    has_stage2_bias,
+    is_ep,
+    has_stage2_scatter=False,
+    expert,
+    model_dim,
+    inter_dim,
+) -> list[str]:
+    """Return reasons a gfx942 MXFP4 call cannot use the FlyDSL a16w4 backend."""
+    w1_bytes = int(expert) * int(inter_dim) * int(model_dim)
+    return [
+        why
+        for bad, why in (
+            (dtype != dtypes.bf16, f"dtype={dtype} (requires bf16)"),
+            (
+                q_dtype_a != dtypes.bf16,
+                f"activation quant dtype={q_dtype_a} (requires bf16)",
+            ),
+            (
+                q_dtype_a2 not in (None, dtypes.bf16),
+                f"intermediate quant dtype={q_dtype_a2} (requires bf16)",
+            ),
+            (
+                input_dtype not in (None, dtypes.bf16),
+                f"input_dtype={input_dtype} (requires bf16)",
+            ),
+            (
+                has_activation_scales or has_input_activation_scales,
+                "activation scales (a1_scale/a2_scale)",
+            ),
+            (
+                activation
+                not in (
+                    ActivationType.Situv2,
+                    ActivationType.Swiglu,
+                    ActivationType.Silu,
+                ),
+                f"activation={activation} (supports Situv2, Swiglu, Silu)",
+            ),
+            (
+                gate_mode != GateMode.SEPARATED or gate_up_interleave is True,
+                (
+                    f"gate_mode={gate_mode.value!r} / gate_up_interleave="
+                    f"{gate_up_interleave!r} (requires GateMode.SEPARATED)"
+                ),
+            ),
+            (
+                not is_shuffled,
+                "non-preshuffled weights (both w1 and w2 must be preshuffled)",
+            ),
+            (not use_g1u1, "use_g1u1=False (requires g1u1)"),
+            (doweight_stage1, "doweight_stage1=True"),
+            (has_stage1_bias or has_stage2_bias, "per-expert bias"),
+            (is_ep, "expert-parallel masking (expert_mask)"),
+            (has_stage2_scatter, "stage2_scatter"),
+            (
+                model_dim % 256 != 0,
+                f"model_dim={model_dim} (must be a multiple of 256)",
+            ),
+            (
+                inter_dim % 128 != 0,
+                f"inter_dim={inter_dim} (must be a multiple of 128)",
+            ),
+            (
+                w1_bytes > 0xFFFFFFFF,
+                f"packed W1 size {w1_bytes} bytes exceeds 32-bit buffer limit (0xFFFFFFFF)",
+            ),
+        )
+        if bad
+    ]
+
+
+_A16WMIX_STAGE1_PREFIXES = (
+    "flydsl_moe1_abf16_wbf16_",
+    "flydsl_moe1_abf16_wfp4_",
+    "flydsl_moe1_abf16_wint4_",
+)
+
+
+def _check_a16wmix_runtime_limits(
+    kernel_name1: str,
+    *,
+    block_size_M,
+    block_m,
+    M: int,
+    topk: int,
+    global_E: int,
+    model_dim: int,
+    inter_dim: int,
+) -> None:
+    """Validate tile/sorting block_m agreement and 32-bit signed byte offsets for
+    FlyDSL a16wmix (a16w16, a16w4, a16wi4) before moe_sorting runs."""
+    if not kernel_name1.startswith(_A16WMIX_STAGE1_PREFIXES):
+        return
+    if block_size_M is not None and int(block_size_M) != int(block_m):
+        raise ValueError(
+            f"FlyDSL a16wmix block_size_M={block_size_M} does not match kernel tile "
+            f"{block_m}; moe_sorting and both gemm tiles share this size"
+        )
+    a1_nbytes = int(M) * int(model_dim) * 2
+    if a1_nbytes > 0x7FFFFFFF:
+        raise NotImplementedError(
+            f"FlyDSL a16wmix MoE input tensor size {a1_nbytes} bytes "
+            f"(M={M}, model_dim={model_dim}) exceeds the 32-bit signed "
+            "byte-offset limit (0x7FFFFFFF)."
+        )
+    effective_block_m = int(block_m if block_size_M is None else block_size_M)
+    max_sorted_rows = int(M) * int(topk) + int(global_E) * effective_block_m
+    a2_nbytes = max_sorted_rows * int(inter_dim) * 2
+    if a2_nbytes > 0x7FFFFFFF:
+        raise NotImplementedError(
+            f"FlyDSL a16wmix MoE intermediate tensor size {a2_nbytes} bytes "
+            f"(M={M}, topk={topk}, global_E={global_E}, block_m={effective_block_m}, "
+            f"inter_dim={inter_dim}) exceeds the 32-bit signed byte-offset limit "
+            "(0x7FFFFFFF)."
+        )
+
+
 def _can_reroute_mxfp4_to_flydsl(
     *,
     model_dim,

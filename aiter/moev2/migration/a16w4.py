@@ -51,11 +51,17 @@ SEGMENTS = (
 )
 
 ACTIVATIONS = (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
+GFX942_ACTIVATIONS = (
+    ActivationType.Silu,
+    ActivationType.Swiglu,
+    ActivationType.Situv2,
+)
 GATE_MODES = (GateMode.SEPARATED, GateMode.INTERLEAVE)
 
 
 def why_not(call):
     """Why this path does not claim the `fused_moe_` call, or None if it does."""
+    gfx942 = local.get_gfx_runtime() == "gfx942"
     reason = local.why_not(
         call,
         (QuantType.per_1x32,),
@@ -63,8 +69,8 @@ def why_not(call):
         (dtypes.fp4x2,),
         act_dtypes=(dtypes.bf16,),
         act_dtype_arg=True,
-        activations=ACTIVATIONS,
-        gate_modes=GATE_MODES,
+        activations=GFX942_ACTIVATIONS if gfx942 else ACTIVATIONS,
+        gate_modes=(GateMode.SEPARATED,) if gfx942 else GATE_MODES,
         bias=True,
         act_params=True,
         pads=True,
@@ -93,13 +99,15 @@ def claims(call) -> bool:
 
 def takes(problem) -> bool:
     """The dispatch keys this path runs: the key-level counterpart of `claims`."""
+    gfx942 = problem.arch == "gfx942"
+    activations = GFX942_ACTIVATIONS if gfx942 else ACTIVATIONS
     relu2 = problem.activation.activation == ActivationType.Relu2
     return (
         local.key_args_supported(
             problem,
             ARCHS,
-            activations=tuple(a.name.lower() for a in ACTIVATIONS),
-            gate_modes=GATE_MODES,
+            activations=tuple(a.name.lower() for a in activations),
+            gate_modes=(GateMode.SEPARATED,) if gfx942 else GATE_MODES,
             act_params=True,
             bias=True,
             pads=True,
