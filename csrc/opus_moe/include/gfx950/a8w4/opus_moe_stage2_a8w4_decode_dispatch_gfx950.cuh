@@ -45,10 +45,21 @@ inline void opus_moe_stage2_a8w4_decode_dispatch_gfx950(
     const opus_moe_stage2_a8w4_kargs& kargs,
     hipStream_t stream)
 {
-    switch(kid)
+    if(kargs.bias2 != nullptr)
     {
-    GENERATE_OPUS_MOE_STAGE2_A8W4_DECODE_DISPATCH_CASES
-    default: break;
+        switch(kid)
+        {
+        GENERATE_OPUS_MOE_STAGE2_A8W4_DECODE_BIAS2_DISPATCH_CASES
+        default: break;
+        }
+    }
+    else
+    {
+        switch(kid)
+        {
+        GENERATE_OPUS_MOE_STAGE2_A8W4_DECODE_DISPATCH_CASES
+        default: break;
+        }
     }
     AITER_CHECK(false,
                 "unreachable A8W4 kernel dispatch for kid=",

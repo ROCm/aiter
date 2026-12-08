@@ -21,6 +21,9 @@ struct OpusMoeStage2A8W4DecodeShape
 {
     // Atomic vs MXFP8 route-out is a structural compile-time choice.
     static constexpr bool DIRECT_ATOMIC_OUT = DirectAtomicOut;
+    // Per-expert stage2 bias is a separate kernel instance, see
+    // OpusMoeStage2A8W4DecodeWithBias2.
+    static constexpr bool HAS_BIAS2 = false;
     static constexpr bool IS_BM16 = BlockM == opus_moe::kStage2A8W4DecodeBlockM16;
     static constexpr bool IS_BM32_BN256 =
         BlockM == opus_moe::kStage2A8W4DecodeBlockM32 && BlockN == opus_moe::kStage2A8W4DecodeBlockN256;
@@ -113,4 +116,12 @@ struct OpusMoeStage2A8W4DecodeShape
     static_assert(STEADY_PAIR_SLOTS >= 1 && STEADY_PAIR_SLOTS <= PAIR_SLOTS);
     static_assert(SortBlockM > 0 && (SortBlockM & (SortBlockM - 1)) == 0);
     static_assert(B_M % ROUTE_M_STRIDE == 0);
+};
+
+// Same decode shape with the per-expert stage2 bias epilogue:
+// out += (acc + bias2[expert, col]) * route_weight.
+template<typename Shape>
+struct OpusMoeStage2A8W4DecodeWithBias2 : Shape
+{
+    static constexpr bool HAS_BIAS2 = true;
 };

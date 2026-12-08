@@ -401,7 +401,8 @@ void opus_moe_stage2_a8w4_decode_fwd(
     int actual_topk,
     int block_m,
     int kernel_id,
-    int inter_dim_pad)
+    int inter_dim_pad,
+    std::optional<aiter_tensor_t> bias2)
 {
     const bool inter_states_sorted = inter_states.dim() == 2;
     check_tensor(inter_states,
@@ -520,6 +521,22 @@ void opus_moe_stage2_a8w4_decode_fwd(
     AITER_CHECK(out.stride(1) == 1,
                 "Opus A8W4 stage2 expects contiguous columns in out, got stride(1)=",
                 out.stride(1));
+    if(bias2.has_value())
+    {
+        check_tensor(*bias2, "bias2", 2, "[expert, model_dim]", AITER_DTYPE_fp32, "fp32");
+        check_same_device(inter_states, "inter_states", *bias2, "bias2");
+        AITER_CHECK(bias2->size(0) >= num_experts && bias2->size(1) >= model_dim &&
+                        bias2->stride(1) == 1,
+                    "Opus A8W4 stage2 bias2 must be contiguous-column [expert >= ",
+                    num_experts,
+                    ", model_dim >= ",
+                    model_dim,
+                    "], got [",
+                    bias2->size(0),
+                    ", ",
+                    bias2->size(1),
+                    "]");
+    }
     if(token_num == 0 || model_dim == 0 || logical_inter_dim == 0)
         return;
 
@@ -561,6 +578,11 @@ void opus_moe_stage2_a8w4_decode_fwd(
     // stable than making route-out a pure compile-time else branch.
     kargs.route_out_fp8 = route_out_fp8 ? 1 : 0;
     kargs.route_out_row_bytes = route_out_fp8 ? out.stride(0) : 0;
+    // A non-null bias2 selects the bias2 kernel instance of the same kid.
+    kargs.bias2 = bias2.has_value()
+                      ? reinterpret_cast<const float*>(bias2->data_ptr())
+                      : nullptr;
+    kargs.stride_bias2_e = bias2.has_value() ? bias2->stride(0) : 0;
 
     HipDeviceGuard guard(inter_states.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();

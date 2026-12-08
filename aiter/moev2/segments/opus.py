@@ -176,6 +176,10 @@ class OpusGemm2(Segment):
             block_m=row.get("block_m", BLOCK_SIZE_M),
             is_ep=p.is_ep,
             has_stage2_bias="bias2" in p.features,
+            stage2_bias_forwarded=(
+                _opus_a8w4.stage1_forwards_stage2_bias(row.get("kernelName1", ""))
+                and swiglu_bias(p)
+            ),
         )
         if supported:
             return None
@@ -205,4 +209,6 @@ class OpusGemm2(Segment):
         if params.kernel1.startswith(("flydsl_", "opus_moe1_")):
             # The tuned FlyDSL/Opus branch.
             fields["skip_inter_quant"] = "_moe2_layout_" in params.kernel
+        if _opus_a8w4.stage1_forwards_stage2_bias(params.kernel1):
+            fields["stage2_has_bias"] = swiglu_bias(p)
         return fields

@@ -440,7 +440,11 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
             get_gfx() not in ("gfx942", "gfx950"),
             f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={get_gfx()!r})",
         ),
-        (c["bias1"] is not None or c["bias2"] is not None, "per-expert bias"),
+        # As in fused_moe: only SiTUv2 has no bias on the FlyDSL a16w4 stages.
+        (
+            is_situv2 and (c["bias1"] is not None or c["bias2"] is not None),
+            "per-expert bias",
+        ),
         (c["expert_mask"] is not None, "expert-parallel masking"),
         (
             not (is_shuffled and c.isG1U1 and not c["doweight_stage1"]),

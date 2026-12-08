@@ -103,6 +103,9 @@ struct opus_moe_stage2_a8w4_kargs
     int a_scale_words_per_row_pack;
     int w_scale_words_per_row_pack;
     int64_t route_out_row_bytes;  // fp8 route_out row stride bytes (= model_dim + model_dim/8).
+    // Optional f32 [expert, model_dim] stage2 bias; read only by HAS_BIAS2 instances.
+    const float* __restrict__ bias2;
+    int64_t stride_bias2_e;
 };
 
 static __device__ __forceinline__ int opus_moe_token_id(int32_t packed)

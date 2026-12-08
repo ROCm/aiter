@@ -775,6 +775,20 @@ def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=
     ) or (q_dtype_a == dtypes.fp8 and gate_mode == GateMode.INTERLEAVE)
 
 
+def _a16w4_flydsl_row_takes_bias(kn1, kn2, activation, has_stage2_bias) -> bool:
+    """Whether a tuned a16w4 FlyDSL row serves a call with a per-expert bias.
+
+    The a16w4 (`abf16_wfp4`) stage 1 adds bias1 and the a16w4 stage 2 adds bias2.
+    fused_moe hands a bias to the stages only for Swiglu, so any other activation
+    would run the row without it.
+    """
+    return (
+        kn1.startswith("flydsl_moe1_abf16_wfp4_")
+        and activation == ActivationType.Swiglu
+        and (not has_stage2_bias or kn2.startswith("flydsl_moe2_abf16_wfp4_"))
+    )
+
+
 def _needs_swiglu_bias_support(dtype, quant_type):
     return dtype in [dtypes.bf16, dtypes.fp16] and quant_type == QuantType.per_1x32
 

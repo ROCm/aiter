@@ -90,6 +90,14 @@ KNOWN = (
         "stops before the ranking region that names the legacy branch",
     ),
     Known(
+        "FlyDSL a16w16 untuned default",
+        frozenset({"a16w16"}),
+        r"FlyDSL a16w16 untuned default is not ported$",
+        lambda p: True,
+        "not ported: the a16w16 path has no FlyDSL a16w16 segments; legacy runs the "
+        "shape-picked FlyDSL kernels for untuned bf16 calls on gfx950 with 256 CUs",
+    ),
+    Known(
         "CK 2-stage a16w4 (1f.2)",
         frozenset({"a16w4"}),
         r"CK 2-stage a16w4 is not ported$",

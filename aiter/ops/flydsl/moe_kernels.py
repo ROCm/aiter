@@ -263,6 +263,13 @@ def a16w4_shared_tile_from_params(params: dict) -> dict:
     return {k: params[k] for k in keys if params.get(k) is not None}
 
 
+def _a16w4_bias(bias: torch.Tensor | None) -> torch.Tensor | None:
+    """Return the per-expert bias as the contiguous float32 the a16w-mix kernels read."""
+    if bias is None:
+        return None
+    return bias.to(torch.float32).contiguous()
+
+
 def _a16w4_shared_tile(shared_tile: dict | None, stage: int) -> dict:
     """Return the ``flydsl_a16w4_gemm{stage}`` shared-tile kwargs (stage 2: no k_wave)."""
     tile = dict(shared_tile or {})
@@ -1001,6 +1008,9 @@ def compile_flydsl_moe_stage1(
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
             # fp4 byte-LUT decode, LDS staging) from this arch string.
             rocm_arch=str(get_rocm_arch()),
+            # Only when set, so the cache key of a bias-free build equals the
+            # runtime launch's.
+            **({"enable_bias": True} if enable_bias else {}),
         )
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import GateMode, compile_mixed_moe_gemm1
@@ -1089,6 +1099,7 @@ def compile_flydsl_moe_stage2(
             rocm_arch=str(get_rocm_arch()),
             epilog=("reduce" if b_dtype == "int4" and mode == "reduce" else "atomic"),
             topk=topk,
+            **({"enable_bias": True} if enable_bias else {}),
         )
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import compile_mixed_moe_gemm2
@@ -1939,6 +1950,7 @@ def _flydsl_moe_stage1_impl(
             fused_shared_w1_scale=fused_shared_w1_scale,
             shared_inter_bf16=shared_inter_bf16,
             **_a16w4_shared_tile(shared_tile, 1),
+            bias=_a16w4_bias(bias),
         )
         return inter_sorted
     # gfx942 a8w4 (MXFP8 A x MXFP4 W), the `_g942` names (in_dtype="a8w4_gfx942"). The
@@ -2576,6 +2588,7 @@ def _flydsl_moe_stage2_impl(
             fused_shared_w2=fused_shared_w2,
             fused_shared_w2_scale=fused_shared_w2_scale,
             **_a16w4_shared_tile(shared_tile, 2),
+            bias=_a16w4_bias(bias),
         )
         if _epilog == "reduce":
             _run_moe_reduction(

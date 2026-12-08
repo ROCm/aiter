@@ -21,7 +21,8 @@ void opus_moe_stage2_a8w4_decode_fwd(
     int topk,
     int block_m,
     int kernel_id,
-    int inter_dim_pad);
+    int inter_dim_pad,
+    std::optional<aiter_tensor_t> bias2);
 
 void opus_moe_stage2_reduce_token_slot_route_output_fwd(aiter_tensor_t& route_out,
                                                         aiter_tensor_t& out,

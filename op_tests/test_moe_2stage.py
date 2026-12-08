@@ -49,7 +49,10 @@ from aiter.ops.flydsl.moe_common import (
 )
 from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
 from aiter.ops.moe_limits import normalize_swiglu_limit
-from aiter.ops.opus.moe_stage2_a8w4 import _route_workspace_token_capacity
+from aiter.ops.opus.moe_stage2_a8w4 import (
+    _route_workspace_token_capacity,
+    stage1_forwards_stage2_bias,
+)
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant, per_1x32_i4_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
@@ -1161,9 +1164,13 @@ def _iter_csv_cases():
         # Only Swiglu callers pass an expert bias; the AOT cache has no bias
         # variant for other activations.
         kwargs["disable_stage1_bias"] = kwargs["actType"] != aiter.ActivationType.Swiglu
+        # An Opus stage2 takes the bias only after a FlyDSL stage1.
         kwargs["disable_stage2_bias"] = (
             post_reduce
-            or kernel_name2.startswith("opus_")
+            or (
+                kernel_name2.startswith("opus_")
+                and not stage1_forwards_stage2_bias(kernel_name1)
+            )
             or kwargs["disable_stage1_bias"]
         )
         if kwargs["inter_dim"] % 256 != 0 and _can_reroute_mxfp4_to_flydsl(

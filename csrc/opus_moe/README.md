@@ -53,8 +53,15 @@ The A8W4 path takes:
 - `a2_scale [route, scale_cols]`, FP8 E8M0.
 - `w2_scale [expert * hidden, scale_cols]`, FP8 E8M0.
 - CK/Opus MoE sorting metadata and optional `sorted_weights`.
+- Optional `bias2 [expert, hidden]`, FP32 per-expert stage2 bias.
 - `out [token, hidden]`, BF16 direct output, BF16 per-slot route output, or
   MXFP8 per-slot route output.
+
+With `bias2` a routed row contributes `(gemm + bias2[expert]) * weight`. Every
+kid has a second kernel instance with the bias epilogue
+(`OpusMoeStage2A8W4DecodeWithBias2<Shape>`), compiled in its own device shard
+and selected when `bias2` is passed; calls without it run the unchanged
+bias-free instance.
 
 Direct-output kids atomically accumulate into `[token, hidden]`. The BF16
 route-out kid writes `[token * topk, hidden]`; the MXFP8 route-out kid writes
@@ -141,7 +148,7 @@ the A8W4 dispatch wrapper for
 
 Host launch templates stay in their C++ dispatch headers and see only kernel
 forward declarations. The generator emits device-only shards: one A8W4 stage2
-shard per effective inter dim, one Stage1 shard per pipeline family, one
+shard plus one for its bias2 instances, one Stage1 shard per pipeline family, one
 route-reduce shard per specialized topk, and one private BF16 shard. Each shard
 uses explicit kernel instantiation. This keeps the exact specialization set and
 GPU ISA while allowing Ninja to compile the otherwise independent device work
@@ -168,8 +175,10 @@ dumps should stay outside the repository.
 - A8W4 codegen derives compiled logical/effective inter dims from tuned CSV
   Opus rows. Because the public CSV schema does not encode `inter_dim_pad`,
   the current DSV4 `512-128 -> 384` path is kept by a small codegen seed.
-- A8W4 direct-output kernels do not support EP `expert_mask/topk_ids` or
-  `bias2`.
+- A8W4 stage2 kernels do not support EP `expert_mask/topk_ids`.
+- `bias2` reaches Opus stage2 only from the tuned FlyDSL stage1 branch of
+  `fused_moe`; rows with an MXMOE, Opus or CK stage1 are still discarded for a
+  call that carries a stage2 bias.
 - A8W4 route-out kids include a BF16 precision fallback and the MXFP8 path used
   for the fastest large-token route-output candidate.
 - Final fused MoE enablement should be case-gated through tuned CSV entries, not

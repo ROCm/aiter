@@ -101,6 +101,7 @@ from aiter.moev2.segments.defaults import (
 )
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
+    _a16w4_flydsl_row_takes_bias,
     _can_reroute_mxfp4_to_flydsl,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
@@ -1397,7 +1398,12 @@ def _fused_moe_impl(
                     f"(gfx={get_gfx()!r})"
                 ),
             ),
-            (bias1 is not None or bias2 is not None, "per-expert bias"),
+            # The FlyDSL a16w4 stages add the bias for Swiglu; SiTUv2 calls get no
+            # bias from fused_moe_2stages, so they would run without it.
+            (
+                _is_a16w4_situv2 and (bias1 is not None or bias2 is not None),
+                "per-expert bias",
+            ),
             (expert_mask is not None, "expert-parallel masking"),
             (
                 not (isShuffled and isG1U1 and not doweight_stage1),
@@ -3339,14 +3345,16 @@ def _can_reroute_bf16_to_a16wmix(
     has_stage1_bias,
     hidden_pad,
     intermediate_pad,
+    a16w16_flydsl_default=False,
 ):
     """Whether untuned/CK BF16 QuantType.No can take the a16wmix a16w16 port.
 
-    Not a default-path swap: ``None`` / ``0.0`` / ``+inf`` stay on CK, so
-    existing callers stay bit-identical. The finite limit is the gate; there is
-    no ``AITER_*`` override. Weights must be preshuffled; a16wmix consumes
-    shuffle_weight (16,16). ``gfx`` is the live device from
-    ``get_gfx_runtime()``.
+    A finite ``swiglu_limit`` is one gate: ``None`` / ``0.0`` / ``+inf`` stay on
+    CK there, so those callers stay bit-identical. ``a16w16_flydsl_default`` is
+    the other: the caller sets it for an untuned call that the FlyDSL default
+    serves (see ``_a16w16_flydsl_is_default``). There is no ``AITER_*``
+    override. Weights must be preshuffled; a16wmix consumes shuffle_weight
+    (16,16). ``gfx`` is the live device from ``get_gfx_runtime()``.
     """
     # gfx90a and RDNA must not fall through to the gfx950 compile path.
     if gfx not in _A16WMIX_BF16_ARCHS:
@@ -3367,7 +3375,110 @@ def _can_reroute_bf16_to_a16wmix(
         and inter_dim % 128 == 0
     ):
         return False
-    return _swiglu_limit_is_active(swiglu_limit)
+    return _swiglu_limit_is_active(swiglu_limit) or a16w16_flydsl_default
+
+
+# The untuned a16w16 FlyDSL default applies up to this many sorted rows per expert
+# (token * topk / expert). Above it CK 2-stage is faster on gfx950 even against
+# tuned FlyDSL tiles, so those calls keep CK.
+_A16W16_DEFAULT_MAX_ROWS_PER_EXPERT = 64
+# The CU count the tiles were measured on (the default is gated on it).
+_A16W16_CU = 256
+
+
+def _a16w16_untuned_tiles(token, topk, expert, model_dim, inter_dim):
+    """Pick the untuned a16w16 (bf16 A x bf16 W) FlyDSL kernels by shape.
+
+    Returns ``(kernelName1, kernelName2, tile_m)``. The best tiles of the tuned
+    rows follow the sorted rows per expert, ``token * topk / expert``: few rows
+    run a small N tile with the K-wave split, many rows run larger M and N
+    tiles. The stage-1 candidates are tried in order and the first one whose
+    tiles divide ``inter_dim`` and ``model_dim`` is taken; ``t{m}x128x128`` fits
+    every shape the a16w16 port accepts. Stage 2 has one N tile (128).
+    """
+    from aiter.ops.flydsl.moe_kernels import (
+        flydsl_kernel_name,
+        get_flydsl_kernel_params,
+    )
+
+    rows = token * topk / expert
+    if rows <= 16:
+        tile_m = 16
+    elif rows <= 32:
+        tile_m = 32
+    elif rows < 128:
+        tile_m = 64
+    else:
+        tile_m = 128
+    # (tile_n, tile_k, k_wave) per tile_m, best first.
+    candidates = {
+        16: [(16, 256, 4), (16, 128, 4), (32, 128, 2), (64, 256, 1)],
+        32: [(64, 256, 1), (64, 128, 1), (32, 128, 2)],
+        64: [(64, 128, 1)],
+        128: [],
+    }
+    b_nt = "_bnt0" if rows > 64 else ""
+
+    kn1 = flydsl_kernel_name(1, "bf16", "bf16", "bf16", tile_m, 128, 128)
+    for tile_n, tile_k, k_wave in candidates[tile_m] + [(128, 128, 1)]:
+        if inter_dim % tile_n or model_dim % (k_wave * tile_k):
+            continue
+        name = flydsl_kernel_name(1, "bf16", "bf16", "bf16", tile_m, tile_n, tile_k)
+        name += b_nt + (f"_kw{k_wave}" if k_wave > 1 else "")
+        if get_flydsl_kernel_params(name) is not None:
+            kn1 = name
+            break
+    tile_k2 = 256 if tile_m <= 32 and inter_dim % 256 == 0 else 128
+    kn2 = flydsl_kernel_name(2, "bf16", "bf16", "bf16", tile_m, 128, tile_k2, "atomic")
+    return kn1, kn2, tile_m
+
+
+def _a16w16_flydsl_is_default(
+    *,
+    gfx,
+    cu_num,
+    has_tuned_row,
+    token,
+    topk,
+    expert,
+    model_dim,
+    inter_dim,
+    is_ep,
+    block_size_M,
+    has_stage2_scatter,
+    has_num_local_tokens,
+    gate_mode,
+    gate_up_interleave,
+):
+    """Whether an untuned a16w16 call defaults to FlyDSL instead of CK 2-stage.
+
+    gfx950 with 256 CUs only, where the shape-picked tiles were measured against
+    CK. A tuned row, EP masking, stage-2 scatter, a local-token count and
+    interleaved gate/up weights keep their route. So does a caller ``block_size_M`` other than the picked
+    ``tile_m`` (the tile sizes moe_sorting), more than
+    ``_A16W16_DEFAULT_MAX_ROWS_PER_EXPERT`` rows per expert, and a problem too
+    small to fill the device with the picked tiles.
+    """
+    if gfx != "gfx950" or cu_num != 256 or has_tuned_row:
+        return False
+    if is_ep or has_stage2_scatter or has_num_local_tokens:
+        return False
+    if gate_mode != GateMode.SEPARATED or gate_up_interleave is True:
+        return False
+    if token * topk > _A16W16_DEFAULT_MAX_ROWS_PER_EXPERT * expert:
+        return False
+    if model_dim % 128 or inter_dim % 128:
+        return False
+    kn1, _, tile_m = _a16w16_untuned_tiles(token, topk, expert, model_dim, inter_dim)
+    # Measured: a tile_m above 16 that launches fewer workgroups than the device
+    # has CUs is not reliably faster than CK. The 16-row tile is, at any count.
+    if tile_m > 16:
+        from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+
+        tile_n = get_flydsl_kernel_params(kn1)["tile_n"]
+        if (token * topk // tile_m) * (inter_dim // tile_n) < _A16W16_CU:
+            return False
+    return block_size_M is None or int(block_size_M) == tile_m
 
 
 # Shapes (the tuned-row keys without the token count) whose untuned FlyDSL
@@ -3809,22 +3920,26 @@ def get_2stage_cfgs(
                 f"activation {activation}; using default heuristics"
             )
         elif kn1.startswith("flydsl_moe1_abf16_") and (
-            has_stage1_bias
-            or has_stage2_bias
-            or gate_mode == GateMode.INTERLEAVE
+            gate_mode == GateMode.INTERLEAVE
             or gate_up_interleave is True
+            or (
+                (has_stage1_bias or has_stage2_bias)
+                and not _a16w4_flydsl_row_takes_bias(
+                    kn1, kn2, activation, has_stage2_bias
+                )
+            )
         ):
-            # The a16w4 FlyDSL stage 1 launches with w_layout="standard" and no
-            # bias argument for every activation (moe_kernels.py), and neither
-            # property is part of the row key, so the check covers every caller
-            # -- including non-Swiglu matches through the activation-disabled
-            # fallback. CK-Tile handles both, so these calls keep the route
-            # they had without a row.
+            # The a16w4 FlyDSL stage 1 launches with w_layout="standard" for every
+            # activation (moe_kernels.py), and a row takes a bias only as
+            # _a16w4_flydsl_row_takes_bias says. Neither property is part of the
+            # row key, so the check covers every caller -- including non-Swiglu
+            # matches through the activation-disabled fallback. CK-Tile handles
+            # both, so these calls keep the route they had without a row.
             cfg = None
             logger.warning(
                 "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
-                "per-expert bias or interleaved gate/up weights; using default "
-                "heuristics"
+                "interleaved gate/up weights or a per-expert bias the row cannot "
+                "apply; using default heuristics"
             )
         elif kn1.startswith("flydsl_moe1_abf16_wfp4_") and activation not in (
             ActivationType.Swiglu,
@@ -3998,9 +4113,14 @@ def get_2stage_cfgs(
         # at >= 819 experts (#8014).
         elif is_ep and parsed_g1["BM"] == 16:
             reject_reason = "BM16 MXMOE is not supported under EP yet"
-        # MXMOE under EP is validated only for SiTUv2 with an atomic or reduce
+        # MXMOE under EP: a4w4 rows are validated only for SiTUv2; a8w4 rows also
+        # run Silu and Swiglu (op_tests/test_moe_ep.py), with an atomic or reduce
         # layout GEMM2.
-        elif is_ep and activation != ActivationType.Situv2:
+        elif (
+            is_ep
+            and parsed_g1["a_dtype"] != "fp8"
+            and activation != ActivationType.Situv2
+        ):
             reject_reason = (
                 f"MXMOE under EP is only validated for SiTUv2, got {activation}"
             )
@@ -4045,6 +4165,13 @@ def get_2stage_cfgs(
                 block_m=cfg.get("block_m", BLOCK_SIZE_M),
                 is_ep=is_ep,
                 has_stage2_bias=has_stage2_bias,
+                # Same condition as the enable_bias branch that builds this row.
+                stage2_bias_forwarded=(
+                    _opus_a8w4.stage1_forwards_stage2_bias(cfg.get("kernelName1", ""))
+                    and activation == ActivationType.Swiglu
+                    and _needs_swiglu_bias_support(dtype, q_type)
+                    and q_dtype_w == dtypes.fp4x2
+                ),
             )
             if not opus_supported:
                 cfg = None
@@ -4096,20 +4223,29 @@ def get_2stage_cfgs(
         logger.warning(f"[fused_moe] {error}; using default heuristics.")
         cfg = None
         full_impl = None
-    # Only the clamped SiLU takes num_local_tokens on a FlyDSL row; the other
-    # rows keep the default heuristics for it.
+    # A SiLU the caller clamps at run time, for the gfx942 FlyDSL default below.
     clamped_silu = (
         gfx == "gfx942"
         and _swiglu_limit_is_active(swiglu_limit)
         and activation == ActivationType.Silu
     )
     if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
+        # The gfx942 backend also runs num_local_tokens and doweight_stage1, and
+        # GELU on a row tuned for it: a row of another activation, found through
+        # the act_type-agnostic table, keeps the default heuristics.
+        gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
+        gfx942_gelu_row = (
+            gfx942_impl
+            and activation == ActivationType.Gelu
+            and keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
+            in active_cfg_2stages[0]
+        )
         unsupported = None
         if not weights_shuffled:
             unsupported = "both w1 and w2 must be marked is_shuffled=True"
         elif has_stage1_bias or has_stage2_bias:
             unsupported = "per-expert bias"
-        elif doweight_stage1:
+        elif doweight_stage1 and not gfx942_impl:
             unsupported = "doweight_stage1=True"
         elif input_dtype is not None and input_dtype != dtypes.bf16:
             unsupported = f"activation dtype {input_dtype}"
@@ -4117,13 +4253,16 @@ def get_2stage_cfgs(
             unsupported = "stage2_scatter"
         elif has_activation_scales:
             unsupported = "prequantized activations"
-        elif has_num_local_tokens and not clamped_silu:
+        elif has_num_local_tokens and not gfx942_impl:
             unsupported = "num_local_tokens"
         elif hidden_pad or intermediate_pad:
             unsupported = "hidden/intermediate padding"
         elif gate_mode is not GateMode.SEPARATED:
             unsupported = f"gate mode {gate_mode.value!r}"
-        elif activation not in (ActivationType.Silu, ActivationType.Swiglu):
+        elif (
+            activation not in (ActivationType.Silu, ActivationType.Swiglu)
+            and not gfx942_gelu_row
+        ):
             unsupported = f"activation {activation}"
         if unsupported is not None:
             cfg = None
@@ -4437,6 +4576,22 @@ def get_2stage_cfgs(
         has_stage1_bias=has_stage1_bias,
         hidden_pad=hidden_pad,
         intermediate_pad=intermediate_pad,
+        a16w16_flydsl_default=_a16w16_flydsl_is_default(
+            gfx=gfx,
+            cu_num=cu_num,
+            has_tuned_row=cfg is not None,
+            token=token,
+            topk=topk,
+            expert=expert,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            is_ep=is_ep,
+            block_size_M=block_size_M,
+            has_stage2_scatter=has_stage2_scatter,
+            has_num_local_tokens=has_num_local_tokens,
+            gate_mode=gate_mode,
+            gate_up_interleave=gate_up_interleave,
+        ),
     ) and not (isinstance(kernelName1, str) and kernelName1.startswith("flydsl_"))
 
     # The a16wmix reroute below logs its own kernel names; this line would name
@@ -4480,12 +4635,20 @@ def get_2stage_cfgs(
         from aiter.ops.flydsl.moe_kernels import flydsl_kernel_name
 
         _out_str = "bf16"
-        _tile_m = 16 if token < 2048 else 32 if token < 16384 else 64
-        _tile_n = _tile_k = 128
-        kn1 = flydsl_kernel_name(1, "bf16", "bf16", _out_str, _tile_m, _tile_n, _tile_k)
-        kn2 = flydsl_kernel_name(
-            2, "bf16", "bf16", _out_str, _tile_m, _tile_n, _tile_k, "atomic"
-        )
+        if gfx == "gfx950" and cu_num == 256:
+            # Tiles picked by shape; measured on this device only.
+            kn1, kn2, _tile_m = _a16w16_untuned_tiles(
+                token, topk, expert, model_dim, inter_dim
+            )
+        else:
+            _tile_m = 16 if token < 2048 else 32 if token < 16384 else 64
+            _tile_n = _tile_k = 128
+            kn1 = flydsl_kernel_name(
+                1, "bf16", "bf16", _out_str, _tile_m, _tile_n, _tile_k
+            )
+            kn2 = flydsl_kernel_name(
+                2, "bf16", "bf16", _out_str, _tile_m, _tile_n, _tile_k, "atomic"
+            )
         logger.warning(
             "[fused_moe] no FlyDSL a16w16 config for %s, "
             "using untuned fallback (kn1=%s, kn2=%s)",
@@ -4634,7 +4797,8 @@ def get_2stage_cfgs(
             run_1stage,
             has_bias=enable_bias and (is_opus1 or is_flydsl1),
             fuse_quant=_fuse_quant,
-            stage2_has_bias=enable_bias and (is_flydsl2 or is_cktile2),
+            stage2_has_bias=enable_bias
+            and (is_flydsl2 or is_cktile2 or (is_opus2 and not is_opus1)),
             skip_inter_quant="_moe2_layout_" in str(kernelName2),
             output_aux=AUX_SORT_OPUS if v2_scatter else False,
             **route_bucket_metadata,
