@@ -3388,11 +3388,8 @@ def _run_one_q_block(
     kernel="_unified_attention_kernel_gfx950",
     fields=("ONE_Q_BLOCK", "NUM_SPLITS"),
 ):
-    """Run unified_attention with a spy on kernel and check it against the reference.
-
-    kernel names the launched kernel in the unified_attention module: the gfx950
-    gluon kernel, or kernel_unified_attention for the Triton 2d and 3d grids.
-    Returns the recorded launches as (grid, *fields).
+    """Run unified_attention with a spy on kernel, a kernel name in its module, and
+    check the output against the reference. Returns the launches as (grid, *fields).
     """
     query_lens = [q for q, _ in seq_lens]
     kv_lens_list = [kv for _, kv in seq_lens]
