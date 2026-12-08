@@ -25,6 +25,7 @@ and its own, separated by ``:``::
         python op_tests/test_gemm_a16w16_fp8_rowwise.py
 """
 
+import argparse
 import csv
 import os
 import sys
@@ -199,6 +200,8 @@ def check_deployment_table():
 
 
 def main():
+    # No options: an argument such as the former --bench is an error, not a pass.
+    argparse.ArgumentParser(description=__doc__.splitlines()[0]).parse_args()
     fails = check_in_test_table() + check_deployment_table()
     print("PASS" if not fails else f"FAIL: {fails}")
     return 1 if fails else 0
