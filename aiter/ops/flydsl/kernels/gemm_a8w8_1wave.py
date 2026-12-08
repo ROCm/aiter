@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx950 FP8 / INT8 per-token / per-channel GEMM with a row-major B (gemm_a8w8) for small and medium M: one wave
-per workgroup, no LDS.
+"""gfx950 FP8 / INT8 per-token / per-channel GEMM (gemm_a8w8, gemm_a8w8_bpreshuffle) for small and medium M: one
+wave per workgroup, no LDS.
 
     C[m, n] = ScaleA[m] * ScaleB[n] * sum_k A[m, k] * B[n, k]
 
-A is ``[M, K]`` and B ``[N, K]``, both row-major as the caller holds them. A workgroup is one wave over ``RT``
-16-row tiles and ``NI`` 16-column tiles, and neither operand is staged in LDS: lane (q, r) reads 16 bytes of row r
-of its tile for K ``[16 q, +16)`` and for K ``[64 + 16 q, +16)`` of a 128-K step straight from global memory, for A
-and for B alike. FP8: the two reads are one 8-VGPR operand of ``v_mfma_f32_16x16x128_f8f6f4``. ``int8``: each read
-is the operand of one ``v_mfma_i32_16x16x64_i8``, and the i32 sums are converted once, at the store. Both operands
-use the same K order inside a step, so the dot product is unchanged. The scales (fp32, or of the output's 16-bit
-type: ``s16``) are read under the last step's MFMAs and multiply the accumulators once, at the store. This is
-``gemm_a8w8_bpreshuffle_1wave.py`` for a B that is not ``shuffle_weight``-ed.
+A is ``[M, K]`` row-major. B is ``[N, K]`` row-major, or ``aiter.shuffle_weight(B, layout=(16, 16))`` with
+``preshuffle_b`` (FP8 only). A workgroup is one wave over ``RT`` 16-row tiles and ``NI`` 16-column tiles, and
+neither operand is staged in LDS: lane (q, r) reads 16 bytes of row r of its tile for K ``[16 q, +16)`` and for K
+``[64 + 16 q, +16)`` of a 128-K step straight from global memory, for A and for B (a preshuffled B tile's 64-K block
+is one contiguous 1 KB read). FP8: the two reads are one 8-VGPR operand of ``v_mfma_f32_16x16x128_f8f6f4``.
+``int8``: each read is the operand of one ``v_mfma_i32_16x16x64_i8``, and the i32 sums are converted once, at the
+store. Both operands use the same K order inside a step, so the dot product is unchanged. The scales (fp32, or of
+the output's 16-bit type: ``s16``) are read under the last step's MFMAs and multiply the accumulators once, at the
+store. This is ``gemm_a8w8_blockscale_1wave.py`` without the per-step scale FMAs.
 
 The loads of ``LA`` steps are in flight ahead of the MFMAs, in a ring of ``LA + 1`` register slots. Long K runs as a
 runtime loop over whole rings; the steps whose refill would pass K are emitted at trace time without it. Rows past M
@@ -55,9 +56,11 @@ def kernel_name(
     int8=False,
     big_out=False,
     s16=False,
+    preshuffle_b=False,
 ):
+    family = "gemm_a8w8_ptpc_1w" if preshuffle_b else "gemm_a8w8_1w"
     return (
-        f"gemm_a8w8_1w_{16 * RT}x{16 * NI}_la{LA}_n{N}_k{K}_{'bf16' if out_bf16 else 'f16'}"
+        f"{family}_{16 * RT}x{16 * NI}_la{LA}_n{N}_k{K}_{'bf16' if out_bf16 else 'f16'}"
         + ("_nt" if w_nt else "")
         + ("_ant" if a_nt else "")
         + ("_i8" if int8 else "")
@@ -79,17 +82,22 @@ def compile_gemm_a8w8_1wave(
     int8: bool = False,
     big_out: bool = False,
     s16: bool = False,
+    preshuffle_b: bool = False,
 ):
     """Launcher of the ``16 RT x 16 NI`` tile for one (N, K). Grid = ``ceil(N / (16 NI)) x ceil(M / (16 RT))``
     one-wave workgroups; the launch takes device addresses (a tensor argument ends the kernarg preload).
     ``int8``: A and B are signed INT8, else FP8. ``big_out``: C may pass 2 GiB (32-bit buffer offsets): a
     workgroup then stores through a descriptor of its own rows. ``s16``: the scales have the output's 16-bit
-    type, not fp32.
+    type, not fp32. ``preshuffle_b``: B is in the ``shuffle_weight`` (16, 16) layout.
     """
     if K % 128 or K <= 0:
         raise ValueError("a8w8 1-wave: need K % 128 == 0")
-    if N % 4 or N <= 0:
-        raise ValueError("a8w8 1-wave: need N % 4 == 0")
+    if N % (16 if preshuffle_b else 4) or N <= 0:
+        raise ValueError(
+            "a8w8 1-wave: need N % 16 == 0 (preshuffled B) or N % 4 == 0"
+        )
+    if preshuffle_b and int8:
+        raise ValueError("a8w8 1-wave: a preshuffled B is FP8")
     if N * K >= 2**31:
         raise ValueError("a8w8 1-wave: need N * K < 2**31")
     if LA is None:
@@ -102,7 +110,11 @@ def compile_gemm_a8w8_1wave(
     # B is read once when the grid has one m-block, A when it has one column block
     w_kw = {"cache_modifier": NT_CACHE_MOD} if w_nt else {}
     a_kw = {"cache_modifier": NT_CACHE_MOD} if a_nt else {}
-    name = kernel_name(RT, NI, LA, N, K, out_bf16, w_nt, a_nt, int8, big_out, s16)
+    # B: bytes between two steps, and between the two 64-K halves of a step
+    w_step, w_half = (2048, 1024) if preshuffle_b else (128, 64)
+    name = kernel_name(
+        RT, NI, LA, N, K, out_bf16, w_nt, a_nt, int8, big_out, s16, preshuffle_b
+    )
     s_bytes = 2 if s16 else 4
     s_fx = (fx.BFloat16 if out_bf16 else fx.Float16) if s16 else fx.Float32
 
@@ -131,8 +143,13 @@ def compile_gemm_a8w8_1wave(
         sw_rsrc = buffer_ops.create_buffer_resource_from_addr(
             arg_sw, num_records_bytes=N * s_bytes
         )
+        if const_expr(not big_out):
+            out_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                arg_out, num_records_bytes=i32_m * (N * 2)
+            )
         n16 = [nb * NI + ni for ni in range_constexpr(NI)]
         rows = [(mb * RT + rt) * 16 + l16 for rt in range_constexpr(RT)]
+        out_rows = rows
         if const_expr(big_out):
             row0 = mb * (16 * RT)
             left = i32_m - row0
@@ -142,15 +159,17 @@ def compile_gemm_a8w8_1wave(
                 * (N * 2),
             )
             out_rows = [rt * 16 + l16 for rt in range_constexpr(RT)]
-        else:
-            out_rsrc = buffer_ops.create_buffer_resource_from_addr(
-                arg_out, num_records_bytes=i32_m * (N * 2)
-            )
-            out_rows = rows
 
         # dword offsets of a lane's 16 bytes in step 0: row r of a tile, of A and of B alike. A B row past N
         # reads zeros through the buffer bound.
-        w_dw = [(n16[ni] * 16 + l16) * (K // 4) + q16 * 4 for ni in range_constexpr(NI)]
+        if const_expr(preshuffle_b):
+            w_dw = [
+                n16[ni] * (4 * K) + q16 * 64 + l16 * 4 for ni in range_constexpr(NI)
+            ]
+        else:
+            w_dw = [
+                (n16[ni] * 16 + l16) * (K // 4) + q16 * 4 for ni in range_constexpr(NI)
+            ]
         a_dw = [rows[rt] * (K // 4) + q16 * 4 for rt in range_constexpr(RT)]
 
         def load_pair(rsrc, dw, off, half, kw):
@@ -176,7 +195,7 @@ def compile_gemm_a8w8_1wave(
         def load_step(s):
             """Operands of step ``s`` (a trace-time int or an i32): NI B operands, then RT A operands."""
             w = [
-                load_pair(w_rsrc, w_dw[ni], s * 128, 64, w_kw)
+                load_pair(w_rsrc, w_dw[ni], s * w_step, w_half, w_kw)
                 for ni in range_constexpr(NI)
             ]
             a = [

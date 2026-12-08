@@ -188,10 +188,12 @@ def run_gemm_flydsl_int8_4wave(
 def run_gemm_flydsl_1wave(
     x, weight_shuffle, x_scale, w_scale, out, kernel_id, k_split=1
 ):
-    from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_1wave import flydsl_1wave_gemm_a8
+    from aiter.ops.flydsl.gemm_a8w8_1wave import flydsl_1wave_gemm_a8w8
 
     ki = kernels_list_flydsl_1wave[kernel_id]
-    return flydsl_1wave_gemm_a8(x, weight_shuffle, x_scale, w_scale, out, ki.rt, ki.ni)
+    return flydsl_1wave_gemm_a8w8(
+        x, weight_shuffle, x_scale, w_scale, out, ki.rt, ki.ni, False, True
+    )
 
 
 _FLYDSL_PIPELINE_RUNNERS = {

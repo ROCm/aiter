@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx950 FlyDSL per-token / per-channel GEMM with a row-major B (``gemm_a8w8``): 1-wave LDS-free tiles, FP8 or
-signed INT8 operands.
+"""gfx950 FlyDSL per-token / per-channel GEMM, 1-wave LDS-free tiles: ``gemm_a8w8`` (row-major B, FP8 or signed
+INT8) and ``gemm_a8w8_bpreshuffle`` (``shuffle_weight`` B, FP8).
 
 The kernel is ``kernels/gemm_a8w8_1wave.py``.
 """
@@ -19,40 +19,46 @@ from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
 
 BLOCK_K = 128  # one v_mfma_f32_16x16x128_f8f6f4 step, or two v_mfma_i32_16x16x64_i8
-NAME_PREFIX = "flydsl_a8w8_1w"
-# (row tiles, column tiles) of 16 the tuner offers. The grid reads a B tile once per m-block and an A tile once
-# per column block.
+# (row tiles, column tiles) of 16 the tuners offer, in kernel-id order. The grid reads a B tile once per m-block
+# and an A tile once per column block.
 TILES = ((1, 1), (1, 2), (1, 4), (1, 8), (2, 2), (2, 4), (4, 2), (4, 4))
 _I32_MAX = 2**31
 _FP8 = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-# kernel name -> rows of an m-block, and (kernel name, N, K, output dtype,
-# device, single m-block, scale dtype) -> (launcher, largest M of that launcher, int8 or None), of the
-# launches this process has validated. launch_1wave serves them.
+# kernel name -> rows of an m-block, and (kernel name, preshuffled B, N, K, output dtype, device, single m-block,
+# scale dtype) -> (launcher, largest M of that launcher, int8 or None), of the launches this process has
+# validated. launch_1wave serves them.
 _BLOCK_ROWS: dict = {}
 _LAUNCHES: dict = {}
 
 
-def kernel_name(rt: int, ni: int, int8: bool) -> str:
+def kernel_name(
+    rt: int, ni: int, int8: bool = False, preshuffle_b: bool = False
+) -> str:
     """kernelName of the ``16 rt x 16 ni`` tile."""
     q = "I8_I8" if int8 else "F8_F8"
-    return f"{NAME_PREFIX}_{16 * rt}x{16 * ni}x{BLOCK_K}_{q}_B16"
+    b = "bpreshuffle" if preshuffle_b else "a8w8"
+    return f"flydsl_{b}_1w_{16 * rt}x{16 * ni}x{BLOCK_K}_{q}_B16"
 
 
-# flydsl_a8w8_1w_{BM}x{BN}x{BK}_{QA}_{QW}_{OUT}
+# flydsl_{a8w8|bpreshuffle}_1w_{BM}x{BN}x{BK}_{QA}_{QW}_{OUT}
 _KERNEL_NAME_RE = re.compile(
-    rf"^{NAME_PREFIX}_(?P<block_m>\d+)x(?P<block_n>\d+)x(?P<block_k>\d+)_(?P<q>F8_F8|I8_I8)_B16$"
+    r"^flydsl_(?P<b>a8w8|bpreshuffle)_1w_(?P<block_m>\d+)x(?P<block_n>\d+)x(?P<block_k>\d+)"
+    r"_(?P<q>F8_F8|I8_I8)_B16$"
 )
 
 
-def parse_1wave_kernel_name(name: str) -> tuple[int, int, bool] | None:
-    """(row tiles, column tiles, INT8 operands) of a ``flydsl_a8w8_1w_`` kernelName, or None."""
+def parse_1wave_kernel_name(name: str) -> tuple[int, int, bool, bool] | None:
+    """(row tiles, column tiles, INT8 operands, preshuffled B) of a 1-wave kernelName, or None."""
     m = _KERNEL_NAME_RE.fullmatch(name)
     if m is None or int(m["block_k"]) != BLOCK_K:
         return None
     block_m, block_n = int(m["block_m"]), int(m["block_n"])
     if block_m % 16 or block_n % 16 or not block_m or not block_n:
         return None
-    return block_m // 16, block_n // 16, m["q"] == "I8_I8"
+    int8, preshuffle_b = m["q"] == "I8_I8", m["b"] == "bpreshuffle"
+    if int8 and preshuffle_b:
+        return None
+    return block_m // 16, block_n // 16, int8, preshuffle_b
 
 
 def _big_out(rt: int, ni: int, M: int, N: int) -> bool:
@@ -60,18 +66,19 @@ def _big_out(rt: int, ni: int, M: int, N: int) -> bool:
     return (M + 16 * rt) * (N + 16 * ni) * 2 >= _I32_MAX
 
 
-def fits_shape(rt: int, ni: int, M: int, N: int, K: int) -> bool:
-    """Whether the ``16 rt x 16 ni`` tile can run this shape: whole 128-K steps, whole 4-column store groups, and
-    the offsets of A, of B and of one m-block of C (rows and columns padded to the tile) in 32 bits.
+def fits_shape(
+    rt: int, ni: int, M: int, N: int, K: int, preshuffle_b: bool = False
+) -> bool:
+    """Whether the ``16 rt x 16 ni`` tile can run this shape: whole 128-K steps, whole 4-column store groups (B in
+    ``shuffle_weight`` 16-row groups when preshuffled), and the offsets of A, of B and of C (rows and columns padded
+    to the tile) in 32 bits; with a row-major B only those of one m-block of C (``big_out``).
     """
-    if M <= 0 or N <= 0 or K <= 0 or K % BLOCK_K or N % 4:
+    if M <= 0 or N <= 0 or K <= 0 or K % BLOCK_K or N % (16 if preshuffle_b else 4):
         return False
+    padded_m = M + 16 * rt
     padded_n = N + 16 * ni
-    return not (
-        (M + 16 * rt) * K >= _I32_MAX
-        or padded_n * K >= _I32_MAX
-        or 32 * rt * padded_n * 2 >= _I32_MAX
-    )
+    c_rows = padded_m if preshuffle_b else 32 * rt
+    return max(padded_m * K, padded_n * K, c_rows * padded_n * 2) < _I32_MAX
 
 
 @aot_factory("gemm_a8w8_1wave")
@@ -87,8 +94,9 @@ def compile_1wave_gemm(
     a_nt: bool = False,
     big_out: bool = False,
     s16: bool = False,
+    preshuffle_b: bool = False,
 ):
-    """Compile (and memoize) a plain-B 1-wave launcher for one (N, K)."""
+    """Compile (and memoize) a 1-wave launcher for one (N, K)."""
     from .kernels.gemm_a8w8_1wave import compile_gemm_a8w8_1wave
 
     return compile_gemm_a8w8_1wave(
@@ -102,6 +110,7 @@ def compile_1wave_gemm(
         int8=int8,
         big_out=big_out,
         s16=s16,
+        preshuffle_b=preshuffle_b,
     )
 
 
@@ -126,12 +135,15 @@ def flydsl_1wave_gemm_a8w8(
     rt: int,
     ni: int,
     int8: bool,
+    preshuffle_b: bool = False,
 ) -> Tensor:
-    """Run the plain-B 1-wave per-token GEMM; writes into ``Out`` and returns it.
+    """Run the 1-wave per-token GEMM; writes into ``Out`` and returns it.
 
-    XQ: ``(M, K)``, WQ: ``(N, K)`` row-major, both fp8 e4m3 or both int8 (``int8``). x_scale: per-token,
-    w_scale: per-channel; fp32, or both of Out's dtype (the kernel then reads them as they are). Out: ``(M, N)`` bf16 or fp16. M need not be a multiple of the tile; N needs whole
-    4-column groups.
+    XQ: ``(M, K)``, WQ: ``(N, K)``, both fp8 e4m3 or both int8 (``int8``); WQ row-major, or in the
+    ``shuffle_weight`` ``(16, 16)`` layout with ``preshuffle_b`` (fp8 only). x_scale: per-token, w_scale:
+    per-channel; fp32, or (row-major B) both of Out's dtype (the kernel then reads them as they are). Out: ``(M, N)``
+    bf16 or fp16. M need not be a multiple of the tile; N needs whole 4-column groups (16-row groups when
+    preshuffled).
     """
     if XQ.dim() != 2 or WQ.dim() != 2:
         raise ValueError(
@@ -158,15 +170,15 @@ def flydsl_1wave_gemm_a8w8(
         )
     if M == 0 or N == 0:
         return Out
-    rt, ni, int8 = int(rt), int(ni), bool(int8)
-    if not fits_shape(rt, ni, M, N, K):
+    rt, ni, int8, preshuffle_b = int(rt), int(ni), bool(int8), bool(preshuffle_b)
+    if not fits_shape(rt, ni, M, N, K, preshuffle_b):
         raise ValueError(
             f"[FlyDSL a8w8 1wave] {16 * rt}x{16 * ni} cannot run M={M} N={N} K={K}"
         )
     xq = XQ.contiguous()
     wq = WQ.contiguous()
-    # like CK: fp32 scales, or scales of the output's dtype
-    s16 = x_scale.dtype == Out.dtype and w_scale.dtype == Out.dtype
+    # like CK: fp32 scales, or (row-major B) scales of the output's dtype
+    s16 = not preshuffle_b and x_scale.dtype == Out.dtype and w_scale.dtype == Out.dtype
     s_dtype = Out.dtype if s16 else torch.float32
     sa = _as_1d(x_scale, M, "x_scale", s_dtype)
     sb = _as_1d(w_scale, N, "w_scale", s_dtype)
@@ -177,7 +189,7 @@ def flydsl_1wave_gemm_a8w8(
     a_nt = N <= 16 * ni
     big_out = _big_out(rt, ni, M, N)
     launcher = compile_1wave_gemm.lazy(
-        N, K, rt, ni, int8, Out.dtype, w_nt, a_nt, big_out, s16
+        N, K, rt, ni, int8, Out.dtype, w_nt, a_nt, big_out, s16, preshuffle_b
     )
     _run_compiled(
         launcher,
@@ -194,9 +206,9 @@ def flydsl_1wave_gemm_a8w8(
         Out.copy_(out_contig)
     # An AOT replay stands in for any arch: it keeps nothing. A launch whose C passes 2 GiB stays on this path.
     if os.environ.get("AITER_AOT_REPLAY") != "1" and not big_out:
-        name = kernel_name(rt, ni, int8)
+        name = kernel_name(rt, ni, int8, preshuffle_b)
         _BLOCK_ROWS[name] = 16 * rt
-        _LAUNCHES[name, N, K, Out.dtype, XQ.device, w_nt, s_dtype] = (
+        _LAUNCHES[name, preshuffle_b, N, K, Out.dtype, XQ.device, w_nt, s_dtype] = (
             launcher,
             min((_I32_MAX - 1) // K, (_I32_MAX - 1) // (2 * (N + 16 * ni))) - 16 * rt,
             torch.int8 if int8 else None,
@@ -204,10 +216,10 @@ def flydsl_1wave_gemm_a8w8(
     return Out
 
 
-def launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name) -> bool:
-    """Launch a call like one ``flydsl_1wave_gemm_a8w8`` has launched before (same tile, N, K, output dtype and
-    device) and return True; False when the call needs the checked path. A small-M launch is host bound, so this
-    repeats only the checks the launch depends on."""
+def launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name, preshuffle_b) -> bool:
+    """Launch a call like one ``flydsl_1wave_gemm_a8w8`` has launched before (same tile, B layout, N, K, output
+    dtype and device) and return True; False when the call needs the checked path. A small-M launch is host bound,
+    so this repeats only the checks the launch depends on."""
     block_rows = _BLOCK_ROWS.get(kernel_name)
     x_shape = XQ.shape
     w_shape = WQ.shape
@@ -218,7 +230,7 @@ def launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name) -> bool:
     device = XQ.device
     s_dtype = x_scale.dtype
     known = _LAUNCHES.get(
-        (kernel_name, N, K, Out.dtype, device, M <= block_rows, s_dtype)
+        (kernel_name, preshuffle_b, N, K, Out.dtype, device, M <= block_rows, s_dtype)
     )
     if known is None:
         return False
@@ -267,7 +279,7 @@ def run_gemm_a8w8_1wave(
     Out: Tensor,
     kernel_name: str,
 ) -> Tensor:
-    """Dispatch entry: decode a tuned ``flydsl_a8w8_1w_`` kernelName and run the kernel."""
+    """Dispatch entry: decode a tuned 1-wave kernelName and run the kernel."""
     tile = parse_1wave_kernel_name(kernel_name)
     if tile is None:
         raise ValueError(

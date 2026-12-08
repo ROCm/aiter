@@ -19,8 +19,9 @@ runtime loop over whole rings; the steps whose refill would pass K are emitted a
 read zeros through the buffer bound and their stores fall outside the output's bound; a column tile past N is masked
 at the store.
 
-ScaleA is read in the layout the caller holds: ``[M, K / 128]`` row-major (``sa_km`` False) or ``[K / 128, M]``
-(``sa_km`` True, the bytes of the transposed scale). ScaleB is ``[ceil(N / 128), K / 128]``.
+ScaleA is read in the layout the caller holds: ``[M, K / 128]`` row-major with plain B, ``[K / 128, M]`` (the bytes
+of the transposed scale) with preshuffled B. ScaleB is ``[ceil(N / 128), K / 128]``. No load is non-temporal:
+measured on MI355X that is neutral for a 15 MB weight and 18% slower for a 51 MB one at M <= 16.
 """
 
 import flydsl.compiler as flyc
@@ -32,7 +33,6 @@ from flydsl.expr.typing import Vector as Vec
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 
-NT_CACHE_MOD = 2  # non-temporal loads, for an operand the whole grid reads once
 # VGPRs held at once before the register allocator starts parking 8-VGPR operands (see qkv_chain_cooperative.py)
 VGPR_BUDGET = 192
 PD = 4  # MFMAs between a product and its four FMAs (the 8-wave kernel's distance: no hazard nops)
@@ -56,14 +56,11 @@ def default_lookahead(RT: int, NI: int) -> int:
     return max(1, min(LA_MAX, free // slot_vgprs(RT, NI) - 1))
 
 
-def kernel_name(
-    RT, NI, LA, N, K, preshuffle_b, sa_km, out_bf16, w_nt, NW=1, a_nt=False
-):
-    tile = f"{NW}w_{16 * RT * NW}x{16 * NI}_la{LA}_n{N}_k{K}"
-    scale = f"ps{int(preshuffle_b)}_sa{'km' if sa_km else 'mk'}"
+def kernel_name(RT, NI, LA, N, K, preshuffle_b, out_bf16):
+    tile = f"1w_{16 * RT}x{16 * NI}_la{LA}_n{N}_k{K}"
+    scale = f"ps{int(preshuffle_b)}_sa{'km' if preshuffle_b else 'mk'}"
     out = "bf16" if out_bf16 else "f16"
-    flags = ("_nt" if w_nt else "") + ("_ant" if a_nt else "")
-    return f"gemm_a8w8_blockscale_{tile}_{scale}_{out}{flags}"
+    return f"gemm_a8w8_blockscale_{tile}_{scale}_{out}"
 
 
 def compile_gemm_fp8_1wave(
@@ -73,17 +70,12 @@ def compile_gemm_fp8_1wave(
     N: int,
     K: int,
     preshuffle_b: bool,
-    sa_km: bool,
     out_bf16: bool = True,
-    w_nt: bool = False,
     LA: int | None = None,
-    NW: int = 1,
-    a_nt: bool = False,
 ):
-    """Launcher of the ``16 RT x 16 NI`` tile for one (N, K). Grid = ``ceil(N / (16 NI)) x ceil(M / (16 RT NW))``
-    workgroups of ``NW`` waves, each wave its own ``RT`` row tiles of the workgroup's column tiles (the waves of a
-    workgroup read the same B bytes at the same time on one CU); the launch takes device addresses (a tensor
-    argument ends the kernarg preload)."""
+    """Launcher of the ``16 RT x 16 NI`` tile for one (N, K). Grid = ``ceil(N / (16 NI)) x ceil(M / (16 RT))``
+    one-wave workgroups; the launch takes device addresses (a tensor argument ends the kernarg preload).
+    """
     if K % 128 or K <= 0:
         raise ValueError("blockscale 1-wave: need K % 128 == 0")
     if N % (16 if preshuffle_b else 4) or N <= 0:
@@ -103,12 +95,9 @@ def compile_gemm_fp8_1wave(
     n_tail = N % (16 * NI) != 0
     # B: bytes between two steps, and between the two 64-K halves of a step
     w_step, w_half = (2048, 1024) if preshuffle_b else (128, 64)
-    # B is read once when the grid has one m-block, A when it has one column block
-    w_kw = {"cache_modifier": NT_CACHE_MOD} if w_nt else {}
-    a_kw = {"cache_modifier": NT_CACHE_MOD} if a_nt else {}
-    name = kernel_name(RT, NI, LA, N, K, preshuffle_b, sa_km, out_bf16, w_nt, NW, a_nt)
+    name = kernel_name(RT, NI, LA, N, K, preshuffle_b, out_bf16)
 
-    @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[64, 1, 1])
     def kernel(
         i32_m: fx.Int32,
         arg_a: fx.Int64,
@@ -117,12 +106,8 @@ def compile_gemm_fp8_1wave(
         arg_sw: fx.Int64,
         arg_out: fx.Int64,
     ):
-        if const_expr(NW == 1):
-            lane = fx.thread_idx.x
-            nb, mb = fx.block_idx.x, fx.block_idx.y
-        else:
-            lane = fx.thread_idx.x % 64
-            nb, mb = fx.block_idx.x, fx.block_idx.y * NW + fx.thread_idx.x // 64
+        lane = fx.thread_idx.x
+        nb, mb = fx.block_idx.x, fx.block_idx.y
         l16, q16 = lane % 16, lane // 16
 
         a_rsrc = buffer_ops.create_buffer_resource_from_addr(
@@ -153,7 +138,7 @@ def compile_gemm_fp8_1wave(
                 (n16[ni] * 16 + l16) * (K // 4) + q16 * 4 for ni in range_constexpr(NI)
             ]
         a_dw = [rows[rt] * (K // 4) + q16 * 4 for rt in range_constexpr(RT)]
-        if const_expr(sa_km):
+        if const_expr(preshuffle_b):
             # [KB, M]: a row past M would read the next step's scales, and past the buffer in the last step (the
             # step offset rides in soffset, outside the bound check), so it reads row M - 1 (its product is zero)
             sa_dw = [
@@ -167,20 +152,15 @@ def compile_gemm_fp8_1wave(
             sa_step = 4
         sw_dw = [(n16[g if SG > 1 else 0] // 8) * KB for g in range_constexpr(SG)]
 
-        def load_pair(rsrc, dw, off, half, kw):
+        def load_pair(rsrc, dw, off, half):
             h0 = Vec(
                 buffer_ops.buffer_load(
-                    rsrc, dw, vec_width=4, dtype=fx.Int32, soffset_bytes=off, **kw
+                    rsrc, dw, vec_width=4, dtype=fx.Int32, soffset_bytes=off
                 )
             )
             h1 = Vec(
                 buffer_ops.buffer_load(
-                    rsrc,
-                    dw,
-                    vec_width=4,
-                    dtype=fx.Int32,
-                    soffset_bytes=off + half,
-                    **kw,
+                    rsrc, dw, vec_width=4, dtype=fx.Int32, soffset_bytes=off + half
                 )
             )
             return Vec.from_elements(
@@ -198,13 +178,10 @@ def compile_gemm_fp8_1wave(
             """Operands and scales of step ``s`` (a trace-time int or an i32): NI B operands, RT A operands, RT A
             scales, SG B scales."""
             w = [
-                load_pair(w_rsrc, w_dw[ni], s * w_step, w_half, w_kw)
+                load_pair(w_rsrc, w_dw[ni], s * w_step, w_half)
                 for ni in range_constexpr(NI)
             ]
-            a = [
-                load_pair(a_rsrc, a_dw[rt], s * 128, 64, a_kw)
-                for rt in range_constexpr(RT)
-            ]
+            a = [load_pair(a_rsrc, a_dw[rt], s * 128, 64) for rt in range_constexpr(RT)]
             sa = [
                 load_scale(sa_rsrc, sa_dw[rt], s * sa_step)
                 for rt in range_constexpr(RT)
@@ -355,7 +332,7 @@ def compile_gemm_fp8_1wave(
         value_attrs = {"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]}
         kernel(
             i32_m, arg_a, arg_w, arg_sa, arg_sw, arg_out, value_attrs=value_attrs
-        ).launch(grid=(NBG, fx.Int64(n_mb), 1), block=(64 * NW, 1, 1), stream=stream)
+        ).launch(grid=(NBG, fx.Int64(n_mb), 1), block=(64, 1, 1), stream=stream)
 
     launch.kernel_name = name
     launch.compile_hints = {

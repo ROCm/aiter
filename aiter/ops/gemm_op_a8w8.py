@@ -187,7 +187,7 @@ def _parse_flydsl_kernel_name(kernel_name: str):
 # below create no tensor on a device of their choosing, so they run outside it.
 _no_torch_function_mode = torch._C.DisableTorchFunction
 
-_flydsl_bpreshuffle_launch_1wave = None
+_flydsl_launch_1wave = None
 
 
 def gemm_a8w8_bpreshuffle_flydsl(
@@ -198,13 +198,15 @@ def gemm_a8w8_bpreshuffle_flydsl(
     Out: Tensor,
     config: dict,
 ) -> Tensor:
-    global _flydsl_bpreshuffle_launch_1wave
-    launch_1wave = _flydsl_bpreshuffle_launch_1wave
+    global _flydsl_launch_1wave
+    launch_1wave = _flydsl_launch_1wave
     # A small-M launch is host bound: a 1-wave call like one served before
     # skips the dispatch below (launch_1wave repeats the checks it depends on).
     if launch_1wave is not None:
         with _no_torch_function_mode():
-            if launch_1wave(XQ, WQ, x_scale, w_scale, Out, config.get("kernelName")):
+            if launch_1wave(
+                XQ, WQ, x_scale, w_scale, Out, config.get("kernelName"), True
+            ):
                 return Out
     kernel_name = str(config.get("kernelName", ""))
     # gfx1250 runs the WMMA ptpc backend; other archs use the MFMA preshuffle path.
@@ -234,16 +236,11 @@ def gemm_a8w8_bpreshuffle_flydsl(
             )
 
     if kernel_name.startswith("flydsl_bpreshuffle_1w_"):
-        from .flydsl.gemm_a8w8_bpreshuffle_1wave import (
-            launch_1wave,
-            run_gemm_a8w8_bpreshuffle_1wave,
-        )
+        from .flydsl.gemm_a8w8_1wave import launch_1wave, run_gemm_a8w8_1wave
 
-        _flydsl_bpreshuffle_launch_1wave = launch_1wave
+        _flydsl_launch_1wave = launch_1wave
         with _no_torch_function_mode():
-            return run_gemm_a8w8_bpreshuffle_1wave(
-                XQ, WQ, x_scale, w_scale, Out, kernel_name
-            )
+            return run_gemm_a8w8_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name)
 
     from .flydsl.gemm_kernels import PRESHUFFLE_M_MAX, flydsl_preshuffle_gemm_a8
 
@@ -862,11 +859,6 @@ def gemm_a8w8_ASM(
     return gemm_a8w8_asm(XQ, WQ, x_scale, w_scale, Y, kernelName, bias, splitK=1)
 
 
-# The FlyDSL plain-B 1-wave wrapper's launch of a call it has served before
-# (launch_1wave), once that module is imported.
-_flydsl_a8w8_launch_1wave = None
-
-
 def gemm_a8w8_flydsl(
     XQ: Tensor,
     WQ: Tensor,
@@ -877,13 +869,13 @@ def gemm_a8w8_flydsl(
 ) -> Tensor | None:
     """Run a tuned ``flydsl_a8w8_1w_`` row (gfx950, row-major B) into ``Out``;
     None for a call that kernel does not take, which CK then serves."""
-    global _flydsl_a8w8_launch_1wave
-    launch_1wave = _flydsl_a8w8_launch_1wave
+    global _flydsl_launch_1wave
+    launch_1wave = _flydsl_launch_1wave
     # A small-M launch is host bound: a call like one served before skips the
     # checks below (launch_1wave repeats those it depends on).
     if launch_1wave is not None:
         with _no_torch_function_mode():
-            if launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name):
+            if launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name, False):
                 return Out
     from .flydsl.gemm_a8w8_1wave import (
         fits_shape,
@@ -895,12 +887,13 @@ def gemm_a8w8_flydsl(
     tile = parse_1wave_kernel_name(kernel_name)
     if (
         tile is None
+        or tile[3]  # a preshuffled-B kernel
         or XQ.dim() != 2
         or WQ.dim() != 2
         or not get_gfx().startswith("gfx950")
     ):
         return None
-    rt, ni, int8 = tile
+    rt, ni, int8, _ = tile
     q_dtype = dtypes.i8 if int8 else dtypes.fp8
     # CK's own contract: fp32 scales, or scales of the output's dtype.
     if (
@@ -914,7 +907,7 @@ def gemm_a8w8_flydsl(
         or not fits_shape(rt, ni, XQ.shape[0], WQ.shape[0], XQ.shape[1])
     ):
         return None
-    _flydsl_a8w8_launch_1wave = launch_1wave
+    _flydsl_launch_1wave = launch_1wave
     return flydsl_1wave_gemm_a8w8(XQ, WQ, x_scale, w_scale, Out, rt, ni, int8)
 
 

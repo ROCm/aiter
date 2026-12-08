@@ -646,38 +646,28 @@ for _cu_num in (128, 256):
 # Pipeline 4: 1-wave LDS-free tiles (CDNA4 MFMA 16x16x128), gfx950 only, fp8
 # ===========================================================================
 
-from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_1wave import (
-    fits_shape as _fits_shape_1wave,
-)
-from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_1wave import (
-    kernel_name as _kernel_name_1wave,
+from aiter.ops.flydsl import gemm_a8w8_1wave as _1wave
+from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+    ONE_WAVE_MAX_COLUMN_BLOCKS,
+    ONE_WAVE_MAX_M,
 )
 
 KERNEL_ID_BASE_1WAVE = 1_000_100
-# (16-row tiles, 16-column tiles) of a workgroup
-_TILES_1WAVE = ((1, 1), (1, 2), (1, 4), (1, 8), (2, 2), (2, 4), (4, 2), (4, 4))
-# The 1-wave grid reads a B tile once per m-block and an A tile once per column
-# block, so it is a candidate only for few m-blocks (small M) or few column
-# blocks (narrow N).
-ONE_WAVE_MAX_M = 2048
-ONE_WAVE_MAX_COLUMN_BLOCKS = 4
 
 
 @dataclass(frozen=True)
 class OneWaveKernelInstance:
     rt: int
     ni: int
-    q_dtype_a: str = "fp8"
-    q_dtype_w: str = "fp8"
-    dtype: str = "bf16"
 
     @property
     def name(self) -> str:
-        return _kernel_name_1wave(self.rt, self.ni)
+        return _1wave.kernel_name(self.rt, self.ni, preshuffle_b=True)
 
 
 def kernel_fits_shape_1wave(ki: OneWaveKernelInstance, M: int, N: int, K: int) -> bool:
-    if not _fits_shape_1wave(ki.rt, ki.ni, M, N, K):
+    # A candidate only for few m-blocks (small M) or few column blocks (narrow N), as for blockscale.
+    if not _1wave.fits_shape(ki.rt, ki.ni, M, N, K, preshuffle_b=True):
         return False
     column_blocks = (N + 16 * ki.ni - 1) // (16 * ki.ni)
     return M <= ONE_WAVE_MAX_M or column_blocks <= ONE_WAVE_MAX_COLUMN_BLOCKS
@@ -686,7 +676,7 @@ def kernel_fits_shape_1wave(ki: OneWaveKernelInstance, M: int, N: int, K: int) -
 kernels_list_1wave: dict[int, OneWaveKernelInstance] = (
     {
         KERNEL_ID_BASE_1WAVE + i: OneWaveKernelInstance(rt, ni)
-        for i, (rt, ni) in enumerate(_TILES_1WAVE)
+        for i, (rt, ni) in enumerate(_1wave.TILES)
     }
     if get_gfx().startswith("gfx950")
     else {}

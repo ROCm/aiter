@@ -59,14 +59,12 @@ class TestCachedLaunchOutsideTorchFunctionMode(unittest.TestCase):
         self.assertGreater(mode.calls, 0)
 
     def test_a8w8(self):
-        calls = self._calls(
-            "_flydsl_a8w8_launch_1wave", gemm_a8w8.gemm_a8w8_flydsl, "name"
-        )
+        calls = self._calls("_flydsl_launch_1wave", gemm_a8w8.gemm_a8w8_flydsl, "name")
         self.assertEqual(calls, 0)
 
     def test_bpreshuffle(self):
         calls = self._calls(
-            "_flydsl_bpreshuffle_launch_1wave",
+            "_flydsl_launch_1wave",
             gemm_a8w8.gemm_a8w8_bpreshuffle_flydsl,
             {"kernelName": "name"},
         )

@@ -169,8 +169,6 @@ def _compile_gemm(
     kernel_name: str,
     device: torch.device,
     out_dtype: torch.dtype = torch.bfloat16,
-    w_nt: bool = False,
-    a_nt: bool = False,
     tile_m: int = TILE_M,
     tile_n: int = TILE_N,
 ):
@@ -188,10 +186,7 @@ def _compile_gemm(
             N=N,
             K=K,
             preshuffle_b=ki.preshuffle_b,
-            sa_km=ki.preshuffle_b,
             out_bf16=out_dtype == torch.bfloat16,
-            w_nt=w_nt,
-            a_nt=a_nt,
         )
     from .kernels.gemm_a8w8_blockscale_8wave import compile_gemm_fp8_8wave
 
@@ -294,11 +289,7 @@ def _run_1wave(XQ, WQ, x_scale, w_scale, Out, ki, kernel_name) -> Tensor:
     xq, wq = XQ.contiguous(), WQ.contiguous()
     out_contiguous = Out.contiguous()
     n_mb = (M + 16 * ki.rt - 1) // (16 * ki.rt)
-    # Non-temporal loads of an operand the grid reads once (B with one
-    # m-block, A with one column block) are left off: measured on MI355X they
-    # are neutral for a 15 MB weight and 18% slower for a 51 MB one at M <= 16.
-    w_nt = a_nt = False
-    launcher = _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, w_nt, a_nt)
+    launcher = _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype)
     _run_compiled(
         launcher,
         xq.data_ptr(),
@@ -391,13 +382,11 @@ def run_gemm_a8w8_blockscale(
         ):
             launcher = _compile_gemm.lazy(N, K, kernel_name, device, Out.dtype)
         elif ((M + 127) >> 7) * ((N + 127) >> 7) > _QUARTER_TILE_MAX_GRID:
-            launcher = _compile_gemm.lazy(
-                N, K, kernel_name, device, Out.dtype, False, False, 128
-            )
+            launcher = _compile_gemm.lazy(N, K, kernel_name, device, Out.dtype, 128)
         else:
             # The 128x128 tile: a quarter of the K loop's work per tile.
             launcher = _compile_gemm.lazy(
-                N, K, kernel_name, device, Out.dtype, False, False, 128, 128
+                N, K, kernel_name, device, Out.dtype, 128, 128
             )
         _run_compiled(
             launcher,

@@ -763,8 +763,8 @@ launches through this cache:
 |---|---|---|
 | `gemm_a16w16_gfx950` | the default HGEMM, one module-level launcher for every config | `bind_aot`; the `specialization_key` is the config items its constexpr param struct is made from, and the device |
 | `gemm_a16w16_band_gfx950`, `gemm_a16w16_skinny_gfx950` | band and skinny HGEMM | `aot_factory` |
-| `gemm_a8w8_fp8_8wave`, `gemm_a8w8_int8_4wave`, `gemm_a8w8_fp8_1wave` (gfx950) | per-token-per-channel a8w8 | `aot_factory` |
-| `gemm_a8w8_1wave` (gfx950) | per-token-per-channel a8w8 with a row-major B, FP8 or INT8 (`gemm_a8w8_1wave.flydsl_1wave_gemm_a8w8`) | `aot_factory` |
+| `gemm_a8w8_fp8_8wave`, `gemm_a8w8_int8_4wave` | per-token-per-channel a8w8 | `aot_factory` |
+| `gemm_a8w8_1wave` (gfx950) | per-token-per-channel a8w8 1-wave tiles: row-major B (FP8 or INT8) and preshuffled B (FP8) (`gemm_a8w8_1wave.flydsl_1wave_gemm_a8w8`) | `aot_factory` |
 | `mixed_moe_gemm1`, `mixed_moe_gemm2`, `mixed_fhmoe_gemm1`, `mixed_fhmoe_gemm2` | MX 2-stage MoE and FHMoE | `aot_factory` |
 | `mxfp4_moe_gemm1` | a4w4 stage 1 | `aot_factory` |
 | `mxmoe_gemm2` | MX stage 2 (`mxmoe_dispatcher.get_g2`) | `bind_aot` under `get_g2`'s own key |
