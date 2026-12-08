@@ -374,6 +374,22 @@ def _launch_key(device, tensors):
     )
 
 
+# Whether this process asked for the warm-up of these kernels (or needs none).
+_warmed_up = False
+
+
+def _warm_up() -> None:
+    """No build prebuilds these kernels, and they have no AOT cache: the first
+    launch of a process runs the replay that compiles the served shapes into
+    FlyDSL's cache (``aiter.aot.flydsl.unified_attention_gfx942``), so each
+    key then only traces. Not settled under ``COMPILE_ONLY``: a later launch
+    asks."""
+    global _warmed_up
+    from .aot_warm_up import warm_up_module
+
+    _warmed_up = warm_up_module("unified_attention_gfx942") is not None
+
+
 def _launch(
     q,
     k,
@@ -398,6 +414,8 @@ def _launch(
     """Launch a call that passed _supported. window is the inclusive key count
     or None; num_kv_splits and num_prefill_splits force the decode and the
     lone-sequence KV split counts."""
+    if not _warmed_up:
+        _warm_up()
     num_tokens, num_query_heads, head_size = q.shape
     # max_seqlen_q is an upper bound under graph capture. For a lone sequence
     # the packed token count reveals an actual one-token decode without a
