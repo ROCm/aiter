@@ -10,6 +10,9 @@ from aiter.ops.flydsl.kernels import communication_ops_utils as comm
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, buf_copy_load as load, ptr_buf_tensor as view
 from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter_direct_tdm import _ordered_add
 from aiter.ops.flydsl.kernels.uniq_comm.combine_routed import _mix_first_bf16
+from aiter.ops.flydsl.kernels.uniq_comm.rank_rendezvous import (
+    completion_state_size, retire_scatter_grid,
+)
 
 
 @flyc.jit
@@ -29,7 +32,9 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
         workers=16384, tile_m=2, chunk_h=7168, interleave_origins=True,
         source_rows=0, alias_epoch_storage=True, input_cpol=22, fast_index=True,
         direct_tdm=True, skip_empty_output=True, group_parts=7, ring_stages=1,
-        h_waves=4, task_buffers=1, row_only=True):
+        h_waves=4, task_buffers=1, row_only=True, fused_rendezvous=False,
+        flag_offset=0, completion_group=64, arrival_bits=64, release_only=False,
+        padded_arrivals=False):
     if (world != 4 or not 0 <= rank < world or tokens != 8192 or hidden != 7168
             or route_k != 8 or tile_m != 2 or workers * task_buffers != world * tokens // tile_m or task_buffers not in (1,2,4)
             or (chunk_h,ring_stages,h_waves) != (7168,1,4)
@@ -40,6 +45,11 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
     wave_h = chunk_h // h_waves
     if wave_h % (group_parts * 256):
         raise ValueError('H-wave fragments must exactly cover each output stripe')
+    if fused_rendezvous and (flag_offset <= 0 or flag_offset % 8):
+        raise ValueError('Fused scatter requires aligned rank-ready flags')
+    if arrival_bits not in (32, 64) or (arrival_bits == 32 and workers & (workers - 1)):
+        raise ValueError('32-bit arrival wrap requires a power-of-two grid')
+    state_entries = completion_state_size(workers, completion_group, padded_arrivals) if fused_rendezvous else 3
     threads = tile_m * h_waves * 32
     pitch = tile_m * chunk_h
     row_bytes = hidden * 2
@@ -50,7 +60,9 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
         data: fx.Array[fx.BFloat16, pitch * ring_stages * task_buffers]
         live: fx.Array[fx.Int32, tile_m]
 
-    @flyc.kernel(name=f"uniq_reduce_uc371_typed_gvs_nt_ilp_m{tile_m}h{chunk_h}hw{h_waves}g{group_parts}r{ring_stages}_p{task_buffers}_row{int(row_only)}",
+    ready_suffix = f"_ready_g{completion_group}b{arrival_bits}r{int(release_only)}a{int(padded_arrivals)}" if fused_rendezvous else ""
+
+    @flyc.kernel(name=f"uniq_reduce_uc371_typed_gvs_nt_ilp_m{tile_m}h{chunk_h}hw{h_waves}g{group_parts}r{ring_stages}_p{task_buffers}_row{int(row_only)}{ready_suffix}",
                  known_block_size=(threads,1,1))
     def kernel(grouped: fx.Pointer, routes: fx.Pointer, arena: fx.Int64,
                counters: fx.Pointer, dev_comm: fx.Int64, sdma_epoch: fx.Pointer):
@@ -203,6 +215,10 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
                             fx.copy(row_atom,row_s[None,task_part * ring_stages + h_chunk],row_g[None,h_chunk])
         fx.rocdl.s_wait_tensorcnt(0)
         fx.gpu.barrier()
+        if const_expr(fused_rendezvous):
+            retire_scatter_grid(arena, counters, rank, world, flag_offset,
+                                workers, completion_group, arrival_bits,
+                                release_only, padded_arrivals)
 
     @flyc.jit
     def run(grouped: fx.Pointer,routes: fx.Pointer,arena: fx.Int64,
@@ -210,4 +226,12 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
         kernel(grouped,routes,arena,counters,dev_comm,sdma_epoch).launch(
             grid=(workers,),block=(threads,),stream=stream)
     run.compile_hints["llvm_options"]={"amdgpu-sched-strategy":"max-ilp"}
+    run.scatter_ready_fused = bool(fused_rendezvous)
+    run.completion_state_entries = state_entries
+    run.scatter_completion_grid = workers
+    run.scatter_completion_group = completion_group
+    run.scatter_arrival_bits = arrival_bits
+    run.scatter_completion_index = 16 if padded_arrivals else 3
+    run.scatter_group_start = 32 if padded_arrivals else 4
+    run.scatter_group_stride = 16 if padded_arrivals else 1
     return run

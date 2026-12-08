@@ -897,7 +897,10 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
                               queues=4, chunk_rows=1024, workers=512,
                               tile_m=8, chunk_h=1024, interleave_origins=False,
                               mask_oob_routes=False, source_rows=0,
-                              alias_epoch_storage=False, warp_comm=False, tile_ready=False, vmem_output=False, full_h_walk=False, input_cpol=0, fast_index=False, diagnostic_mode=0, direct_tdm=True, specialized_live_count=2, specialized_prefetch=False, mix_bf16=True, group_parts=4, ring_stages=3, carry_across_tasks=False, skip_empty_output=False):
+                              alias_epoch_storage=False, warp_comm=False, tile_ready=False, vmem_output=False, full_h_walk=False, input_cpol=0, fast_index=False, diagnostic_mode=0, direct_tdm=True, specialized_live_count=2, specialized_prefetch=False, mix_bf16=True, group_parts=4, ring_stages=3, carry_across_tasks=False, skip_empty_output=False,
+                              fused_rendezvous=False, flag_offset=0, completion_group=0,
+                              arrival_bits=32, release_only=True, padded_arrivals=False,
+                              task_buffers=1):
     """Default to the accepted task-wide H walk on the validated prefill shape."""
     options = dict(
         rank=rank,
@@ -955,6 +958,24 @@ def build_direct_tdm_reduce_scatter(*, rank, world, tokens, hidden, route_k,
         dense_options = {key: options[key] for key in keys}
         # uc141: choose the accepted internal stripe independently of
         # the public layout parameters used by historical fallbacks.
-        dense_options.update(tile_m=2, chunk_h=7168, group_parts=7, ring_stages=1, workers=16384, h_waves=4, task_buffers=1, row_only=True)
+        if task_buffers not in (1, 2, 4):
+            raise ValueError("Dense scatter supports one, two or four disjoint LDS slots")
+        if (fused_rendezvous and task_buffers == 1 and completion_group == 0
+                and arrival_bits == 32 and release_only and not padded_arrivals):
+            from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter_rendezvous_tdm import (
+                build_reduce_scatter_rendezvous,
+            )
+            return build_reduce_scatter_rendezvous(
+                rank=rank, world=world, tokens=tokens, hidden=hidden, route_k=route_k,
+                partial_offset=partial_offset, flag_offset=flag_offset, source_rows=source_rows,
+            )
+        dense_options.update(tile_m=2, chunk_h=7168, group_parts=7, ring_stages=1,
+                             workers=16384 // task_buffers, h_waves=4,
+                             task_buffers=task_buffers, row_only=True)
+        dense_options.update(fused_rendezvous=fused_rendezvous, flag_offset=flag_offset,
+                             completion_group=completion_group, arrival_bits=arrival_bits,
+                             release_only=release_only, padded_arrivals=padded_arrivals)
         return build_dense_tile_scatter(**dense_options)
+    if fused_rendezvous or task_buffers != 1:
+        raise ValueError("Fused scatter rendezvous requires the audited dense EP4 profile")
     return _build_direct_tdm_reduce_scatter_full(**options)

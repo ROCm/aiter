@@ -27,6 +27,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_buf_tensor as view,
 )
 from aiter.utility.mx_types import MxDtypeInt
+from aiter.ops.flydsl.kernels.uniq_comm.rank_rendezvous import publish_rank_epoch
 
 
 def build_kernels(*, rank, world, tokens, hidden, experts, route_k, capacity,
@@ -106,17 +107,7 @@ def build_kernels(*, rank, world, tokens, hidden, experts, route_k, capacity,
         # The preceding producer kernel has retired SYS stores before exit.
         # A single WG per rank avoids a globally contended atomic per token.
         if fx.thread_idx.x == 0:
-            local_epoch = view(counters, fx.Int64)
-            epoch = load(local_epoch, phase, fx.Int64) + fx.Int64(1)
-            store(local_epoch, phase, epoch, fx.Int64)
-            window = cco.Window(arena)
-            for peer in range_constexpr(world):
-                remote = fx.Int64(window.lsa_ptr(fx.Int32(peer), offsets["flags"]))
-                comm.store_i64_global_system(remote + (phase * world + rank) * 8, epoch)
-            local = fx.Int64(window.lsa_ptr(fx.Int32(rank), offsets["flags"]))
-            for peer in range_constexpr(world):
-                comm.spin_until_ge_i64(local + (phase * world + peer) * 8, epoch)
-            comm.fence_system_acquire()
+            publish_rank_epoch(arena, counters, rank, world, offsets["flags"], phase)
 
     @flyc.jit
     def dispatch_ready(arena: fx.Int64, counters: fx.Pointer, stream: fx.Stream):

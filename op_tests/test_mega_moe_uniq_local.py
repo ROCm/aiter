@@ -682,6 +682,59 @@ class RouteCase:
         run.components = {"bucket": run_bucket, "pack": run_pack, "chain": run}
         return run
 
+    def single_launch(self):
+        """Exercise the copied production route factory and persistent tickets."""
+        import flydsl.compiler as flyc
+        import flydsl.expr as fx
+        from flydsl.compiler.kernel_function import CompilationContext
+        from aiter.ops.flydsl.kernels.uniq_comm.route_pack import build_route_pack
+
+        kernels = build_route_pack(
+            rank=self.owner, world=self.world, tokens=self.tokens, hidden=self.hidden,
+            experts=self.experts, route_k=self.topk, capacity=self.capacity)
+        placeholder = flyc.from_c_void_p(fx.Uint8, 0)
+        with CompilationContext.compile_hints(kernels["compile_hints"]):
+            handle = flyc.compile(kernels["run"], *([placeholder] * 17), fx.Stream(None))
+        resident_limit = handle.max_blocks_per_cu() * torch.cuda.get_device_properties(
+            self.device).multi_processor_count
+        if kernels["workers"] > resident_limit:
+            raise ValueError(f"Route+pack grid {kernels['workers']} exceeds residency {resident_limit}")
+        storage, scratch = {}, {}
+        for name, key in (("buckets", "bucket_entries"), ("histogram", "histogram_entries"),
+                          ("prefix", "prefix_entries"), ("state", "state_entries")):
+            storage[name], scratch[name] = guarded((kernels[key],), torch.int32, self.device)
+        scratch["state"].zero_()
+        out = self.out
+
+        def run():
+            with CompilationContext.compile_hints(kernels["compile_hints"]):
+                _run_compiled(
+                    kernels["run"], ptr_arg(self.ids), ptr_arg(self.q), ptr_arg(self.scales),
+                    ptr_arg(self.weights), ptr_arg(scratch["buckets"]), ptr_arg(scratch["histogram"]),
+                    ptr_arg(scratch["prefix"]), ptr_arg(out["counts"]), ptr_arg(out["starts"]),
+                    ptr_arg(out["ends"]), ptr_arg(out["cursors"]), ptr_arg(out["routes"]),
+                    ptr_arg(out["inverse"]), ptr_arg(out["row_weights"]), ptr_arg(out["q"]),
+                    ptr_arg(out["scales"]), ptr_arg(scratch["state"]), current_stream_arg())
+            return out
+
+        def check_protocol():
+            state = scratch["state"]
+            base = kernels["ticket_base"]
+            tickets = state[base:base + kernels["workers"]]
+            epoch = int(tickets[0].item())
+            assert epoch in (0, 1), "Route+pack epoch must toggle between zero and one"
+            exact(torch.full_like(tickets, epoch), tickets, "Route+pack WG tickets")
+            exact(torch.full_like(state[:base], epoch), state[:base], "Route+pack published gates")
+            for key, length in (("atomic_bucket_flags", kernels["atomic_bucket_shards"]),
+                                ("early_hist_flags", kernels["chunks"]), ("early_hist_gate", 1)):
+                values = state[kernels[key]:kernels[key] + length]
+                exact(torch.full_like(values, epoch), values, f"Route+pack {key}")
+            check_canaries(storage)
+
+        run.check_protocol = check_protocol
+        run.kernels = kernels
+        return run
+
     def check(self, name):
         ids, out = self.ids.flatten(), self.out
         valid = ids >= 0
@@ -771,6 +824,57 @@ def test_route_preshuffle(world, tokens, hidden, experts, topk, owner, routing, 
                 valid = int((case.ids >= 0).sum().item())
                 nbytes = case.ids.numel() * 8 + case.capacity * 4 + valid * 4
             add_metrics(ret, label, us, 0, nbytes, 0)
+    return ret
+
+
+@benchmark()
+def test_route_pack(world, tokens, hidden, experts, topk, owner, routing, configs):
+    """Check copied routing, canonical padding and changing-input graph replays."""
+    from op_tests.uniq_gpu_timing import timed_native_group
+
+    case = RouteCase(world, tokens, hidden, experts, topk, owner, routing)
+    selected = select_candidates({
+        "two_kernel": dict(chunk_size=2048, histogram_threads=128, pack_threads=256,
+                           pack_workers=1024, proportional_workers=True, adaptive_workers=True,
+                           tdm_input=True, tdm_pad=4, wave_scan=True),
+        "retained": None,
+    }, configs)
+    callbacks = {name: case.single_launch() if name == "retained" else case.fused(options)
+                 for name, options in selected.items()}
+    original = {key: getattr(case, key).clone() for key in ("ids", "q", "scales", "weights")}
+    for name, callback in callbacks.items():
+        callback()
+        torch.cuda.synchronize()
+        case.check(name + " eager")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            callback()
+        for pattern in ("empty", "restored", "hot", "restored"):
+            case.ids.copy_(original["ids"])
+            if pattern == "empty":
+                case.ids.fill_(-1)
+            elif pattern == "hot":
+                case.ids.fill_(owner * (experts + 1))
+            case.q.copy_(original["q"]).bitwise_xor_(0x5A)
+            case.scales.copy_(original["scales"]).bitwise_xor_(7)
+            case.weights.copy_(original["weights"]).mul_(0.5)
+            graph.replay()
+            torch.cuda.synchronize()
+            case.check(f"{name} replay {pattern}")
+            if hasattr(callback, "check_protocol"):
+                callback.check_protocol()
+        graph.reset()
+        for key, value in original.items():
+            getattr(case, key).copy_(value)
+    measurements = timed_native_group(callbacks)
+    ret = {"gfx": get_gfx_runtime(), "device": torch.cuda.current_device(), "owner": owner}
+    for name, (_, duration) in measurements.items():
+        callbacks[name]()
+        torch.cuda.synchronize()
+        nbytes = case.check(name + " final")
+        if hasattr(callbacks[name], "check_protocol"):
+            callbacks[name].check_protocol()
+        add_metrics(ret, name, duration, 0, nbytes, 0)
     return ret
 
 
@@ -1621,7 +1725,7 @@ def main():
     parser.add_argument("--topk", type=int, nargs="+", default=[8])
     parser.add_argument("--rank", type=int, nargs="+", default=[0], help="receive ownership rank")
     parser.add_argument("--routing", choices=["uniform", "zipf", "concentrated", "empty"], nargs="+", default=["uniform"])
-    parser.add_argument("--modes", choices=["route", "quant", "quant_pack", "quant_ready_reset", "combine", "combine_reuse", "combine_routed", "shared"], nargs="+", default=["route", "quant", "quant_pack", "combine", "shared"])
+    parser.add_argument("--modes", choices=["route", "route_pack", "quant", "quant_pack", "quant_ready_reset", "combine", "combine_reuse", "combine_routed", "shared"], nargs="+", default=["route", "quant", "quant_pack", "combine", "shared"])
     parser.add_argument("--shared-cus", type=int, nargs="+", default=[64],
                         choices=[16, 32, 64, 96, 128, 192, 256])
     parser.add_argument("--configs", nargs="+", default=None, help="candidate names to sweep")
@@ -1636,6 +1740,11 @@ def main():
                     args.batch, args.mnk, args.experts, args.topk, args.rank, args.routing):
                 rows.append(test_route_preshuffle(world, tokens, hidden, experts, topk, owner, routing,
                                                  args.configs, args.components))
+        elif mode == "route_pack":
+            for world, (tokens, hidden, _), experts, topk, owner, routing in itertools.product(
+                    args.batch, args.mnk, args.experts, args.topk, args.rank, args.routing):
+                rows.append(test_route_pack(world, tokens, hidden, experts, topk, owner, routing,
+                                           args.configs))
         elif mode == "quant":
             for tokens, hidden, _ in args.mnk:
                 rows.append(test_origin_quant(tokens, hidden, args.configs))

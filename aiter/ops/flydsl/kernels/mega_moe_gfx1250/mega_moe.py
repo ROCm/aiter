@@ -168,15 +168,19 @@ class MegaMoEGfx1250:
         communicator,
         situ_beta: torch.Tensor | None = None,
         situ_linear_beta: torch.Tensor | None = None,
+        unique_comm_tuning=None,
     ) -> "MegaMoEGfx1250":
         """Build the MegaMoE ``recipe`` describes at ``geometry``.
 
         ``situ_beta`` / ``situ_linear_beta`` are the Situv2 activation's tensors,
         model-wide and needed only for that activation.
+        ``unique_comm_tuning`` optionally supplies an immutable unique-comm
+        profile; omitted callers keep the production defaults.
         """
         _require_gfx1250()
         self = cls.__new__(cls)
-        self._build(recipe, geometry, communicator, situ_beta, situ_linear_beta)
+        self._build(recipe, geometry, communicator, situ_beta, situ_linear_beta,
+                    unique_comm_tuning=unique_comm_tuning)
         return self
 
     @classmethod
@@ -280,7 +284,8 @@ class MegaMoEGfx1250:
             )
         return _cco_alloc_bytes(max(sizes), granularity)
 
-    def _build(self, recipe, geometry, communicator, situ_beta, situ_linear_beta):
+    def _build(self, recipe, geometry, communicator, situ_beta, situ_linear_beta,
+               unique_comm_tuning=None):
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
         self.recipe = recipe
         self.geometry = geometry
@@ -297,7 +302,7 @@ class MegaMoEGfx1250:
         from aiter.ops.flydsl.uniq_moe_gfx1250 import UniqueCommMoE, supports_unique_comm
         self._uniq = None
         if supports_unique_comm(recipe, geometry):
-            self._uniq = UniqueCommMoE(geometry, communicator)
+            self._uniq = UniqueCommMoE(geometry, communicator, tuning=unique_comm_tuning)
             self._ep = None
         else:
             self._ep = _EpDispatcher(config, communicator)

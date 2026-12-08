@@ -21,6 +21,7 @@ import inspect
 import itertools
 import math
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -129,6 +130,8 @@ if "lane_metadata" in inspect.signature(build_tdm_dispatch).parameters:
 REDUCE_CONFIGS = {
     "production": dict(
         direct_tdm_production=True,
+        fused_rendezvous=DEFAULT_TUNING.reduce_fused_rendezvous,
+        completion_group=0, arrival_bits=32, release_only=True,
         sparse_partial=bool(DEFAULT_TUNING.combine_routed_rows),
         sdma_queues=DEFAULT_TUNING.reduce_sdma_queues,
         sdma_chunk_rows=DEFAULT_TUNING.reduce_sdma_chunk_rows,
@@ -191,6 +194,32 @@ REDUCE_CONFIGS = {
     "wave_m4w1024u1": dict(wave_m=4, reduce_workers=1024, wave_unroll=1),
     "wave_m4w1024i1": dict(wave_m=4, reduce_workers=1024, wave_interleave=True),
 }
+REDUCE_CONFIGS["scatter_ready_separate"] = {
+    **REDUCE_CONFIGS["production"], "fused_rendezvous": False,
+}
+for _group in (0, 64, 128):
+    REDUCE_CONFIGS[f"fused_ready_g{_group}"] = {
+        **REDUCE_CONFIGS["production"],
+        "fused_rendezvous": True,
+        "completion_group": _group,
+    }
+for _name, _group, _bits, _pad in (
+        ("fused_release64", 0, 64, False),
+        ("fused_release32", 0, 32, False),
+        ("fused_release32_g64pad", 64, 32, True)):
+    REDUCE_CONFIGS[_name] = {
+        **REDUCE_CONFIGS["production"], "fused_rendezvous": True,
+        "completion_group": _group, "arrival_bits": _bits,
+        "release_only": True, "padded_arrivals": _pad,
+    }
+for _buffers in (2, 4):
+    for _group in (0, 64):
+        REDUCE_CONFIGS[f"fused_p{_buffers}_g{_group}"] = {
+            **REDUCE_CONFIGS["production"], "fused_rendezvous": True,
+            "completion_group": _group, "arrival_bits": 32,
+            "release_only": True, "padded_arrivals": _group > 0,
+            "dense_task_buffers": _buffers,
+        }
 if "gather_input" in inspect.signature(build_sdma_reduce_scatter).parameters:
     REDUCE_CONFIGS['gather_h1024_tdm'] = {'sdma_queues': 4, 'sdma_chunk_rows': 512, 'sdma_workers': 1024, 'sdma_tile_m': 4, 'sdma_chunk_h': 1024, 'sdma_interleave': True, 'sdma_alias': True, 'sdma_warp_comm': True, 'sdma_tile_ready': True, 'sdma_gather': True, 'sdma_vmem': False}
     REDUCE_CONFIGS['gather_h1024_vmem'] = {'sdma_queues': 4, 'sdma_chunk_rows': 512, 'sdma_workers': 1024, 'sdma_tile_m': 4, 'sdma_chunk_h': 1024, 'sdma_interleave': True, 'sdma_alias': True, 'sdma_warp_comm': True, 'sdma_tile_ready': True, 'sdma_gather': True, 'sdma_vmem': True}
@@ -595,11 +624,13 @@ class CommunicationCase:
         sorted_expert = expert[order]
         destinations = (torch.arange(order.numel(), device=self.device)
                         - compact_starts[sorted_expert] + starts[sorted_expert])
-        self.routes_storage, self.routes = guarded((self.rows, self.topk), torch.int32, self.device)
+        if not hasattr(self, "routes_storage"):
+            self.routes_storage, self.routes = guarded((self.rows, self.topk), torch.int32, self.device)
         self.routes.fill_(-1)
         self.routes.flatten()[source[order]] = destinations.to(torch.int32)
-        self.grouped_storage, self.grouped = guarded(
-            (1, self.capacity, self.hidden), torch.bfloat16, self.device)
+        if not hasattr(self, "grouped_storage"):
+            self.grouped_storage, self.grouped = guarded(
+                (1, self.capacity, self.hidden), torch.bfloat16, self.device)
         self.grouped.fill_(float("nan"))
         rows = torch.arange(self.rows, device=self.device)
         for slot in range(self.topk):
@@ -638,6 +669,12 @@ class CommunicationCase:
         queues = options.pop("sdma_queues", 0)
         direct_tdm_production = options.pop("direct_tdm_production", False)
         direct_tdm_factory = options.pop("direct_tdm_factory", build_direct_tdm_reduce_scatter)
+        fused_rendezvous = options.pop("fused_rendezvous", False)
+        completion_group = options.pop("completion_group", 64)
+        arrival_bits = options.pop("arrival_bits", 64)
+        release_only = options.pop("release_only", False)
+        padded_arrivals = options.pop("padded_arrivals", False)
+        dense_task_buffers = options.pop("dense_task_buffers", 1)
         sparse_partial = options.pop("sparse_partial", False)
         sparse = options.pop("sparse_routes", False)
         masked = options.pop("mask_oob_routes", False)
@@ -701,6 +738,15 @@ class CommunicationCase:
             supports_sparse = "skip_empty_output" in inspect.signature(direct_tdm_factory).parameters
             sparse_partial = sparse_partial and supports_sparse
             direct_options = {"skip_empty_output": sparse_partial} if supports_sparse else {}
+            if dense_task_buffers != 1:
+                direct_options["task_buffers"] = dense_task_buffers
+            if fused_rendezvous:
+                direct_options.update(
+                    fused_rendezvous=True, flag_offset=self.arena.offset("flags"),
+                    completion_group=completion_group,
+                    arrival_bits=arrival_bits, release_only=release_only,
+                    padded_arrivals=padded_arrivals,
+                )
             # Match uc49's actual factory and defaults, including the unchanged
             # SDMA signal phase and separate scatter-ready rendezvous.
             kernels["reduce_scatter"] = direct_tdm_factory(
@@ -803,6 +849,15 @@ class CommunicationCase:
                 route_k=self.topk, partial_offset=self.arena.offset("partial"),
                 tile_m=tdm_m, **extra)
 
+        fused_ready = bool(getattr(kernels["reduce_scatter"], "scatter_ready_fused", False))
+        if fused_rendezvous and not fused_ready:
+            raise ValueError("The selected reducer did not fuse scatter-ready")
+        state_entries = getattr(kernels["reduce_scatter"], "completion_state_entries", 3)
+        if state_entries > self.counters.numel():
+            previous = self.counters
+            self.counters = torch.zeros(state_entries, dtype=torch.int64, device=self.device)
+            self.counters[:previous.numel()].copy_(previous)
+
         def run_reduce():
             scatter_args = (ptr_arg(self.grouped), ptr_arg(self.routes),
                             self.arena.handle, ptr_arg(self.counters))
@@ -811,7 +866,7 @@ class CommunicationCase:
             _run_compiled(kernels["reduce_scatter"], *scatter_args, current_stream_arg())
 
         def run_completion():
-            if not completion_in_combine:
+            if not completion_in_combine and not fused_ready:
                 _run_compiled(kernels["scatter_ready"], self.arena.handle,
                               ptr_arg(self.counters), current_stream_arg())
             if include_combine:
@@ -830,6 +885,13 @@ class CommunicationCase:
             # Seed from its device-side epoch outside timing; production uses
             # one fixed layout initialized to zero during construction.
             if direct_tdm_production:
+                if fused_ready:
+                    # Candidate geometries share a fixture only in this test.
+                    # Production initializes its immutable arrival grid once.
+                    self.counters[3:].zero_()
+                    if getattr(kernels["reduce_scatter"], "completion_epoch_based", False):
+                        self.counters[kernels["reduce_scatter"].scatter_completion_index].copy_(
+                            self.counters[1] * kernels["reduce_scatter"].scatter_completion_grid)
                 return
             if queues:
                 # A peer-WG kernel increments the shared signal phase once per
@@ -865,6 +927,14 @@ class CommunicationCase:
                            (diagnostic_kernels.items() if queues else [])}
         run.initialize = initialize
         run.sparse_partial = sparse_partial
+        run.scatter_ready_fused = fused_ready
+        run.scatter_completion_grid = getattr(kernels["reduce_scatter"], "scatter_completion_grid", 0)
+        run.scatter_completion_group = completion_group
+        run.scatter_arrival_bits = arrival_bits
+        run.scatter_completion_index = getattr(kernels["reduce_scatter"], "scatter_completion_index", 3)
+        run.scatter_group_start = getattr(kernels["reduce_scatter"], "scatter_group_start", 4)
+        run.scatter_group_stride = getattr(kernels["reduce_scatter"], "scatter_group_stride", 1)
+        run.completion_epoch_based = getattr(kernels["reduce_scatter"], "completion_epoch_based", False)
         run.components = {"reduce": run_reduce, "completion": run_completion}
         return run
 
@@ -1109,6 +1179,143 @@ def test_reduce_scatter(world, tokens, hidden, experts, topk, routing, configs,
                         rank=case.rank, candidate=name, **control_us)))
                 dist.barrier()
     finally:
+        case.close()
+    return ret
+
+
+@benchmark()
+def test_scatter_rendezvous(world, tokens, hidden, experts, topk, routing, configs):
+    """Check changed inputs, rank skew and an immediate consumer in one graph."""
+    if (world, tokens, hidden, experts, topk) != (4, 8192, 7168, 64, 8):
+        raise ValueError("Fused scatter rendezvous requires the audited EP4 shape")
+    names = [name for name, options in REDUCE_CONFIGS.items()
+             if name in ("production", "scatter_ready_separate") or options.get("fused_rendezvous")]
+    selected = select_candidates({name: REDUCE_CONFIGS[name] for name in names}, configs)
+    prepare_sdma(4)
+    case = CommunicationCase(world, tokens, hidden, experts, topk, routing, 4, 2048)
+    shared_storage, shared = guarded((tokens, hidden), torch.bfloat16, case.device)
+    output_storage, output = guarded((tokens, hidden), torch.bfloat16, case.device)
+    shared.copy_(torch.randn_like(shared))
+    consumer = build_routed_combine(
+        world=world, tokens=tokens, hidden=hidden, experts=experts, route_k=topk,
+        rows=DEFAULT_TUNING.combine_routed_rows,
+        chunk_h=DEFAULT_TUNING.combine_routed_h, skip_empty=True, advance_epoch=False,
+    )
+    case.prepare_reduce()
+    candidates = {name: case.reduce_candidate(options) for name, options in selected.items()}
+    ret = {"gfx": get_gfx_runtime(), "rank": case.rank}
+    graphs = []
+    try:
+        for name, fn in candidates.items():
+            def run_consumer():
+                fn()
+                _run_compiled(consumer, ptr_arg(case.partial), ptr_arg(shared),
+                              ptr_arg(output), ptr_arg(case.counters),
+                              ptr_arg(case.ids), current_stream_arg())
+                return output
+
+            fn.initialize()
+            torch.cuda.synchronize()
+            dist.barrier()
+            run_consumer()
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run_consumer()
+            graphs.append(graph)
+            shifts = (0.0, 0.125, -0.0625, 0.25)
+            wrap_test = fn.scatter_ready_fused and (
+                fn.scatter_arrival_bits == 32 or fn.completion_epoch_based)
+            if wrap_test:
+                shifts += (0.5,)
+            for replay, shift in enumerate(shifts):
+                if wrap_test and replay == len(shifts) - 1:
+                    # Private arrivals may wrap without resetting the public
+                    # 64-bit phase epoch or the peers' published flags.
+                    grid, group = fn.scatter_completion_grid, fn.scatter_completion_group
+                    arrivals = grid // group if group else grid
+                    if fn.completion_epoch_based:
+                        # The independent 64-bit phase stays positive while
+                        # a phase-scaled private arrival count wraps at 2**64.
+                        assert fn.scatter_arrival_bits == 64 and group == 0
+                        cycle = (1 << 64) // grid
+                        current_epoch = int(case.counters[1].item())
+                        wrap_epoch = (current_epoch // cycle + 1) * cycle - 1
+                        # Several geometries share this fixture. Never rewind
+                        # public epochs: older peer flags could then satisfy a
+                        # new wait before this replay's data has arrived.
+                        assert current_epoch <= wrap_epoch < (1 << 63) - 1
+                        case.counters[1] = wrap_epoch
+                        case.counters[fn.scatter_completion_index] = -grid
+                    else:
+                        case.counters[fn.scatter_completion_index] = (1 << 32) - arrivals
+                    if group:
+                        start, stride = fn.scatter_group_start, fn.scatter_group_stride
+                        slots = slice(start, start + (grid // group) * stride, stride)
+                        case.counters[slots] = (1 << 32) - group
+                case.prepare_reduce(row_shift=shift)
+                case.partial.fill_(float("nan"))
+                output.fill_(float("nan"))
+                torch.cuda.synchronize()
+                dist.barrier()
+                before = case.counters.clone()
+                torch.cuda.synchronize()
+                # Delaying one rank makes an omitted incoming-ready wait fail
+                # on NaN or stale partials in the immediate graph consumer.
+                if case.rank == replay % world:
+                    time.sleep(0.005)
+                graph.replay()
+                torch.cuda.synchronize()
+                assert int(case.counters[1].item()) == int(before[1].item()) + 1, f"{name}: scatter epoch"
+                assert torch.equal(case.counters[[0, 2]], before[[0, 2]]), f"{name}: other epochs changed"
+                if fn.scatter_ready_fused:
+                    grid, group = fn.scatter_completion_grid, fn.scatter_completion_group
+                    arrivals = grid // group if group else grid
+                    index = fn.scatter_completion_index
+                    mask = (1 << fn.scatter_arrival_bits) - 1
+                    # Torch exposes the private uint64 counter through int64.
+                    # Compare bit patterns on both sides after its sign bit flips.
+                    observed_arrivals = int(case.counters[index].item()) & mask
+                    expected_arrivals = (int(before[index].item()) + arrivals) & mask
+                    assert observed_arrivals == expected_arrivals, (
+                        f"{name}: rank arrivals {observed_arrivals} != {expected_arrivals}"
+                    )
+                    if group:
+                        groups = grid // group
+                        start, stride = fn.scatter_group_start, fn.scatter_group_stride
+                        slots = slice(start, start + groups * stride, stride)
+                        expected_arrivals = before[slots] + group
+                        if fn.scatter_arrival_bits == 32:
+                            expected_arrivals &= 0xFFFFFFFF
+                        assert torch.equal(case.counters[slots], expected_arrivals), f"{name}: group arrivals"
+                expected = torch.zeros_like(output, dtype=torch.float32)
+                for peer in range(world):
+                    expected += case.reference_partial[peer].float()
+                expected = (expected + shared.float()).to(torch.bfloat16)
+                exact(expected, output, f"{name}: immediate consumer replay {replay}")
+                case.check_reduce(name, sparse_partial=True)
+                check_canaries({"rendezvous shared": shared_storage,
+                                "rendezvous output": output_storage})
+                dist.barrier()
+            fn.initialize()
+            torch.cuda.synchronize()
+            dist.barrier()
+            _, us = timed(fn)
+            torch.cuda.synchronize()
+            dist.barrier()
+            case.check_reduce(name, sparse_partial=True)
+            nbytes = (case.valid_routes + case.valid_partial_rows) * hidden * 2
+            add_metrics(ret, name, us, case.valid_routes * hidden, nbytes, 0)
+            print("SCATTER_RENDEZVOUS_PASS", json.dumps(dict(
+                candidate=name, rank=case.rank, routing=routing,
+                fused=fn.scatter_ready_fused, changed_input_replays=len(shifts),
+                delayed_rank_replays=len(shifts), private_arrival_wrap_test=wrap_test,
+                immediate_consumer_in_graph=True,
+                completion_in_timed_region=True)), flush=True)
+    finally:
+        for graph in graphs:
+            graph.reset()
         case.close()
     return ret
 
@@ -1647,7 +1854,7 @@ def main():
     parser.add_argument("--experts", type=int, nargs="+", default=[64])
     parser.add_argument("--topk", type=int, nargs="+", default=[8])
     parser.add_argument("--routing", choices=["uniform", "zipf", "concentrated", "empty"], nargs="+", default=["uniform"])
-    parser.add_argument("--modes", choices=["dispatch", "reduce", "tail", "overlap", "ready_reset_overlap"], nargs="+", default=["dispatch", "reduce", "tail"])
+    parser.add_argument("--modes", choices=["dispatch", "reduce", "rendezvous", "tail", "overlap", "ready_reset_overlap"], nargs="+", default=["dispatch", "reduce", "tail"])
     parser.add_argument("--dispatch-cus", type=int, nargs="+", choices=[128, 160, 192, 224, 256], default=[192])
     parser.add_argument("--shared-cus", type=int, nargs="+", choices=[16, 32, 64, 96, 128], default=[64])
     parser.add_argument("--shared-cluster-m", type=int, nargs="+", choices=[1, 2, 4], default=[4])
@@ -1678,7 +1885,7 @@ def main():
         queues = max((option.get("sdma_queues", 0) for option in selected.values()), default=0)
         if queues:
             prepare_sdma(queues)
-    if "tail" in args.modes or "ready_reset_overlap" in args.modes:
+    if "tail" in args.modes or "ready_reset_overlap" in args.modes or "rendezvous" in args.modes:
         prepare_sdma(4)
     context = Dist()
     try:
@@ -1693,6 +1900,9 @@ def main():
                 elif mode == "reduce":
                     rows.append(test_reduce_scatter(world, tokens, hidden, experts, topk,
                                                    routing, args.configs, args.components))
+                elif mode == "rendezvous":
+                    rows.append(test_scatter_rendezvous(world, tokens, hidden, experts, topk,
+                                                       routing, args.configs))
                 elif mode == "tail":
                     rows.append(test_reduce_combine_tail(world, tokens, hidden, experts, topk,
                                                         routing, args.configs))

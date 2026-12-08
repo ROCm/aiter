@@ -6,7 +6,9 @@
 import ctypes
 from dataclasses import dataclass
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.compiler.kernel_function import CompilationContext
 import torch
 
 from aiter import ActivationType, QuantType, logger
@@ -19,6 +21,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_a
 from aiter.ops.flydsl.kernels.uniq_comm.pipeline import build_kernels, build_preshuffle
 from aiter.ops.flydsl.kernels.uniq_comm.preshuffle import build_flat_preshuffle
 from aiter.ops.flydsl.kernels.uniq_comm.route_preshuffle import build_route_preshuffle
+from aiter.ops.flydsl.kernels.uniq_comm.route_pack import build_route_pack, supports_route_pack
 from aiter.ops.flydsl.kernels.uniq_comm.quant_preshuffle import build_quant_preshuffle
 from aiter.ops.flydsl.kernels.uniq_comm.dispatch import build_tdm_dispatch
 from aiter.ops.flydsl.kernels.uniq_comm.reduce_scatter import (
@@ -66,6 +69,7 @@ class UniqueCommTuning:
     route_tdm_input: bool = False
     route_tdm_pad: int = 0
     route_wave_scan: bool = False
+    route_single_launch: bool = False
     quant_threads: int = 256
     quant_tile_h: int = 0
     quant_unroll: bool = False
@@ -98,6 +102,7 @@ class UniqueCommTuning:
     reduce_sdma_alias_storage: bool = False
     reduce_sdma_completion_in_combine: bool = False
     reduce_direct_tdm: bool = False
+    reduce_fused_rendezvous: bool = False
     combine_routed_rows: int = 0
     combine_routed_h: int = 1792
     reduce_sparse_routes: bool = False
@@ -109,7 +114,7 @@ class UniqueCommTuning:
     reduce_wave_interleave_origins: bool = False
 
 
-# Keep the accepted local quant/route kernels, direct scatter and routed combine.
+# Keep the accepted quant, single-launch route+pack, direct scatter and routed combine.
 # S292/D268 replaces the two masked shared/dispatch queues with one complete
 # fused launch. Dataclass field defaults retain the recorded unfused controls.
 # Keep dataclass field defaults unchanged so recorded controls stay replayable.
@@ -121,6 +126,7 @@ DEFAULT_TUNING = UniqueCommTuning(
     route_pack_threads=256, route_pack_workers=1024,
     route_proportional_workers=True, route_adaptive_workers=True,
     route_tdm_input=True, route_tdm_pad=4, route_wave_scan=True,
+    route_single_launch=True,
     quant_shared_pack=True,
     quant_shared_tile_h=3584, quant_threads=512, quant_unroll=True,
     quant_shared_wave_resident=True, dispatch_lane_metadata=True,
@@ -129,6 +135,7 @@ DEFAULT_TUNING = UniqueCommTuning(
     reduce_sdma_workers=4096, reduce_sdma_tile_m=8,
     reduce_sdma_chunk_h=1024, reduce_sdma_interleave_origins=True,
     reduce_sdma_alias_storage=True, reduce_direct_tdm=True,
+    reduce_fused_rendezvous=True,
     combine_routed_rows=4, combine_routed_h=1792,
     shared_cluster_m=2, shared_cluster_n=4,
     shared_g2_cluster_m=1, shared_g2_cluster_n=1,
@@ -252,6 +259,8 @@ class UniqueCommMoE:
         self.geometry = geometry
         self.tuning = DEFAULT_TUNING if tuning is None else tuning
         g, tune = geometry, self.tuning
+        if tune.reduce_fused_rendezvous and not tune.reduce_direct_tdm:
+            raise ValueError("Fused scatter-ready requires the direct TDM reduction profile")
         if tune.fused_shared_dispatch and not (
                 tune.quant_shared_pack and tune.quant_shared_wave_resident
                 and tune.dispatch_sdma_queues == tune.reduce_sdma_queues == 4
@@ -266,7 +275,7 @@ class UniqueCommMoE:
         if tune.reduce_direct_tdm and (
                 not tune.reduce_sdma_queues or not tune.boundary_rendezvous
                 or not tune.partial_bf16 or tune.reduce_sdma_completion_in_combine):
-            raise ValueError("Direct TDM scatter requires BF16 partials and a separate scatter-ready rendezvous")
+            raise ValueError("Direct TDM scatter requires BF16 partials and scatter-ready completion")
         if tune.combine_routed_rows and (
                 not tune.boundary_rendezvous or not tune.partial_bf16
                 or tune.reduce_sdma_completion_in_combine):
@@ -375,7 +384,17 @@ class UniqueCommMoE:
                 input_cpol=22, fast_index=True, direct_tdm=True,
                 # The routed consumer never reads a missing rank plane.
                 skip_empty_output=bool(tune.combine_routed_rows),
+                fused_rendezvous=tune.reduce_fused_rendezvous,
+                flag_offset=layout.offsets["flags"],
             )
+            self.scatter_ready_fused = bool(
+                getattr(self.kernels["reduce_scatter"], "scatter_ready_fused", False)
+            )
+            if self.scatter_ready_fused:
+                self.counters = torch.zeros(
+                    self.kernels["reduce_scatter"].completion_state_entries,
+                    dtype=torch.int64, device=self.device,
+                )
         elif tune.reduce_wave_m:
             self.kernels["reduce_scatter"] = build_wave_reduce_scatter(
                 rank=g.rank, world=g.world_size, tokens=self.tokens, hidden=self.hidden,
@@ -427,6 +446,9 @@ class UniqueCommMoE:
                 experts=self.experts, route_k=self.route_k, offsets=layout.offsets,
                 tile_m=tune.dispatch_tdm_m)
         self.dispatch_ready_storage = None
+        self.scatter_ready_fused = bool(
+            getattr(self.kernels["reduce_scatter"], "scatter_ready_fused", False)
+        )
         self.dispatch_ready_reset = False
         self.dispatch_ready_chunks = 0
         self.fused_dispatch_state = None
@@ -499,8 +521,37 @@ class UniqueCommMoE:
             logger.info("unique-comm dual-layout quant: profile=%s options=%s",
                         "qfinish_syscpol24" if tune.quant_shared_wave_resident else "legacy",
                         _quant_shared_options(tune, tokens=self.tokens, hidden=self.hidden))
+        self.route_single = None
         self.route_fused = None
-        if tune.route_chunk or tune.route_expert_partitions:
+        if tune.route_single_launch and supports_route_pack(
+                world=g.world_size, tokens=self.tokens, hidden=self.hidden,
+                experts=self.experts, route_k=self.route_k, capacity=self.capacity):
+            self.route_single = build_route_pack(
+                rank=g.rank, world=g.world_size, tokens=self.tokens,
+                hidden=self.hidden, experts=self.experts, route_k=self.route_k,
+                capacity=self.capacity)
+            # Public placeholder compilation does not launch. Query the actual
+            # selected device's residency before any grid-wide ticket wait.
+            placeholder = flyc.from_c_void_p(fx.Uint8, 0)
+            with CompilationContext.compile_hints(self.route_single["compile_hints"]):
+                handle = flyc.compile(self.route_single["run"],
+                                      *([placeholder] * 17), fx.Stream(None))
+            resident_limit = handle.max_blocks_per_cu() * cu_count
+            if self.route_single["workers"] > resident_limit:
+                raise ValueError(f"Route+pack cooperative grid {self.route_single['workers']} "
+                                 f"exceeds HIP residency {resident_limit}")
+            self.route_buckets = self._empty((self.route_single["bucket_entries"],), torch.int32)
+            self.route_histogram = self._empty((self.route_single["histogram_entries"],), torch.int32)
+            self.route_prefix = self._empty((self.route_single["prefix_entries"],), torch.int32)
+            # Serial replays toggle per-WG tickets and publish immutable
+            # histogram/bucket flags. Reset only once, before eager/capture.
+            self.route_state = torch.zeros(self.route_single["state_entries"],
+                                           dtype=torch.int32, device=self.device)
+            logger.info("unique-comm receive route: single_launch=%s workers=%s threads=%s "
+                        "cooperative_limit=%s lds_bytes=%s",
+                        self.route_single["configuration"], self.route_single["workers"],
+                        self.route_single["threads"], resident_limit, self.route_single["lds_bytes"])
+        elif tune.route_chunk or tune.route_expert_partitions:
             self.route_fused = build_route_preshuffle(
                 rank=g.rank, world=g.world_size, tokens=self.tokens,
                 hidden=self.hidden, experts=self.experts, route_k=self.route_k,
@@ -518,11 +569,12 @@ class UniqueCommMoE:
             self.route_histogram = self._empty(
                 (self.route_fused["chunks"], self.experts), torch.int32)
         self._weight_views = None
-        logger.info("unique-comm receive route: bucket_chunk=%s histogram_threads=%s "
-                    "pack_threads=%s pack_workers=%s tdm_input=%s tdm_pad=%s wave_scan=%s",
-                    tune.route_chunk, tune.route_histogram_threads, tune.route_pack_threads,
-                    tune.route_pack_workers, tune.route_tdm_input, tune.route_tdm_pad,
-                    tune.route_wave_scan)
+        if self.route_single is None:
+            logger.info("unique-comm receive route: bucket_chunk=%s histogram_threads=%s "
+                        "pack_threads=%s pack_workers=%s tdm_input=%s tdm_pad=%s wave_scan=%s",
+                        tune.route_chunk, tune.route_histogram_threads, tune.route_pack_threads,
+                        tune.route_pack_workers, tune.route_tdm_input, tune.route_tdm_pad,
+                        tune.route_wave_scan)
 
         self._weight_key = None
         assignment = ("fused shared=128 WG dispatch=128 WG, one unmasked queue"
@@ -532,12 +584,15 @@ class UniqueCommMoE:
                     "copied routed M256/C4x4; partial=%s",
                     assignment, rows, self.capacity,
                     "bf16" if tune.partial_bf16 else "fp32")
-        logger.info("unique-comm config: route_chunk=%s route_workers=%s adaptive=%s coalesced=%s "
+        logger.info("unique-comm config: route_single_launch=%s route_chunk=%s route_workers=%s adaptive=%s coalesced=%s "
                     "quant_shared_h=%s dispatch_threads=%s dispatch_workers=%s "
                     "reduce_m=%s reduce_h=%s reduce_route_mode=%s reduce_late_wait=%s sdma_queues=%s "
                     "reduce_wave_m=%s reduce_wave_workers=%s reduce_wave_interleave=%s",
-                    tune.route_chunk, tune.route_pack_workers, tune.route_adaptive_workers,
-                    tune.route_coalesced_input,
+                    self.route_single is not None,
+                    self.route_single["chunk_size"] if self.route_single else tune.route_chunk,
+                    self.route_single["workers"] if self.route_single else tune.route_pack_workers,
+                    False if self.route_single else tune.route_adaptive_workers,
+                    True if self.route_single else tune.route_coalesced_input,
                     tune.quant_shared_tile_h if tune.quant_shared_pack else 0,
                     128 if tune.fused_shared_dispatch else tune.dispatch_threads,
                     128 if tune.fused_shared_dispatch else tune.dispatch_workers,
@@ -557,7 +612,8 @@ class UniqueCommMoE:
         logger.info("unique-comm output: direct_tdm=%s separate_scatter_ready=%s "
                     "routed_combine_m=%s routed_combine_h=%s dispatch_paired_phases=%s",
                     tune.reduce_direct_tdm,
-                    tune.boundary_rendezvous and not tune.reduce_sdma_completion_in_combine,
+                    tune.boundary_rendezvous and not tune.reduce_sdma_completion_in_combine
+                    and not self.scatter_ready_fused,
                     tune.combine_routed_rows, tune.combine_routed_h,
                     bool(tune.dispatch_sdma_queues and not tune.reduce_direct_tdm))
 
@@ -771,7 +827,9 @@ class UniqueCommMoE:
         if self._sdma is not None:
             arguments += (self._sdma.dev_comm.ptr, ptr_arg(self._sdma.epoch))
         _run_compiled(self.kernels["reduce_scatter"], *arguments, current_stream_arg())
-        if self.tuning.boundary_rendezvous and not self.tuning.reduce_sdma_completion_in_combine:
+        if (self.tuning.boundary_rendezvous
+                and not self.tuning.reduce_sdma_completion_in_combine
+                and not self.scatter_ready_fused):
             _run_compiled(self.kernels["scatter_ready"], self.arena.handle,
                           ptr_arg(self.counters), current_stream_arg())
 
@@ -786,7 +844,17 @@ class UniqueCommMoE:
         _run_compiled(self.kernels["combine"], *arguments, current_stream_arg())
 
     def _route_inputs(self):
-        if self.route_fused is not None:
+        if self.route_single is not None:
+            with CompilationContext.compile_hints(self.route_single["compile_hints"]):
+                _run_compiled(
+                    self.route_single["run"], ptr_arg(self.recv_ids),
+                    ptr_arg(self.recv_q), ptr_arg(self.recv_s), ptr_arg(self.recv_weights),
+                    ptr_arg(self.route_buckets), ptr_arg(self.route_histogram), ptr_arg(self.route_prefix),
+                    ptr_arg(self.counts), ptr_arg(self.starts), ptr_arg(self.ends), ptr_arg(self.cursors),
+                    ptr_arg(self.routes), ptr_arg(self.inverse), ptr_arg(self.row_weights),
+                    ptr_arg(self.a1), ptr_arg(self.s1), ptr_arg(self.route_state), current_stream_arg(),
+                )
+        elif self.route_fused is not None:
             _run_compiled(self.route_fused["bucket"], ptr_arg(self.recv_ids),
                           ptr_arg(self.routes), ptr_arg(self.inverse),
                           ptr_arg(self.route_buckets), ptr_arg(self.route_histogram),
