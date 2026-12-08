@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+
 import torch
 import triton
 
@@ -44,6 +46,32 @@ _V4_NUM_TILES = _V4_DIM_NOPE // _FP8_GROUP_SIZE
 # (``224.0 if is_fp8_fnuz()``), which these caches have to match.
 _FP8_MAX_OCP = float(torch.finfo(torch.float8_e4m3fn).max)  # 448
 _FP8_MAX_FNUZ = 224.0
+
+
+# gfx1250: AITER_FLYDSL_DUAL_RMSNORM_MXFP8=1 runs fused_dual_rmsnorm_mxfp8_quant
+# on the FlyDSL kernel (aiter/ops/flydsl/dual_rmsnorm_mxfp8.py), bit-exact with
+# the Triton one, for the calls it supports. Off by default; read at import.
+_FLYDSL_DUAL_RMSNORM_MXFP8 = (
+    os.environ.get("AITER_FLYDSL_DUAL_RMSNORM_MXFP8", "0") == "1"
+)
+
+
+def _flydsl_dual_rmsnorm_mxfp8(q, k, q_weight, k_weight, yq, sq, yk):
+    """The FlyDSL kernel's launcher when it is switched on and takes this call."""
+    if not _FLYDSL_DUAL_RMSNORM_MXFP8 or not q.is_cuda:
+        return None
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx1250":
+        return None
+    from aiter.ops.flydsl.dual_rmsnorm_mxfp8 import (
+        dual_rmsnorm_mxfp8_supported,
+        flydsl_fused_dual_rmsnorm_mxfp8_quant,
+    )
+
+    if not dual_rmsnorm_mxfp8_supported(q, k, q_weight, k_weight, yq, sq, yk):
+        return None
+    return flydsl_fused_dual_rmsnorm_mxfp8_quant
 
 
 def _v4_fp8_max(use_fnuz: bool) -> float:
@@ -143,6 +171,12 @@ def _fused_dual_rmsnorm_mxfp8_quant_native(
     if yk is None:
         yk = torch.empty((M, KK), dtype=k.dtype, device=k.device)
 
+    flydsl_launch = _flydsl_dual_rmsnorm_mxfp8(q, k, q_weight, k_weight, yq, sq, yk)
+    if flydsl_launch is not None:
+        return flydsl_launch(
+            q, k, q_weight, k_weight, eps_q, eps_k, yq, sq, yk, amax_floor
+        )
+
     NUM_PRGMS = M
     grid = (NUM_PRGMS,)
 
@@ -216,7 +250,8 @@ def _fused_dual_rmsnorm_mxfp8_quant_routed(
     eps_k: float | None = None,
     amax_floor: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fused dual RMSNorm in a single Triton launch.
+    """Fused dual RMSNorm in a single launch (Triton, or the FlyDSL kernel on
+    gfx1250 with ``AITER_FLYDSL_DUAL_RMSNORM_MXFP8=1``).
 
     - Q side: RMSNorm(q, q_weight, eps_q) -> MXFP8 (FP8 e4m3fn + uint8 e8m0 1x32).
     - K side: RMSNorm(k, k_weight, eps_k) -> same dtype as k (bf16 or fp16).
@@ -276,8 +311,9 @@ def fused_dual_rmsnorm_mxfp8_quant(
     one it allocated.
 
     A provider therefore serves the allocating form only. The buffered form
-    runs AITER's own Triton kernel, which is what it asked for by naming the
-    buffers to write.
+    runs AITER's own kernel (Triton, or its bit-exact FlyDSL twin on gfx1250
+    with ``AITER_FLYDSL_DUAL_RMSNORM_MXFP8=1``), which is what it asked for by
+    naming the buffers to write.
     """
     if yq is None and sq is None and yk is None:
         return _fused_dual_rmsnorm_mxfp8_quant_routed(
