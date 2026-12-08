@@ -1035,6 +1035,8 @@ class DualwaveFp8KernelContext:
         if const_expr(traits.KV_STRIDED):
             self.stride_kv_n_v = fx.Index(traits.KV_TOKEN_STRIDE)
         else:
+            # The non-paged dense path shares this runtime stride; a constant here
+            # would change its ISA.
             self.stride_kv_n_v = fx.Index(self.stride_kv_n)
         if traits.HEAD_DIM_V == traits.HEAD_DIM:
             self.stride_v_n_v = self.stride_kv_n_v
