@@ -260,6 +260,14 @@ CTL_SINK = 1024
 #: if it completes the piece -- instead of holding it until its slots are
 #: all in flight, which delays a tile's flag by up to an op period.
 S1F_RETIRE_IDLE = _env_int("AITER_S1F_RETIRE_IDLE") or 0
+#: B-prologue hold (AITER_S1F_BPRO_DELAY_NS, 0: off): a consumer's static
+#: first item issues its weight prologue only this long after the kernel's
+#: entry. Issued at once, the 256 consumers' prologues (~32 MB a rank at
+#: Kimi-K3 decode) land on the dispatch's gathers and remote stores; held,
+#: the dispatch finishes earlier and the prologue still lands before the rows
+#: (S1F trace, tpr 96 uniform, 4 ranks: first gather landed 3.8 -> 3.0 us,
+#: first tile flag 8.8 -> 8.0 us, consumers' rows ready p50 11.9 -> 11.1 us).
+S1F_BPRO_DELAY_NS = _env_int("AITER_S1F_BPRO_DELAY_NS") or 0
 #: k-tiles per wait-time W1 prefetch batch: 2 x 4 blocks x 4 = 32 loads of
 #: 16 B a lane in flight (tile_n 256, tile_k 256), then a readiness check.
 PF_KT = 2
@@ -545,13 +553,16 @@ def _load_i32_lds_volatile(addr_i32):
     )
 
 
-def _item_hooks(drain_start, epi_start, epi_end, b_wait, pref_kb):
+def _item_hooks(drain_start, epi_start, epi_end, b_wait, pref_kb, b_pre=None):
     """The GEMM body's per-item hooks (``item_hooks``); ``b_wait`` only with
-    the wait-time W1 prefetch. Built outside the kernel's loop body, where a
-    dict store would read as loop state to the AST rewriter."""
+    the wait-time W1 prefetch, ``b_pre`` only with the B-prologue hold. Built
+    outside the kernel's loop body, where a dict store would read as loop
+    state to the AST rewriter."""
     hooks = {"drain_start": drain_start, "epi_start": epi_start, "epi_end": epi_end}
     if pref_kb:
         hooks["b_wait"] = b_wait
+    if b_pre is not None:
+        hooks["b_pre"] = b_pre
     return hooks
 
 
@@ -1403,6 +1414,7 @@ def make_s1f_stage1(
     pref_kb=0,
     retire_idle=None,
     poll_sleep=None,
+    bpro_delay_ns=None,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1459,6 +1471,10 @@ def make_s1f_stage1(
 
     ``poll_sleep`` (default POLL_SLEEP): s_sleep units between flag polls.
 
+    ``bpro_delay_ns`` (default ``AITER_S1F_BPRO_DELAY_NS``, 0: off): a
+    consumer's static first item holds its B / B-scale prologue until that
+    long after the kernel's entry (steady counter), off the dispatch's way.
+
     ``trace`` (default ``AITER_S1F_TRACE``): per-CTA timestamps in the control
     block (see TRACE_OFF). ``retire_idle`` (default ``AITER_S1F_RETIRE_IDLE``,
     0: off): idle polls after which a storer retires its oldest op.
@@ -1476,6 +1492,11 @@ def make_s1f_stage1(
     TRACE = S1F_TRACE if trace is None else bool(trace)
     RETIRE_IDLE = int(S1F_RETIRE_IDLE if retire_idle is None else retire_idle)
     PS = int(POLL_SLEEP if poll_sleep is None else poll_sleep)
+    BPD_NS = int(S1F_BPRO_DELAY_NS if bpro_delay_ns is None else bpro_delay_ns)
+    if BPD_NS < 0:
+        raise ValueError(f"bpro_delay_ns={BPD_NS} must be >= 0")
+    # Steady-counter ticks (100 MHz) of the B-prologue hold.
+    BPD = (BPD_NS + 9) // 10
     if not 1 <= PS <= 127:
         raise ValueError(f"poll_sleep={PS} must be in [1, 127] (a 7-bit s_sleep)")
     PREF_KB = int(pref_kb)
@@ -1725,6 +1746,7 @@ def make_s1f_stage1(
             + (f"_ts{SPAN}" if SPAN != G else "")
             + (f"_pf{PREF_KB}" if PREF_KB else "")
             + (f"_ri{RETIRE_IDLE}" if RETIRE_IDLE else "")
+            + (f"_bp{BPD}" if BPD else "")
             + ("_tr" if TRACE else "")
             + f"_{g1_name}"
         )
@@ -1826,6 +1848,8 @@ def make_s1f_stage1(
                 return fx.Int32(0)
 
             tr_put(0, tr_now(), tid == fx.Int32(0))
+            if const_expr(BPD):
+                t_entry = _now()
             xcc = bid & fx.Int32(N_XCC - 1)
             # Block-id roles: the P / 8 lowest block ids of every XCC
             # produce, so dispatch order makes the producers resident
@@ -2551,13 +2575,28 @@ def make_s1f_stage1(
                             cur_b = _load_i32_lds_volatile(bc_tok)
                         pf_sink(acc_pf2)
 
+                def b_pre(seq=seq):
+                    # B owners of a consumer's static first item: hold the
+                    # weight prologue until BPD ticks after the entry.
+                    if (seq == fx.Int32(0)) & (static_ok != fx.Int32(0)):
+                        t_go = t_entry + fx.Int64(BPD)
+                        while _now() < t_go:
+                            fx.rocdl.s_sleep(4)
+
                 set_holders(
                     (
                         (tinfo >> fx.Int32(_EXP_SHIFT)) & fx.Int32(0xFF),
                         (tinfo >> fx.Int32(_ROW_SHIFT)) & fx.Int32(_ROW_MASK),
                     ),
                     a_ready,
-                    _item_hooks(drain_start, epi_start, epi_end, b_wait, PREF_KB),
+                    _item_hooks(
+                        drain_start,
+                        epi_start,
+                        epi_end,
+                        b_wait,
+                        PREF_KB,
+                        b_pre if BPD else None,
+                    ),
                 )
                 g1_task(
                     arg_a2,
