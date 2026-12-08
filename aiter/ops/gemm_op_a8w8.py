@@ -1745,25 +1745,28 @@ def _flydsl_mxfp8_fallback_kernel(
     want_tm = min(256, max(16, 1 << (m - 1).bit_length()))
     compute = [ki for ki in fits if is_compute_kernel(ki)]
     if compute:
-        # Prefer denser clusters. mx32 prefers fewer LDS buffers (nb2);
-        # mx128 prefers more (nb4) — extra buffers help the wider scale.
-        best = min(
-            compute,
-            key=lambda x: (
+        cu = get_cu_num()
+
+        def key(x):
+            # mx128 runs ~waves * sqrt(tile area): a grid short of a wave favours
+            # the smaller tile. mx32 keeps the tile closest to the M tile.
+            ctas = -(-m // x.tile_m) * (n // x.tile_n)
+            cost = 0 if mx32 else (-(-ctas // cu)) ** 2 * x.tile_m * x.tile_n
+            return (
+                cost,
                 abs(x.tile_m - want_tm),
                 -(x.cluster_m * x.cluster_n),
                 x.persistent_n_tiles,
                 x.split_k,
                 -x.tile_n,
+                # mx32 prefers fewer LDS buffers, mx128 more.
                 x.num_buffers if mx32 else -x.num_buffers,
-            ),
-        )
-        # Short-K mx32 nb2 is the exception: four tiles per CTA let the C store
-        # overlap the next tile's loads, while the grid still fills every CU.
-        # From N=32768 on, 4-tile M runs also beat 32 (16384x32768x1280: 260 ->
-        # 246 us); at N<=16384 they lose up to 5%. From N=32768 on, a VMEM C
-        # store (_cv) also frees the next tile from waiting on C
-        # (16384x32768x2048: 379 -> 323 us cold).
+            )
+
+        best = min(compute, key=key)
+        # Short-K mx32 nb2: four tiles per CTA overlap the C store with the next
+        # tile's loads while the grid still fills every CU; from N=32768 the C
+        # store also goes through VMEM.
         if (
             mx32
             and best.split_k == 1
@@ -1771,13 +1774,12 @@ def _flydsl_mxfp8_fallback_kernel(
             and (k // best.tile_k <= 16)
         ):
             ps4 = dataclasses.replace(best, persistent_n_tiles=4)
-            if ps4 in compute and compute_grid_ctas(ps4, m, n) >= 2 * get_cu_num():
+            if ps4 in compute and compute_grid_ctas(ps4, m, n) >= 2 * cu:
                 if n >= 32768:
                     return dataclasses.replace(ps4, m_run_cap=4, c_vmem_store=True)
                 return ps4
-        # Long-K mx32: four one-K-tile slots keep more of K in flight than two
-        # two-K-tile slots, which hides the TDM latency the nb2 loop waits on.
-        # Below ~4 tiles per CU the deeper prologue is not amortized.
+        # Long-K mx32: four one-K-tile slots hide more TDM latency than two
+        # two-K-tile slots once there are >= 4 tiles per CU to amortize them.
         if (
             mx32
             and best.split_k == 1
@@ -1786,7 +1788,7 @@ def _flydsl_mxfp8_fallback_kernel(
             and k // best.tile_k >= 32
         ):
             nb4 = dataclasses.replace(best, num_buffers=4)
-            if nb4 in compute and compute_grid_ctas(nb4, m, n) >= 4 * get_cu_num():
+            if nb4 in compute and compute_grid_ctas(nb4, m, n) >= 4 * cu:
                 return nb4
         return best
     return min(fits, key=lambda x: (abs(x.tile_m - want_tm), -x.tile_n, -x.tile_k))

@@ -47,18 +47,10 @@ _A_VGPR_BASE = 0
 _B_VGPR_BASE = 256
 _FRAG_VGPRS = 16
 _ASM_SCALE_BASE = 196
-# Short-K / mid-K A-scale panel widths (measured defaults).
-_SA_PANEL_CLASS0 = 4
-_SA_PANEL_CLASS1 = 8
 
 
 def _pin_vgpr(raw_val, regnum: int):
-    if const_expr(not _HAS_SCHED_VGPR) or _sched_vgpr is None:
-        return raw_val
-    try:
-        return _sched_vgpr(raw_val, regnum, soft=False)
-    except TypeError:
-        return _sched_vgpr(raw_val, regnum)
+    return _sched_vgpr(raw_val, regnum) if _HAS_SCHED_VGPR else raw_val
 
 
 def _pin_acc_vec(raw_val, frag_idx: int):
@@ -75,6 +67,21 @@ def _pin_b_frag(raw_val, slot: int):
 
 def _pin_scale_word(raw_val, slot: int):
     return _pin_vgpr(fx.Int32(raw_val), _ASM_SCALE_BASE + slot)
+
+
+def _sa_panel_stages(num_buffers, k_tiles_class, persistent_n_tiles, rotate_n, kpair):
+    """Row-major A-scale panel width in K-steps. Persistent nb2 (C relocation) keeps one
+    stage; nb4 with one K-tile per slot takes 16 (a 1-stage panel is a 4-byte-wide TDM
+    per step and stalls the A/B fragment reads); the rest use the tuned defaults."""
+    if num_buffers == 2:
+        if persistent_n_tiles > 1 and (
+            k_tiles_class == 0 or (k_tiles_class == 1 and rotate_n)
+        ):
+            return 1
+        return 4 if k_tiles_class == 0 else 8
+    if num_buffers == 3:
+        return 4
+    return 16 if kpair == 1 and k_tiles_class >= 1 else 1
 
 
 @flyc.jit
@@ -221,35 +228,14 @@ def launch_gemm_a8w8_256x256(
     KPAIR = 1 if num_buffers == 4 and tile_n == 256 else 2
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
-    # VGPR pins regress persistent mx128; limit to mx32.
-    _PIN_VGPR_ACTIVE = const_expr(_HAS_SCHED_VGPR and mx32)
-    # Short-K: panel=4 (persistent: 1, for c_relocate). Mid-K: panel=8
-    # (persistent with rotate_n: 1).
-    # Long-K / nb3 keep legacy 8/4. nb4 with one K-tile per slot takes panel=16:
-    # at panel=1 each stage is a 256-row x 4-byte A-scale TDM, and the A/B
-    # fragment reads of waves 0 and 2 stall on LDS (~1.9x slower at K=8192).
-    # Wider panels also cut the sectors wasted when the K/32-byte A-scale row
-    # pitch is not 32-byte aligned (K=4224: 132 bytes).
-    # The 32x4-preshuffled A-scale loads 8 x 128-byte rows and has no such cost.
+    # Pins pay off for mx32 and the 128x128 mx128 tile; larger mx128 tiles gain nothing or lose.
+    _PIN_VGPR_ACTIVE = const_expr(
+        _HAS_SCHED_VGPR
+        and (mx32 or (tile_m == tile_n == 128 and persistent_n_tiles == 1))
+    )
     SA_PANEL_STAGES = (
-        (
-            1
-            if (k_tiles_class == 0 or (k_tiles_class == 1 and rotate_n))
-            and num_buffers == 2
-            and persistent_n_tiles > 1
-            else (
-                _SA_PANEL_CLASS0
-                if k_tiles_class == 0 and num_buffers == 2
-                else (
-                    _SA_PANEL_CLASS1
-                    if k_tiles_class == 1 and num_buffers == 2
-                    else (
-                        16
-                        if num_buffers == 4 and KPAIR == 1 and k_tiles_class >= 1
-                        else (8 if num_buffers == 2 else 4 if num_buffers == 3 else 1)
-                    )
-                )
-            )
+        _sa_panel_stages(
+            num_buffers, k_tiles_class, persistent_n_tiles, rotate_n, KPAIR
         )
         if mx32 and not a_scale_preshuffled
         else 1
@@ -446,15 +432,14 @@ def launch_gemm_a8w8_256x256(
         # so A/B multicast peers stay a contiguous cm x cn tile block.
         if const_expr(xcd_swizzle > 0):
             _NUM_XCDS = 8
-            _cm = cm_rt
             _cn = fx.Int32(cluster_n)
             _gx = fx.Int32(fx.grid_dim.x)
             _gy = fx.Int32(fx.grid_dim.y)
-            _lx = bid_x % _cm
+            _lx = bid_x % cm_rt
             _ly = bid_y % _cn
-            _n_cx = _gx // _cm
+            _n_cx = _gx // cm_rt
             _n_cy = _gy // _cn
-            _cx = bid_x // _cm
+            _cx = bid_x // cm_rt
             _cy = bid_y // _cn
             _m_ct = fx.Int32(fx.grid_dim.z) * _n_cx
             _m_crow = m_chunk * _n_cx + _cx
@@ -472,7 +457,7 @@ def launch_gemm_a8w8_256x256(
                 _cy2 = _wgid - _m_crow2 * _n_cy
             else:
                 # M-major groups of xcd_swizzle M tiles (= n/cm cluster rows).
-                _g = fx.Int32(xcd_swizzle) // _cm
+                _g = fx.Int32(xcd_swizzle) // cm_rt
                 _num_in_grp = _g * _n_cy
                 _first_m = (_wgid // _num_in_grp) * _g
                 _rem_m = _m_ct - _first_m
@@ -482,7 +467,7 @@ def launch_gemm_a8w8_256x256(
                 _cy2 = _in_grp // _gsz
             m_chunk = _m_crow2 // _n_cx
             _cx2 = _m_crow2 - m_chunk * _n_cx
-            bid_x = _cx2 * _cm + _lx
+            bid_x = _cx2 * cm_rt + _lx
             bid_y = _cy2 * _cn + _ly
         # Position of this tile in the CTA's N strip; with rotate_n the strip
         # starts at the cluster row's index (cluster-uniform, so multicast
@@ -886,8 +871,7 @@ def launch_gemm_a8w8_256x256(
         if const_expr(not ZERO_IN_PROLOGUE):
             _zero_accs()
 
-        def _rmem(n, v, *, kind=None, slot=0, phase=0):
-            del phase
+        def _rmem(n, v, *, kind=None, slot=0):
             if const_expr(_PIN_VGPR_ACTIVE and kind == "a"):
                 v = _pin_a_frag(v, slot)
             elif const_expr(_PIN_VGPR_ACTIVE and kind == "b"):
@@ -1034,7 +1018,6 @@ def launch_gemm_a8w8_256x256(
         DENSE_MIDK = const_expr(
             ASM_PIPE_ACTIVE and k_tiles_class == 1 and half_m == 4 and half_n == 4
         )
-        BEAT_ACTIVE = const_expr(ASM_PIPE_ACTIVE)
         # Scale pin helps huge-N mid-K; global pin regresses short-K (~2×).
         PIN_SCALE_ACTIVE = const_expr(
             _PIN_VGPR_ACTIVE and k_tiles_class == 1 and persistent_n_tiles > 1
@@ -1084,11 +1067,12 @@ def launch_gemm_a8w8_256x256(
 
         def _stage_load_frag(kind, stage, idx):
             addr, row, span = _frag_geom(kind, stage)
-            parts = []
-            for j in range_constexpr(DS_PER_FRAG):
-                v = Vec(lds_load_b128(addr, idx * row + span * j))
-                parts.append(v)
-            return _join(parts)
+            return _join(
+                [
+                    Vec(lds_load_b128(addr, idx * row + span * j))
+                    for j in range_constexpr(DS_PER_FRAG)
+                ]
+            )
 
         def _bcast_byte(word, sel):
             """E8M0 byte -> all four bytes of an i32, so the atom's scale opsel is a no-op.
@@ -1286,41 +1270,20 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(pre is not None):
                     pre()
                 # a4w4 / short-beat: delimit the quadrant as one sched region.
-                if const_expr(BEAT_ACTIVE):
+                if const_expr(ASM_PIPE_ACTIVE):
                     rocdl.sched_barrier(0)
-                lead_positions = sorted(produce)
-                n_lead = len(lead_positions)
-                last = const_expr(lead_positions[-1] if n_lead else -1)
+                n_lead = len(produce)
+                last = const_expr(max(produce, default=-1))
                 for pos in range_constexpr(half_m * half_n):
-                    do_load = const_expr(pos in produce)
-
-                    def _do_mma(pos=pos):
-                        _mma_block_range(
-                            wm0,
-                            wn0,
-                            act,
-                            wt,
-                            sa_k,
-                            sb_k,
-                            pos,
-                            1,
-                            n_fast,
-                        )
-
-                    def _do_load(do_load=do_load, pos=pos):
-                        if const_expr(do_load):
-                            produce[pos]()
-                            # Per-producer beat: 1 WMMA : 4 ds_load locally so
-                            # LLVM is less likely to emit va_vdst(0) between them.
-                            if const_expr(BEAT_ACTIVE):
-                                _asm_beat()
-
                     # MMA then load: the load refills a pinned fragment slot that
                     # this slot's WMMA may still read.
-                    _do_mma()
-                    _do_load()
-                    if const_expr(pos == last and n_lead):
-                        if const_expr(BEAT_ACTIVE):
+                    _mma_block_range(wm0, wn0, act, wt, sa_k, sb_k, pos, 1, n_fast)
+                    if const_expr(pos in produce):
+                        produce[pos]()
+                        if const_expr(ASM_PIPE_ACTIVE):
+                            _asm_beat()
+                    if const_expr(pos == last):
+                        if const_expr(ASM_PIPE_ACTIVE):
                             _asm_sched_hint(max(0, n_lead - 1))
                         else:
                             for _ in range_constexpr(2 * n_lead):
@@ -1341,13 +1304,14 @@ def launch_gemm_a8w8_256x256(
                 parts = {}
 
                 def _load(i, j):
-                    v = Vec(
-                        lds_load_b128(
-                            addr,
-                            (half * n + i) * row + span * j,
+                    parts.setdefault(i, []).append(
+                        Vec(
+                            lds_load_b128(
+                                addr,
+                                (half * n + i) * row + span * j,
+                            )
                         )
                     )
-                    parts.setdefault(i, []).append(v)
                     if const_expr(j == DS_PER_FRAG - 1):
                         nxt[key][i] = _rmem(16, _join(parts[i]), kind=kind, slot=i)
 
@@ -1431,8 +1395,7 @@ def launch_gemm_a8w8_256x256(
                     parts = []
 
                     def _one(j):
-                        v = Vec(lds_load_b128(addr, idx * row + span * j))
-                        parts.append(v)
+                        parts.append(Vec(lds_load_b128(addr, idx * row + span * j)))
                         if const_expr(j == DS_PER_FRAG - 1):
                             dest(_join(parts))
 
@@ -1526,9 +1489,9 @@ def launch_gemm_a8w8_256x256(
                     if const_expr(head is not None):
                         head()
                     # Producer slots that issue ≥1 ds thunk (a4w4-style n_lead).
-                    lead_positions = sorted(p for p, ts in loads.items() if ts)
-                    n_lead = len(lead_positions)
-                    last_lead = lead_positions[-1] if n_lead else -1
+                    lead = [p for p, ts in loads.items() if ts]
+                    n_lead = len(lead)
+                    last_lead = max(lead, default=-1)
                     # Delimit a sched region so `_asm_sched_hint` can partition
                     # WMMA vs ds_load inside this quadrant (a4w4 pattern).
                     if const_expr(ASM_PIPE_ACTIVE):
@@ -1541,7 +1504,7 @@ def launch_gemm_a8w8_256x256(
                         for t in loads.get(pos, []):
                             t()
                         # Closing a4w4-style region hint after the last producer.
-                        if const_expr(ASM_PIPE_ACTIVE and pos == last_lead and n_lead):
+                        if const_expr(ASM_PIPE_ACTIVE and pos == last_lead):
                             _asm_sched_hint(max(0, n_lead - 1))
                         elif const_expr((not ASM_PIPE_ACTIVE) and pos >= free - 1):
                             rocdl.sched_barrier(0)
