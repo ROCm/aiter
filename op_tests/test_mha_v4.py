@@ -4486,6 +4486,28 @@ def test_mha_v4_mx_hd256_kv_splits_rejects_what_it_cannot_slice(kwargs, error, m
         mha_v4(q, k, k, *(AttentionFormat.MXFP4,) * 3, **kwargs)
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 validation")
+def test_mha_v4_packed_kv_splits_without_a_slicing_row():
+    """FP8 hd128 has no row that slices its keys: without causal, a count raises and "auto",
+    or the 0 a launch op passes on, runs the plain call."""
+    torch.manual_seed(79)
+    q, k, v = (
+        torch.randn((1, 512, 2, 128), device="cuda").to(dtypes.fp8) for _ in range(3)
+    )
+    descale = torch.tensor([0.03], device="cuda")
+    fp8 = native_fp8_format()
+    args = (q, k, v, descale, descale, descale, fp8, fp8, fp8)
+    args += tuple(scale_modes_for_formats(fp8, fp8, fp8))
+
+    plain = mha_v4_packed(*args)
+    for kv_splits in ("auto", 0):
+        assert torch.equal(mha_v4_packed(*args, kv_splits=kv_splits), plain)
+    with expect_raises(
+        NotImplementedError, match="no dense MHA v4 row that slices its keys"
+    ):
+        mha_v4_packed(*args, kv_splits=2)
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 @parametrize("recipe", ["mxfp4", "mxfp6", "mxfp8"])
 def test_mha_v4_mx_hd256_kv_splits_compile_parity(recipe):
