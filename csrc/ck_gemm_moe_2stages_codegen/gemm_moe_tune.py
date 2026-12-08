@@ -113,14 +113,9 @@ from aiter.ops.shuffle import (
     shuffle_weight_a8w4_gfx942,
     shuffle_weight_a16w4,
 )
+from aiter.test_common import as_rows, worst_row_cos_diff
 from aiter.utility import fp4_utils
 from aiter.utility.base_tuner import TunerCommon
-from aiter.utility.cos_diff import (
-    COS_DIFF_THRESHOLD,
-    as_rows,
-    combined_cos_diff,
-    rowwise_enabled,
-)
 from aiter.utility.dtypes import str2ActivationType, str2Dtype
 from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent, moe_mxfp4_sort
 from aiter.utility.mp_tuner import (
@@ -185,8 +180,36 @@ TUNE_MOE_EXPERT_BALANCE = (
     os.environ.get("TUNE_MOE_EXPERT_BALANCE", "False").lower() == "true"
 )
 
-# COS_DIFF_THRESHOLD is imported from aiter.utility.cos_diff above, so the
-# threshold and the metric judged against it stay defined in one place.
+COS_DIFF_THRESHOLD = 1e-1
+
+_row_fallback_shapes = set()
+
+
+def _with_worst_row(ref_rows, res_rows, cos_diff):
+    """The whole-tensor ``cos_diff``, raised to the worst row's score.
+
+    The whole-tensor score lets a candidate zero up to 18% of its rows and
+    still pass ``COS_DIFF_THRESHOLD``. Taking the max can only reject a
+    candidate, never accept one the whole-tensor score rejected. When there
+    is no common row axis (rank below 2, or a packed result against an
+    unpacked reference), the whole-tensor score stands, logged once per
+    shape pair since every candidate of a shape lands here.
+    """
+    if ref_rows is None or res_rows is None or ref_rows.shape != res_rows.shape:
+        shapes = (
+            None if ref_rows is None else tuple(ref_rows.shape),
+            None if res_rows is None else tuple(res_rows.shape),
+        )
+        if shapes not in _row_fallback_shapes:
+            _row_fallback_shapes.add(shapes)
+            from aiter import logger
+
+            logger.warning(
+                f"cos_diff: no common row axis, whole-tensor score only: "
+                f"{shapes[0]} vs {shapes[1]}"
+            )
+        return cos_diff
+    return max(cos_diff, worst_row_cos_diff(ref_rows, res_rows))
 
 
 _TUNE_EXCLUDE_KERNEL_PATTERNS = [
@@ -499,7 +522,7 @@ def _a16w_sorted_cos(ref, res, msg="", printLog=True):
     res_rows = res[:n][valid].double()
     x, y = ref_rows.flatten(), res_rows.flatten()
     cos_diff = 1 - 2 * (x * y).sum().item() / max((x * x + y * y).sum().item(), 1e-12)
-    cos_diff = combined_cos_diff(ref_rows, res_rows, cos_diff)
+    cos_diff = _with_worst_row(ref_rows, res_rows, cos_diff)
     if printLog:
         tag = "passed~" if cos_diff < COS_DIFF_THRESHOLD else "failed!"
         print(f"{msg}[cosine_diff={cos_diff:.6f} {tag}]")
@@ -632,17 +655,17 @@ def _to_f64_rows(t):
 def cosine_diff_compare(ref, res, msg="", printLog=True):
     from aiter import logger
 
-    x = _to_f64_flat(ref)
-    y = _to_f64_flat(res)
+    ref_rows = _to_f64_rows(ref)
+    res_rows = _to_f64_rows(res)
+    # One float64 decode per tensor: the flat view shares the rows' storage.
+    x = _to_f64_flat(ref) if ref_rows is None else ref_rows.flatten()
+    y = _to_f64_flat(res) if res_rows is None else res_rows.flatten()
     # Keep the reduction and ratio on the accelerator. Only the final scalar is
     # copied to the host, where Python needs it for immediate fail-fast control.
     cos_diff = (
         1 - 2 * (x * y).sum() / torch.clamp((x * x + y * y).sum(), min=1e-12)
     ).item()
-    if rowwise_enabled():
-        # Decoded only when asked for: these are full float64 copies of both
-        # tensors, on top of the two _to_f64_flat already made.
-        cos_diff = combined_cos_diff(_to_f64_rows(ref), _to_f64_rows(res), cos_diff)
+    cos_diff = _with_worst_row(ref_rows, res_rows, cos_diff)
     if printLog:
         if cos_diff < COS_DIFF_THRESHOLD:
             logger.info(f"{msg}[cosine_diff={cos_diff:.6f} \033[32mpassed~\033[0m]")
@@ -655,7 +678,7 @@ def cosine_diff_compare(ref, res, msg="", printLog=True):
 def limit_cosine_diff_compare(ref, res, msg="", printLog=True):
     # A tiny swiglu_limit makes correct outputs tiny or all zero, which the
     # 1e-12 floor in cosine_diff_compare rejects, so normalize first. Keep the
-    # row axis so row-wise scoring still applies.
+    # row axis so the worst-row score still applies.
     x = _to_f64_rows(ref)
     y = _to_f64_rows(res)
     if x is None or y is None:

@@ -195,41 +195,29 @@ def escape_4_disabled_gate():
 
 
 def gates_available():
-    import inspect
+    import aiter.test_common as tc
 
-    try:
-        import aiter.utility.cos_diff  # noqa: F401
-    except ImportError:
-        return False
-    return "strict" in inspect.signature(checkAllclose).parameters
+    return hasattr(tc, "worst_row_cos_diff")
 
 
 def catches():
-    from aiter.utility.cos_diff import worst_row_cos_diff
+    from aiter.test_common import worst_row_cos_diff
 
-    rule("The same defects, judged by the gates this branch adds")
+    rule("The same defects, judged by the gates this branch uses")
 
-    env = dict(os.environ, AITER_STRICT_ALLCLOSE="1")
     proc = subprocess.run(
-        [sys.executable, "-c", _MINIATURE_OP_TEST],
+        [
+            sys.executable,
+            "-c",
+            _MINIATURE_OP_TEST.replace("checkAllclose", "assertAllclose"),
+        ],
         capture_output=True,
         text=True,
         check=False,
-        env=env,
     )
-    print(f"  1. AITER_STRICT_ALLCLOSE=1       -> exit code {proc.returncode}")
+    print(f"  1. assertAllclose                -> exit code {proc.returncode}")
 
-    ref_nan = _moe_output()
-    poisoned = ref_nan.clone()
-    poisoned.view(-1)[: int(0.05 * ref_nan.numel())] = float("nan")
-    try:
-        checkAllclose(poisoned, ref_nan, rtol=MOE_RTOL, atol=MOE_ATOL, strict=True)
-        nan_caught = False
-    except AssertionError:
-        nan_caught = True
-    print(f"  1b. strict mode on 5% NaN        -> rejected: {nan_caught}")
-
-    print("  2, 2b. not addressed by this PR (tolerances are a follow-up)")
+    print("  1b, 2, 2b. per-operator thresholds, not addressed here")
 
     g = torch.Generator().manual_seed(0)
     ref = torch.randn(512, 128, generator=g, dtype=torch.float64)
@@ -238,11 +226,7 @@ def catches():
     out[: int(0.17 * ref.shape[0])] = 0.0
     print(f"  3. worst-row cos_diff            -> {worst_row_cos_diff(ref, out):.6f}")
 
-    return (
-        proc.returncode != 0
-        and nan_caught
-        and worst_row_cos_diff(ref, out) > COS_DIFF_THRESHOLD
-    )
+    return proc.returncode != 0 and worst_row_cos_diff(ref, out) > COS_DIFF_THRESHOLD
 
 
 if __name__ == "__main__":
