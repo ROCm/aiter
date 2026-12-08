@@ -2805,13 +2805,14 @@ def test_batch_prefill_flydsl(
     num_kv_heads,
     head_dim,
     causal,
+    logits_soft_cap,
     dtype,
     quant,
     return_lse,
 ):
     """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_BATCH_PREFILL=1) on the call
     SGLang makes: linear KV ([slots, Hk, D] at page 1), shuffled pages, SGLang 1D table,
-    per-sequence lengths. quant="pertensor" quantizes Q, K and V to fp8 with one descale
+    per-sequence lengths, and the soft cap Grok uses (30). quant="pertensor" quantizes Q, K and V to fp8 with one descale
     each (dtype is the bf16 output's) and grades against the dequantized inputs. Each
     candidate must have run its own backend."""
     torch.manual_seed(19378)
@@ -2819,12 +2820,17 @@ def test_batch_prefill_flydsl(
     kv_lens = build_kv_lens(batch_size, kv_len, qo_lens)
     q_indptr_cpu = convert_lens_to_indptr(qo_lens)
     q = build_q_tensor(int(q_indptr_cpu[-1]), num_qo_heads, head_dim, dtype, -10, 10)
+    if logits_soft_cap > 0:
+        # These inputs give scaled scores below 12; at 4x Q they reach about 50 and the
+        # cap bends them hard, so that an ignored cap fails fp8's tolerance too.
+        q = q * 4
     kv = build_paged_kv_cache(
         batch_size, kv_len, page_size, num_kv_heads, head_dim, kv_lens, -5, 5, dtype
     )
     kv_data, q_ref, kv_ref, ref_dtype = kv["kv_data"], q, kv["kv_data_fp32"], dtype
     kwargs = {
         "causal": causal,
+        "logits_soft_cap": logits_soft_cap,
         "kv_last_page_lens": kv["kv_last_page_len_cpu"].cuda(),
         "return_lse": return_lse,
     }
@@ -2856,7 +2862,7 @@ def test_batch_prefill_flydsl(
         head_dim,
         ref_dtype,
         causal,
-        0.0,
+        logits_soft_cap,
         return_lse=return_lse,
     )
     o_ref, lse_ref = ref if return_lse else (ref, None)
@@ -2975,8 +2981,10 @@ def test_batch_prefill_flydsl_gate():
     # The ASM kernel has no LSE.
     assert gate(return_lse=True, **page128) is not None
     assert gate(v_descale=one, **fp8).dtype == torch.bfloat16
+    # The ASM kernels have no soft cap.
+    assert gate(logits_soft_cap=30.0, **page128) is not None
+    assert gate(logits_soft_cap=30.0, **asm_fp8) is not None
     declined = {
-        "soft cap": gate(logits_soft_cap=30.0),
         "sink": gate(sink_size=4),
         "window": gate(window_size=(64, -1)),
         "descales with bf16": gate(q_descale=one, k_descale=one, v_descale=one),
@@ -2997,6 +3005,8 @@ def test_batch_prefill_flydsl_gate():
     }
     with _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "1"):
         declined["disabled by env"] = gate()
+    with _env_var("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "1"):
+        declined["softsign soft cap"] = gate(logits_soft_cap=30.0)
     served = [name for name, out in declined.items() if out is not None]
     assert not served, f"the FlyDSL gate served unsupported calls: {served}"
 
@@ -4371,14 +4381,16 @@ if __name__ == "__main__":
                 hk,
                 head_dim,
                 causal,
+                soft_cap,
                 dtype,
                 quant,
                 return_lse,
             )
-            for page_size, causal, dtype, quant, (hq, hk), head_dim, return_lse in (
+            for page_size, causal, soft_cap, dtype, quant, (hq, hk), head_dim, return_lse in (
                 itertools.product(
                     args.pagesize,
                     args.causal,
+                    args.logits_soft_cap,
                     args.dtype,
                     _FLYDSL_BATCH_PREFILL_QUANTS,
                     _FLYDSL_BATCH_PREFILL_HEADS,

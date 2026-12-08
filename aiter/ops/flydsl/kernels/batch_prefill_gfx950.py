@@ -7,8 +7,8 @@ default: bf16/fp16, or fp8 (e4m3fn) Q/K/V with per-tensor descales and a bf16 ou
 linear KV cache (3D ``[slots, Hk, D]`` page 1, or 4D
 ``[pages, page_size, Hk, D]``), SGLang 1D page table (``kv_indptr`` counts pages,
 ``kv_page_indices`` holds page ids), bottom-right causal, GQA, optionally the softmax LSE
-(natural log, ``[Hq, total_q]``). The launch wrapper and its feature gate are
-``aiter.ops.flydsl.fmha_kernels.flydsl_mha_batch_prefill``.
+(natural log, ``[Hq, total_q]``) and the tanh logits soft cap. The launch wrapper and its
+feature gate are ``aiter.ops.flydsl.fmha_kernels.flydsl_mha_batch_prefill``.
 
 Algorithm:
   * one workgroup = 4 waves = block_m query rows of one (batch, head); a wave owns
@@ -19,7 +19,7 @@ Algorithm:
   * S^T = K Q^T and O^T = V^T P^T, so each lane holds the scores / output of
     exactly one query row (lane % M) and the softmax state never moves between
     lanes except for the row max / sum over the 64 / M lanes sharing a row;
-  * online softmax in base 2;
+  * online softmax in base 2; a soft cap turns the scores into log2 units first;
   * fp8: the q and k descales fold into the softmax scale and the v descale into the
     output scale; P enters the PV MFMA in fp8 at 2**FP8_P_SHIFT times its value, and l
     carries the same factor.
@@ -64,6 +64,7 @@ def build_batch_prefill(
     block_m: int = 128,
     block_n: int = 64,
     return_lse: bool = False,
+    softcap: float = 0.0,
 ):
     D = head_dim
     GROUP = num_heads // num_kv_heads
@@ -97,6 +98,7 @@ def build_batch_prefill(
     LOADS_PER_THREAD = BLOCK_N * CHUNKS // THREADS
     assert BLOCK_N % KD == 0 and BLOCK_N * CHUNKS % THREADS == 0
     SCALE_LOG2E = softmax_scale * LOG2E
+    SOFTCAP = softcap > 0.0
     RED_SHIFTS = [s for s in (16, 32) if s >= M]
     R4 = 4 * GROUPS if ACC >= 8 else M  # key distance of PV operand slots e and e + 4
 
@@ -365,6 +367,17 @@ def build_batch_prefill(
                 c_scale = c_scale * load_f32(QDescale) * load_f32(KDescale)
                 v_descale = load_f32(VDescale)
             width = fx.Int32(WAVE)
+            if const_expr(SOFTCAP):
+                # CK's FAST_EXP2 tanh soft cap of the scaled score y, in log2 units:
+                # log2e * cap * tanh(y / cap), with tanh(z) = 1 - 2 / (1 + e^(2z)).
+                sc_k = c_scale * fx.Float32(2.0 / softcap)
+                cap2 = fx.Float32(LOG2E * softcap)
+
+                def soft_cap(sv):
+                    # Approximate exp2 and reciprocal, as CK's tanh_fast.
+                    with fx.arith.fastmath("afn,arcp"):
+                        e = fx.Float32(fx.exp2(sv * sc_k, fastmath="afn"))
+                        return cap2 - (cap2 + cap2) / (fx.Float32(1.0) + e)
 
             def row_reduce(x, op):
                 for sh in RED_SHIFTS:
@@ -451,11 +464,14 @@ def build_batch_prefill(
                         )
                         s = mfma(k_a, q_frag[ks], s)
                     for v in range_constexpr(ACC):
+                        sv = s[v]
+                        if const_expr(SOFTCAP):
+                            sv = soft_cap(sv)
                         if const_expr(masked):
                             key = kv0 + acc_row(v) + b * M
-                            x.append(fx.Float32((key < row_lim).select(s[v], neg_inf)))
+                            x.append(fx.Float32((key < row_lim).select(sv, neg_inf)))
                         else:
-                            x.append(fx.Float32(s[v]))
+                            x.append(fx.Float32(sv))
 
                 # Every wave is done reading K(t): stream K(t+1) under the softmax and PV.
                 wave_barrier()
@@ -464,10 +480,13 @@ def build_batch_prefill(
                 )
 
                 # The max is taken on raw scores; the scale (> 0) folds into the exp2 FMA.
+                # Soft-capped scores are in log2 units already.
                 tile_max = x[0]
                 for i in range_constexpr(len(x) - 1):
                     tile_max = tile_max.maximumf(x[i + 1])
-                tile_max = row_reduce(tile_max, lambda a, b: a.maximumf(b)) * c_scale
+                tile_max = row_reduce(tile_max, lambda a, b: a.maximumf(b))
+                if const_expr(not SOFTCAP):
+                    tile_max = tile_max * c_scale
                 o_out, m_out, l_out = lazy_rescale(o_acc, m_old, l_old, tile_max)
                 o_acc = [Vec(o) for o in o_out]
                 m_new = fx.Float32(m_out)
@@ -477,10 +496,15 @@ def build_batch_prefill(
                     (m_new == neg_inf).select(f_zero, m_new)
                 )
 
-                p = [
-                    fx.Float32(fx.exp2(fx.math.fma(xi, c_scale, neg_m), fastmath="afn"))
-                    for xi in x
-                ]
+                if const_expr(SOFTCAP):
+                    p = [fx.Float32(fx.exp2(xi + neg_m, fastmath="afn")) for xi in x]
+                else:
+                    p = [
+                        fx.Float32(
+                            fx.exp2(fx.math.fma(xi, c_scale, neg_m), fastmath="afn")
+                        )
+                        for xi in x
+                    ]
                 for pi in p:
                     l_new = l_new + pi
 

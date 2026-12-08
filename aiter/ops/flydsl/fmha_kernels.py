@@ -1014,11 +1014,12 @@ def flydsl_mha_batch_prefill(
     Serves bf16/f16 Q/K/V, or fp8 (e4m3fn) Q/K/V with per-tensor ``q/k/v_descale`` and a
     bf16 output; linear K/V (``[slots, Hk, D]`` at page size 1 or
     ``[pages, page_size, Hk, D]``), the SGLang 1D page table, head dim 64/128/256 with
-    ``hd_v == hd_q``, GQA, causal (bottom-right) or full attention, and ``return_lse``.
-    Returns the output (and the ``[Hq, total_q]`` natural-log LSE with ``return_lse``),
-    or None so the caller keeps its ASM/CK dispatch: for any other option, and for what
-    the ASM kernels serve (bf16 hd128 page-128 causal without LSE, fp8 hd256 page-64
-    with a power-of-two GQA ratio). Never raises on an unsupported configuration.
+    ``hd_v == hd_q``, GQA, causal (bottom-right) or full attention, ``return_lse``, and
+    the tanh ``logits_soft_cap``. Returns the output (and the ``[Hq, total_q]``
+    natural-log LSE with ``return_lse``), or None so the caller keeps its ASM/CK
+    dispatch: for any other option, and for what the ASM kernels serve without a soft cap
+    (bf16 hd128 page-128 causal without LSE, fp8 hd256 page-64 with a power-of-two GQA
+    ratio). Never raises on an unsupported configuration.
     ``AITER_DISABLE_FLYDSL_BATCH_PREFILL=1`` always returns None.
     """
     if int(os.environ.get("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "0")):
@@ -1028,9 +1029,15 @@ def flydsl_mha_batch_prefill(
     if get_gfx_runtime() != "gfx950":
         return None
     # Options the kernel does not implement fall through rather than being dropped.
+    # CK applies only a cap > 0, as tanh unless it was built with
+    # CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT=1 (softsign).
+    softcap = float(logits_soft_cap) if logits_soft_cap > 0.0 else 0.0
     if (
         dropout_p > 0.0
-        or logits_soft_cap != 0.0
+        or (
+            softcap
+            and int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
+        )
         or alibi_slopes is not None
         or return_attn_probs
         or sink_ptr is not None
@@ -1081,14 +1088,17 @@ def flydsl_mha_batch_prefill(
     # The C++ dispatch sends these to ASM. The bf16 kernel has no LSE, and at
     # max_seqlen_q == 1 the dispatch drops causal and reaches CK instead.
     gqa = num_heads // num_kv_heads
-    if (
-        q.dtype == torch.bfloat16
-        and head_dim == 128
-        and page_size == 128
-        and causal
-        and max_seqlen_q != 1
-        and not return_lse
-    ) or (fp8 and head_dim == 256 and page_size == 64 and gqa & (gqa - 1) == 0):
+    if not softcap and (
+        (
+            q.dtype == torch.bfloat16
+            and head_dim == 128
+            and page_size == 128
+            and causal
+            and max_seqlen_q != 1
+            and not return_lse
+        )
+        or (fp8 and head_dim == 256 and page_size == 64 and gqa & (gqa - 1) == 0)
+    ):
         return None
 
     if k.dim() == 3:
@@ -1171,6 +1181,7 @@ def flydsl_mha_batch_prefill(
         block_m,
         block_n,
         bool(return_lse),
+        softcap,
     )
     # Unread pointers (the page-1 kernel's last-page lengths, the LSE without
     # return_lse, the descales without fp8) take any pointer.
