@@ -1013,28 +1013,34 @@ _GPTOSS_SEQ_LENS = {
     "q9216_k70000": [(9216, 70000)],
     "two_seqs": [(9216, 20000), (9500, 30001)],
 }
-# (seq_lens name, sliding_window, quant, shuffled_kv_cache)
+# (seq_lens name, sliding_window, quant, shuffled_kv_cache, use_sinks)
 _GPTOSS_CASES = [
     # fp8 Q/K/V full attention: the LOOP_VARIANT 3 entry
-    *[(name, None, "fp8", True) for name in _GPTOSS_SEQ_LENS],
-    ("q9300_k9300", None, "fp8", False),
-    ("q9216_k70000", None, "fp8", False),
+    *[(name, None, "fp8", True, True) for name in _GPTOSS_SEQ_LENS],
+    ("q9300_k9300", None, "fp8", False, True),
+    ("q9216_k70000", None, "fp8", False, True),
+    # the same entry without sinks
+    ("q9300_k9300", None, "fp8", True, False),
+    ("q16384_k49999", None, "fp8", True, False),
     # bf16 full attention: the LOOP_VARIANT 2 entry
-    ("q9300_k9300", None, "bf16", True),
-    ("q16384_k49999", None, "bf16", True),
+    ("q9300_k9300", None, "bf16", True, True),
+    ("q16384_k49999", None, "bf16", True, True),
     # gpt-oss sliding-window layers
-    ("q9300_k9300", 128, "fp8", True),
-    ("q9216_k70000", 128, "fp8", True),
-    ("q9300_k9300", 128, "bf16", True),
+    ("q9300_k9300", 128, "fp8", True, True),
+    ("q9216_k70000", 128, "fp8", True, True),
+    ("q9300_k9300", 128, "bf16", True, True),
 ]
 
 
 @pytest.mark.parametrize(
-    "seq_lens_name, sliding_window, quant, shuffled_kv_cache",
+    "seq_lens_name, sliding_window, quant, shuffled_kv_cache, use_sinks",
     [
         pytest.param(
             *case,
-            id=f"{case[0]}-sw{case[1]}-{case[2]}-{'shuf' if case[3] else 'noshuf'}",
+            id=(
+                f"{case[0]}-sw{case[1]}-{case[2]}-"
+                f"{'shuf' if case[3] else 'noshuf'}-{'sinks' if case[4] else 'nosinks'}"
+            ),
         )
         for case in _GPTOSS_CASES
     ],
@@ -1045,6 +1051,7 @@ def test_triton_unified_attn_gptoss_long_prefill(
     sliding_window: int | None,
     quant: str,
     shuffled_kv_cache: bool,
+    use_sinks: bool,
 ) -> None:
     if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
         pytest.skip(
@@ -1125,7 +1132,7 @@ def test_triton_unified_attn_gptoss_long_prefill(
     # The sink must carry weight against thousands of keys. Then a wrong scale
     # of the sink term in the softmax denominator changes the output.
     visible_keys = sliding_window or min(kv for _, kv in seq_lens)
-    sinks = sinks + math.log(visible_keys)
+    sinks = sinks + math.log(visible_keys) if use_sinks else None
 
     # Unwritten rows must fail the comparison.
     output.fill_(float("nan"))
