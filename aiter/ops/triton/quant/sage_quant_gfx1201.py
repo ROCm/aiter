@@ -8,6 +8,7 @@ import triton
 
 from aiter.ops.triton._triton_kernels.quant.sage_quant_gfx1201 import (
     _sage_colstats_kernel,
+    _sage_ksum_kernel,
     _sage_quant_gfx1201_kernel,
 )
 
@@ -45,8 +46,9 @@ def sage_quant_gfx1201(
     Same scheme as ``sage_quant`` (K smoothed by its per-channel mean over the
     sequence, one INT8 scale per ``BLKQ`` query rows and per ``BLKK`` key
     rows, ``sm_scale * log2(e)`` folded into Q, V scaled per channel to FP8),
-    with the smoothing mean and the V scale computed in one kernel and the K
-    subtraction done in fp32 inside the quantization kernel.
+    with the smoothing mean and the V scale computed in one pass over K and V
+    and the K subtraction done in fp32 inside the quantization kernel. The
+    mean is a fixed-order sum, so the outputs are the same on every run.
 
     Returns ``(q_int8, q_scale, k_int8, k_scale, v_t, v_scale)``: int8 Q and K
     in the input layout, fp32 scales ``[batch, heads, blocks]``, V as fp8
@@ -103,16 +105,26 @@ def sage_quant_gfx1201(
         (2, batch, kv_heads, head_dim), dtype=torch.float32, device=device
     )
     k_sum, v_amax = stats[0], stats[1]
+    num_s_blocks = triton.cdiv(seq_k, _COLSTATS_ROWS)
+    k_partial = (
+        torch.empty(
+            (batch * kv_heads * num_s_blocks, head_dim),
+            dtype=torch.float32,
+            device=device,
+        )
+        if smooth_k
+        else k_sum  # not touched without SMOOTH_K
+    )
     delta_lse = (
         torch.empty((batch, heads, seq_q), dtype=torch.float32, device=device)
         if return_lse
         else q_scale  # not touched without RETURN_LSE
     )
 
-    _sage_colstats_kernel[(batch * kv_heads, triton.cdiv(seq_k, _COLSTATS_ROWS))](
+    _sage_colstats_kernel[(batch * kv_heads, num_s_blocks)](
         k,
         v,
-        k_sum,
+        k_partial,
         v_amax,
         *k_strides,
         *v_strides,
@@ -123,6 +135,10 @@ def sage_quant_gfx1201(
         D=head_dim,
         num_warps=8,
     )
+    if smooth_k:
+        _sage_ksum_kernel[(batch * kv_heads,)](
+            k_partial, k_sum, num_s_blocks, D=head_dim, num_warps=4
+        )
     num_k_groups = triton.cdiv(num_k_blocks, blocks_per_program)
     q_tasks = batch * heads * num_q_blocks
     k_tasks = batch * kv_heads * num_k_groups

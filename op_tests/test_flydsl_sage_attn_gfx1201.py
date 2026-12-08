@@ -18,6 +18,7 @@ from aiter.ops.triton.attention.fav3_sage import (
     get_sage_fwd_configs,
 )
 from aiter.ops.triton.quant.sage_attention_quant_wrappers import sage_quant
+from aiter.ops.triton.quant.sage_quant_gfx1201 import sage_quant_gfx1201
 from aiter.ops.triton.utils._triton import arch_info
 
 if arch_info.get_arch() != "gfx1201":
@@ -249,6 +250,27 @@ def test_route_return_lse_from_fav3_sage_wrapper():
     assert _cos(out, tri_out) >= 0.9995
     torch.testing.assert_close(lse, tri_lse, atol=5e-2, rtol=0)
     torch.testing.assert_close(lse, ref_lse, atol=5e-2, rtol=0)
+
+
+def _bits(t):
+    return t.view(torch.int8) if t.dtype == FP8 else t
+
+
+def test_quantization_and_path_are_deterministic():
+    """Two runs give bit-identical results: the K smoothing mean is a fixed-order
+    sum (per-block partial sums added in block order), the V scale an order-free
+    max, and the kernel has no atomics."""
+    q, k, v = _inputs(1, 4117, 4117, 8, 8, 128, "bshd", seed=3)
+    runs = [
+        sage_quant_gfx1201(q, k, v, BLKQ=BLOCK_M, BLKK=BLOCK_N, return_lse=True)
+        for _ in range(2)
+    ]
+    for a, b in zip(*runs):
+        assert torch.equal(_bits(a), _bits(b))
+    outs = [
+        fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=True) for _ in range(2)
+    ]
+    assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
 
 
 def test_bshd_v_path_matches_transposed():

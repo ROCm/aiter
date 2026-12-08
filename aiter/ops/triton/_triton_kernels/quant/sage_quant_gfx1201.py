@@ -8,7 +8,10 @@ that path:
 
 - ``_sage_colstats_kernel``: per (batch, kv head) column sums of K (for the
   smoothing mean) and column abs-max of V (for the per-channel FP8 scale), in
-  one read of K and V, accumulated with atomics.
+  one read of K and V. The abs-max is accumulated with atomic max, which does
+  not depend on order; the K sums are written per block of ``ROWS`` rows and
+  ``_sage_ksum_kernel`` adds them in block order, so the mean, and with it the
+  int8 K, is the same on every run (fp32 atomics would add in a varying order).
 - ``_sage_quant_gfx1201_kernel``: Q blocks of ``BLK_Q`` rows (softmax_scale *
   log2 e folded in, one INT8 scale per block, and with ``RETURN_LSE`` the
   per-row ``softmax_scale * q . mean(K)`` that K smoothing removes from the
@@ -28,7 +31,7 @@ import triton.language as tl
 def _sage_colstats_kernel(
     K,
     V,
-    k_sum,
+    k_partial,
     v_amax,
     stride_kb,
     stride_kh,
@@ -71,7 +74,23 @@ def _sage_colstats_kernel(
             mask=mask,
             other=0.0,
         ).to(tl.float32)
-        tl.atomic_add(k_sum + pid_bh * D + offs_d, tl.sum(k, axis=0))
+        tl.store(
+            k_partial + (pid_bh * tl.num_programs(1) + pid_s) * D + offs_d,
+            tl.sum(k, axis=0),
+        )
+
+
+@triton.jit
+def _sage_ksum_kernel(k_partial, k_sum, num_blocks, D: tl.constexpr):
+    """Per (batch, kv head): the column sum of K as the fixed-order sum of the
+    per-block sums written by ``_sage_colstats_kernel``."""
+    pid_bh = tl.program_id(0).to(tl.int64)
+    offs_d = tl.arange(0, D)
+    base = k_partial + pid_bh * num_blocks * D
+    acc = tl.zeros([D], dtype=tl.float32)
+    for i in range(num_blocks):
+        acc += tl.load(base + i * D + offs_d)
+    tl.store(k_sum + pid_bh * D + offs_d, acc)
 
 
 @triton.jit
