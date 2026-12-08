@@ -439,6 +439,7 @@ def test_decode(dtype, depth, layout):
             if pa_decode_route_live():
                 check_decode_layer_graphs(dtype)
                 check_decode_workspace_growth(dtype)
+            check_split_workspace_per_stream(dtype)
     if layout != "vectorized":
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -452,6 +453,61 @@ def test_decode(dtype, depth, layout):
             "decode graph",
         )
     return ret
+
+
+def check_split_workspace_per_stream(dtype):
+    """Split-KV launches on two streams of one device run concurrently, so each stream
+    needs its own partials and arrival counters (cache keyed by device and stream)."""
+    from aiter.ops.flydsl.kernels.fmha_gfx950_d64 import fp8_extend_gfx950 as ext
+
+    # max_seqlen_q > 1 keeps the call off the decode kernels; the length-1 rows are
+    # what split.
+    query_lens = [1] * 7 + [2]
+    kv_lens = [8192] * 8
+    cases, wants = [], []
+    # Only D64 reaches fp8_extend with full attention, and only a long full-attention
+    # context is long enough to split.
+    with mock.patch.object(sys.modules[__name__], "D", 64):
+        for seed in (11, 12):
+            case = make_case(query_lens, kv_lens, dtype, seed=seed)
+            wants.append(reference(case, query_lens, kv_lens))
+            apply_layout(case, "linear")
+            cases.append(case)
+    env = mock.patch.dict(os.environ, {"AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS": "1"})
+    env.start()
+    try:
+        _run_split_streams(ext, cases, wants)
+    finally:
+        env.stop()
+
+
+def _run_split_streams(ext, cases, wants):
+    ext._split_bufs.clear()
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    torch.cuda.synchronize()
+    # Warm-up compiles on one stream without concurrency; the race run follows.
+    for case in cases:
+        ua.unified_attention(**case, backend="flydsl")
+    torch.cuda.synchronize()
+    ext._split_bufs.clear()
+    for _ in range(20):
+        for case in cases:
+            case["out"].fill_(float("nan"))
+        for st, case in zip(streams, cases):
+            st.wait_stream(torch.cuda.current_stream())
+        # No synchronisation between the two launches.
+        for st, case in zip(streams, cases):
+            with torch.cuda.stream(st):
+                for _ in range(8):
+                    ua.unified_attention(**case, backend="flydsl")
+        torch.cuda.synchronize()
+        for i, (case, want) in enumerate(zip(cases, wants)):
+            atol = FP8_REL_ERR[case["out"].dtype] * want.abs().max().item()
+            compare(want, case["out"], atol, f"concurrent split-KV stream {i}")
+    assert len(ext._split_bufs) == 2, (
+        f"split workspace cache holds {len(ext._split_bufs)} entries, expected one "
+        "per stream"
+    )
 
 
 def _kernels():

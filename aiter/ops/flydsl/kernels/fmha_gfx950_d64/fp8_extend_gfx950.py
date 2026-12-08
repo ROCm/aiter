@@ -1190,12 +1190,17 @@ def split_policy(max_seqlen_k: int, window: int = 0, unsplit: int = 0, slots: in
 
 
 def _split_buffers(device, n_rows, n_words):
-    """Per-device workspace and zero-initialised arrival counters, grown on demand.
-    The kernel re-arms each counter it uses, so they stay zero between calls;
+    """Per-(device, stream) workspace and zero-initialised arrival counters, grown on
+    demand. The kernel re-arms each counter it uses, so they stay zero between calls;
     superseded buffers are kept alive for graphs that captured them."""
     import torch
 
-    key = device
+    # Keyed by stream too: launches on two streams of one device run concurrently, and
+    # would otherwise share the partials and counters. Costs one workspace per stream
+    # (~71-143 MB each at large shapes).
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = (idx, torch.cuda.current_stream(idx).cuda_stream)
     ent = _split_bufs.get(key)
     if ent is None or ent[0].numel() < n_rows or ent[1].numel() < n_words:
         old = [] if ent is None else ent[2] + [ent[0], ent[1]]
