@@ -9,6 +9,7 @@ import torch
 
 from .kernels.mega_moe_gfx1250.megakernel.config import (
     COMPACT_TILE,
+    STREAM_MAX_TOKENS,
     STREAM_PRODUCERS,
     compact_caps,
     stream_layout,
@@ -21,7 +22,7 @@ from .kernels.tensor_shim import _preload_compiled, _run_compiled
 
 
 class CompactMega:
-    """One fixed native profile, with control state separate from staged S1F."""
+    """Native token chunks, with control state separate from staged S1F."""
 
     def __init__(self, config, res, device):
         from .grouped_moe_gfx1250 import get_wmma_m_rep
@@ -29,17 +30,18 @@ class CompactMega:
         self.config, self.res, self.device = config, res, device
         geo, arena = config.geometry, res.arena
         self.recv_cap = config.max_recv
-        self.rows = compact_caps(config, self.recv_cap)
+        self.chunk_tokens = min(geo.max_tokens_per_rank, STREAM_MAX_TOKENS)
+        self.rows = compact_caps(config, config.world_size * self.chunk_tokens)
         self.row = wire_row(config)
         self.tile = COMPACT_TILE
         mt_cap = self.rows // self.tile["tile_m"]
         lay = stream_layout(
             npes=config.world_size,
             experts_per_rank=config.experts_per_rank,
-            max_tok_per_rank=geo.max_tokens_per_rank,
+            max_tok_per_rank=self.chunk_tokens,
             row=self.row,
             tile_cap=stream_tile_cap(self.rows),
-            inverse_rows=geo.max_tokens_per_rank * config.topk,
+            inverse_rows=self.chunk_tokens * config.topk,
         )
         self.route = torch.zeros(lay["bytes"] // 4, dtype=torch.int32, device=device)
         # Initialize counters before a peer's first write can reach this arena.
@@ -74,7 +76,7 @@ class CompactMega:
             topk=config.topk,
             model_dim=config.hidden_dim,
             inter_dim=geo.inter_dim,
-            max_tok_per_rank=geo.max_tokens_per_rank,
+            max_tok_per_rank=self.chunk_tokens,
             cap=self.rows,
             row_stride=self.row,
             off_disp=arena.offset("disp_out"),
@@ -113,6 +115,8 @@ class CompactMega:
         arena = self.res.arena
         disp = arena.local_ptr("disp_out")
         tokens = int(hidden_states.shape[0])
+        if tokens > self.config.max_tokens_per_rank:
+            raise ValueError("native STREAM tokens exceed max_tokens_per_rank")
         if (
             hidden_states.shape != (tokens, self.config.hidden_dim)
             or hidden_states.data_ptr() % 16
@@ -157,7 +161,7 @@ class CompactMega:
             topk_weights.data_ptr(),
             self.res.combine_output.data_ptr(),
             self.ctl.data_ptr(),
-            tokens,
+            min(tokens, self.chunk_tokens),
             self.rows,
             self.route.data_ptr(),
             float("inf"),
@@ -168,5 +172,24 @@ class CompactMega:
             _preload_compiled(self._launch, *args)
             arena._communicator.barrier()
             self._lined_up = True
-        _run_compiled(self._launch, *args)
+        # Every rank submits the same number of launches, including empty tails.
+        # Each chunk's existing rendezvous completes before its workspace reuse.
+        for start in range(0, self.config.max_tokens_per_rank, self.chunk_tokens):
+            if start:
+                begin = min(start, tokens)
+                args = (
+                    *args[:10],
+                    hidden_states.data_ptr()
+                    + begin * self.config.hidden_dim * hidden_states.element_size(),
+                    topk_ids.data_ptr()
+                    + begin * self.config.topk * topk_ids.element_size(),
+                    topk_weights.data_ptr()
+                    + begin * self.config.topk * topk_weights.element_size(),
+                    self.res.combine_output.data_ptr()
+                    + begin * self.config.hidden_dim * 2,
+                    args[14],
+                    min(tokens - begin, self.chunk_tokens),
+                    *args[16:],
+                )
+            _run_compiled(self._launch, *args)
         return self.res.output(tokens)

@@ -74,13 +74,16 @@ def make_megakernel(
     producers=128,
 ):
     """One resident kernel: compact dispatch, both GEMMs, P2P scatter and reduce."""
+    from .config import STREAM_MAX_TOKENS
+
     if WAVE != 32:
         raise ValueError("the native STREAM kernel requires gfx1250 wave32")
     H, I = int(model_dim), int(inter_dim)
     E, EPR, K = int(experts), int(experts_per_rank), int(topk)
     TM, G = int(tile_m), int(workers)
     CAP, ROW = int(cap), int(row_stride)
-    assert (npes, H, I, EPR, K, max_tok_per_rank) == (4, 7168, 2048, 65, 9, 8192)
+    assert (npes, H, I, EPR, K) == (4, 7168, 2048, 65, 9)
+    assert 4096 <= int(max_tok_per_rank) <= STREAM_MAX_TOKENS
     assert (TM, G, ctas_per_cu, stage1_act) == (128, 512, 2, 1)
     assert (tile_n, tile_k, num_buffers, tile_n2, tile_k2, num_buffers2) == (
         256,
@@ -94,7 +97,7 @@ def make_megakernel(
     COMPACT = STREAM = APRE = NATIVE_TDM_DEFAULTS = True
     EARLY = SCATTER_ASYNC = 0
     DEFER_SC = 1
-    RED_B64 = 0
+    RED_B64 = int(int(max_tok_per_rank) * K * int(comb_slot_stride) > (1 << 31))
     RED_UN = 2
     PAYLOAD, NG = H // 2, H // 32 // WAVE
     EPR_PAD = epr_pad(EPR)

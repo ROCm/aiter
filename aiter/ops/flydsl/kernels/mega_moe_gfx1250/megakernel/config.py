@@ -21,6 +21,9 @@ COMPACT_TILE = dict(  # noqa: C408 - GEMM builder keyword names
 STREAM_PRODUCERS = 128
 STREAM_RUN_ROWS = 8
 STREAM_FLAG_M = 64
+# Bound each launch's 16-bit gather indices/counts and tally LDS. Larger
+# requests reuse this profile in equal, rank-synchronized token chunks.
+STREAM_MAX_TOKENS = 16384
 
 
 def compact_reason(config) -> str | None:
@@ -39,9 +42,8 @@ def compact_reason(config) -> str | None:
         geo.inter_dim,
         config.experts_per_rank,
         config.topk,
-        geo.max_tokens_per_rank,
-    ) != (4, 7168, 2048, 65, 9, 8192):
-        return "native STREAM requires EP4 / H7168 / I2048 / E260 / topk9 / T8192"
+    ) != (4, 7168, 2048, 65, 9) or geo.max_tokens_per_rank < 4096:
+        return "native STREAM requires EP4 / H7168 / I2048 / E260 / topk9 / T>=4096"
     if get_gfx_runtime() != "gfx1250" or get_cu_num() != 256:
         return "native STREAM requires a 512-WG resident grid on gfx1250"
     if recipe.dispatch is not DispatchKind.COMPACT or config.dispatch_wire != "fp4":
@@ -127,7 +129,8 @@ def compact_regions(config) -> dict:
     """Merge native row capacity with staged regions; keep separate control state."""
     if compact_reason(config) is not None:
         return {}
-    caps = compact_caps(config, config.max_recv)
+    chunk_tokens = min(config.max_tokens_per_rank, STREAM_MAX_TOKENS)
+    caps = compact_caps(config, config.world_size * chunk_tokens)
     ctl = stream_flag_rel(
         npes=config.world_size, experts_per_rank=config.experts_per_rank
     ) + 256 * stream_tile_cap(caps)

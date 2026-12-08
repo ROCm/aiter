@@ -1428,8 +1428,8 @@ def compile_tdm_compact_plan(
                     p0 = c_r * fx.Int32(WAVE)
                     lo_p = fx.Int32(0)
                     lo_v = fx.Int32(0)
-                    for step in (16, 8, 4, 2, 1):
-                        cand = lo_p + fx.Int32(step)
+                    for search_bit in range_constexpr(4, -1, -1):
+                        cand = lo_p + fx.Int32(1 << search_bit)
                         pc = p0 + cand
                         v_c = _ld(lds_rexcl, _imin(pc, fx.Int32(segs - 1)))
                         ok = (pc < fx.Int32(segs)) & (v_c <= rl)

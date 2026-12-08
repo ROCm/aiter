@@ -520,6 +520,130 @@ def test_compact_default_bound_is_the_capacity(mori):
     assert stage._recv_bound(5) == 5
 
 
+def _native_stream_config(tokens):
+    return MM.MegaMoEConfig(
+        recipe=MM.MegaMoERecipe(
+            dispatch=D.COMPACT,
+            combine=C.FUSED_SCATTER,
+            dispatch_wire="fp4",
+            combine_wires=("bf16",),
+        ),
+        geometry=MM.MegaMoEGeometry(
+            rank=0,
+            world_size=4,
+            model_dim=7168,
+            inter_dim=2048,
+            experts=260,
+            topk=9,
+            max_tokens_per_rank=tokens,
+        ),
+    )
+
+
+@pytest.mark.parametrize("tokens", [4095, 4096, 4097, 8192, 8193, 16384, 16385, 65537])
+def test_native_stream_token_capacity(monkeypatch, tokens):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as native
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    config = _native_stream_config(tokens)
+    if tokens < 4096:
+        assert native.compact_reason(config) is not None
+        assert native.compact_regions(config) == {}
+        return
+    assert native.compact_reason(config) is None
+    chunk = min(tokens, 16384)
+    rows = compact_row_capacity(
+        max_recv=4 * chunk, topk=9, experts_per_rank=65, tile_m=128
+    )
+    regions = native.compact_regions(config)
+    assert regions["disp_out"] == rows * 3840
+    assert regions["ep_rowmap"] == (rows + 1) * 8
+    # A launch fits the 16-bit token/count fields, tally scratch and wire window.
+    assert chunk < 65536 and -(-(chunk * 9) // 256) <= 2048
+    assert regions["disp_out"] < 1 << 32
+
+
+@pytest.mark.parametrize(
+    "capacity,tokens", [(4097, 4097), (16385, 16385), (65537, 65537), (65537, 4097)]
+)
+def test_native_stream_chunk_pointers_and_empty_tails(monkeypatch, capacity, tokens):
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as GM
+    from aiter.ops.flydsl import mega_moe_native_stream as native
+
+    class Tensor:
+        device = torch.device("cpu")
+
+        def __init__(self, shape, address, elem=1):
+            self.shape, self.address, self.elem = shape, address, elem
+
+        def data_ptr(self):
+            return self.address
+
+        def element_size(self):
+            return self.elem
+
+        def numel(self):
+            return self.shape[0]
+
+        def is_contiguous(self):
+            return True
+
+    launches, preloads = [], []
+    monkeypatch.setattr(GM, "_grouped_weight_uint8", lambda t: t)
+    monkeypatch.setattr(native.flyc, "from_c_void_p", lambda ty, addr, **kw: addr)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    monkeypatch.setattr(
+        native, "_run_compiled", lambda fn, *args: launches.append(args)
+    )
+    monkeypatch.setattr(
+        native, "_preload_compiled", lambda fn, *args: preloads.append(args)
+    )
+    config = _native_stream_config(capacity)
+    owner = native.CompactMega.__new__(native.CompactMega)
+    owner.config, owner.device = config, Tensor.device
+    owner.chunk_tokens, owner.rows = min(capacity, 16384), 128
+    owner._launch, owner._lined_up = object(), False
+    for i, name in enumerate(("a2", "a2_scale", "ctl", "route")):
+        setattr(owner, name, Tensor((1,), 0x10000 * (i + 1)))
+    barrier = []
+    arena_stub = types.SimpleNamespace(
+        handle=0x80000,
+        local_ptr=lambda name: 0x90000,
+        _communicator=types.SimpleNamespace(barrier=lambda: barrier.append(True)),
+    )
+    owner.res = types.SimpleNamespace(
+        arena=arena_stub,
+        combine_output=Tensor((capacity * 7168,), 0xA0000, 2),
+        output=lambda n: n,
+    )
+    x = Tensor((tokens, 7168), 0xB0000, 2)
+    ids, wts = Tensor((tokens, 9), 0xC0000, 4), Tensor((tokens, 9), 0xD0000, 4)
+    weight, scale = Tensor((16,), 0xE0000), Tensor((1,), 0xF0000)
+    assert (
+        owner.forward(x, wts, ids, w1=weight, w2=weight, w1_scale=scale, w2_scale=scale)
+        == tokens
+    )
+    assert len(preloads) == len(barrier) == 1
+    assert len(launches) == -(-capacity // 16384)
+    for args, start in zip(launches, range(0, capacity, 16384)):
+        begin = min(start, tokens)
+        assert args[10:14] == (
+            x.data_ptr() + begin * 7168 * 2,
+            ids.data_ptr() + begin * 9 * 4,
+            wts.data_ptr() + begin * 9 * 4,
+            owner.res.combine_output.data_ptr() + begin * 7168 * 2,
+        )
+        assert args[15] == min(tokens - begin, 16384)
+        assert args[:10] == preloads[0][:10] and args[14] == preloads[0][14]
+        assert args[16:] == preloads[0][16:]
+
+    x.shape = (capacity + 1, 7168)
+    with pytest.raises(ValueError, match="exceed max_tokens_per_rank"):
+        owner.forward(x, wts, ids, w1=weight, w2=weight, w1_scale=scale, w2_scale=scale)
+
+
 def test_compact_refuses_a_plan_started_for_another_alignment(mori):
     config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 16, 8)
     stage = recipe._stage_classes(config.recipe)[0](config, None)

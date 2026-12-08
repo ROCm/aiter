@@ -936,7 +936,7 @@ def reduce(kc):
     rank, rsrc_ids, tok = kc.rank, kc.rsrc_ids, kc.tok
     wait_gate, wave, wave_gid = kc.wait_gate, kc.wave, kc.wave_gid
     rsrc_index = rsrc_ids
-    assert not RED_B64 and kc.STREAM and H == 7168 and K == 9
+    assert kc.STREAM and H == 7168 and K == 9
     # Reuse the reducer's existing scalar buffer-load contract for
     # inv. Typed generic copies need not preserve scalar dispatch.
     rsrc_index = create_buffer_resource_from_addr(
@@ -995,9 +995,17 @@ def reduce(kc):
                 valid = (gid >= fx.Int32(0)) & (gid < tok * fx.Int32(K))
                 # Invalid inv=-1 still reads an allocated row before
                 # the unchanged numeric mask zeros its contribution.
-                slot_b = fx.Int32(valid.select(gid, fx.Int32(0))) * fx.Int32(
-                    comb_slot_stride
-                )
+                slot = fx.Int32(valid.select(gid, fx.Int32(0)))
+                if const_expr(RED_B64):
+                    # Buffer offsets are 32-bit; widen before multiplying and
+                    # rebase the resource to this slot (CDNA5 ISA section 9.4).
+                    rsrc_comb = create_buffer_resource_from_addr(
+                        comb_base + fx.Int64(slot) * fx.Int64(comb_slot_stride),
+                        num_records_bytes=comb_slot_stride,
+                    )
+                    slot_b = fx.Int32(0)
+                else:
+                    slot_b = slot * fx.Int32(comb_slot_stride)
                 for j in range_constexpr(2):
                     raw = buffer_load(
                         rsrc_comb,
