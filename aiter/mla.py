@@ -16,7 +16,7 @@ import aiter
 from aiter import dtypes
 from aiter.jit.core import is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.ops.asm.asm_utils import get_gfx_from_device
 from aiter.ops.asm.mla_decode_v4 import (
     is_mla_v4_fused_eligible,
@@ -992,7 +992,9 @@ def mla_decode_prepare_page_csr(
 # backend pin, and `@compile_ops` sits on the asm bindings beneath it. The
 # contract is the whole signature, schedule metadata included: a provider with
 # its own schedule reads what it needs from it and ignores the rest.
-@_route(op="mla_decode_fwd", version=1)
+# v2 adds has_partials, a hint that only permits skipping work: a v1 provider
+# that ignores it still computes the v2 result, so v1 stays accepted.
+@_route(op="mla_decode_fwd", version=2, supersedes={1: "a later aiter release"})
 def mla_decode_fwd(
     q,
     kv_buffer,
@@ -1038,8 +1040,16 @@ def mla_decode_fwd(
     kv_aux=None,
     nvfp4_params=None,
     nvfp4_lse=None,
+    has_partials=True,
 ):
     """MLA decode with explicit KV byte-layout selection.
+
+    ``has_partials=False`` declares that the persistent work plan has no split
+    rows (``reduce_indptr[-1] == 0``, e.g. ``kv_granularity`` covers each row).
+    The split buffers are then left empty and the reduce launch is skipped;
+    stage 1 writes every row to ``o`` directly. The planner output lives on the
+    GPU, so only the caller can know this; passing False for a plan that has
+    split rows makes stage 1 write past the empty split buffers.
 
     ``token_major`` preserves the existing segmented page64 dispatch.
     ``kv_shuffled`` on gfx1250 supports FP8 Q/KV, BF16 O and page64.
@@ -1075,8 +1085,9 @@ def mla_decode_fwd(
     ``nvfp4_n128`` uses separate packed q/q_aux and kv_buffer/kv_aux tensors,
     page CSR, H128 and one query per request. Provide nvfp4_params prepared by
     prepare_mla_nvfp4_params; it owns the softmax scale and fixed NVFP4 gains,
-    so leave sm_scale/q_scale/kv_scale unset. nvfp4_lse is reusable scratch
-    even when return_lse=False. No planner, split-K, CP or implicit conversion.
+    so leave sm_scale/q_scale/kv_scale unset. This backend requires
+    return_lse=False; nvfp4_lse is optional and remains untouched.
+    No planner, split-K, CP or implicit conversion.
 
     Output: the attention is written in place into ``o``, and ``o`` is the
     result. The call returns ``(logits, lse)``. With ``return_logits=False``,
@@ -1373,6 +1384,18 @@ def mla_decode_fwd(
             and get_gfx() == "gfx950"
         ):
             mgc = 32
+        # gfx950 bf16 gqa128 kernels (a16w16_qh128_qseqlen4 and its msk0 build) do
+        # the same with SUB_KV=32 tiles. Causal qlen > 1 runs the masked subQ128
+        # prefill build instead, which uses 16-token tiles like gfx942.
+        # Stage 1 picks the kernel from the live device, so match it here.
+        if (
+            nhead == 128
+            and q.dtype == dtypes.bf16
+            and kv_buffer.dtype == dtypes.bf16
+            and not (causal and max_seqlen_q > 1)
+            and get_gfx_runtime() == "gfx950"
+        ):
+            mgc = 32
         # gfx950 fp8 gqa16 qlen1 kernel (a8w8_qh16_qseqlen1) does the same with
         # SUB_KV=128 tiles.
         if (
@@ -1503,6 +1526,15 @@ def mla_decode_fwd(
         BLOCK_DV = triton.next_power_of_2(Lv)
         grid = (bs, nhead)
         extra_kargs = {"waves_per_eu": 4}
+        # bf16 128-head causal qlen > 1 runs the masked prefill kernel. It skips
+        # the splits past a query's last token, so stage 2 must skip them too.
+        masked_qh128_bf16 = (
+            get_gfx() in ("gfx942", "gfx950")
+            and nhead == 128
+            and max_seqlen_q > 1
+            and q.dtype == dtypes.bf16
+            and kv_buffer.dtype == dtypes.bf16
+        )
 
         has_final_lse = final_lse is not None
         final_lse_buf = (
@@ -1536,7 +1568,7 @@ def mla_decode_fwd(
             BLOCK_DV=BLOCK_DV,
             Lv=Lv,
             mgc=mgc,
-            CAUSAL_PER_QUERY=bool(kv_shuffled_flag and causal),
+            CAUSAL_PER_QUERY=bool(causal and (kv_shuffled_flag or masked_qh128_bf16)),
             # One (token, head) per CTA, no cross-lane reduction: the merge is
             # memory-latency bound, so max occupancy (num_warps=1) beats wider
             # tiles. Measured 1.7-1.9x over num_warps=4 on gfx950 decode shapes.
@@ -1604,13 +1636,14 @@ def mla_decode_fwd(
         else:
             assert False, f"{nhead=} and {max_seqlen_q=} not supported"
 
+        split_rows = reduce_partial_map.size(0) * max_seqlen_q if has_partials else 0
         logits = torch.empty(
-            (reduce_partial_map.size(0) * max_seqlen_q, 1, nhead, v_head_dim),
+            (split_rows, 1, nhead, v_head_dim),
             dtype=dtypes.fp32,
             device=device,
         )
         attn_lse = torch.empty(
-            (reduce_partial_map.size(0) * max_seqlen_q, 1, nhead, 1),
+            (split_rows, 1, nhead, 1),
             dtype=dtypes.fp32,
             device=device,
         )
@@ -1762,17 +1795,18 @@ def mla_decode_fwd(
                 causal,
             )
 
-        _mla_decode_reduce_v1_dispatch(
-            logits,
-            attn_lse,
-            reduce_indptr,
-            reduce_final_map,
-            reduce_partial_map,
-            max_seqlen_q,
-            num_kv_splits,
-            o,
-            final_lse,
-        )
+        if has_partials:
+            _mla_decode_reduce_v1_dispatch(
+                logits,
+                attn_lse,
+                reduce_indptr,
+                reduce_final_map,
+                reduce_partial_map,
+                max_seqlen_q,
+                num_kv_splits,
+                o,
+                final_lse,
+            )
 
     if io_transformed:
         if return_logits:

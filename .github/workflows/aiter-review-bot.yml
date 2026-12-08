@@ -34,7 +34,7 @@ jobs:
   gate:
     # Cheap pre-filter (a PR comment carrying the phrase); the real, quote-aware + allowlist
     # check runs in the step below on this free GitHub-hosted runner, so an unauthorized comment
-    # never starts a job on the single self-hosted box.
+    # never starts a job on the self-hosted box.
     # The bot's own comments are issue_comment events too, so every card, queue notice and
     # failure report used to start a run of this workflow -- gated off a moment later, but only
     # after taking a hosted-runner slot that the real requests are queueing for. Eighteen reviews
@@ -105,6 +105,7 @@ jobs:
           AITER_BOT_TOKEN: ${{ secrets.AITER_BOT_TOKEN }}
           OWNER_OVERRIDE: ${{ vars.AITER_RUNNER_OWNER }}
           MAX_WAIT_HOURS: ${{ vars.AITER_MAX_WAIT_HOURS }}   # optional; default 8
+          AITER_REVIEW_LANES: ${{ vars.AITER_REVIEW_LANES }}  # optional; default 1 = one review at a time
         run: python3 .claude/skills/review-pr/queue_gate.py
 
   watchdog:
@@ -137,7 +138,7 @@ jobs:
     runs-on: [self-hosted, box308]        # label the runner with these at registration
     outputs:
       notified: ${{ steps.notify.outputs.notified }}
-    timeout-minutes: 120    # bound a wedged review; the single runner must not be pinned for GitHub's 6h default
+    timeout-minutes: 120    # bound a wedged review; one lane of the pool must not be pinned for GitHub's 6h default
     env:
       PR: ${{ github.event.issue.number }}          # issue number == PR number here
       COMMENTER: ${{ github.event.comment.user.login }}

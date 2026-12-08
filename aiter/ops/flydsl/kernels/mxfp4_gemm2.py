@@ -105,6 +105,10 @@ def compile_gemm2_a4w4_port(
         _K_REAL % 128 == 0 and 0 < _K_REAL <= _K
     ), f"D_INTER_REAL={_K_REAL} must be a multiple of 128 and in (0, {_K}]"
     _K_HALF = k_half_for(_K)
+    # W is one 32-bit buffer with an i32 byte offset: experts past 4 GiB are unreachable.
+    assert (
+        bq_bytes_for(NE, N_OUT, _K) <= 0xFFFFFFFF
+    ), f"w2 past 4 GiB (NE={NE}, N_OUT={N_OUT}, K={_K}) is not re-based per expert"
     _K_TILES_TOTAL = k_tiles_total_for(_K, BK)
     _persistent = epilog in ("nonatomic", "nonatomic_mxfp4")
     _slot_bytes = saq_slot_bytes(BM, KH_TILE)

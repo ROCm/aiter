@@ -229,11 +229,46 @@ def check_runner_label_exclusive():
     others = sorted(q.name for q in WORKFLOW.parent.glob("*.y*ml")
                     if q != WORKFLOW and label in q.read_text(encoding="utf-8"))
     if others:
-        print(f"\u274c runner label '{label}' is also targeted by {others}; the watchdog's busy "
-              "check only sees aiter-review-bot runs and would page about a busy, healthy box")
-        return 1
+        # A warning, not a refusal. run_one.sh takes any non-zero from this file as fatal,
+        # so refusing here stops every review in the repo -- and what it is guarding against
+        # is one notification that may be wrong. That trade is backwards: a watchdog that
+        # pages about a busy, healthy box is a nuisance; a review bot that will not run is
+        # an outage. It was one: a scheduled job adopted this label on 2026-11-18 and every
+        # review since aborted, under a message about prompt drift, because run_one reports
+        # all of this file's checks under that one name.
+        #
+        # The box being shared is still worth saying, so it is said. Fixing the watchdog so
+        # it does not need the exclusivity is ATOM#3562; this is only the trade, corrected.
+        print(f"\u26a0\ufe0f  runner label '{label}' is also targeted by {others}; the watchdog's "
+              "busy check only sees aiter-review-bot runs and may page about a busy, "
+              "healthy box")
+        return 0
     print(f"\u2705 runner label '{label}' is exclusive to aiter-review-bot.yml")
     return 0
+
+
+def check_lanes_var_wired():
+    """queue_gate.py divides its wait by AITER_REVIEW_LANES, the number of runner agents on
+    the box. The count arrives as a repo var the workflow must pass through -- and one it
+    does not pass is not an error anyone sees: from the day the second agent is registered,
+    every requester is quoted a single-lane wait, N times too long, and the too-deep refusal
+    fires N times early, silently. The reader and the pass-through must move together."""
+    gate = (HERE / "queue_gate.py").read_text(encoding="utf-8")
+    wf = WORKFLOW.read_text(encoding="utf-8")
+    reads = 'tunable(env, "AITER_REVIEW_LANES"' in gate
+    passed = re.search(r"AITER_REVIEW_LANES: \$\{\{ vars\.AITER_REVIEW_LANES \}\}", wf)
+    if reads and passed:
+        print("\u2705 the gate reads AITER_REVIEW_LANES and the workflow passes it")
+        return 0
+    if reads:
+        print("\u274c queue_gate.py reads AITER_REVIEW_LANES but the workflow does not pass it "
+              "-- the repo var would silently do nothing")
+        return 1
+    if passed:
+        print("\u274c the workflow passes AITER_REVIEW_LANES but queue_gate.py no longer reads it")
+        return 1
+    print("\u274c neither queue_gate.py nor the workflow mentions AITER_REVIEW_LANES")
+    return 1
 
 
 def check_publish_needs_post_flag():
@@ -425,6 +460,7 @@ def main():
     bad += check_no_self_trigger()
     bad += check_notified_handoff()
     bad += check_runner_label_exclusive()
+    bad += check_lanes_var_wired()
     bad += check_publish_needs_post_flag()
     bad += check_publish_review_is_advisory()
     bad += check_anchoring_has_a_citation_check()
