@@ -294,13 +294,57 @@ SUITE_OPS = {
             "dtype": "fp32 scores",
             "ut": "op_tests/test_topk_per_row.py: test_top_k_per_row_prefill / _decode",
         },
+        {
+            "key": "gemm_a8w8_blockscale",
+            "name": "MXFP8 linears",
+            "op": "a8w8_blockscale",
+            "shape": (
+                "(N, K): attention wqkv_a 1792x5120, wq_b 32768x1280, wo_b "
+                "5120x8192; indexer wq_b 4096x1280; shared expert gate_up "
+                "4608x5120 and w2 5120x2304; DSpark main_proj 5120x15360. "
+                "M = tokens a rank."
+            ),
+            "dtype": "fp8 e4m3 A and W, e8m0 scales 1x32 (A) and 32x32 (W), bf16 out",
+            "ut": (
+                "op_tests/test_gemm_a8w8_blockscale.py --w-scale-block 32x32 "
+                "--ck_preshuffle True (aiter.gemm_a8w8_blockscale_bpreshuffle, "
+                "the body ATOM's isBpreshuffled call runs)"
+            ),
+        },
+        {
+            "key": "bmm_a8w8_mx32",
+            "name": "Attention wo_a (grouped)",
+            "op": "a8w8_bmm",
+            "shape": "8 groups, N=1024, K=4096 (64 heads x 512 / 8). M = tokens a rank.",
+            "dtype": (
+                "fp8 e4m3, e8m0 1x32 / 32x32; fused_quant writes fp8 + e8m0 "
+                "(ATOM's path), bf16 the unfused entry"
+            ),
+            "ut": (
+                "combo in-process: batched_gemm_a8w8_mxscale_bpreshuffle"
+                "[_fused_quant]"
+            ),
+        },
+        {
+            "key": "gemm_a16w16_tuned",
+            "name": "BF16 GEMMs",
+            "op": "a16w16",
+            "shape": (
+                "K=5120: gate N=384 (M>16), indexer weights_proj N=32, "
+                "compressor N=1024 (fp32 out) / 512; indexer wk 128x512; "
+                "lm_head N=32320 at M=24 x sequences (DP4 gather), DSpark draft "
+                "lm_head N=129280 at M=5 x sequences."
+            ),
+            "dtype": "bf16 A and W",
+            "ut": "combo in-process: aiter.tuned_gemm.tgemm.mm",
+        },
     ],
 }
 
 
 def size_range(rows):
     """'<key> lo..hi' for the first size column the rows carry."""
-    for key in ("token", "batch", "n", "rows", "tokens"):
+    for key in ("token", "M", "m", "batch", "n", "rows", "tokens"):
         vals = sorted({r[key] for r in rows if isinstance(r.get(key), int)})
         if len(vals) > 1:
             return f"{key} {vals[0]:,}..{vals[-1]:,}"

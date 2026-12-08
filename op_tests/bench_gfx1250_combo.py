@@ -51,6 +51,10 @@ Run from the aiter repo root so `op_tests/` siblings import cleanly:
     python op_tests/bench_gfx1250_combo.py --dsv41 --ops score_qk_fp4  # MXFP4 paged MQA logits (OPUS):
                                                                   # ratio-2 full layers + candidate layers
     python op_tests/bench_gfx1250_combo.py --dsv41 --ops topk     # indexer top-512, stable, indices only
+    python op_tests/bench_gfx1250_combo.py --dsv41 --ops a8w8_blockscale  # MXFP8 linears (32x32 e8m0)
+    python op_tests/bench_gfx1250_combo.py --dsv41 --ops a8w8_bmm # attention wo_a, grouped MXFP8
+    python op_tests/bench_gfx1250_combo.py --dsv41 --ops a16w16   # BF16 GEMMs: router, indexer,
+                                                                  # compressor, lm_heads
 
     # DeepSeek-R1 MLPerf operators, one rank of TP4 + DP attention + EP4.
     python op_tests/bench_gfx1250_combo.py --dsr1                 # all DSR1 ops
@@ -95,6 +99,10 @@ same thing to every op:
     --dsv41         the same plus 384/768/1536 (decode at max-num-seqs
     mla_v4_*        64/128/256, 6 tokens a sequence); decode stops at 2048.
                     KV pools 512..65536 rows. See _DSV41_TOKENS, _DSV41_MLA_POOLS.
+    --dsv41 GEMMs   the same tiers plus 576/672, the decode graphs of the PD
+                    c2560 trace; the LM heads take sequences 1..256 instead
+                    and ignore the variable. See _DSV41_GEMM_TOKENS,
+                    _DSV41_A16W16.
     --dsr1 moe,     per-GPU decode batch up to 16384, plus 1536, the recipe's
     mla_decode      max_num_seqs; MoE starts at 4, MLA decode at 1. See
                     _DSR1_MOE_BATCH and _DSR1_BATCH.
@@ -727,6 +735,71 @@ _DSV41_MLA_POOLS = tuple(
     sorted({ctx // r for ctx in (1 << i for i in range(10, 17)) for r in (2, 1)})
 )
 _DSV41_MLA_TOPK = ("512",)
+# V4.1's dense GEMMs, at the shapes and through the entry points ATOM (950cbf58,
+# atom/models/deepseek_v41) runs them on one DEP4 rank. DP attention keeps all
+# 64 heads and the whole shared expert on every rank, so nothing here is
+# TP-sharded. M is the rank's token count: the suite's tiers plus 576 / 672,
+# the decode graphs (96 / 112 sequences x 6 DSpark rows) the PD c2560 decode
+# trace ran at.
+_DSV41_GEMM_TOKENS = _tokens(
+    tuple(sorted({*(1 << i for i in range(15)), 384, 576, 672, 768, 1536}))
+)
+# MXFP8 linears: FP8 e4m3 weights with 32x32 e8m0 block scales, activations
+# quantized per 1x32. ATOM calls aiter.gemm_a8w8_blockscale(isBpreshuffled=True)
+# on the (16, 16)-shuffled weight (atom/model_ops/blockscale.py
+# native_quant_linear), the path test_gemm_a8w8_blockscale.py times with
+# --w-scale-block 32x32. Its tuned table is
+# aiter/configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv,
+# which holds these (N, K) and the TP4 recipe's.
+_DSV41_A8W8_NK = (
+    (1792, 5120),  # attention wqkv_a: [wq_a 1280; wkv 512], every layer
+    (32768, 1280),  # attention wq_b: 64 heads x 512, every layer
+    (5120, 8192),  # attention wo_b: 8 groups x o_lora 1024, every layer
+    (4096, 1280),  # indexer wq_b: 32 heads x 128, the 8 index-source layers
+    (4608, 5120),  # shared expert gate_up (2 x 2304), every layer
+    (5120, 2304),  # shared expert w2, every layer
+    (5120, 15360),  # DSpark main_proj: 3 target layers' hidden, draft stage 0
+)
+# Attention wo_a: the grouped LoRA, 8 groups of 64 x 512 / 8 = 4096 -> 1024,
+# FP8 with 32x32 e8m0 scales. ATOM's _project_out runs
+# batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant where
+# ..._fused_quant_supported says so (it does on gfx1250), else the bf16 entry.
+_DSV41_WO_A = (8, 1024, 4096)  # (groups, N, K)
+# BF16 GEMMs, through tgemm.mm (aiter.tuned_gemm), whose tuned table is
+# dsv41_bf16_tuned_gemm.csv: (name, N, K, out dtype, M). The router and the
+# per-token projections run at the token count. The two LM heads run at decode,
+# so their M is the number of sequences: the target head is DP-vocab-sharded
+# (ATOM_DP_LM_HEAD_MODE=allgather gathers all 4 ranks' 6 rows a sequence and
+# projects onto 129280 / 4 = 32320 columns); DSpark's draft head reads the full
+# vocab for 5 rows a sequence.
+_DSV41_HEAD_SEQS = (1, 4, 16, 32, 64, 96, 112, 128, 256)
+_DSV41_A16W16 = (
+    # The router's GEMM. At M <= 16 ATOM runs its own fixed-order router GEMV
+    # (atom/model_ops/deepseek_v41/router.py) instead, so those M stay out.
+    ("gate", 384, 5120, "bf16", tuple(m for m in _DSV41_GEMM_TOKENS if m > 16)),
+    ("indexer weights_proj", 32, 5120, "bf16", _DSV41_GEMM_TOKENS),
+    # The ratio-2 compressor's fused [wkv; wgate], FP32 out (layers 2, 8, 14),
+    # and the ratio-1 compressor's wkv (layer 20).
+    ("compressor wkv_gate", 1024, 5120, "fp32", _DSV41_GEMM_TOKENS),
+    ("compressor wkv", 512, 5120, "bf16", _DSV41_GEMM_TOKENS),
+    # The index key from the compressed latent: its M is the compressed rows
+    # of the step, which the token count only bounds.
+    ("indexer wk", 128, 512, "bf16", _DSV41_GEMM_TOKENS),
+    (
+        "lm_head (DP-sharded)",
+        32320,
+        5120,
+        "bf16",
+        tuple(24 * s for s in _DSV41_HEAD_SEQS),
+    ),
+    (
+        "DSpark draft lm_head",
+        129280,
+        5120,
+        "bf16",
+        tuple(5 * s for s in _DSV41_HEAD_SEQS),
+    ),
+)
 # DeepSeek-R1 MLPerf decode batch per GPU. 1536 is the recipe's max_num_seqs
 # and largest captured graph, where steady-state decode sits.
 _DSR1_BATCH = _tokens(
@@ -1700,7 +1773,33 @@ def run_f8gemm(args):
 
 
 def run_a8w8_blockscale(args):
-    """Run DSv4 FP8 blockscale linear projections across decode/prefill M."""
+    """Run DSv4 FP8 blockscale linear projections across decode/prefill M;
+    --dsv41 runs V4.1's MXFP8 (32x32 e8m0) linears instead."""
+    if args.suite == "dsv41":
+        _run_child(
+            "gemm_a8w8_blockscale (V4.1, 32x32 e8m0)",
+            [
+                sys.executable,
+                "op_tests/test_gemm_a8w8_blockscale.py",
+                "-m",
+                *map(str, _DSV41_GEMM_TOKENS),
+                "-nk",
+                *(f"{n},{k}" for n, k in _DSV41_A8W8_NK),
+                "--ck_preshuffle",
+                "True",
+                "--w-scale-block",
+                "32x32",
+                *(["--data-init", *args.data_init] if args.data_init else []),
+                *(["--scale-init", *args.scale_init] if args.scale_init else []),
+                "--seed",
+                str(args.seed),
+            ],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            extract=_json_tables,
+            structured=True,
+            ut_timing=True,
+        )
+        return
     env = os.environ.copy()
     nk_shapes = (
         (2048, 7168),
@@ -1748,8 +1847,71 @@ def run_a8w8_blockscale(args):
     )
 
 
+def _run_a16w16_dsv41(args):
+    """V4.1's BF16 GEMMs (_DSV41_A16W16) as ATOM calls them: tgemm.mm on a
+    2-D activation, with the layer's output dtype."""
+    _unused_scale_init(args, "a16w16")
+    otypes = {"bf16": torch.bfloat16, "fp32": torch.float32}
+    rows = []
+    for data_init in args.data_init or ["norm"]:
+        gen = make_generator(args.seed)
+        for layer, n, K, otype, ms in _DSV41_A16W16:
+            B = fill((n, K), data_init, gen, dtype=torch.bfloat16, device="cuda")
+            for M in ms:
+                row = {"layer": layer, "data_init": data_init, "M": M, "N": n}
+                row.update({"K": K, "out": otype})
+                try:
+                    A = fill(
+                        (M, K), data_init, gen, dtype=torch.bfloat16, device="cuda"
+                    )
+                    ref = A.float() @ B.float().t()
+                    with _smi_case(
+                        f"a16w16/{layer}/M={M}/N={n}/K={K}/data={data_init}"
+                    ), _capture() as box, _ut_timing():
+                        Y, us = run_perftest(
+                            tuned_gemm_mod.tgemm.mm,
+                            A,
+                            B,
+                            None,
+                            otypes[otype],
+                            num_rotate_args=0,
+                        )
+                        err = checkAllclose(
+                            Y.float(),
+                            ref,
+                            msg=f"a16w16 {layer} m={M} n={n} k={K}",
+                            rtol=0.1,
+                            atol=0.5,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    # One shape must not end the sweep.
+                    row["err_msg"] = f"{type(exc).__name__}: {exc}"
+                    rows.append(row)
+                    continue
+                # No torch.cuda.empty_cache() between cases: on gfx1250
+                # (20261208, aiter 26f7ca3bd) it makes the next fp32 reference
+                # GEMM (hipBLASLt) fault, at the draft lm_head's M=320..560.
+                row.update({"us": float(us), "TFLOPS": 2.0 * M * n * K / us / 1e6})
+                row["err"] = err
+                if err is not None and float(err) > _A16W16_MAX_ERR:
+                    row["err_msg"] = f"WRONG RESULT: err={float(err):g}"
+                    _note_failure(f"a16w16 {layer} M={M}", row["err_msg"])
+                row["kernel"] = " + ".join(_kernel_names(box[0].splitlines())) or None
+                rows.append(row)
+    _print_table(
+        "gemm_a16w16_tuned (V4.1)",
+        rows,
+        keep=["layer", "data_init", "M", "N", "K", "out", "us", "TFLOPS"]
+        + ["kernel", "err"],
+    )
+
+
 def run_a16w16(args):
-    """Run the DSv4 BF16 linear shapes through the tuned GEMM dispatcher."""
+    """Run the DSv4 BF16 linear shapes through the tuned GEMM dispatcher;
+    --dsv41 runs V4.1's (see _run_a16w16_dsv41)."""
+    if args.suite == "dsv41":
+        _run_a16w16_dsv41(args)
+        return
     batch, K = 1, 7168
     rows = []
     _unused_scale_init(args, "a16w16")
@@ -1862,6 +2024,115 @@ def run_a16w16(args):
             "TFLOPS",
             "kernel",
             "err",
+        ],
+    )
+
+
+def run_a8w8_bmm(args):
+    """V4.1 attention wo_a (_DSV41_WO_A): the grouped MXFP8 GEMM ATOM's
+    _project_out runs, through both aiter entries. ``fused_quant`` is the one
+    ATOM takes when aiter supports it: it writes the (e4m3, e8m0) pair wo_b
+    reads. ``bf16`` is the unfused entry, the reference the fused codes are
+    checked against."""
+    from aiter.benchmark_data_init import fill_fp8, fill_scale_e8m0
+    from aiter.ops.batched_gemm_op_a8w8 import (
+        batched_gemm_a8w8_mxscale_bpreshuffle,
+        batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant,
+        batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported,
+    )
+    from aiter.ops.shuffle import shuffle_weight
+    from aiter.utility.fp4_utils import e8m0_to_f32
+
+    groups, n, k = _DSV41_WO_A
+    e8m0 = torch.float8_e8m0fnu
+    rows = []
+    for data_init, scale_init in _init_pairs(args, defaults=(("uniform", "auto"),)):
+        gen = make_generator(args.seed)
+        w = fill_fp8((groups * n, k), data_init, gen)
+        w_scale = fill_scale_e8m0((groups, n // 32, k // 32), scale_init, gen)
+        w_scale = w_scale.view(e8m0)
+        w_ref = w.float().view(groups, n, k) * e8m0_to_f32(w_scale).repeat_interleave(
+            32, 1
+        ).repeat_interleave(32, 2)
+        w_shuffled = shuffle_weight(w, layout=(16, 16)).view(groups, n, k)
+        fused = batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported(
+            tuple(w_scale.shape), n, k
+        )
+        for m in _DSV41_GEMM_TOKENS:
+            row = {"data_init": data_init, "scale_init": scale_init, "M": m}
+            row.update({"batch": groups, "N": n, "K": k})
+            flops = 2.0 * m * groups * n * k
+            try:
+                x = fill_fp8((m, groups, k), data_init, gen)
+                x_scale = fill_scale_e8m0((m, groups, k // 32), scale_init, gen)
+                x_scale = x_scale.view(e8m0)
+                x_ref = x.float() * e8m0_to_f32(x_scale).repeat_interleave(32, 2)
+                ref = torch.einsum("mgk,gnk->mgn", x_ref, w_ref)
+                del x_ref
+                with _smi_case(
+                    f"a8w8_bmm/M={m}/B={groups}/N={n}/K={k}/data={data_init}"
+                ), _capture() as box, _ut_timing():
+                    y, us = run_perftest(
+                        batched_gemm_a8w8_mxscale_bpreshuffle,
+                        x,
+                        w_shuffled,
+                        x_scale,
+                        w_scale,
+                    )
+                    row["bf16 us"] = float(us)
+                    row["bf16 TFLOPS"] = flops / us / 1e6
+                    row["bf16 err"] = checkAllclose(
+                        y.float(), ref, msg=f"a8w8_bmm bf16 m={m}"
+                    )
+                    if fused:
+                        (y8, y_scale), us = run_perftest(
+                            batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant,
+                            x,
+                            w_shuffled,
+                            x_scale,
+                            w_scale,
+                        )
+                        row["fused_quant us"] = float(us)
+                        row["fused_quant TFLOPS"] = flops / us / 1e6
+                        # The codes must be quantize_fp8 of the bf16 output:
+                        # within e4m3's half ulp, or its subnormal step.
+                        scale = e8m0_to_f32(y_scale).view(m, -1, 1)
+                        got = y8.float().view(m, -1, 32) * scale
+                        want = y.float().view(m, -1, 32)
+                        bad = (got - want).abs() > want.abs() / 12 + scale / 512
+                        row["fused_quant err"] = bad.float().mean().item()
+            except Exception as exc:  # noqa: BLE001
+                # One shape must not end the sweep.
+                row["err_msg"] = f"{type(exc).__name__}: {_first_line(exc)}"
+                rows.append(row)
+                continue
+            for name in ("bf16", "fused_quant"):
+                err = row.get(f"{name} err")
+                if err is not None and float(err) > 0.05:
+                    row["err_msg"] = f"WRONG RESULT: {name} err={float(err):g}"
+                    _note_failure(f"a8w8_bmm {name} M={m}", row["err_msg"])
+            profiles = _profile_kernel_blocks(box[0].splitlines())
+            for name, kernels in zip(("bf16", "fused_quant"), profiles):
+                row[f"{name} kernel"] = " + ".join(kernels)
+            rows.append(row)
+    _print_table(
+        "bmm_a8w8_mx32 wo_a (V4.1)",
+        rows,
+        keep=[
+            "data_init",
+            "scale_init",
+            "M",
+            "batch",
+            "N",
+            "K",
+            "fused_quant us",
+            "fused_quant TFLOPS",
+            "fused_quant kernel",
+            "fused_quant err",
+            "bf16 us",
+            "bf16 TFLOPS",
+            "bf16 kernel",
+            "bf16 err",
         ],
     )
 
@@ -2187,7 +2458,8 @@ def run_topk(args):
     _unsupported_init(args, "topk")
     path = Path(__file__).with_name("test_topk_per_row.py")
     with _silence():
-        mod = _load_ut_head(path, "\nparser = argparse.ArgumentParser(")
+        # Everything above its argument parser: the test functions.
+        mod = _load_ut_head(path, "\ndef build_parser(")
     k, next_n = _DSV41_TOPK_K, _DSV41_TOPK_NEXT_N
     cases = [("prefill", m, None) for m in _DSV41_TOKENS] + [
         ("decode", b, w) for w in _DSV41_TOPK_WIDTHS for b in _DSV41_TOPK_BATCH
@@ -2888,6 +3160,7 @@ OPS = {
     "f8gemm": run_f8gemm,
     "a8w8_blockscale": run_a8w8_blockscale,
     "a16w16": run_a16w16,
+    "a8w8_bmm": run_a8w8_bmm,
     "mla_v4_decode": run_mla_v4_decode,
     "inverse_rope": run_inverse_rope,
     "mla_v4_prefill": run_mla_v4_prefill,
@@ -2990,6 +3263,10 @@ DSV41_OPS = [
     "mla_v4_prefill",
     "score_qk_fp4",
     "topk",
+    # V4.1's dense GEMMs: MXFP8 linears, the grouped wo_a, the BF16 GEMMs.
+    "a8w8_blockscale",
+    "a8w8_bmm",
+    "a16w16",
 ]
 DSR1_OPS = ["moe", "mla_decode", "mla_prefill"]
 

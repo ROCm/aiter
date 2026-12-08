@@ -70,3 +70,16 @@ To add a model suite, see the `add-bench-suite` skill.
   route, IOD-local weights). It needs four GPUs, and mori main: with the 1111
   image's mori (47df0dad) the default (stage 1 unfused) rows hang.
 - MLA decode / prefill run bf16 (opus, triton) and v41_fp4 (asm) at 64 heads.
+- The GEMM ops call the entry points ATOM calls, so the tuned tables pick the
+  kernels a server runs: `a8w8_blockscale` is every MXFP8 linear (32x32 e8m0
+  weight scales) through the UT's bpreshuffle call, `a8w8_bmm` the attention's
+  grouped `wo_a`, `a16w16` the BF16 GEMMs through `tgemm.mm`. The
+  `a8w8_blockscale` kernel column also lists the UT's reference kernels
+  (hipBLASLt `Cijk_*`, torch elementwise); the aiter kernel is the
+  `gemm_a8w8_mx32_*` / `batched_gemm_a8w8_mx32_*` one.
+- `a8w8_bmm` times both entries: `fused_quant` (ATOM's, writes the FP8 codes and
+  scales `wo_b` reads) and `bf16`. Its `fused_quant err` is the share of codes
+  off `quantize_fp8` of the bf16 output by more than e4m3 rounding.
+- The two LM heads in `a16w16` run at decode sequences, not tokens: the target
+  head at 24 rows a sequence (4 DP ranks x 6 DSpark rows, vocab / 4 columns),
+  DSpark's draft head at 5 rows a sequence over the whole vocab.
