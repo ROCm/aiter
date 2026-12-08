@@ -803,6 +803,7 @@ def run_aot(cache_dir: str) -> None:
     from .mega_moe import run as run_mega_moe_replay
     from .moe import DEFAULT_CSVS as MOE_CSVS
     from .moe import run as run_moe_replay
+    from .mxfp6_moe import run as run_mxfp6_moe_replay
     from .replay import default_replay
     from .replay import run as run_replay
 
@@ -821,12 +822,15 @@ def run_aot(cache_dir: str) -> None:
     def mega_moe_stage() -> str | None:
         return "FlyDSL MEGA_MOE replay failed" if run_mega_moe_replay() else None
 
+    def mxfp6_moe_stage() -> str | None:
+        return "FlyDSL MXFP6_MOE replay failed" if run_mxfp6_moe_replay() else None
+
     def module_stage(module_name: str, jobs, argv, env) -> str | None:
         failed = run_replay(module_name, jobs, argv, env=env)
         label = module_name.rsplit(".", 1)[-1].upper()
         return f"FlyDSL {label} replay failed for {failed} arch(es)" if failed else None
 
-    stage_count = 2 + len(AOT_MODULES)
+    stage_count = 3 + len(AOT_MODULES)
     workers = get_max_workers(sys.maxsize)
     side_by_side = stages_side_by_side(workers, stage_count)
     print(
@@ -845,6 +849,7 @@ def run_aot(cache_dir: str) -> None:
             try:
                 host_modules_built.wait()
                 outcomes.append(pool.submit(mega_moe_stage))
+                outcomes.append(pool.submit(mxfp6_moe_stage))
                 for module_name in AOT_MODULES:
                     try:
                         replay_args = default_replay(module_name)
