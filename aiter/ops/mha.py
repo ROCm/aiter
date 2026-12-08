@@ -927,7 +927,14 @@ def fmha_fwd_fp8_varlen_asm(
             False,
             q.device,
         )
-        if parts > 1 and can_split(q):
+        # The raw kernel validates the caller's output; split instead passes its
+        # internal o2, so keep unsupported outputs on the raw validation path.
+        split_out_ok = out is None or (
+            out.dtype == torch.bfloat16
+            and out.shape == (q.shape[0], q.shape[1], v.shape[2])
+            and _can_impl_fmha_varlen_asm_d192_strides(q, k, v, out)
+        )
+        if parts > 1 and can_split(q) and split_out_ok:
             return fmha_fwd_fp8_varlen_asm_split(
                 _fmha_fwd_fp8_varlen_asm,
                 q,

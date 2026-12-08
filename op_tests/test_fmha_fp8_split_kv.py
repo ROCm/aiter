@@ -84,7 +84,7 @@ def _plain(q, k, v, s, cu_q, cu_k, mq, mk):
         (4, 64, 2000),
     ],
 )
-@pytest.mark.parametrize("parts", [2, 4, 8])
+@pytest.mark.parametrize("parts", [2, 3, 4, 8])
 def test_split_matches_plain(batch, sq, sk, parts):
     q, k, v, s, cu_q, cu_k, mq, mk = _inputs(batch, sq, sk)
     o0, l0 = _plain(q, k, v, s, cu_q, cu_k, mq, mk)
@@ -174,6 +174,23 @@ def test_all_query_rows_can_be_padding(parts):
     )
     assert torch.equal(out, torch.zeros_like(out))
     assert torch.isneginf(lse).all()
+
+
+@pytest.mark.parametrize("invalid", ["stride", "dtype", "shape"])
+def test_provided_output_keeps_raw_validation(invalid, monkeypatch):
+    q, k, v, s, cu_q, cu_k, mq, mk = _inputs(1, 64, 16384)
+    shape = (q.shape[0], H, DV)
+    if invalid == "stride":
+        out = torch.empty((*shape[:2], DV * 2), dtype=torch.bfloat16, device=q.device)[
+            ..., ::2
+        ]
+    elif invalid == "dtype":
+        out = torch.empty(shape, dtype=torch.float32, device=q.device)
+    else:
+        out = torch.empty((*shape[:2], DV - 1), dtype=torch.bfloat16, device=q.device)
+    monkeypatch.setenv("AITER_FMHA_FP8_SPLIT_KV", "2")
+    with pytest.raises(RuntimeError, match="out"):
+        mha.fmha_fwd_fp8_varlen_asm(q, k, v, s, s, s, cu_q, cu_k, mq, mk, out=out)
 
 
 def test_dispatch_and_causal_untouched():

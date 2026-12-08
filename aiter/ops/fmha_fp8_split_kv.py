@@ -88,6 +88,7 @@ def _split_prep_kernel(
     cu_k2,
     B,
     S: tl.constexpr,
+    BS: tl.constexpr,
     BB: tl.constexpr,
     ROW: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -107,7 +108,7 @@ def _split_prep_kernel(
             tl.store(q2 + dst * ROW + o, vals, mask=o < ROW)
     if t == 0:
         ob = tl.arange(0, BB)[:, None]
-        oj = tl.arange(0, S)[None, :]
+        oj = tl.arange(0, BS)[None, :]
         mb = ob < B
         cq = tl.load(cu_q + ob, mask=mb, other=0)
         lqb = tl.load(cu_q + ob + 1, mask=mb, other=0) - cq
@@ -179,7 +180,7 @@ def _split_merge_kernel(
 
 
 try:  # binds a launch's arguments once per shape: an eager prefill call would otherwise wait on the host
-    from aiter.ops.triton._triton_kernels.kimi_delta_attn.fast_launch import fast_launch
+    from aiter.ops.triton.utils.fast_launch import fast_launch
 
     _split_prep_kernel = fast_launch(_split_prep_kernel)
     _split_merge_kernel = fast_launch(_split_merge_kernel)
@@ -241,6 +242,7 @@ def fmha_fwd_fp8_varlen_asm_split(
         cu_k2=cu_k2,
         B=B,
         S=S,
+        BS=triton.next_power_of_2(S),
         BB=BB,
         ROW=row,
         BLOCK=triton.next_power_of_2(row),
