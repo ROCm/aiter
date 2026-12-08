@@ -796,6 +796,59 @@ void fused_allreduce_rmsnorm_quant_lamport(fptr_t _fa,
                                      quant);
 }
 
+void fused_allreduce_attn_res_lamport(fptr_t _fa,
+                                      const aiter_tensor_t& inp,
+                                      const aiter_tensor_t& blocks,
+                                      const aiter_tensor_t& norm_weight,
+                                      const aiter_tensor_t& qk_weight,
+                                      const aiter_tensor_t& out,
+                                      int64_t prefix_ptr,
+                                      int64_t ar_out_ptr,
+                                      int64_t out_norm_weight_ptr,
+                                      int64_t scale_ptr,
+                                      int64_t num_blocks,
+                                      int64_t block_write_idx,
+                                      double eps,
+                                      double out_eps,
+                                      double quant_max,
+                                      int64_t packs_per_thread)
+{
+    const int hidden   = (int)norm_weight.numel();
+    const int64_t rows = inp.numel() / hidden;
+    if(!inp.is_contiguous() || !out.is_contiguous() || out.numel() != inp.numel() ||
+       qk_weight.numel() != norm_weight.numel() || blocks.stride(-1) != 1 ||
+       (prefix_ptr == 0 && ar_out_ptr == 0) || (scale_ptr != 0) != (out.dtype() == AITER_DTYPE_fp8))
+        throw std::runtime_error("fused_allreduce_attn_res_lamport: bad operands");
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+#define RUN_LAMPORT_ATTN_RES(T, OutT)                                                     \
+    fa->fused_allreduce_attn_res_lamport<T, OutT>(                                        \
+        stream, reinterpret_cast<const T*>(inp.data_ptr()), reinterpret_cast<T*>(prefix_ptr), \
+        reinterpret_cast<T*>(ar_out_ptr), reinterpret_cast<T*>(blocks.data_ptr()),        \
+        blocks.stride(0), reinterpret_cast<const T*>(norm_weight.data_ptr()),             \
+        reinterpret_cast<const T*>(qk_weight.data_ptr()),                                 \
+        reinterpret_cast<const T*>(out_norm_weight_ptr), reinterpret_cast<OutT*>(out.data_ptr()), \
+        reinterpret_cast<float*>(scale_ptr), rows, hidden, (int)num_blocks, (int)block_write_idx, \
+        (float)eps, (float)out_eps, (float)quant_max, (int)packs_per_thread)
+#define LAMPORT_ATTN_RES_DISPATCH(T)              \
+    if(scale_ptr == 0)                            \
+        RUN_LAMPORT_ATTN_RES(T, T);               \
+    else                                          \
+        RUN_LAMPORT_ATTN_RES(T, opus::fp8_t);     \
+    break
+    switch(inp.dtype())
+    {
+    case AITER_DTYPE_fp16: LAMPORT_ATTN_RES_DISPATCH(opus::fp16_t);
+    case AITER_DTYPE_bf16: LAMPORT_ATTN_RES_DISPATCH(opus::bf16_t);
+    default:
+        throw std::runtime_error(
+            "fused_allreduce_attn_res_lamport only supports float16 and bfloat16");
+    }
+#undef LAMPORT_ATTN_RES_DISPATCH
+#undef RUN_LAMPORT_ATTN_RES
+}
+
 void allreduce_add_lamport(fptr_t _fa,
                            const aiter_tensor_t& inp,
                            const aiter_tensor_t& other,

@@ -56,6 +56,12 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("_fa"), py::arg("inp"), py::arg("res_inp"), py::arg("res_out"),
           py::arg("out"), py::arg("scale_out"), py::arg("w"), py::arg("eps"),
           py::arg("gemma_norm") = false, py::arg("bf16_out_ptr") = 0);
+    m.def("fused_allreduce_attn_res_lamport", &aiter::fused_allreduce_attn_res_lamport,
+          py::arg("_fa"), py::arg("inp"), py::arg("blocks"), py::arg("norm_weight"),
+          py::arg("qk_weight"), py::arg("out"), py::arg("prefix_ptr"), py::arg("ar_out_ptr"),
+          py::arg("out_norm_weight_ptr"), py::arg("scale_ptr"), py::arg("num_blocks"),
+          py::arg("block_write_idx"), py::arg("eps"), py::arg("out_eps"),
+          py::arg("quant_max"), py::arg("packs_per_thread") = 0);
     m.def("allreduce_add_lamport", &aiter::allreduce_add_lamport,
           py::arg("_fa"), py::arg("inp"), py::arg("other"), py::arg("out"));
     m.def("allreduce_lamport", &aiter::allreduce_lamport,

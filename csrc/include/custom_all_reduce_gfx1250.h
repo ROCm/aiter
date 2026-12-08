@@ -105,6 +105,25 @@ void fused_allreduce_rmsnorm_quant_lamport(fptr_t _fa,
                                            double eps,
                                            bool gemma_norm,
                                            int64_t bf16_out_ptr);
+// Lamport one-shot all-reduce of inp fused with AttnRes, on the
+// init_lamport_ar_rms inbox: the optional operands as pointers (0: none), out FP8
+// with a scale_ptr (one FP32 a row), else inp's dtype.
+void fused_allreduce_attn_res_lamport(fptr_t _fa,
+                                      const aiter_tensor_t& inp,
+                                      const aiter_tensor_t& blocks,
+                                      const aiter_tensor_t& norm_weight,
+                                      const aiter_tensor_t& qk_weight,
+                                      const aiter_tensor_t& out,
+                                      int64_t prefix_ptr,
+                                      int64_t ar_out_ptr,
+                                      int64_t out_norm_weight_ptr,
+                                      int64_t scale_ptr,
+                                      int64_t num_blocks,
+                                      int64_t block_write_idx,
+                                      double eps,
+                                      double out_eps,
+                                      double quant_max,
+                                      int64_t packs_per_thread);
 // Lamport one-shot all-reduce of inp + other on the init_lamport_ar_rms inbox.
 void allreduce_add_lamport(fptr_t _fa,
                            const aiter_tensor_t& inp,

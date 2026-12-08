@@ -1783,6 +1783,405 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
 }
 
 // ---------------------------------------------------------------------------
+// Lamport one-shot all-reduce fused with AttnRes (Kimi attention residuals)
+// ---------------------------------------------------------------------------
+/*
+ * d = the all-reduce of input (rank-order fp32 sum, one rounding, as
+ * lamport_ar_rmsnorm_gfx1250), then the AttnRes of attn_res_gluon.attn_res with
+ * delta d: p = T(prefix + d) (p = d without a prefix), the softmax over the
+ * logits of p and the nb block rows (RMS-normed dot with norm_weight *
+ * qk_weight), the mix of p and the rows, its RMSNorm with out_norm_weight, and
+ * the T output or its per-token FP8 quant (no RMSNorm when out_norm_weight
+ * is null). p goes to prefix (in place), to
+ * ar_out without a prefix, and to block row widx when widx >= 0; with a prefix
+ * ar_out (unless null) gets d.
+ *
+ * Same inbox, round counters and protocol as lamport_ar_rmsnorm_gfx1250 in row
+ * mode: a block a row, thread t owns packs t + k * block. The prefix, block
+ * rows and weights are loaded while the peers' packs are in flight.
+ */
+constexpr int kLamportAttnResMaxBlocks = 8;
+
+template <typename T, typename OutT, int ngpus, int MAX_THREADS, int PACKS>
+__global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
+    const T* __restrict__ input,
+    uint32_t* __restrict__ round_counter, // [2][slot / 32] tx, rx, as lamport_ar_rmsnorm_gfx1250
+    int slot,
+    int meta, // rank | nb << 8 | (widx + 1) << 16
+    void* p0,
+    void* p1,
+    void* p2,
+    void* p3,
+    int hidden,
+    int has_prefix,
+    T* __restrict__ prefix,
+    T* __restrict__ ar_out,
+    T* __restrict__ blocks,
+    int64_t block_stride,
+    const T* __restrict__ norm_weight,
+    const T* __restrict__ qk_weight,
+    float* __restrict__ scale_out, // FP8 only
+    OutT* __restrict__ output,
+    const T* __restrict__ out_norm_weight,
+    float eps,
+    float out_eps,
+    float quant_max,
+    void* p4,
+    void* p5,
+    void* p6,
+    void* p7)
+{
+    // the Gluon kernel's adds and multiplies stay unfused; its fmas are fmaf here
+#pragma clang fp contract(off)
+    static_assert(sizeof(T) == 2, "sentinel 0xffff is only defined for 2-byte dtypes");
+    constexpr bool QUANT    = !std::is_same_v<T, OutT>;
+    constexpr int pack_size = 16 / sizeof(T);
+    constexpr int NBM       = kLamportAttnResMaxBlocks;
+    constexpr int NSTAT     = 2 + 2 * NBM;
+    using P                 = typename opus::vector_t<T, pack_size>;
+    union pack
+    {
+        P data;
+        lamport_u32x4 i;
+    };
+    // 16B loads and stores off a uniform base (SGPRs) and a 32-bit byte offset:
+    // 64-bit per-lane addresses of the block rows spilled
+    auto ld = [](const void* base, int off) {
+        pack v;
+#if AITER_GFX1250_HAVE_B128
+        v.i = __builtin_amdgcn_raw_buffer_load_b128(
+            __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(base), 0, 0x7fffffff, 0), off, 0, 0);
+#else
+        v.data = *reinterpret_cast<const P*>(static_cast<const char*>(base) + off);
+#endif
+        return v.data;
+    };
+    auto st16 = [](void* base, int off, P x) {
+        pack v;
+        v.data = x;
+#if AITER_GFX1250_HAVE_B128
+        __builtin_amdgcn_raw_buffer_store_b128(
+            v.i, __builtin_amdgcn_make_buffer_rsrc(base, 0, 0x7fffffff, 0), off, 0, 0);
+#else
+        *reinterpret_cast<P*>(static_cast<char*>(base) + off) = x;
+#endif
+    };
+    const int rank = meta & 0xff;
+    const int nb   = (meta >> 8) & 0xff;
+    const int widx = (meta >> 16) - 1;
+
+    void* const all[8] = {p0, p1, p2, p3, p4, p5, p6, p7};
+    char* own          = static_cast<char*>(all[0]);
+#pragma unroll
+    for(int g = 1; g < ngpus; ++g)
+        own = g == rank ? static_cast<char*>(all[g]) : own;
+
+    const int row_packs        = hidden / pack_size;
+    const int block            = row_packs / PACKS;
+    const int row              = blockIdx.x;
+    const int tid0             = row * row_packs + threadIdx.x;
+    uint32_t* const rx_counter = round_counter + slot / kLamportWave;
+    const lamport_u32x4 sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+
+    int tid[PACKS];
+    uint32_t round[PACKS];
+    pack local[PACKS];
+#pragma unroll
+    for(int k = 0; k < PACKS; ++k)
+    {
+        tid[k]         = tid0 + k * block;
+        const int wave = __builtin_amdgcn_readfirstlane(tid[k] / kLamportWave);
+        round[k]       = round_counter[wave];
+        local[k].data  = reinterpret_cast<const P*>(input)[tid[k]];
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            local[k].i[j] = lamportCanonicalize(local[k].i[j]);
+    }
+#pragma unroll
+    for(int k = 0; k < PACKS; ++k)
+#pragma unroll
+        for(int g = 0; g < ngpus; ++g)
+            if(g != rank)
+                lamport_store_sys(
+                    lamport_slot(all[g], round[k], rank, ngpus, slot), tid[k], local[k].i);
+    lamport_kernarg_wait();
+
+    // local operands, loaded before the wait
+    T* const brow    = blocks + row * block_stride;
+    T* const prow    = has_prefix ? prefix + (int64_t)row * hidden : nullptr;
+    T* const arow    = ar_out != nullptr ? ar_out + (int64_t)row * hidden : nullptr;
+    const int hbytes = hidden * (int)sizeof(T);
+    P pre[PACKS], nw[PACKS], qw[PACKS], ow[PACKS], bv[NBM][PACKS];
+#pragma unroll
+    for(int k = 0; k < PACKS; ++k)
+    {
+        const int c = (threadIdx.x + k * block) * 16;
+        if(has_prefix)
+            pre[k] = ld(prow, c);
+        nw[k] = ld(norm_weight, c);
+        qw[k] = ld(qk_weight, c);
+        if(out_norm_weight != nullptr)
+            ow[k] = ld(out_norm_weight, c);
+        // rows past nb are zeros: their statistics are 0 and their weight 0
+#pragma unroll
+        for(int r = 0; r < NBM; ++r)
+            bv[r][k] = r < nb ? ld(brow, r * hbytes + c) : P{};
+    }
+
+    pack scratch[PACKS][ngpus - 1];
+    bool pending;
+    do
+    {
+        asm volatile("" ::: "memory");
+#pragma unroll
+        for(int k = 0; k < PACKS; ++k)
+#pragma unroll
+            for(int i = 0; i < ngpus - 1; ++i)
+            {
+                const int g     = (rank + 1 + i) % ngpus;
+                scratch[k][i].i =
+                    lamport_load_sys(lamport_slot(own, round[k], g, ngpus, slot), tid[k]);
+            }
+        __builtin_amdgcn_sched_barrier(0);
+        uint32_t m = 0;
+#pragma unroll
+        for(int k = 0; k < PACKS; ++k)
+#pragma unroll
+            for(int i = 0; i < ngpus - 1; ++i)
+#pragma unroll
+                for(int j = 0; j < 4; ++j)
+                    m |= lamportSentinelMask(scratch[k][i].i[j]);
+        pending = m != 0;
+    } while(pending);
+
+    // the inbox is read: re-arm and advance the rounds before the epilogue
+#pragma unroll
+    for(int k = 0; k < PACKS; ++k)
+    {
+        const uint32_t rearm = (round[k] + 2) % kLamportBuffers;
+#pragma unroll
+        for(int g = 0; g < ngpus; ++g)
+            if(g != rank)
+                lamport_store_sys(lamport_slot(own, rearm, g, ngpus, slot), tid[k], sentinel);
+    }
+    if(threadIdx.x % kLamportWave == 0)
+    {
+#pragma unroll
+        for(int k = 0; k < PACKS; ++k)
+        {
+            const uint32_t next                  = (round[k] + 1) % kLamportBuffers;
+            round_counter[tid[k] / kLamportWave] = next;
+            rx_counter[tid[k] / kLamportWave]    = next;
+        }
+    }
+
+    // p, its stores, and the per-thread partials of the logits
+    float x[PACKS][pack_size];
+    float st[NSTAT]; // dot_p, sq_p, then dot_b, sq_b of each row
+#pragma unroll
+    for(int s = 0; s < NSTAT; ++s)
+        st[s] = 0.f;
+#pragma unroll
+    for(int k = 0; k < PACKS; ++k)
+    {
+        float acc[pack_size];
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+            acc[j] = 0.f;
+#pragma unroll
+        for(int g = 0; g < ngpus; ++g)
+        {
+            const int at = (g - rank - 1 + ngpus) % ngpus;
+            P v          = local[k].data;
+#pragma unroll
+            for(int i = 0; i < ngpus - 1; ++i)
+                v = at == i ? scratch[k][i].data : v;
+#pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                acc[j] += upcast_s(v[j]);
+        }
+        P d, p;
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+        {
+            d[j] = downcast_s<T>(acc[j]);
+            p[j] = has_prefix ? downcast_s<T>(upcast_s(pre[k][j]) + upcast_s(d[j])) : d[j];
+        }
+        const int c = (threadIdx.x + k * block) * 16;
+        if(has_prefix)
+            st16(prow, c, p);
+        if(arow != nullptr)
+            st16(arow, c, has_prefix ? d : p);
+        if(widx >= 0)
+            st16(brow, widx * hbytes + c, p);
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+        {
+            x[k][j]       = upcast_s(p[j]);
+            const float w = upcast_s(nw[k][j]) * upcast_s(qw[k][j]);
+            st[0]         = fmaf(x[k][j], w, st[0]);
+            st[1]         = fmaf(x[k][j], x[k][j], st[1]);
+#pragma unroll
+            for(int r = 0; r < NBM; ++r)
+            {
+                const float b = upcast_s(bv[r][k][j]);
+                st[2 + 2 * r] = fmaf(b, w, st[2 + 2 * r]);
+                st[3 + 2 * r] = fmaf(b, b, st[3 + 2 * r]);
+            }
+        }
+    }
+
+    // row sums of the statistics: wave butterflies, then every wave adds the
+    // waves' partials in wave order
+    __shared__ float partial[NSTAT][32];
+    __shared__ float partial_o[32];
+    __shared__ uint32_t amax_bits;
+    const int lane  = threadIdx.x % kLamportWave;
+    const int wv    = threadIdx.x / kLamportWave;
+    const int waves = block / kLamportWave;
+    const float inv_h = (float)(1.0 / hidden);
+    if(QUANT && threadIdx.x == 0)
+        amax_bits = 0;
+    float e_p = 1.f, e_b[NBM];
+    if(nb > 0)
+    {
+#pragma unroll
+        for(int s = 0; s < NSTAT; ++s)
+        {
+            const float v = lamport_wave_sum(st[s]);
+            if(lane == 0)
+                partial[s][wv] = v;
+        }
+        lamport_lds_barrier();
+#pragma unroll
+        for(int s = 0; s < NSTAT; ++s)
+        {
+            float r = partial[s][0];
+            for(int g = 1; g < waves; ++g)
+                r += partial[s][g];
+            st[s] = r;
+        }
+        // the softmax of the Gluon kernel, lane-local
+        const float logit_p = st[0] * rsqrtf(st[1] * inv_h + eps);
+        float m             = logit_p;
+        float lb[NBM];
+#pragma unroll
+        for(int r = 0; r < NBM; ++r)
+            if(r < nb)
+            {
+                lb[r] = st[2 + 2 * r] * rsqrtf(st[3 + 2 * r] * inv_h + eps);
+                m     = fmaxf(m, lb[r]);
+            }
+        constexpr float log2e = 1.4426950408889634f;
+        e_p                   = exp2f((logit_p - m) * log2e);
+        float den             = 0.f;
+#pragma unroll
+        for(int r = 0; r < NBM; ++r)
+        {
+            e_b[r] = r < nb ? exp2f((lb[r] - m) * log2e) : 0.f;
+            den += e_b[r];
+        }
+        const float rden = 1.f / (den + e_p);
+        e_p              = e_p * rden;
+#pragma unroll
+        for(int r = 0; r < NBM; ++r)
+            e_b[r] = e_b[r] * rden;
+    }
+
+    // the mix and its RMSNorm
+    float sq_o = 0.f;
+#pragma unroll
+    for(int k = 0; k < PACKS; ++k)
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+        {
+            float mc = x[k][j];
+            if(nb > 0)
+            {
+                mc = mc * e_p;
+#pragma unroll
+                for(int r = 0; r < NBM; ++r)
+                {
+                    // a fresh bf16 -> fp32 here, so the stats pass's fp32 rows
+                    // are not kept live (they spilled); fp16 converts as usual
+                    float b;
+                    if constexpr(std::is_same_v<T, opus::bf16_t>)
+                    {
+                        const uint32_t u = __builtin_bit_cast(uint16_t, bv[r][k][j]);
+                        uint32_t o;
+                        asm volatile("v_lshlrev_b32 %0, 16, %1" : "=v"(o) : "v"(u));
+                        b = __builtin_bit_cast(float, o);
+                    }
+                    else
+                        b = upcast_s(bv[r][k][j]);
+                    mc = r < nb ? fmaf(b, e_b[r], mc) : mc;
+                }
+            }
+            sq_o    = fmaf(mc, mc, sq_o);
+            x[k][j] = mc;
+        }
+    {
+        const float v = lamport_wave_sum(sq_o);
+        if(lane == 0)
+            partial_o[wv] = v;
+    }
+    lamport_lds_barrier();
+    float so = partial_o[0];
+    for(int g = 1; g < waves; ++g)
+        so += partial_o[g];
+    const float rstd = rsqrtf(so * inv_h + out_eps);
+
+    P o[PACKS];
+    uint32_t a = 0;
+#pragma unroll
+    for(int k = 0; k < PACKS; ++k)
+    {
+        float amax = 0.f;
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+        {
+            o[k][j] = downcast_s<T>(out_norm_weight != nullptr
+                                        ? x[k][j] * rstd * upcast_s(ow[k][j])
+                                        : x[k][j]);
+            amax    = fmaxf(amax, fabsf(upcast_s(o[k][j])));
+        }
+        const uint32_t b = __builtin_bit_cast(uint32_t, amax);
+        a                = a > b ? a : b;
+        if constexpr(!QUANT)
+            st16(output + (int64_t)row * hidden, (threadIdx.x + k * block) * 16, o[k]);
+    }
+    if constexpr(QUANT)
+    {
+        // the per-token quant of the Gluon kernel: scale = max(amax, 1e-10) /
+        // max, rscale = 1 / scale, clamp, convert
+        a = lamport_wave_max_bits(a);
+        if(lane == 0)
+            __hip_atomic_fetch_max(&amax_bits, a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+        lamport_lds_barrier();
+        const float scale  = fmaxf(__builtin_bit_cast(float, amax_bits), 1e-10f) * (1.f / quant_max);
+        const float rscale = 1.f / scale;
+#pragma unroll
+        for(int k = 0; k < PACKS; ++k)
+        {
+            opus::vector_t<OutT, pack_size> q;
+#pragma unroll
+            for(int j = 0; j < pack_size; j += 2)
+            {
+                const float qa =
+                    fminf(fmaxf(upcast_s(o[k][j]) * rscale, -quant_max), quant_max);
+                const float qb =
+                    fminf(fmaxf(upcast_s(o[k][j + 1]) * rscale, -quant_max), quant_max);
+                reinterpret_cast<uint16_t*>(&q)[j / 2] =
+                    __builtin_amdgcn_cvt_pk_fp8_f32(qa, qb, 0, false);
+            }
+            reinterpret_cast<opus::vector_t<OutT, pack_size>*>(output)[tid[k]] = q;
+        }
+        if(threadIdx.x == 0)
+            scale_out[row] = scale;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Lamport one-shot all-reduce, of input or of input + other (2-byte dtypes)
 // ---------------------------------------------------------------------------
 /*
@@ -2547,6 +2946,68 @@ struct LamportArRms
 #undef LAUNCH_LAMPORT_RMS
 #undef LAUNCH_LAMPORT_RMS_PK
 #undef LAMPORT_RMS_ARGS
+    }
+
+    // Lamport all-reduce + AttnRes (see lamport_ar_attn_res_gfx1250): a block a
+    // row of packs_per_thread packs a thread (1 or 2; 0 picks 1 up to 64 rows)
+    template <typename T, typename OutT>
+    void run_attn_res(hipStream_t stream,
+                      const T* input,
+                      T* prefix,
+                      T* ar_out,
+                      T* blocks,
+                      int64_t block_stride,
+                      const T* norm_weight,
+                      const T* qk_weight,
+                      const T* out_norm_weight,
+                      OutT* output,
+                      float* scale_out,
+                      int64_t rows,
+                      int hidden,
+                      int nb,
+                      int widx,
+                      float eps,
+                      float out_eps,
+                      float quant_max,
+                      int packs_per_thread)
+    {
+        constexpr int pack_size = 16 / sizeof(T);
+        if(hidden <= 0 || hidden % (pack_size * kLamportWave * 2) != 0 ||
+           hidden / pack_size > kLamportRowMaxThreads)
+            throw std::runtime_error("lamport allreduce attn_res: hidden must be a multiple of " +
+                                     std::to_string(pack_size * kLamportWave * 2) +
+                                     " and at most " +
+                                     std::to_string(pack_size * kLamportRowMaxThreads));
+        if(nb < 0 || nb > kLamportAttnResMaxBlocks || widx >= 254)
+            throw std::runtime_error("lamport allreduce attn_res: at most " +
+                                     std::to_string(kLamportAttnResMaxBlocks) + " blocks");
+        const int row_packs = hidden / pack_size;
+        const int64_t packs = rows * row_packs;
+        if(packs > slot)
+            throw std::runtime_error("lamport allreduce attn_res: " + std::to_string(packs * 16) +
+                                     "B exceeds the inbox cap of " +
+                                     std::to_string((int64_t)slot * 16) + "B");
+        if(packs == 0)
+            return;
+        const int pk = packs_per_thread > 0 ? packs_per_thread : (rows <= 64 ? 1 : 2);
+        const int meta = rank | (nb << 8) | ((widx + 1) << 16);
+#define LAUNCH_LAMPORT_ATTN_RES_PK(NG, PK)                                                      \
+    lamport_ar_attn_res_gfx1250<T, OutT, NG, (kLamportRowMaxThreads / PK + 31) / 32 * 32, PK>   \
+        <<<(int)rows, row_packs / PK, 0, stream>>>(input, d_round, slot, meta, peers.ptrs[0],   \
+                                                  peers.ptrs[1], peers.ptrs[2], peers.ptrs[3],  \
+                                                  hidden, prefix != nullptr, prefix, ar_out,    \
+                                                  blocks, block_stride, norm_weight, qk_weight, \
+                                                  scale_out, output, out_norm_weight, eps,      \
+                                                  out_eps, quant_max, peers.ptrs[4],            \
+                                                  peers.ptrs[5], peers.ptrs[6], peers.ptrs[7])
+#define LAUNCH_LAMPORT_ATTN_RES(NG)                \
+    if(pk == 2)                                    \
+        LAUNCH_LAMPORT_ATTN_RES_PK(NG, 2);         \
+    else                                           \
+        LAUNCH_LAMPORT_ATTN_RES_PK(NG, 1);
+        DISPATCH_NGPUS_1250(world_size, LAUNCH_LAMPORT_ATTN_RES);
+#undef LAUNCH_LAMPORT_ATTN_RES
+#undef LAUNCH_LAMPORT_ATTN_RES_PK
     }
 
     // Block size of a call of packs: small blocks spread a decode-size call
@@ -3490,6 +3951,37 @@ public:
         lamport_->run<T, OutT, QUANT_KIND>(stream, input, residual_inp, residual_out, output,
                                            weight, scale_out, bf16_out, eps, tokens, hidden,
                                            gemma_norm);
+    }
+
+    // Lamport all-reduce of input + AttnRes on the same inbox, see lamport_ar_attn_res_gfx1250.
+    template <typename T, typename OutT>
+    void fused_allreduce_attn_res_lamport(hipStream_t stream,
+                                          const T* input,
+                                          T* prefix,
+                                          T* ar_out,
+                                          T* blocks,
+                                          int64_t block_stride,
+                                          const T* norm_weight,
+                                          const T* qk_weight,
+                                          const T* out_norm_weight,
+                                          OutT* output,
+                                          float* scale_out,
+                                          int64_t rows,
+                                          int hidden,
+                                          int nb,
+                                          int widx,
+                                          float eps,
+                                          float out_eps,
+                                          float quant_max,
+                                          int packs_per_thread)
+    {
+        if(!lamport_)
+            throw std::runtime_error("fused_allreduce_attn_res_lamport: call init_lamport_ar_rms "
+                                     "first");
+        lamport_->run_attn_res<T, OutT>(stream, input, prefix, ar_out, blocks, block_stride,
+                                        norm_weight, qk_weight, out_norm_weight, output,
+                                        scale_out, rows, hidden, nb, widx, eps, out_eps,
+                                        quant_max, packs_per_thread);
     }
 
     // Lamport all-reduce of input + other on the same inbox, see lamport_ar_1shot_gfx1250.
