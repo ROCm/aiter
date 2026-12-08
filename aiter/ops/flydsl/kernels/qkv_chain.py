@@ -28,7 +28,7 @@ ROT = 64
 COOP_ROWS = (1, 64)
 
 
-SPLIT_ROWS = _splitk.ROWS  # (65, 128): split-3 GEMM launch + reduce-insert launch
+SPLIT_ROWS = _splitk.ROWS  # (65, 512): split-K GEMM launch + reduce-insert launch
 
 
 def supported(m: int) -> bool:
@@ -37,23 +37,34 @@ def supported(m: int) -> bool:
 
 # The rows where the shuffled activation pays: measured (gfx950, one GPU, cold cache) the chain's QKV kernel row vs
 # shuffled at m 8 / 16 / 32 / 64: 6.44 / 6.38, 7.00 / 6.56, 7.80 / 7.24, 10.28 / 8.68 us, while the pull AR's
-# shuffled output costs up to ~0.5 us more at 8 rows; from 17 rows (two row tiles) on the pair is faster.
+# shuffled output costs up to ~0.5 us more at 8 rows; from 17 rows (two row tiles) on the pair is faster. The split
+# tier's 129-512 row tiles are measured on the shuffled activation (``mxfp8_gemm_decode_splitk.SHUFFLED_ROWS``).
 SHUFFLED_ROWS = (17, COOP_ROWS[1])
 
 
 def shuffled_activation_preferred(m: int) -> bool:
     """Whether a producer that can write either layout should give the chain ``shuffle=True`` at
     ``m`` rows (the AR + RMSNorm's ``shuffle=True``); the row layout elsewhere."""
-    return SHUFFLED_ROWS[0] <= m <= SHUFFLED_ROWS[1]
+    return (
+        SHUFFLED_ROWS[0] <= m <= SHUFFLED_ROWS[1]
+        or _splitk.SHUFFLED_ROWS[0] <= m <= _splitk.SHUFFLED_ROWS[1]
+    )
 
 
 def supported_split(m: int) -> bool:
     return _splitk.supported(m)
 
 
-def chain_supported(m: int) -> bool:
-    """Rows 1-128 are served by ``qkv_chain_insert``."""
-    return supported(m) or supported_split(m)
+def chain_supported(m: int, shuffle: bool = False) -> bool:
+    """Whether ``qkv_chain_insert`` serves (and beats the plain path at) ``m`` rows of this activation layout: 1-128
+    row-major rows; 1-64 and 129-512 shuffled ones (``shuffle=True``). The 129-512 row tiles are measured on, and only
+    pay with, the shuffled activation: a row-major one there is slower than the plain path at 384-512 rows.
+    """
+    if supported(m):
+        return True
+    if shuffle:
+        return _splitk.SHUFFLED_ROWS[0] <= m <= _splitk.SHUFFLED_ROWS[1]
+    return supported_split(m) and m < _splitk.SHUFFLED_ROWS[0]
 
 
 @capture_scoped_cache
@@ -318,14 +329,29 @@ def qkv_chain_split_insert(
     num_kv_heads: int = 1,
     num_index_heads: int = 1,
     eps: float,
-    ks: int = _splitk.KS,
-    cfg: tuple[int, int, bool, bool] | None = None,
+    ks: int | None = None,
+    cfg: tuple | None = None,
+    shuffle: bool = False,
 ) -> None:
-    """65-128 rows in two launches: the split-3 decode GEMM (fp32 K-third slabs) and ``qkv_reduce_insert`` (sum, bf16
-    round, norm, RoPE, NVFP4 K / V / index-K inserts). Bitwise the unfused split-3 chain.
+    """65-512 rows in two launches: the split-K decode GEMM (``ks`` fp32 K-part slabs; ``ks`` / ``cfg`` None: the row
+    table's, ``mxfp8_gemm_decode_splitk.row_plan``) and ``qkv_reduce_insert`` (sum, bf16 round, norm, RoPE, NVFP4 K / V
+    / index-K inserts). Bitwise the unfused split-K chain. ``shuffle`` as ``qkv_chain_cooperative_insert``'s (the same
+    bytes either way; the shuffled activation is what the 129-512 row tiles are measured on, and only rows 129-512 take
+    it).
     """
     if not supported_split(m):
         raise ValueError(f"qkv split chain: {m} rows outside {SPLIT_ROWS}")
+    if shuffle and not _splitk.SHUFFLED_ROWS[0] <= m <= _splitk.SHUFFLED_ROWS[1]:
+        raise ValueError(
+            f"qkv chain: the split tier takes the shuffled activation at {_splitk.SHUFFLED_ROWS} rows, got {m}"
+        )
+    if shuffle and not (
+        activation.shape[0] >= -(-m // 16) * 16
+        and activation_scale.numel() >= -(-m // 32) * 32 * (K // 32)
+    ):
+        raise ValueError(
+            "qkv chain: shuffled activation needs ceil16(m) code rows and ceil32(m) scale rows"
+        )
     _validate(
         m, activation, activation_scale, weight, weight_scale, q_norm_weight,
         k_norm_weight, index_q_norm_weight, index_k_norm_weight, cos_sin_cache,
@@ -333,12 +359,14 @@ def qkv_chain_split_insert(
         k_scale, v_scale, q_out, index_q_out, num_heads, num_kv_heads,
         num_index_heads, eps,
     )  # fmt: skip
-    # the split-3 GEMM on row-major activation codes / scales (#8610: ``mxfp8_gemm_decode_splitk`` takes row-major A only)
+    if ks is None:
+        ks = _splitk.row_ks(m) if cfg is None else _splitk.KS
     dev = activation.device
     with torch.cuda.device(dev):
         slab = _splitk.mxfp8_gemm_decode_splitk(
-            activation, activation_scale, weight, weight_scale, cfg=cfg, ks=ks
-        )
+            activation, activation_scale, weight, weight_scale, cfg=cfg, ks=ks,
+            shuffle=shuffle, rows=m,
+        )  # fmt: skip
         _run_compiled(
             compile_qkv_reduce_insert.lazy(ks),
             slab.data_ptr(),
@@ -368,12 +396,8 @@ def qkv_chain_split_insert(
 
 
 def qkv_chain_insert(*args, **kwargs) -> None:
-    """The QKV front chain at 1-128 decode rows: one launch up to 64 rows, two launches above."""
+    """The QKV front chain at 1-512 decode rows: one launch up to 64 rows, two launches above."""
     m = args[4]
     if supported(m):
         return qkv_chain_cooperative_insert(*args, **kwargs)
-    if kwargs.pop("shuffle", False):
-        raise ValueError(
-            f"qkv chain: the shuffled activation serves {COOP_ROWS} rows, got {m}"
-        )
     return qkv_chain_split_insert(*args, **kwargs)
