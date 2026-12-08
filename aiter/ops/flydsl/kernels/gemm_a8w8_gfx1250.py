@@ -32,6 +32,7 @@ from aiter.ops.flydsl.kernels.splitk_fused_epilogue_gfx1250 import (
     MAX_PARTIAL_VECTORS,
     UNROLL,
     emit_fused_splitk_epilogue,
+    emit_register_splitk_epilogue,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
@@ -99,7 +100,12 @@ def launch_gemm_a8w8(
     situ_beta: Constexpr[float] = 1.0,
     situ_linear_beta: Constexpr[float] = 0.0,
     situ_scale_transposed: Constexpr[bool] = True,
+    reg_splitk: Constexpr[bool] = False,
 ):
+    # reg_splitk: the K splits of a tile form the cluster (grid.z) and reduce
+    # from their accumulator registers through arg_c (FP32 scratch, see
+    # emit_register_splitk_epilogue) into arg_out. Nothing is multicast, so the
+    # loop and fence cluster barriers are dropped; only the exchange keeps one.
     # fuse_situ: B is [gate; up] (each N // 2 rows) and the epilogue writes
     # SiTUv2(gate) * up as per-1x128 E8M0 FP8 instead of the bf16 GEMM: arg_out
     # carries the e4m3 [M, ldc] output (ldc = N // 2 at least), arg_scale_out
@@ -181,7 +187,7 @@ def launch_gemm_a8w8(
             f"and a multiple of tile_k/128={tile_k // 128}; got batched={batched}, "
             f"use_cluster={use_cluster}"
         )
-    cluster_k = split_k if fused_splitk else 1
+    cluster_k = split_k if fused_splitk or reg_splitk else 1
     if fuse_situ and not (
         mx128
         and not batched
@@ -199,6 +205,22 @@ def launch_gemm_a8w8(
             "128, an even cluster_n, split_k 1 or 2 (fused in the cluster), and "
             f"tile_m divisible by 2 * split_k; got tile {tile_m}x{tile_n}, cluster_n "
             f"{cluster_n}, split_k {split_k}, fused_splitk {fused_splitk}"
+        )
+    if reg_splitk and not (
+        split_k > 1
+        and not fused_splitk
+        and not batched
+        and not fuse_situ
+        and not fuse_quant_out
+        and use_cluster
+        and cluster_n == 1
+        and (tile_m // m_warp // 16) * (tile_n // n_warp // 16) % split_k == 0
+    ):
+        raise ValueError(
+            "[FlyDSL gfx1250] reg_splitk needs a 2-D split_k > 1 launch whose cluster "
+            "is the K splits alone (cluster_n 1, cluster_m 1 at run time) and "
+            f"split_k dividing the per-wave fragment count; got tile {tile_m}x{tile_n}, "
+            f"waves {m_warp}x{n_warp}, split_k {split_k}, cluster_n {cluster_n}"
         )
     if rank0_splitk and not (fused_splitk and split_k > 1):
         raise ValueError("[FlyDSL gfx1250] rank0_splitk needs fused_splitk")
@@ -347,6 +369,7 @@ def launch_gemm_a8w8(
         + ("_qe" if quad_early else "")
         + ("_nlb" if no_loop_cbar else "")
         + ("_fsk" if fused_splitk else "")
+        + ("_rsk" if reg_splitk else "")
         + ("" if use_cluster else "_plain")
         + ("_mbn" if batched else "")
         + (f"_pre{preload_ks}" if preload else "")
@@ -418,7 +441,7 @@ def launch_gemm_a8w8(
             a_mask, b_mask = compute_mcast_masks_runtime(
                 local_x, local_y, i32_cm_k, cluster_n
             )
-            if const_expr(fused_splitk):
+            if const_expr(fused_splitk or reg_splitk):
                 # Multicast within this K split's plane of the cluster (X, Y, then Z).
                 plane = fx.Int32(rocdl.cluster_workgroup_id_z()) * (
                     i32_cm_k * cluster_n
@@ -1128,7 +1151,9 @@ def launch_gemm_a8w8(
 
         if const_expr(preload):
             preload_scales()
-        if const_expr(use_cluster):
+        # The cluster barriers below guard multicast; a reg_splitk cluster has none.
+        mcast_cluster = use_cluster and not reg_splitk
+        if const_expr(mcast_cluster):
             cluster.cluster_barrier()
         for i in range_constexpr(num_buffers - 1):
             issue(i, i)
@@ -1142,7 +1167,7 @@ def launch_gemm_a8w8(
             pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
             compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
             if (
-                const_expr(use_cluster and not no_loop_cbar)
+                const_expr(mcast_cluster and not no_loop_cbar)
                 and (kt + cbar_lag) % num_buffers == num_buffers - 1
             ):
                 cluster.cluster_barrier()
@@ -1160,9 +1185,32 @@ def launch_gemm_a8w8(
         accs = None
         if const_expr(is_mxscale):
             accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
-        pipeline_fence(outstanding=0, use_cluster=use_cluster)
+        pipeline_fence(outstanding=0, use_cluster=mcast_cluster)
         if const_expr(not is_mxscale):
             accs = epilogue_apply_ptpc_scale(scale_regs)
+        if const_expr(reg_splitk):
+            emit_register_splitk_epilogue(
+                elem=out_elem,
+                accs=accs,
+                wmma_n_rep=wmma_n_rep,
+                tid=tid,
+                block=block,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                wmb=wmb,
+                wnb=wnb,
+                lane16=lane16,
+                kgrp=kgrp,
+                partials=arg_c,
+                out=arg_out_k,
+                c_off=blk_m64 * ldc64 + blk_n64,
+                ldc64=ldc64,
+                mn_oob=mn_oob,
+                split_k=split_k,
+                split_idx=bid_z,
+                flat_tile=fx.Int64(bid_y) * fx.Int64(fx.grid_dim.x) + fx.Int64(bid_x),
+            )
+            return
         if const_expr(rank0_splitk):
             # Splits publish FP32 fragments in accumulator order; split 0 sums them.
             vec = 4

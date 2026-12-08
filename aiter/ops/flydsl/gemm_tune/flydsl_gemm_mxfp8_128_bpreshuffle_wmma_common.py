@@ -18,6 +18,7 @@ from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
     fused_splitk_ok,
     k128_sweep_tile_supported,
     rank0_splitk_ok,
+    reg_splitk_ok,
 )
 from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
     WMMA_NAME_PREFIX as NAME_PREFIX,
@@ -48,6 +49,7 @@ _CLUSTER_OPTS = ((1, 1),)
 _SPLIT_K = (1, 2, 4, 8)
 # Fused split_k the row-stripe epilogue lacks: split 0 of a tile sums the splits.
 _RANK0_SPLIT_K = (3, 5, 6, 7, 10, 12, 14, 16)
+_REG_SPLIT_K = (2, 3, 4, 6, 8)
 
 _COMPUTE_PROFILES = (
     (256, 256, 128, 2, 2, 4),
@@ -127,6 +129,8 @@ class WmmaKernelInstance:
     # Opt-in schedules: _qe (quadrant early loads), _nlb (no in-loop cluster barrier).
     quad_early: bool = False
     no_loop_cbar: bool = False
+    # _rsk: split-K reduced from the accumulator registers (cluster = the K splits).
+    reg_splitk: bool = False
 
     def name_for(self, a_preshuffle: bool = False) -> str:
         return (
@@ -137,6 +141,7 @@ class WmmaKernelInstance:
             + ("_qe" if self.quad_early else "")
             + ("_nlb" if self.no_loop_cbar else "")
             + ("_fsk" if self.fused_splitk else "")
+            + ("_rsk" if self.reg_splitk else "")
             + ("_apre" if (a_preshuffle or self.a_preshuffle) else "")
             + (f"_ps{self.persistent_n_tiles}" if self.persistent_n_tiles > 1 else "")
         )
@@ -385,6 +390,23 @@ k128_sweep_kernels = {
 }
 
 
+def _reg_splitk_instances():
+    for ki in _generic_instances(
+        ((1, 1),), False, _REG_SPLIT_K, _TILE_M_OPTS + _TILE_M_NPOT
+    ):
+        if reg_splitk_ok(ki.tile_m, ki.tile_n, ki.m_warp, ki.n_warp, 1, 1, ki.split_k):
+            yield replace(ki, reg_splitk=True)
+
+
+# Register split-K twins of the generic kernel, numbered after the sweep kernels so
+# no earlier kernelId moves.
+reg_splitk_kernels = dict(
+    enumerate(
+        _reg_splitk_instances(), start=len(kernels_list) + len(k128_sweep_kernels)
+    )
+)
+
+
 def kernel_fits_shape(
     ki: WmmaKernelInstance, M: int, N: int, K: int, n_tail: bool = False
 ) -> bool:
@@ -410,6 +432,21 @@ def kernel_fits_shape(
 
     # Row pairs need both rows, so an odd M has no valid pairing.
     if ki.a_preshuffle and M % 2 != 0:
+        return False
+
+    if ki.reg_splitk and (
+        is_compute_kernel(ki)
+        or ki.fused_splitk
+        or not reg_splitk_ok(
+            ki.tile_m,
+            ki.tile_n,
+            ki.m_warp,
+            ki.n_warp,
+            ki.cluster_m,
+            ki.cluster_n,
+            ki.split_k,
+        )
+    ):
         return False
 
     # Fused split-K: the row-stripe epilogue where it fits, else rank 0 (generic only).
