@@ -25,9 +25,10 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl import flydsl_hgemm
 from aiter.ops.flydsl.gemm_a16w16_band import band_stream_config
+from aiter.ops.flydsl.gemm_a16w16_small_m import SMALL_M_ARCHS
 from aiter.ops.flydsl.gemm_kernels import (
     SMALL_M_POLICIES,
     flydsl_hgemm_kernel_name,
@@ -341,6 +342,7 @@ def _small_m_rows():
                     params is not None
                     and params["policy"] in SMALL_M_POLICIES
                     and r["gfx"] == get_gfx_runtime()
+                    and int(r["cu_num"]) == get_cu_num()
                 ):
                     rows.append(
                         (int(r["M"]), int(r["N"]), int(r["K"]), r["kernelName"])
@@ -1661,8 +1663,21 @@ def summarize(title, rows):
     aiter.logger.info("%s summary (markdown):\n%s", title, df.to_markdown(index=False))
 
 
+def _run_small_m_checks():
+    summarize(
+        "small-M hgemm rows (smw / smbm)",
+        [test_hgemm_small_m(*row) for row in _small_m_rows()],
+    )
+    check_small_m_exact_m()
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
+        if get_gfx_runtime() in SMALL_M_ARCHS:
+            # The small-M policies are the only hgemm kernels on this arch.
+            torch.set_default_device("cuda")
+            _run_small_m_checks()
+            return
         aiter.logger.warning(
             "flydsl hgemm unsupported on %s; skipping", get_gfx_runtime()
         )
@@ -1847,11 +1862,7 @@ def main():
         ],
     )
     if get_gfx_runtime() == "gfx950" and dtypes.bf16 in args.dtype:
-        summarize(
-            "small-M hgemm rows (smw / smbm)",
-            [test_hgemm_small_m(*row) for row in _small_m_rows()],
-        )
-        check_small_m_exact_m()
+        _run_small_m_checks()
     check_band_rejects()
     check_hgemm_memory_options()
     check_skinny_rejects()
