@@ -92,6 +92,22 @@ def test_flash_ep8_eplb_epr49_is_tuned():
     assert _select(128, 8192, 49, FLASH).stage1.num_dispatch_cu == 160
 
 
+def test_ready_sweep_only_where_it_was_measured():
+    # The ready-order sweep (Stage1) is on for A8W4 compact EP8 from capacity 4096 a rank, and nowhere else.
+    for mtpr in (4096, 8192, 16384, 32768):
+        for bucket in mc.TOKEN_BUCKETS:
+            if bucket > mtpr:
+                continue
+            on = _select(bucket, mtpr, 49, FLASH).stage1.ready_sweep
+            assert on == (bucket >= 4096), (bucket, mtpr)
+            assert on == _select(bucket, mtpr, 48, FLASH).stage1.ready_sweep
+    # decode capacities, other expert counts and FP4 keep the former schedule
+    assert not _select(512, 32768, 49, FLASH).stage1.ready_sweep
+    assert not _select(256, 256, 49, FLASH).stage1.ready_sweep
+    assert not _select(16384, 32768, 50, FLASH).stage1.ready_sweep
+    assert not _select(16384, 32768, 49, FLASH, mc.ACTIVATION_FP4).stage1.ready_sweep
+
+
 def test_flash_ep8_eplb_epr49_fp4_untouched():
     # The tuner is A8-only and the Flash EP8 row has no FP4 prelude.
     for bucket, mtpr in ((128, 8192), (16384, 32768)):
