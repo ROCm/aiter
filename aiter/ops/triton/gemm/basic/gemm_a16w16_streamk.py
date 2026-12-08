@@ -65,8 +65,11 @@ def _ring_bytes(
     if TRANSPOSE_B:
         b = per_cta_n * (BLOCK_K + 8)
     else:
-        # B keeps one pad of 16 per per-CTA N row; the aliased C store needs that interval
-        b = BLOCK_K * (min(per_cta_n, TDM_PAD_INTERVAL_MAX) + 16)
+        # One pad of 16 at each interval of the whole (BLOCK_K, per-CTA N) tile. The interval
+        # is the per-CTA N up to the cap, so a wider N has more than one pad in a row.
+        iv = min(per_cta_n, TDM_PAD_INTERVAL_MAX)
+        raw = BLOCK_K * per_cta_n
+        b = raw + (raw // iv) * 16
     return (a + b) * _OPERAND_BYTES * num_buffers
 
 
@@ -424,6 +427,12 @@ def gemm_a16w16_streamk_(
     # 2**31 elements. Switch that store to a 64-bit base only when C can reach it: the 64-bit
     # address maths costs up to 18% on this path.
     C_OFFSET_64 = 1 if (M - 1) * y.stride(0) + (N - 1) * y.stride(1) >= 2**31 else 0
+    # A wide row stride can also overflow int32 inside one tile. The index inside the tile
+    # then needs 64 bits too.
+    if (min(BLOCK_M, M) - 1) * y.stride(0) + (min(BLOCK_N, N) - 1) * y.stride(
+        1
+    ) >= 2**31:
+        C_OFFSET_64 = 2
 
     _LOGGER.info("GEMM_A16W16_STREAMK [gluon/gfx1250]: x=%s w=%s", x.shape, w.shape)
 

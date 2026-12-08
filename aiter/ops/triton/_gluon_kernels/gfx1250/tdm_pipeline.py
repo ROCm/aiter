@@ -340,7 +340,14 @@ def compute_tile(
             c_base = (
                 c_ptr + off_m.to(gl.int64) * stride_cm + off_n.to(gl.int64) * stride_cn
             )
-            offs_c = stride_cm * rows[:, None] + stride_cn * cols[None, :]
+            if C_OFFSET_64 == 2:
+                # The row stride is so wide that the index inside the tile overflows int32.
+                offs_c = (
+                    rows.to(gl.int64)[:, None] * stride_cm
+                    + cols.to(gl.int64)[None, :] * stride_cn
+                )
+            else:
+                offs_c = stride_cm * rows[:, None] + stride_cn * cols[None, :]
             gl.store(c_base + offs_c, acc.to(c_ptr.type.element_ty), mask=mask_c)
         else:
             offs_c = (
