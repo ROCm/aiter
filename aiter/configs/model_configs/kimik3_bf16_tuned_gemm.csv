@@ -1317,3 +1317,4 @@ gfx942,304,5,40960,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,6
 gfx942,304,4,896,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,1039,0,7.5765,flydsl_hgemm_abf16_wbf16_bf16_t4x1x8x1_ks1_w1x8x2_bias0_ktail0_gm1_eu2_lds_pn_psmbm_gfx942,0.0,6.78,1703.90
 gfx942,304,4,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,908,0,8.2273,flydsl_hgemm_abf16_wbf16_bf16_t4x1x8x1_ks1_w1x8x2_bias0_ktail0_gm1_eu0_lds_psmbm_gfx942,0.0,10.71,2684.93
 gfx942,304,5,7168,768,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,615,0,5.6229,flydsl_hgemm_abf16_wbf16_bf16_t4x1x4x1_ks1_w1x8x1_bias0_ktail0_gm1_bnt_eu2_lds_psmbm_gfx942,0.0,9.79,1972.19
+gfx950,256,3,2112,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,0,7,6.9470,flydsl_hgemm_abf16_wbf16_bf16_t16x32x64x8_ks7_w1x1x1_bias0_ktail0_gm0_pft_gfx950,0.0070,13.08,4366.39
