@@ -135,10 +135,15 @@ for file in "${sharded_files[@]}"; do
             # no tests are collected, so an empty run cannot report success.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py)
+        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
+            ;;
+        op_tests/cpp/test_pa_decode_gluon_aot.py)
+            # Compile the Gluon PA AOT path (D256 and padded D192) and check its
+            # width guards; the 144-case accuracy sweep stays a manual run.
+            test_cmd=(timeout 60m python3 -m pytest -q -k "not normal_accuracy" "$file")
             ;;
         op_tests/test_moe_cktile_stage1_splitk.py)
             # The standalone benchmark omits selector and expected-error tests.
