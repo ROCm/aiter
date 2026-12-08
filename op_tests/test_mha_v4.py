@@ -1368,6 +1368,53 @@ def test_mha_v4_rejects_buffers_past_4gib(batch, kv_splits):
         mha_v4(q, k, k, *(AttentionFormat.BF16,) * 3, kv_splits=kv_splits)
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 per-tensor quantization")
+def test_mha_v4_fp8_quantization_indexes_past_2_31_elements():
+    # The maximum sits past element 2^31, where a 32-bit index would wrap onto the start.
+    value = torch.zeros((1 << 31) + 8192, device="cuda", dtype=torch.bfloat16)
+    value[5], value[-1] = -3.0, 100.0
+    expected_scale = value[-1:].float() / torch.finfo(dtypes.fp8).max
+
+    actual, scale = quantize_fp8(value)
+
+    # A wrapped index misses the 100 and gives 3 / max.
+    torch.testing.assert_close(scale, expected_scale, rtol=1e-6, atol=0)
+    codes = actual.view(torch.uint8)
+    assert torch.count_nonzero(codes) == 2
+    for index in (5, -1):
+        expected = (value[index].float() * (1.0 / scale)).to(dtypes.fp8)
+        assert torch.equal(
+            actual[index].view(torch.uint8), expected.view(torch.uint8)[0]
+        )
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP6 V packing")
+def test_mha_v4_mxfp6_v_packing_past_2gib_matches_batches_packed_alone():
+    # 2.25 GiB of packed data: the second batch's tiles start past 2^31 bytes.
+    torch.manual_seed(31)
+    value = torch.empty((2, 98304, 128, 128), device="cuda", dtype=dtypes.fp8)
+    for batch in range(2):
+        value[batch] = torch.randn(
+            value.shape[1:], device="cuda", dtype=torch.bfloat16
+        ).to(dtypes.fp8)
+
+    data, scale = quantize_fp6_v_data_scale_triton(value)
+
+    assert torch.count_nonzero(data[-256:]) == 0
+    for batch in range(2):
+        alone_data, alone_scale = quantize_fp6_v_data_scale_triton(
+            value[batch : batch + 1]
+        )
+        data_bytes = alone_data.numel() - 256
+        assert torch.equal(
+            data[batch * data_bytes : (batch + 1) * data_bytes], alone_data[:-256]
+        )
+        scale_bytes = alone_scale.numel()
+        assert torch.equal(
+            scale[batch * scale_bytes : (batch + 1) * scale_bytes], alone_scale
+        )
+
+
 @skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 LSE")
 @parametrize(
     ("q_format", "v_format", "scale_modes"),

@@ -316,8 +316,10 @@ if _HAVE_TRITON:
         kvblk = blk % 4
         physical_d = (blk // 4) % 128
         d_row = physical_d
-        t = (blk // 512) % nT
-        bh = blk // (512 * nT)
+        # Divide twice: 512 * nT is int32 and wraps once nT reaches 2^22.
+        tile_row = blk // 512
+        t = tile_row % nT
+        bh = tile_row // nT
         bb = bh // h_kv
         hh = bh % h_kv
         n = physical_d // 32
