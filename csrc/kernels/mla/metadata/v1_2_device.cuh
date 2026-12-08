@@ -87,12 +87,12 @@ __device__ __forceinline__ int32_t mla_v12_num_qo_tiles(const MlaMetadataV1Kerne
 {
     if constexpr(Traits::kQoSplits)
     {
-        if(params.qo_pass_rows > 0)
-        {
-            return 1;
-        }
         // An empty request (graph padding) still needs one tile; zero tiles never advance the
         // planner past it.
+        if(params.qo_pass_rows > 0)
+        {
+            return max(integer_divide_ceil(seqlen_qo, params.qo_pack_tile_rows), 1);
+        }
         if(params.num_heads * 2 > Traits::kPackedQoLenPerWg)
         {
             return max(seqlen_qo, 1);
@@ -118,13 +118,66 @@ __device__ __forceinline__ int32_t mla_v12_tile_passes(const MlaMetadataV1Kernel
     return max(integer_divide_ceil(rows * params.num_heads, params.qo_pass_rows), 1);
 }
 
-static constexpr int32_t kMlaV12PackTileTokens   = 64;
-// Packing saves KV passes in stage 1 but gives every work item all of a request's query
-// rows: about four times the fp32 partials, and a reduce ~13-16 us slower (QH96 q4 / q5,
-// 16-24 requests, gfx1250). A batch must save about 40 tiles per CU to repay that; 12
-// packed q5 at 20 x 64K (+0.9%) and 24 x 48K (+2.8%), and q4 down to 16 x 48K (+10%).
-static constexpr int32_t kMlaV12PackMinTiles     = 40;
-static constexpr int32_t kMlaV12PackTilesPerItem = 20;
+// Rows per qo tile. A packed request (qo_pass_rows > 0) is cut into tiles of
+// qo_pack_tile_rows rows, the fewest whose query-head rows fill whole KV passes, and a
+// shorter last one: QH96 q5 takes 4 + 1 rows, 3 + 1 passes, as many as one 5-row tile.
+// A work item writes fp32 partials for its tile's rows in every pass, so the 4 + 1 cut
+// leaves the reduce a third fewer partial bytes than one 5-row tile (4 x 3 + 1 x 1 rows
+// x passes against 5 x 4).
+template <typename Traits>
+__device__ __forceinline__ int32_t mla_v12_qo_tile_size(const MlaMetadataV1KernelParameter& params,
+                                                        const int32_t seqlen_qo,
+                                                        const int32_t num_qo_tiles)
+{
+    if constexpr(Traits::kQoSplits)
+    {
+        if(params.qo_pass_rows > 0)
+        {
+            return params.qo_pack_tile_rows;
+        }
+    }
+    return integer_divide_ceil(seqlen_qo, num_qo_tiles);
+}
+
+// Rows of qo tile `tile_idx` of a request: the last tile may be shorter.
+__device__ __forceinline__ int32_t mla_v12_qo_tile_rows(const int32_t seqlen_qo,
+                                                        const int32_t qo_tile_size,
+                                                        const int32_t tile_idx)
+{
+    return max(min(qo_tile_size, seqlen_qo - tile_idx * qo_tile_size), 0);
+}
+
+// KV passes over all qo tiles of a request, at least one (an empty request still takes a
+// tile).
+template <typename Traits>
+__device__ __forceinline__ int32_t
+mla_v12_request_passes(const MlaMetadataV1KernelParameter& params, const int32_t seqlen_qo)
+{
+    const int32_t num_qo_tiles = mla_v12_num_qo_tiles<Traits>(params, seqlen_qo);
+    const int32_t tile_size    = mla_v12_qo_tile_size<Traits>(params, seqlen_qo, num_qo_tiles);
+    if(params.qo_pass_rows <= 0)
+    {
+        return num_qo_tiles;
+    }
+    const int32_t full   = seqlen_qo / tile_size;
+    const int32_t rest   = seqlen_qo - full * tile_size;
+    const int32_t passes = full * mla_v12_tile_passes(params, tile_size) +
+                           ((rest > 0) ? mla_v12_tile_passes(params, rest) : 0);
+    return max(passes, 1);
+}
+
+static constexpr int32_t kMlaV12PackTileTokens = 64;
+
+// Packing saves one KV pass per 64-token tile (q4 and q5) but costs a fixed amount per CU:
+// its work items take several passes, each writing fp32 partials for all rows of the item,
+// and the reduce reads about 2.5x the partial bytes. So it pays once the batch saves enough
+// tiles per CU, independently of the request count. Measured on gfx1250 (QH96, 16-32
+// requests, stage 1 + reduce against the one-row plan): a request cut into 4 + 1 rows (q5)
+// breaks even at ~40-48 saved tiles per CU (B 16: 32K +0.9%, 40K -0.9%; B 20: 32K +2.4%,
+// 40K -1.2%; B 24: 32K +0.7%, 40K -2.0%), one 4-row tile (q4) at ~75-90 (B 20: 48K +1.1%,
+// 64K -1.2%; B 24 and B 32: 48K +2.2% / -0.6%, 64K -0.4% / -2.8%).
+static constexpr int32_t kMlaV12PackMinTilesCut   = 44;
+static constexpr int32_t kMlaV12PackMinTilesWhole = 80;
 
 template <typename Traits>
 __device__ bool mla_v12_pack_pays(const MlaMetadataV1KernelParameter& params,
@@ -133,7 +186,7 @@ __device__ bool mla_v12_pack_pays(const MlaMetadataV1KernelParameter& params,
                                   const int32_t lane_idx)
 {
     int32_t saved_tiles = 0;
-    int32_t rows        = 0;
+    int32_t cut         = 0;
     for(int32_t bid = lane_idx; bid < num_batches; bid += opus::get_warp_size())
     {
         const int32_t seqlen_kv =
@@ -143,14 +196,13 @@ __device__ bool mla_v12_pack_pays(const MlaMetadataV1KernelParameter& params,
                 ? qo_state.get_seqlen(bid)
                 : (params.p_seqlens_qo_indptr[bid + 1] - params.p_seqlens_qo_indptr[bid]);
         saved_tiles += integer_divide_ceil(seqlen_kv, kMlaV12PackTileTokens) *
-                       (seqlen_qo - mla_v12_tile_passes(params, seqlen_qo));
-        rows += seqlen_qo;
+                       (seqlen_qo - mla_v12_request_passes<Traits>(params, seqlen_qo));
+        cut = max(cut, (seqlen_qo % params.qo_pack_tile_rows != 0) ? 1 : 0);
     }
     saved_tiles = aiter::warpReduce<aiter::AddFunctor, int32_t, opus::get_warp_size()>(saved_tiles);
-    rows        = aiter::warpReduce<aiter::AddFunctor, int32_t, opus::get_warp_size()>(rows);
-    const int32_t added_items = max((params.max_tile_passes - 1) * params.num_cu - rows, 0);
-    return saved_tiles >=
-           kMlaV12PackMinTiles * params.num_cu + kMlaV12PackTilesPerItem * added_items;
+    cut         = aiter::warpReduce<aiter::MaxFunctor, int32_t, opus::get_warp_size()>(cut);
+    const int32_t min_tiles = (cut != 0) ? kMlaV12PackMinTilesCut : kMlaV12PackMinTilesWhole;
+    return saved_tiles >= min_tiles * params.num_cu;
 }
 
 template <typename Traits>
@@ -198,11 +250,8 @@ mla_v12_compute_sum_blocks(const MlaMetadataV1KernelParameter& params,
 
         const int32_t num_blocks = integer_divide_ceil_power2(
             seqlen_kv, params.kv_granularity, params.kv_granularity_log2);
-        const int32_t num_qo_tiles = mla_v12_num_qo_tiles<Traits>(params, seqlen_qo);
-        const int32_t unit_blocks  = num_blocks + params.fixed_over_head_num_blocks;
-        const int32_t passes =
-            mla_v12_tile_passes(params, integer_divide_ceil(seqlen_qo, num_qo_tiles));
-        sum_blocks += unit_blocks * num_qo_tiles * passes;
+        const int32_t unit_blocks = num_blocks + params.fixed_over_head_num_blocks;
+        sum_blocks += unit_blocks * mla_v12_request_passes<Traits>(params, seqlen_qo);
     }
 
     return aiter::warpReduce<aiter::AddFunctor, decltype(sum_blocks), opus::get_warp_size()>(
@@ -639,15 +688,41 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
     int32_t last_reduce_indptr = 0;
     bool cur_tail_done         = false;
 
+    // The current request's qo tiling, and the current tile's rows and passes, worked out when
+    // the request or the tile starts: one wave runs the loop below once per tile and split, and
+    // integer divisions are most of its time.
+    const bool packed_tile = (params.qo_pass_rows > 0);
+    int32_t seqlen_qo = 0, num_qo_tiles = 1, qo_tile_size = 0;
+    int32_t tile_rows = 0, rows_after = 0, passes = 1;
+    auto start_tile = [&]() {
+        // A packed tile's rows (the last may be short): its passes, the rows each of its
+        // splits writes partials for, and so its stride in the partial buffer.
+        tile_rows = packed_tile ? mla_v12_qo_tile_rows(seqlen_qo, qo_tile_size, curr_qo_tile_idx)
+                                : qo_tile_size;
+        // Causal: a tile's kv_end leaves out what the rows after it see. Packed tiles count
+        // rows, as the row-packed kernel masks each row by its distance from the tile's last
+        // row; other tiles count tiles (one row each above 64 heads, and multi-row tiles below
+        // are masked from the request's last row by the kernel).
+        rows_after = packed_tile ? max(seqlen_qo - curr_qo_tile_idx * qo_tile_size - tile_rows, 0)
+                                 : (num_qo_tiles - 1 - curr_qo_tile_idx);
+        passes     = mla_v12_tile_passes(params, tile_rows);
+    };
+    auto start_request = [&]() {
+        seqlen_qo    = qo_state.get_seqlen(curr_batch);
+        num_qo_tiles = mla_v12_num_qo_tiles<Traits>(params, seqlen_qo);
+        qo_tile_size = mla_v12_qo_tile_size<Traits>(params, seqlen_qo, num_qo_tiles);
+        start_tile();
+    };
+    if(num_batches > 0)
+    {
+        start_request();
+    }
+
     for(int32_t cid = 0; cid < params.num_cu; ++cid)
     {
         int32_t remain_payload = payload;
         while(curr_batch < num_batches)
         {
-            const int32_t seqlen_qo     = qo_state.get_seqlen(curr_batch);
-            const int32_t num_qo_tiles  = mla_v12_num_qo_tiles<Traits>(params, seqlen_qo);
-            const int32_t qo_tile_size  = integer_divide_ceil(seqlen_qo, num_qo_tiles);
-            const int32_t passes        = mla_v12_tile_passes(params, qo_tile_size);
             const int32_t num_kv_blocks = integer_divide_ceil_power2(
                 curr_kv_seqlen, params.kv_granularity, params.kv_granularity_log2);
             const int32_t remain_kv_blocks = num_kv_blocks - curr_kv_block;
@@ -657,6 +732,13 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                cur_tail_done)
             {
                 const int32_t num_splits = curr_n_split_idx + 1;
+                // A split packed tile goes to the reduce as one tile per row (same splits, the
+                // row's slot in each): the reduce runs rows in parallel, as it does for one-row
+                // tiles, where it would walk a multi-row tile's rows one after another.
+                const int32_t reduce_tiles = (params.reduce_packed_rows && packed_tile &&
+                                              (curr_n_split_idx > 0) && (tile_rows > 1))
+                                                 ? tile_rows
+                                                 : 1;
 
                 auto fill_work_info = [&](const int32_t split_idx) {
                     const int32_t global_qo_tile_idx = tot_qo_tiles;
@@ -675,8 +757,7 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                     {
                         // round-robin CP: no local-causal trim (full local kv per
                         // work); kernel masks on global positions.
-                        int32_t batch_tail =
-                            params.is_cp_round_robin ? 0 : (num_qo_tiles - 1 - curr_qo_tile_idx);
+                        int32_t batch_tail = params.is_cp_round_robin ? 0 : rows_after;
                         if constexpr(!Traits::kIsSparse)
                         {
                             if(params.qk_batch_ratio != 1)
@@ -697,7 +778,9 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                         {
                             work_info.kv_end = opus::min(curr_kv_end - batch_tail, curr_kv_end);
                         }
-                        work_info.kv_offset = curr_kv_end - work_info.kv_end;
+                        // The packed kernel measures kv_offset from the tile's own end.
+                        work_info.kv_offset =
+                            curr_kv_end - (packed_tile ? batch_tail : 0) - work_info.kv_end;
                         if(Traits::kIsSparse && params.qk_batch_ratio == 1)
                         {
                             work_info.batch_idx = curr_batch / ori_seqlen_qo;
@@ -721,13 +804,22 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                         // set work info
                         work_info.partial_qo_loc = partial_idx;
 
-                        // set reduce info
-                        params.p_reduce_indptr[global_qo_tile_idx + 1] =
-                            last_reduce_indptr + num_splits;
-                        params.p_reduce_final_map[global_qo_tile_idx * 2]     = work_info.qo_start;
-                        params.p_reduce_final_map[global_qo_tile_idx * 2 + 1] = work_info.qo_end;
-                        params.p_reduce_partial_map[last_reduce_indptr + split_idx] =
-                            partial_idx - (curr_n_split_idx - split_idx) * qo_tile_size;
+                        // set reduce info: one reduce tile per row of a packed tile, or one for
+                        // the whole tile
+                        const int32_t slot =
+                            partial_idx - (curr_n_split_idx - split_idx) * tile_rows;
+                        for(int32_t r = 0; r < reduce_tiles; ++r)
+                        {
+                            const int32_t tile = global_qo_tile_idx + r;
+                            params.p_reduce_indptr[tile + 1] =
+                                last_reduce_indptr + (r + 1) * num_splits;
+                            params.p_reduce_final_map[tile * 2] = work_info.qo_start + r;
+                            params.p_reduce_final_map[tile * 2 + 1] =
+                                (reduce_tiles > 1) ? (work_info.qo_start + r + 1)
+                                                   : work_info.qo_end;
+                            params.p_reduce_partial_map[last_reduce_indptr + r * num_splits +
+                                                        split_idx] = slot + r;
+                        }
                     }
                     else
                     {
@@ -746,15 +838,15 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                         fill_work_info(idx);
                     }
 
-                    partial_idx += qo_tile_size;
-                    last_reduce_indptr += num_splits;
+                    partial_idx += tile_rows;
+                    last_reduce_indptr += reduce_tiles * num_splits;
                 }
                 else
                 {
                     fill_work_info(0);
                 }
 
-                tot_qo_tiles += 1;
+                tot_qo_tiles += reduce_tiles;
                 num_works += 1;
 
                 remain_payload -= (remain_kv_blocks + params.fixed_over_head_num_blocks) * passes;
@@ -796,6 +888,7 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                         curr_kv_block    = 0;
                         curr_n_split_idx = 0;
                         cur_tail_done    = false;
+                        start_request();
                     }
                 }
                 else
@@ -803,12 +896,14 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                     curr_kv_block    = 0;
                     curr_n_split_idx = 0;
                     cur_tail_done    = false;
+                    start_tile();
                 }
             }
             else
             {
                 const int32_t consuming_blks =
-                    remain_payload / passes - params.fixed_over_head_num_blocks;
+                    ((passes == 1) ? remain_payload : (remain_payload / passes)) -
+                    params.fixed_over_head_num_blocks;
                 if(consuming_blks > 0)
                 {
                     auto fill_work_info = [&]() {
@@ -826,9 +921,7 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                         if(page_size == 1)
                         {
                             // round-robin CP: no local-causal trim (see note above).
-                            int32_t batch_tail = params.is_cp_round_robin
-                                                     ? 0
-                                                     : (num_qo_tiles - 1 - curr_qo_tile_idx);
+                            int32_t batch_tail = params.is_cp_round_robin ? 0 : rows_after;
                             if constexpr(!Traits::kIsSparse)
                             {
                                 if(params.qk_batch_ratio != 1)
@@ -848,7 +941,8 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                                 cur_tail_done    = true;
                                 work_info.kv_end = opus::min(curr_kv_end, curr_kv_end - batch_tail);
                             }
-                            work_info.kv_offset = curr_kv_end - work_info.kv_end;
+                            work_info.kv_offset =
+                                curr_kv_end - (packed_tile ? batch_tail : 0) - work_info.kv_end;
                             if(Traits::kIsSparse && params.qk_batch_ratio == 1)
                             {
                                 work_info.batch_idx = curr_batch / ori_seqlen_qo;
@@ -878,7 +972,7 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                     fill_work_info();
                     if(!cur_tail_done)
                     {
-                        partial_idx += qo_tile_size;
+                        partial_idx += tile_rows;
                         num_works += 1;
 
                         // update state
@@ -1499,10 +1593,26 @@ void get_mla_metadata_v1_2_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
             ? mla_ps1_qo_pass_rows(
                   arch_id, num_heads, max_seqlen_qo, q_dtype, kv_dtype, flydsl_ps1, num_batches)
             : 0;
+    params.qo_pack_tile_rows =
+        (params.qo_pass_rows > 0) ? mla_ps1_pack_tile_rows(num_heads, max_seqlen_qo) : 0;
     params.max_tile_passes =
         (params.qo_pass_rows > 0)
-            ? integer_divide_ceil(max_seqlen_qo * num_heads, params.qo_pass_rows)
+            ? integer_divide_ceil(params.qo_pack_tile_rows * num_heads, params.qo_pass_rows)
             : 1;
+    // One reduce tile per row of a split packed tile, where the reduce buffers hold it for any
+    // plan: a plan's work items are at most its tiles plus the num_clusters - 1 CU boundaries,
+    // each split of up to qo_pack_tile_rows rows, and a request takes at most max_seqlen_qo
+    // reduce tiles.
+    if(params.qo_pass_rows > 0)
+    {
+        const int64_t max_tiles =
+            int64_t(num_batches) * integer_divide_ceil(max_seqlen_qo, params.qo_pack_tile_rows);
+        params.reduce_packed_rows =
+            (params.qo_pack_tile_rows > 1) &&
+            (int64_t(params.qo_pack_tile_rows) * (num_clusters - 1 + max_tiles) <=
+             int64_t(reduce_partial_map.size(0))) &&
+            (int64_t(num_batches) * max_seqlen_qo < int64_t(reduce_indptr.size(0)));
+    }
     params.pack_rows_auto = (mla_ps1_pack_rows_mode() != 1);
 
     params.num_xcd = (arch_id == "gfx950") ? 8 : 1;

@@ -108,6 +108,21 @@ PLANNER_PACKED_Q_BUDGET = 128
 # FP8 shapes eligible for row packing.
 ROW_PACKED_SHAPES = ((96, 4), (96, 5))
 ROW_PACK_MIN_BATCHES = 16
+# Query-head rows one packed KV pass covers.
+ROW_PACK_PASS_ROWS = 128
+
+
+def _pack_tile_rows(nhead, q_seq_len):
+    """Rows of a packed qo tile, as the planner cuts them (mla_ps1_pack_tile_rows):
+    the fewest whose query-head rows fill whole KV passes (96 heads: 4), at most
+    the whole query; a longer query takes several and a shorter last one."""
+    want = int(os.environ.get("AITER_MLA_PS1_PACK_TILE_ROWS", "0") or 0)
+    if want > 0:
+        return min(want, q_seq_len)
+    rows = 1
+    while rows < q_seq_len and (rows * nhead) % ROW_PACK_PASS_ROWS:
+        rows += 1
+    return rows
 
 
 def _planner_q_tile_rows(
@@ -132,7 +147,7 @@ def _planner_q_tile_rows(
         except ValueError:
             pack = 0
         if pack == 1:
-            return q_seq_len
+            return _pack_tile_rows(nhead, q_seq_len)
         if pack != 0:
             return None
     if nhead * 2 > PLANNER_PACKED_Q_BUDGET:
@@ -387,7 +402,11 @@ def _build_ps1_metadata(
         len(seq_lens),
         is_cp_round_robin,
     )
-    expected = (1, q_seq_len) if qo_tile_size is None else (qo_tile_size,)
+    expected = (
+        (1, _pack_tile_rows(nhead, q_seq_len))
+        if qo_tile_size is None
+        else (qo_tile_size,)
+    )
     tile_rows = work_info[:, 3] - work_info[:, 2]
     if num_works and (int(tile_rows.max()) not in expected or int(tile_rows.min()) < 1):
         raise RuntimeError(
