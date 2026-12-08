@@ -85,6 +85,33 @@ _S1F_RUN_ROWS = 8
 _S1F_STORECNT_MAX = 63
 #: m-tiles per group in the GEMM1 work order.
 _S1F_GROUP_M = 8
+
+
+def _env_int(name: str):
+    v = os.environ.get(name, "").strip()
+    return int(v) if v else None
+
+
+#: Dispatch settings for decode steps (at most _S1F_DECODE_MAX_TOK tokens a
+#: rank) by (topk, hidden_dim, experts_per_rank): (producers, runs per claim,
+#: flag poll sleep), in place of the per-bucket S1F_PRODUCERS /
+#: S1F_BLOCK_RUNS and POLL_SLEEP. The AITER_S1F_* overrides still win.
+#: Kimi-K3 decode (EP4 simulating EP8, 4x MI455X, 96 / 112 tokens a rank,
+#: stage-1 kernel us): 64 producers, 4 runs, poll 64 -> 94.1 / 94.8;
+#: 256 producers, 1 run, poll 16 -> 91.5 / 92.3. A run block's chain (claim,
+#: gather, remote store, flag) is ~8-9 us, so the dispatch is latency-bound
+#: and spreading it over more producers lands the first tiles sooner.
+#: Off by default: AITER_S1F_DECODE_DISPATCH=1 turns the table on.
+_S1F_DECODE_MAX_TOK = 128
+_S1F_DECODE_DISPATCH: dict = {(16, 3584, 112): (256, 1, 16)}
+
+
+def _s1f_pref_kb() -> int:
+    """KB of the wait-time W1 prefetch a consumer's first item may read
+    (make_s1f_stage1's ``pref_kb``): ``AITER_S1F_PREF_KB``, 0 (off) by default."""
+    return _env_int("AITER_S1F_PREF_KB") or 0
+
+
 # The S1F settings below (with S1F_BLOCK_RUNS in s1f_stage1.py and the compact
 # route schedule in config.py) come from DSV4.1-Flash DEP4 on MI455X, MLPerf
 # Endpoints agentic c512: +2.1% gen tok/s/GPU over S1F off.
@@ -401,6 +428,12 @@ class _Stage1Fusion:
             dtype=torch.int32,
             device=device,
         )
+        from .s1f_stage1 import S1F_TRACE
+
+        if S1F_TRACE:
+            import atexit
+
+            atexit.register(self.dump_trace)
         self.ticket_span = self.cu * math.lcm(*(c for _, c in _S1F_VARIANTS.values()))
         # The producer gathers whole wire rows, so the sender quant writes
         # payload | e8m0 | pad at the compact wire pitch.
@@ -410,6 +443,22 @@ class _Stage1Fusion:
             device=device,
         )
         self.enabled = True
+
+    def dump_trace(self) -> None:
+        """Write the last launch's per-CTA trace (AITER_S1F_TRACE=1) to
+        ``$AITER_S1F_TRACE_DIR/s1f_trace_r<rank>.pt`` (default /tmp)."""
+        from .s1f_stage1 import TRACE_CTAS, TRACE_OFF, TRACE_STRIDE
+
+        try:
+            torch.cuda.synchronize()
+            rows = self.ctl[TRACE_OFF : TRACE_OFF + TRACE_CTAS * TRACE_STRIDE]
+            out = os.path.join(
+                os.environ.get("AITER_S1F_TRACE_DIR", "/tmp"),
+                f"s1f_trace_r{int(self.d.config.rank)}.pt",
+            )
+            torch.save(rows.view(TRACE_CTAS, TRACE_STRIDE).cpu(), out)
+        except Exception as exc:  # noqa: BLE001 -- diagnostics only
+            _log.warning("S1F trace dump failed: %s", exc)
 
     def extra_bufs(self, slot: int) -> dict:
         if not self.enabled:
@@ -652,9 +701,25 @@ class _Stage1Fusion:
             )
 
     def _variant(self, tokens: int):
+        """(producers, runs per claim, poll sleep or None) for this step."""
         from .s1f_stage1 import s1f_block_runs, s1f_producers
 
-        return s1f_producers(tokens), s1f_block_runs(tokens)
+        producers, block_runs = s1f_producers(tokens), s1f_block_runs(tokens)
+        config = self.d.config
+        shape = (int(config.topk), int(config.hidden_dim), int(config.experts_per_rank))
+        decode = _S1F_DECODE_DISPATCH.get(shape)
+        if (
+            decode is None
+            or int(tokens) > _S1F_DECODE_MAX_TOK
+            or os.environ.get("AITER_S1F_DECODE_DISPATCH", "0") != "1"
+        ):
+            return producers, block_runs, None
+        p, rb, ps = decode
+        if _env_int("AITER_S1F_PRODUCERS") is None:
+            producers = p
+        if _env_int("AITER_S1F_BLOCK_RUNS") is None:
+            block_runs = rb
+        return producers, block_runs, (None if _env_int("AITER_S1F_POLL_SLEEP") else ps)
 
     def _launcher(
         self,
@@ -667,9 +732,13 @@ class _Stage1Fusion:
         block_runs,
         tdm_b_th,
         placed=(0, 1),
+        poll_sleep=None,
     ):
         from .s1f_stage1 import make_s1f_stage1
 
+        pref_kb = _s1f_pref_kb()
+        num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
+        num_buffers = _env_int("AITER_S1F_NUM_BUFFERS") or num_buffers
         key = (
             tile_m,
             producers,
@@ -679,11 +748,13 @@ class _Stage1Fusion:
             block_runs,
             tdm_b_th,
             placed,
+            num_buffers,
+            pref_kb,
+            poll_sleep,
         )
         launch = self.launches.get(key)
         if launch is None:
             d, config = self.d, self.d.config
-            num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
             m_warp, n_warp = _s1f_warps(config, tile_m)
             launch = make_s1f_stage1(
                 rank=config.rank,
@@ -716,6 +787,8 @@ class _Stage1Fusion:
                 n_warp=n_warp,
                 b_placed=placed[0],
                 loc_group=placed[1],
+                pref_kb=pref_kb,
+                poll_sleep=poll_sleep,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -787,7 +860,7 @@ class _Stage1Fusion:
         )
         seen = set()
         for tok in (1, 129, 1025, 2049):
-            producers, block_runs = self._variant(tok)
+            producers, block_runs, poll_sleep = self._variant(tok)
             launch = self._launcher(
                 tile_m=tile_m,
                 producers=producers,
@@ -797,6 +870,7 @@ class _Stage1Fusion:
                 block_runs=block_runs,
                 tdm_b_th=tdm_b_th,
                 placed=placed,
+                poll_sleep=poll_sleep,
             )
             if id(launch) not in seen:
                 seen.add(id(launch))
@@ -891,8 +965,8 @@ class _Stage1Fusion:
                 "the tiles fused_moe does"
             )
         tokens = int(step["token_count"])
-        producers, block_runs = self._variant(tokens)
-        group_m = _S1F_GROUP_M
+        producers, block_runs, poll_sleep = self._variant(tokens)
+        group_m = _env_int("AITER_S1F_GROUP_M") or _S1F_GROUP_M
         bufs = {**self.d._slot_bufs(step["slot"])}
         if stream is None:
             stream = torch.cuda.current_stream()
@@ -954,6 +1028,7 @@ class _Stage1Fusion:
             block_runs=block_runs,
             tdm_b_th=b_th,
             placed=placed,
+            poll_sleep=poll_sleep,
         )
         self._run(
             launch,
