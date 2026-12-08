@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Extra tuned-row tiers of the fused-MoE lookup (``extra_m_tiers`` / ``tuned_M``).
+"""Extra tuned-row tiers of the fused-MoE lookup (``tuned.tuned_token``).
 
-A tuned fMoE row at a prefill token count between two ``get_padded_M`` buckets
-(Kimi-K3.1's A4W4 row at 3584 tokens) is a lookup tier: 2049..3584 tokens key
-on 3584 for the shapes that have a row there, and on the 4096 bucket otherwise.
-Checks that the tier comes from the table (with and without a 3584 row), that
-``_fused_moe_impl`` and ``moev2.api.dispatch_key`` key on the same function,
-that the DP shared-expert path keeps its own bucket rule, and that a shape
-without a tier row gets exactly its bucket's metadata and tuned row, in the
-legacy ``get_2stage_cfgs`` and in the moev2 problem / lookup.
+A default-table fMoE row at a prefill token count between two ``get_padded_M``
+buckets (Kimi-K3.1's A4W4 row at 3584 tokens) is a tier of its shape: M rows of
+that shape with M <= tier < get_padded_M(M) key on it, every other shape keys on
+its bucket. Checks that the tier is resolved per shape (a second off-bucket row
+of another shape does not move Kimi-K3.1's), that decode sizes never read the
+table, that legacy ``get_2stage_cfgs`` and ``moev2`` key on the resolved token,
+that ``call_cache`` keys rows finely enough, and that the DP shared-expert path
+keeps its own bucket rule.
 
 Requires torch (importing aiter pulls it in). No GPU: ``GPU_ARCHS`` and
 ``CU_NUM`` stand in for the device.
@@ -24,6 +24,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ.setdefault("GPU_ARCHS", "gfx950")
@@ -32,171 +33,176 @@ os.environ.setdefault("CU_NUM", "256")
 import aiter.fused_moe as fm
 import aiter.fused_moe_dp_shared_expert as dp
 from aiter import ActivationType, QuantType, dtypes
-from aiter.moev2.dispatch.tuned import extra_m_tiers
-from aiter.moev2.shapes import get_padded_M, tuned_M
+from aiter.moev2.dispatch import tuned
+from aiter.moev2.shapes import get_padded_M
 
 KIMI_A4W4 = Path(__file__).resolve().parents[2] / (
     "aiter/configs/model_configs/kimik3_a4w4_tuned_fmoe.csv"
 )
+# get_2stage_cfgs's positional arguments after the token (model_dim .. doweight_stage1)
+A4W4 = (3584, 384, 896, 16, dtypes.bf16, dtypes.fp4x2, dtypes.fp4x2)
+A4W4 += (QuantType.per_1x32, True, ActivationType.Situv2, False)
+A8W4 = (3584, 512, 896, 16, dtypes.bf16, dtypes.fp8, dtypes.fp4x2)
+A8W4 += (QuantType.per_1x32, True, ActivationType.Situv2, False)
+OTHER = A4W4[:1] + (768,) + A4W4[2:]  # another inter_dim, same table
 
 
-def _table(path, tokens):
-    """A tuned fMoE CSV holding one Kimi-K3.1 A4W4 row per token count."""
+def _rows(rows):
+    """A tuned fMoE CSV body: the Kimi-K3.1 A4W4 4096 row, re-keyed per (inter, token)."""
     with open(KIMI_A4W4) as f:
-        rows = list(csv.DictReader(f))
-    proto = next(r for r in rows if r["token"] == "4096")
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(proto))
-        w.writeheader()
-        for t in tokens:
-            w.writerow({**proto, "token": str(t)})
+        table = list(csv.DictReader(f))
+    proto = next(r for r in table if r["token"] == "4096" and r["inter_dim"] == "384")
+    return list(proto), [
+        {**proto, "inter_dim": str(i), "token": str(t)} for i, t in rows
+    ]
 
 
+class _Table:
+    """The default table replaced by `rows` [(inter_dim, token)] for the block."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __enter__(self):
+        self.dir = tempfile.TemporaryDirectory()
+        path = f"{self.dir.name}/t.csv"
+        fields, rows = _rows(self.rows)
+        with open(path, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(rows)
+        table = tuned.read_table(path, tuned.index_columns(False), False)
+        self.patch = mock.patch.object(tuned, "_default_table", lambda: table)
+        self.patch.start()
+        tuned.clear_cache()
+        return self
+
+    def __exit__(self, *exc):
+        self.patch.stop()
+        tuned.clear_cache()
+        self.dir.cleanup()
+
+
+def _gfx950(test):
+    for target in (tuned, fm):
+        for name in ("get_gfx_runtime", "get_gfx"):
+            if hasattr(target, name):
+                test = mock.patch.object(target, name, new=lambda: "gfx950")(test)
+        test = mock.patch.object(target, "get_cu_num", new=lambda: 256)(test)
+    return test
+
+
+@_gfx950
 class ExtraMTierTest(unittest.TestCase):
-    def test_tiers_come_from_the_table(self):
-        with tempfile.TemporaryDirectory() as d:
-            with_row, without = f"{d}/with.csv", f"{d}/without.csv"
-            _table(with_row, [2048, 3584, 4096, 8192])
-            _table(without, [2048, 4096, 8192])
-            self.assertEqual(extra_m_tiers(with_row), (3584,))
-            self.assertEqual(extra_m_tiers(without), ())
+    def test_tier_comes_from_the_shape_rows(self):
+        with _Table([(384, 2048), (384, 3584), (384, 4096)]):
+            for m, want in ((2048, 2048), (2049, 3584), (3584, 3584), (3585, 4096)):
+                self.assertEqual(tuned.tuned_token(m, A4W4), want, m)
+                self.assertEqual(tuned.tuned_token(m, OTHER), get_padded_M(m), m)
+            # a dedicated table (FHMoE's config_file) has no tiers
+            self.assertEqual(tuned.tuned_token(3000, A4W4, "dedicated.csv"), 4096)
+        with _Table([(384, 2048), (384, 4096)]):
+            self.assertEqual(tuned.tuned_token(3000, A4W4), 4096)
 
-    def test_decode_size_off_bucket_rows_are_not_tiers(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = f"{d}/t.csv"
-            _table(path, [3, 40, 56, 168, 1000, 1024, 3000])
-            self.assertEqual(extra_m_tiers(path), (3000,))
+    def test_another_shapes_off_bucket_row_does_not_move_kimi(self):
+        """tuned_M(2500, (3000, 3584)) was 3000 when the tiers were one global list."""
+        with _Table([(384, 3584), (384, 4096), (768, 3000), (768, 4096)]):
+            self.assertEqual(tuned.tuned_token(2500, A4W4), 3584)
+            self.assertEqual(tuned.tuned_token(3200, A4W4), 3584)
+            self.assertEqual(tuned.tuned_token(2500, OTHER), 3000)
+            self.assertEqual(tuned.tuned_token(3200, OTHER), 4096)
+            # call_cache: a cell never holds two tuned tokens of one shape
+            cells = {}
+            for m in range(2049, 4097, 7):
+                for shape in (A4W4, OTHER, A8W4):
+                    key = (tuned.rows_token(m), shape)
+                    self.assertEqual(
+                        cells.setdefault(key, tuned.tuned_token(m, shape)),
+                        tuned.tuned_token(m, shape),
+                        m,
+                    )
 
-    def test_tuned_m(self):
-        for m, want in (
-            (2048, 2048),
-            (2049, 3584),
-            (3000, 3584),
-            (3584, 3584),
-            (3585, 4096),
+    def test_decode_never_reads_the_table(self):
+        def boom():
+            raise AssertionError("decode read the tier table")
+
+        with mock.patch.object(tuned, "_shape_tiers", boom), mock.patch.object(
+            tuned, "_all_tiers", boom
         ):
-            self.assertEqual(tuned_M(m, (3584,)), want, m)
-            self.assertEqual(tuned_M(m, ()), get_padded_M(m), m)
+            for m in (1, 7, 16, 129, 512, 1000, 1024):
+                self.assertEqual(tuned.tuned_token(m, A4W4), get_padded_M(m), m)
+                self.assertEqual(tuned.rows_token(m), get_padded_M(m), m)
+        # decode-size off-bucket rows (other models' tables) are not tiers
+        with _Table([(384, 40), (384, 168), (384, 1000), (384, 3000)]):
+            self.assertEqual(tuned.tuned_token(30, A4W4), 32)
+            self.assertEqual(tuned.tuned_token(1000, A4W4), 1024)
+            self.assertEqual(tuned.tuned_token(2500, A4W4), 3000)
 
-    def test_fused_moe_and_dispatch_key_agree(self):
+    def test_shipped_table(self):
+        """The shipped Kimi-K3.1 A4W4 shape has the 3584 tier, its A8W4 shape none."""
+        tuned.clear_cache()
+        self.assertEqual(tuned.tuned_token(3000, A4W4), 3584)
+        self.assertEqual(tuned.tuned_token(3000, A8W4), 4096)
+        self.assertEqual(tuned.tuned_token(3600, A4W4), 4096)
+        self.assertIn(3584, tuned._all_tiers())
+
+    def test_get_2stage_cfgs_runs_the_tier_row(self):
+        def cfg(token, shape):
+            return fm.get_2stage_cfgs(
+                token, *shape, 0, 0, True, situ_beta=4.0, situ_linear_beta=1.0
+            )
+
+        fm.get_2stage_cfgs.cache_clear()
+        try:
+            tier = cfg(tuned.tuned_token(3000, A4W4), A4W4)
+            bucket = cfg(4096, A4W4)
+        finally:
+            fm.get_2stage_cfgs.cache_clear()
+        self.assertEqual(tier.block_m, 64)
+        self.assertNotEqual(tier.block_m, bucket.block_m)
+
+    def test_moev2_keys_on_the_tier(self):
         from aiter.moev2 import api
 
-        tiers = extra_m_tiers(fm.AITER_CONFIGS.AITER_CONFIG_FMOE_FILE)
-        self.assertIn(3584, tiers, "the shipped Kimi-K3.1 A4W4 table has a 3584 row")
-        for m in (1, 129, 2048, 2049, 3000, 3584, 3585, 4096, 16384):
-            want = tuned_M(m, tiers)
-            self.assertEqual(fm._tuned_M(m), want, m)
-            call = mock.MagicMock()
-            call.M = m
+        def key(m, shape):
+            md, inter, e, topk, dtype, qa, qw, qt, g1u1, act, dw1 = shape
+            w = SimpleNamespace(dtype=qw, is_shuffled=True)
+            values = {"hidden_states": SimpleNamespace(dtype=dtype), "w1": w, "w2": w}
+            values.update(doweight_stage1=dw1, hidden_pad=0, intermediate_pad=0)
+            call = type("Call", (), {"__getitem__": lambda s, k: values.get(k)})()
+            call.__dict__.update(
+                M=m, model_dim=md, inter_dim=inter, E=e, topk=topk, dtype=dtype,
+                quant_type=qt, isG1U1=g1u1, activation=act, gate_mode=None,
+                block_size_M=None,
+            )  # fmt: skip
             with mock.patch.object(
-                api, "resolve_activation_dtype", return_value=dtypes.fp4x2
+                api, "resolve_activation_dtype", return_value=qa
             ), mock.patch.object(
                 api,
                 "_normalize_mxfp4_activation_params",
                 return_value=(4.0, 25.0, None),
             ), mock.patch.object(
                 api, "get_gfx_runtime", return_value="gfx950"
-            ), mock.patch.object(
-                api, "get_cu_num", return_value=256
             ):
-                args = api.dispatch_key(call)[0]
-            self.assertEqual(args[0], want, m)
+                return api.dispatch_key(call)[0]
+
+        def problem(args):
+            kwargs = {"situ_beta": 4.0, "situ_linear_beta": 25.0}
+            return api.problem_from_key(args[:15], kwargs, arch="gfx950", cu_num=256)
+
+        tuned.clear_cache()
+        for m, shape, want in ((3000, A4W4, 3584), (3000, A8W4, 4096)):
+            args = key(m, shape)
+            self.assertEqual(args[0], want)
+            self.assertEqual(args[1:12], shape)
+            self.assertEqual(problem(args).shape.m, want)
+        row = tuned.lookup(problem(key(3000, A4W4)))
+        self.assertEqual(int(row["block_m"]), 64)
 
     def test_dp_shared_expert_keeps_its_buckets(self):
         """The DP shared-expert path caps its token at 1024, below any tier."""
         for m, want in ((1, 16), (16, 16), (17, 32), (1000, 1024), (3000, 1024)):
             self.assertEqual(dp.get_padded_M(m), want, m)
-        self.assertFalse(hasattr(dp, "_tuned_token"))
-
-    def test_a_shape_without_a_tier_row_gets_its_bucket(self):
-        """Kimi-K3.1 A8W4 (no 3584 row): token 3584 resolves exactly as 4096;
-        Kimi-K3.1 A4W4 resolves its 3584 row (block_m 64)."""
-
-        def cfg(token, qa):
-            return fm.get_2stage_cfgs(
-                token,
-                3584,
-                384 if qa == dtypes.fp4x2 else 512,
-                896,
-                16,
-                dtypes.bf16,
-                qa,
-                dtypes.fp4x2,
-                QuantType.per_1x32,
-                True,
-                ActivationType.Situv2,
-                False,
-                0,
-                0,
-                True,
-                situ_beta=4.0,
-                situ_linear_beta=1.0,
-            )
-
-        def desc(m):
-            return (
-                m.block_m,
-                m.ksplit,
-                m.run_1stage,
-                repr(getattr(m.stage1, "keywords", m.stage1)),
-                repr(getattr(m.stage2, "keywords", m.stage2)),
-            )
-
-        with mock.patch.object(
-            fm, "get_gfx_runtime", return_value="gfx950"
-        ), mock.patch.object(fm, "get_cu_num", return_value=256), mock.patch.object(
-            fm, "get_gfx", return_value="gfx950"
-        ):
-            fm.get_2stage_cfgs.cache_clear()
-            try:
-                a8_tier, a8_bucket = cfg(3584, dtypes.fp8), cfg(4096, dtypes.fp8)
-                a4_tier, a4_bucket = cfg(3584, dtypes.fp4x2), cfg(4096, dtypes.fp4x2)
-            finally:
-                fm.get_2stage_cfgs.cache_clear()
-        self.assertEqual(desc(a8_tier), desc(a8_bucket))
-        self.assertEqual(a4_tier.block_m, 64)
-        self.assertNotEqual(desc(a4_tier), desc(a4_bucket))
-
-    def test_moev2_problem_without_a_tier_row_is_its_bucket(self):
-        """moev2: the problem (and so the v2 lookup and heuristics) of a tier
-        token is keyed on the bucket unless the shape has a row at the tier."""
-        from aiter.moev2 import api
-        from aiter.moev2.dispatch import tuned
-
-        def problem(token, qa):
-            args = (
-                token,
-                3584,
-                384 if qa == dtypes.fp4x2 else 512,
-                896,
-                16,
-                dtypes.bf16,
-                qa,
-                dtypes.fp4x2,
-                QuantType.per_1x32,
-                True,
-                ActivationType.Situv2,
-                False,
-                0,
-                0,
-                True,
-            )
-            kwargs = {"situ_beta": 4.0, "situ_linear_beta": 25.0}
-            return api.problem_from_key(args, kwargs, arch="gfx950", cu_num=256)
-
-        a8_tier, a8_bucket = problem(3584, dtypes.fp8), problem(4096, dtypes.fp8)
-        self.assertEqual(a8_tier.shape.m, 4096)
-        self.assertEqual(a8_tier, a8_bucket)
-        self.assertEqual(tuned.lookup(a8_tier), tuned.lookup(a8_bucket))
-        a4_tier, a4_bucket = problem(3584, dtypes.fp4x2), problem(4096, dtypes.fp4x2)
-        self.assertEqual(a4_tier.shape.m, 3584)
-        row = tuned.lookup(a4_tier)
-        self.assertIsNotNone(row)
-        self.assertEqual(int(row["block_m"]), 64)
-        self.assertNotEqual(row, tuned.lookup(a4_bucket))
-        for t in (4096, 2048, 1000, 32768, 40000):
-            self.assertFalse(tuned.is_tier_token(t), t)
-        self.assertTrue(tuned.is_tier_token(3584) and tuned.is_tier_token(3000))
 
 
 if __name__ == "__main__":

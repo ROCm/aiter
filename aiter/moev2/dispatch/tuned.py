@@ -24,48 +24,10 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 import functools
 
 from aiter import logger
-from aiter.jit.utils.chip_info import gfx_from_cu_num
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, gfx_from_cu_num
 from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
 
-from ..shapes import _PADDED_M_TIERS
-
-# Prefill-range rows only: a table row at a token count that is not a
-# get_padded_M bucket becomes a lookup tier (`extra_m_tiers`) above this many
-# tokens. Below it the existing off-bucket rows (decode-size rows of other
-# models) stay unreachable, as before tiers existed.
-EXTRA_TIER_MIN_TOKENS = 1024
-
-
-@functools.cache
-def extra_m_tiers(tune_file: str) -> tuple[int, ...]:
-    """Token counts at which ``tune_file`` has tuned rows between two
-    ``get_padded_M`` buckets, in the prefill range: the tiers ``tuned_M`` may key
-    a lookup on. A tier serves only the shapes that have a row there; any other
-    shape is looked up at its bucket (``get_2stage_cfgs``)."""
-    import pandas as pd
-
-    tokens = pd.read_csv(tune_file, usecols=["token"])["token"].dropna()
-    return tuple(
-        sorted(
-            {
-                int(t)
-                for t in tokens
-                if EXTRA_TIER_MIN_TOKENS < int(t) < _PADDED_M_TIERS[0]
-                and int(t) & (int(t) - 1)
-            }
-        )
-    )
-
-
-def is_tier_token(token: int) -> bool:
-    """Whether ``token`` can only be an ``extra_m_tiers`` tier: an off-bucket
-    prefill token. A lookup at a tier token for a shape without a row there is
-    done at the power-of-two bucket instead (lookup and heuristics), in
-    ``get_2stage_cfgs`` and in ``moev2.api.problem_from_key``."""
-    return EXTRA_TIER_MIN_TOKENS < token < _PADDED_M_TIERS[0] and bool(
-        token & (token - 1)
-    )
-
+from ..shapes import _PADDED_M_TIERS, get_padded_M
 
 _CACHES: list = []
 
@@ -301,9 +263,10 @@ def lookup(problem, tables=None):
     return lookup_with_tier(problem, tables)[0]
 
 
-def lookup_with_tier(problem, tables=None):
-    """`(row, tier)`: the tuned row for `problem` (the legacy `_lookup_cfg`) and the
-    token tier it was looked up at last, or `(None, None)` without a table.
+def lookup_with_tier(problem, tables=None, token=None):
+    """`(row, tier)`: the tuned row for `problem` (the legacy `_lookup_cfg`) at `token`
+    (default `problem.shape.m`) and the token tier it was looked up at last, or
+    `(None, None)` without a table.
 
     Exact key first, then the activation-agnostic table (default table only), then, for a
     token count above the smallest tier, the smaller tiers in descending order.
@@ -313,7 +276,9 @@ def lookup_with_tier(problem, tables=None):
         return None, None
     keys, keys_disabled = lookup_keys(problem)
     dedicated = problem.extras.get("tuned_table") is not None
-    token = problem.shape.m
+    token = problem.shape.m if token is None else token
+    keys = keys[:2] + (token,) + keys[3:]
+    keys_disabled = keys_disabled[:2] + (token,) + keys_disabled[3:]
     primary, fallback = c2s
     lookup_keys_ = keys[:7] + (str(problem.activation.activation),) + keys[8:]
     tier = token
@@ -334,3 +299,67 @@ def lookup_with_tier(problem, tables=None):
             if result is not None:
                 break
     return result, tier
+
+
+# A default-table row at a token count off the get_padded_M buckets, above this many
+# tokens, is a tier of its shape (Kimi-K3.1's A4W4 row at 3584). Off-bucket rows at or
+# below it (decode-size rows of other models) stay unreachable, and decode calls never
+# read the table.
+EXTRA_TIER_MIN_TOKENS = 1024
+
+
+def tuned_token(M, shape, config_file=None):
+    """The token `get_2stage_cfgs` keys M rows of `shape` on: the smallest tier of that
+    shape in [M, get_padded_M(M)), else get_padded_M(M).
+
+    `shape`: `get_2stage_cfgs`'s positional arguments after the token, model_dim ..
+    doweight_stage1 (more are ignored). Tiers are the default table's rows of that exact
+    shape and activation; a dedicated table (`config_file`) and the swiglu-limit and
+    STAGE2_FP8 tables have none.
+    """
+    if M <= EXTRA_TIER_MIN_TOKENS or config_file is not None:
+        return get_padded_M(M)
+    by_dims = _shape_tiers().get(shape[:4])
+    if by_dims is None:
+        return get_padded_M(M)
+    dtype, q_a, q_w, q_type, g1u1, act, dw1 = shape[4:11]
+    key = (_str(act), _str(dtype), _str(q_a), _str(q_w), _str(q_type), g1u1, dw1)
+    return _first_tier(M, by_dims.get(key + (get_gfx_runtime(), get_cu_num()), ()))
+
+
+def rows_token(M):
+    """The token count `call_cache` keys rows on: get_padded_M(M), split at every tier
+    of the default table, so calls that share it share `tuned_token` for any shape."""
+    if M <= EXTRA_TIER_MIN_TOKENS:
+        return get_padded_M(M)
+    return _first_tier(M, _all_tiers())
+
+
+# The table's spelling of an enum or dtype (str() of a pybind enum takes ~2 us).
+_str = functools.cache(str)
+
+
+def _first_tier(M, tiers):
+    padded = get_padded_M(M)
+    return next((t for t in tiers if M <= t < padded), padded)
+
+
+@cached
+def _shape_tiers():
+    """The default table's tiers: {(model_dim, inter_dim, expert, topk): {the rest
+    of the lookup key, then gfx and cu_num: sorted tier tokens}}."""
+    tiers = {}
+    for key in _default_table()[0]:
+        token = int(key[2])
+        if EXTRA_TIER_MIN_TOKENS < token < _PADDED_M_TIERS[0] and token & (token - 1):
+            by_dims = tiers.setdefault(key[3:7], {})
+            by_dims.setdefault(key[7:] + key[:2], set()).add(token)
+    return {
+        dims: {key: sorted(tokens) for key, tokens in by_dims.items()}
+        for dims, by_dims in tiers.items()
+    }
+
+
+@cached
+def _all_tiers():
+    return sorted({t for d in _shape_tiers().values() for ts in d.values() for t in ts})

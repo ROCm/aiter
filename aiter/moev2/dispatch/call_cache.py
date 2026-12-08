@@ -12,8 +12,8 @@ function by its class in `PARAMS`:
 - PRESENT: whether it is None;
 - WEIGHT: dtype, shape and the `is_shuffled` / `gate_up_interleave` tags;
 - ROWS: dtype, the shape after the first dimension, and the first dimension (the token
-  count) as the tuned-row lookup keys it (`api.tuned_token`: the bucket, or a tier of
-  the default tuned table, so a tier call and its bucket's never share a decision);
+  count) as `tuned.rows_token` cuts it: the `get_padded_M` bucket, split at every tier of
+  the default tuned table, so calls that share it share their tuned-row token;
 - EXEC: not at all; only the execution reads it, and the execution runs on every call;
 
 and adds what the decision reads besides the parameters: the activation dtype (which
@@ -46,7 +46,7 @@ from aiter import presorted_moe
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
 from ..policy import resolve_activation_dtype
-from . import overrides
+from . import overrides, tuned
 
 logger = logging.getLogger("aiter")
 
@@ -168,10 +168,8 @@ def _weight(w):
 
 
 def _rows(t):
-    from ..api import tuned_token  # api imports this module
-
     shape = t.shape
-    return t.dtype, tuple(shape[1:]), tuned_token(shape[0])
+    return t.dtype, tuple(shape[1:]), tuned.rows_token(shape[0])
 
 
 class _Projection:

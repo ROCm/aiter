@@ -11,10 +11,12 @@ the activations quantized to MXFP4 per 1x32 before each GEMM as the kernels do),
 
 Path against path (same arithmetic, so bitwise):
 
-  - a row-strided activation (a column slice of a wider GEMM output) gives the
-    dense input's output bit for bit (``AITER_MOE_ROW_STRIDED_QUANT_INPUT``);
-  - 2049..3584 tokens on the 3584-token tier row give the 4096-token row's
-    output bit for bit (the tier only re-schedules the same arithmetic).
+  - a row-strided activation (a column slice of a wider GEMM output) reaches
+    the stage-1 MXFP4 quant without a copy and gives the dense input's output
+    bit for bit (``AITER_MOE_ROW_STRIDED_QUANT_INPUT``); the fused quant + sort
+    kernel of small row counts reads it as its dense copy;
+  - 2049..3584 tokens key on the 3584-token tier row and give the 4096-token
+    row's output bit for bit (the tier only re-schedules the same arithmetic).
 
     pytest op_tests/test_moe_kimik3_a4w4_prefill.py      # checks
     python op_tests/test_moe_kimik3_a4w4_prefill.py      # same checks + perf table
@@ -190,37 +192,101 @@ def run_kimik3_a4w4_prefill(M, W=None, raw=None):
 
 
 def check_row_strided_input_is_bitwise_dense(M, W):
-    """A column slice of a wider tensor gives the dense input's output bit for bit."""
+    """A column slice of a wider tensor gives the dense input's output bit for
+    bit, and reaches the stage-1 MXFP4 quant without a copy."""
     import aiter.fused_moe as fm
 
     x = activations(M, 896 if M > 4096 else 1536 + 896)
     assert not x.is_contiguous()
     tw, ti = routing(M)
+    stages, quant = fm.fused_moe_2stages, fm.fused_dynamic_mxfp4_quant_moe_sort
+    seen = {"stages": [], "quant": []}
+
+    def stages_spy(*args, **kwargs):
+        seen["stages"].append(kwargs.get("_row_strided_input"))
+        return stages(*args, **kwargs)
+
+    def quant_spy(hidden_states, *args, **kwargs):
+        seen["quant"].append(hidden_states.is_contiguous())
+        return quant(hidden_states, *args, **kwargs)
+
     saved = fm._MOE_ROW_STRIDED_QUANT_INPUT
     fm._MOE_ROW_STRIDED_QUANT_INPUT = True
+    fm.fused_moe_2stages, fm.fused_dynamic_mxfp4_quant_moe_sort = stages_spy, quant_spy
     try:
         strided = run_aiter(x, tw, ti, W)
-        dense = run_aiter(x.contiguous(), tw, ti, W)
     finally:
+        fm.fused_moe_2stages, fm.fused_dynamic_mxfp4_quant_moe_sort = stages, quant
         fm._MOE_ROW_STRIDED_QUANT_INPUT = saved
+    # the stage-1 quant reads the slice; a stage-2 quant, if any, a dense buffer
+    assert seen["stages"] == [True], f"M={M}: _row_strided_input {seen['stages']}"
+    assert seen["quant"][:1] == [False], f"M={M}: quant inputs dense {seen['quant']}"
+    dense = run_aiter(x.contiguous(), tw, ti, W)
     assert torch.equal(strided, dense), f"M={M}: row-strided != dense"
+
+
+def check_fused_quant_sort_takes_the_row_stride(M=200):
+    """The fused MXFP4 quant + sort kernel (fused_dynamic_mxfp4_quant_moe_sort's
+    path up to 8 * 256 / topk rows) reads a row-strided input as its dense copy:
+    every byte it writes is the same (outputs pre-filled with a sentinel)."""
+    from aiter.fused_moe import moe_sorting
+    from aiter.ops.quant import fused_dynamic_mx_quant_moe_sort_hip
+
+    x = activations(M, 896)
+    tw, ti = routing(M)
+    sorted_ids, _, _, num_valid, _ = moe_sorting(ti, tw, E, D, dtypes.bf16, 32)
+    outs = []
+    for inp in (x, x.contiguous()):
+        out = torch.full((M, D // 2), 0x5A, dtype=torch.uint8, device="cuda")
+        scale = torch.full(
+            ((sorted_ids.shape[0] + 31) // 32 * 32, D // 32),
+            0x5A,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        fused_dynamic_mx_quant_moe_sort_hip(
+            out.view(dtypes.fp4x2),
+            scale.view(dtypes.fp8_e8m0),
+            inp,
+            sorted_ids,
+            num_valid,
+            M,
+            32,
+            M * TOPK,
+            32,
+            None,
+        )
+        outs.append((out, scale))
+    (q_s, s_s), (q_d, s_d) = outs
+    assert torch.equal(q_s, q_d) and torch.equal(s_s, s_d), "row-strided != dense"
 
 
 def check_tier_row_is_bitwise_the_bucket_row(M, W):
     """2049..3584 tokens on the 3584 tier row give the 4096 row's output."""
     import aiter.fused_moe as fm
+    from aiter.moev2.dispatch import tuned
 
     x = activations(M)
     tw, ti = routing(M)
-    assert fm._tuned_M(M) == 3584
-    tier = run_aiter(x, tw, ti, W)
-    saved = fm._tuned_M
-    fm._tuned_M = fm.get_padded_M
-    fm.get_2stage_cfgs.cache_clear()
+    token, tiers = tuned.tuned_token, tuned._shape_tiers
+    keyed = []
+
+    def token_spy(*args, **kwargs):
+        keyed.append(token(*args, **kwargs))
+        return keyed[-1]
+
+    tuned.tuned_token = token_spy
     try:
+        tier = run_aiter(x, tw, ti, W)
+        assert keyed and set(keyed) == {3584}, f"M={M}: keyed on {keyed}"
+        # no tiers: every shape keys on its bucket
+        tuned._shape_tiers = dict
+        fm.get_2stage_cfgs.cache_clear()
+        del keyed[:]
         bucket = run_aiter(x, tw, ti, W)
+        assert keyed and set(keyed) == {4096}, f"M={M}: keyed on {keyed}"
     finally:
-        fm._tuned_M = saved
+        tuned.tuned_token, tuned._shape_tiers = token, tiers
         fm.get_2stage_cfgs.cache_clear()
     assert torch.equal(tier, bucket), f"M={M}: tier row != bucket row"
 
@@ -249,6 +315,10 @@ def test_fused_moe_against_fp32_reference(weights, M):
 @pytest.mark.parametrize("M", STRIDED_TOKENS)
 def test_row_strided_input_is_bitwise_dense(weights, M):
     check_row_strided_input_is_bitwise_dense(M, weights[0])
+
+
+def test_fused_quant_sort_takes_the_row_stride(weights):
+    check_fused_quant_sort_takes_the_row_stride()
 
 
 @pytest.mark.parametrize("M", TIER_TOKENS)
@@ -283,6 +353,7 @@ def main():
     # the bitwise path-to-path checks also run under `python3 <this file>` (CI)
     for M in STRIDED_TOKENS:
         check_row_strided_input_is_bitwise_dense(M, W)
+    check_fused_quant_sort_takes_the_row_stride()
     for M in TIER_TOKENS:
         check_tier_row_is_bitwise_the_bucket_row(M, W)
     aiter.logger.info("row-strided == dense and tier row == bucket row: bitwise")

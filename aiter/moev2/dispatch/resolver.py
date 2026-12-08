@@ -40,6 +40,7 @@ from ..segments.defaults import (
     use_nt,
 )
 from ..segments.whole_graph import FusedMoeImplResolutionError, resolve_fused_moe_impl
+from ..shapes import get_padded_M
 from . import kernel_names, overrides, profile, ranking, tuned
 from .buf import CALL_INPUT
 from .ops import Op, chain
@@ -154,7 +155,11 @@ def select_row(problem, logs):
         and normalize_swiglu_limit(problem.activation.swiglu_limit)
     )
     if not limit_tag and _flydsl_stage2_fp8_enabled():
-        fp8_cfg, fp8_tier = tuned.lookup_with_tier(problem, tuned.stage2_fp8_table())
+        # Tiers are rows of the default table: the STAGE2_FP8 table is keyed on the
+        # bucket (legacy `get_2stage_cfgs`).
+        fp8_cfg, fp8_tier = tuned.lookup_with_tier(
+            problem, tuned.stage2_fp8_table(), get_padded_M(problem.shape.m)
+        )
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (
             cfg is None or fp8_tier >= tuned.lookup_with_tier(problem)[1]

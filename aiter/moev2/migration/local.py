@@ -34,7 +34,7 @@ from ..segments.mxmoe import (
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_inline_sort_unsupported,
 )
-from ..shapes import get_inter_dim, get_padded_M
+from ..shapes import get_inter_dim
 
 # After sorting, fused_moe_2stages looks the key up again without these, on the
 # hidden_states rows. _fused_moe_impl's _metadata_transform then replaces the result
@@ -295,22 +295,14 @@ class _Decision:
 def _relookup_problem(problem, token, block_m):
     """`block_m`: the first lookup's block size, which fused_moe_2stages passes as the
     block size unless the caller pinned one."""
+    shape = replace(problem.shape, m=token)
     problem = problem.with_features(remove=_RELOOKUP_DROPS)
     extras = {
         k: v for k, v in problem.extras.items() if k not in _RELOOKUP_DROPS_EXTRAS
     }
     if "block_size_M" not in extras and block_m is not None:
         extras["block_size_M"] = int(block_m)
-
-    def keyed(m):
-        shape = replace(problem.shape, m=m)
-        return replace(problem, inter=None, shape=shape, extras=FrozenMap(extras))
-
-    relookup = keyed(token)
-    # As `get_2stage_cfgs`: a tier token without a row for the shape is its bucket.
-    if tuned.is_tier_token(token) and tuned.lookup(relookup) is None:
-        relookup = keyed(get_padded_M(token))
-    return relookup
+    return replace(problem, inter=None, shape=shape, extras=FrozenMap(extras))
 
 
 class LocalDispatch:
@@ -372,7 +364,7 @@ class LocalDispatch:
     def _dispatch(self, args, kwargs_items, arch, cu_num, token=None, emit=True):
         """`(resolution, problem)` for a key, or None when not taken or declined.
 
-        `token` is the bucketed `hidden_states` row count; None for a lookup that no
+        `token` is the `hidden_states` rows' `tuned.tuned_token`; None for a lookup that no
         call follows (the FHMoE capability checks). `problem` is None for whole-graph
         plans, which no second lookup follows (1-stage plans return it unused). With `emit` False nothing is logged, and a
         key whose resolution raises gives `_UNRESOLVED`.
@@ -428,8 +420,10 @@ class LocalDispatch:
         if executor.a16w4_unsupported(preview, q_dtype_a) is not None:
             # Legacy raises NotImplementedError before its dispatch.
             return paths.DECLINED
-        # legacy `fused_moe_2stages` keys its second lookup on `_tuned_M(token_num)`
-        token = api.tuned_token(preview["hidden_states"].shape[0])
+        # legacy `fused_moe_2stages` keys its second lookup on the `hidden_states` rows
+        token = tuned.tuned_token(
+            preview["hidden_states"].shape[0], args[1:], kwargs["config_file"]
+        )
         where = (args, tuple(kwargs.items()), get_gfx_runtime(), get_cu_num(), token)
         dispatched = self.dispatch(*where, emit=False)
         if dispatched is None:
