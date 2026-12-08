@@ -36,6 +36,8 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 # conventional_bn64 wave priorities: K reads + QK above V reads + PV above softmax.
 BN64_QK_PRIO = 2
 BN64_PV_PRIO = 1
+# D256 (2 waves/SIMD) measured faster with PV at 3; the 3-waves/SIMD head dims keep BN64_PV_PRIO.
+BN64_PV_PRIO_D256 = 3
 
 
 def build_flash_attn_dualwave_swp_fp8_module(
@@ -457,6 +459,8 @@ def build_flash_attn_dualwave_swp_fp8_module(
         init_args = [nsm, l_row] + v_o + next_page
         loop_results = init_args
 
+        pv_prio = BN64_PV_PRIO_D256 if traits.HEAD_DIM_V == 256 else BN64_PV_PRIO
+
         def _bn64_prio(v):
             # sched_barrier keeps the priority switch at its phase boundary.
             if const_expr(traits.DUALWAVE_SWP_SETPRIO):
@@ -497,7 +501,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             v_p = softmax_helper.exp2(v_p, 16)
             # Past its exps a wave feeds the matrix pipe (V reads, PV); waves still in softmax yield to it.
             # Held to the next barrier.
-            _bn64_prio(BN64_PV_PRIO)
+            _bn64_prio(pv_prio)
             # Row sum before PV so P's fp32 copy dies before the V reads (3 waves/SIMD budget).
             l_row = softmax_helper.half_row_sum(l_row, v_p, BN64_SCALAR_SOFTMAX)
             v_p = gemm_helper.cast_p_fp8_direct(v_p)
@@ -552,7 +556,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             if const_expr(first is not None):
                 nsm = softmax_helper.first_tile_offset(v_s, nsm, first)
             p_lo, p_hi, l_tile, mb = softmax_helper.exp_and_bound(v_s, nsm)
-            _bn64_prio(BN64_PV_PRIO)
+            _bn64_prio(pv_prio)
 
             def _recompute_s():
                 # K is still in this tile's LDS buffer: no barrier since the first read.
