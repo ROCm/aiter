@@ -154,6 +154,12 @@ def schedule_run(tile_n, cn, group=GROUP):
     return max(max(1, group * UNIT_N // tile_n), cn)
 
 
+def schedule_fits(tile_n, cn, group=GROUP) -> bool:
+    """Whether ``domain_tile`` covers a tile_n-wide, cn-cluster grid: its runs
+    must be whole clusters (not so for cn = 3 below tile_n 512)."""
+    return schedule_run(tile_n, cn, group) % cn == 0
+
+
 class Layout:
     """Unit domains and local indices of E experts' N x K weight (numpy)."""
 
@@ -476,6 +482,8 @@ def lookup(w, w_scales, N, K, tile_n, tile_k):
         why = f"a {tile_n}x{tile_k} tile does not read 256 x 128 units"
     elif N % tile_n:
         why = f"tile_n {tile_n} does not divide N={N}"
+    elif K % tile_k:
+        why = f"tile_k {tile_k} does not divide K={K}"
     if why:
         raise ValueError(
             f"[iod_locality] weight {tuple(w.shape)} is IOD-placed and this "

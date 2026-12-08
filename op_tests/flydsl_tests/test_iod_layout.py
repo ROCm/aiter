@@ -174,9 +174,12 @@ def _ternary(c, a, b):
 def test_schedule_covers_every_task_once(N):
     nc_dom = il.column_domains(N // il.UNIT_N)
     for tn in (64, 128, 256, 512):
-        for cn in (1, 2, 4):
+        for cn in (1, 2, 3, 4):
             nt = N // tn
             if nt % cn:
+                continue
+            if not il.schedule_fits(tn, cn):
+                assert cn == 3 and tn < 512, (tn, cn)
                 continue
             run = il.schedule_run(tn, cn)
             for n_mu in (1, 2, 3, 7):

@@ -249,12 +249,15 @@ def flydsl_grouped_gemm_a8w4_masked(
         raise ValueError("gemm_stage must be 1 or 2")
     # A weight placed by moe_shuffle_weight_scale at load time (iod_locality,
     # gfx1250 only) holds only the placed layout, so it is always read placed;
-    # iod_locality.mode picks the schedule.
-    from .iod_locality import lookup
+    # iod_locality.mode picks the schedule, which a cluster width its domain
+    # runs do not hold whole leaves to the stock grid.
+    from .iod_locality import lookup, schedule_fits
     from .iod_locality import mode as iod_mode
 
     loc_phase, b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
-    iod_loc = iod_mode() if loc_phase is not None else 0
+    iod_loc = 0
+    if loc_phase is not None and schedule_fits(tile_n, cluster_n, loc_group):
+        iod_loc = iod_mode()
     cluster_m = _select_cluster_m(cluster_m, cluster_n, stage == 1)
     if m_align:
         # A tile skipped for starting in an expert's padding never reaches the

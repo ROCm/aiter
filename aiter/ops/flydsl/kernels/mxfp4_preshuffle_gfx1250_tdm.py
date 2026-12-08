@@ -3465,6 +3465,7 @@ def launch_gemm_a8w4_tdm(
     LOC_RUN = schedule_run(tile_n, cluster_n, loc_group)
     if loc_sched:
         assert b_placed and persistent_workers % (8 * cluster_n) == 0
+        assert LOC_RUN % cluster_n == 0, (tile_n, cluster_n)
     # The cache key follows only this body's globals, not the kernel's below.
     _ = launch_rotation, domain_tile, loc_sel, unit_offsets
     defer_output_store_wait_on = persistent_workers and defer_output_store_wait

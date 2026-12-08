@@ -2432,10 +2432,11 @@ def grouped_gemm_gfx1250_a8w4(
         )
         q_dtype_a, cfg_row, _tdm_kw = tiles.q_dtype_a, tiles.cfg_row, tiles.tdm_kw
         # A weight placed by moe_shuffle_weight_scale reads by whole 256 x 128
-        # units or one unit's rows, in n-tiles that divide its N: each GEMM
+        # units or one unit's rows, in tiles that divide its N and K: each GEMM
         # keeps its tuned config, or the default without a CSV row, when its
-        # tile does, else a 256 x 128k tile on 1 x 4 waves, no cluster. Placed
-        # B is laid out for one k_waves group, and two waves share each
+        # tile does, else a 256 x 128k tile on 1 x 4 waves, no cluster; a
+        # k-tile that leaves a K tail narrows to a power of two that does not.
+        # Placed B is laid out for one k_waves group, and two waves share each
         # tensor's TDM issues: one wave issuing a k-tile's units in turn ran
         # GEMM1 ~40 us slower (DSR1 EP4 tpr 8192).
         from .iod_locality import is_placed, readable
@@ -2444,11 +2445,18 @@ def grouped_gemm_gfx1250_a8w4(
             if not is_placed(_w):
                 continue
             _tile = (_tdm_kw.get(f"tile_n{_sfx}"), _tdm_kw.get(f"tile_k{_sfx}"))
+            _wk = int(_w.shape[-1]) * 2
             if None not in _tile and (not readable(*_tile) or _w.shape[-2] % _tile[0]):
                 _tk = _tile[1] if _tile[1] % 128 == 0 else 128
                 _tdm_kw[f"tile_n{_sfx}"], _tdm_kw[f"tile_k{_sfx}"] = 256, _tk
                 _tdm_kw[f"m_warp{_sfx}"], _tdm_kw[f"n_warp{_sfx}"] = 1, 4
                 _tdm_kw[f"cluster_m{_sfx}"] = _tdm_kw[f"cluster_n{_sfx}"] = 1
+            _tk = _tdm_kw.get(f"tile_k{_sfx}")
+            if _tk is not None and _wk % _tk:
+                # placed K is whole 128-k units
+                _tdm_kw[f"tile_k{_sfx}"] = next(
+                    t for t in (512, 256, 128) if t <= _tk and _wk % t == 0
+                )
             _tdm_kw[_kw] = 1
             _tdm_kw[f"waves_per_tensor_tdm{_sfx}"] = 2
         data_format = "fp4" if tiles.is_grouped_a4w4 else "a8w4"

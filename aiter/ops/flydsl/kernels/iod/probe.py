@@ -208,6 +208,7 @@ def probe_phase(buf: torch.Tensor, npass: int = 4, span=None):
             win0,
             win1,
             fx.Stream(stream),
+            specialization_key=("device", dev.index),
         )
         current.wait_stream(stream)
         h = lat.cpu().numpy()

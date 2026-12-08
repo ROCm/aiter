@@ -95,14 +95,16 @@ def test_misaligned_weight_is_realigned_and_rebound(iod):
     assert iod.is_placed(w)
 
 
-def test_lookup_rejects_partial_n_tiles(iod):
+def test_lookup_rejects_partial_tiles(iod):
     E, N, K = 8, 1280, 2560
     w = _misaligned(E * N * K // 2, 0, shape=(E, N, K // 2))
     s = _misaligned(E * N // 32 * K, 0, shape=(E, N // 32, K))
     assert iod.place(w, s, E)
     assert iod.lookup(w, s, N, K, 256, 256)[1] == 1
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="tile_n"):
         iod.lookup(w, s, N, K, 512, 256)
+    with pytest.raises(ValueError, match="tile_k"):
+        iod.lookup(w, s, N, K, 256, 1024)
 
 
 def test_registry_entry_lives_with_the_storages(iod):
