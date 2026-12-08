@@ -922,16 +922,24 @@ def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
     )
 
 
-def _preshuffled_operands(m=300, n=512, k=512, dtype=torch.uint8):
-    """CPU operands with a pre-shuffled 1x32 scale pair: 1-D, rows padded to 256."""
+def _preshuffled_operands(m=300, n=512, k=512, dtype=torch.uint8, device="cuda"):
+    """Operands with a pre-shuffled 1x32 scale pair: 1-D, rows padded to 256."""
     pad = lambda r: -(-r // 256) * 256
-    x = torch.empty((m, k), dtype=torch.float8_e4m3fn)
-    w = torch.empty((n, k), dtype=torch.float8_e4m3fn)
-    xs = torch.empty(pad(m) * k // 32, dtype=dtype)
-    ws = torch.empty(pad(n) * k // 32, dtype=dtype)
+    x = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
+    w = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=device)
+    xs = torch.empty(pad(m) * k // 32, dtype=dtype, device=device)
+    ws = torch.empty(pad(n) * k // 32, dtype=dtype, device=device)
     return x, w, xs, ws
 
 
+# The pre-shuffled path refuses operands off a GPU (its kernel takes raw
+# pointers), so the cases that reach its checks need one, the kernel stubbed.
+_needs_gpu = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the pre-shuffled path takes GPU operands"
+)
+
+
+@_needs_gpu
 @pytest.mark.parametrize("case", _8WAVE_QUERY_CASES)
 def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
     monkeypatch, case
@@ -967,6 +975,7 @@ def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
     assert (xs_run.data_ptr(), ws_run.data_ptr()) == (xs.data_ptr(), ws.data_ptr())
 
 
+@_needs_gpu
 def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
     """`out=` and `scales_preshuffled=True` together: the kernel writes the
     caller's buffer and that buffer is what comes back."""
@@ -981,16 +990,17 @@ def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
         lambda x, w, xs, ws, y, name: ran.append(y) or y,
     )
     x, w, xs, ws = _preshuffled_operands()
-    buf = torch.empty(300, 512, dtype=torch.bfloat16)
+    buf = torch.empty(300, 512, dtype=torch.bfloat16, device="cuda")
     out = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
         x, w, xs, ws, out=buf, scales_preshuffled=True
     )
     assert ran == [buf] and out is buf
 
 
+@_needs_gpu
 def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch):
-    """Off bf16, with a pair of other sizes, or a scale on another device than
-    XQ, the flag is refused."""
+    """Off bf16, with a pair of other sizes, or with an operand off XQ's GPU
+    (all on the host, or WQ alone), the flag is refused."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
 
     row = _8wave_query_row("8wave")
@@ -1006,12 +1016,14 @@ def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch
         gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
             x, w, xs[:-32], ws, scales_preshuffled=True
         )
-    # A scale on another device than XQ: the check itself, since a meta input
-    # would send the custom op to its fake.
-    assert gemm_op_a8w8._preshuffled_group32(x, w, xs, ws)
-    assert not gemm_op_a8w8._preshuffled_group32(
-        x, w, xs, torch.empty_like(ws, device="meta")
-    )
+    for operands in (
+        (x.cpu(), w.cpu(), xs.cpu(), ws.cpu()),  # all on the host
+        (x, w.cpu(), xs, ws),  # WQ alone
+    ):
+        with pytest.raises(ValueError, match="on one GPU"):
+            gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+                *operands, scales_preshuffled=True
+            )
     with pytest.raises(ValueError, match="takes a 1-D 1x32 e8m0 pair"):
         gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
             x, w, xs.view(-1, 16), ws.view(-1, 16), scales_preshuffled=True
@@ -1051,7 +1063,7 @@ def test_preshuffled_scales_never_reach_a_provider(monkeypatch):
         lambda x, w, *a: ran.append("pre") or torch.empty(x.shape[0], w.shape[0]),
     )
     try:
-        x, w, xs, ws = _preshuffled_operands()
+        x, w, xs, ws = _preshuffled_operands(device="cpu")
         gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
             x, w, xs, ws, scales_preshuffled=True
         )
