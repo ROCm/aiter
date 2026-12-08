@@ -150,7 +150,11 @@ LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
 # listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7;
 # EP8 DeepSeek-R1 / V3 SiLU without a clamp, A4W4 (R1) and A8W4 (V3).
-_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0, R1_FUSED_LAYOUT: 0.0}
+_FUSED_SWIGLU_LIMITS = {
+    K26_FUSED_LAYOUT: 0.0,
+    M31_FUSED_LAYOUT: 7.0,
+    R1_FUSED_LAYOUT: 0.0,
+}
 _FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
 _FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
@@ -2131,9 +2135,10 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 
 
 def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
-    """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168).
+    """EP8 hidden-7168 large-input kernel: Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) with 48 experts per rank,
+    DeepSeek-R1 / V3 (top-8) with 32.
 
-    K2.6 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8
+    K2.6, R1 / V3 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8
     V4.1-Flash tune's plus 32-row GEMM1 short tails, and the EP4 V4.1-Flash schedule (_with_h7168_xcd_n_schedule).
     """
     # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.

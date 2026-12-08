@@ -129,7 +129,11 @@ def test_m31_fused_layout():
 def test_bf16_wire_drops_aligned_pair_stage2():
     """p2p_quant="none" (combine_wire="bf16") takes the plain Stage2 where "auto" tunes the FP8-only aligned pair."""
     hits = 0
-    for epr, dim, inter, world in ((48, 7168, 3072, 8), (96, 5120, 2304, 4)):
+    for epr, dim, inter, world in (
+        (48, 7168, 3072, 8),
+        (96, 5120, 2304, 4),
+        (32, 7168, 2048, 8),
+    ):
         shape = {
             "experts_per_rank": epr,
             "model_dim": dim,
@@ -1661,8 +1665,9 @@ def test_r1_v3_large_m_configs(quant):
             config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
             assert config.fused_stage1.dedup_rows, (mtpr, bucket)
             _check_h7168_xcd_n_schedule(config, (mtpr, bucket))
-            assert config.fused_stage2.skip_pad and config.fused_stage2.unit128 == 1, (mtpr, bucket)
-            assert config.fused_stage2.unit128_a_look == 1, (mtpr, bucket)
+            k2 = config.fused_stage2
+            assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
+            assert k2.unit128_a_look == 1, (mtpr, bucket)
             assert config.fused_stage1.khalf_pipe, (mtpr, bucket)
             assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
             tuned = select_fused_config(
