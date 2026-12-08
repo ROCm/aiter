@@ -352,6 +352,7 @@ class MoeProblem:
         _has_input_activation_scales=False,
         has_global_scale=False,
         block_size_M=None,
+        _exclude_flydsl_bspp=False,
         *,
         arch: str,
         cu_num: int,
@@ -381,6 +382,8 @@ class MoeProblem:
             extras["exclude_mxmoe"] = True
         if block_size_M is not None:
             extras["block_size_M"] = int(block_size_M)
+        if _exclude_flydsl_bspp:
+            extras["exclude_flydsl_bspp"] = True
         q_type = QuantType(q_type)
         return cls(
             arch=arch,
@@ -451,6 +454,7 @@ class MoeProblem:
             "_has_input_activation_scales": "a1_scale" in self.features,
             "has_global_scale": "global_scale" in self.features,
             "block_size_M": self.extras.get("block_size_M"),
+            "_exclude_flydsl_bspp": bool(self.extras.get("exclude_flydsl_bspp")),
         }
         return args, kwargs
 
