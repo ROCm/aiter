@@ -1663,6 +1663,7 @@ def test_r1_v3_large_m_configs(quant):
             _check_h7168_xcd_n_schedule(config, (mtpr, bucket))
             assert config.fused_stage2.skip_pad and config.fused_stage2.unit128 == 1, (mtpr, bucket)
             assert config.fused_stage2.unit128_a_look == 1, (mtpr, bucket)
+            assert config.fused_stage1.khalf_pipe, (mtpr, bucket)
             assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
             tuned = select_fused_config(
                 min(bucket, 16384), 16384, quant=quant, **R1_V3_SHAPE

@@ -2821,9 +2821,13 @@ def _with_r1_ep8_g2_unit128(config: MegaMoEConfig) -> MegaMoEConfig:
     Measured on gfx950 at bs = MTPR 8192 / 16384 / 32768 (8 ranks; uniform, zipf 1.0 and hot-expert routing, 3
     alternating rounds; outputs unchanged bit for bit) against the 64-row units (at 32768 without skip_pad):
     R1 A4W4 0.931x (0.925-0.944x a point and round), V3 A8W4 0.926x (0.910-0.946x).
+
+    The GEMM1 K-steps run K-half-major too (khalf_pipe, the V4-Pro A8W4 GEMM1): on top of the 128-row units R1 A4W4
+    0.991x (0.983-1.001x a point and round), V3 A8W4 0.993x (0.982-1.000x); together 0.923x / 0.919x.
     """
     return replace(
         config,
+        fused_stage1=replace(config.fused_stage1, khalf_pipe=True),
         fused_stage2=replace(config.fused_stage2, unit128=1, unit128_a_look=1),
     )
 
