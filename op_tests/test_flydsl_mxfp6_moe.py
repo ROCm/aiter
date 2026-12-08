@@ -876,6 +876,18 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
             )
         else:
             got["half tiles taken"] = taken(config=halves)
+        # the four waves of a tile load the A scales of 64 rows each
+        base = _config(st, tokens, topk, h_layout="rows")
+        for m in (96, 384):
+            tile = {"tile_m": m, "half_tiles": False}
+            odd = dataclasses.replace(
+                base,
+                route_m=m,
+                stage1=dataclasses.replace(base.stage1, **tile),
+                stage2=dataclasses.replace(base.stage2, **tile),
+            )
+            del calls[:]
+            got[f"{m}-row tiles refused"] = _refused(call, config=odd) and not calls
         del calls[:]
         none = call(
             hidden_states=_empty(0, hidden, dtype=dtypes.bf16),

@@ -409,8 +409,13 @@ def row_config(row) -> Mxfp6MoeConfig:
 
 def check_config(config: Mxfp6MoeConfig, a_fmt: str) -> None:
     """Raises ValueError for a config the kernels cannot run with a_fmt activations:
-    stage 1 in half tiles writing a 6-bit h tile-step-major (a half tile would lay its
-    rows out as a tile of its own, stage 2 reads whole routing tiles)."""
+    a tile of other than 128 or 256 rows or columns (the four waves of a tile load the
+    A scales of 64 rows each); stage 1 in half tiles writing a 6-bit h tile-step-major
+    (a half tile would lay its rows out as a tile of its own, stage 2 reads whole
+    routing tiles)."""
+    for stage in (config.stage1, config.stage2):
+        if stage.tile_m not in (128, 256) or stage.tile_n not in (128, 256):
+            raise ValueError(f"{stage}: tiles are 128 or 256 rows and columns")
     six_bit_tile_step = FORMATS[a_fmt][3] == 6 and config.h_layout == "tile_step"
     if six_bit_tile_step and config.stage1.half_tiles:
         raise ValueError(
