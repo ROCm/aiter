@@ -801,13 +801,13 @@ def _even_splits(gm: int, g: int, device: torch.device) -> Tensor:
 def _torch_fprop_ref(
     x: Tensor,
     w: Tensor,
-    split_sizes: Tensor,
+    group_sizes: Tensor,
 ) -> Tensor:
     GM = x.shape[0]
     N = w.shape[1]
     ref = torch.zeros(GM, N, dtype=torch.float32, device=x.device)
     row = 0
-    for g, rows in enumerate(split_sizes.tolist()):
+    for g, rows in enumerate(group_sizes.tolist()):
         rows = int(rows)
         if rows > 0:
             ref[row : row + rows] = x[row : row + rows].float() @ w[g].float().T
@@ -818,13 +818,13 @@ def _torch_fprop_ref(
 def _torch_dgrad_ref(
     dy: Tensor,
     w: Tensor,
-    split_sizes: Tensor,
+    group_sizes: Tensor,
 ) -> Tensor:
     GM = dy.shape[0]
     K = w.shape[2]
     ref = torch.zeros(GM, K, dtype=torch.float32, device=dy.device)
     row = 0
-    for g, rows in enumerate(split_sizes.tolist()):
+    for g, rows in enumerate(group_sizes.tolist()):
         rows = int(rows)
         if rows > 0:
             ref[row : row + rows] = dy[row : row + rows].float() @ w[g].float()
@@ -839,10 +839,10 @@ def test_gmm_fprop(GM: int, N: int, K: int, G: int):
     gen = torch.Generator(device=device).manual_seed(RNG_SEED)
     x = torch.randn(GM, K, dtype=torch.bfloat16, device=device, generator=gen)
     w = torch.randn(G, N, K, dtype=torch.bfloat16, device=device, generator=gen)
-    splits = _even_splits(GM, G, device)
+    group_sizes = _even_splits(GM, G, device)
 
-    ref = _torch_fprop_ref(x, w, splits)
-    out = gmm_fprop(x, w, splits)
+    ref = _torch_fprop_ref(x, w, group_sizes)
+    out = gmm_fprop(x, w, group_sizes)
 
     torch.cuda.synchronize()
     check_tensors(
@@ -861,10 +861,10 @@ def test_gmm_dgrad(GM: int, N: int, K: int, G: int):
     gen = torch.Generator(device=device).manual_seed(RNG_SEED)
     dy = torch.randn(GM, N, dtype=torch.bfloat16, device=device, generator=gen)
     w = torch.randn(G, N, K, dtype=torch.bfloat16, device=device, generator=gen)
-    splits = _even_splits(GM, G, device)
+    group_sizes = _even_splits(GM, G, device)
 
-    ref = _torch_dgrad_ref(dy, w, splits)
-    out = gmm_dgrad(dy, w, splits)
+    ref = _torch_dgrad_ref(dy, w, group_sizes)
+    out = gmm_dgrad(dy, w, group_sizes)
 
     torch.cuda.synchronize()
     check_tensors(
@@ -877,9 +877,9 @@ def test_gmm_dgrad(GM: int, N: int, K: int, G: int):
 
 
 def _torch_wgrad_ref(
-    dy: Tensor, x: Tensor, split_sizes: Tensor, dw_init: Tensor | None = None
+    dy: Tensor, x: Tensor, group_sizes: Tensor, dw_init: Tensor | None = None
 ) -> Tensor:
-    G = split_sizes.shape[0]
+    G = group_sizes.shape[0]
     N = dy.shape[1]
     K = x.shape[1]
     ref = (
@@ -888,7 +888,7 @@ def _torch_wgrad_ref(
         else torch.zeros(G, N, K, dtype=torch.float32, device=dy.device)
     )
     row = 0
-    for g, rows in enumerate(split_sizes.tolist()):
+    for g, rows in enumerate(group_sizes.tolist()):
         rows = int(rows)
         if rows > 0:
             ref[g] += dy[row : row + rows].float().T @ x[row : row + rows].float()
@@ -904,15 +904,15 @@ def test_gmm_wgrad(GM: int, N: int, K: int, G: int, accum: bool):
     gen = torch.Generator(device=device).manual_seed(RNG_SEED)
     dy = torch.randn(GM, N, dtype=torch.bfloat16, device=device, generator=gen)
     x = torch.randn(GM, K, dtype=torch.bfloat16, device=device, generator=gen)
-    splits = _even_splits(GM, G, device)
+    group_sizes = _even_splits(GM, G, device)
 
     if accum:
         dw = torch.randn(G, N, K, dtype=torch.float32, device=device, generator=gen)
-        ref = _torch_wgrad_ref(dy, x, splits, dw_init=dw)
-        out = gmm_wgrad(dy, x, splits, dw=dw, accum=True)
+        ref = _torch_wgrad_ref(dy, x, group_sizes, dw_init=dw)
+        out = gmm_wgrad(dy, x, group_sizes, dw=dw, accum=True)
     else:
-        ref = _torch_wgrad_ref(dy, x, splits)
-        out = gmm_wgrad(dy, x, splits, accum=False)
+        ref = _torch_wgrad_ref(dy, x, group_sizes)
+        out = gmm_wgrad(dy, x, group_sizes, accum=False)
 
     torch.cuda.synchronize()
     check_tensors(

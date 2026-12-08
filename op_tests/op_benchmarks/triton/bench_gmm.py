@@ -78,9 +78,6 @@ logger = logging.getLogger(__name__)
 
 GMM_TYPES: set[str] = {"gmm", "ptgmm", "nptgmm"}
 
-DEFAULT_GMM: str = "gmm"
-assert DEFAULT_GMM in GMM_TYPES, "Default GMM type isn't in set of GMM variants."
-
 
 # Real shapes, used by real models.
 # fmt: off
@@ -462,6 +459,59 @@ def add_trans_arg(
         )
 
 
+def _validate_combination(args: argparse.Namespace) -> None:
+    """Validate --op / --backend / --persistent / --accumulate combinations."""
+    op = args.op
+    backend = args.backend or "gluon"
+
+    if op == "dgrad" and backend == "triton":
+        raise argparse.ArgumentError(
+            None,
+            "--op dgrad --backend triton is not available. "
+            "Use --backend gluon for dgrad (gfx950 Gluon kernel).",
+        )
+
+    if args.persistent and op != "wgrad":
+        raise argparse.ArgumentError(
+            None,
+            f"--persistent only applies to --op wgrad, not --op {op}.",
+        )
+
+    if args.persistent and backend != "triton":
+        raise argparse.ArgumentError(
+            None,
+            "--persistent only applies to --backend triton. "
+            "The gluon wgrad kernel is always persistent.",
+        )
+
+    if args.accumulate and op != "wgrad":
+        raise argparse.ArgumentError(
+            None,
+            f"--accumulate only applies to --op wgrad, not --op {op}.",
+        )
+
+    if args.accumulate and backend == "triton":
+        raise argparse.ArgumentError(
+            None,
+            "--accumulate is only supported with --backend gluon. "
+            "Use --backend gluon --op wgrad --accumulate.",
+        )
+
+    triton_only_flags = []
+    if args.use_bias:
+        triton_only_flags.append("--use-bias")
+    if args.work_stealing:
+        triton_only_flags.append("--work-stealing")
+    if args.grid_dim is not None:
+        triton_only_flags.append("--grid-dim")
+    if triton_only_flags and backend == "gluon":
+        flags_str = ", ".join(triton_only_flags)
+        raise argparse.ArgumentError(
+            None,
+            f"{flags_str} only supported with --backend triton.",
+        )
+
+
 def validate_args(args: argparse.Namespace) -> argparse.Namespace:
     shape_args = [args.M, args.K, args.N, args.G]
     all_none = all(arg is None for arg in shape_args)
@@ -473,30 +523,13 @@ def validate_args(args: argparse.Namespace) -> argparse.Namespace:
             "M, K, N, and G must be either all provided or all absent",
         )
 
-    is_standalone = (
-        args.fprop
-        or getattr(args, "fprop_check", False)
-        or args.dgrad
-        or getattr(args, "dgrad_check", False)
-        or args.wgrad
-        or args.wgrad_accum
-        or args.wgrad_check
-    )
-    if (
-        not is_standalone
-        and args.backend == "gluon"
-        and (args.gmm_type != "gmm" or args.grid_dim is not None or args.work_stealing)
-    ):
-        raise argparse.ArgumentError(
-            None,
-            "--backend gluon only supports --gmm-type gmm without --grid-dim or --work-stealing",
-        )
-
     if args.unif_group_sizes and args.num_group_sizes != 1:
         raise argparse.ArgumentError(
             None,
             "number of distinct group sizes must be 1 when --unif-group-sizes is used",
         )
+
+    _validate_combination(args)
 
     return args
 
@@ -510,13 +543,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("N", type=positive_int, nargs="?", help="number of columns")
     parser.add_argument("G", type=positive_int, nargs="?", help="number of groups")
 
-    # GMM type
+    # Primary selectors
     parser.add_argument(
-        "--gmm-type",
+        "--op",
         type=str.lower,
-        choices=GMM_TYPES,
-        default=DEFAULT_GMM,
-        help=f"GMM variant to run: GMM, persistent TGMM, non-persistent TGMM (default: {DEFAULT_GMM})",
+        choices=["fprop", "dgrad", "wgrad"],
+        required=True,
+        help="operation: fprop (Y = X @ W^T), dgrad (dX = dY @ W), wgrad (dW = dY^T @ X)",
+    )
+    parser.add_argument(
+        "--persistent",
+        action="store_true",
+        help="use persistent triton wgrad kernel (only with --op wgrad --backend triton)",
+    )
+    parser.add_argument(
+        "--accumulate",
+        action="store_true",
+        help="accumulate into existing dw (only with --op wgrad --backend gluon)",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="check each shape against an FP32 reference",
     )
 
     # Data type
@@ -567,27 +615,22 @@ def parse_args() -> argparse.Namespace:
     override_parser_action(
         parser, action="--metric", choices=METRICS, default=DEFAULT_METRIC
     )
-    # Other arguments
+    # Triton-specific arguments
     parser.add_argument(
         "--use-bias",
         action="store_true",
-        help="use bias",
-    )
-    parser.add_argument(
-        "--accumulate",
-        action="store_true",
-        help="accumulate bias gradient",
+        help="use bias (triton backend only)",
     )
     parser.add_argument(
         "--grid-dim",
         type=positive_int,
         default=None,
-        help="override grid dimension config of persistent kernels",
+        help="override grid dimension config of persistent kernels (triton backend only)",
     )
     parser.add_argument(
         "--work-stealing",
         action="store_true",
-        help="enable work stealing dynamic load-balancing of persistent kernels",
+        help="enable work stealing (triton fprop only)",
     )
     parser.add_argument(
         "-o",
@@ -595,41 +638,6 @@ def parse_args() -> argparse.Namespace:
         help="write performance results to CSV file in the current directory",
     )
     parser.add_argument("--verbose", action="store_true", help="enable verbose output")
-    parser.add_argument(
-        "--fprop",
-        action="store_true",
-        help="run gfx950 Gluon fprop grouped GEMM benchmark (Y = X @ W^T per group)",
-    )
-    parser.add_argument(
-        "--fprop-check",
-        action="store_true",
-        help="check each fprop shape against FP32 reference",
-    )
-    parser.add_argument(
-        "--dgrad",
-        action="store_true",
-        help="run gfx950 Gluon dgrad grouped GEMM benchmark (dX = dY @ W per group)",
-    )
-    parser.add_argument(
-        "--dgrad-check",
-        action="store_true",
-        help="check each dgrad shape against FP32 reference",
-    )
-    parser.add_argument(
-        "--wgrad",
-        action="store_true",
-        help="run gfx950 Gluon wgrad grouped GEMM benchmark (dW = dY^T @ X per group)",
-    )
-    parser.add_argument(
-        "--wgrad-accum",
-        action="store_true",
-        help="pass accum=True to the wgrad kernel (accumulate into existing dw)",
-    )
-    parser.add_argument(
-        "--wgrad-check",
-        action="store_true",
-        help="check each wgrad shape against FP32 reference",
-    )
 
     try:
         return validate_args(parser.parse_args())
@@ -684,12 +692,12 @@ def benchmark_gmm_fprop(
 
     tflops_all: list[float] = []
     for gm, n, k, g in shapes:
-        splits = _even_splits(gm, g, device)
+        group_sizes = _even_splits(gm, g, device)
         x = torch.randn(gm, k, dtype=torch.bfloat16, device=device)
         w = torch.randn(g, n, k, dtype=torch.bfloat16, device=device)
         y = torch.empty(gm, n, dtype=torch.bfloat16, device=device)
 
-        launch = functools.partial(gluon_gmm_fprop, x, w, splits, y=y)
+        launch = functools.partial(gluon_gmm_fprop, x, w, group_sizes, y=y)
         launch()
         torch.cuda.synchronize()
         ms = triton.testing.do_bench(launch)
@@ -701,11 +709,11 @@ def benchmark_gmm_fprop(
 
         if check:
             y_check = torch.empty_like(y)
-            gluon_gmm_fprop(x, w, splits, y=y_check)
+            gluon_gmm_fprop(x, w, group_sizes, y=y_check)
             torch.cuda.synchronize()
             ref = torch.zeros_like(y_check, dtype=torch.float32)
             row = 0
-            for i, rows in enumerate(splits.tolist()):
+            for i, rows in enumerate(group_sizes.tolist()):
                 rows = int(rows)
                 ref[row : row + rows] = x[row : row + rows].float() @ w[i].float().T
                 row += rows
@@ -733,12 +741,12 @@ def benchmark_gmm_dgrad(
 
     tflops_all: list[float] = []
     for gm, n, k, g in shapes:
-        splits = _even_splits(gm, g, device)
+        group_sizes = _even_splits(gm, g, device)
         dy = torch.randn(gm, n, dtype=torch.bfloat16, device=device)
         w = torch.randn(g, n, k, dtype=torch.bfloat16, device=device)
         dx = torch.empty(gm, k, dtype=torch.bfloat16, device=device)
 
-        launch = functools.partial(gluon_gmm_dgrad, dy, w, splits, dx=dx)
+        launch = functools.partial(gluon_gmm_dgrad, dy, w, group_sizes, dx=dx)
         launch()
         torch.cuda.synchronize()
         ms = triton.testing.do_bench(launch)
@@ -750,11 +758,11 @@ def benchmark_gmm_dgrad(
 
         if check:
             dx_check = torch.empty_like(dx)
-            gluon_gmm_dgrad(dy, w, splits, dx=dx_check)
+            gluon_gmm_dgrad(dy, w, group_sizes, dx=dx_check)
             torch.cuda.synchronize()
             ref = torch.zeros_like(dx_check, dtype=torch.float32)
             row = 0
-            for i, rows in enumerate(splits.tolist()):
+            for i, rows in enumerate(group_sizes.tolist()):
                 rows = int(rows)
                 ref[row : row + rows] = dy[row : row + rows].float() @ w[i].float()
                 row += rows
@@ -783,12 +791,14 @@ def benchmark_gmm_wgrad(
 
     tflops_all: list[float] = []
     for gm, n, k, g in shapes:
-        splits = _even_splits(gm, g, device)
+        group_sizes = _even_splits(gm, g, device)
         dy = torch.randn(gm, n, dtype=torch.bfloat16, device=device)
         x = torch.randn(gm, k, dtype=torch.bfloat16, device=device)
         dw = torch.zeros(g, n, k, dtype=torch.float32, device=device)
 
-        launch = functools.partial(gluon_gmm_wgrad, dy, x, splits, dw=dw, accum=accum)
+        launch = functools.partial(
+            gluon_gmm_wgrad, dy, x, group_sizes, dw=dw, accum=accum
+        )
         launch()
         torch.cuda.synchronize()
         ms = triton.testing.do_bench(launch)
@@ -804,10 +814,10 @@ def benchmark_gmm_wgrad(
             if accum:
                 dw_check.normal_()
                 ref = dw_check.clone()
-            gluon_gmm_wgrad(dy, x, splits, dw=dw_check, accum=accum)
+            gluon_gmm_wgrad(dy, x, group_sizes, dw=dw_check, accum=accum)
             torch.cuda.synchronize()
             row = 0
-            for i, rows in enumerate(splits.tolist()):
+            for i, rows in enumerate(group_sizes.tolist()):
                 rows = int(rows)
                 ref[i] += dy[row : row + rows].float().T @ x[row : row + rows].float()
                 row += rows
@@ -832,62 +842,52 @@ def main() -> None:
     )
     logging.getLogger("matplotlib").setLevel(logging.CRITICAL + 1)
 
-    if args.fprop or args.fprop_check:
-        shape = (args.M, args.K, args.N, args.G)
-        bench_shape = None if all(arg is None for arg in shape) else shape
-        benchmark_gmm_fprop(
-            check=args.fprop_check,
-            bench_shape=bench_shape,
-        )
-        return
-
-    if args.dgrad or args.dgrad_check:
-        shape = (args.M, args.K, args.N, args.G)
-        bench_shape = None if all(arg is None for arg in shape) else shape
-        benchmark_gmm_dgrad(
-            check=args.dgrad_check,
-            bench_shape=bench_shape,
-        )
-        return
-
-    if args.wgrad or args.wgrad_accum or args.wgrad_check:
-        shape = (args.M, args.K, args.N, args.G)
-        bench_shape = None if all(arg is None for arg in shape) else shape
-        benchmark_gmm_wgrad(
-            accum=args.wgrad_accum,
-            check=args.wgrad_check,
-            bench_shape=bench_shape,
-        )
-        return
-
     shape = (args.M, args.K, args.N, args.G)
-    in_dtype = dtype_from_str(args.input_type)
-    out_dtype = dtype_from_str(args.output_type)
-    group_sizes_dtype = group_sizes_dtype_from_str(args.group_sizes_type)
-    bencher = RotatingBufferBench.from_dict(
-        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
-    )
+    bench_shape = None if all(arg is None for arg in shape) else shape
+    backend = args.backend or "gluon"
 
-    benchmark_gmm(
-        bencher,
-        args.gmm_type,
-        bench_shape=None if all(arg is None for arg in shape) else shape,
-        in_dtype=in_dtype,
-        out_dtype=out_dtype,
-        group_sizes_dtype=group_sizes_dtype,
-        trans_lhs=args.trans_lhs,
-        trans_rhs=args.trans_rhs,
-        rng_seed=args.rng_seed,
-        num_group_sizes=args.num_group_sizes,
-        unif_group_sizes=args.unif_group_sizes,
-        metric=args.metric,
-        use_bias=args.use_bias,
-        accumulate=args.accumulate,
-        grid_dim=args.grid_dim,
-        work_stealing=args.work_stealing,
-        output=args.o,
-        backend=args.backend or "triton",  # shared --backend: auto -> None
-    )
+    if backend == "gluon":
+        if args.op == "fprop":
+            benchmark_gmm_fprop(check=args.check, bench_shape=bench_shape)
+        elif args.op == "dgrad":
+            benchmark_gmm_dgrad(check=args.check, bench_shape=bench_shape)
+        elif args.op == "wgrad":
+            benchmark_gmm_wgrad(
+                accum=args.accumulate,
+                check=args.check,
+                bench_shape=bench_shape,
+            )
+    elif backend == "triton":
+        in_dtype = dtype_from_str(args.input_type)
+        out_dtype = dtype_from_str(args.output_type)
+        group_sizes_dtype = group_sizes_dtype_from_str(args.group_sizes_type)
+        bencher = RotatingBufferBench.from_dict(
+            {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+        )
+        if args.op == "fprop":
+            gmm_type = "gmm"
+        elif args.op == "wgrad":
+            gmm_type = "ptgmm" if args.persistent else "nptgmm"
+        benchmark_gmm(
+            bencher,
+            gmm_type,
+            bench_shape=bench_shape,
+            in_dtype=in_dtype,
+            out_dtype=out_dtype,
+            group_sizes_dtype=group_sizes_dtype,
+            trans_lhs=args.trans_lhs,
+            trans_rhs=args.trans_rhs,
+            rng_seed=args.rng_seed,
+            num_group_sizes=args.num_group_sizes,
+            unif_group_sizes=args.unif_group_sizes,
+            metric=args.metric,
+            use_bias=args.use_bias,
+            accumulate=args.accumulate,
+            grid_dim=args.grid_dim,
+            work_stealing=args.work_stealing,
+            output=args.o,
+            backend="triton",
+        )
 
 
 if __name__ == "__main__":

@@ -117,7 +117,7 @@ def _gmm_fprop_gfx950_kernel(
     x_ptr,  # [GM, K]  bf16
     w_ptr,  # [G, N, K] bf16
     y_ptr,  # [GM, N]  bf16
-    split_sizes_ptr,  # [G] int32
+    group_sizes_ptr,  # [G] int32
     G: gl.constexpr,
     N: gl.constexpr,
     K: gl.constexpr,
@@ -130,7 +130,7 @@ def _gmm_fprop_gfx950_kernel(
     NBUF: gl.constexpr,
 ):
     pid = gl.program_id(axis=0)
-    Mg = gl.load(split_sizes_ptr).to(gl.int32)
+    Mg = gl.load(group_sizes_ptr).to(gl.int32)
 
     if NUM_XCDS != 1 and NUM_CUS % NUM_XCDS == 0:
         pids_per_xcd = NUM_CUS // NUM_XCDS
@@ -244,7 +244,7 @@ def _gmm_fprop_gfx950_kernel(
     row_start = 0
 
     for g in range(G):
-        Mg_next = gl.load(split_sizes_ptr + min(g + 1, G - 1)).to(gl.int32)
+        Mg_next = gl.load(group_sizes_ptr + min(g + 1, G - 1)).to(gl.int32)
         num_m_tiles = gl.cdiv(Mg, BLOCK_SIZE_M)
         num_tiles = num_m_tiles * num_n_tiles
 
@@ -470,7 +470,7 @@ def _gmm_fprop_gfx950_kernel(
 def gmm_fprop(
     x: torch.Tensor,  # [GM, K]  bf16
     w: torch.Tensor,  # [G, N, K] bf16
-    split_sizes: torch.Tensor,  # [G] int32
+    group_sizes: torch.Tensor,  # [G] int32
     *,
     y: torch.Tensor | None = None,  # [GM, N]
     num_cus: int | None = None,
@@ -480,7 +480,7 @@ def gmm_fprop(
     Args:
         x: input activations, shape [GM, K], bf16, contiguous.
         w: weight tensor, shape [G, N, K], bf16, contiguous.
-        split_sizes: rows per group, shape [G], int32. Sum equals GM.
+        group_sizes: rows per group, shape [G], int32. Sum equals GM.
         y: output tensor, shape [GM, N]. Allocated if None.
         num_cus: number of CUs (auto-detected if None).
 
@@ -495,7 +495,7 @@ def gmm_fprop(
     GM, K = x.shape
     G, N, K_w = w.shape
     assert K == K_w, f"K mismatch: x K={K} vs w K={K_w}"
-    assert split_sizes.shape == (G,), f"split_sizes must be [G={G}]"
+    assert group_sizes.shape == (G,), f"group_sizes must be [G={G}]"
     assert x.stride(0) == K and x.stride(1) == 1, "x must be contiguous [GM, K]"
     assert (
         w.stride(0) == N * K and w.stride(1) == K and w.stride(2) == 1
@@ -519,7 +519,7 @@ def gmm_fprop(
         x_ptr=x,
         w_ptr=w,
         y_ptr=y,
-        split_sizes_ptr=split_sizes,
+        group_sizes_ptr=group_sizes,
         G=G,
         N=N,
         K=K,
@@ -560,7 +560,7 @@ def _gmm_dgrad_gfx950_kernel(
     dy_ptr,  # [GM, N]  bf16
     w_ptr,  # [G, N, K] bf16
     dx_ptr,  # [GM, K]  bf16
-    split_sizes_ptr,  # [G] int32
+    group_sizes_ptr,  # [G] int32
     G: gl.constexpr,
     N: gl.constexpr,
     K: gl.constexpr,
@@ -573,7 +573,7 @@ def _gmm_dgrad_gfx950_kernel(
     NBUF: gl.constexpr,
 ):
     pid = gl.program_id(axis=0)
-    Mg = gl.load(split_sizes_ptr).to(gl.int32)
+    Mg = gl.load(group_sizes_ptr).to(gl.int32)
 
     if NUM_XCDS != 1 and NUM_CUS % NUM_XCDS == 0:
         pids_per_xcd = NUM_CUS // NUM_XCDS
@@ -689,7 +689,7 @@ def _gmm_dgrad_gfx950_kernel(
     row_start = 0
 
     for g in range(G):
-        Mg_next = gl.load(split_sizes_ptr + min(g + 1, G - 1)).to(gl.int32)
+        Mg_next = gl.load(group_sizes_ptr + min(g + 1, G - 1)).to(gl.int32)
         num_m_tiles = gl.cdiv(Mg, BLOCK_SIZE_M)
         num_tiles = num_m_tiles * num_n_tiles
 
@@ -909,7 +909,7 @@ def _gmm_dgrad_gfx950_kernel(
 def gmm_dgrad(
     dy: torch.Tensor,  # [GM, N]  bf16
     w: torch.Tensor,  # [G, N, K] bf16
-    split_sizes: torch.Tensor,  # [G] int32
+    group_sizes: torch.Tensor,  # [G] int32
     *,
     dx: torch.Tensor | None = None,  # [GM, K]
     num_cus: int | None = None,
@@ -919,7 +919,7 @@ def gmm_dgrad(
     Args:
         dy: gradient output, shape [GM, N], bf16, contiguous.
         w: weight tensor, shape [G, N, K], bf16, contiguous.
-        split_sizes: rows per group, shape [G], int32. Sum equals GM.
+        group_sizes: rows per group, shape [G], int32. Sum equals GM.
         dx: output gradient, shape [GM, K]. Allocated if None.
         num_cus: number of CUs (auto-detected if None).
 
@@ -934,7 +934,7 @@ def gmm_dgrad(
     GM, N = dy.shape
     G, N_w, K = w.shape
     assert N == N_w, f"N mismatch: dy N={N} vs w N={N_w}"
-    assert split_sizes.shape == (G,), f"split_sizes must be [G={G}]"
+    assert group_sizes.shape == (G,), f"group_sizes must be [G={G}]"
     assert dy.stride(0) == N and dy.stride(1) == 1, "dy must be contiguous [GM, N]"
     assert (
         w.stride(0) == N * K and w.stride(1) == K and w.stride(2) == 1
@@ -958,7 +958,7 @@ def gmm_dgrad(
         dy_ptr=dy,
         w_ptr=w,
         dx_ptr=dx,
-        split_sizes_ptr=split_sizes,
+        group_sizes_ptr=group_sizes,
         G=G,
         N=N,
         K=K,
@@ -1008,7 +1008,7 @@ def _gmm_wgrad_gfx950_kernel(
     dy_ptr,              # [GM, N]  bf16
     x_ptr,               # [GM, K]  bf16
     dw_ptr,              # [G, N, K] fp32
-    split_sizes_ptr,     # [G] int32
+    group_sizes_ptr,     # [G] int32
     G: gl.constexpr,
     N: gl.constexpr,
     K: gl.constexpr,
@@ -1024,7 +1024,7 @@ def _gmm_wgrad_gfx950_kernel(
     XCD_CHUNK: gl.constexpr,
 ):
     pid = gl.program_id(axis=0)
-    Mg = gl.load(split_sizes_ptr).to(gl.int32)
+    Mg = gl.load(group_sizes_ptr).to(gl.int32)
 
     if L2_WINDOW == 0 and NUM_XCDS != 1 and NUM_CUS % NUM_XCDS == 0:
         pids_per_xcd = NUM_CUS // NUM_XCDS
@@ -1111,7 +1111,7 @@ def _gmm_wgrad_gfx950_kernel(
     row_start = 0
 
     for g in range(G):
-        Mg_next = gl.load(split_sizes_ptr + min(g + 1, G - 1)).to(gl.int32)
+        Mg_next = gl.load(group_sizes_ptr + min(g + 1, G - 1)).to(gl.int32)
 
         while tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
             tile_in_group = tile_idx - last_problem_end
@@ -1286,7 +1286,7 @@ def _gmm_wgrad_gfx950_kernel(
 def gmm_wgrad(
     dy: torch.Tensor,       # [GM, N]  bf16
     x: torch.Tensor,        # [GM, K]  bf16
-    split_sizes: torch.Tensor,  # [G] int32
+    group_sizes: torch.Tensor,  # [G] int32
     *,
     dw: torch.Tensor | None = None,  # [G, N, K]
     accum: bool = False,
@@ -1297,7 +1297,7 @@ def gmm_wgrad(
     Args:
         dy: gradient output, shape [GM, N], bf16, contiguous.
         x: input activations, shape [GM, K], bf16, contiguous.
-        split_sizes: rows per group, shape [G], int32. Sum equals GM.
+        group_sizes: rows per group, shape [G], int32. Sum equals GM.
         dw: output weight gradient, shape [G, N, K], fp32. Allocated if None.
         accum: when True, accumulates into the existing dw values.
         num_cus: number of CUs (auto-detected if None).
@@ -1312,7 +1312,7 @@ def gmm_wgrad(
     GM, N = dy.shape
     GM_x, K = x.shape
     assert GM == GM_x, f"row mismatch: dy GM={GM} vs x GM={GM_x}"
-    (G,) = split_sizes.shape
+    (G,) = group_sizes.shape
     assert dy.stride(0) == N and dy.stride(1) == 1, "dy must be contiguous [GM, N]"
     assert x.stride(0) == K and x.stride(1) == 1, "x must be contiguous [GM, K]"
     assert N % _BLOCK_SIZE_M == 0, f"N={N} must be a multiple of {_BLOCK_SIZE_M}"
@@ -1334,7 +1334,7 @@ def gmm_wgrad(
         dy_ptr=dy,
         x_ptr=x,
         dw_ptr=dw,
-        split_sizes_ptr=split_sizes,
+        group_sizes_ptr=group_sizes,
         G=G,
         N=N,
         K=K,
