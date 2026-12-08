@@ -345,6 +345,12 @@ class _CompactDispatch(_Dispatch):
                 regions["tile_flag"] = tile_flag_nbytes(
                     compact_rows=geo.cap, world_size=config.world_size
                 )
+            from ..compact_plan import S1F_PULL, s1f_pull_stage_nbytes
+
+            if S1F_PULL:
+                regions["pull_stage"] = s1f_pull_stage_nbytes(
+                    topk=topk, wire_row=geo.wire_row
+                )
         return regions
 
     def build(self, res: _EpResources) -> None:
@@ -378,7 +384,7 @@ class _CompactDispatch(_Dispatch):
             torch.empty(segs, dtype=torch.int32, device=device) for _ in slots
         ]
         self._barriers = [
-            torch.zeros(4, dtype=torch.int32, device=device) for _ in slots
+            torch.zeros(8, dtype=torch.int32, device=device) for _ in slots
         ]
         # The grouped GEMM reads the compact rows' experts off the plan, so it
         # is handed placeholders for the per-row routing.
@@ -561,6 +567,7 @@ class _CompactDispatch(_Dispatch):
                 self._step.align_m,
                 tok_map=not s1f,
                 quant_src=hidden_states if fused_quant else None,
+                wts=topk_weights,
             )
         if fused_quant:
             payload = self._quant_payload[:token_count]
@@ -580,6 +587,7 @@ class _CompactDispatch(_Dispatch):
                 payload=payload,
                 scales_ptr=scales_ptr,
                 wts_ptr=topk_weights.data_ptr(),
+                pull=getattr(self, "_pull_by_slot", {}).get(int(slot), False),
             )
         else:
             stream = fx.Stream(torch.cuda.current_stream())
@@ -809,6 +817,7 @@ class _CompactDispatch(_Dispatch):
         token_count: int | None = None,
         tok_map: bool = True,
         quant_blocks: int = 0,
+        pull: bool = False,
     ):
         """The compact-plan launch that aligns each expert's rows to ``align_m``.
 
@@ -841,7 +850,7 @@ class _CompactDispatch(_Dispatch):
                 else int(token_count) * int(self.config.topk)
             )
             blocks = compact_plan_blocks(routes)
-            key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb)
+            key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb, bool(pull))
         else:
             waves, blocks = None, None
             key = (align_m, slot)
@@ -869,6 +878,13 @@ class _CompactDispatch(_Dispatch):
                 }
                 if plan_s1f:
                     extra.update(s1f=True, write_tok_map=write_tok_map, align_m=align_m)
+                    if pull:
+                        extra.update(
+                            pull=True,
+                            off_pull_stage=arena.offset("pull_stage"),
+                            pull_meta_stride=int(config.max_tokens_per_rank)
+                            * int(config.topk),
+                        )
             # Stage-1: runs and tile_info per producer flag tile; experts are
             # still padded to the step's GEMM1 tile (align_m).
             tile_m = align_m
@@ -917,6 +933,7 @@ class _CompactDispatch(_Dispatch):
         plan_s1f: bool = False,
         quant_src_ptr: int = 0,
         wire_ptr: int = 0,
+        wts_ptr: int = 0,
     ) -> tuple:
         bufs = self._slot_bufs(slot)
         args = (
@@ -938,6 +955,7 @@ class _CompactDispatch(_Dispatch):
                 bufs["tile_src"].data_ptr(),
                 int(quant_src_ptr),
                 int(wire_ptr),
+                int(wts_ptr),
             )
         return args + (fx.Stream(torch.cuda.current_stream()),)
 
@@ -950,11 +968,18 @@ class _CompactDispatch(_Dispatch):
         *,
         tok_map: bool = True,
         quant_src: torch.Tensor | None = None,
+        wts: torch.Tensor | None = None,
     ) -> None:
         plan_s1f = self.fusion.plan_mode(align_m) and not self.fusion.step_off()
         qb = _QUANT_FUSE_BLOCKS if plan_s1f and quant_src is not None else 0
         quant_ptr = 0 if quant_src is None else quant_src.data_ptr()
         wire_ptr = 0 if self.fusion.wire is None else self.fusion.wire.data_ptr()
+        from ..compact_plan import s1f_pull_step
+
+        pull = plan_s1f and s1f_pull_step(token_count, qb > 0 and wts is not None)
+        if not hasattr(self, "_pull_by_slot"):
+            self._pull_by_slot = {}
+        self._pull_by_slot[int(slot)] = bool(pull)
         _run_compiled(
             self._plan_for(
                 align_m,
@@ -962,6 +987,7 @@ class _CompactDispatch(_Dispatch):
                 token_count,
                 tok_map=tok_map,
                 quant_blocks=qb,
+                pull=pull,
             ),
             *self._plan_args(
                 topk_ids.data_ptr(),
@@ -970,6 +996,7 @@ class _CompactDispatch(_Dispatch):
                 plan_s1f=plan_s1f,
                 quant_src_ptr=quant_ptr,
                 wire_ptr=wire_ptr,
+                wts_ptr=0 if wts is None else wts.data_ptr(),
             ),
         )
         self._plan_pending = True

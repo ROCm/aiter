@@ -48,6 +48,7 @@ from . import tdm_prims as TDM
 from .config import _LANE_MASK as LANE_MASK
 from .config import _LOG2_WAVE_SIZE as LOG2_WAVE
 from .config import _WAVE_SIZE as WAVE
+from .config import route_weight_bits
 
 #: S1F plan: the runs of the last AITER_S1F_SHARED_FIRST local experts (the
 #: LOCAL_REPLICA fused shared experts, whose rows never leave the rank) go
@@ -67,6 +68,31 @@ PLAN_SHAGG = os.environ.get("AITER_PLAN_SHAGG", "1") == "1"
 #: trace dump (AITER_S1F_TRACE=1) saves them with its own, on one time base.
 PLAN_TRACE = os.environ.get("AITER_PLAN_TRACE", "0") == "1"
 PLAN_TRACE_WORDS = 8
+#: Pull dispatch prototype (AITER_S1F_PULL=1, bench only, decode steps of at
+#: most S1F_PULL_MAX_TOK tokens a rank with the fused quant): the plan's quant
+#: blocks write every routed row, rowmap pair (meta, w) in its pad, to a staging
+#: region of this rank's arena in send order before block 0 publishes the
+#: histogram, so a peer that has the histogram can read the rows; the plan
+#: then emits a PULL run table (this rank's rows, source-major per expert,
+#: with the source's send offsets) that the S1F producers read from the
+#: sources' staging. Every new wait is bounded: on timeout it raises
+#: barrier[PULL_ERR] and goes on (wrong rows, never a hang).
+S1F_PULL = os.environ.get("AITER_S1F_PULL", "0") == "1"
+S1F_PULL_MAX_TOK = 128
+#: Plan barrier words of the pull handshake (the barrier buffer holds 8).
+PULL_READY, PULL_DONE, PULL_ERR = 4, 5, 6
+PULL_SPIN = 1 << 20
+_SCOPE_SYS = 3 << 3
+
+
+def s1f_pull_step(token_count: int, quant_fused: bool = True) -> bool:
+    """Whether a step runs the pull dispatch prototype (plan and stage 1 agree)."""
+    return bool(S1F_PULL and quant_fused and 0 < int(token_count) <= S1F_PULL_MAX_TOK)
+
+
+def s1f_pull_stage_nbytes(*, topk: int, wire_row: int) -> int:
+    """The pull staging region: every route of S1F_PULL_MAX_TOK tokens."""
+    return int(S1F_PULL_MAX_TOK) * int(topk) * int(wire_row)
 
 
 def _plan_now_lo():
@@ -353,6 +379,7 @@ def compact_plan_lds_bytes(
     s1f: bool = False,
     compact_cap: int = 0,
     tile_m: int = 1,
+    pull: bool = False,
 ) -> int:
     """Dynamic LDS ``tdm_compact_plan`` allocates, in its allocation order.
 
@@ -389,6 +416,8 @@ def compact_plan_lds_bytes(
             sizes.append((g.chunk_cap * 4, 16))
             if int(plan_blocks) > 1:
                 sizes += [(g.segs * 4, 16)] * 2
+        if pull:
+            sizes += [(g.segs * 4, 16)] * 2
     off = 0
     for size, align in sizes:
         off = (off + align - 1) // align * align + size
@@ -420,6 +449,9 @@ def compile_tdm_compact_plan(
     s1f: bool = False,
     write_tok_map: bool = True,
     align_m: int | None = None,
+    pull: bool = False,
+    off_pull_stage: int = 0,
+    pull_meta_stride: int = 0,
 ):
     """Compile the compact-plan kernel. ``hist_stride`` is ``npes * row_dwords``.
 
@@ -538,6 +570,8 @@ def compile_tdm_compact_plan(
         kernel_name += "_s1f" if s1f else "_runs"
         if PLAN_TRACE:
             kernel_name += "_ptr"
+        if pull:
+            kernel_name += "_pull"
         if not 1 <= run_rows <= 15:
             raise ValueError(f"run_rows={run_rows} must fit the 4-bit run field")
         if max_routes >= (1 << 27):
@@ -618,6 +652,23 @@ def compile_tdm_compact_plan(
     rr_shift = run_rows.bit_length() - 1
     per_tile = (tile_m + run_rows - 1) // run_rows
     bnd_n = npes + 1
+    pull = bool(pull)
+    if pull and S1F_PULL_MAX_TOK * int(topk) > int(quant_blocks) * (plan_threads // WAVE):
+        raise ValueError("the pull pack takes one route a quant wave")
+    if pull and not (
+        s1f
+        and plan_blocks == 1
+        and quant_blocks > 0
+        and use_tag
+        and not stage_send
+        and not write_tok_map
+        and npes <= 15
+        and pull_meta_stride > 0
+    ):
+        raise ValueError(
+            "the pull dispatch prototype needs the S1F plan with one plan block, "
+            "the fused quant, tagged rows, no staged send list or tok_map rewrite"
+        )
     lds_bytes = compact_plan_lds_bytes(
         npes=npes,
         experts_per_rank=epr,
@@ -627,6 +678,7 @@ def compile_tdm_compact_plan(
         s1f=s1f,
         compact_cap=compact_cap,
         tile_m=tile_m,
+        pull=pull,
     )
     if lds_bytes > PLAN_LDS_BYTES:
         tiles = (
@@ -814,6 +866,13 @@ def compile_tdm_compact_plan(
                     bcnt_ptr = smem.allocate(segs * 4, 16)._ptr
                     lds_lpos = fx.Int64(fx.ptrtoint(lpos_ptr))
                     lds_bcnt = fx.Int64(fx.ptrtoint(bcnt_ptr))
+            if const_expr(pull):
+                # Per pull position (le outer, source rotated by rank inner):
+                # the first destination row, and the source's send offset.
+                pullb_ptr = smem.allocate(segs * 4, 16)._ptr
+                pulls_ptr = smem.allocate(segs * 4, 16)._ptr
+                lds_pullb = fx.Int64(fx.ptrtoint(pullb_ptr))
+                lds_pulls = fx.Int64(fx.ptrtoint(pulls_ptr))
 
             def _run_seg(p):
                 """Run-order position -> (segment, dest): le outer, j inner."""
@@ -890,6 +949,12 @@ def compile_tdm_compact_plan(
                     buffer_store(total, rsrc_runs, RUN_HDR_ROWS)
                     _st(lds_misc, 0, total)
 
+            def _soff_emit_pull(p, live, excl, nb):
+                if live:
+                    seg_p = _seg_of_pos(p)
+                    _st(lds_sendpos, seg_p, excl)
+                    buffer_store(excl, rsrc_runs, RUN_HDR_SEND_OFF + seg_p)
+
         # Every LDS table is allocated by now, and the size checked against
         # the workgroup's LDS above must be the allocator's.
         if smem.allocated_bytes != lds_bytes:
@@ -897,6 +962,19 @@ def compile_tdm_compact_plan(
                 f"compact plan allocated {smem.allocated_bytes} B of LDS, but "
                 f"compact_plan_lds_bytes sized it at {lds_bytes} B"
             )
+
+        def _pull_wait_ge(word, target):
+            """Pull prototype: thread-local bounded spin until barrier[word] >=
+            target; on timeout raise barrier[PULL_ERR] and return (no hang)."""
+            a = addr_barrier + fx.Int64(4 * word)
+            v = fx.Int32(comm_ops.load_i32_global_agent(a))
+            it = fx.Int32(0)
+            while (v < target) & (it < fx.Int32(PULL_SPIN)):
+                rocdl.s_sleep(1)
+                v = fx.Int32(comm_ops.load_i32_global_agent(a))
+                it = it + fx.Int32(1)
+            if it >= fx.Int32(PULL_SPIN):
+                buffer_store(fx.Int32(word), rsrc_bar, PULL_ERR)
 
         def _ptr(i):
             """AITER_PLAN_TRACE: block 0's thread 0 stamps phase i."""
@@ -1019,6 +1097,21 @@ def compile_tdm_compact_plan(
             # another thread order: the stores must land first.
             fx.barrier()
         _ptr(1)
+        if const_expr(pull):
+            # Pull: this rank's send offsets now (run order, its own counts),
+            # in LDS and the run header, and released to the quant blocks,
+            # which stage every route's row at sendpos[seg] + intra (tok_map).
+            _wave_positions(
+                _seg_of_pos,
+                lambda seg_q: _ld(lds_hist, seg_q) & fx.Int32(cmask),
+                _soff_emit_pull,
+                _soff_total,
+            )
+            fx.barrier()
+            if tid == 0:
+                comm_ops.store_i32_global_agent_release(
+                    addr_barrier + fx.Int64(4 * PULL_READY), gen
+                )
 
         def _stage_routes(slot_base):
             """This block's valid routes into lds_send[slot_base[seg] + intra]."""
@@ -1098,8 +1191,9 @@ def compile_tdm_compact_plan(
                     comm_ops.store_i32_lds(lds_hist + fx.Int64(s) * fx.Int64(4), total)
                 fx.barrier()
 
-            if tid == 0:
-                buffer_store(gen, rsrc_bar, 2)
+            if const_expr(not pull):
+                if tid == 0:
+                    buffer_store(gen, rsrc_bar, 2)
             if const_expr(hist_pingpong):
                 parity = gen & arith.constant(1)
                 hist_off = off_hist + parity * hist_stride * 4
@@ -1144,6 +1238,16 @@ def compile_tdm_compact_plan(
                         comm_ops.store_i32_lds(
                             slot_addr, comm_ops.load_i32_lds(slot_addr) | tag
                         )
+                    _lds_barrier()
+                if const_expr(pull):
+                    # Pull: peers read the staged rows once they have this
+                    # row, so every quant block has to be done first. The
+                    # quant blocks read gen at their start, so it advances
+                    # only now; the done count is rearmed for the next launch.
+                    if tid == 0:
+                        _pull_wait_ge(PULL_DONE, fx.Int32(quant_blocks))
+                        buffer_store(fx.Int32(0), rsrc_bar, PULL_DONE)
+                        buffer_store(gen, rsrc_bar, 2)
                     _lds_barrier()
                 if warp < npes:
                     if const_expr(use_tag):
@@ -1372,7 +1476,32 @@ def compile_tdm_compact_plan(
                         # Only the other blocks read it (after the release).
                         buffer_store(send, rsrc_base, idx)
                     _st(lds_hist, idx, send)
-                    if const_expr(emit_runs):
+                    if const_expr(pull):
+                        # Pull: this rank's rows of expert e, source-major, by
+                        # pull position (le outer, source rotated by rank).
+                        if dest == fx.Int32(rank):
+                            le_p = safe_e
+                            if const_expr(shared_first):
+                                le_p = le_p + fx.Int32(shared_first)
+                                le_p = fx.Int32(
+                                    (le_p >= fx.Int32(epr)).select(
+                                        le_p - fx.Int32(epr), le_p
+                                    )
+                                )
+                            pb = expert_start
+                            for src in range_constexpr(npes):
+                                c_s = _ld(lds_matrix, fx.Int32(src * hist_dwords) + idx)
+                                c_cl = _imin(
+                                    c_s, _imax(fx.Int32(compact_cap) - pb, fx.Int32(0))
+                                )
+                                p_pl = le_p * fx.Int32(npes) + fx.Int32(
+                                    (src - rank) % npes
+                                )
+                                _st(lds_ccl, p_pl, c_cl)
+                                _st(lds_rcnt, p_pl, _run_count(pb, c_cl))
+                                _st(lds_pullb, p_pl, pb)
+                                pb = pb + c_s
+                    elif const_expr(emit_runs):
                         # My rows of this segment inside compact_cap and their
                         # runs, stored by run-order position (le outer, dest
                         # rotated by rank inner) for the run emission.
@@ -1452,6 +1581,57 @@ def compile_tdm_compact_plan(
                         carry = _scan_chunk(dest, chunk, carry)
             _lds_barrier()
             _ptr(4)
+            if const_expr(pull):
+                # Pull: source s's send offset of each of its segments to this
+                # rank -- the prefix of s's own counts in s's run order (le
+                # outer, destination rotated by s) -- by pull position.
+                if warp < npes:
+                    j_src = fx.Int32(warp_u)
+                    s_src = j_src + fx.Int32(rank)
+                    s_src = fx.Int32(
+                        (s_src >= fx.Int32(npes)).select(s_src - fx.Int32(npes), s_src)
+                    )
+                    carry_s = fx.Int32(0)
+                    for ch in range_constexpr(n_chunks):
+                        p_q = fx.Int32(ch * WAVE) + lane_i
+                        live_q = p_q < fx.Int32(segs)
+                        p_qs = fx.Int32(live_q.select(p_q, fx.Int32(0)))
+                        lq = p_qs // fx.Int32(npes)
+                        jq = p_qs - lq * fx.Int32(npes)
+                        d_q = s_src + jq
+                        d_q = fx.Int32(
+                            (d_q >= fx.Int32(npes)).select(d_q - fx.Int32(npes), d_q)
+                        )
+                        le_q2 = lq
+                        if const_expr(shared_first):
+                            le_q2 = le_q2 + fx.Int32(epr - shared_first)
+                            le_q2 = fx.Int32(
+                                (le_q2 >= fx.Int32(epr)).select(
+                                    le_q2 - fx.Int32(epr), le_q2
+                                )
+                            )
+                        v_q = fx.Int32(
+                            live_q.select(
+                                _ld(
+                                    lds_matrix,
+                                    s_src * fx.Int32(hist_dwords)
+                                    + d_q * fx.Int32(epr)
+                                    + le_q2,
+                                ),
+                                fx.Int32(0),
+                            )
+                        )
+                        inc_q = _wave32_inclusive_scan_i32(v_q, lane_i)
+                        if live_q & (d_q == fx.Int32(rank)):
+                            _st(
+                                lds_pulls,
+                                lq * fx.Int32(npes) + j_src,
+                                carry_s + inc_q - v_q,
+                            )
+                        carry_s = carry_s + fx.Int32(
+                            readlane(T.i32, arith.unwrap(inc_q), WAVE - 1)
+                        )
+                _lds_barrier()
 
         if const_expr(plan_blocks > 1):
             if const_expr(early_release):
@@ -1614,10 +1794,20 @@ def compile_tdm_compact_plan(
                         lo_v = fx.Int32(ok.select(v_c, lo_v))
                     p = p0 + lo_p
                     k = rl - lo_v
-                    seg, d = _run_seg(p)
-                    b = _ld(lds_hist, seg)
-                    c = _ld(lds_ccl, p)
-                    soff = _ld(lds_sendpos, seg)
+                    if const_expr(pull):
+                        # Pull: d is the SOURCE; b this rank's first row of
+                        # the segment, soff the source's send offset of it.
+                        lq_r = p // fx.Int32(npes)
+                        d = p - lq_r * fx.Int32(npes) + fx.Int32(rank)
+                        d = fx.Int32((d >= fx.Int32(npes)).select(d - fx.Int32(npes), d))
+                        b = _ld(lds_pullb, p)
+                        c = _ld(lds_ccl, p)
+                        soff = _ld(lds_pulls, p)
+                    else:
+                        seg, d = _run_seg(p)
+                        b = _ld(lds_hist, seg)
+                        c = _ld(lds_ccl, p)
+                        soff = _ld(lds_sendpos, seg)
                     f = _first_part(b, c)
                     nf = _rceil(f)
                     row_end = b + c
@@ -1656,7 +1846,7 @@ def compile_tdm_compact_plan(
                         )
 
         _ptr(6)
-        if const_expr(write_tok_map or not stage_send):
+        if const_expr((write_tok_map or not stage_send) and not pull):
             for local in range(tid, r_n, plan_threads):
                 route = r0 + local
                 if const_expr(merge_routes):
@@ -1713,6 +1903,7 @@ def compile_tdm_compact_plan(
             addr_tile_src: Int64,
             addr_hidden: Int64,
             addr_wire: Int64,
+            addr_wts: Int64,
         ):
             # The plan owns blocks [0, plan_blocks); the rest quantize. Those
             # CUs are idle for the plan's whole run, and the cross-block
@@ -1782,6 +1973,149 @@ def compile_tdm_compact_plan(
                     )
                     g = g + stride
 
+            def _pull_pack(qid):
+                """Pull prototype, in place of the wire quant: one wave a route
+                (at most one each: S1F_PULL_MAX_TOK * topk routes <= the quant
+                waves). The wave loads its token's row first (the token is the
+                route's, no plan needed), waits for block 0's send offsets,
+                then quantizes the row into the staging row sendpos[seg] +
+                intra (tok_map) with its rowmap pair (meta, w) in the pad, and
+                the block publishes its rows (system-scope release) before it
+                counts itself done; block 0 then publishes the histogram."""
+                tid_q = fx.Int32(fx.thread_idx.x)
+                rsrc_bq = create_buffer_resource_from_addr(addr_barrier)
+                # gen of this launch: block 0 advances barrier[2] only after
+                # every quant block has counted itself done.
+                gen_q = fx.Int32(buffer_load(rsrc_bq, 2, vec_width=1, dtype=T.i32)) + fx.Int32(1)
+                groups_per_row = quant_model_dim // 32
+                gpl = -(-groups_per_row // WAVE)
+                win_q = cco.CachedWindow(arena)
+                stage_va = (
+                    win_q.base
+                    + fx.Int64(my_lsa_rank) * win_q.stride
+                    + fx.Int64(off_pull_stage)
+                )
+                # Bounded: a masked store's lane is moved to offset 0x7FFFFFFF,
+                # dropped only past num_records (unbounded, it would write).
+                rsrc_st = create_buffer_resource_from_addr(
+                    stage_va,
+                    num_records_bytes=S1F_PULL_MAX_TOK * int(topk) * quant_row_stride,
+                )
+                rsrc_in = create_buffer_resource_from_addr(addr_hidden)
+                rsrc_mq = create_buffer_resource_from_addr(addr_tok_map)
+                rsrc_rq = create_buffer_resource_from_addr(addr_runs)
+                rsrc_wq = create_buffer_resource_from_addr(addr_wts)
+                waves_pb = plan_threads // WAVE
+                wv = fx.Int32(readfirstlane(T.i32, arith.unwrap(tid_q >> fx.Int32(LOG2_WAVE))))
+                ln = tid_q & fx.Int32(WAVE - 1)
+                n_rt = fx.Int32(inp_cur_tok) * fx.Int32(topk)
+                cap_q = fx.Int32(S1F_PULL_MAX_TOK * topk)
+                r = qid * fx.Int32(waves_pb) + wv
+                live_r = r < n_rt
+                tok = fx.Int32(live_r.select(r, fx.Int32(0))) // fx.Int32(topk)
+                # the token row's groups, every load in flight at once
+                raws = []
+                for i in range_constexpr(gpl):
+                    g_i = ln + fx.Int32(WAVE * i)
+                    g_s = fx.Int32((g_i < fx.Int32(groups_per_row)).select(g_i, fx.Int32(0)))
+                    in_dw = tok * fx.Int32(quant_model_dim // 2) + g_s * fx.Int32(16)
+                    raws.append(
+                        [
+                            buffer_load(
+                                rsrc_in, in_dw + fx.Int32(4 * c), vec_width=4, dtype=T.i32
+                            )
+                            for c in range_constexpr(4)
+                        ]
+                    )
+                if tid_q == fx.Int32(0):
+                    a_r = addr_barrier + fx.Int64(4 * PULL_READY)
+                    v_r = fx.Int32(comm_ops.load_i32_global_agent(a_r))
+                    it_r = fx.Int32(0)
+                    while (v_r < gen_q) & (it_r < fx.Int32(PULL_SPIN)):
+                        rocdl.s_sleep(1)
+                        v_r = fx.Int32(comm_ops.load_i32_global_agent(a_r))
+                        it_r = it_r + fx.Int32(1)
+                    if it_r >= fx.Int32(PULL_SPIN):
+                        buffer_store(fx.Int32(PULL_READY), rsrc_bq, PULL_ERR)
+                    comm_ops.fence_agent_acquire()
+                fx.barrier()
+                if live_r:
+                    packed = fx.Int32(buffer_load(rsrc_mq, r, vec_width=1, dtype=T.i32))
+                    seg_r = packed & fx.Int32(0xFFFF)
+                    valid = packed >= fx.Int32(0)
+                    soff_r = fx.Int32(
+                        buffer_load(
+                            rsrc_rq,
+                            fx.Int32(RUN_HDR_SEND_OFF)
+                            + fx.Int32(valid.select(seg_r, fx.Int32(0))),
+                            vec_width=1,
+                            dtype=T.i32,
+                        )
+                    )
+                    q_r = soff_r + (packed >> fx.Int32(16))
+                    if valid & (q_r < cap_q):
+                        for i in range_constexpr(gpl):
+                            g_i = ln + fx.Int32(WAVE * i)
+                            ok_i = g_i < fx.Int32(groups_per_row)
+                            amax = fx.Float32(0.0)
+                            chunks = []
+                            for c in range_constexpr(4):
+                                bf = fx.Vector(raws[i][c]).bitcast(fx.BFloat16)
+                                chunks.append(bf)
+                                f32x8 = bf.to(fx.Float32)
+                                for j in range_constexpr(8):
+                                    amax = fx.max(amax, abs(f32x8[j]))
+                            e8m0 = emit_mx_e8m0_scale(amax, mode=_MX_ROUND_UP, dtype=_MX_FP4_E2M1)
+                            scale_f32 = (fx.Int32(e8m0) << fx.Int32(23)).bitcast(fx.Float32)
+                            pks = [
+                                fx.Int32(
+                                    emit_cvt_scalef32_pk8_fp4_bf16(
+                                        chunks[c], scale_f32, i32_ty=T.i32
+                                    )
+                                )
+                                for c in range_constexpr(4)
+                            ]
+                            # one b128 a group; cached, released below
+                            buffer_store(
+                                fx.Vector.from_elements(pks, dtype=fx.Int32),
+                                rsrc_st,
+                                q_r * fx.Int32(quant_row_stride // 4) + g_i * fx.Int32(4),
+                                mask=ok_i,
+                            )
+                            buffer_store(
+                                fx.Int8(fx.Int32(e8m0) & fx.Int32(0xFF)),
+                                rsrc_st,
+                                q_r * fx.Int32(quant_row_stride)
+                                + fx.Int32(quant_payload_bytes)
+                                + g_i,
+                                mask=ok_i,
+                            )
+                        if ln == fx.Int32(0):
+                            pair_dw = q_r * fx.Int32(quant_row_stride // 4) + fx.Int32(
+                                (quant_payload_bytes + groups_per_row) // 4
+                            )
+                            buffer_store(
+                                fx.Int32(rank * pull_meta_stride) + r,
+                                rsrc_st,
+                                pair_dw,
+                            )
+                            buffer_store(
+                                route_weight_bits(
+                                    buffer_load(rsrc_wq, r, vec_width=1, dtype=T.i32)
+                                ),
+                                rsrc_st,
+                                pair_dw + fx.Int32(1),
+                            )
+                comm_ops.waitcnt_stores()
+                fx.barrier()
+                if tid_q == fx.Int32(0):
+                    # The staged rows sit in this XCC's L2: write them back
+                    # (system scope) before peers may read them.
+                    comm_ops.fence_system_release()
+                    comm_ops.atomic_add_agent(
+                        addr_barrier + fx.Int64(4 * PULL_DONE), fx.Int32(1)
+                    )
+
             def _plan():
                 plan_body(
                     arena,
@@ -1806,7 +2140,10 @@ def compile_tdm_compact_plan(
             if const_expr(quant_blocks > 0):
                 qid = fx.Int32(fx.block_idx.x) - fx.Int32(plan_blocks)
                 if qid >= fx.Int32(0):
-                    _wire_quant(qid)
+                    if const_expr(pull):
+                        _pull_pack(qid)
+                    else:
+                        _wire_quant(qid)
                 else:
                     _plan()
             else:
@@ -1829,6 +2166,7 @@ def compile_tdm_compact_plan(
             addr_tile_src: Int64,
             addr_hidden: Int64,
             addr_wire: Int64,
+            addr_wts: Int64,
             stream=fx.Stream(None),  # noqa: B008
         ):
             kernel(
@@ -1847,6 +2185,7 @@ def compile_tdm_compact_plan(
                 addr_tile_src,
                 addr_hidden,
                 addr_wire,
+                addr_wts,
             ).launch(
                 grid=(plan_blocks + quant_blocks, 1, 1),
                 block=[plan_threads, 1, 1],

@@ -103,6 +103,7 @@ BUILDER_LOC = "b_placed" in inspect.signature(build_gemm_a8w4_tdm_task).paramete
 
 from . import tdm_prims as TDM
 from .compact_plan import (
+    S1F_PULL_MAX_TOK,
     PLAN_RUN_ROWS,
     RUN_HDR_RUNS,
     S1F_SHARED_FIRST,
@@ -260,6 +261,9 @@ TRACE_CTAS = 1024
 #: producer heads): the W1 prefetch folds its loads into a store here that
 #: only an impossible value takes.
 CTL_SINK = 1024
+#: Pull prototype (AITER_S1F_PULL): a consumer whose flag wait ran out sets this
+#: word (and goes on with whatever rows are there) instead of trapping.
+CTL_PULL_ERR = 1040
 #: Storer idle retire (AITER_S1F_RETIRE_IDLE, 0: off): a storer that has
 #: polled this many times (s_sleep 1 each) without a new op retires its
 #: oldest in-flight op -- waits for its stores and publishes the tile flag
@@ -669,6 +673,11 @@ def s1f_produce(pc):
     win_stride, wts_cap = pc.win_stride, pc.wts_cap
     # Trace hooks (AITER_S1F_TRACE; no-ops otherwise).
     tr, tr_now = pc.tr, pc.tr_now
+    # Pull dispatch prototype (AITER_S1F_PULL): runs name their SOURCE in the
+    # destination field and its send offset; rows load from the source's
+    # staging and land in this rank's own disp_out / ep_rowmap / flags.
+    PULL, off_pull_stage = pc.PULL, pc.off_pull_stage
+    VST, VST_ITERS = pc.VST, pc.VST_ITERS
     RETIRE_IDLE = pc.RETIRE_IDLE
     slot_bytes = R * row_stride
     mb = s1f_producer_lds(run_rows=R, row_stride=row_stride)
@@ -727,6 +736,15 @@ def s1f_produce(pc):
         return ring + fx.Int32(MB_SM) + _sidx(kk) * fx.Int32(MB_SM_B)
 
     def flag_va(dest_v, tile_v):
+        if const_expr(PULL):
+            # this rank's own flag tile, in the source's slot
+            return (
+                win_base
+                + fx.Int64(rank) * win_stride
+                + fx.Int64(off_tile_flag)
+                + fx.Int64(tile_v) * fx.Int64(FLAG_STRIDE)
+                + fx.Int64(dest_v) * fx.Int64(4)
+            )
         return (
             win_base
             + fx.Int64(dest_v) * win_stride
@@ -877,29 +895,30 @@ def s1f_produce(pc):
             nops_l = _ctz(nb) - lane
             # ---- routes (the only round trip before the records) ----
             routes = []
-            for kk in range_constexpr(R):
-                live = owned & (fx.Int32(kk) < n_l)
-                rk = fx.Int32(
-                    buffer_load(
-                        rsrc_send,
-                        soff_l + fx.Int32(kk),
-                        vec_width=1,
-                        dtype=T.i32,
-                        mask=live,
-                        cache_modifier=send_cache,
+            if const_expr(not PULL):
+                for kk in range_constexpr(R):
+                    live = owned & (fx.Int32(kk) < n_l)
+                    rk = fx.Int32(
+                        buffer_load(
+                            rsrc_send,
+                            soff_l + fx.Int32(kk),
+                            vec_width=1,
+                            dtype=T.i32,
+                            mask=live,
+                            cache_modifier=send_cache,
+                        )
                     )
-                )
-                routes.append(fx.Int32(live.select(rk, fx.Int32(0))))
-            # All-false mask of owned's type (no typed false literal).
-            bad = owned != owned  # noqa: PLR0124
-            for kk in range_constexpr(R):
-                bad = bad | (
-                    owned
-                    & (fx.Int32(kk) < n_l)
-                    & ((routes[kk] < fx.Int32(0)) | (routes[kk] >= n_routes))
-                )
-            if _uniform(ballot(T.i32, bad)) != fx.Int32(0):
-                _trap()
+                    routes.append(fx.Int32(live.select(rk, fx.Int32(0))))
+                # All-false mask of owned's type (no typed false literal).
+                bad = owned != owned  # noqa: PLR0124
+                for kk in range_constexpr(R):
+                    bad = bad | (
+                        owned
+                        & (fx.Int32(kk) < n_l)
+                        & ((routes[kk] < fx.Int32(0)) | (routes[kk] >= n_routes))
+                    )
+                if _uniform(ballot(T.i32, bad)) != fx.Int32(0):
+                    _trap()
             # ---- next claim (in flight until the block's end) ----
             more = nblk + fx.Int32(1) < blk_cap
             nxt = _buffer_atomic_add_ret(
@@ -940,24 +959,35 @@ def s1f_produce(pc):
                 + ((kb + lane - own_lo) & fx.Int32(MB_NREC - 1)) * fx.Int32(MB_REC_B)
             )
             if owned:
-                toks = [routes[kk] // fx.Int32(topk) for kk in range_constexpr(R)]
-                _vst4(
-                    rec,
-                    [
-                        n_l | (dest_l << fx.Int32(4)) | (pslot_l << fx.Int32(8)),
-                        row0_l,
-                        tile_l,
-                        fx.Int32(0),
-                    ],
-                )
-                _vst4(
-                    rec + fx.Int32(16),
-                    [
-                        (toks[2 * i] & fx.Int32(0xFFFF))
-                        | (toks[2 * i + 1] << fx.Int32(16))
-                        for i in range_constexpr(R // 2)
-                    ],
-                )
+                if const_expr(PULL):
+                    _vst4(
+                        rec,
+                        [
+                            n_l | (dest_l << fx.Int32(4)) | (pslot_l << fx.Int32(8)),
+                            row0_l,
+                            tile_l,
+                            soff_l,
+                        ],
+                    )
+                else:
+                    toks = [routes[kk] // fx.Int32(topk) for kk in range_constexpr(R)]
+                    _vst4(
+                        rec,
+                        [
+                            n_l | (dest_l << fx.Int32(4)) | (pslot_l << fx.Int32(8)),
+                            row0_l,
+                            tile_l,
+                            fx.Int32(0),
+                        ],
+                    )
+                    _vst4(
+                        rec + fx.Int32(16),
+                        [
+                            (toks[2 * i] & fx.Int32(0xFFFF))
+                            | (toks[2 * i + 1] << fx.Int32(16))
+                            for i in range_constexpr(R // 2)
+                        ],
+                    )
             if lane == fx.Int32(0):
                 _vst(ring + fx.Int32(MB_RSEQ), kb + m_ops)
             tr(
@@ -966,32 +996,35 @@ def s1f_produce(pc):
                 (lane == fx.Int32(0)) & (kb == fx.Int32(0)) & (m_ops > fx.Int32(0)),
             )
             # ---- rowmap payload (meta, w): the loader moves it into
-            # the op's slot descriptor, the storer writes it ----
+            # the op's slot descriptor, the storer writes it (pull: it
+            # comes in each staged row's pad) ----
             wts = []
-            for kk in range_constexpr(R):
-                live = owned & (fx.Int32(kk) < n_l)
-                wts.append(
-                    route_weight_bits(
-                        buffer_load(
-                            rsrc_wts,
-                            routes[kk],
-                            vec_width=1,
-                            dtype=T.i32,
-                            mask=live,
+            if const_expr(not PULL):
+                for kk in range_constexpr(R):
+                    live = owned & (fx.Int32(kk) < n_l)
+                    wts.append(
+                        route_weight_bits(
+                            buffer_load(
+                                rsrc_wts,
+                                routes[kk],
+                                vec_width=1,
+                                dtype=T.i32,
+                                mask=live,
+                            )
                         )
                     )
-                )
-            if owned:
-                for h4 in range_constexpr(R // 2):
-                    _vst4(
-                        rec + fx.Int32(32 + 16 * h4),
-                        [
-                            meta0 + routes[2 * h4],
-                            wts[2 * h4],
-                            meta0 + routes[2 * h4 + 1],
-                            wts[2 * h4 + 1],
-                        ],
-                    )
+            if const_expr(not PULL):
+                if owned:
+                    for h4 in range_constexpr(R // 2):
+                        _vst4(
+                            rec + fx.Int32(32 + 16 * h4),
+                            [
+                                meta0 + routes[2 * h4],
+                                wts[2 * h4],
+                                meta0 + routes[2 * h4 + 1],
+                                wts[2 * h4 + 1],
+                            ],
+                        )
             if lane == fx.Int32(0):
                 _vst(ring + fx.Int32(MB_WSEQ), kb + m_ops)
             tr(
@@ -1067,30 +1100,57 @@ def s1f_produce(pc):
                 ):
                     _trap()
                 sl = slot_lds(k)
-                g0 = fx.Vector.from_elements(
-                    [
-                        TDM._i32(0x80000001),
-                        arith.unwrap(_uniform(sl)),
-                        arith.unwrap(wire_lo),
-                        arith.unwrap(wire_hi),
-                    ],
-                )
-                g1 = fx.Vector.from_elements(
-                    [
-                        TDM._i32(0),
-                        TDM._i32((row_stride & 0xFFFF) << 16),
-                        arith.unwrap(g1_s2),
-                        arith.unwrap(g1_s3),
-                        arith.unwrap(n),
-                        TDM._i32(row_stride),
-                        TDM._i32(0),
-                        TDM._i32(0),
-                    ],
-                )
-                rocdl.tensor_load_to_lds(g0, g1, g2, z4, z8, cache_policy=gather_policy)
-                s_nop(0)
+                if const_expr(PULL):
+                    # n consecutive staged rows of the source (this op's
+                    # destination field) from its send offset (word 3)
+                    soff_k = _uniform(fx.Int32(e0[3]))
+                    src_va = (
+                        win_base
+                        + fx.Int64(dest) * win_stride
+                        + fx.Int64(off_pull_stage)
+                        + fx.Int64(soff_k) * fx.Int64(row_stride)
+                    )
+                    g0p = fx.Vector.from_elements(
+                        [
+                            TDM._i32(1),
+                            arith.unwrap(_uniform(sl)),
+                            arith.unwrap(_uniform(_i32_lo(src_va))),
+                            arith.unwrap(_uniform(_i32_hi(src_va) | fx.Int32(-(1 << 31)))),
+                        ],
+                    )
+                    rocdl.tensor_load_to_lds(
+                        g0p, _tdm_group1_rows(row_stride, n, 1), z4, z4, z8,
+                        cache_policy=SCOPE_SYS,
+                    )
+                    s_nop(0)
+                else:
+                    g0 = fx.Vector.from_elements(
+                        [
+                            TDM._i32(0x80000001),
+                            arith.unwrap(_uniform(sl)),
+                            arith.unwrap(wire_lo),
+                            arith.unwrap(wire_hi),
+                        ],
+                    )
+                    g1 = fx.Vector.from_elements(
+                        [
+                            TDM._i32(0),
+                            TDM._i32((row_stride & 0xFFFF) << 16),
+                            arith.unwrap(g1_s2),
+                            arith.unwrap(g1_s3),
+                            arith.unwrap(n),
+                            TDM._i32(row_stride),
+                            TDM._i32(0),
+                            TDM._i32(0),
+                        ],
+                    )
+                    rocdl.tensor_load_to_lds(g0, g1, g2, z4, z8, cache_policy=gather_policy)
+                    s_nop(0)
                 tr(23, tr_now(), (lane == fx.Int32(0)) & (k == fx.Int32(0)))
-                dva = win_base + fx.Int64(dest) * win_stride + fx.Int64(off_out_tok)
+                if const_expr(PULL):
+                    dva = win_base + fx.Int64(rank) * win_stride + fx.Int64(off_out_tok)
+                else:
+                    dva = win_base + fx.Int64(dest) * win_stride + fx.Int64(off_out_tok)
                 if const_expr(not APRE):
                     dva = dva + fx.Int64(row0) * fx.Int64(row_stride)
                 if lane == fx.Int32(0):
@@ -1109,13 +1169,25 @@ def s1f_produce(pc):
                     if infl == fx.Int32(1):
                         TDM.tdm_wait(0)
                     tr(25, tr_now(), (lane == fx.Int32(0)) & (h == fx.Int32(0)))
-                    spin_until_ge(ring + fx.Int32(MB_WSEQ), h + fx.Int32(1))
-                    if lane < fx.Int32(R // 2):
-                        pr4 = _vld4(rec_at(h) + fx.Int32(32) + lane * fx.Int32(16))
-                        _vst4(
-                            sm_at(h) + fx.Int32(16) + lane * fx.Int32(16),
-                            [pr4[0], pr4[1], pr4[2], pr4[3]],
-                        )
+                    if const_expr(PULL):
+                        # the rowmap pairs came with the rows, in their pad
+                        if lane < fx.Int32(R):
+                            _vst64(
+                                sm_at(h) + fx.Int32(16) + lane * fx.Int32(8),
+                                _vld64(
+                                    slot_lds(h)
+                                    + lane * fx.Int32(row_stride)
+                                    + fx.Int32(payload_bytes + scale_bytes)
+                                ),
+                            )
+                    else:
+                        spin_until_ge(ring + fx.Int32(MB_WSEQ), h + fx.Int32(1))
+                        if lane < fx.Int32(R // 2):
+                            pr4 = _vld4(rec_at(h) + fx.Int32(32) + lane * fx.Int32(16))
+                            _vst4(
+                                sm_at(h) + fx.Int32(16) + lane * fx.Int32(16),
+                                [pr4[0], pr4[1], pr4[2], pr4[3]],
+                            )
                     if lane == fx.Int32(0):
                         _vst(ring + fx.Int32(MB_RCONS), h + fx.Int32(1))
                         _vst(
@@ -1326,6 +1398,36 @@ def s1f_produce(pc):
                                 cache_modifier=SCOPE_SYS,
                                 offset_is_bytes=True,
                             )
+                    elif const_expr(VST):
+                        # Pull: the rows go to this rank's own disp_out with
+                        # VMEM stores (n * row_stride bytes, contiguous in the
+                        # slot and at the destination), so they do not queue
+                        # in the tensor engine behind the remote row loads.
+                        sl_v = _uniform(slot_lds(k))
+                        dst_va = (
+                            fx.Int64(_uniform(fx.Int32(smv[2]))) << fx.Int64(32)
+                        ) | (
+                            fx.Int64(_uniform(fx.Int32(smv[1]))) & fx.Int64(0xFFFFFFFF)
+                        )
+                        dst_rs = create_buffer_resource_from_addr(
+                            dst_va.ir_value(), num_records_bytes=R * row_stride
+                        )
+                        nb_v = n * fx.Int32(row_stride)
+                        for it in range_constexpr(VST_ITERS):
+                            off_v = fx.Int32(it * WAVE * 16) + lane * fx.Int32(16)
+                            buffer_store(
+                                _lds_load_v4(sl_v + off_v),
+                                dst_rs,
+                                off_v,
+                                mask=off_v < nb_v,
+                                cache_modifier=SCOPE_SYS,
+                                offset_is_bytes=True,
+                            )
+                        tr(
+                            fx.Int32(7) + sid * fx.Int32(2),
+                            tr_now(),
+                            (lane == fx.Int32(0)) & (k == sid),
+                        )
                     else:
                         g0s = fx.Vector.from_elements(
                             [
@@ -1353,7 +1455,10 @@ def s1f_produce(pc):
                         )
                     # the op's ep_rowmap entries (meta, w), one lane
                     # per row, SCOPE_SYS relaxed: retired with the op
-                    dest_s = (hdr >> fx.Int32(4)) & fx.Int32(15)
+                    if const_expr(PULL):
+                        dest_s = fx.Int32(rank)
+                    else:
+                        dest_s = (hdr >> fx.Int32(4)) & fx.Int32(15)
                     if lane < n:
                         _store_i64_sys(
                             win_base
@@ -1444,6 +1549,8 @@ def make_s1f_stage1(
     retire_idle=None,
     poll_sleep=None,
     bpro_delay_ns=None,
+    pull=False,
+    off_pull_stage=0,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1623,6 +1730,8 @@ def make_s1f_stage1(
         raise ValueError("the producer gathers with 16-bit token indices")
     if R != 8 or npes > 16:
         raise ValueError("the producer is laid out for 8-row runs")
+    if pull and a_preshuffled:
+        raise ValueError("the pull dispatch prototype stores unpacked A rows")
     if FM % R or FM & (FM - 1) or int(tile_m) % FM or not 1 <= SUB <= 4:
         raise ValueError(
             f"GEMM1 tile_m={tile_m} must be 1 to 4 flag tiles of {FM} rows"
@@ -1647,6 +1756,15 @@ def make_s1f_stage1(
     # VMEM store instructions per op: payload, scales, then the rowmap store.
     OP_STORES = s1f_packed_a_op_stores(payload_bytes, scale_bytes) if APRE else 1
     assert not APRE or OP_STORES == PAY_ITERS + SC_ITERS + 1, OP_STORES
+    # Pull: the storers copy the slot with VMEM stores (see the storer).
+    VST = bool(pull) and not APRE
+    VST_ITERS = (R * int(row_stride) + WAVE * 16 - 1) // (WAVE * 16)
+    if VST:
+        OP_STORES = VST_ITERS + 1
+        if OP_STORES + 3 > 63:
+            raise ValueError(
+                f"VMEM-store ops ({OP_STORES} stores) overflow the storecnt wait field"
+            )
     if APRE:
         if compact_cap % 16 or PAY_CHUNKS % (WAVE // R):
             raise ValueError("packed A needs M16 rows and whole lane groups")
@@ -1665,7 +1783,7 @@ def make_s1f_stage1(
     # storecnt waits a retiring storer can need: its flag stores, plus whole
     # younger ops (a storer holds at most two in flight).
     WAIT_STEPS = sorted(
-        {0, 1, 2, 3} | ({OP_STORES + p for p in range(4)} if APRE else set())
+        {0, 1, 2, 3} | ({OP_STORES + p for p in range(4)} if (APRE or VST) else set())
     )
     # Producer LDS map (offsets from the arena base).
     MB_END = s1f_producer_lds(run_rows=R, row_stride=row_stride)["end"]
@@ -1776,6 +1894,7 @@ def make_s1f_stage1(
             + (f"_pf{PREF_KB}" if PREF_KB else "")
             + (f"_ri{RETIRE_IDLE}" if RETIRE_IDLE else "")
             + (f"_bp{BPD}" if BPD else "")
+            + ("_pull" if pull else "")
             + ("_tr" if TRACE else "")
             + f"_{g1_name}"
         )
@@ -1967,7 +2086,9 @@ def make_s1f_stage1(
                         run_hdr=run_hdr,
                         scale_bytes=scale_bytes,
                         send_cache=0,
-                        send_cap=max_routes,
+                        send_cap=(
+                            S1F_PULL_MAX_TOK * int(topk) if pull else max_routes
+                        ),
                         tid=tid,
                         topk=topk,
                         wave=wave,
@@ -1977,6 +2098,10 @@ def make_s1f_stage1(
                         tr=tr_put,
                         tr_now=tr_now,
                         RETIRE_IDLE=RETIRE_IDLE,
+                        PULL=bool(pull),
+                        off_pull_stage=int(off_pull_stage),
+                        VST=VST,
+                        VST_ITERS=VST_ITERS,
                     )
                 )
                 tr_put(1, tr_now(), tid == fx.Int32(0))
@@ -2533,7 +2658,12 @@ def make_s1f_stage1(
                                     PS,
                                 )
                             if (spent & fx.Int32(0xFFFFFF)) >= fx.Int32(SPIN_LIMIT):
-                                _trap()
+                                if const_expr(pull):
+                                    buffer_store(
+                                        fx.Int32(1), rsrc_ctl_b, fx.Int32(CTL_PULL_ERR)
+                                    )
+                                else:
+                                    _trap()
                             tr_put(
                                 4, spent, (lane == fx.Int32(0)) & (seq == fx.Int32(0))
                             )

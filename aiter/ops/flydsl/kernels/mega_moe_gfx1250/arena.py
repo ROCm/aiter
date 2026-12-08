@@ -98,6 +98,8 @@ _ARENA_REGION_ORDER = (
     "compact_ctl1",
     "compact_ctl2",
     "compact_ctl3",
+    # The pull dispatch prototype's send-order staging (AITER_S1F_PULL).
+    "pull_stage",
 )
 # cco rounds each allocation up to its VMM granularity -- 2 MiB on the parts
 # MegaMoE runs on -- and, past 2 GiB, to 2 MiB again for the MR registration.

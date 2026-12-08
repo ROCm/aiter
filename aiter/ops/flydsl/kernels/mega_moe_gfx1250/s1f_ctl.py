@@ -463,6 +463,18 @@ class _Stage1Fusion:
                 compact_run_header_dwords,
             )
 
+            from .s1f_stage1 import CTL_PULL_ERR
+
+            from .compact_plan import S1F_PULL
+
+            if S1F_PULL:
+                _log.warning(
+                    "S1F pull prototype: rank %d consumer-wait error word %d, plan "
+                    "barrier error words %s",
+                    int(self.d.config.rank),
+                    int(self.ctl[CTL_PULL_ERR].item()),
+                    [int(b[6].item()) for b in self.d._barriers],
+                )
             if PLAN_TRACE:
                 # The plans' phase stamps (AITER_PLAN_TRACE), per run buffer.
                 hdr = compact_run_header_dwords(
@@ -703,7 +715,7 @@ class _Stage1Fusion:
         out, scales_ptr = d._quantize(hidden, token_count)
         return out, scales_ptr, None
 
-    def stash(self, *, slot, token_count, payload, scales_ptr, wts_ptr) -> None:
+    def stash(self, *, slot, token_count, payload, scales_ptr, wts_ptr, pull=False) -> None:
         wire = self.wire
         self.step = {
             "slot": int(slot),
@@ -711,6 +723,8 @@ class _Stage1Fusion:
             "payload_ptr": payload.data_ptr() if wire is None else wire.data_ptr(),
             "scale_ptr": int(scales_ptr),
             "wts_ptr": int(wts_ptr),
+            # The plan staged this step's rows for the pull dispatch prototype.
+            "pull": bool(pull),
         }
 
     def finish(self, ran: bool) -> None:
@@ -754,6 +768,7 @@ class _Stage1Fusion:
         tdm_b_th,
         placed=(0, 1),
         poll_sleep=None,
+        pull=False,
     ):
         from .s1f_stage1 import make_s1f_stage1
 
@@ -772,6 +787,7 @@ class _Stage1Fusion:
             num_buffers,
             pref_kb,
             poll_sleep,
+            bool(pull),
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -810,6 +826,8 @@ class _Stage1Fusion:
                 loc_group=placed[1],
                 pref_kb=pref_kb,
                 poll_sleep=poll_sleep,
+                pull=bool(pull),
+                off_pull_stage=d.res.arena.offset("pull_stage") if pull else 0,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -1050,6 +1068,7 @@ class _Stage1Fusion:
             tdm_b_th=b_th,
             placed=placed,
             poll_sleep=poll_sleep,
+            pull=bool(step.get("pull", False)),
         )
         self._run(
             launch,
