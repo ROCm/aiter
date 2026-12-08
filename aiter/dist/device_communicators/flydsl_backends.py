@@ -926,12 +926,12 @@ class FlyDSLPullAllReduceRMSNorm:
             return False
         return self._engine.accepts(inp, residual, weight, gemma_norm=True, mxfp8=mxfp8)
 
-    def fly_pull_rms_mxfp8(self, inp, residual, weight, eps, shuffled=False):
-        """``(codes, scales, residual_out)``: the MXFP8 output (``shuffled``: in the
+    def fly_pull_rms_mxfp8(self, inp, residual, weight, eps, shuffle=False):
+        """``(codes, scales, residual_out)``: the MXFP8 output (``shuffle``: in the
         preshuffled GEMM operand layout). Only call when the predicate said yes
         (``mxfp8="shuffled"``)."""
         return self._engine.allreduce_rmsnorm_mxfp8(
-            inp, residual, weight, eps, shuffled=shuffled
+            inp, residual, weight, eps, shuffle=shuffle
         )
 
     def fly_pull_rms(self, inp, residual, weight, eps):

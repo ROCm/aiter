@@ -360,7 +360,7 @@ def _worker_mxfp8(rank, port):
                 assert eng.accepts(x, r, weight, gemma_norm=True, mxfp8=True)
                 mx = eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS)
                 assert eng.accepts(x, r, weight, gemma_norm=True, mxfp8="shuffled")
-                sh = eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS, shuffled=True)
+                sh = eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS, shuffle=True)
                 out, res = eng.allreduce_rmsnorm(x, r, weight, EPS, gemma_norm=True)
                 q, s = per_1x32_mx_quant_hip(
                     out, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
@@ -382,7 +382,7 @@ def _worker_mxfp8(rank, port):
                         eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS)
                 with torch.cuda.graph(fused_sh):
                     for _ in range(ITERS):
-                        eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS, shuffled=True)
+                        eng.allreduce_rmsnorm_mxfp8(x, r, weight, EPS, shuffle=True)
                 with torch.cuda.graph(split):
                     for _ in range(ITERS):
                         out, _res = eng.allreduce_rmsnorm(

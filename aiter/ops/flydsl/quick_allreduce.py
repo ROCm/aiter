@@ -1561,14 +1561,14 @@ class FlyQuickAllReduceRMSNorm:
         )
 
     def allreduce_rmsnorm_mxfp8(
-        self, inp, residual_in, weight, eps, *, stream=None, shuffled=False
+        self, inp, residual_in, weight, eps, *, stream=None, shuffle=False
     ):
         """``(codes, scales, residual_out)``: Gemma ``allreduce_rmsnorm``'s output as group-32 MXFP8 (E4M3 codes,
-        row-major E8M0 scales; ``shuffled``: the preshuffled GEMM operand layout), in the same launch. The registered
+        row-major E8M0 scales; ``shuffle``: the preshuffled GEMM operand layout), in the same launch. The registered
         (``pull``) schedule only; check ``accepts(..., gemma_norm=True, mxfp8=True)`` (``"shuffled"``) first.
         """
         return self._registered_engine.allreduce_rmsnorm_mxfp8(
-            inp, residual_in, weight, eps, stream=stream, shuffled=shuffled
+            inp, residual_in, weight, eps, stream=stream, shuffle=shuffle
         )
 
     def allreduce_rmsnorm_mxfp4(

@@ -528,23 +528,23 @@ class PullAllReduceRMSNorm:
         return out, residual_out
 
     def allreduce_rmsnorm_mxfp8(
-        self, inp, residual_in, weight, eps, *, stream=None, shuffled=False
+        self, inp, residual_in, weight, eps, *, stream=None, shuffle=False
     ):
         """``(codes, scales, residual_out)``: the group-32 MXFP8 quant of ``allreduce_rmsnorm``'s bf16 output, E4M3
         ``[rows, 6144]`` and row-major E8M0 ``[rows, 192]``, the bytes of ``per_1x32_mx_quant_hip`` of it, in the same
-        launch; only inside a registered graph capture (``accepts``). ``shuffled``: the same bytes in the preshuffled
+        launch; only inside a registered graph capture (``accepts``). ``shuffle``: the same bytes in the preshuffled
         GEMM operand layout instead, codes ``shuffle_weight(layout=(16, 16))`` over ``[ceil16(rows), 6144]`` and
         scales ``shuffle_scale_a16w4`` over ``[ceil32(rows), 192]`` (the padding rows are left unwritten).
         """
-        variant = K.SHUFFLED if shuffled else True
+        variant = K.SHUFFLED if shuffle else True
         if not self.accepts(inp, residual_in, weight, mxfp8=variant):
             raise ValueError(
                 f"PullAllReduceRMSNorm serves bf16 [1..{self.max_rows}, {HIDDEN}] calls "
                 "recorded inside capture() on a graph capture"
             )
         rows = inp.shape[0]
-        code_rows = -(-rows // 16) * 16 if shuffled else rows
-        scale_rows = -(-rows // 32) * 32 if shuffled else rows
+        code_rows = -(-rows // 16) * 16 if shuffle else rows
+        scale_rows = -(-rows // 32) * 32 if shuffle else rows
         codes = torch.empty(code_rows, HIDDEN, dtype=fp8, device=inp.device)
         scales = torch.empty(
             scale_rows, HIDDEN // 32, dtype=fp8_e8m0, device=inp.device

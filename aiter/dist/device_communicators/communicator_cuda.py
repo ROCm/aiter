@@ -1001,7 +1001,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         ):
             _route(route, f"fly_pull_{quant}", input_, gemma_norm)
             out, scale, res_out = ca_comm.fly_pull_rmsnorm_mxfp8(
-                input_, res_inp_, weight_, eps, shuffled=spec.shuffled
+                input_, res_inp_, weight_, eps, shuffle=spec.shuffled
             )
             return out, res_out, scale
         # the norm half is routed (and traced) as fused_allreduce_rmsnorm

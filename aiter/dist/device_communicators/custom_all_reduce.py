@@ -1692,14 +1692,14 @@ class CustomAllreduce:
         residual_inp: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
-        shuffled: bool = False,
+        shuffle: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(codes, scales, residual_out)`` of the pull Gemma fused
         AR+RMSNorm: E4M3 codes and row-major E8M0 scales, the bytes of
-        ``per_1x32_mx_quant_hip`` of its bf16 output (``shuffled``: the same
+        ``per_1x32_mx_quant_hip`` of its bf16 output (``shuffle``: the same
         bytes in the preshuffled GEMM operand layout)."""
         return self._fly_pull.fly_pull_rms_mxfp8(
-            inp, residual_inp, weight, eps, shuffled
+            inp, residual_inp, weight, eps, shuffle
         )
 
     def fly_pull_rmsnorm(
