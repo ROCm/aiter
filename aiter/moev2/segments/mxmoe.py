@@ -214,6 +214,9 @@ def _mxfp4_a4w4_stage1(
     k_wave=1,
     prefetch_hidden=False,
     prequantized=False,
+    topk_weights=None,
+    sorted_weights=None,
+    moe_buf=None,
 ):
     if a_dtype == "fp8" and not inline_quant:
         if a_scale is None:
@@ -336,6 +339,10 @@ def _mxfp4_a4w4_stage1(
         num_waves=num_waves,
         k_wave=k_wave,
         bf16_act_quant=_p1["bf16_act_quant"],
+        topk_weights=topk_weights,
+        sorted_token_ids=sorted_token_ids,
+        sorted_weights=sorted_weights,
+        moe_buf=moe_buf,
     )
     return inter_sorted_quant, inter_sorted_shuffled_scale
 
@@ -504,8 +511,12 @@ def _mxfp4_a4w4_stage1_fw(
     situ_beta=1.0,
     situ_linear_beta=1.0,
     native_scale_layout: bool | None = None,
+    topk_weights=None,
+    sorted_weights_out=None,
     **_kwargs,
 ):
+    """``topk_weights``: the routes are not sorted (see ``unsorted_routes``);
+    GEMM1 fills the sort outputs, the weights into ``sorted_weights_out``."""
     device = hidden_states.device
     p1 = _parse_mxfp4_g1_kname(kernelName1)
     runtime_situ_beta = float(situ_beta)
@@ -587,6 +598,9 @@ def _mxfp4_a4w4_stage1_fw(
         k_wave=p1.get("k_wave", 1),
         prefetch_hidden=p1.get("prefetch_hidden", False),
         prequantized=prequantized,
+        topk_weights=topk_weights,
+        sorted_weights=sorted_weights_out,
+        moe_buf=moe_buf,
     )
     return inter_sorted_quant, inter_sorted_scale
 
