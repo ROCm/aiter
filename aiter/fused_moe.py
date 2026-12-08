@@ -3919,7 +3919,7 @@ def get_2stage_cfgs(
         if replaced_tables is None:
             replaced_tables = get_cfg_2stages(table_file, tag=tag)
             cfg_2stages_by_limit_tag[(table_file, tag)] = replaced_tables
-        row, tier = _lookup_cfg(replaced_tables)
+        row, tier = _lookup_cfg(replaced_tables, bucket if from_limit_table else token)
         if (
             row is None
             or tier != cfg_tier

@@ -1040,15 +1040,18 @@ class LocalTemplate(PlanSource):
 
     def resolve(self, bucket: int, graph_capture: bool) -> BucketPlan:
         """The plans `fused_moe` runs for the counts of `bucket`. The dispatch key holds
-        the bucket, but the activation dtype follows the count itself
-        (`policy.activation_dtype_bounds`), so the bucket is resolved at its ends and on
-        both sides of each bound inside it; counts between two that share a plan get
-        it too. Several plans: one `<first>-<last> tokens: <plan>` part each."""
+        the bucket or a tuned tier inside it (`tuned.tuned_token`), and the activation
+        dtype follows the count itself (`policy.activation_dtype_bounds`), so the bucket
+        is resolved at its ends and on both sides of each bound and tier inside it;
+        counts between two that share a plan get it too. Several plans: one
+        `<first>-<last> tokens: <plan>` part each."""
+        from .dispatch import tuned
         from .policy import activation_dtype_bounds
 
         lowest, highest = bucket_range(bucket)
         counts = {lowest, bucket}
-        for bound in activation_dtype_bounds():
+        # A tier's key covers the counts up to the tier: the next count starts a part.
+        for bound in (*activation_dtype_bounds(), *(t + 1 for t in tuned._all_tiers())):
             counts.update(
                 m
                 for m in (bound - 1, bound)
