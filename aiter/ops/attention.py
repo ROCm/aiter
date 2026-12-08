@@ -1139,6 +1139,255 @@ def pa_decode_bf16_asm(
     )
 
 
+# ---------------------------------------------------------------------------
+# pa_muse_fp8_asm (gfx1250) -- Muse Spark paged attention: decode (q_len 1) and
+# speculative verify (q_len 8), full causal or 2048-token sliding window.
+#
+# FP8 e4m3fn Q/K/V with unit per-tensor scales, BF16 output, head_dim 64, page 64,
+# GQA 8, kv_heads 2 (TP8) or 4 (TP4). One workgroup per (sequence, KV split)
+# covers all KV heads and query rows, so each K/V page is read from HBM once.
+# Splits > 1 are merged by a second (reduce) kernel. All GPU tensors are
+# allocated here; the C++ entry point only fills kernel arguments and launches.
+# ---------------------------------------------------------------------------
+@compile_ops(
+    "module_pa_decode_bf16_asm",
+    fc_name="pa_muse_fp8_asm",
+    ffi_type="ctypes",
+)
+def _pa_muse_fp8_asm(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    page_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    out: torch.Tensor,
+    partial_o: torch.Tensor | None,
+    partial_lse: torch.Tensor | None,
+    q_len: int,
+    window_left: int,
+    splits: int,
+    ring_slots: int,
+) -> None: ...
+
+
+# Split-count cost model per (q_len, kv_heads, sliding):
+# (R, t_lat, t_g, t_c, p0, r0, r1, r2, t_pipe). For B sequences with P_tot active 64-key pages
+# in all and P_max in the longest, on C CUs, S splits give N = B * S workgroups with
+# L_avg = P_tot / N and L_max = ceil(P_max / S) pages per split. Up to R * C workgroups run at
+# once: `full` complete rounds plus a remainder round of `rem` workgroups. Per-page time of a
+# workgroup = latency + HBM contention of the running workgroups + contention on its CU:
+#   tau_full = t_lat + R C t_g + R t_c,  tau_rem = t_lat + rem t_g + ceil(rem / C) t_c
+#   (verify with N <= C runs the pipelined loop: t_pipe replaces t_lat)
+#   t(S) = (p0 + L_avg)(full tau_full + [rem > 0] tau_rem) + (L_max - L_avg) tau_last
+#          + [S > 1](r0 + r1 ceil(S / 16) + r2 N / C)          (reduce)
+# The argmin over powers of two up to 128 is taken. Times in us, p0 in pages. Fitted to cold-KV
+# split sweeps of the V5 kernel (batch 1..1024 incl. non-powers of two, ctx 2K..1M) on 256 CUs.
+_PA_MUSE_SPLIT_MODEL = {
+    (1, 2, False): (
+        4,
+        0.18187,
+        0.00074377,
+        0.0011685,
+        6.59,
+        0.94368,
+        0.46244,
+        3.9831e-06,
+        0.18187,
+    ),
+    (1, 4, False): (
+        2,
+        0.10768,
+        0.00085457,
+        0.1114,
+        11.789,
+        1.4439,
+        0.44111,
+        3.491e-07,
+        0.10768,
+    ),
+    (8, 2, False): (
+        2,
+        0.13788,
+        9.3338e-05,
+        0.13526,
+        20.521,
+        1.2415,
+        0.60563,
+        1.5374,
+        0.18676,
+    ),
+    (8, 4, False): (
+        1,
+        0.055133,
+        0.00021556,
+        0.28838,
+        18.99,
+        2.152,
+        0.9089,
+        2.3939,
+        0.056204,
+    ),
+    (1, 2, True): (
+        3,
+        0.23513,
+        0.00049351,
+        2.634e-05,
+        2.5657,
+        3.613,
+        0.61418,
+        5.3223e-07,
+        0.23513,
+    ),
+    (1, 4, True): (
+        8,
+        0.14437,
+        0.0010651,
+        0.089567,
+        5.4857,
+        2.0999,
+        0.38504,
+        2.1503e-07,
+        0.14437,
+    ),
+    (8, 2, True): (
+        3,
+        3.591e-07,
+        2.9647e-11,
+        0.32526,
+        5.1677,
+        2.5428,
+        1.3614,
+        1.2731,
+        0.07864,
+    ),
+    (8, 4, True): (
+        2,
+        0.00025925,
+        0.00022301,
+        0.66692,
+        0.0043483,
+        2.838,
+        2.5689,
+        6.2226,
+        0.0056869,
+    ),
+}
+
+
+def _pa_muse_model_time(params, batch, q_len, total_pages, max_pages, cus, s):
+    r, t_lat, t_g, t_c, p0, r0, r1, r2, t_pipe = params
+    n, slots = batch * s, r * cus
+    l_avg, l_max = total_pages / n, -(-max_pages // s)
+    lat = t_pipe if q_len == 8 and n <= cus else t_lat
+    full, rem = n // slots, n % slots
+    tau_full = lat + slots * t_g + r * t_c
+    tau_rem = lat + rem * t_g + -(-rem // cus) * t_c
+    tau_last = tau_rem if rem else tau_full
+    t = (p0 + l_avg) * (full * tau_full + (tau_rem if rem else 0.0))
+    t += (l_max - l_avg) * tau_last
+    if s > 1:
+        t += r0 + r1 * -(-s // 16) + r2 * n / cus
+    return t
+
+
+def pa_muse_fp8_splits(
+    batch: int,
+    q_len: int,
+    kv_heads: int,
+    max_kv_len: int,
+    window_left: int = -1,
+    num_cu: int | None = None,
+    total_kv_len: int = 0,
+) -> int:
+    """KV split count (power of two <= 128) for :func:`pa_muse_fp8_asm`.
+
+    Argmin of the cost model ``_PA_MUSE_SPLIT_MODEL`` over powers of two. ``max_kv_len``
+    is the longest sequence; ``total_kv_len`` (optional) the sum over a ragged batch, 0 for
+    a uniform one. Partials are kept within 1 GiB.
+    """
+    cus = num_cu or get_cu_num()
+    max_pages = -(-max_kv_len // 64)
+    if window_left >= 0:
+        max_pages = min(max_pages, (window_left + q_len + 63) // 64 + 1)
+    if batch <= 0 or max_pages <= 0:
+        return 1
+    total_pages = batch * max_pages
+    if total_kv_len:
+        estimate = -(-total_kv_len // 64) + batch // 2
+        if estimate < total_pages:
+            total_pages = max(estimate, max_pages)
+    rows = batch * q_len * kv_heads * 8
+    cap = 128
+    while cap > 1 and rows * cap * 64 * 4 > 1 << 30:
+        cap //= 2
+    params = _PA_MUSE_SPLIT_MODEL[(q_len, kv_heads, window_left >= 0)]
+    best, best_t, s = 1, None, 1
+    while s <= cap and s <= max_pages:
+        t = _pa_muse_model_time(params, batch, q_len, total_pages, max_pages, cus, s)
+        if best_t is None or t < best_t:
+            best, best_t = s, t
+        s *= 2
+    return best
+
+
+def pa_muse_fp8_asm(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    q_len: int = 1,
+    window_left: int = -1,
+    splits: int | None = None,
+    ring_slots: int = 4,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Muse Spark FP8 paged attention on gfx1250.
+
+    q          : [batch * q_len, kv_heads * 8, 64] float8_e4m3fn
+    k_cache    : [num_pages, 64, kv_heads, 64] float8_e4m3fn (v_cache likewise)
+    page_table : [batch, max_pages] int32, rows may be wider than needed
+    kv_lens    : [batch] int32, KV length including the q_len new tokens
+    q_len      : 1 (decode) or 8 (speculative verify, per-row causal mask)
+    window_left: -1 (full attention) or 2047 (2048-token window incl. the query)
+    splits     : KV splits (power of two <= 128); None picks pa_muse_fp8_splits()
+                 from the page_table width, without a device sync.
+    ring_slots : K/V pages resident in the LDS ring, 3..8.
+    The softmax scale is fixed to 1/sqrt(64); Q/K/V scales are 1. Returns bf16
+    [batch * q_len, kv_heads * 8, 64].
+    """
+    require_gfx1250_asm("pa_muse_fp8_asm")
+    batch, kv_heads = page_table.shape[0], k_cache.shape[2]
+    if splits is None:
+        splits = pa_muse_fp8_splits(
+            batch, q_len, kv_heads, page_table.shape[1] * 64, window_left
+        )
+    if out is None:
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+    partial_o = partial_lse = None
+    if splits > 1:
+        rows = batch * q_len * kv_heads * 8
+        partial_o = torch.empty(
+            rows * splits * 64, dtype=torch.float32, device=q.device
+        )
+        partial_lse = torch.empty(rows * splits, dtype=torch.float32, device=q.device)
+    _pa_muse_fp8_asm(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        kv_lens,
+        out,
+        partial_o,
+        partial_lse,
+        q_len,
+        window_left,
+        splits,
+        ring_slots,
+    )
+    return out
+
+
 def pa_reduce_v1(
     partial_output: torch.Tensor,
     partial_lse: torch.Tensor,
