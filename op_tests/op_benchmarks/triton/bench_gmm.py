@@ -17,11 +17,6 @@ import torch
 import triton
 
 # AITER: Triton kernel wrappers
-from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm import (
-    gmm_dgrad as gluon_gmm_dgrad,
-    gmm_fprop as gluon_gmm_fprop,
-    gmm_wgrad as gluon_gmm_wgrad,
-)
 from aiter.ops.triton.gemm.grouped.gmm import (
     gmm as triton_gmm,
 )
@@ -31,6 +26,7 @@ from aiter.ops.triton.gemm.grouped.gmm import (
 from aiter.ops.triton.gemm.grouped.gmm import (
     ptgmm as triton_ptgmm,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 # AITER: GMM defaults and utility functions
 from aiter.ops.triton.utils.gmm_common import (
@@ -471,6 +467,26 @@ def _validate_combination(args: argparse.Namespace) -> None:
             "Use --backend gluon for dgrad (gfx950 Gluon kernel).",
         )
 
+    arch = get_arch()
+    if backend == "gluon" and op in ("dgrad", "wgrad") and "gfx950" not in arch:
+        raise argparse.ArgumentError(
+            None,
+            f"--op {op} --backend gluon is only available on gfx950. "
+            f"Current arch: {arch}.",
+        )
+
+    if (
+        backend == "gluon"
+        and op == "fprop"
+        and "gfx950" not in arch
+        and "gfx1250" not in arch
+    ):
+        raise argparse.ArgumentError(
+            None,
+            f"--op fprop --backend gluon requires gfx950 or gfx1250. "
+            f"Current arch: {arch}.",
+        )
+
     if args.persistent and op != "wgrad":
         raise argparse.ArgumentError(
             None,
@@ -672,15 +688,40 @@ def _even_splits(gm: int, g: int, device: torch.device) -> torch.Tensor:
     return torch.tensor(sizes, dtype=torch.int32, device=device)
 
 
+def _get_gluon_fprop_fn():
+    """Return the gluon fprop launch function for the current arch."""
+    arch = get_arch()
+    if "gfx950" in arch:
+        from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm import gmm_fprop
+
+        def _launch(x, w, group_sizes, *, y):
+            return gmm_fprop(x, w, group_sizes, y=y)
+
+        return _launch
+
+    def _launch(x, w, group_sizes, *, y):
+        return triton_gmm(
+            x,
+            w,
+            group_sizes,
+            existing_out=y,
+            backend="gluon",
+        )
+
+    return _launch
+
+
 def benchmark_gmm_fprop(
     check: bool = False,
     bench_shape: tuple[int, int, int, int] | None = None,
 ) -> None:
-    """Benchmark the gfx950 Gluon fprop grouped GEMM kernel."""
+    """Benchmark the Gluon fprop grouped GEMM kernel."""
+    arch = get_arch()
     device = torch.device("cuda")
     shapes = [bench_shape] if bench_shape is not None else GLUON_GMM_SHAPES
+    fprop_fn = _get_gluon_fprop_fn()
 
-    logger.info("Benchmarking Gluon fprop GMM (gfx950):")
+    logger.info("Benchmarking Gluon fprop GMM (%s):", arch)
     print(f"{'inputs':32} {'latency (ms)':>12} {'TFLOP/s':>8}", end="")
     if check:
         print(f" {'max_err':>8}", end="")
@@ -693,7 +734,7 @@ def benchmark_gmm_fprop(
         w = torch.randn(g, n, k, dtype=torch.bfloat16, device=device)
         y = torch.empty(gm, n, dtype=torch.bfloat16, device=device)
 
-        launch = functools.partial(gluon_gmm_fprop, x, w, group_sizes, y=y)
+        launch = functools.partial(fprop_fn, x, w, group_sizes, y=y)
         launch()
         torch.cuda.synchronize()
         ms = triton.testing.do_bench(launch)
@@ -705,7 +746,7 @@ def benchmark_gmm_fprop(
 
         if check:
             y_check = torch.empty_like(y)
-            gluon_gmm_fprop(x, w, group_sizes, y=y_check)
+            fprop_fn(x, w, group_sizes, y=y_check)
             torch.cuda.synchronize()
             ref = torch.zeros_like(y_check, dtype=torch.float32)
             row = 0
@@ -726,6 +767,8 @@ def benchmark_gmm_dgrad(
     bench_shape: tuple[int, int, int, int] | None = None,
 ) -> None:
     """Benchmark the gfx950 Gluon dgrad grouped GEMM kernel."""
+    from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm import gmm_dgrad
+
     device = torch.device("cuda")
     shapes = [bench_shape] if bench_shape is not None else GLUON_GMM_SHAPES
 
@@ -742,7 +785,7 @@ def benchmark_gmm_dgrad(
         w = torch.randn(g, n, k, dtype=torch.bfloat16, device=device)
         dx = torch.empty(gm, k, dtype=torch.bfloat16, device=device)
 
-        launch = functools.partial(gluon_gmm_dgrad, dy, w, group_sizes, dx=dx)
+        launch = functools.partial(gmm_dgrad, dy, w, group_sizes, dx=dx)
         launch()
         torch.cuda.synchronize()
         ms = triton.testing.do_bench(launch)
@@ -754,7 +797,7 @@ def benchmark_gmm_dgrad(
 
         if check:
             dx_check = torch.empty_like(dx)
-            gluon_gmm_dgrad(dy, w, group_sizes, dx=dx_check)
+            gmm_dgrad(dy, w, group_sizes, dx=dx_check)
             torch.cuda.synchronize()
             ref = torch.zeros_like(dx_check, dtype=torch.float32)
             row = 0
@@ -776,6 +819,8 @@ def benchmark_gmm_wgrad(
     bench_shape: tuple[int, int, int, int] | None = None,
 ) -> None:
     """Benchmark the gfx950 Gluon wgrad grouped GEMM kernel."""
+    from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm import gmm_wgrad
+
     device = torch.device("cuda")
     shapes = [bench_shape] if bench_shape is not None else GLUON_GMM_SHAPES
 
@@ -792,9 +837,7 @@ def benchmark_gmm_wgrad(
         x = torch.randn(gm, k, dtype=torch.bfloat16, device=device)
         dw = torch.zeros(g, n, k, dtype=torch.float32, device=device)
 
-        launch = functools.partial(
-            gluon_gmm_wgrad, dy, x, group_sizes, dw=dw, accum=accum
-        )
+        launch = functools.partial(gmm_wgrad, dy, x, group_sizes, dw=dw, accum=accum)
         launch()
         torch.cuda.synchronize()
         ms = triton.testing.do_bench(launch)
@@ -810,7 +853,7 @@ def benchmark_gmm_wgrad(
             if accum:
                 dw_check.normal_()
                 ref = dw_check.clone()
-            gluon_gmm_wgrad(dy, x, group_sizes, dw=dw_check, accum=accum)
+            gmm_wgrad(dy, x, group_sizes, dw=dw_check, accum=accum)
             torch.cuda.synchronize()
             row = 0
             for i, rows in enumerate(group_sizes.tolist()):
