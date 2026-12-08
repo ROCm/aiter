@@ -85,8 +85,6 @@ class GemmA16W16Gfx950Param:
     block_threads: fx.Constexpr[int]
     ldg_a_iters: fx.Constexpr[int]
     ldg_b_iters: fx.Constexpr[int]
-    b_stages: fx.Constexpr[int]
-    residual_m_tile: fx.Constexpr[bool]
 
 
 @dataclass(slots=True, kw_only=True, eq=False)
@@ -168,17 +166,6 @@ def make_gemm_a16w16_gfx950_param(
         raise TypeError("b_non_temporal must be a bool")
     if group_m < 0:
         raise ValueError("group_m must be non-negative")
-    residual_m_tile = (
-        in_dtype_id == GEMM_A16W16_DTYPE_BF16
-        and out_dtype_id == GEMM_A16W16_DTYPE_BF16
-        and (block_m, block_n, block_k, stages) == (208, 256, 64, 2)
-        and split_k == 1
-        and (m_waves, n_waves, k_waves) == (2, 4, 1)
-        and not use_half_tile_interleaved
-        and not a_is_transposed
-        and b_is_transposed
-        and not has_bias
-    )
     in_dbytes = 2
     # Shared C uses the output dtype: fp32 output is never rounded to 16 bits.
     out_dbytes = 4 if out_dtype_id == GEMM_A16W16_DTYPE_FP32 else 2
@@ -211,25 +198,7 @@ def make_gemm_a16w16_gfx950_param(
             else max_cshuffle_r2g_vec_size
         )
         assert block_n % cshuffle_r2g_vec_size == 0
-    b_prefetch = (
-        stages == 2
-        and split_k == 1
-        and k_waves == 1
-        and not use_half_tile_interleaved
-        and not residual_m_tile
-        and not a_is_transposed
-        and b_is_transposed
-        and block_n in (192, 224)
-        and (block_m, block_n) != (256, 192)
-        and (2 * block_m + 3 * block_n) * block_k * in_dbytes <= 163840
-    )
-    max_b_stages = (
-        (163840 // (block_k * in_dbytes) - 2 * block_m) // block_n
-        if b_prefetch
-        else stages
-    )
-    b_stages = min(4, max_b_stages) if b_prefetch else stages
-    smem_bytes = (stages * block_m + b_stages * block_n) * block_k * in_dbytes
+    smem_bytes = stages * (block_m + block_n) * block_k * in_dbytes
     smem_bytes = max(smem_bytes, k_waves * block_m * block_n * out_dbytes)
     arch = get_rocm_arch()
     SMEM_CAPACITY_MAP = {
@@ -312,7 +281,7 @@ def make_gemm_a16w16_gfx950_param(
     mma_m_repeat = block_m // m_waves // mma_m
     mma_n_repeat = block_n // n_waves // mma_n
     mma_k_repeat = block_k // k_waves // mma_k
-    if mma_m_repeat * m_waves * mma_m != block_m and not residual_m_tile:
+    if mma_m_repeat * m_waves * mma_m != block_m:
         raise ValueError(
             "block_m must be divisible by m_waves * mma_m: "
             f"block_m={block_m}, m_waves={m_waves}, mma_m={mma_m}, "
@@ -359,8 +328,6 @@ def make_gemm_a16w16_gfx950_param(
         block_threads=block_threads,
         ldg_a_iters=ldg_a_iters,
         ldg_b_iters=ldg_b_iters,
-        b_stages=b_stages,
-        residual_m_tile=residual_m_tile,
         mma_m=mma_m,
         mma_n=mma_n,
         mma_k=mma_k,
@@ -387,7 +354,6 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     a_layout = "t" if param.a_is_transposed else "n"
     b_layout = "t" if param.b_is_transposed else "n"
     name += f"_l{a_layout}{b_layout}"
-    name += f"_bpgr{param.b_stages - 1}" if param.b_stages > param.stages else ""
     # The suffix invalidates native FlyDSL artifacts of an older HTI body.
     name += "_phti_lds3" if param.use_half_tile_interleaved else "_pft"
     return name
@@ -628,21 +594,17 @@ def gemm_a16w16_gfx950_kernel(
     a_leading_stride: fx.Int32,
     b_leading_stride: fx.Int32,
     tiled_mma: fx.TiledMma,
-    tail_tiled_mma: fx.TiledMma,
     param: GemmA16W16Gfx950Param,
 ):
     is_split_k = param.is_split_k
     atomic_split_k = is_split_k and not param.use_split_k_workspace
     is_slice_k = param.k_waves > 1
     block_m = param.block_m
-    main_block_m = 192 if const_expr(param.residual_m_tile) else block_m
-    tail_block_m = block_m - main_block_m
     block_n = param.block_n
     block_k = param.block_k
     k_waves = param.k_waves
     k_mma_iters_per_wave = block_k // (k_waves * param.mma_k)
     stages = param.stages
-    b_stages = param.b_stages
     block_threads = param.block_threads
     ldg_a_iters = param.ldg_a_iters
     ldg_b_iters = param.ldg_b_iters
@@ -704,7 +666,7 @@ def gemm_a16w16_gfx950_kernel(
     @fx.struct
     class SharedABStorage:
         a: fx.Array[elem_dtype, stages * block_m * block_k, 16]
-        b: fx.Array[elem_dtype, b_stages * block_n * block_k, 16]
+        b: fx.Array[elem_dtype, stages * block_n * block_k, 16]
 
     @fx.union
     class SharedStorage:
@@ -755,17 +717,7 @@ def gemm_a16w16_gfx950_kernel(
     a_tiled_copy_atom = ab_load_context.a_tiled_copy_atom
     b_tiled_copy_atom = ab_load_context.b_tiled_copy_atom
 
-    if const_expr(param.residual_m_tile):
-        main_c_layout = fx.make_layout(
-            (main_block_m, block_n),
-            (block_n, 1),
-        )
-        gC = fx.make_view(
-            smem_c,
-            main_c_layout,
-        )
-    else:
-        gC = fx.flat_divide(out_buf, (block_m, block_n))[None, None, bid_m, bid_n]
+    gC = fx.flat_divide(out_buf, (block_m, block_n))[None, None, bid_m, bid_n]
 
     thr_mma = tiled_mma.thr_slice(tid_in_k_slice)
     thr_copy_A = fx.make_tiled_copy_A(a_tiled_copy_atom, tiled_mma).get_slice(
@@ -775,20 +727,13 @@ def gemm_a16w16_gfx950_kernel(
         tid_in_k_slice
     )
 
-    a_load_lds_layout, b_lds_layout = make_gemm_ab_lds_layouts(
+    a_lds_layout, b_lds_layout = make_gemm_ab_lds_layouts(
         block_m,
         block_n,
         block_k,
         param.a_is_transposed,
         param.b_is_transposed,
         param.bpreshuffle,
-    )
-    a_lds_layout, _ = make_gemm_ab_lds_layouts(
-        main_block_m,
-        block_n,
-        block_k,
-        param.a_is_transposed,
-        param.b_is_transposed,
     )
     c_lds_layout = fx.make_layout((block_m, block_n), (block_n, 1))
 
@@ -799,13 +744,14 @@ def gemm_a16w16_gfx950_kernel(
     frag_A = thr_mma.make_fragment_A(sA)
     frag_B = thr_mma.make_fragment_B(sB)
     frag_C = thr_mma.make_fragment_C(gC)
+
     # `retile` does not allocate new data; it reinterprets the MMA register
     # fragments with the tiled-copy layout so LDS-to-register `fx.copy` can fill them.
     frag_A_retile = thr_copy_A.retile(frag_A)
     frag_B_retile = thr_copy_B.retile(frag_B)
 
-    row_coords = fx.make_view(0, fx.make_layout((main_block_m, block_n), (1, 0)))
-    col_coords = fx.make_view(0, fx.make_layout((main_block_m, block_n), (0, 1)))
+    row_coords = fx.make_view(0, fx.make_layout((block_m, block_n), (1, 0)))
+    col_coords = fx.make_view(0, fx.make_layout((block_m, block_n), (0, 1)))
     thr_mma_cRow = thr_mma.partition_C(row_coords)
     thr_mma_cCol = thr_mma.partition_C(col_coords)
 
@@ -824,49 +770,6 @@ def gemm_a16w16_gfx950_kernel(
     else:
         frag_C.fill(0.0)
 
-    if const_expr(param.residual_m_tile):
-        tail_threads = param.n_waves * 2 * GFX950_WAVE_SIZE
-        tail_tid = tid % tail_threads
-        tail_thr_mma = tail_tiled_mma.thr_slice(tail_tid)
-        tail_copy_A = fx.make_tiled_copy_A(a_tiled_copy_atom, tail_tiled_mma).get_slice(
-            tail_tid
-        )
-        tail_copy_B = fx.make_tiled_copy_B(b_tiled_copy_atom, tail_tiled_mma).get_slice(
-            tail_tid
-        )
-        tail_a_layout, _ = make_gemm_ab_lds_layouts(
-            tail_block_m,
-            block_n,
-            block_k,
-            param.a_is_transposed,
-            param.b_is_transposed,
-        )
-        tail_c_layout = fx.make_layout((tail_block_m, block_n), (block_n, 1))
-        tail_sA = fx.make_view(smem_a + main_block_m * block_k, tail_a_layout)
-        tail_sC = fx.make_view(smem_c + main_block_m * block_n, tail_c_layout)
-        tail_frag_A = tail_thr_mma.make_fragment_A(tail_sA)
-        tail_frag_B = tail_thr_mma.make_fragment_B(sB)
-        tail_frag_C = tail_thr_mma.make_fragment_C(tail_sC)
-        tail_frag_A_retile = tail_copy_A.retile(tail_frag_A)
-        tail_frag_B_retile = tail_copy_B.retile(tail_frag_B)
-        tail_rows = fx.make_view(
-            0,
-            fx.make_layout(
-                (tail_block_m, block_n),
-                (1, 0),
-            ),
-        )
-        tail_cols = fx.make_view(
-            0,
-            fx.make_layout(
-                (tail_block_m, block_n),
-                (0, 1),
-            ),
-        )
-        tail_c_row = tail_thr_mma.partition_C(tail_rows)
-        tail_c_col = tail_thr_mma.partition_C(tail_cols)
-        tail_frag_C.fill(0.0)
-
     def async_load_a_to_lds(k_tile, stage):
         if const_expr(param.k_stagger > 0):
             shifted = k_tile + k_start
@@ -875,7 +778,7 @@ def gemm_a16w16_gfx950_kernel(
             tile=AsyncLoadTile(
                 lds_base=smem_a + stage * block_m * block_k,
                 src_base=fx.get_iter(a_buf),
-                lds_layout=a_load_lds_layout,
+                lds_layout=a_lds_layout,
                 outer_tile_size=block_m,
                 outer_bound=m,
                 global_outer_offset=block_m_offset,
@@ -909,24 +812,13 @@ def gemm_a16w16_gfx950_kernel(
             is_k_major=not param.b_is_transposed,
         )
 
-    def compute_stage(a_read_stage, b_read_stage, k_tile):
+    def compute_stage(read_stage, k_tile):
         thr_sA_s2r = thr_copy_A.partition_S(
-            fx.make_view(smem_a + a_read_stage * block_m * block_k, a_lds_layout)
+            fx.make_view(smem_a + read_stage * block_m * block_k, a_lds_layout)
         )
         thr_sB_s2r = thr_copy_B.partition_S(
-            fx.make_view(smem_b + b_read_stage * block_n * block_k, b_lds_layout)
+            fx.make_view(smem_b + read_stage * block_n * block_k, b_lds_layout)
         )
-        if const_expr(param.residual_m_tile):
-            tail_sA_stage = fx.make_view(
-                smem_a + a_read_stage * block_m * block_k + main_block_m * block_k,
-                tail_a_layout,
-            )
-            tail_sA_s2r = tail_copy_A.partition_S(tail_sA_stage)
-            tail_sB_stage = fx.make_view(
-                smem_b + b_read_stage * block_n * block_k,
-                b_lds_layout,
-            )
-            tail_sB_s2r = tail_copy_B.partition_S(tail_sB_stage)
 
         def compute_k_chunk(block_k_iter):
             frag_A_chunk = frag_A[None, None, block_k_iter]
@@ -980,26 +872,6 @@ def gemm_a16w16_gfx950_kernel(
                     frag_C,
                     traversal_order=fx.GemmTraversalOrder.KNM,
                 )
-            if const_expr(param.residual_m_tile):  # noqa: SIM102
-                if tid < tail_threads:
-                    fx.copy(
-                        b_s2r_copy_atom,
-                        tail_sB_s2r[None, None, block_k_iter],
-                        tail_frag_B_retile[None, None, block_k_iter],
-                    )
-                    fx.copy(
-                        a_s2r_copy_atom,
-                        tail_sA_s2r[None, None, block_k_iter],
-                        tail_frag_A_retile[None, None, block_k_iter],
-                    )
-                    fx.gemm(
-                        tail_tiled_mma,
-                        tail_frag_C,
-                        tail_frag_A[None, None, block_k_iter],
-                        tail_frag_B[None, None, block_k_iter],
-                        tail_frag_C,
-                        traversal_order=fx.GemmTraversalOrder.KNM,
-                    )
 
         for k_slice in range_constexpr(k_waves):
             if k_wave_idx == k_slice:
@@ -1013,7 +885,6 @@ def gemm_a16w16_gfx950_kernel(
             and block_k == 64
             and k_waves == 1
             and not is_split_k
-            and not param.residual_m_tile
         ):
             mma_m_repeat = block_m // param.m_waves // param.mma_m
             mma_n_repeat = block_n // param.n_waves // param.mma_n
@@ -1030,80 +901,45 @@ def gemm_a16w16_gfx950_kernel(
             rocdl.sched_mfma(mfmas_per_k)
             rocdl.sched_barrier(0)
 
-    if const_expr(b_stages > stages):
-        async_load_b_to_lds(0, 0)
-        async_load_a_to_lds(0, 0)
+    # Prime the staged LDS pipeline: preload the first `stages - 1` K tiles
+    # before entering the main loop that overlaps async loads with compute.
+    for stage in range_constexpr(stages - 1):
+        async_load_b_to_lds(stage, stage)
+        async_load_a_to_lds(stage, stage)
         rocdl.asyncmark()
-        if k_tiles > 1:
-            for b_stage in range_constexpr(1, b_stages - 1):
-                async_load_b_to_lds(b_stage, b_stage)
-                rocdl.asyncmark()
-            rocdl.wait_asyncmark(b_stages - 2)
-        else:
-            rocdl.wait_asyncmark(0)
+    if const_expr(atomic_split_k):
+        splitk_protocol.zero_c()
+        expected_signal = splitk_protocol.take_ticket(split_k)
+        splitk_protocol.publish(expected_signal)
+    rocdl.sched_barrier(0)
+
+    main_loop_end = k_tiles - (stages - 1)
+    for k_tile in range(0, main_loop_end, 1):
+        current_stage = k_tile % stages
+        write_stage = (current_stage + stages - 1) % stages
+        rocdl.wait_asyncmark(stages - 2)
         rocdl.s_barrier()
-        for k_tile in range(0, k_tiles, 1):
-            if k_tile < k_tiles - 1:
-                next_a = k_tile + 1
-                async_load_a_to_lds(next_a, next_a % stages)
-                next_b = k_tile + (b_stages - 1)
-                if next_b < k_tiles:
-                    async_load_b_to_lds(next_b, next_b % b_stages)
-                rocdl.asyncmark()
-            compute_stage(k_tile % stages, k_tile % b_stages, k_tile)
-            rocdl.sched_barrier(0)
-            if k_tile < k_tiles - 1:
-                rocdl.wait_asyncmark(0)
-                rocdl.s_barrier()
-    else:
-        # Prime the staged LDS pipeline: preload the first `stages - 1` K tiles
-        # before entering the main loop that overlaps async loads with compute.
-        for stage in range_constexpr(stages - 1):
-            async_load_b_to_lds(stage, stage)
-            async_load_a_to_lds(stage, stage)
-            rocdl.asyncmark()
-        if const_expr(atomic_split_k):
-            splitk_protocol.zero_c()
-            expected_signal = splitk_protocol.take_ticket(split_k)
-            splitk_protocol.publish(expected_signal)
+        async_load_b_to_lds(k_tile + (stages - 1), write_stage)
+        async_load_a_to_lds(k_tile + (stages - 1), write_stage)
+        rocdl.asyncmark()
+        compute_stage(current_stage, k_tile)
         rocdl.sched_barrier(0)
 
-        main_loop_end = k_tiles - (stages - 1)
-        for k_tile in range(0, main_loop_end, 1):
-            current_stage = k_tile % stages
-            write_stage = (current_stage + stages - 1) % stages
-            rocdl.wait_asyncmark(stages - 2)
-            rocdl.s_barrier()
-            async_load_b_to_lds(k_tile + (stages - 1), write_stage)
-            async_load_a_to_lds(k_tile + (stages - 1), write_stage)
-            rocdl.asyncmark()
-            compute_stage(current_stage, current_stage, k_tile)
-            rocdl.sched_barrier(0)
-
-        current_stage = main_loop_end % stages
-        for s in range_constexpr(0, stages - 1):
-            rocdl.wait_asyncmark(stages - 2 - s)
-            rocdl.s_barrier()
-            compute_stage(current_stage, current_stage, main_loop_end + s)
-            current_stage = (current_stage + 1) % stages
+    current_stage = main_loop_end % stages
+    for s in range_constexpr(0, stages - 1):
+        rocdl.wait_asyncmark(stages - 2 - s)
+        rocdl.s_barrier()
+        compute_stage(current_stage, main_loop_end + s)
+        current_stage = (current_stage + 1) % stages
 
     frag_C_out = fx.make_fragment_like(frag_C, global_output_dtype)
     frag_C_out.store(frag_C.load().to(global_output_dtype))
-    if const_expr(param.residual_m_tile):
-        tail_frag_C_out = fx.make_fragment_like(tail_frag_C, global_output_dtype)
-        tail_frag_C_out.store(tail_frag_C.load().to(global_output_dtype))
 
     gpu.barrier()
     for i in range_constexpr(fx.size(frag_C_out.shape).unpack()):
         row = fx.get_scalar(thr_mma_cRow[i])
         col = fx.get_scalar(thr_mma_cCol[i])
         sC_write[row, col] = frag_C_out[i]
-    if const_expr(param.residual_m_tile):  # noqa: SIM102
-        if tid < tail_threads:
-            for i in range_constexpr(fx.size(tail_frag_C_out.shape).unpack()):
-                row = fx.get_scalar(tail_c_row[i])
-                col = fx.get_scalar(tail_c_col[i])
-                tail_sC[row, col] = tail_frag_C_out[i]
 
     if const_expr(atomic_split_k):
         splitk_protocol.wait_until_initialized(expected_signal)
@@ -1217,7 +1053,6 @@ def gemm_a16w16_hti_gfx950_kernel(
     a_leading_stride: fx.Int32,
     b_leading_stride: fx.Int32,
     tiled_mma: fx.TiledMma,
-    tail_tiled_mma: fx.TiledMma,
     param: GemmA16W16Gfx950Param,
 ):
     is_split_k = param.is_split_k
@@ -1731,24 +1566,6 @@ def gemm_a16w16_gfx950(
             ),
         ),
     )
-    tail_n_waves = (
-        param.n_waves * 2 if const_expr(param.residual_m_tile) else param.n_waves
-    )
-    tail_tiled_mma = fx.make_tiled_mma(
-        mma_atom,
-        fx.make_layout(
-            (1, tail_n_waves, 1),
-            (tail_n_waves, 1, 0),
-        ),
-        fx.make_tile(
-            None,
-            None,
-            fx.make_layout(
-                (k_per_mfma_group, 4),
-                (1, k_per_mfma_group),
-            ),
-        ),
-    )
     split_alignment = GFX950_DMA_BYTES // param.in_data_bytes
     working_k = (k + split_k - 1) // split_k
     working_k = (working_k + split_alignment - 1) // split_alignment * split_alignment
@@ -1776,7 +1593,6 @@ def gemm_a16w16_gfx950(
         a_leading_stride,
         b_leading_stride,
         tiled_mma,
-        tail_tiled_mma,
         param,
     )
     if const_expr(param.block_n in (192, 224, 320) and not param.is_split_k):
@@ -1855,17 +1671,6 @@ def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
     try:
         assert_no_k_tail(k, kwargs)
     except AssertionError:
-        return None
-    working_k = (k + split_k - 1) // split_k
-    last_working_k = k - (split_k - 1) * working_k
-    if (
-        result.b_stages > result.stages
-        and min(
-            working_k // result.block_k,
-            last_working_k // result.block_k,
-        )
-        < result.b_stages - 1
-    ):
         return None
     cshuffle_r2g_vec_size = result.cshuffle_r2g_vec_size
     if n % cshuffle_r2g_vec_size != 0:

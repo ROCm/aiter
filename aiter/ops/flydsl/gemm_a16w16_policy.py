@@ -26,7 +26,7 @@ from .kernels.gemm_a16w16_skinny_gfx950 import skinny_config_error
 
 __all__ = ["GemmConfigPruner", "get_flydsl_a16w16_configs"]
 
-_WIDE_GRID_BLOCK_M = (192, 208, 224)
+_WIDE_GRID_BLOCK_M = (192, 224)
 
 
 def _config_key(config):
@@ -567,7 +567,6 @@ def get_flydsl_a16w16_configs(
             if (mma_m_iters > 4 or mma_n_iters > max_n_iters) and (
                 (config["block_m"], config["block_n"])
                 not in (
-                    (208, 256),
                     (224, 256),
                     (320, 192),
                     (256, 192),

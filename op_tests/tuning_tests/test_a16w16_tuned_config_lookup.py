@@ -109,7 +109,6 @@ _HTI_256 = {
 }
 # (M, N, K) and the fields of a config that the pruned gfx950 catalog must keep.
 _GFX950_KEPT_TILES = (
-    ((2078, 6288, 7168), _tile(208, 256, 2, 1, 2, 4, 0)),
     ((2079, 6288, 7168), _tile(224, 256, 2, 1, 2, 4, 0)),
     ((576, 20480, 7168), _tile(192, 256, 2, 1, 4, 4, 0)),
     ((4032, 2880, 7168), _tile(192, 256, 2, 1, 4, 4, 0)),
@@ -809,20 +808,6 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
         self.assertIn("_skws", workspace_name)
         self.assertTrue(atomic_name.endswith("_phti_lds3"))
         self.assertTrue(workspace_name.endswith("_phti_lds3"))
-
-        b_prefetch = make(block_m=128, block_n=192)
-        b_prefetch_name = make_gemm_a16w16_gfx950_kernel_name(b_prefetch)
-        self.assertGreater(b_prefetch.b_stages, b_prefetch.stages)
-        self.assertIn(f"_bpgr{b_prefetch.b_stages - 1}", b_prefetch_name)
-
-        residual = make(block_m=208, block_n=256)
-        regular = make(block_m=192, block_n=256)
-        self.assertTrue(residual.residual_m_tile)
-        self.assertFalse(regular.residual_m_tile)
-        self.assertNotEqual(
-            make_gemm_a16w16_gfx950_kernel_name(residual),
-            make_gemm_a16w16_gfx950_kernel_name(regular),
-        )
 
     def test_aot_specialization_key_separates_reduction_and_device(self):
         from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950 as kernel
