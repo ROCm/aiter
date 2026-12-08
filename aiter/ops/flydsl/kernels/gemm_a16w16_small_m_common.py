@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import functools
-import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -402,12 +400,6 @@ def iter_gemm_decode_configs(
             yield from emit(replace(base, workgroups_per_cu=grid))
 
 
-_NAME_RE = re.compile(
-    r"^flydsl_decode_a(?P<arch>gfx\d+)_m(?P<m>\d+)_n(?P<n>\d+)_k(?P<k>\d+)_"
-    r"(?P<body>.+)$"
-)
-
-
 def gemm_decode_kernel_name(
     arch: str,
     m: int,
@@ -435,79 +427,6 @@ def gemm_decode_kernel_name(
             f"or{config.output_rounding.value}"
         )
     return name + ("_BIAS" if has_bias else "")
-
-
-# Cached: the dispatcher re-parses the same tuned kernel name on every launch,
-# and rebuilding the config from the string costs about 4.4 us of host time -
-# comparable to the kernels themselves at M=1.
-@functools.lru_cache(maxsize=1024)
-def parse_gemm_decode_kernel_name(
-    name: str,
-) -> tuple[str, int, int, int, DecodeConfig, bool]:
-    match = _NAME_RE.fullmatch(name)
-    if match is None:
-        raise ValueError(f"invalid FlyDSL decode kernel name: {name!r}")
-    arch = match.group("arch")
-    m, n, k = (int(match.group(field)) for field in ("m", "n", "k"))
-    body = match.group("body")
-    has_bias = body.endswith("_BIAS")
-    if has_bias:
-        body = body.removesuffix("_BIAS")
-    if body.startswith("pwave_"):
-        wave = re.fullmatch(
-            r"pwave_mp(\d+)_np(\d+)_kv(\d+)_pf(\d+)_we(\d+)_cp(\d+)_"
-            r"rd([a-z]+)_ct([a-z0-9]+)_or([a-z]+)",
-            body,
-        )
-        if wave is None:
-            raise ValueError(f"invalid wave decode kernel name: {name!r}")
-        config: DecodeConfig = WaveDecodeConfig(
-            m_per_wave=int(wave.group(1)),
-            n_per_wave=int(wave.group(2)),
-            kvec=int(wave.group(3)),
-            prefetch_depth=int(wave.group(4)),
-            waves_per_eu=int(wave.group(5)),
-            b_cache_modifier=int(wave.group(6)),
-            reduction=ReductionMode(wave.group(7)),
-            contraction=ContractionMode(wave.group(8)),
-            output_rounding=OutputRounding(wave.group(9)),
-        )
-    else:
-        block = re.fullmatch(
-            r"pblock_ww(\d+)_cw(\d+)_as([a-z]+)_bl(\d+)_ku(\d+)_"
-            r"pf(\d+)_pn([01])_g(\d+)_we(\d+)_cp(\d+)_or([a-z]+)",
-            body,
-        )
-        if block is None:
-            raise ValueError(f"invalid BlockMFMA decode kernel name: {name!r}")
-        config = BlockMfmaDecodeConfig(
-            waves_per_workgroup=int(block.group(1)),
-            columns_per_wave=int(block.group(2)),
-            activation_source=ActivationSource(block.group(3)),
-            b_load_width=int(block.group(4)),
-            k_unroll=int(block.group(5)),
-            prefetch_stages=int(block.group(6)),
-            persistent_n=bool(int(block.group(7))),
-            workgroups_per_cu=int(block.group(8)),
-            waves_per_eu=int(block.group(9)),
-            b_cache_modifier=int(block.group(10)),
-            output_rounding=OutputRounding(block.group(11)),
-        )
-    config.validate(m=m, n=n, k=k, arch=arch)
-    canonical = gemm_decode_kernel_name(
-        arch,
-        m,
-        n,
-        k,
-        config,
-        has_bias=has_bias,
-    )
-    if canonical != name:
-        raise ValueError(
-            f"non-canonical FlyDSL decode kernel name: {name!r}; "
-            f"expected {canonical!r}"
-        )
-    return arch, m, n, k, config, has_bias
 
 
 # The small-M policies of the FlyDSL hgemm dispatch. Their configurations are
