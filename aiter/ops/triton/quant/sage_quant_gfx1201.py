@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Sage attention quantization producing the inputs of the gfx1201 FlyDSL kernel."""
+
+import torch
+import triton
+
+from aiter.ops.triton._triton_kernels.quant.sage_quant_gfx1201 import (
+    _sage_colstats_kernel,
+    _sage_quant_gfx1201_kernel,
+)
+
+_LOG2E = 1.4426950408889634
+_COLSTATS_ROWS = 256
+
+
+def _dims(t, layout):
+    """(batch, seq, heads, head_dim) and the matching strides of ``t``."""
+    if layout == "bshd":
+        b, s, h, d = t.shape
+        sb, ss, sh, sd = t.stride()
+    else:
+        b, h, s, d = t.shape
+        sb, sh, ss, sd = t.stride()
+    return (b, s, h, d), (sb, sh, ss, sd)
+
+
+def sage_quant_gfx1201(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    BLKQ: int,
+    BLKK: int,
+    sm_scale: float | None = None,
+    layout: str = "bshd",
+    smooth_k: bool = True,
+    v_dtype: torch.dtype = torch.float8_e4m3fn,
+    blocks_per_program: int = 4,
+):
+    """Quantize Q, K, V for ``flydsl_sage_attn_gfx1201``.
+
+    Same scheme as ``sage_quant`` (K smoothed by its per-channel mean over the
+    sequence, one INT8 scale per ``BLKQ`` query rows and per ``BLKK`` key
+    rows, ``sm_scale * log2(e)`` folded into Q, V scaled per channel to FP8),
+    with the smoothing mean and the V scale computed in one kernel and the K
+    subtraction done in fp32 inside the quantization kernel.
+
+    Returns ``(q_int8, q_scale, k_int8, k_scale, v_t, v_scale)``: int8 Q and K
+    in the input layout, fp32 scales ``[batch, heads, blocks]``, V as fp8
+    ``[batch, kv_heads, head_dim, seq_pad]`` with ``seq_pad`` the sequence
+    rounded up to ``BLKK`` and zeros in the padding, ``v_scale`` fp32
+    ``[batch, kv_heads, head_dim]``.
+    """
+    if layout not in ("bshd", "bhsd"):
+        raise ValueError(f"layout must be bshd or bhsd, got {layout}")
+    (batch, seq_q, heads, head_dim), q_strides = _dims(q, layout)
+    (_, seq_k, kv_heads, head_dim_k), k_strides = _dims(k, layout)
+    (_, seq_v, kv_heads_v, head_dim_v), v_strides = _dims(v, layout)
+    if (head_dim_k, head_dim_v) != (head_dim, head_dim) or (kv_heads_v, seq_v) != (
+        kv_heads,
+        seq_k,
+    ):
+        raise ValueError("k and v must share head_dim with q and each other")
+    if head_dim & (head_dim - 1):
+        raise ValueError(f"head_dim must be a power of two, got {head_dim}")
+    if sm_scale is None:
+        sm_scale = head_dim**-0.5
+    device = q.device
+    q_int8 = torch.empty_like(
+        q, dtype=torch.int8, memory_format=torch.contiguous_format
+    )
+    k_int8 = torch.empty_like(
+        k, dtype=torch.int8, memory_format=torch.contiguous_format
+    )
+    (_, _, _, _), qo_strides = _dims(q_int8, layout)
+    (_, _, _, _), ko_strides = _dims(k_int8, layout)
+    num_q_blocks = (seq_q + BLKQ - 1) // BLKQ
+    num_k_blocks = (seq_k + BLKK - 1) // BLKK
+    seq_pad = num_k_blocks * BLKK
+    q_scale = torch.empty(
+        (batch, heads, num_q_blocks), dtype=torch.float32, device=device
+    )
+    k_scale = torch.empty(
+        (batch, kv_heads, num_k_blocks), dtype=torch.float32, device=device
+    )
+    v_t = torch.empty(
+        (batch, kv_heads, head_dim, seq_pad), dtype=v_dtype, device=device
+    )
+    v_scale = torch.empty(
+        (batch, kv_heads, head_dim), dtype=torch.float32, device=device
+    )
+    stats = torch.zeros(
+        (2, batch, kv_heads, head_dim), dtype=torch.float32, device=device
+    )
+    k_sum, v_amax = stats[0], stats[1]
+
+    _sage_colstats_kernel[(batch * kv_heads, triton.cdiv(seq_k, _COLSTATS_ROWS))](
+        k,
+        v,
+        k_sum,
+        v_amax,
+        *k_strides,
+        *v_strides,
+        seq_k,
+        kv_heads,
+        SMOOTH_K=smooth_k,
+        ROWS=_COLSTATS_ROWS,
+        D=head_dim,
+        num_warps=8,
+    )
+    num_k_groups = triton.cdiv(num_k_blocks, blocks_per_program)
+    q_tasks = batch * heads * num_q_blocks
+    k_tasks = batch * kv_heads * num_k_groups
+    _sage_quant_gfx1201_kernel[(q_tasks + 2 * k_tasks,)](
+        q,
+        k,
+        v,
+        q_int8,
+        k_int8,
+        v_t,
+        q_scale,
+        k_scale,
+        v_scale,
+        k_sum,
+        v_amax,
+        *q_strides,
+        *qo_strides,
+        *k_strides,
+        *ko_strides,
+        *v_strides,
+        seq_q,
+        seq_k,
+        seq_pad,
+        heads,
+        kv_heads,
+        1.0 / seq_k,
+        sm_scale * _LOG2E,
+        num_q_blocks,
+        num_k_groups,
+        q_tasks,
+        k_tasks,
+        INT8_MAX=torch.iinfo(torch.int8).max,
+        FP8_MAX=torch.finfo(v_dtype).max,
+        D=head_dim,
+        BLK_Q=BLKQ,
+        BLK_K=BLKK,
+        KB=blocks_per_program,
+        SMOOTH_K=smooth_k,
+        num_warps=8,
+    )
+    return q_int8, q_scale, k_int8, k_scale, v_t, v_scale
