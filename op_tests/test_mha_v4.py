@@ -1368,6 +1368,41 @@ def test_mha_v4_rejects_buffers_past_4gib(batch, kv_splits):
         mha_v4(q, k, k, *(AttentionFormat.BF16,) * 3, kv_splits=kv_splits)
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 F8F6 kernel")
+def test_mha_v4_rejects_packed_v_tile_past_4gib():
+    # Batch 1's one token fits the logical view, but its 12288-byte packed tile ends past 4 GiB.
+    fp8 = native_fp8_format()
+    q = torch.zeros((2, 1, 1, 128), device="cuda", dtype=dtypes.fp8)
+    storage = torch.empty(1 << 32, device="cuda", dtype=torch.uint8)
+    v = storage.as_strided((2, 1, 1, 128), ((1 << 32) - 4096, 96, 12288, 1))
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    v_scale = torch.zeros(
+        2 * 512 + MHA_V4_MXFP6_FP6_P_V_SCALE_SLACK_BYTES,
+        device="cuda",
+        dtype=torch.uint8,
+    )[: 2 * 512].view(2, 1, 512)
+    out = torch.empty((2, 1, 1, 128), device="cuda", dtype=torch.bfloat16)
+    modes = scale_modes_for_formats(fp8, fp8, AttentionFormat.MXFP6)
+    with expect_raises(RuntimeError, match="V spans .* past the 4 GiB"):
+        torch.ops.aiter.mha_v4_fwd_launch(
+            q,
+            q,
+            v,
+            scale,
+            scale,
+            v_scale,
+            out,
+            int(fp8),
+            int(fp8),
+            int(AttentionFormat.MXFP6),
+            int(AttentionPack.V_FOR_FP6_P),
+            *(int(mode) for mode in modes),
+            128**-0.5,
+            None,
+            None,
+        )
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 per-tensor quantization")
 def test_mha_v4_fp8_quantization_indexes_past_2_31_elements():
     # The maximum sits past element 2^31, where a 32-bit index would wrap onto the start.

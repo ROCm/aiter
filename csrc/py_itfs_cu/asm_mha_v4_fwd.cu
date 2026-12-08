@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 
 #include "aiter_hip_common.h"
 #include "asm_fmha_v4_fwd_configs.hpp"
@@ -631,13 +632,15 @@ uint32_t byte_stride(const at::Tensor& tensor, int64_t dim, const char* name)
 
 // The dense, block-sparse and Sol-Attn objects add a work-group's batch, head and tile offsets
 // in 32-bit arithmetic before the 64-bit base, so past 4 GiB of one buffer they wrap onto its
-// start without faulting. Each stride fitting 32 bits does not bound their sum.
-void check_offsets_fit(const at::Tensor& tensor, const char* name)
+// start without faulting. Each stride fitting 32 bits does not bound their sum. Packed K and V
+// keep a token's bytes anywhere in its tile, so their sequence (dim 1) counts in whole tiles.
+void check_offsets_fit(const at::Tensor& tensor, const char* name, int64_t seq_tile = 1)
 {
     int64_t last = 0;
     for(int64_t dim = 0; dim < tensor.dim(); ++dim)
     {
-        last += (tensor.size(dim) - 1) * tensor.stride(dim);
+        const int64_t tile = dim == 1 ? seq_tile : 1;
+        last += ((tensor.size(dim) + tile - 1) / tile * tile - 1) * tensor.stride(dim);
     }
     const int64_t span = tensor.numel() == 0 ? 0 : (last + 1) * tensor.element_size();
     TORCH_CHECK(span <= (int64_t{1} << 32),
@@ -1089,9 +1092,11 @@ void populate_dense_kernarg(FmhaV4Kernarg& args,
     const bool bf16_qk = recipe.q_format == format_id(AttentionFormat::Bf16);
     const bool bf16_v  = recipe.v_format == format_id(AttentionFormat::Bf16);
 
+    // Packed MX operands come in 128-token tiles (64 for hd256 K), whatever the row's KV tile.
+    const int64_t kv_tile = std::lcm<int64_t>(cfg.ts_kv, 128);
     check_offsets_fit(q, "Q");
-    check_offsets_fit(k, "K");
-    check_offsets_fit(v, "V");
+    check_offsets_fit(k, "K", kv_tile);
+    check_offsets_fit(v, "V", kv_tile);
     check_offsets_fit(q_descale, "Q descale");
     check_offsets_fit(k_descale, "K descale");
     check_offsets_fit(v_descale, "V descale");
