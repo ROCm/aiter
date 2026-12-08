@@ -457,7 +457,6 @@ def build_flash_attn_dualwave_swp_fp8_module(
         l_row = ctx.c_zero_f
         v_o = [ctx.c_zero_v16f32 for _ in range_constexpr(D_CHUNKS)]
         init_args = [nsm, l_row] + v_o + next_page
-        loop_results = init_args
 
         pv_prio = BN64_PV_PRIO_D256 if traits.HEAD_DIM_V == 256 else BN64_PV_PRIO
 
@@ -521,28 +520,6 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 rocdl.s_waitcnt(lgkmcnt=0)
             v_o = gemm_helper.pv(v_p, v_v, v_o)
             return [nsm, l_row] + v_o
-
-        # A wave whose first token is past the sequence end (decode or short-q tiles: at G16 three of four waves)
-        # has no row to store, so it skips its K reads, QK, softmax and PV. It still takes every barrier and
-        # issues its share of the cooperative K/V DMA. Uniform: q_start and seqlen_q come from the lane scan's
-        # readlanes, the wave id from readfirstlane. Its O stays zero, and every epilogue drops rows past seqlen_q.
-        wave_live = ctx.q_start_pos_i32 < fx.Int32(ctx.seqlen_q_v)
-        n_carry = 2 + D_CHUNKS
-
-        def _if_wave_live(compute, loop_args, pf_tile):
-            """compute() for a live wave; an empty wave keeps the carry and only reads the page pf_tile."""
-            keep = [fx.as_ir_value(v) for v in loop_args[:n_carry]]
-
-            @flyc.jit
-            def _run():
-                out = keep + [
-                    fx.as_ir_value(v) for v in ctx.page_ids(pf_tile, lower_clamp=False)
-                ]
-                if wave_live:
-                    out = [fx.as_ir_value(v) for v in compute()]
-                return out
-
-            return list(_run())
 
         # Fast tiles [t0, t_main) are full, prefetch a real tile and need no mask. Causal: tile j ends at or below
         # the block's first row's diagonal (64 j + 63 <= q_start + delta), so every row sees all its keys, and
@@ -631,23 +608,19 @@ def build_flash_attn_dualwave_swp_fp8_module(
             kv_gmem_to_lds.load_v(pf * BN, next_buf, page, real_tile=True)
             # As the general loop's prefetch branch: keep the DMA address math out of QK.
             rocdl.sched_barrier(0)
-
-            def _compute():
-                v_k = kv_lds_to_regs.load_k(buf)
-                v_s = gemm_helper.qk(v_k, q_wide)
-                # Stands in for the mask branch: the max/exp would otherwise interleave into QK and spill Q.
-                rocdl.sched_barrier(0)
-                # The page two tiles ahead after QK, so K's LDS-read waits do not also wait on it; it lands in the
-                # softmax. j + 2 >= 2 needs no lower clamp.
-                pf_page = ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
-                _bn64_prio(0)
-                if const_expr(BN64_MAX_FREE):
-                    out = _fast_softmax_pv(j, loop_args, buf, v_s, first)
-                else:
-                    out = _tile_softmax_pv(j, loop_args, buf, v_s, False)
-                return out + pf_page
-
-            return _if_wave_live(_compute, loop_args, j + fx.Int64(2))
+            v_k = kv_lds_to_regs.load_k(buf)
+            v_s = gemm_helper.qk(v_k, q_wide)
+            # Stands in for the mask branch: the max/exp would otherwise interleave into QK and spill Q.
+            rocdl.sched_barrier(0)
+            # The page two tiles ahead after QK, so K's LDS-read waits do not also wait on it; it lands in the
+            # softmax. j + 2 >= 2 needs no lower clamp.
+            pf_page = ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
+            _bn64_prio(0)
+            if const_expr(BN64_MAX_FREE):
+                out = _fast_softmax_pv(j, loop_args, buf, v_s, first)
+            else:
+                out = _tile_softmax_pv(j, loop_args, buf, v_s, False)
+            return out + pf_page
 
         # Unrolled by two over a unit-step pair counter: t0 is 0 (bn64 has no split-K), so pair halves read the
         # fixed LDS buffers 0 and 1. An odd leftover tile runs the dynamic body once.
@@ -666,38 +639,60 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 return fx.Int32(j - t0) % fx.Int32(2)
             return fx.Int32(j) % fx.Int32(2)
 
-        pair_results = init_args
-        for p, loop_args in range(pair_lo, n_pairs, fx.Int64(1), init=init_args):
-            j = fx.Int64(p) * fx.Int64(2)
-            if const_expr(SPLITK):
-                j = j + t0
-            args = _fast_tile(j, list(loop_args), 0, 1, j == t0)
-            args = _fast_tile(j + fx.Int64(1), args, 1, 0)
-            pair_results = yield args
-        init_args = list(pair_results)
-        fast_results = init_args
-        for j, loop_args in range(tail_lo, t_main, fx.Int64(1), init=init_args):
-            j = fx.Int64(j)
-            buf = _buf_of(j)
-            fast_results = yield _fast_tile(
-                j, loop_args, buf, fx.Int32(1) - buf, j == t0
+        def _epilogue(loop_results):
+            l_row = softmax_helper.finish_half_row_sum(loop_results[1])
+            v_o = [loop_results[2 + i] for i in range_constexpr(D_CHUNKS)]
+            _bn64_prio(0)
+            # No stable approximate-reciprocal API at FlyDSL 0.5.0: 1.0 / x lowers to arith.divf (IEEE).
+            inv_l_rcp = rocdl.rcp(T.f32, fx.as_ir_value(l_row))
+            inv_l = fx.Float32(
+                (fx.Float32(l_row) > ctx.c_zero_f).select(inv_l_rcp, ctx.c_zero_f)
             )
+            softmax_helper.scale_o(v_o, inv_l * ctx.vd_fp8)
+            if const_expr(SPLITK):
+                # P = exp2(scale * s + nsm) folds the fp8 headroom into nsm, so -nsm is the split's log2 reference.
+                output_store.store_bn64_partial(v_o, q_row, loop_results[0], l_row)
+            else:
+                # Paged has no LSE, so the epilogue needs neither m nor l.
+                output_store.store_final_o(v_o, q_row)
 
-        init_args = list(fast_results)
-        loop_results = init_args
-        for j, loop_args in range(t_main, t_end, fx.Int64(1), init=init_args):
-            j = fx.Int64(j)
-            buf = _buf_of(j)
-            next_buf = fx.Int32(1) - buf
-            _tile_top()
-            pf = j + fx.Int64(1)
-            prefetch_page = _pages(loop_args[2 + D_CHUNKS :])
-            if pf < t_end:
-                prefetch_loader = kv_gmem_to_lds
-                prefetch_loader.load_k(pf * BN, next_buf, prefetch_page)
-                prefetch_loader.load_v(pf * BN, next_buf, prefetch_page)
+        # A wave whose first token is past the sequence end (decode or short-q tiles: at G16 three of four waves)
+        # has no row to store. Branching once around the whole tile loop keeps the live path's code and carry
+        # identical to the unskipped kernel; a per-tile branch that yields O/nsm/l spilled at 256 VGPRs. The empty
+        # path takes the same barriers and issues its share of the cooperative K/V DMA. Uniform: q_start and
+        # seqlen_q come from the lane scan's readlanes, the wave id from readfirstlane.
+        @flyc.jit
+        def _live_main():
+            pair_results = init_args
+            for p, loop_args in range(pair_lo, n_pairs, fx.Int64(1), init=init_args):
+                j = fx.Int64(p) * fx.Int64(2)
+                if const_expr(SPLITK):
+                    j = j + t0
+                args = _fast_tile(j, list(loop_args), 0, 1, j == t0)
+                args = _fast_tile(j + fx.Int64(1), args, 1, 0)
+                pair_results = yield args
+            tail_args = list(pair_results)
+            fast_results = tail_args
+            for j, loop_args in range(tail_lo, t_main, fx.Int64(1), init=tail_args):
+                j = fx.Int64(j)
+                buf = _buf_of(j)
+                fast_results = yield _fast_tile(
+                    j, loop_args, buf, fx.Int32(1) - buf, j == t0
+                )
 
-            def _compute(j=j, loop_args=loop_args, buf=buf):
+            gen_args = list(fast_results)
+            loop_results = gen_args
+            for j, loop_args in range(t_main, t_end, fx.Int64(1), init=gen_args):
+                j = fx.Int64(j)
+                buf = _buf_of(j)
+                next_buf = fx.Int32(1) - buf
+                _tile_top()
+                pf = j + fx.Int64(1)
+                prefetch_page = _pages(loop_args[2 + D_CHUNKS :])
+                if pf < t_end:
+                    prefetch_loader = kv_gmem_to_lds
+                    prefetch_loader.load_k(pf * BN, next_buf, prefetch_page)
+                    prefetch_loader.load_v(pf * BN, next_buf, prefetch_page)
                 if const_expr(traits.CAUSAL):
                     # A wave whose last row sees no key of the high 32-key strip skips its K reads, MFMAs and
                     # mask; the floor scores leave the max alone and P there is exactly 0.
@@ -724,26 +719,47 @@ def build_flash_attn_dualwave_swp_fp8_module(
                     v_s = gemm_helper.qk(v_k, q_wide)
                 pf_page = ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
                 _bn64_prio(0)
-                return _tile_softmax_pv(j, loop_args, buf, v_s, True, hi_vis) + pf_page
+                loop_results = (
+                    yield _tile_softmax_pv(j, loop_args, buf, v_s, True, hi_vis)
+                    + pf_page
+                )
+            _epilogue(loop_results)
 
-            loop_results = yield _if_wave_live(
-                _compute, list(loop_args), j + fx.Int64(2)
-            )
-        l_row = softmax_helper.finish_half_row_sum(loop_results[1])
-        v_o = [loop_results[2 + i] for i in range_constexpr(D_CHUNKS)]
-        _bn64_prio(0)
-        # No stable approximate-reciprocal API at FlyDSL 0.5.0: 1.0 / x lowers to arith.divf (IEEE).
-        inv_l_rcp = rocdl.rcp(T.f32, fx.as_ir_value(l_row))
-        inv_l = fx.Float32(
-            (fx.Float32(l_row) > ctx.c_zero_f).select(inv_l_rcp, ctx.c_zero_f)
-        )
-        softmax_helper.scale_o(v_o, inv_l * ctx.vd_fp8)
-        if const_expr(SPLITK):
-            # P = exp2(scale * s + nsm) folds the fp8 headroom into nsm, so -nsm is the split's log2 reference.
-            output_store.store_bn64_partial(v_o, q_row, loop_results[0], l_row)
+        @flyc.jit
+        def _empty_main():
+            # The live path's barrier and DMA sequence with no K reads, QK, softmax or PV. Its O is zero and
+            # every epilogue drops rows past seqlen_q; the staged epilogue still needs this wave at its barrier.
+            def _as_list(v):
+                # A one-page carry comes back from the loop as a scalar, not a one-element list.
+                return list(v) if isinstance(v, (list, tuple)) else [v]
+
+            # One loop over [t0, t_end): fast tiles' full-tile DMA and the general loop's guarded one issue the
+            # same copies for a real tile, and only the last tile has no prefetch.
+            for j, loop_args in range(t0, t_end, fx.Int64(1), init=list(next_page)):
+                j = fx.Int64(j)
+                _tile_top()
+                buf_n = fx.Int32(1) - _buf_of(j)
+                pf = j + fx.Int64(1)
+                prefetch_page = _pages(_as_list(loop_args))
+                if pf < t_end:
+                    prefetch_loader = kv_gmem_to_lds
+                    prefetch_loader.load_k(pf * BN, buf_n, prefetch_page)
+                    prefetch_loader.load_v(pf * BN, buf_n, prefetch_page)
+                # _tile_top raised this wave to the QK priority; it has no QK, so it yields the SIMD.
+                _bn64_prio(0)
+                yield ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
+            if const_expr(traits.O_STAGED and not SPLITK):
+                # The staged final-O epilogue's barrier, which the live waves' O staging waits on; this wave
+                # stores nothing. The split-K partial store has no barrier.
+                rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+                rocdl.sched_barrier(0)
+                fx.gpu.barrier()
+                rocdl.sched_barrier(0)
+
+        if ctx.q_start_pos_i32 < fx.Int32(ctx.seqlen_q_v):
+            _live_main()
         else:
-            # Paged has no LSE, so the epilogue needs neither m nor l.
-            output_store.store_final_o(v_o, q_row)
+            _empty_main()
 
     @flyc.jit
     def _conventional_bn64_body(ctx):
