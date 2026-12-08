@@ -280,14 +280,10 @@ def test_route_exclusions():
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
-    the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged), but
-    V4-Pro A8W4 at 32768, which takes the V4-Pro A4W4 tune with the hidden-7168 xcd_n schedule (and the V4-Pro A8W4
-    GEMM1 pipe, _with_v4_pro_a8w4_gemm_pipe). At 32768 every
-    config sends a token row to a destination once (dedup_rows): a route-major payload would not fit the symmetric
-    heap.
+    the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged). At
+    32768 every config sends a token row to a destination once (dedup_rows): a route-major payload would not fit
+    the symmetric heap.
     """
-    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
-
     shape = _ROUTED_LAYOUTS[layout]
     for mtpr in LARGE_M_MTPRS:
         for bucket in large_m_buckets(mtpr):
@@ -295,12 +291,6 @@ def test_large_m_capacities_share_one_tune(layout, quant):
             if mtpr == MAX_MTPR_CLASS:
                 assert config.fused_stage1.dedup_rows, bucket
             tuned = min(bucket, 16384)
-            if mtpr == MAX_MTPR_CLASS and layout == "v4_pro_ep8" and quant == "a8w4":
-                a4w4 = select_fused_config(tuned, 16384, quant="a4w4", **shape)
-                assert config == cfg._with_v4_pro_a8w4_gemm_pipe(
-                    cfg._with_h7168_xcd_n_schedule(a4w4)
-                ), bucket
-                continue
             reference = select_fused_config(tuned, 16384, quant=quant, **shape)
             if mtpr == 1024 and layout == "v41_flash_ep8" and quant == "a8w4":
                 # The smallest capacity takes the A4W4 decode tune of its buckets; the GEMM1 epilogue's staging
@@ -619,7 +609,7 @@ def test_staged_m_tile_follows_rank_rows(mtpr):
 def test_ep8_h7168_fused_configs():
     """EP8 V4-Pro A8W4 small-input kernels keep every fused knob off and Kimi-K2.6's take the EP8 V4.1-Flash tune's
     knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
-    of the 512-token runtime); below MAX_MTPR_CLASS their large-input kernels take one hidden-7168 tune, with
+    of the 512-token runtime); at every large-input capacity their kernels take one hidden-7168 tune, with
     dedup rows and the xcd_n schedule (GEMM1 16-row tail folds, xcd_n, ordered_rows, skew_gate); V4-Pro's adds the
     GEMM1 pipe of _with_v4_pro_a8w4_gemm_pipe and the 128-row GEMM2 units of _with_v4_pro_a8w4_g2_unit128.
     """
@@ -1471,7 +1461,7 @@ _EP4_PREFILL_STAGE2 = ("unit128", "unit128_a_look", "ret_merge")
 def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     """A large-input call launches the config of its EP-wide max_tokens; the runtime's buffers and the routes'
     shared storage follow the capacity's config, so every bucket keeps its runtime knobs. A8W4 runs one config
-    per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune), EP8 V4.1-Flash (below) and the EP4 / EP2 V4.1-Flash
+    per capacity but EP8 V4.1-Flash (below) and the EP4 / EP2 V4.1-Flash
     tunes, whose buckets up to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt,
     fused_stage2.m_group) and which
     take their prefill knobs (merged return rows among them) from 4096 tokens, with their skew threshold and the
@@ -1484,7 +1474,7 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
         for bucket in large_m_buckets(mtpr):
             config = select_fused_config(bucket, mtpr, quant=quant, **shape)
             assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
-            if quant == "a8w4" and (shape or mtpr < MAX_MTPR_CLASS):
+            if quant == "a8w4":
                 if shape in (V41_FLASH_EP4_SHAPE, V41_FLASH_EP2_SHAPE):
                     k1, k2 = capacity.fused_stage1, capacity.fused_stage2
                     same = replace(

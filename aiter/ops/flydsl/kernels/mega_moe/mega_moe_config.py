@@ -2127,7 +2127,7 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
     """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168).
 
-    K2.6 runs it at every LARGE_M_MTPRS capacity, V4-Pro A8W4 below MAX_MTPR_CLASS. The knobs are the EP8
+    K2.6 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8
     V4.1-Flash tune's plus 32-row GEMM1 short tails, and the EP4 V4.1-Flash schedule (_with_h7168_xcd_n_schedule).
     """
     # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
@@ -2699,8 +2699,8 @@ def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
 
 
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro large-input kernel, measured for A4W4 on gfx950 (8 ranks, MTPR 16384, routes suite). A8W4
-    takes it at MTPR 32768 only, for its indexed payload."""
+    """EP8 DeepSeek-V4-Pro A4W4 large-input kernel, measured on gfx950 (8 ranks, MTPR 16384, routes suite). A8W4
+    takes the hidden-7168 tune (_tune_ep8_h7168_large) at every capacity."""
     # The EP4 V4.1-Flash knob set without what V4-Pro's dims cannot take: GEMM2 fold_tail (with nt_single,
     # early_p_mid) and ascale_lds need A-scale LDS rounds a 3072 inter dim does not give. GEMM1 fold_tail (with
     # mid_tail_rows) is off here (A4W4 not measured with it); A8W4 takes it with the xcd_n schedule
@@ -2729,14 +2729,17 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
 
 
 def _with_v4_pro_a8w4_g2_unit128(config: MegaMoEConfig) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro A8W4 large-input GEMM2 below MAX_MTPR_CLASS (every bucket, as the rest of the tune):
+    """EP8 DeepSeek-V4-Pro A8W4 large-input GEMM2 (every capacity and bucket, as the rest of the tune):
     128-row GEMM2 units (unit128, the GEMM1-style A-major K-loop) with the A look-ahead (unit128_a_look). Half as
     many units, so half the per-unit claim / wait / close work, and a longer K-loop per unit.
 
     Measured on gfx950 at 16384 tokens a rank (MTPR 16384; 8 ranks; uniform, zipf 1.0 and hot-expert routing, 3
     rounds; outputs unchanged bit for bit): 0.947x the 64-row units per call (uniform 0.947, zipf 0.944, hot expert
-    0.951). The deferred unit close (defer_close) on top measured 0.997x (zipf 1.000) and is not used. MTPR 32768
-    runs without ascale_lds, which unit128 needs, and keeps the 64-row units.
+    0.951). The deferred unit close (defer_close) on top measured 0.997x (zipf 1.000) and is not used.
+    MTPR 32768 takes the same tune (with the class bytes per m-tile skip_pad and unit128 fit: 144,644 B of LDS)
+    instead of the V4-Pro A4W4 tune with the xcd_n schedule and the GEMM1 pipe it ran before: 0.934x at bs 32768
+    (uniform 0.933, zipf 0.934, hot expert 0.936; 3 rounds; outputs unchanged bit for bit). 64 / 96 producer CTAs
+    there measured 1.003x / 1.000x of the tune's 48.
     """
     return replace(
         config,
@@ -2802,9 +2805,7 @@ def _fused_config(
             config = _tune_v41_flash_ep8_large(config, bucket)
         if quant == "a4w4":
             return _tune_a4w4_large(config, layout, bucket, mtpr)
-        if layout == K26_EP8_LAYOUT or (
-            layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
-        ):
+        if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_g2_unit128(
@@ -2815,11 +2816,6 @@ def _fused_config(
                 # walk m-tiles (half the m-blocks), so the top-8 routes at MTPR 32768 fit too.
                 config = _with_k26_a8w4_g2_unit128(config)
             return config
-        if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
-            # A8W4 at MTPR 32768: the A4W4 tune (indexed payload) with the xcd_n schedule of the smaller MTPRs.
-            return _with_v4_pro_a8w4_gemm_pipe(
-                _with_h7168_xcd_n_schedule(_tune_v4_pro_large(config, bucket))
-            )
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
         return config
