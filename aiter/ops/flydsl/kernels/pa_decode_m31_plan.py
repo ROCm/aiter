@@ -12,6 +12,7 @@ import torch
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
+from .pa_decode_plan import _fast_refresh_key
 from .tensor_shim import _run_compiled, ptr_arg, ptr_buf_tensor
 
 DEFAULT_MAX_BATCH_SIZE = 4096
@@ -304,15 +305,8 @@ def plan_pa_decode_m31(
         and max_batch_size is None
         and workgroup_budget is None
     ):
-        fast_key = (
-            id(plan),
-            plan.work_info.data_ptr(),
-            context_lengths.data_ptr(),
-            context_lengths.numel(),
-            context_lengths.dtype,
-            num_kv_heads,
-            sliding_window,
-            query_length,
+        fast_key = _fast_refresh_key(
+            plan, context_lengths, num_kv_heads, sliding_window, query_length
         )
         hit = _FAST_REFRESH.get(fast_key)
         if (
@@ -428,8 +422,8 @@ def plan_pa_decode_m31(
     return plan
 
 
-# plan_pa_decode_m31's refresh fast path: key -> (compiled planner, its arguments
-# but the stream). The key names the plan by identity and buffer address and
-# the lengths tensor by address, so a freed and reallocated one misses.
+# plan_pa_decode_m31's refresh fast path: key (pa_decode_plan._fast_refresh_key,
+# every value the cached planner and arguments come from) -> (compiled planner,
+# its arguments but the stream).
 _FAST_REFRESH: dict = {}
 FAST_REFRESH = True

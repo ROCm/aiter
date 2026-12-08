@@ -399,15 +399,8 @@ def plan_pa_decode(
         and max_batch_size is None
         and workgroup_budget is None
     ):
-        fast_key = (
-            id(plan),
-            plan.work_info.data_ptr(),
-            context_lengths.data_ptr(),
-            context_lengths.numel(),
-            context_lengths.dtype,
-            num_kv_heads,
-            sliding_window,
-            query_length,
+        fast_key = _fast_refresh_key(
+            plan, context_lengths, num_kv_heads, sliding_window, query_length
         )
         hit = _FAST_REFRESH.get(fast_key)
         if hit is not None and context_lengths.device.index == torch.cuda.current_device():
@@ -536,8 +529,36 @@ def plan_pa_decode(
     return plan
 
 
-# plan_pa_decode's refresh fast path: key -> (compiled planner, its arguments
-# but the stream). The key names the plan by identity and buffer address and
-# the lengths tensor by address, so a freed and reallocated one misses.
+def _fast_refresh_key(plan, context_lengths, num_kv_heads, sliding_window, query_length):
+    """The refresh fast path's key: every value the cached planner and its
+    arguments were derived from, so a hit launches exactly what the full path
+    would. Not the plan's ``id()``: a plan freed at the end of a step and a new
+    one made the next can share an id and a ``work_info`` address while their
+    ``reduce_info`` buffers differ, and a key without that address reused the
+    old plan's arguments: the planner then wrote the freed ``reduce_info``
+    (memory the allocator may have handed to any other tensor) and left the new
+    plan's unwritten. Capacity and the partition cap are in the arguments too."""
+    return (
+        plan.work_info.data_ptr(),
+        plan.reduce_info.data_ptr(),
+        plan.reduce_info.shape[0],
+        plan.capacity,
+        plan.max_partitions,
+        plan.max_batch_size,
+        plan.num_kv_heads,
+        plan.sliding_window,
+        plan.query_length,
+        context_lengths.data_ptr(),
+        context_lengths.numel(),
+        context_lengths.dtype,
+        context_lengths.device.index,
+        num_kv_heads,
+        sliding_window,
+        query_length,
+    )
+
+
+# plan_pa_decode's refresh fast path: key (_fast_refresh_key) -> (compiled
+# planner, its arguments but the stream).
 _FAST_REFRESH: dict = {}
 FAST_REFRESH = True
