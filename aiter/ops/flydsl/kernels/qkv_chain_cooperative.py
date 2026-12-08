@@ -273,15 +273,24 @@ def _lds_wait(addr, target):
 
 @aot_factory("qkv_chain_cooperative")
 @functools.cache
-def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = None):
+def compile_qkv_cooperative(
+    n_tokens: int,
+    lookahead: tuple[int, int] | None = None,
+    a_layout: str = "row",
+):
     """The measured 32 / 48 / 64-row GEMM tiles; the tail assigns eight rows per owner.
 
-    The activation is the public quantizer's row-major operand: e4m3 codes ``[m, K]`` and row-major E8M0 scales
-    ``[m, K / 32]``, no padding and no relayout (a lane's 16 B of a 64-K block come from its own row, the scale bytes of a
-    row pair are gathered and packed in registers, rows past m read as zero through the buffer bound; scheme of
-    ``mxfp8_gemm_decode_splitk``). ``lookahead`` = (W steps, A blocks) in flight, default the measured table.
+    ``a_layout="row"``: the activation is the public quantizer's row-major operand: e4m3 codes ``[m, K]`` and row-major
+    E8M0 scales ``[m, K / 32]``, no padding and no relayout (a lane's 16 B of a 64-K block come from its own row, the
+    scale bytes of a row pair are gathered and packed in registers, rows past m read as zero through the buffer bound;
+    scheme of ``mxfp8_gemm_decode_splitk``). ``a_layout="shuffled"``: the preshuffled operand, codes in (16, 16) tiles
+    over 16-row-padded rows (``shuffle_weight(layout=(16, 16))``, a step's two 64-K blocks 1 KB apart) and scales as
+    ``shuffle_scale_a16w4`` (one dword per lane and 32-row pair, fed to the MFMA as is), the layout the pull AR + RMSNorm
+    writes with its shuffled MXFP8 output. ``lookahead`` = (W steps, A blocks) in flight, default the measured table.
     """
     assert 1 <= n_tokens <= 64
+    assert a_layout in ("row", "shuffled"), a_layout
+    SHUF = a_layout == "shuffled"
     RT = (n_tokens + 15) // 16
     OWNERS = 2 * RT
     ROWS_PER_OWNER = 8
@@ -305,7 +314,7 @@ def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = N
     name += "_vexpand_weighted_halo"
 
     name += "_satomic"
-    name += "_arow"
+    name += "_ashuf" if SHUF else "_arow"
 
     @fx.struct
     class Shared:
@@ -365,7 +374,7 @@ def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = N
 
         def gemm():
             a_rsrc = buffer_ops.create_buffer_resource_from_addr(
-                arg_a, num_records_bytes=i32_m * K
+                arg_a, num_records_bytes=(RT * 16 * K) if SHUF else (i32_m * K)
             )
             w_rsrc = buffer_ops.create_buffer_resource_from_addr(
                 arg_w, num_records_bytes=N * K
@@ -382,10 +391,17 @@ def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = N
                 for ni in range_constexpr(NI)
             ]
             # row-major codes: lane (q16, l16) -> row 16 * tile + l16, K bytes [16 * q16, +16) of a 64-K block
-            a_dw = [
-                ((mi * 16 + l16) * K + kz * (SW * 128) + q16 * 16) // 4
-                for mi in range_constexpr(RT)
-            ]
+            if const_expr(SHUF):
+                # (16, 16) tiles: lane (q16, l16) -> row 16 * tile + l16, its 16 B of a 64-K block at q16 * 256 + l16 * 16
+                a_dw = [
+                    (mi * (16 * K) + k_base + lane_off) // 4
+                    for mi in range_constexpr(RT)
+                ]
+            else:
+                a_dw = [
+                    ((mi * 16 + l16) * K + kz * (SW * 128) + q16 * 16) // 4
+                    for mi in range_constexpr(RT)
+                ]
             # raw row-major scales of 32-row pair rp (tiles 2 rp, 2 rp + 1): the rows' 8 K-group bytes of a 256-K
             # block (an 8-byte read: step 0's four groups, then step 1's)
             as_row_dw = [
@@ -426,6 +442,8 @@ def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = N
 
             def load_a(p):
                 mi, s = p % RT, p // RT
+                if const_expr(SHUF):
+                    return load_pair(a_rsrc, a_dw[mi], s, False, mi)
                 return load_pair(a_rsrc, a_dw[mi], s, False, mi, 128, 64)
 
             def load_scales_row(s):
@@ -466,7 +484,14 @@ def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = N
                 if const_expr(s % 2 == 0):
                     return bb, (
                         load_scale(ws_rsrc, ws_dw, s),
-                        load_scales_row(s),
+                        (
+                            [
+                                load_scale(as_rsrc, sc_k + sc_lane + rp * (SCB * 64), s)
+                                for rp in range_constexpr((RT + 1) // 2)
+                            ]
+                            if SHUF
+                            else load_scales_row(s)
+                        ),
                     )
                 return bb, None
 
@@ -485,7 +510,8 @@ def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = N
                 bb, sc = w_q[s]
                 if const_expr(s % 2 == 0):
                     sw, sa = sc
-                    sa_raw, sa = sa, [None] * ((RT + 1) // 2)  # packed at first use
+                    if const_expr(not SHUF):
+                        sa_raw, sa = sa, [None] * ((RT + 1) // 2)  # packed at first use
                 for mi in range_constexpr(RT):
                     t = s * RT + mi
                     if const_expr(t + LA_A < NA):

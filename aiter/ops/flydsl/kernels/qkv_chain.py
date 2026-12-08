@@ -206,11 +206,24 @@ def qkv_chain_cooperative_insert(
     num_kv_heads: int = 1,
     num_index_heads: int = 1,
     eps: float,
+    activation_layout: str = "row",
 ) -> None:
     """Writes ``q_out``, ``index_q_out`` and the KV / index pages; bitwise the unfused split-3 chain. The activation is
-    the plain quantizer's output (``per_group_quant_hip``, 1x32 E8M0), no relayout."""
+    the plain quantizer's output (``per_group_quant_hip``, 1x32 E8M0), no relayout; ``activation_layout="shuffled"``:
+    the same bytes as the preshuffled GEMM operand (codes ``shuffle_weight(layout=(16, 16))`` of the 16-row-padded
+    ``[ceil16(m), K]``, scales ``shuffle_scale_a16w4`` of the 32-row-padded ``[ceil32(m), K / 32]``), what the pull
+    AR + RMSNorm's shuffled MXFP8 output writes."""
     if not supported(m):
         raise ValueError(f"qkv chain: {m} rows outside {COOP_ROWS}")
+    if activation_layout not in ("row", "shuffled"):
+        raise ValueError(f"qkv chain: activation_layout {activation_layout!r}")
+    if activation_layout == "shuffled" and not (
+        activation.shape[0] >= -(-m // 16) * 16
+        and activation_scale.numel() >= -(-m // 32) * 32 * (K // 32)
+    ):
+        raise ValueError(
+            "qkv chain: shuffled activation needs ceil16(m) code rows and ceil32(m) scale rows"
+        )
     _validate(
         m, activation, activation_scale, weight, weight_scale, q_norm_weight,
         k_norm_weight, index_q_norm_weight, index_k_norm_weight, cos_sin_cache,
@@ -225,6 +238,7 @@ def qkv_chain_cooperative_insert(
             index_q_out, q_norm_weight, k_norm_weight, index_q_norm_weight,
             index_k_norm_weight, cos_sin_cache, positions, slot_mapping,
             index_slot_mapping, kv_cache, index_cache, k_scale, v_scale, eps,
+            activation_layout,
         )  # fmt: skip
 
 
@@ -232,11 +246,14 @@ def _launch(
     dev, m, activation, weight, activation_scale, weight_scale, q_out, index_q_out,
     q_norm_weight, k_norm_weight, index_q_norm_weight, index_k_norm_weight,
     cos_sin_cache, positions, slot_mapping, index_slot_mapping, kv_cache,
-    index_cache, k_scale, v_scale, eps,
+    index_cache, k_scale, v_scale, eps, activation_layout="row",
 ):  # fmt: skip
     slab = torch.empty((KS, m, N), dtype=torch.float32, device=dev)
+    shuffled = activation_layout == "shuffled"
     _run_compiled(
-        compile_qkv_cooperative.lazy((m + 15) // 16 * 16),
+        compile_qkv_cooperative.lazy(
+            (m + 15) // 16 * 16, a_layout="shuffled" if shuffled else "row"
+        ),
         activation.data_ptr(),
         weight.data_ptr(),
         activation_scale.data_ptr(),
@@ -258,7 +275,7 @@ def _launch(
         k_scale.data_ptr(),
         v_scale.data_ptr(),
         m,
-        m * (K // 32),
+        (-(-m // 32) * 32 if shuffled else m) * (K // 32),
         index_q_out.stride(0),
         kv_cache.stride(0),
         index_cache.stride(0),
@@ -348,4 +365,8 @@ def qkv_chain_insert(*args, **kwargs) -> None:
     m = args[4]
     if supported(m):
         return qkv_chain_cooperative_insert(*args, **kwargs)
+    if kwargs.pop("activation_layout", "row") != "row":
+        raise ValueError(
+            f"qkv chain: the shuffled activation serves {COOP_ROWS} rows, got {m}"
+        )
     return qkv_chain_split_insert(*args, **kwargs)

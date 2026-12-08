@@ -648,6 +648,44 @@ def test_fused_front_is_bitwise_the_unfused_split_chain(m, ks):
     assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
 
 
+@needs_gfx950
+@pytest.mark.parametrize("m", [1, 8, 16, 17, 31, 32, 33, 48, 63, 64])
+def test_chain_shuffled_activation_is_bitwise_row(m):
+    """``activation_layout="shuffled"`` (the preshuffled operand the pull AR + RMSNorm writes with its shuffled MXFP8
+    output: ``shuffle_weight(layout=(16, 16))`` codes, ``shuffle_scale_a16w4`` scales, padding rows left as garbage)
+    gives the row-major call's bytes: q, index q and the K / V / index-K pages."""
+    from aiter.ops.flydsl.kernels.qkv_chain import qkv_chain_insert
+
+    chain = _Chain(m, seed=3)
+    wsh, _, chain_scale, qw, kw, iqw, ikw, cs, ks, vs = chain.w
+    codes, sc = per_group_quant_hip(
+        chain.xin, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+    )
+    r16, r32 = -(-m // 16) * 16, -(-m // 32) * 32
+    # padding rows hold garbage, as the AR leaves them (their output rows are never stored)
+    cp = torch.randint(0, 256, (r16, K), dtype=torch.uint8)
+    cp[:m] = codes.view(torch.uint8)[:m]
+    sp = torch.randint(0, 256, (r32, K // 32), dtype=torch.uint8)
+    sp[:m] = sc.view(torch.uint8)[:m, : K // 32]
+    a_sh = shuffle_weight(cp.view(dtypes.fp8), layout=(16, 16))
+    s_sh = shuffle_scale_a16w4(sp.view(dtypes.fp8_e8m0), 1, False)
+    outs = []
+    for layout, a, s in (("row", codes, sc), ("shuffled", a_sh, s_sh)):
+        chain.kv.zero_()
+        chain.ix.zero_()
+        chain.q.zero_()
+        chain.iq.zero_()
+        qkv_chain_insert(
+            a, s, wsh, chain_scale, m, qw, kw, iqw, ikw, cs, chain.pos, chain.slot,
+            chain.slot, chain.kv, chain.ix, ks, vs, chain.q, chain.iq, eps=1e-6,
+            activation_layout=layout,
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        outs.append(chain.outputs())
+    for a, b in zip(*outs):
+        assert torch.equal(a, b)
+
+
 if __name__ == "__main__":
     # CI runs op tests as `python3 <file>` (.github/scripts/aiter_test.sh): run the cases under pytest
     import sys
