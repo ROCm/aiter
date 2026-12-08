@@ -37,6 +37,9 @@ jobs:
             python_version: "3.10"
             docker_image: rocm/pytorch:rocm7.2_ubuntu22.04_py3.10_pytorch_release_2.9.1
     runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.docker_image }}
+      options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video --shm-size 16g --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     permissions:
       contents: read
       actions: read
@@ -93,38 +96,18 @@ jobs:
             exit 1
           fi
 
-      - name: Start GPU test container
-        run: |
-          docker ps -aq -f name=aiter_test | xargs -r docker stop | xargs -r docker rm || true
-
-          if [ -f "/etc/podinfo/gha-render-devices" ]; then
-            DEVICE_FLAG=$(cat /etc/podinfo/gha-render-devices)
-          else
-            DEVICE_FLAG="--device /dev/dri"
-          fi
-
-          docker run -dt --network=host --user root --device=/dev/kfd $DEVICE_FLAG \
-            -v "${{ github.workspace }}:/workspace" \
-            --ipc=host --group-add video \
-            --shm-size 16g \
-            --cap-add=SYS_PTRACE \
-            --security-opt seccomp=unconfined \
-            -w /workspace \
-            --name aiter_test \
-            ${{ matrix.docker_image }}
-
       - name: Verify GPU accessibility
         run: |
           echo "============================================"
           echo "Verifying GPU accessibility"
           echo "============================================"
 
-          if ! docker exec aiter_test bash -c "rocm-smi --showproductname"; then
+          if ! rocm-smi --showproductname; then
             echo "❌ ERROR: GPU not accessible via rocm-smi"
             exit 1
           fi
 
-          docker exec aiter_test bash -c 'python3 -c "import torch; print(\"GPU available:\", torch.cuda.is_available()); print(\"GPU count:\", torch.cuda.device_count())"'
+          python3 -c 'import torch; print("GPU available:", torch.cuda.is_available()); print("GPU count:", torch.cuda.device_count())'
 
       - name: Install wheels
         id: install
@@ -136,26 +119,22 @@ jobs:
           echo "Python: ${{ matrix.python_version }}"
           echo "============================================"
 
-          # Copy wheel into container
-          docker cp dist/${WHEEL_NAME} aiter_test:/tmp/${WHEEL_NAME}
+          python3 -m pip install -U pip setuptools
+          pip uninstall -y aiter amd-aiter || true
 
-          docker exec aiter_test bash -c "python3 -m pip install -U pip setuptools"
-          docker exec aiter_test bash -c "pip uninstall -y aiter amd-aiter || true"
-
-          # Install from local file in container + tabulate (needed by test_activation.py's df.to_markdown())
-          if ! docker exec aiter_test bash -c "python3 -m pip install /tmp/${WHEEL_NAME} tabulate -v"; then
+          if ! python3 -m pip install "dist/${WHEEL_NAME}" tabulate -v; then
             echo "❌ Installation failed!"
             echo "Debug info:"
             echo "- Wheel: ${WHEEL_NAME}"
-            docker exec aiter_test bash -c "python3 --version"
-            docker exec aiter_test bash -c "pip --version"
+            python3 --version
+            pip --version
             exit 1
           fi
 
           echo "============================================"
           echo "Verifying installation"
           echo "============================================"
-          docker exec aiter_test bash -c "python3 -c 'import aiter; print(\"✅ Aiter imported successfully\")'"
+          python3 -c 'import aiter; print("Aiter imported successfully")'
 
       - name: Run single-GPU tests
         id: tests
@@ -164,28 +143,24 @@ jobs:
           echo "Running SINGLE-GPU tests on ${{ matrix.label }}"
           echo "============================================================"
 
-          # Basic test suite (5 tests)
           TEST_FILES="op_tests/test_aiter_add.py op_tests/test_aiter_sigmoid.py op_tests/test_gemm_a16w16.py op_tests/test_activation.py op_tests/test_layernorm2d.py"
-
-          docker exec aiter_test bash -c "
-            set -eo pipefail
-            testFailed=false
-            for file in $TEST_FILES; do
-              echo '============================================================'
-              echo 'Testing: \$file'
-              echo '============================================================'
-              if timeout 10m python3 \$file 2>&1 | tee -a test_output.log; then
-                echo '✅ Test passed: \$file'
-              else
-                echo '❌ Test failed: \$file'
-                testFailed=true
-              fi
-              echo ''
-            done
-            if [ \"\$testFailed\" = true ]; then
-              exit 1
+          set -eo pipefail
+          testFailed=false
+          for file in $TEST_FILES; do
+            echo "============================================================"
+            echo "Testing: $file"
+            echo "============================================================"
+            if timeout 10m python3 "$file" 2>&1 | tee -a test_output.log; then
+              echo "Test passed: $file"
+            else
+              echo "Test failed: $file"
+              testFailed=true
             fi
-          "
+            echo
+          done
+          if [ "$testFailed" = true ]; then
+            exit 1
+          fi
 
       - name: Test summary
         if: always()
@@ -199,13 +174,7 @@ jobs:
           echo "- **Tests**: ${{ steps.tests.outcome }}" >> $GITHUB_STEP_SUMMARY
 
           # Add GPU info if available
-          GPU_INFO=$(docker exec aiter_test bash -c "rocm-smi --showproductname 2>/dev/null" || echo "N/A")
+          GPU_INFO=$(rocm-smi --showproductname 2>/dev/null || echo "N/A")
           if [ "$GPU_INFO" != "N/A" ]; then
             echo "- **GPU**: ${GPU_INFO}" >> $GITHUB_STEP_SUMMARY
           fi
-
-      - name: Clean up
-        if: always()
-        run: |
-          docker stop aiter_test || true
-          docker rm aiter_test || true

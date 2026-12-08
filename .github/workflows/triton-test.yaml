@@ -365,6 +365,12 @@ jobs:
     name: Triton Tests (MI300X) / Shard ${{ matrix.shard }}
     runs-on: linux-aiter-oci-mi300x-1
     timeout-minutes: 90
+    container:
+      image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
+      credentials:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_PASSWORD }}
+      options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video --shm-size 16g --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     needs: [ci-gate, split_triton_tests, prepare_triton_wheel, check-signal, ci_config]
     strategy:
       fail-fast: false
@@ -373,6 +379,7 @@ jobs:
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
+      TRITON_WHEEL_DIR: ${{ github.workspace }}/triton_wheels
       TRITON_TEST: "op_tests/triton_tests/"
 
     steps:
@@ -416,25 +423,6 @@ jobs:
         run: |
           ls -l triton_shard_*.list
 
-      - name: Docker login
-        if: ${{ !github.event.pull_request || !github.event.pull_request.head.repo.fork }}
-        env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
-        run: |
-          for attempt in 1 2 3; do
-            if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
-              echo "Docker login succeeded on attempt ${attempt}"
-              exit 0
-            fi
-            echo "Docker login attempt ${attempt} failed"
-            if [ "${attempt}" != 3 ]; then
-              sleep 10
-            fi
-          done
-          echo "Docker login failed after 3 attempts, continuing anyway"
-          exit 0
-
       - name: Export test file list for this shard as env
         id: set_shard_files
         run: |
@@ -442,40 +430,17 @@ jobs:
           echo "$TRITON_TEST"
           echo "TRITON_TEST=$TRITON_TEST" >> $GITHUB_ENV
 
-      - name: Run the container
-        run: |
-          set -ex
-          echo "Starting container: triton_test"
-
-          if [ -f "/etc/podinfo/gha-render-devices" ]; then
-            DEVICE_FLAG=$(cat /etc/podinfo/gha-render-devices)
-          else
-            DEVICE_FLAG="--device /dev/dri"
-          fi
-
-          docker run -dt \
-          --device=/dev/kfd $DEVICE_FLAG \
-          --shm-size=16G \
-          -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
-          --group-add $(getent group render | cut -d: -f3) \
-          --group-add $(getent group video | cut -d: -f3) \
-          -v "${{ github.workspace }}:/workspace" \
-          -w /workspace \
-          --name triton_test \
-          ${{ env.DOCKER_IMAGE }}
-
       - name: Setup Aiter and Triton
         run: |
           set -ex
           echo "Setting up Aiter and Triton..."
-          docker exec -w /workspace triton_test ./.github/scripts/build_aiter_triton.sh
+          ./.github/scripts/build_aiter_triton.sh
 
       - name: Triton Tests
         run: |
           set -exo pipefail
           echo "Running Triton Tests..."
           mkdir -p test-reports
-          docker exec -w /workspace triton_test mkdir -p test-reports
           if [ -z "$TRITON_TEST" ]; then
             echo "No tests selected for this shard."
             echo '<testsuites/>' > test-reports/triton.xml
@@ -498,7 +463,7 @@ jobs:
             'op_tests/triton_tests/attention/test_mha.py::test_mha_dao_ai_backward_head_size[True-113-97-True-53]' \
           ; do SKIP_ARGS+=("--deselect=$t"); done
           # Unit tests must not autotune: surface any tuning and fail the job if it happened.
-          docker exec -e TRITON_PRINT_AUTOTUNING=1 -w /workspace triton_test pytest -v -s ${TRITON_TEST} "${SKIP_ARGS[@]}" \
+          TRITON_PRINT_AUTOTUNING=1 pytest -v -s ${TRITON_TEST} "${SKIP_ARGS[@]}" \
             --junitxml=test-reports/triton.xml 2>&1 | tee test-reports/pytest.log
           if grep -q "Triton autotuning for function" test-reports/pytest.log; then
             echo "::error::runtime autotuning ran inside unit tests"
@@ -524,11 +489,6 @@ jobs:
           # A shard that died before pytest ran has neither file, which is not
           # itself an error worth failing the upload over.
           if-no-files-found: ignore
-
-      - name: Cleanup container
-        if: always()
-        run: |
-          docker rm -f triton_test || true
 
   triton-test-finish:
     name: Triton Test Results
