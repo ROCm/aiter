@@ -259,6 +259,30 @@ class TestOpusErrRatio(unittest.TestCase):
         self.assertGreater(len(ratios), 0)
         self.assertLessEqual(max(ratios), limit)
 
+    def test_nan_output_is_above_the_limit_of_both_tuners(self):
+        opus_overrides = [
+            key.value
+            for key in self._class_value("ARG_DEFAULTS").keys
+            if isinstance(key, ast.Constant)
+        ]
+        self.assertNotIn("errRatio", opus_overrides)
+        limits = {
+            "GemmA16W16Tuner": GemmA16W16Tuner.ARG_DEFAULTS["errRatio"],
+            "OpusGemmA16W16Tuner": GemmCommonTuner.ARG_DEFAULTS["errRatio"],
+        }
+        reference = torch.randn(64, 128).to(torch.bfloat16)
+        candidates = {
+            "half NaN": _half_nan(reference),
+            "all NaN": torch.full_like(reference, float("nan")),
+        }
+        for tuner, limit in limits.items():
+            for name, candidate in candidates.items():
+                with self.subTest(tuner=tuner, candidate=name):
+                    ratio = checkAllclose(
+                        reference, candidate, atol=5e-2, rtol=5e-2, printLog=False
+                    )
+                    self.assertGreater(ratio, limit)
+
 
 def _half_nan(reference):
     out = reference.clone()
