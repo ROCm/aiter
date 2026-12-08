@@ -15,6 +15,7 @@ import triton
 from aiter.ops.triton._triton_kernels.attention.block_lut import (
     _block_attn_mask_to_lut_kernel,
 )
+from aiter.ops.triton._triton_kernels.attention.copy_heads import _copy_heads_kernel
 from aiter.ops.triton._triton_kernels.attention.lse_merge import _lse_merge_kernel
 from aiter.ops.triton.attention.sol_attn_pool import (
     POOL_AUX_NONE,
@@ -74,6 +75,9 @@ _BLOCK_KB_BOUNDS = _load_block_kb_bounds()
 # of BLOCK_M 8-128 x num_warps 1-8 over the kv_splits shapes of mha_v4 found 16 x 4 within 2% of
 # each shape's best on average, and this fallback 8% behind it.
 _LSE_MERGE_FALLBACK = triton.Config({"BLOCK_M": 32}, num_warps=4)
+# Each program of a waiting merge polls the counters and invalidates its caches once, so it
+# takes at least this many rows.
+_LSE_MERGE_WAIT_BLOCK_M = 64
 
 
 @functools.cache
@@ -257,6 +261,7 @@ def lse_merge(
     partial_lse: torch.Tensor,
     out: torch.Tensor,
     lse: torch.Tensor | None = None,
+    wait: tuple[torch.Tensor, int, torch.Tensor] | None = None,
 ) -> None:
     """
     Merge attention partials over disjoint key ranges into `out` (and `lse`) by log-sum-exp.
@@ -267,6 +272,11 @@ def lse_merge(
         with a contiguous last dimension.
     out: BSHD [batch, Sq, H, D], written as weighted by exp(partial_lse - lse).
     lse: optional FP32 [batch, H, Sq] receiving the merged log-sum-exp.
+    wait: optional (addresses, target, err) for partials that remote ranks put into the
+        inputs. addresses is a 1-D int64 tensor of the device addresses of int32 arrival
+        counters. The merge first waits until each counter reaches target (the comparison
+        wraps at 2^32). If the wait times out, the merge writes ARRIVAL_WAIT_TIMEOUT to err,
+        an int32 tensor, and merges the inputs as they are.
     """
     batch, sequence, heads, head_dim = out.shape
     if partial_out.shape[0] % batch or partial_out.shape[1:] != out.shape[1:]:
@@ -299,9 +309,29 @@ def lse_merge(
             raise ValueError(f"{name} must have a contiguous last dimension")
     if head_dim & (head_dim - 1):
         raise ValueError(f"head dimension must be a power of two, got {head_dim}")
+    if wait is not None:
+        addresses, target, err = wait
+        if (
+            addresses.dtype != torch.int64
+            or addresses.dim() != 1
+            or not addresses.is_contiguous()
+            or addresses.numel() == 0
+        ):
+            raise ValueError(
+                "wait addresses must be a non-empty contiguous 1-D int64 tensor"
+            )
+        if err.dtype != torch.int32 or err.numel() == 0:
+            raise ValueError("wait err must be an int32 tensor")
+        if addresses.device != out.device or err.device != out.device:
+            raise ValueError("wait tensors must be on the device of out")
+        wait_args = (addresses, addresses.numel(), _wrap_int32(target), err)
+    else:
+        wait_args = (partial_lse, 0, 0, partial_lse)
 
     config = _lse_merge_config()
     block_m = config.kwargs["BLOCK_M"]
+    if wait is not None:
+        block_m = max(block_m, _LSE_MERGE_WAIT_BLOCK_M)
     lse_strides = (lse.stride(0), lse.stride(1)) if lse is not None else (0, 0)
     _lse_merge_kernel[(triton.cdiv(sequence, block_m), heads, batch)](
         partial_out,
@@ -318,11 +348,60 @@ def lse_merge(
         out.stride(1),
         out.stride(2),
         *lse_strides,
+        *wait_args,
         SPLITS=splits,
         BLOCK_M=block_m,
         HEAD_DIM=head_dim,
         WRITE_LSE=lse is not None,
+        WAIT=wait is not None,
+        WAIT_BLOCK=triton.next_power_of_2(wait_args[1]) if wait is not None else 1,
         num_warps=config.num_warps,
+    )
+
+
+def _wrap_int32(value: int) -> int:
+    """`value` modulo 2^32, as the signed int32 that the kernel compares with."""
+    value &= 0xFFFFFFFF
+    return value - (1 << 32) if value >= 1 << 31 else value
+
+
+# 32 rows of 128 bf16 values make an 8 KiB tile. On MI355X this copies a token-major
+# [75352 / 8, 40, 128] bf16 chunk into head-major order 2.8x faster than torch copy_.
+_COPY_HEADS_BLOCK_S = 32
+
+
+def copy_heads(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """
+    Copy src into dst. Both are [heads, sequence, head_dim] views with any head and sequence
+    strides and a contiguous last dimension, for example a token-major tensor
+    (`x.transpose(0, 1)` of [sequence, heads, head_dim]) and a head-major buffer.
+
+    The head dimension must be a power of two. The views must not overlap.
+    """
+    if dst.shape != src.shape or src.dim() != 3:
+        raise ValueError(
+            f"dst {tuple(dst.shape)} and src {tuple(src.shape)} must be the same "
+            "[heads, sequence, head_dim] shape"
+        )
+    if dst.dtype != src.dtype:
+        raise ValueError(f"dst is {dst.dtype} and src is {src.dtype}")
+    if dst.device != src.device:
+        raise ValueError("dst and src must be on the same device")
+    if src.stride(2) != 1 or dst.stride(2) != 1:
+        raise ValueError("dst and src must have a contiguous last dimension")
+    heads, sequence, head_dim = src.shape
+    if head_dim & (head_dim - 1):
+        raise ValueError(f"head dimension must be a power of two, got {head_dim}")
+    _copy_heads_kernel[(triton.cdiv(sequence, _COPY_HEADS_BLOCK_S), heads)](
+        src,
+        dst,
+        sequence,
+        src.stride(0),
+        src.stride(1),
+        dst.stride(0),
+        dst.stride(1),
+        BLOCK_S=_COPY_HEADS_BLOCK_S,
+        HEAD_DIM=head_dim,
     )
 
 
