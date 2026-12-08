@@ -14,10 +14,10 @@ Correctness against torch references and timing, one markdown table per test fun
                       launches (padded rows and their copy kernel, A8W6 half tiles,
                       hidden 128, K tails of 2 and 3 steps); fails if the shape stops
                       reaching its path
-  test_moe_modes      the whole op with the row-major and the tile-step-major h, under
-                      torch.inference_mode() and torch.no_grad(), and with an x that
-                      requires grad: each against the torch reference and bitwise equal
-                      to the default call
+  test_moe_modes      the whole op with the row-major and the tile-step-major h (both
+                      timed), under torch.inference_mode() and torch.no_grad(), with
+                      an x that requires grad and with cast routing tensors: each
+                      against the torch reference and bitwise equal to the default call
   test_torch_compile  the op under torch.compile (fullgraph, dynamic shapes), with and
                       without config=: bitwise equal to the eager call; and on a
                       layer prepared from weights that are MXFP6 already: bitwise
@@ -37,9 +37,12 @@ No GPU needed (aiter's dry run):
                       picked (dtype, shape, device, architecture, argument types);
                       the custom op torch.compile records refuses tensors that are
                       not one prepared layer (scales swapped, another layer's w1, a
-                      scale on the CPU); weight preparation on the CPU and its
-                      refusals, from float weights and from weights that are MXFP6
-                      already (packed codes and scales): both give the same layer
+                      scale on the CPU)
+  test_prepare        weight preparation on the CPU and its refusals, from float
+                      weights and from weights that are MXFP6 already (packed codes
+                      and scales): both give the same layer
+The host-only tests and the modes run one activation format per bit width: their
+paths differ by width only.
 
     python3 op_tests/test_flydsl_mxfp6_moe.py
     python3 op_tests/test_flydsl_mxfp6_moe.py -s 8192,4608,64,4 -t 4096 32768 \
@@ -992,7 +995,15 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
                 policy.row_config(policy.row_results(config)) == config
             )
 
+    bad = [k for k, v in got.items() if not v]
+    assert not bad, f"op contract, {afmt}: {bad}"
+    return {"gfx": SUPPORTED_GFX[0], "checks": len(got), "err": float(len(bad))}
+
+
+@benchmark()
+def test_prepare(afmt):
     # weight preparation is torch only: a layer of the smallest shape, on the CPU
+    got = {}
     E, H, I = 2, 256, 128
     w1, w2 = torch.randn(E, 2 * I, H), torch.randn(E, H, I)
     cpu = prepare_mxfp6_moe_weights(w1, w2, a_fmt=afmt)
@@ -1048,8 +1059,8 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
     got["packed: unknown a_fmt refused"] = _refused(packed, *stored, a_fmt="e2m1")
     got["packed: e4m3 weights refused"] = _refused(packed, *stored, w_fmt="e4m3")
     bad = [k for k, v in got.items() if not v]
-    assert not bad, f"op contract, {afmt}: {bad}"
-    return {"gfx": SUPPORTED_GFX[0], "checks": len(got), "err": float(len(bad))}
+    assert not bad, f"weight preparation, {afmt}: {bad}"
+    return {"checks": len(got), "err": float(len(bad))}
 
 
 # what a whole-op case must reach, from the GEMM kernels its stage launches ask for
@@ -1121,12 +1132,18 @@ def test_moe_modes(tokens, hidden, inter, experts, topk, wfmt, afmt):
         # int64 ids and fp64 routing weights, cast by the op
         "cast": lambda: op(x, st, w64, ids64),
     }
+    # the two h layouts run different kernels; the other modes run the default's, so
+    # one call each checks them
+    timed = ("rows", "tile_step")
     flops, nbytes = _moe_work(tokens, hidden, inter, experts, topk, afmt)
     ret, outs, calls = {"gfx": get_gfx_runtime()}, {}, []
     for name, fn in candidates.items():
         del calls[:]
         with _spy_gemm(calls):
-            out, us = run_perftest(fn, num_iters=20, num_warmup=3, **TIMING)
+            if name in timed:
+                out, us = run_perftest(fn, num_iters=20, num_warmup=3, **TIMING)
+            else:
+                out = fn()
         # stage 2 must read the layout stage 1 wrote; "rows" / "tile_step" must run
         # the kernels of that layout
         picks = {c["H_TILE_STEP"] for c in calls}
@@ -1137,9 +1154,10 @@ def test_moe_modes(tokens, hidden, inter, experts, topk, wfmt, afmt):
         assert torch.equal(
             outs[name], outs["default"]
         ), f"{name}: output bits differ from the default call's"
-        ret[f"{name} us"] = us
-        ret[f"{name} TFLOPS"] = flops / us / 1e6
-        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        if name in timed:
+            ret[f"{name} us"] = us
+            ret[f"{name} TFLOPS"] = flops / us / 1e6
+            ret[f"{name} TB/s"] = nbytes / us / 1e6
         ret[f"{name} err"] = err
     return ret
 
@@ -1186,6 +1204,14 @@ def test_torch_compile(tokens, hidden, inter, experts, topk, wfmt, afmt):
 def summarize(name, rows):
     df = pd.DataFrame(rows)
     aiter.logger.info("%s summary (markdown):\n%s", name, df.to_markdown(index=False))
+
+
+def _one_per_width(afmts):
+    """The first activation format of each bit width in afmts."""
+    first = {}
+    for af in afmts:
+        first.setdefault(q.FORMATS[af][3], af)
+    return list(first.values())
 
 
 def main():
@@ -1245,9 +1271,9 @@ def main():
         "--agpr",
         type=dtypes.str2tuple,
         nargs="*",
-        default=[(8192, 4608, 64, 4, 4096), (6144, 2048, 64, 4, 4096)],
-        help="hidden,inter,experts,topk,tokens of the AGPR form and the h layout\n"
-        "contract (no GPU)",
+        default=[(8192, 4608, 64, 4, 4096)],
+        help="hidden,inter,experts,topk,tokens of the AGPR form (no GPU): both stages\n"
+        "in 256x256 tiles",
     )
     parser.add_argument(
         "--paths",
@@ -1272,21 +1298,20 @@ def main():
     args = parser.parse_args()
 
     # no GPU needed: aiter's dry run
+    widths = _one_per_width(args.afmt)
     summarize(
         "agpr form",
-        [test_agpr_form(*c, af) for c, af in itertools.product(args.agpr, args.afmt)],
+        [test_agpr_form(*c, af) for c, af in itertools.product(args.agpr, widths)],
     )
     summarize(
         "h layout",
-        [
-            test_h_layout(*c, af)
-            for c, af in itertools.product(args.agpr + args.modes, args.afmt)
-        ],
+        [test_h_layout(*c, af) for c, af in itertools.product(args.modes, widths)],
     )
     summarize(
         "contract",
-        [test_contract(*c, af) for c, af in itertools.product(args.modes, args.afmt)],
+        [test_contract(*c, af) for c, af in itertools.product(args.modes, widths)],
     )
+    summarize("weight preparation", [test_prepare(af) for af in widths])
     gfx = get_gfx_runtime() if torch.cuda.is_available() else "no GPU"
     if gfx not in SUPPORTED_GFX:
         aiter.logger.warning("mxfp6_moe unsupported on %s; skipping the GPU tests", gfx)
@@ -1321,7 +1346,7 @@ def main():
         "mxfp6_moe modes",
         [
             test_moe_modes(t, h, i, e, k, args.wfmt[0], af)
-            for (h, i, e, k, t), af in itertools.product(args.modes, args.afmt)
+            for (h, i, e, k, t), af in itertools.product(args.modes, widths)
         ],
     )
     summarize(

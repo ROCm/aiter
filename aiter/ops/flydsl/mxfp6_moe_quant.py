@@ -8,8 +8,7 @@ reference): E8M0 scale per 32 along K, scale = 2^ceil(log2(amax / 7.5)),
 round-half-even onto the E2M3 grid, clamp 7.5. E3M2 and FP8 (E4M3, for A8W6) use the
 same recipe with their own maximum and mantissa bits.
 
-MFMA operand contract (V_MFMA_SCALE_F32_16X16X128_F8F6F4, measured by
-test_mfma_contract in op_tests/test_flydsl_mxfp6_moe.py). Lane l: row r = l % 16,
+MFMA operand contract (V_MFMA_SCALE_F32_16X16X128_F8F6F4). Lane l: row r = l % 16,
 group g = l // 16.
   FP6: the lane's 6 dwords hold K[32g, 32g+32) of its row, element j at bits
        [6j, 6j+6).

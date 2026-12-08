@@ -258,8 +258,9 @@ def default_stage_config(
     )
 
 
-# cached: tiny calls (~75 us) are host-bound
-@functools.cache
+# cached: tiny calls (~75 us) are host-bound; bounded, as a server sees every token
+# count
+@functools.lru_cache(maxsize=4096)
 def default_config(
     *,
     tokens: int,
