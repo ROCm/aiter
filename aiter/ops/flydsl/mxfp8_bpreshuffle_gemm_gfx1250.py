@@ -436,6 +436,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             tile_m, tile_n, m_warp, n_warp, cluster_m, cluster_n, split_k
         )
         and lean_stripe_fits(tile_m, split_k, Out.stride(0))
+        and K % (split_k * tile_k) == 0
     )
     rank0 = bool(
         fused_splitk

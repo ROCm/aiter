@@ -6,6 +6,8 @@
   per-M heuristic picks;
 * the mxscale bpreshuffle lookup's N/K pre-check answers like the padded-M walk
   and reports an untuned weight shape once;
+* an 8-wave mxscale row is not run past its 32-bit bound (bmm's heuristic
+  runs instead);
 * the nested call (gemm_a8w8_blockscale -> gemm_a8w8_blockscale_bpreshuffle)
   reaches the native body rather than the public spelling, which now routes
   when no output buffer is named, and a rebound module attribute still wins.
@@ -76,6 +78,23 @@ def _cached_or_error(b, m, n, k, w32):
         return bmm.pick_bmm_mx32_kernel_name(b, m, n, k, w32)
     except RuntimeError as e:
         return type(e)
+
+
+def test_ptpc_sweep_rejects_explicit_partials():
+    from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
+        run_gemm_a8w8_bpreshuffle_gfx1250,
+    )
+
+    m, n, k = 16, 24576, 512
+    name = "flydsl_bpreshuffle_wmma_t32x128x512_mw1_nw1_nb2_sk1_cm1_cn1_ps1"
+    with torch.device("meta"):
+        x = torch.empty(m, k, dtype=torch.float8_e4m3fn)
+        w = torch.empty(n, k, dtype=x.dtype)
+        sa, sb = torch.empty(m, 1), torch.empty(n, 1)
+        out = torch.empty(m, n, dtype=torch.bfloat16)
+        partials = torch.empty(1, m, n)
+    with pytest.raises(RuntimeError, match="partials needs split_k > 1"):
+        run_gemm_a8w8_bpreshuffle_gfx1250(x, w, sa, sb, out, name, partials=partials)
 
 
 @pytest.mark.parametrize("cu_num", [256, 64])
@@ -211,6 +230,46 @@ def test_mxscale_untuned_reported_once_per_weight_shape(mxscale_table, monkeypat
         )
     assert len(warnings) == 2
     assert all("untuned" in w for w in warnings)
+
+
+@pytest.mark.parametrize(
+    "m,n,k,runs",
+    [
+        (8192, 9856, 6144, "mxfp8"),
+        (108942, 9856, 6144, "mxfp8"),  # the last M the 8-wave kernel takes
+        (108943, 9856, 6144, "bmm"),  # M * N * 2 >= 2**31
+        (174763, 6144, 12288, "bmm"),
+    ],
+)
+def test_mxscale_8wave_row_past_its_32bit_bound_runs_bmm(monkeypatch, m, n, k, runs):
+    """The padded lookup sends every M above 8192 to an M = 8192 row: an 8-wave
+    row there must not take an M its 32-bit buffers cannot index, which runs
+    bmm's heuristic, as an untuned shape (main's kernel for these shapes)."""
+    from aiter.ops.flydsl import batched_gemm_a8w8, mxscale_preshuffle_kernels
+
+    name = "flydsl_mxfp8_8w_256x256x128_F8_F8_B16_1x4"
+    row = {"libtype": "flydsl", "kernelId": "mxfp8", "kernelName": name}
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    calls = []
+    monkeypatch.setattr(
+        mxscale_preshuffle_kernels,
+        "run_gemm_a8w8_mxfp8_gfx950",
+        lambda *a: calls.append(("mxfp8", a[5])),
+    )
+    monkeypatch.setattr(
+        batched_gemm_a8w8,
+        "run_bmm_a8w8_mxfp8",
+        lambda *a, **kw: calls.append(("bmm", kw["kernel_name"])),
+    )
+    meta = {"device": "meta"}
+    gemm_op_a8w8._gemm_mxscale_bpreshuffle(
+        torch.empty(m, k, dtype=dtypes.fp8, **meta),
+        torch.empty(n, k, dtype=dtypes.fp8, **meta),
+        torch.empty(m, k // 32, dtype=dtypes.fp8_e8m0, **meta),
+        torch.empty(n, k // 32, dtype=dtypes.fp8_e8m0, **meta),
+        torch.empty(m, n, dtype=dtypes.bf16, **meta),
+    )
+    assert calls == [("mxfp8", name) if runs == "mxfp8" else ("bmm", None)]
 
 
 def test_blockscale_bpreshuffle_nested_body_and_rebind(monkeypatch):

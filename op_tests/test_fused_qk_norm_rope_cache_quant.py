@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 import aiter
-from aiter.test_common import benchmark, checkAllclose, perftest
+from aiter.test_common import assertAllclose, benchmark, checkAllclose, perftest
 from aiter.utility import dtypes
 from aiter.utility.dtypes import get_dtype_fp8
 
@@ -1000,17 +1000,17 @@ def test_qk_norm_rope_cache_quant(
     if rotary_dim > 0:
         info += f", rotary_dim:{rotary_dim_}"
     msg = f"[perf] === {info} === torch avg: {avg_torch:<8.2f} us, cu avg: {avg_cu:<8.2f} us, uplift: {avg_torch / avg_cu - 1:<5.1%}"
-    checkAllclose(q_ref, q, msg="q", rtol=1e-2, atol=0.05)
-    checkAllclose(k_ref, k, msg="k", rtol=1e-2, atol=0.05)
-    checkAllclose(v_ref, v, msg=msg, rtol=1e-2, atol=0.05)
-    checkAllclose(
+    assertAllclose(q_ref, q, msg="q", rtol=1e-2, atol=0.05)
+    assertAllclose(k_ref, k, msg="k", rtol=1e-2, atol=0.05)
+    assertAllclose(v_ref, v, msg=msg, rtol=1e-2, atol=0.05)
+    assertAllclose(
         k_cache_ref.float(), k_cache.float(), msg="k_cache", rtol=1e-2, atol=0.05
     )
-    checkAllclose(
+    assertAllclose(
         v_cache_ref.float(), v_cache.float(), msg="v_cache", rtol=1e-2, atol=0.05
     )
-    checkAllclose(k_scale_ref, k_scale, msg="k_scale", rtol=1e-2, atol=0.05)
-    checkAllclose(v_scale_ref, v_scale, msg="v_scale", rtol=1e-2, atol=0.05)
+    assertAllclose(k_scale_ref, k_scale, msg="k_scale", rtol=1e-2, atol=0.05)
+    assertAllclose(v_scale_ref, v_scale, msg="v_scale", rtol=1e-2, atol=0.05)
     ret = {}
     ret["fused_qk_us"] = avg_cu
     ret["unfused_us"] = avg_torch
@@ -1722,9 +1722,9 @@ def test_minimax_qk_norm_rope(
     info = f"dtype:{dtype}, num_tokens:{num_tokens}, num_heads_q:{num_heads_q}, num_heads_k:{num_heads_k}"
     info += f", head_size:{head_size}, rotary_dim:{rotary_dim}, is_neox_style:{is_neox_style}, eps:{eps}"
     msg = f"[perf] === {info} === torch avg: {avg_torch:<8.2f} us, cu avg: {avg_cu:<8.2f} us, uplift: {avg_torch/avg_cu-1:<5.1%}"
-    checkAllclose(q_ref, q_out, msg="minimax q", rtol=1e-2, atol=0.05)
-    checkAllclose(k_ref, k_out, msg="minimax k", rtol=1e-2, atol=0.05)
-    checkAllclose(v_ref, v_out, msg="minimax v", rtol=1e-2, atol=0.05)
+    assertAllclose(q_ref, q_out, msg="minimax q", rtol=1e-2, atol=0.05)
+    assertAllclose(k_ref, k_out, msg="minimax k", rtol=1e-2, atol=0.05)
+    assertAllclose(v_ref, v_out, msg="minimax v", rtol=1e-2, atol=0.05)
     print(msg, flush=True)
 
     ret = {}
@@ -3804,7 +3804,8 @@ if __name__ == "__main__":
     block_df = []
     # partial rope: Qwen3.5-style has head_size=256 and rotary_dim=64
     # GLM 4.7 has head_size=128 and rotary_dim=64
-    partial_rotary_configs = {256: 64, 128: 64, 64: 16}
+    # 192, 96 and 48: the NeoX partner lane distance is not a power of two.
+    partial_rotary_configs = {256: (64, 192), 128: (64, 96), 64: (16, 48)}
 
     for is_neox_style in args.is_neox_styles:
         for num_token in args.token:
@@ -3850,10 +3851,9 @@ if __name__ == "__main__":
                                     max_positions=args.max_positions,
                                 )
                                 df.append(ret)
-                                partial_rotary_dim = partial_rotary_configs.get(
-                                    head_size
-                                )
-                                if partial_rotary_dim is not None:
+                                for partial_rotary_dim in partial_rotary_configs.get(
+                                    head_size, ()
+                                ):
                                     assert partial_rotary_dim < head_size
                                     ret = test_qk_norm_rope_cache_quant(
                                         args.dtype,
@@ -3971,9 +3971,7 @@ if __name__ == "__main__":
     for head_size in args.head_sizes:
         for num_tokens in args.token:
             rotary_dims = {head_size}
-            partial_rotary_dim = partial_rotary_configs.get(head_size)
-            if partial_rotary_dim is not None:
-                rotary_dims.add(partial_rotary_dim)
+            rotary_dims.update(partial_rotary_configs.get(head_size, ()))
             for rotary_dim in sorted(rotary_dims):
                 for is_neox_style in args.is_neox_styles:
                     ret = test_minimax_qk_norm_rope(

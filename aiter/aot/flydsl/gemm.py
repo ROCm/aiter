@@ -67,11 +67,21 @@ AOT_ARCH_DEFAULT = "gfx950"
 SCAN_ARCHS = ("gfx1250",)
 # The runtime's own limits at an M inside a row's range (``replay.py``): for
 # some untuned M, gemm_a8w8_blockscale_abpreshuffle has no FlyDSL kernel that
-# fits, and a shuffled-weight (bpreshuffle) BF16 GEMM has no default backend
-# below the smallest M its shape is tuned at.
+# fits, a shuffled-weight (bpreshuffle) BF16 GEMM has no default backend
+# below the smallest M its shape is tuned at, and an OPUS row writes BF16
+# only, so the FP16 output a blockscale replay also asks for (``_variants``)
+# is refused where the lookup pads M up to such a row. Only a replay that
+# visits the sizes rows of other backends serve meets that one
+# (``probe_jobs``: a warm-up of a shape with rows of both, or of a whole
+# table), and must not fail for it. The sizes an error quotes may be masked
+# (``N``) by the time it is compared.
 REFUSALS = (
-    r"^RuntimeError: gemm_a8w8_blockscale_abpreshuffle: no FlyDSL config for M=",
-    r"^AssertionError: no solution for M=\d+ N=\d+ K=\d+ .*bpreshuffle=True$",
+    r"^RuntimeError: gemm_a\w+_blockscale_abpreshuffle: no FlyDSL config for M=",
+    r"^AssertionError: no solution for M=\w+ N=\w+ K=\w+ .*bpreshuffle=True$",
+    (
+        r"^ValueError: OPUS kid \w+ does not support Y\.dtype=torch\.float\w+; "
+        r"expected torch\.bfloat\w+"
+    ),
 )
 # Tables without a cu_num column were tuned on a full part of their gfx.
 _DEFAULT_CU_NUM = 256
@@ -150,11 +160,13 @@ def _a8w8_bpreshuffle(job: dict) -> None:
 
 def _a8w8_blockscale(job: dict) -> None:
     """FP32 128x128 block scales, the x_scale row-major (M, K/128)."""
-    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
+    # The op's body, not the routed custom op, whose fake would run under
+    # the dry run and launch nothing.
+    from aiter.ops.gemm_op_a8w8 import _gemm_a8w8_blockscale_native
     from aiter.utility import dtypes
 
     m, n, k = job["m"], job["n"], job["k"]
-    gemm_a8w8_blockscale(
+    _gemm_a8w8_blockscale_native(
         _empty(m, k, dtype=dtypes.fp8),
         _empty(n, k, dtype=dtypes.fp8),
         _empty(m, k // 128, dtype=dtypes.fp32),
@@ -403,7 +415,13 @@ def _runtime_file(table: Table) -> str:
     return getattr(AITER_CONFIGS, f"{table.env}_FILE")
 
 
-DEFAULT_CSVS = [_runtime_file(table) for table in TABLES]
+def __getattr__(name: str):
+    # Naming a table's runtime file merges its per-model files, so the
+    # defaults are named when a replay without ``--csv`` asks for them, not
+    # at import: the runtime imports this module to warm one shape up.
+    if name == "DEFAULT_CSVS":
+        return [_runtime_file(table) for table in TABLES]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def table_of(csv_path: str) -> Table | None:
@@ -412,12 +430,15 @@ def table_of(csv_path: str) -> Table | None:
     carry too) the file name holds, the longest that matches:
     ``bf16_tuned_gemm`` must not claim a batched table."""
     path = os.path.realpath(csv_path)
-    for table in TABLES:
-        if os.path.realpath(_runtime_file(table)) == path:
-            return table
     base = os.path.basename(csv_path)
     names = [name for name in _TABLES if name in base]
-    return _TABLES[max(names, key=len)] if names else None
+    named = _TABLES[max(names, key=len)] if names else None
+    # Naming a table's runtime file merges its per-model files: ask the table
+    # the name suggests first, which is the answer for a merged file.
+    for table in sorted(TABLES, key=lambda table: table is not named):
+        if os.path.realpath(_runtime_file(table)) == path:
+            return table
+    return named
 
 
 def _column(row: dict, name: str) -> str:
@@ -433,6 +454,21 @@ def parse_csv(csv_path: str) -> list[dict]:
     ``m`` its tuned M, ``m_low`` the smallest M it serves (the previous
     tuned M of its shape, plus one) and ``tuned``, every tuned M of its shape
     with its kernel's (tile_m, cluster_m)."""
+    return _row_jobs(csv_path, probe=False)
+
+
+def probe_jobs(csv_path: str) -> list[dict]:
+    """A job per row of another backend (and variant of its caller), marked
+    ``probe_only``: the row itself launches no FlyDSL kernel, but the M it
+    serves may. A lookup pads M up to such a row, the row's kernel does not
+    take that M (an OPUS kernel's M alignment), and the runtime falls back to
+    a FlyDSL kernel no FlyDSL row names. A replay that only fills the AOT
+    cache asks which entries those M request (``replay._entries_below``); a
+    build's replay has no job for them."""
+    return _row_jobs(csv_path, probe=True)
+
+
+def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
     table = table_of(csv_path)
     if table is None:
         raise ValueError(
@@ -478,7 +514,15 @@ def parse_csv(csv_path: str) -> list[dict]:
             job.setdefault(name, _column(row, name))
         if "b" in table.keys:
             job["b"] = _int(job["b"])
-        jobs += [{**job, **variant} for variant in _variants(table, job, flydsl)]
+        own = _variants(table, job, flydsl)
+        if not probe:
+            jobs += [{**job, **variant} for variant in own]
+            continue
+        jobs += [
+            {**job, **variant, "probe_only": True}
+            for variant in _variants(table, job, True)
+            if variant not in own
+        ]
     return jobs
 
 
@@ -523,6 +567,14 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     if table.caller in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
         return [{"outdtype": f"torch.{name}"} for name in ("bfloat16", "float16")]
     return [{}]
+
+
+def replays_row(table: Table, flydsl: bool) -> bool:
+    """Whether a replay has a job for a row of ``table``, ``flydsl`` (one the
+    table's own entry runs with FlyDSL) or not: every row of a table that
+    replays them all, and of the batched table, whose fused-quant entry runs
+    FlyDSL at every row (:func:`_variants`)."""
+    return flydsl or table.all_rows or table.caller is _batched_a8w8_mxscale_bpreshuffle
 
 
 # tile_m and cluster_m of a kernelName, as the gfx1250 name parsers read them.
