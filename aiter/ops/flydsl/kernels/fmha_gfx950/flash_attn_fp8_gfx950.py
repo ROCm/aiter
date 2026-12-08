@@ -522,6 +522,28 @@ def build_flash_attn_dualwave_swp_fp8_module(
             v_o = gemm_helper.pv(v_p, v_v, v_o)
             return [nsm, l_row] + v_o
 
+        # A wave whose first token is past the sequence end (decode or short-q tiles: at G16 three of four waves)
+        # has no row to store, so it skips its K reads, QK, softmax and PV. It still takes every barrier and
+        # issues its share of the cooperative K/V DMA. Uniform: q_start and seqlen_q come from the lane scan's
+        # readlanes, the wave id from readfirstlane. Its O stays zero, and every epilogue drops rows past seqlen_q.
+        wave_live = ctx.q_start_pos_i32 < fx.Int32(ctx.seqlen_q_v)
+        n_carry = 2 + D_CHUNKS
+
+        def _if_wave_live(compute, loop_args, pf_tile):
+            """compute() for a live wave; an empty wave keeps the carry and only reads the page pf_tile."""
+            keep = [fx.as_ir_value(v) for v in loop_args[:n_carry]]
+
+            @flyc.jit
+            def _run():
+                out = keep + [
+                    fx.as_ir_value(v) for v in ctx.page_ids(pf_tile, lower_clamp=False)
+                ]
+                if wave_live:
+                    out = [fx.as_ir_value(v) for v in compute()]
+                return out
+
+            return list(_run())
+
         # Fast tiles [t0, t_main) are full, prefetch a real tile and need no mask. Causal: tile j ends at or below
         # the block's first row's diagonal (64 j + 63 <= q_start + delta), so every row sees all its keys, and
         # q_start + delta < seqlen_kv (active block) makes it full. Non-causal: every tile but the last is full.
@@ -609,19 +631,23 @@ def build_flash_attn_dualwave_swp_fp8_module(
             kv_gmem_to_lds.load_v(pf * BN, next_buf, page, real_tile=True)
             # As the general loop's prefetch branch: keep the DMA address math out of QK.
             rocdl.sched_barrier(0)
-            v_k = kv_lds_to_regs.load_k(buf)
-            v_s = gemm_helper.qk(v_k, q_wide)
-            # Stands in for the mask branch: the max/exp would otherwise interleave into QK and spill Q.
-            rocdl.sched_barrier(0)
-            # The page two tiles ahead after QK, so K's LDS-read waits do not also wait on it; it lands in the
-            # softmax. j + 2 >= 2 needs no lower clamp.
-            pf_page = ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
-            _bn64_prio(0)
-            if const_expr(BN64_MAX_FREE):
-                out = _fast_softmax_pv(j, loop_args, buf, v_s, first)
-            else:
-                out = _tile_softmax_pv(j, loop_args, buf, v_s, False)
-            return out + pf_page
+
+            def _compute():
+                v_k = kv_lds_to_regs.load_k(buf)
+                v_s = gemm_helper.qk(v_k, q_wide)
+                # Stands in for the mask branch: the max/exp would otherwise interleave into QK and spill Q.
+                rocdl.sched_barrier(0)
+                # The page two tiles ahead after QK, so K's LDS-read waits do not also wait on it; it lands in the
+                # softmax. j + 2 >= 2 needs no lower clamp.
+                pf_page = ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
+                _bn64_prio(0)
+                if const_expr(BN64_MAX_FREE):
+                    out = _fast_softmax_pv(j, loop_args, buf, v_s, first)
+                else:
+                    out = _tile_softmax_pv(j, loop_args, buf, v_s, False)
+                return out + pf_page
+
+            return _if_wave_live(_compute, loop_args, j + fx.Int64(2))
 
         # Unrolled by two over a unit-step pair counter: t0 is 0 (bn64 has no split-K), so pair halves read the
         # fixed LDS buffers 0 and 1. An odd leftover tile runs the dynamic body once.
@@ -670,34 +696,38 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 prefetch_loader = kv_gmem_to_lds
                 prefetch_loader.load_k(pf * BN, next_buf, prefetch_page)
                 prefetch_loader.load_v(pf * BN, next_buf, prefetch_page)
-            if const_expr(traits.CAUSAL):
-                # A wave whose last row sees no key of the high 32-key strip skips its K reads, MFMAs and
-                # mask; the floor scores leave the max alone and P there is exactly 0.
-                wave_tokens = traits.ROWS_PER_WAVE
-                if const_expr(traits.GQA_PACK_M):
-                    wave_tokens = traits.ROWS_PER_WAVE // traits.GQA_GROUP_SIZE
-                if const_expr(BLOCK_M % traits.GQA_GROUP_SIZE == 0):
-                    q_last_pos = ctx.q_start_pos_i32 + fx.Int32(wave_tokens - 1)
+
+            def _compute(j=j, loop_args=loop_args, buf=buf):
+                if const_expr(traits.CAUSAL):
+                    # A wave whose last row sees no key of the high 32-key strip skips its K reads, MFMAs and
+                    # mask; the floor scores leave the max alone and P there is exactly 0.
+                    wave_tokens = traits.ROWS_PER_WAVE
+                    if const_expr(traits.GQA_PACK_M):
+                        wave_tokens = traits.ROWS_PER_WAVE // traits.GQA_GROUP_SIZE
+                    if const_expr(BLOCK_M % traits.GQA_GROUP_SIZE == 0):
+                        q_last_pos = ctx.q_start_pos_i32 + fx.Int32(wave_tokens - 1)
+                    else:
+                        q_last_pos = ctx.q_last_pos_i32
+                    hi_vis = q_last_pos + ctx.delta_i32 >= fx.Int32(j * BN) + fx.Int32(
+                        BN // 2
+                    )
+                    v_s_lo = gemm_helper.qk_strip(
+                        kv_lds_to_regs.load_k_strip(buf, 0), q_wide
+                    )
+                    v_s = (
+                        v_s_lo,
+                        gemm_helper.qk_strip_if(kv_lds_to_regs, buf, q_wide, hi_vis),
+                    )
                 else:
-                    q_last_pos = ctx.q_last_pos_i32
-                hi_vis = q_last_pos + ctx.delta_i32 >= fx.Int32(j * BN) + fx.Int32(
-                    BN // 2
-                )
-                v_s_lo = gemm_helper.qk_strip(
-                    kv_lds_to_regs.load_k_strip(buf, 0), q_wide
-                )
-                v_s = (
-                    v_s_lo,
-                    gemm_helper.qk_strip_if(kv_lds_to_regs, buf, q_wide, hi_vis),
-                )
-            else:
-                hi_vis = None
-                v_k = kv_lds_to_regs.load_k(buf)
-                v_s = gemm_helper.qk(v_k, q_wide)
-            pf_page = ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
-            _bn64_prio(0)
-            loop_results = (
-                yield _tile_softmax_pv(j, loop_args, buf, v_s, True, hi_vis) + pf_page
+                    hi_vis = None
+                    v_k = kv_lds_to_regs.load_k(buf)
+                    v_s = gemm_helper.qk(v_k, q_wide)
+                pf_page = ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
+                _bn64_prio(0)
+                return _tile_softmax_pv(j, loop_args, buf, v_s, True, hi_vis) + pf_page
+
+            loop_results = yield _if_wave_live(
+                _compute, list(loop_args), j + fx.Int64(2)
             )
         l_row = softmax_helper.finish_half_row_sum(loop_results[1])
         v_o = [loop_results[2 + i] for i in range_constexpr(D_CHUNKS)]

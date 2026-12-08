@@ -60,3 +60,28 @@ def test_ua_split_kv_keyless_rows(hq, hkv, q, ctx, page, splits, monkeypatch):
     out = case["out"].float()
     assert not torch.isnan(out).any()
     assert (out - ref).abs().max().item() <= atol
+
+
+# Partial packed tiles whose high waves hold no q row (block_q = 128 // G tokens over 4 waves): decode at G16 and
+# G8 leaves 3 of 4 waves empty, q=5 and q=37 leave the tail waves empty. Those waves skip compute; output must match.
+@pytest.mark.parametrize("splits", [1, 8])
+@pytest.mark.parametrize(
+    "hq,hkv,ql,kl",
+    [
+        (16, 1, [1, 1, 5, 37], [3000, 70, 4100, 2037]),
+        (8, 1, [1, 3, 1, 21], [513, 2000, 64, 999]),
+    ],
+)
+def test_ua_partial_tile_empty_waves(hq, hkv, ql, kl, splits, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("needs GPU")
+    case = B.make_case(ql, kl, hq, hkv, D, 16)
+    ref = B.reference(case, ql, kl, SCALE)
+    atol = B.FP8_REL_ERR * ref.abs().max().item()
+    monkeypatch.setattr(K, "_packed_kv_splits", lambda *a, **kw: splits)
+    case["out"].fill_(float("nan"))
+    B.call_ua(case, "flydsl", ql, kl, SCALE)
+    torch.cuda.synchronize()
+    out = case["out"].float()
+    assert not torch.isnan(out).any()
+    assert (out - ref).abs().max().item() <= atol
