@@ -100,7 +100,7 @@ same thing to every op:
     mla_v4_*        64/128/256, 6 tokens a sequence); decode stops at 2048.
                     KV pools 512..65536 rows. See _DSV41_TOKENS, _DSV41_MLA_POOLS.
                     The DSpark draft decode case takes sequences 1..256 x 5
-                    rows instead; see _DSV41_DRAFT_SEQS.
+                    rows instead and runs in-process; see _DSV41_DRAFT_SEQS.
     --dsv41 GEMMs   the same tiers plus 576/672, the decode graphs of the PD
                     c2560 trace; the LM heads take sequences 1..256 instead
                     and ignore the variable. See _DSV41_GEMM_TOKENS,
@@ -987,8 +987,11 @@ _MLA_V4_SWA_WINDOW = 128
 # on gfx1250). Each sequence runs a block of 5 rows (dspark_block_size); every
 # row reads the last 128 target rows (sliding_window) of the sequence's
 # gathered ring, 128 + 5 speculative slots, plus all 5 block rows. No
-# compressed history and no top-k. Sequences: the suite's 64/128/256 and the
-# PD c2560 decode trace's 96/112 a rank.
+# compressed history and no top-k. The draft runs at DraftGraph's running_bs,
+# the DP-max batch padded up the capture ladder (1..8, then steps of 16), pads
+# repeating the last sequence: the PD c2560 decode trace's ranks held 93-101
+# sequences and ran at 112. Sequences: ladder points incl. the suite's
+# 64/128/256 and the trace's 96/112.
 _DSV41_DRAFT_SEQS = (1, 16, 32, 64, 96, 112, 128, 256)
 _DSV41_DRAFT_WIDTH = 5
 _DSV41_DRAFT_RING = _MLA_V4_SWA_WINDOW + _DSV41_DRAFT_WIDTH
@@ -2619,8 +2622,125 @@ def _mla_v4_ep_tables(lines, name, group):
     return tables
 
 
+def _draft_mla_inputs(seqs, data_init, gen):
+    """The draft attention's inputs as ATOM's _draft_src_kernel lays them out.
+
+    Each sequence owns a contiguous run of _DSV41_DRAFT_RING window rows; its
+    rows read the 128 valid slots in ring order, then the whole block. The
+    index tensors keep DraftSrcBuffers' padded sizes (rows x ring, rows x
+    width), which is the nnz the host's split choice reads.
+    """
+    heads, dim, width = _MLA_V41_ASM_HEADS, 512, _DSV41_DRAFT_WIDTH
+    ring = _DSV41_DRAFT_RING
+    rows = seqs * width
+    dev = "cuda"
+
+    def bf16(*shape, scale=0.5):
+        out = fill(shape, data_init, gen, dtype=torch.float32, device=dev)
+        return (out * scale).to(torch.bfloat16)
+
+    # Anchors well past the window, each at a different ring phase.
+    anchors = 4096 + torch.arange(seqs, device=dev)
+    slot = torch.arange(ring, device=dev)
+    context = anchors[:, None] - (anchors[:, None] - slot) % ring
+    valid = context > anchors[:, None] - _MLA_V4_SWA_WINDOW
+    seq = torch.arange(seqs, device=dev)
+    per_seq = (seq[:, None] * ring + slot)[valid].view(seqs, -1)
+    window = per_seq[:, None].expand(seqs, width, -1).reshape(-1)
+    prefix = torch.full((rows * ring,), -1, dtype=torch.int32, device=dev)
+    prefix[: window.numel()] = window.to(torch.int32)
+    block = (seq[:, None, None] * width + torch.arange(width, device=dev)).expand(
+        seqs, width, width
+    )
+    ramp = torch.arange(rows + 1, device=dev, dtype=torch.int32)
+    return {
+        "q": bf16(rows, heads, dim),
+        "unified_kv": bf16(seqs * ring, dim),
+        "kv_indices_prefix": prefix,
+        "kv_indptr_prefix": ramp * _MLA_V4_SWA_WINDOW,
+        "kv": bf16(rows, dim),
+        "kv_indices_extend": block.reshape(-1).to(torch.int32),
+        "kv_indptr_extend": ramp * width,
+        "attn_sink": fill((heads,), data_init, gen, dtype=torch.float32, device=dev)
+        * 0.25,
+    }
+
+
+def _draft_mla_ref(inp, softmax_scale):
+    """fp32 softmax over each row's window + block keys, sink in the denominator."""
+    q = inp["q"].float()
+    rows = q.shape[0]
+    window = inp["kv_indices_prefix"][: rows * _MLA_V4_SWA_WINDOW].long()
+    keys = torch.cat(
+        (
+            inp["unified_kv"][window].view(rows, -1, q.shape[-1]),
+            inp["kv"][inp["kv_indices_extend"].long()].view(rows, -1, q.shape[-1]),
+        ),
+        dim=1,
+    ).float()
+    scores = torch.einsum("rhd,rkd->rhk", q, keys) * softmax_scale
+    sink = inp["attn_sink"].float().view(1, -1, 1).expand(rows, -1, 1)
+    probs = torch.cat((scores, sink), dim=-1).softmax(-1)[..., :-1]
+    return torch.einsum("rhk,rkd->rhd", probs, keys)
+
+
+def _run_dsv41_draft_mla(args):
+    """The DSpark draft layers' attention through ATOM's entry point, in-process.
+
+    In-process so run_perftest rotates real copies of the inputs, as for the
+    GEMMs: the UT child passes its inputs through a closure, so every timed
+    call re-read the same tensors from cache, 30% under the decode trace.
+    """
+    from aiter.ops.pa_sparse_prefill_opus import pa_sparse_prefill_opus
+
+    heads, dim, width = _MLA_V41_ASM_HEADS, 512, _DSV41_DRAFT_WIDTH
+    keys = _MLA_V4_SWA_WINDOW + width
+    softmax_scale = dim**-0.5
+    rows = []
+    for data_init in args.data_init or ["norm"]:
+        gen = make_generator(args.seed)
+        for seqs in _DSV41_DRAFT_SEQS:
+            row = {"data_init": data_init, "seqs": seqs, "batch": seqs * width}
+            row.update({"h": heads, "keys": keys})
+            flops = 4.0 * seqs * width * heads * keys * dim
+            try:
+                inp = _draft_mla_inputs(seqs, data_init, gen)
+                with _smi_case(
+                    f"mla_v4_decode/DSpark draft/seqs={seqs}"
+                ), _capture() as box, _ut_timing():
+                    out, us = run_perftest(
+                        pa_sparse_prefill_opus, **inp, softmax_scale=softmax_scale
+                    )
+                row["opus us"] = float(us)
+                row["opus TFLOPS"] = flops / us / 1e6
+                row["opus err"] = checkAllclose(
+                    out.float(),
+                    _draft_mla_ref(inp, softmax_scale),
+                    rtol=1e-2,
+                    atol=1e-2,
+                    msg=f"DSpark draft mla seqs={seqs}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                # One shape must not end the sweep.
+                row["err_msg"] = f"{type(exc).__name__}: {_first_line(exc)}"
+                rows.append(row)
+                continue
+            if float(row["opus err"]) > 0.01:
+                row["err_msg"] = f"WRONG RESULT: opus err={float(row['opus err']):g}"
+                _note_failure(f"DSpark draft mla seqs={seqs}", row["err_msg"])
+            profiles = _profile_kernel_blocks(box[0].splitlines())
+            row["kernel"] = " + ".join(profiles[0]) if profiles else None
+            rows.append(row)
+    _print_table(
+        "mla_v4 decode (V4.1 DSpark draft, H64, bf16 opus, window 128 + block 5, "
+        "batch = seqs x 5)",
+        rows,
+    )
+
+
 def run_mla_v4_decode(args):
-    """Run the existing EP and TP tests serially in separate child processes."""
+    """Run the existing EP and TP tests serially in separate child processes;
+    the --dsv41 DSpark draft table runs in-process."""
     _unused_scale_init(args, "mla_v4_decode")
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -2633,7 +2753,6 @@ def run_mla_v4_decode(args):
         backends,
         name,
         batches=(_MLA_V4_EP_BATCH,),
-        window=_MLA_V4_SWA_WINDOW,
     ):
         _run_child(
             name,
@@ -2651,7 +2770,7 @@ def run_mla_v4_decode(args):
                 "--topk",
                 *map(str, topks),
                 "--window",
-                str(window),
+                str(_MLA_V4_SWA_WINDOW),
                 "--prec",
                 *precs,
                 "--backend",
@@ -2685,22 +2804,8 @@ def run_mla_v4_decode(args):
                 f"mla_v4 decode (V4.1, H64, {prec}, top-512 + window 128)",
                 batches=_DSV41_DECODE_TOKENS,
             )
-        # The ring pool scales with the batch, so one child per batch; the
-        # report merges tables that share a name. The extend CSR is each row's
-        # last 5 rows rather than its own block: the same 5 keys a row.
-        for seqs in _DSV41_DRAFT_SEQS:
-            run_ep_case(
-                "V4.1 draft",
-                (seqs * _DSV41_DRAFT_RING,),
-                (str(_MLA_V4_SWA_WINDOW),),
-                _MLA_V41_ASM_HEADS,
-                ("bf16",),
-                ("opus",),
-                "mla_v4 decode (V4.1 DSpark draft, H64, bf16 opus, "
-                "window 128 + block 5, batch = seqs x 5)",
-                batches=(seqs * _DSV41_DRAFT_WIDTH,),
-                window=_DSV41_DRAFT_WIDTH,
-            )
+        with _keep_going("mla_v4_decode [DSpark draft]"):
+            _run_dsv41_draft_mla(args)
         return
 
     for group, kv_seq_lens, topks in _MLA_V4_EP_KV_GROUPS:

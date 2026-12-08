@@ -254,10 +254,15 @@ SUITE_OPS = {
                 "512..65536 rows); each token reads its top-512 plus a 128-token "
                 "window. DSpark draft table: 5 rows a sequence (batch = seqs x 5, "
                 "seqs 1..256), each reading its sequence's last 128 target rows "
-                "from a 133-row ring a sequence plus the 5 block rows."
+                "from a 133-row ring a sequence plus the 5 block rows. The "
+                "draft runs at the DP-max batch padded to the capture ladder "
+                "(c2560 decode: 112)."
             ),
             "dtype": "bf16 (opus, triton); v41_fp4 (asm); draft bf16 (opus)",
-            "ut": "op_tests/test_mla_sparse_prefill.py",
+            "ut": (
+                "op_tests/test_mla_sparse_prefill.py; the draft table runs "
+                "pa_sparse_prefill_opus in-process with rotated (cold) inputs"
+            ),
         },
         {
             "key": "mla_v4 prefill",

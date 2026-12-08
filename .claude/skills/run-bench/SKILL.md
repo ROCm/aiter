@@ -72,7 +72,10 @@ To add a model suite, see the `add-bench-suite` skill.
 - MLA decode / prefill run bf16 (opus, triton) and v41_fp4 (asm) at 64 heads.
   Decode adds the DSpark draft layers' bf16 opus call: 5 rows a sequence, each
   over its sequence's 128-row window plus the 5 block rows; `batch` is
-  sequences x 5.
+  sequences x 5. It runs in-process (`pa_sparse_prefill_opus`, ATOM's entry)
+  so `run_perftest` rotates input copies; the UT child re-reads cached inputs
+  and came out ~30% fast. Production drafts at the DP-max batch padded to the
+  capture ladder: the c2560 decode trace's 93-101 sequences ran at 112.
 - The GEMM ops call the entry points ATOM calls, so the tuned tables pick the
   kernels a server runs: `a8w8_blockscale` is every MXFP8 linear (32x32 e8m0
   weight scales) through the UT's bpreshuffle call, `a8w8_bmm` the attention's
