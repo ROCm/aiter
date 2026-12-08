@@ -26,9 +26,9 @@ turn a run green.
 
 | Manifest | Nodes | Contents |
 | --- | ---: | --- |
-| `mi450-gfx1250-p0.txt` | 23 | Architecture and stepping guards, gfx1250 code-object loading and dispatch, A16W16 contracts, MoE routing, DSV4 fused QK norm/RoPE |
-| `mi450-gfx1250-p1.txt` | 229 | Triton/Gluon MLA prefill and decode, sparse paged-attention prefill and decode, MXFP4 GEMM |
-| `mi450-gfx1250-known-failures.txt` | 11 | Filed gfx1250 bugs (#7536, #7777, #7778, #7779), run with `--expect-failure` so a fix is noticed |
+| `mi450-gfx1250-p0.txt` | 42 | Architecture and stepping guards, FlyDSL MLA PS1 decode, gfx1250 code-object loading and dispatch, A16W16 contracts, MoE routing, grouped FlyDSL MoE, DSV4 fused QK norm/RoPE, DCP decode top-k merge |
+| `mi450-gfx1250-p1.txt` | 227 | Triton/Gluon MLA prefill and decode, sparse paged-attention prefill and decode, MXFP4 GEMM |
+| `mi450-gfx1250-known-failures.txt` | 7 | Filed gfx1250 bugs (#7777, #7778), run with `--expect-failure` so a fix is noticed |
 
 Every P0 and P1 node passed on gfx1250 hardware, and every known failure still
 failed as filed, at the time of selection. The selections run nightly on
@@ -40,7 +40,7 @@ Two cautions for a gfx1250 runner:
 - A kernel that never finishes can hold the GPU until the host is
   power-cycled. That is why `test_unified_attention.py` (#7776) is not
   selected.
-- A GPU page fault aborts the whole pytest process. `test_mla_flydsl` (#7781)
-  and the unshuffled MLA ring-wraparound test (#8078) do this intermittently
-  and are not selected; the runner's one-process-per-file isolation keeps such
-  a crash from hiding other files' results.
+- A GPU page fault aborts the whole pytest process. The unshuffled MLA
+  ring-wraparound test (#8078) does this intermittently and is not selected;
+  the runner's one-process-per-file isolation keeps such a crash from hiding
+  other files' results.

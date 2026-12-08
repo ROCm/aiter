@@ -48,7 +48,7 @@ struct mha_bwd_args
     void* dk_ptr;
     void* dv_ptr;
     void* dbias_ptr;
-    const void* sink_ptr   = nullptr; // sink scores [batch, nhead] log-space (LSEDataType=float); nullptr disables sink
+    const void* sink_ptr   = nullptr; // sink scores [nhead] log-space (LSEDataType=float); nullptr disables sink
     void*       d_sink_ptr = nullptr; // sink gradient accumulator [nhead] (LSEDataType=float); nullptr disables sink grad
     // Usage notes for sequence length pointer parameters:
     //
@@ -261,9 +261,9 @@ struct __attribute__((packed)) fmha_bwd_dqdkdv_args
         max_seqlen_dq; // 0x290: gorup mode max seqlen q for a16 dq_acc store, padding to 16x
                        //        gfx1250: dq_acc rows in one head plane, read in group mode
     p3 _p41;
-    int mask_x; // 0x2a0
+    int mask_x; // 0x2a0: gfx1250: dqdkdv launch gridX
     p3 _p42;
-    int mask_y; // 0x2b0
+    int mask_y; // 0x2b0: gfx1250: dqdkdv launch workgroup count
     p3 _p43;
     // Everything from here on is gfx1250 only; the other archs' kernels end at 0x2c0.
     unsigned int nsplit; // 0x2c0: deterministic only, number of private dq_acc planes
