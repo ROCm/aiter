@@ -9,9 +9,11 @@ not shipped kernels.
 
 import math
 import unittest
+from unittest import mock
 
 import torch
 
+from aiter.utility import acceptance
 from aiter.utility.acceptance import (
     SLOPE_CAP,
     U_OUT,
@@ -52,7 +54,7 @@ def _check(out, ref, mag, acc, u_out=UB, **kw):
 
 
 def _pr7091_stage2_rule(out, ref32):
-    """Stage 2 caps of #7091: global L2 1%, worst row 3%, slope within 1%."""
+    """A model of the stage 2 caps that #7091 (open) proposes, from its description: global L2 1%, worst row 3%, slope within 1%. It does not import #7091."""
     ref = ref32.bfloat16().float()
     x = out.float()
     diff = x - ref
@@ -83,11 +85,21 @@ class TestGemmEmulation(unittest.TestCase):
                 self.assertTrue(v.passed, v)
 
     def test_rounded_reference_needs_double_u_out(self):
-        _, _, ref, mag, parts = _gemm_case(*self.CASES[0])
-        out = sum(parts).bfloat16()
-        rounded_ref = ref.bfloat16().float()
-        acc = accumulation_error(self.CASES[0][2])
-        self.assertTrue(_check(out, rounded_ref, mag, acc, u_out=2 * UB).passed)
+        # The exact values lie 2**-20 from a bf16 midpoint. The reference rounds
+        # to one neighbour. A kernel with a tiny error rounds to the other. The
+        # difference is one bf16 step, which is about 2*u_out*|ref|.
+        mid = 1.0 + 2.0**-8
+        exact = torch.tensor([mid - 2.0**-20, mid + 2.0**-20]).repeat(4, 4)
+        rounded_ref = exact.bfloat16().float()
+        out = rounded_ref.flip(-1)
+        self.assertNotEqual(out.tolist(), rounded_ref.tolist())
+        mag = exact.abs()
+        acc = accumulation_error(8)
+        single = _check(out, rounded_ref, mag, acc)
+        self.assertFalse(single.passed, single)
+        self.assertEqual(single.reason, "bound")
+        double = _check(out, rounded_ref, mag, acc, u_out=2 * UB)
+        self.assertTrue(double.passed, double)
 
     def test_localized_faults_are_rejected(self):
         m, n, k = self.CASES[0]
@@ -274,16 +286,18 @@ class TestDtypeTable(unittest.TestCase):
             torch.float32: 2.0**-24,
             torch.float16: 2.0**-11,
             torch.bfloat16: 2.0**-8,
-            torch.float8_e4m3fn: 2.0**-4,
-            torch.float8_e5m2: 2.0**-3,
         }
         for dtype, value in expected.items():
             with self.subTest(dtype=dtype):
                 self.assertEqual(u_out_for(dtype), value)
 
-    def test_fp4_when_torch_has_it(self):
-        if hasattr(torch, "float4_e2m1fn_x2"):
-            self.assertEqual(u_out_for(torch.float4_e2m1fn_x2), 2.0**-2)
+    def test_fp8_and_fp4_are_not_judged(self):
+        for name in ("float8_e4m3fn", "float8_e5m2", "float4_e2m1fn_x2"):
+            dtype = getattr(torch, name, None)
+            if dtype is None:
+                continue
+            with self.subTest(dtype=name), self.assertRaises(ValueError):
+                u_out_for(dtype)
 
     def test_unknown_dtype_raises(self):
         with self.assertRaises(ValueError):
@@ -301,8 +315,9 @@ class TestDtypeTable(unittest.TestCase):
                 accumulation_error(*args)
 
     def test_fp16_output_scales_the_bound(self):
-        a = torch.randn(16, 64).half().float()
-        b = torch.randn(32, 64).half().float()
+        g = torch.Generator().manual_seed(9)
+        a = torch.randn(16, 64, generator=g).half().float()
+        b = torch.randn(32, 64, generator=g).half().float()
         ref, mag = a @ b.T, a.abs() @ b.abs().T
         out = ref.half()
         acc = accumulation_error(64)
@@ -312,6 +327,36 @@ class TestDtypeTable(unittest.TestCase):
         self.assertFalse(
             accept(out, ref, mag, u_out=u_out_for(torch.float32), acc=acc).passed
         )
+
+    def test_slope_check_works_at_tiny_and_huge_magnitudes(self):
+        g = torch.Generator().manual_seed(21)
+        for scale in (1e-25, 1e20):
+            with self.subTest(scale=scale):
+                ref = torch.randn(1, 1000, generator=g) * scale
+                out = ref * 1.05
+                v = accept(out, ref, ref.abs(), u_out=UB, acc=1.0)
+                self.assertFalse(v.passed, v)
+                self.assertEqual(v.reason, "slope")
+                self.assertAlmostEqual(
+                    bound_stats(out, ref, ref.abs(), UB, 1.0).slope, 0.05, places=3
+                )
+
+    def test_nan_slope_never_passes(self):
+        ref = torch.ones(1, 8)
+        with mock.patch.object(
+            acceptance,
+            "bound_stats",
+            return_value=acceptance.BoundStats(0.0, 0.0, math.nan),
+        ):
+            self.assertFalse(accept(ref, ref, ref, u_out=UB, acc=0.0).passed)
+
+    def test_empty_and_negative_mag_raise(self):
+        empty = torch.zeros(0, 4)
+        with self.assertRaises(ValueError):
+            accept(empty, empty, empty, u_out=UB, acc=0.0)
+        one = torch.ones(2, 2)
+        with self.assertRaises(ValueError):
+            accept(one, one, -one, u_out=UB, acc=0.0)
 
     def test_shape_mismatch_raises(self):
         with self.assertRaises(ValueError):
@@ -346,12 +391,21 @@ class TestFlydslDeclarations(unittest.TestCase):
     """The kernel declares its terms. The helper has no kernel names."""
 
     @staticmethod
-    def _p(policy="ft", k_waves=1, split_k=1, out_dtype="bf16"):
+    def _p(
+        policy="ft",
+        k_waves=1,
+        split_k=1,
+        out_dtype="bf16",
+        target_gfx="gfx950",
+        dtype="bf16",
+    ):
         return {
             "policy": policy,
             "k_waves": k_waves,
             "split_k": split_k,
             "out_dtype": out_dtype,
+            "target_gfx": target_gfx,
+            "dtype": dtype,
         }
 
     def test_values(self):
@@ -364,8 +418,11 @@ class TestFlydslDeclarations(unittest.TestCase):
         self.assertEqual(n(self._p(split_k=4)), 8)
         self.assertEqual(n(self._p(k_waves=2, split_k=4)), 9)
         self.assertEqual(n(self._p("ht", split_k=2)), 4)
+        self.assertEqual(n(self._p("hti", split_k=2)), 4)
         self.assertEqual(n(self._p("sk", k_waves=4)), 0)
         self.assertEqual(n(self._p("rk", split_k=5)), 0)
+        self.assertEqual(n(self._p("rg")), 0)
+        self.assertEqual(n(self._p("bs")), 0)
         self.assertEqual(n(self._p(k_waves=4, out_dtype="fp32")), 0)
 
     def test_unmeasured_kernels_raise(self):
@@ -377,18 +434,51 @@ class TestFlydslDeclarations(unittest.TestCase):
             self._p("ht", k_waves=2),
             self._p("tdm"),
             self._p(out_dtype="fp16"),
+            self._p(dtype="fp16"),
+            self._p(target_gfx="gfx1250"),
+            self._p("ht", target_gfx="gfx1250"),
+            self._p(out_dtype="fp32", target_gfx="gfx1250"),
         ):
             with self.subTest(params=params), self.assertRaises(ValueError):
                 n(params)
 
-    def test_real_kernel_name(self):
+    def test_real_kernel_names(self):
         from aiter.ops.flydsl.acceptance_terms import hgemm_bf16_roundings as n
         from aiter.ops.flydsl.gemm_kernels import get_flydsl_hgemm_kernel_params
 
-        name = "flydsl_hgemm_abf16_wbf16_bf16_t16x16x256x4_ks1_w1x1x2_bias0_ktail0_gm0_pft_gfx950"
-        params = get_flydsl_hgemm_kernel_params(name)
+        base = "flydsl_hgemm_abf16_wbf16_bf16_t16x16x256x4_ks1_w1x1x2_bias0_ktail0_gm0_p{}_{}"
+        params = get_flydsl_hgemm_kernel_params(base.format("ft", "gfx950"))
         self.assertIsNotNone(params)
         self.assertEqual(n(params), 1)
+        name = (
+            "flydsl_hgemm_abf16_wbf16_bf16_t128x128x64x4_ks1_w2x2x1_bias0_ktail0_gm0"
+            "_pft_gfx1250"
+        )
+        params = get_flydsl_hgemm_kernel_params(name)
+        self.assertIsNotNone(params)
+        self.assertEqual(params["target_gfx"], "gfx1250")
+        with self.assertRaises(ValueError):
+            n(params)
+
+    def test_mx_floor_has_a_guard(self):
+        from aiter.ops.flydsl.acceptance_terms import (
+            MX_SCALED_MFMA_ACC_FLOOR,
+            mx_acc_floor,
+        )
+
+        self.assertEqual(
+            mx_acc_floor("1x32", "bf16", "gfx950"), MX_SCALED_MFMA_ACC_FLOOR
+        )
+        self.assertEqual(MX_SCALED_MFMA_ACC_FLOOR, 2.0**-13)
+        for args in (
+            ("1x128", "bf16", "gfx950"),
+            ("1x32", "fp16", "gfx950"),
+            ("1x32", "bf16", "gfx1250"),
+        ):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                mx_acc_floor(*args)
+        with self.assertRaises(ValueError):
+            mx_acc_floor("1x32", "bf16", "gfx950", a_dtype="mxfp4")
 
     def test_slice_k_kernel_fails_without_its_term(self):
         m, n_, k = 8, 64, 1024
