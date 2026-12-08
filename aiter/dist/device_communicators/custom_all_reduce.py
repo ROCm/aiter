@@ -332,6 +332,17 @@ _LAMPORT_AR_SPLIT_BYTES = {
 # _AR2S_RMS_MIN_BYTES in communicator_cuda.py.
 _AR2S_RMS_MAX_BYTES = {2: 160 * 1024 * 1024, 4: 160 * 1024 * 1024, 8: 160 * 1024 * 1024}
 _AR2S_RMS_MAX_SIZE_ENV = "AITER_AR2S_RMS_MAX_SIZE"
+
+
+def _ar2s_rms_max_bytes_env(world_size: int) -> int:
+    """The ar2s per-launch cap for this world size: AITER_AR2S_RMS_MAX_SIZE, else
+    the default table; 0 turns the route off (nothing is ever allocated)."""
+    default = _AR2S_RMS_MAX_BYTES.get(world_size, 0)
+    raw = os.environ.get(_AR2S_RMS_MAX_SIZE_ENV, "").strip()
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
 # gfx1250 TP4 one-shot AR + residual add + RMSNorm (+ MXFP8) for decode sizes (k5_fused_ar_rms,
 # csrc/kernels/ar_k5_gfx1250.cu), hidden 6144: AITER_K5_AR=1 turns it on (off by default; every
 # rank must agree). It takes the calls of up to _K5_AR_MAX_ROWS rows that the Gluon one-shot or
@@ -2200,7 +2211,12 @@ class CustomAllreduce:
         )
         if self._is_gfx1250:
             self._init_lamport_ar_rms(world_size)
-            self._init_ar2s_rms(world_size)
+            # The ar2s inbox (2 x the per-launch cap + flags, ~324 MiB a rank at TP4) is
+            # allocated on the first call routed to it (_ensure_ar2s), not here: a
+            # deployment that never sends an all-reduce that large (DP attention + EP,
+            # PP x TP1) does not hold it at all.
+            self._ar2s_world = world_size
+            self._ar2s_cap = _ar2s_rms_max_bytes_env(world_size)
         else:
             self._initLamport(world_size)
 
@@ -2457,16 +2473,28 @@ class CustomAllreduce:
         """Polls of k5_fused_ar_rms that timed out on this rank (synchronizes the device)."""
         return ops.k5_ar_errors_gfx1250(self._k5_ctx) if self._k5_ctx else 0
 
+    def _ensure_ar2s(self) -> bool:
+        """Whether the ar2s inbox is ready, allocating it on the first call that
+        needs it. Every rank reaches this at the same call -- the routes that
+        ask decide from shapes, dtypes and sizes only -- so the allocation and
+        its IPC exchange stay collective. Under graph capture it is not
+        allocated (the caller takes another route for that call); an eager
+        call, such as the warmup forward, allocates it."""
+        if self._ar2s_ctx:
+            return True
+        if self.disabled or getattr(self, "_ar2s_cap", 0) <= 0:
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        self._init_ar2s_rms(self._ar2s_world)
+        return bool(self._ar2s_ctx)
+
     def _init_ar2s_rms(self, world_size: int):
         """Set up the pushed two-shot AR + RMSNorm (gfx1250, IPC transport):
         an RS + AG inbox of 2 x the per-launch cap and a flag buffer, both
-        cached raw memory. The cap must be the same on every rank."""
-        default = _AR2S_RMS_MAX_BYTES.get(world_size, 0)
-        raw = os.environ.get(_AR2S_RMS_MAX_SIZE_ENV, "").strip()
-        try:
-            max_bytes = int(raw) if raw else default
-        except ValueError:
-            max_bytes = default
+        cached raw memory. The cap must be the same on every rank. Called by
+        _ensure_ar2s on the first call routed here."""
+        max_bytes = _ar2s_rms_max_bytes_env(world_size)
         if max_bytes <= 0:
             return
         _COARSE_GRAIN = 2 * 1024 * 1024
@@ -2489,13 +2517,18 @@ class CustomAllreduce:
             max_bytes,
         )
 
+    def ar2s_available(self) -> bool:
+        """Whether the ar2s route can run now, allocating its inbox on first use
+        (see _ensure_ar2s). Collective: call it on every rank at the same point."""
+        return self._ensure_ar2s()
+
     def should_ar2s_rms(
         self, inp: torch.Tensor, res_inp: torch.Tensor, w: torch.Tensor, min_bytes: int
     ) -> bool:
         """Whether ar2s_fused_ar_rms takes this call: bf16, contiguous, a hidden
         of whole 256-element groups up to 8192, at least min_bytes. Shapes,
         dtypes and sizes only, so every rank decides the same."""
-        if self.disabled or not self._ar2s_ctx:
+        if self.disabled or getattr(self, "_ar2s_cap", 0) <= 0:
             return False
         hidden = w.numel()
         nbytes = inp.numel() * inp.element_size()
@@ -2511,6 +2544,7 @@ class CustomAllreduce:
             and hidden % 256 == 0
             and hidden <= 8192
             and nbytes >= min_bytes
+            and self._ensure_ar2s()
         )
 
     def ar2s_fused_ar_rms(
@@ -2709,6 +2743,8 @@ class CustomAllreduce:
     def ar2s_launch_rows(self, rows: int, hidden: int) -> list[tuple[int, int]]:
         """The [start, end) row ranges of the balanced launches ar2s splits
         ``rows`` into (one when they fit one inbox)."""
+        if not self._ensure_ar2s():
+            raise RuntimeError("ar2s_launch_rows: the ar2s inbox is not set up (ar2s_available() first)")
         mr = self._ar2s_max_rows.get(hidden)
         if mr is None:
             mr = self._ar2s_max_rows[hidden] = ops.ar2s_rms_max_rows_gfx1250(

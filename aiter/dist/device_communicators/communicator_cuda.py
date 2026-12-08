@@ -1173,9 +1173,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
     # range they all run the replicated path, whose whole residual is a valid superset.
     def ar2s_sp_eligible(self, input_: torch.Tensor, weight_: torch.Tensor) -> bool:
         ca_comm = self.ca_comm
-        if ca_comm is None or ca_comm.disabled or not getattr(ca_comm, "_ar2s_ctx", 0):
+        if ca_comm is None or ca_comm.disabled:
             return False
         hidden = weight_.numel()
+        # shapes first: the availability probe allocates the inbox on first use
         return (
             input_.dim() == 2
             and input_.dtype == torch.bfloat16
@@ -1183,6 +1184,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and hidden % 512 == 0
             and hidden <= 8192
             and input_.numel() * input_.element_size() >= _AR2S_RMS_MIN_BYTES
+            and ca_comm.ar2s_available()
         )
 
     def sp_fused_allreduce_rmsnorm(self, input_, res_inp_, weight_, eps, gemma_norm=False):
