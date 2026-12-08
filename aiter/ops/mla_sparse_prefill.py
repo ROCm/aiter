@@ -24,6 +24,7 @@ a bad argument raises ValueError.
 
 import functools
 import math
+import os
 import struct
 from numbers import Real
 from typing import NamedTuple
@@ -372,6 +373,12 @@ def _split_args(n: int, num_kv_splits: int, h: int, device) -> tuple:
     return num_kv_splits, partial_o, partial_max, torch.empty_like(partial_max)
 
 
+def _flydsl_sparse_attn_requested() -> bool:
+    """``AITER_FLYDSL_SPARSE_ATTN`` is set (1 / true / on)."""
+    flag = os.environ.get("AITER_FLYDSL_SPARSE_ATTN", "0").strip().lower()
+    return flag in ("1", "true", "on")
+
+
 def _opus_sparse_prefill(
     q,
     unified_kv,
@@ -414,26 +421,24 @@ def _opus_sparse_prefill(
         )
 
     # AITER_FLYDSL_SPARSE_ATTN=1 on gfx1250: the FlyDSL kernel of this contract
-    # (64 heads, contiguous sources, contiguous out); opus otherwise.
-    if gfx == "gfx1250" and out.is_contiguous():
-        from .flydsl.sparse_attn_bf16 import (
-            flydsl_sparse_attn_bf16,
-            use_flydsl_sparse_attn,
-        )
+    # where it serves the arguments (64 heads, contiguous tensors); opus otherwise.
+    # The switch is read first, so the default path never imports FlyDSL.
+    if is_gfx1250_family(gfx) and _flydsl_sparse_attn_requested():
+        from .flydsl import sparse_attn_bf16 as _fly
 
-        if use_flydsl_sparse_attn(gfx, q, unified_kv, kv):
-            return flydsl_sparse_attn_bf16(
-                q,
-                unified_kv,
-                kv_indices_prefix,
-                kv_indptr_prefix,
-                kv,
-                kv_indices_extend,
-                kv_indptr_extend,
-                attn_sink,
-                softmax_scale,
-                out,
-                num_kv_splits,
+        args = (
+            q,
+            unified_kv,
+            kv_indices_prefix,
+            kv_indptr_prefix,
+            kv,
+            kv_indices_extend,
+            kv_indptr_extend,
+            attn_sink,
+        )
+        if _fly.supports(*args, out):
+            return _fly.flydsl_sparse_attn_bf16(
+                *args, softmax_scale, out, num_kv_splits
             )
 
     n, h, _ = q.shape

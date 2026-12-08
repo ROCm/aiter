@@ -317,7 +317,7 @@ def launch_sparse_attn_bf16(
     ptr_kv: fx.Pointer,
     ptr_sink: fx.Pointer,
     flat_indices: fx.Pointer,
-    work_indptr: fx.Pointer,
+    num_items: fx.Int32,
     work_info_set: fx.Pointer,
     softmax_scale: fx.Float32,
     num_ukv_rows: fx.Int32,
@@ -362,12 +362,13 @@ def launch_sparse_attn_bf16(
         ptr_kv: fx.Pointer,
         ptr_sink: fx.Pointer,
         flat_indices: fx.Pointer,
-        work_indptr: fx.Pointer,
+        num_items: fx.Int32,
         work_info_set: fx.Pointer,
         softmax_scale: fx.Float32,
         num_ukv_rows: fx.Int32,
         num_kv_rows: fx.Int32,
         num_flat_indices: fx.Int32,
+        num_workers: fx.Int32,
     ):
         """Persistent sparse attention over the prep kernel's work items."""
         fm_no_inf = (
@@ -1156,6 +1157,8 @@ def launch_sparse_attn_bf16(
                 rocdl.s_barrier_signal(-1)
 
             def finish_tile():
+                # The P stored for the partner lands before the barrier.
+                rocdl.s_wait_dscnt(0)
                 wait_kv_tile()
                 signal_next_tile()
 
@@ -1252,8 +1255,10 @@ def launch_sparse_attn_bf16(
                 )
             return state
 
-        work_start = fx.Int32(rocdl.readfirstlane(T.i32, work_indptr[worker_idx]))
-        work_end = fx.Int32(rocdl.readfirstlane(T.i32, work_indptr[worker_idx + 1]))
+        # Worker w takes items [w * n / W, (w + 1) * n / W): consecutive tokens.
+        worker = fx.Int32(worker_idx)
+        work_start = worker * num_items // num_workers
+        work_end = (worker + 1) * num_items // num_workers
         work_info_rsrc = ptr_rsrc(work_info_set)
 
         def load_work_info(work_idx):
@@ -1702,12 +1707,13 @@ def launch_sparse_attn_bf16(
         ptr_kv,
         ptr_sink,
         flat_indices,
-        work_indptr,
+        num_items,
         work_info_set,
         softmax_scale,
         num_ukv_rows,
         num_kv_rows,
         num_flat_indices,
+        num_workers,
     ).launch(
         grid=(num_workers, 1, 1),
         block=(BLOCK_THREADS, 1, 1),
@@ -1961,10 +1967,16 @@ def launch_sparse_attn_reduce(
         tid = fx.Int32(fx.thread_idx.x)
         block = fx.Int32(fx.block_idx.x)
         token = block // heads_blocks
-        head = (block % heads_blocks) * REDUCE_HEADS_PER_BLOCK + (tid >> 5)
+        # Wave-uniform, so the buffer resources below stay scalar.
+        wave = fx.Int32(rocdl.readfirstlane(T.i32, tid >> 5))
+        head = (block % heads_blocks) * REDUCE_HEADS_PER_BLOCK + wave
         lane = tid & (WAVE_SIZE - 1)
-        r_rsrc = ptr_rsrc(ptr_r)
-        out_rsrc = ptr_rsrc(ptr_final)
+        # 64-bit row bases: the partials pass 4 GiB at 32768 split items.
+        r_address = fx.Int64(fx.ptrtoint(ptr_r))
+        out_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            fx.Int64(fx.ptrtoint(ptr_final))
+            + fx.Int64(token * NUM_Q_HEADS + head) * (V_HEAD_DIM * 2)
+        )
         log2e = fx.Float32(LOG2E)
 
         def exp_(x):
@@ -1993,16 +2005,17 @@ def launch_sparse_attn_reduce(
         col = lane * REDUCE_COLS_PER_LANE
         acc = [fx.Float32(0.0)] * REDUCE_COLS_PER_LANE
         for s in range_constexpr(num_splits):
-            row_dword = (rows[s] * NUM_Q_HEADS + head) * V_HEAD_DIM + col
+            r_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                r_address + fx.Int64(rows[s] * NUM_Q_HEADS + head) * (V_HEAD_DIM * 4)
+            )
             for q4 in range_constexpr(REDUCE_COLS_PER_LANE // 4):
                 v = Vec(
                     buffer_ops.buffer_load(
-                        r_rsrc, row_dword + 4 * q4, vec_width=4, dtype=fx.Float32
+                        r_rsrc, col + 4 * q4, vec_width=4, dtype=fx.Float32
                     )
                 )
                 for e in range_constexpr(4):
                     acc[4 * q4 + e] = acc[4 * q4 + e] + v[e] * weights[s]
-        out_row = (token * NUM_Q_HEADS + head) * V_HEAD_DIM + col
         values = Vec.from_elements([a * scale for a in acc], fx.Float32).to(fx.BFloat16)
         words = values.bitcast(fx.Int32)
         for q4 in range_constexpr(REDUCE_COLS_PER_LANE // 8):
@@ -2011,7 +2024,7 @@ def launch_sparse_attn_reduce(
                     [words[4 * q4 + e] for e in range_constexpr(4)], fx.Int32
                 ),
                 out_rsrc,
-                out_row // 2 + 4 * q4,
+                col // 2 + 4 * q4,
             )
 
     kernel(ptr_r, ptr_lse, ptr_sink, ptr_final, num_tokens).launch(

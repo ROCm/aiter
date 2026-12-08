@@ -98,7 +98,10 @@ def reference(inp, scale, rows):
     q = inp["q"].float()
     ipp = inp["kv_indptr_prefix"].tolist()
     ipe = inp["kv_indptr_extend"].tolist()
-    snk = inp["attn_sink"].float()[:, None]
+    if inp["attn_sink"] is None:
+        snk = torch.full((H, 1), float("-inf"), device=q.device)
+    else:
+        snk = inp["attn_sink"].float()[:, None]
     out = {}
     for t in rows:
         p = inp["kv_indices_prefix"][ipp[t] : ipp[t + 1]].long()
@@ -169,6 +172,10 @@ CORRECTNESS = [
     ("prefill", 1000, 512, 128, True, True, None),
     ("prefill", 8192, 512, 128, False, False, None),
     ("prefill", 16384, 512, 128, False, False, None),
+    # (variant: no sink; 32 splits of a 1-tile token; indptrs not from 0)
+    ("decode", 9, 512, 128, False, False, "nosink"),
+    ("decode", 3, 13, 5, False, False, "split32"),
+    ("decode", 11, 200, 77, True, True, "offset"),
 ]
 
 PERF = [("decode", t) for t in (1, 8, 64, 512)] + [
@@ -189,6 +196,17 @@ def main():
     rows_out, failed = [], 0
     for mode, T, topk, win, ragged, sentinels, splits in CORRECTNESS:
         inp = make_inputs(T, mode, topk, win, ragged=ragged, sentinels=sentinels)
+        if splits == "nosink":
+            inp["attn_sink"] = None
+        elif splits == "offset":
+            for name in ("prefix", "extend"):
+                junk = torch.full((7,), 5, dtype=torch.int32, device="cuda")
+                ix = inp[f"kv_indices_{name}"]
+                inp[f"kv_indices_{name}"] = torch.cat([junk, ix]).contiguous()
+                inp[f"kv_indptr_{name}"] = inp[f"kv_indptr_{name}"] + 7
+        label = splits
+        if isinstance(splits, str):
+            splits = 32 if splits == "split32" else None
         out = torch.full_like(inp["q"], float("nan"))
         run_fly(inp, scale, out, splits)
         torch.cuda.synchronize()
@@ -211,7 +229,7 @@ def main():
                 "win": win,
                 "ragged": ragged,
                 "sentinels": sentinels,
-                "splits": splits,
+                "splits": label,
                 "max_err": f"{err:.2e}",
                 "ok": ok,
             }
