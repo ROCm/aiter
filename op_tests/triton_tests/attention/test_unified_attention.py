@@ -3182,18 +3182,24 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         ([(1280, 1280)], True, True),
         # a chunk on a cached context, its last query block partial
         ([(2000, 6000)], True, True),
-        # 1024-1279 query tokens from 8k of context
-        ([(1100, 9000)], True, True),
+        # 1024-1279 query tokens from 3k of context
+        ([(1100, 3100)], True, True),
         # ... and under it: the 2d kernel
         ([(1100, 3000)], True, False),
-        # 640-1023 from 2.5k
-        ([(700, 2600)], True, True),
-        ([(700, 2000)], True, False),
-        # 512-639 from 32k
-        ([(600, 33000)], True, True),
-        ([(600, 20000)], True, False),
-        # under 512 query tokens: the 2d kernel
-        ([(500, 40000)], True, False),
+        # 640-1023 on any context
+        ([(700, 700)], True, True),
+        ([(700, 2000)], True, True),
+        # 256-639 from 4.5k
+        ([(600, 4700)], True, True),
+        ([(600, 4500)], True, False),
+        # 64-255 from 4k, its last round split over the key range
+        ([(200, 5000)], True, True),
+        ([(64, 4096)], True, True),
+        ([(200, 4000)], True, False),
+        # under 64 query tokens: the 2d kernel
+        ([(63, 40000)], True, False),
+        # a last round of 64 of 304 workgroups: split
+        ([(1694, 8000)], True, True),
         # several prefill rows and a decode row: every row on the HIP kernel
         ([(1300, 3000), (1, 2000), (1500, 1500), (77, 5000)], True, True),
         # BF16 q and KV: the 2d kernel
@@ -3207,6 +3213,8 @@ def test_triton_unified_attn_gfx942_long_prefill_hip(
     if DEVICE_ARCH != "gfx942":
         pytest.skip("gfx942 long-prefill dispatch")
     import aiter.ops.triton.attention.unified_attention as ua
+
+    hip_supported = ua._gfx942_long_prefill_hip_supported
 
     num_heads, head_size, block_size = (32, 4), 512, 64
     dtype = e4m3_dtype if fp8 else torch.bfloat16
@@ -3301,6 +3309,14 @@ def test_triton_unified_attn_gfx942_long_prefill_hip(
     )
     assert launched == [expected]
     assert not ua._gfx942_long_prefill_hip_failed
+    if hip_route and len(seq_lens) == 1 and ua.get_num_sms() == 304:
+        # the split plan on MI300X: a part-empty last round splits
+        num_unsplit, num_segments = ua._gfx942_long_prefill_hip_plan(
+            seq_lens[0][0], seq_lens[0][1], num_heads[1], 304
+        )
+        expected_plan = {(200, 5000): (0, 5), (1694, 8000): (304, 2)}
+        if tuple(seq_lens[0]) in expected_plan:
+            assert (num_unsplit, num_segments) == expected_plan[tuple(seq_lens[0])]
     tol = 1.5e-1 if fp8 else 1.5e-2
     torch.testing.assert_close(output.float(), ref, atol=tol, rtol=tol)
     if hip_route:
@@ -3317,3 +3333,24 @@ def test_triton_unified_attn_gfx942_long_prefill_hip(
         torch.testing.assert_close(
             output.float(), out_2d.float(), atol=5e-2, rtol=5e-2
         )
+
+    # the same call with every split the kernel takes forced: the output
+    # matches the unsplit call's to the FP8 rounding of P (a segment's
+    # running max differs from the whole row's) and the reference
+    if hip_route and len(seq_lens) == 1:
+        plan = ua._gfx942_long_prefill_hip_plan
+        monkeypatch.setattr(ua, "_gfx942_long_prefill_hip_supported", hip_supported)
+        monkeypatch.setattr(ua, "_gfx942_long_prefill_hip_plan", lambda *a: (1 << 30, 1))
+        out_unsplit = torch.empty_like(output)
+        run(out_unsplit)
+        num_items = num_heads[1] * (query.shape[0] // 16 + 1)
+        for forced in ((0, 2), (num_items // 2, 3), (num_items - 1, 7)):
+            monkeypatch.setattr(ua, "_gfx942_long_prefill_hip_plan", lambda *a, _f=forced: _f)
+            out_split = torch.empty_like(output)
+            run(out_split)
+            assert launched[-1] == "_unified_attention_2d_gfx942_long_prefill_hip"
+            torch.testing.assert_close(
+                out_split.float(), out_unsplit.float(), atol=2e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(out_split.float(), ref, atol=tol, rtol=tol)
+        monkeypatch.setattr(ua, "_gfx942_long_prefill_hip_plan", plan)

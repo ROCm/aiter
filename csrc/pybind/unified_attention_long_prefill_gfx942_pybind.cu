@@ -22,5 +22,9 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("q_descale"),
           py::arg("k_descale"),
           py::arg("v_descale"),
-          py::arg("num_seqs"));
+          py::arg("num_seqs"),
+          py::arg("num_unsplit"),
+          py::arg("num_segments"),
+          py::arg("part"),
+          py::arg("part_rows"));
 }

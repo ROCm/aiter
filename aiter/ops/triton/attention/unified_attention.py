@@ -1,8 +1,10 @@
 # The kernels in this file are adapted from vLLM:
 # https://github.com/vllm-project/vllm/blob/main/vllm/attention/ops/triton_unified_attention.py
+import functools
 import os
 from typing import NamedTuple
 
+import numpy as np
 import torch
 import triton
 
@@ -1232,16 +1234,29 @@ def is_reduce_split_rebalance_gluon_available(
 # Gemma 4 31B, 32 q / 4 KV heads, pages of 64) runs on the Triton 2d kernel at
 # 44-48% of the MI300X FP8 peak on 16k-token chunks. Such a call takes the HIP
 # kernel of csrc/kernels/unified_attention_long_prefill_gfx942.cu instead, the
-# same program (128-row query blocks, 32-key tiles, the 2d grid) on 4 waves of 32
-# rows with the accumulator pinned to AGPRs: 65-74% of the FP8 peak on those
-# chunks, with a lower error against fp32 (P is scaled by 2^7 before its FP8
-# cast). The route boundary, by the call's longest query and longest sequence,
-# where it measured faster than the 2d kernel, the split-KV 3d kernel of short
-# chunks and the Gluon long-prefill kernel: (from query tokens, from sequence
-# tokens), the first band the longest query reaches decides.
-_GFX942_LONG_PREFILL_HIP_ROUTE = ((1280, 0), (1024, 8192), (640, 2560), (512, 32768))
+# same program (128-row query blocks, 32-key tiles) on 4 waves of 32 rows with
+# the accumulator pinned to AGPRs and every K/V load a whole tile ahead of its
+# LDS store: 71-81% of the FP8 peak on those chunks, with a lower error against
+# fp32 (P is scaled by 2^7 before its FP8 cast). A call whose work items leave
+# the last round of workgroups part-empty has that round's items split over
+# their key range (_gfx942_long_prefill_hip_plan). The route boundary, by the
+# call's longest query and longest sequence, where it measured faster than the
+# 2d kernel, the split-KV 3d kernel of short chunks and the Gluon long-prefill
+# kernel: (from query tokens, from sequence tokens), the first band the longest
+# query reaches decides.
+_GFX942_LONG_PREFILL_HIP_ROUTE = (
+    (1280, 0),
+    (1024, 3072),
+    (640, 0),
+    (256, 4608),
+    (64, 4096),
+)
 _GFX942_LONG_PREFILL_HIP_BLOCK_SIZE = 64
 _GFX942_LONG_PREFILL_HIP_QPK = 8
+# floats per split work item's partial output (128 rows x 512, the rows' max and sum)
+_GFX942_LONG_PREFILL_HIP_PSTRIDE = 128 * 512 + 256
+# at most this many segments per CU (their partial outputs: 263 KB each)
+_GFX942_LONG_PREFILL_HIP_MAX_SEGMENTS_PER_CU = 4
 # set when the JIT module fails to build or load: the 2d kernel keeps the calls
 _gfx942_long_prefill_hip_failed = False
 
@@ -1293,6 +1308,62 @@ def _gfx942_long_prefill_hip_supported(params: _UAParams) -> bool:
     )
 
 
+def _gfx942_lpt_makespan(lengths, ncu: int) -> float:
+    """List scheduling of the work items in their order on ncu workgroup
+    slots, a round at a time: the next ncu items go to the least loaded."""
+    loads = np.zeros(ncu)
+    for i in range(0, len(lengths), ncu):
+        batch = lengths[i : i + ncu]
+        loads.sort()
+        loads[: len(batch)] += batch
+    return float(loads.max())
+
+
+@functools.lru_cache(maxsize=4096)
+def _gfx942_long_prefill_hip_plan(
+    q_len: int,
+    seq_len: int,
+    num_kv_heads: int,
+    num_cus: int,
+    overhead_tiles: float = 40.0,
+    max_segments: int = 12,
+    min_gain: float = 0.01,
+) -> tuple[int, int]:
+    """(num_unsplit, num_segments) of a one-sequence call: its work items
+    (KV head, 16-token query block) in the kernel's order, longest first,
+    each its full 32-key tiles plus the diagonal one. When the last round of
+    workgroups is part-empty, the items of the last round (or the last two)
+    split into segments of overhead_tiles more tiles each (a segment's
+    running max starts over), if the simulated makespan, with the combine's
+    traffic, drops by more than min_gain."""
+    ctx = seq_len - q_len
+    qb = np.arange((q_len + 15) // 16 - 1, -1, -1)
+    items = np.repeat((ctx + 16 * qb + 1) // 32 + 1.0, num_kv_heads)
+    n = len(items)
+    if n == 0:
+        return n, 1
+    tile_us = 2.7  # one 32-key tile of a work item on MI300X
+    base = _gfx942_lpt_makespan(items, num_cus)
+    best = (base, n, 1)
+    for k in sorted({n // num_cus, max(0, n // num_cus - 1)}):
+        u = k * num_cus
+        if u >= n:
+            continue
+        rest = items[u:]
+        for nseg in range(2, max_segments + 1):
+            if len(rest) * nseg > _GFX942_LONG_PREFILL_HIP_MAX_SEGMENTS_PER_CU * num_cus:
+                break
+            segs = np.sort(np.repeat(rest / nseg + overhead_tiles, nseg))[::-1]
+            t = _gfx942_lpt_makespan(np.concatenate([items[:u], segs]), num_cus)
+            combine_bytes = len(rest) * nseg * _GFX942_LONG_PREFILL_HIP_PSTRIDE * 4 * 2
+            t += combine_bytes / 3.5e12 / (tile_us * 1e-6)
+            if t < best[0]:
+                best = (t, u, nseg)
+    if best[0] > base * (1 - min_gain):
+        return n, 1
+    return best[1], best[2]
+
+
 def _unified_attention_2d_gfx942_long_prefill_hip(params: _UAParams):
     """The call on the gfx942 HIP long-prefill kernel (an AITER JIT module, built
     on first use); the 2d kernel when the module cannot be built or loaded."""
@@ -1302,6 +1373,28 @@ def _unified_attention_2d_gfx942_long_prefill_hip(params: _UAParams):
             unified_attention_long_prefill_gfx942,
         )
 
+        num_kv_heads = params.k.shape[2]
+        num_items = num_kv_heads * (params.q.shape[0] // 16 + params.num_seqs)
+        num_unsplit, num_segments = num_items, 1
+        if params.num_seqs == 1:
+            # the host knows one sequence's lengths; calls of several
+            # sequences run unsplit
+            num_unsplit, num_segments = _gfx942_long_prefill_hip_plan(
+                int(params.max_seqlen_q),
+                int(params.max_seqlen_k),
+                num_kv_heads,
+                get_num_sms(),
+            )
+            num_unsplit = min(num_unsplit, num_items)
+        num_split = num_items - num_unsplit if num_segments > 1 else 0
+        part = torch.empty(
+            max(1, num_split * num_segments * _GFX942_LONG_PREFILL_HIP_PSTRIDE),
+            dtype=torch.float32,
+            device=params.q.device,
+        )
+        part_rows = torch.empty(
+            max(1, num_split * 128), dtype=torch.int32, device=params.q.device
+        )
         unified_attention_long_prefill_gfx942(
             params.out,
             params.q,
@@ -1315,6 +1408,10 @@ def _unified_attention_2d_gfx942_long_prefill_hip(params: _UAParams):
             params.k_descale,
             params.v_descale,
             params.num_seqs,
+            num_unsplit,
+            num_segments,
+            part,
+            part_rows,
         )
     except Exception as e:  # noqa: BLE001
         _gfx942_long_prefill_hip_failed = True

@@ -22,4 +22,8 @@ def unified_attention_long_prefill_gfx942(
     k_descale: Tensor,
     v_descale: Tensor,
     num_seqs: int,
+    num_unsplit: int,
+    num_segments: int,
+    part: Tensor,
+    part_rows: Tensor,
 ) -> None: ...
