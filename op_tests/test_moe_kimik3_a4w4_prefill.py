@@ -37,9 +37,9 @@ from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 E, TOPK, D, INTER = 896, 16, 3584, 384
 BETA, LBETA = 4.0, 25.0
-# A4W4 tolerance: both activations are rounded to MXFP4, and the kernels round
-# the GEMM1 output to bf16 before its MXFP4 quant, so a few elements land on the
-# other side of an FP4 rounding boundary than in the reference.
+# A4W4 tolerance: both activations are rounded to MXFP4, and the reference
+# quantizes the GEMM1 output from bf16 where the kernels quantize it from fp32,
+# so a few elements land on the other side of an FP4 rounding boundary.
 ATOL, RTOL, TOL_ERR_RATIO, MAX_REL_L2 = 0.05, 0.05, 1e-3, 0.05
 STRIDED_TOKENS, TIER_TOKENS = (2304, 8193), (2049, 3000, 3584)
 SUPPORTED_GFX = ["gfx950"]

@@ -139,11 +139,17 @@ class ExtraMTierTest(unittest.TestCase):
             self.assertEqual(tuned.tuned_token(2500, A4W4), 3000)
 
     def test_shipped_table(self):
-        """The shipped Kimi-K3.1 A4W4 shape has the 3584 tier, its A8W4 shape none."""
+        """The shipped Kimi-K3.1 A4W4 shape has the 3584 tier, its A8W4 and A16W4
+        shapes none."""
         tuned.clear_cache()
         self.assertEqual(tuned.tuned_token(3000, A4W4), 3584)
         self.assertEqual(tuned.tuned_token(3000, A8W4), 4096)
         self.assertEqual(tuned.tuned_token(3600, A4W4), 4096)
+        # same dims as the A4W4 row, other activation dtype (the shipped A16W4
+        # rows): the tier key covers the dtypes, not only the dims
+        for q_a in (dtypes.bf16, dtypes.fp8):
+            shape = A4W4[:5] + (q_a,) + A4W4[6:]
+            self.assertEqual(tuned.tuned_token(3000, shape), 4096, q_a)
         self.assertIn(3584, tuned._all_tiers())
 
     def test_get_2stage_cfgs_runs_the_tier_row(self):

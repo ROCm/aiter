@@ -14,8 +14,8 @@ table.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 The legacy MoE path calls `read_table` and `index_columns` (factored out of its
-`get_cfg_2stages`), `share_default_table`, `share_stage2_fp8_table` and `clear_cache`
-through `moev2_tuned`:
+`get_cfg_2stages`), `share_default_table`, `share_stage2_fp8_table`, `tuned_token` and
+`clear_cache` through `moev2_tuned`:
 changes to them must keep legacy behavior
 (`python tests/moe_dispatch/snapshot.py --check`). Please coordinate any change in this
 module with the moev2 owners (@qli88). See aiter/moev2/README.md.

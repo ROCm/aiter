@@ -422,7 +422,7 @@ class LocalDispatch:
             return paths.DECLINED
         # legacy `fused_moe_2stages` keys its second lookup on the `hidden_states` rows
         token = tuned.tuned_token(
-            preview["hidden_states"].shape[0], args[1:], kwargs["config_file"]
+            preview["hidden_states"].shape[0], args[1:], forced[1]
         )
         where = (args, tuple(kwargs.items()), get_gfx_runtime(), get_cu_num(), token)
         dispatched = self.dispatch(*where, emit=False)
