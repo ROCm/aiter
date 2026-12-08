@@ -414,8 +414,8 @@ jobs:
             bench_dao_ai_${{ matrix.label }}/
           retention-days: 90
 
-  # RDNA3 (aiter-gfx1100): GitHub Actions `container:` so the same job runs on
-  # today's DinD scale set and on kubernetes-mode (the hook starts the job pod).
+  # RDNA3 (aiter-gfx1100): GitHub Actions `container:`; the scale set runs in
+  # kubernetes-mode, so the hook starts the job pod.
   # Do not docker run/exec here: kubernetes-mode has no nested Docker.
   flash_attention_triton_rdna3:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.prechecks.outputs.run_triton == 'true' }}
