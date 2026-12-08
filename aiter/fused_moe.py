@@ -3006,11 +3006,6 @@ def _pt_fp8_flydsl_is_default(
     """
     if gfx != "gfx950" or cu_num != 256 or has_tuned_row or run_1stage:
         return False
-    # Measured against CK 2-stage on 20 untuned shapes: the pair is not reliably
-    # within 2% for a single token at inter_dim >= 2048, nor for 3 to 8 tokens
-    # when inter_dim is not a multiple of 256 (stage 2 on the 128-wide K tile).
-    if (token == 1 and inter_dim >= 2048) or (2 < token <= 8 and inter_dim % 256):
-        return False
     if not (
         q_type == QuantType.per_Token
         and q_dtype_a == dtypes.fp8

@@ -116,7 +116,7 @@ RANKING = (
     # fused_moe_1stage_dict run 1-stage ASM `fmoe` when `token > 16 or inter_dim % 128`;
     # everything else takes the CK branch (fp8 weights, empty kernelName1), except
     # where the FlyDSL `_pt` pair is the default (gfx950 with 256 CUs, up to 16
-    # tokens less two measured exceptions, `_pt_fp8_flydsl_is_default`).
+    # tokens, `_pt_fp8_flydsl_is_default`).
     Entry(
         "fp8_per_token",
         match(quant_type=QuantType.per_Token, w1_dtype=FP8),
