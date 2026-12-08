@@ -151,10 +151,8 @@ def _flydsl_qh64_bf16_decode_supported(
 
 # (max mean KV length, min batch) where the FlyDSL kernel is faster than the
 # KV-split ASM path on MI355X. It runs one CTA per batch, so it needs enough
-# batches to fill the CUs, and more of them as each batch gets longer. Below
-# _FLYDSL_QH64_MIN_KV the two paths are within 2 us, so ASM stays.
-_FLYDSL_QH64_MIN_BATCH = ((256, 16), (640, 96), (1024, 128), (2048, 160))
-_FLYDSL_QH64_MIN_KV = 64
+# batches to fill the CUs, and more of them as each batch gets longer.
+_FLYDSL_QH64_MIN_BATCH = ((256, 1), (512, 16), (1024, 64), (2048, 128), (4096, 160))
 
 
 def _flydsl_qh64_faster(batch: int, kv_capacity: int) -> bool:
@@ -163,7 +161,7 @@ def _flydsl_qh64_faster(batch: int, kv_capacity: int) -> bool:
     if batch <= 0:
         return False
     mean_kv = -(-kv_capacity // batch)
-    return mean_kv >= _FLYDSL_QH64_MIN_KV and any(
+    return any(
         mean_kv <= max_kv and batch >= min_batch
         for max_kv, min_batch in _FLYDSL_QH64_MIN_BATCH
     )

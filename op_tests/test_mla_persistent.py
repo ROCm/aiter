@@ -2183,13 +2183,12 @@ def _qh64_reference(q, kv_buffer, qo_indptr, kv_indptr, kv_indices):
 def _qh64_backend(name):
     # Injects the dispatch table, so each case runs on the named backend
     # whatever the production thresholds are.
-    saved = (aiter.mla._FLYDSL_QH64_MIN_BATCH, aiter.mla._FLYDSL_QH64_MIN_KV)
+    saved = aiter.mla._FLYDSL_QH64_MIN_BATCH
     aiter.mla._FLYDSL_QH64_MIN_BATCH = {"asm": (), "flydsl": ((1 << 62, 1),)}[name]
-    aiter.mla._FLYDSL_QH64_MIN_KV = 0
     try:
         yield
     finally:
-        aiter.mla._FLYDSL_QH64_MIN_BATCH, aiter.mla._FLYDSL_QH64_MIN_KV = saved
+        aiter.mla._FLYDSL_QH64_MIN_BATCH = saved
 
 
 _QH64_BACKENDS = ("asm", "flydsl")
@@ -2378,9 +2377,9 @@ def check_bf16_qh64_dispatch():
     assert case(), "DeepSeek-V4.1-Flash decode (B=192, 640 KV) must use FlyDSL"
     assert case(batch=128, mean_kv=1024)
     assert case(batch=16, mean_kv=128)
+    assert case(batch=1, mean_kv=16)
     assert not case(batch=8, mean_kv=640), "small batch must keep the ASM path"
     assert not case(batch=192, mean_kv=8192), "long KV must keep the ASM path"
-    assert not case(batch=192, mean_kv=16), "very short KV must keep the ASM path"
     assert not case(nhead=128)
     assert not case(q_dtype=dtypes.fp8)
     assert not case(page_size=64)
