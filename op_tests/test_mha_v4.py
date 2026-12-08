@@ -2778,6 +2778,31 @@ def test_mha_v4_hd256_gqa_matches_repeated_kv(recipe):
     assert torch.equal(gqa, mha)
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
+@parametrize("recipe", ["bf16", "mxfp4", "mxfp6", "mxfp8"])
+def test_mha_v4_hd256_addresses_batches_past_4gib(recipe):
+    # 1 GiB of output (and BF16 Q) per batch: batch 4 starts at 4 GiB. Shared K/V keep the
+    # batch-wide K mean and V scale those of one batch.
+    torch.manual_seed(54)
+    batch = 5
+    q = torch.randn((batch, 16384, 128, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 256, 8, 256), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    if recipe == "bf16":
+        formats, scale_modes = (AttentionFormat.BF16,) * 3, {}
+    else:
+        formats, scale_modes = _mx_recipe_args(recipe)
+
+    out = mha_v4(
+        q, k.repeat(batch, 1, 1, 1), v.repeat(batch, 1, 1, 1), *formats, **scale_modes
+    )
+    assert out.nbytes > 2**32
+    for b in (0, batch - 1):
+        alone = mha_v4(q[b : b + 1], k, v, *formats, **scale_modes).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
 # The hd256 BF16 row's own paths: dense-short (under two KV tiles), a single key, a partial
 # last query tile and a long anti-phase run with a partial KV tail.
 _BF16_HD256_SHAPES = _HD256_SHAPES + [
