@@ -473,6 +473,29 @@ def allreduce_add_lamport_gfx1250(
 ) -> None: ...
 
 
+# Lamport one-shot all-reduce of inp fused with AttnRes (attn_res_gluon.attn_res
+# with delta = the all-reduce), on the same inbox; optional operands as pointers.
+@compile_ops(GFX1250_MD_NAME, fc_name="fused_allreduce_attn_res_lamport", develop=True)
+def fused_allreduce_attn_res_lamport_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    blocks: torch.Tensor,
+    norm_weight: torch.Tensor,
+    qk_weight: torch.Tensor,
+    out: torch.Tensor,
+    prefix_ptr: int,
+    ar_out_ptr: int,
+    out_norm_weight_ptr: int,
+    scale_ptr: int,
+    num_blocks: int,
+    block_write_idx: int,
+    eps: float,
+    out_eps: float,
+    quant_max: float,
+    packs_per_thread: int = 0,
+) -> None: ...
+
+
 # Lamport all-reduce of inp, on the same inbox as the fused AR + RMSNorm above:
 # one-shot (fp16/bf16), or with two_shot a reduce-scatter and an all-gather
 # (fp16/bf16/fp32), one lane a pack, or with split in wave groups a step.
