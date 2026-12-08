@@ -145,6 +145,7 @@ else:
     from .ops.moe_op import *
     from .ops.moe_sorting import *
     from .ops.moe_sorting_opus import *
+    from .ops.fused_moe_router import *
     from .ops.moe_mxfp4_aux import *
     from .ops.moe_nvfp4 import NvFp4MoeWeights, moe_nvfp4, uses_fallback  # noqa: F401
     from .ops.mla_sparse_prefill import *
@@ -154,6 +155,7 @@ else:
     from .ops.msa_attention import *
     from .ops.pos_encoding import *
     from .ops.cache import *
+    from .ops.kpool_compress import *
     from .ops.rmsnorm import *
     from .ops.communication import *
     from .ops.rope import *
@@ -173,6 +175,7 @@ else:
     from .ops.gradlib import *
     from .ops.trans_ragged_layout import *
     from .ops.sample import *
+    from .ops.markov_argmax_chain import *
     from .ops.fused_qk_norm_mrope_cache_quant import *
     from .ops.fused_qknorm_idxrqknorm import (  # noqa: F401
         FUSED_QKNORM_IDXRQKNORM_SUPPORTS_FP8_INDEX_Q,
@@ -180,6 +183,7 @@ else:
         fused_qknorm_idxrqknorm,
     )
     from .ops.fused_qk_norm_rope_cache_quant import *
+    from .ops.fused_indexed_gated_residual import *
     from .ops.fused_qk_rmsnorm_group_quant import *
     from .ops.inverse_rope_group_quant import *
     from .ops.groupnorm import *

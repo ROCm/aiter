@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The protocol both layouts share: the control block, the entry ticket, the
-waits and gates, the plan, the GEMM queue, the close and the reduce (phases
-2. to 5. of the package docstring)."""
+"""Native STREAM control state, tile-ready waits, GEMM queues and final reduce."""
 
 from __future__ import annotations
 
@@ -11,7 +9,7 @@ import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import arith, const_expr, range_constexpr, rocdl, tdm_ops
-from flydsl.expr.rocdl import ballot, ds_bpermute, readlane
+from flydsl.expr.rocdl import ballot, readlane
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
@@ -31,7 +29,6 @@ from ..s1f_stage1 import (
     _buffer_atomic_add_ret,
     _i32_lo,
     _now,
-    _store_i64_sys,
     _trap,
     _uniform,
 )
@@ -51,8 +48,6 @@ CTL_CLOSE = 3072  # + 32 * parity: GEMM2 units closed (+1 for the counter reset)
 CTL_QHEAD = 4096  # + 32 * parity: the GEMM work queue head
 # Four N queues fit the unused QHEAD page, without more allocation.
 CTL_G2Q = CTL_QHEAD + 64  # + 128 * parity + 32 * queue (dwords)
-CTL_ERR = 5120  # routes dropped for a full expert slot (never expected)
-CTL_FAIL = 5121  # + wait site: AITER_DMK_NOTRAP's timed-out waits (debug)
 CTL_TALLY = 5248  # + 32 * parity: compact layout, tally CTAs done
 #: compact STREAM: the producers' run-block claim head and the CTAs that
 #: quantized their tokens into the local wire rows (+ 32 * parity each).
@@ -71,17 +66,14 @@ G1_READY = 32
 GATE_STRIDE = 32
 #: Plan replicas: CTA c reads replica c % PLAN_REPS, so a line is read by
 #: G / PLAN_REPS CTAs, not by all of them (32 readers on a line cost ~10 us).
-#: A replica is the experts' row counts: 16 bits each for slots, whose slots
-#: cap an expert at 65535 rows; 32 for compact, whose experts may receive more.
+#: A replica holds one 32-bit row count per expert.
 PLAN_REPS = 128
 
 #: Words between two experts' slot counters: each on its own 128 B line, so
 #: the peers' atomics on different experts do not serialize on one line.
 RUN_STRIDE = 32
 
-#: Arena control region (``slots_ctl``), bytes. ``running[2][EPR_PAD]`` takes the
-#: peers' slot atomics; ``src_done`` / ``comb_flag`` one 256 B line per source,
-#: each array room for the most ranks the kernels admit (one wave of them).
+#: Arena flags have one 256 B line per source, with room for one wave of ranks.
 FLAG_STRIDE = 256
 FLAG_SPAN = WAVE * FLAG_STRIDE
 
@@ -97,10 +89,6 @@ TALLY_CHUNK = 128
 SEG_STRIDE = 32
 N_SREP = 16
 SEG_BITS = 10
-#: LDS compact's dispatch may take out of the GEMM arena on the host's
-#: admission check (the kernel checks against the arena it actually builds;
-#: compact's default GEMM arena is ~70 KB).
-COMPACT_SCRATCH_MAX = 48 << 10
 
 
 def compact_scratch_bytes(*, npes: int, experts_per_rank: int) -> int:
@@ -118,9 +106,6 @@ def compact_scratch_bytes(*, npes: int, experts_per_rank: int) -> int:
 #: launches can be seconds apart (each rank JIT-compiles its own kernel before
 #: its first one), so a peer's late arrival must not look like a hang.
 TIMEOUT_S = 120.0
-#: The same under AITER_DMK_NOTRAP, which counts a timed-out wait and goes on:
-#: a hung protocol then shows up within seconds.
-NOTRAP_TIMEOUT_S = 10.0
 NOW_HZ = 100_000_000  # _now() ticks per second
 #: s_sleep units between a GEMM2 item's g1_ready polls.
 POLL_SLEEP = 32
@@ -128,21 +113,6 @@ POLL_SLEEP = 32
 LEAD_SLEEP = 1
 #: A CTA polls only its own gate line, so a short sleep costs no one.
 GATE_SLEEP = 32
-
-#: Phase stamps per CTA under AITER_DMK_TRACE: start, ticket, produced,
-#: planned, GEMM1 done, GEMM2 done, combine flags seen, end. Slots 24-26 hold
-#: the CTA's GEMM item count, its last item's start and its first GEMM2
-#: item's start; slot 27 CTA 0's every-row-landed time (EARLY).
-TR_N = 30
-TR_ITEMS, TR_LAST_ITEM, TR_FIRST_G2, TR_LANDED = 24, 25, 26, 27
-#: STREAM: a producer CTA's pipeline start and end.
-TR_PROD0, TR_PROD1 = 28, 29
-RT_N = 1024
-
-#: slots' W1 prefetch: the fewest tokens of a step that runs it, and the 16 B
-#: loads each lane keeps in flight.
-PREF_MIN_TOK = 32
-PREF_DEPTH = 8
 
 #: Elements a reduce wave owns per item: 32 lanes x 16.
 RED_ELEMS = WAVE * 16
@@ -164,8 +134,7 @@ def vdst_fence(v):
 
 
 def ctl_arena_bytes(*, npes: int, experts_per_rank: int) -> int:
-    """Bytes of the arena's ``slots_ctl`` region: slot counters, then src_done
-    and comb_flag (``FLAG_SPAN`` apart), then reserved (one line per source)."""
+    """Reserved control prefix, src_done, comb_flag and a line per source."""
     return src_off(experts_per_rank) + 2 * FLAG_SPAN + npes * FLAG_STRIDE
 
 
@@ -287,24 +256,12 @@ def device_fn(f):
 
 @device_fn
 def bind_base(kc):
-    """kc.peer_va / stamp / spin_end / alive / spin_fail."""
-    NOTRAP, TIMEOUT_TICKS, TRACE = kc.NOTRAP, kc.TIMEOUT_TICKS, kc.TRACE
-    TR_BASE, addr_ctl, bid, is_t0 = kc.TR_BASE, kc.addr_ctl, kc.bid, kc.is_t0
-    lane, win_base, win_stride = kc.lane, kc.win_base, kc.win_stride
+    """kc.peer_va / spin_end / alive / spin_fail."""
+    TIMEOUT_TICKS = kc.TIMEOUT_TICKS
+    win_base, win_stride = kc.win_base, kc.win_stride
 
     def peer_va(pe, off):
         return win_base + fx.Int64(pe) * win_stride + fx.Int64(off)
-
-    def stamp(k, value=None):
-        if const_expr(TRACE):  # noqa: SIM102 - preserve DSL staging
-            if is_t0:
-                # Relaxed: a release store would flush L2 per stamp.
-                _store_i64_sys(
-                    addr_ctl
-                    + fx.Int64(TR_BASE * 4)
-                    + fx.Int64(bid * fx.Int32(TR_N * 8) + fx.Int32(k * 8)),
-                    _now() if value is None else value,
-                )
 
     def spin_end():
         return _now() + fx.Int64(TIMEOUT_TICKS)
@@ -313,15 +270,9 @@ def bind_base(kc):
         return fx.Int32((_now() < t_end).select(fx.Int32(1), fx.Int32(0)))
 
     def spin_fail(site):
-        if const_expr(NOTRAP):
-            if lane == fx.Int32(0):
-                comm_ops.atomic_add_agent(
-                    addr_ctl + fx.Int64((CTL_FAIL + site) * 4), fx.Int32(1)
-                )
-        else:
-            _trap()
+        _trap()
 
-    kc.peer_va, kc.stamp, kc.spin_end = peer_va, stamp, spin_end
+    kc.peer_va, kc.spin_end = peer_va, spin_end
     kc.alive, kc.spin_fail = alive, spin_fail
 
 
@@ -329,11 +280,10 @@ def bind_base(kc):
 def start(kc):
     """Entry ticket -> (generation, parity, X1 tag); CTA 0 resets the next
     launch's counters."""
-    COMPACT, EARLY, EPR_CH, EPR_PAD = kc.COMPACT, kc.EARLY, kc.EPR_CH, kc.EPR_PAD
-    G, STREAM, addr_ctl = kc.G, kc.STREAM, kc.addr_ctl
-    bc, bid, is_t0, lane, rsrc_actl = kc.bc, kc.bid, kc.is_t0, kc.lane, kc.rsrc_actl
-    rsrc_ctl, stamp, wave = kc.rsrc_ctl, kc.stamp, kc.wave
-    stamp(0)
+    COMPACT, EARLY = kc.COMPACT, kc.EARLY
+    G, addr_ctl = kc.G, kc.addr_ctl
+    bc, bid, is_t0, lane = kc.bc, kc.bid, kc.is_t0, kc.lane
+    rsrc_ctl, wave = kc.rsrc_ctl, kc.wave
 
     # ---- entry ticket (u64) -> generation, parity ----
     # CTA b takes its ticket on counter b % N_TICKET, which G / N_TICKET
@@ -367,21 +317,11 @@ def start(kc):
     par = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(4))))
     tag16 = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(16))))
     other = fx.Int32(1) - par
-    stamp(1)
     # ---- CTA 0: reset the next launch's counters ----
     # The peers' slot atomics of the next launch land in
     # running[other] only after this rank's close, which counts this
     # reset as one unit once its stores have retired.
     if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
-        if const_expr(not COMPACT):
-            for j in range_constexpr(EPR_CH):
-                buffer_store(
-                    fx.Int32(0),
-                    rsrc_actl,
-                    (other * fx.Int32(EPR_PAD) + lane + fx.Int32(j * WAVE))
-                    * fx.Int32(RUN_STRIDE),
-                    cache_modifier=SCOPE_SYS,
-                )
         # Lane 3 resets the tally (compact) or reserved (EARLY) count.
         if lane < fx.Int32(4 if (COMPACT or EARLY) else 3):
             buffer_store(
@@ -396,31 +336,29 @@ def start(kc):
                 + other * fx.Int32(32),
                 cache_modifier=SCOPE_DEV,
             )
-        if const_expr(STREAM and kc.XQ):  # noqa: SIM102 - preserve DSL staging
-            if lane < fx.Int32(kc.NXCC):
-                buffer_store(
-                    fx.Int32(0),
-                    rsrc_ctl,
-                    fx.Int32(CTL_XQ) + other * fx.Int32(XQ_PAR) + lane * fx.Int32(32),
-                    cache_modifier=SCOPE_DEV,
-                )
-        if const_expr(STREAM and int(getattr(kc, 'G2_NQUEUES', 1)) == 4):
-            if lane < fx.Int32(4):
-                buffer_store(
-                    fx.Int32(0), rsrc_ctl,
-                    fx.Int32(CTL_G2Q) + other * fx.Int32(128)
-                    + lane * fx.Int32(32), cache_modifier=SCOPE_DEV,
-                )
-        if const_expr(STREAM):  # noqa: SIM102 - preserve DSL staging
-            if lane < fx.Int32(2):
-                buffer_store(
-                    fx.Int32(0),
-                    rsrc_ctl,
-                    fx.Int32(CTL_PHEAD)
-                    + lane * fx.Int32(CTL_QDONE - CTL_PHEAD)
-                    + other * fx.Int32(32),
-                    cache_modifier=SCOPE_DEV,
-                )
+        if lane < fx.Int32(kc.NXCC):
+            buffer_store(
+                fx.Int32(0),
+                rsrc_ctl,
+                fx.Int32(CTL_XQ) + other * fx.Int32(XQ_PAR) + lane * fx.Int32(32),
+                cache_modifier=SCOPE_DEV,
+            )
+        if lane < fx.Int32(4):
+            buffer_store(
+                fx.Int32(0),
+                rsrc_ctl,
+                fx.Int32(CTL_G2Q) + other * fx.Int32(128) + lane * fx.Int32(32),
+                cache_modifier=SCOPE_DEV,
+            )
+        if lane < fx.Int32(2):
+            buffer_store(
+                fx.Int32(0),
+                rsrc_ctl,
+                fx.Int32(CTL_PHEAD)
+                + lane * fx.Int32(CTL_QDONE - CTL_PHEAD)
+                + other * fx.Int32(32),
+                cache_modifier=SCOPE_DEV,
+            )
         rocdl.s_wait_storecnt(0)
     return gen, par, tag16
 
@@ -429,13 +367,12 @@ def start(kc):
 def bind_protocol(kc):
     """kc.poll_peer_flags / open_gates / wait_gate and the plan's
     lead_plan_lds / lead_plan_replicas / follower_plan (after start)."""
-    COMPACT, EPR, EPR_CH, G = kc.COMPACT, kc.EPR, kc.EPR_CH, kc.G
-    PLAN_SLOT, PLAN_TAG, PLAN_W, REP_W = kc.PLAN_SLOT, kc.PLAN_TAG, kc.PLAN_W, kc.REP_W
+    EPR, EPR_CH, G = kc.EPR, kc.EPR_CH, kc.G
+    PLAN_SLOT, PLAN_W, REP_W = kc.PLAN_SLOT, kc.PLAN_W, kc.REP_W
     TM, alive, bc, bid, gen, lane = kc.TM, kc.alive, kc.bc, kc.bid, kc.gen, kc.lane
-    lds_cnt, lds_end, lds_rows, npes = kc.lds_cnt, kc.lds_end, kc.lds_rows, kc.npes
-    PACK = kc.STREAM
+    lds_cnt, lds_end, npes = kc.lds_cnt, kc.lds_end, kc.npes
     rsrc_actl, rsrc_ctl, spin_end = kc.rsrc_actl, kc.rsrc_ctl, kc.spin_end
-    spin_fail, stamp, wave = kc.spin_fail, kc.stamp, kc.wave
+    spin_fail, wave = kc.spin_fail, kc.wave
 
     def poll_peer_flags(flag_off, site):
         src = fx.Int32((lane < fx.Int32(npes)).select(lane, fx.Int32(0)))
@@ -482,31 +419,10 @@ def bind_protocol(kc):
         (dword e = cnt(e)), slots' packed two per dword (dword w =
         cnt(2w) | cnt(2w + 1) << 16, built by bpermute)."""
         plan_from_counts(cnts)
-        if const_expr(COMPACT):
-            for j in range_constexpr(EPR_CH):
-                comm_ops.store_i32_lds(
-                    fx.Int64(lds_cnt + (lane + fx.Int32(j * WAVE)) * fx.Int32(4)),
-                    cnts[j],
-                )
-            return
-        for j2 in range_constexpr(EPR_CH // 2 if EPR_CH > 1 else 1):
-            w_ = lane + fx.Int32(j2 * WAVE)
-            lo_e = w_ * fx.Int32(2)
-            hi_e = lo_e + fx.Int32(1)
-            lo = fx.Int32(0)
-            hi = fx.Int32(0)
-            for j in range_constexpr(EPR_CH):
-                src_lo = (lo_e - fx.Int32(j * WAVE)) & fx.Int32(WAVE - 1)
-                src_hi = (hi_e - fx.Int32(j * WAVE)) & fx.Int32(WAVE - 1)
-                v_lo = fx.Int32(ds_bpermute(T.i32, src_lo * fx.Int32(4), cnts[j]))
-                v_hi = fx.Int32(ds_bpermute(T.i32, src_hi * fx.Int32(4), cnts[j]))
-                in_lo = (lo_e >= fx.Int32(j * WAVE)) & (lo_e < fx.Int32((j + 1) * WAVE))
-                in_hi = (hi_e >= fx.Int32(j * WAVE)) & (hi_e < fx.Int32((j + 1) * WAVE))
-                lo = fx.Int32(in_lo.select(v_lo, lo))
-                hi = fx.Int32(in_hi.select(v_hi, hi))
+        for j in range_constexpr(EPR_CH):
             comm_ops.store_i32_lds(
-                fx.Int64(lds_cnt + w_ * fx.Int32(4)),
-                lo | (hi << fx.Int32(16)),
+                fx.Int64(lds_cnt + (lane + fx.Int32(j * WAVE)) * fx.Int32(4)),
+                cnts[j],
             )
 
     def lead_plan_replicas():
@@ -526,39 +442,12 @@ def bind_protocol(kc):
                 wave * fx.Int32(PLAN_REPS // 4) + fx.Int32(c)
             ) * fx.Int32(PLAN_SLOT)
             for j2 in range_constexpr(len(pk)):
-                if const_expr(PLAN_TAG):
-                    buffer_store(
-                        fx.Vector.from_elements([pk[j2], gen], dtype=fx.Int32),
-                        rsrc_ctl,
-                        slot_w + (fx.Int32(j2 * WAVE) + lane) * fx.Int32(2),
-                        cache_modifier=SCOPE_DEV,
-                    )
-                else:
-                    buffer_store(
-                        pk[j2],
-                        rsrc_ctl,
-                        slot_w + fx.Int32(j2 * WAVE) + lane,
-                        cache_modifier=SCOPE_DEV,
-                    )
-
-    def load_tagged_replica(slot_w):
-        """PLAN_TAG: (packed counts, all tags == gen) of one replica."""
-        pkw, ok = [], fx.Int32(1)
-        for j2 in range_constexpr(EPR_CH // 2 if EPR_CH > 1 else 1):
-            vv = fx.Vector(
-                buffer_load(
+                buffer_store(
+                    pk[j2],
                     rsrc_ctl,
-                    slot_w + (fx.Int32(j2 * WAVE) + lane) * fx.Int32(2),
-                    vec_width=2,
-                    dtype=T.i32,
-                    cache_modifier=SCOPE_DEV | (1 << 31),
+                    slot_w + fx.Int32(j2 * WAVE) + lane,
+                    cache_modifier=SCOPE_DEV,
                 )
-            )
-            pkw.append(fx.Int32(vv[0]))
-            ok = ok & fx.Int32(
-                (fx.Int32(vv[1]) == gen).select(fx.Int32(1), fx.Int32(0))
-            )
-        return pkw, ok
 
     def follower_plan(gate_w, site):
         """Wave 0 of every other CTA: once its gate opens, its LDS plan
@@ -566,53 +455,17 @@ def bind_protocol(kc):
         slot_w = fx.Int32(PLAN_W) + (bid & fx.Int32(PLAN_REPS - 1)) * fx.Int32(
             PLAN_SLOT
         )
-        if const_expr(PLAN_TAG):
-            _, ok = load_tagged_replica(slot_w)
-            bad = fx.Int32(ballot(T.i32, ok == fx.Int32(0)))
-            t_end = spin_end()
-            live = fx.Int32(1)
-            while (bad != fx.Int32(0)) & (live != fx.Int32(0)):
-                fx.rocdl.s_sleep(GATE_SLEEP)
-                _, ok = load_tagged_replica(slot_w)
-                bad = fx.Int32(ballot(T.i32, ok == fx.Int32(0)))
-                live = alive(t_end)
-            if bad != fx.Int32(0):
-                spin_fail(site)
-            stamp(9)
-            pkw, _ = load_tagged_replica(slot_w)
-        else:
-            wait_gate(gate_w, GATE_STRIDE, site)
-            stamp(9)
-            pkw = []
-            for j2 in range_constexpr(REP_W):
-                pkw.append(_load_i32_dev(rsrc_ctl, slot_w + fx.Int32(j2 * WAVE) + lane))
-        if const_expr(COMPACT):
-            # One count per dword: expert e = lane + 32 j is dword e.
-            cnts = [
-                fx.Int32(
-                    (lane + fx.Int32(j * WAVE) < fx.Int32(EPR)).select(
-                        pkw[j], fx.Int32(0)
-                    )
-                )
-                for j in range_constexpr(EPR_CH)
-            ]
-            plan_from_counts(cnts)
-            return
-        # Unpack: expert e = lane + 32 j sits in dword e / 2.
-        cnts = []
-        for j in range_constexpr(EPR_CH):
-            e_ = lane + fx.Int32(j * WAVE)
-            w_ = e_ >> fx.Int32(1)
-            j2 = j // 2
-            src = (w_ - fx.Int32(j2 * WAVE)) & fx.Int32(WAVE - 1)
-            d_ = fx.Int32(ds_bpermute(T.i32, src * fx.Int32(4), pkw[j2]))
-            c_ = fx.Int32(
-                ((e_ & fx.Int32(1)) == fx.Int32(0)).select(
-                    d_ & fx.Int32(0xFFFF),
-                    (d_ >> fx.Int32(16)) & fx.Int32(0xFFFF),
-                )
+        wait_gate(gate_w, GATE_STRIDE, site)
+        pkw = []
+        for j2 in range_constexpr(REP_W):
+            pkw.append(_load_i32_dev(rsrc_ctl, slot_w + fx.Int32(j2 * WAVE) + lane))
+        # One count per dword: expert e = lane + 32 j is dword e.
+        cnts = [
+            fx.Int32(
+                (lane + fx.Int32(j * WAVE) < fx.Int32(EPR)).select(pkw[j], fx.Int32(0))
             )
-            cnts.append(fx.Int32((e_ < fx.Int32(EPR)).select(c_, fx.Int32(0))))
+            for j in range_constexpr(EPR_CH)
+        ]
         plan_from_counts(cnts)
 
     def plan_from_counts(cnts):
@@ -624,15 +477,11 @@ def bind_protocol(kc):
             c_ = cnts[j]
             mt = (c_ + fx.Int32(TM - 1)) // fx.Int32(TM)
             incl = _wave32_inclusive_scan_i32(mt, lane) + carry
-            if const_expr(PACK):
-                # end << 8 | (rows of the last m-tile - 1).
-                comm_ops.store_i32_lds(
-                    fx.Int64(lds_end + e_ * fx.Int32(4)),
-                    (incl << fx.Int32(8)) | ((c_ - fx.Int32(1)) & fx.Int32(TM - 1)),
-                )
-            else:
-                comm_ops.store_i32_lds(fx.Int64(lds_end + e_ * fx.Int32(4)), incl)
-                comm_ops.store_i32_lds(fx.Int64(lds_rows + e_ * fx.Int32(4)), c_)
+            # end << 8 | (rows of the last m-tile - 1).
+            comm_ops.store_i32_lds(
+                fx.Int64(lds_end + e_ * fx.Int32(4)),
+                (incl << fx.Int32(8)) | ((c_ - fx.Int32(1)) & fx.Int32(TM - 1)),
+            )
             carry = _uniform(readlane(T.i32, arith.unwrap(incl), WAVE - 1))
         if lane == fx.Int32(0):
             comm_ops.store_i32_lds(fx.Int64(bc + fx.Int32(8)), carry)
@@ -643,47 +492,12 @@ def bind_protocol(kc):
 
 
 @device_fn
-def publish_produced(kc, n_mine, n_routes):
-    """Once every route of this rank is in place, tell every destination
-    (``src_done``)."""
-    SRC_OFF, addr_ctl, bid, gen, lane = kc.SRC_OFF, kc.addr_ctl, kc.bid, kc.gen, kc.lane
-    npes, off_ctl, par, peer_va, rank = kc.npes, kc.off_ctl, kc.par, kc.peer_va, kc.rank
-    stamp, wave = kc.stamp, kc.wave
-    # Publish once this rank's last token has every route in place:
-    # the stores above retire (SCOPE_SYS) before the count, and the
-    # wave completing the count stores gen into every destination.
-    rocdl.s_wait_storecnt(0)
-    stamp(11)
-    done_before = fx.Int32(0)
-    if (n_mine > fx.Int32(0)) & (lane == fx.Int32(0)):
-        done_before = fx.Int32(
-            comm_ops.atomic_add_agent(
-                addr_ctl + fx.Int64(CTL_PROD * 4) + fx.Int64(par) * 128, n_mine
-            )
-        )
-    done_before = _uniform(readlane(T.i32, arith.unwrap(done_before), 0))
-    last = (n_mine > fx.Int32(0)) & (done_before + n_mine == n_routes)
-    last = last | (
-        (n_routes == fx.Int32(0)) & (bid == fx.Int32(0)) & (wave == fx.Int32(0))
-    )
-    if last & (lane < fx.Int32(npes)):
-        comm_ops.store_i32_global_system_monotonic(
-            peer_va(lane, off_ctl) + fx.Int64(SRC_OFF + rank * FLAG_STRIDE),
-            gen,
-        )
-
-
-@device_fn
 def plan(kc):
     """2. PLAN: every CTA's LDS plan; returns the m-tile count."""
-    CAP, COMPACT, EARLY, EPR, EPR_CH = kc.CAP, kc.COMPACT, kc.EARLY, kc.EPR, kc.EPR_CH
-    EPR_PAD, GATE_P, GATE_R, GATE_S = kc.EPR_PAD, kc.GATE_P, kc.GATE_R, kc.GATE_S
-    PLAN_TAG, RS_OFF, SRC_OFF, STREAM = kc.PLAN_TAG, kc.RS_OFF, kc.SRC_OFF, kc.STREAM
+    COMPACT = kc.COMPACT
+    GATE_P, GATE_S = kc.GATE_P, kc.GATE_S
     bc = kc.bc
-    bid, follower_plan, lane = kc.bid, kc.follower_plan, kc.lane
-    lead_plan_lds, lead_plan_replicas = kc.lead_plan_lds, kc.lead_plan_replicas
-    open_gates, par, poll_peer_flags = kc.open_gates, kc.par, kc.poll_peer_flags
-    rsrc_actl, stamp, wave = kc.rsrc_actl, kc.stamp, kc.wave
+    bid, follower_plan, wave = kc.bid, kc.follower_plan, kc.wave
     # ======================== 2. PLAN ========================
     # CTA 0 alone polls the peers' src_done (hundreds of CTAs polling
     # the same uncached lines starve every access queued behind them).
@@ -693,52 +507,7 @@ def plan(kc):
     # gate opened here only tells GEMM1's A owners the rows landed.
     # STREAM has no rows-landed gate: GEMM items wait on their tiles' flags.
     if bid == fx.Int32(0):
-        if const_expr(COMPACT):
-            if const_expr(not STREAM):  # noqa: SIM102 - preserve DSL staging
-                if wave == fx.Int32(0):
-                    poll_peer_flags(SRC_OFF, 2)
-                    stamp(14)
-                    open_gates(GATE_P, GATE_STRIDE)
-                    stamp(17)
-        else:
-            if wave == fx.Int32(0):
-                # EARLY: the counters are final once every source
-                # reserved; the rows-landed gate opens further down.
-                poll_peer_flags(RS_OFF if EARLY else SRC_OFF, 2)
-                stamp(14)
-                cnts = []
-                for j in range_constexpr(EPR_CH):
-                    e_ = lane + fx.Int32(j * WAVE)
-                    c_ = _load_i32_sys(
-                        rsrc_actl,
-                        (par * fx.Int32(EPR_PAD) + e_) * fx.Int32(RUN_STRIDE),
-                        volatile=False,
-                    )
-                    c_ = fx.Int32((c_ > fx.Int32(CAP)).select(fx.Int32(CAP), c_))
-                    c_ = fx.Int32((e_ < fx.Int32(EPR)).select(c_, fx.Int32(0)))
-                    cnts.append(c_)
-                lead_plan_lds(cnts)
-            rocdl.s_wait_dscnt(0)
-            rocdl.s_barrier_signal(-1)
-            rocdl.s_barrier_wait(-1)
-            stamp(15)
-            # Every wave of CTA 0 writes a quarter of the replicas; wave
-            # 0 then opens the gates (tagged replicas need none).
-            lead_plan_replicas()
-            if const_expr(not PLAN_TAG):
-                rocdl.s_wait_storecnt(0)
-            rocdl.s_barrier_signal(-1)
-            rocdl.s_barrier_wait(-1)
-            stamp(16)
-            if const_expr(not PLAN_TAG):  # noqa: SIM102 - preserve DSL staging
-                if wave == fx.Int32(0):
-                    open_gates(GATE_P, GATE_STRIDE)
-            stamp(17)
-            if const_expr(EARLY):  # noqa: SIM102 - preserve DSL staging
-                if wave == fx.Int32(0):
-                    poll_peer_flags(SRC_OFF, 2)
-                    stamp(TR_LANDED)
-                    open_gates(GATE_R, GATE_STRIDE)
+        pass
     else:
         if wave == fx.Int32(0):
             follower_plan(GATE_S if COMPACT else GATE_P, 3)
@@ -746,7 +515,6 @@ def plan(kc):
     rocdl.s_barrier_signal(-1)
     rocdl.s_barrier_wait(-1)
     n_mt = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(8))))
-    stamp(3)
     return n_mt
 
 
@@ -754,39 +522,36 @@ def plan(kc):
 def gemm_queue(kc, n_mt):
     """3./4. the GEMM1 then GEMM2 items; returns (this CTA's GEMM2 units,
     the rank's total units)."""
-    COMPACT, DEFER_SC, EARLY, EPR = kc.COMPACT, kc.DEFER_SC, kc.EARLY, kc.EPR
+    COMPACT, DEFER_SC, EPR = kc.COMPACT, kc.DEFER_SC, kc.EPR
     SCATTER_ASYNC = kc.SCATTER_ASYNC
     EPR_CH, G, GATE_P, GATE_R, H = kc.EPR_CH, kc.G, kc.GATE_P, kc.GATE_R, kc.H
     MT_PER_E, N1, NT1, NT2 = kc.MT_PER_E, kc.N1, kc.NT1, kc.NT2
-    POLL_SL, TM, TRACE, addr_ctl = kc.POLL_SL, kc.TM, kc.TRACE, kc.addr_ctl
+    POLL_SL, TM, addr_ctl = kc.POLL_SL, kc.TM, kc.addr_ctl
     alive, arg_a2, arg_a2_scale = kc.alive, kc.arg_a2, kc.arg_a2_scale
     arg_disp, arg_disp_scale, arg_rowmap = kc.arg_disp, kc.arg_disp_scale, kc.arg_rowmap
     arg_w1, arg_w1_scale, arg_w2 = kc.arg_w1, kc.arg_w1_scale, kc.arg_w2
     arg_w2_scale, bc, bid = kc.arg_w2_scale, kc.bc, kc.bid
     f32_swiglu_limit, g1_task, g2_task = kc.f32_swiglu_limit, kc.g1_task, kc.g2_task
     gen, i32_rows, is_t0, lane = kc.gen, kc.i32_rows, kc.is_t0, kc.lane
-    lds_end, lds_rows, meta1_holder = kc.lds_end, kc.lds_rows, kc.meta1_holder
+    lds_end, meta1_holder = kc.lds_end, kc.meta1_holder
     # STREAM packs each expert's last m-tile rows into its plan end.
     PSH = 8 if kc.STREAM else 0
     meta2_holder, par, ready1_holder = kc.meta2_holder, kc.par, kc.ready1_holder
     ready2_holder, rsrc_ctl, spin_end = kc.ready2_holder, kc.rsrc_ctl, kc.spin_end
-    spin_fail, stamp, wait_gate = kc.spin_fail, kc.stamp, kc.wait_gate
+    spin_fail, wait_gate = kc.spin_fail, kc.wait_gate
     STREAM, npes = kc.STREAM, kc.npes
-    if const_expr(STREAM):
-        P, SUB, TILE_CAP = kc.P, kc.SUB, kc.TILE_CAP
-        is_prod, peer_va, rank = kc.is_prod, kc.peer_va, kc.rank
-        rsrc_flag = create_buffer_resource_from_addr(
-            peer_va(rank, kc.FLAG_OFF), num_records_bytes=TILE_CAP * FLAG_STRIDE
-        )
-        rsrc_tsrc = create_buffer_resource_from_addr(
-            kc.addr_tsrc, num_records_bytes=TILE_CAP * 4
-        )
-        # Lane (flag tile j of the m-tile, source s): j * npes + s.
-        f_sub = lane // fx.Int32(npes)
-        f_src = lane - f_sub * fx.Int32(npes)
-        f_on = lane < fx.Int32(SUB * npes)
-    else:
-        P = 0
+    SUB, TILE_CAP = kc.SUB, kc.TILE_CAP
+    peer_va, rank = kc.peer_va, kc.rank
+    rsrc_flag = create_buffer_resource_from_addr(
+        peer_va(rank, kc.FLAG_OFF), num_records_bytes=TILE_CAP * FLAG_STRIDE
+    )
+    rsrc_tsrc = create_buffer_resource_from_addr(
+        kc.addr_tsrc, num_records_bytes=TILE_CAP * 4
+    )
+    # Lane (flag tile j of the m-tile, source s): j * npes + s.
+    f_sub = lane // fx.Int32(npes)
+    f_src = lane - f_sub * fx.Int32(npes)
+    f_on = lane < fx.Int32(SUB * npes)
 
     def wait_tiles(i):
         """STREAM: every source with rows in plan m-tile i's flag tiles has
@@ -854,34 +619,29 @@ def gemm_queue(kc, n_mt):
         ) >> fx.Int32(PSH)
         prev = _uniform(fx.Int32((e_ > fx.Int32(0)).select(prev, fx.Int32(0))))
         jt = i - prev
-        if const_expr(PSH):
-            pk = _uniform(
-                fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_end + e_ * fx.Int32(4))))
+        pk = _uniform(
+            fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_end + e_ * fx.Int32(4))))
+        )
+        if const_expr(queue_item is not None):
+            # One existing inclusive-end scan selects the expert. The
+            # linear queue interval of that expert has item_nt entries
+            # per M tile; no empty expert can contain a legal item.
+            assert STREAM and COMPACT and item_nt in (2, 7) and item_group == 32
+            relative = queue_item - prev * fx.Int32(item_nt)
+            block = relative // fx.Int32(item_group * item_nt)
+            base = prev + block * fx.Int32(item_group)
+            size = (pk >> fx.Int32(PSH)) - base
+            size = fx.Int32(
+                (size > fx.Int32(item_group)).select(fx.Int32(item_group), size)
             )
-            if const_expr(queue_item is not None):
-                # One existing inclusive-end scan selects the expert. The
-                # linear queue interval of that expert has item_nt entries
-                # per M tile; no empty expert can contain a legal item.
-                assert STREAM and COMPACT and item_nt in (2, 7) and item_group == 32
-                relative = queue_item - prev * fx.Int32(item_nt)
-                block = relative // fx.Int32(item_group * item_nt)
-                base = prev + block * fx.Int32(item_group)
-                size = (pk >> fx.Int32(PSH)) - base
-                size = fx.Int32((size > fx.Int32(item_group)).select(fx.Int32(item_group), size))
-                remainder = relative - block * fx.Int32(item_group * item_nt)
-                item_n = remainder // size
-                i = base + remainder - item_n * size
-            rows = fx.Int32(
-                (i == (pk >> fx.Int32(PSH)) - fx.Int32(1)).select(
-                    (pk & fx.Int32(TM - 1)) + fx.Int32(1), fx.Int32(TM)
-                )
+            remainder = relative - block * fx.Int32(item_group * item_nt)
+            item_n = remainder // size
+            i = base + remainder - item_n * size
+        rows = fx.Int32(
+            (i == (pk >> fx.Int32(PSH)) - fx.Int32(1)).select(
+                (pk & fx.Int32(TM - 1)) + fx.Int32(1), fx.Int32(TM)
             )
-        else:
-            cnt = _uniform(
-                fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_rows + e_ * fx.Int32(4))))
-            )
-            rows = cnt - jt * fx.Int32(TM)
-            rows = fx.Int32((rows > fx.Int32(TM)).select(fx.Int32(TM), rows))
+        )
         # Compact: experts start on a tile, so plan m-tile i is GEMM
         # m-tile i; slots: expert e's tiles start at e * MT_PER_E.
         gidx = i if COMPACT else e_ * fx.Int32(MT_PER_E) + jt
@@ -908,215 +668,99 @@ def gemm_queue(kc, n_mt):
 
     total_units = n_mt * fx.Int32(NT2) + fx.Int32(1)
 
-    # ================== 3./4. GEMM1 then GEMM2 items ==================
-    # One queue: every GEMM1 item (m-major), then every GEMM2 item. A
-    # CTA's first item is static (its block id); each later one comes
-    # from one agent claim, issued before the current item's body and
-    # resolved after it. All GEMM1 items are claimed before any GEMM2
-    # item, so a GEMM2 item waits only on GEMM1 items already running.
-    U1 = n_mt * fx.Int32(NT1)
-    U = U1 + n_mt * fx.Int32(NT2)
+    # XCC-local GEMM1 queues feed four GEMM2 N queues over ready M tiles.
     bc_next = fx.Int64(bc + fx.Int32(12))
-    # STREAM: the producers (CTAs 1..P) are still shipping rows when the
-    # queue starts, so the other CTAs take the static items and a producer
-    # joins with a claim.
-    SQ = G - P
-    u = bid
     # STREAM: both queues start at the shared-first experts' m-tiles, whose
     # rows the producers ship first (and never leave the rank).
-    if const_expr(STREAM and kc.SF):
-        m_sh = _uniform(
-            fx.Int32(
-                comm_ops.load_i32_lds(
-                    fx.Int64(lds_end + fx.Int32((EPR - 1 - kc.SF) * 4))
-                )
-            )
-            >> fx.Int32(PSH)
+    m_sh = _uniform(
+        fx.Int32(
+            comm_ops.load_i32_lds(fx.Int64(lds_end + fx.Int32((EPR - 1 - kc.SF) * 4)))
         )
-        m_sh = fx.Int32((m_sh >= n_mt).select(fx.Int32(0), m_sh))
-
-    def order(w, NT, GM):
-        # S1F's order: GM m-tiles a group, m fastest inside, so the items
-        # running at once share a weight slice.
-        if const_expr(GM <= 1):
-            m = w // fx.Int32(NT)
-            n = w - m * fx.Int32(NT)
-        else:
-            k = w // fx.Int32(GM * NT)
-            base = k * fx.Int32(GM)
-            gsz = n_mt - base
-            gsz = fx.Int32((gsz > fx.Int32(GM)).select(fx.Int32(GM), gsz))
-            r = w - k * fx.Int32(GM * NT)
-            n = r // gsz
-            m = base + r - n * gsz
-        return m, n
-
-    def rot(i):
-        if const_expr(STREAM and kc.SF):
-            j = i + m_sh
-            return fx.Int32((j >= n_mt).select(j - n_mt, j))
-        return i
+        >> fx.Int32(PSH)
+    )
+    m_sh = fx.Int32((m_sh >= n_mt).select(fx.Int32(0), m_sh))
 
     def order_expert(w, NT, GM):
         # Rotate queue coordinates at the same shared-expert boundary as
         # rot(). Reorder only inside each nonempty expert's own interval.
         assert NT in (2, 7) and GM == 32
-        physical = w
-        if const_expr(STREAM and kc.SF):
-            physical = w + m_sh * fx.Int32(NT)
-            bound = n_mt * fx.Int32(NT)
-            physical = fx.Int32((physical >= bound).select(physical - bound, physical))
+        physical = w + m_sh * fx.Int32(NT)
+        bound = n_mt * fx.Int32(NT)
+        physical = fx.Int32((physical >= bound).select(physical - bound, physical))
         seed_m = physical // fx.Int32(NT)
         return decode_mtile(seed_m, queue_item=physical, item_nt=NT, item_group=GM)
 
     XQ = bool(STREAM and kc.XQ)
-    G1_EXPERT_ORDER = bool(getattr(kc, 'G1_EXPERT_ORDER', False))
-    G2_EXPERT_ORDER = bool(getattr(kc, 'G2_EXPERT_ORDER', False))
-    if const_expr(G1_EXPERT_ORDER or G2_EXPERT_ORDER):
-        assert XQ and STREAM and COMPACT and TM == 128 and EPR == 65
-        assert G == 512 and NT1 == 16 and NT2 == 28 and kc.GMX == kc.GM2 == 32
-        assert int(getattr(kc, 'G2_NQUEUES', 1)) == 4
-        assert bool(getattr(kc, 'G2_BOOTSTRAP_G1', False))
-        assert kc.READY_MIX == 0 and DEFER_SC and not SCATTER_ASYNC
-    ROLE_G2_PER_XCC = int(getattr(kc, "ROLE_G2_PER_XCC", 0))
-    ROLE_G1_HELP_G2 = int(getattr(kc, "ROLE_G1_HELP_G2", 0))
-    G2_BOOTSTRAP_G1 = bool(getattr(kc, 'G2_BOOTSTRAP_G1', False))
-    if const_expr(G2_BOOTSTRAP_G1):
-        assert XQ and ROLE_G2_PER_XCC == 32 and ROLE_G1_HELP_G2 == 1
-        assert kc.READY_MIX == 0 and DEFER_SC and not SCATTER_ASYNC
-    if const_expr(ROLE_G2_PER_XCC):
-        assert (XQ and DEFER_SC and not SCATTER_ASYNC and G == 512 and TM == 128
-                and NT1 == 16 and NT2 == 28 and kc.READY_MIX == 0
-                and ROLE_G2_PER_XCC in (24, 32) and ROLE_G1_HELP_G2 in (0, 1))
-    role_g2 = ((bid >> fx.Int32(3)) < fx.Int32(ROLE_G2_PER_XCC)
-               if ROLE_G2_PER_XCC else fx.Boolean(False))
-    G2_NQUEUES = int(getattr(kc, 'G2_NQUEUES', 1))
-    if const_expr(G2_NQUEUES != 1):
-        assert G2_NQUEUES == 4 and XQ and NT2 == 28 and G2_BOOTSTRAP_G1
-        assert ROLE_G2_PER_XCC == 32 and ROLE_G1_HELP_G2 == 1
-        assert kc.READY_MIX == 0 and DEFER_SC and not SCATTER_ASYNC
-    G2_ROWMAP_AFTER_READY = bool(getattr(kc, 'G2_ROWMAP_AFTER_READY', False))
-    if const_expr(G2_ROWMAP_AFTER_READY):
-        assert STREAM and G2_NQUEUES == 4 and G2_BOOTSTRAP_G1
-        assert TM == 128 and EPR == 65 and DEFER_SC and not SCATTER_ASYNC
-    G2_QUEUE_JOIN_FUSED = bool(getattr(kc, 'G2_QUEUE_JOIN_FUSED', False))
-    if const_expr(G2_QUEUE_JOIN_FUSED):
-        assert XQ and STREAM and COMPACT and G2_BOOTSTRAP_G1
-        assert G2_NQUEUES == 4 and kc.READY_MIX == 0
-        assert ROLE_G2_PER_XCC == 32 and ROLE_G1_HELP_G2 == 1
-        assert DEFER_SC and not SCATTER_ASYNC and G == 512 and TM == 128 and EPR == 65
+    assert XQ and STREAM and COMPACT and TM == 128 and EPR == 65
+    assert G == 512 and NT1 == 16 and NT2 == 28 and kc.GMX == kc.GM2 == 32
+    assert kc.READY_MIX == 0 and DEFER_SC and not SCATTER_ASYNC
+    ROLE_G2_PER_XCC = kc.ROLE_G2_PER_XCC
+    ROLE_G1_HELP_G2 = kc.ROLE_G1_HELP_G2
+    G2_BOOTSTRAP_G1 = kc.G2_BOOTSTRAP_G1
+    assert XQ and ROLE_G2_PER_XCC == 32 and ROLE_G1_HELP_G2 == 1
+    role_g2 = (
+        (bid >> fx.Int32(3)) < fx.Int32(ROLE_G2_PER_XCC)
+        if ROLE_G2_PER_XCC
+        else fx.Boolean(False)
+    )
+    G2_NQUEUES = kc.G2_NQUEUES
+    assert G2_NQUEUES == 4 and XQ and NT2 == 28 and G2_BOOTSTRAP_G1
+    G2_QUEUE_JOIN_FUSED = kc.G2_QUEUE_JOIN_FUSED
     G2_ITEMS_PER_M = NT2 // G2_NQUEUES
-    g2_queue = ((bid & fx.Int32(7)) >> fx.Int32(1)
-                if G2_NQUEUES == 4 else fx.Int32(0))
-    MIX = int(kc.READY_MIX) if XQ else 0
-    MIX_BURST = int(kc.READY_BURST) if XQ else 1
-    q_head = fx.Int32(CTL_QHEAD * 4) + par * fx.Int32(128)
-    if const_expr(G2_NQUEUES == 4):
-        q_head = (fx.Int32(CTL_G2Q * 4) + par * fx.Int32(512)
-                  + g2_queue * fx.Int32(128))
-    if const_expr(XQ):
-        # GEMM1 by XCC: XCC x runs n-tiles x, x + NXCC, ... of every m-tile,
-        # so the m-tiles of one expert read each W1 slice through one L2.
-        # Workgroups go to the XCCs round-robin (workgroup b runs on XCC
-        # (b + c) % 8, c fixed per launch), so b % 8 names a CTA's XCC
-        # group. Each group claims its GEMM1 items from its own head, GMX
-        # m-tiles a group, m fastest; past them, GEMM2 from the shared head.
-        # A GEMM2 item may then wait on another group's unclaimed GEMM1
-        # items, which that group's CTAs (resident, G % 64 == 0) claim
-        # before any GEMM2 item of theirs.
-        NXCC, GMX = kc.NXCC, kc.GMX
-        NTX = NT1 // NXCC
-        xcc = bid & fx.Int32(NXCC - 1)
-        U1 = n_mt * fx.Int32(NTX)
-        # Queue-local exit bound; close still counts all NT2 N slices.
-        U = U1 + n_mt * fx.Int32(G2_ITEMS_PER_M)
-        x_head = fx.Int32(CTL_XQ * 4) + par * fx.Int32(XQ_PAR * 4) + xcc * fx.Int32(128)
+    g2_queue = (bid & fx.Int32(7)) >> fx.Int32(1) if G2_NQUEUES == 4 else fx.Int32(0)
+    q_head = fx.Int32(CTL_G2Q * 4) + par * fx.Int32(512) + g2_queue * fx.Int32(128)
+    # GEMM1 by XCC: XCC x runs n-tiles x, x + NXCC, ... of every m-tile,
+    # so the m-tiles of one expert read each W1 slice through one L2.
+    # Workgroups go to the XCCs round-robin (workgroup b runs on XCC
+    # (b + c) % 8, c fixed per launch), so b % 8 names a CTA's XCC
+    # group. Each group claims its GEMM1 items from its own head, GMX
+    # m-tiles a group, m fastest; past them, GEMM2 from the shared head.
+    # A GEMM2 item may then wait on another group's unclaimed GEMM1
+    # items, which that group's CTAs (resident, G % 64 == 0) claim
+    # before any GEMM2 item of theirs.
+    NXCC, GMX = kc.NXCC, kc.GMX
+    NTX = NT1 // NXCC
+    xcc = bid & fx.Int32(NXCC - 1)
+    U1 = n_mt * fx.Int32(NTX)
+    # Queue-local exit bound; close still counts all NT2 N slices.
+    U = U1 + n_mt * fx.Int32(G2_ITEMS_PER_M)
+    x_head = fx.Int32(CTL_XQ * 4) + par * fx.Int32(XQ_PAR * 4) + xcc * fx.Int32(128)
 
-        def order_x(w):
-            g = w // fx.Int32(GMX * NTX)
-            base = g * fx.Int32(GMX)
-            gsz = n_mt - base
-            gsz = fx.Int32((gsz > fx.Int32(GMX)).select(fx.Int32(GMX), gsz))
-            r = w - g * fx.Int32(GMX * NTX)
-            kx = r // gsz
-            return base + r - kx * gsz, xcc + kx * fx.Int32(NXCC)
+    def xq_next(c):
+        """t0: a GEMM1 claim past the group's items takes a GEMM2 one."""
+        nq = c
+        if c >= U1:
+            nq = U
+            if role_g2 | fx.Boolean(bool(ROLE_G1_HELP_G2)):
+                nq = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
+        return nq
 
-        if const_expr(MIX):
-            # Broadcast state is outside both GEMMs' aliased LDS arenas.
-            mix_g1 = fx.Int64(bc + fx.Int32(16))
-            mix_g2 = fx.Int64(bc + fx.Int32(20))
-            mix_burst = fx.Int64(bc + fx.Int32(24))
-            mix_g2_m = fx.Int64(bc + fx.Int32(28))
-            # Distribute preferred consumers evenly within every XCC group,
-            # including the producers when they join the compute queue.
-            prefer_g2 = ((bid >> fx.Int32(3)) & fx.Int32(3)) < fx.Int32(MIX)
-
-        def xq_next(c):
-            """t0: a GEMM1 claim past the group's items takes a GEMM2 one."""
-            nq = c
-            if c >= U1:
-                if const_expr(ROLE_G2_PER_XCC):
-                    nq = U
-                    if role_g2 | fx.Boolean(bool(ROLE_G1_HELP_G2)):
-                        nq = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
-                else:
-                    nq = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
-            return nq
-
-    if const_expr(XQ):
-        # Bootstrap roles claim at most one G1, then permanently G2.
-        claim_g1 = (is_t0 if G2_BOOTSTRAP_G1 else
-                    (is_t0 & ~role_g2 if ROLE_G2_PER_XCC else is_t0))
-        c0 = _buffer_atomic_add_ret(
-            rsrc_ctl, fx.Int32(claim_g1.select(x_head, fx.Int32(_OOB))), 1, SCOPE_DEV
-        )
-        if const_expr(ROLE_G2_PER_XCC and not G2_BOOTSTRAP_G1):
-            c0 = fx.Int32(role_g2.select(U1, c0))
-        if is_t0:
-            if const_expr(MIX):
-                comm_ops.store_i32_lds(mix_g1, c0)
-                comm_ops.store_i32_lds(mix_g2, fx.Int32(-1))
-                comm_ops.store_i32_lds(mix_burst, fx.Int32(0))
-                comm_ops.store_i32_lds(mix_g2_m, fx.Int32(0))
-                first = c0
-                if c0 >= U1:
-                    # A producer can join after its XCC's G1 head is exhausted.
-                    first = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
-                    comm_ops.store_i32_lds(mix_g2, first)
-                comm_ops.store_i32_lds(bc_next, first)
-            else:
-                comm_ops.store_i32_lds(bc_next, xq_next(c0))
-        rocdl.s_wait_dscnt(0)
-        rocdl.s_barrier_signal(-1)
-        rocdl.s_barrier_wait(-1)
-        u = _uniform(comm_ops.load_i32_lds(bc_next))
-    if const_expr(STREAM and not XQ):
-        u = fx.Int32((bid == fx.Int32(0)).select(fx.Int32(0), bid - fx.Int32(P)))
-        if is_prod:
-            if is_t0:
-                old_q = _buffer_atomic_add_ret(
-                    rsrc_ctl,
-                    fx.Int32(CTL_QHEAD * 4) + par * fx.Int32(128),
-                    1,
-                    SCOPE_DEV,
-                )
-                comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + old_q)
-            rocdl.s_wait_dscnt(0)
-            rocdl.s_barrier_signal(-1)
-            rocdl.s_barrier_wait(-1)
-            u = _uniform(comm_ops.load_i32_lds(bc_next))
+    # Bootstrap roles claim at most one G1, then permanently G2.
+    claim_g1 = (
+        is_t0 if G2_BOOTSTRAP_G1 else (is_t0 & ~role_g2 if ROLE_G2_PER_XCC else is_t0)
+    )
+    c0 = _buffer_atomic_add_ret(
+        rsrc_ctl, fx.Int32(claim_g1.select(x_head, fx.Int32(_OOB))), 1, SCOPE_DEV
+    )
+    if is_t0:
+        comm_ops.store_i32_lds(bc_next, xq_next(c0))
+    rocdl.s_wait_dscnt(0)
+    rocdl.s_barrier_signal(-1)
+    rocdl.s_barrier_wait(-1)
+    u = _uniform(comm_ops.load_i32_lds(bc_next))
     n2_done = fx.Int32(0)
-    n_items = fx.Int32(0)
     while u < U:
-        n_items = n_items + fx.Int32(1)
-        stamp(TR_LAST_ITEM)
         claim = _buffer_atomic_add_ret(
             rsrc_ctl,
             fx.Int32(
                 is_t0.select(
-                    (fx.Int32(((u < U1) & ~role_g2).select(x_head, q_head))
-                     if G2_BOOTSTRAP_G1 else
-                     (fx.Int32((u < U1).select(x_head, q_head)) if XQ else q_head)),
+                    (
+                        fx.Int32(((u < U1) & ~role_g2).select(x_head, q_head))
+                        if G2_BOOTSTRAP_G1
+                        else (
+                            fx.Int32((u < U1).select(x_head, q_head)) if XQ else q_head
+                        )
+                    ),
                     fx.Int32(_OOB),
                 )
             ),
@@ -1124,48 +768,30 @@ def gemm_queue(kc, n_mt):
             SCOPE_DEV,
         )
         if u < U1:
-            if const_expr(G1_EXPERT_ORDER):
-                e_, mt_idx, rows, local_n = order_expert(u, NTX, GMX)
-                i = mt_idx
-                n = xcc + local_n * fx.Int32(NXCC)
-            else:
-                i, n = order_x(u) if XQ else order(u, NT1, kc.GM1 if STREAM else 1)
-                i = rot(i)
-                e_, mt_idx, rows = decode_mtile(i)
-            if const_expr(STREAM):
-                first_item = n_items == fx.Int32(1)
+            e_, mt_idx, rows, local_n = order_expert(u, NTX, GMX)
+            i = mt_idx
+            n = xcc + local_n * fx.Int32(NXCC)
 
-                def a_ready1(i=i, first=first_item):
-                    # The m-tile's rows have landed: only A owners wait,
-                    # the W1 prologue streams meanwhile.
-                    wait_tiles(i)
-                    if const_expr(TRACE):  # noqa: SIM102 - preserve DSL staging
-                        if first:
-                            stamp(8)
-                    stamp(11)
+            def a_ready1(i=i):
+                # The m-tile's rows have landed: only A owners wait,
+                # the W1 prologue streams meanwhile.
+                wait_tiles(i)
 
-                set_meta1((e_, rows), a_ready1)
-            elif const_expr(COMPACT or EARLY):
+            set_meta1((e_, rows), a_ready1)
 
-                def a_ready1():
-                    # The rows of every rank have landed (CTA 0 saw
-                    # every src_done): only A owners wait, the W1
-                    # prologue streams meanwhile.
-                    wait_gate(GATE_P if COMPACT else GATE_R, GATE_STRIDE, 7)
+            def a_ready1():
+                # The rows of every rank have landed (CTA 0 saw
+                # every src_done): only A owners wait, the W1
+                # prologue streams meanwhile.
+                wait_gate(GATE_P if COMPACT else GATE_R, GATE_STRIDE, 7)
 
-                set_meta1((e_, rows), a_ready1)
-            else:
-                set_meta1((e_, rows))
-            if const_expr(STREAM and DEFER_SC):
-                # G2 C lies outside its input arena but aliases G1 input.
-                # Every wave retires its previous scatter before G1 writes
-                # any LDS; G2-to-G2 keeps the existing deferred restage.
-                if const_expr(SCATTER_ASYNC):
-                    rocdl.s_wait_asynccnt(0)
-                else:
-                    tdm_ops.tensor_wait(0)
-                rocdl.s_barrier_signal(-1)
-                rocdl.s_barrier_wait(-1)
+            set_meta1((e_, rows), a_ready1)
+            # G2 C lies outside its input arena but aliases G1 input.
+            # Every wave retires its previous scatter before G1 writes
+            # any LDS; G2-to-G2 keeps the existing deferred restage.
+            tdm_ops.tensor_wait(0)
+            rocdl.s_barrier_signal(-1)
+            rocdl.s_barrier_wait(-1)
             g1_task(
                 arg_a2,
                 arg_disp,
@@ -1202,71 +828,49 @@ def gemm_queue(kc, n_mt):
                     )
                     comm_ops.atomic_add_agent(cnt_va, fx.Int32(-NT1))
         else:
-            if const_expr(TRACE):  # noqa: SIM102 - preserve DSL staging
-                if n2_done == fx.Int32(0):
-                    stamp(TR_FIRST_G2)
             n2_done = n2_done + fx.Int32(1)
             v = u - U1
-            if const_expr(G2_EXPERT_ORDER):
-                e_, mt_idx, rows, n = order_expert(v, G2_ITEMS_PER_M, kc.GM2)
-                i = mt_idx
-            else:
-                i, n = order(v, G2_ITEMS_PER_M, kc.GM2 if STREAM else 1)
-                i = rot(i)
-                e_, mt_idx, rows = decode_mtile(i)
-            if const_expr(G2_NQUEUES == 4):
-                n = g2_queue + n * fx.Int32(4)
-            if const_expr(STREAM):
-                # GEMM2's epilogue loads its rows' rowmap pairs before
-                # a_ready: every wave waits for the m-tile's flags first
-                # (set long since, but by another CTA's GEMM1 item).
-                # The narrow delayed-rowmap task instead acquires G1
-                # ready and crosses its original input join first. G1
-                # publication already includes dispatch rowmap readiness.
-                if const_expr(not G2_ROWMAP_AFTER_READY):
-                    wait_tiles(i)
-            elif const_expr(COMPACT or EARLY):
-                # GEMM2's epilogue loads its rows' rowmap pairs before
-                # a_ready, and compact / EARLY start the queue before
-                # the peers' rows land: every wave waits for them
-                # first. Once open, the gate costs one load per item.
-                wait_gate(GATE_P if COMPACT else GATE_R, GATE_STRIDE, 7)
+            e_, mt_idx, rows, n = order_expert(v, G2_ITEMS_PER_M, kc.GM2)
+            i = mt_idx
+            n = g2_queue + n * fx.Int32(4)
+            # GEMM2's epilogue loads its rows' rowmap pairs before
+            # a_ready: every wave waits for the m-tile's flags first
+            # (set long since, but by another CTA's GEMM1 item).
+            # The narrow delayed-rowmap task instead acquires G1
+            # ready and crosses its original input join first. G1
+            # publication already includes dispatch rowmap readiness.
+            # GEMM2's epilogue loads its rows' rowmap pairs before
+            # a_ready, and compact / EARLY start the queue before
+            # the peers' rows land: every wave waits for them
+            # first. Once open, the gate costs one load per item.
+            wait_gate(GATE_P if COMPACT else GATE_R, GATE_STRIDE, 7)
 
             def a_ready(i=i):
-                stamp(12)
                 rdy_w = fx.Int32(CTL_G1 + G1_READY) + i * fx.Int32(G1_STRIDE)
                 cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
                 t_end = spin_end()
                 live = fx.Int32(1)
-                if const_expr(G2_ROWMAP_AFTER_READY and G2_BOOTSTRAP_G1 and G2_NQUEUES == 4):
-                    # Stable s_sleep wrapper: shorten just the first failed G2
-                    # generation poll. Later polls retain the original backoff.
-                    first_poll = fx.Int32(1)
-                    while (cur != gen) & (live != fx.Int32(0)):
-                        if first_poll != fx.Int32(0):
-                            fx.rocdl.s_sleep(8)
-                        else:
-                            fx.rocdl.s_sleep(POLL_SL)
-                        first_poll = fx.Int32(0)
-                        cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
-                        live = alive(t_end)
-                else:
-                    while (cur != gen) & (live != fx.Int32(0)):
+                # Stable s_sleep wrapper: shorten just the first failed G2
+                # generation poll. Later polls retain the original backoff.
+                first_poll = fx.Int32(1)
+                while (cur != gen) & (live != fx.Int32(0)):
+                    if first_poll != fx.Int32(0):
+                        fx.rocdl.s_sleep(8)
+                    else:
                         fx.rocdl.s_sleep(POLL_SL)
-                        cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
-                        live = alive(t_end)
+                    first_poll = fx.Int32(0)
+                    cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
+                    live = alive(t_end)
                 if cur != gen:
                     spin_fail(4)
-                stamp(13)
 
-            if const_expr(G2_QUEUE_JOIN_FUSED):
-                def queue2_tail_ready():
-                    # G2 claims stay in the same queue forever. Publish its
-                    # existing successor before the body's closing WG join.
-                    if is_t0:
-                        comm_ops.store_i32_lds(bc_next, U1 + claim)
+            def queue2_tail_ready(claim=claim):
+                # G2 claims stay in the same queue forever. Publish its
+                # existing successor before the body's closing WG join.
+                if is_t0:
+                    comm_ops.store_i32_lds(bc_next, U1 + claim)
 
-                set_queue2_tail(queue2_tail_ready)
+            set_queue2_tail(queue2_tail_ready)
             set_meta2((e_, rows), a_ready)
             g2_task(
                 arg_disp,
@@ -1288,68 +892,20 @@ def gemm_queue(kc, n_mt):
             )
         if (u < U1) | fx.Boolean(not G2_QUEUE_JOIN_FUSED):
             if is_t0:
-                if const_expr(XQ):
-                    if const_expr(MIX):
-                        pending1 = fx.Int32(comm_ops.load_i32_lds(mix_g1))
-                        pending2 = fx.Int32(comm_ops.load_i32_lds(mix_g2))
-                        burst = fx.Int32(comm_ops.load_i32_lds(mix_burst))
-                        ready_m = fx.Int32(comm_ops.load_i32_lds(mix_g2_m))
-                        new_g2 = fx.Int32(0)
-                        if u < U1:
-                            # The look-ahead G1 claim retains this XCC's N tiles.
-                            pending1 = claim
-                            burst = fx.Int32(0)
-                        else:
-                            pending2 = U1 + claim
-                            burst = burst + fx.Int32(1)
-                            new_g2 = fx.Int32(1)
-                        if (pending2 < U1) & (prefer_g2 | (pending1 >= U1)):
-                            pending2 = U1 + _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
-                            new_g2 = fx.Int32(1)
-                        if (new_g2 != fx.Int32(0)) & (pending2 < U):
-                            ready_m, _ = order(pending2 - U1, NT2, kc.GM2)
-                            ready_m = rot(ready_m)
-                        ready = fx.Int32(0)
-                        if (pending2 >= U1) & (pending2 < U):
-                            ready = _load_i32_dev(rsrc_ctl,
-                                fx.Int32(CTL_G1 + G1_READY) + ready_m * fx.Int32(G1_STRIDE))
-                        take_g2 = prefer_g2 & (burst < fx.Int32(MIX_BURST)) & (ready == gen)
-                        nxq = fx.Int32(take_g2.select(pending2, pending1))
-                        if pending1 >= U1:
-                            # All this WG's G1 claims are consumed: use the ordinary
-                            # G2 path, whose original ready wait remains mandatory.
-                            nxq = pending2
-                        comm_ops.store_i32_lds(mix_g1, pending1)
-                        comm_ops.store_i32_lds(mix_g2, pending2)
-                        comm_ops.store_i32_lds(mix_burst, burst)
-                        comm_ops.store_i32_lds(mix_g2_m, ready_m)
-                        comm_ops.store_i32_lds(bc_next, nxq)
-                    else:
-                        nxq = U1 + claim
-                        if u < U1:
-                            if const_expr(G2_BOOTSTRAP_G1):
-                                if not role_g2:
-                                    nxq = xq_next(claim)
-                            else:
-                                nxq = xq_next(claim)
-                        comm_ops.store_i32_lds(bc_next, nxq)
-                else:
-                    comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + claim)
+                nxq = U1 + claim
+                if u < U1:  # noqa: SIM102 - preserve DSL staging
+                    if not role_g2:
+                        nxq = xq_next(claim)
+                comm_ops.store_i32_lds(bc_next, nxq)
             rocdl.s_wait_dscnt(0)
             rocdl.s_barrier_signal(-1)
             rocdl.s_barrier_wait(-1)
         u = _uniform(comm_ops.load_i32_lds(bc_next))
-    if const_expr(DEFER_SC):
-        # The last GEMM2 item's scatter: every wave retires its own
-        # before the barrier that precedes the close.
-        if const_expr(SCATTER_ASYNC):
-            rocdl.s_wait_asynccnt(0)
-        else:
-            tdm_ops.tensor_wait(0)
-        rocdl.s_barrier_signal(-1)
-        rocdl.s_barrier_wait(-1)
-    stamp(4)
-    stamp(TR_ITEMS, fx.Int64(n_items))
+    # The last GEMM2 item's scatter: every wave retires its own
+    # before the barrier that precedes the close.
+    tdm_ops.tensor_wait(0)
+    rocdl.s_barrier_signal(-1)
+    rocdl.s_barrier_wait(-1)
     return n2_done, total_units
 
 
@@ -1358,7 +914,7 @@ def close(kc, n2_done, total_units):
     """4. CLOSE: count this CTA's units; the last tells every peer."""
     CF_OFF, addr_ctl, bid, gen, lane = kc.CF_OFF, kc.addr_ctl, kc.bid, kc.gen, kc.lane
     npes, off_ctl, par, peer_va, rank = kc.npes, kc.off_ctl, kc.par, kc.peer_va, kc.rank
-    stamp, wave = kc.stamp, kc.wave
+    wave = kc.wave
 
     def close_units(n_units):
         """Wave 0: count this CTA's closed units. The count completing
@@ -1384,111 +940,81 @@ def close(kc, n2_done, total_units):
     n2_done = n2_done + fx.Int32((bid == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0)))
     if (wave == fx.Int32(0)) & (n2_done > fx.Int32(0)):
         close_units(n2_done)
-    stamp(5)
 
 
 @device_fn
 def reduce(kc):
     """5. REDUCE: once every peer closed, sum each token's top-k slots."""
-    CF_OFF, E, G, GATE_C, H, K = kc.CF_OFF, kc.E, kc.G, kc.GATE_C, kc.H, kc.K
+    CF_OFF, G, GATE_C, H, K = kc.CF_OFF, kc.G, kc.GATE_C, kc.H, kc.K
     RED_CH, RED_UN, addr_out, bid = kc.RED_CH, kc.RED_UN, kc.addr_out, kc.bid
     RED_B64 = kc.RED_B64
-    RED_ROW2 = int(getattr(kc, 'RED_ROW2', 0))
     comb_slot_stride, lane, off_comb_inp = kc.comb_slot_stride, kc.lane, kc.off_comb_inp
     open_gates, peer_va, poll_peer_flags = kc.open_gates, kc.peer_va, kc.poll_peer_flags
-    rank, rsrc_ids, stamp, tok = kc.rank, kc.rsrc_ids, kc.stamp, kc.tok
+    rank, rsrc_ids, tok = kc.rank, kc.rsrc_ids, kc.tok
     wait_gate, wave, wave_gid = kc.wait_gate, kc.wave, kc.wave_gid
-    CONTIG_R = bool(getattr(kc, 'CONTIG_R', False))
     rsrc_index = rsrc_ids
-    if const_expr(CONTIG_R):
-        assert not RED_B64 and kc.STREAM and H == 7168 and K == 9
-        # Reuse the reducer's existing scalar buffer-load contract for
-        # inv. Typed generic copies need not preserve scalar dispatch.
-        rsrc_index = create_buffer_resource_from_addr(
-            kc.addr_route + fx.Int64(kc.ST_LAY['inv']),
-            num_records_bytes=kc.ST_LAY['inverse_rows'] * 4)
+    assert not RED_B64 and kc.STREAM and H == 7168 and K == 9
+    # Reuse the reducer's existing scalar buffer-load contract for
+    # inv. Typed generic copies need not preserve scalar dispatch.
+    rsrc_index = create_buffer_resource_from_addr(
+        kc.addr_route + fx.Int64(kc.ST_LAY["inv"]),
+        num_records_bytes=kc.ST_LAY["inverse_rows"] * 4,
+    )
     # ======================== 5. REDUCE ========================
     # CTA 0 alone polls the peers' comb_flag, then opens the gates.
     if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
         poll_peer_flags(CF_OFF, 5)
-        stamp(18)
         open_gates(GATE_C, GATE_STRIDE)
-        stamp(19)
     if wave == fx.Int32(0):
         wait_gate(GATE_C, GATE_STRIDE, 6)
     rocdl.s_wait_dscnt(0)
     rocdl.s_barrier_signal(-1)
     rocdl.s_barrier_wait(-1)
-    stamp(6)
     # RED_B64: each token's top-k slots get their own resource from its 64-bit
     # base (past ~14.6 k tokens x top-9 the region outgrows i32 offsets);
     # otherwise one resource and i32 offsets.
     comb_base = peer_va(rank, off_comb_inp)
-    if const_expr(not RED_B64):
-        rsrc_comb_all = create_buffer_resource_from_addr(comb_base)
+    rsrc_comb_all = create_buffer_resource_from_addr(comb_base)
     rsrc_out = create_buffer_resource_from_addr(addr_out)
-    n_red = tok * fx.Int32(RED_CH)
-    if const_expr(RED_ROW2):
-        if RED_CH % RED_UN or RED_UN != 2:
-            raise ValueError('row-paired reduce requires two complete chunks')
-        n_work = tok * fx.Int32(RED_CH // RED_UN)
-        work_stride = G * 4
-    else:
-        n_work = n_red
-        work_stride = G * 4 * RED_UN
+    if RED_CH % RED_UN or RED_UN != 2:
+        raise ValueError("row-paired reduce requires two complete chunks")
+    n_work = tok * fx.Int32(RED_CH // RED_UN)
+    work_stride = G * 4
     for w in range(wave_gid, n_work, work_stride):
         # Pair adjacent chunks to reuse one token's IDs, without a tail load.
-        if const_expr(RED_ROW2):
-            row_t = w // fx.Int32(RED_CH // RED_UN)
-            row_ch = (w - row_t * fx.Int32(RED_CH // RED_UN)) * fx.Int32(RED_UN)
-            row_gids = []
-            for rk in range_constexpr(K):
-                row_gids.append(fx.Int32(buffer_load(
-                    rsrc_index, row_t * fx.Int32(K) + fx.Int32(rk),
-                    vec_width=1, dtype=T.i32, is_scalar=True)))
+        row_t = w // fx.Int32(RED_CH // RED_UN)
+        row_ch = (w - row_t * fx.Int32(RED_CH // RED_UN)) * fx.Int32(RED_UN)
+        row_gids = []
+        for rk in range_constexpr(K):
+            row_gids.append(
+                fx.Int32(
+                    buffer_load(
+                        rsrc_index,
+                        row_t * fx.Int32(K) + fx.Int32(rk),
+                        vec_width=1,
+                        dtype=T.i32,
+                        is_scalar=True,
+                    )
+                )
+            )
         # Every item's loads first, then each item's sum in k order (the
         # staged reduce's arithmetic). An item past the end reloads the
         # first one and skips its store.
         items = []
         for u in range_constexpr(RED_UN):
-            if const_expr(RED_ROW2):
-                t = row_t
-                ch = row_ch + fx.Int32(u)
-                in_u = fx.Boolean(True)
-            else:
-                w_u = w + fx.Int32(u * G * 4)
-                in_u = w_u < n_red
-                w_u = fx.Int32(in_u.select(w_u, w))
-                t = w_u // fx.Int32(RED_CH)
-                ch = w_u - t * fx.Int32(RED_CH)
-            if const_expr(RED_B64):
-                rsrc_comb = create_buffer_resource_from_addr(
-                    comb_base + fx.Int64(t * fx.Int32(K)) * fx.Int64(comb_slot_stride)
-                )
-                tok_b = fx.Int32(0)
-            else:
-                rsrc_comb = rsrc_comb_all
-                tok_b = t * fx.Int32(K * int(comb_slot_stride))
+            t = row_t
+            ch = row_ch + fx.Int32(u)
+            in_u = fx.Boolean(True)
+            rsrc_comb = rsrc_comb_all
             vals = []
             for k in range_constexpr(K):
-                if const_expr(RED_ROW2):
-                    gid = row_gids[k]
-                else:
-                    gid = fx.Int32(
-                        buffer_load(
-                            rsrc_index,
-                            t * fx.Int32(K) + fx.Int32(k),
-                            vec_width=1, dtype=T.i32, is_scalar=True,
-                        )
-                    )
-                if const_expr(CONTIG_R):
-                    valid = (gid >= fx.Int32(0)) & (gid < tok * fx.Int32(K))
-                    # Invalid inv=-1 still reads an allocated row before
-                    # the unchanged numeric mask zeros its contribution.
-                    slot_b = fx.Int32(valid.select(gid, fx.Int32(0))) * fx.Int32(comb_slot_stride)
-                else:
-                    valid = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
-                    slot_b = tok_b + fx.Int32(k * int(comb_slot_stride))
+                gid = row_gids[k]
+                valid = (gid >= fx.Int32(0)) & (gid < tok * fx.Int32(K))
+                # Invalid inv=-1 still reads an allocated row before
+                # the unchanged numeric mask zeros its contribution.
+                slot_b = fx.Int32(valid.select(gid, fx.Int32(0))) * fx.Int32(
+                    comb_slot_stride
+                )
                 for j in range_constexpr(2):
                     raw = buffer_load(
                         rsrc_comb,
@@ -1520,4 +1046,3 @@ def reduce(kc):
                         rsrc_out,
                         o_dw + fx.Int32(WAVE * 4 * j),
                     )
-    stamp(7)

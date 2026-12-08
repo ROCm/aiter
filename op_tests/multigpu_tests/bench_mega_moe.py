@@ -99,6 +99,8 @@ from aiter import (
     dtypes,
     get_gfx,
     get_torch_quant,
+)
+from aiter import (
     rms_norm as aiter_rms_norm,
 )
 from aiter.benchmark_data_init import add_data_init_args, fill, make_generator
@@ -885,7 +887,9 @@ class DeviceMoEPipeline:
     def _bench_graph(self, graph, warmup, iters, replays_per_sample=1):
         assert graph is not None, "capture the graph before benchmarking it"
         assert iters >= 1, f"--iters must time at least one sample, got {iters}"
-        assert replays_per_sample >= 1, "each sample must replay the graph at least once"
+        assert (
+            replays_per_sample >= 1
+        ), "each sample must replay the graph at least once"
 
         for _ in range(warmup):
             for _ in range(replays_per_sample):

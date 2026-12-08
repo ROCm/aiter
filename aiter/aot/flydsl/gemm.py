@@ -16,15 +16,17 @@ in, so a kernel, its name parser or its launcher can change without an AOT
 change.
 
 A row tuned at M also serves the M between the previous tuned M of its shape
-and M, and some compile-time parameters follow the actual M (a4w4's cluster_m
-and bounded-M variants, mxfp8's split-K and cluster fallbacks), so every row
-is replayed at its M and at the smaller M it serves. On gfx1250 those M are
-identified without compiling at the sizes where the runtime's choice can
-change (:func:`scan_sizes`: tile-count edges, padded-M lookup pieces, the
-heuristics' size classes), and one M per set of kernels they request is
-replayed (``SCAN_ARCHS``, ``replay.py``): bisecting between the two ends
-would not do there, as cluster_m is the largest that divides M's tile count,
-so the kernels change and change back as M grows. Rows of other archs
+and M, and the kernels the runtime requests follow the actual M (the row the
+padded-M lookup finds, the untuned-shape heuristics' size classes, and on
+gfx1250 whether a cluster_m divides M's tile count: a compute kernel is one
+binary for every cluster_m, but a launch that fits to one workgroup runs the
+plain kernel), so every row is replayed at its M and at the smaller M it
+serves. On gfx1250 those M are identified without compiling at the sizes
+where the runtime's choice can change (:func:`scan_sizes`: tile-count edges,
+padded-M lookup pieces, the heuristics' size classes), and one M per set of
+kernels they request is replayed (``SCAN_ARCHS``, ``replay.py``): bisecting
+between the two ends would not do there, as the choices are not monotonic in
+M. Rows of other archs
 are replayed at the smallest M they serve and bisected between the two ends
 where they request different kernels. Either way that also reaches the FlyDSL
 heuristic kernels the runtime falls back to below a shape's smallest tuned M.
@@ -59,15 +61,27 @@ from aiter.jit.core import AITER_CONFIGS
 
 LABEL = "GEMM"
 AOT_ARCH_DEFAULT = "gfx950"
-# Archs whose GEMMs pick kernels non-monotonically in M: cluster_m is fitted to
-# the number of M tiles, and a ragged last tile is a variant of its own. Their
-# rows are scanned at the sizes scan_sizes() names.
+# Archs whose GEMMs pick kernels non-monotonically in M: the heuristics follow
+# M's tile counts, and a cluster launch that fits to one workgroup runs the
+# plain kernel. Their rows are scanned at the sizes scan_sizes() names.
 SCAN_ARCHS = ("gfx1250",)
 # The runtime's own limits at an M inside a row's range (``replay.py``): for
 # some untuned M, gemm_a8w8_blockscale_abpreshuffle has no FlyDSL kernel that
-# fits.
+# fits, a shuffled-weight (bpreshuffle) BF16 GEMM has no default backend
+# below the smallest M its shape is tuned at, and an OPUS row writes BF16
+# only, so the FP16 output a blockscale replay also asks for (``_variants``)
+# is refused where the lookup pads M up to such a row. Only a replay that
+# visits the sizes rows of other backends serve meets that one
+# (``probe_jobs``: a warm-up of a shape with rows of both, or of a whole
+# table), and must not fail for it. The sizes an error quotes may be masked
+# (``N``) by the time it is compared.
 REFUSALS = (
-    r"^RuntimeError: gemm_a8w8_blockscale_abpreshuffle: no FlyDSL config for M=",
+    r"^RuntimeError: gemm_a\w+_blockscale_abpreshuffle: no FlyDSL config for M=",
+    r"^AssertionError: no solution for M=\w+ N=\w+ K=\w+ .*bpreshuffle=True$",
+    (
+        r"^ValueError: OPUS kid \w+ does not support Y\.dtype=torch\.float\w+; "
+        r"expected torch\.bfloat\w+"
+    ),
 )
 # Tables without a cu_num column were tuned on a full part of their gfx.
 _DEFAULT_CU_NUM = 256
@@ -136,11 +150,13 @@ def _a8w8_bpreshuffle(job: dict) -> None:
 
 def _a8w8_blockscale(job: dict) -> None:
     """FP32 128x128 block scales, the x_scale row-major (M, K/128)."""
-    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
+    # The op's body, not the routed custom op, whose fake would run under
+    # the dry run and launch nothing.
+    from aiter.ops.gemm_op_a8w8 import _gemm_a8w8_blockscale_native
     from aiter.utility import dtypes
 
     m, n, k = job["m"], job["n"], job["k"]
-    gemm_a8w8_blockscale(
+    _gemm_a8w8_blockscale_native(
         _empty(m, k, dtype=dtypes.fp8),
         _empty(n, k, dtype=dtypes.fp8),
         _empty(m, k // 128, dtype=dtypes.fp32),
@@ -156,12 +172,15 @@ def _a8w8_blockscale_bpreshuffle(job: dict) -> None:
     from aiter.utility import dtypes
 
     m, n, k = job["m"], job["n"], job["k"]
+    dtype = _dtype(job["outdtype"])
+    # Passing out= skips the routed op, whose fake would run under the dry run.
     gemm_a8w8_blockscale_bpreshuffle(
         _empty(m, k, dtype=dtypes.fp8),
         _empty(n, k, dtype=dtypes.fp8),
         _empty(m, k // 128, dtype=dtypes.fp32),
         _empty(-(-n // 128), k // 128, dtype=dtypes.fp32),
-        dtype=_dtype(job["outdtype"]),
+        dtype=dtype,
+        out=_empty(m, n, dtype=dtype),
     )
 
 
@@ -212,22 +231,29 @@ def _a8w8_blockscale_mxscale_bpreshuffle(job: dict) -> None:
         _empty(m, k // x_block, dtype=dtypes.fp8_e8m0),
         _empty(-(-n // rows), k // cols, dtype=dtypes.fp8_e8m0),
         dtype=dtypes.bf16,
+        out=_empty(m, n, dtype=dtypes.bf16),  # skips the routed op, as above
     )
 
 
 def _batched_a8w8_mxscale_bpreshuffle(job: dict) -> None:
-    from aiter.ops.batched_gemm_op_a8w8 import batched_gemm_a8w8_mxscale_bpreshuffle
+    """The bf16 entry, or with ``fused_quant`` the entry that fuses the
+    output's group-32 MXFP8 quant into the epilogue: another kernel of the
+    same row."""
+    from aiter.ops import batched_gemm_op_a8w8 as ops
     from aiter.utility import dtypes
 
     b, m, n, k = job["b"], job["m"], job["n"], job["k"]
     rows, cols = _blocks(job["w_scale_block"], "128x128")
-    batched_gemm_a8w8_mxscale_bpreshuffle(
+    tensors = (
         _empty(m, b, k, dtype=dtypes.fp8),
         _empty(b, n, k, dtype=dtypes.fp8),
         _empty(m, b, k // cols, dtype=dtypes.fp8_e8m0),
         _empty(b, n // rows, k // cols, dtype=dtypes.fp8_e8m0),
-        dtype=dtypes.bf16,
     )
+    if job.get("fused_quant"):
+        ops.batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(*tensors)
+    else:
+        ops.batched_gemm_a8w8_mxscale_bpreshuffle(*tensors, dtype=dtypes.bf16)
 
 
 def _a16w16(job: dict) -> None:
@@ -367,7 +393,13 @@ def _runtime_file(table: Table) -> str:
     return getattr(AITER_CONFIGS, f"{table.env}_FILE")
 
 
-DEFAULT_CSVS = [_runtime_file(table) for table in TABLES]
+def __getattr__(name: str):
+    # Naming a table's runtime file merges its per-model files, so the
+    # defaults are named when a replay without ``--csv`` asks for them, not
+    # at import: the runtime imports this module to warm one shape up.
+    if name == "DEFAULT_CSVS":
+        return [_runtime_file(table) for table in TABLES]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def table_of(csv_path: str) -> Table | None:
@@ -376,12 +408,15 @@ def table_of(csv_path: str) -> Table | None:
     carry too) the file name holds, the longest that matches:
     ``bf16_tuned_gemm`` must not claim a batched table."""
     path = os.path.realpath(csv_path)
-    for table in TABLES:
-        if os.path.realpath(_runtime_file(table)) == path:
-            return table
     base = os.path.basename(csv_path)
     names = [name for name in _TABLES if name in base]
-    return _TABLES[max(names, key=len)] if names else None
+    named = _TABLES[max(names, key=len)] if names else None
+    # Naming a table's runtime file merges its per-model files: ask the table
+    # the name suggests first, which is the answer for a merged file.
+    for table in sorted(TABLES, key=lambda table: table is not named):
+        if os.path.realpath(_runtime_file(table)) == path:
+            return table
+    return named
 
 
 def _column(row: dict, name: str) -> str:
@@ -392,10 +427,26 @@ def _column(row: dict, name: str) -> str:
 
 
 def parse_csv(csv_path: str) -> list[dict]:
-    """One job per FlyDSL row of a tuned GEMM table: its shape and key cells,
+    """One job per FlyDSL row of a tuned GEMM table and variant of its caller
+    (:func:`_variants`): its shape and key cells,
     ``m`` its tuned M, ``m_low`` the smallest M it serves (the previous
     tuned M of its shape, plus one) and ``tuned``, every tuned M of its shape
     with its kernel's (tile_m, cluster_m)."""
+    return _row_jobs(csv_path, probe=False)
+
+
+def probe_jobs(csv_path: str) -> list[dict]:
+    """A job per row of another backend (and variant of its caller), marked
+    ``probe_only``: the row itself launches no FlyDSL kernel, but the M it
+    serves may. A lookup pads M up to such a row, the row's kernel does not
+    take that M (an OPUS kernel's M alignment), and the runtime falls back to
+    a FlyDSL kernel no FlyDSL row names. A replay that only fills the AOT
+    cache asks which entries those M request (``replay._entries_below``); a
+    build's replay has no job for them."""
+    return _row_jobs(csv_path, probe=True)
+
+
+def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
     table = table_of(csv_path)
     if table is None:
         raise ValueError(
@@ -408,16 +459,21 @@ def parse_csv(csv_path: str) -> list[dict]:
     for row in rows:
         key = tuple(_column(row, c) for c in table.keys)
         shapes.setdefault(key, {})[_int(_column(row, "M"))] = _column(row, "kernelName")
+    # One tuple per shape, shared by its rows: built per row, a shape of n rows
+    # holds n**2 entries, which every replay process and its workers then carry.
+    tuned = {
+        key: tuple((tm, *_tiling(name)) for tm, name in by_m.items())
+        for key, by_m in shapes.items()
+    }
 
     jobs = []
     for row in rows:
         kernel_name = _column(row, "kernelName")
-        if not table.all_rows and not (
+        flydsl = table.all_rows or (
             kernel_name.startswith(table.kernel_prefix)
             if table.kernel_prefix
             else _column(row, "libtype") == "flydsl"
-        ):
-            continue
+        )
         key = tuple(_column(row, c) for c in table.keys)
         m = _int(_column(row, "M"))
         smaller = [other for other in shapes[key] if other < m]
@@ -428,7 +484,7 @@ def parse_csv(csv_path: str) -> list[dict]:
             "cu_num": _int(_column(row, "cu_num"), _DEFAULT_CU_NUM),
             "m": m,
             "m_low": max(smaller, default=0) + 1,
-            "tuned": tuple((tm, *_tiling(name)) for tm, name in shapes[key].items()),
+            "tuned": tuned[key],
             "n": _int(_column(row, "N")),
             "k": _int(_column(row, "K")),
         }
@@ -436,22 +492,45 @@ def parse_csv(csv_path: str) -> list[dict]:
             job.setdefault(name, _column(row, name))
         if "b" in table.keys:
             job["b"] = _int(job["b"])
-        jobs += [{**job, **variant} for variant in _variants(table, job)]
+        own = _variants(table, job, flydsl)
+        if not probe:
+            jobs += [{**job, **variant} for variant in own]
+            continue
+        jobs += [
+            {**job, **variant, "probe_only": True}
+            for variant in _variants(table, job, True)
+            if variant not in own
+        ]
     return jobs
 
 
-def _variants(table: Table, job: dict) -> list[dict]:
+def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     """Caller-side choices a row leaves open: the x_scale block of an e8m0
     blockscale GEMM, which pairs with the weight's (1x128 blockscale with
-    128x128 blocks, 1x32 group32 with 32x32 and 1x32 ones), and the output
+    128x128 blocks, 1x32 group32 with 32x32 and 1x32 ones), the output
     dtype of an FP32-scale blockscale GEMM, whose rows serve bf16 and fp16
-    alike and whose FlyDSL kernels specialize on it."""
+    alike and whose FlyDSL kernels specialize on it, and the fused output
+    quant of a batched GEMM. That entry runs FlyDSL at every row, ``flydsl``
+    (one the table's own entry runs with FlyDSL) or not; any other row has
+    no variant."""
+    if table.caller is _batched_a8w8_mxscale_bpreshuffle:
+        return ([{}] if flydsl else []) + [{"fused_quant": True}]
+    if not flydsl:
+        return []
     if table.caller is _a8w8_blockscale_mxscale_bpreshuffle:
         _, cols = _blocks(job["w_scale_block"], "128x128")
         return [{"x_block": 128 if cols == 128 else 32}]
     if table.caller in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
         return [{"outdtype": f"torch.{name}"} for name in ("bfloat16", "float16")]
     return [{}]
+
+
+def replays_row(table: Table, flydsl: bool) -> bool:
+    """Whether a replay has a job for a row of ``table``, ``flydsl`` (one the
+    table's own entry runs with FlyDSL) or not: every row of a table that
+    replays them all, and of the batched table, whose fused-quant entry runs
+    FlyDSL at every row (:func:`_variants`)."""
+    return flydsl or table.all_rows or table.caller is _batched_a8w8_mxscale_bpreshuffle
 
 
 # tile_m and cluster_m of a kernelName, as the gfx1250 name parsers read them.
@@ -565,6 +644,7 @@ def describe(job: dict) -> str:
         for name in (
             "w_scale_block",
             "x_block",
+            "fused_quant",
             "dtype",
             "outdtype",
             "bias",

@@ -3,19 +3,12 @@
 
 """The recipe's dispatch and combine stages over one shared arena."""
 
-import contextlib
-
 import torch
 
+from aiter.ops.flydsl.mega_moe_native_stream import CompactMega
+
 from .arena import SymmetricArena, _ArenaLayout
-from .megakernel import (
-    CompactMegaSet,
-    SlotsMega,
-    compact_reason,
-    compact_regions,
-    slots_reason,
-    slots_regions,
-)
+from .megakernel.config import compact_reason, compact_regions
 from .mori_caps import _mori_capabilities, _MoriCapabilities
 from .recipe import MegaMoEConfig, MegaMoERecipe, _stage_classes
 from .stages.base import (
@@ -43,7 +36,6 @@ def _arena_layout(config: MegaMoEConfig, caps) -> _ArenaLayout:
     return _ArenaLayout.merge(
         dispatch.regions(config, caps),
         combine.regions(config, caps),
-        slots_regions(config),
         compact_regions(config),
     )
 
@@ -77,16 +69,13 @@ class _EpDispatcher:
             )
         self.layout = _arena_layout(config, caps)
         self.res = _EpResources(SymmetricArena(communicator, self.layout))
-        self.slots = None
         self.compact = None
         try:
             self.res.allocate(config, self.device)
             self._dispatch.build(self.res)
             self._combine.build(self.res)
-            if slots_reason(config) is None:
-                self.slots = SlotsMega(config, self.res, self.device)
             if compact_reason(config) is None:
-                self.compact = CompactMegaSet(config, self.res, self.device)
+                self.compact = CompactMega(config, self.res, self.device)
         except BaseException:
             self.close()
             raise
@@ -117,10 +106,24 @@ class _EpDispatcher:
         return self._combine.prepare(batch, quant_bits)
 
     def combine(
-        self, routing: Routing, quant_bits: int, expert_out=None, shared_add=None
+        self,
+        routing: Routing,
+        quant_bits: int,
+        expert_out=None,
+        shared_add=None,
+        post_norm=None,
     ):
         """``shared_add``: bf16 rows added to the combined output. The fused
-        combine adds them inside its reduce; any other stage adds them after."""
+        combine adds them inside its reduce; any other stage adds them after.
+        ``post_norm``: ``(weight, eps, topk_weights)`` for the fused combine."""
+        if post_norm is not None:
+            return self._combine.finish(
+                routing,
+                quant_bits,
+                expert_out,
+                shared_add=shared_add,
+                post_norm=post_norm,
+            )
         if shared_add is None:
             return self._combine.finish(routing, quant_bits, expert_out)
         if getattr(self._combine, "adds_shared", False):
@@ -134,11 +137,9 @@ class _EpDispatcher:
         self._dispatch.prefetch(topk_ids, recv_token_bound)
 
     def megakernel_for(self, recv_token_bound):
-        """The single-kernel MegaMoE that runs a step with this bound, or None
-        (the staged path): slots first, then compact."""
-        for mk in (self.slots, self.compact):
-            if mk is not None and mk.serves(recv_token_bound):
-                return mk
+        """The native kernel for this bound, or None for staged execution."""
+        if self.compact is not None and self.compact.serves(recv_token_bound):
+            return self.compact
         return None
 
     def drop_pending_plan(self) -> None:
@@ -155,11 +156,6 @@ class _EpDispatcher:
         if self._closed:
             return
         self._closed = True
-        for mk in (self.slots, self.compact):
-            if mk is not None:
-                # Diagnostics only (AITER_DMK_TRACE): never fail a close over them.
-                with contextlib.suppress(Exception):
-                    mk.report()
         try:
             # A launch still in flight (a graph replay, say) reads the window:
             # let it finish before anything it reads is freed.
@@ -167,4 +163,5 @@ class _EpDispatcher:
         finally:
             # The plans hold the window and their kernels dereference it, so
             # they go before the arena does.
+            self.compact = None
             _close_all((self._combine, self._dispatch, self.res))

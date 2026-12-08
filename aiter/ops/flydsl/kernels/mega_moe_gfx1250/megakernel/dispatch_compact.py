@@ -32,12 +32,10 @@ from ..s1f_stage1 import (
     SCOPE_DEV,
     SCOPE_SYS,
     _buffer_atomic_add_ret,
-    _PCtx,
     _rawbar,
     _uniform,
     _vld,
     _vst4,
-    s1f_produce,
 )
 from .protocol import (
     AMAX_FLOOR,
@@ -46,50 +44,46 @@ from .protocol import (
     CTL_TALLY,
     GATE_STRIDE,
     LEAD_SLEEP,
-    N_SREP,
     SEG_BITS,
     SEG_STRIDE,
-    TR_PROD0,
-    TR_PROD1,
     _load_i32_dev,
     device_fn,
     vdst_fence,
 )
+from .protocol import (
+    KCtx as _PCtx,
+)
+from .stream_producer import s1f_produce
 
 
 @device_fn
-def produce(kc, n_mine, n_routes):
+def produce(kc, n_routes):
     """1a.-1c.; returns the routes this wave sent."""
-    DEST_STRIDE, E, EPR, EPR_CH, G = kc.DEST_STRIDE, kc.E, kc.EPR, kc.EPR_CH, kc.G
-    GATE_S, H, K, MAXR, NG, PAYLOAD = kc.GATE_S, kc.H, kc.K, kc.MAXR, kc.NG, kc.PAYLOAD
-    ROW, SEGS_PAD, SEG_CNT_W, SREP_W = kc.ROW, kc.SEGS_PAD, kc.SEG_CNT_W, kc.SREP_W
+    E, EPR, EPR_CH, G = kc.E, kc.EPR, kc.EPR_CH, kc.G
+    GATE_S, H, NG, PAYLOAD = kc.GATE_S, kc.H, kc.NG, kc.PAYLOAD
+    ROW, SEGS_PAD, SEG_CNT_W = kc.ROW, kc.SEGS_PAD, kc.SEG_CNT_W
     TM, T_CHUNK, T_MAX, addr_ctl = kc.TM, kc.T_CHUNK, kc.T_MAX, kc.addr_ctl
-    addr_route, alive, ar, bc, bid = kc.addr_route, kc.alive, kc.ar, kc.bc, kc.bid
+    alive, ar, bc, bid = kc.alive, kc.ar, kc.bc, kc.bid
     i32_rows, is_t0, l_m, l_rc, l_sb = kc.i32_rows, kc.is_t0, kc.l_m, kc.l_rc, kc.l_sb
     lane, lead_plan_lds = kc.lane, kc.lead_plan_lds
     lead_plan_replicas, npes, off_ctl = kc.lead_plan_replicas, kc.npes, kc.off_ctl
-    off_disp, off_rowmap, open_gates = kc.off_disp, kc.off_rowmap, kc.open_gates
+    open_gates = kc.open_gates
     par, peer_va, rank, rsrc_actl = kc.par, kc.peer_va, kc.rank, kc.rsrc_actl
-    rsrc_ctl, rsrc_ids, rsrc_wts = kc.rsrc_ctl, kc.rsrc_ids, kc.rsrc_wts
-    rsrc_x, spin_end, spin_fail, stamp = kc.rsrc_x, kc.spin_end, kc.spin_fail, kc.stamp
-    tag16, tid, tok, wait_gate, wave = kc.tag16, kc.tid, kc.tok, kc.wait_gate, kc.wave
-    STREAM = kc.STREAM
-    if const_expr(STREAM):
-        GATE_R, P, SEGCAP, gen = kc.GATE_R, kc.P, kc.SEGCAP, kc.gen
-        is_prod, l_st = kc.is_prod, kc.l_st
-        rsrc_send = create_buffer_resource_from_addr(
-            kc.addr_send, num_records_bytes=4 * kc.SEND_N
-        )
-        rsrc_wire = create_buffer_resource_from_addr(
-            kc.addr_wire, num_records_bytes=kc.WIRE_B
-        )
+    rsrc_ctl, rsrc_ids = kc.rsrc_ctl, kc.rsrc_ids
+    rsrc_x, spin_end, spin_fail = kc.rsrc_x, kc.spin_end, kc.spin_fail
+    tag16, tid, tok, wave = kc.tag16, kc.tid, kc.tok, kc.wave
+    GATE_R, P, SEGCAP, gen = kc.GATE_R, kc.P, kc.SEGCAP, kc.gen
+    is_prod, l_st = kc.is_prod, kc.l_st
+    rsrc_send = create_buffer_resource_from_addr(
+        kc.addr_send, num_records_bytes=4 * kc.SEND_N
+    )
+    rsrc_wire = create_buffer_resource_from_addr(
+        kc.addr_wire, num_records_bytes=kc.WIRE_B
+    )
     # ======== 1. DISPATCH (compact layout) ========
     # LDS scratch in the GEMM arena (no GEMM item runs before the
     # plan gate): a tally CTA's histogram, bases and route table;
     # CTA 0's X1 matrix, send table and receive counts.
-    rsrc_route = create_buffer_resource_from_addr(
-        addr_route, num_records_bytes=4 * MAXR
-    )
     T_ = (n_routes + fx.Int32(T_CHUNK - 1)) // fx.Int32(T_CHUNK)
     T_ = fx.Int32((T_ < fx.Int32(1)).select(fx.Int32(1), T_))
     T_ = fx.Int32((T_ > fx.Int32(T_MAX)).select(fx.Int32(T_MAX), T_))
@@ -111,11 +105,13 @@ def produce(kc, n_mine, n_routes):
         _rawbar()
         for i in range(tid, nloc, 4 * WAVE):
             gid = fx.Int32(buffer_load(rsrc_ids, r0 + i, vec_width=1, dtype=T.i32))
-            if const_expr(bool(getattr(kc, 'CONTIG_R', False))):
-                from ...tensor_shim import buf_copy_store
-                # CTL_QDONE's existing store wait retires all initializers
-                # before GATE_R lets a producer overwrite valid inv entries.
-                buf_copy_store(kc.compactr_inv, r0 + i, fx.Int32(-1), cache_modifier=SCOPE_DEV)
+            from ...tensor_shim import buf_copy_store
+
+            # CTL_QDONE's existing store wait retires all initializers
+            # before GATE_R lets a producer overwrite valid inv entries.
+            buf_copy_store(
+                kc.compactr_inv, r0 + i, fx.Int32(-1), cache_modifier=SCOPE_DEV
+            )
             ok = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
             g_s = fx.Int32(ok.select(gid, fx.Int32(0)))
             loc = fx.Int32(
@@ -157,33 +153,20 @@ def produce(kc, n_mine, n_routes):
             v = fx.Int32(comm_ops.load_i32_lds(fx.Int64(l_rt + i * fx.Int32(4))))
             sg = v & fx.Int32((1 << SEG_BITS) - 1)
             hb = fx.Int32(comm_ops.load_i32_lds(fx.Int64(l_hb + sg * fx.Int32(4))))
-            if const_expr(STREAM):
-                # The send list: segment sg's routes at sg * SEGCAP + index.
-                ok_v = v >= fx.Int32(0)
-                buffer_store(
-                    r0 + i,
-                    rsrc_send,
-                    fx.Int32(
-                        ok_v.select(
-                            sg * fx.Int32(SEGCAP) + hb + (v >> fx.Int32(SEG_BITS)),
-                            fx.Int32(0),
-                        )
-                    ),
-                    mask=ok_v,
-                    cache_modifier=SCOPE_DEV,
-                )
-            else:
-                slot = fx.Int32(
-                    (v >= fx.Int32(0)).select(
-                        sg | ((hb + (v >> fx.Int32(SEG_BITS))) << fx.Int32(SEG_BITS)),
-                        fx.Int32(-1),
+            # The send list: segment sg's routes at sg * SEGCAP + index.
+            ok_v = v >= fx.Int32(0)
+            buffer_store(
+                r0 + i,
+                rsrc_send,
+                fx.Int32(
+                    ok_v.select(
+                        sg * fx.Int32(SEGCAP) + hb + (v >> fx.Int32(SEG_BITS)),
+                        fx.Int32(0),
                     )
-                )
-                buffer_store(slot, rsrc_route, r0 + i, cache_modifier=SCOPE_DEV)
-        if const_expr(not STREAM):
-            # STREAM: the send list is read past GATE_R only, which opens once
-            # every CTA counted itself in CTL_QDONE after its own store wait.
-            rocdl.s_wait_storecnt(0)
+                ),
+                mask=ok_v,
+                cache_modifier=SCOPE_DEV,
+            )
         _rawbar()
         if is_t0:
             old_t = fx.Int32(
@@ -247,7 +230,6 @@ def produce(kc, n_mine, n_routes):
                         cw[q],
                         cache_modifier=SCOPE_DEV,
                     )
-            stamp(23)
     # ---- CTA 0: X1 from every source -> every destination's
     # layout (the staged compact one: expert-major, each expert
     # padded to tile_m, sources in rank order inside it) -> the
@@ -302,7 +284,6 @@ def produce(kc, n_mine, n_routes):
                             fx.Int32(v4[q]) & fx.Int32(0xFFFF),
                         )
         _rawbar()
-        stamp(20)
         for dj in range_constexpr((npes + 3) // 4):
             d_ = wave + fx.Int32(4 * dj)
             if d_ < fx.Int32(npes):
@@ -338,10 +319,7 @@ def produce(kc, n_mine, n_routes):
                     # alike (an expert starts on a tile, so whole
                     # tiles go).
                     if (d_ == fx.Int32(rank)) & live:
-                        if const_expr(STREAM):
-                            comm_ops.store_i32_lds(
-                                fx.Int64(l_st + le * fx.Int32(4)), start
-                            )
+                        comm_ops.store_i32_lds(fx.Int64(l_st + le * fx.Int32(4)), start)
                         room = i32_rows - start
                         room = fx.Int32((room < fx.Int32(0)).select(fx.Int32(0), room))
                         comm_ops.store_i32_lds(
@@ -349,56 +327,60 @@ def produce(kc, n_mine, n_routes):
                             fx.Int32((tot > room).select(room, tot)),
                         )
         _rawbar()
-        if const_expr(STREAM):
-            # The producers need only the segment table and the wire rows:
-            # their gate (GATE_R) opens before the plan and the masks.
-            if const_expr(bool(getattr(kc, 'CONTIG_R', False))):
-                from ...tensor_shim import buf_copy_store
-                if wave == fx.Int32(0):
-                    # X1 is the complete [origin][destination,expert] matrix.
-                    # This origin's unpadded R prefix follows numeric segment
-                    # order, independent of producer run scheduling.
-                    carry_r = fx.Int32(0)
-                    for ch in range_constexpr((npes * EPR + WAVE - 1) // WAVE):
-                        sg_r = lane + fx.Int32(ch * WAVE)
-                        live_r = sg_r < fx.Int32(npes * EPR)
-                        count_r = fx.Int32(comm_ops.load_i32_lds(fx.Int64(
-                            l_m + (fx.Int32(rank * SEGS_PAD) + sg_r) * fx.Int32(4))))
-                        count_r = fx.Int32(live_r.select(count_r, fx.Int32(0)))
-                        incl_r = _wave32_inclusive_scan_i32(count_r, lane) + carry_r
-                        carry_r = _uniform(readlane(T.i32, arith.unwrap(incl_r), WAVE - 1))
-                        buf_copy_store(kc.compactr_rbase,
-                            fx.Int32(live_r.select(sg_r, fx.Int32(_OOB))),
-                            incl_r - count_r, cache_modifier=SCOPE_DEV)
-                    if carry_r > n_routes:
-                        spin_fail(12)
-                rocdl.s_wait_storecnt(0)
-                _rawbar()
-            stream_segtable(kc)
-            rocdl.s_wait_storecnt(0)
-            _rawbar()
-            if wave == fx.Int32(0):
-                # The producers gather the wire rows every other CTA quantized.
-                qd_w = fx.Int32(CTL_QDONE) + par * fx.Int32(32)
-                qd = _uniform(_load_i32_dev(rsrc_ctl, qd_w))
-                t_end = spin_end()
-                live = fx.Int32(1)
-                while (qd < fx.Int32(G - 1)) & (live != fx.Int32(0)):
-                    fx.rocdl.s_sleep(LEAD_SLEEP)
-                    qd = _uniform(_load_i32_dev(rsrc_ctl, qd_w))
-                    live = alive(t_end)
-                if qd < fx.Int32(G - 1):
-                    spin_fail(1)
-                for c in range_constexpr((P + WAVE - 1) // WAVE):
-                    b_ = lane + fx.Int32(c * WAVE + 1)
-                    buffer_store(
-                        gen,
-                        rsrc_ctl,
-                        fx.Int32(GATE_R) + b_ * fx.Int32(GATE_STRIDE),
-                        mask=b_ <= fx.Int32(P),
-                        cache_modifier=SCOPE_DEV,
+        # The producers need only the segment table and the wire rows:
+        # their gate (GATE_R) opens before the plan and the masks.
+        from ...tensor_shim import buf_copy_store
+
+        if wave == fx.Int32(0):
+            # X1 is the complete [origin][destination,expert] matrix.
+            # This origin's unpadded R prefix follows numeric segment
+            # order, independent of producer run scheduling.
+            carry_r = fx.Int32(0)
+            for ch in range_constexpr((npes * EPR + WAVE - 1) // WAVE):
+                sg_r = lane + fx.Int32(ch * WAVE)
+                live_r = sg_r < fx.Int32(npes * EPR)
+                count_r = fx.Int32(
+                    comm_ops.load_i32_lds(
+                        fx.Int64(l_m + (fx.Int32(rank * SEGS_PAD) + sg_r) * fx.Int32(4))
                     )
-            stamp(15)
+                )
+                count_r = fx.Int32(live_r.select(count_r, fx.Int32(0)))
+                incl_r = _wave32_inclusive_scan_i32(count_r, lane) + carry_r
+                carry_r = _uniform(readlane(T.i32, arith.unwrap(incl_r), WAVE - 1))
+                buf_copy_store(
+                    kc.compactr_rbase,
+                    fx.Int32(live_r.select(sg_r, fx.Int32(_OOB))),
+                    incl_r - count_r,
+                    cache_modifier=SCOPE_DEV,
+                )
+            if carry_r > n_routes:
+                spin_fail(12)
+        rocdl.s_wait_storecnt(0)
+        _rawbar()
+        stream_segtable(kc)
+        rocdl.s_wait_storecnt(0)
+        _rawbar()
+        if wave == fx.Int32(0):
+            # The producers gather the wire rows every other CTA quantized.
+            qd_w = fx.Int32(CTL_QDONE) + par * fx.Int32(32)
+            qd = _uniform(_load_i32_dev(rsrc_ctl, qd_w))
+            t_end = spin_end()
+            live = fx.Int32(1)
+            while (qd < fx.Int32(G - 1)) & (live != fx.Int32(0)):
+                fx.rocdl.s_sleep(LEAD_SLEEP)
+                qd = _uniform(_load_i32_dev(rsrc_ctl, qd_w))
+                live = alive(t_end)
+            if qd < fx.Int32(G - 1):
+                spin_fail(1)
+            for c in range_constexpr((P + WAVE - 1) // WAVE):
+                b_ = lane + fx.Int32(c * WAVE + 1)
+                buffer_store(
+                    gen,
+                    rsrc_ctl,
+                    fx.Int32(GATE_R) + b_ * fx.Int32(GATE_STRIDE),
+                    mask=b_ <= fx.Int32(P),
+                    cache_modifier=SCOPE_DEV,
+                )
         # The plan is known now (this rank's receive counts, which
         # the wave laying out this rank wrote): wave 0 lays it
         # out, every wave publishes it with the send table below.
@@ -411,48 +393,16 @@ def produce(kc, n_mine, n_routes):
             lead_plan_lds(cnts)
         _rawbar()
         lead_plan_replicas()
-        if const_expr(STREAM):
-            stream_masks(kc)
-            stamp(16)
-        else:
-            sbv = []
-            for j in range_constexpr(SEGS_PAD // 128):
-                for q in range_constexpr(4):
-                    sbv.append(
-                        fx.Int32(
-                            comm_ops.load_i32_lds(
-                                fx.Int64(
-                                    l_sb
-                                    + (fx.Int32(128 * j + q) + lane * fx.Int32(4))
-                                    * fx.Int32(4)
-                                )
-                            )
-                        )
-                    )
-            for c in range_constexpr(N_SREP // 4):
-                rep = wave * fx.Int32(N_SREP // 4) + fx.Int32(c)
-                for j in range_constexpr(SEGS_PAD // 128):
-                    buffer_store(
-                        fx.Vector.from_elements(sbv[4 * j : 4 * j + 4], dtype=fx.Int32),
-                        rsrc_ctl,
-                        fx.Int32(SREP_W + 128 * j)
-                        + rep * fx.Int32(SEGS_PAD)
-                        + lane * fx.Int32(4),
-                        cache_modifier=SCOPE_DEV,
-                    )
+        stream_masks(kc)
         rocdl.s_wait_storecnt(0)
         _rawbar()
-        stamp(21)
         if wave == fx.Int32(0):
             open_gates(GATE_S, GATE_STRIDE)
-        stamp(22)
     # ---- every CTA but 0: one wave per token. The row is
     # quantized into registers once, then sent to each of its
     # routes' rows once the send gate is open.
     if bid > fx.Int32(0):
-        rep_w = fx.Int32(SREP_W) + (bid & fx.Int32(N_SREP - 1)) * fx.Int32(SEGS_PAD)
         for t in range((bid - fx.Int32(1)) * fx.Int32(4) + wave, tok, (G - 1) * 4):
-            n_mine = n_mine + fx.Int32(K)
             raws = []
             for jj in range_constexpr(NG):
                 in_dw = t * fx.Int32(H // 2) + (lane + fx.Int32(jj * WAVE)) * fx.Int32(
@@ -511,93 +461,32 @@ def produce(kc, n_mine, n_routes):
                         fx.Int32(ds_bpermute(T.i32, src, scales[jj])) << fx.Int32(8 * b)
                     )
                 sc_dw.append(w_)
-            if const_expr(STREAM):
-                for jj in range_constexpr(NG):
-                    buffer_store(
-                        packed_v[jj],
-                        rsrc_wire,
-                        t * fx.Int32(ROW // 4)
-                        + (lane + fx.Int32(jj * WAVE)) * fx.Int32(4),
-                        cache_modifier=SCOPE_DEV,
-                    )
-                for jj in range_constexpr(NG):
-                    buffer_store(
-                        sc_dw[jj],
-                        rsrc_wire,
-                        t * fx.Int32(ROW // 4) + fx.Int32(PAYLOAD // 4 + jj * 8) + lane,
-                        mask=lane < fx.Int32(8),
-                        cache_modifier=SCOPE_DEV,
-                    )
-            else:
-                wait_gate(GATE_S, GATE_STRIDE, 1)
-                rk = fx.Int32((lane < fx.Int32(K)).select(lane, fx.Int32(0)))
-                rs = _load_i32_dev(rsrc_route, t * fx.Int32(K) + rk)
-                w_l = fx.Int32(
-                    buffer_load(
-                        rsrc_wts, t * fx.Int32(K) + rk, vec_width=1, dtype=T.i32
-                    )
+            for jj in range_constexpr(NG):
+                buffer_store(
+                    packed_v[jj],
+                    rsrc_wire,
+                    t * fx.Int32(ROW // 4) + (lane + fx.Int32(jj * WAVE)) * fx.Int32(4),
+                    cache_modifier=SCOPE_DEV,
                 )
-                okr = (lane < fx.Int32(K)) & (rs >= fx.Int32(0))
-                sg = fx.Int32(
-                    okr.select(rs & fx.Int32((1 << SEG_BITS) - 1), fx.Int32(0))
+            for jj in range_constexpr(NG):
+                buffer_store(
+                    sc_dw[jj],
+                    rsrc_wire,
+                    t * fx.Int32(ROW // 4) + fx.Int32(PAYLOAD // 4 + jj * 8) + lane,
+                    mask=lane < fx.Int32(8),
+                    cache_modifier=SCOPE_DEV,
                 )
-                sb = _load_i32_dev(rsrc_ctl, rep_w + sg)
-                row_l = sb + (rs >> fx.Int32(SEG_BITS))
-                okr = okr & (row_l < i32_rows)
-                d_l = sg // fx.Int32(EPR)
-                okv = fx.Int32(okr.select(fx.Int32(1), fx.Int32(0)))
-                for k in range_constexpr(K):
-                    okk = _uniform(readlane(T.i32, arith.unwrap(okv), k)) != fx.Int32(0)
-                    row = _uniform(readlane(T.i32, arith.unwrap(row_l), k))
-                    dst = _uniform(readlane(T.i32, arith.unwrap(d_l), k))
-                    w_bits = _uniform(readlane(T.i32, arith.unwrap(w_l), k))
-                    if okk:
-                        rsrc_row = create_buffer_resource_from_addr(
-                            peer_va(dst, off_disp) + fx.Int64(row) * fx.Int64(ROW),
-                            num_records_bytes=ROW,
-                        )
-                        for jj in range_constexpr(NG):
-                            buffer_store(
-                                packed_v[jj],
-                                rsrc_row,
-                                (lane + fx.Int32(jj * WAVE)) * fx.Int32(4),
-                                cache_modifier=SCOPE_SYS,
-                            )
-                        for jj in range_constexpr(NG):
-                            buffer_store(
-                                sc_dw[jj],
-                                rsrc_row,
-                                fx.Int32(PAYLOAD // 4 + jj * 8) + lane,
-                                mask=lane < fx.Int32(8),
-                                cache_modifier=SCOPE_SYS,
-                            )
-                        rsrc_rm = create_buffer_resource_from_addr(
-                            peer_va(dst, off_rowmap) + fx.Int64(row) * fx.Int64(8),
-                            num_records_bytes=8,
-                        )
-                        meta = (
-                            fx.Int32(rank * DEST_STRIDE) + t * fx.Int32(K) + fx.Int32(k)
-                        )
-                        buffer_store(
-                            fx.Vector.from_elements([meta, w_bits], dtype=fx.Int32),
-                            rsrc_rm,
-                            fx.Int32(0),
-                            mask=lane == fx.Int32(0),
-                            cache_modifier=SCOPE_SYS,
-                        )
-    if const_expr(STREAM):
-        if bid > fx.Int32(0):
-            # Every wave's wire rows retired (SCOPE_DEV) before the count.
-            rocdl.s_wait_storecnt(0)
-            _rawbar()
-            if is_t0:
-                comm_ops.atomic_add_agent(
-                    addr_ctl + fx.Int64(CTL_QDONE * 4) + fx.Int64(par) * 128,
-                    fx.Int32(1),
-                )
-        if is_prod:
-            stream_produce(kc)
-    return n_mine
+    if bid > fx.Int32(0):
+        # Every wave's wire rows retired (SCOPE_DEV) before the count.
+        rocdl.s_wait_storecnt(0)
+        _rawbar()
+        if is_t0:
+            comm_ops.atomic_add_agent(
+                addr_ctl + fx.Int64(CTL_QDONE * 4) + fx.Int64(par) * 128,
+                fx.Int32(1),
+            )
+    if is_prod:
+        stream_produce(kc)
 
 
 @device_fn
@@ -633,9 +522,8 @@ def stream_segtable(kc):
         lo = p // fx.Int32(npes)
         j = p - lo * fx.Int32(npes)
         le = lo
-        if const_expr(SF):
-            le = lo + fx.Int32(EPR - SF)
-            le = fx.Int32((le >= fx.Int32(EPR)).select(le - fx.Int32(EPR), le))
+        le = lo + fx.Int32(EPR - SF)
+        le = fx.Int32((le >= fx.Int32(EPR)).select(le - fx.Int32(EPR), le))
         d = j + fx.Int32(rank)
         d = fx.Int32((d >= fx.Int32(npes)).select(d - fx.Int32(npes), d))
         seg = fx.Int32(valid.select(d * fx.Int32(EPR) + le, fx.Int32(0)))
@@ -731,7 +619,7 @@ def stream_produce(kc):
     R, RBK, ROW, SEGCAP, TBL_OFF = kc.R_RUN, kc.RBK, kc.ROW, kc.SEGCAP, kc.TBL_OFF
     CAP, H, K, MAXR, npes, rank = kc.CAP, kc.H, kc.K, kc.MAXR, kc.npes, kc.rank
     ar, gen, lane, par, tid, wave = kc.ar, kc.gen, kc.lane, kc.par, kc.tid, kc.wave
-    stamp, tok, wait_gate = kc.stamp, kc.tok, kc.wait_gate
+    tok, wait_gate = kc.tok, kc.wait_gate
     wait_gate(GATE_R, GATE_STRIDE, 1)
     rsrc_segt = create_buffer_resource_from_addr(
         kc.addr_segt, num_records_bytes=(4 * NPOS2 + 32) * 4
@@ -759,7 +647,6 @@ def stream_produce(kc):
             [fx.Int32(vs[c][q]) for q in range_constexpr(4)],
         )
     _rawbar()
-    stamp(TR_PROD0)
     peer_bits = max(1, (int(npes) - 1).bit_length())
 
     def run_entry(q):
@@ -797,9 +684,9 @@ def stream_produce(kc):
     s1f_produce(
         _PCtx(
             APRE=False,
-            CONTIG_R=bool(getattr(kc, 'CONTIG_R', False)),
-            compactr_inv=getattr(kc, 'compactr_inv', None),
-            compactr_rbase=getattr(kc, 'compactr_rbase', None),
+            CONTIG_R=bool(getattr(kc, "CONTIG_R", False)),
+            compactr_inv=getattr(kc, "compactr_inv", None),
+            compactr_rbase=getattr(kc, "compactr_rbase", None),
             SEGCAP=SEGCAP,
             APRE_SCALE_OFF=0,
             FSH=FSH,
@@ -851,4 +738,3 @@ def stream_produce(kc):
             wts_cap=MAXR,
         )
     )
-    stamp(TR_PROD1)
