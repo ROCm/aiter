@@ -95,7 +95,6 @@ def ff_ungated_test(
     y_init="empty",
     b_up=None,
     b_down=None,
-    config=None,
 ):
     x, w1, w2, out_dtype, _, y = generate_ff_inputs(
         batch,
@@ -118,14 +117,12 @@ def ff_ungated_test(
             torch_out = torch_out + b_down.float()
         torch_out = torch_out.to(x.dtype)
 
-    # Only the fused ungated kernel takes biases and a config.
+    # Only the fused ungated kernel takes biases.
     kwargs = {"activation": activation}
     if b_up is not None:
         kwargs["b_up"] = b_up
     if b_down is not None:
         kwargs["b_down"] = b_down
-    if config is not None:
-        kwargs["config"] = config
     if output:
         kwargs["y"] = y
     triton_out = fn(x, w1, w2, out_dtype, **kwargs)
