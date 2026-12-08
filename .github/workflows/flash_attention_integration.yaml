@@ -44,11 +44,13 @@ on:
       - '.github/workflows/flash_attention_integration.yaml'
       - '.github/scripts/flash_attention/**'
       - '.github/workflows/ci-config.yaml'
+  pull_request_review:
+    types: [submitted]
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'pull_request_review' }}
 
 env:
   # Keep on upstream (Dao-AILab) main; do not re-point at a personal fork/branch.
@@ -59,25 +61,20 @@ env:
   DOCKER_PULL_RETRY_DELAY_SECONDS: "10"
 
 jobs:
-  ci_config:
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-    uses: ./.github/workflows/ci-config.yaml
-
-  check-signal:
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-
-      - name: Wait for Checks workflow
-        run: ./.github/scripts/check_signal.sh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_SHA: ${{ github.sha }}
+  ci-gate:
+    uses: ./.github/workflows/heavy-ci-gate.yaml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      paths-ignore: |
+        **/*.md
+        docs/**
+        LICENSE
+        .gitignore
+      duplicate-job-patterns: |
+        Flash Attention - Triton
+        Flash Attention - CK
 
   prechecks:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
@@ -86,11 +83,11 @@ jobs:
       run_triton: ${{ steps.gate.outputs.run_triton }}
       run_ck: ${{ steps.gate.outputs.run_ck }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
@@ -130,13 +127,44 @@ jobs:
             echo "run_ck=true" >> "$GITHUB_OUTPUT"
           fi
 
+  ci_config:
+    if: >-
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.prechecks.outputs.run_triton == 'true' ||
+      needs.prechecks.outputs.run_ck == 'true')
+    needs: [ci-gate, prechecks]
+    uses: ./.github/workflows/ci-config.yaml
+
+  check-signal:
+    if: >-
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.prechecks.outputs.run_triton == 'true' ||
+      needs.prechecks.outputs.run_ck == 'true')
+    needs: [ci-gate, prechecks]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Wait for Checks workflow
+        run: ./.github/scripts/check_signal.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECK_SIGNAL_EVENT_NAME: ${{ github.event.pull_request && 'pull_request' || github.event_name }}
+          CHECK_SIGNAL_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref || github.ref_name }}
+          CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
   # =============================================================================
   # Triton Backend
   # =============================================================================
   flash_attention_triton:
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.prechecks.outputs.run_triton == 'true' }}
+    if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.prechecks.outputs.run_triton == 'true' }}
     name: Flash Attention - Triton / ${{ matrix.label }} (1 GPU)
-    needs: [check-signal, prechecks, ci_config]
+    needs: [ci-gate, check-signal, prechecks, ci_config]
     runs-on: ${{ matrix.runner }}
     env:
       BASE_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
@@ -153,7 +181,7 @@ jobs:
 
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -217,7 +245,7 @@ jobs:
       # content hash, so a cache hit never serves a stale kernel. Mounted below at
       # /root/.triton.
       - name: Triton JIT cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .triton-cache
           key: triton-${{ matrix.label }}-${{ github.sha }}
@@ -389,7 +417,7 @@ jobs:
         # transiently (CreateArtifact), so an upload flake must not fail the whole bench
         # job. A missing artifact just means the PR compare warns "no baseline" (warn-only).
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flash-attention-triton-benchmark-${{ matrix.label }}
           path: |
@@ -410,16 +438,18 @@ jobs:
     name: FA MHA Bench
     if: >-
       always() && !cancelled() &&
+      needs.ci-gate.outputs.should_run == 'true' &&
+      needs.prechecks.outputs.run_triton == 'true' &&
       !github.event.pull_request.draft &&
       github.event_name == 'pull_request'
-    needs: [flash_attention_triton]
+    needs: [ci-gate, prechecks, flash_attention_triton]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download current MHA bench CSV (MI350X DPX)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: flash-attention-triton-benchmark-MI350X-DPX
@@ -441,7 +471,7 @@ jobs:
       - name: Fetch baseline from PR base.sha
         if: steps.current.outputs.found == 'true'
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v21
+        uses: dawidd6/action-download-artifact@v28
         timeout-minutes: 10
         with:
           workflow: flash_attention_integration.yaml
@@ -456,7 +486,7 @@ jobs:
       - name: Fallback baseline from latest main
         if: steps.current.outputs.found == 'true'
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v21
+        uses: dawidd6/action-download-artifact@v28
         timeout-minutes: 10
         with:
           workflow: flash_attention_integration.yaml
@@ -496,9 +526,9 @@ jobs:
   # Windows Smoke Test
   # =============================================================================
   windows_smoke:
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.prechecks.outputs.run_triton == 'true' }}
+    if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.prechecks.outputs.run_triton == 'true' }}
     name: Windows Smoke Test
-    needs: [prechecks]
+    needs: [ci-gate, prechecks]
     runs-on: windows-latest
     steps:
       - name: Configure Git long paths
@@ -506,13 +536,13 @@ jobs:
         run: git config --global core.longpaths true
 
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -546,18 +576,18 @@ jobs:
 
   # AITER_TRITON_ONLY import contract (no C++ JIT, no GPU, no ROCm runtime).
   triton_only_smoke:
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.prechecks.outputs.run_triton == 'true' }}
+    if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.prechecks.outputs.run_triton == 'true' }}
     name: Triton-only Smoke
-    needs: [prechecks]
+    needs: [ci-gate, prechecks]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.13'
 
@@ -584,16 +614,16 @@ jobs:
   # =============================================================================
   flash_attention_ck:
     if: false  # Disabled until CK tests are ready
-    # if: ${{ needs.prechecks.outputs.run_ck == 'true' }}
+    # if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.prechecks.outputs.run_ck == 'true' }}
     name: Flash Attention - CK (1 GPU)
-    needs: [check-signal, prechecks, ci_config]
+    needs: [ci-gate, check-signal, prechecks, ci_config]
     runs-on: linux-aiter-do-mi350x-dpx-1
     env:
       BASE_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
 
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
