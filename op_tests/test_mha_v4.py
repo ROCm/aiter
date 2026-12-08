@@ -1570,10 +1570,17 @@ _KV_SPLIT_FORMATS = [
 
 
 def _patched_cu_count(cus):
+    real = torch.cuda.get_device_properties
+
+    class Props:
+        multi_processor_count = cus
+
+        # Inductor reads the rest (the name, the arch) when it compiles under the patch.
+        def __getattr__(self, name):
+            return getattr(real(), name)
+
     return patched_attr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device=None: type("Props", (), {"multi_processor_count": cus})(),
+        torch.cuda, "get_device_properties", lambda device=None: Props()
     )
 
 
@@ -1692,6 +1699,63 @@ def test_mha_v4_kv_splits_auto_shrinks_a_partial_last_round():
         assert mha_v4_kv_splits(1, 21891, 3, 21891, ragged=True) == 5
 
 
+def test_mha_v4_kv_splits_auto_runs_a_lone_tail_tile_apart():
+    """When the whole query tiles fill whole rounds, auto runs the tail rows apart over key
+    ranges; where the whole tiles leave room in their last round, or past batch 1, it keeps
+    mha_v4_kv_splits()'s split of the whole grid.
+    """
+
+    def ranges(batch, rows, heads, q_format=AttentionFormat.BF16):
+        return mha_v4_module._lone_tail_kv_splits(
+            batch, rows, heads, rows, None, False, q_format
+        )
+
+    with _patched_cu_count(256):
+        # 3 or 6 heads x 256 whole tiles fill 3 or 6 rounds; the 128-row tail would run another.
+        assert ranges(1, 65664, 3) == 76
+        assert ranges(1, 65664, 6) == 38
+        assert ranges(1, 65664, 3, AttentionFormat.FP8) == 76
+        # 300 whole-tile work-groups leave room in their second round: the grid's split wins.
+        assert ranges(1, 25728, 3) == 1
+        # Fewer whole-tile work-groups than CUs, no tail, a batch.
+        assert ranges(1, 16416, 3) == 1
+        assert ranges(1, 65536, 3) == 1
+        assert ranges(2, 65664, 3) == 1
+
+
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 LSE")
+@parametrize("formats", _KV_SPLIT_FORMATS)
+def test_mha_v4_kv_splits_auto_lone_tail_matches_the_unsplit_call(formats):
+    """On 4 CUs (patched), 4 whole tiles fill a round and the 32-row tail runs apart over 4 key
+    ranges, eager and compiled alike and as accurate as one launch. Asked for the LSE, auto keeps
+    the split of the whole grid.
+    """
+    torch.manual_seed(48)
+    q = torch.randn((1, 1056, 1, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 4096, 1, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    scores = torch.einsum("bshd,bthd->bhst", q.float(), k.float()) * 128**-0.5
+    reference = torch.einsum("bhst,bthd->bshd", torch.softmax(scores, -1), v.float())
+
+    def error(out):
+        return ((out.float() - reference).norm() / reference.norm()).item()
+
+    with _patched_cu_count(4):
+        auto = mha_v4_module._auto_kv_splits(q, k, formats[0], formats[2], False)
+        assert auto == -4, auto
+        assert mha_v4_module._auto_kv_splits(q, k, formats[0], formats[2], True) > 0
+        unsplit = mha_v4(q, k, v, *formats, kv_splits=1)
+        eager = mha_v4(q, k, v, *formats, kv_splits="auto")
+        torch._dynamo.reset()
+        compiled = torch.compile(mha_v4, fullgraph=True)(
+            q, k, v, *formats, kv_splits="auto"
+        )
+        torch.cuda.synchronize()
+
+    assert torch.equal(eager, compiled)
+    assert error(eager) < error(unsplit) * 1.1 + 1e-3, (error(eager), error(unsplit))
+
+
 @parametrize(
     "batch,key_length,splits",
     [(1, 1024, 4), (1, 1001, 3), (2, 1024, 4), (2, 1001, 3)],
@@ -1739,7 +1803,9 @@ def test_mha_v4_kv_splits_follow_the_lse_gate():
         )
 
         assert (
-            mha_v4_module._resolve_kv_splits("auto", recipe, *bf16, q, q, False, False)
+            mha_v4_module._resolve_kv_splits(
+                "auto", recipe, *bf16, q, q, False, False, False
+            )
             == 1
         )
         with expect_raises(NotImplementedError, match="not implemented on gfx000"):
