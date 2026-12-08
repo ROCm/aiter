@@ -1150,9 +1150,13 @@ def s1f_produce(pc):
                     # n consecutive staged rows of the source (this op's
                     # destination field) from its send offset (word 3)
                     soff_k = _uniform(fx.Int32(e0[3]))
+                    if const_expr(PULL_DIAG_LOCAL):
+                        src_r = fx.Int32(rank)
+                    else:
+                        src_r = dest
                     src_va = (
                         win_base
-                        + fx.Int64(fx.Int32(rank) if PULL_DIAG_LOCAL else dest)
+                        + fx.Int64(src_r)
                         * win_stride
                         + fx.Int64(off_pull_stage)
                         + fx.Int64(soff_k) * fx.Int64(row_stride)
