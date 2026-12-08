@@ -110,15 +110,15 @@ def candidate_tiles(m, n, k):
 
     tiles = {}
     ki = _heuristic_tile("fp8", "fp4", m, n, k, tuple(sorted(MFMA_TILE_1X32.items())))
-    if ki is not None:
-        tiles[ki.name] = {
-            "tile_m": ki.tile_m,
-            "tile_n": ki.tile_n,
-            "tile_k": ki.tile_k,
-            "waves_per_eu": ki.waves_per_eu,
-            "xcd_swizzle": ki.xcd_swizzle,
-            "split_k": ki.split_k,
-        }
+    assert ki is not None, f"no cataloged a8w4 mxpsh tile fits M={m} N={n} K={k}"
+    tiles[ki.name] = {
+        "tile_m": ki.tile_m,
+        "tile_n": ki.tile_n,
+        "tile_k": ki.tile_k,
+        "waves_per_eu": ki.waves_per_eu,
+        "xcd_swizzle": ki.xcd_swizzle,
+        "split_k": ki.split_k,
+    }
     fixed = kernelInstance(
         **FIXED_TILE, a_dtype="fp8", b_dtype="fp4", out_dtype="bf16", waves_per_eu=0
     )
@@ -136,7 +136,6 @@ def test_gemm_a8w4_mxscale(m, n, k, dtype):
     ws_sh = shuffle_scale(ws.view(dtypes.fp8_e8m0)).view(torch.uint8)
 
     tiles = candidate_tiles(m, n, k)
-    assert tiles, f"no a8w4 mxpsh tile fits M={m} N={n} K={k}"
     flops = 2 * m * n * k
     nbytes = m * k + n * k // 2 + m * n * dtype.itemsize
     ret = {"gfx": get_gfx_runtime()}
