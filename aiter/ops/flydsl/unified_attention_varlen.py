@@ -82,12 +82,19 @@ STAGES = 4
 # (not 40): on the MiMo mixed steps 4 measured 6% faster than 8 when widening
 # (2, 3 and 6 slower) and 4% faster with fp8_mfma (2 and 6 equal).
 LDS_READ_LEAD = 8
-LDS_READ_LEAD_FP8 = 4
+LDS_READ_LEAD_FP8 = 8
+# FP8 PV widening cvts in the MFMA phase's sched plan: this many before the first
+# MFMA, then up to CVT_PER_MFMA_FP8 beside each MFMA.
+CVT_AHEAD_FP8 = 4
+CVT_PER_MFMA_FP8 = 2
+# Issue PV block 0's V reads (FP8: and widen them) in the softmax phase: tile it's
+# stage landed before the previous step's QK and is refilled only later.
+EARLY_V = 2
 # Each tile's K/V DMA is split over all 8 waves (3 K + 2 V loads each), issued
 # after the exp2 of these softmax values (0 .. M * CH * 4 - 1).
 DMA_AFTER_EXP = (4, 10, 16, 22, 28)
 # FP8 halves the bytes: 3 loads each (K, V, and a K share on waves 0-3).
-DMA_AFTER_EXP_FP8 = (6, 16, 26)
+DMA_AFTER_EXP_FP8 = (1, 9, 17)
 
 # E4M3 range and the smallest Q scale for fp8_mfma's per-row Q quantization.
 FP8_MAX = 448.0
@@ -116,7 +123,9 @@ TILE = 64
 # computed only inside that branch.
 SUM_LOG2 = 8
 SUM_LIMIT = float(2**SUM_LOG2)
-NREF_UNSET = float(2.0**126)
+# Finite, so a QK accumulator started at it keeps the score to 2**-11: any score
+# above -3968 (log2 units) overflows exp2 and sets the reference.
+NREF_UNSET = float(2.0**12)
 
 
 def shared_ptr(elem_ty):
@@ -172,6 +181,8 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
     FP8 = kv_dtype == "fp8"
     assert FP8 or not fp8_mfma
     F8OPS = fp8_mfma
+    # Early V reads were tuned on the FP8 path only; on BF16 they cost time.
+    EV = EARLY_V if FP8 else 0
     D, DV, GQA, QLEN = _HEAD_DIM, _VALUE_DIM, _GQA, _QUERY_BLOCK
     M, R, CH = LAYOUT
     SLOT_TOKENS = 16 * CH
@@ -313,7 +324,12 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
 
         q_ops = load_q()
         qk_scales = [qk_scale] * M
-        if const_expr(F8OPS):
+        # E8M0 B scales of the hi/lo QK (unit unless set below).
+        q_e8m0 = [fx.Int32(127)] * M
+        # True where QK's accumulator starts at the row's exp2 addend, so the
+        # scores are the exp2 arguments.
+        QK_ADDEND = FP8 and not F8OPS
+        if const_expr(FP8):
             # Each row in E4M3 scaled by absmax / 448 (floored at the smallest
             # normal f32), the scale folded into the row's score scale.
             for m in range_constexpr(M):
@@ -325,12 +341,71 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                     absmax = fx.maxnumf(
                         absmax, fx.Float32(fx.gpu.shuffle_xor(absmax, sh, WAVE))
                     )
-                q_scale = fx.maxnumf(
-                    absmax * fx.Float32(1.0 / FP8_MAX), fx.Float32(MIN_NORMAL_F32)
+                if const_expr(F8OPS):
+                    q_scale = fx.maxnumf(
+                        absmax * fx.Float32(1.0 / FP8_MAX), fx.Float32(MIN_NORMAL_F32)
+                    )
+                    inv = fx.full(8, fx.Float32(_rcp(q_scale)), fx.Float32)
+                else:
+                    # The score scale folds into Q; the rest is a power of two
+                    # 2**(E - 126) >= absmax * scale / 448, applied by the MFMA's
+                    # E8M0 B scale (E + 1), so QK yields exp2 arguments directly.
+                    r = fx.maxnumf(
+                        absmax * qk_scale * fx.Float32(1.0 / FP8_MAX),
+                        fx.Float32(MIN_NORMAL_F32),
+                    )
+                    rbits = fx.Vector.from_elements([r], dtype=fx.Float32).bitcast(
+                        fx.Int32
+                    )[0]
+                    ex = fx.Int32(rbits) >> fx.Int32(23)
+                    q_e8m0[m] = ex + fx.Int32(1)
+                    ibits = (fx.Int32(253) - ex) << fx.Int32(23)
+                    inv2 = fx.Vector.from_elements([ibits], dtype=fx.Int32).bitcast(
+                        fx.Float32
+                    )[0]
+                    inv = fx.full(8, qk_scale * fx.Float32(inv2), fx.Float32)
+                    q_scale = None
+                if const_expr(F8OPS):
+                    q_ops[m] = [
+                        fp8_words(u * inv).bitcast(fx.Int64)[0] for u in units
+                    ]
+                else:
+                    # Q = hi + lo, both E4M3 (about 8 significant bits, as BF16):
+                    # QK runs as three 16x16x128 E4M3 MFMAs over [K, K] .
+                    # [Q_hi, Q_lo], K read from LDS with no widening. K words
+                    # 4p .. 4p + 3 (read p) hold Q's kk = 2p, 2p + 1.
+                    hi = []
+                    lo = []
+                    for u in units:
+                        us = u * inv
+                        hw = fp8_words(us)
+                        back = []
+                        for i in range_constexpr(2):
+                            for sel in (False, True):
+                                pr = fx.Vector(
+                                    fx.rocdl.cvt_pk_f32_fp8(
+                                        T.vec(2, T.f32), fx.Int32(hw[i]).ir_value(), sel
+                                    )
+                                )
+                                back += [pr[0], pr[1]]
+                        res = us - fx.Vector.from_elements(back, dtype=fx.Float32)
+                        hi.append(hw)
+                        lo.append(fp8_words(res))
+                    wins = [
+                        [hi[0], hi[1], hi[2], hi[3]],
+                        [lo[2], lo[3], hi[4], hi[5]],
+                        [lo[4], lo[5], lo[0], lo[1]],
+                    ]
+                    q_ops[m] = [
+                        fx.Vector.from_elements(
+                            [v[i] for v in win for i in range_constexpr(2)],
+                            dtype=fx.Int32,
+                        )
+                        for win in wins
+                    ]
+                qk_scales[m] = (
+                    qk_scale * q_scale if const_expr(F8OPS) else fx.Float32(1.0)
                 )
-                inv = fx.full(8, fx.Float32(_rcp(q_scale)), fx.Float32)
-                q_ops[m] = [fp8_words(u * inv).bitcast(fx.Int64)[0] for u in units]
-                qk_scales[m] = qk_scale * q_scale
 
         k_base = buf_base_i64(key_cache_ptr)
         v_base = buf_base_i64(value_cache_ptr)
@@ -737,7 +812,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                     elems += [pair[0], pair[1]]
             return fx.Vector.from_elements(elems, dtype=fx.BFloat16)
 
-        def qk_scores(stage):
+        def qk_scores(stage, nrefs):
             """S = K Q^T for a stage: lane (g, l16) of chunk c holds token
             16c + 4g + i, row l16."""
             k_stage, _ = stage_bases(stage)
@@ -775,8 +850,27 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             for c in range_constexpr(CH):
                 k_next = read_k(c + 1) if c + 1 < CH else None
                 for m in range_constexpr(M):
-                    s_acc[m][c] = fx.full(4, 0.0, fx.Float32)
-                for kk in range_constexpr(KK):
+                    s_acc[m][c] = (
+                        fx.full(4, fx.Float32(nrefs[m]), fx.Float32)
+                        if const_expr(QK_ADDEND)
+                        else fx.full(4, 0.0, fx.Float32)
+                    )
+                if const_expr(FP8 and not F8OPS):
+                    # Windows of K words matching q_ops' hi/lo windows: 0-7, 4-11,
+                    # then 8-11 with 0-3 (unit E8M0 scales).
+                    w = [k_ops[p][i] for p in range_constexpr(3) for i in range_constexpr(4)]
+                    kwins = [w[0:8], w[4:12], w[8:12] + w[0:4]]
+                    unit = fx.Int32(127)
+                    for wi in range_constexpr(3):
+                        a = fx.Vector.from_elements(kwins[wi], dtype=fx.Int32)
+                        for m in range_constexpr(M):
+                            s_acc[m][c] = fx.Vector(
+                                fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+                                    T.f32x4,
+                                    [a, q_ops[m][wi], s_acc[m][c], 0, 0, 0, unit, 0, q_e8m0[m]],
+                                )
+                            )
+                for kk in range_constexpr(0 if FP8 and not F8OPS else KK):
                     if const_expr(F8OPS):
                         k_op = fx.Vector(k_ops[kk // 2]).bitcast(fx.Int64)[kk % 2]
                     elif const_expr(FP8):
@@ -809,19 +903,20 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                         vals.append(v)
                 scores.append(vals)
 
-            def exp_scores(nrefs, hk=None):
-                """P against the current reference, and each lane's tile sum per row."""
+            def exp_scores(nrefs, hk=None, adj=None):
+                """P against the current reference, and each lane's tile sum per row.
+                With QK_ADDEND the scores already hold the reference the QK
+                started from; adj moves them to a new one."""
                 p_ops = []
                 tsum = []
                 for m in range_constexpr(M):
                     p = []
                     for v in scores[m]:
-                        e = fx.Float32(
-                            fx.exp2(
-                                fx.fma(v, qk_scales[m], nrefs[m]),
-                                fastmath="fast",
-                            )
-                        )
+                        if const_expr(QK_ADDEND):
+                            arg = v if const_expr(adj is None) else v + adj[m]
+                        else:
+                            arg = fx.fma(v, qk_scales[m], nrefs[m])
+                        e = fx.Float32(fx.exp2(arg, fastmath="fast"))
                         p.append(e)
                         if const_expr(hk is not None):
                             for load in hk.get(m * len(scores[m]) + len(p) - 1, []):
@@ -856,9 +951,20 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                     mx = scores[m][0]
                     for v in scores[m][1:]:
                         mx = fx.maxnumf(mx, v)
+                    if const_expr(QK_ADDEND):
+                        mx = mx - fx.Float32(state[m])
                     lmax.append(mx)
                 st = rescale(st, lmax)
-                p_ops, tsum = exp_scores(st[:M])
+                if const_expr(QK_ADDEND):
+                    p_ops, tsum = exp_scores(
+                        st[:M],
+                        adj=[
+                            fx.Float32(st[m]) - fx.Float32(state[m])
+                            for m in range_constexpr(M)
+                        ],
+                    )
+                else:
+                    p_ops, tsum = exp_scores(st[:M])
             for m in range_constexpr(M):
                 st[M + m] = st[M + m] + tsum[m]
             return st, p_ops
@@ -895,23 +1001,34 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                 parts.append(fx.Vector(v_reg.load()))
             return parts
 
-        def pv_accumulate(stage, p_flat, st):
-            """O += P V for a stage."""
+        def pv_accumulate(stage, p_flat, st, v_first=None, v_first_ops=None):
+            """O += P V for a stage. v_first: block 0's V reads, issued earlier
+            (v_first_ops: already widened, FP8)."""
             pairs = CH // 2
             o_acc = [
                 [st[2 * M + m * NB + nb] for nb in range_constexpr(NB)]
                 for m in range_constexpr(M)
             ]
-            v_cur = read_v(stage, 0)
+            n_early = 0 if v_first is None else len(v_first)
+
+            def v_block(b):
+                return v_first[b] if b < n_early else read_v(stage, b)
+
+            v_cur = v_block(0)
             for nb in range_constexpr(NB):
                 parts = v_cur
-                v_cur = read_v(stage, nb + 1) if nb + 1 < NB else None
+                v_cur = v_block(nb + 1) if nb + 1 < NB else None
                 if const_expr(F8OPS):
                     v_ops = [fx.Vector(w).bitcast(fx.Int64)[0] for w in parts]
                 elif const_expr(FP8):
-                    v_ops = [widen([w[0], w[1]]) for w in parts]
-                for m in range_constexpr(M):
-                    for j in range_constexpr(pairs):
+                    if const_expr(v_first_ops is not None and nb < len(v_first_ops)):
+                        v_ops = v_first_ops[nb]
+                    else:
+                        v_ops = [widen([w[0], w[1]]) for w in parts]
+                # j outer: the two rows' MFMAs share a V operand and alternate
+                # accumulators, and block j1's cvts get two MFMAs of shadow.
+                for j in range_constexpr(pairs):
+                    for m in range_constexpr(M):
                         p_op = p_flat[m * pairs + j]
                         if const_expr(F8OPS):
                             p_op = fx.Vector(p_op).bitcast(fx.Int64)[0]
@@ -938,13 +1055,34 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                 n_ds = CH * KK // 2 + NB * CH // 2
             else:
                 n_ds = (NB + KK) * CH
-            n_mfma = M * NB * (CH // 2) + M * KK * CH
+            # The first EARLY_V blocks' V reads issue in the softmax phase.
+            n_ds -= EV * (CH // 2 if FP8 else CH)
+            n_mfma = M * NB * (CH // 2) + M * (KK // 2 if FP8 and not F8OPS else KK) * CH
             lead = LDS_READ_LEAD_FP8 if FP8 else LDS_READ_LEAD
-            fx.rocdl.sched_dsrd(lead)
-            for _ in range_constexpr(n_ds - lead):
-                fx.rocdl.sched_mfma(1)
-                fx.rocdl.sched_dsrd(1)
-            fx.rocdl.sched_mfma(n_mfma - (n_ds - lead))
+            if const_expr(FP8 and not F8OPS):
+                # Only PV widens now (2 cvts per PV MFMA, none for QK): the
+                # first PV MFMA's 4 cvts up front, then 2 beside each PV MFMA.
+                n_pv = M * NB * (CH // 2)
+                fx.rocdl.sched_dsrd(lead)
+                n_cvt = 2 * n_pv - EV * 4 * (CH // 2)
+                ahead = 0 if EV > 0 else CVT_AHEAD_FP8
+                if const_expr(ahead > 0):
+                    fx.rocdl.sched_group_barrier(0x2, ahead, 0)
+                left = n_cvt - ahead
+                for i in range_constexpr(n_mfma):
+                    fx.rocdl.sched_mfma(1)
+                    if const_expr(i < n_ds - lead):
+                        fx.rocdl.sched_dsrd(1)
+                    if const_expr(left > 0):
+                        k = min(CVT_PER_MFMA_FP8, left)
+                        fx.rocdl.sched_group_barrier(0x2, k, 0)
+                        left -= k
+            else:
+                fx.rocdl.sched_dsrd(lead)
+                for _ in range_constexpr(n_ds - lead):
+                    fx.rocdl.sched_mfma(1)
+                    fx.rocdl.sched_dsrd(1)
+                fx.rocdl.sched_mfma(n_mfma - (n_ds - lead))
 
         def smod(x):
             return x & (STAGES - 1)
@@ -962,6 +1100,13 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             rel = it - t_begin
             state = carry[:STATE]
             s_flat = carry[STATE : STATE + M * CH]
+            pv_stage = smod(rel) if srel is None else srel % STAGES
+            v_first = None
+            v_first_ops = None
+            if const_expr(EV > 0):
+                v_first = [read_v(pv_stage, b) for b in range_constexpr(EV)]
+                # Keep the reads here, ahead of the softmax (no sink to their use).
+                sched_barrier()
 
             # Group 0's softmax runs beside group 1's PV of tile it - 1, so it fills
             # tile it - 2's stage.
@@ -978,6 +1123,10 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             p_flat = [_pin(p) for p in p_flat]
             sums = _pin(fx.Vector.from_elements(st[M : 2 * M], dtype=fx.Float32))
             st = st[:M] + [sums[m] for m in range_constexpr(M)] + st[2 * M :]
+            if const_expr(EV > 0 and FP8 and not F8OPS):
+                v_first_ops = [
+                    [widen([w[0], w[1]]) for w in blk] for blk in v_first
+                ]
             # Group 0: its share of tile it + 1 has landed (tile it + 2's, just
             # issued, may be in flight). Group 1 needs only the end-of-step wait;
             # this one (its tile it + 2 share, issued a step ago) is free and saves
@@ -989,10 +1138,10 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             # The wave in its MFMA phase wins issue over the sibling's softmax.
             set_priority(1)
             # The last tile's lookahead QK reads a stale stage; it is unused.
-            state = pv_accumulate(
-                smod(rel) if srel is None else srel % STAGES, p_flat, st
+            state = pv_accumulate(pv_stage, p_flat, st, v_first, v_first_ops)
+            s_next = qk_scores(
+                smod(rel + 1) if srel is None else (srel + 1) % STAGES, state[:M]
             )
-            s_next = qk_scores(smod(rel + 1) if srel is None else (srel + 1) % STAGES)
             schedule_pv_qk()
             set_priority(0)
             # Group 1: its share of tile it + 2 has landed (tile it + 3's, just
@@ -1176,7 +1325,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             gpu.barrier()
             if grp == 1:
                 gpu.barrier()
-            s0 = qk_scores(0)
+            s0 = qk_scores(0, [fx.Float32(NREF_UNSET)] * M)
             if grp == 1:
                 fx.rocdl.s_waitcnt(vmcnt=TILE_LOADS)
             gpu.barrier()
@@ -1355,9 +1504,12 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
 
     pa_decode_pingpong_launch.compile_hints.update(waves_per_eu=2, fastmath="contract")
     # iterative-ilp re-schedules for latency.
-    pa_decode_pingpong_launch.compile_hints["llvm_options"] = {
-        "amdgpu-sched-strategy": "iterative-ilp"
-    }
+    llvm_options = {"amdgpu-sched-strategy": "iterative-ilp"}
+    if kv_dtype == "fp8":
+        # SLP off: packed f32 does not issue beside the sibling wave's MFMAs.
+        # Only on the FP8 path: it costs the BF16 path about a tenth of its time.
+        llvm_options["slp-threshold"] = 100000
+    pa_decode_pingpong_launch.compile_hints["llvm_options"] = llvm_options
     return pa_decode_pingpong_launch
 
 
