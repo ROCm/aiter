@@ -127,7 +127,7 @@ def compile_mega_moe_stage1(
     async_a_copy: bool = False, use_tile_resource: bool = True,
     waves_per_eu_hint: int = 2, num_cu: int = 256, num_dispatch_cu: int = 32,
     b_nt: int = -1,
-    work_shards: int | None = None, payload_chunk_rows: int = 0,
+    work_shards: int | None = None, payload_chunk_rows: int = 0, ready_sweep: bool = False,
     tile_state_stride: int = 0, a_dtype: str = "fp8", out_dtype: str = "fp8",
     swiglu_limit: float = 0.0,
     act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
@@ -276,6 +276,9 @@ def compile_mega_moe_stage1(
         f"lb{str(float(situ_linear_beta)).replace('.', 'p')}"
     )
     WORK_BATCH = 1
+    # Compact work runs in ready (payload-arrival) order; groups of this many consecutive ready m-tiles sweep n
+    # together, so the CUs that run them at once read the same B tiles from L2 / MALL.
+    READY_GROUP = 8 if ready_sweep else 1
 
     kernel_name = (
         f"megamoe_stage1_{dispatch_path}_t{sort_block_m}x{tile_n}x{tile_k}"
@@ -287,7 +290,7 @@ def compile_mega_moe_stage1(
         f"_tr{int(use_tile_resource)}wpe{waves_per_eu_hint}_bnt{b_cache_modifier}_ws{WORK_SHARDS}"
         f"_pc{payload_chunk_rows}"
         f"_tss{tile_state_stride}"
-        f"_rc31_wb{WORK_BATCH}_adaptive_bc"
+        f"_rc31_wb{WORK_BATCH}_adaptive_bc{f'_roall_swz{READY_GROUP}_prio' if ready_sweep else ''}"
         f"_ix{int(indexed_payload)}"
         f"{swiglu_suffix}"
         f"{act_suffix}"
@@ -340,7 +343,6 @@ def compile_mega_moe_stage1(
         a_max_expert_tiles = fx.Int64(0)
         if const_expr(compact_dispatch):
             a_max_expert_tiles = _disp_ptr(DispatchSlot.MAX_EXPERT_TILES)
-
         if const_expr(compact_dispatch):
             ticket = fx.block_idx.x
             generation = fx.Int64(0)
@@ -554,6 +556,7 @@ def compile_mega_moe_stage1(
             narrow_final_a=NARROW_FINAL_A,
             swiglu_limit=swiglu_limit,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
+            mfma_prio=ready_sweep,
         )
 
         if tid == fx.Int32(0):
@@ -576,10 +579,14 @@ def compile_mega_moe_stage1(
         total_work = num_m_tiles * fx.Int32(N_TILES)
         use_ready_order = fx.Int32(0) == 1
         if const_expr(compact_dispatch):
-            max_expert_tiles = ptr_buf_tensor(a_max_expert_tiles, fx.Int32)[
-                fx.Int32(0)
-            ]
-            use_ready_order = max_expert_tiles * fx.Int32(4) >= num_m_tiles
+            if const_expr(ready_sweep):
+                # Always in ready order: the former max_expert_tiles test fell back to static order on skewed mixes.
+                use_ready_order = fx.Int32(0) == 0
+            else:
+                max_expert_tiles = ptr_buf_tensor(a_max_expert_tiles, fx.Int32)[
+                    fx.Int32(0)
+                ]
+                use_ready_order = max_expert_tiles * fx.Int32(4) >= num_m_tiles
 
         def _wait_tile_payload(flat):
             tile_index = flat // fx.Int32(N_TILES)
@@ -679,6 +686,15 @@ def compile_mega_moe_stage1(
                 if use_ready_order:
                     ready_slot = first_work // fx.Int32(N_TILES)
                     first_n_tile = first_work - ready_slot * fx.Int32(N_TILES)
+                    if const_expr(READY_GROUP > 1):
+                        group_work = fx.Int32(READY_GROUP * N_TILES)
+                        group = first_work // group_work
+                        rem = first_work - group * group_work
+                        group_m = fx.Int32(READY_GROUP)
+                        left = num_m_tiles - group * fx.Int32(READY_GROUP)
+                        group_m = (left < group_m).select(left, group_m)
+                        first_n_tile = rem // group_m
+                        ready_slot = group * fx.Int32(READY_GROUP) + (rem - first_n_tile * group_m)
                     if tid == fx.Int32(0):
                         comm_ops.wait_i32_until_equals(
                             a_ready_tile_epoch
@@ -791,6 +807,7 @@ def compile_mega_moe_stage1_bundle(
             b_nt=config.b_nt,
             work_shards=config.work_shards,
             payload_chunk_rows=config.payload_chunk_rows,
+            ready_sweep=config.ready_sweep,
             tile_state_stride=tile_state_stride,
             swiglu_limit=swiglu_limit,
             act=act,
@@ -901,7 +918,7 @@ def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_id
     mfma_amajor=False, swizzle_a=True, async_a_copy=False, num_dispatch_cu=32,
     use_tile_resource=True, waves_per_eu_hint=2,
     b_nt=-1, work_shards=None,
-    payload_chunk_rows=0, tile_state_stride=0,
+    payload_chunk_rows=0, tile_state_stride=0, ready_sweep=False,
     a_dtype="fp8", out_dtype="fp8",
     swiglu_limit=0.0, act="silu", situ_beta=1.0, situ_linear_beta=1.0):
     launch = compile_mega_moe_stage1(
@@ -912,7 +929,7 @@ def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_id
         grid_mult=grid_mult, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor, swizzle_a=swizzle_a,
         async_a_copy=async_a_copy, use_tile_resource=use_tile_resource,
         waves_per_eu_hint=waves_per_eu_hint, num_cu=num_cu, num_dispatch_cu=num_dispatch_cu,
-        b_nt=b_nt, work_shards=work_shards, payload_chunk_rows=payload_chunk_rows,
+        b_nt=b_nt, work_shards=work_shards, payload_chunk_rows=payload_chunk_rows, ready_sweep=ready_sweep,
         tile_state_stride=tile_state_stride, a_dtype=a_dtype, out_dtype=out_dtype,
         swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
     )

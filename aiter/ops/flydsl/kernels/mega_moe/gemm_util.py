@@ -750,10 +750,13 @@ class AScaleLoader:
 class MfmaScaleGU:
     """Gate/up scaled-MFMA atoms for FP8/FP4 A x FP4 B."""
 
-    def __init__(self, *, m_repeat, num_acc_n, a_dtype="fp8", a_look=False):
+    def __init__(self, *, m_repeat, num_acc_n, a_dtype="fp8", a_look=False, prio=False):
         # a_look: the A-major K-steps read each A operand one MFMA group ahead of its use (two operands live), so
         # its LDS latency passes under the previous group's MFMAs instead of in front of its own.
+        # prio: the A-major K-steps run at raised wave priority, so the MFMA waves of a CU win the issue slot
+        # from the waves that only copy A / scales.
         self._a_look = bool(a_look)
+        self._prio = bool(prio)
         self._m_repeat = m_repeat
         self._num_acc_n = num_acc_n
         self._is_fp4 = a_dtype == "fp4"
@@ -850,6 +853,8 @@ class MfmaScaleGU:
         ngrp = m_rep * _PACK
         g = 0
         nb = 0
+        if const_expr(self._prio):
+            rocdl.s_setprio(3)
         a_ahead = a_load(0, 0) if const_expr(self._a_look) else None
         for mi in range_constexpr(m_rep):
             ia = mi % _PACK
@@ -882,6 +887,8 @@ class MfmaScaleGU:
         while nb < nn:
             b_next[nb] = load_next(nb)
             nb += 1
+        if const_expr(self._prio):
+            rocdl.s_setprio(0)
         return acc, b_next
 
     def call_pipe_km(self, a_load, b_prev, acc, sa, sb, load_next_k):
@@ -923,6 +930,8 @@ class MfmaScaleGU:
         g = 0
         m_rep = self._m_repeat if groups is None else int(groups)
         ngrp = m_rep * _PACK
+        if const_expr(self._prio):
+            rocdl.s_setprio(3)
         a_ahead = a_load(0, 0) if const_expr(self._a_look) else None
         for mi in range_constexpr(m_rep):
             ia = mi % _PACK
@@ -948,6 +957,8 @@ class MfmaScaleGU:
                         ia,
                         ni % _PACK,
                     )
+        if const_expr(self._prio):
+            rocdl.s_setprio(0)
         return acc
 
 

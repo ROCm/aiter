@@ -677,6 +677,16 @@ def test_large_m_capacity_validated():
                 _plan(mtpr, large=True)
 
 
+def _stage1_table(config):
+    """The Stage1 tuple as before ready_sweep existed: that field is left out while it is False (the fused route
+    and every config that predates it keep False)."""
+    return tuple(
+        getattr(config.stage1, f.name)
+        for f in fields(type(config.stage1))
+        if f.name != "ready_sweep" or config.stage1.ready_sweep
+    )
+
+
 # Every EP8 V4-Pro A8W4 fused launch config (the untuned small-input configs and
 # the hidden-7168 large-input tune): a change must be a tune's. On a mismatch
 # the assertion shows the current table.
@@ -714,7 +724,7 @@ _FUSED_CASES = (
     (8192, 8192),
     (16384, 16384),
 )
-_FUSED_DIGEST = "5467b3295abc920a9fa0ad48950d9de80cb45f0ed949f74fb75dff10a33eabcd"
+_FUSED_DIGEST = "f3a89d3720c8aadc02b0e85ddc9cd33a9ffdef0d9d456d731c47267f45f4226e"
 
 
 def test_fused_configs_unchanged():
@@ -722,7 +732,7 @@ def test_fused_configs_unchanged():
     for mtpr, tokens in _FUSED_CASES:
         config = select_fused_config(tokens, mtpr)
         table[(mtpr, tokens)] = (
-            astuple(config.stage1),
+            _stage1_table(config),
             astuple(config.stage2),
             config.p2p_quant,
         )
@@ -940,7 +950,7 @@ _LATE_KNOBS = (
 
 def _knob_table(config):
     return (
-        astuple(config.stage1),
+        _stage1_table(config),
         astuple(config.stage2),
         config.p2p_quant,
         tuple(
@@ -961,7 +971,7 @@ def _knob_table(config):
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
 # small-input configs and on the large-input config at MTPR 8192), with the per-bucket table
 # (_V41_FLASH_EP4_SMALL_KNOBS) at 32, 64 and 128 tokens. On a mismatch the assertion shows the current table.
-_EP4_FUSED_DIGEST = "ba1439794b21d96ea2fe63f5babb3d8a7e5f233431c10b35fecc631fcd9be238"
+_EP4_FUSED_DIGEST = "60efc6825fb0ea4481ef7d3695c3f3006c7c1291a1e1983a8d70b135c4af4701"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -1019,7 +1029,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # current table. Pinned with the ring GEMM cores at every small-input bucket and the per-bucket table
 # (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens.
 _V41EP8_FUSED_DIGEST = (
-    "e6ceda2e47588213a46d4896eb5e5ca7be4fe48dce3f5fbaf2596afceaa20e54"
+    "0af21cefd44cd647cde1b77072440743ab555cc0f79cc7e908289cf74950a74c"
 )
 
 
@@ -1358,7 +1368,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "cd91845b8b5b79418e851bbd05b44383006ea8a28fbedd3d38712d9143e3a6d0"
+_EP2_FUSED_DIGEST = "b692ef7589e5e347136f90707f5a423e2b7d51468b3694de9e348acb983f33c8"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1787,10 +1797,10 @@ _A4W4_DIGEST_LARGE_MTPRS = {
     "v41_flash_ep2": (8192, 16384),
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
-    "v41_flash_ep8": "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d",
-    "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
-    "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
+    "v4_pro_ep8": "7ee20121641522a58c5e7aa23aee347dd8585bd8b99932745f931b8a702f6495",
+    "v41_flash_ep8": "7de0384b82d6fb12079d1f3ae91237fdca4c48524e79ab1cf2f26a9905c5f23e",
+    "v41_flash_ep4": "0b79f0d7da81b3fddd95c43b0fc467649adc7c830424816665991632832c5e78",
+    "v41_flash_ep2": "f5100de99937c49210622b58532a28ec0d815a7f9d0020d16df35a00213f0e07",
 }
 
 
@@ -1839,3 +1849,20 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
         expected = select_mega_moe_config(rows, 8192).stage1.sort_block_m
         assert moe.m_tile(None, rows) == expected, rows
     assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
+
+
+_V41_FLASH_EP8_STAGED = {"model_dim": 5120, "inter_dim": 2304, "experts_per_rank": 48}
+
+
+def test_v41_flash_ep8_staged_dynamic_stage2_from_16384():
+    """The EP8 V4.1-Flash staged tune runs the ticket-claimed Stage2 schedule, and a narrower dispatch cohort,
+    from the 16384 bucket; the smaller buckets keep the static schedule."""
+    for bucket in (4096, 8192, 16384, 32768):
+        config = select_mega_moe_config(bucket, 32768, **_V41_FLASH_EP8_STAGED)
+        dynamic = bucket >= 16384
+        assert config.stage2.dyn_group == (2 if dynamic else 0), bucket
+        assert config.stage2.persist and not config.stage2.aligned_pair, bucket
+        assert (config.stage1.num_dispatch_cu == 48) == dynamic, bucket
+    # Other networks keep the static schedule at every bucket.
+    for bucket in (16384, 32768):
+        assert select_mega_moe_config(bucket, 32768).stage2.dyn_group == 0, bucket
