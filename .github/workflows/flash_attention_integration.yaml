@@ -83,11 +83,11 @@ jobs:
       run_triton: ${{ steps.gate.outputs.run_triton }}
       run_ck: ${{ steps.gate.outputs.run_ck }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
@@ -144,7 +144,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -181,7 +181,7 @@ jobs:
 
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -245,7 +245,7 @@ jobs:
       # content hash, so a cache hit never serves a stale kernel. Mounted below at
       # /root/.triton.
       - name: Triton JIT cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .triton-cache
           key: triton-${{ matrix.label }}-${{ github.sha }}
@@ -417,7 +417,7 @@ jobs:
         # transiently (CreateArtifact), so an upload flake must not fail the whole bench
         # job. A missing artifact just means the PR compare warns "no baseline" (warn-only).
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flash-attention-triton-benchmark-${{ matrix.label }}
           path: |
@@ -446,10 +446,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download current MHA bench CSV (MI350X DPX)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: flash-attention-triton-benchmark-MI350X-DPX
@@ -471,7 +471,7 @@ jobs:
       - name: Fetch baseline from PR base.sha
         if: steps.current.outputs.found == 'true'
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v21
+        uses: dawidd6/action-download-artifact@v28
         timeout-minutes: 10
         with:
           workflow: flash_attention_integration.yaml
@@ -486,7 +486,7 @@ jobs:
       - name: Fallback baseline from latest main
         if: steps.current.outputs.found == 'true'
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v21
+        uses: dawidd6/action-download-artifact@v28
         timeout-minutes: 10
         with:
           workflow: flash_attention_integration.yaml
@@ -536,13 +536,13 @@ jobs:
         run: git config --global core.longpaths true
 
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -582,12 +582,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.13'
 
@@ -623,7 +623,7 @@ jobs:
 
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0

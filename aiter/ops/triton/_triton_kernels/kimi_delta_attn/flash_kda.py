@@ -75,7 +75,11 @@ from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
-from aiter.utility.graph_alloc import _capture_id, persistent_alloc
+from aiter.utility.graph_alloc import (
+    _capture_id,
+    persistent_alloc,
+    relaxed_capture_mode,
+)
 
 _LOGGER = AiterTritonLogger()
 
@@ -1206,7 +1210,9 @@ _GRAPH_HELD = {}
 
 def _upload(rows, device, scope, dtype=torch.int32):
     # Pinned and non-blocking: a pageable copy would wait for the GPU queue.
-    src = torch.tensor(rows, dtype=dtype, device="cpu", pin_memory=True)
+    # A global-mode capture rejects the pinned allocation itself.
+    with contextlib.nullcontext() if scope[1] is None else relaxed_capture_mode():
+        src = torch.tensor(rows, dtype=dtype, device="cpu", pin_memory=True)
     with contextlib.nullcontext() if scope[1] is None else persistent_alloc(device):
         out = src.to(device, non_blocking=True)
     if scope[1] is not None:
