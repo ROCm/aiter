@@ -693,6 +693,41 @@ def test_template_builds_no_small_input_route_on_a_large_input_only_layout(
         assert "route=large_m:2048" in template.resolve(tokens, False).description
 
 
+@requires_mori
+@pytest.mark.parametrize(
+    "spec",
+    [
+        seg_mod.MegaV2Spec(
+            8, 7168, 3072, 384, 6, "a8w4", 1024, swiglu_limit=10.0, routed=True
+        ),
+        seg_mod.MegaV2Spec(
+            8, 5120, 2304, 128, 3, "a8w4", 8192, swiglu_limit=10.0, routed=True
+        ),
+        seg_mod.MegaV2Spec(8, 4096, 4096, 256, 8, "a4w4", 2048, routed=True),
+        seg_mod.MegaV2Spec(4, 4096, 4096, 256, 8, "a4w4", 2048, routed=True),
+    ],
+    ids=["v4-pro", "v4.1-flash-draft", "muse-spark-ep8", "muse-spark-ep4"],
+)
+def test_the_spec_plans_what_the_constructor_builds(spec):
+    """The spec's plan is the plan the constructor builds (run dry, as `instance_need`
+    runs it), or `MegaMoEV2Segment.prepare()` refuses the instance: on a layout with
+    both fused routes, one with the small-input route only, and Muse Spark's, with the
+    large-input route only."""
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    weights = _meta_weights(
+        spec.experts // spec.world_size, model=spec.model_dim, inter=spec.inter_dim
+    )
+    dev = torch.device("cuda", 0)
+    with dry_run("gfx950", 256), seg_mod._counting_shmem(dev, []):
+        fake = [
+            torch.empty(t.shape, dtype=t.dtype, device=dev)
+            for t in (weights.w1, weights.w1_scale, weights.w2, weights.w2_scale)
+        ]
+        built = seg_mod._build(spec, 0, *fake)._bundle_plan
+    assert built == spec.bundle_plan("gfx950", 256)
+
+
 @pytest.mark.parametrize(
     "kw, match",
     [
