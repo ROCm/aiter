@@ -289,12 +289,33 @@ def flydsl_mla_pagesize1_fp8_fp8(
     cp_rank=0,
     stream=None,
 ):
+    from .kernels.mla_gfx1250.mla_common import rows_packed
     from .kernels.mla_gfx1250.mla_pagesize1_fp8_fp8 import (
         launch_mla_pagesize1_fp8_fp8,
     )
 
+    launch = launch_mla_pagesize1_fp8_fp8
+    # Experimental, opt-in only (both slower than the default kernel on gfx1250 today):
+    # AITER_MLA_PS1_PACKED_VARIANT=pair (two waves per SIMD, PV columns split A/B) or
+    # =split (wave pairs split the PV columns) for row-packed shapes.
+    import os
+
+    variant = os.environ.get("AITER_MLA_PS1_PACKED_VARIANT", "")
+    if (
+        variant in ("pair", "split")
+        and rows_packed(q.size(1), int(max_seqlen_q), True)
+        and not (int(cp_world_size) > 1 and bool(causal))
+    ):
+        if variant == "pair":
+            from .kernels.mla_gfx1250.mla_pagesize1_fp8_fp8_pair import (
+                launch_mla_pagesize1_fp8_fp8_pair as launch,
+            )
+        else:
+            from .kernels.mla_gfx1250.mla_pagesize1_fp8_fp8_split import (
+                launch_mla_pagesize1_fp8_fp8_split as launch,
+            )
     _run_pagesize1(
-        launch_mla_pagesize1_fp8_fp8,
+        launch,
         torch.float8_e4m3fn,
         fx.Int8,
         split_data,
