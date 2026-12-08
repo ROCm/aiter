@@ -17,13 +17,9 @@ import torch
 import triton
 
 # AITER: Triton kernel wrappers
-from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_dgrad import (
+from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm import (
     gmm_dgrad as gluon_gmm_dgrad,
-)
-from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_fprop import (
     gmm_fprop as gluon_gmm_fprop,
-)
-from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_wgrad import (
     gmm_wgrad as gluon_gmm_wgrad,
 )
 from aiter.ops.triton.gemm.grouped.gmm import (

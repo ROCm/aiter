@@ -26,9 +26,11 @@ from aiter.ops.triton.gemm.grouped.gmm import (
 from aiter.ops.triton.gemm.grouped.gmm import (
     ptgmm as triton_ptgmm,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_dgrad import gmm_dgrad
-from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_fprop import gmm_fprop
-from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm_wgrad import gmm_wgrad
+from aiter.ops.triton._gluon_kernels.gfx950.gemm.grouped.gmm import (
+    gmm_dgrad,
+    gmm_fprop,
+    gmm_wgrad,
+)
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 # AITER: GMM defaults and utility functions
