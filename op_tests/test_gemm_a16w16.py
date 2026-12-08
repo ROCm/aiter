@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import itertools
 import os
 import random
 from functools import lru_cache
@@ -201,6 +202,10 @@ FP8_ROWWISE_M = [1, 8, 80, 160, 168, 700, 1024, 2774]
 # M at which the other scale layouts and per-tensor scales also run.
 FP8_SCALE_LAYOUT_M = (1, 80, 700)
 FP8_SCALE_LAYOUTS = ["[N, 1]", "[N]", "[1, N]", "per-tensor"]
+# The default run's fp8 cases: every scale layout on a small shape, which the
+# default table leaves on the Torch fallback. GPUs with fp8 GEMMs only.
+FP8_SCALES_MNK = [(1, 1024, 512), (80, 1024, 512)]
+FP8_SCALES_GFX = ("gfx942", "gfx950")
 
 
 def fp8_rowwise_inputs(m, n, k):
@@ -300,7 +305,15 @@ def test_gemm_fp8_rowwise(m, n, k, scales="[N, 1]"):
         ("torch", run_fp8_torch, *torch_scales),
         ("tgemm", run_fp8_tgemm, scale_a, scale_b),
     ):
-        out, us = run_perftest(func, xq, wq, sa, sb, num_iters=TEST_NUM_ITERS)
+        try:
+            out, us = run_perftest(func, xq, wq, sa, sb, num_iters=TEST_NUM_ITERS)
+        except RuntimeError as e:
+            if name != "torch":
+                raise
+            # Where torch._scaled_mm refuses the scales, tgemm.mm computes in
+            # FP32 instead and is still checked; the baseline has no time.
+            aiter.logger.warning(f"torch._scaled_mm refuses {scales} scales: {e}")
+            continue
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
@@ -947,10 +960,22 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g", "fp8_rowwise"],
-    default=["normal", "asm_4g"],
+    choices=[
+        "normal",
+        "skinny",
+        "out",
+        "empty",
+        "compile",
+        "asm_4g",
+        "fp8_scales",
+        "fp8_rowwise",
+    ],
+    default=["normal", "asm_4g", "fp8_scales"],
     help="""Select test to run.
-    e.g.: -t normal asm_4g    # default
+    e.g.: -t normal asm_4g fp8_scales    # default
+          or -t fp8_scales    # fp8 per-token x per-channel scales in each
+                              # layout and per-tensor scales on a small shape,
+                              # against an FP32 reference (gfx942, gfx950)
           or -t skinny
           or -t fp8_rowwise    # fp8 with per-token x per-channel (and
                                # per-tensor) scales against an FP32 reference;
@@ -1030,6 +1055,7 @@ parser.add_argument(
 args = parser.parse_args()
 
 df = []
+fp8_df = []
 fp8_failures = []
 for test in args.test:
     if test == "normal":
@@ -1062,6 +1088,15 @@ for test in args.test:
     elif test == "asm_4g":
         test_asm_last_tile_at_allocation_end()
         test_asm_4gib_operands()
+    elif test == "fp8_scales":
+        if get_gfx() not in FP8_SCALES_GFX:
+            aiter.logger.warning(f"fp8_scales: no fp8 GEMM cases for {get_gfx()}")
+            continue
+        for (m, n, k), scales in itertools.product(FP8_SCALES_MNK, FP8_SCALE_LAYOUTS):
+            ret = test_gemm_fp8_rowwise(m, n, k, scales=scales)
+            fp8_df.append(ret)
+            if any(v for key, v in ret.items() if key.endswith(" err")):
+                fp8_failures.append(((m, n, k), scales))
     elif test == "fp8_rowwise":
         cases = [(mnk, "[N, 1]") for mnk in args.mnk or []] or [
             ((m, n, k), scales)
@@ -1071,12 +1106,17 @@ for test in args.test:
         ]
         for (m, n, k), scales in cases:
             ret = test_gemm_fp8_rowwise(m, n, k, scales=scales)
-            df.append(ret)
+            fp8_df.append(ret)
             if any(v for key, v in ret.items() if key.endswith(" err")):
                 fp8_failures.append(((m, n, k), scales))
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("gemm_a16w16 summary (markdown):\n%s", df_md)
+if fp8_df:
+    aiter.logger.info(
+        "gemm_a16w16 fp8 summary (markdown):\n%s",
+        pd.DataFrame(fp8_df).to_markdown(index=False),
+    )
 if args.graph:
     aiter.logger.info("all graph capture/replay checks passed")
 if fp8_failures:
