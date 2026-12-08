@@ -516,9 +516,17 @@ def _k3_splits(row_programs, row_tiles):
 
 
 def _k3_plan(num_queries, num_heads, row_tiles):
-    """(BLOCK_H, KV split count) of a launch."""
-    block_h = 16 if num_heads <= 16 or (num_heads <= 32 and num_queries <= 8) else 32
-    return block_h, _k3_splits(num_queries * -(-num_heads // block_h), row_tiles)
+    """(BLOCK_H, KV split count) of a launch. With 17-32 heads, two 16-head
+    workgroups per row finish sooner than one 32-head one where the splits still
+    keep every wave resident: 12 splits up to 32 rows, 4 for 97-128 rows (MI455
+    sweep at 24 heads, 256-2048 keys: 5-25% faster; other row counts did not
+    gain reliably)."""
+    if num_heads <= 16 or (num_heads <= 32 and num_queries <= 8):
+        return 16, _k3_splits(num_queries * -(-num_heads // 16), row_tiles)
+    if num_heads <= 32 and (num_queries <= 32 or 96 < num_queries <= 128):
+        splits = 12 if num_queries <= 32 else 4
+        return 16, splits if 2 * splits <= row_tiles else max(1, row_tiles // 2)
+    return 32, _k3_splits(num_queries * -(-num_heads // 32), row_tiles)
 
 
 def _forward_k3_640(
