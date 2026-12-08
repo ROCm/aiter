@@ -1818,6 +1818,79 @@ def test_mhc_post_pre_decode_dispatch(
 
 
 @benchmark()
+def test_mhc_post_pre_gfx942_dispatch(
+    m, hidden_size, hc_mult, with_norm=True, dtype=dtypes.bf16, seed=0
+):
+    """gfx942, 304 CUs: one fused GEMM with the set config below the bound, none above."""
+    from aiter.ops import mhc as mhc_ops
+
+    hc_mult3 = hc_mult * 2 + hc_mult * hc_mult
+    gen = make_generator(seed)
+    layer_input = fill((m, hidden_size), "norm", gen, dtype=dtype)
+    residual_in = fill((m, hc_mult, hidden_size), "norm", gen, dtype=dtype)
+    post_layer_mix = fill((m, hc_mult, 1), "norm", gen, dtype=dtypes.fp32)
+    comb_res_mix = fill((m, hc_mult, hc_mult), "norm", gen, dtype=dtypes.fp32)
+    fn = fill((hc_mult3, hc_mult * hidden_size), "norm", gen, dtype=dtypes.fp32)
+    hc_scale = fill((3,), "norm", gen, dtype=dtypes.fp32) * 0.1
+    hc_base = fill((hc_mult3,), "norm", gen, dtype=dtypes.fp32) * 0.1
+    extra_args = {
+        "rms_eps": 1e-5,
+        "hc_pre_eps": 1e-6,
+        "hc_sinkhorn_eps": 1e-6,
+        "hc_post_mult_value": 2.0,
+        "sinkhorn_repeat": 20,
+        "norm_weight": (
+            fill((hidden_size,), "norm", gen, dtype=dtype) if with_norm else None
+        ),
+        "norm_eps": 1e-5,
+    }
+    refs = mhc_post_pre_ref(
+        layer_input,
+        residual_in,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        **extra_args,
+    )
+
+    launches = []
+    fused_gemm = mhc_ops.mhc_fused_post_pre_gemm_sqrsum
+
+    def record(*args, **kwargs):
+        launches.append((args[1].size(0), *args[8:11]))
+        return fused_gemm(*args, **kwargs)
+
+    with patch.object(mhc_ops, "mhc_fused_post_pre_gemm_sqrsum", record):
+        outs = aiter.mhc_fused_post_pre(
+            layer_input,
+            residual_in,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            **extra_args,
+        )
+    bound = mhc_ops._mhc_fused_post_pre_m_upper_bound("gfx942", hidden_size, False)
+    row = mhc_ops._mhc_fused_config_gfx942_304(m, hidden_size, False)
+    expected = []
+    if m < bound:
+        expected = [row or mhc_ops.get_mhc_fused_post_pre_config(m, hidden_size)]
+    assert launches == [tuple(e) for e in expected], (launches, expected)
+    ret = {"bound": bound, "path": "fused" if expected else "post+pre"}
+    ret["setting"] = "table" if row else ("computed" if expected else "-")
+    for what, ref, out in zip(
+        ("post_mix", "comb_mix", "layer_input", "next_residual"), refs, outs
+    ):
+        err = assertAllclose(ref, out, msg=f"gfx942 dispatch/{what}")
+        if what == "layer_input":
+            ret["err"] = err
+    return ret
+
+
+@benchmark()
 def test_mhc_post_pre_store_dispatch(
     m, hidden_size, hc_mult, w_preshuffle_bf16=False, dtype=dtypes.bf16, seed=0
 ):
@@ -2323,6 +2396,45 @@ if get_gfx_runtime() == "gfx950" and get_cu_num() == 256:
     print_json_table("mhc_post_pre decode dispatch summary", df)
 else:
     aiter.logger.warning("skip mhc_post_pre decode dispatch cases: 256-CU gfx950 only")
+
+# Rows ascend from m=1 without gaps, with settings the fused GEMM has.
+for hidden_size, rows in aiter.ops.mhc.MHC_FUSED_CONFIG_GFX942_304.items():
+    last = 0
+    for m_first, m_last, split_k, tile_m, tile_n, tile_k in rows:
+        assert m_first == last + 1 and m_first <= m_last, rows
+        assert tile_m in (16, 32, 64) and tile_n in (16, 32), rows
+        assert tile_k in (32, 64) and (tile_m, tile_k) != (64, 64), rows
+        assert hidden_size % (split_k * tile_k) == 0, rows
+        assert hidden_size // split_k >= 2 * tile_k, rows
+        last = m_last
+
+if get_gfx_runtime() == "gfx942" and get_cu_num() == 304:
+    df = []
+    for hidden_size, rows in sorted(aiter.ops.mhc.MHC_FUSED_CONFIG_GFX942_304.items()):
+        edges = {m for m_first, m_last, *_ in rows for m in (m_first, m_last)}
+        for m in sorted(edges | {rows[-1][1] + 1, 1024}):
+            df.append(
+                test_mhc_post_pre_gfx942_dispatch(
+                    m=m, hidden_size=hidden_size, hc_mult=4, seed=args.seed
+                )
+            )
+    for hidden_size, m, with_norm in (
+        (4096, 256, False),
+        (5120, 127, True),
+        (5120, 128, True),
+    ):
+        df.append(
+            test_mhc_post_pre_gfx942_dispatch(
+                m=m,
+                hidden_size=hidden_size,
+                hc_mult=4,
+                with_norm=with_norm,
+                seed=args.seed,
+            )
+        )
+    print_json_table("mhc_post_pre gfx942 dispatch summary", df)
+else:
+    aiter.logger.warning("skip mhc_post_pre gfx942 dispatch cases: 304-CU gfx942 only")
 
 
 if (

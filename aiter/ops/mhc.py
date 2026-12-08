@@ -688,6 +688,34 @@ def _mhc_fused_decode_config_gfx950_256(m, hidden_size, w_preshuffle_bf16):
     return None
 
 
+# gfx942, 304 CUs, FP32 fn, keyed by hidden_size: (first m, last m, split_k, tile_m,
+# tile_n, tile_k). Above the last row mhc_post + mhc_pre is faster, so it sets the bound.
+MHC_FUSED_CONFIG_GFX942_304 = {
+    4096: (
+        (1, 32, 64, 16, 16, 32),
+        (33, 64, 64, 16, 32, 32),
+        (65, 511, 32, 16, 32, 32),
+        (512, 639, 32, 32, 32, 32),
+    ),
+}
+
+
+def _mhc_fused_config_gfx942_304(m, hidden_size, w_preshuffle_bf16):
+    if w_preshuffle_bf16:
+        return None
+    for m_first, m_last, *setting in MHC_FUSED_CONFIG_GFX942_304.get(hidden_size, ()):
+        if m_first <= m <= m_last:
+            return tuple(setting)
+    return None
+
+
+def _mhc_fused_post_pre_m_upper_bound(arch, hidden_size, w_preshuffle_bf16) -> int:
+    rows = MHC_FUSED_CONFIG_GFX942_304.get(hidden_size)
+    if arch == "gfx942" and rows and not w_preshuffle_bf16 and get_cu_num() == 304:
+        return rows[-1][1] + 1
+    return MHC_FUSED_POST_PRE_M_UPPER_BOUND.get(arch, 1024)
+
+
 # Per-chip tuned config registry, keyed by (gfx_arch, cu_num).
 # Each entry: (m, hidden_size, num_cu) -> (splitk, tile_m, tile_n, tile_k).
 _MHC_FUSED_POST_PRE_CONFIG = {
@@ -720,7 +748,8 @@ def get_mhc_fused_post_pre_config(
 
     Looks up a per-chip tuned policy keyed by (gfx_arch, cu_num); falls back to a
     conservative default for untuned chips. On gfx950 with 256 CUs the measured rows
-    of MHC_FUSED_DECODE_CONFIG_GFX950_256 come first. Packed BF16 with shuffled
+    of MHC_FUSED_DECODE_CONFIG_GFX950_256 come first, on gfx942 with 304 CUs those of
+    MHC_FUSED_CONFIG_GFX942_304. Packed BF16 with shuffled
     residuals has separate GEMM + reduction tuning. K = hidden_size per stream.
     """
     num_cu = get_cu_num()
@@ -737,6 +766,10 @@ def get_mhc_fused_post_pre_config(
         decode = _mhc_fused_decode_config_gfx950_256(m, hidden_size, w_preshuffle_bf16)
         if decode is not None:
             return decode
+    if (arch, num_cu) == ("gfx942", 304):
+        row = _mhc_fused_config_gfx942_304(m, hidden_size, w_preshuffle_bf16)
+        if row is not None:
+            return row
     policy = _MHC_FUSED_POST_PRE_CONFIG.get((arch, num_cu), _mhc_fused_config_default)
     split_k, tile_m, tile_n, tile_k = policy(m, hidden_size, num_cu)
     if (arch, num_cu) == ("gfx950", 256) and not w_preshuffle_bf16 and m <= 1024:
@@ -1795,7 +1828,9 @@ def _mhc_fused_post_pre_native(
     _check_mhc_post_pre_backend(backend)
     _check_mhc_res_preshuffle_arch(res_preshuffle, arch)
     res_preshuffle = res_preshuffle and mhc_res_shuffle_enabled(m, arch)
-    fused_m_upper_bound = MHC_FUSED_POST_PRE_M_UPPER_BOUND.get(arch, 1024)
+    fused_m_upper_bound = _mhc_fused_post_pre_m_upper_bound(
+        arch, hidden_size, w_preshuffle_bf16
+    )
 
     gram = None
     if (
