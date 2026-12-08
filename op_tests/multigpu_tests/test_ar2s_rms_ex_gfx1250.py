@@ -22,7 +22,10 @@ usage (4 GPUs): python3 test_ar2s_rms_ex_gfx1250.py \
 
 import argparse
 import os
+import queue
 import statistics
+import sys
+import time
 from functools import partial
 
 import torch
@@ -32,6 +35,9 @@ import torch.multiprocessing as mp
 H = 6144
 TP = 4
 EPS = 1e-6
+# The whole run (checks, bench) finishes well inside this on an idle MI455X
+# node; past it, or once a rank has died, the run is stopped.
+RUN_TIMEOUT_S = 1800
 
 
 def worker(rank, port, args, q):
@@ -284,9 +290,31 @@ def main():
     ps = [mp.Process(target=worker, args=(r, port, a, q)) for r in range(TP)]
     for p in ps:
         p.start()
-    res = q.get()
+    deadline = time.monotonic() + RUN_TIMEOUT_S
+    res = None
+    while res is None:
+        try:
+            res = q.get(timeout=5)
+        except queue.Empty:
+            # Rank 0 posts the results; a rank that trapped in a bounded flag
+            # wait (or raised) leaves the others in their collectives.
+            dead = [(r, p.exitcode) for r, p in enumerate(ps) if p.exitcode]
+            if dead or time.monotonic() > deadline:
+                for p in ps:
+                    p.terminate()
+                for p in ps:
+                    p.join()
+                why = (
+                    f"ranks exited {dead}"
+                    if dead
+                    else f"no result in {RUN_TIMEOUT_S} s"
+                )
+                sys.exit(f"ar2s ex: {why}")
     for p in ps:
         p.join()
+    exits = [(r, p.exitcode) for r, p in enumerate(ps) if p.exitcode]
+    if exits:
+        sys.exit(f"ar2s ex: ranks exited {exits}")
     print("SUMMARY")
     for r in res:
         print(r)
