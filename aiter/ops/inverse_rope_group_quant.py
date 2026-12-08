@@ -8,6 +8,8 @@ kernel with the QK-norm/RoPE input-path ops, so folding it into their 6k-line
 translation unit would only make every edit there rebuild it.
 """
 
+import os
+
 import torch
 from torch import Tensor
 
@@ -25,6 +27,11 @@ SCALE_LAYOUTS = {"row": 0, "mfma_tile": 1, "n32k4": 2}
 # refuses the wrong-family layout too, but AITER_CHECK aborts the process; catch
 # it here first so a bad `scale_layout` argument raises like every other one.
 _LAYOUT_REQUIRES_CDNA = {"mfma_tile": True, "n32k4": False}
+
+# Opt-in FlyDSL kernel (gfx950, bf16 o, quant_group_size=32, row scales): the
+# configuration DeepSeek-V4.1 runs. Bit-identical to the HIP kernel; any call
+# it does not serve runs the HIP kernel as before.
+_USE_FLYDSL = os.environ.get("AITER_FLYDSL_INV_ROPE_GROUP_QUANT", "0") == "1"
 
 
 def _check_layout_arch(scale_layout: str) -> None:
@@ -45,6 +52,26 @@ def _check_layout_arch(scale_layout: str) -> None:
         f"scale_layout={scale_layout!r} feeds {consumer} and has no consumer on "
         f"{gfx}, so it is not built there -- use {other!r} instead"
     )
+
+
+def _flydsl_kernel(*args):
+    """The FlyDSL launcher when it is enabled and serves this call, else None.
+
+    ``args`` are those of :func:`_inverse_rope_group_quant_native`, with the
+    output buffers allocated.
+    """
+    if not _USE_FLYDSL:
+        return None
+    try:
+        from .flydsl.kernels.inverse_rope_group_quant import (
+            flydsl_inverse_rope_group_quant,
+            flydsl_inverse_rope_group_quant_supported,
+        )
+    except ImportError:  # no (or too old a) FlyDSL
+        return None
+    if not flydsl_inverse_rope_group_quant_supported(*args):
+        return None
+    return flydsl_inverse_rope_group_quant
 
 
 @compile_ops(
@@ -201,6 +228,21 @@ def _inverse_rope_group_quant_native(
         # comparing whole scale buffers byte-for-byte has to mask it off (md
         # 20.4.1 has the one place that did).
         x_scale = torch.empty(shape, dtype=dtypes.fp8_e8m0, device=o.device)
+
+    flydsl_kernel = _flydsl_kernel(
+        o,
+        positions,
+        cos_cache,
+        sin_cache,
+        num_groups,
+        quant_group_size,
+        scale_layout,
+        x_fp8,
+        x_scale,
+    )
+    if flydsl_kernel is not None:
+        flydsl_kernel(o, positions, cos_cache, sin_cache, x_fp8, x_scale)
+        return x_fp8, x_scale
 
     _inverse_rope_group_quant_kernel(
         o,

@@ -143,6 +143,10 @@ _LAZY_IMPORTS = {
     "dcp_lse_combine": (".dcp_mailbox", "dcp_lse_combine"),
     "dcp_quant_query_gather": (".dcp_mailbox", "dcp_quant_query_gather"),
     "dcp_query_gather": (".dcp_mailbox", "dcp_query_gather"),
+    "flydsl_inverse_rope_group_quant": (
+        ".kernels.inverse_rope_group_quant",
+        "flydsl_inverse_rope_group_quant",
+    ),
     "flydsl_rot_quant": (".kernels.rot_quant", "flydsl_rot_quant"),
     "flydsl_rot_quant_moe_sort": (
         ".kernels.rot_quant",
@@ -335,6 +339,7 @@ __all__ = [
     "flydsl_hstu_attention",
     "flydsl_hstu_attention_bwd",
     "flydsl_hstu_attention_fwd",
+    "flydsl_inverse_rope_group_quant",
     "flydsl_mega_mhc",
     "flydsl_mhc_seam",
     "flydsl_mhc_seam_pack_fn",
