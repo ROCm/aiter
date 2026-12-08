@@ -67,13 +67,13 @@ def _agree(label, body):
     return result
 
 
-def _expect_all_ranks_raise(label, body, match):
+def _expect_all_ranks_raise(label, body, match, error=ValueError):
     def check():
         try:
             body()
-        except ValueError as exc:
+        except error as exc:
             if match not in str(exc):
-                raise AssertionError(f"{label}: wrong ValueError: {exc}") from exc
+                raise AssertionError(f"{label}: wrong {error.__name__}: {exc}") from exc
             return
         raise AssertionError(f"{label}: did not raise")
 
@@ -317,9 +317,14 @@ class _Case:
 
     def check(self, result, expected, label):
         actual = _operands(result, self.codec, self.rows, self.features)
-        # The E4M3 conversion writes a NaN with its sign bit set where TorchAO's
-        # cast clears it; both are NaN, so only that bit may differ.
-        nan_sign_free = self.codec == "e4m3_external_scale"
+        # The E4M3FN conversion (gfx950) writes a NaN with its sign bit set where
+        # TorchAO's cast clears it; both are NaN, so only that bit may differ.
+        # E4M3FNUZ (gfx942) has a single NaN, 0x80, and 0x7F/0xFF are +-240, so
+        # it compares exactly.
+        nan_sign_free = (
+            self.codec == "e4m3_external_scale"
+            and _CTX.fp8_dtype == torch.float8_e4m3fn
+        )
         if nan_sign_free:
             _exact_up_to_nan_sign(
                 actual[0].view(torch.uint8),
@@ -470,6 +475,14 @@ def _check_negative_construction():
     _expect_all_ranks_raise(
         "unknown codec", lambda: op(codec="int8"), "unsupported attention output codec"
     )
+    for codec in CODECS:
+        if codec not in ARCH_CODECS[_CTX.gfx]:
+            _expect_all_ranks_raise(
+                f"{codec} on {_CTX.gfx}",
+                lambda codec=codec: op(codec=codec),
+                f"{codec} attention output requires gfx950",
+                RuntimeError,
+            )
     _expect_all_ranks_raise(
         "head dim 64",
         lambda: op(shape=(1, 64 * world_size, 1, 64)),
