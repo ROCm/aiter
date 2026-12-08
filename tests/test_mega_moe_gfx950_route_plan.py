@@ -1650,8 +1650,8 @@ def test_r1_v3_routed_calls_never_stage(quant):
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 def test_r1_v3_large_m_configs(quant):
     """EP8 R1 / V3 large-input kernels (both quants) take the EP8 hidden-7168 tune with the xcd_n schedule at every
-    capacity, each bucket the config the capacity of 16384 launches there, but at MAX_MTPR_CLASS without GEMM2
-    skip_pad (top-8, as Kimi-K2.6); every bucket of a capacity keeps the runtime knobs.
+    capacity and the 128-row GEMM2 units, each bucket the config the capacity of 16384 launches there (MAX_MTPR_CLASS
+    included: with unit128 GEMM2 skip_pad fits there); every bucket of a capacity keeps the runtime knobs.
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
 
@@ -1661,15 +1661,12 @@ def test_r1_v3_large_m_configs(quant):
             config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
             assert config.fused_stage1.dedup_rows, (mtpr, bucket)
             _check_h7168_xcd_n_schedule(config, (mtpr, bucket))
-            assert config.fused_stage2.skip_pad == (mtpr != MAX_MTPR_CLASS)
+            assert config.fused_stage2.skip_pad and config.fused_stage2.unit128 == 1, (mtpr, bucket)
+            assert config.fused_stage2.unit128_a_look == 1, (mtpr, bucket)
             assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
             tuned = select_fused_config(
                 min(bucket, 16384), 16384, quant=quant, **R1_V3_SHAPE
             )
-            if mtpr == MAX_MTPR_CLASS:
-                tuned = replace(
-                    tuned, fused_stage2=replace(tuned.fused_stage2, skip_pad=False)
-                )
             assert config == tuned, (mtpr, bucket)
 
 

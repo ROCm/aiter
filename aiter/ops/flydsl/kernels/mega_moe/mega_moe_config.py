@@ -2807,15 +2807,25 @@ def _tune_r1_ep8_large(
     config: MegaMoEConfig, expert_waves: int, mtpr: int
 ) -> MegaMoEConfig:
     """EP8 DeepSeek-R1 / V3 large-input kernel (32 experts a rank, top-8, 7168x2048), A8W4 and A4W4: the EP8
-    hidden-7168 tune with the xcd_n schedule (Kimi-K2.6's dims and top-8)."""
-    config = _tune_ep8_h7168_large(config, expert_waves)
-    if mtpr == MAX_MTPR_CLASS:
-        # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768 give more
-        # m-blocks than those bytes hold (as Kimi-K2.6).
-        config = replace(
-            config, fused_stage2=replace(config.fused_stage2, skip_pad=False)
-        )
-    return config
+    hidden-7168 tune with the xcd_n schedule (Kimi-K2.6's dims and top-8) and the 128-row GEMM2 units
+    (_with_r1_ep8_g2_unit128)."""
+    del mtpr
+    return _with_r1_ep8_g2_unit128(_tune_ep8_h7168_large(config, expert_waves))
+
+
+def _with_r1_ep8_g2_unit128(config: MegaMoEConfig) -> MegaMoEConfig:
+    """EP8 DeepSeek-R1 / V3 large-input GEMM2 (both quants, every capacity): Kimi-K2.6's 128-row GEMM2 units
+    (unit128 with unit128_a_look). Their claims walk m-tiles, so skip_pad's class bytes fit the A-scale LDS bytes at
+    MTPR 32768 too (148,724 B of LDS there).
+
+    Measured on gfx950 at bs = MTPR 8192 / 16384 / 32768 (8 ranks; uniform, zipf 1.0 and hot-expert routing, 3
+    alternating rounds; outputs unchanged bit for bit) against the 64-row units (at 32768 without skip_pad):
+    R1 A4W4 0.931x (0.925-0.944x a point and round), V3 A8W4 0.926x (0.910-0.946x).
+    """
+    return replace(
+        config,
+        fused_stage2=replace(config.fused_stage2, unit128=1, unit128_a_look=1),
+    )
 
 
 @cache
