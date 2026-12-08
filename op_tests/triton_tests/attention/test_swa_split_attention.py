@@ -40,7 +40,9 @@ def reference(q, k, v, cu, sl, bt):
             values = v[blk, pos % BS].double()
             qr = q[int(cu[r]) + p].double().view(NKV, NQ // NKV, HS)
             w = (torch.einsum("hgd,nhd->hgn", qr, keys) * HS**-0.5).softmax(-1)
-            out[int(cu[r]) + p] = torch.einsum("hgn,nhd->hgd", w, values).reshape(NQ, HS)
+            out[int(cu[r]) + p] = torch.einsum("hgn,nhd->hgd", w, values).reshape(
+                NQ, HS
+            )
     return out.float()
 
 
@@ -65,7 +67,11 @@ def test_swa_split_attention(ctx_lens, q_lens):
     args = (cu, max(q_lens), sl, int(sl.max()), HS**-0.5, True, (SW - 1, 0), bt)
     ref = reference(q, k, v, cu, sl, bt)
     # tuned launch; one segment finishing in the kernel; unified_attention's 3D order
-    for launch, window_segments in ((None, True), ((1, 32, 2, 2), True), ((16, 16, 4, 2), False)):
+    for launch, window_segments in (
+        (None, True),
+        ((1, 32, 2, 2), True),
+        ((16, 16, 4, 2), False),
+    ):
         out = torch.full_like(q, float("nan"))
         swa_split_attention(
             q, k, v, out, *args, launch=launch, window_segments=window_segments
