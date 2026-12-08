@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 
-"""Ping-pong PA decode tile kernel for gfx950 BF16 linear KV.
+"""Ping-pong PA decode tile kernel for gfx950 BF16 or FP8 linear KV.
 
 One CTA owns a task's full query block (``query_length * 16`` rows of one KV
 head) and streams 64-token K/V tiles into an LDS ring by async DMA. Its waves
@@ -15,6 +15,11 @@ window and direct-output launches, into normalized output.
 Query lengths that do not fill the last row block pad it. Uniform padded rows
 are computed but never stored; varlen padded queries repeat the last valid one
 and the reducer drops them.
+
+FP8 (e4m3) KV streams half the bytes and widens to BF16 after the LDS reads,
+which is exact, so QK and PV run the BF16 MFMAs on the same operand layouts.
+The per-tensor K descale joins the softmax scale and the V descale the output
+normalization, both read from device scalars at run time.
 """
 
 from functools import cache
@@ -22,6 +27,7 @@ from functools import cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.aot_launch import aot_factory
 
@@ -71,6 +77,7 @@ def compile_pa_decode_pingpong(
     seq_query_length=0,
     direct_output=False,
     pair_ctas=False,
+    kv_dtype="bf16",
 ):
     """The tile kernel's launch for one geometry.
 
@@ -93,8 +100,15 @@ def compile_pa_decode_pingpong(
 
     ``pair_ctas`` (planned launches) gives each CTA two adjacent work slots and
     runs a sequence's adjacent tasks as one range.
+
+    ``kv_dtype`` "fp8" takes float8_e4m3fn K/V and the launch's ``k_scale`` and
+    ``v_scale`` FP32 device scalars (unread for "bf16").
     """
     assert block_size % TILE == 0 and block_size & (block_size - 1) == 0
+    assert kv_dtype in ("bf16", "fp8")
+    FP8 = kv_dtype == "fp8"
+    # FP8 K reads cover two 32-dim MFMA steps, so Q/K dims split into 64s.
+    assert not FP8 or head_dim % 64 == 0
     # Windows and varlen query blocks reuse KV across CTAs, so keep it cacheable.
     dma_aux = 0 if window or varlen else 2
     # Direct window output is written once: stream it past the reused KV.
@@ -121,10 +135,11 @@ def compile_pa_decode_pingpong(
     DIRECT = bool(direct_output) and bool(varlen) and not window
     PAIR = bool(pair_ctas) and not (window or DIRECT)
 
-    K_ROW = D * 2
-    V_ROW = DV * 2
-    K_CPR = D // 8
-    V_CPR = DV // 8
+    KV_BYTES = 1 if FP8 else 2
+    K_ROW = D * KV_BYTES
+    V_ROW = DV * KV_BYTES
+    K_CPR = K_ROW // 16
+    V_CPR = V_ROW // 16
     K_STAGE = TILE * K_ROW
     V_STAGE = TILE * V_ROW
     STAGE = K_STAGE + V_STAGE
@@ -159,7 +174,7 @@ def compile_pa_decode_pingpong(
         nhd_layout = False
 
     kernel_name = (
-        f"pa_decode_pingpong_kvbf16_d{D}_v{DV}_bs{block_size}_gqa{GQA}_mtp{QLEN}"
+        f"pa_decode_pingpong_kv{kv_dtype}_d{D}_v{DV}_bs{block_size}_gqa{GQA}_mtp{QLEN}"
         f"_m{M}r{R}c{CH}_s{stages}"
     )
     # Online-softmax state: [m (M), l (M), O (M * NB)].
@@ -201,9 +216,27 @@ def compile_pa_decode_pingpong(
         out_ptr: fx.Pointer,
         sinks_ptr: fx.Pointer,
         num_kv_heads: fx.Int32,
+        k_scale_ptr: fx.Pointer,
+        v_scale_ptr: fx.Pointer,
     ):
         lds = PaDecodeLds(_LdsTraits, SharedStorage)
         lds.allocate()
+        if const_expr(FP8):
+
+            def device_scalar(ptr):
+                bits = fx.rocdl.s_buffer_load(
+                    fx.get_iter(ptr_buf_tensor(ptr, fx.Int32)), fx.Int32(0)
+                )
+                return fx.Vector.from_elements(
+                    [fx.Int32(bits)], dtype=fx.Int32
+                ).bitcast(fx.Float32)[0]
+
+            qk_scale = fx.Float32(scale_log2) * device_scalar(k_scale_ptr)
+            v_scale = device_scalar(v_scale_ptr)
+            rescale_raw = fx.Float32(RESCALE_LOG2) * _rcp(qk_scale)
+        else:
+            qk_scale = fx.Float32(scale_log2)
+            rescale_raw = fx.Float32(RESCALE_LOG2 / scale_log2)
         kv_h = fx.Int32(fx.block_idx.y)
         # Uniform, so the per-tile DMA address math stays on the SALU. The
         # window launch passes it: grid_dim is a dependent dispatch-packet load.
@@ -239,7 +272,13 @@ def compile_pa_decode_pingpong(
             table_seq = seq // SPLIT if const_expr(SPLIT > 1) else seq
             valid = QLEN
 
-        # Q: B operand of QK, lane (g, l16) holds head l16, dims 32kk + 8g.
+        # Q: B operand of QK, lane (g, l16) holds head l16, dims 32kk + 8g; FP8
+        # pairs steps 2p, 2p + 1 on dims 64p + 16g + [0, 16), as K reads them.
+        def q_dim(kk):
+            if const_expr(FP8):
+                return (kk // 2) * 64 + g * 16 + (kk % 2) * 8
+            return kk * 32 + g * 8
+
         q_buf = ptr_buf_tensor(query_ptr, fx.BFloat16)
         q_tiled = fx.logical_divide(q_buf, fx.make_layout(1, 1))
         q_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
@@ -254,10 +293,10 @@ def compile_pa_decode_pingpong(
                 q_idx = (q_idx < QLEN).select(q_idx, QLEN - 1)
             q_row = first_row + q_idx
             head = kv_h * GQA + l16
-            row_elem = q_row * stride_q_row + head * stride_q_head + g * 8
+            row_elem = q_row * stride_q_row + head * stride_q_head
             ops_m = []
             for kk in range_constexpr(KK):
-                fx.copy(q_atom, fx.slice(q_tiled, (None, row_elem + kk * 32)), q_reg)
+                fx.copy(q_atom, fx.slice(q_tiled, (None, row_elem + q_dim(kk))), q_reg)
                 ops_m.append(fx.Vector(fx.memref_load_vec(q_reg)))
             q_ops.append(ops_m)
 
@@ -295,8 +334,30 @@ def compile_pa_decode_pingpong(
                 offs.append(tok * tok_bytes + ((pos % cpr) ^ swizzle(tok)) * 16)
             return offs
 
-        k_voff = dma_offsets(K_COPIES, K_CPR, k_tok_bytes, lambda t: (t >> 1) & 7)
-        v_voff = dma_offsets(V_COPIES, V_CPR, v_tok_bytes, lambda t: (t & 7) << 1)
+        if const_expr(FP8):
+            # A K read's 16 lanes take one chunk of tokens 0..15, 192 bytes
+            # apart, XORed in 0..3 (inside the chunk's aligned four). Of the
+            # XORs of token bits 0..3 only those of bits 1 and 2 measured free
+            # of SQ_LDS_BANK_CONFLICT (bits 2 alone: 37% of LDS cycles in the
+            # optimized varlen kernel). A V transpose read's 32 lanes take 16
+            # tokens differing in bits 0, 1, 2 and 4: bit 0 picks the 128-byte
+            # half of the banks, the XOR the chunk.
+            def k_swizzle(t):
+                return (t >> 1) & 3
+
+            def v_swizzle(t):
+                return ((t >> 1) & 3) | (((t >> 4) & 1) << 2)
+
+        else:
+
+            def k_swizzle(t):
+                return (t >> 1) & 7
+
+            def v_swizzle(t):
+                return (t & 7) << 1
+
+        k_voff = dma_offsets(K_COPIES, K_CPR, k_tok_bytes, k_swizzle)
+        v_voff = dma_offsets(V_COPIES, V_CPR, v_tok_bytes, v_swizzle)
 
         def dma_fire(addr, nbytes, voffs, copies, lds_off):
             # The uniform route streams its paged KV non-temporally (aux 2, see
@@ -356,24 +417,50 @@ def compile_pa_decode_pingpong(
         # Loop-invariant LDS read offsets within a stage.
         kq = l16 // 4
         qq = l16 % 4
-        # The swizzles see neither the chunk nor bits above 8 chunks of a K row,
-        # so those become instruction immediates over 2 K and NB V bases.
-        swz = (l16 >> 1) & 7
         k_tok = ts * SLOT_TOKENS + l16
-        k_lds = [
-            k_tok * K_ROW + ((par * 4 + g) ^ swz) * 16 for par in range_constexpr(2)
-        ]
-        k_imm = [
-            [c * 16 * K_ROW + (kk // 2) * 128 for kk in range_constexpr(KK)]
-            for c in range_constexpr(CH)
-        ]
-        vswz = ((g * 4 + kq) & 7) << 1
-        v_tok = ts * SLOT_TOKENS + g * 4 + kq
-        v_lds = [
-            K_STAGE + v_tok * V_ROW + ((nb * 2 + qq // 2) ^ vswz) * 16 + (qq % 2) * 8
-            for nb in range_constexpr(NB)
-        ]
-        v_imm = [c * 16 * V_ROW for c in range_constexpr(CH)]
+        if const_expr(FP8):
+            # One 16-byte read per step pair p: chunk 4p + g of token l16, the
+            # swizzle staying inside the aligned four, so p and the chunk ride
+            # the immediates over one K base.
+            k_lds = [k_tok * K_ROW + (g ^ k_swizzle(l16)) * 16]
+            k_imm = [
+                [c * 16 * K_ROW + p * 64 for p in range_constexpr(KK // 2)]
+                for c in range_constexpr(CH)
+            ]
+            # Transpose reads: the group's lane pair (2r, 2r + 1) supplies row r,
+            # placed at the token whose P value is B operand element r of the
+            # lane group (chunk pair tokens 4g + r % 4 + 16 (r // 4)); one chunk
+            # per 16 dims, so a base per nb and pair j rides the immediates.
+            rr = l16 >> 1
+            v_tok = ts * SLOT_TOKENS + g * 4 + (rr & 3)
+            if const_expr(CH > 1):
+                v_tok = v_tok + (rr >> 2) * 16
+            v_lds = [
+                K_STAGE + v_tok * V_ROW + ((nb ^ v_swizzle(v_tok)) * 16) + (l16 & 1) * 8
+                for nb in range_constexpr(NB)
+            ]
+            v_imm = [j * 32 * V_ROW for j in range_constexpr(max(CH // 2, 1))]
+        else:
+            # The swizzles see neither the chunk nor bits above 8 chunks of a K
+            # row, so those become instruction immediates over 2 K and NB V bases.
+            swz = (l16 >> 1) & 7
+            k_lds = [
+                k_tok * K_ROW + ((par * 4 + g) ^ swz) * 16 for par in range_constexpr(2)
+            ]
+            k_imm = [
+                [c * 16 * K_ROW + (kk // 2) * 128 for kk in range_constexpr(KK)]
+                for c in range_constexpr(CH)
+            ]
+            vswz = ((g * 4 + kq) & 7) << 1
+            v_tok = ts * SLOT_TOKENS + g * 4 + kq
+            v_lds = [
+                K_STAGE
+                + v_tok * V_ROW
+                + ((nb * 2 + qq // 2) ^ vswz) * 16
+                + (qq % 2) * 8
+                for nb in range_constexpr(NB)
+            ]
+            v_imm = [c * 16 * V_ROW for c in range_constexpr(CH)]
 
         # Raw-score state [m (M), l (M), O (M * NB)]: m is a row-uniform
         # reference, rescaled only when a score exceeds it by RESCALE_LOG2 in
@@ -384,10 +471,9 @@ def compile_pa_decode_pingpong(
             + [fx.full(4, 0.0, fx.Float32) for _ in range_constexpr(M * NB)]
         )
         limit = [context - valid + queries[m] for m in range_constexpr(M)]
-        rescale_raw = RESCALE_LOG2 / scale_log2
 
         def scaled_ref(m_raw):
-            return (m_raw > neg_inf).select(m_raw * fx.Float32(scale_log2), zero)
+            return (m_raw > neg_inf).select(m_raw * qk_scale, zero)
 
         def rescale(st, lmax):
             out_m = []
@@ -402,7 +488,7 @@ def compile_pa_decode_pingpong(
                 m_new = fx.maxnumf(st[m], rmax)
                 corr = fx.Float32(
                     fx.exp2(
-                        st[m] * fx.Float32(scale_log2) - scaled_ref(m_new),
+                        st[m] * qk_scale - scaled_ref(m_new),
                         fastmath="fast",
                     )
                 )
@@ -431,6 +517,20 @@ def compile_pa_decode_pingpong(
             fx.gemm(atom, frags[0], frags[1], frags[2], frags[0])
             return fx.Vector(frags[0].load())
 
+        def widen(words):
+            """The FP8 bytes of i32 ``words``, in order, as BF16 (exact)."""
+            one = fx.Float32(1.0).ir_value()
+            elems = []
+            for w in words:
+                for hi in (False, True):
+                    pair = fx.Vector(
+                        fx.rocdl.cvt_scalef32_pk_bf16_fp8(
+                            T.vec(2, T.bf16), fx.Int32(w).ir_value(), one, hi
+                        )
+                    )
+                    elems += [pair[0], pair[1]]
+            return fx.Vector.from_elements(elems, dtype=fx.BFloat16)
+
         def qk(stage):
             """S = K Q^T for a stage: lane (g, l16) of chunk c holds token
             slot + 16c + 4g + i, row l16."""
@@ -438,12 +538,26 @@ def compile_pa_decode_pingpong(
             s_acc = [[None] * CH for _ in range_constexpr(M)]
 
             def k_chunk(c):
+                if const_expr(FP8):
+                    return [
+                        lds.load(k_stage[0] + k_imm[c][p], fx.Int64, 2).bitcast(
+                            fx.Int32
+                        )
+                        for p in range_constexpr(KK // 2)
+                    ]
                 return [
                     lds.load(k_stage[kk % 2] + k_imm[c][kk], fx.Int64, 2).bitcast(
                         fx.BFloat16
                     )
                     for kk in range_constexpr(KK)
                 ]
+
+            def k_operand(raw, kk):
+                # Widened at its first MFMA, so the reads stay a chunk ahead.
+                if const_expr(FP8):
+                    words = raw[kk // 2]
+                    return widen([words[2 * (kk % 2)], words[2 * (kk % 2) + 1]])
+                return raw[kk]
 
             # Chunk c + 1's K reads issue under chunk c's MFMAs.
             k_ops = k_chunk(0)
@@ -452,10 +566,9 @@ def compile_pa_decode_pingpong(
                 for m in range_constexpr(M):
                     s_acc[m][c] = fx.full(4, 0.0, fx.Float32)
                 for kk in range_constexpr(KK):
+                    k_op = k_operand(k_ops, kk)
                     for m in range_constexpr(M):
-                        s_acc[m][c] = mfma(
-                            mma_k32, s_acc[m][c], k_ops[kk], q_ops[m][kk]
-                        )
+                        s_acc[m][c] = mfma(mma_k32, s_acc[m][c], k_op, q_ops[m][kk])
                 k_ops = k_next
             return [
                 s_acc[m][c] for m in range_constexpr(M) for c in range_constexpr(CH)
@@ -483,9 +596,9 @@ def compile_pa_decode_pingpong(
                     mx = fx.maxnumf(mx, v)
                 scores.append(vals)
                 lmax.append(mx)
-            over = lmax[0] > state[0] + fx.Float32(rescale_raw)
+            over = lmax[0] > state[0] + rescale_raw
             for m in range_constexpr(1, M):
-                over = over | (lmax[m] > state[m] + fx.Float32(rescale_raw))
+                over = over | (lmax[m] > state[m] + rescale_raw)
             st = list(state)
             if any_lane(over):
                 st = rescale(st, lmax)
@@ -499,9 +612,7 @@ def compile_pa_decode_pingpong(
                 p = []
                 for v in scores[m]:
                     e = fx.Float32(
-                        fx.exp2(
-                            fx.fma(v, fx.Float32(scale_log2), neg_ref), fastmath="fast"
-                        )
+                        fx.exp2(fx.fma(v, qk_scale, neg_ref), fastmath="fast")
                     )
                     p.append(e)
                     st[M + m] = st[M + m] + e
@@ -528,6 +639,15 @@ def compile_pa_decode_pingpong(
 
             def v_parts(nb):
                 parts = []
+                if const_expr(FP8):
+                    # One 8-token transpose read per chunk pair (or chunk).
+                    for j in range_constexpr(pairs):
+                        raw = fx.rocdl.ds_read_tr8_b64(
+                            fx.Vector.make_type(2, fx.Int32),
+                            lds.pointer(v_stage[nb] + v_imm[j], fx.Int32).llvm_ptr,
+                        ).result
+                        parts.append(fx.Vector(raw))
+                    return parts
                 for c in range_constexpr(CH):
                     v_reg = fx.make_rmem_tensor(v_tr_layout, fx.BFloat16)
                     v_src = lds.pointer(v_stage[nb] + v_imm[c], fx.BFloat16)
@@ -535,26 +655,40 @@ def compile_pa_decode_pingpong(
                     parts.append(fx.Vector(v_reg.load()))
                 return parts
 
+            def v_operands(parts):
+                """A operand per chunk pair (16x16x32) or of the chunk (16x16x16)."""
+                if const_expr(FP8):
+                    if const_expr(CH > 1):
+                        return [widen([w[0], w[1]]) for w in parts]
+                    # Rows 4..7 repeat rows 0..3.
+                    return [widen([parts[0][0]])]
+                if const_expr(CH > 1):
+                    return [
+                        fx.Vector.from_elements(
+                            [
+                                parts[2 * j + c][i]
+                                for c in range_constexpr(2)
+                                for i in range_constexpr(4)
+                            ],
+                            dtype=fx.BFloat16,
+                        )
+                        for j in range_constexpr(pairs)
+                    ]
+                return [parts[0]]
+
             v_cur = v_parts(0)
             for nb in range_constexpr(NB):
                 parts = v_cur
                 v_cur = v_parts(nb + 1) if nb + 1 < NB else None
+                v_ops = v_operands(parts)
                 for m in range_constexpr(M):
                     if const_expr(CH > 1):
-                        for j in range_constexpr(CH // 2):
-                            v_op = fx.Vector.from_elements(
-                                [
-                                    parts[2 * j + c][i]
-                                    for c in range_constexpr(2)
-                                    for i in range_constexpr(4)
-                                ],
-                                dtype=fx.BFloat16,
-                            )
+                        for j in range_constexpr(pairs):
                             o_acc[m][nb] = mfma(
-                                mma_k32, o_acc[m][nb], v_op, p_flat[m * pairs + j]
+                                mma_k32, o_acc[m][nb], v_ops[j], p_flat[m * pairs + j]
                             )
                     else:
-                        o_acc[m][nb] = mfma(mma_k16, o_acc[m][nb], parts[0], p_flat[m])
+                        o_acc[m][nb] = mfma(mma_k16, o_acc[m][nb], v_ops[0], p_flat[m])
             return st[: 2 * M] + [
                 o_acc[m][nb] for m in range_constexpr(M) for nb in range_constexpr(NB)
             ]
@@ -615,7 +749,10 @@ def compile_pa_decode_pingpong(
             s_next = qk(smod(rel + 1))
             # One MFMA wave a SIMD: keep LDS reads 8 MFMAs ahead.
             lead_reads = 8
-            n_ds = (NB + KK) * CH
+            if const_expr(FP8):
+                n_ds = CH * KK // 2 + NB * max(CH // 2, 1)
+            else:
+                n_ds = (NB + KK) * CH
             n_mfma = M * NB * max(CH // 2, 1) + M * KK * CH
             fx.rocdl.sched_dsrd(lead_reads)
             for _ in range_constexpr(n_ds - lead_reads):
@@ -656,7 +793,7 @@ def compile_pa_decode_pingpong(
         fx.rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
 
-        m_fin = [final[m] * fx.Float32(scale_log2) for m in range_constexpr(M)]
+        m_fin = [final[m] * qk_scale for m in range_constexpr(M)]
         l_fin = []
         for m in range_constexpr(M):
             lr = final[M + m]
@@ -758,6 +895,9 @@ def compile_pa_decode_pingpong(
                 if const_expr(SINK_T is not None):
                     lt = lt + fx.Float32(fx.exp2(sink - safe, fastmath="fast"))
                 inv = (lt > zero).select(_rcp(lt), zero)
+                if const_expr(FP8):
+                    # Partials too: the reducer is linear in their outputs.
+                    inv = inv * v_scale
                 wb = [fx.full(4, w * inv, fx.Float32) for w in ws]
                 row = queries[m] * GQA + l16
                 if const_expr(window or DIRECT):
@@ -816,6 +956,8 @@ def compile_pa_decode_pingpong(
         work_capacity: fx.Int32,
         query_map_ptr: fx.Pointer,
         out_ptr: fx.Pointer,
+        k_scale_ptr: fx.Pointer,
+        v_scale_ptr: fx.Pointer,
     ):
         work = fx.recast_iter(fx.Int32, work_info_ptr)
 
@@ -876,6 +1018,8 @@ def compile_pa_decode_pingpong(
                         out_ptr,
                         pout_ptr,
                         fx.Int32(0),
+                        k_scale_ptr,
+                        v_scale_ptr,
                     )
             if fuse:
                 # Zero weight and zero output: the reducer scales output by weight.
@@ -929,6 +1073,8 @@ def compile_pa_decode_pingpong(
                     out_ptr,
                     pout_ptr,
                     fx.Int32(0),
+                    k_scale_ptr,
+                    v_scale_ptr,
                 )
 
     def _grid_x(work_capacity):
@@ -952,6 +1098,8 @@ def compile_pa_decode_pingpong(
         work_info: fx.Pointer,
         work_capacity: fx.Int32,
         query_map: fx.Pointer,
+        k_scale: fx.Pointer,
+        v_scale: fx.Pointer,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         pa_decode_pingpong_kernel(
@@ -969,6 +1117,8 @@ def compile_pa_decode_pingpong(
             work_capacity,
             query_map,
             out,
+            k_scale,
+            v_scale,
             # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
             value_attrs=no_packed_fp32_attrs(),
         ).launch(
@@ -991,6 +1141,8 @@ def compile_pa_decode_pingpong(
         sinks_ptr: fx.Pointer,
         query_map_ptr: fx.Pointer,
         num_kv_heads: fx.Int32,
+        k_scale_ptr: fx.Pointer,
+        v_scale_ptr: fx.Pointer,
     ):
         seq = fx.Int32(fx.block_idx.x)
         context = _uni(
@@ -1030,6 +1182,8 @@ def compile_pa_decode_pingpong(
             out_ptr,
             sinks_ptr,
             num_kv_heads,
+            k_scale_ptr,
+            v_scale_ptr,
         )
 
     @flyc.jit
@@ -1047,6 +1201,8 @@ def compile_pa_decode_pingpong(
         query_map: fx.Pointer,
         num_seqs: fx.Int32,
         num_kv_heads: fx.Int32,
+        k_scale: fx.Pointer,
+        v_scale: fx.Pointer,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         pa_decode_pingpong_window_kernel(
@@ -1062,6 +1218,8 @@ def compile_pa_decode_pingpong(
             sinks,
             query_map,
             num_kv_heads,
+            k_scale,
+            v_scale,
             # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
             value_attrs=no_packed_fp32_attrs(),
         ).launch(

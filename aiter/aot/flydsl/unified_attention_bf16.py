@@ -45,14 +45,15 @@ SCAN_ARCHS = ("gfx950",)
 _CU_NUMS = (128, 256)
 _HEAD_DIM, _VALUE_DIM, _GQA = 192, 128, 16
 _SINK_DTYPES = ("f32", "bf16", "f16")
+_KV_DTYPES = ("bf16", "fp8")
 # Geometries to pre-compile, per model: (page size, KV heads per rank, left
-# window or 0 for full attention, sink dtype or None).
+# window or 0 for full attention, sink dtype or None, KV cache dtype).
 DEFAULT_SHAPES = {
     "mimo_v2": [
-        (64, 1, 0, None),
-        (64, 1, 127, "f32"),
-        (128, 1, 0, None),
-        (128, 1, 127, "f32"),
+        (page, 1, window, sink, kv)
+        for kv in _KV_DTYPES
+        for page in (64, 128)
+        for window, sink in ((0, None), (127, "f32"))
     ],
 }
 # The largest query token count of a varlen call (the engine's batched-token
@@ -159,15 +160,19 @@ def _job_points(job: dict) -> tuple:
     )
 
 
-def parse_shape(spec: str) -> tuple[int, int, int, str | None]:
-    """``"page:kv_heads[:window[:sink]]"`` -> ``(page, kv_heads, window, sink)``."""
+def parse_shape(spec: str) -> tuple[int, int, int, str | None, str]:
+    """``"page:kv_heads[:window[:sink[:kv]]]"`` -> ``(page, kv_heads, window,
+    sink, kv)``, ``kv`` "bf16" (default) or "fp8"."""
     parts = spec.strip().split(":")
     page, kv_heads = int(parts[0]), int(parts[1])
     window = int(parts[2]) if len(parts) > 2 else 0
     sink = parts[3] if len(parts) > 3 and parts[3] not in ("", "none") else None
+    kv = parts[4] if len(parts) > 4 else "bf16"
     if sink is not None and sink not in _SINK_DTYPES:
         raise ValueError(f"sink dtype must be one of {_SINK_DTYPES}, got {sink!r}")
-    return page, kv_heads, window, sink
+    if kv not in _KV_DTYPES:
+        raise ValueError(f"KV dtype must be one of {_KV_DTYPES}, got {kv!r}")
+    return page, kv_heads, window, sink, kv
 
 
 def jobs_for_shape(
@@ -178,6 +183,7 @@ def jobs_for_shape(
     scale: float,
     max_tokens: int,
     cu_num: int = _CU_NUMS[-1],
+    kv: str = "bf16",
 ) -> list[dict]:
     """Jobs that together cover the router's uniform (1..8 queries per
     sequence) and varlen routes for one geometry. Without a window, a uniform
@@ -196,11 +202,13 @@ def jobs_for_shape(
         "sink": sink,
         "scale": scale,
         "max_tokens": max_tokens,
+        "kv": kv,
         "m_low": 0,
     }
     name = (
         f"ua_bf16_cu{cu_num}_p{page}_hkv{kv_heads}_"
         f"{f'sw{window}' if window else 'full'}_{sink or 'nosink'}"
+        f"{'_kvfp8' if kv == 'fp8' else ''}"
     )
     slices = []
     dense = _batches(kv_heads, dense=True, cu_num=cu_num)
@@ -244,10 +252,10 @@ def shape_jobs(
 ) -> list[dict]:
     jobs = []
     for entries in shapes.values():
-        for page, kv_heads, window, sink in entries:
+        for page, kv_heads, window, sink, kv in entries:
             for cu_num in cu_nums:
                 jobs += jobs_for_shape(
-                    page, kv_heads, window, sink, scale, max_tokens, cu_num
+                    page, kv_heads, window, sink, scale, max_tokens, cu_num, kv
                 )
     return dedupe_jobs(jobs)
 
@@ -279,10 +287,13 @@ def replay(job: dict) -> None:
             }[job["sink"]],
         )
     window = job["window"]
+    kv_dtype, descale = torch.bfloat16, None
+    if job.get("kv", "bf16") == "fp8":
+        kv_dtype, descale = torch.float8_e4m3fn, empty(1, dtype=torch.float32)
     unified_attention_bf16.unified_attention_flydsl(
         empty(num_tokens, heads, _HEAD_DIM),
-        empty(pages + 1, page, kv_heads, _HEAD_DIM),
-        empty(pages + 1, page, kv_heads, _VALUE_DIM),
+        empty(pages + 1, page, kv_heads, _HEAD_DIM, dtype=kv_dtype),
+        empty(pages + 1, page, kv_heads, _VALUE_DIM, dtype=kv_dtype),
         empty(num_tokens, heads, _VALUE_DIM),
         empty(num_seqs + 1, dtype=torch.int32),
         max_q,
@@ -294,8 +305,8 @@ def replay(job: dict) -> None:
         empty(num_seqs, pages, dtype=torch.int32),
         0,
         None,
-        None,
-        None,
+        descale,
+        descale,
         sinks=sinks,
     )
 
@@ -343,7 +354,8 @@ def configure(parser: argparse.ArgumentParser) -> None:
         "--shape",
         action="append",
         default=[],
-        help="page:kv_heads[:window[:sink]], repeatable; replaces DEFAULT_SHAPES",
+        help="page:kv_heads[:window[:sink[:kv]]] (kv bf16 or fp8), repeatable; "
+        "replaces DEFAULT_SHAPES",
     )
     parser.add_argument(
         "--scale",

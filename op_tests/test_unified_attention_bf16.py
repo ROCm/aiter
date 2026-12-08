@@ -736,6 +736,8 @@ def test_varlen_optimized_route_is_narrow(monkeypatch):
     eligible = flydsl_ua._varlen_optimized_spec
 
     assert eligible(q, k, out, 1, 8192, 256)
+    assert eligible(q, k.to(torch.float8_e4m3fn), out, 1, 8192, 256)
+    assert not eligible(q, k.view(torch.int16), out, 1, 8192, 256)
     assert not eligible(q, k[:, :64], out, 1, 8192, 256)
     assert not eligible(q, k.expand(1, 128, 2, D), out, 1, 8192, 256)
     assert not eligible(q, k, out, 1, 4095, 256)
@@ -813,14 +815,23 @@ def test_varlen_optimized_matches_reference(query_lengths, lengths, route_spy):
     # keys, which is 24..31 plan tiles (3 tasks each) or 33..40 (4, the cap).
     [pytest.param(23 * 256, 3, id="3-way"), pytest.param(32 * 256, 4, id="4-way")],
 )
-def test_varlen_optimized_tail_reduction_matches_reference(prefix, parts, route_spy):
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+def test_varlen_optimized_tail_reduction_matches_reference(
+    prefix, parts, kv, route_spy
+):
     if torch.cuda.get_device_properties(0).multi_processor_count != 256:
         pytest.skip("the optimized varlen kernel runs on 256-CU parts")
     qlen = 8192
     q, k, v, out, cu, used, table = _ragged_inputs((qlen,), (prefix + qlen,), 128)
+    scales = {}
+    if kv == "fp8":
+        k, v, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+        scales = {"k_descale": k_descale, "v_descale": v_descale}
     release_flydsl_resources()
-    _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl")
+    _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl", **scales)
     assert route_spy == ["optimized"]
+    if kv == "fp8":
+        k, v = k_ref, v_ref
 
     # The plan's per-block task counts, longest block first.
     (workspace,) = [
@@ -963,6 +974,23 @@ def test_aot_jobs_keep_cu_specific_route_inputs():
     assert parser.parse_args(["--cu-num", "32"]).cu_num == [32]
     with pytest.raises(SystemExit):
         parser.parse_args(["--cu-num", "0"])
+
+
+def test_aot_fp8_kv_shapes_get_their_own_jobs():
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    assert aot.parse_shape("128:1:127:f32:fp8") == (128, 1, 127, "f32", "fp8")
+    assert aot.parse_shape("64:1") == (64, 1, 0, None, "bf16")
+    with pytest.raises(ValueError):
+        aot.parse_shape("64:1:0:none:int8")
+    bf16 = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, 32)
+    fp8 = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, 32, kv="fp8")
+    assert len(fp8) == len(bf16)
+    assert all(job["kv"] == "fp8" and "_kvfp8_" in job["kernel_name"] for job in fp8)
+    names = {job["kernel_name"] for job in bf16}
+    assert names.isdisjoint(job["kernel_name"] for job in fp8)
+    kv_dtypes = {shape[4] for shape in aot.DEFAULT_SHAPES["mimo_v2"]}
+    assert kv_dtypes == {"bf16", "fp8"}
 
 
 def test_disabled_by_environment(monkeypatch, route_spy):
@@ -1155,17 +1183,33 @@ def test_ragged_graph_replay_follows_new_offsets(page):
         )
 
 
-def test_varlen_optimized_graph_replay_follows_new_lengths(route_spy):
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+def test_varlen_optimized_graph_replay_follows_new_lengths(kv, route_spy):
     if torch.cuda.get_device_properties(0).multi_processor_count != 256:
         pytest.skip("the optimized varlen kernel runs on 256-CU parts")
     qlen = 8192
     # The block table holds 2 * qlen tokens.
     q, k, v, out, cu, used, table = _inputs((2 * qlen,), 128, qlen=qlen)
+    k_cache, v_cache, scales = k, v, {}
+    if kv == "fp8":
+        k_cache, v_cache, k_descale, v_descale, k, v = _fp8_kv(k, v)
+        scales = {"k_descale": k_descale, "v_descale": v_descale}
     stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
 
     def call():
         _call(
-            q, k, v, out, cu, used, table, qlen=qlen, max_k=2 * qlen, backend="flydsl"
+            q,
+            k_cache,
+            v_cache,
+            out,
+            cu,
+            used,
+            table,
+            qlen=qlen,
+            max_k=2 * qlen,
+            backend="flydsl",
+            **scales,
         )
 
     with torch.cuda.stream(stream):
@@ -1185,3 +1229,257 @@ def test_varlen_optimized_graph_replay_follows_new_lengths(route_spy):
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated() == allocated
         _check(out, _reference(q, k, v, used, table, qlen))
+
+
+# --- FP8 (e4m3) KV cache --------------------------------------------------------
+
+FP8_K_SCALE, FP8_V_SCALE = 0.37, 1.9
+
+
+def _fp8_kv(k, v, k_scale=FP8_K_SCALE, v_scale=FP8_V_SCALE):
+    """(k8, v8, k_descale, v_descale, k_ref, v_ref): the cache quantized with
+    per-tensor scales, vLLM-style [1] descales, and the FP32 cache it encodes."""
+    k8 = (k.float() / k_scale).to(torch.float8_e4m3fn)
+    v8 = (v.float() / v_scale).to(torch.float8_e4m3fn)
+    k_descale = torch.tensor([k_scale], device=k.device)
+    v_descale = torch.tensor([v_scale], device=v.device)
+    return k8, v8, k_descale, v_descale, k8.float() * k_scale, v8.float() * v_scale
+
+
+# (query lengths, KV lengths, route): the routes an FP8 cache takes.
+FP8_CASES = {
+    "uniform-q8-b16-54k": ((8,) * 16, (54000,) * 16, "uniform"),
+    "uniform-q1-skewed": ((1,) * 15, SKEWED, "uniform"),
+    "uniform-q2": ((2,) * 8, (300, 129, 4097, 64) * 2, "uniform"),
+    "uniform-q4": ((4,) * 8, (300, 129, 4097, 64) * 2, "uniform"),
+    "uniform-q8-above-512": ((8,) * 600, (300, 129, 700, 64) * 150, "uniform_varlen"),
+    "mixed-decode": RAGGED["mixed-decode"] + ("varlen",),
+    "ragged-mtp": RAGGED["ragged-mtp"] + ("varlen",),
+    # Page 128 takes the optimized varlen kernel (on 256 CUs).
+    "prefill-8k": ((8192,), (8192,), {64: "varlen", 128: "optimized"}),
+    "mixed-prefill": (
+        (2048,) * 8 + (1,) * 56,
+        (4096,) * 8 + (6000,) * 56,
+        {64: "varlen", 128: "optimized"},
+    ),
+}
+
+
+@pytest.mark.parametrize("page", [64, 128])
+@pytest.mark.parametrize("case", list(FP8_CASES), ids=list(FP8_CASES))
+def test_fp8_kv_matches_reference(page, case, route_spy):
+    query_lengths, lengths, route = FP8_CASES[case]
+    if isinstance(route, dict):
+        route = route[page]
+        cus = torch.cuda.get_device_properties(0).multi_processor_count
+        if route == "optimized" and cus != 256:
+            route = "varlen"
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, page)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    del k, v
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        qlen=max(query_lengths),
+        backend="flydsl",
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert route_spy == [route]
+    ref = _reference(q, k_ref, v_ref, used, table, cu_seqlens_q=cu.cpu())
+    _check(out, ref, seqused_k=used, cu_seqlens_q=cu)
+
+
+@pytest.mark.parametrize(
+    "query_lengths,lengths",
+    [
+        pytest.param((8192,), (8192,), id="prefill-8k"),
+        pytest.param((2048,) * 8 + (1,) * 56, (4096,) * 8 + (6000,) * 56, id="mixed"),
+    ],
+)
+def test_varlen_optimized_fp8_mfma_matches_reference(
+    query_lengths, lengths, monkeypatch, route_spy
+):
+    """The opt-in E4M3 MFMA variant: Q and P in E4M3 bound its error by
+    relative RMS (about 4%) instead of elementwise."""
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, 128)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    del k, v
+    args = (q, k8, v8)
+    kwargs = {
+        "qlen": max(query_lengths),
+        "backend": "flydsl",
+        "k_descale": k_descale,
+        "v_descale": v_descale,
+    }
+    exact = torch.empty_like(out)
+    _call(*args, exact, cu, used, table, **kwargs)
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", "1")
+    _call(*args, out, cu, used, table, **kwargs)
+    assert route_spy == ["optimized", "optimized"]
+    ref = _reference(q, k_ref, v_ref, used, table, cu_seqlens_q=cu.cpu())
+    err = out.float() - ref
+    assert not torch.equal(out, exact), "the E4M3 MFMA variant did not run"
+    assert err.norm() / ref.norm() < 6e-2
+    assert err.abs().max() < 0.25
+
+
+@pytest.mark.parametrize("page", [64, 128])
+@pytest.mark.parametrize("sinks", [None, torch.float32], ids=["no-sinks", "sinks"])
+@pytest.mark.parametrize(
+    "query_lengths,lengths",
+    [
+        pytest.param((8,) * 16, (54000,) * 16, id="uniform-q8-b16-54k"),
+        pytest.param((1,) * 4, (300, 129, 4097, 64), id="uniform-q1"),
+        pytest.param((40, 1, 300, 7), (16384, 4097, 300, 2048), id="ragged"),
+    ],
+)
+def test_fp8_kv_sliding_window_matches_reference(
+    page, sinks, query_lengths, lengths, route_spy
+):
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, page)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    sink = None if sinks is None else (torch.randn(HQ, device="cuda") * 2).to(sinks)
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        qlen=max(query_lengths),
+        backend="flydsl",
+        window_size=WINDOW,
+        sinks=sink,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert route_spy == ["window"]
+    ref = _reference(
+        q,
+        k_ref,
+        v_ref,
+        used,
+        table,
+        cu_seqlens_q=cu.cpu(),
+        window=WINDOW[0] + 1,
+        sinks=sink,
+    )
+    _check(out, ref)
+
+
+@pytest.mark.parametrize("qlen", [1, 8])
+def test_fp8_kv_full_attention_sinks_matches_reference(qlen, route_spy):
+    lengths = (300, 129, 4097, 64) * 16
+    q, k, v, out, cu, used, table = _ragged_inputs((qlen,) * len(lengths), lengths, 64)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    sink = torch.randn(HQ, device="cuda") * 2
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        qlen=qlen,
+        backend="flydsl",
+        sinks=sink,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert route_spy == ["uniform"]
+    ref = _reference(q, k_ref, v_ref, used, table, cu_seqlens_q=cu.cpu(), sinks=sink)
+    _check(out, ref)
+
+
+def test_fp8_kv_descales_default_to_one_and_read_first_element(route_spy):
+    q, k, v, out, cu, used, table = _inputs((300, 129, 4097, 64), 64)
+    k8, v8, _, _, k_ref, v_ref = _fp8_kv(k, v, 1.0, 1.0)
+    _call(q, k8, v8, out, cu, used, table, backend="flydsl")
+    _check(out, _reference(q, k_ref, v_ref, used, table))
+    # vLLM's expanded [num_seqs, kv_heads] views of one scalar.
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    out.fill_(float("nan"))
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        backend="flydsl",
+        k_descale=k_descale.expand(4, HKV),
+        v_descale=v_descale.expand(4, HKV),
+    )
+    assert route_spy == ["uniform", "uniform"]
+    _check(out, _reference(q, k_ref, v_ref, used, table))
+
+
+def test_fp8_kv_matches_triton(route_spy):
+    q, k, v, out, cu, used, table = _inputs(SKEWED[:8], 64)
+    k8, v8, k_descale, v_descale, _, _ = _fp8_kv(k, v)
+    scales = {"k_descale": k_descale, "v_descale": v_descale}
+    _call(q, k8, v8, out, cu, used, table, backend="flydsl", **scales)
+    expected = torch.empty_like(out)
+    _call(q, k8, v8, expected, cu, used, table, backend="triton", **scales)
+    assert route_spy == ["uniform", "triton"]
+    _check(out, expected.float())
+
+
+@pytest.mark.parametrize(
+    "mutate,match",
+    [
+        (lambda k, v: (k, v.bfloat16()), "float8_e4m3fn k/v"),
+        (lambda k, v: (k.view(torch.uint8), v.view(torch.uint8)), "float8_e4m3fn"),
+    ],
+    ids=["mixed-dtypes", "uint8"],
+)
+def test_fp8_kv_declines_bad_dtypes(mutate, match, route_spy):
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64)
+    k8, v8 = mutate(*_fp8_kv(k, v)[:2])
+    with pytest.raises(RuntimeError, match=match):
+        _call(q, k8, v8, out, cu, used, table, backend="flydsl")
+    assert route_spy == []
+
+
+def test_fp8_kv_declines_bad_descales_and_q_descale(route_spy):
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64)
+    k8, v8, k_descale, v_descale, _, _ = _fp8_kv(k, v)
+    with pytest.raises(RuntimeError, match="k_descale must be a float32"):
+        _call(
+            q,
+            k8,
+            v8,
+            out,
+            cu,
+            used,
+            table,
+            backend="flydsl",
+            k_descale=k_descale.half(),
+            v_descale=v_descale,
+        )
+    with pytest.raises(RuntimeError, match="q_descale"):
+        _call(
+            q,
+            k8,
+            v8,
+            out,
+            cu,
+            used,
+            table,
+            backend="flydsl",
+            q_descale=k_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+    assert route_spy == []
