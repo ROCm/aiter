@@ -23,32 +23,37 @@ workgroup ``p`` of a cluster owns columns ``[p * H/16, (p + 1) * H/16)`` of
 all four streams and the cluster walks 16-token tiles ``cid, cid + n_cl, ...``
 (persistent when there are more tiles than clusters). A workgroup has
 ``CG = H/16/32`` compute waves, each owning one 32-column WMMA K chunk, an
-exchange wave and a gate wave. Iteration n of the tile loop handles tile n
-of the cluster; one workgroup barrier a tile hands work between the waves.
+exchange wave and a gate wave. A round is ``RT`` = 2 tiles of the cluster;
+one workgroup barrier and one cluster barrier a round hand work between the
+waves and the workgroups.
 
-Compute wave, per tile (before the barrier): its residual / sublayer rows
-arrive in a private three-slot LDS ring through async global -> LDS copies
-issued two tiles ahead; the gate inputs (post, comb, pre) in a shared ring the
-exchange wave fills. Lane ``l`` owns token ``l % 16`` and columns
-``(l // 16) * 16 ..+16``, the K placement of both ``v_wmma_f32_16x16x32_bf16``
-operands, so the bf16 R' a lane computes is its A operand; the wave's 12 B
-operands (4 streams x hi rows 0..15, lo rows 0..15, hi | lo rows 16..23 of the
-HIP Mega-MHC pack, ``aiter.ops.mega_mhc.mega_mhc_shuffle_fn``) stay in VGPRs.
-R' goes back through the ring slot so it is stored 64 contiguous bytes a row;
-x1 waits in LDS, the WMMA tiles and square sums go to a reduction slot. After
-the barrier the wave finishes tile n - 2: RMS norm (and MXFP8) from the
-cluster's x1 square sums, stored a row at a time through LDS.
+Compute wave, per tile of round r (before the barrier): its residual /
+sublayer rows arrive in a private three-slot LDS ring through async global ->
+LDS copies issued two tiles ahead; the gate inputs (post, comb, pre) in a
+shared ring the exchange wave fills. Lane ``l`` owns token ``l % 16`` and
+columns ``(l // 16) * 16 ..+16``, the K placement of both
+``v_wmma_f32_16x16x32_bf16`` operands, so the bf16 R' a lane computes is its
+A operand; the wave's 12 B operands (4 streams x hi rows 0..15, lo rows
+0..15, hi | lo rows 16..23 of the HIP Mega-MHC pack,
+``aiter.ops.mega_mhc.mega_mhc_shuffle_fn``) stay in VGPRs. R' goes back
+through the ring slot so it is stored 64 contiguous bytes a row; x1 waits in
+LDS; the WMMA tiles and square sums are added (LDS float atomics) into the
+tile's reduction slot. After the barrier the wave finishes round r - 1: RMS
+norm (and MXFP8) from the cluster's x1 square sums, stored a row at a time
+through LDS.
 
-Exchange wave, per tile (after the barrier): reduces the compute waves' slots
-into one FP32 partial row per token (``[0:24]`` mixes, ``[24]`` sum R'^2,
-``[25]`` sum x1^2), stores it with device scope, meets the cluster at the
-cluster barrier (it alone waits there) and copies the 16 workgroups' rows back
-into LDS asynchronously: square sums of every token for the finish, the full
-rows of token ``p`` for the gate wave. Partials are indexed by tile, so rows
-are never overwritten while another workgroup reads them.
+Exchange wave, per round (after the barrier): stores each tile's reduction
+slot as one FP32 partial row per token (``[0:24]`` mixes, ``[24]`` sum R'^2)
+plus the x1 square sums ``[25]`` in a separate [tile][workgroup][token] array,
+with device scope, and clears the slot. It meets the cluster at the cluster
+barrier (it alone waits there) and copies back into LDS asynchronously the
+16 workgroups' x1 square sums of every token (finish) and full rows of token
+``p`` (gates). Partials are indexed by tile, so they are never overwritten
+while another workgroup reads them.
 
-Gate wave, per tile (after the barrier): pre / post / comb of token ``p`` of
-tile n - 2 (16 lanes, lane = comb element, Sinkhorn by xor shuffles).
+Gate wave, per round (after the barrier): pre / post / comb of token ``p`` of
+both tiles of round r - 1 (16 lanes a tile, lane = comb element, Sinkhorn by
+xor shuffles).
 """
 
 import functools
@@ -61,17 +66,31 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
 from .kernels_common import create_llvm_ptr
-from .mega_moe_tp.common import V4F, V4I, bld, bst, i32, lds_ld, lds_st, rsrc, uni
+from .mega_moe_tp.common import (
+    V4F,
+    V4I,
+    bld,
+    bst,
+    i32,
+    lds_ld,
+    lds_ptr,
+    lds_st,
+    rsrc,
+    uni,
+)
 
 WAVE = 32
 SPLIT = 16  # workgroups of a cluster: column splits of H
 TM = 16  # tokens of a tile (WMMA M)
 WCOLS = 32  # columns of a compute wave: one WMMA K chunk
 STAGES = 3  # LDS ring slots: tiles i, i + 1, i + 2 in flight
+RT = 2  # tiles of a round: one workgroup / cluster barrier and exchange each
 N_STREAMS = 4
 N_MIX = 24
-PSLOT = 32  # fp32 partial row: [0:24] mixes, [24] sum R'^2, [25] sum x1^2
-N_PART = 26
+PSLOT = 32  # fp32 row of a token's sums: [0:24] mixes, then SQ_R, SQ_X
+SQ_R = 24  # sum R'^2 (gates)
+SQ_X = 25  # sum x1^2 (finish; stored apart from the global partial rows)
+N_PART = SQ_X + 1
 N_FN_OPS = 3  # 1 KiB B operands per (chunk, stream)
 OP_BYTES = 1024
 SEG = WCOLS * 2 + 16  # LDS row of a staged 32-column slice, padded by 16 B
@@ -93,8 +112,15 @@ def check_shape(hidden: int) -> None:
             f"(16 workgroups x {WCOLS} columns a wave)"
         )
     if hidden != 5120:
-        # The LDS rings (about 296 KiB of 320 KiB at H=5120) grow with H.
+        # The LDS rings (about 276 KiB of 320 KiB at H=5120) grow with H.
         raise ValueError(f"H={hidden}: only H=5120 is laid out")
+
+
+def partial_bytes(n_tiles: int) -> int:
+    """Bytes of the partials workspace: per tile, the 16 workgroups' rows
+    (TM x PSLOT fp32 a workgroup), after all rows the x1 square sums
+    (TM fp32 a workgroup)."""
+    return n_tiles * SPLIT * TM * (PSLOT + 1) * 4
 
 
 def kernel_name(hidden, has_post, identity_pre, quant, sinkhorn):
@@ -136,18 +162,18 @@ def build_mega_mhc_gfx1250(
     GV_PIECES = (5 if has_post else 0) + (0 if identity_pre else 1)
     GV_COPIES = -(-TM * GV_PIECES // WAVE)
     GV_W = TM * GV_ROW
-    RED_W = TM * PSLOT * 4  # a compute wave's reduction slot
+    RED_W = TM * PSLOT * 4  # a tile's reduction slot (LDS float atomics)
     X1_CODES = TM * WCOLS * 2  # x1, then the norm; FP8 codes after it
     X1_W = X1_CODES + TM * WCOLS  # a compute wave's x1 slot
-    PART_ITEMS = TM * N_PART
-    # partial copies after the cluster barrier: the 16 workgroups' slots
-    # 24..27 of each token (RMS sums), and of token p the full rows (gates)
-    PC_W = SPLIT * TM * 16
-    PC_COPIES = SPLIT * TM // WAVE
+    # partial copies after the cluster barrier: the 16 workgroups' x1 square
+    # sums of every token (finish), and of token p the full rows (gates)
+    PART_TILE = SPLIT * TM * PSLOT * 4  # partial rows of a tile
+    PC_W = SPLIT * TM * 4  # x1 square sums of a tile, [q][token]
+    assert partial_bytes(1) == PART_TILE + PC_W
+    PC_COPIES = PC_W // 16 // WAVE
     GR_W = SPLIT * PSLOT * 4
     GR_COPIES = SPLIT * PSLOT * 4 // 16 // WAVE
-    X_COPIES = PC_COPIES + GR_COPIES + GV_COPIES  # exchange copies a tile
-    PART_ITERS = -(-PART_ITEMS // WAVE)
+    RS = 2 * RT  # round-parity x tile slots (gate inputs, reduction, x1, partials)
     ROW_R = N_STREAMS * H * 2  # residual row bytes
     ROW_Y = H * 2
     NG = H // 32
@@ -158,11 +184,11 @@ def build_mega_mhc_gfx1250(
     @fx.struct
     class Smem:
         stage: fx.Array[fx.Int32, STAGES * CG * STAGE_W // 4, 16]
-        gv: fx.Array[fx.Int32, STAGES * GV_W // 4, 16]
-        red: fx.Array[fx.Float32, 2 * CG * RED_W // 4, 16]
-        x1: fx.Array[fx.Int32, STAGES * CG * X1_W // 4, 16]
-        pc: fx.Array[fx.Float32, STAGES * PC_W // 4, 16]
-        gr: fx.Array[fx.Float32, STAGES * GR_W // 4, 16]
+        gv: fx.Array[fx.Int32, RS * GV_W // 4, 16]
+        red: fx.Array[fx.Float32, RS * RED_W // 4, 16]
+        x1: fx.Array[fx.Int32, RS * CG * X1_W // 4, 16]
+        pc: fx.Array[fx.Float32, RS * PC_W // 4, 16]
+        gr: fx.Array[fx.Float32, RS * GR_W // 4, 16]
 
     def unpack(words):
         """bf16 pairs (i32 words) -> fp32 values, element 2k = low half of word k."""
@@ -233,7 +259,7 @@ def build_mega_mhc_gfx1250(
         post_out: fx.Int64,  # (T, 4) fp32
         comb_out: fx.Int64,  # (T, 16) fp32
         pre_out: fx.Int64,  # (T, 4) fp32
-        partials: fx.Int64,  # (n_tiles, 16, TM, 32) fp32
+        partials: fx.Int64,  # partial_bytes(n_tiles): rows, then x1 sums
         n_tok: fx.Int32,
         n_tiles: fx.Int32,
         n_cl: fx.Int32,
@@ -273,7 +299,10 @@ def build_mega_mhc_gfx1250(
         rs_posto = rsrc(post_out, nt * 16)
         rs_combo = rsrc(comb_out, nt * 64)
         rs_preo = rsrc(pre_out, nt * 16)
-        rs_part = rsrc(partials, n_tiles * (SPLIT * TM * PSLOT * 4))
+        # partials: rows [tile][q][token][PSLOT], then x1 square sums
+        # [tile][q][token] from sq_part on
+        sq_part = n_tiles * PART_TILE
+        rs_part = rsrc(partials, n_tiles * (PART_TILE + PC_W))  # partial_bytes
         rs_fn = rsrc(fn, H * N_STREAMS * N_MIX * 4)
         rs_w = rsrc(norm_w, H * 2)
         rs_sc = rsrc(hc_scale, 12)
@@ -293,10 +322,8 @@ def build_mega_mhc_gfx1250(
                 r = seg % TM
                 tok = I64(fx.min(tile * TM + r, last_tok))
                 if fx.const_expr(lseg // TM < N_STREAMS):
-                    src = (
-                        residual
-                        + tok * ROW_R
-                        + I64((lseg // TM) * H * 2 + colw * 2 + piece * 16)
+                    src = residual + tok * ROW_R + I64(
+                        (lseg // TM) * H * 2 + colw * 2 + piece * 16
                     )
                 else:
                     src = sublayer + tok * ROW_Y + I64(colw * 2 + piece * 16)
@@ -340,17 +367,14 @@ def build_mega_mhc_gfx1250(
                     )
             return ops
 
-        def main_pass(tile, slot, par, fn_ops):
+        def main_pass(tile, slot, rsl, fn_ops):
             sb = stage_lds + (slot * CG + wave) * STAGE_W
-            gvb = gv_lds + slot * GV_W + row * GV_ROW
+            gvb = gv_lds + rsl * GV_W + row * GV_ROW
 
             def staged(s):
                 off = (s * TM + row) * SEG + half * 32
                 return words_of(
-                    [
-                        lds_ld(sb, off, V4I, align=16),
-                        lds_ld(sb, off + 16, V4I, align=16),
-                    ]
+                    [lds_ld(sb, off, V4I, align=16), lds_ld(sb, off + 16, V4I, align=16)]
                 )
 
             if fx.const_expr(has_post):
@@ -424,7 +448,7 @@ def build_mega_mhc_gfx1250(
             sqx = F32(0.0)
             for e in range_constexpr(16):
                 sqx = fma(xf[e], xf[e], sqx)
-            x1b = x1_lds + (slot * CG + wave) * X1_W + row * (WCOLS * 2)
+            x1b = x1_lds + (rsl * CG + wave) * X1_W + row * (WCOLS * 2)
             for k in range_constexpr(2):
                 lds_st(x1b, half * 32 + k * 16, vec4(xw, k), align=16)
 
@@ -432,28 +456,37 @@ def build_mega_mhc_gfx1250(
             # (l // 16) * 8 + i; rows 16..23 are hi in N 0..7, lo in N 8..15
             sq = sq + sq.shuffle_xor(16, WAVE)
             sqx = sqx + sqx.shuffle_xor(16, WAVE)
-            red_w = red_lds + (par * CG + wave) * RED_W
+            # the compute waves add into one reduction slot a tile (float
+            # atomics: the order of the 10 waves' adds, and so the low bits of
+            # the sums, can differ from run to run)
+            red_w = red_lds + rsl * RED_W
+
+            def red_add(off, v):
+                fx.atomic_add(
+                    lds_ptr(red_w, off, T.f32), F32(v), syncscope="workgroup"
+                )
+
             for i in range_constexpr(8):
-                lds_st(red_w, ((half * 8 + i) * PSLOT + row) * 4, acc0[i])
+                red_add(((half * 8 + i) * PSLOT + row) * 4, acc0[i])
             hl = [
                 F32(acc1[i]) + F32(acc1[i]).shuffle_xor(8, WAVE)
                 for i in range_constexpr(8)
             ]
             if row < 8:
                 for i in range_constexpr(8):
-                    lds_st(red_w, ((half * 8 + i) * PSLOT + 16 + row) * 4, hl[i])
+                    red_add(((half * 8 + i) * PSLOT + 16 + row) * 4, hl[i])
             if half == 0:
-                lds_st(red_w, (row * PSLOT + 24) * 4, sq)
-                lds_st(red_w, (row * PSLOT + 25) * 4, sqx)
+                red_add((row * PSLOT + SQ_R) * 4, sq)
+                red_add((row * PSLOT + SQ_X) * 4, sqx)
 
-        def finish(tile, slot, w_words):
+        def finish(tile, rsl, w_words):
             """RMS norm (and MXFP8) of this wave's columns of a finished tile."""
-            pcb = pc_lds + slot * PC_W + row * 16 + 4  # slot 25 of (q, row)
+            pcb = pc_lds + rsl * PC_W + row * 4  # (q, row)
             ssx = F32(lds_ld(pcb, 0, T.f32))
             for q in range_constexpr(1, SPLIT):
-                ssx = ssx + F32(lds_ld(pcb, q * TM * 16, T.f32))
+                ssx = ssx + F32(lds_ld(pcb, q * TM * 4, T.f32))
             rstd_x = fmath.rsqrt(ssx * F32(1.0 / H) + norm_eps)
-            x1w = x1_lds + (slot * CG + wave) * X1_W
+            x1w = x1_lds + (rsl * CG + wave) * X1_W
             x1b = x1w + row * (WCOLS * 2)
             xf = unpack(
                 words_of(
@@ -533,55 +566,69 @@ def build_mega_mhc_gfx1250(
                 )
 
         # ----------------------------------------------------------- exchange
-        def exchange(tile, slot, par):
-            """Partial rows of a tile -> cluster barrier -> async copies of
-            the cluster's partials for the finish and the gates."""
-            red_s = red_lds + par * CG * RED_W
-            part_tile = (tile * SPLIT + p) * (TM * PSLOT * 4)
-            for it in range_constexpr(PART_ITERS):
-                idx = lane + it * WAVE
-                live = idx < PART_ITEMS
-                idx = live.select(idx, I32(0))
-                tr = idx // N_PART
-                pslot = idx % N_PART
-                base = (tr * PSLOT + pslot) * 4
-                tot = F32(lds_ld(red_s, base, T.f32))
-                for gg in range_constexpr(1, CG):
-                    tot = tot + F32(lds_ld(red_s, gg * RED_W + base, T.f32))
-                if live:
-                    bst(tot, rs_part, part_tile + base, 0, CPOL_DEV)
+        def exchange(r):
+            """Partial rows of round r's tiles -> cluster barrier -> async
+            copies of the cluster's partials for the finish and the gates."""
+            for sub in range_constexpr(RT):
+                tile = tile_of(r * RT + sub)
+                if r * RT + sub < n_my:
+                    # lane = slot of the partial row, one token at a time:
+                    # the token offsets are uniform (immediates / SGPRs) or a
+                    # per-lane stride, so no per-item addresses stay live
+                    # across the loop and the loads are not split by branches
+                    red_s = red_lds + slot_of(r * RT + sub) * RED_W + lane * 4
+                    part_tile = (tile * SPLIT + p) * (TM * PSLOT * 4)
+                    sq_tile = sq_part + (tile * SPLIT + p) * (TM * 4)
+                    # slot SQ_X (x1 square sum) goes to the [tile][q][token]
+                    # array, the others to the token's partial row
+                    is_row = lane < SQ_X
+                    voff = is_row.select(lane * 4, sq_tile - part_tile)
+                    vstep = is_row.select(I32(PSLOT * 4), I32(4))
+                    if lane < N_PART:
+                        for tr in range_constexpr(TM):
+                            tot = F32(lds_ld(red_s, tr * PSLOT * 4, T.f32))
+                            # cleared for round r + 2 (after the next barrier)
+                            lds_st(red_s, tr * PSLOT * 4, F32(0.0))
+                            bst(tot, rs_part, voff + vstep * tr, part_tile, CPOL_DEV)
             # Raw s_wait_storecnt / cluster barrier: retire this wave's
             # device-scope stores, then one signal per workgroup; only this
             # wave waits, the other waves keep going.
             rocdl.s_wait_storecnt(0)
             rocdl.s_barrier_signal(CLUSTER_BARRIER)
             rocdl.s_barrier_wait(CLUSTER_BARRIER)
-            tile_part = partials + I64(tile * (SPLIT * TM * PSLOT * 4))
-            for k in range_constexpr(PC_COPIES):
-                idx = k * WAVE + lane  # (q, token)
-                copy16(
-                    tile_part + I64(idx * (PSLOT * 4) + 24 * 4),
-                    I64(pc_lds) + I64(slot * PC_W + idx * 16),
-                    CPOL_DEV,
-                )
-            for k in range_constexpr(GR_COPIES):
-                idx = k * WAVE + lane  # (q, 16 B piece) of token p
-                q = idx // (PSLOT * 4 // 16)
-                piece = idx % (PSLOT * 4 // 16)
-                copy16(
-                    tile_part + I64((q * TM + p) * (PSLOT * 4) + piece * 16),
-                    I64(gr_lds) + I64(slot * GR_W + idx * 16),
-                    CPOL_DEV,
-                )
+            for sub in range_constexpr(RT):
+                tile = tile_of(r * RT + sub)
+                rsl = slot_of(r * RT + sub)
+                if r * RT + sub < n_my:
+                    tile_part = partials + I64(tile * PART_TILE)
+                    tile_sq = partials + I64(sq_part + tile * PC_W)
+                    for k in range_constexpr(PC_COPIES):
+                        idx = k * WAVE + lane  # 16 B piece
+                        copy16(
+                            tile_sq + I64(idx * 16),
+                            I64(pc_lds) + I64(rsl * PC_W + idx * 16),
+                            CPOL_DEV,
+                        )
+                    for k in range_constexpr(GR_COPIES):
+                        idx = k * WAVE + lane  # (q, 16 B piece) of token p
+                        q = idx // (PSLOT * 4 // 16)
+                        piece = idx % (PSLOT * 4 // 16)
+                        copy16(
+                            tile_part + I64((q * TM + p) * (PSLOT * 4) + piece * 16),
+                            I64(gr_lds) + I64(rsl * GR_W + idx * 16),
+                            CPOL_DEV,
+                        )
 
         # --------------------------------------------------------------- gates
-        def gates(tile, slot):
-            """pre / post / comb of token p of a tile: lane % 16 = comb element
-            (e // 4, e % 4), pre / post j = e % 4."""
+        def gates(r):
+            """pre / post / comb of token p of round r's tiles: lanes 16 s ..
+            16 s + 15 take tile s, lane % 16 = comb element (e // 4, e % 4),
+            pre / post j = e % 4."""
             e = lane % 16
             j4 = lane % 4
-            tok_g = tile * TM + p
-            grb = gr_lds + slot * GR_W
+            k = r * RT + lane // 16
+            tok_g = tile_of(k) * TM + p
+            grb = gr_lds + slot_of(k) * GR_W
 
             def gsum(sl):
                 v = F32(lds_ld(grb, sl * 4, T.f32))
@@ -592,14 +639,9 @@ def build_mega_mhc_gfx1250(
             m_pre = gsum(j4)
             m_post = gsum(4 + j4)
             m_comb = gsum(8 + e)
-            m_sq = gsum(24)
+            m_sq = gsum(SQ_R)
             rstd = fmath.rsqrt(m_sq * F32(1.0 / (N_STREAMS * H)) + rms_eps)
-            s0 = F32(bld(rs_sc, 0, 0, T.f32))
-            s1 = F32(bld(rs_sc, 4, 0, T.f32))
-            s2 = F32(bld(rs_sc, 8, 0, T.f32))
-            b_pre = F32(bld(rs_base, j4 * 4, 0, T.f32))
-            b_post = F32(bld(rs_base, (4 + j4) * 4, 0, T.f32))
-            b_comb = F32(bld(rs_base, (8 + e) * 4, 0, T.f32))
+            s0, s1, s2, b_pre, b_post, b_comb = gate_consts
             pre_n = sigmoid((m_pre * rstd) * s0 + b_pre) + hc_pre_eps
             post_n = sigmoid((m_post * rstd) * s1 + b_post) * hc_post_mult
             eps = hc_sinkhorn_eps
@@ -621,70 +663,87 @@ def build_mega_mhc_gfx1250(
             for _ in range_constexpr(sinkhorn - 1):
                 pm = pm * rcp(rsum(pm) + eps)
                 pm = pm * rcp(csum(pm) + eps)
-            live_g = tok_g < n_tok
-            if live_g & (lane < 16):
+            if (k < n_my) & (tok_g < n_tok):
                 bst(pm, rs_combo, tok_g * 64 + e * 4, 0)
-            if live_g & (lane < 4):
-                bst(pre_n, rs_preo, tok_g * 16 + j4 * 4, 0)
-                bst(post_n, rs_posto, tok_g * 16 + j4 * 4, 0)
+                if e < 4:
+                    bst(pre_n, rs_preo, tok_g * 16 + j4 * 4, 0)
+                    bst(post_n, rs_posto, tok_g * 16 + j4 * 4, 0)
 
         # ---------------------------------------------------------- schedule
-        # Iteration n of this cluster handles tile cid + n * n_cl. Compute
-        # waves run main(n) before the barrier, the exchange wave exchange(n)
-        # after it; finish(n - 2) and gates(n - 2) read the partials copied
-        # in during iteration n - 1, so no global round trip of the exchange
-        # is on their path. Ring slots: n % STAGES (inputs, gate inputs, x1,
-        # partial copies), n % 2 (reduction). Rows past the end clamp to the
-        # last token, so prefetching past the last tile is harmless.
-        # The s_wait_asynccnt counts rely on ASYNCcnt retiring copies in issue
-        # order (the exchange wave mixes default and device-scope copies).
+        # Tile k of this cluster is cid + k * n_cl; round r is its tiles
+        # r * RT .. r * RT + RT - 1. Compute waves run main(r) before the
+        # barrier, the exchange wave exchange(r) after it; finish(r - 1) and
+        # gates(r - 1) read the partials copied in during round r - 1.
+        # Slots: stage ring k % STAGES (private to a compute wave); gate
+        # inputs, reduction, x1 and partial copies (r % 2) * RT + sub. Rows
+        # past the end clamp to the last token, so prefetching past the last
+        # tile is harmless. The s_wait_asynccnt counts rely on ASYNCcnt
+        # retiring copies in issue order.
         n_my = (n_tiles - 1 - cid) // n_cl + 1
+        n_rounds = (n_my - 1) // RT + 1
+
+        def tile_of(k):
+            return cid + k * n_cl
+
+        def slot_of(k):
+            """Gate input / reduction / x1 / partial-copy slot of tile k: a
+            slot is reused two rounds later."""
+            return k % RS
+
+        def issue_gv_round(r):
+            for sub in range_constexpr(RT):
+                issue_gv(tile_of(r * RT + sub), slot_of(r * RT + sub))
+
         if is_c:
             for k in range_constexpr(STAGES - 1):
-                issue_stage(cid + k * n_cl, k)
-        if is_x:
-            for k in range_constexpr(STAGES):
-                issue_gv(cid + k * n_cl, k)
-            # Raw s_wait_asynccnt: fx does not model the async counter;
-            # async copies retire in order.
-            rocdl.s_wait_asynccnt(GV_COPIES)
-        gpu.barrier()
+                issue_stage(tile_of(k), k)
         # Loop invariants in VGPRs: B operands and norm weights of a compute
-        # wave's columns (the other waves load and ignore them).
+        # wave's columns (the other waves load and ignore them), gate scales
+        # and biases (gate wave).
         fn_ops = load_fn()
+        gate_consts = [F32(bld(rs_sc, k * 4, 0, T.f32)) for k in range_constexpr(3)] + [
+            F32(bld(rs_base, (base + (lane % m)) * 4, 0, T.f32))
+            for base, m in ((0, 4), (4, 4), (8, 16))
+        ]
         w_words = words_of(
             [bld(rs_w, lane_col * 2 + k * 16, 0, V4I) for k in range_constexpr(2)]
         )
+        if is_x:
+            for it in range_constexpr(-(-RS * RED_W // 4 // WAVE)):
+                lds_st(red_lds, (it * WAVE + lane) * 4, F32(0.0))
+            issue_gv_round(0)
+            issue_gv_round(1)
+            # Raw s_wait_asynccnt: fx does not model the async counter;
+            # async copies retire in order.
+            rocdl.s_wait_asynccnt(RT * GV_COPIES)
+        gpu.barrier()
 
-        for n_ix in range(0, n_my + 2, 1):
-            n = i32(n_ix)
-            tile = cid + n * n_cl
-            slot = n % STAGES
-            par = n % 2
-            if is_c & (n < n_my):
-                issue_stage(tile + (STAGES - 1) * n_cl, (n + STAGES - 1) % STAGES)
-                rocdl.s_wait_asynccnt((STAGES - 1) * SEG_COPIES)
-                main_pass(tile, slot, par, fn_ops)
-            gpu.barrier()
-            done = tile - 2 * n_cl
-            done_slot = (n + 1) % STAGES  # (n - 2) % STAGES
+        for r_ix in range(0, n_rounds + 1, 1):
+            r = i32(r_ix)
             if is_c:
-                if n >= 2:
-                    finish(done, done_slot, w_words)
+                for k_ix in range(r * RT, fx.min(r * RT + RT, n_my), 1):
+                    k = i32(k_ix)
+                    # into the slot of tile k - 1, whose LDS reads are done
+                    issue_stage(tile_of(k + STAGES - 1), (k + STAGES - 1) % STAGES)
+                    rocdl.s_wait_asynccnt((STAGES - 1) * SEG_COPIES)
+                    main_pass(tile_of(k), k % STAGES, slot_of(k), fn_ops)
+            gpu.barrier()
+            if is_c:
+                for k_ix in range(fx.max((r - 1) * RT, 0), fx.min(r * RT, n_my), 1):
+                    k = i32(k_ix)
+                    finish(tile_of(k), slot_of(k), w_words)
             elif is_x:
-                if n < n_my:
-                    # gate inputs of tile n + STAGES into the slot tile n
-                    # used (read before the barrier)
-                    issue_gv(tile + STAGES * n_cl, slot)
-                    exchange(tile, slot, par)
-                    # gate inputs of n + 2 and partials of n - 1 complete
-                    # before the next barrier
-                    rocdl.s_wait_asynccnt(X_COPIES)
-                else:
-                    rocdl.s_wait_asynccnt(0)
+                if r < n_rounds:
+                    # gate inputs of round r + 2 into the slots round r used
+                    # (read before the barrier)
+                    issue_gv_round(r + 2)
+                    exchange(r)
+                # partials of round r and gate inputs of round r + 2 complete
+                # before the next barrier
+                rocdl.s_wait_asynccnt(0)
             else:
-                if n >= 2:
-                    gates(done, done_slot)
+                if r >= 1:
+                    gates(r - 1)
         rocdl.s_wait_asynccnt(0)
 
     @flyc.jit

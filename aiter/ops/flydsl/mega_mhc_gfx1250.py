@@ -69,9 +69,9 @@ _PARTIALS = _Partials()
 
 
 def _partial_words(tokens):
-    from .kernels.mega_mhc_gfx1250 import PSLOT, SPLIT, TM
+    from .kernels.mega_mhc_gfx1250 import TM, partial_bytes
 
-    return -(-tokens // TM) * SPLIT * TM * PSLOT
+    return partial_bytes(-(-tokens // TM)) // 4
 
 
 def reserve(device, tokens):
@@ -116,7 +116,9 @@ def launch(
     has_post = sublayer_out is not None
     identity_pre = pre_mix is None
     quant = "none" if quant_out is None else "mx"
-    exe = build_mega_mhc_gfx1250(h, has_post, identity_pre, quant, int(sinkhorn_repeat))
+    exe = build_mega_mhc_gfx1250(
+        h, has_post, identity_pre, quant, int(sinkhorn_repeat)
+    )
     device = residual.device
     partials = _PARTIALS.get(device, _partial_words(t))
     dummy = hc_base.data_ptr()
