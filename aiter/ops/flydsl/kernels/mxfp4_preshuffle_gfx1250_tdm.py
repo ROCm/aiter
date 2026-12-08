@@ -292,7 +292,8 @@ def build_gemm_a8w4_tdm_task(
       sits between them, so a load issued at one is still in flight at the
       next. An optional ``b_wait`` runs on the waves that own no A / A-scale
       load (with ``a_ready``), once their prologue loads are issued and
-      before the first fence.
+      before the first fence; an optional ``b_pre`` runs on those waves
+      before they issue their prologue loads.
     - ``raw_drain``: the drain fences, the epilogue's restage fence and the
       closing barrier wait only for tensorcnt and dscnt (``s_barrier_signal /
       wait``) instead of ``gpu.barrier``'s loadcnt/storecnt drain. They order
@@ -2134,6 +2135,18 @@ def build_gemm_a8w4_tdm_task(
                 w for w in range(num_waves) if w not in set(waves[0]) | set(waves[2])
             )
 
+            def b_pre_gate():
+                # S1F ``b_pre`` hook: the waves that own no A / A-scale load
+                # run it before they issue their prologue loads.
+                if const_expr(  # noqa: SIM102
+                    item_hooks is not None
+                    and a_ready is not None
+                    and "b_pre" in item_hooks[0]
+                    and len(b_waves) > 0
+                ):
+                    if owns(b_waves):
+                        item_hooks[0]["b_pre"]()
+
             def b_wait_gate():
                 # S1F ``b_wait`` hook: the waves that own no A / A-scale load
                 # run it once their prologue loads are issued, before the first
@@ -2153,6 +2166,7 @@ def build_gemm_a8w4_tdm_task(
                 if const_expr(tile_m <= 32 or num_buffers <= 2):
                     # Post-compute issue: better for decode (small tile_m).
                     a_ready_gate()
+                    b_pre_gate()
                     for i in range_constexpr(num_buffers):
                         issue(i, i)
                     b_wait_gate()
@@ -2224,6 +2238,7 @@ def build_gemm_a8w4_tdm_task(
                     # resident before the loop and the issue lead; the carry adds one.
                     PRE = num_buffers if next_stage_on else num_buffers - 1
                     a_ready_gate()
+                    b_pre_gate()
                     for i in range_constexpr(PRE):
                         issue(i, i)
                     b_wait_gate()
