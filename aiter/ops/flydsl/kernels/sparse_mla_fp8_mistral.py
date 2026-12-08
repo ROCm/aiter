@@ -160,9 +160,9 @@ def build(topk):
         class Shared:
             kv: fx.Array[fx.Int32, NGRP * GSLOTS // 4, 16]
             p: fx.Array[fx.Int32, NGRP * H * P_PITCH // 4, 16]
-            mx: fx.Array[fx.Float32, NGRP * H * NWAVE, 16]
+            mx: fx.Array[fx.Float32, NGRP * H * 12, 16]
             ls: fx.Array[fx.Float32, NGRP * H * NWAVE, 16]
-            nt: fx.Array[fx.Int32, 4, 16]
+            nt: fx.Array[fx.Int32, 8, 16]
             ix: fx.Array[fx.Int32, NGRP * 4 * BN, 16]  # per group a 4-tile ring of slot ids (LDS-DMA'd)
 
         sh = fx.SharedAllocator().allocate(Shared).peek()
@@ -180,7 +180,7 @@ def build(topk):
 
         if const_expr(POISON):
             nanv = fx.Vector.from_elements([fx.Int32(-1)] * 4, fx.Int32)
-            for arr, n in ((sh.kv, NGRP * GSLOTS // 4), (sh.p, NGRP * H * P_PITCH // 4), (sh.mx, NGRP * H * NWAVE),
+            for arr, n in ((sh.kv, NGRP * GSLOTS // 4), (sh.p, NGRP * H * P_PITCH // 4), (sh.mx, NGRP * H * 12),
                            (sh.ls, NGRP * H * NWAVE), (sh.ix, NGRP * 4 * BN)):
                 for j in range_constexpr((n // 4 + THREADS - 1) // THREADS):
                     e = (fx.Int32(j * THREADS) + tid) * fx.Int32(4)
@@ -190,7 +190,8 @@ def build(topk):
             gpu.barrier()
         kvg = grp * fx.Int32(GSLOTS)  # this group's ring
         pg = grp * fx.Int32(H * P_PITCH)
-        xg = grp * fx.Int32(H * NWAVE * 4)  # mx / ls byte base
+        xg = grp * fx.Int32(H * NWAVE * 4)  # ls byte base
+        xmg = grp * fx.Int32(H * 12 * 4)  # mx byte base: per head 2 x 4 maxima (g pair, wave) + 4 pad
 
         if const_expr(BARRIER_COUNT):
             dbg_g = fx.make_view(fx.rocdl.make_buffer_ptr(dbg_ptr), _rowmajor(BIG, NGRP * NWAVE))
@@ -211,26 +212,7 @@ def build(topk):
         mma_qk = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, fx.Float8E4M3FN))
         mma_pv = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FN))
 
-        # ---- prologue 1: the index row. Lane L reads idx[tok, L + 64 j]: element j belongs to tile j.
-        last = fx.Int32(-1)
-        for j in range_constexpr(IDX_PER_LANE):
-            s = fx.Int32(idx_g[tok, lane + fx.Int32(64 * j)])
-            last = (s >= fx.Int32(0)).select(fx.Int32(j), last)
-        for sh_ in (1, 2, 4, 8, 16, 32):
-            last = _imax(last, last.shuffle_xor(sh_, WAVE))
-        # the two groups run the same trip count: the larger of their tokens' (WG-uniform barriers)
-        if lane == fx.Int32(0):
-            if warp == fx.Int32(0):
-                lds_at(sh.nt, grp * fx.Int32(4), 1, fx.Int32).store(fx.Vector.from_elements([last], fx.Int32))
-        fx.rocdl.s_waitcnt(lgkmcnt=0)
-        barrier()
-        ntv = fx.Vector(lds_at(sh.nt, fx.Int32(0), 2, fx.Int32).load())
-        n_tiles = fx.Int32(fx.rocdl.readfirstlane(T.i32, (_imax(ntv[0], ntv[1]) + fx.Int32(1)).ir_value()))
-
-        # The keys this lane copies in tile t: latent halves h = 0, 1: key 16w + 8h + L / 8; RoPE: key 16w + L / 4.
-        key_h = [warp * fx.Int32(16) + fx.Int32(8 * h) + lane // fx.Int32(8) for h in range_constexpr(2)]
-        key_r = warp * fx.Int32(16) + lane // fx.Int32(4)
-
+        aux0 = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
         idx_rsrc = fx.rocdl.get_buffer_rsrc(fx.rocdl.make_buffer_ptr(idx_ptr))
 
         def dma_idx(tt):
@@ -242,6 +224,70 @@ def build(topk):
             fx.rocdl.raw_ptr_buffer_load_async_lds(
                 idx_rsrc, lds_llvm_ptr(sh.ix, dst), fx.Int32(4).ir_value(), voff.ir_value(),
                 fx.Int32(0).ir_value(), fx.Int32(0).ir_value(), aux=aux0)
+
+        # the id ring of tiles 0..3 and q, issued first: their latency overlaps the index row's
+        for j in range_constexpr(4):
+            dma_idx(fx.Int32(j))
+        # q of the token -> LDS (ring slot 1 of the group, free until tile 1's DMA in V(0)), one quarter per wave:
+        # NoPE head c at QB + 1040 c (1 KiB per instruction), RoPE heads 8k .. 8k + 7 at QB + QR + 1 KiB k
+        QP = 1040
+        QR = 16 * QP
+        qb = kvg + fx.Int32(TILE_BYTES)
+        qn_rsrc = fx.rocdl.get_buffer_rsrc(fx.rocdl.make_buffer_ptr(qn_ptr))
+        qr_rsrc = fx.rocdl.get_buffer_rsrc(fx.rocdl.make_buffer_ptr(qr_ptr))
+        for jq in range_constexpr(4):
+            hq = warp + fx.Int32(4 * jq)
+            fx.rocdl.raw_ptr_buffer_load_async_lds(
+                qn_rsrc, lds_llvm_ptr(sh.kv, qb + hq * fx.Int32(QP)), fx.Int32(16).ir_value(),
+                ((tok * sq_t + hq * sq_h) * fx.Int32(2) + lane * fx.Int32(16)).ir_value(),
+                fx.Int32(0).ir_value(), fx.Int32(0).ir_value(), aux=aux0)
+        kq_ = warp % fx.Int32(2)  # waves 2, 3 repeat waves 0, 1's RoPE copies (identical bytes)
+        fx.rocdl.raw_ptr_buffer_load_async_lds(
+            qr_rsrc, lds_llvm_ptr(sh.kv, qb + fx.Int32(QR) + kq_ * fx.Int32(1024)), fx.Int32(16).ir_value(),
+            ((tok * sr_t + (kq_ * fx.Int32(8) + lane // fx.Int32(8)) * sr_h) * fx.Int32(2)
+             + (lane % fx.Int32(8)) * fx.Int32(16)).ir_value(),
+            fx.Int32(0).ir_value(), fx.Int32(0).ir_value(), aux=aux0)
+        fx.rocdl.asyncmark()
+        # ---- prologue 1: the index row. Lane L reads idx[tok, L + 64 j]: element j belongs to tile j.
+        # wave w of a group scans tiles PER * w .. PER * w + PER - 1 of its token's row; every wave publishes its partial
+        last = fx.Int32(-1)
+        PER = (IDX_PER_LANE + NWAVE - 1) // NWAVE
+        for jj in range_constexpr(PER):
+            jd = warp * fx.Int32(PER) + fx.Int32(jj)
+            if const_expr(IDX_PER_LANE % NWAVE != 0):
+                jok = jd < fx.Int32(IDX_PER_LANE)
+                jd = jok.select(jd, fx.Int32(IDX_PER_LANE - 1))
+                s = fx.Int32(idx_g[tok, lane + jd * fx.Int32(64)])
+                last = (jok & (s >= fx.Int32(0))).select(jd, last)
+            else:
+                s = fx.Int32(idx_g[tok, lane + jd * fx.Int32(64)])
+                last = (s >= fx.Int32(0)).select(jd, last)
+        for sh_ in (1, 2, 4, 8, 16, 32):
+            last = _imax(last, last.shuffle_xor(sh_, WAVE))
+        # the two groups run the same trip count: the larger of their tokens' (WG-uniform barriers)
+        if lane == fx.Int32(0):
+            lds_at(sh.nt, wid * fx.Int32(4), 1, fx.Int32).store(fx.Vector.from_elements([last], fx.Int32))
+        fx.rocdl.wait_asyncmark(0)  # this wave's id rows and q quarter, published by the barrier
+        fx.rocdl.s_waitcnt(lgkmcnt=0)
+        barrier()
+        qv = []  # [chunk s][half][2 x 8 bf16] for the NoPE dims, then the RoPE dims
+        for s in range_constexpr(4):
+            for half in range_constexpr(2):
+                base = (128 * s + 64 * half) // 8
+                for k in range_constexpr(2):
+                    qv.append(fx.Vector(lds_at(sh.kv, qb + r * fx.Int32(QP) + (fx.Int32(base + k) + g * fx.Int32(2))
+                                               * fx.Int32(16), 4, fx.Int32).load()).bitcast(fx.BFloat16))
+        for k in range_constexpr(2):
+            qv.append(fx.Vector(lds_at(sh.kv, qb + fx.Int32(QR) + r * fx.Int32(128) + (g * fx.Int32(2) + fx.Int32(k))
+                                       * fx.Int32(16), 4, fx.Int32).load()).bitcast(fx.BFloat16))
+        nta = fx.Vector(lds_at(sh.nt, fx.Int32(0), 4, fx.Int32).load())
+        ntb = fx.Vector(lds_at(sh.nt, fx.Int32(16), 4, fx.Int32).load())
+        ntm = _imax(_imax(_imax(nta[0], nta[1]), _imax(nta[2], nta[3])), _imax(_imax(ntb[0], ntb[1]), _imax(ntb[2], ntb[3])))
+        n_tiles = fx.Int32(fx.rocdl.readfirstlane(T.i32, (ntm + fx.Int32(1)).ir_value()))
+
+        # The keys this lane copies in tile t: latent halves h = 0, 1: key 16w + 8h + L / 8; RoPE: key 16w + L / 4.
+        key_h = [warp * fx.Int32(16) + fx.Int32(8 * h) + lane // fx.Int32(8) for h in range_constexpr(2)]
+        key_r = warp * fx.Int32(16) + lane // fx.Int32(4)
 
         def read_slots(tt):
             """This lane's 3 ids of tile tt (latent halves, RoPE) from the id ring; -1 past n_run."""
@@ -262,14 +308,6 @@ def build(topk):
             return [ok.select(fx.Int32(idx_g[tok, kb + k]), fx.Int32(-1)) for k in key_h + [key_r]]
 
         # ---- prologue 2: q of head r, this lane's dims, quantized to e4m3 with a per-(token, head) scale
-        qv = []  # [chunk s][half][2 x 8 bf16] for the NoPE dims, then the RoPE dims
-        for s in range_constexpr(4):
-            for half in range_constexpr(2):
-                base = (128 * s + 64 * half) // 8
-                for k in range_constexpr(2):
-                    qv.append(fx.Vector(qn_g[tok, r, fx.Int32(base + 2 * 0) + g * fx.Int32(2) + fx.Int32(k), None].load()))
-        for k in range_constexpr(2):
-            qv.append(fx.Vector(qr_g[tok, r, g * fx.Int32(2) + fx.Int32(k), None].load()))
         qf = [[fx.Float32(v[e].to(fx.Float32)) for e in range_constexpr(8)] for v in qv]
         amax = zero_f
         for vec in qf:
@@ -305,7 +343,9 @@ def build(topk):
                 (sl[2] >= fx.Int32(0)).select(sl[2] * fx.Int32(ROW), fx.Int32(OOB)) + c_r * fx.Int32(16) + fx.Int32(D_V)]
 
         def dma_tile(slot_id, sl, vo=None):
-            sbase = kvg + slot_id * fx.Int32(TILE_BYTES)
+            dma_tile_at(kvg + slot_id * fx.Int32(TILE_BYTES), sl, vo)
+
+        def dma_tile_at(sbase, sl, vo=None):
             if const_expr(vo is None):
                 vo = tile_voffs(sl)
             for h in range_constexpr(2):
@@ -356,7 +396,7 @@ def build(topk):
                 out.append((bit != fx.Int64(0)).select(zero_f, neg_inf))
             return out
 
-        def qk_publish(cbase, slot_t, madd=None):
+        def qk_publish(cbase, slot_t, madd=None, mid=None):
             """M part: S^T = K q^T of the tile in slot cbase, mask, this wave's tile max -> LDS. Returns xs."""
             s_acc = zero_acc()
             for s in range_constexpr(4):
@@ -366,6 +406,8 @@ def build(topk):
             kr = fx.Vector(lds_at(sh.kv, cbase + k_rope, 4, fx.Int32).load())
             s_acc = _mfma(mma_qk, kr.shuffle(fx.Vector.from_elements(zero4, fx.Int32), list(range(8))), q_rope_frag,
                           s_acc)
+            if const_expr(mid is not None):
+                mid()  # independent work in the MFMA-to-VALU hazard window
             if const_expr(madd is None):
                 vmask = fx.Int64(fx.rocdl.ballot(fx.Int64.ir_type, (slot_t[2] >= fx.Int32(0)).ir_value()))
             xs = []
@@ -376,13 +418,14 @@ def build(topk):
                     bit = (vmask >> fx.Int64((g * fx.Int32(4) + fx.Int32(i)) * fx.Int32(4))) & fx.Int64(1)
                     xs.append((bit != fx.Int64(0)).select(s_acc[i] * c, neg_inf))
             mw = _fmax(_fmax(xs[0], xs[1]), _fmax(xs[2], xs[3]))
-            mw = _xmax(_xmax(mw, False), True)
-            lds_at(sh.mx, xg + (r * fx.Int32(NWAVE) + warp) * fx.Int32(4), 1, fx.Float32).store(
-                fx.Vector.from_elements([mw], fx.Float32))
+            mw = _xmax(mw, False)  # max over the lane pair g, g ^ 1; V takes the other pair's
+            lds_at(sh.mx, xmg + (r * fx.Int32(12) + (g // fx.Int32(2)) * fx.Int32(4) + warp) * fx.Int32(4), 1,
+                   fx.Float32).store(fx.Vector.from_elements([mw], fx.Float32))
             return xs
 
         def read_mx():
-            return fx.Vector(lds_at(sh.mx, xg + r * fx.Int32(NWAVE * 4), 4, fx.Float32).load())
+            return [fx.Vector(lds_at(sh.mx, xmg + (r * fx.Int32(12) + fx.Int32(4 * j)) * fx.Int32(4), 4,
+                                     fx.Float32).load()) for j in range_constexpr(2)]
 
         def softmax(xs, m_i, l_i, acc, mv=None):
             """V part: the tile max over the group's 4 waves, P = e4m3(p * 448) -> LDS, l, acc *= alpha."""
@@ -391,7 +434,8 @@ def build(topk):
                 mv = read_mx()
             # maxima read from LDS: maximumf (NaN-propagating) needs no canonicalisation of its inputs (none is NaN)
             mx_ = lambda a_, b_: fx.Float32(arith.maximumf(a_, b_))  # noqa: E731
-            m_t = mx_(mx_(mv[0], mv[1]), mx_(mv[2], mv[3]))
+            mw2 = [mx_(mx_(v[0], v[1]), mx_(v[2], v[3])) for v in mv]
+            m_t = mx_(mw2[0], mw2[1])
             m_new = mx_(m_i, m_t)
             live = m_new > neg_inf
             alpha = live.select(_exp2(m_i - m_new), one_f)
@@ -431,17 +475,10 @@ def build(topk):
         n_run = _imax(n_tiles, fx.Int32(1))  # >= 1 tile: an all-masked row runs one masked tile (out = 0)
         # ids through LDS: tile T's ids are LDS-DMA'd in V(T - 4) (prologue: tiles 0..3) and retired with that V's
         # tile DMA (the wait in M(T - 3)); read with ds_read (lgkmcnt): no register load, no phi copy, behind a DMA.
-        for j in range_constexpr(4):
-            dma_idx(fx.Int32(j))
-        fx.rocdl.asyncmark()
-        fx.rocdl.wait_asyncmark(0)
-        fx.rocdl.s_waitcnt(lgkmcnt=0)
-        barrier()  # the id ring is in LDS (both groups take it)
         slots0 = read_slots(fx.Int32(0))
         slots1 = read_slots(fx.Int32(1))
         dma_tile(fx.Int32(0), slots0)
-        dma_tile(fx.Int32(1), slots1)
-        fx.rocdl.wait_asyncmark(1)  # tile 0 (own copies) before the first barrier either group takes
+        fx.rocdl.wait_asyncmark(0)  # tile 0 (own copies) before the first barrier either group takes
         is_g1 = grp == fx.Int32(1)
         if is_g1:
             phase_barrier(False)  # skew
@@ -455,28 +492,31 @@ def build(topk):
         fx.rocdl.s_setprio(0)
         phase_barrier()
         # V(0): tile 1 is already in flight; ids of tile 4
+        mv0 = read_mx()
+        fx.rocdl.sched_barrier(0)
+        dma_tile(fx.Int32(1), slots1)  # slot 1 held q until the barriers above
         dma_idx(fx.Int32(4))
         fx.rocdl.asyncmark()
+        fx.rocdl.sched_barrier(0)
         acc0 = [zero_acc() for _ in range_constexpr(8)]
-        m0, l0, acc0 = softmax(xs, neg_inf, zero_f, acc0)
+        m0, l0, acc0 = softmax(xs, neg_inf, zero_f, acc0, mv0)
         fx.rocdl.s_waitcnt(lgkmcnt=0)
+        fx.rocdl.s_setprio(1)
         phase_barrier()
 
         madd1 = mask_add(read_slots(fx.Int32(1))[2])
-        init = [m0, l0] + acc0 + madd1 + ([nbar[0]] if const_expr(BARRIER_COUNT) else [])
+        init = [m0, l0] + acc0 + madd1 + [kvg + fx.Int32(TILE_BYTES)] + ([nbar[0]] if const_expr(BARRIER_COUNT) else [])
         for t, st in range(fx.Int32(1), n_run, fx.Int32(1), init=init):
             m_i = fx.Float32(st[0])
             l_i = fx.Float32(st[1])
             acc = [fx.Vector(a) for a in st[2:10]]
             madd = [fx.Float32(v) for v in st[10:14]]
+            cbase = fx.Int32(st[14])  # slot of tile t (t % 2), carried: no SALU chain at M's head
             if const_expr(BARRIER_COUNT):
-                nbar[0] = fx.Int32(st[14])
+                nbar[0] = fx.Int32(st[15])
             t = fx.Int32(t)
-            cur = t % fx.Int32(2)
-            cbase = kvg + cur * fx.Int32(TILE_BYTES)
-            pbase = kvg + (fx.Int32(1) - cur) * fx.Int32(TILE_BYTES)
-            # ---- M(t)
-            fx.rocdl.s_setprio(1)
+            pbase = (kvg + kvg + fx.Int32(TILE_BYTES)) - cbase  # the other slot of this group's ring
+            # ---- M(t) (priority 1 since before the barrier that opened it)
             slot_n = read_slots(t + fx.Int32(1))  # for V's DMA: read here, so V's head has no id round trip
             acc = pv(pbase, acc)
             # tile t: QK reads only the keys this wave copied itself (16w .. 16w + 15), so its own DMA wait is enough
@@ -484,8 +524,9 @@ def build(topk):
             fx.rocdl.sched_barrier(0)
             fx.rocdl.wait_asyncmark(0)
             fx.rocdl.sched_barrier(0)
-            xs = qk_publish(cbase, None, madd)
-            fx.rocdl.sched_barrier(0)
+            # ids of tile t + 4 -> ring slot t % 4 (last read in M(t - 1)): issued here, in the QK result's hazard
+            # window, instead of in V's DMA burst; V's asyncmark marks it with the tile DMA
+            xs = qk_publish(cbase, None, madd, mid=lambda: dma_idx(t + fx.Int32(4)))
             vo_n = tile_voffs(slot_n)  # V's DMA offsets, under the mx write's latency
             fx.rocdl.sched_barrier(0)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
@@ -494,20 +535,20 @@ def build(topk):
             # ---- V(t): DMA of tile t + 1 (its slot's last reader, PV(t - 1), retired before the barrier) + ids t + 4
             mv = read_mx()  # first: the DMA writes LDS, so the compiler keeps this read ahead of it only in source order
             fx.rocdl.sched_barrier(0)
-            dma_tile(fx.Int32(1) - cur, slot_n, vo_n)
-            dma_idx(t + fx.Int32(4))
+            dma_tile_at(pbase, slot_n, vo_n)
             fx.rocdl.asyncmark()
             madd_n = mask_add(slot_n[2])  # tile t + 1's key mask, for M(t + 1): VALU under the mx read's latency
             fx.rocdl.sched_barrier(0)
             m_new, l_i, acc = softmax(xs, m_i, l_i, acc, mv)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
+            fx.rocdl.s_setprio(1)  # M(t + 1)'s priority from the barrier release on (mhead)
             phase_barrier()
-            results = yield [m_new, l_i] + acc + madd_n + ([nbar[0]] if const_expr(BARRIER_COUNT) else [])
+            results = yield [m_new, l_i] + acc + madd_n + [pbase] + ([nbar[0]] if const_expr(BARRIER_COUNT) else [])
 
         l_i = fx.Float32(results[1])
         acc = [fx.Vector(a) for a in results[2:10]]
         if const_expr(BARRIER_COUNT):
-            nbar[0] = fx.Int32(results[14])
+            nbar[0] = fx.Int32(results[15])
         # last M: PV(n - 1)
         lastc = (n_run - fx.Int32(1)) % fx.Int32(2)
         fx.rocdl.s_setprio(1)
@@ -529,11 +570,28 @@ def build(topk):
         lv = fx.Vector(lds_at(sh.ls, xg + r * fx.Int32(NWAVE * 4), 4, fx.Float32).load())
         l_tot = (lv[0] + lv[1]) + (lv[2] + lv[3])
         inv = (l_tot > zero_f).select(one_f / l_tot, zero_f)
-        outs = [fx.Vector.from_elements([(acc[dt][i] * inv).to(fx.BFloat16) for i in range_constexpr(4)], fx.BFloat16)
-                for dt in range_constexpr(8)]
+        outs = [fx.Vector.from_elements([(acc[dt][i] * inv).to(fx.BFloat16) for i in range_constexpr(4)],
+                                        fx.BFloat16).bitcast(fx.Int32) for dt in range_constexpr(8)]
+        # 16-byte stores: permlane16_swap of the dt-even chunk with the dt-odd chunk leaves lane (g, r) dims
+        # 16 (dt_even + g % 2) + 8 (g / 2) .. + 8 of head r (row g ^ 1's 4 dims beside its own)
+        from flydsl._mlir.dialects import llvm
+        st = ir.Type.parse("!llvm.struct<(i32, i32)>")
+        outs8 = []
+        for p in range_constexpr(4):
+            a_ = []
+            b_ = []
+            for k in range_constexpr(2):
+                rr = fx.rocdl.permlane16_swap(st, fx.Int32(outs[2 * p][k]).ir_value(),
+                                              fx.Int32(outs[2 * p + 1][k]).ir_value(), False, False)
+                a_.append(fx.Int32(llvm.extractvalue(T.i32, rr, [0])))
+                b_.append(fx.Int32(llvm.extractvalue(T.i32, rr, [1])))
+            outs8.append(fx.Vector.from_elements(a_ + b_, fx.Int32).bitcast(fx.BFloat16))
+        out_g8 = fx.make_view(fx.rocdl.make_buffer_ptr(out_ptr), _rowmajor(BIG, H, D_V // 8, 8))
+        g1 = g % fx.Int32(2)
+        g2 = g // fx.Int32(2)
         if tok_ok:
-            for dt in range_constexpr(8):
-                out_g[tok, r, warp * fx.Int32(32) + fx.Int32(4 * dt) + g, None].store(outs[dt])
+            for p in range_constexpr(4):
+                out_g8[tok, r, warp * fx.Int32(16) + fx.Int32(4 * p) + g1 * fx.Int32(2) + g2, None].store(outs8[p])
         if const_expr(BARRIER_COUNT):
             if lane == fx.Int32(0):
                 dbg_g[fx.Int32(gpu.block_id("x")), wid] = nbar[0]
