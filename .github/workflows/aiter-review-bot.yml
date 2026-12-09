@@ -1,0 +1,67 @@
+name: aiter-review-bot
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  gate:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      github.event.comment.user.type != 'Bot' &&
+      github.event.comment.user.login != 'aiter-bot' &&
+      contains(github.event.comment.body, '@aiter-bot')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      authorized: ${{ steps.authorize.outputs.authorized }}
+    steps:
+      - name: Authorize the review request
+        id: authorize
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          REVIEW_AUTHORIZED: ${{ secrets.AITER_REVIEW_AUTHORIZED }}
+        with:
+          script: |
+            const { body, user } = context.payload.comment;
+            const requested = body.split(/\r?\n/).some(line =>
+              !line.trimStart().startsWith('>') && /@aiter-bot\s+review\b/i.test(line)
+            );
+            if (requested && !process.env.REVIEW_AUTHORIZED?.trim()) {
+              core.setFailed('Configure the AITER_REVIEW_AUTHORIZED Actions secret.');
+              return;
+            }
+            const allowlist = (process.env.REVIEW_AUTHORIZED || '').split(',')
+              .map(login => login.trim().toLowerCase());
+            core.setOutput('authorized', requested && allowlist.includes(user.login.toLowerCase()));
+
+  review:
+    needs: gate
+    if: needs.gate.outputs.authorized == 'true'
+    runs-on: [self-hosted, box308]
+    timeout-minutes: 120
+    concurrency:
+      group: aiter-review-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    env:
+      PR: ${{ github.event.issue.number }}
+      REVIEW_AUTO_VALIDATE: '0'
+    steps:
+      - name: Run the locally installed reviewer
+        shell: bash
+        run: |
+          : "${AITER_REVIEW_BOT_ROOT:?Set AITER_REVIEW_BOT_ROOT in the runner .env}"
+          [[ "$AITER_REVIEW_BOT_ROOT" == /* ]]
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          bash "$AITER_REVIEW_BOT_ROOT/.claude/skills/review-pr/run_one.sh" "$PR" "$GITHUB_REPOSITORY"
+
+      - name: Publish the local review card
+        shell: bash
+        env:
+          AITER_BOT_TOKEN: ${{ secrets.AITER_BOT_TOKEN }}
+        run: |
+          : "${AITER_BOT_TOKEN:?Configure the AITER_BOT_TOKEN Actions secret}"
+          python3 "$AITER_REVIEW_BOT_ROOT/.claude/skills/review-pr/_publish.py" "$PR" --post
