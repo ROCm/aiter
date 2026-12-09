@@ -18,6 +18,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.moev2 import paths as moev2_paths
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.shared_expert import SharedExperts
 
@@ -378,6 +379,9 @@ class MegaMoEGfx1250:
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
+        res = self._moev2(dict(locals()))
+        if res is not None:
+            return res
         if combine_wire is not None:
             if combine_quant is not None:
                 raise ValueError("pass combine_wire or combine_quant, not both")
@@ -482,6 +486,18 @@ class MegaMoEGfx1250:
         )
 
     __call__ = forward
+
+    def _moev2(self, args):
+        """The output of the moev2 path that claims this forward (`args`: its
+        arguments by name), or None to run here."""
+        if not moev2_paths.any_active("mega_gfx1250"):
+            return None
+        call = {"mega": self, **{k: v for k, v in args.items() if k != "self"}}
+        v2_path = moev2_paths.route_to_v2(call, "mega_gfx1250")
+        if v2_path is None:
+            return None
+        res = v2_path.run(call)
+        return None if res is moev2_paths.DECLINED else res
 
     def _check_inputs(
         self,
@@ -608,11 +624,10 @@ class MegaMoEGfx1250:
         )
 
         compute = self.recipe.compute
+        keys = self._gemm_keys()
         extra = {}
-        # A quantizing wire fixes the GEMM's A operand; bf16 leaves it to fused_moe.
-        quant_dtype_a = self._config.dispatch_wire_spec.quant_dtype
-        if quant_dtype_a is not None:
-            extra["quant_dtype_a"] = quant_dtype_a
+        if keys["quant_dtype_a"] is not None:
+            extra["quant_dtype_a"] = keys["quant_dtype_a"]
         if compute.activation == ActivationType.Situv2:
             extra["beta"] = self.situ_beta
             extra["linear_beta"] = self.situ_linear_beta
@@ -627,9 +642,9 @@ class MegaMoEGfx1250:
                 batch.topk_weights,
                 batch.topk_ids,
                 expert_mask=self.expert_mask,
-                activation=compute.activation,
-                gate_mode=compute.gate_mode,
-                quant_type=compute.quant_type,
+                activation=keys["activation"],
+                gate_mode=keys["gate_mode"],
+                quant_type=keys["quant_type"],
                 w1_scale=w1_scale,
                 w2_scale=w2_scale,
                 a1_scale=a1_scale if batch.scales is None else batch.scales,
@@ -638,7 +653,7 @@ class MegaMoEGfx1250:
                 bias2=bias2,
                 hidden_pad=compute.hidden_pad,
                 intermediate_pad=compute.intermediate_pad,
-                dtype=dtypes.bf16,
+                dtype=keys["dtype"],
                 num_local_tokens=batch.num_local_tokens,
                 swiglu_limit=compute.swiglu_limit,
                 stage2_scatter=target.scatter,
@@ -704,6 +719,76 @@ class MegaMoEGfx1250:
         first layer's RMSNorm. A no-op off the compact path.
         """
         self._ep.prefetch(topk_ids, recv_token_bound)
+
+    def _gemm_keys(self) -> dict:
+        """What `_compute` hands `fused_moe` to select the expert GEMM, and what
+        `m_tile` resolves that GEMM's tiles with."""
+        compute = self.recipe.compute
+        return {
+            "activation": compute.activation,
+            "gate_mode": compute.gate_mode,
+            "quant_type": compute.quant_type,
+            "dtype": dtypes.bf16,
+            # A quantizing wire fixes the GEMM's A operand; bf16 leaves it to
+            # fused_moe.
+            "quant_dtype_a": self._config.dispatch_wire_spec.quant_dtype,
+        }
+
+    def m_tile(self, recv_token_bound: int | None = None) -> int:
+        """Rows each local expert's routed rows are padded to by
+        ``forward(recv_token_bound=recv_token_bound)``: an expert's tile count is
+        ``ceil(rows / m_tile())``. Pure: resolves the same config forward() would
+        launch without touching dispatch state or the GPU.
+
+        On the compact dispatch this is the plan's row alignment
+        (``_CompactDispatch.align_m_for``). On mori's, the GEMM
+        (``grouped_gemm_gfx1250_a8w4``) aligns the bound's rows itself, and
+        ``resolve_grouped_tiles`` is that decision, given the keys `_compute`
+        hands ``fused_moe`` (`_gemm_keys`); on the bf16 wire ``fused_moe``'s
+        ``resolve_activation_dtype`` picks ``q_dtype_a`` first.
+        """
+        disp = self._ep._dispatch
+        if isinstance(disp, _CompactDispatch):
+            return disp.align_m_for(recv_token_bound)
+        # The live GPU, as fused_moe and grouped_gemm_gfx1250_a8w4 read it (this
+        # module's get_gfx is the build-time one).
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+        from aiter.moev2.policy import resolve_activation_dtype
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import resolve_grouped_tiles
+
+        config, keys = self._config, self._gemm_keys()
+        bound = config.max_recv if recv_token_bound is None else int(recv_token_bound)
+        gfx = get_gfx_runtime()
+        q_dtype_a = keys["quant_dtype_a"]
+        if q_dtype_a is None:
+            q_dtype_a = resolve_activation_dtype(
+                keys["quant_type"],
+                dtypes.fp4x2,
+                activation=keys["activation"],
+                gate_mode=keys["gate_mode"],
+                M=bound,
+                hidden_dtype=torch.bfloat16,
+                gfx=gfx,
+            )
+        return resolve_grouped_tiles(
+            q_dtype_a=q_dtype_a,
+            is_grouped_a4w4=q_dtype_a == dtypes.fp4x2,
+            gfx=gfx,
+            # The fp4/fp8 wires hand the GEMM their own scales with quantized
+            # rows; the bf16 wire hands it bf16 rows.
+            a1_scale_given=config.is_quant_dispatch_wire,
+            csv_token_count=bound,
+            split_m=None,
+            model_dim=config.hidden_dim,
+            inter_dim=config.geometry.inter_dim,
+            experts=config.experts_per_rank,
+            topk=-1,
+            activation=keys["activation"],
+            dtype=keys["dtype"],
+            q_dtype_w=dtypes.fp4x2,
+            quant_type=keys["quant_type"],
+            ep_fused=self.recipe.combine == CombineKind.FUSED_SCATTER,
+        ).align_m
 
     # -- for callers that drive the transport themselves (ATOM's Triton experts)
     @property

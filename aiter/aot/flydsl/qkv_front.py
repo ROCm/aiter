@@ -30,12 +30,12 @@ _CU_NUM = 256
 _MIN_ROWS, _MAX_ROWS = 1, 128
 
 
-def collect_jobs(_csv_paths: list[str], _args: argparse.Namespace | None) -> list:
+def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
     return [
         {
             "kernel_name": "qkv_front_n2560_k6144",
             "gfx": AOT_ARCH_DEFAULT,
-            "cu_num": _CU_NUM,
+            "cu_num": _replay.job_cu_num(args, _CU_NUM),
             "m": _MAX_ROWS,
             "m_low": _MIN_ROWS,
         }

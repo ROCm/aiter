@@ -824,6 +824,30 @@ def test_mha_v4_k_smooth_mean_matches_reference(
 
 
 @skipif(
+    get_gfx() not in ("gfx942", "gfx950"),
+    reason="gfx942/gfx950 MHA v4 K smoothing",
+)
+@parametrize(
+    "batch,seq,heads,head_dim",
+    [
+        (40, 2048, 4, 256),
+        (200, 300, 5, 128),
+        (70, 3000, 8, 64),
+    ],
+)
+def test_mha_v4_k_smooth_mean_ignores_the_batch(batch, seq, heads, head_dim):
+    """A sequence's mean is bitwise the same alone and in any batch."""
+    torch.manual_seed(7)
+    one = torch.randn((1, seq, heads, head_dim), device="cuda")
+    one = one + 16.0 * torch.randn((1, 1, heads, head_dim), device="cuda")
+    one = one.to(torch.bfloat16)
+    alone = _k_mean(one, _RawRecipeKind.FP8)
+    assert (alone.abs().amax(dim=-1) > 0).all(), "a closed gate compares zeros"
+    batched = _k_mean(one.expand(batch, -1, -1, -1).contiguous(), _RawRecipeKind.FP8)
+    assert torch.equal(batched, alone.expand(batch, -1, -1))
+
+
+@skipif(
     get_gfx() not in ("gfx942", "gfx950") or torch.cuda.device_count() < 2,
     reason="gfx942/gfx950 MHA v4 K smoothing on two devices",
 )
@@ -1870,6 +1894,33 @@ def test_mha_v4_kv_splits_compile_parity(formats):
 
     assert torch.equal(eager[0], compiled[0])
     assert torch.equal(eager[1], compiled[1])
+
+
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 BF16")
+@parametrize("key_lengths", [param(False, id="dense"), param(True, id="seqlens_k")])
+def test_mha_v4_bf16_operands_reach_the_launch_op_without_descales(key_lengths):
+    """A BF16 operand is its own descale. Passed again as one, torch.compile stores a caller's
+    fused producer of the operand once per argument, so the launch op must get None instead.
+    """
+    q, k, v = (
+        torch.randn((2, 1024, 3, 128), device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    seqlens_k = (
+        torch.tensor([1024, 1000], device="cuda", dtype=torch.int32)
+        if key_lengths
+        else None
+    )
+    descales = []
+
+    def record_launch(q, k, v, q_descale, k_descale, v_descale, *rest):
+        descales.append((q_descale, k_descale, v_descale))
+
+    with patched_attr(mha_v4_module, "_mha_v4_fwd_launch", record_launch):
+        mha_v4(q, k, v, *(AttentionFormat.BF16,) * 3, seqlens_k=seqlens_k)
+
+    assert len(descales) == 1, len(descales)
+    assert all(d is None for d in descales[0]), [type(d).__name__ for d in descales[0]]
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 LSE")

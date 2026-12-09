@@ -2040,6 +2040,46 @@ def test_a16w4_defaults(monkeypatch):
     assert res.metadata.stage1.keywords["split_k"] == 1
     res = _a16w4_resolve(monkeypatch, relu2(arch="gfx942"))
     assert "CK 2-stage a16w4 is not ported" in res.declined
+    # Half-prepacked (opus_weights_shuffled=False): cktile_relu2 does not cover
+    # this. Without `cktile_split_k`'s own Relu2 exclusion, a shape whose default
+    # split-K is above 1 falls through to it regardless (it only excludes fp4x2
+    # Swiglu), and gets handed a CK-Tile split-K plan that has no gate-only Relu2
+    # instance. Legacy raises for this instead. Force the split-K above 1 so the
+    # test does not depend on `default_ksplit`'s own heuristic picking one for
+    # this shape.
+    from aiter.moev2.segments import ck_tile as ck_tile_mod
+
+    monkeypatch.setattr(ck_tile_mod, "default_ksplit", lambda *a, **k: 14)
+    res = _a16w4_resolve(monkeypatch, relu2(opus_weights_shuffled=False))
+    assert res.metadata is None
+    assert res.declined is not None
+    # fp16 output, fully preshuffled: cktile_relu2 does not cover this either (it
+    # requires bf16 output), and reaches the same cktile_split_k gap by a
+    # different route than the shuffle case above. A decode-sized call
+    # (token=1, topk=8, E=128, I=768, H=2048) with a default split-K above 1.
+    fp16_out = MoeProblem.from_legacy_key(
+        1,
+        2048,
+        768,
+        128,
+        8,
+        dtypes.fp16,
+        dtypes.bf16,
+        dtypes.fp4x2,
+        QuantType.per_1x32,
+        False,
+        ActivationType.Relu2,
+        False,
+        0,
+        0,
+        is_shuffled=True,
+        opus_weights_shuffled=True,
+        arch="gfx950",
+        cu_num=256,
+    )
+    res = _a16w4_resolve(monkeypatch, fp16_out)
+    assert res.metadata is None
+    assert res.declined is not None
 
 
 def test_a8w4_defaults_and_tuned_rows(monkeypatch):
@@ -2253,10 +2293,11 @@ def test_claims_split_mxfp4_weights_by_activation_format(monkeypatch):
 
 def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     from aiter.moev2.migration import a8w4, local
+    from aiter.moev2.segments import grouped_gfx1250
     from aiter.ops.flydsl.moe_common import GateMode
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(local, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx950")
     for name in (
         "AITER_USE_GROUPED_GEMM",
         "GPU_ARCHS",
@@ -2283,9 +2324,17 @@ def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     assert a8w4.claims({**call, "w2_scale": None})
     ep = torch.ones(call["w1"].shape[0], dtype=torch.int32)
     assert a8w4.claims({**call, "expert_mask": ep, "doweight_stage1": True})
+    # Without tokens the grouped branch returns before refusing that pair.
+    no_tokens = {
+        "topk_ids": call["topk_ids"][:0],
+        "topk_weight": call["topk_weight"][:0],
+    }
+    assert a8w4.why_not(
+        {**call, **no_tokens, "expert_mask": ep, "doweight_stage1": True}
+    ) == ("interleaved gate/up on legacy's grouped gfx1250 path")
     assert not a8w4.claims({**call, "expert_mask": ep})
     monkeypatch.delenv("GPU_ARCHS")
-    monkeypatch.setattr(local, "get_gfx", lambda: "gfx1250-strict")
+    monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx1250-strict")
     assert not a8w4.claims(call)
     monkeypatch.setenv("AITER_DISABLE_GROUPED_A8W4", "1")
     assert a8w4.claims(call)
@@ -3213,11 +3262,12 @@ def test_fhmoe_call_raises_the_legacy_api_errors():
 
 
 def _fhmoe_claims_call(monkeypatch):
-    from aiter.moev2.migration import fhmoe, local
+    from aiter.moev2.migration import fhmoe
+    from aiter.moev2.segments import grouped_gfx1250
     from aiter.ops.flydsl.moe_common import GateMode
 
     monkeypatch.setattr(fhmoe, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(local, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx950")
     for name in (
         "AITER_USE_GROUPED_GEMM",
         "GPU_ARCHS",
