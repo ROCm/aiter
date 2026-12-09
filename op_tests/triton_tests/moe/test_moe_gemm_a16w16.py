@@ -23,8 +23,13 @@ from aiter.test_common import checkAllclose
 from op_tests.triton_tests.moe.moe_test_utils import assert_close
 
 _GLUON_SUPPORTED_ARCHS = ("gfx1250",)
+# On gfx1201 at M=1152, the raw random-weight direct path measured
+# max_abs=256 with ref_rms~=6.8e3 and norm_rmse~=3.2e-3, so the unscaled case
+# keeps the wider historical absolute tolerance. A scaled case below enforces a
+# tighter absolute check at the same relative tolerance.
 _RTOL = 1e-2
 _ATOL = 128
+_SCALED_ATOL = 1e-2
 
 
 def _on_triton_a16w16_configured_arch() -> bool:
@@ -68,7 +73,7 @@ def init_compute_data(
     return x, w, bias, gammas
 
 
-def _make_large_m_a16w16_case(tokens: int):
+def _make_large_m_a16w16_case(tokens: int, *, scaled: bool = False):
     torch.manual_seed(2026 + tokens)
     model_dim = 2048
     inter_dim = 128
@@ -79,6 +84,9 @@ def _make_large_m_a16w16_case(tokens: int):
         (expert, 2 * inter_dim, model_dim), dtype=dtypes.bf16, device="cuda"
     )
     w2 = torch.randn((expert, model_dim, inter_dim), dtype=dtypes.bf16, device="cuda")
+    if scaled:
+        w1 = (w1.float() * (model_dim**-0.5)).to(dtypes.bf16)
+        w2 = (w2.float() * (inter_dim**-0.5)).to(dtypes.bf16)
     ids = torch.randint(0, expert, (tokens, topk), dtype=torch.int32, device="cuda")
     weights = torch.rand((tokens, topk), dtype=torch.float32, device="cuda")
     weights = weights / weights.sum(dim=-1, keepdim=True)
@@ -191,8 +199,15 @@ def test_op(
     not _on_triton_a16w16_configured_arch(),
     reason="configured Triton A16W16 large-M backend",
 )
-def test_moe_gemm_a16w16_triton_backend_direct():
-    hidden, w1, w2, weights, ids = _make_large_m_a16w16_case(1152)
+@pytest.mark.parametrize(
+    ("scaled", "atol"),
+    [
+        pytest.param(False, _ATOL, id="raw"),
+        pytest.param(True, _SCALED_ATOL, id="scaled"),
+    ],
+)
+def test_moe_gemm_a16w16_triton_backend_direct(scaled, atol):
+    hidden, w1, w2, weights, ids = _make_large_m_a16w16_case(1152, scaled=scaled)
     route_cfg = get_topk_align_config()
     routing_data, gather_idx, scatter_idx, sorted_weights = build_routing_from_topk(
         ids, weights, num_experts=w1.shape[0], block_m=route_cfg["block_m"]
@@ -224,4 +239,82 @@ def test_moe_gemm_a16w16_triton_backend_direct():
         ids,
         activation=aiter.ActivationType.Silu,
     )
-    assert checkAllclose(actual, expected, rtol=_RTOL, atol=_ATOL) == 0
+    assert torch.isfinite(actual).all()
+    assert torch.isfinite(expected).all()
+    assert checkAllclose(actual, expected, rtol=_RTOL, atol=atol) == 0
+
+
+@pytest.mark.skipif(
+    not _on_triton_a16w16_configured_arch() or not hasattr(torch.cuda, "CUDAGraph"),
+    reason="configured Triton A16W16 large-M backend with graph support",
+)
+def test_moe_gemm_a16w16_triton_backend_graph_replay():
+    hidden, w1, w2, weights_a, ids_a = _make_large_m_a16w16_case(1152)
+    hidden_static = hidden.clone()
+    ids_static = ids_a.clone()
+    weights_static = weights_a.clone()
+
+    hidden_b = hidden.flip(0).contiguous()
+    ids_b = ids_a.roll(1, dims=0).contiguous()
+    weights_b = weights_a.flip(1).contiguous()
+
+    def run():
+        route_cfg = get_topk_align_config()
+        routing_data, gather_idx, scatter_idx, sorted_weights = build_routing_from_topk(
+            ids_static,
+            weights_static,
+            num_experts=w1.shape[0],
+            block_m=route_cfg["block_m"],
+        )
+        stage1 = moe_gemm_a16w16(
+            hidden_static,
+            w1,
+            routing_data=routing_data,
+            gather_indx=gather_idx,
+            out_dtype=torch.bfloat16,
+            apply_swiglu=True,
+            backend="triton",
+        )
+        return moe_gemm_a16w16(
+            stage1,
+            w2,
+            routing_data=routing_data,
+            scatter_indx=scatter_idx,
+            gammas=sorted_weights,
+            out_dtype=torch.bfloat16,
+            backend="triton",
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        run()
+    stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+
+    for hidden_cur, ids_cur, weights_cur in (
+        (hidden, ids_a, weights_a),
+        (hidden_b, ids_b, weights_b),
+        (hidden, ids_a, weights_a),
+    ):
+        hidden_static.copy_(hidden_cur)
+        ids_static.copy_(ids_cur)
+        weights_static.copy_(weights_cur)
+        with torch.cuda.stream(stream):
+            graph.replay()
+        stream.synchronize()
+        expected = torch_moe(
+            hidden_cur,
+            w1,
+            w2,
+            weights_cur,
+            ids_cur,
+            activation=aiter.ActivationType.Silu,
+        )
+        assert torch.isfinite(captured).all()
+        assert torch.isfinite(expected).all()
+        assert checkAllclose(captured, expected, rtol=_RTOL, atol=_ATOL) == 0

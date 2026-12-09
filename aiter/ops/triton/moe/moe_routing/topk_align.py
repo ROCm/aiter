@@ -28,7 +28,13 @@ def _route_capacity(route_count: int) -> int:
 
 
 def get_topk_align_config():
-    return dict(get_moe_dispatch("MOE-TOPK-ALIGN", get_arch(), "triton")["any"])
+    arch = get_arch()
+    dispatch = get_moe_dispatch("MOE-TOPK-ALIGN", arch, "triton")
+    if "any" not in dispatch:
+        raise NotImplementedError(
+            f"MOE-TOPK-ALIGN config is not available for arch={arch!r}"
+        )
+    return dict(dispatch["any"])
 
 
 def _scratch(device, route_count: int, num_experts: int, block_m: int):
@@ -87,8 +93,21 @@ def align_topk_ids(
         Requires a ``MOE-TOPK-ALIGN`` config for the running device. Later calls
         in the same stream and route-capacity bucket overwrite the returned
         scratch views, so callers must consume them before issuing another
-        overlapping ``align_topk_ids(...)`` in that bucket.
+        overlapping ``align_topk_ids(...)`` in that bucket. Unlike the logits
+        routing path's bitmatrix representation, this helper preserves every
+        caller-provided route explicitly, including repeated expert IDs within
+        a single token's top-k list.
     """
+    if topk_ids.ndim != 2:
+        raise ValueError("topk_ids must be two-dimensional")
+    if topk_weights.shape != topk_ids.shape:
+        raise ValueError("topk input shapes must match")
+    if topk_weights.device != topk_ids.device:
+        raise ValueError("topk inputs must use the same device")
+    if num_experts <= 0:
+        raise ValueError("num_experts must be positive")
+    if block_m <= 0:
+        raise ValueError("block_m must be positive")
     if topk_ids.dtype != torch.int32:
         topk_ids = topk_ids.to(torch.int32)
     topk_ids = topk_ids.contiguous()
