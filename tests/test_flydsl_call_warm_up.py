@@ -433,6 +433,36 @@ def test_an_instance_is_warmed_up_when_it_is_made(entry, monkeypatch):
     two = Model(width=8)
     assert two.inside is None and two.forward() is None
     assert not hasattr(two, "_flydsl_call_signature")
+    # One made inside a warmed-up entry call is warmed up all the same: its
+    # methods launch after that call.
+    monkeypatch.setattr(cw, "warm_up_call", lambda sig, on=False: "warmed up")
+    made = []
+
+    @cw.replayed_entry(_TEST_ENTRY)
+    def call(x, w, ids):
+        outer = cw.warm_up_launch()
+        made.append(Model(width=16))
+        return outer
+
+    outer = call(torch.empty(4, 8), torch.empty(8, 8), torch.empty(4, 2))
+    assert outer.entry == _TEST_ENTRY and made[0].inside is outer
+    assert made[0].forward().entry == "test_instance"
+
+
+def test_a_flydsl_that_cannot_be_watched_raises_nothing_into_a_call(entry, monkeypatch):
+    from flydsl.compiler import jit_function
+
+    monkeypatch.setattr(cw._install_compile_hook, "done", False, raising=False)
+    monkeypatch.delattr(jit_function.JitFunction, "_trace")
+    compile_ = jit_function.MlirCompiler.__dict__["compile"]
+    monkeypatch.setattr(cw, "_ACTIVE", None)
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
+    x = torch.empty(4, 64)
+    try:
+        assert wrapped(x, torch.empty(8, 8), torch.empty(4, 4)) is x
+        assert jit_function.MlirCompiler.__dict__["compile"] is compile_  # neither
+    finally:
+        cw._install_compile_hook.done = True
 
 
 def test_a_jit_trace_inside_an_entry_call_asks_for_its_warm_up(entry, monkeypatch):
@@ -462,6 +492,16 @@ def test_a_jit_trace_inside_an_entry_call_asks_for_its_warm_up(entry, monkeypatc
         with pytest.raises(cw.StrictCompileError, match="JIT trace of _plain"):
             wrapped(x, torch.empty(8, 8), ids)
         assert len(traced) == 2
+
+        # A trace that builds nothing (the AOT cache's verify mode traces an
+        # entry it found) is no launch's: not refused, no warm-up asked.
+        def verifying(x, w, ids):
+            with cw.not_a_launch():
+                return trace(kernel)
+
+        before = len(entry)
+        cw.replayed_entry(_TEST_ENTRY)(verifying)(x, torch.empty(8, 8), ids)
+        assert len(traced) == 3 and len(entry) == before
     finally:
         jit_function.MlirCompiler.compile = compile_
         cw._install_compile_hook.done = True
@@ -768,6 +808,42 @@ def test_a_signature_is_replayed_once_and_stamped(replay_env):
     assert len(replay_env.commands) == 3
 
 
+def test_a_warm_up_holds_under_the_variables_and_the_bound_it_ran_under(
+    replay_env, monkeypatch
+):
+    """A variable the host code reads (whatever its name) is in the stamp;
+    this process's settled warm-up is that of the variables, the cache
+    directory and the token bound it ran under; a call of more tokens than
+    the bound is replayed at its own token count."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    assert "GPTOSS_SWIGLU_MXFP4_BF16_BOUND" in dict(aot_warm_up._stamp_env())
+    assert not {"HIP_VISIBLE_DEVICES", "COMPILE_ONLY", "PATH"} & set(
+        dict(aot_warm_up._stamp_env())
+    )
+    signature = _sig(**_call(4, limit=7.0))
+    assert cw.warm_up_call(signature) == aot_warm_up.WARMED_UP
+    assert cw.warm_up_call(_sig(**_call(9, limit=7.0))) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 1
+    monkeypatch.setenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "16")
+    assert cw._known(signature) is None
+    assert cw.warm_up_call(signature) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 2
+    monkeypatch.delenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND")
+    assert cw._known(signature) is not None  # as it was replayed first
+    # Past the bound: its own signature, replayed at that token count.
+    monkeypatch.setenv(cw.MAX_M_ENV, "64")
+    small, big = _sig(**_call(8, limit=7.0)), _sig(**_call(100, limit=7.0))
+    assert cw.warm_up_call(small) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 3
+    assert not cw.covers(small, big) and big.key() != small.key()
+    assert cw.warm_up_call(big) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 4
+    assert cw.warm_up_call(_sig(**_call(100, limit=7.0))) == aot_warm_up.WARMED_UP
+    assert cw.warm_up_call(_sig(**_call(101, limit=7.0))) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 5
+
+
 def test_a_failed_replay_is_not_stamped_and_not_run_again_at_once(replay_env):
     from aiter.ops.flydsl import aot_warm_up
 
@@ -966,7 +1042,9 @@ for line in sys.stdin:
         time.sleep(30)
     if request["spec"].endswith("exit"):
         sys.exit(0)
-    answers.write("%d\\n" % (3 if request["spec"].endswith("fail") else 0))
+    if request["spec"].endswith("stale"):
+        answers.write("another.request 0\\n")
+    answers.write("%s %d\\n" % (request["id"], 3 if request["spec"].endswith("fail") else 0))
     answers.flush()
 """
 
@@ -1015,11 +1093,32 @@ def test_the_replay_server_serves_one_signature_after_another(tmp_path, monkeypa
         def interrupted(*args):
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(cw.select, "select", interrupted)
+        monkeypatch.setattr(cw.select, "poll", interrupted)
         with pytest.raises(KeyboardInterrupt):
             cw._serve(command("fail"), env, log("i"), 30)
         monkeypatch.undo()
         assert cw._server is None and cw._serve(command("j"), env, log("j"), 30) == 0
+        # Also one interrupted right after the request went out, before
+        # this process began to wait.
+        dumps = cw.json.dumps
+        monkeypatch.setattr(cw.json, "dumps", lambda *a: interrupted())
+        with pytest.raises(KeyboardInterrupt):
+            cw._serve(command("fail"), env, log("k"), 30)
+        monkeypatch.setattr(cw.json, "dumps", dumps)
+        assert cw._server is None and cw._serve(command("l"), env, log("l"), 30) == 0
+        # An answer to another request is no answer to this one.
+        assert cw._serve(command("stale"), env, log("m"), 30) == (
+            "the replay process ended"
+        )
+        # A process with many files open (select refuses a descriptor past
+        # 1023) waits all the same.
+        held = [open(os.devnull) for _ in range(1100)]
+        try:
+            cw._stop_server()
+            assert cw._serve(command("n"), env, log("n"), 30) == 0
+        finally:
+            for f in held:
+                f.close()
     finally:
         cw._stop_server()
 

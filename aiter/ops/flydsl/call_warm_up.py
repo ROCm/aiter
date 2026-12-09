@@ -618,7 +618,10 @@ class CallSignature:
     device: tuple
 
     def key(self) -> tuple:
-        return (self.entry, self.args, self.device)
+        # A call of more tokens than a replay goes up to is replayed at its
+        # own token count: a signature of its own.
+        beyond = self.m if self.m is not None and self.m > max_m() else None
+        return (self.entry, self.args, self.device, beyond)
 
     def digest(self) -> str:
         # Every field of every spec (their reprs are short, for logs).
@@ -826,6 +829,8 @@ def covers(known: "CallSignature", signature: "CallSignature") -> bool:
     rows as there are experts, at M experts; rows padded to 32, at M = 32.)"""
     if (known.entry, known.device) != (signature.entry, signature.device):
         return False
+    if signature.m is not None and signature.m > max_m() and signature.m != known.m:
+        return False  # past what the replay of ``known`` went up to
     if signature.m is None or len(known.args) != len(signature.args):
         return known.args == signature.args
     for (name, a), (other, b) in zip(known.args, signature.args):
@@ -958,6 +963,7 @@ class _Local(threading.local):
 
     call = None
     busy = False
+    checking = False  # a trace that builds nothing (``not_a_launch``)
 
 
 _local = _Local()
@@ -995,7 +1001,7 @@ def warm_up_launch(settle: bool = True):
     ``settle=False`` only reads what the calls came to (for a caller that
     holds a lock a replay would wait for). Nothing raises."""
     frame = _local.call
-    if frame is None:
+    if frame is None or _local.checking:
         return None
     if frame[0] is None:
         frames = (frame,)
@@ -1025,6 +1031,19 @@ def warm_up_launch(settle: bool = True):
         if state is not _NOT_WARMED_UP:
             return state
     return None
+
+
+@contextlib.contextmanager
+def not_a_launch():
+    """Around a trace that builds nothing a launch waits for (the AOT
+    cache's ``verify`` mode traces an entry it found, to compare): no
+    warm-up is asked for it, and strict mode does not refuse it."""
+    before = _local.checking
+    _local.checking = True
+    try:
+        yield
+    finally:
+        _local.checking = before
 
 
 def check_launch(kernel: str, what: str, settle: bool = True) -> None:
@@ -1059,10 +1078,17 @@ def _install_compile_hook() -> None:
     try:
         from flydsl.compiler import jit_function
         from flydsl.utils import env as fly_env
-    except ImportError:
+
+        compiler = jit_function.MlirCompiler
+        original = compiler.compile
+        trace = jit_function.JitFunction._trace
+    except Exception as error:  # noqa: BLE001  no FlyDSL, or another one
+        logger.warning(
+            f"FlyDSL AOT warm-up: FlyDSL's trace and compile are not watched "
+            f"({type(error).__name__}: {error}): a kernel that goes through no "
+            f"AOT cache is not warmed up, and strict mode does not see it"
+        )
         return
-    compiler = jit_function.MlirCompiler
-    original = compiler.compile
 
     def compile(cls, asm, *, func_name, config):
         # Under FlyDSL's lock of the artifact, which a replay that compiles
@@ -1072,7 +1098,6 @@ def _install_compile_hook() -> None:
         return original(asm, func_name=func_name, config=config)
 
     compiler.compile = classmethod(compile)
-    trace = jit_function.JitFunction._trace
 
     @functools.wraps(trace)
     def traced(self, *args, **kwargs):
@@ -1105,25 +1130,43 @@ def warm_up_call(signature: CallSignature, on: bool = False) -> str | None:
     known = _known(signature)
     if known is not None:
         return known[1]
+    under = _under()
+    key = (signature.key(), under)
+    ran = []
     outcome = aot_warm_up._settle(
         _settled,
-        signature.key(),
+        key,
         signature.describe(),
-        lambda: _warm_up(entry, signature),
+        lambda: ran.append(1) or _warm_up(entry, signature),
     )
-    if outcome is not None:
-        _replayed.append((signature, outcome))
+    if outcome is not None and ran:  # not a thread that waited for another's
+        _replayed.append((signature, under, outcome))
     return outcome
+
+
+def _under() -> tuple:
+    """What a warm-up of this process holds under, besides its signature:
+    the cache directory and the variables a stamp is made of (a test or a
+    tuner changes one while it runs; the tuned tables are read once)."""
+    from . import aot_warm_up
+    from .aot_cache import cache_root
+
+    try:
+        root = str(cache_root())
+    except Exception:  # noqa: BLE001  no device: the warm-up says so itself
+        root = None
+    return (root, tuple(aot_warm_up._stamp_env()), max_m())
 
 
 def _known(signature: CallSignature) -> tuple | None:
     """(the settled signature whose replay made the call of ``signature``,
     what its warm-up came to): its own, or one that covers it."""
-    outcome = _settled.get(signature.key())
+    under = _under()
+    outcome = _settled.get((signature.key(), under))
     if outcome is not None:
         return signature, outcome
-    for known, outcome in _replayed:
-        if covers(known, signature):
+    for known, held_under, outcome in list(_replayed):
+        if held_under == under and covers(known, signature):
             return known, outcome
     return None
 
@@ -1227,6 +1270,7 @@ def _warm_up(entry: Entry, signature: CallSignature) -> str | None:
 # (``_tables_as_served``), as where this process's environment did.
 _server = None
 _served_tables: dict = {}
+_requests = [0]  # the requests this process made of its servers
 SERVER_IDLE_ENV = "AITER_FLYDSL_AOT_WARM_UP_SERVER_IDLE"
 
 
@@ -1293,26 +1337,33 @@ def _serve(command: list, env: dict, log: Path, timeout: float):
             os.close(write)
             _server = (process, base, env, os.fdopen(read))
         process, _, _, answers = _server
+        _requests[0] += 1
+        request = f"{os.getpid()}.{_requests[0]}"
         try:
-            process.stdin.write(json.dumps({"spec": spec, "log": str(log)}) + "\n")
-            process.stdin.flush()
-        except OSError:
-            _stop_server()  # it ended (idle) since it was looked at
-            continue
-        try:
-            answered = select.select([answers], [], [], timeout)[0]
-            answer = answers.readline().strip() if answered else None
+            try:
+                process.stdin.write(
+                    json.dumps({"spec": spec, "log": str(log), "id": request}) + "\n"
+                )
+                process.stdin.flush()
+            except OSError:
+                _stop_server()  # it ended (idle) since it was looked at
+                continue
+            # (poll: select refuses a descriptor past 1023.)
+            waiter = select.poll()
+            waiter.register(answers, select.POLLIN | select.POLLHUP)
+            answered = waiter.poll(timeout * 1000)
+            answer = answers.readline().split() if answered else None
         except BaseException:
-            # Interrupted while it replays: its answer to this signature
-            # must not be read for the next one.
+            # Interrupted between the request and its answer: that answer
+            # must not be read for the next signature.
             _stop_server()
             raise
         if answer is None:
             _stop_server()
             return f"timed out after {timeout:.0f} s"
-        if answer:
-            return int(answer)
-        _stop_server()  # it ended before it answered: once more, anew
+        if len(answer) == 2 and answer[0] == request:
+            return int(answer[1])
+        _stop_server()  # it ended before it answered (or answered another)
     return "the replay process ended"
 
 
@@ -1388,8 +1439,8 @@ def replayed_entry(name: str):
                     if _ACTIVE is False:
                         return fn(self, *args, **kwargs)
                     _activate()
-                if warm_up_launch(settle=False) is not None:
-                    return fn(self, *args, **kwargs)  # part of a warmed-up call
+                # (Also one made inside a warmed-up entry call: its methods
+                # launch after that call, and no replay of that call makes it.)
                 try:
                     signature = _settle_call(site, args, kwargs)
                 except Exception as error:  # noqa: BLE001  it goes on without it

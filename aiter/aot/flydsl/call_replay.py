@@ -289,9 +289,11 @@ def _verdict(error: BaseException) -> str:
     # The files the error passed, below the entry's wrapper.
     files = [frame.filename for frame in traceback.extract_tb(error.__traceback__)]
     files = [f for f in files if not f.endswith(("call_warm_up.py", "call_replay.py"))]
-    flydsl = f"{os.sep}flydsl{os.sep}"
+    # (The replays' own directory is no FlyDSL code: the stand-in of a
+    # Triton launch raises from ``dry_run.py``.)
+    flydsl, aot = f"{os.sep}flydsl{os.sep}", os.path.dirname(os.path.abspath(__file__))
     if any(m in f for f in files for m in _OTHER_BACKENDS) and not any(
-        flydsl in f for f in files
+        flydsl in f and not os.path.abspath(f).startswith(aot) for f in files
     ):
         return _OTHER_BACKEND
     fake = (
@@ -610,17 +612,42 @@ def _replay(signature, entry, arch: str) -> bool:
     return not (fatal or errors or absent or capped)
 
 
+def _end_with_process(parent: int) -> None:
+    """End this process (its workers with it: theirs is the signal) when
+    the process ``parent`` has ended, whichever of its threads started this
+    one."""
+    import ctypes
+    import threading
+    import time
+
+    def watch():
+        while os.getppid() == parent:
+            time.sleep(0.5)
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True, name="replay-parent-watch").start()
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(1, 0, 0, 0, 0)  # PR_SET_PDEATHSIG off
+    except (AttributeError, OSError):
+        pass  # not Linux
+
+
 def serve(fd: int, arch: str, cu_num: int) -> None:
     """Replay each signature a line of stdin names (``{"spec": its file,
     "log": where the replay's output goes}``) and answer its exit status on
     ``fd``: the replay server of a process (``call_warm_up._serve``), which
     imports aiter once for all its signatures. It ends with stdin, or after
     ``AITER_FLYDSL_AOT_WARM_UP_SERVER_IDLE`` seconds (default 60) without a
-    signature."""
+    signature. It ends with the process that started it, not with the
+    thread of it that did (as ``PR_SET_PDEATHSIG`` has it: a pool thread
+    that made a model's first call and ended would end a replay another
+    thread waits for)."""
     import json
     import select
 
     from aiter.ops.flydsl.call_warm_up import SERVER_IDLE_ENV
+
+    _end_with_process(os.getppid())
 
     try:
         idle = float(os.environ[SERVER_IDLE_ENV])
@@ -648,7 +675,7 @@ def serve(fd: int, arch: str, cu_num: int) -> None:
                 code = 1
             sys.stdout.flush()
             sys.stderr.flush()
-            answers.write(f"{code}\n")
+            answers.write(f"{request.get('id', '-')} {code}\n")
             answers.flush()
 
 

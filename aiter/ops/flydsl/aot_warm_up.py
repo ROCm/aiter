@@ -177,6 +177,13 @@ def enabled(aot: bool = True) -> bool:
 # ``AITER_SITUV2_A8W4``, ``AITER_MOEV2``, ...), and no list of those would
 # stay complete.
 _AITER_ENV = re.compile(rb"""["'](AITER_[A-Z0-9_]+)["']""")
+# And a variable of any other name they read by a literal name
+# (``GPTOSS_SWIGLU_MXFP4_BF16_BOUND``: an activation dtype by M).
+_READ_ENV = re.compile(
+    rb"""(?:environ\.get|environ\.setdefault|getenv)\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']"""
+    rb"""|environ\[\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*\]"""
+    rb"""|["']([A-Za-z_][A-Za-z0-9_]*)["']\s+(?:not\s+)?in\s+(?:os\.)?environ"""
+)
 # Those that pick no kernel: the switches of the AOT caches, the replays and
 # the warm-up themselves (a stamp is skipped or not under them, and a rank
 # may have its own), the tables' paths (a stamp holds their contents),
@@ -190,6 +197,28 @@ _NOT_HOST_ENV = (
     "AITER_MAX_JOBS",
     "AITER_JIT_VERBOSE",
     "AITER_MOE_EXPLAIN",
+    # What a replay sets itself, the device (a stamp's target), where caches
+    # and toolchains are (the fingerprint), a rank's own devices and heap.
+    "COMPILE_ONLY",
+    "CU_NUM",
+    "GPU_ARCHS",
+    "FLYDSL_GPU_ARCH",
+    "FLYDSL_RUNTIME_",
+    "FLYDSL_AUTOTUNE_CACHE_DIR",
+    "HIP_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "PYTORCH_",
+    "TORCH_",
+    "ROCM_",
+    "HIP_PATH",
+    "CC",
+    "CXX",
+    "HOME",
+    "PATH",
+    "PYTHONPATH",
+    "TMPDIR",
 )
 
 
@@ -199,18 +228,27 @@ def _sources() -> tuple:
     they name: the ops and their host code (which picks the kernels:
     ``aiter/ops``, and for MoE the modules of the package itself,
     ``fused_moe.py`` and ``fhmoe.py``, and ``aiter/moev2``), the replays, and
-    the arch and tuned-table helpers."""
+    the arch and tuned-table helpers, and the helpers the kernels are
+    built from (``aiter/utility``: a declared source of several caches)."""
     h = hashlib.sha256()
     names: set = set()
     root = Path(__file__).resolve().parents[2]
-    trees = [root / part for part in ("ops", "aot/flydsl", "jit/utils", "moev2")]
+    trees = [
+        root / part for part in ("ops", "aot/flydsl", "jit/utils", "moev2", "utility")
+    ]
     files = sorted({p for tree in trees for p in tree.rglob("*.py") if p.is_file()})
     for path in [*files, *sorted(root.glob("*.py"))]:
         source = path.read_bytes()
         h.update(str(path.relative_to(root)).encode())
         h.update(source)
         names.update(name.decode() for name in _AITER_ENV.findall(source))
+        for found in _READ_ENV.findall(source):
+            names.update(name.decode() for name in found if name)
     return h.hexdigest(), tuple(sorted(names))
+
+
+_NOT_HOST_PREFIXES = tuple(n for n in _NOT_HOST_ENV if n.endswith("_"))
+_NOT_HOST_NAMES = frozenset(n for n in _NOT_HOST_ENV if not n.endswith("_"))
 
 
 def _stamp_env() -> list:
@@ -220,7 +258,11 @@ def _stamp_env() -> list:
     name (the host code may pick other kernels under another value)."""
     from aiter.aot.flydsl.sources import AOT_CACHES, COMMON_ENV
 
-    names = {n for n in _sources()[1] if not n.startswith(_NOT_HOST_ENV)}
+    names = {
+        n
+        for n in _sources()[1]
+        if not n.startswith(_NOT_HOST_PREFIXES) and n not in _NOT_HOST_NAMES
+    }
     names.update(COMMON_ENV)
     for cache in AOT_CACHES.values():
         names.update(cache.get("env", ()))

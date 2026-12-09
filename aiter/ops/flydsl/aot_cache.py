@@ -1396,7 +1396,10 @@ class FlyDSLAotCache:
                     check_launch(f"{self.name} {key!r}", "AOT cache miss of")
                     found = self._launch_build(make_exe, args, out_dir, sym, digest)
         elif _MODE == "verify":
-            self._verify(make_exe(), args, sym, found)
+            from .call_warm_up import not_a_launch
+
+            with not_a_launch():  # its trace builds nothing
+                self._verify(make_exe(), args, sym, found)
         if fly_env.compile.compile_only:
             return None
         obj = found.with_suffix(".o")
