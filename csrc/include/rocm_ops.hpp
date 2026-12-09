@@ -3070,6 +3070,29 @@ namespace py = pybind11;
           py::arg("use_qk_l2norm_in_kernel"),                         \
           py::arg("output"));
 
+#define PAGED_PREFILL_GFX1201_PYBIND                               \
+    m.def("paged_prefill_gfx1201_fwd",                             \
+          &aiter::paged_prefill_gfx1201_fwd,                       \
+          "gfx1201 causal paged prefill attention (HIP).",         \
+          py::arg("q"),                                            \
+          py::arg("k_cache"),                                      \
+          py::arg("v_cache"),                                      \
+          py::arg("out"),                                          \
+          py::arg("cu_seqlens_q"),                                 \
+          py::arg("seqused_k"),                                    \
+          py::arg("block_table"),                                  \
+          py::arg("softmax_scale"),                                \
+          py::arg("q_scale"));                                     \
+    m.def("paged_prefill_gfx1201_dequant_kv",                      \
+          &aiter::paged_prefill_gfx1201_dequant_kv,                \
+          "gfx1201 INT8 KV cache to BF16 with per-channel scale.", \
+          py::arg("k_cache"),                                      \
+          py::arg("v_cache"),                                      \
+          py::arg("k_scale"),                                      \
+          py::arg("v_scale"),                                      \
+          py::arg("k_out"),                                        \
+          py::arg("v_out"));
+
 #define GDR_DECODE_PACKED_BF16_PYBIND                  \
     m.def("gdr_decode_packed_bf16",                    \
           &aiter::gdr_decode_packed_bf16,               \

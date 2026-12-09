@@ -19,6 +19,21 @@ def _pa_decode_env() -> bool | None:
     return None if raw is None else raw == "1"
 
 
+def _hip_paged_prefill_call_ok(
+    q, k, v, out, causal, window_size, softcap, extras_unset: bool
+) -> bool:
+    """Whether the gfx1201 HIP paged prefill kernel takes this call unchanged."""
+    if not extras_unset or k.dim() != 4 or out.dtype != torch.bfloat16:
+        return False
+    if q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16:
+        return False
+    from aiter.ops.paged_prefill_gfx1201 import paged_prefill_gfx1201_supported
+
+    return paged_prefill_gfx1201_supported(
+        q, k, v, causal=causal, window_size=window_size, softcap=softcap
+    )
+
+
 def unified_attention(
     q,
     k,
@@ -45,7 +60,7 @@ def unified_attention(
     shuffled_kv_cache: bool | None = None,
     skip_reduce: bool = False,
     # backend
-    backend: str | None = None,  # "triton" | "gluon" | "flydsl"
+    backend: str | None = None,  # "triton" | "gluon" | "flydsl" | "hip"
     # Triton/Gluon-only arguments, appended so existing positional calls keep working.
     equal_seqlen_q: bool = False,
     attn_work: int | None = None,
@@ -71,7 +86,11 @@ def unified_attention(
     (max_seqlen_q == 1) goes straight to Triton/Gluon unless
     AITER_UNIFIED_ATTN_PA_DECODE=1; explicit ``"flydsl"`` raises RuntimeError when
     declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
-    supports causal attention only. Returns ``out`` written in place; with
+    supports causal attention only. ``"hip"`` (or ``backend=None`` with
+    AITER_UNIFIED_ATTN_HIP=1) runs the gfx1201 HIP paged prefill kernel for causal
+    BF16 calls with head size 128, power-of-two pages >= 64 and no optional
+    features; explicit ``"hip"`` raises RuntimeError otherwise. Returns ``out``
+    written in place; with
     ``skip_reduce`` the fallback may instead return unreduced segment buffers.
 
     FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
@@ -102,10 +121,50 @@ def unified_attention(
     """
     if backend is not None:
         backend = backend.lower()
-    if backend not in (None, "flydsl", "triton", "gluon"):
+    if backend not in (None, "flydsl", "triton", "gluon", "hip"):
         raise ValueError(
-            f"Unknown backend '{backend}', must be None, 'triton', 'gluon' or 'flydsl'"
+            f"Unknown backend '{backend}', must be None, 'triton', 'gluon', 'flydsl' or 'hip'"
         )
+
+    # gfx1201 HIP paged prefill: backend="hip", or auto with AITER_UNIFIED_ATTN_HIP=1.
+    if backend == "hip" or (
+        backend is None and os.environ.get("AITER_UNIFIED_ATTN_HIP") == "1"
+    ):
+        extras_unset = (
+            q_scales is None
+            and alibi_slopes is None
+            and output_scale is None
+            and qq_bias is None
+            and sinks is None
+            and q_descale is None
+            and k_descale is None
+            and v_descale is None
+            and not shuffled_kv_cache
+            and not skip_reduce
+            and not force_fp8_pv_on_fp4_kv_cache
+            and output_gate is None
+            and output_rows is None
+        )
+        if _hip_paged_prefill_call_ok(
+            q, k, v, out, causal, window_size, softcap, extras_unset
+        ):
+            from aiter.ops.paged_prefill_gfx1201 import paged_prefill_gfx1201
+
+            return paged_prefill_gfx1201(
+                q,
+                k,
+                v,
+                cu_seqlens_q,
+                seqused_k,
+                block_table,
+                out,
+                softmax_scale=softmax_scale,
+            )
+        if backend == "hip":
+            raise RuntimeError(
+                "HIP unified_attention backend supports gfx1201 causal BF16 paged "
+                "prefill with head size 128 and power-of-two pages >= 64 only"
+            )
 
     # Normalize the cache layout once so every backend sees the same flag. A
     # rank-5 cache is the shuffled layout; an explicit False contradicts it.
