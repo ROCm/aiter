@@ -56,6 +56,7 @@ _XCD_RANKS = sum(r << (4 * x) for r, x in enumerate(_XCD_ORDER)) if _XCD_ORDER e
 _EARLY_RSTD = os.environ.get("AITER_ROUTER_SHARED_V2_EARLY_RSTD", "0") == "1"
 _CNT_SPLIT = int(os.environ.get("AITER_ROUTER_SHARED_V2_CNT_SPLIT", "1"))
 _ROWS = tuple(int(v) for v in os.environ.get("AITER_ROUTER_SHARED_V2_ROWS", "8,8").split(","))
+_SCHED = int(os.environ.get("AITER_ROUTER_SHARED_V2_SCHED", "0"))
 _FWS: dict = {}
 _LSC: dict = {}
 _PLANS: dict = {}
@@ -79,7 +80,8 @@ def _plan(M, nr, ngu, nd, num_cus):
     bm, bn1, bk1, bkt1, rows_r, rows_g = 16, 16, 256, 512, 8, (16 if wide else 8)
     if not wide:
         rows_r, rows_g = _ROWS
-    bn2, bk2, bkt2 = 16, 128, 512
+    sched = _SCHED if not wide else 0
+    bn2, bk2, bkt2 = (32 if sched in (2, 3) else 16), 128, 512
     if ngu % (2 * rows_g) or (ngu // 2) % bkt2 or nd % bn2 or FEAT % bkt1:
         return None
     wmma1, op_a1, op_b1 = _wmma_layouts(1, 1)
@@ -91,13 +93,25 @@ def _plan(M, nr, ngu, nd, num_cus):
     n_ru = n_r * mb if wide else n_r  # router units (wide: one a router-row slice and M block)
     n_gu = ngu // rows_g * (2 if wide else 1)  # gate/up programs
     n_d = nd // bn2
-    rpt0 = _RPT_WIDE if wide else _RPT.get(M, _DEFAULT_RPT)
+    rpt0 = _RPT_WIDE if wide else (2 if (sched == 2 and M == 4) else _RPT.get(M, _DEFAULT_RPT))
     for rpt in (rpt0, 2, 4, 8):
         if rpt < rpt0:
             continue
         nq = M * (TOPK // rpt)
-        pq0 = max(n_ru, nq)
-        P = max(pq0 + n_gu, n_d + nq)
+        if sched == 0:
+            pq0 = max(n_ru, nq)
+            P = max(pq0 + n_gu, n_d + nq)
+        elif sched in (1, 4):
+            pq0 = n_ru + nq
+            P = max(pq0 + n_gu, pq0 + n_d)
+        elif sched == 2:
+            pq0 = n_ru + nq
+            P = pq0 + n_gu + n_d
+        elif sched == 3:
+            pq0 = n_ru + nq
+            P = min(num_cus, pq0 + n_gu + n_d)
+            if P < pq0 + n_gu:
+                continue
         # every program resident: one a CU, or two (narrow, smaller units: 150 KB of LDS, one wave each)
         if P <= num_cus * (2 if not wide and _ROWS != (8, 8) else 1):
             break
@@ -119,6 +133,8 @@ def _plan(M, nr, ngu, nd, num_cus):
     if _XCD_RANKS and not wide:
         # (narrow only: the wide variant with the remap lost masked_m entries at 32 rows, cause not found)
         meta["XCD_RANKS"] = _XCD_RANKS
+    if sched > 0:
+        meta["SCHED"] = sched
     if wide:
         meta.update(MB=mb, WPE=1 if M <= 32 else 2)
     return P, meta
