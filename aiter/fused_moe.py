@@ -3507,6 +3507,13 @@ def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_st
     )
 
 
+def _blockscale_fallback_name(ck_cfg):
+    """What a log line says a call gets in place of its FlyDSL block-scale row."""
+    if ck_cfg is None:
+        return "default heuristics"
+    return f"the CK block-scale pair (block_m={ck_cfg['block_m']})"
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (listed in aiter/moev2/README.md): the tuned
 # lookup, row checks and log lines in aiter/moev2/dispatch/resolver.py, each default
@@ -4277,12 +4284,7 @@ def get_2stage_cfgs(
             logger.warning(
                 f"[fused_moe] FlyDSL block-scale config {cfg_name1!r} for {keys} "
                 f"does not run {row_unsupported}; using "
-                + (
-                    "default heuristics"
-                    if blockscale_ck_cfg is None
-                    else "the CK block-scale pair "
-                    f"(block_m={blockscale_ck_cfg['block_m']})"
-                )
+                + _blockscale_fallback_name(blockscale_ck_cfg)
             )
             cfg, blockscale_ck_cfg = blockscale_ck_cfg, None
             cfg_name1 = ""
@@ -4369,12 +4371,7 @@ def get_2stage_cfgs(
             full_impl = None
             logger.warning(
                 f"[fused_moe] discarding FlyDSL whole-graph config for {keys}: "
-                f"unsupported {unsupported}; using "
-                + (
-                    "default heuristics"
-                    if cfg is None
-                    else f"the CK block-scale pair (block_m={cfg['block_m']})"
-                )
+                f"unsupported {unsupported}; using " + _blockscale_fallback_name(cfg)
             )
     # Calls CK's runtime-limit stage-1 can clamp stay on it: the whole-graph
     # default clamps the BF16 activations it reads and reports stage1=None.
