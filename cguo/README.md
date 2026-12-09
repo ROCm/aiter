@@ -12,7 +12,7 @@
 | `bench_vs_prod.py` | 和线上 kernel 对比速度：dsv41 Flash TP4 a4w4，按 `dsv41_flash_tuned_grouped_fmoe.csv` 的 tile / wave / num_buffers 配置 |
 | `naive_mega_moe.py`、`bench_naive_mega_moe.py`、`test_naive_mega_moe.py` | 在这个 kernel 上搭的 MegaMoE（EP4 端到端），见 `MEGAMOE_GFX1250.md`「naive MegaMoE」 |
 | `naive_moe_route.py`、`test_naive_moe_route.py` | naive MegaMoE 第 1 步：路由映射 + A 搬运的 3 个 kernel 和它们的单卡测试 |
-| `naive_moe_p2p.py`、`test_naive_moe_p2p.py` | naive MegaMoE 第 3 步：替换 mori 的推（dispatch、combine、reduce）、barrier、对端地址表，和单卡测试 |
+| `naive_moe_p2p.py`、`test_naive_moe_p2p.py` | naive MegaMoE 第 3 步：替换 mori 的推（dispatch、combine、reduce）、barrier、对端地址表，拉的 combine（`combine_pull`，见 `NAIVE_COMBINE_PLAN.md`），和单卡测试 |
 
 运行（容器内，在仓库根目录；不要在 `/tmp` 下运行，`/tmp/aiter` 会遮住 aiter 包）：
 

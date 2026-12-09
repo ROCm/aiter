@@ -24,10 +24,18 @@ the expert compute reads them as it read mori's.
                 comb[this rank, token] of the source rank
     reduce      a workgroup per local token: sum of comb[p, token] over the ranks
                 p it went to, in rank order, fp32
+    combine_pull
+                combine + barrier + reduce in one kernel, reading instead of
+                pushing: a workgroup per local token; workgroup 0 first tells
+                every rank this rank's y is ready, then every wave waits for the
+                ranks its token went to and reads their y rows of it, summed as
+                reduce sums them
 
 A push reaches the peer by the time its kernel retires; the barrier after it
 orders it before the peer's reads, the kernel-boundary ordering production's
-fused combine relies on too.
+fused combine relies on too. The pull reads rows an earlier kernel wrote on the
+peer: the peer's release before its ready store and the reader's acquire after
+its wait order them.
 """
 
 import functools
@@ -44,7 +52,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_arg,
     ptr_buf_tensor,
 )
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
 WAVE = 32
@@ -123,6 +131,14 @@ def peer_base(peers, rank):
 def on_rank(eid, rank, experts_per_rank):
     """Whether global expert eid (-1: none) lives on `rank`."""
     return (eid >= rank * experts_per_rank) & (eid < (rank + 1) * experts_per_rank)
+
+
+def went_to(ids, rank, experts_per_rank):
+    """Whether a token with global topk ids `ids` (a list) went to `rank`."""
+    hit = on_rank(ids[0], rank, experts_per_rank)
+    for k in range(1, len(ids)):
+        hit = hit | on_rank(ids[k], rank, experts_per_rank)
+    return hit
 
 
 @functools.cache
@@ -349,6 +365,110 @@ def build_reduce(world, max_tokens, hidden, topk, experts_per_rank):
     return launch
 
 
+@functools.cache
+def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters=0):
+    """max_iters > 0 (tests): a wait traps after that many polls instead of hanging."""
+    UNITS = hidden // 8  # 8 bf16 (16 B) per lane per step
+    STEPS = ceildiv(UNITS, BLOCK)
+    ROW_BYTES = hidden * 2
+    assert world <= WAVE and hidden % 8 == 0
+
+    @flyc.kernel(
+        name=f"naive_moe_combine_pull_w{world}_t{max_tokens}_h{hidden}_k{topk}",
+        known_block_size=[BLOCK, 1, 1],
+    )
+    def kernel(
+        peers: fx.Pointer,  # [world] int64 arena bases
+        off_y: fx.Int64,  # the "y" region: [world * max_tokens, hidden] bf16
+        off_ready: fx.Int64,  # the "ready" region: [world] int64, slot p = p's phase
+        phase: fx.Pointer,  # [1] int64, the barrier's next phase: read, not advanced
+        topk_ids: fx.Pointer,  # [tokens, topk] int32 global ids
+        out: fx.Pointer,  # [tokens, hidden] bf16
+        rank: fx.Int32,
+    ):
+        tid = fx.Int32(fx.thread_idx.x)
+        t = fx.Int32(fx.block_idx.x)
+        now = ptr_buf_tensor(phase, fx.Int64)[0]
+        # 1. This rank's y is ready (gather_reduce, the kernel before, wrote it):
+        # one lane per rank of workgroup 0. It only signals, so it never waits on
+        # a workgroup that is not running yet.
+        if (t == 0) & (tid < world):
+            comm_ops.fence_system_release()
+            comm_ops.store_i64_global_system(
+                peer_base(peers, tid) + off_ready + fx.Int64(rank) * 8, now
+            )
+
+        ids_t = ptr_buf_tensor(topk_ids)
+        ids = [fx.Int32(ids_t[t * topk + k]) for k in range_constexpr(topk)]
+        # Row rank * max_tokens + t of every rank's y. A rank the token did not go
+        # to reads this rank's own row instead (local, no wait) and adds 0, as
+        # reduce selects 0 for it. The peer table is static: read before the wait.
+        used = [went_to(ids, p, experts_per_rank) for p in range_constexpr(world)]
+        row = (fx.Int64(rank) * max_tokens + fx.Int64(t)) * ROW_BYTES
+        bases = [
+            peer_base(peers, used[p].select(fx.Int32(p), rank)) + off_y + row
+            for p in range_constexpr(world)
+        ]
+
+        # 2. Every wave waits for the other ranks the token went to (a lane per
+        # rank), then acquires for its own reads below. This rank's y needs no
+        # wait: gather_reduce ran before on this stream.
+        lane = tid % WAVE
+        if (lane < world) & (lane != rank) & went_to(ids, lane, experts_per_rank):
+            comm_ops.spin_until_ge_i64(
+                peer_base(peers, rank) + off_ready + fx.Int64(lane) * 8, now,
+                max_iters=max_iters,
+            )  # fmt: skip
+        comm_ops.fence_system_acquire()
+
+        # 3. Every load issued before the first add: one cross-GPU round trip.
+        vals = []  # [step][rank]
+        for i in range_constexpr(STEPS):
+            u = tid + i * BLOCK
+            if const_expr((i + 1) * BLOCK > UNITS):
+                u = (u < UNITS).select(u, 0)  # lanes past the row read unit 0
+            vals.append(
+                [Vec(global_load(bases[p] + fx.Int64(u) * 16, fx.Int16, 8))
+                 for p in range_constexpr(world)]
+            )  # fmt: skip
+        # Without it the scheduler issues the last step's loads only after the
+        # first steps' adds, behind a wait for all of them (ISA: s_wait_loadcnt 0x0).
+        rocdl.sched_barrier(0)
+
+        # 4. Sum in rank order, fp32, as reduce does: bitwise its result.
+        out_row = fx.Int64(fx.ptrtoint(out)) + fx.Int64(t) * ROW_BYTES
+        for i in range_constexpr(STEPS):
+            u = tid + i * BLOCK
+            acc = [fx.Float32(0.0)] * 8
+            for p in range_constexpr(world):
+                v = vals[i][p].bitcast(fx.BFloat16).to(fx.Float32)
+                acc = [acc[e] + used[p].select(v[e], fx.Float32(0.0)) for e in range_constexpr(8)]
+            res = Vec.from_elements(acc, fx.Float32).to(fx.BFloat16).bitcast(fx.Int16)
+            if const_expr((i + 1) * BLOCK > UNITS):
+                if u < UNITS:
+                    global_store(out_row + fx.Int64(u) * 16, res)
+            else:
+                global_store(out_row + fx.Int64(u) * 16, res)
+
+    @flyc.jit
+    def launch(
+        peers: fx.Pointer,
+        off_y: fx.Int64,
+        off_ready: fx.Int64,
+        phase: fx.Pointer,
+        topk_ids: fx.Pointer,
+        out: fx.Pointer,
+        rank: fx.Int32,
+        tokens: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        kernel(peers, off_y, off_ready, phase, topk_ids, out, rank).launch(
+            grid=(tokens, 1, 1), block=(BLOCK, 1, 1), stream=stream
+        )
+
+    return launch
+
+
 def peer_table(window, world, device):
     """[world] int64: every rank's arena base in this rank's address space."""
     peers = torch.empty(world, dtype=torch.int64, device=device)
@@ -402,4 +522,22 @@ def reduce(comb, topk_ids, out, *, experts_per_rank):
             ptr_arg(comb), ptr_arg(topk_ids.contiguous()), ptr_arg(out), tokens,
             current_stream_arg(),
         )  # fmt: skip
+    return out[:tokens]
+
+
+def combine_pull(peers, layout, phase, topk_ids, out, *, rank, max_tokens, experts_per_rank, max_iters=0):
+    """combine + barrier + reduce in one kernel: out[t] = sum, over the ranks p
+    token t went to, of row rank * max_tokens + t of p's y region, fp32 in rank
+    order, after telling every rank this rank's y is ready. phase [1] int64 is
+    the barrier's counter (read, not advanced: the barrier after the dispatch
+    already advanced it this layer). Returns out[:tokens]."""
+    world, (tokens, topk), hidden = peers.numel(), topk_ids.shape, out.shape[1]
+    # Workgroup 0 sends this rank's ready: an empty grid would hang the peers.
+    assert tokens > 0, "combine_pull needs at least one token"
+    off = layout.offsets
+    _run_compiled(
+        build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters),
+        ptr_arg(peers), off["y"], off["ready"], ptr_arg(phase),
+        ptr_arg(topk_ids.contiguous()), ptr_arg(out), rank, tokens, current_stream_arg(),
+    )  # fmt: skip
     return out[:tokens]

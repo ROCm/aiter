@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: MIT
 """MegaMoE whose expert compute is the naive grouped MXFP4 GEMM.
 
-Step 3: no mori. NaiveMegaMoE moves the tokens with the plain pushes of
-naive_moe_p2p over its own cco arena, and one layer is
+Step 3: no mori. NaiveMegaMoE moves the tokens with naive_moe_p2p over its own
+cco arena, and one layer is
 
     sender quant (dynamic_per_group_scaled_quant, production's) -> dispatch
     (each token's row to the ranks owning its experts) -> barrier ->
-    naive_moe_experts -> combine (each recv row's result back to its source
-    rank) -> barrier -> reduce (per token, the sum over the ranks it went to)
+    naive_moe_experts -> combine_pull (per token: tell every rank this rank's
+    results are ready, wait for the ranks the token went to, read its rows there
+    and sum them)
+
+NAIVE_MEGA_COMBINE=push (read at construction) combines as step 3 first did
+instead: combine (each recv row's result pushed back to its source rank) ->
+barrier -> reduce (per token, the sum over the ranks it went to). Both sum the
+same rows in the same order, so the two give the same bits.
 
 The recv rows keep mori's token-major layout, so the expert compute is the one
 the mori recipe of steps 0-2 ran:
@@ -66,7 +72,16 @@ from naive_grouped_gemm_mxfp4 import (
     naive_grouped_gemm_mxfp4,
     preshuffle_weights,
 )
-from naive_moe_p2p import arena_layout, barrier, combine, dispatch, peer_table, reduce, region
+from naive_moe_p2p import (
+    arena_layout,
+    barrier,
+    combine,
+    combine_pull,
+    dispatch,
+    peer_table,
+    reduce,
+    region,
+)
 from naive_moe_route import naive_route_gather
 
 
@@ -233,6 +248,9 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         if recipe.dispatch_wire != "fp4" or recipe.compute.activation != ActivationType.Silu:
             raise NotImplementedError("NaiveMegaMoE runs SiLU on the fp4 dispatch wire only")
         self.recipe, self.geometry = recipe, geometry
+        self.combine_mode = os.environ.get("NAIVE_MEGA_COMBINE", "pull")
+        if self.combine_mode not in ("pull", "push"):
+            raise ValueError(f"NAIVE_MEGA_COMBINE={self.combine_mode!r}: pull or push")
         g = geometry
         world, tokens, hidden, topk = g.world_size, g.max_tokens_per_rank, g.model_dim, g.topk
         rows = world * tokens  # recv rows
@@ -321,6 +339,10 @@ class NaiveMegaMoE(MegaMoEGfx1250):
             w1=w1, w1_scale=w1_scale, w2=w2, w2_scale=w2_scale, tiles=self.tiles,
             out=self._expert_out,
         )  # fmt: skip
+        if self.combine_mode == "pull":
+            return combine_pull(
+                self.peers, self.layout, self._phase, topk_ids, self._out, rank=rank, **exp
+            )
         combine(self.peers, self.layout, self._recv[2], self._expert_out, rank=rank, **exp)
         barrier(self.peers, self.layout, self._phase, rank)
         return reduce(self._comb, topk_ids, self._out, experts_per_rank=g.experts_per_rank)

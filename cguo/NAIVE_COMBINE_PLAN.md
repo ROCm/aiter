@@ -125,11 +125,33 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
    每层只剩一次 barrier，phase 每层加 1。
 5. 数值：求和顺序和精度与现在的 `naive_moe_reduce` 相同（按 rank 顺序，fp32 加 bf16 部分和），输出应逐位相同。
 
+做了什么（已完成，`build_combine_pull` / `combine_pull`，D1–D5 都按「建议」一列实现）。和上面不同的有两处：
+- **等待放在每个 wave 里，没有 WG 内的 `s_barrier`**。每个 wave 里，lane p 满足 p < world、p ≠ 本 rank、token 去过 p
+  时，轮询本卡的 `ready[p]`。然后每个 wave 自己做 `fence_system_acquire`。
+  - 原因：acquire 只对执行它的 wave 有明确语义，这样就不用依赖"wave 0 的 `global_inv` 能不能覆盖同一个 WG 的其他 wave"。
+  - 代价：每个 WG 的 8 个 wave 都要轮询，读的是本卡上最多 3 个 int64。
+  - 本 rank 自己的 `y` 不用等：gather_reduce 在同一个 stream 上已经跑完。
+- **token 没去过的 rank 也发 load，但地址换成本 rank 自己那一行**。这一行在本地，不用等；加的时候 select 0，
+  和 `naive_moe_reduce` 一样。这样 12 个 load 都没有分支，可以一起发出。
+- 对照 mori：`EpCrossDeviceBarrier1250x`（`ep_intranode_1250x.hpp` 第 2913 行，EP ≤ 8 不做 grid 会合时）是每个 block
+  都给所有对端发信号、等所有对端，用的是 relaxed system store / load，不加 fence。这里只有 WG 0 发信号，
+  release 和 acquire 都加了，更保守一些。
+- ISA（`/home/cguo/gemm_repro_1111/mega/asm_pull/`）：
+  - 发信号是 `global_wb scope:SCOPE_SYS` + `s_wait_storecnt 0x0`，再 `global_store_b64 ... scope:SCOPE_SYS`。
+  - 轮询是 `global_load_b64 ... scope:SCOPE_SYS` 的循环（测试里带 `s_trap 2`），acquire 是 `global_inv scope:SCOPE_SYS`。
+  - 然后 12 条 `global_load_b128`（4 个 rank × 3 段）连续发出，之后才有 `s_wait_loadcnt`。VGPR 68。
+  - 第一版有两个问题。一是第 3 段的 4 个 load 被调度到前两段的加法之后，排在 `s_wait_loadcnt 0x0` 后面，等于两次跨卡往返。
+    二是读对端基址（peer table）的 4 个 load 排在 acquire 之后，又多一次本地往返。
+  - 改法：基址在等待之前读（peer table 是静态的），12 个 load 后面加 `rocdl.sched_barrier(0)`。VGPR 从 89 降到 68。
+
 ### Step 3：`forward`（`naive_mega_moe.py` 第 323–325 行）
 
 - `combine(...)`、`barrier(...)`、`reduce(...)` 三行换成一行 `combine_pull(...)`。
 - 读后写不用新加保护：rank p 下一层的 gather_reduce 要覆盖 `y`，得先过下一层 dispatch 之后的 barrier，那时所有 rank
   都已经跑完这一层的 pull。
+
+做了什么（已完成）：默认走 `combine_pull`。按 D3，`NAIVE_MEGA_COMBINE=push`（在构造时读）回到推 + barrier + reduce，
+同一份代码可以交替计时。bench 打印的 `# naive experts` 行带上了 `combine pull|push`。
 
 ### Step 4：单卡测试（`test_naive_moe_p2p.py`）
 
@@ -138,6 +160,16 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
 - 轮询打开 `spin_until_ge_i64(max_iters=...)`：信号缺了直接 trap，不会挂死。
 - 检查：和现在推 + reduce 的输出逐位相同；token 数之后的输出行没被写。
 
+做了什么（已完成，4/4 PASS）：
+- 推 + reduce 之后，在同样的行上再跑一遍拉，phase 第一遍是 2、第二遍是 3。假 rank 按 0..3 依次 launch。
+- launch rank s 之前，host 只填编号比 s 大的 rank 的 `ready` 槽；编号比 s 小的，必须由它们自己的 kernel 发过来，
+  缺了就 trap（`max_iters = 2^20`）。
+- 检查四项：
+  - 拉的结果和推 + reduce 逐位相同；
+  - token 数之后的行没被写；
+  - phase 没被改；
+  - 两遍之后，每个 rank 的 4 个 `ready` 槽都等于这一遍的 phase。
+
 ### Step 5：4 卡验证（照 `~/mega_bench/series_naive3_push.sh` 改，开跑前同样确认没人用卡）
 
 - MEGA-CHECK 2 层和 8 层：应该和现在完全一样，0.042265 / 0.113557（20261111 那台机器上 8 层是 0.113559，偶尔出
@@ -145,6 +177,37 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
   `cmp_dumps.py`）。
 - tpr 256 计时：拉 → 推（现在的第 3 步）→ 完整 MegaMoE，交替两轮。
 - kernel 表：新 kernel 的时间和各 rank 的分布。参照 mori 的拉式 combine 17.8 us（也包含等最慢的 rank），只是量级参考。
+
+结果（20261111 那台机器，脚本 `/home/cguo/gemm_repro_1111/mega/run_pull.sh`，结果在 `results_pull.tsv`、`logs_pull/`、
+`dump_pull/`）：
+- MEGA-CHECK 2 层：拉 PASS，0.0422646648，和推相同；用 `MEGA_OUT_DUMP` 比，4 个 rank 的输出逐位相同。
+  8 层没跑，等决定。
+- tpr 256 计时：先跑一轮推预热丢掉，再按 拉 → 推 → 完整 MegaMoE 交替两轮，单位 us/层。
+  - 这次没有等 GPU 空闲（`NOWAIT=1`）：当时另一个容器在 4 张卡上连续跑 bench sweep。
+  - 每次运行都记了外来进程的采样数：预热和第 1 轮拉有重叠（16 / 20 次），其余都是 0。
+  - 第 1 轮拉和第 2 轮只差 0.01，所以保留。
+
+  | 配置 | 第 1 轮 | 第 2 轮 | 平均 |
+  |---|---|---|---|
+  | **拉** | 225.8 | 225.8 | **225.8** |
+  | 推（第 3 步） | 230.1 | 230.2 | 230.1 |
+  | 完整 MegaMoE | 202.3 | 202.3 | 202.3 |
+
+  - 拉比推快 4.3 us/层（−1.9%），离完整 MegaMoE 还差 23.5。
+  - kernel 表那两次运行（也都没有外来进程）的 per_layer_us 是：拉 225.8，推 229.8。
+- kernel 表（`--profile_table 1`，classic graph 路径，每次调用的 us，4 个 rank 平均；两次都丢了约 10% 的记录，平均值可用）：
+
+  | 阶段 | 推 | 拉 |
+  |---|---|---|
+  | dispatch 之后的 barrier | 11.4（一层两次 barrier 的平均） | 13.7（各 rank 19.1 / 14.2 / 15.7 / 5.7） |
+  | combine 一侧 | 14.7 combine + 11.4 barrier + 4.0 reduce = 30.1 | **22.7** `combine_pull`（各 rank 20.1 / 19.4 / 28.1 / 23.0） |
+  | GEMM1 / GEMM2 / gather_reduce | 81.2 / 50.4 / 5.8 | 81.8 / 50.5 / 5.7 |
+
+  - 按表算，combine 一侧少 7.4，dispatch 之后的 barrier 多 2.3，净少 5.1，和计时少的 4.3 对得上。
+    barrier 多出来的部分，是等最慢 rank 的时间在两个同步点之间挪动了。
+  - `combine_pull` 22.7 比 mori 的拉式 combine（17.8）慢，而且各 rank 差得多（19.4–28.1）。这个数里包含等最慢的 rank；
+    要把等待和搬运分开，得在 kernel 里打时间戳，还没做。
+  - 下一步可以试 D5（hidden 拆到 2–4 个 WG，让在途的 load 更多）和 D4（TDM）。
 
 ## 待定
 

@@ -285,11 +285,11 @@ tpr 1024 336.2 → 337.1（+0.3%，PR −0.2%），都在噪声以内。
 |---|---|
 | `naive_mega_moe.py` | `naive_moe_experts`（专家计算，第 2 步起没变）、`NaiveMegaMoE`（第 3 步：自己的 cco arena 和一层的顺序）、`naive_expert_weights`（权重转 naive 布局）、`naive_tiles`（查调优表） |
 | `naive_moe_route.py` | 第 1 步：路由映射 + A 搬运的 3 个 kernel（route、psum、gather）和 host 入口 `naive_route_gather` |
-| `naive_moe_p2p.py` | 第 3 步：跨卡的部分。arena 布局、对端地址表、barrier，推的 dispatch / combine 和源 rank 的 reduce |
+| `naive_moe_p2p.py` | 第 3 步：跨卡的部分。arena 布局、对端地址表、barrier，推的 dispatch / combine 和源 rank 的 reduce；拉的 combine（`combine_pull`，默认，见 `NAIVE_COMBINE_PLAN.md`） |
 | `bench_naive_mega_moe.py` | bench 入口，参数和 `bench_mega_moe.py` 相同 |
 | `test_naive_mega_moe.py` | 专家计算的单卡正确性：模拟 token-major 的接收行，和 fp32 参考比，并检查 `num_valid` 之后的行没被写 |
 | `test_naive_moe_route.py` | 第 1 步的单卡正确性：和 torch 路由映射比 psum、每条路由的行、搬过去的 payload 和 scale |
-| `test_naive_moe_p2p.py` | 第 3 步传输的单卡正确性：4 块普通显存假装 4 个 rank 的 arena，查 dispatch 的接收行和 combine + reduce 的和 |
+| `test_naive_moe_p2p.py` | 第 3 步传输的单卡正确性：4 块普通显存假装 4 个 rank 的 arena，查 dispatch 的接收行、combine + reduce 的和，以及拉的结果和它逐位相同 |
 
 第 0–2 步用 mori 的那一版在 `4ffb304139`。
 

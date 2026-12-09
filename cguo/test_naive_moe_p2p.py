@@ -1,5 +1,5 @@
 """Correctness of the naive MegaMoE transport (naive_moe_p2p: dispatch, combine,
-reduce) on one GPU.
+reduce, combine_pull) on one GPU.
 
     HIP_VISIBLE_DEVICES=0 python cguo/test_naive_moe_p2p.py
 
@@ -12,8 +12,12 @@ and weights of token t (-1 ids past s's token count) and, when one of those ids
 is on that rank, its fp4 / e8m0 row. Combine + reduce: with random rows standing
 in for the expert results (in each rank's y region), every token must get the sum
 of its rows on the ranks it went to, exactly (fp32 in rank order, then bf16).
-Each case runs twice, the second time with fewer tokens, so a stale row of the
-first would show.
+Combine_pull: the same rows, bitwise combine + reduce's result, and every rank's
+ready slot must hold every rank's phase afterwards. The ranks launch one after
+another, so the host fills in the ready signals of the ranks that have not run
+yet (a missing one traps after max_iters polls instead of hanging). Each case
+runs twice, the second time with fewer tokens and the next phase, so a stale row
+or signal of the first would show.
 """
 
 import argparse
@@ -23,9 +27,10 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from naive_moe_p2p import arena_layout, combine, dispatch, reduce, region
+from naive_moe_p2p import arena_layout, combine, combine_pull, dispatch, reduce, region
 
 HIDDEN, EPR, TOPK, WORLD = 5120, 97, 7, 4
+MAX_ITERS = 1 << 20  # polls before a missing ready signal traps
 
 
 def run_case(max_tokens, live, seed):
@@ -44,6 +49,7 @@ def run_case(max_tokens, live, seed):
     ]  # fmt: skip
     combs = [region(a, lay, "comb", torch.bfloat16, (WORLD, max_tokens, HIDDEN)) for a in arenas]
     ys = [region(a, lay, "y", torch.bfloat16, (rows, HIDDEN)) for a in arenas]
+    readys = [region(a, lay, "ready", torch.int64, (WORLD,)) for a in arenas]
     kw = dict(max_tokens=max_tokens, experts_per_rank=EPR)
 
     errors = []
@@ -80,11 +86,13 @@ def run_case(max_tokens, live, seed):
             ys[p].copy_(outs[p])
             combine(peers, lay, recv[p][2], ys[p], rank=p, **kw)
         torch.cuda.synchronize()
+        pushed = []
         for s in range(WORLD):
             n = ids[s].shape[0]
             y = torch.full((max_tokens, HIDDEN), float("nan"), dtype=torch.bfloat16, device=dev)
             got = reduce(combs[s], ids[s], y, experts_per_rank=EPR)
             torch.cuda.synchronize()
+            pushed.append(got)
             ref = torch.zeros(n, HIDDEN, device=dev)
             for p in range(WORLD):
                 used = ((ids[s] >= p * EPR) & (ids[s] < (p + 1) * EPR)).any(dim=1, keepdim=True)
@@ -93,6 +101,26 @@ def run_case(max_tokens, live, seed):
                 errors.append(f"call {call}: rank {s}'s combined rows differ")
             if not y[n:].isnan().all():
                 errors.append(f"call {call}: rank {s}'s rows past its tokens were written")
+
+        # the same sums, pulled: phase is the barrier counter after this layer's
+        # dispatch barrier (2 on the first layer)
+        phase = 2 + call
+        for s in range(WORLD):
+            n = ids[s].shape[0]
+            readys[s][s + 1 :] = phase  # the ranks after s have not signalled yet
+            y = torch.full((max_tokens, HIDDEN), float("nan"), dtype=torch.bfloat16, device=dev)
+            ph = torch.full((1,), phase, dtype=torch.int64, device=dev)
+            got = combine_pull(peers, lay, ph, ids[s], y, rank=s, max_iters=MAX_ITERS, **kw)
+            torch.cuda.synchronize()
+            if not torch.equal(got, pushed[s]):
+                errors.append(f"call {call}: rank {s}'s pulled rows differ from the pushed ones")
+            if not y[n:].isnan().all():
+                errors.append(f"call {call}: rank {s}'s pulled rows past its tokens were written")
+            if ph.item() != phase:
+                errors.append(f"call {call}: rank {s}'s pull changed the phase")
+        for q in range(WORLD):
+            if not (readys[q] == phase).all():
+                errors.append(f"call {call}: rank {q}'s ready slots {readys[q].tolist()}, not {phase}")
 
     ok = not errors
     print(
