@@ -46,6 +46,17 @@ def sorted_sum(TOPK, N, output_padding_bytes=0, parts=1, has_count=False):
             return row
         return row + fx.Int64(fx.block_idx.y * part_cols)
 
+    def output_part(B, batch):
+        """The workgroup's part of token ``batch``'s output row, bounds-checked."""
+        B = fx.make_view(
+            at_first_column(B + fx.Int64(batch) * (N)), fx.make_layout(part_cols, 1)
+        )
+        return fx.rocdl.make_buffer_tensor(
+            B,
+            max_size=False,
+            num_records_bytes=fx.Int64(part_cols) * (B.dtype.width // 8),
+        )
+
     def sum_token(loc_ids, A, B):
         batch = fx.block_idx.x
         loc_ids += batch * TOPK
@@ -58,14 +69,7 @@ def sorted_sum(TOPK, N, output_padding_bytes=0, parts=1, has_count=False):
         copy_atom_b = fx.make_copy_atom(fx.rocdl.BufferCopy(copy_bits), B.dtype)
 
         col_tensor = fx.make_view(0, fx.make_layout(part_cols, 1))
-        B = fx.make_view(
-            at_first_column(B + fx.Int64(batch) * (N)), fx.make_layout(part_cols, 1)
-        )
-        B = fx.rocdl.make_buffer_tensor(
-            B,
-            max_size=False,
-            num_records_bytes=fx.Int64(part_cols) * (B.dtype.width // 8),
-        )
+        B = output_part(B, batch)
 
         token_ptrs = [
             at_first_column(
@@ -100,15 +104,7 @@ def sorted_sum(TOPK, N, output_padding_bytes=0, parts=1, has_count=False):
         copy_bits = 128
         copy_atom_b = fx.make_copy_atom(fx.rocdl.BufferCopy(copy_bits), B.dtype)
         col_tensor = fx.make_view(0, fx.make_layout(part_cols, 1))
-        B = fx.make_view(
-            at_first_column(B + fx.Int64(fx.block_idx.x) * (N)),
-            fx.make_layout(part_cols, 1),
-        )
-        B = fx.rocdl.make_buffer_tensor(
-            B,
-            max_size=False,
-            num_records_bytes=fx.Int64(part_cols) * (B.dtype.width // 8),
-        )
+        B = output_part(B, fx.block_idx.x)
         for dst, _ in fxh.all_copy_atoms(
             B, col_tensor, atom_bits=copy_bits, num_threads=num_threads
         ):
