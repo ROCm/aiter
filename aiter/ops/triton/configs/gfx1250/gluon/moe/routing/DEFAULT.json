@@ -1,5 +1,6 @@
 {
-  "8": {"decode": 1, "num_warps": 8, "R": 8, "nc64": false},
+  "8": {"fly": 8, "decode": 1, "num_warps": 8, "R": 8, "nc64": false},
+  "16": {"fly": 8, "decode": 2, "num_warps": 4, "R": 4, "sort_warps": 16},
   "128": {"decode": 2, "num_warps": 4, "R": 4, "sort_warps": 16},
   "256": {"decode": 2, "num_warps": 4, "R": 4, "sort_warps": 32},
   "1024": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 8, "cb": 64, "qpt": 4},

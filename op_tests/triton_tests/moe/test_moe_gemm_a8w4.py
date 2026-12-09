@@ -398,11 +398,13 @@ def test_routing_sigmoid_decode(n_tokens, ties):
     x = torch.randn((n_tokens, D), device=dev).to(torch.bfloat16)
     old = {"num_warps": 4, "R": 4, "min_rows": 1, "max_progs": 256, "min_progs": 16}
     outs = []
-    for cfg in (None, old):
+    fly = {"fly": 8, "num_warps": 8, "R": 8}  # the FlyDSL one-launch kernel, at every size it takes
+    for cfg in (None, old, fly):
         rd, *rest = routing_sigmoid(
             logits, 16, bias=bias, routed_scaling_factor=2.5, low_id_ties=True, hidden=x, config=cfg
         )
         ed = rd.expt_data
         outs.append([rd.gate_scal, rd.expt_hist, rd.topk_ids, ed.token_offs_raw, ed.token_offs_pad, ed.block_pid_map, *rest])
-    for a, b in zip(*outs):
-        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    for o in outs[1:]:
+        for a, b in zip(outs[0], o):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))

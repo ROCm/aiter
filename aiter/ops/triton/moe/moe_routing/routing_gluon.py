@@ -1,6 +1,7 @@
 """Gluon routing for gfx1250 (sigmoid scores, optional noaux_tc bias, flat top-k); no program waits on another.
-Up to 8 rows one launch (one routing workgroup), up to 256 two (top-k tiles, one-workgroup sort), up to 16384 three
-(top-k tiles, block counts, offsets + placement); the multi-workgroup look-back kernel above that.
+Up to 16 rows one launch (FlyDSL moe_routing_sigmoid_decode, config "fly"; the Gluon one-launch kernel up to 8),
+up to 256 two (top-k tiles, one-workgroup sort), up to 16384 three (top-k tiles, block counts, offsets + placement);
+the multi-workgroup look-back kernel above that.
 
 Drop-in for ``routing(logits, k, score_mode="sigmoid", bias=..., renorm=..., routed_scaling_factor=...,
 use_grouped_topk=..., num_expert_group=1, topk_group=1)``: same RoutingData / gather / scatter, bit for bit.
@@ -210,7 +211,27 @@ def routing_sigmoid(
         "BLOCK_M_LOG2": block_m_log2,
         "R": rows_tile,
     }
-    if decode:
+    # FlyDSL one-launch decode routing (one routing workgroup of cfg["fly"] waves, + one quant workgroup a row)
+    fly = cfg.get("fly", 0) if n_expts_tot % 128 == 0 and n_tokens <= _DECODE_MAX_TOKENS and tree == 0 else 0
+    # its loads are 16-byte vectors (8-byte for bf16 logits)
+    if logits.stride(0) % 4 or logits.data_ptr() % 16 or bias is not None and (bias.stride(0) != 1 or bias.data_ptr() % 16):
+        fly = 0
+    if hidden is not None and (hidden.stride(0) % 8 or hidden.data_ptr() % 16):
+        fly = 0
+    if fly:
+        from aiter.ops.flydsl.kernels.moe_routing_sigmoid_decode import build_routing_decode
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+        qd = hidden.shape[1] if hidden is not None else 0
+        ln = build_routing_decode(n_expts_tot, fly, max(32, _npow2(n_tokens)), logits.dtype == torch.bfloat16,
+                                  bias is not None, low_id_ties, float(routed_scaling_factor), block_m_log2,
+                                  hidden is not None, qd)
+        hq = (hidden.data_ptr(), hidden.stride(0), hidden_q.data_ptr(), hidden_s.data_ptr()) if qd else (0, 0, 0, 0)
+        _run_compiled(ln, logits.data_ptr(), logits.stride(0), bias.data_ptr() if bias is not None else 0,
+                      topk_ids.data_ptr(), hist.data_ptr(), token_offs_raw.data_ptr(), token_offs_pad.data_ptr(),
+                      block_pid_map.data_ptr(), kidx.data_ptr(), kscat.data_ptr(), gate_scal.data_ptr(), n_tokens,
+                      block_pid_map.shape[0], *hq, 1 + (n_tokens if qd else 0), torch.cuda.current_stream(device))
+    elif decode:
         dargs = head + (n_tokens, block_pid_map.shape[0])
         tail = dict(zip(("Hidden", "stride_h", "HiddenQ", "HiddenS", "QD", "QUANT_X"), qargs))
         meta = {**base_meta, "NUM_WARPS": num_warps, "MTP": _npow2(block_pid_map.shape[0]), "CAP": 64,
