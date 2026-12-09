@@ -57,6 +57,7 @@ def kernel_name(
     big_out=False,
     s16=False,
     preshuffle_b=False,
+    fence=False,
 ):
     family = "gemm_a8w8_ptpc_1w" if preshuffle_b else "gemm_a8w8_1w"
     return (
@@ -66,6 +67,7 @@ def kernel_name(
         + ("_i8" if int8 else "")
         + ("_bo" if big_out else "")
         + ("_s16" if s16 else "")
+        + ("_fn" if fence else "")
     )
 
 
@@ -83,12 +85,15 @@ def compile_gemm_a8w8_1wave(
     big_out: bool = False,
     s16: bool = False,
     preshuffle_b: bool = False,
+    fence: bool = False,
 ):
     """Launcher of the ``16 RT x 16 NI`` tile for one (N, K). Grid = ``ceil(N / (16 NI)) x ceil(M / (16 RT))``
     one-wave workgroups; the launch takes device addresses (a tensor argument ends the kernarg preload).
     ``int8``: A and B are signed INT8, else FP8. ``big_out``: C may pass 2 GiB (32-bit buffer offsets): a
     workgroup then stores through a descriptor of its own rows. ``s16``: the scales have the output's 16-bit
-    type, not fp32. ``preshuffle_b``: B is in the ``shuffle_weight`` (16, 16) layout.
+    type, not fp32. ``preshuffle_b``: B is in the ``shuffle_weight`` (16, 16) layout. ``fence``: a scheduling
+    barrier after the loads of each step and after its MFMAs, so the loads stay ``LA`` steps ahead of the MFMAs
+    that read them (for a grid the wrapper judges small enough).
     """
     if K % 128 or K <= 0:
         raise ValueError("a8w8 1-wave: need K % 128 == 0")
@@ -101,6 +106,7 @@ def compile_gemm_a8w8_1wave(
     if LA is None:
         LA = default_lookahead(RT, NI)
     SW = K // 128  # 128-K steps
+    fence = fence and SW > LA  # a K with no step to keep in flight has nothing to fence
     TILES = RT * NI
     U = LA + 1  # slots of the ring
     NBG = ceildiv(N, 16 * NI)
@@ -111,7 +117,7 @@ def compile_gemm_a8w8_1wave(
     # B: bytes between two steps, and between the two 64-K halves of a step
     w_step, w_half = (2048, 1024) if preshuffle_b else (128, 64)
     name = kernel_name(
-        RT, NI, LA, N, K, out_bf16, w_nt, a_nt, int8, big_out, s16, preshuffle_b
+        RT, NI, LA, N, K, out_bf16, w_nt, a_nt, int8, big_out, s16, preshuffle_b, fence
     )
     s_bytes = 2 if s16 else 4
     s_fx = (fx.BFloat16 if out_bf16 else fx.Float16) if s16 else fx.Float32
@@ -254,6 +260,8 @@ def compile_gemm_a8w8_1wave(
         slots = [None] * U
         for s in range_constexpr(min(LA, SW)):
             slots[s] = load_step(s)
+            if const_expr(fence):
+                rocdl.sched_barrier(0)
 
         def pack(acc, slots):
             flat = list(acc)
@@ -280,7 +288,12 @@ def compile_gemm_a8w8_1wave(
                 acc, slots = unpack(st[1:])
                 for j in range_constexpr(U):
                     slots[(j + LA) % U] = load_step(base + (j + LA))
+                    if const_expr(fence):
+                        # the scheduler would sink the lookahead loads next to the MFMAs that read them
+                        rocdl.sched_barrier(0)
                     compute_step(slots[j], acc)
+                    if const_expr(fence):
+                        rocdl.sched_barrier(0)
                 results = yield [fx.as_ir_value(base + U)] + pack(acc, slots)
             acc, slots = unpack(results[1:])
         cols = [n16[ni] * 16 + q16 * 4 for ni in range_constexpr(NI)]
@@ -304,10 +317,14 @@ def compile_gemm_a8w8_1wave(
         for s in range_constexpr(LOOP * U, SW):
             if const_expr(s + LA < SW):
                 slots[(s + LA) % U] = load_step(s + LA)
+                if const_expr(fence):
+                    rocdl.sched_barrier(0)
             if const_expr(s == SW - 1):
                 # the scales arrive under the last step's MFMAs
                 sa, sw = load_scales()
             compute_step(slots[s % U], acc)
+            if const_expr(fence and s < SW - 1):
+                rocdl.sched_barrier(0)
 
         # ---- scale and store: lane (q, r) holds C[row r, columns 4 q .. 4 q + 3] of each tile ----
         for ni in range_constexpr(NI):

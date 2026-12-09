@@ -24,11 +24,37 @@ BLOCK_K = 128  # one v_mfma_f32_16x16x128_f8f6f4 step, or two v_mfma_i32_16x16x6
 TILES = ((1, 1), (1, 2), (1, 4), (1, 8), (2, 2), (2, 4), (4, 2), (4, 4))
 _I32_MAX = 2**31
 _FP8 = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-# kernel name -> rows of an m-block, and (kernel name, preshuffled B, N, K, output dtype, device, single m-block,
-# scale dtype) -> (launcher, largest M of that launcher, int8 or None), of the launches this process has
+# kernel name -> (rows, columns) of a block, and (kernel name, preshuffled B, N, K, output dtype, device, grid
+# class, scale dtype) -> (launcher, largest M of that launcher, int8 or None), of the launches this process has
 # validated. launch_1wave serves them.
 _BLOCK_ROWS: dict = {}
 _LAUNCHES: dict = {}
+# The grids that run the kernel with its load / MFMA groups fenced (kernel ``fence``): a wave bound by how far
+# ahead its loads are issued gains, a wave bound by the loads the GPU serves pays for the fixed order. Fenced: at
+# most _FENCE_WGS workgroups, a tile of more than one 16x16 block, more than _FENCE_STEPS K steps, and for a
+# single m-block (every workgroup streams its own columns of B once) a B of at most _FENCE_B1 bytes.
+_FENCE_WGS = 1024
+_FENCE_STEPS = 8
+_FENCE_B1 = 100 << 20
+
+
+def _fenced(rt: int, ni: int, n_mb: int, nbg: int, N: int, K: int) -> bool:
+    """Whether the launch of ``n_mb`` m-blocks by ``nbg`` column blocks runs the fenced kernel."""
+    return (
+        n_mb * nbg <= _FENCE_WGS
+        and rt * ni > 1
+        and K > 128 * _FENCE_STEPS
+        and (n_mb > 1 or N * K <= _FENCE_B1)
+    )
+
+
+def _grid_class(n_mb: int, nbg: int) -> int:
+    """The launchers of one (tile, N, K): 0 one m-block, 1 more m-blocks on a grid of at most _FENCE_WGS
+    workgroups, 2 a larger grid (the other terms of ``_fenced`` are fixed by the tile, N and K).
+    """
+    if n_mb == 1:
+        return 0
+    return 1 if n_mb * nbg <= _FENCE_WGS else 2
 
 
 def kernel_name(
@@ -59,6 +85,34 @@ def parse_1wave_kernel_name(name: str) -> tuple[int, int, bool, bool] | None:
     if int8 and preshuffle_b:
         return None
     return block_m // 16, block_n // 16, int8, preshuffle_b
+
+
+def launcher_changes(kernel_name: str, N: int, K: int, low: int, high: int) -> list:
+    """The M in (low, high] at which a call of this tile runs another launcher than at M - 1. The launcher follows
+    the m-block count (the cache policy of B, the fence), and not monotonically: a fenced grid can lie between two
+    that are not. A prebuild that samples a tuned row's range visits these M (``aiter/aot/flydsl``).
+    """
+    tile = parse_1wave_kernel_name(kernel_name)
+    if tile is None or low >= high:
+        return []
+    rt, ni, _int8, preshuffle_b = tile
+    rows = 16 * rt
+    nbg = (N + 16 * ni - 1) // (16 * ni)
+
+    def variant(n_mb: int) -> tuple:
+        return (
+            n_mb == 1 and (preshuffle_b or K < 512),
+            not preshuffle_b and _fenced(rt, ni, n_mb, nbg, N, K),
+        )
+
+    first, top = (low + rows - 1) // rows, (high + rows - 1) // rows
+    changes, last = [], variant(first)
+    # the m-block counts at which a term of the variant can change
+    for n_mb in sorted({2, _FENCE_WGS // nbg + 1}):
+        if first < n_mb <= top and variant(n_mb) != last:
+            changes.append((n_mb - 1) * rows + 1)
+            last = variant(n_mb)
+    return changes
 
 
 def _big_out(rt: int, ni: int, M: int, N: int) -> bool:
@@ -95,6 +149,7 @@ def compile_1wave_gemm(
     big_out: bool = False,
     s16: bool = False,
     preshuffle_b: bool = False,
+    fence: bool = False,
 ):
     """Compile (and memoize) a 1-wave launcher for one (N, K)."""
     from .kernels.gemm_a8w8_1wave import compile_gemm_a8w8_1wave
@@ -111,6 +166,7 @@ def compile_1wave_gemm(
         big_out=big_out,
         s16=s16,
         preshuffle_b=preshuffle_b,
+        fence=fence,
     )
 
 
@@ -190,8 +246,11 @@ def flydsl_1wave_gemm_a8w8(
     w_nt = n_mb == 1 and (preshuffle_b or K < 512)
     a_nt = N <= 16 * ni
     big_out = _big_out(rt, ni, M, N)
+    nbg = (N + 16 * ni - 1) // (16 * ni)
+    # measured on row-major B only: a preshuffled B keeps the scheduler's order
+    fence = not preshuffle_b and _fenced(rt, ni, n_mb, nbg, N, K)
     launcher = compile_1wave_gemm.lazy(
-        N, K, rt, ni, int8, Out.dtype, w_nt, a_nt, big_out, s16, preshuffle_b
+        N, K, rt, ni, int8, Out.dtype, w_nt, a_nt, big_out, s16, preshuffle_b, fence
     )
     _run_compiled(
         launcher,
@@ -209,8 +268,17 @@ def flydsl_1wave_gemm_a8w8(
     # An AOT replay stands in for any arch: it keeps nothing. A launch whose C passes 2 GiB stays on this path.
     if os.environ.get("AITER_AOT_REPLAY") != "1" and not big_out:
         name = kernel_name(rt, ni, int8, preshuffle_b)
-        _BLOCK_ROWS[name] = 16 * rt
-        _LAUNCHES[name, preshuffle_b, N, K, Out.dtype, XQ.device, n_mb == 1, s_dtype] = (
+        _BLOCK_ROWS[name] = (16 * rt, 16 * ni)
+        _LAUNCHES[
+            name,
+            preshuffle_b,
+            N,
+            K,
+            Out.dtype,
+            XQ.device,
+            _grid_class(n_mb, nbg),
+            s_dtype,
+        ] = (
             launcher,
             min((_I32_MAX - 1) // K, (_I32_MAX - 1) // (2 * (N + 16 * ni))) - 16 * rt,
             torch.int8 if int8 else None,
@@ -222,17 +290,28 @@ def launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name, preshuffle_b) -> bo
     """Launch a call like one ``flydsl_1wave_gemm_a8w8`` has launched before (same tile, B layout, N, K, output
     dtype and device) and return True; False when the call needs the checked path. A small-M launch is host bound,
     so this repeats only the checks the launch depends on."""
-    block_rows = _BLOCK_ROWS.get(kernel_name)
+    block = _BLOCK_ROWS.get(kernel_name)
     x_shape = XQ.shape
     w_shape = WQ.shape
-    if block_rows is None or len(x_shape) != 2 or len(w_shape) != 2:
+    if block is None or len(x_shape) != 2 or len(w_shape) != 2:
         return False
+    block_rows, block_cols = block
     M, K = x_shape
     N = w_shape[0]
     device = XQ.device
     s_dtype = x_scale.dtype
+    n_mb = (M + block_rows - 1) // block_rows
     known = _LAUNCHES.get(
-        (kernel_name, preshuffle_b, N, K, Out.dtype, device, M <= block_rows, s_dtype)
+        (
+            kernel_name,
+            preshuffle_b,
+            N,
+            K,
+            Out.dtype,
+            device,
+            _grid_class(n_mb, (N + block_cols - 1) // block_cols),
+            s_dtype,
+        )
     )
     if known is None:
         return False
@@ -267,7 +346,7 @@ def launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name, preshuffle_b) -> bo
         w_scale.data_ptr(),
         Out.data_ptr(),
         M,
-        (M + block_rows - 1) // block_rows,
+        n_mb,
         current_stream_arg(device),
     )
     return True
