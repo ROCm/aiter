@@ -1011,6 +1011,29 @@ def compile_moe_gemm2(
                         items.append(items[0])
                     dst.store(Vec.from_elements(items, fx.Float32))
 
+                def fold_block(fragC, kb, scales, w_scales=None):
+                    # fragP, K block kb summed from zero, folded into fragC at
+                    # scales[n][kb] (times w_scales[kb]): one fma per value.
+                    for n in fx.range_constexpr(bs_n_reps):
+                        sc = scales[n][kb]
+                        if fx.const_expr(w_scales is not None):
+                            sc = sc * w_scales[kb]
+                        for m in fx.range_constexpr(bs_m_reps):
+                            part_v = fragP[None, m, n].load()
+                            if fx.const_expr(kb == 0):
+                                fragC[None, m, n].store(part_v * sc)
+                            else:
+                                acc_v = fragC[None, m, n].load()
+                                fragC[None, m, n].store(
+                                    Vec.from_elements(
+                                        [
+                                            fx.Float32(fx.fma(part_v[v], sc, acc_v[v]))
+                                            for v in fx.range_constexpr(4)
+                                        ],
+                                        fx.Float32,
+                                    )
+                                )
+
             def gemm_compute(fragW, fragPCS, fragC):
                 if fx.const_expr(block_scale):
                     w_scales = fragPCS.load()
@@ -1025,25 +1048,7 @@ def compile_moe_gemm2(
                                 frag_act[None, None, None, 0, k_tile],
                                 fragP,
                             )
-                        for n in fx.range_constexpr(bs_n_reps):
-                            sc = token_scales[n][kb] * w_scales[kb]
-                            for m in fx.range_constexpr(bs_m_reps):
-                                part_v = fragP[None, m, n].load()
-                                if fx.const_expr(kb == 0):
-                                    fragC[None, m, n].store(part_v * sc)
-                                else:
-                                    acc_v = fragC[None, m, n].load()
-                                    fragC[None, m, n].store(
-                                        Vec.from_elements(
-                                            [
-                                                fx.Float32(
-                                                    fx.fma(part_v[v], sc, acc_v[v])
-                                                )
-                                                for v in fx.range_constexpr(4)
-                                            ],
-                                            fx.Float32,
-                                        )
-                                    )
+                        fold_block(fragC, kb, token_scales, w_scales)
                     return
                 fragC.fill(0)
                 for k in fx.range_constexpr(nBK):
@@ -1271,25 +1276,7 @@ def compile_moe_gemm2(
                                 frag_act[None, None, None, 0, k],
                                 fragP,
                             )
-                        for n in fx.range_constexpr(bs_n_reps):
-                            sc = folded_scales[t // 2][n][kb]
-                            for m in fx.range_constexpr(bs_m_reps):
-                                part_v = fragP[None, m, n].load()
-                                if fx.const_expr(kb == 0):
-                                    fragC[t][None, m, n].store(part_v * sc)
-                                else:
-                                    acc_v = fragC[t][None, m, n].load()
-                                    fragC[t][None, m, n].store(
-                                        Vec.from_elements(
-                                            [
-                                                fx.Float32(
-                                                    fx.fma(part_v[v], sc, acc_v[v])
-                                                )
-                                                for v in fx.range_constexpr(4)
-                                            ],
-                                            fx.Float32,
-                                        )
-                                    )
+                        fold_block(fragC[t], kb, folded_scales[t // 2])
                     if fx.const_expr(kb + 1 < k_blocks):
                         publish_a_block(kb + 1)
                         fx.rocdl.sched_barrier(0)
