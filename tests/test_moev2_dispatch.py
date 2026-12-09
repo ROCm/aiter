@@ -2342,13 +2342,14 @@ def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
 
 def test_a8w4_leaves_legacy_small_m_gluon_calls_to_legacy(monkeypatch):
     from aiter.moev2.migration import a8w4, local
-    from aiter.moev2.segments import gluon_small_m
+    from aiter.moev2.segments import gluon_small_m, grouped_gfx1250
     from aiter.moev2.shapes import get_inter_dim
     from aiter.ops.flydsl.moe_common import GateMode
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(local, "get_gfx", lambda: "gfx950")
-    monkeypatch.delenv("AITER_USE_GROUPED_GEMM", raising=False)
+    monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx950")
+    for name in ("AITER_USE_GROUPED_GEMM", "GPU_ARCHS", "AITER_FORCE_GFX1250"):
+        monkeypatch.delenv(name, raising=False)
     gate_args = []
     gate_result = [True]
 
@@ -2380,6 +2381,8 @@ def test_a8w4_leaves_legacy_small_m_gluon_calls_to_legacy(monkeypatch):
         call = with_tokens(tokens)
         assert not a8w4.claims(call)
         assert a8w4.why_not(call) == "1- and 2-token a8w4 on legacy's Gluon path"
+        # The comm-fused runtime passes `_stage2_override`: legacy runs two stages.
+        assert a8w4.claims(call, stage2_override=True)
     assert a8w4.claims(with_tokens(3))
     assert len(gate_args) == 4  # 3 tokens returns before the legacy check
     args = gate_args[-1]
