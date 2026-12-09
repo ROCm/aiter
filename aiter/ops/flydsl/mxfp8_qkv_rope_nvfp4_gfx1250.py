@@ -73,10 +73,18 @@ _CHAIN_ROWS = {
     # of rotated cold calls, events): -1.9..-2.6 us to 32 rows, -1.0..-1.2 at 40-48.
     # Past 48 rows every head cluster re-reads the activation and the unfused chain
     # is faster (+1.3 us at 56 rows, +9 at 104-128).
+    # To 32 rows the 77 head clusters of 16 workgroups run 2 waves a workgroup (2
+    # K-waves of 2 column blocks): with 8 waves the 1232 workgroups do not all fit at
+    # once and the last clusters start after the first finish (the kernel's time does
+    # not change with the weights in cache at 16 rows). 33-48 rows: one 3-rank
+    # cluster a head, the activation by TDM, a rank's own K part kept in LDS. Against
+    # the previous rows (hipgraph of 16 cold weight copies, the activation rewritten
+    # before each call, interleaved rounds): -0.6 us at 8 rows, -1.0 at 16, -0.5 at
+    # 24, -0.3 at 32, -0.6 at 40-48.
     (64, 4, 4, K_DIM): [
-        (16, (16, 4, 4, 4, 1, 2, 2, 1, 1, 0)),
-        (32, (32, 1, 3, 8, 1, 2, 2, 1, 1, 0)),
-        (48, (48, 1, 3, 8, 1, 2, 2, 1, 1, 0)),
+        (16, (16, 4, 4, 2, 1, 1, 2, 1, 1, 0)),
+        (32, (32, 4, 4, 2, 1, 1, 2, 1, 1, 0)),
+        (48, (48, 1, 3, 8, 1, 2, 2, 2, 1, 1)),
     ],
 }
 MAX_TOKENS = max(r for rows in _CHAIN_ROWS.values() for r, _ in rows)

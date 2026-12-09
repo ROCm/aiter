@@ -145,7 +145,7 @@ def table_or_tp4_config(m, heads):
 CASES = [(m, TP4) for m in (1, 16, 33, 64, 80, 96, 100, 128, 150, 192)]
 CASES += [(m, TP4_CP) for m in (64, 96, 128)]
 CASES += [(m, TP2) for m in (8, 64, 96)]
-CASES += [(m, TP1) for m in (1, 8, 16, 33, 64, 80, 96, 128)]
+CASES += [(m, TP1) for m in (1, 8, 16, 24, 32, 33, 40, 48, 64, 80, 96, 128)]
 
 
 @pytest.mark.parametrize("m, heads", CASES)
@@ -213,7 +213,10 @@ def test_supported_follows_the_table(heads, opted_in, monkeypatch):
 def candidate_configs(m, heads):
     """Chain configs worth timing at m rows: one m-tile (or 64-row tiles past 96), ns 1,
     2 or 4 column splits, ks 2..4 K splits (3 fills more CUs at many heads), 4 / 6 / 8
-    K-waves (the legal ones), TDM staging from 49 rows as the TP4 rows do."""
+    K-waves (the legal ones), TDM staging from 49 rows as the TP4 rows do. Beside them
+    the shapes the TP1 rows took: 2 K-waves of 2 column blocks (2 waves a workgroup,
+    so 77 head clusters of 16 workgroups fit at once), and for one column split the
+    TDM activation with a rank's own K part kept in LDS."""
     from aiter.ops.flydsl.kernels.mxfp8_qkv_rope_nvfp4_gfx1250 import chain_config_error
 
     tiles = [t for t in (16, 32, 48, 64, 80, 96) if t >= m][:1] or [64]
@@ -224,6 +227,14 @@ def candidate_configs(m, heads):
             cfg = (tile_m, ns, ks, kw, 1, 2, 2, astage, 1, owner_keeps)
             if chain_config_error(*cfg[:8], k=K) is None:
                 out.append(cfg)
+    for tile_m, ns, ks in itertools.product(tiles, (2, 4), (2, 4)):
+        cfg = (tile_m, ns, ks, 2, 1, 1, 2, 1, 1, 0)
+        if chain_config_error(*cfg[:8], k=K) is None:
+            out.append(cfg)
+    for tile_m, ks, kw in itertools.product(tiles, (3, 4), (4, 8)):
+        cfg = (tile_m, 1, ks, kw, 1, 2, 2, 2, 1, 1)
+        if tile_m <= 48 and chain_config_error(*cfg[:8], k=K) is None:
+            out.append(cfg)
     tp4 = table_or_tp4_config(m, heads)
     if tp4 is not None and tp4 not in out:
         out.append(tuple(tp4))
