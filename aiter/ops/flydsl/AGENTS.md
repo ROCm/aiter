@@ -43,7 +43,7 @@ version below.
   `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the JIT path, and the
   first such miss logs a warning saying why. A build prebuilds nothing unless
   asked (`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`, `..._MOE=1`, `..._GEMM=1`): a
-  GEMM call, a fused-MoE call or a MegaMoE instance replays its own call signature at its first call
+  GEMM call, a fused-MoE call or a MegaMoE instance replays its own call signature at its first launch that finds no entry (the instance: when it is made)
   (`call_warm_up.replayed_entry` on the entry, `aiter/aot/flydsl/call_replay.py`; a new public
   entry that launches FlyDSL kernels is added to `call_warm_up.ENTRIES` and wrapped), and the replay of another
   op is listed there with the caches it fills (`WARM_UP_MODULES`), and the

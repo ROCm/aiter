@@ -1382,12 +1382,19 @@ class FlyDSLAotCache:
             if prebuild:
                 found = self._find_or_build(make_exe, args, out_dir, sym, digest)
             else:
-                # AITER_FLYDSL_AOT_STRICT=1 inside a warmed-up entry call: a
-                # miss is a kernel its warm-up did not build.
-                from .call_warm_up import check_launch
+                # The entry call this launch is part of (a GEMM, a fused MoE:
+                # ``call_warm_up.replayed_entry``) is warmed up here, where a
+                # launch first misses an entry: its replay builds the
+                # entries of that call at every token count.
+                from .call_warm_up import check_launch, warm_up_launch
 
-                check_launch(f"{self.name} {key!r}", "AOT cache miss of")
-                found = self._launch_build(make_exe, args, out_dir, sym, digest)
+                if warm_up_launch() is not None:
+                    found = self._find(out_dir, digest, args)
+                if found is None:
+                    # AITER_FLYDSL_AOT_STRICT=1 inside a warmed-up entry
+                    # call: a miss is a kernel its warm-up did not build.
+                    check_launch(f"{self.name} {key!r}", "AOT cache miss of")
+                    found = self._launch_build(make_exe, args, out_dir, sym, digest)
         elif _MODE == "verify":
             self._verify(make_exe(), args, sym, found)
         if fly_env.compile.compile_only:

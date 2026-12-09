@@ -96,9 +96,10 @@ def has_device_rows(tuned_file: str, gfx: str, cu_num: int) -> bool:
 
 
 def replayed_entry(name: str):
-    """``call_warm_up.replayed_entry`` for a GEMM entry: its first call of a
-    process with a call signature builds, before it launches, the FlyDSL
-    kernels that call can launch at any M (``aiter/ops/flydsl/call_warm_up.py``;
+    """``call_warm_up.replayed_entry`` for a GEMM entry: the first launch of a
+    process that finds no entry, inside a call with a call signature, builds
+    the FlyDSL kernels that call can launch at any M before it launches
+    (``aiter/ops/flydsl/call_warm_up.py``;
     ``AITER_FLYDSL_AOT_WARM_UP=0`` or ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``
     turn it off). Without FlyDSL (it is optional on some installs) there is
     no kernel to warm up, and the entry is left as it is."""

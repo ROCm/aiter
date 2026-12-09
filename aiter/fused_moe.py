@@ -325,9 +325,9 @@ def get_topk_valid_mask(
     return expert_mask[topk_ids]
 
 
-# The first call of a call signature (every argument but the token count)
-# builds the FlyDSL kernels of that call at every token count before it
-# launches (aiter/ops/flydsl/call_warm_up.py).
+# The first launch of a call signature (every argument but the token count)
+# that finds no entry builds the FlyDSL kernels of that call at every token
+# count before it launches (aiter/ops/flydsl/call_warm_up.py).
 @replayed_entry("fused_moe")
 @drop_presort_after
 def fused_moe(

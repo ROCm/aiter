@@ -337,6 +337,18 @@ def capture(name, m0, out):
     call_warm_up._enabled = lambda entry: True
     call_warm_up._device_info = lambda: (("arch", ARCH), ("cu_num", CU), ("name", NAME))
     call_warm_up.warm_up_call = lambda sig, on=False: seen.append(sig) or "captured"
+    # A function entry is warmed up where a launch of its call misses an
+    # entry, which no launch of a dry run does: the outermost entry call is
+    # noted here and its signature made after it.
+    frames = []
+
+    class Noting(type(call_warm_up._local)):
+        def __setattr__(self, name, value):
+            if name == "call" and value is not None and value[0] is None:
+                frames.append(value)
+            super().__setattr__(name, value)
+
+    call_warm_up._local = Noting()
     with aot_cache.requested_entries():
         if name.startswith("mega_"):
             with dry_run(ARCH, CU, name=NAME), mega_context():
@@ -347,6 +359,8 @@ def capture(name, m0, out):
             ), moe._without_device_queries():
                 fn, kw = scenario(name, m0)
                 fn(**kw)
+    if not seen:
+        call_warm_up._settle_call(*frames[0][1:4])
     assert seen, "no signature captured"
     sig = seen[0]
     with open(out, "wb") as f:

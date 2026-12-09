@@ -5,10 +5,11 @@
 
 The public entries that pick and launch FlyDSL kernels (the fused-MoE
 entries, the GEMMs, ``MegaMoEV2``; :data:`ENTRIES`) are wrapped by
-:func:`replayed_entry`. The first call of a process with a given *call
-signature* builds, before it launches anything, the AOT entries that call
-can launch at any token count, and later calls with that signature go
-straight on::
+:func:`replayed_entry`. The first launch of a process that finds no entry
+on disk inside a call with a given *call signature* builds, before it
+launches anything, the AOT entries that call can launch at any token count
+(a ``MegaMoEV2`` instance: when it is made), and later calls with that
+signature find them::
 
     signature = every argument of the call, the token count M left out
               + the device (arch, CU count, name) and the EP world size
@@ -39,19 +40,21 @@ replays nothing.
 
 A call is settled when its signature is, or when the replay of a settled
 signature made that very call (:func:`covers`). Every launch passes the
-wrapper, so a settled call is told by its arguments as they were passed,
-without making its signature again (:func:`_fits`).
+wrapper, so the wrapper only notes the call for the thread (a frame: its
+arguments as they were passed), and reads nothing of it. The signature is
+made where a launch is about to build: at a miss of the AOT cache, or a
+trace on the JIT path (:func:`warm_up_launch`). A call whose kernels are
+loaded or on disk, or that launches no FlyDSL kernel, never makes one.
 
 ``AITER_FLYDSL_AOT_STRICT=1``: a FlyDSL kernel that is still built (an AOT
 miss), traced or compiled (the JIT path) while such an entry runs, after
-its warm-up, raises :class:`StrictCompileError`, naming the kernel and the
+its warm-up (which that miss asks for, if no launch of the call did), raises :class:`StrictCompileError`, naming the kernel and the
 call signature. For validation; off by default.
 """
 
 from __future__ import annotations
 
 import contextlib
-import contextvars
 import dataclasses
 import enum
 import functools
@@ -61,13 +64,11 @@ import inspect
 import json
 import logging
 import math
-import operator
 import os
 import pickle
 import select
 import subprocess
 import threading
-import weakref
 from pathlib import Path
 
 logger = logging.getLogger("aiter")
@@ -456,8 +457,7 @@ def _tensor_spec_of(
     token_pad,
     lead,
 ) -> TensorSpec:
-    """The spec of a tensor of these properties: made once (each launch of
-    an entry asks for the specs of its tensors)."""
+    """The spec of a tensor of these properties: made once."""
     # Innermost first: a dimension is dense if its stride is the extent of
     # those inside it, which then holds for any size of the token dimension.
     # A dimension of size 1 has no stride of its own (a tensor of one token
@@ -504,8 +504,7 @@ def _torch_spec(value, token):
 
 
 # The spec of a value by its exact type, for the types an entry call passes
-# most (each launch of an entry asks for the spec of every argument);
-# :func:`_spec_of` adds a tensor or an enum type when it meets one.
+# most; :func:`_spec_of` adds a tensor or an enum type when it meets one.
 _BY_TYPE = {
     type(None): _same,
     str: _same,
@@ -651,7 +650,8 @@ def _canonical(value):
 
 class _Binder:
     """Binds a call to every parameter of the entry, defaults applied, by
-    name: fast enough for every launch (``inspect.Signature.bind`` is not)."""
+    name (``inspect.Signature.bind`` raises on a call the entry would
+    itself refuse, and costs more)."""
 
     def __init__(self, fn, skip_self: bool):
         sig = inspect.signature(fn)
@@ -947,12 +947,24 @@ _settled: dict = {}
 _replayed: list = []
 # The function each entry's wrapper wraps, by entry name (``target_of``).
 _wrapped: dict = {}
-# The entry call this thread is inside of: inner entries are part of it.
-_local = threading.local()
-# The signature of the entry call under way, for StrictCompileError.
-_current: contextvars.ContextVar = contextvars.ContextVar(
-    "flydsl_call_signature", default=None
-)
+
+
+class _Local(threading.local):
+    """Of a thread: ``call``, the innermost entry call it is inside of (a
+    frame: [the frame of the call around it, the entry's (name, Entry,
+    binder), args, kwargs, what its warm-up came to]; a warmed-up
+    instance's constructor or method has ``_CONSTRUCTOR`` or None for the
+    entry, and its signature); ``busy``, while it settles one."""
+
+    call = None
+    busy = False
+
+
+_local = _Local()
+# What a frame's warm-up came to, once a launch asked: this, or the settled
+# signature of the call (None until a launch asks).
+_NOT_WARMED_UP = object()
+_CONSTRUCTOR = ("an instance", None, None)
 # What strict mode found, also where the error raised was caught on the way.
 _violations: list = []
 _reported_unreplayable: set = set()
@@ -968,10 +980,58 @@ def violations() -> list:
     return list(_violations)
 
 
-def check_launch(kernel: str, what: str) -> None:
+def warm_up_launch(settle: bool = True):
+    """Called where a launch is about to build, trace or compile a kernel
+    (it found no entry on disk): warm up the entry call this thread is
+    inside of, and return the signature of that warmed-up call (None: the
+    launch is part of no warmed-up call, and builds what it misses). The
+    entries a replay built are on disk when this returns.
+
+    The outermost entry call that warms up is the one replayed; one that
+    does not (the warm-up off, skipped or failed, a call no signature can be
+    made of) leaves the calls it makes theirs. A method of a warmed-up
+    instance comes after the entry calls it makes (which warm themselves
+    up). Each call is asked once.
+    ``settle=False`` only reads what the calls came to (for a caller that
+    holds a lock a replay would wait for). Nothing raises."""
+    frame = _local.call
+    if frame is None:
+        return None
+    if frame[0] is None:
+        frames = (frame,)
+    else:
+        calls, methods = [], []
+        while frame is not None:
+            (methods if frame[1] is None else calls).append(frame)
+            frame = frame[0]
+        frames = (*reversed(calls), *methods)  # the outermost call first
+    for frame in frames:
+        state = frame[4]
+        if state is None:
+            if not settle or _local.busy:
+                continue
+            _local.busy = True
+            try:
+                state = _settle_call(*frame[1:4])
+            except Exception as error:  # noqa: BLE001  the launch goes on without it
+                logger.debug(
+                    f"FlyDSL AOT warm-up of a {frame[1][0]} call failed: "
+                    f"{type(error).__name__}: {error}"
+                )
+                state = _NOT_WARMED_UP
+            finally:
+                _local.busy = False
+            frame[4] = state
+        if state is not _NOT_WARMED_UP:
+            return state
+    return None
+
+
+def check_launch(kernel: str, what: str, settle: bool = True) -> None:
     """Called where a launch is about to build (or trace, or compile) a
-    kernel: under ``AITER_FLYDSL_AOT_STRICT=1`` inside an entry call, raise."""
-    signature = _current.get()
+    kernel, after :func:`warm_up_launch` and another look at the disk: under
+    ``AITER_FLYDSL_AOT_STRICT=1`` inside a warmed-up entry call, raise."""
+    signature = warm_up_launch(settle)
     if signature is None or not strict():
         return
     _violations.append((kernel, signature))
@@ -981,14 +1041,21 @@ def check_launch(kernel: str, what: str) -> None:
     )
 
 
+_hook_lock = threading.Lock()
+
+
 def _install_compile_hook() -> None:
-    """Strict mode also watches FlyDSL's own trace and compile, which
-    kernels that go through no AOT cache reach: a trace at each process's
-    first launch (FlyDSL's cache holds what the replay compiled, not the
-    trace), a compile on a miss of FlyDSL's cache."""
-    if getattr(_install_compile_hook, "done", False):
-        return
-    _install_compile_hook.done = True
+    """FlyDSL's own trace and compile, which kernels that go through no AOT
+    cache reach (and a launch that builds an entry), are launches that
+    build: a trace warms the entry call up first (its replay compiles the
+    kernel into FlyDSL's cache, which the trace then finds), and strict
+    mode refuses both inside a warmed-up call (a trace at each process's
+    first launch: FlyDSL's cache holds what the replay compiled, not the
+    trace; a compile on a miss of FlyDSL's cache)."""
+    with _hook_lock:
+        if getattr(_install_compile_hook, "done", False):
+            return
+        _install_compile_hook.done = True
     try:
         from flydsl.compiler import jit_function
         from flydsl.utils import env as fly_env
@@ -998,8 +1065,10 @@ def _install_compile_hook() -> None:
     original = compiler.compile
 
     def compile(cls, asm, *, func_name, config):
-        if not fly_env.compile.compile_only:
-            check_launch(func_name, "JIT compile of")
+        # Under FlyDSL's lock of the artifact, which a replay that compiles
+        # it waits for: the trace before it asked for the warm-up.
+        if _local.call is not None and not fly_env.compile.compile_only:
+            check_launch(func_name, "JIT compile of", settle=False)
         return original(asm, func_name=func_name, config=config)
 
     compiler.compile = classmethod(compile)
@@ -1007,7 +1076,7 @@ def _install_compile_hook() -> None:
 
     @functools.wraps(trace)
     def traced(self, *args, **kwargs):
-        if not fly_env.compile.compile_only:
+        if _local.call is not None and not fly_env.compile.compile_only:
             func = getattr(self, "func", None)
             check_launch(getattr(func, "__qualname__", repr(self)), "JIT trace of")
         return trace(self, *args, **kwargs)
@@ -1248,410 +1317,107 @@ def _serve(command: list, env: dict, log: Path, timeout: float):
 
 
 @contextlib.contextmanager
-def _inside(signature):
-    token = _current.set(signature)
+def _inside(signature, site=None):
+    """Run as part of the warmed-up call of ``signature`` (a method of a
+    warmed-up instance; ``site=_CONSTRUCTOR``: its constructor): strict mode
+    holds the launches under it to it."""
+    outer = _local.call
+    _local.call = [outer, site, None, None, signature]
     try:
         yield
     finally:
-        _current.reset(token)
+        _local.call = outer
 
 
-# --- A settled call, told by its arguments as they were passed -----------
+# --- An entry call ---------------------------------------------------------
 #
-# Every launch of an entry passes here. A call whose signature is settled is
-# told without making the signature again (some tens of microseconds, at
-# every call of a small batch): by a *plan*, the arguments of a settled call
-# as they were passed, each with what to hold the next call's to:
-#
-#   a scalar (None, bool, int, float, str, an enum, a dtype): the same value;
-#   a tensor without a token dimension (a weight, a scale, a mask): the same
-#     object of the same shape and dtype, or else one of the same properties
-#     as the signature holds them; and the same attributes;
-#   a tensor of M rows: a plain dense one (contiguous, 16-byte aligned, no
-#     attribute), of the same dtype and inner shape, of the call's M rows
-#     (or as many as its padding makes of them);
-#   a hook the replay stands in for (``Entry.stand_ins``): one that is set.
-#
-# A call with anything else (a strided activation, a list, a tensor
-# attribute that is no plain value) has no plan and makes its signature at
-# every call.
-#
-# A model passes the same weights, scales and scalars at every call, and
-# other activations. So the plans of an entry are filed by the identity of
-# what is fixed in them (``_Way.by_identity``): a call whose fixed arguments
-# are the very objects of a settled call has only its token tensors'
-# shape, dtype and layout compared (``_tokens_fit``), which is what a launch
-# costs here (a microsecond or two). Every ``_VERIFY_EVERY`` such calls, and
-# for a call with other objects (a weight viewed anew, a scalar computed
-# anew), the whole plan is compared (``_fits``): that tells a weight whose
-# attributes or shape changed in place.
-
-_MAX_PLANS = 256  # of one entry and way of passing its arguments
-_MAX_ALIASES = 8  # sets of other objects one plan is filed under
-_VERIFY_EVERY = 64
-_SCALARS = (type(None), bool, int, float, str, bytes)
-_MISSING = object()
-# What `_enter` answers while the warm-up is off, and for how many calls of
-# the entry that is not asked again (asking reads the environment).
-_OFF = (None, False, True)
-_ASK_AGAIN_AFTER = 1024
+# Every launch of an entry passes its wrapper, so the wrapper does nothing
+# but note the call (a frame of the thread: the arguments as they were
+# passed, nothing read of them). What the call is, whether it is warmed up
+# and by which signature is asked only where it matters: at a launch that
+# finds no entry on disk and would build one (``FlyDSLAotCache._resolve``),
+# or that traces a kernel on the JIT path (``_install_compile_hook``). That
+# launch makes the signature of the call it is part of, warms it up
+# (``warm_up_call``: once per process and signature) and looks again. A call
+# whose kernels are all there (loaded in this process, or on disk), or that
+# launches no FlyDSL kernel at all, never asks.
 
 
-def _tensor_props(tensor) -> tuple:
-    """What a signature holds of a tensor without a token dimension."""
-    address = tensor.data_ptr()
-    return (
-        type(tensor),
-        tensor.shape,
-        tensor.stride(),
-        tensor.dtype,
-        tensor.device.type,
-        _ALIGN if not address else min(_ALIGN, address & -address),
-        tensor.requires_grad,
-    )
-
-
-def _plain_attrs(tensor) -> tuple | None:
-    """(how many attributes a tensor has, those of them a signature holds),
-    or None where one of those is no plain value (a plan compares them at
-    every call, and keeps them)."""
-    extra = getattr(tensor, "__dict__", None) or {}
-    attrs = dict(_attrs(extra))
-    for value in attrs.values():
-        items = value if type(value) is tuple else (value,)
-        if not all(isinstance(item, _SCALARS) for item in items):
-            return None
-    return len(extra), attrs
-
-
-def _rows(shape, lead: int) -> int:
-    return shape[0] if lead == 1 else math.prod(shape[:lead])
-
-
-def _plan(values, specs, m: int | None) -> tuple | None:
-    """The plan of a settled call of ``values`` (``specs``: theirs in its
-    signature) at M = ``m``, or None where one of them has none: (the
-    argument M is read from and its leading dimensions, the checks)."""
-    import torch
-
-    checks, source = [], None
-    for at, (value, spec) in enumerate(zip(values, specs)):
-        if isinstance(spec, StandIn):
-            checks.append((3, None, None, None))
-        elif isinstance(value, torch.Tensor):
-            attrs = _plain_attrs(value)
-            if not isinstance(spec, TensorSpec) or attrs is None:
-                return None  # normalized or opaque
-            if spec.token_dim is None:
-                checks.append((1, weakref.ref(value), _tensor_props(value), attrs))
-            elif (
-                spec.token_dim == 0
-                and value.is_contiguous()
-                and spec.align == _ALIGN
-                and not attrs[0]
-                and not value.requires_grad
-                and value.device.type in ("cuda", "cpu")
-            ):
-                shape = value.shape
-                dense = (type(value), value.dtype, shape[spec.lead :], value.is_cuda)
-                checks.append((2, dense, spec.lead, spec.token_pad))
-                if source is None and _rows(shape, spec.lead) == m:
-                    source = (at, spec.lead)
-            else:
-                return None
-        elif (
-            isinstance(value, _SCALARS)
-            or isinstance(spec, (EnumSpec, tuple))
-            and (isinstance(spec, EnumSpec) or spec[0] == "torch")
-        ):
-            if value != value:  # NaN: equal to nothing
-                return None
-            checks.append((0, value, type(value), None))
-        else:
-            return None
-    if source is None:
-        source = (0, 0)  # no token argument: M is nothing the checks read
-    return (*source, tuple(checks))
-
-
-def _fits(plan: tuple, values) -> bool:
-    """Whether a call of ``values`` is the settled call of the plan. (This
-    runs at every launch: some microseconds.)"""
-    at, lead, checks = plan
-    m = 0
-    if lead:
-        shape = getattr(values[at], "shape", ())
-        if len(shape) < lead:
-            return False
-        m = shape[0] if lead == 1 else math.prod(shape[:lead])
-    for value, (kind, a, b, c) in zip(values, checks):
-        if kind == 0:
-            if value is not a and (type(value) is not b or value != a):
-                return False
-        elif kind == 1:
-            # The settled call's own tensor (a weight a model passes at
-            # every call), or one like it.
-            if a() is value:
-                if value.shape != b[1] or value.dtype is not b[3]:
-                    return False
-            elif type(value) is not b[0] or _tensor_props(value) != b:
-                return False
-            extra = getattr(value, "__dict__", None)
-            if extra or c[0]:
-                if extra is None or len(extra) != c[0]:
-                    return False
-                for name, attr in c[1].items():
-                    now = extra.get(name, _MISSING)
-                    if now is not attr and (type(now) is not type(attr) or now != attr):
-                        return False
-        elif kind == 3:
-            if value is None:
-                return False
-        else:
-            cls, dtype, rest, cuda = a
-            if type(value) is not cls:
-                return False
-            shape = value.shape
-            rows = shape[0] if b == 1 and len(shape) else math.prod(shape[:b])
-            if (
-                len(shape) != b + len(rest)
-                or rows != (m if c == 1 else -(-m // c) * c)
-                or shape[b:] != rest
-                or value.dtype is not dtype
-                or not value.is_contiguous()
-                or value.data_ptr() & (_ALIGN - 1)
-                or value.requires_grad
-                or value.is_cuda is not cuda
-                or getattr(value, "__dict__", None)
-            ):
-                return False
-    return True
-
-
-def _token_checks(plan: tuple) -> tuple:
-    """What :func:`_tokens_fit` reads of a plan: where M is read from, and
-    each token tensor's (index, class, dtype, inner shape, leading
-    dimensions, padding), each hook's (index, None)."""
-    at, lead, checks = plan
-    tokens = []
-    for index, (kind, a, b, c) in enumerate(checks):
-        if kind == 2:
-            tokens.append((index, a[0], a[1], a[2], b, c))
-        elif kind == 3:
-            tokens.append((index, None, None, None, 0, 0))
-    return at, lead, tuple(tokens)
-
-
-def _tokens_fit(tokens: tuple, values) -> bool:
-    """:func:`_fits` for a call whose fixed arguments are the settled
-    call's own objects: its token tensors' shape, dtype and layout
-    (``tokens``: :func:`_token_checks`). (This runs at every launch.)"""
-    at, lead, checks = tokens
-    m = 0
-    if lead:
-        shape = getattr(values[at], "shape", ())
-        if len(shape) < lead:
-            return False
-        m = shape[0] if lead == 1 else math.prod(shape[:lead])
-    for index, cls, dtype, rest, lead, pad in checks:
-        value = values[index]
-        if cls is None:
-            if value is None:
-                return False
-            continue
-        if type(value) is not cls:
-            return False
-        shape = value.shape
-        rows = shape[0] if lead == 1 and len(shape) else math.prod(shape[:lead])
-        if (
-            len(shape) != lead + len(rest)
-            or rows != (m if pad == 1 else -(-m // pad) * pad)
-            or shape[lead:] != rest
-            or value.dtype is not dtype
-            or not value.is_contiguous()
-            or value.data_ptr() & (_ALIGN - 1)
-        ):
-            return False
-    return True
-
-
-class _Way:
-    """The settled calls of an entry whose arguments are passed one way
-    (so many positionally, these by keyword): their plans, as records
-    [plan, signature, held to strict mode, calls until it is compared whole
-    again, sets of objects it is filed under, its token checks], and those
-    records by the identity of their fixed arguments (the arguments at
-    ``fixed``)."""
-
-    __slots__ = ("fixed", "pick", "plans", "by_identity", "_refs")
-
-    def __init__(self, plan: tuple):
-        self.fixed = tuple(at for at, check in enumerate(plan[2]) if check[0] < 2)
-        # The fixed arguments of a call, as a tuple.
-        if len(self.fixed) > 1:
-            self.pick = operator.itemgetter(*self.fixed)
-        else:
-            self.pick = lambda values, fixed=self.fixed: tuple(
-                values[at] for at in fixed
-            )
-        self.plans: list = []
-        self.by_identity: dict = {}
-        self._refs: dict = {}
-
-    def identity(self, values) -> tuple:
-        return tuple(map(id, self.pick(values)))
-
-    def settled(self, values):
-        """The record of the settled call ``values`` are a call of, or
-        None."""
-        record = self.by_identity.get(tuple(map(id, self.pick(values))))
-        if record is not None:
-            record[3] -= 1
-            if record[3] >= 0:
-                if _tokens_fit(record[5], values):
-                    return record
-            elif _fits(record[0], values):
-                record[3] = _VERIFY_EVERY
-                return record
-            else:  # changed in place since
-                self.forget(record)
-        for record in self.plans:
-            if _fits(record[0], values):
-                self.file(record, values)
-                return record
-        return None
-
-    def add(self, plan: tuple, signature, held: bool, values) -> None:
-        if len(self.plans) >= _MAX_PLANS:
-            self.forget(self.plans[0])  # the oldest makes room
-        record = [plan, signature, held, _VERIFY_EVERY, 0, _token_checks(plan)]
-        self.plans.append(record)
-        self.file(record, values)
-
-    def file(self, record: list, values) -> None:
-        """File ``record`` under the fixed arguments of ``values``, while
-        they live: an object's identity is another's once it is gone."""
-        if record[4] >= _MAX_ALIASES or self.fixed != tuple(
-            at for at, check in enumerate(record[0][2]) if check[0] < 2
-        ):
-            return  # a caller of new objects at every call, or other tokens
-        identity = self.identity(values)
-        by_identity, refs = self.by_identity, self._refs
-
-        def gone(_ref, identity=identity):
-            by_identity.pop(identity, None)
-            refs.pop(identity, None)
-
-        # A tensor is watched; a scalar (an enum, a dtype) is kept.
-        checks = record[0][2]
-        refs[identity] = [
-            weakref.ref(values[at], gone) if checks[at][0] == 1 else values[at]
-            for at in self.fixed
-        ]
-        by_identity[identity] = record
-        record[4] += 1
-
-    def forget(self, record: list) -> None:
-        self.plans.remove(record)
-        for identity in [k for k, v in self.by_identity.items() if v is record]:
-            del self.by_identity[identity]
-            self._refs.pop(identity, None)
-
-
-def _enter(name: str, entry: Entry, binder: _Binder, plans: dict, args, kwargs):
-    """An entry call no plan tells: (its signature, warmed up; whether its
-    launches are held to strict mode; whether the warm-up is off). The
-    signature is None where this call is not warmed up (the warm-up off,
-    skipped or failed, under torch.compile, or a call the signature cannot
-    be made of)."""
+def _settle_call(site: tuple, args: tuple, kwargs: dict):
+    """What the warm-up of the entry call (``site``: the entry's name, Entry
+    and binder) comes to: its settled signature (its own, or the one whose
+    replay made this call: ``covers``), or ``_NOT_WARMED_UP`` (the warm-up
+    off, skipped or failed, under torch.compile, or a call the signature
+    cannot be made of)."""
     import torch
 
     from . import aot_warm_up
 
-    if not _enabled(entry):
-        return _OFF
+    name, entry, binder = site
+    if not _enabled(entry) or torch.compiler.is_compiling():
+        return _NOT_WARMED_UP
     try:
-        if torch.compiler.is_compiling():
-            return None, False, False
         signature = capture(name, entry, binder.bind(args, kwargs))
     except Exception as error:  # noqa: BLE001  the call goes on without it
         logger.debug(f"FlyDSL AOT warm-up: no signature of a {name} call: {error}")
-        return None, False, False
+        return _NOT_WARMED_UP
     outcome = warm_up_call(signature, on=True)
-    if outcome is None or outcome == aot_warm_up.OFF:
-        return None, False, False  # not settled: a later call asks again
-    # The settled signature this call is one of, which may leave open less
-    # than the call's own (``covers``): the plan holds the next call to it.
-    m, signature = signature.m, (_known(signature) or (signature,))[0]
-    specs = dict(signature.args)
     if outcome not in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
-        # Not warmed up (skipped, no job, failed): nothing to hold its
-        # launches to in strict mode.
-        signature = None
-    held = signature is not None and strict()
-    try:
-        values = (*args, *kwargs.values())
-        names = (*binder.positional[: len(args)], *kwargs)
-        plan = _plan(values, [specs.get(n) for n in names], m)
-    except Exception:  # noqa: BLE001  no plan: the signature is made each call
-        plan = None
-    if plan is not None:
-        way = plans.setdefault((len(args), *kwargs), _Way(plan))
-        way.add(plan, signature, held, values)
-    return signature, held, False
+        # Not warmed up (off, skipped, no job, failed, COMPILE_ONLY): nothing
+        # to hold its launches to in strict mode.
+        return _NOT_WARMED_UP
+    return (_known(signature) or (signature,))[0]
 
 
 def replayed_entry(name: str):
-    """Make the function ``ENTRIES[name]`` names warm its calls up. The
-    outermost warmed-up entry call of a thread is the one replayed; those it
-    makes are part of it. (Strict mode is read when a call settles.)"""
+    """Make the function ``ENTRIES[name]`` names warm its calls up: a launch
+    under it that finds no entry (:func:`warm_up_launch`) replays the call.
+    An instance entry (``kind="instance"``: a constructor, once per model)
+    is warmed up when it is called, before the instance is made."""
     entry = ENTRIES[name]
     instance = entry.kind == "instance"
 
     def wrap(fn):
-        binder = _Binder(fn, skip_self=instance)
-        plans: dict = {}  # how a call passes its arguments -> its _Way
-        off = [0]  # calls left until the switches are read again
+        site = (name, entry, _Binder(fn, skip_self=instance))
 
-        @functools.wraps(fn)
-        def call(*args, **kwargs):
-            # The replay process itself, and a call inside an entry's, only
-            # pay these tests.
-            if not _ACTIVE or getattr(_local, "depth", 0):
-                return fn(*args, **kwargs)
-            if off[0]:
-                off[0] -= 1
-                return fn(*args, **kwargs)
-            rest = args[1:] if instance else args
-            signature = held = None
-            try:
-                way = plans.get((len(rest), *kwargs))
-                record = way and way.settled((*rest, *kwargs.values()))
-                if record:
-                    signature, held = record[1], record[2]
-                else:
-                    signature, held, is_off = _enter(
-                        name, entry, binder, plans, rest, kwargs
-                    )
-                    if is_off:
-                        off[0] = _ASK_AGAIN_AFTER
-            except Exception as error:  # noqa: BLE001  the call goes on without it
-                logger.debug(f"FlyDSL AOT warm-up of a {name} call: {error}")
-                signature = held = None
-            if signature is None:
-                # Not warmed up: the entries it calls warm their own calls.
-                return fn(*args, **kwargs)
-            if instance:
-                args[0]._flydsl_call_signature = signature
-            _local.depth = 1
-            try:
-                if not held:
+        if instance:
+
+            @functools.wraps(fn)
+            def call(self, *args, **kwargs):
+                if not _ACTIVE:
+                    if _ACTIVE is False:
+                        return fn(self, *args, **kwargs)
+                    _activate()
+                if warm_up_launch(settle=False) is not None:
+                    return fn(self, *args, **kwargs)  # part of a warmed-up call
+                try:
+                    signature = _settle_call(site, args, kwargs)
+                except Exception as error:  # noqa: BLE001  it goes on without it
+                    logger.debug(f"FlyDSL AOT warm-up of a {name} call: {error}")
+                    signature = _NOT_WARMED_UP
+                if signature is _NOT_WARMED_UP:
+                    # Not warmed up: the entries it calls warm their own.
+                    return fn(self, *args, **kwargs)
+                self._flydsl_call_signature = signature
+                with _inside(signature, _CONSTRUCTOR):
+                    return fn(self, *args, **kwargs)
+
+        else:
+
+            @functools.wraps(fn)
+            def call(*args, **kwargs):
+                # All a call pays: its frame, set and taken down.
+                if not _ACTIVE:
+                    if _ACTIVE is False:
+                        return fn(*args, **kwargs)
+                    _activate()
+                local = _local
+                outer = local.call
+                local.call = [outer, site, args, kwargs, None]
+                try:
                     return fn(*args, **kwargs)
-                _install_compile_hook()
-                with _inside(signature):
-                    return fn(*args, **kwargs)
-            finally:
-                _local.depth = 0
+                finally:
+                    local.call = outer
 
         call.__wrapped_entry__ = name
         _wrapped[name] = call
@@ -1672,11 +1438,15 @@ def strict_methods(*names: str):
                 @functools.wraps(method)
                 def call(self, *args, **kwargs):
                     signature = getattr(self, "_flydsl_call_signature", None)
-                    if signature is None or not strict():
+                    if signature is None:
                         return method(self, *args, **kwargs)
-                    _install_compile_hook()
-                    with _inside(signature):
+                    local = _local
+                    outer = local.call
+                    local.call = [outer, None, None, None, signature]
+                    try:
                         return method(self, *args, **kwargs)
+                    finally:
+                        local.call = outer
 
                 return call
 
@@ -1686,5 +1456,16 @@ def strict_methods(*names: str):
     return wrap
 
 
-# A replay process (and a prebuild) never warms up: read once, at import.
-_ACTIVE = os.environ.get("AITER_AOT_REPLAY") != "1"
+def _activate() -> None:
+    """At the first entry call of a process that warms up: watch FlyDSL's
+    trace and compile."""
+    global _ACTIVE
+    _install_compile_hook()
+    if _ACTIVE is None:
+        _ACTIVE = True
+
+
+# False: a replay process (and a prebuild), which never warms up (read once,
+# at import). None: a process that does, before its first entry call
+# (``_activate``); then True.
+_ACTIVE = None if os.environ.get("AITER_AOT_REPLAY") != "1" else False

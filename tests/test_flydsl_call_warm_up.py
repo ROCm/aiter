@@ -186,10 +186,14 @@ def test_a_stamp_tells_apart_what_a_log_line_does_not(entry):
     assert one.digest() == pickle.loads(pickle.dumps(one)).digest()
 
 
+def _site(fn=None):
+    fn = fn or _plain
+    return (_TEST_ENTRY, cw.ENTRIES[_TEST_ENTRY], cw._Binder(fn, skip_self=False))
+
+
 def test_only_a_warmed_up_call_is_held_to_strict_mode(entry, monkeypatch):
     from aiter.ops.flydsl import aot_warm_up
 
-    binder = cw._Binder(_plain, skip_self=False)
     args = (torch.empty(3, 64), torch.empty(8, 8), torch.empty(3, 2))
     for outcome, held in (
         (aot_warm_up.WARMED_UP, True),
@@ -197,17 +201,17 @@ def test_only_a_warmed_up_call_is_held_to_strict_mode(entry, monkeypatch):
         (aot_warm_up.SKIPPED, False),
         (aot_warm_up.FAILED, False),
         (aot_warm_up.NO_JOB, False),
+        (aot_warm_up.OFF, False),
+        (None, False),
     ):
         monkeypatch.setattr(cw, "warm_up_call", lambda sig, on=False: outcome)
-        signature, _, _ = cw._enter(
-            _TEST_ENTRY, cw.ENTRIES[_TEST_ENTRY], binder, {}, args, {}
-        )
-        assert (signature is not None) is held, outcome
+        state = cw._settle_call(_site(), args, {})
+        assert (state is not cw._NOT_WARMED_UP) is held, outcome
+        if held:
+            assert state.entry == _TEST_ENTRY and state.m == 3
     monkeypatch.setenv("AITER_FLYDSL_AOT_WARM_UP", "0")
     monkeypatch.setattr(cw, "capture", lambda *a: pytest.fail("captured while off"))
-    assert (
-        cw._enter(_TEST_ENTRY, cw.ENTRIES[_TEST_ENTRY], binder, {}, args, {}) == cw._OFF
-    )
+    assert cw._settle_call(_site(), args, {}) is cw._NOT_WARMED_UP
 
 
 def test_a_call_binds_the_same_however_it_is_spelt(entry):
@@ -252,146 +256,66 @@ def test_a_value_no_replay_can_remake_is_no_warm_up(entry, monkeypatch):
     assert not started
 
 
-def test_the_outermost_entry_call_is_warmed_up_once_per_call(entry, monkeypatch):
-    calls = []
+def test_a_call_is_warmed_up_where_a_launch_misses_not_where_it_is_made(
+    entry, monkeypatch
+):
+    """Every launch passes the wrapper: it makes no signature. The launch
+    that is about to build asks for the warm-up of the call it is part of."""
+    made = []
+    capture = cw.capture
+    monkeypatch.setattr(cw, "capture", lambda *a: made.append(1) or capture(*a))
+    launches = []
+
+    @cw.replayed_entry(_TEST_ENTRY)
+    def call(x, w, ids, **kw):
+        return [cw.warm_up_launch() for _ in range(launches[-1])]
+
+    w = torch.empty(8, 8)
+    # A call whose kernels are all there: nothing asked, nothing made.
+    launches.append(0)
+    for m in (3, 5, 64):
+        call(torch.empty(m, 8), w, torch.empty(m, 2))
+    assert not made and not entry and cw._local.call is None
+    # A call with launches that miss: asked once, by the first of them.
+    launches.append(3)
+    held = call(torch.empty(5, 8), w, torch.empty(5, 2), mode="b")
+    assert (len(made), len(entry)) == (1, 1) and entry[0].m == 5
+    assert held[0] is held[1] is held[2] and held[0].key() == entry[0].key()
+    assert dict(held[0].args)["mode"] == "b"
+    # The next call asks again (`warm_up_call` settles a signature once).
+    call(torch.empty(7, 8), w, torch.empty(7, 2), mode="b")
+    assert (len(made), len(entry)) == (2, 2) and entry[1].key() == entry[0].key()
+    # Outside any entry call a launch is part of none.
+    assert cw.warm_up_launch() is None
+    # A replay process (and a prebuild) notes nothing.
+    monkeypatch.setattr(cw, "_ACTIVE", False)
+    assert call(torch.empty(3, 8), w, torch.empty(3, 2)) == [None] * 3
+    assert len(entry) == 2
+    # Nor is a call torch.compile traces warmed up.
+    monkeypatch.setattr(cw, "_ACTIVE", True)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert call(torch.empty(3, 8), w, torch.empty(3, 2)) == [None] * 3
+    assert len(entry) == 2
+
+
+def test_the_outermost_entry_call_is_the_one_warmed_up(entry, monkeypatch):
+    from aiter.ops.flydsl import aot_warm_up
+
+    held = []
 
     @cw.replayed_entry(_TEST_ENTRY)
     def outer(x, w, ids, **kw):
-        calls.append("outer")
-        return inner(x, w, ids, **kw)
+        return inner(x[:2], w, ids[:2], **kw)
 
     @cw.replayed_entry(_TEST_ENTRY)
     def inner(x, w, ids, **kw):
-        calls.append("inner")
+        held.append(cw.warm_up_launch())
         return x
 
     w = torch.empty(8, 8)
     outer(torch.empty(3, 8), w, torch.empty(3, 2))
-    outer(torch.empty(5, 8), w, torch.empty(5, 2), mode="b")
-    assert calls == ["outer", "inner"] * 2
-    assert len(entry) == 2 and entry[0].m == 3 and entry[1].m == 5
-    # A process that does not warm up pays one attribute test.
-    monkeypatch.setattr(cw, "_ACTIVE", False)
-    outer(torch.empty(3, 8), w, torch.empty(3, 2))
-    assert len(entry) == 2
-    # Nor does a call torch.compile traces.
-    monkeypatch.setattr(cw, "_ACTIVE", True)
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    outer(torch.empty(3, 8), w, torch.empty(3, 2))
-    assert len(entry) == 2
-
-
-def test_a_settled_call_is_told_without_making_its_signature_again(entry, monkeypatch):
-    """Every launch passes the wrapper: a call like a settled one costs a
-    comparison of its arguments, not a signature."""
-    made = []
-    capture = cw.capture
-    monkeypatch.setattr(cw, "capture", lambda *a: made.append(1) or capture(*a))
-    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
-    w = torch.empty(8, 128, 64, dtype=torch.float8_e4m3fn)
-    w.is_shuffled = True
-    x = torch.empty(64, 64, dtype=torch.bfloat16)
-    ids = torch.empty(64, 4, dtype=torch.int32)
-
-    def call(m, **kw):
-        return wrapped(x[:m], w, ids[:m], **{"limit": 7.0, "mode": "a", **kw})
-
-    call(5)
-    assert (len(made), len(entry)) == (1, 1)
-    for m in (1, 5, 9, 64):
-        call(m)
-    # The same weight as another object (a view made at each call).
-    view = w.view(8, 128, 64)
-    view.is_shuffled = True
-    wrapped(x[:3], view, ids[:3], limit=7.0, mode="a")
-    assert (len(made), len(entry)) == (1, 1)
-    # Anything of the signature that differs is another call.
-    other = torch.empty(8, 128, 64, dtype=torch.float8_e4m3fn)  # no attribute
-    for change in (
-        lambda: call(5, limit=8.0),
-        lambda: call(5, mode="b"),
-        lambda: call(5, limit=7),  # an int is no float
-        lambda: wrapped(x[:5], other, ids[:5], limit=7.0, mode="a"),
-        lambda: wrapped(x[:5, :32], w, ids[:5], limit=7.0, mode="a"),
-        lambda: wrapped(x[:5], w, ids[:4], limit=7.0, mode="a"),
-        lambda: wrapped(x[:5].float(), w, ids[:5], limit=7.0, mode="a"),
-    ):
-        before = len(made)
-        change()
-        assert len(made) == before + 1
-    # A weight changed in place is no longer the settled call's: told when
-    # the whole plan is next compared.
-    w.is_shuffled = False
-    before = len(made)
-    for _ in range(cw._VERIFY_EVERY + 1):
-        call(5)
-    assert len(made) == before + 1
-    # A strided activation has no plan: its signature is made at each call.
-    strided = torch.empty(64, 128, dtype=torch.bfloat16)[:, ::2]
-    for _ in range(2):
-        before = len(made)
-        wrapped(strided[:5], w, ids[:5])
-        assert len(made) == before + 1
-
-
-def test_the_plans_of_many_layers_are_filed_by_their_weight(entry, monkeypatch):
-    """A model's linear layers are one entry called with many weights: a
-    call is compared with the plans of its own weight shape, and no number
-    of layers leaves one without a plan."""
-    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
-    x, ids = torch.empty(4, 64), torch.empty(4, 4, dtype=torch.int32)
-    weights = [torch.empty(8 + i, 8) for i in range(100)]
-    for w in weights:
-        wrapped(x, w, ids)
-    made, fitted = [], []
-    capture, fits = cw.capture, cw._fits
-    monkeypatch.setattr(cw, "capture", lambda *a: made.append(1) or capture(*a))
-    monkeypatch.setattr(cw, "_fits", lambda *a: fitted.append(1) or fits(*a))
-    for w in weights:
-        wrapped(x, w, ids)
-    # Each found by its own weight: none compared with another layer's.
-    assert not made and not fitted
-    # A weight passed as another object at every call (a view) is compared
-    # with the plans, and filed under some of those objects.
-    for _ in range(cw._MAX_ALIASES + 3):
-        wrapped(x, weights[0].view(8, 8), ids)
-    assert not made and fitted
-
-
-def test_a_plan_keeps_no_weight_and_raises_nothing_into_a_call(entry, monkeypatch):
-    """The wrapper is in front of every launch: it must not keep a model's
-    weights alive, nor raise where an argument is one it cannot compare."""
-    import gc
-    import weakref
-
-    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
-    x, ids = torch.empty(4, 64), torch.empty(4, 4, dtype=torch.int32)
-    layer = SimpleNamespace(w=torch.empty(8, 8))
-    # As vLLM hangs a loader on a weight: a bound method of its layer.
-    layer.w.weight_loader = layer.__eq__
-    layer.w.is_shuffled = True
-    alive = weakref.ref(layer.w)
-    wrapped(x, layer.w, ids)
-    wrapped(x, layer.w, ids)
-    del layer
-    gc.collect()
-    assert alive() is None
-    # A tensor-valued attribute has no plan (comparing it would raise).
-    tagged, other = torch.empty(8, 8), torch.empty(8, 8)
-    tagged.table = other.table = torch.empty(3)
-    wrapped(x, tagged, ids)
-    assert wrapped(x, other, ids) is x
-    # A plan check that raises (an argument of another kind) is no error of
-    # the call's.
-    monkeypatch.setattr(cw, "_fits", lambda *a: 1 / 0)
-    assert wrapped(x, torch.empty(8, 8), ids) is x
-
-
-def test_an_entry_call_that_is_not_warmed_up_leaves_its_inner_entries_theirs(
-    entry, monkeypatch
-):
-    from aiter.ops.flydsl import aot_warm_up
-
+    assert [s.m for s in entry] == [3] and held[0].m == 3
+    # An entry call that is not warmed up leaves its inner entries theirs.
     seen = []
 
     def warm_up_call(signature, on=False):
@@ -399,22 +323,148 @@ def test_an_entry_call_that_is_not_warmed_up_leaves_its_inner_entries_theirs(
         return aot_warm_up.SKIPPED if len(seen) == 1 else aot_warm_up.WARMED_UP
 
     monkeypatch.setattr(cw, "warm_up_call", warm_up_call)
-    inner = cw.replayed_entry(_TEST_ENTRY)(_plain)
-    outer = cw.replayed_entry(_TEST_ENTRY)(
-        lambda x, w, ids, **kw: inner(x[:2], w, ids[:2])
+    outer(torch.empty(3, 8), w, torch.empty(3, 2))
+    assert seen == [3, 2] and held[1].m == 2
+    # A method of a warmed-up instance: the entry calls it makes come first.
+    monkeypatch.setattr(cw, "warm_up_call", lambda sig, on=False: "warmed up")
+    method = _sig(**_call(9))
+    with cw._inside(method):
+        assert cw.warm_up_launch() is method
+        inner(torch.empty(4, 8), w, torch.empty(4, 2))
+    assert held[2].m == 4
+    # Its constructor is a call as any other: the outermost.
+    with cw._inside(method, cw._CONSTRUCTOR):
+        inner(torch.empty(4, 8), w, torch.empty(4, 2))
+    assert held[3] is method
+    assert cw._local.call is None
+
+
+def test_the_wrapper_keeps_nothing_and_raises_nothing_into_a_call(entry, monkeypatch):
+    """The wrapper is in front of every launch: it must not keep a model's
+    weights alive, leave a frame behind a call that raised, show one thread
+    another's call, nor raise where the warm-up does."""
+    import gc
+    import weakref
+
+    def body(x, w, ids, fail=False):
+        if fail:
+            raise ValueError("the call's own")
+        return cw.warm_up_launch()
+
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(body)
+    x, ids = torch.empty(4, 64), torch.empty(4, 4, dtype=torch.int32)
+    layer = SimpleNamespace(w=torch.empty(8, 8))
+    layer.w.weight_loader = layer.__eq__
+    alive = weakref.ref(layer.w)
+    assert wrapped(x, layer.w, ids) is not None
+    del layer
+    gc.collect()
+    assert alive() is None
+    with pytest.raises(ValueError):
+        wrapped(x, torch.empty(8, 8), ids, fail=True)
+    assert cw._local.call is None
+    # Another thread is inside no call of this one's.
+    seen = []
+
+    def inside(x, w, ids):
+        thread = threading.Thread(target=lambda: seen.append(cw.warm_up_launch()))
+        thread.start()
+        thread.join()
+        return cw.warm_up_launch()
+
+    assert cw.replayed_entry(_TEST_ENTRY)(inside)(x, torch.empty(8, 8), ids)
+    assert seen == [None]
+    # A warm-up that raises is no error of the launch's: it builds.
+    monkeypatch.setattr(cw, "warm_up_call", lambda *a, **k: 1 / 0)
+    assert wrapped(x, torch.empty(8, 8), ids) is None
+    monkeypatch.setattr(cw, "capture", lambda *a: 1 / 0)
+    assert wrapped(x, torch.empty(8, 8), ids) is None
+
+
+def test_a_warm_up_under_way_is_not_asked_again_by_its_own_launch(entry, monkeypatch):
+    again = []
+
+    def reentrant(signature, on=False):
+        again.append(cw.warm_up_launch())
+        return "warmed up"
+
+    monkeypatch.setattr(cw, "warm_up_call", reentrant)
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(lambda x, w, ids: cw.warm_up_launch())
+    x, ids = torch.empty(4, 64), torch.empty(4, 4, dtype=torch.int32)
+    assert wrapped(x, torch.empty(8, 8), ids).m == 4
+    assert again == [None] and cw._local.busy is False
+    # ``settle=False`` (a caller under a lock a replay waits for) reads only.
+    quiet = cw.replayed_entry(_TEST_ENTRY)(
+        lambda x, w, ids: (cw.warm_up_launch(settle=False), cw.warm_up_launch())
     )
-    outer(torch.empty(3, 8), torch.empty(8, 8), torch.empty(3, 2))
-    assert seen == [3, 2]  # the outer call was skipped: the inner one asks
+    first, second = quiet(x, torch.empty(8, 8), ids)
+    assert first is None and second.m == 4 and len(again) == 2
 
 
-def test_the_warm_up_switched_off_is_not_asked_at_every_call(entry, monkeypatch):
-    asked = []
-    monkeypatch.setattr(cw, "_enabled", lambda e: asked.append(1) and False)
-    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
-    x, w, ids = torch.empty(3, 8), torch.empty(8, 8), torch.empty(3, 2)
-    for _ in range(cw._ASK_AGAIN_AFTER + 2):
-        wrapped(x, w, ids)
-    assert len(asked) == 2 and not entry
+class _Model:
+    def __init__(self, *, width, rank=0):
+        pass
+
+
+def test_an_instance_is_warmed_up_when_it_is_made(entry, monkeypatch):
+    from aiter.ops.flydsl import aot_warm_up
+
+    monkeypatch.setitem(
+        cw.ENTRIES,
+        "test_instance",
+        cw.Entry(f"{__name__}:_Model", kind="instance", normalize=(("rank", 0),)),
+    )
+
+    class Model:
+        @cw.replayed_entry("test_instance")
+        def __init__(self, *, width, rank=0):
+            self.inside = cw.warm_up_launch(settle=False)
+
+        def forward(self):
+            return cw.warm_up_launch(settle=False)
+
+    Model = cw.strict_methods("forward")(Model)
+    one = Model(width=4, rank=3)
+    assert len(entry) == 1 and dict(entry[0].args)["rank"] == ("int", 0)
+    assert one.inside is one._flydsl_call_signature
+    assert one.forward() is one._flydsl_call_signature and cw._local.call is None
+    # One that is not warmed up has no signature: its methods are not held.
+    monkeypatch.setattr(cw, "warm_up_call", lambda sig, on=False: aot_warm_up.SKIPPED)
+    two = Model(width=8)
+    assert two.inside is None and two.forward() is None
+    assert not hasattr(two, "_flydsl_call_signature")
+
+
+def test_a_jit_trace_inside_an_entry_call_asks_for_its_warm_up(entry, monkeypatch):
+    """A kernel that goes through no AOT cache is traced at its first
+    launch: the trace asks for the warm-up (whose replay compiled it), and
+    strict mode refuses it after that."""
+    from flydsl.compiler import jit_function
+
+    traced = []
+    monkeypatch.setattr(
+        jit_function.JitFunction, "_trace", lambda self, *a, **k: traced.append(self)
+    )
+    monkeypatch.setattr(cw._install_compile_hook, "done", False, raising=False)
+    compile_ = jit_function.MlirCompiler.__dict__["compile"]
+    try:
+        cw._install_compile_hook()
+        kernel = SimpleNamespace(func=_plain)
+        trace = jit_function.JitFunction._trace
+        trace(kernel)  # outside any entry call
+        assert traced == [kernel] and not entry
+        wrapped = cw.replayed_entry(_TEST_ENTRY)(lambda x, w, ids: trace(kernel))
+        x, ids = torch.empty(4, 64), torch.empty(4, 4, dtype=torch.int32)
+        wrapped(x, torch.empty(8, 8), ids)
+        assert len(traced) == 2 and len(entry) == 1
+        monkeypatch.setenv(cw.STRICT_ENV, "1")
+        monkeypatch.setattr(cw, "_violations", [])
+        with pytest.raises(cw.StrictCompileError, match="JIT trace of _plain"):
+            wrapped(x, torch.empty(8, 8), ids)
+        assert len(traced) == 2
+    finally:
+        jit_function.MlirCompiler.compile = compile_
+        cw._install_compile_hook.done = True
 
 
 def test_a_call_a_settled_replay_made_is_not_replayed_again(replay_env):
@@ -463,22 +513,6 @@ def test_token_rows_padded_to_whole_blocks_follow_the_token_count(entry):
     assert dict(exact.args)["ids"].token_pad == 1
     padded = _sig(**call(8, 32))
     assert not cw.covers(exact, padded) and cw.covers(padded, _sig(**call(32, 32)))
-    # A settled padded call is told by its arguments too.
-    made = []
-    capture = cw.capture
-    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
-    w = torch.empty(8, 8)
-    x, ids = torch.empty(600, 64), torch.empty(768, 4, dtype=torch.int32)
-    wrapped(x[:5], w, ids[:256])
-    cw.capture = lambda *a: made.append(1) or capture(*a)
-    try:
-        wrapped(x[:200], w, ids[:256])
-        wrapped(x[:300], w, ids[:512])
-        assert not made
-        wrapped(x[:300], w, ids[:256])
-        assert made
-    finally:
-        cw.capture = capture
 
 
 def test_a_flat_token_argument_has_its_tokens_in_every_leading_dimension(
@@ -506,17 +540,10 @@ def test_a_flat_token_argument_has_its_tokens_in_every_leading_dimension(
     assert base.key() != _sig(**call(10)).key()
     remade = cw.remake_call(base, 33)
     assert remade["x"].shape == (33, 1, 64) and remade["ids"].shape == (33, 4)
-    made = []
-    capture = cw.capture
-    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
-    w, ids = torch.empty(8, 8), torch.empty(64, 4, dtype=torch.int32)
-    wrapped(torch.empty(2, 5, 64), w, ids[:10])
-    monkeypatch.setattr(cw, "capture", lambda *a: made.append(1) or capture(*a))
-    wrapped(torch.empty(1, 7, 64), w, ids[:7])
-    wrapped(torch.empty(4, 4, 64), w, ids[:16])
-    assert not made
-    wrapped(torch.empty(4, 4, 64), w, ids[:15])
-    assert made
+    assert cw.covers(base, _sig(**call(4, 4)))
+    short = call(4, 4)
+    short["ids"] = short["ids"][:15]
+    assert not cw.covers(base, _sig(**short))
 
 
 def _hook(**kwargs):
@@ -555,31 +582,84 @@ def test_strict_mode_raises_at_a_build_inside_a_warmed_up_call(entry, monkeypatc
     assert "kernel_a" in message and "limit=('float', 7.0)" in message
     assert "x=Tensor[M,64]" in message and "arch=gfx950" in message
     assert cw.violations() == [("kernel_a", signature)]
+    # A call that is not warmed up is held to nothing.
+    monkeypatch.setattr(cw, "warm_up_call", lambda sig, on=False: "skipped")
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(
+        lambda x, w, ids: cw.check_launch("kernel_b", "AOT cache miss of")
+    )
+    wrapped(torch.empty(4, 64), torch.empty(8, 8), torch.empty(4, 4))
+    assert len(cw.violations()) == 1
 
 
-def test_an_aot_cache_miss_inside_a_strict_call_raises_before_it_builds(
+def test_an_aot_cache_miss_warms_the_call_up_and_looks_again(
     entry, monkeypatch, tmp_path
 ):
-    """The AOT cache asks strict mode before a launch builds a missing entry."""
+    """A launch that finds no entry on disk asks for the warm-up of the
+    entry call it is part of, then looks again; what is still missing is
+    built at the launch, or refused by strict mode before it builds."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
 
     from aiter.ops.flydsl import aot_cache
 
     monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "aot"))
-    monkeypatch.setenv(cw.STRICT_ENV, "1")
     cache = aot_cache.FlyDSLAotCache("test_call_warm_up_strict", sources=())
-    builds = []
-    monkeypatch.setattr(cache, "_launch_build", lambda *a: builds.append(a))
+    events = []
+    on_disk = []
+
+    class Built(Exception):
+        pass
+
+    def launch_build(*a):
+        events.append("build")
+        raise Built
+
+    def find(out_dir, digest, args):
+        events.append("find")
+        return None if not on_disk else pytest.fail("loaded")
+
+    def warm_up_call(signature, on=False):
+        events.append(f"warm-up M={signature.m}")
+        return "warmed up"
+
+    monkeypatch.setattr(cache, "_launch_build", launch_build)
+    monkeypatch.setattr(cache, "_find", find)
+    monkeypatch.setattr(cw, "warm_up_call", warm_up_call)
 
     @flyc.jit
     def launch(n: fx.Constexpr[int]):
         pass
 
-    signature = _sig(**_call(2))
-    with cw._inside(signature), pytest.raises(cw.StrictCompileError):
+    def resolve():
         cache._resolve(("k", 1), lambda: launch, (1,))
-    assert not builds
+
+    # Outside an entry call: built at the launch, as ever.
+    with pytest.raises(Built):
+        resolve()
+    assert events == ["find", "build"]
+    # Inside one: its warm-up first, another look, then the build; a second
+    # miss of the same call asks for no second warm-up.
+    del events[:]
+
+    @cw.replayed_entry(_TEST_ENTRY)
+    def call(x, w, ids):
+        for _ in range(2):
+            with pytest.raises(Built):
+                resolve()
+
+    call(torch.empty(6, 64), torch.empty(8, 8), torch.empty(6, 4))
+    assert events == ["find", "warm-up M=6", "find", "build", "find", "find", "build"]
+    # Strict mode: refused before it builds.
+    del events[:]
+    monkeypatch.setenv(cw.STRICT_ENV, "1")
+
+    @cw.replayed_entry(_TEST_ENTRY)
+    def strict_call(x, w, ids):
+        with pytest.raises(cw.StrictCompileError):
+            resolve()
+
+    strict_call(torch.empty(6, 64), torch.empty(8, 8), torch.empty(6, 4))
+    assert events == ["find", "warm-up M=6", "find"]
 
 
 def test_switches_take_the_usual_spellings(monkeypatch):

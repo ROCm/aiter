@@ -282,11 +282,13 @@ launch FlyDSL kernels replay the call their caller really makes
   form, `_gemm_a16w16` (`gemm_a16w16`, `gemm_a16w16_out`, `tgemm.mm`) and
   `gemm_a4w4`.
 
-The first call of a process with a given *call signature* blocks until the
-warm-up has built every entry that call can launch at any token count, then
-launches; later calls with that signature go straight on. Nothing is looked
-up in a table to guess what a caller will pass: a caller's bias, pads,
-layout, scales, output buffer, expert mask or wire are the call's own.
+The first launch of a process that finds no entry on disk, inside a call
+with a given *call signature*, blocks until the warm-up has built every
+entry that call can launch at any token count, then loads its own; later
+calls with that signature find theirs. (A `MegaMoEV2` instance is warmed up
+when it is made.) Nothing is looked up in a table to guess what a caller
+will pass: a caller's bias, pads, layout, scales, output buffer, expert
+mask or wire are the call's own.
 
 - **The signature** is the whole bound call, defaults applied, but the token
   count M; and the device (arch, CU count, name) and the EP world size. No
@@ -315,21 +317,21 @@ layout, scales, output buffer, expert mask or wire are the call's own.
   very call (`covers`: every tensor as that replay lays it out at this M),
   so such a caller is replayed once, or twice where its first call hid the
   padding.
-- **Every launch passes the wrapper**, so a settled call is told without
-  making its signature again: by a *plan*, the arguments of a settled call
-  as they were passed (the same scalars; the same weight objects, or ones of
-  the same properties; plain dense tensors of M rows). A model passes the
-  same weights, scales and scalars at every call, so the plans are filed by
-  the identity of those: a call that passes the very objects of a settled
-  call has only its token tensors' shape, dtype and layout compared, and
-  the whole plan every 64 such calls (which tells a weight whose attributes
-  or shape changed in place) and for a call with other objects (a weight
-  viewed anew). Measured on MI355X in place, per call: 2 to 4 us for a GEMM
-  (5 to 8 arguments), 5 to 7 us for a fused-MoE call (13 arguments); making
-  the signature is 40 us. A call a plan cannot tell (a strided activation,
-  a list argument, a tensor-valued attribute of a weight) makes its
-  signature at every call. While the warm-up is switched off, the switches
-  are read again every 1024 calls of an entry (0.3 us a call).
+- **Every launch passes the wrapper**, so the wrapper reads nothing of the
+  call: it notes it for the thread (a frame: the entry and the arguments as
+  they were passed), calls the entry and takes the frame down (0.1 to
+  0.2 us a call). Whether the call is warmed up is asked where a launch is
+  about to build, and nowhere else: at a miss of the AOT cache
+  (`FlyDSLAotCache._resolve`, after the look at the disk) and at a trace on
+  the JIT path (a kernel that goes through no AOT cache), through
+  `call_warm_up.warm_up_launch`. That launch makes the signature of the
+  call it is part of (40 us), warms it up (once per process and signature)
+  and looks at the disk again. A call whose kernels are loaded in the
+  process or on disk, and a call that launches no FlyDSL kernel at all
+  (another backend's), never make a signature and never wait. The
+  outermost entry call that warms up is the one replayed; one that does not
+  (switched off, skipped, failed) leaves the entry calls it makes theirs.
+  A launch of another thread than the entry call's is part of no call.
 - **The replay** (`python -m aiter.aot.flydsl.call_replay --arch <gfx>
   --cu-num <cu> --entries-only --spec <file>`, through `_replay` and
   `_run_once` as a module's) loads the signature written beside its stamp
@@ -394,12 +396,14 @@ layout, scales, output buffer, expert mask or wire are the call's own.
   `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` the GEMM and MoE calls' (not
   MegaMoE's): for an image built with the `PREBUILD` variables, whose
   prebuild leaves no stamp.
-- **What it costs.** A first call waits for its replay: on MI355X, 4 to 9 s
-  for a GEMM or fused-MoE signature whose kernels are not on disk (3 s of
-  it the replay process's import, which a later signature of the process
-  does not pay), 1 to 2 s where they are; also for a call that reaches no
-  FlyDSL kernel at all, which only its replay can tell. A server that must
-  not stall on first requests runs its model once while it starts.
+- **What it costs.** The first launch that misses an entry waits for its
+  call's replay: on MI355X, 4 to 9 s for a GEMM or fused-MoE signature (3 s
+  of it the replay process's import, which a later signature of the process
+  does not pay). A signature whose kernels at the token counts it is called
+  with are all on disk (another signature's replay built them, or a
+  prebuild) is replayed when a call of it first misses one, which may be
+  later than its first call. A server that must not stall on requests runs
+  its model once while it starts.
   `aot_warm_up.warm_up_tuned_tables()` (`python -m
   aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]`) builds the kernels
   of every tuned GEMM row of the device in one replay per table beforehand,

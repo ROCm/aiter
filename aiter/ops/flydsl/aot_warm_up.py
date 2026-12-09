@@ -33,8 +33,8 @@ on a first request; ``python -m aiter.ops.flydsl.aot_warm_up`` does the same
 from a shell.
 
 A call of a GEMM or fused-MoE entry and a MegaMoE instance are warmed up by
-their call signature instead (``call_warm_up.py``): the first call of a
-process with a signature replays that call
+their call signature instead (``call_warm_up.py``): the first launch of a
+process that finds no entry inside a call with a signature replays that call
 (``aiter.aot.flydsl.call_replay``) at every token count, through
 :func:`_run_once` and :func:`_replay` as the modules here are. No build
 prebuilds the tuned GEMM or MoE tables or the MegaMoE profiles either,
