@@ -5,7 +5,7 @@
 
 Dispatch publishes each route into its expert's fixed slot on the destination rank; the row itself goes once
 per token and destination into a token-row region. The runtime serves up to 512
-tokens per rank and owns its protocol state and combine output; inside MegaMoEV2 its payload,
+tokens per rank (1024 for the SMALL_M_LAYOUT_MAX_MTPR layouts) and owns its protocol state and combine output; inside MegaMoEV2 its payload,
 GEMM1-output and combine-input storage are views of the instance's shared arenas.
 """
 

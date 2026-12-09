@@ -170,6 +170,23 @@ def default_small_m_mtprs(
     return DEFAULT_SMALL_M_MTPRS + extra
 
 
+def instance_small_m_mtprs(
+    small_m_mtprs: tuple[int, ...] | None,
+    routed: bool,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+) -> tuple[int, ...]:
+    """The small-input capacities a MegaMoEV2 instance (and MegaV2Spec) builds: the pinned
+    small_m_mtprs, else default_small_m_mtprs of the layout when routed, else none."""
+    if small_m_mtprs is not None:
+        return tuple(small_m_mtprs)
+    if not routed:
+        return ()
+    return default_small_m_mtprs(world_size, experts_per_rank, model_dim, inter_dim)
+
+
 # Instance capacities the large-input persistent kernel is built for, on every fused layout. At 32768 every layout
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
@@ -794,8 +811,8 @@ def fused_layout_supported(
     served with (FUSED_QUANTS, 10.0 and SiLU unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list
     it), on gfx950.
 
-    The small-input kernel serves every such layout up to SMALL_M_MAX_MTPR rows a
-    rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
+    The small-input kernel serves every such layout up to small_m_max_mtpr(layout)
+    rows a rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
     of the layouts outside SMALL_M_ONLY_LAYOUTS.
     """
     layout = (world_size, model_dim, inter_dim, experts, topk)
@@ -3028,7 +3045,7 @@ def select_fused_config(
     inter_dim: int = V4_INTER_DIM,
     quant: str = "a8w4",
 ) -> MegaMoEConfig:
-    """Small-input (MTPR <= SMALL_M_MAX_MTPR) or large-input (MTPR in LARGE_M_MTPRS)
+    """Small-input (MTPR <= small_m_max_mtpr(layout)) or large-input (MTPR in LARGE_M_MTPRS)
     config of a fused_layout_supported() layout (default: EP8 DeepSeek-V4-Pro) and
     FUSED_QUANTS quant for ``tokens`` rows on a rank; an idle rank takes the 1-token
     config. The large-input route passes the call's EP-wide max_tokens, at least

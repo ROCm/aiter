@@ -148,6 +148,18 @@ def test_small_m_max_mtpr():
     )
 
 
+def test_instance_small_m_mtprs():
+    """The one default MegaMoEV2 and MegaV2Spec both build: pinned capacities win, routed takes the layout's
+    default (up to 1024 on the draft layout), unrouted builds none."""
+    draft = tuple(DRAFT_SHAPE.values())
+    assert cfg.instance_small_m_mtprs(None, True, **DRAFT_SHAPE) == (256, 512, 1024)
+    assert cfg.instance_small_m_mtprs(None, False, **DRAFT_SHAPE) == ()
+    assert cfg.instance_small_m_mtprs([256], True, *draft) == (256,)
+    assert cfg.instance_small_m_mtprs((), True, *draft) == ()
+    for shape in [s for s in TARGET_SHAPES if s] + STAGED_DRAFT_SHAPES:
+        assert cfg.instance_small_m_mtprs(None, True, **shape) == (256, 512), shape
+
+
 @pytest.mark.parametrize("mtpr", [b for b in TOKEN_BUCKETS if b >= 16])
 @pytest.mark.parametrize("small", [(256, 512), (256, 512, 1024)], ids=["s512", "s1024"])
 def test_route_for_every_max_tokens(mtpr, small):

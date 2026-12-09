@@ -32,9 +32,9 @@ from .mega_moe_config import (
     MegaMoEConfig,
     Stage1Config,
     build_mega_moe_bundle_plan,
-    default_small_m_mtprs,
     fixed_stage1_epoch_slot_count,
     fused_layout_supported,
+    instance_small_m_mtprs,
     small_m_cu_supported,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
@@ -123,10 +123,9 @@ class MegaMoEV2:
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
         # small-input capacities either way.
-        if small_m_mtprs is None:
-            small_m_mtprs = (
-                default_small_m_mtprs(self.world_size, self.epr, self.model_dim, self.inter_dim) if routed else ()
-            )
+        small_m_mtprs = instance_small_m_mtprs(
+            small_m_mtprs, routed, self.world_size, self.epr, self.model_dim, self.inter_dim
+        )
         fused = fused_layout_supported(
             arch=get_gfx_runtime(),
             world_size=self.world_size,

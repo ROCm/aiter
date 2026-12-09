@@ -79,15 +79,14 @@ class MegaV2Spec:
         `num_cu` CUs."""
         cfg = _config()
         epr = self.experts // self.world_size
-        small = self.small_m_mtprs
-        if small is None:
-            small = (
-                cfg.default_small_m_mtprs(
-                    self.world_size, epr, self.model_dim, self.inter_dim
-                )
-                if self.routed
-                else ()
-            )
+        small = cfg.instance_small_m_mtprs(
+            self.small_m_mtprs,
+            self.routed,
+            self.world_size,
+            epr,
+            self.model_dim,
+            self.inter_dim,
+        )
         fused = cfg.fused_layout_supported(
             arch=arch,
             world_size=self.world_size,
