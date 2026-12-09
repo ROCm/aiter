@@ -112,7 +112,7 @@ def compile_moe_gemm2(
     assert (
         not weight_nt or alg == "prefill_1x4" or batch1_splitk_down
     ), "weight_nt is a prefill or split-K batch-1 Down option"
-    w_cache_modifier = 2 if weight_nt else 0
+    w_cache_modifier = fxh.STREAM_LOAD_CACHE_MODIFIER if weight_nt else 0
 
     if alg == "splitk":
         assert (

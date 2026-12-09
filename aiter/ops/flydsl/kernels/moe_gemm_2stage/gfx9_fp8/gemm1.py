@@ -67,7 +67,7 @@ def compile_moe_gemm1(
         or alg == "prefill_1x4"
         or (alg == "batch1" and weight_quant_type == "per_1x128")
     ), "weight_nt is a prefill or block-scaled batch-1 option"
-    w_cache_modifier = 2 if weight_nt else 0
+    w_cache_modifier = fxh.STREAM_LOAD_CACHE_MODIFIER if weight_nt else 0
 
     if alg == "splitk":
         assert (
