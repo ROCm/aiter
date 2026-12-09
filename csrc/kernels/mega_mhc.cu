@@ -54,8 +54,8 @@ inline constexpr Options options[] = {
 template <int H, int ID, bool POST = false>
 struct Tuning
 {
-    static_assert(ID >= 0 && (ID < 14 || (ID >= 24 && ID <= 28 && ID != 26)));
-    static_assert(ID < 24 || H == 5120);
+    static_assert(ID >= 0 && (ID < 14 || (ID >= 24 && ID <= 29 && ID != 26)));
+    static_assert(ID < 24 || ID >= 28 || H == 5120);
     static_assert(H >= 0 && H <= 65536 && H % 32 == 0);
     static_assert(ID == 13 || tuned_hidden<H>);
     static constexpr Options base_options()
@@ -64,10 +64,12 @@ struct Tuning
         // occupy 240 CUs; two K chunks reduce the live tile and LDS footprint.
         // ID 27 (mid640) is the same kernel with six ragged splits for 37..40
         // token tiles: at most five tiles per XCD, so 30 of its 32 CUs. ID 28
-        // (mid576) deals seven ragged splits of 33..36 tiles over all XCDs.
+        // (mid576) deals seven splits of 33..36 tiles over all XCDs, and ID 29
+        // (mid1360) three splits of 65..85 tiles (mid2048 runs two).
         Options result = ID == 24   ? Options{5, 2, 2, 2, 0, 0, 2, false}
                          : ID == 27 ? Options{6, 2, 2, 2, 0, 0, 2, false}
                          : ID == 28 ? Options{7, 2, 2, 2, 0, 0, 2, false}
+                         : ID == 29 ? Options{3, 2, 2, 2, 0, 0, 4, false}
                                     : options[ID == 25 ? 6 : ID];
         if constexpr(H != 5120)
         {
@@ -91,7 +93,7 @@ struct Tuning
             }
             // At split=2, a full collapse tile already takes 96/112 KiB.
             // Four waves keep post exchange plus reduction below 160 KiB.
-            if constexpr(ID == 10 && H > 5120)
+            if constexpr((ID == 10 || ID == 29) && H > 5120)
             {
                 result.groups  = 1;
                 result.segment = true;
@@ -101,14 +103,16 @@ struct Tuning
     }
     // The workspace reserves the base split count; a post call can use a
     // smaller prefix. Explicit split_k requests select generic instead.
-    // mid768 / mid640 / mid576 post: 128 B-line segments (8 lanes per row line) are
-    // 3-5% faster than the element layout; no-post keeps the element layout.
+    // mid768 / mid640 / mid576 / mid1360 post: 128 B-line segments (8 lanes per
+    // row line) are 3-5% faster than the element layout; no-post keeps the
+    // element layout unless the variant's base options already segment.
     static constexpr Options selected =
         POST && ID >= 3 && ID <= 5
             ? Options{H == 5120 ? 20 : 16, 2, H == 7168 ? 1 : 2, 2, 0, 0, 5, true}
-        : POST && ID == 10 && H <= 5120  ? Options{2, 2, 2, 2, 0, 0, 5, true}
-        : POST && (ID == 24 || ID >= 27) ? Options{base_options().split, 2, 2, 2, 0, 0, 2, true}
-                                         : base_options();
+        : POST && ID == 10 && H <= 5120 ? Options{2, 2, 2, 2, 0, 0, 5, true}
+        : POST && (ID == 24 || ID >= 27)
+            ? Options{base_options().split, 2, base_options().groups, 2, 0, 0, 2, true}
+            : base_options();
     // Keep all four post streams in registers for the 1025..2048-token
     // range. Eight waves cover independent column stripes without a
     // workgroup barrier for every post/collapse step.
@@ -125,11 +129,11 @@ struct Tuning
     static constexpr bool distributed     = ID <= 10 || ID >= 24;
     // Ragged splits deal whole workgroup column units (groups x 64 columns);
     // the first H / unit % split splits take one unit more.
-    static constexpr bool ragged = ID == 27 || ID == 28;
+    static constexpr bool ragged = ID >= 27;
     // Cross-XCD splits: workgroup b is split b % split of tile b / split, so a
     // tile's splits land on different XCDs. Partials are then written and read
     // at agent scope (sc1) instead of through one XCD's L2.
-    static constexpr bool cross_xcd = ID == 28;
+    static constexpr bool cross_xcd = ID >= 28;
     static_assert(!distributed || ragged || H % (split * groups * 32) == 0);
     // The distributed staging loop is tuned for complete K tiles. Keep that
     // invariant when choosing hidden-specific chunks and wave groups.
@@ -1229,9 +1233,8 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
     // whose steps of NC x BK columns mask whatever lies past a group's part.
     constexpr int STEP_COLS = 2 * BK;
     constexpr int WG_UNITS  = hidden / (GROUPS * STEP_COLS);
-    constexpr bool RAGGED   = C::ragged;
-    static_assert(!RAGGED || (split_k > 1 && WG_UNITS % split_k != 0 && STREAMS == 1 && !FAST_FIN &&
-                              C::chunks % 2 == 0));
+    constexpr bool RAGGED   = C::ragged && WG_UNITS % split_k != 0;
+    static_assert(!RAGGED || (split_k > 1 && STREAMS == 1 && !FAST_FIN && C::chunks % 2 == 0));
     constexpr int MAX_PART =
         RAGGED ? (WG_UNITS + split_k - 1) / split_k * STEP_COLS : hidden / (split_k * GROUPS);
     // Ragged split s owns columns [split_begin(s), split_begin(s) + GROUPS * split_part(s)).
@@ -3771,10 +3774,16 @@ void mega_mhc_bf16(aiter_tensor_t& residual_out,
                     AITER_CHECK(false, "mid640 requires H=5120");
                 return;
             case 28:
-                if constexpr(H == 5120)
+                if constexpr(H == 5120 || H == 7168)
                     launch.template operator()<H, 28, MXFP8>();
                 else
-                    AITER_CHECK(false, "mid576 requires H=5120");
+                    AITER_CHECK(false, "mid576 requires H=5120 or 7168");
+                return;
+            case 29:
+                if constexpr(H == 5120 || H == 7168)
+                    launch.template operator()<H, 29, MXFP8>();
+                else
+                    AITER_CHECK(false, "mid1360 requires H=5120 or 7168");
                 return;
             case 26:
                 // small_m: the small variants' tiling and workspace (ID 5).

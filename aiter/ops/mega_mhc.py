@@ -70,15 +70,18 @@ _STREAM_VARIANTS = (
     # 128-column units (896 columns for splits 0..3, 768 for 4..5). At most five
     # tiles per XCD use 30 of its 32 CUs instead of mid768's 25.
     "mid640",
-    # gfx950, H=5120, T=513..576 (33..36 token tiles): seven ragged splits
-    # (768 or 640 columns) of each tile, spread over all XCDs (231..252 CUs);
-    # the partials go through agent-scope (sc1) stores and loads.
+    # gfx950, H=5120/7168, T=513..576 (33..36 token tiles): seven splits of each
+    # tile (ragged 768/640 columns at H=5120, 1024 at H=7168), spread over all
+    # XCDs (231..252 CUs); the partials go through agent-scope (sc1) accesses.
     "mid576",
+    # gfx950, H=5120/7168, T=1025..1360 (65..85 token tiles): three ragged
+    # splits a tile over all XCDs instead of mid2048's two.
+    "mid1360",
 )
 
 # Splits of a token tile on different XCDs: workgroup b is split b % K of
 # tile b // K, so the grid only needs tiles * K <= CUs.
-_CROSS_XCD_VARIANTS = frozenset(("mid576",))
+_CROSS_XCD_VARIANTS = frozenset(("mid576", "mid1360"))
 
 _SMALL_M_VARIANTS = frozenset(("small16", "small128", "small"))
 
@@ -98,6 +101,7 @@ _DISTRIBUTED_VARIANTS = frozenset(
         "mid768",
         "mid640",
         "mid576",
+        "mid1360",
         "post192",
         "gfx1250_split32",
         "gfx1250_split16",
@@ -137,11 +141,14 @@ def _select_stream_variant(tokens, hidden=5120):
     # (no-post shares mid256's kernel), and mid768 replaces mid1024 over
     # 33..48 tiles, where five splits keep the grid within 240 CUs. Up to 40
     # tiles (five per XCD), mid640's six ragged splits use 30 CUs per XCD;
-    # up to 36 tiles, mid576 spreads seven splits a tile over all XCDs.
+    # up to 36 tiles, mid576 spreads seven splits a tile over all XCDs (both
+    # hidden sizes), as mid1360 spreads three over 65..85 tiles.
     if 128 < tokens <= 256 and hidden == 5120:
         return "post192", 16
-    if 512 < tokens <= 576 and hidden == 5120:
+    if 512 < tokens <= 576:
         return "mid576", 7
+    if 1024 < tokens <= 1360:
+        return "mid1360", 3
     if 512 < tokens <= 640 and hidden == 5120:
         return "mid640", 6
     if 512 < tokens <= 768 and hidden == 5120:
@@ -559,7 +566,7 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             or not 1 <= split_k <= 32
             or (
                 hidden % 128
-                if variant in ("gfx1250_split3", "mid640", "mid576")
+                if variant in ("gfx1250_split3", "mid640", "mid576", "mid1360")
                 else hidden % (32 * split_k)
             )
         ):
