@@ -2404,6 +2404,61 @@ _V41_FLASH_EP4_SMALL_KNOBS = {
 }
 
 
+# Per-bucket small-input knobs of EP8 DeepSeek-V4-Pro A8W4 (48 experts a rank, top-6) on top of
+# _tune_v4_pro_ep8_small: bucket -> group -> field -> value.
+#  - en_order 7 from 16 tokens: an expert's m-tiles read each weight tile together (as Kimi-K2.6's and
+#    V4.1-Flash's).
+#  - 1, 4, 32 and 512 tokens: GEMM2 work stealing across XCDs (g2_steal): a CTA whose XCD slice has no GEMM2 unit
+#    left takes one of another XCD's slice, so an XCD with more units than CTAs does not run them in a second round.
+#    4 tokens also run 96 producer CTAs.
+#  - 256 and 512 tokens: the hot-expert knobs of the V4.1-Flash tune: n_major 2 (a rank with a hot expert runs its
+#    GEMM1 and GEMM2 units column by column), flat FP8 combine of FP8 rows, wide FP8 GEMM2 stores; 512 hot-combine
+#    reducers at 512 tokens.
+#  - 512 tokens: a rank with a hot expert also runs the same column of two consecutive m-tiles of one expert as one
+#    128-row GEMM1 unit (g1_pair, which needs early GEMM2 CTAs: early_k 2 / early_p 12) over two halves of its
+#    m-tiles (n_major_halves).
+_V4_PRO_EP8_SMALL_HOT = {
+    "fused_stage1": {"en_order": 7, "n_major": 2},
+    "fused_stage2": {"comb_fp8_flat": True, "wide_fp8": True},
+}
+_V4_PRO_EP8_SMALL_KNOBS = {
+    1: {"fused_stage1": {"g2_steal": True}},
+    4: {"stage1": {"num_dispatch_cu": 96}, "fused_stage1": {"g2_steal": True}},
+    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 64, 128)},
+    32: {"fused_stage1": {"en_order": 7, "g2_steal": True}},
+    256: _V4_PRO_EP8_SMALL_HOT,
+    512: {
+        "fused_stage1": {
+            **_V4_PRO_EP8_SMALL_HOT["fused_stage1"],
+            "g1_pair": True,
+            "n_major_halves": True,
+            "g2_steal": True,
+        },
+        "fused_stage2": {
+            **_V4_PRO_EP8_SMALL_HOT["fused_stage2"],
+            "comb_hot_reducers": 512,
+            "early_k": 2,
+            "early_p": 12,
+        },
+    },
+}
+
+
+def _tune_v4_pro_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4-Pro A8W4 small-input kernel (48 experts per rank, hidden 7168), tuned on gfx950 (8 ranks,
+    1..512 tokens a rank; uniform, zipf 1.0 and hot-expert routes).
+
+    The EP8 V4.1-Flash tune (_tune_v41_flash_ep8_small: direct done, tok_done counters, BF16 head rows, the 1..4
+    token head schedule) without its early GEMM2 CTAs at 512 tokens (at top-6 they delay zipf routes), with
+    _V4_PRO_EP8_SMALL_KNOBS. The BF16 head rows change the outputs of zipf and hot-expert routes from 64 tokens
+    (fewer FP8 rounding steps).
+    """
+    tuned = _tune_v41_flash_ep8_small(config, bucket)
+    if bucket == 512:
+        tuned = replace(tuned, fused_stage2=config.fused_stage2)
+    return _with_bucket_knobs(tuned, _V4_PRO_EP8_SMALL_KNOBS.get(bucket))
+
+
 def _with_bucket_knobs(config: MegaMoEConfig, knobs: dict | None) -> MegaMoEConfig:
     """``config`` with one bucket's entry of a per-bucket knob table (group -> field -> value)."""
     if not knobs:
@@ -3077,6 +3132,8 @@ def _fused_config(
         config = _tune_v41_flash_ep8_small(config, bucket)
         if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
+    elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
+        config = _tune_v4_pro_ep8_small(config, bucket)
     elif layout == V41_FLASH_EP8_DRAFT_LAYOUT:
         config = _tune_v41_flash_ep8_draft_small(config, bucket)
     elif layout in BF16_RETURN_LAYOUTS:

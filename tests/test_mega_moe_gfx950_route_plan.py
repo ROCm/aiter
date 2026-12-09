@@ -714,7 +714,7 @@ _FUSED_CASES = (
     (8192, 8192),
     (16384, 16384),
 )
-_FUSED_DIGEST = "075cbf37f58f054e8ed4661db54fb2b87cc7c29db374881911ec42b134b325cb"
+_FUSED_DIGEST = "5467b3295abc920a9fa0ad48950d9de80cb45f0ed949f74fb75dff10a33eabcd"
 
 
 def test_fused_configs_unchanged():
@@ -767,8 +767,9 @@ def test_staged_m_tile_follows_rank_rows(mtpr):
 
 
 def test_ep8_h7168_fused_configs():
-    """EP8 V4-Pro A8W4 small-input kernels keep every fused knob off and Kimi-K2.6's take the EP8 V4.1-Flash tune's
-    knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
+    """EP8 V4-Pro A8W4 small-input kernels take the EP8 V4.1-Flash tune's knobs (without its early GEMM2 CTAs at 512
+    tokens) plus their own per-bucket table (_V4_PRO_EP8_SMALL_KNOBS), and Kimi-K2.6's take that tune's knobs
+    without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
     of the 512-token runtime); at every large-input capacity their kernels take one hidden-7168 tune, with
     dedup rows, the xcd_n schedule (GEMM1 16-row tail folds, xcd_n, ordered_rows, skew_gate) and the 128-row GEMM2
     units; V4-Pro's adds the GEMM1 pipe, the early GEMM1 claim and the GEMM2 unit prologue prefetch of
@@ -817,11 +818,17 @@ def _check_ep8_h7168_fused_configs(k26_cases):
             assert config.fused_stage1.dedup_rows, (mtpr, tokens)
             _check_h7168_xcd_n_schedule(config, (mtpr, tokens))
         else:
-            assert knobs == (FusedStage1Knobs(), FusedStage2Knobs()), (mtpr, tokens)
             flash = select_fused_config(tokens, mtpr, **V41_FLASH_EP8_SHAPE)
             assert (k26.fused_stage1, k26.fused_stage2) == (
                 flash.fused_stage1,
                 flash.fused_stage2,
+            ), (mtpr, tokens)
+            bucket = nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS)
+            table = cfg._V4_PRO_EP8_SMALL_KNOBS.get(bucket, {})
+            stage2 = FusedStage2Knobs() if bucket == 512 else flash.fused_stage2
+            assert knobs == (
+                replace(flash.fused_stage1, **table.get("fused_stage1", {})),
+                replace(stage2, **table.get("fused_stage2", {})),
             ), (mtpr, tokens)
 
 
@@ -1153,14 +1160,15 @@ def test_small_m_ring_geometry(shape, quant):
 
 
 def test_ep4_dispatch_cus_cover_two_expert_waves():
-    """96 experts a rank are two 64-expert waves: twice the EP8 producers, capped at 224 (the buckets of the EP4
-    per-bucket table take its producer count)."""
+    """96 experts a rank are two 64-expert waves: twice the EP8 producers of the untuned kernel, capped at 224 (the
+    buckets of the EP4 per-bucket table take its producer count)."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         _V41_FLASH_EP4_SMALL_KNOBS,
+        _fixed_dispatch_cu,
     )
 
     for tokens in (1, 4, 8, 16, 32, 64, 128, 256, 512):
-        ep8 = select_fused_config(tokens, 512).stage1.num_dispatch_cu
+        ep8 = _fixed_dispatch_cu(tokens)
         ep4 = select_fused_config(
             tokens, 512, **V41_FLASH_EP4_SHAPE
         ).stage1.num_dispatch_cu
@@ -1207,9 +1215,9 @@ def test_small_m_token_rows_live_in_the_payload_arena(mtpr):
 
 
 def test_route_payload_sharing():
-    """The EP8 V4-Pro small-input and EP8 V4.1-Flash large-input runtimes end with an all-rank barrier, so they share
-    the instance's payload arena; the EP4 small- (tok_done) and large-input (comb_tok_wait) runtimes and EP8
-    V4-Pro's large-input one (comb_tok_wait) can end before their peers, so they keep their own.
+    """The EP8 V4.1-Flash large-input runtime ends with an all-rank barrier, so it shares the instance's payload
+    arena; the EP4 and EP8 V4-Pro small- (tok_done) and large-input (comb_tok_wait) runtimes can end before their
+    peers, so they keep their own.
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
@@ -1229,7 +1237,7 @@ def test_route_payload_sharing():
         "topk": 6,
     }
     for mtpr in DEFAULT_SMALL_M_MTPRS:
-        assert SmallMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep8)
+        assert not SmallMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep8)
         assert not SmallMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep4)
     for mtpr in LARGE_M_MTPRS:
         assert not LargeMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep8)
