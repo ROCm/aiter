@@ -339,8 +339,8 @@ def test_align_topk_ids_graph_replay_buckets(m_a, m_b, isolated_scratch):
                 weights,
                 result,
                 num_experts=256,
-            block_m=32,
-        )
+                block_m=32,
+            )
     finally:
         torch.cuda.synchronize()
         del graph_a, graph_b, result_a, result_b
