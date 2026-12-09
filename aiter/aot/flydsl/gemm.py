@@ -275,6 +275,9 @@ def _batched_a8w8_mxscale_bpreshuffle(job: dict) -> None:
 
 
 def _a16w16(job: dict) -> None:
+    """The BF16 GEMM at the row's M, with ``strided_a`` on an A whose rows lie
+    further apart than K, as a column slice of a wider tensor: the small-M
+    kernels read such an A in a variant of their own (:func:`_variants`)."""
     from aiter.tuned_gemm import gemm_a16w16
 
     m, n, k = job["m"], job["n"], job["k"]
@@ -282,8 +285,9 @@ def _a16w16(job: dict) -> None:
     weight = _empty(n, k, dtype=dtype)
     if _flag(job["bpreshuffle"]):
         weight.is_shuffled = True
+    a = _empty(m, 2 * k, dtype=dtype)[:, :k] if job.get("strided_a") else None
     gemm_a16w16(
-        _empty(m, k, dtype=dtype),
+        _empty(m, k, dtype=dtype) if a is None else a,
         weight,
         bias=_empty(n, dtype=dtype) if _flag(job["bias"]) else None,
         otype=otype,
@@ -538,7 +542,10 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     quant of a batched GEMM. That entry runs FlyDSL at every row, ``flydsl``
     (one the table's own entry runs with FlyDSL) or not; any other row has
     no variant. A 1x32 row of gfx950's unsplit 8-wave kernel also takes both
-    scales pre-shuffled (``scales_preshuffled``), another kernel of the row."""
+    scales pre-shuffled (``scales_preshuffled``), another kernel of the row.
+    A small-M BF16 row of M > 1 also takes an A whose row stride is not K
+    (``strided_a``), such as a column slice, which its kernels read in another
+    kernel of the row."""
     if table.caller is _batched_a8w8_mxscale_bpreshuffle:
         return ([{}] if flydsl else []) + [{"fused_quant": True}]
     if not flydsl:
@@ -551,7 +558,18 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
         return variants
     if table.caller in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
         return [{"outdtype": f"torch.{name}"} for name in ("bfloat16", "float16")]
+    if table.caller is _a16w16 and job["m"] > 1 and _small_m(job["kernel_name"]):
+        # The small-M kernels compile another kernel for an A whose row stride
+        # is not K, such as a column slice; one of them serves every such stride.
+        return [{}, {"strided_a": True}]
     return [{}]
+
+
+def _small_m(kernel_name: str) -> bool:
+    from aiter.ops.flydsl import gemm_kernels
+
+    params = gemm_kernels.get_flydsl_hgemm_kernel_params(kernel_name)
+    return params is not None and params["policy"] in gemm_kernels.SMALL_M_POLICIES
 
 
 def replays_row(table: Table, flydsl: bool) -> bool:

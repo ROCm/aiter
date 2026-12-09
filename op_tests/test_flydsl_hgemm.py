@@ -484,6 +484,32 @@ def check_small_m_bias_and_strided_a():
             ), f"{name} with {what}: {err:.2%} of elements outside tolerance"
 
 
+def check_small_m_aot_strided_a():
+    """The AOT prebuild replays a small-M row of M > 1 with a column-slice A as well, whose kernel is another one;
+    without it, a strided A misses the cache under FLYDSL_RUNTIME_RUN_ONLY=1."""
+    import glob
+    import os
+
+    from aiter.aot.flydsl import gemm as aot_gemm
+
+    configs = os.path.join(os.path.dirname(aiter.__file__), "configs")
+    strided = set()
+    for path in sorted(
+        glob.glob(os.path.join(configs, "**", "*bf16_tuned_gemm.csv"), recursive=True)
+    ):
+        strided.update(
+            (job["m"], job["n"], job["k"], job["kernel_name"])
+            for job in aot_gemm.parse_csv(path)
+            if job.get("strided_a")
+        )
+    for m, n, k, name in _small_m_rows():
+        replayed = (m, n, k, name) in strided
+        # one row of A has no row stride: the dispatcher serves it with the packed kernel
+        assert replayed == (
+            m > 1
+        ), f"{name} at M={m}: strided-A AOT replay {'present' if replayed else 'missing'}"
+
+
 def check_small_m_exact_m():
     """A small-M row is compiled for its M: a smaller M that pads up to it must not get that row."""
     from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
@@ -1740,6 +1766,7 @@ def _run_small_m_checks():
     check_small_m_exact_m()
     check_small_m_layout_fallback()
     check_small_m_bias_and_strided_a()
+    check_small_m_aot_strided_a()
 
 
 def main():
