@@ -403,6 +403,8 @@ class FusedStage1Knobs:
     # payload tasks send route headers only (0: off).
     presend_all_tokens: int = 0
     skew_gate: bool = False
+    # With skew_gate: a rank one of whose sources sent ordered rows also claims GEMM1 by XCD and n-tile.
+    gate_ordered: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
     # With skew_gate: a launch counts as skewed when its largest expert holds at least 1/skew_den of the m-tiles
@@ -2261,6 +2263,7 @@ def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
             xcd_n=True,
             ordered_rows=True,
             skew_gate=True,
+            gate_ordered=True,
             big_tokens=3072,
         ),
         fused_stage2=replace(

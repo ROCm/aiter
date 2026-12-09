@@ -402,8 +402,10 @@ def _count_tag(expected, parity, npes):
 
 
 @flyc.jit
-def _spin_tagged_counts(a_bc, indices, tag):
-    """Counts (low 16 bits) of the count words at `indices`, once every one carries `tag`; all loads in flight."""
+def _spin_tagged_counts(a_bc, indices, tag, ordered_bit=False):
+    """Counts (low 16 bits) of the count words at `indices`, once every one carries `tag`; all loads in flight.
+
+    Also whether a word has bit 31, its source's ordered-rows flag (ordered_bit)."""
     addrs = [fx.Int64(a_bc) + fx.Int64(index) * fx.Int64(4) for index in indices]
 
     def _load_all():
@@ -411,12 +413,18 @@ def _spin_tagged_counts(a_bc, indices, tag):
         late = fx.Int32(0)
         for word in words:
             late = late | ((word >> fx.Int32(16)) ^ tag)
+        if const_expr(ordered_bit):
+            late = late & fx.Int32(0x7FFF)
         return Vec.from_elements(words, fx.Int32), late
 
     words, late = _load_all()
     while late != fx.Int32(0):
         words, late = _load_all()
-    return [words[i] & fx.Int32(0xFFFF) for i in range_constexpr(len(indices))]
+    counts = [words[i] & fx.Int32(0xFFFF) for i in range_constexpr(len(indices))]
+    flags = fx.Int32(0)
+    for i in range_constexpr(len(indices)):
+        flags = flags | words[i]
+    return counts, flags < fx.Int32(0)
 
 
 @flyc.jit
@@ -564,6 +572,7 @@ def _plan_expert_slice(
     src_plan=False,
     gate=None,
     spread=False,
+    gate_ordered=False,
 ):
     """emit_dispatch_plan's per-expert plan for wave `wave`'s slice of the local experts.
 
@@ -572,6 +581,7 @@ def _plan_expert_slice(
     at least 1/8 of the m-tiles (1/gate[3] when set) and at least min_tiles of them, or the rank holds at least big_rows
     rows; else 0 (the
     original claims: a_tile_order is the index order and the spare claim head is set past any work).
+    gate_ordered: also 1 when a source ordered its rows (bit 31 of its count words).
 
     a_tile_order (ordered_claim): also writes the m-tile of every claim position. An expert's sorted rows are its
     sources' buckets one after the other while the ordered row senders of every source walk their buckets together,
@@ -606,7 +616,9 @@ def _plan_expert_slice(
             fx.Int32(source * fz_epr) + slice_safe
             for source in range_constexpr(fz_npes)
         ]
-        tagged = _spin_tagged_counts(a_bc, tag_index, count_tag)
+        tagged, rows_ordered = _spin_tagged_counts(
+            a_bc, tag_index, count_tag, gate_ordered
+        )
 
     def _expert_counts(local_expert, valid_expert, words=None):
         safe_expert = valid_expert.select(local_expert, fx.Int32(0))
@@ -668,10 +680,13 @@ def _plan_expert_slice(
 
     def _gate_new():
         den = (gate[3] if len(gate) > 3 else 0) or 8
-        return (
+        new = (
             (max_expert_tiles * fx.Int32(den * fz_tile_m) >= row_total)
             & (max_expert_tiles >= fx.Int32(gate[0]))
         ) | (row_total >= fx.Int32(gate[1]))
+        if const_expr(gate_ordered):
+            new = new | rows_ordered
+        return new
 
     local_expert = slice_begin + lane
     valid_expert = (lane < fx.Int32(slice_experts)) & (local_expert < fx.Int32(fz_epr))
@@ -1027,7 +1042,7 @@ def emit_dispatch_plan(
     bucket_pairs=False,
     payload_small=None,
     payload_max_blocks=0,
-    ordered_rows=False, ordered_claim=False, sched_gate=None, plan_spread=False,
+    ordered_rows=False, ordered_claim=False, sched_gate=None, plan_spread=False, gate_ordered=False,
 ):
 # fmt: on
     """Build a destination-owned compact plan in one producer-only CTA.
@@ -1106,7 +1121,8 @@ def emit_dispatch_plan(
             emit_ordered_counts(fz_total_experts=fz_total_experts, fz_npes=fz_npes, addr_disp=addr_disp, parity=parity,
                 expected=expected)
         else:
-            if load_at(AddrBuffer(a_pair_ready), fx.Int32(2) + parity, fx.Int32, 1) == fx.Int32(1):
+            rows_ordered = load_at(AddrBuffer(a_pair_ready), fx.Int32(2) + parity, fx.Int32, 1) == fx.Int32(1)
+            if rows_ordered:
                 if const_expr(early_counts):
                     comm_ops.fence_agent_acquire()
                 emit_ordered_counts(fz_total_experts=fz_total_experts, fz_npes=fz_npes, addr_disp=addr_disp,
@@ -1144,8 +1160,10 @@ def emit_dispatch_plan(
             count = load_at(r_lh, ge, fx.Int32, 1)
             if const_expr(tag_counts):
                 # The word is its own arrival flag: written through to the peer, no release or count_done behind it.
-                store_at(count | (_count_tag(expected, parity, fz_npes) << fx.Int32(16)), AddrBuffer(remote_row),
-                    local_expert, _SC0_SC1_CACHE)
+                word = count | (_count_tag(expected, parity, fz_npes) << fx.Int32(16))
+                if const_expr(gate_ordered):
+                    word = word | (rows_ordered.select(fx.Int32(1), fx.Int32(0)) << fx.Int32(31))
+                store_at(word, AddrBuffer(remote_row), local_expert, _SC0_SC1_CACHE)
             else:
                 store_at(count, AddrBuffer(remote_row), local_expert)
     if const_expr(not tag_counts):
@@ -1337,7 +1355,8 @@ def emit_dispatch_plan(
             "a_tile_order": dp(DispatchSlot.TILE_ORDER) if ordered_claim else None, "spread": plan_spread,
             "gate": None if sched_gate is None else (
                 sched_gate[0], sched_gate[1], dp(DispatchSlot.WORK_HEAD) + fx.Int64(sched_gate[2] * 4),
-                sched_gate[3] if len(sched_gate) > 3 else 0)}
+                sched_gate[3] if len(sched_gate) > 3 else 0),
+            "gate_ordered": gate_ordered}
         if const_expr(bucket_pairs):
             # Warp 1 sized the geometry and published the pair order; the other waves plan, so the barrier below
             # does not wait for warp 1's slice behind its geometry.
@@ -2037,7 +2056,7 @@ def emit_dispatch_payload(
                 fx.Int32(sp_s * fz_total_experts) + producer_destination * fx.Int32(fz_epr) + sp_safe
                 for sp_s in range_constexpr(num_destinations)
             ]
-        sp_counts = _spin_tagged_counts(sp_all, sp_index, sp_tag)
+        sp_counts, _ = _spin_tagged_counts(sp_all, sp_index, sp_tag)
         sp_carry = fx.Int32(0)
         sp_max = fx.Int32(0)
         for sp_c in range_constexpr(sp_chunks):
@@ -3055,6 +3074,10 @@ def large_m_kernel_specs(
         assert k1.skew_min_tiles > 0 and k1.big_tokens > 0 and k1.parallel_plan
         s2_spec += (("sched_gate", (int(k1.skew_min_tiles), int(k1.big_tokens), int(k2.early_p_base or k2.early_p))
             + ((int(k1.skew_den),) if k1.skew_den else ())),)
+        # early_counts: no launch takes the ordered senders.
+        if k1.gate_ordered and not k1.early_counts:
+            assert k1.tag_counts
+            s2_spec += (("gate_ordered", 1),)
     if k1.multi_tile_cached_w:
         assert k1.fold_tail and k1.short_tail_rows and k1.xcd_n
         s2_spec += (("g1_multi_cw", 1),)
@@ -3241,7 +3264,7 @@ def compile_mega_moe_stage1(
             "g1_fold_tail", "plan_par", "g1_epi_vec", "g1_dedup", "g1_team", "g1_pair_k", "g1_a_look", "g1_fa_align", "g1_rows_batch", "g1_srcmap_uni", "g1_claim_batch",
             "g1_w_early", "g1_as_wide", "g1_trim", "g1_xcd_n", "disp_merge_rel",
             "disp_no_ready", "g1_one_acq", "disp_no_rel", "g1_a_async", "g1_as_pack", "g1_epi_lean", "g2_a_uni", "g2_skip_pad", "disp_batch",
-            "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_xcd_n",
+            "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_ordered", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "g2_u128")
     }
@@ -3308,6 +3331,7 @@ def compile_mega_moe_stage1(
     DISP_PRESEND_ALL = int(_s2.get("disp_presend_all", 0))
     G1_ORD_CLAIM = bool(_s2.get("g1_ord_claim", 0))
     SCHED_GATE = _s2.get("sched_gate")
+    GATE_ORDERED = bool(_s2.get("gate_ordered", 0))
     assert SCHED_GATE is None or (G1_XCDN and DISP_ORDERED and G2_EARLY_K and G2_EARLY_XCD)
     if SCHED_GATE is not None:
         GATE_MIN_TILES, GATE_BIG_TOKENS, GATE_EARLY_P = (int(v) for v in SCHED_GATE[:3])
@@ -4028,6 +4052,7 @@ def compile_mega_moe_stage1(
                 bucket_pairs=DISP_BUCKET, ordered_rows=DISP_ORDERED, ordered_claim=G1_ORD_CLAIM,
                 sched_gate=None if SCHED_GATE is None else (
                     GATE_MIN_TILES, GATE_BIG_TOKENS * fz_k, G2_EARLY_SHARD * 16, GATE_DEN),
+                gate_ordered=GATE_ORDERED,
                 early_counts=PLAN_EARLY_COUNTS, src_plan=DISP_SRC_PLAN, count_parity=DISP_FREE_LAUNCH,
                 exact_chunks=DISP_EXACT_CHUNKS,
                 plan_spread=PLAN_SPREAD,

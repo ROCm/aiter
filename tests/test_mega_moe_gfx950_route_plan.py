@@ -692,6 +692,7 @@ def test_kimi_k26_large_m_capacities():
 # bf16_rows_always and en_order with the V4.1-Flash draft layout and per-bucket tables): they enter the table only
 # when set, so a pinned digest changes only where a config sets one.
 _LATE_KNOBS = (
+    "gate_ordered",
     "stream_w",
     "free_launch",
     "early_counts",
@@ -796,7 +797,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # current table. Pinned with the ring GEMM cores at every small-input bucket and the per-bucket table
 # (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens.
 _V41EP8_FUSED_DIGEST = (
-    "417b6f141936df6499b8bb0aea97c7a22c02c166b02438385184d8f234eff2bc"
+    "2f94d7335285aae426d9a713226bf6f6b00815ae2f304c6fb1e6b51b1375a794"
 )
 
 
@@ -1518,7 +1519,7 @@ _A4W4_DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
-    "v41_flash_ep8": "ac74bec9222a1f1e2b46c388f84b3dd9993ddd36738affe377489573c5732de6",
+    "v41_flash_ep8": "e15f43f1911241e982e90f61e8944f753c1eb3d6a75c8bcc85edecd2e202f3c8",
     "v41_flash_ep4": "a441a186fb2737b0ca90af412263ba5c9bd3ba7d845e999f4a2563540137442d",
     "v41_flash_ep2": "a1ee16d373b2a1a9e70a5762bce19ff928e78e0442f2e2d934161bc73955b001",
 }

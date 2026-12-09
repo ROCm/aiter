@@ -1697,6 +1697,31 @@ def _routes_edges(ctx, args):
             )
         if not ok:
             ctx.failures.append(f"skewed {name} {n}")
+    if (
+        ctx.large_m
+        and moe.mtpr >= 2048
+        and moe._large_m._select_config(2048).fused_stage1.gate_ordered
+    ):
+        # Uneven rows, nearly every route to rank 0: the senders order their rows, so every plan takes the XCD /
+        # n-tile claims (word 1 of max_expert_tiles), also on the ranks that receive few rows or none.
+        tpr = [2048, 1024, 1536, 600, 2048, 800, 1200, 513][:world]
+        n = tpr[rank]
+        reps = -(-n // x.shape[0])
+        xi, wi = x.repeat(reps, 1)[:n].contiguous(), w.repeat(reps, 1)[:n].contiguous()
+        ii = hot.repeat(n, 1)
+        ii[::64, -1] = ctx.net["experts"] // world
+        out = _routed(moe, xi, wi, ii, max(tpr), ROUTE_LARGE_M).clone()
+        _barrier()
+        rel_ref = _rel_l2(out, _moe_reference(moe, xi, wi, ii, ctx.refw[0]))
+        claims = moe._large_m._s1_dispatch_workspace["max_expert_tiles"][1] == 1
+        ok = _all_ranks(claims, device) and rel_ref < args.rtol
+        if rank == 0:
+            print(
+                f"[EDGE] one_dest_large tpr={tpr} relL2_vs_ref={rel_ref:.6f} {'PASS' if ok else 'FAIL'}",
+                flush=True,
+            )
+        if not ok:
+            ctx.failures.append("one destination, large-input route")
 
 
 def _routes_alternation(ctx, args, outputs):
