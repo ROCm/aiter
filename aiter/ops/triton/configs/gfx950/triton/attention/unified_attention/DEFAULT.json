@@ -21,7 +21,7 @@
     ]
   },
   "attn_2d": {
-    "D_LEQ_192.Q_LEQ_1.SW": {
+    "D_EQ_192.Q_LEQ_1.SW.DT_bf16_bf16": {
       "BLOCK_M": 16,
       "num_warps": 4,
       "num_stages": 2,
@@ -284,7 +284,7 @@
     }
   },
   "attn_3d": {
-    "D_LEQ_192": {
+    "D_EQ_192": {
       "BLOCK_M": 16,
       "num_warps": 2,
       "num_stages": 1,
@@ -345,8 +345,11 @@
     }
   },
   "kv_split": {
-    "D_LEQ_192": {
-      "NUM_SEGMENTS": 64,
+    "D_EQ_192.DT_bf16_bf16": {
+      "MIN_SEGMENTS": 8,
+      "SEGMENTS_PER_CU": 16,
+      "MAX_SEGMENTS": 64,
+      "SEGMENT_TILE_MAX": 64,
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64
     },
