@@ -28,11 +28,20 @@ EPI_K3 = (
     ("add_rmsnorm_fp8", True),
 )
 EPI_RAW = (("raw_bf16", False), *EPI_ADD, ("add_rmsnorm_fp4", False))
+EPI_DSV41 = (
+    ("raw_bf16", False),
+    ("rmsnorm_only", False),
+    ("add_rmsnorm", False),
+    ("rmsnorm_only_fp8", False),
+    ("add_rmsnorm_fp8", False),
+    ("add_rmsnorm_fp4", False),
+)
 SHAPES = (
     ("q38", 64, 10, 8192, 256, 256, "fp4", "silu", EPI_Q38),
     ("k3", 128, 16, 3584, 384, 384, "fp8", "situ", EPI_K3),
     ("flash_next", 64, 10, 2560, 384, 256, "fp4", "silu", EPI_RAW),
     ("v4_flash", 64, 6, 4096, 256, 256, "fp4", "silu", EPI_RAW),
+    ("dsv41_flash", 129, 7, 5120, 640, 640, "fp8", "silu", EPI_DSV41),
 )
 
 
@@ -164,6 +173,8 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
 
     try:
         for sname, E, k, D, i2, i4, a_dt, act, epi_cases in SHAPES:
+            if sname == "dsv41_flash" and tp != 4:
+                continue
             I = i2 if tp == 2 else i4
             odd = (16, 517) if sname in ("q38", "flash_next") else (256, 1021)
             med_t = 2048 if full else 1024
@@ -270,8 +281,8 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
                     )
                     sync()
 
-                # 1b. GU-interleaved weights on k3 (auto-detected tag & explicit override)
-                if sname == "k3":
+                # 1b. GU-interleaved weights on k3 and dsv41_flash (auto-detected tag & explicit override)
+                if sname in ("k3", "dsv41_flash"):
                     from aiter.ops.shuffle import (
                         shuffle_scale_a16w4,
                         shuffle_weight_a16w4,
@@ -420,7 +431,7 @@ def test_zero_flydsl_import() -> None:
     )
     c2 = (
         "from aiter.ops.asm.fmoe_tp_sdma import load_fmoe_tp_sdma_registry as r; "
-        "assert len(EPI_MODES)==10 and len(r())==258"
+        "assert len(EPI_MODES)==10 and len(r())==314"
     )
     env = {**os.environ, "PYTHONPATH": f"{_REPO_ROOT}:{os.getenv('PYTHONPATH', '')}"}
     subprocess.run([sys.executable, "-c", f"{c1}{c2}"], check=True, env=env)

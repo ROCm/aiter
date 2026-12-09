@@ -20,6 +20,7 @@ PRESETS = {
     "flash_next": (512, 10, 2560, 384, 256, "raw_bf16", "fp4", "silu"),
     "v4_flash": (256, 6, 4096, 256, 256, "raw_bf16", "fp4", "silu"),
     "k3": (896, 16, 3584, 384, 384, "rmsnorm_only", "fp8", "situ"),
+    "dsv41_flash": (385, 7, 5120, 640, 640, "raw_bf16", "fp8", "silu"),
 }
 
 
@@ -60,12 +61,20 @@ def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
     (w1_q, w1_s), (w2_q, w2_s) = q4(2 * I, D, D), q4(D, I, I * tp)
     w1, w2 = moe_shuffle_weight(w1_q), moe_shuffle_weight(w2_q)
     w1_ss, w2_ss = moe_shuffle_scale(w1_s, E), moe_shuffle_scale(w2_s, E)
-    if a_dt == "fp8":
+    if a_dt == "fp8" and act == "situ":
         os.environ["AITER_SITUV2_A8W4"] = "1"
         w1_st = moe_shuffle_weight(w1_q, E, True, True)
         w1_ss_st = moe_shuffle_scale(w1_s, E, True, True)
         moe_kw = {"activation": ai.ActivationType.Situv2, "beta": 4.0}
         moe_kw.update(linear_beta=25.0, gate_mode=fm.GateMode.INTERLEAVE)
+    elif a_dt == "fp8":
+        w1_st = moe_shuffle_weight(w1_q, E, True, True)
+        w1_ss_st = moe_shuffle_scale(w1_s, E, True, True)
+        moe_kw = {
+            "activation": ai.ActivationType.Silu,
+            "quant_dtype_a": ai.dtypes.fp8,
+            "gate_mode": fm.GateMode.INTERLEAVE,
+        }
     else:
         w1_st, w1_ss_st, moe_kw = w1, w1_ss, {"activation": ai.ActivationType.Silu}
     moe_kw.update(quant_type=ai.QuantType.per_1x32, w1_scale=w1_ss_st, w2_scale=w2_ss)
