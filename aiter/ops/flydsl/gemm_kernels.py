@@ -23,17 +23,17 @@ from .gemm_a16w16_cat_x_ring import (
 )
 from .gemm_a16w16_gfx1250 import gemm_a16w16 as gemm_a16w16_gfx1250
 from .gemm_a16w16_ring import gemm_a16w16_ring, ring_name_tiling
-from .gemm_a16w16_small_m import (
-    SMALL_M_ARCHS,
-    SMALL_M_POLICIES,
-    gemm_a16w16_small_m,
-)
 from .kernels.gemm_a16w16_gfx950 import (
     SPLIT_K_SEMAPHORE_MAX_LEN,
     gemm_a16w16,
 )
 from .kernels.gemm_a16w16_skinny_gfx950 import gemm_a16w16_skinny
-from .kernels.gemm_a16w16_small_m_common import small_m_config_from_hgemm
+from .kernels.gemm_a16w16_small_m import (
+    SMALL_M_ARCHS,
+    SMALL_M_POLICIES,
+    gemm_a16w16_small_m,
+    small_m_name_error,
+)
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 __all__ = [
@@ -77,7 +77,7 @@ RING_POLICY = "rg"
 # t<M rows of a tile>x64x64x<ring depth>_ks<K splits>_w1x4x1. K is read as five chunks, so K % 320 == 0 and
 # split_k % 5 == 0; gfx950 with 256 CUs, bf16, no bias, no bias fusion; B is row-major or AITER-preshuffled.
 RING_SPLITK_POLICY = "rk"
-# The small-M policies (gemm_a16w16_small_m.py) take an exact M of 1 to 5 on gfx942 and gfx950, bf16 in and out.
+# The small-M policies (kernels/gemm_a16w16_small_m.py) take an exact M of 1 to 5 on gfx942 and gfx950, bf16 in and out.
 # smw (one wave per output, v_dot2, no MFMA): t<M per wave>x<N per wave>x<K vector>x<prefetch depth>_ks1_w1x1x1_gm0.
 # smbm (4x4x4 MFMA): t4x<columns per wave>x<B load width>x<prefetch stages>_ks1_w1x<waves>x<K unroll>_gm<WGs per CU>.
 # Their other axes are optional name fields: _eu<waves per EU>, _rbp (ds_bpermute lane reduction instead of DPP),
@@ -314,9 +314,7 @@ def _small_m_kernel_params(match, dtype, out_dtype, k_stagger, b_non_temporal):
         "a_lds": match.group("a_lds") is not None,
         "persistent_n": match.group("persistent_n") is not None,
     }
-    try:
-        small_m_config_from_hgemm(params)
-    except ValueError:
+    if small_m_name_error(params, params["target_gfx"]) is not None:
         return None
     return params
 
@@ -433,7 +431,7 @@ def flydsl_hgemm(
     partials are summed in split order (deterministic).
     For both ring policies ``bpreshuffle=True`` reads AITER's
     ``shuffle_weight(w, (16, 16))`` layout in place; otherwise B is row-major.
-    ``policy="smw"``/``"smbm"`` select the small-M kernels (``gemm_a16w16_small_m``)
+    ``policy="smw"``/``"smbm"`` select the small-M kernels (``kernels/gemm_a16w16_small_m.py``)
     for an exact M of 1 to 5 on gfx942 and gfx950, BF16 in and out, with the name
     fields described at ``SMALL_M_POLICIES`` and the small-M axes ``waves_per_eu``,
     ``reduction_bpermute``, ``contraction``, ``a_lds`` and ``persistent_n``. A may
@@ -477,32 +475,29 @@ def flydsl_hgemm(
             )
         if waves_per_eu is None:
             raise ValueError("small-M policies need waves_per_eu")
-        if out is None:
-            out = torch.empty((a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device)
+        if split_k != 1 or m_waves != 1 or k_stagger:
+            raise ValueError(
+                "small-M policies take split_k=1, m_waves=1 and no K-stagger"
+            )
         return gemm_a16w16_small_m(
             a,
             b,
-            out,
-            {
-                "policy": policy,
-                "block_m": block_m,
-                "block_n": block_n,
-                "block_k": block_k,
-                "stages": stages,
-                "split_k": split_k,
-                "m_waves": m_waves,
-                "n_waves": n_waves,
-                "k_waves": k_waves,
-                "group_m": group_m,
-                "k_stagger": k_stagger,
-                "b_non_temporal": b_non_temporal,
-                "waves_per_eu": waves_per_eu,
-                "reduction_bpermute": reduction_bpermute,
-                "contraction": contraction,
-                "a_lds": a_lds,
-                "persistent_n": persistent_n,
-            },
+            policy=policy,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+            stages=stages,
+            n_waves=n_waves,
+            k_waves=k_waves,
+            group_m=group_m,
+            waves_per_eu=waves_per_eu,
+            b_non_temporal=b_non_temporal,
+            reduction_bpermute=reduction_bpermute,
+            contraction=contraction,
+            a_lds=a_lds,
+            persistent_n=persistent_n,
             bias=bias,
+            out=out,
             stream=launch_stream,
         )
     if policy in TDM_POLICIES:

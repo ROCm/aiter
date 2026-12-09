@@ -480,7 +480,7 @@ def _small_m_row_rejects_layout(config, a, b, bias, out) -> bool:
     params = kernels.get_flydsl_hgemm_kernel_params(str(config.get("kernelName", "")))
     if params is None or params["policy"] not in kernels.SMALL_M_POLICIES:
         return False
-    from aiter.ops.flydsl.gemm_a16w16_small_m import small_m_layout_supported
+    from aiter.ops.flydsl.kernels.gemm_a16w16_small_m import small_m_layout_supported
 
     return not small_m_layout_supported(a, b, bias) or (
         out is not None and not out.is_contiguous()

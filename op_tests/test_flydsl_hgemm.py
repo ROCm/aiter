@@ -28,13 +28,13 @@ from aiter import dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl import flydsl_hgemm
 from aiter.ops.flydsl.gemm_a16w16_band import band_stream_config
-from aiter.ops.flydsl.gemm_a16w16_small_m import SMALL_M_ARCHS
 from aiter.ops.flydsl.gemm_kernels import (
     SMALL_M_POLICIES,
     flydsl_hgemm_kernel_name,
     get_flydsl_hgemm_kernel_params,
     small_m_hgemm_kwargs,
 )
+from aiter.ops.flydsl.kernels.gemm_a16w16_small_m import SMALL_M_ARCHS
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import (
     benchmark,
