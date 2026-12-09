@@ -335,6 +335,16 @@ def fused_gdn_verify_qkvz(
                 if ticket_relaxed:
                     tile_args["TICKET_SEM"] = "relaxed"
                 grid_split, num_warps = split, split_warps
+                split_opt = int(os.environ.get("AITER_GDN_VERIFY_SPLIT_OPT", "0"))
+                if split_opt:
+                    if (split_opt & 1) and tile_args.get("UNROLL_HEADS", False) and (
+                        ratio // split, max_query_len, cap, head_k_dim, head_v_dim, split_warps
+                    ) == (1, 4, 16, 128, 128, 4):
+                        tile_args["REGISTER_REPLAY"] = True
+                    if split_opt & 2:
+                        tile_args["DEFER_TICKET"] = True
+                    if split_opt & 4:
+                        tile_args["DIRECT_OUT_U"] = True
     if mx32:
         if kernel not in (_fused_gdn_verify_chunk, _fused_gdn_verify_chunk_mat):
             raise ValueError(

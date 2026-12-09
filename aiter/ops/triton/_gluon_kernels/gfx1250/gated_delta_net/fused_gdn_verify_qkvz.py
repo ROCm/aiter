@@ -1332,6 +1332,8 @@ def _fused_gdn_verify_chunk_mat(
     FLUSH_BF16: gl.constexpr = False,
     GROUPED_REPLAY: gl.constexpr = False,
     REGISTER_REPLAY: gl.constexpr = False,
+    DEFER_TICKET: gl.constexpr = False,
+    DIRECT_OUT_U: gl.constexpr = False,
 ):
     """The verify step of _fused_gdn_verify_chunk with the window in matrix form.
 
@@ -1570,8 +1572,20 @@ def _fused_gdn_verify_chunk_mat(
             kr_heads.index(0),
         )
     if REGISTER_REPLAY:
-        gl.static_assert(GROUPED_REPLAY and UNROLL_HEADS)
-        gl.static_assert((CAP_P2, K, V, T_P2, RATIO, NW) == (16, 128, 128, 4, 2, 4))
+        gl.static_assert((GROUPED_REPLAY or SPLIT > 1) and UNROLL_HEADS)
+        gl.static_assert((CAP_P2, K, V, T_P2, NW) == (16, 128, 128, 4, 4))
+        gl.static_assert(RATIO == 1 or RATIO == 2)
+        if not GROUPED_REPLAY:
+            for hr in gl.static_range(RATIO):
+                _load_replay_keys(
+                    RecordK + slot * rk_slot_stride + (group * RATIO + hr) * rk_head_stride,
+                    committed,
+                    rk_pos_stride,
+                    K,
+                    CAP_P2,
+                    rec_shared,
+                    kr_heads.index(hr),
+                )
         replay_layout: gl.constexpr = gl.BlockedLayout([1, 4], [1, 32], [NW, 1], [1, 0])
         residual_heads = ()
         for h in gl.static_range(RATIO):
@@ -1646,10 +1660,7 @@ def _fused_gdn_verify_chunk_mat(
         False,
         True,
     )
-    if SPLIT > 1:
-        # Every lane has used its conv inputs (the window is in LDS): one ticket
-        # per (conv slot, key head), the resource it guards. The owner's store
-        # depends on the returned ticket, so it follows every program's reads.
+    if SPLIT > 1 and not DEFER_TICKET:
         gl.barrier()
         lane = gl.arange(0, 32 * NW, layout=conv_layout)
         ticket = gl.atomic_add(
@@ -1686,6 +1697,28 @@ def _fused_gdn_verify_chunk_mat(
     p_lds = gl.allocate_shared_memory(gl.float32, [RATIO, P_ROWS, V], rows_shared)
     gl.amd.gfx1250.tdm.async_wait(0)
     gl.barrier()
+    if SPLIT > 1 and DEFER_TICKET:
+        t_lane = gl.arange(0, 32 * NW, layout=conv_layout)
+        t_raw = gl.atomic_add(
+            Tickets + conv_slot * KH + kgroup + t_lane * 0,
+            gl.full([32 * NW], 1, gl.int32, layout=conv_layout),
+            mask=(t_lane == 0) & valid,
+            sem=TICKET_SEM,
+            scope="gpu",
+        )
+    if DIRECT_OUT_U and not GROUPED_REPLAY:
+        for hk in gl.static_range(RATIO):
+            k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                base=RecordK
+                + slot * rk_slot_stride
+                + (group * RATIO + hk) * rk_head_stride
+                + first * rk_pos_stride,
+                shape=[tokens, K],
+                strides=[rk_pos_stride, 1],
+                block_shape=[T_P2, K],
+                layout=rows_shared,
+            )
+            gl.amd.gfx1250.tdm.async_store(k_desc, [0, 0], keys_lds)
     if GROUPED_REPLAY:
         _conv_state_store(qk_ops, T_MAX, valid, tokens, conv_width_stride)
         _conv_state_store(v_ops, T_MAX, valid, tokens, conv_width_stride)
@@ -1915,78 +1948,109 @@ def _fused_gdn_verify_chunk_mat(
     else:
         rms = gl.rsqrt(gl.sum(core * core, 2) / V + eps)
     normalized = core * rms[:, :, None] * weight * _silu_fast(z.to(gl.float32))
-    # OUT_MX32 keeps the bf16 output in LDS and quantizes it after the barrier below.
-    o_dtype: gl.constexpr = gl.bfloat16 if OUT_MX32 else Output.dtype.element_ty
-    o_lds = gl.allocate_shared_memory(o_dtype, [T_P2, RATIO, V], flat3)
-    o_lds.permute([1, 0, 2]).store(normalized.to(o_dtype))
-    u_lds = gl.allocate_shared_memory(
-        RecordU.dtype.element_ty,
-        [RATIO, T_P2, V],
-        flat3,
-        u.to(RecordU.dtype.element_ty),
-    )
-    # The global stores go last: a barrier waits for every store in flight. The
-    # output and the records u and k go by TDM (rows past the tokens are out of
-    # bounds), at positions first .. first + tokens.
-    gl.barrier()
-    if OUT_MX32:
-        # 1x32 MXFP8 for the out projection, bit-identical to the bf16 output followed
-        # by the standalone 1x32 quant (see _fused_gdn_verify_chunk): the bf16 rows
-        # [t, RATIO * V] read back as [t * RATIO * V / 32, 32], one group a row.
-        gl.static_assert(V % 32 == 0, "whole 32-column groups per value head")
-        HG: gl.constexpr = RATIO * V // 32  # groups of the program in a row
-        G: gl.constexpr = T_P2 * HG
-        mx_layout: gl.constexpr = _mx32_layout(G, NW)
-        y = o_lds.reinterpret(gl.bfloat16, [G, 32], rows_shared).load(mx_layout)
-        r = gl.arange(0, G, layout=gl.SliceLayout(1, mx_layout))
+    USE_DIRECT_OUT_U: gl.constexpr = DIRECT_OUT_U and OUT_MX32 and (RATIO == 1) and (VW == 4) and (SV == 1)
+    if USE_DIRECT_OUT_U:
+        gl.static_assert(V == 128)
+        y_reg = gl.reshape(
+            gl.permute(
+                gl.reshape(normalized.to(gl.bfloat16).to(gl.float32), [T_P2, 4, 32]),
+                [1, 0, 2],
+            ),
+            [4 * T_P2, 32],
+        )
+        r_reg = gl.arange(0, 4 * T_P2, layout=gl.SliceLayout(1, y_reg.type.layout))
         _mx32_store(
-            y.to(gl.float32),
-            bos + r // HG,
-            group * HG + r % HG,
-            r // HG < tokens,
+            y_reg,
+            bos + (r_reg % T_P2),
+            group * 4 + (r_reg // T_P2),
+            (r_reg % T_P2) < tokens,
             Output,
             OutScale,
             VH * V // 32,
             N32K4,
         )
+        u_2d = gl.reshape(u.to(RecordU.dtype.element_ty), [T_P2, V])
+        ut = gl.arange(0, T_P2, layout=gl.SliceLayout(1, u_2d.type.layout))[:, None]
+        uv = gl.arange(0, V, layout=gl.SliceLayout(0, u_2d.type.layout))[None, :]
+        gl.store(
+            RecordU
+            + slot * ru_slot_stride
+            + group * ru_head_stride
+            + (first + ut) * ru_pos_stride
+            + uv,
+            u_2d,
+            mask=valid & (ut < tokens),
+        )
     else:
-        o_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=Output + bos * VH * V + group * RATIO * V,
-            shape=[tokens, RATIO * V],
-            strides=[VH * V, 1],
-            block_shape=[T_P2, RATIO * V],
-            layout=rows_shared,
+        o_dtype: gl.constexpr = gl.bfloat16 if OUT_MX32 else Output.dtype.element_ty
+        o_lds = gl.allocate_shared_memory(o_dtype, [T_P2, RATIO, V], flat3)
+        o_lds.permute([1, 0, 2]).store(normalized.to(o_dtype))
+        u_lds = gl.allocate_shared_memory(
+            RecordU.dtype.element_ty,
+            [RATIO, T_P2, V],
+            flat3,
+            u.to(RecordU.dtype.element_ty),
         )
-        gl.amd.gfx1250.tdm.async_store(
-            o_desc,
-            [0, 0],
-            o_lds.reinterpret(o_dtype, [T_P2, RATIO * V], rows_shared),
-        )
-    u_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=RecordU
-        + slot * ru_slot_stride
-        + group * RATIO * ru_head_stride
-        + first * ru_pos_stride,
-        shape=[RATIO, tokens, V],
-        strides=[ru_head_stride, ru_pos_stride, 1],
-        block_shape=[RATIO, T_P2, V],
-        layout=flat3,
-    )
-    gl.amd.gfx1250.tdm.async_store(u_desc, [0, 0, 0], u_lds)
-    if not GROUPED_REPLAY:
-        for h in range(RATIO):
-            k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-                base=RecordK
-                + slot * rk_slot_stride
-                + (group * RATIO + h) * rk_head_stride
-                + first * rk_pos_stride,
-                shape=[tokens, K],
-                strides=[rk_pos_stride, 1],
-                block_shape=[T_P2, K],
+        gl.barrier()
+        if OUT_MX32:
+            gl.static_assert(V % 32 == 0, "whole 32-column groups per value head")
+            HG: gl.constexpr = RATIO * V // 32
+            G: gl.constexpr = T_P2 * HG
+            mx_layout: gl.constexpr = _mx32_layout(G, NW)
+            y = o_lds.reinterpret(gl.bfloat16, [G, 32], rows_shared).load(mx_layout)
+            r = gl.arange(0, G, layout=gl.SliceLayout(1, mx_layout))
+            _mx32_store(
+                y.to(gl.float32),
+                bos + r // HG,
+                group * HG + r % HG,
+                r // HG < tokens,
+                Output,
+                OutScale,
+                VH * V // 32,
+                N32K4,
+            )
+        else:
+            o_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                base=Output + bos * VH * V + group * RATIO * V,
+                shape=[tokens, RATIO * V],
+                strides=[VH * V, 1],
+                block_shape=[T_P2, RATIO * V],
                 layout=rows_shared,
             )
-            gl.amd.gfx1250.tdm.async_store(k_desc, [0, 0], keys_lds)
+            gl.amd.gfx1250.tdm.async_store(
+                o_desc,
+                [0, 0],
+                o_lds.reinterpret(o_dtype, [T_P2, RATIO * V], rows_shared),
+            )
+        u_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            base=RecordU
+            + slot * ru_slot_stride
+            + group * RATIO * ru_head_stride
+            + first * ru_pos_stride,
+            shape=[RATIO, tokens, V],
+            strides=[ru_head_stride, ru_pos_stride, 1],
+            block_shape=[RATIO, T_P2, V],
+            layout=flat3,
+        )
+        gl.amd.gfx1250.tdm.async_store(u_desc, [0, 0, 0], u_lds)
+    if not GROUPED_REPLAY:
+        if not DIRECT_OUT_U:
+            for h in range(RATIO):
+                k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                    base=RecordK
+                    + slot * rk_slot_stride
+                    + (group * RATIO + h) * rk_head_stride
+                    + first * rk_pos_stride,
+                    shape=[tokens, K],
+                    strides=[rk_pos_stride, 1],
+                    block_shape=[T_P2, K],
+                    layout=rows_shared,
+                )
+                gl.amd.gfx1250.tdm.async_store(k_desc, [0, 0], keys_lds)
         if SPLIT > 1:
+            if DEFER_TICKET:
+                ticket = gl.max(gl.where(t_lane == 0, t_raw, 0), 0)
+                qk_owner = (ticket & (SPLIT - 1)) == SPLIT - 1
             _conv_state_store(
                 qk_ops,
                 T_MAX,
