@@ -507,6 +507,12 @@ def _k3_no_sink(num_heads, device):
     return torch.full((num_heads,), -1e30, dtype=torch.float32, device=device)
 
 
+@functools.cache
+def _k3_zero_indptr(num_queries, device):
+    """A kv_indptr for the reduce launch, which reads but does not use it."""
+    return torch.zeros(num_queries + 1, dtype=torch.int32, device=device)
+
+
 _K3_LAZY_TH = 8.0
 _K3_Q_IN_KERNEL = True
 _K3_BF16_PARTIALS = False  # optional: bf16 acc partials, not bit-exact
@@ -763,18 +769,19 @@ def k3_mla_reduce_v_up_gate(partials, w_uv, out, gate=None, attn_sink=None):
     if attn_sink is None:
         attn_sink = _k3_no_sink(num_heads, m.device)
     s_pad = 1 << (live - 1).bit_length()
-    if 8 < num_queries <= 16 or num_queries > 128:
-        # Measured slower fused here (16 rows: 32-split slabs; 256 rows: the
+    if 8 < num_queries <= 16 or num_queries > 64:
+        # Measured slower fused here (16 rows: 32-split slabs; > 64 rows: the
         # row loop): the same three steps as separate launches.
         lat = torch.empty(num_queries, num_heads, lat, dtype=torch.bfloat16, device=m.device)
         nope = K3_MLA_640_NOPE
-        _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, 1)](
+        red_split = 2 if num_queries <= 16 else 1  # as _forward_k3_640
+        _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, red_split)](
             m, l, acc, attn_sink,
-            *(torch.zeros(num_queries + 1, dtype=torch.int32, device=m.device),) * 2,
+            *(_k3_zero_indptr(num_queries, m.device),) * 2,  # unused: ALL_SPLITS
             lat, m.stride(0), m.stride(1), m.stride(2), m.stride(0), m.stride(1),
             m.stride(2), *acc.stride(), *lat.stride(), num_heads, nope, s_pad,
-            BLOCK_H=1, BLOCK_D=nope, BLOCK_K=32, HAS_EXTRA=False, lse_ptr=None,
-            HAS_LSE=False, ALL_SPLITS=True, live_splits=live,
+            BLOCK_H=1, BLOCK_D=nope // red_split, BLOCK_K=32, HAS_EXTRA=False,
+            lse_ptr=None, HAS_LSE=False, ALL_SPLITS=True, live_splits=live,
             num_warps=4 if s_pad >= 16 else 1, waves_per_eu=4,
         )  # fmt: skip
         from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import batched_gemm_bf16
