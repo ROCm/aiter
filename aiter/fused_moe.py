@@ -338,9 +338,20 @@ def _plain_eager(x, *tensors):
     )
 
 
-def _op_or_eager_body(op, x, *tensors):
-    """Keep the custom op where a tracer, mode or tensor subclass handles it."""
-    body = getattr(op, "_eager_body", op) if _plain_eager(x, *tensors) else op
+_PLAIN_SCALAR_TYPES = frozenset((bool, int, float, str, type(None), torch.dtype))
+
+
+def _op_or_eager_body(op, x, *tensors, scalars=()):
+    """Keep the custom op where a tracer, mode or tensor subclass handles it.
+
+    The op's schema also converts or rejects a tensor passed for a scalar
+    parameter (a one-element tensor becomes a number), so such a call keeps it.
+    """
+    eager = _plain_eager(x, *tensors) and (
+        _PLAIN_SCALAR_TYPES.issuperset(map(type, scalars))
+        or not any(isinstance(s, torch.Tensor) for s in scalars)
+    )
+    body = getattr(op, "_eager_body", op) if eager else op
     if body is op or not torch.autograd._profiler_enabled():
         return body
 
@@ -581,6 +592,26 @@ def fused_moe(
         w1_global_scale,
         w2_global_scale,
         post_gemm2_rms_weight,
+        scalars=(
+            doweight_stage1,
+            block_size_M,
+            moe_sorting_dispatch_policy,
+            dtype,
+            hidden_pad,
+            intermediate_pad,
+            splitk,
+            swiglu_limit,
+            beta,
+            linear_beta,
+            gate_mode,
+            quant_dtype_a,
+            quant_dtype_a2,
+            post_gemm2_rms_eps,
+            post_gemm2_rms_zero_centered,
+            herd_topk,
+            herd_routed_scaling_factor,
+            deterministic,
+        ),
     )(
         hidden_states=hidden_states,
         w1=w1,

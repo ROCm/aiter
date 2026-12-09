@@ -534,6 +534,12 @@ def test_plain_eager_only_for_real_eager_tensors():
     assert fm._op_or_eager_body(fm.fused_moe_, x) is fm.fused_moe_._eager_body
     # The direct call must still ask the kernel plugin providers first.
     assert fm.fused_moe_._eager_body.__aiter_plugin_op__.name == "fused_moe"
+    scalars = (False, -1, 1e-6, None, torch.bfloat16, "separated")
+    body = fm._op_or_eager_body(fm.fused_moe_, x, scalars=scalars)
+    assert body is fm.fused_moe_._eager_body
+    # The schema turns a one-element tensor into a number and rejects others.
+    for eps in (torch.tensor(1e-5), torch.ones(2)):
+        assert fm._op_or_eager_body(fm.fused_moe_, x, scalars=(eps,)) is fm.fused_moe_
 
     class Passthrough(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):

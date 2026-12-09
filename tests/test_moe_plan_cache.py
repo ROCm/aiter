@@ -130,6 +130,7 @@ def _load_host_functions(scope, tree=TREE, *, extra_names=()):
         "_check_moe_plan",
         "_check_moe_plan_route",
         "_fused_moe_impl",
+        "_PLAIN_SCALAR_TYPES",
         "_op_or_eager_body",
     }
     names.update(extra_names)
@@ -213,6 +214,7 @@ class PlanCacheTests(unittest.TestCase):
             "GateMode": Gate,
             "math": math,
             "os": os,
+            "torch": types.SimpleNamespace(dtype=type("dtype", (), {})),
             "_SILU_VALUE": Activation.Silu.value,
             "_MOE_PLANS": {},
             "_MOE_PLANS_MAX": 1024,
@@ -838,6 +840,50 @@ class PlanCacheTests(unittest.TestCase):
         events.clear()
         self.scope["_plain_eager"].return_value = True
         self.assertIs(select(body, None), body)  # no _eager_body on this callable
+
+    def test_a_tensor_for_a_scalar_parameter_keeps_the_op(self):
+        def body(value):
+            return value
+
+        def op(value):
+            return body(value)
+
+        op._eager_body = body
+        self.scope["torch"] = types.SimpleNamespace(
+            Tensor=Tensor,
+            autograd=types.SimpleNamespace(_profiler_enabled=lambda: False),
+        )
+        select = self.scope["_op_or_eager_body"]
+        self.assertIs(select(op, None, scalars=(False, -1, 1e-6, None, "s")), body)
+
+        class Int(int):
+            pass
+
+        self.assertIs(select(op, None, scalars=(1e-6, Int(1))), body)
+        # The schema turns a one-element tensor into a number and rejects others.
+        for eps in (Tensor(()), Tensor((2,))):
+            self.assertIs(select(op, None, scalars=(1e-6, eps)), op)
+
+    def test_every_forwarded_scalar_reaches_the_eager_check(self):
+        fused_moe = next(
+            n for n in TREE.body if getattr(n, "name", None) == "fused_moe"
+        )
+        call = next(
+            n
+            for n in ast.walk(fused_moe)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Call)
+            and getattr(n.func.func, "id", None) == "_op_or_eager_body"
+        )
+        select = call.func
+        tensors = {a.id for a in select.args[1:]}
+        scalars = next(k.value for k in select.keywords if k.arg == "scalars")
+        forwarded = {
+            k.arg
+            for k in call.keywords
+            if isinstance(k.value, ast.Name) and k.value.id == k.arg
+        }
+        self.assertEqual({e.id for e in scalars.elts}, forwarded - tensors)
 
 
 if __name__ == "__main__":
