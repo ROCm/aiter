@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""QKV front chain (MiniMax-M3.1 TP4, 17-128 decode rows: one launch to 64 rows, split-3 GEMM + reduce-insert above) against the
+"""QKV front chain (MiniMax-M3.1 TP4, 17-512 decode rows: one launch to 64 rows, split-K GEMM + reduce-insert above) against the
 unfused public path.
 
 Reference: the same bf16 activation through aiter's MXFP8 quantizer + ``gemm_a8w8_blockscale`` + ``fused_qknorm_idxrqknorm``
@@ -77,7 +77,9 @@ needs_gfx950 = pytest.mark.skipif(get_gfx_runtime() != "gfx950", reason="gfx950 
 @needs_gfx950
 @pytest.mark.parametrize("skip", [0, 3])
 @pytest.mark.parametrize(
-    "m", [17, 24, 32, 40, 48, 56, 64, 65, 72, 80, 81, 96, 97, 112, 128]
+    "m",
+    [17, 24, 32, 40, 48, 56, 64, 65, 72, 80, 81, 96, 97, 112, 128]
+    + [129, 136, 192, 200, 256, 264, 320, 384, 448, 505, 512],
 )
 def test_chain_matches_public_path(m, skip):
     from aiter.ops.flydsl.kernels.qkv_chain import qkv_chain_insert
@@ -544,6 +546,36 @@ def test_fused_tier_matches_plain_tier(m, ks):
 
 
 @needs_gfx950
+@pytest.mark.parametrize("m", [129, 200, 256, 512])
+@pytest.mark.parametrize(
+    "ks, kw",
+    [(1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (3, 2)],
+)
+def test_k_waves_are_the_finer_split_summed_in_wave_order(m, ks, kw):
+    """A ``KW`` K-wave workgroup's slab z is, bit for bit, the ``ks * KW``-part slabs z * KW .. z * KW + KW - 1 of the
+    one-wave kernel summed in wave order; cached W loads change no byte.
+    """
+    from aiter.ops.flydsl.kernels import mxfp8_gemm_decode_splitk as sk
+    from aiter.ops.quant import per_group_quant_hip
+
+    weight, _, chain_scale, _, _ = _setup()
+    x, _, _ = _inputs(m)
+    xq, xs = per_group_quant_hip(
+        x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+    )
+    fine = sk.mxfp8_gemm_decode_splitk(
+        xq, xs, weight, chain_scale, cfg=(4, 5, True, False), ks=ks * kw
+    ).view(ks, kw, m, front.N)
+    want = fine[:, 0]
+    for w in range(1, kw):
+        want = want + fine[:, w]
+    got = sk.mxfp8_gemm_decode_splitk(
+        xq, xs, weight, chain_scale, cfg=(4, 5, False, False, kw, False), ks=ks
+    )
+    assert torch.equal(got, want)
+
+
+@needs_gfx950
 def test_defer_not_ok_and_mismatch():
     weight, w_scale, chain_scale, aux, cs = _setup()
     x, pos, slot = _inputs(40)
@@ -650,7 +682,9 @@ def test_fused_front_is_bitwise_the_unfused_split_chain(m, ks):
 
 
 @needs_gfx950
-@pytest.mark.parametrize("m", [1, 8, 16, 17, 31, 32, 33, 48, 63, 64])
+@pytest.mark.parametrize(
+    "m", [1, 8, 16, 17, 31, 32, 33, 48, 63, 64, 129, 200, 256, 384, 505, 512]
+)
 def test_chain_shuffled_activation_is_bitwise_row(m):
     """``shuffle=True`` (the preshuffled operand the pull AR + RMSNorm writes with its shuffled MXFP8
     output: ``shuffle_weight(layout=(16, 16))`` codes, ``shuffle_scale_a16w4`` scales, padding rows left as garbage)
@@ -693,6 +727,44 @@ def test_chain_shuffled_activation_is_bitwise_row(m):
             msg=f"shuffled vs row {name}, m={m}",
         )
         assert err == 0, f"{name}: {err:.2%} of bytes differ"
+
+
+@needs_gfx950
+def test_split_tier_refuses_a_shuffled_activation_outside_its_rows():
+    from aiter.ops.flydsl.kernels.qkv_chain import qkv_chain_insert
+
+    chain = _Chain(65, seed=3)
+    wsh, _, chain_scale, qw, kw, iqw, ikw, cs, ks, vs = chain.w
+    a = torch.zeros(80, K, dtype=dtypes.fp8)
+    s = torch.zeros(96, K // 32, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="shuffled activation at"):
+        qkv_chain_insert(
+            a, s, wsh, chain_scale, 65, qw, kw, iqw, ikw, cs, chain.pos, chain.slot,
+            chain.slot, chain.kv, chain.ix, ks, vs, chain.q, chain.iq, eps=1e-6,
+            shuffle=True,
+        )  # fmt: skip
+
+
+def test_shuffled_activation_preferred_rows():
+    from aiter.ops.flydsl.kernels import qkv_chain as ch
+
+    want = {
+        1: False,
+        16: False,
+        17: True,
+        64: True,
+        65: False,
+        128: False,
+        129: True,
+        512: True,
+        513: False,
+    }
+    assert {m: ch.shuffled_activation_preferred(m) for m in want} == want
+    rows = (1, 64, 65, 128, 129, 512, 513)
+    assert [ch.chain_supported(m) for m in rows] == [True] * 4 + [False] * 3
+    assert [ch.chain_supported(m, shuffle=True) for m in rows] == [
+        True, True, False, False, True, True, False,
+    ]  # fmt: skip
 
 
 if __name__ == "__main__":

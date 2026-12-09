@@ -11,7 +11,8 @@ otherwise JIT each of them on its first decode batch of that size. This module r
 inside :func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``) at 128 rows, bisected down to 1 row where the
 runtime switches kernels. The split factor ``ks`` is the default (3); another ``ks`` is a caller's override. A second
 job replays the 1-64 rows again with ``shuffle=True`` (the pull AR's preshuffled MXFP8 output), whose
-cooperative kernel is a separate build per row tile.
+cooperative kernel is a separate build per row tile, and a third the 129-512 rows the split tier serves only shuffled
+(its K-wave row-table tiles and reduce-insert per K split).
 
 Usage:
     python -m aiter.aot.flydsl.qkv_front
@@ -30,8 +31,9 @@ DEFAULT_CSVS: list[str] = []
 AOT_ARCH_DEFAULT = "gfx950"
 _CU_NUM = 256
 _MIN_ROWS, _MAX_ROWS = 1, 128
-# the one-launch tier, the only one that reads a shuffled activation (``qkv_chain.COOP_ROWS``)
+# the one-launch tier (``qkv_chain.COOP_ROWS``) and the split tier's shuffled rows (``mxfp8_gemm_decode_splitk.SHUFFLED_ROWS``)
 _COOP_MAX_ROWS = 64
+_SHUF_SPLIT_ROWS = (129, 512)
 
 
 def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
@@ -44,13 +46,22 @@ def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list
             "m": _MAX_ROWS,
             "m_low": _MIN_ROWS,
         },
-        # the shuffled activation: the one-launch tier only
+        # the shuffled activation: the one-launch tier
         {
             "kernel_name": "qkv_front_n2560_k6144_ashuf",
             "gfx": AOT_ARCH_DEFAULT,
             "cu_num": cu_num,
             "m": _COOP_MAX_ROWS,
             "m_low": _MIN_ROWS,
+            "shuffle": True,
+        },
+        # the split tier's shuffled rows (no probe lands on 65-128, which take the row-major activation only)
+        {
+            "kernel_name": "qkv_front_n2560_k6144_ashuf_split",
+            "gfx": AOT_ARCH_DEFAULT,
+            "cu_num": cu_num,
+            "m": _SHUF_SPLIT_ROWS[1],
+            "m_low": _SHUF_SPLIT_ROWS[0],
             "shuffle": True,
         },
     ]
