@@ -506,6 +506,7 @@ def _k3_no_sink(num_heads, device):
 
 _K3_LAZY_TH = 8.0
 _K3_Q_IN_KERNEL = True
+_K3_BF16_PARTIALS = False  # optional bf16 acc partials: not bit-exact (<= 1 ulp)
 
 
 @functools.cache
@@ -650,7 +651,7 @@ def _forward_k3_640(
         part_l = torch.empty_like(part_m)
         part_acc = torch.empty(
             (num_queries, s_pad, h_padded, nope),
-            dtype=torch.float32,
+            dtype=torch.bfloat16 if _K3_BF16_PARTIALS else torch.float32,
             device=q.device,
         )
         pm_strides, pa_strides = part_m.stride(), part_acc.stride()

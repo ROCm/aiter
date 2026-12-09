@@ -538,5 +538,6 @@ def _pa_decode_sparse_fp8(
         offs = (hp[:, None] * ap_stride_h + dp[None, :] * ap_stride_d).to(gl.int32)
         for J in gl.static_range(8):
             gl.amd.cdna4.buffer_store(
-                acc[J], ab, offs + J * 64 * ap_stride_d, mask=(hp < H)[:, None]
+                acc[J].to(acc_partial_ptr.dtype.element_ty), ab,
+                offs + J * 64 * ap_stride_d, mask=(hp < H)[:, None],
             )

@@ -607,7 +607,9 @@ def _pa_decode_sparse_reduce(
         [KV_SPLITS, BLOCK_H, BLOCK_D],
         SH3,
     )
-    smemAcc = gl.allocate_shared_memory(gl.float32, [KV_SPLITS, BLOCK_H, BLOCK_D], SH3)
+    smemAcc = gl.allocate_shared_memory(
+        acc_partial_ptr.dtype.element_ty, [KV_SPLITS, BLOCK_H, BLOCK_D], SH3
+    )
     gl.amd.gfx1250.tdm.async_load(acc_desc, [0, 0, 0], smemAcc)
 
     # Scrub stale segments (TDM bulk-loads the full slab including segments
@@ -638,7 +640,7 @@ def _pa_decode_sparse_reduce(
     gl.amd.gfx1250.tdm.async_wait(0)
     m_p = smemM.load(L_KH)  # [KV_SPLITS, BLOCK_H]
     l_p = smemL.load(L_KH)  # [KV_SPLITS, BLOCK_H]
-    a_p = smemAcc.load(BLK3)  # [KV_SPLITS, BLOCK_H, BLOCK_D]
+    a_p = smemAcc.load(BLK3).to(gl.float32)  # [KV_SPLITS, BLOCK_H, BLOCK_D]
 
     m_p = gl.where(seg_active, m_p, neg_inf)
     l_p = gl.where(seg_active, l_p, zero_kh)
