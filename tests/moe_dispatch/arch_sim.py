@@ -144,10 +144,11 @@ def _patched(obj, name, value):
 
 @contextlib.contextmanager
 def simulated_arch(name):
+    import torch
+
     import aiter
     import aiter.fhmoe as _fhmoe  # noqa: F401 - preload before scanning bindings
     import aiter.fused_moe as fm
-    import torch
     from aiter.jit.utils import chip_info
     from aiter.moev2 import paths
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import recipe as _mega_recipe
