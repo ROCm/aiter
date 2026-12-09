@@ -171,6 +171,7 @@ if __name__ == "__main__":
     # Stays 1 if no try finishes.
     exit_code = 1
     mp.set_start_method("spawn", force=True)
+    process = None
     while retries <= MAX_TRY:
         try:
             process = mp.Process(target=runGemmTuner, args=(), daemon=False)
