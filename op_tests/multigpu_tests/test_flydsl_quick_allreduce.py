@@ -1300,7 +1300,7 @@ def _capture_first_rank(rank: int, tp: int, init_method: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Shared rank workers (``FLYDSL_SHARED_WORKERS=1``, see ``flydsl_allreduce_bench``)
+# Shared rank workers (see ``flydsl_allreduce_bench``)
 # ---------------------------------------------------------------------------
 # The spawns that only need an engine (``_SHARED_TARGETS``) run as jobs on one
 # long-lived process per rank and world size. True inside such a worker: the
@@ -1362,7 +1362,7 @@ def _spawn(target, world_size: int, **kwds) -> list:
     """*target* on every rank of a new spawn, with *kwds* and the rendezvous."""
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(f"unsupported world_size={world_size}")
-    if fab.shared_workers_enabled() and target in _SHARED_TARGETS:
+    if target in _SHARED_TARGETS:
         timeout = float(os.environ.get("FLYDSL_QR_TIMEOUT", str(SPAWN_TIMEOUT_S)))
         return _shared(world_size, target, kwds, timeout)
     init_method = get_distributed_init_method(get_ip(), get_open_port())
@@ -2282,7 +2282,7 @@ def _spawn_ranks(worker, world_size: int, *, timeout: float | None = None, **kwd
     """*worker* once per rank in a spawn pool, with ``rank``, ``tp`` and
     ``init_method`` added to *kwds*. Returns each rank's result."""
     timeout = float(os.environ.get("FLYDSL_QR_TIMEOUT", str(timeout or 3600)))
-    if fab.shared_workers_enabled() and worker in _SHARED_TARGETS:
+    if worker in _SHARED_TARGETS:
         return _shared(world_size, worker, kwds, timeout)
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     pool = get_context("spawn").Pool(processes=world_size)

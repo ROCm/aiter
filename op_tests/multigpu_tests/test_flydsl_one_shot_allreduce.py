@@ -1083,7 +1083,7 @@ def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> 
     """*target* on every rank of a new spawn, with *kwds* and the rendezvous."""
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(f"unsupported world_size={world_size}")
-    if fab.shared_workers_enabled() and target in _SHARED_TARGETS:
+    if target in _SHARED_TARGETS:
         return _shared(world_size, target, kwds, timeout)
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     pool = Pool(processes=world_size)
@@ -1117,7 +1117,7 @@ def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> 
 
 
 # ---------------------------------------------------------------------------
-# Shared rank workers (``FLYDSL_SHARED_WORKERS=1``, see ``flydsl_allreduce_bench``)
+# Shared rank workers (see ``flydsl_allreduce_bench``)
 # ---------------------------------------------------------------------------
 # The spawns that only need an engine (``_SHARED_TARGETS`` and the fused
 # ``_fused_spawn`` modes) run as jobs on one long-lived process per rank and
@@ -2160,7 +2160,7 @@ def _fused_spawn(
         raise RuntimeError(
             f"OneShotAllReduceRMSNorm needs {world_size} GPUs, have {n_gpu}"
         )
-    if fab.shared_workers_enabled() and mode not in _COLD_FUSED_MODES:
+    if mode not in _COLD_FUSED_MODES:
         gathered = _shared(
             world_size,
             _fused_job,

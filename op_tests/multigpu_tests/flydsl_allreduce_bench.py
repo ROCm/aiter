@@ -254,20 +254,14 @@ def speedup(base_us: float | None, us: float | None) -> float | None:
 # ---------------------------------------------------------------------------
 # A verify spawn costs a process start, ``import torch``/``aiter``, a
 # distributed init and a teardown -- several seconds at TP4 and ~25 s at TP8 --
-# while the engine build and the checks take a fraction of that. With
-# ``FLYDSL_SHARED_WORKERS=1`` a test file runs the spawns that only need an
-# engine as jobs on one long-lived process per rank and world size, which joins
-# its groups once (``setup``). The checks that need a clean process by design
-# (production dispatch, skewed init, first call in capture, cold-start
-# assertions) keep their own spawn.
-SHARED_WORKERS_ENV = "FLYDSL_SHARED_WORKERS"
+# while the engine build and the checks take a fraction of that. A test file
+# therefore runs the spawns that only need an engine as jobs on one long-lived
+# process per rank and world size, which joins its groups once (``setup``).
+# The checks that need a clean process by design (production dispatch, skewed
+# init, first call in capture, cold-start assertions) keep their own spawn.
 # A job sees the parent's environment for these, as a fresh process would
 # inherit it, whatever an earlier job in the worker set or deleted.
 ENV_PREFIXES = ("AITER_", "FLYDSL_")
-
-
-def shared_workers_enabled() -> bool:
-    return os.environ.get(SHARED_WORKERS_ENV, "0") == "1"
 
 
 def _server_loop(rank: int, tp: int, init_method: str, setup, jobs, results) -> None:
