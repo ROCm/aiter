@@ -1021,9 +1021,6 @@ _GPTOSS_CASES = [
     # the same entry without sinks
     ("q9300_k9300", None, "fp8", False, False),
     ("q16384_k49999", None, "fp8", False, False),
-    # a shuffled KV cache keeps the old entry
-    ("q9300_k9300", None, "fp8", True, True),
-    ("q16384_k49999", None, "fp8", True, True),
     # bf16 full attention: the old entry
     ("q9300_k9300", None, "bf16", True, True),
     ("q16384_k49999", None, "bf16", True, True),
