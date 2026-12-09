@@ -10,13 +10,6 @@ cco arena, and one layer is
     results are ready, wait for the ranks the token went to, read its rows there
     and sum them)
 
-NAIVE_MEGA_COMBINE=push (read at construction) combines as step 3 first did
-instead: combine (each recv row's result pushed back to its source rank) ->
-barrier -> reduce (per token, the sum over the ranks it went to). Both sum the
-same rows in the same order, so the two give the same bits.
-NAIVE_PULL_READ=tdm (read at construction): combine_pull moves each row with one
-TDM into LDS instead of per-lane global loads; the same bits again.
-
 The recv rows keep mori's token-major layout, so the expert compute is the one
 the mori recipe of steps 0-2 ran:
 
@@ -31,7 +24,7 @@ the mori recipe of steps 0-2 ran:
        (w1's gate / up rows are paired in 16-row blocks, interleave_gate_up)
     4. GEMM2, naive kernel: bf16 [rows, hidden]
     5. per recv row, the weighted sum of its local routes (flydsl_moe_gather_reduce)
-       into the arena's y region, the row the combine pushes back
+       into the arena's y region, the row its source rank pulls
 
 Every launch keeps a static grid, sized for the worst case the way production
 sizes it, so the whole layer can be captured into a CUDA graph; tiles past psum
@@ -74,18 +67,7 @@ from naive_grouped_gemm_mxfp4 import (
     naive_grouped_gemm_mxfp4,
     preshuffle_weights,
 )
-from naive_moe_p2p import (
-    STAMP_FIELDS,
-    STAMP_SLOTS,
-    arena_layout,
-    barrier,
-    combine,
-    combine_pull,
-    dispatch,
-    peer_table,
-    reduce,
-    region,
-)
+from naive_moe_p2p import arena_layout, barrier, combine_pull, dispatch, peer_table, region
 from naive_moe_route import naive_route_gather
 
 
@@ -252,14 +234,6 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         if recipe.dispatch_wire != "fp4" or recipe.compute.activation != ActivationType.Silu:
             raise NotImplementedError("NaiveMegaMoE runs SiLU on the fp4 dispatch wire only")
         self.recipe, self.geometry = recipe, geometry
-        self.combine_mode = os.environ.get("NAIVE_MEGA_COMBINE", "pull")
-        if self.combine_mode not in ("pull", "push"):
-            raise ValueError(f"NAIVE_MEGA_COMBINE={self.combine_mode!r}: pull or push")
-        # NAIVE_PULL_READ=tdm: combine_pull moves each row with one TDM into LDS
-        # instead of per-lane global loads (vgpr); the same bits either way
-        self.pull_read = os.environ.get("NAIVE_PULL_READ", "vgpr")
-        if self.pull_read not in ("vgpr", "tdm"):
-            raise ValueError(f"NAIVE_PULL_READ={self.pull_read!r}: vgpr or tdm")
         g = geometry
         world, tokens, hidden, topk = g.world_size, g.max_tokens_per_rank, g.model_dim, g.topk
         rows = world * tokens  # recv rows
@@ -279,7 +253,6 @@ class NaiveMegaMoE(MegaMoEGfx1250):
                 region(mem, lay, "recv_ids", torch.int32, (rows, topk)),
                 region(mem, lay, "recv_wts", torch.float32, (rows, topk)),
             )
-            self._comb = region(mem, lay, "comb", torch.bfloat16, (world, tokens, hidden))
             self._x = torch.empty(tokens, hidden // 2, dtype=torch.uint8, device=dev)
             self._x_scale = torch.empty(tokens, hidden // 32, dtype=torch.uint8, device=dev)
             # Every recv row is live; one no local expert hit has only dropped routes.
@@ -288,15 +261,6 @@ class NaiveMegaMoE(MegaMoEGfx1250):
             self._expert_out = region(mem, lay, "y", torch.bfloat16, (rows, hidden))
             self._out = torch.empty(tokens, hidden, dtype=torch.bfloat16, device=dev)
             self._phase = torch.ones(1, dtype=torch.int64, device=dev)
-            # NAIVE_PULL_STAMPS=<prefix> (diagnostics): combine_pull's per-workgroup
-            # timestamps of the last STAMP_SLOTS layers, saved by close() to
-            # <prefix>_r<rank>.pt
-            self._stamp_path = os.environ.get("NAIVE_PULL_STAMPS")
-            self._stamps = None
-            if self._stamp_path and self.combine_mode == "pull":
-                self._stamps = torch.zeros(
-                    STAMP_SLOTS, tokens, STAMP_FIELDS, dtype=torch.int64, device=dev
-                )
             torch.cuda.synchronize()
         except BaseException:
             self._symm.close()
@@ -357,14 +321,9 @@ class NaiveMegaMoE(MegaMoEGfx1250):
             w1=w1, w1_scale=w1_scale, w2=w2, w2_scale=w2_scale, tiles=self.tiles,
             out=self._expert_out,
         )  # fmt: skip
-        if self.combine_mode == "pull":
-            return combine_pull(
-                self.peers, self.layout, self._phase, topk_ids, self._out, rank=rank,
-                stamps=self._stamps, read=self.pull_read, **exp,
-            )  # fmt: skip
-        combine(self.peers, self.layout, self._recv[2], self._expert_out, rank=rank, **exp)
-        barrier(self.peers, self.layout, self._phase, rank)
-        return reduce(self._comb, topk_ids, self._out, experts_per_rank=g.experts_per_rank)
+        return combine_pull(
+            self.peers, self.layout, self._phase, topk_ids, self._out, rank=rank, **exp
+        )
 
     __call__ = forward
 
@@ -378,6 +337,4 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         arena, self._symm = getattr(self, "_symm", None), None
         if arena is not None:
             torch.cuda.synchronize()
-            if getattr(self, "_stamps", None) is not None:
-                torch.save(self._stamps.cpu(), f"{self._stamp_path}_r{self.geometry.rank}.pt")
             arena.close()

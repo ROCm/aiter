@@ -285,11 +285,11 @@ tpr 1024 336.2 → 337.1（+0.3%，PR −0.2%），都在噪声以内。
 |---|---|
 | `naive_mega_moe.py` | `naive_moe_experts`（专家计算，第 2 步起没变）、`NaiveMegaMoE`（第 3 步：自己的 cco arena 和一层的顺序）、`naive_expert_weights`（权重转 naive 布局）、`naive_tiles`（查调优表） |
 | `naive_moe_route.py` | 第 1 步：路由映射 + A 搬运的 3 个 kernel（route、psum、gather）和 host 入口 `naive_route_gather` |
-| `naive_moe_p2p.py` | 第 3 步：跨卡的部分。arena 布局、对端地址表、barrier，推的 dispatch / combine 和源 rank 的 reduce；拉的 combine（`combine_pull`，默认，见 `NAIVE_COMBINE_PLAN.md`） |
+| `naive_moe_p2p.py` | 第 3 步：跨卡的部分。arena 布局、对端地址表、barrier，推的 dispatch；一个 kernel 的拉式 combine（`combine_pull`：发 ready、等、TDM 读进 LDS、求和，见 `NAIVE_COMBINE_PLAN.md`） |
 | `bench_naive_mega_moe.py` | bench 入口，参数和 `bench_mega_moe.py` 相同 |
 | `test_naive_mega_moe.py` | 专家计算的单卡正确性：模拟 token-major 的接收行，和 fp32 参考比，并检查 `num_valid` 之后的行没被写 |
 | `test_naive_moe_route.py` | 第 1 步的单卡正确性：和 torch 路由映射比 psum、每条路由的行、搬过去的 payload 和 scale |
-| `test_naive_moe_p2p.py` | 第 3 步传输的单卡正确性：4 块普通显存假装 4 个 rank 的 arena，查 dispatch 的接收行、combine + reduce 的和，以及拉的结果和它逐位相同 |
+| `test_naive_moe_p2p.py` | 第 3 步传输的单卡正确性：4 块普通显存假装 4 个 rank 的 arena，查 dispatch 的接收行、`combine_pull` 的和（和 fp32 参考逐位相同）以及 `ready` 槽 |
 
 第 0–2 步用 mori 的那一版在 `4ffb304139`。
 
@@ -518,6 +518,10 @@ GEMM2 的 A（fp4 `[rows, inter/2]`）和它的 e8m0。单独的 `act_mul_and_mx
 不再用 mori：dispatch 和 combine 都换成最简单的推，即发送端把行直接写进对端的内存，接收端只读本地。接收区保持 mori 的
 token-major 布局，所以第 2 步的专家计算（路由映射、gather、两个 TDM 的 GEMM、gather_reduce）一行不改。mori 的调优
 （远端原子占槽、发送端的行合并、分块调度）都没有做。
+
+> 12-09 起 combine 一侧（下面第 5–7 步：combine、barrier、reduce）换成了一个 kernel `naive_moe_combine_pull`：
+> 拉，TDM 读，`comb` 区换成 `y`（gather_reduce 的输出）和 `ready`，arena 从 22.7 MiB 降到 12.7 MiB；
+> tpr 256 每层 229.2 → 218.9 us。见 `NAIVE_COMBINE_PLAN.md`。本节描述的是推的版本（`5b30a758f`）。
 
 每个 rank 一块 cco 对称内存（`naive_moe_p2p.arena_regions`），所有 rank 布局相同，所以 rank p 的某个区域就是
 `peers[p] + 偏移`。`peers` 是各 rank arena 起点的地址表，构造时由一个 kernel 从 cco window（`lsa_ptr(p, 0)`）填一次；

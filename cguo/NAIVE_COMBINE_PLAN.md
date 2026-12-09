@@ -152,6 +152,7 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
 
 做了什么（已完成）：默认走 `combine_pull`。按 D3，`NAIVE_MEGA_COMBINE=push`（在构造时读）回到推 + barrier + reduce，
 同一份代码可以交替计时。bench 打印的 `# naive experts` 行带上了 `combine pull|push`。
+（12-09 清理时推的路径和这个开关都删了，只留拉，见第 7 节。）
 
 ### Step 4：单卡测试（`test_naive_moe_p2p.py`）
 
@@ -247,6 +248,8 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
 
 ### 3. kernel 里的时间戳
 
+（12-09 清理时时间戳的代码删了，`36ff329bc` 里还有。）
+
 - **怎么打开**：`NAIVE_PULL_STAMPS=<路径前缀>`。打开后 `build_combine_pull(stamps=True)`，每个 WG 的 thread 0 往
   `ts[phase % 64, t]` 记以下字段：
   - 6 个时间点：开始、发完信号、poll 完、acquire 完、load 全部回来、store 完成；
@@ -298,7 +301,7 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
 - **c.** 等 GPU 空出来再跑一遍，更新绝对值。
 - 之后再按原计划做第 3 步的 4 卡 microbench（预先置好 `ready`、没有等待），试 D4（TDM）和 D5（一个 token 拆给多个 WG）。
 
-### 5. 读改成 TDM + LDS（D4，12-09，`ct-heliosr-2b805-c3-2`，还没在卡上跑）
+### 5. 读改成 TDM + LDS（D4，12-09，`ct-heliosr-2b805-c3-2`；4 卡结果见第 6 节）
 
 只换读的方式，网格（一个 token 一个 WG）、信号、求和顺序都不动，所以输出应该和 VGPR 版逐位相同。
 `build_combine_pull(read="tdm")`，`NAIVE_PULL_READ=tdm` 打开（在构造时读；默认还是 `vgpr`，等验证完再切）：
@@ -325,14 +328,79 @@ ISA（只编译：`~/mega_bench/compile_pull.py`，`HIP_VISIBLE_DEVICES=-1 COMPI
 待跑（`~/mega_bench/series_pull_tdm.sh`，GPU 空闲时）：单卡测试 → MEGA-CHECK 2 / 8 层两种读法、dump 逐位比较
 （`cmp_pull_dumps.py`）→ 预热后 vgpr → tdm → 完整 MegaMoE 交替两轮 → 两种读法的 kernel 表。
 
+### 6. 4 卡结果：vgpr vs tdm，一个 kernel vs 三个 kernel（12-09，`ct-heliosr-2b805-c3-1` 重启后，`cguo_gemm_1111`）
+
+都是 tpr 256、8 层，3 轮交替计时（`run_pull.sh`，`NOWAIT=1`），per_layer_us。下面每种做法都过了 2 层 MEGA-CHECK
+（logits_diff 0.042265），4 卡 logits 和推逐位相同。
+
+**读的方式**（都是一个 kernel 的拉）：
+
+| | round1 | round2 | round3 | 平均 | `combine_pull`（各 rank） |
+|---|---|---|---|---|---|
+| vgpr | 226.2（foreign 4） | 224.7 | 224.4 | 224.6（round2/3） | 21.1（17.4 20.1 24.4 22.6） |
+| tdm | 218.5（foreign 8） | 219.2 | 219.9 | 219.6（round2/3） | **16.9**（16.1 13.2 20.9 17.2） |
+
+- tdm 每层快 5.0 us。kernel 本身平均少 4.3 us；等得最少的 rank（基本开销）从约 17.4 降到 13.2，已经低于 mori 的拉式
+  combine（18.2，基本开销 15.7，是 12-08 的数）。
+- 时间戳（rank 1，等得最少）：一个 WG 从开始到数据读完的中位数没变（10.9 → 10.7），尾巴短了：最后一个 WG 读完
+  14.0 → 12.1，最后一个 store 15.1 → 12.1。vgpr 每个 WG 有 8 次 `global_inv SCOPE_SYS`，最慢的要 5 us；tdm 最多 3 次。
+
+**一个 kernel vs 三个 kernel**：pull3 = gather_reduce 写进 arena 的 y → barrier → 不带同步的拉
+（没有 ready 信号、不等待、不做 acquire）。
+
+| | round1 | round2 | round3 | 平均 | `combine_pull` | barrier（每次 × 每层次数） |
+|---|---|---|---|---|---|---|
+| tdm，一个 kernel | 218.2 | 219.5 | 219.5 | **219.1** | 16.6（15.7 14.4 19.8 16.2） | 13.5 × 1 |
+| tdm，三个 kernel | 221.3 | 221.6 | 222.3 | 221.7 | **10.8**（10.4 11.2 10.3 11.2） | 11.7 × 2 |
+| vgpr，一个 kernel | 225.0 | 225.1 | 226.2 | 225.4 | 22.3（20.3 20.6 27.0 21.5） | 15.7 × 1 |
+| vgpr，三个 kernel | 224.7 | 226.8（foreign 15） | 224.9 | 约 224.8 | 12.9（10.5 13.7 13.4 14.0） | 16.0 × 2 |
+
+- 不带同步时，TDM 拉本身要 10.8 us，4 个 rank 几乎一样；vgpr 是 12.9。纯搬数据 TDM 快约 2 us。
+- tdm 下一个 kernel 比三个 kernel 每层快 2.6 us：省掉一次 barrier，kernel 里的同步又便宜（每个 WG 只有一个 lane
+  轮询，最多 3 次 acquire）。vgpr 下 kernel 里的同步贵（每个 WG 8 次 acquire），省掉的 barrier 被抵消，两者一样快。
+- 所以 TDM 带来的约 6 us 里，约 2 us 来自搬数据本身，约 3 us 来自 kernel 内同步变便宜，后者只有一个 kernel 才拿得到。
+
+**推的三个 kernel 换成 TDM**（顺带测的）：combine 改成一个 wave 的 WG，TDM 读进 LDS 再 TDM 写到对端；reduce 改成
+TDM 读进 LDS 再求和。
+
+| | push | 只换 combine | 只换 reduce | 都换 |
+|---|---|---|---|---|
+| per_layer_us（3 轮平均） | 230.3 | 224.6 | 228.9 | 223.9 |
+| combine / reduce kernel | 14.7 / 4.1 | 9.8 / 4.0 | 14.8 / 3.2 | 9.7 / 3.2 |
+
+排名：一个 kernel 的 tdm 拉 219.1 < 三个 kernel 的 tdm 拉 221.7 < 推 + TDM 223.9 < vgpr 拉 ≈ 225 < 推 230.3。
+这些实验代码（pull3、推的 TDM）没有提交，patch 在 `~/gemm_repro_1111/mega/wip_pull3_pushtdm.patch`。
+
+### 7. 清理：只留一个 kernel 的 TDM 拉（12-09）
+
+结论是一个 kernel 的 TDM 拉最快，所以代码只留它，并且相对拉之前的 `5b30a758f`（第 3 步，推）改动尽量少：
+- `naive_moe_p2p.py`：删推的 `combine`；`reduce` 原地改成 `combine_pull`（TDM 读，结构同第 5 节）；arena 的 `comb`
+  原位换成 `y`，加 `ready`；加 `lds_load`。vgpr 读、时间戳（`steady_now`、`STAMP_*`）、`went_to` 都不要了；
+  `max_iters` 留着（测试里等待超时就 trap，不会挂死）。
+- `naive_mega_moe.py`：`_expert_out` 放进 arena 的 `y`，删 `_comb`，`forward` 最后三行换成 `combine_pull`。
+  `NAIVE_MEGA_COMBINE`、`NAIVE_PULL_READ`、`NAIVE_PULL_STAMPS` 都删了。
+- `bench_naive_mega_moe.py` 和 `5b30a758f` 一样。`test_naive_moe_p2p.py`：combine + reduce 那段换成 `combine_pull`，
+  和 fp32 参考逐位比，再查 `ready` 槽和 phase。
+- 相对 `5b30a758f`：py 改动 +138 / −107（`36ff329bc` 是 +403 / −17），其中约 −50 是删掉的推的 combine。
+
+验证：单卡测试 4/4；4 卡 2 层 MEGA-CHECK PASS（0.042265），logits 和推逐位相同；arena 22.7 → 12.7 MiB。
+
+| per_layer_us | round1 | round2 | round3 | 平均 | kernel 表那次 |
+|---|---|---|---|---|---|
+| naive（清理后） | 218.7 | 219.2 | 218.8 | **218.9** | 218.6 |
+| 完整 MegaMoE（mori） | 203.4 | 203.0 | 202.9 | **203.1** | 203.6 |
+
+清理后 `combine_pull` 16.9 us（17.7 14.4 20.9 14.5），和清理前一样（求和改成基准 reduce 的写法，LDS 读放在
+`if u < UNITS` 里，速度不变）。和完整版还差 15.8 us/层。
+
 ## 待定
 
 | | 选项 | 建议 | 决定 |
 |---|---|---|---|
-| D1 合成方式 | 拉 / 推 + 按行 flag | 拉：一个 rank 只发一次信号，没有驻留卡死的问题 | |
+| D1 合成方式 | 拉 / 推 + 按行 flag | 拉：一个 rank 只发一次信号，没有驻留卡死的问题 | 拉，一个 kernel（第 6 节） |
 | D2 每个 WG 等谁 | 只等 token 去过的 rank / 等全部 4 个 | 只等去过的；平均一个 token 去 3.5 个 rank，收益小，等全部也可以 | |
-| D3 旧的推路径 | 用环境变量保留 / 直接替换 | 保留，同一份代码交替计时；arena 多 10.5 MB（`comb`），测完再删 | |
-| D4 跨卡读 | 每个 lane 普通 `global_load` / TDM | 先普通 load，所有段先发出再等；延迟压不住再考虑 TDM（mori 用 TDM） | |
+| D3 旧的推路径 | 用环境变量保留 / 直接替换 | 保留，同一份代码交替计时；arena 多 10.5 MB（`comb`），测完再删 | 测完删了（第 7 节） |
+| D4 跨卡读 | 每个 lane 普通 `global_load` / TDM | 先普通 load，所有段先发出再等；延迟压不住再考虑 TDM（mori 用 TDM） | TDM（每层快 5 us，第 6 节） |
 | D5 一个 token 几个 WG | 1 个 / hidden 拆到 2–4 个 | 先 1 个（grid 256）；延迟藏不住再拆，让在途的 load 更多 | |
 
 ## 风险
