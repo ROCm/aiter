@@ -731,7 +731,10 @@ def test_input_checks():
     or of another dtype on forward_small_m, a current device other than the layer's
     (the kernels launch on the current device's stream), counts that are not every
     rank's or fewer than this rank's rows, and a path the call does not take or that
-    does not exist."""
+    does not exist; weights bound as another tensor at a bound address (a reshaped
+    view: checked again, not taken from the cache) and MegaMoEV2's bound-weight
+    attributes assigned. Then MegaMoEV2's call forms run: a raw stream handle and
+    forward_prequant's mask_invalid_slots."""
     mega = _STATE["layers"]["full"]
     n = MTPR + 1
     ids = torch.zeros((n, TOPK), dtype=torch.int32, device="cuda")
@@ -742,6 +745,7 @@ def test_input_checks():
     x_scale = torch.ones((n, groups), dtype=torch.float32, device="cuda")
     small = {"max_tokens": SMALL_MTPR}
     other = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
+    bound = (mega._s1_w1, mega._s1_w1_scale, mega.w2, mega.w2_scale)
 
     def elsewhere(call):
         with torch.cuda.device(other):
@@ -806,6 +810,14 @@ def test_input_checks():
             ValueError,
             lambda: mega.forward(x[:1], wts[:1], ids[:1], route="medium_M"),
         ),
+        "bind_weights with a reshaped view of the bound w1": (
+            ValueError,
+            lambda: mega.bind_weights(mega._s1_w1.view(-1), *bound[1:]),
+        ),
+        "assigning MegaMoEV2's _s1_w1": (
+            AttributeError,
+            lambda: setattr(mega, "_s1_w1", bound[0]),
+        ),
     }
     for name, (error, call) in cases.items():
         try:
@@ -813,6 +825,13 @@ def test_input_checks():
         except error:
             continue
         raise AssertionError(f"{name}: no {error.__name__}")
+    assert mega._s1_w1 is bound[0], "a refused binding replaced the bound w1"
+    raw = torch.cuda.current_stream().cuda_stream
+    mega.forward(x[:1], wts[:1], ids[:1], stream=raw)
+    mega.forward_prequant(
+        x_q[:1], x_scale[:1], wts[:1], ids[:1], mask_invalid_slots=True
+    )
+    torch.cuda.synchronize()
 
 
 def test_routes():
@@ -949,12 +968,22 @@ def test_eligible_bounds():
         assert not eligible(**{**shape, **kwargs}), f"{name}: taken"
 
 
+def _markdown(df, index=True, floatfmt="g"):
+    """``df`` as a markdown table, or as plain text without tabulate (which
+    DataFrame.to_markdown needs and aiter does not require): only rank 0 prints, and
+    an error there would leave the other ranks waiting in the next collective."""
+    try:
+        return df.to_markdown(index=index, floatfmt=floatfmt)
+    except ImportError:
+        return df.to_string(index=index, float_format=lambda v: format(v, floatfmt))
+
+
 def _summary(title, rows, rank):
     if rank == 0 and rows:
         aiter.logger.info(
             "%s summary (markdown):\n%s",
             title,
-            pd.DataFrame(rows).to_markdown(index=False),
+            _markdown(pd.DataFrame(rows), index=False),
         )
 
 

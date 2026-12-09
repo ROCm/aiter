@@ -40,7 +40,7 @@ import test_mega_moe_gfx942 as tm
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from test_mega_moe_gfx942 import _free_port, _make_weights, _skip_reason
+from test_mega_moe_gfx942 import _free_port, _make_weights, _markdown, _skip_reason
 
 import aiter
 from aiter import dtypes
@@ -491,7 +491,7 @@ def _tune_report(args, cases, times, paths, policy):
         args.model,
         WORLD,
         args.routing,
-        df.to_markdown(index=False, floatfmt=".0f"),
+        _markdown(df, index=False, floatfmt=".0f"),
     )
     totals = {k: sum(v) for k, v in cost.items()}
     log(
@@ -534,13 +534,13 @@ def _report(args, steps, calls, times):
         total[f"{cfg} vs {cfgs[0]}"] = (total[cfg] / total[cfgs[0]] - 1).map(
             "{:+.1%}".format
         )
-    log("MoE ms over the steps (markdown):\n%s", total.to_markdown(floatfmt=".1f"))
+    log("MoE ms over the steps (markdown):\n%s", _markdown(total, floatfmt=".1f"))
     per_step = df.groupby("step")[cfgs].sum().div(kinds, axis=0) / 1e3
-    log("MoE ms per step (markdown):\n%s", per_step.to_markdown(floatfmt=".2f"))
+    log("MoE ms per step (markdown):\n%s", _markdown(per_step, floatfmt=".2f"))
     target = df[df.part == "target"]
     calls_by = target.groupby(["step", "rows/rank <="])[cfgs]
     table = calls_by.mean().join(calls_by.size().rename("calls"))
-    log("us per target call (markdown):\n%s", table.to_markdown(floatfmt=".0f"))
+    log("us per target call (markdown):\n%s", _markdown(table, floatfmt=".0f"))
 
 
 def main():
