@@ -599,10 +599,12 @@ def test_mha_dao_ai_contract(return_softmax):
     assert lse.dtype == torch.float32
 
 
-def test_mha_dao_ai_score_buffer():
-    """A caller's score buffer of another layout and dtype changes neither the dropout
-    pattern nor the returned dtype: the random numbers are indexed by the logical position,
-    as the backward indexes them, and the scores are returned in q's dtype."""
+@pytest.mark.parametrize("causal", [False, True])
+def test_mha_dao_ai_score_buffer(causal):
+    """A caller's score buffer of another layout, dtype and contents changes neither the
+    dropout pattern nor the returned scores: the random numbers are indexed by the logical
+    position, as the backward indexes them, the buffer is zeroed, and the scores are
+    returned in q's dtype."""
     from aiter.ops.triton._triton_kernels.attention.dao_ai import interface_v2
 
     torch.manual_seed(20)
@@ -620,7 +622,7 @@ def test_mha_dao_ai_score_buffer():
             None,
             0.17,
             d**-0.5,
-            False,
+            causal,
             -1,
             -1,
             0.0,
@@ -629,16 +631,18 @@ def test_mha_dao_ai_score_buffer():
         )
 
     out_ref, _, scores_ref, _ = call(None)
-    # float32, and transposed: its strides are not those of a contiguous (B, Hq, Sq, Sk).
-    buffer = torch.zeros(
-        (batch, heads, seqlen_k, seqlen_q), device="cuda", dtype=torch.float32
+    # float32, not zero, and transposed: its strides are not those of a contiguous
+    # (B, Hq, Sq, Sk).
+    buffer = torch.full(
+        (batch, heads, seqlen_k, seqlen_q), -1.0, device="cuda", dtype=torch.float32
     ).transpose(2, 3)
     out, _, scores, _ = call(buffer)
 
     assert scores.dtype == q.dtype and scores.shape == scores_ref.shape
     dropped = scores_ref < 0
-    assert 0.1 < dropped.float().mean() < 0.25
+    assert 0.1 < dropped.float().sum() / (scores_ref != 0).float().sum() < 0.25
     assert torch.equal(scores < 0, dropped)
+    assert torch.equal(scores == 0, scores_ref == 0)
     assert torch.equal(out, out_ref)
 
 

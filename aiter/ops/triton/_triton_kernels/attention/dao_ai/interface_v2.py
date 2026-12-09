@@ -117,6 +117,9 @@ def fwd(
             device=q.device,
             dtype=q.dtype,
         )
+    else:
+        # The kernel writes only the allowed positions.
+        sd_mask.zero_()
 
     # call implementation
     if DEBUG:
@@ -427,6 +430,9 @@ def varlen_fwd(
             device=q.device,
             dtype=q.dtype,
         )
+    else:
+        # The kernel writes only the allowed positions.
+        sd_mask.zero_()
 
     if alibi_slopes is not None:
         if alibi_slopes.dim() == 1:
