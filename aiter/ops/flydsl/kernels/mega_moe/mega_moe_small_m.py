@@ -1119,8 +1119,11 @@ def compile_mega_moe_stage1(
         flag_first=bool(comb_flag_first) and tok_counters)
     # The GEMM2 scratch words (the claim result, the plan word) are written while GEMM1 runs: past its A buffers.
     g2_scratch_off = max(g2_lay["bytes"], g1_a_bytes)
-    # g2_steal: one more scratch word (at +16), the stolen unit.
+    # g2_steal: one more scratch word (at +16), the stolen unit: (XCD offset << 16 | unit in that XCD's slice), so a
+    # rank's GEMM2 units (g2_n_blocks a sorted m-tile; an expert's rows pad to whole m-tiles) stay below 2^16.
     G2_STEAL = bool(g2_steal)
+    max_m_tiles = (fz_npes * fz_mtpr * min(fz_k, fz_epr) + sort_block_m - 1) // sort_block_m + fz_epr
+    assert not G2_STEAL or max_m_tiles * g2_n_blocks < 1 << 16
     lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + (20 if G2_STEAL else 16) + 15) // 16 * 16)
     # The shared units run before and after the routed work, in the pool.
     if v41_shared:

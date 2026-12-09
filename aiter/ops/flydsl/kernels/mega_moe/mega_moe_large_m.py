@@ -3587,15 +3587,26 @@ def compile_mega_moe_stage1(
     G1_CLAIM_BATCH = bool(_s2.get("g1_claim_batch", 0))
     # g1_claim_pre: thread 0's GEMM1 claim before the loop head's drain (FusedStage1Knobs.claim_pre).
     G1_CLAIM_PRE = bool(_s2.get("g1_claim_pre", 0))
-    # Thread-0-private pointer words (two dwords each) after the control words.
+    # The claim_batch block after the control words: thread-0-private pointers (two dwords each), then claim_under's
+    # two words and g1_claim_pre's claim taken before the loop head's drain. A word added to the block goes in
+    # ctl_batch_words, whose overlap or overflow fails here.
+    CTL_BATCH_WORDS = 16
     CTL_P_HEAD, CTL_P_EXPECTED, CTL_P_READY, CTL_P_SRCMAP, CTL_P_ORDER = (CTL_WORDS + 2 * i for i in range(5))
-    # claim_under: the unit thread 0 claimed ahead and its kind (_AHEAD_NONE: none).
+    # claim_under (requires claim_batch): the unit thread 0 claimed ahead and its kind (_AHEAD_NONE: none).
     G1_UNDER = int(_s2.get("g1_under", 0))
     CTL_AHEAD, CTL_AHEAD_MODE = CTL_WORDS + 10, CTL_WORDS + 11
-    # g1_claim_pre: the claim taken before the loop head's drain (a free word of the claim_batch block; past
-    # claim_under's words when both are on).
+    # g1_claim_pre's word: past claim_under's words when both are on.
     CTL_PRE_WORK = CTL_WORDS + (12 if G1_UNDER else 10)
-    ctl_words = CTL_WORDS + (16 if G1_CLAIM_BATCH else 0)
+    ctl_batch_words = (
+        [w + d for w in (CTL_P_HEAD, CTL_P_EXPECTED, CTL_P_READY, CTL_P_SRCMAP, CTL_P_ORDER) for d in (0, 1)]
+        + [CTL_PRE_WORK]
+        + ([CTL_AHEAD, CTL_AHEAD_MODE] if G1_UNDER else [])
+    )
+    assert len(set(ctl_batch_words)) == len(ctl_batch_words)
+    assert all(CTL_WORDS <= w < CTL_WORDS + CTL_BATCH_WORDS for w in ctl_batch_words)
+    assert not G1_CLAIM_PRE or G1_CLAIM_BATCH
+    assert not G1_UNDER or G1_CLAIM_BATCH
+    ctl_words = CTL_WORDS + (CTL_BATCH_WORDS if G1_CLAIM_BATCH else 0)
     # shared_fused: the claimed shared unit, broadcast to the waves.
     CTL_SH = ctl_words
     ctl_words += 1 if SH else 0
@@ -3734,6 +3745,8 @@ def compile_mega_moe_stage1(
     # g2_skip_pad class bytes: one a claimed "m". With g2_u128 (not gated) the claims walk m-tiles (G2_CM
     # m-blocks each), so half as many bytes; a gated rank may walk m-blocks and keeps one byte an m-block.
     G2_CLASS_N = ceildiv(MAX_G2_M_BLOCKS, G2_CM) if G2_U128 and not G2_U128_GATE else MAX_G2_M_BLOCKS
+    # A folded tile's A scales (sort_block_m + g1_fold_tail rows) fit the g1_short_rows extra rows.
+    assert not G1_FOLD or G1_FOLD <= G1_SHORT_ROWS
     G1_AS_ROWS = sort_block_m + (G1_SHORT_ROWS if G1_FOLD else 0)
     G1_AS_OFF = 2 * G1_AS_ROWS * A_K_STEP_BYTES
     lds_max = get_lds_capacity_bytes(arch)
