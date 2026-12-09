@@ -32,50 +32,25 @@ module up at once, for a server to call while it starts instead of stalling
 on a first request; ``python -m aiter.ops.flydsl.aot_warm_up`` does the same
 from a shell.
 
-No build prebuilds the tuned GEMM tables either (unless it is asked to:
-``AITER_FLYDSL_AOT_PREBUILD_GEMM=1``, ``aiter/aot/flydsl/common.py``): a
-tuned GEMM lookup warms its own shape up (:func:`warm_up_shape`), also
-unless ``AITER_FLYDSL_AOT_WARM_UP=0``. The first lookup of a shape in a process
-(N, K and the table's other key columns: a weight dtype, a scale block,
-bias, the dtypes of a BF16 GEMM) runs the GEMM replay of the table's rows of
-that shape, at every tuned M, for this device::
+A call of a GEMM or fused-MoE entry and a MegaMoE instance are warmed up by
+their call signature instead (``call_warm_up.py``): the first call of a
+process with a signature replays that call
+(``aiter.aot.flydsl.call_replay``) at every token count, through
+:func:`_run_once` and :func:`_replay` as the modules here are. No build
+prebuilds the tuned GEMM or MoE tables or the MegaMoE profiles either,
+unless ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1``, ``AITER_FLYDSL_AOT_PREBUILD_MOE=1``
+or ``AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`` asks for it
+(``aiter/aot/flydsl/common.py``). ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``
+turns the GEMM and MoE calls' warm-up off, and leaves the modules' and
+MegaMoE's on. Such a replay takes few workers, half of the CPUs and at most
+64 (``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count): it runs beside
+a process that serves.
 
-    python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> \\
-        --entries-only --cu-num <cu> --only n=<N> k=<K> ...
-
-Only that shape: the runtime reads the merged table of every model, most of
-whose shapes a process never meets. Such a replay also visits the M that
-rows of other backends serve, which a build's replay has no job for (a
-lookup pads M up to an OPUS row whose kernel does not take that M, and the
-runtime falls back to a FlyDSL kernel no FlyDSL row names), and it takes few
-workers, half of the CPUs and at most 64
-(``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count): it runs beside a
-process that serves, and a shape has some tens of kernels. A process that
-waits for another's replay goes on as soon as its own shape is stamped.
-
-A shape's replay is a process of its own, which imports aiter before it
-builds anything: some ten seconds a shape, one shape after another, also
-where every entry is on disk already. :func:`warm_up_tuned_tables` warms
-every shape of the tuned GEMM tables up in one replay per table instead
-(``python -m aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]`` from a
-shell), for a server to call while it starts, with ``AITER_CONFIG_GEMM_*``
-naming its model's tables: the lookups of a table warmed up so start no
-replay of their own.
-
-A fused-MoE call and a MegaMoE instance are warmed up by their call
-signature instead (``call_warm_up.py``): the first call of a process with a
-signature replays that call (``aiter.aot.flydsl.call_replay``) at every
-token count, through :func:`_run_once` and :func:`_replay` as the shapes
-here are. No build prebuilds the MoE tables or MegaMoE profiles either,
-unless ``AITER_FLYDSL_AOT_PREBUILD_MOE=1`` or
-``AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`` asks for it.
-``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`` turns the GEMM lookups' and the MoE
-calls' warm-up off, and leaves the modules' and MegaMoE's on.
-
-``--entries-only`` builds what a build's replay builds (and, for a GEMM
-shape, what the M that rows of other backends serve fall back to), but tells
-the sizes between two jobs apart by the AOT entries they request, which takes
-the host code but no trace, and does not trace a kernel that is built again.
+:func:`warm_up_tuned_tables` builds the kernels of every tuned row of the
+GEMM tables in one replay per table (``python -m
+aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]`` from a shell), for
+a server to call while it starts, with ``AITER_CONFIG_GEMM_*`` naming its
+model's tables: the replay of a call then finds most of its entries built.
 
 A stamp in the cache directory records a warm-up that ran, under the
 toolchain fingerprint and a hash of the table, of the aiter sources a replay
@@ -96,9 +71,9 @@ removed or the stamp's inputs change. Launches build what they miss.
 Not warmed up: a prebuild, a replay process, a process that may not build at
 run time (``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``, the tuners), one that cannot
 write the cache directory (it logs a warning, which for a module names the
-prebuild to run; for the tuned shapes of a directory it is one warning, not
-one per shape, as such a directory may hold a prebuild whose entries the
-launches load), a device whose CU count is unknown, and a module with no job
+prebuild to run; for the calls of a directory it is one warning, not one
+per call signature, as such a directory may hold a prebuild whose entries
+the launches load), a device whose CU count is unknown, and a module with no job
 for the device's arch.
 """
 
@@ -125,11 +100,12 @@ ENV = "AITER_FLYDSL_AOT_WARM_UP"
 _TIMEOUT_ENV = "AITER_FLYDSL_AOT_WARM_UP_TIMEOUT"
 _RETRY_ENV = "AITER_FLYDSL_AOT_WARM_UP_RETRY"
 _JOBS_ENV = "AITER_FLYDSL_AOT_WARM_UP_JOBS"
-# ``0`` turns off the warm-up of a tuned shape at its lookup alone, for an
-# image whose build prebuilt the tuned tables: the modules still warm up.
+# ``0`` turns off the warm-up of the GEMM and fused-MoE calls alone
+# (``call_warm_up.Entry.switch``), for an image whose build prebuilt the
+# tuned tables: the modules still warm up.
 SHAPES_ENV = "AITER_FLYDSL_AOT_WARM_UP_SHAPES"
-# Worker processes of a shape's replay, unless ``_JOBS_ENV`` names another
-# count: half of the CPUs, and no more than this. A shape has some tens of
+# Worker processes of a call's replay, unless ``_JOBS_ENV`` names another
+# count: half of the CPUs, and no more than this. A call has some tens of
 # kernels, so more would idle: its replay is a few seconds of starting and
 # then as long as its slowest kernel takes to build.
 _MAX_WORKERS = 64
@@ -153,16 +129,10 @@ SKIPPED = "skipped"
 
 # Module name -> what its warm-up came to, once settled for this process.
 _outcomes: dict = {}
-# The same for a tuned shape: (module, table, cells) -> outcome.
-_shapes: dict = {}
-# The lookups whose warm-up is settled for this process (``settle_lookup``):
-# (module, table, gfx, cu_num, cells).
-_lookups: set = set()
-# Tables a lookup's warm-up raised for: each is reported once (and
-# ``ImportError``, once a missing part of FlyDSL was reported).
-_lookup_errors: set = set()
-# Cache directories that cannot be written, whose shapes are not warmed up:
-# each is reported once, not at every shape.
+# The same for a tuned table warmed up at once: (module, table) -> outcome.
+_tables: dict = {}
+# Cache directories that cannot be written, whose calls are not warmed up:
+# each is reported once, not at every call signature.
 _read_only: set = set()
 _lock = threading.Lock()
 
@@ -181,18 +151,6 @@ def switched_off(name: str) -> bool:
     """Whether the switch ``name`` is set off: ``0``, ``false``, ``no`` or
     ``off`` (any case)."""
     return os.environ.get(name, "").strip().lower() in ("0", "false", "no", "off")
-
-
-def switched_on(name: str) -> bool:
-    """Whether the switch ``name`` is set on: ``1``, ``true``, ``yes`` or
-    ``on`` (any case)."""
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def shapes_enabled() -> bool:
-    """Whether a tuned lookup warms its shape up: :func:`enabled`, and not
-    ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``."""
-    return not switched_off(SHAPES_ENV) and enabled()
 
 
 def _seconds(name: str, default: float) -> float:
@@ -325,7 +283,7 @@ def _settle(settled: dict, key, what: str, warm_up) -> str | None:
 
 
 def _workers() -> int:
-    """Worker processes of a shape's replay. A build's replay takes every CPU
+    """Worker processes of a call's replay. A build's replay takes every CPU
     it may; this one runs beside the process that waits for it, the other
     ranks loading their weights and whatever else the host serves, so it
     takes half of the CPUs this process may use, at most ``_MAX_WORKERS``.
@@ -346,97 +304,20 @@ def _workers() -> int:
     return max(1, workers)
 
 
-def warm_up_shape(module_name: str, csv_path: str, **cells) -> str | None:
-    """Unless ``AITER_FLYDSL_AOT_WARM_UP=0``, build the AOT entries of the
-    rows of the tuned table ``csv_path`` that have ``cells`` (the shape a lookup
-    asks for: ``n``, ``k`` and the table's other key columns), at every tuned
-    M, for the current GPU's arch and CU count, as a module's warm-up does:
-    those name the directory the entries are filed in. Once per process and
-    shape. Without ``cells``, every row of the table for the device, in one
-    replay: its shapes then start none (:func:`warm_up_tuned_tables`).
-    ``module_name`` is the replay module of the table. Returns as
+def warm_up_table(module_name: str, csv_path: str) -> str | None:
+    """Unless ``AITER_FLYDSL_AOT_WARM_UP=0``, build the AOT entries of every
+    row of the tuned table ``csv_path`` for the current GPU's arch and CU
+    count, in one replay of the table's module ``module_name``, once per
+    process (:func:`warm_up_tuned_tables`). Returns as
     :func:`warm_up_module` does."""
-    # A table warmed up at once was asked for by name: only a lookup's own
-    # warm-up has a switch of its own.
-    if not (shapes_enabled() if cells else enabled()):
+    if not enabled():
         return OFF
-    shape = tuple(sorted((name, str(value)) for name, value in cells.items()))
     return _settle(
-        _shapes,
-        (module_name, csv_path, shape),
-        f"{dict(shape)} in {csv_path}",
-        lambda: _warm_up_shape(module_name, csv_path, shape),
+        _tables,
+        (module_name, csv_path),
+        csv_path,
+        lambda: _warm_up_table(module_name, csv_path),
     )
-
-
-def settle_lookup(module_name, tuned_file, gfx, cu_num, cells, has_jobs) -> bool:
-    """:func:`warm_up_shape` as a tuned-table lookup calls it, at every size
-    it looks up: a settled lookup returns at once, and nothing here raises
-    into one. ``tuned_file`` is the table's path, or a function that names it
-    (naming a runtime table merges its per-model files). A lookup for another
-    device (``gfx``, ``cu_num``) than the current GPU, one in a process with
-    no GPU to detect, or one whose shape has no job
-    (``has_jobs(tuned_file, arch, cu_num, cells)``), warms nothing up.
-    ``has_jobs`` may return the cells to replay the shape by in place of
-    ``cells`` (a MoE lookup's, without those of a caller its rows serve).
-    Returns whether the lookup is settled for this process: not while the
-    warm-up is off, which a tuner may turn on again."""
-    # Off for now (a prebuild, a tuner): nothing to read the table for.
-    if not shapes_enabled():
-        return False
-    if callable(tuned_file):
-        try:
-            tuned_file = tuned_file()
-        except Exception:  # noqa: BLE001  the lookup reports its own table
-            return False
-    cells = {name: str(value) for name, value in cells.items()}
-    lookup = (module_name, tuned_file, gfx, cu_num, tuple(sorted(cells.items())))
-    if lookup in _lookups:
-        return True
-    try:
-        from aiter.jit.utils.build_targets import base_gfx_arch
-
-        device = _device()
-        arch, cu = device or (None, None)
-        if (
-            device is None
-            or (gfx is not None and base_gfx_arch(gfx) != base_gfx_arch(arch))
-            or (cu_num is not None and int(cu_num) != cu)
-            or not (found := has_jobs(tuned_file, arch, cu, cells))
-        ):
-            # No device, another device's lookup, or no job of the shape
-            # here: its launches build what they miss.
-            settled = True
-        else:
-            if isinstance(found, dict):
-                cells = found
-            outcome = warm_up_shape(module_name, tuned_file, **cells)
-            # None under COMPILE_ONLY, and off for now (a tuner turns the
-            # builds off after aiter is imported): a later lookup asks again.
-            settled = outcome is not None and outcome != OFF
-    except ImportError as error:
-        # A part of FlyDSL is missing (it is optional on some installs): no
-        # kernel to warm up, and nothing to tell at every table. Told once
-        # where the warm-up was asked for by name.
-        asked = switched_on(ENV)
-        first = ImportError not in _lookup_errors
-        _lookup_errors.add(ImportError)
-        logger.log(
-            logging.WARNING if asked and first else logging.DEBUG,
-            f"FlyDSL AOT warm-up of tuned shapes is off: {error}",
-        )
-        settled = True
-    except Exception as error:  # noqa: BLE001  a lookup goes on without it
-        if tuned_file not in _lookup_errors:
-            _lookup_errors.add(tuned_file)
-            logger.warning(
-                f"FlyDSL AOT warm-up of the shapes of {tuned_file} skipped: "
-                f"{type(error).__name__}: {error}"
-            )
-        settled = True
-    if settled:
-        _lookups.add(lookup)
-    return settled
 
 
 def _device():
@@ -486,16 +367,16 @@ def _writable(stamp: Path) -> bool:
 
 
 def _read_only_skipped(what: str, stamp: Path, to_build: str) -> str:
-    """``SKIPPED``, for a warm-up a lookup or an instance asks for in a cache
-    directory that cannot be written: one warning per directory, not one per
-    shape or profile, as such a directory may hold a prebuild whose entries
-    the launches load. ``to_build`` says how else to build them once."""
+    """``SKIPPED``, for a warm-up a call asks for in a cache directory that
+    cannot be written: one warning per directory, not one per call
+    signature, as such a directory may hold a prebuild whose entries the
+    launches load. ``to_build`` says how else to build them once."""
     first = str(stamp.parent) not in _read_only
     _read_only.add(str(stamp.parent))
     return _skipped(
         what,
-        f"{stamp.parent} cannot be written: nothing is warmed up in it at a "
-        f"lookup or for an instance. Launches load the entries it holds; "
+        f"{stamp.parent} cannot be written: no call is warmed up in it. "
+        f"Launches load the entries it holds; "
         f"every process traces the others on the JIT path. To build them "
         f"once, point AITER_FLYDSL_AOT_CACHE_DIR at a writable directory"
         f"{to_build}",
@@ -503,22 +384,20 @@ def _read_only_skipped(what: str, stamp: Path, to_build: str) -> str:
     )
 
 
-def _run_once(what: str, stamp: Path, replay, covering: Path | None = None) -> str:
+def _run_once(what: str, stamp: Path, replay) -> str:
     """Run ``replay()``, which stamps ``stamp``, unless another process ran
     it. One lock for every warm-up of a cache directory: a replay takes a
     worker budget of its own, so ranks that start together run their replays
     in turn, not side by side. (A replay that fills FlyDSL's cache has its
     stamps, and so its lock, there: it may run beside one of this directory.)
     A process that waits goes on once another has run this replay, also one
-    that failed, or the one ``covering`` stamps (a table's, which builds a
-    shape's entries too); not once every replay queued before its own has
-    ended."""
+    that failed; not once every replay queued before its own has ended."""
     lock = stamp.parent / "warm_up.lock"
     waiting_since = time.time()
     failed = stamp.with_suffix(".failed")
 
     def ran() -> bool:
-        if stamp.exists() or (covering is not None and covering.exists()):
+        if stamp.exists():
             return True
         try:
             return failed.stat().st_mtime >= waiting_since - 1
@@ -526,8 +405,6 @@ def _run_once(what: str, stamp: Path, replay, covering: Path | None = None) -> s
             return False
 
     with _replay_lock(lock, ran) as locked:
-        if covering is not None and covering.exists():
-            return ALREADY_WARMED_UP
         stamped = _stamped(stamp, since=waiting_since)
         if stamped:
             return stamped
@@ -537,21 +414,15 @@ def _run_once(what: str, stamp: Path, replay, covering: Path | None = None) -> s
         return replay()
 
 
-def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
-    what = " ".join(f"{name}={value}" for name, value in shape) or csv_path
-    device = _replay_device(what)
+def _warm_up_table(module_name: str, csv_path: str) -> str | None:
+    device = _replay_device(csv_path)
     if not isinstance(device, tuple):
         return device
     if not os.path.isfile(csv_path):
         return NO_JOB
     arch, cu = device
-    only = tuple(f"{name}={value}" for name, value in shape)
     target = [arch, f"cu_num={cu}"]
-    # A replay of the whole table for the device built this shape too.
-    table = _stamp(module_name, (csv_path,), target, False) if shape else None
-    if table is not None and table.exists():
-        return ALREADY_WARMED_UP
-    stamp = _stamp(module_name, (csv_path,), [*target, *only], False)
+    stamp = _stamp(module_name, (csv_path,), target, False)
     stamped = _stamped(stamp)
     if stamped:
         return stamped
@@ -559,35 +430,30 @@ def _warm_up_shape(module_name: str, csv_path: str, shape: tuple) -> str | None:
         from aiter.aot.flydsl.common import PREBUILD_ENVS
 
         prebuild = (
-            f", or build the image with {PREBUILD_ENVS[module_name]}=1 (and "
-            f"run it with {SHAPES_ENV}=0)"
+            f", or build the image with {PREBUILD_ENVS[module_name]}=1"
             if module_name in PREBUILD_ENVS
             else ""
         )
-        return _read_only_skipped(what, stamp, prebuild)
+        return _read_only_skipped(csv_path, stamp, prebuild)
 
     def replay() -> str:
         # The replay's lookups read the table its jobs come from, also where
-        # a lookup was given another file than the runtime's own (a MoE job
-        # points its lookups at its table itself: ``moe._runtime_reads``).
+        # it is another file than the runtime's own.
         config_env = getattr(importlib.import_module(module_name), "config_env", None)
         config = config_env([csv_path]) if config_env is not None else None
-        outcome = _replay(
-            module_name, (csv_path,), arch, cu, stamp, only, _workers(), config
-        )
+        outcome = _replay(module_name, (csv_path,), arch, cu, stamp, _workers(), config)
         # The stamp is named after the table as it was read here, and the
         # replay read it after that: the runtime's merged tables are files
         # that another aiter process (another checkout, other
         # ``AITER_CONFIG_*``) writes again. One that changed meanwhile has no
-        # stamp, so its shapes are not taken for built.
+        # stamp, so its rows are not taken for built.
         if outcome == WARMED_UP:
-            after = _stamp(module_name, (csv_path,), [*target, *only], False)
-            if after != stamp:
+            if _stamp(module_name, (csv_path,), target, False) != stamp:
                 stamp.unlink(missing_ok=True)
                 logger.info(f"FlyDSL AOT warm-up: {csv_path} changed while it ran")
         return outcome
 
-    return _run_once(what, stamp, replay, table)
+    return _run_once(csv_path, stamp, replay)
 
 
 def warm_up_all(names=None) -> dict:
@@ -605,16 +471,16 @@ def warm_up_all(names=None) -> dict:
 
 
 def warm_up_tuned_tables(csv_paths=None) -> dict:
-    """Warm every tuned shape of the GEMM tables up for the current GPU now,
-    one replay per table, rather than a replay per shape at the shape's first
-    lookup: for a server to call while it starts. ``csv_paths`` are the
-    tables to warm up, by default those the runtime's lookups read (the
-    merged table of every model, unless ``AITER_CONFIG_GEMM_*`` names a
-    model's own: naming them here merges them). Returns what each table came
-    to, by path (:func:`warm_up_module`): a table that was named and does
-    not exist is skipped, and one with no FlyDSL row for the device has no
-    job. A lookup of a table warmed up so starts no replay; one of an edited
-    table, or of another device, still warms its own shape up."""
+    """Build the kernels of every tuned row of the GEMM tables for the
+    current GPU now, one replay per table (``aiter.aot.flydsl.gemm``, as a
+    build with ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1`` runs it): for a server
+    to call while it starts, so that the replay of a GEMM call at its first
+    call (``call_warm_up.py``) finds most entries built. ``csv_paths`` are
+    the tables, by default those the runtime's lookups read (the merged
+    table of every model, unless ``AITER_CONFIG_GEMM_*`` names a model's
+    own: naming them here merges them). Returns what each table came to, by
+    path (:func:`warm_up_module`): a table that was named and does not exist
+    is skipped, and one with no FlyDSL row for the device has no job."""
     from aiter.aot.flydsl import gemm
     from aiter.ops.gemm_op_common import has_device_rows
 
@@ -630,7 +496,7 @@ def warm_up_tuned_tables(csv_paths=None) -> dict:
         elif enabled() and not has_device_rows(path, _target_arch(), _cu_num()):
             outcomes[path] = NO_JOB  # no process to build nothing
         else:
-            outcomes[path] = warm_up_shape("aiter.aot.flydsl.gemm", path)
+            outcomes[path] = warm_up_table("aiter.aot.flydsl.gemm", path)
     return outcomes
 
 
@@ -756,17 +622,18 @@ def _replay(
     arch: str,
     cu: int,
     stamp: Path,
-    only: tuple = (),
     workers: int | None = None,
     config: dict | None = None,
     extra: tuple = (),
+    run=None,
 ) -> str:
     """Run the replay of ``module_name`` for the device and stamp what it
-    came to. ``only`` names the cells of a tuned shape (``--only``), and
-    ``workers`` bounds its worker processes (a module's replay takes the
+    came to. ``workers`` bounds its worker processes (a module's replay takes the
     budget of a build) and ``config`` points the replay's lookups at the
     table (a module's replay reads the runtime's own). ``extra`` are more
-    arguments of the replay (an instance's options)."""
+    arguments of the replay (an instance's options). ``run(command, env,
+    log, timeout)`` runs the replay in place of a process of its own (a call
+    replay's server) and returns its exit status."""
     from aiter.aot.flydsl.common import replay_env
 
     from .aot_cache import cache_root
@@ -783,8 +650,6 @@ def _replay(
     if csv_paths:
         command += ["--csv", *csv_paths]
     command += ["--entries-only", "--cu-num", str(cu)]
-    if only:
-        command += ["--only", *only]
     command += list(extra)
     env = replay_env(arch, workers)
     env.update(config or {})
@@ -793,21 +658,9 @@ def _replay(
     started = time.time()
     timeout = _seconds(_TIMEOUT_ENV, 1800)
     logger.info(f"FlyDSL AOT warm-up: {shlex.join(command)}")
-    with open(log, "w") as out:
-        try:
-            code = subprocess.run(
-                command,
-                env=env,
-                stdout=out,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                timeout=timeout,
-                check=False,
-            ).returncode
-        except subprocess.TimeoutExpired:
-            code = f"timed out after {timeout:.0f} s"
+    code = (run or _run_process)(command, env, log, timeout)
     took = time.time() - started
-    what = " ".join([module_name, *only, *extra, f"for {arch} cu_num={cu}"])
+    what = " ".join([module_name, *extra, f"for {arch} cu_num={cu}"])
     failed = stamp.with_suffix(".failed")
     if code != 0:
         # The jobs that replayed have their entries; launches build the rest.
@@ -821,6 +674,23 @@ def _replay(
     failed.unlink(missing_ok=True)  # of an earlier try
     logger.info(f"FlyDSL AOT warm-up of {what}: {took:.1f} s")
     return WARMED_UP
+
+
+def _run_process(command: list, env: dict, log: Path, timeout: float):
+    """The exit status of ``command``, its output in ``log``."""
+    with open(log, "w") as out:
+        try:
+            return subprocess.run(
+                command,
+                env=env,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            return f"timed out after {timeout:.0f} s"
 
 
 def main() -> None:

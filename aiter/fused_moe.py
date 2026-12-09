@@ -2278,6 +2278,7 @@ def fused_moe_router_supported(
     )
 
 
+@replayed_entry("fused_moe_router")
 def fused_moe_router(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,  # [M, global_expert] router logits

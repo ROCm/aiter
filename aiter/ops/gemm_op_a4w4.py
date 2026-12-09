@@ -17,7 +17,7 @@ from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch
 from ..jit.utils.chip_info import get_cu_num
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
-from ..ops.gemm_op_common import get_padded_m, warm_up_tuned_shape
+from ..ops.gemm_op_common import get_padded_m, replayed_entry
 from ..utility import dtypes
 
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
@@ -108,7 +108,6 @@ def compute_gemm_SplitK(M: int, N: int, K: int, tile_m: int, tile_n: int, tile_k
 @functools.lru_cache(maxsize=1024)
 def get_GEMM_config(M: int, N: int, K: int):
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
-    warm_up_tuned_shape(tuned_file, N, K)
     if not hasattr(get_GEMM_config, "gemm_dict"):
         gemm_dict = pd.read_csv(
             AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
@@ -237,9 +236,6 @@ def _a4w4_mxscale_config(M: int, N: int, K: int) -> tuple[str, str] | None:
     from .flydsl.a4w4_mxscale_bpreshuffle_gemm_gfx1250 import a4w4_kernel_launchable
 
     gfx, cu_num = get_gfx(), get_cu_num()
-    warm_up_tuned_shape(
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE, N, K
-    )
     rows = _load_a4w4_mxscale_tuned(
         AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE
     )
@@ -440,6 +436,7 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
 
 
 @torch_compile_guard(gen_fake=gemm_a4w4_fake)
+@replayed_entry("gemm_a4w4")
 def gemm_a4w4(
     A: Tensor,  # A:[M, K/2] f4x2
     B: Tensor,  # B:[N, K/2] f4x2

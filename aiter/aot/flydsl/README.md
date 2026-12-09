@@ -8,7 +8,7 @@ compiles them up front so the runtime JIT path hits the cache.
 | Module | Description |
 | --- | --- |
 | `moe.py` | Every FlyDSL kernel the tuned fused-MoE / FHMoE / gfx1250 grouped rows reach, by replaying `fused_moe` itself (see below). No build runs it unless `AITER_FLYDSL_AOT_PREBUILD_MOE=1`: the runtime replays a fused-MoE call itself at its first call (`call_replay.py`, `aiter/ops/flydsl/call_warm_up.py`) |
-| `gemm.py` | Every FlyDSL kernel the tuned GEMM tables reach, by replaying each table's public GEMM entry (see below). No build runs it unless `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`: the runtime runs it for a shape at the shape's first tuned lookup (`aiter/ops/flydsl/aot_warm_up.py`) |
+| `gemm.py` | Every FlyDSL kernel the tuned GEMM tables reach, by replaying each table's public GEMM entry (see below). No build runs it unless `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`: the runtime replays a GEMM call itself at its first call (`aiter/ops/flydsl/call_warm_up.py`, `call_replay.py`) |
 | `conv.py` | conv3d implicit-GEMM kernels and the NCDHW->NDHWC pre-transpose, by replaying `flydsl_conv_implicit` |
 | `chunk_gdn_h.py` | chunk-gdn-h opt (K5) kernels, by replaying `chunk_gated_delta_rule_fwd_h_flydsl_opt` |
 | `gdn_fused_prefill.py` | gfx950 single-kernel GDN prefill, by replaying `gdn_fused_prefill_fwd` per head shape in `DEFAULT_SHAPES` |

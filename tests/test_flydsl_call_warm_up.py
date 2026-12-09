@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import inspect
 import logging
+import math
 import os
 import pathlib
 import pickle
@@ -50,13 +52,16 @@ def entry(monkeypatch):
             f"{__name__}:_plain",
             tokens=("x", "ids"),
             maybe_tokens=("scale",),
-            volatile=("handle",),
         ),
     )
     warmed = []
-    monkeypatch.setattr(cw, "warm_up_call", lambda sig, on=False: warmed.append(sig) or "warmed up")
+    monkeypatch.setattr(
+        cw, "warm_up_call", lambda sig, on=False: warmed.append(sig) or "warmed up"
+    )
     monkeypatch.setattr(cw, "_ACTIVE", True)
-    monkeypatch.setattr(cw, "_device_info", lambda: (("arch", "gfx950"), ("cu_num", 256)))
+    monkeypatch.setattr(
+        cw, "_device_info", lambda: (("arch", "gfx950"), ("cu_num", 256))
+    )
     monkeypatch.delenv(cw.STRICT_ENV, raising=False)
     # tests/conftest.py turns the calls' warm-up off for the other tests.
     monkeypatch.delenv("AITER_FLYDSL_AOT_WARM_UP_SHAPES", raising=False)
@@ -127,13 +132,21 @@ def test_a_signature_is_every_argument_but_the_token_count(entry):
 
 
 def test_a_signature_holds_nothing_that_changes_from_call_to_call(entry):
-    """No address, no NaN that is unequal to itself, no pointer passed as an
-    int (``volatile``): the same call makes the same signature."""
-    one = _sig(**_call(4, limit=float("nan"), handle=0x7F0000001000))
-    two = _sig(**_call(4, limit=float("nan"), handle=0x7F0000802000))
+    """No address, no NaN that is unequal to itself, not the class a weight
+    is passed as: the same call makes the same signature."""
+    one = _sig(**_call(4, limit=float("nan")))
+    two = _sig(**_call(4, limit=float("nan")))
     assert one.key() == two.key() and hash(one.key()) == hash(two.key())
-    assert one.key() != _sig(**_call(4, limit=float("nan"), handle=0)).key()
     assert pickle.loads(pickle.dumps(one)).key() == one.key()
+    w = torch.empty(8, 128, 64)
+    frozen = torch.nn.Parameter(w, requires_grad=False)
+    assert _sig(**_call(4, w=w)).key() == _sig(**_call(4, w=frozen)).key()
+    # A numpy scalar is its value.
+    np = pytest.importorskip("numpy")
+    assert (
+        _sig(**_call(4, limit=np.float32(7.0))).key()
+        == _sig(**_call(4, limit=7.0)).key()
+    )
 
 
 def test_a_signature_leaves_out_what_no_kernel_is_picked_by(entry, monkeypatch):
@@ -153,7 +166,8 @@ def test_a_signature_leaves_out_what_no_kernel_is_picked_by(entry, monkeypatch):
     assert _sig(**_call(3, new=sizes)).key() != first
     # An argument an entry names opaque when set: no replay of that call.
     monkeypatch.setitem(
-        cw.ENTRIES, _TEST_ENTRY,
+        cw.ENTRIES,
+        _TEST_ENTRY,
         dataclasses.replace(cw.ENTRIES[_TEST_ENTRY], opaque_when_set=("mask",)),
     )
     assert all(cw._replayable(spec) for _, spec in _sig(**_call(3)).args)
@@ -177,16 +191,23 @@ def test_only_a_warmed_up_call_is_held_to_strict_mode(entry, monkeypatch):
 
     binder = cw._Binder(_plain, skip_self=False)
     args = (torch.empty(3, 64), torch.empty(8, 8), torch.empty(3, 2))
-    for outcome, held in ((aot_warm_up.WARMED_UP, True),
-                          (aot_warm_up.ALREADY_WARMED_UP, True),
-                          (aot_warm_up.SKIPPED, False), (aot_warm_up.FAILED, False),
-                          (aot_warm_up.NO_JOB, False)):
+    for outcome, held in (
+        (aot_warm_up.WARMED_UP, True),
+        (aot_warm_up.ALREADY_WARMED_UP, True),
+        (aot_warm_up.SKIPPED, False),
+        (aot_warm_up.FAILED, False),
+        (aot_warm_up.NO_JOB, False),
+    ):
         monkeypatch.setattr(cw, "warm_up_call", lambda sig, on=False: outcome)
-        signature = cw._enter(_TEST_ENTRY, cw.ENTRIES[_TEST_ENTRY], binder, args, {})
+        signature, _, _ = cw._enter(
+            _TEST_ENTRY, cw.ENTRIES[_TEST_ENTRY], binder, {}, args, {}
+        )
         assert (signature is not None) is held, outcome
     monkeypatch.setenv("AITER_FLYDSL_AOT_WARM_UP", "0")
     monkeypatch.setattr(cw, "capture", lambda *a: pytest.fail("captured while off"))
-    assert cw._enter(_TEST_ENTRY, cw.ENTRIES[_TEST_ENTRY], binder, args, {}) is None
+    assert (
+        cw._enter(_TEST_ENTRY, cw.ENTRIES[_TEST_ENTRY], binder, {}, args, {}) == cw._OFF
+    )
 
 
 def test_a_call_binds_the_same_however_it_is_spelt(entry):
@@ -205,7 +226,9 @@ def test_the_replay_remakes_the_call_at_any_token_count(entry):
     w = torch.empty(8, 64, 128, dtype=torch.float8_e4m3fn).transpose(1, 2)
     w.is_shuffled = True
     padded = torch.empty(7, 128, dtype=torch.bfloat16)[:, :64]
-    signature = _sig(**_call(7, w=w, x=padded, mode="b", new=_Color.RED, ctx=_Ctx(2, torch.empty(3))))
+    signature = _sig(
+        **_call(7, w=w, x=padded, mode="b", new=_Color.RED, ctx=_Ctx(2, torch.empty(3)))
+    )
     call = cw.remake_call(pickle.loads(pickle.dumps(signature)), 33)
     assert call["x"].shape == (33, 64) and call["x"].stride() == (128, 1)
     assert call["ids"].shape == (33, 4) and call["ids"].is_contiguous()
@@ -213,7 +236,7 @@ def test_the_replay_remakes_the_call_at_any_token_count(entry):
     assert call["w"].dtype == w.dtype and call["w"].is_shuffled is True
     assert call["mode"] == "b" and call["new"] is _Color.RED
     assert call["ctx"].width == 2 and call["ctx"].table.shape == (3,)
-    assert call["mask"] is None and call["handle"] == 0
+    assert call["mask"] is None
     assert cw.remake_call(signature, 0)["x"].shape == (0, 64)
 
 
@@ -256,6 +279,267 @@ def test_the_outermost_entry_call_is_warmed_up_once_per_call(entry, monkeypatch)
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     outer(torch.empty(3, 8), w, torch.empty(3, 2))
     assert len(entry) == 2
+
+
+def test_a_settled_call_is_told_without_making_its_signature_again(entry, monkeypatch):
+    """Every launch passes the wrapper: a call like a settled one costs a
+    comparison of its arguments, not a signature."""
+    made = []
+    capture = cw.capture
+    monkeypatch.setattr(cw, "capture", lambda *a: made.append(1) or capture(*a))
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
+    w = torch.empty(8, 128, 64, dtype=torch.float8_e4m3fn)
+    w.is_shuffled = True
+    x = torch.empty(64, 64, dtype=torch.bfloat16)
+    ids = torch.empty(64, 4, dtype=torch.int32)
+
+    def call(m, **kw):
+        return wrapped(x[:m], w, ids[:m], **{"limit": 7.0, "mode": "a", **kw})
+
+    call(5)
+    assert (len(made), len(entry)) == (1, 1)
+    for m in (1, 5, 9, 64):
+        call(m)
+    # The same weight as another object (a view made at each call).
+    view = w.view(8, 128, 64)
+    view.is_shuffled = True
+    wrapped(x[:3], view, ids[:3], limit=7.0, mode="a")
+    assert (len(made), len(entry)) == (1, 1)
+    # Anything of the signature that differs is another call.
+    other = torch.empty(8, 128, 64, dtype=torch.float8_e4m3fn)  # no attribute
+    for change in (
+        lambda: call(5, limit=8.0),
+        lambda: call(5, mode="b"),
+        lambda: call(5, limit=7),  # an int is no float
+        lambda: wrapped(x[:5], other, ids[:5], limit=7.0, mode="a"),
+        lambda: wrapped(x[:5, :32], w, ids[:5], limit=7.0, mode="a"),
+        lambda: wrapped(x[:5], w, ids[:4], limit=7.0, mode="a"),
+        lambda: wrapped(x[:5].float(), w, ids[:5], limit=7.0, mode="a"),
+    ):
+        before = len(made)
+        change()
+        assert len(made) == before + 1
+    # A weight changed in place is no longer the settled call's: told when
+    # the whole plan is next compared.
+    w.is_shuffled = False
+    before = len(made)
+    for _ in range(cw._VERIFY_EVERY + 1):
+        call(5)
+    assert len(made) == before + 1
+    # A strided activation has no plan: its signature is made at each call.
+    strided = torch.empty(64, 128, dtype=torch.bfloat16)[:, ::2]
+    for _ in range(2):
+        before = len(made)
+        wrapped(strided[:5], w, ids[:5])
+        assert len(made) == before + 1
+
+
+def test_the_plans_of_many_layers_are_filed_by_their_weight(entry, monkeypatch):
+    """A model's linear layers are one entry called with many weights: a
+    call is compared with the plans of its own weight shape, and no number
+    of layers leaves one without a plan."""
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
+    x, ids = torch.empty(4, 64), torch.empty(4, 4, dtype=torch.int32)
+    weights = [torch.empty(8 + i, 8) for i in range(100)]
+    for w in weights:
+        wrapped(x, w, ids)
+    made, fitted = [], []
+    capture, fits = cw.capture, cw._fits
+    monkeypatch.setattr(cw, "capture", lambda *a: made.append(1) or capture(*a))
+    monkeypatch.setattr(cw, "_fits", lambda *a: fitted.append(1) or fits(*a))
+    for w in weights:
+        wrapped(x, w, ids)
+    # Each found by its own weight: none compared with another layer's.
+    assert not made and not fitted
+    # A weight passed as another object at every call (a view) is compared
+    # with the plans, and filed under some of those objects.
+    for _ in range(cw._MAX_ALIASES + 3):
+        wrapped(x, weights[0].view(8, 8), ids)
+    assert not made and fitted
+
+
+def test_a_plan_keeps_no_weight_and_raises_nothing_into_a_call(entry, monkeypatch):
+    """The wrapper is in front of every launch: it must not keep a model's
+    weights alive, nor raise where an argument is one it cannot compare."""
+    import gc
+    import weakref
+
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
+    x, ids = torch.empty(4, 64), torch.empty(4, 4, dtype=torch.int32)
+    layer = SimpleNamespace(w=torch.empty(8, 8))
+    # As vLLM hangs a loader on a weight: a bound method of its layer.
+    layer.w.weight_loader = layer.__eq__
+    layer.w.is_shuffled = True
+    alive = weakref.ref(layer.w)
+    wrapped(x, layer.w, ids)
+    wrapped(x, layer.w, ids)
+    del layer
+    gc.collect()
+    assert alive() is None
+    # A tensor-valued attribute has no plan (comparing it would raise).
+    tagged, other = torch.empty(8, 8), torch.empty(8, 8)
+    tagged.table = other.table = torch.empty(3)
+    wrapped(x, tagged, ids)
+    assert wrapped(x, other, ids) is x
+    # A plan check that raises (an argument of another kind) is no error of
+    # the call's.
+    monkeypatch.setattr(cw, "_fits", lambda *a: 1 / 0)
+    assert wrapped(x, torch.empty(8, 8), ids) is x
+
+
+def test_an_entry_call_that_is_not_warmed_up_leaves_its_inner_entries_theirs(
+    entry, monkeypatch
+):
+    from aiter.ops.flydsl import aot_warm_up
+
+    seen = []
+
+    def warm_up_call(signature, on=False):
+        seen.append(signature.m)
+        return aot_warm_up.SKIPPED if len(seen) == 1 else aot_warm_up.WARMED_UP
+
+    monkeypatch.setattr(cw, "warm_up_call", warm_up_call)
+    inner = cw.replayed_entry(_TEST_ENTRY)(_plain)
+    outer = cw.replayed_entry(_TEST_ENTRY)(
+        lambda x, w, ids, **kw: inner(x[:2], w, ids[:2])
+    )
+    outer(torch.empty(3, 8), torch.empty(8, 8), torch.empty(3, 2))
+    assert seen == [3, 2]  # the outer call was skipped: the inner one asks
+
+
+def test_the_warm_up_switched_off_is_not_asked_at_every_call(entry, monkeypatch):
+    asked = []
+    monkeypatch.setattr(cw, "_enabled", lambda e: asked.append(1) and False)
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
+    x, w, ids = torch.empty(3, 8), torch.empty(8, 8), torch.empty(3, 2)
+    for _ in range(cw._ASK_AGAIN_AFTER + 2):
+        wrapped(x, w, ids)
+    assert len(asked) == 2 and not entry
+
+
+def test_a_call_a_settled_replay_made_is_not_replayed_again(replay_env):
+    """Two signatures of one caller differ where a single call leaves open
+    what follows M: the replay of the first made the second call too."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    # A scale of as many rows as there are experts, at M = that many.
+    fixed = _sig(**_call(4, scale=torch.empty(8, 1)))
+    assert cw.warm_up_call(fixed) == aot_warm_up.WARMED_UP
+    at_eight = _sig(**_call(8, scale=torch.empty(8, 1)))
+    assert at_eight.key() != fixed.key() and cw.covers(fixed, at_eight)
+    assert cw.warm_up_call(at_eight) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 1
+    # A scale of M rows is another caller's.
+    per_token = _sig(**_call(4, scale=torch.empty(4, 1)))
+    assert not cw.covers(fixed, per_token)
+    assert cw.warm_up_call(per_token) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 2
+    # One token: whatever layout the tensors of M rows have.
+    assert cw.covers(fixed, _sig(**_call(1, scale=torch.empty(8, 1))))
+
+
+def test_token_rows_padded_to_whole_blocks_follow_the_token_count(entry):
+    """A caller pads a scale to whole blocks of rows (32, 256), or an
+    activation by a row for an odd M: the padding is in the signature, the
+    row count is not."""
+
+    def pad(m, q):
+        return -(-m // q) * q
+
+    def call(m, q):
+        return _call(m, ids=torch.empty(pad(m, q), 4, dtype=torch.int32))
+
+    for q in (2, 32, 256):
+        signature = _sig(**call(q + 5, q))
+        ids = dict(signature.args)["ids"]
+        assert (ids.token_dim, ids.token_pad) == (0, q), q
+        for m in (1, 7, q, q + 1, 5 * q + 3):
+            assert cw.remake_call(signature, m)["ids"].shape == (pad(m, q), 4)
+            assert cw.covers(signature, _sig(**call(m, q))), (q, m)
+        assert not cw.covers(signature, _sig(**_call(3 * q + 1)))
+    # At a multiple of the block the rows say nothing of the padding: the
+    # next call that shows it is another signature, whose replay covers both.
+    exact = _sig(**call(32, 32))
+    assert dict(exact.args)["ids"].token_pad == 1
+    padded = _sig(**call(8, 32))
+    assert not cw.covers(exact, padded) and cw.covers(padded, _sig(**call(32, 32)))
+    # A settled padded call is told by its arguments too.
+    made = []
+    capture = cw.capture
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
+    w = torch.empty(8, 8)
+    x, ids = torch.empty(600, 64), torch.empty(768, 4, dtype=torch.int32)
+    wrapped(x[:5], w, ids[:256])
+    cw.capture = lambda *a: made.append(1) or capture(*a)
+    try:
+        wrapped(x[:200], w, ids[:256])
+        wrapped(x[:300], w, ids[:512])
+        assert not made
+        wrapped(x[:300], w, ids[:256])
+        assert made
+    finally:
+        cw.capture = capture
+
+
+def test_a_flat_token_argument_has_its_tokens_in_every_leading_dimension(
+    entry, monkeypatch
+):
+    """``[..., K]`` activations a GEMM flattens: M is the product of the
+    leading dimensions, however a caller splits it."""
+    monkeypatch.setitem(
+        cw.ENTRIES,
+        _TEST_ENTRY,
+        dataclasses.replace(cw.ENTRIES[_TEST_ENTRY], flat=("x",)),
+    )
+
+    def call(*lead):
+        return _call(
+            1,
+            x=torch.empty(*lead, 64, dtype=torch.bfloat16),
+            ids=torch.empty(math.prod(lead), 4, dtype=torch.int32),
+        )
+
+    base = _sig(**call(2, 5))
+    assert base.m == 10
+    assert base.key() == _sig(**call(1, 7)).key() == _sig(**call(3, 3)).key()
+    assert base.key() != _sig(**call(2, 5, 1)).key()  # another rank
+    assert base.key() != _sig(**call(10)).key()
+    remade = cw.remake_call(base, 33)
+    assert remade["x"].shape == (33, 1, 64) and remade["ids"].shape == (33, 4)
+    made = []
+    capture = cw.capture
+    wrapped = cw.replayed_entry(_TEST_ENTRY)(_plain)
+    w, ids = torch.empty(8, 8), torch.empty(64, 4, dtype=torch.int32)
+    wrapped(torch.empty(2, 5, 64), w, ids[:10])
+    monkeypatch.setattr(cw, "capture", lambda *a: made.append(1) or capture(*a))
+    wrapped(torch.empty(1, 7, 64), w, ids[:7])
+    wrapped(torch.empty(4, 4, 64), w, ids[:16])
+    assert not made
+    wrapped(torch.empty(4, 4, 64), w, ids[:15])
+    assert made
+
+
+def _hook(**kwargs):
+    return "stood in"
+
+
+def test_a_caller_s_hook_is_stood_in_for(entry, monkeypatch):
+    """A closure of the caller's no replay can remake (``_stage2_override``):
+    the signature says that it is set, and the replay passes the entry's
+    stand-in."""
+    monkeypatch.setitem(
+        cw.ENTRIES,
+        _TEST_ENTRY,
+        dataclasses.replace(
+            cw.ENTRIES[_TEST_ENTRY], stand_ins=(("hook", f"{__name__}:_hook"),)
+        ),
+    )
+    one = _sig(**_call(4, hook=lambda **kw: 1))
+    two = _sig(**_call(9, hook=lambda **kw: 2))
+    assert one.key() == two.key() != _sig(**_call(4, hook=None)).key()
+    assert all(cw._replayable(spec) for _, spec in one.args)
+    assert cw.remake_call(pickle.loads(pickle.dumps(one)), 3)["hook"] is _hook
+    assert cw.remake_call(_sig(**_call(4, hook=None)), 3)["hook"] is None
 
 
 def test_strict_mode_raises_at_a_build_inside_a_warmed_up_call(entry, monkeypatch):
@@ -302,8 +586,16 @@ def test_switches_take_the_usual_spellings(monkeypatch):
     from aiter.aot.flydsl import common
     from aiter.ops.flydsl import aot_warm_up
 
-    for value, on in (("1", True), ("true", True), ("Yes", True), ("ON", True),
-                      ("0", False), ("false", False), ("no", False), (" Off ", False)):
+    for value, on in (
+        ("1", True),
+        ("true", True),
+        ("Yes", True),
+        ("ON", True),
+        ("0", False),
+        ("false", False),
+        ("no", False),
+        (" Off ", False),
+    ):
         monkeypatch.setenv("X_SWITCH", value)
         assert cw.env_flag("X_SWITCH", not on) is on
         assert common.prebuild_asked("X_SWITCH") is on
@@ -331,23 +623,38 @@ def replay_env(tmp_path, monkeypatch, entry):
         return SimpleNamespace(returncode=state.returncode)
 
     monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "aot"))
-    for name in ("AITER_FLYDSL_AOT_RUNTIME_BUILD", "COMPILE_ONLY", "AITER_AOT_REPLAY",
-                 "AITER_FLYDSL_AOT_CACHE", aot_warm_up.ENV, aot_warm_up.SHAPES_ENV):
+    for name in (
+        "AITER_FLYDSL_AOT_RUNTIME_BUILD",
+        "COMPILE_ONLY",
+        "AITER_AOT_REPLAY",
+        "AITER_FLYDSL_AOT_CACHE",
+        aot_warm_up.ENV,
+        aot_warm_up.SHAPES_ENV,
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(aot_cache, "_target_arch", lambda: "gfx950")
     monkeypatch.setattr(aot_cache, "_cu_num", lambda: 256)
     monkeypatch.setattr(aot_warm_up.subprocess, "run", run)
+    monkeypatch.setattr(
+        cw, "_serve", lambda command, env, log, timeout: run(command, env).returncode
+    )
     table = tmp_path / "tuned.csv"
     table.write_text("a,b\n1,2\n")
     monkeypatch.setitem(
-        cw.ENTRIES, _TEST_ENTRY,
+        cw.ENTRIES,
+        _TEST_ENTRY,
         dataclasses.replace(cw.ENTRIES[_TEST_ENTRY], tables=f"{__name__}:_tables"),
     )
     _TABLES[:] = [str(table)]
     monkeypatch.setattr(cw, "warm_up_call", _REAL_WARM_UP_CALL)
-    monkeypatch.setattr(cw, "_settled", {})
+
+    def new_process():
+        monkeypatch.setattr(cw, "_settled", {})
+        monkeypatch.setattr(cw, "_replayed", [])
+
+    new_process()
     state.table = table
-    state.new_process = lambda: monkeypatch.setattr(cw, "_settled", {})
+    state.new_process = new_process
     return state
 
 
@@ -411,7 +718,9 @@ def test_no_device_is_a_quiet_skip(replay_env, monkeypatch):
     assert not replay_env.commands and not logged
 
 
-@pytest.mark.parametrize("name", ["AITER_FLYDSL_AOT_WARM_UP", "AITER_FLYDSL_AOT_WARM_UP_SHAPES"])
+@pytest.mark.parametrize(
+    "name", ["AITER_FLYDSL_AOT_WARM_UP", "AITER_FLYDSL_AOT_WARM_UP_SHAPES"]
+)
 def test_the_warm_up_switches_turn_a_call_s_warm_up_off(replay_env, monkeypatch, name):
     from aiter.ops.flydsl import aot_warm_up
 
@@ -440,21 +749,199 @@ def test_the_replay_bisects_where_the_kernels_change(monkeypatch):
     def result(m):
         if m >= 900:
             return {"m": m, "error": "refused"}
-        return {"m": m, "entries": [["c", "a" if m < 100 else "b"]], "kernels": []}
+        kernel = "a" if m < 100 else "b" if m < 300 else "c"
+        return {"m": m, "entries": [["c", kernel]], "kernels": []}
 
-    named = {m: result(m) for m in (1, 64, 128, 512, 1024)}
-    rounds = 0
-    while True:
-        middles = [m for m in call_replay._between(named) if m not in named]
-        if not middles:
-            break
-        rounds += 1
-        named.update({m: result(m) for m in middles})
-    served = sorted(m for m in named if "error" not in named[m])
-    assert 99 in named and 100 in named and rounds <= 7
-    # Nothing between two M that request the same, nor past a refused one.
-    assert not [m for m in named if 128 < m < 512 or 512 < m < 1024]
-    assert served[-1] == 512
+    named = {m: result(m) for m in (1, 64, 128, 512, 1024, 1 << 20)}
+    assert call_replay._pairs(named) == [(64, 128), (128, 512)]
+    for low, high in call_replay._pairs(named):
+        assert call_replay._bisect_pair(low, high, result, named)
+    assert {99, 100, 299, 300} <= set(named)
+    # Some tens of token counts; nothing between two M that request the
+    # same, nor past a refused one.
+    assert len(named) < 40 and not [
+        m for m in named if 512 < m < 1024 or 1024 < m < 1 << 20
+    ]
+
+    # Where the request follows the exact M, it stops.
+    def exact(m):
+        return {"m": m, "entries": [["c", str(m)]], "kernels": []}
+
+    named = {m: exact(m) for m in (1, 1 << 20)}
+    monkeypatch.setattr(call_replay, "_PAIR_POINTS", 64)
+    assert not call_replay._bisect_pair(1, 1 << 20, exact, named) and len(named) <= 70
+
+
+def test_the_token_counts_of_the_tuned_rows_and_the_tile_edges(tmp_path):
+    """The runtime's lookups change rows at the token counts its tables are
+    tuned at; for an entry whose launches follow M's tile counts (a GEMM),
+    every tile edge is named."""
+    from aiter.aot.flydsl import call_replay
+
+    table = tmp_path / "tuned.csv"
+    table.write_text("gfx,M,N,K\ngfx950,100,8,8\ngfx950,3000,8,8\n# a comment\n")
+    moe = tmp_path / "moe.csv"
+    moe.write_text("token,expert\n777,8\n")
+    points = call_replay.token_points(None, bound=4096, tables=(str(table), str(moe)))
+    assert {99, 100, 101, 2999, 3000, 3001, 776, 777, 778} <= set(points)
+    assert 1600 not in points
+    # Only the rows of an N and K the call's tensors have (K: also packed
+    # two values a byte); a table without those columns has none to tell.
+    table.write_text(
+        "gfx,M,N,K\ngfx950,100,8,64\ngfx950,3000,8,512\ngfx950,5000,9,64\n"
+    )
+    for sizes, tuned in (
+        ({8, 64}, {100, 777}),
+        ({8, 32}, {100, 777}),
+        ({8, 512, 5}, {3000, 777}),
+    ):
+        points = set(
+            call_replay.token_points(None, 8192, (str(table), str(moe)), sizes=sizes)
+        )
+        assert {100, 3000, 5000, 777} & points == tuned, sizes
+    tiled = call_replay.token_points(None, bound=1 << 20, tiles=True)
+    assert {1599, 1600, 1601, 16367, 16368, 16369, 16640, 16641, 130816, 131072} <= set(
+        tiled
+    )
+    assert 16400 not in tiled and 131328 not in tiled and max(tiled) <= 1 << 20
+
+
+def test_what_an_error_at_a_token_count_says_of_it(tmp_path):
+    """The runtime's own refusal, another backend's launch (which a dry run
+    cannot follow), or the dry run failing: only the last fails a replay."""
+    from aiter.aot.flydsl import call_replay
+    from aiter.aot.flydsl.dry_run import GpuRuntimeReached
+
+    def raised(error, filename="host.py"):
+        code = compile("def launch(error):\n    raise error\n", filename, "exec")
+        scope = {}
+        exec(code, scope)
+        try:
+            scope["launch"](error)
+        except Exception as caught:  # noqa: BLE001
+            return caught
+
+    verdict = call_replay._verdict
+    for error in (
+        ValueError("no"),
+        NotImplementedError(),
+        RuntimeError("M exceeds"),
+        AssertionError(),
+    ):
+        assert verdict(raised(error)) == call_replay._REFUSED
+    for error in (
+        TypeError("stand-in"),
+        AttributeError("x"),
+        NameError("y"),
+        GpuRuntimeReached("z"),
+    ):
+        assert verdict(raised(error)) == call_replay._FAILED
+    triton = str(tmp_path / "triton" / "runtime.py")
+    assert (
+        verdict(raised(TypeError("old layout"), triton)) == call_replay._OTHER_BACKEND
+    )
+    assert (
+        verdict(raised(RuntimeError("no driver"), triton)) == call_replay._OTHER_BACKEND
+    )
+    assert verdict(raised(GpuRuntimeReached("z"), triton)) == call_replay._FAILED
+
+
+def test_a_device_probe_is_answered_both_ways(monkeypatch):
+    """A host query that asks which kernels the live device has cannot be
+    answered in a replay (the device is hidden): the call is replayed under
+    either answer, and refused only where it is under both."""
+    from aiter.aot.flydsl import call_replay
+
+    seen = []
+
+    def run(signature, m):
+        answer = None
+        if m != "no probe":
+            call_replay._Probes.asked = True
+            answer = call_replay._Probes.answer
+        seen.append(answer)
+        if m == "refused under 1" and answer == 1 or m == "refused":
+            raise ValueError("no kernel")
+
+    monkeypatch.setattr(call_replay, "_run", run)
+    call_replay._run_each_answer(None, "no probe")
+    assert seen == [None]
+    del seen[:]
+    call_replay._run_each_answer(None, "probe")
+    assert seen == [1, 0]
+    call_replay._run_each_answer(None, "refused under 1")
+    with pytest.raises(ValueError):
+        call_replay._run_each_answer(None, "refused")
+
+
+_SERVER = """
+import json, os, sys, time
+answers = os.fdopen(int(sys.argv[sys.argv.index("--serve") + 1]), "w")
+print("started", os.getpid())
+for line in sys.stdin:
+    request = json.loads(line)
+    with open(request["log"], "a") as log:
+        log.write("replayed %s by %d\\n" % (request["spec"], os.getpid()))
+    if request["spec"].endswith("slow"):
+        time.sleep(30)
+    if request["spec"].endswith("exit"):
+        sys.exit(0)
+    answers.write("%d\\n" % (3 if request["spec"].endswith("fail") else 0))
+    answers.flush()
+"""
+
+
+def test_the_replay_server_serves_one_signature_after_another(tmp_path, monkeypatch):
+    """A process's replays share one replay process (it imports aiter once),
+    started anew where it ended, timed out, or its environment changed."""
+    script = tmp_path / "server.py"
+    script.write_text(_SERVER)
+    monkeypatch.setattr(cw, "_server", None)
+    env = dict(os.environ)
+
+    def command(spec):
+        return [sys.executable, str(script), "--spec", spec, "--arch", "gfx950"]
+
+    def log(name):
+        return tmp_path / f"{name}.log"
+
+    def pid(name):
+        return log(name).read_text().split()[-1]
+
+    try:
+        assert cw._serve(command("a"), env, log("a"), 30) == 0
+        assert cw._serve(command("b"), env, log("b"), 30) == 0
+        assert pid("a") == pid("b") and "replayed b" in log("b").read_text()
+        assert cw._serve(command("fail"), env, log("c"), 30) == 3
+        assert pid("c") == pid("a")
+        # Another environment is another replay process.
+        assert cw._serve(command("d"), {**env, "A_SWITCH": "1"}, log("d"), 30) == 0
+        assert pid("d") != pid("a")
+        # One that ended before it answered is started once more.
+        assert cw._serve(command("exit"), {**env, "A_SWITCH": "1"}, log("e"), 30) == (
+            "the replay process ended"
+        )
+        assert cw._serve(command("f"), {**env, "A_SWITCH": "1"}, log("f"), 30) == 0
+        assert pid("f") != pid("d")
+        # One that takes too long is stopped.
+        assert "timed out" in cw._serve(
+            command("slow"), {**env, "A_SWITCH": "1"}, log("g"), 0.5
+        )
+        assert cw._server is None
+        # So is one this process is interrupted waiting for: its answer must
+        # not be read for the next signature.
+        assert cw._serve(command("h"), env, log("h"), 30) == 0
+
+        def interrupted(*args):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(cw.select, "select", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            cw._serve(command("fail"), env, log("i"), 30)
+        monkeypatch.undo()
+        assert cw._server is None and cw._serve(command("j"), env, log("j"), 30) == 0
+    finally:
+        cw._stop_server()
 
 
 def test_the_replay_builds_each_absent_entry_at_the_first_m_that_lacks_it():
@@ -495,16 +982,25 @@ def test_every_entry_is_wrapped_where_it_is_defined():
     pytest.importorskip("aiter.fused_moe")
     for name, entry in cw.ENTRIES.items():
         try:
-            target = cw.resolve(entry.target)
+            target = cw.target_of(name)
         except ImportError:  # MegaMoE without mori
             assert entry.kind == "instance", entry.target
             continue
         if entry.kind == "instance":
             target = target.__init__
         assert getattr(target, "__wrapped_entry__", None) == name, entry.target
-    for path in ("aiter/fused_moe.py", "aiter/moev2/dispatch/resolver.py",
-                 "aiter/ops/flydsl/grouped_moe_gfx1250.py",
-                 "aiter/ops/flydsl/kernels/mega_moe/mega_moe_v2.py"):
+        # The wrapper is the function the entry names, or sits beneath the
+        # decorators of the public name.
+        public = cw.resolve(entry.target)
+        assert entry.kind == "instance" or inspect.unwrap(public) is inspect.unwrap(
+            target
+        )
+    for path in (
+        "aiter/fused_moe.py",
+        "aiter/moev2/dispatch/resolver.py",
+        "aiter/ops/flydsl/grouped_moe_gfx1250.py",
+        "aiter/ops/flydsl/kernels/mega_moe/mega_moe_v2.py",
+    ):
         source = (_REPO_ROOT / path).read_text()
         assert "warm_up_tuned_shape" not in source and "warm_up_instance" not in source
     assert not (_REPO_ROOT / "aiter/ops/flydsl/moe_warm_up.py").exists()
@@ -515,11 +1011,12 @@ def test_every_entry_is_wrapped_where_it_is_defined():
 _CASES = pathlib.Path(__file__).with_name("flydsl_call_warm_up_cases.py")
 
 
-def _gfx950_replay_process(tmp_path):
+def _replay_process(tmp_path, arch="gfx950"):
     from aiter.aot.flydsl.common import replay_env as env_of
 
-    env = env_of("gfx950", 32)
+    env = env_of(arch, 32)
     env.update(
+        SIM_ARCH=arch,
         PYTHONPATH=os.pathsep.join(p for p in sys.path if isinstance(p, str)),
         AITER_FLYDSL_AOT_CACHE_DIR=str(tmp_path / "aot"),
         FLYDSL_RUNTIME_CACHE_DIR=str(tmp_path / "fly"),
@@ -530,40 +1027,74 @@ def _gfx950_replay_process(tmp_path):
 
 
 def _run(command, env, cwd):
-    proc = subprocess.run(command, env=env, cwd=cwd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        command, env=env, cwd=cwd, capture_output=True, text=True, check=False
+    )
     return proc.returncode, proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize(
-    "case,m0",
+    "case,m0,arch",
     [
         # (1) MiniMax-M3.1 EP4: a BF16 combine wire, never warmed up before.
-        ("mega_m31_bf16", 0),
+        ("mega_m31_bf16", 0, "gfx950"),
         # (2) #9360 _unsorted rows: with an expert mask, and M * topk > E.
-        ("unsorted_ep", 4),
-        ("unsorted", 1),
+        ("unsorted_ep", 4, "gfx950"),
+        ("unsorted", 1, "gfx950"),
         # (3) a swiglu_limit with no row of the limit table.
-        ("swiglu_limit", 16),
+        ("swiglu_limit", 16, "gfx950"),
         # (4) test_moe_2stage -q 7 -a Swiglu: fp8 activations, bias, pads.
-        ("q7_swiglu", 64),
+        ("q7_swiglu", 64, "gfx950"),
+        # (5) GEMM callers, each through its public entry: a tuned shape, an
+        # untuned one, [1, M, K] activations, scales padded to 256 rows.
+        ("gemm_a16w16_384_7168", 8, "gfx950"),
+        ("gemm_a16w16_3d_1000_3000", 5, "gfx950"),
+        ("gemm_bpreshuffle_7168_1536", 3, "gfx950"),
+        ("gemm_mxscale_640_5120", 100, "gfx950"),
+        ("gemm_mxfp8_6288_7168", 8, "gfx950"),
+        ("gemm_a4w4_256_7168", 40, "gfx950"),
+        # (6) and on gfx1250, where a cluster launch that fits one workgroup
+        # runs the plain kernel.
+        ("gemm_a16w16_384_5120", 8, "gfx1250"),
+        ("gemm_bpreshuffle_2112_7168", 3, "gfx1250"),
+        ("gemm_mxscale_1792_5120", 100, "gfx1250"),
+        ("gemm_mxfp8_8192_1536", 8, "gfx1250"),
+        ("gemm_a4w4_3584_7168", 40, "gfx1250"),
     ],
 )
-def test_a_warmed_up_call_builds_nothing_at_any_token_count(tmp_path, case, m0):
+def test_a_warmed_up_call_builds_nothing_at_any_token_count(tmp_path, case, m0, arch):
     pytest.importorskip("aiter.fused_moe")
     if case.startswith("mega_"):
         pytest.importorskip("aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2")
-    env = _gfx950_replay_process(tmp_path)
+    env = _replay_process(tmp_path, arch)
     sig = tmp_path / "sig.pkl"
-    code, out = _run([sys.executable, str(_CASES), "capture", case, str(m0), str(sig)], env, _REPO_ROOT)
+    code, out = _run(
+        [sys.executable, str(_CASES), "capture", case, str(m0), str(sig)],
+        env,
+        _REPO_ROOT,
+    )
     assert code == 0, out[-4000:]
     code, out = _run(
-        [sys.executable, "-m", cw.REPLAY_MODULE, "--arch", "gfx950", "--cu-num", "256",
-         "--entries-only", "--spec", str(sig)],
-        env, _REPO_ROOT,
+        [
+            sys.executable,
+            "-m",
+            cw.REPLAY_MODULE,
+            "--arch",
+            arch,
+            "--cu-num",
+            "256",
+            "--entries-only",
+            "--spec",
+            str(sig),
+        ],
+        env,
+        _REPO_ROOT,
     )
     assert code == 0, out[-6000:]
     report = tmp_path / "check.json"
-    code, out = _run([sys.executable, str(_CASES), "check", case, str(report)], env, _REPO_ROOT)
+    code, out = _run(
+        [sys.executable, str(_CASES), "check", case, str(report)], env, _REPO_ROOT
+    )
     assert code == 0, out[-4000:]
     import json
 

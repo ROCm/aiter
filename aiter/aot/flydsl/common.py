@@ -666,9 +666,8 @@ def run_jobs_parallel(
 
 
 # The replay modules whose kernels the runtime builds on the device instead:
-# a tuned GEMM shape at its first lookup (``gemm_op_common.warm_up_tuned_shape``,
-# ``aiter/ops/flydsl/aot_warm_up.py``), a fused-MoE call and a MegaMoE
-# instance at their first call with a call signature
+# a GEMM call, a fused-MoE call and a MegaMoE instance replay themselves at
+# their first call with a call signature
 # (``aiter/ops/flydsl/call_warm_up.py``): no build runs them, so
 # a wheel carries no GEMM, MoE or MegaMoE kernel, unless
 # ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1`` (``AITER_FLYDSL_AOT_PREBUILD_MOE=1``,
@@ -838,7 +837,7 @@ def run_aot(cache_dir: str) -> None:
     ``AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1``, the tuned MoE tables only with
     ``AITER_FLYDSL_AOT_PREBUILD_MOE=1`` and the modules of ``AOT_MODULES``
     (none unless ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1``): the runtime warms a
-    tuned MoE or GEMM shape up at its first lookup, and a MegaMoE profile at
+    GEMM or fused-MoE call up at its first call, and a MegaMoE profile at
     its first instance. Each
     replays aiter's runtime, which needs aiter fully imported for the target
     arch, so each arch replays in a process of its own.
@@ -864,7 +863,7 @@ def run_aot(cache_dir: str) -> None:
     if not stage_count:
         print(
             "[aiter] FlyDSL AOT: nothing to prebuild (the runtime builds the "
-            "FlyDSL kernels of a tuned GEMM or MoE shape at its first lookup, "
+            "FlyDSL kernels of a GEMM or fused-MoE call at its first call, "
             "and of a MegaMoE profile at its first instance; "
             f"{PREBUILD_MEGA_MOE_ENV}=1, {PREBUILD_MOE_ENV}=1 or "
             f"{PREBUILD_GEMM_ENV}=1 prebuild them)",

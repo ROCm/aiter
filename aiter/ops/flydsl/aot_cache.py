@@ -247,7 +247,7 @@ def build_share(index: int, count: int):
         raise RuntimeError("build_share() does not nest")
     _share = (index, count, {})
     try:
-        yield
+        yield _share[2]  # the entries requested, as (cache name, digest) pairs
     finally:
         _share = None
 
@@ -1269,15 +1269,16 @@ class FlyDSLAotCache:
                 entry, filed = repr(key), False
             if _requested is not None:
                 _requested.add((self.name, entry))
+                # A key the cache cannot file takes the JIT path at a launch
+                # too (a trace in every process): absent, whatever is built.
+                found = None
                 if filed:
-                    # A key the cache cannot file takes the JIT path at a
-                    # launch too: nothing to build for it.
                     try:
                         found = self._find(self.directory(), entry, args)
                     except Exception:  # noqa: BLE001  then build it
                         found = None
-                    if found is None:
-                        _requested.absent.add((self.name, entry))
+                if found is None:
+                    _requested.absent.add((self.name, entry))
                 return
             if _share[0] == "only":
                 if (self.name, entry) not in _share[1]:

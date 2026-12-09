@@ -57,8 +57,13 @@ __all__ = ["MegaMoEV2"]
 # kernel such an instance may launch, its workers side by side, before the
 # instance is made (aiter/ops/flydsl/call_warm_up.py).
 @strict_methods(
-    "forward", "forward_small_m", "forward_prequant", "quantize",
-    "preload_aot_bundles", "preload_stage1_bundle", "preload_stage2_bundle",
+    "forward",
+    "forward_small_m",
+    "forward_prequant",
+    "quantize",
+    "preload_aot_bundles",
+    "preload_stage1_bundle",
+    "preload_stage2_bundle",
 )
 class MegaMoEV2:
     """Fused dispatch, GEMM1, GEMM2, and combine with one in-flight launch per instance."""

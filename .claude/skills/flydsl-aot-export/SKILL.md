@@ -300,8 +300,8 @@ or `tensor_shim.py`, and after a FlyDSL pin bump.
   covers pays one build per shape in its first process; add its shapes to a
   replay under `aiter/aot/flydsl/` when converting it. Unless a build runs
   that replay (MoE and MegaMoE; `common.AOT_MODULES` is empty by default) or
-  the runtime warms its tuned shapes up at their lookups (GEMM:
-  `common.SHAPE_WARM_UP_MODULES`, with a `warm_up_tuned_shape` hook in every
-  lookup of its tables), list it with the caches it fills in
+  the runtime replays the calls of the op's public entry (GEMM and fused
+  MoE: `call_warm_up.ENTRIES`, with `@replayed_entry` on the entry), list it
+  with the caches it fills in
   `WARM_UP_MODULES` in `sources.py`, so the first launch that misses an entry
   runs it for the device.
