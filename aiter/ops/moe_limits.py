@@ -24,3 +24,17 @@ def normalize_swiglu_limit(limit):
     if math.isnan(limit) or limit < 0:
         raise ValueError("swiglu_limit must be non-negative and not NaN")
     return None if limit == 0 or math.isinf(limit) else limit
+
+
+def require_swiglustep_limit(limit: float | None) -> float:
+    """Step clamps after SiLU; unlike the CK override, it has no disabled limit."""
+    if (
+        not isinstance(limit, (int, float))
+        or isinstance(limit, bool)
+        or not math.isfinite(limit)
+        or limit <= 0
+    ):
+        raise ValueError(
+            f"SwigluStep requires a positive finite swiglu_limit, got {limit!r}"
+        )
+    return float(limit)

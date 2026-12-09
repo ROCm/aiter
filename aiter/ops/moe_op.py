@@ -239,6 +239,7 @@ def fmoe_g1u1(
     kernelName: str | None = "",
     fc2_smooth_scale: Tensor | None = None,
     activation: int | None = ActivationType.Silu.value,
+    intermediate_pad: int = 0,
 ) -> None: ...
 
 
@@ -641,6 +642,8 @@ def get_moe_stage_module(
 ):
     if isinstance(activation, int):
         activation = ActivationType(activation)
+    if activation == ActivationType.SwigluStep:
+        raise NotImplementedError("CK MoE stages do not implement SwigluStep")
     if isinstance(quant_type, int):
         quant_type = QuantType(quant_type)
 
@@ -715,6 +718,23 @@ def ck_moe_stage1_fwd(
     dst_type: torch.dtype | None = None,
     swiglu_limit: float | None = None,
 ):
+    if activation == ActivationType.Relu2:
+        if sorted_weights is not None:
+            raise ValueError(
+                "ck_moe_stage1_fwd: ActivationType.Relu2 does not support "
+                "sorted_weights at this entry point; CK applies the routed "
+                "weight before squaring (relu(r*x)**2 instead of "
+                "r*relu(x)**2). Apply routed weights in stage 2 instead."
+            )
+        expected_n = w1.shape[1]
+        if out.shape[-1] != expected_n:
+            raise ValueError(
+                "ck_moe_stage1_fwd: ActivationType.Relu2 is gate-only, so "
+                f"out must be w1.shape[1]={expected_n} wide; got "
+                f"out.shape[-1]={out.shape[-1]}. A narrower (gated-style "
+                "half-width) output buffer would let CK write beyond the "
+                "allocation."
+            )
     limit = normalize_swiglu_limit(swiglu_limit) if swiglu_limit else None
     if limit is not None:
         if quant_type == QuantType.per_128x128:

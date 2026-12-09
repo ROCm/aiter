@@ -183,9 +183,7 @@ def get_moe_ck2stages_prebuild_variants(aiter_csrc_dir: str) -> list[dict]:
         )
 
         if activation in ("swiglu", "situv2", "swiglustep"):
-            # Swiglu / SiTUv2 MXFP4 and SwigluStep MoE are owned by FlyDSL; CK
-            # 2stages codegen has no matching instance, so skip these from the
-            # CK prebuild.
+            # CK 2stages has no instance for these FlyDSL activations.
             continue
 
         # A16W4 per_1x32 (bf16 activation, int4 weight) is owned by FlyDSL,

@@ -19,8 +19,11 @@ from flydsl.expr.meta import dsl_loc_tracing
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
+from flydsl.utils import env
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep
+from aiter.ops.moe_limits import require_swiglustep_limit
 
 # RTA can be enabled if accuracy is acceptable. Simplified RTA may reverse NaNs although it should not
 #  occur in practice, so use with caution.
@@ -88,6 +91,35 @@ def _ptr(t):
     return flyc.from_c_void_p(_TORCH_TO_FX[t.dtype], t.data_ptr())
 
 
+# A Float32 pointer argument for a scale the kernel never reads.
+UNREAD_SCALE = flyc.from_c_void_p(fx.Float32, 0)
+
+# The function each launcher's first launch compiled or loaded.
+_COMPILED = {}
+
+
+def launch_compiled(exe, stream, *args):
+    """Launch ``exe`` on ``stream``, passing each tensor argument by address.
+
+    The first launch compiles ``exe``, or loads its AOT entry, from typed
+    pointers and keeps the function it gets. Later launches call that function
+    with the tensors' addresses, which builds no argument object. Under
+    COMPILE_ONLY (a prebuild, a preload, an AOT dry run) nothing is launched,
+    whether or not a function is kept, and nothing is kept: the kept function
+    is left for when execution resumes, as ``_run_compiled`` leaves its own."""
+    compiled = None if env.compile.compile_only else _COMPILED.get(exe)
+    if compiled is None:
+        typed = [_ptr(arg) if isinstance(arg, torch.Tensor) else arg for arg in args]
+        compiled = _compile_and_keep(exe, *typed, stream)
+        if compiled is not None and not env.compile.compile_only:
+            _COMPILED[exe] = compiled
+        return
+    compiled(
+        *[arg.data_ptr() if isinstance(arg, torch.Tensor) else arg for arg in args],
+        stream,
+    )
+
+
 def get_down_device_config():
     if get_gfx_runtime() != "gfx942":
         raise RuntimeError("specialized Down kernels require gfx942")
@@ -97,6 +129,9 @@ def get_down_device_config():
 
 # gfx942 raw-buffer aux bit 1 selects the non-temporal policy for Down output stores.
 DOWN_STORE_CACHE_MODIFIER = 2
+# The same policy for weight loads that no other workgroup of the launch reads
+# again (weight_nt): they then neither fill nor evict the L2 and MALL.
+STREAM_LOAD_CACHE_MODIFIER = 2
 
 
 class BufferTensor(fx.Tensor):
@@ -141,11 +176,14 @@ def validate_gemm_options(
     alg,
     activation,
     swiglu_limit,
+    *,
+    checkpoint_block=None,
 ):
+    checkpoint = checkpoint_block is not None
     if act_quant_type is None:
-        # Block-scaled split-K/batch1 kernels read BF16 activations.
-        block_bf16_act = weight_quant_type == "block" and alg != "prefill_1x4"
-        act_quant_type = "no" if block_bf16_act else weight_quant_type
+        act_quant_type = (
+            "no" if checkpoint and alg != "prefill_1x4" else weight_quant_type
+        )
     assert (
         BLOCK_TILE_SIZE_M <= 256
     ), "BLOCK_SIZE_M must be less than or equal to 256 due to LDS size limit for sorted ids."
@@ -157,39 +195,49 @@ def validate_gemm_options(
         "no",
         "ptpc",
         "per_tensor",
-        "block",
-    ], "weight_quant_type must be one of 'no', 'ptpc', 'per_tensor' or 'block'"
+        "per_1x128",
+    ], "weight_quant_type must be 'no', 'ptpc', 'per_tensor' or 'per_1x128'"
     assert act_quant_type in [
         "no",
         "ptpc",
         "per_tensor",
-        "block",
-    ], "act_quant_type must be one of 'no', 'ptpc', 'per_tensor' or 'block'"
-    if weight_quant_type == "block" or act_quant_type == "block":
-        # Block weights: scale per (output row, K group); activations are BF16
-        # (split-K/batch1) or FP8 with a scale per (token, K group) (prefill).
-        assert weight_dtype == "fp8" and weight_quant_type == "block"
-        assert act_quant_type == ("block" if alg == "prefill_1x4" else "no"), (
-            f"block weights need act_quant_type='block' for prefill and 'no' "
-            f"(BF16 activations) otherwise, got {act_quant_type!r} for {alg}"
-        )
+        "per_1x128",
+    ], f"unsupported act_quant_type={act_quant_type!r}"
     if weight_dtype == "bf16" and (weight_quant_type != "no" or act_quant_type != "no"):
         raise ValueError(
             "BF16 kernels require weight_quant_type='no' and act_quant_type='no'"
         )
+    if checkpoint:
+        if checkpoint_block not in (64, 128):
+            raise ValueError(f"Invalid Step weight scale block: {checkpoint_block}")
+        assert weight_dtype == "fp8" and weight_quant_type == "per_1x128"
+        assert alg in ("prefill_1x4", "batch1", "splitk")
+        assert act_quant_type == ("per_1x128" if alg == "prefill_1x4" else "no")
+    if not checkpoint and "per_1x128" in (weight_quant_type, act_quant_type):
+        # Block scales (128x128 weight blocks, 1x128 activation groups) exist in
+        # the FP8 prefill pipeline and the batch-1 kernels, on both operands.
+        assert (
+            weight_dtype == "fp8"
+            and alg in ("prefill_1x4", "batch1")
+            and weight_quant_type == act_quant_type
+        ), (
+            f"per_1x128 requires the FP8 prefill or batch1 kernels with block scales on "
+            f"weights and activations (alg={alg}, weight={weight_quant_type}, "
+            f"act={act_quant_type})"
+        )
     assert activation in [
         "silu",
         "swiglu",
+        "gelu",
         "swiglustep",
-    ], "activation must be one of 'silu', 'swiglu' or 'swiglustep'"
+    ], f"unsupported activation={activation!r}"
+    assert not (activation == "gelu" and swiglu_limit), "gelu takes no swiglu_limit"
     if activation == "swiglu":
         swiglu_limit = float(swiglu_limit) if swiglu_limit else 7.0
     elif activation == "swiglustep":
-        if swiglu_limit is None or float(swiglu_limit) <= 0:
-            raise ValueError(
-                f"swiglustep requires a positive swiglu_limit, got {swiglu_limit!r}"
-            )
-        swiglu_limit = float(swiglu_limit)
+        if not checkpoint:
+            raise ValueError("SwigluStep requires checkpoint block scales")
+        swiglu_limit = require_swiglustep_limit(swiglu_limit)
     if weight_dtype == "fp8" and alg == "prefill_1x4":
         assert (
             (weight_quant_type == "ptpc" and act_quant_type == "ptpc")
@@ -197,7 +245,7 @@ def validate_gemm_options(
                 weight_quant_type == "per_tensor"
                 and act_quant_type in ("ptpc", "per_tensor")
             )
-            or (weight_quant_type == "block" and act_quant_type == "block")
+            or (weight_quant_type == "per_1x128" and act_quant_type == "per_1x128")
         ), (
             f"unsupported prefill quant combo (weight={weight_quant_type}, "
             f"act={act_quant_type})"
@@ -434,16 +482,13 @@ def _as_ptr(p, dtype=None):
 
 
 def load_f32(ptr):
-    """Load one FP32 value (a block scale); the load is issued here."""
     return fx.make_view(ptr, fx.make_layout(1, 1))[0]
 
 
 def scaled_accumulate(acc, part, scale_at):
-    """acc += part * scale_at(v, m, n) over a (4, M, N) MFMA C fragment, element by element."""
-    reps_m = fx.size(fx.get_shape(part)[1]).to_py_value()
-    reps_n = fx.size(fx.get_shape(part)[2]).to_py_value()
-    for m in range_constexpr(reps_m):
-        for n in range_constexpr(reps_n):
+    """Fold a checkpoint scale group's MFMA partial into the FP32 sum."""
+    for m in range_constexpr(fx.size(fx.get_shape(part)[1]).to_py_value()):
+        for n in range_constexpr(fx.size(fx.get_shape(part)[2]).to_py_value()):
             for v in range_constexpr(4):
                 acc[v, m, n] = acc[v, m, n] + part[v, m, n] * scale_at(v, m, n)
 
@@ -553,9 +598,9 @@ class FlyObjCache:
         return fx.make_copy_atom(fx.UniversalCopy(copy_bits), dtype)
 
     @local_cache
-    def get_buffer_copy_atom(self, dtype, copy_bits):
+    def get_buffer_copy_atom(self, dtype, copy_bits, cache_modifier=0):
         assert copy_bits % dtype.width == 0
-        return fx.make_copy_atom(fx.rocdl.BufferCopy(copy_bits), dtype)
+        return fx.make_copy_atom(fx.rocdl.BufferCopy(copy_bits, cache_modifier), dtype)
 
     @local_cache
     def get_tiled_mma_copy(self, copy_atom, mm, abc, tid=None):
@@ -605,10 +650,14 @@ class FlyObjCache:
         return thrcopy.retile(frag)
 
     @flyc.jit
-    def load_tiled_mma_frag(self, mm, src, slice_coord, dst, abc, copy_atom_bits=128):
+    def load_tiled_mma_frag(
+        self, mm, src, slice_coord, dst, abc, copy_atom_bits=128, cache_modifier=0
+    ):
         assert abc in ["A", "B", "C"]
         if fx.const_expr(src.address_space == rocdl.TargetAddressSpace.BufferDesc):
-            copy_atom = self.get_buffer_copy_atom(src.dtype, copy_atom_bits)
+            copy_atom = self.get_buffer_copy_atom(
+                src.dtype, copy_atom_bits, cache_modifier
+            )
         else:
             copy_atom = self.get_universal_copy_atom(src.dtype, copy_atom_bits)
         tcopy = self.get_tiled_mma_copy(copy_atom, mm, abc)
@@ -637,9 +686,11 @@ class FlyObjCache:
         return frag
 
     def load_tiled_mma_fragA(
-        self, mm, src, slice_coord=None, dst=None, copy_atom_bits=128
+        self, mm, src, slice_coord=None, dst=None, copy_atom_bits=128, cache_modifier=0
     ):
-        return self.load_tiled_mma_frag(mm, src, slice_coord, dst, "A", copy_atom_bits)
+        return self.load_tiled_mma_frag(
+            mm, src, slice_coord, dst, "A", copy_atom_bits, cache_modifier
+        )
 
     def load_tiled_mma_fragB(
         self, mm, src, slice_coord=None, dst=None, copy_atom_bits=128
@@ -755,6 +806,145 @@ def _cvt_fp8_bf16(src_tensor: fx.Tensor, dst_tensor: fx.Tensor):
         dst_tensor[crd] = vec[i]
 
 
+BLOCK_SCALE_K = 128
+# Largest float8_e4m3fnuz value (the gfx942 FP8 format).
+_E4M3_MAX = 240.0
+# Floor of a group's absmax, as in the HIP per-group quant (csrc quant_amax_floor.h).
+_AMAX_FLOOR = 1e-10
+
+
+class BlockScale:
+    """Per-1x128 activation groups x 128x128 weight blocks for one row.
+
+    a_lds: LDS pointer to the row rounded to the e4m3 grid (block_quant_to_lds).
+    scale_lds: LDS pointer to the row's K // 128 activation group scales.
+    w_scale: Float32 pointer at the expert's [N // 128, K // 128] weight scales.
+    n_block(atom): weight-scale row of the atom-th 16-wide output slice of the tile.
+    """
+
+    def __init__(self, a_lds, scale_lds, w_scale, n_block):
+        self.a_lds = a_lds
+        self.scale_lds = scale_lds
+        self.w_scale = w_scale
+        self.n_block = n_block
+
+
+def block_scale_lds_sizes(K, num_threads, prefetch_k=256):
+    """LDS element counts block_quant_to_lds needs: (Float32 group scales,
+    BFloat16 rounded row). The row has the margin of the split-K prefetch one
+    step (prefetch_k values) past it and room for the Float32 chunk maxima,
+    which it replaces."""
+    assert K % BLOCK_SCALE_K == 0, f"block scale needs K % 128 == 0, got K={K}"
+    assert K // BLOCK_SCALE_K <= num_threads
+    chunks = div_up(K // 16, num_threads) * num_threads
+    # 16-byte multiples keep the 128-bit packets of whatever follows aligned.
+    return div_up(K // BLOCK_SCALE_K, 4) * 4, max(K + prefetch_k, 2 * chunks)
+
+
+@flyc.jit
+def block_quant_to_lds(row, K, scale_lds, a_lds, lane, num_threads):
+    """Per-1x128 FP8 quantization of one BF16 row, kept in LDS.
+
+    scale_lds[g] = max(max|row[128 g : 128 g + 128]|, floor) / 240 and a_lds
+    holds each value of the row rounded to the e4m3 grid at its group's scale,
+    as BF16. `lane` in [0, num_threads) splits the row among the threads that
+    share it; the whole workgroup must reach this call (it has barriers)."""
+    row_chunks, group_count = K // 16, K // BLOCK_SCALE_K
+    rounds = div_up(row_chunks, num_threads)
+    row_buf = fx.rocdl.make_buffer_tensor(
+        fx.make_view(fx.get_iter(row), fx.make_layout(K, 1)), max_size=False
+    )
+    row_atoms = fx.logical_divide(row_buf, fx.make_layout(8, 1))
+    cp_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
+    cp_atom_lds = fx.make_copy_atom(fx.UniversalCopy128b(), fx.BFloat16)
+    # The chunk maxima live where the rounded row goes once they are reduced.
+    # (The caller's row pointer is 16-byte aligned, whatever its type says.)
+    f32_ptr = fx.PointerType.get(fx.Float32.ir_type, a_lds.memspace, 16)
+    chunks = fx.make_view(
+        fx.recast_iter(f32_ptr, a_lds), fx.make_layout(rounds * num_threads, 1)
+    )
+    scales = fx.make_view(scale_lds, fx.make_layout(group_count, 1))
+    a_atoms = fx.logical_divide(
+        fx.make_view(a_lds, fx.make_layout(K, 1)), fx.make_layout(8, 1)
+    )
+    lane = fx.Int32(lane)
+    frags = []
+    for r in range_constexpr(rounds):
+        chunk = lane + r * num_threads
+        chunk_max = fx.Float32(0.0)
+        for half in range_constexpr(2):
+            # Chunks past the row read zeros from the bounded buffer.
+            src = row_atoms[None, chunk * 2 + half]
+            frag = fx.make_fragment_like(src)
+            fx.copy(cp_atom, src, frag)
+            frags.append(frag)
+            for i in range_constexpr(8):
+                value = frag[i].to(fx.Float32)
+                chunk_max = chunk_max.maximumf(value).maximumf(-value)
+        chunks[chunk] = chunk_max
+    gpu.barrier()
+    if lane < group_count:
+        first = lane * 8
+        group_max = fx.Float32(chunks[first])
+        for i in range_constexpr(1, 8):
+            group_max = group_max.maximumf(fx.Float32(chunks[first + i]))
+        scales[lane] = block_scale_of(group_max)
+    gpu.barrier()
+    for r in range_constexpr(rounds):
+        chunk = lane + r * num_threads
+        if chunk < row_chunks:
+            # An exact reciprocal, as the HIP per-group quant: v_rcp_f32 is 1
+            # ulp off, enough to move values that sit on a rounding tie.
+            inv_scale = fx.Float32(1.0) / fx.Float32(scales[chunk >> 3])
+            for half in range_constexpr(2):
+                frag = frags[2 * r + half]
+                _round_bf16_to_e4m3(frag, inv_scale)
+                fx.copy(cp_atom_lds, frag, a_atoms[None, chunk * 2 + half])
+    gpu.barrier()
+
+
+def block_scale_of(amax):
+    """The per-1x128 scale of a group whose absmax is ``amax``, as the HIP
+    per-group quant computes it."""
+    return amax.maximumf(fx.Float32(_AMAX_FLOOR)) * fx.Float32(1.0 / _E4M3_MAX)
+
+
+def pack_e4m3(values, inv_scale):
+    """Four Float32 values times ``inv_scale``, each rounded to the nearest
+    e4m3fnuz value, as the four bytes of one Int32 (the first in the low byte)."""
+    lo = fx.Float32(-_E4M3_MAX)
+    hi = fx.Float32(_E4M3_MAX)
+    fm_fast = fx.arith.FastMathFlags.fast
+    vals = [
+        fx.math.clampf(values[i] * inv_scale, lo, hi, fastmath=fm_fast)
+        for i in range_constexpr(4)
+    ]
+    # Raw rocdl conversions (as quant.py and _cvt_fp8_bf16): fx has no typed
+    # FP8 <-> FP32 conversion to round with v_cvt_pk_fp8_f32.
+    packed = rocdl.cvt_pk_fp8_f32(
+        T.i32, _raw(vals[0]), _raw(vals[1]), fx.Int32(0), False
+    )
+    return rocdl.cvt_pk_fp8_f32(T.i32, _raw(vals[2]), _raw(vals[3]), packed, True)
+
+
+def _round_bf16_to_e4m3(frag: fx.Tensor, inv_scale):
+    """Replace each BF16 value x by the e4m3fnuz value nearest x * inv_scale."""
+    layout = fx.get_layout(frag)
+    count = fx.size(fx.get_shape(frag)).to_py_value()
+    assert count % 4 == 0
+    for base in range_constexpr(0, count, 4):
+        crds = [fx.idx2crd(base + i, layout) for i in range_constexpr(4)]
+        packed = pack_e4m3(
+            [frag[crds[i]].to(fx.Float32) for i in range_constexpr(4)], inv_scale
+        )
+        for half in range_constexpr(2):
+            pair = Vec(rocdl.cvt_pk_f32_fp8(T.f32x2, packed, word_sel=bool(half)))
+            # e4m3 values are exact in BF16, so truncation is the conversion.
+            pair = (pair.bitcast(fx.Uint32) >> 16).to(fx.Uint16).bitcast(fx.BFloat16)
+            frag[crds[2 * half]] = pair[0]
+            frag[crds[2 * half + 1]] = pair[1]
+
+
 def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
     """Build the shared gather/scatter and split-K helpers without tracing IR."""
 
@@ -866,14 +1056,23 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         return index_frag
 
     def _setup_b_operand(
-        arg_p_weight, arg_p_input, tiled_mma, blk_n, TILE_N, tile_k_per_wg, tid
+        arg_p_weight,
+        arg_p_input,
+        tiled_mma,
+        blk_n,
+        TILE_N,
+        tile_k_per_wg,
+        tid,
+        cache_modifier=0,
     ):
         if weight_dtype == fx.BFloat16:
             b_tensor = fx.rocdl.make_buffer_tensor(arg_p_weight, max_size=False)
             b_tile = fx.flat_divide(b_tensor, fx.make_tile(TILE_N, tile_k_per_wg))[
                 None, None, blk_n, None
             ]
-            b_cp_atom_r = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), weight_dtype)
+            b_cp_atom_r = fx.make_copy_atom(
+                fx.rocdl.BufferCopy128b(cache_modifier=cache_modifier), weight_dtype
+            )
             b_tiled_thr = fx.make_tiled_copy_B(b_cp_atom_r, tiled_mma).get_slice(tid)
             b_tensor_thr = b_tiled_thr.partition_S(b_tile)
             b_frag = [
@@ -906,7 +1105,9 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         b_tile = fx.flat_divide(b_tensor_u32, fx.make_tile(TILE_N, tile_k_per_wg // 4))[
             None, None, blk_n, None
         ]
-        b_cp_atom_r = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Uint32)
+        b_cp_atom_r = fx.make_copy_atom(
+            fx.rocdl.BufferCopy128b(cache_modifier=cache_modifier), fx.Uint32
+        )
         # Preserve the preshuffled FP8 mapping while grouping four values per dword.
         n_mma = fx.get_scalar(fx.size(fx.select(tiled_mma.tile_size_mnk, [1])))
         _tvB = tiled_mma.tv_layout_B_tiled
@@ -940,12 +1141,14 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         lds,
         splitk_waves=4,
         a_with_index=True,
+        block_scale=None,
+        tid=None,
+        weight_nt=False,
         k_scale=None,
     ):
-        """``k_scale(k_idx)`` loads this wave's weight scales for K tile ``k_idx``
-        and returns one FP32 scale per M16 repeat; each tile is then accumulated
-        separately and scaled in FP32 (block-scaled weights)."""
-        tid = gpu.thread_idx.x
+        """k_scale(k_idx) supplies one checkpoint weight scale per 16 output channels."""
+        if const_expr(tid is None):
+            tid = gpu.thread_idx.x
 
         tile_k_per_wg = TILE_K * splitk_waves
         assert K % tile_k_per_wg == 0, (
@@ -953,8 +1156,19 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
             f"got K={K}, TILE_K={TILE_K}, splitk_waves={splitk_waves}"
         )
 
-        a_tensor = fx.rocdl.make_buffer_tensor(arg_p_input, max_size=False)
-        a_cp_atom_r = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), arg_p_input.dtype)
+        if const_expr(block_scale is None):
+            a_tensor = fx.rocdl.make_buffer_tensor(arg_p_input, max_size=False)
+            a_cp_atom_r = fx.make_copy_atom(
+                fx.rocdl.BufferCopy128b(), arg_p_input.dtype
+            )
+        else:
+            # The row rounded to the e4m3 grid, from LDS; every tile row is it.
+            assert not a_with_index
+            a_tensor = fx.make_view(
+                block_scale.a_lds,
+                fx.make_layout((TILE_M, K + TILE_K * splitk_waves), (0, 1)),
+            )
+            a_cp_atom_r = fx.make_copy_atom(fx.UniversalCopy128b(), fx.BFloat16)
 
         rep_k_per_lane = 4 if const_expr(weight_dtype != fx.BFloat16) else 2
         k_perm = fx.make_tile(
@@ -1017,7 +1231,14 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         ]
 
         b_cp_atom_r, b_tensor_thr, b_frag, b_frag_retile = _setup_b_operand(
-            arg_p_weight, arg_p_input, tiled_mma, blk_n, TILE_N, tile_k_per_wg, tid
+            arg_p_weight,
+            arg_p_input,
+            tiled_mma,
+            blk_n,
+            TILE_N,
+            tile_k_per_wg,
+            tid,
+            STREAM_LOAD_CACHE_MODIFIER if weight_nt else 0,
         )
 
         c_fake_tensor = fx.make_view(
@@ -1025,20 +1246,6 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         )
         c_frag = tiled_mma.make_fragment_C(c_fake_tensor)
         c_frag.fill(0)
-        if const_expr(k_scale is not None):
-            c_part = tiled_mma.make_fragment_C(c_fake_tensor)
-            c_part.fill(0)
-
-        def _mma(b, a, scales):
-            if const_expr(k_scale is None):
-                fx.gemm(tiled_mma, c_frag, b, a, c_frag)
-            else:
-                c_part.fill(0)
-                fx.gemm(tiled_mma, c_part, b, a, c_part)
-                scaled_accumulate(c_frag, c_part, lambda v, m, n: scales[m])
-
-        def _issue_scales(k_idx):
-            return None if const_expr(k_scale is None) else k_scale(k_idx)
 
         num_k_iters = K // TILE_K // splitk_waves
 
@@ -1059,8 +1266,70 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
 
         acc_init = c_frag.load()
 
+        if const_expr(k_scale is not None):
+            assert block_scale is None
+            part_frag = tiled_mma.make_fragment_C(c_fake_tensor)
+        if const_expr(block_scale is not None):
+            # Each wave's 64-K step lies inside one 128-K scale block.
+            assert TILE_K * 2 == BLOCK_SCALE_K and weight_dtype != fx.BFloat16
+            n_atoms = TILE_N // 16
+            k_blocks = K // BLOCK_SCALE_K
+            part_frag = tiled_mma.make_fragment_C(c_fake_tensor)
+            # Per buffer: the activation group's scale, then one weight scale
+            # per 16-wide output slice.
+            scale_frag = [
+                fx.make_rmem_tensor(fx.make_layout(n_atoms + 1, 1), fx.Float32),
+                fx.make_rmem_tensor(fx.make_layout(n_atoms + 1, 1), fx.Float32),
+            ]
+            a_scale_view = fx.make_view(
+                block_scale.scale_lds, fx.make_layout(k_blocks, 1)
+            )
+            wave = fx.Int32(tid) // 64
+
+        def _prefetch_scale(k_idx, buf):
+            # Loaded with the step's operands, a step before its MFMAs.
+            k_blk = (k_idx * splitk_waves + wave) >> 1
+            # The last trip prefetches one step past K.
+            k_blk = (k_blk < k_blocks).select(k_blk, fx.Int32(k_blocks - 1))
+            scale_frag[buf][0] = a_scale_view[k_blk]
+            for n in range_constexpr(n_atoms):
+                # Only loaded here: a use would wait for the operand prefetch too.
+                scale_frag[buf][n + 1] = fx.make_view(
+                    block_scale.w_scale + (block_scale.n_block(n) * k_blocks + k_blk),
+                    fx.make_layout(1, 1),
+                )[0]
+
+        def _mma_step(buf, scales=None):
+            if const_expr(weight_dtype != fx.BFloat16):
+                _cvt_fp8_bf16(b_frag_retile[buf], b_frag[buf])
+            if const_expr(k_scale is not None):
+                part_frag.fill(0)
+                fx.gemm(tiled_mma, part_frag, b_frag[buf], a_frag[buf], part_frag)
+                scaled_accumulate(c_frag, part_frag, lambda v, m, n: scales[m])
+            elif const_expr(block_scale is None):
+                fx.gemm(tiled_mma, c_frag, b_frag[buf], a_frag[buf], c_frag)
+            else:
+                # e4m3 activations x FP8 weights, summed from zero and folded
+                # in at the block's activation x weight scale.
+                part_frag.fill(0)
+                fx.gemm(tiled_mma, part_frag, b_frag[buf], a_frag[buf], part_frag)
+                a_scale = fx.Float32(scale_frag[buf][0])
+                for n in range_constexpr(n_atoms):
+                    scale = fx.Float32(scale_frag[buf][n + 1]) * a_scale
+                    c_frag[None, n, None].store(
+                        c_frag[None, n, None].load()
+                        + part_frag[None, n, None].load() * scale
+                    )
+
+        if const_expr(block_scale is not None):
+            _prefetch_scale(fx.Int32(0), 0)
+
         a_load_bytes = arg_p_input.dtype.width // 8
         a_vmem_cnt = a_frag_retile[0].load().numel * a_load_bytes // 16
+        if const_expr(block_scale is not None):
+            # The activations come from LDS; the weight-scale loads follow
+            # each weight prefetch.
+            a_vmem_cnt = n_atoms
         if const_expr(weight_dtype == fx.BFloat16):
             b_vmem_cnt = b_frag_retile[0].load().numel * weight_dtype.width // 8 // 16
         else:
@@ -1073,47 +1342,53 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         for k2, state in range(0, num_k_iters // 2, 1, init=[acc_init]):
             c_frag.store(state[0])
             k_base = fx.Int32(k2 * 2)
-            # Scale loads go before the prefetch so the vmcnt wait covers them.
-            scales = _issue_scales(k_base)
+            scales = k_scale(k_base) if const_expr(k_scale is not None) else None
             _prefetch_a(k_base + 1, 1)
             fx.copy(
                 b_cp_atom_r,
                 b_tensor_thr[None, None, None, k_base + 1],
                 b_frag_retile[1],
             )
+            if const_expr(block_scale is not None):
+                _prefetch_scale(k_base + 1, 1)
             rocdl.s_waitcnt(vmcnt=vmcnt_per_prefetch)
             rocdl.sched_barrier(0)
-            if const_expr(weight_dtype != fx.BFloat16):
-                _cvt_fp8_bf16(b_frag_retile[0], b_frag[0])
-            _mma(b_frag[0], a_frag[0], scales)
+            _mma_step(0, scales)
             rocdl.sched_barrier(0)
-            scales = _issue_scales(k_base + 1)
+            scales = k_scale(k_base + 1) if const_expr(k_scale is not None) else None
             _prefetch_a(k_base + 2, 0)
             fx.copy(
                 b_cp_atom_r,
                 b_tensor_thr[None, None, None, k_base + 2],
                 b_frag_retile[0],
             )
+            if const_expr(block_scale is not None):
+                _prefetch_scale(k_base + 2, 0)
             rocdl.s_waitcnt(vmcnt=vmcnt_per_prefetch)
             rocdl.sched_barrier(0)
-            if const_expr(weight_dtype != fx.BFloat16):
-                _cvt_fp8_bf16(b_frag_retile[1], b_frag[1])
-            _mma(b_frag[1], a_frag[1], scales)
+            _mma_step(1, scales)
             rocdl.sched_barrier(0)
 
             results = yield [c_frag.load()]
         c_frag.store(results)
 
         if const_expr(num_k_iters % 2 == 1):
-            scales = _issue_scales(fx.Int32(num_k_iters - 1))
-            if const_expr(weight_dtype != fx.BFloat16):
-                _cvt_fp8_bf16(b_frag_retile[0], b_frag[0])
-            _mma(b_frag[0], a_frag[0], scales)
+            scales = (
+                k_scale(fx.Int32(num_k_iters - 1))
+                if const_expr(k_scale is not None)
+                else None
+            )
+            _mma_step(0, scales)
 
         c_frag = _select(c_frag, [0, 2, 1])
 
         if const_expr(splitk_waves == 1):
             return c_frag
+
+        if const_expr(block_scale is not None):
+            # The reduction may reuse the LDS of the rounded row, which slower
+            # waves are still reading.
+            gpu.barrier()
 
         if const_expr(TILE_N == 32):
             c_lds = fx.make_view(
