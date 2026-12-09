@@ -255,7 +255,7 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_v2.py)
             {
-                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) and the V4.1-Flash draft check on 8 GPUs when supported"
+                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4, DeepSeek-R1 A4W4 / V3 A8W4) and the V4.1-Flash draft check on 8 GPUs when supported"
             } | tee -a latest_test.log
             # The staged, small-input and large-input routes as production builds
             # them: accuracy against the fp32 reference and the staged route, layer
@@ -284,8 +284,12 @@ for file in "${sharded_files[@]}"; do
                         --network v41_flash
                     torchrun --standalone --nproc_per_node=8 \
                         "$(dirname "$test_file")/test_mega_moe_v41.py" --check draft
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
                         --network v41_flash --quant a4w4
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
+                        --network r1_v3 --quant a4w4
+                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
+                        --network r1_v3 --quant a8w4
                 '
                 _ "$file"
             )
