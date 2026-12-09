@@ -228,11 +228,8 @@ def _gemm_a16w16_bandwidth_bound_kernel(
     """NUM_CTAS > 1 runs one cluster-wide BLOCK_M x BLOCK_N tile per workgroup cluster (the
     layouts carry the CTA split). GROUP_SIZE_M > 0 orders the tiles in groups of that many tile
     rows. B2B_WMMA issues WMMAs back to back. TDM_STORE writes C through LDS with one TDM store.
-    ADD_RESIDUAL computes C += result in fp32 (one rounding), register store only.
+    ADD_RESIDUAL computes C += result in fp32 (one rounding).
     """
-    gl.static_assert(
-        not (ADD_RESIDUAL and TDM_STORE), "ADD_RESIDUAL needs the register store"
-    )
     # A cluster with a single LDS slot hangs under repeated launches.
     gl.static_assert(
         NUM_CTAS == 1 or NUM_BUFFERS >= 2, "a cluster needs NUM_BUFFERS >= 2"
@@ -360,6 +357,22 @@ def _gemm_a16w16_bandwidth_bound_kernel(
             )
 
         load_idx += 1
+
+    # ADD_RESIDUAL reads C before the K loop when the tile is at most 32 elements per thread
+    RES_EARLY: gl.constexpr = BLOCK_M * BLOCK_N <= 1024 * gl.num_ctas() * gl.num_warps()
+    if ADD_RESIDUAL and RES_EARLY:
+        residual = _load_tile_to_registers(
+            c_ptr,
+            pid_m,
+            pid_n,
+            M,
+            N,
+            stride_cm,
+            stride_cn,
+            BLOCK_M,
+            BLOCK_N,
+            WMMA_LAYOUT,
+        )
 
     # In a cluster, the TDM load that refills a slot writes the slot in every peer. Each CTA
     # arrives after its last LDS read of a slot and waits before the load that refills it, so no
@@ -542,6 +555,23 @@ def _gemm_a16w16_bandwidth_bound_kernel(
     if USE_ACTIVATION:
         accumulator = activation(accumulator)
 
+    if ADD_RESIDUAL:
+        # C += result in fp32: one rounding, as torch addmm_ with beta=1
+        if not RES_EARLY:
+            residual = _load_tile_to_registers(
+                c_ptr,
+                pid_m,
+                pid_n,
+                M,
+                N,
+                stride_cm,
+                stride_cn,
+                BLOCK_M,
+                BLOCK_N,
+                WMMA_LAYOUT,
+            )
+        accumulator += residual.to(gl.float32)
+
     if TDM_STORE:
         # C through LDS and one TDM store; the descriptor bounds clip a partial M/N tile
         c_buffer = gl.allocate_shared_memory(
@@ -586,11 +616,6 @@ def _gemm_a16w16_bandwidth_bound_kernel(
 
         mask_c = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
 
-        if ADD_RESIDUAL:
-            accumulator += gl.amd.gfx1250.buffer_load(
-                c_base, offs_c, mask=mask_c, other=0.0
-            ).to(gl.float32)
-
         # Store
         gl.amd.gfx1250.buffer_store(
             accumulator.to(c_ptr.type.element_ty), c_base, offs_c, mask=mask_c
@@ -625,6 +650,35 @@ def _store_tile_from_registers(
     )
     mask_c = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     gl.amd.gfx1250.buffer_store(c_vals, c_base, offs_c, mask=mask_c)
+
+
+@gluon.jit
+def _load_tile_to_registers(
+    c_ptr,
+    pid_m,
+    pid_n,
+    M,
+    N,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    LAYOUT: gl.constexpr,
+):
+    """Load a (BLOCK_M, BLOCK_N) tile of C into registers with layout LAYOUT; zeros outside (M, N)."""
+    offs_cm = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, LAYOUT))
+    offs_cn = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, LAYOUT))
+    # buffer_load offsets are 32-bit: rebase C to this block in int64.
+    c_base = (
+        c_ptr
+        + (pid_m * BLOCK_M).to(gl.int64) * stride_cm
+        + (pid_n * BLOCK_N).to(gl.int64) * stride_cn
+    )
+    offs_c = stride_cm * (offs_cm[:, None] - pid_m * BLOCK_M) + stride_cn * (
+        offs_cn[None, :] - pid_n * BLOCK_N
+    )
+    mask_c = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+    return gl.amd.gfx1250.buffer_load(c_base, offs_c, mask=mask_c, other=0.0)
 
 
 @gluon.jit
@@ -720,6 +774,7 @@ def _compute_bound_tile(
     RED_REG: gl.constexpr = None,
     REGISTER_STORE: gl.constexpr = 0,
     STORE_LAYOUT: gl.constexpr = None,
+    ADD_RESIDUAL: gl.constexpr = False,
 ):
     """One BLOCK_M x BLOCK_N tile (pid_m, pid_n in units of the block) of the compute_bound kernel."""
     # Descriptors start at this block's (M, N) offset by biasing the base
@@ -797,6 +852,12 @@ def _compute_bound_tile(
     else:
         accumulator = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT)
 
+    # register layout of the final accumulator
+    if SLICED_K:
+        ACC_LAYOUT: gl.constexpr = gl.SliceLayout(0, RED_REG)
+    else:
+        ACC_LAYOUT: gl.constexpr = WMMA_LAYOUT
+
     # TDM prologue: fill the pipeline with NUM_BUFFERS-1 tiles
     for _ in gl.static_range(NUM_BUFFERS - 1):
         gl.amd.gfx1250.tdm.async_load(
@@ -826,6 +887,22 @@ def _compute_bound_tile(
             )
 
         load_idx += 1
+
+    # ADD_RESIDUAL reads C before the K loop when the tile is at most 32 elements per thread
+    RES_EARLY: gl.constexpr = BLOCK_M * BLOCK_N <= 1024 * gl.num_ctas() * gl.num_warps()
+    if ADD_RESIDUAL and RES_EARLY:
+        residual = _load_tile_to_registers(
+            c_ptr,
+            pid_m,
+            pid_n,
+            M,
+            N,
+            stride_cm,
+            stride_cn,
+            BLOCK_M,
+            BLOCK_N,
+            ACC_LAYOUT,
+        )
 
     num_k_tiles = gl.cdiv(K, BLOCK_K)
 
@@ -1088,6 +1165,22 @@ def _compute_bound_tile(
         (REGISTER_STORE >= 0) & (REGISTER_STORE <= 2),
         "REGISTER_STORE must be 0, 1 or 2",
     )
+    if ADD_RESIDUAL:
+        # C += result in fp32: one rounding, as torch addmm_ with beta=1
+        if not RES_EARLY:
+            residual = _load_tile_to_registers(
+                c_ptr,
+                pid_m,
+                pid_n,
+                M,
+                N,
+                stride_cm,
+                stride_cn,
+                BLOCK_M,
+                BLOCK_N,
+                ACC_LAYOUT,
+            )
+        accumulator += residual.to(gl.float32)
     if REGISTER_STORE == 2:
         # Register store, coalesced: convert the tile to STORE_LAYOUT (16-byte vectors along N), then buffer stores.
         _store_tile_from_registers(
@@ -1191,6 +1284,7 @@ def _gemm_a16w16_compute_bound_kernel(
     SHARED_LAYOUT_A_TAIL: gl.constexpr = None,
     SHARED_LAYOUT_B_TAIL: gl.constexpr = None,
     SHARED_LAYOUT_C_TAIL: gl.constexpr = None,
+    ADD_RESIDUAL: gl.constexpr = False,
 ):
     """Local-load pipelining across K-tiles.
 
@@ -1267,6 +1361,7 @@ def _gemm_a16w16_compute_bound_kernel(
             RED_REG,
             REGISTER_STORE,
             STORE_LAYOUT,
+            ADD_RESIDUAL,
         )
     else:
         SPLIT: gl.constexpr = TAIL_SPLIT_M * TAIL_SPLIT_N
@@ -1318,6 +1413,7 @@ def _gemm_a16w16_compute_bound_kernel(
                 RED_REG,
                 REGISTER_STORE,
                 STORE_LAYOUT,
+                ADD_RESIDUAL,
             )
 
 
@@ -1664,6 +1760,21 @@ def _gemm_a16w16_compute_bound_cluster_kernel(
         a_buffer, b_buffer, 0, LAYOUT, OPERAND_LAYOUT_A, OPERAND_LAYOUT_B
     )
     acc = gl.zeros((KS, BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT)
+    # ADD_RESIDUAL reads C before the K loop when the tile is at most 32 elements per thread
+    RES_EARLY: gl.constexpr = BLOCK_M * BLOCK_N <= 1024 * gl.num_ctas() * gl.num_warps()
+    if ADD_RESIDUAL and RES_EARLY:
+        residual = _load_tile_to_registers(
+            c_ptr,
+            pid_m,
+            pid_n,
+            M,
+            N,
+            stride_cm,
+            stride_cn,
+            BLOCK_M,
+            BLOCK_N,
+            gl.SliceLayout(0, RED_REG),
+        )
 
     # Main loop over pairs of K stages, unrolled by two. Only the last step's stages
     # can reach past K, so the other steps leave the extents alone and the last step
@@ -1754,7 +1865,20 @@ def _gemm_a16w16_compute_bound_cluster_kernel(
     mask_c = (offs_m[:, None] < M) & (offs_n[None, :] < N)
     if ADD_RESIDUAL:
         # C += result in fp32: one rounding, as torch addmm_ with beta=1
-        out += gl.load(c_base + offs_c, mask=mask_c, other=0.0).to(gl.float32)
+        if not RES_EARLY:
+            residual = _load_tile_to_registers(
+                c_ptr,
+                pid_m,
+                pid_n,
+                M,
+                N,
+                stride_cm,
+                stride_cn,
+                BLOCK_M,
+                BLOCK_N,
+                gl.SliceLayout(0, RED_REG),
+            )
+        out += residual.to(gl.float32)
     gl.store(c_base + offs_c, out.to(c_ptr.type.element_ty), mask=mask_c)
 
 

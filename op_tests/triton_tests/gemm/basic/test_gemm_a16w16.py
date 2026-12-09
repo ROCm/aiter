@@ -508,3 +508,72 @@ def test_gemm_a16w16_split_tail_bias_activation(activation):
     if activation == "silu":
         ref = F.silu(ref)
     torch.testing.assert_close(out.float(), ref, atol=1e-1, rtol=1e-2)
+
+
+# add_residual (y += x @ w^T in fp32, one rounding) into a column slice of a wider buffer: every bucket of the
+# Kimi-K3.1 latent up-proj config (N=1792, K=3584), then each compute_bound store mode and the bandwidth_bound TDM store.
+@pytest.mark.parametrize(
+    "M, N, K, config",
+    [
+        (m, 1792, 3584, None)
+        for m in (
+            1,
+            4,
+            8,
+            16,
+            24,
+            32,
+            64,
+            100,
+            128,
+            200,
+            256,
+            512,
+            1024,
+            2048,
+            4096,
+            8192,
+        )
+    ]
+    + [(300, 200, 2880, dict(_STORE_CONFIG, REGISTER_STORE=rs)) for rs in (0, 1, 2)]
+    + [
+        (
+            300,
+            200,
+            2880,
+            dict(_STORE_CONFIG, SLICED_K=1, BLOCK_M=32, BLOCK_N=32, BLOCK_K=512),
+        )
+    ]
+    + [
+        (
+            300,
+            200,
+            2880,
+            {
+                "BLOCK_M": 32,
+                "BLOCK_N": 64,
+                "BLOCK_K": 256,
+                "NUM_BUFFERS": 3,
+                "num_warps": 4,
+                "kernel_type": "bandwidth_bound",
+                "TDM_STORE": 1,
+            },
+        )
+    ],
+)
+def test_gemm_a16w16_gfx1250_add_residual(M, N, K, config):
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+    torch.manual_seed(0)
+    x = torch.randn((M, K), dtype=torch.bfloat16, device="cuda")
+    w = torch.randn((N, K), dtype=torch.bfloat16, device="cuda") / K**0.5
+    buf = torch.randn((M, 4 * N), dtype=torch.bfloat16, device="cuda")
+    ref = buf.clone()
+    exact = (ref[:, N : 2 * N].double() + x.double() @ w.double().T).to(torch.bfloat16)
+    ref[:, N : 2 * N] = exact
+    gemm_a16w16(x, w, y=buf.narrow(-1, N, N), add_residual=True, config=config)
+    # fp32 accumulation order: at most one bf16 ulp from the exactly rounded sum
+    torch.testing.assert_close(buf, ref, atol=2e-2, rtol=8e-3)
+    assert torch.equal(buf[:, :N], ref[:, :N]) and torch.equal(
+        buf[:, 2 * N :], ref[:, 2 * N :]
+    )
