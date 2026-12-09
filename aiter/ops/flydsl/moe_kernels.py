@@ -2176,6 +2176,17 @@ def _flydsl_moe_stage1_impl(
     kernel_bias = None if _is_splitk else bias
     # fp4 and fp8 weights both use the MX gemm kernel (bias/out_scale arg builder).
     use_mx_gemm = b_dtype in ("fp4", "fp8")
+    if per_token and model_dim % tile_k:
+        # The kernel walks K in whole tile_k tiles (klen // tile_k), so a K tail
+        # would be dropped: zero-pad X and the preshuffled W1 to the next tile
+        # (fp8 byte 0x00 is 0.0). Not cached: the cache key is the data pointer,
+        # which a new weight can reuse.
+        _k_delta = tile_k - model_dim % tile_k
+        a = _mxscale_zero_pad_last(a, _k_delta)
+        w1 = _mxscale_pad_weight_k(
+            w1.view(E, inter_dim * 2, -1), _k_delta, True, cache=False
+        )
+        model_dim += _k_delta
     _n_in = inter_dim * 2 if use_mx_gemm else inter_dim
     _k_in = model_dim
     _swiglu_limit_val = runtime_swiglu_limit(swiglu_limit, act)

@@ -3032,7 +3032,9 @@ def _pt_fp8_flydsl_is_default(
         and is_shuffled
     ):
         return False
-    if model_dim % 256 or inter_dim % 128:
+    # Stage 1 zero-pads K (model_dim) to its 256 tile; stage 2 writes model_dim
+    # in whole 128-column N tiles.
+    if model_dim % 128 or inter_dim % 128:
         return False
     return block_size_M is None or int(block_size_M) in _PT_FP8_TILE_M
 
