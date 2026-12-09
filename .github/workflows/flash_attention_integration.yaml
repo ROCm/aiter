@@ -478,6 +478,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          # bench.sh cds to /aiter. The image jobs COPY the tree there; this
+          # container job only has the checkout.
+          ln -sfn "${GITHUB_WORKSPACE}" /aiter
           mkdir -p "${GITHUB_WORKSPACE}/bench_dao_ai_RDNA3"
           bash "${GITHUB_WORKSPACE}/.github/scripts/flash_attention/bench.sh" mha "${GITHUB_WORKSPACE}/bench_dao_ai_RDNA3" \
             |& tee "${GITHUB_WORKSPACE}/benchmark_mha_daoai_RDNA3.log"
