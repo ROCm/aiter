@@ -882,8 +882,6 @@ def test_mxscale_bpreshuffle_8wave_kernel_names_only_the_8wave_row(monkeypatch, 
     """The 1x32 row's unsplit 8-wave kernel name; None for the rows that read the
     scales row-major (mxpsh, bmm, none), a tail-split 8-wave row (the split runs
     on row-major scales only), and a row no FlyDSL kernel runs."""
-    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
-
     row, asked = _8wave_query_row(case), []
     monkeypatch.setattr(
         gemm_op_a8w8,
@@ -1006,8 +1004,6 @@ def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
 def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch):
     """Off bf16, with a pair of other sizes, or with an operand off XQ's GPU
     (all on the host, or WQ alone) or an output off it, the flag is refused."""
-    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
-
     row = _8wave_query_row("8wave")
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
     args = _preshuffled_operands()
