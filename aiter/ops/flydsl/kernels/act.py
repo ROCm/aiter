@@ -74,6 +74,19 @@ def gelu_mul_batch(gs, us):
     return [gelu_f32(gs[i]) * us[i] for i in range(len(gs))]
 
 
+def gelu_tanh_mul_batch(gs, us):
+    """``gelu(gate, approximate="tanh") * up``, unclamped (as torch and CK).
+
+    ``0.5 * g * (1 + tanh(z))`` is ``g * sigmoid(2 * z)`` with
+    ``z = sqrt(2 / pi) * (g + 0.044715 * g^3)``: one exp2, no 1 + tanh cancellation
+    in the negative tail, and an overflowing exponent gives 0 or g.
+    """
+    c1 = fx.Float32(0.7978845608028654)  # sqrt(2 / pi)
+    c3 = fx.Float32(0.7978845608028654 * 0.044715)
+    sig = sigmoid_batch([g * (c1 + c3 * (g * g)) for g in gs], alpha=2.0)
+    return [gs[i] * sig[i] * us[i] for i in range(len(gs))]
+
+
 def tanh_batch(xs):
     """Sign-restored tanh with exp2 and reciprocal operations grouped by stage."""
     neg_two_log2e = fx.Float32(-2.0 * LOG2E)
@@ -150,8 +163,9 @@ def situ_params(beta, beta_rcp, linear_beta, linear_beta_rcp, swiglu_limit):
 def gate_up_act(act, gs, us, situ=None):
     """Fused gate+up epilogue activation: ``act(gate) * up``.
 
-    ``act`` is "silu", "silu_clamped", "swiglu", "situv2", or "gelu";
-    ``situ`` carries runtime parameters for every mode except plain "silu" and "gelu".
+    ``act`` is "silu", "silu_clamped", "swiglu", "situv2", "gelu", or "gelu_tanh";
+    ``situ`` carries runtime parameters for every mode except plain "silu" and the
+    two GELUs.
     """
     if const_expr(act == "silu_clamped"):
         return silu_clamped_mul_batch(gs, us, situ.neg_clamp_limit)
@@ -161,4 +175,6 @@ def gate_up_act(act, gs, us, situ=None):
         return swiglu_mul_batch(gs, us, situ.neg_clamp_limit)
     if const_expr(act == "gelu"):
         return gelu_mul_batch(gs, us)
+    if const_expr(act == "gelu_tanh"):
+        return gelu_tanh_mul_batch(gs, us)
     return silu_mul_batch(gs, us)
