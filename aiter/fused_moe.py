@@ -2939,7 +2939,7 @@ _PT_FP8_TILE_M = (32, 64, 128)
 
 
 def _pt_fp8_untuned_kernels(
-    token, topk, expert, model_dim, inter_dim, block_size_M=None
+    token, topk, expert, model_dim, inter_dim, block_size_M=None, dtype=dtypes.bf16
 ):
     """FlyDSL per_Token fp8 (`_pt`) pair for an untuned call.
 
@@ -2948,11 +2948,13 @@ def _pt_fp8_untuned_kernels(
     ``inter_dim``. Up to ``_PT_FP8_FEW_TOKENS`` tokens stage 1 widens its N
     tile with ``inter_dim``, as the tuned single- and two-token rows do; above,
     the M tile follows the sorted rows per expert, as the tuned rows do. A
-    caller ``block_size_M`` sizes the sort, so it is the M tile.
+    caller ``block_size_M`` sizes the sort, so it is the M tile. Both stages
+    write the call's ``dtype`` (the buffer between them is allocated with it).
     """
     tile_k = 256 if inter_dim % 256 == 0 else 128
-    name1 = "flydsl_moe1_afp8_wfp8_bf16_t{}_pt".format
-    name2 = "flydsl_moe2_afp8_wfp8_bf16_t{}_pt".format
+    out = "f16" if dtype == dtypes.fp16 else "bf16"
+    name1 = f"flydsl_moe1_afp8_wfp8_{out}_t{{}}_pt".format
+    name2 = f"flydsl_moe2_afp8_wfp8_{out}_t{{}}_pt".format
     few = token <= _PT_FP8_FEW_TOKENS
     rows = token * topk / expert
     if block_size_M is not None:
@@ -3025,7 +3027,7 @@ def _pt_fp8_flydsl_is_default(
         q_type == QuantType.per_Token
         and q_dtype_a == dtypes.fp8
         and q_dtype_w == dtypes.fp8
-        and dtype == dtypes.bf16
+        and dtype in (dtypes.bf16, dtypes.fp16)
         and activation
         in (
             ActivationType.Silu,
@@ -4328,7 +4330,7 @@ def get_2stage_cfgs(
         # CK 2-stage. block_m is the pair's tile_m: it sizes moe_sorting.
         _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M)
         kn1, kn2, _tile_m = _pt_fp8_untuned_kernels(
-            token, topk, expert, model_dim, inter_dim, block_size_M
+            token, topk, expert, model_dim, inter_dim, block_size_M, dtype
         )
         _warn_untuned_flydsl(
             keys, f"the per_Token fp8 untuned default (kn1={kn1}, kn2={kn2})"

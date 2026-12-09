@@ -286,7 +286,7 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
     ``_pt`` on an afp8_wfp8 kernel selects QuantType.per_Token scales (fp32: one a
     token or route and one an output channel) instead of MX block scales
     (``per_token``); a stage 1 takes it only with separated gate/up weights, no
-    split-K and bf16 output.
+    split-K and bf16 or f16 output.
     ``_sh{M}x{N}x{K}[kw{W}]`` gives the a16w4 shared-expert tile (``shared_tile_m/n/k``,
     ``shared_k_wave``). The kernel uses it only when the call gives shared weights.
     """
@@ -941,7 +941,7 @@ def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     return kernels
 
 
-def get_flydsl_stage1_kernels_pt() -> dict[str, dict]:
+def get_flydsl_stage1_kernels_pt(out_dtype: str = "bf16") -> dict[str, dict]:
     """{base name: params} of the per_Token fp8 stage 1 kernels (name = base + `_pt`).
 
     QuantType.per_Token callers pass W1 in the plain shuffle_weight layout, gate
@@ -950,7 +950,7 @@ def get_flydsl_stage1_kernels_pt() -> dict[str, dict]:
     """
     return {
         name.replace("_gui", ""): {**params, "gate_mode": "separated"}
-        for name, params in get_flydsl_stage1_kernels("fp8", "fp8", "bf16").items()
+        for name, params in get_flydsl_stage1_kernels("fp8", "fp8", out_dtype).items()
         if params.get("k_batch", 1) == 1
     }
 
@@ -962,7 +962,8 @@ _PT_STAGE1_PARAMS: dict[str, dict] = {}
 
 def _register_all_configs():
     """Pre-populate _KERNEL_PARAMS with all supported configs at import time."""
-    _PT_STAGE1_PARAMS.update(get_flydsl_stage1_kernels_pt())
+    for out in ("bf16", "f16"):
+        _PT_STAGE1_PARAMS.update(get_flydsl_stage1_kernels_pt(out))
     for a in ("fp8", "fp4", "fp16", "bf16"):
         for b in ("fp4",):
             for out in ("bf16", "f16"):
@@ -2272,9 +2273,12 @@ def _flydsl_moe_stage1_impl(
     if per_token:
         # QuantType.per_Token: fp32 scales, one a token and one a gate / up
         # channel of each expert; applied in the kernel before the activation.
-        if not (a_dtype == "fp8" and b_dtype == "fp8") or out_dtype != "bf16":
+        if not (a_dtype == "fp8" and b_dtype == "fp8") or out_dtype not in (
+            "bf16",
+            "f16",
+        ):
             raise NotImplementedError(
-                "per_token stage1 is fp8 x fp8 with bf16 output, got "
+                "per_token stage1 is fp8 x fp8 with bf16 or f16 output, got "
                 f"{a_dtype} x {b_dtype} -> {out_dtype}"
             )
         if bias is not None or _is_splitk or gate_mode != "separated":

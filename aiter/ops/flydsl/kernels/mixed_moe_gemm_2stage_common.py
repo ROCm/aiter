@@ -168,11 +168,11 @@ def compile_mixed_moe_gemm1_common(
             or enable_bias
             or shared_expert_id is not None
             or v2_output_layout
-            or str(out_dtype).strip().lower() not in ("bf16", "bfloat16")
+            or str(out_dtype).strip().lower() not in ("bf16", "bfloat16", "f16")
         ):
             raise ValueError(
-                "per_token stage1 supports separated gate/up weights and bf16 output "
-                "only (no split-K, bias, shared expert or v2 output layout)"
+                "per_token stage1 supports separated gate/up weights and bf16 or f16 "
+                "output only (no split-K, bias, shared expert or v2 output layout)"
             )
         # The block scale of X is the unit scale: reuse that path.
         a_scale_one = True
