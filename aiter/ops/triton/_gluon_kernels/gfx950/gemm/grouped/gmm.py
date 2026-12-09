@@ -176,49 +176,51 @@ def _gmm_fprop_gfx950_kernel(
         k_width=8,
     )
 
-    # Global-load blocked layouts.
-    # A (X): [HALF_M, BK], K contiguous (dim 1 fast).
+    # Global-load layouts (from reference TTGIR).
+    # A (X): [HALF_M, BK], #blocked from TTGIR
     gload_a: gl.constexpr = gl.BlockedLayout(
-        [2, 8],
+        [1, 8],
         [8, 8],
         [8, 1],
         [1, 0],
     )
-    # B (W transposed): [BK, BN], K contiguous (dim 0 fast).
-    gload_b: gl.constexpr = gl.BlockedLayout(
-        [8, 4],
-        [8, 8],
-        [1, 8],
-        [0, 1],
+    # B (W transposed): [BK, BN], #linear from TTGIR
+    gload_b: gl.constexpr = gl.DistributedLinearLayout(
+        reg_bases=[[1, 0], [2, 0], [4, 0], [0, 8], [0, 128]],
+        lane_bases=[[8, 0], [16, 0], [32, 0], [0, 16], [0, 32], [0, 64]],
+        warp_bases=[[0, 1], [0, 2], [0, 4]],
+        block_bases=[],
+        shape=[BLOCK_SIZE_K, BLOCK_SIZE_N],
     )
 
-    # Padded shared memory layouts.
+    # Padded shared memory layouts (from reference TTGIR).
+    # #shared: identity padded for A (minimal padding to fit LDS budget)
     shared_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[512, 16]],
+        [[16384, 16]],
         [HALF_M, BLOCK_SIZE_K],
         [1, 0],
     )
-    shared_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+    # #shared1: custom padded for B (offset bases from TTGIR)
+    shared_b: gl.constexpr = gl.PaddedSharedLayout(
         [[512, 16]],
+        [
+            [1, 0],
+            [2, 0],
+            [4, 0],
+            [8, 0],
+            [16, 0],
+            [32, 0],
+            [0, 16],
+            [0, 32],
+            [0, 64],
+            [0, 1],
+            [0, 2],
+            [0, 4],
+            [0, 8],
+            [0, 128],
+        ],
+        [],
         [BLOCK_SIZE_K, BLOCK_SIZE_N],
-        [0, 1],
-    )
-
-    # Allocate LDS for double-buffered pipeline.
-    smemA_top = gl.allocate_shared_memory(
-        x_ptr.type.element_ty,
-        [NBUF, HALF_M, BLOCK_SIZE_K],
-        shared_a,
-    )
-    smemA_bot = gl.allocate_shared_memory(
-        x_ptr.type.element_ty,
-        [NBUF, HALF_M, BLOCK_SIZE_K],
-        shared_a,
-    )
-    smemB = gl.allocate_shared_memory(
-        w_ptr.type.element_ty,
-        [NBUF, BLOCK_SIZE_K, BLOCK_SIZE_N],
-        shared_b,
     )
 
     # Pre-compute offset templates for async copies.
@@ -231,23 +233,22 @@ def _gmm_fprop_gfx950_kernel(
         gl.int32
     )
 
-    # B: [BK, BN] from W (read transposed for Y = X @ W^T)
+    # B: [BK, BN] from W (read transposed for Y = X @ W^T).
+    # SliceLayout(1) keeps dim 0 (BK=64), SliceLayout(0) keeps dim 1 (BN=256).
     bk_layout: gl.constexpr = gl.SliceLayout(1, gload_b)
     bn_layout: gl.constexpr = gl.SliceLayout(0, gload_b)
-    offs_bk = gl.arange(0, BLOCK_SIZE_K, layout=bn_layout)
-    offs_bn = gl.arange(0, BLOCK_SIZE_N, layout=bk_layout)
+    offs_bk = gl.arange(0, BLOCK_SIZE_K, layout=bk_layout)
+    offs_bn = gl.arange(0, BLOCK_SIZE_N, layout=bn_layout)
     b_off = (offs_bk[:, None] * stride_wk + offs_bn[None, :] * stride_wn).to(gl.int32)
 
-    # Store layout for [64, BN] slices.
+    # Store layout for [64, BN] slices (#linear1 from TTGIR).
     store_layout: gl.constexpr = gl.DistributedLinearLayout(
-        reg_bases=[[0, 1], [0, 2], [8, 0], [16, 0], [32, 0]],
-        lane_bases=[[0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [0, 128]],
-        warp_bases=[[1, 0], [2, 0], [4, 0]],
+        reg_bases=[[0, 1], [0, 2], [0, 4], [0, 64], [0, 128], [32, 0]],
+        lane_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [0, 8], [64, 0]],
+        warp_bases=[[0, 16], [0, 32], [16, 0]],
         block_bases=[],
         shape=[64, BLOCK_SIZE_N],
     )
-    store_n_layout: gl.constexpr = gl.SliceLayout(1, store_layout)
-    store_k_layout: gl.constexpr = gl.SliceLayout(0, store_layout)
 
     tile_idx = pid
     last_problem_end = 0
@@ -269,6 +270,23 @@ def _gmm_fprop_gfx950_kernel(
                 GROUP_SIZE_M,
                 0,  # L2_WINDOW=0 for fprop
                 1,  # XCD_CHUNK=1
+            )
+
+            # Allocate LDS inside the loop to scope lifetime.
+            smemA_top = gl.allocate_shared_memory(
+                x_ptr.type.element_ty,
+                [NBUF, HALF_M, BLOCK_SIZE_K],
+                shared_a,
+            )
+            smemA_bot = gl.allocate_shared_memory(
+                x_ptr.type.element_ty,
+                [NBUF, HALF_M, BLOCK_SIZE_K],
+                shared_a,
+            )
+            smemB = gl.allocate_shared_memory(
+                w_ptr.type.element_ty,
+                [NBUF, BLOCK_SIZE_K, BLOCK_SIZE_N],
+                shared_b,
             )
 
             m_block = row_start + tile_m * BLOCK_SIZE_M
@@ -430,8 +448,19 @@ def _gmm_fprop_gfx950_kernel(
             gl.barrier()
 
             # ---- Store Y ----
-            rn = gl.arange(0, 64, layout=store_n_layout)
-            rk = gl.arange(0, BLOCK_SIZE_N, layout=store_k_layout)
+            # Use the wgrad store layout (compatible with SliceLayout) for
+            # the offset and mask aranges.
+            wgrad_store: gl.constexpr = gl.DistributedLinearLayout(
+                reg_bases=[[0, 1], [0, 2], [8, 0], [16, 0], [32, 0]],
+                lane_bases=[[0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [0, 128]],
+                warp_bases=[[1, 0], [2, 0], [4, 0]],
+                block_bases=[],
+                shape=[64, BLOCK_SIZE_N],
+            )
+            ws_n: gl.constexpr = gl.SliceLayout(1, wgrad_store)
+            ws_k: gl.constexpr = gl.SliceLayout(0, wgrad_store)
+            rn = gl.arange(0, 64, layout=ws_n)
+            rk = gl.arange(0, BLOCK_SIZE_N, layout=ws_k)
             part_off = (rn[:, None] * stride_ym + rk[None, :] * stride_yn).to(gl.int32)
 
             # Top half
@@ -442,7 +471,7 @@ def _gmm_fprop_gfx950_kernel(
             )
             for part_i in gl.static_range(0, HALF_M, 64):
                 part_c = gl.amd.slice(acc_top, [64, BLOCK_SIZE_N], [part_i, 0])
-                part_c = gl.convert_layout(part_c.to(c_dtype), store_layout)
+                part_c = gl.convert_layout(part_c.to(c_dtype), wgrad_store)
                 m_valid = (tile_m * BLOCK_SIZE_M + part_i + rn) < Mg
                 gl.amd.cdna4.buffer_store(
                     part_c,
@@ -460,7 +489,7 @@ def _gmm_fprop_gfx950_kernel(
             )
             for part_i in gl.static_range(0, HALF_M, 64):
                 part_c = gl.amd.slice(acc_bot, [64, BLOCK_SIZE_N], [part_i, 0])
-                part_c = gl.convert_layout(part_c.to(c_dtype), store_layout)
+                part_c = gl.convert_layout(part_c.to(c_dtype), wgrad_store)
                 m_valid = (tile_m * BLOCK_SIZE_M + HALF_M + part_i + rn) < Mg
                 gl.amd.cdna4.buffer_store(
                     part_c,
@@ -623,49 +652,37 @@ def _gmm_dgrad_gfx950_kernel(
         k_width=8,
     )
 
-    # Global-load blocked layouts.
-    # A (dY): [HALF_M, BK], N contiguous (dim 1 fast).
+    # Global-load layouts (from reference TTGIR).
+    # A (dY): [HALF_M, BK], #blocked
     gload_a: gl.constexpr = gl.BlockedLayout(
-        [2, 8],
+        [1, 8],
         [8, 8],
         [8, 1],
         [1, 0],
     )
-    # B (W natural read): [BK, BN], K contiguous (dim 1 fast).
-    gload_b: gl.constexpr = gl.BlockedLayout(
-        [2, 16],
-        [4, 16],
-        [8, 1],
-        [1, 0],
+    # B (W natural): [BK, BN], DistributedLinearLayout equivalent to #blocked1
+    # with surjective coverage of [64, 256].
+    # dim0=64 (N contraction): 2 reg + 1 lane + 3 warp = 6 bits
+    # dim1=256 (K output): 3 reg + 5 lane = 8 bits
+    gload_b: gl.constexpr = gl.DistributedLinearLayout(
+        reg_bases=[[0, 1], [0, 2], [0, 4], [16, 0], [32, 0]],
+        lane_bases=[[0, 8], [0, 16], [0, 32], [0, 64], [0, 128], [1, 0]],
+        warp_bases=[[2, 0], [4, 0], [8, 0]],
+        block_bases=[],
+        shape=[BLOCK_SIZE_K, BLOCK_SIZE_N],
     )
 
-    # Padded shared memory layouts.
+    # Padded shared memory layouts (from reference TTGIR).
     shared_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[512, 16]],
         [HALF_M, BLOCK_SIZE_K],
         [1, 0],
     )
+    # #shared1 from TTGIR: identity padded order=[1,0] shape=[64,256]
     shared_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[512, 16]],
         [BLOCK_SIZE_K, BLOCK_SIZE_N],
         [1, 0],
-    )
-
-    # Allocate LDS for double-buffered pipeline.
-    smemA_top = gl.allocate_shared_memory(
-        dy_ptr.type.element_ty,
-        [NBUF, HALF_M, BLOCK_SIZE_K],
-        shared_a,
-    )
-    smemA_bot = gl.allocate_shared_memory(
-        dy_ptr.type.element_ty,
-        [NBUF, HALF_M, BLOCK_SIZE_K],
-        shared_a,
-    )
-    smemB = gl.allocate_shared_memory(
-        w_ptr.type.element_ty,
-        [NBUF, BLOCK_SIZE_K, BLOCK_SIZE_N],
-        shared_b,
     )
 
     # Pre-compute offset templates for async copies.
@@ -679,24 +696,15 @@ def _gmm_dgrad_gfx950_kernel(
     )
 
     # B (W): [BK, BN], contraction over N (dim 0), output K (dim 1).
-    # Access: offs_k[:, None] * stride_wn + offs_n[None, :] * stride_wk
+    # offs_bn (dim 0, BK=64): expand_dims(axis=1) → needs SliceLayout(1)
+    # offs_bk (dim 1, BN=256): expand_dims(axis=0) → needs SliceLayout(0)
     bn_layout: gl.constexpr = gl.SliceLayout(1, gload_b)
     bk_layout: gl.constexpr = gl.SliceLayout(0, gload_b)
-    offs_bn = gl.arange(0, BLOCK_SIZE_K, layout=bk_layout)
-    offs_bk = gl.arange(0, BLOCK_SIZE_N, layout=bn_layout)
+    offs_bn = gl.arange(0, BLOCK_SIZE_K, layout=bn_layout)
+    offs_bk = gl.arange(0, BLOCK_SIZE_N, layout=bk_layout)
     b_off = (offs_bn[:, None] * stride_wn + offs_bk[None, :] * stride_wk).to(gl.int32)
 
-    # Store layout for [64, BN] slices.
-    store_layout: gl.constexpr = gl.DistributedLinearLayout(
-        reg_bases=[[0, 1], [0, 2], [8, 0], [16, 0], [32, 0]],
-        lane_bases=[[0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [0, 128]],
-        warp_bases=[[1, 0], [2, 0], [4, 0]],
-        block_bases=[],
-        shape=[64, BLOCK_SIZE_N],
-    )
-    store_n_layout: gl.constexpr = gl.SliceLayout(1, store_layout)
-    store_k_layout: gl.constexpr = gl.SliceLayout(0, store_layout)
-
+    # Store layout for [64, BN] slices (#linear from TTGIR).
     tile_idx = pid
     last_problem_end = 0
     row_start = 0
@@ -717,6 +725,23 @@ def _gmm_dgrad_gfx950_kernel(
                 GROUP_SIZE_M,
                 0,  # L2_WINDOW=0 for dgrad
                 1,  # XCD_CHUNK=1
+            )
+
+            # Allocate LDS inside the loop to scope lifetime.
+            smemA_top = gl.allocate_shared_memory(
+                dy_ptr.type.element_ty,
+                [NBUF, HALF_M, BLOCK_SIZE_K],
+                shared_a,
+            )
+            smemA_bot = gl.allocate_shared_memory(
+                dy_ptr.type.element_ty,
+                [NBUF, HALF_M, BLOCK_SIZE_K],
+                shared_a,
+            )
+            smemB = gl.allocate_shared_memory(
+                w_ptr.type.element_ty,
+                [NBUF, BLOCK_SIZE_K, BLOCK_SIZE_N],
+                shared_b,
             )
 
             m_block = row_start + tile_m * BLOCK_SIZE_M
@@ -872,8 +897,17 @@ def _gmm_dgrad_gfx950_kernel(
             gl.barrier()
 
             # ---- Store dX ----
-            rn = gl.arange(0, 64, layout=store_n_layout)
-            rk = gl.arange(0, BLOCK_SIZE_N, layout=store_k_layout)
+            wgrad_store: gl.constexpr = gl.DistributedLinearLayout(
+                reg_bases=[[0, 1], [0, 2], [8, 0], [16, 0], [32, 0]],
+                lane_bases=[[0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [0, 128]],
+                warp_bases=[[1, 0], [2, 0], [4, 0]],
+                block_bases=[],
+                shape=[64, BLOCK_SIZE_N],
+            )
+            ws_n: gl.constexpr = gl.SliceLayout(1, wgrad_store)
+            ws_k: gl.constexpr = gl.SliceLayout(0, wgrad_store)
+            rn = gl.arange(0, 64, layout=ws_n)
+            rk = gl.arange(0, BLOCK_SIZE_N, layout=ws_k)
             part_off = (rn[:, None] * stride_dxm + rk[None, :] * stride_dxk).to(
                 gl.int32
             )
@@ -885,7 +919,7 @@ def _gmm_dgrad_gfx950_kernel(
             )
             for part_i in gl.static_range(0, HALF_M, 64):
                 part_c = gl.amd.slice(acc_top, [64, BLOCK_SIZE_N], [part_i, 0])
-                part_c = gl.convert_layout(part_c.to(c_dtype), store_layout)
+                part_c = gl.convert_layout(part_c.to(c_dtype), wgrad_store)
                 m_valid = (tile_m * BLOCK_SIZE_M + part_i + rn) < Mg
                 gl.amd.cdna4.buffer_store(
                     part_c,
@@ -902,7 +936,7 @@ def _gmm_dgrad_gfx950_kernel(
             )
             for part_i in gl.static_range(0, HALF_M, 64):
                 part_c = gl.amd.slice(acc_bot, [64, BLOCK_SIZE_N], [part_i, 0])
-                part_c = gl.convert_layout(part_c.to(c_dtype), store_layout)
+                part_c = gl.convert_layout(part_c.to(c_dtype), wgrad_store)
                 m_valid = (tile_m * BLOCK_SIZE_M + HALF_M + part_i + rn) < Mg
                 gl.amd.cdna4.buffer_store(
                     part_c,
