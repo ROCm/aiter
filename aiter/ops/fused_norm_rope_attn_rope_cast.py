@@ -226,8 +226,35 @@ def _fused_norm_rope_attn_rope_cast_fwd(
     norm_eps: float,
     num_splits: int = 1,
     workspace: torch.Tensor | None = None,
+    split_flags: torch.Tensor | None = None,
 ) -> None:
     """Write outputs for the two-source FP8 interface, optionally with split-KV."""
+
+
+# An H64 two-way split whose CTA pairs reduce in-kernel synchronizes each pair
+# through zeroed flag words (one 128-byte line per token) that the kernel leaves
+# zero. Launches that may run concurrently need separate flags, so the default
+# flags belong to a (device, stream): kernels on one stream run in order.
+_SPLIT_FLAG_WORDS = 32
+_SPLIT_FLAG_TOKENS = 4096
+_split_flags_by_stream: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _stream_split_flags(device: torch.device, tokens: int) -> torch.Tensor | None:
+    if tokens > _SPLIT_FLAG_TOKENS:
+        return None
+    key = (device.index, torch.cuda.current_stream(device).cuda_stream)
+    flags = _split_flags_by_stream.get(key)
+    if flags is None:
+        # Zeroing inside a graph would repeat on every replay. Until an eager
+        # call on this stream allocates them, use the separate reduction.
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        flags = torch.zeros(
+            _SPLIT_FLAG_TOKENS * _SPLIT_FLAG_WORDS, dtype=torch.int32, device=device
+        )
+        _split_flags_by_stream[key] = flags
+    return flags
 
 
 def fused_norm_rope_attn_rope_cast(
@@ -255,6 +282,7 @@ def fused_norm_rope_attn_rope_cast(
     norm_eps: float = 1e-6,
     num_splits: int = 0,
     workspace: torch.Tensor | None = None,
+    split_flags: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Fuse Q preparation, two-source FP8 attention and output RoPE/quantization.
 
@@ -312,7 +340,27 @@ def fused_norm_rope_attn_rope_cast(
     When omitted it is allocated for split attention. For allocation-free
     calls, provide it with an explicit split count. With automatic selection,
     its shape must match the selected count for the current input capacities.
+    For raw H64 decode (257..264 queries, no Q norm, sink provided, no LSE
+    or max logits), a caller can opt into splitting only the queries after
+    256 with num_splits=4 and contiguous FP32 workspace [T-256,4,64,516].
+    At T=513..600, use workspace [T-512,num_splits,64,516] to split only the
+    queries after 512. Use 8 splits for T=513..520, 4 for T=521..560, and 2
+    for T=561..600.
+    These compact paths require separate FP8 prefix/extend rows with data/scale strides
+    512/16, a prefix pool larger than 8,388,607 rows, and index capacities
+    of 512*T and 128*T respectively. Benchmark on the actual CSR lengths.
     No workspace is used with one split.
+
+    H64 decode with two splits and a full-size workspace can reduce inside
+    the attention kernel. Each CTA pair synchronizes through ``split_flags``,
+    a zeroed contiguous int32 buffer of at least ``32*T`` elements. The kernel
+    leaves the buffer zero for graph replay. Concurrent launches need disjoint
+    flags. When flags are omitted and ``48 < T <= 4096``, the first eager call
+    using this path on a given device and stream creates its default buffer.
+    Capture on a stream without default or explicit flags uses the separate
+    reduction. Graphs captured with the same default buffer must replay in
+    order. Pass distinct flags for concurrent replay. Both reductions produce
+    bitwise identical results.
 
     All tensors must be on q.device. Output buffers must be contiguous and
     disjoint from inputs and each other. Warm up before graph capture.
@@ -408,6 +456,15 @@ def fused_norm_rope_attn_rope_cast(
         )
     if num_splits == 1 and workspace is not None:
         raise ValueError("workspace requires num_splits > 1")
+    if (
+        split_flags is None
+        and num_splits == 2
+        and h == 64
+        and t > 48
+        and isinstance(workspace, torch.Tensor)
+        and workspace.shape == (t, 2, h, 516)
+    ):
+        split_flags = _stream_split_flags(q.device, t)
     if out is None:
         out = torch.empty((t, h // 8, 4096), device=q.device, dtype=torch.float8_e4m3fn)
     if out_scale is None:
@@ -438,6 +495,7 @@ def fused_norm_rope_attn_rope_cast(
         float(norm_eps),
         num_splits,
         workspace,
+        split_flags,
     )
     return out, out_scale, lse
 
