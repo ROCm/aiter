@@ -66,11 +66,19 @@ _STREAM_VARIANTS = (
     # workgroup a token row writes residual_out and the layer input, the split
     # tiles only reduce the gates. Chosen per call; same workspace and outputs.
     "small_m",
-    # gfx950, H=5120, T=513..640 (33..40 token tiles): six ragged splits of whole
+    # gfx950, H=5120, T=577..640 (37..40 token tiles): six ragged splits of whole
     # 128-column units (896 columns for splits 0..3, 768 for 4..5). At most five
     # tiles per XCD use 30 of its 32 CUs instead of mid768's 25.
     "mid640",
+    # gfx950, H=5120, T=513..576 (33..36 token tiles): seven ragged splits
+    # (768 or 640 columns) of each tile, spread over all XCDs (231..252 CUs);
+    # the partials go through agent-scope (sc1) stores and loads.
+    "mid576",
 )
+
+# Splits of a token tile on different XCDs: workgroup b is split b % K of
+# tile b // K, so the grid only needs tiles * K <= CUs.
+_CROSS_XCD_VARIANTS = frozenset(("mid576",))
 
 _SMALL_M_VARIANTS = frozenset(("small16", "small128", "small"))
 
@@ -89,6 +97,7 @@ _DISTRIBUTED_VARIANTS = frozenset(
         "mid2048",
         "mid768",
         "mid640",
+        "mid576",
         "post192",
         "gfx1250_split32",
         "gfx1250_split16",
@@ -127,9 +136,12 @@ def _select_stream_variant(tokens, hidden=5120):
     # H=5120 specializations: post192 replaces mid256 over 9..16 token tiles
     # (no-post shares mid256's kernel), and mid768 replaces mid1024 over
     # 33..48 tiles, where five splits keep the grid within 240 CUs. Up to 40
-    # tiles (five per XCD), mid640's six ragged splits use 30 CUs per XCD.
+    # tiles (five per XCD), mid640's six ragged splits use 30 CUs per XCD;
+    # up to 36 tiles, mid576 spreads seven splits a tile over all XCDs.
     if 128 < tokens <= 256 and hidden == 5120:
         return "post192", 16
+    if 512 < tokens <= 576 and hidden == 5120:
+        return "mid576", 7
     if 512 < tokens <= 640 and hidden == 5120:
         return "mid640", 6
     if 512 < tokens <= 768 and hidden == 5120:
@@ -547,7 +559,7 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             or not 1 <= split_k <= 32
             or (
                 hidden % 128
-                if variant in ("gfx1250_split3", "mid640")
+                if variant in ("gfx1250_split3", "mid640", "mid576")
                 else hidden % (32 * split_k)
             )
         ):
@@ -556,7 +568,7 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
         # still keep the tuned grid at no more than one WG per CU.
         if distributed and (
             blocks * split_k > cu
-            if arch == "gfx1250"
+            if arch == "gfx1250" or variant in _CROSS_XCD_VARIANTS
             else ((blocks + 7) // 8) * split_k > 32
         ):
             raise ValueError("distributed split grid exceeds one workgroup per CU")
