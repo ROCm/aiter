@@ -807,6 +807,27 @@ def test_gfx950_4wave_selector_splits_long_k():
         assert pick(layout, 64, 64, 512, has_bias=True) == "a16w16_4wave_ws"
 
 
+def test_gfx950_4wave_selector_respects_reduce_row_limit():
+    from aiter.ops.opus.gemm_op_a16w16 import (
+        _select_a16w16_4wave_kid,
+        a16w16_4wave_kid_runs,
+    )
+    from csrc.opus_gemm.opus_gemm_common import get_registry
+
+    registry = get_registry("a16w16", "gfx950", 256)
+    for layout in ("NT", "NN", "TT", "TN"):
+        assert a16w16_4wave_kid_runs(registry[1011], 65535, 256, 128, 1, layout)
+        assert not a16w16_4wave_kid_runs(registry[1011], 65536, 256, 128, 1, layout)
+        assert (
+            _select_a16w16_4wave_kid(
+                layout, 65536, 256, 128, "gfx950", 256, has_bias=True
+            )
+            is None
+        )
+        kid = _select_a16w16_4wave_kid(layout, 65536, 256, 8192, "gfx950", 256)
+        assert registry[kid].kernel_tag == "a16w16_4wave"
+
+
 def test_gfx950_layout_api_rejects_before_launch(monkeypatch):
     """Operands of 2^31 bytes or more, which the launcher refuses, are refused
     in Python, for an explicit kernelId as for the selector."""
@@ -1153,6 +1174,24 @@ def test_a16w16_launch_plan_preserves_split_k_limits(arch, kid, K, split_k, erro
         _get_cached_a16w16_launch_plan(
             **_a16_policy_args(arch, 1, 64, K), kid=kid, split_k=split_k
         )
+
+
+@pytest.mark.parametrize(("batch", "M"), ((1, 65535), (3, 21845)))
+def test_gfx950_4wave_launch_plan_reduce_row_limit(batch, M):
+    args = _a16_policy_args("gfx950", M, 256, 256)
+    args["batch"] = batch
+    plan = _get_cached_a16w16_launch_plan(**args, kid=1011, split_k=2)
+    assert plan.workspace_spec is not None
+
+    args["M"] += 1
+    with pytest.raises(
+        ValueError, match=r"split-K reduce requires batch \* M <= 65535"
+    ):
+        _get_cached_a16w16_launch_plan(**args, kid=1011, split_k=2)
+    assert (
+        _get_cached_a16w16_launch_plan(**args, kid=1003, split_k=0).workspace_spec
+        is None
+    )
 
 
 def test_gfx1250_split_k_reducer_row_limit():

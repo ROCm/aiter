@@ -678,9 +678,12 @@ def a16w16_4wave_kid_runs(
 
     - A, B and the bf16 Y under 2^31 bytes (the kernel's byte offsets, and
       where it parks the stores of masked columns);
-    - split-K kids: two K tiles of 64 per split, fp32 workspace under 4 GiB.
+    - split-K kids: M <= 65535 for the reduce grid, two K tiles of 64 per split,
+      fp32 workspace under 4 GiB.
     """
     if instance.kernel_tag not in GFX950_4WAVE_TAGS:
+        return False
+    if instance.max_m is not None and M > instance.max_m:
         return False
     if min(M, N, K) < 1 or M * N * 2 >= 1 << 31:
         return False
@@ -825,7 +828,7 @@ def gemm_a16w16_layout_opus(
     at the very end of its device allocation; it is copied then.) Each stored
     operand (rows x leading dimension) and Y stay under 2^31 bytes. bias is a
     contiguous bf16 [N] (BF16 output only: it is added by the split-K kids'
-    reduce, which writes BF16).
+    reduce, which writes BF16). Split-K kids require M <= 65535 for the reduce grid.
 
     Output: BF16, or for TN FP32 (``dtype=torch.float32``): the fp32 sums
     without the rounding to bf16 (a weight gradient). ``accumulate`` (FP32,
@@ -921,7 +924,8 @@ def gemm_a16w16_layout_opus(
     lda, ldb = lds
     requirements = (
         f"{direction} M={M}, N={N}, K={K}, leading dimensions {lda} / {ldb} "
-        "(A, B and Y under 2^31 bytes; split-K kids: fp32 workspace under 4 GiB)"
+        "(A, B and Y under 2^31 bytes, split-K kids require M <= 65535 and "
+        "fp32 workspace under 4 GiB)"
     )
     arch, cu_num = _device_arch_and_cu(XQ.device)
     if kernelId is None:

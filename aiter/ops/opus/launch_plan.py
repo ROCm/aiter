@@ -353,10 +353,16 @@ def _build_a16w16_launch_plan(
             f"OPUS kid {resolved_kid} does not support output dtype " f"{output_dtype}"
         )
 
-    if instance.max_m is not None and M > instance.max_m:
-        raise ValueError(
-            f"OPUS kid {resolved_kid} requires M <= {instance.max_m}; got M={M}"
-        )
+    if instance.max_m is not None:
+        if instance.kernel_tag == "a16w16_4wave_ws" and batch * M > instance.max_m:
+            raise ValueError(
+                f"OPUS kid {resolved_kid}: split-K reduce requires "
+                f"batch * M <= {instance.max_m} (M={M}, batch={batch})"
+            )
+        if M > instance.max_m:
+            raise ValueError(
+                f"OPUS kid {resolved_kid} requires M <= {instance.max_m}; got M={M}"
+            )
 
     needs_workspace = instance.splitk_workspace_dtype is not None
     if instance.kernel_tag in _GFX1250_CO_TAGS and requested_split_k > 1:

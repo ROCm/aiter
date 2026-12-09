@@ -3642,6 +3642,9 @@ _A16W16_4WAVE_DIRECT_LAUNCH = """
                                              dim3(BLOCK_SIZE), kargs, stream);"""
 
 _A16W16_4WAVE_WS_LAUNCH = """
+    // The reducer runs one grid.y block per output row even with one split.
+    AITER_CHECK(batch * M <= @MAX_M@,
+        "@NAME@: split-K reduce requires batch * M <= @MAX_M@ (M=", M, ", batch=", batch, ")");
     // Each split needs >= 2 K tiles; mirrored by launch_plan._plan_gfx950_4wave_split_k.
     const int max_split_k = static_cast<int>(k_tiles / 2);
     const int split_k = std::min(std::max(splitK, 1), max_split_k);
@@ -3762,6 +3765,7 @@ def gen_a16w16_4wave_instance(
         .replace("@TRAITS_HEADER@", traits_header)
         .replace("@B_M@", str(k.B_M))
         .replace("@B_N@", str(k.B_N))
+        .replace("@MAX_M@", str(k.max_m))
         .replace("@NAME@", k.name)
     )
     write_if_changed(os.path.join(cg.impl_path, f"{k.name}.cuh"), text)

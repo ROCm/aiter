@@ -2922,6 +2922,8 @@ def _a16w16_4wave_gfx950(tag, bm, bn):
         # (opus_gemm_<arch>_splitk_) working for the workspace kids.
         name_tag="splitk_4wave_ws" if workspace else "4wave",
         splitk_workspace_dtype="fp32_t" if workspace else None,
+        # The reducer runs one grid.y block per output row, including batch.
+        max_m=65535 if workspace else None,
     )
 
 
