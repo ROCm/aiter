@@ -24,8 +24,12 @@ import pandas as pd
 import torch
 
 import aiter
-from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.topk import biased_grouped_topk, biased_grouped_topk_hip
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.ops.topk import (
+    biased_grouped_topk_hip,
+    topk_gating_fwd,
+)
+from aiter.ops.triton.moe.moe_routing.topk_gating import exact_sigmoid_biased_topk
 from aiter.test_common import (
     benchmark,
     checkAllclose,
@@ -299,10 +303,12 @@ def _starved_rows_ok(num_experts, num_tokens, topk, score_func, dtype):
     are real inputs rather than one being a theoretical variant of the other.
     Row 1 is short by exactly one slot and must weight precisely its valid
     experts: an id set, so a sentinel that either takes a slot or duplicates a
-    real expert fails. Only weights are checked on the dead rows, because the
-    sentinel ids there are allowed to repeat -- a zero weight makes them inert.
-    Reuses the sweep's token count to keep the same dispatch path as the
-    measured case.
+    real expert fails. Every row must also hold topk distinct ids, dead rows
+    included: a zero weight does not make a repeated id inert, because the
+    fused MoE kernels still queue every (token, expert) pair, and the
+    persistent-queue ones (EMSORT) size each expert's queue for at most one
+    entry per token. Reuses the sweep's token count to keep the same dispatch
+    path as the measured case.
     """
     gating_output = _make_gating(num_experts, num_tokens, dtype)
     gating_output[0, :] = float("nan")  # no valid expert at all
@@ -335,6 +341,9 @@ def _starved_rows_ok(num_experts, num_tokens, topk, score_func, dtype):
         return False
     if ((topk_ids < 0) | (topk_ids >= num_experts)).any().item():
         return False
+    sorted_ids = topk_ids.sort(dim=-1).values
+    if (sorted_ids[:, 1:] == sorted_ids[:, :-1]).any().item():
+        return False
     for row in dead_rows:
         if (topk_weights[row] != 0.0).any().item():
             return False
@@ -343,6 +352,45 @@ def _starved_rows_ok(num_experts, num_tokens, topk, score_func, dtype):
         if sorted(held.tolist()) != sorted(valid_experts):
             return False
     return True
+
+
+def _finite_min_rows_ok(num_experts, num_tokens, topk, score_func, dtype):
+    """Is a finite selection score of -FLT_MAX still a valid expert?
+
+    Row 0 has one valid expert, the last, and a correction bias of -FLT_MAX
+    puts its selection score at the bottom of the finite range; every other
+    expert is NaN. The kernels keep an invalid expert above the marker of a
+    selected one, so that marker must not be a finite value, or this expert
+    ties with the NaN ones and loses the slot to expert 0. It must be selected,
+    and only it may carry weight. Reuses the sweep's token count to keep the
+    same dispatch path as the measured case.
+    """
+    last = num_experts - 1
+    gating_output = _make_gating(num_experts, num_tokens, dtype)
+    gating_output[0, :] = float("nan")
+    gating_output[0, last] = 0.0
+    bias = torch.zeros(num_experts, dtype=torch.float32, device="cuda")
+    bias[last] = torch.finfo(torch.float32).min
+
+    topk_weights = torch.empty((num_tokens, topk), dtype=torch.float32, device="cuda")
+    topk_ids = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
+    aiter.topk_gating(
+        topk_weights,
+        topk_ids,
+        gating_output,
+        bias,
+        need_renorm=score_func != "softmax",
+        routed_scaling_factor=2.5,
+        score_func=score_func,
+    )
+
+    if not topk_weights.isfinite().all().item():
+        return False
+    ids = topk_ids[0].tolist()
+    if last not in ids or len(set(ids)) != topk:
+        return False
+    others = topk_weights[0][topk_ids[0] != last]
+    return not (others != 0.0).any().item()
 
 
 # ---------------------------------------------------------------------------
@@ -399,7 +447,7 @@ def bench_topk_sigmoid(num_experts, num_tokens, topk, dtype):
 def bench_biased_grouped_sigmoid(
     num_experts, num_tokens, topk, dtype, renormalize=True, route_scale=1.0
 ):
-    """Compare the gfx1250 caller-owned specialization with its HIP fallback."""
+    """Compare the gfx1250 Triton sigmoid top-k with biased_grouped_topk_hip."""
     torch.random.manual_seed(0)
     gating_output = _make_gating(num_experts, num_tokens, dtype)
     correction_bias = (torch.randn(num_experts) * 0.1).to(torch.bfloat16)
@@ -409,15 +457,15 @@ def bench_biased_grouped_sigmoid(
     hip_ids = torch.empty_like(triton_ids)
 
     def run_triton():
-        biased_grouped_topk(
+        # biased_grouped_topk sends these rows to the HIP kernel except at E=900.
+        exact_sigmoid_biased_topk(
             gating_output,
             correction_bias,
             triton_weights,
             triton_ids,
-            1,
-            1,
             renormalize,
             route_scale,
+            None,
         )
         return triton_weights, triton_ids
 
@@ -674,6 +722,9 @@ def bench_topk_gating_nan(num_experts, num_tokens, topk, score_func, dtype):
     nan_leak = bool(topk_weights.isnan().any().item())
     inf_leak = bool(topk_weights.isinf().any().item())
     starved_ok = _starved_rows_ok(num_experts, num_tokens, topk, score_func, dtype)
+    finite_min_ok = _finite_min_rows_ok(
+        num_experts, num_tokens, topk, score_func, dtype
+    )
 
     nbytes = (
         num_tokens * num_experts * gating_output.element_size()
@@ -686,6 +737,7 @@ def bench_topk_gating_nan(num_experts, num_tokens, topk, score_func, dtype):
     ret["nan_leak"] = nan_leak
     ret["inf_leak"] = inf_leak
     ret["starved ok"] = starved_ok
+    ret["finite min ok"] = finite_min_ok
     return ret
 
 
@@ -1024,6 +1076,204 @@ def bench_topk_gating_unaligned(num_experts, num_tokens, topk, score_func, dtype
     return {"gfx": get_gfx(), "unaligned bad": bad}
 
 
+# ---------------------------------------------------------------------------
+# FlyDSL sqrtsoftplus router (gfx950, E=384 top-6 / E=128 top-3) vs HIP
+# ---------------------------------------------------------------------------
+
+_FLYDSL_SQRTSOFTPLUS_SHAPES = ((384, 6), (128, 3))
+_FLYDSL_SQRTSOFTPLUS_TOKENS = (1, 2, 5, 8, 16, 18, 24, 30, 42, 64, 96, 128, 256, 4096)
+
+
+def _sqrtsoftplus_logits(kind, num_experts, num_tokens):
+    g = torch.Generator(device="cuda").manual_seed(num_experts * 7919 + num_tokens)
+    x = torch.randn(num_tokens, num_experts, device="cuda", generator=g) * 3
+    if kind == "ties":
+        # many exactly-equal scores in every row, at and across the top-k cutoff
+        x = (x * 0.5).round()
+    elif kind == "special":
+        tok = torch.arange(num_tokens, device="cuda")
+        x[tok, (tok * 7 + 3) % num_experts] = float("nan")
+        x[tok, (tok * 11 + 2) % num_experts] = float("inf")
+        x[tok, (tok * 5 + 1) % num_experts] = float("-inf")
+        # rows with fewer than top-k experts above -inf
+        x[::5] = float("nan")
+        x[1::7] = -1e30
+        x[1::7, :2] = 1.0
+    return x.to(torch.bfloat16)
+
+
+def bench_topk_gating_flydsl_sqrtsoftplus(num_experts, topk, num_tokens, kind):
+    """aiter.topk_gating (the FlyDSL kernel on these shapes) against the HIP
+    topk_gating_kernel_opt it replaces: ids, weights and pad rows must be equal
+    bit for bit, with and without num_valid_rows, scale and renorm swept."""
+    from aiter.ops.flydsl.sqrtsoftplus_topk import sqrtsoftplus_topk_supported
+
+    logits = _sqrtsoftplus_logits(kind, num_experts, num_tokens)
+    g = torch.Generator(device="cuda").manual_seed(num_tokens)
+    bias = torch.randn(num_experts, device="cuda", generator=g) * 0.1
+
+    def outputs():
+        return (
+            torch.full((num_tokens, topk), float("nan"), device="cuda"),
+            torch.full((num_tokens, topk), 7, dtype=torch.int32, device="cuda"),
+        )
+
+    bad = 0
+    taken = True
+    for scale, renorm, valid in (
+        (1.0, True, None),
+        (1.5, True, num_tokens // 2),
+        (2.5, False, None),
+        (1.5, True, num_tokens),
+    ):
+        nvr = (
+            None
+            if valid is None
+            else torch.tensor([valid], dtype=torch.int32, device="cuda")
+        )
+        w_fly, i_fly = outputs()
+        w_hip, i_hip = outputs()
+        taken &= sqrtsoftplus_topk_supported(
+            w_fly, i_fly, logits, bias, renorm, scale, "sqrtsoftplus", 0, nvr
+        )
+        aiter.topk_gating(
+            w_fly,
+            i_fly,
+            logits,
+            bias,
+            need_renorm=renorm,
+            routed_scaling_factor=scale,
+            score_func="sqrtsoftplus",
+            num_valid_rows=nvr,
+        )
+        topk_gating_fwd(
+            w_hip, i_hip, logits, bias, renorm, scale, "sqrtsoftplus", 0, nvr
+        )
+        bad += not torch.equal(i_fly, i_hip)
+        bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
+
+    w, i = outputs()
+    _, us_fly = run_perftest(
+        aiter.topk_gating, w, i, logits, bias, True, 1.5, "sqrtsoftplus"
+    )
+    _, us_hip = run_perftest(
+        topk_gating_fwd, w, i, logits, bias, True, 1.5, "sqrtsoftplus", 0, None
+    )
+    return {
+        "E": num_experts,
+        "k": topk,
+        "T": num_tokens,
+        "input": kind,
+        "flydsl taken": taken,
+        "flydsl us": us_fly,
+        "hip us": us_hip,
+        "bad": bad,
+    }
+
+
+# routed_scaling_factor is a runtime FP32 argument of the FlyDSL kernel: every
+# value, the signed zeros, +-Inf and NaN included, must match HIP bit for bit
+# and share one build. +0.0 runs before -0.0 on purpose.
+_FLYDSL_SQRTSOFTPLUS_SCALES = (
+    1.0,
+    2.5,
+    0.0,
+    -0.0,
+    float("inf"),
+    float("-inf"),
+    float("nan"),
+)
+
+
+def _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device):
+    from aiter.ops.flydsl.kernels.topk.sqrtsoftplus_topk import (
+        build_sqrtsoftplus_topk_module,
+    )
+    from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
+
+    exe = _launcher_on(
+        build_sqrtsoftplus_topk_module(num_experts, topk, False, renorm), device
+    )
+    return exe, getattr(exe, "_cf", None), len(getattr(exe, "_mem_cache", {}))
+
+
+def bench_topk_gating_flydsl_sqrtsoftplus_scale(num_experts, topk, num_tokens, renorm):
+    """Every routed_scaling_factor in _FLYDSL_SQRTSOFTPLUS_SCALES against HIP, bit
+    for bit (NaN weights compared as bits), and the FlyDSL build is the same
+    compiled kernel before and after the sweep."""
+    logits = _sqrtsoftplus_logits("special", num_experts, num_tokens)
+    g = torch.Generator(device="cuda").manual_seed(num_tokens + 1)
+    bias = torch.randn(num_experts, device="cuda", generator=g) * 0.1
+    device = logits.device.index
+    bad = 0
+    builds = set()
+    for scale in _FLYDSL_SQRTSOFTPLUS_SCALES:
+        w_fly = torch.full((num_tokens, topk), 7.0, device="cuda")
+        i_fly = torch.full((num_tokens, topk), 7, dtype=torch.int32, device="cuda")
+        w_hip, i_hip = w_fly.clone(), i_fly.clone()
+        aiter.topk_gating(
+            w_fly,
+            i_fly,
+            logits,
+            bias,
+            need_renorm=renorm,
+            routed_scaling_factor=scale,
+            score_func="sqrtsoftplus",
+        )
+        topk_gating_fwd(
+            w_hip, i_hip, logits, bias, renorm, scale, "sqrtsoftplus", 0, None
+        )
+        bad += not torch.equal(i_fly, i_hip)
+        bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
+        exe, cf, n_mem = _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device)
+        builds.add((id(exe), id(cf), n_mem))
+    return {
+        "E": num_experts,
+        "k": topk,
+        "T": num_tokens,
+        "renorm": renorm,
+        "builds": len(builds),
+        "bad": bad,
+    }
+
+
+def bench_topk_gating_flydsl_sqrtsoftplus_device(num_experts, topk, num_tokens):
+    """The current device is cuda:0 and every tensor is on cuda:1: the FlyDSL
+    call (its first build included, eager and in a CUDA graph) matches HIP on
+    cuda:1 bit for bit and leaves cuda:0 current."""
+    dev = torch.device("cuda", 1)
+    with torch.cuda.device(dev):
+        logits = _sqrtsoftplus_logits("special", num_experts, num_tokens)
+        g = torch.Generator(device=dev).manual_seed(num_tokens + 2)
+        bias = torch.randn(num_experts, device=dev, generator=g) * 0.1
+    nvr = torch.tensor([max(1, num_tokens - 1)], dtype=torch.int32, device=dev)
+    bad = 0
+    torch.cuda.set_device(0)
+    for scale, renorm, valid in ((1.5, True, None), (2.5, False, nvr)):
+        w_fly = torch.full((num_tokens, topk), 7.0, device=dev)
+        i_fly = torch.full((num_tokens, topk), 7, dtype=torch.int32, device=dev)
+        w_hip, i_hip = w_fly.clone(), i_fly.clone()
+        args = (logits, bias, renorm, scale, "sqrtsoftplus")
+        aiter.topk_gating(w_fly, i_fly, *args, num_valid_rows=valid)
+        topk_gating_fwd(w_hip, i_hip, *args, 0, valid)
+        torch.cuda.synchronize(dev)
+        bad += not torch.equal(i_fly, i_hip)
+        bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
+        bad += torch.cuda.current_device() != 0
+        # captured on cuda:1, replayed with cuda:0 current
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.device(dev):
+            w_fly.fill_(7.0)
+            i_fly.fill_(7)
+            with torch.cuda.graph(graph):
+                aiter.topk_gating(w_fly, i_fly, *args, num_valid_rows=valid)
+        graph.replay()
+        torch.cuda.synchronize(dev)
+        bad += not torch.equal(i_fly, i_hip)
+        bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
+    return {"E": num_experts, "k": topk, "T": num_tokens, "bad": bad}
+
+
 def main():
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("topk_gating unsupported on %s; skipping", get_gfx())
@@ -1076,10 +1326,14 @@ def main():
             "shared",
             "pad-rows",
             "unaligned",
+            "flydsl-sqrtsoftplus",
+            "flydsl-sqrtsoftplus-scale",
+            "flydsl-sqrtsoftplus-device",
         ],
         help="Comma-separated list of sections to run: "
         "sigmoid,biased-sigmoid,softplus,softmax,nan,ties,eplb,shared,pad-rows,"
-        "unaligned (default: all except biased-sigmoid). "
+        "unaligned,flydsl-sqrtsoftplus,flydsl-sqrtsoftplus-scale,"
+        "flydsl-sqrtsoftplus-device (default: all except biased-sigmoid). "
         "Sigmoid, softplus and softmax are named after score functions; nan, ties, "
         "eplb, pad-rows and unaligned "
         "each sweep all score functions. --score-func is a deprecated alias.",
@@ -1117,7 +1371,13 @@ def main():
             failed_sections.append("sigmoid")
 
     # -- gfx1250 caller-owned biased sigmoid: Triton versus HIP -------------
-    if "biased-sigmoid" in sections:
+    # The Triton kernel keeps the wave32 tie order, which wave64 HIP does not.
+    if "biased-sigmoid" in sections and get_gfx_runtime() not in (
+        "gfx1250",
+        "gfx1250-strict",
+    ):
+        aiter.logger.warning("biased-sigmoid needs gfx1250; skipping")
+    elif "biased-sigmoid" in sections:
         biased_configs = list(
             itertools.product(
                 [e for e in num_experts_list if e in (512, 768, 896, 900, 1024)],
@@ -1214,11 +1474,13 @@ def main():
             | (df["nan_leak"])
             | (df["inf_leak"])
             | (~df["starved ok"])
+            | (~df["finite min ok"])
         ]
         if len(errors) > 0:
             print(
                 f"\nERROR: {len(errors)} nan config(s) failed "
-                f"(err>0, nan/inf leak, or a mis-weighted starved row)!"
+                f"(err>0, nan/inf leak, a mis-weighted starved row, or a lost "
+                f"finite -FLT_MAX expert)!"
             )
             print(errors.to_string(index=False))
             failed_sections.append("nan")
@@ -1357,6 +1619,84 @@ def main():
             print(f"\nERROR: {len(errors)} unaligned config(s) failed!")
             print(errors.to_string(index=False))
             failed_sections.append("unaligned")
+
+    # -- FlyDSL sqrtsoftplus router vs HIP, bit for bit (gfx950 only) --------
+    # Fixed shapes: the two router geometries the FlyDSL kernel serves.
+    if "flydsl-sqrtsoftplus" in sections:
+        if get_gfx_runtime() != "gfx950":
+            print("SKIP: flydsl-sqrtsoftplus needs gfx950")
+        else:
+            df = pd.DataFrame(
+                [
+                    bench_topk_gating_flydsl_sqrtsoftplus(E, k, T, kind)
+                    for (E, k), T, kind in itertools.product(
+                        _FLYDSL_SQRTSOFTPLUS_SHAPES,
+                        _FLYDSL_SQRTSOFTPLUS_TOKENS,
+                        ("random", "ties", "special"),
+                    )
+                ]
+            )
+            aiter.logger.info(
+                "topk_gating FlyDSL sqrtsoftplus vs HIP (markdown):\n%s",
+                df.to_markdown(index=False),
+            )
+            errors = df[(df["bad"] > 0) | (~df["flydsl taken"])]
+            if len(errors) > 0:
+                print(f"\nERROR: {len(errors)} flydsl-sqrtsoftplus config(s) failed!")
+                print(errors.to_string(index=False))
+                failed_sections.append("flydsl-sqrtsoftplus")
+
+    # -- FlyDSL sqrtsoftplus router: special routed_scaling_factor, one build --
+    if "flydsl-sqrtsoftplus-scale" in sections:
+        if get_gfx_runtime() != "gfx950":
+            print("SKIP: flydsl-sqrtsoftplus-scale needs gfx950")
+        else:
+            df = pd.DataFrame(
+                [
+                    bench_topk_gating_flydsl_sqrtsoftplus_scale(E, k, T, renorm)
+                    for (E, k), T, renorm in itertools.product(
+                        _FLYDSL_SQRTSOFTPLUS_SHAPES, (1, 18, 256), (True, False)
+                    )
+                ]
+            )
+            aiter.logger.info(
+                "topk_gating FlyDSL sqrtsoftplus scale sweep vs HIP (markdown):\n%s",
+                df.to_markdown(index=False),
+            )
+            errors = df[(df["bad"] > 0) | (df["builds"] != 1)]
+            if len(errors) > 0:
+                print(
+                    f"\nERROR: {len(errors)} flydsl-sqrtsoftplus-scale config(s) failed!"
+                )
+                print(errors.to_string(index=False))
+                failed_sections.append("flydsl-sqrtsoftplus-scale")
+
+    # -- FlyDSL sqrtsoftplus router: tensors on another GPU than the current one
+    if "flydsl-sqrtsoftplus-device" in sections:
+        if torch.cuda.device_count() < 2:
+            print("SKIP: flydsl-sqrtsoftplus-device needs 2 GPUs")
+        elif get_gfx_runtime() != "gfx950":
+            print("SKIP: flydsl-sqrtsoftplus-device needs gfx950")
+        else:
+            df = pd.DataFrame(
+                [
+                    bench_topk_gating_flydsl_sqrtsoftplus_device(E, k, T)
+                    for (E, k), T in itertools.product(
+                        _FLYDSL_SQRTSOFTPLUS_SHAPES, (1, 18, 256)
+                    )
+                ]
+            )
+            aiter.logger.info(
+                "topk_gating FlyDSL sqrtsoftplus cross-device vs HIP (markdown):\n%s",
+                df.to_markdown(index=False),
+            )
+            errors = df[df["bad"] > 0]
+            if len(errors) > 0:
+                print(
+                    f"\nERROR: {len(errors)} flydsl-sqrtsoftplus-device config(s) failed!"
+                )
+                print(errors.to_string(index=False))
+                failed_sections.append("flydsl-sqrtsoftplus-device")
 
     if failed_sections:
         print(
