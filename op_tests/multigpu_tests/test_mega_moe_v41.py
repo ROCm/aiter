@@ -168,7 +168,8 @@ def _run_draft(args, rank, world, device):
     x, w, ids = _inputs(top, net, rank, args.seed, device)
     cases = []
     if fused:
-        for n in (1, 10, 36, 64, 120, 256, 448, 512, 513, 520, 576, 640, 768, 1000, 1024):
+        rows = (1, 10, 36, 64, 120, 256, 448, 512, 513, 520, 576, 640, 768, 1000)
+        for n in rows + (1024,):
             if n <= moe.small_m_mtpr:
                 cases.append((f"uniform{n}", *(t[:n] for t in (x, w, ids)), n))
         for name, n, share in (

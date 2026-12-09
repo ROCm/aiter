@@ -165,10 +165,11 @@ def default_small_m_mtprs(
     past them up to the layout's small_m_max_mtpr."""
     top = small_m_max_mtpr(world_size, experts_per_rank, model_dim, inter_dim)
     extra = tuple(
-        1 << b
-        for b in range(SMALL_M_MAX_MTPR.bit_length(), top.bit_length())
+        1 << b for b in range(SMALL_M_MAX_MTPR.bit_length(), top.bit_length())
     )
     return DEFAULT_SMALL_M_MTPRS + extra
+
+
 # Instance capacities the large-input persistent kernel is built for, on every fused layout. At 32768 every layout
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
@@ -865,9 +866,7 @@ def small_m_mtprs_for(
     mtprs = sorted({int(m) for m in mtprs})
     for m in mtprs:
         if m <= 0 or m & (m - 1) or m > max_mtpr:
-            raise ValueError(
-                f"small_m_mtprs: {m} must be a power of two <= {max_mtpr}"
-            )
+            raise ValueError(f"small_m_mtprs: {m} must be a power of two <= {max_mtpr}")
     reachable = [m for m in mtprs if m < mtpr]
     reachable += [m for m in mtprs if m >= mtpr][:1]
     return tuple(reachable)

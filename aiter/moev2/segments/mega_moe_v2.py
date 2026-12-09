@@ -78,9 +78,16 @@ class MegaV2Spec:
         """The instance's bundle plan, as its constructor builds it on `arch` with
         `num_cu` CUs."""
         cfg = _config()
+        epr = self.experts // self.world_size
         small = self.small_m_mtprs
         if small is None:
-            small = cfg.DEFAULT_SMALL_M_MTPRS if self.routed else ()
+            small = (
+                cfg.default_small_m_mtprs(
+                    self.world_size, epr, self.model_dim, self.inter_dim
+                )
+                if self.routed
+                else ()
+            )
         fused = cfg.fused_layout_supported(
             arch=arch,
             world_size=self.world_size,
@@ -93,7 +100,6 @@ class MegaV2Spec:
             act=self.act,
             fanout_masks=tuple(int(m) for m in self.fanout_masks),
         )
-        epr = self.experts // self.world_size
         return cfg.build_mega_moe_bundle_plan(
             self.max_tok_per_rank,
             a_dtype="fp4" if self.quant == "a4w4" else "fp8",

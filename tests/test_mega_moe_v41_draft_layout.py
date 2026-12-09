@@ -159,10 +159,9 @@ def test_route_for_every_max_tokens(mtpr, small):
         **DRAFT_SHAPE,
     )
     assert not plan.large_m
-    for max_tokens in sorted(
-        {0, 1, 3, 255, 256, 257, 511, 512, 513, 520, 767, 768, 1023, 1024, 1025,
-         LARGE_M_MIN_TOKENS, mtpr - 1, mtpr}
-    ):
+    probes = {0, 1, 3, 255, 256, 257, 511, 512, 513, 520, 767, 768, 1023, 1024}
+    probes |= {1025, LARGE_M_MIN_TOKENS, mtpr - 1, mtpr}
+    for max_tokens in sorted(probes):
         if not 0 <= max_tokens <= mtpr:
             continue
         route, capacity = plan.route_for(max_tokens)
@@ -182,9 +181,9 @@ def test_small_m_1024_configs():
         assert config == ref, bucket
         assert config.fused_stage1.bf16_rows_always and config.p2p_quant == "none"
     for quant in ("a8w4", "a4w4"):
-        assert select_fused_config(1024, 1024, quant=quant, **DRAFT_SHAPE) == select_fused_config(
-            512, 512, quant=quant, **DRAFT_SHAPE
-        )
+        assert select_fused_config(
+            1024, 1024, quant=quant, **DRAFT_SHAPE
+        ) == select_fused_config(512, 512, quant=quant, **DRAFT_SHAPE)
 
 
 @pytest.mark.parametrize("mtpr", SMALL_MTPRS)
