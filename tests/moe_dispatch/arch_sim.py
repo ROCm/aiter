@@ -9,7 +9,8 @@ and the shipped tuned tables.
 `simulated_arch(name)` then patches, for the duration of the block:
 - the chip-info functions (`get_gfx`, `get_gfx_runtime`, `get_cu_num`) in every loaded
   module that bound them by name;
-- `aiter.dtypes.fp8` and the import-time copies of it in `fused_moe_1stage_dict`;
+- `aiter.dtypes.fp8` and the import-time copies of it in `fused_moe_1stage_dict` and
+  the mega_moe recipe's `_DISPATCH_WIRE_SPECS`;
 - hardware probes that ask the compiled kernels about the real GPU (`PROBE_STUBS`).
 
 Probe stubs are a documented approximation: they answer from the shape alone, so a
@@ -24,6 +25,7 @@ the PR.
 """
 
 import contextlib
+import dataclasses
 import os
 import sys
 
@@ -145,8 +147,10 @@ def simulated_arch(name):
     import aiter
     import aiter.fhmoe as _fhmoe  # noqa: F401 - preload before scanning bindings
     import aiter.fused_moe as fm
+    import torch
     from aiter.jit.utils import chip_info
     from aiter.moev2 import paths
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import recipe as _mega_recipe
     from aiter.utility import dtypes
 
     # Built-in paths bind chip-info helpers at import time. Load them before the module
@@ -168,6 +172,31 @@ def simulated_arch(name):
         }
         for arch, table in fm.fused_moe_1stage_dict.items()
     }
+    # The mega_moe recipe freezes the host's fp8 flavor into its dispatch-wire specs
+    # at import, one more import-time copy of `dtypes.fp8` to re-point at the
+    # simulated arch's flavor (a gfx942 host would otherwise dispatch e4m3fnuz
+    # over a wire gfx1250 does not have). Only a real e4m3 encoding is re-pointed:
+    # with no GPU the import-time flavor is the uint8 fallback, which the fp4 wire's
+    # recv_dtype also uses, and the no-GPU snapshot has always frozen it that way.
+    e4m3 = tuple(
+        d
+        for d in (
+            getattr(torch, "float8_e4m3fn", None),
+            getattr(torch, "float8_e4m3fnuz", None),
+        )
+        if d is not None
+    )
+    mega_wires = {
+        name: dataclasses.replace(
+            spec,
+            **{
+                field: arch_fp8
+                for field in ("mori_dtype", "quant_dtype", "recv_dtype")
+                if import_fp8 in e4m3 and getattr(spec, field) is import_fp8
+            },
+        )
+        for name, spec in _mega_recipe._DISPATCH_WIRE_SPECS.items()
+    }
 
     with contextlib.ExitStack() as stack:
         for module in list(sys.modules.values()):
@@ -175,6 +204,7 @@ def simulated_arch(name):
                 stack.enter_context(_patched(module, bound_as, fakes[key]))
         stack.enter_context(_patched(dtypes, "fp8", arch_fp8))
         stack.enter_context(_patched(fm, "fused_moe_1stage_dict", one_stage))
+        stack.enter_context(_patched(_mega_recipe, "_DISPATCH_WIRE_SPECS", mega_wires))
         for probe, stub in PROBE_STUBS.items():
             stack.enter_context(_patched(aiter, probe, stub))
         clear_dispatch_caches()
