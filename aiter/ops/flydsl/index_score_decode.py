@@ -10,12 +10,15 @@ then what its ``_topk_index_packed_kernel`` selects in decode mode, sparse-table
 emit included (``kernels.index_select_decode_gfx1250``).
 """
 
+import os
+
 import flydsl.expr as fx
 import torch
 
 from aiter.jit.utils.chip_info import (
     get_cu_num,
     get_lds_capacity_bytes,
+    get_num_xcds,
 )
 
 from .index_nvfp4 import int32_meta_supported, launch, nvfp4_index_cache_supported
@@ -41,6 +44,35 @@ WORKGROUPS_PER_CU = 4
 # 50K 13.2 -> 12.9, 88K 14.9 -> 12.6, 150K 17.0 -> 14.2, 300K 21.3 -> 14.7,
 # 600K 30.6 -> 18.9 (each holds ~9 us of replay launch).
 
+# The M3.1 D builds of both kernels (``AITER_M3_DECODE_INDEXER_TUNED=0``, read
+# at import, restores the 12-08 ones). MI455X, DEP4 rank shapes (N requests x 8
+# rows x 4 index heads, a 4096-column plane), hipgraph replay of 16 layers,
+# us a launch (12-08 -> these), N = 1 / 2 / 3 / 5 / 12:
+# - scorer, 160K: 4.6 / 6.5 / 7.4 / 8.9 / 15.7 -> 4.1 / 5.1 / 5.9 / 7.8 / 14.3;
+#   300K: 6.2 / 8.0 / 9.6 / 13.5 / 27.3 -> 5.2 / 6.7 / 8.2 / 11.9 / 27.4. Each
+#   XCD scores a run of consecutive splits (a score row's neighbouring blocks
+#   are written from one L2, not from eight: the end-of-kernel write-back of
+#   partial lines was ~1.5 us), and the split's [row][block] values are stored
+#   in ceil(32 S / 128) passes instead of the window's 32.
+# - selector, 160K: 5.0 -> 4.3, 300K: 6.1 -> 5.2: the wave cut from ranks (32
+#   independent compares, not a 49-step bit search), survivors by one LDS atomic
+#   a lane and step (not a wave-serial ballot chain).
+# Bit for bit the same scores, ids, tables and context lengths.
+_TUNED = os.environ.get("AITER_M3_DECODE_INDEXER_TUNED", "1") != "0"
+_SCORE_TAIL = _TUNED
+_SELECT_TUNED = (
+    {"cut_rank": True, "compact": True} if _TUNED else {}
+)
+
+
+def _score_xcds() -> int:
+    """XCDs the scorer places consecutive splits on (1: no placement)."""
+    if not _TUNED:
+        return 1
+    x = get_num_xcds(default=1)
+    return x if x > 1 else 1
+
+
 _REFUSED = (
     "[FlyDSL decode indexer] unsupported device, dtype, layout or extent: see "
     "index_topk_decode_nvfp4_supported and the op's argument shapes"
@@ -50,8 +82,11 @@ _REFUSED = (
 def score_programs(batch: int, blocks: int) -> int:
     """The scorer's grid: ``WORKGROUPS_PER_CU`` a CU, and enough that a split
     never needs more than the window (``MAX_BLOCKS``) -- see the kernel
-    builder."""
-    return max(WORKGROUPS_PER_CU * get_cu_num(), batch * (-(-blocks // MAX_BLOCKS) + 1))
+    builder; a whole number of XCD rounds when the kernel places splits by XCD
+    (each XCD then owns grid / XCDs workgroups, which hold its run)."""
+    g = max(WORKGROUPS_PER_CU * get_cu_num(), batch * (-(-blocks // MAX_BLOCKS) + 1))
+    x = _score_xcds()
+    return -(-g // x) * x
 
 
 def index_topk_decode_score_plane(heads: int, rows: int, max_block: int, device):
@@ -169,8 +204,14 @@ def _launch_score(
     idx_q, payload, scale, score, block_table, seq_lens, sm_scale, max_query_len, blocks
 ):
     batch = seq_lens.shape[0]
+    x = _score_xcds()
     launch(
-        compile_index_score_decode_nvfp4(heads=idx_q.shape[1], query_len=max_query_len),
+        compile_index_score_decode_nvfp4(
+            heads=idx_q.shape[1],
+            query_len=max_query_len,
+            xcds=x if x > 1 else 0,
+            tail=_SCORE_TAIL,
+        ),
         idx_q.device,
         ptr_arg(idx_q, fx.BFloat16),
         ptr_arg(payload, fx.Uint8),
@@ -217,6 +258,7 @@ def _launch_select(
             emit=emit,
             pages_per_block=pages_per_block if emit else 1,
             block_page_stride=block_page_stride if emit else 1,
+            **_SELECT_TUNED,
         ),
         score.device,
         ptr_arg(score, fx.Float32),
