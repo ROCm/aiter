@@ -82,10 +82,12 @@ def _without_ep8_table():
     decode = (
         cfg._tune_v41_flash_ep8_a8w4_small,
         cfg._tune_v41_flash_ep8_small_256_of_512,
+        cfg._tune_v41_flash_ep8_small_512,
     )
     cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
     cfg._tune_v41_flash_ep8_a8w4_small = lambda config, *_: config
     cfg._tune_v41_flash_ep8_small_256_of_512 = lambda config, *_: config
+    cfg._tune_v41_flash_ep8_small_512 = lambda config, *_: config
     cfg._fused_config.cache_clear()
     try:
         yield
@@ -94,6 +96,7 @@ def _without_ep8_table():
         (
             cfg._tune_v41_flash_ep8_a8w4_small,
             cfg._tune_v41_flash_ep8_small_256_of_512,
+            cfg._tune_v41_flash_ep8_small_512,
         ) = decode
         cfg._fused_config.cache_clear()
 
