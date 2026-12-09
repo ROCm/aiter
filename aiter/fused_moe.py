@@ -2999,9 +2999,10 @@ def _pt_fp8_flydsl_is_default(
 
     gfx950 with 256 CUs only, where the pair was measured against CK, and only the
     calls the default sends to the 2-stage path (``run_1stage`` is the default's
-    1-stage ASM choice). A tuned row, stage-2 scatter, interleaved gate/up weights, bias and a caller ``block_size_M``
-    other than the pair's tile keep their route. The pair applies a runtime
-    swiglu_limit itself and, as CK, computes padded columns in full.
+    1-stage ASM choice). A tuned row, stage-2 scatter, bias and a caller
+    ``block_size_M`` other than the pair's tile keep their route. The pair applies
+    a runtime swiglu_limit itself and, as CK, computes padded columns in full and
+    reads w1 as separated gate / up whatever ``gate_mode`` says.
     """
     if gfx != "gfx950" or cu_num != 256 or has_tuned_row or run_1stage:
         return False
@@ -3018,8 +3019,6 @@ def _pt_fp8_flydsl_is_default(
     if has_bias:
         return False
     if has_stage2_scatter:
-        return False
-    if gate_mode != GateMode.SEPARATED or gate_up_interleave is True:
         return False
     if model_dim % 256 or inter_dim % 128:
         return False
