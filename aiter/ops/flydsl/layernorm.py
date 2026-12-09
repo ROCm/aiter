@@ -4,8 +4,7 @@
 """Launch wrappers of the FlyDSL LayerNorm kernels (``kernels/layernorm.py``).
 
 The kernels take contiguous ``[M, N]`` rows and contiguous ``[N]`` parameters
-(the plain kernel as bare pointers, the fused ones as tensors). The wrappers
-here check that contract and launch; ``aiter/ops/norm.py`` turns the arguments
+as bare pointers. The wrappers here check that contract and launch; ``aiter/ops/norm.py`` turns the arguments
 of the public interfaces into such rows.
 """
 
@@ -144,23 +143,25 @@ def layernorm_add_rows(
         _check_operand("x_bias", x_bias, x, n)
     if m == 0 or n == 0:
         return
-    weight = weight.view(n)
+    elem = torch_to_fx_dtype(x.dtype)
+    operands = (
+        x,
+        residual_in,
+        weight,
+        bias,
+        out,
+        residual_out,
+        # Not read without x_bias.
+        weight if x_bias is None else x_bias,
+    )
     _run_compiled(
         _layernorm_add_launcher.lazy(
             n, _DTYPE_STR[x.dtype], float(eps), x_bias is not None
         ),
-        x,
-        residual_in.view(m, n),
-        weight,
-        bias.view(n),
-        out.view(m, n),
-        residual_out.view(m, n),
-        # Not read without x_bias.
-        weight if x_bias is None else x_bias.view(n),
+        *(ptr_arg(t, elem) for t in operands),
         m,
         current_stream_arg(x.device),
-        # A handle compiled on the JIT path launches only on its device. Every
-        # tensor has the layout and dtype checked above.
+        # A handle compiled on the JIT path launches only on its device.
         specialization_key=x.device,
     )
 
@@ -242,40 +243,40 @@ def layernorm_smoothquant_rows(
         x_bias is not None,
         "i8" if out.dtype == torch.int8 else "fp8",
     )
-    weight = weight.view(n)
+    elem = torch_to_fx_dtype(x.dtype)
+    fp32 = torch_to_fx_dtype(torch.float32)
+    # The kernel writes bytes.
+    out_bytes = ptr_arg(out, torch_to_fx_dtype(torch.int8))
     tail = (
         # Not read without x_bias.
-        weight if x_bias is None else x_bias.view(n),
+        ptr_arg(weight if x_bias is None else x_bias, elem),
         m,
         current_stream_arg(x.device),
     )
-    # The kernel writes bytes.
-    out = out.view(torch.int8).view(m, n)
-    # A handle compiled on the JIT path launches only on its device. Every
-    # tensor has the layout and dtype checked above.
+    # A handle compiled on the JIT path launches only on its device.
     if add:
         _run_compiled(
             _layernorm_add_smoothquant_launcher.lazy(*key),
-            x,
-            residual_in.view(m, n),
-            weight,
-            bias.view(n),
-            xscale.view(n),
-            out,
-            residual_out.view(m, n),
-            yscale.view(m),
+            ptr_arg(x, elem),
+            ptr_arg(residual_in, elem),
+            ptr_arg(weight, elem),
+            ptr_arg(bias, elem),
+            ptr_arg(xscale, fp32),
+            out_bytes,
+            ptr_arg(residual_out, elem),
+            ptr_arg(yscale, fp32),
             *tail,
             specialization_key=x.device,
         )
     else:
         _run_compiled(
             _layernorm_smoothquant_launcher.lazy(*key),
-            x,
-            weight,
-            bias.view(n),
-            xscale.view(n),
-            out,
-            yscale.view(m),
+            ptr_arg(x, elem),
+            ptr_arg(weight, elem),
+            ptr_arg(bias, elem),
+            ptr_arg(xscale, fp32),
+            out_bytes,
+            ptr_arg(yscale, fp32),
             *tail,
             specialization_key=x.device,
         )
