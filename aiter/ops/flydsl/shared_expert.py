@@ -86,13 +86,13 @@ class SharedExperts:
 
     @staticmethod
     def shared_spec_for_occupancy(shape: tuple, occupancy: int) -> tuple:
-        """Expand (M, N, K, experts) using the routed residency budget."""
-        m, n, k, experts = shape
+        """Expand the shape into a token-independent spec (M=0 means runtime)."""
+        _, n, k, experts = shape
         tm, tn, tk, nb = _TILES_BY_OCCUPANCY[occupancy]
         # Shared weights require N divisible by 128, not necessarily by 256.
         tn = min(tn, n & -n)
         nb = min(nb, (k + tk - 1) // tk + 1)
-        return (m, n, k, tm, tn, tk, nb, experts)
+        return (0, n, k, tm, tn, tk, nb, experts)
 
     def spec(self, stage: int, occupancy: int) -> tuple:
         """Return the final stage spec adjusted to the routed occupancy."""

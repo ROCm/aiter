@@ -1582,7 +1582,7 @@ def make_s1f_stage1(
         if const_expr(bool(shared_up)):
             from ..shared_expert_gfx1250 import build_shared_task
 
-            shared_task, shared_block, shared_name, shared_layout, shared_tiles = (
+            shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
                 build_shared_task(
                     shared_up,
                     m_warp=m_warp,
@@ -1798,6 +1798,9 @@ def make_s1f_stage1(
                 # Local inputs bypass dispatch. Non-producers compute shared
                 # tiles while producers dispatch, then join the routed queue.
                 if slot_id >= fx.Int32(P):
+                    shared_tiles = (
+                        (inp_cur_tok + shared_up[3] - 1) // shared_up[3]
+                    ) * shared_n_tiles
                     for task_id in range(slot_id - fx.Int32(P), shared_tiles, G - P):
                         shared_task(
                             arg_shared_out,

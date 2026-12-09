@@ -3137,6 +3137,7 @@ def launch_gemm_a8w4_tdm(
     arg_shared_b: fx.Pointer = _NULL_SHARED_PTR,
     arg_shared_sa: fx.Pointer = _NULL_SHARED_PTR,
     arg_shared_sb: fx.Pointer = _NULL_SHARED_PTR,
+    shared_rows: fx.Int32 = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3151,6 +3152,8 @@ def launch_gemm_a8w4_tdm(
     The shared expert count must be >= 1. All
     five buffers then have a contiguous leading expert dimension; each expert
     receives its own FP8 activation from its gate/up stage, without dispatch.
+    M=0 in the spec takes the row count from the runtime ``shared_rows``
+    argument, reusing the same specialization across token counts.
 
     ``cluster_m`` and ``cluster_n`` explicitly select the physical workgroup
     cluster. Peers along N share A, while expert-compatible peers along M can
@@ -3240,7 +3243,7 @@ def launch_gemm_a8w4_tdm(
             else shared_down
         )
         sm, sn, sk = shared_spec[:3]
-        shared_task, shared_block, shared_name, shared_layout, shared_tiles = (
+        shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
             build_shared_task(
                 shared_spec,
                 m_warp=m_warp,
@@ -3346,6 +3349,7 @@ def launch_gemm_a8w4_tdm(
                 # Shared tasks use no multicast or cluster barrier, and each
                 # CTA owns one independent N slab in local token order.
                 slab = (fx.block_idx.x - routed_x) * cluster_m + fx.block_idx.y
+                shared_tiles = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                 if slab < shared_tiles:
                     shared_task(
                         arg_shared_out,
@@ -3394,6 +3398,8 @@ def launch_gemm_a8w4_tdm(
         1,
     )
     if const_expr(bool(shared_down)):
+        shared_rows = shared_rows if sm == 0 else fx.Int32(sm)
+        shared_tiles = ceildiv(shared_rows, shared_spec[3]) * shared_n_tiles
         shared_clusters = ceildiv(shared_tiles, cluster_m * cluster_n)
         grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
     launch_kernel = kernel if persistent_workers or shared_down else gemm_task
@@ -3405,7 +3411,7 @@ def launch_gemm_a8w4_tdm(
             arg_shared_b if shared_down else arg_c,
             arg_shared_sa if shared_down else arg_c,
             arg_shared_sb if shared_down else arg_c,
-            fx.Int32(sm if shared_down else 0),
+            shared_rows if shared_down else fx.Int32(0),
             fx.Int32(sn if shared_down else 0),
             fx.Int32(sk if shared_down else 0),
         )
