@@ -19,7 +19,6 @@ struct CodecBase
           rank(rank),
           group_leader((threadIdx.x / kThreadGroupSize) * kThreadGroupSize)
     {
-        set_fp16_ovfl(true);
     }
 };
 
@@ -60,6 +59,16 @@ struct CodecFP : public CodecBase
             *recv_buffer += kAtomStride;
         }
     }
+};
+
+template <class Codec>
+struct is_codec_fp : std::false_type
+{
+};
+
+template <typename T, int world_size>
+struct is_codec_fp<CodecFP<T, world_size>> : std::true_type
+{
 };
 
 // Int4 symmetric quantization codec.
@@ -769,6 +778,26 @@ struct CodecFP8 : public CodecBase
     }
 };
 
+// The two-shot kernels send rank segments in a per-wave rotated order: consecutive waves start at
+// consecutive ranks, so the stores of a GPU spread over all of its links rather than queueing on
+// one rank's link at a time.
+template <int kWorldSize>
+__quickreduce_device_inline__ uint32_t two_shot_first_rank(int block, int thread)
+{
+    constexpr uint32_t kWavesPerBlock = kBlockSize / kWavefront;
+    uint32_t const wave               = __builtin_amdgcn_readfirstlane(thread / kWavefront);
+    return (static_cast<uint32_t>(block) * kWavesPerBlock + wave) % kWorldSize;
+}
+
+// Input atom held in tA[slot]. Loading in the send order keeps the tA indices of the sends static.
+template <class Codec>
+__quickreduce_device_inline__ uint32_t two_shot_atom(uint32_t first_rank, int slot)
+{
+    static_assert(Codec::kRankAtoms * Codec::kWorldSize == kAtoms);
+    uint32_t const r = (first_rank + slot / Codec::kRankAtoms) % Codec::kWorldSize;
+    return r * Codec::kRankAtoms + slot % Codec::kRankAtoms;
+}
+
 // Twoshot All Reduce
 template <typename T, class Codec, bool cast_bf2half>
 struct AllReduceTwoshot
@@ -776,6 +805,12 @@ struct AllReduceTwoshot
     static_assert(sizeof(T) == 2);
 
     static constexpr int kWorldSize = Codec::kWorldSize;
+
+    // The FP codec sends bf16 as is and sums it in f32, rounding to bf16 once.
+    static constexpr bool kAccumulateInF32 =
+        std::is_same<T, __hip_bfloat16>::value && is_codec_fp<Codec>::value;
+    static_assert(!(kAccumulateInF32 && cast_bf2half),
+                  "the fp16 cast would make the f32 accumulation read fp16 bits as bf16");
 
     __device__ static void run(T const* __restrict__ input,
                                T* __restrict__ output,
@@ -792,22 +827,26 @@ struct AllReduceTwoshot
         uint8_t* rank_buffer = buffer_list[rank];
         Codec codec(thread, rank);
         int block_id = blockIdx.x;
+        // buffer_ptr[i] is rank (first_rank + i) % kWorldSize; both phases send in this order.
+        uint32_t const first_rank = two_shot_first_rank<kWorldSize>(block, thread);
         uint8_t* buffer_ptr[kWorldSize];
         for(int i = 0; i < kWorldSize; ++i)
         {
-            buffer_ptr[i] = buffer_list[i];
+            buffer_ptr[i] = buffer_list[(first_rank + i) % kWorldSize];
         }
         // --------------------------------------------------------
-        // Read input into registers
+        // Read input into registers in the same order, so tA[r * kRankAtoms] holds the atoms
+        // sent to buffer_ptr[r].
         int32x4_t tA[kAtoms];
 
         BufferResource src_buffer(const_cast<T*>(input), N * sizeof(T));
-        uint32_t src_offset = block * kTileSize + thread * sizeof(int32x4_t);
+        uint32_t const src_offset = block * kTileSize + thread * sizeof(int32x4_t);
 
         for(int i = 0; i < kAtoms; i++)
         {
-            tA[i] = buffer_load_dwordx4(src_buffer.descriptor, src_offset, 0, 0);
-            src_offset += kAtomStride * sizeof(int32x4_t);
+            uint32_t const offset =
+                src_offset + two_shot_atom<Codec>(first_rank, i) * kAtomStride * sizeof(int32x4_t);
+            tA[i] = buffer_load_dwordx4(src_buffer.descriptor, offset, 0, 0);
             if constexpr(cast_bf2half)
             {
                 const nv_bfloat162* bf_buf = reinterpret_cast<const nv_bfloat162*>(&tA[i]);
@@ -849,6 +888,7 @@ struct AllReduceTwoshot
         // --------------------------------------------------------
         // Phase-1B: Reduce the segment data from the communication buffers.
         int32x4_t tR[Codec::kRankAtoms] = {};
+        [[maybe_unused]] float acc[Codec::kRankAtoms][8] = {};
         {
             // Read the data from the communication buffer.
             int32x4_t* recv_buffer = reinterpret_cast<int32x4_t*>(rank_buffer + comm_data0_offset);
@@ -866,11 +906,22 @@ struct AllReduceTwoshot
                 // note: we reuse tA as temp buffer here
                 codec.recv(&recv_buffer, tA);
 
-                for(int i = 0; i < Codec::kRankAtoms; i++)
+                if constexpr(kAccumulateInF32)
                 {
-                    packed_assign_add<T>(&tR[i], &tA[i]);
+                    accumulate_bf16_in_f32(acc, tA);
+                }
+                else
+                {
+                    for(int i = 0; i < Codec::kRankAtoms; i++)
+                    {
+                        packed_assign_add<T>(&tR[i], &tA[i]);
+                    }
                 }
             }
+        }
+        if constexpr(kAccumulateInF32)
+        {
+            round_f32_to_bf16(tR, acc);
         }
 
         // Phase-2: Write the reduced segment to every other rank
@@ -985,6 +1036,10 @@ struct AllReduceTwoshotRMSNorm
     static constexpr int kWorldSize    = Codec::kWorldSize;
     static constexpr int kElemsPerAtom = sizeof(int32x4_t) / sizeof(T);
 
+    // The FP codec sends bf16 as is and sums it in f32, rounding to bf16 once.
+    static constexpr bool kAccumulateInF32 =
+        std::is_same<CommT, __hip_bfloat16>::value && is_codec_fp<Codec>::value;
+
     __device__ static void run(T const* __restrict__ input,
                                T const* __restrict__ residual_inp,
                                T* __restrict__ residual_out,
@@ -1004,20 +1059,25 @@ struct AllReduceTwoshotRMSNorm
         uint8_t* rank_buffer = buffer_list[rank];
         Codec codec(thread, rank);
         int block_id = blockIdx.x;
+        // buffer_ptr[i] is rank (first_rank + i) % kWorldSize; both phases send in this order.
+        uint32_t const first_rank = two_shot_first_rank<kWorldSize>(block, thread);
         uint8_t* buffer_ptr[kWorldSize];
         for(int i = 0; i < kWorldSize; ++i)
         {
-            buffer_ptr[i] = buffer_list[i];
+            buffer_ptr[i] = buffer_list[(first_rank + i) % kWorldSize];
         }
 
+        // Read input into registers in the same order, so tA[r * kRankAtoms] holds the atoms
+        // sent to buffer_ptr[r].
         int32x4_t tA[kAtoms];
         BufferResource src_buffer(const_cast<T*>(input), N * sizeof(T));
-        uint32_t src_offset = block * kTileSize + thread * sizeof(int32x4_t);
+        uint32_t const src_offset = block * kTileSize + thread * sizeof(int32x4_t);
 
         for(int i = 0; i < kAtoms; i++)
         {
-            tA[i] = buffer_load_dwordx4(src_buffer.descriptor, src_offset, 0, 0);
-            src_offset += kAtomStride * sizeof(int32x4_t);
+            uint32_t const offset =
+                src_offset + two_shot_atom<Codec>(first_rank, i) * kAtomStride * sizeof(int32x4_t);
+            tA[i] = buffer_load_dwordx4(src_buffer.descriptor, offset, 0, 0);
             if constexpr(cast_bf2half)
             {
                 const nv_bfloat162* bf_buf = reinterpret_cast<const nv_bfloat162*>(&tA[i]);
@@ -1055,6 +1115,7 @@ struct AllReduceTwoshotRMSNorm
         }
 
         int32x4_t tR[Codec::kRankAtoms] = {};
+        [[maybe_unused]] float acc[Codec::kRankAtoms][8] = {};
         {
             int32x4_t* recv_buffer = reinterpret_cast<int32x4_t*>(rank_buffer + comm_data0_offset);
             uint32_t* flag_ptr     = reinterpret_cast<uint32_t*>(rank_buffer + comm_flags0_offset);
@@ -1069,11 +1130,22 @@ struct AllReduceTwoshotRMSNorm
 
                 codec.recv(&recv_buffer, tA);
 
-                for(int i = 0; i < Codec::kRankAtoms; i++)
+                if constexpr(kAccumulateInF32)
                 {
-                    packed_assign_add<CommT>(&tR[i], &tA[i]);
+                    accumulate_bf16_in_f32(acc, tA);
+                }
+                else
+                {
+                    for(int i = 0; i < Codec::kRankAtoms; i++)
+                    {
+                        packed_assign_add<CommT>(&tR[i], &tA[i]);
+                    }
                 }
             }
+        }
+        if constexpr(kAccumulateInF32)
+        {
+            round_f32_to_bf16(tR, acc);
         }
 
         for(int r = 0; r < kWorldSize; r++)
@@ -1230,6 +1302,8 @@ allreduce_prototype_twoshot(T const* A,
                             uint32_t* d_flag_color,
                             int64_t data_size_per_phase)
 {
+    set_fp16_ovfl(true);
+
     int block = blockIdx.x;
     int grid  = gridDim.x;
 
@@ -1265,6 +1339,8 @@ allreduce_rmsnorm_prototype_twoshot(T const* A,
                                     uint32_t* d_flag_color,
                                     int64_t data_size_per_phase)
 {
+    set_fp16_ovfl(true);
+
     int block = blockIdx.x;
     int grid  = gridDim.x;
 

@@ -57,7 +57,7 @@ jobs:
     steps:
       - name: Generate release GitHub App token
         id: release_app_token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.AITER_CI_APP_ID }}
           private-key: ${{ secrets.AITER_CI_APP_PRIVATE_KEY }}
@@ -65,7 +65,7 @@ jobs:
           repositories: aiter
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           token: ${{ steps.release_app_token.outputs.token }}
           fetch-depth: 0
@@ -87,34 +87,6 @@ jobs:
 
           should_run=true
           skip_reason=""
-
-          if [ "${EVENT_NAME}" = "schedule" ]; then
-            active_sunday="2026-11-22"
-            scheduled_date="$(TZ=America/Chicago date +%F)"
-            days_since_active=$(( ( $(date -u -d "${scheduled_date}" +%s) - $(date -u -d "${active_sunday}" +%s) ) / 86400 ))
-            cadence_offset=$(( (days_since_active % 14 + 14) % 14 ))
-
-            if [ "${cadence_offset}" -ne 0 ]; then
-              should_run=false
-              skip_reason="Biweekly release cadence: ${scheduled_date} is not an active release Sunday."
-              {
-                echo "should_run=${should_run}"
-                echo "skip_reason=${skip_reason}"
-                echo "release_tag="
-                echo "release_branch="
-                echo "release_version="
-                echo "release_kind="
-                echo "previous_tag="
-                echo "expected_wheel_count=${EXPECTED_WHEEL_COUNT}"
-              } >> "${GITHUB_OUTPUT}"
-              {
-                echo "## Release Target"
-                echo "- Should run: ${should_run}"
-                echo "- Skip reason: ${skip_reason}"
-              } >> "${GITHUB_STEP_SUMMARY}"
-              exit 0
-            fi
-          fi
 
           git fetch --force --tags origin
           git fetch --force origin '+refs/heads/*:refs/remotes/origin/*'
@@ -189,6 +161,14 @@ jobs:
               git tag "${release_tag}" "${branch_commit}"
               git push origin "refs/tags/${release_tag}"
               tag_exists=true
+
+              # The App's push starts a release run with the workflows at the tag.
+              if [ "${release_branch}" = "release/${base_tag}" ] &&
+                 git diff --quiet HEAD "${branch_commit}" -- \
+                   .github/workflows/release-automation.yaml .github/workflows/aiter-release.yaml; then
+                should_run=false
+                skip_reason="The tag push for ${release_tag} will build and publish the wheels."
+              fi
             fi
           fi
 
@@ -233,7 +213,7 @@ jobs:
             exit 1
           fi
 
-          if [ "${EVENT_NAME}" != "push" ] && [ "${FORCE_REBUILD}" != "true" ]; then
+          if [ "${should_run}" = "true" ] && [ "${EVENT_NAME}" != "push" ] && [ "${FORCE_REBUILD}" != "true" ]; then
             published_wheels="$(gh release view "${release_tag}" --json assets --jq '[.assets[].name | select(endswith(".whl"))] | length' 2>/dev/null || echo 0)"
             if [ "${published_wheels}" -ge "${EXPECTED_WHEEL_COUNT}" ]; then
               should_run=false
@@ -329,7 +309,7 @@ jobs:
       EXPECTED_WHEEL_COUNT: ${{ needs.prepare.outputs.expected_wheel_count }}
     steps:
       - name: Download wheel artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: aiter-whl-packages-py*
           path: release-wheels

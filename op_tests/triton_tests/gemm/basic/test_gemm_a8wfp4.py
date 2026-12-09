@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
 from enum import Enum
 
 import pytest
@@ -9,6 +10,8 @@ import torch
 from aiter.ops.triton.gemm.basic.gemm_a8wfp4 import gemm_a8wfp4
 from aiter.ops.triton.utils import types
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.config_utils import resolve_config_dir
+from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
 # Debug
 DEBUG = False
@@ -220,17 +223,6 @@ def quantize_to_fp4(w_fp32):
     return w_packed, w_scales_e8m0
 
 
-def get_x_vals():
-    x_vals = [(1024 * v, 1024 * v, 1024 * v) for v in (1, 2, 4, 5, 8)]
-    x_vals += [(2**i, 256, 7168) for i in range(5, 9)]  # DSR1 router GEMM
-    # GPT-OSS-120B attention projections
-    x_vals += [(2**i, 5120, 2880) for i in range(5, 9)]  # GPTOSS QKV input projection
-    x_vals += [(2**i, 2880, 4096) for i in range(5, 9)]  # output projection
-    x_vals += [(2**i, 128, 2880) for i in range(5, 9)]  # Router GEMM
-    x_vals += [(v, 57344, 8192) for v in (128, 2048)]  # LL3 405B FC1 (reduced)
-    return x_vals
-
-
 def mxfp4_to_f32(x):
     # 2 because we pack fp4 in uint8.
     x = x.repeat_interleave(2, dim=1)
@@ -326,7 +318,7 @@ def run_torch_emulation(x, w, x_scales, w_scales, dtype):
 e5m2_type, e4m3_type = types.get_fp8_dtypes()
 
 
-@pytest.mark.parametrize("M, N, K", get_x_vals())
+@pytest.mark.parametrize("M, N, K", get_shapes(k_mult=32))
 # @pytest.mark.parametrize("M, N, K", [
 #     (2, 2, 32),
 #     (4, 4, 32),
@@ -345,8 +337,14 @@ def test_gemm_a8wfp4(M: int, N: int, K: int, CLEAR_GPUS=True):
     layout = "TN"  # Kernel will occasionally crash for layouts other than TN.
     out_dtype = torch.bfloat16
 
-    if not (arch_info.is_fp4_avail()):
+    if not arch_info.is_any_fp4_avail():
         pytest.skip("MXFP4 not supported on this architecture")
+
+    # Software-emulated FP4 archs run this family only where it has a config.
+    if arch_info.is_sw_emulated_fp4_avail() and not os.path.exists(
+        os.path.join(resolve_config_dir("gemm", "GEMM-A8WFP4"), "DEFAULT.json")
+    ):
+        pytest.skip(f"No GEMM-A8WFP4 config for {arch_info.get_arch()}.")
 
     torch.cuda.empty_cache()  # Helps avoid hangs in large tests
     torch.manual_seed(42)  # for reproducibility
@@ -355,6 +353,14 @@ def test_gemm_a8wfp4(M: int, N: int, K: int, CLEAR_GPUS=True):
     if CLEAR_GPUS:
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
+
+    # quantize_to_fp4() builds an N x K x len(MXFP4_TABLE) float32 distance tensor.
+    quant_bytes = N * K * len(MXFP4_TABLE) * 4
+    if quant_bytes > torch.cuda.mem_get_info()[0]:
+        pytest.skip(
+            f"Reference FP4 quantization needs {quant_bytes / 2**30:.1f} GiB, "
+            "more than the free device memory."
+        )
 
     x, w, x_scales, w_scales, x_fp32, w_fp32, y = generate_gemm_a8wfp4_inputs(
         M, N, K, a_dtype, out_dtype, layout=layout, output=True

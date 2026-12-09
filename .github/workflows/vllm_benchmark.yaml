@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Wait for Checks workflow
         run: ./.github/scripts/check_signal.sh
@@ -59,7 +59,7 @@ jobs:
     runs-on: build-only-aiter
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -118,7 +118,7 @@ jobs:
             '
 
       - name: Upload wheel as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
           path: dist/*.whl
@@ -140,7 +140,7 @@ jobs:
       matrix:
         include:
           - model: deepseek-ai/DeepSeek-V4-Pro
-            runner: linux-aiter-do-mi350x-8
+            runner: linux-aiter-do-mi350x-dpx-8
             kv_cache_dtype: fp8_kvcache
             tp: 8
             extra_args: >-
@@ -148,9 +148,15 @@ jobs:
               --moe-backend aiter
               --tokenizer-mode deepseek_v4
               --reasoning-parser deepseek_v4
-            extra_env_args: ""
+              --max-model-len 1024
+              --max-num-batched-tokens 1024
+              --gpu-memory-utilization 0.954
+              --enforce-eager
+              --disable-custom-all-reduce
+              --enable-expert-parallel
+            extra_env_args: -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
           - model: amd/MiniMax-M3-MXFP4
-            runner: linux-aiter-do-mi350x-8
+            runner: linux-aiter-do-mi350x-dpx-8
             kv_cache_dtype: default_kvcache
             tp: 4
             extra_args: >-
@@ -160,7 +166,7 @@ jobs:
               --moe-backend aiter
             extra_env_args: -e VLLM_ROCM_USE_AITER_MOE=1 -e VLLM_USE_BREAKABLE_CUDAGRAPH=0
           - model: amd/MiniMax-M3-MXFP4
-            runner: linux-aiter-do-mi350x-8
+            runner: linux-aiter-do-mi350x-dpx-8
             kv_cache_dtype: default_kvcache
             tp: 8
             extra_args: >-
@@ -168,11 +174,15 @@ jobs:
               --attention-backend TRITON_ATTN
               --reasoning-parser minimax_m3
               --moe-backend aiter
+              --max-model-len 4096
+              --max-num-batched-tokens 8192
+              --gpu-memory-utilization 0.80
+              --enforce-eager
             extra_env_args: -e VLLM_ROCM_USE_AITER_MOE=1 -e VLLM_USE_BREAKABLE_CUDAGRAPH=0
         
     steps:
       - name: Checkout Docker pull retry helper
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -180,7 +190,7 @@ jobs:
             .github/scripts
 
       - name: Download Aiter wheel artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
@@ -230,7 +240,13 @@ jobs:
             fi
           fi
 
-          docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
+          if [ -f "/etc/podinfo/gha-render-devices" ]; then
+            GPU_FLAG="$(cat /etc/podinfo/gha-render-devices)"
+          else
+            GPU_FLAG="--device=/dev/kfd --device=/dev/dri --group-add video"
+          fi
+
+          docker run --rm ${GPU_FLAG} \
               --ulimit core=0:0 --ulimit memlock=-1:-1 --ulimit stack=67108864 --cap-add=SYS_PTRACE \
               --network=host --security-opt seccomp=unconfined --shm-size=16G \
               $MODEL_MOUNT \
