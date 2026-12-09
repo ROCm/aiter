@@ -617,6 +617,10 @@ def compile_gemm2_a4w4_port(
         )
         if BM == 16:
             launch_gemm2.compile_hints["llvm_options"] = {"enable-post-misched": False}
+        if is_f8:
+            launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+                "greedy-reverse-local-assignment"
+            ] = True
         return launch_gemm2
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
@@ -716,29 +720,17 @@ def compile_gemm2_a4w4_port(
             i32_grid_blocks,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
+    if is_f8:
+        # a8w4 stage 2: reverse local assignment (see mxfp4_gemm1.py), new LLVM only.
+        launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+            "greedy-reverse-local-assignment"
+        ] = True
     return launch_gemm2
 
 
 # ---- launcher cache + dispatch (compile once per config, fast-dispatch after) ----
 G2_CACHE = {}
-_G2_AOT_CACHE = FlyDSLAotCache(
-    "mxmoe_gemm2",
-    sources=[
-        "kernels/mxmoe_gemm_v2.py",
-        "kernels/mxfp4_gemm_common.py",
-        "kernels/dpp_utils.py",
-        "kernels/act.py",
-        "kernels/layout_utils.py",
-    ],
-    # Read below; their values are also in get_g2's key.
-    env=[
-        "MXFP4_G2_ASCALE_PF",
-        "MXFP4_G2_BF16_LDS",
-        "MXFP4_G2_BHOIST",
-        "MXFP4_G2_PREFETCH_IDS",
-        "MXFP4_G2_SPART",
-    ],
-)
+_G2_AOT_CACHE = FlyDSLAotCache("mxmoe_gemm2")
 
 
 def get_g2(
@@ -909,6 +901,11 @@ def mxfp4_moe_gemm2(
     if D_HIDDEN > HIDDEN_MAX:
         raise AssertionError(
             f"D_HIDDEN ({D_HIDDEN}) exceeds compile cap HIDDEN_MAX ({HIDDEN_MAX})"
+        )
+    # bq_view's i32 dword offset reaches only the first 8 GiB of w2.
+    if w2_u8.nbytes > 1 << 33:
+        raise NotImplementedError(
+            f"w2 past 8 GiB ({w2_u8.nbytes} bytes) is not re-based per expert"
         )
     # fp4 reduce writes fp8-style route rows (scales inline), like out_dtype='fp8'.
     if str(out_dtype).strip().lower() == "fp4" and epilog != "reduce":

@@ -3,12 +3,16 @@
 # ruff: noqa: B023, I001
 """Fused GEMM2 and weighted cross-rank P2P scatter."""
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.protocol import construct_from_ir_values, extract_to_ir_values
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int8, T
 from flydsl.runtime.device import get_rocm_arch
+
+from aiter.ops.flydsl.aot_launch import aot_factory
 
 from .. import communication_ops_utils as comm_ops
 from ..mxfp4_gemm_common import _fabs_f32 as fabs_f32
@@ -20,6 +24,7 @@ from ..mxfp4_gemm_common import (
 from ..tensor_shim import (
     _preload_compiled,
     _run_compiled,
+    buf_copy_load,
     buf_copy_store,
     ptr_buf_tensor,
 )
@@ -262,10 +267,158 @@ class Stage2Meta:
 
 
 # fmt: off
+def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW, npes, topk, log2_max_tok,
+    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch, N_OUT, bf16_head_tokens):
+# fmt: on
+    """_scatter_bf16_rows_wide for FP8 rows (1x32 E8M0 scales after the values, BF16 row stride): every lane
+    stores 8 columns of its row, two rows a store at BN 256, where the per-wave scatter covers one. The rows of
+    destination tokens below ``bf16_head_tokens`` stay BF16. Same values and bytes as the per-wave scatter.
+    """
+    vec = 8
+    tpr = BN // vec
+    assert 64 % tpr == 0 and tpr % 4 == 0, BN
+    rpw = 64 // tpr
+    rows_per_pass = NW * rpw
+    assert BM % rows_per_pass == 0, (BM, BN, NW)
+    row_lane = lane % fx.Int32(tpr)
+    col = row_lane * fx.Int32(vec)
+    row0 = wave * fx.Int32(rpw) + lane // fx.Int32(tpr)
+    stores = []
+    for it in range_constexpr(BM // rows_per_pass):
+        row = row0 + fx.Int32(it * rows_per_pass)
+        p = meta.packed[row]
+        weight = meta.weight[row]
+        t = p & fx.Int32(0x00FFFFFF)
+        s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
+        dest_pe = t >> fx.Int32(log2_max_tok)
+        dest_lid = t & fx.Int32(mask_max_tok)
+        valid = (
+            (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
+        )
+        peer_lo, peer_hi = meta.peer_pair(valid.select(dest_pe, fx.Int32(0)))
+        peer_base = fx.Int64(
+            (fx.Uint64(fx.Uint32(peer_hi)) << 32) | fx.Uint64(fx.Uint32(peer_lo))
+        )
+        v8 = fx.Vector(
+            lds_vec_load(
+                lds_acc_base,
+                (row * fx.Int32(c_pitch) + col) * fx.Int32(4),
+                fx.Vector.make_type(vec, fx.Float32),
+                fx.Float32,
+                align=16,
+            )
+        )
+        vals = [v8[i] * weight for i in range_constexpr(vec)]
+        e8m0, payload, leader = _fp8_quant_1x32(vals, lane)
+        row_addr = peer_base + fx.Int64(
+            (dest_lid * fx.Int32(topk) + s) * fx.Int32(token_nbytes)
+        )
+        stores.append(
+            (
+                valid,
+                dest_lid < fx.Int32(bf16_head_tokens),
+                row_addr + fx.Int64(n_block_idx * fx.Int32(BN) + col),
+                payload,
+                leader,
+                row_addr
+                + fx.Int64(
+                    fx.Int32(N_OUT)
+                    + n_block_idx * fx.Int32(BN // 32)
+                    + row_lane // fx.Int32(32 // vec)
+                ),
+                e8m0,
+                row_addr + fx.Int64(n_block_idx * fx.Int32(BN * 2) + col * fx.Int32(2)),
+                fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16),
+            )
+        )
+
+    for valid, head, fp8_addr, payload, leader, scale_addr, e8m0, bf16_addr, pk in stores:
+
+        @flyc.jit
+        def store_valid_row():
+            if valid:
+                if head:
+                    fx.ptr_store(pk, global_typed_ptr(bf16_addr, T.bf16, align=16))
+                else:
+                    fx.ptr_store(payload, global_typed_ptr(fp8_addr, T.i32, align=8))
+                    if leader:
+                        fx.ptr_store(e8m0.to(fx.Int8), global_typed_ptr(scale_addr, T.i8, align=1))
+
+        store_valid_row()
+
+
+# fmt: off
+def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW, npes, topk, log2_max_tok,
+    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch):
+# fmt: on
+    """Store the FP32 tile staged in LDS as weighted BF16 rows to their peers with every lane of the workgroup.
+
+    Lane l of wave w stores 8 columns (16 bytes) of tile row ``it * NW * rpw + w * rpw + l // (BN // 8)``, so
+    one store covers ``rpw = 64 // (BN // 8)`` rows (two at BN 256) where the per-wave scatter covers one row
+    with ``BN // 8`` lanes. The rows of a store may go to different peers, hence a global store through each
+    lane's own peer address (a buffer store needs one resource per wave); invalid rows are masked off instead of
+    sent out of bounds. Each element is the per-wave scatter's ``f32(acc) * f32(weight)`` rounded once to BF16,
+    at the same destination byte, so the rows are bitwise the same.
+    """
+    vec = 8
+    tpr = BN // vec
+    assert 64 % tpr == 0, BN
+    rpw = 64 // tpr
+    rows_per_pass = NW * rpw
+    assert BM % rows_per_pass == 0, (BM, BN, NW)
+    col = (lane % fx.Int32(tpr)) * fx.Int32(vec)
+    row0 = wave * fx.Int32(rpw) + lane // fx.Int32(tpr)
+    col_off = n_block_idx * fx.Int32(BN * 2) + col * fx.Int32(2)
+    # Every row's route, weight, peer and values are read before the first (masked) store, so the LDS reads of
+    # all passes are in flight together instead of one dependent chain per store.
+    stores = []
+    for it in range_constexpr(BM // rows_per_pass):
+        row = row0 + fx.Int32(it * rows_per_pass)
+        p = meta.packed[row]
+        weight = meta.weight[row]
+        t = p & fx.Int32(0x00FFFFFF)
+        # Slots 8..15 set bit 31, so decode the high byte as unsigned.
+        s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
+        dest_pe = t >> fx.Int32(log2_max_tok)
+        dest_lid = t & fx.Int32(mask_max_tok)
+        valid = (
+            (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
+        )
+        peer_lo, peer_hi = meta.peer_pair(valid.select(dest_pe, fx.Int32(0)))
+        peer_base = fx.Int64(
+            (fx.Uint64(fx.Uint32(peer_hi)) << 32) | fx.Uint64(fx.Uint32(peer_lo))
+        )
+        v8 = fx.Vector(
+            lds_vec_load(
+                lds_acc_base,
+                (row * fx.Int32(c_pitch) + col) * fx.Int32(4),
+                fx.Vector.make_type(vec, fx.Float32),
+                fx.Float32,
+                align=16,
+            )
+        )
+        pk = fx.Vector.from_elements(
+            [v8[i] * weight for i in range_constexpr(vec)], fx.Float32
+        ).to(fx.BFloat16)
+        off = (dest_lid * fx.Int32(topk) + s) * fx.Int32(token_nbytes) + col_off
+        stores.append((valid, peer_base + fx.Int64(off), pk))
+
+    for valid, addr, pk in stores:
+
+        @flyc.jit
+        def store_valid_row():
+            if valid:
+                fx.ptr_store(pk, global_typed_ptr(addr, T.bf16, align=16))
+
+        store_valid_row()
+
+
+# fmt: off
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, meta, g2_bf16_lds=False, p2p_quant_type="none",
     scatter_vec=8, NW=4, store_cm=2, fp8_store_cm=None, fp8_rows=None, elem_view_stores=False, lean=0, tok_off=None, bf16_head_tokens=0,
-    row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False):
+    row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, wide_bf16=False, acc_t=False,
+    wide_fp8=False, merge=None):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -294,6 +447,14 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     width-4 warp_max with every lane deriving the scale itself (_fp8_quant_1x32_lean) and a
     branch-free staged scale store (non-leaders store out of bounds).
     ``route_i8`` (epi_lean): offset int8 row values instead of E4M3.
+    ``wide_bf16`` (dynamic, no lean / tok_off): when ``fp8_rows`` is 0 the BF16 rows are stored by
+    _scatter_bf16_rows_wide (every lane, several rows per store) instead of one row per wave store.
+    ``wide_fp8`` (with wide_bf16): the FP8 rows too are stored by every lane (_scatter_fp8_rows_wide).
+    ``merge = (rank-local arena address, RetMerge layout)`` (epi_lean, route_i8): a row whose id carries a pair mask
+    (bits 27..31: the other top-k slots of its token on this rank) is staged rank-locally as BF16; the unit that
+    completes a (token, n-block) of such a pair sums the staged rows and sends one row to the pair's lowest slot.
+    ``acc_t``: ``accm[i][J]`` holds row ``16 i + lane % 16``, columns ``16 J + 4 (lane // 16)`` .. + 3 of the
+    wave's (the MFMA with the weights as operand A); the LDS tile rows are then ``BN + 4`` floats apart.
     """
     kMChunks = BM // 16
     numAccN = (BN // NW) // 16
@@ -325,6 +486,38 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     assert not epi_lean or (quant_fp8 and scatter_vec == 8 and elem_view_stores)
     assert not route_i8 or epi_lean
     assert scale_stage is None or quant_fp8
+    assert not wide_bf16 or (dynamic and not lean and not epi_lean and tok_off is None)
+    assert not wide_fp8 or wide_bf16
+    assert merge is None or (epi_lean and route_i8 and scatter_vec == 8 and topk <= 6 and BN // scatter_vec == 64)
+    if merge is not None:
+        mg_addr, mg, mg_rank = merge
+        mg_nb = N_OUT // BN
+
+        def mg_pair(t):
+            # Pair index of id t: its source rank among this rank's peers, then the token.
+            pe = t >> fx.Int32(log2_max_tok)
+            return (((pe - mg_rank - fx.Int32(1)) & fx.Int32(npes - 1)) << fx.Int32(log2_max_tok)) | (
+                t & fx.Int32(mask_max_tok))
+
+        def mg_pair_rows(t):
+            # The staged BF16 rows of pair t, in 16-byte units.
+            base = mg_addr + fx.Int64(mg.off_stage) + fx.Int64(mg_pair(t)) * fx.Int64(mg.rows * mg.row_bytes)
+            return ptr_buf_tensor(fx.Int64(rocdl.readfirstlane(T.i64, base)), fx.Int32, unit_elems=4,
+                num_records_bytes=mg.rows * mg.row_bytes)
+
+        def mg_decode(p):
+            # (slot, pair size, lowest slot of the pair, the row's place among the pair's routes)
+            s = (p >> fx.Int32(24)) & fx.Int32(7)
+            m5 = p.shrui(fx.Int32(27))
+            ntot = fx.Int32(1)
+            place = fx.Int32(0)
+            low = fx.Int32(5)
+            for k in range_constexpr(4, -1, -1):
+                bit = (m5 >> fx.Int32(k)) & fx.Int32(1)
+                ntot = ntot + bit
+                place = place + (s > fx.Int32(k)).select(bit, fx.Int32(0))
+                low = (bit != fx.Int32(0)).select(fx.Int32(k), low)
+            return s, ntot, (low < s).select(low, s), place
 
     def store_peer(peer_base, byte_off, value, elem, unit_elems, cache_modifier):
         # elem_view_stores: units overlap at element stride, so the index counts elements, not units.
@@ -350,7 +543,14 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 
     fx.barrier()
 
-    for i in range_constexpr(kMChunks):
+    c_pitch = BN + 4 if acc_t else BN
+    assert not acc_t or not g2_bf16_lds
+    for i in range_constexpr(kMChunks if acc_t else 0):
+        for J in range_constexpr(numAccN):
+            col = wave * fx.Int32(wave_n) + J * 16 + lane_div_16 * 4
+            fx.ptr_store(fx.Vector(accm[i][J]), lds_typed_ptr(lds_acc_base, T.f32, align=16,
+                byte_offset=((fx.Int32(i * 16) + lane_mod_16) * fx.Int32(c_pitch) + col) * fx.Int32(4)))
+    for i in range_constexpr(0 if acc_t else kMChunks):
         row_base = fx.Int32(i * 16) + lane_div_16 * 4
         if const_expr(g2_bf16_lds):
             w_row = [meta.weight[row_base + v] for v in range_constexpr(4)]
@@ -382,154 +582,264 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
             pe_l = valid_l.select(pe_l, fx.Int32(0))
             peer_lo_l, peer_hi_l = meta.peer_pair(pe_l)
 
-    for row_iter in range_constexpr(BM // NW):
-        row = wave + fx.Int32(row_iter * NW)
-        if const_expr(lean or epi_lean):
-            p = fx.Int32(rocdl.readlane(T.i32, p_lanes, row_iter))
-            weight = fx.Int32(rocdl.readlane(T.i32, w_lanes, row_iter)).bitcast(fx.Float32)
-        else:
-            p = meta.packed[row]
-            if const_expr(not g2_bf16_lds):
-                weight = meta.weight[row]
-            p = fx.Int32(rocdl.readfirstlane(T.i32, p))
-            if const_expr(not g2_bf16_lds):
-                weight = fx.Float32(rocdl.readfirstlane(T.f32, weight))
-        t = p & fx.Int32(0x00FFFFFF)
-        if const_expr(topk <= 8 and (lean or epi_lean)):
-            # Preserve the established DSV4-Pro instruction sequence.
-            s = p >> fx.Int32(24)
-        else:
-            # Slots 8..15 set bit 31, so decode the high byte as unsigned.
-            s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
-        dest_pe = t >> fx.Int32(log2_max_tok)
-        dest_lid = t & fx.Int32(mask_max_tok)
-        valid = (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
-        dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
-        if const_expr(lean >= 2):
-            lo = fx.Uint32(rocdl.readlane(T.i32, peer_lo_l, row_iter))
-            hi = fx.Uint32(rocdl.readlane(T.i32, peer_hi_l, row_iter))
-            peer_base = fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
-        else:
-            peer_base = fx.Int64(rocdl.readfirstlane(T.i64, meta.peer[dest_pe_safe]))
-        slot = dest_lid * fx.Int32(topk) + s
-        row_base = slot * fx.Int32(token_nbytes)
-        if const_expr(not dynamic):
-            row_off = row_base + n_block_idx * fx.Int32(BN * out_elem_bytes)
-
-        # Inactive lanes read safe LDS and issue a bounded OOB store.
-        active = lane < fx.Int32(BN // scatter_vec)
-        col = active.select(lane * fx.Int32(scatter_vec), fx.Int32(0))
-        idx0 = row * fx.Int32(BN) + col
-        if const_expr(g2_bf16_lds):
-            pk = fx.Vector(
-                lds_vec_load(
-                    lds_acc_base,
-                    idx0 * fx.Int32(2),
-                    fx.Vector.make_type(scatter_vec, fx.BFloat16),
-                    fx.BFloat16,
-                    align=16,
-                )
-            )
-        else:
-            v8 = fx.Vector(
-                lds_vec_load(
-                    lds_acc_base,
-                    idx0 * fx.Int32(4),
-                    fx.Vector.make_type(scatter_vec, fx.Float32),
-                    fx.Float32,
-                    align=16,
-                )
-            )
-            weighted_v8 = fx.Vector.from_elements(
-                [v8[i] * weight for i in range_constexpr(scatter_vec)],
-                fx.Float32,
-            )
-            if const_expr(not quant_fp8 and not dynamic):
-                pk = weighted_v8.to(fx.BFloat16)
-
-        def store_fp8(row_off):
-            vals = [
-                weighted_v8[i] for i in range_constexpr(scatter_vec)
-            ]
-            scale_group_lanes = 32 // scatter_vec
-            if const_expr(epi_lean):
-                e8m0, payload = _fp8_quant_1x32_lean(vals, route_i8)
-                scale_leader = active & ((lane & fx.Int32(3)) == fx.Int32(0))
+    def scatter_rows_by_wave(phase=None):
+        # phase (merge): 0 stages the pair rows, 1 stores the others.
+        # Wave w scatters rows w, w + NW, ...: one row per store, BN // scatter_vec lanes active.
+        for row_iter in range_constexpr(BM // NW):
+            row = wave + fx.Int32(row_iter * NW)
+            if const_expr(lean or epi_lean):
+                p = fx.Int32(rocdl.readlane(T.i32, p_lanes, row_iter))
+                weight = fx.Int32(rocdl.readlane(T.i32, w_lanes, row_iter)).bitcast(fx.Float32)
             else:
-                e8m0, payload, is_scale_leader = _fp8_quant_1x32(vals, lane)
-                scale_leader = active & is_scale_leader
-            payload_off = (valid & active).select(
-                row_off + col,
-                fx.Int32(comb_inp_nbytes),
-            )
-            # Adjacent active lanes issue contiguous 8-byte stores without ds_bpermute gathers.
-            store_peer(peer_base, payload_off, payload, fx.Int32, scatter_vec // 4, fp8_store_cm)
+                p = meta.packed[row]
+                if const_expr(not g2_bf16_lds):
+                    weight = meta.weight[row]
+                p = fx.Int32(rocdl.readfirstlane(T.i32, p))
+                if const_expr(not g2_bf16_lds):
+                    weight = fx.Float32(rocdl.readfirstlane(T.f32, weight))
+            t = p & fx.Int32(0x00FFFFFF)
+            if const_expr(merge is not None):
+                s = (p >> fx.Int32(24)) & fx.Int32(7)
+            elif const_expr(topk <= 8 and (lean or epi_lean)):
+                # Preserve the established DSV4-Pro instruction sequence.
+                s = p >> fx.Int32(24)
+            else:
+                # Slots 8..15 set bit 31, so decode the high byte as unsigned.
+                s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
+            dest_pe = t >> fx.Int32(log2_max_tok)
+            dest_lid = t & fx.Int32(mask_max_tok)
+            valid = (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
+            dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
+            if const_expr(lean >= 2):
+                lo = fx.Uint32(rocdl.readlane(T.i32, peer_lo_l, row_iter))
+                hi = fx.Uint32(rocdl.readlane(T.i32, peer_hi_l, row_iter))
+                peer_base = fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
+            else:
+                peer_base = fx.Int64(rocdl.readfirstlane(T.i64, meta.peer[dest_pe_safe]))
+            slot = dest_lid * fx.Int32(topk) + s
+            row_base = slot * fx.Int32(token_nbytes)
+            if const_expr(not dynamic):
+                row_off = row_base + n_block_idx * fx.Int32(BN * out_elem_bytes)
 
-            if const_expr(scale_stage is not None):
-                stage_buf, stage_group0 = scale_stage
-                if const_expr(epi_lean):
-                    # Every lane stores; non-leaders go out of bounds (no branch around the store).
-                    stage_off = scale_leader.select(
-                        (stage_group0 + row) * fx.Int32(16) + lane // fx.Int32(4),
-                        fx.Int32(stage_buf.num_records_bytes),
+            # Inactive lanes read safe LDS and issue a bounded OOB store.
+            active = lane < fx.Int32(BN // scatter_vec)
+            col = active.select(lane * fx.Int32(scatter_vec), fx.Int32(0))
+            idx0 = row * fx.Int32(c_pitch) + col
+            if const_expr(g2_bf16_lds):
+                pk = fx.Vector(
+                    lds_vec_load(
+                        lds_acc_base,
+                        idx0 * fx.Int32(2),
+                        fx.Vector.make_type(scatter_vec, fx.BFloat16),
+                        fx.BFloat16,
+                        align=16,
                     )
-                    store_stage_scale(stage_buf, stage_off, e8m0)
+                )
+            else:
+                v8 = fx.Vector(
+                    lds_vec_load(
+                        lds_acc_base,
+                        idx0 * fx.Int32(4),
+                        fx.Vector.make_type(scatter_vec, fx.Float32),
+                        fx.Float32,
+                        align=16,
+                    )
+                )
+                weighted_v8 = fx.Vector.from_elements(
+                    [v8[i] * weight for i in range_constexpr(scatter_vec)],
+                    fx.Float32,
+                )
+                if const_expr(not quant_fp8 and not dynamic):
+                    pk = weighted_v8.to(fx.BFloat16)
+
+            def store_fp8(row_off):
+                vals = [
+                    weighted_v8[i] for i in range_constexpr(scatter_vec)
+                ]
+                scale_group_lanes = 32 // scatter_vec
+                if const_expr(epi_lean):
+                    e8m0, payload = _fp8_quant_1x32_lean(vals, route_i8)
+                    scale_leader = active & ((lane & fx.Int32(3)) == fx.Int32(0))
+                else:
+                    e8m0, payload, is_scale_leader = _fp8_quant_1x32(vals, lane)
+                    scale_leader = active & is_scale_leader
+                payload_off = (valid & active).select(
+                    row_off + col,
+                    fx.Int32(comb_inp_nbytes),
+                )
+                # Adjacent active lanes issue contiguous 8-byte stores without ds_bpermute gathers.
+                store_peer(peer_base, payload_off, payload, fx.Int32, scatter_vec // 4, fp8_store_cm)
+
+                if const_expr(scale_stage is not None):
+                    stage_buf, stage_group0 = scale_stage
+                    if const_expr(epi_lean):
+                        # Every lane stores; non-leaders go out of bounds (no branch around the store).
+                        stage_off = scale_leader.select(
+                            (stage_group0 + row) * fx.Int32(16) + lane // fx.Int32(4),
+                            fx.Int32(stage_buf.num_records_bytes),
+                        )
+                        store_stage_scale(stage_buf, stage_off, e8m0)
+                    else:
+
+                        @flyc.jit
+                        def stage_scale_if_leader():
+                            if scale_leader:
+                                stage_off = (stage_group0 + row) * fx.Int32(16) + lane // fx.Int32(4)
+                                store_stage_scale(stage_buf, stage_off, e8m0)
+
+                        stage_scale_if_leader()
                 else:
 
                     @flyc.jit
-                    def stage_scale_if_leader():
+                    def store_scale_if_leader():
                         if scale_leader:
-                            stage_off = (stage_group0 + row) * fx.Int32(16) + lane // fx.Int32(4)
-                            store_stage_scale(stage_buf, stage_off, e8m0)
+                            scale_off = valid.select(
+                                row_base
+                                + fx.Int32(N_OUT)
+                                + n_block_idx * fx.Int32(BN // 32)
+                                + lane // fx.Int32(scale_group_lanes),
+                                fx.Int32(comb_inp_nbytes),
+                            )
+                            store_peer(peer_base, scale_off, e8m0.to(fx.Int8), fx.Int8, 1, fp8_store_cm)
 
-                    stage_scale_if_leader()
-            else:
+                    store_scale_if_leader()
+
+            def store_bf16(row_off, pk):
+                off = (valid & active).select(
+                    row_off + col * fx.Int32(2),
+                    fx.Int32(comb_inp_nbytes),
+                )
+                store_peer(peer_base, off, pk, fx.BFloat16, scatter_vec, store_cm)
+
+            if const_expr(dynamic):
 
                 @flyc.jit
-                def store_scale_if_leader():
-                    if scale_leader:
-                        scale_off = valid.select(
-                            row_base
-                            + fx.Int32(N_OUT)
-                            + n_block_idx * fx.Int32(BN // 32)
-                            + lane // fx.Int32(scale_group_lanes),
-                            fx.Int32(comb_inp_nbytes),
-                        )
-                        store_peer(peer_base, scale_off, e8m0.to(fx.Int8), fx.Int8, 1, fp8_store_cm)
+                def store_dynamic():
+                    if fp8_rows != fx.Int32(0):
+                        store_fp8(row_base + n_block_idx * fx.Int32(BN))
+                    else:
+                        store_bf16(row_base + n_block_idx * fx.Int32(BN * 2), weighted_v8.to(fx.BFloat16))
 
-                store_scale_if_leader()
+                @flyc.jit
+                def store_dynamic_head_bf16():
+                    if (fp8_rows != fx.Int32(0)) & (dest_lid >= fx.Int32(bf16_head_tokens)):
+                        store_fp8(row_base + n_block_idx * fx.Int32(BN))
+                    else:
+                        store_bf16(row_base + n_block_idx * fx.Int32(BN * 2), weighted_v8.to(fx.BFloat16))
 
-        def store_bf16(row_off, pk):
-            off = (valid & active).select(
-                row_off + col * fx.Int32(2),
-                fx.Int32(comb_inp_nbytes),
-            )
-            store_peer(peer_base, off, pk, fx.BFloat16, scatter_vec, store_cm)
-
-        if const_expr(dynamic):
-
-            @flyc.jit
-            def store_dynamic():
-                if fp8_rows != fx.Int32(0):
-                    store_fp8(row_base + n_block_idx * fx.Int32(BN))
+                if const_expr(bf16_head_tokens):
+                    store_dynamic_head_bf16()
                 else:
-                    store_bf16(row_base + n_block_idx * fx.Int32(BN * 2), weighted_v8.to(fx.BFloat16))
+                    store_dynamic()
+            elif const_expr(merge is not None):
+                mg_row = valid & (p.shrui(fx.Int32(27)) != fx.Int32(0))
 
-            @flyc.jit
-            def store_dynamic_head_bf16():
-                if (fp8_rows != fx.Int32(0)) & (dest_lid >= fx.Int32(bf16_head_tokens)):
-                    store_fp8(row_base + n_block_idx * fx.Int32(BN))
-                else:
-                    store_bf16(row_base + n_block_idx * fx.Int32(BN * 2), weighted_v8.to(fx.BFloat16))
+                def stage_row():
+                    words = []
+                    for i in range_constexpr(4):
+                        lo = (weighted_v8[2 * i].bitcast(fx.Int32) + fx.Int32(0x8000)).shrui(fx.Int32(16))
+                        hi = (weighted_v8[2 * i + 1].bitcast(fx.Int32) + fx.Int32(0x8000)) & fx.Int32(-65536)
+                        words.append(lo | hi)
+                    buf_copy_store(mg_pair_rows(t), (mg_decode(p)[3] * fx.Int32(mg.row_bytes)
+                        + n_block_idx * fx.Int32(BN * 2) + col * fx.Int32(2)) // fx.Int32(16),
+                        fx.Vector.from_elements(words, fx.Int32), unit_elems=4, cache_modifier=fp8_store_cm)
 
-            if const_expr(bf16_head_tokens):
-                store_dynamic_head_bf16()
+                @flyc.jit
+                def store_or_stage():
+                    if mg_row:
+                        if const_expr(phase == 0):
+                            stage_row()
+                    else:
+                        if const_expr(phase == 1):
+                            store_fp8(row_off)
+
+                store_or_stage()
+            elif const_expr(quant_fp8):
+                store_fp8(row_off)
             else:
-                store_dynamic()
-        elif const_expr(quant_fp8):
-            store_fp8(row_off)
-        else:
-            store_bf16(row_off, pk)
+                store_bf16(row_off, pk)
+
+    if const_expr(wide_bf16):
+
+        @flyc.jit
+        def scatter_rows():
+            # FP8 launches keep the per-wave rows (their BF16 head rows included); BF16 launches store every
+            # row with all lanes of the workgroup.
+            if fp8_rows != fx.Int32(0):
+                if const_expr(wide_fp8):
+                    _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW, npes=npes,
+                        topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
+                        token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch, N_OUT=N_OUT,
+                        bf16_head_tokens=bf16_head_tokens)
+                else:
+                    scatter_rows_by_wave()
+            else:
+                _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW, npes=npes,
+                    topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
+                    token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch)
+
+        scatter_rows()
+    else:
+        scatter_rows_by_wave(None if merge is None else 0)
+
+    if const_expr(merge is not None):
+        # This wave's staged rows landed (no peer store is out yet); the lane of each pair row counts it in for
+        # this n-block.
+        fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+        mg_t = p_lanes & fx.Int32(0x00FFFFFF)
+        mg_s, mg_ntot, _, _ = mg_decode(p_lanes)
+        mg_has = ((lane < fx.Int32(BM // NW)) & (mg_t < fx.Int32(recv_cap)) & (mg_s < fx.Int32(topk))
+            & (p_lanes.shrui(fx.Int32(27)) != fx.Int32(0)))
+        mg_done = mg_addr + fx.Int64(mg.off_done) + fx.Int64(mg_pair(mg_t) * fx.Int32(mg_nb) + n_block_idx) * fx.Int64(4)
+
+        @flyc.jit
+        def mg_count():
+            prev = fx.Int32(-1)
+            if mg_has:
+                prev = fx.Int32(comm_ops.atomic_add_agent(mg_done, fx.Int32(1)))
+            last = mg_has & (prev == mg_ntot - fx.Int32(1))
+            if last:
+                comm_ops.atomic_add_agent(mg_done, fx.Int32(0) - mg_ntot)
+            return last.select(fx.Int32(1), fx.Int32(0))
+
+        mg_last = mg_count()
+        mg_scales = ptr_buf_tensor(mg_addr + fx.Int64(mg.off_pscale), fx.Int8, num_records_bytes=mg.pscale_bytes)
+        for row_iter in range_constexpr(BM // NW):
+            mg_go = fx.Int32(rocdl.readlane(T.i32, mg_last, row_iter)) != fx.Int32(0)
+            mg_p = fx.Int32(rocdl.readlane(T.i32, p_lanes, row_iter))
+
+            @flyc.jit
+            def mg_send():
+                if mg_go:
+                    t = mg_p & fx.Int32(0x00FFFFFF)
+                    _, ntot, s0, _ = mg_decode(mg_p)
+                    rows = mg_pair_rows(t)
+                    acc = [fx.Float32(0.0) for _ in range_constexpr(8)]
+                    off = n_block_idx * fx.Int32(BN * 2) + lane * fx.Int32(scatter_vec * 2)
+                    loaded = []
+                    for k in range_constexpr(mg.rows):
+                        # A place past the pair's routes reads past the rows: zeros.
+                        idx = (ntot > fx.Int32(k)).select(
+                            (fx.Int32(k * mg.row_bytes) + off) // fx.Int32(16), fx.Int32(mg.rows * mg.row_bytes // 16))
+                        loaded.append(fx.Vector(buf_copy_load(rows, idx, unit_elems=4, cache_modifier=fp8_store_cm)))
+                    for k in range_constexpr(mg.rows):
+                        for i in range_constexpr(4):
+                            word = fx.Int32(loaded[k][i])
+                            acc[2 * i] = acc[2 * i] + (word << fx.Int32(16)).bitcast(fx.Float32)
+                            acc[2 * i + 1] = acc[2 * i + 1] + (word & fx.Int32(-65536)).bitcast(fx.Float32)
+                    e8m0, payload = _fp8_quant_1x32_lean(acc, route_i8)
+                    pe = t >> fx.Int32(log2_max_tok)
+                    peer_base = fx.Int64(rocdl.readfirstlane(T.i64, meta.peer[pe]))
+                    row_off = ((t & fx.Int32(mask_max_tok)) * fx.Int32(topk) + s0) * fx.Int32(token_nbytes)
+                    store_peer(peer_base, row_off + n_block_idx * fx.Int32(BN) + lane * fx.Int32(scatter_vec),
+                        payload, fx.Int32, scatter_vec // 4, fp8_store_cm)
+                    sc_off = ((lane & fx.Int32(3)) == fx.Int32(0)).select(
+                        (mg_pair(t) * fx.Int32(mg_nb) + n_block_idx) * fx.Int32(16) + lane // fx.Int32(4),
+                        fx.Int32(mg.pscale_bytes))
+                    buf_copy_store(mg_scales, sc_off, e8m0.to(fx.Int8), fx.Int8, cache_modifier=fp8_store_cm)
+
+            mg_send()
+        scatter_rows_by_wave(1)
 
     if const_expr(tok_off is not None):
 
@@ -565,7 +875,9 @@ def _stage2_lds_bytes(BM, BN, BK, a_dtype, aStages, g2_bf16_lds=False):
 
 
 # fmt: off
-def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, topk: int, rank: int, npes: int,
+@aot_factory("mega_moe_stage2")
+@functools.cache
+def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, topk: int, npes: int,
     max_tok: int, recv_cap: int | None = None, comb_inp_nbytes: int | None = None, BM: int = 32, BN: int = 256,
     BK: int = 256, use_nt: bool = True, HIDDEN_MAX: int = 8192, INTER_MAX: int = 8192, a_dtype: str = "fp8",
     SBM: int | None = None,
@@ -625,7 +937,6 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     _comb_inp_nbytes = max_tok * topk * _row_nbytes if comb_inp_nbytes is None else int(comb_inp_nbytes)
     if not 0 < _comb_inp_nbytes < _BUFFER_OFFSET_ABI_BYTES:
         raise ValueError("MegaMoE v2 stage2 P2P buffer exceeds the 32-bit buffer-resource ABI")
-    _expert_offset = rank * experts
     if runtime_pair_skip and fixed_slot_dispatch:
         raise ValueError("runtime pair skipping requires compact dispatch")
     _total_experts = npes * experts
@@ -655,7 +966,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         arg_sweights: fx.Int64, arg_trb: fx.Int64, arg_expert_tile_end: fx.Int64,
         arg_count_matrix: fx.Int64, arg_pair_config: fx.Int64, arg_parity: fx.Int64,
         arg_p2p_comb_inp: fx.Int64, i32_max_m_blocks: fx.Int32,
-        i32_inter: fx.Int32, i32_hidden: fx.Int32, i32_kpad: fx.Int32, i32_npad: fx.Int32):
+        i32_inter: fx.Int32, i32_hidden: fx.Int32, i32_kpad: fx.Int32, i32_npad: fx.Int32, i32_rank: fx.Int32):
     # fmt: on
         tx_i32 = fx.thread_idx.x
         bx_i32 = fx.block_idx.x
@@ -681,12 +992,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             parity_buf = ptr_buf_tensor(arg_parity, fx.Int32)
             active_parity = parity_buf[fx.Int32(0)]
             packed_pair = pair_config[
-                active_parity * fx.Int32(npes) + fx.Int32(rank)
+                active_parity * fx.Int32(npes) + i32_rank
             ]
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             pair_enabled = (packed_pair & fx.Int32(1 << 16)) != fx.Int32(0)
             skip_a = packed_pair & fx.Int32(0xFF)
             skip_b = packed_pair.shrui(fx.Int32(8)) & fx.Int32(0xFF)
+            skip_expert_a = i32_rank * fx.Int32(experts) + skip_a
+            skip_expert_b = i32_rank * fx.Int32(experts) + skip_b
             expert_tile_end = ptr_buf_tensor(arg_expert_tile_end, fx.Int32)
             count_matrix = ptr_buf_tensor(arg_count_matrix, fx.Int32)
             skip_base_a_lane = fx.Int32(0)
@@ -708,7 +1021,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     prev_b, fx.Int32(0)
                 )
                 group_count = fx.Int32(0)
-                group_column = fx.Int32(_total_experts + rank)
+                group_column = fx.Int32(_total_experts) + i32_rank
                 for source in range_constexpr(npes):
                     group_count = group_count + count_matrix[
                         fx.Int32(source * _total_segments) + group_column
@@ -751,7 +1064,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, aStages=aStages,
                 a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
                 g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
-                expert_offset=_expert_offset)
+                experts_per_rank=experts)
             p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
                 BM=BM, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
@@ -766,13 +1079,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 expert = eids_buf[m_row // fx.Int32(SBM)]
                 in_a = (
                     pair_enabled
-                    & (expert == fx.Int32(_expert_offset) + skip_a)
+                    & (expert == skip_expert_a)
                     & (m_row >= skip_base_a)
                     & (m_row < skip_base_a + skip_rows)
                 )
                 in_b = (
                     pair_enabled
-                    & (expert == fx.Int32(_expert_offset) + skip_b)
+                    & (expert == skip_expert_b)
                     & (m_row >= skip_base_b)
                     & (m_row < skip_base_b + skip_rows)
                 )
@@ -866,7 +1179,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         arg_count_matrix: fx.Int64, arg_pair_config: fx.Int64, arg_parity: fx.Int64,
         arg_p2p_comb_inp: fx.Int64, i32_max_m_blocks: fx.Int32,
         i32_grid_blocks: fx.Int32, i32_inter: fx.Int32, i32_hidden: fx.Int32, i32_kpad: fx.Int32,
-        i32_npad: fx.Int32, stream: fx.Stream):
+        i32_npad: fx.Int32, i32_rank: fx.Int32, stream: fx.Stream):
     # fmt: on
         num_n_blocks = i32_hidden // fx.Int32(BN)
         grid_x = i32_grid_blocks * num_n_blocks
@@ -875,23 +1188,16 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             arg_stids, arg_sweights, arg_trb, arg_expert_tile_end, arg_count_matrix,
             arg_pair_config, arg_parity,
             arg_p2p_comb_inp, i32_max_m_blocks, i32_inter,
-            i32_hidden, i32_kpad, i32_npad,
+            i32_hidden, i32_kpad, i32_npad, i32_rank,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
     return launch
 
 
-_G2_LAUNCH_CACHE = {}
-
-
 def _get_g2_launch(**compile_kw):
-    """Get-or-compile a fused-stage2 launcher for a full compile-param set (cached)."""
-    key = tuple(sorted(compile_kw.items()))
-    launch = _G2_LAUNCH_CACHE.get(key)
-    if launch is None:
-        launch = compile_mega_moe_stage2(**compile_kw)
-        _G2_LAUNCH_CACHE[key] = launch
-    return launch
+    """The launch handle of a fused-stage2 launcher for a full compile-param set
+    (compile_mega_moe_stage2.lazy): pass it to _run_compiled or _preload_compiled."""
+    return compile_mega_moe_stage2.lazy(**compile_kw)
 
 
 # fmt: off
@@ -908,7 +1214,7 @@ def run_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cu
     """Compile or reuse one fused Stage2 configuration and launch it."""
     launch_cu_num = min(cu_num, persist_cu) if persist and persist_cu > 0 else cu_num
     launch = _get_g2_launch(
-        model_dim=model_dim, inter_dim=inter_dim, experts=experts, topk=topk, rank=rank, npes=npes,
+        model_dim=model_dim, inter_dim=inter_dim, experts=experts, topk=topk, npes=npes,
         max_tok=max_tok, recv_cap=recv_cap, comb_inp_nbytes=comb_inp_nbytes, BM=BM, BN=BN, BK=BK,
         use_nt=use_nt, HIDDEN_MAX=HIDDEN_MAX, INTER_MAX=INTER_MAX, SBM=SBM, persist=persist,
         cu_num=launch_cu_num, g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
@@ -925,7 +1231,8 @@ def run_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cu
         launch, arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
         arg_max_expert_tiles, arg_stids, arg_sweights, arg_trb, arg_expert_tile_end,
         arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, fx.Int32(max_m_blocks),
-        fx.Int32(grid_blocks), fx.Int32(i32_inter), fx.Int32(i32_hidden), fx.Int32(0), fx.Int32(0), stream,
+        fx.Int32(grid_blocks), fx.Int32(i32_inter), fx.Int32(i32_hidden), fx.Int32(0), fx.Int32(0),
+        fx.Int32(rank), stream,
     )
 
 
@@ -943,7 +1250,7 @@ def preload_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, ar
     """Compile and load one fused Stage2 variant without dispatching it."""
     launch_cu_num = min(cu_num, persist_cu) if persist and persist_cu > 0 else cu_num
     launch = _get_g2_launch(
-        model_dim=model_dim, inter_dim=inter_dim, experts=experts, topk=topk, rank=rank, npes=npes,
+        model_dim=model_dim, inter_dim=inter_dim, experts=experts, topk=topk, npes=npes,
         max_tok=max_tok, recv_cap=recv_cap, comb_inp_nbytes=comb_inp_nbytes, BM=BM, BN=BN, BK=BK,
         use_nt=use_nt, HIDDEN_MAX=HIDDEN_MAX, INTER_MAX=INTER_MAX, SBM=SBM, persist=persist,
         cu_num=launch_cu_num, g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
@@ -961,5 +1268,6 @@ def preload_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, ar
         arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
         arg_max_expert_tiles, arg_stids, arg_sweights, arg_trb, arg_expert_tile_end,
         arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, fx.Int32(max_m_blocks),
-        fx.Int32(grid_blocks), fx.Int32(i32_inter), fx.Int32(i32_hidden), fx.Int32(0), fx.Int32(0), stream,
+        fx.Int32(grid_blocks), fx.Int32(i32_inter), fx.Int32(i32_hidden), fx.Int32(0), fx.Int32(0),
+        fx.Int32(rank), stream,
     )
