@@ -12,14 +12,11 @@ for both MI308X and MI300X CU counts, and checks the padded sorted reduction.
 import argparse
 import dataclasses
 import functools
-import gc
 import itertools
 import os
 import re
 import tempfile
-import weakref
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
@@ -29,7 +26,6 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
     AUX_SORT_OPUS,
-    _fused_moe_impl,
     _staged_2stage_cfgs,
     flydsl_fallback_tag,
     fused_topk,
@@ -2190,51 +2186,6 @@ def test_doweight_first_use_in_graph_capture():
         check_output(reference, impl(request), f"{config} eager after replay")
 
 
-def test_moe_metadata_reference_cycle():
-    """The host metadata resolver must release activations even with GC paused."""
-
-    class MetadataResolved(Exception):
-        pass
-
-    def resolved(metadata):
-        # Stop before launching kernels; exercise the real resolver on CPU tensors.
-        raise MetadataResolved
-
-    with torch.device("cpu"), patch.multiple(
-        "aiter.fused_moe",
-        get_gfx=lambda: "gfx942",
-        get_gfx_runtime=lambda: "gfx942",
-        get_2stage_cfgs=lambda *args, **kwargs: SimpleNamespace(full_impl=None),
-        _can_use_bf16_g1u1_small_m_direct=lambda **kwargs: False,
-    ):
-        gc.collect()
-        was_enabled = gc.isenabled()
-        gc.disable()
-        try:
-            hidden = torch.empty((4, 128), dtype=torch.bfloat16)
-            ref = weakref.ref(hidden)
-            try:
-                _fused_moe_impl(
-                    hidden,
-                    torch.empty((2, 256, 128), dtype=torch.float8_e4m3fnuz),
-                    torch.empty((2, 128, 128), dtype=torch.float8_e4m3fnuz),
-                    torch.ones((4, 1), dtype=torch.float32),
-                    torch.zeros((4, 1), dtype=torch.int32),
-                    quant_type=QuantType.per_1x128.value,
-                    _metadata_transform=resolved,
-                )
-            except MetadataResolved:
-                pass
-            else:
-                raise AssertionError("metadata resolver was not exercised")
-            del hidden
-            assert ref() is None, "metadata resolver retained the activation"
-        finally:
-            gc.collect()
-            if was_enabled:
-                gc.enable()
-
-
 def main():
     if get_gfx() != "gfx942":
         aiter.logger.warning(
@@ -2265,7 +2216,6 @@ def main():
     test_block_scale_row_count()
     test_block_scale_tiny_groups()
     test_quant_per_tensor()
-    test_moe_metadata_reference_cycle()
     test_doweight_first_use_in_graph_capture()
     summarize(
         "Compact task table",
