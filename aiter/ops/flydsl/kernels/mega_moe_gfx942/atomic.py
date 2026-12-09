@@ -5,13 +5,16 @@ they guard: global ones monotonic at agent scope (across the XCD L2s) or system 
 (another rank's memory), LDS ones at workgroup scope; "one-as" orders one address space.
 """
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr
 from flydsl.expr.typing import T
 
+from ..communication_ops_utils import _device_trap, hw_xcc_id, load_i32_global_agent
 from ..communication_ops_utils import atomic_add_global_at as _atomic_add_at
-from ..communication_ops_utils import hw_xcc_id, load_i32_global_agent
 from ..communication_ops_utils import load_i32_global_system as _sys_load_at
 from ..communication_ops_utils import (  # noqa: F401  (re-exported to the kernels)
     store_i32_global_system_monotonic as _sys_store_at,
@@ -20,6 +23,11 @@ from .hw import _sleep
 
 # spin_ge's polling load by scope
 _POLL = {"agent-one-as": load_i32_global_agent, "one-as": _sys_load_at}
+# Debug: AITER_MEGA_GFX942_SPIN_TIMEOUT_ITERS=N (default 0, off) makes every spin on
+# another workgroup or rank trap (s_trap 2) after N polls, so a call whose peer never
+# launched (one rank raised on the host) aborts instead of hanging. Read once per
+# process; the kernels built with it differ in IR, so FlyDSL caches them apart.
+SPIN_TIMEOUT_ITERS = int(os.environ.get("AITER_MEGA_GFX942_SPIN_TIMEOUT_ITERS", "0"))
 
 
 def _latomic_add(lds, idx, val):
@@ -38,12 +46,23 @@ def _inv_l1():
 @flyc.jit
 def spin_ge(addr, target, scope):
     """Poll the i32 at ``addr`` (monotonic at ``scope``) until it is >= ``target``, then
-    invalidate the L1 only: local memory lines are kept coherent by probes, where a
-    scoped acquire would also walk the L2 for non-local (MTYPE NC) lines."""
+    invalidate the L1 only: local memory, mapped MTYPE_RW (amdgpu.mtype_local=0, the
+    default), keeps its L2 lines coherent by probes, where a scoped acquire would also
+    walk the L2 for non-local (MTYPE NC) lines. SPIN_TIMEOUT_ITERS > 0: trap after that
+    many polls."""
     seen = _POLL[scope](addr)
-    while seen < target:
-        _sleep(2)
-        seen = _POLL[scope](addr)
+    if const_expr(SPIN_TIMEOUT_ITERS > 0):
+        polls = fx.Int32(0)
+        while seen < target:
+            polls = polls + fx.Int32(1)
+            if polls >= fx.Int32(SPIN_TIMEOUT_ITERS):
+                _device_trap()
+            _sleep(2)
+            seen = _POLL[scope](addr)
+    else:
+        while seen < target:
+            _sleep(2)
+            seen = _POLL[scope](addr)
     _inv_l1()
 
 

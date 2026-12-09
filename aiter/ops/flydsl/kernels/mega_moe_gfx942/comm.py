@@ -21,7 +21,14 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ..communication_ops_utils import load_i64_global
-from .atomic import _atomic_add_at, _latomic_add, _sys_load_at, _sys_store_at
+from .atomic import (
+    SPIN_TIMEOUT_ITERS,
+    _atomic_add_at,
+    _device_trap,
+    _latomic_add,
+    _sys_load_at,
+    _sys_store_at,
+)
 from .cvt import _quant_fp8
 from .hw import _sleep, _u, kernel_launcher
 from .mem import (
@@ -79,8 +86,18 @@ def hybrid_split(rows, tail_min, main_only):
 
 @flyc.jit
 def _flag_wait(addr, epoch):
-    while _sys_load_at(addr) != epoch:
-        _sleep(1)
+    if const_expr(SPIN_TIMEOUT_ITERS > 0):
+        polls = fx.Int32(0)
+        seen = _sys_load_at(addr)
+        while seen != epoch:
+            polls = polls + fx.Int32(1)
+            if polls >= fx.Int32(SPIN_TIMEOUT_ITERS):
+                _device_trap()
+            _sleep(1)
+            seen = _sys_load_at(addr)
+    else:
+        while _sys_load_at(addr) != epoch:
+            _sleep(1)
 
 
 def mega_quant_kernel(*, H, per_token=False):
