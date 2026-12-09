@@ -191,7 +191,7 @@ def _import_mori_comm():
 
 
 # Config / quant-path spec
-def resolve_spec(quant_key):
+def resolve_spec(quant_key, act="silu", situ_beta=4.0, situ_linear_beta=25.0):
     """How to prepare weights / quantize activations / call fused_moe for a quant
     key.
 
@@ -199,13 +199,25 @@ def resolve_spec(quant_key):
     picks the activation dtype of the grouped GEMM. The gfx1250 grouped MoE GEMM
     reads GUGU (gate/up row-interleaved) w1 only, so both ask for INTERLEAVE --
     a SEPARATED layout is rejected outright by ``fused_moe`` on this arch.
+    ``act`` picks the expert activation: silu, or situv2 with its two betas.
     """
     return {
         "key": quant_key,
         "aiter_qtype": QuantType.per_1x32,
         "gate_mode": GateMode.INTERLEAVE,
-        "activation": ActivationType.Silu,
+        "activation": _ACTIVATIONS[act],
+        "situ_beta": float(situ_beta),
+        "situ_linear_beta": float(situ_linear_beta),
     }
+
+
+_ACTIVATIONS = {"silu": ActivationType.Silu, "situv2": ActivationType.Situv2}
+
+
+def _situv2(gate, up, beta, linear_beta):
+    """SiTUv2 as ``aiter.fused_moe.situv2`` and the GEMM1 epilogue define it."""
+    gate_act = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+    return gate_act * (linear_beta * torch.tanh(up / linear_beta))
 
 
 # The dispatch wire, honoured by every configuration.
@@ -764,7 +776,13 @@ class RefModel:
 
     def _ffn(self, x, w1d, w2d):
         gate, up = (x @ w1d.t()).chunk(2, dim=-1)
-        return _silu_mul(gate, up, self.swiglu_limit) @ w2d.t()
+        if self.spec["activation"] == ActivationType.Situv2:
+            act = _situv2(
+                gate, up, self.spec["situ_beta"], self.spec["situ_linear_beta"]
+            )
+        else:
+            act = _silu_mul(gate, up, self.swiglu_limit)
+        return act @ w2d.t()
 
     def layer(self, x, ids, wts):
         """x [ct,H] fp32; ids/wts [ct,topk]. RMSNorm the input, then the routed
@@ -913,7 +931,15 @@ class DeviceMoEPipeline:
             uid,
             per_rank_vmm=MegaMoEGfx1250.required_vmm_bytes(recipe, geometry),
         )
-        self.mega = MegaMoEGfx1250.from_recipe(recipe, geometry, communicator=self.comm)
+        situ = {}
+        if self.spec["activation"] == ActivationType.Situv2:
+            situ = {
+                "situ_beta": self.spec["situ_beta"],
+                "situ_linear_beta": self.spec["situ_linear_beta"],
+            }
+        self.mega = MegaMoEGfx1250.from_recipe(
+            recipe, geometry, communicator=self.comm, **situ
+        )
         if self.fp8_shared_weights is not None:
             from aiter.ops.flydsl.shared_expert import SharedExperts
 
@@ -1520,7 +1546,9 @@ def main():
     # Set, not setdefault: the wire has to match this, so a stale environment
     # value would otherwise make -q a4w4_mxfp4 silently measure a8w4.
     os.environ["AITER_FORCE_A8W4"] = "0" if args.quant_type == "a4w4_mxfp4" else "1"
-    spec = resolve_spec(args.quant_type)
+    spec = resolve_spec(
+        args.quant_type, args.act, args.situ_beta, args.situ_linear_beta
+    )
     spec["dispatch_wire"] = resolve_dispatch_wire(args.dispatch_wire, args.quant_type)
 
     if get_gfx_runtime() != "gfx1250":
@@ -2006,6 +2034,23 @@ def _parse_args():
         default=0,
         help="shared experts fused into the MoE as a per-rank replica, the way "
         "ATOM's DP+EP path runs them (see the module docstring)",
+    )
+    p.add_argument(
+        "--act",
+        type=str.lower,
+        choices=sorted(_ACTIVATIONS),
+        default="silu",
+        help="expert activation: silu, or situv2 (Kimi-K3) with --situ_beta / "
+        "--situ_linear_beta",
+    )
+    p.add_argument(
+        "--situ_beta", type=float, default=4.0, help="SiTUv2 gate beta (Kimi-K3: 4)"
+    )
+    p.add_argument(
+        "--situ_linear_beta",
+        type=float,
+        default=25.0,
+        help="SiTUv2 up beta (Kimi-K3: 25)",
     )
     p.add_argument(
         "--swiglu_limit",
