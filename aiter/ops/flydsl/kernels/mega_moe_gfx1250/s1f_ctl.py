@@ -189,6 +189,16 @@ def read_s1f_mode() -> bool:
     return mode == "1"
 
 
+def gemm1_requant_disabled() -> bool:
+    """``AITER_FLYDSL_DISABLE_GEMM1_REQUANT``: the stage-1 kernel needs that epilogue."""
+    return os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_REQUANT", "0") not in (
+        "",
+        "0",
+        "false",
+        "False",
+    )
+
+
 def _s1f_cu_num() -> int:
     from aiter.jit.utils.chip_info import get_cu_num
 
@@ -443,12 +453,7 @@ class _Stage1Fusion:
         act = self.d.config.recipe.compute.activation
         if act not in (ActivationType.Silu, ActivationType.Swiglu):
             reasons.append(f"activation {act} is not supported")
-        if os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_REQUANT", "0") not in (
-            "",
-            "0",
-            "false",
-            "False",
-        ):
+        if gemm1_requant_disabled():
             reasons.append("needs the fused GEMM1 requant epilogue")
         self.other_ok = not reasons
         reasons += self.step_reasons(self.d._step)
