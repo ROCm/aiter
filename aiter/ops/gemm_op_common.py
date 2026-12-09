@@ -8,6 +8,34 @@ from aiter import logger
 
 from ..jit.core import compile_ops
 
+_TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
+
+
+def gemm_deterministic(deterministic: bool | None = None) -> bool:
+    """Whether a tuned GEMM must not accumulate K splits with atomics.
+
+    The tuned split-K rows of the CK per-token ``gemm_a8w8_CK`` and the ASM
+    ``gemm_a8w8_ASM`` and ``gemm_a8w8_blockscale_bpreshuffle`` kernels add their
+    partial sums into the bf16/fp16 output with atomics, so the result depends
+    on the order in which the K splits arrive. With this switch on those
+    dispatchers run the same kernel with one K split instead (no atomics, one
+    rounding), which is bit-reproducible.
+
+    ``deterministic`` wins when given. Otherwise ``AITER_GEMM_DETERMINISTIC``
+    (``1``/``true``/``yes``/``on`` turn it on, any other value turns it off)
+    wins over ``torch.use_deterministic_algorithms``. The switch is read at
+    dispatch time, so a HIP graph captured with it on replays the one-split
+    launch.
+    """
+    if deterministic is not None:
+        return bool(deterministic)
+    env = os.environ.get("AITER_GEMM_DETERMINISTIC")
+    if env is not None:
+        return env.strip().lower() in _TRUE_STRINGS
+    import torch
+
+    return torch.are_deterministic_algorithms_enabled()
+
 
 @functools.lru_cache(maxsize=32)
 def _tuned_shapes(tuned_file: str) -> dict:

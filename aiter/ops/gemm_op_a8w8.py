@@ -26,6 +26,7 @@ from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..ops.gemm_op_common import (
     find_padded_m_row,
+    gemm_deterministic,
     get_padded_m,
     mxscale_w_scale_block,
     warm_up_tuned_shape,
@@ -759,6 +760,7 @@ def gemm_a8w8_ASM(
     bias: Tensor,
     dtype=dtypes.bf16,
     check=False,
+    deterministic: bool | None = None,
 ):
     """
     Notes for use gemm_a8w8_ASM:
@@ -766,6 +768,10 @@ def gemm_a8w8_ASM(
         'weightshuffle = shuffle_weight(weight,layout=(32,16))'
     2. Use asm gemm must give bias, if not have bias, please give  \
         'bias=torch.zeros(n,dtype=dtypes.fp32,device='cuda')'
+    3. A tuned row with splitK > 1 adds its K splits into the output with
+        atomics, so its bits depend on the arrival order. ``deterministic``
+        (default: AITER_GEMM_DETERMINISTIC, then torch.use_deterministic_algorithms)
+        runs that kernel with one K split instead.
     """
     if check:
         assert dtype in [
@@ -799,6 +805,8 @@ def gemm_a8w8_ASM(
             bias is not None
         ), "Use asm gemm must give bias, please give a bias=torch.zeros(n,dtype=dtypes.fp32,device='cuda')"
         splitK = asm_config["splitK"]
+        if splitK > 1 and gemm_deterministic(deterministic):
+            splitK = 1
         kernelName = asm_config["kernelName"]
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
         return gemm_a8w8_asm(
@@ -816,7 +824,17 @@ def gemm_a8w8_CK(
     bias: Tensor | None = None,
     dtype: torch.dtype = dtypes.bf16,
     splitK: int | None = None,
+    deterministic: bool | None = None,
 ) -> Tensor:
+    """Per-token CK a8w8 GEMM. ``splitK`` is an exponent: KBatch = 2 ** splitK.
+
+    With KBatch > 1 the CK kernel rounds each K partial to the output dtype and
+    adds it into the output with atomics, which is order dependent and about
+    2.5x less accurate than one rounding. ``deterministic`` (default:
+    AITER_GEMM_DETERMINISTIC, then torch.use_deterministic_algorithms) runs the
+    same kernel with splitK = 0, whether ``splitK`` came from the tuned table
+    or from the caller.
+    """
     # assert dtype in [
     #     dtypes.bf16,
     #     dtypes.fp16,
@@ -834,6 +852,8 @@ def gemm_a8w8_CK(
             splitK = ck_config["splitK"]
         else:
             splitK = 0
+    if splitK > 0 and gemm_deterministic(deterministic):
+        splitK = 0
     Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
     try:
         return gemm_a8w8_ck(XQ, WQ, x_scale, w_scale, Y, bias, splitK)
@@ -1112,6 +1132,8 @@ def _gemm_a8w8_bpreshuffle_into(
     if config is not None:
         libtype = config["libtype"]
         splitK = int(config["splitK"])
+        if splitK > 0 and libtype in ("ck", "cktile") and gemm_deterministic():
+            splitK = 0
         if libtype == "ck":
             return gemm_a8w8_bpreshuffle_ck(XQ, WQ, x_scale, w_scale, Y, splitK)
         elif libtype == "cktile":
@@ -2367,6 +2389,9 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
         elif libtype == "asm":
             if dtype == dtypes.bf16:
                 splitK = config["splitK"]
+                if splitK > 1 and gemm_deterministic():
+                    # The asm kernel adds its K splits into Y with atomics.
+                    splitK = 1
                 return gemm_a8w8_blockscale_bpreshuffle_asm(
                     XQ, WQ, Y, x_scale, w_scale, splitK=splitK, kernelName=kernelName
                 )
