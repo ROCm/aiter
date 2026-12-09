@@ -519,6 +519,10 @@ class FusedStage1Knobs:
     # words, reads the tile's counters, row base and experts in one batch and the srcmap words that pick the tile
     # kind in a second, and the waves read the unit and its kind after one barrier instead of two.
     claim_batch: bool = False
+    # Large-input GEMM1 with claim_batch and xcd_n: thread 0 takes a tile's next claim (and its tile-order lookup)
+    # at the tile's end, before the loop head's drain of the tile's stores, so the claim's round trips overlap the
+    # drain; the stripe's publication still follows the drain. Same claims, same tiles: outputs unchanged bit for bit.
+    claim_pre: bool = False
     # Large-input GEMM1 with dedup_rows and a_async_lds: a tile's first K-step W1 / W1-scale loads go out ahead of
     # the prologue's last barrier. 1: before its row wait (the srcmap and row-stamp reads then return behind them);
     # 2 (with ascale_wide): after the A-scale loads are issued, under their wait, the LDS writes and the barrier.
@@ -685,6 +689,13 @@ class FusedStage2Knobs:
     # least skew_min_tiles m-tiles) walks m-tiles with 128-row units; every other rank's GEMM2 claims walk m-blocks
     # as with unit128 0 (uniform routing: the 128-row unit of a partly filled m-tile ends the launch later).
     unit128_gate: bool = False
+    # With unit128 1: a unit's close takes the next claim ahead and, when that m-tile's GEMM1 is complete, issues
+    # (after its drain barrier) what the next unit's prologue would: the m-tile's A scales and first A step (LDS
+    # copies), the first K-step's W2 and W2-scale words, its route rows and the peer bases (registers carried to the
+    # next unit). They land during the close RMW and the claim loop head, which skips the GEMM1 wait for that m-tile;
+    # the next unit's prologue then has nothing left in flight. Same values in the same places: the outputs are
+    # unchanged bit for bit.
+    unit128_pre: bool = False
     # Large-input fused kernel (scale_stage, epi_lean, route_i8, comb_tok_wait; top-k <= 6): the first ret_merge
     # routes (in slot order) of a token to one remote rank return as one row (0: off). Each such route's GEMM2 rows
     # are staged rank-locally as BF16; per n-block, the route whose unit lands last sums the staged rows, quantizes
@@ -2945,11 +2956,16 @@ def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
     """EP8 DeepSeek-V4-Pro A8W4 large-input GEMM1 pipe and schedule, measured on gfx950 (8 ranks, 16384 tokens a
     rank; uniform, zipf 1.0 and hot-expert routing; outputs unchanged bit for bit): K-half-major GEMM1 K-steps
     (khalf_pipe: no B drain and register copies at each step top) and the 16-m-tile xcd_n groups (xcd_n2: every W1
-    tile an XCD streams serves 8 or 16 of its m-tiles), on top of the EP8 V4.1-Flash prefill knobs.
+    tile an XCD streams serves 8 or 16 of its m-tiles), on top of the EP8 V4.1-Flash prefill knobs. GEMM1 takes a
+    tile's next claim before the loop head's drain (claim_pre), and each 128-row GEMM2 unit's close issues the next
+    unit's prologue loads (unit128_pre).
     """
     return replace(
         config,
-        fused_stage1=replace(config.fused_stage1, khalf_pipe=True, xcd_n2=True),
+        fused_stage1=replace(
+            config.fused_stage1, khalf_pipe=True, xcd_n2=True, claim_pre=True
+        ),
+        fused_stage2=replace(config.fused_stage2, unit128_pre=True),
     )
 
 

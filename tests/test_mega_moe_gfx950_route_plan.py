@@ -771,7 +771,8 @@ def test_ep8_h7168_fused_configs():
     knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
     of the 512-token runtime); at every large-input capacity their kernels take one hidden-7168 tune, with
     dedup rows, the xcd_n schedule (GEMM1 16-row tail folds, xcd_n, ordered_rows, skew_gate) and the 128-row GEMM2
-    units; V4-Pro's adds the GEMM1 pipe of _with_v4_pro_a8w4_gemm_pipe.
+    units; V4-Pro's adds the GEMM1 pipe, the early GEMM1 claim and the GEMM2 unit prologue prefetch of
+    _with_v4_pro_a8w4_gemm_pipe.
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
@@ -891,6 +892,8 @@ _LATE_KNOBS = (
     "order_tokens_max",
     "shared_fused_skew",
     "shared_comb_tile",
+    "unit128_pre",
+    "claim_pre",
     "stream_w",
     "free_launch",
     "early_counts",

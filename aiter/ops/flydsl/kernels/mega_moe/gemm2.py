@@ -880,58 +880,13 @@ def _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, base, load_next, m_rep, nacc, 
     return acc, b_next
 
 
-# fmt: off
-@flyc.jit
-def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_ascale, m_tile, n_block_idx, lane,
-    wave, *, ROWS, BN, NW, INTER, N_OUT, use_nt, experts_per_rank, as_lds_off, a_look=0, w_groups=0):
-# fmt: on
-    """GEMM2 of one ``ROWS``-row m-tile x one n-block with GEMM1's K-loop structure (gemm1.do_tile, async A copy).
-
-    The A rows of a K-step sit in one of two LDS buffers of ``ROWS`` x 256 bytes (async LDS copies, one step ahead);
-    the m-tile's A scales are copied once to LDS at ``as_lds_off``. A K-step is A-major: each (16-row group, 128-K
-    half) reads its A operand from LDS and runs it against every weight column group; the next step's weights are
-    loaded between the groups (the first ``w_groups`` of them, 0: all) and carried in the loop state with the
-    accumulators and the next step's scale words. ``a_look``: an A operand is read one group ahead of its use.
-    Issues the tile's first A copy and A-scale copy itself; returns the accumulators as ``[row group][column group]``.
-    """
-    M_REP = ROWS // 16
+def _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, *, BN, NW, INTER, N_OUT, use_nt):
+    """gemm2_compute_u128's weight loads of expert e and n-block n_block_idx: (load_ni(ni, kt), load_sb(kt))."""
     NACC = (BN // NW) // 16
-    assert M_REP % 2 == 0 and NACC % 2 == 0 and INTER % 256 == 0
-    NB_SC, NA_SC = NACC // 2, M_REP // 2
-    K_ITERS = INTER // 256
-    SLOT = ROWS * 256
-    assert as_lds_off >= 2 * SLOT
-    N_ACC = M_REP * NACC
-    B_END = N_ACC + NACC * 2
-    SB_END = B_END + NB_SC
+    NB_SC = NACC // 2
     kc = INTER // 256
     lane_div_16 = lane // 16
     lane_mod_16 = lane % 16
-    m_row = m_tile * fx.Int32(ROWS)
-    e = fx.Int32(rocdl.readfirstlane(T.i32, global_typed_ptr(arg_eids, T.i32)[m_tile]))
-    if const_expr(experts_per_rank != 0):
-        e = e % fx.Int32(experts_per_rank)
-    mfma = MfmaScaleGU(m_repeat=M_REP, num_acc_n=NACC, a_dtype="fp8")
-    a_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
-
-    def issue_a(slot, kt):
-        issue_a_load_lds_dt(arg_aq, lds_base_i32, slot, kt, m_row, wave, lane, True, 256, fx.Int32(INTER),
-            BM=ROWS, NW=NW, slot_rows=ROWS, atom=a_atom)
-
-    def a_load(mi, ksub, base):
-        row_off = base + (fx.Int32(mi * 16) + lane_mod_16) * fx.Int32(256)
-        mask = lds_swizzle_mask_f8(lane_mod_16, 256)
-        col0 = lane_div_16 * 16 + ksub * 128
-        lo = Vec(lds_vec_load(lds_base_i32, row_off + (col0 ^ mask), Vec.make_type(2, fx.Int64), fx.Int64, align=16))
-        hi = Vec(lds_vec_load(lds_base_i32, row_off + ((col0 + 64) ^ mask), Vec.make_type(2, fx.Int64), fx.Int64,
-            align=16))
-        return Vec.from_elements([lo[0], lo[1], hi[0], hi[1]], fx.Int64).bitcast(fx.Int32)
-
-    def load_sa(kt):
-        addr0 = fx.Int32(as_lds_off) + (kt * fx.Int32(64) + lane) * fx.Int32(4)
-        return [fx.Int32(lds_vec_load(lds_base_i32, addr0 + fx.Int32(kc * 256 * c), T.i32, T.i32))
-            for c in range_constexpr(NA_SC)]
-
     bq_buffer = ptr_buf_tensor(arg_bq, fx.Int32, unit_elems=4)
     bq_base_dw = [
         rocdl.readfirstlane(T.i32,
@@ -966,15 +921,128 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
             out.append(Vec(f.load())[0])
         return out
 
+    return load_ni, load_sb
+
+
+def u128_pf_words(BN, NW):
+    """i32 words of a gemm2_compute_u128 prefetch: the first step's weight halves, its weight-scale words and the
+    raw expert id."""
+    nacc = (BN // NW) // 16
+    return nacc * 2 * 4 + nacc // 2 + 1
+
+
+def _u128_pf_flat(b0, sb0, e_raw):
+    out = []
+    for ni_list in b0:
+        for h in ni_list:
+            out += [h[i] for i in range_constexpr(4)]
+    return out + list(sb0) + [e_raw]
+
+
+def gemm2_u128_prefetch(lds_base_i32, arg_bq, arg_bscale, arg_aq, arg_ascale, m_tile, n_block_idx, e_raw, lane, wave,
+    *, ROWS, BN, NW, INTER, N_OUT, use_nt, experts_per_rank, as_lds_off):
+    """What gemm2_compute_u128 issues ahead of its first K-step, for a later call with ``pre`` set: the m-tile's A
+    scales and first A step (LDS copies), and the first step's weights and weight scales of expert ``e_raw``
+    (% experts_per_rank) and n-block ``n_block_idx`` (returned as u128_pf_words(BN, NW) i32 words)."""
+    NACC = (BN // NW) // 16
+    m_row = m_tile * fx.Int32(ROWS)
+    a_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
+    issue_a_scale_lds_u128(arg_ascale, lds_base_i32, as_lds_off, m_row, wave, lane, INTER=INTER, NW=NW, rows=ROWS,
+        atom=a_atom)
+    issue_a_load_lds_dt(arg_aq, lds_base_i32, 0, fx.Int32(0), m_row, wave, lane, True, 256, fx.Int32(INTER),
+        BM=ROWS, NW=NW, slot_rows=ROWS, atom=a_atom)
+    e = e_raw % fx.Int32(experts_per_rank) if experts_per_rank != 0 else e_raw
+    load_ni, load_sb = _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, BN=BN, NW=NW, INTER=INTER,
+        N_OUT=N_OUT, use_nt=use_nt)
+    b0 = [load_ni(ni, fx.Int32(0)) for ni in range_constexpr(NACC)]
+    return _u128_pf_flat(b0, load_sb(fx.Int32(0)), e_raw)
+
+
+# fmt: off
+@flyc.jit
+def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_ascale, m_tile, n_block_idx, lane,
+    wave, *, ROWS, BN, NW, INTER, N_OUT, use_nt, experts_per_rank, as_lds_off, a_look=0, w_groups=0, pre=None):
+# fmt: on
+    """GEMM2 of one ``ROWS``-row m-tile x one n-block with GEMM1's K-loop structure (gemm1.do_tile, async A copy).
+
+    The A rows of a K-step sit in one of two LDS buffers of ``ROWS`` x 256 bytes (async LDS copies, one step ahead);
+    the m-tile's A scales are copied once to LDS at ``as_lds_off``. A K-step is A-major: each (16-row group, 128-K
+    half) reads its A operand from LDS and runs it against every weight column group; the next step's weights are
+    loaded between the groups (the first ``w_groups`` of them, 0: all) and carried in the loop state with the
+    accumulators and the next step's scale words. ``a_look``: an A operand is read one group ahead of its use.
+    Issues the tile's first A copy, A-scale copy and weight loads itself; ``pre = (flag, words)``: where the runtime
+    flag is set, gemm2_u128_prefetch issued them already and ``words`` (a Vec, its first u128_pf_words) is what it
+    returned. Returns the accumulators as ``[row group][column group]``.
+    """
+    M_REP = ROWS // 16
+    NACC = (BN // NW) // 16
+    assert M_REP % 2 == 0 and NACC % 2 == 0 and INTER % 256 == 0
+    NB_SC, NA_SC = NACC // 2, M_REP // 2
+    K_ITERS = INTER // 256
+    SLOT = ROWS * 256
+    assert as_lds_off >= 2 * SLOT
+    N_ACC = M_REP * NACC
+    B_END = N_ACC + NACC * 2
+    SB_END = B_END + NB_SC
+    kc = INTER // 256
+    lane_div_16 = lane // 16
+    lane_mod_16 = lane % 16
+    m_row = m_tile * fx.Int32(ROWS)
+    if const_expr(pre is None):
+        e = fx.Int32(rocdl.readfirstlane(T.i32, global_typed_ptr(arg_eids, T.i32)[m_tile]))
+    else:
+        PF_N = u128_pf_words(BN, NW)
+        e = fx.Int32(rocdl.readfirstlane(T.i32, pre[1][PF_N - 1]))
+        if pre[0] == fx.Int32(0):
+            e = fx.Int32(rocdl.readfirstlane(T.i32, global_typed_ptr(arg_eids, T.i32)[m_tile]))
+        e_raw = e
+    if const_expr(experts_per_rank != 0):
+        e = e % fx.Int32(experts_per_rank)
+    mfma = MfmaScaleGU(m_repeat=M_REP, num_acc_n=NACC, a_dtype="fp8")
+    a_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
+
+    def issue_a(slot, kt):
+        issue_a_load_lds_dt(arg_aq, lds_base_i32, slot, kt, m_row, wave, lane, True, 256, fx.Int32(INTER),
+            BM=ROWS, NW=NW, slot_rows=ROWS, atom=a_atom)
+
+    def a_load(mi, ksub, base):
+        row_off = base + (fx.Int32(mi * 16) + lane_mod_16) * fx.Int32(256)
+        mask = lds_swizzle_mask_f8(lane_mod_16, 256)
+        col0 = lane_div_16 * 16 + ksub * 128
+        lo = Vec(lds_vec_load(lds_base_i32, row_off + (col0 ^ mask), Vec.make_type(2, fx.Int64), fx.Int64, align=16))
+        hi = Vec(lds_vec_load(lds_base_i32, row_off + ((col0 + 64) ^ mask), Vec.make_type(2, fx.Int64), fx.Int64,
+            align=16))
+        return Vec.from_elements([lo[0], lo[1], hi[0], hi[1]], fx.Int64).bitcast(fx.Int32)
+
+    def load_sa(kt):
+        addr0 = fx.Int32(as_lds_off) + (kt * fx.Int32(64) + lane) * fx.Int32(4)
+        return [fx.Int32(lds_vec_load(lds_base_i32, addr0 + fx.Int32(kc * 256 * c), T.i32, T.i32))
+            for c in range_constexpr(NA_SC)]
+
+    load_ni, load_sb = _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, BN=BN, NW=NW, INTER=INTER,
+        N_OUT=N_OUT, use_nt=use_nt)
+
     def pipe(acc, b_prev, sa, sb, base, load_next):
         return _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, base, load_next, M_REP, NACC, a_look, w_groups)
 
     # Prologue: the A scales and the first A step; every wave's copies land before the first LDS read.
-    issue_a_scale_lds_u128(arg_ascale, lds_base_i32, as_lds_off, m_row, wave, lane, INTER=INTER, NW=NW, rows=ROWS,
-        atom=a_atom)
-    issue_a(0, fx.Int32(0))
-    b0 = [load_ni(ni, fx.Int32(0)) for ni in range_constexpr(NACC)]
-    sb0 = load_sb(fx.Int32(0))
+    if const_expr(pre is None):
+        issue_a_scale_lds_u128(arg_ascale, lds_base_i32, as_lds_off, m_row, wave, lane, INTER=INTER, NW=NW,
+            rows=ROWS, atom=a_atom)
+        issue_a(0, fx.Int32(0))
+        b0 = [load_ni(ni, fx.Int32(0)) for ni in range_constexpr(NACC)]
+        sb0 = load_sb(fx.Int32(0))
+    else:
+        pf = Vec.from_elements([fx.Int32(pre[1][i]) for i in range_constexpr(PF_N)], fx.Int32)
+        if pre[0] == fx.Int32(0):
+            issue_a_scale_lds_u128(arg_ascale, lds_base_i32, as_lds_off, m_row, wave, lane, INTER=INTER, NW=NW,
+                rows=ROWS, atom=a_atom)
+            issue_a(0, fx.Int32(0))
+            pf = Vec.from_elements(_u128_pf_flat([load_ni(ni, fx.Int32(0)) for ni in range_constexpr(NACC)],
+                load_sb(fx.Int32(0)), e_raw), fx.Int32)
+        b0 = [[Vec.from_elements([fx.Int32(pf[(ni * 2 + h) * 4 + i]) for i in range_constexpr(4)], fx.Int32)
+            for h in range_constexpr(2)] for ni in range_constexpr(NACC)]
+        sb0 = [fx.Int32(pf[NACC * 8 + g]) for g in range_constexpr(NB_SC)]
     # A full drain: leaving the weight loads in flight here (vmcnt NACC * 2 + NB_SC) gave wrong rows (the copies were
     # not all older than them in the emitted order).
     wait_lds_barrier(0)
