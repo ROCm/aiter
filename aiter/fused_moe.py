@@ -2594,10 +2594,10 @@ def supports_stage2_overrides(
     operands for ``metadata`` (from ``get_2stage_cfgs``) or for the inputs
     from ``fused_moe_prepare_stage2``. Nothing is run.
 
-    False for an MXMOE BM 16 row with an FP4 intermediate: its GEMM1 sorts
-    the routes itself, in no fixed order from one prepare to the next, so an
-    ``a2`` from another prepare (e.g. gathered across ranks) would not match
-    its rows."""
+    False for an MXMOE row sorted in blocks of 16: ``moe_sorting`` can sort
+    its routes with the fused aux sort, in no fixed order from one prepare to
+    the next (``_mxmoe_sort_order_varies``), so an ``a2`` from another prepare
+    (e.g. gathered across ranks) would not match its rows."""
     if isinstance(metadata, MoeStage2Inputs):
         return _captured_stage2_supports_overrides(metadata)
     if (
@@ -2614,8 +2614,8 @@ def supports_stage2_overrides(
     # epilogue, which no kind takes, reads them.
     if metadata.output_aux and kind != "mxmoe_v2":
         return False
-    if kind == "mxmoe_v2" and _mxmoe_sorts_in_gemm1(
-        metadata.stage2, metadata.fuse_quant == "fp4"
+    if kind == "mxmoe_v2" and _mxmoe_sort_order_varies(
+        metadata.stage2, metadata.block_m
     ):
         return False
     return kind is not None
@@ -2633,7 +2633,7 @@ def _captured_stage2_supports_overrides(inputs: "MoeStage2Inputs") -> bool:
         and (kwargs.get("reverse_sorted") is None or kind == "mxmoe_v2")
         and not (
             kind == "mxmoe_v2"
-            and _mxmoe_sorts_in_gemm1(inputs._stage2, inputs.a2.dtype != dtypes.fp8)
+            and _mxmoe_sort_order_varies(inputs._stage2, kwargs.get("block_m"))
         )
     )
 
@@ -2649,11 +2649,21 @@ def _scaled_dim(dim: int, cols: int, ref_cols: int) -> int:
     return dim * cols // ref_cols
 
 
-def _mxmoe_sorts_in_gemm1(stage2: Callable, fp4_intermediate: bool) -> bool:
-    """Whether an MXMOE stage2 follows a BM 16 GEMM1 with an FP4 output, which
-    sorts the routes itself (``_is_inline_sort_kname``)."""
+def _mxmoe_sort_block_m(stage2: Callable, block_m: int | None) -> int:
+    """The block an MXMOE stage2's routes are sorted in: its v2 GEMM2's
+    ``_sbm``, else the call's ``block_m``, which the wrapper then sorts with."""
     cfg = parse_flydsl_v2_gemm2_kernel(stage2.keywords["kernelName2"])
-    return fp4_intermediate and cfg["sort_block_m"] == 16
+    return int(cfg["sort_block_m"] or block_m or 0)
+
+
+def _mxmoe_sort_order_varies(stage2: Callable, block_m: int | None) -> bool:
+    """Whether an MXMOE stage2's routes can come sorted in another order from
+    one prepare to the next. Its rows are sorted by ``moe_sorting`` before
+    GEMM1; in blocks of 16 that can be the fused aux sort
+    (``_adaptive_moe_sort``, taken while the routed rows are few for the
+    experts, ``_aux_uses_opus``), whose order is not fixed, where the Opus
+    sort's is. (Every "mxmoe_v2" stage2 has an FP4 intermediate.)"""
+    return _mxmoe_sort_block_m(stage2, block_m) == 16
 
 
 def _mxmoe_a2_scale_shape(
@@ -2666,7 +2676,7 @@ def _mxmoe_a2_scale_shape(
     if _stage2_override_kind(stage2) != "mxmoe_v2" or inputs.a2_scale is None:
         return None
     kernel_name2 = stage2.keywords["kernelName2"]
-    block_m = parse_flydsl_v2_gemm2_kernel(kernel_name2)["sort_block_m"]
+    block_m = _mxmoe_sort_block_m(stage2, inputs._kwargs.get("block_m"))
     if not block_m:
         return None
     out_dtype = "fp8" if inputs.a2.dtype == dtypes.fp8 else "fp4"

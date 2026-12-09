@@ -6,6 +6,7 @@ experts (gfx950), and on the gfx942 block-scale (per_1x128) FP8 rows."""
 import csv
 import dataclasses
 import inspect
+import re
 
 import pytest
 import torch
@@ -684,6 +685,8 @@ def _m3_experts(
 
 @pytest.fixture(scope="module")
 def m3_experts():
+    # Built before the function-scoped arch check, as `experts` is.
+    _skip_unless("gfx950", "MXFP4 MoE requires gfx950")
     return _m3_experts(M3_INTER, 0)
 
 
@@ -801,6 +804,7 @@ def test_mxmoe_v2_replaced_w2_rows(m3_rows, m3_experts, per_slot):
     give the full output's bytes."""
     token = 4096
     full = fused_moe_run_stage2(_m3_inputs(m3_experts, token), per_slot=per_slot)
+    assert full.abs().sum() > 0
     halves = [
         fused_moe_run_stage2(
             _m3_inputs(m3_experts, token), per_slot=per_slot, w2=w2, w2_scale=scale
@@ -813,6 +817,8 @@ def test_mxmoe_v2_replaced_w2_rows(m3_rows, m3_experts, per_slot):
 def test_mxmoe_v2_replaced_a2(m3_rows, m3_experts):
     token = 4096
     inputs = _m3_inputs(m3_experts, token)
+    # Rows that come out zero anyway would not tell the replaced a2 was read.
+    assert fused_moe_run_stage2(inputs, per_slot=True).abs().sum() > 0
     zeros = torch.zeros_like(inputs.a2.view(torch.uint8)).view(inputs.a2.dtype)
     assert not fused_moe_run_stage2(inputs, per_slot=True, a2=zeros).any()
 
@@ -823,6 +829,7 @@ def test_mxmoe_v2_wider_a2(m3_rows, m3_experts):
     token = 4096
     wide_inputs = _m3_inputs(m3_experts, token)
     ref = fused_moe_run_stage2(wide_inputs, per_slot=True)
+    assert ref.abs().sum() > 0
     w2, w2_scale = m3_experts["w2"]
     out = fused_moe_run_stage2(
         _m3_inputs(_m3_experts(M3_INTER // 2, 1), token),
@@ -870,10 +877,10 @@ def test_mxmoe_v2_atomic_per_slot_rows(pin_m3_rows, m3_experts):
 
 
 def test_mxmoe_v2_bm16_rows_take_no_overrides(pin_m3_rows, m3_experts):
-    """A BM 16 MXMOE row (aiter's MiniMax-M3 decode pair, FP4 intermediate)
-    sorts the routes inside its GEMM1, in no fixed order from one prepare to
-    the next, so an a2 from another prepare would not match its rows: it
-    takes no overrides, and runs as before without them."""
+    """A BM 16 MXMOE row (aiter's MiniMax-M3 decode pair): ``moe_sorting``
+    can sort its routes with the fused aux sort, in no fixed order from one
+    prepare to the next, so an a2 from another prepare would not match its
+    rows: it takes no overrides, and runs as before without them."""
     pin_m3_rows((16, 16, M3_G1_BM16, M3_G2_BM16))
     inputs = _m3_inputs(m3_experts, 13, M3_G2_BM16, quant_dtype_a=dtypes.fp4x2)
     assert not supports_stage2_overrides(inputs)
@@ -937,12 +944,23 @@ GLM288_ROW = (
 )
 
 
-def test_mxmoe_v2_wider_a2_below_1024(pin_m3_rows):
+def _without_sbm(row: tuple) -> tuple:
+    """The row with its v2 GEMM2 named without ``_sbm``: still valid, the
+    wrapper then sorts with the row's block_m, as here."""
+    name = re.sub(r"_sbm\d+", "", row[3])
+    assert name != row[3]
+    return (*row[:3], name)
+
+
+@pytest.mark.parametrize(
+    "row", [GLM288_ROW, _without_sbm(GLM288_ROW)], ids=["sbm32", "no_sbm"]
+)
+def test_mxmoe_v2_wider_a2_below_1024(pin_m3_rows, row):
     """Below an intermediate of 1024 the MXMOE GEMM1's a2_scale has rows that
     depend on the width: an a2 twice as wide (512) with its a2_scale and w2,
     run on the 256-wide experts' inputs, gives the wider experts' per-slot
-    rows bitwise; with the narrow a2_scale it is refused."""
-    row = GLM288_ROW
+    rows bitwise; with the narrow a2_scale it is refused. Also with the
+    GEMM2 named without ``_sbm``."""
     token = row[0]
     pin_m3_rows(row, shape=GLM288, inters=(256, 512))
     kw = {"kernel_name2": row[3], "quant_dtype_a": dtypes.fp4x2, "shape": GLM288}
@@ -951,6 +969,7 @@ def test_mxmoe_v2_wider_a2_below_1024(pin_m3_rows):
     narrow_inputs = _m3_inputs(_m3_experts(256, 6, GLM288), token, **kw)
     assert wide_inputs.a2_scale.shape[0] != narrow_inputs.a2_scale.shape[0]
     ref = fused_moe_run_stage2(wide_inputs, per_slot=True)
+    assert ref.abs().sum() > 0
     w2, w2_scale = wide["w2"]
     replaced = {"w2": w2, "w2_scale": w2_scale, "a2": wide_inputs.a2}
     out = fused_moe_run_stage2(
@@ -991,8 +1010,12 @@ M3_SHARD_ROW = (
 
 @pytest.mark.parametrize(
     "shape, row, shard",
-    [(GLM288, GLM288_ROW, 256), (M3, M3_SHARD_ROW, 384)],
-    ids=["glm288_2x256", "m3_2x384"],
+    [
+        (GLM288, GLM288_ROW, 256),
+        (M3, M3_SHARD_ROW, 384),
+        (M3, _without_sbm(M3_SHARD_ROW), 384),
+    ],
+    ids=["glm288_2x256", "m3_2x384", "m3_2x384_no_sbm"],
 )
 def test_mxmoe_v2_split_intermediate_gather(pin_m3_rows, shape, row, shard):
     """TP2 below an intermediate of 1024: each rank prepares with its half.
@@ -1053,6 +1076,8 @@ def test_mxmoe_v2_split_intermediate_gather(pin_m3_rows, shape, row, shard):
 
 @pytest.fixture(scope="module")
 def glm_experts():
+    # Built before the function-scoped arch check, as `experts` is.
+    _skip_unless("gfx950", "MXFP4 MoE requires gfx950")
     return _m3_experts(GLM.inter, 3, GLM)
 
 
