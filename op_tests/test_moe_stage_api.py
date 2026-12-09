@@ -4,7 +4,9 @@
 experts (gfx950), and on the gfx942 block-scale (per_1x128) FP8 rows."""
 
 import dataclasses
+import gc
 import inspect
+import weakref
 
 import pytest
 import torch
@@ -126,6 +128,33 @@ def _check(ref: torch.Tensor, out: torch.Tensor, exact: bool = False):
         assert torch.equal(ref, out)
     else:
         torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_call_leaves_no_reference_cycle(experts, staged):
+    """A call's tensors are freed as soon as the caller drops them, with the
+    cyclic gc off: a closure of the call that named itself would keep them
+    alive until the next gc pass, which a server may not run for many steps."""
+    x, topk_weights, topk_ids = _routes(2048)
+    kwargs = _kwargs(experts)
+    gc.collect()
+    gc.disable()
+    try:
+        if staged:
+            try:
+                out = fused_moe_prepare_stage2(
+                    x, topk_weight=topk_weights, topk_ids=topk_ids, **kwargs
+                )
+            except RuntimeError:
+                pytest.skip("selected config has no separate stage2")
+            refs = [weakref.ref(x), weakref.ref(out.a2)]
+        else:
+            out = fused_moe(x, topk_weight=topk_weights, topk_ids=topk_ids, **kwargs)
+            refs = [weakref.ref(x), weakref.ref(out)]
+        del x, out
+        assert [r() is None for r in refs] == [True] * len(refs)
+    finally:
+        gc.enable()
 
 
 @pytest.mark.parametrize("token", [256, 2048])

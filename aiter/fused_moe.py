@@ -1427,54 +1427,57 @@ def _fused_moe_impl(
     )
 
     def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
-        metadata = (resolve or get_2stage_cfgs)(
-            get_padded_M(config_M),
-            model_dim,
-            inter_dim,
-            E,
-            config_topk,
-            dtype,
-            q_dtype_a,
-            q_dtype_w,
-            quant_type,
-            isG1U1,
-            activation,
-            doweight_stage1,
-            hidden_pad,
-            intermediate_pad,
-            isShuffled,
-            gate_mode,
-            is_ep=expert_mask is not None,
-            has_stage1_bias=bias1 is not None,
-            has_stage2_bias=bias2 is not None,
-            situ_beta=config_situ_beta,
-            situ_linear_beta=config_situ_linear_beta,
-            swiglu_limit=swiglu_limit,
-            opus_weights_shuffled=getattr(w1, "is_shuffled", False)
-            and getattr(w2, "is_shuffled", False),
-            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-            config_file=_metadata_config_file,
-            _disable_inline_sort=disable_inline_sort,
-            _exclude_mxmoe=exclude_mxmoe,
-            q_dtype_a2=quant_dtype_a2,
-            input_dtype=hidden_states.dtype,
-            has_stage2_scatter=stage2_scatter is not None,
-            has_activation_scales=a1_scale is not None or a2_scale is not None,
-            _has_input_activation_scales=a1_scale is not None,
-            has_num_local_tokens=num_local_tokens is not None,
-            has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
-            block_size_M=block_size_M,
-        )
-        if (
-            _stage2_override is not None
-            and metadata.full_impl is not None
-            and resolve is None
-        ):
+        # A loop, not a recursive call: a closure naming itself is a reference
+        # cycle, which keeps this call's tensors alive until the next gc pass.
+        while True:
+            metadata = (resolve or get_2stage_cfgs)(
+                get_padded_M(config_M),
+                model_dim,
+                inter_dim,
+                E,
+                config_topk,
+                dtype,
+                q_dtype_a,
+                q_dtype_w,
+                quant_type,
+                isG1U1,
+                activation,
+                doweight_stage1,
+                hidden_pad,
+                intermediate_pad,
+                isShuffled,
+                gate_mode,
+                is_ep=expert_mask is not None,
+                has_stage1_bias=bias1 is not None,
+                has_stage2_bias=bias2 is not None,
+                situ_beta=config_situ_beta,
+                situ_linear_beta=config_situ_linear_beta,
+                swiglu_limit=swiglu_limit,
+                opus_weights_shuffled=getattr(w1, "is_shuffled", False)
+                and getattr(w2, "is_shuffled", False),
+                gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+                config_file=_metadata_config_file,
+                _disable_inline_sort=disable_inline_sort,
+                _exclude_mxmoe=exclude_mxmoe,
+                q_dtype_a2=quant_dtype_a2,
+                input_dtype=hidden_states.dtype,
+                has_stage2_scatter=stage2_scatter is not None,
+                has_activation_scales=a1_scale is not None or a2_scale is not None,
+                _has_input_activation_scales=a1_scale is not None,
+                has_num_local_tokens=num_local_tokens is not None,
+                has_global_scale=w1_global_scale is not None
+                or w2_global_scale is not None,
+                block_size_M=block_size_M,
+            )
+            if (
+                _stage2_override is None
+                or metadata.full_impl is None
+                or resolve is not None
+            ):
+                break
             # A staged call cannot run a whole-MoE row: ask for the two-stage
             # config such a row gives it, if it has one.
-            return _resolve_metadata(
-                disable_inline_sort, exclude_mxmoe, _staged_2stage_cfgs
-            )
+            resolve = _staged_2stage_cfgs
         return (
             metadata if _metadata_transform is None else _metadata_transform(metadata)
         )
