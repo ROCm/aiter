@@ -111,8 +111,8 @@ class MegaMoEGfx942:
     instances). main and the hybrid path add every rank's rows into the output with
     BF16 atomics in no fixed order, so their output is not bitwise reproducible from
     run to run; small_M sums a token's rows in slot order and is. It holds the main path,
-    the hybrid path (``hybrid.py``; not with ``large_m_enabled=False``, MegaMoEV2's
-    switch, which also turns ``route_policy.hybrid`` off; None: built) and small_M up
+    the hybrid path (``hybrid.py``; not with ``large_m_enabled=False``, which also
+    turns ``route_policy.hybrid`` off; None: built) and small_M up
     to max(``small_m_mtprs``) tokens per rank (none by default). ``route`` picks
     small_M, the hybrid path where ``route_policy.hybrid``, and the main path where the
     counts or max_tokens make ``route_policy.hybrid_main_only`` (a hybrid call there
@@ -340,16 +340,8 @@ class MegaMoEGfx942:
     @property
     def large_m_available(self):
         """Whether the hybrid path, which runs large_M's tasks, is built
-        (``large_m_enabled``)."""
+        (``large_m_enabled``), as MegaMoEV2's large-input route."""
         return self._hybrid is not None
-
-    def set_large_m_enabled(self, enabled):
-        """MegaMoEV2's switch, the same on every rank: False keeps large_M's tasks out
-        of the following calls (``route_policy.hybrid`` off: their hybrid calls run on
-        the main path), True lets the hybrid path back in."""
-        if enabled and self._hybrid is None:
-            raise RuntimeError("the hybrid path is not built (large_m_enabled=False)")
-        self.route_policy = dataclasses.replace(self.route_policy, hybrid=bool(enabled))
 
     def route(self, counts=None, *, max_tokens=None, prequant=False):
         """The path (``routes.SMALL_M``, ``MAIN`` or ``HYBRID``)

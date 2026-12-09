@@ -197,8 +197,10 @@ def gateup_task_emitter(
         def acc_values(m_slice, n_slice):
             values = Vec(accum[None, acc_index(m_slice, n_slice)].load())
             if const_expr(a1_token):
+                # the row scale times the channel factor first, as main's epilogue:
+                # the accumulator times the factor alone can pass FP32's range
                 return [
-                    values[e] * factors[n_slice][e] * row_scales[m_slice]
+                    values[e] * (factors[n_slice][e] * row_scales[m_slice])
                     for e in range_constexpr(4)
                 ]
             return [values[e] * factors[n_slice][e] for e in range_constexpr(4)]

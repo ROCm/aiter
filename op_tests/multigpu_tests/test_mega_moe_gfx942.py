@@ -567,8 +567,8 @@ def test_nan_rows_in_partial_large_task():
 def test_small_m_below_one_m_tile(weights):
     """small_m_mtprs=(1,): 8 rows of fixed slots per expert, less than one m-tile of
     the small kernel (64 rows), round up to the m-tile. One token per rank. The
-    instance is built with large_m_enabled=False (MegaMoEV2's switch): it holds no
-    hybrid path, runs calls without counts on main and refuses the hybrid path."""
+    instance is built with large_m_enabled=False: it holds no hybrid path, runs calls
+    without counts on main and refuses the hybrid path."""
     rank = _STATE["rank"]
     mega = _layer(rank, weights, 1, small_mtpr=1, large_m=False)
     assert not mega.large_m_available and not mega.route_policy.hybrid
@@ -578,15 +578,12 @@ def test_small_m_below_one_m_tile(weights):
     inputs = _make_inputs(tokens, rank, seed)
     stale = _make_inputs(tokens, rank, seed + 1, padding=False)
     _run_paths(tokens, ["small"], inputs, stale, False, {}, layers={"full": mega})
-    for error, call in (
-        (ValueError, lambda: mega.forward(*inputs, route="hybrid")),
-        (RuntimeError, lambda: mega.set_large_m_enabled(True)),
-    ):
-        try:
-            call()
-        except error:
-            continue
-        raise AssertionError(f"large_m_enabled=False: no {error.__name__}")
+    try:
+        mega.forward(*inputs, route="hybrid")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("large_m_enabled=False: the hybrid path ran")
 
 
 def test_small_m_tiny_boundary():
@@ -638,18 +635,32 @@ def test_tiny_activations(weights):
     way so that the output is ordinary: gemm1 outputs of about 2^-121 (w1 2^64 times
     smaller, w2 2^120 times larger) on every path, and x 2^123 times smaller (w1 2^123
     times larger) on the paths whose x quant is this layer's (main and small_M; the
-    ``pq`` paths take aiter's per_1x128 or per_Token quant)."""
+    ``pq`` paths take aiter's per_1x128 or per_Token quant). Then x 2^105 times smaller
+    and w1 2^122 times larger on rows routed to the first experts, whose many rows the
+    hybrid path runs as large_M tasks: GEMM1's accumulators times the channel factors
+    (about 2^115) alone pass FP32's range, the scaled outputs (about 2^21) do not, so
+    an epilogue must apply the x scales with them, not after them. There x is +-1 or
+    +-1/2 times 2^-105, which both x quants take to FP8 exactly: past the clamp, an
+    output whose sign FP8 rounding flipped would jump."""
     rank, layers = _STATE["rank"], _STATE["layers"]
-    tokens = WORLD_TOKENS[WORLD][0]
+    few = WORLD_TOKENS[WORLD][0]
     every = ["main", "main pq", "hybrid", "hybrid pq", "small"]
-    cases = ((0, -64, 120, every), (-123, 123, 0, ["main", "small"]))
-    for x_gain, w1_gain, w2_gain, paths in cases:
+    first = (SMALL_MTPR,) * WORLD
+    cases = (
+        (0, -64, 120, every, few, "uniform", False),
+        (-123, 123, 0, ["main", "small"], few, "uniform", False),
+        (-105, 122, 0, ["main", "hybrid"], first, "first_experts", True),
+    )
+    for x_gain, w1_gain, w2_gain, paths, tokens, routing, exact in cases:
         scaled = _scaled_weights(weights, w1_gain, w2_gain)
         for mega in layers.values():
             mega.bind_weights(*scaled)
         seed = _STATE["case"] = _STATE.get("case", 0) + 2
-        x, wts, ids = _make_inputs(tokens, rank, seed)
+        x, wts, ids = _make_inputs(tokens, rank, seed, routing)
         stale = list(_make_inputs(tokens, rank, seed + 1, padding=False))
+        if exact:
+            # the NaN row stays NaN
+            x = (torch.sign(x) * torch.where(x.abs() < 0.67, 0.5, 1.0)).to(x.dtype)
         x, stale[0] = x * 2.0**x_gain, stale[0] * 2.0**x_gain
         gains = (w1_gain, w2_gain)
         _run_paths(tokens, paths, (x, wts, ids), stale, False, {}, gains=gains)
@@ -841,10 +852,9 @@ def test_routes():
     rank or up to ``hybrid_main_max`` rows there (main tasks only); a rank without rows
     counts its padding row; it takes every threshold but small_max by keyword only. An
     instance picks no small_M for forward_prequant, runs the hybrid path without counts
-    (main where the policy has no hybrid, as after set_large_m_enabled(False)), refuses
-    counts that are not one per rank within max_tok_per_rank, and takes its layer's
-    measured policy, the nearest one's (other experts per rank) or its device's
-    default."""
+    (main where the policy has no hybrid), refuses counts that are not one per rank
+    within max_tok_per_rank, and takes its layer's measured policy, the nearest one's
+    (other experts per rank) or its device's default."""
     import dataclasses
 
     from aiter.ops.flydsl.kernels.mega_moe_gfx942 import routes
@@ -909,14 +919,7 @@ def test_routes():
         assert mega.route() == main and mega.route([MTPR] + idle) == main
     finally:
         mega.route_policy = kept
-    # MegaMoEV2's switch: False keeps the hybrid path out, True lets it back in
-    assert mega.large_m_available
-    mega.set_large_m_enabled(False)
-    try:
-        assert mega.route() == main and not mega.route_policy.hybrid
-    finally:
-        mega.set_large_m_enabled(True)
-    assert mega.route_policy == kept and mega.route() == hybrid
+    assert mega.large_m_available and mega.route() == hybrid
     for counts, kwargs in (
         ([1] * (WORLD - 1), {}),
         ([-1] + idle, {}),
