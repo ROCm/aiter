@@ -129,31 +129,19 @@ def _bound_gemm_exe(fused: bool, constexprs: tuple):
     return launch
 
 
-# One AOT cache per launcher: the plain and the fused GEMM ABIs and the
-# reduction. Each launcher's constexprs are its key.
-# What the launchers below are built from, besides this file.
-_AOT_SOURCES = [
-    "gemm_a8w8_mxfp8_8wave.py",
-    "gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py",
-    "kernels/gemm",
-    "kernels/mfma_preshuffle_pipeline.py",
-    "kernels/communication_ops_utils.py",
-]
-
-
-@aot_factory("mxscale_preshuffle_gemm", sources=_AOT_SOURCES)
+@aot_factory("mxscale_preshuffle_gemm")
 @functools.cache
 def _gemm_launcher(constexprs: tuple):
     return _bound_gemm_exe(False, constexprs)
 
 
-@aot_factory("mxscale_preshuffle_gemm_fused", sources=_AOT_SOURCES)
+@aot_factory("mxscale_preshuffle_gemm_fused")
 @functools.cache
 def _gemm_fused_launcher(constexprs: tuple):
     return _bound_gemm_exe(True, constexprs)
 
 
-@aot_factory("mxscale_preshuffle_splitk_reduce", sources=_AOT_SOURCES)
+@aot_factory("mxscale_preshuffle_splitk_reduce")
 @functools.cache
 def _bound_reduce_exe(split_k: int, out_dtype: str, strided: bool):
     """``_reduce_exe()`` with its Constexprs bound; see ``_bound_gemm_exe``."""
@@ -617,7 +605,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
         # buffer sizes): that call runs the heuristic tile like any other non-4-wave call.
         if (
             Out.dtype == torch.bfloat16
-            and w_scale_block == "1x32"
+            and w_scale_block in ("1x32", "32x32")
             and fits_4wave(int(XQ.shape[0]), int(WQ.shape[0]), int(XQ.shape[1]))
         ):
             from .gemm_a8w8_mxfp8_4wave import run_gemm_a8w8_mxfp8_4wave
@@ -625,7 +613,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
             return run_gemm_a8w8_mxfp8_4wave(
                 XQ, WQ, x_scale, w_scale, Out, kernel_name, w_scale_block
             )
-        # The 4-wave kernel writes bf16, reads 1x32 w_scales only and takes the shapes of
+        # The 4-wave kernel writes bf16, reads 1x32 / 32x32 w_scales and takes the shapes of
         # ``fits_shape``; any other call runs the mxpsh heuristic tile for this (tuned)
         # shape instead.
         kernel_name = None
