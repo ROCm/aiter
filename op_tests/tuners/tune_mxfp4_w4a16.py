@@ -58,6 +58,7 @@ from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     validate_config,
 )
 from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16 as kernel
+from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16_prefetch as kernel_prefetch
 from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import repacked
 from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_run
 
@@ -72,6 +73,7 @@ _GEOMETRY = {
     "left_in_registers": (True, False),
     "right_in_registers": (False, True),
     "b_lds_mode": B_LDS_MODES,
+    "lds_buffers": (1,),
 }
 _EXHAUSTIVE_GEOMETRY = _GEOMETRY | {"wave_groups_m": (1,)}
 _SCHEDULE = {
@@ -193,6 +195,9 @@ def _parse_space(overrides):
         elif name in ("left_cache_modifier", "right_cache_modifier"):
             if any(value not in range(8) for value in values):
                 raise ValueError(f"{name} requires a three-bit gfx11 modifier")
+        elif name == "lds_buffers":
+            if any(value not in (1, 2) for value in values):
+                raise ValueError("lds_buffers takes 1 or 2")
         elif any(value not in (_GEOMETRY | _SCHEDULE)[name] for value in values):
             raise ValueError(f"Unsupported values for {name}: {values}")
         axes[name] = values
@@ -707,7 +712,7 @@ def _trial(shape, problem, prepared, config, args, best_us):
         # after the graph is done to bound memory during long sweeps.
         launch = kernel.launch_mxfp4_w4a16
         getattr(launch, "_cf_by_specialization", {}).pop(
-            (a.device, shape, config, False), None
+            (a.device, shape, config, False, prepared.split_nibbles), None
         )
         _release_artifacts(launch)
         gemm._eager_workspace.cache_clear()
@@ -730,7 +735,7 @@ def _release_artifacts(launch):
 def _prebuild(shape, config):
     m, n, k = shape
     device = torch.device("meta")
-    launch = kernel.launch_mxfp4_w4a16
+    launch = kernel_prefetch.launch_mxfp4_w4a16 if config.b_decode_prefetch else kernel.launch_mxfp4_w4a16
     try:
         validate_config(config, shape)
         # Match the launch ABI of flydsl_gemm_mxfp4_w4a16 with metadata only.
@@ -752,7 +757,12 @@ def _prebuild(shape, config):
             *shape,
             *config.kernel_args(),
             False,
+            k % kernel.MX_BLOCK_K == 0,
             fx.Stream(0),
+            config.serpentine_traversal,
+            config.two_accumulator_reduction,
+            *((True,) if config.b_decode_prefetch else ()),
+            *((config.column_shift_per_row,) if config.column_shift_per_row else ()),
         )
     except (DSLCompileError, ExternalLLVMError) as error:
         return _failure("compile_error", error)
@@ -1124,7 +1134,7 @@ def _sweep(args, device, identity, writer, handle, history, worker, builders):
 def _write_winners(path, winners):
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    if any(set(values) != set(_CONFIG_FIELDS) for values in rows.values()):
+    if any(not config_module._valid_tuned_fields(values) for values in rows.values()):
         raise ValueError(f"{path}: use a fresh selector JSON for the word-major kernel")
     rows.update(winners)
     with NamedTemporaryFile(

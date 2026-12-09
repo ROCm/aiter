@@ -17,7 +17,10 @@ from aiter.ops.flydsl import (
 )
 from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     B_LDS_MODES,
+    _heuristic_config,
+    _read_transfer_ranges,
     _read_tuned_configs,
+    _transfer_config,
     select_mxfp4_w4a16_config,
     validate_config,
 )
@@ -52,10 +55,27 @@ def test_select_qwen_config(n, k):
         assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 40) is config
         assert select_mxfp4_w4a16_config("gfx1151", m, n, k, 32) is not config
 
-    # Both an unmatched M and an unmatched CU count use legal fallback configs.
-    fallback = select_mxfp4_w4a16_config("gfx1151", 3, n, k, 40)
-    assert fallback is validate_config(fallback, (3, n, k))
-    assert all(fallback is not config for config in rows.values())
+    ends, anchors = _read_transfer_ranges("gfx1151")[n, k]
+    assert ends[-1] == 8191
+    assert all(start < end for start, end in zip(ends, ends[1:]))
+    for start, end, anchor in zip((1, *ends), ends, anchors):
+        assert anchor == 0 or anchor in rows
+        for m in (start + 1, end):
+            if m in rows or m > end:
+                continue
+            shape = (m, n, k)
+            selected = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
+            expected = (
+                _transfer_config(rows[anchor], shape)
+                if anchor else _heuristic_config(*shape, 40)
+            )
+            assert selected == expected
+            assert select_mxfp4_w4a16_config("gfx1151", *shape, 32) == _heuristic_config(*shape, 32)
+
+
+def test_unknown_projection_uses_heuristic():
+    shape = (83, 3072, 2048)
+    assert select_mxfp4_w4a16_config("gfx1151", *shape, 40) == _heuristic_config(*shape, 40)
 
 
 def test_prepare_odd_n():
@@ -70,6 +90,15 @@ def test_prepare_odd_n():
         [[4, 0, 0, 0], [9, 0, 0, 0], [14, 0, 0, 0]],
     ]
     assert prepared.scales.tolist() == [[1, 2, 3]]
+
+
+def test_prepare_split_nibbles():
+    packed = torch.tensor([[0x10, 0x32, 0x54, 0x76] * 4], dtype=torch.uint8)
+    prepared = prepare_gemm_mxfp4_w4a16_weight(
+        packed, torch.tensor([[127]], dtype=torch.uint8)
+    )
+    assert prepared.split_nibbles
+    assert prepared.packed.tolist() == [[[0x40, 0x51, 0x62, 0x73]]] * 4
 
 
 def _inputs(m, n, k):
@@ -109,10 +138,15 @@ def test_dense_gemm(m, n, k):
 
 
 @_GFX1151
-def test_split_k_graph_replays():
-    shape = (3, 33, 70)
+@pytest.mark.parametrize("k,lds_buffers", [(70, 1), (224, 2)])
+def test_split_k_graph_replays(k, lds_buffers):
+    shape = (3, 33, k)
     a, prepared, reference = _inputs(*shape)
-    config = replace(select_mxfp4_w4a16_config("gfx1151", *shape, 40), split_k=4)
+    config = replace(
+        select_mxfp4_w4a16_config("gfx1151", *shape, 40),
+        split_k=4,
+        lds_buffers=lds_buffers,
+    )
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graphs = []
@@ -153,6 +187,27 @@ def test_cooperative_lds_layouts(b_lds_mode, k):
         left_in_registers=False,
         split_k=2,
         b_lds_mode=b_lds_mode,
+    )
+    actual = flydsl_gemm_mxfp4_w4a16(a, prepared, config=config)
+    torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
+
+
+@_GFX1151
+@pytest.mark.parametrize("k_unroll,right_in_registers", [(1, False), (2, True)])
+def test_double_buffered_repacked(k_unroll, right_in_registers):
+    shape = (33, 67, 224)
+    a, prepared, reference = _inputs(*shape)
+    config = replace(
+        select_mxfp4_w4a16_config("gfx1151", *shape, 40),
+        group_tile_m=32,
+        group_tile_n=64,
+        stage_k=32,
+        waves_per_group_n=4,
+        split_k=2,
+        k_unroll=k_unroll,
+        left_in_registers=False,
+        right_in_registers=right_in_registers,
+        lds_buffers=2,
     )
     actual = flydsl_gemm_mxfp4_w4a16(a, prepared, config=config)
     torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
