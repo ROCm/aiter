@@ -483,11 +483,13 @@ class MegaMoeTPBigM:
                     8 * need * 4, dtype=torch.int32, device=self.device
                 )
             os_ = [sum(sizes[:i]) for i in range(len(sizes))]
+            # (pinned, non-blocking: a batch size first seen while serving must not sync
+            # the host)
             c = self.chunks_t[T] = torch.tensor(
                 [[o, s] for o, s in zip(os_, sizes)],
                 dtype=torch.int32,
-                device=self.device,
-            )
+                pin_memory=True,
+            ).to(self.device, non_blocking=True)
         return c
 
     def set_weights(self, w1, w1_scale, w2, w2_scale, shared=None):

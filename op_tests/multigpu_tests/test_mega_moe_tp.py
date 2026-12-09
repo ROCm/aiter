@@ -28,6 +28,7 @@ import torch.distributed as dist
 import aiter
 from aiter import dtypes
 from aiter.fused_moe import torch_moe_stage1, torch_moe_stage2
+from aiter.jit.core import AITER_CONFIG_MEGA_MOE_TP_BIGM, AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.mega_moe_tp.sp_rs_norm import SpRsNorm
 from aiter.ops.flydsl.mega_moe_tp import (
@@ -71,6 +72,8 @@ MODELS = {
     "dsv4": ModelShape("dsv4", 7168, 3072, 384, 6, aiter.ActivationType.Silu),
     "kimi3": ModelShape("kimi3", 3584, 3072, 896, 16, aiter.ActivationType.Situv2),
     "m3": ModelShape("m3", 6144, 3072, 129, 5, aiter.ActivationType.Swiglu),
+    # Qwen3.8-Flash-Next at vLLM's padded TP2 width: inter 640 stored as 2 x 384
+    "qwen38fn": ModelShape("qwen38fn", 2560, 768, 513, 11, aiter.ActivationType.Silu),
 }
 
 
@@ -596,6 +599,70 @@ def case_bigm(shape, wt, ctx, S, mode, comm="fp8"):
     layer.close()
     layer.close()
     return worst
+
+
+def case_bigm_int4(shape, wt, ctx, S, mode):
+    """(ar, int8 comm) the int4 rows a tuned row selects: E4 (the reduce-scatter), + YG4 (the
+    y gather), + Q16 (both in QuickReduce INT4's code). E4 and E4+YG4+Q16 (the tuned
+    rows) within RTOL; E4+YG4 with the bf16 scale per 32 within 1.5 RTOL (no tuned row
+    takes it: about 0.116 at the qwen38fn / m3 / glm5 shapes). Each option changes the
+    output, and Q16 is more accurate than the bf16 scale per 32."""
+    pad = 64
+    if mode != "ar":
+        return "skipped (ar only)"
+    if max_local(mode, shape, wt) < pad:
+        return "skipped (max_local_tokens < 64)"
+    t = pad * ctx.world
+    c = make_case(shape, wt, ctx, mode, t, "random", SEED + t)
+    env = "AITER_CONFIG_MEGA_MOE_TP_BIGM"
+    with open(AITER_CONFIG_MEGA_MOE_TP_BIGM) as f:
+        header = f.readline()
+    outs, errs = [], []
+    for opts in (("E4",), ("E4", "YG4"), ("E4", "YG4", "Q16")):
+        layer = new_layer(
+            shape, wt, ctx, mode, max_local(mode, shape, wt), "int8", bigm_min_tokens=t
+        )
+        if not layer.bigm_m:
+            layer.close()
+            return "skipped (no big-M path)"
+        big = layer.bigm()
+        row = ";".join(f"AITER_BIGM_{o}=1" for o in opts)
+        path = f"/tmp/mega_moe_tp_bigm_int4_{os.getpid()}.csv"
+        with open(path, "w") as f:
+            f.write(header)
+            f.write(
+                f"{get_gfx_runtime()},{big.cu},{big.H},{big.I},{big.NE},{big.K1},{big.tp},"
+                f"{t},1,{row},,,,ar_int8\n"
+            )
+        old = os.environ.get(env)
+        os.environ[env] = path
+        # (the config file of an env name is resolved once per process)
+        AITER_CONFIGS.get_config_file.cache_clear()
+        try:
+            got = dict(layer.bigm_plan(t // ctx.world)[1])
+            if any(
+                (got.get(f"AITER_BIGM_{o}") == "1") != (o in opts)
+                for o in ("E4", "YG4", "Q16")
+            ):
+                raise CaseFailure(f"{row}: the plan's options are {got}")
+            out = torch.empty_like(c.ref, dtype=dtypes.bf16)
+            tol = 1.5 * RTOL if opts == ("E4", "YG4") else RTOL
+            errs.append(check(call(layer, c, out=out), c, tol, row))
+            outs.append(out)
+        finally:
+            if old is None:
+                os.environ.pop(env)
+            else:
+                os.environ[env] = old
+            AITER_CONFIGS.get_config_file.cache_clear()
+            os.unlink(path)
+            layer.close()
+    for a, b, what in ((0, 1, "YG4"), (1, 2, "Q16")):
+        if torch.equal(outs[a], outs[b]):
+            raise CaseFailure(f"{what} did not change the output")
+    if not errs[2] < errs[1]:
+        raise CaseFailure(f"Q16 rel_l2 {errs[2]:.4f} >= the bf16 scale's {errs[1]:.4f}")
+    return max(errs[0], errs[2])
 
 
 def case_shared(shape, wt, ctx, S, mode):
@@ -1256,6 +1323,7 @@ CASES = {
     "big-M": case_bigm,
     "big-M bf16 comm": lambda *a: case_bigm(*a, comm="bf16"),
     "big-M int8 comm": lambda *a: case_bigm(*a, comm="int8"),
+    "big-M int4 rows": case_bigm_int4,
     "MXFP8 shared expert": case_shared,
     "a16w4 / auto": case_a16,
     "bf16 comm few tokens": case_bf16comm,
