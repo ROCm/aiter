@@ -310,9 +310,11 @@ def _topk_decode_filter(
     GMAX: gl.constexpr,
     NSL: gl.constexpr,
     VEC: gl.constexpr,
+    GATE: gl.constexpr,
+    SEG: gl.constexpr,
     num_warps: gl.constexpr,
 ):
-    """Launch 1 of rows longer than CAP // 2: block j of row r keeps its span's keys above the row's sample threshold T."""
+    """Launch 1 of rows longer than GATE: block j of row r keeps its span's keys above the row's sample threshold T."""
     W: gl.constexpr = num_warps
     ROWS: gl.constexpr = 32 * W
     LX: gl.constexpr = gl.BlockedLayout([CH // ROWS], [32], [W], [0])
@@ -323,7 +325,7 @@ def _topk_decode_filter(
         gl.maximum(gl.load(seq_ptr + r // next_n) - next_n + r % next_n + 1, 0), width
     )
     GE = gl.minimum(G, gl.cdiv(L, CHMIN))
-    if (L > CAP // 2) & (j < GE):
+    if (L > GATE) & (j < GE):
         row = logits_ptr + r.to(gl.int64) * stride0
         span = gl.cdiv(gl.cdiv(L, GE), 4) * 4
         cs = gl.multiple_of(j * span, 4)
@@ -344,7 +346,7 @@ def _topk_decode_filter(
             T = _sample_threshold(row, L, K, 4096, hist, sm)
         else:
             T = _sample_threshold(row, L, K, 8192, hist, sm)
-        # a block's first SEGS candidates go to the row's slots (a power-of-two share of NSL), the rest to its segment
+        # a block's first candidates go to the row's slots (a power-of-two share of NSL), the rest to its segment
         ls = (
             NSL.bit_length()
             - 1
@@ -354,7 +356,7 @@ def _topk_decode_filter(
         )
         sb = slot_ptr + r.to(gl.int64) * NSL + (j << ls)
         blk = (r * G + j).to(gl.int64)
-        cb = cand_ptr + blk * (CAP // 4)
+        cb = cand_ptr + blk * SEG
         tb = tie_ptr + blk * K
         ngt = L * 0
         neq = L * 0
@@ -381,7 +383,7 @@ def _topk_decode_filter(
                 gp - (1 << ls),
                 mask=((c & 0xFFFF) != 0)
                 & (gp >= (1 << ls))
-                & (gp - (1 << ls) < CAP // 4),
+                & (gp - (1 << ls) < SEG),
             )
             gl.amd.gfx1250.buffer_store(offs, tb, ep, mask=(c > 0xFFFF) & (ep < K))
             tot = gl.sum(c, axis=0)

@@ -42,7 +42,7 @@ def _logits(dist, rows, width, g):
     return x
 
 
-# one case a path: FlyDSL one launch (sample, crowded waves, missed sample), copy, one block, split rows (slots, overflow), k-th ties, exact passes, sorted rows
+# one case a path: FlyDSL one launch (sample, crowded waves, missed sample), copy, radix, split rows (slots, overflow), k-th ties, exact passes, sorted rows
 @pytest.mark.parametrize(
     "dist,rows,width,next_n",
     [
@@ -79,5 +79,27 @@ def test_topk_decode_gluon(dist, rows, width, next_n):
     out_i = torch.full_like(ref_i, -7)
     out_v = torch.full_like(ref_v, 7.0)
     top_k_per_row_decode_gluon(x, next_n, lens, out_i, K, values=out_v)
+    assert torch.equal(out_i, ref_i)
+    assert torch.equal(out_v.view(torch.int32), ref_v.view(torch.int32))
+
+
+# vLLM's width (max_model_len) with rows on either side of the one-launch limit
+@pytest.mark.parametrize("dist", ["random", "all_equal", "window"])
+def test_topk_decode_gluon_wide(dist):
+    g = torch.Generator(device="cuda").manual_seed(1)
+    x = _logits(dist, 8, 1 << 20, g)
+    lens = torch.tensor(
+        [32768, 32769, 1000, 300000, 1 << 20, 2048, 40000, 32767],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    ref_i = torch.empty((8, K), dtype=torch.int32, device="cuda")
+    ref_v = torch.empty((8, K), dtype=torch.float32, device="cuda")
+    top_k_per_row_decode(
+        x, 1, lens, ref_i, 8, x.stride(0), 1, K, stable=True, values=ref_v
+    )
+    out_i = torch.full_like(ref_i, -7)
+    out_v = torch.full_like(ref_v, 7.0)
+    top_k_per_row_decode_gluon(x, 1, lens, out_i, K, values=out_v)
     assert torch.equal(out_i, ref_i)
     assert torch.equal(out_v.view(torch.int32), ref_v.view(torch.int32))
