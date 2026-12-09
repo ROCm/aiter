@@ -1305,8 +1305,43 @@ def _grouped_a8w4_tdm_moe(
         # The gemm1 kernel writes fp8 payload to `a2_payload` (passed as
         # `out` / arg_c) and preshuffled e8m0 scale to `a2_scale` (passed via
         # quant_scale / arg_quant_scale).
+    _c12 = None
+    if _fuse_quant and os.environ.get("AITER_MOE_CLUSTER12", "0") == "1":
+        from aiter.ops.flydsl.moe_cluster12 import cluster12_config
+
+        _c12 = cluster12_config(
+            token_num=token_num,
+            N1=two_inter,
+            K1=model_dim,
+            N2=model_dim,
+            K2=inter_dim,
+            tile_m=tile_m,
+            tile_m2=tile_m2,
+            m_warp=m_warp,
+            m_warp2=m_warp2,
+            wmma_rep2=wmma_rep2,
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            cluster_m2=cluster_m2,
+            cluster_n2=cluster_n2,
+            persistent_workers=persistent_workers,
+            persistent_workers2=persistent_workers2,
+            a_row_map=_a_row_map,
+            row_major_ascale=_row_major_ascale,
+            tdm_as_in_prologue=tdm_as_in_prologue,
+            a_is_fp4=_a_is_fp4,
+            disallowed=(
+                enable_ep_scatter
+                or _compact
+                or _is_ep
+                or shared is not None
+                or _b1 is not None
+                or _b2 is not None
+                or kernel_bench_callable is not None
+            ),
+        )
     _f12 = None
-    if _fuse_quant and os.environ.get("AITER_MOE_FUSED12", "0") == "1":
+    if _c12 is None and _fuse_quant and os.environ.get("AITER_MOE_FUSED12", "0") == "1":
         from aiter.ops.flydsl.moe_fused12 import (
             fused12_eligible,
             fused12_overrides,
@@ -1348,7 +1383,44 @@ def _grouped_a8w4_tdm_moe(
             )
         ):
             _f12 = _f12_w2
-    if _f12 is not None:
+    if _c12 is not None:
+        from aiter.ops.flydsl.moe_cluster12 import flydsl_moe_cluster12_a8w4
+
+        grouped_out = torch.empty(
+            (1, contiguous_m, model_dim), dtype=dtype, device=device
+        )
+        flydsl_moe_cluster12_a8w4(
+            grouped_out,
+            a1_payload,
+            w1_u8,
+            a1_scale,
+            w1s_i32,
+            a2_payload,
+            a2_scale,
+            _grouped_weight_uint8(w2),
+            w2_scale.reshape(-1).view(torch.int32),
+            psum,
+            n_experts=E,
+            contiguous_m=contiguous_m,
+            N1=two_inter,
+            K1=model_dim,
+            N2=model_dim,
+            K2=inter_dim,
+            out_is_f16=out_is_f16,
+            a_is_fp4=_a_is_fp4,
+            stage1_act=stage1_act,
+            swiglu_limit=sl,
+            quant_wmma_rep=wmma_rep2,
+            next_stage_prefetch=next_stage_prefetch,
+            tdm_b_th=tdm_b_th,
+            lds_soa_load_interleave=lds_soa_load_interleave,
+            rolled_drain=rolled_drain,
+            max_routes=int(token_num) * int(topk),
+            **_c12,
+            **_situ_kw,
+        )
+        _f12 = True  # skip unfused s2 below
+    elif _f12 is not None:
         from aiter.ops.flydsl.moe_fused12 import flydsl_moe_fused12_a8w4
 
         grouped_out = torch.empty(
