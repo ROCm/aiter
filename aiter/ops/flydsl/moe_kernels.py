@@ -2264,7 +2264,8 @@ def _flydsl_moe_stage1_impl(
         # The kernel walks K in whole tile_k tiles (klen // tile_k), so a K tail
         # would be dropped: zero-pad X and the preshuffled W1 to the next tile
         # (fp8 byte 0x00 is 0.0). Not cached: the cache key is the data pointer,
-        # which a new weight can reuse.
+        # which a new weight can reuse. Copying the entire W1 tensor for
+        # every call can dominate latency for small batches.
         _k_delta = tile_k - model_dim % tile_k
         a = _mxscale_zero_pad_last(a, _k_delta)
         w1 = _mxscale_pad_weight_k(
