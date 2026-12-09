@@ -136,8 +136,8 @@ def gemm_a16w16_(
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
             Only None lets a kernel plugin run the call.
         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
-        add_residual (bool): [gluon only] Y += X @ W^T in fp32 (one rounding); needs y,
-            no bias/activation, and a bandwidth_bound or compute_bound_cluster config.
+        add_residual (bool): [gluon only] Y += X @ W^T in fp32 (one rounding); needs y
+            and no bias/activation.
 
     Returns:
         torch.Tensor: Output with shape (M, N) or (NUM_KSPLIT, M, N) if skip_reduce=True.
@@ -572,11 +572,6 @@ def _gemm_a16w16_native(
             "B2B_WMMA": config.get("B2B_WMMA", 0),
             "TDM_STORE": config.get("TDM_STORE", 0),
         }
-
-        assert not add_residual or (
-            kernel_type in ("bandwidth_bound", "compute_bound_cluster")
-            and not bw_options["TDM_STORE"]
-        ), f"add_residual has no {kernel_type} (TDM_STORE={bw_options['TDM_STORE']}) epilogue"
 
         num_k_tiles = triton.cdiv(K, BLOCK_K)
         _MIN_BUFFERS = {
