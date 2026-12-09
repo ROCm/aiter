@@ -634,6 +634,9 @@ def _forward_k3_640(
     h_padded = heads_blocks * block_h
     if kv_splits is None:
         kv_splits = plan_splits
+    # A second wave per workgroup gathers half of each tile and computes half
+    # of PV (same bits): twice the gathers in flight, while the waves fit.
+    num_warps = 2 if 2 * num_queries * heads_blocks * kv_splits <= 4 * get_num_sms() else 1
     if kv_splits == 1:
         part_m = part_l = part_acc = out
         pm_strides, pa_strides = (0, 0, 0), (0, 0, 0, 0)
@@ -689,7 +692,7 @@ def _forward_k3_640(
         LAZY_TH=_K3_LAZY_TH,
         IDENT_ROWS=blk_rows == block_size,
         REQ_TOPK=req_topk is not None,
-        num_warps=1,
+        num_warps=num_warps,
         q_pe_ptr=q_pe,
         qpe_stride_t=0 if q_pe is None else q_pe.stride(0),
         qpe_stride_h=0 if q_pe is None else q_pe.stride(1),
@@ -701,7 +704,9 @@ def _forward_k3_640(
         return (out, lse) if return_lse else out
     if skip_reduce:
         return part_acc[:, :kv_splits], part_m[:, :kv_splits], part_l[:, :kv_splits]
-    _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads)](
+    red_split = 2 if num_queries <= 16 else 1  # small T: more, shorter loads
+    red_d = nope // red_split
+    _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, red_split)](
         part_m,
         part_l,
         part_acc,
@@ -719,14 +724,14 @@ def _forward_k3_640(
         nope,
         s_pad,
         BLOCK_H=1,
-        BLOCK_D=nope,
+        BLOCK_D=red_d,
         BLOCK_K=block_k,
         HAS_EXTRA=False,
         lse_ptr=lse,
         HAS_LSE=return_lse,
         ALL_SPLITS=True,
         live_splits=kv_splits,
-        num_warps=4 if s_pad >= 16 else 1,
+        num_warps=max(1, min(4 if s_pad >= 16 else 1, red_d // 32)),
         waves_per_eu=4,
     )
     return (out, lse) if return_lse else out
