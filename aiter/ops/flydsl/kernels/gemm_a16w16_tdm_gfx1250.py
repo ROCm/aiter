@@ -827,7 +827,11 @@ def build_gemm_gfx1250(
                     + col_start
                     + col
                 )
-                if row_start + block_m <= m and col_start + block_n <= n:
+                # Per vector, not per tile: a tile reaching past M (each tile
+                # when decode M is under block_m) still stores whole vectors
+                # for its rows inside M. Element stores made such tiles 6-23%
+                # slower (M 48-60 on 64-row tiles, M 68-116 on 128-row tiles).
+                if row_start + row < m and col_start + col + out_vec_elems <= n:
                     output_values = values.to(out_dtype)
                     if const_expr(has_bias):
                         bias_values = fx.ptr_load(
