@@ -129,6 +129,15 @@ def _run_draft(args, rank, world, device):
     ref_w = pack[4:]
     layout = (moe.world_size, moe.epr, moe.model_dim, moe.inter_dim)
     fused = layout in mega_moe_config.SMALL_M_ONLY_LAYOUTS
+    # The largest small-input runtime the production default builds at this capacity (1024 on EP8 from
+    # --mtpr 1024): fails when the constructor stops building the layout's default capacities.
+    want_small = max(
+        mega_moe_config.small_m_mtprs_for(
+            moe.mtpr,
+            mega_moe_config.default_small_m_mtprs(*layout),
+            max_mtpr=mega_moe_config.small_m_max_mtpr(*layout),
+        )
+    )
     staged_quant = {e.config.p2p_quant for e in moe._bundle_plan.entries}
     aligned = any(e.config.stage2.aligned_pair for e in moe._bundle_plan.entries)
     small_rows = {
@@ -142,7 +151,7 @@ def _run_draft(args, rank, world, device):
         and not aligned
         and moe._large_m is None
         and (
-            small_rows == {True}
+            small_rows == {True} and moe.small_m_mtpr == want_small
             if fused
             else (small_rows == set() and moe.small_m_mtpr == 0)
         )
@@ -151,7 +160,7 @@ def _run_draft(args, rank, world, device):
         "BF16RET",
         ok,
         f"layout={layout} mtpr={moe.mtpr} staged_p2p_quant={sorted(staged_quant)} aligned_pair={aligned} "
-        f"small_m_mtpr={moe.small_m_mtpr} small_m_bf16_rows_always={sorted(small_rows)} "
+        f"small_m_mtpr={moe.small_m_mtpr} (want {want_small if fused else 0}) small_m_bf16_rows_always={sorted(small_rows)} "
         f"large_m={moe._large_m is not None}",
     )
     fp8, _ = _instance(
