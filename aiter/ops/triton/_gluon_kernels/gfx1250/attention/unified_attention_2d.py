@@ -2864,8 +2864,8 @@ def attention_loop_fp8_folded(
     per-row offset carries it.  The running sum L is scaled by the same 256 (the sink term at entry, then
     the row sums of the scaled P), so acc / L and the split-KV partials are unchanged.  P * 256 <= 256 <
     448 (e4m3 max).  bf16 P: identical to variant 2.
-    On draft-base1111 (where variant 2 multiplied P by 256 before the cast) this was 10-17% faster per call
-    for gpt-oss-120B 70k prefill (fp8, BLOCK_M 256), with identical error.
+    Variant 2 casts P without the scale. With BLOCK_M 256 and NUM_BUFFERS 3, this variant was 8-15% faster
+    than variant 2 on gfx1250 for gpt-oss-120B 16k prefill chunks (fp8), with a lower error.
 
     Pipeline (unchanged from LOOP_VARIANT 2):
     Per iter (one WMMA + one softmax slice per stage):
