@@ -25,6 +25,7 @@ from aiter.ops import gemm_a8w8_qkv_front as front
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
 from aiter.ops.quant import per_group_quant_hip
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight
+from aiter.test_common import checkAllclose
 
 torch.set_default_device("cuda")
 N, K, NB = 2560, 6144, 64
@@ -716,8 +717,16 @@ def test_chain_shuffled_activation_is_bitwise_row(m):
         )  # fmt: skip
         torch.cuda.synchronize()
         outs.append(chain.outputs())
-    for a, b in zip(*outs):
-        assert torch.equal(a, b)
+    for name, a, b in zip(("q", "index q", "kv", "index k"), *outs):
+        # bitwise: the bytes as fp32 integers, so a NaN byte pattern compares too
+        err = checkAllclose(
+            a.view(torch.uint8).to(dtypes.fp32),
+            b.view(torch.uint8).to(dtypes.fp32),
+            rtol=0,
+            atol=0,
+            msg=f"shuffled vs row {name}, m={m}",
+        )
+        assert err == 0, f"{name}: {err:.2%} of bytes differ"
 
 
 @needs_gfx950
