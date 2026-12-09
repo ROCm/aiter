@@ -17,6 +17,7 @@ import torch
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
+from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
 from ..dispatch import kernel_names, overrides
@@ -127,6 +128,44 @@ def _require_shuffled_gfx950_fp8(gfx, q_dtype_w, q_type, weights_shuffled):
             "gfx950 fp8 CK MoE reads the shuffle_weight() layout on "
             "both w1 and w2; unshuffled per_Tensor and per_Token "
             "weights are unsupported"
+        )
+
+
+def _require_bf16_layout_gfx950(
+    gfx,
+    cu_num,
+    dtype,
+    q_dtype_a,
+    q_dtype_w,
+    q_type,
+    use_g1u1,
+    weights_shuffled,
+    gate_mode,
+    gate_up_interleave,
+):
+    # Every route of a g1u1 bf16 QuantType.No call (CK 2-stage, FlyDSL a16w16)
+    # reads w1 as [gate rows; up rows] in the shuffle_weight() layout, and none
+    # of them looks at gate_mode. weights_shuffled is the both-weights flag, as
+    # in _require_shuffled_gfx950_fp8.
+    if not (
+        gfx == "gfx950"
+        and cu_num == 256
+        and dtype == dtypes.bf16
+        and q_dtype_a == dtypes.bf16
+        and q_dtype_w == dtypes.bf16
+        and q_type == QuantType.No
+        and use_g1u1
+    ):
+        return
+    if not weights_shuffled:
+        raise RuntimeError(
+            "gfx950 bf16 QuantType.No MoE reads the shuffle_weight() layout on "
+            "both w1 and w2; unshuffled weights are unsupported"
+        )
+    if GateMode(gate_mode) != GateMode.SEPARATED or gate_up_interleave is True:
+        raise RuntimeError(
+            "gfx950 bf16 QuantType.No MoE reads w1 as separated gate / up rows; "
+            "interleaved gate/up weights are unsupported"
         )
 
 

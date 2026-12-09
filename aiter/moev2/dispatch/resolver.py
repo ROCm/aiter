@@ -32,7 +32,7 @@ from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swigl
 from ..execute.metadata import AsmMoeMode, MOEMetadata
 from ..segments.asm import _retarget_asm_activation, stage2_block_m
 from ..segments.base import NO_OPTIONS, Params, UntunedFallback
-from ..segments.ck import _require_shuffled_gfx950_fp8
+from ..segments.ck import _require_bf16_layout_gfx950, _require_shuffled_gfx950_fp8
 from ..segments.defaults import (
     BLOCK_SIZE_M,
     default_block_m,
@@ -485,6 +485,19 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             explain.append(line)
 
     note(f"problem: {problem}")
+    # Legacy raises this before the tuned lookup, so no line is logged yet.
+    _require_bf16_layout_gfx950(
+        problem.arch,
+        problem.cu_num,
+        problem.out_dtype,
+        problem.act_in.dtype,
+        problem.w1.dtype,
+        problem.quant_type,
+        problem.layout.g1u1,
+        problem.fully_shuffled,
+        problem.gate_mode,
+        problem.layout.gate_up_interleave,
+    )
     plans, rejected = feasible_plans(problem, segments)
     note(f"feasible structures ({len(plans)}):")
     for i, structure in enumerate(plans, 1):

@@ -86,7 +86,11 @@ from aiter.moev2.segments.asm import (  # noqa: F401
     asm_stage1,
     fused_moe_1stage,
 )
-from aiter.moev2.segments.ck import _require_shuffled_gfx950_fp8, ck_moe_stage1
+from aiter.moev2.segments.ck import (
+    _require_bf16_layout_gfx950,
+    _require_shuffled_gfx950_fp8,
+    ck_moe_stage1,
+)
 from aiter.moev2.segments.ck_tile import (  # noqa: F401
     _cktile_gemm1_k_batch,
     _is_cktile_mxfp4_stage2_name,
@@ -3129,6 +3133,18 @@ def get_2stage_cfgs(
             cfg_2stages_by_file[tune_file] = active_cfg_2stages
     cu_num = get_cu_num()
     gfx = get_gfx_runtime()
+    _require_bf16_layout_gfx950(
+        gfx,
+        cu_num,
+        dtype,
+        q_dtype_a,
+        q_dtype_w,
+        q_type,
+        use_g1u1,
+        is_shuffled if opus_weights_shuffled is None else opus_weights_shuffled,
+        gate_mode,
+        gate_up_interleave,
+    )
     keys = (
         gfx,
         cu_num,

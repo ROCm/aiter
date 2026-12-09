@@ -778,20 +778,56 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
         {"token": 128, "gfx": "gfx942"},
         {"token": 128, "cu_num": 128},
         {"token": 128, "activation": ActivationType.Gelu},
-        {"token": 128, "gate_mode": "interleave"},
-        {"token": 128, "gate_up_interleave": True},
     ],
     ids=[
         "block-size",
         "gfx942",
         "128cu",
         "gelu",
-        "interleave-mode",
-        "interleave-tag",
     ],
 )
 def test_a16w16_default_stays_on_ck(monkeypatch, overrides):
     metadata = _a16w16_default(monkeypatch, **overrides)
+    assert _stage1(metadata) is ck_moe_stage1
+
+
+# No route of a g1u1 bf16 QuantType.No call reads unshuffled weights or
+# interleaved gate / up rows: CK 2-stage and the FlyDSL a16w16 kernels return a
+# wrong result for both, so the call is refused.
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"is_shuffled": False, "opus_weights_shuffled": False}, "shuffle_weight"),
+        ({"is_shuffled": True, "opus_weights_shuffled": False}, "both w1 and w2"),
+        ({"gate_mode": "interleave"}, "interleaved"),
+        ({"gate_up_interleave": True}, "interleaved"),
+    ],
+    ids=["unshuffled", "half-shuffled", "interleave-mode", "interleave-tag"],
+)
+@pytest.mark.parametrize("activation", [ActivationType.Silu, ActivationType.Gelu])
+@pytest.mark.parametrize("token", [128, 2048])
+def test_a16w16_gfx950_rejects_unreadable_weight_layout(
+    monkeypatch, overrides, match, activation, token
+):
+    with pytest.raises(RuntimeError, match=match):
+        _a16w16_default(monkeypatch, token=token, activation=activation, **overrides)
+
+
+@pytest.mark.parametrize(
+    "where",
+    [{"gfx": "gfx942"}, {"cu_num": 128}],
+    ids=["gfx942", "128cu"],
+)
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"is_shuffled": False, "opus_weights_shuffled": False},
+        {"gate_mode": "interleave"},
+    ],
+    ids=["unshuffled", "interleave-mode"],
+)
+def test_a16w16_weight_layout_check_is_gfx950_256cu_only(monkeypatch, where, overrides):
+    metadata = _a16w16_default(monkeypatch, token=128, **where, **overrides)
     assert _stage1(metadata) is ck_moe_stage1
 
 
