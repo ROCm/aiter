@@ -238,10 +238,11 @@ def _auto_dense_grid(
     dense_m_tiles = m_tiles * n_groups
     n_blocks = N // BLOCK_N
     compact_limit = dense_m_tiles // 2
-    if arch == "gfx950" and m_tiles >= 4:
+    if arch in ("gfx942", "gfx950") and m_tiles >= 4:
         dense_ctas = dense_m_tiles * n_blocks
         if dense_ctas * K >= 2048 * 256:
-            compact_limit = 9 * dense_m_tiles // 10
+            cutoff_tenths = 9 if arch == "gfx950" else 6
+            compact_limit = cutoff_tenths * dense_m_tiles // 10
     if compact_m > compact_limit:
         return True
 
@@ -296,11 +297,11 @@ def jagged_dense_bmm_dispatched(
             ``False`` selects compact. ``None`` (default) keeps the dense
             shape limits and stays dense for one M tile. Otherwise it selects
             compact only if its grid fits and its estimated workgroup count is
-            at most half the dense count. On gfx950, the cutoff is 90% when there
-            are at least four M tiles per group and the dense count times K is
-            at least 2048 * 256. That product estimates nominal dense K work,
-            not GPU scheduling. The estimate uses tensor shapes and
-            ``max_seq_len`` only.
+            at most half the dense count. When there are at least four M tiles
+            per group and the dense count times K is at least 2048 * 256, the
+            cutoff is 60% on gfx942 and 90% on gfx950. That product estimates
+            nominal dense K work, not GPU scheduling. The estimate uses tensor
+            shapes and ``max_seq_len`` only.
         xcd_c, xcd_w, block_k: Override the tuned config.
 
     Raises ``ValueError`` before launch, with C untouched, for a grid past

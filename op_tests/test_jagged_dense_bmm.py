@@ -1008,6 +1008,10 @@ def main():
         (4, 1024, 1024, 6784, 2048, "dense", "compact"),  # At the work floor.
         (4, 960, 1024, 6784, 2048, "dense", "dense"),
         (4, 1024, 896, 6784, 2048, "dense", "dense"),
+        (4, 1024, 1024, 4352, 2048, "compact", "compact"),
+        (4, 960, 1024, 4352, 2048, "dense", "dense"),
+        (5, 1024, 1024, 5504, 2048, "compact", "compact"),  # At the 60% cutoff.
+        (5, 1024, 1024, 5632, 2048, "dense", "compact"),
         (5, 1024, 1024, 8576, 2048, "dense", "compact"),  # At the 90% cutoff.
         (5, 1024, 1024, 8704, 2048, "dense", "dense"),
         (64, 1024, 1024, 8192, 384, "dense", "dense"),  # Work floor met, 3 M tiles.
