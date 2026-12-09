@@ -158,6 +158,124 @@ mla_v12_compute_sum_blocks(const MlaMetadataV1KernelParameter& params,
         sum_blocks);
 }
 
+// Rows per thread that the whole-row pass loads before it reads any of them.
+static constexpr int32_t MLA_V12_WHOLE_ROW_UNROLL = 8;
+
+// Whole-row fast path of the parallel planner. When every batch is one KV block
+// (1 <= seqlen_kv <= kv_granularity), every batch costs the same 1 + overhead blocks,
+// so the scan below gives batch b one whole work (work b) and deals the works out
+// in runs of k = payload / (1 + overhead) per CU. No work splits, and the runs end
+// within eff_splits <= num_cu CUs because k >= ceil(num_batches / eff_splits).
+// This writes that same plan, byte for byte, with every thread of the workgroup
+// instead of the scan's lane-per-batch passes. Returns false, with nothing written,
+// for any other input. The dispatch runs the parallel planner only for page size 1,
+// one query row a batch and unfolded heads, so kv_offset is 0 and the qo range is
+// QoState's.
+template <typename Traits>
+__device__ bool mla_v12_plan_whole_rows(const MlaMetadataV1KernelParameter& params,
+                                        QoState<Traits>& qo_state)
+{
+    if constexpr(Traits::kQoSplits || Traits::kIsSparse)
+    {
+        return false;
+    }
+    constexpr int32_t kUnroll = MLA_V12_WHOLE_ROW_UNROLL;
+    const int32_t num_batches = params.num_batches;
+    const int32_t* p_kv       = params.p_seqlens_kv_indptr;
+    const int32_t tid         = threadIdx.x;
+    const int32_t stride      = blockDim.x;
+
+    // Indices past the last batch load the last batch again, so every load of a pass
+    // is unconditional and in flight at once.
+    int32_t not_whole = (num_batches < 1) ? 1 : 0;
+    for(int32_t base = tid; (base < num_batches) && !not_whole; base += stride * kUnroll)
+    {
+        int32_t lo[kUnroll], hi[kUnroll];
+#pragma unroll
+        for(int32_t u = 0; u < kUnroll; ++u)
+        {
+            const int32_t bid = opus::min(base + u * stride, num_batches - 1);
+            lo[u]             = p_kv[bid];
+            hi[u]             = p_kv[bid + 1];
+        }
+#pragma unroll
+        for(int32_t u = 0; u < kUnroll; ++u)
+        {
+            const int32_t seqlen_kv = hi[u] - lo[u];
+            not_whole |= (seqlen_kv < 1) || (seqlen_kv > params.kv_granularity);
+        }
+    }
+    if(__syncthreads_or(not_whole))
+    {
+        return false;
+    }
+
+    const int32_t unit_blocks = 1 + params.fixed_over_head_num_blocks;
+    const int32_t sum_blocks  = num_batches * unit_blocks;
+    const int32_t eff_splits  = mla_v12_effective_splits(params, sum_blocks);
+    if(eff_splits < 1)
+    {
+        return false;
+    }
+    const int32_t payload =
+        integer_divide_ceil(sum_blocks, eff_splits) + params.fixed_over_head_num_blocks;
+    const int64_t works_per_cu = payload / unit_blocks;
+
+    MlaWorkInfo* p_work_info_set = reinterpret_cast<MlaWorkInfo*>(params.p_work_info_set_raw);
+    const int32_t kv_indptr0     = p_kv[0];
+    for(int32_t base = tid; base < num_batches; base += stride * kUnroll)
+    {
+        int32_t lo[kUnroll], hi[kUnroll], qo_lo[kUnroll], qo_hi[kUnroll];
+#pragma unroll
+        for(int32_t u = 0; u < kUnroll; ++u)
+        {
+            const int32_t bid = opus::min(base + u * stride, num_batches - 1);
+            lo[u]             = p_kv[bid];
+            hi[u]             = p_kv[bid + 1];
+            qo_lo[u]          = qo_state.get_begin(bid);
+            qo_hi[u]          = qo_state.get_end(bid);
+        }
+#pragma unroll
+        for(int32_t u = 0; u < kUnroll; ++u)
+        {
+            const int32_t bid = base + u * stride;
+            if(bid < num_batches)
+            {
+                MlaWorkInfo work_info{};
+                work_info.batch_idx      = bid;
+                work_info.partial_qo_loc = -1;
+                work_info.qo_start       = qo_lo[u];
+                work_info.qo_end         = qo_hi[u];
+                work_info.kv_start       = lo[u] - kv_indptr0;
+                work_info.kv_end         = hi[u] - kv_indptr0;
+                p_work_info_set[bid]     = work_info;
+            }
+        }
+    }
+
+    for(int32_t cid = tid; cid <= params.num_cu; cid += stride)
+    {
+        const int64_t works_before = cid * works_per_cu;
+        params.p_work_indptr[cid] =
+            (works_before < num_batches) ? static_cast<int32_t>(works_before) : num_batches;
+    }
+    // The scan writes reduce_indptr[0, num_batches] and then fills up to its size with
+    // the number of partials, which is 0 here.
+    const int32_t reduce_end = opus::max(num_batches + 1, params.reduce_indptr_size);
+    for(int32_t i = tid; i < reduce_end; i += stride)
+    {
+        params.p_reduce_indptr[i] = 0;
+    }
+    if(tid == 0)
+    {
+        params.p_work_metadata_ptrs[0] =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(params.p_work_indptr));
+        params.p_work_metadata_ptrs[1] =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p_work_info_set));
+    }
+    return true;
+}
+
 // Parallel planner: Phase 1 (warp 0) runs an O(num_batches) scan
 // recording each batch's start CU / remainder / prefix counts;
 // phase 2 fills every batch's fragments in parallel (one warp per batch).
@@ -203,6 +321,11 @@ __launch_bounds__(opus::get_warp_size() * MLA_V12_FILL_WARPS, 1) __global__
         params.qk_batch_ratio,
         p_lds_seqlens_qo,
         params.p_seqlens_qo_indptr);
+
+    if(mla_v12_plan_whole_rows<Traits>(params, qo_state))
+    {
+        return;
+    }
 
     MlaWorkInfo* p_work_info_set = reinterpret_cast<MlaWorkInfo*>(params.p_work_info_set_raw);
 
