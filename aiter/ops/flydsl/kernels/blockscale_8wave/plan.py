@@ -13,7 +13,7 @@ applies:
 |---|---|---|
 | 16x16 C blocks (skinny.py, m_blocks) | 16 < M <= 512, N <= 512, K <= 512; preshuffled B from 512x512 C | too few 256-row tiles to occupy the CUs; one wave per 16x16 block gives the most WGs |
 | skinny (skinny.py) | M <= 16, N >= 2048, A reads under SKINNY_A_MIB; plain B at N <= 16384 | B streams straight to registers, one WG per 16 columns: no LDS ring, no barrier pairs |
-| short tiles (32/64/128 x 128) | M > 128 and the narrow tiles' grid leaves CUs idle, while the 128x128 grid fits one round | more, shorter WGs on the idle CUs |
+| short tiles (32/64/128 x 128) | M >= 128 and the narrow tiles' grid leaves CUs idle, the 128x128 grid fits one round, and K is short enough that split-K does not fill them better | more, shorter WGs on the idle CUs |
 | 256x128, split-K | M <= 64 whenever a split fits one round | streaming B is the cost: splitting K puts more WGs on it, and the folder reads half-width partials |
 | 256x128, unsplit, live rows | M <= 64, the 256x128 grid fills more than half a round | the grid already fills the CUs; a split would only add the fold |
 | narrow 256x128 (split-K when it pays) | M > 64, 256x256 tiles fill at most half the CUs, the 256x128 grid fits one round | twice the WGs of 256x256 tiles |
@@ -26,9 +26,21 @@ The 256x256 and 256x128 bodies take N % 256 <= 128 tails in a half-N body
 
 Known limits (MI355X, B out of cache):
 - Mid M (65-512) at N = 3392-6144 launches 54-135 WGs on 256 CUs, and CK and
-  asm hold those tuned rows. Over M 72-112 the narrow split-K plan is now
-  1.18-1.38x faster than the time those rows record, and 128x6144x16384 beats
-  its asm row (29.9 us against 33.3): both are worth retuning.
+  asm hold most of those tuned rows. Timed against them head to head (not
+  against the us their rows record, which is 15-25% pessimistic): over
+  3392x6144 the narrow split-K plan wins M 72-160 except 96 and 128
+  (1.11-1.36x, CK 1.38x ahead at 128), while over 6144x16384 asm wins M 72-320
+  except 256 (up to 1.54x at 160) and FlyDSL takes 256 and 384 by 1.13-1.16x.
+  M = 160 at K = 16384 was the short-tile gate, since fixed; M = 128 at both N
+  now takes 32-row tiles, which were 1.24-1.38x faster than its split plan.
+- Of 140 timed mid-M shapes (M 65-512, N 2048-8192, K 4096-16384) the planner
+  is within 3% of the fastest plan the kernel compiles on 137, and 1.09x off
+  at worst (1x6144x16384, the skinny limit below). Short tiles and the narrow
+  split budget were set on those shapes with B in cache, so they are a fit,
+  not a prediction; 15 held-out shapes (N 2560-12288, K 5120-14336) take the
+  fastest plan on 14 and are 1.03x off on 272x12288x14336. Out of cache the
+  deep-K split still gains (1.27-1.33x on 256x6144x16384), but 128x3392x6144's
+  32-row tiles turn 1.25x faster into 1.02-1.05x slower.
 - The skinny A-read rule gives up skinny wins on preshuffled B at K = 16384
   (N 3392-32768, 16-128 MiB of A reads: 1.04-1.20x), as a larger limit loses
   4-8x6144x16384 to its 4-split plan (0.82-0.96x); 2x6144x16384 keeps skinny
@@ -96,6 +108,10 @@ class SkinnyPlan:
 FULL_TILE = Plan()
 LIVE_ROWS = (32, 64, 128)
 MAX_SPLITS = 8
+# K tiles past which a split's shorter K walk is worth more than the partial
+# traffic it adds, and more than short tiles' extra parallelism (see
+# _narrow_splits and _short_rows).
+DEEP_K_TILES = 64
 # One ticket word per 128-byte line, NUM_CUS tiles a half; the kernel counts on
 # one half and zeroes the other, and the host alternates them per launch.
 TICKET_STRIDE = 32
@@ -178,6 +194,11 @@ def _narrow_splits(M: int, N: int, K: int) -> int:
     picks, which the grid and the partial traffic bound: capping it at 2 left
     M 72-112 over N 3392-6144 at K 6144 running 1.33-1.43x slower than the
     4-split plan those bounds allow.
+
+    Past DEEP_K_TILES the partial budget triples. The K walk is long enough
+    there that the partials pay for themselves: the 0.3 budget held N
+    2048-4096 at K 12288-16384 to 4 splits where 8 are 1.05-1.25x faster, and
+    N 3392-4096 to 2 where 4 are 1.07-1.16x faster.
     """
     pairs = K // TILE_K // 2
     grid = _ceildiv(M, TILE_M) * _ceildiv(N, BLOCK_N)
@@ -187,7 +208,8 @@ def _narrow_splits(M: int, N: int, K: int) -> int:
     cost_us = 5.0 + 5.0 * grid * 2 / NUM_CUS
     if saved_us <= cost_us:
         return 1
-    return _split_degree(grid, M, N, K, MAX_SPLITS, 0.3)
+    budget = 0.9 if K // TILE_K > DEEP_K_TILES else 0.3
+    return _split_degree(grid, M, N, K, MAX_SPLITS, budget)
 
 
 def _splits(M: int, N: int, K: int) -> int:
@@ -214,24 +236,39 @@ def _narrow(M: int, N: int) -> bool:
     )
 
 
-def _short_rows(M: int, N: int) -> int:
+def _short_rows(M: int, N: int, K: int) -> int:
     """Rows of the short tiles (128 columns) for mid shapes that narrow tiles
-    leave under-filled: M > 128 and the 128x128 grid fits one round. The
-    shortest tile whose grid fits one round, else 128; 0 for none."""
+    leave under-filled: M >= 128 and the 128x128 grid fits one round. The
+    shortest tile whose grid fits one round, else 128; 0 for none.
+
+    A shorter tile buys WGs on the idle CUs and pays a pass over B for them,
+    so it only wins while the CUs are idle:
+    - 32 rows need the 64-row grid to leave half the CUs idle. Taking the
+      shortest grid that merely fits one round gave 32 rows where the 64-row
+      grid already held 135-144 of the CUs (M 144-160 at N 5120-6144, M 288 at
+      N 3392, K 4096-6144), which runs 1.13-1.20x slower.
+    - Past DEEP_K_TILES a split-K plan of at least 4 splits takes the shape
+      instead: its 256-row tiles stream a quarter of the B per output row and
+      the splits fill the CUs that the short tiles were there for. Short tiles
+      ran 1.03-1.54x slower over M 144-512, N 2048-8192 at K 12288-16384.
+    """
     if not (
-        M > BLOCK_M
+        M >= BLOCK_M
         and _narrow(M, N)
         and _ceildiv(M, BLOCK_M) * _ceildiv(N, BLOCK_N) <= NUM_CUS
     ):
         return 0
-    return next(
-        (
-            rows
-            for rows in (BLOCK_M // 4, BLOCK_M // 2)
-            if _ceildiv(M, rows) * _ceildiv(N, BLOCK_N) <= NUM_CUS
-        ),
-        BLOCK_M,
-    )
+    if K // TILE_K > DEEP_K_TILES and _narrow_splits(M, N, K) >= 4:
+        return 0
+    n_blocks = _ceildiv(N, BLOCK_N)
+    grid_32, grid_64 = (_ceildiv(M, rows) * n_blocks for rows in (32, 64))
+    if grid_32 <= NUM_CUS and grid_64 <= NUM_CUS // 2:
+        rows = 32
+    else:
+        rows = 64 if grid_64 <= NUM_CUS else BLOCK_M
+    # A tile no shorter than M is the narrow plan's live rows with the same
+    # grid and no split-K to fall back on.
+    return rows if rows < M else 0
 
 
 def mixed_full_rows(m_tiles, n_tiles: int):
@@ -388,7 +425,7 @@ def _plan_gemm(M: int, N: int, K: int, preshuffle_b: bool) -> Plan | SkinnyPlan:
     skinny = _skinny_plan(M, N, K, preshuffle_b)
     if skinny:
         return skinny
-    short = _short_rows(M, N)
+    short = _short_rows(M, N, K)
     if short:
         return Plan(tile_m=short, tile_n=BLOCK_N, live_rows=short)
     live = next((rows for rows in LIVE_ROWS if M <= rows), TILE_M)

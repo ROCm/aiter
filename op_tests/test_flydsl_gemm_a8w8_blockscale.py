@@ -349,7 +349,7 @@ def test_flydsl_gemm_a8w8_blockscale_k256_repeated(preshuffle_b, m):
 
 @gpu
 @pytest.mark.parametrize(
-    "m,n,k,preshuffle_b", [(17, 7168, 7168, False), (128, 4096, 4096, True)]
+    "m,n,k,preshuffle_b", [(17, 7168, 7168, False), (112, 4096, 4096, True)]
 )
 def test_flydsl_gemm_a8w8_blockscale_splitk_repeated(m, n, k, preshuffle_b):
     # The last arrival folds the partials in split order whichever split
@@ -359,8 +359,8 @@ def test_flydsl_gemm_a8w8_blockscale_splitk_repeated(m, n, k, preshuffle_b):
 
 
 # Split-K shapes of the graph and ticket tests: 4 splits over 56 tiles, and
-# 2 splits over 32 tiles.
-SPLIT_SHAPES = ((17, 7168, 7168, False), (128, 4096, 4096, True))
+# 2 splits over 32 tiles (M = 128 there takes short tiles, which never split).
+SPLIT_SHAPES = ((17, 7168, 7168, False), (112, 4096, 4096, True))
 
 
 def _split_runs(stream):
@@ -611,9 +611,8 @@ _PLAN_TABLE = {
         (256, 128, 64, 8),
         (256, 128, 64, 4),
         (256, 128, 128, 4),
-        (256, 128, 128, 2),  # M = 128: a 4th split's partials pass the budget
-        (32, 128, 32),
-        (32, 128, 32),
+        # M = 128: 32-row tiles beat its 2-split plan by 1.38x
+        *[(32, 128, 32)] * 3,
         (64, 128, 64),
         (128, 128, 128),
         (256, 128, 256),
@@ -636,8 +635,8 @@ _PLAN_TABLE = {
         *[(256, 128, 32, 4)] * 3,
         *[(256, 128, 64, 4)] * 2,
         *[(256, 128, 128, 4)] * 2,
-        (32, 128, 32),
-        (64, 128, 64),
+        # 128 K tiles: short tiles yield to the 4-split plan (1.15-1.50x)
+        *[(256, 128, 256, 4)] * 2,
         (128, 128, 128),
         (256, 128, 256),
         *[(256, 256, 256)] * 3,
