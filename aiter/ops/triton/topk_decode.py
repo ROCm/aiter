@@ -3,15 +3,20 @@
 import torch
 import triton
 
-from aiter.ops.triton._gluon_kernels.gfx1250.topk.topk_decode import _topk_decode_kernel
+from aiter.ops.triton._gluon_kernels.gfx1250.topk.topk_decode import (
+    _topk_decode_filter,
+    _topk_decode_select,
+)
 
 NUM_WARPS = 16
-CAP = 16384  # candidates a row's last block selects from in LDS
-OVF = 4 * CAP  # candidates a row stores past the blocks' own segments
-SAMPLES = 8192  # threshold sample of the longest rows (fewer for shorter rows)
-GMAX = 64  # blocks per row
-CH = 8192  # values a block loads at once
-BLOCKS = 192  # blocks of a launch to aim at (rows x blocks per row)
+SEL_WARPS = 32
+CAP = 16384  # candidates of a split row a block selects from (half: longest row a block selects alone)
+CH = 8192  # values a filter block loads at once
+CHMIN = 4096  # fewest values of a filter block
+GMAX = 64  # filter blocks per row
+BLOCKS = 256  # filter blocks of a launch to aim at (rows x blocks per row)
+NSL = 8192  # candidate slots of a row, shared out over its filter blocks
+RADIX_ROWS = 64  # more rows go to the one-block radix kernel (measured faster)
 
 _scratch: dict = {}
 # outgrown scratch stays allocated: captured graphs keep its addresses
@@ -31,56 +36,103 @@ def top_k_per_row_decode_gluon(
     Ties take the smallest index, every NaN ranks above +inf, -0 < +0.
     logits: float32 [rows, width]; row r reads seq_lens[r // next_n] - next_n + r % next_n + 1 entries.
     indices: int32 [rows, >= k] output, -1 padded; values: optional float32 [rows, >= k], -inf padded.
-    Calls on one device must not run concurrently (they share counters that every call leaves zeroed).
+    Calls on one device must not run concurrently (they share scratch).
     """
     assert logits.dtype == torch.float32 and logits.dim() == 2 and logits.stride(1) == 1
     assert indices.dtype == torch.int32 and indices.stride(1) == 1
-    assert k & (k - 1) == 0 and 32 * NUM_WARPS <= k <= CAP // 2
     rows, width = logits.shape
     assert width < 1 << 24
     if rows == 0:
         return indices
-    grid0 = min(GMAX, max(1, BLOCKS // rows), triton.cdiv(width, CH))
+    if (
+        (rows > RADIX_ROWS or k > CAP // 4)
+        and indices.shape[1] == k
+        and indices.is_contiguous()
+        and (values is None or (values.shape[1] == k and values.is_contiguous()))
+    ):
+        # many rows (a block a row is enough) or a large k: aiter's one-block radix kernel, same output
+        from aiter.ops.topk import top_k_per_row_decode
+
+        top_k_per_row_decode(
+            logits,
+            next_n,
+            seq_lens,
+            indices,
+            rows,
+            logits.stride(0),
+            1,
+            k,
+            stable=True,
+            values=values,
+        )
+        return indices
+    assert k & (k - 1) == 0 and 32 * NUM_WARPS <= k <= CAP // 4
+    grid0 = min(GMAX, max(1, BLOCKS // rows), triton.cdiv(width, CHMIN))
     key = logits.device
     sc = _scratch.get(key)
-    if sc is None or sc[0].shape[0] < rows:
+    if (
+        sc is None
+        or sc[0].shape[0] < rows * grid0
+        or sc[1].shape[1] < k
+        or sc[2].shape[0] < rows
+    ):
         if sc is not None:
             _retired.append(sc)
-        n = max(rows, 64)
+        n = max(rows * grid0, BLOCKS)
         sc = (
-            torch.zeros((n, 2), dtype=torch.int32, device=key),
-            torch.empty((n, CAP + OVF + 32 * NUM_WARPS), dtype=torch.int64, device=key),
-            torch.empty((n, 2 * GMAX), dtype=torch.int64, device=key),
-            torch.empty((n, GMAX * NUM_WARPS), dtype=torch.int32, device=key),
+            torch.zeros((n, CAP // 4), dtype=torch.int64, device=key),
+            torch.zeros((n, max(k, 2048)), dtype=torch.int32, device=key),
+            torch.zeros((max(rows, 64), 2 * GMAX + 1), dtype=torch.int32, device=key),
+            torch.zeros((max(rows, 64), NSL), dtype=torch.int64, device=key),
         )
         _scratch[key] = sc
     if values is None:
         values = indices
     else:
         assert values.dtype == torch.float32 and values.stride(1) == 1
-    _topk_decode_kernel[(grid0, rows)](
+    VEC = 4 if width % 4 == 0 and logits.stride(0) % 4 == 0 else 1
+    if width > CAP // 2:
+        _topk_decode_filter[(grid0, rows)](
+            logits,
+            seq_lens,
+            sc[3],
+            sc[0],
+            sc[1],
+            sc[2],
+            logits.stride(0),
+            next_n,
+            width,
+            K=k,
+            CH=CH,
+            CAP=CAP,
+            CHMIN=CHMIN,
+            GMAX=GMAX,
+            NSL=NSL,
+            VEC=VEC,
+            num_warps=NUM_WARPS,
+        )
+    _topk_decode_select[(rows,)](
         logits,
         seq_lens,
         indices,
         values,
+        sc[3],
+        sc[0],
         sc[1],
         sc[2],
-        sc[0],
-        sc[3],
         logits.stride(0),
         indices.stride(0),
         values.stride(0),
         next_n,
         width,
+        grid0,
         K=k,
-        CH=CH,
         CAP=CAP,
-        S=SAMPLES,
+        CHMIN=CHMIN,
         GMAX=GMAX,
-        OVF=OVF,
-        VEC=4 if width % 4 == 0 and logits.stride(0) % 4 == 0 else 1,
+        NSL=NSL,
+        VEC=VEC,
         HAS_VALS=values is not indices,
-        SHORT=width <= k,  # every row a copy: a small block, no LDS
-        num_warps=8 if width <= k else NUM_WARPS,
+        num_warps=SEL_WARPS,
     )
     return indices
