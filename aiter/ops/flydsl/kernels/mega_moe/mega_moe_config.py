@@ -3247,12 +3247,33 @@ EP2_DRAFT_BIG_TOKENS = 3072
 # reducer schedule, GEMM1 pair units, GEMM2 stealing), so the outputs are those of the tune without the table, bit
 # for bit, and ranks of a launch may pick different buckets.
 #   - en_order 7 from 16 tokens: an expert's m-tiles read each weight tile together.
-#   - 256 / 512 tokens: V4-Pro's hot-expert knobs (n_major 2 with the flat FP8 combine loads and wide FP8 stores).
-#   - 512 tokens: V4-Pro's 512 bucket (g1_pair, n_major_halves, g2_steal, 512 hot reducers, early GEMM2 CTAs).
+#   - 256 / 512 tokens: n_major 2 with the flat FP8 combine loads and wide FP8 stores, for routes with a hot expert.
+#   - 512 tokens: GEMM1 pair units with column halves, GEMM2 stealing across XCDs, 512 hot-combine reducers and early
+#     GEMM2 CTAs (early_k 2, early_p 12).
+# The values equal V4-Pro A8W4's (_V4_PRO_EP8_SMALL_KNOBS) at these buckets but are R1 / V3's own, so a V4-Pro retune
+# leaves them as they are.
 _R1_EP8_SMALL_KNOBS = {
     **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
-    256: _EP8_SMALL_HOT,
-    512: _V4_PRO_EP8_SMALL_KNOBS[512],
+    256: {
+        "fused_stage1": {"en_order": 7, "n_major": 2},
+        "fused_stage2": {"comb_fp8_flat": True, "wide_fp8": True},
+    },
+    512: {
+        "fused_stage1": {
+            "en_order": 7,
+            "n_major": 2,
+            "g1_pair": True,
+            "n_major_halves": True,
+            "g2_steal": True,
+        },
+        "fused_stage2": {
+            "comb_fp8_flat": True,
+            "wide_fp8": True,
+            "comb_hot_reducers": 512,
+            "early_k": 2,
+            "early_p": 12,
+        },
+    },
 }
 
 
@@ -3306,7 +3327,7 @@ def _fused_config(
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
         elif layout == R1_EP8_LAYOUT:
-            return _tune_r1_ep8_large(config, expert_waves)
+            config = _tune_r1_ep8_large(config, expert_waves)
         if layout in _V4_PRO_LARGE_TUNED_LAYOUTS:
             # Both quants: the EP8 V4-Pro tune (its indexed payload: one row a token and destination).
             config = _tune_v4_pro_large(config, bucket)
@@ -3373,7 +3394,7 @@ def _fused_config(
     elif layout in V41_FLASH_DRAFT_LAYOUTS:
         config = _tune_v41_flash_draft_small(config, bucket, world_size)
     elif layout == R1_EP8_LAYOUT:
-        return _tune_r1_ep8_small(config, bucket)
+        config = _tune_r1_ep8_small(config, bucket)
     elif layout == M31_EP4_LAYOUT:
         config = _tune_m31_ep4_small(config, bucket)
     elif layout == M31_EP8_LAYOUT:
