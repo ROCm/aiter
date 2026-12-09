@@ -1003,9 +1003,10 @@ def ref_paged_attn_chunked(
 
 
 # gpt-oss-120b long-context prefill: 64 query heads, 8 KV heads, head size 64.
-# max_seqlen_q >= 9216 selects the Q_GEQ_9216 gfx1250 Gluon configs. The query
-# lengths are not multiples of the 256-row block, and the KV lengths are not
-# multiples of the page, so the tail masks run.
+# max_seqlen_q >= 9216 with an fp8 plain (not shuffled) KV cache selects the
+# Q_GEQ_9216 gfx1250 Gluon entry. The query lengths are not multiples of the
+# 256-row block, and the KV lengths are not multiples of the page, so the tail
+# masks run.
 _GPTOSS_SEQ_LENS = {
     "q9216_k9216": [(9216, 9216)],
     "q9300_k9300": [(9300, 9300)],
@@ -1015,14 +1016,15 @@ _GPTOSS_SEQ_LENS = {
 }
 # (seq_lens name, sliding_window, quant, shuffled_kv_cache, use_sinks)
 _GPTOSS_CASES = [
-    # fp8 Q/K/V full attention: the LOOP_VARIANT 3 entry
-    *[(name, None, "fp8", True, True) for name in _GPTOSS_SEQ_LENS],
-    ("q9300_k9300", None, "fp8", False, True),
-    ("q9216_k70000", None, "fp8", False, True),
+    # fp8 Q/K/V full attention, plain KV cache: the LOOP_VARIANT 3 entry
+    *[(name, None, "fp8", False, True) for name in _GPTOSS_SEQ_LENS],
     # the same entry without sinks
-    ("q9300_k9300", None, "fp8", True, False),
-    ("q16384_k49999", None, "fp8", True, False),
-    # bf16 full attention: the LOOP_VARIANT 2 entry
+    ("q9300_k9300", None, "fp8", False, False),
+    ("q16384_k49999", None, "fp8", False, False),
+    # a shuffled KV cache keeps the old entry
+    ("q9300_k9300", None, "fp8", True, True),
+    ("q16384_k49999", None, "fp8", True, True),
+    # bf16 full attention: the old entry
     ("q9300_k9300", None, "bf16", True, True),
     ("q16384_k49999", None, "bf16", True, True),
     # gpt-oss sliding-window layers
