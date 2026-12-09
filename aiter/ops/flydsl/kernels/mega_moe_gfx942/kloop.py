@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The K loop of the a8w4 GEMM tiles (W streamed from HBM into VGPRs and decoded there,
-fp8 A through LDS) and the dispatch to its row variants.
+"""The K loop of the GEMM tiles (W streamed from HBM into VGPRs, fp8 A through LDS) and
+the dispatch to its row variants. W is a8w4's fd2 MXFP4, decoded to fp8 in VGPRs, or
+fp8 in aiter's (16, 16) preshuffle (a8w8_ptpc), the MFMA operand as loaded.
 """
 
 import flydsl.compiler as flyc
@@ -63,18 +64,19 @@ def _make_core(
     arg_a,
     a_num_bytes,
     TR=False,
+    FP8W=False,
 ):
     """Trace-time builder of the streamed-W K loop (fd2 mxfp4 W, each 32-K group decoded
-    with its scale folded in; the caller applies the per-channel exponent). ``ctx``: the
-    task context (BM, PF, the LDS, ARB A bytes per row per K tile); ``cols``: (key, n0,
-    skey) of the wave's 16-col W blocks (n0: first W row; skey: their scale dword).
+    with its scale folded in; the caller applies the per-channel exponent; ``FP8W``: fp8
+    W in aiter's (16, 16) preshuffle, no scale in the loop, ``arg_ws`` unread). ``ctx``:
+    the task context (BM, PF, the LDS, ARB A bytes per row per K tile); ``cols``: (key,
+    n0, skey) of the wave's 16-col W blocks (n0: first W row; skey: their scale dword).
     Returns ``run(R, row_base16, hook, pre_a, post_a) -> acc[key][mi]`` (rmem f32x4 in
     the MFMA C layout, lane L rows (L//16)*4 + v, column L%16; transposed with ``TR``).
     ``row_base16(row)``: A row's 16 B-unit index; ``hook(acc, kt, s)``: before MFMA step
-    s; ``pre_a`` / ``post_a``: before the first A load / after its loads are issued.
-    The W prefetch, the next A tile's LDS store and the one after's load go between MFMA
-    steps; A fragments and B decodes run one step ahead.
-    """
+    s; ``pre_a`` / ``post_a``: before the first A load / after its loads are issued. The
+    W prefetch, the next A tile's LDS store and the one after's load go between MFMA
+    steps; A fragments and B decodes run one step ahead."""
     BM, PF, ARB, LDS_BYTES = ctx.BM, ctx.PF, ctx.ARB, ctx.LDS_BYTES
     lds_ptr = ctx.lds_ptr
     TK = ARB  # K per tile (1 B per fp8 A element)
@@ -92,7 +94,9 @@ def _make_core(
     ST_STEP = STEPS // 2
     SLOT = BM * ARB
     W_K0 = K // 128
-    W_BYTES = W_ROWS * K // 2
+    # 16 B W loads per lane per 128-K chunk: 32 fp4, or 2 x 16 fp8 of one 32-K group
+    WL = 2 if FP8W else 1
+    W_BYTES = W_ROWS * K // (1 if FP8W else 2)
     WS_BYTES = W_ROWS * K // 32
     SC_STRIDE_N0 = (K // 256) * 64  # scale dwords per 32-col block
     CH = ARB // 16  # 16 B A chunks per row per tile
@@ -101,19 +105,33 @@ def _make_core(
 
     w_tiles = _global_i32_buffer_tiles(arg_w, W_BYTES, 4)
     w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(bcm), fx.Int32)
-    ws_tiles = _global_i32_buffer_tiles(arg_ws, WS_BYTES, 1)
-    ws_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(0), fx.Int32)
+    if not FP8W:
+        ws_tiles = _global_i32_buffer_tiles(arg_ws, WS_BYTES, 1)
+        ws_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(0), fx.Int32)
     keys = [k for k, _, _ in cols]
-    # lane L holds 16 B unit L of a 128-K chunk of a 16-row block
+    # 16 B unit of lane L in a 128-K chunk of a 16-row block: fd2, L; fp8 (16, 16)
+    # preshuffle [32-K group 4, half 2, row 16, 16 B]: row L % 16 of group L // 16, its
+    # second half 16 units further
+    lane_w = lane_div_16 * 32 + lane_mod_16 if FP8W else lane
     w_base, npack, s_base, skey_of = {}, {}, {}, {}
     for key, n0, skey in cols:
-        w_base[key] = (n0 // 16) * (W_K0 * 64) + lane
+        w_base[key] = (n0 // 16) * (W_K0 * 64 * WL) + lane_w
         npack[key] = (n0 // 16) % 2
         skey_of[key] = skey
-        if skey not in s_base:
+        if skey not in s_base and not FP8W:
             s_base[skey] = (n0 // 32) * SC_STRIDE_N0 + lane
 
     def new_wbuf():
+        if const_expr(FP8W):
+            return {
+                "w": {
+                    (k, g, h): fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                    for k in keys
+                    for g in range(KG)
+                    for h in range(WL)
+                },
+                "s": {},
+            }
         return {
             "w": {
                 (k, g): fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
@@ -127,6 +145,11 @@ def _make_core(
 
     def load_w(buf, kt):
         k128 = kt * fx.Int32(KG)
+        if const_expr(FP8W):
+            for (k, g, h), r in buf["w"].items():
+                off = w_base[k] + (k128 + g) * (64 * WL) + h * 16
+                fx.copy(w_atom, fx.slice(w_tiles, (None, off)), r)
+            return
         for (k, g), r in buf["w"].items():
             fx.copy(w_atom, fx.slice(w_tiles, (None, w_base[k] + (k128 + g) * 64)), r)
         s_off = (k128 // 2) * 64  # 256-K scale block
@@ -134,7 +157,18 @@ def _make_core(
             fx.copy(ws_atom, fx.slice(ws_tiles, (None, s_base[sk] + s_off)), r)
 
     def read_w(buf, kt):
-        """-> raw[key, g] = 4 x i32 (8 fp4 each), lut[key, g]."""
+        """-> raw[key, g] = 4 x i32 (8 fp4 each), lut[key, g]; fp8: 8 x i32 (4 fp8
+        each), no lut."""
+        if const_expr(FP8W):
+            raw = {}
+            for k in keys:
+                for g in range(KG):
+                    words = []
+                    for h in range(WL):
+                        v4 = buf["w"][k, g, h].load()
+                        words += [fx.Int32(v4[j]) for j in range(4)]
+                    raw[k, g] = words
+            return raw, None
         raw, lut = {}, {}
         packed = {sk: fx.Int32(r.load()[0]) for sk, r in buf["s"].items()}
         for (k, g), r in buf["w"].items():
@@ -218,6 +252,14 @@ def _make_core(
 
         def decode_b(raw, lut, s):
             """B operand words (2 x i32) of MFMA step s, per key."""
+            if const_expr(FP8W):
+                j = s % 4
+                return {
+                    k: Vec.from_elements(
+                        [raw[k, s // 4][2 * j], raw[k, s // 4][2 * j + 1]], fx.Int32
+                    )
+                    for k in keys
+                }
             bws = {}
             for k in keys:  # step s = 128-K chunk s//4, dword s%4
                 b8 = _fp4x8_to_fp8x8_fast(raw[k, s // 4][s % 4], lut[k, s // 4])

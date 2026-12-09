@@ -5,7 +5,8 @@ scales per 1x32 K group) -> the kernels' fd2 form, once per layer: per dword the
 k0..k7 as bytes (k_j | k_{j+4} << 4, -0 -> +0); scales min(channel max code - group
 code, 11) * 8, then the per-output-channel max codes (``tail_exp``). A group more than
 2^11 below its channel's largest scale decodes to 0, so it must hold only zeros; NaN
-scales are refused.
+scales are refused. a8w8_ptpc's fp8 W and per-channel scales are taken as they are
+(``prepare_weights_ptpc``).
 """
 
 import torch
@@ -81,3 +82,30 @@ def tail_exp(w, scale):
     experts, channels = w.shape[:2]
     tail = experts * channels * 4
     return scale.view(torch.uint8)[-tail:].view(torch.int32).view(experts, channels)
+
+
+def prepare_weights_ptpc(w1, w1_scale, w2, w2_scale):
+    """One layer's fp8 experts in aiter's (16, 16) preshuffle, w1 [E, 2I, H] and w2 [E,
+    H, I] float8_e4m3fnuz, with f32 per-output-channel scales ([E, N] or [E, N, 1]) ->
+    ``(w1, w1_scale, w2, w2_scale)``: the same W, the scales flat [E * N] (views where
+    contiguous: vLLM's shuffled weights are taken in place)."""
+    E, n2, h = w1.shape
+    if tuple(w2.shape) != (E, h, n2 // 2):
+        raise ValueError(f"w1 {tuple(w1.shape)} and w2 {tuple(w2.shape)} do not match")
+    out = []
+    for w, s in ((w1, w1_scale), (w2, w2_scale)):
+        if w.dtype != torch.float8_e4m3fnuz:
+            raise TypeError(f"{w.dtype} weights: expected float8_e4m3fnuz")
+        _, N, K = w.shape
+        if N % 128 or K % 128 or s.numel() != E * N or tuple(s.shape[:2]) != (E, N):
+            raise ValueError(
+                f"w {tuple(w.shape)} / scale {tuple(s.shape)}: expected N, K multiples "
+                "of 128 and one scale per output channel"
+            )
+        if s.device != w.device:
+            raise ValueError(f"W on {w.device}, its scales on {s.device}")
+        s = s.to(torch.float32).contiguous().view(E * N)
+        if not bool(torch.isfinite(s).all()) or bool((s < 0).any()):
+            raise ValueError("channel scales must be finite and non-negative")
+        out += [w.contiguous(), s]
+    return tuple(out)
