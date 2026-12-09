@@ -31,8 +31,9 @@ Triton prologue in both).
 The pytest cases check ``chunk_kda_flydsl`` against the fp32 token-by-token
 reference (``op_tests/triton_tests/utils/kda_ref.py``) and the Triton backward:
 96 heads, dense and varlen, initial states in both layouts, every prologue
-fusion, the Lumen#35 shapes, the forward-recompute (prepare) backends,
-``save_fwd`` and the fallback to Triton.
+fusion, the Lumen#35 shapes, the forward-recompute (prepare) backends
+(Triton, and the FlyDSL chunk forward's), ``save_fwd`` and the fallback to
+Triton.
 """
 
 import argparse
@@ -593,6 +594,25 @@ def test_flydsl_fp32_prepare_outputs(monkeypatch, varlen):
     args, kw = _contract_args(varlen)
     ref = fb.chunk_kda_bwd_flydsl(*args, **kw)
     got = fb.chunk_kda_bwd_flydsl(*args, prepare="fp32_test", **kw)
+    _assert_grads_close(ref, got)
+
+
+@needs_flydsl
+@pytest.mark.parametrize("varlen", [False, True])
+def test_flydsl_backward_prepare_flydsl(varlen):
+    """prepare="flydsl" (the FlyDSL chunk forward's prepare) agrees with Triton."""
+    from aiter.ops.flydsl import kda_chunk_fwd  # noqa: F401  registers "flydsl"
+    from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_bwd import (
+        chunk_delta_attn_bwd,
+    )
+
+    assert "flydsl" in fb._PREPARE_IMPLS
+    args, kw = _contract_args(varlen)
+    do, q, k, v, g, beta, scale, bt = args
+    ref = chunk_delta_attn_bwd(
+        do, None, q, k, v, g, beta, scale, chunk_size=bt, safe_gate=True, **kw
+    )[:7]
+    got = fb.chunk_kda_bwd_flydsl(*args, prepare="flydsl", **kw)
     _assert_grads_close(ref, got)
 
 
