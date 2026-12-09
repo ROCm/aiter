@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import functools
 import gc
 import json
 import multiprocessing
@@ -15,6 +16,7 @@ import random
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -419,6 +421,39 @@ def _trim_heap() -> None:
         pass
 
 
+@functools.cache
+def _frozen_by_the_interpreter() -> int:
+    """``gc.get_freeze_count()`` after a full collection when nothing called
+    ``gc.freeze()``: not 0 on CPython 3.12, whose full collections move the
+    immortal objects they meet (the bases and MRO tuples of the static builtin
+    types, 375 of them) into the permanent generation. Read off a fresh
+    interpreter, as in this one a caller's ``gc.freeze()`` would count too; 0
+    before 3.12, and 0 if it cannot be read (on 3.12, the heap is then left
+    unfrozen), as when ``sys.executable`` is an embedding host, not Python."""
+    if sys.version_info < (3, 12):
+        return 0
+    if not os.path.basename(sys.executable or "").startswith("python"):
+        return 0
+    try:
+        return int(
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    "import gc; gc.collect(); print(gc.get_freeze_count())",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=True,
+            ).stdout
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0
+
+
 @contextmanager
 def _lean_fork_parent(start_method: str) -> Iterator[None]:
     """Keep what forked workers inherit shared with this process, and small.
@@ -439,7 +474,7 @@ def _lean_fork_parent(start_method: str) -> Iterator[None]:
         return
     gc.collect()
     _trim_heap()
-    if gc.get_freeze_count():
+    if gc.get_freeze_count() > _frozen_by_the_interpreter():
         # The caller froze objects of its own. Unfreezing is all or nothing,
         # so freezing here could not be undone without undoing the caller's.
         yield
