@@ -4,7 +4,7 @@
 """Shared MX-format quantization IR helpers for FlyDSL kernels.
 
 These functions emit MLIR/LLVM IR for the per-block E8M0 scale calculation
-and the f32 -> fp4 (e2m1) conversion. They are *IR builders* -- you must
+and f32 -> fp4 (e2m1) / fp6 (e2m3) conversions. They are *IR builders* -- you must
 call them inside an active ``InsertionPoint`` (i.e. while the FlyDSL DSL
 is mid-build of a kernel function), and they emit the same arith / LLVM
 ops the kernels would otherwise emit inline.
@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import flydsl.expr as fx
 from flydsl.expr import rocdl
+from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
 from aiter.utility.mx_types import (
@@ -192,7 +194,7 @@ def emit_f32_to_e2m1(qx_f32):
     - HIP gfx950 HW builtin ``v_cvt_pk_fp4_*`` (exact RNE)
     - HIP gfx942 SW fallback ``even_round_e2m1`` (algorithmically equivalent
       RHA; can differ from the CPU ref by <=1 ULP at FP4 round thresholds
-      due to GPU vs CPU fp32 computation order, see PR notes)
+      due to GPU vs CPU fp32 computation order)
 
     Args:
         qx_f32: f32 IR value, the already-scaled value ``act * quant_scale``.
@@ -221,6 +223,58 @@ def emit_f32_to_e2m1(qx_f32):
     e2m1 = normal_mask.select(normal_x, 7)
     e2m1 = denormal_mask.select(denormal_x, e2m1)
     return ((fx.Uint32(s) >> 28) | fx.Uint32(e2m1)).ir_value()
+
+
+def _emit_f32_to_fp6(qx_f32, *, mbits, bias, max_bits):
+    shift = 23 - mbits
+    cmin = fx.Uint32((128 - bias) << 23)
+    cmax = fx.Uint32(max_bits)
+    # Adding this power of two rounds subnormals directly onto their RNE grid.
+    cden = fx.Uint32((151 - bias - mbits) << 23)
+    cnorm = fx.Uint32((((bias - 127) << 23) + (1 << (shift - 1)) - 1) & 0xFFFFFFFF)
+    bits = fx.Float32(qx_f32).bitcast(fx.Uint32)
+    sign = (bits & fx.Uint32(0x80000000)) >> 26
+    magnitude = bits & fx.Uint32(0x7FFFFFFF)
+    denormal = magnitude < cmin
+    normal = magnitude < cmax
+    denorm_f32 = magnitude.bitcast(fx.Float32) + cden.bitcast(fx.Float32)
+    denorm_code = denorm_f32.bitcast(fx.Uint32) - cden
+    odd = (magnitude >> shift) & fx.Uint32(1)
+    normal_code = (magnitude + cnorm + odd) >> shift
+    code = normal.select(normal_code, fx.Uint32(31))
+    return sign | denormal.select(denorm_code, code)
+
+
+def emit_f32_to_e2m3(qx_f32):
+    """Convert scaled f32 to OCP FP6 E2M3, RNE with finite saturation.
+
+    Returns an i32 six-bit code (sign in bit 5), including signed zero.
+    """
+    return _emit_f32_to_fp6(qx_f32, mbits=3, bias=1, max_bits=0x40F00000)
+
+
+# Typed FP8 encode/decode remain unlowered in FlyDSL 0.3.4.1.
+def emit_f32_to_fp8(first, second):
+    """Pack two f32 values into the low two bytes of an FP8 dword."""
+    return fx.Int32(
+        fx.rocdl.cvt_pk_fp8_f32(T.i32, _raw(first), _raw(second), _raw(fx.Int32(0)), 0)
+    )
+
+
+def emit_fp8_to_f32(word, high=False):
+    """Decode the selected two FP8 bytes from a packed dword."""
+    return fx.Vector(fx.rocdl.cvt_pk_f32_fp8(T.f32x2, _raw(word), high))
+
+
+def emit_f32_to_e2m3_native(first, second, scale):
+    """Convert two 16-value f32 vectors to six packed FP6 dwords on gfx950."""
+    from flydsl._mlir.dialects import rocdl as rocdl_dialect
+
+    return fx.Vector(
+        rocdl_dialect.cvt_scalef32_2xpk16_fp6_f32(
+            T.vec(6, T.i32), _raw(first), _raw(second), _raw(scale)
+        )
+    )
 
 
 def emit_amax_e8m0_native_scale(
@@ -319,3 +373,45 @@ def emit_cvt_scalef32_pk8_fp4_bf16(src_v8bf16, scale_f32, *, i32_ty):
         _raw(src_v8bf16),
         _raw(scale_f32),
     )
+
+
+def emit_mxfp8_quant_bf16_words(words, reduce_amax=None):
+    """Group-32 MXFP8 (e4m3, RoundUp) quant of bf16 values two to an i32 dword: the fused
+    output-quant epilogue of the gfx950 4-wave and bmm GEMMs, bit-identical to
+    ``per_1x32_mx_quant_hip`` of the bf16 output.
+
+    ``words``: this lane's share of one 32-value group, an even count of ``fx.Int32``;
+    ``reduce_amax(amax)`` folds in the other lanes' amax when the group spans several.
+    Returns ``(codes, e8)``: the e4m3 bytes four to an ``fx.Int32`` (one per two words, in
+    order) and the group's e8m0 byte as ``fx.Int32``. The scale is capped at 2^127 (0xFE)
+    as ``mxfp8_cap_scale`` (csrc/include/mx_quant_utils.h) does, so a group holding an Inf
+    (bf16 overflow) still matches the standalone quant byte for byte."""
+    assert len(words) % 2 == 0, len(words)
+    amax = fx.Float32(0.0)
+    for w in words:
+        # a bf16's f32 value: low half << 16, high half masked in place (exact)
+        lo = (w << fx.Int32(16)).bitcast(fx.Float32)
+        hi = (w & fx.Int32(-65536)).bitcast(fx.Float32)
+        amax = fx.maxnumf(amax, abs(lo))
+        amax = fx.maxnumf(amax, abs(hi))
+    if reduce_amax is not None:
+        amax = reduce_amax(amax)
+    amax = fx.maxnumf(amax, fx.Float32(1e-10))
+    e8 = emit_mx_e8m0_scale(amax, mode=_M.RoundUp, dtype=_D.FP8_E4M3)
+    e8 = fx.min(fx.Int32(e8), fx.Int32(254))
+    scale = (e8 << fx.Int32(23)).bitcast(fx.Float32)
+    codes = []
+    for d in range(len(words) // 2):
+        pk = fx.full(2, 0, fx.Int16).ir_value()
+        for half in range(2):
+            pair = Vec.from_elements([words[2 * d + half]], fx.Int32).bitcast(
+                fx.BFloat16
+            )
+            # raw rocdl: FlyDSL has no typed scaled bf16 -> fp8 convert; gfx950's
+            # v_cvt_scalef32_pk_fp8_bf16 divides the pair by the power-of-two scale and
+            # RNE-packs two e4m3 bytes into one half of the dword
+            pk = rocdl.cvt_scalef32_pk_fp8_bf16(
+                T.vec(2, T.i16), pk, pair.ir_value(), scale.ir_value(), half
+            )
+        codes.append(Vec(pk).bitcast(fx.Int32)[0])
+    return codes, e8
