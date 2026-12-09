@@ -319,8 +319,8 @@ def _atol_rtol(k, split_k, k_waves, dtype):
 
 
 # Small-M policies (smw: one wave per column group, smbm: a 4x4x4 MFMA block), compiled for an exact M = 1..5. The
-# kernels run on a compact set of synthetic cases that covers every kernel path (K and N tails, smw stages 2 and the
-# packed contraction, smbm with A in LDS and persistent over N) with each operand variant; the shipped rows are
+# kernels run on a compact set of synthetic cases that covers every kernel path (K and N tails, smw stages 2 and a
+# 4-column tile, smbm with A in LDS and persistent over N) with each operand variant; the shipped rows are
 # checked for their names and the dispatcher's choice without compiling them (--small-m-rows runs them too).
 def _small_m_rows():
     import csv
@@ -354,7 +354,6 @@ def _small_m_rows():
 def _small_m_cases():
     """(M, N, K, kernel name) of the synthetic small-M cases of this arch."""
     gfx950 = get_gfx_runtime() == "gfx950"
-    contraction = "" if gfx950 else "s"
     smbm_stages = 2 if gfx950 else 1
     common = {
         "split_k": 1,
@@ -375,7 +374,7 @@ def _small_m_cases():
         (1, 512, 1024, dict(smw, block_m=1, block_n=1, block_k=8, stages=0)),
         # a 2x2 register tile per wave, a K tail, non-temporal B
         (4, 512, 1000, dict(smw, block_m=2, block_n=2, block_k=8, stages=0)),
-        # gfx950: two K tiles in flight; gfx942: the packed FP32 contraction
+        # gfx950: two K tiles in flight; gfx942: a 4-column tile with 4-element K vectors
         (
             (3, 512, 1024, dict(smw, block_m=3, block_n=1, block_k=8, stages=2))
             if gfx950
@@ -394,9 +393,9 @@ def _small_m_cases():
         ),
     ]
     extra = [
-        {"waves_per_eu": 4, "contraction": contraction},
-        {"waves_per_eu": 2, "contraction": contraction, "b_non_temporal": True},
-        {"waves_per_eu": 2, "contraction": contraction if gfx950 else "p"},
+        {"waves_per_eu": 4},
+        {"waves_per_eu": 2, "b_non_temporal": True},
+        {"waves_per_eu": 2},
         {"waves_per_eu": 2},
         {"waves_per_eu": 0, "a_lds": True},
         {"waves_per_eu": 0, "a_lds": True, "persistent_n": True},

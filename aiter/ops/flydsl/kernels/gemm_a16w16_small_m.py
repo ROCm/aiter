@@ -12,8 +12,8 @@ registers, compile for the exact M and run on gfx942 and gfx950.
 
 * ``smw`` (wave): one wavefront owns ``block_m`` rows x ``block_n`` columns of C,
   with no LDS and no MFMA. Each of its 64 lanes takes ``block_k`` elements of K
-  per step, multiplies them with ``v_dot2_f32_bf16`` (gfx950) or FP32 FMAs
-  (gfx942: scalar, or packed with ``_ctp``), and the lanes are summed with DPP.
+  per step, multiplies them with ``v_dot2_f32_bf16`` (gfx950) or scalar FP32
+  FMAs (gfx942, which has no BF16 dot2), and the lanes are summed with DPP.
   ``stages`` is 0 (one K tile loaded, then accumulated) or, on gfx950, 2 (two
   tiles in flight).
   Name fields: t<block_m>x<block_n>x<block_k>x<stages>_ks1_w1x1x1_gm0.
@@ -60,11 +60,6 @@ WAVE_SIZE = 64
 MFMA_K = 4
 BF16_BYTES = 2
 CACHE_POLICY_NON_TEMPORAL = 0x2
-# smw contraction, the name field _ct<code>: "" v_dot2 (gfx950), "s" scalar FP32
-# FMA, "p" packed FP32 FMA (gfx942).
-CONTRACTION_DOT2 = ""
-CONTRACTION_SCALAR = "s"
-CONTRACTION_PACKED = "p"
 _DEFAULT_STREAM = fx.Stream(None)
 
 
@@ -103,17 +98,6 @@ def small_m_name_error(config: dict, arch: str) -> str | None:
             return "the smw policy is one wave: w1x1x1, gm0"
         if config.get("a_lds") or config.get("persistent_n"):
             return "the smw policy reads A directly and is not persistent"
-        contraction = config.get("contraction", CONTRACTION_DOT2)
-        if (arch == "gfx950") != (
-            contraction == CONTRACTION_DOT2
-        ) or contraction not in (
-            CONTRACTION_DOT2,
-            CONTRACTION_SCALAR,
-            CONTRACTION_PACKED,
-        ):
-            return (
-                "smw contracts with v_dot2 on gfx950, scalar or packed FP32 on gfx942"
-            )
         if config["block_n"] not in (1, 2, 4):
             return "smw block_n must be 1, 2, or 4"
         if config["block_k"] not in (2, 4, 8):
@@ -126,8 +110,6 @@ def small_m_name_error(config: dict, arch: str) -> str | None:
     if policy == SMALL_M_BLOCK_MFMA_POLICY:
         if config["block_m"] != MFMA_K:
             return "the smbm policy is t4x...: the M of the 4x4x4 MFMA"
-        if config.get("contraction", ""):
-            return "the smbm policy has no contraction mode"
         if config["n_waves"] not in (4, 8, 12, 16):
             return "smbm n_waves must be 4, 8, 12, or 16"
         if config["block_n"] not in (1, 2, 4):
@@ -332,25 +314,16 @@ def _bf16x2(packed):
     return fx.Vector.from_elements([packed], fx.Int32).bitcast(fx.BFloat16)
 
 
-def _prepare_pair(packed, contraction: str):
-    if contraction == CONTRACTION_DOT2:
+def _prepare_pair(packed, dot2: bool):
+    if dot2:
         return packed
     # bf16 -> f32 is exact: the bf16 bits become the high half of the f32.
     pair = _bf16x2(packed)
-    expanded = pair[0].to(fx.Float32), pair[1].to(fx.Float32)
-    if contraction == CONTRACTION_PACKED:
-        return fx.Vector.from_elements(list(expanded), fx.Float32)
-    return expanded
+    return pair[0].to(fx.Float32), pair[1].to(fx.Float32)
 
 
-def _zero_wave_accumulator(contraction: str):
-    if contraction == CONTRACTION_PACKED:
-        return fx.Vector.filled(2, 0.0, fx.Float32)
-    return fx.Float32(0.0)
-
-
-def _contract_pair(accumulator, a_pair, b_pair, contraction: str):
-    if contraction == CONTRACTION_DOT2:
+def _contract_pair(accumulator, a_pair, b_pair, dot2: bool):
+    if dot2:
         return fx.Float32(
             fx.rocdl.fdot2_f32_bf16_(
                 T.f32,
@@ -359,8 +332,6 @@ def _contract_pair(accumulator, a_pair, b_pair, contraction: str):
                 fx.Float32(accumulator).ir_value(),
             )
         )
-    if contraction == CONTRACTION_PACKED:
-        return fx.fma(fx.Vector(a_pair), fx.Vector(b_pair), fx.Vector(accumulator))
     accumulator = fx.fma(a_pair[0], b_pair[0], fx.Float32(accumulator))
     return fx.fma(a_pair[1], b_pair[1], accumulator)
 
@@ -392,14 +363,6 @@ def _wavefront_reduce_sum_f32(value):
         value = _dpp_add_f32(value, DPP_ROW_SHR + shift)
     value = _dpp_add_f32(value, DPP_ROW_BCAST15)
     return _dpp_add_f32(value, DPP_ROW_BCAST31)
-
-
-def _reduce_wave_accumulator(accumulator, contraction: str):
-    if contraction != CONTRACTION_PACKED:
-        return _wavefront_reduce_sum_f32(accumulator)
-    lo = _wavefront_reduce_sum_f32(fx.Vector(accumulator)[0])
-    hi = _wavefront_reduce_sum_f32(fx.Vector(accumulator)[1])
-    return fx.Float32(lo) + fx.Float32(hi)
 
 
 def _convert_bf16(value):
@@ -477,19 +440,15 @@ def _make_launcher(launch, has_bias: bool, cache_tag: str):
 
 # smw: one wave per block_m x block_n tile of C.
 def _wave_accumulate(
-    accumulators, a_vectors, b_vectors, block_m, block_n, block_k, contraction
+    accumulators, a_vectors, b_vectors, block_m, block_n, block_k, dot2
 ):
     for pair in range_constexpr(block_k // 2):
         a_pairs = [
-            _prepare_pair(
-                _pack_bf16x2(vector[2 * pair], vector[2 * pair + 1]), contraction
-            )
+            _prepare_pair(_pack_bf16x2(vector[2 * pair], vector[2 * pair + 1]), dot2)
             for vector in a_vectors
         ]
         b_pairs = [
-            _prepare_pair(
-                _pack_bf16x2(vector[2 * pair], vector[2 * pair + 1]), contraction
-            )
+            _prepare_pair(_pack_bf16x2(vector[2 * pair], vector[2 * pair + 1]), dot2)
             for vector in b_vectors
         ]
         for row in range_constexpr(block_m):
@@ -498,7 +457,7 @@ def _wave_accumulate(
                     accumulators[row][column],
                     a_pairs[row],
                     b_pairs[column],
-                    contraction,
+                    dot2,
                 )
     return accumulators
 
@@ -515,7 +474,6 @@ def compile_small_m_wave(
     stages: int,
     waves_per_eu: int,
     b_non_temporal: bool,
-    contraction: str,
     has_bias: bool,
     strided_a: bool,
 ):
@@ -524,15 +482,16 @@ def compile_small_m_wave(
     ``strided_a`` compiles a variant that reads A's row stride at run time. The
     packed variant keeps the stride a compile-time constant.
     """
-    fields = (
-        f"t{block_m}x{block_n}x{block_k}x{stages}_eu{waves_per_eu}"
-        + ("_bnt" if b_non_temporal else "")
-        + (f"_ct{contraction}" if contraction else "")
+    fields = f"t{block_m}x{block_n}x{block_k}x{stages}_eu{waves_per_eu}" + (
+        "_bnt" if b_non_temporal else ""
     )
     kernel_name = _kernel_name(
         SMALL_M_WAVE_POLICY, m, n, k, arch, fields, has_bias, strided_a
     )
     mp, np, kvec = block_m, block_n, block_k
+    # gfx950 contracts bf16 pairs with v_dot2_f32_bf16; gfx942 has no BF16 dot2 and
+    # uses scalar FP32 FMAs (packed FP32 FMAs measured no faster on the shipped rows).
+    dot2 = arch == "gfx950"
     b_cache = CACHE_POLICY_NON_TEMPORAL if b_non_temporal else 0
     k_tile = WAVE_SIZE * kvec
     full_tiles = k // k_tile
@@ -570,8 +529,7 @@ def compile_small_m_wave(
             for column in range_constexpr(np)
         ]
         accumulators = [
-            [_zero_wave_accumulator(contraction) for _ in range_constexpr(np)]
-            for _ in range_constexpr(mp)
+            [fx.Float32(0.0) for _ in range_constexpr(np)] for _ in range_constexpr(mp)
         ]
 
         for batch in range_constexpr((full_tiles + depth - 1) // depth):
@@ -609,7 +567,7 @@ def compile_small_m_wave(
                     mp,
                     np,
                     kvec,
-                    contraction,
+                    dot2,
                 )
 
         if has_tail:
@@ -632,12 +590,12 @@ def compile_small_m_wave(
                 for column in range_constexpr(np)
             ]
             accumulators = _wave_accumulate(
-                accumulators, a_vectors, b_vectors, mp, np, kvec, contraction
+                accumulators, a_vectors, b_vectors, mp, np, kvec, dot2
             )
 
         reduced = [
             [
-                _reduce_wave_accumulator(accumulators[row][column], contraction)
+                _wavefront_reduce_sum_f32(accumulators[row][column])
                 for column in range_constexpr(np)
             ]
             for row in range_constexpr(mp)
@@ -1125,7 +1083,6 @@ def gemm_a16w16_small_m(
     group_m: int,
     waves_per_eu: int,
     b_non_temporal: bool = False,
-    contraction: str = "",
     a_lds: bool = False,
     persistent_n: bool = False,
     bias: torch.Tensor | None = None,
@@ -1148,7 +1105,6 @@ def gemm_a16w16_small_m(
         "k_waves": k_waves,
         "group_m": group_m,
         "waves_per_eu": waves_per_eu,
-        "contraction": contraction,
         "a_lds": a_lds,
         "persistent_n": persistent_n,
     }
@@ -1171,7 +1127,6 @@ def gemm_a16w16_small_m(
             stages,
             waves_per_eu,
             b_non_temporal,
-            contraction,
             bias is not None,
             strided_a,
         )

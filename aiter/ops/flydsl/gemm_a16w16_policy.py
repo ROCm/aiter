@@ -26,9 +26,6 @@ from .kernels.gemm_a16w16_gfx950 import (
 from .kernels.gemm_a16w16_kernel_gfx1250 import LDS_PAD_A, LDS_PAD_B
 from .kernels.gemm_a16w16_skinny_gfx950 import skinny_config_error
 from .kernels.gemm_a16w16_small_m import (
-    CONTRACTION_DOT2,
-    CONTRACTION_PACKED,
-    CONTRACTION_SCALAR,
     SMALL_M_ARCHS,
     SMALL_M_MAX_M,
     small_m_config_error,
@@ -403,7 +400,6 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
             "m_waves": 1,
             "k_stagger": 0,
             "use_half_tile_interleaved": False,
-            "contraction": "",
             "a_lds": False,
             "persistent_n": False,
             **fields,
@@ -414,20 +410,14 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
     non_temporal = (
         (False, True) if n * k * 2 >= _SMALL_M_NON_TEMPORAL_BYTES else (False,)
     )
-    contractions = (
-        (CONTRACTION_DOT2,)
-        if arch == "gfx950"
-        else (CONTRACTION_SCALAR, CONTRACTION_PACKED)
-    )
     wave_stages = (0, 2) if arch == "gfx950" and k >= 64 * 8 else (0,)
-    for block_m, block_k, block_n, stages, eu, bnt, contraction in itertools.product(
+    for block_m, block_k, block_n, stages, eu, bnt in itertools.product(
         [d for d in range(1, m + 1) if m % d == 0],
         (2, 4, 8),
         [d for d in (1, 2, 4) if n % d == 0],
         wave_stages,
         (2, 4),
         non_temporal,
-        contractions,
     ):
         add(
             policy="smw",
@@ -440,7 +430,6 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
             group_m=0,
             waves_per_eu=eu,
             b_non_temporal=bnt,
-            contraction=contraction,
         )
 
     # (block_k, k_waves): B load width, K unroll; stages is fixed by the arch

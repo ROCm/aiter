@@ -59,7 +59,7 @@ _HGEMM_KERNEL_RE = re.compile(
     r"w(?P<m_waves>\d+)x(?P<n_waves>\d+)x(?P<k_waves>\d+)_"
     r"bias(?P<has_bias>[01])_ktail(?P<has_k_tail>[01])_"
     r"gm(?P<group_m>\d+)(?:_stg(?P<k_stagger>\d+))?(?P<b_non_temporal>_bnt)?"
-    r"(?:_eu(?P<waves_per_eu>\d+))?(?:_ct(?P<contraction>[sp]))?"
+    r"(?:_eu(?P<waves_per_eu>\d+))?"
     r"(?P<a_lds>_lds)?(?P<persistent_n>_pn)?"
     r"_p(?P<policy>ft|ht|hti|sk|bs|rg|rk|smw|smbm|tdm|tdmi|tdma|tdmia)_"
     r"(?P<target_gfx>gfx[0-9a-z]+(?:-[0-9a-z]+)*)$"
@@ -80,8 +80,7 @@ RING_SPLITK_POLICY = "rk"
 # The small-M policies (kernels/gemm_a16w16_small_m.py) take an exact M of 1 to 5 on gfx942 and gfx950, bf16 in and out.
 # smw (one wave per output, v_dot2, no MFMA): t<M per wave>x<N per wave>x<K vector>x<prefetch depth>_ks1_w1x1x1_gm0.
 # smbm (4x4x4 MFMA): t4x<columns per wave>x<B load width>x<prefetch stages>_ks1_w1x<waves>x<K unroll>_gm1.
-# Their other axes are optional name fields: _eu<waves per EU>, _ct<s|p> (gfx942: scalar or packed FP32 instead of
-# v_dot2), _lds (A staged in LDS), _pn (persistent over N).
+# Their other axes are optional name fields: _eu<waves per EU>, _lds (A staged in LDS), _pn (persistent over N).
 # gfx1250 cluster-TDM policies. The value is the wave schedule: "tdmi"
 # interleaves the fragment order on even/odd waves.
 TDM_POLICIES = {"tdm": False, "tdmi": True}
@@ -148,7 +147,6 @@ def flydsl_hgemm_kernel_name(
     if policy in SMALL_M_POLICIES:
         small_m_suffix = (
             f"_eu{config['waves_per_eu']}"
-            + (f"_ct{config['contraction']}" if config.get("contraction") else "")
             + ("_lds" if config.get("a_lds") else "")
             + ("_pn" if config.get("persistent_n") else "")
         )
@@ -187,7 +185,6 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
     b_non_temporal = match.group("b_non_temporal") is not None
     small_m_fields = (
         "waves_per_eu",
-        "contraction",
         "a_lds",
         "persistent_n",
     )
@@ -307,7 +304,6 @@ def _small_m_kernel_params(match, dtype, out_dtype, k_stagger, b_non_temporal):
         "out_dtype": out_dtype,
         "target_gfx": match.group("target_gfx"),
         "waves_per_eu": int(match.group("waves_per_eu")),
-        "contraction": match.group("contraction") or "",
         "a_lds": match.group("a_lds") is not None,
         "persistent_n": match.group("persistent_n") is not None,
     }
@@ -344,7 +340,6 @@ def small_m_hgemm_kwargs(config: dict) -> dict:
         return {}
     return {
         "waves_per_eu": config["waves_per_eu"],
-        "contraction": config.get("contraction", ""),
         "a_lds": config.get("a_lds", False),
         "persistent_n": config.get("persistent_n", False),
     }
@@ -388,7 +383,6 @@ def flydsl_hgemm(
     b_non_temporal: bool = False,
     bpreshuffle: bool = False,
     waves_per_eu: int | None = None,
-    contraction: str = "",
     a_lds: bool = False,
     persistent_n: bool = False,
 ) -> torch.Tensor:
@@ -429,7 +423,7 @@ def flydsl_hgemm(
     ``policy="smw"``/``"smbm"`` select the small-M kernels (``kernels/gemm_a16w16_small_m.py``)
     for an exact M of 1 to 5 on gfx942 and gfx950, BF16 in and out, with the name
     fields described at ``SMALL_M_POLICIES`` and the small-M axes ``waves_per_eu``,
-    ``contraction``, ``a_lds`` and ``persistent_n``. A may
+    ``a_lds`` and ``persistent_n``. A may
     be a column slice of a wider activation and is read in place, without a copy.
     """
 
@@ -487,7 +481,6 @@ def flydsl_hgemm(
             group_m=group_m,
             waves_per_eu=waves_per_eu,
             b_non_temporal=b_non_temporal,
-            contraction=contraction,
             a_lds=a_lds,
             persistent_n=persistent_n,
             bias=bias,
