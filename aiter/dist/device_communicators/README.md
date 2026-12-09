@@ -191,6 +191,35 @@ used. To preserve an existing limit, replace the old name with
 when both are set, including when its value is negative. Older AITER versions
 that do not support the new name still need the old name.
 
+### FlyDSL Reduce-Scatter and All-Gather
+
+Set `AITER_FLY_RS_AG` to `FP`, `INT8`, `INT6` or `INT4` to send
+reduce-scatters and all-gathers through the FlyDSL Lamport kernels
+(`FlyQuickRsAg`). It is off when unset, and it does not depend on
+`AITER_QUICK_REDUCE_QUANTIZATION`.
+
+- `FP` is exact: bf16 on the wire, an fp32 sum in rank order, rounded once.
+  `INT8`, `INT6` and `INT4` quantize bf16 data in groups of 16.
+- A gather of any dtype other than bf16 moves its bytes unchanged, whatever
+  the level.
+- Only gfx950 over xGMI, at 2, 4 or 8 ranks.
+- `reduce_scatter_tensor` and `all_gather` take this path whatever their
+  `use_custom` argument says, when:
+  - the tensor is contiguous;
+  - every dim before the split dim is 1, so the split cuts the flat buffer
+    into contiguous blocks (dim 0, or dim 1 of `[1, T, H]`);
+  - each rank's block is a multiple of 16 bytes;
+  - the payload is inside the window.
+- A bf16 reduce-scatter is required: other dtypes fall back.
+- The payload is the full tensor: the reduce-scatter's input, or the
+  all-gather's output.
+- The windows come from measurements, per world size, op and level
+  (`RS_AG_POLICIES` in `aiter/ops/flydsl/rs_ag_policy.py`).
+- `AITER_FLY_RS_{MIN,MAX}_BYTES` and `AITER_FLY_AG_{MIN,MAX}_BYTES` override
+  the windows, in bytes. A maximum of `none` or `inf` means no limit, and a
+  maximum of 0 turns the op off.
+- Every rank must set the same values. If ranks disagree, no rank builds.
+
 ### Mutual Exclusion with Standard Interfaces
 
 Custom groups and standard parallel group interfaces are **mutually exclusive**:

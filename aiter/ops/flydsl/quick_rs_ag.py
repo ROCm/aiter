@@ -40,7 +40,7 @@ from flydsl.expr.typing import Int32, Int64, Stream
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
-from .allreduce_policy import MAX_PAYLOAD_BYTES, resolve_link
+from .collectives_shared_policy import MAX_PAYLOAD_BYTES, resolve_link
 from .comm_collectives_host_shared import (
     _StEngine,
     _validate_ipc_process_group,
@@ -64,6 +64,7 @@ from .kernels.comm.quick_rs_ag import (
 )
 from .kernels.comm.transport import WORLD
 from .kernels.tensor_shim import _run_compiled
+from .rs_ag_policy import SUPPORTED_ARCHS, SUPPORTED_LINKS
 
 logger = logging.getLogger("aiter")
 
@@ -74,9 +75,6 @@ LEVEL_NAMES = {FP: "FP", INT8: "INT8", INT6: "INT6", INT4: "INT4", RAW: "RAW"}
 LEVEL_CODECS = {FP: "bf16", INT8: "int8", INT6: "int6", INT4: "int4", RAW: "raw"}
 # Threads per workgroup.
 DEFAULT_BLOCK = 256
-# The arch and link this build targets.
-SUPPORTED_ARCH = "gfx950"
-SUPPORTED_LINK = "xgmi"
 _OWNER = "FlyQuickRsAg"
 # The residency tables of ``clamp_grid_cap`` name the wire formats of the
 # all-reduce; the exact codec has the fp16 passthrough's geometry.
@@ -113,7 +111,7 @@ class FlyQuickRsAg:
             check_world_size(int(world_size))
             from aiter.jit.utils.chip_info import get_gfx_runtime
 
-            return get_gfx_runtime() == SUPPORTED_ARCH
+            return get_gfx_runtime() in SUPPORTED_ARCHS
         except (ValueError, RuntimeError):
             return False
 
@@ -136,11 +134,11 @@ class FlyQuickRsAg:
             group, rank=rank, world_size=world_size, owner=_OWNER
         )
         arch = require_arch(owner=_OWNER)
-        if arch != SUPPORTED_ARCH:
-            raise RuntimeError(f"{_OWNER} supports {SUPPORTED_ARCH}, got {arch}")
+        if arch not in SUPPORTED_ARCHS:
+            raise RuntimeError(f"{_OWNER} supports {SUPPORTED_ARCHS}, got {arch}")
         link = resolve_link(None)
-        if link != SUPPORTED_LINK:
-            raise RuntimeError(f"{_OWNER} supports {SUPPORTED_LINK}, got {link}")
+        if link not in SUPPORTED_LINKS:
+            raise RuntimeError(f"{_OWNER} supports {SUPPORTED_LINKS}, got {link}")
         max_bytes = int(max_bytes)
         if not 0 < max_bytes <= MAX_PAYLOAD_BYTES:
             raise ValueError(
@@ -387,7 +385,9 @@ class FlyQuickRsAg:
                 f"full is {rows * row_bytes} B, over max_bytes={self.max_bytes}"
             )
         if out is None:
-            out = torch.empty((s + halo_rows, hidden), dtype=full.dtype, device=full.device)
+            out = torch.empty(
+                (s + halo_rows, hidden), dtype=full.dtype, device=full.device
+            )
         self._check_tensor(out, "out", 2)
         if tuple(out.shape) != (s + halo_rows, hidden):
             raise ValueError(
@@ -433,9 +433,7 @@ class FlyQuickRsAg:
         seg_bytes = s * hidden * shard.element_size()
         block_bytes = n * seg_bytes
         if seg_bytes % 16:
-            raise ValueError(
-                f"each segment ({seg_bytes} B) must be a multiple of 16 B"
-            )
+            raise ValueError(f"each segment ({seg_bytes} B) must be a multiple of 16 B")
         if w * block_bytes > self.max_bytes:
             raise ValueError(
                 f"the gathered tensor is {w * block_bytes} B, over "

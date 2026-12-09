@@ -47,7 +47,6 @@ from .allreduce_policy import (
     HIER_LOCAL_SCHEDULES,
     HIER_SUPER_TILES,
     HIER_X_CODEC,
-    INBOX_MEMORY_MODES,
     MESH_CODECS,
     MIN_BATCH_BLOCKS,
     PAD_MASK_MAX_BYTES,
@@ -76,6 +75,7 @@ from .allreduce_policy import (
     ring_st_ladder,
     select_rung,
 )
+from .collectives_shared_policy import INBOX_MEMORY_MODES
 from .comm_collectives_host_shared import (
     _cuda_index,
     _StEngine,

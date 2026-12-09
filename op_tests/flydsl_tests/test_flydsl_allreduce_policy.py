@@ -30,6 +30,7 @@ from aiter.dist.device_communicators.flydsl_backends import (
 # FlyDSL selectors have to close.
 from aiter.dist.device_communicators.quick_all_reduce import is_weak_contiguous
 from aiter.ops.flydsl import allreduce_policy as P
+from aiter.ops.flydsl import collectives_shared_policy as S
 from aiter.ops.flydsl import comm_collectives_host_shared as H
 from aiter.ops.flydsl.allreduce_policy import (
     RING_SUPER_TILES,
@@ -370,39 +371,39 @@ def test_link_variable_backs_up_an_unreadable_probe():
     # is unreadable the variable decides, and is stripped, lowercased and
     # validated against LINKS.
     probe = "aiter.ops.flydsl.comm_collectives_host_shared.probe_xgmi_peer_links"
-    P._probe_link.cache_clear()
+    S._probe_link.cache_clear()
     with mock.patch(probe, return_value=None):
         with _env(AITER_FLY_AR_LINK=" PCIe "):
-            assert P.detect_link() == "pcie"
+            assert S.detect_link() == "pcie"
         with _env(AITER_FLY_AR_LINK="xgmi"):
-            assert P.detect_link() == "xgmi"
-            assert P.resolve_link(None) == "xgmi"
+            assert S.detect_link() == "xgmi"
+            assert S.resolve_link(None) == "xgmi"
         with _env(AITER_FLY_AR_LINK="nvlink"), pytest.raises(ValueError, match="LINK"):
-            P.detect_link()
-    P._probe_link.cache_clear()
+            S.detect_link()
+    S._probe_link.cache_clear()
 
 
 def test_unreadable_topology_needs_the_link_variable():
     env = {k: v for k, v in os.environ.items() if k != "AITER_FLY_AR_LINK"}
     probe = "aiter.ops.flydsl.comm_collectives_host_shared.probe_xgmi_peer_links"
     for found, expected in ((True, "xgmi"), (False, "pcie")):
-        P._probe_link.cache_clear()
+        S._probe_link.cache_clear()
         with (
             mock.patch.dict(os.environ, env, clear=True),
             mock.patch(probe, return_value=found),
         ):
-            assert P.detect_link() == expected
-    P._probe_link.cache_clear()
+            assert S.detect_link() == expected
+    S._probe_link.cache_clear()
     with (
         mock.patch.dict(os.environ, env, clear=True),
         mock.patch(probe, return_value=None),
     ):
         with pytest.raises(ValueError, match="AITER_FLY_AR_LINK"):
-            P.detect_link()
+            S.detect_link()
         # The variable replaces the probe, so an unreadable topology is fine.
         with _env(AITER_FLY_AR_LINK="xgmi"):
-            assert P.detect_link() == "xgmi"
-    P._probe_link.cache_clear()
+            assert S.detect_link() == "xgmi"
+    S._probe_link.cache_clear()
 
 
 @pytest.mark.parametrize("cell", [("xgmi", ws, "gfx950") for ws in WORLDS])
@@ -573,11 +574,11 @@ def test_hier_lds_follows_the_local_schedules():
 def test_default_inbox_memory():
     """Uncached on xGMI and at TP2, fine-grained on PCIe above TP2."""
     for ws in WORLDS:
-        assert P.default_inbox_memory(ws, "xgmi") == "uncached"
-        assert P.default_inbox_memory(ws, "pcie") == (
+        assert S.default_inbox_memory(ws, "xgmi") == "uncached"
+        assert S.default_inbox_memory(ws, "pcie") == (
             "uncached" if ws == 2 else "finegrained"
         )
-    assert set(P.INBOX_MEMORY_MODES) - {"auto"} == {"uncached", "finegrained"}
+    assert set(S.INBOX_MEMORY_MODES) - {"auto"} == {"uncached", "finegrained"}
 
 
 @pytest.mark.parametrize("cell", CELLS)
@@ -1316,7 +1317,7 @@ def _policy_agreement_rank(rank, init_method, queue, differ_by):
 
     with (
         mock.patch("aiter.jit.utils.chip_info.get_gfx_runtime", return_value="gfx950"),
-        mock.patch.object(P, "detect_link", return_value="pcie"),
+        mock.patch.object(S, "detect_link", return_value="pcie"),
         mock.patch.object(B.FlyDSLAllReduceRMSNorm, "_build", fake_build),
     ):
         backend = B.FlyDSLAllReduceRMSNorm(
@@ -1379,7 +1380,7 @@ def _plain_agreement_rank(rank, init_method, queue, differ):
 
     with (
         mock.patch("aiter.jit.utils.chip_info.get_gfx_runtime", return_value="gfx950"),
-        mock.patch.object(P, "detect_link", return_value="pcie"),
+        mock.patch.object(S, "detect_link", return_value="pcie"),
         mock.patch.object(B, "FlyQuickAllReduce", side_effect=fake_engine),
     ):
         backend = B.FlyDSLQuickAllReduce(
@@ -1887,7 +1888,7 @@ def test_quick_allreduce_builds_only_the_engines_its_window_selects():
         lo, hi = policy.window(alg, quantized=True).inclusive_range()
         assert eng.cfgs_for(lo, hi) == list(eng._by_cfg), alg
         # A wider request is cut to the window rather than failing.
-        assert eng.cfgs_for(0, P.MAX_PAYLOAD_BYTES) == list(eng._by_cfg), alg
+        assert eng.cfgs_for(0, S.MAX_PAYLOAD_BYTES) == list(eng._by_cfg), alg
         for e in (eng, full[alg]):
             e._by_cfg = {}
 
@@ -1940,7 +1941,7 @@ def test_fused_ladders_build_no_super_tile_the_window_never_selects(
         )
         for hidden in (4096, 6144, 7168, 8192):
             eng._build_hidden(hidden)
-            picked = set(eng.cfgs_for(hidden, eng.min_bytes, P.MAX_PAYLOAD_BYTES))
+            picked = set(eng.cfgs_for(hidden, eng.min_bytes, S.MAX_PAYLOAD_BYTES))
             idle = [
                 key[1:]
                 for key in eng._by_cfg

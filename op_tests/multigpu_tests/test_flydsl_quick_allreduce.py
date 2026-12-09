@@ -189,9 +189,8 @@ from aiter.test_common import benchmark, checkAllclose
 
 set_start_method("spawn", force=True)
 
-from aiter.ops.flydsl import allreduce_policy as fly_policy
+from aiter.ops.flydsl import allreduce_policy as ar_policy
 from aiter.ops.flydsl.allreduce_policy import (
-    MAX_PAYLOAD_BYTES,
     SUPPORTED_ARCHS,
     SUPPORTED_BLOCKS,
     SUPPORTED_WORLDS,
@@ -200,6 +199,10 @@ from aiter.ops.flydsl.allreduce_policy import (
     hier_st_ladder,
     mesh_st_ladder,
     ring_st_ladder,
+)
+from aiter.ops.flydsl.collectives_shared_policy import (
+    MAX_PAYLOAD_BYTES,
+    detect_link,
 )
 from aiter.ops.flydsl.comm_collectives_host_shared import clamp_grid_cap
 from aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh import DEFAULT_DIVISOR
@@ -673,14 +676,14 @@ def _ladder(algorithm: str, world_size: int, link: str) -> tuple:
         return mesh_st_ladder(world_size=world_size, link=link)
     if algorithm == "hier":
         if not _has_hier_ladder(world_size, link):
-            return fly_policy.HIER_ST_LADDER[HIER_TEST_LADDER_CELL]
+            return ar_policy.HIER_ST_LADDER[HIER_TEST_LADDER_CELL]
         return hier_st_ladder(world_size=world_size, link=link)
     return ring_st_ladder(world_size=world_size, link=link)
 
 
 def _has_hier_ladder(world_size: int, link: str) -> bool:
     """Whether production has a hierarchical ladder for this host."""
-    return (ARCH, link, int(world_size)) in fly_policy.HIER_ST_LADDER
+    return (ARCH, link, int(world_size)) in ar_policy.HIER_ST_LADDER
 
 
 def _host_groups(world_size: int):
@@ -715,7 +718,7 @@ def _env_groups(world_size: int):
 def _policy(world_size: int, link: str):
     """The plain policy production dispatch runs on this host: the table row
     with its overrides, and the hierarchical window on when the GPUs split."""
-    policy = fly_policy.resolve_family_policy(world_size=world_size, link=link)
+    policy = ar_policy.resolve_family_policy(world_size=world_size, link=link)
     return policy.with_topology(hierarchical=_host_groups(world_size) is not None)
 
 
@@ -727,8 +730,8 @@ def _ships(world_size: int, algorithm: str, link: str, fused: bool = False) -> b
     the GPUs to split."""
     if algorithm == "hier" and _host_groups(world_size) is None:
         return False
-    return fly_policy._has_ladder(
-        fly_policy.AllReduceAlgorithm(algorithm),
+    return ar_policy._has_ladder(
+        ar_policy.AllReduceAlgorithm(algorithm),
         (ARCH, link, int(world_size)),
         fused=fused,
     )
@@ -868,7 +871,7 @@ def _ship_payloads(
     comes back so the run can check that kernel list against the engine's own.
     """
     policy = _policy(world_size, link)
-    window = policy.window(fly_policy.AllReduceAlgorithm(algorithm), quantized=True)
+    window = policy.window(ar_policy.AllReduceAlgorithm(algorithm), quantized=True)
     if window is not None:
         lo, hi = window.inclusive_range()
         payloads = set(_kernel_payloads(world_size, algorithm, link, lo, hi).values())
@@ -880,9 +883,9 @@ def _ship_payloads(
     quant = [
         w
         for alg in (
-            fly_policy.AllReduceAlgorithm.TwoShotMesh,
-            fly_policy.AllReduceAlgorithm.TwoShotRing,
-            fly_policy.AllReduceAlgorithm.TwoShotHierarchical,
+            ar_policy.AllReduceAlgorithm.TwoShotMesh,
+            ar_policy.AllReduceAlgorithm.TwoShotRing,
+            ar_policy.AllReduceAlgorithm.TwoShotHierarchical,
         )
         if (w := policy.window(alg, quantized=True)) is not None
     ]
@@ -1069,11 +1072,11 @@ def _test_ladder(
     string form) override every rung, as the engine's own ``handshake`` does. A schedule with no production ladder on this host
     (the ring on xGMI) gets one rung, if every knob is pinned.
     """
-    link = fly_policy.detect_link()
+    link = detect_link()
     pinned = None not in (super_tile, grid_cap, block)
     if pinned and not _ships(world_size, algorithm, link):
         # A hierarchical rung is on the Lamport handshake, the only one it has.
-        rung_cls = fly_policy.HierRung if algorithm == "hier" else TwoShotRung
+        rung_cls = ar_policy.HierRung if algorithm == "hier" else TwoShotRung
         ladder = (
             rung_cls(
                 min_bytes=0,
@@ -1120,8 +1123,7 @@ def _engine(rank: int, tp: int, gloo, device, engine_kw: dict):
         if k in engine_kw
     }
     if knobs or (
-        engine_kw["algorithm"] == "hier"
-        and not _has_hier_ladder(tp, fly_policy.detect_link())
+        engine_kw["algorithm"] == "hier" and not _has_hier_ladder(tp, detect_link())
     ):
         engine_kw["ladder"] = _test_ladder(
             engine_kw["algorithm"], tp, handshake=engine_kw.get("handshake"), **knobs
@@ -1562,7 +1564,7 @@ def _capture_first_rank(rank: int, tp: int, init_method: str) -> dict:
 
     try:
         if built:
-            link = fly_policy.detect_link()
+            link = detect_link()
             cases = []
             for alg, eng in fly.engines.items():
                 lo, hi = fly.policy.window(alg, quantized=True).inclusive_range()
@@ -3182,10 +3184,10 @@ def _option_summary(rows: list[dict]) -> dict:
 def _fused_ladder(algorithm: str, hidden: int, tp: int) -> tuple:
     """The shipped fused ladder of *algorithm* at *hidden*."""
     of = {
-        "mesh": fly_policy.fused_mesh_st_ladder,
-        "ring": fly_policy.fused_ring_st_ladder,
+        "mesh": ar_policy.fused_mesh_st_ladder,
+        "ring": ar_policy.fused_ring_st_ladder,
     }[algorithm]
-    return of(world_size=tp, link=fly_policy.detect_link(), hidden=hidden)
+    return of(world_size=tp, link=detect_link(), hidden=hidden)
 
 
 def _fused_rung_grid(
@@ -3223,13 +3225,13 @@ def _fused_threshold_cases(walk: list, algorithm: str, tp: int) -> list[fab.Fuse
     grid and the walk's first and last payload of a rung may both sit on one
     side of it. Each probe is the last payload before and the first at the threshold.
     """
-    link = fly_policy.detect_link()
+    link = detect_link()
     batched = has_release_fence(resolve_inbox_flags("auto", tp, link)[1])
     cu_count = int(torch.cuda.get_device_properties(0).multi_processor_count)
     have = {(c.hidden, c.tokens) for c in walk}
     # The policy window, as the walk takes it.
-    window = fly_policy.resolve_fused_policy(world_size=tp, link=link).window(
-        fly_policy.AllReduceAlgorithm(algorithm), quantized=True
+    window = ar_policy.resolve_fused_policy(world_size=tp, link=link).window(
+        ar_policy.AllReduceAlgorithm(algorithm), quantized=True
     )
     if window is None:
         return []
@@ -3268,7 +3270,7 @@ def _shipped_cases(tp: int, algorithm: str) -> list[tuple]:
     shapes of ``fab.fused_ladder_cases`` with the epilogue options alternated over
     them. Both are runtime flags rather than instances, so every width sees both
     without a sweep of their own."""
-    walk = fab.fused_ladder_cases(algorithm, tp, fly_policy.detect_link())
+    walk = fab.fused_ladder_cases(algorithm, tp, detect_link())
     walk = walk + _fused_threshold_cases(walk, algorithm, tp)
     return [
         (c.tokens, c.hidden, bool(i % 2), bool(i // 2 % 2), c)
@@ -3367,9 +3369,7 @@ def test_quick_allreduce_rmsnorm_shipped(tp, algorithm):
     """
     walk = _shipped_cases(tp, algorithm)
     if not walk:
-        shipped = algorithm in FUSED_SHIPPED_ROUTES.get(
-            (ARCH, fly_policy.detect_link(), tp), ()
-        )
+        shipped = algorithm in FUSED_SHIPPED_ROUTES.get((ARCH, detect_link(), tp), ())
         _check(
             f"tp={tp} fused {algorithm} shipped walk",
             (
@@ -3390,7 +3390,7 @@ def test_quick_allreduce_rmsnorm_shipped(tp, algorithm):
     # batch (inbox type) and the resident-clamped grid (CU count). The fused
     # engine batches only behind a release fence -- not ``batches_publishes``,
     # whose PCIe-ring clause is the plain engine's alone.
-    link = fly_policy.detect_link()
+    link = detect_link()
     batched = has_release_fence(resolve_inbox_flags("auto", tp, link)[1])
     cu_count = int(torch.cuda.get_device_properties(0).multi_processor_count)
     fails, rows_all = [], []
@@ -3783,7 +3783,7 @@ def _capture_first_fused_rank(rank: int, tp: int, init_method: str) -> dict:
     torch.cuda.set_device(device)
     os.environ["AITER_FLY_AR"] = "1"
     os.environ["AITER_QUICK_REDUCE_QUANTIZATION"] = "INT4"
-    os.environ[fly_policy.FUSED_HIDDENS_ENV] = str(hidden)
+    os.environ[ar_policy.FUSED_HIDDENS_ENV] = str(hidden)
     set_custom_all_reduce(False)
     init_distributed_environment(
         world_size=tp, rank=rank, distributed_init_method=init_method
@@ -4043,8 +4043,8 @@ def _bare_fused_engine(algorithm: str, tp: int, **knobs):
     algo = HOST_ALGORITHMS[algorithm]
     eng = FlyQuickAllReduceRMSNorm.__new__(FlyQuickAllReduceRMSNorm)
     eng.world_size = tp
-    eng.link = fly_policy.detect_link()
-    eng.arch = fly_policy.detect_arch()
+    eng.link = detect_link()
+    eng.arch = ar_policy.detect_arch()
     eng._algo = algo
     eng.rs_codec, _ag = _resolve_codecs(algo, tp, None, None)
     eng.block = knobs.get("block")
@@ -5068,7 +5068,7 @@ def _bench_fused_rank(
     if nccl is not None and nccl.disabled:
         nccl = None
     level = QuickReduceRegime[HIP_QR_REGIME]
-    link = fly_policy.detect_link()
+    link = detect_link()
     # Built in a fixed order: each engine's IPC exchange is a collective, and
     # so is each width's build (``preload`` below).
     specs = [(a, a, {}) for a in algorithms]
@@ -5108,7 +5108,7 @@ def _bench_fused_rank(
     oneshot = OneShotAllReduceRMSNorm(
         group=gloo, device=device, rank=rank, world_size=tp, max_bytes=1 << 30
     )
-    policy = fly_policy.resolve_fused_policy(world_size=tp, link=link)
+    policy = ar_policy.resolve_fused_policy(world_size=tp, link=link)
     spec_of = {name: (algorithm, knobs) for name, algorithm, knobs in specs}
     reps, rounds = timing
     eps = fab.RMS_EPS
@@ -5429,7 +5429,7 @@ def _bench_fused(args, tps, algos, link) -> None:
         shipped = tuple(a for a in algos if _ships(tp, a, link, fused=True))
         if not shipped:
             continue
-        policy = fly_policy.resolve_fused_policy(world_size=tp, link=link)
+        policy = ar_policy.resolve_fused_policy(world_size=tp, link=link)
         key = _bench_key(tp, shipped, None, None, extra, "ar_rmsnorm", mxfp4)
         for shape in shapes:
             _register(key, shape)
@@ -5841,7 +5841,7 @@ def main():
         for mnk in args.mnk:
             if not isinstance(mnk, tuple) or len(mnk) != 2:
                 raise ValueError(f"-s expects tokens,hidden; got {mnk!r}")
-    link = fly_policy.detect_link()
+    link = detect_link()
 
     if args.scenario == "bench":
         if dts:

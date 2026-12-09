@@ -161,15 +161,15 @@ from aiter.test_common import benchmark, checkAllclose
 
 set_start_method("spawn", force=True)
 
-from aiter.ops.flydsl import allreduce_policy as fly_policy
+from aiter.ops.flydsl import allreduce_policy as ar_policy
 from aiter.ops.flydsl.allreduce_policy import (
     SUPPORTED_ARCHS,
     SUPPORTED_BLOCKS,
     SUPPORTED_WORLDS,
     FusedOneShotRung,
-    detect_link,
     oneshot_ladder,
 )
+from aiter.ops.flydsl.collectives_shared_policy import detect_link
 
 ARCH = get_gfx()
 
@@ -403,8 +403,8 @@ def _production_payloads(tp: int, link: str) -> tuple[list[int], tuple[int, int]
     slice of the window; both ends of every slice are taken, which reaches
     every rung and the largest payload each is asked to move.
     """
-    window = fly_policy.resolve_family_policy(world_size=tp, link=link).window(
-        fly_policy.AllReduceAlgorithm.OneShot, quantized=False
+    window = ar_policy.resolve_family_policy(world_size=tp, link=link).window(
+        ar_policy.AllReduceAlgorithm.OneShot, quantized=False
     )
     lo, hi = window.inclusive_range()
     ladder = oneshot_ladder(world_size=tp, link=link)
@@ -935,7 +935,7 @@ def _capture_first_rank(rank: int, tp: int, init_method: str) -> dict:
             ]
             # The smallest whole-row payload of every served rung.
             first = {}
-            for nbytes in _production_payloads(tp, fly_policy.detect_link())[0]:
+            for nbytes in _production_payloads(tp, detect_link())[0]:
                 if lo <= nbytes <= hi:
                     first.setdefault(eng._pick_cfg(nbytes), nbytes)
             cases = []
@@ -1501,7 +1501,7 @@ def _fused_dispatch_rank(rank: int, tp: int, init_method: str, regime: str) -> d
     hidden = FUSED_FRESH_HIDDEN
     row_bytes = hidden * 2
     quantized = regime == "INT4"
-    policy = fly_policy.resolve_fused_policy(world_size=tp)
+    policy = ar_policy.resolve_fused_policy(world_size=tp)
     probes = []
     try:
         ran = []
@@ -1523,7 +1523,7 @@ def _fused_dispatch_rank(rank: int, tp: int, init_method: str, regime: str) -> d
             rhi = min(hi, FUSED_DISPATCH_TOP_BYTES) // row_bytes * row_bytes
             if rlo <= rhi:
                 sizes.update((rlo, rhi))
-                if alg == fly_policy.AllReduceAlgorithm.OneShot:
+                if alg == ar_policy.AllReduceAlgorithm.OneShot:
                     sizes.add(rhi + row_bytes)
                     if rlo > row_bytes:
                         sizes.add(rlo - row_bytes)
@@ -1542,7 +1542,7 @@ def _fused_dispatch_rank(rank: int, tp: int, init_method: str, regime: str) -> d
                 if alg is None
                 else (
                     "exact"
-                    if alg == fly_policy.AllReduceAlgorithm.OneShot
+                    if alg == ar_policy.AllReduceAlgorithm.OneShot
                     else "quantized"
                 )
             )
@@ -1599,7 +1599,7 @@ def _fused_prepare_fails_rank(rank: int, tp: int, init_method: str) -> dict:
     hidden = FUSED_FRESH_HIDDEN
     row_bytes = hidden * 2
     lo, _hi = backend._windows[
-        fly_policy.AllReduceAlgorithm.OneShot.value
+        ar_policy.AllReduceAlgorithm.OneShot.value
     ].inclusive_range()
     m = max(-(-lo // row_bytes), 1)
     ran = []
@@ -1964,9 +1964,9 @@ def _capture_ready_failures(rank, tp, hidden, device, dist) -> list[str]:
     )
     if backend.disabled:
         return ["the exact fused backend is disabled"]
-    eng = backend._engines[fly_policy.AllReduceAlgorithm.OneShot.value]
+    eng = backend._engines[ar_policy.AllReduceAlgorithm.OneShot.value]
     lo, hi = backend._windows[
-        fly_policy.AllReduceAlgorithm.OneShot.value
+        ar_policy.AllReduceAlgorithm.OneShot.value
     ].inclusive_range()
     row_bytes = hidden * 2
     eng._build_hidden(hidden)  # builds the width without compiling any rung
@@ -2427,7 +2427,7 @@ def test_one_shot_allreduce_rmsnorm_shipped(world_size, split):
     """
     env = {"AITER_FLY_AR_FUSED_SPLIT": "1"} if split else {}
     with mock.patch.dict(os.environ, env):
-        walk = fab.fused_ladder_cases("oneshot", world_size, fly_policy.detect_link())
+        walk = fab.fused_ladder_cases("oneshot", world_size, detect_link())
         pairs = [(c.tokens, c.hidden) for c in walk]
         if not pairs:
             return
@@ -2743,7 +2743,7 @@ def test_fused_allreduce_rmsnorm_prepare_fails(world_size):
     the production dispatch serves it with the next backend (see
     ``_fused_prepare_fails_rank``)."""
     ranks = _spawn(_fused_prepare_fails_rank, world_size)
-    want_failed = [(fly_policy.AllReduceAlgorithm.OneShot.value, FUSED_FRESH_HIDDEN)]
+    want_failed = [(ar_policy.AllReduceAlgorithm.OneShot.value, FUSED_FRESH_HIDDEN)]
     for rank, r in enumerate(ranks):
         where = f"tp={world_size}, rank {rank}"
         assert "error" not in r, f"{where}: {r.get('error')}"
@@ -3569,7 +3569,7 @@ def _teardown_group(group) -> None:
 
 def _fused_route(tp: int, link: str, nbytes: int) -> tuple[str, str]:
     """The fused families the policy routes *nbytes* to, quantized and exact."""
-    policy = fly_policy.resolve_fused_policy(world_size=tp, link=link)
+    policy = ar_policy.resolve_fused_policy(world_size=tp, link=link)
     got = []
     for quantized in (True, False):
         alg = policy.select(nbytes, quantized=quantized)
@@ -3773,7 +3773,7 @@ def main():
         )
     ]
     given = None if args.mnk is None else [(int(t), int(h)) for t, h in args.mnk]
-    link = fly_policy.detect_link()
+    link = detect_link()
 
     if args.scenario == "bench":
         if dts:

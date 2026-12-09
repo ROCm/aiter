@@ -13,7 +13,7 @@ import flydsl.compiler as flyc
 import torch
 import torch.distributed as dist
 
-from .allreduce_policy import (
+from .collectives_shared_policy import (
     INBOX_MEMORY_MODES,
     MAX_PAYLOAD_BYTES,
     PAYLOAD_ALIGN_BYTES,

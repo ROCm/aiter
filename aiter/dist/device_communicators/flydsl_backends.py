@@ -2,12 +2,17 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """The FlyDSL backends of the communicators: the quantized plain all-reduce
 (``FlyDSLQuickAllReduce``), the fused all-reduce + RMSNorm
-(``FlyDSLAllReduceRMSNorm``) and the exact Gemma all-reduce + RMSNorm on
-graph-registered inputs (``FlyDSLPullAllReduceRMSNorm``).
+(``FlyDSLAllReduceRMSNorm``), the exact Gemma all-reduce + RMSNorm on
+graph-registered inputs (``FlyDSLPullAllReduceRMSNorm``), and the Lamport
+reduce-scatter and all-gather (``FlyDSLQuickRsAg``).
 
-The message size windows come from the policies, ``resolve_family_policy`` and
-``resolve_fused_policy``, and ``AITER_FLY_AR_<ALG>_{MIN,MAX}_BYTES`` and
+The all-reduce message size windows come from the policies,
+``resolve_family_policy`` and ``resolve_fused_policy``, and
+``AITER_FLY_AR_<ALG>_{MIN,MAX}_BYTES`` and
 ``AITER_FLY_AR_FUSED_<ALG>_{MIN,MAX}_BYTES`` override them.
+
+The reduce-scatter and all-gather windows come from ``resolve_rs_ag_policy``
+(``rs_ag_policy``), and ``AITER_FLY_{RS,AG}_{MIN,MAX}_BYTES`` override them.
 """
 
 import hashlib
@@ -23,7 +28,9 @@ logger = logging.getLogger(__name__)
 # Importing these pulls in flydsl, an optional dependency whose version is
 # checked at import time.
 try:
-    from aiter.ops.flydsl import allreduce_policy as fly_policy
+    from aiter.ops.flydsl import allreduce_policy as ar_policy
+    from aiter.ops.flydsl import collectives_shared_policy as shared_policy
+    from aiter.ops.flydsl import quick_rs_ag, rs_ag_policy
     from aiter.ops.flydsl.comm_collectives_host_shared import (
         _cuda_index,
         eligible_payload_bytes,
@@ -38,7 +45,8 @@ try:
 
     _FLY_IMPORT_OK = True
 except Exception:  # noqa: BLE001
-    fly_policy = None
+    ar_policy = None
+    shared_policy = None
     _cuda_index = None
     check_groups = None
     eligible_payload_bytes = None
@@ -46,6 +54,8 @@ except Exception:  # noqa: BLE001
     OneShotAllReduceRMSNorm = None
     FlyQuickAllReduce = None
     FlyQuickAllReduceRMSNorm = None
+    quick_rs_ag = None
+    rs_ag_policy = None
     _FLY_IMPORT_OK = False
 
 # Quantization levels the FlyDSL plain all-reduce serves, by quick-reduce
@@ -168,8 +178,8 @@ def _policy_digest(
         link,
         arch,
         policy,
-        fly_policy.fused_platform_ladders(world_size=world_size, link=link, arch=arch),
-        fly_policy.fused_hiddens(hiddens),
+        ar_policy.fused_platform_ladders(world_size=world_size, link=link, arch=arch),
+        ar_policy.fused_hiddens(hiddens),
     )
     return _digest(parts)
 
@@ -228,7 +238,7 @@ class FlyDSLQuickAllReduce:
         link = policy = None
         if not _FLY_IMPORT_OK:
             logger.debug("%s disabled: flydsl is not importable.", self._tag)
-        elif not fly_policy.enabled():
+        elif not ar_policy.enabled():
             pass
         elif quantization is None:
             logger.debug("%s disabled: no FlyDSL schedule for this regime.", self._tag)
@@ -238,21 +248,21 @@ class FlyDSLQuickAllReduce:
                 self._tag,
                 tuple(FLY_QUANTIZATIONS),
             )
-        elif world_size not in fly_policy.SUPPORTED_WORLDS:
+        elif world_size not in ar_policy.SUPPORTED_WORLDS:
             logger.debug("%s disabled: no schedule for TP%d.", self._tag, world_size)
         else:
             from aiter.jit.utils.chip_info import get_gfx_runtime
 
             arch = get_gfx_runtime()
-            if arch not in fly_policy.SUPPORTED_ARCHS:
+            if arch not in ar_policy.SUPPORTED_ARCHS:
                 logger.debug("%s disabled: unsupported arch %s.", self._tag, arch)
             else:
                 # The link and the policy come from the environment of each
                 # process, and a digest of everything the build depends on is
                 # what the ranks compare.
                 try:
-                    link = fly_policy.detect_link()
-                    policy = fly_policy.resolve_family_policy(
+                    link = shared_policy.detect_link()
+                    policy = ar_policy.resolve_family_policy(
                         world_size=world_size, arch=arch, link=link
                     )
                     digest = _digest(
@@ -266,7 +276,7 @@ class FlyDSLQuickAllReduce:
                             policy,
                         )
                     )
-                except fly_policy.NoPolicyError as e:
+                except ar_policy.NoPolicyError as e:
                     logger.debug("%s disabled: %s", self._tag, e)
                 except ValueError as e:
                     logger.warning("%s disabled: %s", self._tag, e)
@@ -317,7 +327,7 @@ class FlyDSLQuickAllReduce:
         algorithms = [
             alg
             for alg in policy.algorithms(quantized=True)
-            if alg != fly_policy.AllReduceAlgorithm.OneShot
+            if alg != ar_policy.AllReduceAlgorithm.OneShot
         ]
         if not algorithms:
             logger.debug("%s disabled by the policy.", self._tag)
@@ -329,7 +339,7 @@ class FlyDSLQuickAllReduce:
             for alg in algorithms:
                 # The policy window is the floor here, not the engine's own,
                 # and the engine builds only what the window routes to it.
-                hier = alg == fly_policy.AllReduceAlgorithm.TwoShotHierarchical
+                hier = alg == ar_policy.AllReduceAlgorithm.TwoShotHierarchical
                 window = policy.window(alg, quantized=True).inclusive_range()
                 self.engines[alg] = FlyQuickAllReduce(
                     group=group,
@@ -485,17 +495,17 @@ class FlyDSLAllReduceRMSNorm:
         link = policy = None
         if not _FLY_IMPORT_OK:
             logger.debug("%s disabled: flydsl is not importable.", self._tag)
-        elif not fly_policy.enabled():
+        elif not ar_policy.enabled():
             pass
         elif not serve:
             logger.debug("%s disabled: not served in this configuration.", self._tag)
-        elif world_size not in fly_policy.SUPPORTED_WORLDS:
+        elif world_size not in ar_policy.SUPPORTED_WORLDS:
             logger.debug("%s disabled: no schedule for TP%d.", self._tag, world_size)
         else:
             from aiter.jit.utils.chip_info import get_gfx_runtime
 
             arch = get_gfx_runtime()
-            if arch not in fly_policy.SUPPORTED_ARCHS:
+            if arch not in ar_policy.SUPPORTED_ARCHS:
                 logger.debug("%s disabled: unsupported arch %s.", self._tag, arch)
             else:
                 # The link and the policy come from the environment of each
@@ -505,8 +515,8 @@ class FlyDSLAllReduceRMSNorm:
                 # would build (or the declined marker) first, and all of them
                 # proceed only when the digests are the same.
                 try:
-                    link = fly_policy.detect_link()
-                    policy = fly_policy.resolve_fused_policy(
+                    link = shared_policy.detect_link()
+                    policy = ar_policy.resolve_fused_policy(
                         world_size=world_size, arch=arch, link=link
                     )
                     digest = _policy_digest(
@@ -517,7 +527,7 @@ class FlyDSLAllReduceRMSNorm:
                         world_size=world_size,
                         hiddens=hiddens,
                     )
-                except fly_policy.NoPolicyError as e:
+                except ar_policy.NoPolicyError as e:
                     logger.debug("%s disabled: %s", self._tag, e)
                 except ValueError as e:
                     logger.warning("%s disabled: %s", self._tag, e)
@@ -535,7 +545,7 @@ class FlyDSLAllReduceRMSNorm:
         self._windows = {
             alg.value: policy.window(alg, quantized=self._quantized)
             for alg in policy.algorithms(quantized=self._quantized)
-            if self._quantized != (alg == fly_policy.AllReduceAlgorithm.OneShot)
+            if self._quantized != (alg == ar_policy.AllReduceAlgorithm.OneShot)
         }
         if not self._windows:
             logger.debug("%s disabled by the policy.", self._tag)
@@ -573,7 +583,7 @@ class FlyDSLAllReduceRMSNorm:
         # capturing. This is the only path that needs no cooperation from
         # the caller's warmup. A width that fails here is marked failed, and
         # the predicate declines it.
-        for h in fly_policy.fused_hiddens(hiddens):
+        for h in ar_policy.fused_hiddens(hiddens):
             for family in self._families_for(h):
                 self._prepare(family, h)
 
@@ -591,7 +601,7 @@ class FlyDSLAllReduceRMSNorm:
             "world_size": self.world_size,
             "link": self.link,
         }
-        if family == fly_policy.AllReduceAlgorithm.OneShot.value:
+        if family == ar_policy.AllReduceAlgorithm.OneShot.value:
             return OneShotAllReduceRMSNorm(
                 **common, max_bytes=self._windows[family].inclusive_range()[1]
             )
@@ -742,7 +752,7 @@ class FlyDSLAllReduceRMSNorm:
             return False
         nbytes = inp.numel() * inp.element_size()
         # Every FlyDSL schedule reads and writes 16 B atoms.
-        if nbytes % 16 or nbytes > fly_policy.MAX_PAYLOAD_BYTES:
+        if nbytes % 16 or nbytes > shared_policy.MAX_PAYLOAD_BYTES:
             return False
         family = self.family_for(nbytes)
         eng = self._engines.get(family)
@@ -750,7 +760,7 @@ class FlyDSLAllReduceRMSNorm:
         # most widths have no build at all in a given family.
         if eng is None or not eng.supports_hidden(hidden):
             return False
-        if nbytes > fly_policy.PAD_MASK_MAX_BYTES and eng.pads_hidden(hidden) != hidden:
+        if nbytes > ar_policy.PAD_MASK_MAX_BYTES and eng.pads_hidden(hidden) != hidden:
             return False
         if (family, hidden) in self._failed or self._capture_blocked(family, hidden):
             return False
@@ -834,7 +844,7 @@ def pull_enabled() -> bool:
     value = os.environ.get(PULL_ENV, "").strip()
     if value in ("0", "1"):
         return value == "1"
-    return bool(fly_policy is not None and fly_policy.enabled())
+    return bool(ar_policy is not None and ar_policy.enabled())
 
 
 class FlyDSLPullAllReduceRMSNorm:
@@ -869,13 +879,13 @@ class FlyDSLPullAllReduceRMSNorm:
             pass
         elif not serve:
             logger.debug("%s disabled: not served in this configuration.", self._tag)
-        elif world_size not in fly_policy.SUPPORTED_WORLDS:
+        elif world_size not in ar_policy.SUPPORTED_WORLDS:
             logger.debug("%s disabled: no schedule for TP%d.", self._tag, world_size)
         else:
             from aiter.jit.utils.chip_info import get_gfx_runtime
 
             arch = get_gfx_runtime()
-            if arch not in fly_policy.SUPPORTED_ARCHS:
+            if arch not in ar_policy.SUPPORTED_ARCHS:
                 logger.debug("%s disabled: unsupported arch %s.", self._tag, arch)
             else:
                 # The window and the rungs come from the fused policy of this
@@ -883,14 +893,14 @@ class FlyDSLPullAllReduceRMSNorm:
                 # resolved different ones decline together instead of
                 # deadlocking in the engine's IPC exchange.
                 try:
-                    link = fly_policy.detect_link()
-                    window = fly_policy.resolve_fused_policy(
+                    link = shared_policy.detect_link()
+                    window = ar_policy.resolve_fused_policy(
                         world_size=world_size, arch=arch, link=link
                     ).pull_window()
                     kw = {"world_size": world_size, "link": link, "arch": arch}
                     ladders = {
-                        h: fly_policy.fused_pull_ladder(**kw, hidden=h)
-                        for h in fly_policy.fused_pull_hiddens(**kw)
+                        h: ar_policy.fused_pull_ladder(**kw, hidden=h)
+                        for h in ar_policy.fused_pull_hiddens(**kw)
                     }
                     if window is None or not ladders:
                         logger.debug("%s disabled by the policy.", self._tag)
@@ -899,7 +909,7 @@ class FlyDSLPullAllReduceRMSNorm:
                         digest = _pull_digest(
                             link=link, arch=arch, window=window, ladders=ladders
                         )
-                except fly_policy.NoPolicyError as e:
+                except ar_policy.NoPolicyError as e:
                     logger.debug("%s disabled: %s", self._tag, e)
                 except ValueError as e:
                     logger.warning("%s disabled: %s", self._tag, e)
@@ -997,3 +1007,209 @@ class FlyDSLPullAllReduceRMSNorm:
             self.close()
         except (AttributeError, RuntimeError, TypeError):
             pass
+
+
+# ---- reduce-scatter and all-gather ------------------------------------------
+
+
+def _split_dim(t: torch.Tensor, dim: int) -> int | None:
+    """*dim* as a nonnegative index if splitting *t* along it cuts its flat
+    buffer into contiguous blocks, i.e. every dim before it is 1; else None."""
+    ndim = t.dim()
+    if ndim == 0 or not -ndim <= dim < ndim:
+        return None
+    dim %= ndim
+    if any(s != 1 for s in t.shape[:dim]):
+        return None
+    return dim
+
+
+class FlyDSLQuickRsAg:
+    """The Lamport row-block reduce-scatter and all-gather
+    (``FlyQuickRsAg``) behind the communicators' ``reduce_scatter`` and
+    ``all_gather``.
+
+    Opt-in: ``AITER_FLY_RS_AG`` names the level of bf16 calls (``FP``, exact,
+    or ``INT8``, ``INT6``, ``INT4``). A gather of any other dtype moves its
+    bytes unchanged (RAW). Calls whose split cuts the flat buffer into
+    contiguous blocks are served, in the windows of the policy (``resolve_rs_ag_policy``).
+
+    The gates look at shapes, dtypes and sizes only, so every rank takes the
+    same path. A misaligned input or output is staged through a fresh tensor.
+
+    Construction is collective: every rank of *group* must construct it, and
+    all of them build or decline together. Every kernel a call can take is
+    compiled here, so a call is a pure launch and safe inside a HIP graph
+    capture. Calls must use one stream and run in the same order on every rank.
+    """
+
+    def __init__(self, group: ProcessGroup, device: torch.device):
+        self.disabled = True
+        self.engine = None
+        self.policy = None
+        self.windows = {}
+        level = rs_ag_policy.level_from_env() if _FLY_IMPORT_OK else None
+        self._tag = f"FlyDSL quick RS/AG ({level})"
+
+        world_size = dist.get_world_size(group=group)
+        # Every rank votes below, whatever it decided here: ``digest`` stays
+        # declined unless this rank would build.
+        digest = _POLICY_DECLINED
+        policy = None
+        if level is None:
+            pass
+        elif world_size not in rs_ag_policy.SUPPORTED_WORLDS:
+            logger.debug("%s disabled: no kernel for TP%d.", self._tag, world_size)
+        else:
+            # The level, the arch, the link and the overrides come from each
+            # process; a digest of the policy is what the ranks compare.
+            try:
+                policy = rs_ag_policy.resolve_rs_ag_policy(
+                    world_size=world_size, level=level
+                )
+                if not policy.windows():
+                    logger.debug("%s disabled by the policy.", self._tag)
+                else:
+                    digest = _digest(("rs_ag", _flydsl_version(), policy))
+            except rs_ag_policy.NoPolicyError as e:
+                logger.debug("%s disabled: %s", self._tag, e)
+            except ValueError as e:
+                logger.warning("%s disabled: %s", self._tag, e)
+        if not vote_on_digest(digest, group, tag=self._tag):
+            return
+
+        self.device = device
+        self.world_size = world_size
+        windows = policy.windows()
+        lv = getattr(quick_rs_ag, level)
+        ok = True
+        try:
+            # max_bytes only bounds a call; the inbox is sized by the grid.
+            max_bytes = max(w.inclusive_range()[1] for w in windows.values())
+            self.engine = quick_rs_ag.FlyQuickRsAg(
+                group, max_bytes, level=lv, device=device
+            )
+            self.engine.compile((lv, quick_rs_ag.RAW))
+        except Exception:
+            logger.warning(
+                "%s disabled: engine construction or warmup failed.",
+                self._tag,
+                exc_info=True,
+            )
+            ok = False
+
+        if not all_ranks_agree(ok, group):
+            if ok:
+                logger.warning(
+                    "%s disabled: a peer rank failed to build its engine.",
+                    self._tag,
+                )
+            self.close()
+            return
+
+        self.policy = policy
+        self.windows = windows
+        self.disabled = False
+        logger.info(
+            "%s enabled: TP%d, %s, %.1f MiB of IPC inbox.",
+            self._tag,
+            world_size,
+            policy.describe(),
+            self.engine.inbox_bytes / 2**20,
+        )
+
+    def _eligible(self, t: torch.Tensor, dim: int) -> int | None:
+        """*dim* normalized if *t* is a tensor this path can split along it,
+        else None."""
+        if self.disabled or torch.compiler.is_compiling():
+            return None
+        if not isinstance(t, torch.Tensor) or t.device != self.device:
+            return None
+        if not t.is_contiguous() or t.numel() == 0:
+            return None
+        return _split_dim(t, dim)
+
+    def should_fly_rs(self, inp: torch.Tensor, dim: int = 0) -> bool:
+        """Whether this path reduce-scatters *inp* along *dim*. Never raises."""
+        d = self._eligible(inp, dim)
+        window = self.windows.get(rs_ag_policy.RsAgOp.ReduceScatter)
+        if d is None or inp.dtype != torch.bfloat16 or window is None:
+            return False
+        if inp.shape[d] % self.world_size:
+            return False
+        nbytes = inp.numel() * inp.element_size()
+        # Each rank's block is whole 16 B atoms.
+        if nbytes % (16 * self.world_size):
+            return False
+        return window.contains(nbytes)
+
+    def fly_rs(self, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """Reduce-scatter *inp* into *out*, this rank's block. Only call when
+        :meth:`should_fly_rs` said yes."""
+        w = self.world_size
+        n = inp.numel() // w
+        if inp.data_ptr() % 16:
+            inp = inp.clone()
+        direct = (
+            out.is_contiguous() and out.data_ptr() % 16 == 0 and not _overlap(inp, out)
+        )
+        dst = out if direct else torch.empty(n, dtype=inp.dtype, device=inp.device)
+        self.engine.reduce_scatter(inp.view(w, n), dst.view(1, n))
+        if not direct:
+            out.copy_(dst.view(out.shape))
+        return out
+
+    def _gather_window(self, inp: torch.Tensor):
+        op = (
+            rs_ag_policy.RsAgOp.AllGather
+            if inp.dtype == torch.bfloat16
+            else rs_ag_policy.RsAgOp.RawGather
+        )
+        return self.windows.get(op)
+
+    def should_fly_ag(self, inp: torch.Tensor, dim: int = 0) -> bool:
+        """Whether this path all-gathers *inp* along *dim*. Never raises."""
+        if self._eligible(inp, dim) is None:
+            return False
+        window = self._gather_window(inp)
+        nbytes = inp.numel() * inp.element_size()
+        if window is None or nbytes % 16:
+            return False
+        return window.contains(nbytes * self.world_size)
+
+    def fly_ag(self, inp: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        """The all-gather of *inp* along *dim*. Only call when
+        :meth:`should_fly_ag` said yes."""
+        d = _split_dim(inp, dim)
+        w, n = self.world_size, inp.numel()
+        shape = inp.shape[:d] + (w * inp.shape[d],) + inp.shape[d + 1 :]
+        if inp.data_ptr() % 16:
+            inp = inp.clone()
+        out = torch.empty((w, n), dtype=inp.dtype, device=inp.device)
+        level = None if inp.dtype == torch.bfloat16 else quick_rs_ag.RAW
+        self.engine.all_gather(inp.view(1, n), out, level=level)
+        return out.view(shape)
+
+    def close(self):
+        if self.engine is not None:
+            try:
+                self.engine.close()
+            except (AttributeError, RuntimeError):
+                pass
+            self.engine = None
+        self.policy = None
+        self.windows = {}
+        self.disabled = True
+
+    def __del__(self):
+        try:
+            self.close()
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+
+def _overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    a0, b0 = a.data_ptr(), b.data_ptr()
+    a1 = a0 + a.numel() * a.element_size()
+    b1 = b0 + b.numel() * b.element_size()
+    return max(a0, b0) < min(a1, b1)

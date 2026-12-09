@@ -74,34 +74,40 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-import functools
 import json
 import logging
 import os
 import re
 from dataclasses import dataclass
 
+from .collectives_shared_policy import (
+    LINKS,
+    SUPPORTED_ARCHS,
+    SUPPORTED_WORLDS,
+    KiB,
+    MiB,
+    NoPolicyError,
+    Window,
+    detect_arch,
+    env_bound,
+    override_window,
+    resolve_link,
+)
+
 logger = logging.getLogger("aiter")
 
 # Limits
 # ======
 #
-# What the FlyDSL all-reduce kernels and their hosts support.
+# What the FlyDSL all-reduce kernels and their hosts support: every arch and
+# world size of ``collectives_shared_policy``, and these.
 
-SUPPORTED_ARCHS = ("gfx942", "gfx950")
-SUPPORTED_WORLDS = (2, 4, 8)
-# Fabric between GPUs.
-LINKS = ("pcie", "xgmi")
 # Threads per workgroup that every kernel can build. The block sets the tile.
 SUPPORTED_BLOCKS = (64, 128, 256, 512)
 # The fused schedules size a workgroup to one token row instead, on any
 # BLOCK_ALIGN multiple up to the hardware workgroup limit MAX_BLOCK.
 BLOCK_ALIGN = 128
 MAX_BLOCK = 1024
-# Payload and buffer address alignment, in bytes: one 16 B store per lane.
-PAYLOAD_ALIGN_BYTES = 16
-# Largest payload, in bytes: the window of a buffer descriptor.
-MAX_PAYLOAD_BYTES = 0xFFFFFFFF
 # Largest payload a padded fused build may address, in bytes: the 31-bit
 # byte-offset range. The host gates reject a padded fused payload above it.
 PAD_MASK_MAX_BYTES = 0x7FFFFFFF
@@ -190,10 +196,6 @@ HIER_LOCAL_SCHEDULES = ("mesh", "ring")
 # The default wire format of the hierarchical algorithm's exchange between the two
 # groups.
 HIER_X_CODEC = "int6"
-
-# How the IPC inbox is allocated. ``"auto"`` resolves to one of the others. The
-# wire protocol is identical in every mode; only the memory type changes.
-INBOX_MEMORY_MODES = ("auto", "uncached", "finegrained")
 
 
 # Mesh tuning knobs
@@ -373,17 +375,6 @@ def default_codecs(algorithm: str, world_size: int) -> tuple[str, str]:
         rs if rs in rs_codecs else rs_codecs[0],
         ag if ag in ag_codecs else ag_codecs[0],
     )
-
-
-def default_inbox_memory(world_size: int, link: str) -> str:
-    """The memory type that ``inbox_memory="auto"`` resolves to.
-
-    ``uncached`` on xGMI and ``finegrained`` on PCIe, except at TP2, where it
-    is ``uncached`` on PCIe too.
-    """
-    if int(world_size) == 2 or link == "xgmi":
-        return "uncached"
-    return "finegrained"
 
 
 def quantized_floor(
@@ -659,49 +650,6 @@ class AllReduceAlgorithm(enum.Enum):
 
 
 @dataclass(frozen=True)
-class Window:
-    """A range of payload sizes in bytes: ``min`` inclusive, ``max`` exclusive.
-
-    ``max=None`` means no upper limit. ``min == max`` is an empty window, which
-    disables the algorithm it belongs to.
-    """
-
-    min: int
-    max: int | None = None
-
-    def __post_init__(self):
-        if self.min < 0:
-            raise ValueError(f"window min ({self.min}) must be non-negative")
-        if self.max is not None and self.max < self.min:
-            raise ValueError(f"window max ({self.max}) must be >= min ({self.min})")
-
-    @property
-    def is_empty(self) -> bool:
-        return self.max is not None and self.max <= self.min
-
-    def contains(self, nbytes: int) -> bool:
-        return self.min <= nbytes and (self.max is None or nbytes < self.max)
-
-    def inclusive_range(self) -> tuple[int, int]:
-        """``(first, last)`` payload sizes, both inclusive, for the callers
-        that need finite bounds. An unbounded window ends at
-        ``MAX_PAYLOAD_BYTES``."""
-        return self.min, MAX_PAYLOAD_BYTES if self.max is None else self.max - 1
-
-    def __str__(self) -> str:
-        return f"[{_fmt_bytes(self.min)}, {_fmt_bytes(self.max)})"
-
-
-def _fmt_bytes(nbytes: int | None) -> str:
-    if nbytes is None:
-        return "inf"
-    for unit, shift in (("MiB", 20), ("KiB", 10)):
-        if nbytes >= 1 << shift and nbytes % (1 << shift) == 0:
-            return f"{nbytes >> shift} {unit}"
-    return f"{nbytes} B"
-
-
-@dataclass(frozen=True)
 class FamilyPolicy:
     """Which algorithm runs which payload sizes, on one platform.
 
@@ -848,9 +796,6 @@ class FamilyPolicy:
 # Level 1: algorithm boundaries
 # ==============================
 
-KiB = 1 << 10
-MiB = 1 << 20
-
 FAMILY_POLICIES: tuple[FamilyPolicy, ...] = (
     # --- gfx942 (MI300X) / xGMI ----------------------------------------------
     FamilyPolicy(
@@ -936,10 +881,6 @@ FAMILY_POLICIES: tuple[FamilyPolicy, ...] = (
         hier=Window(28 * MiB, None),
     ),
 )
-
-
-class NoPolicyError(ValueError):
-    """There is no FlyDSL all-reduce policy for the platform."""
 
 
 # Platforms that are not supported, ``(arch, link)``. A lookup raises for them.
@@ -1364,43 +1305,6 @@ def hier_st_ladder(
 # ====================
 
 
-_UNSET = object()
-
-
-def _env_bound(name: str, *, is_max: bool):
-    """The window bound that the variable *name* sets, or ``_UNSET``.
-
-    Unset, empty or ``-1``: ``_UNSET``. ``none`` or ``inf``: None, no upper
-    limit, for a maximum only. Anything else that is not a non-negative
-    integer: a warning, and ``_UNSET``.
-    """
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return _UNSET
-    text = raw.strip().lower()
-    if text in ("none", "inf"):
-        if is_max:
-            return None
-        logger.warning(
-            "FlyDSL all-reduce: ignoring %s=%r, a minimum is a number", name, raw
-        )
-        return _UNSET
-    try:
-        val = int(text)
-    except ValueError:
-        val = -2
-    if val == -1:
-        return _UNSET
-    if val < 0:
-        logger.warning(
-            "FlyDSL all-reduce: ignoring %s=%r, expected bytes, -1, none or inf",
-            name,
-            raw,
-        )
-        return _UNSET
-    return val
-
-
 # The environment variables that override each window, as their infix.
 _WINDOW_ENV = {
     AllReduceAlgorithm.OneShot: "ONESHOT",
@@ -1408,16 +1312,6 @@ _WINDOW_ENV = {
     AllReduceAlgorithm.TwoShotRing: "RING",
     AllReduceAlgorithm.TwoShotHierarchical: "HIER",
 }
-
-
-def _override(window: Window | None, lo, hi) -> Window | None:
-    if lo is _UNSET and hi is _UNSET:
-        return window
-    if hi == 0:
-        # A maximum of 0 disables the algorithm, whatever its minimum.
-        return Window(0, 0)
-    base = Window(0, None) if window is None else window
-    return Window(base.min if lo is _UNSET else lo, base.max if hi is _UNSET else hi)
 
 
 def _has_ladder(alg: AllReduceAlgorithm, key: tuple, *, fused: bool) -> bool:
@@ -1447,8 +1341,8 @@ def apply_env_overrides(
 
     bounds = {
         alg: (
-            _env_bound(f"{prefix}_{infix}_MIN_BYTES", is_max=False),
-            _env_bound(f"{prefix}_{infix}_MAX_BYTES", is_max=True),
+            env_bound(f"{prefix}_{infix}_MIN_BYTES", is_max=False),
+            env_bound(f"{prefix}_{infix}_MAX_BYTES", is_max=True),
         )
         for alg, infix in _WINDOW_ENV.items()
     }
@@ -1461,7 +1355,7 @@ def apply_env_overrides(
         (AllReduceAlgorithm.TwoShotRing, "ring"),
         (AllReduceAlgorithm.TwoShotHierarchical, "hier"),
     ):
-        window = _override(getattr(policy, field), *bounds[alg])
+        window = override_window(getattr(policy, field), *bounds[alg])
         if (
             window is not None
             and not window.is_empty
@@ -1479,9 +1373,9 @@ def apply_env_overrides(
     # The pull schedule exists in the fused tables only, and only where a
     # width has a pull ladder.
     if fused:
-        lo = _env_bound(f"{prefix}_PULL_MIN_BYTES", is_max=False)
-        hi = _env_bound(f"{prefix}_PULL_MAX_BYTES", is_max=True)
-        window = _override(policy.pull, lo, hi)
+        lo = env_bound(f"{prefix}_PULL_MIN_BYTES", is_max=False)
+        hi = env_bound(f"{prefix}_PULL_MAX_BYTES", is_max=True)
+        window = override_window(policy.pull, lo, hi)
         if (
             window is not None
             and not window.is_empty
@@ -1504,65 +1398,6 @@ def enabled() -> bool:
     means disabled.
     """
     return os.environ.get("AITER_FLY_AR", "").strip() == "1"
-
-
-@functools.lru_cache(maxsize=1)
-def detect_arch() -> str | None:
-    """This host's ``gfx`` arch, or None if it cannot be read."""
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    try:
-        return get_gfx_runtime()
-    except (KeyError, RuntimeError):
-        return None
-
-
-# The environment variable that sets the interconnect type.
-LINK_ENV = "AITER_FLY_AR_LINK"
-
-
-def resolve_link(link: str | None) -> str:
-    """*link*, or this host's when it is None. Raises on an unknown link."""
-    if link is None:
-        link = detect_link()
-    if link not in LINKS:
-        raise ValueError(f"link must be one of {LINKS}, got {link!r}")
-    return link
-
-
-@functools.lru_cache(maxsize=1)
-def _probe_link() -> str | None:
-    from .comm_collectives_host_shared import probe_xgmi_peer_links
-
-    peer_link_type = probe_xgmi_peer_links()
-    return None if peer_link_type is None else "xgmi" if peer_link_type else "pcie"
-
-
-def detect_link() -> str:
-    """``"xgmi"`` or ``"pcie"`` for this host.
-
-    Try first reading from the KFD topology, once per process
-    (``probe_xgmi_peer_links``). Only when that is unreadable, fall back to the
-    env variable ``AITER_FLY_AR_LINK``.
-
-    Host-wide, not per group; see ``probe_xgmi_peer_links`` for the
-    uniform-node assumption that makes that safe.
-    """
-    link = _probe_link()
-
-    if link is None:
-        raw = os.environ.get(LINK_ENV, "").strip().lower()
-        if raw:
-            if raw not in LINKS:
-                raise ValueError(f"{LINK_ENV} must be one of {LINKS}, got {raw!r}")
-            return raw
-
-    if link is None:
-        raise ValueError(
-            f"cannot tell if this host has xGMI or PCIe links: the KFD topology "
-            f"is not readable. Set {LINK_ENV} to one of {LINKS}."
-        )
-    return link
 
 
 # Level 1: resolution

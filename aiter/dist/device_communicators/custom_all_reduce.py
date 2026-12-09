@@ -51,13 +51,15 @@ from .rocm_version import get_rocm_version
 # Importing this pulls in flydsl, an optional dependency whose version is
 # checked at import time.
 try:
-    from aiter.ops.flydsl import allreduce_policy as fly_policy
+    from aiter.ops.flydsl import allreduce_policy as ar_policy
+    from aiter.ops.flydsl import collectives_shared_policy as shared_policy
     from aiter.ops.flydsl.comm_collectives_host_shared import eligible_payload_bytes
     from aiter.ops.flydsl.one_shot_allreduce import OneShotAllReduce
 
     _FLY_IMPORT_OK = True
 except Exception:  # noqa: BLE001
-    fly_policy = None
+    ar_policy = None
+    shared_policy = None
     eligible_payload_bytes = None
     OneShotAllReduce = None
     _FLY_IMPORT_OK = False
@@ -1728,7 +1730,7 @@ class CustomAllreduce:
             return
 
         window = plan["policy"].window(
-            fly_policy.AllReduceAlgorithm.OneShot, quantized=False
+            ar_policy.AllReduceAlgorithm.OneShot, quantized=False
         )
         link = plan["link"]
         engine = None
@@ -1801,9 +1803,9 @@ class CustomAllreduce:
 
         if not _FLY_IMPORT_OK:
             return "flydsl is not importable"
-        if not fly_policy.enabled():
+        if not ar_policy.enabled():
             return "AITER_FLY_AR is not 1"
-        if self.world_size not in fly_policy.SUPPORTED_WORLDS:
+        if self.world_size not in ar_policy.SUPPORTED_WORLDS:
             return f"no schedule for world size {self.world_size}"
 
         try:
@@ -1811,19 +1813,19 @@ class CustomAllreduce:
             from aiter.ops.flydsl import installed_flydsl_version
 
             arch = get_gfx_runtime()
-            if arch not in fly_policy.SUPPORTED_ARCHS:
+            if arch not in ar_policy.SUPPORTED_ARCHS:
                 return f"unsupported arch {arch}"
-            link = fly_policy.detect_link()
-            policy = fly_policy.resolve_family_policy(
+            link = shared_policy.detect_link()
+            policy = ar_policy.resolve_family_policy(
                 world_size=self.world_size, arch=arch, link=link
             )
-        except fly_policy.NoPolicyError as e:
+        except ar_policy.NoPolicyError as e:
             return str(e)
         except Exception as e:  # noqa: BLE001
             logger.warning("FlyDSL one-shot disabled: %s", e)
             return f"{type(e).__name__}: {e}"
 
-        window = policy.window(fly_policy.AllReduceAlgorithm.OneShot, quantized=False)
+        window = policy.window(ar_policy.AllReduceAlgorithm.OneShot, quantized=False)
         if window is None:
             return "disabled by the policy"
         return {
