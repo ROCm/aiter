@@ -33,6 +33,7 @@ Run:
     python3 -m unittest op_tests.tuning_tests.test_config_shape_collision -v
 """
 
+import ast
 import csv
 import errno
 import os
@@ -54,55 +55,36 @@ AITER_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
 
-# (env var name, tuned-file base name) for every family registered in
-# AITER_CONFIGS.*_FILE (aiter/jit/core.py). These are the families merged at
-# runtime; the merge set and dedup key are resolved entirely by get_config_file.
-FAMILIES = [
-    ("AITER_CONFIG_GEMM_A4W4", "a4w4_blockscale_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A6W6", "a6w6_blockscale_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A6W4_ASM", "a6w4_asm_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A4W6_ASM", "a4w6_asm_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A8W8", "a8w8_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE", "a8w8_bpreshuffle_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A8W8_BLOCKSCALE", "a8w8_blockscale_tuned_gemm"),
-    (
-        "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE",
-        "a8w8_blockscale_bpreshuffle_tuned_gemm",
-    ),
-    (
-        "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE",
-        "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm",
-    ),
-    (
-        "AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE",
-        "a8w8_mxfp8_bpreshuffle_tuned_gemm",
-    ),
-    (
-        "AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE",
-        "a4w4_mxscale_bpreshuffle_tuned_gemm",
-    ),
-    ("AITER_CONFIG_A8W8_BATCHED_GEMM", "a8w8_tuned_batched_gemm"),
-    ("AITER_CONFIG_BF16_BATCHED_GEMM", "bf16_tuned_batched_gemm"),
-    (
-        "AITER_CONFIG_BATCHED_GEMM_A8W8_BLOCKSCALE_MXSCALE",
-        "batched_gemm_a8w8_blockscale_mxscale_tuned",
-    ),
-    (
-        "AITER_CONFIG_BATCHED_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE",
-        "batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned",
-    ),
-    ("AITER_CONFIG_GEMM_BF16", "bf16_tuned_gemm"),
-    ("AITER_CONFIG_CONV3D_BF16", "bf16_tuned_conv3d"),
-    ("AITER_CONFIG_FMOE", "tuned_fmoe"),
-    ("AITER_CONFIG_FMOE_SWIGLU_LIMIT", "tuned_swiglu_limit_fmoe"),
-    ("AITER_CONFIG_FMOE_STAGE2_FP8", "tuned_stage2_fp8_fmoe"),
-    ("AITER_CONFIG_FHMOE", "tuned_fhmoe"),
-    ("AITER_CONFIG_MQA_LOGITS", "tuned_mqa_logits"),
-    ("AITER_CONFIG_GROUPED_FMOE", "tuned_grouped_fmoe"),
-    ("AITER_CONFIG_GDN_K5_OPT", "chunk_gdn_h_opt_tuned"),
-    ("AITER_CONFIG_PAGED_MQA_LOGITS", "paged_mqa_logits_tuned"),
-    ("AITER_CONFIG_JAGGED_DENSE_BMM", "jagged_dense_bmm_tuned"),
-]
+
+def _discover_registered_families(core_path: str) -> list[tuple[str, str]]:
+    """Extract every ``(env_name, tuned_file_name)`` registered on
+    ``AITER_CONFIG.*_FILE`` in ``aiter/jit/core.py`` so newly added config
+    families are automatically collision-tested without editing a hardcoded list."""
+    with open(core_path, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=core_path)
+    families: list[tuple[str, str]] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "AITER_CONFIG":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name.endswith("_FILE"):
+                    for sub in ast.walk(item):
+                        if (
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr == "get_config_file"
+                            and len(sub.args) >= 3
+                            and isinstance(sub.args[0], ast.Constant)
+                            and isinstance(sub.args[2], ast.Constant)
+                        ):
+                            families.append((sub.args[0].value, sub.args[2].value))
+    return families
+
+
+# (env var name, tuned-file base name) dynamically discovered from every
+# AITER_CONFIG.*_FILE property in aiter/jit/core.py.
+FAMILIES = _discover_registered_families(
+    os.path.join(AITER_ROOT, "aiter", "jit", "core.py")
+)
 
 
 def _cache_clear():
@@ -565,6 +547,19 @@ class TestConfigShapeCollision(unittest.TestCase):
 
     def test_paged_mqa_logits(self):
         self._check_family("AITER_CONFIG_PAGED_MQA_LOGITS", "paged_mqa_logits_tuned")
+
+    def test_all_registered_families_no_collisions(self):
+        """Every AITER_CONFIG.*_FILE family registered in aiter/jit/core.py
+        must be collision-free, including newly added families without a
+        dedicated per-family test method above."""
+        self.assertGreaterEqual(
+            len(FAMILIES),
+            25,
+            "expected at least 25 registered config families from aiter/jit/core.py",
+        )
+        for env_name, name in FAMILIES:
+            with self.subTest(family=name, env_var=env_name):
+                self._check_family(env_name, name)
 
 
 def _fix_real_tree():
