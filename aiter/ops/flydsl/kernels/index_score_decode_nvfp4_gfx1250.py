@@ -110,9 +110,19 @@ def _lds_i32(base_u8, off, n):
 
 
 @functools.cache
-def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
+def compile_index_score_decode_nvfp4(
+    *,
+    heads: int,
+    query_len: int,
+    window: int = MAX_BLOCKS,
+    ring: int = RING,
+    xcds: int = 0,
+    tail: bool = False,
+):
     """Launcher for (index heads, query rows a request), ``heads * query_len``
-    in ``[1, MAX_ROWS]``.
+    in ``[1, MAX_ROWS]``; ``window`` (a multiple of 32, at most
+    ``MAX_BLOCKS``) the blocks a workgroup owns at most, ``ring`` the LDS
+    slots a wave (``ring - 1`` blocks in flight).
 
     The plan is length-proportional. The grid is 1-D, ``G`` workgroups. Every
     workgroup reads all the requests' lengths, ``live_b = ceil(len_b / 128)``
@@ -121,21 +131,41 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
     T / S + batch <= G``: they always fit); workgroup g takes the g-th split in
     request order and workgroups past the last split exit. A long request gets
     proportionally more workgroups, so a ragged batch fills the machine as an
-    even one does. The launch's ``G >= batch * (ceil(blocks / MAX_BLOCKS) + 1)``
-    keeps ``S`` within the window."""
+    even one does. The launch's ``G >= batch * (ceil(blocks / window) + 1)``
+    keeps ``S`` within the window.
+
+    ``xcds`` (> 1; the launch's ``G`` a multiple of it): workgroup g runs on
+    XCD g % xcds, and each XCD takes a run of ``ceil(splits / xcds)``
+    consecutive splits instead of every xcds-th one, so the neighbouring
+    splits of a request -- whose stores share the lines of each score row --
+    are written from one L2 (the end-of-kernel write-back of rows dirtied
+    piecewise in eight L2s cost ~1-1.5 us on MI455X). ``splits <= G`` keeps
+    every run within the XCD's ``G / xcds`` workgroups. ``tail``: the split's
+    32 x S values are stored in ``ceil(32 S / 128)`` passes, a pass a run of
+    consecutive (row, block) values, instead of the window's 32 passes of one
+    row each. ``window`` / ``ring`` (the 12-08 values by default) were swept
+    and kept: 32 / 64 and 3 / 5 / 6 / 8 did not help at 1-12 requests. None
+    changes a score."""
     ql = query_len
     rows = heads * ql
     nqt = (rows + 15) // 16  # 16-row query tiles
-    NB = MAX_BLOCKS  # a workgroup's window
+    assert window % 32 == 0 and 32 <= window <= MAX_BLOCKS and ring >= 2
+    NB = window  # a workgroup's window
+    RNG = ring
+    PARTN = NB * MAX_ROWS  # maxima [block][row], combined by LDS atomic max
+    RBYTES = WAVES * RNG * SLOT
     JH = 4 // (THREADS // (32 * nqt))  # K chunks a converting thread takes
+    tag = "" if (window, ring) == (MAX_BLOCKS, RING) else f"_w{window}_r{ring}"
+    tag += f"_x{xcds}" if xcds > 1 else ""
+    tag += "_t" if tail else ""
 
     @fx.struct
     class SharedStorage:
-        ring_buf: fx.Array[fx.Uint8, RING_BYTES, 16]
-        part: fx.Array[fx.Float32, PART, 16]
+        ring_buf: fx.Array[fx.Uint8, RBYTES, 16]
+        part: fx.Array[fx.Float32, PARTN, 16]
 
     @flyc.kernel(
-        name=f"index_score_decode_nvfp4_d128_h{heads}_q{ql}",
+        name=f"index_score_decode_nvfp4_d128_h{heads}_q{ql}{tag}",
         known_block_size=[THREADS, 1, 1],
     )
     def index_score_kernel(
@@ -227,6 +257,18 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
         # loop's ring tests become per-lane and every block waits for all
         # copies (one block in flight a wave).
         size = fx.Int32(rocdl.readfirstlane(T.i32, fx.as_ir_value(size)))
+        if const_expr(xcds > 1):
+            # XCD placement: workgroup b runs on XCD b % xcds; each XCD takes
+            # an equal run of consecutive splits, so the neighbouring splits
+            # of a request -- which write the same lines of a score row --
+            # share one L2 (no partial lines in eight L2s to write back).
+            n_split = wave_sum(ok0.select((lv0 + size - 1) // size, zero))
+            for gi in range(fx.Int32(1), groups):
+                ok, _, lv = lane_live(gi)
+                n_split = n_split + wave_sum(ok.select((lv + size - 1) // size, zero))
+            per = (n_split + (xcds - 1)) // xcds
+            rank = b // xcds
+            b = (rank < per).select((b % xcds) * per + rank, fx.Int32(1 << 30))
 
         def find(gi, ok, n_tok, lv, first):
             """(hit, request, split, its length, first split of the next
@@ -309,13 +351,13 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
 
             def q_off(p, lane_, k):
                 return (
-                    (p * RING + (RING - 1)) * SLOT
+                    (p * RNG + (RNG - 1)) * SLOT
                     + lane_ * QOP_LANE
                     + ((k ^ ((lane_ >> 2) & 3)) * 16)
                 )
 
             lds_base = fx.Int64(fx.ptrtoint(lds.ring_buf.ptr))
-            ring_wave = lds_base + fx.Int64(wave * (RING * SLOT))
+            ring_wave = lds_base + fx.Int64(wave * (RNG * SLOT))
             kd_base = fx.Int64(fx.ptrtoint(arg_kd))
             ks_base = fx.Int64(fx.ptrtoint(arg_ks))
             # copy c of a quarter: lane's 16 B chunk 32 c + lane of the 2 KiB
@@ -334,18 +376,12 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
             def page_of(j):
                 # Raw readlane: a wave-uniform pick from a lane-indexed VGPR
                 # (the block-table window); fx has no cross-lane extract.
-                lo = fx.Int32(
+                res = fx.Int32(
                     rocdl.readlane(
                         T.i32, fx.as_ir_value(windows[0]), fx.as_ir_value(j % 32)
                     )
                 )
-                hi = fx.Int32(
-                    rocdl.readlane(
-                        T.i32, fx.as_ir_value(windows[1]), fx.as_ir_value(j % 32)
-                    )
-                )
-                res = (j < 32).select(lo, hi)
-                for w in range_constexpr(2, NB // 32):
+                for w in range_constexpr(1, NB // 32):
                     # Raw readlane, as above.
                     v = fx.Int32(
                         rocdl.readlane(
@@ -356,9 +392,9 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
                 return res
 
             def issue(j):
-                """Async copies of block j's quarter into ring slot j % RING."""
+                """Async copies of block j's quarter into ring slot j % RNG."""
                 page = fx.Int64(page_of(j))
-                slot = ring_wave + fx.Int64((j % RING) * SLOT)
+                slot = ring_wave + fx.Int64((j % RNG) * SLOT)
                 pd = kd_base + page * fx.Int64(i32_kd_page)
                 # Raw ROCDL: fx.copy / the tensor-DMA atom move whole tiles
                 # with a wave's descriptor; these per-lane 16 B / 8 B async
@@ -378,7 +414,7 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
                     0,
                 )
 
-            for d in range_constexpr(RING - 1):
+            for d in range_constexpr(RNG - 1):
                 if fx.Int32(d) < nblk:
                     issue(fx.Int32(d))
 
@@ -418,8 +454,13 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
             nan = fx.Vector.from_elements(
                 [fx.Int32(0x7FC00000)], dtype=fx.Int32
             ).bitcast(fx.Float32)[0]
-            for k in range_constexpr(PART // THREADS):
-                fx.ptr_store(nan, part + (tid + k * THREADS))
+            if const_expr(tail):
+                # only the split's blocks are ever combined or read
+                for k0 in range(zero, nblk * 32, THREADS):
+                    fx.ptr_store(nan, part + (fx.Int32(k0) + tid))
+            else:
+                for k in range_constexpr(PARTN // THREADS):
+                    fx.ptr_store(nan, part + (tid + k * THREADS))
             gpu.barrier()
             q_hi, q_lo, cutoffs = [], [], []
             for qt in range_constexpr(nqt):
@@ -459,7 +500,7 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
                 """[nqt] per-lane max over this wave's 32 keys of block j (both
                 lane halves hold every row of their tile after the cross-half
                 max)."""
-                slot = wave * (RING * SLOT) + (j % RING) * SLOT
+                slot = wave * (RNG * SLOT) + (j % RNG) * SLOT
                 sa = fx.Vector(
                     fx.ptr_load(
                         _lds_i32(ring_u8, slot + SLOT_PAYLOAD + lane * 8, 2),
@@ -529,15 +570,15 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
                     syncscope="workgroup",
                 )
 
-            # ---- main loop: block j + RING - 1 streams in while j is scored
+            # ---- main loop: block j + RNG - 1 streams in while j is scored
             for j in range(zero, nblk):
                 j = fx.Int32(j)
-                ja = j + (RING - 1)
+                ja = j + (RNG - 1)
                 # Raw s_wait_asynccnt: the async-copy counter is not modelled by fx.
                 if ja < nblk:
-                    rocdl.s_wait_dscnt(0)  # slot ja % RING's last readers are done
+                    rocdl.s_wait_dscnt(0)  # slot ja % RNG's last readers are done
                     issue(ja)
-                    rocdl.s_wait_asynccnt(COPIES * (RING - 1))
+                    rocdl.s_wait_asynccnt(COPIES * (RNG - 1))
                 else:
                     rocdl.s_wait_asynccnt(0)
                 if block_of(j) < mid:
@@ -548,7 +589,23 @@ def compile_index_score_decode_nvfp4(*, heads: int, query_len: int):
             # ---- combine the four waves' maxima, scale, store: one row's
             # consecutive blocks per instruction (lane = block) --------------
             out = fx.recast_iter(fx.Float32, arg_out)
-            for it in range_constexpr(32 * NB // THREADS):
+            if const_expr(tail):
+                # the split's [row][block] values in order, THREADS a pass:
+                # ceil(32 nblk / THREADS) passes (not the window's 32), each
+                # store instruction a run of consecutive blocks of a row
+                n_val = nblk * 32
+                for e0 in range(zero, n_val, THREADS):
+                    e = fx.Int32(e0) + tid
+                    row = e // nblk
+                    jb = e - row * nblk
+                    if (e < n_val) & (row < rows):
+                        v = fx.Float32(fx.ptr_load(part + (jb * 32 + row))) * f32_scale
+                        out[
+                            fx.Int64(row % heads) * fx.Int64(i32_out_head)
+                            + fx.Int64(b * ql + row // heads) * fx.Int64(i32_out_row)
+                            + fx.Int64(block_of(jb))
+                        ] = v
+            for it in range_constexpr(0 if tail else 32 * NB // THREADS):
                 idx = tid + it * THREADS
                 jb = idx % NB
                 row = idx // NB

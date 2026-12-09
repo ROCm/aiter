@@ -54,6 +54,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr.typing import T
 
 from .index_nvfp4_gfx1250 import INIT_PIN, LOCAL_PIN, WAVE
@@ -106,6 +107,8 @@ def compile_index_select_decode(
     emit: bool,
     pages_per_block: int = 1,
     block_page_stride: int = 1,
+    cut_rank: bool = False,
+    compact: bool = False,
 ):
     """Launcher for (index heads, query rows a request, ``topk`` <= 32,
     ``columns`` = :func:`plane_columns` of the score plane's width, the emit and
@@ -117,7 +120,18 @@ def compile_index_select_decode(
     at most its wave's ``topk``-th largest block, so at most the row's: still a
     floor no winner is under); a wave's survivors go to its own quarter of the
     buffer (no LDS atomics), and the waves split the ranking. The output and
-    the emit are wave 0's. Four barriers."""
+    the emit are wave 0's. Four barriers.
+
+    A row is one workgroup's dependent chain (a decode batch has 64-160 of
+    them on 256 CUs), so its latency is the kernel's. ``cut_rank``: a wave's
+    cut is the least chunk maximum with fewer than ``topk`` of the wave's 32
+    above it -- 32 independent compares instead of the 49-step bit search, the
+    same value. ``compact``: the survivors go to one list for the row, each
+    lane taking room for a step's survivors with one LDS atomic add, instead of
+    a wave-serial ballot / mbcnt / popcount chain a column (the list's order is
+    free: the ranking orders by key); a block at or above the cut lies in a
+    chosen chunk, so only the cut is tested. Neither changes an output (MI455X,
+    4 x 16-40 rows, 160K: 5.0 -> 4.3 us a launch with both)."""
     seg = wave_segment(topk, columns)  # a wave's survivors
     K = topk
     PPB = pages_per_block
@@ -127,6 +141,7 @@ def compile_index_select_decode(
     name = f"index_select_decode_h{heads}_q{query_len}_k{K}_c{columns}" + (
         f"_emit{PPB}x{BPS}" if emit else ""
     )
+    name += ("_cr" if cut_rank else "") + ("_ac" if compact else "")
 
     @fx.struct
     class SharedStorage:
@@ -183,6 +198,9 @@ def compile_index_select_decode(
         out = fx.recast_iter(fx.Int32, lds.out.ptr)
         cuts = fx.recast_iter(fx.Int64, lds.cuts.ptr)
         counts = fx.recast_iter(fx.Int32, lds.counts.ptr)
+        if const_expr(compact):
+            if tid == zero:
+                counts[0] = zero  # the row's survivor count (the copy barrier orders it)
 
         # ---- 1. the live row into LDS, whole steps -------------------------
         steps = (n + (STEP - 1)) // STEP
@@ -261,7 +279,34 @@ def compile_index_select_decode(
         # mbcnt_lo (below): the mask's bits under each lane, its place in a
         # compaction. fx has neither cross-lane operation.
         cut = fx.Int64(0)
-        for bit in range_constexpr(KEY_BITS):
+        if const_expr(cut_rank):
+            # the topk-th largest of the wave's 32 maxima: the least maximum
+            # with fewer than topk others above it
+            m_lo = fx.Int32(lane_max)
+            m_hi = fx.Int32(lane_max >> 32)
+            above = zero
+            for u in range_constexpr(WAVE):
+                # Raw readlane: a wave-uniform broadcast of lane u's maximum.
+                p_lo = fx.Int32(
+                    rocdl.readlane(
+                        T.i32, fx.as_ir_value(m_lo), fx.as_ir_value(fx.Int32(u))
+                    )
+                )
+                p_hi = fx.Int32(
+                    rocdl.readlane(
+                        T.i32, fx.as_ir_value(m_hi), fx.as_ir_value(fx.Int32(u))
+                    )
+                )
+                peer = (fx.Int64(p_hi) << 32) | (fx.Int64(p_lo) & fx.Int64(0xFFFFFFFF))
+                above = above + (peer > lane_max).select(fx.Int32(1), zero)
+            cand = (above < K).select(lane_max, fx.Int64(1 << 62))
+            for d in range_constexpr(5):
+                o_lo = fx.Int32(cand).shuffle_xor(1 << d, WAVE)
+                o_hi = fx.Int32(cand >> 32).shuffle_xor(1 << d, WAVE)
+                other = (fx.Int64(o_hi) << 32) | (fx.Int64(o_lo) & fx.Int64(0xFFFFFFFF))
+                cand = (other < cand).select(other, cand)
+            cut = cand
+        for bit in range_constexpr(0 if cut_rank else KEY_BITS):
             probe = cut | fx.Int64(1 << (KEY_BITS - 1 - bit))
             hits = fx.Int32(rocdl.ballot(T.i32, fx.as_ir_value(lane_max >= probe)))
             cut = (fx.Int32(fx.ctpop(hits)) >= K).select(probe, cut)
@@ -277,7 +322,39 @@ def compile_index_select_decode(
         # ---- 4. the chosen chunks' blocks at or above the cut -> LDS -------
         count = zero
         base = wave * seg
-        for v in range(zero, vsteps):
+        if const_expr(compact):
+            # one list for the row (see the builder)
+            ctr = create_llvm_ptr(
+                fx.Int64(fx.ptrtoint(lds.counts.ptr)), address_space=3
+            )
+            for v in range(zero, vsteps):
+                cols = [col_of(v, u) for u in range_constexpr(COL_STEP)]
+                orders = [fx.Int32(sc[lds_slot(c)]) for c in cols]
+                ks = [key64(cols[u], orders[u]) for u in range_constexpr(COL_STEP)]
+                keeps = [
+                    (ks[u] >= cut) & (ks[u] != fx.Int64(0))
+                    for u in range_constexpr(COL_STEP)
+                ]
+                before = [zero]
+                for u in range_constexpr(COL_STEP):
+                    before.append(before[-1] + keeps[u].select(fx.Int32(1), zero))
+                at = zero
+                if before[COL_STEP] > zero:
+                    # Raw LLVM atomicrmw add (ds_add_rtn_u32): fx's atomics do
+                    # not return the old value.
+                    at = fx.Int32(
+                        _llvm.atomicrmw(
+                            _llvm.AtomicBinOp.add,
+                            ctr,
+                            fx.as_ir_value(before[COL_STEP]),
+                            _llvm.AtomicOrdering.monotonic,
+                            syncscope="workgroup",
+                        )
+                    )
+                for u in range_constexpr(COL_STEP):
+                    if keeps[u]:
+                        surv[at + before[u]] = ks[u]
+        for v in range(zero, zero if compact else vsteps):
             # the step's four orders first: one LDS round trip a step
             cols = [col_of(v, u) for u in range_constexpr(COL_STEP)]
             orders = [fx.Int32(sc[lds_slot(c)]) for c in cols]
@@ -295,14 +372,15 @@ def compile_index_select_decode(
         # Raw s_wait_dscnt: lanes read what other lanes wrote (one wave, LDS in
         # order; the wait keeps the compiler from reordering across it).
         rocdl.s_wait_dscnt(0)
-        if lane == zero:
-            counts[wave] = count
+        if const_expr(not compact):
+            if lane == zero:
+                counts[wave] = count
         gpu.barrier()
         # survivor i of the row: wave w's j-th at w * seg + j, the waves'
-        # counts end to end
+        # counts end to end (one list: compact)
         ends = []
         total = zero
-        for w in range_constexpr(WAVES):
+        for w in range_constexpr(1 if compact else WAVES):
             total = total + fx.Int32(counts[w])
             ends.append(total)
         count = total
@@ -310,7 +388,7 @@ def compile_index_select_decode(
         def surv_at(i):
             """Survivor i's key (0 past the count)."""
             at = i
-            for w in range_constexpr(WAVES - 1):
+            for w in range_constexpr(0 if compact else WAVES - 1):
                 at = (i >= ends[w]).select(i - ends[w] + (w + 1) * seg, at)
             at = (i < count).select(at, zero)
             return (i < count).select(fx.Int64(surv[at]), fx.Int64(0))

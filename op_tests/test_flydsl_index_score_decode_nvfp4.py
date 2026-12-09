@@ -314,6 +314,70 @@ def check_refusals():
         host.get_gfx_runtime, op.launch = saved
 
 
+def check_tuned_builds_bitwise(dev="cuda"):
+    """The M3.1 D builds of both kernels (``index_score_decode._TUNED``: the
+    scorer's XCD placement and short store tail, the selector's rank cut and
+    atomic survivor list) against the 12-08 builds, bit for bit: the written
+    plane, ids, table rows and context lengths. D's shapes (1-12 requests of 8
+    rows x 4 index heads at 160K / 300K, the 4096-column plane of a 512K
+    model) and the odd ones of ``main``."""
+    import aiter.ops.flydsl.index_score_decode as op
+
+    cells = [
+        (lens, 8, 4, 16, (0, 1), (1, 1), 4096)
+        for batch in (1, 2, 3, 5, 12)
+        for ctx in (160000, 300000)
+        for lens in ([ctx] * batch,)
+    ]
+    cells += [
+        ([160000, 129, 1, 300000, 0], 8, 4, 16, (0, 1), (1, 1), 4096),
+        (request_lens(15, 88000, True), 8, 4, 13, (2, 3), (8, 16), 0),
+        (request_lens(16, 88000, False), 8, 4, 16, (0, 0), None, 0),
+        (request_lens(5, 4000, True), 3, 5, 16, (1, 1), (1, 1), 0),
+        (request_lens(44, 20000, True), 8, 4, 16, (1, 1), (1, 1), 0),
+    ]
+    tuned = op._TUNED, op._SCORE_TAIL, op._SELECT_TUNED
+    for lens, query_len, heads, topk, pins, emit, width in cells:
+        q, payload, scale, bt, seq_lens = make_inputs(lens, query_len, heads, dev)
+        if width:  # the graph's block table: max_model_len / 128 columns
+            wide = torch.zeros(len(lens), width, dtype=torch.int32, device=dev)
+            wide[:, : bt.shape[1]] = bt
+            bt = wide
+        rows = len(lens) * query_len
+        outs = []
+        for on in (False, True):
+            op._TUNED, op._SCORE_TAIL, op._SELECT_TUNED = (
+                tuned if on else (False, False, {})
+            )
+            score = op.index_topk_decode_score_plane(heads, rows, bt.shape[1], dev)
+            score.fill_(float("nan"))
+            ids = torch.full((heads, rows, topk), -7, dtype=torch.int32, device=dev)
+            kw = {}
+            if emit:
+                kw = {
+                    "sparse_bt": torch.full(
+                        (rows * heads, topk * emit[0]), -7, dtype=torch.int32, device=dev
+                    ),
+                    "sparse_ctx": torch.full(
+                        (rows * heads,), -7, dtype=torch.int32, device=dev
+                    ),
+                    "pages_per_block": emit[0],
+                    "block_page_stride": emit[1],
+                }
+            op.index_topk_decode_nvfp4(
+                q, payload, scale, score, bt, seq_lens, D**-0.5, query_len, ids,
+                *pins, **kw,
+            )  # fmt: skip
+            outs.append(
+                [score.view(torch.int32).clone(), ids]
+                + [kw[k] for k in ("sparse_bt", "sparse_ctx") if k in kw]
+            )
+        op._TUNED, op._SCORE_TAIL, op._SELECT_TUNED = tuned
+        for name, a, b in zip(("plane", "ids", "table", "ctx"), *outs):
+            assert torch.equal(a, b), f"{name} differs, lens {lens[:4]}..x{len(lens)}"
+    aiter.logger.info("tuned decode indexer builds: bit for bit the 12-08 ones")
+
+
 def request_lens(batch, context, ragged):
     """``batch`` request lengths: all ``context``, or ragged below it (down to
     one token, block boundaries included) with a graph pad request last."""
@@ -355,6 +419,7 @@ def main():
         help="(query rows a request, index heads), e.g. 8,4",
     )
     args = parser.parse_args()
+    check_tuned_builds_bitwise()
 
     # (batch, context, (query rows, heads), ragged, top-k, pins, emit, options)
     cells = [
