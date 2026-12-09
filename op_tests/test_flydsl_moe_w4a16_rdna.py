@@ -234,6 +234,8 @@ def check_rejects_raw_pointer_misuse():
     misaligned = torch.empty(4 + out.numel(), dtype=out.dtype, device="cuda")
     misaligned = misaligned[4:].view(out.shape)
     misaligned_ws = torch.empty(4 + ws.numel(), dtype=ws.dtype, device="cuda")[4:]
+    misaligned_x = torch.empty(4 + x.numel(), dtype=x.dtype, device="cuda")
+    misaligned_x = misaligned_x[4:].view(x.shape).copy_(x)
     cases = (
         ("contiguous", out, strided, ws),
         ("one device", out, x.cpu(), ws),
@@ -243,6 +245,7 @@ def check_rejects_raw_pointer_misuse():
         ("w1/w2_pairs required", out, x, ws),
         ("16 B aligned", misaligned, x, ws),
         ("16 B aligned", out, x, misaligned_ws),
+        ("x must be 16 B aligned", out, misaligned_x, ws),
     )
     for msg, bad_out, bad_x, bad_ws in cases:
         bad_args = args[:6] + (bad_ws,) + args[7:]
@@ -260,6 +263,17 @@ def check_rejects_raw_pointer_misuse():
     gate_up = torch.empty((2 * top_k, 2 * inter), dtype=x.dtype, device="cuda")
     odd = torch.zeros((experts, c1[0].numel() + 1), dtype=c1.dtype, device="cuda")
     odd = odd[:, : c1[0].numel()].view(c1.shape)
+    # Weights read in 16 B vectors: a pointer and an expert stride 4 B off.
+    w1_off = torch.zeros(1 + w1.numel(), dtype=w1.dtype, device="cuda")
+    w1_off = w1_off[1:].view(w1.shape).copy_(w1)
+    w1_stride = torch.zeros((experts, w1[0].numel() + 1), dtype=w1.dtype, device="cuda")
+    w1_stride = w1_stride[:, : w1[0].numel()].view(w1.shape).copy_(w1)
+
+    def gemm1(w=w1, c=c1, x=x):
+        return flydsl_rdna_moe_gemm(
+            gate_up, x, w, c, None, ids.view(-1), None, top_k, group, coef_pairs=False
+        )
+
     # An output that overlaps x: blocks would write rows others still read.
     ov = torch.zeros(256 + gate_up.numel(), dtype=x.dtype, device="cuda")
     calls = (
@@ -269,21 +283,10 @@ def check_rejects_raw_pointer_misuse():
                 gate_up, x, w1, c1, None, ids.view(-1), None, 0, group, coef_pairs=False
             ),
         ),
-        (
-            "dword aligned",
-            lambda: flydsl_rdna_moe_gemm(
-                gate_up,
-                x,
-                w1,
-                odd,
-                None,
-                ids.view(-1),
-                None,
-                top_k,
-                group,
-                coef_pairs=False,
-            ),
-        ),
+        ("must be 4 B aligned", lambda: gemm1(c=odd)),
+        ("must be 16 B aligned", lambda: gemm1(w=w1_off)),
+        ("must be 16 B aligned", lambda: gemm1(w=w1_stride)),
+        ("x must be 16 B aligned", lambda: gemm1(x=misaligned_x)),
         ("one output row", lambda: topk_weighted_sum(out[:1], gate_up, weights)),
         ("16 B multiples", lambda: topk_weighted_sum(out[:, :252], gate_up, weights)),
         ("16 B multiples", lambda: topk_weighted_sum(misaligned, gate_up, weights)),

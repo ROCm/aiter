@@ -109,9 +109,11 @@ def _check_arch() -> str:
 
 
 def _check_act(out: torch.Tensor, x: torch.Tensor) -> None:
-    """The kernels store the activation dtype without a conversion."""
+    """The kernels store the activation dtype without a conversion and read
+    ``x`` in 16 B vectors."""
     _require(x.dtype in (torch.bfloat16, torch.float16), "bf16 or fp16 activations")
     _require(out.dtype == x.dtype, "output dtype must match the activations")
+    _require(x.data_ptr() % 16 == 0, "x must be 16 B aligned")
 
 
 def _check_dense(device: torch.device, *tensors) -> None:
@@ -133,13 +135,14 @@ def _check_packed(
     pairs: bool,
 ) -> None:
     """``w`` / ``coef`` packed for ``[E, n_cols, K]`` weights: ``[E, tiles,
-    tile stride]``, dense within an expert, dword aligned, on ``device``."""
+    tile stride]``, dense within an expert, on ``device``. Weights are read in
+    16 B vectors, coefficients in halves or dwords."""
     _check_shape(K, n_cols, group)
     _check_w(w, K)
     _check_coef(coef, K, group, pairs)
     _require(w.size(1) * TILE_N == n_cols, "packed weights do not match the width")
     _require(coef.shape[:2] == w.shape[:2], "weights and coefficients do not match")
-    for t in (w, coef):
+    for t, align in ((w, 16), (coef, 4)):
         _require(t.device == device, "tensors must be on one device")
         _require(
             t.dim() == 3 and t.stride(2) == 1 and t.stride(1) == t.size(2),
@@ -147,8 +150,8 @@ def _check_packed(
         )
         _require(t.stride(0) >= t.size(1) * t.size(2), "packed layout")
         _require(
-            t.stride(0) * t.element_size() % 4 == 0 and t.data_ptr() % 4 == 0,
-            "packed weights must be dword aligned",
+            t.stride(0) * t.element_size() % align == 0 and t.data_ptr() % align == 0,
+            f"packed weights must be {align} B aligned",
         )
         span = t.size(0) * t.stride(0) * t.element_size()
         _require(span < _MAX_SPAN_BYTES, "packed weights too large")
