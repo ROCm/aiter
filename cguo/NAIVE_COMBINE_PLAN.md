@@ -66,13 +66,50 @@ ISA（只编译不 launch，见「数据」）里看到的：
 等待的 WG 可能占住位置，让还没调度的推送 WG 跑不起来，跨卡互相卡死，要改成 persistent grid 才能避免。
 推留给第 5 步（GEMM2 epilogue 直接写对端）。
 
-### Step 1：arena（`naive_moe_p2p.arena_regions`、`NaiveMegaMoE._build`）
+### Step 1：arena（`naive_moe_p2p.arena_regions`、`NaiveMegaMoE._build`）——已完成
 
-- `_expert_out`（现在是普通显存，`naive_mega_moe.py` 第 259 行）挪进 arena，新区域 `y`：`[world × max_tokens, hidden]` bf16，
+- `_expert_out`（原来是普通显存，`naive_mega_moe.py` 第 259 行）挪进 arena，新区域 `y`：`[world × max_tokens, hidden]` bf16，
   10.5 MB。gather_reduce 直接写到这里，对端才能读。
 - 新增 `ready[world]`（int64），和现有的 `barrier[world]` 分开。
 - `comb` 不再需要（也是 10.5 MB），arena 总大小基本不变；保留与否见 D3。
 - 验证：数值和第 3 步完全相同，这一步只换了 gather_reduce 输出的地址。
+
+做了什么（12-09，`ct-heliosr-2b805-c3-1`，容器 `cguo_gemm_1111`，20261111 镜像）：
+- `arena_regions`：`y` 放在 `recv_wts` 后面，`ready` 放在最后（`barrier` 后面）。`comb` 先留着，第 3 步的推路径还在用它
+  （D3）。tpr 256 的 arena 从 12.7 MiB 涨到 22.7 MiB。
+- `NaiveMegaMoE._build`：`_expert_out` 改成 arena 里 `y` 区域的 view，`naive_moe_experts` 和 gather_reduce 的调用不变。
+  `ready` 这一步还没有用到，arena 建好时整体清零。
+- `test_naive_moe_p2p.py`：combine 改成从每个假 rank 的 `y` 区域读（和 `forward` 一样），而不是普通显存。
+
+结果。旧版是 `0a34b40e6` 的 `cguo/`，拷在 `/home/cguo/gemm_repro_1111/mega/naive_step3/`，和新版同一台机器交替跑：
+- 单卡 `test_naive_moe_p2p.py` 4/4 PASS。
+- 4 卡 MEGA-CHECK：
+  - 2 层：两版都是 PASS，0.0422646648，和 12-02 的第 3 步相同。
+  - 8 层：用 bench 的 `MEGA_OUT_DUMP` 把每个 rank 的输出存下来，新旧各跑两次。4 次运行 × 4 个 rank 的输出全部逐位相同，
+    logits diff 都是 0.1135591597（PASS，容差 0.216346），和 12-02 第 3 步在这台机器上的值相同。
+  - 在这之前旧版还单独跑过一次 8 层（没有 dump），结果是 0.11355733。所以同一份旧代码在这台机器上出过两个值。
+    0.11355733 也是 12-02 第 2 步（mori）和 `cguo_dsv41` 上第 3 步的值（上面表里的 0.113557）。`RefModel` 在 GPU 上用
+    fp32 `@` 算参考，那次没有 dump，分不清抖的是设备输出还是参考。以后比数值用 dump 逐位比，不只看 logits diff。
+- 计时（tpr 256，先跑一轮旧版预热丢掉，再交替两轮；第 2 轮旧版碰到外来进程重跑了一次），单位 us/层：
+
+  | | 第 1 轮 | 第 2 轮 | 平均 |
+  |---|---|---|---|
+  | 第 3 步（旧） | 229.6 | 230.3 | 229.9 |
+  | Step 1（`y` 在 arena） | 229.5 | 229.2 | 229.4 |
+
+  差别在噪声以内（两个 MEGA-CHECK 8 层运行附带的计时：旧 230.1 / 230.4 / 229.4，新 230.4 / 230.3 / 229.6）。
+- kernel 表（`--profile_table 1`，classic graph 路径，每次调用的 us，4 个 rank 平均，两版各跑两次）。这几次 profiler
+  都丢了约 10% 的记录（calls 21 而不是 24），平均值仍然可用：
+
+  | kernel | 旧 第 1 次 | 旧 第 2 次 | 新 第 1 次 | 新 第 2 次 |
+  |---|---|---|---|---|
+  | `moe_gather_reduce`（写 `y`） | 5.91 | 5.72 | 5.91 | 5.65 |
+  | `naive_moe_combine`（读 `y`） | 14.73 | 14.63 | 14.70 | 14.83 |
+  | `naive_moe_reduce` | 3.99 | 3.95 | 4.01 | 4.12 |
+  | `naive_moe_barrier` | 8.47 | 12.68 | 14.72 | 10.77 |
+
+  - 写 `y`（gather_reduce）、读 `y`（combine）的两个 kernel 不受影响，arena 的显存和普通显存一样快。
+  - barrier 同一版前后两次就差 4–6 us，主要是在等最慢的 rank，和这一步无关；各 rank 在 6.5–18.9 之间。
 
 ### Step 2：新 kernel `naive_moe_combine_pull`（`naive_moe_p2p.py`）
 
@@ -103,7 +140,9 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
 
 ### Step 5：4 卡验证（照 `~/mega_bench/series_naive3_push.sh` 改，开跑前同样确认没人用卡）
 
-- MEGA-CHECK 2 层和 8 层：应该和现在完全一样，0.042265 / 0.113557。
+- MEGA-CHECK 2 层和 8 层：应该和现在完全一样，0.042265 / 0.113557（20261111 那台机器上 8 层是 0.113559，偶尔出
+  0.113557，见 Step 1）。用 `MEGA_OUT_DUMP` 和推版本的输出逐位比（20261111 那台机器：`run_naive3y.sh` 的 `DUMP=1`、
+  `cmp_dumps.py`）。
 - tpr 256 计时：拉 → 推（现在的第 3 步）→ 完整 MegaMoE，交替两轮。
 - kernel 表：新 kernel 的时间和各 rank 的分布。参照 mori 的拉式 combine 17.8 us（也包含等最慢的 rank），只是量级参考。
 
@@ -128,6 +167,9 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
 
 - `/home/cguo/mega_bench/results_naive3p.tsv`：精度、计时、kernel 表三次运行的结果；每次运行的日志和 GPU 进程采样在 `logs_naive3p/`。
   脚本：`series_naive3_push.sh`（精度和计时）、`series_naive3_push_kern_now.sh`（kernel 表）。
+- Step 1（20261111 那台机器）：`/home/cguo/gemm_repro_1111/mega/results_naive3y.tsv`，日志在 `logs_naive3y/`，dump 在
+  `dump_naive3y/`。脚本：`run_naive3y.sh`（旧版 `naive_step3/` 和工作区交替；`ACC=1` 精度、`DUMP=1` 存输出、
+  `PROF=1` kernel 表）、`cmp_dumps.py`（dump 逐位比较，在容器里跑）。
 - ISA：`/home/cguo/mega_bench/asm_p2p/`（dispatch、combine、reduce）、`/home/cguo/mega_bench/asm_barrier/`（barrier）。
 - 只编译导 ISA 的做法：`COMPILE_ONLY=1`（变量名不带 `FLYDSL_` 前缀；`FLYDSL_COMPILE_ONLY` 不生效，kernel 会真的 launch），
   加 `HIP_VISIBLE_DEVICES=-1`，直接调 launcher 的 `_compile_only(...)`，`FLYDSL_DEBUG_DUMP_ASM=1 FLYDSL_DUMP_DIR=<目录>`。

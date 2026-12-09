@@ -22,8 +22,8 @@ the mori recipe of steps 0-2 ran:
        [rows, inter / 2], scales straight into GEMM2's (M tile, K tile) layout
        (w1's gate / up rows are paired in 16-row blocks, interleave_gate_up)
     4. GEMM2, naive kernel: bf16 [rows, hidden]
-    5. per recv row, the weighted sum of its local routes (flydsl_moe_gather_reduce),
-       the row the combine pushes back
+    5. per recv row, the weighted sum of its local routes (flydsl_moe_gather_reduce)
+       into the arena's y region, the row the combine pushes back
 
 Every launch keeps a static grid, sized for the worst case the way production
 sizes it, so the whole layer can be captured into a CUDA graph; tiles past psum
@@ -257,7 +257,8 @@ class NaiveMegaMoE(MegaMoEGfx1250):
             self._x_scale = torch.empty(tokens, hidden // 32, dtype=torch.uint8, device=dev)
             # Every recv row is live; one no local expert hit has only dropped routes.
             self._num_valid = torch.full((1,), rows, dtype=torch.int32, device=dev)
-            self._expert_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=dev)
+            # gather_reduce's output, in the arena: a source rank can read its rows
+            self._expert_out = region(mem, lay, "y", torch.bfloat16, (rows, hidden))
             self._out = torch.empty(tokens, hidden, dtype=torch.bfloat16, device=dev)
             self._phase = torch.ones(1, dtype=torch.int64, device=dev)
             torch.cuda.synchronize()

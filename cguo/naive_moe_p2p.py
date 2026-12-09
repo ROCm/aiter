@@ -63,8 +63,12 @@ def arena_regions(*, world, max_tokens, hidden, topk):
         ("recv_scale", rows * hidden // 32),  # e8m0 rows
         ("recv_ids", rows * topk * 4),  # global topk ids
         ("recv_wts", rows * topk * 4),  # topk weights
+        # [recv row, hidden] bf16: each recv row's result (the weighted sum of its
+        # local routes), in the arena so its source rank can read it from here
+        ("y", rows * hidden * 2),
         ("comb", world * max_tokens * hidden * 2),  # [from rank, token, hidden] bf16
         ("barrier", world * 8),  # the last phase each peer pushed here
+        ("ready", world * 8),  # the last phase each peer said its y is ready at
     ]
 
 

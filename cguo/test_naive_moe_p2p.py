@@ -10,9 +10,10 @@ at them; the ranks run one after another where a barrier would order them.
 Dispatch: on every rank, recv row s * max_tokens + t must hold source s's ids
 and weights of token t (-1 ids past s's token count) and, when one of those ids
 is on that rank, its fp4 / e8m0 row. Combine + reduce: with random rows standing
-in for the expert results, every token must get the sum of its rows on the ranks
-it went to, exactly (fp32 in rank order, then bf16). Each case runs twice, the
-second time with fewer tokens, so a stale row of the first would show.
+in for the expert results (in each rank's y region), every token must get the sum
+of its rows on the ranks it went to, exactly (fp32 in rank order, then bf16).
+Each case runs twice, the second time with fewer tokens, so a stale row of the
+first would show.
 """
 
 import argparse
@@ -42,6 +43,7 @@ def run_case(max_tokens, live, seed):
         for a in arenas
     ]  # fmt: skip
     combs = [region(a, lay, "comb", torch.bfloat16, (WORLD, max_tokens, HIDDEN)) for a in arenas]
+    ys = [region(a, lay, "y", torch.bfloat16, (rows, HIDDEN)) for a in arenas]
     kw = dict(max_tokens=max_tokens, experts_per_rank=EPR)
 
     errors = []
@@ -71,10 +73,12 @@ def run_case(max_tokens, live, seed):
                         and torch.equal(rs[sl][:n][hit], xs[s][1][:n][hit])):  # fmt: skip
                     errors.append(f"call {call}: rank {p}'s rows from rank {s} differ")
 
-        # random rows stand in for each rank's expert results, then back home
+        # random rows stand in for each rank's expert results (in its y region, where
+        # the expert compute writes them), then back home
         outs = [torch.randn(rows, HIDDEN, device=dev).to(torch.bfloat16) for _ in range(WORLD)]
         for p in range(WORLD):
-            combine(peers, lay, recv[p][2], outs[p], rank=p, **kw)
+            ys[p].copy_(outs[p])
+            combine(peers, lay, recv[p][2], ys[p], rank=p, **kw)
         torch.cuda.synchronize()
         for s in range(WORLD):
             n = ids[s].shape[0]
