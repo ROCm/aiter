@@ -46,17 +46,7 @@ def default_benchmark_configs():
     head_dim = 128
     v_head_dim = head_dim
     configs = list(itertools.product(batch_sizes, n_heads, seq_len_q, seq_len_k))
-    return [
-        (bs, nh, nh, sq, sk, head_dim, v_head_dim) for bs, nh, sq, sk in configs
-    ] + gptoss_long_context_configs()
-
-
-def gptoss_long_context_configs():
-    # gpt-oss-120b chunked prefill: 64 query heads, 8 KV heads, head size 64.
-    # A query chunk of 9216 or more selects the long-context gfx1250 configs.
-    # One-element lists fix the lengths; random varlen lengths would fall below 9216.
-    seq_lens = [(9216, 9216), (16384, 16384), (16384, 49999), (9216, 70000)]
-    return [(1, 64, 8, [sq], [sk], 64, 64) for sq, sk in seq_lens]
+    return [(bs, nh, nh, sq, sk, head_dim, v_head_dim) for bs, nh, sq, sk in configs]
 
 
 def quantize_to_fp8(tensor):
