@@ -222,6 +222,105 @@ def test_v41_flash_redundant_experts(world):
                         assert -(-epr // (config.stage1.num_waves - 1)) <= 64
 
 
+# _tune_v41_flash_large_schedule per (world, quant) and bucket (MTPR > 1024): {knob: (without, with)}.
+_V41_FLASH_LARGE_SCHEDULE = {
+    (4, "a8w4"): {
+        2048: {"early_p": (7, 5)},
+        **{b: {"early_p": (7, 5), "m_group": (16, 32)} for b in (4096, 8192, 16384)},
+    },
+    (4, "a4w4"): {
+        2048: {"early_p": (7, 5), "early_p_base": (4, 1)},
+        **{
+            b: {"early_p": (5, 3), "early_p_base": (2, 1), "m_group": (16, 32)}
+            for b in (4096, 8192, 16384)
+        },
+    },
+    (2, "a8w4"): {
+        2048: {"early_p_mid": (6, 3)},
+        4096: {"early_p": (7, 5), "early_p_base": (4, 1), "payload_min_blocks": (8, 4)},
+        8192: {"early_p_base": (4, 1), "payload_min_blocks": (8, 4)},
+        16384: {
+            "early_p_base": (4, 1),
+            "payload_min_blocks": (8, 4),
+            "big_tokens": (12288, 24576),
+        },
+    },
+    (2, "a4w4"): {
+        2048: {"early_p_mid": (6, 3)},
+        4096: {"early_p_base": (4, 1), "presend_experts": (16, 8)},
+        8192: {"early_p": (7, 2), "early_p_base": (4, 1), "presend_experts": (16, 8)},
+        16384: {
+            "early_p": (7, 2),
+            "early_p_base": (4, 1),
+            "presend_experts": (16, 8),
+            "big_tokens": (12288, 24576),
+            "payload_min_blocks": (8, 4),
+            "xcd_chunk": (32, 16),
+        },
+    },
+    (8, "a8w4"): {
+        512: {"b_nt": (0, 3)},
+        1024: {"b_nt": (0, 3), "early_p": (7, 5), "early_p_base": (16, 8)},
+        2048: {"early_p_base": (16, 6)},
+    },
+    (8, "a4w4"): {
+        512: {"early_p": (7, 3), "early_p_base": (16, 1), "m_group": (16, 8)},
+        2048: {
+            "early_p": (5, 4),
+            "early_p_base": (16, 6),
+            "payload_min_blocks": (4, 8),
+        },
+    },
+}
+
+
+def _knob_changes(old, new):
+    return {
+        f.name: (getattr(a, f.name), getattr(b, f.name))
+        for a, b in (
+            (getattr(old, s), getattr(new, s))
+            for s in ("stage1", "stage2", "fused_stage1", "fused_stage2")
+        )
+        for f in fields(a)
+        if getattr(a, f.name) != getattr(b, f.name)
+    }
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+@pytest.mark.parametrize("world", (8, 4, 2))
+def test_v41_flash_large_schedule(monkeypatch, world, quant):
+    """The schedule changes exactly _V41_FLASH_LARGE_SCHEDULE's knobs (fewer rows: 512's), none of the runtime's
+    shared knobs or the producer counts the shared_in plans assume."""
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config as mc
+
+    def configs():
+        mc._fused_config.cache_clear()
+        return {
+            (mtpr, bucket): select_fused_config(
+                bucket, mtpr, quant=quant, **_V41_FLASH[world][1]
+            )
+            for mtpr in LARGE_M_MTPRS
+            for bucket in FUSED_TOKEN_BUCKETS
+            if bucket <= mtpr
+        }
+
+    tuned = configs()
+    with monkeypatch.context() as patch:
+        patch.setattr(mc, "_tune_v41_flash_large_schedule", lambda c, *a: c)
+        untuned = configs()
+    mc._fused_config.cache_clear()
+    table = _V41_FLASH_LARGE_SCHEDULE[(world, quant)]
+    for (mtpr, bucket), config in tuned.items():
+        r0 = untuned[(mtpr, bucket)]
+        expected = table.get(min(max(bucket, 512), 16384), {})
+        if world == 8 and mtpr <= 1024:
+            expected = {}
+        assert _knob_changes(r0, config) == expected, (mtpr, bucket)
+        assert mc.large_m_runtime_knobs(config) == mc.large_m_runtime_knobs(r0)
+        assert config.stage1.num_dispatch_cu == r0.stage1.num_dispatch_cu
+        assert config.fused_stage1.ordered_senders == r0.fused_stage1.ordered_senders
+
+
 def test_small_m_capacities_pruned_to_reachable():
     assert small_m_mtprs_for(8192) == (256, 512)
     assert small_m_mtprs_for(512) == (256, 512)
@@ -311,7 +410,9 @@ def test_large_m_capacities_share_one_tune(layout, quant):
             if mtpr == 1024 and layout == "v41_flash_ep8" and quant == "a4w4":
                 # The smallest capacity alone starts its combine per token (its own payload is MiBs there), with
                 # two waves a token, and launches without the handshake and the count round; a rank on the skewed
-                # schedule runs its full m-tiles as 128-row GEMM2 units and leaves GEMM1 earlier.
+                # schedule runs its full m-tiles as 128-row GEMM2 units and leaves GEMM1 earlier. It keeps the
+                # GEMM2 hand-over and claim groups without _tune_v41_flash_large_schedule.
+                assert config.fused_stage2.m_group == 16
                 assert config.fused_stage2.comb_tok_wait
                 assert not reference.fused_stage2.comb_tok_wait
                 assert config.fused_stage1.free_launch
@@ -333,6 +434,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         unit128_a_look=0,
                         unit128_gate=False,
                         early_p=reference.fused_stage2.early_p,
+                        early_p_base=reference.fused_stage2.early_p_base,
+                        m_group=reference.fused_stage2.m_group,
                     ),
                 )
             if layout == "v41_flash_ep2" and bucket == MAX_MTPR_CLASS:
@@ -361,8 +464,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
 )
 def test_large_m_small_calls_take_the_min_tokens_config(layout, quant):
     """A large-input call of fewer than LARGE_M_MIN_TOKENS rows launches the config of LARGE_M_MIN_TOKENS, one the
-    runtime builds (large_m_buckets); every large-input tune keeps that config up to 1024 rows, so it is the one of
-    the call's own bucket too."""
+    runtime builds (large_m_buckets); every large-input tune keeps that config for the smaller buckets, so it is the
+    one of the call's own bucket too."""
     shape = _ROUTED_LAYOUTS[layout]
     for mtpr in LARGE_M_MTPRS:
         floor = select_fused_config(LARGE_M_MIN_TOKENS, mtpr, quant=quant, **shape)
@@ -370,7 +473,7 @@ def test_large_m_small_calls_take_the_min_tokens_config(layout, quant):
             nearest_token_bucket(LARGE_M_MIN_TOKENS, FUSED_TOKEN_BUCKETS)
             == large_m_buckets(mtpr)[0]
         )
-        for tokens in (0, 1, 2, 3, 100, 256, 511, 512, 700, 1024):
+        for tokens in (0, 1, 2, 3, 100, 256, 511, 512, 700, 767):
             if tokens <= mtpr:
                 assert (
                     select_fused_config(tokens, mtpr, quant=quant, **shape) == floor
@@ -738,7 +841,7 @@ def _knob_table(config):
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
 # small-input configs and on the large-input config at MTPR 8192), with the per-bucket table
 # (_V41_FLASH_EP4_SMALL_KNOBS) at 32, 64 and 128 tokens. On a mismatch the assertion shows the current table.
-_EP4_FUSED_DIGEST = "ba1439794b21d96ea2fe63f5babb3d8a7e5f233431c10b35fecc631fcd9be238"
+_EP4_FUSED_DIGEST = "8203fbda78a23203c983942cb58a7c660ff76e8bf49438653282df925d036de9"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -1099,7 +1202,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "478058339b31fba547ef899f0d60eb80fcfd3c5af0cedca3fece8c77ec886330"
+_EP2_FUSED_DIGEST = "6b2b717977b8489ab76b7eeb3c1816791d19c92e4989d74261fa9279f90d7c82"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1430,7 +1533,8 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     tunes, whose buckets up to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt,
     fused_stage2.m_group) and which
     take their prefill knobs (merged return rows among them) from 4096 tokens, with their skew threshold and the
-    in-kernel shared expert at the 4096 / 8192 buckets (EP4: 96 producers there; EP2: early_p 5 from 8192).
+    in-kernel shared expert at the 4096 / 8192 buckets (EP4: 96 producers there; EP2: early_p 5 from 4096), and
+    the per-bucket knobs of _tune_v41_flash_large_schedule.
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
 
@@ -1451,12 +1555,16 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                         ),
                         fused_stage1=replace(
                             config.fused_stage1,
+                            payload_min_blocks=k1.payload_min_blocks,
+                            big_tokens=k1.big_tokens,
                             **{name: getattr(k1, name) for name in _EP4_PREFILL_STAGE1},
                         ),
                         fused_stage2=replace(
                             config.fused_stage2,
                             m_group=k2.m_group,
                             early_p=k2.early_p,
+                            early_p_base=k2.early_p_base,
+                            early_p_mid=k2.early_p_mid,
                             **{name: getattr(k2, name) for name in _EP4_PREFILL_STAGE2},
                         ),
                     )
@@ -1467,7 +1575,7 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                     )
                     if shape == V41_FLASH_EP2_SHAPE:
                         assert config.fused_stage2.early_p == (
-                            5 if bucket >= 8192 else 7
+                            5 if bucket >= 4096 else 7
                         )
                 elif shape == V41_FLASH_EP8_SHAPE and mtpr == 1024:
                     # The smallest capacity: the A4W4 decode tune (test_large_m_capacities_share_one_tune), with
@@ -1485,8 +1593,9 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                     assert config.fused_stage1.shared_kernel_16ths == (
                         4 if bucket == 8192 else 16
                     )
+                    # 512 .. 2048 each have their own _tune_v41_flash_large_schedule knobs.
                     reference = select_fused_config(
-                        2048 if prefill else 1024, 16384, quant=quant, **shape
+                        min(bucket, 4096), 16384, quant=quant, **shape
                     )
                     assert (
                         replace(
@@ -1518,9 +1627,9 @@ _A4W4_DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
-    "v41_flash_ep8": "ac74bec9222a1f1e2b46c388f84b3dd9993ddd36738affe377489573c5732de6",
-    "v41_flash_ep4": "a441a186fb2737b0ca90af412263ba5c9bd3ba7d845e999f4a2563540137442d",
-    "v41_flash_ep2": "a1ee16d373b2a1a9e70a5762bce19ff928e78e0442f2e2d934161bc73955b001",
+    "v41_flash_ep8": "83f133606507f30b6bd61ecb77f101f4f8265634414c128285460821b11e4d3f",
+    "v41_flash_ep4": "738b28cbd8293e9cd9ccaaefaf4daa2f4b1c61f55485dde641bcdc90689a267d",
+    "v41_flash_ep2": "f2e384210343a83ee5399a0ecf841e801f441cb6febc53976529d63f6599e272",
 }
 
 

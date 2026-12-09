@@ -2661,6 +2661,68 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+def _tune_v41_flash_large_schedule(
+    config: MegaMoEConfig, world_size: int, quant: str, bucket: int, mtpr: int
+) -> MegaMoEConfig:
+    """V4.1-Flash large-input kernel (R >= 0 redundant experts): GEMM2 hand-over, claim and payload knobs on top of
+    the layout's tune, measured on gfx950 at MTPR 16384 (EP4 R 16 / 64, EP2 R 16 / 32, EP8 R 16, confirmed at R=0;
+    uniform, zipf and hot-expert routing). Gains are geomean(uniform, zipf) end to end at R > 0; 32768 takes the
+    16384 set. Schedule knobs only (outputs bitwise unchanged), none of large_m_runtime_knobs. The MTPR-1024 EP8
+    tunes are their own.
+    """
+    # Fewer rows launch the first large-input bucket's config (large_m_buckets).
+    bucket = max(bucket, large_m_buckets(mtpr)[0])
+    stage1, k1, k2 = {}, {}, {}
+    a4w4 = quant == "a4w4"
+    if world_size == 4 and bucket >= 2048:
+        # GEMM2 CTAs leave GEMM1 earlier, claim groups of 32 m-blocks from 4096: +1.2..+1.8% (A4W4 +0.7..+2.7%).
+        k2["early_p"] = 3 if a4w4 and bucket >= 4096 else 5
+        if a4w4:
+            k2["early_p_base"] = 1
+        if bucket >= 4096:
+            k2["m_group"] = 32
+    elif world_size == 2 and bucket == 2048:
+        # +1.9% (A4W4 +2.1%).
+        k2["early_p_mid"] = 3
+    elif world_size == 2 and bucket >= EP2_PREFILL_MIN_BUCKET:
+        # A8W4 +0.5% / +1.6% / +4.9%, A4W4 +2.5% / +4.2% / +7.9% at 4096 / 8192 / 16384. 64 producer CTAs gain A8W4
+        # another 2-3% but change the counts EP2_SHARED_PLANS were measured with: not taken.
+        k2["early_p_base"] = 1
+        if a4w4:
+            k1["presend_experts"] = 8
+            if bucket >= 8192:
+                k2["early_p"] = 2
+        else:
+            k1["payload_min_blocks"] = 4
+            k2["early_p"] = 5
+        if bucket >= 16384:
+            k1["big_tokens"] = 24576
+            if a4w4:
+                k1["payload_min_blocks"] = 4
+                k2["xcd_chunk"] = 16
+    elif world_size == 8 and mtpr > 1024 and not a4w4 and bucket <= 2048:
+        # Streamed W1 up to 1024 rows, GEMM2 CTAs leaving GEMM1 earlier: 512 +3.6%, 1024 +2.1%, 2048 +2.5%.
+        if bucket < 2048:
+            stage1["b_nt"] = 3
+        if bucket == 1024:
+            k2.update(early_p=5, early_p_base=8)
+        elif bucket == 2048:
+            k2["early_p_base"] = 6
+    elif world_size == 8 and mtpr > 1024 and a4w4 and bucket in (512, 2048):
+        # 512 +1.8%, 2048 +4.4%.
+        if bucket == 512:
+            k2.update(early_p=3, early_p_base=1, m_group=8)
+        else:
+            k1["payload_min_blocks"] = 8
+            k2.update(early_p=4, early_p_base=6)
+    return replace(
+        config,
+        stage1=replace(config.stage1, **stage1),
+        fused_stage1=replace(config.fused_stage1, **k1),
+        fused_stage2=replace(config.fused_stage2, **k2),
+    )
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -2671,9 +2733,8 @@ def _fused_config(
     inter_dim: int,
     quant: str,
 ) -> MegaMoEConfig:
-    layout = v41_flash_base_layout(
-        world_size, experts_per_rank, model_dim, inter_dim
-    ) or (world_size, experts_per_rank, model_dim, inter_dim)
+    base = v41_flash_base_layout(world_size, experts_per_rank, model_dim, inter_dim)
+    layout = base or (world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64
     if mtpr in LARGE_M_MTPRS:
         config = _large_m_config(expert_waves)
@@ -2684,8 +2745,8 @@ def _fused_config(
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
         if quant == "a4w4":
-            return _tune_a4w4_large(config, layout, bucket, mtpr)
-        if layout == K26_EP8_LAYOUT or (
+            config = _tune_a4w4_large(config, layout, bucket, mtpr)
+        elif layout == K26_EP8_LAYOUT or (
             layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
         ):
             config = _tune_ep8_h7168_large(config, expert_waves)
@@ -2697,10 +2758,14 @@ def _fused_config(
                     fused_stage2=replace(config.fused_stage2, skip_pad=False),
                 )
             return config
-        if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
+        elif layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
             return _tune_v4_pro_large(config, bucket)
-        if layout == V41_FLASH_EP8_LAYOUT:
-            return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
+        elif layout == V41_FLASH_EP8_LAYOUT:
+            config = _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
+        if base is not None:
+            config = _tune_v41_flash_large_schedule(
+                config, world_size, quant, bucket, mtpr
+            )
         return config
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(
