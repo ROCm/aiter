@@ -1458,6 +1458,7 @@ def test_mla(
                     attn_logits[: partial_out_ref.shape[0]].flatten(0, 1),
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
+        cal_diff(out_ref_fp8, out_asm, "out", True)
         return err, us_asm_decode
 
     def test_absorb_decode_bf16():
@@ -1546,13 +1547,14 @@ def test_mla(
         out_asm = torch.empty((total_q, nhead, v_head_dim), dtype=out_dtype).fill_(-1)
 
         q_fp8, q_scale = aiter.per_tensor_quant(q, quant_dtype=dtypes.fp8)
-        # Q and KV are both bf16 randn, so amax quantization gives them the same
-        # scale. Quantizing KV against a smaller bound keeps kv_scale distinct, so
-        # a kernel that applies q_scale to V fails.
+        # Q and KV are both bf16 randn, so amax quantization gives them similar
+        # scales. Quantizing KV against half the FP8 range keeps
+        # q_scale / kv_scale <= ~0.6 even when Q has the larger amax, so a kernel
+        # that applies q_scale to V fails.
         kv_buffer_fp8, kv_scale = aiter.per_tensor_quant(
             kv_buffer,
             quant_dtype=dtypes.fp8,
-            dtypeMax=0.75 * torch.finfo(dtypes.fp8).max,
+            dtypeMax=0.5 * torch.finfo(dtypes.fp8).max,
         )
 
         out_ref_fp8, lse_ref_fp8 = torch_mla_extend(

@@ -592,12 +592,14 @@ def test_mla(
             aiter.logger.info("don't support this case.")
             return None, 1e12
 
-        # Pass distinct q and kv scales to catch mishandling
+        # Pass distinct q and kv scales to catch mishandling. Quantizing KV
+        # against half the FP8 range keeps q_scale / kv_scale <= ~0.6 even when
+        # Q has the larger amax.
         q_fp8, q_scale = aiter.per_tensor_quant(q, quant_dtype=dtypes.fp8)
         kv_buffer_fp8, kv_scale = aiter.per_tensor_quant(
             kv_buffer,
             quant_dtype=kvtype,
-            dtypeMax=0.75 * torch.finfo(kvtype).max,
+            dtypeMax=0.5 * torch.finfo(kvtype).max,
         )
 
         # Reference: dequantize the same fp8 tensors with the same scales.

@@ -403,6 +403,12 @@ if [[ "$mla_in_shard" == "true" && "$MULTIGPU" != "TRUE" ]]; then
     if [[ "$mla_arch" == "gfx950" ]]; then
         mla_msk0_args="-c 21 8192 -b 1 4 -n 128,2 128,4 -d fp8 -kvd fp8 --no-causal"
     fi
+    # FP8 decode with non-unit q/kv scales, one shape per non-persistent FP8 kernel
+    # (8,1 16,1 16,2 16,4 128,1). gfx950 skips 16,4 until #9526 is fixed.
+    mla_fp8_scale_args="-c 512 -b 8 -n 8,1 16,1 16,2 16,4 128,1 -d fp8 -kvd fp8"
+    if [[ "$mla_arch" == "gfx950" ]]; then
+        mla_fp8_scale_args="-c 512 -b 8 -n 8,1 16,1 16,2 128,1 -d fp8 -kvd fp8"
+    fi
     for args in \
         "-c 49152 -b 1 -n 16,1 -kvd bf16" \
         "-c 98304 -b 1 -n 16,1 -kvd fp8" \
@@ -410,7 +416,7 @@ if [[ "$mla_in_shard" == "true" && "$MULTIGPU" != "TRUE" ]]; then
         "-c 1 21 63 64 65 256 -b 1 -n 16,1 -kvd bf16 -lse" \
         "-c 16384 -b 4 -n 16,8 16,17 -kvd bf16" \
         "-c 260 388 -b 1 2 -n 16,8 -kvd bf16" \
-        "-c 512 2048 -b 1 8 -n 8,1 -d fp8 -kvd fp8" \
+        "$mla_fp8_scale_args" \
         ${mla_msk0_args:+"$mla_msk0_args"}; do
         echo "=== extra: test_mla.py $args ===" | tee -a latest_test.log
         if ! timeout 10m python3 op_tests/test_mla.py $args 2>&1 | tee -a latest_test.log; then
