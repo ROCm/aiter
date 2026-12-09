@@ -28,7 +28,6 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .. import buffer_ops
 from ..minimax_m3_moe_prefill.moe_mxfp4.gemm1_prefill import _swiglu_oai
 from ..moe_sorting_onewg import _raw, _wave_incl_scan_i32
 from .chain_router import _buf, _buf_load, _buf_store, _e8m0_fp8
@@ -389,12 +388,7 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2, sc1=False):
             sr = _buf(AS, m * (I // 32))
             wr = _buf(W, H * I, width=4)
             sw = _buf(WS, H * (I // 32))
-            if const_expr(sc1):
-                out = buffer_ops.create_buffer_resource(
-                    OUT, max_size=False, num_records_bytes=m * H * 2
-                )
-            else:
-                out = _buf(OUT, m * H * 2)
+            out = _buf(OUT, m * H * 2)
             ad = [
                 ((mb * bm + mi * 16 + l16) * I + q16 * 16) // 4
                 for mi in range_constexpr(mr)
@@ -453,18 +447,13 @@ def compile_shared_gemm2(*, tn=256, bm=16, pf=2, sc1=False):
                     col = tx % 32 * 2 + c * 64
                     v = Vec(lds_ld(base, (row * tn + col) * 4, T.vec(2, T.f32), 8))
                     pk = v.to(fx.BFloat16).bitcast(fx.Int32)[0]
-                    if const_expr(sc1):
-                        buffer_ops.buffer_store(
-                            pk,
-                            out,
-                            (token * H + nb * tn + col) // 2,
-                            mask=token < m,
-                            cache_modifier=SC1,
-                        )
-                    else:
-                        _buf_store(
-                            out, (token * H + nb * tn + col) // 2, pk, mask=token < m
-                        )
+                    _buf_store(
+                        out,
+                        (token * H + nb * tn + col) // 2,
+                        pk,
+                        mask=token < m,
+                        cm=SC1 if sc1 else 0,
+                    )
 
     tile.lds_bytes = bm * tn * 4
     return tile
@@ -631,12 +620,7 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2, sc1=False):
                 base_byte_offset=fx.Int64(expert) * (H * I // 2),
             )
             sw = _buf(WS, E * H * (I // 32))
-            if const_expr(sc1):
-                out = buffer_ops.create_buffer_resource(
-                    OUT, max_size=False, num_records_bytes=m * 4 * H * 2
-                )
-            else:
-                out = _buf(OUT, m * 4 * H * 2)
+            out = _buf(OUT, m * 4 * H * 2)
             ad = [
                 ((mb * bm + mi * 16 + l16) * (I // 2) + q16 * 16) // 4
                 for mi in range_constexpr(mr)
@@ -702,21 +686,13 @@ def compile_routed_gemm2_id_rows(*, tn=256, bm=16, pf=2, sc1=False):
                     col = tx % 32 * 2 + c * 64
                     v = Vec(lds_ld(base, (row * tn + col) * 4, T.vec(2, T.f32), 8))
                     pk = (v * weight).to(fx.BFloat16).bitcast(fx.Int32)[0]
-                    if const_expr(sc1):
-                        buffer_ops.buffer_store(
-                            pk,
-                            out,
-                            ((token * 4 + slot) * H + nb * tn + col) // 2,
-                            mask=token < m,
-                            cache_modifier=SC1,
-                        )
-                    else:
-                        _buf_store(
-                            out,
-                            ((token * 4 + slot) * H + nb * tn + col) // 2,
-                            pk,
-                            mask=token < m,
-                        )
+                    _buf_store(
+                        out,
+                        ((token * 4 + slot) * H + nb * tn + col) // 2,
+                        pk,
+                        mask=token < m,
+                        cm=SC1 if sc1 else 0,
+                    )
 
     return routed_tile
 
@@ -728,16 +704,12 @@ def _sentinel_fill(fid, P, S, m):
     tx = fx.thread_idx.x
     row, chunk = fid // SUM_WGS, fid % SUM_WGS
     col = chunk * SUM_COLS + tx * 8
-    pr = buffer_ops.create_buffer_resource(
-        P, max_size=False, num_records_bytes=m * 4 * H * 2
-    )
-    sr = buffer_ops.create_buffer_resource(
-        S, max_size=False, num_records_bytes=m * H * 2
-    )
+    pr = _buf(P, m * 4 * H * 2, width=4)
+    sr = _buf(S, m * H * 2, width=4)
     neg = Vec.filled(4, -1, fx.Int32)
     for k in range_constexpr(4):
-        buffer_ops.buffer_store(neg, pr, ((row * 4 + k) * H + col) // 2)
-    buffer_ops.buffer_store(neg, sr, (row * H + col) // 2)
+        _buf_store(pr, ((row * 4 + k) * H + col) // 2, neg, width=4)
+    _buf_store(sr, (row * H + col) // 2, neg, width=4)
 
 
 @flyc.jit
@@ -750,45 +722,21 @@ def _slots_shared_sum(sid, P, S, O, IDS, m):
     tx = fx.thread_idx.x
     row, chunk = sid // SUM_WGS, sid % SUM_WGS
     col = chunk * SUM_COLS + tx * 8
-    pr = buffer_ops.create_buffer_resource(
-        P, max_size=False, num_records_bytes=m * 4 * H * 2
-    )
-    sr = buffer_ops.create_buffer_resource(
-        S, max_size=False, num_records_bytes=m * H * 2
-    )
-    out = buffer_ops.create_buffer_resource(
-        O, max_size=False, num_records_bytes=m * H * 2
-    )
-    ir_ = buffer_ops.create_buffer_resource(
-        IDS, max_size=False, num_records_bytes=m * 4 * 4
-    )
+    pr = _buf(P, m * 4 * H * 2, width=4)
+    sr = _buf(S, m * H * 2, width=4)
+    out = _buf(O, m * H * 2, width=4)
+    ir_ = _buf(IDS, m * 4 * 4)
     keep = []
     for k in range_constexpr(4):
-        eid = fx.Int32(
-            buffer_ops.buffer_load(ir_, row * 4 + k, vec_width=1, dtype=fx.Int32)
-        )
+        eid = fx.Int32(_buf_load(ir_, row * 4 + k))
         keep.append(((eid >= 0) & (eid < E)).select(fx.Int32(-1), fx.Int32(0)))
 
     def ld():
         vs = [
-            buffer_ops.buffer_load(
-                pr,
-                ((row * 4 + k) * H + col) // 2,
-                vec_width=4,
-                dtype=fx.Int32,
-                cache_modifier=SC1,
-            )
+            _buf_load(pr, ((row * 4 + k) * H + col) // 2, 4, cm=SC1)
             for k in range_constexpr(4)
         ]
-        vs.append(
-            buffer_ops.buffer_load(
-                sr,
-                (row * H + col) // 2,
-                vec_width=4,
-                dtype=fx.Int32,
-                cache_modifier=SC1,
-            )
-        )
+        vs.append(_buf_load(sr, (row * H + col) // 2, 4, cm=SC1))
         return vs
 
     def ready(vs):
@@ -815,8 +763,8 @@ def _slots_shared_sum(sid, P, S, O, IDS, m):
     for k in range_constexpr(4):
         acc = acc + (Vec(results[k]) & keep[k]).bitcast(fx.BFloat16).to(fx.Float32)
     sh = Vec(results[4]).bitcast(fx.BFloat16).to(fx.Float32)
-    buffer_ops.buffer_store(
-        (acc + sh).to(fx.BFloat16).bitcast(fx.Int32), out, (row * H + col) // 2
+    _buf_store(
+        out, (row * H + col) // 2, (acc + sh).to(fx.BFloat16).bitcast(fx.Int32), width=4
     )
 
 
