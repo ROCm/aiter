@@ -94,11 +94,15 @@ def test_an_unsorted_mxmoe_row_runs_as_legacy_does():
     from moe_dispatch.differential import captured_logs, moev2_mode
 
     import aiter.fused_moe as fm
+    from aiter.jit.utils.chip_info import get_cu_num
 
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
     if not _path_supports_device("a4w4"):
         pytest.skip("a4w4 does not support this GPU architecture")
+    if get_cu_num() != 256:
+        # The tuned lookup does not fall back across CU counts.
+        pytest.skip("the shipped _unsorted row is tuned for 256 CUs")
     case = (2, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4")
     with moev2_mode("off"), captured_logs() as logs:
         fm.fused_moe(**gpu_differential._make_call("a4w4", case))
