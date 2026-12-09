@@ -1233,6 +1233,17 @@ def _flydsl_selection(kernel_name, kernel_id):
     return mxscale_selection("flydsl", kernel_name, kernel_id)
 
 
+LARGE_SHAPE_BYTES = 1 << 30
+
+
+def probe_rotate_args(tensors):
+    """run_perftest copies the operands to defeat the cache, up to the free
+    memory of the GPU. A shape above LARGE_SHAPE_BYTES runs on one copy. 0
+    lets run_perftest choose."""
+    nbytes = sum(t.numel() * t.element_size() for t in tensors)
+    return 1 if nbytes > LARGE_SHAPE_BYTES else 0
+
+
 def selection_probe(row, warmup, iters, family):
     """The child side of verify_dispatch: run one row through the public op as
     serving does, and time it. One call with the backends wrapped records the
@@ -1269,6 +1280,7 @@ def selection_probe(row, warmup, iters, family):
         out=data["out"],
         num_warmup=int(warmup),
         num_iters=int(iters),
+        num_rotate_args=probe_rotate_args((*operands, data["out"])),
     )
     err_ratio = checkAllclose(
         run_torch(data["x_deq"], data["w_deq"]),

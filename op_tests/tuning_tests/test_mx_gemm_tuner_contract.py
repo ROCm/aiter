@@ -503,6 +503,14 @@ class TestSelectionProbe(unittest.TestCase):
         ops[tune.MXFP8_FAMILY].assert_called_once()
         self.assertIs(op._get_mxfp8_bpreshuffle_config, before)
 
+    def test_a_large_shape_runs_on_one_copy(self):
+        perftest = self.probe(tune.MXFP8_FAMILY, "1x32")[1]
+        self.assertEqual(perftest.call_args.kwargs["num_rotate_args"], 0)
+        small = [torch.empty(1, dtype=dtypes.fp8)]
+        large = [torch.empty((), dtype=dtypes.fp8).expand(tune.LARGE_SHAPE_BYTES + 1)]
+        self.assertEqual(tune.probe_rotate_args(small), 0)
+        self.assertEqual(tune.probe_rotate_args(large), 1)
+
     def test_a_coarse_block_needs_the_mxscale_table(self):
         with self.assertRaisesRegex(ValueError, "--mxscale_table"):
             self.probe(tune.MXFP8_FAMILY, "128x128")
