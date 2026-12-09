@@ -19,10 +19,14 @@ so each thread loads V contiguous gate + up elems, applies swiglu in f32, and
 stores V bf16 -- vectorized 128b loads/stores instead of per-dword scalar work.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import gpu, ptrtoint, range_constexpr
 from flydsl.expr.typing import T
+
+from aiter.ops.flydsl.aot_launch import aot_factory
 
 from .act import clamp_gate_up, sigmoid_f32
 
@@ -32,6 +36,8 @@ LIMIT = 7.0
 V = 8  # bf16 per 128b buffer copy
 
 
+@aot_factory("moe_swiglu_and_mul")
+@functools.cache
 def build_swiglu_and_mul_module(inter_dim: int):
     """Return a JIT launcher for fused swiglu_and_mul on interleaved input.
 
