@@ -392,8 +392,9 @@ class MegaMoEGfx1250:
         its one launch instead (megakernel.shared).
         If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
         before combine, using the same prepared inputs and output buffers.
-        A positive swiglu_limit also uses standalone shared computation:
-        the fused shared epilogue currently implements unclamped SiLU only.
+        A positive swiglu_limit is applied by the fused shared gate/up
+        epilogue too (gate upper-clamped, up symmetrically clamped, then SiLU),
+        matching the standalone path.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
@@ -426,9 +427,7 @@ class MegaMoEGfx1250:
             and (
                 shared_experts is None
                 or (
-                    # Its fused gate/up is unclamped SiLU, like S1F's.
-                    self.recipe.compute.swiglu_limit == 0
-                    and shared_experts.x.shape == hidden_states.shape
+                    shared_experts.x.shape == hidden_states.shape
                     and shared_experts.x.device == hidden_states.device
                     and mk.serves_shared(shared_experts, hidden_states.shape[0])
                 )
@@ -464,7 +463,7 @@ class MegaMoEGfx1250:
                 next_topk_ids = None
                 hook = disp.fusion.gemm1
             step_kw = {"begin_step": False, "s1f": s1f}
-        fuse_shared = s1f and self.recipe.compute.swiglu_limit == 0
+        fuse_shared = s1f
         if shared_experts is not None:
             if (
                 not getattr(ep._combine, "adds_shared", False)
@@ -500,6 +499,7 @@ class MegaMoEGfx1250:
                 target.scatter,
                 stage1_gemm1=hook,
                 shared_experts=shared_experts if fuse_shared else None,
+                shared_swiglu_limit=float(self.recipe.compute.swiglu_limit),
             )
             if target.dispatch_context is target.scatter:
                 target.dispatch_context = hooked

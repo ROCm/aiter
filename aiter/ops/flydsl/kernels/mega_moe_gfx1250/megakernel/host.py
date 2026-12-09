@@ -183,7 +183,8 @@ class MegaKernel:
         return (tab1, tab2), (bp1, g1 or 1, bp2, g2 or 1)
 
     def _launcher(self, stage1_act, placed=(0, 1, 0, 1), shared=()):
-        """``shared``: the shared experts' (experts, inter_dim), or ()."""
+        """``shared``: the shared experts' (experts, inter_dim, swiglu_limit),
+        or ()."""
         key = (stage1_act, placed, shared)
         if key not in self._launches:
             config, arena = self.config, self.res.arena
@@ -364,7 +365,11 @@ class MegaKernel:
                     f"the megakernel takes 1..{SH_MAX_EXPERTS} shared experts "
                     f"over this step's {tokens} tokens, got {n_sh} over {m_sh}"
                 )
-            shared = (int(n_sh), int(se.a2.shape[-1]))
+            shared = (
+                int(n_sh),
+                int(se.a2.shape[-1]),
+                float(self.config.recipe.compute.swiglu_limit),
+            )
             sh_ptrs = [
                 t.data_ptr()
                 for t in (

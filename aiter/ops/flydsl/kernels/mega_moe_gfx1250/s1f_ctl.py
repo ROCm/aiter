@@ -611,6 +611,7 @@ class _Stage1Fusion:
         tdm_b_th,
         placed=(0, 1),
         shared_up=(),
+        shared_swiglu_limit=0.0,
     ):
         from .s1f_stage1 import make_s1f_stage1
 
@@ -624,6 +625,7 @@ class _Stage1Fusion:
             tdm_b_th,
             placed,
             shared_up,
+            shared_swiglu_limit,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -662,6 +664,7 @@ class _Stage1Fusion:
                 b_placed=placed[0],
                 loc_group=placed[1],
                 shared_up=shared_up,
+                shared_swiglu_limit=shared_swiglu_limit,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -792,6 +795,7 @@ class _Stage1Fusion:
         persistent_workers=0,
         rolled_drain=0,
         shared_experts=None,
+        shared_swiglu_limit=0.0,
         **_unused,
     ):
         """GEMM1 launch stand-in: runs this layer's dispatch and GEMM1."""
@@ -911,6 +915,9 @@ class _Stage1Fusion:
                 shared_experts.spec(1, _S1F_VARIANTS[align_m][1])
                 if shared_experts is not None
                 else ()
+            ),
+            shared_swiglu_limit=(
+                float(shared_swiglu_limit) if shared_experts is not None else 0.0
             ),
         )
         self._run(

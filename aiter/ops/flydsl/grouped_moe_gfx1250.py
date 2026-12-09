@@ -1501,7 +1501,10 @@ def _grouped_a8w4_tdm_moe(
             quant_scale=a2_scale,
             quant_wmma_rep=wmma_rep2,
             **(
-                {"shared_experts": stage2_scatter.shared_experts}
+                {
+                    "shared_experts": stage2_scatter.shared_experts,
+                    "shared_swiglu_limit": stage2_scatter.shared_swiglu_limit,
+                }
                 if _stage1_gemm1 is not None
                 else {}
             ),

@@ -132,10 +132,12 @@ def make_megakernel(
     ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), and
     ``stream``.
 
-    ``shared_experts``: ``(experts, inter_dim)`` of local MXFP8 SiLU shared
-    FFNs (SharedExperts' layout, ``tokens`` rows each) the kernel runs and
-    adds to its output (megakernel.shared); ``()`` for none. The host's
-    control tensor then holds shared.shared_ctl_words past the route stamps.
+    ``shared_experts``: ``(experts, inter_dim[, swiglu_limit])`` of local MXFP8
+    SiLU shared FFNs (SharedExperts' layout, ``tokens`` rows each) the kernel
+    runs and adds to its output (megakernel.shared); ``()`` for none. A
+    positive ``swiglu_limit`` clamps the shared gate/up (compile-time). The
+    host's control tensor then holds shared.shared_ctl_words past the route
+    stamps.
 
     ``g2_early`` (compact STREAM with the XQ queue only; 0 = off): one CTA in
     ``g2_early`` of each XCC group leaves GEMM1 for GEMM2 after
@@ -299,7 +301,8 @@ def make_megakernel(
     TR_BASE = CTL_WORDS  # i64 stamps [G][TR_N] after the control words
     RT_BASE = TR_BASE + 2 * G * TR_N  # i64 [RT_N][4] per-route stamps
     # Shared experts' counters (megakernel.shared) past the route stamps.
-    SE, SI = (int(v) for v in shared_experts) if shared_experts else (0, 0)
+    SE, SI = (int(v) for v in shared_experts[:2]) if shared_experts else (0, 0)
+    SH_LIMIT = float(shared_experts[2]) if len(shared_experts or ()) > 2 else 0.0
     sh_kw = {"SE": SE}
     if SE:
         SH_TM, SH_TN = shared.SH_TILE[0], shared.SH_TILE[1]
@@ -637,6 +640,7 @@ def make_megakernel(
                 inter=SI,
                 lds_holder=lds_holder,
                 tile=shared.SH_TILE,
+                swiglu_limit=SH_LIMIT,
             )
             sh_sfx += f"c{shared.SH_CTAS}"
             ARENA_LDS = max(ARENA_LDS, sh_arena)

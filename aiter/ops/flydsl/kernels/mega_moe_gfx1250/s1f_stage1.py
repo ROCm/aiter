@@ -1302,8 +1302,11 @@ def make_s1f_stage1(
     b_placed=0,
     loc_group=1,
     shared_up=(),
+    shared_swiglu_limit=0.0,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
+
+    ``shared_swiglu_limit``: the shared gate/up epilogue's clamp (0: none).
 
     Launcher arguments (positional): ``arg_a2`` (GEMM1 fp4 output, tensor),
     ``arg_a1`` (disp_out rows, pointer), ``arg_w1`` (pointer),
@@ -1590,6 +1593,7 @@ def make_s1f_stage1(
                     lds_base=lds_holder,
                     gate_up=True,
                     occupancy=ctas_per_cu,
+                    swiglu_limit=shared_swiglu_limit,
                 )
             )
             assert shared_block == block

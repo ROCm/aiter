@@ -22,10 +22,21 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
     return 1 if resident <= 1 else (2 if resident == 2 else 4)
 
 
-def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupancy=None):
+def build_shared_task(
+    spec,
+    *,
+    m_warp,
+    n_warp,
+    lds_base,
+    gate_up=False,
+    occupancy=None,
+    swiglu_limit=0.0,
+):
     """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb[,experts]) spec.
 
     Occupancy validates the LDS budget; it does not change the supplied tile.
+    A positive ``swiglu_limit`` makes the gate/up epilogue upper-clamp gate and
+    symmetrically clamp up before SiLU (compile-time; ignored by down).
     Gate/up weights interleave gate and up columns. All shared experts read
     the same local input in original token order, bypassing dispatch.
     SiLU-times-up and MXFP8 quantization produce separate per-expert activations. Down reads these activations and writes BF16.
@@ -39,6 +50,9 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
     experts = spec[7] if len(spec) == 8 else 1
     if experts < 1:
         raise ValueError("shared tasks require a positive expert count")
+    if swiglu_limit < 0:
+        raise ValueError("shared swiglu_limit must be >= 0")
+    limit = float(swiglu_limit) if gate_up else 0.0
     if (
         m < 0
         or min(n, k, tm, tn, tk) <= 0
@@ -74,6 +88,7 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
         gate_up=gate_up,
         inline_task=True,
         lds_base=lds_base,
+        swiglu_limit=limit,
     )
     if occupancy is not None:
         lds_bytes = layout["arena"] + (256 if gate_up else 0)
@@ -133,4 +148,5 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
             fx.Int32(0),
         )
 
-    return task, block, f"shared_e{experts}_{name}", layout, experts * nt
+    sfx = f"_cl{limit:g}" if limit > 0 else ""
+    return task, block, f"shared_e{experts}_{name}{sfx}", layout, experts * nt

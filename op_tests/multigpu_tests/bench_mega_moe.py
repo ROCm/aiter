@@ -336,13 +336,21 @@ def _mxfp8_dequant(payload, scales, block_rows=1):
     return payload.float() * scale
 
 
-def _fp8_shared_reference(x, weights):
+def _silu_mul(gate, up, limit=0.0):
+    """SiLU(gate) * up; a positive ``limit`` upper-clamps gate and clamps up to
+    [-limit, limit] first (the recipe's swiglu_limit)."""
+    if limit > 0:
+        gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
+    return torch.nn.functional.silu(gate) * up
+
+
+def _fp8_shared_reference(x, weights, swiglu_limit=0.0):
     """Independent shared FFN reference, including BF16 and MXFP8 boundaries."""
     x = _mxfp8_dequant(*_mxfp8_quant(x.to(dtypes.bf16)))
     outputs = []
     for w1, w2 in zip(*weights):
         gate_up = (x @ w1.t()).to(dtypes.bf16).float()
-        activation = (torch.nn.functional.silu(gate_up[:, 0::2]) * gate_up[:, 1::2]).to(
+        activation = _silu_mul(gate_up[:, 0::2], gate_up[:, 1::2], swiglu_limit).to(
             dtypes.bf16
         )
         a2 = _mxfp8_dequant(*_mxfp8_quant(activation))
@@ -714,7 +722,18 @@ class RefModel:
     residual. Uses only torch + fp4_utils -- NO mori/cco/fused_moe. Runs in fp32
     on `dev`; for tractable memory/time use a modest token count for --check."""
 
-    def __init__(self, w1_bf, w2_bf, sw1, sw2, spec, dev, fp8_shared_weights=None):
+    def __init__(
+        self,
+        w1_bf,
+        w2_bf,
+        sw1,
+        sw2,
+        spec,
+        dev,
+        fp8_shared_weights=None,
+        swiglu_limit=0.0,
+    ):
+        self.swiglu_limit = float(swiglu_limit)
         self.w1_bf, self.w2_bf = w1_bf, w2_bf
         self.sw1, self.sw2 = sw1, sw2
         self.spec = spec
@@ -743,10 +762,9 @@ class RefModel:
             wd = self._cache[g] = (w1d, w2d)
         return wd
 
-    @staticmethod
-    def _ffn(x, w1d, w2d):
+    def _ffn(self, x, w1d, w2d):
         gate, up = (x @ w1d.t()).chunk(2, dim=-1)
-        return (torch.nn.functional.silu(gate) * up) @ w2d.t()
+        return _silu_mul(gate, up, self.swiglu_limit) @ w2d.t()
 
     def layer(self, x, ids, wts):
         """x [ct,H] fp32; ids/wts [ct,topk]. RMSNorm the input, then the routed
@@ -761,7 +779,9 @@ class RefModel:
             w1d, w2d = self._expert(int(g))
             out[rows] += w[rows, None] * self._ffn(xn[rows], w1d, w2d)
         if self.fp8_shared_weights is not None:
-            shared_outputs = _fp8_shared_reference(xn, self.fp8_shared_weights)
+            shared_outputs = _fp8_shared_reference(
+                xn, self.fp8_shared_weights, self.swiglu_limit
+            )
             out = out.to(dtypes.bf16)
             for shared_output in shared_outputs:
                 out = (out.float() + shared_output.float()).to(dtypes.bf16)
@@ -806,7 +826,9 @@ class DeviceMoEPipeline:
         max_tokens_per_rank=None,
         recv_bound=None,
         fp8_shared_weights=None,
+        swiglu_limit=0.0,
     ):
+        self.swiglu_limit = float(swiglu_limit)
         self.dist_ctx = dist_ctx
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
         self.spec = spec
@@ -871,6 +893,7 @@ class DeviceMoEPipeline:
             activation=self.spec["activation"],
             gate_mode=self.spec["gate_mode"].value,
             quant_type=self.spec["aiter_qtype"],
+            swiglu_limit=self.swiglu_limit,
         )
         geometry = MegaMoEGeometry(
             rank=r,
@@ -1744,6 +1767,7 @@ def main():
             max_tokens_per_rank=max_tpr,
             recv_bound=recv_bound,
             fp8_shared_weights=fp8_shared_weights,
+            swiglu_limit=args.swiglu_limit,
         )
         pipe.setup(x0)
         if args.acc_verify and not profile_pass:
@@ -1842,6 +1866,7 @@ def main():
                     "topk": topk,
                     "fused_shared_experts": n_shared,
                     "fp8_shared_experts": n_fp8_shared,
+                    "swiglu_limit": args.swiglu_limit,
                     "routing": routing_name,
                     "zipf_s": args.zipf_s if args.routing != "uniform" else None,
                     **(routing_load or {}),
@@ -1874,7 +1899,16 @@ def main():
     failures = []
     if args.acc_verify:
         auto_tol = args.logits_tol is None
-        ref = RefModel(w1_bf, w2_bf, sw1, sw2, spec, dev, fp8_shared_weights)
+        ref = RefModel(
+            w1_bf,
+            w2_bf,
+            sw1,
+            sw2,
+            spec,
+            dev,
+            fp8_shared_weights,
+            swiglu_limit=args.swiglu_limit,
+        )
         ref_out = ref.run(x0, ref_routings).float()
         for row in summary_rows:
             label = mode_label(row["stage1_fused"], row["stage2_fused"])
@@ -1972,6 +2006,13 @@ def _parse_args():
         default=0,
         help="shared experts fused into the MoE as a per-rank replica, the way "
         "ATOM's DP+EP path runs them (see the module docstring)",
+    )
+    p.add_argument(
+        "--swiglu_limit",
+        type=float,
+        default=0.0,
+        help="the recipe's swiglu_limit (0: unclamped SiLU), applied to the routed "
+        "experts and the fused FP8 shared experts alike, and to the reference",
     )
     p.add_argument(
         "--fp8_shared_experts",

@@ -83,11 +83,14 @@ def shared_ctl_words(*, max_tok_per_rank: int, tile_m: int = SH_TILE[0]) -> int:
     return (SU_LINE0 + SH_MAX_EXPERTS * mts) * SH_LINE
 
 
-def build_shared_tasks(*, experts, hidden, inter, lds_holder, tile=SH_TILE):
+def build_shared_tasks(
+    *, experts, hidden, inter, lds_holder, tile=SH_TILE, swiglu_limit=0.0
+):
     """(gate/up task, down task, name suffix, LDS arena bytes) for ``experts``
     shared FFNs of ``hidden`` x ``inter``: the a8w8 inline tasks
     SharedExperts' S1F path runs, their C stores SCOPE_DEV (the down tiles
-    and the reduce read them on other XCCs)."""
+    and the reduce read them on other XCCs). A positive ``swiglu_limit`` clamps
+    the gate/up epilogue (gate upper-clamped, up symmetric, then SiLU)."""
     tm, tn, tk, nb = (int(v) for v in tile[:4])
     mw = int(tile[4]) if len(tile) > 4 else 1
     H, SI = int(hidden), int(inter)
@@ -116,12 +119,15 @@ def build_shared_tasks(*, experts, hidden, inter, lds_holder, tile=SH_TILE):
             inline_task=True,
             lds_base=lds_holder,
             c_cache_modifier=SCOPE_DEV,
+            swiglu_limit=float(swiglu_limit) if gate_up else 0.0,
         )
         if block != 128:
             raise ValueError(f"expected a 4-wave shared GEMM block, got {block}")
         tasks.append(task)
         arena = max(arena, int(lay["arena"]))
     sfx = f"_sh{int(experts)}x{SI}_t{tm}x{tn}x{tk}b{nb}w{mw}"
+    if swiglu_limit > 0:
+        sfx += f"_cl{float(swiglu_limit):g}"
     return tasks[0], tasks[1], sfx, arena
 
 
