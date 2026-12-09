@@ -167,6 +167,8 @@ def _gluon_plan(
 # stage-inspection hooks) takes the default path.
 # ---------------------------------------------------------------------------
 _FAST_LAUNCH = os.environ.get("AITER_GEMM_FAST_LAUNCH", "0") == "1"
+_FAST_M_BUCKET = os.environ.get("AITER_GEMM_FAST_M_BUCKET", "0") == "1"
+_gluon_fast_mbucket_plans = {}
 
 # Leading runtime (non-constexpr) parameters of both gluon a16w16 kernels.
 _GLUON_RUNTIME_ARGS = (
@@ -246,6 +248,8 @@ def _build_gluon_fast_plan(x, w, M, N, K, has_bias, kernel_type):
     meta["USE_ACTIVATION"] = False
     meta["ADD_BIAS"] = has_bias
     names = tuple(fn.arg_names)
+    if "GATED" in names:
+        meta.setdefault("GATED", False)
     if names[:_N_RT] != _GLUON_RUNTIME_ARGS or set(names[_N_RT:]) != set(meta):
         return None
     tail = tuple(meta[n] for n in names[_N_RT:])
@@ -263,18 +267,35 @@ def _gemm_a16w16_gluon_fast(x, w, bias, dtype, y, kernel_type):
     N = w.shape[0]
     xs = x.stride()
     ws = w.stride()
-    pkey = (M, N, K, w.shape[1], xs, ws, x.dtype, w.dtype, kernel_type, bias is None)
-    plan = _gluon_fast_plans.get(pkey)
-    if plan is None:
-        plan = _build_gluon_fast_plan(x, w, M, N, K, bias is not None, kernel_type)
+    if _FAST_M_BUCKET:
+        cfg_raw, _ = get_gemm_config("GEMM-A16W16", M, N, K, backend="gluon")
+        cfg_sig = tuple(sorted(cfg_raw.items()))
+        pkey = (cfg_sig, N, K, w.shape[1], xs, ws, x.dtype, w.dtype, kernel_type, bias is None)
+        plan = _gluon_fast_mbucket_plans.get(pkey)
         if plan is None:
-            return None
-        _gluon_fast_plans[pkey] = plan
-    fn, grid, tail, num_warps, waves_per_eu, binder, device = plan
+            base_plan = _build_gluon_fast_plan(x, w, M, N, K, bias is not None, kernel_type)
+            if base_plan is None:
+                return None
+            fn0, _g0, tail0, nw0, wpe0, binder0, dev0 = base_plan
+            bm0, bn0 = cfg_raw["BLOCK_M"], cfg_raw["BLOCK_N"]
+            plan = (fn0, bm0, bn0, tail0, nw0, wpe0, binder0, dev0)
+            _gluon_fast_mbucket_plans[pkey] = plan
+        fn, _bm, _bn, tail, num_warps, waves_per_eu, binder, device = plan
+        grid = (triton.cdiv(M, _bm) * triton.cdiv(N, _bn), 1)
+    else:
+        pkey = (M, N, K, w.shape[1], xs, ws, x.dtype, w.dtype, kernel_type, bias is None)
+        plan = _gluon_fast_plans.get(pkey)
+        if plan is None:
+            plan = _build_gluon_fast_plan(x, w, M, N, K, bias is not None, kernel_type)
+            if plan is None:
+                return None
+            _gluon_fast_plans[pkey] = plan
+        fn, grid, tail, num_warps, waves_per_eu, binder, device = plan
 
     knobs, drv = _fast_runtime()
     rt = knobs.runtime
-    if fn.pre_run_hooks or rt.add_stages_inspection_hook is not None:
+    _allow_sh = os.environ.get("AITER_FAST_LAUNCH_ALLOW_STAGE_HOOK", "0") == "1"
+    if fn.pre_run_hooks or (not _allow_sh and rt.add_stages_inspection_hook is not None):
         return None
     if drv.get_current_device() != device:
         return None
@@ -298,7 +319,12 @@ def _gemm_a16w16_gluon_fast(x, w, bias, dtype, y, kernel_type):
         instrumentation_mode=instrumentation_mode,
         fpsan_homomorphic_casts=fpsan,
     )
-    kkey = (pkey, tuple(specialization[:_N_RT]), debug, instrumentation_mode, fpsan)
+    sh_digest = (
+        rt.add_stages_inspection_hook()[1]
+        if (_allow_sh and rt.add_stages_inspection_hook is not None)
+        else None
+    )
+    kkey = (pkey, tuple(specialization[:_N_RT]), debug, instrumentation_mode, fpsan, sh_digest)
     kernel = _gluon_fast_kernels.get(kkey)
     if kernel is None:
         # First sighting: the regular launch, which compiles or finds the

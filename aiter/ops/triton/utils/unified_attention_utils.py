@@ -418,6 +418,8 @@ _MAX_PLANS = int(os.environ.get("AITER_UA_FAST_LAUNCH_MAX_PLANS", "4096"))
 _NOT_REPLAYABLE = object()
 
 _LOG = os.environ.get("AITER_UA_FAST_LAUNCH_LOG", "0") == "1"
+_ALLOW_STAGE_HOOK = os.environ.get("AITER_FAST_LAUNCH_ALLOW_STAGE_HOOK", "0") == "1"
+_UA_REPLAY_FAST = os.environ.get("AITER_UA_REPLAY_FAST", "0") == "1"
 _plans: dict = {}
 fast_launch_stats = {"hit": 0, "miss": 0, "not_replayable": 0, "bypass": 0}
 
@@ -512,7 +514,7 @@ def _record(impl, args, kwargs, tensors):
         if warmup or kernel is None:
             rec.bad = rec.bad or "warmup or failed launch"
             return kernel
-        if self.pre_run_hooks or knobs.runtime.add_stages_inspection_hook is not None:
+        if self.pre_run_hooks or (not _ALLOW_STAGE_HOOK and knobs.runtime.add_stages_inspection_hook is not None):
             rec.bad = rec.bad or "triton hooks"
             return kernel
         # the same options JITFunction.run hands its binder
@@ -600,15 +602,17 @@ def _replay(plan, tensors):
     srcs = (tensors, allocs)
     rt = knobs.runtime
     enter, exit_ = rt.launch_enter_hook, rt.launch_exit_hook
+    no_hooks = _UA_REPLAY_FAST and not getattr(enter, "calls", enter) and not getattr(exit_, "calls", exit_)
     device = drv.get_current_device()
     stream = drv.get_current_stream(device)
     not_present = object()
     for fn, kernel, g, template, subs in launches:
-        for (name, _), (val, globals_dict) in fn.used_global_vals.items():
-            if globals_dict.get(name, not_present) != val:
-                raise RuntimeError(
-                    f"Global variable {name} has changed since we compiled this kernel"
-                )
+        if fn.used_global_vals:
+            for (name, _), (val, globals_dict) in fn.used_global_vals.items():
+                if globals_dict.get(name, not_present) != val:
+                    raise RuntimeError(
+                        f"Global variable {name} has changed since we compiled this kernel"
+                    )
         args = template.copy()
         for pos, which, idx in subs:
             args[pos] = srcs[which][idx]
@@ -619,9 +623,9 @@ def _replay(plan, tensors):
             stream,
             kernel.function,
             kernel.packed_metadata,
-            kernel.launch_metadata(g, stream, *args),
-            enter,
-            exit_,
+            None if no_hooks else kernel.launch_metadata(g, stream, *args),
+            None if no_hooks else enter,
+            None if no_hooks else exit_,
             *args,
         )
 
@@ -638,6 +642,9 @@ def wrap_fast_launch(impl):
             return impl(*args, **kwargs)
         _, knobs, _ = _runtime()
         key, tensors = _make_key(args, kwargs, knobs.amd.use_buffer_ops)
+        if _ALLOW_STAGE_HOOK:
+            sh = knobs.runtime.add_stages_inspection_hook
+            key = (key, sh()[1] if sh is not None else None)
         try:
             plan = _plans.get(key)
         except TypeError:  # an unhashable argument: no key
