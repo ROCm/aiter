@@ -520,7 +520,9 @@ class GemmTuner(GemmCommonTuner):
                 w_scale = data["w_scale"]
                 w = shuffleweights if bpreshuffle else weights
                 scale_a = x_scale if scaleAB else None
-                scale_b = w_scale if scaleAB else None
+                # Quantization returns [N, 1]; GEMM consumes [1, N], as in
+                # call_hipb_mm. Keep w_scale unchanged for the reference.
+                scale_b = w_scale.t() if scaleAB else None
                 out, us = run_perftest(
                     gemm_a16w16,
                     inp,
