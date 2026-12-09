@@ -165,9 +165,30 @@ def legacy_decline(path, key, declined=None):
         legacy = reason.split(": ", 1)[1].removesuffix(" is not ported")
         if legacy.startswith("1-stage "):
             return reason, None
+        if legacy == "CK 2-stage a16w4" and _relu2_raises_not_ck(declined[0]):
+            # #7139: legacy raises `NotImplementedError` for this Relu2 config
+            # instead of running `ck_moe_stage1`, unlike every other call this
+            # branch name covers. None here reads as "legacy does not run a
+            # named 2-stage branch", which `compare()` checks against the
+            # golden record's own "error" field instead.
+            return None
         # An unlisted branch matches no stage 1: compare() reports it.
         return reason, _LEGACY_2STAGE.get(legacy, ())
     return None
+
+
+def _relu2_raises_not_ck(problem) -> bool:
+    """Whether `aiter/fused_moe.py`'s per_1x32 Relu2 guard (#7139) raises for
+    `problem` instead of reaching the CK 2-stage a16w4 branch `legacy_decline`
+    otherwise assumes for an `a16w4_relu2` ranking decline."""
+    from aiter import ActivationType, QuantType
+    from aiter.moev2.segments.ck_tile import cktile_relu2_instance_exists
+
+    return (
+        problem.activation.activation == ActivationType.Relu2
+        and problem.quant_type == QuantType.per_1x32
+        and not cktile_relu2_instance_exists(problem)
+    )
 
 
 def legacy_fhmoe(key):
@@ -644,10 +665,11 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     the rest past `num_valid_ids` is `torch.empty`), `reverse_sorted` as the id at each
     position it gives, MX scales at the routed rows and the `K / 32` groups
     (`_sorted_scale_defined`), and other sorted buffers at the routed rows (stage 1
-    skips block padding). `[token, topk, inter]` buffers are compared at the routed
-    slots that are local (stage 1 skips the others), the fp8 rows and fp32 scales of
-    the ASM 1x128 stage 1 buffer each in its own dtype (`_split_1x128_out`), and nothing
-    for the output buffer, for the `out` argument of a stage 1 that writes a buffer of
+    skips block padding). `[token, topk, inter]` buffers are compared at the slots in
+    the sorted ids (stage 1 writes no others: not the slots of experts that are not
+    local, nor the repeats of an expert in one token's top-k), the fp8 rows and fp32
+    scales of the ASM 1x128 stage 1 buffer each in its own dtype (`_split_1x128_out`),
+    and nothing for the output buffer, for the `out` argument of a stage 1 that writes a buffer of
     its own (`_own_stage1_buffer`), nor for the output of a split-K stage 1 (accumulated
     with atomics). The sort buffers, MX scales, fp4 values and every integer tensor must
     be bitwise equal, but for the integer tensors after a stage 1 legacy does not repeat
@@ -753,9 +775,14 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         model_dim = call["hidden_states"].shape[-1]
         _, _, inter_dim = get_inter_dim(call["w1"].shape, call["w2"].shape)
     slots = None if expert_mask is None else expert_mask[topk_ids.long()].bool()
+    if "legacy" in views:
+        view = views["legacy"]
+        ids = view["ids"][view["routed"]].long()
+        slots = torch.zeros(topk_ids.shape, dtype=torch.bool, device=topk_ids.device)
+        slots[ids & 0xFFFFFF, ids >> 24] = True
 
     def routed(t):
-        """`t` at the local routed slots if it is a `[token, topk, ...]` buffer."""
+        """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer."""
         if t.dim() == 3 and t.shape[:2] == topk_ids.shape and slots is not None:
             return _bits(t)[slots].view(t.dtype)
         return t
