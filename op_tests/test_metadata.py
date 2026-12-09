@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import contextlib
 import itertools
 import os
 import random
@@ -69,7 +70,10 @@ DEFAULT_QO_NHEADS = [16, 96]
 DEFAULT_WHOLE_ROW_BATCHES = [1, 7, 255, 256, 2049, 4097, 16384]
 DEFAULT_WHOLE_ROW_GRANS = [16, 2048]
 WHOLE_ROW_SPLITS = [-1, MAX_SPLIT_PER_BATCH]  # auto split count, and a fixed cap
-WHOLE_ROW_TAILS = ["none", "empty", "long"]
+# "varlen" is whole rows planned with uni_seqlen_qo=-1 (qo ranges from qo_indptr).
+WHOLE_ROW_TAILS = ["none", "varlen", "empty", "long"]
+# =0 makes the parallel planner scan whole-row plans too.
+_WHOLE_ROWS_ENV = "AITER_MLA_META_WHOLE_ROWS"
 
 
 def kimi_nhead(tp: int) -> int:
@@ -177,12 +181,16 @@ def call_metadata(inputs, outs, dtype, kvtype):
     )
 
 
-def run_path(inputs, out_meta, dtype, kvtype, use_parallel):
-    """Allocate fresh buffers, force a planner via env, and run it once."""
+def run_path(inputs, out_meta, dtype, kvtype, use_parallel, fill=None):
+    """Allocate fresh buffers (every byte ``fill`` if given), force a planner via
+    env, and run it once."""
     prev = os.environ.get(_PARALLEL_ENV)
     os.environ[_PARALLEL_ENV] = "1" if use_parallel else "0"
     try:
         outs = alloc_outputs(out_meta)
+        if fill is not None:
+            for buf in outs.values():
+                buf.view(torch.uint8).fill_(fill)
         call_metadata(inputs, outs, dtype, kvtype)
         torch.cuda.synchronize()
     finally:
@@ -483,13 +491,39 @@ def whole_row_nhead():
     return 96 if get_gfx() == "gfx950" else 128
 
 
+@contextlib.contextmanager
+def _env(name, value):
+    prev = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = prev
+
+
+def plan_writes_ok(outs, num_works, fill):
+    """work_metadata_ptrs point at this plan's buffers; for a plan without splits,
+    the reduce maps and the work_info_set rows past num_works keep ``fill``."""
+    ptrs = outs["work_meta_data"].view(torch.int64)[:2].tolist()
+    ok = ptrs == [outs["work_indptr"].data_ptr(), outs["work_info_set"].data_ptr()]
+    untouched = (
+        outs["work_info_set"][num_works:],
+        outs["reduce_final_map"],
+        outs["reduce_partial_map"],
+    )
+    return ok and all(bool((t.view(torch.uint8) == fill).all()) for t in untouched)
+
+
 @benchmark()
 def test_whole_row_metadata(
     batch_size, kv_gran, max_split, tail, nhead, seed, num_iters
 ):
     rng = random.Random(seed)
     kv_lens = [rng.randint(1, kv_gran) for _ in range(batch_size)]
-    if tail != "none":
+    if tail in ("empty", "long"):
         kv_lens[rng.randrange(batch_size)] = 0 if tail == "empty" else kv_gran + 1
     kv_indptr = torch.zeros(batch_size + 1, dtype=torch.int32, device="cuda")
     kv_indptr[1:] = torch.tensor(kv_lens, dtype=torch.int32, device="cuda").cumsum(0)
@@ -499,7 +533,7 @@ def test_whole_row_metadata(
         "kv_last_page_lens": torch.ones(batch_size, dtype=torch.int32, device="cuda"),
         "nhead": nhead,
         "max_seqlen_qo": 1,
-        "uni_seqlen_qo": 1,
+        "uni_seqlen_qo": -1 if tail == "varlen" else 1,
         "kv_granularity": kv_gran,
         "max_split_per_batch": max_split,
     }
@@ -509,20 +543,50 @@ def test_whole_row_metadata(
         batch_size, 1, nhead, dtypes.fp8, dtypes.fp8, is_sparse=False, fast_mode=True
     )
     out_meta = dict(zip(names, info))
+    fp8 = dtypes.fp8
 
-    golden = run_path(inputs, out_meta, dtypes.fp8, dtypes.fp8, use_parallel=False)
-    parallel = run_path(inputs, out_meta, dtypes.fp8, dtypes.fp8, use_parallel=True)
+    # Each run starts from its own byte, so a byte a planner does not write
+    # cannot match the golden plan by chance.
+    golden = run_path(inputs, out_meta, fp8, fp8, use_parallel=False, fill=0xA5)
+    parallel = run_path(inputs, out_meta, fp8, fp8, use_parallel=True, fill=0x5A)
+    with _env(_WHOLE_ROWS_ENV, "0"):
+        scan = run_path(inputs, out_meta, fp8, fp8, use_parallel=True, fill=0x3C)
     ok, mism, num_works, num_groups, num_partial = compare_metadata(golden, parallel)
-    if not ok:
+    ok_scan, mism_scan, *_ = compare_metadata(golden, scan)
+    if not (ok and ok_scan):
         print(f"  [MISMATCH] whole rows bs={batch_size} gran={kv_gran}: {mism}")
-    # Without a tail every batch must be one unsplit work, or this case does not
-    # reach the whole-row pass.
+    # Without a long or empty batch every batch must be one unsplit work, or the
+    # case does not exercise whole rows.
     whole = num_works == batch_size and num_partial == 0
+    writes_ok = num_partial > 0 or (
+        plan_writes_ok(parallel, num_works, 0x5A)
+        and plan_writes_ok(scan, num_works, 0x3C)
+    )
     ret = {"gfx": get_gfx(), "num_works": num_works, "whole": whole}
     nbytes = planner_nbytes(golden, batch_size, num_works, num_groups, num_partial)
-    time_planners(inputs, out_meta, dtypes.fp8, dtypes.fp8, num_iters, nbytes, ret)
-    ret["parallel err"] = max(mism.values())
-    ret["match"] = ok and (whole or tail != "none")
+    time_planners(inputs, out_meta, fp8, fp8, num_iters, nbytes, ret)
+    with _env(_WHOLE_ROWS_ENV, "0"):
+        _, scan_us = run_perftest(
+            call_metadata,
+            inputs,
+            alloc_outputs(out_meta),
+            fp8,
+            fp8,
+            num_iters=num_iters,
+        )
+    ret["scan us"] = round(scan_us, 3)
+    # The scan is 100x slower than the whole-row pass at 4097+ batches, so a
+    # pass that does not run cannot hide under 2x.
+    ret["fired"] = ret["parallel us"] * 2 < scan_us
+    must_fire = tail == "none" and batch_size >= 4097
+    ret["parallel err"] = max(max(mism.values()), max(mism_scan.values()))
+    ret["match"] = (
+        ok
+        and ok_scan
+        and writes_ok
+        and (whole or tail in ("empty", "long"))
+        and (ret["fired"] or not must_fire)
+    )
     return ret
 
 

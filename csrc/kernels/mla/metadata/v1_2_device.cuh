@@ -171,9 +171,12 @@ static constexpr int32_t MLA_V12_WHOLE_ROW_UNROLL = 8;
 // for any other input. The dispatch runs the parallel planner only for page size 1,
 // one query row a batch and unfolded heads, so kv_offset is 0 and the qo range is
 // QoState's.
+// p_lds_flag: a word of the kernel's dynamic LDS that the scan never uses. A
+// __syncthreads_or would add static LDS on top of a launch that asks for all of it.
 template <typename Traits>
 __device__ bool mla_v12_plan_whole_rows(const MlaMetadataV1KernelParameter& params,
-                                        QoState<Traits>& qo_state)
+                                        QoState<Traits>& qo_state,
+                                        int32_t* p_lds_flag)
 {
     if constexpr(Traits::kQoSplits || Traits::kIsSparse)
     {
@@ -185,9 +188,14 @@ __device__ bool mla_v12_plan_whole_rows(const MlaMetadataV1KernelParameter& para
     const int32_t tid         = threadIdx.x;
     const int32_t stride      = blockDim.x;
 
+    if(tid == 0)
+    {
+        *p_lds_flag = (num_batches < 1) ? 1 : 0;
+    }
+    __syncthreads();
     // Indices past the last batch load the last batch again, so every load of a pass
     // is unconditional and in flight at once.
-    int32_t not_whole = (num_batches < 1) ? 1 : 0;
+    int32_t not_whole = 0;
     for(int32_t base = tid; (base < num_batches) && !not_whole; base += stride * kUnroll)
     {
         int32_t lo[kUnroll], hi[kUnroll];
@@ -205,7 +213,12 @@ __device__ bool mla_v12_plan_whole_rows(const MlaMetadataV1KernelParameter& para
             not_whole |= (seqlen_kv < 1) || (seqlen_kv > params.kv_granularity);
         }
     }
-    if(__syncthreads_or(not_whole))
+    if(not_whole)
+    {
+        *p_lds_flag = 1;
+    }
+    __syncthreads();
+    if(*p_lds_flag != 0)
     {
         return false;
     }
@@ -322,7 +335,8 @@ __launch_bounds__(opus::get_warp_size() * MLA_V12_FILL_WARPS, 1) __global__
         p_lds_seqlens_qo,
         params.p_seqlens_qo_indptr);
 
-    if(mla_v12_plan_whole_rows<Traits>(params, qo_state))
+    // p_lds_scalars[1] and [2] are spare: the scan uses [0] and the carry after them.
+    if(params.whole_rows && mla_v12_plan_whole_rows<Traits>(params, qo_state, p_lds_scalars + 1))
     {
         return;
     }
@@ -1552,6 +1566,9 @@ void get_mla_metadata_v1_2_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
     params.topk                         = (topk < 0) ? topk : (topk + page_size - 1) / page_size;
     params.qk_batch_ratio               = qk_batch_ratio;
     params.fixed_over_head_num_blocks   = max(1, (16 + page_size - 1) / page_size);
+    // AITER_MLA_META_WHOLE_ROWS=0 makes the parallel planner scan whole-row plans too.
+    const char* whole_rows_env = std::getenv("AITER_MLA_META_WHOLE_ROWS");
+    params.whole_rows = (whole_rows_env == nullptr) || (std::atoi(whole_rows_env) != 0);
     params.tail_done_threshold          = max_seqlen_qo;
 
     params.num_xcd = (arch_id == "gfx950") ? 8 : 1;
