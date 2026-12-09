@@ -205,6 +205,7 @@ def _pa_decode_tile_kernel_name(
     wave_partials=False,
     wave_pairs=False,
     wave_dims=False,
+    strided_kv=False,
 ):
     """Trace-visible symbol carrying the main compile-time constants."""
     name = (
@@ -238,6 +239,8 @@ def _pa_decode_tile_kernel_name(
         name += "_pairs"
     if wave_dims:
         name += "_dims"
+    if strided_kv:
+        name += "_pool"
     return name
 
 
@@ -278,6 +281,7 @@ def compile_pa_decode_tile(
     wave_pairs: bool = False,
     wave_dims: bool = False,
     causal: bool = True,
+    strided_kv: bool = False,
 ):
     """Select and cache a PA-decode kernel and launch wrapper.
 
@@ -413,6 +417,7 @@ def compile_pa_decode_tile(
                 wave_pairs=wave_pairs,
                 wave_dims=wave_dims,
                 causal=causal,
+                strided_kv=strided_kv,
             )
         )
     if nvfp4:
@@ -987,6 +992,7 @@ def gfx1250_tile_traits(
     wave_pairs: bool = False,
     wave_dims: bool = False,
     causal: bool = True,
+    strided_kv: bool = False,
 ) -> Gfx1250Traits:
     """Select the gfx1250 tile ``compile_pa_decode_tile`` compiles.
 
@@ -1082,6 +1088,7 @@ def gfx1250_tile_traits(
         quant_dtype=quant_dtype,
         store_output=store_output,
         plan_free=plan_free,
+        strided_kv=strided_kv,
         fuse_tasks=fuse_tasks,
         wave_partials=wave_partials,
         wave_pairs=wave_pairs,
@@ -1292,6 +1299,7 @@ def compile_gfx1250_pa_decode(t):
         wave_partials=t.wave_partials,
         wave_pairs=t.wave_pairs,
         wave_dims=t.wave_dims,
+        strided_kv=t.strided_kv,
     )
 
     # Every argument that reducer-fed and direct-output kernels read fits in
