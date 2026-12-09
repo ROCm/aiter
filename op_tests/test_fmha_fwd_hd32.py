@@ -283,6 +283,9 @@ def check_invalid_inputs():
         "rope_k pass: negative n_rope": lambda: aiter.fmha_hd32_rope_k(
             k, make_freqs(), -1
         ),
+        "rope_k pass: n_rope > kv length": lambda: aiter.fmha_hd32_rope_k(
+            k, make_freqs(), 501
+        ),
     }
     if torch.cuda.device_count() > 1:
         q1, k1, v1 = q.to("cuda:1"), k.to("cuda:1"), v.to("cuda:1")

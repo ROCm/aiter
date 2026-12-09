@@ -294,6 +294,8 @@ def fmha_hd32_rope_k(k: Tensor, rope_freqs: Tensor, n_rope: int) -> Tensor:
         raise ValueError("rope_freqs must be on the same device as k")
     if n_rope < 0:
         raise ValueError("n_rope must be >= 0")
+    if n_rope > k.size(1):
+        raise ValueError("n_rope must be <= the kv length")
     with torch.cuda.device(k.device):
         out = torch.empty_like(k)
         _fmha_hd32_rope_k(k, out, tab, int(n_rope))
