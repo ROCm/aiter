@@ -45,7 +45,7 @@ from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
 
 _ROUTING_QUANT_MAX_TOKENS = (
-    1024  # moe_a8w4_forward: routing also quantizes up to this many tokens
+    2048  # moe_a8w4_forward: routing also quantizes up to this many tokens (fused +1.1 us vs 3.0 us apart at 2048)
 )
 
 

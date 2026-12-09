@@ -18,6 +18,7 @@ from aiter.ops.triton.moe.moe_op_gemm_a8w4 import (
 
 # routing utilities
 from aiter.ops.triton.moe.moe_routing.routing import routing
+from aiter.ops.triton.moe.moe_routing.routing_gluon import routing_sigmoid
 
 # numerics utilities
 from aiter.ops.triton.moe.quant_moe import (
@@ -378,3 +379,30 @@ def test_moe_a8w4_forward_graph(n_tokens):
         static.copy_(lg)
         graph.replay()
         assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("n_tokens", [1, 8, 16, 48, 256, 300, 2048])
+@pytest.mark.parametrize("ties", [False, True])
+def test_routing_sigmoid_decode(n_tokens, ties):
+    # The decode routing kernels must match the multi-workgroup kernel bit for bit (Kimi-K3: 896 experts, top-16).
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("gfx1250 only")
+    torch.manual_seed(0)
+    E, D, dev = 896, 3584, "cuda"
+    if ties:
+        logits = torch.randint(-3, 4, (n_tokens, E), device=dev).float()
+        bias = torch.zeros(E, device=dev)
+    else:
+        logits = torch.randn((n_tokens, E), device=dev) * 0.5 + torch.randn(E, device=dev) * 2
+        bias = torch.randn(E, device=dev) * 0.05
+    x = torch.randn((n_tokens, D), device=dev).to(torch.bfloat16)
+    old = {"num_warps": 4, "R": 4, "min_rows": 1, "max_progs": 256, "min_progs": 16}
+    outs = []
+    for cfg in (None, old):
+        rd, *rest = routing_sigmoid(
+            logits, 16, bias=bias, routed_scaling_factor=2.5, low_id_ties=True, hidden=x, config=cfg
+        )
+        ed = rd.expt_data
+        outs.append([rd.gate_scal, rd.expt_hist, rd.topk_ids, ed.token_offs_raw, ed.token_offs_pad, ed.block_pid_map, *rest])
+    for a, b in zip(*outs):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
