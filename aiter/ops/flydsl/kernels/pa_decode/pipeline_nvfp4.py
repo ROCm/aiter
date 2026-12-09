@@ -138,6 +138,14 @@ class Gfx1250Nvfp4WavePipeline:
     def _slot(self, slot):
         return (slot * self.t.NWARP + self.ctx.warp) * NVFP4_SLOT_BYTES
 
+    def _payload(self, page, page_scales):
+        """Offset of this KV head's payload rows of ``page``. The payloads are
+        contiguous over (page, KV head). With ``strided_kv`` they are views with
+        the block and head strides of the scales, whose offset is ``page_scales``."""
+        if const_expr(self.t.strided_kv):
+            return page_scales
+        return (fx.Int64(page) * self.ctx.n_kv + self.ctx.kv_h) * (128 * _ROW // 2)
+
     @flyc.jit
     def _stage(self, token_base, slot):
         """DMA this wave's 32 tokens of the page at ``token_base`` into ``slot``.
@@ -154,13 +162,14 @@ class Gfx1250Nvfp4WavePipeline:
         )
         base = self._slot(slot)
         # tdm_copy addresses in BF16 elements: every offset here is even.
-        payload = (fx.Int64(page) * ctx.n_kv + ctx.kv_h) * (128 * _ROW // 2) + fx.Int64(
-            ctx.warp * (_TOKENS * _ROW // 2)
-        )
-        scales = (
+        page_scales = (
             fx.Int64(page) * fx.Int64(ctx.stride_ks_block)
             + fx.Int64(ctx.kv_h) * fx.Int64(ctx.stride_ks_head)
-        ) // 2 + fx.Int64(ctx.warp * (_TOKENS * _SROW // 2))
+        ) // 2
+        payload = self._payload(page, page_scales) + fx.Int64(
+            ctx.warp * (_TOKENS * _ROW // 2)
+        )
+        scales = page_scales + fx.Int64(ctx.warp * (_TOKENS * _SROW // 2))
         for ptr, plane in (
             (ctx.key_cache_ptr, _PLANE_K),
             (ctx.value_cache_ptr, _PLANE_V),

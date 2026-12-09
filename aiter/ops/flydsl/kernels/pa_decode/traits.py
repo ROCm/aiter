@@ -1536,6 +1536,9 @@ class Gfx1250Traits:
     # MXFP4 without a plan: ``work`` holds context lengths, CTA s runs sequence
     # s whole and stores its final rows.
     plan_free: bool = False
+    # NVFP4: the K/V payloads are views with the block and head strides of the
+    # scales (fields of one pool), not arrays contiguous over (block, KV head).
+    strided_kv: bool = False
     # MXFP4 partials: plan slots a CTA may run (2: adjacent tiles fuse).
     fuse_tasks: int = 1
     # MXFP4 cluster merges: each wave stores its own partial (slot NWARP p +
