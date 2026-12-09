@@ -330,6 +330,19 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     // Declared at function scope so the transposed tensor stays alive
     // through the async kernel launch.
     torch::Tensor x_scale_t;
+    int stride_AQ = static_cast<int>(x_scale.stride(0));
+
+    // PreshuffleB callers pass x_scale in [K/128, M] storage order: either a dense
+    // [M, K/128] tensor holding those bytes, or a [M, K/128] view with strides (1, ld).
+    const bool x_scale_col_major = x_scale.stride(0) == 1 || M == 1;
+    const int64_t aq_ld = (x_scale.size(1) > 1 && x_scale_col_major) ? x_scale.stride(1) : M;
+    TORCH_CHECK(!PreshuffleB || x_scale_col_major || x_scale.is_contiguous(),
+                "CKTile blockscale bpreshuffle GEMM: x_scale must be dense or column-major, "
+                "got strides=[",
+                x_scale.stride(0),
+                ",",
+                x_scale.stride(1),
+                "]");
 
     if constexpr(aq_col_major)
     {
@@ -338,18 +351,24 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
         {
             x_scale_t   = x_scale.transpose(0, 1).contiguous().view(x_scale.sizes());
             args.aq_ptr = x_scale_t.data_ptr();
+            stride_AQ   = M;
         }
         else
         {
             args.aq_ptr = x_scale.data_ptr();
+            stride_AQ   = static_cast<int>(aq_ld);
         }
     }
     else if constexpr(!eight_waves)
     {
         if(PreshuffleB)
         {
-            x_scale_t   = x_scale.view({x_scale.size(1), x_scale.size(0)}).transpose(0, 1).contiguous();
+            // The 4-warp pipelines read AQ row-major only.
+            x_scale_t = x_scale.as_strided({x_scale.size(1), x_scale.size(0)}, {aq_ld, 1})
+                            .transpose(0, 1)
+                            .contiguous();
             args.aq_ptr = x_scale_t.data_ptr();
+            stride_AQ   = static_cast<int>(x_scale_t.stride(0));
         }
         else
         {
@@ -359,6 +378,9 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     else
     {
         // 8-warp RowMajor AQ: use x_scale directly, no transpose needed
+        TORCH_CHECK(!PreshuffleB,
+                    "CKTile blockscale GEMM: AQRowMajor kernels take a row-major x_scale, "
+                    "not the bpreshuffle [K/128, M] layout");
         args.aq_ptr = x_scale.data_ptr();
     }
 
@@ -382,7 +404,6 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     const int stride_A  = XQ.stride(0);
     const int stride_B  = WQ.stride(0);
     const int stride_C  = Y.stride(0);
-    const int stride_AQ = aq_col_major ? M : static_cast<int>(x_scale.stride(0));
     const int stride_BQ = w_scale.stride(0);
 
     args.QK_A      = AQK;
