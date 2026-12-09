@@ -224,14 +224,16 @@ def test_non_prefill_configs_skip_prefill_metadata(monkeypatch, op, backend):
     )
 
 
-def _gptoss_params(q, k, dtype, sliding_window=0, head_size=64, group=8):
+def _gptoss_params(
+    q, k, dtype, sliding_window=0, head_size=64, group=8, shuffled=False
+):
     return SimpleNamespace(
         head_size=head_size,
         head_size_v=head_size,
         max_seqlen_q=q,
         max_seqlen_k=k,
         sliding_window=sliding_window,
-        shuffled_kv_cache=True,
+        shuffled_kv_cache=shuffled,
         q_dtype=dtype,
         kv_cache_dtype=dtype,
         block_size=64,
@@ -244,26 +246,29 @@ def _gptoss_params(q, k, dtype, sliding_window=0, head_size=64, group=8):
 
 # (BLOCK_M, LOOP_VARIANT, NUM_BUFFERS) of the gfx1250 attn_2d entry a call selects.
 @pytest.mark.parametrize(
-    "q, k, dtype, sliding_window, head_size, group, expected",
+    "q, k, dtype, sliding_window, head_size, group, shuffled, expected",
     [
-        # gpt-oss-120b long-context prefill: Q_GEQ_9216 entries
-        (9216, 9216, e4m3_dtype, 0, 64, 8, (256, 3, 3)),
-        (16384, 49999, e4m3_dtype, 0, 64, 8, (256, 3, 3)),
-        (9216, 70000, e4m3_dtype, 0, 64, 8, (256, 3, 3)),
-        (9216, 9216, torch.bfloat16, 0, 64, 8, (256, 2, 2)),
-        (9216, 70000, e4m3_dtype, 128, 64, 8, (64, 0, 2)),
-        (9216, 9216, torch.bfloat16, 128, 64, 8, (64, 0, 2)),
+        # gpt-oss-120b long-context prefill, fp8, plain KV cache: Q_GEQ_9216 entries
+        (9216, 9216, e4m3_dtype, 0, 64, 8, False, (256, 3, 3)),
+        (16384, 49999, e4m3_dtype, 0, 64, 8, False, (256, 3, 3)),
+        (9216, 70000, e4m3_dtype, 0, 64, 8, False, (256, 3, 3)),
+        (9216, 70000, e4m3_dtype, 128, 64, 8, False, (64, 0, 2)),
+        # a shuffled KV cache keeps the old entry
+        (16384, 49999, e4m3_dtype, 0, 64, 8, True, (128, 2, 2)),
+        (9216, 70000, e4m3_dtype, 128, 64, 8, True, (64, 0, 2)),
+        # bf16 has no Q_GEQ_9216 entry
+        (9216, 9216, torch.bfloat16, 0, 64, 8, False, (128, 2, 2)),
+        (9216, 9216, torch.bfloat16, 128, 64, 8, False, (64, 0, 2)),
         # one row below the Q_GEQ_9216 bound, another head size, another GQA group
-        (9215, 70000, e4m3_dtype, 0, 64, 8, (128, 2, 2)),
-        (9215, 70000, torch.bfloat16, 0, 64, 8, (128, 2, 2)),
-        (16384, 49999, e4m3_dtype, 0, 128, 8, (128, 2, 2)),
-        (16384, 49999, e4m3_dtype, 0, 64, 4, (128, 2, 2)),
+        (9215, 70000, e4m3_dtype, 0, 64, 8, False, (128, 2, 2)),
+        (16384, 49999, e4m3_dtype, 0, 128, 8, False, (128, 2, 2)),
+        (16384, 49999, e4m3_dtype, 0, 64, 4, False, (128, 2, 2)),
     ],
 )
 def test_gfx1250_gptoss_long_prefill_config_selected(
-    q, k, dtype, sliding_window, head_size, group, expected
+    q, k, dtype, sliding_window, head_size, group, shuffled, expected
 ):
-    params = _gptoss_params(q, k, dtype, sliding_window, head_size, group)
+    params = _gptoss_params(q, k, dtype, sliding_window, head_size, group, shuffled)
     config = config_utils.get_unified_attention_config(
         "attn_2d", params, backend="gluon", arch="gfx1250"
     )
