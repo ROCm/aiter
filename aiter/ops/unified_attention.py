@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Route unified attention between FlyDSL and Triton/Gluon backends."""
+"""Route unified attention between FlyDSL, Triton/Gluon and explicit HIP backends."""
 
 import functools
 import math
@@ -81,18 +81,55 @@ def _pa_decode_env() -> bool | None:
     return None if raw is None else raw == "1"
 
 
+def _hip_output_rows_disjoint(out: torch.Tensor) -> bool:
+    """Accept padded or permuted rows only when each stride covers the inner span."""
+    if out.is_contiguous():
+        return True
+    span = 1
+    for stride, size in sorted(zip(out.stride(), out.shape, strict=True)):
+        if size > 1:
+            if stride < span:
+                return False
+            span += (size - 1) * stride
+    return True
+
+
 def _hip_paged_prefill_call_ok(
-    q, k, v, out, causal, window_size, softcap, extras_unset: bool
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    seqused_k,
+    block_table,
+    causal,
+    softmax_scale,
+    window_size,
+    softcap,
+    extras_unset: bool,
 ) -> bool:
     """Whether the gfx1201 HIP paged prefill kernel takes this call unchanged."""
-    if not extras_unset or k.dim() != 4 or out.dtype != torch.bfloat16:
+    if not extras_unset or q.dim() != 3 or k.dim() != 4 or out is None:
         return False
     if q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16:
         return False
-    from aiter.ops.paged_prefill_gfx1201 import paged_prefill_gfx1201_supported
+    from aiter.ops.paged_prefill_gfx1201 import (
+        _metadata_error,
+        paged_prefill_gfx1201_supported,
+    )
+
+    if _metadata_error(q, cu_seqlens_q, seqused_k, block_table) is not None:
+        return False
 
     return paged_prefill_gfx1201_supported(
-        q, k, v, causal=causal, window_size=window_size, softcap=softcap
+        q,
+        k,
+        v,
+        out=out,
+        causal=causal,
+        softmax_scale=softmax_scale,
+        window_size=window_size,
+        softcap=softcap,
     )
 
 
@@ -153,10 +190,12 @@ def unified_attention(
     AITER_UNIFIED_ATTN_PA_DECODE=1, and so do causal packed-GQA prefills launching
     fewer than two FlyDSL workgroups per CU; explicit ``"flydsl"`` raises RuntimeError when
     declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
-    supports causal attention only. ``"hip"`` (or ``backend=None`` with
-    AITER_UNIFIED_ATTN_HIP=1) runs the gfx1201 HIP paged prefill kernel for causal
-    BF16 calls with head size 128, power-of-two pages >= 64 and no optional
-    features; explicit ``"hip"`` raises RuntimeError otherwise. Returns ``out``
+    supports causal attention only. Explicit ``backend="hip"`` runs the gfx1201
+    HIP paged prefill kernel for causal
+    BF16 calls with head size 128, power-of-two pages >= 32, INT32 or INT64
+    ``cu_seqlens_q``, INT32 ``seqused_k`` and ``block_table``, a positive finite
+    ``softmax_scale`` (or None for the default) and no optional features;
+    explicit ``"hip"`` raises RuntimeError otherwise. Returns ``out``
     written in place; with
     ``skip_reduce`` the fallback may instead return unreduced segment buffers.
 
@@ -204,7 +243,7 @@ def unified_attention(
 
     ``bidirectional_query_block=True`` keeps the causal or sliding left context
     of each query row. It also makes all keys in that request's current query
-    block visible to every row. FlyDSL does not support this mode.
+    block visible to every row. Neither FlyDSL nor HIP supports this mode.
 
     Decode (max_seqlen_q == 1) runs on the fmha kernel as 1-token rows, or on
     FlyDSL pa_decode once ``pa_decode`` sets ``SUPPORTS_FP8_QUERY``. In that
@@ -220,46 +259,6 @@ def unified_attention(
         raise ValueError(
             f"Unknown backend '{backend}', must be None, 'triton', 'gluon', 'flydsl' or 'hip'"
         )
-
-    # gfx1201 HIP paged prefill: backend="hip", or auto with AITER_UNIFIED_ATTN_HIP=1.
-    if backend == "hip" or (
-        backend is None and os.environ.get("AITER_UNIFIED_ATTN_HIP") == "1"
-    ):
-        extras_unset = (
-            q_scales is None
-            and alibi_slopes is None
-            and output_scale is None
-            and qq_bias is None
-            and sinks is None
-            and q_descale is None
-            and k_descale is None
-            and v_descale is None
-            and not shuffled_kv_cache
-            and not skip_reduce
-            and not force_fp8_pv_on_fp4_kv_cache
-            and output_gate is None
-            and output_rows is None
-        )
-        if _hip_paged_prefill_call_ok(
-            q, k, v, out, causal, window_size, softcap, extras_unset
-        ):
-            from aiter.ops.paged_prefill_gfx1201 import paged_prefill_gfx1201
-
-            return paged_prefill_gfx1201(
-                q,
-                k,
-                v,
-                cu_seqlens_q,
-                seqused_k,
-                block_table,
-                out,
-                softmax_scale=softmax_scale,
-            )
-        if backend == "hip":
-            raise RuntimeError(
-                "HIP unified_attention backend supports gfx1201 causal BF16 paged "
-                "prefill with head size 128 and power-of-two pages >= 64 only"
-            )
 
     # Normalize the cache layout once so every backend sees the same flag. A
     # rank-5 cache is the shuffled layout; an explicit False contradicts it.
@@ -327,10 +326,60 @@ def unified_attention(
                 "segments/partials are only supported for FlyDSL Muse D64 "
                 "rank-5 shuffled KV (page 16/64)"
             )
-    if backend in ("triton", "gluon") and (norm_gate or split_feature):
+    if backend in ("triton", "gluon", "hip") and (norm_gate or split_feature):
         raise RuntimeError(
             "output_gate_norm_eps/segments/partials are only supported by the "
             "FlyDSL backend"
+        )
+
+    if backend == "hip":
+        extras_unset = (
+            q_scales is None
+            and alibi_slopes is None
+            and output_scale is None
+            and qq_bias is None
+            and sinks is None
+            and q_descale is None
+            and k_descale is None
+            and v_descale is None
+            and not shuffled_kv_cache
+            and not skip_reduce
+            and not force_fp8_pv_on_fp4_kv_cache
+            and output_gate is None
+            and output_rows is None
+            and not bidirectional_query_block
+        )
+        if not _hip_paged_prefill_call_ok(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            seqused_k,
+            block_table,
+            causal,
+            softmax_scale,
+            window_size,
+            softcap,
+            extras_unset,
+        ):
+            raise RuntimeError(
+                "HIP unified_attention backend supports gfx1201 causal BF16 paged "
+                "prefill with head size 128, power-of-two pages >= 32, 16-byte "
+                "aligned rows, INT32 or INT64 cu_seqlens_q, INT32 seqused_k and "
+                "block_table on the query device, and a positive finite softmax_scale only"
+            )
+        from aiter.ops.paged_prefill_gfx1201 import paged_prefill_gfx1201
+
+        return paged_prefill_gfx1201(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            seqused_k,
+            block_table,
+            out,
+            softmax_scale=softmax_scale,
         )
 
     # Auto causal decode goes to the Triton/Gluon kernel: paired A/B showed FlyDSL
