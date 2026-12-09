@@ -981,6 +981,14 @@ CK_DIR = CK_3RDPARTY_DIR
 HIP_KITTENS_DIR = os.environ.get(
     "HIP_KITTENS_DIR", f"{AITER_META_DIR}/3rdparty/HipKittens"
 )
+# ROCm 10.3's pip SDK ships libhipcxx's <hip/std/...> headers under
+# include/hipccl, which is not on hipcc's default search path. hipcub's
+# libcxx.hpp then stops at #error "libhipcxx could not be found" (topk_plain,
+# top_k_per_row). Added to the include path when that directory exists, so an
+# SDK that puts those headers where hipcc already looks is unaffected.
+LIBHIPCXX_DIR = os.environ.get(
+    "LIBHIPCXX_DIR", f"{os.environ.get('ROCM_PATH', '/opt/rocm')}/include/hipccl"
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -1722,6 +1730,11 @@ def build_module(
             # When CK is not available, define AITER_CK_FREE for all modules
             # so headers use lightweight shims instead of ck_tile/core.hpp
             flags_cc.append("-DAITER_CK_FREE=1")
+
+        if os.path.isdir(LIBHIPCXX_DIR):
+            extra_include_paths += [
+                LIBHIPCXX_DIR,
+            ]
 
         if os.path.isdir(HIP_KITTENS_DIR):
             extra_include_paths += [
