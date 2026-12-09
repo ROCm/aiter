@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """MegaMoEGfx942's MoE time in sglang's steps (default DeepSeek-V4-Flash, EP8): the calls
-sglang makes per step (43 MoE layers, the MTP layer's MoE three times per decode step;
-decode on small_M, extend on the path every rank's rows pick, the hybrid path or main,
-at max_tok_per_rank 8192), replayed from ``--trace
-DIR`` (a recorded run) or ``--cases`` (synthetic, uniform or ``--routing dist:FILE``).
+sglang makes per step (43 MoE layers, the MTP layer's MoE three times per decode step,
+at max_tok_per_rank 8192), replayed from ``--trace DIR`` (a recorded run) or
+``--cases`` (synthetic, uniform or ``--routing dist:FILE``). sglang passes no counts:
+its decode steps run small_M at its capacity (``--decode-mtpr``), its extend steps the
+hybrid path with every large_M task its split takes (``CONFIGS["sglang"]``); the
+"sglang+counts" config passes every rank's rows, so that route_policy (or ``--policy``)
+picks small_M, main tasks only or the hybrid path.
 Each call is timed alone as in sglang: caches flushed, experts rotated over ``--copies``,
 ranks aligned, the slowest rank's time (median of ``--rounds``); the ``CONFIGS`` run
 back to back, alternating. ``--tune`` times small_M, main and the hybrid path on every
@@ -49,14 +52,17 @@ DRAFT_TOKENS = 4  # --speculative-num-draft-tokens: rows per request of a verify
 EXTEND, MIXED = 1, 3  # sglang ForwardMode values of steps with extending ranks
 # (path of decode steps, path of extend steps); main128: main at the decode capacity
 CONFIGS = {
-    "sglang": ("small", "auto"),  # what sglang runs
+    "sglang": ("small_cap", "full_hybrid"),  # what sglang runs (no counts)
+    "sglang+counts": ("small", "auto"),  # the same calls with every rank's rows
     "main128+hybrid": ("main128", "hybrid"),
     "small+main": ("small", "main"),
     "main": ("main", "main"),
     "hybrid": ("small", "hybrid"),  # extend steps on the hybrid path
     "auto": ("auto", "auto"),  # the path route_policy (or --policy) picks
-    "sglang#2": ("small", "auto"),  # sglang again: the measurement's noise
+    "sglang#2": ("small_cap", "full_hybrid"),  # sglang again: the measurement's noise
 }
+# --policy's values, in order
+POLICY_FIELDS = ("small_max", "hybrid", "hybrid_main_pct", "hybrid_main_max")
 SPIN = 2_000_000  # GPU cycles each rank spins before the aligning all-reduce
 
 
@@ -209,13 +215,15 @@ def _bench(rank, args):
 
     steps = _steps(args, rank)
     calls = _calls(steps, args.mtp, args.layers)
-    tm._STATE["a1_scale"] = args.a1_scale  # the layers' x scales (tm._layer)
+    tm._STATE["x_quant"] = args.x_quant  # the layers' x quant (tm._layer)
     weights, _ = _make_weights(rank)
     weights = MegaMoEGfx942.prepare_weights(*weights)
     copies = [weights] + [
         tuple(t.clone() for t in weights) for _ in range(args.copies - 1)
     ]
-    policy = RoutePolicy(*args.policy) if args.policy else None
+    policy = None
+    if args.policy is not None:
+        policy = RoutePolicy(**dict(zip(POLICY_FIELDS, args.policy)))
     if args.hybrid_tail_min is not None:
         from aiter.ops.flydsl.kernels.mega_moe_gfx942 import host
 
@@ -232,7 +240,7 @@ def _bench(rank, args):
     paths = {p for c in args.configs for p in CONFIGS[c]}
     if args.tune:
         paths = {"small", "main", "full_hybrid"}
-    on_sl = {"small", "main", "auto", "hybrid", "full_hybrid"}
+    on_sl = {"small", "small_cap", "main", "auto", "hybrid", "full_hybrid"}
     sl = layer(MTPR, args.decode_mtpr) if paths & on_sl else None
 
     small = (
@@ -243,6 +251,13 @@ def _bench(rank, args):
     )
     run_path = {
         "small": small,
+        # sglang's decode call: max_tokens its capacity (on MI308X the variant)
+        "small_cap": (
+            sl,
+            lambda m, x, w, i, rows: m.forward_small_m(
+                x, w, i, max_tokens=args.decode_mtpr
+            ),
+        ),
         "main": (sl, lambda m, x, w, i, rows: m.forward(x, w, i, route="main")),
         "auto": (sl, lambda m, x, w, i, rows: m.forward(x, w, i, counts=rows)),
         # with the rows: the policy may run main tasks only (hybrid_main_only)
@@ -250,7 +265,8 @@ def _bench(rank, args):
             sl,
             lambda m, x, w, i, rows: m.forward(x, w, i, counts=rows, route="hybrid"),
         ),
-        # without them: large_M tasks wherever the experts' rows take them (--tune)
+        # without them: large_M tasks wherever the experts' rows take them (--tune;
+        # sglang's extend call, which passes no counts)
         "full_hybrid": (
             sl,
             lambda m, x, w, i, rows: m.forward(x, w, i, route="hybrid"),
@@ -503,7 +519,7 @@ def _report(args, steps, calls, times):
     title = (
         "MegaMoEGfx942 in sglang's steps "
         + (f"(trace {args.trace})" if args.trace else "(synthetic)")
-        + (", x scale per token" if args.a1_scale == "token" else "")
+        + (", x quantized per token" if args.x_quant == "per_token" else "")
     )
     log(
         "%s: %d decode and %d extend steps, %d calls, slowest rank, cold",
@@ -606,9 +622,9 @@ def main():
         "--policy",
         type=dtypes.str2tuple,
         default=None,
-        help="small_max[,hybrid[,hybrid_main_pct[,hybrid_main_max]]] of the auto "
-        "config's RoutePolicy (and the hybrid "
-        "config's main-only rule; default: the measured one, routes.py)",
+        help="small_max[,hybrid[,hybrid_main_pct[,hybrid_main_max]]] of the "
+        "RoutePolicy of the configs that pass counts (sglang+counts, auto) and of the "
+        "hybrid config's main-only rule (default: the measured one, routes.py)",
     )
     parser.add_argument(
         "--tune",
@@ -624,15 +640,19 @@ def main():
         "host.HYBRID_TAIL_MIN)",
     )
     parser.add_argument(
-        "--a1-scale",
-        choices=["1x128", "token"],
-        default="1x128",
-        help="x (GEMM1 activation) FP8 scales: per 1x128 or per token",
+        "--x-quant",
+        choices=["per_1x128", "per_token"],
+        default="per_1x128",
+        help="x's (GEMM1 activation's) FP8 scales: per 1x128 or per token",
     )
     args = parser.parse_args()
     _use_model(args)
     if args.redundant < 0 or E % WORLD:
         parser.error(f"--redundant {args.redundant}: {E} experts over {WORLD} ranks")
+    if isinstance(args.policy, int):
+        args.policy = (args.policy,)
+    if args.policy is not None and len(args.policy) > len(POLICY_FIELDS):
+        parser.error(f"--policy {args.policy}: {','.join(POLICY_FIELDS)} at most")
     if args.cases is None:
         idle = [2048] * WORLD
         idle[1] = idle[WORLD // 2 + 1] = 0

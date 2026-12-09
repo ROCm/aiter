@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """The hybrid path's mega kernel: per expert, every full 256 rows (and a tail past
 ``tail_min`` rows) run as large_M tasks (``large_m/tasks.py``, two 128-row blocks each)
-and the rest as main tasks of up to 128 rows (``main.py``, 32 / 64 / 128-row variants),
+and the rest as main tasks of up to 128 rows (``main.py``, a variant every 16 rows),
 in one persistent kernel on the main path's 128-row blocks: prep and plan write the task
 list (``comm.hybrid_split``), ``mega.mega_kernel`` runs it. Both kinds have I / 128
 GEMM1 and H / 256 GEMM2 tiles, so they pair and lag in the queues alike.

@@ -101,9 +101,9 @@ def mega_quant_kernel(*, H, per_token=False):
         tokens: fx.Int32,
         quant: fx.Int32,
     ):
-        tx = fx.Int32(fx.thread_idx.x)
+        tx = fx.thread_idx.x
         lane = tx % 64
-        t = fx.Int32(fx.block_idx.x) * (NT // 64) + _u(tx // 64)
+        t = fx.block_idx.x * (NT // 64) + _u(tx // 64)
         if t < tokens:
             # 16 B units: 8 columns of each 512 per lane
             units = [t * (H // 8) + c * 64 + lane for c in range(CH)]

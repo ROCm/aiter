@@ -415,16 +415,19 @@ def mega_kernel(
 
         def prefetch_hook():
             """Epilog hook taking the home queue's next ticket (the task has no waits
-            left) -> (hook, holder of wave 0's ticket)."""
+            left) -> (hook, holder of wave 0's ticket). Without ``prefetch`` the hook
+            takes none (holds -1): take_ticket would drop a ticket taken there."""
             holder = []
 
             def hook():
-                queue_addr = sched + fx.Int64((_home_queue(xcds) & (queues - 1)) * 4)
                 taken = fx.Int32(-1)
-                if wave == 0:
-                    # Read back at the next take_ticket (the epilogue's loads retire
-                    # it).
-                    taken = lane0_add(lane, queue_addr, 1)
+                if const_expr(prefetch):
+                    home = _home_queue(xcds) & (queues - 1)
+                    queue_addr = sched + fx.Int64(home * 4)
+                    if wave == 0:
+                        # Read back at the next take_ticket (the epilogue's loads
+                        # retire it).
+                        taken = lane0_add(lane, queue_addr, 1)
                 holder.append(taken)
 
             return hook, holder

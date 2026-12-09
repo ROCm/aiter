@@ -142,8 +142,8 @@ class RowBuffers:
     """The extend paths' big buffers, shared by an instance's main and hybrid paths (a
     call runs one path, between a count exchange and a finish barrier all ranks enter):
     in the MORI heap the receive rows (fp8 x, scales, down ids, route weights) and the
-    bf16 output; in device memory fp8 x, GEMM1's fp8 output and its scales; ``x_groups``:
-    x scales per row. Collective.
+    bf16 output; in device memory fp8 x, GEMM1's fp8 output and its scales;
+    ``x_groups``: x scales per row. Collective.
     """
 
     def __init__(self, rows, tokens, model_dim, inter_dim, x_groups):
@@ -182,8 +182,8 @@ class RowBuffers:
 
 
 class ExtendRuntime:
-    """The main path or the hybrid path (``kind``, one of KINDS) of one rank: quant, prep,
-    plan, the mega kernel and finish per call on the current stream; ``rows``: a
+    """The main path or the hybrid path (``kind``, one of KINDS) of one rank: quant,
+    prep, plan, the mega kernel and finish per call on the current stream; ``rows``: a
     ``RowBuffers`` shared with the other path. Construction is collective."""
 
     @staticmethod
@@ -223,6 +223,8 @@ class ExtendRuntime:
         self.tcap = tcap = 1 << L.token_shift
         self.s_cap = S = self.check_capacity(L, kind)
         self.nblk = S // bm
+        # a hybrid task list entry: first block * 2 + large below the local expert
+        assert not hybrid or 2 * self.nblk <= 1 << comm.TASK_EXPERT_SHIFT, self.nblk
         # Rows or a2 past one descriptor's i32 offsets or send_info's row field: the
         # kernels address them per block and the plan packs wide rows.
         self.wide = S > 1 << comm.ROW_BITS or S * max(H, I) >= OOB_OFFSET

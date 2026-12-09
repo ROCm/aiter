@@ -245,7 +245,7 @@ def ep_mega_small_kernel(
             for c in range_constexpr(CH):
                 for h in range_constexpr(2):
                     f = Vec(raw[c][h].bitcast(fx.BFloat16)).to(fx.Float32)
-                    vals.extend(fx.Float32(f[i]) for i in range(8))
+                    vals.extend(f[i] for i in range(8))
             words, sc = _quant_fp8(vals, 64)
             qs = [
                 Vec.from_elements(words[c * 4 : c * 4 + 4], fx.Int32) for c in range(CH)
