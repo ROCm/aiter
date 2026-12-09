@@ -34,7 +34,12 @@ from .protocol import (
     TR_SH0,
     ctl_words,
 )
-from .shared import SH_MAX_EXPERTS, SH_TILE, shared_ctl_words
+from .shared import (
+    SH_FALLBACK_TILE,
+    SH_MAX_EXPERTS,
+    shared_ctl_words,
+    shared_tile,
+)
 
 
 class MegaKernel:
@@ -154,13 +159,14 @@ class MegaKernel:
         a step of ``tokens`` local tokens."""
         n_sh, m_sh, hidden = shared_experts.output.shape
         inter = shared_experts.a2.shape[-1]
+        tn = shared_tile(hidden, inter)[1]
         return (
             1 <= n_sh <= SH_MAX_EXPERTS
             and m_sh == tokens
             and hidden == self.config.hidden_dim
             and tokens <= self.config.geometry.max_tokens_per_rank
-            and (2 * inter) % SH_TILE[1] == 0
-            and hidden % SH_TILE[1] == 0
+            and (2 * inter) % tn == 0
+            and hidden % tn == 0
         )
 
     def _bound(self, recv_token_bound) -> int:
@@ -183,43 +189,56 @@ class MegaKernel:
         return (tab1, tab2), (bp1, g1 or 1, bp2, g2 or 1)
 
     def _launcher(self, stage1_act, placed=(0, 1, 0, 1), shared=()):
-        """``shared``: the shared experts' (experts, inter_dim, swiglu_limit),
-        or ()."""
+        """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
+        tile), or (). A tile that does not fit the CU's LDS beside this
+        kernel's arena falls back to ``SH_FALLBACK_TILE``."""
         key = (stage1_act, placed, shared)
         if key not in self._launches:
-            config, arena = self.config, self.res.arena
-            geo = config.geometry
-            self._launches[key] = make_megakernel(
-                rank=config.rank,
-                npes=config.world_size,
-                experts=geo.experts,
-                experts_per_rank=config.experts_per_rank,
-                topk=config.topk,
-                model_dim=config.hidden_dim,
-                inter_dim=geo.inter_dim,
-                max_tok_per_rank=geo.max_tokens_per_rank,
-                cap=self.cap,
-                row_stride=self.row,
-                off_disp=arena.offset(self.regions[0]),
-                off_rowmap=arena.offset(self.regions[1]),
-                off_ctl=arena.offset(self.regions[2]),
-                off_comb_inp=arena.offset("comb_inp"),
-                comb_slot_stride=config.combine_slot_stride_for(0),
-                arena_handle=arena.handle,
-                stage1_act=stage1_act,
-                workers=self.workers,
-                ctas_per_cu=self.ctas_per_cu,
-                layout=self.layout,
-                mt_cap=self.mt_cap,
-                stream=self.stream,
-                b_placed1=placed[0],
-                loc_group1=placed[1],
-                b_placed2=placed[2],
-                loc_group2=placed[3],
-                shared_experts=shared,
-                **dict({"producers": STREAM_PRODUCERS}, **self.tile),
-            )
+            try:
+                self._launches[key] = self._build(stage1_act, placed, shared)
+            except ValueError as err:
+                if not shared or "do not fit one CU" not in str(err):
+                    raise
+                if tuple(shared[3]) == SH_FALLBACK_TILE:
+                    raise
+                self._launches[key] = self._build(
+                    stage1_act, placed, (*shared[:3], SH_FALLBACK_TILE)
+                )
         return self._launches[key]
+
+    def _build(self, stage1_act, placed, shared):
+        config, arena = self.config, self.res.arena
+        geo = config.geometry
+        return make_megakernel(
+            rank=config.rank,
+            npes=config.world_size,
+            experts=geo.experts,
+            experts_per_rank=config.experts_per_rank,
+            topk=config.topk,
+            model_dim=config.hidden_dim,
+            inter_dim=geo.inter_dim,
+            max_tok_per_rank=geo.max_tokens_per_rank,
+            cap=self.cap,
+            row_stride=self.row,
+            off_disp=arena.offset(self.regions[0]),
+            off_rowmap=arena.offset(self.regions[1]),
+            off_ctl=arena.offset(self.regions[2]),
+            off_comb_inp=arena.offset("comb_inp"),
+            comb_slot_stride=config.combine_slot_stride_for(0),
+            arena_handle=arena.handle,
+            stage1_act=stage1_act,
+            workers=self.workers,
+            ctas_per_cu=self.ctas_per_cu,
+            layout=self.layout,
+            mt_cap=self.mt_cap,
+            stream=self.stream,
+            b_placed1=placed[0],
+            loc_group1=placed[1],
+            b_placed2=placed[2],
+            loc_group2=placed[3],
+            shared_experts=shared,
+            **dict({"producers": STREAM_PRODUCERS}, **self.tile),
+        )
 
     def _activation(self):
         """(the builder's stage-1 epilogue code: 1 silu, 2 swiglu, 3 SiTUv2;
@@ -365,10 +384,12 @@ class MegaKernel:
                     f"the megakernel takes 1..{SH_MAX_EXPERTS} shared experts "
                     f"over this step's {tokens} tokens, got {n_sh} over {m_sh}"
                 )
+            inter = int(se.a2.shape[-1])
             shared = (
                 int(n_sh),
-                int(se.a2.shape[-1]),
+                inter,
                 float(self.config.recipe.compute.swiglu_limit),
+                shared_tile(self.config.hidden_dim, inter),
             )
             sh_ptrs = [
                 t.data_ptr()

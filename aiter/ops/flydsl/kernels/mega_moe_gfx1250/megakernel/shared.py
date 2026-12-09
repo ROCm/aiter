@@ -58,11 +58,16 @@ SH_LINE = 64
 SH_READY = 32
 #: Shared experts one kernel takes at most (sizes the counter block).
 SH_MAX_EXPERTS = 4
-#: (tile_m, tile_n, tile_k, num_buffers[, m_warp]) of both shared GEMMs
-#: (105 KB of LDS at the default). Debug: AITER_DMK_SH_TILE="m,n,k,b[,mw]".
-SH_TILE = tuple(
-    int(v) for v in os.environ.get("AITER_DMK_SH_TILE", "128,128,128,3,2").split(",")
+#: (tile_m, tile_n, tile_k, num_buffers[, m_warp]) of both shared GEMMs when
+#: the shape-tuned tile does not fit the CU's LDS (105 KB of LDS).
+SH_FALLBACK_TILE = (128, 128, 128, 3, 2)
+#: Debug: AITER_DMK_SH_TILE="m,n,k,b[,mw]" forces one tile for every shape.
+_ENV_TILE = os.environ.get("AITER_DMK_SH_TILE")
+SH_ENV_TILE = (
+    tuple(int(v) for v in _ENV_TILE.split(",")) if _ENV_TILE is not None else None
 )
+#: The smallest tile_m shared_tile can return: the counter block is sized for it.
+SH_MIN_TILE_M = min(64, SH_ENV_TILE[0]) if SH_ENV_TILE is not None else 64
 #: CTAs (the top block ids, a multiple of NXCC) that run the shared items
 #: first, beside the others' GEMM items; 0: every CTA but 0 runs them while
 #: its plan is pending. Debug: AITER_DMK_SH_CTAS.
@@ -77,14 +82,30 @@ NXCC = 8
 SU_LINE0 = 1 + NXCC
 
 
-def shared_ctl_words(*, max_tok_per_rank: int, tile_m: int = SH_TILE[0]) -> int:
+def shared_tile(hidden: int, inter: int) -> tuple:
+    """The shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp).
+
+    tile_n 256 when it divides both the gate/up and the down widths (else 128),
+    with tile_k 128. tile_k 64 gives wrong results (logits_diff ~0.7). The old
+    128 x 128 x 128 x 3 tile gives NaN from 640 tokens a rank on the Kimi-K3
+    shape (HEAD, reproduced at limits 3 and 10), so it is no longer the default.
+    Against the old tile, 128 x 256 x 128 x 3 x 2 is 1-3 us a layer faster at
+    32..512 tokens a rank (DSV4.1 Flash, Kimi-K3), within run-to-run noise.
+    """
+    if SH_ENV_TILE is not None:
+        return SH_ENV_TILE
+    tn = 256 if (hidden % 256 == 0 and (2 * inter) % 256 == 0) else 128
+    return (128, tn, 128, 3, 2)
+
+
+def shared_ctl_words(*, max_tok_per_rank: int, tile_m: int = SH_MIN_TILE_M) -> int:
     """i32 words of the shared counter block."""
     mts = -(-int(max_tok_per_rank) // int(tile_m))
     return (SU_LINE0 + SH_MAX_EXPERTS * mts) * SH_LINE
 
 
 def build_shared_tasks(
-    *, experts, hidden, inter, lds_holder, tile=SH_TILE, swiglu_limit=0.0
+    *, experts, hidden, inter, lds_holder, tile=SH_FALLBACK_TILE, swiglu_limit=0.0
 ):
     """(gate/up task, down task, name suffix, LDS arena bytes) for ``experts``
     shared FFNs of ``hidden`` x ``inter``: the a8w8 inline tasks

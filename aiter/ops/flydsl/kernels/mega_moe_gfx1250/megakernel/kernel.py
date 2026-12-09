@@ -132,12 +132,13 @@ def make_megakernel(
     ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), and
     ``stream``.
 
-    ``shared_experts``: ``(experts, inter_dim[, swiglu_limit])`` of local MXFP8
-    SiLU shared FFNs (SharedExperts' layout, ``tokens`` rows each) the kernel
-    runs and adds to its output (megakernel.shared); ``()`` for none. A
-    positive ``swiglu_limit`` clamps the shared gate/up (compile-time). The
-    host's control tensor then holds shared.shared_ctl_words past the route
-    stamps.
+    ``shared_experts``: ``(experts, inter_dim[, swiglu_limit[, tile]])`` of
+    local MXFP8 SiLU shared FFNs (SharedExperts' layout, ``tokens`` rows each)
+    the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
+    A positive ``swiglu_limit`` clamps the shared gate/up (compile-time); ``tile``
+    is the shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp),
+    shared.shared_tile by default. The host's control tensor then holds
+    shared.shared_ctl_words past the route stamps.
 
     ``g2_early`` (compact STREAM with the XQ queue only; 0 = off): one CTA in
     ``g2_early`` of each XCC group leaves GEMM1 for GEMM2 after
@@ -303,9 +304,14 @@ def make_megakernel(
     # Shared experts' counters (megakernel.shared) past the route stamps.
     SE, SI = (int(v) for v in shared_experts[:2]) if shared_experts else (0, 0)
     SH_LIMIT = float(shared_experts[2]) if len(shared_experts or ()) > 2 else 0.0
+    SH_TILE = (
+        tuple(int(v) for v in shared_experts[3])
+        if len(shared_experts or ()) > 3
+        else shared.shared_tile(H, SI)
+    )
     sh_kw = {"SE": SE}
     if SE:
-        SH_TM, SH_TN = shared.SH_TILE[0], shared.SH_TILE[1]
+        SH_TM, SH_TN = SH_TILE[0], SH_TILE[1]
         sh_kw.update(
             SI=SI,
             SH_TM=SH_TM,
@@ -313,7 +319,9 @@ def make_megakernel(
             SH_NTD=H // SH_TN,
             SH_MTS=-(-int(max_tok_per_rank) // SH_TM),
             SH_BASE=RT_BASE + 8 * RT_N,
-            SH_WORDS=shared.shared_ctl_words(max_tok_per_rank=max_tok_per_rank),
+            SH_WORDS=shared.shared_ctl_words(
+                max_tok_per_rank=max_tok_per_rank, tile_m=SH_TM
+            ),
             SH_CTAS=shared.SH_CTAS,
         )
         P_ = int(producers) if (bool(stream) and COMPACT) else 0
@@ -639,7 +647,7 @@ def make_megakernel(
                 hidden=H,
                 inter=SI,
                 lds_holder=lds_holder,
-                tile=shared.SH_TILE,
+                tile=SH_TILE,
                 swiglu_limit=SH_LIMIT,
             )
             sh_sfx += f"c{shared.SH_CTAS}"
