@@ -284,3 +284,18 @@ def test_untuned_default_accepts_tiled_shapes(model_dim, inter_dim, block_size_M
     from aiter.fused_moe import _pt_fp8_require_tiles
 
     _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M)
+
+
+def test_untuned_default_names_follow_output_dtype():
+    from aiter.fused_moe import _pt_fp8_untuned_kernels
+
+    shape = (4, 8, 128, 4096, 512)
+    bf16 = _pt_fp8_untuned_kernels(*shape)
+    fp16 = _pt_fp8_untuned_kernels(*shape, dtype=dtypes.fp16)
+    assert bf16[:2] == (
+        "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w3_pt",
+        "flydsl_moe2_afp8_wfp8_bf16_t32x128x256_atomic_pt",
+    )
+    assert fp16[:2] == tuple(name.replace("_bf16_", "_f16_") for name in bf16[:2])
+    for name in fp16[:2]:
+        assert get_flydsl_kernel_params(name)["out_dtype"] == "f16"
