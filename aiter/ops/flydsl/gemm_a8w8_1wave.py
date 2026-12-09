@@ -184,8 +184,10 @@ def flydsl_1wave_gemm_a8w8(
     sb = _as_1d(w_scale, N, "w_scale", s_dtype)
     out_contig = Out.contiguous()
     n_mb = (M + 16 * rt - 1) // (16 * rt)
-    # An operand the grid reads once is loaded non-temporally: B with one m-block, A with one column block.
-    w_nt = n_mb == 1
+    # An operand the grid reads once is loaded non-temporally: A with one column block, B with one m-block and,
+    # row-major, a short K. A long row of a row-major B is a stream the default cache policy serves faster than
+    # non-temporal loads (measured on row-major B only: a preshuffled B keeps the non-temporal load at every K).
+    w_nt = n_mb == 1 and (preshuffle_b or K < 512)
     a_nt = N <= 16 * ni
     big_out = _big_out(rt, ni, M, N)
     launcher = compile_1wave_gemm.lazy(
@@ -208,7 +210,7 @@ def flydsl_1wave_gemm_a8w8(
     if os.environ.get("AITER_AOT_REPLAY") != "1" and not big_out:
         name = kernel_name(rt, ni, int8, preshuffle_b)
         _BLOCK_ROWS[name] = 16 * rt
-        _LAUNCHES[name, preshuffle_b, N, K, Out.dtype, XQ.device, w_nt, s_dtype] = (
+        _LAUNCHES[name, preshuffle_b, N, K, Out.dtype, XQ.device, n_mb == 1, s_dtype] = (
             launcher,
             min((_I32_MAX - 1) // K, (_I32_MAX - 1) // (2 * (N + 16 * ni))) - 16 * rt,
             torch.int8 if int8 else None,
