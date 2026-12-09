@@ -2803,6 +2803,37 @@ def test_mha_v4_hd256_addresses_batches_past_4gib(recipe):
         assert error < 1e-2, (b, error.item())
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
+@parametrize(
+    "recipe, sequence_k",
+    [("bf16", 1 << 18), ("mxfp4", 1 << 20), ("mxfp6", 3 << 18), ("mxfp8", 1 << 19)],
+)
+def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k):
+    # At least 1 GiB of packed K and of packed V per batch: batch 4 starts past 4 GiB in both.
+    # Each batch's V holds the same largest value, so MXFP8's per-tensor V scale is that of
+    # one batch; the K mean is per batch already.
+    torch.manual_seed(55)
+    batch, heads = 5, 8
+    q = torch.randn((batch, 256, heads, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(
+        (batch, sequence_k, heads, 256), device="cuda", dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    v[:, 0, 0, 0] = 16.0
+    if recipe == "bf16":
+        formats, scale_modes = (AttentionFormat.BF16,) * 3, {}
+    else:
+        formats, scale_modes = _mx_recipe_args(recipe)
+
+    out = mha_v4(q, k, v, *formats, **scale_modes)
+    for b in (0, batch - 1):
+        alone = mha_v4(
+            q[b : b + 1], k[b : b + 1], v[b : b + 1], *formats, **scale_modes
+        ).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
 # The hd256 BF16 row's own paths: dense-short (under two KV tiles), a single key, a partial
 # last query tile and a long anti-phase run with a partial KV tail.
 _BF16_HD256_SHAPES = _HD256_SHAPES + [
