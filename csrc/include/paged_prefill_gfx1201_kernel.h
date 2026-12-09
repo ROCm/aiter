@@ -34,7 +34,7 @@ struct Params
     const void* k;
     const void* v;
     void* out;
-    const int* cu_seqlens_q;
+    const void* cu_seqlens_q;
     const int* seqused_k;
     const int* block_table;
     long long q_stride_tok, q_stride_head;
@@ -45,22 +45,20 @@ struct Params
     int num_seqs;
     int num_heads_q;
     int num_heads_kv;
-    int page_shift; // log2(page size), page size a power of two >= 64
+    int page_shift; // log2(page size), page size a power of two >= KT
     int num_q_blocks;
     float scale_log2; // softmax_scale * log2(e)
     float q_scale;    // INT8 q only
 };
 
-// INT8 cache -> BF16 with a per-(kv head, dim) FP32 scale, same arithmetic as (x *
-// scale).bfloat16(): the physical element order is kept, so the BF16 copy has the strides of the
-// INT8 view.
 struct DequantParams
 {
     const int8_t* src[2];
     const float* scale[2];
     __bf16* dst[2];
-    long long n16;         // 16-element groups per tensor
-    long long stride_head; // elements between heads in the physical order
+    long long stride_blk[2], stride_tok[2], stride_head[2];
+    long long dst_stride_tok[2], dst_stride_head[2];
+    int page_shift;
     int num_heads_kv;
 };
 
@@ -161,7 +159,7 @@ load_q_frag(const Params& P, long long row_off, int dc, int half, bool valid)
     }
 }
 
-template <bool Q_INT8>
+template <bool Q_INT8, typename QOffset>
 __device__ __forceinline__ void fwd_body(const Params& P)
 {
     __shared__ __attribute__((aligned(16))) char smem[2 * STAGE];
@@ -178,19 +176,20 @@ __device__ __forceinline__ void fwd_body(const Params& P)
     const int h       = kvh * G + hg;
 
     // sequence owning this query block: largest s with cu_q[s] / BM + s <= qb_glob
+    const auto* cu_q = static_cast<const QOffset*>(P.cu_seqlens_q);
     int lo = 0, hi = P.num_seqs;
     while(hi - lo > 1)
     {
         int mid = (lo + hi) >> 1;
-        if(P.cu_seqlens_q[mid] / BM + mid <= qb_glob)
+        if(cu_q[mid] / BM + mid <= qb_glob)
             lo = mid;
         else
             hi = mid;
     }
-    const int s       = lo;
-    const int q_start = P.cu_seqlens_q[s];
-    const int qlen    = P.cu_seqlens_q[s + 1] - q_start;
-    const int qb      = qb_glob - (q_start / BM + s);
+    const int s           = lo;
+    const QOffset q_start = cu_q[s];
+    const int qlen        = static_cast<int>(cu_q[s + 1] - q_start);
+    const int qb          = qb_glob - (static_cast<int>(q_start / BM) + s);
     if(qb < 0 || qb * BM >= qlen)
         return;
     const int kv_len     = P.seqused_k[s];
@@ -461,17 +460,35 @@ __device__ __forceinline__ void fwd_body(const Params& P)
     }
 }
 
+template <bool STRIDED>
 __device__ __forceinline__ void dequant_body(const DequantParams& P)
 {
-    const int which   = blockIdx.y;
-    const long long g = (long long)blockIdx.x * 256 + threadIdx.x;
-    if(g >= P.n16)
-        return;
-    const long long e0 = g * 16;
-    const int head     = (int)((e0 / P.stride_head) % P.num_heads_kv);
-    const int d0       = (int)(e0 % D);
-    const u32x4 raw    = *reinterpret_cast<const u32x4*>(P.src[which] + e0);
-    const float* sc    = P.scale[which] + head * D + d0;
+    const int which      = blockIdx.y;
+    const int d0         = (threadIdx.x * 16) % D;
+    const long long elem = (static_cast<long long>(blockIdx.x) * 256 + threadIdx.x) * 16;
+    const long long row  = elem / D;
+    long long src_offset = elem;
+    long long dst_offset = elem;
+    int head;
+    if constexpr(STRIDED)
+    {
+        const int token            = row & ((1 << P.page_shift) - 1);
+        const long long block_head = row >> P.page_shift;
+        head                       = block_head % P.num_heads_kv;
+        const long long block      = block_head / P.num_heads_kv;
+        src_offset                 = block * P.stride_blk[which] + token * P.stride_tok[which] +
+                                     head * P.stride_head[which] + d0;
+        dst_offset = ((block * P.num_heads_kv) << P.page_shift) * D +
+                     token * P.dst_stride_tok[which] + head * P.dst_stride_head[which] + d0;
+    }
+    else
+    {
+        const int shift = P.stride_head[which] == D ? 0 : P.page_shift;
+        head            = (row >> shift) % P.num_heads_kv;
+    }
+    u32x4 raw;
+    __builtin_memcpy(&raw, P.src[which] + src_offset, sizeof(raw));
+    const float* sc = P.scale[which] + head * D + d0;
     u32x4 out[2];
 #pragma unroll
     for(int i = 0; i < 16; i += 2)
@@ -481,7 +498,7 @@ __device__ __forceinline__ void dequant_body(const DequantParams& P)
             (float)(int)(signed char)((raw[(i + 1) / 4] >> (8 * ((i + 1) % 4))) & 0xff) * sc[i + 1];
         out[i / 8][(i % 8) / 2] = pack_bf16x2(a, b);
     }
-    u32x4* dp = reinterpret_cast<u32x4*>(P.dst[which] + e0);
+    u32x4* dp = reinterpret_cast<u32x4*>(P.dst[which] + dst_offset);
     dp[0]     = out[0];
     dp[1]     = out[1];
 }

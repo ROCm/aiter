@@ -14,20 +14,21 @@ namespace {
 
 namespace ppk = pp_gfx1201;
 
-template <bool Q_INT8>
+template <bool Q_INT8, typename QOffset>
 __global__ __launch_bounds__(ppk::NW * 32) void paged_prefill_gfx1201_kernel(ppk::Params P)
 {
 #if defined(__gfx1201__)
-    ppk::fwd_body<Q_INT8>(P);
+    ppk::fwd_body<Q_INT8, QOffset>(P);
 #else
     __builtin_trap();
 #endif
 }
 
+template <bool STRIDED>
 __global__ __launch_bounds__(256) void paged_prefill_gfx1201_dequant_kernel(ppk::DequantParams P)
 {
 #if defined(__gfx1201__)
-    ppk::dequant_body(P);
+    ppk::dequant_body<STRIDED>(P);
 #else
     __builtin_trap();
 #endif
@@ -55,16 +56,21 @@ void paged_prefill_gfx1201_fwd(aiter_tensor_t& q,
                                float softmax_scale,
                                float q_scale)
 {
-    AITER_CHECK(q.is_gpu() && k_cache.is_gpu() && v_cache.is_gpu() && out.is_gpu(),
-                "tensors must be on GPU");
+    AITER_CHECK(q.is_gpu() && k_cache.device_id == q.device_id &&
+                    v_cache.device_id == q.device_id && out.device_id == q.device_id &&
+                    cu_seqlens_q.device_id == q.device_id && seqused_k.device_id == q.device_id &&
+                    block_table.device_id == q.device_id,
+                "q, K/V caches, out and sequence metadata must be on the same GPU");
     const bool q_int8 = q.dtype() == AITER_DTYPE_i8;
     AITER_CHECK(q_int8 || q.dtype() == AITER_DTYPE_bf16, "q must be BF16 or INT8");
     AITER_CHECK(k_cache.dtype() == AITER_DTYPE_bf16 && v_cache.dtype() == AITER_DTYPE_bf16,
                 "k_cache/v_cache must be BF16");
     AITER_CHECK(out.dtype() == AITER_DTYPE_bf16, "out must be BF16");
-    AITER_CHECK(cu_seqlens_q.dtype() == AITER_DTYPE_i32 && seqused_k.dtype() == AITER_DTYPE_i32 &&
-                    block_table.dtype() == AITER_DTYPE_i32,
-                "cu_seqlens_q/seqused_k/block_table must be INT32");
+    const bool q_offsets_i64 = cu_seqlens_q.dtype() == AITER_DTYPE_i64;
+    AITER_CHECK(q_offsets_i64 || cu_seqlens_q.dtype() == AITER_DTYPE_i32,
+                "cu_seqlens_q must be INT32 or INT64");
+    AITER_CHECK(seqused_k.dtype() == AITER_DTYPE_i32 && block_table.dtype() == AITER_DTYPE_i32,
+                "seqused_k/block_table must be INT32");
     AITER_CHECK(q.dim() == 3 && out.dim() == 3 && k_cache.dim() == 4 && v_cache.dim() == 4,
                 "q/out must be [tokens, heads, 128], caches [blocks, page, kv_heads, 128]");
     AITER_CHECK(q.size(2) == ppk::D && k_cache.size(3) == ppk::D && v_cache.size(3) == ppk::D &&
@@ -81,10 +87,15 @@ void paged_prefill_gfx1201_fwd(aiter_tensor_t& q,
     const int hkv = static_cast<int>(k_cache.size(2));
     AITER_CHECK(hkv > 0 && hq % hkv == 0, "query heads must be a multiple of kv heads");
     const int page_shift = log2_exact(k_cache.size(1));
-    AITER_CHECK(page_shift >= 6, "page size must be a power of two >= 64");
+    AITER_CHECK(page_shift >= 5, "page size must be a power of two >= 32");
+    AITER_CHECK(softmax_scale > 0.f && softmax_scale < __builtin_inff(),
+                "softmax_scale must be positive and finite");
+    AITER_CHECK(seqused_k.dim() == 1 && seqused_k.is_contiguous(),
+                "seqused_k must be a contiguous one-dimensional tensor");
     const int num_seqs = static_cast<int>(seqused_k.size(0));
-    AITER_CHECK(cu_seqlens_q.dim() == 1 && cu_seqlens_q.size(0) == num_seqs + 1,
-                "cu_seqlens_q must have num_seqs + 1 entries");
+    AITER_CHECK(cu_seqlens_q.dim() == 1 && cu_seqlens_q.is_contiguous() &&
+                    cu_seqlens_q.size(0) == num_seqs + 1,
+                "cu_seqlens_q must be a contiguous vector of length num_seqs + 1");
     AITER_CHECK(block_table.dim() == 2 && block_table.size(0) == num_seqs &&
                     block_table.stride(1) == 1,
                 "block_table must be [num_seqs, pages] with unit last stride");
@@ -92,6 +103,7 @@ void paged_prefill_gfx1201_fwd(aiter_tensor_t& q,
     AITER_CHECK(
         ((q.stride(0) | q.stride(1)) * q.element_size()) % (q_int8 ? 8 : 16) == 0 &&
             ((out.stride(0) | out.stride(1)) * 2) % 16 == 0 &&
+            (k_cache.stride(0) | v_cache.stride(0)) % 8 == 0 &&
             ((k_cache.stride(1) | k_cache.stride(2) | v_cache.stride(1) | v_cache.stride(2)) * 2) %
                     16 ==
                 0 &&
@@ -112,7 +124,7 @@ void paged_prefill_gfx1201_fwd(aiter_tensor_t& q,
     P.k             = k_cache.data_ptr();
     P.v             = v_cache.data_ptr();
     P.out           = out.data_ptr();
-    P.cu_seqlens_q  = reinterpret_cast<const int*>(cu_seqlens_q.data_ptr());
+    P.cu_seqlens_q  = cu_seqlens_q.data_ptr();
     P.seqused_k     = reinterpret_cast<const int*>(seqused_k.data_ptr());
     P.block_table   = reinterpret_cast<const int*>(block_table.data_ptr());
     P.q_stride_tok  = q.stride(0);
@@ -138,10 +150,19 @@ void paged_prefill_gfx1201_fwd(aiter_tensor_t& q,
     const hipStream_t stream = aiter::getCurrentHIPStream();
     const dim3 grid(static_cast<unsigned>(P.num_q_blocks) * hq);
     const dim3 block(ppk::NW * 32);
-    if(q_int8)
-        hipLaunchKernelGGL(paged_prefill_gfx1201_kernel<true>, grid, block, 0, stream, P);
+    auto launch = [&](auto offset_type) {
+        using QOffset = decltype(offset_type);
+        if(q_int8)
+            hipLaunchKernelGGL(
+                (paged_prefill_gfx1201_kernel<true, QOffset>), grid, block, 0, stream, P);
+        else
+            hipLaunchKernelGGL(
+                (paged_prefill_gfx1201_kernel<false, QOffset>), grid, block, 0, stream, P);
+    };
+    if(q_offsets_i64)
+        launch(int64_t{});
     else
-        hipLaunchKernelGGL(paged_prefill_gfx1201_kernel<false>, grid, block, 0, stream, P);
+        launch(int32_t{});
     HIP_CALL_LAUNCH(hipGetLastError());
 }
 
@@ -152,49 +173,70 @@ void paged_prefill_gfx1201_dequant_kv(aiter_tensor_t& k_cache,
                                       aiter_tensor_t& k_out,
                                       aiter_tensor_t& v_out)
 {
+    AITER_CHECK(k_cache.is_gpu() && v_cache.device_id == k_cache.device_id &&
+                    k_scale.device_id == k_cache.device_id &&
+                    v_scale.device_id == k_cache.device_id &&
+                    k_out.device_id == k_cache.device_id && v_out.device_id == k_cache.device_id,
+                "K/V caches, scales and dequantized outputs must be on the same GPU");
     AITER_CHECK(k_cache.dtype() == AITER_DTYPE_i8 && v_cache.dtype() == AITER_DTYPE_i8,
                 "k_cache/v_cache must be INT8");
     AITER_CHECK(k_out.dtype() == AITER_DTYPE_bf16 && v_out.dtype() == AITER_DTYPE_bf16,
                 "outputs must be BF16");
     AITER_CHECK(k_scale.dtype() == AITER_DTYPE_fp32 && v_scale.dtype() == AITER_DTYPE_fp32,
                 "scales must be FP32");
-    AITER_CHECK(k_cache.dim() == 4 && k_cache.size(3) == ppk::D && k_cache.stride(3) == 1,
-                "caches must be [blocks, page, kv_heads, 128] views");
-    const int hkv = static_cast<int>(k_cache.size(2));
+    AITER_CHECK(k_cache.dim() == 4 && v_cache.dim() == 4 && k_out.dim() == 4 && v_out.dim() == 4 &&
+                    k_cache.size(3) == ppk::D && k_cache.stride(3) == 1 && v_cache.stride(3) == 1,
+                "caches must be [blocks, page, kv_heads, 128] views with unit last stride");
+    const int hkv        = static_cast<int>(k_cache.size(2));
+    const int64_t page   = k_cache.size(1);
+    const int page_shift = log2_exact(page);
+    AITER_CHECK(hkv > 0 && page_shift >= 5 && page_shift < 31,
+                "expected nonzero KV heads and a power-of-two page size >= 32");
     AITER_CHECK(k_scale.is_contiguous() && v_scale.is_contiguous() &&
                     k_scale.numel() == static_cast<size_t>(hkv) * ppk::D &&
                     v_scale.numel() == static_cast<size_t>(hkv) * ppk::D,
                 "scales must be contiguous [kv_heads, 128]");
-    for(int d = 0; d < 4; ++d)
-        AITER_CHECK(v_cache.size(d) == k_cache.size(d) && v_cache.stride(d) == k_cache.stride(d) &&
-                        k_out.stride(d) == k_cache.stride(d) &&
-                        v_out.stride(d) == k_cache.stride(d) && k_out.size(d) == k_cache.size(d) &&
-                        v_out.size(d) == k_cache.size(d),
-                    "caches and outputs must share shape and strides");
-    // dense storage: the strides are a permutation of a packed layout with D innermost
-    int64_t span = 1;
-    for(int d = 0; d < 4; ++d)
-        span += (k_cache.size(d) - 1) * k_cache.stride(d);
-    AITER_CHECK(static_cast<size_t>(span) == k_cache.numel() && k_cache.numel() % 16 == 0,
-                "caches must be dense in memory");
-    const int64_t n16 = static_cast<int64_t>(k_cache.numel()) / 16;
-    if(n16 == 0)
-        return;
     ppk::DequantParams P{};
-    P.src[0]       = reinterpret_cast<const int8_t*>(k_cache.data_ptr());
-    P.src[1]       = reinterpret_cast<const int8_t*>(v_cache.data_ptr());
+    bool strided = false;
+    for(int which = 0; which < 2; ++which)
+    {
+        auto& src = which == 0 ? k_cache : v_cache;
+        auto& dst = which == 0 ? k_out : v_out;
+        for(int axis = 0; axis < 4; ++axis)
+        {
+            AITER_CHECK(src.size(axis) == k_cache.size(axis) && dst.size(axis) == src.size(axis),
+                        "caches and outputs must share shape");
+            strided |= src.stride(axis) != dst.stride(axis);
+        }
+        const bool nhd = dst.stride(1) == hkv * ppk::D && dst.stride(2) == ppk::D;
+        const bool hnd = dst.stride(1) == ppk::D && dst.stride(2) == page * ppk::D;
+        AITER_CHECK((nhd || hnd) && dst.stride(0) == page * hkv * ppk::D && dst.stride(3) == 1 &&
+                        reinterpret_cast<uintptr_t>(dst.data_ptr()) % 16 == 0,
+                    "BF16 outputs must be packed NHD or HND and 16-byte aligned");
+        P.src[which]             = reinterpret_cast<const int8_t*>(src.data_ptr());
+        P.dst[which]             = reinterpret_cast<__bf16*>(dst.data_ptr());
+        P.stride_blk[which]      = src.stride(0);
+        P.stride_tok[which]      = src.stride(1);
+        P.stride_head[which]     = src.stride(2);
+        P.dst_stride_tok[which]  = dst.stride(1);
+        P.dst_stride_head[which] = dst.stride(2);
+    }
+    if(k_cache.numel() == 0)
+        return;
     P.scale[0]     = reinterpret_cast<const float*>(k_scale.data_ptr());
     P.scale[1]     = reinterpret_cast<const float*>(v_scale.data_ptr());
-    P.dst[0]       = reinterpret_cast<__bf16*>(k_out.data_ptr());
-    P.dst[1]       = reinterpret_cast<__bf16*>(v_out.data_ptr());
-    P.n16          = n16;
-    P.stride_head  = k_cache.stride(2);
+    P.page_shift   = page_shift;
     P.num_heads_kv = hkv;
 
     HipDeviceGuard device_guard(k_cache.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
-    const dim3 grid(static_cast<unsigned>((n16 + 255) / 256), 2);
-    hipLaunchKernelGGL(paged_prefill_gfx1201_dequant_kernel, grid, dim3(256), 0, stream, P);
+    const dim3 grid(static_cast<unsigned>(k_cache.numel() / (256 * 16)), 2);
+    if(strided)
+        hipLaunchKernelGGL(
+            paged_prefill_gfx1201_dequant_kernel<true>, grid, dim3(256), 0, stream, P);
+    else
+        hipLaunchKernelGGL(
+            paged_prefill_gfx1201_dequant_kernel<false>, grid, dim3(256), 0, stream, P);
     HIP_CALL_LAUNCH(hipGetLastError());
 }
 
