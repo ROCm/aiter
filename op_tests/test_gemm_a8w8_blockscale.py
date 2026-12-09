@@ -315,7 +315,14 @@ def test_n_sweep_scale_modes():
             sweep=2,
             scale_mode=mode,
         )
-        torch.testing.assert_close(out, expected.bfloat16(), atol=0, rtol=0)
+        assertAllclose(
+            expected.bfloat16().float(),
+            out.float(),
+            rtol=0,
+            atol=0,
+            tol_err_ratio=0,
+            msg=f"n_sweep {mode}",
+        )
 
 
 def test_k128_output_strides():
