@@ -1,5 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""tensor_model_parallel_all_gather, custom and NCCL, dims 0 and -1, against
+torch.cat; the NCCL path must be exact and on the TP group's PyNccl, eager and
+captured in a CUDA graph.
+
+Arguments:
+  -t/--tp_size {2,4,8}  world size (default 4)
+  -d/--dtype bf16       dtype (default: every dtype of l_dtype, bf16)
+  -s/--shape M,N        one shape instead of l_shape
+The run starts one process group of tp_size ranks; per dtype it runs the eager sweep
+(every case) and then the graph sweep (the NCCL cases) inside it. There is no --full:
+the default run is the whole test.
+
+    python3 op_tests/multigpu_tests/test_allgather.py [-t 4]
+"""
 
 import argparse
 import logging
@@ -134,20 +148,34 @@ class _TorchDistributedGathers:
         dist.all_gather_into_tensor = self._all_gather_into_tensor
 
 
+def _nccl_path_ok(results, cases):
+    """assert_nccl_path_on_pynccl on this rank's results of one sweep."""
+    return all(
+        result["exact"] and not result["torch_distributed"]
+        for result, case in zip(results, cases)
+        if not case["use_custom"]
+    )
+
+
 def allgather_sweep(
     tp_size,
     pp_size,
     rankID,
-    cases,
-    dtype,
-    withGraph=False,
+    sweeps,
     distributed_init_method: str | None = None,
 ):
-    """Run every case on one rank inside a single distributed init.
+    """Run every sweep ``(dtype, withGraph, cases)`` on one rank inside a single
+    distributed init; return one result list per sweep.
 
     Setting up the TP group dominates a single case (seconds vs. microseconds
     of kernel time), so the group is created and torn down once. Custom and
-    RCCL all-gather share it: ``use_custom`` is a per-call switch.
+    RCCL all-gather share it: ``use_custom`` is a per-call switch, and so do
+    the eager and graph sweeps.
+
+    A graph sweep runs only when every rank's eager NCCL cases so far were exact
+    and on PyNccl: while a graph that captured a torch.distributed all-gather is
+    alive, the teardown hangs, and the parent would never see the eager results
+    that its assert fails on. A skipped sweep returns None.
     """
     device = torch.device(f"cuda:{rankID}")
     torch.cuda.set_device(device)
@@ -167,23 +195,36 @@ def allgather_sweep(
     torch.cuda.synchronize()
 
     graphs = []
-    results = []
-    for case_idx, case in enumerate(cases):
-        with _TorchDistributedGathers() as gathers:
-            result = _run_allgather_case(
-                rankID,
-                tp_size,
-                case_idx,
-                case["shape"],
-                dtype,
-                withGraph,
-                case["use_custom"],
-                case["dim"],
-                graphs,
-                case.get("rank_offset", False),
-            )
-        result["torch_distributed"] = gathers.count > 0
-        results.append(result)
+    per_sweep = []
+    nccl_ok = True
+    for dtype, withGraph, cases in sweeps:
+        if withGraph:
+            # every rank must take the same decision
+            flag = torch.tensor([int(nccl_ok)], dtype=torch.int64)
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=get_tp_group().cpu_group)
+            if not flag.item():
+                per_sweep.append(None)
+                continue
+        results = []
+        for case_idx, case in enumerate(cases):
+            with _TorchDistributedGathers() as gathers:
+                result = _run_allgather_case(
+                    rankID,
+                    tp_size,
+                    case_idx,
+                    case["shape"],
+                    dtype,
+                    withGraph,
+                    case["use_custom"],
+                    case["dim"],
+                    graphs,
+                    case.get("rank_offset", False),
+                )
+            result["torch_distributed"] = gathers.count > 0
+            results.append(result)
+        if not withGraph:
+            nccl_ok = nccl_ok and _nccl_path_ok(results, cases)
+        per_sweep.append(results)
 
     # destroy
     if dist.is_initialized():
@@ -192,7 +233,7 @@ def allgather_sweep(
         destroy_distributed_environment()
         graphs.clear()
         torch.cuda.empty_cache()
-    return results
+    return per_sweep
 
 
 def call_ccl_allgather_naive(
@@ -281,8 +322,10 @@ def allgather_acctest(
         checkAllclose(ref, i.to(ref))
 
 
-def allgather_perftest(tp_size, pp_size, cases, dtype, withGraph=False):
-    """Sweep ``cases`` on one TP group and return one summary row per case."""
+def allgather_perftest(tp_size, pp_size, sweeps):
+    """Run every sweep ``(dtype, withGraph, cases)`` on one TP group; return per
+    sweep one summary row per case, or None for a graph sweep skipped after a
+    bad eager NCCL case (see allgather_sweep)."""
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = "49373"
     init_method = get_distributed_init_method(get_ip(), get_open_port())
@@ -290,33 +333,40 @@ def allgather_perftest(tp_size, pp_size, cases, dtype, withGraph=False):
         rets = [
             pool.apply_async(
                 allgather_sweep,
-                args=(tp_size, pp_size, rank, cases, dtype, withGraph, init_method),
+                args=(tp_size, pp_size, rank, sweeps, init_method),
             )
             for rank in range(tp_size)
         ]
-        per_rank = [el.get() for el in rets]
-    rows = []
-    for i, case in enumerate(cases):
-        all_us = [results[i]["us"] for results in per_rank]
-        rows.append(
-            {
-                "tp_size": tp_size,
-                "shape": case["shape"],
-                "dtype": dtype,
-                "withGraph": withGraph,
-                "use_custom": case["use_custom"],
-                "dim": case["dim"],
-                "rank_offset": case.get("rank_offset", False),
-                "min_us": min(all_us),
-                "max_us": max(all_us),
-                "err": max(results[i]["err"] for results in per_rank),
-                "exact": all(results[i]["exact"] for results in per_rank),
-                "torch_distributed": any(
-                    results[i]["torch_distributed"] for results in per_rank
-                ),
-            }
-        )
-    return rows
+        per_rank_sweeps = [el.get() for el in rets]
+    out = []
+    for s, (dtype, withGraph, cases) in enumerate(sweeps):
+        per_rank = [rank_sweeps[s] for rank_sweeps in per_rank_sweeps]
+        if any(results is None for results in per_rank):
+            out.append(None)
+            continue
+        rows = []
+        for i, case in enumerate(cases):
+            all_us = [results[i]["us"] for results in per_rank]
+            rows.append(
+                {
+                    "tp_size": tp_size,
+                    "shape": case["shape"],
+                    "dtype": dtype,
+                    "withGraph": withGraph,
+                    "use_custom": case["use_custom"],
+                    "dim": case["dim"],
+                    "rank_offset": case.get("rank_offset", False),
+                    "min_us": min(all_us),
+                    "max_us": max(all_us),
+                    "err": max(results[i]["err"] for results in per_rank),
+                    "exact": all(results[i]["exact"] for results in per_rank),
+                    "torch_distributed": any(
+                        results[i]["torch_distributed"] for results in per_rank
+                    ),
+                }
+            )
+        out.append(rows)
+    return out
 
 
 def assert_nccl_path_on_pynccl(rows):
@@ -423,15 +473,19 @@ if __name__ == "__main__":
     ]
     # the NCCL path again, captured in a CUDA graph
     graph_cases = [case for case in cases if not case["use_custom"]]
-    df = []
+    # One TP group for every dtype: per dtype the eager sweep, then the graph sweep.
+    sweeps = []
     for dtype in l_dtype:
-        rows = allgather_perftest(tp_size, 1, cases, dtype, withGraph=False)
-        # Before the graph sweep: while a graph that captured a torch.distributed
-        # all-gather is alive, the sweep's teardown hangs.
+        sweeps += [(dtype, False, cases), (dtype, True, graph_cases)]
+    df = []
+    for (dtype, withGraph, _), rows in zip(
+        sweeps, allgather_perftest(tp_size, 1, sweeps)
+    ):
+        # A graph sweep is skipped (None) only after an eager sweep whose assert
+        # below has already failed.
+        assert rows is not None, f"{dtype} graph sweep skipped"
         assert_nccl_path_on_pynccl(rows)
-        graph_rows = allgather_perftest(tp_size, 1, graph_cases, dtype, withGraph=True)
-        assert_nccl_path_on_pynccl(graph_rows)
-        df.extend(rows + graph_rows)
+        df.extend(rows)
     df = pd.DataFrame(df)
     show_cols = [
         "tp_size",

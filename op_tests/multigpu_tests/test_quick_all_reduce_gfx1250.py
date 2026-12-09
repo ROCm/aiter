@@ -1,6 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+"""QuickReduce on gfx1250: the PullQ4 INT4 route and the legacy two-shot regimes
+(FP, FP8, INT6, INT4-LEGACY, INT3), bf16, plus the quantization-level
+validation. gfx1250 only; other devices skip.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 8} that fits (TP4 on gfx1250), bf16 only (no dtype option): every
+regime at that size (INT3 only at TP2), one process group per regime.
+``--full`` runs every world size of {2, 4, 8} that fits. ``--tp-size`` names
+world sizes instead and ``--regime`` the regimes. Under pytest every TP size
+and regime is a parametrized case, as before.
+
+    python3 test_quick_all_reduce_gfx1250.py              # TP4, every regime
+    python3 test_quick_all_reduce_gfx1250.py --full       # TP 2, 4, 8
+    python3 test_quick_all_reduce_gfx1250.py --tp-size 2 --regime INT3
+"""
+
 import argparse
 import multiprocessing
 import os
@@ -19,6 +37,7 @@ from aiter.dist.device_communicators.quick_all_reduce import (
     qr_exchange_handles,
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 MB = 1024 * 1024
 TP_SIZES = (2, 4, 8)
@@ -381,15 +400,22 @@ def test_quick_all_reduce_gfx1250(tp_size: int, regime: str) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--tp-size", type=int, choices=TP_SIZES, nargs="*")
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter, description=__doc__
+    )
+    # --tp-size and --full; the dtype is fixed (bf16), so no dtype option.
+    add_multigpu_args(parser, tp_choices=TP_SIZES, dtypes=None, tp_flags=("--tp-size",))
     parser.add_argument("--regime", choices=REGIMES, nargs="*")
     args = parser.parse_args()
+    bad = [tp for tp in args.tp or () if tp not in TP_SIZES]
+    if bad:
+        parser.error(f"--tp-size must be in {list(TP_SIZES)}, got {bad}")
     if not _is_gfx1250():
         print("Skipping gfx1250 QuickReduce test on a non-gfx1250 device.")
         sys.exit(0)
+    tps, _ = resolve_multigpu_args(args)
     test_quick_all_reduce_gfx1250_quantization_validation()
-    for tp_size in args.tp_size or TP_SIZES:
+    for tp_size in tps:
         for regime in args.regime or REGIMES:
             reason = _skip_reason(tp_size, regime)
             if reason is not None:

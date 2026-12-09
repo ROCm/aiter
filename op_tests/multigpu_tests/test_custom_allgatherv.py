@@ -18,7 +18,17 @@ all-reduce still runs) the custom all-gatherv, all-gather and reduce-scatter
 all decline, and `all_gatherv` / `reduce_scatter_tensor` still come out right
 through NCCL, eager only.
 
-Usage: python test_custom_allgatherv.py [-t TP] [-r ROWS ...]
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE group size, the largest
+of {2, 4, 6, 8} that fits (8 on an 8-GPU gfx9 machine, 4 on gfx1250), with the
+dtypes above (fixed: no dtype option). ``--full`` runs every group size of
+{2, 4, 6, 8} that fits, including the 6-rank declined path. ``-t`` names group
+sizes instead; ``-r`` sets the row counts.
+
+    python test_custom_allgatherv.py              # one group size
+    python test_custom_allgatherv.py --full       # 2, 4, 6, 8
+    python test_custom_allgatherv.py -t 6 -r 1 97
 """
 
 import argparse
@@ -38,7 +48,11 @@ from aiter.dist.parallel_state import (
     set_custom_all_reduce,
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
-from aiter.test_common import run_perftest
+from aiter.test_common import (
+    add_multigpu_args,
+    resolve_multigpu_args,
+    run_perftest,
+)
 
 set_start_method("spawn", force=True)
 
@@ -242,33 +256,48 @@ def rank_main(rank, world, init_method, row_counts):
     return results, empty
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-t", "--tp", type=int, default=2)
-    parser.add_argument(
-        "-r", "--rows", type=int, nargs="+", default=[1, 3, 16, 64, 97, 384]
-    )
-    args = parser.parse_args()
+def run_tp(tp, row_counts):
+    """One group of `tp` ranks over every row count; True if any check failed."""
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     init_method = get_distributed_init_method(get_ip(), get_open_port())
-    with Pool(processes=args.tp) as pool:
+    with Pool(processes=tp) as pool:
         per_rank = pool.starmap(
-            rank_main, [(r, args.tp, init_method, args.rows) for r in range(args.tp)]
+            rank_main, [(r, tp, init_method, row_counts) for r in range(tp)]
         )
     failed = False
-    for i, rows in enumerate(args.rows):
+    for i, rows in enumerate(row_counts):
         cells = [results[i] for results, _ in per_rank]
         keys = [k for k in ("uniform", "ragged", "graph", "rs") if k in cells[0]]
         bad = {k: sum(c[k] for c in cells) for k in keys}
         failed |= any(bad.values())
         print(
-            f"rows={rows:4d} bad_bytes={bad} "
+            f"tp={tp} rows={rows:4d} bad_bytes={bad} "
             f"one_us={max(c['one_us'] for c in cells):7.2f} "
             f"per_tensor_us={max(c['per_tensor_us'] for c in cells):7.2f}"
         )
     empty = sum(e for _, e in per_rank)
     failed |= empty != 0
-    print(f"a rank with no rows: bad_bytes={empty}")
+    print(f"tp={tp} a rank with no rows: bad_bytes={empty}")
+    return failed
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter, description=__doc__
+    )
+    # -t/--tp and --full; the dtypes are fixed, so no dtype option.
+    add_multigpu_args(parser, tp_choices=(2, 4, 6, 8), dtypes=None)
+    parser.add_argument(
+        "-r", "--rows", type=int, nargs="+", default=[1, 3, 16, 64, 97, 384]
+    )
+    args = parser.parse_args()
+    tps, _ = resolve_multigpu_args(args)
+    if not tps:
+        print("needs at least 2 GPUs; skipping")
+        raise SystemExit(0)
+    failed = False
+    for tp in tps:
+        failed |= run_tp(tp, args.rows)
     print("FAILED" if failed else "OK")
     raise SystemExit(1 if failed else 0)
 

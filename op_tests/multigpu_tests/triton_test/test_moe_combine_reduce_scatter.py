@@ -1,6 +1,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+"""Multi-GPU correctness of the fused MoE combine + reduce-scatter (Triton).
+
+Arguments (script; pytest runs world sizes 2, 4 and 8):
+  default  one world size, the largest of 2/4/8 that fits (8 with 8 GPUs): one
+           process group (what CI runs).
+  --full   every world size of 2, 4 and 8 that fits, one process group each.
+  -t given explicitly overrides the above. Skips off gfx950.
+  Example:
+    python3 op_tests/multigpu_tests/triton_test/test_moe_combine_reduce_scatter.py \\
+        -t 2 4
+"""
+
 import argparse
 import multiprocessing as mp
 
@@ -19,7 +31,11 @@ from aiter.ops.triton.comms.fused.moe_combine_reduce_scatter import (
     fused_moe_combine_reduce_scatter,
 )
 from aiter.ops.triton.utils._triton import arch_info
-from aiter.test_common import ensure_spawn_method
+from aiter.test_common import (
+    add_multigpu_args,
+    ensure_spawn_method,
+    resolve_multigpu_args,
+)
 
 WORLD_SIZES = [2, 4, 8]
 BLOCK_M = 128
@@ -333,18 +349,16 @@ def test_moe_combine_reduce_scatter(world_size):
 
 
 if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "-t",
-        "--world-size",
-        type=int,
-        nargs="+",
-        default=[w for w in WORLD_SIZES if w <= torch.cuda.device_count()],
-        choices=WORLD_SIZES,
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    add_multigpu_args(
+        parser, tp_choices=WORLD_SIZES, dtypes=None, tp_flags=("-t", "--world-size")
     )
     args = parser.parse_args()
-    if SKIP or not args.world_size:
+    tps, _ = resolve_multigpu_args(args)
+    if SKIP or not tps:
         logger.warning("test_moe_combine_reduce_scatter skipped: needs gfx950 GPUs")
-    for world_size in [] if SKIP else args.world_size:
+    for world_size in [] if SKIP else tps:
         test_moe_combine_reduce_scatter(world_size)
         logger.info("test_moe_combine_reduce_scatter: world size %d passed", world_size)

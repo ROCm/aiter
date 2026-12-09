@@ -46,6 +46,123 @@ def ensure_spawn_method():
         pass
 
 
+# ---- multi-GPU test arguments ----
+# CI runs op_tests/multigpu_tests/ one file after another in a single 8-GPU job with a
+# 120-minute step timeout. A test that loops over world sizes, dtypes or scenarios and
+# starts a new process group for each one costs seconds per group. Tests written that way
+# pushed the job past its timeout on every run of 2026-12-07 and 2026-12-08: #5799 creates
+# 29 groups and #5461 creates 27, where one would do. So the default run takes one world
+# size and one dtype and initializes the group once. --full runs every combination, which
+# may need one group per combination. CI never passes --full; the PR author runs it and
+# pastes the result in the PR description.
+MULTIGPU_DEFAULT_TP = {"gfx9": 8, "gfx1250": 4}
+
+
+def multigpu_default_tp(gfx: str | None = None, n_gpu: int | None = None) -> int:
+    """The world size of a multi-GPU test's default run. The cap is 8 on gfx9, 4 on
+    gfx1250 and 8 on any other arch; the result is the visible GPU count if that is
+    lower."""
+    if gfx is None:
+        from aiter.jit.utils.chip_info import get_gfx
+
+        gfx = get_gfx()
+    if n_gpu is None:
+        n_gpu = torch.cuda.device_count()
+    family = "gfx9" if gfx.startswith("gfx9") else gfx
+    return min(MULTIGPU_DEFAULT_TP.get(family, 8), n_gpu)
+
+
+def add_multigpu_args(
+    parser,
+    *,
+    tp_choices=(2, 4, 8),
+    dtypes=("bf16",),
+    default_dtype=None,
+    tp_flags=("-t", "--tp"),
+    dtype_flags=("-d", "--dtype"),
+    default_max_tp=None,
+):
+    """Add the world-size, dtype and --full arguments to a multi-GPU test's parser. Read
+    the result with resolve_multigpu_args.
+
+    tp_choices: the world sizes this test supports. The default run takes the largest one
+        that fits (see resolve_multigpu_args); --full takes every one that fits.
+    dtypes: the dtype names (keys of aiter.dtypes.d_dtypes) that --full runs, or None for
+        a test with no dtype axis (no dtype argument is added).
+    default_dtype: the one dtype of the default run (default: dtypes[0]).
+    tp_flags, dtype_flags: the option strings, to keep a test's existing command line.
+        The values are always args.tp and args.dtype.
+    default_max_tp: a lower cap on the default run's world size, for a test whose
+        largest size runs fewer checks than a smaller one (--full still runs them all).
+    """
+    parser.add_argument(
+        *tp_flags,
+        dest="tp",
+        type=int,
+        nargs="+",
+        default=None,
+        help=f"world sizes to run, of {list(tp_choices)}. Default: the largest that "
+        "fits (at most 8 on gfx9, 4 on gfx1250); with --full, every one that fits",
+    )
+    if dtypes:
+        default_dtype = default_dtype or dtypes[0]
+        parser.add_argument(
+            *dtype_flags,
+            dest="dtype",
+            nargs="+",
+            choices=list(dtypes),
+            default=None,
+            help=f"dtypes to run. Default: {default_dtype}; with --full, all of "
+            f"{list(dtypes)}",
+        )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="run every world size, dtype and case this test defines. Off in CI; "
+        "paste its result in the PR description",
+    )
+    parser.set_defaults(
+        _mgpu_tp_choices=tuple(sorted(tp_choices)),
+        _mgpu_dtypes=tuple(dtypes or ()),
+        _mgpu_default_dtype=default_dtype,
+        _mgpu_default_max_tp=default_max_tp,
+    )
+    if not dtypes:
+        parser.set_defaults(dtype=None)
+
+
+def resolve_multigpu_args(args, gfx: str | None = None, n_gpu: int | None = None):
+    """(world sizes, torch dtypes) to run for args parsed with add_multigpu_args.
+
+    An explicit world size or dtype wins. Otherwise --full takes every choice that fits,
+    and the default run takes one dtype and one world size: the largest choice at or under
+    multigpu_default_tp. World sizes under 2 are dropped, so the list is empty when no
+    choice fits (one GPU), and the caller skips the test. The dtype list is empty for a
+    test added with dtypes=None.
+    """
+    from aiter import dtypes as aiter_dtypes
+
+    if n_gpu is None:
+        n_gpu = torch.cuda.device_count()
+    choices = args._mgpu_tp_choices
+    if args.tp:
+        tps = list(args.tp)
+    elif args.full:
+        tps = [tp for tp in choices if tp <= n_gpu]
+    else:
+        cap = multigpu_default_tp(gfx, n_gpu)
+        if args._mgpu_default_max_tp:
+            cap = min(cap, args._mgpu_default_max_tp)
+        tps = [tp for tp in choices if tp <= cap][-1:]
+    if args.dtype:
+        names = list(args.dtype)
+    elif args.full:
+        names = list(args._mgpu_dtypes)
+    else:
+        names = [args._mgpu_default_dtype] if args._mgpu_dtypes else []
+    return [tp for tp in tps if tp >= 2], [aiter_dtypes.d_dtypes[n] for n in names]
+
+
 def perftest(
     num_iters=101,
     num_warmup=2,

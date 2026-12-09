@@ -4,29 +4,31 @@
 """
 Unit test for fused AllReduce + RMSNorm + MXFP4 quantization.
 
-Two coverage modes:
-
-* CI smoke (default, ~2 min): runs ``CI_SHAPES`` (one shape per dispatch
-  path -- 1-stage, 2-stage, fallback) at ``stage=auto`` /
-  ``emit_bf16=False``, sweeping ``tp_size in [2, 4, 8]`` so every
-  production TP is covered. Every case runs with and without ``gemma_norm``,
-  and once more each with ``hadamard_rotate`` (bf16 side output on). Picked up automatically by
-  ``.github/scripts/aiter_test.sh`` which executes every multi-GPU test
-  with no flags. Pass ``-t N`` to restrict to a single TP for debugging.
-* Local full sweep (~50 min across TP=2/4/8): ``--full`` runs
-  ``FULL_SHAPES`` x stage=both x emit_bf16=[False, True], i.e. forces
-  both 1-stage and 2-stage kernels through every shape they support
-  in addition to the user-facing dispatcher path. ``--full`` also
-  sweeps ``tp_size in [2, 4, 8]`` unless ``-t N`` is set.
+Arguments:
+  default (CI smoke; CI runs the file with no flags)  one TP, the largest of
+      2/4/8 that fits (TP8 on gfx9 with 8 GPUs), bf16, ``CI_SHAPES`` (one shape
+      per dispatch path -- 1-stage, 2-stage, fallback) at ``stage=auto`` /
+      ``emit_bf16=False``: one process group. Every case runs with and without
+      ``gemma_norm``, and once more each with ``hadamard_rotate`` (bf16 side
+      output on; gfx950 only).
+  --full (local, ~50 min per dtype across TP=2/4/8)  every TP of 2/4/8 that
+      fits, bf16 and fp16, ``FULL_SHAPES`` (which holds every ``CI_SHAPES``
+      shape) x stage=both x emit_bf16=[False, True], i.e. forces both 1-stage
+      and 2-stage kernels through every shape they support in addition to the
+      user-facing dispatcher path. One process group per (TP, dtype, stage):
+      ``AITER_AR_1STAGE`` is fixed per process.
+  -t / -d / -s / --stage / --emit-bf16 given explicitly override the above
+  (--full ignores --stage and --emit-bf16). ``--stage both`` runs one process
+  group per stage.
 
 Examples:
-    # CI invocation (no flags), sweeps TP in [2, 4, 8]:
+    # CI invocation (no flags), one TP:
     python op_tests/multigpu_tests/test_fused_ar_rms_mxfp4_quant.py
 
-    # CI smoke at a single TP (debug):
-    python op_tests/multigpu_tests/test_fused_ar_rms_mxfp4_quant.py -t 8
+    # CI smoke at every production TP:
+    python op_tests/multigpu_tests/test_fused_ar_rms_mxfp4_quant.py -t 2 4 8
 
-    # Local dense sweep, all TPs:
+    # Local dense sweep, all TPs and dtypes:
     python op_tests/multigpu_tests/test_fused_ar_rms_mxfp4_quant.py --full
 
     # Single-shape single-mode debug:
@@ -44,7 +46,6 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from aiter import dtypes
 from aiter.dist.device_communicators.custom_all_reduce import (
     _validate_mxfp4_hidden_dim,
 )
@@ -58,7 +59,11 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import checkAllclose
+from aiter.test_common import (
+    add_multigpu_args,
+    checkAllclose,
+    resolve_multigpu_args,
+)
 from aiter.utility.fp4_utils import mxfp4_to_f32
 
 set_start_method("spawn", force=True)
@@ -437,6 +442,7 @@ FULL_SHAPES = [
     (32, 7168),  # 2-stage at TP=8 (32*7168*2 = 448 KiB <= 512 KiB)
     (56, 7168),  # fallback at TP=8 (56*7168*2 = 784 KiB > 512 KiB)
     (16, 4096),  # 2-stage (block_size=512, 16*4096*2 = 128 KiB)
+    (16, 7168),  # 2-stage (CI_SHAPES; 16*7168*2 = 224 KiB, 7168 % 8 == 0)
     (8, 8192),  # 1-stage (K == 8192 -> M <= 8)
     (32, 8192),  # 2-stage at TP=8 (block_size=1024, 32*8192*2 = 512 KiB)
     (64, 7168),  # fallback (64*7168*2 = 896 KiB > 512 KiB)
@@ -448,25 +454,13 @@ DEFAULT_SHAPES = CI_SHAPES
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Test fused AR+RMSNorm+MXFP4 quantization"
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
-        "-d",
-        "--dtype",
-        type=str,
-        choices=["fp16", "bf16"],
-        default="bf16",
-    )
-    parser.add_argument(
-        "-t",
-        "--tp-size",
-        type=int,
-        default=None,
-        help=(
-            "Tensor-parallel world size. When unset, the test sweeps "
-            "tp_size in [2, 4, 8] so the CI smoke covers every production "
-            "TP. Set explicitly (e.g. -t 8) for single-TP debugging."
-        ),
+    add_multigpu_args(
+        parser,
+        tp_choices=(2, 4, 8),
+        dtypes=("bf16", "fp16"),
+        tp_flags=("-t", "--tp-size"),
     )
     parser.add_argument(
         "-s",
@@ -496,17 +490,6 @@ def main():
         ),
     )
     parser.add_argument(
-        "--full",
-        action="store_true",
-        help=(
-            "Run the dense local coverage matrix: FULL_SHAPES x stage=both x "
-            "emit_bf16=[False, True]. Intended for local validation; the CI "
-            "lane keeps the smoke defaults (CI_SHAPES x stage=auto x "
-            "emit_bf16=False) to stay under ~1 minute. Both lanes run every "
-            "case with and without gemma_norm."
-        ),
-    )
-    parser.add_argument(
         "--skip-python-check",
         action="store_true",
         help="Skip the non-distributed hidden-dim validation test.",
@@ -516,7 +499,7 @@ def main():
     if not args.skip_python_check:
         test_mxfp4_hidden_dim_validation_python_check()
 
-    dtype = dtypes.d_dtypes[args.dtype]
+    tps, dts = resolve_multigpu_args(args)
 
     if args.full:
         shapes = args.shape if args.shape is not None else FULL_SHAPES
@@ -533,13 +516,13 @@ def main():
 
     # Every lane covers the Gemma (1 + w) weight path as well as the plain one.
     gemma_norm_values = [False, True]
-    tp_sizes = [args.tp_size] if args.tp_size is not None else [2, 4, 8]
-    element_size = torch.tensor([], dtype=dtype).element_size()
 
-    # One TP group per (tp_size, stage_override): AITER_AR_1STAGE is fixed per
-    # process, while shapes and emit_bf16 are swept inside the group.
+    # One TP group per (tp_size, dtype, stage_override): AITER_AR_1STAGE is fixed
+    # per process, while shapes and emit_bf16 are swept inside the group. The
+    # default run has one of each, so one group.
     rows = []
-    for tp_size, stage_override in itertools.product(tp_sizes, stage_overrides):
+    for tp_size, dtype, stage_override in itertools.product(tps, dts, stage_overrides):
+        element_size = torch.tensor([], dtype=dtype).element_size()
         cases = [
             {
                 "shape": shape,

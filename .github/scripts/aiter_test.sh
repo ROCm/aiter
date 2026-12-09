@@ -78,7 +78,26 @@ skip_tests=(
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
     "op_tests/multigpu_tests/flydsl_allreduce_bench.py"
     "op_tests/multigpu_tests/bench_fused_ar_rms_gemma.py"
+    # Correctness tests of process-group and capture control logic: each scenario needs a
+    # fresh process group, so they start many (capture_registration 29, graph_buffer_reuse
+    # 9, reuse_identical_rank_groups 15, init_dist_env 5). Run them locally when changing
+    # aiter/dist/ or the custom all-reduce capture path, e.g.
+    # python3 op_tests/multigpu_tests/test_custom_allreduce_capture_registration.py
+    "op_tests/multigpu_tests/test_custom_allreduce_capture_registration.py"
+    "op_tests/multigpu_tests/test_custom_allreduce_graph_buffer_reuse.py"
+    "op_tests/multigpu_tests/test_reuse_identical_rank_groups.py"
+    "op_tests/multigpu_tests/test_init_dist_env.py"
+    # MegaMoE V2 routes suite: three torchrun launches, one per network. Run manually on
+    # 8 gfx950 GPUs with mori installed:
+    # torchrun --standalone --nproc_per_node=8 op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes
+    # (then add --network v41_flash, and --network v41_flash --quant a4w4)
+    "op_tests/multigpu_tests/test_mega_moe_v2.py"
 )
+# Every other multi-GPU test runs at its defaults: one world size, one dtype, one process
+# group per file (aiter.test_common.add_multigpu_args). Do not pass --full or a list of
+# world sizes from this script; the job runs the files one after another under a
+# 120-minute step timeout. The PR author runs --full and pastes its result in the PR
+# description.
 
 # When AITER_TEST is set, files are already the exact list for this shard (from artifact).
 # Multi-GPU tests should always run all files without sharding.
@@ -248,82 +267,6 @@ for file in "${sharded_files[@]}"; do
                     exec torchrun --standalone --nproc_per_node=8 "$test_file" \
                         --models m3 glm5 --modes ag_rs --tokens 64 256 --routes random \
                         --seeds 0
-                '
-                _ "$file"
-            )
-            ;;
-        op_tests/multigpu_tests/test_mega_moe_v2.py)
-            {
-                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) on 8 GPUs when supported"
-            } | tee -a latest_test.log
-            # The staged, small-input and large-input routes as production builds
-            # them: accuracy against the fp32 reference and the staged route, layer
-            # rebinding, CUDA graph replay. Needs an 8-XCD gfx950 and mori.
-            test_cmd=(
-                timeout 60m
-                bash -c '
-                    set -euo pipefail
-                    test_file=$1
-                    arch=$(python3 -c \
-                        "from aiter.jit.utils.chip_info import get_gfx; print(get_gfx())")
-                    ngpu=$(python3 -c "import torch; print(torch.cuda.device_count())")
-                    if [[ "$arch" != "gfx950" || "$ngpu" -lt 8 ]]; then
-                        echo "Skipping $test_file: requires 8 gfx950 GPUs, got $ngpu x $arch"
-                        exit 0
-                    fi
-                    if ! python3 -c "import mori" 2>/dev/null; then
-                        echo "Skipping $test_file: mori is not installed"
-                        exit 0
-                    fi
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
-                        --network v41_flash
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
-                        --network v41_flash --quant a4w4
-                '
-                _ "$file"
-            )
-            ;;
-        op_tests/multigpu_tests/test_attention_a2a.py)
-            {
-                echo "Running fused A2A at world sizes 2/4/8 with heads 8 and 40"
-            } | tee -a latest_test.log
-            # The default would only run ws2 / heads 8. The test spawns its own
-            # per-rank processes, so plain python3 rather than torchrun. The
-            # second pass forces the fine-grained IPC buffers that "auto"
-            # picks on PCIe hosts, so an xGMI runner still covers that path.
-            test_cmd=(
-                timeout 60m
-                bash -c '
-                    set -euo pipefail
-                    python3 "$1" -w 2 4 8 --heads 8 40
-                    python3 "$1" -w 2 4 8 --heads 8 --sequences 1184 \
-                        --inbox-memory finegrained
-                '
-                _ "$file"
-            )
-            ;;
-        op_tests/multigpu_tests/test_custom_allreduce.py|op_tests/multigpu_tests/test_custom_allgatherv.py)
-            {
-                echo "Running $file at its default group size, then at 6 ranks when available"
-            } | tee -a latest_test.log
-            # 6 ranks has no gather / scatter kernels (NCCL fallback) and a
-            # one-stage all-reduce whose 512 threads do not split evenly.
-            test_cmd=(
-                timeout 60m
-                bash -c '
-                    set -euo pipefail
-                    test_file=$1
-                    python3 "$test_file"
-                    ngpu=$(python3 -c "import torch; print(torch.cuda.device_count())")
-                    if [[ "$ngpu" -lt 6 ]]; then
-                        echo "Skipping the 6-rank pass of $test_file: $ngpu GPUs"
-                        exit 0
-                    fi
-                    case "$test_file" in
-                        *test_custom_allreduce.py) exec python3 "$test_file" -t 6 --regression ;;
-                        *) exec python3 "$test_file" -t 6 ;;
-                    esac
                 '
                 _ "$file"
             )

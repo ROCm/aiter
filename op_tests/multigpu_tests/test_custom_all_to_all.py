@@ -11,6 +11,13 @@ transpose. Each op runs many times in a row with new data on the same buffer
 (race on the reused buffer), from a captured graph, and with the producer writing
 straight into the registered buffer.
 
+Arguments (script):
+  default  one world size, the largest of 2/4 that fits (4 with 4 or more GPUs), no
+           timing: one process group (what CI runs).
+  --full   every world size of 2 and 4 that fits, one process group each.
+  -n given explicitly overrides the above (pytest also runs 8 ranks); --perf adds
+  the MXFP8 timing at --tokens.
+
 Usage:
     pytest op_tests/multigpu_tests/test_custom_all_to_all.py
     python op_tests/multigpu_tests/test_custom_all_to_all.py -n 4 --perf
@@ -27,7 +34,11 @@ import torch.multiprocessing as mp
 
 from aiter import logger
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.test_common import ensure_spawn_method
+from aiter.test_common import (
+    add_multigpu_args,
+    ensure_spawn_method,
+    resolve_multigpu_args,
+)
 
 SUPPORTED_GFX = ["gfx942", "gfx950"]
 ITERS = 12
@@ -445,8 +456,12 @@ def test_custom_all_to_all(world):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-n", "--world-size", type=int, nargs="+", default=[2, 4])
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    add_multigpu_args(
+        parser, tp_choices=(2, 4), dtypes=None, tp_flags=("-n", "--world-size")
+    )
     parser.add_argument(
         "--perf", action="store_true", help="also time the MXFP8 exchange"
     )
@@ -455,8 +470,9 @@ def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         logger.info("gfx %s not supported, nothing to run", get_gfx_runtime())
         return
+    tps, _ = resolve_multigpu_args(args)
     frames = []
-    for world in args.world_size:
+    for world in tps:
         perf = _run(world, args.tokens if args.perf else ())
         logger.info("world size %d: correctness passed", world)
         if perf:

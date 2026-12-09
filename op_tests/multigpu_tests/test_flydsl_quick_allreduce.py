@@ -124,8 +124,22 @@ The kernels see a flat payload, so the derived shapes use one width, 4096,
 whose rows land exactly on every policy and ladder boundary.
 FlyQuickAllReduce runs on gfx942/gfx950 at TP in {2, 4, 8}; ``main()`` fails on
 an unsupported arch, and on a world size that is named with ``--tp`` but has
-fewer GPUs than ranks. The default sweep skips the world sizes that do not fit,
-and fails if none does.
+fewer GPUs than ranks. ``--full`` skips the world sizes that do not fit, and
+fails if none does.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 8} that fits (8 on an 8-GPU gfx9 machine), and bf16, the only dtype:
+every verify sweep above, plain and fused, both schedules, at that world size.
+Rows pinned to another world size (e.g. the TP8 divisor rows) run only when
+that world size does. ``--full`` runs every world size in {2, 4, 8} that fits
+on the visible GPUs. ``--tp`` names world sizes instead. ``--extended`` is
+separate and adds to either run.
+
+    python3 test_flydsl_quick_allreduce.py              # TP8, bf16
+    python3 test_flydsl_quick_allreduce.py --full       # TP 2, 4, 8
+    python3 test_flydsl_quick_allreduce.py --tp 4 -a mesh --operation ar
 """
 
 from __future__ import annotations
@@ -165,7 +179,12 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    resolve_multigpu_args,
+)
 
 set_start_method("spawn", force=True)
 
@@ -4800,22 +4819,14 @@ def main():
         formatter_class=argparse.RawTextHelpFormatter,
         description=__doc__,
     )
-    parser.add_argument(
-        "-d",
-        "--dtype",
-        type=dtypes.str2Dtype,
-        nargs="*",
-        default=[dtypes.d_dtypes["bf16"]],
-        help="Payload dtype (bf16 only).\n    e.g.: -d bf16",
-    )
-    parser.add_argument(
-        "--tp",
-        type=int,
-        nargs="*",
-        default=None,
-        help="World sizes to sweep (2, 4, 8). Default all, skipping sizes with\n"
-        "fewer visible GPUs. A size that is named but cannot run is an error.\n"
-        "    e.g.: --tp 8",
+    # --tp, -d/--dtype (bf16 only) and --full. A world size that is named but
+    # cannot run is an error.
+    add_multigpu_args(
+        parser,
+        tp_choices=SUPPORTED_WORLDS,
+        dtypes=("bf16",),
+        tp_flags=("--tp",),
+        dtype_flags=("-d", "--dtype"),
     )
     parser.add_argument(
         "-a",
@@ -4831,7 +4842,7 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=None,
-        help="(tokens, hidden) pairs for the shipping sweep, at every TP.\n"
+        help="(tokens, hidden) pairs for the shipping sweep, at each TP run.\n"
         "Default: derived from the dispatch policy, one payload per kernel\n"
         "production selects on this host.\n"
         "    e.g.: -s 512,5120 9216,5120",
@@ -4897,16 +4908,16 @@ def main():
     _TIMING = (args.reps, args.rounds)
     _BASELINES = args.baselines
 
+    # The default run takes one world size (the largest that fits), --full every
+    # supported one that fits, and --tp the ones named.
+    tps, dts = resolve_multigpu_args(args, n_gpu=n_gpu)
     tps = fab.select_world_sizes(
-        args.tp or list(SUPPORTED_WORLDS),
+        args.tp or tps,
         explicit=bool(args.tp),
         n_gpu=n_gpu,
         supported=SUPPORTED_WORLDS,
     )
     algos = args.algorithm
-    dts = [d for d in args.dtype if d == dtypes.bf16]
-    if len(dts) != len(args.dtype):
-        aiter.logger.warning("FlyQuickAllReduce payload is bf16; skipping others")
 
     if args.mnk is not None:
         for mnk in args.mnk:

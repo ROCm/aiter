@@ -384,6 +384,62 @@ Exception: test code, CLI tools, or one-shot scripts where a hang is detectable 
 
 ---
 
+### M — Multi-GPU Tests
+_"One process group per world size, dtype and scenario — and CI pays for every one of them."_
+
+**M1 — A multi-GPU test's default run starts more than one process group** 🔴/⚠️
+CI runs every file under `op_tests/multigpu_tests/` one after another, at its default arguments, in one 8-GPU job with a 120-minute step timeout. Each process group costs seconds: spawn the ranks, import aiter, build the groups and the custom all-reduce IPC buffers. Tests that start one group per world size, dtype or scenario pushed that job past its timeout on every run of 2026-12-07 and 2026-12-08. All 13 runs stopped at 120.2 min, and the files after `test_fused_ar_rms_per_group_quant.py` never ran.
+Real examples:
+- aiter#5799 (`test_custom_allreduce_capture_registration.py`) starts 29 groups: TP 2/3/4/8 × 9 scenarios, one Pool each.
+- aiter#5461 (`test_flydsl_one_shot_allreduce.py`) starts 27: one Pool per sub-test, × TP 2/4/8.
+- aiter#7469 made CI run `test_attention_a2a.py` twice with `-w 2 4 8`, which overrode the file's default; the file went from 12.6 to 24.4 min.
+
+The convention, in `aiter/test_common.py`:
+- Parse with `add_multigpu_args(parser, tp_choices=..., dtypes=...)` and read the result with `tps, dtypes = resolve_multigpu_args(args)`.
+- The default run uses one world size and one dtype. The world size is 8 on gfx9 and 4 on gfx1250, capped at the GPU count. Every case of the default run runs inside ONE process group: the worker loops over the cases, as the worker of `test_fused_ar_rms_lamport.py` does.
+- `--full` runs every world size, dtype and scenario, and may start one group per combination.
+- CI never passes `--full` or a list of world sizes.
+
+**Evidence:** `$WORK/mgpu_tests.txt` lists, for each changed file:
+- whether it uses the helper;
+- its dist-init call sites;
+- every process launch of the default run, with the loops around it. A launch is marked `+` when this PR wrote it or a loop around it, and `pre-existing` otherwise. A loop over a name bound from `resolve_multigpu_args` is marked one-item.
+
+It also lists the lines this diff adds to `.github/scripts/aiter_test.sh` for multi-GPU tests.
+
+Fire 🔴 when:
+- (a) a test file this PR **adds** has more than one launch in its default run, or a launch inside a loop that is not marked one-item;
+- (b) this PR adds such a launch or loop (`+`) to an existing file;
+- (c) this PR makes CI pass `--full`, pass a list of world sizes, or run the same multi-GPU file a second time.
+
+Fire ⚠️ when a test file this PR adds does not use `add_multigpu_args` / `resolve_multigpu_args`, or hardcodes its world sizes or dtypes instead.
+
+FP self-check:
+- `pre-existing` launches and loops belong to a legacy file that has not been migrated yet. They are not this PR's violation, so do not fire; mention them once at most, as non-blocking.
+- A launch marked `[--full only]` is not in CI's run.
+- The collector already drops a `Process(...)` per rank inside `for rank in range(world_size)`.
+- A test launched by `torchrun` starts one group per process by construction, so it shows no launch. Judge its CI invocation instead.
+- A control-plane test whose subject is group creation itself (`test_init_dist_env.py`, `test_reuse_identical_rank_groups.py`) may need several groups. Fire ⚠️ only, and ask whether CI needs every scenario.
+
+→ `🔴 M1: [file] default run starts [N] process groups ([launch] in [loop]) — run every default case in one group and move the [world-size/dtype/scenario] sweep behind --full (add_multigpu_args / resolve_multigpu_args)`
+→ `⚠️ M1: [file] parses its own world sizes/dtypes — use add_multigpu_args / resolve_multigpu_args from aiter/test_common.py`
+
+**M2 — No `--full` result in the PR description for a changed multi-GPU test** 🔴
+CI runs only the default run of each multi-GPU test (M1). Nobody else runs the full sweep, so the author has to run it, and the PR description is where that run is kept. Without it, the cases CI skips are unverified for this change, and the next PR touching the test has no baseline.
+Trigger: the PR adds or changes a file under `op_tests/multigpu_tests/` (family `multigpu-test`) that has a `--full` mode. `$WORK/mgpu_tests.txt` says `full mode: ... M2 applies` for such a file. M1 requires a new test to have one.
+A legacy file with `full mode: none` has not been migrated yet. Its default run is its whole sweep and CI runs it, so M2 does not apply to that file; do not fire.
+Check: `$WORK/mgpu_tests.txt` lists every line of the description that mentions `--full`. Fire when:
+- no line mentions `--full`;
+- the lines show the command but no result: a summary table, pass/fail per case, or the tail of the log;
+- the result is for a different file than the one this PR changes;
+- the run does not name the GPU and the world sizes it used, or was taken on a different arch than the change targets. A gfx1250-only path measured on gfx950 says nothing.
+
+An example of the shape to ask for is aiter#8899's description: `test_fused_ar_rms_lamport.py -t 2 4` at the default sizes, bf16 and per-token FP8, on MI450X. It reports 156 cells with bitdiff 0 and error 0, plus the mixed sequence at 2 and 4 ranks.
+FP self-check: a change that does not touch what the test runs (a comment, a docstring, a log string) needs no new full run. Say so instead of firing.
+→ `🔴 M2: no --full result for [file] in the PR description — run python3 [file] --full on [arch] and paste the command, the GPU, the world sizes and the result table`
+
+---
+
 ### Performance Evidence (always check)
 
 **P1 — Perf PR without benchmark numbers** ⚠️

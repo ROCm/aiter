@@ -38,6 +38,14 @@ index, so a rank that made a different number of calls would compare tags
 against a different call's and the merge would wait forever. That failure mode
 is why the parent enforces a deadline instead of joining indefinitely: a desync
 has to come back as a failed test and not as a wedged CI job.
+
+Arguments (script; pytest runs every case in ``CASES``):
+  default  the last case of ``CASES`` at the largest world size that fits, (world 4,
+           4 index heads) with 4 or more GPUs: one process group (what CI runs).
+  --full   every case of ``CASES`` whose world size fits, one process group each.
+  -w / -H given explicitly run every case of ``CASES`` they match (-H alone: at
+  every world size).
+  Example: python3 op_tests/multigpu_tests/test_msa_block_select_cp.py -w 2 -H 2 4
 """
 
 import argparse
@@ -65,6 +73,7 @@ from aiter.ops.msa_block_select import (
     pa_sparse_block_topk_cp,
     topk_cp_candidate_numel,
 )
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 BLOCK_SIZE = 128
 HEAD_DIM = 128
@@ -375,6 +384,7 @@ def _skip_reason(world: int) -> str | None:
 # with SPARSE_TOPK=16 stops at 4 ranks. num_idx_heads is the model's whole count
 # and the score kernel is built for 1, 2 and 4 of them.
 CASES = [(2, 2), (2, 4), (4, 4)]
+WORLDS = (2, 4)
 BATCHES = [16, 32, 64, 128, 64, 16, 128]
 CTXS = [16384, 32768, 65536, 131072]
 
@@ -393,27 +403,37 @@ except ImportError:
     pass
 
 
+def _cases(worlds, heads, every):
+    """The cases of ``CASES`` at ``worlds`` and ``heads`` (None: any). Only the last
+    one unless ``every``: the default run starts one process group."""
+    cases = [(w, h) for w, h in CASES if w in worlds and (heads is None or h in heads)]
+    return cases if every else cases[-1:]
+
+
 if __name__ == "__main__":
     mp.set_start_method("spawn", force=True)
     parser = argparse.ArgumentParser(
-        description="Multi-rank correctness for the CP block selector"
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("-w", "--world", type=int, nargs="*", default=None)
+    add_multigpu_args(
+        parser, tp_choices=WORLDS, dtypes=None, tp_flags=("-w", "--world")
+    )
     parser.add_argument("-H", "--num_idx_heads", type=int, nargs="*", default=None)
     parser.add_argument("-c", "--ctx", type=int, nargs="*", default=CTXS)
     parser.add_argument("-b", "--batches", type=int, nargs="*", default=BATCHES)
     args = parser.parse_args()
 
-    cases = [
-        (w, h)
-        for (w, h) in CASES
-        if (args.world is None or w in args.world)
-        and (args.num_idx_heads is None or h in args.num_idx_heads)
-    ]
-    if not cases:
+    tps, _ = resolve_multigpu_args(args)
+    if args.num_idx_heads is not None and args.tp is None:
+        tps = list(WORLDS)  # -H alone filters every case, as it always did
+    if not tps:
+        print(f"skipping: needs {min(WORLDS)} GPUs, got {torch.cuda.device_count()}")
+        sys.exit(0)
+    every = args.full or args.tp is not None or args.num_idx_heads is not None
+    if not _cases(tps, args.num_idx_heads, every):
         sys.exit("no built (world, num_idx_heads) case matches the given filters")
 
-    for world, num_idx_heads in cases:
+    for world, num_idx_heads in _cases(tps, args.num_idx_heads, every):
         reason = _skip_reason(world)
         if reason:
             print(f"skipping world={world} H={num_idx_heads}: {reason}")

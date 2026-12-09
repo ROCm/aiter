@@ -30,6 +30,14 @@ does not keep the bits of x + y then all_reduce.
 
 Timing: a CUDA graph of CALLS calls is replayed REPLAYS times; median per rank,
 slowest rank reported (CALLS = 43, the MoE layers of a DeepSeek-V4.1 step).
+
+Arguments:
+  default  one TP, the largest that fits (TP8 on gfx9, TP4 on gfx1250), bf16, the
+           default -m / -n sizes: one process group (what CI runs).
+  --full   every TP that fits (2/4/8 on gfx9, 2/4 on gfx1250) and bf16 and fp16,
+           one process group per (dtype, TP).
+  -t / -d given explicitly override the above.
+  Example: python3 op_tests/multigpu_tests/test_ar_add_lamport.py -t 2 4 -d bf16 fp16
 """
 
 import argparse
@@ -43,7 +51,6 @@ import torch
 import torch.distributed as dist
 
 import aiter
-from aiter import dtypes
 from aiter.dist.communication_op import (
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_all_reduce_add,
@@ -61,6 +68,7 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 GFX9 = ["gfx942", "gfx950"]
 SUPPORTED_GFX = GFX9 + ["gfx1250"]
@@ -422,13 +430,13 @@ def main():
     gfx9 = gfx in GFX9
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="tensor_model_parallel_all_reduce_add vs the other routes",
+        description=__doc__,
+    )
+    add_multigpu_args(
+        parser, tp_choices=(2, 4, 8) if gfx9 else (2, 4), dtypes=("bf16", "fp16")
     )
     # gfx9 defaults: the lamport one-shot / two-shot ranges at TP2/4/8 and
     # sizes past them (the fallback), on the hidden sizes of the swept models
-    parser.add_argument(
-        "-t", "--tp", type=int, nargs="*", default=[2, 4, 8] if gfx9 else [2, 4]
-    )
     parser.add_argument(
         "-m",
         type=int,
@@ -443,20 +451,18 @@ def main():
         "-n", type=int, nargs="*", default=[4096, 5120, 7168] if gfx9 else [5120]
     )
     parser.add_argument(
-        "-d", "--dtype", type=dtypes.str2Dtype, nargs="*", default=[dtypes.bf16]
-    )
-    parser.add_argument(
         "--gluon-pr-dir",
         default="",
         help="directory with PR #7488's Gluon all-reduce as gluon_ar_add.py",
     )
     args = parser.parse_args()
     ngpus = torch.cuda.device_count()
+    tps, dts = resolve_multigpu_args(args)
 
     set_start_method("spawn", force=True)
-    for dtype in args.dtype:
+    for dtype in dts:
         rows, mixed = [], []
-        for tp in args.tp:
+        for tp in tps:
             if tp > ngpus:
                 aiter.logger.warning("tp%d needs %d GPUs, have %d", tp, tp, ngpus)
                 continue
