@@ -10,7 +10,9 @@ Run with unittest (or pytest) on a CPU-only checkout.
 
 import ast
 import contextlib
+import contextvars
 import enum
+import functools
 import inspect
 import math
 import os
@@ -120,7 +122,7 @@ class Tensor:
         return math.prod(self.shape)
 
 
-def _load_host_functions(scope, tree=TREE):
+def _load_host_functions(scope, tree=TREE, *, extra_names=()):
     names = {
         "_MoePlan",
         "_resolve_quant_dtypes",
@@ -130,7 +132,18 @@ def _load_host_functions(scope, tree=TREE):
         "_fused_moe_impl",
         "_op_or_eager_body",
     }
-    nodes = [n for n in tree.body if getattr(n, "name", None) in names]
+    names.update(extra_names)
+    nodes = [
+        n
+        for n in tree.body
+        if getattr(n, "name", None) in names
+        or (
+            isinstance(n, ast.Assign)
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name)
+            and n.targets[0].id in names
+        )
+    ]
     assert len(nodes) == len(names)
     module = ast.Module(
         body=[
@@ -608,6 +621,186 @@ class PlanCacheTests(unittest.TestCase):
         self.assertTrue(final.is_contiguous())
         self.assertEqual(hidden.copies, 1)
         self.assertEqual(self.events, ["metadata", "overlap"])
+
+    def test_staged_fallback_uses_source_resolver_and_never_caches_a_plan(self):
+        self.scope.update(contextvars=contextvars, functools=functools)
+        _load_host_functions(
+            self.scope, extra_names=("_staged_lookup", "_staged_2stage_cfgs")
+        )
+        whole = types.SimpleNamespace(**(vars(self.metadata) | {"full_impl": object()}))
+        lookup = mock.Mock(return_value=whole)
+
+        def uncached_lookup(*args, **kwargs):
+            self.assertTrue(self.scope["_staged_lookup"].get())
+            return self.metadata
+
+        uncached = mock.Mock(side_effect=uncached_lookup)
+        run = mock.Mock(return_value=self.inputs["hidden_states"])
+        cache = mock.MagicMock()
+        cache.get.side_effect = AssertionError("staged call read the plan cache")
+        cache.__len__.side_effect = AssertionError("staged call reached cache storage")
+        cache.__setitem__.side_effect = AssertionError("staged call stored a plan")
+        self.scope.update(
+            get_2stage_cfgs=lookup,
+            _get_2stage_cfgs_uncached=uncached,
+            _fused_moe_run=run,
+            _MOE_PLANS=cache,
+        )
+        transform = mock.Mock(side_effect=lambda metadata: metadata)
+        override = object()
+        for check in ("0", "1"):
+            with mock.patch.dict(os.environ, {"AITER_MOE_PLAN_CHECK": check}):
+                self.call(_stage2_override=override, _metadata_transform=transform)
+            plan = run.call_args.args[0]
+            self.assertIs(plan.metadata, self.metadata)
+            self.assertEqual(
+                lookup.call_args, mock.call(*plan.cfg_args, **plan.cfg_kwargs)
+            )
+            self.assertEqual(uncached.call_args, lookup.call_args)
+            self.assertIs(run.call_args.kwargs["_stage2_override"], override)
+            self.assertFalse(self.scope["_staged_lookup"].get())
+        self.assertEqual(lookup.call_count, 2)
+        self.assertEqual(uncached.call_count, 1)  # the source helper has its own LRU
+        self.assertEqual(transform.call_args_list, [mock.call(self.metadata)] * 2)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(cache.mock_calls, [])
+
+        # A row with no staged alternative must stop before execution, without
+        # recursively retrying the staged resolver or leaving its context set.
+        self.scope["_staged_2stage_cfgs"].cache_clear()
+        uncached.side_effect = None
+        uncached.return_value = whole
+        with self.assertRaisesRegex(RuntimeError, "requires a two-stage MoE config"):
+            self.call(_stage2_override=override)
+        self.assertEqual(uncached.call_count, 2)
+        self.assertEqual(run.call_count, 2)
+        self.assertFalse(self.scope["_staged_lookup"].get())
+        self.assertEqual(cache.mock_calls, [])
+
+    def test_unsorted_routes_recheck_runtime_guards_and_forward_extra_arguments(self):
+        _, base_plan = self.seed()
+        _load_host_functions(self.scope, extra_names=("_fused_moe_run",))
+
+        def stage1():
+            return None
+
+        metadata = types.SimpleNamespace(
+            **(
+                vars(self.metadata)
+                | {
+                    "stage1": functools.partial(stage1, kernelName1="unsorted"),
+                    "stage2": functools.partial(stage1, kernelName2="atomic"),
+                    "output_aux": True,
+                    "ksplit": 0,
+                }
+            )
+        )
+        plan = base_plan._replace(
+            metadata=metadata,
+            stage1_func=stage1,
+            M=2,
+            topk=2,
+            global_E=4,
+            quant_type=Quant.per_1x32,
+            q_dtype_w="fp4",
+        )
+        unsorted = mock.Mock(return_value=tuple(object() for _ in range(5)))
+        sorted_routes = mock.Mock(return_value=tuple(object() for _ in range(7)))
+        native = mock.Mock(return_value=object())
+        self.scope.update(
+            _stage2_runtime_uses_route_reduce=mock.Mock(return_value=False),
+            _is_flydsl_stage2=lambda stage: False,
+            _mxfp4_a4w4_stage1_fw=stage1,
+            _parse_mxfp4_g1_kname=mock.Mock(return_value={"unsorted": True}),
+            _is_mxmoe_opus_metadata=mock.Mock(return_value=False),
+            parse_g2_kname_any=mock.Mock(return_value={"atomic": True, "v2": True}),
+            stage2_uses_route_reduce=lambda stage: False,
+            match_presorted_moe=lambda *a, **kw: None,
+            moev2_sort=types.SimpleNamespace(
+                unsorted_routes=unsorted, moe_sorting=sorted_routes
+            ),
+            _opus_a8w4=types.SimpleNamespace(
+                check_route_bucket_metadata=lambda *a: None
+            ),
+            logger=None,
+            fused_moe_2stages=native,
+            _return_output=lambda result, output: result,
+        )
+        self.scope["dtypes"].i32 = "i32"
+        self.scope["dtypes"].fp32 = "fp32"
+        ids = Tensor((2, 2))
+        ids.dtype = "i32"
+        weights = Tensor((2, 2))
+        weights.dtype = "fp32"
+        bound = inspect.signature(self.scope["_fused_moe_impl"]).bind(**self.inputs)
+        bound.apply_defaults()
+        run_signature = inspect.signature(self.scope["_fused_moe_run"])
+        inputs = {
+            key: value
+            for key, value in bound.arguments.items()
+            if key in run_signature.parameters
+        }
+        extras = {"caller_arg": object()}
+        inputs.update(
+            plan=plan, topk_ids=ids, topk_weight=weights, _stage1_extra_args=extras
+        )
+        run = self.scope["_fused_moe_run"]
+        self.assertIs(run(**inputs), native.return_value)
+        unsorted.assert_called_once_with(
+            ids, plan.model_dim, plan.dtype, inputs["output"]
+        )
+        sorted_routes.assert_not_called()
+        self.assertEqual(
+            native.call_args.kwargs["_stage1_extra_args"],
+            extras
+            | {"topk_weights": weights, "sorted_weights_out": unsorted.return_value[1]},
+        )
+        self.assertIs(native.call_args.kwargs["m_indices"], unsorted.return_value[0])
+        self.assertIs(native.call_args.kwargs["topk_ids"], ids)
+        self.assertEqual(set(extras), {"caller_arg"})
+
+        # Change one runtime constraint at a time on the same plan. Each must
+        # use ordinary sorting and preserve the caller's stage arguments.
+        cases = [
+            (plan, "stage1_func", object()),
+            (plan, "M", 3),
+            (ids, "dtype", "i64"),
+            (weights, "dtype", "bf16"),
+            (ids, "_contiguous", False),
+            (weights, "_contiguous", False),
+            (self.scope["_parse_mxfp4_g1_kname"], "return_value", {"unsorted": False}),
+            (
+                self.scope["parse_g2_kname_any"],
+                "return_value",
+                {"atomic": False, "v2": True},
+            ),
+            (self.scope["_is_mxmoe_opus_metadata"], "return_value", True),
+            (self.scope["_stage2_runtime_uses_route_reduce"], "return_value", True),
+        ]
+        for target, field, value in cases:
+            with self.subTest(field=field, value=value):
+                unsorted.reset_mock()
+                sorted_routes.reset_mock()
+                if target is plan:
+                    run(**(inputs | {"plan": plan._replace(**{field: value})}))
+                else:
+                    original = getattr(target, field)
+                    setattr(target, field, value)
+                    try:
+                        run(**inputs)
+                    finally:
+                        setattr(target, field, original)
+                unsorted.assert_not_called()
+                sorted_routes.assert_called_once()
+                self.assertIs(native.call_args.kwargs["_stage1_extra_args"], extras)
+        for field in ("expert_mask", "num_local_tokens"):
+            with self.subTest(field=field):
+                unsorted.reset_mock()
+                sorted_routes.reset_mock()
+                run(**(inputs | {field: object()}))
+                unsorted.assert_not_called()
+                sorted_routes.assert_called_once()
+                self.assertIs(native.call_args.kwargs["_stage1_extra_args"], extras)
 
     def test_profiler_wraps_only_the_selected_direct_body_when_enabled(self):
         events = []
