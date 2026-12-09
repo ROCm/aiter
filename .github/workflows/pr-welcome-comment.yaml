@@ -1,7 +1,7 @@
 name: PR Welcome Comment
 
 on:
-  pull_request_target:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     branches: [main]
     types: [opened, reopened]
 
@@ -12,7 +12,7 @@ jobs:
   comment:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/github-script@v9
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             await github.rest.issues.createComment({
@@ -25,15 +25,16 @@ jobs:
             - ✅ Pre-checks (submodule verification, code formatting)
             - ✅ Lightweight PR hygiene checks
 
-            **🚦 Update: Heavy CI review gate:**
-            - 🔒 GPU-heavy PR CI is gated on the current PR review state.
-            - ⏸️ Before the latest revision is approved, heavy workflows such as \`Aiter Test\`, \`Triton Test\`, \`Flash Attention Integration\`, and \`OPUS Test\` stop at the CI gate and do not consume GPU runners.
-            - ▶️ After a non-author approves the current revision, the approval event can start the gated heavy workflows.
-            - 🔁 Pushing a new commit invalidates the previous approval for CI purposes; the latest revision needs approval again before heavy CI runs.
-            - 🏷️ \`ci:*\` labels select which extra tests to run, but labels do not bypass the review gate.
+            **🚦 Heavy CI \`run-ci\` gate:**
+            - 🔒 GPU-heavy PR CI is gated by the \`run-ci\` label.
+            - ⏸️ Before \`run-ci\` is approved for the current revision, heavy workflows such as \`Aiter Test\`, \`Triton Test\`, \`Flash Attention Integration\`, and \`OPUS Test\` stop at the CI gate and do not consume GPU runners.
+            - ▶️ TEAM_AITER members can apply \`run-ci\` to their own PRs or someone else's PR; write-access users outside TEAM_AITER can apply it only to someone else's PR.
+            - 🔁 A \`run-ci\` label applied by TEAM_AITER carries forward to new commits when the pusher is the PR author or TEAM_AITER. A \`run-ci\` label applied by a non-TEAM_AITER write user is valid only for the current commit.
+            - 🏷️ In the gated heavy workflows above, \`ci:*\` labels select which test suites to include after the \`run-ci\` gate passes; they do not authorize CI by themselves.
             - ✅ Pushes to \`main\`, scheduled runs, and manually dispatched workflows keep their normal behavior.
 
             **Extended tests (opt-in via labels):**
+            These labels describe what to run, not who may run it. Gated workflows require \`run-ci\` approval before their GPU jobs start.
 
             | Label | Tests |
             |-------|-------|

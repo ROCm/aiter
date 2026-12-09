@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 
-# Decide whether expensive PR CI should run under a review gate.
+# Decide whether expensive PR CI should run under a run-ci label gate.
 # Non-PR events keep their existing behavior. For PR events, this reports
-# whether the PR's current head has a valid approval from someone other than
-# the PR author. Dismissed, stale, or superseded reviews must not authorize
-# unrelated heavy CI workflows. Labels can select test tiers in workflow
-# conditions, but they do not authorize GPU-heavy CI by themselves.
+# whether the PR's current head has a valid run-ci label applied by an
+# authorized approver. Other ci:* labels can select test tiers, but they do not
+# authorize GPU-heavy CI by themselves.
 
 set -euo pipefail
 
@@ -16,6 +15,7 @@ EVENT_PATH="${GITHUB_EVENT_PATH:-}"
 REPO="${GITHUB_REPOSITORY:-}"
 RUN_ID="${GITHUB_RUN_ID:-}"
 WORKFLOW_NAME="${GITHUB_WORKFLOW:-}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 check_relevant_paths() {
   if [ -z "${CI_GATE_PATHS_IGNORE:-}" ]; then
@@ -80,10 +80,10 @@ PY
 }
 
 heavy_ci_already_running_or_finished() {
-  if [ "${EVENT_NAME}" != "pull_request_review" ]; then
+  if [ -z "${CI_GATE_DUPLICATE_JOB_PATTERNS:-}" ] || [ -z "${CURRENT_HEAD_SHA:-}" ] || [ -z "${WORKFLOW_NAME}" ]; then
     return 1
   fi
-  if [ -z "${CI_GATE_DUPLICATE_JOB_PATTERNS:-}" ] || [ -z "${CURRENT_HEAD_SHA:-}" ] || [ -z "${WORKFLOW_NAME}" ]; then
+  if [ "${ACTION}" = "labeled" ] && [ "${LABEL_NAME}" != "run-ci" ]; then
     return 1
   fi
 
@@ -116,7 +116,7 @@ for raw in os.environ.get("CANDIDATE_RUNS", "").splitlines():
         continue
     if run.get("name") != workflow_name:
         continue
-    if run.get("event") not in {"pull_request", "pull_request_review"}:
+    if run.get("event") != "pull_request":
         continue
     if run.get("status") not in {"queued", "in_progress", "completed"}:
         continue
@@ -163,7 +163,7 @@ for raw in os.environ.get("HEAVY_JOBS", "").splitlines():
     if status in {"queued", "in_progress"}:
         print(name)
         sys.exit(0)
-    if conclusion in {"success", "failure"}:
+    if conclusion == "success":
         print(name)
         sys.exit(0)
 
@@ -181,27 +181,30 @@ PY
 emit_decision() {
   local should_run="$1"
   local reason="$2"
-  local review_decision="${3:-}"
-  local approval_count="${4:-}"
-  local changes_requested_count="${5:-}"
+  local gate_decision="${3:-}"
+  local actor="${4:-}"
 
   {
     echo "should_run=${should_run}"
     echo "reason=${reason}"
-    echo "review_decision=${review_decision}"
-    echo "approval_count=${approval_count}"
-    echo "changes_requested_count=${changes_requested_count}"
+    echo "gate_decision=${gate_decision}"
+    echo "review_decision=${gate_decision}"
+    if [ "${gate_decision}" = "RUN_CI_AUTHORIZED" ]; then
+      echo "authorization_count=${actor:+1}"
+      echo "approval_count=${actor:+1}"
+    else
+      echo "authorization_count="
+      echo "approval_count="
+    fi
+    echo "changes_requested_count="
   } >> "${OUTPUT_FILE}"
 
   echo "Heavy CI gate decision: should_run=${should_run} reason=${reason}"
-  if [ -n "${review_decision}" ]; then
-    echo "Review decision: ${review_decision}"
+  if [ -n "${gate_decision}" ]; then
+    echo "Run-ci gate decision: ${gate_decision}"
   fi
-  if [ -n "${approval_count}" ]; then
-    echo "Current-head approvals: ${approval_count}"
-  fi
-  if [ -n "${changes_requested_count}" ]; then
-    echo "Current-head changes requested: ${changes_requested_count}"
+  if [ -n "${actor}" ]; then
+    echo "run-ci label actor: ${actor}"
   fi
 
   if [ -n "${SUMMARY_FILE}" ]; then
@@ -209,21 +212,18 @@ emit_decision() {
       echo "### Heavy CI gate"
       echo "- Decision: \`${should_run}\`"
       echo "- Reason: \`${reason}\`"
-      if [ -n "${review_decision}" ]; then
-        echo "- Review decision: \`${review_decision}\`"
+      if [ -n "${gate_decision}" ]; then
+        echo "- Run-ci gate decision: \`${gate_decision}\`"
       fi
-      if [ -n "${approval_count}" ]; then
-        echo "- Current-head approvals: \`${approval_count}\`"
-      fi
-      if [ -n "${changes_requested_count}" ]; then
-        echo "- Current-head changes requested: \`${changes_requested_count}\`"
+      if [ -n "${actor}" ]; then
+        echo "- \`run-ci\` label actor: \`${actor}\`"
       fi
     } >> "${SUMMARY_FILE}"
   fi
 }
 
 case "${EVENT_NAME}" in
-  pull_request|pull_request_target|pull_request_review) ;;
+  pull_request|pull_request_target) ;;
   *)
     emit_decision "true" "non-pull-request-event"
     exit 0
@@ -236,6 +236,7 @@ if [ -z "${EVENT_PATH}" ] || [ ! -f "${EVENT_PATH}" ]; then
 fi
 
 ACTION="$(jq -r '.action // ""' "${EVENT_PATH}")"
+LABEL_NAME="$(jq -r '.label.name // ""' "${EVENT_PATH}")"
 PR_NUMBER="$(jq -r '.pull_request.number // empty' "${EVENT_PATH}")"
 IS_DRAFT="$(jq -r '.pull_request.draft // false' "${EVENT_PATH}")"
 BASE_REF="$(jq -r '.pull_request.base.ref // ""' "${EVENT_PATH}")"
@@ -244,14 +245,6 @@ EVENT_HEAD_SHA="$(jq -r '.pull_request.head.sha // ""' "${EVENT_PATH}")"
 if [ "${BASE_REF}" != "main" ]; then
   emit_decision "false" "non-main-base-branch"
   exit 0
-fi
-
-if [ "${EVENT_NAME}" = "pull_request_review" ]; then
-  REVIEW_STATE="$(jq -r '.review.state // ""' "${EVENT_PATH}")"
-  if [ "${ACTION}" != "submitted" ] || [ "${REVIEW_STATE}" != "approved" ]; then
-    emit_decision "false" "review-not-approved-event"
-    exit 0
-  fi
 fi
 
 if [ "${ACTION}" = "closed" ]; then
@@ -289,101 +282,50 @@ if [ -n "${EVENT_HEAD_SHA}" ] && [ -n "${LIVE_HEAD_SHA}" ] && [ "${EVENT_HEAD_SH
   exit 0
 fi
 
-if ! REVIEWS_JSONL="$(gh api --paginate "repos/${OWNER}/${NAME}/pulls/${PR_NUMBER}/reviews" --jq '.[] | {state: .state, author: .user.login, commit_id: .commit_id, submitted_at: .submitted_at, id: .id} | @json')"; then
-  echo "Failed to query the current PR reviews; skipping heavy CI."
-  emit_decision "false" "review-query-failed"
-  exit 0
+if [ -n "${CI_GATE_RUN_CI_LABEL_RESULT:-}" ]; then
+  LABEL_RESULT="${CI_GATE_RUN_CI_LABEL_RESULT}"
+else
+  for attempt in {1..12}; do
+    if LABEL_RESULT="$(
+      GH_TOKEN="${GH_TOKEN:-}" GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
+        python3 "${SCRIPT_DIR}/run_ci_label_gate.py" \
+          --repo "${REPO}" \
+          --pr "${PR_NUMBER}" \
+          --head-sha "${CURRENT_HEAD_SHA}" \
+          --label run-ci
+    )"; then
+      break
+    fi
+
+    LABEL_REASON="$(printf '%s\n' "${LABEL_RESULT}" | awk -F= '$1 == "reason" {print $2; exit}')"
+    if [ "${LABEL_REASON}" != "missing-run-ci-approval-status" ] && [ "${LABEL_REASON}" != "run-ci-approval-before-label" ]; then
+      break
+    fi
+    if [ "${attempt}" != "12" ]; then
+      echo "Waiting for run-ci approval status (${LABEL_REASON}); retry ${attempt}/12."
+      sleep 10
+    fi
+  done
 fi
 
-if ! REVIEW_RESULT="$(
-  CURRENT_HEAD_SHA="${CURRENT_HEAD_SHA}" PR_AUTHOR="${PR_AUTHOR}" REVIEWS_JSONL="${REVIEWS_JSONL}" python3 - <<'PY'
-import json
-import os
-import sys
-
-current_head = os.environ.get("CURRENT_HEAD_SHA", "")
-pr_author = os.environ.get("PR_AUTHOR", "")
-latest_terminal_state = {}
-
-for raw in os.environ.get("REVIEWS_JSONL", "").splitlines():
-    if not raw.strip():
-        continue
-    try:
-        review = json.loads(raw)
-    except json.JSONDecodeError:
-        print("error=invalid-review-json")
-        sys.exit(1)
-
-    if review.get("commit_id") != current_head:
-        continue
-
-    state = (review.get("state") or "").upper()
-    if state not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
-        continue
-
-    author = review.get("author") or ""
-    if not author:
-        continue
-
-    latest_terminal_state[author] = state
-
-approvals = sorted(
-    author
-    for author, state in latest_terminal_state.items()
-    if state == "APPROVED" and author != pr_author
-)
-changes_requested = sorted(
-    author
-    for author, state in latest_terminal_state.items()
-    if state == "CHANGES_REQUESTED" and author != pr_author
-)
-self_approvals = sorted(
-    author
-    for author, state in latest_terminal_state.items()
-    if state == "APPROVED" and author == pr_author
-)
-
-if changes_requested:
-    decision = "CHANGES_REQUESTED"
-elif approvals:
-    decision = "APPROVED"
-else:
-    decision = "REVIEW_REQUIRED"
-
-print(f"review_decision={decision}")
-print(f"approval_count={len(approvals)}")
-print(f"changes_requested_count={len(changes_requested)}")
-print(f"self_approval_count={len(self_approvals)}")
-PY
-)"; then
-  echo "Failed to evaluate the current PR reviews; skipping heavy CI."
-  emit_decision "false" "review-query-failed"
-  exit 0
-fi
-
-REVIEW_DECISION=""
-APPROVAL_COUNT=""
-CHANGES_REQUESTED_COUNT=""
+LABEL_REASON=""
+LABEL_ACTOR=""
+LABEL_AUTHORIZED=""
 while IFS='=' read -r key value; do
   case "${key}" in
-    review_decision) REVIEW_DECISION="${value}" ;;
-    approval_count) APPROVAL_COUNT="${value}" ;;
-    changes_requested_count) CHANGES_REQUESTED_COUNT="${value}" ;;
+    authorized) LABEL_AUTHORIZED="${value}" ;;
+    reason) LABEL_REASON="${value}" ;;
+    actor) LABEL_ACTOR="${value}" ;;
   esac
-done <<< "${REVIEW_RESULT}"
+done <<< "${LABEL_RESULT}"
 
-case "${REVIEW_DECISION}" in
-  APPROVED)
-    if heavy_ci_already_running_or_finished; then
-      emit_decision "false" "existing-heavy-ci-run" "${REVIEW_DECISION}" "${APPROVAL_COUNT}" "${CHANGES_REQUESTED_COUNT}"
-      exit 0
-    fi
-    emit_decision "true" "current-approval" "${REVIEW_DECISION}" "${APPROVAL_COUNT}" "${CHANGES_REQUESTED_COUNT}"
-    ;;
-  CHANGES_REQUESTED)
-    emit_decision "false" "changes-requested" "${REVIEW_DECISION}" "${APPROVAL_COUNT}" "${CHANGES_REQUESTED_COUNT}"
-    ;;
-  *)
-    emit_decision "false" "not-approved" "${REVIEW_DECISION}" "${APPROVAL_COUNT}" "${CHANGES_REQUESTED_COUNT}"
-    ;;
-esac
+if [ "${LABEL_AUTHORIZED}" != "true" ]; then
+  emit_decision "false" "${LABEL_REASON:-run-ci-label-not-authorized}" "RUN_CI_REQUIRED" "${LABEL_ACTOR}"
+  exit 0
+fi
+
+if heavy_ci_already_running_or_finished; then
+  emit_decision "false" "existing-heavy-ci-run" "RUN_CI_AUTHORIZED" "${LABEL_ACTOR}"
+  exit 0
+fi
+emit_decision "true" "${LABEL_REASON:-authorized-run-ci-label}" "RUN_CI_AUTHORIZED" "${LABEL_ACTOR}"

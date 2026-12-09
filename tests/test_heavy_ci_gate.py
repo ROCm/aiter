@@ -36,15 +36,17 @@ def _run_gate(
     *,
     event_name="pull_request",
     action=None,
+    event_label=None,
     labels=(),
+    run_ci_actor=None,
+    run_ci_after_head=True,
+    app_approved=True,
     draft=False,
     base_ref="main",
     changed_files=("aiter/ops/triton/kernel.py",),
-    reviews=(),
     live_head_sha=HEAD_SHA,
     event_head_sha=HEAD_SHA,
     pr_author="author",
-    review_query_fails=False,
     existing_run=False,
     existing_job_conclusion="success",
     existing_job_status="completed",
@@ -66,6 +68,8 @@ def _run_gate(
         }
     if event_name == "pull_request_review":
         payload["review"] = {"state": "approved"}
+    if action == "labeled":
+        payload["label"] = {"name": event_label or "run-ci"}
     event_path.write_text(json.dumps(payload), encoding="utf-8")
 
     fake_bin = tmp_path / "bin"
@@ -76,15 +80,9 @@ def _run_gate(
 set -euo pipefail
 if [[ " $* " == *"/pulls/"*"/files"* ]]; then
   printf '%s\\n' "${FAKE_CHANGED_FILES:-aiter/ops/triton/kernel.py}"
-elif [[ " $* " == *"/pulls/"*"/reviews"* ]]; then
-  if [[ "${FAKE_REVIEW_QUERY_FAIL:-0}" == "1" ]]; then
-    exit 1
-  fi
-  printf '%s\\n' "${FAKE_REVIEWS_JSONL:-}"
+elif [[ " $* " == *"/issues/"*"/timeline"* ]]; then
+  printf '%s\\n' "${FAKE_TIMELINE_JSONL:-}"
 elif [[ " $* " == *"/pulls/"* ]]; then
-  if [[ "${FAKE_REVIEW_QUERY_FAIL:-0}" == "1" ]]; then
-    exit 1
-  fi
   printf '%s\\t%s\\n' "${FAKE_LIVE_HEAD_SHA:-abc123}" "${FAKE_PR_AUTHOR:-author}"
 elif [[ " $* " == *"/actions/runs/123/jobs"* ]]; then
   printf '%s\\n' "${FAKE_EXISTING_JOBS_JSONL:-}"
@@ -101,6 +99,43 @@ fi
     )
     fake_gh.chmod(0o755)
 
+    timeline = []
+    if run_ci_actor:
+        timeline.append(
+            {
+                "id": 1,
+                "event": "head_ref_force_pushed",
+                "commit_id": live_head_sha,
+                "created_at": "2026-12-01T00:00:01Z",
+            }
+        )
+        timeline.append(
+            {
+                "id": 2,
+                "event": "labeled",
+                "label": {"name": "run-ci"},
+                "actor": {"login": run_ci_actor},
+                "created_at": (
+                    "2026-12-01T00:00:02Z"
+                    if run_ci_after_head
+                    else "2026-12-01T00:00:00Z"
+                ),
+            }
+        )
+    if run_ci_actor is None:
+        label_result = "authorized=false\nreason=missing-run-ci-label\nactor="
+    elif not app_approved:
+        label_result = (
+            "authorized=false\n"
+            "reason=missing-run-ci-approval-status\n"
+            f"actor={run_ci_actor}"
+        )
+    else:
+        label_result = (
+            "authorized=true\n"
+            "reason=authorized-run-ci-label\n"
+            f"actor={run_ci_actor}"
+        )
     env = os.environ.copy()
     env.update(
         {
@@ -115,10 +150,10 @@ fi
             "CI_GATE_PATHS_IGNORE": "docs/**",
             "CI_GATE_DUPLICATE_JOB_PATTERNS": "build_aiter_wheels\nStandard Tests (1 GPU)",
             "FAKE_CHANGED_FILES": "\n".join(changed_files),
-            "FAKE_REVIEWS_JSONL": "\n".join(json.dumps(review) for review in reviews),
+            "FAKE_TIMELINE_JSONL": "\n".join(json.dumps(event) for event in timeline),
+            "CI_GATE_RUN_CI_LABEL_RESULT": label_result,
             "FAKE_LIVE_HEAD_SHA": live_head_sha,
             "FAKE_PR_AUTHOR": pr_author,
-            "FAKE_REVIEW_QUERY_FAIL": "1" if review_query_fails else "0",
             "FAKE_EXISTING_RUNS_JSONL": (
                 json.dumps(
                     {
@@ -152,38 +187,42 @@ fi
     )
 
 
-def test_label_does_not_authorize_without_review(tmp_path):
+def test_ci_label_does_not_authorize_without_run_ci(tmp_path):
     result = _run_gate(tmp_path, labels=("ci:all",))
 
     assert result["should_run"] == "false"
-    assert result["reason"] == "not-approved"
+    assert result["reason"] == "missing-run-ci-label"
 
 
-def test_current_approval_runs_without_label(tmp_path):
-    result = _run_gate(tmp_path, reviews=(_review("APPROVED"),))
+def test_team_aiter_run_ci_label_authorizes(tmp_path):
+    result = _run_gate(tmp_path, run_ci_actor="maintainer")
 
     assert result["should_run"] == "true"
-    assert result["reason"] == "current-approval"
-    assert result["review_decision"] == "APPROVED"
+    assert result["reason"] == "authorized-run-ci-label"
+    assert result["gate_decision"] == "RUN_CI_AUTHORIZED"
+    assert result["authorization_count"] == "1"
+    assert result["review_decision"] == "RUN_CI_AUTHORIZED"
     assert result["approval_count"] == "1"
 
 
-def test_approved_review_event_runs(tmp_path):
-    result = _run_gate(
-        tmp_path,
-        event_name="pull_request_review",
-        reviews=(_review("APPROVED"),),
-    )
+def test_run_ci_label_without_app_approval_does_not_authorize(tmp_path):
+    result = _run_gate(tmp_path, run_ci_actor="contributor", app_approved=False)
+
+    assert result["should_run"] == "false"
+    assert result["reason"] == "missing-run-ci-approval-status"
+
+
+def test_older_run_ci_label_can_authorize_current_head_with_app_approval(tmp_path):
+    result = _run_gate(tmp_path, run_ci_actor="maintainer", run_ci_after_head=False)
 
     assert result["should_run"] == "true"
-    assert result["reason"] == "current-approval"
+    assert result["reason"] == "authorized-run-ci-label"
 
 
-def test_approved_review_event_skips_when_heavy_ci_already_exists(tmp_path):
+def test_run_ci_label_skips_when_heavy_ci_already_exists(tmp_path):
     result = _run_gate(
         tmp_path,
-        event_name="pull_request_review",
-        reviews=(_review("APPROVED"),),
+        run_ci_actor="maintainer",
         existing_run=True,
     )
 
@@ -191,60 +230,60 @@ def test_approved_review_event_skips_when_heavy_ci_already_exists(tmp_path):
     assert result["reason"] == "existing-heavy-ci-run"
 
 
-def test_approved_review_event_runs_when_existing_heavy_ci_was_skipped(tmp_path):
+def test_run_ci_label_runs_when_existing_heavy_ci_was_skipped(tmp_path):
     result = _run_gate(
         tmp_path,
-        event_name="pull_request_review",
-        reviews=(_review("APPROVED"),),
+        run_ci_actor="maintainer",
         existing_run=True,
         existing_job_conclusion="skipped",
     )
 
     assert result["should_run"] == "true"
-    assert result["reason"] == "current-approval"
+    assert result["reason"] == "authorized-run-ci-label"
 
 
-def test_dismissed_or_superseded_review_does_not_run(tmp_path):
-    result = _run_gate(tmp_path, reviews=(_review("APPROVED", commit_id=OLD_SHA),))
+def test_run_ci_label_runs_when_existing_heavy_ci_failed(tmp_path):
+    result = _run_gate(
+        tmp_path,
+        run_ci_actor="maintainer",
+        existing_run=True,
+        existing_job_conclusion="failure",
+    )
 
-    assert result["should_run"] == "false"
-    assert result["reason"] == "not-approved"
-    assert result["approval_count"] == "0"
-
-
-def test_changes_requested_does_not_run(tmp_path):
-    result = _run_gate(tmp_path, reviews=(_review("CHANGES_REQUESTED"),))
-
-    assert result["should_run"] == "false"
-    assert result["reason"] == "changes-requested"
-    assert result["changes_requested_count"] == "1"
+    assert result["should_run"] == "true"
+    assert result["reason"] == "authorized-run-ci-label"
 
 
-def test_review_query_failure_fails_closed(tmp_path):
-    result = _run_gate(tmp_path, review_query_fails=True)
+def test_ci_label_event_does_not_dedup_against_existing_heavy_ci(tmp_path):
+    result = _run_gate(
+        tmp_path,
+        action="labeled",
+        event_label="ci:mi300x",
+        labels=("run-ci", "ci:mi300x"),
+        run_ci_actor="maintainer",
+        existing_run=True,
+    )
 
-    assert result["should_run"] == "false"
-    assert result["reason"] == "review-query-failed"
+    assert result["should_run"] == "true"
+    assert result["reason"] == "authorized-run-ci-label"
 
 
 def test_draft_pr_does_not_run(tmp_path):
-    result = _run_gate(tmp_path, draft=True, reviews=(_review("APPROVED"),))
+    result = _run_gate(tmp_path, draft=True, run_ci_actor="maintainer")
 
     assert result["should_run"] == "false"
     assert result["reason"] == "draft-pull-request"
 
 
 def test_ignored_paths_only_does_not_run(tmp_path):
-    result = _run_gate(
-        tmp_path, changed_files=("docs/ci.md",), reviews=(_review("APPROVED"),)
-    )
+    result = _run_gate(tmp_path, changed_files=("docs/ci.md",))
 
     assert result["should_run"] == "false"
     assert result["reason"] == "ignored-paths-only"
 
 
 def test_non_main_base_branch_does_not_run(tmp_path):
-    result = _run_gate(tmp_path, base_ref="release/1.0", reviews=(_review("APPROVED"),))
+    result = _run_gate(tmp_path, base_ref="release/1.0")
 
     assert result["should_run"] == "false"
     assert result["reason"] == "non-main-base-branch"
@@ -257,22 +296,12 @@ def test_non_pr_event_keeps_existing_behavior(tmp_path):
     assert result["reason"] == "non-pull-request-event"
 
 
-def test_pr_author_approval_does_not_authorize(tmp_path):
-    result = _run_gate(
-        tmp_path, pr_author="author", reviews=(_review("APPROVED", author="author"),)
-    )
-
-    assert result["should_run"] == "false"
-    assert result["reason"] == "not-approved"
-    assert result["approval_count"] == "0"
-
-
 def test_stale_event_head_does_not_run(tmp_path):
     result = _run_gate(
         tmp_path,
         event_head_sha=OLD_SHA,
         live_head_sha=HEAD_SHA,
-        reviews=(_review("APPROVED"),),
+        run_ci_actor="maintainer",
     )
 
     assert result["should_run"] == "false"
