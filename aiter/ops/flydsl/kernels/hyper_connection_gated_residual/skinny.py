@@ -33,7 +33,7 @@ import flydsl.expr as fx
 import torch
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
-from flydsl.expr.typing import T
+from flydsl.expr.typing import ReductionOp, T
 
 from aiter.ops.flydsl.kernels.act import sigmoid_f32
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
@@ -169,12 +169,11 @@ def _build_down_fused(
                 )
                 gate.append(fx.Float32(2.0) * sigmoid_f32(iv * fx.Float32(inv_hc)))
 
-        # One r2 re-form feeds cols_per_wave weight rows.
-        acc = [
-            [fx.Float32(0.0) for _ in range_constexpr(m_rows)]
-            for _ in range_constexpr(cols_per_wave)
-        ]
-        sq = [fx.Float32(0.0) for _ in range_constexpr(m_rows)]
+        # One r2 re-form feeds cols_per_wave weight rows. The dots and the sum
+        # of squares accumulate lane-wise in DOWN_VEC-wide fp32 vectors, which
+        # lower to packed FMAs; each reduces to a scalar once, after the loop.
+        acc = [[None] * m_rows for _ in range_constexpr(cols_per_wave)]
+        sq = [None] * m_rows
         # Occupancy here is bounded by the grid (~1 wave per SIMD), not by
         # registers, so latency is only hidden if every load is in flight before
         # the first use. The scheduler won't batch them on its own.
@@ -221,12 +220,16 @@ def _build_down_fused(
                 fx.Vector(w_raw[i][cc]).to(fx.Float32)
                 for cc in range_constexpr(cols_per_wave)
             ]
-            onepw = []
+            nwv = None
             if const_expr(not fold_w):
-                for part in nw_raw[i]:
-                    pv = fx.Vector(part).to(fx.Float32) if w_bf16 else fx.Vector(part)
-                    for e in range_constexpr(DOWN_VEC // len(nw_raw[i])):
-                        onepw.append(fx.Float32(1.0) + pv[e])
+                nwv = fx.Vector.from_elements(
+                    [
+                        fx.Vector(part).to(fx.Float32)[e]
+                        for part in nw_raw[i]
+                        for e in range_constexpr(DOWN_VEC // len(nw_raw[i]))
+                    ],
+                    dtype=fx.Float32,
+                )
             for m in range_constexpr(m_rows):
                 gm = m_base + m
                 off = gm * hidden + s * stream_dim + k
@@ -245,12 +248,21 @@ def _build_down_fused(
                 else:
                     cb = fx.Vector(r_raw[i][m])
                 cf = cb.to(fx.Float32)
-                for e in range_constexpr(DOWN_VEC):
-                    sq[m] = sq[m] + cf[e] * cf[e]
-                    # The RMS sums the raw r2; only the GEMV sees the affine.
-                    xe = cf[e] if const_expr(fold_w) else cf[e] * onepw[e]
-                    for cc in range_constexpr(cols_per_wave):
-                        acc[cc][m] = acc[cc][m] + xe * wv[cc][e]
+                sq[m] = cf * cf if i == 0 else fmath.fma(cf, cf, sq[m])
+                # The RMS sums the raw r2; only the GEMV sees the affine,
+                # x * (1 + w) formed as x + x * w.
+                xv = cf if const_expr(fold_w) else fmath.fma(cf, nwv, cf)
+                for cc in range_constexpr(cols_per_wave):
+                    acc[cc][m] = (
+                        xv * wv[cc] if i == 0 else fmath.fma(xv, wv[cc], acc[cc][m])
+                    )
+
+        for m in range_constexpr(m_rows):
+            sq[m] = fx.Vector(sq[m]).reduce(ReductionOp.ADD, fx.Float32(0.0))
+            for cc in range_constexpr(cols_per_wave):
+                acc[cc][m] = fx.Vector(acc[cc][m]).reduce(
+                    ReductionOp.ADD, fx.Float32(0.0)
+                )
 
         for sh in range_constexpr(log2_wave):
             off = WAVE // (2 << sh)
