@@ -237,6 +237,7 @@ def _gptoss_params(q, k, dtype, sliding_window=0, head_size=64, group=8):
         block_size=64,
         num_2d_prgms=4096,
         num_sms=256,
+        num_seqs=1,
         num_queries_per_kv=group,
     )
 

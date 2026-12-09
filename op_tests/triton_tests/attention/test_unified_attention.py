@@ -300,17 +300,17 @@ def generate_data(
         dtype=torch.float32,
         device=device,
     )
-    value_cache = (
-        torch.randn(
-            num_blocks,
-            block_size,
-            num_kv_heads,
-            v_head_size,
-            dtype=torch.float32,
-            device=device,
-        )
-        + v_mean
+    value_cache = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        v_head_size,
+        dtype=torch.float32,
+        device=device,
     )
+    if v_mean:
+        # in place: a second fp32 copy of a large cache can run the GPU out of memory
+        value_cache += v_mean
     if kv_dtype == torch.uint8:
         key_cache_orig = key_cache.to(e4m3_dtype)
         value_cache_orig = value_cache.to(e4m3_dtype)
