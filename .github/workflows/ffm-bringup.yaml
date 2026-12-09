@@ -48,15 +48,37 @@ jobs:
       )
     uses: ./.github/workflows/ci-config.yaml
 
-  ffm-triton-tests:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (
-        github.event.action == 'labeled' &&
-        github.event.label.name == 'ci:gfx1250-ffm-triton' &&
-        github.event.pull_request.head.repo.full_name == github.repository
-      )
+  test_source:
     needs: ci_config
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.result }}
+    steps:
+      - name: Resolve one test suite commit for all shards
+        id: resolve
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          result-encoding: string
+          script: |
+            const resolve = async (branch) => {
+              const { data } = await github.rest.repos.getBranch({ ...context.repo, branch });
+              return data.commit.sha;
+            };
+            let branch = process.env.FFM_TEST_SOURCE_REF;
+            let sha;
+            try {
+              sha = await resolve(branch);
+            } catch (error) {
+              if (error.status !== 404 || branch === 'main') throw error;
+              core.warning(`FFM test branch '${branch}' is missing; using main`);
+              branch = 'main';
+              sha = await resolve(branch);
+            }
+            core.info(`FFM test source: ${branch} @ ${sha}`);
+            return sha;
+
+  ffm-triton-tests:
+    needs: [ci_config, test_source]
     name: FFM Triton Tests (${{ inputs.runner || 'linux-aiter-build-mi250' }}) / Shard ${{ matrix.shard }}
     runs-on: ${{ inputs.runner || 'linux-aiter-build-mi250' }}
     timeout-minutes: 7200
@@ -73,34 +95,20 @@ jobs:
           fetch-depth: 0
 
       - name: Load reduced FFM Triton test suite
+        env:
+          FFM_TEST_SOURCE_SHA: ${{ needs.test_source.outputs.sha }}
         run: |
           set -euo pipefail
-          # Resolve the suite source ref with an explicit fallback chain:
-          # the requested/dedicated ref first, then main. A deleted dedicated
-          # branch must degrade which suite runs, not whether any suite runs.
-          selected=""
-          for ref in "${FFM_TEST_SOURCE_REF}" main; do
-            if [ -n "${selected}" ]; then break; fi
-            if git ls-remote --exit-code origin "refs/heads/${ref}" >/dev/null 2>&1; then
-              selected="${ref}"
-            else
-              echo "::warning::ref 'refs/heads/${ref}' not found on origin; trying fallback 'main'"
-            fi
-          done
-          if [ -z "${selected}" ]; then
-            echo "::error::No usable FFM test source ref (${FFM_TEST_SOURCE_REF} nor main resolves)"
-            exit 1
+          if ! git cat-file -e "${FFM_TEST_SOURCE_SHA}^{commit}"; then
+            git fetch --no-tags --refmap= origin "${FFM_TEST_SOURCE_SHA}"
           fi
-          git fetch --no-tags --depth=1 origin \
-            "refs/heads/${selected}:refs/remotes/origin/${selected}"
-          ffm_test_source_commit="$(git rev-parse "refs/remotes/origin/${selected}")"
-          echo "FFM test source: ${selected} @ ${ffm_test_source_commit}"
+          echo "FFM test source commit: ${FFM_TEST_SOURCE_SHA}"
           rm -rf "${FFM_TEST}"
-          git checkout "refs/remotes/origin/${selected}" -- "${FFM_TEST}"
+          git checkout "${FFM_TEST_SOURCE_SHA}" -- "${FFM_TEST}"
           test_count="$(find "${FFM_TEST}" -type f -name 'test*.py' | wc -l | tr -d ' ')"
-          echo "Loaded ${test_count} FFM Triton test files from ${selected}/${FFM_TEST}"
+          echo "Loaded ${test_count} FFM Triton test files from ${FFM_TEST_SOURCE_SHA}/${FFM_TEST}"
           if [ "${test_count}" -eq 0 ]; then
-            echo "::error::No FFM Triton test files found in ${selected}/${FFM_TEST}"
+            echo "::error::No FFM Triton test files found in ${FFM_TEST_SOURCE_SHA}/${FFM_TEST}"
             exit 1
           fi
 
@@ -266,20 +274,31 @@ jobs:
                 exit 0
               fi
               cat ffm_shard_items.list
-              mapfile -t FFM_TEST_ITEMS < ffm_shard_items.list
+
+              # A full shard can exceed execve's argv limit. Read node IDs inside pytest's process.
+              run_shard() {
+                python3 - "$@" <<'PY'
+          import sys
+          from pathlib import Path
+
+          import pytest
+
+          items = Path("ffm_shard_items.list").read_text(encoding="utf-8").splitlines()
+          sys.exit(pytest.main([*sys.argv[1:], *items]))
+          PY
+              }
 
               echo "==== Run sharded FFM Triton tests ===="
-              set +e
-              python3 -m pytest -v -n 8 --dist load --cache-clear \
-                --tb=short --durations=50 "${FFM_TEST_ITEMS[@]}"
-              parallel_status=$?
-              set -e
+              parallel_status=0
+              run_shard -v -n 8 --dist load --cache-clear \
+                --tb=short --durations=50 || parallel_status=$?
 
-              if [ "${parallel_status}" -ne 0 ]; then
+              if [ "${parallel_status}" -eq 1 ]; then
                 echo "::warning::Parallel FFM run failed; rerunning failed items serially"
-                python3 -m pytest -v --last-failed \
-                  --last-failed-no-failures=none --tb=short --durations=50 \
-                  "${FFM_TEST_ITEMS[@]}"
+                run_shard -v --last-failed \
+                  --last-failed-no-failures=none --tb=short --durations=50
+              else
+                exit "${parallel_status}"
               fi
           FFM_DOCKER_SCRIPT
 
