@@ -493,8 +493,7 @@ def compile_moe_gemm2(
         block_scale = fxh.BlockScale(
             a_lds,
             a_scale_lds,
-            fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-            + expert_id * ((N // 128) * (K // 128)),
+            fxh.expert_block_scales(p_w_scale, expert_id, N, K),
             lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
             // fxh.BLOCK_SCALE_K,
         )
@@ -599,8 +598,7 @@ def compile_moe_gemm2(
             block_scale = fxh.BlockScale(
                 lds.a.a_lds.ptr,
                 lds.a.a_scale_lds.ptr,
-                fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-                + expert_id * ((N // 128) * (K // 128)),
+                fxh.expert_block_scales(p_w_scale, expert_id, N, K),
                 lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
                 // fxh.BLOCK_SCALE_K,
             )
@@ -995,9 +993,7 @@ def compile_moe_gemm2(
                     ]
                     route_scales = [sc * route_weight for sc in route_scales]
                     token_scales.append(route_scales)
-                w_scale_ptr = fx.recast_iter(
-                    fx.Float32, fxh._as_ptr(p_w_scale)
-                ) + expert_id * ((N // 128) * k_blocks)
+                w_scale_ptr = fxh.expert_block_scales(p_w_scale, expert_id, N, K)
                 w_scale_layout = fx.make_layout(max(k_blocks, 2), 1)
                 frag_block_scales = [
                     fx.make_rmem_tensor(w_scale_layout, fx.Float32),
