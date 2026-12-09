@@ -660,27 +660,35 @@ def test_spread_dispatch(S, H, batch, max_block, spread):
     assert kernel.work_map_capacity(batch, max_block, S, H) >= rows
 
 
-@pytest.mark.parametrize(
-    "batch, max_block, S, H, q_fp8, nvfp4, cp_world, scan",
-    [
-        (4, 8192, 8, 1, True, "e4m3", 1, True),  # served MiniMax-M3 TP4 decode
-        (2, 8192, 8, 1, True, "e4m3", 1, True),
-        (16, 16384, 4, 4, True, "e4m3", 1, True),
-        (1, 8192, 8, 1, True, "e4m3", 1, False),  # one request
-        (17, 8192, 8, 1, True, "e4m3", 1, False),
-        (4, 4096, 8, 1, True, "e4m3", 1, False),  # bound below SCAN_MIN_BLOCKS
-        (4, 8192, 8, 4, True, "e4m3", 1, False),  # two feature tiles
-        (4, 8192, 8, 1, False, "e4m3", 1, False),  # bf16 Q
-        (4, 8192, 8, 1, True, "exact", 1, False),
-        (4, 8192, 8, 1, True, None, 1, False),  # MXFP4
-        (4, 8192, 8, 1, True, "e4m3", 4, False),  # CP shard
-    ],
-)
-def test_scan_dispatch(
-    monkeypatch, batch, max_block, S, H, q_fp8, nvfp4, cp_world, scan
-):
-    monkeypatch.setattr(kernel, "_SCAN_ON", True)
-    assert kernel._scan_eligible(batch, max_block, S, H, q_fp8, nvfp4, cp_world) == scan
+# (batch, max_block, S, H, q_fp8, nvfp4, cp_world, scan)
+SCAN_DISPATCH_CASES = [
+    (4, 8192, 8, 1, True, "e4m3", 1, True),  # served MiniMax-M3 TP4 decode
+    (2, 8192, 8, 1, True, "e4m3", 1, True),
+    (16, 16384, 4, 4, True, "e4m3", 1, True),
+    (1, 8192, 8, 1, True, "e4m3", 1, False),  # one request
+    (17, 8192, 8, 1, True, "e4m3", 1, False),
+    (4, 4096, 8, 1, True, "e4m3", 1, False),  # bound below SCAN_MIN_BLOCKS
+    (4, 8192, 8, 4, True, "e4m3", 1, False),  # two feature tiles
+    (4, 8192, 8, 1, False, "e4m3", 1, False),  # bf16 Q
+    (4, 8192, 8, 1, True, "exact", 1, False),
+    (4, 8192, 8, 1, True, None, 1, False),  # MXFP4
+    (4, 8192, 8, 1, True, "e4m3", 4, False),  # CP shard
+]
+
+
+def check_nvfp4_scan_dispatch():
+    """Dispatch truth table of the scan scorer (CPU only), for main() and pytest."""
+    scan_on, kernel._SCAN_ON = kernel._SCAN_ON, True  # whatever the environment says
+    try:
+        for case in SCAN_DISPATCH_CASES:
+            *args, scan = case
+            assert kernel._scan_eligible(*args) == scan, f"scan dispatch {case}"
+    finally:
+        kernel._SCAN_ON = scan_on
+
+
+def test_scan_dispatch():
+    check_nvfp4_scan_dispatch()
 
 
 @requires_gfx950
@@ -3111,6 +3119,7 @@ def build_nvfp4_checks():
     for r in K_ROUNDS:
         checks.append((f"tuned_geometry_map_{r}", check_nvfp4_tuned_geometry_map, (r,)))
     for fn in (
+        check_nvfp4_scan_dispatch,
         check_nvfp4_scan_in_graph,
         check_nvfp4_split_and_single_region_views_agree_bitwise,
         check_nvfp4_repeat_launches_are_bitwise_identical,
