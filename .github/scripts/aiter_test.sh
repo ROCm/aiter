@@ -128,6 +128,32 @@ for file in "${sharded_files[@]}"; do
             # kernel configuration. Dedicated runs can retain 100 iterations.
             test_cmd=(timeout 60m env "AITER_GEMM_TEST_ITERS=${AITER_GEMM_TEST_ITERS:-1}" python3 "$file")
             ;;
+        op_tests/test_gemm_group32_interface.py)
+            # pytest-style with no __main__, so direct execution would only
+            # import it. Run it under pytest on a gfx950 GPU (the live one, not
+            # the GPU_ARCHS build list), where its cases were checked, and say
+            # so when skipping it elsewhere. A probe that fails fails the file:
+            # it must not fall back to an import that runs no case.
+            test_cmd=(
+                timeout 60m
+                bash -c '
+                    set -euo pipefail
+                    test_file=$1
+                    arch=$(python3 -c \
+                        "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
+                    if [[ -z "$arch" ]]; then
+                        echo "$test_file: the GPU arch probe printed nothing"
+                        exit 1
+                    fi
+                    if [[ "$arch" != "gfx950" ]]; then
+                        echo "Skipping $test_file: requires gfx950, got $arch"
+                        exit 0
+                    fi
+                    exec python3 -m pytest -q "$test_file"
+                '
+                _ "$file"
+            )
+            ;;
         tests/test_*.py)
             # The focused regression suite is pytest-style with no runnable
             # __main__, so `python3 "$file"` would exit 0 without executing a
@@ -135,7 +161,7 @@ for file in "${sharded_files[@]}"; do
             # no tests are collected, so an empty run cannot report success.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py)
+        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
