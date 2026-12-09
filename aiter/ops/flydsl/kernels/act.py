@@ -166,8 +166,9 @@ def situ_params(beta, beta_rcp, linear_beta, linear_beta_rcp, swiglu_limit):
 def gate_up_act(act, gs, us, situ=None):
     """Fused gate+up epilogue activation: ``act(gate) * up``.
 
-    ``act`` is "silu", "silu_clamped", "swiglu", "situv2", or "gelu";
-    ``situ`` carries runtime parameters for every mode except plain "silu" and "gelu".
+    ``act`` is "silu", "silu_clamped", "swiglu", "situv2", "gelu", or "gelu_tanh";
+    ``situ`` carries runtime parameters for every mode except plain "silu" and the
+    two GELUs.
     """
     if const_expr(act == "silu_clamped"):
         return silu_clamped_mul_batch(gs, us, situ.neg_clamp_limit)
@@ -177,4 +178,6 @@ def gate_up_act(act, gs, us, situ=None):
         return swiglu_mul_batch(gs, us, situ.neg_clamp_limit)
     if const_expr(act == "gelu"):
         return gelu_mul_batch(gs, us)
+    if const_expr(act == "gelu_tanh"):
+        return [g * u for g, u in zip(gelu_tanh(gs), us)]
     return silu_mul_batch(gs, us)

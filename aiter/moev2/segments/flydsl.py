@@ -338,6 +338,8 @@ def _flydsl_stage1_wrapper(
         act = "silu"
     elif activation == ActivationType.Gelu and parsed.get("per_token"):
         act = "gelu"
+    elif activation == ActivationType.GeluTanh and parsed.get("per_token"):
+        act = "gelu_tanh"
     else:
         raise ValueError(f"Unsupported activation for FlyDSL MoE stage1: {activation}")
     _a_scale_one = parsed.get("a_scale_one", False)
