@@ -858,7 +858,8 @@ class MxmoeGemm1Unsorted(MxmoeGemm1Raw):
     The call's routing tensors must allow it (`CallFacts.unsorted_routes`), and the
     row's GEMM2 must accumulate atomically into the zeroed output (`fits_row`); where
     either fails, `mxmoe.gemm1_raw` runs the row after `sort.aux`. No expert
-    parallelism: both GEMM grids are sized for the routes of all experts."""
+    parallelism: both GEMM grids are sized for the routes of all experts. Why the
+    routing condition is a call fact: `problem.MoeProblem`, whose example this is."""
 
     name = "mxmoe.gemm1_unsorted"
     reach = "tuned"

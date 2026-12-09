@@ -7,11 +7,8 @@ It declares what it can run as `Cap`s; anything a problem has that no `Cap` decl
 (a feature, a shared expert, a tail, padding, an extra) rejects the segment, so a new
 input never reaches a kernel that would silently ignore it.
 
-A `Cap` may also require call facts (`Cap.facts`, `problem.CallFacts`): what a call's
-tensors or environment allow, which the dispatch key does not show. Dispatch still picks
-one plan per resolution: the plan of the problem with the facts of the call. A fact
-only makes segments feasible or not, so it never enters the tuned tables, the dispatch
-key or the ranking conditions; a fact the tuner has to choose by becomes a key feature.
+A `Cap` matches each kind of problem field (key fields, features, extras, call facts)
+as `problem.MoeProblem` defines it.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -58,8 +55,12 @@ LAUNCH_EXTRAS = frozenset({"block_size_M"})
 class Cap:
     """One combination a segment supports. `None` means "any"; sets mean membership.
 
-    `features` follows the subset rule: every feature the problem uses must be listed.
-    `facts`: `CallFacts` field -> the value the call must have (`MoeProblem.call`).
+    How each kind of field matches (closed for features and extras, open for facts):
+    `MoeProblem`. `features`: every feature the problem uses. `extras`: every extra it
+    sets. `facts`: `CallFacts` field -> the value the call must have. A segment whose
+    `Cap`s name a fact usually has a fallback structure for the same tuned row: with
+    the fact, the row runs the fewer segments (`resolver.match_row`); without it, the
+    fallback.
     """
 
     arch: frozenset | None = None
@@ -265,10 +266,9 @@ class Segment:
       resolver calls; `accepts` is `reject_reason(p) is None`. A segment that overrides
       either, or whose `Cap`s require call facts, cannot be in the last structure of a
       ranking region (`ranking._shape_free`).
-    - Boundaries, which the op chain's dependencies fix (`dispatch.ops`): `reads(p)`,
-      the `Buf`s it reads; `produces(p, params)`, its primary output, the output of its
-      last op; `side_outputs(p, params)`, the outputs of its earlier ops that a later
-      segment reads. The resolver chains segments whose formats match; the coverage
+    - Boundaries, which the op chain's dependencies fix (defined in `dispatch.ops`):
+      `reads(p)`, `produces(p, params)` (the primary output), `side_outputs(p,
+      params)`. The resolver chains segments whose formats match; the coverage
       gate checks the boundaries against the dependencies (`ops.span_errors`), and
       `executor.run` in the call cache's check mode that `execute` writes exactly the
       declared kinds.

@@ -86,11 +86,14 @@ new kernel:
 Everything below uses these. The reference for every attribute and method is the
 docstring of `Segment` in `aiter/moev2/segments/base.py`.
 
-**The problem.** `MoeProblem` (`aiter/moev2/problem.py`) is one dispatch key: shape
-(`m`, `model_dim`, `inter_dim`, `experts`, `topk`), arch and CU count, `act_in` / `w1` /
-`w2` as `ScaleSpec`s (dtype, quant group, scale dtype), `out_dtype`, activation, layout
-(gate mode, shuffle, g1u1, padding) and `features` (`doweight_stage1`, `ep_mask`,
-`bias1`, ...).
+**The problem.** `MoeProblem` (`aiter/moev2/problem.py`) is what dispatch decides on:
+shape (`m`, `model_dim`, `inter_dim`, `experts`, `topk`), arch and CU count, `act_in` /
+`w1` / `w2` as `ScaleSpec`s (dtype, quant group, scale dtype), `out_dtype`, activation,
+layout (gate mode, shuffle, g1u1, padding), `features` (`doweight_stage1`, `ep_mask`,
+`bias1`, ...), `extras` (`block_size_M`, ...) and the call facts `call`
+(`unsorted_routes`, ...). These are four kinds of field (key fields, features, extras,
+call facts), and a segment matches each kind differently; the `MoeProblem` docstring
+defines them and says how to choose the kind of something new.
 
 **The op chain.** Every plan covers the ops of `aiter/moev2/dispatch/ops.py` in order:
 
@@ -103,7 +106,10 @@ the chain (`covers = (first, last)`). For example `ck.gemm1` covers `(GEMM1, ACT
 `ck.gemm2` covers `(GEMM2, REDUCE)`, the 1-stage ASM kernel covers `(QUANT_A1, REDUCE)`,
 and a whole-graph implementation covers `(SORT, REDUCE)`. A plan is a chain of segments
 whose spans are adjacent, and whose boundary formats match: each segment declares the
-`Buf`s it `reads` and the `Buf` it `produces` (`aiter/moev2/dispatch/buf.py`).
+`Buf`s it `reads`, the `Buf` it `produces` (its primary output) and its
+`side_outputs` (`aiter/moev2/dispatch/buf.py`). The segment does not choose these: what
+each op of the chain reads and writes fixes them. The `dispatch/ops.py` docstring
+defines the primary output, side outputs, internal outputs and reads, with examples.
 
 **Paths.** A path (`aiter/moev2/migration/<path>.py`) claims a family of calls (for
 example `a16w16`: bf16/fp16, unquantized) and lists the segments it may combine
@@ -220,6 +226,13 @@ the `MoeProblem` of section 2. Four of its fields are decided here, not by the c
   not the build's target list. The weight layout comes from the tensors' tags
   (`is_shuffled`, `gate_up_interleave`).
 
+Two more kinds of field come from the call (the `MoeProblem` docstring defines both):
+the **extras**, from legacy's remaining key arguments (a caller's `block_size_M`, a
+dedicated table), and the **call facts** (`local.call_facts`), from the call's tensors
+and the environment, which are not in the key. The resolution that logs (and that
+legacy's lines are compared with) is of the problem without facts; the plan a call runs
+is of the problem with the facts its path's segments name (`LocalDispatch.call_plan`).
+
 `AITER_MOE_EXPLAIN=1` prints the problem first:
 
 ```text
@@ -275,15 +288,16 @@ they come with phase 5.
 `feasible_plans(problem, segments)` returns the structures that can compute the problem,
 and why each other segment cannot:
 
-1. Each segment's `reject_reason(problem)` checks its `Cap`s (section 2). A segment
-   with a reason is out, and the reason is reported.
+1. Each segment's `reject_reason(problem)` checks its `Cap`s (section 2), call facts
+   included. A segment with a reason is out, and the reason is reported.
 2. The op chain of the problem (`ops.chain`: `SORT .. REDUCE` for local MoE, plus
    `COMM_IN`/`COMM_OUT` with a `ParallelSpec` and `TAIL` with a tail) is walked from
    the first op. At each op it tries every remaining segment that starts there, and
-   keeps it when every `Buf` it `reads` matches the last `Buf` of that kind produced
-   before it: the routing buffer both GEMMs read comes from the sort, not from the
-   segment just before. A segment that fits the chain but sits in no plan because of a
-   boundary is reported with the first mismatch.
+   keeps it when every `Buf` it `reads` matches the newest `Buf` of that kind handed on
+   before it, as a primary or a side output: the routing buffer both GEMMs read comes
+   from the segment that sorted (the sort, or a fused segment that hands the routing on
+   as a side output), not from the segment just before. A segment that fits the chain
+   but sits in no plan because of a boundary is reported with the first mismatch.
 3. No kernel is chosen yet, so a format that depends on the kernel reads as "any" here.
    **Not in this PR yet (phase 5):** step f checks the boundaries again once the kernels
    are chosen.
@@ -390,7 +404,12 @@ this order:
      runs the feasible structure whose GEMM1 segment `owns` `kernelName1` and whose
      GEMM2 segment owns `kernelName2` (a 1-stage row: the 1-stage segment; an
      `impl__<name>__<config>` row: the whole-graph segment). A name no segment owns is
-     an error at the end state.
+     an error at the end state. A segment's `fits_row` can leave the row to another
+     structure. Where several structures run the row, the one with the fewest segments
+     wins: a row naming a fused kernel asks for the fused path, and its unfused fallback
+     runs the row where the call cannot run the fused one (for example
+     `mxmoe.gemm1_unsorted`, which needs the call fact `unsorted_routes`, else `sort.aux`
+     then `mxmoe.gemm1_raw`).
    - **`check_row`** on each segment of that structure: a row the segment cannot run is
      discarded with legacy's warning (for example `Acme stage 2 needs model_dim % 256 ==
      0; using default heuristics` in section 6.3), and the default ranking (e) picks
@@ -531,10 +550,10 @@ candidate is timed as exactly what dispatch would run.
    segment also returns `fuse_quant`, `skip_inter_quant` and `output_aux` where its
    kernel sets them. **Not in this PR yet (phase 5):** those come from the boundaries
    (item 6), and the resolver asserts that no segment returns them.
-4. **The `MoePlan`.** The boundaries are each segment's `produces(p, params)`, now with
-   the kernels chosen. **Not in this PR yet (phase 5):** every `Buf` between two
-   segments is then concrete (its rows, scales and pad fixed), and `MoePlan` refuses a
-   boundary with an open field.
+4. **The `MoePlan`.** The boundaries are each segment's `produces(p, params)` and
+   `side_outputs(p, params)`, now with the kernels chosen. **Not in this PR yet (phase
+   5):** every `Buf` between two segments is then concrete (its rows, scales and pad
+   fixed), and `MoePlan` refuses a boundary with an open field.
 5. **`plan_mismatch(p, plan)`** (not in this PR yet, phase 5) checks that the chosen
    kernels can run together. First, every segment that sets one of its
    `structure_params` (`block_m`, ...) must agree with the plan's value, or, where the
@@ -558,9 +577,9 @@ candidate is timed as exactly what dispatch would run.
    the executor launches, usually a `functools.partial` of the wrapper with the kernel
    name and the problem's constants bound; the executor adds the tensors (section 3.7).
    The sort and quant segments are chosen like any other, but they are not built.
-   Which variant runs (`sort`, `sort.aux` or `sort.flat`; `quant.a1` or
-   `quant.a1_transposed`; `quant.inter`, or none where the stage 1 quantizes its own
-   input or output) is part of the structure, decided in steps a to e. Beyond that they
+   Which variant runs (`sort`, `sort.aux`, `sort.flat` or `sort.quant_a1`; `quant.a1`;
+   `quant.inter`, or none where the stage 1 quantizes its own input or output) is part
+   of the structure, decided in steps a to e. Beyond that they
    have nothing to choose: no kernel name and no `param_space`, only the plan's
    `block_m`, which the sort reads at run time because a caller's `block_size_M`
    replaces it. So `MOEMetadata`, which has slots for the two stages only, does not
@@ -605,6 +624,8 @@ applies the output contract. `run` is an `executor.Run`: the call, the `MOEMetad
 the plan, and `run.values`, where the segments hand their results on, keyed by `Buf`
 kind: `"sorted"` (a `segments.sort.Sorted`: ids, weights, expert ids, the valid count),
 `"tokens"` and `"inter"` (the tensor and its scale, None when unquantized) and `"out"`.
+A side output is stored like a primary one. Under `AITER_MOEV2_CALL_CACHE=check` the
+executor also checks that each segment wrote exactly the kinds its plan hands on.
 Each segment runs its own ops: the stage segments subclass `segments/stage.py`'s
 `Stage1` or `Stage2`, whose `execute` launches what `build` bound with legacy
 `fused_moe_2stages`' arguments, and the sort and quant segments call their `run`. A
@@ -618,9 +639,9 @@ two-stage plan runs, in order:
    activation scales and the scatter flag. Its result is never run: it only logs, or
    raises where legacy raises. v2 does the same from the sort's `execute`
    (`run.after_sort`, `LocalDispatch.relookup`), so the logs and errors match.
-3. **Quant A1**: the plan's `quant.a1` or `quant.a1_transposed` quantizes
-   `hidden_states` into the GEMM1 input format (a no-op for bf16, or when the caller
-   passed quantized tokens).
+3. **Quant A1**: the plan's `quant.a1` quantizes `hidden_states` into the GEMM1 input
+   format (a no-op for bf16, or when the caller passed quantized tokens), with the scale
+   transposed for a stage 1 that sets `transpose_a1_scale`.
 4. **Stage 1** (`Stage1.execute`): `metadata.stage1(a1, w1, w2, sorted_ids,
    sorted_expert_ids, num_valid_ids, a2, topk, block_m=..., a1_scale=..., w1_scale=...,
    sorted_weights=...)` writes the intermediate `a2`; the routing weights are applied
@@ -913,9 +934,11 @@ name or the grammar (6.2).
 ## 5. Case B: a new capability of an existing kernel
 
 Each segment says what it supports with `Cap`s (`segments/base.py`). A field left `None`
-means "any"; a set means membership; `features` follows the subset rule (every feature
-the problem uses must be listed). Anything a problem has that no `Cap` declares rejects
-the segment, so a new input never reaches a kernel that would silently ignore it.
+means "any"; a set means membership; `features` and `extras` must list every feature and
+extra the problem has; `facts` names the call facts the segment needs. Anything a
+problem has that no `Cap` declares rejects the segment, so a new input never reaches a
+kernel that would silently ignore it. How each kind of problem field is matched, and
+which kind a new one should be, is in the `MoeProblem` docstring.
 
 To add, say, Gelu to a stage 1 that now supports it:
 
@@ -1120,10 +1143,14 @@ What each part is for:
 - **`capabilities`**: what the kernel can compute. `reject_reason(p)` comes from the
   `Cap`s. Override it only for a check a `Cap` cannot express, and keep the last
   structure of a ranking list free of such checks (ranking rule R6).
-- **`reads` / `produces`**: the resolver chains segments whose formats match. A field of
-  a `Buf` in `reads` left `None` accepts any value. `produces` returns one concrete value
-  per field (a `layout` must be one of `LAYOUTS` in `dispatch/buf.py`; add a new one
-  there, with its meaning). If your kernel fixes a format only once its kernel is chosen,
+- **`reads` / `produces` / `side_outputs`**: the op chain fixes which kinds these are
+  (`dispatch/ops.py` docstring): `produces` is the output of the last op the segment
+  covers; `side_outputs` (default none) the outputs of its earlier ops that a later
+  segment reads; `reads` what its ops read from before it. `coverage_checks.py`
+  reports a segment whose declarations break those rules. The resolver chains segments
+  whose formats match. A field of a `Buf` in `reads` left `None` accepts any value.
+  `produces` returns one concrete value per field (a `layout` must be one of `LAYOUTS`
+  in `dispatch/buf.py`; add a new one there, with its meaning). If your kernel fixes a format only once its kernel is chosen,
   narrow it in `produces(p, params)` from `params` (phase 5: also in
   `reads_with(p, params)`, as `OpusGemm2` does). If your stage 1 also quantizes its
   output for stage 2, its `covers` ends at `Op.QUANT_INTER` and it produces stage 2's
@@ -1133,8 +1160,17 @@ What each part is for:
   quant through `fuse_quant` instead.
 - **`check_row`**: a row this segment cannot run is discarded, with the warning legacy
   would log (or `RowRejection(None)` for a silent discard), and dispatch falls back to
-  the default ranking. `declines_row` is different: it sends the call back to legacy,
-  and exists only for migration parity. A new family should not need it.
+  the default ranking. `fits_row` is different: it says this structure cannot run the
+  row but another one may (a fused segment whose row its unfused fallback also runs),
+  so nothing is logged and the row goes to that structure. `declines_row` sends the
+  call back to legacy, and exists only for migration parity. A new family should not
+  need it.
+- **`Cap.facts`**: for a kernel that only some calls of a key can feed (their tensors'
+  dtypes, contiguity or sizes), require the call fact that says so (add it to
+  `CallFacts` and `local.call_facts` if it is new). Give the same row a fallback
+  structure that needs no fact, so the row still runs without it (`fits_row` above,
+  `mxmoe.gemm1_unsorted` for an example). A segment whose `Cap`s require facts is
+  never the last structure of a ranking region.
 - **`row_params`**: whatever the row sets besides `kernelName1/2`, for example
   `{"block_m": int(row["block_m"])}`.
 - **`structure_params`**: the parameters, set by the segment's own `params`, that
@@ -1172,9 +1208,11 @@ What each part is for:
   reads what it consumes from `run.values` by `Buf` kind (`run.values["sorted"]`,
   `"tokens"`, `"inter"`), launches, records each launch with
   `hooks.record_kernel("stage1" | "stage2", partial)` and stores what it produces
-  (`run.values["out"]` for the last one). A fused kernel (for example sort + GEMM1 in
-  one launch, `covers=(Op.SORT, Op.ACT)`) or a kernel of several launches with a new
-  `layout` between them (added to `LAYOUTS`) is written this way.
+  (`run.values["out"]` for the last one), its side outputs included. A fused kernel or
+  a kernel of several launches with a new `layout` between them (added to `LAYOUTS`) is
+  written this way: `mxmoe.gemm1_unsorted` (`segments/mxfp4.py`) sorts and runs GEMM1
+  in one launch, covers `(Op.SORT, Op.QUANT_INTER)`, reads only `CALL_INPUT` and hands
+  the routing on as a side output for GEMM2.
 - **Not a whole-graph implementation.** `WholeGraph` (`segments/whole_graph.py`) runs
   the shipped `impl__flydsl_gfx942__*` rows as legacy does, and is deleted with the
   legacy code. Do not register a new kernel in `aiter.fused_moe_registry`: a
@@ -1245,7 +1283,7 @@ Then register the path's name where the code and the tests list paths:
 | `reach` | Meaning | Checked |
 |---|---|---|
 | `"tuned"` | Only tuned rows run it, as in legacy | It is in no ranking entry, and some shipped row runs it |
-| `"hibernating"` | Nothing ships that runs it; only a user table (`AITER_MOEV2_TUNED_TABLE`) or a test | It is in no ranking entry, no shipped row runs it, and it has a GPU test in `tests/moe_dispatch/hibernating.py` |
+| `"hibernating"` | Nothing ships that runs it; only a user table (`AITER_CONFIG_FMOE`; phase 5: `AITER_MOEV2_TUNED_TABLE`) or a test | It is in no ranking entry, no shipped row runs it, and it has a GPU test in `tests/moe_dispatch/hibernating.py` |
 | `"ranked"` | Some default-ranking structure lists it | It is in a ranking entry |
 
 A v2-only family with no shipped rows starts as `"hibernating"`. Register its GPU test:
@@ -1255,7 +1293,10 @@ A v2-only family with no shipped rows starts as `"hibernating"`. Register its GP
 TESTS = {"acme.gemm2": "tests/test_moev2_acme.py::test_acme_gemm2_matches_reference"}
 ```
 
-Once rows naming it ship (legacy branch added, section 1), it becomes `"tuned"`.
+Once rows naming it ship (legacy branch added, section 1), it becomes `"tuned"`. The
+gate reads the frozen copy of the tables (section 4), not the live ones: rows that ship
+after the last freeze leave the segment `"hibernating"` until the inputs are refreshed
+(`snapshot.py --refresh-inputs`), and then the gate requires `"tuned"`.
 
 **Ranking it** (making it a default without a tuned row) is a behavior change, and waits
 until the migration is complete; it then comes as a PR of its own. Today the
@@ -1403,7 +1444,7 @@ What each gate guards:
 |---|---|
 | `differential.py` | v2 and legacy dispatch a grid key differently (any path) |
 | `snapshot.py` | legacy's dispatch decisions changed |
-| `coverage_checks.py` | a key legacy runs has no v2 plan (unless in `known_declines.py`), or a segment's `reach` is wrong |
+| `coverage_checks.py` | a key legacy runs has no v2 plan (unless in `known_declines.py`), a segment's `reach` is wrong, or its boundaries break the op chain's dependencies (`coverage.boundary_errors`) |
 | `key_checks.py` | a key's problem does not round-trip to the legacy key, or v2's tuned-table lookup gives other cells than legacy's |
 | `ranking_checks.py` | the ranking table breaks a rule (phase 5: or `default_plan` of the pick differs from `resolve`) |
 | `build_checks.py` (phase 5) | building a shipped row's chosen candidates (`resolver.build`) differs from what `resolve` runs for the row |
@@ -1433,6 +1474,9 @@ and fails where v2 fails and legacy passes.
   segment produces`), and the choice.
 - **Trying another plan** (phase 5): `AITER_MOE_FORCE` forces segments and params for
   every call (section 3.6b); a row in your own plan file pins the plan for one key.
+- **"<segment> wrote [...]; its plan hands on [...]"** (under
+  `AITER_MOEV2_CALL_CACHE=check`): the segment's `execute` stored other `run.values`
+  kinds than its `produces` and `side_outputs` declare.
 - **"no feasible plan"**: no chain of the path's segments covers the problem. Read the
   explain output: usually a `Cap` field, or a boundary your segment reads that nothing
   before it produces.
@@ -1463,7 +1507,8 @@ and fails where v2 fails and legacy passes.
 - [ ] `kernel_names.py`: family constant, pattern, parser, formatter, `FAMILIES`,
       `_FORMATTERS`, `parse`; names round-trip.
 - [ ] Segment: `name`, `prefixes`, `covers`, `capabilities`, `reach`, `owns`, `reads`,
-      `produces`, `build`; `check_row`, `row_params`, `param_space` as needed;
+      `produces`, `build`; `side_outputs`, `check_row`, `fits_row`, `row_params`,
+      `param_space` as needed; `Cap.facts` only with a fallback structure;
       `structure_params` if it fixes `block_m` or another boundary value;
       `default_kernels` only if ranked and its default branch names kernels.
 - [ ] Added to the path's `SEGMENTS` (or a new path with `claims` / `takes` / `ARCHS`).

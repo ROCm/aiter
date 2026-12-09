@@ -195,18 +195,11 @@ class FrozenMap(Mapping):
 
 @dataclass(frozen=True)
 class CallFacts:
-    """What the legacy `fused_moe_2stages` reads on every call besides the dispatch key
-    (`MoeProblem.call`). Its cached lookup does not read them, so neither does the
-    resolution that logs: legacy's lines come from the problem without its facts. The
-    plan a call runs is the resolution of the problem with them, the facts its
-    segments' `Cap.facts` name (`LocalDispatch.call_plan`), as `resolver.for_call`
-    makes it for the call. A fact decides only whether a segment can run the call
-    (`Cap.facts`); it never enters the tuned tables, the dispatch key or the ranking
-    conditions, and the last structure of a ranking region needs none. A fact the
-    tuner would have to choose by belongs in the key, as a feature. The defaults are
-    those of an unset environment; v2 reads the environment once
-    (`call_cache.environment()`, until `tuned.clear_cache()`), or on every call with
-    AITER_MOEV2_ENV_READ=call.
+    """Call facts (`MoeProblem.call`), the fourth kind of problem field; `MoeProblem`
+    defines the kinds and how they differ. v2 collects them once per call signature
+    (`local.call_facts`). The defaults are those of an unset environment; v2 reads the
+    environment once (`call_cache.environment()`, until `tuned.clear_cache()`), or on
+    every call with AITER_MOEV2_ENV_READ=call.
 
     - `out_over_4gib`: the stage 2 output of the call (`M x model_dim` 2-byte values)
       exceeds 32-bit byte offsets (`requires_flydsl_stage2_reduce`).
@@ -229,7 +222,7 @@ class CallFacts:
     unsorted_routes: bool = False
 
 
-# `features`: optional inputs and modes a segment must declare to be chosen.
+# The values of `MoeProblem.features` (the kinds of problem field: `MoeProblem`).
 FEATURES = frozenset(
     {
         "bias1",
@@ -248,7 +241,82 @@ FEATURES = frozenset(
 @dataclass(frozen=True)
 class MoeProblem:
     """What dispatch decides on, for one call or one engine geometry; the resolver
-    picks a plan for it."""
+    picks a plan for it.
+
+    Its fields are of four kinds, defined here; other modules refer to this.
+
+    Key fields: every field but `features`, `extras` and `call`. What the MoE computes
+    and from what: arch and CU count, shape, the formats of the activations, weights,
+    intermediate and output, the activation, the weight layout, and (v2 only) a
+    shared expert, a parallel spec, a tail, graph capture. A `Cap` lists the values it
+    supports, or for the shared expert, parallel spec and tail whether it takes one.
+
+    Features (`features`, names from `FEATURES`, each on or off): the optional inputs
+    and modes the caller uses. A bias per stage (`bias1`, `bias2`), activation scales
+    passed in (`act_scales`, `a1_scale`), the routing weights applied in stage 1
+    (`doweight_stage1`), expert parallelism (`ep_mask`), a device-side count of the
+    valid tokens (`num_local_tokens`), a stage 2 that writes into peers' buffers
+    (`scatter`), NVFP4 global weight scales (`global_scale`). Each is on when the
+    call passes that input or asks for that mode (legacy's `has_*`, `is_ep` and
+    `doweight_stage1` key arguments). A feature gives the kernels an input to consume
+    or a mode to honor: a kernel that ignored it would return a wrong result. So
+    matching is closed: a segment must list every feature the problem uses
+    (`Cap.features`), and a feature added to `FEATURES` rejects every segment until
+    one declares it.
+
+    Extras (`extras`, name -> value): instructions to dispatch that do not change the
+    result. `tuned_table`: a dedicated tuned table (FHMoE's), with its own key columns.
+    `block_size_M`: the sort block the caller fixes. `disable_inline_sort`,
+    `exclude_mxmoe`: legacy's internal switches that keep a lookup off the tuned
+    inline-sort or MXMOE rows. From legacy's other key arguments (`config_file`,
+    `block_size_M`, `_disable_inline_sort`, `_exclude_mxmoe`). With or without one the
+    MoE computes the same thing; what changes is which table, block size or kernels
+    are used. A segment that did not know an extra would silently disobey it, so
+    matching is closed by name as well: a segment must list every extra the problem
+    sets (`Cap.extras`) and honor its value; `block_size_M`, which every segment
+    takes at launch, is listed for all (`segments.base.LAUNCH_EXTRAS`).
+
+    Call facts (`call`, `CallFacts`): what this call's tensors or the environment
+    allow, which legacy reads on every call after its cached lookup. The exact output
+    size (`out_over_4gib`), the routing tensors' dtypes, contiguity and route count
+    (`unsorted_routes`, `decode_inputs`), environment switches (`force_reduce`,
+    `stage2_fp8`, ...). The caller does not ask for a fact the way it passes a
+    feature or an extra, a fact gives the kernels no input to consume, and two calls
+    with the same key can differ in it. Matching is open: a `Cap` that names no fact
+    accepts any call; one that names a fact (`Cap.facts`) needs that value. A fact is
+    for a kernel that only some calls of a key can feed. It decides what can run,
+    never what is preferred. Facts are also read at launch: `resolver.for_call` sets
+    per-call plan parameters from them (`route_reduce`, the fused decode sort), and
+    some segments read `run.facts` for kernel arguments.
+
+    Where each kind counts:
+
+    - legacy's cached `get_2stage_cfgs` key (`legacy_key`, the log lines): key fields
+      without the v2-only ones, features, extras; no facts. The plan a call runs is
+      resolved with the facts its path's segments name (`LocalDispatch.call_plan`);
+      the resolution that logs has none, as legacy's lookup has none.
+    - the tuned tables' columns (`log_keys`): arch, CU count, shape, formats,
+      activation, g1u1 and the feature `doweight_stage1`; a dedicated table adds
+      padding and gate mode. The segment that owns a row must still accept the
+      problem's other features and extras.
+    - the ranking conditions: key fields and features (e.g. "no bias"); never facts,
+      and the last structure of a ranking region needs none (`ranking._shape_free`).
+    - the call cache's signature: all four, through the call arguments they come
+      from and `MoeProblem.call`.
+
+    Choosing the kind for something new: an input or mode the caller passes, which
+    the kernels must use, is a feature; a value that tells dispatch which table, block
+    size or kernels to use, without changing the result, is an extra; a property of
+    the call's tensors or the environment that only some kernels care about is a fact,
+    unless the tuner would pick different kernels by its value, which makes it part of
+    the key.
+
+    Example of a fact: a tuned MXMOE row may name an `_unsorted` GEMM1, which also does
+    the sort. The row picks that kernel for its token bucket; whether this call's
+    routing tensors can feed it (int32 ids, fp32 weights, contiguous, no more routes
+    than experts) is the fact `unsorted_routes`. With it, `mxmoe.gemm1_unsorted` runs
+    the row; without it, the same row runs as `sort.aux` then `mxmoe.gemm1_raw`. Both
+    compute the same thing, so the tuned tables and the ranking stay as they are."""
 
     arch: str
     cu_num: int

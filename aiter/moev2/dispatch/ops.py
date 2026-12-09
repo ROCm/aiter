@@ -4,16 +4,31 @@
 
 What each op reads and writes (`OUTPUTS`, `READS`) fixes every segment's boundaries:
 the chain's dependencies decide what a segment hands on and what it reads, not the
-segment. For a segment covering `first..last` in a problem's chain (`span_errors`
-checks it):
+segment. A segment cannot hide an output a later op needs, nor hand on one nobody reads.
 
-- primary output (`Segment.produces`): the output of `last`, exactly one;
-- side outputs (`Segment.side_outputs`): exactly the outputs of the ops before `last`
-  in the span that an op after the span reads before an op after the span writes them
-  again (`sort.quant_a1` hands on the sorted routing besides the activations);
-- internal: the other outputs of the span, read only inside it; not declared;
+Outputs and reads are `Buf` kinds (`buf.KINDS`). For a segment covering `first..last`
+in a problem's chain (`span_errors` checks it), each output of its ops is one of three
+things; this is where they are defined:
+
+- primary output (`Segment.produces`): the output of `last`, exactly one. What the
+  next segment of the plan starts from.
+- side outputs (`Segment.side_outputs`): outputs of the ops before `last` that a later
+  segment still needs. Exactly those an op after the span reads before any op after
+  the span writes them again. Example: `sort.quant_a1` covers SORT..QUANT_A1; its
+  primary output is the quantized activations ("tokens"), and the routing ("sorted")
+  its SORT writes is a side output, since GEMM1 and GEMM2 read it.
+- internal: every other output of the span, read only inside it; not declared.
+  Example: `mxmoe.gemm1_unsorted` covers SORT..QUANT_INTER; the quantized
+  activations its QUANT_A1 writes are read only by its own GEMM1, so they are
+  internal, while its routing is a side output (GEMM2 reads it) and its
+  intermediate the primary output.
+
+And what it takes in:
+
 - reads (`Segment.reads`): exactly the kinds an op of the span reads before an op of
-  the span writes them, which come from an earlier segment or the call.
+  the span writes them, which come from an earlier segment or the call. Example:
+  `mxmoe.gemm1_unsorted` reads only the call's hidden_states; its own SORT writes the
+  routing GEMM1 reads.
 
 A reader takes the newest `Buf` of its kind, primary or side output; a later producer
 shadows an earlier one.
