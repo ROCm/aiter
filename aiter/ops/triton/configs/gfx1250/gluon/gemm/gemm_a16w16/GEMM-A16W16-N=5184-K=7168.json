@@ -18,13 +18,22 @@
         "waves_per_eu": 1
     },
     "M_LEQ_8": {
-        "BLOCK_K": 512,
         "BLOCK_M": 16,
-        "BLOCK_N": 32,
-        "NUM_BUFFERS": 6,
-        "kernel_type": "bandwidth_bound",
+        "BLOCK_N": 64,
+        "BLOCK_K": 512,
+        "NUM_BUFFERS": 5,
         "num_warps": 2,
-        "waves_per_eu": 1
+        "kernel_type": "compute_bound",
+        "waves_per_eu": 1,
+        "REGISTER_STORE": 1,
+        "num_ctas": 2,
+        "GROUP_SIZE_M": 1,
+        "B2B_WMMA": 1,
+        "TDM_STORE": 0,
+        "SLICED_K": 1,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 1,
+        "SPLIT_TAIL": 0
     },
     "M_LEQ_16": {
         "BLOCK_M": 16,
@@ -40,12 +49,21 @@
     },
     "M_LEQ_32": {
         "BLOCK_M": 32,
-        "BLOCK_N": 32,
-        "BLOCK_K": 512,
-        "NUM_BUFFERS": 4,
+        "BLOCK_N": 64,
+        "BLOCK_K": 256,
+        "NUM_BUFFERS": 7,
         "num_warps": 4,
-        "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 1
+        "kernel_type": "compute_bound",
+        "waves_per_eu": 1,
+        "REGISTER_STORE": 1,
+        "num_ctas": 2,
+        "GROUP_SIZE_M": 1,
+        "B2B_WMMA": 1,
+        "TDM_STORE": 0,
+        "SLICED_K": 1,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 1,
+        "SPLIT_TAIL": 0
     },
     "M_LEQ_64": {
         "BLOCK_K": 512,
@@ -57,16 +75,22 @@
         "waves_per_eu": 1
     },
     "M_LEQ_128": {
-        "BLOCK_M": 64,
-        "BLOCK_N": 64,
-        "BLOCK_K": 256,
-        "kernel_type": "bandwidth_bound",
-        "NUM_BUFFERS": 4,
-        "num_warps": 4,
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "BLOCK_K": 128,
+        "NUM_BUFFERS": 7,
+        "num_warps": 2,
+        "kernel_type": "compute_bound",
         "waves_per_eu": 1,
-        "num_ctas": 1,
-        "GROUP_SIZE_M": 0,
-        "TDM_STORE": 1
+        "REGISTER_STORE": 1,
+        "num_ctas": 4,
+        "GROUP_SIZE_M": 1,
+        "B2B_WMMA": 0,
+        "TDM_STORE": 0,
+        "SLICED_K": 1,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 1,
+        "SPLIT_TAIL": 0
     },
     "M_LEQ_256": {
         "BLOCK_M": 128,
