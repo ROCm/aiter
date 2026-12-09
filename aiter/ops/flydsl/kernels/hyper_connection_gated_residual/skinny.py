@@ -53,6 +53,7 @@ WAVE = 64
 # not share L2.
 CPOL_AGENT = 0x10
 DOWN_VEC = 8  # bf16 per 16-byte load
+HALF = DOWN_VEC // 2  # fp32 accumulator width in the down GEMV
 UP_VEC = 4
 PART_M = 4  # partial slots per column; bounds m_rows
 # i32 per arrival slot: one 128-byte line each, so columns' atomics don't
@@ -170,8 +171,9 @@ def _build_down_fused(
                 gate.append(fx.Float32(2.0) * sigmoid_f32(iv * fx.Float32(inv_hc)))
 
         # One r2 re-form feeds cols_per_wave weight rows. The dots and the sum
-        # of squares accumulate lane-wise in DOWN_VEC-wide fp32 vectors, which
-        # lower to packed FMAs; each reduces to a scalar once, after the loop.
+        # of squares accumulate lane-wise in HALF-wide fp32 vectors, two FMAs
+        # per 16-byte load, which lower to packed FMAs; each reduces to a
+        # scalar once, after the loop.
         acc = [[None] * m_rows for _ in range_constexpr(cols_per_wave)]
         sq = [None] * m_rows
         # Occupancy here is bounded by the grid (~1 wave per SIMD), not by
@@ -226,7 +228,7 @@ def _build_down_fused(
                     [
                         fx.Vector(part).to(fx.Float32)[e]
                         for part in nw_raw[i]
-                        for e in range_constexpr(DOWN_VEC // len(nw_raw[i]))
+                        for e in range_constexpr(nw_vec)
                     ],
                     dtype=fx.Float32,
                 )
@@ -248,21 +250,24 @@ def _build_down_fused(
                 else:
                     cb = fx.Vector(r_raw[i][m])
                 cf = cb.to(fx.Float32)
-                sq[m] = cf * cf if i == 0 else fmath.fma(cf, cf, sq[m])
                 # The RMS sums the raw r2; only the GEMV sees the affine,
                 # x * (1 + w) formed as x + x * w.
                 xv = cf if const_expr(fold_w) else fmath.fma(cf, nwv, cf)
-                for cc in range_constexpr(cols_per_wave):
-                    acc[cc][m] = (
-                        xv * wv[cc] if i == 0 else fmath.fma(xv, wv[cc], acc[cc][m])
-                    )
+                for h in range_constexpr(2):
+                    a, b = h * HALF, (h + 1) * HALF
+                    cfh, xvh = cf[a:b], xv[a:b]
+                    first = const_expr(i == 0 and h == 0)
+                    sq[m] = cfh * cfh if first else fmath.fma(cfh, cfh, sq[m])
+                    for cc in range_constexpr(cols_per_wave):
+                        wh = wv[cc][a:b]
+                        acc[cc][m] = (
+                            xvh * wh if first else fmath.fma(xvh, wh, acc[cc][m])
+                        )
 
         for m in range_constexpr(m_rows):
-            sq[m] = fx.Vector(sq[m]).reduce(ReductionOp.ADD, fx.Float32(0.0))
+            sq[m] = sq[m].reduce(ReductionOp.ADD, fx.Float32(0.0))
             for cc in range_constexpr(cols_per_wave):
-                acc[cc][m] = fx.Vector(acc[cc][m]).reduce(
-                    ReductionOp.ADD, fx.Float32(0.0)
-                )
+                acc[cc][m] = acc[cc][m].reduce(ReductionOp.ADD, fx.Float32(0.0))
 
         for sh in range_constexpr(log2_wave):
             off = WAVE // (2 << sh)
