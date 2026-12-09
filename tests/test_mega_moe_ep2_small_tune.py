@@ -2,8 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Config-table checks of the EP2 DeepSeek-V4.1-Flash small-input MegaMoE tune (no GPU, no torch).
 
-- A8W4 decode buckets: g2_steal + g2_cut_last on 16-64, head_uniform on 16-128, num_dispatch_cu 32 on 16-64;
-  buckets <= 8 and >= 256 keep the base tune.
+- A8W4 decode buckets: g2_steal, g2_cut_last, head_uniform and num_dispatch_cu 32 on 16-64; buckets <= 8 and
+  >= 128 keep the base tune.
 - A4W4 does not take the A8W4 decode knobs (measured for A8W4 only).
 - Every small-input config that sets g2_steal / g2_cut_last satisfies the kernel's asserts
   (mega_moe_small_m.py: no early_k, n_major 2 or en_order bit 2).
@@ -53,7 +53,7 @@ def test_ep2_a8w4_decode_knobs():
         steal = 16 <= b <= 64
         assert c.fused_stage2.g2_steal == steal, b
         assert c.fused_stage2.g2_cut_last == steal, b
-        assert c.fused_stage1.head_uniform == (b == 1 or 16 <= b <= 128), b
+        assert c.fused_stage1.head_uniform == (b == 1 or steal), b
         assert c.stage1.num_dispatch_cu == (32 if 16 <= b <= 64 else 96), b
 
 
