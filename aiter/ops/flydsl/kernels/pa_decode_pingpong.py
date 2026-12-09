@@ -626,6 +626,8 @@ def compile_pa_decode_pingpong(
 
         v_tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans(16, 64), fx.BFloat16)
         v_tr_layout = fx.make_layout(4, 1)
+        v_tr8_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans(8, 64), fx.Int8)
+        v_tr8_layout = fx.make_layout(8, 1)
 
         def pv(stage, p_flat, st):
             """O += P V for a stage; the transpose read gives lane j dim j of
@@ -640,13 +642,13 @@ def compile_pa_decode_pingpong(
             def v_parts(nb):
                 parts = []
                 if const_expr(FP8):
-                    # One 8-token transpose read per chunk pair (or chunk).
+                    # One 8-token transpose read per chunk pair (or chunk), kept
+                    # as i32 words so v_operands indexes them as widen() takes.
                     for j in range_constexpr(pairs):
-                        raw = fx.rocdl.ds_read_tr8_b64(
-                            fx.Vector.make_type(2, fx.Int32),
-                            lds.pointer(v_stage[nb] + v_imm[j], fx.Int32).llvm_ptr,
-                        ).result
-                        parts.append(fx.Vector(raw))
+                        v_reg = fx.make_rmem_tensor(v_tr8_layout, fx.Int8)
+                        v_src = lds.pointer(v_stage[nb] + v_imm[j], fx.Int8)
+                        fx.copy(v_tr8_atom, fx.make_view(v_src, v_tr8_layout), v_reg)
+                        parts.append(fx.Vector(v_reg.load()).bitcast(fx.Int32))
                     return parts
                 for c in range_constexpr(CH):
                     v_reg = fx.make_rmem_tensor(v_tr_layout, fx.BFloat16)
