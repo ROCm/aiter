@@ -2056,12 +2056,12 @@ def workspace_requirements(num_tokens: int, num_seqs: int, num_cu: int):
     """Managed-buffer requirements of a call, from host-visible shapes only, so the
     router can reserve them before launch: ``(need, blocks, capacity, tail_lo)``.
 
-    ``None`` means fewer query blocks than the 2-per-CU task budget (the generic
-    varlen kernel splits blocks there) or more blocks than the planner's LDS
-    holds: not this specialization.
+    ``None`` means fewer query blocks than the 1-per-CU task budget (too few to
+    fill the machine once, where the generic kernel's block splitting wins) or
+    more blocks than the planner's LDS holds: not this specialization.
     """
     pseudo = _pseudo_capacity(num_tokens, num_seqs, _QUERY_BLOCK)
-    if pseudo < 2 * num_cu or pseudo > _MAX_PSEUDO_SEQS:
+    if pseudo < num_cu or pseudo > _MAX_PSEUDO_SEQS:
         return None
     # Live blocks are a prefix of at least pseudo - num_seqs rows, so the last
     # `tail` of them sit at or past tail_lo.

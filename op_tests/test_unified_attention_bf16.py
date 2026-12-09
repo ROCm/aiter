@@ -809,6 +809,54 @@ def test_varlen_optimized_matches_reference(query_lengths, lengths, route_spy):
     _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()))
 
 
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+@pytest.mark.parametrize(
+    "query_lengths,lengths",
+    [
+        # Between one and two query blocks per CU, which the specialization takes
+        # and the generic kernel used to: a chunked prefill beside MTP decodes,
+        # and the band's two edges.
+        pytest.param((8,) * 4 + (7918,), (8000,) * 5, id="chunk-with-decodes"),
+        pytest.param((4096,), (8000,), id="bottom-edge"),
+        pytest.param((8160,), (16000,), id="top-edge"),
+    ],
+)
+def test_varlen_optimized_covers_one_task_per_cu(query_lengths, lengths, kv, route_spy):
+    num_cu = torch.cuda.get_device_properties(0).multi_processor_count
+    if num_cu != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    pseudo = -(-sum(query_lengths) // 16) + len(query_lengths)
+    assert num_cu <= pseudo < 2 * num_cu
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, 128)
+    scales = {}
+    if kv == "fp8":
+        k, v, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+        scales = {"k_descale": k_descale, "v_descale": v_descale}
+    _call(
+        q,
+        k,
+        v,
+        out,
+        cu,
+        used,
+        table,
+        qlen=max(query_lengths),
+        backend="flydsl",
+        **scales,
+    )
+    assert route_spy == ["optimized"]
+    if kv == "fp8":
+        k, v = k_ref, v_ref
+    _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()))
+
+
+def test_varlen_optimized_task_budget_is_one_per_cu():
+    """Below one query block per CU the generic kernel's block splitting wins."""
+    # One sequence of n blocks is a pseudo-capacity of n + 1.
+    assert unified_attention_varlen.workspace_requirements(16 * 254, 1, 256) is None
+    assert unified_attention_varlen.workspace_requirements(16 * 255, 1, 256)
+
+
 @pytest.mark.parametrize(
     "prefix,parts",
     # One 8192-query prefill: its shortest blocks (the tail) see prefix + 16..2048
