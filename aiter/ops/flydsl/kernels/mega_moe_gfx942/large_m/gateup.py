@@ -273,7 +273,8 @@ def gateup_task_emitter(
                 ]
                 # cvt_pk_fp8_f32 is unstable (not in fx.rocdl.__all__); the stable
                 # conversion, Vector.to(fx.Float8E4M3FNUZ), does not lower on FlyDSL
-                # 0.5.3 (arith.truncf has no LLVM translation).
+                # 0.5.3 (arith.truncf has no LLVM translation). It does on 0.5.5;
+                # moving to it waits for an ISA and numerics A/B, as in cvt.py.
                 low = rocdl.cvt_pk_fp8_f32(T.i32, q[0], q[1], fx.Int32(0), False)
                 word = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, q[2], q[3], low, True))
                 # FP8 columns 4 g .. 4 g + 3 of the 16-column chunk (g = lane // 16).

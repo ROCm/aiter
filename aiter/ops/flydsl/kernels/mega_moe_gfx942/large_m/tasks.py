@@ -6,8 +6,8 @@
 0) waits for arrived[b], transposes block b's A scales into recv_scale_t [K/128, rows]
 (one cache line per 16 rows' K block) and sets scaled[b] for the block's other tiles
 (with one A scale per token every tile waits for arrived[b] and reads recv_scale). Waits
-invalidate only the L1: every awaited write is in local memory, whose L2 lines probes
-keep coherent.
+invalidate only the L1: every awaited write is in local memory, mapped MTYPE_RW
+(amdgpu.mtype_local=0, the default), whose L2 lines probes keep coherent.
 """
 
 from types import SimpleNamespace

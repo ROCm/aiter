@@ -25,6 +25,8 @@ max(amax, 2^-117) / 240.
 """
 
 import dataclasses
+import warnings
+import weakref
 from contextlib import nullcontext
 
 import torch
@@ -69,13 +71,46 @@ def eligible(
     )
 
 
+def _mtype_local():
+    """amdgpu's MTYPE of local VRAM (0: RW, the default), None where unreadable."""
+    try:
+        with open("/sys/module/amdgpu/parameters/mtype_local") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def _on(stream):
-    return torch.cuda.stream(stream) if stream is not None else nullcontext()
+    """A call's stream context: ``stream`` None (the current stream), a torch stream,
+    an fx.Stream or a raw handle, as MegaMoEV2 takes them."""
+    if stream is None:
+        return nullcontext()
+    from ..tensor_shim import torch_stream
+
+    return torch.cuda.stream(torch_stream(stream))
+
+
+def _bound(name, key):
+    """MegaMoEV2's bound-weight attribute ``name``, read-only here: assigning it would
+    not rebind the layer, ``bind_weights`` does."""
+
+    def refuse(self, value):
+        raise AttributeError(
+            f"{name}: MegaMoEGfx942 binds weights with bind_weights(w1, w1_scale, w2, "
+            "w2_scale)"
+        )
+
+    return property(lambda self: self._W[key], refuse)
 
 
 class MegaMoEGfx942:
     """One rank's EP4 / EP8 a8w4 MoE layer (construction is collective); a call runs on
-    the current stream (or ``stream``) of the layer's device. It holds the main path,
+    the current stream (or ``stream``) of the layer's device. Calls on one instance, on
+    every path, must be ordered on one stream: a call's flags carry an epoch that only
+    the previous call's last kernel advances (batches that overlap need their own
+    instances). main and the hybrid path add every rank's rows into the output with
+    BF16 atomics in no fixed order, so their output is not bitwise reproducible from
+    run to run; small_M sums a token's rows in slot order and is. It holds the main path,
     the hybrid path (``hybrid.py``; not with ``large_m_enabled=False``, MegaMoEV2's
     switch, which also turns ``route_policy.hybrid`` off; None: built) and small_M up
     to max(``small_m_mtprs``) tokens per rank (none by default). ``route`` picks
@@ -85,8 +120,16 @@ class MegaMoEGfx942:
     max_tokens runs the hybrid path with every large_M task its split takes (main where
     the policy has no hybrid), never small_M. ``x_quant``: x's FP8 scales, "per_1x128"
     (one per 128 columns) or "per_token" (one per row, every path;
-    ``forward_prequant`` then takes x_scale [T, 1]). ``check_route`` (debugging) has
-    every call compare the ranks' paths first."""
+    ``forward_prequant`` then takes scales [T, 1]). ``check_route`` (debugging) has
+    every call compare the ranks' paths first. The waits across XCDs invalidate only
+    the L1: they need local VRAM mapped MTYPE_RW (amdgpu.mtype_local=0, the default),
+    whose L2 lines probes keep coherent."""
+
+    # MegaMoEV2's bound weights (callers that assign them get an error, not a no-op)
+    _s1_w1 = _bound("_s1_w1", "w1")
+    _s1_w1_scale = _bound("_s1_w1_scale", "w1_scale")
+    w2 = _bound("w2", "w2")
+    w2_scale = _bound("w2_scale", "w2_scale")
 
     def __init__(
         self,
@@ -137,6 +180,14 @@ class MegaMoEGfx942:
             raise TypeError(f"route_policy {route_policy!r}: expected a RoutePolicy")
         if x_quant not in X_QUANTS:
             raise ValueError(f"x_quant={x_quant!r}: expected one of {X_QUANTS}")
+        mtype = _mtype_local()
+        if mtype not in (None, 0):
+            warnings.warn(
+                f"amdgpu.mtype_local={mtype}: MegaMoEGfx942's waits across XCDs need "
+                "local VRAM mapped MTYPE_RW (amdgpu.mtype_local=0, the default)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         large_on = large_m_enabled is None or bool(large_m_enabled)
 
         self._cus = device_cus()
@@ -219,20 +270,31 @@ class MegaMoEGfx942:
         return _weights.prepare_weights(w1, w1_scale, w2, w2_scale)
 
     def _weight_dict(self, w1, w1_scale, w2, w2_scale):
-        key = (w1.data_ptr(), w1_scale.data_ptr(), w2.data_ptr(), w2_scale.data_ptr())
-        W = self._weights.get(key)
-        if W is None:
-            self._check_weights(w1, w1_scale, w2, w2_scale)
-            W = {
-                "w1": w1,
-                "w1_scale": w1_scale,
-                "w1_exp": _weights.tail_exp(w1, w1_scale),
-                "w2": w2,
-                "w2_scale": w2_scale,
-                "w2_exp": _weights.tail_exp(w2, w2_scale),
+        """The kernels' weight arguments. The four tensors are checked the first time
+        they are bound (by object and address); the cache holds no reference to them,
+        and the entries of freed tensors go at the next miss."""
+        ts = (w1, w1_scale, w2, w2_scale)
+        key = tuple((id(t), t.data_ptr()) for t in ts)
+        hit = self._weights.get(key)
+        if hit is None or any(r() is not t for r, t in zip(hit[0], ts)):
+            # a freed tensor's id and address can come back with another tensor
+            self._weights = {
+                k: v
+                for k, v in self._weights.items()
+                if all(r() is not None for r in v[0])
             }
-            self._weights[key] = W
-        return W
+            self._check_weights(*ts)
+            exps = (_weights.tail_exp(w1, w1_scale), _weights.tail_exp(w2, w2_scale))
+            hit = (tuple(weakref.ref(t) for t in ts), exps)
+            self._weights[key] = hit
+        return {
+            "w1": w1,
+            "w1_scale": w1_scale,
+            "w1_exp": hit[1][0],
+            "w2": w2,
+            "w2_scale": w2_scale,
+            "w2_exp": hit[1][1],
+        }
 
     def _check_weights(self, w1, w1_scale, w2, w2_scale):
         """``prepare_weights``' output for this rank's experts, contiguous on its
@@ -449,7 +511,7 @@ class MegaMoEGfx942:
     def forward_prequant(
         self,
         x_q,
-        x_scale,
+        scales,
         wts,
         topk_ids,
         *,
@@ -458,22 +520,23 @@ class MegaMoEGfx942:
         route=None,
         stream=None,
         slice_output=True,
+        mask_invalid_slots=None,
     ):
-        """``forward`` on x already quantized (x_q float8_e4m3fnuz [T, H], x_scale f32
-        [T, H / 128] per 1x128, or [T, 1] with ``x_quant="per_token"``), on the main
-        path or the hybrid path."""
+        """``forward`` on x already quantized (x_q float8_e4m3fnuz [T, H], ``scales``
+        f32 [T, H / 128] per 1x128, or [T, 1] with ``x_quant="per_token"``), on the main
+        path or the hybrid path (slice_output, mask_invalid_slots: no effect)."""
         T, H = x_q.shape
         if T > self.mtpr:
             raise ValueError(f"{T} rows: at most max_tok_per_rank={self.mtpr}")
         shape = (T, 1 if self.x_quant == "per_token" else H // 128)
-        if x_q.dtype != torch.float8_e4m3fnuz or x_scale.dtype != torch.float32:
+        if x_q.dtype != torch.float8_e4m3fnuz or scales.dtype != torch.float32:
             raise TypeError(
-                f"x_q {x_q.dtype} / x_scale {x_scale.dtype}: expected "
+                f"x_q {x_q.dtype} / scales {scales.dtype}: expected "
                 "float8_e4m3fnuz / float32"
             )
-        if tuple(x_scale.shape) != shape or x_scale.device != self.dev:
+        if tuple(scales.shape) != shape or scales.device != self.dev:
             raise ValueError(
-                f"x_scale {tuple(x_scale.shape)} on {x_scale.device}: expected "
+                f"scales {tuple(scales.shape)} on {scales.device}: expected "
                 f"{shape} on {self.dev}"
             )
         route, _ = self._pick(T, counts, max_tokens, route, prequant=True)
@@ -481,14 +544,16 @@ class MegaMoEGfx942:
             ids, w = self._routes(x_q, topk_ids, wts)
             main_only = self._main_only(route, counts, max_tokens)
             return self._extend(route).forward(
-                x_q, ids, w, self._W, x_scale, main_only=main_only
+                x_q, ids, w, self._W, scales, main_only=main_only
             )
 
     def forward_small_m(
         self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True
     ):
         """MegaMoEV2's small-input call; ``max_tokens``: the most rows on any rank (the
-        same on every rank), which on MI308X also picks the kernel variant."""
+        same on every rank), which on MI308X also picks the kernel variant. Its kernel
+        spins on its peers and needs every CU: its whole grid must be resident at once,
+        so nothing may run on another stream (or under a CU mask) meanwhile."""
         if self._small is None:
             raise RuntimeError("the small-input path is off (small_m_mtprs)")
         if x_bf16.dtype != torch.bfloat16:

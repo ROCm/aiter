@@ -220,6 +220,13 @@ def tasks(
                             fx.BFloat16,
                             align=4,
                         )
+                        # Agent scope though out may be another rank's: out is in the
+                        # MORI heap, mapped uncached, so the add runs at the owning
+                        # GPU's memory whatever the scope, and finish's flags (after
+                        # this kernel completes) order it before out is read. At
+                        # system scope LLVM expands this packed BF16 add into a
+                        # compare-and-swap loop (gfx942, FlyDSL 0.5.5: 96 atomics ->
+                        # 116 cmpswap with waits, +8% instructions).
                         fx.atomic_add(
                             get_element_ptr(_global_base_ptr1(row_addr), s * 128),
                             pk,

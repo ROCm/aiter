@@ -46,7 +46,8 @@ def _fp8x4_pack(a, b, c, d):
     ]
     # cvt_pk_fp8_f32 is unstable (not in fx.rocdl.__all__); the stable conversion,
     # Vector.to(fx.Float8E4M3FNUZ), does not lower on FlyDSL 0.5.3 (arith.truncf has
-    # no LLVM translation; gfx942 compile-only probe).
+    # no LLVM translation; gfx942 compile-only probe). It does on 0.5.5; moving to it
+    # waits for an ISA and numerics A/B.
     lo = rocdl.cvt_pk_fp8_f32(T.i32, v[0], v[1], fx.Int32(0), False)
     packed = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, v[2], v[3], lo, True))
     mag = packed & fx.Uint32(0x7F7F7F7F)

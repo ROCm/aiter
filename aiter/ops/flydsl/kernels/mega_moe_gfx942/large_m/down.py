@@ -255,7 +255,8 @@ def down_task_emitter(
                         # lane, so no wave-uniform buffer resource
                         # (fx.rocdl.BufferAtomicPkAdd) covers them, and fx.atomic_add on
                         # a <2 x bf16> pointer fails an alignment assertion in FlyDSL
-                        # 0.5.3 (compile-only probe).
+                        # 0.5.3 (compile-only probe). No sc1 (agent scope), as main.py's
+                        # combine: out is in the uncached MORI heap.
                         llvm.inline_asm(
                             None,
                             [
