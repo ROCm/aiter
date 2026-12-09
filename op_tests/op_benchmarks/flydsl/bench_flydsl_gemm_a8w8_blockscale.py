@@ -119,6 +119,17 @@ SETS = {
         for n, k in _MIMO_NK
         for m in (1, 2, 4, 8, 16, 32, 64, 128, 256)
     ],
+    # The 12 shapes of the CKTile tuning of aiter PR 7932, whose times that PR
+    # reports stand in for a CKTile arm this tree cannot build (no 3rdparty).
+    "pr7932": [
+        (f"MiMo V2.6 {n}x{k}", m, n, k, _BOTH)
+        for n, k, ms in (
+            (3392, 6144, (11784, 17976, 24600, 32768)),
+            (32768, 6144, (1473, 2247, 3075, 4096)),
+            (6144, 16384, (1473, 2247, 3075, 4096)),
+        )
+        for m in ms
+    ],
 }
 SETS["mimo"] = SETS["mimo_prefill"] + SETS["mimo_4k"] + SETS["decode"]
 

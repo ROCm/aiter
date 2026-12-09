@@ -16,7 +16,7 @@ applies:
 | short tiles (32/64/128 x 128) | M > 128 and the narrow tiles' grid leaves CUs idle, while the 128x128 grid fits one round | more, shorter WGs on the idle CUs |
 | 256x128, split-K | M <= 64 whenever a split fits one round | streaming B is the cost: splitting K puts more WGs on it, and the folder reads half-width partials |
 | 256x128, unsplit, live rows | M <= 64, the 256x128 grid fills more than half a round | the grid already fills the CUs; a split would only add the fold |
-| narrow 256x128 (split 2 when it pays) | M > 64, 256x256 tiles fill at most half the CUs, the 256x128 grid fits one round | twice the WGs of 256x256 tiles |
+| narrow 256x128 (split-K when it pays) | M > 64, 256x256 tiles fill at most half the CUs, the 256x128 grid fits one round | twice the WGs of 256x256 tiles |
 | 256x256, split-K | M <= 256, the grid under half a round | the K tiles saved on the longest WG outweigh the partial write and fold |
 | mixed grid | K >= 4096, a partial last round that fits one round of 256x128 tiles | the partial last round runs as 256x128 tiles, about 0.8 of a full tile's time |
 | 256x256, live rows 32 / 64 / 128 | otherwise; M <= 128 skips the padding rows | the default; padding rows issue no MFMA |
@@ -25,8 +25,10 @@ The 256x256 and 256x128 bodies take N % 256 <= 128 tails in a half-N body
 (TAIL_HN), and N <= 128 runs the half-N body throughout.
 
 Known limits (MI355X, B out of cache):
-- Mid M (65-512) at N = 3392-6144 launches 54-135 WGs on 256 CUs; CK and asm
-  are faster there and hold those tuned rows.
+- Mid M (65-512) at N = 3392-6144 launches 54-135 WGs on 256 CUs, and CK and
+  asm hold those tuned rows. Over M 72-112 the narrow split-K plan is now
+  1.18-1.38x faster than the time those rows record, and 128x6144x16384 beats
+  its asm row (29.9 us against 33.3): both are worth retuning.
 - The skinny A-read rule gives up skinny wins on preshuffled B at K = 16384
   (N 3392-32768, 16-128 MiB of A reads: 1.04-1.20x), as a larger limit loses
   4-8x6144x16384 to its 4-split plan (0.82-0.96x); 2x6144x16384 keeps skinny
@@ -168,16 +170,24 @@ def _decode_narrow_splits(M: int, N: int, K: int) -> int:
 
 
 def _narrow_splits(M: int, N: int, K: int) -> int:
-    """2 on top of 256x128 tiles when the K tiles it saves the longest WG
-    (~0.93 us each) outweigh the partial write, ticket and fold (~5 us, plus
-    ~5 us more as the split grid approaches all CUs), else 1."""
+    """Split-K degree on top of 256x128 tiles, 1 when no split pays.
+
+    A split pays when the K tiles it saves the longest WG (~0.93 us each)
+    outweigh the partial write, ticket and fold (~5 us, plus ~5 us more as the
+    split grid approaches all CUs). The degree is then the one the M <= 64 path
+    picks, which the grid and the partial traffic bound: capping it at 2 left
+    M 72-112 over N 3392-6144 at K 6144 running 1.33-1.43x slower than the
+    4-split plan those bounds allow.
+    """
     pairs = K // TILE_K // 2
     grid = _ceildiv(M, TILE_M) * _ceildiv(N, BLOCK_N)
     if pairs < 2 or grid * 2 > NUM_CUS:
         return 1
     saved_us = (pairs - _ceildiv(pairs, 2)) * 2 * 0.93
     cost_us = 5.0 + 5.0 * grid * 2 / NUM_CUS
-    return 2 if saved_us > cost_us else 1
+    if saved_us <= cost_us:
+        return 1
+    return _split_degree(grid, M, N, K, MAX_SPLITS, 0.3)
 
 
 def _splits(M: int, N: int, K: int) -> int:
