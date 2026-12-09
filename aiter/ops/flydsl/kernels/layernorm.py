@@ -12,31 +12,28 @@ LayerNorm(x) = (x - mean) / sqrt(var + eps) * gamma + beta
     ``build_fused_add_layernorm_smoothquant_module``: multiply the result by
     a per-column scale and quantize it with one scale per row.
 
-From FlyDSL ``kernels/norm/layernorm_kernel.py`` (commit e19823b8, unchanged
-up to v0.5.5), with the imports and ``_ELEM_TYPES`` adapted, without the
-backward and dynamic-quant builders, and with three additions that FlyDSL
-does not have, each computing what the CK kernels these replaced computed:
+All four are one kernel, ``_build_rows_module``, that computes what the CK
+``layernorm2d_fwd`` kernels these replaced computed, the way they did:
 
-  - ``x_bias``: with ``x_bias=True`` a kernel adds the ``[N]`` vector
-    ``XBias`` to every row in fp32 before anything else; with
-    ``x_bias=False`` it computes what FlyDSL's does and only carries an
-    unused ``XBias`` operand.
-  - The quant kernels read ``XScale`` as fp32, not as the input dtype.
-  - The quant kernels can write fp8 as well as int8.
+  - The thread layout comes from CK's instance table (``_CK_LAYOUTS``): the
+    row length picks how many rows a block normalizes, how many threads a row
+    takes and how many elements a thread loads at once.
+  - The row statistics are Welford's where CK used them, and the sum of
+    squares elsewhere (``_uses_welford``).
+  - Rows longer than CK's single-pass kernels are read twice instead of
+    being kept in registers.
 
-FlyDSL's launchers validate the operand dtypes; here the launch wrappers in
-``aiter/ops/flydsl/layernorm.py`` do.
+Started from FlyDSL ``kernels/norm/layernorm_kernel.py`` (commit e19823b8),
+whose tile load, store and bf16 conversion helpers remain.
 
-The plain kernel takes contiguous ``[M, N]`` rows and contiguous ``[N]``
-affine parameters as bare pointers, the others take them as tensors; one
-block per row; ``N``, the dtype and ``eps`` are compile-time constants.
-
-Two paths:
-  - Vector path (16-bit dtype, N % VEC_WIDTH == 0): buffer-backed tiled copy
-    over N / VEC_WIDTH tiles, input cached in registers across the passes.
-  - Scalar path (fp32, or N not divisible by VEC_WIDTH): scalar
-    implementation, one pass per reduction.
+The operands are bare pointers: contiguous ``[M, N]`` rows and contiguous
+``[N]`` parameters of the input dtype, an fp32 ``[N]`` ``XScale``, an fp32
+``[M]`` ``YScale`` and, for the quantizing kernels, an ``Output`` of bytes.
+The launch wrappers in ``aiter/ops/flydsl/layernorm.py`` check that. ``N``,
+the dtype and ``eps`` are compile-time constants.
 """
+
+from typing import NamedTuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -47,16 +44,85 @@ from flydsl.runtime.device import get_rocm_arch
 
 EPS = 1e-5
 
-BLOCK_THREADS = 256
 VEC_WIDTH = 8
+WARP_THREADS = 64
 
 # aiter's kernels_common.dtype_to_elem_type returns MLIR types; this kernel
 # needs the fx numeric types.
-_ELEM_TYPES = {"f32": fx.Float32, "f16": fx.Float16, "bf16": fx.BFloat16}
+_ELEM_TYPES = {"f16": fx.Float16, "bf16": fx.BFloat16}
 
 
 def dtype_to_elem_type(dtype_str: str):
     return _ELEM_TYPES[dtype_str]
+
+
+class RowLayout(NamedTuple):
+    """How a block's threads cover rows of one length: ``rows`` rows per
+    block, each on ``threads`` threads; a thread takes ``repeat`` tiles of
+    ``vec`` elements, tile ``t`` of the row on thread ``t % threads``. With
+    ``two_pass`` the thread reads its tiles again to normalize them."""
+
+    rows: int
+    threads: int
+    repeat: int
+    vec: int
+    two_pass: bool
+
+
+# CK's layernorm2d_fwd instances (example/ck_tile/02_layernorm2d/generate.py):
+# (longest row, [(rows, threads, repeat, vec), ...]). A row takes the first
+# group that holds it and, in the group, the first entry whose ``vec`` divides
+# its length.
+_CK_LAYOUTS = (
+    (64, [(8, 8, 1, 8), (4, 16, 1, 4), (4, 64, 1, 1)]),
+    (128, [(4, 16, 1, 8), (4, 64, 1, 2), (4, 64, 2, 1)]),
+    (256, [(4, 64, 1, 4), (4, 64, 2, 2), (4, 64, 4, 1)]),
+    (512, [(4, 64, 1, 8), (4, 64, 2, 4), (4, 64, 4, 2), (4, 64, 8, 1)]),
+    (768, [(4, 64, 3, 4), (4, 64, 6, 2), (4, 64, 12, 1)]),
+    (1024, [(2, 128, 1, 8), (2, 128, 2, 4), (2, 128, 4, 2), (1, 256, 4, 1)]),
+    (1536, [(4, 64, 3, 8), (2, 128, 3, 4), (1, 256, 3, 2), (1, 256, 6, 1)]),
+    (2048, [(1, 256, 1, 8), (1, 256, 2, 4), (1, 256, 4, 2), (1, 256, 8, 1)]),
+    (3072, [(1, 128, 3, 8), (1, 256, 3, 4), (1, 256, 6, 2), (1, 1024, 3, 1)]),
+    (4096, [(1, 256, 2, 8), (1, 256, 4, 4), (1, 1024, 2, 2), (1, 1024, 4, 1)]),
+    (6144, [(1, 256, 3, 8), (1, 512, 3, 4), (1, 1024, 3, 2), (1, 1024, 6, 1)]),
+    (8192, [(1, 256, 4, 8), (1, 512, 4, 4), (1, 1024, 4, 2), (1, 1024, 8, 1)]),
+)
+# CK's two-pass instances for longer rows; ``repeat`` is per chunk of
+# ``threads * repeat * vec`` elements.
+_CK_TWO_PASS_LAYOUTS = [
+    (1, 1024, 1, 8),
+    (1, 256, 4, 4),
+    (1, 256, 12, 2),
+    (1, 1024, 4, 1),
+]
+# CK has no quantizing kernel for rows over its single-pass limit. Those keep
+# the layout this kernel had before it followed CK's table.
+_LONG_QUANT_THREADS = 256
+
+# CK computes the statistics with Welford's update for rows longer than this
+# whose output is not quantized, and from the sum of squares otherwise.
+_WELFORD_MIN_N = 64
+
+
+def _uses_welford(N: int, quant: bool) -> bool:
+    return not quant and N > _WELFORD_MIN_N
+
+
+def row_layout(N: int, quant: bool) -> RowLayout:
+    for max_n, layouts in _CK_LAYOUTS:
+        if N <= max_n:
+            for rows, threads, repeat, vec in layouts:
+                if N % vec == 0:
+                    return RowLayout(rows, threads, repeat, vec, False)
+    if quant:
+        vec = next(v for v in (8, 4, 2, 1) if N % v == 0)
+        repeat = -(-(N // vec) // _LONG_QUANT_THREADS)
+        return RowLayout(1, _LONG_QUANT_THREADS, repeat, vec, False)
+    for rows, threads, repeat, vec in _CK_TWO_PASS_LAYOUTS:
+        if N % vec == 0:
+            chunks = -(-N // (threads * repeat * vec))
+            return RowLayout(rows, threads, repeat * chunks, vec, True)
+    raise AssertionError("a vec of 1 divides every N")
 
 
 def _load_vec(copy_atom, vec_width, elem_dtype, div_tensor, idx):
@@ -71,13 +137,8 @@ def _store_vec(copy_atom, vec_width, elem_dtype, val, div_tensor, idx):
     fx.copy(copy_atom, r, fx.slice(div_tensor, (None, idx)))
 
 
-def _to_elem_scalar(dtype_str: str, elem_dtype, y):
-    if const_expr(dtype_str == "f32"):
-        return y
-    return y.to(elem_dtype)
-
-
 def _to_elem_vec(dtype_str: str, elem_dtype, use_hw_cvt_bf16: bool, y):
+    """Eight fp32 values rounded to the dtype."""
     if const_expr(dtype_str == "bf16"):
         if const_expr(use_hw_cvt_bf16):
             return y.to(elem_dtype)
@@ -92,499 +153,108 @@ def _to_elem_vec(dtype_str: str, elem_dtype, use_hw_cvt_bf16: bool, y):
         odd_sh = odd << 16
         packed = even | odd_sh
         return packed.bitcast(elem_dtype)
-    if const_expr(dtype_str == "f32"):
-        return y
     return y.to(elem_dtype)
 
 
-def build_layernorm_module(
-    N: int,
-    dtype_str: str,
-    store_stats: bool = False,
-    eps: float = EPS,
-    x_bias: bool = False,
-):
-    if store_stats and x_bias:
-        raise ValueError("store_stats with x_bias has no launcher")
-    arch = get_rocm_arch()
-    USE_HW_CVT_PK_BF16_F32 = (arch == "gfx950") or str(arch).startswith("gfx95")
-
-    elem_bits = 32 if dtype_str == "f32" else 16
-    USE_VEC_N = elem_bits <= 16 and N % VEC_WIDTH == 0
-    VEC_TILES = N // VEC_WIDTH if USE_VEC_N else 0
-    NUM_VEC_ITERS = (VEC_TILES + BLOCK_THREADS - 1) // BLOCK_THREADS if USE_VEC_N else 0
-
-    BlockReduce = fx.coop.BlockReduce[fx.Float32x2, BLOCK_THREADS]
-    SharedStorage = BlockReduce.SharedStorage
-
-    # ── GPU kernel ────────────────────────────────────────────────────────
-    @flyc.kernel
-    def layernorm_kernel(
-        Input: fx.Pointer,
-        Gamma: fx.Pointer,
-        Beta: fx.Pointer,
-        Output: fx.Pointer,
-        Mean: fx.Pointer,
-        Rstd: fx.Pointer,
-        XBias: fx.Pointer,
-    ):
-        bid = fx.block_idx.x
-        tid = fx.thread_idx.x
-
-        elem_dtype = dtype_to_elem_type(dtype_str)
-        fm_fast = arith.FastMathFlags.fast
-        eps_c = eps
-
-        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-
-        # The wrapper guarantees contiguous [M, N] rows and contiguous [N]
-        # affine parameters. Reconstruct only this block's static views so the
-        # kernel ABI carries one address per argument, without shape/stride
-        # metadata for layouts already fixed by the contract.
-        row_layout = fx.make_layout(N, 1)
-        scalar_layout = fx.make_layout(1, 1)
-        bid_i64 = fx.Int64(bid)
-        row_offset = bid_i64 * N
-        Input_buf = fx.rocdl.make_buffer_tensor((Input + row_offset).view(row_layout))
-        Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma.view(row_layout))
-        Beta_buf = fx.rocdl.make_buffer_tensor(Beta.view(row_layout))
-        if const_expr(x_bias):
-            XBias_buf = fx.rocdl.make_buffer_tensor(XBias.view(row_layout))
-        Output_buf = fx.rocdl.make_buffer_tensor((Output + row_offset).view(row_layout))
-
-        if const_expr(store_stats):
-            mean_row = fx.rocdl.make_buffer_tensor((Mean + bid_i64).view(scalar_layout))
-            rstd_row = fx.rocdl.make_buffer_tensor((Rstd + bid_i64).view(scalar_layout))
-
-        # ── helpers: wave / block reduction ───────────────────────────────
-
-        def block_reduce_add2(val0, val1):
-            with fx.fastmath(fm_fast):
-                values = fx.Vector.from_elements([val0, val1], fx.Float32)
-                total = BlockReduce(values, fx.ReductionOp.ADD, storage=lds)
-            return total[0], total[1]
-
-        def compute_mean_rstd(sum_val, sumsq_val):
-            inv_n = 1.0 / float(N)
-            mean = sum_val * inv_n
-            mean_sq = sumsq_val * inv_n
-            mean2 = mean * mean
-            var = mean_sq - mean2
-            is_neg = var < 0.0
-            var = is_neg.select(0.0, var)
-            var_eps = var + eps_c
-            rstd = fmath.rsqrt(var_eps, fastmath=fm_fast)
-            return mean, rstd
-
-        # ==================================================================
-        # Vector path for every complete f16/bf16 vec8 row.
-        # ==================================================================
-        if const_expr(USE_VEC_N):
-            c_zero_f = fx.Float32(0.0)
-            thread_sum = c_zero_f
-            thread_sumsq = c_zero_f
-            in_local = []
-
-            # ── Layout API: buffer-backed tensors + tiled access ─────
-            in_div = fx.logical_divide(Input_buf, fx.make_layout(VEC_WIDTH, 1))
-            out_div = fx.logical_divide(Output_buf, fx.make_layout(VEC_WIDTH, 1))
-            gamma_div = fx.logical_divide(Gamma_buf, fx.make_layout(VEC_WIDTH, 1))
-            beta_div = fx.logical_divide(Beta_buf, fx.make_layout(VEC_WIDTH, 1))
-            if const_expr(x_bias):
-                xb_div = fx.logical_divide(XBias_buf, fx.make_layout(VEC_WIDTH, 1))
-
-            copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), elem_bits)
-
-            # ── Pass 1: load input, accumulate sum / sumsq ───────────────
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                is_valid = idx < VEC_TILES
-                idx_safe = is_valid.select(idx, 0)
-                vec = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, in_div, idx_safe)
-                in_local.append(vec)
-                x = vec.to(fx.Float32)
-                if const_expr(x_bias):
-                    x = x + _load_vec(
-                        copy_atom, VEC_WIDTH, elem_dtype, xb_div, idx_safe
-                    ).to(fx.Float32)
-
-                x2 = x * x
-                red = x.reduce(ReductionOp.ADD, fastmath=fm_fast)
-                red2 = x2.reduce(ReductionOp.ADD, fastmath=fm_fast)
-                thread_sum = thread_sum + is_valid.select(red, c_zero_f)
-                thread_sumsq = thread_sumsq + is_valid.select(red2, c_zero_f)
-
-            sum_val, sumsq_val = block_reduce_add2(thread_sum, thread_sumsq)
-            mean, rstd = compute_mean_rstd(sum_val, sumsq_val)
-
-            if const_expr(store_stats):  # noqa: SIM102  trace-time flag, runtime lane
-                if tid == 0:
-                    mean_row[0] = mean
-                    rstd_row[0] = rstd
-
-            # ── Pass 2: normalize + affine + store ───────────────────────
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                if idx < VEC_TILES:
-                    g = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, gamma_div, idx).to(
-                        fx.Float32
-                    )
-                    b = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, beta_div, idx).to(
-                        fx.Float32
-                    )
-                    x = in_local[tile_i].to(fx.Float32)
-                    if const_expr(x_bias):
-                        # Loaded again rather than kept: the cached input
-                        # stays one 128-bit vector per tile.
-                        x = x + _load_vec(
-                            copy_atom, VEC_WIDTH, elem_dtype, xb_div, idx
-                        ).to(fx.Float32)
-                    y = (x - mean) * rstd
-                    y = y * g + b
-                    out_e = _to_elem_vec(
-                        dtype_str, elem_dtype, USE_HW_CVT_PK_BF16_F32, y
-                    )
-                    _store_vec(copy_atom, VEC_WIDTH, elem_dtype, out_e, out_div, idx)
-
-        else:
-            # ==============================================================
-            # Generic path: 2-pass scalar implementation for arbitrary N
-            # ==============================================================
-            c_zero_f = fx.Float32(0.0)
-            thread_sum = c_zero_f
-            thread_sumsq = c_zero_f
-
-            # ── Pass 1: sum + sumsq ──────────────────────────────────────
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                is_valid = idx < N
-                idx_safe = is_valid.select(idx, 0)
-                x_e = Input_buf[idx_safe]
-                x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
-                if const_expr(x_bias):
-                    xb_e = XBias_buf[idx_safe]
-                    x = x + (xb_e if dtype_str == "f32" else xb_e.to(fx.Float32))
-                x2 = x * x
-                x_safe = is_valid.select(x, c_zero_f)
-                x2_safe = is_valid.select(x2, c_zero_f)
-                thread_sum = thread_sum + x_safe
-                thread_sumsq = thread_sumsq + x2_safe
-
-            sum_val, sumsq_val = block_reduce_add2(thread_sum, thread_sumsq)
-            mean, rstd = compute_mean_rstd(sum_val, sumsq_val)
-
-            if const_expr(store_stats):  # noqa: SIM102  trace-time flag, runtime lane
-                if tid == 0:
-                    mean_row[0] = mean
-                    rstd_row[0] = rstd
-
-            # ── Pass 2: normalize + affine + store ───────────────────────
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                if idx < N:
-                    x_e = Input_buf[idx]
-                    g_e = Gamma_buf[idx]
-                    b_e = Beta_buf[idx]
-                    x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
-                    g = g_e if dtype_str == "f32" else g_e.to(fx.Float32)
-                    b = b_e if dtype_str == "f32" else b_e.to(fx.Float32)
-                    if const_expr(x_bias):
-                        xb_e = XBias_buf[idx]
-                        x = x + (xb_e if dtype_str == "f32" else xb_e.to(fx.Float32))
-                    diff = x - mean
-                    norm = diff * rstd
-                    scaled = norm * g
-                    y = scaled + b
-                    y_e = _to_elem_scalar(dtype_str, elem_dtype, y)
-                    Output_buf[idx] = y_e
-
-    # ── JIT host launcher ─────────────────────────────────────────────────
-    if store_stats:
-
-        @flyc.jit
-        def launch_layernorm(
-            Input: fx.Pointer,
-            Gamma: fx.Pointer,
-            Beta: fx.Pointer,
-            Output: fx.Pointer,
-            Mean: fx.Pointer,
-            Rstd: fx.Pointer,
-            m_in: fx.Int32,
-            stream: fx.Stream = fx.Stream(None),  # noqa: B008
-        ):
-            launcher = layernorm_kernel(Input, Gamma, Beta, Output, Mean, Rstd, Gamma)
-            launcher.launch(
-                grid=(m_in, 1, 1),
-                block=(BLOCK_THREADS, 1, 1),
-                stream=stream,
-            )
-
-        return launch_layernorm
-
-    if x_bias:
-
-        @flyc.jit
-        def launch_layernorm_x_bias(
-            Input: fx.Pointer,
-            Gamma: fx.Pointer,
-            Beta: fx.Pointer,
-            Output: fx.Pointer,
-            XBias: fx.Pointer,
-            m_in: fx.Int32,
-            stream: fx.Stream = fx.Stream(None),  # noqa: B008
-        ):
-            launcher = layernorm_kernel(Input, Gamma, Beta, Output, Gamma, Gamma, XBias)
-            launcher.launch(
-                grid=(m_in, 1, 1),
-                block=(BLOCK_THREADS, 1, 1),
-                stream=stream,
-            )
-
-        return launch_layernorm_x_bias
-
-    @flyc.jit
-    def launch_layernorm(
-        Input: fx.Pointer,
-        Gamma: fx.Pointer,
-        Beta: fx.Pointer,
-        Output: fx.Pointer,
-        m_in: fx.Int32,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
-    ):
-        launcher = layernorm_kernel(Input, Gamma, Beta, Output, Gamma, Gamma, Gamma)
-        launcher.launch(
-            grid=(m_in, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            stream=stream,
-        )
-
-    return launch_layernorm
+# ── Tiles: ``vec`` elements as a vector, or one element as a scalar ─────────
 
 
-def build_fused_add_layernorm_module(
-    N: int, dtype_str: str, eps: float = EPS, x_bias: bool = False
-):
-    """``ResidualOut = Input + XBias + ResidualIn``, summed in fp32 and rounded
-    to the dtype, and ``Output`` the layer norm of that rounded sum. The
-    operands are tensors: contiguous ``[M, N]`` rows and contiguous ``[N]``
-    parameters; without ``x_bias``, ``XBias`` is not read."""
-    arch = get_rocm_arch()
-    USE_HW_CVT_PK_BF16_F32 = (arch == "gfx950") or str(arch).startswith("gfx95")
+def _tile_view(buf, width: int):
+    """``buf`` in tiles of ``width`` elements; elements themselves for 1."""
+    if const_expr(width == 1):
+        return buf
+    return fx.logical_divide(buf, fx.make_layout(width, 1))
 
-    elem_bits = 32 if dtype_str == "f32" else 16
-    USE_VEC_N = elem_bits <= 16 and N % VEC_WIDTH == 0
-    VEC_TILES = N // VEC_WIDTH if USE_VEC_N else 0
-    NUM_VEC_ITERS = (VEC_TILES + BLOCK_THREADS - 1) // BLOCK_THREADS if USE_VEC_N else 0
 
-    BlockReduce = fx.coop.BlockReduce[fx.Float32x2, BLOCK_THREADS]
-    SharedStorage = BlockReduce.SharedStorage
+def _tile_atom(width: int, elem_bits: int):
+    if const_expr(width == 1):
+        return None
+    copy_op = getattr(fx.rocdl, f"BufferCopy{width * elem_bits}b")
+    return fx.make_copy_atom(copy_op(), elem_bits)
 
-    @flyc.kernel
-    def fused_add_layernorm_kernel(
-        Input: fx.Tensor,
-        ResidualIn: fx.Tensor,
-        Gamma: fx.Tensor,
-        Beta: fx.Tensor,
-        Output: fx.Tensor,
-        ResidualOut: fx.Tensor,
-        XBias: fx.Tensor,
-    ):
-        bid = fx.block_idx.x
-        tid = fx.thread_idx.x
 
-        elem_dtype = dtype_to_elem_type(dtype_str)
-        fm_fast = arith.FastMathFlags.fast
-        eps_c = eps
+def _load_tile(vec: int, elem_dtype, atom, view, idx):
+    if const_expr(vec == 1):
+        return view[idx]
+    return _load_vec(atom, vec, elem_dtype, view, idx)
 
-        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
 
-        def block_reduce_add2(val0, val1):
-            with fx.fastmath(fm_fast):
-                values = fx.Vector.from_elements([val0, val1], fx.Float32)
-                total = BlockReduce(values, fx.ReductionOp.ADD, storage=lds)
-            return total[0], total[1]
+def _store_tile(vec: int, elem_dtype, atom, val, view, idx):
+    if const_expr(vec == 1):
+        view[idx] = val
+    else:
+        _store_vec(atom, vec, elem_dtype, val, view, idx)
 
-        def compute_mean_rstd(sum_val, sumsq_val):
-            inv_n = 1.0 / float(N)
-            mean = sum_val * inv_n
-            mean_sq = sumsq_val * inv_n
-            var = mean_sq - mean * mean
-            var = (var < 0.0).select(0.0, var)
-            return mean, fmath.rsqrt(var + eps_c, fastmath=fm_fast)
 
-        # ==================================================================
-        # Vector path for every complete f16/bf16 vec8 row.
-        # ==================================================================
-        if const_expr(USE_VEC_N):
-            c_zero_f = fx.Float32(0.0)
-            thread_sum = c_zero_f
-            thread_sumsq = c_zero_f
-            added_local = []
+def _to_elem_tile(vec: int, dtype_str: str, elem_dtype, use_hw_cvt_bf16: bool, y):
+    if const_expr(vec == 1):
+        return y.to(elem_dtype)
+    if const_expr(vec == VEC_WIDTH or dtype_str != "bf16" or use_hw_cvt_bf16):
+        return _to_elem_vec(dtype_str, elem_dtype, use_hw_cvt_bf16, y)
+    # No vector fp32 -> bf16 conversion on this architecture below eight wide.
+    return fx.Vector.from_elements(
+        [y[j].to(elem_dtype) for j in range(vec)], elem_dtype
+    )
 
-            Input_buf = fx.rocdl.make_buffer_tensor(Input)
-            ResidualIn_buf = fx.rocdl.make_buffer_tensor(ResidualIn)
-            Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
-            Beta_buf = fx.rocdl.make_buffer_tensor(Beta)
-            if const_expr(x_bias):
-                XBias_buf = fx.rocdl.make_buffer_tensor(XBias)
-            Output_buf = fx.rocdl.make_buffer_tensor(Output)
-            ResidualOut_buf = fx.rocdl.make_buffer_tensor(ResidualOut)
 
-            row_in = fx.slice(Input_buf, (bid, None))
-            row_residual_in = fx.slice(ResidualIn_buf, (bid, None))
-            row_out = fx.slice(Output_buf, (bid, None))
-            row_residual_out = fx.slice(ResidualOut_buf, (bid, None))
+def _tile_sum(vec: int, x):
+    if const_expr(vec == 1):
+        return x
+    return x.reduce(ReductionOp.ADD, fastmath=arith.FastMathFlags.fast)
 
-            in_div = fx.logical_divide(row_in, fx.make_layout(VEC_WIDTH, 1))
-            residual_in_div = fx.logical_divide(
-                row_residual_in, fx.make_layout(VEC_WIDTH, 1)
-            )
-            gamma_div = fx.logical_divide(Gamma_buf, fx.make_layout(VEC_WIDTH, 1))
-            beta_div = fx.logical_divide(Beta_buf, fx.make_layout(VEC_WIDTH, 1))
-            if const_expr(x_bias):
-                xb_div = fx.logical_divide(XBias_buf, fx.make_layout(VEC_WIDTH, 1))
-            out_div = fx.logical_divide(row_out, fx.make_layout(VEC_WIDTH, 1))
-            residual_out_div = fx.logical_divide(
-                row_residual_out, fx.make_layout(VEC_WIDTH, 1)
-            )
 
-            copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), elem_bits)
+def _tile_abs_max(vec: int, y):
+    if const_expr(vec == 1):
+        return (y < 0.0).select(fx.Float32(0.0) - y, y)
+    abs_mask = full(vec, fx.Uint32(0x7FFFFFFF), fx.Uint32)
+    y_abs = (y.bitcast(fx.Uint32) & abs_mask).bitcast(fx.Float32)
+    return y_abs.reduce(ReductionOp.MAX)
 
-            # Pass 1: add residual, cache/store it, and accumulate sum/sumsq.
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                is_valid = idx < VEC_TILES
-                idx_safe = is_valid.select(idx, 0)
-                x = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, in_div, idx_safe).to(
-                    fx.Float32
-                )
-                if const_expr(x_bias):
-                    # As the CK kernel did: x_bias first, then the residual.
-                    x = x + _load_vec(
-                        copy_atom, VEC_WIDTH, elem_dtype, xb_div, idx_safe
-                    ).to(fx.Float32)
-                residual = _load_vec(
-                    copy_atom, VEC_WIDTH, elem_dtype, residual_in_div, idx_safe
-                ).to(fx.Float32)
-                added_e = _to_elem_vec(
-                    dtype_str, elem_dtype, USE_HW_CVT_PK_BF16_F32, x + residual
-                )
-                added_local.append(added_e)
-                added = added_e.to(fx.Float32)
-                added2 = added * added
-                sum_val = added.reduce(ReductionOp.ADD, fastmath=fm_fast)
-                sumsq_val = added2.reduce(ReductionOp.ADD, fastmath=fm_fast)
-                thread_sum = thread_sum + is_valid.select(sum_val, c_zero_f)
-                thread_sumsq = thread_sumsq + is_valid.select(sumsq_val, c_zero_f)
-                if idx < VEC_TILES:
-                    _store_vec(
-                        copy_atom, VEC_WIDTH, elem_dtype, added_e, residual_out_div, idx
-                    )
 
-            sum_val, sumsq_val = block_reduce_add2(thread_sum, thread_sumsq)
-            mean, rstd = compute_mean_rstd(sum_val, sumsq_val)
+# ── Welford statistics, as CK's welford_update and welford_merge ───────────
 
-            # Pass 2: normalize + affine + store, reusing cached added values.
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                if idx < VEC_TILES:
-                    added = added_local[tile_i].to(fx.Float32)
-                    g = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, gamma_div, idx).to(
-                        fx.Float32
-                    )
-                    b = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, beta_div, idx).to(
-                        fx.Float32
-                    )
-                    y = (added - mean) * rstd
-                    y = y * g + b
-                    y_e = _to_elem_vec(dtype_str, elem_dtype, USE_HW_CVT_PK_BF16_F32, y)
-                    _store_vec(copy_atom, VEC_WIDTH, elem_dtype, y_e, out_div, idx)
 
-        else:
-            # ==============================================================
-            # Generic path: scalar 2-pass implementation for arbitrary N
-            # ==============================================================
-            Input_buf = fx.rocdl.make_buffer_tensor(Input)
-            ResidualIn_buf = fx.rocdl.make_buffer_tensor(ResidualIn)
-            Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
-            Beta_buf = fx.rocdl.make_buffer_tensor(Beta)
-            if const_expr(x_bias):
-                XBias_buf = fx.rocdl.make_buffer_tensor(XBias)
-            Output_buf = fx.rocdl.make_buffer_tensor(Output)
-            ResidualOut_buf = fx.rocdl.make_buffer_tensor(ResidualOut)
+def _welford_merge(a, b):
+    """Merge two ``[mean, sum of squared deviations, count, 0]`` partials."""
+    count_a = a[2]
+    count_b = b[2]
+    count = count_a + count_b
+    b_over = (count == 0.0).select(fx.Float32(0.0), count_b / count)
+    delta = b[0] - a[0]
+    mean = a[0] + delta * b_over
+    m2 = a[1] + b[1] + delta * delta * count_a * b_over
+    return fx.Vector.from_elements([mean, m2, count, fx.Float32(0.0)], fx.Float32)
 
-            row_in = fx.slice(Input_buf, (bid, None))
-            row_residual_in = fx.slice(ResidualIn_buf, (bid, None))
-            row_out = fx.slice(Output_buf, (bid, None))
-            row_residual_out = fx.slice(ResidualOut_buf, (bid, None))
 
-            c_zero_f = fx.Float32(0.0)
-            thread_sum = c_zero_f
-            thread_sumsq = c_zero_f
+def _welford_update(mean, m2, x, count: int):
+    """``x`` is this thread's ``count``-th value."""
+    delta = x - mean
+    mean = mean + delta * (1.0 / float(count))
+    return mean, m2 + delta * (x - mean)
 
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                is_valid = idx < N
-                idx_safe = is_valid.select(idx, 0)
-                x_e = row_in[idx_safe]
-                r_e = row_residual_in[idx_safe]
-                x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
-                if const_expr(x_bias):
-                    xb_e = XBias_buf[idx_safe]
-                    x = x + (xb_e if dtype_str == "f32" else xb_e.to(fx.Float32))
-                residual = r_e if dtype_str == "f32" else r_e.to(fx.Float32)
-                added_e = _to_elem_scalar(dtype_str, elem_dtype, x + residual)
-                added = added_e if dtype_str == "f32" else added_e.to(fx.Float32)
-                added_safe = is_valid.select(added, c_zero_f)
-                thread_sum = thread_sum + added_safe
-                thread_sumsq = thread_sumsq + is_valid.select(added * added, c_zero_f)
-                if idx < N:
-                    row_residual_out[idx] = added_e
 
-            sum_val, sumsq_val = block_reduce_add2(thread_sum, thread_sumsq)
-            mean, rstd = compute_mean_rstd(sum_val, sumsq_val)
+def _welford_tile(vec: int, stats, x, base_count: int, is_valid):
+    """Add a tile to the thread's ``(mean, m2, count)``. A thread's valid
+    tiles are its first ones, so its running count is a constant."""
+    mean, m2, count = stats
+    m, s = mean, m2
+    if const_expr(vec == 1):
+        m, s = _welford_update(m, s, x, base_count + 1)
+    else:
+        for j in range(vec):
+            m, s = _welford_update(m, s, x[j], base_count + j + 1)
+    step = is_valid.select(fx.Float32(float(vec)), fx.Float32(0.0))
+    return is_valid.select(m, mean), is_valid.select(s, m2), count + step
 
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                if idx < N:
-                    added_e = row_residual_out[idx]
-                    g_e = Gamma_buf[idx]
-                    b_e = Beta_buf[idx]
-                    added = added_e if dtype_str == "f32" else added_e.to(fx.Float32)
-                    g = g_e if dtype_str == "f32" else g_e.to(fx.Float32)
-                    b = b_e if dtype_str == "f32" else b_e.to(fx.Float32)
-                    y = (added - mean) * rstd
-                    y = y * g + b
-                    y_e = _to_elem_scalar(dtype_str, elem_dtype, y)
-                    row_out[idx] = y_e
 
-    @flyc.jit
-    def launch_fused_add_layernorm(
-        Input: fx.Tensor,
-        ResidualIn: fx.Tensor,
-        Gamma: fx.Tensor,
-        Beta: fx.Tensor,
-        Output: fx.Tensor,
-        ResidualOut: fx.Tensor,
-        XBias: fx.Tensor,
-        m_in: fx.Int32,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
-    ):
-        launcher = fused_add_layernorm_kernel(
-            Input, ResidualIn, Gamma, Beta, Output, ResidualOut, XBias
-        )
-        launcher.launch(
-            grid=(m_in, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            stream=stream,
-        )
-
-    return launch_fused_add_layernorm
-
+# ── Quantized output ────────────────────────────────────────────────────────
 
 # Largest magnitude of the fp8 format each architecture's conversion
 # instruction writes: e4m3fnuz on gfx942, OCP e4m3fn on gfx950.
 _FP8_MAX = {"gfx942": 240.0, "gfx950": 448.0}
+
+# Bytes per store of quantized output, and fp32 smooth scales per load.
+_QUANT_WIDTH = 4
 
 
 def _quant_dtype_max(dtype_str: str) -> float:
@@ -607,32 +277,522 @@ def _f32x4_to_fp8(a, b, c, d):
     return fx.Int32(fx.rocdl.cvt_pk_fp8_f32(T.i32, c, d, lo, 1))
 
 
-def _quantize_vec(quant_dtype_str: str, q):
-    """Eight scaled fp32 values as eight output bytes: truncated to int8, or
-    converted to fp8."""
-    if const_expr(quant_dtype_str == "fp8"):
+def _fp8_bytes(a, b, c, d):
+    """The four fp8 bytes of ``_f32x4_to_fp8`` as the low half of a vector."""
+    word = _f32x4_to_fp8(a, b, c, d)
+    return fx.Vector.from_elements([word, word], fx.Int32).bitcast(fx.Int8)
+
+
+def _quantize_tile(vec: int, quant_dtype_str: str, q):
+    """A tile of scaled fp32 values as its output bytes, truncated to int8 or
+    converted to fp8: a list of vectors of ``min(vec, 4)`` bytes, or one byte
+    for ``vec`` 1."""
+    fp8 = quant_dtype_str == "fp8"
+    if const_expr(vec == 1):
+        if const_expr(fp8):
+            return _f32x4_to_fp8(q, q, q, q).to(fx.Int8)
+        return q.to(fx.Int8)
+    if const_expr(vec == 2):
+        if const_expr(fp8):
+            b = _fp8_bytes(q[0], q[1], q[0], q[1])
+            return [b.shuffle(b, [0, 1])]
+        return [q.to(fx.Int8)]
+    if const_expr(vec == 4):
+        if const_expr(fp8):
+            b = _fp8_bytes(q[0], q[1], q[2], q[3])
+            return [b.shuffle(b, [0, 1, 2, 3])]
+        return [q.to(fx.Int8)]
+    if const_expr(fp8):
         words = [
             _f32x4_to_fp8(q[i], q[i + 1], q[i + 2], q[i + 3])
             for i in range(0, VEC_WIDTH, 4)
         ]
-        return fx.Vector.from_elements(words, fx.Int32).bitcast(fx.Int8)
-    return q.to(fx.Int8)
+        q_i8 = fx.Vector.from_elements(words, fx.Int32).bitcast(fx.Int8)
+    else:
+        q_i8 = q.to(fx.Int8)
+    return [q_i8.shuffle(q_i8, [0, 1, 2, 3]), q_i8.shuffle(q_i8, [4, 5, 6, 7])]
 
 
-def _quantize_scalar(quant_dtype_str: str, q):
-    if const_expr(quant_dtype_str == "fp8"):
-        return _f32x4_to_fp8(q, q, q, q).to(fx.Int8)
-    return q.to(fx.Int8)
-
-
-def _load_xscale_vec(copy_atom, div_tensor, idx):
-    """Eight fp32 smooth scales, as two 128-bit loads of four."""
-    half = VEC_WIDTH // 2
-    lo = _load_vec(copy_atom, half, fx.Float32, div_tensor, idx * 2)
-    hi = _load_vec(copy_atom, half, fx.Float32, div_tensor, idx * 2 + 1)
+def _load_xscale_tile(vec: int, atom, view, idx):
+    """A tile's fp32 smooth scales; ``view`` is in tiles of ``min(vec, 4)``."""
+    if const_expr(vec == 1):
+        return view[idx]
+    if const_expr(vec <= _QUANT_WIDTH):
+        return _load_vec(atom, vec, fx.Float32, view, idx)
+    lo = _load_vec(atom, _QUANT_WIDTH, fx.Float32, view, idx * 2)
+    hi = _load_vec(atom, _QUANT_WIDTH, fx.Float32, view, idx * 2 + 1)
     return fx.Vector.from_elements(
         [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]], fx.Float32
     )
+
+
+def _build_rows_module(
+    N: int,
+    dtype_str: str,
+    eps: float,
+    x_bias: bool,
+    add: bool,
+    quant_dtype_str: str | None,
+):
+    """The launcher of the kernel for rows of ``N`` elements.
+
+    ``Output = layer_norm(Input + XBias) * Gamma + Beta``. With ``add``,
+    ``ResidualOut = Input + XBias + ResidualIn``, summed in fp32 and rounded
+    to the dtype, is normalized instead. With ``quant_dtype_str`` ("i8", the
+    quotient truncated, or "fp8", the architecture's format, rounded) the
+    result is multiplied by ``XScale`` and divided by ``YScale[i] = max|row i|
+    / quant max`` before it is stored."""
+    arch = get_rocm_arch()
+    USE_HW_CVT_PK_BF16_F32 = (arch == "gfx950") or str(arch).startswith("gfx95")
+    quant = quant_dtype_str is not None
+    quant_dtype_max = _quant_dtype_max(quant_dtype_str) if quant else 0.0
+
+    ROWS, THREADS, REPEAT, VEC, TWO_PASS = row_layout(N, quant)
+    BLOCK_THREADS = ROWS * THREADS
+    TILES = N // VEC
+    WELFORD = _uses_welford(N, quant)
+    # A row's threads are whole warps, or a power-of-two part of one.
+    LANES = min(THREADS, WARP_THREADS)
+    ROW_WARPS = THREADS // LANES
+    QUANT_VEC = min(VEC, _QUANT_WIDTH)
+    QUANT_STORES = VEC // QUANT_VEC
+
+    @fx.struct
+    class SharedStorage:
+        # One [mean, m2, count, -], [sum, sumsq, -, -] or [max, -, -, -] per warp.
+        slots: fx.Array[fx.Float32, 4 * max(BLOCK_THREADS // WARP_THREADS, 1), 16]
+
+    @flyc.kernel
+    def layernorm_rows_kernel(
+        Input: fx.Pointer,
+        Gamma: fx.Pointer,
+        Beta: fx.Pointer,
+        Output: fx.Pointer,
+        XBias: fx.Pointer,
+        ResidualIn: fx.Pointer,
+        ResidualOut: fx.Pointer,
+        XScale: fx.Pointer,
+        YScale: fx.Pointer,
+        M: fx.Int32,
+    ):
+        bid = fx.block_idx.x
+        tid = fx.thread_idx.x
+
+        elem_dtype = dtype_to_elem_type(dtype_str)
+        fm_fast = arith.FastMathFlags.fast
+        c_zero_f = fx.Float32(0.0)
+        c_one_f = fx.Float32(1.0)
+        inv_n = 1.0 / float(N)
+
+        if const_expr(ROWS == 1):
+            row_in_block = 0
+            lane = tid
+        else:
+            row_in_block = tid // THREADS
+            lane = tid % THREADS
+            # The last block can hold fewer than ROWS rows.
+            in_row = (bid * ROWS + row_in_block) < M
+
+        if const_expr(ROW_WARPS > 1):
+            lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+
+        # One buffer per block and operand, so that its descriptor is uniform
+        # over the wave; a thread addresses its row inside it.
+        block_layout = fx.make_layout(ROWS * N, 1)
+        row_layout_n = fx.make_layout(N, 1)
+        block_offset = fx.Int64(bid) * (ROWS * N)
+
+        Input_buf = fx.rocdl.make_buffer_tensor(
+            (Input + block_offset).view(block_layout)
+        )
+        Output_buf = fx.rocdl.make_buffer_tensor(
+            (Output + block_offset).view(block_layout)
+        )
+        Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma.view(row_layout_n))
+        Beta_buf = fx.rocdl.make_buffer_tensor(Beta.view(row_layout_n))
+
+        atom = _tile_atom(VEC, 16)
+        in_t = _tile_view(Input_buf, VEC)
+        gamma_t = _tile_view(Gamma_buf, VEC)
+        beta_t = _tile_view(Beta_buf, VEC)
+        if const_expr(x_bias):
+            XBias_buf = fx.rocdl.make_buffer_tensor(XBias.view(row_layout_n))
+            xb_t = _tile_view(XBias_buf, VEC)
+        if const_expr(add):
+            ResidualIn_buf = fx.rocdl.make_buffer_tensor(
+                (ResidualIn + block_offset).view(block_layout)
+            )
+            ResidualOut_buf = fx.rocdl.make_buffer_tensor(
+                (ResidualOut + block_offset).view(block_layout)
+            )
+            res_in_t = _tile_view(ResidualIn_buf, VEC)
+            res_out_t = _tile_view(ResidualOut_buf, VEC)
+        if const_expr(quant):
+            XScale_buf = fx.rocdl.make_buffer_tensor(XScale.view(row_layout_n))
+            YScale_buf = fx.rocdl.make_buffer_tensor(
+                (YScale + fx.Int64(bid) * ROWS).view(fx.make_layout(ROWS, 1))
+            )
+            xscale_t = _tile_view(XScale_buf, QUANT_VEC)
+            out_q_t = _tile_view(Output_buf, QUANT_VEC)
+            atom_xs = _tile_atom(QUANT_VEC, 32)
+            atom_q = _tile_atom(QUANT_VEC, 8)
+        else:
+            out_t = _tile_view(Output_buf, VEC)
+
+        # ── Pass 1: the value to normalize and the row statistics ────────
+        cached = []
+        stats = (c_zero_f, c_zero_f, c_zero_f)
+        thread_sum = c_zero_f
+        thread_sumsq = c_zero_f
+        for rep in range_constexpr(REPEAT):
+            tile = lane + rep * THREADS
+            is_valid = tile < TILES
+            if const_expr(ROWS > 1):
+                is_valid = is_valid & in_row
+            idx = is_valid.select(row_in_block * TILES + tile, 0)
+            col = is_valid.select(tile, 0)
+            x_e = _load_tile(VEC, elem_dtype, atom, in_t, idx)
+            x = x_e.to(fx.Float32)
+            if const_expr(x_bias):
+                x = x + _load_tile(VEC, elem_dtype, atom, xb_t, col).to(fx.Float32)
+            if const_expr(add):
+                # As the CK kernel did: x_bias first, then the residual.
+                x = x + _load_tile(VEC, elem_dtype, atom, res_in_t, idx).to(fx.Float32)
+                x_e = _to_elem_tile(
+                    VEC, dtype_str, elem_dtype, USE_HW_CVT_PK_BF16_F32, x
+                )
+                x = x_e.to(fx.Float32)
+                if is_valid:
+                    _store_tile(VEC, elem_dtype, atom, x_e, res_out_t, idx)
+            if const_expr(not TWO_PASS):
+                # The rounded sum with ``add``, the input without: x_bias is
+                # loaded again rather than kept in fp32.
+                cached.append(x_e)
+            if const_expr(WELFORD):
+                stats = _welford_tile(VEC, stats, x, rep * VEC, is_valid)
+            else:
+                thread_sum = thread_sum + is_valid.select(_tile_sum(VEC, x), c_zero_f)
+                thread_sumsq = thread_sumsq + is_valid.select(
+                    _tile_sum(VEC, x * x), c_zero_f
+                )
+
+        # ── The row's mean and 1 / sqrt(var + eps) ───────────────────────
+        if const_expr(WELFORD):
+            partial = fx.Vector.from_elements(
+                [stats[0], stats[1], stats[2], c_zero_f], fx.Float32
+            )
+            # A bare vector would be read as four scalar items; name the element.
+            total = fx.coop.warp_reduce(
+                partial, _welford_merge, width=LANES, _dtype=fx.Float32x4
+            )
+            if const_expr(ROW_WARPS > 1):
+                if tid % WARP_THREADS == 0:
+                    slot = (tid // WARP_THREADS) * 4
+                    lds.slots[slot] = total[0]
+                    lds.slots[slot + 1] = total[1]
+                    lds.slots[slot + 2] = total[2]
+                gpu.barrier()
+                first = row_in_block * (ROW_WARPS * 4)
+                total = fx.Vector.from_elements(
+                    [
+                        lds.slots[first],
+                        lds.slots[first + 1],
+                        lds.slots[first + 2],
+                        c_zero_f,
+                    ],
+                    fx.Float32,
+                )
+                for w in range_constexpr(1, ROW_WARPS):
+                    other = fx.Vector.from_elements(
+                        [
+                            lds.slots[first + 4 * w],
+                            lds.slots[first + 4 * w + 1],
+                            lds.slots[first + 4 * w + 2],
+                            c_zero_f,
+                        ],
+                        fx.Float32,
+                    )
+                    total = _welford_merge(total, other)
+            mean = total[0]
+            var = total[1] * inv_n
+        else:
+            partial = fx.Vector.from_elements([thread_sum, thread_sumsq], fx.Float32)
+            with fx.fastmath(fm_fast):
+                total = fx.coop.warp_reduce(
+                    partial, ReductionOp.ADD, width=LANES, _dtype=fx.Float32x2
+                )
+            sum_val = total[0]
+            sumsq_val = total[1]
+            if const_expr(ROW_WARPS > 1):
+                if tid % WARP_THREADS == 0:
+                    slot = (tid // WARP_THREADS) * 4
+                    lds.slots[slot] = sum_val
+                    lds.slots[slot + 1] = sumsq_val
+                gpu.barrier()
+                first = row_in_block * (ROW_WARPS * 4)
+                sum_val = lds.slots[first]
+                sumsq_val = lds.slots[first + 1]
+                for w in range_constexpr(1, ROW_WARPS):
+                    sum_val = sum_val + lds.slots[first + 4 * w]
+                    sumsq_val = sumsq_val + lds.slots[first + 4 * w + 1]
+            mean = sum_val * inv_n
+            var = sumsq_val * inv_n - mean * mean
+            var = (var < 0.0).select(c_zero_f, var)
+        rstd = fmath.rsqrt(var + eps, fastmath=fm_fast)
+
+        # ── Pass 2: normalize and apply the affine parameters ────────────
+        if const_expr(not quant):
+            for rep in range_constexpr(REPEAT):
+                tile = lane + rep * THREADS
+                is_valid = tile < TILES
+                if const_expr(ROWS > 1):
+                    is_valid = is_valid & in_row
+                if is_valid:
+                    idx = row_in_block * TILES + tile
+                    if const_expr(not TWO_PASS):
+                        x_e = cached[rep]
+                    elif const_expr(add):
+                        x_e = _load_tile(VEC, elem_dtype, atom, res_out_t, idx)
+                    else:
+                        x_e = _load_tile(VEC, elem_dtype, atom, in_t, idx)
+                    x = x_e.to(fx.Float32)
+                    if const_expr(x_bias and not add):
+                        x = x + _load_tile(VEC, elem_dtype, atom, xb_t, tile).to(
+                            fx.Float32
+                        )
+                    g = _load_tile(VEC, elem_dtype, atom, gamma_t, tile).to(fx.Float32)
+                    b = _load_tile(VEC, elem_dtype, atom, beta_t, tile).to(fx.Float32)
+                    y = (x - mean) * rstd
+                    y = y * g + b
+                    y_e = _to_elem_tile(
+                        VEC, dtype_str, elem_dtype, USE_HW_CVT_PK_BF16_F32, y
+                    )
+                    _store_tile(VEC, elem_dtype, atom, y_e, out_t, idx)
+        else:
+            # Keep the smooth-scaled result and find the row's largest magnitude.
+            thread_row_max = c_zero_f
+            y_local = []
+            for rep in range_constexpr(REPEAT):
+                tile = lane + rep * THREADS
+                is_valid = tile < TILES
+                if const_expr(ROWS > 1):
+                    is_valid = is_valid & in_row
+                col = is_valid.select(tile, 0)
+                x = cached[rep].to(fx.Float32)
+                if const_expr(x_bias and not add):
+                    x = x + _load_tile(VEC, elem_dtype, atom, xb_t, col).to(fx.Float32)
+                g = _load_tile(VEC, elem_dtype, atom, gamma_t, col).to(fx.Float32)
+                b = _load_tile(VEC, elem_dtype, atom, beta_t, col).to(fx.Float32)
+                y = (x - mean) * rstd
+                y = y * g + b
+                y = y * _load_xscale_tile(VEC, atom_xs, xscale_t, col)
+                y_local.append(y)
+                thread_row_max = fx.max(
+                    thread_row_max, is_valid.select(_tile_abs_max(VEC, y), c_zero_f)
+                )
+
+            row_max = fx.coop.warp_reduce(
+                thread_row_max, ReductionOp.MAX, width=LANES, _dtype=fx.Float32
+            )
+            if const_expr(ROW_WARPS > 1):
+                # Finish readers of the sums before reusing their slots.
+                gpu.barrier()
+                if tid % WARP_THREADS == 0:
+                    lds.slots[(tid // WARP_THREADS) * 4] = row_max
+                gpu.barrier()
+                first = row_in_block * (ROW_WARPS * 4)
+                row_max = lds.slots[first]
+                for w in range_constexpr(1, ROW_WARPS):
+                    row_max = fx.max(row_max, lds.slots[first + 4 * w])
+
+            scale = row_max / fx.Float32(quant_dtype_max)
+            final_scale = (scale == c_zero_f).select(c_one_f, scale)
+            if const_expr(ROWS > 1):
+                if (lane == 0) & in_row:
+                    YScale_buf[row_in_block] = final_scale
+            else:
+                if tid == 0:
+                    YScale_buf[0] = final_scale
+            inv_scale = c_one_f / final_scale
+
+            # ── Pass 3: quantize with the row's scale ────────────────────
+            for rep in range_constexpr(REPEAT):
+                tile = lane + rep * THREADS
+                is_valid = tile < TILES
+                if const_expr(ROWS > 1):
+                    is_valid = is_valid & in_row
+                if is_valid:
+                    idx = row_in_block * TILES + tile
+                    q = _quantize_tile(VEC, quant_dtype_str, y_local[rep] * inv_scale)
+                    if const_expr(VEC == 1):
+                        Output_buf[idx] = q
+                    else:
+                        for k in range_constexpr(QUANT_STORES):
+                            _store_vec(
+                                atom_q,
+                                QUANT_VEC,
+                                fx.Int8,
+                                q[k],
+                                out_q_t,
+                                idx * QUANT_STORES + k,
+                            )
+
+    # ── JIT host launchers ────────────────────────────────────────────────
+    # An operand a kernel does not read is given Gamma.
+    GRID_ROUND = ROWS - 1
+
+    if quant and add:
+
+        @flyc.jit
+        def launch_fused_add_layernorm_smoothquant(
+            Input: fx.Pointer,
+            ResidualIn: fx.Pointer,
+            Gamma: fx.Pointer,
+            Beta: fx.Pointer,
+            XScale: fx.Pointer,
+            Output: fx.Pointer,
+            ResidualOut: fx.Pointer,
+            YScale: fx.Pointer,
+            XBias: fx.Pointer,
+            m_in: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        ):
+            launcher = layernorm_rows_kernel(
+                Input,
+                Gamma,
+                Beta,
+                Output,
+                XBias,
+                ResidualIn,
+                ResidualOut,
+                XScale,
+                YScale,
+                m_in,
+            )
+            launcher.launch(
+                grid=((m_in + GRID_ROUND) // ROWS, 1, 1),
+                block=(BLOCK_THREADS, 1, 1),
+                stream=stream,
+            )
+
+        return launch_fused_add_layernorm_smoothquant
+
+    if quant:
+
+        @flyc.jit
+        def launch_layernorm_smoothquant(
+            Input: fx.Pointer,
+            Gamma: fx.Pointer,
+            Beta: fx.Pointer,
+            XScale: fx.Pointer,
+            Output: fx.Pointer,
+            YScale: fx.Pointer,
+            XBias: fx.Pointer,
+            m_in: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        ):
+            launcher = layernorm_rows_kernel(
+                Input, Gamma, Beta, Output, XBias, Gamma, Gamma, XScale, YScale, m_in
+            )
+            launcher.launch(
+                grid=((m_in + GRID_ROUND) // ROWS, 1, 1),
+                block=(BLOCK_THREADS, 1, 1),
+                stream=stream,
+            )
+
+        return launch_layernorm_smoothquant
+
+    if add:
+
+        @flyc.jit
+        def launch_fused_add_layernorm(
+            Input: fx.Pointer,
+            ResidualIn: fx.Pointer,
+            Gamma: fx.Pointer,
+            Beta: fx.Pointer,
+            Output: fx.Pointer,
+            ResidualOut: fx.Pointer,
+            XBias: fx.Pointer,
+            m_in: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        ):
+            launcher = layernorm_rows_kernel(
+                Input,
+                Gamma,
+                Beta,
+                Output,
+                XBias,
+                ResidualIn,
+                ResidualOut,
+                Gamma,
+                Gamma,
+                m_in,
+            )
+            launcher.launch(
+                grid=((m_in + GRID_ROUND) // ROWS, 1, 1),
+                block=(BLOCK_THREADS, 1, 1),
+                stream=stream,
+            )
+
+        return launch_fused_add_layernorm
+
+    if x_bias:
+
+        @flyc.jit
+        def launch_layernorm_x_bias(
+            Input: fx.Pointer,
+            Gamma: fx.Pointer,
+            Beta: fx.Pointer,
+            Output: fx.Pointer,
+            XBias: fx.Pointer,
+            m_in: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        ):
+            launcher = layernorm_rows_kernel(
+                Input, Gamma, Beta, Output, XBias, Gamma, Gamma, Gamma, Gamma, m_in
+            )
+            launcher.launch(
+                grid=((m_in + GRID_ROUND) // ROWS, 1, 1),
+                block=(BLOCK_THREADS, 1, 1),
+                stream=stream,
+            )
+
+        return launch_layernorm_x_bias
+
+    @flyc.jit
+    def launch_layernorm(
+        Input: fx.Pointer,
+        Gamma: fx.Pointer,
+        Beta: fx.Pointer,
+        Output: fx.Pointer,
+        m_in: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        launcher = layernorm_rows_kernel(
+            Input, Gamma, Beta, Output, Gamma, Gamma, Gamma, Gamma, Gamma, m_in
+        )
+        launcher.launch(
+            grid=((m_in + GRID_ROUND) // ROWS, 1, 1),
+            block=(BLOCK_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    return launch_layernorm
+
+
+def build_layernorm_module(
+    N: int, dtype_str: str, eps: float = EPS, x_bias: bool = False
+):
+    """``launch(Input, Gamma, Beta, Output, [XBias,] m, stream)``."""
+    return _build_rows_module(N, dtype_str, eps, x_bias, False, None)
+
+
+def build_fused_add_layernorm_module(
+    N: int, dtype_str: str, eps: float = EPS, x_bias: bool = False
+):
+    """``launch(Input, ResidualIn, Gamma, Beta, Output, ResidualOut, XBias, m,
+    stream)``; without ``x_bias``, ``XBias`` is not read."""
+    return _build_rows_module(N, dtype_str, eps, x_bias, True, None)
 
 
 def build_layernorm_smoothquant_module(
@@ -642,304 +802,9 @@ def build_layernorm_smoothquant_module(
     eps: float = EPS,
     x_bias: bool = False,
 ):
-    """``Output = quant(layer_norm(Input + XBias) * XScale)`` with one scale per
-    row, ``YScale[i] = max|row i| / quant max``. ``quant_dtype_str`` is "i8"
-    (the quotient truncated) or "fp8" (the architecture's format, rounded).
-    The operands are tensors: contiguous ``[M, N]`` rows, contiguous ``[N]``
-    parameters of the input dtype, an fp32 ``[N]`` ``XScale``, an fp32
-    ``[M]`` ``YScale`` and an int8 ``Output`` that holds the quantized
-    bytes; without ``x_bias``, ``XBias`` is not read."""
-    elem_bits = 32 if dtype_str == "f32" else 16
-    USE_VEC_N = elem_bits <= 16 and N % VEC_WIDTH == 0
-    VEC_TILES = N // VEC_WIDTH if USE_VEC_N else 0
-    NUM_VEC_ITERS = (VEC_TILES + BLOCK_THREADS - 1) // BLOCK_THREADS if USE_VEC_N else 0
-    quant_dtype_max = _quant_dtype_max(quant_dtype_str)
-
-    BlockReduce = fx.coop.BlockReduce[fx.Float32x2, BLOCK_THREADS]
-    SharedStorage = BlockReduce.SharedStorage
-
-    @flyc.kernel
-    def layernorm_quant_kernel(
-        Input: fx.Tensor,
-        Gamma: fx.Tensor,
-        Beta: fx.Tensor,
-        XScale: fx.Tensor,
-        YScale: fx.Tensor,
-        Output: fx.Tensor,
-        XBias: fx.Tensor,
-    ):
-        bid = fx.block_idx.x
-        tid = fx.thread_idx.x
-
-        elem_dtype = dtype_to_elem_type(dtype_str)
-        # Output holds the quantized bytes: int8, or fp8 bit patterns.
-        quant_dtype = fx.Int8
-
-        fm_fast = arith.FastMathFlags.fast
-        eps_c = eps
-        n_float = float(N)
-        c_zero_f = fx.Float32(0.0)
-        c_one_f = fx.Float32(1.0)
-        c_dtype_max = fx.Float32(quant_dtype_max)
-
-        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        YScale_buf = fx.rocdl.make_buffer_tensor(YScale)
-
-        def block_reduce_add2(val0, val1):
-            with fx.fastmath(fm_fast):
-                values = fx.Vector.from_elements([val0, val1], fx.Float32)
-                total = BlockReduce(values, fx.ReductionOp.ADD, storage=lds)
-            return total[0], total[1]
-
-        def block_reduce_max(val):
-            # Finish readers of the previous sum before reusing its shared slots.
-            gpu.barrier()
-            values = fx.full(2, val, fx.Float32)
-            return BlockReduce(values, fx.ReductionOp.MAX, storage=lds)[0]
-
-        # ==================================================================
-        # Vector path for every complete f16/bf16 vec8 row.
-        # ==================================================================
-        if const_expr(USE_VEC_N):
-            quant_half_width = VEC_WIDTH // 2
-            abs_mask = full(VEC_WIDTH, fx.Uint32(0x7FFFFFFF), fx.Uint32)
-
-            Input_buf = fx.rocdl.make_buffer_tensor(Input)
-            Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
-            Beta_buf = fx.rocdl.make_buffer_tensor(Beta)
-            if const_expr(x_bias):
-                XBias_buf = fx.rocdl.make_buffer_tensor(XBias)
-            Output_buf = fx.rocdl.make_buffer_tensor(Output)
-            XScale_buf = fx.rocdl.make_buffer_tensor(XScale)
-
-            row_in = fx.slice(Input_buf, (bid, None))
-            row_out = fx.slice(Output_buf, (bid, None))
-
-            in_div = fx.logical_divide(row_in, fx.make_layout(VEC_WIDTH, 1))
-            gamma_div = fx.logical_divide(Gamma_buf, fx.make_layout(VEC_WIDTH, 1))
-            beta_div = fx.logical_divide(Beta_buf, fx.make_layout(VEC_WIDTH, 1))
-            if const_expr(x_bias):
-                xb_div = fx.logical_divide(XBias_buf, fx.make_layout(VEC_WIDTH, 1))
-            out_div_q = fx.logical_divide(row_out, fx.make_layout(quant_half_width, 1))
-            # XScale is fp32: four per 128-bit load.
-            xscale_div = fx.logical_divide(
-                XScale_buf, fx.make_layout(VEC_WIDTH // 2, 1)
-            )
-
-            copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), elem_bits)
-            copy_atom_q = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 8)
-            copy_atom_xs = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), 32)
-
-            thread_sum = c_zero_f
-            thread_sumsq = c_zero_f
-            norm_input_local = []
-
-            # Pass 1: prepare normalization input and accumulate sum/sumsq.
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                is_valid = idx < VEC_TILES
-                idx_safe = is_valid.select(idx, 0)
-                x_e = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, in_div, idx_safe)
-                norm_input_local.append(x_e)
-                x_norm = x_e.to(fx.Float32)
-                if const_expr(x_bias):
-                    x_norm = x_norm + _load_vec(
-                        copy_atom, VEC_WIDTH, elem_dtype, xb_div, idx_safe
-                    ).to(fx.Float32)
-                x2 = x_norm * x_norm
-                red = x_norm.reduce(ReductionOp.ADD, fastmath=fm_fast)
-                red2 = x2.reduce(ReductionOp.ADD, fastmath=fm_fast)
-                thread_sum = thread_sum + is_valid.select(red, c_zero_f)
-                thread_sumsq = thread_sumsq + is_valid.select(red2, c_zero_f)
-
-            sum_val, sumsq_val = block_reduce_add2(thread_sum, thread_sumsq)
-            mean = sum_val / n_float
-            var = sumsq_val / n_float - mean * mean
-            var = (var < c_zero_f).select(c_zero_f, var)
-            rstd = fmath.rsqrt(var + eps_c, fastmath=fm_fast)
-
-            thread_row_max = c_zero_f
-            y_local = []
-
-            # Pass 2: affine (+ optional smooth scale), cache y, accumulate row max.
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                is_valid = idx < VEC_TILES
-                idx_safe = is_valid.select(idx, 0)
-                x = norm_input_local[tile_i].to(fx.Float32)
-                if const_expr(x_bias):
-                    # Loaded again rather than kept, as in the plain kernel.
-                    x = x + _load_vec(
-                        copy_atom, VEC_WIDTH, elem_dtype, xb_div, idx_safe
-                    ).to(fx.Float32)
-                g = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, gamma_div, idx_safe).to(
-                    fx.Float32
-                )
-                b = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, beta_div, idx_safe).to(
-                    fx.Float32
-                )
-                y = (x - mean) * rstd
-                y = y * g + b
-                s = _load_xscale_vec(copy_atom_xs, xscale_div, idx_safe)
-                y = y * s
-                y_local.append(y)
-                y_abs = (y.bitcast(fx.Uint32) & abs_mask).bitcast(fx.Float32)
-                tile_max = y_abs.reduce(ReductionOp.MAX)
-                thread_row_max = fx.max(
-                    thread_row_max, is_valid.select(tile_max, c_zero_f)
-                )
-
-            row_max = block_reduce_max(thread_row_max)
-            scale = row_max / c_dtype_max
-            final_scale = (scale == c_zero_f).select(c_one_f, scale)
-
-            if tid == 0:
-                YScale_buf[bid] = final_scale
-
-            inv_scale = c_one_f / final_scale
-
-            # Pass 3: quantize + store using per-row scale.
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                if idx < VEC_TILES:
-                    q = y_local[tile_i] * inv_scale
-                    q_i8 = _quantize_vec(quant_dtype_str, q)
-                    q_lo = q_i8.shuffle(q_i8, [0, 1, 2, 3])
-                    q_hi = q_i8.shuffle(q_i8, [4, 5, 6, 7])
-                    out_idx = idx * 2
-                    _store_vec(
-                        copy_atom_q,
-                        quant_half_width,
-                        quant_dtype,
-                        q_lo,
-                        out_div_q,
-                        out_idx,
-                    )
-                    _store_vec(
-                        copy_atom_q,
-                        quant_half_width,
-                        quant_dtype,
-                        q_hi,
-                        out_div_q,
-                        out_idx + 1,
-                    )
-
-        else:
-            # ==============================================================
-            # Generic path: scalar 3-pass implementation for arbitrary N
-            # ==============================================================
-            Input_buf = fx.rocdl.make_buffer_tensor(Input)
-            Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
-            Beta_buf = fx.rocdl.make_buffer_tensor(Beta)
-            if const_expr(x_bias):
-                XBias_buf = fx.rocdl.make_buffer_tensor(XBias)
-            Output_buf = fx.rocdl.make_buffer_tensor(Output)
-            XScale_buf = fx.rocdl.make_buffer_tensor(XScale)
-
-            row_in = fx.slice(Input_buf, (bid, None))
-            row_out = fx.slice(Output_buf, (bid, None))
-
-            def _abs_scalar(val):
-                is_neg = val < c_zero_f
-                neg_val = c_zero_f - val
-                return is_neg.select(neg_val, val)
-
-            thread_sum = c_zero_f
-            thread_sumsq = c_zero_f
-
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                is_valid = idx < N
-                idx_safe = is_valid.select(idx, 0)
-                x_e = row_in[idx_safe]
-                x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
-                if const_expr(x_bias):
-                    xb_e = XBias_buf[idx_safe]
-                    x = x + (xb_e if dtype_str == "f32" else xb_e.to(fx.Float32))
-                x2 = x * x
-                thread_sum = thread_sum + is_valid.select(x, c_zero_f)
-                thread_sumsq = thread_sumsq + is_valid.select(x2, c_zero_f)
-
-            sum_val, sumsq_val = block_reduce_add2(thread_sum, thread_sumsq)
-            mean = sum_val / n_float
-            var = sumsq_val / n_float - mean * mean
-            var = (var < c_zero_f).select(c_zero_f, var)
-            rstd = fmath.rsqrt(var + eps_c, fastmath=fm_fast)
-
-            thread_row_max = c_zero_f
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                is_valid = idx < N
-                idx_safe = is_valid.select(idx, 0)
-                x_e = row_in[idx_safe]
-                g_e = Gamma_buf[idx_safe]
-                b_e = Beta_buf[idx_safe]
-                x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
-                g = g_e if dtype_str == "f32" else g_e.to(fx.Float32)
-                b = b_e if dtype_str == "f32" else b_e.to(fx.Float32)
-                if const_expr(x_bias):
-                    xb_e = XBias_buf[idx_safe]
-                    x = x + (xb_e if dtype_str == "f32" else xb_e.to(fx.Float32))
-                y = (x - mean) * rstd
-                y = y * g + b
-                s_e = XScale_buf[idx_safe]
-                y = y * s_e
-                y_abs = _abs_scalar(y)
-                thread_row_max = fx.max(
-                    thread_row_max, is_valid.select(y_abs, c_zero_f)
-                )
-
-            row_max = block_reduce_max(thread_row_max)
-            scale = row_max / c_dtype_max
-            final_scale = (scale == c_zero_f).select(c_one_f, scale)
-
-            if tid == 0:
-                YScale_buf[bid] = final_scale
-
-            inv_scale = c_one_f / final_scale
-
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                if idx < N:
-                    x_e = row_in[idx]
-                    g_e = Gamma_buf[idx]
-                    b_e = Beta_buf[idx]
-                    x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
-                    g = g_e if dtype_str == "f32" else g_e.to(fx.Float32)
-                    b = b_e if dtype_str == "f32" else b_e.to(fx.Float32)
-                    if const_expr(x_bias):
-                        xb_e = XBias_buf[idx]
-                        x = x + (xb_e if dtype_str == "f32" else xb_e.to(fx.Float32))
-                    y = (x - mean) * rstd
-                    y = y * g + b
-                    s_e = XScale_buf[idx]
-                    y = y * s_e
-                    q = y * inv_scale
-                    q_i8 = _quantize_scalar(quant_dtype_str, q)
-                    row_out[idx] = q_i8
-
-    @flyc.jit
-    def launch_layernorm_smoothquant(
-        Input: fx.Tensor,
-        Gamma: fx.Tensor,
-        Beta: fx.Tensor,
-        XScale: fx.Tensor,
-        Output: fx.Tensor,
-        YScale: fx.Tensor,
-        XBias: fx.Tensor,
-        m_in: fx.Int32,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
-    ):
-        launcher = layernorm_quant_kernel(
-            Input, Gamma, Beta, XScale, YScale, Output, XBias
-        )
-        launcher.launch(
-            grid=(m_in, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            stream=stream,
-        )
-
-    return launch_layernorm_smoothquant
+    """``launch(Input, Gamma, Beta, XScale, Output, YScale, XBias, m,
+    stream)``; without ``x_bias``, ``XBias`` is not read."""
+    return _build_rows_module(N, dtype_str, eps, x_bias, False, quant_dtype_str)
 
 
 def build_fused_add_layernorm_smoothquant_module(
@@ -949,327 +814,6 @@ def build_fused_add_layernorm_smoothquant_module(
     eps: float = EPS,
     x_bias: bool = False,
 ):
-    """``build_fused_add_layernorm_module`` with the output of
-    ``build_layernorm_smoothquant_module``: ``ResidualOut = Input + XBias +
-    ResidualIn`` rounded to the dtype, ``Output`` the quantized, smooth-scaled
-    layer norm of it."""
-    arch = get_rocm_arch()
-    USE_HW_CVT_PK_BF16_F32 = (arch == "gfx950") or str(arch).startswith("gfx95")
-
-    elem_bits = 32 if dtype_str == "f32" else 16
-    USE_VEC_N = elem_bits <= 16 and N % VEC_WIDTH == 0
-    VEC_TILES = N // VEC_WIDTH if USE_VEC_N else 0
-    NUM_VEC_ITERS = (VEC_TILES + BLOCK_THREADS - 1) // BLOCK_THREADS if USE_VEC_N else 0
-    quant_dtype_max = _quant_dtype_max(quant_dtype_str)
-
-    BlockReduce = fx.coop.BlockReduce[fx.Float32x2, BLOCK_THREADS]
-    SharedStorage = BlockReduce.SharedStorage
-
-    @flyc.kernel
-    def fused_add_layernorm_quant_kernel(
-        Input: fx.Tensor,
-        ResidualIn: fx.Tensor,
-        Gamma: fx.Tensor,
-        Beta: fx.Tensor,
-        XScale: fx.Tensor,
-        YScale: fx.Tensor,
-        Output: fx.Tensor,
-        ResidualOut: fx.Tensor,
-        XBias: fx.Tensor,
-    ):
-        bid = fx.block_idx.x
-        tid = fx.thread_idx.x
-
-        elem_dtype = dtype_to_elem_type(dtype_str)
-        # Output holds the quantized bytes: int8, or fp8 bit patterns.
-        quant_dtype = fx.Int8
-
-        fm_fast = arith.FastMathFlags.fast
-        eps_c = eps
-        n_float = float(N)
-        c_zero_f = fx.Float32(0.0)
-        c_one_f = fx.Float32(1.0)
-        c_dtype_max = fx.Float32(quant_dtype_max)
-
-        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-
-        YScale_buf = fx.rocdl.make_buffer_tensor(YScale)
-
-        def block_reduce_add2(val0, val1):
-            with fx.fastmath(fm_fast):
-                values = fx.Vector.from_elements([val0, val1], fx.Float32)
-                total = BlockReduce(values, fx.ReductionOp.ADD, storage=lds)
-            return total[0], total[1]
-
-        def block_reduce_max(val):
-            # Finish readers of the previous sum before reusing its shared slots.
-            gpu.barrier()
-            values = fx.full(2, val, fx.Float32)
-            return BlockReduce(values, fx.ReductionOp.MAX, storage=lds)[0]
-
-        # ==================================================================
-        # Vector path for every complete f16/bf16 vec8 row.
-        # ==================================================================
-        if const_expr(USE_VEC_N):
-            quant_half_width = VEC_WIDTH // 2
-            abs_mask = full(VEC_WIDTH, fx.Uint32(0x7FFFFFFF), fx.Uint32)
-
-            Input_buf = fx.rocdl.make_buffer_tensor(Input)
-            ResidualIn_buf = fx.rocdl.make_buffer_tensor(ResidualIn)
-            Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
-            Beta_buf = fx.rocdl.make_buffer_tensor(Beta)
-            if const_expr(x_bias):
-                XBias_buf = fx.rocdl.make_buffer_tensor(XBias)
-            Output_buf = fx.rocdl.make_buffer_tensor(Output)
-            ResidualOut_buf = fx.rocdl.make_buffer_tensor(ResidualOut)
-            XScale_buf = fx.rocdl.make_buffer_tensor(XScale)
-
-            row_in = fx.slice(Input_buf, (bid, None))
-            row_residual_in = fx.slice(ResidualIn_buf, (bid, None))
-            row_out = fx.slice(Output_buf, (bid, None))
-            row_residual_out = fx.slice(ResidualOut_buf, (bid, None))
-
-            in_div = fx.logical_divide(row_in, fx.make_layout(VEC_WIDTH, 1))
-            residual_in_div = fx.logical_divide(
-                row_residual_in, fx.make_layout(VEC_WIDTH, 1)
-            )
-            gamma_div = fx.logical_divide(Gamma_buf, fx.make_layout(VEC_WIDTH, 1))
-            beta_div = fx.logical_divide(Beta_buf, fx.make_layout(VEC_WIDTH, 1))
-            if const_expr(x_bias):
-                xb_div = fx.logical_divide(XBias_buf, fx.make_layout(VEC_WIDTH, 1))
-            out_div_q = fx.logical_divide(row_out, fx.make_layout(quant_half_width, 1))
-            residual_out_div = fx.logical_divide(
-                row_residual_out, fx.make_layout(VEC_WIDTH, 1)
-            )
-            # XScale is fp32: four per 128-bit load.
-            xscale_div = fx.logical_divide(
-                XScale_buf, fx.make_layout(VEC_WIDTH // 2, 1)
-            )
-
-            copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), elem_bits)
-            copy_atom_q = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 8)
-            copy_atom_xs = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), 32)
-
-            thread_sum = c_zero_f
-            thread_sumsq = c_zero_f
-            norm_input_local = []
-
-            # Pass 1: add residual, store residual_out, and accumulate sum/sumsq.
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                is_valid = idx < VEC_TILES
-                idx_safe = is_valid.select(idx, 0)
-                x = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, in_div, idx_safe).to(
-                    fx.Float32
-                )
-                if const_expr(x_bias):
-                    # As the CK kernel did: x_bias first, then the residual.
-                    x = x + _load_vec(
-                        copy_atom, VEC_WIDTH, elem_dtype, xb_div, idx_safe
-                    ).to(fx.Float32)
-                residual = _load_vec(
-                    copy_atom, VEC_WIDTH, elem_dtype, residual_in_div, idx_safe
-                ).to(fx.Float32)
-                added_e = _to_elem_vec(
-                    dtype_str, elem_dtype, USE_HW_CVT_PK_BF16_F32, x + residual
-                )
-                norm_input_local.append(added_e)
-                x_norm = added_e.to(fx.Float32)
-                if idx < VEC_TILES:
-                    _store_vec(
-                        copy_atom, VEC_WIDTH, elem_dtype, added_e, residual_out_div, idx
-                    )
-                x2 = x_norm * x_norm
-                red = x_norm.reduce(ReductionOp.ADD, fastmath=fm_fast)
-                red2 = x2.reduce(ReductionOp.ADD, fastmath=fm_fast)
-                thread_sum = thread_sum + is_valid.select(red, c_zero_f)
-                thread_sumsq = thread_sumsq + is_valid.select(red2, c_zero_f)
-
-            sum_val, sumsq_val = block_reduce_add2(thread_sum, thread_sumsq)
-            mean = sum_val / n_float
-            var = sumsq_val / n_float - mean * mean
-            var = (var < c_zero_f).select(c_zero_f, var)
-            rstd = fmath.rsqrt(var + eps_c, fastmath=fm_fast)
-
-            thread_row_max = c_zero_f
-            y_local = []
-
-            # Pass 2: affine (+ optional smooth scale), cache y, accumulate row max.
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                is_valid = idx < VEC_TILES
-                idx_safe = is_valid.select(idx, 0)
-                x = norm_input_local[tile_i].to(fx.Float32)
-                g = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, gamma_div, idx_safe).to(
-                    fx.Float32
-                )
-                b = _load_vec(copy_atom, VEC_WIDTH, elem_dtype, beta_div, idx_safe).to(
-                    fx.Float32
-                )
-                y = (x - mean) * rstd
-                y = y * g + b
-                s = _load_xscale_vec(copy_atom_xs, xscale_div, idx_safe)
-                y = y * s
-                y_local.append(y)
-                y_abs = (y.bitcast(fx.Uint32) & abs_mask).bitcast(fx.Float32)
-                tile_max = y_abs.reduce(ReductionOp.MAX)
-                thread_row_max = fx.max(
-                    thread_row_max, is_valid.select(tile_max, c_zero_f)
-                )
-
-            row_max = block_reduce_max(thread_row_max)
-            scale = row_max / c_dtype_max
-            final_scale = (scale == c_zero_f).select(c_one_f, scale)
-
-            if tid == 0:
-                YScale_buf[bid] = final_scale
-
-            inv_scale = c_one_f / final_scale
-
-            # Pass 3: quantize + store using per-row scale.
-            for tile_i in range_constexpr(NUM_VEC_ITERS):
-                idx = tid + tile_i * BLOCK_THREADS
-                if idx < VEC_TILES:
-                    q = y_local[tile_i] * inv_scale
-                    q_i8 = _quantize_vec(quant_dtype_str, q)
-                    q_lo = q_i8.shuffle(q_i8, [0, 1, 2, 3])
-                    q_hi = q_i8.shuffle(q_i8, [4, 5, 6, 7])
-                    out_idx = idx * 2
-                    _store_vec(
-                        copy_atom_q,
-                        quant_half_width,
-                        quant_dtype,
-                        q_lo,
-                        out_div_q,
-                        out_idx,
-                    )
-                    _store_vec(
-                        copy_atom_q,
-                        quant_half_width,
-                        quant_dtype,
-                        q_hi,
-                        out_div_q,
-                        out_idx + 1,
-                    )
-
-        else:
-            # ==============================================================
-            # Generic path: scalar 3-pass implementation for arbitrary N
-            # ==============================================================
-            Input_buf = fx.rocdl.make_buffer_tensor(Input)
-            ResidualIn_buf = fx.rocdl.make_buffer_tensor(ResidualIn)
-            Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
-            Beta_buf = fx.rocdl.make_buffer_tensor(Beta)
-            if const_expr(x_bias):
-                XBias_buf = fx.rocdl.make_buffer_tensor(XBias)
-            Output_buf = fx.rocdl.make_buffer_tensor(Output)
-            ResidualOut_buf = fx.rocdl.make_buffer_tensor(ResidualOut)
-            XScale_buf = fx.rocdl.make_buffer_tensor(XScale)
-
-            row_in = fx.slice(Input_buf, (bid, None))
-            row_residual_in = fx.slice(ResidualIn_buf, (bid, None))
-            row_out = fx.slice(Output_buf, (bid, None))
-            row_residual_out = fx.slice(ResidualOut_buf, (bid, None))
-
-            def _abs_scalar(val):
-                is_neg = val < c_zero_f
-                neg_val = c_zero_f - val
-                return is_neg.select(neg_val, val)
-
-            thread_sum = c_zero_f
-            thread_sumsq = c_zero_f
-
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                is_valid = idx < N
-                idx_safe = is_valid.select(idx, 0)
-                x_e = row_in[idx_safe]
-                r_e = row_residual_in[idx_safe]
-                x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
-                if const_expr(x_bias):
-                    xb_e = XBias_buf[idx_safe]
-                    x = x + (xb_e if dtype_str == "f32" else xb_e.to(fx.Float32))
-                residual = r_e if dtype_str == "f32" else r_e.to(fx.Float32)
-                added_e = _to_elem_scalar(dtype_str, elem_dtype, x + residual)
-                if idx < N:
-                    row_residual_out[idx] = added_e
-                x = added_e if dtype_str == "f32" else added_e.to(fx.Float32)
-                x2 = x * x
-                thread_sum = thread_sum + is_valid.select(x, c_zero_f)
-                thread_sumsq = thread_sumsq + is_valid.select(x2, c_zero_f)
-
-            sum_val, sumsq_val = block_reduce_add2(thread_sum, thread_sumsq)
-            mean = sum_val / n_float
-            var = sumsq_val / n_float - mean * mean
-            var = (var < c_zero_f).select(c_zero_f, var)
-            rstd = fmath.rsqrt(var + eps_c, fastmath=fm_fast)
-            thread_row_max = c_zero_f
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                is_valid = idx < N
-                idx_safe = is_valid.select(idx, 0)
-                x_e = row_residual_out[idx_safe]
-                g_e = Gamma_buf[idx_safe]
-                b_e = Beta_buf[idx_safe]
-                x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
-                g = g_e if dtype_str == "f32" else g_e.to(fx.Float32)
-                b = b_e if dtype_str == "f32" else b_e.to(fx.Float32)
-                y = (x - mean) * rstd
-                y = y * g + b
-                s_e = XScale_buf[idx_safe]
-                y = y * s_e
-                y_abs = _abs_scalar(y)
-                thread_row_max = fx.max(
-                    thread_row_max, is_valid.select(y_abs, c_zero_f)
-                )
-
-            row_max = block_reduce_max(thread_row_max)
-            scale = row_max / c_dtype_max
-            final_scale = (scale == c_zero_f).select(c_one_f, scale)
-
-            if tid == 0:
-                YScale_buf[bid] = final_scale
-
-            inv_scale = c_one_f / final_scale
-
-            for base_idx_int in range_constexpr(0, N, BLOCK_THREADS):
-                idx = tid + base_idx_int
-                if idx < N:
-                    x_e = row_residual_out[idx]
-                    g_e = Gamma_buf[idx]
-                    b_e = Beta_buf[idx]
-                    x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
-                    g = g_e if dtype_str == "f32" else g_e.to(fx.Float32)
-                    b = b_e if dtype_str == "f32" else b_e.to(fx.Float32)
-                    y = (x - mean) * rstd
-                    y = y * g + b
-                    s_e = XScale_buf[idx]
-                    y = y * s_e
-                    q = y * inv_scale
-                    q_i8 = _quantize_scalar(quant_dtype_str, q)
-                    row_out[idx] = q_i8
-
-    @flyc.jit
-    def launch_fused_add_layernorm_smoothquant(
-        Input: fx.Tensor,
-        ResidualIn: fx.Tensor,
-        Gamma: fx.Tensor,
-        Beta: fx.Tensor,
-        XScale: fx.Tensor,
-        Output: fx.Tensor,
-        ResidualOut: fx.Tensor,
-        YScale: fx.Tensor,
-        XBias: fx.Tensor,
-        m_in: fx.Int32,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
-    ):
-        launcher = fused_add_layernorm_quant_kernel(
-            Input, ResidualIn, Gamma, Beta, XScale, YScale, Output, ResidualOut, XBias
-        )
-        launcher.launch(
-            grid=(m_in, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            stream=stream,
-        )
-
-    return launch_fused_add_layernorm_smoothquant
+    """``launch(Input, ResidualIn, Gamma, Beta, XScale, Output, ResidualOut,
+    YScale, XBias, m, stream)``; without ``x_bias``, ``XBias`` is not read."""
+    return _build_rows_module(N, dtype_str, eps, x_bias, True, quant_dtype_str)
