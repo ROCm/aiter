@@ -33,7 +33,7 @@ import pytest
 import torch
 
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.shuffle import shuffle_weight
 from aiter.ops.triton.attention.pa_mqa_logits import (
     deepgemm_fp8_paged_mqa_logits,
@@ -54,6 +54,73 @@ CONTEXT_LEN = 112592
 # 1<<20: row 512 hits exactly 512 * (1<<20) * 4 == 2**31 bytes (the failing shape)
 WIDE_MAX_MODEL_LEN = 1 << 20
 SENTINEL = 12345.0
+_GFX1151_BATCH = 4
+_GFX1151_NEXT_N = 1
+_GFX1151_HEADS = 64
+_GFX1151_HEAD_DIM = 128
+_GFX1151_BLOCK_SIZE = 64
+_GFX1151_MAX_MODEL_LEN = 2048
+_GFX1151_CASES = [
+    pytest.param((2048, 2048, 2048, 2048), False, id="full-context"),
+    pytest.param((31, 33, 65, 2047), True, id="boundary-reversed-pages"),
+]
+
+
+def _pack_fp8_paged_mqa_cache(kv, scales):
+    num_blocks, block_size, hidden_dim = kv.shape
+    value_bytes = block_size * hidden_dim
+    packed = torch.empty(
+        (num_blocks, block_size * (hidden_dim + 4)),
+        dtype=torch.uint8,
+        device=kv.device,
+    )
+    packed[:, :value_bytes] = kv.reshape(num_blocks, -1).view(torch.uint8)
+    packed[:, value_bytes:] = (
+        scales.contiguous().view(torch.uint8).reshape(num_blocks, -1)
+    )
+    return packed.view(num_blocks, block_size, 1, hidden_dim + 4)
+
+
+def _paged_mqa_logits_reference(
+    q,
+    kv,
+    scales,
+    weights,
+    context_lengths,
+    block_tables,
+    max_model_len,
+):
+    batch, next_n, _, hidden_dim = q.shape
+    block_size = kv.shape[1]
+    reference = torch.full(
+        (batch * next_n, max_model_len),
+        float("-inf"),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    dequantized_kv = kv.float() * scales[..., None]
+    qf = q.float()
+    context_list = [int(length) for length in context_lengths]
+    for batch_idx, context_length in enumerate(context_list):
+        if context_length == 0:
+            continue
+        pages = (context_length + block_size - 1) // block_size
+        page_ids = block_tables[batch_idx, :pages].long()
+        keys = dequantized_kv[page_ids].reshape(-1, hidden_dim)[:context_length]
+        scores = (qf[batch_idx] @ keys.T).relu()
+        row_weights = weights[batch_idx * next_n : (batch_idx + 1) * next_n]
+        logits = (scores * row_weights[..., None]).sum(dim=1)
+        positions = torch.arange(context_length, device=q.device)
+        query_positions = context_length - next_n + torch.arange(
+            next_n, device=q.device
+        )
+        logits.masked_fill_(
+            positions[None, :] > query_positions[:, None], float("-inf")
+        )
+        reference[
+            batch_idx * next_n : (batch_idx + 1) * next_n, :context_length
+        ] = logits
+    return reference
 
 
 def _make_inputs(batch_size, next_n, context_len):
@@ -83,6 +150,54 @@ def _make_inputs(batch_size, next_n, context_len):
         batch_size, 1
     )
     return q_fp8, kv_cache, weights, context_lens, block_tables
+
+
+def _make_gfx1151_block_paged_inputs(context_lengths, reverse_page_order):
+    device = "cuda"
+    generator = torch.Generator(device=device).manual_seed(SEED)
+    max_context = max(context_lengths)
+    max_pages = (max_context + _GFX1151_BLOCK_SIZE - 1) // _GFX1151_BLOCK_SIZE
+    num_blocks = _GFX1151_BATCH * max_pages
+
+    q = torch.randn(
+        _GFX1151_BATCH,
+        _GFX1151_NEXT_N,
+        _GFX1151_HEADS,
+        _GFX1151_HEAD_DIM,
+        generator=generator,
+        device=device,
+        dtype=torch.bfloat16,
+    ).to(dtypes.fp8)
+    kv = torch.randn(
+        num_blocks,
+        _GFX1151_BLOCK_SIZE,
+        _GFX1151_HEAD_DIM,
+        generator=generator,
+        device=device,
+        dtype=torch.bfloat16,
+    ).to(dtypes.fp8)
+    weights = torch.rand(
+        _GFX1151_BATCH * _GFX1151_NEXT_N,
+        _GFX1151_HEADS,
+        generator=generator,
+        device=device,
+        dtype=torch.float32,
+    )
+    scales = torch.rand(
+        num_blocks,
+        _GFX1151_BLOCK_SIZE,
+        generator=generator,
+        device=device,
+        dtype=torch.float32,
+    ).clamp_min(1e-3)
+    block_tables = torch.arange(
+        num_blocks, dtype=torch.int32, device=device
+    ).reshape(_GFX1151_BATCH, max_pages)
+    if reverse_page_order:
+        block_tables = block_tables.flip(-1)
+    context_lens = torch.tensor(context_lengths, dtype=torch.int32, device=device)
+    cache = _pack_fp8_paged_mqa_cache(kv, scales)
+    return q, kv, scales, cache, weights, context_lens, block_tables
 
 
 def _run(q, kv, w, ctx_lens, block_tables, out_width):
@@ -203,14 +318,7 @@ def test_paged_mqa_logits_non_preshuffle(
     )
     weights = torch.randn(batch * next_n, heads, generator=generator, device=device)
 
-    # Each physical block stores all FP8 values followed by all FP32 scales.
-    packed = torch.empty(
-        num_blocks, block_size * (hidden_dim + 4), dtype=torch.uint8, device=device
-    )
-    value_bytes = block_size * hidden_dim
-    packed[:, :value_bytes] = kv.view(num_blocks, -1).view(torch.uint8)
-    packed[:, value_bytes:] = scales.view(torch.uint8)
-    cache = packed.view(num_blocks, block_size, 1, hidden_dim + 4)
+    cache = _pack_fp8_paged_mqa_cache(kv, scales)
 
     table_width = max(4096, max_pages) if padded_table else max_pages
     block_tables = torch.zeros(batch, table_width, dtype=torch.int32, device=device)
@@ -246,27 +354,55 @@ def test_paged_mqa_logits_non_preshuffle(
         WavePerEU=2,
     )
 
-    reference = torch.full_like(out, float("-inf"))
-    dequantized_kv = kv.float() * scales[..., None]
-    for b, context_length in enumerate(context_lengths):
-        if context_length == 0:
-            continue
-        pages = (context_length + block_size - 1) // block_size
-        page_ids = block_tables[b, :pages].long()
-        keys = dequantized_kv[page_ids].reshape(-1, hidden_dim)[:context_length]
-        scores = (q[b].float() @ keys.T).relu()
-        row_weights = weights[b * next_n : (b + 1) * next_n]
-        logits = (scores * row_weights[..., None]).sum(dim=1)
-        positions = torch.arange(context_length, device=device)
-        query_positions = context_length - next_n + torch.arange(next_n, device=device)
-        logits.masked_fill_(
-            positions[None, :] > query_positions[:, None], float("-inf")
-        )
-        reference[b * next_n : (b + 1) * next_n, :context_length] = logits
+    reference = _paged_mqa_logits_reference(
+        q, kv, scales, weights, context_lengths, block_tables, max_context
+    )
 
     torch.testing.assert_close(out, reference, rtol=1e-2, atol=1e-2)
     assert torch.all(storage[:, :guard] == sentinel)
     assert torch.all(storage[:, -guard:] == sentinel)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a ROCm GPU")
+@pytest.mark.parametrize("context_lengths,reverse_page_order", _GFX1151_CASES)
+@torch.inference_mode()
+def test_paged_mqa_logits_non_preshuffle_gfx1151(context_lengths, reverse_page_order):
+    if get_gfx_runtime() != "gfx1151":
+        pytest.skip("gfx1151-only regression")
+
+    q, kv, scales, cache, weights, context_lens, block_tables = (
+        _make_gfx1151_block_paged_inputs(context_lengths, reverse_page_order)
+    )
+    out = torch.full(
+        (_GFX1151_BATCH * _GFX1151_NEXT_N, _GFX1151_MAX_MODEL_LEN),
+        float("-inf"),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    deepgemm_fp8_paged_mqa_logits(
+        q,
+        cache,
+        weights,
+        out,
+        context_lens,
+        block_tables,
+        _GFX1151_MAX_MODEL_LEN,
+        Preshuffle=False,
+        KVBlockSize=_GFX1151_BLOCK_SIZE,
+    )
+    reference = _paged_mqa_logits_reference(
+        q,
+        kv,
+        scales,
+        weights,
+        context_lengths,
+        block_tables,
+        _GFX1151_MAX_MODEL_LEN,
+    )
+    active_cols = max(context_lengths)
+    torch.testing.assert_close(
+        out[:, :active_cols], reference[:, :active_cols], rtol=1e-3, atol=1e-3
+    )
 
 
 @pytest.mark.skipif(
@@ -334,17 +470,8 @@ def test_paged_mqa_logits_preshuffle(
     )
     weights = torch.randn(batch * next_n, heads, generator=generator, device=device)
 
-    packed = torch.empty(
-        num_blocks, block_size * (hidden_dim + 4), dtype=torch.uint8, device=device
-    )
-    value_bytes = block_size * hidden_dim
-    packed[:, :value_bytes] = (
-        shuffle_weight(kv, layout=(min(block_size, 16), 16))
-        .reshape(num_blocks, -1)
-        .view(torch.uint8)
-    )
-    packed[:, value_bytes:] = scales.view(torch.uint8)
-    cache = packed.view(num_blocks, block_size, 1, hidden_dim + 4)
+    shuffled_kv = shuffle_weight(kv, layout=(min(block_size, 16), 16))
+    cache = _pack_fp8_paged_mqa_cache(shuffled_kv, scales)
 
     table_width = max(4096, max_pages) if padded_table else max_pages
     block_tables = torch.zeros(batch, table_width, dtype=torch.int32, device=device)
@@ -377,23 +504,9 @@ def test_paged_mqa_logits_preshuffle(
         WavePerEU=2,
     )
 
-    reference = torch.full_like(out, float("-inf"))
-    dequantized_kv = kv.float() * scales[..., None]
-    for b, context_length in enumerate(context_lengths):
-        if context_length == 0:
-            continue
-        pages = (context_length + block_size - 1) // block_size
-        page_ids = block_tables[b, :pages].long()
-        keys = dequantized_kv[page_ids].reshape(-1, hidden_dim)[:context_length]
-        scores = (q[b].float() @ keys.T).relu()
-        row_weights = weights[b * next_n : (b + 1) * next_n]
-        logits = (scores * row_weights[..., None]).sum(dim=1)
-        positions = torch.arange(context_length, device=device)
-        query_positions = context_length - next_n + torch.arange(next_n, device=device)
-        logits.masked_fill_(
-            positions[None, :] > query_positions[:, None], float("-inf")
-        )
-        reference[b * next_n : (b + 1) * next_n, :context_length] = logits
+    reference = _paged_mqa_logits_reference(
+        q, kv, scales, weights, context_lengths, block_tables, max_context
+    )
 
     torch.testing.assert_close(out, reference, rtol=1e-2, atol=1e-2)
     assert torch.all(storage[:, :guard] == sentinel)
