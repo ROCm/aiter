@@ -307,6 +307,12 @@ class FlyDSLDispatchCombineConfig:
     gm_scheme: str = "fixedslot"
     gm_compact: bool = False
     gm_indexed_payload: bool = False
+    # CUDA device index of the op's buffers and inputs; None: the current device.
+    device: int | None = None
+
+    @property
+    def device_index(self) -> int:
+        return torch.cuda.current_device() if self.device is None else self.device
 
     def __post_init__(self):
         if self.data_type is not None and (
@@ -404,6 +410,23 @@ class FlyDSLDispatchCombineConfig:
     @property
     def scale_bytes(self):
         return self.scale_dim * self.scale_type_size
+
+
+def _resolve_device(device, heap):
+    """The CUDA device of an op's buffers: *device* (an index), else the
+    current device. A given *heap* must be on that device."""
+    index = torch.cuda.current_device() if device is None else device
+    dev = torch.device("cuda", index)
+    if heap is not None:
+        heap_index = heap.device.index
+        if heap_index is None:
+            heap_index = torch.cuda.current_device()
+        if heap.device.type != "cuda" or heap_index != index:
+            raise ValueError(
+                f"the symmetric heap is on device {heap.device}, not the op's "
+                f"device {dev}"
+            )
+    return dev
 
 
 def _make_heap(rank, world_size, device, group):
@@ -551,21 +574,18 @@ class FlyDSLDispatchGroupMajorOp:
         indexed_payload=False,
         heap=None,
         payload_arena=None,
+        device=None,
     ):
         """``heap``: the dispatch op's symmetric heap (mori's when omitted).
         ``payload_arena``: a GroupMajorPayloadArena to view instead of allocating
         the activation, scale, route-weight and source-map buffers; it lives on
-        mori's heap, so only a heap without a group can take it."""
+        mori's heap, so only a heap without a group can take it. ``device``: CUDA
+        device index of the buffers (None: the current device); a given ``heap``
+        must be on that device."""
         assert world_size <= 8
+        dev = _resolve_device(device, heap)
         self._heap = (
-            heap
-            if heap is not None
-            else _make_heap(
-                rank,
-                world_size,
-                torch.device("cuda", torch.cuda.current_device()),
-                None,
-            )
+            heap if heap is not None else _make_heap(rank, world_size, dev, None)
         )
         if payload_arena is not None and self._heap.group is not None:
             raise ValueError(
@@ -595,7 +615,7 @@ class FlyDSLDispatchGroupMajorOp:
         self.scale_dim = scale_dim
         self.scale_type_size = scale_type_size
         self.scale_bytes = scale_dim * scale_type_size
-        self._dev = self._heap.device
+        self._dev = dev
         self.row_view = _token_view_dim_for(data_type, hidden_dim)
         (
             self.num_valid_max,
@@ -824,9 +844,10 @@ class FlyDSLDispatchCombineIntraNodeOp:
         self._check_config()
         if config.tuning_table is None:
             self.load_tuning_config(config.tuning_config_path)
-        # The current device, as mori uses: the EP rank need not be the
-        # device index (one visible GPU per process, a strided EP group).
-        self._dev = torch.device("cuda", torch.cuda.current_device())
+        # The current device unless ``config.device`` is set, as mori uses: the
+        # EP rank need not be the device index (one visible GPU per process, a
+        # strided EP group).
+        self._dev = torch.device("cuda", config.device_index)
         r = config.rank
         if group is not None and (
             dist.get_rank(group=group) != r
@@ -932,6 +953,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 indexed_payload=config.gm_indexed_payload,
                 heap=self._heap,
                 payload_arena=gm_payload_arena,
+                device=config.device_index,
             )
             # Fused dispatch and combine share one receive-count buffer.
             self._gm.total_recv = self.total_recv

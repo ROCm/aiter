@@ -494,6 +494,40 @@ def test_group_major_arena_needs_mori_heap():
             data_type=torch.float8_e4m3fn,
             unit_size=32,
             scale_dim=64,
-            heap=SimpleNamespace(group="ep group"),
+            device=0,
+            heap=SimpleNamespace(group="ep group", device=torch.device("cuda", 0)),
             payload_arena=object(),
         )
+
+
+def test_group_major_heap_device_mismatch_refused():
+    """A group-major op refuses a heap that is not on the op's device, before
+    it allocates anything."""
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError, match="symmetric heap is on device"):
+        op_mod.FlyDSLDispatchGroupMajorOp(
+            rank=0,
+            world_size=8,
+            hidden_dim=2048,
+            max_tok_per_rank=64,
+            experts_per_rank=4,
+            topk=4,
+            data_type=torch.float8_e4m3fn,
+            unit_size=32,
+            scale_dim=64,
+            device=1,
+            heap=SimpleNamespace(group=None, device=torch.device("cuda", 0)),
+        )
+
+
+def test_resolve_device_matches_heap():
+    """An explicit device equal to the heap's is accepted; so is a heap on
+    the device given as an index."""
+    from types import SimpleNamespace
+
+    heap = SimpleNamespace(device=torch.device("cuda", 3))
+    assert op_mod._resolve_device(3, heap) == torch.device("cuda", 3)
+    assert op_mod._resolve_device(3, None) == torch.device("cuda", 3)
+    with pytest.raises(ValueError, match="symmetric heap is on device"):
+        op_mod._resolve_device(2, heap)
