@@ -116,27 +116,15 @@ def _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs):
 
 
 @gluon.jit
-def _q_pack(
-    nope_row,
-    pe_row,
-    q_smem,
-    qt_smem,
-    h0,
-    stride_h,
-    pe_stride_h,
-    H: gl.constexpr,
-    BLOCK_H: gl.constexpr,
-):
-    """bf16 Q -> the packed record's bytes in LDS, as _k3_mla_640_pack_kernel
-    writes them (same bits): nine 64-wide groups, one E8M0 scale each."""
+def _q_load(nope_row, pe_row, h0, stride_h, pe_stride_h, H: gl.constexpr, BLOCK_H: gl.constexpr):
+    """bf16 Q as nine [BLOCK_H, 64] groups (eight NoPE, one RoPE), issued early."""
     G_L: gl.constexpr = gl.BlockedLayout(
         [1, 2 * BLOCK_H], [BLOCK_H, 32 // BLOCK_H], [1, 1], [1, 0]
     )
     h = h0 + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, G_L))
     c = gl.arange(0, 64, layout=gl.SliceLayout(0, G_L))
     live = (h < H)[:, None] & (c >= 0)[None, :]
-    qs_smem = qt_smem.reinterpret(dtype=gl.uint8)
-    es = ()
+    xs = ()
     for g in gl.static_range(9):
         if g < 8:
             offs = h[:, None] * stride_h + (g * 64 + c)[None, :]
@@ -144,18 +132,31 @@ def _q_pack(
         else:
             offs = h[:, None] * pe_stride_h + c[None, :]
             x = gl.amd.cdna4.buffer_load(pe_row, offs.to(gl.int32), live, 0.0)
-        x = x.to(gl.float32)
-        amax = gl.max(gl.abs(x), axis=1).to(gl.int32, bitcast=True)
+        xs = xs + (x,)
+    return xs
+
+
+@gluon.jit
+def _q_pack(xs, q_smem, qt_smem, BLOCK_H: gl.constexpr):
+    """bf16 Q -> the packed record's bytes in LDS, as _k3_mla_640_pack_kernel
+    writes them (same bits): nine 64-wide groups, one E8M0 scale each."""
+    qs_smem = qt_smem.reinterpret(dtype=gl.uint8)
+    es = ()
+    for g in gl.static_range(9):
+        x = xs[g]
+        # |x| max on the bf16 bits: the same value as the f32 max, no f32 copy
+        amax = gl.max(x.to(gl.int16, bitcast=True) & 0x7FFF, axis=1).to(gl.int32) << 16
         p2 = ((amax + 0x200000).to(gl.uint32, bitcast=True) & 0xFF800000).to(
             gl.float32, bitcast=True
         )
         e = gl.minimum(gl.maximum(gl.floor(gl.log2(p2)) - 8, -127.0), 127.0)
-        y = (x * gl.exp2(-e)[:, None]).to(gl.float8e4nv)
+        eb = (e.to(gl.int32) + 127).to(gl.uint8)
+        y = gl.amd.gfx1250.scaled_downcast(x, eb[:, None], "e4m3", axis=1)
         if g < 8:
             q_smem.slice(g * 64, 64, dim=1).store(y)
         else:
             qt_smem.slice(0, 64, dim=1).store(y)
-        es = es + ((e.to(gl.int32) + 127).to(gl.uint8),)
+        es = es + (eb,)
     for k in gl.static_range(4):  # scale bytes: each group's twice
         e0, e1 = es[2 * k], es[2 * k + 1]
         sc = gl.reshape(gl.join(gl.join(e0, e1), gl.join(e0, e1)), [BLOCK_H, 4])
@@ -274,6 +275,13 @@ def _pa_decode_sparse_fp8(
     l_ptr = l_partial_ptr + t * mp_stride_t + pid_k * mp_stride_k
     ml_offs = (h_o * mp_stride_h).to(gl.int32)
 
+    q_row = q_ptr + t * q_stride_t
+    if Q_BF16:  # issued first: their latency hides under the index chain
+        q_in = _q_load(
+            q_row, q_pe_ptr + t * qpe_stride_t, h0, q_stride_h, qpe_stride_h, H, BLOCK_H
+        )
+    if REQ_TOPK:
+        req = gl.load(req_id_ptr + t)
     kv_start = gl.load(kv_indptr_ptr + t)
     kv_len = gl.load(kv_indptr_ptr + t + 1) - kv_start
     num_tiles = gl.cdiv(kv_len, BLOCK_K)
@@ -316,7 +324,7 @@ def _pa_decode_sparse_fp8(
     bt_row = block_table_ptr
     if REQ_TOPK:  # kv_indices_ptr is the [rows, top-k] request-level index
         kv_start = t * topk_stride
-        bt_row = block_table_ptr + gl.load(req_id_ptr + t) * bt_stride
+        bt_row = block_table_ptr + req * bt_stride
     slot_desc = tdm.make_tensor_descriptor(
         kv_indices_ptr + kv_start, [1, n], [n, 1], [1, BLOCK_K], plain
     )
@@ -333,7 +341,6 @@ def _pa_decode_sparse_fp8(
             [[TAIL, 16]], [BLOCK_H, TAIL], [1, 0]
         ),
     )
-    q_row = q_ptr + t * q_stride_t
     if not Q_BF16:
         q_desc = tdm.make_tensor_descriptor(
             q_row, [H, NOPE], [q_stride_h, 1], [BLOCK_H, NOPE], q_smem.layout
@@ -347,10 +354,15 @@ def _pa_decode_sparse_fp8(
         tdm.async_load(slot_desc, [0, (tile_start + j) * BLOCK_K], slot_bufs.index(j))
     tdm.async_wait(0)
     LANE_MAP: gl.constexpr = BLOCK_H == 16 and KV_SPLITS == 1
+    pends = ()
+    if REQ_TOPK:  # every first lookup in flight before the first is used
+        for j in gl.static_range(NBUF - 1):
+            pends = pends + (
+                _req_lookup(slot_bufs.index(j), bt_row, max_blocks, MAIN_BLOCK_SIZE),
+            )
     for j in gl.static_range(NBUF - 1):
         if REQ_TOPK:
-            pend = _req_lookup(slot_bufs.index(j), bt_row, max_blocks, MAIN_BLOCK_SIZE)
-            row = _req_rows(pend, max_blocks, blk_rows, MAIN_BLOCK_SIZE, SLOT_L)
+            row = _req_rows(pends[j], max_blocks, blk_rows, MAIN_BLOCK_SIZE, SLOT_L)
         else:
             row = _slot_rows(
                 slot_bufs.index(j), blk_rows, num_slots, SLOT_L, MAIN_BLOCK_SIZE,
@@ -363,10 +375,7 @@ def _pa_decode_sparse_fp8(
         )
 
     if Q_BF16:  # quantize Q here, under the first gathers: no pack launch
-        _q_pack(
-            q_row, q_pe_ptr + t * qpe_stride_t, q_smem, qt_smem, h0, q_stride_h,
-            qpe_stride_h, H, BLOCK_H,
-        )  # fmt: skip
+        _q_pack(q_in, q_smem, qt_smem, BLOCK_H)
     qs_smem = qt_smem.reinterpret(dtype=gl.uint8).slice(ROPE, 32, dim=1)
     rope_q = gl.arange(0, TAIL, layout=gl.SliceLayout(0, Q_L)) < ROPE
     q_r = gl.where(rope_q[None, :], qt_smem.load(Q_L), 0.0)
@@ -379,7 +388,8 @@ def _pa_decode_sparse_fp8(
     qk_scale = softmax_scale * LOG2E
     h_rows = h0 + gl.arange(0, BLOCK_H, layout=ROW_L)
     row_live = h_rows < H
-    if KV_SPLITS == 1 and not HAS_LSE:
+    NO_SINK: gl.constexpr = KV_SPLITS > 1 or HAS_LSE
+    if not NO_SINK:
         sink = gl.amd.cdna4.buffer_load(
             attn_sink_ptr, h_rows.to(gl.int32), mask=row_live, other=float("-inf")
         )
@@ -441,11 +451,14 @@ def _pa_decode_sparse_fp8(
 
         m_new = gl.maximum(m_i, gl.max(s, axis=1))
         if gl.max(m_new - m_i, axis=0) > LAZY_TH:
-            alpha = gl.exp2(m_i - gl.where(m_new == float("-inf"), 0.0, m_new))
-            l_i = l_i * alpha
-            alpha = gl.convert_layout(alpha[:, None], layout=PV_L)
-            for J in gl.static_range(8):
-                acc = acc[:J] + (acc[J] * alpha,) + acc[J + 1 :]
+            if NO_SINK and i == 0:  # m_i is -inf: alpha is 0 and acc still zero
+                l_i = gl.zeros_like(l_i)
+            else:
+                alpha = gl.exp2(m_i - gl.where(m_new == float("-inf"), 0.0, m_new))
+                l_i = l_i * alpha
+                alpha = gl.convert_layout(alpha[:, None], layout=PV_L)
+                for J in gl.static_range(8):
+                    acc = acc[:J] + (acc[J] * alpha,) + acc[J + 1 :]
             m_i = m_new
         m_use = gl.where(m_i == float("-inf"), 0.0, m_i)
         p = gl.exp2(s - gl.where(row_live, m_use, float("inf"))[:, None])
