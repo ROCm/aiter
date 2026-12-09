@@ -721,6 +721,7 @@ def _pv_qk_gemm(
     # Hand the high-priority slot to this wave's SIMD-mate, which under anti-phase is
     # entering its own gemm now. Its prologue (TDM issue, address SALU, ring head) then
     # runs at high priority and its wmma chain starts earlier.
+    rocdl.sched_barrier(0)
     _setprio_inc_wg(2)
     return out_list, s_acc_list
 
