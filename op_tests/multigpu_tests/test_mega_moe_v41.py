@@ -124,9 +124,8 @@ def _hot(x, w, ids, n, share, topk):
 def _run_draft(args, rank, world, device):
     chk = _Check(rank)
     net = DRAFT
-    moe, pack = _instance(
-        net, rank, world, device, args.seed, args.mtpr, small_m_mtprs=(256, 512)
-    )
+    # The small-input capacities production builds (MegaMoEV2's default: 256, 512 and, on 8 ranks, 1024).
+    moe, pack = _instance(net, rank, world, device, args.seed, args.mtpr)
     ref_w = pack[4:]
     layout = (moe.world_size, moe.epr, moe.model_dim, moe.inter_dim)
     fused = layout in mega_moe_config.SMALL_M_ONLY_LAYOUTS
@@ -165,18 +164,29 @@ def _run_draft(args, rank, world, device):
         small_m_mtprs=(256, 512),
         stage2_p2p_quant="fp8_blockwise_1x32",
     )
-    x, w, ids = _inputs(512, net, rank, args.seed, device)
+    top = max(moe.small_m_mtpr, 512)
+    x, w, ids = _inputs(top, net, rank, args.seed, device)
     cases = []
     if fused:
-        for n in (1, 10, 36, 64, 120, 256, 448, 512):
-            cases.append((f"uniform{n}", *(t[:n] for t in (x, w, ids)), n))
+        for n in (1, 10, 36, 64, 120, 256, 448, 512, 513, 520, 576, 640, 768, 1000, 1024):
+            if n <= moe.small_m_mtpr:
+                cases.append((f"uniform{n}", *(t[:n] for t in (x, w, ids)), n))
         for name, n, share in (
             ("hot60", 128, 3),
             ("one_rank", 64, 5),
             ("hot60", 448, 3),
             ("hot100", 512, 5),
+            ("hot60", 640, 3),
+            ("hot100", 1024, 5),
+            ("one_rank", 768, 5),
         ):
-            cases.append((name, *_hot(x, w, ids, n, share, moe.topk), n))
+            if n <= moe.small_m_mtpr:
+                cases.append((name, *_hot(x, w, ids, n, share, moe.topk), n))
+        # Uneven ranks above 512 rows: the EP-wide max_tokens picks the 1024-token runtime on every rank.
+        if moe.small_m_mtpr >= 1024:
+            tpr = [1024, 520, 3, 700, 513, 1, 900, 640][:world]
+            n = tpr[rank]
+            cases.append((f"uneven{tpr}", *(t[:n] for t in (x, w, ids)), max(tpr)))
         for name, xi, wi, ii, n in cases:
             out = _routed(moe, xi, wi, ii, n, ROUTE_SMALL_M).clone()
             _barrier()
