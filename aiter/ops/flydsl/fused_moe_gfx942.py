@@ -626,76 +626,6 @@ def _quant_per_tensor(
     return xq, amax[:1]
 
 
-def _device_sort_workspace_bytes(batch, experts, topk, device_index):
-    return aiter.moe_sorting_opus_get_workspace_size(
-        batch, experts, topk, 0, device_index
-    )
-
-
-_kept_sort_workspace_bytes = cache(_device_sort_workspace_bytes)
-
-
-def _sort_workspace_bytes(batch, experts, topk, device_index):
-    """The Opus sort's workspace size for the device, asked once per shape.
-    An AOT dry run answers this query itself (it launches no sort), so under
-    COMPILE_ONLY the size is neither kept nor read from what a real call kept:
-    a kept dry-run answer would leave a real sort without its workspace."""
-    if env.compile.compile_only:
-        return _device_sort_workspace_bytes(batch, experts, topk, device_index)
-    return _kept_sort_workspace_bytes(batch, experts, topk, device_index)
-
-
-def _sort_block_scale(
-    topk_ids, topk_weight, problem, block_m, num_local_tokens, moe_buf=None
-):
-    """``moe_sorting(..., accumulate=False, output_aux=AUX_SORT_OPUS)`` for a
-    row block other than 16, where that call always takes the Opus sort with
-    its own kernel choice: the same buffers and the same sort launch, with the
-    workspace size asked once per shape. A ``moe_buf`` is zeroed by the sort
-    (``accumulate=True``) for a Down that adds into it."""
-    device = topk_ids.device
-    rows = problem.batch * problem.topk
-    blocks = (rows + problem.experts * block_m - problem.topk + block_m - 1) // block_m
-    sorted_ids = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
-    sorted_weights = torch.empty(blocks * block_m, dtype=torch.float32, device=device)
-    sorted_expert_ids = torch.empty(blocks, dtype=torch.int32, device=device)
-    num_valid_ids = torch.empty(2, dtype=torch.int32, device=device)
-    route_rows = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
-    loc_ids = torch.empty(rows, dtype=torch.int32, device=device)
-    workspace_bytes = _sort_workspace_bytes(
-        problem.batch, problem.experts, problem.topk, topk_ids.get_device()
-    )
-    aiter.moe_sorting_opus_fwd(
-        topk_ids,
-        topk_weight,
-        sorted_ids,
-        sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        # Without one there is no output buffer to clear: sorted_sum writes
-        # every output row.
-        (
-            moe_buf
-            if moe_buf is not None
-            else torch.empty((0, 0), dtype=torch.bfloat16, device=device)
-        ),
-        problem.experts,
-        block_m,
-        None,
-        num_local_tokens,
-        (
-            torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
-            if workspace_bytes > 0
-            else None
-        ),
-        0,
-        None,
-        route_rows,
-        loc_ids,
-    )
-    return sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, loc_ids
-
-
 def _quant_block_scale(
     x, scale=None, quant_dtype=None, num_rows=None, num_rows_factor=1
 ):
@@ -773,55 +703,39 @@ def _run_prefill(
         device=hidden_states.device,
     )
     # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
-    if quant_type == QuantType.per_1x128 and config.BLOCK_M != 16:
-        (
-            sorted_ids,
-            sorted_weights,
-            sorted_expert_ids,
-            num_valid_ids,
-            loc_ids,
-        ) = _sort_block_scale(
-            topk_ids,
-            topk_weight,
-            problem,
-            config.BLOCK_M,
-            num_local_tokens,
-            cur_out if atomic_output else None,
-        )
-    else:
-        (
-            sorted_ids,
-            sorted_weights,
-            sorted_expert_ids,
-            num_valid_ids,
-            moe_buf,
-            _,
-            loc_ids,
-        ) = moe_sorting(
-            topk_ids,
-            topk_weight,
-            problem.experts,
-            problem.model_dim,
-            hidden_states.dtype,
-            config.BLOCK_M,
-            expert_mask,
-            num_local_tokens,
-            moe_sorting_dispatch_policy,
-            # sorted_sum writes every output row, so only the atomic Down
-            # needs the sort to clear the output.
-            accumulate=atomic_output,
-            output_aux=AUX_SORT_OPUS,
-            output=cur_out if atomic_output else None,
-        )
-        if atomic_output:
-            # The sort zeroed the buffer it returns, which may not be ours.
-            if zero_padding and moe_buf is not cur_out:
-                padding_rows = (
-                    torch.arange(problem.batch, device=moe_buf.device)[:, None]
-                    >= num_local_tokens
-                )
-                moe_buf.masked_fill_(padding_rows, 0)
-            cur_out = moe_buf
+    (
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_buf,
+        _,
+        loc_ids,
+    ) = moe_sorting(
+        topk_ids,
+        topk_weight,
+        problem.experts,
+        problem.model_dim,
+        hidden_states.dtype,
+        config.BLOCK_M,
+        expert_mask,
+        num_local_tokens,
+        moe_sorting_dispatch_policy,
+        # sorted_sum writes every output row, so only the atomic Down
+        # needs the sort to clear the output.
+        accumulate=atomic_output,
+        output_aux=AUX_SORT_OPUS,
+        output=cur_out if atomic_output else None,
+    )
+    if atomic_output:
+        # The sort zeroed the buffer it returns, which may not be ours.
+        if zero_padding and moe_buf is not cur_out:
+            padding_rows = (
+                torch.arange(problem.batch, device=moe_buf.device)[:, None]
+                >= num_local_tokens
+            )
+            moe_buf.masked_fill_(padding_rows, 0)
+        cur_out = moe_buf
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
     act_quant_type_str = problem.quant_type
     stream = current_stream_arg()
