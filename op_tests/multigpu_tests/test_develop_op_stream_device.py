@@ -3,11 +3,12 @@
 
 """develop=True ops launch on the current stream of their tensors' device.
 
-The pybind bridge (aiter/jit/core.py) used to hand every develop=True op the
-current device's stream, while the C++ side guards to the input's device. With
-the input on cuda:1 and a side stream current on cuda:0, the launch got cuda:0's
-stream on cuda:1 and failed with "invalid resource handle". silu_and_mul stands
-for all of them: the stream is chosen in the bridge, not per op.
+The tensors are on cuda:1 with a side stream current there, while cuda:0 is
+current, on its default stream or on a side stream. The op must run on cuda:1's
+side stream: cuda:0's side stream fails on cuda:1 with "invalid resource
+handle", and the null stream is not ordered after the pending copy, so the op
+reads zeros without an error. The bridge picks the stream for every develop op;
+silu_and_mul stands for those whose C++ entry guards to its input's device.
 """
 
 import sys
@@ -18,8 +19,11 @@ import torch.nn.functional as F
 import aiter
 
 
-def check(call_kwargs: bool) -> bool:
-    side0 = torch.cuda.Stream(device=0)
+def check(call_kwargs: bool, side0_default: bool) -> bool:
+    if side0_default:
+        side0 = torch.cuda.default_stream(0)
+    else:
+        side0 = torch.cuda.Stream(device=0)
     side1 = torch.cuda.Stream(device=1)
     torch.cuda.set_stream(side1)
     torch.cuda.set_device(0)
@@ -47,7 +51,8 @@ def check(call_kwargs: bool) -> bool:
     ok = torch.allclose(out.float(), ref, atol=2e-2, rtol=2e-2)
     err = (out.float() - ref).abs().max().item()
     print(
-        f"silu_and_mul kwargs={call_kwargs}: max abs err {err:.4f}",
+        f"silu_and_mul kwargs={call_kwargs} cuda:0 default stream={side0_default}:",
+        f"max abs err {err:.4f}",
         "ok" if ok else "FAIL",
     )
     return ok
@@ -57,7 +62,17 @@ def main() -> int:
     if torch.cuda.device_count() < 2:
         print("skipped: needs 2 GPUs")
         return 0
-    results = [check(call_kwargs) for call_kwargs in (False, True)]
+    # Load the module first, so no check relies on the first call's delay.
+    x = torch.randn(64, 2 * 4096, dtype=torch.bfloat16, device="cuda:1")
+    out = torch.empty(64, 4096, dtype=torch.bfloat16, device="cuda:1")
+    aiter.silu_and_mul(out, x)
+    torch.cuda.synchronize(1)
+    # Default-stream cases first: the side-stream ones raise on a wrong stream.
+    results = [
+        check(call_kwargs, side0_default)
+        for side0_default in (True, False)
+        for call_kwargs in (False, True)
+    ]
     return 0 if all(results) else 1
 
 
