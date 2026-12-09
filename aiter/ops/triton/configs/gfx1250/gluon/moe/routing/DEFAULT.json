@@ -1,7 +1,9 @@
 {
-  "128": {"num_warps": 4, "R": 4, "min_rows": 1, "max_progs": 256, "min_progs": 16},
-  "1024": {"num_warps": 8, "R": 8, "min_rows": 1, "max_progs": 128, "min_progs": 64},
-  "2048": {"num_warps": 16, "R": 16, "min_rows": 1, "max_progs": 128, "min_progs": 64},
-  "4096": {"num_warps": 8, "R": 8, "min_rows": 1, "max_progs": 128, "min_progs": 64},
+  "8": {"decode": 1, "num_warps": 8, "R": 8, "nc64": false},
+  "128": {"decode": 2, "num_warps": 4, "R": 4, "sort_warps": 16},
+  "256": {"decode": 2, "num_warps": 4, "R": 4, "sort_warps": 32},
+  "1024": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 8, "cb": 64, "qpt": 4},
+  "4096": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 16, "cb": 128, "qpt": 16},
+  "16384": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 16, "cb": 256, "qpt": 16},
   "1048576": {"num_warps": 16, "R": 16, "min_rows": 1, "max_progs": 256, "min_progs": 256}
 }
