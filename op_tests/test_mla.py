@@ -1180,7 +1180,8 @@ def check_opus_flat_supports():
         (16, 1, 1): None,
         (96, 0, 8): None,
         (96, 2, 8): 1,
-        (48, 2, 8): 1,
+        (128, 4, 8): 1,
+        (32, 4, 8): 1,
         (16, 6, 8): 1,
         (16, 5, 8): None,
         (12, 8, 8): 1,
@@ -1194,6 +1195,16 @@ def check_opus_flat_supports():
         (12, 6, 1): 4,
         (32, 6, 1): None,
         (128, 6, 1): None,
+        (96, 2, 2): 1,
+        (96, 6, 4): 1,
+        # outside the measured grid (MEASURED_HEADS, up to 8 tokens): mla_decode_fwd
+        (48, 2, 8): None,
+        (64, 1, 1): None,
+        (128, 1, 1): None,
+        (48, 2, 2): None,
+        (96, 2, 16): None,
+        (96, 9, 8): None,
+        (96, 9, 1): None,
     }.items():
         assert min_batch(nhead, q_len, cp) == least, (nhead, q_len, cp)
         for bs in (1, 3, 4, 7, 8, 128):
@@ -1210,14 +1221,19 @@ def check_opus_flat_supports():
         assert unsupported_reason(96, 6, **kwargs) is not None, kwargs
         assert not supports(96, 6, 8, 32, **kwargs), kwargs
     assert unsupported_reason(128, 9, kv_dtype=fp8) is not None
-    # 9 tokens x 96 heads fits the default 8 chunks, not a decoder of 4
-    assert supports(96, 9, 8, 32, kv_dtype=fp8)
-    assert not supports(96, 9, 8, 32, kv_dtype=fp8, max_chunks=4)
-    try:
-        OpusMlaFlatDecode(max_batch=8, max_q_len=9, num_heads=128)
-        raise AssertionError("a decoder past 1024 rows per request")
-    except ValueError:
-        pass
+    # 6 tokens x 96 heads fits the default 8 chunks, not a decoder of 4
+    assert supports(96, 6, 8, 32, kv_dtype=fp8)
+    assert not supports(96, 6, 8, 32, kv_dtype=fp8, max_chunks=4)
+    for kwargs, what in (
+        ({"max_q_len": 9, "num_heads": 128}, "a decoder past 1024 rows per request"),
+        ({"max_q_len": 6}, "max_q_len without num_heads"),
+        ({"num_heads": 96}, "num_heads without max_q_len"),
+    ):
+        try:
+            OpusMlaFlatDecode(max_batch=8, **kwargs)
+            raise AssertionError(what)
+        except ValueError:
+            pass
 
     rng = np.random.default_rng(0)
     rank = 3

@@ -29,12 +29,14 @@ KV rows, page_size 1, one KV head, a KV cache below 4 GiB, causal decode, and at
 ``128 * max_chunks`` rows (``q_len * num_heads``) for the widest request. A plan that needs more
 than ``item_cap`` work items makes ``plan`` raise a ``ValueError`` naming both numbers; a decoder
 given ``max_q_len`` and ``num_heads`` sizes ``item_cap`` so that no plan of up to ``max_batch``
-such requests does (``item_cap_for``), and otherwise takes 1024 (128 heads x 8 tokens x batch 128
-under CP takes all 1024 at uniform contexts and about 1200 at mixed ones).
+such requests does (``item_cap_for``), and given neither takes 1024 (128 heads x 8 tokens x batch
+128 under CP takes all 1024 at uniform contexts and about 1200 at mixed ones). Each item holds about
+128.5 KiB of partials (``ITEM_BYTES``).
 
 When to use it (``min_batch``; ``supports`` adds the requirements). Speedup over the faster of
 the two ``mla_decode_fwd`` paths (default asm or ``AITER_MLA_USE_OPUS=1``), on MI355X at 8k and
 131k tokens of context per request and batch 1-64. Rows per request are ``q_len * num_heads``.
+Only the measured head counts and CP sizes take the kernel (``MEASURED_HEADS``, up to 8 tokens).
 
 - Use it for 2 or more query tokens per request: with round-robin CP (2-, 4- and 8-way) from 96
   rows per request (0.97-3.54x from batch 8, 0.91-2.90x at batch 1-4), without CP at 48 or 96
@@ -64,6 +66,17 @@ KV_DIM = 576  # 512 latent + 64 rope lanes
 KV_BYTES_LIMIT = 1 << 32  # KV is addressed through one 32-bit buffer descriptor
 CP_MIN_ROWS = 96
 ONE_TOKEN_MIN_BATCH = 8
+# The grid min_batch's boundaries were measured on (MI355X, batch 1-64, 1k-131k tokens of context
+# per request): head counts by round-robin CP size (1 is no CP), at 1 to MEASURED_MAX_Q tokens.
+MEASURED_HEADS = {
+    1: (12, 16, 48, 96),
+    2: (96,),
+    4: (96,),
+    8: (12, 16, 32, 64, 96, 128),
+}
+MEASURED_MAX_Q = 8
+# Partials a work item holds: SLOT_ROWS rows of bf16 O (512 lanes) and fp32 LSE, about 128.5 KiB.
+ITEM_BYTES = SLOT_ROWS * (512 * 2 + 4)
 
 
 def unsupported_reason(
@@ -107,9 +120,16 @@ def min_batch(num_heads: int, q_len: int, cp_world_size: int = 1) -> int | None:
     depends on the shape only, so a caller that captures CUDA graphs per batch can ask it once
     per graph.
 
-    The boundaries were measured on MI355X; on other gfx950 parts they are unmeasured.
+    The boundaries were measured on MI355X at batch 1-64 and 1k to 131k tokens of context per
+    request, on the grid ``MEASURED_HEADS`` names: without CP at 12, 16, 48 and 96 heads, with
+    8-way round-robin CP at 12, 16, 32, 64, 96 and 128 heads, with 2- and 4-way at 96, each at
+    1 to ``MEASURED_MAX_Q`` (8) tokens. Any other shape (another head count or CP size, more
+    tokens) gets None and stays on ``mla_decode_fwd``. On gfx950 parts other than MI355X the
+    boundaries are unmeasured, and this does not tell the parts apart.
     """
-    if q_len < 1:
+    if not 1 <= q_len <= MEASURED_MAX_Q:
+        return None
+    if num_heads not in MEASURED_HEADS.get(cp_world_size, ()):
         return None
     if q_len == 1:
         wide = num_heads >= (96 if cp_world_size > 1 else 48)
@@ -118,9 +138,7 @@ def min_batch(num_heads: int, q_len: int, cp_world_size: int = 1) -> int | None:
         return 1 if q_len * num_heads >= CP_MIN_ROWS else None
     if num_heads in (48, 96):
         return 1
-    if num_heads in (12, 16):
-        return 8 if num_heads == 16 and q_len in (3, 4) else 4
-    return None
+    return 8 if num_heads == 16 and q_len in (3, 4) else 4
 
 
 def supports(
@@ -163,7 +181,9 @@ def item_cap_for(
     """Work items enough for any plan of up to ``max_batch`` requests of up to ``max_q_len``
     query tokens over ``num_heads`` heads, at any contexts. The planner makes one item per
     (request, chunk) unit and one more per cut: a workgroup's share ends in at most one cut, and
-    an XCD boundary cuts at most one request, across its chunks."""
+    an XCD boundary cuts at most one request, across its chunks. A decoder holds ``ITEM_BYTES``
+    (about 128.5 KiB) of partials per item: 128.5 MiB at 1024 items, about 553 MiB for 128 heads
+    x 8 tokens at ``max_batch`` 512 on 256 workgroups (4408 items)."""
     chunks = -(-max_q_len * num_heads // SLOT_ROWS)
     return (max_batch + NUM_XCD - 1) * chunks + num_workers
 
@@ -189,7 +209,14 @@ class OpusMlaFlatDecode:
         num_heads: int | None = None,
     ):
         """``item_cap`` defaults to ``item_cap_for(max_batch, max_q_len, num_heads, ...)`` when
-        both ``max_q_len`` and ``num_heads`` are given, and to 1024 otherwise."""
+        both ``max_q_len`` and ``num_heads`` are given, and to 1024 when neither is; one without
+        the other raises a ``ValueError``. The partials take ``item_cap * ITEM_BYTES`` of device
+        memory (about 128.5 KiB per item)."""
+        if (max_q_len is None) != (num_heads is None):
+            raise ValueError(
+                "give both max_q_len and num_heads to size item_cap, or neither "
+                f"(got max_q_len={max_q_len}, num_heads={num_heads})"
+            )
         assert (
             not torch.cuda.is_current_stream_capturing()
         ), "create OpusMlaFlatDecode outside graph capture"
@@ -203,7 +230,7 @@ class OpusMlaFlatDecode:
                 f"num_workers {num_workers} is not a multiple of {NUM_XCD}"
             )
         if item_cap is None:
-            if max_q_len is not None and num_heads is not None:
+            if max_q_len is not None:
                 if max_q_len * num_heads > SLOT_ROWS * max_chunks:
                     raise ValueError(
                         f"{max_q_len} tokens x {num_heads} heads > "
