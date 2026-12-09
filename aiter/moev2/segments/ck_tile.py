@@ -357,17 +357,31 @@ def swiglu_mxfp4_bf16_cktile(p) -> bool:
     )
 
 
-def cktile_relu2(p) -> bool:
-    """The legacy CK-Tile branch for gate-only Relu2 (bf16 activations, MXFP4 weights)."""
+def cktile_relu2_instance_exists(p) -> bool:
+    """Whether a CK-Tile gate-only Relu2 kernel instance covers `p`, regardless of
+    arch: the condition legacy's per_1x32 Relu2 branch checks
+    (`aiter/fused_moe.py`'s `_unsupported_reasons` list) before it ever reaches this
+    module. There is no split-K instance for gate-only Relu2, so a caller whose
+    weights are not both preshuffled, or whose activation/output dtype is not bf16,
+    must decline here rather than fall through to `cktile_split_k` (which does not
+    exclude Relu2) and be handed a plan that does not exist. The a16w4 migration
+    path's `why_not`/`takes` reuse this so the two checks cannot drift (#9129)."""
     return (
-        p.activation.activation == ActivationType.Relu2
-        and not p.layout.g1u1
+        not p.layout.g1u1
         and p.quant_type == QuantType.per_1x32
         and p.w1.dtype == dtypes.fp4x2
         and p.act_in.dtype == dtypes.bf16
         and p.out_dtype == dtypes.bf16
         and not {"scatter", "act_scales"} & p.features
         and p.fully_shuffled
+    )
+
+
+def cktile_relu2(p) -> bool:
+    """The legacy CK-Tile branch for gate-only Relu2 (bf16 activations, MXFP4 weights)."""
+    return (
+        p.activation.activation == ActivationType.Relu2
+        and cktile_relu2_instance_exists(p)
         and p.arch == "gfx950"
     )
 
@@ -415,7 +429,16 @@ def flydsl_mxfp4(p) -> bool:
 
 def cktile_split_k(p, ksplit=None) -> bool:
     """The legacy CK-Tile split-K branch: preshuffled MXFP4 weights, not fp4 Swiglu, with
-    a split-K (`ksplit`, else the default) above 1 or `swiglu_mxfp4_bf16_cktile`."""
+    a split-K (`ksplit`, else the default) above 1 or `swiglu_mxfp4_bf16_cktile`.
+
+    No gate-only Relu2 split-K instance exists for a configuration
+    `cktile_relu2_instance_exists` does not cover (wrong output dtype, wrong
+    activation/weight dtype, not fully preshuffled, or scatter/activation-scales):
+    legacy raises for exactly those. This excludes Relu2 from this function only in
+    that case -- not whenever `cktile_relu2` itself says no, since `cktile_relu2`
+    also requires `arch == "gfx950"` and legacy's own per_1x32 Relu2 guard does not
+    gate on arch at all; a fully-supported Relu2 call on another arch still reaches
+    legacy's real split-K path and must still get one here (#9129)."""
     s = p.shape
     if ksplit is None:
         ksplit = default_ksplit(
@@ -426,6 +449,10 @@ def cktile_split_k(p, ksplit=None) -> bool:
         and p.quant_type == QuantType.per_1x32
         and p.w1.dtype == dtypes.fp4x2
         and p.any_shuffled
+        and not (
+            p.activation.activation == ActivationType.Relu2
+            and not cktile_relu2_instance_exists(p)
+        )
         and not (
             p.activation.activation == ActivationType.Swiglu
             and p.act_in.dtype == dtypes.fp4x2

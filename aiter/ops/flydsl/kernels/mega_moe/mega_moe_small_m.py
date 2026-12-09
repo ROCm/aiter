@@ -10,6 +10,7 @@ GEMM1-output and combine-input storage are views of the instance's shared arenas
 """
 
 import functools
+from dataclasses import replace
 from enum import IntEnum
 
 import flydsl.compiler as flyc
@@ -134,11 +135,18 @@ class DispatchSlot(IntEnum):
     SH_SYNC = 39
     SH_ACT = 40
     SH_ACT_SCALE = 41
+    # local_counts: this rank's per-expert send counters (one i32 per global expert, and one more that counts the
+    # experts with routes past _LOCAL_COUNT_ROUTE_ADDS).
+    SEND_CNT = 42
 
 
 DISPATCH_TABLE_SIZE = max(DispatchSlot) + 1
-# Words of the SH_SYNC area (int32): the unit claim head, then one GEMM1 count and one ready epoch per 32-row m-tile.
+# Words of the SH_SYNC area (int32): the GEMM1 and GEMM2 unit claim heads, then one GEMM1 count and one ready epoch
+# per 32-row m-tile.
 _SH_HEAD = 0
+_SH_HEAD2 = 1
+# GEMM1 units stay on the producer-free CUs' CTAs while those CTAs take them all in this many turns each.
+_SH_FREE_ROUNDS = 2
 _SH_CNT = 16
 _SH_READY = _SH_CNT + SMALL_M_MAX_MTPR // 32
 _SH_SYNC_WORDS = _SH_READY + SMALL_M_MAX_MTPR // 32
@@ -334,7 +342,7 @@ def prefetch_direct_fixed_slot_token(
 def emit_direct_fixed_slot_payload(
     *, num_waves, fz_npes, fz_epr, fz_k, fz_cap, fz_mtpr, rank, fz_nbytes, fz_scale_n_i32, fz_enable_scales,
     i32_cur_tok, dispatch_blocks, producer_slot, parity, expected, prefetched, route_rounds, prefetch_args,
-    direct_done=0, running_half=None,
+    direct_done=0, running_half=None, send_cnt=None, done_word=None,
 ):
 # fmt: on
     """Allocate and publish routes directly into destination fixed slots: each token's row once to every
@@ -342,6 +350,13 @@ def emit_direct_fixed_slot_payload(
 
     ``running_half``: the destinations' expert counters are two halves of fz_epr; the routes count into this one,
     and their srcmap and weight go to the same half of the destinations' two halves of fz_epr * fz_cap slots.
+
+    ``send_cnt`` (the address of this rank's per-expert send counters): a route takes its place among this rank's
+    routes to its expert from a local counter, and its slot is fz_mtpr * rank + that place inside the expert's
+    fz_cap = fz_npes * fz_mtpr slots. The destinations' counters are then one per expert and source rank
+    (running_half: two halves of fz_epr * fz_npes): a route whose place is below _LOCAL_COUNT_ROUTE_ADDS adds one
+    to its counter (without waiting for the result), and the last producer adds the rest of every expert's
+    count, or with direct_done each route adds one, before the source flag. ``done_word``: an LDS word free while the producers run.
     """
     # prefetch_direct_fixed_slot_token loaded this wave's first len(prefetched) tokens ahead of the loop.
     p_source_done = prefetched[0]["tables"]["source_done"]
@@ -358,6 +373,14 @@ def emit_direct_fixed_slot_payload(
     spread = _spread_token(i32_cur_tok, dispatch_blocks)
     warp_u = fx.Int32(fx.rocdl.readfirstlane(T.i32, warp))
     own_lane = ~spread | ((lane % fx.Int32(num_waves)) == warp)
+    local_counts = send_cnt is not None
+    assert not local_counts or (running_half is not None and fz_cap == fz_npes * fz_mtpr)
+    half_counts = fz_epr * (fz_npes if local_counts else 1)
+    # send_cnt with direct_done: the few producers of such a launch count each route at its destination.
+    route_counts = fx.Int32(0) == fx.Int32(1)
+    if const_expr(local_counts and direct_done):
+        active_producers = (i32_cur_tok < fx.Int32(dispatch_blocks)).select(i32_cur_tok, fx.Int32(dispatch_blocks))
+        route_counts = active_producers <= fx.Int32(direct_done)
     for rr in range_constexpr(route_rounds):
         token = spread.select(producer_slot, producer_slot + fx.Int32(dispatch_blocks) * warp) + fx.Int32(
             rr * dispatch_blocks * num_waves)
@@ -391,19 +414,37 @@ def emit_direct_fixed_slot_payload(
             destination = safe_expert // fx.Int32(fz_epr)
             local_expert = safe_expert - destination * fx.Int32(fz_epr)
             running_slot = local_expert
+            if const_expr(local_counts):
+                running_slot = local_expert * fx.Int32(fz_npes) + rank
             if const_expr(running_half is not None):
-                running_slot = running_slot + running_half * fx.Int32(fz_epr)
+                running_slot = running_slot + running_half * fx.Int32(half_counts)
             expert_offset = fx.Int32(0)
-            if valid_expert & own_lane:
-                expert_offset = fx.Int32(
-                    comm_ops.atomic_add_system(
-                        rpf["remote"]["running"] + fx.Int64(running_slot) * fx.Int64(4), fx.Int32(1)
+            if const_expr(local_counts):
+                if valid_expert & own_lane:
+                    expert_offset = fx.Int32(
+                        comm_ops.atomic_add_agent(send_cnt + fx.Int64(safe_expert) * fx.Int64(4), fx.Int32(1)))
+                    if route_counts | (expert_offset < fx.Int32(_LOCAL_COUNT_ROUTE_ADDS)):
+                        comm_ops.atomic_add_system(
+                            rpf["remote"]["running"] + fx.Int64(running_slot) * fx.Int64(4), fx.Int32(1))
+                    if expert_offset == fx.Int32(_LOCAL_COUNT_ROUTE_ADDS):
+                        # The first route past them marks the rank: its last producer has counts to add.
+                        comm_ops.atomic_add_agent(
+                            send_cnt + fx.Int64(fz_npes * fz_epr * 4), fx.Int32(1))
+            else:
+                if valid_expert & own_lane:
+                    expert_offset = fx.Int32(
+                        comm_ops.atomic_add_system(
+                            rpf["remote"]["running"] + fx.Int64(running_slot) * fx.Int64(4), fx.Int32(1)
+                        )
                     )
-                )
             meta_row = local_expert * fx.Int32(fz_cap) + expert_offset
+            slot_cap = fz_cap
+            if const_expr(local_counts):
+                meta_row = meta_row + rank * fx.Int32(fz_mtpr)
+                slot_cap = fz_mtpr
             if const_expr(running_half is not None):
                 meta_row = meta_row + running_half * fx.Int32(fz_epr * fz_cap)
-            if valid_expert & own_lane & (expert_offset < fx.Int32(fz_cap)):
+            if valid_expert & own_lane & (expert_offset < fx.Int32(slot_cap)):
                 weight_bits = fx.Vector.from_elements([rpf["weight"]], fx.Float32).bitcast(fx.Int32)[0]
                 source_encoding = (rank * fx.Int32(fz_mtpr) + source_token) | (lane << fx.Int32(24))
                 comm_ops.store_i32_global(rpf["remote"]["wts"] + fx.Int64(meta_row) * fx.Int64(4), weight_bits)
@@ -431,18 +472,66 @@ def emit_direct_fixed_slot_payload(
                         comm_ops.atomic_add_system(remote_done + fx.Int64(done_index) * fx.Int64(4), share)
         publish_last = publish_last & ~direct
     # The last producer publishes; one lane per destination, so the remote release stores overlap.
-    if publish_last:
-        done_lane = fx.Int32(0)
-        if lane == fx.Int32(0):
+    if const_expr(local_counts):
+        # Every wave of the last producer takes part: wave 0 shares its place among the producers through LDS.
+        place = fx.Int32(-1)
+        if publish_last & (lane == fx.Int32(0)):
             comm_ops.fence_system_release()
-            done_lane = fx.Int32(comm_ops.atomic_add_agent(a_producer_done, fx.Int32(1)))
-        done = fx.Int32(fx.rocdl.readlane(T.i32, done_lane, 0))
-        if done == fx.Int32(dispatch_blocks - 1):
+            place = fx.Int32(comm_ops.atomic_add_agent(a_producer_done, fx.Int32(1)))
+        if tid == fx.Int32(0):
+            fx.ptr_store(place, done_word)
+        fx.barrier()
+        last = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(done_word).ir_value())) == fx.Int32(
+            dispatch_blocks - 1)
+        rest = fx.Int32(0)
+        if last & (tid == fx.Int32(0)):
+            rest = fx.Int32(comm_ops.atomic_add_agent(send_cnt + fx.Int64(fz_npes * fz_epr * 4), fx.Int32(0)))
+            fx.ptr_store(rest, done_word)
+        fx.barrier()
+        rest = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(done_word).ir_value()))
+        if last & (rest != fx.Int32(0)):
+            # Every producer's routes are counted: the rest of this rank's count of each expert goes to its
+            # destination.
             comm_ops.fence_agent_acquire()
-            if lane < fx.Int32(fz_npes):
-                remote_done = load_at(AddrBuffer(p_source_done), lane, fx.Int64, 1)
-                done_index = parity * fx.Int32(fz_npes) + rank
-                comm_ops.store_i32_system(remote_done, done_index, expected)
+            experts = fz_npes * fz_epr
+            p_running = prefetched[0]["tables"]["running"]
+            threads = num_waves * 64
+            for i in range_constexpr((experts + threads - 1) // threads):
+                expert = tid + fx.Int32(i * threads)
+                in_range = expert < fx.Int32(experts)
+                safe = in_range.select(expert, fx.Int32(0))
+                count = fx.Int32(comm_ops.atomic_add_agent(send_cnt + fx.Int64(safe) * fx.Int64(4), fx.Int32(0)))
+                # The routes counted their first _LOCAL_COUNT_ROUTE_ADDS themselves.
+                count = count - fx.Int32(_LOCAL_COUNT_ROUTE_ADDS)
+                destination = safe // fx.Int32(fz_epr)
+                slot = (safe - destination * fx.Int32(fz_epr)) * fx.Int32(fz_npes) + rank
+                slot = slot + running_half * fx.Int32(half_counts)
+                if in_range & (count > fx.Int32(0)):
+                    remote_running = ptr_buf_tensor(p_running, fx.Int64)[destination]
+                    comm_ops.atomic_add_system(remote_running + fx.Int64(slot) * fx.Int64(4), count)
+            fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+        fx.barrier()
+        if last & (tid < fx.Int32(fz_npes)):
+            remote_done = load_at(AddrBuffer(p_source_done), lane, fx.Int64, 1)
+            done_index = parity * fx.Int32(fz_npes) + rank
+            comm_ops.store_i32_system(remote_done, done_index, expected)
+    else:
+        if publish_last:
+            done_lane = fx.Int32(0)
+            if lane == fx.Int32(0):
+                comm_ops.fence_system_release()
+                done_lane = fx.Int32(comm_ops.atomic_add_agent(a_producer_done, fx.Int32(1)))
+            done = fx.Int32(fx.rocdl.readlane(T.i32, done_lane, 0))
+            if done == fx.Int32(dispatch_blocks - 1):
+                comm_ops.fence_agent_acquire()
+                if lane < fx.Int32(fz_npes):
+                    remote_done = load_at(AddrBuffer(p_source_done), lane, fx.Int64, 1)
+                    done_index = parity * fx.Int32(fz_npes) + rank
+                    comm_ops.store_i32_system(remote_done, done_index, expected)
+
+# local_counts: the routes of a rank to an expert that add to the destination's counter themselves; the last
+# producer adds the count of the routes past them (only an expert most of the rank's tokens pick has any).
+_LOCAL_COUNT_ROUTE_ADDS = 16
 
 
 # Per-launch step of the expected source-flag value on a runtime whose buckets use direct_done (npes otherwise).
@@ -452,9 +541,10 @@ def emit_direct_fixed_slot_payload(
 _DIRECT_DONE_INC = 64
 
 
-def _plan_counts(a_running, lane, fz_epr, fz_cap, fz_tile_m, count_cm=0):
+def _plan_counts(a_running, lane, fz_epr, fz_cap, fz_tile_m, count_cm=0, sources=0, fz_mtpr=0):
     """Per-expert counts (one expert per lane and 64-expert chunk) and their tile scans; the scans carry across
-    chunks."""
+    chunks. ``sources``: the counters are one per expert and source rank (at most fz_mtpr each), and each chunk
+    also returns the counts of the sources before each source."""
     num_chunks = (fz_epr + 63) // 64
     chunks = []
     overflow_count = None
@@ -463,7 +553,19 @@ def _plan_counts(a_running, lane, fz_epr, fz_cap, fz_tile_m, count_cm=0):
         expert = lane + fx.Int32(chunk * 64) if const_expr(chunk > 0) else lane
         valid_expert = lane < fx.Int32(last_lane + 1)
         safe_expert = valid_expert.select(expert, fx.Int32(0))
-        count = buf_copy_load(ptr_buf_tensor(a_running, fx.Int32), safe_expert, cache_modifier=count_cm)
+        before = []
+        if const_expr(sources):
+            parts = [
+                buf_copy_load(ptr_buf_tensor(a_running, fx.Int32), safe_expert * fx.Int32(sources) + fx.Int32(src),
+                    cache_modifier=count_cm)
+                for src in range_constexpr(sources)
+            ]
+            count = fx.Int32(0)
+            for part in parts:
+                before.append(count)
+                count = count + (part < fx.Int32(fz_mtpr)).select(part, fx.Int32(fz_mtpr))
+        else:
+            count = buf_copy_load(ptr_buf_tensor(a_running, fx.Int32), safe_expert, cache_modifier=count_cm)
         count = valid_expert.select(count, fx.Int32(0))
         overflow_flag = (count > fx.Int32(fz_cap)).select(fx.Int32(1), fx.Int32(0))
         overflow_prefix = _wave_inclusive_scan_i32(overflow_flag, lane)
@@ -485,17 +587,17 @@ def _plan_counts(a_running, lane, fz_epr, fz_cap, fz_tile_m, count_cm=0):
             total_tiles = total_tiles + chunk_tiles
             routed_rows = routed_rows + chunk_rows
             max_count = (chunk_max > max_count).select(chunk_max, max_count)
-        chunks.append((valid_expert, safe_expert, safe_count, num_expert_tiles, metadata_base))
+        chunks.append((valid_expert, safe_expert, safe_count, num_expert_tiles, metadata_base, before))
     return chunks, total_tiles, routed_rows, max_count, overflow_count, no_overflow
 
 
-def _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, stream_w=False):
+def _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, fz_k, stream_w=False):
     """Low 32 bits of the plan word: num_valid, plus the row-count bits of _PLAN_CACHED_W_BIT /
     _PLAN_FP8_ROWS_BIT (``stream_w``: the routed rows never pick the cached-weight bodies, only a hot expert does)."""
     nv_flag = no_overflow.select(total_tiles * fx.Int32(fz_tile_m), fx.Int32(0))
     cached_w = hot_expert if stream_w else hot_expert | (routed_rows >= fx.Int32(_CACHED_W_MIN_ROWS))
     nv_flag = nv_flag | cached_w.select(fx.Int32(1 << _PLAN_CACHED_W_BIT), fx.Int32(0))
-    return nv_flag | (hot_expert | (routed_rows >= fx.Int32(_FP8_ROWS_MIN_ROWS))).select(
+    return nv_flag | (hot_expert | (routed_rows >= fx.Int32(_fp8_rows_min_rows(fz_k)))).select(
         fx.Int32(1 << _PLAN_FP8_ROWS_BIT), fx.Int32(0)
     )
 
@@ -509,8 +611,8 @@ def _interleaved_rows(count, num_tiles):
 
 @flyc.jit
 def emit_direct_fixed_slot_finalize(
-    *, fz_npes, fz_epr, fz_cap, fz_tile_m, addr_disp, parity, expected, plan_nv, uniform=False, running_half=None,
-    stream_w=False,
+    *, fz_npes, fz_epr, fz_cap, fz_tile_m, fz_k, addr_disp, parity, expected, plan_nv, uniform=False,
+    running_half=None, stream_w=False, local_counts=False, fz_mtpr=0,
 ):
     """Publish this rank's plan flag as soon as every source published to it.
 
@@ -529,7 +631,7 @@ def emit_direct_fixed_slot_finalize(
 
     a_running = dp(DispatchSlot.RUNNING)
     if const_expr(running_half is not None):
-        a_running = a_running + fx.Int64(running_half) * fx.Int64(fz_epr * 4)
+        a_running = a_running + fx.Int64(running_half) * fx.Int64(fz_epr * (fz_npes if local_counts else 1) * 4)
     a_source_done = dp(DispatchSlot.COUNT_DONE)
 
     tid = fx.thread_idx.x
@@ -541,30 +643,28 @@ def emit_direct_fixed_slot_finalize(
             comm_ops.wait_i32_until_equals(a_source_done + fx.Int64(done_index) * fx.Int64(4), expected)
         comm_ops.fence_system_acquire()
         _chunks, total_tiles, routed_rows, max_count, _overflow, no_overflow = _plan_counts(
-            a_running, lane, fz_epr, fz_cap, fz_tile_m)
+            a_running, lane, fz_epr, fz_cap, fz_tile_m, sources=fz_npes if local_counts else 0, fz_mtpr=fz_mtpr)
         hot_expert = max_count >= fx.Int32(_HOT_EXPERT_MIN_ROWS)
         if lane == fx.Int32(0):
-            nv_flag = _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, stream_w)
+            nv_flag = _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, fz_k, stream_w)
             comm_ops.store_i64_global_system(
                 plan_nv[0], (fx.Int64(plan_nv[1]) << fx.Int64(32)) | fx.Int64(nv_flag))
     fx.barrier()
 
 
-def _fc_store_row(acc, out_rsrc, index, shared_add):
-    """Store one lane's 8 summed F32 values of a token row as BF16 at i32 ``index`` of ``out_rsrc``. ``shared_add``:
-    the row holds the shared expert's BF16 values; the BF16-rounded sum is added to them and rounded again, the two
-    roundings of ``routed + shared`` on BF16 tensors."""
+def _fc_store_row(acc, out_rsrc, index, shared):
+    """Store one lane's 8 summed F32 values of a token row as BF16 at i32 ``index`` of ``out_rsrc``. ``shared``
+    (None without shared_add): the row's shared-expert BF16 values; the BF16-rounded sum is added to them and
+    rounded again, the two roundings of ``routed + shared`` on BF16 tensors."""
     res = acc.to(fx.BFloat16)
-    if const_expr(shared_add):
-        # Written through by this rank's CTAs before their tickets (another XCD's, possibly): read past the caches.
-        mine = fx.Vector(load_at(out_rsrc, index, fx.Int32, 4, _SC0_SC1_CACHE))
-        res = (res.to(fx.Float32) + mine.bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
+    if const_expr(shared is not None):
+        res = (res.to(fx.Float32) + fx.Vector(shared).bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
     store_at(res.bitcast(fx.Int32).ir_value(), out_rsrc, index, 2)
 
 
 def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, experts_per_rank, N_OUT,
     flag_is_value=False, l1_acquire=False, row_format=False, reset_running=0, reset_tok=0, tok_done=False,
-    n_blocks=1, bf16_head_tokens=0, shared_add=False):
+    n_blocks=1, bf16_head_tokens=0, fp8_flat=False, shared_add=False, hot_reducers=0):
     """Combine after this WG's P2P scatter: grid ticket, cross-device flag, reduce by the last WGs.
 
     ``flag_is_value``: ``arg_flag`` is this launch's flag itself (identical on every rank) instead of the address
@@ -582,9 +682,12 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     ``n_blocks`` (every sender then counted BF16 rows), or once every peer's flag is in.
     ``bf16_head_tokens`` (row_format): every sender sent the rows of the tokens below it as BF16 (see
     p2p_scatter_epilog); their reducers leave the rows poisoned (_ROW_POISON words).
+    ``fp8_flat`` (row_format): a token with FP8 rows loads every route's row in both formats at once and selects
+    by its sender's format, instead of one branch and load a route.
     ``retire(tx_i32)``: run by the last WG after it publishes (every CTA has taken its ticket).
+    ``hot_reducers`` (row_format): the reducer count of a rank that sends FP8 rows.
     ``shared_add`` (not with tok_done): ``arg_out`` already holds this rank's shared-expert rows, written by its CTAs
-    before their tickets; a reducer adds the routed sum (see _fc_store_row).
+    before their tickets; a reducer loads them with the routes' rows and adds the routed sum (see _fc_store_row).
 
     Matches ep_combine_intranode(skip_stage1=True, bf16): out[t] = bf16(sum_k f32(inp[t * topk + k])), where an
     invalid (-1) slot ``k`` of ``idx`` contributes zero.
@@ -595,6 +698,7 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     assert flag_is_value or not row_format
     assert not bf16_head_tokens or row_format
     assert not (shared_add and tok_done), "shared_add needs the reducers to wait for every flag"
+    assert not hot_reducers or (row_format and not tok_done)
 
     # fmt: off
     @flyc.jit
@@ -631,9 +735,15 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
         flag = fx.ptr_load(flag_ptr)
         if fx.Int32(ticket) == last:
             if const_expr(reset_running > 0):
-                if tx_i32 < fx.Int32(reset_running):
-                    buf_copy_store(ptr_buf_tensor(arg_running, fx.Int32), tx_i32, fx.Int32(0),
-                        cache_modifier=_SC0_SC1_CACHE)
+                if const_expr(reset_running > 256):
+                    for i in range_constexpr((reset_running + 255) // 256):
+                        if tx_i32 + fx.Int32(i * 256) < fx.Int32(reset_running):
+                            buf_copy_store(ptr_buf_tensor(arg_running, fx.Int32), tx_i32 + fx.Int32(i * 256),
+                                fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
+                else:
+                    if tx_i32 < fx.Int32(reset_running):
+                        buf_copy_store(ptr_buf_tensor(arg_running, fx.Int32), tx_i32, fx.Int32(0),
+                            cache_modifier=_SC0_SC1_CACHE)
                 rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                 fx.barrier()
             if tx_i32 < fx.Int32(npes):
@@ -657,6 +767,9 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
             if const_expr(retire is not None):
                 retire(tx_i32)
         nred = (i32_grid < fx.Int32(reducers)).select(i32_grid, fx.Int32(reducers))
+        if const_expr(hot_reducers):
+            nred_hot = (i32_grid < fx.Int32(hot_reducers)).select(i32_grid, fx.Int32(hot_reducers))
+            nred = (i32_fp8_rows != fx.Int32(0)).select(nred_hot, nred)
         first = i32_grid - nred
         if fx.Int32(ticket) >= first:
             # tok_done: each reducer wave waits for its own token below instead.
@@ -690,6 +803,10 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                 # The id and row loads issue together; the row of an invalid (-1) slot is never written this
                 # launch, so it is zeroed after the load instead of gating the load on the id.
                 eids = [load_at(idx_rsrc, tok * fx.Int32(topk) + fx.Int32(k), fx.Int32, 1) for k in range_constexpr(topk)]
+                # Written through by this rank's CTAs before their tickets (another XCD's, possibly): read past the
+                # caches.
+                shared = load_at(out_rsrc, tok * fx.Int32(row_i32) + col, fx.Int32, 4, _SC0_SC1_CACHE) if const_expr(
+                    shared_add) else None
                 if const_expr(tok_done):
                     nvalid = fx.Int32(0)
                     for k in range_constexpr(topk):
@@ -728,7 +845,7 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                             [valid.select(words[w], fx.Int32(0)) for w in range_constexpr(4)], fx.Int32
                         )
                         acc = acc + words.bitcast(fx.BFloat16).to(fx.Float32)
-                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared_add)
+                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared)
                     if const_expr(bf16_head_tokens):
                         if tok < fx.Int32(bf16_head_tokens):
                             for k in range_constexpr(topk):
@@ -739,29 +856,56 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                     # scale byte of their 32-value block.
                     acc = Vec.filled(8, 0.0, fx.Float32)
                     sc_byte = col // fx.Int32(16)
+                    flat = []
+                    if const_expr(fp8_flat):
+                        for k in range_constexpr(topk):
+                            row_k = src - col + fx.Int32(k * row_i32)
+                            flat.append((
+                                load_at(inp_rsrc, row_k + col, fx.Int32, 4, 2),
+                                load_at(inp_rsrc, row_k + col // fx.Int32(2), fx.Int32, 2, 2),
+                                load_at(inp_rsrc, row_k + fx.Int32(N_OUT // 4) + sc_byte // fx.Int32(4), fx.Int32, 1, 2),
+                            ))
                     for k in range_constexpr(topk):
                         valid = (eids[k] >= fx.Int32(0)) & (eids[k] < fx.Int32(total_experts))
                         peer = valid.select(eids[k], fx.Int32(0)) // fx.Int32(experts_per_rank)
                         row_k = src - col + fx.Int32(k * row_i32)
                         contrib = Vec.filled(8, 0.0, fx.Float32)
-                        if valid:
-                            if ((fp8_tok >> peer) & fx.Int32(1)) != fx.Int32(0):
-                                words = fx.Vector(load_at(inp_rsrc, row_k + col // fx.Int32(2), fx.Int32, 2, 2))
-                                sc_word = load_at(inp_rsrc, row_k + fx.Int32(N_OUT // 4) + sc_byte // fx.Int32(4),
-                                    fx.Int32, 1, 2)
-                                e8m0 = (sc_word >> ((sc_byte & fx.Int32(3)) * fx.Int32(8))) & fx.Int32(0xFF)
-                                scale = (e8m0 << fx.Int32(23)).bitcast(fx.Float32)
-                                quads = []
-                                for w in range_constexpr(2):
-                                    lo = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=words[w], word_sel=False)
-                                    hi = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=words[w], word_sel=True)
-                                    quads.append(lo.shuffle(hi, [0, 1, 2, 3]) * scale)
-                                contrib = quads[0].shuffle(quads[1], [0, 1, 2, 3, 4, 5, 6, 7])
-                            else:
-                                words = fx.Vector(load_at(inp_rsrc, row_k + col, fx.Int32, 4, 2))
-                                contrib = words.bitcast(fx.BFloat16).to(fx.Float32)
+                        if const_expr(fp8_flat):
+                            flat_bf, flat_fp8, flat_sc = flat[k]
+                            flat_scale = ((
+                                (flat_sc >> ((sc_byte & fx.Int32(3)) * fx.Int32(8))) & fx.Int32(0xFF)
+                            ) << fx.Int32(23)).bitcast(fx.Float32)
+                            flat_quads = [
+                                cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=fx.Vector(flat_fp8)[w], word_sel=False).shuffle(
+                                    cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=fx.Vector(flat_fp8)[w], word_sel=True),
+                                    [0, 1, 2, 3]) * flat_scale
+                                for w in range_constexpr(2)
+                            ]
+                            from_fp8 = flat_quads[0].shuffle(flat_quads[1], [0, 1, 2, 3, 4, 5, 6, 7])
+                            from_bf16 = fx.Vector(flat_bf).bitcast(fx.BFloat16).to(fx.Float32)
+                            flat_fp8_row = ((fp8_tok >> peer) & fx.Int32(1)) != fx.Int32(0)
+                            contrib = fx.Vector.from_elements([
+                                valid.select(flat_fp8_row.select(from_fp8[i], from_bf16[i]), fx.Float32(0.0))
+                                for i in range_constexpr(8)], fx.Float32)
+                        if const_expr(not fp8_flat):
+                            if valid:
+                                if ((fp8_tok >> peer) & fx.Int32(1)) != fx.Int32(0):
+                                    words = fx.Vector(load_at(inp_rsrc, row_k + col // fx.Int32(2), fx.Int32, 2, 2))
+                                    sc_word = load_at(inp_rsrc, row_k + fx.Int32(N_OUT // 4) + sc_byte // fx.Int32(4),
+                                        fx.Int32, 1, 2)
+                                    e8m0 = (sc_word >> ((sc_byte & fx.Int32(3)) * fx.Int32(8))) & fx.Int32(0xFF)
+                                    scale = (e8m0 << fx.Int32(23)).bitcast(fx.Float32)
+                                    quads = []
+                                    for w in range_constexpr(2):
+                                        lo = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=words[w], word_sel=False)
+                                        hi = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=words[w], word_sel=True)
+                                        quads.append(lo.shuffle(hi, [0, 1, 2, 3]) * scale)
+                                    contrib = quads[0].shuffle(quads[1], [0, 1, 2, 3, 4, 5, 6, 7])
+                                else:
+                                    words = fx.Vector(load_at(inp_rsrc, row_k + col, fx.Int32, 4, 2))
+                                    contrib = words.bitcast(fx.BFloat16).to(fx.Float32)
                         acc = acc + contrib
-                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared_add)
+                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared)
 
     return fused_combine_tail
 
@@ -781,7 +925,10 @@ def _use_direct_fixed_slot(npes, experts_per_rank, max_tokens_per_rank, cap, til
     if tile_m <= 0 or max_tokens_per_rank <= 0:
         return False
     required_cap = ((npes * max_tokens_per_rank + tile_m - 1) // tile_m) * tile_m
-    return (npes, experts_per_rank) in ((8, 48), (4, 96), (2, 192)) and cap == required_cap
+    # 384 + R (0 <= R <= 64) experts over EP8 / EP4 / EP2, plus the EP8 / 16-expert draft layout and the
+    # EP4 / 32-expert MiniMax-M3.1 layout.
+    family = npes in (8, 4, 2) and 0 <= npes * experts_per_rank - 384 <= 64
+    return (family or (npes, experts_per_rank) in ((8, 16), (4, 32))) and cap == required_cap
 
 
 # fmt: off
@@ -791,10 +938,14 @@ def compile_mega_moe_stage1(
     *, model_dim: int, inter_dim: int, experts_per_rank: int, fuse_npes: int, fuse_topk: int,
     fuse_cap: int, fuse_mtpr: int, fuse_scale_dim: int, fused: tuple, sort_block_m: int = 64,
     tile_n: int = 256, num_waves: int = 4, grid_mult: int = 2, waves_per_eu_hint: int = 2, num_cu: int = 256,
+    bf16_rows_always: bool = False, en_order: int = 0,
     num_dispatch_cu: int = 32, b_nt: int = 3, swiglu_limit: float = 0.0,
     g2_early: tuple = (0, 0), head_uniform: bool = False, g2_epi_lean: int = 0, direct_done: int = 0,
     tok_done: bool = False, tok_counters: bool = False, bf16_head_tokens: int = 0, stream_w: bool = False,
     a_dtype: str = "fp8", act: str = "silu", v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256),
+    n_major: int = 0, comb_fp8_flat: bool = False,
+    local_counts: bool = False, g1_pair: bool = False, g2_wide_fp8: bool = False,
+    n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False,
 ):
     arch = get_gfx_runtime()
     if arch != "gfx950":
@@ -826,15 +977,23 @@ def compile_mega_moe_stage1(
     # v41_shared (0: none): the kernel also computes the V4.1-Flash shared expert of this rank's rows (shared_in,
     # v41_shared_expert's tiles, GEMM1 K split v41_shared) into its combine output, and the combine adds the routed
     # sum to it. v41_shared_tile: (m-tile rows, activation columns of a GEMM1 unit, hidden columns of a GEMM2
-    # unit). Rank-local: the cross-rank protocol is the one without it. Every CTA first claims shared units (each
-    # m-tile's GEMM1 units, then its GEMM2 units, which wait for the m-tile's GEMM1 units) from one counter of the
-    # rank, then runs its routed work.
+    # unit). Rank-local: the cross-rank protocol is the one without it. The GEMM1 units run from the kernel's entry
+    # (they need no dispatch) on the CTAs of the CUs without a producer, the GEMM2 units after the routed work,
+    # before the CTA's combine ticket; each kind is claimed from its own counter of the rank.
     assert v41_shared in (0, 1, 2)
     if v41_shared:
         assert swiglu_limit > 0 and not tok_done and NUM_WAVES == 4, "v41_shared: clamped SwiGLU, no tok_done"
         assert v41_shared_in_layout(fuse_npes, experts_per_rank, model_dim, inter_dim), "v41_shared: V4.1 layouts"
     sh_bm, sh_g1_cols, sh_g2_cols = (int(v) for v in v41_shared_tile)
+    # 128-row m-tiles: the GEMM1 ring one weight step ahead over three stages, which fits the CTA's LDS.
+    sh_ring = (1, 3, 2, 4) if sh_bm == 128 else None
     sh_n1, sh_n2 = v41_shared_units(model_dim, inter_dim, sh_g1_cols, sh_g2_cols)
+    # sh_prod_xcd (v41_shared): the producers are the first-half workgroups of XCDs 1 .. sh_prod_xcds (workgroup b
+    # runs on XCD b % 8, CU b // 8 of it), so the other XCDs' CUs, where the shared GEMM1 units run, hold none.
+    SH_PROD_XCD = bool(sh_prod_xcd)
+    sh_prod_xcds = int(num_dispatch_cu) // (num_cu // 8) if SH_PROD_XCD else 0
+    assert not SH_PROD_XCD or (v41_shared and grid_mult == 2 and num_cu % 8 == 0 and 0 < sh_prod_xcds < 8
+        and sh_prod_xcds * (num_cu // 8) == int(num_dispatch_cu))
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -845,8 +1004,15 @@ def compile_mega_moe_stage1(
     fz_tile_m = int(sort_block_m)
     assert fz_cap % fz_tile_m == 0, f"fuse_cap({fz_cap}) % tile_m({fz_tile_m}) != 0"
     if not _use_direct_fixed_slot(fz_npes, fz_epr, fz_mtpr, fz_cap, fz_tile_m):
-        raise ValueError("small-input stage1 needs the EP8/48-, EP4/96- or EP2/192-expert fixed-slot layout")
+        raise ValueError(
+            "small-input stage1 needs an EP8 / EP4 / EP2 fixed-slot layout of 384 + R experts, the EP8 / 16-expert "
+            "or the EP4 / 32-expert one"
+        )
     fz_total_experts = fz_npes * fz_epr
+    # local_counts: see emit_direct_fixed_slot_payload's send_cnt. An expert's slots are then grouped by source rank.
+    LOCAL_COUNTS = bool(local_counts)
+    assert not LOCAL_COUNTS or (tok_counters and fz_cap == fz_npes * fz_mtpr)
+    half_counts = fz_epr * (fz_npes if LOCAL_COUNTS else 1)
     # Producers load their token (experts, remote pointers, row, scales, weights) ahead of the payload loop and
     # quantize the bf16 input row to MXFP8 (MXFP4 for a_dtype fp4) once; a producer wave sends pre_rounds tokens
     # (one per round) so that the mtpr tokens fit.
@@ -889,30 +1055,32 @@ def compile_mega_moe_stage1(
     # rows through an nbuf-stage LDS DMA ring; each wave owns the m-tile's rows x 32 intermediate (GEMM1) or 64 hidden
     # (GEMM2) columns. At V4-Pro's model dim the GEMM2 weights go one step ahead (two spill).
     ring_pf1, ring_nb1, ring_pf2, ring_nb2 = 2, 4, (2 if model_dim <= 5120 else 1), 6
-    g1_a_bytes = gemm1_ring_lds_bytes(a_fp4=a_fp4, model_dim=model_dim, bm=sort_block_m, nw=NUM_WAVES,
-        nbuf=ring_nb1)
+    g1_a_bytes = gemm1_ring_lds_bytes(a_fp4=a_fp4, model_dim=model_dim, bm=sort_block_m * (2 if g1_pair else 1),
+        nw=NUM_WAVES, nbuf=ring_nb1)
     g2_lay = g2_lds_layout(BM=sort_block_m, npes=int(fuse_npes), compute_bytes=max(sort_block_m * (g2_bn + 4) * 4,
         gemm2_ring_lds_bytes(inter_dim=inter_dim, bm=sort_block_m, nw=NUM_WAVES, nbuf=ring_nb2)))
     # The combine's last WG zeroes the expert counters one per thread.
-    assert fz_epr <= TOTAL_THREADS, "the combine resets at most one expert counter per thread"
+    assert LOCAL_COUNTS or fz_epr <= TOTAL_THREADS, "the combine resets at most one expert counter per thread"
     # The combine input is in the uncached shmem heap: the reducers only need to drop their L1.
     fused_combine_tail = make_fused_combine_tail(lds_fc_off=g2_lay["fc"], reducers=fused_reducers,
         npes=int(fuse_npes), topk=int(fuse_topk), total_experts=fz_total_experts,
         experts_per_rank=fz_epr, N_OUT=model_dim, flag_is_value=True, l1_acquire=True, row_format=True,
-        reset_running=fz_epr, reset_tok=fz_mtpr if tok_counters else 0, tok_done=tok_done,
-        n_blocks=g2_n_blocks, bf16_head_tokens=bf16_head_tokens, shared_add=bool(v41_shared))
+        reset_running=half_counts, reset_tok=fz_mtpr if tok_counters else 0, tok_done=tok_done,
+        n_blocks=g2_n_blocks, bf16_head_tokens=bf16_head_tokens, fp8_flat=comb_fp8_flat,
+        shared_add=bool(v41_shared), hot_reducers=int(comb_hot_reducers))
     # The GEMM2 scratch words (the claim result, the plan word) are written while GEMM1 runs: past its A buffers.
     g2_scratch_off = max(g2_lay["bytes"], g1_a_bytes)
     lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + 16 + 15) // 16 * 16)
-    # The shared units run before the routed work, in the pool.
+    # The shared units run before and after the routed work, in the pool.
     if v41_shared:
         lds_pool_bytes = max(lds_pool_bytes, v41_shared_lds_bytes(model_dim=model_dim, inter_dim=inter_dim,
-            bm=sh_bm, g1_cols=sh_g1_cols))
+            bm=sh_bm, g1_cols=sh_g1_cols, ring=sh_ring))
     # The combine reducers spin until every CTA has taken its ticket, so no CTA may still be waiting for a
     # slot: the whole grid must be co-resident (2 CTAs per CU: <= 256 VGPRs and half the 160 KiB LDS, the
     # SharedStorage below).
     plan_chunks = (fz_epr + 63) // 64
-    lds_bytes = lds_pool_bytes + 16 + 2 * plan_chunks * 64 * 4
+    plan_src_words = plan_chunks * 64 * fz_npes if LOCAL_COUNTS else 4
+    lds_bytes = lds_pool_bytes + 16 + 2 * plan_chunks * 64 * 4 + (plan_src_words * 4 if LOCAL_COUNTS else 0)
     assert grid_mult <= 2 and 2 * lds_bytes <= 160 * 1024, (grid_mult, lds_bytes)
     assert grid_mult == 1 or waves_per_eu_hint >= 2, "two CTAs a CU need two waves a SIMD"
     # Every launch ends in a cross-rank exchange, so a rank can only enter launch N+1 after every peer has
@@ -933,7 +1101,24 @@ def compile_mega_moe_stage1(
     # GEMM1 still runs. GEMM2 units then take their own claim word (word 3 of the XCD's line) instead of following
     # the GEMM1 units on the GEMM1 counter.
     G2_EARLY_K, G2_EARLY_P = (int(v) for v in g2_early)
+    # n_major: a rank with a hot expert (_HOT_EXPERT_MIN_ROWS rows, so several m-tiles) claims the
+    # whole m-tiles of each XCD slice column by column, so the units of one weight stripe run together and read
+    # it from the XCD's L2 (1: GEMM1; 2: GEMM2 too).
+    N_MAJOR = int(n_major)
+    assert N_MAJOR in (0, 1, 2)
+    N_MAJOR_HALVES = bool(n_major_halves)
+    assert not N_MAJOR_HALVES or N_MAJOR
+    # g1_pair (with n_major): such a rank claims two GEMM1 units at a time, and two that are the same column of
+    # consecutive m-tiles of one expert run as one unit of twice the rows, which loads the weight stripe once.
+    G1_PAIR = bool(g1_pair)
+    assert not G1_PAIR or (N_MAJOR and G2_EARLY_K > 0 and sort_block_m == 64)
     assert G2_EARLY_K == 0 or (G2_EARLY_K >= 2 and 0 < G2_EARLY_P < 16)
+    # en_order (FusedStage1Knobs.en_order): bit 1 runs the GEMM1 units, bit 2 the GEMM2 units, of the run of one
+    # expert's m-tiles that lies wholly inside an XCD's slice in (expert, n)-major order, so the m-tiles of the run
+    # read each weight tile at about the same time (same L2) instead of a row of n-tiles apart; bit 4 reads the
+    # weights of such grouped units through the cache. A reordering of the units: every tile computes as before.
+    # bf16_rows_always (FusedStage1Knobs.bf16_rows_always): every rank sends BF16 GEMM2 rows.
+    assert 0 <= en_order < 8, "en_order takes bits 1, 2 and 4"
 
     @fx.struct
     class SharedStorage:
@@ -944,6 +1129,8 @@ def compile_mega_moe_stage1(
         # Per expert slot (64-expert chunks): its inclusive tile count and its row count.
         plan_incl: fx.Array[fx.Int32, plan_chunks * 64, 16]
         plan_count: fx.Array[fx.Int32, plan_chunks * 64, 16]
+        # local_counts: per expert slot and source rank, the expert's rows from the ranks before it.
+        plan_src: fx.Array[fx.Int32, plan_src_words, 16]
 
     swiglu_suffix = "" if swiglu_limit <= 0 else f"_sl{str(float(swiglu_limit)).replace('.', 'p')}"
     kernel_name = (
@@ -953,9 +1140,13 @@ def compile_mega_moe_stage1(
         f"{f'_g2l{g2_epi_lean}' if g2_epi_lean else ''}"
         f"{'_hu' if head_uniform else ''}{f'_dn{direct_done}' if direct_done else ''}"
         f"{'_td' if tok_done else ''}"
+        f"{'_b16ra' if bf16_rows_always else ''}{f'_en{en_order}' if en_order else ''}"
         f"{f'_ek{G2_EARLY_K}p{G2_EARLY_P}' if G2_EARLY_K else ''}"
         f"{'_stw' if stream_w else ''}"
+        f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
+        f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}"
         f"{'_afp4' if a_fp4 else ''}"
+        f"{'_px' if sh_prod_xcd else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
     )
 
@@ -1005,6 +1196,10 @@ def compile_mega_moe_stage1(
         owner = cta == fx.Int32(0)
         producer = (cta > fx.Int32(0)) & (cta <= fx.Int32(dispatch_blocks))
         producer_slot = cta - fx.Int32(1)
+        if const_expr(SH_PROD_XCD):
+            prod_xcd = cta & fx.Int32(7)
+            producer = (cta < fx.Int32(num_cu)) & (prod_xcd >= fx.Int32(1)) & (prod_xcd <= fx.Int32(sh_prod_xcds))
+            producer_slot = (cta >> fx.Int32(3)) * fx.Int32(sh_prod_xcds) + prod_xcd - fx.Int32(1)
         # tok_counters: this launch's half of the expert counters (every rank's launch has the same entry epoch).
         running_half = launch_epoch & fx.Int32(1) if const_expr(tok_counters) else None
         # tok_counters: byte offset of this launch's half of the srcmap and weight slots.
@@ -1025,6 +1220,13 @@ def compile_mega_moe_stage1(
                 for word in range_constexpr(4 if G2_EARLY_K > 0 else 3):
                     buf_copy_store(work_head_t, tx * fx.Int32(16) + fx.Int32(word), fx.Int32(0),
                         cache_modifier=_SC0_SC1_CACHE)
+            if const_expr(LOCAL_COUNTS):
+                send_t = ptr_buf_tensor(_disp_ptr(DispatchSlot.SEND_CNT), fx.Int32)
+                # The counters and the word past them (routes past _LOCAL_COUNT_ROUTE_ADDS).
+                for i in range_constexpr(ceildiv(fz_total_experts + 1, TOTAL_THREADS)):
+                    if tx + fx.Int32(i * TOTAL_THREADS) < fx.Int32(fz_total_experts + 1):
+                        buf_copy_store(send_t, tx + fx.Int32(i * TOTAL_THREADS), fx.Int32(0),
+                            cache_modifier=_SC0_SC1_CACHE)
             if tx == fx.Int32(0):
                 parity, expected = _next_epoch()
                 buf_copy_store(ptr_buf_tensor(_disp_ptr(DispatchSlot.GROUP_DONE), fx.Int32), fx.Int32(0),
@@ -1034,9 +1236,10 @@ def compile_mega_moe_stage1(
                 buf_copy_store(ptr_buf_tensor(_disp_ptr(DispatchSlot.LAUNCH_EPOCH), fx.Int32), fx.Int32(entry_slot),
                     launch_epoch, cache_modifier=_SC0_SC1_CACHE)
                 if const_expr(v41_shared):
-                    # Every CTA made its last shared claim before its ticket.
-                    buf_copy_store(ptr_buf_tensor(_disp_ptr(DispatchSlot.SH_SYNC), fx.Int32), fx.Int32(_SH_HEAD),
-                        fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
+                    # Every CTA made its last shared claims before its ticket.
+                    for head in range_constexpr(_SH_HEAD, _SH_HEAD2 + 1):
+                        buf_copy_store(ptr_buf_tensor(_disp_ptr(DispatchSlot.SH_SYNC), fx.Int32), fx.Int32(head),
+                            fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
 
         if producer:
             prefetch_args = dict(  # noqa: C408
@@ -1054,13 +1257,15 @@ def compile_mega_moe_stage1(
                 producer_slot=producer_slot, parity=payload_parity, expected=payload_expected,
                 prefetched=prefetched, route_rounds=pre_rounds, prefetch_args=prefetch_args,
                 direct_done=direct_done, running_half=running_half,
+                send_cnt=_disp_ptr(DispatchSlot.SEND_CNT) if LOCAL_COUNTS else None,
+                done_word=lds_typed_ptr(fx.Int32(g2_scratch_off + 12), T.i32, align=4) if LOCAL_COUNTS else None,
             )
         if owner:
             emit_direct_fixed_slot_finalize(
-                fz_npes=fz_npes, fz_epr=fz_epr, fz_cap=fz_cap, fz_tile_m=fz_tile_m, addr_disp=addr_disp,
+                fz_npes=fz_npes, fz_epr=fz_epr, fz_cap=fz_cap, fz_tile_m=fz_tile_m, fz_k=fz_k, addr_disp=addr_disp,
                 parity=payload_parity, expected=payload_expected,
                 plan_nv=(_disp_ptr(DispatchSlot.PLAN_NV), launch_epoch), uniform=head_uniform,
-                running_half=running_half, stream_w=stream_w,
+                running_half=running_half, stream_w=stream_w, local_counts=LOCAL_COUNTS, fz_mtpr=fz_mtpr,
             )
         # The rows sit in the token-row region (row source rank * mtpr + token) and GEMM1 maps its tile rows through
         # the srcmap; the region offsets are read past the plan. A constant bound keeps the A buffer resource scalar.
@@ -1068,6 +1273,7 @@ def compile_mega_moe_stage1(
         # i32 LDS bases of the plan tables; plan_ptr addresses their entries.
         incl_base = fx.Int32(fx.ptrtoint(lds.plan_incl.ptr))
         count_base = fx.Int32(fx.ptrtoint(lds.plan_count.ptr))
+        src_base = fx.Int32(fx.ptrtoint(lds.plan_src.ptr))
 
         def plan_ptr(base, i):
             return lds_typed_ptr(base + i * fx.Int32(4), T.i32, align=4)
@@ -1093,7 +1299,75 @@ def compile_mega_moe_stage1(
             tile = m_tile - incl_e + tiles_e
             rows_q, rows_r = _interleaved_rows(count_e, tiles_e)
             rows = rows_q + (tile < rows_r).select(fx.Int32(1), fx.Int32(0))
-            return expert, expert * fx.Int32(fz_cap) + tile, rows, tiles_e
+            slot_of = None
+            before = []
+            if const_expr(LOCAL_COUNTS):
+                before = [
+                    fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
+                        plan_ptr(src_base, expert * fx.Int32(fz_npes) + fx.Int32(src)))))
+                    for src in range_constexpr(1, fz_npes)
+                ]
+
+            def place_slot(place):
+                # The slot of the expert's row ``place``; local_counts: inside its source rank's group.
+                slot = expert * fx.Int32(fz_cap) + place
+                if const_expr(LOCAL_COUNTS):
+                    place = (place < count_e).select(place, count_e - fx.Int32(1))
+                    source = fx.Int32(0)
+                    first = fx.Int32(0)
+                    for bound in before:
+                        past = place >= bound
+                        source = source + past.select(fx.Int32(1), fx.Int32(0))
+                        first = past.select(bound, first)
+                    slot = expert * fx.Int32(fz_cap) + source * fx.Int32(fz_mtpr) + place - first
+                return slot
+
+            if const_expr(LOCAL_COUNTS):
+
+                def slot_of(row):
+                    return place_slot(tile + row * tiles_e)
+
+            pair = None
+            if const_expr(G1_PAIR):
+                # Rows fz_tile_m.. of a pair unit are the next m-tile's.
+
+                def pair_slot(row):
+                    return place_slot(tile + (row >> fx.Int32(6)) + (row & fx.Int32(63)) * tiles_e)
+
+                def pair_ok(row):
+                    sub_rows = rows_q + ((tile + (row >> fx.Int32(6))) < rows_r).select(fx.Int32(1), fx.Int32(0))
+                    return ((row & fx.Int32(63)) < sub_rows) & (row < fx.Int32(2 * fz_tile_m))
+
+                pair = (pair_slot, pair_ok, m_tile + fx.Int32(1) < incl_e)
+            return expert, expert * fx.Int32(fz_cap) + tile, rows, tiles_e, slot_of, pair
+
+        def expert_span(m_tile):
+            # [first m-tile, end m-tile) of the expert holding m_tile (the plan_lookup ballot).
+            expert = expert_ballot(incl_base, m_tile)
+            incl_e = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(plan_ptr(incl_base, expert))))
+            count_e = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(plan_ptr(count_base, expert))))
+            tiles_e = (count_e + fx.Int32(fz_tile_m - 1)) // fx.Int32(fz_tile_m)
+            return incl_e - tiles_e, incl_e
+
+        def en_remap(w, lo_flat, hi_flat, n_per_m):
+            # en_order: (expert, n)-major order inside the run of one expert's m-tiles that lies wholly in the
+            # slice [lo_flat, hi_flat) of the m-major unit space (n_per_m units an m-tile). A bijection on the
+            # run's units: the slice owns the same units and the m-tiles its ends cut keep their place.
+            # Returns (unit, m-tiles in the run or 1 outside one).
+            m = w // fx.Int32(n_per_m)
+            e_lo, e_hi = expert_span(m)
+            full_lo = (lo_flat + fx.Int32(n_per_m - 1)) // fx.Int32(n_per_m)
+            full_hi = hi_flat // fx.Int32(n_per_m)
+            a = (e_lo > full_lo).select(e_lo, full_lo)
+            b = (e_hi < full_hi).select(e_hi, full_hi)
+            g = b - a
+            inside = (m >= a) & (m < b) & (g >= fx.Int32(2))
+            gs = inside.select(g, fx.Int32(1))
+            ab = inside.select(a, m)
+            p = w - ab * fx.Int32(n_per_m)
+            n2 = p // gs
+            m2 = ab + p - n2 * gs
+            return inside.select(m2 * fx.Int32(n_per_m) + n2, w), gs
 
         ring_g1 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
@@ -1103,6 +1377,9 @@ def compile_mega_moe_stage1(
         ring_g1_half = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
             swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m) if half_rows else None
+        ring_g1_pair = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
+            nw=NUM_WAVES, bm=2 * sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=0, swiglu_limit=swiglu_limit,
+            act=act, tile_rows=sort_block_m) if G1_PAIR else None
         ring_g2_start, ring_g2_run = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sort_block_m,
             bn=g2_bn, nw=NUM_WAVES, pf=ring_pf2, nbuf=ring_nb2)
         ring_g2_run_half = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=half_rows, bn=g2_bn,
@@ -1122,60 +1399,94 @@ def compile_mega_moe_stage1(
         nv_ptr = lds_typed_ptr(fx.Int32(g2_scratch_off + 4), T.i32, align=4)
 
         if const_expr(v41_shared):
-            # The shared expert of this rank's rows, before the routed work (it needs no dispatch): units claimed
-            # from the rank's SH_SYNC head. A GEMM1 unit's activation goes past L2 (its GEMM2 units may run on
-            # another XCD); the m-tile's last GEMM1 unit raises its ready epoch and rewinds its count. A GEMM2 unit
-            # waits for that epoch and writes its BF16 rows into the combine output, past L2, before the CTA's
+            # The shared expert of this rank's rows. A GEMM1 unit's activation goes past L2 (its GEMM2 units may run
+            # on another XCD); the m-tile's last GEMM1 unit raises its ready epoch and rewinds its count. A GEMM2
+            # unit waits for that epoch and writes its BF16 rows into the combine output, past L2, before the CTA's
             # combine ticket (the reducers add the routed sum after every flag, this rank's last).
-            sh_x, sh_xs, sh_gu, sh_gus, sh_dn, sh_dns = (fx.Int64(comm_ops.wave_uniform_i64(a)) for a in sh_args)
-            sh_sync = _sgpr_ptr(DispatchSlot.SH_SYNC)
-            sh_act = _sgpr_ptr(DispatchSlot.SH_ACT)
-            sh_act_scale = _sgpr_ptr(DispatchSlot.SH_ACT_SCALE)
-            sh_out = _sgpr_ptr(DispatchSlot.FC_OUT)
             sh_g1 = make_v41_shared_gemm1(model_dim=model_dim, inter_dim=inter_dim, ksplit=v41_shared,
-                swiglu_limit=swiglu_limit, bm=sh_bm, g1_cols=sh_g1_cols, out_cm=_SC0_SC1_CACHE)
-            sh_g2 = make_v41_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sh_bm, g2_cols=sh_g2_cols)
+                swiglu_limit=swiglu_limit, bm=sh_bm, g1_cols=sh_g1_cols, out_cm=_SC0_SC1_CACHE,
+                **({"pf": sh_ring[0], "nbuf": sh_ring[1]} if sh_ring else {}))
+            sh_g2 = make_v41_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sh_bm, g2_cols=sh_g2_cols,
+                **({"pf": sh_ring[2], "nbuf": sh_ring[3]} if sh_ring else {}))
             lds_f32 = fx.recast_iter(fx.Float32, lds.pool.ptr)
             sh_tiles = (i32_cur_tok + fx.Int32(sh_bm - 1)) // fx.Int32(sh_bm)
             sh_g1_units = sh_tiles * fx.Int32(sh_n1)
-            sh_units = sh_tiles * fx.Int32(sh_n1 + sh_n2)
+            sh_g2_units = sh_tiles * fx.Int32(sh_n2)
             sh_word = fx.recast_iter(fx.Int32, lds.work_word.ptr)
             sh_word_view = fx.make_view(sh_word, fx.make_layout(1, 1))
-            sh_active = fx.Int32(1) == fx.Int32(1)
-            while sh_active:
+
+            def _sh_claim(head):
                 if tid == fx.Int32(0):
-                    sh_claim = fx.Int32(comm_ops.atomic_add_agent(sh_sync + fx.Int64(_SH_HEAD * 4), fx.Int32(1)))
+                    sh_claim = fx.Int32(comm_ops.atomic_add_agent(
+                        _sgpr_ptr(DispatchSlot.SH_SYNC) + fx.Int64(head * 4), fx.Int32(1)))
                     fx.ptr_store(Vec.from_elements([sh_claim], fx.Int32), sh_word)
                 fx.barrier()
-                sh_u = fx.Int32(rocdl.readfirstlane(T.i32, Vec(sh_word_view.load())[0]))
-                if sh_u < sh_g1_units:
-                    sh_m1 = sh_u // fx.Int32(sh_n1)
-                    sh_g1(lds_base=lds_base_i32, lds_i8=lds_i8, lds_f32=lds_f32, x=sh_x, xs=sh_xs, w=sh_gu, sw=sh_gus,
-                        q=sh_act, qs=sh_act_scale, m_tile=sh_m1, n_tile=sh_u - sh_m1 * fx.Int32(sh_n1),
-                        rows=i32_cur_tok)
-                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-                    fx.barrier()
-                    if tid == fx.Int32(0):
-                        sh_cnt = sh_sync + fx.Int64(_SH_CNT * 4) + fx.Int64(sh_m1) * fx.Int64(4)
-                        if fx.Int32(comm_ops.atomic_add_agent(sh_cnt, fx.Int32(1))) == fx.Int32(sh_n1 - 1):
-                            comm_ops.store_i32_global_agent_release(
-                                sh_sync + fx.Int64(_SH_READY * 4) + fx.Int64(sh_m1) * fx.Int64(4), launch_epoch)
-                            comm_ops.atomic_add_agent(sh_cnt, fx.Int32(-sh_n1))
-                if (sh_u >= sh_g1_units) & (sh_u < sh_units):
-                    sh_v = sh_u - sh_g1_units
-                    sh_m2 = sh_v // fx.Int32(sh_n2)
-                    if tid == fx.Int32(0):
-                        comm_ops.wait_i32_until_equals(
-                            sh_sync + fx.Int64(_SH_READY * 4) + fx.Int64(sh_m2) * fx.Int64(4), launch_epoch)
-                    fx.barrier()
-                    # The activation went past L2 before the epoch: only this CU's L1 can be stale.
-                    comm_ops.invalidate_l1()
-                    sh_g2(lds_base=lds_base_i32, lds_i8=lds_i8, q=sh_act, qs=sh_act_scale, w=sh_dn, sw=sh_dns,
-                        out=sh_out, m_tile=sh_m2, n_tile=sh_v - sh_m2 * fx.Int32(sh_n2), rows=i32_cur_tok,
-                        out_cm=_SC0_SC1_CACHE)
-                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                return fx.Int32(rocdl.readfirstlane(T.i32, Vec(sh_word_view.load())[0]))
+
+            def _sh_g1_unit(sh_u):
+                sh_x, sh_xs, sh_gu, sh_gus = (fx.Int64(comm_ops.wave_uniform_i64(a)) for a in sh_args[:4])
+                sh_sync = _sgpr_ptr(DispatchSlot.SH_SYNC)
+                sh_m1 = sh_u // fx.Int32(sh_n1)
+                sh_g1(lds_base=lds_base_i32, lds_i8=lds_i8, lds_f32=lds_f32, x=sh_x, xs=sh_xs, w=sh_gu, sw=sh_gus,
+                    q=_sgpr_ptr(DispatchSlot.SH_ACT), qs=_sgpr_ptr(DispatchSlot.SH_ACT_SCALE), m_tile=sh_m1,
+                    n_tile=sh_u - sh_m1 * fx.Int32(sh_n1), rows=i32_cur_tok)
+                fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                 fx.barrier()
-                sh_active = sh_u < sh_units
+                if tid == fx.Int32(0):
+                    sh_cnt = sh_sync + fx.Int64(_SH_CNT * 4) + fx.Int64(sh_m1) * fx.Int64(4)
+                    if fx.Int32(comm_ops.atomic_add_agent(sh_cnt, fx.Int32(1))) == fx.Int32(sh_n1 - 1):
+                        comm_ops.store_i32_global_agent_release(
+                            sh_sync + fx.Int64(_SH_READY * 4) + fx.Int64(sh_m1) * fx.Int64(4), launch_epoch)
+                        comm_ops.atomic_add_agent(sh_cnt, fx.Int32(-sh_n1))
+
+            def _sh_g2_unit(sh_v):
+                sh_dn, sh_dns = (fx.Int64(comm_ops.wave_uniform_i64(a)) for a in sh_args[4:])
+                sh_m2 = sh_v // fx.Int32(sh_n2)
+                if tid == fx.Int32(0):
+                    comm_ops.wait_i32_until_equals(_sgpr_ptr(DispatchSlot.SH_SYNC) + fx.Int64(_SH_READY * 4)
+                        + fx.Int64(sh_m2) * fx.Int64(4), launch_epoch)
+                fx.barrier()
+                # The activation went past L2 before the epoch: only this CU's L1 can be stale.
+                comm_ops.invalidate_l1()
+                sh_g2(lds_base=lds_base_i32, lds_i8=lds_i8, q=_sgpr_ptr(DispatchSlot.SH_ACT),
+                    qs=_sgpr_ptr(DispatchSlot.SH_ACT_SCALE), w=sh_dn, sw=sh_dns, out=_sgpr_ptr(DispatchSlot.FC_OUT),
+                    m_tile=sh_m2, n_tile=sh_v - sh_m2 * fx.Int32(sh_n2), rows=i32_cur_tok, out_cm=_SC0_SC1_CACHE)
+                fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+
+            def _sh_gemm1():
+                sh_active = fx.Int32(1) == fx.Int32(1)
+                while sh_active:
+                    sh_u = _sh_claim(_SH_HEAD)
+                    if sh_u < sh_g1_units:
+                        _sh_g1_unit(sh_u)
+                    fx.barrier()
+                    sh_active = sh_u < sh_g1_units
+
+            def _sh_gemm2():
+                sh_active = fx.Int32(1) == fx.Int32(1)
+                while sh_active:
+                    sh_v = _sh_claim(_SH_HEAD2)
+                    if sh_v < sh_g2_units:
+                        _sh_g2_unit(sh_v)
+                    fx.barrier()
+                    sh_active = sh_v < sh_g2_units
+
+            # Workgroups b and b + grid / 2 share a CU. A GEMM1 unit on a producer's CU slows its sends, and the
+            # source flag waits for the slowest producer: the units go to the CTAs of the CUs without a producer,
+            # or to every CTA when those would need more than _SH_FREE_ROUNDS turns each.
+            sh_half = launch_grid_x // 2
+            sh_free_ctas = 2 * (sh_half - planner_blocks - dispatch_blocks) if grid_mult == 2 else 0
+            if const_expr(sh_free_ctas > 0):
+                sh_mate = (cta < fx.Int32(sh_half)).select(cta + fx.Int32(sh_half), cta - fx.Int32(sh_half))
+                sh_free = (cta > fx.Int32(dispatch_blocks)) & (sh_mate > fx.Int32(dispatch_blocks))
+                if const_expr(SH_PROD_XCD):
+                    sh_lo = (cta < fx.Int32(sh_half)).select(cta, sh_mate)
+                    sh_xcd = sh_lo & fx.Int32(7)
+                    sh_free = ((sh_xcd == fx.Int32(0)) | (sh_xcd > fx.Int32(sh_prod_xcds))) & (sh_lo != fx.Int32(0))
+                if sh_free | (sh_g1_units > fx.Int32(_SH_FREE_ROUNDS * sh_free_ctas)):
+                    _sh_gemm1()
+            else:
+                _sh_gemm1()
 
         def _local_plan():
             # Wave 0: wait for every source as the plan CTA does, then build this CTA's plan table in LDS. The
@@ -1189,16 +1500,22 @@ def compile_mega_moe_stage1(
             comm_ops.invalidate_l1()
             a_running = _disp_ptr(DispatchSlot.RUNNING)
             if const_expr(tok_counters):
-                a_running = a_running + fx.Int64(running_half) * fx.Int64(fz_epr * 4)
+                a_running = a_running + fx.Int64(running_half) * fx.Int64(half_counts * 4)
             chunks, total_tiles, routed_rows, max_count, _overflow, no_overflow = _plan_counts(
-                a_running, lane, fz_epr, fz_cap, fz_tile_m, count_cm=_SC0_SC1_CACHE)
+                a_running, lane, fz_epr, fz_cap, fz_tile_m, count_cm=_SC0_SC1_CACHE,
+                sources=fz_npes if LOCAL_COUNTS else 0, fz_mtpr=fz_mtpr)
             hot_expert = max_count >= fx.Int32(_HOT_EXPERT_MIN_ROWS)
-            plan_low = _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, stream_w)
+            plan_low = _plan_flag(no_overflow, total_tiles, hot_expert, routed_rows, fz_tile_m, fz_k, stream_w)
+            if const_expr(N_MAJOR):
+                plan_low = plan_low | hot_expert.select(fx.Int32(1 << _PLAN_SKEW_BIT), fx.Int32(0))
             for chunk in range_constexpr(plan_chunks):
-                _valid, _expert, safe_count, num_expert_tiles, metadata_base = chunks[chunk]
+                _valid, _expert, safe_count, num_expert_tiles, metadata_base, before = chunks[chunk]
                 slot = fx.Int32(chunk * 64) + lane
                 fx.ptr_store(metadata_base + num_expert_tiles, plan_ptr(incl_base, slot))
                 fx.ptr_store(safe_count, plan_ptr(count_base, slot))
+                if const_expr(LOCAL_COUNTS):
+                    for src in range_constexpr(1, fz_npes):
+                        fx.ptr_store(before[src], plan_ptr(src_base, slot * fx.Int32(fz_npes) + fx.Int32(src)))
             return plan_low
         if tid == fx.Int32(0):
             xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
@@ -1211,7 +1528,9 @@ def compile_mega_moe_stage1(
                 fx.ptr_store(plan_low_local, nv_ptr)
         fx.barrier()
         plan_low = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(nv_ptr).ir_value()))
-        num_valid = plan_low & fx.Int32((1 << _PLAN_CACHED_W_BIT) - 1)
+        num_valid = plan_low & fx.Int32((1 << (_PLAN_SKEW_BIT if N_MAJOR else _PLAN_CACHED_W_BIT)) - 1)
+        # n_major: the rank has a hot expert (its CTAs' own plan bit); every other rank runs the m-tile order.
+        skew = (plan_low >> fx.Int32(_PLAN_SKEW_BIT)) & fx.Int32(1) if N_MAJOR else fx.Int32(0)
         x_token = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(token_offsets[0])))
         scale_token = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(token_offsets[1] // fx.Int64(16))))
         cached_w = (plan_low >> fx.Int32(_PLAN_CACHED_W_BIT)) & fx.Int32(1)
@@ -1245,6 +1564,34 @@ def compile_mega_moe_stage1(
         def _cut_own(m):
             return (m == cut_lo) | (m == cut_hi)
 
+        def _n_major_unit(unit, base, end, nt):
+            # The unit at position ``unit - base`` of the n-major order of [base, end) (nt units an m-tile): its
+            # whole m-tiles column by column, then the units of the m-tiles its ends cut.
+            m0 = (base + fx.Int32(nt - 1)) // fx.Int32(nt)
+            m1 = end // fx.Int32(nt)
+            full = m1 - m0
+            has_full = full > fx.Int32(0)
+            safe_full = has_full.select(full, fx.Int32(1))
+            pos = unit - base
+            if const_expr(N_MAJOR_HALVES):
+                # Two halves of the whole m-tiles, one after the other: the first is complete (GEMM2 can start on
+                # it) while the second still runs.
+                first = (full + fx.Int32(1)) >> fx.Int32(1)
+                second_pos = pos - first * fx.Int32(nt)
+                in_second = second_pos >= fx.Int32(0)
+                tiles = in_second.select(full - first, first)
+                tiles = (tiles > fx.Int32(0)).select(tiles, fx.Int32(1))
+                half_pos = in_second.select(second_pos, pos)
+                col = half_pos // tiles
+                in_full = (m0 + in_second.select(first, fx.Int32(0)) + half_pos - col * tiles) * fx.Int32(nt) + col
+            else:
+                col = pos // safe_full
+                in_full = m0 * fx.Int32(nt) + (pos - col * safe_full) * fx.Int32(nt) + col
+            rest = pos - full * fx.Int32(nt)
+            head = m0 * fx.Int32(nt) - base
+            in_rest = (rest < head).select(base + rest, m1 * fx.Int32(nt) + rest - head)
+            return has_full.select((rest < fx.Int32(0)).select(in_full, in_rest), unit)
+
         # The pending unit's m-tile.
         pend_m = fx.Int32(-1)
         g1_fetch = fx.Int32(0)
@@ -1253,6 +1600,9 @@ def compile_mega_moe_stage1(
         if const_expr(G2_EARLY_K > 0):
             early_cta = ((fx.block_idx.x >> fx.Int32(3)) % fx.Int32(G2_EARLY_K)) == fx.Int32(0)
             early_thr = early_cta.select(shard_work * fx.Int32(G2_EARLY_P) // fx.Int32(16), shard_work)
+            if const_expr(N_MAJOR):
+                # No m-tile is complete before the slice's last column: every CTA stays in GEMM1.
+                early_thr = (skew != fx.Int32(0)).select(shard_work, early_thr)
 
         def _count_tile(m):
             # Count a finished tile of m-tile m (its stores completed before the loop-end barrier); the last of
@@ -1279,45 +1629,69 @@ def compile_mega_moe_stage1(
                     # All counts of this launch are in: rewind to 0 for the next launch.
                     comm_ops.atomic_add_agent(cnt_addr, fx.Int32(-N_TILES))
 
-        def _run_tile(work):
+        def _run_tile(work, mate=None, use_cached=None):
             # A GEMM1 unit of one m-tile: the half-height body (at most half the rows), else the streamed or
-            # (cached_w) the cached-weight body.
+            # (cached_w; en_order bit 4: use_cached) the cached-weight body. ``mate`` (g1_pair): the CTA also holds
+            # the next m-tile's unit of this column; when both are one expert's, one pair unit runs them (returns 1).
+            if const_expr(use_cached is None):
+                use_cached = cached_w
             m_tile = fx.Int32(rocdl.readfirstlane(T.i32, work // fx.Int32(N_TILES)))
             n_tile = fx.Int32(rocdl.readfirstlane(T.i32, work)) - m_tile * fx.Int32(N_TILES)
-            expert, tile_row_base, rows, row_stride = plan_lookup(m_tile)
+            expert, tile_row_base, rows, row_stride, slot_of, pair = plan_lookup(m_tile)
 
-            def run(body):
+            def run(body, slot_of=slot_of, row_ok=None):
                 body(lds_base=lds_base_i32, lds_i8=lds_i8, x=x, sx=scale_x, w=w, sw=scale_w, q=out,
                     qs=out_scale, srcmap=ring_srcmap, x_token=x_token, scale_token=scale_token, x_bytes=x_bytes,
                     expert=expert, m_tile=m_tile, n_tile=n_tile, tile_row_base=tile_row_base, rows=rows,
-                    row_stride=row_stride)
+                    row_stride=row_stride, slot_of=slot_of, row_ok=row_ok)
 
             def run_full():
                 if const_expr(b_cache_modifier != 0):
-                    if cached_w != fx.Int32(0):
+                    if use_cached != fx.Int32(0):
                         run(ring_g1[0])
                     else:
                         run(ring_g1[b_cache_modifier])
                 else:
                     run(ring_g1[0])
 
-            if const_expr(half_rows):
-                if rows <= fx.Int32(half_rows):
-                    run(ring_g1_half)
+            def run_single():
+                if const_expr(half_rows):
+                    if rows <= fx.Int32(half_rows):
+                        run(ring_g1_half)
+                    else:
+                        run_full()
                 else:
                     run_full()
-            else:
-                run_full()
 
+            paired = fx.Int32(0)
+            if const_expr(G1_PAIR):
+                paired = (mate & pair[2]).select(fx.Int32(1), fx.Int32(0))
+                if paired != fx.Int32(0):
+                    run(ring_g1_pair, slot_of=pair[0], row_ok=pair[1])
+                else:
+                    run_single()
+            else:
+                run_single()
+            return paired
+
+        # g1_pair: the second unit of a claim that did not run as a pair, and a pair's second m-tile to count.
+        carry = fx.Int32(-1)
+        pend_m2 = fx.Int32(-1)
+        work2_ptr = lds_typed_ptr(fx.Int32(g2_scratch_off + 8), T.i32, align=4)
         while consumer_active:
             if tid == fx.Int32(0):
                 local_work = first_local
                 if g1_fetch != fx.Int32(0):
                     if const_expr(G2_EARLY_K > 0):
                         local_work = shard_work
-                        if g1_leave == fx.Int32(0):
+                        claim = g1_leave == fx.Int32(0)
+                        claim_units = fx.Int32(1)
+                        if const_expr(G1_PAIR):
+                            claim = claim & (carry < fx.Int32(0))
+                            claim_units = (skew != fx.Int32(0)).select(fx.Int32(2), fx.Int32(1))
+                        if claim:
                             local_work = fx.Int32(comm_ops.atomic_add_agent(
-                                a_work_head + fx.Int64(work_shard) * fx.Int64(64), fx.Int32(1)))
+                                a_work_head + fx.Int64(work_shard) * fx.Int64(64), claim_units))
                     else:
                         local_work = fx.Int32(
                             comm_ops.atomic_add_agent(
@@ -1328,7 +1702,24 @@ def compile_mega_moe_stage1(
                 # next to the work fetch, so the two atomics share one round trip.
                 if pend_m >= fx.Int32(0):
                     _count_tile(pend_m)
-                work = (local_work < shard_work).select(shard_base + local_work, total_work)
+                if const_expr(G1_PAIR):
+                    if pend_m2 >= fx.Int32(0):
+                        _count_tile(pend_m2)
+                unit = shard_base + local_work
+                if const_expr(N_MAJOR):
+                    # Only a rank with a hot expert pays for the reordering.
+                    if skew != fx.Int32(0):
+                        unit = _n_major_unit(unit, shard_base, shard_end, N_TILES)
+                work = (local_work < shard_work).select(unit, total_work)
+                if const_expr(G1_PAIR):
+                    # The claim's second unit (a 2-unit claim past the first fetch), or the carried one alone.
+                    second = fx.Int32(-1)
+                    if (skew != fx.Int32(0)) & (g1_fetch != fx.Int32(0)) & (carry < fx.Int32(0)) & (
+                            local_work + fx.Int32(1) < shard_work):
+                        second = _n_major_unit(
+                            shard_base + local_work + fx.Int32(1), shard_base, shard_end, N_TILES)
+                    work = (carry >= fx.Int32(0)).select(carry, work)
+                    fx.ptr_store(second, work2_ptr)
                 # The shard's GEMM2 units follow its GEMM1 units on the same counter: the fetch that ends
                 # GEMM1 is this CTA's first GEMM2 unit.
                 fx.ptr_store(local_work - shard_work, g2_scratch)
@@ -1336,12 +1727,34 @@ def compile_mega_moe_stage1(
             fx.barrier()
             work = Vec(work_scratch_view.load())[0]
             has_work = (work < total_work).select(fx.Int32(1), fx.Int32(0))
-            if has_work != fx.Int32(0):
-                _run_tile(work)
-                # Same-XCD handoff: store completion puts the tile in the shared L2; the next work fetch
-                # counts it and the last of the m-tile's N_TILES CTAs raises its ready epoch.
-                fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-                fx.barrier()
+            g1_cached = None
+            if const_expr(en_order & 1):
+                # (A CTA without work looks up a unit of its slice and keeps its own.)
+                work_r, g1_grp = en_remap((has_work != fx.Int32(0)).select(work, shard_base), shard_base,
+                    shard_end, N_TILES)
+                en_work = has_work != fx.Int32(0)
+                if const_expr(N_MAJOR):
+                    # A rank with a hot expert keeps its n_major order.
+                    en_work = en_work & (skew == fx.Int32(0))
+                work = en_work.select(work_r, work)
+                if const_expr(en_order & 4):
+                    g1_cached = cached_w | (g1_grp >= fx.Int32(2)).select(fx.Int32(1), fx.Int32(0))
+            # Same-XCD handoff: store completion puts the tile in the shared L2; the next work fetch
+            # counts it and the last of the m-tile's N_TILES CTAs raises its ready epoch.
+            if const_expr(G1_PAIR):
+                paired = fx.Int32(0)
+                work2 = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(work2_ptr).ir_value()))
+                if has_work != fx.Int32(0):
+                    paired = _run_tile(work, work2 == work + fx.Int32(N_TILES), g1_cached)
+                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                    fx.barrier()
+                pend_m2 = (paired != fx.Int32(0)).select(work // fx.Int32(N_TILES) + fx.Int32(1), fx.Int32(-1))
+                carry = ((has_work != fx.Int32(0)) & (paired == fx.Int32(0))).select(work2, fx.Int32(-1))
+            else:
+                if has_work != fx.Int32(0):
+                    _run_tile(work, use_cached=g1_cached)
+                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                    fx.barrier()
             pend_m = (has_work != fx.Int32(0)).select(work // fx.Int32(N_TILES), fx.Int32(-1))
             consumer_active = has_work != fx.Int32(0)
             g1_fetch = fx.Int32(1)
@@ -1369,7 +1782,8 @@ def compile_mega_moe_stage1(
         # A rank that receives many rows sends its GEMM2 rows as FP8: they halve the traffic it would otherwise
         # spend most of its GEMM2 sending; the other ranks keep BF16 rows.
         fp8_rows = (plan_low >> fx.Int32(_PLAN_FP8_ROWS_BIT)) & fx.Int32(1)
-        if const_expr(tok_done):
+        if const_expr(tok_done or bf16_rows_always):
+            # bf16_rows_always: every rank returns BF16 rows (the layout's staged route's return).
             fp8_rows = fx.Int32(0)
         tok_off = tok_reset = fx.Int64(0)
         if const_expr(tok_counters):
@@ -1401,13 +1815,16 @@ def compile_mega_moe_stage1(
                 meta=Stage2Meta(lds_base_i32, g2_lay["packed"], g2_lay["weight"], g2_lay["peer"]),
                 p2p_quant_type="dynamic", store_cm=0, fp8_store_cm=2, fp8_rows=fp8_rows, elem_view_stores=True,
                 lean=g2_epi_lean, tok_off=tok_off if const_expr(tok_done) else None,
-                bf16_head_tokens=bf16_head_tokens, wide_bf16=not g2_epi_lean and not tok_done, acc_t=True)
+                bf16_head_tokens=bf16_head_tokens, wide_bf16=not g2_epi_lean and not tok_done, acc_t=True,
+                wide_fp8=g2_wide_fp8)
             # fmt: on
 
-        def _run_g2(g2_m, g2_n):
+        def _run_g2(g2_m, g2_n, g2_cw=None):
+            if const_expr(g2_cw is None):
+                g2_cw = cached_w
             g2_m = fx.Int32(rocdl.readfirstlane(T.i32, g2_m))
             g2_n = fx.Int32(rocdl.readfirstlane(T.i32, g2_n))
-            expert, tile_row_base, rows, row_stride = plan_lookup(g2_m)
+            expert, tile_row_base, rows, row_stride, slot_of, _pair = plan_lookup(g2_m)
             # The m-tile's GEMM1 output is complete at its ready epoch. Thread 0's first read of it goes ahead of
             # the first weight steps (streamed in both bodies), which do not depend on it: a plain load past the
             # caches whose value differs per lane (the other lanes read out of bounds), so neither a volatile /
@@ -1417,6 +1834,8 @@ def compile_mega_moe_stage1(
             got = buf_copy_load(ptr_buf_tensor(ready_u, fx.Int32, num_records_bytes=1 << 30),
                 (tid == fx.Int32(0)).select(g2_m, fx.Int32(1 << 28)), cache_modifier=_SC0_SC1_CACHE)
             pos = tile_row_base + (tid & fx.Int32(sort_block_m - 1)) * row_stride
+            if const_expr(LOCAL_COUNTS):
+                pos = slot_of(tid & fx.Int32(sort_block_m - 1))
             packed = ptr_buf_tensor(stids_u, fx.Int32)[pos]
             weight = ptr_buf_tensor(sweights_u, fx.Float32)[pos]
             ctx, w_ring = ring_g2_start(expert=expert, n_block=g2_n,
@@ -1428,7 +1847,7 @@ def compile_mega_moe_stage1(
             fx.barrier()
             # As in GEMM1, a rank that receives many rows reads W2 through the cache.
             def run_full():
-                if cached_w != fx.Int32(0):
+                if g2_cw != fx.Int32(0):
                     _g2_tail(g2_m, g2_n, ctx, w_ring, rows, packed, weight, 0)
                 else:
                     _g2_tail(g2_m, g2_n, ctx, w_ring, rows, packed, weight, 2)
@@ -1458,8 +1877,22 @@ def compile_mega_moe_stage1(
             g2_local = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(g2_scratch).ir_value()))
             if g2_local < g2_units:
                 g2_u = g2_base + g2_local
+                g2_cw = None
+                g2_pos = g2_u
+                if const_expr(N_MAJOR > 1):
+                    if skew != fx.Int32(0):
+                        g2_u = _n_major_unit(g2_pos, g2_base, g2_base + g2_units, g2_n_blocks)
+                if const_expr(en_order & 2):
+                    g2_en, g2_grp = en_remap(g2_pos, g2_base, g2_base + g2_units, g2_n_blocks)
+                    if const_expr(N_MAJOR > 1):
+                        # A rank with a hot expert keeps its n_major order.
+                        g2_u = (skew != fx.Int32(0)).select(g2_u, g2_en)
+                    else:
+                        g2_u = g2_en
+                    if const_expr(en_order & 4):
+                        g2_cw = cached_w | (g2_grp >= fx.Int32(2)).select(fx.Int32(1), fx.Int32(0))
                 g2_m = g2_u // fx.Int32(g2_n_blocks)
-                _run_g2(g2_m, g2_u - g2_m * fx.Int32(g2_n_blocks))
+                _run_g2(g2_m, g2_u - g2_m * fx.Int32(g2_n_blocks), g2_cw)
             g2_active = g2_local < g2_units
             g2_fetch = fx.Int32(1)
 
@@ -1467,8 +1900,14 @@ def compile_mega_moe_stage1(
             a_running = _disp_ptr(DispatchSlot.RUNNING)
             if const_expr(tok_counters):
                 # The combine's last WG zeroes this launch's half of the expert counters.
-                a_running = a_running + fx.Int64(running_half) * fx.Int64(fz_epr * 4)
+                a_running = a_running + fx.Int64(running_half) * fx.Int64(half_counts * 4)
             return a_running
+
+        if const_expr(v41_shared):
+            # The shared GEMM2 units, once the CTA's routed work is over (its last waves may still read LDS).
+            rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            fx.barrier()
+            _sh_gemm2()
 
         # The launch epoch is the same on every rank; the high bit keeps it apart from the combine op's own flag
         # values in the shared xdb slots.
@@ -1547,14 +1986,21 @@ _COMBINE_REDUCERS = 256
 # cached-weight ones, whose experts then span enough m-tiles to reuse their weights. Measured: cached loads
 # cost uniform routing at 384 tokens (2304 rows) and gain from 448 (2688).
 _CACHED_W_MIN_ROWS = 2560
+
+
 # Routed rows a rank receives from which its GEMM2 sends FP8 rows (1x32 E8M0 scales, the numerics of the main
-# path) to the combine instead of BF16: above the 3072 rows of uniform routing at 512 tokens.
-_FP8_ROWS_MIN_ROWS = 3584
+# path) to the combine instead of BF16: 512 rows above uniform routing at 512 tokens.
+def _fp8_rows_min_rows(topk: int) -> int:
+    return 512 * (int(topk) + 1)
+
+
 # Rows of a rank's largest expert from which the rank also takes both of the above: its rows sit in a few experts
 # (skewed routing), far above the 64-row average of uniform routing at 512 tokens.
 _HOT_EXPERT_MIN_ROWS = 256
 # Bits of the plan word's low half that carry the two decisions above (num_valid < 2^29).
 _PLAN_CACHED_W_BIT = 29
+# n_major: bit of a CTA's own plan word that says the rank has a hot expert (_HOT_EXPERT_MIN_ROWS).
+_PLAN_SKEW_BIT = 28
 _PLAN_FP8_ROWS_BIT = 30
 # The word the combine leaves in the rows of the bf16_head_tokens tokens (FusedStage1Knobs) once it summed them.
 _ROW_POISON = -1
@@ -1566,10 +2012,15 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
     """compile_mega_moe_stage1's fused-kernel knobs of a config."""
     k1, k2 = config.fused_stage1, config.fused_stage2
     # fmt: off
-    return dict(  # noqa: C408
+    return dict(
         g2_early=(k2.early_k, k2.early_p if k2.early_k else 0), head_uniform=k1.head_uniform,
         g2_epi_lean=k1.g2_epi_lean, direct_done=k1.direct_done, tok_done=k1.tok_done, tok_counters=k1.tok_counters,
-        bf16_head_tokens=k1.bf16_head_tokens, stream_w=k1.stream_w,
+        bf16_head_tokens=k1.bf16_head_tokens, stream_w=k1.stream_w, n_major=k1.n_major,
+        comb_fp8_flat=k2.comb_fp8_flat, local_counts=k1.local_counts, g1_pair=k1.g1_pair,
+        g2_wide_fp8=k2.wide_fp8, n_major_halves=k1.n_major_halves, comb_hot_reducers=k2.comb_hot_reducers,
+        # (Passed only when set: the other configs keep their kernels' cache keys.)
+        **({"bf16_rows_always": True} if k1.bf16_rows_always else {}),
+        **({"en_order": k1.en_order} if k1.en_order else {}),
     )
     # fmt: on
 
@@ -1652,9 +2103,12 @@ class SmallMRuntime:
     def __init__(self, *, rank: int, world_size: int, model_dim: int, inter_dim: int, experts: int, topk: int,
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
         max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", payload_arena=None,
-        s1_output_arena=None, combine_input=None):
+        s1_output_arena=None, combine_input=None, bf16_wire: bool = False,
+        device: int | None = None):
     # fmt: on
-        """``payload_arena`` / ``s1_output_arena`` / ``combine_input``: storage shared by
+        """``bf16_wire``: every token bucket sends BF16 combine rows, whatever its tuned config says.
+
+        ``payload_arena`` / ``s1_output_arena`` / ``combine_input``: storage shared by
         the routes of one MegaMoEV2 (see GroupMajorPayloadArena, stage1_output_buffers and
         FlyDSLDispatchCombineIntraNodeOp); None allocates."""
         if quant not in FUSED_QUANTS:
@@ -1678,7 +2132,7 @@ class SmallMRuntime:
             raise ValueError("swiglu_limit must be non-negative")
         self.act = act
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
-        self.dev = torch.device("cuda", rank)
+        self.dev = torch.device("cuda", rank if device is None else device)
         # Built directly, the runtime checks the layout MegaMoEV2 gates it to (the kernel splits its
         # work over 8 XCDs and bakes in the FUSED_LAYOUTS shapes), instead of failing at compile.
         if not (
@@ -1700,8 +2154,13 @@ class SmallMRuntime:
             for bucket in FUSED_TOKEN_BUCKETS
             if bucket <= self.mtpr
         }
+        if bf16_wire:
+            self._configs = {
+                bucket: replace(config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True))
+                for bucket, config in self._configs.items()
+            }
         protocols = {
-            (bool(k.direct_done), k.tok_counters, k.bf16_head_tokens)
+            (bool(k.direct_done), k.tok_counters, k.bf16_head_tokens, k.local_counts)
             for k in (config.fused_stage1 for config in self._configs.values())
         }
         assert len(protocols) == 1, f"buckets disagree on the launch protocol: {protocols}"
@@ -1732,7 +2191,8 @@ class SmallMRuntime:
             num_experts_per_token=self.topk, combine_dtype=torch.bfloat16,
             dispatch_dtype=_dispatch_dtype(self._a_dtype), scale_dim=self._s1_scale_dim, scale_type_size=1,
             enable_std_moe=False, enable_group_major=True, gm_unit_size=self.GM_UNIT_SIZE,
-            gm_scheme="fixedslot", gm_compact=self.GM_COMPACT, max_total_recv_tokens=self.world_size)
+            gm_scheme="fixedslot", gm_compact=self.GM_COMPACT, max_total_recv_tokens=self.world_size,
+            device=self.dev.index)
         # fmt: on
         if payload_arena is None:
             # The token-row regions live past the fixed slots of the payload arena (payload_capacity).
@@ -1813,6 +2273,7 @@ class SmallMRuntime:
             "g2_cnt": zeros(metadata_blocks),
             "g2_ready": zeros(metadata_blocks),
             "plan_nv": zeros(1, torch.int64),
+            "send_cnt": zeros(self.experts + 1),
         }
         workspace["count_done"] = _zeroed_sym((2 * self.world_size,), torch.int32)
         if self._v41_shared:
@@ -1826,7 +2287,8 @@ class SmallMRuntime:
             workspace["tok_done"] = _zeroed_sym((2 * self.mtpr,), torch.int32)
             # Two launch-parity halves of the per-expert receive counters (compile_mega_moe_stage1), in place of
             # the combine op's single one; allocated after tok_done, so its distance from FC_INP is unchanged.
-            workspace["running"] = _zeroed_sym((2 * self.epr,), torch.int32)
+            counters = self.epr * (self.world_size if self._protocol.local_counts else 1)
+            workspace["running"] = _zeroed_sym((2 * counters,), torch.int32)
             # The routes' srcmap and weight slots, in the same two halves (fz_epr * fz_cap apart).
             # Half 1 starts epr * ll_cap past half 0; the non-compact slot layout (num_valid_max >= epr * ll_cap)
             # keeps it clear of half 0.
@@ -1849,7 +2311,7 @@ class SmallMRuntime:
         table = [0] * DISPATCH_TABLE_SIZE
         for slot in (
             "launch_epoch", "work_head", "group_done", "count_done", "p2p_count_done", "g2_cnt", "g2_ready",
-            "plan_nv",
+            "plan_nv", "send_cnt",
         ):
             table[DispatchSlot[slot.upper()]] = workspace[slot].data_ptr()
         table[DispatchSlot.P2P_TOKEN] = op.p2p_rx_em.data_ptr()
@@ -1928,8 +2390,12 @@ class SmallMRuntime:
         self.w2_scale = w2_scale
         self._s1_disp = disp
 
+    def launch_config(self, run_tokens: int) -> MegaMoEConfig:
+        """Config of a call with ``run_tokens`` rows on this rank; an idle rank takes the 1-token bucket's."""
+        return self._configs[nearest_token_bucket(max(run_tokens, 1), FUSED_TOKEN_BUCKETS)]
+
     def _select_config(self, tokens: int) -> MegaMoEConfig:
-        config = self._configs[nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS)]
+        config = self.launch_config(tokens)
         self._active_config = config
         return config
 
@@ -1949,13 +2415,30 @@ class SmallMRuntime:
             experts_per_rank=self.epr, fuse_npes=self.world_size, fuse_topk=self.topk,
             fuse_cap=self._s1_cap, fuse_mtpr=self.mtpr, fuse_scale_dim=self._s1_scale_dim,
             fused=fused, num_cu=self._s1_num_cu, sort_block_m=stage1.sort_block_m, tile_n=stage1.tile_n,
-            num_waves=stage1.num_waves, grid_mult=min(stage1.grid_mult, 2), num_dispatch_cu=stage1.num_dispatch_cu,
+            num_waves=stage1.num_waves, grid_mult=min(stage1.grid_mult, 2),
+            num_dispatch_cu=min(stage1.num_dispatch_cu,
+                (v41_shared and config.fused_stage1.shared_dispatch_cu) or stage1.num_dispatch_cu),
             waves_per_eu_hint=stage1.waves_per_eu_hint, b_nt=stage1.b_nt, swiglu_limit=self.swiglu_limit,
             a_dtype=self._a_dtype, act=self.act, **_kernel_knobs(config),
-            **({"v41_shared": v41_shared, "v41_shared_tile": tuple(v41_shared_tile)} if v41_shared else {}))
+            **({"v41_shared": v41_shared, "v41_shared_tile": tuple(v41_shared_tile),
+                "sh_prod_xcd": self._shared_prod_xcd(config)} if v41_shared else {}))
         # fmt: on
         self._launchers[key] = launch
         return launch
+
+    def _shared_prod_xcd(self, config: MegaMoEConfig) -> bool:
+        """Whether the shared_in kernel's producers fill whole XCDs (shared_dispatch_xcd, when its producer count is
+        a number of XCDs' CUs)."""
+        k1, per_xcd = config.fused_stage1, self._s1_num_cu // 8
+        producers = min(config.stage1.num_dispatch_cu, k1.shared_dispatch_cu or config.stage1.num_dispatch_cu)
+        return bool(k1.shared_dispatch_xcd and k1.shared_dispatch_cu and min(config.stage1.grid_mult, 2) == 2
+            and self._s1_num_cu % 8 == 0 and producers % per_xcd == 0 and 0 < producers // per_xcd < 8)
+
+    @staticmethod
+    def _shared_tile(config: MegaMoEConfig, rows: int) -> tuple:
+        """The shared expert's tile of a ``rows``-row call: the config's shared_tile from a tile's rows."""
+        tile = config.fused_stage1.shared_tile
+        return tuple(tile) if tile and rows >= tile[0] else v41_shared_tile(rows)
 
     def _launch(self, config: MegaMoEConfig, run_tokens, x_bf16, topk_ids, wts, stream, *, preload=False,
         shared=None, v41_shared=0, v41_shared_tile=()):
@@ -1990,6 +2473,9 @@ class SmallMRuntime:
             if self._v41_shared and not config.fused_stage1.tok_done:
                 # Buckets that share a config may still take different shared_in tiles (by their rows).
                 variants += v41_shared_variants(bucket, self.mtpr)
+                tile = tuple(config.fused_stage1.shared_tile)
+                if tile:
+                    variants += [(split, tile) for split in (1, 2)]
             for v41_shared, tile in variants:
                 if (key, v41_shared, tile) in seen:
                     continue
@@ -2032,7 +2518,7 @@ class SmallMRuntime:
         # Ranks may use different token buckets in one call; an idle rank uses the 1-token bucket.
         config = self._select_config(max(run_tokens, 1))
         self._launch(config, run_tokens, x_bf16, topk_ids, wts, stream, shared=shared_in, v41_shared=v41_shared,
-            v41_shared_tile=v41_shared_tile(run_tokens) if v41_shared else ())
+            v41_shared_tile=self._shared_tile(config, run_tokens) if v41_shared else ())
         out_tok = self.comb_op.combine_output(self.mtpr)
         return out_tok[:run_tokens] if slice_output else out_tok
 
