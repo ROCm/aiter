@@ -178,6 +178,30 @@ class TestExpectedSelection(unittest.TestCase):
                 self.assertEqual(tuner.table_name(), table)
                 self.assertEqual(spawn.call_args.kwargs["family"], family)
 
+    def pre_processed(self, *flags):
+        tuner = make_tuner(False)
+        with mock.patch.object(sys, "argv", ["prog", *flags]):
+            args = tuner.parse_args()
+        with (
+            mock.patch.object(tuner, "get_gfx", return_value="gfx950"),
+            mock.patch.object(tuner, "get_cu_num", return_value=256),
+            mock.patch.object(tune.GemmCommonTuner, "pre_process", lambda *_: None),
+        ):
+            tuner.pre_process(args)
+        return args
+
+    def test_the_mxscale_table_reads_its_own_shape_list_by_default(self):
+        for flags, tuned, untuned in (
+            ([], tune.TUNED_FILE, tune.UNTUNED_FILE),
+            (["--mxscale_table"], tune.MXSCALE_TUNED_FILE, tune.MXSCALE_UNTUNED_FILE),
+        ):
+            args = self.pre_processed(*flags)
+            self.assertEqual((args.tune_file, args.untune_file), (tuned, untuned))
+
+    def test_a_shape_list_the_user_names_is_read_as_given(self):
+        args = self.pre_processed("--mxscale_table", "-i", "mine.csv", "-o", "out.csv")
+        self.assertEqual(args.untune_file, "mine.csv")
+
     def test_probe_module_is_importable_from_the_repository_root(self):
         module = importlib.import_module(make_tuner(False).SELECTION_PROBE_MODULE)
         self.assertTrue(callable(module.selection_probe))

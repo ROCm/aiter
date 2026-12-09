@@ -66,6 +66,10 @@ from aiter.utility.mp_tuner import mp_tuner
 
 TUNED_FILE = "aiter/configs/model_configs/dsv4_a8w8_mxfp8_bpreshuffle_tuned_gemm.csv"
 MXSCALE_TUNED_FILE = "aiter/configs/model_configs/dsv4_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+UNTUNED_FILE = "aiter/configs/a8w8_mxfp8_bpreshuffle_untuned_gemm.csv"
+MXSCALE_UNTUNED_FILE = (
+    "aiter/configs/a8w8_blockscale_mxscale_bpreshuffle_untuned_gemm.csv"
+)
 MXFP8_TABLE = "a8w8_mxfp8_bpreshuffle_tuned_gemm"
 MXSCALE_TABLE = "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm"
 # The selection family of each table is the public op that serves it.
@@ -730,7 +734,7 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **GemmCommonTuner.ARG_DEFAULTS,
         "tune_file": TUNED_FILE,
-        "untune_file": "aiter/configs/a8w8_mxfp8_bpreshuffle_untuned_gemm.csv",
+        "untune_file": UNTUNED_FILE,
         "errRatio": 0.05,
         "batch": 100,
         "profile_file": "",
@@ -796,6 +800,8 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         self._mxscale_table = args.mxscale_table
         if self._mxscale_table and args.tune_file == TUNED_FILE:
             args.tune_file = MXSCALE_TUNED_FILE
+        if self._mxscale_table and args.untune_file == UNTUNED_FILE:
+            args.untune_file = MXSCALE_UNTUNED_FILE
         if args.libtype == "opus" and not self._mxscale_table:
             self.parser.error("OPUS tuning requires --mxscale_table")
         super().pre_process(args)
