@@ -796,12 +796,7 @@ def limit_table_dispatch(token, limit, rows):
 
 # The CK block-scale pair the swiglu_limit table named for 2048x768 before its
 # rows moved to FlyDSL.
-_LIMIT_CK_STEM = "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight"
-LIMIT_CK_PAIR = (
-    f"moe_ck2stages_gemm1_{_LIMIT_CK_STEM}0_silu_F8_F8_B16",
-    f"moe_ck2stages_gemm2_{_LIMIT_CK_STEM}1_F8_F8_B16",
-    16,
-)
+LIMIT_CK_PAIR = ck_block_scale_pair(16, "silu", False)
 
 
 def test_limit_table_dispatch():
