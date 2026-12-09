@@ -30,7 +30,7 @@ sys.path.insert(
         "ck_gemm_a8w8_blockscale",
     ),
 )
-from gemm_a8w8_blockscale_cktile_instance import (  # noqa: E402
+from gemm_a8w8_blockscale_cktile_instance import (
     candidate_kernels_cktile_dict,
 )
 
