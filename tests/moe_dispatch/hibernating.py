@@ -17,8 +17,8 @@ the PR.
 """
 
 TESTS: dict = {
-    # The frozen tuned tables (golden/inputs) predate the `_unsorted` rows.
-    "mxmoe.gemm1_unsorted": (
-        "tests/test_moev2_differential.py::test_an_unsorted_mxmoe_row_runs_as_legacy_does"
+    # The shipped rows that named it name the FlyDSL gfx942 whole graph since #9251.
+    "asm.stage1_1x128": (
+        "tests/test_moev2_differential.py::test_an_asm_1x128_stage1_row_runs_as_legacy_does"
     ),
 }

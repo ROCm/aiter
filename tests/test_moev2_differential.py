@@ -87,8 +87,8 @@ def test_whole_graph_gpu_case_only_runs_on_its_tuned_architecture():
 
 
 def test_an_unsorted_mxmoe_row_runs_as_legacy_does():
-    """The GPU test of the hibernating `mxmoe.gemm1_unsorted`: the shipped tuned row
-    for this call names an `_unsorted` stage 1, which legacy launches without a sort."""
+    """The shipped tuned row for this call names an `_unsorted` stage 1, which legacy
+    launches without a sort."""
     import torch
     from moe_dispatch import gpu_differential
     from moe_dispatch.differential import captured_logs, moev2_mode
@@ -104,6 +104,66 @@ def test_an_unsorted_mxmoe_row_runs_as_legacy_does():
         fm.fused_moe(**gpu_differential._make_call("a4w4", case))
     assert any("_unsorted" in msg for _, msg in logs), logs
     assert gpu_differential.run_case("a4w4", case) is None
+
+
+def test_an_asm_1x128_stage1_row_runs_as_legacy_does(monkeypatch, tmp_path):
+    """The GPU test of the hibernating `asm.stage1_1x128`: the shipped rows that named
+    it name FlyDSL now, so the call gets the row they replaced, for the running GPU."""
+    import pandas as pd
+    import torch
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import captured_logs, moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter import dtypes
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from aiter.moev2.dispatch import tuned
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if not _path_supports_device("a8w8_blockscale"):
+        pytest.skip("a8w8_blockscale does not support this GPU architecture")
+    if get_gfx_runtime() != "gfx942":
+        # Elsewhere its fp8 rows and scales differ from run to run (todo 5.128).
+        pytest.skip("legacy's ASM 1x128 stage 1 repeats itself on gfx942 only")
+    case = (16, 7168, 2048, 33, 10, "Silu", False, "bf16", False)
+    stem = (
+        "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_"
+        "MulRoutedWeight"
+    )
+    row = {
+        "gfx": get_gfx_runtime(),
+        "cu_num": get_cu_num(),
+        "token": 16,
+        "model_dim": 7168,
+        "inter_dim": 2048,
+        "expert": 33,
+        "topk": 10,
+        "act_type": "ActivationType.Silu",
+        "dtype": "torch.bfloat16",
+        "q_dtype_a": str(dtypes.fp8),
+        "q_dtype_w": str(dtypes.fp8),
+        "q_type": "QuantType.per_1x128",
+        "use_g1u1": 1,
+        "doweight_stage1": 0,
+        "block_m": 16,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": (
+            "_ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_2tg_pf3E"
+        ),
+        "kernelName2": f"moe_ck2stages_gemm2_{stem}1_F8_F8_B16",
+    }
+    table = tmp_path / "tuned_fmoe.csv"
+    pd.DataFrame([row]).to_csv(table, index=False)
+    columns = tuned.index_columns(False)
+    monkeypatch.setattr(fm, "cfg_2stages", tuned.read_table(str(table), columns, False))
+    fm.get_2stage_cfgs.cache_clear()
+    tuned.clear_cache()
+    with moev2_mode("off"), captured_logs() as logs:
+        fm.fused_moe(**gpu_differential._make_call("a8w8_blockscale", case))
+    assert any("pertokenFp8_blockscale" in msg for _, msg in logs), logs
+    assert gpu_differential.run_case("a8w8_blockscale", case) is None
 
 
 def _kernel(*args, **kwargs):

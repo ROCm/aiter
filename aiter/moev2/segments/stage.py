@@ -61,9 +61,11 @@ class ActivationArgs(NamedTuple):
 
 
 class Stage1(Segment):
-    """A stage 1. Without `per_1x32` it writes into a buffer of its own layout when it
-    covers QUANT_INTER (`out_buffer`, `split_out`), else into a new one (zeroed for
-    dynamic per-tensor quantization, which reads the whole buffer)."""
+    """A stage 1. A `per_1x32` plan, or a FlyDSL stage 1 of any format, launches as
+    legacy's FlyDSL and MXFP4 branches do (`_execute_mxfp4`). Otherwise it writes into a
+    buffer of its own layout when it covers QUANT_INTER (`out_buffer`, `split_out`),
+    else into a new one (zeroed for dynamic per-tensor quantization, which reads the
+    whole buffer)."""
 
     def stage1_args(self, run, activation: ActivationArgs) -> dict:
         """For `per_1x32`: the arguments this family's kernel takes beyond the standard
@@ -76,7 +78,10 @@ class Stage1(Segment):
         return {}
 
     def execute(self, run, params: Params) -> None:
-        if run.c.quant_type == QuantType.per_1x32:
+        if (
+            run.c.quant_type == QuantType.per_1x32
+            or run.stage1_func is _flydsl_stage1_wrapper
+        ):
             self._execute_mxfp4(run)
             return
         c = run.c

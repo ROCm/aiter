@@ -15,11 +15,13 @@ aiter/moev2/README.md.
 """
 
 import functools
+import logging
 
-from aiter import ActivationType, dtypes
+from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe_registry import (
     FusedMoeImplResolutionError,
     FusedMoeRequest,
+    make_fused_moe_impl_kernel_name,
     resolve_fused_moe_impl,
 )
 from aiter.ops.flydsl.moe_common import GateMode
@@ -30,9 +32,109 @@ from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
 from .base import RowRejection, Segment
-from .ck import a8w8_per_tensor_caps, a8w8_per_token_caps, a16w16_caps
+from .ck import (
+    a8w8_blockscale_caps,
+    a8w8_per_tensor_caps,
+    a8w8_per_token_caps,
+    a16w16_caps,
+)
 
-__all__ = ["FusedMoeImplResolutionError", "WholeGraph", "resolve_fused_moe_impl"]
+__all__ = [
+    "FusedMoeImplResolutionError",
+    "WholeGraph",
+    "gfx942_blockscale",
+    "resolve_fused_moe_impl",
+]
+
+_GFX942_IMPL = "impl__flydsl_gfx942__"
+
+
+def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_stage1):
+    """Legacy `fused_moe._gfx942_blockscale_ck_cfg`: the CK block-scale pair these
+    shapes were tuned to before their rows named FlyDSL, as a tuned row, or None."""
+    act = {ActivationType.Silu: "silu", ActivationType.Gelu: "gelu"}.get(activation)
+    if act is None or model_dim % 128 != 0 or inter_dim % 128 != 0:
+        return None
+    if model_dim % 256 == 0 and inter_dim % 256 == 0:
+        tile, block_m = "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1", 16
+    else:
+        tile, block_m = "256x64x128x128_1x4_MulABScaleExpertWeightA8W8blkscale_v3", 64
+    weight1 = int(bool(doweight_stage1))
+    stem = f"{tile}_Nswizzle0_Quant4_MulRoutedWeight"
+    return dict(
+        cfg,
+        kernelName1=f"moe_ck2stages_gemm1_{stem}{weight1}_{act}_F8_F8_B16",
+        kernelName2=f"moe_ck2stages_gemm2_{stem}{1 - weight1}_F8_F8_B16",
+        block_m=block_m,
+        ksplit=0,
+        run_1stage=False,
+    )
+
+
+def _tuned_for_its_activation(p) -> bool:
+    """Whether the call's tuned row is keyed on the call's activation, at the token tier
+    it was found at, rather than found through the activation-agnostic table."""
+    keys = p.log_keys()
+    tier = tuned.lookup_with_tier(p)[1]
+    exact = keys[:2] + (tier,) + keys[3:7] + (str(p.activation.activation),) + keys[8:]
+    return exact in tuned.table_for(p)[0]
+
+
+def gfx942_blockscale(p, row, logs):
+    """For a gfx942 per_1x128 call whose tuned row names a FlyDSL whole graph, as in
+    legacy `get_2stage_cfgs`: `(row, pair)`, the row to run (None: the default
+    heuristics, with the line legacy logs appended to `logs`) and the CK block-scale
+    pair it falls back to where its kernels cannot run the call (None: the default
+    heuristics). Other calls keep `(row, None)`."""
+    if not (
+        p.arch == "gfx942"
+        and p.quant_type == QuantType.per_1x128
+        and p.w1.dtype == dtypes.fp8
+        and str(row.get("kernelName1", "")).startswith(_GFX942_IMPL)
+    ):
+        return row, None
+    activation = p.activation.activation
+    if not _tuned_for_its_activation(p):
+        # The CK rows these rows replaced name their activation, so they were never in
+        # the activation-agnostic table: such a call had no tuned row.
+        line = (
+            f"[fused_moe] FlyDSL block-scale config {row['kernelName1']!r} is tuned for "
+            f"another activation than {p.log_keys()}; using default heuristics"
+        )
+        logs.append((logging.INFO, line))
+        return None, None
+    from aiter.ops.flydsl.fused_moe_gfx942 import BLOCK_SCALE_SORTED_CONFIG, row_config
+
+    config = row_config(row["kernelName1"])
+    replaced, replaced_tier = tuned.lookup_with_tier(p, tuned.flydsl_fallback_table())
+    if (
+        replaced is not None
+        and replaced_tier == tuned.lookup_with_tier(p)[1]
+        and str(replaced.get("kernelName1", "")).startswith("moe_ck2stages")
+    ):
+        pair = dict(replaced)
+    else:
+        pair = _gfx942_blockscale_ck_cfg(
+            row,
+            p.shape.model_dim,
+            p.shape.inter_dim,
+            activation,
+            "doweight_stage1" in p.features,
+        )
+    if (
+        "num_local_tokens" in p.features
+        and config.use_prefill
+        and pair is not None
+        and config.BLOCK_M > pair["block_m"] == 16
+        and p.shape.model_dim % 512 == 0
+    ):
+        # The live row count is a device value: with few rows a 32/64-row tile pads
+        # every expert more than the pair's 16-row one, and the 16-row pipeline does not.
+        name = make_fused_moe_impl_kernel_name(
+            "flydsl_gfx942", BLOCK_SCALE_SORTED_CONFIG
+        )
+        row = dict(row, kernelName1=name, block_m=16)
+    return row, pair
 
 
 class WholeGraph(Segment):
@@ -46,7 +148,12 @@ class WholeGraph(Segment):
 
     @property
     def capabilities(self):
-        return a8w8_per_tensor_caps() + a8w8_per_token_caps() + a16w16_caps()
+        return (
+            a8w8_per_tensor_caps()
+            + a8w8_per_token_caps()
+            + a8w8_blockscale_caps()
+            + a16w16_caps()
+        )
 
     def reads(self, p):
         return (CALL_INPUT,)
@@ -54,7 +161,9 @@ class WholeGraph(Segment):
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
 
-    def check_row(self, p, row, kernel_name1=""):
+    def check_row(self, p, row, kernel_name1="", fallback=None):
+        """As `Segment.check_row`; `fallback` is the CK pair a rejected gfx942
+        block-scale row runs instead (`gfx942_blockscale`), for the warning."""
         if kernel_name1.startswith("impl__flydsl_"):
             # As in fused_moe.get_2stage_cfgs: the gfx942 backend also runs
             # num_local_tokens and doweight_stage1, and GELU on a row tuned for it.
@@ -62,7 +171,7 @@ class WholeGraph(Segment):
             gfx942_gelu_row = (
                 gfx942_impl
                 and p.activation.activation == ActivationType.Gelu
-                and tuned.lookup(p, (tuned.table_for(p)[0], {})) is row
+                and _tuned_for_its_activation(p)
             )
             unsupported = None
             if not p.fully_shuffled:
@@ -90,9 +199,14 @@ class WholeGraph(Segment):
             ):
                 unsupported = f"activation {p.activation.activation}"
             if unsupported is not None:
+                using = (
+                    "default heuristics"
+                    if fallback is None
+                    else f"the CK block-scale pair (block_m={fallback['block_m']})"
+                )
                 return RowRejection(
                     f"[fused_moe] discarding FlyDSL whole-graph config for "
-                    f"{p.log_keys()}: unsupported {unsupported}; using default heuristics"
+                    f"{p.log_keys()}: unsupported {unsupported}; using {using}"
                 )
         if p.is_ep:
             return RowRejection(None)

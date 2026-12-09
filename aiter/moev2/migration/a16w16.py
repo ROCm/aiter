@@ -6,8 +6,8 @@ Claims `fused_moe_` calls with bf16/fp16 weights (g1u1 or g1u0) on gfx942/gfx950
 or Gelu, separated gate/up, no bias, padding, scatter, caller-chosen activation dtypes,
 clamping swiglu_limit (None, 0 and inf do not clamp), beta or linear_beta, HERD routing,
 deterministic mode or registered presort, outside AITER_ONLINE_TUNE. Today g1u1 resolves
-to CK 2-stage (default and tuned rows) or the FlyDSL gfx942 whole graph (tuned rows),
-g1u0 to the 1-stage ASM `fmoe` (gfx942, Silu, fewer than 256 tokens, or a tuned 1-stage
+to CK 2-stage (default and tuned rows), FlyDSL 2-stage or the FlyDSL gfx942 whole graph
+(tuned rows), g1u0 to the 1-stage ASM `fmoe` (gfx942, Silu, fewer than 256 tokens, or a tuned 1-stage
 row naming an ASM kernel); other g1u0 calls (legacy's CK 2-stage, wrong for g1u0, todo
 5.3), any other tuned row and a 2-stage call whose second lookup after the sort raises
 or is declined are declined back to the legacy code.
@@ -22,6 +22,7 @@ from aiter import QuantType, dtypes
 from .. import paths
 from ..segments.asm import AsmFmoe1Stage
 from ..segments.ck import CkGemm1, CkGemm2
+from ..segments.mxfp4 import FlydslGemm1, FlydslGemm2
 from ..segments.quant import QuantA1, QuantInter
 from ..segments.sort import Sort
 from ..segments.whole_graph import WholeGraph
@@ -35,6 +36,8 @@ SEGMENTS = (
     CkGemm1(),
     QuantInter(),
     CkGemm2(),
+    FlydslGemm1(),
+    FlydslGemm2(),
     WholeGraph(),
     AsmFmoe1Stage(),
 )

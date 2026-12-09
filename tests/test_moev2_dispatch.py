@@ -1456,6 +1456,71 @@ def test_v2_reads_and_resets_with_the_legacy_table(monkeypatch):
     assert a8w8_pt.LOCAL.resolve.cache_info().currsize == 0
 
 
+def _blockscale_gfx942_key(token, **kwargs):
+    args = (token, 6144, 768, 128, 4, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+    args += (QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0)
+    return args, kwargs
+
+
+@pytest.mark.parametrize(
+    "kwargs, plan",
+    [
+        ({}, "impl.whole_graph"),
+        # Legacy falls back to the CK pair the row replaced, kept in its table.
+        ({"is_ep": True}, "sort | quant.a1 | ck.gemm1 | quant.inter | ck.gemm2"),
+        ({"is_shuffled": False}, "sort | quant.a1 | ck.gemm1 | quant.inter | ck.gemm2"),
+    ],
+)
+def test_a_gfx942_blockscale_flydsl_row_runs_or_falls_back_as_legacy(kwargs, plan):
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a8w8_blockscale
+
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        args, kw = _blockscale_gfx942_key(64, **kwargs)
+        p = MoeProblem.from_legacy_key(*args, **kw, arch=gfx, cu_num=cu_num)
+        assert a8w8_blockscale.takes(p)
+        res = resolver.resolve(p, a8w8_blockscale.SEGMENTS)
+        assert res.plan is not None, res.declined
+        assert " | ".join(c.segment.name for c in res.plan.segments) == plan
+        legacy.get_2stage_cfgs.cache_clear()
+        ref = legacy.get_2stage_cfgs(*args, **kw)
+        assert res.metadata.block_m == ref.block_m
+        assert (res.metadata.full_impl is None) == (ref.full_impl is None)
+        if ref.full_impl is None:
+            names = (
+                ref.stage1.keywords["kernelName"],
+                ref.stage2.keywords["kernelName"],
+            )
+            assert names == tuple(c.params.kernel for c in res.plan.segments[2:5:2])
+        if "is_shuffled" in kwargs:
+            assert "the CK block-scale pair (block_m=16)" in str(res.logs)
+
+
+def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a16w16
+
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        args = (8, 2048, 512, 257, 9, dtypes.bf16, dtypes.bf16, dtypes.bf16)
+        args += (QuantType.No, True, ActivationType.Silu, False, 0, 0)
+        p = MoeProblem.from_legacy_key(*args, arch=gfx, cu_num=cu_num)
+        res = resolver.resolve(p, a16w16.SEGMENTS)
+        assert res.plan is not None, res.declined
+        names = [c.segment.name for c in res.plan.segments]
+        assert names == [
+            "sort",
+            "quant.a1",
+            "flydsl.gemm1",
+            "quant.inter",
+            "flydsl.gemm2",
+        ]
+        legacy.get_2stage_cfgs.cache_clear()
+        ref = legacy.get_2stage_cfgs(*args)
+        assert res.metadata.block_m == ref.block_m
+
+
 @pytest.mark.parametrize("quant", [QuantType.per_Tensor, QuantType.per_Token])
 def test_an_empty_kernel_name1_on_int8_weights_is_declined(monkeypatch, quant):
     from moe_dispatch import arch_sim
@@ -3491,7 +3556,7 @@ def test_a4w4_run_warns_then_dispatches_the_fallback_key(monkeypatch, caplog):
         if emit:
             local.logger.warning(f"lookup {kwargs}")
         block_m = 64 if kwargs.get("_exclude_mxmoe") else 128
-        metadata = types.SimpleNamespace(block_m=block_m, run_1stage=False)
+        metadata = types.SimpleNamespace(block_m=block_m, run_1stage=False, stage1=None)
         return types.SimpleNamespace(metadata=metadata, plan=None), None
 
     monkeypatch.setattr(a4w4.LOCAL, "dispatch", dispatch)

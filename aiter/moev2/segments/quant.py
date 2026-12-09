@@ -33,6 +33,7 @@ from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from .base import Cap, Segment
+from .flydsl import _flydsl_stage1_wrapper
 from .mxmoe import _mxfp4_a4w4_stage1_fw
 from .sort import AUX_SORT_OPUS
 
@@ -357,6 +358,14 @@ class QuantInter(Segment):
             inter_from_stage1(run, run.values["tokens"][1])
             return
         a2, _ = run.values["inter"]
+        if (
+            c.quant_type == QuantType.No
+            and run.stage1_func is _flydsl_stage1_wrapper
+            and c["w1"].dtype == dtypes.bf16
+        ):
+            # a16w16: GEMM2 reads stage 1's bf16 rows as they are, in its layout.
+            run.values["inter"] = (a2, None)
+            return
         run.values["inter"] = self.run(
             c.quant_type,
             a2,

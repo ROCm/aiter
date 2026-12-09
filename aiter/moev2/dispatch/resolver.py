@@ -46,7 +46,11 @@ from ..segments.flydsl import (
     _stage2_runtime_uses_route_reduce,
 )
 from ..segments.sort import SORT_QUANT_A1, fused_decode_config
-from ..segments.whole_graph import FusedMoeImplResolutionError, resolve_fused_moe_impl
+from ..segments.whole_graph import (
+    FusedMoeImplResolutionError,
+    gfx942_blockscale,
+    resolve_fused_moe_impl,
+)
 from . import kernel_names, overrides, profile, ranking, tuned
 from .buf import CALL_INPUT
 from .ops import Op, chain
@@ -648,6 +652,13 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             matched = match_row(problem, plans, cfg)
             if isinstance(matched, str):
                 return declined(matched)
+    bypass_tuned_config = overrides.bypass_tuned()
+    blockscale_pair = None
+    if cfg is not None and not bypass_tuned_config:
+        cfg, blockscale_pair = gfx942_blockscale(problem, cfg, logs)
+        if cfg is None:
+            note(f"tuned row discarded: {logs[-1][1]}")
+            matched = None
     if matched is not None and len(matched) > 1:
         reason = next(
             filter(None, (s.declines_row(problem, cfg) for s in matched)), None
@@ -662,7 +673,6 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             note(f"tuned row discarded: {rejection.warning}")
             cfg = None
             matched = None
-    bypass_tuned_config = overrides.bypass_tuned()
     kernel_name1 = (
         str(cfg.get("kernelName1", "") or "").strip() if cfg is not None else ""
     )
@@ -675,13 +685,26 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
         cfg = None
         full_impl = None
     if full_impl is not None:
-        rejection = matched[0].check_row(problem, cfg, kernel_name1)
+        rejection = matched[0].check_row(
+            problem, cfg, kernel_name1, fallback=blockscale_pair
+        )
         if rejection is not None:
             if rejection.warning is not None:
                 logs.append((WARNING, rejection.warning))
             note(f"tuned row discarded: {rejection.warning or 'expert_mask'}")
-            cfg = None
+            cfg = blockscale_pair
             full_impl = None
+            matched = None
+            if cfg is not None:
+                # Legacy runs the pair as it runs a tuned row, past the row checks.
+                matched = match_row(problem, plans, cfg)
+                if isinstance(matched, str):
+                    return declined(matched)
+                reason = next(
+                    filter(None, (s.declines_row(problem, cfg) for s in matched)), None
+                )
+                if reason is not None:
+                    return declined(reason)
     if full_impl is not None:
         block_m = int(cfg.get("block_m", BLOCK_SIZE_M))
         ksplit = int(cfg.get("ksplit", 0))

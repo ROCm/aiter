@@ -33,6 +33,7 @@ from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec, scale_spec
 from .base import Cap, DefaultKernels, RowRejection, UntunedFallback
+from .ck import a16w16_caps
 from .defaults import BLOCK_SIZE_M
 from .flydsl import (
     _flydsl_stage1_wrapper,
@@ -502,7 +503,8 @@ class _FlydslStage1(Stage1):
 
 
 class FlydslGemm1(_FlydslStage1):
-    """A FlyDSL stage 1 writing the unquantized intermediate."""
+    """A FlyDSL stage 1 writing the unquantized intermediate (for bf16 weights, in
+    stage 2's layout)."""
 
     name = "flydsl.gemm1"
     covers = (Op.GEMM1, Op.ACT)
@@ -515,6 +517,7 @@ class FlydslGemm1(_FlydslStage1):
             + mxfp8_caps(pads=True)
             + a16w4_caps()
             + a16wi4_caps()
+            + a16w16_caps()
         )
 
     def owns(self, kernel) -> bool:
@@ -621,6 +624,7 @@ class FlydslGemm2(Stage2):
             + mxfp8_caps(pads=True)
             + a16w4_caps()
             + a16wi4_caps()
+            + a16w16_caps()
         )
 
     def owns(self, kernel) -> bool:
@@ -857,7 +861,7 @@ class MxmoeGemm1Unsorted(MxmoeGemm1Raw):
     parallelism: both GEMM grids are sized for the routes of all experts."""
 
     name = "mxmoe.gemm1_unsorted"
-    reach = "hibernating"
+    reach = "tuned"
     covers = (Op.SORT, Op.QUANT_INTER)
 
     @property

@@ -536,6 +536,18 @@ class LocalDispatch:
                 f"FHMoE block_size_M={c.block_size_M} does not match the selected "
                 f"kernel block size {resolution.metadata.block_m}"
             )
+        stage1 = getattr(resolution.metadata.stage1, "keywords", {}).get("kernelName")
+        if (
+            str(stage1 or "").startswith("flydsl_moe1_abf16_wbf16_")
+            and c.block_size_M is not None
+            and int(c.block_size_M) != int(resolution.metadata.block_m)
+        ):
+            # Its tile sizes the sort and both GEMMs; the name has no sort block.
+            raise ValueError(
+                f"a16w16 block_size_M={c.block_size_M} does not match kernel tile "
+                f"{resolution.metadata.block_m}; moe_sorting and both gemm tiles "
+                "share this size"
+            )
         plan, metadata = resolution.plan, resolution.metadata
         if problem is not None:
             if dispatched is primary and decision.plan is not None:

@@ -967,8 +967,9 @@ def _split_1x128_out(launch, token_num):
 
 
 def _own_stage1_buffer(launch) -> bool:
-    """The FlyDSL a16w-mix stage 1 (bf16 into fp4 or int4 weights) writes a sorted
-    intermediate it allocates and returns, and leaves its `out` argument unwritten."""
+    """The FlyDSL a16w-mix stage 1 (bf16 into fp4, int4 or bf16 weights) writes a
+    sorted intermediate it allocates and returns, and leaves its `out` argument
+    unwritten."""
     from aiter.moev2.segments.flydsl import _flydsl_stage1_wrapper
     from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
 
@@ -978,7 +979,7 @@ def _own_stage1_buffer(launch) -> bool:
     return (
         parsed is not None
         and parsed.get("a_dtype") == "bf16"
-        and parsed.get("b_dtype") in ("fp4", "int4")
+        and parsed.get("b_dtype") in ("fp4", "int4", "bf16")
     )
 
 

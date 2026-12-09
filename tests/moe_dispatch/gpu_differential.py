@@ -130,6 +130,15 @@ _A16W16_DEFAULT = (
 # Variants that do not depend on the quant format (no static per-tensor scales).
 _GENERIC_VARIANTS = ("output", "noncontiguous", "swiglu_limit_0", "swiglu_limit_inf")
 
+# The shipped gfx950-cu256 rows of this shape name a FlyDSL bf16 stage 1 and stage 2.
+_A16W16_GFX950_CU256 = (
+    *((m, 2048, 512, 257, 9, "Silu", False, "bf16", False) for m in (1, 8, 64, 512)),
+    *((m, 2048, 512, 257, 9, "Silu", False, "bf16", False, "fp8", {"variant": v})
+      for v in _GENERIC_VARIANTS for m in (8,)),
+    # Both raise: a block size other than the selected kernel's tile.
+    (1, 2048, 512, 257, 9, "Silu", False, "bf16", False, "fp8", {"variant": "block_m_32"}),
+)  # fmt: skip
+
 # gfx950's default 1-stage ASM region is `token > 16 or inter_dim % 128` (bf16 output,
 # Silu or Gelu, Silu only with doweight_stage1); most cases are outside it.
 _A8W8_PTOK_DEFAULT = (
@@ -174,6 +183,21 @@ _A8W8_PTOK_DEFAULT = (
 # gfx950's default 1-stage ASM region is `token > 32` (bf16 output, no doweight_stage1,
 # `inter_dim % 128 == 0`, a kernel for the shape); token <= 32 runs CK with split-K.
 _XBF16 = {"env": {"AITER_XBFLOAT16": "1"}}
+# Shipped gfx942 rows name the FlyDSL per_1x128 whole graph (unverified on gfx942 here).
+_A8W8_BLOCKSCALE_GFX942_CU80 = (
+    *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False) for m in (1, 64)),
+    (16, 4096, 384, 128, 8, "Gelu", True, "bf16", False),
+    # EP: legacy runs the CK block-scale pair instead.
+    (16, 7168, 256, 256, 8, "Silu", False, "bf16", True),
+    # The Silu row, found through the activation-agnostic table: the default plan.
+    (16, 7168, 2048, 33, 10, "Gelu", False, "bf16", False),
+)  # fmt: skip
+# These rows keep the CK pair they replaced (`_tag` flydsl_fallback).
+_A8W8_BLOCKSCALE_GFX942_CU304 = (
+    (8, 6144, 768, 128, 4, "Silu", False, "bf16", False),
+    (64, 6144, 768, 128, 4, "Silu", False, "bf16", True),
+)  # fmt: skip
+
 _A8W8_BLOCKSCALE_DEFAULT = (
     # Default 1-stage ASM `fmoe_fp8_blockscale_g1u1`, also its xbf16 variant.
     *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False) for m in (512,)),
@@ -459,7 +483,12 @@ _CASES = {
     "fhmoe": _FHMOE,
 }
 # Cases for one (gfx, cu_num) only: the shipped rows they select exist only there.
-_ARCH_CASES = {("a8w8_pt", "gfx942", 80): _A8W8_PT_GFX942_CU80}
+_ARCH_CASES = {
+    ("a8w8_pt", "gfx942", 80): _A8W8_PT_GFX942_CU80,
+    ("a8w8_blockscale", "gfx942", 80): _A8W8_BLOCKSCALE_GFX942_CU80,
+    ("a8w8_blockscale", "gfx942", 304): _A8W8_BLOCKSCALE_GFX942_CU304,
+    ("a16w16", "gfx950", 256): _A16W16_GFX950_CU256,
+}
 # The dispatch key's quant type and weight dtype of each path's tuned rows.
 _ROWS = {
     "a8w8_pt": ("QuantType.per_Tensor", "float8"),

@@ -457,7 +457,7 @@ class AsmStage1Blockscale(AsmStage1):
     """
 
     name = "asm.stage1_1x128"
-    reach = "tuned"
+    reach = "hibernating"
     covers = (Op.GEMM1, Op.QUANT_INTER)
     transpose_a1_scale = True
 
