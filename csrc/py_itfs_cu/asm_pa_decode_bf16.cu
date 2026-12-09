@@ -30,11 +30,21 @@
 #include "aiter_ctypes_error.h"
 #include "aiter_hip_common.h"   // HipDeviceGuard, AiterAsmKernel, p2, p3, get_num_cu_func, ...
 #include "asm_pa_decode_bf16_configs.hpp"
+#include "pa_decode_bf16_ps_meta.h"
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>   // offsetof (preload kernarg ABI static_asserts)
+#include <cstdint>
+#include <cstring>
 #include <limits>    // std::numeric_limits (tile_q selection)
+#include <map>
+#include <mutex>
+#include <numeric>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 // PA_KARG_PRELOAD must match USE_KARG_PRELOAD in the deployed SP3 / the
 // .amdhsa_user_sgpr_kernarg_preload_length of the installed .co (and PA_KARG_PRELOAD
@@ -168,6 +178,7 @@ static std::string get_heuristic_kernel_pa_decode_bf16(const std::string& qdtype
         if(el.first.find(arch_id) != 0)
             continue;
         const auto& cfg = el.second;
+        if(cfg.head_major != 0)         continue;   // head_major objects: pa_decode_bf16_hm_*
         if(cfg.qdtype != qdtype)        continue;
         if(cfg.kvdtype != kvdtype)      continue;
         if(cfg.hdim != hdim)            continue;
@@ -324,6 +335,9 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     auto it = config_map->find(kernel_key);
     AITER_CHECK(it != config_map->end(),
                 "pa_decode_bf16_asm: kernel not found in CFG: ", kernel_key);
+    AITER_CHECK(it->second.head_major == 0,
+                "pa_decode_bf16_asm: kernel ", kernel_key,
+                " is a head_major kernel, not a default-layout one");
 
     const char* name    = it->second.knl_name.c_str();
     const char* co_name = it->second.co_name.c_str();
@@ -350,4 +364,1487 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                              1,        // bdy
                              1,        // bdz
                              stream});
+}
+
+// =======================================================================================
+// kv_layout "head_major": decode (q_len 1) and speculative verify (q_len 8) on a page-256 FP8 KV
+// cache with contiguous KV heads, optionally fusing out = head_RMSNorm(o) * sigmoid(gate) into the
+// output stores.
+//
+// Kernels (pa_decode_bf16.csv rows with head_major 1, selected by knl_name, see kHmMain ...):
+//   main / q8 / h2: persistent, split merge fused into the launch; metadata from
+//       pa_decode_bf16_hm_metadata_gpu (device) or pa_decode_bf16_hm_metadata (host reference).
+//       Entry pa_decode_bf16_hm_asm.
+//   swa_plain / swa_rs / swa_rv: sliding-window verify, no metadata. Entry pa_decode_bf16_hm_swa_asm.
+//
+// Contract:
+//   Q    [batch * q_len, kv_heads * 8, 64] fp8 e4m3fn, contiguous
+//   K, V [num_pages, kv_heads, 16384] fp8 views kv_cache[:, 0] / kv_cache[:, 1] of one
+//        [num_pages, 2, kv_heads, 16384] buffer (V = K + kv_heads * 16 KiB)
+//   context_lens [batch] int32, KV length incl. the q_len new tokens (>= q_len)
+//   out  [batch * q_len, kv_heads * 8, 64] bf16
+//   gate (optional) bf16 rows of kv_heads * 8 * 64 (contiguous last dim, any row stride):
+//        out = bf16(rms(o) * sigmoid(gate)), rms(o) = o * rsqrt(mean(o^2) + eps) per head
+//        (torch.compile op order).
+//   Query row i attends to keys [max(0, p_i - window_left), p_i], p_i = kv_len - q_len + i;
+//   window_left = -1: no window.
+// =======================================================================================
+namespace {
+
+// 136-byte argument block (s_load offsets in the SP3 sources; extended by HmPsKernelArgs below).
+struct HmKernelArgs
+{
+    void* output;               // 0x00 BF16 O
+    const void* query;          // 0x08
+    const void* key;            // 0x10
+    const void* value;          // 0x18
+    const void* page_table;     // 0x20
+    const void* kv_lengths;     // 0x28
+    const void* unused_sink;    // 0x30 (the reducer adds exp(sink) when non-null; always null here)
+    uint32_t q_len;             // 0x38
+    int32_t window_left;        // 0x3C
+    float scales[4];            // 0x40 softmax, q, k, v (0.0 = 1/8, 1, 1, 1)
+    uint32_t chunk_stride;      // 0x50 KV chunk stride (4096)
+    uint32_t kv_heads;          // 0x54
+    uint32_t table_stride;      // 0x58 (elements)
+    uint32_t query_stride_bytes;  // 0x5C
+    uint32_t output_stride_bytes; // 0x60
+    uint32_t page_stride_bytes;   // 0x64
+    uint32_t token_stride_bytes;  // 0x68
+    uint32_t ring_slots;          // 0x6C
+    uint32_t reserved_stride;     // 0x70
+    uint32_t log2_splits;         // 0x74
+    float* partial_o;             // 0x78
+    float* partial_lse;           // 0x80
+};
+static_assert(sizeof(HmKernelArgs) == 136, "pa_decode_bf16_hm: HmKernelArgs must be 136 B");
+static_assert(offsetof(HmKernelArgs, unused_sink) == 0x30 && offsetof(HmKernelArgs, q_len) == 0x38 &&
+                  offsetof(HmKernelArgs, scales) == 0x40 && offsetof(HmKernelArgs, chunk_stride) == 0x50 &&
+                  offsetof(HmKernelArgs, kv_heads) == 0x54 &&
+                  offsetof(HmKernelArgs, output_stride_bytes) == 0x60 &&
+                  offsetof(HmKernelArgs, ring_slots) == 0x6C && offsetof(HmKernelArgs, log2_splits) == 0x74 &&
+                  offsetof(HmKernelArgs, partial_o) == 0x78 && offsetof(HmKernelArgs, partial_lse) == 0x80,
+              "pa_decode_bf16_hm: HmKernelArgs offsets");
+
+constexpr int kHeadDim  = 64;
+constexpr int kPageSize = 64; // work-item granularity: 64-token chunks (4 per 256-token page)
+constexpr int kGqa      = 8;
+
+} // namespace
+
+
+// ---------------------------------------------------------------------------------------
+// Persistent kernels (objects main / q8 / h2, built from one SP3 source). One launch computes
+// every work item and merges the split requests.
+//   main: 256 VGPRs, 32 * q_len * kv_heads / 2 threads. Decode, Hkv 2 verify when h2 does not run,
+//         Hkv 4 verify when q8 does not run (short requests / few pages per CU, or more workers
+//         than CUs).
+//   q8  : 512 VGPRs, 8 waves (4 compute, 4 TDM producers: K / V of even / odd pages), 6-slot ring;
+//         Hkv 4 q_len 8 with the pipelined loop. Reads its first item from the records at kernarg
+//         0x78 when non-null.
+//   h2  : 512 VGPRs, 8 waves, one workgroup per CU; Hkv 2 q_len 8 in wait mode (or without split
+//         rows) when ceil(workers / 2) workgroups are resident. Workgroup g runs metadata workers 2g
+//         and 2g + 1 (two LDS rings fed by one TDM producer); rows are bitwise equal to main's on the
+//         same metadata. Grid ceil(workers / 2), kernarg 0x74 = workers, 0x6c = ring slots (default
+//         5), LDS 2 * slots * 18432 + 576 B. A piece counts 2 waves in the counters.
+// Cluster launch (cluster = C > 1, hipLaunchAttributeClusterDimension): worker id = cluster id * C +
+// rank, else the workgroup id. The grid must be a multiple of C (the metadata pads work_indptr with
+// empty workers; h2 pads its own grid). Only used when the stream's CU mask enables every CU: a
+// cluster launch on a CU-masked stream may never be dispatched. A cluster launch also waits for
+// whole free shader engines, so a concurrent kernel holding a few CUs of every SE delays it.
+// Grid (workers, 1, 1), workers = work_indptr.numel() - 1. Worker t runs
+// work_info[work_indptr[t] .. work_indptr[t + 1]) (aiter PaWorkInfo: request batch_idx, all KV
+// heads, query rows [qo_start, qo_start + q_len), 64-token chunks [kv_start, kv_end) numbered like
+// kv_indptr: chunk c is chunk c % 4 of page kv_indices[c / 4]). Direct items (partial_qo_loc == -1)
+// write `out`; split items write split_o fp16 [split_rows, heads, 64] (O / l) and split_lse fp32
+// [split_rows, heads] (log2 LSE) with device-scope stores and arrive on their group's 64-byte
+// counter. Sinks (fp32 [heads], natural log) apply to every row. Fuse modes:
+//   wait (1): a worker whose last item is a split piece merges a share of its group once all pieces
+//             arrived. Needs every workgroup resident (the entry point falls back to last when the
+//             occupancy says otherwise). A merger that polls longer than timeout_us (CUs held by
+//             other streams, CU masks) leaves its share to the group's completion, which merges the
+//             whole group: output stays correct, counters end zero. Needs a merger in every group and
+//             at most one non-last split item per worker (pa_decode_bf16_hm_metadata info[5]).
+//   last (0): the item that completes a group merges all of it (always safe, slow for long groups).
+//   off  (2): timing only, split rows are not merged.
+// status (optional int32 [4], zeroed by the caller, the kernel adds): [0] timed-out mergers; whole-group
+// fallback merges by [1] a merger ready after a timeout, [2] the group's last arrival, [3] a worker's
+// exit check.
+// Every launch leaves the counters zero: zero them once and reuse them, but never share them between
+// launches that may run concurrently.
+// Metadata (device and host generators write identical tables where both apply): aiter's serial
+// get_pa_metadata_v1 split (num_heads_k = 1, GQA 8, kv_granularity = 64) or, when its worst worker
+// cost is lower, a greedy fill with a bisected per-worker cost cap charging `item_pages` per extra
+// item of a worker (16 verify, 12 decode by default). stall_pages > 0 (h2, host only): pair-aware
+// fill, workers 2g / 2g + 1 run in lockstep so an extra item costs stall_pages in both. With
+// window_left >= 0 the fills cover only the chunks the query rows can see (the kernel clips every row
+// to its window). Both write fixed-capacity device buffers, so CUDA graphs stay valid across updates:
+// the GPU generator reads context_lens on the device (one workgroup, ~10 us); the host generator
+// writes a pinned staging buffer and issues one async copy.
+// ---------------------------------------------------------------------------------------
+namespace {
+
+// 256 bytes: HmKernelArgs (page_table / table_stride unused; 0x70 / 0x74 / 0x78 reused, see ps_launch
+// and pa_decode_bf16_hm_asm), then the metadata pointers, the fused-reduce fields and the epilogue.
+struct HmPsKernelArgs
+{
+    HmKernelArgs base;
+    const void* kv_indptr;          // 0x88
+    const void* kv_indices;         // 0x90
+    const void* work_indptr;        // 0x98
+    const void* work_info;          // 0xa0
+    void* split_o;                  // 0xa8 fp16
+    void* split_lse;                // 0xb0 fp32
+    const void* reduce_indptr;      // 0xb8 (not read by the kernel)
+    const void* reduce_partial_map; // 0xc0
+    const void* request_table;      // 0xc8 int4 per request
+    void* counters;                 // 0xd0 64 B per reduce group
+    const float* sinks;             // 0xd8 nullable
+    uint32_t mode;                  // 0xe0 0 last, 1 wait, 2 off
+    uint32_t timeout;               // 0xe4 poll limit, 10 ns ticks
+    uint32_t* status;               // 0xe8 status words (nullable)
+    const void* gate;               // 0xf0 bf16 gate rows (nullable: no epilogue)
+    uint32_t gate_stride;           // 0xf8 bytes between gate rows (token rows of out)
+    float eps;                      // 0xfc RMSNorm epsilon
+};
+static_assert(sizeof(HmPsKernelArgs) == 256, "pa_decode_bf16_hm: HmPsKernelArgs must be 256 B");
+static_assert(offsetof(HmPsKernelArgs, kv_indptr) == 0x88 &&
+                  offsetof(HmPsKernelArgs, kv_indices) == 0x90 &&
+                  offsetof(HmPsKernelArgs, work_indptr) == 0x98 &&
+                  offsetof(HmPsKernelArgs, work_info) == 0xa0 &&
+                  offsetof(HmPsKernelArgs, split_o) == 0xa8 &&
+                  offsetof(HmPsKernelArgs, split_lse) == 0xb0 &&
+                  offsetof(HmPsKernelArgs, reduce_indptr) == 0xb8 &&
+                  offsetof(HmPsKernelArgs, reduce_partial_map) == 0xc0 &&
+                  offsetof(HmPsKernelArgs, request_table) == 0xc8 &&
+                  offsetof(HmPsKernelArgs, counters) == 0xd0 &&
+                  offsetof(HmPsKernelArgs, sinks) == 0xd8 && offsetof(HmPsKernelArgs, mode) == 0xe0 &&
+                  offsetof(HmPsKernelArgs, timeout) == 0xe4 && offsetof(HmPsKernelArgs, status) == 0xe8 &&
+                  offsetof(HmPsKernelArgs, gate) == 0xf0 && offsetof(HmPsKernelArgs, gate_stride) == 0xf8 &&
+                  offsetof(HmPsKernelArgs, eps) == 0xfc,
+              "pa_decode_bf16_hm: HmPsKernelArgs offsets");
+
+constexpr int64_t kMaxPsWorkers     = int64_t(1) << 20;
+constexpr int64_t kMaxPsSplitRows   = int64_t(1) << 24;
+constexpr int64_t kPsCounterBytes   = 64;
+constexpr uint32_t kPsQ8Waves       = 8; // HKV_Q8W of the q8 object
+constexpr uint32_t kPsH2Waves       = 8; // h2: 4 compute waves, the producer, 3 merge waves
+constexpr int64_t kPsH2SlotBytes    = 2 * 64 * (2 * 64 + 16); // one Hkv 2 ring slot (K + V)
+constexpr int64_t kPsStatusWords    = 4;
+constexpr int kPsMaxCluster         = 16;
+// KV layout (pa_decode_bf16_hm_asm): 256-token pages [K: kv_heads x 16 KiB][V: kv_heads x 16 KiB], every head
+// block 4 chunks of 64 tokens x 4 KiB.
+constexpr int kKvPage             = 256;
+constexpr int64_t kKvHeadBytes    = int64_t(kKvPage) * kHeadDim;  // 16384
+constexpr uint32_t kKvChunkStride = uint32_t(kPageSize * kHeadDim); // kernarg 0x50: 4096
+constexpr int kRecordDwords     = 16;                             // kernarg 0x78: 64 B per grid worker
+constexpr int kQ8Slots          = 6; // q8 ring slots (the only validated value)
+
+// Every CU of the device is enabled in the stream's CU mask (a cluster launch on a CU-masked stream
+// may never be dispatched).
+bool stream_all_cus(hipStream_t stream)
+{
+    uint32_t mask[64] = {};
+    if(hipExtStreamGetCUMask(stream, 64, mask) != hipSuccess)
+        return false;
+    int64_t bits = 0;
+    for(uint32_t w : mask)
+        bits += __builtin_popcount(w);
+    return bits >= (int64_t)get_num_cu_func();
+}
+
+// head_major code objects by role (csv knl_name; csv rows with head_major 1). Persistent: main
+// (decode and verify), q8 (Hkv 4 verify), h2 (Hkv 2 verify). Sliding-window verify: swa_plain,
+// swa_rs (row split), swa_rv (row split, 256 VGPRs).
+constexpr const char* kHmMain     = "_ZN5aiter50pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_mtp_msk1_psE";
+constexpr const char* kHmQ8       = "_ZN5aiter55pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_psE";
+constexpr const char* kHmH2       = "_ZN5aiter60pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_kvh2_psE";
+constexpr const char* kHmSwaPlain = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_swaE";
+constexpr const char* kHmSwaRs    = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swaE";
+constexpr const char* kHmSwaRv    = "_ZN5aiter61pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa_v256E";
+
+// A head_major object of the csv for this arch, cached by object path.
+AiterAsmKernel* load_ps_kernel(const std::string& arch_id, const char* knl_name)
+{
+    static SynchronizedCache<std::string_view, AiterAsmKernel> ps_kernels;
+    const auto it = cfg_pa_decode_bf16.find(arch_id + knl_name);
+    AITER_CHECK(it != cfg_pa_decode_bf16.end() && it->second.head_major == 1 &&
+                    it->second.hdim == kHeadDim && it->second.page_size == kKvPage &&
+                    it->second.gqa == kGqa,
+                "pa_decode_bf16_hm: no head_major kernel ", knl_name, " for arch ", arch_id);
+    const pa_decode_bf16Config* cfg = &it->second;
+    const char* name    = cfg->knl_name.c_str();
+    const char* co_name = cfg->co_name.c_str();
+    return &ps_kernels.get_or_create(std::string_view(cfg->co_name),
+                                     [&]() { return AiterAsmKernel(name, co_name); });
+}
+
+// Workgroups of `kernel` resident on the device at once (occupancy per CU x CUs), cached.
+uint32_t resident_workgroups(AiterAsmKernel* kernel, int threads, size_t lds_bytes)
+{
+    static std::mutex lock;
+    static std::map<std::tuple<int, const void*, int, size_t>, uint32_t> cache;
+    int device = 0;
+    HIP_CALL(hipGetDevice(&device));
+    const auto key = std::make_tuple(device, (const void*)kernel, threads, lds_bytes);
+    std::lock_guard<std::mutex> guard(lock);
+    if(auto it = cache.find(key); it != cache.end())
+        return it->second;
+    // AiterAsmKernel registers its function under its (private) AiterAsmKernelFast base.
+    const void* symbol = static_cast<const void*>((AiterAsmKernelFast*)kernel);
+    hipFunction_t function = nullptr;
+    int per_cu             = 0;
+    AITER_CHECK(hipGetFuncBySymbol(&function, symbol) == hipSuccess && function != nullptr,
+                "pa_decode_bf16_hm_asm: cannot resolve the PS kernel");
+    AITER_CHECK(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &per_cu, function, threads, lds_bytes) == hipSuccess,
+                "pa_decode_bf16_hm_asm: occupancy query failed");
+    const uint32_t resident = uint32_t(per_cu) * get_num_cu_func();
+    cache.emplace(key, resident);
+    return resident;
+}
+
+void check_dev_i32(const aiter_tensor_t* t, const char* name, int device, int64_t min_numel)
+{
+    AITER_CHECK(t != nullptr, "pa_decode_bf16_hm_asm: ", name, " must be non-null");
+    AITER_CHECK(t->dtype() == AITER_DTYPE_i32 && t->is_contiguous() && t->device_id == device,
+                "pa_decode_bf16_hm_asm: ", name,
+                " must be a contiguous int32 tensor on the device of Q");
+    AITER_CHECK((int64_t)t->numel() >= min_numel, "pa_decode_bf16_hm_asm: ", name, " needs at least ",
+                min_numel, " elements, got ", t->numel());
+}
+
+// Fused epilogue gate (nullable): bf16 [rows, heads * 64] or [rows, heads, 64] with the head dimension contiguous
+// and any row stride (e.g. a column slice of a fused qkvg projection); 16-byte aligned rows (the kernels read it
+// with b128 loads). Returns the row stride in bytes (0: no gate).
+uint32_t gate_stride_bytes(const char* fn, const aiter_tensor_t* gate, int64_t rows, int64_t heads, int device)
+{
+    if(!gate)
+        return 0;
+    AITER_CHECK(gate->dtype() == AITER_DTYPE_bf16 && gate->device_id == device, fn,
+                ": gate must be a bf16 tensor on the device of Q");
+    const bool d2 = gate->dim() == 2 && gate->size(1) == heads * kHeadDim && gate->stride(1) == 1;
+    const bool d3 = gate->dim() == 3 && gate->size(1) == heads && gate->size(2) == kHeadDim &&
+                    gate->stride(2) == 1 && (gate->stride(1) == kHeadDim || heads == 1);
+    AITER_CHECK((d2 || d3) && gate->size(0) == rows, fn, ": gate must be [", rows, ", ", heads * kHeadDim,
+                "] (or [", rows, ", ", heads, ", 64]) with a contiguous last dimension");
+    const int64_t stride = rows > 1 ? gate->stride(0) * 2 : heads * kHeadDim * 2;
+    AITER_CHECK(stride >= heads * kHeadDim * 2 && stride % 16 == 0 && stride < (int64_t(1) << 24) &&
+                    (reinterpret_cast<uintptr_t>(gate->data_ptr()) & 15) == 0 &&
+                    (rows - 1) * stride + heads * kHeadDim * 2 <= (int64_t(1) << 32),
+                fn, ": gate rows must be 16-byte aligned with a row stride (", stride,
+                " B) of at least one row and below 16 MiB, the whole gate within 4 GiB");
+    return uint32_t(stride);
+}
+
+// The head_major KV cache as K / V views of one [num_pages, 2, kv_heads, 16384] fp8 buffer: K = kv_cache[:, 0],
+// V = kv_cache[:, 1] (V = K + kv_heads 16 KiB, page stride 2 kv_heads 16 KiB, every head block contiguous).
+void check_hm_kv(const char* fn, const aiter_tensor_t* K, const aiter_tensor_t* V, int kv_heads, int device)
+{
+    AITER_CHECK(K && V, fn, ": K/V must be non-null");
+    for(const aiter_tensor_t* t : {K, V})
+        AITER_CHECK(t->dtype() == AITER_DTYPE_fp8 && t->dim() == 3 && t->device_id == device &&
+                        t->size(0) == K->size(0) && t->size(1) == kv_heads && t->size(2) == kKvHeadBytes &&
+                        t->stride(2) == 1 && (kv_heads == 1 || t->stride(1) == kKvHeadBytes) &&
+                        (t->size(0) <= 1 || t->stride(0) == 2 * kv_heads * kKvHeadBytes),
+                    fn, ": K / V must be the views kv_cache[:, 0] / kv_cache[:, 1] of a contiguous fp8 [num_pages, 2, "
+                        "kv_heads (", kv_heads, "), 16384] KV cache on the device of Q");
+    AITER_CHECK(static_cast<const char*>(V->data_ptr()) ==
+                    static_cast<const char*>(K->data_ptr()) + kv_heads * kKvHeadBytes,
+                fn, ": V must be kv_cache[:, 1] of the KV cache whose kv_cache[:, 0] is K");
+}
+
+// ------------------------------------------------------------ host metadata generator (reference)
+namespace hm_host_meta {
+
+struct WorkInfo
+{
+    int32_t batch_idx, partial_qo_loc, qo_start, qo_end, kv_start, kv_end, kv_offset, q_head_range;
+};
+static_assert(sizeof(WorkInfo) == 32, "PaWorkInfo is 8 int32");
+
+// 64-token chunks of each request as kv_indptr positions: request b starts at kv_indptr[b] = 4 x the
+// cumsum of ceil(len / 256) (its own 256-token pages) and ends at hi[b] = kv_indptr[b] + ceil(len / 64).
+// Its query rows only see [lo[b], hi[b]), lo[b] = kv_indptr[b] + max(0, len - q_len - window_left) / 64
+// (row 0's window; kv_indptr[b] without a window). Work items cover [lo[b], hi[b]) and are split at
+// 64-token chunks (an item may start / end inside a page).
+struct Pages
+{
+    std::vector<int32_t> lo, hi, start; // start: kv_indptr[0 .. batch]
+    int64_t total = 0;                  // sum of hi - lo
+};
+
+bool make_pages(const int32_t* lens, int32_t batch, int32_t q_len, int32_t window_left, Pages& p)
+{
+    p.lo.resize(batch);
+    p.hi.resize(batch);
+    p.start.assign(batch + 1, 0);
+    p.total     = 0;
+    int64_t end = 0;
+    for(int32_t b = 0; b < batch; ++b)
+    {
+        if(lens[b] < q_len)
+            return false;
+        const int64_t first =
+            window_left < 0 ? 0
+                            : std::max<int64_t>(0, int64_t(lens[b]) - q_len - window_left) / kPageSize;
+        p.lo[b] = int32_t(end + first);
+        p.hi[b] = int32_t(end + (int64_t(lens[b]) + kPageSize - 1) / kPageSize);
+        end += (int64_t(lens[b]) + kKvPage - 1) / kKvPage * (kKvPage / kPageSize);
+        if(end > INT32_MAX / 2)
+            return false;
+        p.start[b + 1] = int32_t(end);
+        p.total += p.hi[b] - p.lo[b];
+    }
+    return true;
+}
+
+struct Metadata
+{
+    std::vector<int32_t> work_indptr, reduce_indptr, reduce_final_map, reduce_partial_map;
+    std::vector<WorkInfo> work_info;
+    int32_t split_rows = 0;
+};
+
+// aiter's serial generator kn_get_pa_metadata_v1_2 specialised to num_heads_k = 1, GQA 8, causal,
+// uniform q_len, kv_granularity = block_size = 64 over the pages [lo, hi) of every request:
+// identical to get_pa_metadata_v1 when `workers` is the CU count and there is no window.
+void make_serial(const Pages& p, int32_t q_len, int32_t workers, Metadata& meta)
+{
+    const int32_t batch = int32_t(p.lo.size());
+    meta                = Metadata{};
+    meta.work_info.reserve(batch + workers);
+    meta.reduce_partial_map.reserve(batch + workers);
+    const int32_t average = int32_t(p.total / workers), reminder = int32_t(p.total % workers);
+    const int32_t q_head_range = kGqa << 16;
+    meta.work_indptr.assign(workers + 1, 0);
+    meta.reduce_indptr.assign(batch + 1, 0);
+    int32_t cid = 0, num_works = 0, last_reduce = 0, groups = 0;
+    int32_t cur = 0, block = 0, n_split = 0, kv_begin = p.lo[0], kv_end = p.hi[0], partial = 0;
+    auto emit = [&](int32_t consuming, int32_t loc) {
+        WorkInfo w{};
+        w.batch_idx      = cur;
+        w.partial_qo_loc = loc;
+        w.qo_start       = cur * q_len;
+        w.qo_end         = w.qo_start + q_len;
+        w.kv_start       = kv_begin + block;
+        w.kv_end         = std::min(w.kv_start + consuming, kv_end);
+        w.q_head_range   = q_head_range;
+        meta.work_info.push_back(w);
+        ++num_works;
+        return w;
+    };
+    while(cid < workers)
+    {
+        int32_t payload = cid < reminder ? average + 1 : average;
+        while(cur < batch)
+        {
+            const int32_t remain = kv_end - kv_begin - block;
+            if(payload >= remain)
+            {
+                if(n_split > 0)
+                {
+                    const int32_t splits = n_split + 1;
+                    const WorkInfo w     = emit(remain, partial);
+                    meta.reduce_indptr[groups + 1] = last_reduce + splits;
+                    meta.reduce_final_map.push_back(w.qo_start);
+                    meta.reduce_final_map.push_back(w.qo_end);
+                    for(int32_t s = 0; s < splits; ++s)
+                        meta.reduce_partial_map.push_back(partial - (n_split - s) * q_len);
+                    partial += q_len;
+                    last_reduce += splits;
+                    ++groups;
+                }
+                else
+                    emit(remain, -1);
+                payload -= remain;
+                if(++cur < batch)
+                {
+                    kv_begin = p.lo[cur];
+                    kv_end   = p.hi[cur];
+                    block = n_split = 0;
+                }
+            }
+            else
+            {
+                if(payload > 0)
+                {
+                    emit(payload, partial);
+                    partial += q_len;
+                    block += payload;
+                    ++n_split;
+                }
+                break;
+            }
+        }
+        meta.work_indptr[cid + 1] = num_works;
+        ++cid;
+        if(cur == batch)
+            break;
+    }
+    for(int32_t i = cid; i <= workers; ++i)
+        meta.work_indptr[i] = num_works;
+    for(int32_t i = groups; i <= batch; ++i)
+        meta.reduce_indptr[i] = last_reduce;
+    meta.split_rows = partial;
+}
+
+double max_worker_cost(const Metadata& m, double item_pages)
+{
+    double worst = 0;
+    for(size_t w = 0; w + 1 < m.work_indptr.size(); ++w)
+    {
+        double cost = 0;
+        for(int32_t i = m.work_indptr[w]; i < m.work_indptr[w + 1]; ++i)
+            cost += m.work_info[i].kv_end - m.work_info[i].kv_start +
+                    (i > m.work_indptr[w] ? item_pages : 0);
+        worst = std::max(worst, cost);
+    }
+    return worst;
+}
+
+struct Cut
+{
+    int32_t worker, b, start, end;
+};
+
+// Metadata of a fill (cuts in KV order): a request cut into more than one piece is a reduce group.
+void from_cuts(const std::vector<Cut>& cuts, const Pages& p, int32_t q_len, int32_t workers, Metadata& m)
+{
+    const int32_t batch = int32_t(p.lo.size());
+    m                   = Metadata{};
+    m.work_info.reserve(cuts.size());
+    m.work_indptr.assign(workers + 1, 0);
+    m.reduce_indptr.assign(batch + 1, 0);
+    std::vector<int32_t> pieces(batch, 0), locs;
+    for(const Cut& c : cuts)
+        ++pieces[c.b];
+    int32_t partial = 0, group = 0, last_reduce = 0;
+    for(size_t i = 0; i < cuts.size(); ++i)
+    {
+        const Cut& c = cuts[i];
+        WorkInfo w{};
+        w.batch_idx      = c.b;
+        w.qo_start       = c.b * q_len;
+        w.qo_end         = w.qo_start + q_len;
+        w.kv_start       = c.start;
+        w.kv_end         = c.end;
+        w.q_head_range   = kGqa << 16;
+        w.partial_qo_loc = pieces[c.b] > 1 ? partial : -1;
+        if(pieces[c.b] > 1)
+        {
+            locs.push_back(partial);
+            partial += q_len;
+            if(c.end == p.hi[c.b])
+            {
+                m.reduce_final_map.push_back(w.qo_start);
+                m.reduce_final_map.push_back(w.qo_end);
+                m.reduce_partial_map.insert(m.reduce_partial_map.end(), locs.begin(), locs.end());
+                last_reduce += int32_t(locs.size());
+                m.reduce_indptr[++group] = last_reduce;
+                locs.clear();
+            }
+        }
+        m.work_info.push_back(w);
+        m.work_indptr[c.worker + 1] = int32_t(i + 1);
+    }
+    for(int32_t w = 1; w <= workers; ++w)
+        m.work_indptr[w] = std::max(m.work_indptr[w], m.work_indptr[w - 1]);
+    for(int32_t g = group + 1; g <= batch; ++g)
+        m.reduce_indptr[g] = last_reduce;
+    m.split_rows = partial;
+}
+
+// Whole chunks a remaining budget `left` allows.
+inline int64_t whole(double left) { return int64_t(std::floor(left + 1e-9)); }
+
+// Bisection of the budget: 48 halvings of (lo, hi] in double precision (fill(hi) must succeed), then
+// the fill that records the cuts with the final budget. The GPU generator reproduces this bit for bit,
+// including budgets just below an integer where floor(budget - S + 1e-9) rounds differently per S.
+template <class Fill>
+void fill_min_budget(Fill&& fill, double lo, double hi)
+{
+    for(int it = 0; it < 48; ++it)
+    {
+        const double mid = 0.5 * (lo + hi);
+        (fill(mid, false) ? hi : lo) = mid;
+    }
+    fill(hi, true);
+}
+
+// Cost-aware fill: greedy (workers in KV order, requests cut where a worker's cost cap ends,
+// item_pages charged per extra item) with the smallest feasible cap; the serial metadata is kept
+// unless this lowers the worst worker cost. Returns true if the cost-aware metadata was chosen.
+bool make_balanced(const Pages& p, int32_t q_len, int32_t workers, double item_pages, Metadata& meta)
+{
+    if(item_pages <= 0)
+        return false;
+    const int32_t batch = int32_t(p.lo.size());
+    std::vector<Cut> cuts;
+    cuts.reserve(batch + workers);
+    auto fill = [&](auto budget, bool record) {
+        using T = decltype(budget);
+        const T charge = T(item_pages);
+        cuts.clear();
+        int32_t b = 0, at = p.lo[0];
+        for(int32_t w = 0; w < workers && b < batch; ++w)
+        {
+            T left     = budget;
+            bool first = true;
+            while(b < batch)
+            {
+                if(!first)
+                    left -= charge;
+                const int32_t take = int32_t(std::min<int64_t>(p.hi[b] - at, whole(left)));
+                if(take <= 0)
+                    break;
+                if(record)
+                    cuts.push_back({w, b, at, at + take});
+                left -= take;
+                at += take;
+                first = false;
+                if(at < p.hi[b])
+                    break;
+                if(++b < batch)
+                    at = p.lo[b];
+            }
+        }
+        return b == batch;
+    };
+    const double pages = double(p.total), hi = pages / workers + item_pages * batch + 2;
+    if(!fill(hi, false))
+        return false;
+    fill_min_budget(fill, pages / workers, hi);
+    Metadata cost;
+    from_cuts(cuts, p, q_len, workers, cost);
+    if(max_worker_cost(cost, item_pages) < max_worker_cost(meta, item_pages))
+    {
+        meta = std::move(cost);
+        return true;
+    }
+    return false;
+}
+
+// Pair-aware cost-aware fill for the h2 object: workers (2g, 2g + 1) run in lockstep, so an extra
+// item of a worker costs item_pages in its half and stall_pages in both (the partner's budget shrinks
+// by stall_pages per extra item of the other half; three refills settle a pair). Always replaces the
+// serial metadata (returns true).
+bool make_h2(const Pages& p,
+             int32_t q_len,
+             int32_t workers,
+             double item_pages,
+             double stall_pages,
+             Metadata& meta)
+{
+    const int32_t batch = int32_t(p.lo.size());
+    std::vector<Cut> cuts;
+    cuts.reserve(batch + workers);
+    int32_t b = 0, at = 0;
+    auto fill = [&](auto budget, bool record) {
+        using T = decltype(budget);
+        const T charge = T(item_pages + stall_pages), stall = T(stall_pages);
+        auto half      = [&](int32_t w, T left) {
+            int extras = 0;
+            bool first = true;
+            while(b < batch)
+            {
+                if(!first)
+                    left -= charge;
+                const int32_t take = int32_t(std::min<int64_t>(p.hi[b] - at, whole(left)));
+                if(take <= 0)
+                    break;
+                if(record)
+                    cuts.push_back({w, b, at, at + take});
+                left -= take;
+                at += take;
+                extras += !first;
+                first = false;
+                if(at < p.hi[b])
+                    break;
+                if(++b < batch)
+                    at = p.lo[b];
+            }
+            return extras;
+        };
+        cuts.clear();
+        b  = 0;
+        at = p.lo[0];
+        for(int32_t w = 0; w < workers && b < batch; w += 2)
+        {
+            const int32_t b0 = b, at0 = at;
+            const size_t n0  = cuts.size();
+            int assumed      = 0;
+            for(int it = 0; it < 3; ++it)
+            {
+                b  = b0;
+                at = at0;
+                cuts.resize(n0);
+                const int ea = half(w, budget - stall * assumed);
+                const int eb = w + 1 < workers ? half(w + 1, budget - stall * ea) : 0;
+                if(eb == assumed)
+                    break;
+                assumed = eb;
+            }
+        }
+        return b == batch;
+    };
+    const double pages = double(p.total);
+    const double hi    = pages / workers + (item_pages + 2 * stall_pages) * batch + 2;
+    if(!fill(hi, false))
+        return false;
+    fill_min_budget(fill, pages / workers, hi);
+    from_cuts(cuts, p, q_len, workers, meta);
+    return true;
+}
+
+} // namespace hm_host_meta
+
+} // namespace
+
+namespace {
+
+// Metadata buffer of the persistent kernels (int32 offsets, every array 64-byte aligned; Python mirrors it in
+// _pa_hm_layout) for the capacities max_batch = Bc and grid_workers = G:
+//   work_indptr [G + 1]: the metadata workers, then empty workers (= the last value: padding of a cluster
+//   launch's grid, or a grid sized for more workers than this metadata uses),
+//   work_info [Bc + G, 8], reduce_indptr [Bc + 1], reduce_final_map [Bc, 2], reduce_partial_map [Bc + G],
+//   request_table [Bc, 4] = {group (-1: direct), pieces n, reduce_indptr[group], mergers p},
+//   records [G, 16]: the q8 object's first-item record of every grid worker w (kernarg 0x78):
+//   {work_info[work_indptr[w]] (8), work_indptr[w], work_indptr[w + 1], kv_indptr[b], context_lens[b], 0 x 4}
+//   (a worker without items: dwords 8 / 9 only),
+//   kv_indptr [Bc + 1]: 64-token chunks, 4 x the cumsum of ceil(context_lens / 256) (the kernel's kv_indptr, 0x88),
+//   info [32]: {status, split rows, items, groups, largest items per worker, 1 if the cost-aware fill was chosen,
+//   ...} (written by both generators; the GPU generator's status != 0 means it wrote an empty schedule).
+struct MetaLayout
+{
+    int64_t work_indptr, work_info, reduce_indptr, reduce_final_map, reduce_partial_map, request_table,
+        records, kv_indptr, info, total;
+};
+constexpr int64_t kMetaInfoWords = 32;
+MetaLayout meta_layout(int64_t max_batch, int64_t grid_workers)
+{
+    auto up             = [](int64_t x) { return (x + 15) / 16 * 16; };
+    const int64_t cap   = max_batch + grid_workers;
+    MetaLayout l{};
+    int64_t o            = 0;
+    l.work_indptr        = o;
+    o                    = up(o + grid_workers + 1);
+    l.work_info          = o;
+    o                    = up(o + 8 * cap);
+    l.reduce_indptr      = o;
+    o                    = up(o + max_batch + 1);
+    l.reduce_final_map   = o;
+    o                    = up(o + 2 * max_batch);
+    l.reduce_partial_map = o;
+    o                    = up(o + cap);
+    l.request_table      = o;
+    o                    = up(o + 4 * max_batch);
+    l.records            = o;
+    o                    = up(o + kRecordDwords * grid_workers);
+    l.kv_indptr          = o;
+    o                    = up(o + max_batch + 1);
+    l.info               = o;
+    l.total              = o + kMetaInfoWords;
+    return l;
+}
+
+} // namespace
+
+// Host metadata generator (reference): fills `staging` (contiguous int32 CPU tensor, pinned) in the layout
+// meta_layout(max_batch, grid_workers) and copies it to `dst` (int32 device tensor of the same size) with one
+// hipMemcpyAsync on the stream; no device allocation. Each call first waits (one event per staging buffer) for
+// the previous copy out of the same buffer, so the host never overwrites data still being copied. Unused tails
+// are zero (reduce_indptr / kv_indptr: entries past batch repeat the last value).
+// context_lens: CPU [batch <= Bc] KV lengths incl. the q_len new tokens (>= q_len).
+// window_left >= 0: items cover only the chunks the query rows can see (see Pages); the launch must use
+// the same window_left. -1: whole contexts.
+// info [>= 9] (CPU) = {work items, split rows, reduce groups, partial-map entries, largest group,
+//               wait mode possible (every group has a merger and no worker has more than one
+//               split item before its last item), largest items per worker,
+//               1 if the cost-aware fill was chosen (0: aiter's serial metadata), pages covered}.
+// item_pages <= 0: aiter's get_pa_metadata_v1 split. stall_pages > 0 (with item_pages > 0): the
+// pair-aware fill for the h2 object.
+AITER_CTYPES_DEFINE_ENTRYPOINT(
+    pa_decode_bf16_hm_metadata,
+    (aiter_tensor_t* dst,
+     aiter_tensor_t* context_lens,
+     aiter_tensor_t* staging,
+     aiter_tensor_t* info,
+     int q_len,
+     int window_left,
+     int workers,
+     int max_batch,
+     int grid_workers,
+     float item_pages,
+     float stall_pages,
+     int kv_heads,
+     hipStream_t stream),
+    (dst, context_lens, staging, info, q_len, window_left, workers, max_batch, grid_workers,
+     item_pages, stall_pages, kv_heads, stream))
+{
+    constexpr const char* fn = "pa_decode_bf16_hm_metadata";
+    const aiter_tensor_t* host[] = {context_lens, staging, info};
+    for(const aiter_tensor_t* t : host)
+        AITER_CHECK(t && t->is_cpu() && t->dtype() == AITER_DTYPE_i32 && t->is_contiguous(), fn,
+                    ": context_lens / staging / info must be contiguous int32 CPU tensors");
+    const int64_t batch = context_lens->numel();
+    AITER_CHECK(q_len == 1 || q_len == 8, fn, ": q_len must be 1 or 8, got ", q_len);
+    AITER_CHECK(window_left >= -1, fn, ": window_left must be >= -1, got ", window_left);
+    AITER_CHECK(batch >= 1 && batch <= max_batch && max_batch <= INT32_MAX / 16, fn, ": bad batch ",
+                batch, " (max_batch ", max_batch, ")");
+    AITER_CHECK(workers >= 1 && workers <= grid_workers && grid_workers <= kMaxPsWorkers, fn,
+                ": need 1 <= workers <= grid_workers <= ", kMaxPsWorkers, ", got ", workers, " / ",
+                grid_workers);
+    const MetaLayout L  = meta_layout(max_batch, grid_workers);
+    const int64_t total = L.total;
+    AITER_CHECK((int64_t)staging->numel() == total && info->numel() >= 9, fn, ": staging must hold ",
+                total, " int32 and info 9");
+    AITER_CHECK(dst && !dst->is_cpu() && dst->dtype() == AITER_DTYPE_i32 && dst->is_contiguous() &&
+                    (int64_t)dst->numel() == total,
+                fn, ": dst must be a contiguous int32 device tensor like staging");
+
+    HipDeviceGuard device_guard{dst->device_id};
+    hipEvent_t copied = nullptr;
+    {
+        static std::mutex lock;
+        static std::map<std::pair<int, const void*>, hipEvent_t> events;
+        std::lock_guard<std::mutex> guard(lock);
+        hipEvent_t& e = events[{dst->device_id, staging->data_ptr()}];
+        if(!e)
+            HIP_CALL(hipEventCreateWithFlags(&e, hipEventDisableTiming));
+        copied = e;
+    }
+    HIP_CALL(hipEventSynchronize(copied)); // the previous copy out of `staging` has finished
+
+    hm_host_meta::Pages pages;
+    AITER_CHECK(hm_host_meta::make_pages(static_cast<const int32_t*>(context_lens->data_ptr()),
+                                    int32_t(batch), q_len, window_left, pages),
+                fn, ": every context length must be >= q_len (and the total < 2^30 pages)");
+    hm_host_meta::Metadata m;
+    AITER_CHECK(kv_heads == 2 || kv_heads == 4, fn, ": kv_heads must be 2 or 4, got ", kv_heads);
+    hm_host_meta::make_serial(pages, q_len, workers, m);
+    const bool balanced = item_pages > 0 && stall_pages > 0
+                              ? hm_host_meta::make_h2(pages, q_len, workers, item_pages, stall_pages, m)
+                              : hm_host_meta::make_balanced(pages, q_len, workers, item_pages, m);
+    // at most two split items per worker (its first and its last): the split buffers' capacity
+    AITER_CHECK((int64_t)m.work_info.size() <= batch + workers &&
+                    (int64_t)m.reduce_partial_map.size() <= batch + workers &&
+                    m.split_rows <= 2 * int64_t(q_len) * workers,
+                fn, ": internal metadata bound exceeded");
+
+    // Reduce group of each request, mergers (a group's pieces that are their worker's last item).
+    const int64_t groups = (int64_t)m.reduce_final_map.size() / 2;
+    std::vector<int32_t> group_of(batch, -1), mergers(groups, 0);
+    for(int64_t g = 0; g < groups; ++g)
+        if(m.reduce_indptr[g + 1] > m.reduce_indptr[g])
+            group_of[m.reduce_final_map[2 * g] / q_len] = int32_t(g);
+    int32_t max_items = 0, max_deferred = 0;
+    for(int32_t w = 0; w < workers; ++w)
+    {
+        max_items = std::max(max_items, m.work_indptr[w + 1] - m.work_indptr[w]);
+        int32_t deferred = 0; // split items before the worker's last item (wait mode allows one)
+        for(int32_t i = m.work_indptr[w]; i + 1 < m.work_indptr[w + 1]; ++i)
+            deferred += m.work_info[i].partial_qo_loc >= 0;
+        max_deferred = std::max(max_deferred, deferred);
+        const int32_t last = m.work_indptr[w + 1] - 1;
+        if(last >= m.work_indptr[w] && m.work_info[last].partial_qo_loc >= 0)
+            ++mergers[group_of[m.work_info[last].batch_idx]];
+    }
+    int32_t max_pieces = 0, all_mergers = 1;
+    for(int64_t g = 0; g < groups; ++g)
+    {
+        max_pieces = std::max(max_pieces, m.reduce_indptr[g + 1] - m.reduce_indptr[g]);
+        all_mergers &= mergers[g] > 0;
+    }
+
+    int32_t* w_indptr = static_cast<int32_t*>(staging->data_ptr());
+    int32_t* w_info   = w_indptr + L.work_info;
+    int32_t* r_indptr = w_indptr + L.reduce_indptr;
+    int32_t* f_map    = w_indptr + L.reduce_final_map;
+    int32_t* p_map    = w_indptr + L.reduce_partial_map;
+    int32_t* table    = w_indptr + L.request_table;
+    std::memset(w_indptr, 0, total * sizeof(int32_t));
+    std::memcpy(w_indptr, m.work_indptr.data(), (workers + 1) * sizeof(int32_t));
+    std::fill(w_indptr + workers + 1, w_indptr + grid_workers + 1, m.work_indptr[workers]);
+    std::memcpy(w_info, m.work_info.data(), m.work_info.size() * sizeof(hm_host_meta::WorkInfo));
+    std::memcpy(r_indptr, m.reduce_indptr.data(), (batch + 1) * sizeof(int32_t));
+    std::fill(r_indptr + batch + 1, r_indptr + max_batch + 1, m.reduce_indptr[batch]);
+    std::memcpy(f_map, m.reduce_final_map.data(), m.reduce_final_map.size() * sizeof(int32_t));
+    std::memcpy(p_map, m.reduce_partial_map.data(), m.reduce_partial_map.size() * sizeof(int32_t));
+    for(int64_t b = 0; b < batch; ++b)
+    {
+        const int32_t g = group_of[b];
+        table[4 * b]    = g;
+        if(g < 0)
+            continue;
+        table[4 * b + 1] = m.reduce_indptr[g + 1] - m.reduce_indptr[g];
+        table[4 * b + 2] = m.reduce_indptr[g];
+        table[4 * b + 3] = mergers[g];
+    }
+    int32_t* out = static_cast<int32_t*>(info->data_ptr());
+    out[0]       = int32_t(m.work_info.size());
+    out[1]       = m.split_rows;
+    out[2]       = int32_t(groups);
+    out[3]       = int32_t(m.reduce_partial_map.size());
+    out[4]       = max_pieces;
+    out[5]       = all_mergers && max_deferred <= 1;
+    out[6]       = max_items;
+    out[7]       = balanced ? 1 : 0;
+    out[8]       = int32_t(pages.total);
+    int32_t* dev_info = w_indptr + L.info; // the device copy of the GPU generator's info words
+    dev_info[1]       = m.split_rows;
+    dev_info[2]       = int32_t(m.work_info.size());
+    dev_info[3]       = int32_t(groups);
+    dev_info[4]       = max_items;
+    dev_info[5]       = balanced ? 1 : 0;
+    {
+        const int32_t* lens = static_cast<const int32_t*>(context_lens->data_ptr());
+        int32_t* records    = w_indptr + L.records;
+        for(int64_t w = 0; w < grid_workers; ++w)
+        {
+            int32_t* d        = records + kRecordDwords * w;
+            const int32_t one = w_indptr[w];
+            d[8]              = one;
+            d[9]              = w_indptr[w + 1];
+            if(d[9] <= one)
+                continue;
+            const hm_host_meta::WorkInfo& item = m.work_info[one];
+            std::memcpy(d, &item, sizeof(item));
+            d[10] = pages.start[item.batch_idx];
+            d[11] = lens[item.batch_idx];
+        }
+        int32_t* kv_indptr = w_indptr + L.kv_indptr;
+        std::memcpy(kv_indptr, pages.start.data(), (batch + 1) * sizeof(int32_t));
+        std::fill(kv_indptr + batch + 1, kv_indptr + max_batch + 1, pages.start[batch]);
+    }
+
+    HIP_CALL(hipMemcpyAsync(dst->data_ptr(), w_indptr, total * sizeof(int32_t),
+                            hipMemcpyHostToDevice, stream));
+    HIP_CALL(hipEventRecord(copied, stream));
+    return 0;
+}
+
+// GPU metadata (pa_decode_bf16_ps_meta::meta_kernel, one workgroup of 256 threads): the host generator's tables for
+// stall_pages 0, computed from context_lens on the device into `dst` (layout meta_layout(max_batch, grid_workers)).
+// No host work, no allocation, no sync: capture it in a CUDA graph (or launch it before the graph) once per step;
+// every PA launch of the step reads the same tables.
+//   context_lens : device int32 [capacity <= max_batch]; the first entry <= 0 ends the batch (CUDA-graph padding
+//                  with zero lengths), num_requests (nullable device int32 [1]) bounds it too. Every length of the
+//                  batch must be >= q_len (else: an empty schedule, info[0] != 0).
+//   workers      : metadata workers; the grid is grid_workers = round_up(workers, pad) (pad = cluster size).
+//   item_pages   : integral charge per extra item (16 verify, 12 decode; <= 0: aiter's serial generator only).
+//   row_stride   : 0: kv_indptr = 4 x cumsum(ceil(len / 256)) (flattened page table, like the host generator);
+//                  > 0: kv_indptr[b] = 4 b row_stride (kv_indices is a [capacity, row_stride] block table;
+//                  a request above row_stride pages gives an empty schedule, status 1).
+// info (device, dst[info..]): {status (0 ok; else the kernel wrote an empty schedule: 1 bad lengths / arguments,
+// 4 capacity), split rows, items, groups, largest items per worker, cost-aware fill chosen, K*, flags, clocks}.
+AITER_CTYPES_DEFINE_ENTRYPOINT(
+    pa_decode_bf16_hm_metadata_gpu,
+    (aiter_tensor_t* dst,
+     aiter_tensor_t* context_lens,
+     aiter_tensor_t* num_requests,
+     int q_len,
+     int window_left,
+     int workers,
+     int pad,
+     int max_batch,
+     int grid_workers,
+     float item_pages,
+     int row_stride,
+     hipStream_t stream),
+    (dst, context_lens, num_requests, q_len, window_left, workers, pad, max_batch, grid_workers, item_pages,
+     row_stride, stream))
+{
+    namespace pm             = pa_decode_bf16_ps_meta;
+    constexpr const char* fn = "pa_decode_bf16_hm_metadata_gpu";
+    AITER_CHECK(dst && !dst->is_cpu() && dst->dtype() == AITER_DTYPE_i32 && dst->is_contiguous(), fn,
+                ": dst must be a contiguous int32 device tensor");
+    const int device = dst->device_id;
+    check_dev_i32(context_lens, "context_lens", device, 1);
+    if(num_requests)
+        check_dev_i32(num_requests, "num_requests", device, 1);
+    const int64_t capacity = context_lens->numel();
+    pad                    = pad > 1 ? pad : 1;
+    AITER_CHECK(q_len == 1 || q_len == 8, fn, ": q_len must be 1 or 8, got ", q_len);
+    AITER_CHECK(window_left >= -1, fn, ": window_left must be >= -1, got ", window_left);
+    AITER_CHECK(capacity <= max_batch && max_batch <= pm::kMaxBatch, fn, ": context_lens holds ", capacity,
+                " requests, max_batch ", max_batch, " (at most ", pm::kMaxBatch, ")");
+    AITER_CHECK(workers >= 1 && (workers + pad - 1) / pad * pad == grid_workers &&
+                    grid_workers <= pm::kMaxWorkers,
+                fn, ": need grid_workers = round_up(workers, pad) <= ", pm::kMaxWorkers, ", got ", workers,
+                " / ", pad, " / ", grid_workers);
+    AITER_CHECK(item_pages <= 0 || (item_pages == std::floor(item_pages) && item_pages < (1 << 20)), fn,
+                ": item_pages must be integral (or <= 0), got ", item_pages);
+    AITER_CHECK(row_stride >= 0, fn, ": row_stride must be >= 0");
+    // kv_indptr[b] = 4 b row_stride is an int32 chunk index
+    AITER_CHECK(int64_t(kKvPage / kPageSize) * max_batch * row_stride <= INT32_MAX, fn,
+                ": 4 * max_batch * row_stride must fit in int32, got ", max_batch, " x ", row_stride);
+    const MetaLayout L = meta_layout(max_batch, grid_workers);
+    AITER_CHECK((int64_t)dst->numel() == L.total, fn, ": dst must hold ", L.total, " int32");
+
+    HipDeviceGuard device_guard{device};
+    {
+        static std::mutex lock;
+        static std::vector<int> ready;
+        std::lock_guard<std::mutex> guard(lock);
+        if(std::find(ready.begin(), ready.end(), device) == ready.end())
+        {
+            HIP_CALL(hipFuncSetAttribute(reinterpret_cast<const void*>(pm::meta_kernel),
+                                         hipFuncAttributeMaxDynamicSharedMemorySize,
+                                         int(pm::lds_bytes())));
+            ready.push_back(device);
+        }
+    }
+    int32_t* base = static_cast<int32_t*>(dst->data_ptr());
+    pm::Args a{};
+    a.context_lens       = static_cast<const int32_t*>(context_lens->data_ptr());
+    a.batch_dev          = num_requests ? static_cast<const int32_t*>(num_requests->data_ptr()) : nullptr;
+    a.batch              = int32_t(capacity);
+    a.q_len              = q_len;
+    a.workers            = workers;
+    a.pad                = pad;
+    a.gqa                = kGqa;
+    a.chunks             = kKvPage / kPageSize;
+    a.row_stride         = row_stride;
+    a.cap_items          = int32_t(max_batch + grid_workers);
+    a.window_left        = window_left;
+    a.item_pages         = item_pages > 0 ? double(item_pages) : 0.0;
+    a.kv_indptr          = base + L.kv_indptr;
+    a.work_indptr        = base + L.work_indptr;
+    a.work_info          = base + L.work_info;
+    a.reduce_indptr      = base + L.reduce_indptr;
+    a.reduce_final_map   = base + L.reduce_final_map;
+    a.reduce_partial_map = base + L.reduce_partial_map;
+    a.request_table      = base + L.request_table;
+    a.records            = base + L.records;
+    a.info               = base + L.info;
+    hipLaunchKernelGGL(pm::meta_kernel, dim3(1), dim3(pm::kThreads), uint32_t(pm::lds_bytes()), stream,
+                       a.context_lens, a);
+    HIP_CALL(hipGetLastError());
+    return 0;
+}
+
+namespace {
+
+// Checks of everything but the KV cache; returns {requests (context_lens.numel()), workers, split_rows}.
+struct PsShape
+{
+    int64_t batch, workers, split_rows;
+};
+PsShape ps_check(const char* fn,
+                 const aiter_tensor_t* Q,
+                 const aiter_tensor_t* context_lens,
+                 const aiter_tensor_t* kv_indptr,
+                 const aiter_tensor_t* kv_indices,
+                 const aiter_tensor_t* work_indptr,
+                 const aiter_tensor_t* work_info,
+                 const aiter_tensor_t* split_o,
+                 const aiter_tensor_t* split_lse,
+                 const aiter_tensor_t* reduce_indptr,
+                 const aiter_tensor_t* reduce_partial_map,
+                 const aiter_tensor_t* request_table,
+                 const aiter_tensor_t* counters,
+                 const aiter_tensor_t* out,
+                 const aiter_tensor_t* sinks,
+                 const aiter_tensor_t* status,
+                 int q_len,
+                 int kv_heads,
+                 int window_left,
+                 int ring_slots,
+                 int pipe,
+                 int fuse_mode,
+                 int use_q8,
+                 int timeout_us,
+                 int use_h2,
+                 int h2_slots,
+                 int cluster,
+                 const float (&scales)[4])
+{
+    const int device = Q->device_id;
+    AITER_CHECK(q_len == 1 || q_len == 8, fn, ": q_len must be 1 or 8, got ", q_len);
+    AITER_CHECK(kv_heads == 2 || kv_heads == 4, fn, ": kv_heads must be 2 or 4, got ", kv_heads);
+    AITER_CHECK(window_left == -1 || window_left == 2047, fn,
+                ": window_left must be -1 or 2047, got ", window_left);
+    AITER_CHECK(ring_slots >= 3 && ring_slots <= 8, fn, ": ring_slots must be in [3, 8], got ",
+                ring_slots);
+    for(const float sc : scales)
+        AITER_CHECK(std::isfinite(sc) && sc >= 0.0f, fn,
+                    ": scales must be finite and > 0 (0 = default), got ", sc);
+    AITER_CHECK(pipe >= -1 && pipe <= 1 && use_q8 >= -1 && use_q8 <= 1 && fuse_mode >= 0 &&
+                    fuse_mode <= 2 && timeout_us > 0 && timeout_us <= 40000000 && use_h2 >= -1 &&
+                    use_h2 <= 0 && (h2_slots == 0 || (h2_slots >= 3 && h2_slots <= 8)) &&
+                    cluster >= 0 && cluster <= kPsMaxCluster,
+                fn, ": bad pipe / use_q8 / fuse_mode / timeout_us / use_h2 / h2_slots / cluster");
+    AITER_CHECK(Q->dtype() == AITER_DTYPE_fp8 && Q->dim() == 3 && Q->is_contiguous(), fn,
+                ": Q must be contiguous fp8 3-D");
+    AITER_CHECK(out->device_id == device, fn, ": Q/out must be on the same device");
+    const int64_t heads = int64_t(kv_heads) * kGqa;
+    AITER_CHECK(Q->size(1) == heads && Q->size(2) == kHeadDim, fn,
+                ": Q must be [batch * q_len, kv_heads * 8, 64]");
+    AITER_CHECK(out->dtype() == AITER_DTYPE_bf16 && out->dim() == 3 && out->is_contiguous() &&
+                    out->size(0) == Q->size(0) && out->size(1) == heads &&
+                    out->size(2) == kHeadDim,
+                fn, ": out must be contiguous bf16 with Q's shape");
+
+    check_dev_i32(context_lens, "context_lens", device, 1);
+    const int64_t batch = context_lens->numel();
+    AITER_CHECK(Q->size(0) == batch * q_len, fn, ": Q rows must be context_lens.numel() * q_len");
+    check_dev_i32(kv_indptr, "kv_indptr", device, batch + 1);
+    check_dev_i32(kv_indices, "kv_indices", device, 1);
+    check_dev_i32(work_indptr, "work_indptr", device, 2);
+    check_dev_i32(work_info, "work_info", device, 8);
+    AITER_CHECK(work_info->dim() == 2 && work_info->size(1) == 8, fn,
+                ": work_info must be [num_work, 8]");
+    check_dev_i32(reduce_indptr, "reduce_indptr", device, 2);
+    check_dev_i32(reduce_partial_map, "reduce_partial_map", device, 1);
+    check_dev_i32(request_table, "request_table", device, 4 * batch);
+    const int64_t workers = (int64_t)work_indptr->numel() - 1;
+    AITER_CHECK(workers <= kMaxPsWorkers, fn, ": at most ", kMaxPsWorkers, " workers");
+
+    AITER_CHECK(split_o && split_lse, fn, ": split_o and split_lse must be non-null");
+    AITER_CHECK(split_o->dtype() == AITER_DTYPE_fp16 && split_lse->dtype() == AITER_DTYPE_fp32 &&
+                    split_o->is_contiguous() && split_lse->is_contiguous() &&
+                    split_o->device_id == device && split_lse->device_id == device,
+                fn, ": split_o must be contiguous fp16 and split_lse fp32, on the device of Q");
+    AITER_CHECK(split_o->dim() == 3 && split_lse->dim() == 2 && split_o->size(1) == heads &&
+                    split_o->size(2) == kHeadDim && split_lse->size(0) == split_o->size(0) &&
+                    split_lse->size(1) == heads,
+                fn, ": split_o must be [split_rows, ", heads, ", 64] and split_lse [split_rows, ",
+                heads, "]");
+    const int64_t split_rows = split_o->size(0);
+    AITER_CHECK(split_rows >= 1 && split_rows < kMaxPsSplitRows, fn,
+                ": split_rows must be in [1, ", kMaxPsSplitRows, ")");
+    // fp32-sized split rows must fit in 2 GiB (32-bit offsets).
+    AITER_CHECK(split_rows * heads * kHeadDim * 4 <= (int64_t(1) << 31), fn,
+                ": split buffers exceed the 2 GiB limit; use fewer workers or a smaller batch");
+    AITER_CHECK(counters && counters->is_contiguous() && counters->device_id == device, fn,
+                ": counters must be a contiguous tensor on the device of Q");
+    AITER_CHECK((int64_t)(counters->numel() * counters->element_size()) >=
+                    kPsCounterBytes * batch,
+                fn, ": counters need 64 bytes per request (", kPsCounterBytes * batch, " B)");
+    if(sinks)
+        AITER_CHECK(sinks->dtype() == AITER_DTYPE_fp32 && sinks->is_contiguous() &&
+                        (int64_t)sinks->numel() == heads && sinks->device_id == device,
+                    fn, ": sinks must be contiguous fp32 [kv_heads * 8] on the device of Q");
+    if(status)
+        check_dev_i32(status, "status", device, kPsStatusWords);
+    return {batch, workers, split_rows};
+}
+
+// Object choice, schedule-dependent kernel arguments and the launch. `args`
+// holds every pointer / stride / scale. Objects: main, q8 and h2 (kHmMain / kHmQ8 / kHmH2;
+// q8_slots: the q8 object's ring). Returns the launch code of pa_decode_bf16_hm_asm.
+int ps_launch(const std::string& arch_id,
+              HmPsKernelArgs& args,
+              int64_t workers,
+              int64_t split_rows,
+              int q_len,
+              int kv_heads,
+              int ring_slots,
+              int q8_slots,
+              int pipe,
+              int fuse_mode,
+              int use_q8,
+              int timeout_us,
+              int use_h2,
+              int h2_slots,
+              int cluster,
+              hipStream_t stream)
+{
+    const int64_t cus     = (int64_t)get_num_cu_func();
+    const bool pipelined  = q_len > 1 && (pipe >= 0 ? pipe != 0 : workers <= cus);
+    const bool q8         = kv_heads == 4 && q_len == 8 && (use_q8 >= 0 ? use_q8 != 0 : pipelined);
+    const int threads     = q8 ? int(32 * kPsQ8Waves) : 32 * q_len * kv_heads / 2;
+    const int slots       = q8 && q8_slots ? q8_slots : ring_slots;
+    const size_t lds_bytes = size_t(slots) * 2 * kPageSize * (kv_heads * kHeadDim + 16);
+    AiterAsmKernel* kernel = load_ps_kernel(arch_id, q8 ? kHmQ8 : kHmMain);
+    uint32_t mode          = uint32_t(fuse_mode);
+    if(mode == 1 && workers > (int64_t)resident_workgroups(kernel, threads, lds_bytes))
+        mode = 0;
+    // h2 object (Hkv 2 verify): wait mode only (the main object runs last-arrival mode), its
+    // ceil(workers / 2) workgroups resident; a requested wait mode the main object could not keep
+    // (2 workgroups per CU not all resident) stays wait on the h2 object.
+    const int h2_ring       = h2_slots ? h2_slots : 5;
+    const size_t h2_lds     = size_t(2) * h2_ring * kPsH2SlotBytes + 576;
+    const int64_t h2_groups = (workers + 1) / 2;
+    bool h2                 = false;
+    AiterAsmKernel* h2_kernel = nullptr;
+    if(use_h2 != 0 && kv_heads == 2 && q_len == 8 && workers > 0 &&
+       (fuse_mode == 1 || fuse_mode == 2 || split_rows <= 1))
+    {
+        h2_kernel = load_ps_kernel(arch_id, kHmH2);
+        h2 = h2_groups <= (int64_t)resident_workgroups(h2_kernel, int(32 * kPsH2Waves), h2_lds);
+    }
+    if(h2)
+    {
+        kernel = h2_kernel;
+        mode   = fuse_mode == 2 ? 2u : 1u;
+    }
+    int64_t grid = h2 ? h2_groups : workers;
+    int C        = cluster > 1 ? cluster : 0;
+#ifndef AITER_ENABLE_CLUSTER_LAUNCH
+    C = 0; // this build has no cluster launch: plain launches (the kernels handle both)
+#endif
+    if(C && h2)
+    {
+        const int64_t padded = (grid + C - 1) / C * C;
+        if(padded <= (int64_t)resident_workgroups(h2_kernel, int(32 * kPsH2Waves), h2_lds))
+            grid = padded;
+    }
+    if(C && (grid % C || !stream_all_cus(stream)))
+        C = 0;
+
+    HmKernelArgs& a      = args.base;
+    a.table_stride     = 0u;
+    a.ring_slots       = h2 ? (uint32_t)h2_ring : (uint32_t)slots;
+    a.reserved_stride  = h2 || q8 || pipelined ? 1u : 0u; // kernarg 0x70: pipelined verify
+    a.log2_splits      = h2 ? (uint32_t)workers : 0u;   // 0x74: the h2 object's metadata workers
+    args.mode          = mode;
+    args.timeout       = (uint32_t)timeout_us * 100;
+    size_t arg_size    = sizeof(args);
+
+    if(workers > 0)
+    {
+        const int block = h2 ? int(32 * kPsH2Waves) : threads;
+        AiterAsmKernelArgs launch{&args, &arg_size, (int)grid, 1, 1, block, 1, 1, stream};
+        launch.smem = (unsigned int)(h2 ? h2_lds : lds_bytes);
+        if(C)
+            launch.cluster_x = C;
+        kernel->launch_kernel(launch);
+    }
+    return int(mode) | (!h2 && q8 ? 4 : 0) | (h2 ? 8 : 0) | (C << 8);
+}
+
+// Kernel arguments of the metadata / output / reduce tensors.
+void ps_fill_args(HmPsKernelArgs& args,
+                  const aiter_tensor_t* Q,
+                  const aiter_tensor_t* context_lens,
+                  const aiter_tensor_t* kv_indptr,
+                  const aiter_tensor_t* kv_indices,
+                  const aiter_tensor_t* work_indptr,
+                  const aiter_tensor_t* work_info,
+                  const aiter_tensor_t* split_o,
+                  const aiter_tensor_t* split_lse,
+                  const aiter_tensor_t* reduce_indptr,
+                  const aiter_tensor_t* reduce_partial_map,
+                  const aiter_tensor_t* request_table,
+                  const aiter_tensor_t* counters,
+                  const aiter_tensor_t* out,
+                  const aiter_tensor_t* sinks,
+                  const aiter_tensor_t* status,
+                  int q_len,
+                  int kv_heads,
+                  int window_left,
+                  const float (&scales)[4])
+{
+    HmKernelArgs& a           = args.base;
+    a.output                = out->data_ptr();
+    a.query                 = Q->data_ptr();
+    a.kv_lengths            = context_lens->data_ptr();
+    a.q_len                 = (uint32_t)q_len;
+    a.window_left           = window_left;
+    for(int i = 0; i < 4; ++i)
+        a.scales[i] = scales[i];
+    a.kv_heads              = (uint32_t)kv_heads;
+    a.token_stride_bytes    = (uint32_t)(kv_heads * kHeadDim);
+    a.query_stride_bytes    = kGqa * a.token_stride_bytes;
+    a.output_stride_bytes   = 2 * a.query_stride_bytes;
+    args.kv_indptr          = kv_indptr->data_ptr();
+    args.kv_indices         = kv_indices->data_ptr();
+    args.work_indptr        = work_indptr->data_ptr();
+    args.work_info          = work_info->data_ptr();
+    args.split_o            = split_o->data_ptr();
+    args.split_lse          = split_lse->data_ptr();
+    args.reduce_indptr      = reduce_indptr->data_ptr();
+    args.reduce_partial_map = reduce_partial_map->data_ptr();
+    args.request_table      = request_table->data_ptr();
+    args.counters           = counters->data_ptr();
+    args.sinks              = sinks ? (const float*)sinks->data_ptr() : nullptr;
+    args.status             = status ? (uint32_t*)status->data_ptr() : nullptr;
+}
+
+} // namespace
+
+// Persistent head_major attention with the fused split reduce (and optionally the fused epilogue), one launch.
+// Returns the launch configuration: bits 0-1 = fuse mode used (0 last, 1 wait, 2 off), bit 2 = the q8 object
+// ran, bit 3 = the h2 object ran, bits 8-12 = cluster size of the launch (0: plain launch).
+//   pipe      : -1 auto (pipelined verify loop when workers <= CUs), 0 / 1 forced.
+//   fuse_mode : 1 wait (falls back to last when the workers are not all resident; pass 1 only
+//               if pa_decode_bf16_hm_metadata's info[5] is 1), 0 last, 2 off (timing only).
+//   timeout_us: wait-mode poll limit per merger (then the group's completion merges its share).
+//   status    : nullable int32 [>= 4] status words (see the header of this section).
+//   use_q8    : -1 auto (Hkv 4, q_len 8 and the pipelined loop), 0 never, 1 whenever Hkv 4 q_len 8.
+//   use_h2    : -1 auto (Hkv 2, q_len 8, wait mode or no split rows, ceil(workers / 2) workgroups
+//               resident), 0 never.
+//   h2_slots  : ring slots of each half of the h2 object (3..8, 0 = 5).
+//   cluster   : cluster size (0 or 1: plain launch, 2..16); the launch is plain when the grid is not
+//               a multiple of it, the stream is CU-masked, or the build has no cluster launch.
+//   softmax_scale / q_scale / k_scale / v_scale: kernarg 0x40..0x4c (0.0 = the default 1/8, 1, 1, 1):
+//               score = softmax_scale q_scale k_scale (q . k) (log2 domain inside the kernel, also the
+//               LSE / sink units), out = v_scale sum_j p_j v_j.
+//   K / V      : the layer's KV cache kv_cache, fp8 [num_pages, 2, kv_heads, 16384], as the views
+//                K = kv_cache[:, 0], V = kv_cache[:, 1] (see check_hm_kv): page e holds 256 tokens;
+//                K[e, h] / V[e, h] is 4 chunks of 64 tokens x 4096 bytes in WMMA fragment order
+//                (V transposed). Byte offsets: aiter.pa_decode_bf16_kv_offsets; writer
+//                aiter.pa_decode_bf16_write_kv.
+//   kv_indptr  : 64-token chunks, request b at 4 x the cumsum of ceil(context_lens / 256) (the
+//                metadata's kv_indptr); kv_indices: one int32 per 256-token page,
+//                request b's pages at kv_indices[kv_indptr[b] / 4 ..].
+//   records    : nullable int32 [grid workers, 16], 64-byte aligned: the q8 object's first-item
+//                records (kernarg 0x78, from the metadata); null: the kernel's chained loads,
+//                bitwise the same output.
+//   q8_slots   : ring of the q8 object (0 = 6, the validated value).
+//   gate / eps : fused epilogue (nullable gate, see gate_stride_bytes): every output row o of a head is stored as
+//                bf16(o rsqrt(mean(o^2) + eps) sigmoid(gate)) (kernarg 0xf0 / 0xf8 / 0xfc); null: plain output.
+// Objects: main / q8 / h2. On the same split points every object gives bitwise equal
+// rows, and verify rows equal decode rows bitwise.
+AITER_CTYPES_DEFINE_ENTRYPOINT(
+    pa_decode_bf16_hm_asm,
+    (aiter_tensor_t* Q,
+     aiter_tensor_t* K,
+     aiter_tensor_t* V,
+     aiter_tensor_t* context_lens,
+     aiter_tensor_t* kv_indptr,
+     aiter_tensor_t* kv_indices,
+     aiter_tensor_t* work_indptr,
+     aiter_tensor_t* work_info,
+     aiter_tensor_t* split_o,
+     aiter_tensor_t* split_lse,
+     aiter_tensor_t* reduce_indptr,
+     aiter_tensor_t* reduce_partial_map,
+     aiter_tensor_t* request_table,
+     aiter_tensor_t* counters,
+     aiter_tensor_t* records,
+     aiter_tensor_t* out,
+     aiter_tensor_t* sinks,
+     aiter_tensor_t* status,
+     aiter_tensor_t* gate,
+     int q_len,
+     int kv_heads,
+     int window_left,
+     int ring_slots,
+     int q8_slots,
+     int pipe,
+     int fuse_mode,
+     int use_q8,
+     int timeout_us,
+     int use_h2,
+     int h2_slots,
+     int cluster,
+     float softmax_scale,
+     float q_scale,
+     float k_scale,
+     float v_scale,
+     float eps,
+     hipStream_t stream),
+    (Q, K, V, context_lens, kv_indptr, kv_indices, work_indptr, work_info, split_o, split_lse,
+     reduce_indptr, reduce_partial_map, request_table, counters, records, out, sinks, status, gate,
+     q_len, kv_heads, window_left, ring_slots, q8_slots, pipe, fuse_mode, use_q8,
+     timeout_us, use_h2, h2_slots, cluster, softmax_scale, q_scale, k_scale, v_scale, eps, stream))
+{
+    constexpr const char* fn = "pa_decode_bf16_hm_asm";
+    AITER_CHECK(Q && K && V && out, fn, ": Q/K/V/out must be non-null");
+    HipDeviceGuard device_guard{Q->device_id};
+    const std::string arch_id = get_gpu_arch();
+    AITER_CHECK(arch_id == "gfx1250" || arch_id == "gfx1250-strict", fn,
+                ": only supported on gfx1250, got ", arch_id);
+    const int device      = Q->device_id;
+    const float scales[4] = {softmax_scale, q_scale, k_scale, v_scale};
+    const PsShape shape   = ps_check(fn, Q, context_lens, kv_indptr, kv_indices, work_indptr,
+                                     work_info, split_o, split_lse, reduce_indptr,
+                                     reduce_partial_map, request_table, counters, out, sinks,
+                                     status, q_len, kv_heads, window_left, ring_slots, pipe,
+                                     fuse_mode, use_q8, timeout_us, use_h2, h2_slots, cluster,
+                                     scales);
+    AITER_CHECK(q8_slots == 0 || (q8_slots >= 3 && q8_slots <= 8), fn,
+                ": q8_slots must be 0 or in [3, 8], got ", q8_slots);
+    check_hm_kv(fn, K, V, kv_heads, device);
+    if(records)
+    {
+        check_dev_i32(records, "records", device, kRecordDwords * shape.workers);
+        AITER_CHECK((reinterpret_cast<uintptr_t>(records->data_ptr()) & 63) == 0, fn,
+                    ": records must be 64-byte aligned");
+    }
+
+    HmPsKernelArgs args{};
+    ps_fill_args(args, Q, context_lens, kv_indptr, kv_indices, work_indptr, work_info, split_o,
+                 split_lse, reduce_indptr, reduce_partial_map, request_table, counters, out, sinks,
+                 status, q_len, kv_heads, window_left, scales);
+    HmKernelArgs& a          = args.base;
+    a.key                  = K->data_ptr();
+    a.value                = V->data_ptr();
+    a.chunk_stride         = kKvChunkStride;                              // 0x50: chunk stride
+    a.page_stride_bytes    = uint32_t(2 * kv_heads * kKvHeadBytes);       // 0x64: page stride
+    a.partial_o            = records ? (float*)records->data_ptr() : nullptr; // 0x78: records
+    AITER_CHECK(std::isfinite(eps) && eps >= 0.0f, fn, ": eps must be finite and >= 0, got ", eps);
+    args.gate_stride       = gate_stride_bytes(fn, gate, Q->size(0), int64_t(kv_heads) * kGqa, device);
+    args.gate              = gate ? gate->data_ptr() : nullptr;
+    args.eps               = eps;
+    return ps_launch(arch_id, args, shape.workers, shape.split_rows, q_len, kv_heads,
+                     ring_slots, q8_slots ? q8_slots : kQ8Slots, pipe, fuse_mode, use_q8,
+                     timeout_us, use_h2, h2_slots, cluster, stream);
+}
+
+// ---------------------------------------------------------------------------------------
+// Sliding-window verify (objects swa_plain / swa_rs / swa_rv), no metadata.
+// One workgroup per (request b, KV head h), or two with the row split (rs / rv: query rows 0-3 and 4-7,
+// no merge between them). Each workgroup reads context_lens[b] / kv_indptr[b] and computes its window's
+// 64-token chunks [max(0, len - q_len - window_left) / 64, ceil(len / 64)); its 8 waves stream
+// contiguous sub-ranges into private LDS rings (no barrier in the loop) and one LDS merge writes the
+// rows. Kernel arguments 0x00-0x5f are hardware-preloaded into SGPRs (the launch is an ordinary kernarg
+// buffer); the epilogue fields sit after a 128-byte block.
+// Objects: plain (512 VGPRs, 3-slot rings, B * Hkv workgroups), rs (row split, 2 * B * Hkv workgroups,
+// one per CU), rv (row split, 256 VGPRs, 2-slot rings, two per CU). Default (N = B * Hkv):
+// 2 N <= CUs: rs; 8 N <= 5 CUs: rv; else plain (Hkv 4 on 256 CUs: B <= 32 rs, 33..40 rv, >= 41 plain).
+// Every object gives the same output bitwise and repeated launches are bitwise stable; rows do not
+// equal the persistent kernels' rows bitwise (the split between waves depends on the window).
+// ---------------------------------------------------------------------------------------
+namespace {
+
+struct HmSwaKernelArgs
+{
+    void* output;               // 0x00 bf16 [B q_len, Hkv 8, 64]
+    const void* query;          // 0x08 fp8 [B q_len, Hkv 8, 64]
+    const void* kv;             // 0x10 KV page buffer (K base)
+    const int32_t* context_lens; // 0x18
+    const int32_t* kv_indptr;   // 0x20 first kv_indices entry of request b (256-token page units)
+    const int32_t* kv_indices;  // 0x28
+    uint32_t page_stride;       // 0x30 bytes per page (2 Hkv 16 KiB)
+    uint32_t kv_heads;          // 0x34
+    uint32_t q_len;             // 0x38
+    int32_t window_left;        // 0x3c
+    float scales[4];            // 0x40 softmax, q, k, v (0 = 1/8, 1, 1, 1)
+    uint32_t v_offset;          // 0x50 V base - K base (Hkv 16 KiB)
+    uint32_t query_stride;      // 0x54 bytes per query token row
+    uint32_t output_stride;     // 0x58 bytes per output token row
+    uint32_t batch;             // 0x5c
+    const void* order;          // 0x60 unused (null)
+    uint64_t reserved[3];       // 0x68
+    const void* gate;           // 0x80 bf16 gate rows (nullable: no epilogue)
+    uint32_t gate_stride;       // 0x88 bytes between gate rows
+    float eps;                  // 0x8c RMSNorm epsilon
+};
+static_assert(sizeof(HmSwaKernelArgs) == 144, "pa_decode_bf16_hm_swa: HmSwaKernelArgs must be 144 B");
+static_assert(offsetof(HmSwaKernelArgs, page_stride) == 0x30 && offsetof(HmSwaKernelArgs, scales) == 0x40 &&
+                  offsetof(HmSwaKernelArgs, v_offset) == 0x50 && offsetof(HmSwaKernelArgs, batch) == 0x5c &&
+                  offsetof(HmSwaKernelArgs, order) == 0x60 && offsetof(HmSwaKernelArgs, gate) == 0x80 &&
+                  offsetof(HmSwaKernelArgs, gate_stride) == 0x88 && offsetof(HmSwaKernelArgs, eps) == 0x8c,
+              "pa_decode_bf16_hm_swa: HmSwaKernelArgs offsets");
+
+struct HmSwaObject
+{
+    const char* knl_name;
+    bool row_split;
+    uint32_t slots; // LDS ring slots per wave (8 KiB each)
+};
+constexpr HmSwaObject kHmSwaObjects[3] = {
+    {kHmSwaPlain, false, 3}, {kHmSwaRs, true, 3}, {kHmSwaRv, true, 2}};
+constexpr uint32_t kSwaWaves = 8;
+
+size_t swa_lds_bytes(uint32_t slots)
+{
+    return size_t(kSwaWaves) * std::max<size_t>(size_t(slots) * 8192, 64 * 272 + 256);
+}
+
+} // namespace
+
+// Sliding-window verify attention (+ the fused epilogue), one launch, no metadata. Returns the object used
+// (0 plain, 1 rs, 2 rv).
+//   context_lens : int32 [B] (B = Q rows / q_len): every request is computed (CUDA-graph padding requests need a
+//                  length >= q_len and valid page-table entries, or length 0: no KV read, rows not meaningful).
+//   kv_indptr    : int32 [>= B]: request b's pages at kv_indices[kv_indptr[b] ..] (256-token page units: the
+//                  cumsum of ceil(len / 256), or b x row_stride of a block table); only the pages a window
+//                  touches are read.
+//   window_left  : 0 .. 2047 (2047: a 2048-token window incl. the query).
+//   object       : -1 auto (rule above), 0 plain, 1 rs, 2 rv.
+//   gate / eps   : the fused epilogue as in pa_decode_bf16_hm_asm (null gate: plain output).
+AITER_CTYPES_DEFINE_ENTRYPOINT(
+    pa_decode_bf16_hm_swa_asm,
+    (aiter_tensor_t* Q,
+     aiter_tensor_t* K,
+     aiter_tensor_t* V,
+     aiter_tensor_t* context_lens,
+     aiter_tensor_t* kv_indptr,
+     aiter_tensor_t* kv_indices,
+     aiter_tensor_t* out,
+     aiter_tensor_t* gate,
+     int q_len,
+     int kv_heads,
+     int window_left,
+     int object,
+     float softmax_scale,
+     float q_scale,
+     float k_scale,
+     float v_scale,
+     float eps,
+     hipStream_t stream),
+    (Q, K, V, context_lens, kv_indptr, kv_indices, out, gate, q_len, kv_heads, window_left, object,
+     softmax_scale, q_scale, k_scale, v_scale, eps, stream))
+{
+    constexpr const char* fn = "pa_decode_bf16_hm_swa_asm";
+    AITER_CHECK(Q && K && V && out, fn, ": Q/K/V/out must be non-null");
+    HipDeviceGuard device_guard{Q->device_id};
+    const std::string arch_id = get_gpu_arch();
+    AITER_CHECK(arch_id == "gfx1250" || arch_id == "gfx1250-strict", fn,
+                ": only supported on gfx1250, got ", arch_id);
+    const int device = Q->device_id;
+    AITER_CHECK(q_len == 8, fn, ": q_len must be 8 (speculative verify), got ", q_len);
+    AITER_CHECK(kv_heads == 2 || kv_heads == 4, fn, ": kv_heads must be 2 or 4, got ", kv_heads);
+    AITER_CHECK(window_left >= 0 && window_left <= 2047, fn, ": window_left must be in [0, 2047], got ",
+                window_left);
+    AITER_CHECK(object >= -1 && object <= 2, fn, ": object must be -1 (auto), 0, 1 or 2, got ", object);
+    const float scales[4] = {softmax_scale, q_scale, k_scale, v_scale};
+    for(const float sc : scales)
+        AITER_CHECK(std::isfinite(sc) && sc >= 0.0f, fn,
+                    ": scales must be finite and > 0 (0 = default), got ", sc);
+    AITER_CHECK(std::isfinite(eps) && eps >= 0.0f, fn, ": eps must be finite and >= 0, got ", eps);
+    const int64_t heads = int64_t(kv_heads) * kGqa;
+    AITER_CHECK(Q->dtype() == AITER_DTYPE_fp8 && Q->dim() == 3 && Q->is_contiguous() &&
+                    Q->size(1) == heads && Q->size(2) == kHeadDim,
+                fn, ": Q must be contiguous fp8 [batch * q_len, kv_heads * 8, 64]");
+    AITER_CHECK(out->dtype() == AITER_DTYPE_bf16 && out->dim() == 3 && out->is_contiguous() &&
+                    out->device_id == device && out->size(0) == Q->size(0) && out->size(1) == heads &&
+                    out->size(2) == kHeadDim,
+                fn, ": out must be contiguous bf16 with Q's shape, on the device of Q");
+    check_hm_kv(fn, K, V, kv_heads, device);
+    check_dev_i32(context_lens, "context_lens", device, 1);
+    const int64_t batch = context_lens->numel();
+    AITER_CHECK(Q->size(0) == batch * q_len, fn, ": Q rows must be context_lens.numel() * q_len");
+    check_dev_i32(kv_indptr, "kv_indptr", device, batch);
+    check_dev_i32(kv_indices, "kv_indices", device, 1);
+    const int64_t n   = batch * kv_heads;
+    const int64_t cus = (int64_t)get_num_cu_func();
+    if(object < 0)
+        object = 2 * n <= cus ? 1 : 8 * n <= 5 * cus ? 2 : 0;
+    const HmSwaObject& obj = kHmSwaObjects[object];
+    const int64_t grid   = obj.row_split ? 2 * n : n;
+    AITER_CHECK(grid <= INT32_MAX, fn, ": batch too large");
+
+    HmSwaKernelArgs args{};
+    args.output        = out->data_ptr();
+    args.query         = Q->data_ptr();
+    args.kv            = K->data_ptr();
+    args.context_lens  = static_cast<const int32_t*>(context_lens->data_ptr());
+    args.kv_indptr     = static_cast<const int32_t*>(kv_indptr->data_ptr());
+    args.kv_indices    = static_cast<const int32_t*>(kv_indices->data_ptr());
+    args.page_stride   = uint32_t(2 * kv_heads * kKvHeadBytes);
+    args.kv_heads      = uint32_t(kv_heads);
+    args.q_len         = uint32_t(q_len);
+    args.window_left   = window_left;
+    for(int i = 0; i < 4; ++i)
+        args.scales[i] = scales[i];
+    args.v_offset      = uint32_t(kv_heads * kKvHeadBytes);
+    args.query_stride  = uint32_t(heads * kHeadDim);
+    args.output_stride = 2 * args.query_stride;
+    args.batch         = uint32_t(batch);
+    args.gate_stride   = gate_stride_bytes(fn, gate, Q->size(0), heads, device);
+    args.gate          = gate ? gate->data_ptr() : nullptr;
+    args.eps           = eps;
+
+    AiterAsmKernel* kernel = load_ps_kernel(arch_id, obj.knl_name);
+    size_t arg_size        = sizeof(args);
+    AiterAsmKernelArgs launch{&args, &arg_size, int(grid), 1, 1, int(32 * kSwaWaves), 1, 1, stream};
+    launch.smem = (unsigned int)swa_lds_bytes(obj.slots);
+    kernel->launch_kernel(launch);
+    return object;
 }
