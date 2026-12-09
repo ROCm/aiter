@@ -28,7 +28,7 @@ from aiter.jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
-from aiter.ops.gemm_op_common import get_padded_m
+from aiter.ops.gemm_op_common import get_padded_m, warm_up_tuned_shape
 from aiter.plugin import route as _route
 
 try:
@@ -173,7 +173,7 @@ def get_GEMM_A16W16_tuned_config(
                 if flydsl_config is None or (
                     bpreshuffle
                     and (
-                        flydsl_config["policy"] not in ("ft", "sk")
+                        flydsl_config["policy"] not in ("ft", "sk", "rg", "rk")
                         or (
                             flydsl_config["policy"] == "ft"
                             and (
@@ -190,15 +190,16 @@ def get_GEMM_A16W16_tuned_config(
                         "recognized by the current catalog; falling back to next candidate."
                     )
                     config = None
-            if config is None:
-                continue
-            # Check the runtime architecture for both exact and borrowed rows.
-            if config["libtype"] == "flydsl" and not (
-                _get_flydsl_gemm_kernels().hgemm_policy_supported(
+                elif not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
                     flydsl_config["policy"], runtime_gfx
-                )
-            ):
-                config = None
+                ):
+                    # e.g. a gfx1250-strict runtime borrowing a gfx1250 TDM row.
+                    logger.warning(
+                        f"FlyDSL kernel '{config['kernelName']}' from tuned config does not "
+                        f"run on {runtime_gfx}; falling back to next candidate."
+                    )
+                    config = None
+            if config is None:
                 continue
             # OPUS resolves kernel ids for the exact arch, so a borrowed gfx1250
             # OPUS row cannot launch on gfx1250-strict; fall through to the default.
@@ -292,6 +293,18 @@ def get_GEMM_A16W16_config(
     cu_num = get_cu_num() if cu_num is None else cu_num
     if gfx is None:
         gfx = get_gfx_runtime()
+    warm_up_tuned_shape(
+        AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE,
+        N,
+        K,
+        gfx,
+        cu_num,
+        bias=bias,
+        dtype=dtype,
+        outdtype=otype,
+        scaleAB=scaleAB,
+        bpreshuffle=bpreshuffle,
+    )
     config = get_GEMM_A16W16_tuned_config(
         M, N, K, bias, dtype, otype, scaleAB, bpreshuffle, gfx, cu_num
     )
@@ -476,6 +489,12 @@ def _gemm_a16w16(
             and ``B`` dequant, output); all None for a plain 16-bit GEMM.
         out: ``[M, N]`` buffer of ``otype``, or one shaped like the result;
             None allocates the result.
+
+    An ``M == 0`` input (e.g. an idle data-parallel rank's dummy step) answers
+    immediately with the empty ``[*A.shape[:-1], N]`` result, before the tuned
+    backend is looked up; it never reaches a kernel. ``K == 0`` is unrelated
+    to that path: it still reaches the normal tuned dispatch, so it is only as
+    well-defined as the selected backend's handling of a zero contraction.
     """
     bpreshuffle = False
     if hasattr(B, "is_shuffled") and B.is_shuffled is True:
@@ -498,6 +517,15 @@ def _gemm_a16w16(
     otype = otype if otype is not None else inp_view.dtype
     if out is not None and out.dtype != otype:
         raise ValueError(f"gemm_a16w16: out is {out.dtype} but otype is {otype}")
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup: backends reject a zero dimension (the gfx1250 FlyDSL TDM
+        # validator raises on it), and an M=0 shape is not worth recording.
+        shape = (*A.shape[:-1], n)
+        if out is not None:
+            return out.view(shape)
+        return torch.empty(shape, dtype=otype, device=A.device)
     from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
 
     try:
@@ -774,7 +802,11 @@ def flydsl_gemm(
     ), "FlyDSL hgemm does not support scaling yet."
     flydsl_gemm_kernels = _get_flydsl_gemm_kernels()
     flydsl_config = _flydsl_hgemm_kernel_params(config["kernelName"])
-    skinny = flydsl_config["policy"] == flydsl_gemm_kernels.SKINNY_POLICY
+    skinny = flydsl_config["policy"] in (
+        flydsl_gemm_kernels.SKINNY_POLICY,
+        flydsl_gemm_kernels.RING_POLICY,
+        flydsl_gemm_kernels.RING_SPLITK_POLICY,
+    )  # no bias fusion, input-dtype output
     fused_bias = None
     if (
         not skinny
