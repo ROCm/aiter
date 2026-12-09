@@ -220,7 +220,6 @@ def _a16w16_flydsl_default(p) -> bool:
             expert=s.experts,
             model_dim=s.model_dim,
             inter_dim=s.inter_dim,
-            is_ep=p.is_ep,
             block_size_M=p.extras.get("block_size_M"),
             gate_mode=p.gate_mode,
             gate_up_interleave=p.layout.gate_up_interleave,

@@ -2909,7 +2909,6 @@ def _a16w16_flydsl_is_default(
     expert,
     model_dim,
     inter_dim,
-    is_ep,
     block_size_M,
     gate_mode,
     gate_up_interleave,
@@ -2917,13 +2916,11 @@ def _a16w16_flydsl_is_default(
     """Whether an untuned a16w16 call defaults to FlyDSL instead of CK 2-stage.
 
     gfx950 with 256 CUs only, where the shape-picked tiles were measured against
-    CK. A tuned row, EP masking and interleaved gate/up weights keep their
-    route. So does a caller ``block_size_M`` other than the picked ``tile_m``
-    (the tile sizes moe_sorting).
+    CK. A tuned row and interleaved gate/up weights keep their route. So does a
+    caller ``block_size_M`` other than the picked ``tile_m`` (the tile sizes
+    moe_sorting).
     """
     if gfx != "gfx950" or cu_num != _A16W16_CU or has_tuned_row:
-        return False
-    if is_ep:
         return False
     if gate_mode != GateMode.SEPARATED or gate_up_interleave is True:
         return False
@@ -4039,7 +4036,6 @@ def get_2stage_cfgs(
             expert=expert,
             model_dim=model_dim,
             inter_dim=inter_dim,
-            is_ep=is_ep,
             block_size_M=block_size_M,
             gate_mode=gate_mode,
             gate_up_interleave=gate_up_interleave,

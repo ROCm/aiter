@@ -773,7 +773,6 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"token": 128, "is_ep": True},
         # The sort runs with the caller's block size, not the picked tile_m (16).
         {"token": 128, "block_size_M": 32},
         {"token": 128, "gfx": "gfx942"},
@@ -783,7 +782,6 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
         {"token": 128, "gate_up_interleave": True},
     ],
     ids=[
-        "ep",
         "block-size",
         "gfx942",
         "128cu",
@@ -831,13 +829,14 @@ def test_a16w16_default_small_problem_tiles(monkeypatch, shape, tile_m):
 @pytest.mark.parametrize(
     "overrides",
     [
+        {"is_ep": True},
         {"has_stage2_scatter": True},
         {"has_num_local_tokens": True},
         {"hidden_pad": 128},
         {"intermediate_pad": 128},
         {"has_stage1_bias": True},
     ],
-    ids=["scatter", "local-tokens", "hidden-pad", "inter-pad", "stage1-bias"],
+    ids=["ep", "scatter", "local-tokens", "hidden-pad", "inter-pad", "stage1-bias"],
 )
 def test_a16w16_default_takes_runtime_options(monkeypatch, overrides):
     plain = _a16w16_default(monkeypatch, token=128)
