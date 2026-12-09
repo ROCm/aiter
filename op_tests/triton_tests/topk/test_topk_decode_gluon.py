@@ -36,10 +36,13 @@ def _logits(dist, rows, width, g):
         for s in (1024, 2048, 4096, 8192):
             off[:, (torch.arange(s, device="cuda") * width) // s] = False
         return torch.where(off, x * 100.0 + 8.0, x)
+    if dist == "window":  # the top keys in one window: a few blocks past their slots
+        x[:, width // 3 : width // 3 + 20000] += 4.0
+        return x
     return x
 
 
-# one case a path: copy, one block (registers, LDS list), split rows, k-th ties, second chance, sorted rows
+# one case a path: copy, one block, split rows (slots, overflow), k-th ties, exact passes, sorted rows
 @pytest.mark.parametrize(
     "dist,rows,width,next_n",
     [
@@ -52,6 +55,7 @@ def _logits(dist, rows, width, g):
         ("all_equal", 8, 40000, 1),
         ("ascending", 4, 40000, 1),
         ("hidden", 4, 200000, 1),
+        ("window", 8, 200000, 1),
     ],
 )
 def test_topk_decode_gluon(dist, rows, width, next_n):
