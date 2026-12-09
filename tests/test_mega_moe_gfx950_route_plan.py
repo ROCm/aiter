@@ -907,6 +907,7 @@ _LATE_KNOBS = (
     "g1_pair_first",
     "sh_slice_w",
     "g1_cache_follow",
+    "g2_steal",
     "comb_fp8_flat",
     "wide_fp8",
     "n_major_halves",

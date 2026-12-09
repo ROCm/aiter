@@ -360,6 +360,11 @@ class FusedStage1Knobs:
     # Small-input fused kernel (with n_major and early_k): a rank that takes the cached-weight bodies claims two
     # GEMM1 units at a time; the same column of two consecutive m-tiles of one expert runs as one 2 x 64-row unit.
     g1_pair: bool = False
+    # Small-input fused kernel: a CTA whose XCD has no GEMM2 unit left takes the next unit of another XCD's slice
+    # (GEMM2 work stealing; once that XCD claimed its last GEMM1 unit) instead of leaving for the combine. The unit
+    # reads its m-tile's GEMM1 output past its own XCD's L2 (an agent-scope acquire after the m-tile's ready epoch).
+    # A reordering of the units: every tile computes as before.
+    g2_steal: bool = False
     # With g1_pair, in the kernel with the shared expert: such a rank's CTAs claim their first units in pairs too.
     g1_pair_first: bool = False
     # Small-input fused kernel (shared_dispatch_xcd): on a rank without a hot expert an XCD that runs the shared
