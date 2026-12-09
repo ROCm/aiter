@@ -54,6 +54,26 @@ def swiglu_mul_batch(gs, us, neg_clamp_limit):
     return out
 
 
+def gelu_f32(g):
+    """Exact GELU, ``g * Phi(g)``, with Phi from erfc(|g| / sqrt(2)) so the negative
+    tail has no 1 + erf cancellation. erfc is Abramowitz & Stegun 7.1.26 (absolute
+    error <= 1.5e-7); the gfx942 fp8 gemm1 formulation."""
+    z = fx.max(g, -g) * fx.Float32(0.7071067811865476)
+    t = fx.Float32(rocdl.rcp(T.f32, _raw(fx.Float32(1.0) + z * fx.Float32(0.3275911))))
+    poly = t * fx.Float32(1.061405429) - fx.Float32(1.453152027)
+    poly = poly * t + fx.Float32(1.421413741)
+    poly = poly * t - fx.Float32(0.284496736)
+    poly = poly * t + fx.Float32(0.254829592)
+    tail = (poly * t) * fx.exp2((z * z) * fx.Float32(-LOG2E), fastmath="afn")
+    half_erfc = tail * fx.Float32(0.5)
+    return g * (g < fx.Float32(0.0)).select(half_erfc, fx.Float32(1.0) - half_erfc)
+
+
+def gelu_mul_batch(gs, us):
+    """``gelu(gate) * up``, unclamped (torch ``F.gelu(gate) * up``, as CK)."""
+    return [gelu_f32(gs[i]) * us[i] for i in range(len(gs))]
+
+
 def tanh_batch(xs):
     """Sign-restored tanh with exp2 and reciprocal operations grouped by stage."""
     neg_two_log2e = fx.Float32(-2.0 * LOG2E)
@@ -130,8 +150,8 @@ def situ_params(beta, beta_rcp, linear_beta, linear_beta_rcp, swiglu_limit):
 def gate_up_act(act, gs, us, situ=None):
     """Fused gate+up epilogue activation: ``act(gate) * up``.
 
-    ``act`` is "silu", "silu_clamped", "swiglu", or "situv2";
-    ``situ`` carries runtime parameters for every mode except plain "silu".
+    ``act`` is "silu", "silu_clamped", "swiglu", "situv2", or "gelu";
+    ``situ`` carries runtime parameters for every mode except plain "silu" and "gelu".
     """
     if const_expr(act == "silu_clamped"):
         return silu_clamped_mul_batch(gs, us, situ.neg_clamp_limit)
@@ -139,4 +159,6 @@ def gate_up_act(act, gs, us, situ=None):
         return situ_mul_batch(gs, us, *situ)
     if const_expr(act == "swiglu"):
         return swiglu_mul_batch(gs, us, situ.neg_clamp_limit)
+    if const_expr(act == "gelu"):
+        return gelu_mul_batch(gs, us)
     return silu_mul_batch(gs, us)
