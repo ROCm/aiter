@@ -3014,8 +3014,9 @@ def _pt_fp8_flydsl_is_default(
 
     gfx950 with 256 CUs only, where the pair was measured against CK, and only the
     calls the default sends to the 2-stage path (``run_1stage`` is the default's
-    1-stage ASM choice). A tuned row, stage-2 scatter, bias and a caller
-    ``block_size_M`` the pair has no M tile for keep their route. The pair applies
+    1-stage ASM choice). A tuned row and a caller ``block_size_M`` the
+    pair has no M tile for keep their route; bias and stage-2 scatter raise in
+    get_2stage_cfgs before this is asked. The pair applies
     a runtime swiglu_limit itself and, as CK, computes padded columns in full and
     reads w1 as separated gate / up whatever ``gate_mode`` says.
     """
@@ -3030,10 +3031,6 @@ def _pt_fp8_flydsl_is_default(
         and use_g1u1
         and is_shuffled
     ):
-        return False
-    if has_bias:
-        return False
-    if has_stage2_scatter:
         return False
     if model_dim % 256 or inter_dim % 128:
         return False
@@ -4139,6 +4136,25 @@ def get_2stage_cfgs(
         # Deliberately override tuned, heuristic and AITER_KSPLIT selections.
         ksplit = 0
         run_1stage = False
+
+    if (
+        gfx == "gfx950"
+        and q_type == QuantType.per_Token
+        and q_dtype_w == dtypes.fp8
+        and not run_1stage
+    ):
+        # No 2-stage kernel of this path adds a bias or scatters stage 2 to the
+        # peers; running without them would return a wrong result silently.
+        if has_stage1_bias or has_stage2_bias:
+            raise ValueError(
+                "fused_moe: per_Token fp8 2-stage on gfx950 does not support "
+                "per-expert bias (bias1 / bias2)"
+            )
+        if has_stage2_scatter:
+            raise ValueError(
+                "fused_moe: per_Token fp8 2-stage on gfx950 does not support "
+                "stage2_scatter"
+            )
 
     reroute_a16wmix_bf16 = _can_reroute_bf16_to_a16wmix(
         gfx=gfx,
