@@ -20,6 +20,9 @@ from aiter.ops.triton._gluon_kernels.gfx1250.attention.pa_decode_sparse import (
     _pa_decode_sparse_reduce as _pa_decode_sparse_reduce_gfx1250,
 )
 from aiter.ops.triton._gluon_kernels.gfx1250.attention.pa_decode_sparse_fp8 import (
+    _k3_reduce_v_up_gate,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.attention.pa_decode_sparse_fp8 import (
     _pa_decode_sparse_fp8 as _pa_decode_sparse_fp8_gfx1250,
 )
 from aiter.ops.triton.attention.pa_decode_sparse import (
@@ -506,6 +509,7 @@ def _k3_no_sink(num_heads, device):
 
 _K3_LAZY_TH = 8.0
 _K3_Q_IN_KERNEL = True
+_K3_BF16_PARTIALS = False  # optional: bf16 acc partials, not bit-exact
 
 
 @functools.cache
@@ -650,7 +654,7 @@ def _forward_k3_640(
         part_l = torch.empty_like(part_m)
         part_acc = torch.empty(
             (num_queries, s_pad, h_padded, nope),
-            dtype=torch.float32,
+            dtype=torch.bfloat16 if _K3_BF16_PARTIALS else torch.float32,
             device=q.device,
         )
         pm_strides, pa_strides = part_m.stride(), part_acc.stride()
@@ -735,6 +739,79 @@ def _forward_k3_640(
         waves_per_eu=4,
     )
     return (out, lse) if return_lse else out
+
+
+def k3_mla_reduce_v_up_gate(partials, w_uv, out, gate=None, attn_sink=None):
+    """fp8_k3_mla_640 split partials (sparse_mla_fwd(..., skip_reduce=True)) ->
+    out [C, H * V] = (reduce(partials) @ W_UV) * sigmoid(gate), one launch, the
+    same bits as the split reduce, the W_UV batched_gemm_bf16 and
+    fused_sigmoid_mul. w_uv is [H, 512, V] bf16; gate and out are [C, H * V]
+    bf16 with a unit last stride."""
+    acc, m, l = partials
+    num_queries, live, num_heads = m.shape
+    num_heads_w, lat, v = w_uv.shape
+    if num_heads_w != num_heads and num_heads_w > num_heads:
+        raise ValueError("w_uv heads must match the partials' heads")
+    num_heads = num_heads_w
+    if lat != K3_MLA_640_NOPE or not w_uv.is_contiguous() or w_uv.dtype != torch.bfloat16:
+        raise ValueError("w_uv must be a contiguous bf16 [H, 512, V]")
+    for x in (out,) if gate is None else (out, gate):
+        if x.shape != (num_queries, num_heads * v) or x.stride(1) != 1:
+            raise ValueError("gate / out must be [C, H * V] with a unit last stride")
+    if m.stride(2) != 1 or acc.stride(2) != acc.shape[3] or acc.stride(3) != 1:
+        raise ValueError("partials must come from sparse_mla_fwd(skip_reduce=True)")
+    if attn_sink is None:
+        attn_sink = _k3_no_sink(num_heads, m.device)
+    s_pad = 1 << (live - 1).bit_length()
+    if 8 < num_queries <= 16 or num_queries > 128:
+        # Measured slower fused here (16 rows: 32-split slabs; 256 rows: the
+        # row loop): the same three steps as separate launches.
+        lat = torch.empty(num_queries, num_heads, lat, dtype=torch.bfloat16, device=m.device)
+        nope = K3_MLA_640_NOPE
+        _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, 1)](
+            m, l, acc, attn_sink,
+            *(torch.zeros(num_queries + 1, dtype=torch.int32, device=m.device),) * 2,
+            lat, m.stride(0), m.stride(1), m.stride(2), m.stride(0), m.stride(1),
+            m.stride(2), *acc.stride(), *lat.stride(), num_heads, nope, s_pad,
+            BLOCK_H=1, BLOCK_D=nope, BLOCK_K=32, HAS_EXTRA=False, lse_ptr=None,
+            HAS_LSE=False, ALL_SPLITS=True, live_splits=live,
+            num_warps=4 if s_pad >= 16 else 1, waves_per_eu=4,
+        )  # fmt: skip
+        from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import batched_gemm_bf16
+        from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
+
+        batched_gemm_bf16(
+            lat.transpose(0, 1), w_uv.transpose(1, 2), dtype=torch.bfloat16,
+            YQ=out.view(num_queries, num_heads, v).transpose(0, 1),
+        )  # fmt: skip
+        return out if gate is None else fused_sigmoid_mul(out, gate)
+    block_n = 64
+    rows = 1 if num_queries <= 8 else min(8, num_queries // 8)  # rows share W_UV
+    _k3_reduce_v_up_gate[(triton.cdiv(num_queries, rows), num_heads, triton.cdiv(v, block_n))](
+        m,
+        l,
+        acc,
+        attn_sink,
+        w_uv,
+        out if gate is None else gate,
+        out,
+        num_queries,
+        live,
+        m.stride(0),
+        m.stride(1),
+        acc.stride(0),
+        acc.stride(1),
+        0 if gate is None else gate.stride(0),
+        out.stride(0),
+        H=num_heads,
+        V=v,
+        S_PAD=s_pad,
+        ROWS=rows,
+        BLOCK_N=block_n,
+        HAS_GATE=gate is not None,
+        num_warps=4,
+    )
+    return out
 
 
 def _fp8_paged_map(cache, base_ptr, row):

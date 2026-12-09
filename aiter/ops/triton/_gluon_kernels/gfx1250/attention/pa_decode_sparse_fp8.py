@@ -538,5 +538,149 @@ def _pa_decode_sparse_fp8(
         offs = (hp[:, None] * ap_stride_h + dp[None, :] * ap_stride_d).to(gl.int32)
         for J in gl.static_range(8):
             gl.amd.cdna4.buffer_store(
-                acc[J], ab, offs + J * 64 * ap_stride_d, mask=(hp < H)[:, None]
+                acc[J].to(acc_partial_ptr.dtype.element_ty), ab,
+                offs + J * 64 * ap_stride_d, mask=(hp < H)[:, None],
             )
+
+
+@gluon.jit
+def _k3_reduce_row(
+    acc_smem, m_partial_ptr, l_partial_ptr, attn_sink_ptr, t, h, live_splits,
+    mp_stride_t, mp_stride_k, S_PAD: gl.constexpr, BLK3: gl.constexpr,
+):  # fmt: skip
+    """One row's split reduce, as _pa_decode_sparse_reduce (BLOCK_H 1) does it;
+    the slab is already in acc_smem. -> [1, 512] bf16 latent."""
+    LOG2E: gl.constexpr = 1.4426950408889634
+    L_KH: gl.constexpr = gl.SliceLayout(2, BLK3)
+    L_HD: gl.constexpr = gl.SliceLayout(0, BLK3)
+    k = gl.arange(0, S_PAD, layout=gl.SliceLayout(1, L_KH))
+    live = (k < live_splits)[:, None]
+    ML_L: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
+    k1 = gl.arange(0, S_PAD, layout=ML_L)
+    mo = t * mp_stride_t + k1 * mp_stride_k + h
+    m1 = gl.load(m_partial_ptr + mo, mask=k1 < live_splits, other=float("-inf"))
+    l1 = gl.load(l_partial_ptr + mo, mask=k1 < live_splits, other=0.0)
+    m_p = gl.convert_layout(m1, gl.SliceLayout(1, L_KH))[:, None]
+    l_p = gl.convert_layout(l1, gl.SliceLayout(1, L_KH))[:, None]
+    a_p = gl.where(live[:, :, None], acc_smem.load(BLK3).to(gl.float32), 0.0)
+    is_dead = m_p == float("-inf")
+    m_max = gl.max(m_p, axis=0)
+    alpha = gl.where(is_dead, 0.0, gl.exp2(m_p - m_max[None, :]))
+    l_c = gl.sum(gl.where(is_dead, 0.0, l_p * alpha), axis=0)
+    acc_c = gl.sum(gl.where(is_dead[:, :, None], 0.0, a_p * alpha[:, :, None]), axis=0)
+    hr = gl.arange(0, 1, layout=gl.SliceLayout(1, L_HD)) + h
+    sink = gl.load(attn_sink_ptr + hr).to(gl.float32) * LOG2E
+    m_max = gl.convert_layout(m_max, gl.SliceLayout(1, L_HD))
+    l_c = gl.convert_layout(l_c, gl.SliceLayout(1, L_HD))
+    m_f = gl.maximum(m_max, sink)
+    a_kv = gl.exp2(m_max - m_f)
+    l_f = l_c * a_kv + gl.exp2(sink - m_f)
+    acc_f = acc_c * a_kv[:, None]
+    lat = gl.where(l_f[:, None] > 0.0, acc_f / gl.maximum(l_f, 1.0e-30)[:, None], 0.0)
+    return lat.to(gl.bfloat16)
+
+
+@gluon.jit
+def _k3_reduce_v_up_gate(
+    m_partial_ptr,  # [T, S_PAD, H_padded] fp32
+    l_partial_ptr,
+    acc_partial_ptr,  # [T, S_PAD, H_padded, 512] fp32
+    attn_sink_ptr,  # [H] fp32
+    w_ptr,  # [H, 512, V] bf16, W_UV
+    gate_ptr,  # [T, H * V] bf16 (row stride gate_stride_t)
+    out_ptr,  # [T, H * V] bf16 (row stride out_stride_t)
+    num_rows,
+    live_splits,
+    mp_stride_t,
+    mp_stride_k,
+    ap_stride_t,
+    ap_stride_k,
+    gate_stride_t,
+    out_stride_t,
+    H: gl.constexpr,
+    V: gl.constexpr,
+    S_PAD: gl.constexpr,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    HAS_GATE: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """The split reduce, the W_UV v-up BMM and the output gate in one launch, for
+    ROWS rows, one head and BLOCK_N columns of V. Same bits as
+    _pa_decode_sparse_reduce (BLOCK_H 1) -> batched_gemm_bf16 (bf16 latent, two
+    chained K=256 WMMA halves) -> fused_sigmoid_mul: each bf16 rounding point is
+    kept. The rows' partial slabs stream through a double-buffered TDM ring."""
+    D: gl.constexpr = 512
+    t0 = gl.program_id(0) * ROWS
+    h = gl.program_id(1)
+    n0 = gl.program_id(2) * BLOCK_N
+    BLK3: gl.constexpr = gl.BlockedLayout(
+        [S_PAD, 1, D // (32 * num_warps)], [1, 1, 32], [1, 1, num_warps], [2, 1, 0]
+    )
+    WB: gl.constexpr = _warp_bases(num_warps, False)
+    MM_L: gl.constexpr = gl.amd.AMDWMMALayout(3, True, WB, instr_shape=[16, 16, 32])
+    A_L: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=MM_L, k_width=8)
+    B_L: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=MM_L, k_width=8)
+    w_sh: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[BLOCK_N, 8]], [D, BLOCK_N], [1, 0]
+    )
+    w_desc = tdm.make_tensor_descriptor(
+        w_ptr + h * D * V, [D, V], [V, 1], [D, BLOCK_N], w_sh
+    )
+    w_smem = gl.allocate_shared_memory(gl.bfloat16, [D, BLOCK_N], w_sh)
+    a_sh3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0])
+    PT: gl.constexpr = acc_partial_ptr.dtype.element_ty  # fp32, or bf16 partials
+    acc_b0 = gl.allocate_shared_memory(PT, [S_PAD, 1, D], a_sh3)
+    acc_b1 = gl.allocate_shared_memory(PT, [S_PAD if ROWS > 1 else 1, 1, D], a_sh3)
+    a_sh: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[D, 8]], [16, D], [1, 0])
+    a_smem = gl.allocate_shared_memory(gl.bfloat16, [16, D], a_sh)
+    NB: gl.constexpr = 2 if ROWS > 1 else 1
+    for r in gl.static_range(NB):  # rows past the end re-read the last row
+        tr = gl.minimum(t0 + r, num_rows - 1)
+        desc = tdm.make_tensor_descriptor(
+            acc_partial_ptr + tr * ap_stride_t + h * D,
+            [live_splits, 1, D], [ap_stride_k, D, 1], [S_PAD, 1, D], a_sh3,
+        )  # fmt: skip
+        tdm.async_load(desc, [0, 0, 0], acc_b0 if r == 0 else acc_b1)
+    tdm.async_load(w_desc, [0, n0], w_smem)  # needed last: issued after the slabs
+    BL2: gl.constexpr = gl.BlockedLayout([1, 8], [2, 16], [1, num_warps], [1, 0])
+    a_smem.store(gl.zeros([16, D], gl.bfloat16, BL2))
+    for r in gl.static_range(ROWS):
+        if r + NB < ROWS:
+            tdm.async_wait(NB if r == 0 else NB - 1)
+        else:
+            tdm.async_wait(0)
+        gl.barrier()
+        tr = gl.minimum(t0 + r, num_rows - 1)
+        lat = _k3_reduce_row(
+            acc_b0 if r % 2 == 0 else acc_b1, m_partial_ptr,
+            l_partial_ptr, attn_sink_ptr, tr, h, live_splits, mp_stride_t,
+            mp_stride_k, S_PAD, BLK3,
+        )  # fmt: skip
+        a_smem.slice(r, 1, dim=0).store(lat)
+        if r + NB < ROWS:
+            gl.barrier()  # this slab is read: refill it
+            tn = gl.minimum(t0 + r + NB, num_rows - 1)
+            desc = tdm.make_tensor_descriptor(
+                acc_partial_ptr + tn * ap_stride_t + h * D,
+                [live_splits, 1, D], [ap_stride_k, D, 1], [S_PAD, 1, D], a_sh3,
+            )  # fmt: skip
+            tdm.async_load(desc, [0, 0, 0], acc_b0 if r % 2 == 0 else acc_b1)
+    tdm.async_wait(0)
+    gl.barrier()
+
+    acc = gl.zeros([16, BLOCK_N], gl.float32, MM_L)
+    for half in gl.static_range(2):
+        a = a_smem.slice(half * (D // 2), D // 2, dim=1).load(A_L)
+        w = w_smem.slice(half * (D // 2), D // 2, dim=0).load(B_L)
+        acc = gl.amd.gfx1250.wmma(a, w, acc)
+    y = acc.to(gl.bfloat16).to(gl.float32)  # the BMM's bf16 output
+    mr = gl.arange(0, 16, layout=gl.SliceLayout(1, MM_L))
+    mc = n0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, MM_L))
+    ok = ((mr < ROWS) & (t0 + mr < num_rows))[:, None] & (mc >= 0)[None, :]
+    col = (h * V + mc)[None, :]
+    rt = (t0 + mr)[:, None]
+    if HAS_GATE:
+        g = gl.load(gate_ptr + rt * gate_stride_t + col, mask=ok, other=0.0)
+        y = y * (1.0 / (1.0 + gl.exp2(-(g.to(gl.float32) * 1.44269504089))))
+    gl.store(out_ptr + rt * out_stride_t + col, y.to(gl.bfloat16), mask=ok)

@@ -293,3 +293,26 @@ def test_lse(kv_splits):
     assert torch.equal(lse == float("-inf"), dead) and (out[dead] == 0).all()
     assert ((lse - ref_lse)[~dead].abs() <= 2e-4 * mag[~dead] + 1e-5).all()
     assert torch.equal(out, run(q, cache, indptr, indices, **kw)[0])
+
+
+@pytest.mark.parametrize("N", [1, 8, 16, 64, 256])
+def test_reduce_v_up_gate_matches_steps(N):
+    """One launch, the same bits as reduce -> W_UV batched_gemm_bf16 -> gate."""
+    from aiter.ops.triton.attention.sparse_mla import k3_mla_reduce_v_up_gate
+    from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
+    from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import batched_gemm_bf16
+
+    H, V = 24, 128
+    q, cache, indptr, indices, _ = make_case(N, H, [2048] * N, seed=N)
+    g = torch.Generator(device=DEV).manual_seed(N)
+    w = (torch.randn(H, NOPE, V, device=DEV, generator=g) * 0.05).bfloat16()
+    gate = (torch.randn(N, H * V + 64, device=DEV, generator=g) * 2).bfloat16()[:, 64:]
+    lat = run(q, cache, indptr, indices)[0]
+    want = torch.empty(N, H * V, dtype=torch.bfloat16, device=DEV)
+    batched_gemm_bf16(
+        lat.transpose(0, 1), w.transpose(1, 2), YQ=want.view(N, H, V).transpose(0, 1)
+    )
+    fused_sigmoid_mul(want, gate)
+    out = torch.empty_like(want)
+    k3_mla_reduce_v_up_gate(run(q, cache, indptr, indices, skip_reduce=True), w, out, gate)
+    assert torch.equal(out.view(torch.int16), want.view(torch.int16))
