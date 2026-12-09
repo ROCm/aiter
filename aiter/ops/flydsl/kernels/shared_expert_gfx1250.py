@@ -22,7 +22,9 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
     return 1 if resident <= 1 else (2 if resident == 2 else 4)
 
 
-def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupancy=None):
+def build_shared_task(
+    spec, *, m_warp, n_warp, lds_base, gate_up=0, occupancy=None, swiglu_limit=0.0
+):
     """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb[,experts]) spec.
 
     Occupancy validates the LDS budget; it does not change the supplied tile.
@@ -70,8 +72,9 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
         block_size=32,
         b_scale_32x32=True,
         k_tail=bool(k % tk),
-        fuse_quant_out=gate_up,
-        gate_up=gate_up,
+        fuse_quant_out=bool(gate_up),
+        gate_up=int(gate_up),  # 1: SiLU, 2: SwiGLU-OAI
+        swiglu_limit=float(swiglu_limit),
         inline_task=True,
         lds_base=lds_base,
     )

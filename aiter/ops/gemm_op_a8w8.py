@@ -2011,6 +2011,7 @@ def gemm_a8w8_blockscale_bpreshuffle_fake(
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
     y_scale_out: Tensor | None = None,
+    swiglu_oai: bool = False,
 ) -> Tensor:
     # Must mirror the real signature (incl. out=): the abstract_impl forwards the
     # out= kwarg here at trace time. When out is given the real fn returns it, so
@@ -2371,6 +2372,7 @@ def gemm_a8w8_blockscale_bpreshuffle(
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
     y_scale_out: Tensor | None = None,
+    swiglu_oai: bool = False,
 ) -> Tensor:
     """Block-scaled A8W8 GEMM whose weight is already in MFMA-fragment order.
 
@@ -2405,6 +2407,8 @@ def gemm_a8w8_blockscale_bpreshuffle(
     gate and clamps up to [-limit, limit] before SiLU; zero disables clamping.
     Fusion selects a compatible kernel internally and bypasses provider routing.
     """
+    if swiglu_oai and not (gate_up and swiglu_limit > 0):
+        raise ValueError("swiglu_oai requires gate_up=True and swiglu_limit > 0")
     if gate_up:
         if out is None or y_scale_out is None:
             raise ValueError("gate_up requires out and y_scale_out buffers")
@@ -2433,7 +2437,8 @@ def gemm_a8w8_blockscale_bpreshuffle(
             kernel_name,
             w_scale_32x32=True,
             y_scale_out=y_scale_out,
-            gate_up=True,
+            # 2: SwiGLU-OAI (gate * sigmoid(1.702 * gate) * (up + 1)), 1: SiLU
+            gate_up=2 if swiglu_oai else 1,
             swiglu_limit=swiglu_limit,
         )
     if y_scale_out is not None or swiglu_limit != 0:

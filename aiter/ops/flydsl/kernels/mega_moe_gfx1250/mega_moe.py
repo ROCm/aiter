@@ -373,8 +373,8 @@ class MegaMoEGfx1250:
         receive bound; local shared input M only determines the local work size.
         If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
         before combine, using the same prepared inputs and output buffers.
-        A positive swiglu_limit also uses standalone shared computation:
-        the fused shared epilogue currently implements unclamped SiLU only.
+        The shared FFN runs the routed activation, fused or standalone: SiLU
+        (clamped when swiglu_limit is set) or SwiGLU-OAI with its clamp.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
@@ -408,7 +408,11 @@ class MegaMoEGfx1250:
                 next_topk_ids = None
                 hook = disp.fusion.gemm1
             step_kw = {"begin_step": False, "s1f": s1f}
-        fuse_shared = s1f and self.recipe.compute.swiglu_limit == 0
+        compute = self.recipe.compute
+        shared_oai = compute.activation == ActivationType.Swiglu
+        if shared_experts is not None and shared_oai and not compute.swiglu_limit > 0:
+            raise ValueError("SwiGLU shared experts need a positive swiglu_limit")
+        fuse_shared = s1f
         if shared_experts is not None:
             if (
                 not getattr(ep._combine, "adds_shared", False)
@@ -465,7 +469,7 @@ class MegaMoEGfx1250:
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
         if shared_experts is not None and not fuse_shared:
-            shared_experts.forward(self.recipe.compute.swiglu_limit)
+            shared_experts.forward(compute.swiglu_limit, swiglu_oai=shared_oai)
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (

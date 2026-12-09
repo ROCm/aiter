@@ -171,6 +171,19 @@ def _import_mori_comm():
 
 
 # Config / quant-path spec
+# --swiglu_limit: 0 keeps SiLU; > 0 is SwiGLU-OAI with that clamp (MiniMax-M3.1: 7).
+_SWIGLU_LIMIT = 0.0
+
+
+def _ref_act(gate, up):
+    """The gate/up activation of the fp32 references (see --swiglu_limit)."""
+    if _SWIGLU_LIMIT > 0:
+        gate = gate.clamp(max=_SWIGLU_LIMIT)
+        up = up.clamp(min=-_SWIGLU_LIMIT, max=_SWIGLU_LIMIT)
+        return gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
+    return torch.nn.functional.silu(gate) * up
+
+
 def resolve_spec(quant_key):
     """How to prepare weights / quantize activations / call fused_moe for a quant
     key.
@@ -184,7 +197,9 @@ def resolve_spec(quant_key):
         "key": quant_key,
         "aiter_qtype": QuantType.per_1x32,
         "gate_mode": GateMode.INTERLEAVE,
-        "activation": ActivationType.Silu,
+        "activation": (
+            ActivationType.Swiglu if _SWIGLU_LIMIT > 0 else ActivationType.Silu
+        ),
     }
 
 
@@ -322,9 +337,7 @@ def _fp8_shared_reference(x, weights):
     outputs = []
     for w1, w2 in zip(*weights):
         gate_up = (x @ w1.t()).to(dtypes.bf16).float()
-        activation = (torch.nn.functional.silu(gate_up[:, 0::2]) * gate_up[:, 1::2]).to(
-            dtypes.bf16
-        )
+        activation = _ref_act(gate_up[:, 0::2], gate_up[:, 1::2]).to(dtypes.bf16)
         a2 = _mxfp8_dequant(*_mxfp8_quant(activation))
         outputs.append((a2 @ w2.t()).to(dtypes.bf16))
     return torch.stack(outputs)
@@ -689,7 +702,7 @@ class RefModel:
     @staticmethod
     def _ffn(x, w1d, w2d):
         gate, up = (x @ w1d.t()).chunk(2, dim=-1)
-        return (torch.nn.functional.silu(gate) * up) @ w2d.t()
+        return _ref_act(gate, up) @ w2d.t()
 
     def layer(self, x, ids, wts):
         """x [ct,H] fp32; ids/wts [ct,topk]. RMSNorm the input, then the routed
@@ -814,6 +827,7 @@ class DeviceMoEPipeline:
             dispatch_wire=self.spec["dispatch_wire"],
             combine_quant=self.combine_quant,
             activation=self.spec["activation"],
+            swiglu_limit=_SWIGLU_LIMIT,
             gate_mode=self.spec["gate_mode"].value,
             quant_type=self.spec["aiter_qtype"],
         )
@@ -1438,6 +1452,8 @@ def main():
     # Set, not setdefault: the wire has to match this, so a stale environment
     # value would otherwise make -q a4w4_mxfp4 silently measure a8w4.
     os.environ["AITER_FORCE_A8W4"] = "0" if args.quant_type == "a4w4_mxfp4" else "1"
+    global _SWIGLU_LIMIT
+    _SWIGLU_LIMIT = float(args.swiglu_limit)
     spec = resolve_spec(args.quant_type)
     spec["dispatch_wire"] = resolve_dispatch_wire(args.dispatch_wire, args.quant_type)
 
@@ -1765,6 +1781,7 @@ def main():
                     "rank_token_counts": tuple(token_counts),
                     "global_tokens": global_tokens,
                     "sim_ep": args.sim_ep or dist_ctx.world,
+                    "swiglu_limit": args.swiglu_limit,
                     "shared_mlp": args.shared_mlp,
                     "experts": E,
                     "topk": topk,
@@ -1910,6 +1927,13 @@ def _parse_args():
         help="a separate MXFP8 shared expert beside the routed MoE, as ATOM runs "
         "MiniMax-M3.1's: alt = on a second stream, joined before the combine; "
         "serial = on the MoE's stream. Needs ATOM importable; use --acc_verify 0",
+    )
+    p.add_argument(
+        "--swiglu_limit",
+        type=float,
+        default=0.0,
+        help="0: SiLU experts; > 0: SwiGLU-OAI (gate * sigmoid(1.702 * gate) * "
+        "(up + 1)) with this clamp, routed and FP8 shared (MiniMax-M3.1: 7)",
     )
     p.add_argument("-hd", "--hidden", type=int, default=7168, help="model/hidden dim")
     p.add_argument("-id", "--inter", type=int, default=3072, help="intermediate dim")

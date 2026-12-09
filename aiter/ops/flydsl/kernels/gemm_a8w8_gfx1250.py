@@ -71,7 +71,9 @@ def build_gemm_a8w8_task(
     b_nt: Constexpr[bool] = False,
     inline_task=False,
     lds_base=None,
-    gate_up: Constexpr[bool] = False,
+    # 0: plain GEMM; 1: SiLU(gate) * up; 2: SwiGLU-OAI, gate * sigmoid(1.702 *
+    # gate) * (up + 1), which needs its clamp (swiglu_limit > 0).
+    gate_up: Constexpr[int] = 0,
     swiglu_limit: Constexpr[float] = 0.0,
 ):
     """Build the existing FP8 GEMM as a kernel or an inlinable tile task.
@@ -96,6 +98,8 @@ def build_gemm_a8w8_task(
         raise ValueError("[FlyDSL gfx1250] fuse_quant_out needs mxfp8_32, split_k==1")
     if gate_up and (not fuse_quant_out or batched or tile_n % 64):
         raise ValueError("gate_up needs non-batched MXFP8 output and tile_n % 64 == 0")
+    if int(gate_up) not in (0, 1, 2) or (int(gate_up) == 2 and not swiglu_limit > 0):
+        raise ValueError("gate_up is 0, 1 (SiLU) or 2 (SwiGLU-OAI, swiglu_limit > 0)")
     mx32 = is_mxscale and block_size == 32
     mx128 = is_mxscale and block_size == 128
     cluster_splitk = fused_splitk and split_k > 1
@@ -286,7 +290,7 @@ def build_gemm_a8w8_task(
         + ("_fsk" if cluster_splitk else "")
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
-        + ("_gateup" if gate_up else "")
+        + (("_gateupoai" if int(gate_up) == 2 else "_gateup") if gate_up else "")
     )
 
     task_decorator = (
@@ -1256,6 +1260,7 @@ def build_gemm_a8w8_task(
                         from aiter.ops.flydsl.kernels.act import (
                             silu_clamped_mul_batch,
                             silu_mul_batch,
+                            swiglu_mul_batch,
                         )
 
                         gates = [
@@ -1266,7 +1271,11 @@ def build_gemm_a8w8_task(
                             fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e + 1))
                             for e in range_constexpr(32)
                         ]
-                        if const_expr(swiglu_limit > 0):
+                        if const_expr(int(gate_up) == 2):
+                            activated = swiglu_mul_batch(
+                                gates, ups, fx.Float32(-swiglu_limit)
+                            )
+                        elif const_expr(swiglu_limit > 0):
                             activated = silu_clamped_mul_batch(
                                 gates, ups, fx.Float32(-swiglu_limit)
                             )
@@ -1358,7 +1367,9 @@ def launch_gemm_a8w8(
     rank0_splitk: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
-    gate_up: Constexpr[bool] = False,
+    # 0: plain GEMM; 1: SiLU(gate) * up; 2: SwiGLU-OAI, gate * sigmoid(1.702 *
+    # gate) * (up + 1), which needs its clamp (swiglu_limit > 0).
+    gate_up: Constexpr[int] = 0,
     swiglu_limit: Constexpr[float] = 0.0,
 ):
     kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(

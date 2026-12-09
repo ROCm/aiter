@@ -513,6 +513,7 @@ def make_s1f_stage1(
     out_preshuffled=0,
     a_preshuffled=0,
     shared_up=(),
+    shared_act=(1, 0.0),
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -838,7 +839,9 @@ def make_s1f_stage1(
                     m_warp=m_warp,
                     n_warp=n_warp,
                     lds_base=lds_holder,
-                    gate_up=True,
+                    # (1 SiLU | 2 SwiGLU-OAI, clamp): the routed experts' activation
+                    gate_up=int(shared_act[0]),
+                    swiglu_limit=float(shared_act[1]),
                     occupancy=ctas_per_cu,
                 )
             )

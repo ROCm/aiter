@@ -250,7 +250,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
-    gate_up = bool(gate_up)
+    gate_up = int(gate_up)  # 0, 1 (SiLU) or 2 (SwiGLU-OAI)
     swiglu_limit = float(swiglu_limit)
     if not swiglu_limit >= 0 or (swiglu_limit > 0 and not gate_up):
         raise ValueError(

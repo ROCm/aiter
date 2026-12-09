@@ -553,6 +553,7 @@ class _Stage1Fusion:
         block_runs,
         tdm_b_th,
         shared_up=(),
+        shared_act=(1, 0.0),
     ):
         from .s1f_stage1 import make_s1f_stage1
 
@@ -565,6 +566,7 @@ class _Stage1Fusion:
             block_runs,
             tdm_b_th,
             shared_up,
+            shared_act,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -601,6 +603,7 @@ class _Stage1Fusion:
                 m_warp=m_warp,
                 n_warp=n_warp,
                 shared_up=shared_up,
+                shared_act=shared_act,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -826,6 +829,13 @@ class _Stage1Fusion:
                 shared_experts.spec(1, _S1F_VARIANTS[align_m][1])
                 if shared_experts is not None
                 else ()
+            ),
+            # The shared FFN runs the routed experts' activation: stage1_act 1 is
+            # SiLU (clamped when the limit is set), 2 SwiGLU-OAI with its clamp.
+            shared_act=(
+                (int(stage1_act), float(swiglu_limit))
+                if shared_experts is not None
+                else (1, 0.0)
             ),
         )
         self._run(
