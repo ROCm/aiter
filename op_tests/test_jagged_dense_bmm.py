@@ -290,13 +290,27 @@ def _offsets(lengths):
 
 
 @benchmark()
+def test_jdbba_auto_grid_policy(arch, B, K, N, L, max_seq_len, expected):
+    with mock.patch.object(
+        jdbba_kernel, "_max_grid_dims", return_value=(INT32_MAX, 1, 65536)
+    ):
+        dense = jdbba_dispatch._auto_dense_grid(L, B, N, max_seq_len, 0, arch=arch, K=K)
+    selected = "dense" if dense else "compact"
+    assert selected == expected, (
+        f"{arch} B={B} K={K} N={N} L={L} max_seq_len={max_seq_len}: "
+        f"got {selected}, expected {expected}"
+    )
+    return {"selected": selected}
+
+
+@benchmark()
 def test_jdbba_auto_grid(
-    lengths, uniform, expected, dtype, N=256, grid_z=None, max_seq_len=None
+    lengths, uniform, expected, dtype, N=256, grid_z=None, max_seq_len=None, *, K=64
 ):
     B = len(lengths)
     if max_seq_len is None:
         max_seq_len = max(lengths)
-    d = _build_inputs(B, 64, N, max_seq_len, "skew", dtype, _offsets(lengths))
+    d = _build_inputs(B, K, N, max_seq_len, "skew", dtype, _offsets(lengths))
     out = _nan_out(d["L"], N, dtype)
     launch = functools.partial(_launch, d, out, B, max_seq_len, uniform)
     limit = (
@@ -832,10 +846,9 @@ def _expand_shapes(shapes, batch, parser):
 
 
 def main():
-    if get_gfx_runtime() not in SUPPORTED_GFX:
-        aiter.logger.warning(
-            "jagged_dense_bmm unsupported on %s; skipping", get_gfx_runtime()
-        )
+    arch = get_gfx_runtime()
+    if arch not in SUPPORTED_GFX:
+        aiter.logger.warning("jagged_dense_bmm unsupported on %s; skipping", arch)
         return
     if not _HAS_TRITON:
         aiter.logger.warning(
@@ -987,15 +1000,41 @@ def main():
         rows.append(test_jdbba_limit_invalid(*case, dtype))
     _summarize("jagged_dense_bmm launch limits", rows)
 
-    rows = []
     strong_skew = (0, 512, 0, 1)
     short_skew = (128, 1, 0, 0)
+    cutoff_cases = (
+        (4, 64, 256, 513, 512, "compact", "compact"),
+        (4, 0, 256, 640, 512, "dense", "dense"),
+        (4, 1024, 1024, 6784, 2048, "dense", "compact"),  # At the work floor.
+        (4, 960, 1024, 6784, 2048, "dense", "dense"),
+        (4, 1024, 896, 6784, 2048, "dense", "dense"),
+        (5, 1024, 1024, 8576, 2048, "dense", "compact"),  # At the 90% cutoff.
+        (5, 1024, 1024, 8704, 2048, "dense", "dense"),
+        (64, 1024, 1024, 8192, 384, "dense", "dense"),  # Work floor met, 3 M tiles.
+    )
+    _summarize(
+        "jagged_dense_bmm auto grid policy",
+        [
+            test_jdbba_auto_grid_policy(target, B, K, N, L, max_seq_len, expected)
+            for B, K, N, L, max_seq_len, gfx942, gfx950 in cutoff_cases
+            for target, expected in (("gfx942", gfx942), ("gfx950", gfx950))
+        ],
+    )
+    rows = []
     for dtype in args.dtype:
         rows.extend(
             (
+                test_jdbba_auto_grid(
+                    (2048, 1600, 1600, 1536),
+                    None,
+                    "compact" if arch == "gfx950" else "dense",
+                    dtype,
+                    N=1024,
+                    K=1024,
+                ),
                 test_jdbba_auto_grid(strong_skew, None, "compact", dtype),
-                test_jdbba_auto_grid(strong_skew, True, "dense", dtype),
                 test_jdbba_auto_grid((512, 128, 0, 0), None, "dense", dtype),
+                test_jdbba_auto_grid(strong_skew, True, "dense", dtype),
                 test_jdbba_auto_grid((128, 127, 128, 128), None, "dense", dtype),
                 test_jdbba_auto_grid(short_skew, None, "dense", dtype),
                 test_jdbba_auto_grid(short_skew, False, "compact", dtype),
