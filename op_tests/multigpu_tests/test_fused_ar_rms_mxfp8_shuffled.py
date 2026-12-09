@@ -31,9 +31,13 @@ from aiter.dist.parallel_state import (
     set_custom_all_reduce,
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 set_start_method("spawn", force=True)
 
+# OCP MXFP8 (E4M3 codes, E8M0 scales) in the preshuffled operand layout of the
+# gfx950 GEMMs that consume it; the only arch this route is validated on.
+SUPPORTED_GFX = ("gfx950",)
 SHAPES = [(1, 6144), (8, 6144), (17, 6144), (33, 4096), (64, 6144)]
 
 
@@ -128,5 +132,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if torch.cuda.device_count() < args.tp:
         print(f"skip: needs {args.tp} GPUs")
+    elif get_gfx_runtime() not in SUPPORTED_GFX:
+        print(f"skip: validated on {SUPPORTED_GFX}, not {get_gfx_runtime()}")
     else:
         run(args.tp)
