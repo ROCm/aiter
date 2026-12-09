@@ -23,7 +23,6 @@ from ..flydsl_dispatch_combine_intranode_op import (
 from ..tensor_shim import torch_stream
 from .dispatch import DISPATCH_TABLE_SIZE, DispatchSlot
 from .mega_moe_config import (
-    DEFAULT_SMALL_M_MTPRS,
     INDEXED_PAYLOAD_MIN_MTPR,
     LARGE_M_MTPRS,
     ROUTE_LARGE_M,
@@ -33,6 +32,7 @@ from .mega_moe_config import (
     MegaMoEConfig,
     Stage1Config,
     build_mega_moe_bundle_plan,
+    default_small_m_mtprs,
     fixed_stage1_epoch_slot_count,
     fused_layout_supported,
     small_m_cu_supported,
@@ -124,7 +124,9 @@ class MegaMoEV2:
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
         # small-input capacities either way.
         if small_m_mtprs is None:
-            small_m_mtprs = DEFAULT_SMALL_M_MTPRS if routed else ()
+            small_m_mtprs = (
+                default_small_m_mtprs(self.world_size, self.epr, self.model_dim, self.inter_dim) if routed else ()
+            )
         fused = fused_layout_supported(
             arch=get_gfx_runtime(),
             world_size=self.world_size,

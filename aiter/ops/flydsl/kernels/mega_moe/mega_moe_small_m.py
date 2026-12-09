@@ -61,6 +61,7 @@ from .mega_moe_config import (
     nearest_token_bucket,
     select_fused_config,
     small_m_cu_supported,
+    small_m_max_mtpr,
 )
 from .mega_moe_fused_gemm import AddrBuffer, load_at, store_at
 from .mega_moe_stage1 import (
@@ -2124,7 +2125,8 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
 
 
 class SmallMRuntime:
-    """Small-input single-kernel MegaMoE (MTPR <= 512) with one in-flight launch per instance.
+    """Small-input single-kernel MegaMoE (MTPR <= 512; 1024 for the SMALL_M_LAYOUT_MAX_MTPR layouts) with one
+    in-flight launch per instance.
 
     Owns its protocol state and combine output; the payload, GEMM1-output and combine-input
     storage may be passed in as shared arenas. Weights are bound by pointer so one instance
@@ -2215,8 +2217,9 @@ class SmallMRuntime:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
             raise ValueError(f"max_tok_per_rank={max_tok_per_rank} must be a power of two")
-        if max_tok_per_rank > SMALL_M_MAX_MTPR:
-            raise ValueError(f"max_tok_per_rank={max_tok_per_rank} > {SMALL_M_MAX_MTPR}")
+        max_mtpr = small_m_max_mtpr(int(world_size), int(experts) // int(world_size), int(model_dim), int(inter_dim))
+        if max_tok_per_rank > max_mtpr:
+            raise ValueError(f"max_tok_per_rank={max_tok_per_rank} > {max_mtpr}")
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.model_dim = int(model_dim)
@@ -2271,6 +2274,8 @@ class SmallMRuntime:
         self._v41_shared = self.swiglu_limit > 0 and v41_shared_in_layout(
             self.world_size, self.epr, self.model_dim, self.inter_dim
         )
+        # The SH_SYNC area holds one GEMM1 count and ready word per 32-row m-tile of SMALL_M_MAX_MTPR rows.
+        assert not self._v41_shared or self.mtpr <= SMALL_M_MAX_MTPR, "shared_in: SH_SYNC sized for SMALL_M_MAX_MTPR"
         # The combine reducers run at the end of the kernel on a fully resident grid, so they are not bounded by
         # one XCD's residency.
         self._reducers = _COMBINE_REDUCERS
