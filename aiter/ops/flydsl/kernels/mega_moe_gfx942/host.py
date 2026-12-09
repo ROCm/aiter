@@ -109,7 +109,8 @@ def barrier_all():
 class Layer:
     """One rank's MoE layer: ``mtpr`` max_tok_per_rank, ``swiglu_limit`` 0 for none,
     ``cus`` / ``xcds`` the GPU's; ``a1_token``: x quantized with one scale per token
-    (else per 1x128)."""
+    (else per 1x128); ``fp8w``: fp8 W with f32 per-channel scales (else a8w4's fd2);
+    ``post_norm``: GEMM2 stores route rows, which ``post_norm.py`` combines."""
 
     rank: int
     world_size: int
@@ -122,6 +123,8 @@ class Layer:
     cus: int
     xcds: int
     a1_token: bool = False
+    fp8w: bool = False
+    post_norm: bool = False
 
     @property
     def e_local(self):
@@ -143,10 +146,11 @@ class RowBuffers:
     call runs one path, between a count exchange and a finish barrier all ranks enter):
     in the MORI heap the receive rows (fp8 x, scales, down ids, route weights) and the
     bf16 output; in device memory fp8 x, GEMM1's fp8 output and its scales;
-    ``x_groups``: x scales per row. Collective.
+    ``x_groups``: x scales per row; ``route_rows``: bf16 route rows [route_rows, H] in
+    the MORI heap (the post-GEMM2 RMSNorm's; 0: none). Collective.
     """
 
-    def __init__(self, rows, tokens, model_dim, inter_dim, x_groups):
+    def __init__(self, rows, tokens, model_dim, inter_dim, x_groups, route_rows=0):
         H, I = model_dim, inter_dim
         self.rows, self.tokens, self.groups = rows, tokens, I // 128
         self.x_groups = x_groups
@@ -155,6 +159,9 @@ class RowBuffers:
         self.down_ids = symmetric((rows,), torch.int32)
         self.recv_w = symmetric((rows,), torch.float32)
         self.out = symmetric((tokens, H), torch.bfloat16)
+        self.route_rows = None
+        if route_rows:
+            self.route_rows = symmetric((route_rows, H), torch.bfloat16)
         dev = self.out.device
         self.x8 = torch.empty((tokens, H), dtype=torch.uint8, device=dev)
         self.xs = torch.empty((tokens, x_groups), dtype=torch.float32, device=dev)
@@ -174,6 +181,7 @@ class RowBuffers:
             "down_ids": self.down_ids[:rows],
             "recv_w": self.recv_w[:rows],
             "out": self.out[:tokens],
+            "route_rows": self.route_rows,
             "x8": self.x8[:tokens],
             "xs": self.xs[:tokens],
             "a2": self.a2[:rows],
@@ -234,10 +242,14 @@ class ExtendRuntime:
         self.ws = symmetric((o["ARRIVED"] + self.nblk,), torch.int32)
         barrier_all()
         self.out, self.x8, self.xs = shared["out"], shared["x8"], shared["xs"]
+        self.route_rows = shared["route_rows"]
+        assert not L.post_norm or self.route_rows.shape[0] >= tcap * L.topk
         peers = {n: shared[n] for n in ("recv_a", "recv_scale", "down_ids", "recv_w")}
+        # GEMM2 writes to out, or with post_norm to the route rows
+        dst = self.route_rows if L.post_norm else self.out
         tab = {
             n: peer_table(t, L.rank, L.world_size)
-            for n, t in {**peers, "ws": self.ws, "out": self.out}.items()
+            for n, t in {**peers, "ws": self.ws, "out": dst}.items()
         }
         dev = self.ws.device
 
@@ -314,6 +326,8 @@ class ExtendRuntime:
             "swiglu_limit": float(L.swiglu_limit),
             "wide": self.wide,
             "a1_token": L.a1_token,
+            "fp8w": L.fp8w,
+            "route_out": L.post_norm,
         }
         if hybrid:
             from . import hybrid as engine
@@ -329,10 +343,11 @@ class ExtendRuntime:
         # persistent: about one workgroup per CU
         self.grid = min(L.cus, mega_grid(H, I, S, bm, PRODUCERS))
 
-    def forward(self, x, ids, wts, W, x_scale=None, main_only=False):
+    def forward(self, x, ids, wts, W, x_scale=None, main_only=False, norm=None):
         """x bf16 [T, H] (or fp8 with ``x_scale``, [T, x_groups]), ids int32 / wts f32
         [T, topk] -> bf16 [T, H], a view of the output buffer (valid until the next
-        call); ``main_only``: the hybrid path runs main tasks only."""
+        call); ``main_only``: the hybrid path runs main tasks only; ``norm``: the
+        post-GEMM2 RMSNorm's (weight, eps, zero_centered), with ``post_norm``."""
         L, T, H = self.layer, x.shape[0], self.layer.model_dim
         quant = x_scale is None
         if quant:
@@ -366,4 +381,11 @@ class ExtendRuntime:
         }
         launch_named(self.mega_big_k if T >= self.big_tokens else self.mega_k, a | call)
         launch(self.finish_k, a["pWs"], a["pPeerWs"], a["pCalls"], L.rank)
+        if L.post_norm:
+            from .post_norm import post_norm_combine
+
+            gain, eps, zero_centered = norm
+            post_norm_combine(
+                self.route_rows, wts, ids, gain, eps, zero_centered, L.experts, out
+            )
         return out

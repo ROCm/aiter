@@ -81,6 +81,27 @@ def decode_fd2(value, selector):
     return Vec.from_elements(words, fx.Int32)
 
 
+def fp8_lane_offset(wave, lane):
+    """Byte voffset of the fp8 W (aiter's (16, 16) preshuffle: per 16-row group and 32-K
+    group [half 2][row 16][16 B]) a loader thread copies: row lane % 16, 16 B column
+    wave % 2 * 4 + lane // 16 of a 128-K block, as fd2_lane_offsets' units."""
+    column = wave % 2 * 4 + lane // 16
+    return column // 2 * 512 + column % 2 * 256 + lane % 16 * 16
+
+
+def fp8_channel_factors(scale_ptr, *, rows, first_columns):
+    """f32 per-channel scales of columns c .. c + 3 for each c in first_columns, from
+    the f32 [rows] at ``scale_ptr``."""
+    rsrc = _rsrc_of(scale_ptr, rows * 4)
+    return [
+        [
+            fx.Float32(raw_load(T.f32, rsrc, (column + element) * 4))
+            for element in range_constexpr(4)
+        ]
+        for column in first_columns
+    ]
+
+
 def fd2_channel_factors(scale_ptr, *, rows, K, first_columns):
     """f32 2**(exp - 132) of columns c .. c + 3 for each c in first_columns; the int32 exponents
     of all `rows` weight rows follow their block scales."""
