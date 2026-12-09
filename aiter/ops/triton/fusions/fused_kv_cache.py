@@ -11,6 +11,8 @@ from aiter.ops.triton._triton_kernels.fusions.fused_kv_cache import (
 )
 from aiter.ops.triton._triton_kernels.fusions.fused_kv_cache import (
     _fused_qk_rope_cosine_cache_llama_kernel,
+    _fused_qpe_and_cache_mla_kernel,
+    _get_qpe_and_cache_mla_config,
 )
 from aiter.ops.triton._triton_kernels.fusions.fused_kv_cache import (
     _fused_qk_rope_reshape_and_cache_kernel as triton_fused_qk_rope_reshape_and_cache_kernel,
@@ -43,16 +45,27 @@ DEVICE_ARCH = arch_info.get_arch()
 _BLOCK_H_MIN_TOKENS = int(os.environ.get("AITER_FUSED_KV_CACHE_MIN_TOKENS", "128"))
 
 
-def q_nope_prestored_supported() -> bool:
-    """Return True when ``fused_qk_rope_cat_and_cache_mla`` accepts
+def q_nope_prestored_supported(rope: bool = True) -> bool:
+    """Return True when ``fused_qk_rope_cat_and_cache_mla`` (``rope=True``) or
+    ``fused_qk_cat_and_cache_mla`` (``rope=False``) accepts
     ``q_nope_prestored=True`` on this device.
 
-    The option needs the gfx1250 Gluon head-tile kernel. A caller must also
-    keep the wrapper's other limits for it: one KV head, one slot for each
-    token (``len(slot_mapping) == B``, pure decode), no zero-filled decode
+    With rope, the option needs the gfx1250 Gluon head-tile kernel. A caller
+    must also keep the wrapper's other limits for it: one KV head, one slot for
+    each token (``len(slot_mapping) == B``, pure decode), no zero-filled decode
     outputs (``num_decode_toks_for_zeros == 0``) and a ``q_out`` that already
     holds q_nope.
+
+    Without rope, the option needs a tuned tile table for this arch (gfx950).
+    A caller must also give one KV head, a non-shuffled BF16 or FP8 KV cache,
+    ``num_decode_toks_for_zeros == 0`` and a ``q_out`` that already holds
+    q_nope. Prefill and mixed batches are allowed.
     """
+    if not rope:
+        return (
+            DEVICE_ARCH not in ("gfx1250", "gfx1250-strict")
+            and _get_qpe_and_cache_mla_config() is not None
+        )
     return (
         DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
         and gluon_qpe_htile_kernel is not None
@@ -233,6 +246,7 @@ def fused_qk_cat_and_cache_mla_fake_tensor(
     k_pe_out: torch.Tensor = None,
     q_out_dtype: torch.dtype = None,
     shuffled_kv_cache: bool = False,
+    q_nope_prestored: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return fused_qk_rope_cat_and_cache_mla_fake_tensor(
         q_nope,
@@ -270,6 +284,7 @@ def fused_qk_cat_and_cache_mla(
     k_pe_out: torch.Tensor = None,
     q_out_dtype: torch.dtype = None,
     shuffled_kv_cache: bool = False,
+    q_nope_prestored: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     fused_qk_rope_cat_and_cache_mla for models without a rotary embedding
@@ -280,6 +295,17 @@ def fused_qk_cat_and_cache_mla(
 
     Not available on gfx1250: the gluon kernel stages cos/sin through TDM and
     has no NoPE form.
+
+    - q_nope_prestored: When True, ``q_out[..., :D1]`` already holds q_nope
+      (e.g. an absorb GEMM wrote it there), so this op only copies q_pe into
+      ``q_out[..., D1:]`` and writes the KV cache and k_pe_out, with a kernel
+      that takes a tile of tokens and heads in each program. q_nope is not
+      read (only its shape); ``q_out[..., :D1]`` is not written.
+      ``q_out[..., D1:]``, kv_cache and k_pe_out are bit-identical to the full
+      path. Limits (asserted): ``q_out`` given, KH == 1, a non-shuffled BF16
+      or FP8 kv_cache, ``num_decode_toks_for_zeros == 0``, ``B <= B_slot``,
+      and an arch with a tuned tile table: check
+      ``q_nope_prestored_supported(rope=False)`` first.
 
     Returns (kv_cache is written in place for every slot >= 0 and not returned):
     - q_out: cat(q_nope, q_pe) with shape (B, QH, D1+D2).
@@ -320,6 +346,7 @@ def fused_qk_cat_and_cache_mla(
         q_out_dtype,
         shuffled_kv_cache,
         False,
+        q_nope_prestored,
     )
 
 
@@ -485,6 +512,51 @@ def _cat_and_cache_mla(
     assert (
         kv_cache_stride_d == 1
     ), "The stride of the last dimension of KV cache must be 1"
+
+    if q_nope_prestored and not apply_rope:
+        config = _get_qpe_and_cache_mla_config()
+        assert config is not None, (
+            "NoPE q_nope_prestored has no tuned tile table for this arch; "
+            "check q_nope_prestored_supported(rope=False)"
+        )
+        assert kh == 1, "q_nope_prestored supports a single KV head (MLA) only"
+        assert (
+            not shuffled_kv_cache and kv_cache_dtype != torch.uint8
+        ), "NoPE q_nope_prestored writes a non-shuffled BF16 or FP8 KV cache only"
+        assert (
+            num_decode_toks_for_zeros == 0
+        ), "q_nope_prestored writes no zero-filled decode outputs"
+        assert b <= b_slot, "q_nope_prestored needs a slot for every q token"
+        # Integer ceil-division: triton.cdiv costs about 0.5 us of host time.
+        grid = (-(-b_slot // config["BLOCK_T"]), -(-qh // config["BLOCK_H"]))
+        _fused_qpe_and_cache_mla_kernel[grid](
+            q_pe,
+            k_nope,
+            k_pe,
+            q_out,
+            k_pe_out,
+            kv_cache,
+            slot_mapping,
+            b,
+            b_slot,
+            *q_pe.stride(),
+            k_nope.stride(0),
+            k_nope.stride(2),
+            k_pe.stride(0),
+            k_pe.stride(2),
+            *q_out.stride(),
+            k_pe_out.stride(0),
+            k_pe_out.stride(2),
+            kv_cache_stride_b,
+            kv_cache_stride_d,
+            k_scale_ptr=k_scale,
+            QH=qh,
+            BLOCK_D_nope=d_nope,
+            BLOCK_D_pe=d_pe,
+            HAVE_K_SCALE=(k_scale is not None and apply_scale),
+            **config,
+        )
+        return q_out, decode_q_pe_out, k_pe_out, q_nope_zeros_out
 
     if q_nope_prestored:
         # q_nope already lives in q_out[..., :d_nope] (written there in the q_out
