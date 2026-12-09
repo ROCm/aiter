@@ -179,16 +179,9 @@ def simulated_arch(name):
     # over a wire gfx1250 does not have). Only a real e4m3 encoding is re-pointed:
     # with no GPU the import-time flavor is the uint8 fallback, which the fp4 wire's
     # recv_dtype also uses, and the no-GPU snapshot has always frozen it that way.
-    e4m3 = tuple(
-        d
-        for d in (
-            getattr(torch, "float8_e4m3fn", None),
-            getattr(torch, "float8_e4m3fnuz", None),
-        )
-        if d is not None
-    )
+    e4m3 = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     mega_wires = {
-        name: dataclasses.replace(
+        wire: dataclasses.replace(
             spec,
             **{
                 field: arch_fp8
@@ -196,7 +189,7 @@ def simulated_arch(name):
                 if import_fp8 in e4m3 and getattr(spec, field) is import_fp8
             },
         )
-        for name, spec in _mega_recipe._DISPATCH_WIRE_SPECS.items()
+        for wire, spec in _mega_recipe._DISPATCH_WIRE_SPECS.items()
     }
 
     with contextlib.ExitStack() as stack:
