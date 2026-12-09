@@ -92,16 +92,18 @@ def layernorm_rows(
     operands = [ptr_arg(t, elem) for t in (x, weight, bias, out)]
     if x_bias is not None:
         operands.append(ptr_arg(x_bias, elem))
-    _run_compiled(
-        _layernorm_launcher.lazy(
-            n, _DTYPE_STR[x.dtype], float(eps), x_bias is not None
-        ),
-        *operands,
-        m,
-        current_stream_arg(x.device),
-        # A handle compiled on the JIT path launches only on its device.
-        specialization_key=x.device,
-    )
+    # FlyDSL compiles for and launches on the current device.
+    with torch.cuda.device(x.device):
+        _run_compiled(
+            _layernorm_launcher.lazy(
+                n, _DTYPE_STR[x.dtype], float(eps), x_bias is not None
+            ),
+            *operands,
+            m,
+            current_stream_arg(x.device),
+            # A handle compiled on the JIT path launches only on its device.
+            specialization_key=x.device,
+        )
 
 
 @aot_factory("layernorm_add")
@@ -154,16 +156,18 @@ def layernorm_add_rows(
         # Not read without x_bias.
         weight if x_bias is None else x_bias,
     )
-    _run_compiled(
-        _layernorm_add_launcher.lazy(
-            n, _DTYPE_STR[x.dtype], float(eps), x_bias is not None
-        ),
-        *(ptr_arg(t, elem) for t in operands),
-        m,
-        current_stream_arg(x.device),
-        # A handle compiled on the JIT path launches only on its device.
-        specialization_key=x.device,
-    )
+    # FlyDSL compiles for and launches on the current device.
+    with torch.cuda.device(x.device):
+        _run_compiled(
+            _layernorm_add_launcher.lazy(
+                n, _DTYPE_STR[x.dtype], float(eps), x_bias is not None
+            ),
+            *(ptr_arg(t, elem) for t in operands),
+            m,
+            current_stream_arg(x.device),
+            # A handle compiled on the JIT path launches only on its device.
+            specialization_key=x.device,
+        )
 
 
 @aot_factory("layernorm_smoothquant")
@@ -253,30 +257,32 @@ def layernorm_smoothquant_rows(
         m,
         current_stream_arg(x.device),
     )
-    # A handle compiled on the JIT path launches only on its device.
-    if add:
-        _run_compiled(
-            _layernorm_add_smoothquant_launcher.lazy(*key),
-            ptr_arg(x, elem),
-            ptr_arg(residual_in, elem),
-            ptr_arg(weight, elem),
-            ptr_arg(bias, elem),
-            ptr_arg(xscale, fp32),
-            out_bytes,
-            ptr_arg(residual_out, elem),
-            ptr_arg(yscale, fp32),
-            *tail,
-            specialization_key=x.device,
-        )
-    else:
-        _run_compiled(
-            _layernorm_smoothquant_launcher.lazy(*key),
-            ptr_arg(x, elem),
-            ptr_arg(weight, elem),
-            ptr_arg(bias, elem),
-            ptr_arg(xscale, fp32),
-            out_bytes,
-            ptr_arg(yscale, fp32),
-            *tail,
-            specialization_key=x.device,
-        )
+    # FlyDSL compiles for and launches on the current device.
+    with torch.cuda.device(x.device):
+        # A handle compiled on the JIT path launches only on its device.
+        if add:
+            _run_compiled(
+                _layernorm_add_smoothquant_launcher.lazy(*key),
+                ptr_arg(x, elem),
+                ptr_arg(residual_in, elem),
+                ptr_arg(weight, elem),
+                ptr_arg(bias, elem),
+                ptr_arg(xscale, fp32),
+                out_bytes,
+                ptr_arg(residual_out, elem),
+                ptr_arg(yscale, fp32),
+                *tail,
+                specialization_key=x.device,
+            )
+        else:
+            _run_compiled(
+                _layernorm_smoothquant_launcher.lazy(*key),
+                ptr_arg(x, elem),
+                ptr_arg(weight, elem),
+                ptr_arg(bias, elem),
+                ptr_arg(xscale, fp32),
+                out_bytes,
+                ptr_arg(yscale, fp32),
+                *tail,
+                specialization_key=x.device,
+            )

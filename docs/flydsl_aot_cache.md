@@ -1091,10 +1091,10 @@ that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 The row length, the dtype, `eps`, whether there is an `x_bias` operand and,
 for the smoothquant kernels, the output type (`quant`: `"i8"` or `"fp8"`) are
 compile-time constants of the kernels, so each combination is one entry; the
-row count is a launch argument. The fused kernels take tensors, not
-pointers: their wrappers pass only contiguous `[M, N]` rows and contiguous
-`[N]` parameters of fixed dtypes (an fp8 output as its int8 bytes), so the
-tensor layout does not vary within a key.
+row count is a launch argument. Every operand is a bare pointer, so a
+launcher knows no layout or dtype: the wrappers check that the rows are
+contiguous `[M, N]`, the parameters contiguous `[N]` and the dtypes the ones
+the key names (an fp8 output is written as bytes) before they launch.
 No replay prebuilds them: there is no table of the row lengths models use,
 so the first process to launch one builds it (§4).
 
