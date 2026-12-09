@@ -108,6 +108,12 @@ K26_TOPK = 8
 K26_MODEL_DIM = 7168
 K26_INTER_DIM = 2048
 K26_QUANTS = ("a8w4",)
+# DeepSeek-R1 (a4w4) / DeepSeek-V3 (a8w4) deployment profile (EP8 / epr32, topk8, d7168 / i2048, SiLU without a
+# SwiGLU clamp).
+R1_EXPERTS_PER_RANKS = (32,)
+R1_TOPK = 8
+R1_MODEL_DIM = 7168
+R1_INTER_DIM = 2048
 # DeepSeek-V4.1-Flash DSpark draft MoE (128 routed experts, topk 3, the target's
 # d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
 # builds the draft layers' instance at its max_num_tokens (the decode-capacity
@@ -203,8 +209,8 @@ def production_jobs(
     V4.1-Flash EP4 / EP2 / EP8 (``v41_flash_mtprs``), with the DSpark draft
     layers' topk-3 instances on each of those EP widths
     (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
-    (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only) and
-    MiniMax-M3.1 EP4 (``m31_mtprs``).
+    (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only),
+    MiniMax-M3.1 EP4 (``m31_mtprs``) and DeepSeek-R1 / V3.
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -280,6 +286,16 @@ def production_jobs(
         swiglu_limit=M31_SWIGLU_LIMIT,
         act=M31_ACT,
         combine_wire=M31_COMBINE_WIRE,
+    )
+    jobs += default_jobs(
+        mtprs,
+        R1_EXPERTS_PER_RANKS,
+        quants=quants,
+        world_size=world_size,
+        topk=R1_TOPK,
+        model_dim=R1_MODEL_DIM,
+        inter_dim=R1_INTER_DIM,
+        swiglu_limit=0.0,
     )
     return jobs
 
