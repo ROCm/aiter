@@ -133,7 +133,6 @@ def _require_shuffled_gfx950_fp8(gfx, q_dtype_w, q_type, weights_shuffled):
 
 def _require_bf16_layout_gfx950(
     gfx,
-    cu_num,
     dtype,
     q_dtype_a,
     q_dtype_w,
@@ -149,7 +148,6 @@ def _require_bf16_layout_gfx950(
     # in _require_shuffled_gfx950_fp8.
     if not (
         gfx == "gfx950"
-        and cu_num == 256
         and dtype == dtypes.bf16
         and q_dtype_a == dtypes.bf16
         and q_dtype_w == dtypes.bf16

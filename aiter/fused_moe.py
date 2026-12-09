@@ -3135,7 +3135,6 @@ def get_2stage_cfgs(
     gfx = get_gfx_runtime()
     _require_bf16_layout_gfx950(
         gfx,
-        cu_num,
         dtype,
         q_dtype_a,
         q_dtype_w,

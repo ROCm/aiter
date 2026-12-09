@@ -488,7 +488,6 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
     # Legacy raises this before the tuned lookup, so no line is logged yet.
     _require_bf16_layout_gfx950(
         problem.arch,
-        problem.cu_num,
         problem.out_dtype,
         problem.act_in.dtype,
         problem.w1.dtype,

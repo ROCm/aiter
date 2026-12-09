@@ -814,10 +814,20 @@ def test_a16w16_gfx950_rejects_unreadable_weight_layout(
 
 
 @pytest.mark.parametrize(
-    "where",
-    [{"gfx": "gfx942"}, {"cu_num": 128}],
-    ids=["gfx942", "128cu"],
+    "overrides,match",
+    [
+        ({"is_shuffled": False, "opus_weights_shuffled": False}, "shuffle_weight"),
+        ({"gate_mode": "interleave"}, "interleaved"),
+    ],
+    ids=["unshuffled", "interleave-mode"],
 )
+def test_a16w16_weight_layout_check_covers_every_gfx950_cu_count(
+    monkeypatch, overrides, match
+):
+    with pytest.raises(RuntimeError, match=match):
+        _a16w16_default(monkeypatch, token=128, cu_num=128, **overrides)
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -826,8 +836,8 @@ def test_a16w16_gfx950_rejects_unreadable_weight_layout(
     ],
     ids=["unshuffled", "interleave-mode"],
 )
-def test_a16w16_weight_layout_check_is_gfx950_256cu_only(monkeypatch, where, overrides):
-    metadata = _a16w16_default(monkeypatch, token=128, **where, **overrides)
+def test_a16w16_weight_layout_check_is_gfx950_only(monkeypatch, overrides):
+    metadata = _a16w16_default(monkeypatch, token=128, gfx="gfx942", **overrides)
     assert _stage1(metadata) is ck_moe_stage1
 
 
