@@ -54,15 +54,19 @@ inline constexpr Options options[] = {
 template <int H, int ID, bool POST = false>
 struct Tuning
 {
-    static_assert(ID >= 0 && (ID < 14 || ID == 24 || ID == 25));
-    static_assert((ID != 24 && ID != 25) || H == 5120);
+    static_assert(ID >= 0 && (ID < 14 || ID == 24 || ID == 25 || ID == 27));
+    static_assert((ID != 24 && ID != 25 && ID != 27) || H == 5120);
     static_assert(H >= 0 && H <= 65536 && H % 32 == 0);
     static_assert(ID == 13 || tuned_hidden<H>);
     static constexpr Options base_options()
     {
         // ID 24 is the 768-token, H=5120 specialization. Its five splits
         // occupy 240 CUs; two K chunks reduce the live tile and LDS footprint.
-        Options result = ID == 24 ? Options{5, 2, 2, 2, 0, 0, 2, false} : options[ID == 25 ? 6 : ID];
+        // ID 27 (mid640) is the same kernel with six ragged splits for 33..40
+        // token tiles: at most five tiles per XCD, so 30 of its 32 CUs.
+        Options result = ID == 24   ? Options{5, 2, 2, 2, 0, 0, 2, false}
+                         : ID == 27 ? Options{6, 2, 2, 2, 0, 0, 2, false}
+                                    : options[ID == 25 ? 6 : ID];
         if constexpr(H != 5120)
         {
             if constexpr(ID <= 5)
@@ -95,11 +99,14 @@ struct Tuning
     }
     // The workspace reserves the base split count; a post call can use a
     // smaller prefix. Explicit split_k requests select generic instead.
+    // mid768 / mid640 post: 128 B-line segments (8 lanes per row line) are
+    // 3-5% faster than the element layout; no-post keeps the element layout.
     static constexpr Options selected =
         POST && ID >= 3 && ID <= 5
             ? Options{H == 5120 ? 20 : 16, 2, H == 7168 ? 1 : 2, 2, 0, 0, 5, true}
-        : POST && ID == 10 && H <= 5120 ? Options{2, 2, 2, 2, 0, 0, 5, true}
-                                        : base_options();
+        : POST && ID == 10 && H <= 5120  ? Options{2, 2, 2, 2, 0, 0, 5, true}
+        : POST && (ID == 24 || ID == 27) ? Options{base_options().split, 2, 2, 2, 0, 0, 2, true}
+                                         : base_options();
     // Keep all four post streams in registers for the 1025..2048-token
     // range. Eight waves cover independent column stripes without a
     // workgroup barrier for every post/collapse step.
@@ -113,11 +120,15 @@ struct Tuning
     static constexpr int decode_rows      = selected.decode_rows;
     static constexpr int prefetch         = selected.prefetch;
     static constexpr bool segment         = selected.segment;
-    static constexpr bool distributed     = ID <= 10 || ID == 24 || ID == 25;
-    static_assert(!distributed || H % (split * groups * 32) == 0);
+    static constexpr bool distributed     = ID <= 10 || ID == 24 || ID == 25 || ID == 27;
+    // Ragged splits deal whole workgroup column units (groups x chunks x 32
+    // columns); the first H / unit % split splits take one unit more.
+    static constexpr bool ragged = ID == 27;
+    static_assert(!distributed || ragged || H % (split * groups * 32) == 0);
     // The distributed staging loop is tuned for complete K tiles. Keep that
     // invariant when choosing hidden-specific chunks and wave groups.
-    static_assert(!distributed || H % (split * groups * streams_per_wave * chunks * 32) == 0);
+    static_assert(!distributed ||
+                  H % ((ragged ? 1 : split) * groups * streams_per_wave * chunks * 32) == 0);
 };
 
 } // namespace aiter::mega_mhc_stream
@@ -1201,9 +1212,26 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
                                                      : lane / 16 * 8;
     const int token               = token_block * BM + row;
     const int split               = split_k > 1 ? (blockIdx.x / 8) % split_k : 0;
-    const int hidden_part         = hidden / (split_k * GROUPS);
-    const int begin               = (split * GROUPS + wg) * hidden_part;
-    const int nblocks             = (tokens + BM - 1) / BM;
+    // Each wave group owns hidden_part columns. A ragged split count deals
+    // whole workgroup units of GROUPS x NC x BK columns, so every wave group of
+    // a workgroup runs the same loop trip count; MAX_PART sizes LDS and the loop.
+    constexpr int STEP_COLS = C::chunks * BK;
+    constexpr int WG_UNITS  = hidden / (GROUPS * STEP_COLS);
+    constexpr bool RAGGED   = C::ragged;
+    static_assert(!RAGGED || (split_k > 1 && WG_UNITS % split_k != 0 && STREAMS == 1 && !FAST_FIN));
+    constexpr int MAX_PART =
+        RAGGED ? (WG_UNITS + split_k - 1) / split_k * STEP_COLS : hidden / (split_k * GROUPS);
+    // Ragged split s owns columns [split_begin(s), split_begin(s) + GROUPS * split_part(s)).
+    auto split_part = [](int s) {
+        return (WG_UNITS / split_k + (s < WG_UNITS % split_k ? 1 : 0)) * STEP_COLS;
+    };
+    auto split_begin = [](int s) {
+        return (s * (WG_UNITS / split_k) + min(s, WG_UNITS % split_k)) * GROUPS * STEP_COLS;
+    };
+    const int hidden_part = RAGGED ? split_part(split) : hidden / (split_k * GROUPS);
+    const int begin =
+        RAGGED ? split_begin(split) + wg * hidden_part : (split * GROUPS + wg) * hidden_part;
+    const int nblocks = (tokens + BM - 1) / BM;
 
     const int tile_token    = token_block * BM;
     const int tile_rows     = C::fixed_tokens ? (C::fixed_tokens < BM ? C::fixed_tokens : BM)
@@ -1251,7 +1279,7 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
     }();
     __shared__ float total[BM][SLOTS];
     __shared__ unsigned int last, ready, handed_mask, handoff_state;
-    __shared__ bf16 staged_x[GROUPS][BM][hidden / (split_k * GROUPS)];
+    __shared__ bf16 staged_x[GROUPS][BM][MAX_PART];
 
     constexpr int ROW_GROUPS        = C::segment ? 2 : 1;
     float post[ROW_GROUPS][STREAMS] = {}, comb[ROW_GROUPS][STREAMS][4] = {},
@@ -1321,11 +1349,13 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
     // The four-stream path already holds all gates and residual streams.
     // Prefetching another residual tile would spill; overlap the first fn
     // chunk with the current tile, then load later fn chunks at their MFMAs.
+    // A ragged split shorter than MAX_PART runs its last step fully masked
+    // (no loads or stores), keeping a constant, fully unrolled trip count.
     Tile current{};
     if constexpr(!LOCAL_STREAMS)
         current = load_tile(begin);
-#pragma unroll(LOCAL_STREAMS ? 1 : STREAMS > 1 ? 2 : (hidden_part + NC * BK - 1) / (NC * BK))
-    for(int ki = 0; ki < hidden_part; ki += NC * BK)
+#pragma unroll(LOCAL_STREAMS ? 1 : STREAMS > 1 ? 2 : (MAX_PART + NC * BK - 1) / (NC * BK))
+    for(int ki = 0; ki < MAX_PART; ki += NC * BK)
     {
         const int k = begin + ki;
         bf16x8 fn[STREAMS][NC][3];
@@ -1592,7 +1622,7 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
         // The two-split variant streams final normalized stores as well as
         // the local-stream post path's residual/sublayer traffic.
         constexpr int norm_store_policy =
-            C::split == 2 || (VARIANT == 24 && !HAS_POST) ? GROUP_NT : RT;
+            C::split == 2 || ((VARIANT == 24 || VARIANT == 27) && !HAS_POST) ? GROUP_NT : RT;
         for(int i = (tid % (256 / STREAMS)) * 8; i < active_rows * hidden_part;
             i += (256 / STREAMS) * 8)
         {
@@ -1622,11 +1652,12 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
     // (the arithmetic of normalize_own_columns).
     auto normalize_all_groups = [&](int t0) {
         constexpr int norm_store_policy =
-            C::split == 2 || (VARIANT == 24 && !HAS_POST) ? GROUP_NT : RT;
+            C::split == 2 || ((VARIANT == 24 || VARIANT == 27) && !HAS_POST) ? GROUP_NT : RT;
 #pragma unroll
         for(int g2 = 0; g2 < GROUPS; ++g2)
         {
-            const int b2 = (split * GROUPS + g2) * hidden_part;
+            const int b2 = RAGGED ? split_begin(split) + g2 * hidden_part
+                                  : (split * GROUPS + g2) * hidden_part;
             for(int i = t0 * 8; i < active_rows * hidden_part; i += 256 * 8)
             {
                 const int r = i / hidden_part, col = i % hidden_part;
@@ -1916,13 +1947,16 @@ __device__ __forceinline__ void distributed_tiles(const bf16* residual,
     if(!GATES_ONLY && handed_mask != 0)
     {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        const int full_part = hidden / split_k;
+        const int even_part = hidden / split_k;
         for(int s = 0; s < split_k; ++s)
             if(handed_mask & (1u << s))
             {
+                // A split's columns are contiguous: GROUPS wave-group parts.
+                const int full_part = RAGGED ? GROUPS * split_part(s) : even_part;
+                const int s_begin   = RAGGED ? split_begin(s) : s * full_part;
                 for(int i = tid * 8; i < tile_rows * full_part; i += THREADS * 8)
                 {
-                    const int r = i / full_part, col = s * full_part + i % full_part;
+                    const int r = i / full_part, col = s_begin + i % full_part;
                     bf16x8 x = load_vector_nbytes<bf16, 8, 16, 3>(g_norm, r * hidden + col);
                     bf16x8 w = load_vector_nbytes<bf16, 8, 16>(g_weight, col), y;
 #pragma unroll
@@ -3695,6 +3729,12 @@ void mega_mhc_bf16(aiter_tensor_t& residual_out,
                     launch.template operator()<H, 24, MXFP8>();
                 else
                     AITER_CHECK(false, "mid768 requires H=5120");
+                return;
+            case 27:
+                if constexpr(H == 5120)
+                    launch.template operator()<H, 27, MXFP8>();
+                else
+                    AITER_CHECK(false, "mid640 requires H=5120");
                 return;
             case 26:
                 // small_m: the small variants' tiling and workspace (ID 5).

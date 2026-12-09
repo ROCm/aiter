@@ -66,6 +66,10 @@ _STREAM_VARIANTS = (
     # workgroup a token row writes residual_out and the layer input, the split
     # tiles only reduce the gates. Chosen per call; same workspace and outputs.
     "small_m",
+    # gfx950, H=5120, T=513..640 (33..40 token tiles): six ragged splits of whole
+    # 128-column units (896 columns for splits 0..3, 768 for 4..5). At most five
+    # tiles per XCD use 30 of its 32 CUs instead of mid768's 25.
+    "mid640",
 )
 
 _SMALL_M_VARIANTS = frozenset(("small16", "small128", "small"))
@@ -84,6 +88,7 @@ _DISTRIBUTED_VARIANTS = frozenset(
         "mid1024",
         "mid2048",
         "mid768",
+        "mid640",
         "post192",
         "gfx1250_split32",
         "gfx1250_split16",
@@ -121,9 +126,12 @@ def _select_stream_variant(tokens, hidden=5120):
         return "generic", 1
     # H=5120 specializations: post192 replaces mid256 over 9..16 token tiles
     # (no-post shares mid256's kernel), and mid768 replaces mid1024 over
-    # 33..48 tiles, where five splits keep the grid within 240 CUs.
+    # 33..48 tiles, where five splits keep the grid within 240 CUs. Up to 40
+    # tiles (five per XCD), mid640's six ragged splits use 30 CUs per XCD.
     if 128 < tokens <= 256 and hidden == 5120:
         return "post192", 16
+    if 512 < tokens <= 640 and hidden == 5120:
+        return "mid640", 6
     if 512 < tokens <= 768 and hidden == 5120:
         return "mid768", 5
     if tokens == 4:
@@ -533,12 +541,14 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             variant, selected_split, distributed = "generic", 1, False
         tagged = variant in _TAGGED_VARIANTS
         split_k = selected_split
-        # Split 3 deals whole 128-column units (ragged for H = 5120).
+        # gfx1250_split3 and mid640 deal whole 128-column units (ragged for H = 5120).
         if (
             not isinstance(split_k, int)
             or not 1 <= split_k <= 32
             or (
-                hidden % 128 if variant == "gfx1250_split3" else hidden % (32 * split_k)
+                hidden % 128
+                if variant in ("gfx1250_split3", "mid640")
+                else hidden % (32 * split_k)
             )
         ):
             raise ValueError("split_k must be 1..32 and H divisible by 32*split_k")
