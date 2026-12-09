@@ -52,11 +52,13 @@
 - [x] naive 第 3 步：mori dispatch / combine 换成自己写的推，代码和单卡测试完成。
 - [x] naive 第 3 步的 4 卡验证：2 层 / 8 层 MEGA-CHECK PASS（0.042265 / 0.113559）；tpr 256：229.2 对第 2 步 240.1、
   线上分离 242.0、完整 MegaMoE 202.4（交替两轮）；kernel 分解见「第 3 步」。
+- [x] naive 第 3 步的 combine 换成一个 kernel 的拉（TDM 读，`5168a1078`）：tpr 256 218.9 对完整 MegaMoE 203.1、
+  线上分离 242.2；见 `NAIVE_COMBINE_PLAN.md`。剩下的步骤见 `NAIVE_ALIGN_PLAN.md`。
 - [ ] naive 第 4 步：dispatch 融进 GEMM1。发送端直接写进接收端 GEMM1 要的按专家排好的布局（要先有 compact plan，让发送端
   知道每一行的位置），按 tile 置 flag，GEMM1 等 flag 后照旧 TDM 读本地；去掉接收端的路由映射和 gather。对齐 #5899 的 S1F。
-  tpr 256 上这一侧和完整版只差 5.9 us（第 3 步的 kernel 分解）。
-- [ ] naive 第 5 步：GEMM2 的 epilogue 直接写对端，去掉单独的 combine（线上 `stage2_fused`）。tpr 256 上这一侧比完整版
-  多 18.6 us，是第 3 步之后剩下差距的大头。
+  combine 换成拉之后，tpr 256 上这一侧比完整版多 9.5 us（kernel 表）。计划见 `NAIVE_ALIGN_PLAN.md`。
+- [ ] naive 第 5 步：GEMM2 的 epilogue 直接写源 rank，去掉 gather_reduce，combine 只读本地（线上 `stage2_fused`）。
+  tpr 256 上这一侧比完整版多 8.5 us（拉之前是 18.6）。建议先于第 4 步做，计划见 `NAIVE_ALIGN_PLAN.md`。
 - [ ] naive 在 decode 档（tpr 8 / 64，tile 16）还没测：第 0 步的扫描只覆盖了 97 专家表的 tpr 256–8192。
 - [ ] 「后续复现计划」的第 2–5 项（#7921、#7960、#8728、#8667）。
 
