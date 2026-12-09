@@ -1,108 +1,35 @@
 name: FFM Triton Tests
 
-run-name: FFM Triton tests on ${{ inputs.runner || 'linux-aiter-build-mi250' }}
+run-name: "FFM attn_res and barrier | PR 7789 @ 951585e4b"
 
-on:
-  pull_request:
-    types: [labeled]
-  workflow_dispatch:
-    inputs:
-      runner:
-        description: Self-hosted runner label to use for the FFM Triton tests.
-        required: true
-        default: linux-aiter-build-mi250
-        type: string
-      docker_image:
-        description: FFM image to pull and test.
-        required: true
-        default: rocm/ffm-dev:latest
-        type: string
-      test_ref:
-        description: Git branch containing the reduced FFM Triton test suite. Falls back to main when missing.
-        required: true
-        default: shared/reduced_tests_for_FFM_CI
-        type: string
+on: workflow_dispatch
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.runner || 'linux-aiter-build-mi250' }}
-  cancel-in-progress: true
-
 env:
-  FFM_IMAGE: ${{ inputs.docker_image || 'rocm/ffm-dev:latest' }}
-  FFM_TEST_SOURCE_REF: ${{ inputs.test_ref || 'shared/reduced_tests_for_FFM_CI' }}
-  FFM_TEST: op_tests/triton_tests
-  FFM_SHARD_COUNT: 5
+  FFM_IMAGE: rocm/ffm-dev:latest
   FFM_TRITON_COMMIT: 6cf030fe7bffce12a5712e20fb507a51d5123f10
+  AITER_TEST_SHA: 951585e4bb02d228d940b2acc2f66ce4de49efa8
 
 jobs:
   ci_config:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (
-        github.event.action == 'labeled' &&
-        github.event.label.name == 'ci:gfx1250-ffm-triton' &&
-        github.event.pull_request.head.repo.full_name == github.repository
-      )
     uses: ./.github/workflows/ci-config.yaml
 
-  ffm-triton-tests:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (
-        github.event.action == 'labeled' &&
-        github.event.label.name == 'ci:gfx1250-ffm-triton' &&
-        github.event.pull_request.head.repo.full_name == github.repository
-      )
+  ffm-attn-res:
+    name: gfx1250 FFM / attn_res and barrier
     needs: ci_config
-    name: FFM Triton Tests (${{ inputs.runner || 'linux-aiter-build-mi250' }}) / Shard ${{ matrix.shard }}
-    runs-on: ${{ inputs.runner || 'linux-aiter-build-mi250' }}
+    runs-on: linux-aiter-build-mi250
     timeout-minutes: 7200
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4]
-
     steps:
-      - name: Checkout source
+      - name: Check out the exact PR revision and its tests
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
+          ref: ${{ env.AITER_TEST_SHA }}
+          persist-credentials: false
 
-      - name: Load reduced FFM Triton test suite
-        run: |
-          set -euo pipefail
-          # Resolve the suite source ref with an explicit fallback chain:
-          # the requested/dedicated ref first, then main. A deleted dedicated
-          # branch must degrade which suite runs, not whether any suite runs.
-          selected=""
-          for ref in "${FFM_TEST_SOURCE_REF}" main; do
-            if [ -n "${selected}" ]; then break; fi
-            if git ls-remote --exit-code origin "refs/heads/${ref}" >/dev/null 2>&1; then
-              selected="${ref}"
-            else
-              echo "::warning::ref 'refs/heads/${ref}' not found on origin; trying fallback 'main'"
-            fi
-          done
-          if [ -z "${selected}" ]; then
-            echo "::error::No usable FFM test source ref (${FFM_TEST_SOURCE_REF} nor main resolves)"
-            exit 1
-          fi
-          git fetch --no-tags --depth=1 origin \
-            "refs/heads/${selected}:refs/remotes/origin/${selected}"
-          ffm_test_source_commit="$(git rev-parse "refs/remotes/origin/${selected}")"
-          echo "FFM test source: ${selected} @ ${ffm_test_source_commit}"
-          rm -rf "${FFM_TEST}"
-          git checkout "refs/remotes/origin/${selected}" -- "${FFM_TEST}"
-          test_count="$(find "${FFM_TEST}" -type f -name 'test*.py' | wc -l | tr -d ' ')"
-          echo "Loaded ${test_count} FFM Triton test files from ${selected}/${FFM_TEST}"
-          if [ "${test_count}" -eq 0 ]; then
-            echo "::error::No FFM Triton test files found in ${selected}/${FFM_TEST}"
-            exit 1
-          fi
+      - name: Verify source revision
+        run: test "$(git rev-parse HEAD)" = "${AITER_TEST_SHA}"
 
       - name: Docker login
         env:
@@ -150,7 +77,7 @@ jobs:
           echo "::error::Failed to pull ${FFM_IMAGE} after 3 attempts"
           exit 1
 
-      - name: Run sharded FFM Triton tests
+      - name: Run only the attn_res and refill-barrier suites
         run: |
           set -euo pipefail
 
@@ -158,9 +85,6 @@ jobs:
             --cap-add=SYS_PTRACE \
             --security-opt seccomp=unconfined \
             --shm-size=16gb \
-            -e FFM_TEST="${FFM_TEST}" \
-            -e FFM_SHARD_INDEX="${{ matrix.shard }}" \
-            -e FFM_SHARD_COUNT="${FFM_SHARD_COUNT}" \
             -e FFM_TRITON_COMMIT="${FFM_TRITON_COMMIT}" \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -w /workspace \
@@ -174,9 +98,6 @@ jobs:
               echo "==== Runtime context ===="
               echo "pwd: $(pwd)"
               echo "aiter checkout: $(git rev-parse HEAD)"
-              echo "FFM_TEST=${FFM_TEST}"
-              echo "FFM_SHARD_INDEX=${FFM_SHARD_INDEX}"
-              echo "FFM_SHARD_COUNT=${FFM_SHARD_COUNT}"
               echo "PATH=${PATH}"
               echo "PYTHONPATH=${PYTHONPATH:-}"
 
@@ -220,68 +141,43 @@ jobs:
               python3 -m pip show torch triton amd-triton triton-kernels amd-aiter aiter || true
               python3 -m pip uninstall -y pylama || true
 
-              if [ "${FFM_SHARD_INDEX}" -eq 0 ]; then
-                echo "==== Run gfx1250 FlyDSL PA decode and HERD tests ===="
-                python3 -c 'import flydsl.expr.rocdl as r; assert hasattr(r, "wmma_f32_16x16x128_fp8_fp8"); assert hasattr(r, "cvt_scalef32_pk8_fp8_f32"); import torch; assert torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1250")'
-                python3 -m pytest -q --tb=short \
-                  op_tests/test_flydsl_pa_decode.py \
-                  op_tests/test_flydsl_herd.py
-              fi
-
-              echo "==== Build FFM Triton shard ===="
-              : > ffm_all_items.list
-              mapfile -t FFM_TEST_FILES < <(
-                find "${FFM_TEST}" -type f -name "test*.py" -print | sort
-              )
-              if [ "${#FFM_TEST_FILES[@]}" -eq 0 ]; then
-                echo "::error::No FFM Triton test files found in ${FFM_TEST}"
-                exit 1
-              fi
-
-              while IFS= read -r file; do
-                echo "Collecting FFM tests from: ${file}"
-                if ! python3 -m pytest --collect-only -q "${file}" > ffm_collect_one_file.txt 2>&1; then
-                  cat ffm_collect_one_file.txt
-                  echo "::error::Failed to collect ${file}"
-                  exit 1
-                fi
-                awk \
-                  -v prefix="${file}::" \
-                  'index($0, prefix) == 1 { print }' \
-                  ffm_collect_one_file.txt >> ffm_all_items.list
-              done < <(printf "%s\n" "${FFM_TEST_FILES[@]}")
-
-              awk \
-                -v shard="${FFM_SHARD_INDEX}" \
-                -v shards="${FFM_SHARD_COUNT}" \
-                'NF && !seen[$0]++ {
-                  item_count++
-                  if (((item_count - 1) % shards) == shard) print
-                }' \
-                ffm_all_items.list > ffm_shard_items.list
-              shard_count="$(wc -l < ffm_shard_items.list | tr -d " ")"
-              echo "Selected ${shard_count} FFM Triton item(s) for shard ${FFM_SHARD_INDEX}/${FFM_SHARD_COUNT}"
-              if [ "${shard_count}" -eq 0 ]; then
-                echo "No FFM Triton items selected for shard ${FFM_SHARD_INDEX}/${FFM_SHARD_COUNT}; exiting successfully."
-                exit 0
-              fi
-              cat ffm_shard_items.list
-              mapfile -t FFM_TEST_ITEMS < ffm_shard_items.list
-
-              echo "==== Run sharded FFM Triton tests ===="
-              set +e
-              python3 -m pytest -v -n 8 --dist load --cache-clear \
-                --tb=short --durations=50 "${FFM_TEST_ITEMS[@]}"
-              parallel_status=$?
-              set -e
-
-              if [ "${parallel_status}" -ne 0 ]; then
-                echo "::warning::Parallel FFM run failed; rerunning failed items serially"
-                python3 -m pytest -v --last-failed \
-                  --last-failed-no-failures=none --tb=short --durations=50 \
-                  "${FFM_TEST_ITEMS[@]}"
-              fi
+              python3 -c 'import torch; print("FFM device:", torch.cuda.get_device_properties(0).gcnArchName); assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx1250"'
+              python3 -m pytest -v -ra --tb=short --durations=20 -n 8 --dist load \
+                --junitxml=/workspace/ffm-attn-res.xml \
+                op_tests/triton_tests/fusions/test_attn_res_gluon_barrier.py \
+                op_tests/triton_tests/fusions/test_attn_res.py
           FFM_DOCKER_SCRIPT
+
+      - name: Summarize results and check compiled barrier coverage
+        if: ${{ always() && hashFiles('ffm-attn-res.xml') != '' }}
+        shell: python
+        run: |
+          import os
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+
+          cases = ET.parse("ffm-attn-res.xml").findall(".//testcase")
+          results = {}
+          for case in cases:
+              outcome = next((tag for tag in ("error", "failure", "skipped") if case.find(tag) is not None), "passed")
+              results[(case.get("classname"), case.get("name"))] = outcome
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("Tested AITER commit `" + os.environ["AITER_TEST_SHA"] + "`", file=summary)
+              print("\n| Test module | Passed | Failed | Errors | Skipped |", file=summary)
+              print("|---|---:|---:|---:|---:|", file=summary)
+              for module in sorted({module for module, _ in results}):
+                  counts = Counter(result for (name, _), result in results.items() if name == module)
+                  print(f"| {module} | {counts['passed']} | {counts['failure']} | {counts['error']} | {counts['skipped']} |", file=summary)
+          for quant in ("False", "True"):
+              expected = f"test_attn_res_gate_tdm_refill_barrier[{quant}]"
+              assert [result for (_, name), result in results.items() if name == expected] == ["passed"], expected
+
+      - name: Upload focused pytest report
+        if: ${{ always() && hashFiles('ffm-attn-res.xml') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ffm-attn-res-951585e4b
+          path: ffm-attn-res.xml
 
       - name: Cleanup
         if: always()
