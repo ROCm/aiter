@@ -1,5 +1,13 @@
+import logging
+import os
 import torch
 import triton
+
+_FQKNM_HOSTFAST = os.environ.get("AITER_FQKNM_HOSTFAST", "0") == "1"
+_IS_GFX1250 = None
+_CFG_JSON_CACHE = {}
+_LAYOUT_CACHE = {}
+_FINFO_MAX_CACHE = {}
 
 from aiter.ops.triton._gluon_kernels.gfx1250.fusions.fused_qk_norm_mrope import (
     HEAD_DIM,
@@ -79,6 +87,13 @@ def _k4v8_config(num_tokens: int, q_heads: int) -> dict:
 
 
 def _get_config(config_name: str, num_rows: int) -> dict:
+    if _FQKNM_HOSTFAST:
+        configs = _CFG_JSON_CACHE.get(config_name)
+        if configs is None:
+            config_dir = resolve_config_dir("fusions", config_name, backend="gluon")
+            configs = load_config_json(f"{config_dir}/DEFAULT.json")
+            _CFG_JSON_CACHE[config_name] = configs
+        return select_leq_config(configs, num_rows, prefix="ROWS_LEQ_")
     config_dir = resolve_config_dir("fusions", config_name, backend="gluon")
     configs = load_config_json(f"{config_dir}/DEFAULT.json")
     return select_leq_config(configs, num_rows, prefix="ROWS_LEQ_")
@@ -104,7 +119,13 @@ def _launch(
     v_fp4pt=False,
     num_tokens=None,
 ):
-    assert arch_info.get_arch() == "gfx1250"
+    if _FQKNM_HOSTFAST:
+        global _IS_GFX1250
+        if _IS_GFX1250 is None:
+            _IS_GFX1250 = arch_info.get_arch() == "gfx1250"
+        assert _IS_GFX1250
+    else:
+        assert arch_info.get_arch() == "gfx1250"
     rows = q.shape[0]
     # Only the first num_tokens rows are computed (the rest are a graph bucket's pad rows); the outputs
     # keep all the rows, the pad ones unwritten.
@@ -140,15 +161,16 @@ def _launch(
         return q_out, k_out
     # Only the row kernel writes an fp8 cache (and so an A8K4V8 one, which is always fp8).
     tdm = config["TDM"] and not fp8
-    _LOGGER.info(
-        "FUSED_QK_NORM_MROPE: T=%d Hq=%d Hk=%d cache=%s TDM=%s fp8=%s",
-        num_tokens,
-        q_heads,
-        k_heads,
-        cache,
-        tdm,
-        fp8,
-    )
+    if _LOGGER.get_logger().isEnabledFor(logging.INFO):
+        _LOGGER.info(
+            "FUSED_QK_NORM_MROPE: T=%d Hq=%d Hk=%d cache=%s TDM=%s fp8=%s",
+            num_tokens,
+            q_heads,
+            k_heads,
+            cache,
+            tdm,
+            fp8,
+        )
 
     min_tokens = _k4v4pt_min_tokens(q_heads) if v_fp4pt else _k4v8_min_tokens(q_heads)
     if k_nvfp4 and 0 < min_tokens <= num_tokens:
@@ -228,7 +250,11 @@ def _launch(
         cache_args += (1.0 / kv_scale if fp8 else 1.0,)
         fp8_kwargs = {
             "FP8": fp8,
-            "FP8_MAX": torch.finfo(cache_dtype).max if fp8 else 0.0,
+            "FP8_MAX": (
+                _FINFO_MAX_CACHE.setdefault(cache_dtype, torch.finfo(cache_dtype).max)
+                if (_FQKNM_HOSTFAST and fp8)
+                else (torch.finfo(cache_dtype).max if fp8 else 0.0)
+            ),
             "K_NVFP4": k_nvfp4,
             "SCALE_PRESHUFFLE": min(128, k_cache.shape[2]) if k_nvfp4 else 128,
         }
@@ -253,7 +279,11 @@ def _launch(
         BLOCK_SIZE=(k_cache.shape[2] if k_nvfp4 else k_cache.shape[3]) if cache else 1,
         **fp8_kwargs,
         num_warps=num_warps,
-        **get_fused_qk_norm_mrope_layouts(num_warps),
+        **(
+            _LAYOUT_CACHE.setdefault(num_warps, get_fused_qk_norm_mrope_layouts(num_warps))
+            if _FQKNM_HOSTFAST
+            else get_fused_qk_norm_mrope_layouts(num_warps)
+        ),
     )
     return q_out, k_out
 
