@@ -277,6 +277,22 @@ def get_GEMM_A16W16_tuned_config(
     return None
 
 
+def selection_of(config) -> dict | None:
+    """The backend and kernel that a tuned row or a resolved config selects.
+
+    Returns None when the mapping names no backend (a shape with no row).
+    The tuner's ``expected_selection`` and the probe's recorder both use this.
+    """
+    libtype = config.get("libtype")
+    if libtype is None or pd.isna(libtype) or str(libtype) == "":
+        return None
+    name = config.get("kernelName")
+    return {
+        "libtype": str(libtype),
+        "kernelName": name if isinstance(name, str) else "",
+    }
+
+
 @functools.lru_cache(maxsize=4096)
 def get_GEMM_A16W16_config(
     M: int,
