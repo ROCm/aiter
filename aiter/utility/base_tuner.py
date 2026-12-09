@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import json
 import math
 import os
 import shutil
@@ -25,6 +26,8 @@ from aiter.utility.selection_policy import LATENCY, make_policy, use_policy
 _REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
 
 INVALID_TIME = -1
+
+RUN_CONFIG_RESULT_PREFIX = "RUN_CONFIG_RESULT "
 
 # A launch that misses a FlyDSL AOT entry builds it, for later processes: not
 # for the candidate configs a tuner tries, of which one or none is kept.
@@ -1024,7 +1027,14 @@ class TunerCommon:
             iters=args.iters,
             timeout=args.timeout,
             repository_root=_REPOSITORY_ROOT,
+            err_limit=self._get_run_config_err_ratio_limit(row, args),
         )
+
+    def table_name(self) -> str:
+        """The tuned table this run serves, as ``model_config_files`` names it.
+        A tuner that serves more than one table overrides this."""
+        default = self.get_arg_defaults().get("tune_file", "")
+        return os.path.splitext(os.path.basename(default))[0]
 
     def _with_model_configs(self, config_file):
         """``config_file`` plus the model_configs CSVs serving merges with the
@@ -1032,8 +1042,7 @@ class TunerCommon:
         there. Only a table the tuner wrote and times itself stands in for the
         default table; a file the user names, in the config variable or with
         ``--run_config``, is read as given, as serving reads it."""
-        default = self.ARG_DEFAULTS.get("tune_file", "")
-        name = os.path.splitext(os.path.basename(default))[0]
+        name = self.table_name()
         if not config_file or not name or config_file != self._substituted_config:
             return config_file
         own = os.path.realpath(config_file)
@@ -1098,16 +1107,20 @@ class TunerCommon:
             ):
                 unchecked_rows += 1
             if stale:
-                status = f"error: stale: {stale}"
+                code, status = "stale", f"error: stale: {stale}"
             elif passed:
-                status = "ok"
+                code, status = verification.status, "ok"
+            elif verification.status == "mismatch":
+                code, status = "mismatch", f"mismatch: {verification.detail}"
             else:
-                status = f"error: {verification.status}: {verification.detail}"
+                code = verification.status
+                status = f"error: {code}: {verification.detail}"
             results.append(
                 {
                     "shape": str(tuple(shape[key] for key in self.keys)),
                     "e2e_us": verification.latency_us if passed else -1,
                     "status": status,
+                    "code": code,
                     "selection": "; ".join(
                         ",".join(f"{k}={v}" for k, v in sorted(observed.items()))
                         for observed in (verification.observed if verification else [])
@@ -1196,6 +1209,35 @@ class TunerCommon:
             return "UNKNOWN", ""
         return status.upper(), ""
 
+    def _report_run_config(self, results) -> int:
+        """Print one ``RUN_CONFIG_RESULT {json}`` line and return how many rows
+        failed. ``counts`` has one entry per typed status (``verified``,
+        ``unchecked``, ``wrong_selection``, ``mismatch``, ``failed``, ``stale``,
+        or ``ok`` from a family without a probe). A failed row is one the table
+        shows as ERROR or MISMATCH."""
+        counts: dict[str, int] = {}
+        failures = []
+        for result in results:
+            summary, detail = self._split_benchmark_status(result.get("status"))
+            code = result.get("code") or {"ERROR": "failed"}.get(
+                summary, summary.lower()
+            )
+            counts[code] = counts.get(code, 0) + 1
+            if summary in ("ERROR", "MISMATCH"):
+                failures.append(
+                    {
+                        "shape": result.get("shape", ""),
+                        "code": code,
+                        "detail": detail[:500],
+                    }
+                )
+        print(
+            RUN_CONFIG_RESULT_PREFIX
+            + json.dumps({"counts": counts, "failures": failures}, sort_keys=True),
+            flush=True,
+        )
+        return len(failures)
+
     # Margin added to CSV observed errRatio to absorb seed/run-to-run variance.
     _ERR_RATIO_MARGIN = 0.05
 
@@ -1206,7 +1248,7 @@ class TunerCommon:
 
         Tuned CSVs store the observed error ratio at tuning time, which may
         have been measured with a different random seed. Adding a small margin
-        (default 4%) absorbs the run-to-run variance so that run_config does
+        (0.05) absorbs the run-to-run variance so that run_config does
         not falsely flag kernels whose error fluctuates slightly across seeds.
         """
         default_limit = float(
@@ -2055,6 +2097,10 @@ class TunerCommon:
                 )
                 results = self.run_config(args)
                 self._print_benchmark_results("Benchmark (default)", results)
+            failed = self._report_run_config(results)
+            if failed:
+                logger.error(f"--run_config: {failed} of {len(results)} rows failed")
+                sys.exit(1)
             return self.tunedf if self.tunedf is not None else pd.DataFrame()
 
         # Only include batches that fully completed compare+update in the final summary.
