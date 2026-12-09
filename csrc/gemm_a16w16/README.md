@@ -43,6 +43,20 @@ python3 csrc/gemm_a16w16/gemm_a16w16_tune.py \
   --libtype asm
 ```
 
+Both scripts exit 0 when the tune or the check passes and non-zero when it fails.
+`operators-tuning` runs `gemm_tuner.py`, so use it to tune and to verify.
+
+To verify tuned rows, run them through the op in a fresh process:
+
+```bash
+python3 csrc/gemm_a16w16/gemm_tuner.py --run_config aiter/configs/bf16_tuned_gemm.csv
+```
+
+Each row must run correctly, and `gemm_a16w16` must pick the backend and kernel the row names.
+The last line of the output is `RUN_CONFIG_RESULT {json}` with `counts` per status and a `failures` list.
+A failed row has the status `wrong_selection`, `mismatch`, `stale` or `failed`, and the exit code is 1.
+`--errRatio` sets the error limit, as for tuning. A row's own `err_ratio` plus 0.05 raises it for that row.
+
 Results are written to `aiter/configs/bf16_tuned_gemm.csv`:
     |**gfx**|**cu_num**|**M**|**N**|**K**|**bias**|**dtype**|**outdtype**|**scaleAB**|**bpreshuffle**|**libtype**|**solidx**|**splitK**|**us**|**kernelName**|**err_ratio**|**tflops**|**bw**|
     |-------|----------|-----|-----|-----|--------|---------|------------|-----------|---------------|-----------|----------|----------|------|--------------|-------------|----------|------|

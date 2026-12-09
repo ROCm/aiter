@@ -4,7 +4,8 @@
 
 Production tuning uses ``gradlib/gemm_tuner.py``. This module keeps the
 single-kid runner and candidate helpers imported by Gradlib; output defaults
-to ``/tmp``.
+to ``/tmp``. Its ``--run_config`` uses the A16W16 selection probe, so an OPUS
+row is checked as every other A16W16 row is.
 """
 
 import json
@@ -1458,12 +1459,9 @@ class OpusGemmA16W16Tuner(GemmCommonTuner):
     }
 
     def expected_selection(self, row):
-        libtype = row.get("libtype")
-        if libtype is None or pd.isna(libtype) or str(libtype) == "":
-            return None
-        from aiter.tuned_gemm import a16w16_selection
+        from aiter.tuned_gemm import selection_of
 
-        return a16w16_selection(row)
+        return selection_of(row)
 
     # 17-column schema matching aiter/configs/model_configs/gptoss_bf16_tuned_gemm.csv exactly.
     OUT_COLUMNS: ClassVar[list[Any]] = [

@@ -13,10 +13,12 @@ Run:
 import ast
 import glob
 import importlib.util
+import inspect
 import os
 import runpy
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from typing import ClassVar
@@ -28,6 +30,7 @@ import torch
 import aiter.tuned_gemm as tuned
 import csrc.gemm_a16w16.gemm_a16w16_tune as probe_module
 from aiter.test_common import checkAllclose
+from aiter.utility import dispatch_verification
 from aiter.utility.base_tuner import GemmCommonTuner
 from csrc.gemm_a16w16.gemm_a16w16_tune import (
     GemmA16W16Tuner,
@@ -194,9 +197,7 @@ class TestSelectionMatchesRuntime(unittest.TestCase):
                 )
                 if config is None:
                     stale.append(key)
-                elif tuned.a16w16_selection(config) != self.tuner.expected_selection(
-                    row
-                ):
+                elif tuned.selection_of(config) != self.tuner.expected_selection(row):
                     wrong.append(key)
         self.assertEqual(stale, [], "rows that dispatch no longer honours")
         self.assertEqual(wrong, [], "rows that dispatch to another selection")
@@ -208,7 +209,7 @@ class TestSelectionMatchesRuntime(unittest.TestCase):
             {"libtype": "asm", "solidx": 0, "kernelName": None},
         ):
             with self.subTest(libtype=config["libtype"]):
-                selection = tuned.a16w16_selection(config)
+                selection = tuned.selection_of(config)
                 self.assertEqual(selection["libtype"], config["libtype"])
                 self.assertEqual(selection["kernelName"], "")
 
@@ -248,6 +249,18 @@ class TestOpusErrRatio(unittest.TestCase):
         self.assertEqual(GemmCommonTuner.ARG_DEFAULTS["errRatio"], 0.05)
         self.assertEqual(GemmA16W16Tuner.ARG_DEFAULTS["errRatio"], 0.05)
 
+    def test_both_tuners_take_their_selection_from_selection_of(self):
+        method = next(
+            node
+            for node in self._opus_class().body
+            if isinstance(node, ast.FunctionDef) and node.name == "expected_selection"
+        )
+        self.assertIn("return selection_of(row)", ast.unparse(method))
+        self.assertIn(
+            "return selection_of(row)",
+            inspect.getsource(GemmA16W16Tuner.expected_selection),
+        )
+
     def test_both_tuners_name_the_same_probe(self):
         self.assertEqual(
             ast.literal_eval(self._class_value("SELECTION_PROBE_MODULE")), PROBE_MODULE
@@ -281,7 +294,7 @@ def _scaled(reference):
 
 
 class TestSelectionProbe(unittest.TestCase):
-    """The probe limit and the ``-m`` entry, on CPU with a stub for the op."""
+    """The probe child, on CPU with a stub for the op."""
 
     ROW: ClassVar[dict] = {
         "M": 64,
@@ -295,8 +308,12 @@ class TestSelectionProbe(unittest.TestCase):
         "err_ratio": 0.0,
     }
 
-    def _probe(self, corrupt, **row):
+    def _probe(self, corrupt, calls=None):
+        torch_backend = tuned.solMap["torch"]
+
         def stub_op(inp, weights, **kwargs):
+            if calls is not None:
+                calls.append(tuned.solMap["torch"] is not torch_backend)
             out = torch.nn.functional.linear(inp.float(), weights.float()).to(
                 torch.bfloat16
             )
@@ -316,29 +333,25 @@ class TestSelectionProbe(unittest.TestCase):
             mock.patch("aiter.tuned_gemm.gemm_a16w16", stub_op),
             mock.patch("aiter.test_common.run_perftest", run_perftest),
         ):
-            return selection_probe({**self.ROW, **row}, warmup=1, iters=2)
+            return selection_probe(
+                dict(self.ROW), warmup=1, iters=2, family="gemm_a16w16"
+            )
 
-    @staticmethod
-    def _wrong_fraction(out):
-        out = out.clone()
-        out.view(-1)[::12] += 100
-        return out
-
-    def test_a_correct_output_passes(self):
+    def test_a_correct_output_has_no_error(self):
         result = self._probe(lambda out: out)
         self.assertEqual(result["err_ratio"], 0.0)
         self.assertEqual(result["latency_us"], 1.0)
 
-    def test_a_nan_output_is_rejected(self):
+    def test_a_wrong_output_returns_its_error_ratio_for_the_parent_to_judge(self):
+        limit = GemmCommonTuner.ARG_DEFAULTS["errRatio"]
         for name, wrong in (("half NaN", _half_nan), ("all NaN", _all_nan)):
-            with self.subTest(candidate=name), self.assertRaises(AssertionError):
-                self._probe(wrong)
+            with self.subTest(candidate=name):
+                self.assertGreater(self._probe(wrong)["err_ratio"], limit)
 
-    def test_the_limit_is_the_row_err_ratio_plus_the_margin(self):
-        with self.assertRaises(AssertionError):
-            self._probe(self._wrong_fraction, err_ratio=0.0)
-        result = self._probe(self._wrong_fraction, err_ratio=0.05)
-        self.assertGreater(result["err_ratio"], 0.05)
+    def test_only_the_first_call_runs_the_recording_backends(self):
+        wrapped = []
+        self._probe(lambda out: out, wrapped)
+        self.assertEqual(wrapped, [True, False])
 
     def test_the_module_entry_reaches_the_probe_runner(self):
         environment = dict(os.environ, PYTHONPATH=ROOT)
@@ -352,8 +365,43 @@ class TestSelectionProbe(unittest.TestCase):
             check=False,
             timeout=300,
         )
-        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.returncode, 2)
         self.assertIn("AITER_SELECTION_PROBE_REQUEST", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+
+class TestRecordingBackends(unittest.TestCase):
+    """The probe child records the dispatch. The serving path does not."""
+
+    def test_a_call_through_the_op_records_the_selection_it_made(self):
+        original = dict(tuned.solMap)
+        inp = torch.randn(4, 16, dtype=torch.bfloat16)
+        weights = torch.randn(8, 16, dtype=torch.bfloat16)
+        with tempfile.TemporaryDirectory() as directory:
+            trace = os.path.join(directory, "trace.jsonl")
+            with (
+                mock.patch.dict(os.environ, {"AITER_DISPATCH_TRACE_FILE": trace}),
+                mock.patch.object(dispatch_verification, "_recorded", set()),
+            ):
+                with probe_module._recording_backends("gemm_a16w16-test"):
+                    tuned.gemm_a16w16(inp, weights)
+                observed = dispatch_verification.read_selections(
+                    trace, "gemm_a16w16-test"
+                )
+        self.assertEqual(observed, [{"libtype": "torch", "kernelName": ""}])
+        self.assertEqual(tuned.solMap, original)
+
+    def test_the_table_is_restored_when_the_call_raises(self):
+        original = dict(tuned.solMap)
+        with (
+            self.assertRaises(RuntimeError),
+            probe_module._recording_backends("gemm_a16w16-test"),
+        ):
+            raise RuntimeError("boom")
+        self.assertEqual(tuned.solMap, original)
+
+    def test_the_serving_path_has_no_recording_call(self):
+        self.assertNotIn("record_selection", inspect.getsource(tuned))
 
 
 class TestWrongCandidateIsRejected(unittest.TestCase):

@@ -10,6 +10,7 @@ hipblaslt is opt-in via --with-hipblaslt (imports from gradlib).
 """
 
 import argparse
+import contextlib
 import functools
 import os
 import sys
@@ -573,12 +574,9 @@ class GemmA16W16Tuner(GemmCommonTuner):
         return super().calculate(results, bpes=(2, 2, 2))
 
     def expected_selection(self, row):
-        libtype = row.get("libtype")
-        if libtype is None or pd.isna(libtype) or str(libtype) == "":
-            return None
-        from aiter.tuned_gemm import a16w16_selection
+        from aiter.tuned_gemm import selection_of
 
-        return a16w16_selection(row)
+        return selection_of(row)
 
     def get_untuned_gemm_list(self, untuned_gemm_file):
         assert os.path.exists(
@@ -1120,11 +1118,36 @@ class GemmA16W16Tuner(GemmCommonTuner):
 # ---------------------------------------------------------------------------
 
 
-def selection_probe(row, warmup, iters):
+@contextlib.contextmanager
+def _recording_backends(family):
+    """Make each backend of ``tuned_gemm.solMap`` record what it is handed.
+
+    Only the probe child does this, so serving runs the unwrapped table.
+    """
+    from aiter import tuned_gemm
+
+    def recording(backend):
+        def run(*args, config, **kwargs):
+            dispatch_verification.record_selection(
+                family, **tuned_gemm.selection_of(config)
+            )
+            return backend(*args, config=config, **kwargs)
+
+        return run
+
+    backends = dict(tuned_gemm.solMap)
+    tuned_gemm.solMap.update({name: recording(fn) for name, fn in backends.items()})
+    try:
+        yield
+    finally:
+        tuned_gemm.solMap.update(backends)
+
+
+def selection_probe(row, warmup, iters, family):
     """Run one row through the public op, as serving does, and time it.
 
-    Raises if the output is off the torch reference by more than the row's
-    err_ratio plus the run_config margin.
+    One call with the backends wrapped records the selection. The timed calls
+    run the unwrapped table. The parent compares ``err_ratio`` with its limit.
     """
     from aiter.test_common import checkAllclose, run_perftest
     from aiter.tuned_gemm import gemm_a16w16
@@ -1143,16 +1166,21 @@ def selection_probe(row, warmup, iters):
         row["bias"],
     )
     weights = data["shuffleweights"] if preshuffle else data["weights"]
+    options = {
+        "bias": data["bias"],
+        "otype": outdtype,
+        "scale_a": data["x_scale"] if scale_ab else None,
+        "scale_b": data["w_scale"] if scale_ab else None,
+    }
+    with _recording_backends(family):
+        gemm_a16w16(data["inp"], weights, **options)
     out, us = run_perftest(
         gemm_a16w16,
         data["inp"],
         weights,
-        bias=data["bias"],
-        otype=outdtype,
-        scale_a=data["x_scale"] if scale_ab else None,
-        scale_b=data["w_scale"] if scale_ab else None,
+        **options,
         num_warmup=int(warmup),
-        num_iters=max(2, int(iters)),
+        num_iters=int(iters),
     )
     ref = get_gemm_ref(
         data["inp"],
@@ -1165,12 +1193,6 @@ def selection_probe(row, warmup, iters):
     )
     tol, _ = _default_tol(outdtype)
     err_ratio = checkAllclose(out, ref, atol=tol, rtol=tol, msg="selection probe ")
-    limit = max(
-        GemmA16W16Tuner.ARG_DEFAULTS["errRatio"],
-        float(row.get("err_ratio", 0.0)) + GemmA16W16Tuner._ERR_RATIO_MARGIN,
-    )
-    if err_ratio > limit:
-        raise AssertionError(f"err_ratio {err_ratio:.6g} is above {limit:.6g}")
     return {"latency_us": float(us), "err_ratio": float(err_ratio)}
 
 

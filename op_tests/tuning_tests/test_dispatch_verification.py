@@ -13,6 +13,8 @@ child that ran correctly and recorded exactly the selection the row names.
 
 import argparse
 import importlib.util
+import io
+import json
 import os
 import tempfile
 import textwrap
@@ -53,12 +55,13 @@ STUB_FAMILY_SOURCE = textwrap.dedent(f"""\
     spec.loader.exec_module(dispatch_verification)
 
 
-    def probe(row, *, warmup, iters):
+    def probe(row, *, warmup, iters, family):
+        assert family == "stub", family
         with open(os.environ["STUB_CONFIG"], encoding="utf-8") as file:
             lines = file.read().split()
         backend = lines[0] if lines else "ck"
-        if backend == "m,backend":
-            table = dict(line.split(",") for line in lines[1:])
+        if backend.startswith("m,backend"):
+            table = dict(line.split(",")[:2] for line in lines[1:])
             backend = table.get(str(row["m"]), "ck")
             backend = "ck" if backend in ("retired", "ignored") else backend
         if backend != "nothing":
@@ -68,7 +71,12 @@ STUB_FAMILY_SOURCE = textwrap.dedent(f"""\
             raise AssertionError("output differs from the reference")
         if row.get("no_latency"):
             return {{}}
-        return {{"latency_us": row.get("latency_us", 1.5)}}
+        result = {{"latency_us": row.get("latency_us", 1.5)}}
+        if "measured" in row:
+            result["err_ratio"] = row["measured"]
+        if row.get("echo_iters"):
+            result["latency_us"] = iters
+        return result
 
 
     if __name__ == "__main__":
@@ -89,7 +97,7 @@ class _StubFamily(unittest.TestCase):
         path.write_text(backend)
         return str(path)
 
-    def verify(self, backend, expected, row=None, config_env="STUB_CONFIG"):
+    def verify(self, backend, expected, row=None, config_env="STUB_CONFIG", **options):
         return dispatch_verification.verify_dispatch(
             family="stub",
             probe_module=STUB_FAMILY_MODULE,
@@ -98,9 +106,9 @@ class _StubFamily(unittest.TestCase):
             config_env=config_env,
             config_file=self.config(backend),
             warmup=2,
-            iters=3,
             timeout=60,
             repository_root=self.root,
+            **{"iters": 3, **options},
         )
 
 
@@ -146,6 +154,101 @@ class TestVerifyDispatch(_StubFamily):
                 self.assertEqual(verification.status, "failed")
                 self.assertIn("latency_us", verification.detail)
                 self.assertIsNone(verification.latency_us)
+
+
+class TestErrorLimit(_StubFamily):
+    """The parent compares the probe's err_ratio with its own limit."""
+
+    LIMIT = (0.05, "--errRatio=0.05")
+
+    def test_an_output_error_above_the_limit_is_a_mismatch(self):
+        for measured in (0.5, float("nan")):
+            with self.subTest(measured=measured):
+                verification = self.verify(
+                    "triton",
+                    {"backend": "triton"},
+                    {"measured": measured},
+                    err_limit=self.LIMIT,
+                )
+                self.assertEqual(verification.status, "mismatch")
+                self.assertIn("--errRatio=0.05", verification.detail)
+                self.assertEqual(verification.latency_us, 1.5)
+
+    def test_an_output_error_within_the_limit_is_verified(self):
+        verification = self.verify(
+            "triton",
+            {"backend": "triton"},
+            {"measured": 0.05},
+            err_limit=self.LIMIT,
+        )
+        self.assertEqual(verification.status, "verified", verification.detail)
+
+    def test_a_mismatch_is_reported_before_a_wrong_selection(self):
+        verification = self.verify(
+            "ck", {"backend": "triton"}, {"measured": 0.5}, err_limit=self.LIMIT
+        )
+        self.assertEqual(verification.status, "mismatch")
+
+    def test_a_probe_without_err_ratio_is_not_compared(self):
+        verification = self.verify(
+            "triton", {"backend": "triton"}, err_limit=self.LIMIT
+        )
+        self.assertEqual(verification.status, "verified", verification.detail)
+
+    def test_without_a_limit_the_ratio_is_not_compared(self):
+        verification = self.verify("triton", {"backend": "triton"}, {"measured": 0.5})
+        self.assertEqual(verification.status, "verified", verification.detail)
+
+
+class TestProbeRequest(_StubFamily):
+    def test_the_child_gets_the_family_and_at_least_two_iterations(self):
+        # The stub probe asserts family == "stub" for every row.
+        for iters, seen in ((0, 2), (1, 2), (5, 5)):
+            with self.subTest(iters=iters):
+                verification = self.verify(
+                    "triton",
+                    None,
+                    {"echo_iters": True},
+                    iters=iters,
+                )
+                self.assertEqual(verification.status, "unchecked", verification.detail)
+                self.assertEqual(verification.latency_us, seen)
+
+    def test_a_probe_without_a_family_parameter_still_runs(self):
+        request = {"row": {"a": 1}, "family": "x", "warmup": 1, "iters": 0}
+        seen = {}
+
+        def old_probe(row, warmup, iters):
+            seen.update(row=row, warmup=warmup, iters=iters)
+            return {"latency_us": 1.0}
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    dispatch_verification.SELECTION_PROBE_REQUEST_ENV: json.dumps(
+                        request
+                    )
+                },
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            code = dispatch_verification.run_selection_probe(old_probe)
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, {"row": {"a": 1}, "warmup": 1, "iters": 2})
+
+    def test_the_internal_flag_without_a_request_says_what_it_is(self):
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            os.environ.pop(dispatch_verification.SELECTION_PROBE_REQUEST_ENV, None)
+            code = dispatch_verification.run_selection_probe(lambda row: {})
+        self.assertEqual(code, 2)
+        self.assertIn("internal", stderr.getvalue())
+        self.assertIn(
+            dispatch_verification.SELECTION_PROBE_REQUEST_ENV, stderr.getvalue()
+        )
 
 
 class TestCheckExpectedSelection(unittest.TestCase):
@@ -337,6 +440,130 @@ class TestTunerCommonRunConfig(_StubFamily):
                 tuner._restore_config_env("STUB_CONFIG", old_val, old_rebuild)
         self.assertEqual(seen, [candidate, None])
         self.assertIsNone(tuner._substituted_config)
+
+    def test_the_limit_is_the_shared_run_config_rule(self):
+        tuner = self.make_tuner()
+        candidate = self.config("triton")
+        cases = (
+            ({"m": 128}, 0.05, 0.05),
+            ({"m": 128}, 0.2, 0.2),
+            ({"m": 128, "err_ratio": 0.1}, 0.05, 0.15),
+            ({"m": 128, "err_ratio": 0.1}, 0.3, 0.3),
+        )
+        with (
+            mock.patch.object(tuner, "_hardware_mismatch", return_value=""),
+            mock.patch("aiter.utility.dispatch_verification.verify_dispatch") as spawn,
+        ):
+            for row, err_ratio, limit in cases:
+                args = argparse.Namespace(
+                    warmup=1, iters=1, timeout=60, errRatio=err_ratio
+                )
+                tuner.verify_dispatch(row, candidate, args)
+                with self.subTest(row=row, errRatio=err_ratio):
+                    self.assertAlmostEqual(
+                        spawn.call_args.kwargs["err_limit"][0], limit
+                    )
+                    self.assertEqual(
+                        spawn.call_args.kwargs["err_limit"],
+                        tuner._get_run_config_err_ratio_limit(row, args),
+                    )
+
+    def test_an_output_error_above_the_limit_is_a_typed_mismatch(self):
+        import pandas as pd
+
+        tuner = self.make_tuner()
+        tuner.untunedf = pd.DataFrame({"m": [128, 256]})
+        table = Path(self.root, "tuned.csv")
+        table.write_text("m,backend,measured\n128,triton,0.5\n256,ck,0.01\n")
+        with mock.patch.object(tuner, "_hardware_mismatch", return_value=""):
+            results = self.run_config(tuner, str(table))
+        self.assertTrue(results[0]["status"].startswith("mismatch: "), results[0])
+        self.assertEqual([r["code"] for r in results], ["mismatch", "verified"])
+        self.assertEqual(results[1]["status"], "ok")
+
+    def test_a_multi_table_tuner_names_its_table(self):
+        from aiter.jit import core
+
+        tuner = self.make_tuner()
+        tuner.table_name = lambda: "second_stub_tuned"
+        model_configs = Path(self.root, "aiter", "configs", "model_configs")
+        model_configs.mkdir(parents=True)
+        second = model_configs / "x_second_stub_tuned.csv"
+        second.write_text("m,backend\n")
+        candidate = self.config("triton")
+        tuner._substituted_config = candidate
+        with mock.patch.object(core, "AITER_ROOT_DIR", self.root):
+            merged = tuner._with_model_configs(candidate)
+        self.assertEqual(merged, os.pathsep.join([candidate, str(second)]))
+
+    def test_the_result_line_counts_typed_statuses_and_lists_failed_rows(self):
+        from aiter.utility import base_tuner
+
+        tuner = self.make_tuner()
+        results = [
+            {"shape": "(128,)", "status": "ok", "code": "verified"},
+            {
+                "shape": "(256,)",
+                "status": "error: wrong_selection: expected a, observed b",
+                "code": "wrong_selection",
+            },
+            {"shape": "(512,)", "status": "error: boom"},
+            {"shape": "(1024,)", "status": "mismatch:err_ratio=0.5(>0.05)"},
+            {"shape": "(2048,)", "status": "skip"},
+        ]
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            failed = tuner._report_run_config(results)
+        (line,) = stdout.getvalue().splitlines()
+        report = json.loads(line.removeprefix(base_tuner.RUN_CONFIG_RESULT_PREFIX))
+        self.assertEqual(failed, 3)
+        self.assertEqual(
+            report["counts"],
+            {
+                "verified": 1,
+                "wrong_selection": 1,
+                "failed": 1,
+                "mismatch": 1,
+                "skip": 1,
+            },
+        )
+        self.assertEqual(
+            [(f["shape"], f["code"]) for f in report["failures"]],
+            [
+                ("(256,)", "wrong_selection"),
+                ("(512,)", "failed"),
+                ("(1024,)", "mismatch"),
+            ],
+        )
+
+    def test_no_result_is_no_failure(self):
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(self.make_tuner()._report_run_config([]), 0)
+
+    def test_run_config_exits_one_when_a_row_fails_and_zero_otherwise(self):
+        import pandas as pd
+
+        tuner = self.make_tuner()
+        args = argparse.Namespace(
+            run_config=True, tune_file="stub.csv", verbose=False, errRatio=0.05
+        )
+        for status, code in (("ok", None), ("error: wrong_selection: x", 1)):
+            with (
+                self.subTest(status=status),
+                mock.patch.object(tuner, "pre_process"),
+                mock.patch.object(tuner, "get_out_file", return_value="stub.csv"),
+                mock.patch.object(
+                    tuner, "run_config", return_value=[{"shape": "s", "status": status}]
+                ),
+                mock.patch.object(tuner, "_print_benchmark_results"),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                tuner.untunedf = pd.DataFrame({"m": [128]})
+                if code is None:
+                    tuner._run_selected(args)
+                else:
+                    with self.assertRaises(SystemExit) as raised:
+                        tuner._run_selected(args)
+                    self.assertEqual(raised.exception.code, code)
 
     def test_a_row_keyed_on_another_gpu_fails_without_spawning(self):
         tuner = self.make_tuner()
