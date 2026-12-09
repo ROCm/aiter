@@ -828,10 +828,24 @@ heuristic_dispatch_dict = {
 }
 
 
+# Device-compile macros an arch's tile must also appear under. A gfx942 tile
+# belongs in the gfx9-4-generic device pass too, which defines
+# __gfx9_4_generic__ but not __gfx942__, so guarding on __gfx942__ alone drops
+# it there (ROCm/aiter#8531). The lookup still keys on the concrete arch, which
+# get_device_gfx() returns at runtime.
+ARCH_DEVICE_MACRO_VARIANTS = {"gfx942": ("gfx942", "gfx9-4-generic")}
+
+
 def arch_guard(archs, instance):
     """Leave instance out of the device code of the archs not in archs."""
     # hipcc defines __<arch>__, with "-" as "_", while compiling for arch.
-    defined = " || ".join(f"defined(__{arch.replace('-', '_')}__)" for arch in archs)
+    macros = []
+    for arch in archs:
+        for variant in ARCH_DEVICE_MACRO_VARIANTS.get(arch, (arch,)):
+            macro = f"defined(__{variant.replace('-', '_')}__)"
+            if macro not in macros:
+                macros.append(macro)
+    defined = " || ".join(macros)
     return f"#if !defined(__HIP_DEVICE_COMPILE__) || {defined}\n{instance}\n#endif\n"
 
 

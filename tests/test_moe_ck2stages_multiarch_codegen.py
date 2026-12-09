@@ -97,7 +97,9 @@ def test_multi_arch_module_carries_each_arch_table(tmp_path, config):
     assert set(listed) == set(multi_instances)
     for name, text in multi_instances.items():
         used = [arch for arch in ARCHS if name in tables[arch]]
-        guard = f"#if !defined(__HIP_DEVICE_COMPILE__) || defined(__{used[0]}__)\n"
+        # arch_guard pairs gfx942 with __gfx9_4_generic__, so build the expected
+        # single-arch guard from it rather than hard-coding __<arch>__.
+        guard = gen_instances.arch_guard([used[0]], "").split("\n", 1)[0] + "\n"
         assert text.startswith(guard) == (len(used) == 1), name
         # moe_dispatch() takes a kernel by name only on the archs it lists.
         assert listed[name] == {tuple(used) if len(used) == 1 else ()}, name
