@@ -1873,8 +1873,11 @@ def test_mhc_post_pre_gfx942_dispatch(
             hc_base,
             **extra_args,
         )
-    bound = mhc_ops._mhc_fused_post_pre_m_upper_bound("gfx942", hidden_size, False)
-    row = mhc_ops._mhc_fused_config_gfx942_304(m, hidden_size, False)
+    rows = mhc_ops.MHC_FUSED_CONFIG_GFX942_304.get(hidden_size)
+    bound = (
+        rows[-1][1] + 1 if rows else mhc_ops.MHC_FUSED_POST_PRE_M_UPPER_BOUND["gfx942"]
+    )
+    row = mhc_ops._mhc_fused_table_config_gfx942_304(m, hidden_size, False)
     expected = []
     if m < bound:
         expected = [row or mhc_ops.get_mhc_fused_post_pre_config(m, hidden_size)]

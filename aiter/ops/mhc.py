@@ -688,19 +688,20 @@ def _mhc_fused_decode_config_gfx950_256(m, hidden_size, w_preshuffle_bf16):
     return None
 
 
-# gfx942, 304 CUs, FP32 fn, keyed by hidden_size: (first m, last m, split_k, tile_m,
-# tile_n, tile_k). Above the last row mhc_post + mhc_pre is faster, so it sets the bound.
+# gfx942, 304 CUs (MI300X and MI325X), FP32 fn, keyed by hidden_size: (first m, last m,
+# split_k, tile_m, tile_n, tile_k). Past the last row mhc_post + mhc_pre runs.
 MHC_FUSED_CONFIG_GFX942_304 = {
     4096: (
         (1, 32, 64, 16, 16, 32),
         (33, 64, 64, 16, 32, 32),
-        (65, 511, 32, 16, 32, 32),
-        (512, 639, 32, 32, 32, 32),
+        (65, 448, 32, 16, 32, 32),
+        (449, 608, 16, 16, 32, 64),
+        (609, 704, 32, 16, 32, 64),
     ),
 }
 
 
-def _mhc_fused_config_gfx942_304(m, hidden_size, w_preshuffle_bf16):
+def _mhc_fused_table_config_gfx942_304(m, hidden_size, w_preshuffle_bf16):
     if w_preshuffle_bf16:
         return None
     for m_first, m_last, *setting in MHC_FUSED_CONFIG_GFX942_304.get(hidden_size, ()):
@@ -767,7 +768,7 @@ def get_mhc_fused_post_pre_config(
         if decode is not None:
             return decode
     if (arch, num_cu) == ("gfx942", 304):
-        row = _mhc_fused_config_gfx942_304(m, hidden_size, w_preshuffle_bf16)
+        row = _mhc_fused_table_config_gfx942_304(m, hidden_size, w_preshuffle_bf16)
         if row is not None:
             return row
     policy = _MHC_FUSED_POST_PRE_CONFIG.get((arch, num_cu), _mhc_fused_config_default)
@@ -1604,7 +1605,8 @@ def mhc_fused_post_pre(
     ``force_fused``: when True, select the fused HIP path, except for the existing
     gfx950 large-M post+pre specialization with plain residuals. When False
     (default), larger ``m`` with plain residuals falls back to ``mhc_post`` +
-    ``mhc_pre`` (threshold depends on the detected GPU arch). On gfx950 with 256
+    ``mhc_pre`` at the bound of ``_mhc_fused_post_pre_m_upper_bound`` (per arch;
+    on 304-CU gfx942 also per hidden size and ``fn`` format). On gfx950 with 256
     CUs, packed weights (``w_preshuffle_bf16=True``) keep the fused path for ``m``
     from ``MHC_FUSED_PREFILL_M_MIN_GFX950`` to ``MHC_FUSED_PREFILL_M_MAX_GFX950``
     and ``hidden_size`` in ``MHC_FUSED_PREFILL_HIDDEN_SIZES_GFX950``, where it is
