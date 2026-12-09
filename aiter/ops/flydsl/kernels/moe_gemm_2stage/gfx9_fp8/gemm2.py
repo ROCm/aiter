@@ -235,6 +235,15 @@ def compile_moe_gemm2(
 
     _route_expert = fxh.make_route_expert(has_num_local_tokens, E)
 
+    def _down_block_scale(a_lds, a_scale_lds, p_w_scale, expert_id, blk_n):
+        return fxh.BlockScale(
+            a_lds,
+            a_scale_lds,
+            fxh.expert_block_scales(p_w_scale, expert_id, N, K),
+            lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
+            // fxh.BLOCK_SCALE_K,
+        )
+
     @flyc.kernel
     def moe_2stage_down_splitk(
         p_input: fx.Pointer,
@@ -490,13 +499,7 @@ def compile_moe_gemm2(
         a_lds = lds.a_lds.ptr + slot * a_lds_size
         # a2 takes its per-1x128 e4m3 rounding here, not in a quant launch.
         fxh.block_quant_to_lds(arg_p_input, K, a_scale_lds, a_lds, lane, 64)
-        block_scale = fxh.BlockScale(
-            a_lds,
-            a_scale_lds,
-            fxh.expert_block_scales(p_w_scale, expert_id, N, K),
-            lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
-            // fxh.BLOCK_SCALE_K,
-        )
+        block_scale = _down_block_scale(a_lds, a_scale_lds, p_w_scale, expert_id, blk_n)
         c_frag = gemm_splitk(
             BLOCK_TILE_SIZE_M,
             BLOCK_TILE_SIZE_N,
@@ -595,12 +598,8 @@ def compile_moe_gemm2(
             fxh.block_quant_to_lds(
                 arg_p_input, K, lds.a.a_scale_lds.ptr, lds.a.a_lds.ptr, tid, 256
             )
-            block_scale = fxh.BlockScale(
-                lds.a.a_lds.ptr,
-                lds.a.a_scale_lds.ptr,
-                fxh.expert_block_scales(p_w_scale, expert_id, N, K),
-                lambda atom: (fx.Int32(blk_n) * BLOCK_TILE_SIZE_N + 16 * atom)
-                // fxh.BLOCK_SCALE_K,
+            block_scale = _down_block_scale(
+                lds.a.a_lds.ptr, lds.a.a_scale_lds.ptr, p_w_scale, expert_id, blk_n
             )
             c_frag = gemm_splitk(
                 BLOCK_TILE_SIZE_M,
