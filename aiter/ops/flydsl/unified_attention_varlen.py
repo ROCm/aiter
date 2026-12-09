@@ -399,9 +399,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                     inv = fx.full(8, qk_scale * fx.Float32(inv2), fx.Float32)
                     q_scale = None
                 if const_expr(F8OPS):
-                    q_ops[m] = [
-                        fp8_words(u * inv).bitcast(fx.Int64)[0] for u in units
-                    ]
+                    q_ops[m] = [fp8_words(u * inv).bitcast(fx.Int64)[0] for u in units]
                 else:
                     # Q = hi + lo, both E4M3 (about 8 significant bits, as BF16):
                     # QK runs as three 16x16x128 E4M3 MFMAs over [K, K] .
@@ -898,9 +896,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             return fx.ptr_load(
                 fx.recast_iter(
                     shared_ptr(fx.Int64),
-                    fx.add_offset(
-                        lds, fx.make_int_tuple(stage * V_STRIDE + wv_src)
-                    ),
+                    fx.add_offset(lds, fx.make_int_tuple(stage * V_STRIDE + wv_src)),
                 ),
                 result_type=fx.Vector.make_type(2, fx.Int64),
             ).bitcast(fx.Int32)
@@ -951,7 +947,11 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                 if const_expr(FP8 and not F8OPS):
                     # Windows of K words matching q_ops' hi/lo windows: 0-7, 4-11,
                     # then 8-11 with 0-3 (unit E8M0 scales).
-                    w = [k_ops[p][i] for p in range_constexpr(3) for i in range_constexpr(4)]
+                    w = [
+                        k_ops[p][i]
+                        for p in range_constexpr(3)
+                        for i in range_constexpr(4)
+                    ]
                     kwins = [w[0:8], w[4:12], w[8:12] + w[0:4]]
                     unit = fx.Int32(127)
                     for wi in range_constexpr(3):
@@ -960,7 +960,17 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                             s_acc[m][c] = fx.Vector(
                                 fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
                                     T.f32x4,
-                                    [a, q_ops[m][wi], s_acc[m][c], 0, 0, 0, unit, 0, q_e8m0[m]],
+                                    [
+                                        a,
+                                        q_ops[m][wi],
+                                        s_acc[m][c],
+                                        0,
+                                        0,
+                                        0,
+                                        unit,
+                                        0,
+                                        q_e8m0[m],
+                                    ],
                                 )
                             )
                 for kk in range_constexpr(0 if FP8 and not F8OPS else KK):
@@ -1176,7 +1186,9 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                 n_ds = (NB + KK) * CH
             # The first EARLY_V blocks' V reads issue in the softmax phase.
             n_ds -= EV * (CH // 2 if FP8 else CH)
-            n_mfma = M * NB * (CH // 2) + M * (KK // 2 if FP8 and not F8OPS else KK) * CH
+            n_mfma = (
+                M * NB * (CH // 2) + M * (KK // 2 if FP8 and not F8OPS else KK) * CH
+            )
             lead = LDS_READ_LEAD_FP8 if FP8 else LDS_READ_LEAD
             if const_expr(FP8 and not F8OPS and not WV):
                 # Only PV widens now (2 cvts per PV MFMA, none for QK): the
@@ -1269,9 +1281,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             sums = _pin(fx.Vector.from_elements(st[M : 2 * M], dtype=fx.Float32))
             st = st[:M] + [sums[m] for m in range_constexpr(M)] + st[2 * M :]
             if const_expr(EV > 0 and FP8 and not F8OPS):
-                v_first_ops = [
-                    [widen([w[0], w[1]]) for w in blk] for blk in v_first
-                ]
+                v_first_ops = [[widen([w[0], w[1]]) for w in blk] for blk in v_first]
             # Group 0: its share of tile it + 1 has landed (tile it + 2's, just
             # issued, may be in flight). Group 1 needs only the end-of-step wait;
             # this one (its tile it + 2 share, issued a step ago) is free and saves
@@ -1633,7 +1643,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                     v_scale,
                 )
             # A task takes its ticket before its epilogue; an empty one here.
-            if start >= end:
+            if start >= end:  # noqa: SIM102 -- nested scf.if; `and` would need __bool__
                 if tid0:
                     t = fx.atomic_add(
                         tick, fx.Int32(1), syncscope=fx.rocdl.SyncScope.Agent
