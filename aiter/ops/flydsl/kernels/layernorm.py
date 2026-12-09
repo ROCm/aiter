@@ -18,8 +18,10 @@ All four are one kernel, ``_build_rows_module``, that computes what the CK
   - The thread layout comes from CK's instance table (``_CK_LAYOUTS``): the
     row length picks how many rows a block normalizes, how many threads a row
     takes and how many elements a thread loads at once.
-  - The row statistics are Welford's where CK used them, and the sum of
-    squares elsewhere (``_uses_welford``).
+  - The row statistics are Welford's, as in CK's kernels for unquantized
+    rows of more than 64 elements. CK's other kernels took the variance as
+    ``mean(x*x) - mean**2``, which in fp32 loses the variance of a row whose
+    mean is large against its spread; these do not.
   - Rows longer than CK's single-pass kernels are read twice instead of
     being kept in registers.
 
@@ -98,14 +100,6 @@ _CK_TWO_PASS_LAYOUTS = [
 # CK has no quantizing kernel for rows over its single-pass limit. Those keep
 # the layout this kernel had before it followed CK's table.
 _LONG_QUANT_THREADS = 256
-
-# CK computes the statistics with Welford's update for rows longer than this
-# whose output is not quantized, and from the sum of squares otherwise.
-_WELFORD_MIN_N = 64
-
-
-def _uses_welford(N: int, quant: bool) -> bool:
-    return not quant and N > _WELFORD_MIN_N
 
 
 def row_layout(N: int, quant: bool) -> RowLayout:
@@ -195,12 +189,6 @@ def _to_elem_tile(vec: int, dtype_str: str, elem_dtype, use_hw_cvt_bf16: bool, y
     return fx.Vector.from_elements(
         [y[j].to(elem_dtype) for j in range(vec)], elem_dtype
     )
-
-
-def _tile_sum(vec: int, x):
-    if const_expr(vec == 1):
-        return x
-    return x.reduce(ReductionOp.ADD, fastmath=arith.FastMathFlags.fast)
 
 
 def _tile_abs_max(vec: int, y):
@@ -350,7 +338,6 @@ def _build_rows_module(
     ROWS, THREADS, REPEAT, VEC, TWO_PASS = row_layout(N, quant)
     BLOCK_THREADS = ROWS * THREADS
     TILES = N // VEC
-    WELFORD = _uses_welford(N, quant)
     # A row's threads are whole warps, or a power-of-two part of one.
     LANES = min(THREADS, WARP_THREADS)
     ROW_WARPS = THREADS // LANES
@@ -359,7 +346,7 @@ def _build_rows_module(
 
     @fx.struct
     class SharedStorage:
-        # One [mean, m2, count, -], [sum, sumsq, -, -] or [max, -, -, -] per warp.
+        # One [mean, m2, count, -] or [max, -, -, -] per warp.
         slots: fx.Array[fx.Float32, 4 * max(BLOCK_THREADS // WARP_THREADS, 1), 16]
 
     @flyc.kernel
@@ -382,7 +369,6 @@ def _build_rows_module(
         fm_fast = arith.FastMathFlags.fast
         c_zero_f = fx.Float32(0.0)
         c_one_f = fx.Float32(1.0)
-        inv_n = 1.0 / float(N)
 
         if const_expr(ROWS == 1):
             row_in_block = 0
@@ -442,8 +428,6 @@ def _build_rows_module(
         # ── Pass 1: the value to normalize and the row statistics ────────
         cached = []
         stats = (c_zero_f, c_zero_f, c_zero_f)
-        thread_sum = c_zero_f
-        thread_sumsq = c_zero_f
         for rep in range_constexpr(REPEAT):
             tile = lane + rep * THREADS
             is_valid = tile < TILES
@@ -468,76 +452,46 @@ def _build_rows_module(
                 # The rounded sum with ``add``, the input without: x_bias is
                 # loaded again rather than kept in fp32.
                 cached.append(x_e)
-            if const_expr(WELFORD):
-                stats = _welford_tile(VEC, stats, x, rep * VEC, is_valid)
-            else:
-                thread_sum = thread_sum + is_valid.select(_tile_sum(VEC, x), c_zero_f)
-                thread_sumsq = thread_sumsq + is_valid.select(
-                    _tile_sum(VEC, x * x), c_zero_f
-                )
+            stats = _welford_tile(VEC, stats, x, rep * VEC, is_valid)
 
         # ── The row's mean and 1 / sqrt(var + eps) ───────────────────────
-        if const_expr(WELFORD):
-            partial = fx.Vector.from_elements(
-                [stats[0], stats[1], stats[2], c_zero_f], fx.Float32
+        partial = fx.Vector.from_elements(
+            [stats[0], stats[1], stats[2], c_zero_f], fx.Float32
+        )
+        # A bare vector would be read as four scalar items; name the element.
+        total = fx.coop.warp_reduce(
+            partial, _welford_merge, width=LANES, _dtype=fx.Float32x4
+        )
+        if const_expr(ROW_WARPS > 1):
+            if tid % WARP_THREADS == 0:
+                slot = (tid // WARP_THREADS) * 4
+                lds.slots[slot] = total[0]
+                lds.slots[slot + 1] = total[1]
+                lds.slots[slot + 2] = total[2]
+            gpu.barrier()
+            first = row_in_block * (ROW_WARPS * 4)
+            total = fx.Vector.from_elements(
+                [
+                    lds.slots[first],
+                    lds.slots[first + 1],
+                    lds.slots[first + 2],
+                    c_zero_f,
+                ],
+                fx.Float32,
             )
-            # A bare vector would be read as four scalar items; name the element.
-            total = fx.coop.warp_reduce(
-                partial, _welford_merge, width=LANES, _dtype=fx.Float32x4
-            )
-            if const_expr(ROW_WARPS > 1):
-                if tid % WARP_THREADS == 0:
-                    slot = (tid // WARP_THREADS) * 4
-                    lds.slots[slot] = total[0]
-                    lds.slots[slot + 1] = total[1]
-                    lds.slots[slot + 2] = total[2]
-                gpu.barrier()
-                first = row_in_block * (ROW_WARPS * 4)
-                total = fx.Vector.from_elements(
+            for w in range_constexpr(1, ROW_WARPS):
+                other = fx.Vector.from_elements(
                     [
-                        lds.slots[first],
-                        lds.slots[first + 1],
-                        lds.slots[first + 2],
+                        lds.slots[first + 4 * w],
+                        lds.slots[first + 4 * w + 1],
+                        lds.slots[first + 4 * w + 2],
                         c_zero_f,
                     ],
                     fx.Float32,
                 )
-                for w in range_constexpr(1, ROW_WARPS):
-                    other = fx.Vector.from_elements(
-                        [
-                            lds.slots[first + 4 * w],
-                            lds.slots[first + 4 * w + 1],
-                            lds.slots[first + 4 * w + 2],
-                            c_zero_f,
-                        ],
-                        fx.Float32,
-                    )
-                    total = _welford_merge(total, other)
-            mean = total[0]
-            var = total[1] * inv_n
-        else:
-            partial = fx.Vector.from_elements([thread_sum, thread_sumsq], fx.Float32)
-            with fx.fastmath(fm_fast):
-                total = fx.coop.warp_reduce(
-                    partial, ReductionOp.ADD, width=LANES, _dtype=fx.Float32x2
-                )
-            sum_val = total[0]
-            sumsq_val = total[1]
-            if const_expr(ROW_WARPS > 1):
-                if tid % WARP_THREADS == 0:
-                    slot = (tid // WARP_THREADS) * 4
-                    lds.slots[slot] = sum_val
-                    lds.slots[slot + 1] = sumsq_val
-                gpu.barrier()
-                first = row_in_block * (ROW_WARPS * 4)
-                sum_val = lds.slots[first]
-                sumsq_val = lds.slots[first + 1]
-                for w in range_constexpr(1, ROW_WARPS):
-                    sum_val = sum_val + lds.slots[first + 4 * w]
-                    sumsq_val = sumsq_val + lds.slots[first + 4 * w + 1]
-            mean = sum_val * inv_n
-            var = sumsq_val * inv_n - mean * mean
-            var = (var < 0.0).select(c_zero_f, var)
+                total = _welford_merge(total, other)
+        mean = total[0]
+        var = total[1] * (1.0 / float(N))
         rstd = fmath.rsqrt(var + eps, fastmath=fm_fast)
 
         # ── Pass 2: normalize and apply the affine parameters ────────────
@@ -595,7 +549,7 @@ def _build_rows_module(
                 thread_row_max, ReductionOp.MAX, width=LANES, _dtype=fx.Float32
             )
             if const_expr(ROW_WARPS > 1):
-                # Finish readers of the sums before reusing their slots.
+                # Finish readers of the statistics before reusing their slots.
                 gpu.barrier()
                 if tid % WARP_THREADS == 0:
                     lds.slots[(tid // WARP_THREADS) * 4] = row_max
