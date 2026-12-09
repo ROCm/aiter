@@ -8,18 +8,20 @@ The tuner serves two tables: ``a8w8_mxfp8_bpreshuffle_tuned_gemm`` and, with
 tests cover what a fresh-process check needs:
 
 - ``expected_selection`` of each kind of row, per table;
-- the real dispatch code records the same selection for every row of the
-  shipped CSVs (the runners are stubbed, the lookup and the guards are real);
+- the probe records the same selection for every row of the shipped CSVs
+  (the runners are stubbed, the lookup and the guards are real);
 - ``--run_config`` of a mixed gfx950 and gfx1250 table checks only this GPU;
-- a failed tune exits non-zero;
-- ``--errRatio`` and ``--compare`` reach the probe and the model-config merge;
+- ``--compare`` merges the model files of the table it tunes;
 - ``selection_probe`` on stubbed runners.
+
+The error limit, the typed ``mismatch`` status and the exit code of
+``--run_config`` belong to the shared base and have their tests in
+``test_dispatch_verification``.
 
 Run:
     python3 -m unittest op_tests.tuning_tests.test_mx_gemm_tuner_contract -v
 """
 
-import argparse
 import glob
 import importlib
 import importlib.util
@@ -43,8 +45,8 @@ from aiter.utility import dispatch_verification
 from csrc.gemm_a8w8_mxfp8_bpreshuffle import gemm_a8w8_mxfp8_bpreshuffle_tune as tune
 
 CONFIGS = Path(__file__).resolve().parents[2] / "aiter" / "configs"
-MXFP8_TABLE = "a8w8_mxfp8_bpreshuffle_tuned_gemm"
-MXSCALE_TABLE = "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm"
+MXFP8_TABLE = tune.MXFP8_TABLE
+MXSCALE_TABLE = tune.MXSCALE_TABLE
 KEY = ["gfx", "cu_num", "M", "N", "K", "w_scale_block"]
 RESULT = [
     "libtype",
@@ -150,9 +152,9 @@ class TestExpectedSelection(unittest.TestCase):
             self.assertIsNone(make_tuner(mxscale).expected_selection(row))
 
     def test_pre_process_picks_the_family_of_the_table(self):
-        for flags, family in (
-            ([], op.MXFP8_SELECTION_FAMILY),
-            (["--mxscale_table"], op.MXSCALE_SELECTION_FAMILY),
+        for flags, family, table in (
+            ([], tune.MXFP8_FAMILY, MXFP8_TABLE),
+            (["--mxscale_table"], tune.MXSCALE_FAMILY, MXSCALE_TABLE),
         ):
             with tempfile.TemporaryDirectory() as root:
                 untuned = Path(root, "untuned.csv")
@@ -173,8 +175,32 @@ class TestExpectedSelection(unittest.TestCase):
                         dispatch_verification, "verify_dispatch"
                     ) as spawn:
                         tuner.verify_dispatch(row, None, args)
-                self.assertEqual(tuner.SELECTION_FAMILY, family)
+                self.assertEqual(tuner.table_name(), table)
                 self.assertEqual(spawn.call_args.kwargs["family"], family)
+
+    def pre_processed(self, *flags):
+        tuner = make_tuner(False)
+        with mock.patch.object(sys, "argv", ["prog", *flags]):
+            args = tuner.parse_args()
+        with (
+            mock.patch.object(tuner, "get_gfx", return_value="gfx950"),
+            mock.patch.object(tuner, "get_cu_num", return_value=256),
+            mock.patch.object(tune.GemmCommonTuner, "pre_process", lambda *_: None),
+        ):
+            tuner.pre_process(args)
+        return args
+
+    def test_the_mxscale_table_reads_its_own_shape_list_by_default(self):
+        for flags, tuned, untuned in (
+            ([], tune.TUNED_FILE, tune.UNTUNED_FILE),
+            (["--mxscale_table"], tune.MXSCALE_TUNED_FILE, tune.MXSCALE_UNTUNED_FILE),
+        ):
+            args = self.pre_processed(*flags)
+            self.assertEqual((args.tune_file, args.untune_file), (tuned, untuned))
+
+    def test_a_shape_list_the_user_names_is_read_as_given(self):
+        args = self.pre_processed("--mxscale_table", "-i", "mine.csv", "-o", "out.csv")
+        self.assertEqual(args.untune_file, "mine.csv")
 
     def test_probe_module_is_importable_from_the_repository_root(self):
         module = importlib.import_module(make_tuner(False).SELECTION_PROBE_MODULE)
@@ -183,8 +209,8 @@ class TestExpectedSelection(unittest.TestCase):
 
 
 class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
-    """For every row of the shipped CSVs, the real dispatch records the
-    selection that ``expected_selection`` names."""
+    """For every row of the shipped CSVs, the probe records the selection that
+    ``expected_selection`` names."""
 
     def setUp(self):
         for module in (
@@ -219,7 +245,7 @@ class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
         mock.patch.object(op, "warm_up_tuned_shape", lambda *a, **k: True).start()
         mock.patch.object(gemm_op_common, "get_padded_m", lambda m, *_: m).start()
         mock.patch.object(
-            op,
+            dispatch_verification,
             "record_selection",
             lambda family, **s: self.recorded.append((family, s)),
         ).start()
@@ -249,6 +275,9 @@ class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
         with (
             mock.patch.object(op, "get_gfx", lambda: row["gfx"]),
             mock.patch.object(op, "get_cu_num", lambda: int(row["cu_num"])),
+            tune._recording_backends(
+                tune.MXSCALE_FAMILY if mxscale else tune.MXFP8_FAMILY
+            ),
         ):
             if mxscale:
                 op._gemm_mxscale_bpreshuffle(xq, wq, x_scale, w_scale, out)
@@ -265,7 +294,7 @@ class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
             if mxscale
             else "AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE"
         )
-        family = op.MXSCALE_SELECTION_FAMILY if mxscale else op.MXFP8_SELECTION_FAMILY
+        family = tune.MXSCALE_FAMILY if mxscale else tune.MXFP8_FAMILY
         tuner = make_tuner(mxscale)
         files = table_files(table)
         self.assertTrue(files, f"no tuned CSV of {table}")
@@ -312,9 +341,7 @@ class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
                 "w_scale_block": "128x128",
             }
             recorded = self.dispatch(row, True)
-        self.assertEqual(
-            recorded, [(op.MXSCALE_SELECTION_FAMILY, {"libtype": "heuristic"})]
-        )
+        self.assertEqual(recorded, [(tune.MXSCALE_FAMILY, {"libtype": "heuristic"})])
 
     def test_a_row_dispatch_drops_is_not_recorded_as_the_row(self):
         # An 8-wave row at an M past its 32-bit bound runs the batched GEMM heuristic.
@@ -342,9 +369,7 @@ class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
                 "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave.fits_shape", lambda *a: False
             ):
                 recorded = self.dispatch(row, True)
-        self.assertEqual(
-            recorded, [(op.MXSCALE_SELECTION_FAMILY, {"libtype": "heuristic"})]
-        )
+        self.assertEqual(recorded, [(tune.MXSCALE_FAMILY, {"libtype": "heuristic"})])
 
 
 class TestRunConfigOnMixedTable(unittest.TestCase):
@@ -399,153 +424,6 @@ class TestRunConfigOnMixedTable(unittest.TestCase):
         self.assertEqual([(r["gfx"], r["cu_num"]) for r in verified], [("gfx950", 256)])
         self.assertEqual([r["status"] for r in shown], ["ok"])
 
-    def test_verification_of_a_row_keyed_on_another_gpu_fails_not_runs(self):
-        tuner = make_tuner(False)
-        row = {"gfx": "gfx1250", "cu_num": 256, "M": 16, "N": 512, "K": 7168}
-        args = argparse.Namespace(warmup=1, iters=1, timeout=1)
-        with (
-            mock.patch.object(tuner, "get_gfx", return_value="gfx950"),
-            mock.patch.object(tuner, "get_cu_num", return_value=256),
-            mock.patch.object(dispatch_verification, "verify_dispatch") as spawn,
-        ):
-            result = tuner.verify_dispatch(row, None, args)
-        self.assertEqual(result.status, "failed")
-        spawn.assert_not_called()
-
-    def test_the_probe_row_names_its_table(self):
-        args = argparse.Namespace(warmup=1, iters=1, timeout=1)
-        for mxscale, table in ((False, "mxfp8"), (True, "mxscale")):
-            tuner = make_tuner(mxscale)
-            row = {"gfx": "gfx950", "cu_num": 256, "M": 16, "N": 512, "K": 7168}
-            with (
-                mock.patch.object(tuner, "get_gfx", return_value="gfx950"),
-                mock.patch.object(tuner, "get_cu_num", return_value=256),
-                mock.patch.object(dispatch_verification, "verify_dispatch") as spawn,
-            ):
-                tuner.verify_dispatch(row, None, args)
-            self.assertEqual(spawn.call_args.kwargs["row"]["table"], table)
-            self.assertEqual(spawn.call_args.kwargs["probe_module"], tune.__name__)
-
-
-class TestFailedTuneExitsNonZero(unittest.TestCase):
-    def run_tune(self, mxscale, tune_result):
-        with tempfile.TemporaryDirectory() as root:
-            untuned = Path(root, "untuned.csv")
-            untuned.write_text("M,N,K,w_scale_block\n16,512,7168,128x128\n")
-            output = Path(root, "out.csv")
-            tuner = tune.GemmA8W8MXFP8BpreshuffleTuner(
-                MXFP8_TABLE, key=KEY, resultList=RESULT, description="test"
-            )
-            argv = ["prog", "-i", str(untuned), "-o", str(output)]
-            if mxscale:
-                argv.append("--mxscale_table")
-            with mock.patch.object(sys, "argv", argv):
-                args = tuner.parse_args()
-            self.tuner = tuner
-            with (
-                mock.patch.object(tuner, "get_gfx", return_value="gfx950"),
-                mock.patch.object(tuner, "get_cu_num", return_value=256),
-                mock.patch.object(tuner, "tune", tune_result),
-            ):
-                tuner.run(args, False)
-
-    def test_a_tune_that_finds_nothing_exits_non_zero(self):
-        for mxscale in (False, True):
-            with self.subTest(mxscale=mxscale):
-                with self.assertRaises(SystemExit) as raised:
-                    self.run_tune(mxscale, lambda *_: [])
-                self.assertEqual(raised.exception.code, 1)
-
-    def test_a_tune_that_raises_exits_non_zero(self):
-        def broken(*_):
-            raise RuntimeError("no candidate runs")
-
-        for mxscale in (False, True):
-            with self.subTest(mxscale=mxscale):
-                with self.assertRaises(SystemExit) as raised:
-                    self.run_tune(mxscale, broken)
-                self.assertEqual(raised.exception.code, 1)
-
-    def test_a_tune_whose_candidates_all_fail_exits_non_zero(self):
-        shape = dict(zip(KEY, ("gfx950", 256, 16, 512, 7168, "128x128")))
-        invalid = pd.DataFrame(
-            [
-                {
-                    **shape,
-                    "libtype": "flydsl",
-                    "kernelId": "bmm",
-                    "splitK": 1,
-                    "us": -1,
-                    "kernelName": "None",
-                    "tflops": 0,
-                    "bw": 0,
-                    "errRatio": 1.0,
-                }
-            ]
-        )
-        with (
-            mock.patch.object(
-                tune.GemmA8W8MXFP8BpreshuffleTuner,
-                "post_process",
-                lambda *_a, **_k: invalid,
-            ),
-            self.assertRaises(SystemExit) as raised,
-        ):
-            self.run_tune(True, lambda *_: [object()])
-        self.assertEqual(raised.exception.code, 1)
-        self.assertEqual(len(self.tuner.failed), 1)
-
-    def test_a_tune_that_succeeds_exits_zero(self):
-        shape = dict(zip(KEY, ("gfx950", 256, 16, 512, 7168, "128x128")))
-        valid = pd.DataFrame(
-            [
-                {
-                    **shape,
-                    "libtype": "flydsl",
-                    "kernelId": "bmm",
-                    "splitK": 1,
-                    "us": 5.0,
-                    "kernelName": BMM,
-                    "tflops": 1,
-                    "bw": 1,
-                    "errRatio": 0.0,
-                }
-            ]
-        )
-        with mock.patch.object(
-            tune.GemmA8W8MXFP8BpreshuffleTuner,
-            "post_process",
-            lambda *_a, **_k: valid,
-        ):
-            self.run_tune(True, lambda *_: [object()])
-        self.assertTrue(self.tuner.failed.empty)
-
-
-class TestErrRatioReachesTheProbe(unittest.TestCase):
-    def limit_in_probe_row(self, err_ratio, row_extra=None):
-        args = argparse.Namespace(warmup=1, iters=1, timeout=1, errRatio=err_ratio)
-        row = {"gfx": "gfx950", "cu_num": 256, "M": 16, "N": 512, "K": 7168}
-        row.update(row_extra or {})
-        tuner = make_tuner(False)
-        with (
-            mock.patch.object(tuner, "get_gfx", return_value="gfx950"),
-            mock.patch.object(tuner, "get_cu_num", return_value=256),
-            mock.patch.object(dispatch_verification, "verify_dispatch") as spawn,
-        ):
-            tuner.verify_dispatch(row, None, args)
-        return spawn.call_args.kwargs["row"]
-
-    def test_the_errratio_option_sets_the_limit(self):
-        for err_ratio in (0.01, 0.2):
-            with self.subTest(err_ratio=err_ratio):
-                row = self.limit_in_probe_row(err_ratio)
-                self.assertEqual(row["err_limit"], err_ratio)
-                self.assertIn("errRatio", row["err_limit_desc"])
-
-    def test_a_larger_error_in_the_csv_row_raises_the_limit(self):
-        row = self.limit_in_probe_row(0.01, {"errRatio": 0.3})
-        self.assertGreater(row["err_limit"], 0.3)
-
 
 class TestModelConfigsOfCompare(unittest.TestCase):
     def merged(self, mxscale, config_file="candidate.csv"):
@@ -573,15 +451,9 @@ class TestModelConfigsOfCompare(unittest.TestCase):
 
 
 class TestSelectionProbe(unittest.TestCase):
-    ROW: ClassVar[dict] = {
-        "M": 16,
-        "N": 512,
-        "K": 7168,
-        "err_limit": 0.1,
-        "err_limit_desc": "limit",
-    }
+    ROW: ClassVar[dict] = {"M": 16, "N": 512, "K": 7168}
 
-    def probe(self, row, err=0.01, gfx="gfx950"):
+    def probe(self, family, block, err=0.01, gfx="gfx950", row=None):
         data = {
             key: torch.empty(1, dtype=dtypes.bf16)
             for key in (
@@ -595,48 +467,57 @@ class TestSelectionProbe(unittest.TestCase):
             )
         }
         perftest = mock.Mock(return_value=(data["out"], 12.5))
+        ops = {name: mock.Mock() for name in (tune.MXFP8_FAMILY, tune.MXSCALE_FAMILY)}
         with (
             mock.patch.object(tune, "generate_data", return_value=data) as generate,
             mock.patch.object(tune, "run_torch", return_value=data["out"]),
+            mock.patch.object(op, tune.MXFP8_FAMILY, ops[tune.MXFP8_FAMILY]),
+            mock.patch.object(op, tune.MXSCALE_FAMILY, ops[tune.MXSCALE_FAMILY]),
             mock.patch("aiter.test_common.run_perftest", perftest),
             mock.patch("aiter.test_common.checkAllclose", return_value=err),
             mock.patch("aiter.jit.utils.chip_info.get_gfx_runtime", return_value=gfx),
             mock.patch("aiter.jit.utils.chip_info.get_cu_num", return_value=256),
         ):
-            result = tune.selection_probe(row, 1, 2)
-        return result, perftest, generate
+            result = tune.selection_probe(
+                {**self.ROW, "w_scale_block": block, **(row or {})}, 1, 2, family
+            )
+        return result, perftest, generate, ops
 
-    def test_the_table_picks_the_public_op(self):
-        for table, name in (
-            ("mxfp8", "gemm_a8w8_mxfp8_bpreshuffle"),
-            ("mxscale", "gemm_a8w8_blockscale_bpreshuffle"),
+    def test_the_family_picks_the_public_op(self):
+        for family, block in (
+            (tune.MXFP8_FAMILY, "1x32"),
+            (tune.MXSCALE_FAMILY, "128x128"),
         ):
-            block = "128x128" if table == "mxscale" else "1x32"
-            row = {**self.ROW, "table": table, "w_scale_block": block}
-            result, perftest, generate = self.probe(row)
-            self.assertIs(perftest.call_args.args[0], getattr(op, name))
+            result, perftest, generate, ops = self.probe(family, block)
+            self.assertIs(perftest.call_args.args[0], ops[family])
             self.assertEqual(generate.call_args.args[-1], block)
-            self.assertEqual(result, {"latency_us": 12.5})
+            self.assertEqual(result, {"latency_us": 12.5, "err_ratio": 0.01})
 
-    def test_an_error_above_the_limit_fails(self):
-        row = {**self.ROW, "table": "mxfp8", "w_scale_block": "1x32"}
-        with self.assertRaisesRegex(AssertionError, "above limit"):
-            self.probe(row, err=0.2)
-        self.assertEqual(self.probe(row, err=0.1)[0], {"latency_us": 12.5})
+    def test_the_probe_returns_the_error_and_leaves_the_limit_to_the_parent(self):
+        result = self.probe(tune.MXFP8_FAMILY, "1x32", err=0.9)[0]
+        self.assertEqual(result["err_ratio"], 0.9)
 
-    def test_a_coarse_block_needs_the_mxscale_table(self):
-        row = {**self.ROW, "table": "mxfp8", "w_scale_block": "128x128"}
-        with self.assertRaisesRegex(ValueError, "--mxscale_table"):
-            self.probe(row)
+    def test_the_op_runs_once_wrapped_and_the_wrappers_are_removed(self):
+        before = op._get_mxfp8_bpreshuffle_config
+        ops = self.probe(tune.MXFP8_FAMILY, "1x32")[3]
+        ops[tune.MXFP8_FAMILY].assert_called_once()
+        self.assertIs(op._get_mxfp8_bpreshuffle_config, before)
 
     def test_a_large_shape_runs_on_one_copy(self):
-        row = {**self.ROW, "table": "mxfp8", "w_scale_block": "1x32"}
-        self.assertEqual(self.probe(row)[1].call_args.kwargs["num_rotate_args"], 0)
+        perftest = self.probe(tune.MXFP8_FAMILY, "1x32")[1]
+        self.assertEqual(perftest.call_args.kwargs["num_rotate_args"], 0)
         small = [torch.empty(1, dtype=dtypes.fp8)]
         large = [torch.empty((), dtype=dtypes.fp8).expand(tune.LARGE_SHAPE_BYTES + 1)]
         self.assertEqual(tune.probe_rotate_args(small), 0)
         self.assertEqual(tune.probe_rotate_args(large), 1)
-        self.assertEqual(tune.probe_rotate_args(large[:0]), 0)
+
+    def test_a_coarse_block_needs_the_mxscale_table(self):
+        with self.assertRaisesRegex(ValueError, "--mxscale_table"):
+            self.probe(tune.MXFP8_FAMILY, "128x128")
+
+    def test_an_unknown_family_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no MX GEMM probe"):
+            self.probe("gemm_a16w16", "1x32")
 
 
 if __name__ == "__main__":
