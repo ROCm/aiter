@@ -773,9 +773,6 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
 @pytest.mark.parametrize(
     "overrides",
     [
-        # tile_m 32 and 128 on problems that launch fewer workgroups than CUs.
-        {"token": 256, "model_dim": 1024, "inter_dim": 256, "expert": 16, "topk": 2},
-        {"token": 1024, "model_dim": 1024, "inter_dim": 256, "expert": 16, "topk": 2},
         {"token": 128, "is_ep": True},
         # The sort runs with the caller's block size, not the picked tile_m (16).
         {"token": 128, "block_size_M": 32},
@@ -786,8 +783,6 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
         {"token": 128, "gate_up_interleave": True},
     ],
     ids=[
-        "small-problem",
-        "small-problem-128",
         "ep",
         "block-size",
         "gfx942",
@@ -800,6 +795,37 @@ def test_a16w16_gfx950_default_is_flydsl(monkeypatch, activation, token):
 def test_a16w16_default_stays_on_ck(monkeypatch, overrides):
     metadata = _a16w16_default(monkeypatch, **overrides)
     assert _stage1(metadata) is ck_moe_stage1
+
+
+@pytest.mark.parametrize(
+    "shape,tile_m",
+    [
+        # 32 and 128 rows per expert, 64 and 32 stage-1 workgroups at that tile:
+        # the M tile shrinks until every CU has a workgroup.
+        ({"token": 256, "model_dim": 1024, "inter_dim": 256}, 16),
+        ({"token": 1024, "model_dim": 1024, "inter_dim": 256}, 32),
+        # 128 rows per expert, 160 workgroups: more than half the CUs, tile kept.
+        ({"token": 1024, "model_dim": 2560, "inter_dim": 640, "expert": 48}, 128),
+    ],
+    ids=["shrink-32", "shrink-128", "keep-128"],
+)
+def test_a16w16_default_small_problem_tiles(monkeypatch, shape, tile_m):
+    shape = {"expert": 16, "topk": 2, **shape}
+    if shape["expert"] == 48:
+        shape["topk"] = 4
+    metadata = _a16w16_default(monkeypatch, **shape)
+    kn1, kn2, picked = fused_moe_module._a16w16_untuned_tiles(
+        shape["token"],
+        shape["topk"],
+        shape["expert"],
+        shape["model_dim"],
+        shape["inter_dim"],
+    )
+    assert picked == tile_m
+    assert _stage1(metadata) is _flydsl_stage1_wrapper
+    assert metadata.stage1.keywords["kernelName"] == kn1
+    assert metadata.stage2.keywords["kernelName"] == kn2
+    assert metadata.block_m == tile_m
 
 
 @pytest.mark.parametrize(

@@ -2843,7 +2843,9 @@ def _a16w16_untuned_tiles(token, topk, expert, model_dim, inter_dim):
     tiles divide ``inter_dim`` and ``model_dim`` is taken; ``t{m}x128x128`` fits
     every shape the a16w16 port accepts. More than 64 rows per expert run the
     128-row tile without non-temporal B loads, below a 2048-wide ``inter_dim``
-    with the XCD tile map. Stage 2 has one N tile (128).
+    with the XCD tile map. A problem that gives at most half the CUs a stage-1
+    workgroup at that M tile takes smaller M tiles until every CU has one.
+    Stage 2 has one N tile (128).
     """
     from aiter.ops.flydsl.moe_kernels import (
         flydsl_kernel_name,
@@ -2868,19 +2870,30 @@ def _a16w16_untuned_tiles(token, topk, expert, model_dim, inter_dim):
     }
     b_nt = "_bnt0" if rows > 64 else ""
 
-    kn1 = flydsl_kernel_name(1, "bf16", "bf16", "bf16", tile_m, 128, 128)
-    for tile_n, tile_k, k_wave in candidates[tile_m] + [(128, 128, 1)]:
-        if inter_dim % tile_n or model_dim % (k_wave * tile_k):
-            continue
-        name = flydsl_kernel_name(1, "bf16", "bf16", "bf16", tile_m, tile_n, tile_k)
-        name += b_nt + (f"_kw{k_wave}" if k_wave > 1 else "")
-        if get_flydsl_kernel_params(name) is not None:
-            kn1 = name
-            break
-    if tile_m == 128 and inter_dim < 2048:
-        # XCD tile map, where the device registers it (gfx950).
-        if get_flydsl_kernel_params(kn1 + "_xcd1") is not None:
-            kn1 += "_xcd1"
+    def stage1(tile_m):
+        for tile_n, tile_k, k_wave in candidates[tile_m]:
+            if inter_dim % tile_n or model_dim % (k_wave * tile_k):
+                continue
+            name = flydsl_kernel_name(1, "bf16", "bf16", "bf16", tile_m, tile_n, tile_k)
+            name += b_nt + (f"_kw{k_wave}" if k_wave > 1 else "")
+            if get_flydsl_kernel_params(name) is not None:
+                return name, tile_n
+        name = flydsl_kernel_name(1, "bf16", "bf16", "bf16", tile_m, 128, 128)
+        if tile_m == 128:
+            # XCD tile map, where the device registers it (gfx950).
+            for suffix in ("_bnt0_xcd1",) * (inter_dim < 2048) + ("_bnt0",):
+                if get_flydsl_kernel_params(name + suffix) is not None:
+                    return name + suffix, 128
+        return name, 128
+
+    def workgroups(tile_m, tile_n):
+        return (token * topk // tile_m) * (inter_dim // tile_n)
+
+    kn1, tile_n = stage1(tile_m)
+    if workgroups(tile_m, tile_n) <= _A16W16_CU // 2:
+        while tile_m > 16 and workgroups(tile_m, tile_n) < _A16W16_CU:
+            tile_m //= 2
+            kn1, tile_n = stage1(tile_m)
     tile_k2 = 256 if tile_m <= 32 and inter_dim % 256 == 0 else 128
     kn2 = flydsl_kernel_name(2, "bf16", "bf16", "bf16", tile_m, 128, tile_k2, "atomic")
     return kn1, kn2, tile_m
@@ -2906,10 +2919,9 @@ def _a16w16_flydsl_is_default(
     gfx950 with 256 CUs only, where the shape-picked tiles were measured against
     CK. A tuned row, EP masking and interleaved gate/up weights keep their
     route. So does a caller ``block_size_M`` other than the picked ``tile_m``
-    (the tile sizes moe_sorting), and a problem too small to fill the device
-    with the picked tiles.
+    (the tile sizes moe_sorting).
     """
-    if gfx != "gfx950" or cu_num != 256 or has_tuned_row:
+    if gfx != "gfx950" or cu_num != _A16W16_CU or has_tuned_row:
         return False
     if is_ep:
         return False
@@ -2917,15 +2929,7 @@ def _a16w16_flydsl_is_default(
         return False
     if model_dim % 128 or inter_dim % 128:
         return False
-    kn1, _, tile_m = _a16w16_untuned_tiles(token, topk, expert, model_dim, inter_dim)
-    # Measured: a tile_m above 16 that launches fewer workgroups than the device
-    # has CUs is not reliably faster than CK. The 16-row tile is, at any count.
-    if tile_m > 16:
-        from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
-
-        tile_n = get_flydsl_kernel_params(kn1)["tile_n"]
-        if (token * topk // tile_m) * (inter_dim // tile_n) < _A16W16_CU:
-            return False
+    _, _, tile_m = _a16w16_untuned_tiles(token, topk, expert, model_dim, inter_dim)
     return block_size_M is None or int(block_size_M) == tile_m
 
 
