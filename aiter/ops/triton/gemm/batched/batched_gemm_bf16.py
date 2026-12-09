@@ -32,6 +32,118 @@ def _is_gluon_available():
         return False
 
 
+def _tdm_aligned(t, dims):
+    """True when the base and the strides of dims are 16-byte aligned (TDM)."""
+    return t.data_ptr() % 16 == 0 and all(
+        t.stride(d) * t.element_size() % 16 == 0 for d in dims
+    )
+
+
+def _check_compute_bound_config(config):
+    if (
+        config["BLOCK_SIZE_M"] not in (128, 256)
+        or config["BLOCK_SIZE_N"] not in (64, 128, 256)
+        or config["BLOCK_SIZE_K"] != 128
+        or config["num_warps"] != 4
+    ):
+        raise ValueError(
+            "compute_bound needs a BLOCK_SIZE_M of 128 or 256, a BLOCK_SIZE_N of "
+            "64, 128 or 256, a BLOCK_SIZE_K of 128 and 4 warps"
+        )
+    if config["CTAS_M"] not in (1, 2, 4) or config["CTAS_N"] not in (1, 2, 4):
+        raise ValueError("compute_bound needs CTAS_M and CTAS_N of 1, 2 or 4")
+    if config["NUM_BUFFERS"] not in (1, 2) or config["NUM_KSPLIT"] != 1:
+        raise ValueError("compute_bound needs NUM_BUFFERS of 1 or 2 and no split-K")
+
+
+def _compute_bound_unsupported(XQ, WQ, YQ, bias, config):
+    """Return why the compute_bound kernel cannot run this call, or None."""
+    B, M, K = XQ.shape
+    N = WQ.shape[2]
+    if bias is not None:
+        return "bias"
+    if any(t.dtype != torch.bfloat16 for t in (XQ, WQ, YQ)):
+        return "a dtype other than BF16"
+    if B == 0 or M < config["CTAS_M"] * config["BLOCK_SIZE_M"]:
+        return "fewer rows than one CTA cluster"
+    if N % (config["CTAS_N"] * config["BLOCK_SIZE_N"]) or K % config["BLOCK_SIZE_K"]:
+        return "an N or K that is not a multiple of the cluster tile"
+    if XQ.stride(2) != 1 or WQ.stride(1) != 1 or YQ.stride(2) != 1:
+        return (
+            "operands that are not K-contiguous or an output that is not N-contiguous"
+        )
+    if not (_tdm_aligned(XQ, (0, 1)) and _tdm_aligned(WQ, (0, 2))):
+        return "operands that are not 16-byte aligned"
+    return None
+
+
+def _batched_gemm_bf16_compute_bound(XQ, WQ, YQ, config, tdm_store):
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.batched.batched_gemm_bf16 import (
+        _KERNEL_MAP,
+        create_compute_bound_layouts,
+    )
+
+    B, M, K = XQ.shape
+    N = WQ.shape[2]
+    block_k = config["BLOCK_SIZE_K"]
+    ctas_m, ctas_n = config["CTAS_M"], config["CTAS_N"]
+    num_warps = config["num_warps"]
+    num_k_tiles = K // block_k
+    num_buffers = min(config["NUM_BUFFERS"], num_k_tiles)
+    if num_buffers == 1 and num_k_tiles > 1:
+        raise ValueError("compute_bound needs NUM_BUFFERS=2 for more than one K tile")
+    fused_store = config["FUSED_STORE"] and tdm_store
+    layout_a, layout_b, layout_c, wmma_layout = create_compute_bound_layouts(
+        ctas_m,
+        ctas_n,
+        config["BLOCK_SIZE_M"],
+        config["BLOCK_SIZE_N"],
+        block_k,
+        num_warps,
+        fused_store,
+    )
+    # Triton multiplies the grid by num_ctas.
+    block_m = ctas_m * config["BLOCK_SIZE_M"]
+    block_n = ctas_n * config["BLOCK_SIZE_N"]
+    num_tiles = (M // block_m) * (N // block_n)
+    grid = (B, num_tiles) if config["BATCH_FIRST"] else (num_tiles, B)
+    _KERNEL_MAP["compute_bound"][grid](
+        XQ,
+        WQ,
+        YQ,
+        M,
+        N,
+        K,
+        XQ.stride(0),
+        XQ.stride(1),
+        XQ.stride(2),
+        WQ.stride(0),
+        WQ.stride(1),
+        WQ.stride(2),
+        YQ.stride(0),
+        YQ.stride(1),
+        YQ.stride(2),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        CTAS_M=ctas_m,
+        CTAS_N=ctas_n,
+        NUM_BUFFERS=num_buffers,
+        EVEN_K=True,
+        TILES_ODD=num_k_tiles % 2 == 1,
+        TDM_STORE=tdm_store,
+        FUSED_STORE=fused_store,
+        BATCH_FIRST=config["BATCH_FIRST"],
+        SHARED_LAYOUT_A=layout_a,
+        SHARED_LAYOUT_B=layout_b,
+        SHARED_LAYOUT_C=layout_c,
+        WMMA_LAYOUT=wmma_layout,
+        num_warps=num_warps,
+        waves_per_eu=config["waves_per_eu"],
+        num_ctas=ctas_m * ctas_n,
+    )
+
+
 def batched_gemm_bf16(
     XQ: torch.Tensor,
     WQ: torch.Tensor,
@@ -58,8 +170,16 @@ def batched_gemm_bf16(
             chosen FP8 finite range.
         splitK (Optional[int]): Not supported. Must be None.
         YQ (Optional[torch.Tensor]): Pre-allocated output tensor with shape (B, M, N).
-        config (Optional[dict]): Kernel tuning parameters.
-        kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound").
+        config (Optional[dict]): Kernel tuning parameters. [gluon only] For
+            compute_bound, BLOCK_SIZE_M and BLOCK_SIZE_N are the tile of one CTA,
+            and CTAS_M x CTAS_N CTAs make one cluster that multicasts operands.
+        kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound",
+            "compute_bound"). The "kernel_type" of the config has priority.
+            compute_bound runs BF16 without bias, with K-contiguous inputs, an
+            N-contiguous output, and N and K that are multiples of the cluster
+            tile and BLOCK_SIZE_K. It covers the rows of whole CTA clusters.
+            The rows that remain use the config of their own M. Other calls
+            use bandwidth_bound with the same config.
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
 
     Returns:
@@ -128,6 +248,42 @@ def batched_gemm_bf16(
         if kernel_type_from_config is not None:
             kernel_type = kernel_type_from_config
 
+        fp8_yq = YQ is not None and YQ.element_size() == 1
+        if YQ is None:
+            YQ = torch.empty((B, M, N), dtype=dtype, device=XQ.device)
+
+        # TDM-store epilogue: needs a unit-stride output N dim and a 16-byte
+        # aligned base and batch/row strides. Other output views use direct
+        # stores. AITER_BATCHED_BF16_TDM_STORE=0 disables it.
+        tdm_store = (
+            YQ.stride(2) == 1
+            and _tdm_aligned(YQ, (0, 1))
+            and os.environ.get("AITER_BATCHED_BF16_TDM_STORE", "1") == "1"
+        )
+
+        if kernel_type == "compute_bound":
+            _check_compute_bound_config(config)
+            unsupported = _compute_bound_unsupported(XQ, WQ, YQ, bias, config)
+            if unsupported is None:
+                m_main = M - M % (config["CTAS_M"] * config["BLOCK_SIZE_M"])
+                _batched_gemm_bf16_compute_bound(
+                    XQ[:, :m_main], WQ, YQ[:, :m_main], config, tdm_store
+                )
+                if m_main < M:
+                    batched_gemm_bf16(
+                        XQ[:, m_main:],
+                        WQ.transpose(1, 2),
+                        dtype=dtype,
+                        YQ=YQ[:, m_main:],
+                        backend=backend,
+                    )
+                return YQ
+            _LOGGER.info(
+                "BATCHED_GEMM_BF16 [gluon/gfx1250]: compute_bound does not support %s; using bandwidth_bound.",
+                unsupported,
+            )
+            kernel_type = "bandwidth_bound"
+
         BLOCK_M = config["BLOCK_SIZE_M"]
         BLOCK_N = config["BLOCK_SIZE_N"]
         BLOCK_K = config["BLOCK_SIZE_K"]
@@ -143,35 +299,12 @@ def batched_gemm_bf16(
         # fp32 -> fp8 directly, bypassing that round, so force a single K-slice
         # for fp8 outputs. The affected GEMM's K (kv_lora_rank) is small, so
         # disabling split-K here costs no measurable perf.
-        if NUM_KSPLIT > 1 and YQ is not None and YQ.element_size() == 1:
+        if NUM_KSPLIT > 1 and fp8_yq:
             NUM_KSPLIT = 1
         SPLITK_BLOCK_SIZE = triton.cdiv(K, NUM_KSPLIT)
 
         num_k_tiles = triton.cdiv(SPLITK_BLOCK_SIZE, BLOCK_K)
-        _MIN_BUFFERS = {"bandwidth_bound": 1, "compute_bound": 2}
-        _DEPTH_SLACK = {"compute_bound": 2}
-
-        if kernel_type_from_config is None:
-            depth_cap = num_k_tiles - _DEPTH_SLACK.get(kernel_type, 0)
-            if depth_cap < _MIN_BUFFERS[kernel_type]:
-                needed = _MIN_BUFFERS[kernel_type] + _DEPTH_SLACK.get(kernel_type, 0)
-                _LOGGER.warning(
-                    "BATCHED_GEMM_BF16 [gluon/gfx1250]: kernel_type='%s' needs num_k_tiles>=%d but num_k_tiles=%d (K=%d, BLOCK_K=%d); falling back to kernel_type='bandwidth_bound'.",
-                    kernel_type,
-                    needed,
-                    num_k_tiles,
-                    K,
-                    BLOCK_K,
-                )
-                kernel_type = "bandwidth_bound"
-                depth_cap = num_k_tiles
-        else:
-            depth_cap = num_k_tiles - _DEPTH_SLACK.get(kernel_type, 0)
-
-        NUM_BUFFERS = min(NUM_BUFFERS, depth_cap)
-
-        if YQ is None:
-            YQ = torch.empty((B, M, N), dtype=dtype, device=XQ.device)
+        NUM_BUFFERS = min(NUM_BUFFERS, num_k_tiles)
 
         if NUM_KSPLIT > 1:
             y_pp = torch.empty(
@@ -216,22 +349,6 @@ def batched_gemm_bf16(
         num_ksplit = NUM_KSPLIT
         splitk_block_size = SPLITK_BLOCK_SIZE
 
-        # TDM-store epilogue (bandwidth_bound only): needs a single K split, a
-        # unit-stride output N dim, and a 16-byte-aligned base and batch/row
-        # strides. Other output views use direct stores.
-        # AITER_BATCHED_BF16_TDM_STORE=0 disables it.
-        extra_kwargs = {}
-        if kernel_type == "bandwidth_bound":
-            elem_bytes = YQ.element_size()
-            extra_kwargs["TDM_STORE"] = (
-                num_ksplit == 1
-                and YQ.stride(2) == 1
-                and YQ.data_ptr() % 16 == 0
-                and (YQ.stride(0) * elem_bytes) % 16 == 0
-                and (YQ.stride(1) * elem_bytes) % 16 == 0
-                and os.environ.get("AITER_BATCHED_BF16_TDM_STORE", "1") == "1"
-            )
-
         _KERNEL_MAP[kernel_type][grid](
             XQ,
             WQ,
@@ -267,7 +384,7 @@ def batched_gemm_bf16(
             num_warps=num_warps,
             waves_per_eu=waves_per_eu,
             cache_modifier=cache_modifier,
-            **extra_kwargs,
+            TDM_STORE=num_ksplit == 1 and tdm_store,
         )
 
     else:

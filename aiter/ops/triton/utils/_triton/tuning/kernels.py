@@ -233,8 +233,9 @@ def batched_gemm_bf16(shape, backend):
     )
 
     B, M, N, K = shape["B"], shape["M"], shape["N"], shape["K"]
+    # compute_bound takes no bias
     x, w, bias, y = generate_batched_gemm_a16w16_inputs(
-        B, M, N, K, torch.bfloat16, output=True
+        B, M, N, K, torch.bfloat16, output=True, add_bias=False
     )
 
     def call(config, x, w, bias, y):
@@ -252,10 +253,24 @@ def batched_gemm_bf16(shape, backend):
         k_tiles = cdiv(cdiv(K, config.get("NUM_KSPLIT", 1)), block_k)
         if block_k % 32:
             return True  # 16x16x32 instructions
+        ctas_m, ctas_n = config.get("CTAS_M", 1), config.get("CTAS_N", 1)
         if config.get("kernel_type") == "compute_bound":
-            if num_buffers < 2 or k_tiles < 4:
-                return True  # compute_bound needs a 2-deep pipeline and 4 K tiles
-            return num_buffers > k_tiles - 2  # the wrapper clamps it there anyway
+            return bool(
+                config["BLOCK_SIZE_M"] not in (128, 256)
+                or config["BLOCK_SIZE_N"] not in (64, 128, 256)
+                or block_k != 128
+                or config["num_warps"] != 4
+                or config.get("NUM_KSPLIT", 1) != 1
+                or num_buffers != 2  # the wrapper clamps 2 to 1 for one K tile
+                or M % (ctas_m * config["BLOCK_SIZE_M"])
+                or N % (ctas_n * config["BLOCK_SIZE_N"])
+                or K % block_k
+                or config.get("cache_modifier") is not None  # TDM loads ignore it
+            )
+        if ctas_m * ctas_n > 1 or config.get("FUSED_STORE"):
+            return True  # bandwidth_bound has no CTA clusters and no fused store
+        if not config.get("BATCH_FIRST", True):
+            return True  # bandwidth_bound always puts the batch on grid axis 0
         return num_buffers > k_tiles  # the wrapper clamps it there anyway
 
     return call, (x, w, bias, y), should_skip
