@@ -196,7 +196,9 @@ def fwd(
             ), f"[fwd] sd_mask leading dims {sd_mask.shape[:3]} mismatch (B,Hq,Sq) {(q.shape[0], q.shape[2], q.shape[1])}"
 
     # FlashAttention's fake ops declare sd_mask in q's dtype, and empty when not requested.
-    if not return_softmax:
+    if return_softmax:
+        sd_mask = sd_mask.to(q.dtype)
+    else:
         sd_mask = torch.empty((0,), dtype=q.dtype, device=q.device)
     return out, softmax_lse, sd_mask, rng_state
 

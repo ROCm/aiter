@@ -593,6 +593,49 @@ def test_mha_dao_ai_contract(return_softmax):
     assert lse.dtype == torch.float32
 
 
+def test_mha_dao_ai_score_buffer():
+    """A caller's score buffer of another layout and dtype changes neither the dropout
+    pattern nor the returned dtype: the random numbers are indexed by the logical position,
+    as the backward indexes them, and the scores are returned in q's dtype."""
+    from aiter.ops.triton._triton_kernels.attention.dao_ai import interface_v2
+
+    torch.manual_seed(20)
+    batch, seqlen_q, seqlen_k, heads, d = 2, 96, 128, 4, 64
+    q = torch.randn(batch, seqlen_q, heads, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(batch, seqlen_k, heads, d, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(batch, seqlen_k, heads, d, device="cuda", dtype=torch.bfloat16)
+
+    def call(sd_mask):
+        return interface_v2.fwd(
+            q,
+            k,
+            v,
+            None,
+            None,
+            0.17,
+            d**-0.5,
+            False,
+            -1,
+            -1,
+            0.0,
+            True,
+            sd_mask=sd_mask,
+        )
+
+    out_ref, _, scores_ref, _ = call(None)
+    # float32, and transposed: its strides are not those of a contiguous (B, Hq, Sq, Sk).
+    buffer = torch.zeros(
+        (batch, heads, seqlen_k, seqlen_q), device="cuda", dtype=torch.float32
+    ).transpose(2, 3)
+    out, _, scores, _ = call(buffer)
+
+    assert scores.dtype == q.dtype and scores.shape == scores_ref.shape
+    dropped = scores_ref < 0
+    assert 0.1 < dropped.float().mean() < 0.25
+    assert torch.equal(scores < 0, dropped)
+    assert torch.equal(out, out_ref)
+
+
 @pytest.mark.parametrize("head_size", [53, 64])
 def test_mha_dao_ai_routing(monkeypatch, head_size):
     """Each forward's backward runs that forward's implementation, even after
