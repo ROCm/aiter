@@ -1017,6 +1017,19 @@ def _run_prefill(
     return cur_out
 
 
+def _batch1_gateup_block_n(problem: _Problem) -> int:
+    """Output channels a batch-1 Gate/Up workgroup computes: 64 where 32 would
+    launch three or more workgroups per CU, else 32. Every workgroup reloads the
+    activation rows and reduces its four waves' K parts, so where workgroups
+    are plentiful, half as many with twice the channels finish sooner; with
+    fewer, the CUs left idle cost more (MI308X). The tile only partitions the
+    output channels, so the results are the same bits."""
+    workgroups = problem.gateup_dim // 32 * problem.topk * problem.batch
+    if problem.gateup_dim % 64 == 0 and workgroups >= 3 * get_cu_num():
+        return 64
+    return 32
+
+
 def _run_batch1(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1067,7 +1080,7 @@ def _run_batch1(
         quant_type_str=problem.quant_type,
         TOPK=problem.topk,
         BLOCK_TILE_SIZE_M=16,
-        BLOCK_TILE_SIZE_N=32,
+        BLOCK_TILE_SIZE_N=_batch1_gateup_block_n(problem),
         stage="gateup",
         alg="batch1",
         E=experts,
