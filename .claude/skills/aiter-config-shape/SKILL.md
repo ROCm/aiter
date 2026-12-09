@@ -50,14 +50,18 @@ CSVs, or touch anything under `aiter/configs/**`.
    report 256) are only distinguishable by `gfx`. Keep the real `gfx` the tuner
    wrote; don't drop the column. Legacy files without `gfx` are backfilled from
    `cu_num` (256→gfx950, 80/304→gfx942) — do not rely on that for new archs.
-7. **Every tuned OPUS candidate kernel must be tail-safe (`m_align == 1`, no
-   `pm0`/`nob`/fixed `supported_shapes`).** A row tuned at `M` (for example
-   `M = 16384` or `8192`) also serves every smaller unaligned `M` whose
-   padded-M lookup rounds to it (for example `M = 8193`). If a tuned OPUS row
-   selects a kernel with `m_align > 1`, `pad_m=False` (`pm0`), `no_oob`/`nob`,
-   or a fixed `supported_shapes` list, runtime rejects the row on unaligned `M`
-   and falls back to an untuned heuristic kernel (triggering slow paths or
-   FlyDSL AOT cache misses). Verify every added `opus` row against
+7. **Every tuned OPUS candidate kernel (dense, batched, and grouped GEMM) must
+   be tail-safe (`m_align == 1`, no `pm0`/`nob`/fixed `supported_shapes`).** A
+   row tuned at `M` (for example `M = 16384` or `8192`) also serves every
+   smaller unaligned `M` whose padded-M lookup rounds to it (for example
+   `M = 8193`). If a tuned OPUS row selects a kernel with `m_align > 1`,
+   `pad_m=False` (`pm0`), `no_oob`/`nob`, or a fixed `supported_shapes` list,
+   runtime rejects the row on unaligned `M` and falls back to an untuned
+   heuristic kernel (triggering slow paths or FlyDSL AOT cache misses). For
+   **grouped GEMM**, also verify per-group `m_align == 1` (not restricted to
+   128-row or 256-row blocks) and check heterogeneous per-group shapes
+   (different `M_g` and `N_g` across groups, including odd wave-tile and
+   workgroup boundaries). Verify every added `opus` row against
    `csrc/opus_gemm/opus_gemm_common.py::get_registry(...)` before merging.
 
 ## Detect: run the guard
