@@ -52,7 +52,9 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_arg,
     ptr_buf_tensor,
 )
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 WAVE = 32
@@ -365,9 +367,26 @@ def build_reduce(world, max_tokens, hidden, topk, experts_per_rank):
     return launch
 
 
+STAMP_SLOTS = 64  # combine_pull stamps: the last 64 calls, slot = phase % 64 (a power of 2)
+# start, signalled, polled, acquired, loaded, stored (steady_now ticks), phase, rank,
+# mask of the ranks the token went to, -
+STAMP_FIELDS = 10
+
+
+def steady_now():
+    """Constant-rate device clock, i64 ticks. gfx12 has no s_memrealtime
+    (comm_ops.memrealtime does not select there); FlyDSL has no timer API, and
+    llvm.readsteadycounter lowers to s_sendmsg_rtn_b64 REALTIME, as
+    mega_moe_gfx1250.s1f_stage1._now uses it."""
+    return fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.readsteadycounter", [], [], []))
+
+
 @functools.cache
-def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters=0):
-    """max_iters > 0 (tests): a wait traps after that many polls instead of hanging."""
+def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters=0, stamps=False):
+    """max_iters > 0 (tests): a wait traps after that many polls instead of hanging.
+    stamps (diagnostics): thread 0 of every workgroup records when it starts, has
+    signalled, has polled, has acquired, has its loads back and has its stores
+    done into ts[phase % STAMP_SLOTS, t]; the waits it adds for that cost a little."""
     UNITS = hidden // 8  # 8 bf16 (16 B) per lane per step
     STEPS = ceildiv(UNITS, BLOCK)
     ROW_BYTES = hidden * 2
@@ -385,9 +404,12 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
         topk_ids: fx.Pointer,  # [tokens, topk] int32 global ids
         out: fx.Pointer,  # [tokens, hidden] bf16
         rank: fx.Int32,
+        ts: fx.Pointer,  # stamps only: [STAMP_SLOTS, max_tokens, STAMP_FIELDS] int64
     ):
         tid = fx.Int32(fx.thread_idx.x)
         t = fx.Int32(fx.block_idx.x)
+        if const_expr(stamps):
+            s_start = steady_now()
         now = ptr_buf_tensor(phase, fx.Int64)[0]
         # 1. This rank's y is ready (gather_reduce, the kernel before, wrote it):
         # one lane per rank of workgroup 0. It only signals, so it never waits on
@@ -397,6 +419,8 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
             comm_ops.store_i64_global_system(
                 peer_base(peers, tid) + off_ready + fx.Int64(rank) * 8, now
             )
+        if const_expr(stamps):
+            s_signal = steady_now()
 
         ids_t = ptr_buf_tensor(topk_ids)
         ids = [fx.Int32(ids_t[t * topk + k]) for k in range_constexpr(topk)]
@@ -419,7 +443,11 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
                 peer_base(peers, rank) + off_ready + fx.Int64(lane) * 8, now,
                 max_iters=max_iters,
             )  # fmt: skip
+        if const_expr(stamps):
+            s_poll = steady_now()
         comm_ops.fence_system_acquire()
+        if const_expr(stamps):
+            s_wait = steady_now()
 
         # 3. Every load issued before the first add: one cross-GPU round trip.
         vals = []  # [step][rank]
@@ -434,6 +462,9 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
         # Without it the scheduler issues the last step's loads only after the
         # first steps' adds, behind a wait for all of them (ISA: s_wait_loadcnt 0x0).
         rocdl.sched_barrier(0)
+        if const_expr(stamps):
+            fx.rocdl.s_wait_loadcnt(0)
+            s_load = steady_now()
 
         # 4. Sum in rank order, fp32, as reduce does: bitwise its result.
         out_row = fx.Int64(fx.ptrtoint(out)) + fx.Int64(t) * ROW_BYTES
@@ -449,6 +480,24 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
                     global_store(out_row + fx.Int64(u) * 16, res)
             else:
                 global_store(out_row + fx.Int64(u) * 16, res)
+        if const_expr(stamps):
+            fx.rocdl.s_wait_storecnt(0)
+            s_store = steady_now()
+            if tid == 0:
+                ts_t = ptr_buf_tensor(ts, fx.Int64)
+                base = ((now & (STAMP_SLOTS - 1)) * max_tokens + fx.Int64(t)) * STAMP_FIELDS
+                mask = fx.Int64(0)
+                for p in range_constexpr(world):
+                    mask = mask + used[p].select(fx.Int64(1 << p), fx.Int64(0))
+                ts_t[base] = s_start
+                ts_t[base + 1] = s_signal
+                ts_t[base + 2] = s_poll
+                ts_t[base + 3] = s_wait
+                ts_t[base + 4] = s_load
+                ts_t[base + 5] = s_store
+                ts_t[base + 6] = now
+                ts_t[base + 7] = fx.Int64(rank)
+                ts_t[base + 8] = mask
 
     @flyc.jit
     def launch(
@@ -459,10 +508,11 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
         topk_ids: fx.Pointer,
         out: fx.Pointer,
         rank: fx.Int32,
+        ts: fx.Pointer,
         tokens: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        kernel(peers, off_y, off_ready, phase, topk_ids, out, rank).launch(
+        kernel(peers, off_y, off_ready, phase, topk_ids, out, rank, ts).launch(
             grid=(tokens, 1, 1), block=(BLOCK, 1, 1), stream=stream
         )
 
@@ -525,19 +575,26 @@ def reduce(comb, topk_ids, out, *, experts_per_rank):
     return out[:tokens]
 
 
-def combine_pull(peers, layout, phase, topk_ids, out, *, rank, max_tokens, experts_per_rank, max_iters=0):
+def combine_pull(
+    peers, layout, phase, topk_ids, out, *, rank, max_tokens, experts_per_rank, max_iters=0,
+    stamps=None,
+):
     """combine + barrier + reduce in one kernel: out[t] = sum, over the ranks p
     token t went to, of row rank * max_tokens + t of p's y region, fp32 in rank
     order, after telling every rank this rank's y is ready. phase [1] int64 is
     the barrier's counter (read, not advanced: the barrier after the dispatch
-    already advanced it this layer). Returns out[:tokens]."""
+    already advanced it this layer). stamps: None, or a [STAMP_SLOTS, max_tokens,
+    STAMP_FIELDS] int64 tensor for build_combine_pull's diagnostics. Returns
+    out[:tokens]."""
     world, (tokens, topk), hidden = peers.numel(), topk_ids.shape, out.shape[1]
     # Workgroup 0 sends this rank's ready: an empty grid would hang the peers.
     assert tokens > 0, "combine_pull needs at least one token"
     off = layout.offsets
     _run_compiled(
-        build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters),
+        build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters,
+                           stamps is not None),
         ptr_arg(peers), off["y"], off["ready"], ptr_arg(phase),
-        ptr_arg(topk_ids.contiguous()), ptr_arg(out), rank, tokens, current_stream_arg(),
+        ptr_arg(topk_ids.contiguous()), ptr_arg(out), rank,
+        ptr_arg(peers if stamps is None else stamps), tokens, current_stream_arg(),
     )  # fmt: skip
     return out[:tokens]

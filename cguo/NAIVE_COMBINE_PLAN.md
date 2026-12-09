@@ -209,6 +209,95 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
     要把等待和搬运分开，得在 kernel 里打时间戳，还没做。
   - 下一步可以试 D5（hidden 拆到 2–4 个 WG，让在途的 load 更多）和 D4（TDM）。
 
+## 拉为什么比 mori 慢（排查，12-09）
+
+拉只是把三个 kernel 合成了一个：它同样要先同步，再去 global load，原理上不比推快。
+- 推这一侧真正干活的部分是 combine 14.7 + reduce 4.0 = 18.7 us。拉在最后到达的 rank 上（基本不用等）是 19.4 us。
+- 每层省下的 4.3 us 来自少了一个同步点和两个 kernel，不是拉本身更快。
+- 剩下的问题是：`combine_pull` 22.7 us，比 mori 的拉式 combine 18.2 us 慢在哪。
+
+### 1. 用已有的 kernel 表拆开这 4.5 us
+
+同一台机器上，第 2 步（mori combine，12-02，`logs_naive3/prof_naive2_tpr256_classic.log`）和这次拉的各 rank 时间：
+
+| | rank 0 | rank 1 | rank 2 | rank 3 | 平均 |
+|---|---|---|---|---|---|
+| GEMM1+GEMM2（第 2 步 / 拉） | 133.3 / 134.3 | 134.7 / 135.7 | 127.6 / 126.7 | 131.9 / 132.3 | |
+| mori combine | 17.7 | **15.7** | 22.4 | 17.2 | 18.2 |
+| `combine_pull` | 20.1 | **19.4** | 28.1 | 23.0 | 22.7 |
+
+- 两次 rank 之间快慢的规律一样：rank 1 的 GEMM 最慢、最后到；rank 2 最快、等得最久。
+- 用"每个 rank 的时间 ≈ 基本开销 + 它比最后一个 rank 早到多少（按 GEMM1+GEMM2 算）"去套，两边都能对上（误差约 1 us）。
+  mori 的基本开销约 **15.7**，拉约 **19.4**。
+- 所以 4.5 us 里约 **3.7 us 在 kernel 自身**，约 0.8 us 是这次 GEMM 的快慢差更大（8.9 vs 7.1 us），多等了一些。
+
+### 2. mori 的 bf16 拉式 combine 怎么做
+
+代码：`/home/cguo/mori_v2`（`74ec17cb`）`src/ops/dispatch_combine_v2/ep_intranode_1250x.hpp`，`EpCombine1250xBody` 的
+`UseP2PRead` 分支（第 6065 行起）和 `EpCrossDeviceBarrier1250x`（第 2913 行）。kernel 名 `..._64x8` 是 blockNum 64 × warpPerBlock 8。
+
+| | `combine_pull` | mori |
+|---|---|---|
+| 网格 | 256 个 WG，一个 token 一个 | 64 个 block × 8 个 warp；每 4 个 warp 负责一个 token，一个 warp 读一个源 rank |
+| 同步 | WG 0 发信号前 `global_wb SCOPE_SYS`；2048 个 wave 每个 `global_inv SCOPE_SYS` | gather_reduce 直接写进 staging 行（`staged = false`），不做 grid 会合：每个 block 都给所有对端发信号、等所有对端，relaxed store / load，不加 fence，也不 acquire |
+| 轮询 | 每个 WG 8 个 wave、每个最多 3 个 lane，不 sleep | 每个 block 只有 wave 0 的 lane 0..3，带 `s_sleep 15` |
+| 读 | 每个 lane `global_load_b128` 到 VGPR | 一条 TDM（默认 cache policy）把整行 10 KB 读进 LDS，2 个 buffer 跨 token 流水（`MORI_COMB_QUAD 2`） |
+| token 没去过的 rank | 读一整行本地的 10 KB | TDM 读本地 128 B 的 dummy |
+| 输出 | 每个 lane `global_store` | 从 LDS 求和，再 TDM store |
+
+### 3. kernel 里的时间戳
+
+- **怎么打开**：`NAIVE_PULL_STAMPS=<路径前缀>`。打开后 `build_combine_pull(stamps=True)`，每个 WG 的 thread 0 往
+  `ts[phase % 64, t]` 记以下字段：
+  - 6 个时间点：开始、发完信号、poll 完、acquire 完、load 全部回来、store 完成；
+  - phase、rank、token 去过的 rank 的 mask。
+
+  `close()` 时每个 rank 存成 `<前缀>_r<rank>.pt`。分析用 `/home/cguo/gemm_repro_1111/mega/ana_stamps.py`。
+  打开 stamps 会多加 `s_wait_loadcnt` / `s_wait_storecnt`，对计时有一点影响。关掉时不生成任何多余代码。
+- **时钟**：gfx1250 没有 `s_memrealtime`（`comm_ops.memrealtime()` 在这里编不过），所以改用 `llvm.readsteadycounter`
+  （`s_sendmsg_rtn_b64 REALTIME`，`s1f_stage1._now` 也是这样做的）。
+  - 频率用 `calib_steady.py` 标定：99.86 MHz，一个 tick 约 10 ns。
+  - 各卡的计数器不对齐，互相差几毫秒，所以只能在同一个 rank 内比较。
+- **两次运行都没能单独占卡**：第一次和别的容器的 bench sweep 重叠（foreign=16），第二次碰上 ATOM 服务
+  （DeepSeek-V4.1-Flash TP4）启动（foreign=36），per_layer_us 都是 225.0–225.6。两次的拆分一致，但绝对值可能偏高。
+  下表是第二次（`stamps/pull2_tpr256_r*.pt`），us，64 层的中位数：
+
+| | rank 0 | rank 1 | rank 2 | rank 3 |
+|---|---|---|---|---|
+| 第一个 WG 开始 → 最后一个 WG 结束 | 18.8 | **14.3** | 25.5 | 19.1 |
+| 所有 WG 开始的时间跨度 | 1.1 | 1.2 | 1.1 | 1.1 |
+| WG 0 发信号（`global_wb` + store） | 0.9 | 0.9 | 1.0 | 0.9 |
+| poll p50（等对端信号） | 6.5 | **1.1** | 13.1 | 6.6 |
+| poll p50：要等 rank 1 的 WG / 不用等 rank 1 的 WG | 6.6 / 2.3 | – | 13.2 / 10.3 | 6.6 / 2.9 |
+| acquire p50 / max（`global_inv SCOPE_SYS`） | 1.0 / 5.0 | 0.8 / 5.1 | 1.0 / 5.1 | 0.9 / 5.1 |
+| 最后一个 WG 做完 acquire 的时刻 | 12.3 | 7.1 | 19.0 | 12.6 |
+| load p50 / max | 7.4 / 10.7 | 7.7 / 10.5 | 7.0 / 10.2 | 7.2 / 10.5 |
+| store p50 | 0.4 | 0.4 | 0.4 | 0.4 |
+
+1. **轮询本身没有争用问题。** poll 时间按 WG 编号分成 4 段几乎一样，没有前快后慢的爬坡。
+   不用等 rank 1 的 WG，2–3 us 就轮询完；要等 rank 1 的 WG 等了 6.6 us。
+   所以这段是真的在等最慢的 rank 发信号（rank 1 的 GEMM 最慢），不是 2048 个 wave 互相抢；rank 1 自己的 poll 只有 1.1 us。
+   怀疑点 H2（轮询）排除。
+2. **发信号很便宜**（0.9 us），release fence 不是瓶颈。
+3. **acquire 是 mori 没有的一笔开销**：每个 WG 的 `global_inv SCOPE_SYS` 中位数约 1 us，最长到 5 us。
+   rank 1 上最后一个 WG 要到 7.1 us 才做完 acquire，拖后了它的 load。
+4. **load 是最大的一块**：每个 WG 中位数 7–7.7 us，最长约 10.5 us。所有 WG 同时在读，这段受带宽限制，
+   TDM 或多开 WG（D4 / D5）要解决的就是这里。
+5. **WG 之外还有约 5 us。** rank 1 从第一个 WG 开始到最后一个 WG 结束是 14.3 us，干净运行的 kernel 表是 19.4 us。
+   差出来的部分在 kernel 启动到第一个 WG 开始、最后一个 store 到 kernel 结束之间。
+   这一点还没坐实：时间戳和 kernel 表不是同一次运行，前者还和别的进程重叠。
+
+### 4. 下一步
+
+- **a.** 打开时间戳，在真实 bench 里试两个变体：
+  - acquire 每个 WG 只做一次（wave 0 轮询 + `s_barrier` + 一次 `global_inv`）；
+  - 像 mori 那样完全不做 acquire。
+
+  看 acquire 和 load 怎么变，并用 dump 确认输出仍然和推逐位相同。
+- **b.** 同一次运行里同时出 kernel 表和时间戳，查清 WG 之外那约 5 us。
+- **c.** 等 GPU 空出来再跑一遍，更新绝对值。
+- 之后再按原计划做第 3 步的 4 卡 microbench（预先置好 `ready`、没有等待），试 D4（TDM）和 D5（一个 token 拆给多个 WG）。
+
 ## 待定
 
 | | 选项 | 建议 | 决定 |

@@ -73,6 +73,8 @@ from naive_grouped_gemm_mxfp4 import (
     preshuffle_weights,
 )
 from naive_moe_p2p import (
+    STAMP_FIELDS,
+    STAMP_SLOTS,
     arena_layout,
     barrier,
     combine,
@@ -279,6 +281,15 @@ class NaiveMegaMoE(MegaMoEGfx1250):
             self._expert_out = region(mem, lay, "y", torch.bfloat16, (rows, hidden))
             self._out = torch.empty(tokens, hidden, dtype=torch.bfloat16, device=dev)
             self._phase = torch.ones(1, dtype=torch.int64, device=dev)
+            # NAIVE_PULL_STAMPS=<prefix> (diagnostics): combine_pull's per-workgroup
+            # timestamps of the last STAMP_SLOTS layers, saved by close() to
+            # <prefix>_r<rank>.pt
+            self._stamp_path = os.environ.get("NAIVE_PULL_STAMPS")
+            self._stamps = None
+            if self._stamp_path and self.combine_mode == "pull":
+                self._stamps = torch.zeros(
+                    STAMP_SLOTS, tokens, STAMP_FIELDS, dtype=torch.int64, device=dev
+                )
             torch.cuda.synchronize()
         except BaseException:
             self._symm.close()
@@ -341,8 +352,9 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         )  # fmt: skip
         if self.combine_mode == "pull":
             return combine_pull(
-                self.peers, self.layout, self._phase, topk_ids, self._out, rank=rank, **exp
-            )
+                self.peers, self.layout, self._phase, topk_ids, self._out, rank=rank,
+                stamps=self._stamps, **exp,
+            )  # fmt: skip
         combine(self.peers, self.layout, self._recv[2], self._expert_out, rank=rank, **exp)
         barrier(self.peers, self.layout, self._phase, rank)
         return reduce(self._comb, topk_ids, self._out, experts_per_rank=g.experts_per_rank)
@@ -359,4 +371,6 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         arena, self._symm = getattr(self, "_symm", None), None
         if arena is not None:
             torch.cuda.synchronize()
+            if getattr(self, "_stamps", None) is not None:
+                torch.save(self._stamps.cpu(), f"{self._stamp_path}_r{self.geometry.rank}.pt")
             arena.close()

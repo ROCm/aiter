@@ -27,7 +27,16 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from naive_moe_p2p import arena_layout, combine, combine_pull, dispatch, reduce, region
+from naive_moe_p2p import (
+    STAMP_FIELDS,
+    STAMP_SLOTS,
+    arena_layout,
+    combine,
+    combine_pull,
+    dispatch,
+    reduce,
+    region,
+)
 
 HIDDEN, EPR, TOPK, WORLD = 5120, 97, 7, 4
 MAX_ITERS = 1 << 20  # polls before a missing ready signal traps
@@ -110,8 +119,24 @@ def run_case(max_tokens, live, seed):
             readys[s][s + 1 :] = phase  # the ranks after s have not signalled yet
             y = torch.full((max_tokens, HIDDEN), float("nan"), dtype=torch.bfloat16, device=dev)
             ph = torch.full((1,), phase, dtype=torch.int64, device=dev)
-            got = combine_pull(peers, lay, ph, ids[s], y, rank=s, max_iters=MAX_ITERS, **kw)
+            # the second call also records the diagnostic stamps
+            st = None
+            if call == 1:
+                st = torch.zeros(STAMP_SLOTS, max_tokens, STAMP_FIELDS, dtype=torch.int64, device=dev)
+            got = combine_pull(
+                peers, lay, ph, ids[s], y, rank=s, max_iters=MAX_ITERS, stamps=st, **kw
+            )
             torch.cuda.synchronize()
+            if st is not None:
+                row = st[phase % STAMP_SLOTS, :n]
+                mask = sum(
+                    ((ids[s] >= p * EPR) & (ids[s] < (p + 1) * EPR)).any(dim=1).long() << p
+                    for p in range(WORLD)
+                )
+                if not ((row[:, 1:6] >= row[:, 0:5]).all() and (row[:, 6] == phase).all()
+                        and (row[:, 7] == s).all() and (row[:, 0] > 0).all()
+                        and torch.equal(row[:, 8], mask)):  # fmt: skip
+                    errors.append(f"call {call}: rank {s}'s stamps are off")
             if not torch.equal(got, pushed[s]):
                 errors.append(f"call {call}: rank {s}'s pulled rows differ from the pushed ones")
             if not y[n:].isnan().all():
