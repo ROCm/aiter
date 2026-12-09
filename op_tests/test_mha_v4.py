@@ -824,6 +824,30 @@ def test_mha_v4_k_smooth_mean_matches_reference(
 
 
 @skipif(
+    get_gfx() not in ("gfx942", "gfx950"),
+    reason="gfx942/gfx950 MHA v4 K smoothing",
+)
+@parametrize(
+    "batch,seq,heads,head_dim",
+    [
+        (40, 2048, 4, 256),
+        (200, 300, 5, 128),
+        (70, 3000, 8, 64),
+    ],
+)
+def test_mha_v4_k_smooth_mean_ignores_the_batch(batch, seq, heads, head_dim):
+    """A sequence's mean is bitwise the same alone and in any batch."""
+    torch.manual_seed(7)
+    one = torch.randn((1, seq, heads, head_dim), device="cuda")
+    one = one + 16.0 * torch.randn((1, 1, heads, head_dim), device="cuda")
+    one = one.to(torch.bfloat16)
+    alone = _k_mean(one, _RawRecipeKind.FP8)
+    assert (alone.abs().amax(dim=-1) > 0).all(), "a closed gate compares zeros"
+    batched = _k_mean(one.expand(batch, -1, -1, -1).contiguous(), _RawRecipeKind.FP8)
+    assert torch.equal(batched, alone.expand(batch, -1, -1))
+
+
+@skipif(
     get_gfx() not in ("gfx942", "gfx950") or torch.cuda.device_count() < 2,
     reason="gfx942/gfx950 MHA v4 K smoothing on two devices",
 )
@@ -1603,7 +1627,7 @@ def test_mha_v4_kv_splits_match_the_unsplit_call(
         output = (out.float() - reference).norm() / reference.norm()
         return output.item(), (lse - reference_lse).abs().max().item()
 
-    if key_length % splits and not mha_v4_module._varlen_capable(
+    if key_length % splits and not mha_v4_module._key_lengths_capable(
         formats[0], formats[2]
     ):
         with expect_raises(ValueError, match="divide the key length"):
@@ -1841,7 +1865,7 @@ def test_mha_v4_kv_splits_need_a_divisor_without_per_batch_key_lengths():
     """
     q = torch.randn((1, 1024, 1, 128), device="cuda", dtype=torch.bfloat16)
     formats = (native_fp8_format(),) * 3
-    with patched_attr(mha_v4_module, "_varlen_capable", lambda *formats: False):
+    with patched_attr(mha_v4_module, "_key_lengths_capable", lambda *formats: False):
         with expect_raises(ValueError, match="divide the key length"):
             mha_v4(q, q, q, *formats, kv_splits=3)
         assert mha_v4(q, q, q, *formats, kv_splits=4).shape == q.shape
@@ -1870,6 +1894,33 @@ def test_mha_v4_kv_splits_compile_parity(formats):
 
     assert torch.equal(eager[0], compiled[0])
     assert torch.equal(eager[1], compiled[1])
+
+
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 BF16")
+@parametrize("key_lengths", [param(False, id="dense"), param(True, id="seqlens_k")])
+def test_mha_v4_bf16_operands_reach_the_launch_op_without_descales(key_lengths):
+    """A BF16 operand is its own descale. Passed again as one, torch.compile stores a caller's
+    fused producer of the operand once per argument, so the launch op must get None instead.
+    """
+    q, k, v = (
+        torch.randn((2, 1024, 3, 128), device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    seqlens_k = (
+        torch.tensor([1024, 1000], device="cuda", dtype=torch.int32)
+        if key_lengths
+        else None
+    )
+    descales = []
+
+    def record_launch(q, k, v, q_descale, k_descale, v_descale, *rest):
+        descales.append((q_descale, k_descale, v_descale))
+
+    with patched_attr(mha_v4_module, "_mha_v4_fwd_launch", record_launch):
+        mha_v4(q, k, v, *(AttentionFormat.BF16,) * 3, seqlens_k=seqlens_k)
+
+    assert len(descales) == 1, len(descales)
+    assert all(d is None for d in descales[0]), [type(d).__name__ for d in descales[0]]
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 LSE")
@@ -2437,23 +2488,77 @@ def test_mha_v4_bf16fp8_matches_dequantized_reference(sequence_q, sequence_k):
     assert cosine > 0.998
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 BF16 XCD relabel")
+_FP8_NATIVE = native_fp8_format()
+# (formats, scale modes, head dim, bound): each bound is about twice the recipe's own error
+# against float32 attention.
+_XCD_RELABEL_RECIPES = [
+    param((AttentionFormat.BF16,) * 3, {}, 128, 0.01, id="bf16"),
+    param(
+        (AttentionFormat.BF16, AttentionFormat.BF16, AttentionFormat.FP8),
+        {},
+        128,
+        0.1,
+        id="bf16fp8",
+    ),
+    param(
+        (AttentionFormat.INT8, AttentionFormat.INT8, _FP8_NATIVE),
+        {},
+        128,
+        0.1,
+        id="i8fp8",
+    ),
+    param((_FP8_NATIVE,) * 3, {}, 128, 0.15, id="fp8"),
+    param(*_mx_recipe_args("mxfp8"), 128, 0.12, id="mxfp8"),
+    param((_FP8_NATIVE, _FP8_NATIVE, AttentionFormat.MXFP6), {}, 128, 0.15, id="f8f6"),
+    param(
+        (AttentionFormat.MXFP6, AttentionFormat.MXFP6, _FP8_NATIVE),
+        {},
+        128,
+        0.12,
+        id="f6f8",
+    ),
+    param(*_mx_recipe_args("mxfp6"), 128, 0.13, id="mxfp6"),
+    param(
+        (AttentionFormat.MXFP6, AttentionFormat.MXFP6, AttentionFormat.MXFP4),
+        {},
+        128,
+        0.25,
+        id="f6f4",
+    ),
+    param(*_mx_recipe_args("mxfp4"), 128, 0.4, id="mxfp4"),
+    param((AttentionFormat.BF16,) * 3, {}, 256, 0.01, id="bf16_hd256"),
+    param(*_mx_recipe_args("mxfp4"), 256, 0.4, id="mxfp4_hd256"),
+    param(*_mx_recipe_args("mxfp6"), 256, 0.13, id="mxfp6_hd256"),
+    param(*_mx_recipe_args("mxfp8"), 256, 0.12, id="mxfp8_hd256"),
+]
+
+
+_XCD_RELABEL_SEEDS = itertools.count(46)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 XCD relabel")
 @parametrize(
-    ("v_format", "bound"),
+    ("heads", "queries"),
     [
-        param(AttentionFormat.BF16, 0.01, id="bf16"),
-        # FP8 V alone costs about 0.04 against float32 attention.
-        param(AttentionFormat.FP8, 0.1, id="bf16fp8"),
+        # Work-groups = heads x Q tiles of 256. The kernels relabel them per XCD: by eighths of
+        # the grid when it is a multiple of 8 up to about 32 heads, else in blocks of 64.
+        param(8, 2048, id="multiple_of_8"),
+        param(5, 3400, id="not_multiple_of_8"),
+        param(40, 512, id="40_heads"),
     ],
 )
-def test_mha_v4_bf16_hd128_xcd_relabel_matches_attention(v_format, bound):
-    # 8 heads x 2 Q tiles: the kernel relabels its work-groups per XCD.
-    torch.manual_seed(46)
-    q = torch.randn((1, 300, 8, 128), device="cuda", dtype=torch.bfloat16)
-    k = torch.randn((1, 384, 8, 128), device="cuda", dtype=torch.bfloat16)
+@parametrize(("formats", "scale_modes", "head_dim", "bound"), _XCD_RELABEL_RECIPES)
+def test_mha_v4_xcd_relabel_matches_attention(
+    heads, queries, formats, scale_modes, head_dim, bound
+):
+    # New inputs every case: a row that no work-group writes keeps what the allocator left
+    # there, which must not be an earlier case's output for the same inputs.
+    torch.manual_seed(next(_XCD_RELABEL_SEEDS))
+    q = torch.randn((1, queries, heads, head_dim), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 384, heads, head_dim), device="cuda", dtype=torch.bfloat16)
     v = torch.randn_like(k)
 
-    out = mha_v4(q, k, v, AttentionFormat.BF16, AttentionFormat.BF16, v_format)
+    out = mha_v4(q, k, v, *formats, **scale_modes)
     torch.cuda.synchronize()
 
     reference = _dense_reference(q.float(), k.float(), v.float(), k.shape[1])
@@ -3476,7 +3581,7 @@ def benchmark_mha_v4(
                 sequence_q,
                 heads,
                 sequence_k,
-                ragged=mha_v4_module._varlen_capable(q_format, v_format),
+                ragged=mha_v4_module._key_lengths_capable(q_format, v_format),
                 q_format=q_format,
             )
         # Quantized recipes are expected to land well outside a bitwise bound; the err column is
@@ -3668,7 +3773,7 @@ def test_mha_v4_mx_hd256_seqlens_k_matches_truncated_kv(recipe, lengths, padded)
     # one peak in every batch's first key pins that amax for every slice.
     v[:, 0, 0, 0] = 8.0
 
-    varlen = mha_v4(
+    per_batch = mha_v4(
         q,
         k,
         v,
@@ -3688,7 +3793,7 @@ def test_mha_v4_mx_hd256_seqlens_k_matches_truncated_kv(recipe, lengths, padded)
         )
         torch.cuda.synchronize()
         assert torch.equal(
-            varlen[b : b + 1], truncated
+            per_batch[b : b + 1], truncated
         ), f"batch {b} of {lengths} differs from its truncated control"
 
 
@@ -3758,19 +3863,19 @@ def _i8fp8_sparse_kv_tile():
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 per-batch key lengths")
-def test_mha_v4_varlen_gate_follows_the_live_gpu_not_gpu_archs():
+def test_mha_v4_key_lengths_gate_follows_the_live_gpu_not_gpu_archs():
     """GPU_ARCHS can name another build target, but the launcher dispatches on the live GPU."""
     formats = (AttentionFormat.BF16, AttentionFormat.BF16)
     with patched_attr(mha_v4_module, "get_gfx", lambda: "gfx942"):
-        assert mha_v4_module._varlen_capable(*formats)
+        assert mha_v4_module._key_lengths_capable(*formats)
         torch._dynamo.reset()
         gate = torch.compile(
-            lambda x: x + mha_v4_module._varlen_capable(*formats), fullgraph=True
+            lambda x: x + mha_v4_module._key_lengths_capable(*formats), fullgraph=True
         )
         assert gate(torch.zeros(1, device="cuda")).item() == 1
 
 
-@skipif(get_gfx() != "gfx950", reason="dense varlen is a gfx950 row")
+@skipif(get_gfx() != "gfx950", reason="dense key lengths are a gfx950 row")
 def test_mha_v4_rejects_unusable_seqlens_k():
     """Off gfx950 the capability gate preempts these, so the dtype and shape messages
     are only reachable here. The sparse rejection below is covered arch-independently
@@ -3847,8 +3952,8 @@ def test_mha_v4_launch_rejects_off_device_lse():
         _launch_bf16_dense(q, out, lse=torch.empty((2, 4, 256), dtype=torch.float32))
 
 
-def check_varlen_capable_objects(arch="gfx950"):
-    """Every dense row _VARLEN_CAPABLE_QV claims must really read the per-batch length.
+def check_key_lengths_capable_objects(arch="gfx950"):
+    """Every dense row _KEY_LENGTHS_CAPABLE_QV claims must really read the per-batch length.
 
     The gate is keyed on (q_format, v_format) alone, so a pair that gains a second object -- a
     different head dim, say -- would inherit the claim without being rebuilt. Nothing numeric
@@ -3875,10 +3980,10 @@ def check_varlen_capable_objects(arch="gfx950"):
             for row in rows
             if row[mode_at] == "0"
             and (AttentionFormat(int(row[q_at])), AttentionFormat(int(row[v_at])))
-            in mha_v4_module._VARLEN_CAPABLE_QV
+            in mha_v4_module._KEY_LENGTHS_CAPABLE_QV
         }
     )
-    assert claimed, f"no dense {arch} rows are claimed varlen-capable"
+    assert claimed, f"no dense {arch} rows are claimed to take key lengths"
 
     silent = []
     for name in claimed:
@@ -3896,18 +4001,18 @@ def check_varlen_capable_objects(arch="gfx950"):
         ):
             silent.append(name)
     assert not silent, (
-        f"{arch} rows claimed in _VARLEN_CAPABLE_QV never load kernarg 0x1C0: {silent}; "
+        f"{arch} rows claimed in _KEY_LENGTHS_CAPABLE_QV never load kernarg 0x1C0: {silent}; "
         "they would ignore seqlens_k and silently attend over the full padded key length"
     )
     aiter.logger.info(
-        "varlen gate: all %d claimed %s rows load kernarg 0x1C0", len(claimed), arch
+        "key-length gate: all %d claimed %s rows load kernarg 0x1C0", len(claimed), arch
     )
 
 
 @skipif(_llvm_objdump() is None, reason="llvm-objdump not available")
 @parametrize("arch", ["gfx942", "gfx950"])
-def test_mha_v4_varlen_capable_rows_load_the_seqlens_k_kernarg(arch):
-    check_varlen_capable_objects(arch)
+def test_mha_v4_key_lengths_capable_rows_load_the_seqlens_k_kernarg(arch):
+    check_key_lengths_capable_objects(arch)
 
 
 def check_lse_capable_objects(arch="gfx950"):

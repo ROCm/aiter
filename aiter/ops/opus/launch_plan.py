@@ -19,6 +19,8 @@ from csrc.opus_gemm.opus_gemm_common import (
     OpusGemmInstance,
     a8w8_mxscale_flatmm_prefetch_k_iter,
     a16w16_flatmm_prefetch_k_iter,
+    a16w16_requires_even_k_tiles,
+    a16w16_requires_k_aligned,
     get_kernel_instance,
     group_kids,
 )
@@ -36,10 +38,15 @@ _GFX1250_CO_TAGS = frozenset(
 # gfx950 a16w16 4-wave (pre-built .co): direct and fp32 split-K workspace kids.
 GFX950_4WAVE_TAGS = _A16W16_4WAVE_GFX950_TAGS
 _GFX950_4WAVE_B_K = 64
-# gfx950 a16w16 launchers that AITER_CHECK an even K (gen_instances_gfx950.py:
-# noscale / persistent / flatmm / flatmm_splitk; mono_tile needs K % B_K anyway).
+# gfx950 a16w16 launchers that AITER_CHECK an even K in gen_instances_gfx950.py.
 _GFX950_EVEN_K_TAGS = frozenset(
-    {"a16w16", "a16w16_persistent", "a16w16_flatmm", "a16w16_flatmm_splitk"}
+    {
+        "a16w16",
+        "a16w16_persistent",
+        "a16w16_mono_tile",
+        "a16w16_flatmm",
+        "a16w16_flatmm_splitk",
+    }
 )
 
 
@@ -84,16 +91,24 @@ def _supports_a16w16_shape(
             return False
         return split_k <= (K + instance.B_K - 1) // instance.B_K
 
+    # gfx950 pipelines without a K-tail mask require whole K tiles.
+    if a16w16_requires_k_aligned(instance) and K % instance.B_K != 0:
+        return False
+    # The split-barrier, persistent and mono_tile pipelines consume K tiles in
+    # pairs: ceil(K / B_K) must be even and at least 2.
+    if a16w16_requires_even_k_tiles(instance):
+        k_tiles = (K + instance.B_K - 1) // instance.B_K
+        if k_tiles < 2 or k_tiles % 2 != 0:
+            return False
+    if instance.kernel_tag in _GFX950_EVEN_K_TAGS and K % 2 != 0:
+        return False
     if instance.kernel_tag == "a16w16_mono_tile":
-        return N % instance.B_N == 0 and K % instance.B_K == 0
+        return N % instance.B_N == 0
 
     if instance.kernel_tag in GFX950_4WAVE_TAGS:
         # Any M, N and K (the last K tile is cut at K); the size limits (32-bit byte
         # offsets, split-K workspace) are a16w16_4wave_kid_runs'.
         return K >= 1
-
-    if instance.kernel_tag in _GFX950_EVEN_K_TAGS and K % 2 != 0:
-        return False
 
     if not instance.has_oob:
         return M % instance.B_M == 0 and N % instance.B_N == 0
@@ -385,6 +400,19 @@ def _build_a16w16_launch_plan(
             "opus_gemm_a16w16_launch: gfx1250 workspace kids require "
             f"batch=1; got batch={batch}"
         )
+    if a16w16_requires_k_aligned(instance) and K % instance.B_K != 0:
+        raise ValueError(
+            f"OPUS kid {resolved_kid} ({instance.kernel_tag}) does not mask the "
+            f"K tail and requires K % {instance.B_K} == 0; got K={K}"
+        )
+    if a16w16_requires_even_k_tiles(instance):
+        k_tiles = (K + instance.B_K - 1) // instance.B_K
+        if k_tiles < 2 or k_tiles % 2 != 0:
+            raise ValueError(
+                f"OPUS kid {resolved_kid} ({instance.kernel_tag}) consumes K "
+                f"tiles in pairs and requires an even ceil(K / {instance.B_K}) "
+                f">= 2; got K={K} ({k_tiles} tiles)"
+            )
     if not _supports_a16w16_shape(instance, M=M, N=N, K=K):
         raise ValueError(
             f"OPUS kid {resolved_kid} is incompatible with "

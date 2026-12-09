@@ -33,8 +33,12 @@ from flydsl._mlir import ir
 from flydsl.utils import env
 from typing_extensions import Self
 
+from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
+from aiter.utility.fp4_utils import e8m0_shuffle
+
 from ..mega_moe.quant import BLOCK as _QUANT_BLOCK
 from ..mega_moe.quant import per_1x32_mx_quant
+from ..mega_moe_gfx1250.arena import _CCO_VMM_GRANULARITY, _cco_alloc_bytes
 from .cco_buffers import CcoBufferPlan, CcoBufferSet
 from .layout import (
     MAX_FUSED_MODEL_DIM,
@@ -316,10 +320,6 @@ class MegaMoEInternode:
         arch = str(get_gfx_runtime() or "")
         if not arch.startswith("gfx95"):
             raise RuntimeError(f"MegaMoEInternode requires CDNA4 (gfx95x), got {arch or 'unknown'}")
-        # Above TPR 1024 the rail regions go into bounded (<= 1 GiB) MRs and
-        # node-local payload into its own window; one window is faster below.
-        buffer_layout = "separate" if int(max_tok_per_rank) > 1024 else "legacy"
-        self.buffer_layout = buffer_layout
         self._validate_args(
             rank=rank, world_size=world_size, gpus_per_node=gpus_per_node,
             model_dim=model_dim, inter_dim=inter_dim,
@@ -369,14 +369,17 @@ class MegaMoEInternode:
         self._w2 = _as_bytes(w2)
         self._w2_scale = _as_bytes(w2_scale)
 
+        self._s1_tile, self.layout, self.buffer_plan = self._window_plan(
+            world_size=self.world_size, gpus_per_node=self.gpus_per_node,
+            model_dim=self.model_dim, inter_dim=self.inter_dim, experts=self.experts,
+            topk=self.topk, quant=self.quant, max_tok_per_rank=self.mtpr,
+            comm_quant=self.comm_quant,
+            max_recv_routes_per_rank=self.max_recv_routes_per_rank,
+        )
+        self.buffer_layout = "separate" if self.buffer_plan is not None else "legacy"
         # Tune-table lookups are keyed by GEMM rows = mtpr * topk, as in the
         # fused_moe tune tables.
         rows = self.mtpr * self.topk
-        self._s1_tile = select_stage1_tile(
-            token=rows, model_dim=self.model_dim, inter_dim=self.inter_dim,
-            expert=self.epr, topk=self.topk, quant=self.quant,
-            world_size=self.world_size, gpus_per_node=self.gpus_per_node,
-        )
         s2_tuned = self._lookup_tune(rows)
         self._gemm2_bn, _ = select_gemm2_bn(s2_tuned or None)
         gemm2_cu, _ = select_gemm2_grid(s2_tuned or None)
@@ -397,18 +400,6 @@ class MegaMoEInternode:
         self._chunk_tokens = int(s2_tuned.get(
             "return_chunk_tokens", max(4, min(512, self.mtpr // NUM_QP))))
 
-        self.layout = build_window_layout(
-            model_dim=self.model_dim, inter_dim=self.inter_dim, experts=self.experts,
-            topk=self.topk, max_tok_per_rank=self.mtpr,
-            max_recv_routes_per_rank=self.max_recv_routes_per_rank,
-            tile_group=self._s1_tile["tile_group"], comm_quant=self.comm_quant,
-            quant=self.quant,
-            world_size=self.world_size, gpus_per_node=self.gpus_per_node,
-        )
-        self.buffer_plan = (
-            CcoBufferPlan.create(self.layout.stage1, self.layout.stage2)
-            if buffer_layout == "separate" else None
-        )
         self._buffer_regions = (
             tuple((r.stage, r.name, i) for i, r in enumerate(self.buffer_plan.regions))
             if self.buffer_plan is not None else ()
@@ -468,6 +459,63 @@ class MegaMoEInternode:
             raise
     # construction
 
+    @classmethod
+    def required_vmm_bytes(cls, *, world_size: int, model_dim: int, inter_dim: int, experts: int,
+                           topk: int, quant: str, max_tok_per_rank: int, comm_quant: str = "fp8",
+                           max_recv_routes_per_rank: int | None = None,
+                           gpus_per_node: int = GPUS_PER_NODE) -> int:
+        """The per-rank cco VMM (``per_rank_vmm``) this operator takes from a
+        caller's ``communicator``, so one can be sized before construction.
+
+        Its windows on that communicator, rounded as ccoMemAlloc rounds them
+        (above TPR 1024 only the rail windows), plus the DevComm it creates
+        there. Above TPR 1024 the node-local window is on a communicator the
+        operator creates and owns, which this does not count.
+        """
+        cls._validate_args(
+            rank=0, world_size=world_size, gpus_per_node=gpus_per_node,
+            model_dim=model_dim, inter_dim=inter_dim, experts=experts, topk=topk,
+            quant=quant, max_tok_per_rank=max_tok_per_rank, swiglu_limit=0.0,
+            fanout_masks=(), activation="silu", comm_quant=comm_quant,
+            max_recv_routes_per_rank=max_recv_routes_per_rank,
+        )
+        _, layout, plan = cls._window_plan(
+            world_size=int(world_size), gpus_per_node=int(gpus_per_node),
+            model_dim=int(model_dim), inter_dim=int(inter_dim), experts=int(experts),
+            topk=int(topk), quant=str(quant).lower(), max_tok_per_rank=int(max_tok_per_rank),
+            comm_quant=str(comm_quant), max_recv_routes_per_rank=max_recv_routes_per_rank,
+        )
+        sizes = (
+            [layout.total_bytes] if plan is None
+            else [w.allocation_bytes for w in plan.windows if w.cco and w.rdma_register]
+        )
+        return sum(_cco_alloc_bytes(n, _CCO_VMM_GRANULARITY) for n in sizes) + _CCO_VMM_GRANULARITY
+
+    @staticmethod
+    def _window_plan(*, world_size, gpus_per_node, model_dim, inter_dim, experts, topk, quant,
+                     max_tok_per_rank, comm_quant, max_recv_routes_per_rank):
+        """The Stage1 tile, window layout and buffer plan (None for one window)
+        this shape allocates."""
+        s1_tile = select_stage1_tile(
+            token=max_tok_per_rank * topk, model_dim=model_dim, inter_dim=inter_dim,
+            expert=experts // world_size, topk=topk, quant=quant,
+            world_size=world_size, gpus_per_node=gpus_per_node,
+        )
+        layout = build_window_layout(
+            model_dim=model_dim, inter_dim=inter_dim, experts=experts, topk=topk,
+            max_tok_per_rank=max_tok_per_rank,
+            max_recv_routes_per_rank=max_recv_routes_per_rank,
+            tile_group=s1_tile["tile_group"], comm_quant=comm_quant, quant=quant,
+            world_size=world_size, gpus_per_node=gpus_per_node,
+        )
+        # Above TPR 1024 the rail regions go into bounded (<= 1 GiB) MRs and
+        # node-local payload into its own window; one window is faster below.
+        plan = (
+            CcoBufferPlan.create(layout.stage1, layout.stage2)
+            if max_tok_per_rank > 1024 else None
+        )
+        return s1_tile, layout, plan
+
     @staticmethod
     def _validate_args(*, rank, world_size, gpus_per_node, model_dim, inter_dim, experts, topk, quant,
                        max_tok_per_rank, swiglu_limit, fanout_masks, activation, comm_quant,
@@ -521,6 +569,25 @@ class MegaMoEInternode:
             raise ValueError("fanout_masks are not supported by the internode dispatch")
         if str(comm_quant) not in _COMM_QUANT:
             raise ValueError(f"comm_quant must be one of {sorted(_COMM_QUANT)}, got {comm_quant!r}")
+
+    @staticmethod
+    def prepare_weights(w1, w1_scale, w2, w2_scale):
+        """Lay raw MXFP4 expert weights out for this operator.
+
+        ``w1`` [E, 2 * inter_dim, model_dim // 2] (gate rows, then up rows) and
+        ``w2`` [E, model_dim, inter_dim // 2] are packed FP4; their E8M0
+        scales are per 1x32 along K, [E, rows, K // 32] or [E * rows, K // 32].
+        Returns ``(w1, w1_scale, w2, w2_scale)`` for the constructor or
+        :meth:`bind_weights`; A4W4 and A8W4 take the same weights."""
+        experts = w1.shape[0]
+        return (
+            shuffle_weight(w1, layout=(16, 16)),
+            e8m0_shuffle(w1_scale.reshape(-1, w1_scale.shape[-1])),
+            shuffle_weight_a16w4(w2, 16, False),
+            shuffle_scale_a16w4(
+                w2_scale.reshape(-1, w2_scale.shape[-1]), experts, False
+            ),
+        )
 
     def bind_weights(self, w1, w1_scale, w2, w2_scale) -> None:
         """Point the next forwards at another layer's weights (same layouts as
@@ -1050,6 +1117,12 @@ class MegaMoEInternode:
 
     forward_bf16 = forward
     __call__ = forward
+
+    def m_tile(self) -> int:
+        """Rows each local expert's routed rows are padded to: forward()'s Stage1
+        tile. Fixed -- every rank always runs the compiled mtpr capacity, whatever
+        ``x_bf16`` / ``x_q`` holds, so forward takes no size argument to vary it by."""
+        return self.layout.stage1.block_m
 
     def _input_rows(self, x, cols) -> int:
         if len(x.shape) != 2 or int(x.shape[1]) != cols:
