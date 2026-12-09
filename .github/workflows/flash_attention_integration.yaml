@@ -465,6 +465,7 @@ jobs:
         if: ${{ github.event_name != 'push' }}
         timeout-minutes: 60
         working-directory: /flash-attention
+        shell: bash
         run: |
           set -o pipefail
           bash "${GITHUB_WORKSPACE}/.github/scripts/flash_attention/bench.sh" fa \
@@ -474,6 +475,7 @@ jobs:
         if: ${{ github.event_name != 'push' }}
         timeout-minutes: 60
         working-directory: /flash-attention
+        shell: bash
         run: |
           set -o pipefail
           mkdir -p "${GITHUB_WORKSPACE}/bench_dao_ai_RDNA3"
