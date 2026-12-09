@@ -4357,7 +4357,8 @@ def _pt_fp8_flydsl_is_default(
         and q_dtype_a == dtypes.fp8
         and q_dtype_w == dtypes.fp8
         and dtype == dtypes.bf16
-        and activation in (ActivationType.Silu, ActivationType.Swiglu)
+        and activation
+        in (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Gelu)
         and use_g1u1
         and is_shuffled
     ):
