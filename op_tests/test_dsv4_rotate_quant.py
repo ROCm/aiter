@@ -284,7 +284,7 @@ def test_rotate_fp4quant(
         rtol=0,
         msg="y",
     )
-    checkAllclose(
+    scale_err = checkAllclose(
         scale_ref.view(torch.uint8).to(torch.int16),
         scale.view(torch.uint8).to(torch.int16),
         atol=0,
@@ -296,6 +296,7 @@ def test_rotate_fp4quant(
     ret["shuffle_scale"] = shuffle_scale
     ret["strided"] = strided
     ret["err"] = err
+    ret["scale_err"] = scale_err
     ret["pad_err"] = check_pad(pad)
     ret["us"] = us
     ret["TB/s"] = bandwidth_tbs(tensor_nbytes(x, y, scale), us)
@@ -569,6 +570,28 @@ def test_layouts():
     return rets
 
 
+def test_fp4_guard_rows():
+    """An fp4 output followed by guard rows: a last partial block of rows
+    (m % m_block != 0) must not write past the end of the output."""
+    if get_gfx() == "gfx942":
+        return []
+    rets, overwritten = [], []
+    for op in ("rotate_fp4", "rope_fp4"):
+        for N in (128, 512):
+            for m in (1, 3, 5, 9):
+                guard = 8
+                buf = torch.full((m + guard, N // 2), PAD_BYTE, dtype=torch.uint8)
+                y = buf[:m].view(dtypes.fp4x2).view(m, 1, N // 2)
+                x = torch.randn((m, 1, N), dtype=torch.bfloat16, device="cuda")
+                run_layout_op(op, x, y)
+                pad_err = check_pad(buf[m:])
+                if pad_err:
+                    overwritten.append(f"{op} N={N} m={m}")
+                rets.append({"op": f"guard_{op}", "N": N, "M": m, "pad_err": pad_err})
+    assert not overwritten, f"fp4 writes past the output: {', '.join(overwritten)}"
+    return rets
+
+
 @benchmark()
 def test_rope_fp4quant_round_rope(
     M, head_num, N, dtype=torch.bfloat16, shuffle_scale=True, strided=False
@@ -607,7 +630,7 @@ def test_rope_fp4quant_round_rope(
         round_rope=True,
     )
     err = checkAllclose(mxfp4_to_f32(y_ref), mxfp4_to_f32(y), atol=0, rtol=0, msg="y")
-    checkAllclose(
+    scale_err = checkAllclose(
         scale_ref.view(torch.uint8).to(torch.int16),
         scale.view(torch.uint8).to(torch.int16),
         atol=0,
@@ -620,6 +643,7 @@ def test_rope_fp4quant_round_rope(
         "shuffle_scale": shuffle_scale,
         "strided": strided,
         "err": err,
+        "scale_err": scale_err,
         "pad_err": check_pad(pad),
         "us": us,
     }
@@ -669,7 +693,7 @@ def test_rope_rotate_fp4quant(
         rtol=0,
         msg="y",
     )
-    checkAllclose(
+    scale_err = checkAllclose(
         scale_ref.view(torch.uint8).to(torch.int16),
         scale.view(torch.uint8).to(torch.int16),
         atol=0,
@@ -683,6 +707,7 @@ def test_rope_rotate_fp4quant(
     ret["shuffle_scale"] = shuffle_scale
     ret["strided"] = strided
     ret["err"] = err
+    ret["scale_err"] = scale_err
     ret["pad_err"] = check_pad(pad)
     ret["us"] = us
     rope_bytes = M * head_num * rope_dim * cos.element_size()
@@ -795,7 +820,7 @@ def test_rmsnorm_rope_rotate_fp4quant_kvcache(
             rtol=0,
             msg="kvcache",
         )
-    checkAllclose(
+    scale_err = checkAllclose(
         scale_ref.view(torch.uint8).to(torch.int16),
         scale.view(torch.uint8).to(torch.int16),
         atol=0,
@@ -810,6 +835,7 @@ def test_rmsnorm_rope_rotate_fp4quant_kvcache(
     ret["do_rotate_act"] = do_rotate_act
     ret["strided"] = strided
     ret["err"] = err
+    ret["scale_err"] = scale_err
     ret["us"] = us
     rope_bytes = M * head_num * rope_dim * cos.element_size()
     position_bytes = M * positions.element_size()
@@ -892,6 +918,39 @@ def test_rope_rotate_fp8quant(M, head_num, N, dtype=torch.bfloat16, strided=Fals
     return ret
 
 
+# Each mode: its test and the arguments it adds. With no mode flag every mode
+# runs, as CI runs the script.
+MODES = {
+    "rotate": (test_rotate_fp4quant, {}),
+    "rotate_shuffle": (test_rotate_fp4quant, {"shuffle_scale": True}),
+    "rope": (test_rope_rotate_fp4quant, {}),
+    "rope_shuffle": (test_rope_rotate_fp4quant, {"shuffle_scale": True}),
+    "round_rope": (test_rope_fp4quant_round_rope, {"shuffle_scale": False}),
+    "round_rope_shuffle": (test_rope_fp4quant_round_rope, {"shuffle_scale": True}),
+    "norm_cache": (test_rmsnorm_rope_rotate_fp4quant_kvcache, {"shuffle_scale": False}),
+    "norm_cache_rotate": (
+        test_rmsnorm_rope_rotate_fp4quant_kvcache,
+        {"shuffle_scale": False, "do_rotate_act": True},
+    ),
+    "norm_cache_shuffle": (
+        test_rmsnorm_rope_rotate_fp4quant_kvcache,
+        {"shuffle_scale": True},
+    ),
+    "norm_cache_shuffle_rotate": (
+        test_rmsnorm_rope_rotate_fp4quant_kvcache,
+        {"shuffle_scale": True, "do_rotate_act": True},
+    ),
+    "fp8": (test_rope_rotate_fp8quant, {}),
+    "bf16": (test_rotate_bf16, {}),
+    "rope_bf16": (test_rotate_bf16, {"rope": True}),
+}
+# Sizes when every mode runs: each dim, and one token, a token count that is
+# not a power of 2, and many tokens.
+ALL_MODES_M = [1, 33, 2048]
+ALL_MODES_DIM = [128, 256, 512, 1024]
+# checkAllclose's default: an error ratio at or above it is a failure.
+ERR_RATIO = 0.05
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -911,8 +970,9 @@ parser.add_argument(
     "-m",
     type=int,
     nargs="*",
-    default=[1, 32, 64, 128, 256, 512, 1024, 2048, 8192, 65536],
-    help="""M.
+    default=None,
+    help="""M. Default: 1 32 64 128 256 512 1024 2048 8192 65536 for one mode,
+    1 33 2048 when every mode runs.
     e.g.: -m 32""",
 )
 
@@ -932,8 +992,8 @@ parser.add_argument(
     type=int,
     nargs="*",
     choices=[128, 256, 512, 1024],
-    default=[128],
-    help="""dim.
+    default=None,
+    help="""dim. Default: 128 for one mode, all four when every mode runs.
     e.g.: -n 128""",
 )
 parser.add_argument(
@@ -993,66 +1053,77 @@ parser.add_argument(
     e.g.: --strided 1""",
 )
 
+parser.add_argument(
+    "--mode",
+    nargs="*",
+    choices=list(MODES),
+    default=None,
+    help="""modes to run, instead of the flags above. Default: the mode the
+    flags above select, or every mode if none is given.
+    e.g.: --mode rope fp8""",
+)
+
 args = parser.parse_args()
 
-df = test_refused_layouts() + test_layouts()
-for dtype in args.dtype:
-    for head_num in args.head_num:
-        for dim in args.dim:
-            for m in args.m:
-                for strided in map(bool, args.strided):
-                    if args.bf16_out:
-                        ret = test_rotate_bf16(
-                            m,
-                            head_num,
-                            dim,
-                            dtype=dtype,
-                            rope=args.rope,
-                            strided=strided,
+
+def flag_mode(args):
+    """The one mode the flags select, or None if no flag selects one."""
+    if args.bf16_out:
+        return "rope_bf16" if args.rope else "bf16"
+    if args.fp8:
+        return "fp8"
+    if args.round_rope:
+        mode = "round_rope"
+    elif args.norm_cache:
+        mode = "norm_cache"
+    elif args.rope:
+        mode = "rope"
+    elif args.shuffle_scale:
+        mode = "rotate"
+    else:
+        return None
+    if args.shuffle_scale:
+        mode += "_shuffle"
+    if args.norm_cache and args.rotate_act:
+        mode += "_rotate"
+    return mode
+
+
+mode = flag_mode(args)
+modes = args.mode or ([mode] if mode else None)
+if modes is None:
+    modes = list(MODES)
+    ms = args.m or ALL_MODES_M
+    dims = args.dim or ALL_MODES_DIM
+else:
+    ms = args.m or [1, 32, 64, 128, 256, 512, 1024, 2048, 8192, 65536]
+    dims = args.dim or [128]
+
+df = test_refused_layouts() + test_layouts() + test_fp4_guard_rows()
+for mode in modes:
+    test, mode_args = MODES[mode]
+    for dtype in args.dtype:
+        for head_num in args.head_num:
+            for dim in dims:
+                for m in ms:
+                    for strided in map(bool, args.strided):
+                        ret = test(
+                            m, head_num, dim, dtype=dtype, strided=strided, **mode_args
                         )
-                    elif args.fp8:
-                        ret = test_rope_rotate_fp8quant(
-                            m, head_num, dim, dtype=dtype, strided=strided
-                        )
-                    elif args.round_rope:
-                        ret = test_rope_fp4quant_round_rope(
-                            m,
-                            head_num,
-                            dim,
-                            dtype=dtype,
-                            shuffle_scale=args.shuffle_scale,
-                            strided=strided,
-                        )
-                    elif args.norm_cache:
-                        ret = test_rmsnorm_rope_rotate_fp4quant_kvcache(
-                            m,
-                            head_num,
-                            dim,
-                            dtype=dtype,
-                            shuffle_scale=args.shuffle_scale,
-                            do_rotate_act=args.rotate_act,
-                            strided=strided,
-                        )
-                    elif args.rope:
-                        ret = test_rope_rotate_fp4quant(
-                            m,
-                            head_num,
-                            dim,
-                            dtype=dtype,
-                            shuffle_scale=args.shuffle_scale,
-                            strided=strided,
-                        )
-                    else:
-                        ret = test_rotate_fp4quant(
-                            m,
-                            head_num,
-                            dim,
-                            dtype=dtype,
-                            shuffle_scale=args.shuffle_scale,
-                            strided=strided,
-                        )
-                    df.append(ret)
+                        ret["mode"] = mode
+                        df.append(ret)
 
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("rotate_fp4quant summary (markdown):\n%s", df_md)
+
+# checkAllclose returns an error ratio and does not raise; CI judges this
+# script by its exit code alone.
+failed = pd.Series(False, index=df.index)
+for col in ("err", "scale_err"):
+    if col in df:
+        failed |= df[col].fillna(0) >= ERR_RATIO
+if "pad_err" in df:
+    failed |= df["pad_err"].fillna(0) > 0
+failures = df[failed].to_markdown(index=False)
+assert not failed.any(), f"{int(failed.sum())} of {len(df)} cases failed:\n{failures}"
