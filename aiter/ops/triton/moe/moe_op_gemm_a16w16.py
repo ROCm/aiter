@@ -281,7 +281,9 @@ def moe_gemm_a16w16(
     arch = get_arch()
     backend_name = None if backend is None else backend.lower()
     use_gluon = backend_name in (None, "gluon") and is_gluon_available()
-    use_triton_a16w16 = backend_name in (None, "triton") and is_triton_a16w16_available()
+    use_triton_a16w16 = (
+        backend_name in (None, "triton") and is_triton_a16w16_available()
+    )
 
     assert use_gluon or use_triton_a16w16, (
         "moe_gemm_a16w16 is implemented only for gfx1250/gluon or "
@@ -314,7 +316,9 @@ def moe_gemm_a16w16(
         if apply_swiglu:
             assert alpha == 1.0, "Triton a16w16 only supports alpha=1.0"
             assert limit == 1.0, "Triton a16w16 only supports limit=1.0"
-            assert swiglu_add_residual, "Triton a16w16 requires swiglu_add_residual=True"
+            assert (
+                swiglu_add_residual
+            ), "Triton a16w16 requires swiglu_add_residual=True"
 
         assert x.dtype in (torch.bfloat16, torch.float16)
         assert w.dtype in (torch.bfloat16, torch.float16)
