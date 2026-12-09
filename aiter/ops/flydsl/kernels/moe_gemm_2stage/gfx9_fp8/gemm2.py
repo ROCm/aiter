@@ -233,6 +233,8 @@ def compile_moe_gemm2(
             ),
         )
 
+    _route_expert = fxh.make_route_expert(has_num_local_tokens, E)
+
     @flyc.kernel
     def moe_2stage_down_splitk(
         p_input: fx.Pointer,
@@ -394,14 +396,9 @@ def compile_moe_gemm2(
             p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
         arg_p_topk_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
         arg_p_topk_weights = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weights))
-        expert_id = arg_p_topk_ids[route_idx]
-        if const_expr(has_num_local_tokens):
-            # Rows at and past the count (CUDA-graph padding) run no route.
-            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
-            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
-        if const_expr(E is not None):
-            # An id at or past the expert count is no route, as sorting drops it.
-            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        expert_id = _route_expert(
+            arg_p_topk_ids[route_idx], batch_idx, p_num_local_tokens
+        )
         topk_weight = arg_p_topk_weights[route_idx]
         # Routing gives pad rows expert -1, which sorting would drop.
         if expert_id >= 0:
@@ -478,14 +475,9 @@ def compile_moe_gemm2(
         p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
         arg_p_topk_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
         arg_p_topk_weights = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weights))
-        expert_id = arg_p_topk_ids[route_idx]
-        if const_expr(has_num_local_tokens):
-            # Rows at and past the count (CUDA-graph padding) run no route.
-            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
-            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
-        if const_expr(E is not None):
-            # An id at or past the expert count is no route, as sorting drops it.
-            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        expert_id = _route_expert(
+            arg_p_topk_ids[route_idx], batch_idx, p_num_local_tokens
+        )
         # A pad route (expert -1) runs expert 0 and adds zeros: every wave
         # must reach the barriers.
         is_route = expert_id >= 0
@@ -590,14 +582,9 @@ def compile_moe_gemm2(
         p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
         arg_p_topk_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
         arg_p_topk_weights = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weights))
-        expert_id = arg_p_topk_ids[route_idx]
-        if const_expr(has_num_local_tokens):
-            # Rows at and past the count (CUDA-graph padding) run no route.
-            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
-            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
-        if const_expr(E is not None):
-            # An id at or past the expert count is no route, as sorting drops it.
-            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        expert_id = _route_expert(
+            arg_p_topk_ids[route_idx], batch_idx, p_num_local_tokens
+        )
         lds = fx.SharedAllocator().allocate(SplitKStorage)
         lds.c_reduce_lds = lds.c_reduce_lds.peek()
         lds.a = lds.a.peek()
