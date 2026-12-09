@@ -342,128 +342,21 @@ verdict = "REQUIRED" if required else "NOT REQUIRED"
 print(f"validation triage: {verdict} ({', '.join(sorted({classify(p) for p in paths}))})")
 if runtime_paths:
     print(f"  runtime surface: {len(runtime_paths)} path(s), e.g. {', '.join(runtime_paths[:3])}")
-print(f"  target: {target} — {basis}" if target else f"  no auto target: {blocker}")
+print(f"  target: {target} — {basis}" if target else f"  no test target: {blocker}")
 print(f"perf triage: {verdict}" + (" (PR claims perf)" if perf_claimed else " (no perf claim)"))
 if perf_cmd:
     print(f"  harness: {perf_reason}")
-    print("  the validator's perf stage runs this on both sides automatically; the form below")
-    print("  is the manual fallback for when stages.perf comes back absent or skip. Run BOTH")
-    print("  sides on this box, same GPU, back to back -- head alone only reproduces the PR's")
-    print("  own comparison and cannot show a regression:")
-    print("    git worktree add --detach $WORK/perf_base $(cat $WORK/base_head.txt)")
-    print(f"    (cd $WORK/perf_base && {perf_cmd})                              # base")
-    print(f"    (cd $WORK/perf_base && git apply $WORK/pr.diff && {perf_cmd})   # head")
+    print("  Run validate-kernel-pr separately for base-vs-head measurements,")
+    print("  then supply its validation_report.json to review-pr.")
 else:
     print(f"  no perf run possible: {perf_reason}")
 PY
 
-# Validation is opt-in in the sense that matters: a report is never adopted because it happens
-# to be lying in the working directory. A stale report from another PR is worse than none, so
-# every report -- supplied by the caller or produced by the auto-run below -- goes through the
-# same identity gate, and reports that do not name this exact head are rejected.
-#
-# Auto-running the validator is not the same act as trusting a found file. The run below binds
-# its own report to this head, writes it inside this invocation's scratch dir, and then faces
-# the unmodified gate. Set REVIEW_AUTO_VALIDATE=0 to skip it.
-#
-# Each way the auto-run can give up records why, because "required but not run" is only useful
-# to a reader if it names the reason. Triage's own blocker covers the cases where no run was
-# ever attempted; this file covers the ones where it was.
-if [ "${REVIEW_AUTO_VALIDATE:-1}" != 1 ]; then
-  echo "auto-validation is disabled (REVIEW_AUTO_VALIDATE=0)" \
-    >"$WORK/auto_validation_outcome.txt"
-fi
-if [ -z "$VALIDATION_REPORT" ] \
-  && [ "${REVIEW_AUTO_VALIDATE:-1}" = 1 ] \
-  && python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r["required"] and r["target"] else 1)' \
-    "$WORK/validation_requirement.json"; then
-  AUTO_TARGET=$(python3 -c \
-    'import json,sys; print(json.load(open(sys.argv[1]))["target"])' \
-    "$WORK/validation_requirement.json")
-  # The validator is invoked directly, with the base and head this step already holds. A
-  # PR-number front end that re-fetched the diff and re-resolved the base tip would reopen the
-  # window the gate below closes: main can advance between the two `gh api` calls, and the report
-  # would then name a base this same review rejects as stale. Calling it in place also keeps the
-  # dependency inside .claude/skills, alongside the scanner and the schema above.
-  VALIDATOR="$SKILLS_ROOT/validate-kernel-pr/validate_pr.sh"
-  if [ ! -x "$VALIDATOR" ]; then
-    echo "required validator is missing or not executable: $VALIDATOR" >&2
-    exit 1
-  fi
-  # repo.base in the report is `git rev-parse HEAD` inside the worktree handed over, so that
-  # worktree has to sit on the base recorded above for the two to agree.
-  AUTO_BASE=$(cat "$WORK/base_head.txt")
-  AUTO_HEAD=$(python3 -c \
-    'import json,sys; print(json.load(open(sys.argv[1]))["headRefOid"])' \
-    "$WORK/pr_meta.json")
-  AUTO_WT="$WORK/base_repo"
-  # A PR reviewed from another repository resolves a base this checkout has never seen, so
-  # failing to materialise it leaves the review static-only rather than aborting it.
-  set +e
-  git -C "$PROJECT_ROOT" cat-file -e "${AUTO_BASE}^{commit}" 2>/dev/null \
-    || git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "$AUTO_BASE" 2>/dev/null
-  git -C "$PROJECT_ROOT" worktree add --detach "$AUTO_WT" "$AUTO_BASE" >/dev/null 2>&1
-  AUTO_WT_RC=$?
-  set -e
-  if [ "$AUTO_WT_RC" -ne 0 ]; then
-    echo "base $AUTO_BASE cannot be checked out in $PROJECT_ROOT, which is expected for a PR" \
-      "reviewed from another repository" >"$WORK/auto_validation_outcome.txt"
-    echo "auto-validation skipped: $(cat "$WORK/auto_validation_outcome.txt")" >&2
-  else
-    # Removal is on a trap because a run interrupted mid-validation would otherwise leave the
-    # worktree registered. The validator reverts its candidate patch on every exit path, so
-    # this disposes of the review's own scratch checkout and is not a dirty-tree repair.
-    remove_auto_worktree() {
-      git -C "$PROJECT_ROOT" worktree remove --force "$AUTO_WT" >/dev/null 2>&1 || true
-      git -C "$PROJECT_ROOT" worktree prune
-    }
-    trap remove_auto_worktree EXIT
-    # Route and shape knowledge cannot be derived from a diff, so without these the receipt
-    # and grid stages skip and the run tops out at INCONCLUSIVE by construction. That is a
-    # limit of what a diff tells you, not a defect in the PR -- Step 8 must say so.
-    # When a grid is supplied and no channel carries it, the report's
-    # test_selection.grid_channel_reason names each channel tried, what was found in the
-    # target, and which channels the target does offer -- so a wrong guess costs one run
-    # rather than a reading of the target's source.
-    AUTO_ARGS=()
-    [ -n "${REVIEW_EXPECTED_ROUTE:-}" ] && AUTO_ARGS+=(--expected-route "$REVIEW_EXPECTED_ROUTE")
-    [ -n "${REVIEW_SHAPE_VARS:-}" ] && AUTO_ARGS+=(--shape-vars "$REVIEW_SHAPE_VARS")
-    [ -n "${REVIEW_SHAPE_ENV:-}" ] && AUTO_ARGS+=(--shape-env "$REVIEW_SHAPE_ENV")
-    [ -n "${REVIEW_SHAPE_ARG:-}" ] && AUTO_ARGS+=(--shape-arg "$REVIEW_SHAPE_ARG")
-    # The pytest-parametrization channel reaches targets neither of the other two can: none of
-    # the seven files in op_tests/flydsl_tests/ reads a shape env var or parses a shape flag,
-    # and all of them declare shapes as literals in @pytest.mark.parametrize. Without this the
-    # channel exists but no auto-validated review can use it.
-    [ -n "${REVIEW_SHAPE_ARGNAMES:-}" ] \
-      && AUTO_ARGS+=(--shape-argnames "$REVIEW_SHAPE_ARGNAMES")
-    [ -n "${REVIEW_GRID:-}" ] && AUTO_ARGS+=(--grid "$REVIEW_GRID")
-    echo "auto-validation: running $AUTO_TARGET for PR #$PR (minutes, needs an idle GPU)"
-    # BLOCK, NEEDS_WORK and INCONCLUSIVE all still write a report worth consuming, so the
-    # exit code must not abort the review; only a missing file means there is nothing to read.
-    set +e
-    "$VALIDATOR" --repo "$AUTO_WT" --patch "$WORK/pr.diff" --head-sha "$AUTO_HEAD" \
-      --target "$AUTO_TARGET" --label "review-pr-auto" \
-      --out "$WORK/auto_validation_report.json" "${AUTO_ARGS[@]}"
-    AUTO_RC=$?
-    set -e
-    if [ -r "$WORK/auto_validation_report.json" ]; then
-      VALIDATION_REPORT="$WORK/auto_validation_report.json"
-      echo "auto-validation exited $AUTO_RC; consuming its report through the standard gate"
-    else
-      echo "the validator exited $AUTO_RC without writing a report" \
-        >"$WORK/auto_validation_outcome.txt"
-      echo "auto-validation exited $AUTO_RC and wrote no report; the review stays static-only" >&2
-    fi
-  fi
-fi
-
+# Read a validation report only when the caller explicitly supplies one.
+# Bind it to this PR's head, base and patch before using it as evidence.
 if [ -n "$VALIDATION_REPORT" ]; then
   # Every integrity check below is fail-closed: evidence that does not match this PR is
-  # never consumed. But rejecting evidence must not delete the review that would have
-  # carried it -- a stale report, or a missing optional dependency, aborted the run and
-  # produced no card at all, which reads to a human exactly like the bot being down.
-  # So: capture the rejection, record why in the outcome file, and fall through to the
-  # no-evidence branch. The card then says validation did not run, and names the reason.
+  # never consumed. Preserve the rejection reason and continue with the static review.
   set +e
   python3 - "$WORK/pr_meta.json" "$WORK/base_head.txt" "$WORK/pr.diff" "$SCHEMA" \
     "$VALIDATION_REPORT" "$WORK/validation_report.json" <<'PY' 2>"$WORK/validation_rejected.txt"
@@ -727,18 +620,15 @@ PY
     rm -f "$WORK/validation_report.json"
     printf "validation evidence was produced but rejected before use: %s\n" \
       "${_why:-the consumer failed without a message}" \
-      >"$WORK/auto_validation_outcome.txt"
+      >"$WORK/validation_outcome.txt"
     echo "validation evidence rejected; the review continues static-only" >&2
     VALIDATION_REPORT=""
   fi
 fi
 
 if [ -z "$VALIDATION_REPORT" ]; then
-  # Distinguish the reasons there is no report. "Not applicable" and "required but missing"
-  # are different facts about the PR, and collapsing them into one sentence is what made the
-  # old verdict line uninformative. Triage's blocker explains the runs never attempted; the
-  # outcome file explains the ones that were, and one of the two is always present.
-  python3 - "$WORK/validation_requirement.json" "$WORK/auto_validation_outcome.txt" <<'PY'
+  # Record the reason for the review card when there is no usable report.
+  python3 - "$WORK/validation_requirement.json" "$WORK/validation_outcome.txt" <<'PY'
 import json
 import pathlib
 import sys
@@ -752,12 +642,14 @@ if not req["required"]:
         "not deficient"
     )
 else:
-    reason = req["blocking_reason"]
-    if not reason and outcome.is_file():
+    if outcome.is_file():
         reason = outcome.read_text().strip()
+    else:
+        reason = req["blocking_reason"] or "no validation report was supplied"
+        outcome.write_text(reason + "\n")
     print(
         "validation REQUIRED but not run: "
-        f"{reason or 'reason unrecorded, which is itself a defect in this step'}. "
+        f"{reason}. "
         "Report it as a gap in the evidence. A missing test target is a finding about the "
         "PR only if the changed path is EXECUTED at run time: this triage counts anything "
         "under aiter/ as runtime surface, and a tuned-config table, a tuner input CSV or a "
@@ -984,9 +876,14 @@ echo
 echo "WORK=$WORK"
 # Naming a file that was not written sends the reviewer looking for it. evidence.txt is
 # produced only when a guard or a signature actually changed, so it is listed as such.
+VALIDATION_ARTIFACTS=
+for artifact in validation_report.json validation_outcome.txt; do
+  if [ -f "$WORK/$artifact" ]; then
+    VALIDATION_ARTIFACTS="$VALIDATION_ARTIFACTS $artifact"
+  fi
+done
 echo "artifacts: pr.diff pr_meta.json base_head.txt rules.txt rules_expanded.txt \
 test_quality.txt twins.txt ci_coverage.txt perf_claims.txt struct_abi.txt comment_only.txt \
 guards.txt siblings.txt kernel_tests.txt applies.txt symbols.txt merge_target.txt \
 flydsl_bounds.txt aot_pairing.txt size.txt reviewers.txt \
-validation_requirement.json \
-auto_validation_outcome.txt${HAVE_EVIDENCE:+ evidence.txt}"
+validation_requirement.json$VALIDATION_ARTIFACTS${HAVE_EVIDENCE:+ evidence.txt}"

@@ -22,9 +22,17 @@ out=$(bash "$T/region.sh" 2>&1); rc=$?
 fails=0
 [ "$rc" -eq 0 ] || { echo "  ❌ region exited $rc — a rejected report still aborts the run"; fails=1; }
 [ -f "$WORK/validation_report.json" ] && { echo "  ❌ stale evidence was consumed anyway"; fails=1; }
-grep -q "rejected before use" "$WORK/auto_validation_outcome.txt" 2>/dev/null \
+grep -q "rejected before use" "$WORK/validation_outcome.txt" 2>/dev/null \
   || { echo "  ❌ the rejection reason was not recorded"; fails=1; }
 printf '%s\n' "$out" | grep -q "validation REQUIRED but not run" \
   || { echo "  ❌ the no-evidence branch did not run"; fails=1; }
+# A review with a runnable target and no supplied report stays static.
+rm -f "$WORK/validation_outcome.txt"
+out=$(VALIDATION_REPORT= bash "$T/region.sh" 2>&1); rc=$?
+[ "$rc" -eq 0 ] || { echo "  ❌ no-report review exited $rc"; fails=1; }
+grep -q 'no validation report was supplied' "$WORK/validation_outcome.txt" \
+  || { echo "  ❌ missing report was not recorded"; fails=1; }
+printf '%s\n' "$out" | grep -q "validation REQUIRED but not run" \
+  || { echo "  ❌ the no-report review lost its evidence status"; fails=1; }
 rm -rf "$T"
 [ "$fails" -eq 0 ] && echo "ok" || echo "FAILED"
