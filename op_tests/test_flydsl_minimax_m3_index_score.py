@@ -2687,6 +2687,29 @@ def check_nvfp4_bit_exact(S, H, lens, qdt, k_round):
     assert not torch.equal(got[live], other[live]), "data does not separate the modes"
 
 
+class _ScanLaunches:
+    """Records what each `_run_scan` call returned (True: the scan kernel launched),
+    so a check can tell a scan result from a work-map fallback with the same scores."""
+
+    def __enter__(self):
+        self.calls, self._orig = [], kernel._run_scan
+
+        def spy(*args, **kwargs):
+            ran = self._orig(*args, **kwargs)
+            self.calls.append(ran)
+            return ran
+
+        kernel._run_scan = spy
+        return self
+
+    def __exit__(self, *exc):
+        kernel._run_scan = self._orig
+
+    def take(self):
+        calls, self.calls = self.calls, []
+        return calls
+
+
 def check_nvfp4_scan_matches_work_map(S, H, lens, seed=0):
     """The small-batch scan scorer (`SCAN_MAX_BATCH`) equals the work-map kernel bit for
     bit on general (not exact-sum) data, on every live block, and writes nothing past a
@@ -2713,12 +2736,14 @@ def check_nvfp4_scan_matches_work_map(S, H, lens, seed=0):
     outs = []
     try:
         # first the work map (no batch qualifies), then the scan at any bound
-        for limits in ((1, 0, 0), (1, B, 0)):
-            kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS = (
-                limits
-            )
-            out = kernel.alloc_score(B, S, H, mb, q8.device).fill_(float("nan"))
-            outs.append(run_nvfp4(q8, data, sb, bt, seq, S, H, mb, "e4m3", out=out))
+        with _ScanLaunches() as spy:
+            for limits, want in (((1, 0, 0), []), ((1, B, 0), [True])):
+                kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS = (
+                    limits
+                )
+                out = kernel.alloc_score(B, S, H, mb, q8.device).fill_(float("nan"))
+                outs.append(run_nvfp4(q8, data, sb, bt, seq, S, H, mb, "e4m3", out=out))
+                assert spy.take() == want, f"scan launches at limits {limits}"
     finally:
         kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS = keep
         kernel._SCAN_ON = scan_on
@@ -2741,16 +2766,19 @@ def check_nvfp4_scan_in_graph():
     keep = (kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS)
     scan_on, kernel._SCAN_ON = kernel._SCAN_ON, True  # whatever the environment says
     table = scan._TABLE.pop(q8.device, None)
+    spy = _ScanLaunches().__enter__()
     try:
         kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS = 1, 0, 0
         ref = kernel.alloc_score(4, 8, 1, mb, q8.device).fill_(float("nan"))
         run_nvfp4(q8, data, scale, bt, seq, 8, 1, mb, "e4m3", out=ref)
+        assert spy.take() == [], "reference took the scan"
         kernel.SCAN_MAX_BATCH = 4
         for built in (False, True):
             if built:
                 run_nvfp4(
                     q8, data, scale, bt, seq, 8, 1, mb, "e4m3"
                 )  # eager: builds it
+                assert spy.take() == [True], "eager call did not launch the scan"
             assert (q8.device in scan._TABLE) == built
             out = kernel.alloc_score(4, 8, 1, mb, q8.device).fill_(float("nan"))
             stream = torch.cuda.Stream()
@@ -2758,11 +2786,14 @@ def check_nvfp4_scan_in_graph():
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, stream=stream):
                     run_nvfp4(q8, data, scale, bt, seq, 8, 1, mb, "e4m3", out=out)
+            # built: the scan is captured; cold: that capture falls back
+            assert spy.take() == [built], f"capture (table built: {built})"
             graph.replay()
             torch.cuda.synchronize()
             live = ~torch.isnan(ref)
             assert torch.equal(out[live], ref[live]), f"graph (table built: {built})"
     finally:
+        spy.__exit__()
         kernel.SCAN_MIN_BATCH, kernel.SCAN_MAX_BATCH, kernel.SCAN_MIN_BLOCKS = keep
         kernel._SCAN_ON = scan_on
         if table is not None:

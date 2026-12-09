@@ -314,9 +314,11 @@ def build_index_score_scan(S: int, H: int):
                         fx.Int32(sm.partial.ptr[w * 16 + col]).bitcast(fx.Float32)
                     )
                 fx.gpu.barrier()
-                buffer_ops.buffer_store(
-                    mx * f32_scale, sr, s_row + b * i32_s_k, mask=writer
-                )
+                # A branch, not `mask=`: buffer_store's false mask is byte offset
+                # 0x7FFFFFFF, which lies inside a padded score layout whose span
+                # passes the 32-bit host check.
+                if writer:
+                    buffer_ops.buffer_store(mx * f32_scale, sr, s_row + b * i32_s_k)
                 b = b + step
                 j = j + 1
 
