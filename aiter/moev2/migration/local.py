@@ -225,6 +225,10 @@ def legacy_mxfp4_a8w4_small_m(call) -> bool:
     legacy uses (`segments.gluon_small_m`), given the values `_fused_moe_impl` derives
     from the call's arguments. Legacy's test hook and its `kernel_bench_callable` are not
     read: with either set, v2 still leaves these calls to legacy."""
+    # An `fhmoe_` call (shared expert): legacy runs it through FHMoE, whose
+    # `_fused_moe_impl` call passes overrides the check declines.
+    if "shared_expert_id" in call:
+        return False
     M, topk = call["topk_ids"].shape
     if not 1 <= M <= gluon_small_m._MXFP4_A8W4_SMALL_M_DIRECT_MAX_M:
         return False
