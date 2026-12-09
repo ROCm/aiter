@@ -42,7 +42,7 @@ const OpusA4W4KGroupedKid& opus_a4w4_k_grouped_find_kid(const char* entry, int k
 
 } // namespace
 
-// MXFP4 K-grouped GEMM (wgrad TN): fp4x2 XQ [R, M/2] / WQ [R, N/2] by rows, E8M0 scales 32x1 along the rows
+// MXFP4 K-grouped GEMM (wgrad TN): fp4x2 XQ [R, ceil(M/2)] / WQ [R, ceil(N/2)] by rows, E8M0 scales 32x1 along the rows
 // (x_scale [R/32, M], w_scale [R/32, N]), fp32 Y [G, M, N]. A plan kernel writes the work-item table from
 // grouped_layout on the device; the pitches of XQ / WQ are bytes.
 void opus_gemm_a4w4_k_grouped_launch(
@@ -83,9 +83,10 @@ void opus_gemm_a4w4_k_grouped_launch(
   AITER_CHECK(workspace.dtype() == AITER_DTYPE_i32 && workspace.dim() == 1 && workspace.stride(0) == 1,
               entry, ": workspace must be a contiguous 1-D int32 tensor");
   AITER_CHECK(XQ.dim() == 2 && WQ.dim() == 2 && Y.dim() == 3 && x_scale.dim() == 2 && w_scale.dim() == 2,
-              entry, ": needs XQ [R, M/2], WQ [R, N/2], Y [G, M, N], x_scale [R/32, M], w_scale [R/32, N]");
+              entry, ": needs XQ [R, ceil(M/2)], WQ [R, ceil(N/2)], Y [G, M, N], x_scale [R/32, M], w_scale [R/32, N]");
   const int64_t R = XQ.size(0), M = Y.size(1), N = Y.size(2), G = Y.size(0);
-  AITER_CHECK(WQ.size(0) == R && XQ.size(1) * 2 == M && WQ.size(1) * 2 == N && grouped_layout.size(0) == G, entry,
+  const int64_t packed_m = M / 2 + M % 2, packed_n = N / 2 + N % 2;
+  AITER_CHECK(WQ.size(0) == R && XQ.size(1) == packed_m && WQ.size(1) == packed_n && grouped_layout.size(0) == G, entry,
               ": shapes of XQ / WQ / Y / grouped_layout do not match");
   AITER_CHECK(R % ALIGN == 0 && x_scale.size(0) == R / SCALE_ROWS && x_scale.size(1) == M &&
                   w_scale.size(0) == R / SCALE_ROWS && w_scale.size(1) == N,
@@ -98,40 +99,34 @@ void opus_gemm_a4w4_k_grouped_launch(
   if (M == 0 || N == 0 || G == 0)
     return;
 
-  AITER_CHECK(M % k.b_m == 0 && N % k.b_n == 0, entry, ": M=", M, " and N=", N, " must be multiples of ", k.b_m,
-              " and ", k.b_n);
   const int64_t lda = XQ.stride(0), ldb = WQ.stride(0), ldc = Y.stride(1);
   const int64_t ldsfa = x_scale.stride(0), ldsfb = w_scale.stride(0);
-  AITER_CHECK(XQ.stride(1) == 1 && lda >= M / 2 && WQ.stride(1) == 1 && ldb >= N / 2 &&
+  AITER_CHECK(XQ.stride(1) == 1 && lda >= packed_m && WQ.stride(1) == 1 && ldb >= packed_n &&
                   x_scale.stride(1) == 1 && ldsfa >= M && w_scale.stride(1) == 1 && ldsfb >= N &&
-                  Y.stride(2) == 1 && ldc >= N && Y.stride(0) >= M * ldc,
+                  Y.stride(2) == 1 && ldc >= N && Y.stride(0) / ldc >= M,
               entry, ": XQ, WQ, the scales and the matrices of Y must be row-major");
-  AITER_CHECK(lda % 16 == 0 && ldb % 16 == 0 && ldc % 4 == 0 && Y.stride(0) % 4 == 0,
-              entry, ": the pitches of XQ / WQ must be multiples of 16 bytes, Y's of 4 elements");
-  for (const auto* t : {&XQ, &WQ, &Y})
-    AITER_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0, entry, ": XQ / WQ / Y must be 16-byte aligned");
-  if (C)
-    AITER_CHECK(reinterpret_cast<uintptr_t>(C->data_ptr()) % 16 == 0, entry, ": C must be 16-byte aligned");
   AITER_CHECK(seg_len <= 0 || seg_len % ALIGN == 0, entry, ": seg_len=", seg_len, " must be a multiple of ", ALIGN);
   constexpr int NO_SPLIT = INT_MAX / ALIGN * ALIGN;
   const int seg = seg_len > 0 ? seg_len : NO_SPLIT;
   // R < NO_SPLIT: an unsplit launch has no full segment (full_items 0, the workspace of 4 G entries).
   AITER_CHECK(R < NO_SPLIT, entry, ": R=", R, " must be under ", NO_SPLIT, " rows");
+  AITER_CHECK(std::max({lda, ldb, ldsfa, ldsfb}) <= INT_MAX, entry, ": operand pitches exceed 32-bit offsets");
   // A segment is addressed with 32-bit byte offsets: at most max_rows rows (the plan kernel traps past it).
   const int64_t max_rows = INT_MAX / std::max(lda, ldb) - 128;
-  AITER_CHECK(R <= INT_MAX && max_rows >= ALIGN && ldc * 256 * 4 <= INT_MAX &&
-                  R / SCALE_ROWS * std::max(ldsfa, ldsfb) <= INT_MAX && (seg_len <= 0 || seg_len <= max_rows),
+  const int64_t max_scale_pitch = std::max(ldsfa, ldsfb);
+  AITER_CHECK(max_rows >= ALIGN && ldc <= INT_MAX / (k.b_m * static_cast<int>(sizeof(float))) &&
+                  R / SCALE_ROWS <= INT_MAX / max_scale_pitch && (seg_len <= 0 || seg_len <= max_rows),
               entry, ": seg_len=", seg_len, " exceeds the kernel's 32-bit offsets (at most ", max_rows, " rows)");
 
-  const int64_t tiles = (M / k.b_m) * (N / k.b_n);
+  const int64_t tiles = ((M + k.b_m - 1) / k.b_m) * ((N + k.b_n - 1) / k.b_n);
   const int64_t full_items = R / seg;
-  const int64_t turn_count = full_items > 0 ? G * tiles : 0;
   const int64_t items = full_items + G;
   // items <= INT_MAX / 4: the table has 4 ints per item. full_items < 65535: an entry packs a segment's index and
   // its group's segment count (<= full_items + 1) in 16 bits each.
-  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX && items <= INT_MAX / 4, entry, ": grid too large");
+  AITER_CHECK(items <= INT_MAX / 4 && tiles <= INT_MAX / items, entry, ": grid too large");
   AITER_CHECK(full_items < 65535, entry, ": seg_len=", seg_len, " splits R=", R, " into ", full_items,
               " segments, at most 65534");
+  const int64_t turn_count = full_items > 0 ? G * tiles : 0;
   AITER_CHECK(workspace.size(0) >= 4 * items + turn_count, entry, ": workspace needs ",
               4 * items + turn_count, " int32 entries, got ", workspace.size(0));
 

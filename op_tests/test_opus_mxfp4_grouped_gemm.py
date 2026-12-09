@@ -4,7 +4,7 @@
 
     d[g] = (c[g] +) (a * a_scale)[rows of g].T @ (b * b_scale)[rows of g]
 
-a [R, M/2] / b [R, N/2] fp4x2 by rows, E8M0 scales 32x1 along the rows, d [G, M, N] fp32
+a [R, ceil(M/2)] / b [R, ceil(N/2)] fp4x2 by rows, E8M0 scales 32x1 along the rows, d [G, M, N] fp32
 (aiter.ops.opus.k_grouped_mxfp4_gemm_tn_contiguous). The reference is fp64 torch on the dequantized operands,
 so the tolerance is the fp32 accumulation of the kernel, not a quantization error.
 Before the timed shapes: small shapes against the reference, a group of 32768 segments, the launcher's
@@ -78,12 +78,14 @@ def padded_rows(counts):
 
 
 def make_operand(counts, width, seed):
-    """fp4x2 [R, width / 2] by rows and its E8M0 scales [R / 32, width], random codes and one random scale per
+    """fp4x2 [R, ceil(width / 2)] by rows and its E8M0 scales [R / 32, width], random codes and one random scale per
     (32 rows, column). The rows no group owns hold random codes too, and the scale blocks entirely inside them
     0xFF (NaN): the kernel must not read either."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     rows = padded_rows(counts)
-    codes = torch.randint(0, 16, (rows, width), dtype=torch.uint8, generator=g)
+    codes = torch.randint(
+        0, 16, (rows, width + width % 2), dtype=torch.uint8, generator=g
+    )
     packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
     scale = torch.randint(
         119, 132, (rows // SCALE_ROWS, width), dtype=torch.uint8, generator=g
@@ -94,7 +96,7 @@ def make_operand(counts, width, seed):
         scale[(off + n + SCALE_ROWS - 1) // SCALE_ROWS : end // SCALE_ROWS] = 255
         off = end
     scale[off // SCALE_ROWS :] = 255
-    return codes, packed, scale
+    return codes[:, :width], packed, scale
 
 
 def dequant(codes, scale, cols):
@@ -125,14 +127,12 @@ def sample_columns(width, per_block, seed):
     if per_block >= 16:
         return torch.arange(width)
     g = torch.Generator(device="cpu").manual_seed(seed)
-    base = torch.arange(0, width, 16, device="cpu").repeat_interleave(per_block)
-    pick = torch.stack(
-        [
-            torch.randperm(16, generator=g, device="cpu")[:per_block]
-            for _ in range(width // 16)
-        ]
-    ).flatten()
-    return (base + pick).sort().values.to("cuda")
+    pick = [
+        start
+        + torch.randperm(min(16, width - start), generator=g, device="cpu")[:per_block]
+        for start in range(0, width, 16)
+    ]
+    return torch.cat(pick).sort().values.to("cuda") if pick else torch.arange(0)
 
 
 def check_output(d, counts, va, vb, mi, ni, src, what):
@@ -168,9 +168,7 @@ def check_empty_groups(d, counts, src, what):
     assert torch.equal(d[empty], want), f"{what}: the plane of a group without rows"
 
 
-def launch(
-    packed_a, scale_a, packed_b, scale_b, layout, d, inplace, seg_len=None, kid=None
-):
+def launch(packed_a, scale_a, packed_b, scale_b, layout, d, c, seg_len=None, kid=None):
     k_grouped_mxfp4_gemm_tn_contiguous(
         packed_a,
         scale_a,
@@ -178,7 +176,7 @@ def launch(
         scale_b,
         d,
         layout,
-        c=d if inplace else None,
+        c=c,
         seg_len=seg_len,
         kid=kid,
     )
@@ -195,9 +193,23 @@ def check_case(
     layout = counts.to(torch.int32).to("cuda")
     inplace = src_mode == "inplace"
     # none: the kernel writes every element, a NaN left behind fails the comparison
-    src = torch.randn((groups, m, n), dtype=dtypes.fp32) * 1000 if inplace else None
+    src = (
+        torch.randn((groups, m, n), dtype=dtypes.fp32) * 1000
+        if src_mode != "none"
+        else None
+    )
     d = src.clone() if inplace else torch.full((groups, m, n), float("nan"))
-    launch(packed_a, scale_a, packed_b, scale_b, layout, d, inplace, seg_len, kid)
+    launch(
+        packed_a,
+        scale_a,
+        packed_b,
+        scale_b,
+        layout,
+        d,
+        d if inplace else src,
+        seg_len,
+        kid,
+    )
     mi, ni = sample_columns(m, per_block, seed + 11), sample_columns(
         n, per_block, seed + 12
     )
@@ -215,7 +227,17 @@ def check_case(
     check_empty_groups(d, counts, src, what)
     # the same launch again gives the same bits (the segments of a group add in order)
     again = src.clone() if inplace else torch.full((groups, m, n), float("nan"))
-    launch(packed_a, scale_a, packed_b, scale_b, layout, again, inplace, seg_len, kid)
+    launch(
+        packed_a,
+        scale_a,
+        packed_b,
+        scale_b,
+        layout,
+        again,
+        again if inplace else src,
+        seg_len,
+        kid,
+    )
     assert torch.equal(d, again), f"{what}: two launches differ"
     return (packed_a, scale_a, packed_b, scale_b, layout), err
 
@@ -233,14 +255,14 @@ def test_k_grouped_mxfp4(kid, groups, m, n, rows, dist, src):
     d = torch.zeros((groups, m, n), dtype=dtypes.fp32)
 
     candidates = {
-        "opus": lambda: launch(*operands, d, inplace, kid=kid),
+        "opus": lambda: launch(*operands, d, d if inplace else None, kid=kid),
     }
 
     # 2 flops per product; bytes: the fp4 operands and their scales read, d written (and read: += or split).
     flops = 2 * m * n * rows
     r_pad = operands[0].shape[0]
     nbytes = (
-        rows * (m + n) // 2
+        rows * ((m + 1) // 2 + (n + 1) // 2)
         + r_pad // SCALE_ROWS * (m + n)
         + (2 if inplace else 1) * d.numel() * 4
     )
@@ -278,9 +300,129 @@ def test_small_shapes(kid=None):
         counts = torch.tensor(rows, dtype=torch.int64, device="cpu")
         check_case(len(rows), m, n, counts, src, seg_len=seg_len, seed=cases, kid=kid)
         cases += 1
+    seg_len = 512
+    counts = torch.tensor(
+        [0, 1, 3, 15, 17, 63, 65, 127, 129, 255, 257, seg_len - 1, seg_len + 1],
+        dtype=torch.int64,
+        device="cpu",
+    )
+    edge_shapes = [
+        (1, 1),
+        (15, 17),
+        (31, 33),
+        (96, 160),
+        (127, 129),
+        (130, 258),
+        (255, 256),
+        (256, 257),
+        (257, 259),
+        (511, 513),
+    ]
+    for (m, n), src in itertools.product(edge_shapes, (*SRCS, "separate")):
+        check_case(len(counts), m, n, counts, src, seg_len=seg_len, seed=cases, kid=kid)
+        cases += 1
+    # Several scale panels and both ping-pong LDS stages in one unsplit edge tile.
+    counts = torch.tensor([0, 2049], dtype=torch.int64, device="cpu")
+    check_case(2, 257, 259, counts, "inplace", seg_len=0, seed=cases, kid=kid)
+    cases += 1
     aiter.logger.info(
         "k_grouped_mxfp4 kid %s: %d small cases match the reference", kid, cases
     )
+
+
+def test_last_channel_scale(kid=None):
+    """Only the last channel contributes, immediately before and after a 512-token split and at the end of storage."""
+    layout = torch.tensor([513, 128], dtype=torch.int32)
+    rows = 640 + 128  # group 1 starts after group 0's 128-row padding
+
+    def byte_matrix(height, width, fill):
+        # One-byte-offset base, no suffix after the final row of the view.
+        return torch.full((height * width + 1,), fill, dtype=torch.uint8)[1:].view(
+            height, width
+        )
+
+    for m, n in ((1, 1), (17, 31), (257, 259)):
+        a = byte_matrix(rows, (m + 1) // 2, 0)
+        b = byte_matrix(rows, (n + 1) // 2, 0)
+        sa = byte_matrix(rows // SCALE_ROWS, m, 127)
+        sb = byte_matrix(rows // SCALE_ROWS, n, 127)
+        for r, exp_a, exp_b in ((511, 128, 129), (512, 129, 127), (767, 126, 128)):
+            a[r, -1] = 0xE2  # low nibble +1, unused high nibble -4
+            b[r, -1] = 0xF4  # low nibble +2, unused high nibble -6
+            sa[r // SCALE_ROWS, -1] = exp_a
+            sb[r // SCALE_ROWS, -1] = exp_b
+        a[513:640, -1] = b[513:640, -1] = 0x77
+        expected = torch.zeros((2, m, n), dtype=torch.float32)
+        expected[0, -1, -1] = 16 + 8
+        expected[1, -1, -1] = 2
+        for seg_len in (0, 512):
+            d = torch.full_like(expected, float("nan"))
+            launch(a, sa, b, sb, layout, d, None, seg_len=seg_len, kid=kid)
+            assert torch.equal(d, expected), (m, n, seg_len)
+
+
+def test_pitched_channel_tails(kid=None):
+    """Offsets and gaps between rows and groups in every operand, with a distinct FP32 source."""
+    counts = torch.tensor([0, 17, 513, 127], dtype=torch.int64, device="cpu")
+    m, n = 257, 259
+    layout = counts.to(device="cuda", dtype=torch.int32)
+    ca, a, sa = make_operand(counts, m, 13)
+    cb, b, sb = make_operand(counts, n, 17)
+
+    def pitched(x):
+        base = torch.full((x.size(0), x.size(1) + 5), 255, dtype=x.dtype)
+        view = base[:, 1 : 1 + x.size(1)]
+        view.copy_(x)
+        return view
+
+    shape = (len(counts), m + 1, n + 6)
+    guard = -1234567.0
+    backing = torch.full(shape, guard)
+    source = torch.randn(shape)
+    original = source.clone()
+    d = backing[:, :m, 1 : n + 1]
+    c = source[:, :m, 1 : n + 1]
+    launch(
+        pitched(a),
+        pitched(sa),
+        pitched(b),
+        pitched(sb),
+        layout,
+        d,
+        c,
+        seg_len=512,
+        kid=kid,
+    )
+    mi, ni = torch.arange(m), torch.arange(n)
+    assert (
+        check_output(
+            d,
+            counts,
+            dequant(ca, sa, mi),
+            dequant(cb, sb, ni),
+            mi,
+            ni,
+            c,
+            "pitched odd M/N",
+        )
+        == 0
+    )
+    assert torch.equal(source, original)
+    assert (backing[:, m:] == guard).all()
+    assert (backing[:, :m, 0] == guard).all()
+    assert (backing[:, :m, n + 1 :] == guard).all()
+
+
+def test_empty_dimensions(kid=None):
+    for groups, m, n in ((0, 257, 259), (2, 0, 259), (2, 257, 0), (2, 257, 259)):
+        a, sa, b, sb, d = layout_operands(0, groups, m=m, n=n)
+        layout = torch.zeros(groups, dtype=torch.int32)
+        d.fill_(float("nan"))
+        launch(a, sa, b, sb, layout, d, None, kid=kid)
+        assert torch.equal(d, torch.zeros_like(d))
+        c = torch.randn_like(d)
+        launch(a, sa, b, sb, layout, d, c, kid=kid)
+        assert torch.equal(d, c)
 
 
 def test_many_segments(kid=None):
@@ -300,9 +442,9 @@ def layout_operands(rows, groups, dev="cuda", m=256, n=256):
 
     d = torch.zeros((groups, m, n), dtype=dtypes.fp32, device=dev)
     return (
-        u8(rows, m // 2),
+        u8(rows, (m + 1) // 2),
         u8(rows // SCALE_ROWS, m),
-        u8(rows, n // 2),
+        u8(rows, (n + 1) // 2),
         u8(rows // SCALE_ROWS, n),
         d,
     )
@@ -375,7 +517,7 @@ def test_traced():
 
     def call_all(dev):
         for check_layout, seg_len in itertools.product((False, True), (None, 0, 128)):
-            a, sa, b, sb, d = layout_operands(1024, 2, dev)
+            a, sa, b, sb, d = layout_operands(1024, 2, dev, m=257, n=259)
             layout = torch.empty(2, dtype=torch.int32, device=dev)
             k_grouped_mxfp4_gemm_tn_contiguous(
                 a, sa, b, sb, d, layout, seg_len=seg_len, check_layout=check_layout
@@ -399,13 +541,13 @@ def test_api_rejects_bad_inputs():
     bad = [
         ("bf16 d", (a, sa, b, sb, good.to(dtypes.bf16), layout)),
         (
-            "N not a multiple of 256",
+            "missing packed byte for odd N",
             (
                 a,
                 sa,
                 b[:, :64].contiguous(),
-                sb[:, :128].contiguous(),
-                good[:, :, :128].contiguous(),
+                sb[:, :129].contiguous(),
+                good[:, :, :129].contiguous(),
                 layout,
             ),
         ),
@@ -485,6 +627,9 @@ def main():
     test_layout_traps()
     for kid in args.kid:
         test_small_shapes(kid)
+        test_last_channel_scale(kid)
+        test_pitched_channel_tails(kid)
+        test_empty_dimensions(kid)
         test_many_segments(kid)
     df = [
         test_k_grouped_mxfp4(kid, g, m, n, k, dist, src)

@@ -125,7 +125,8 @@ struct tile_view_t {
     void* c;
     unsigned a_range, b_range, sfa_range, sfb_range, c_range;
     int stride_a, stride_b, stride_sfa, stride_sfb, stride_c;
-    int loops;   // K tiles (B_K deep)
+    int rows_in, cols_in;   // logical M and N in this output tile
+    int k_rows, loops;   // valid token rows and K tiles in this segment
     // C = src + the tile's sum; segment seg of nseg waits for *turn == seg, then sets seg + 1.
     const void* src;
     unsigned src_range;
@@ -340,19 +341,56 @@ __device__ inline auto make_layout_rsf(int lane_id, int wave_id_w) {
 template<class T> __device__ inline auto make_layout_rsfa(int lane_id, int wave_id_m) { return make_layout_rsf<T, T::T_M>(lane_id, wave_id_m); }
 template<class T> __device__ inline auto make_layout_rsfb(int lane_id, int wave_id_n) { return make_layout_rsf<T, T::T_N>(lane_id, wave_id_n); }
 
-// The NT pipeline's async_load_imm with the whole global offset bounds-checked: rows past a segment read 0.
-template<int VEC, class G, class LG, class LS>
-__device__ inline void async_load_imm(G& g, void* smem_base, const LG& u_g, const LS& u_s, int v_os) {
+// A full packet may read into the next row in channels the epilogue discards. Only the
+// final VEC-1 bytes of the segment can be lost to a wide load crossing the descriptor end.
+// Even at a one-byte row pitch these bytes are confined to the last VEC-1 rows.
+template<int VEC>
+__device__ inline bool needs_byte_loads(int width, int rows_left, int rows_per_copy) {
+    return width % VEC != 0 && rows_left > 0 && rows_left < rows_per_copy + VEC - 1;
+}
+
+// The launcher bounds descriptor ranges to INT_MAX. Drop a wide access that straddles the
+// end as a whole, independently of the instruction's hardware bounds-check granularity.
+template<int VEC>
+__device__ inline unsigned full_packet_offset(unsigned offset, unsigned range) {
+    return offset + VEC <= range ? offset : (1u << 31);
+}
+
+// The ordinary 16-byte LDS DMA copies. In the final K half(s) the eight lanes of a token
+// row can then fill its short packet directly from the same byte-bounded buffer.
+template<bool EDGE, int VEC, int PIECES, int K_HALF, class G, class S, class LG, class LS>
+__device__ inline void async_load_imm(G& g, S& s, const LG& u_g, const LS& u_s, unsigned range,
+                                     int lane, int width, int rows_left) {
     const auto gofs = opus::layout_to_offsets<VEC>(u_g);
     const auto sofs = opus::layout_to_offsets<VEC>(u_s);
     constexpr auto imm = opus::layout_imm_offsets_v<opus::remove_cvref_t<LS>, VEC>;
     constexpr int n = static_cast<int>(sizeof(imm) / sizeof(imm[0]));
-    char* const base = reinterpret_cast<char*>(smem_base) + sofs[0];
+    char* const base = reinterpret_cast<char*>(s.ptr) + sofs[0];
     opus::static_for<n>([&](auto i) {
         constexpr int io = imm[decltype(i)::value] - imm[0];
         static_assert(io >= 0 && io <= 4095, "LDS issue stride must fit the 12-bit MUBUF offset");
-        g.template async_load<VEC>(base, gofs[decltype(i)::value] - io + v_os, 0, opus::number<io>{});
+        const unsigned offset = EDGE ? full_packet_offset<VEC>(gofs[i.value], range) : gofs[i.value];
+        g.template async_load<VEC>(base, offset - io, 0, opus::number<io>{});
     });
+    if constexpr (EDGE) {
+        if (needs_byte_loads<VEC>(width, rows_left, K_HALF)) {
+            static_assert(2 * PIECES == VEC);
+            const int row = lane / PIECES, piece = (lane % PIECES) ^ (row / 2);
+            const int last = width / VEC, byte = 2 * (lane % PIECES);
+            const int src = (last - piece) * VEC + byte;
+            const int dst = (row * PIECES + (last ^ (row / 2))) * VEC + byte;
+            // This wave owns both writes to the packet. Finish its DMA before replacing the
+            // bytes and finish the LDS stores before the consumers' workgroup barrier.
+            opus::s_waitcnt_vmcnt(opus::number<0>{});
+            opus::static_for<n>([&](auto i) {
+                const int offset = gofs[i.value] + src;
+                opus::vector_t<opus::u8_t, 2> pair{
+                    g.template load<1>(offset)[0], g.template load<1>(offset + 1)[0]};
+                s.template store<2>(pair, sofs[i.value] + dst);
+            });
+            opus::s_waitcnt_lgkmcnt(opus::number<0>{});
+        }
+    }
 }
 
 // sched_group_barrier masks (LLVM AMDGPU)
@@ -426,7 +464,7 @@ __device__ __forceinline__ void mma_quadrant(MMA& mma, const fp4x32_t (&v_a)[2][
 constexpr int C_AUX = 2;
 
 // One tile of C from the views of tile_view_t (ranges end at the segment's last row: the rows past it read 0).
-template<class Traits>
+template<class Traits, bool EDGE>
 __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_view_t& v, char* smem_ab, char* smem_sfa, char* smem_sfb) {
     using namespace opus;
 
@@ -462,8 +500,8 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
     const auto u_sb = make_layout_sb<T>(wave_id_m, wave_id_n);
     const auto u_ra = make_layout_ra<T>(lane_id, wave_id_m);
     const auto u_rb = make_layout_rb<T>(lane_id, wave_id_n);
-    const auto u_gsfa = make_layout_gsfa<T>(lane_id, wave_id_m, wave_id_n, v.stride_sfa);
-    const auto u_gsfb = make_layout_gsfb<T>(lane_id, wave_id_m, wave_id_n, v.stride_sfb);
+    const int sfa_col = make_layout_gsfa<T>(lane_id, wave_id_m, wave_id_n, 0).offsets[0];
+    const int sfb_col = make_layout_gsfb<T>(lane_id, wave_id_m, wave_id_n, 0).offsets[0];
     const auto u_ssfa = make_layout_ssfa<T>(lane_id, wave_id_m, wave_id_n);
     const auto u_ssfb = make_layout_ssfb<T>(lane_id, wave_id_m, wave_id_n);
     const auto u_rsfa = make_layout_rsfa<T>(lane_id, wave_id_m);
@@ -505,20 +543,41 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
     // Global -> LDS: a chunk is 8 rows x 128 B, through a view starting at the part's first row.
     auto prefetch_a = [&](auto&, int stage, int tile, int kk) {
         const unsigned ofs = static_cast<unsigned>(ga_offset(kk, tile));
-        auto g = make_gmem(reinterpret_cast<const D_AB*>(v.a) + ofs, v.a_range > ofs ? v.a_range - ofs : 0u);
-        async_load_imm<T::VEC_A>(g, s_a.ptr, u_ga, u_sa + sa_offset(stage, kk), 0);
+        const unsigned range = v.a_range > ofs ? v.a_range - ofs : 0u;
+        auto g = make_gmem(reinterpret_cast<const D_AB*>(v.a) + ofs, range);
+        async_load_imm<EDGE, T::VEC_A, T::A_PIECES, T::W_K>(g, s_a, u_ga, u_sa + sa_offset(stage, kk), range,
+            lane_id, (v.rows_in + 1) / 2, v.k_rows - (tile * T::B_K + kk * T::W_K));
     };
     auto prefetch_b = [&](auto&, int stage, int tile, int kk) {
         const unsigned ofs = static_cast<unsigned>(gb_offset(kk, tile));
-        auto g = make_gmem(reinterpret_cast<const D_AB*>(v.b) + ofs, v.b_range > ofs ? v.b_range - ofs : 0u);
-        async_load_imm<T::VEC_B>(g, s_b.ptr, u_gb, u_sb + sb_offset(stage, kk), 0);
+        const unsigned range = v.b_range > ofs ? v.b_range - ofs : 0u;
+        auto g = make_gmem(reinterpret_cast<const D_AB*>(v.b) + ofs, range);
+        async_load_imm<EDGE, T::VEC_B, T::B_PIECES, T::W_K>(g, s_b, u_gb, u_sb + sb_offset(stage, kk), range,
+            lane_id, (v.cols_in + 1) / 2, v.k_rows - (tile * T::B_K + kk * T::W_K));
     };
     // Scales: global -> VGPR -> quad transpose -> LDS (MFMA layout).  A panel (2 K tiles) is loaded in tile t, stored in t + 1.
     using SF_PANEL = opus::vector_t<D_SF, T::VEC_GLOBAL_SCALE>;
     using SF_DW4 = opus::vector_t<opus::u32_t, 4>;
     SF_PANEL v_sf_pend;
-    auto fetch_sfa = [&](int panel_k_begin) { return load<T::VEC_GLOBAL_SCALE>(g_sfa, u_gsfa.offsets[0] + panel_k_begin * T::NUM_KGROUPS * v.stride_sfa); };
-    auto fetch_sfb = [&](int panel_k_begin) { return load<T::VEC_GLOBAL_SCALE>(g_sfb, u_gsfb.offsets[0] + panel_k_begin * T::NUM_KGROUPS * v.stride_sfb); };
+    const int scale_rows = ceil_div(v.k_rows, T::GROUP_K);
+    auto fetch_sf = [&](auto& g, int tile, int stride, int col, int width, unsigned range) {
+        const int first = tile * T::NUM_KGROUPS;
+        // cap speculative panel rows before multiplying a potentially large caller-supplied pitch
+        const unsigned row = min(first + lane_id / (T::WARP_SIZE / T::W_M), scale_rows);
+        const unsigned offset = row * stride + col;
+        if constexpr (EDGE) {
+            if (needs_byte_loads<T::VEC_GLOBAL_SCALE>(width, scale_rows - first, T::SCALE_PANEL_GROUPS)) {
+                SF_PANEL value;
+                opus::static_for<T::VEC_GLOBAL_SCALE>([&](auto j) {
+                    value[j.value] = g.template load<1>(offset + j.value)[0];
+                });
+                return value;
+            }
+        }
+        return g.template load<T::VEC_GLOBAL_SCALE>(EDGE ? full_packet_offset<T::VEC_GLOBAL_SCALE>(offset, range) : offset);
+    };
+    auto fetch_sfa = [&](int tile) { return fetch_sf(g_sfa, tile, v.stride_sfa, sfa_col, v.rows_in, v.sfa_range); };
+    auto fetch_sfb = [&](int tile) { return fetch_sf(g_sfb, tile, v.stride_sfb, sfb_col, v.cols_in, v.sfb_range); };
     // 4x4 byte transpose in each lane quad (lane 4 q + e: [row r of fragment e] -> [repeat e]): swap with e ^ 1, then e ^ 2.
     const unsigned int sf_q = static_cast<unsigned int>(lane_id % 4);
     const unsigned int sf_sel1 = (sf_q & 1) ? 0x03070105u : 0x06020400u;
@@ -955,6 +1014,11 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
     constexpr int SRC_CHUNKS = 4;
     constexpr int CHUNK_ITERS = OUT_ITERS / SRC_CHUNKS;
     static_assert(OUT_ITERS % SRC_CHUNKS == 0);
+    // Each lane owns the same four columns in every epilogue iteration. A 2 GiB offset drops a
+    // whole packet outside the checked tile range. The final one to three columns are copied below.
+    constexpr int OOB_C = (1u << 31) / sizeof(D_C);
+    const int packet_col = (output_thread_id * VEC_OUT) % T::B_N;
+    const int dst_col = packet_col + VEC_OUT <= v.cols_in ? packet_col : OOB_C;
     auto copy_output_half = [&](int half_tile_m) {
         if (!has_src) {
             out_vec_t value[OUT_ITERS];
@@ -964,23 +1028,35 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_tn_k_grouped_tile(const tile_vie
             });
             opus::static_for<OUT_ITERS>([&](auto i) {
                 const int linear = output_thread_id * VEC_OUT + decltype(i)::value * T::BLOCK_SIZE * VEC_OUT;
-                const int r = linear / T::B_N + half_tile_m * T::HALF_B_M, c = linear % T::B_N;
-                store<VEC_OUT>(g_c, value[i.value], r * v.stride_c + c, 0, opus::number<C_AUX>{});
+                const int r = linear / T::B_N + half_tile_m * T::HALF_B_M;
+                store<VEC_OUT>(g_c, value[i.value], r * v.stride_c + dst_col, 0, opus::number<C_AUX>{});
             });
         } else {
             opus::static_for<SRC_CHUNKS>([&](auto ch) {
                 out_vec_t src[CHUNK_ITERS];
                 opus::static_for<CHUNK_ITERS>([&](auto i) {
                     const int linear = output_thread_id * VEC_OUT + (ch.value * CHUNK_ITERS + i.value) * T::BLOCK_SIZE * VEC_OUT;
-                    const int r = linear / T::B_N + half_tile_m * T::HALF_B_M, c = linear % T::B_N;
-                    src[i.value] = load<VEC_OUT>(g_src, r * v.stride_c + c);
+                    const int r = linear / T::B_N + half_tile_m * T::HALF_B_M;
+                    src[i.value] = load<VEC_OUT>(g_src, r * v.stride_c + dst_col);
                 });
                 opus::static_for<CHUNK_ITERS>([&](auto i) {
                     const int linear = output_thread_id * VEC_OUT + (ch.value * CHUNK_ITERS + i.value) * T::BLOCK_SIZE * VEC_OUT;
                     const int r = linear / T::B_N + half_tile_m * T::HALF_B_M, c = linear % T::B_N;
                     const auto value = load<VEC_OUT>(s_c, (linear / T::B_N) * c_lds_stride + c);
-                    store<VEC_OUT>(g_c, value + src[i.value], r * v.stride_c + c, 0, opus::number<C_AUX>{});
+                    store<VEC_OUT>(g_c, value + src[i.value], r * v.stride_c + dst_col, 0, opus::number<C_AUX>{});
                 });
+            });
+        }
+        const int tail = v.cols_in % VEC_OUT;
+        if (tail) {
+            const int lane_col = output_thread_id % VEC_OUT;
+            const int c = v.cols_in - tail + lane_col;
+            const int dst = lane_col < tail ? c : OOB_C;
+            opus::static_for<T::HALF_B_M * VEC_OUT / T::BLOCK_SIZE>([&](auto it) {
+                const int i = output_thread_id / VEC_OUT + it.value * (T::BLOCK_SIZE / VEC_OUT);
+                const int offset = (i + half_tile_m * T::HALF_B_M) * v.stride_c + dst;
+                const auto value = load<1>(s_c, i * c_lds_stride + c);
+                store<1>(g_c, has_src ? value + load<1>(g_src, offset) : value, offset, 0, number<C_AUX>{});
             });
         }
     };
@@ -1012,7 +1088,7 @@ gemm_a4w4_mxfp4_tn_k_grouped_body(const opus_gemm_a4w4_k_grouped_kargs_gfx950& k
     using T = opus::remove_cvref_t<Traits>;
     using D_C = typename T::D_C;
     const int wgid = opus::block_id_x();
-    const int num_tiles_n = kargs.n / T::B_N;
+    const int num_tiles_n = ceil_div(kargs.n, T::B_N);
     const int tiles_m = ceil_div(kargs.m, T::B_M);
     const int item = wgid / (tiles_m * num_tiles_n);
     int m_tile, n_tile;
@@ -1025,33 +1101,39 @@ gemm_a4w4_mxfp4_tn_k_grouped_body(const opus_gemm_a4w4_k_grouped_kargs_gfx950& k
     const int loops = k_rows > 0 ? ceil_div(k_rows, T::B_K) : 1;
     const long long k_row0 = c_tile.k_row0;
     auto bytes = [](const void* p) { return reinterpret_cast<const char*>(p); };
-    auto range = [](int n) { return __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(n, 0))); };
+    // End at the last valid byte, including for slices with row gaps and no trailing storage.
+    auto range = [](int rows, int stride, int bytes) {
+        return __builtin_amdgcn_readfirstlane(static_cast<unsigned>(rows ? (rows - 1) * stride + bytes : 0));
+    };
 
     tile_view_t v;
+    v.rows_in = min(T::B_M, kargs.m - row);
+    v.cols_in = min(T::B_N, kargs.n - col);
     // A / B / scales: from the segment's first row and the tile's first column; rows past the segment read 0.
     v.a = bytes(kargs.ptr_a) + k_row0 * kargs.stride_a + row / 2;
-    v.a_range = range(k_rows * kargs.stride_a - row / 2);
+    v.a_range = range(k_rows, kargs.stride_a, (v.rows_in + 1) / 2);
     v.b = bytes(kargs.ptr_b) + k_row0 * kargs.stride_b + col / 2;
-    v.b_range = range(k_rows * kargs.stride_b - col / 2);
+    v.b_range = range(k_rows, kargs.stride_b, (v.cols_in + 1) / 2);
     const int k_groups = ceil_div(k_rows, T::GROUP_K);
     const long long sf_row0 = k_row0 / T::GROUP_K;
     v.sfa = bytes(kargs.ptr_sfa) + sf_row0 * kargs.stride_sfa + row;
-    v.sfa_range = range(k_groups * kargs.stride_sfa - row);
+    v.sfa_range = range(k_groups, kargs.stride_sfa, v.rows_in);
     v.sfb = bytes(kargs.ptr_sfb) + sf_row0 * kargs.stride_sfb + col;
-    v.sfb_range = range(k_groups * kargs.stride_sfb - col);
+    v.sfb_range = range(k_groups, kargs.stride_sfb, v.cols_in);
 
     // C: the tile of group `group`.
     const long long c_ofs = c_tile.group * kargs.stride_c_group + static_cast<long long>(row) * kargs.stride_c + col;
     D_C* const c = reinterpret_cast<D_C*>(kargs.ptr_c) + c_ofs;
     v.c = c;
     v.c_range = __builtin_amdgcn_readfirstlane(
-        static_cast<unsigned>(((T::B_M - 1) * kargs.stride_c + T::B_N) * sizeof(D_C)));
+        static_cast<unsigned>(((v.rows_in - 1) * kargs.stride_c + v.cols_in) * sizeof(D_C)));
 
     v.stride_a = kargs.stride_a;
     v.stride_b = kargs.stride_b;
     v.stride_sfa = kargs.stride_sfa;
     v.stride_sfb = kargs.stride_sfb;
     v.stride_c = kargs.stride_c;
+    v.k_rows = k_rows;
     v.loops = loops;
 
     // Segment 0 adds src (none: 0), later segments add C itself, in turn order.
@@ -1067,6 +1149,9 @@ gemm_a4w4_mxfp4_tn_k_grouped_body(const opus_gemm_a4w4_k_grouped_kargs_gfx950& k
     __shared__ __attribute__((aligned(16))) char smem_ab[T::SMEM_A_BYTES + T::SMEM_B_BYTES];
     __shared__ char smem_sfa[T::SCALE_PANEL_BUFFERS * T::SFA_PANEL_BYTES];
     __shared__ char smem_sfb[T::SCALE_PANEL_BUFFERS * T::SFB_PANEL_BYTES];
-    opus_mxfp4_tn::gemm_a4w4_mxfp4_tn_k_grouped_tile<T>(v, smem_ab, smem_sfa, smem_sfb);
+    if (__builtin_expect(v.rows_in == T::B_M && v.cols_in == T::B_N, 1))
+        gemm_a4w4_mxfp4_tn_k_grouped_tile<T, false>(v, smem_ab, smem_sfa, smem_sfb);
+    else
+        gemm_a4w4_mxfp4_tn_k_grouped_tile<T, true>(v, smem_ab, smem_sfa, smem_sfb);
 }
 #endif // gfx950 device

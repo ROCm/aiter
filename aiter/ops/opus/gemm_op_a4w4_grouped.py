@@ -4,16 +4,17 @@
 
     k_grouped_mxfp4_gemm_tn_contiguous(a, a_scale, b, b_scale, d, grouped_layout, c=None)
         d[g] = (c[g] +) (a * a_scale)[rows of g].T @ (b * b_scale)[rows of g]
-        a [R, M/2], a_scale [R/32, M], b [R, N/2], b_scale [R/32, N], d [G, M, N] fp32
+        a [R, ceil(M/2)], a_scale [R/32, M], b [R, ceil(N/2)], b_scale [R/32, N], d [G, M, N] fp32
 
 Operands as a training step produces them, nothing shuffled:
     a / b       fp4x2 (uint8 or float4_e2m1fn_x2), stored by rows: byte m // 2 of row r holds the fp4 (e2m1)
-                elements of columns m (low nibble, m even) and m + 1 (high nibble). Row pitch: a multiple of 16
-                bytes; M and N multiples of 256.
+                elements of columns m (low nibble, m even) and m + 1 (high nibble). For an odd width, only
+                the low nibble of the last byte belongs to the matrix.
     a_scale /   E8M0 (uint8 or float8_e8m0fnu), 32x1 along the rows (the contraction): scale[r // 32, m] is the
     b_scale     power of two of rows 32 (r // 32) .. + 31 of column m. A scale block never crosses a group
                 (groups start at multiples of 128 rows).
-    d           fp32 [G, M, N]; c: an fp32 source of d's shape, or d itself (in-place main_grad +=).
+    d           fp32 [G, M, N]. All groups share M and N. Only the token count K_g varies by group.
+                c is an fp32 source with d's shape and strides, or d itself (in-place main_grad +=).
     grouped_layout   int32 [G], rows of each group; group g takes the rows after the previous groups, each
                 rounded up to 128 rows, so sum(ceil(grouped_layout / 128) * 128) <= R (the K-grouped layout of
                 the bf16 / FP8 grouped GEMMs and of moe_sort's group_rows).
@@ -134,10 +135,9 @@ def _k_kid() -> int:
 
 @functools.cache
 def _seg_plan(
-    b_m: int, b_n: int, cu_num: int, rows: int, groups: int, m: int, n: int, ld: int
+    cu_num: int, rows: int, groups: int, tiles: int, ld: int
 ) -> tuple[int, int]:
     """(seg_len, workspace int32 entries) of one launch; seg_len 0: no split. ld: row pitch in bytes."""
-    tiles = (m // b_m) * (n // b_n)
     # 32-bit byte offsets within one segment of a / b (the launcher checks the same bound)
     cap = ((2**31 - 1) // ld - 128) // _GROUP_ALIGN * _GROUP_ALIGN
     seg = min(
@@ -147,7 +147,7 @@ def _seg_plan(
         ),
         cap,
     )
-    if rows <= seg:
+    if seg <= 0 or rows <= seg:
         return 0, 4 * groups
     return seg, 4 * (rows // seg + groups) + groups * tiles
 
@@ -164,8 +164,9 @@ def k_grouped_mxfp4_gemm_tn_contiguous(
     seg_len: int | None = None,
     check_layout: bool = False,
 ) -> None:
-    """d[g] = (c[g] +) (a * a_scale)[rows of g].T @ (b * b_scale)[rows of g]; a [R, M/2] / b [R, N/2] fp4x2 by
-    rows, a_scale [R/32, M] / b_scale [R/32, N] E8M0 (32x1 along the rows), d [G, M, N] fp32 (M, N % 256 == 0).
+    """d[g] = (c[g] +) (a * a_scale)[rows of g].T @ (b * b_scale)[rows of g].
+    a [R, ceil(M/2)] and b [R, ceil(N/2)] pack FP4 pairs by row. a_scale [R/32, M] and b_scale [R/32, N]
+    are E8M0 (32x1 along the rows). All groups share d's logical M and N, including odd widths.
 
     grouped_layout: int32 [G], rows of each group; group g takes the rows after the previous groups, each
     rounded up to 128 rows, so sum(ceil(grouped_layout / 128) * 128) <= R.
@@ -182,13 +183,12 @@ def k_grouped_mxfp4_gemm_tn_contiguous(
     cu_num = 1 if a.device.type == "meta" else _device_arch_and_cu(a.device)[1]
     rows, groups = a.shape[0], d.shape[0]
     ld = max(a.stride(0), b.stride(0), 1) if a.dim() == b.dim() == 2 else 1
-    plan_seg, ws_numel = _seg_plan(
-        k.B_M, k.B_N, cu_num, rows, groups, d.shape[1], d.shape[2], ld
-    )
+    m, n = d.shape[1:]
+    tiles = ((m + k.B_M - 1) // k.B_M) * ((n + k.B_N - 1) // k.B_N)
+    plan_seg, ws_numel = _seg_plan(cu_num, rows, groups, tiles, ld)
     if seg_len is None:
         seg_len = plan_seg
     else:
-        tiles = (d.shape[1] // k.B_M) * (d.shape[2] // k.B_N)
         full = rows // seg_len if seg_len > 0 else 0
         ws_numel = 4 * (full + groups) + (groups * tiles if full else 0)
     if check_layout and not _traced(grouped_layout):

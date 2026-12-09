@@ -7,11 +7,11 @@
     "-DOPUS_ENABLE_RUNTIME_QUERY=0"
   ],
   "device_clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project.git 49c41889681640665400cb01c9fbb4c0a024cde4)",
-  "hip_clang_path": "/home/yanfang/llvm-build-amdgpu-pin-op-dst/bin",
+  "hip_clang_path": "/root/workspace/llvm-project/build/bin",
   "hipcc": "/opt/rocm/bin/hipcc",
   "kernels": [
     {
-      "co_sha256": "c0a698e947dddd20087402b4201f5f919b6c5b5b7edf2d053e37beed98220b3e",
+      "co_sha256": "9be4b1282e261e0706a4eb7d1f5f328de4a02a3ce3ee3eccaa08323c9bcce05e",
       "device_flags": [
         "-ffast-math",
         "-fno-gpu-rdc",
@@ -26,7 +26,7 @@
       "kind": "k_grouped",
       "layout": "tn_f32",
       "offload_arch": "gfx950",
-      "sgpr_count": 88,
+      "sgpr_count": 98,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_mxfp4_k_grouped_256x256x256x256_2x2_16x16x128_32x1x32x1_tn_f32",

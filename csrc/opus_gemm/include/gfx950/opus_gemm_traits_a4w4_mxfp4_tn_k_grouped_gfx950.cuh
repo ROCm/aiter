@@ -4,8 +4,8 @@
 // Traits of the gfx950 MXFP4 K-grouped GEMM (weight gradient, TN) on the a4w4_mxfp4_nt pipeline: the K tile,
 // stages, scale panels and MFMA order of the MXFP4 NT GEMM (opus_gemm_traits_a4w4_mxfp4_nt_gfx950.cuh), with both
 // operands stored along the other axis:
-//   A   [R, M/2]   fp4x2 (e2m1), row-major: byte m / 2 of row r holds columns m (low nibble, m even) and m + 1
-//   B   [R, N/2]   fp4x2, the same
+//   A   [R, ceil(M/2)]   fp4x2 (e2m1), row-major: byte m / 2 of row r holds columns m (low nibble, m even) and m + 1
+//   B   [R, ceil(N/2)]   fp4x2, the same
 //   SFA [R/32, M]  E8M0, 32x1 along the rows (the contraction): one scale per 32 rows of a column
 //   SFB [R/32, N]  E8M0, the same
 //   C   [G, M, N]  fp32
@@ -21,7 +21,7 @@
 constexpr int OPUS_A4W4_K_GROUPED_ALIGN = 128;
 constexpr int OPUS_A4W4_K_GROUPED_SCALE_ROWS = 32;
 
-// Kernel arguments: C[g] = (src[g] +) A_g^T B_g, group g in rows of A [R][M/2] / B [R][N/2]; the segments of a
+// Kernel arguments: C[g] = (src[g] +) A_g^T B_g, group g in rows of A [R][ceil(M/2)] / B [R][ceil(N/2)]; the segments of a
 // tile add in order through turn (bit-reproducible); table from the plan kernel. Scales 32x1 along the rows:
 // [R/32][M / N].
 struct opus_gemm_a4w4_k_grouped_kargs_gfx950 {
