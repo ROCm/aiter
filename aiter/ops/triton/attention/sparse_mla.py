@@ -506,6 +506,7 @@ def _k3_no_sink(num_heads, device):
 
 _K3_LAZY_TH = 8.0
 _K3_Q_IN_KERNEL = True
+_K3_RED_SPLIT_D = 1
 
 
 @functools.cache
@@ -528,9 +529,9 @@ def _k3_splits(row_programs, row_tiles):
 
 
 def _k3_plan(num_queries, num_heads, row_tiles):
-    """(BLOCK_H, KV split count) of a launch."""
+    """(BLOCK_H, KV split count, warps) of a launch."""
     block_h = 16 if num_heads <= 16 or (num_heads <= 32 and num_queries <= 8) else 32
-    return block_h, _k3_splits(num_queries * -(-num_heads // block_h), row_tiles)
+    return block_h, _k3_splits(num_queries * -(-num_heads // block_h), row_tiles), 1
 
 
 def _forward_k3_640(
@@ -629,7 +630,7 @@ def _forward_k3_640(
     if keys_per_row is None:
         keys_per_row = -(-kv_indices.shape[0] // max(1, num_queries))
     row_tiles = max(0, int(keys_per_row)) // block_k
-    block_h, plan_splits = _k3_plan(num_queries, num_heads, row_tiles)
+    block_h, plan_splits, num_warps = _k3_plan(num_queries, num_heads, row_tiles)
     heads_blocks = -(-num_heads // block_h)
     h_padded = heads_blocks * block_h
     if kv_splits is None:
@@ -689,7 +690,7 @@ def _forward_k3_640(
         LAZY_TH=_K3_LAZY_TH,
         IDENT_ROWS=blk_rows == block_size,
         REQ_TOPK=req_topk is not None,
-        num_warps=1,
+        num_warps=num_warps,
         q_pe_ptr=q_pe,
         qpe_stride_t=0 if q_pe is None else q_pe.stride(0),
         qpe_stride_h=0 if q_pe is None else q_pe.stride(1),
@@ -701,7 +702,8 @@ def _forward_k3_640(
         return (out, lse) if return_lse else out
     if skip_reduce:
         return part_acc[:, :kv_splits], part_m[:, :kv_splits], part_l[:, :kv_splits]
-    _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads)](
+    red_d = nope // _K3_RED_SPLIT_D
+    _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, _K3_RED_SPLIT_D)](
         part_m,
         part_l,
         part_acc,
@@ -719,14 +721,14 @@ def _forward_k3_640(
         nope,
         s_pad,
         BLOCK_H=1,
-        BLOCK_D=nope,
+        BLOCK_D=red_d,
         BLOCK_K=block_k,
         HAS_EXTRA=False,
         lse_ptr=lse,
         HAS_LSE=return_lse,
         ALL_SPLITS=True,
         live_splits=kv_splits,
-        num_warps=4 if s_pad >= 16 else 1,
+        num_warps=max(1, min(4 if s_pad >= 16 else 1, red_d // 32)),
         waves_per_eu=4,
     )
     return (out, lse) if return_lse else out

@@ -24,14 +24,23 @@ def _slot_layout(block_k, num_warps, split, cga):
     )
 
 
+@gluon.constexpr_function
+def _warp_bases(num_warps, replicate):
+    """WMMA warp bases: every warp the whole tile, or one 16-column block each."""
+    return [[0, 0] if replicate else [0, 1 << i] for i in range(num_warps.bit_length() - 1)]
+
+
 @gluon.jit
-def _pv_scale_table(tbuf, sc_tab, ks_shared: gl.constexpr, BLOCK_K: gl.constexpr):
+def _pv_scale_table(
+    tbuf, sc_tab, ks_shared: gl.constexpr, BLOCK_K: gl.constexpr, NW: gl.constexpr
+):
     """sc_tab[j, k] = bf16 2^(e[k, j] - 127) for the tile's keys.
 
     One key per lane reads its record's scale dwords (bytes 576..591, dword w =
     [e_2w, e_2w, e_2w+1, e_2w+1]) and stores eight bf16 values (bits e << 7), so
     PV reads each block's scale vector already packed for v_pk_mul_bf16."""
-    KS_LANE: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [1, 1], [1, 0])
+    # More warps split the keys
+    KS_LANE: gl.constexpr = gl.BlockedLayout([1, 4 // NW], [32 // NW, NW], [NW, 1], [1, 0])
     d = tbuf.reinterpret(gl.int32, [BLOCK_K, 32], ks_shared).slice(16, 4, 1)
     d = d.load(KS_LANE)
     v = gl.reshape(gl.join((d & 0xFF) << 7, (d >> 9) & 0x7F80), [BLOCK_K, 8])
@@ -42,17 +51,22 @@ def _pv_scale_table(tbuf, sc_tab, ks_shared: gl.constexpr, BLOCK_K: gl.constexpr
 @gluon.jit
 def _pv(acc, p_bf, kbuf, v, sc_tab, P_L: gl.constexpr, V_L: gl.constexpr):
     """acc[J] += (P * 2^(e_J - 127)) @ V[:, 64J:64J+64] for the eight 64-column
-    blocks; block J+1's V read is in flight while block J computes. ``v`` is
-    block 0, already read."""
+    blocks. Block J+1's V is read, converted and its P scaled after block J's
+    WMMAs are issued, so the conversion runs in their shadow. ``v`` is block 0,
+    already read."""
+    NK: gl.constexpr = kbuf.shape[0]
+    vb = v.to(gl.bfloat16)
+    pa = p_bf * sc_tab.index(0).reshape([NK]).load(gl.SliceLayout(0, P_L))[None, :]
     for J in gl.static_range(8):
-        s = sc_tab.index(J).reshape([kbuf.shape[0]]).load(gl.SliceLayout(0, P_L))
         if J < 7:
             v_next = kbuf.slice(64 * (J + 1), 64, dim=1).load(V_L)
+            s_next = sc_tab.index(J + 1).reshape([NK]).load(gl.SliceLayout(0, P_L))
             gl.amd.hint.sched_barrier()
-        pv = gl.amd.gfx1250.wmma(p_bf * s[None, :], v.to(gl.bfloat16), acc[J])
+        pv = gl.amd.gfx1250.wmma(pa, vb, acc[J])
         acc = acc[:J] + (pv,) + acc[J + 1 :]
         if J < 7:
-            v = v_next
+            vb = v_next.to(gl.bfloat16)
+            pa = p_bf * s_next[None, :]
     return acc
 
 
@@ -75,7 +89,9 @@ def _slot_rows(
     scalar chain per slot."""
     BLOCK_K: gl.constexpr = slot_buf.shape[1]
     if LANE_MAP:
-        layout: gl.constexpr = gl.BlockedLayout([BLOCK_K // 32], [32], [1], [0])
+        layout: gl.constexpr = gl.BlockedLayout(
+            [BLOCK_K // 32], [32], [gl.num_warps()], [0]
+        )
     else:
         layout: gl.constexpr = ROW_LAYOUT
     slot = slot_buf.reshape([BLOCK_K]).load(layout).to(gl.uint32, bitcast=True)
@@ -89,7 +105,9 @@ def _slot_rows(
 @gluon.jit
 def _req_lookup(slot_buf, bt_row, max_blocks, BS: gl.constexpr):
     BLOCK_K: gl.constexpr = slot_buf.shape[1]
-    pos = slot_buf.reshape([BLOCK_K]).load(gl.BlockedLayout([1], [32], [1], [0]))
+    pos = slot_buf.reshape([BLOCK_K]).load(
+        gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
+    )
     blk = pos >> (BS.bit_length() - 1)
     ok = (pos >= 0) & (blk < max_blocks)
     return pos, gl.amd.cdna4.buffer_load(bt_row, blk, mask=ok, other=0)
@@ -119,7 +137,7 @@ def _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs):
 def _q_load(nope_row, pe_row, h0, stride_h, pe_stride_h, H: gl.constexpr, BLOCK_H: gl.constexpr):
     """bf16 Q as nine [BLOCK_H, 64] groups (eight NoPE, one RoPE), issued early."""
     G_L: gl.constexpr = gl.BlockedLayout(
-        [1, 2 * BLOCK_H], [BLOCK_H, 32 // BLOCK_H], [1, 1], [1, 0]
+        [1, 2 * BLOCK_H], [BLOCK_H, 32 // BLOCK_H], [1, gl.num_warps()], [1, 0]
     )
     h = h0 + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, G_L))
     c = gl.arange(0, 64, layout=gl.SliceLayout(0, G_L))
@@ -232,7 +250,14 @@ def _pa_decode_sparse_fp8(
     online softmax with lazy rescaling, PV straight from the fp8 tile. With
     KV_SPLITS > 1 every split, idle ones too, writes (m, l, acc) partials.
     """
-    gl.static_assert(num_warps == 1 and BLOCK_K == 32 and NBUF >= 3)
+    gl.static_assert(BLOCK_K == 32 and NBUF >= 3)
+    gl.static_assert(num_warps == 1 or num_warps == 2 or num_warps == 4)
+    NW: gl.constexpr = num_warps
+    # More warps split PV's output columns (16 per warp in each 64-wide block);
+    # each warp gathers its share of a tile's rows and runs the same QK and
+    # softmax as the others, so the bits do not depend on the warp count.
+    WB_REP: gl.constexpr = _warp_bases(NW, True)
+    WB_N: gl.constexpr = _warp_bases(NW, False)
     gl.static_assert(BLOCK_H == 16 or BLOCK_H == 32)
     NOPE: gl.constexpr = 512
     ROPE: gl.constexpr = 64
@@ -240,18 +265,20 @@ def _pa_decode_sparse_fp8(
     LOG2E: gl.constexpr = 1.4426950408889634
     NSLOT: gl.constexpr = 8 if REQ_TOPK else 4  # REQ_TOPK fetches one more ahead
 
-    QK_L: gl.constexpr = gl.amd.AMDWMMALayout(3, True, [], instr_shape=[16, 16, 128])
+    QK_L: gl.constexpr = gl.amd.AMDWMMALayout(
+        3, True, WB_REP, instr_shape=[16, 16, 128]
+    )
     Q_L: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=QK_L, k_width=16)
     K_L: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=QK_L, k_width=16)
     QS_L: gl.constexpr = gl.amd.gfx1250.get_wmma_scale_layout(Q_L, [BLOCK_H, 4], 32)
     KS_L: gl.constexpr = gl.amd.gfx1250.get_wmma_scale_layout(K_L, [BLOCK_K, 4], 32)
-    PV_L: gl.constexpr = gl.amd.AMDWMMALayout(3, True, [], instr_shape=[16, 16, 32])
+    PV_L: gl.constexpr = gl.amd.AMDWMMALayout(3, True, WB_N, instr_shape=[16, 16, 32])
     P_L: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=PV_L, k_width=8)
     V_L: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=PV_L, k_width=8)
-    SLOT_L: gl.constexpr = _slot_layout(BLOCK_K, 1, 1, [])
+    SLOT_L: gl.constexpr = _slot_layout(BLOCK_K, NW, NW, [])
     COL_L: gl.constexpr = gl.SliceLayout(0, QK_L)
     ROW_L: gl.constexpr = gl.SliceLayout(1, QK_L)
-    OUT_L: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [1, 1], [1, 0])
+    OUT_L: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [1, NW], [1, 0])
     OROW_L: gl.constexpr = gl.SliceLayout(1, OUT_L)
 
     # [rows, width] row-major, 16 elements of pad per row
@@ -353,6 +380,8 @@ def _pa_decode_sparse_fp8(
     for j in gl.static_range(NBUF + REQ_TOPK):
         tdm.async_load(slot_desc, [0, (tile_start + j) * BLOCK_K], slot_bufs.index(j))
     tdm.async_wait(0)
+    if NW > 1:  # every warp's share of the slot (and packed Q) loads
+        gl.barrier()
     LANE_MAP: gl.constexpr = BLOCK_H == 16 and KV_SPLITS == 1
     pends = ()
     if REQ_TOPK:  # every first lookup in flight before the first is used
@@ -376,6 +405,8 @@ def _pa_decode_sparse_fp8(
 
     if Q_BF16:  # quantize Q here, under the first gathers: no pack launch
         _q_pack(q_in, q_smem, qt_smem, BLOCK_H)
+        if NW > 1:
+            gl.barrier()
     qs_smem = qt_smem.reinterpret(dtype=gl.uint8).slice(ROPE, 32, dim=1)
     rope_q = gl.arange(0, TAIL, layout=gl.SliceLayout(0, Q_L)) < ROPE
     q_r = gl.where(rope_q[None, :], qt_smem.load(Q_L), 0.0)
@@ -405,6 +436,8 @@ def _pa_decode_sparse_fp8(
     for i in range(num_iters):
         # Everything but the newest gather is done: tile i and slots(i + NBUF - 1).
         tdm.async_wait(2)
+        if NW > 1:  # all shares of tile i landed; tile i - 1 and its table are free
+            gl.barrier()
         jn = i + NBUF - 1
         if REQ_TOPK:
             row = _req_rows(pend, max_blocks, blk_rows, MAIN_BLOCK_SIZE, SLOT_L)
@@ -445,7 +478,7 @@ def _pa_decode_sparse_fp8(
             in_range = (tile_start + i) * BLOCK_K + k_offs < kv_len
             s += gl.where(in_range, 0.0, float("-inf"))[None, :]
 
-        _pv_scale_table(tbuf, sc_tab, ks_shared, BLOCK_K)
+        _pv_scale_table(tbuf, sc_tab, ks_shared, BLOCK_K, NW)
         v0 = kbuf.slice(0, 64, dim=1).load(V_L)
         gl.amd.hint.sched_barrier()
 
@@ -464,6 +497,8 @@ def _pa_decode_sparse_fp8(
         p = gl.exp2(s - gl.where(row_live, m_use, float("inf"))[:, None])
         l_i = l_i + gl.sum(p, axis=1)
         p_bf = gl.convert_layout(p.to(gl.bfloat16), P_L)
+        if NW > 1:  # the scale table's other shares
+            gl.barrier()
         acc = _pv(acc, p_bf, kbuf, v0, sc_tab, P_L, V_L)
 
     tdm.async_wait(0)
@@ -488,6 +523,8 @@ def _pa_decode_sparse_fp8(
             o = o0 if J < 4 else o1
             o.slice(64 * (J % 4), 64, dim=1).store((acc[J] * inv).to(oty))
             if J % 4 == 3:
+                if NW > 1:
+                    gl.barrier()
                 tdm.async_store(out_desc, [h0, (NOPE // 2) * (J // 4)], o)
         tdm.async_wait(0)
         if HAS_LSE:
