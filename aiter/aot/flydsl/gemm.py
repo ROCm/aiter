@@ -229,17 +229,34 @@ def _a8w8_mxfp8_bpreshuffle(job: dict) -> None:
 def _a8w8_blockscale_mxscale_bpreshuffle(job: dict) -> None:
     """E8M0 block scales on (16, 16)-preshuffled weights, with the x_scale
     block ``x_block``: 1x128 (blockscale, column-major bytes of the same shape)
-    or 1x32 (group32/MX)."""
+    or 1x32 (group32/MX). With ``scales_preshuffled`` (a 1x32 8-wave row,
+    :func:`_variants`), both scales in ``shuffle_scale``'s 1-D layout: the
+    row's 8-wave kernel as another kernel (scale_preshuffled)."""
     if job.get("a_preshuffle"):
         _a8w8_blockscale_abpreshuffle(job)
         return
 
-    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+    from aiter.ops.gemm_op_a8w8 import (
+        gemm_a8w8_blockscale_bpreshuffle,
+        mxscale_bpreshuffle_8wave_kernel,
+    )
     from aiter.utility import dtypes
 
     m, n, k = job["m"], job["n"], job["k"]
-    rows, cols = _blocks(job["w_scale_block"], "128x128")
-    x_block = job["x_block"]
+    preshuffled = bool(job.get("scales_preshuffled"))
+    # The lookup at this M may name no 8-wave kernel (past its 32-bit
+    # indexing): the public GEMM refuses the layout there, so build none.
+    if preshuffled and not mxscale_bpreshuffle_8wave_kernel(m, n, k):
+        return
+    x, w = _empty(m, k, dtype=dtypes.fp8), _empty(n, k, dtype=dtypes.fp8)
+    if preshuffled:
+        pad = lambda rows: -(-rows // 256) * 256
+        x_scale = _empty(pad(m) * k // 32, dtype=dtypes.fp8_e8m0)
+        w_scale = _empty(pad(n) * k // 32, dtype=dtypes.fp8_e8m0)
+    else:
+        rows, cols = _blocks(job["w_scale_block"], "128x128")
+        x_scale = _empty(m, k // job["x_block"], dtype=dtypes.fp8_e8m0)
+        w_scale = _empty(-(-n // rows), k // cols, dtype=dtypes.fp8_e8m0)
     dtype = _dtype(job.get("outdtype", "bfloat16"))
     # Passing out= skips the routed op, whose fake would run under the dry run.
     out = (
@@ -248,12 +265,13 @@ def _a8w8_blockscale_mxscale_bpreshuffle(job: dict) -> None:
         else _empty(m, n, dtype=dtype)
     )
     gemm_a8w8_blockscale_bpreshuffle(
-        _empty(m, k, dtype=dtypes.fp8),
-        _empty(n, k, dtype=dtypes.fp8),
-        _empty(m, k // x_block, dtype=dtypes.fp8_e8m0),
-        _empty(-(-n // rows), k // cols, dtype=dtypes.fp8_e8m0),
+        x,
+        w,
+        x_scale,
+        w_scale,
         dtype=dtype,
         out=out,
+        scales_preshuffled=preshuffled,
     )
 
 
@@ -526,6 +544,13 @@ def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
     return jobs
 
 
+def _unsplit_8wave(kernel_name: str) -> bool:
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import parse_mxfp8_8wave_kernel_name
+
+    parsed = parse_mxfp8_8wave_kernel_name(kernel_name)
+    return parsed is not None and parsed["n_split"] == 1
+
+
 def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     """Caller-side choices a row leaves open: the x_scale block of an e8m0
     blockscale GEMM, which pairs with the weight's (1x128 blockscale with
@@ -534,7 +559,8 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     alike and whose FlyDSL kernels specialize on it, and the fused output
     quant of a batched GEMM. That entry runs FlyDSL at every row, ``flydsl``
     (one the table's own entry runs with FlyDSL) or not; any other row has
-    no variant."""
+    no variant. A 1x32 row of gfx950's unsplit 8-wave kernel also takes both
+    scales pre-shuffled (``scales_preshuffled``), another kernel of the row."""
     if table.caller is _batched_a8w8_mxscale_bpreshuffle:
         return ([{}] if flydsl else []) + [{"fused_quant": True}]
     if not flydsl:
@@ -546,7 +572,7 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
             # The same row serves generic BF16 layouts and FP16 output.
             return [{}, {"offset_scale": True}, {"outdtype": "float16"}]
     if table.caller is _a8w8_blockscale_mxscale_bpreshuffle:
-        _, cols = _blocks(job["w_scale_block"], "128x128")
+        rows, cols = _blocks(job["w_scale_block"], "128x128")
         dense = {"x_block": 128 if cols == 128 else 32}
         if cols == 128 and job["k"] == 128:
             from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
@@ -563,7 +589,10 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
                     {**dense, "a_preshuffle": True},
                     {**dense, "a_preshuffle": True, "outdtype": "float16"},
                 ]
-        return [dense]
+        variants = [dense]
+        if (rows, cols) == (1, 32) and _unsplit_8wave(job["kernel_name"]):
+            variants.append({"x_block": 32, "scales_preshuffled": True})
+        return variants
     if table.caller in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
         return [{"outdtype": f"torch.{name}"} for name in ("bfloat16", "float16")]
     return [{}]
@@ -689,6 +718,7 @@ def describe(job: dict) -> str:
             "w_scale_block",
             "x_block",
             "fused_quant",
+            "scales_preshuffled",
             "dtype",
             "outdtype",
             "padded_out",
