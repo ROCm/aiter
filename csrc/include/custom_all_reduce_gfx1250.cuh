@@ -2893,6 +2893,110 @@ __global__ void __launch_bounds__(512, 1) ag_gfx1250_lastdim(RankData* _dp,
 }
 
 // ---------------------------------------------------------------------------
+// gfx1250 all-to-all of row blocks (pull, 16-byte packs)
+// ---------------------------------------------------------------------------
+// Every rank's input is a [ngpus * rows, C] matrix in its registered buffer, at
+// the same byte offset src_off on every rank; row block j (rows j * rows ..
+// (j + 1) * rows - 1) is for rank j. This rank reads row block `rank` of every
+// rank p in place and writes it to
+//   kLastDim : result[row, p * C + c]   ([rows, ngpus * C], gather_last)
+//   !kLastDim: result[p * rows + row, c] ([ngpus * rows, C], all_to_all_single)
+// block_packs = rows * C * elem / 16 (one row block), row_packs = C * elem / 16.
+// The ag_gfx1250 protocol: start_sync once every rank has published its input,
+// end_sync once no peer still reads ours. In the main loop a thread loads its
+// kA2AUnroll1250 packs of every peer before it stores any (ngpus * unroll
+// remote loads in flight, held in registers); the tail, where the window runs
+// past the block, goes one pack at a time.
+constexpr int kA2AUnroll1250 = 4;
+// a 16-byte pack; a clang vector (not HIP's uint4 struct) so the per-thread
+// arrays below stay in registers
+using a2a_pack_t = uint32_t __attribute__((ext_vector_type(4)));
+
+template <int ngpus, bool kLastDim>
+DINLINE int a2a_dst_gfx1250(int k, int p, int block_packs, int row_packs)
+{
+    if constexpr(kLastDim)
+    {
+        const int y = k / row_packs;
+        return (y * ngpus + p) * row_packs + (k - y * row_packs);
+    }
+    else
+    {
+        return p * block_packs + k;
+    }
+}
+
+template <int ngpus, bool kLastDim>
+__global__ void __launch_bounds__(512, 1) a2a_gfx1250(RankData* _dp,
+                                                     RankSignals sg,
+                                                     Signal* self_sg,
+                                                     a2a_pack_t* __restrict__ result,
+                                                     int rank,
+                                                     int64_t src_off,
+                                                     int block_packs,
+                                                     int row_packs)
+{
+    constexpr int unroll = kA2AUnroll1250;
+    // peer i is rank (rank + i) % ngpus: staggered, so the ranks do not all
+    // read rank 0 first
+    const a2a_pack_t* ptrs[ngpus];
+#pragma unroll
+    for(int i = 0; i < ngpus; ++i)
+    {
+        ptrs[i] = reinterpret_cast<const a2a_pack_t*>(
+                      reinterpret_cast<const char*>(_dp->ptrs[(rank + i) % ngpus]) + src_off) +
+                  static_cast<int64_t>(rank) * block_packs;
+    }
+    start_sync<ngpus>(sg, self_sg, rank);
+
+    const int step   = blockDim.x;
+    const int stride = gridDim.x * step * unroll;
+    // idx < full: the whole window idx, idx + step, .. idx + (unroll - 1) * step
+    // is inside the block
+    const int full = block_packs - (unroll - 1) * step;
+    int idx        = blockIdx.x * step * unroll + threadIdx.x;
+    for(; idx < full; idx += stride)
+    {
+        a2a_pack_t v[ngpus][unroll];
+#pragma unroll
+        for(int i = 0; i < ngpus; ++i)
+#pragma unroll
+            for(int j = 0; j < unroll; ++j)
+                v[i][j] = ptrs[i][idx + j * step];
+        // keep every load ahead of the stores: without it the scheduler sinks
+        // each load to its store and the thread waits out one remote load at
+        // a time (a scheduling barrier, not a memory clobber: that one would
+        // put v in scratch)
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for(int i = 0; i < ngpus; ++i)
+#pragma unroll
+            for(int j = 0; j < unroll; ++j)
+                result[a2a_dst_gfx1250<ngpus, kLastDim>(
+                    idx + j * step, (rank + i) % ngpus, block_packs, row_packs)] = v[i][j];
+    }
+    // the tail: a window that runs past the block
+    for(; idx < block_packs; idx += stride)
+    {
+        for(int j = 0; j < unroll; ++j)
+        {
+            const int k = idx + j * step;
+            if(k >= block_packs)
+                break;
+            a2a_pack_t w[ngpus];
+#pragma unroll
+            for(int i = 0; i < ngpus; ++i)
+                w[i] = ptrs[i][k];
+#pragma unroll
+            for(int i = 0; i < ngpus; ++i)
+                result[a2a_dst_gfx1250<ngpus, kLastDim>(
+                    k, (rank + i) % ngpus, block_packs, row_packs)] = w[i];
+        }
+    }
+    end_sync<ngpus, true>(sg, self_sg, rank);
+}
+
+// ---------------------------------------------------------------------------
 // gfx1250 bandwidth test kernel
 // ---------------------------------------------------------------------------
 template <typename T, int unroll>
@@ -3976,6 +4080,60 @@ public:
             input_ptrs, sg_, self_sg_, output, rank_, size, static_cast<int>(last_dim_size))
         DISPATCH_AG_NGPUS_1250(world_size_, LAUNCH_AG_LAST);
 #undef LAUNCH_AG_LAST
+    }
+
+    // All-to-all of row blocks (a2a_gfx1250). `input` is a registered buffer
+    // (or one recorded by the graph being captured) and the matrix starts
+    // src_off bytes into it, at the same offset on every rank; block_bytes is
+    // one row block (rows * row_bytes). The output is indexed with int per
+    // 16-byte pack, so world_size * block_bytes / 16 must fit int32.
+    void all_to_all(hipStream_t stream,
+                    void* input,
+                    int64_t src_off,
+                    void* output,
+                    int64_t block_bytes,
+                    int64_t row_bytes,
+                    bool last_dim)
+    {
+        if(block_bytes <= 0 || row_bytes <= 0 || block_bytes % row_bytes != 0)
+            throw std::runtime_error("gfx1250 all_to_all: bad block / row size");
+        if(block_bytes % 16 != 0 || row_bytes % 16 != 0 || src_off % 16 != 0 ||
+           reinterpret_cast<uintptr_t>(output) % 16 != 0)
+            throw std::runtime_error(
+                "gfx1250 all_to_all: rows, the input offset and the output must be "
+                "16-byte aligned");
+        const int64_t packs = block_bytes / 16;
+        if(packs * world_size_ > std::numeric_limits<int>::max())
+            throw std::runtime_error("gfx1250 all_to_all: output of " +
+                                     std::to_string(packs * world_size_) +
+                                     " 16-byte packs exceeds the int32 index range");
+        const int block_packs = static_cast<int>(packs);
+        const int row_packs   = static_cast<int>(row_bytes / 16);
+        RankData* input_ptrs  = get_buffer_RD(stream, input);
+
+        constexpr int threads = 512;
+        constexpr int unroll  = kA2AUnroll1250;
+        // one block a CU at most; every rank launches the same count (the
+        // start / end flags are per block index)
+        const int blocks = std::max(
+            1,
+            std::min({kMaxBlocks,
+                      cu_count(),
+                      (block_packs + threads * unroll - 1) / (threads * unroll)}));
+        a2a_pack_t* out = reinterpret_cast<a2a_pack_t*>(output);
+#define LAUNCH_A2A(NG)                                                           \
+        {                                                                        \
+            if(last_dim)                                                         \
+                a2a_gfx1250<NG, true><<<blocks, threads, 0, stream>>>(           \
+                    input_ptrs, sg_, self_sg_, out, rank_, src_off, block_packs, \
+                    row_packs);                                                  \
+            else                                                                 \
+                a2a_gfx1250<NG, false><<<blocks, threads, 0, stream>>>(          \
+                    input_ptrs, sg_, self_sg_, out, rank_, src_off, block_packs, \
+                    row_packs);                                                  \
+        }
+        DISPATCH_NGPUS_1250(world_size_, LAUNCH_A2A);
+#undef LAUNCH_A2A
     }
 
     template <typename T, int unroll>

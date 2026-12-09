@@ -1,0 +1,367 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Equal-split all-to-all on the copy engines (SDMA), gfx1250.
+
+``torch.distributed.all_to_all_single`` semantics on a fixed pair of buffers:
+a rank's input is ``world`` equal chunks, chunk j going to rank j; its output is
+``world`` chunks, chunk i the one rank i sent it. No CU moves the bytes: a
+one-workgroup kernel posts the puts on MORI's SDMA queues (``SdmaComm``,
+``num_queues`` per peer, each chunk split across them), a second one waits for
+every peer's puts to land. The rank's own chunk is a same-device copy, by
+default a CU copy (``own_copy="cu"``: ~20 us for 47 MiB, overlapping the SDMA
+transfers). ``own_copy="sdma"`` uses ``hipMemcpyAsync`` of kind
+``hipMemcpyDeviceToDeviceNoCU`` instead, but on gfx1250 that copy next to
+``num_queues >= 4`` MORI queues stalls the puts for ~2.5 ms a call (measured:
+121 us -> 2626 us at 47 MiB chunks); with one queue it costs ~20 us more than
+the CU copy.
+
+Everything a call needs between launches (its epoch, the per-(peer, queue)
+signal counts it has consumed, the peers' ready flags) lives on the device, so
+the calls can be captured in a CUDA/HIP graph -- which RCCL's all_to_all_single
+cannot be on gfx1250 (the reason ATOM's DP lm_head gathers the full logits
+instead of exchanging them).
+
+Contract (as MORI's SdmaAllGatherOp): construction is collective; every rank
+makes the same calls in the same order with the same chunk size; when a rank
+calls again it is done reading its previous output. The post kernel stores
+"ready for epoch e" into every peer and writes into a peer only once that peer
+has said the same, so a late reader is never overwritten.
+
+No ``from __future__ import annotations`` here: FlyDSL reads the kernels'
+``fx.Int64`` annotations as objects; as strings they become 32-bit arguments.
+"""
+
+import ctypes
+import functools
+
+import torch
+import torch.distributed as dist
+
+from .communication import SdmaComm, sdma_bitcode
+
+_HIP_MEMCPY_D2D_NO_CU = 1024  # hipMemcpyDeviceToDeviceNoCU (hip/driver_types.h)
+_ALIGN = 256  # every chunk starts 256-byte aligned in the send / recv regions
+_PART_ALIGN = 16  # SDMA linear copies: 16-byte granules
+_BLOCK = 64  # threads of the two kernels; thread p serves peer p
+_SPIN_LIMIT = 1 << 26  # polls before a wait gives up (s_sleep 1 apiece: seconds)
+
+# ctrl region, int32 words
+_EPOCH = 0  # last epoch this rank posted
+_FAULT = 1  # nonzero: a spin gave up (the call's output is invalid)
+_READY = 16  # [world]: READY[p] = the last epoch peer p declared itself ready for
+# then EXPECT[world][nq]: the signal count consumed so far from (peer, queue)
+
+
+def _round_up(x: int, a: int) -> int:
+    return -(-int(x) // a) * a
+
+
+@functools.cache
+def _hip():
+    lib = ctypes.CDLL("libamdhip64.so")
+    lib.hipMemcpyAsync.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.hipMemcpyAsync.restype = ctypes.c_int
+    return lib
+
+
+@functools.cache
+def _kernels(rank: int, world: int, nq: int):
+    """(post, wait) FlyDSL launchers for this rank; see the module docstring."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.compiler.extern_link import link_extern
+    from flydsl.expr import gpu, range_constexpr, rocdl
+    from flydsl.expr.extern import ffi
+    from flydsl.expr.typing import T
+
+    from .flydsl.kernels.mega_moe_tp.common import (
+        before,
+        bld,
+        g_ld_sys,
+        g_st_sys,
+        i32,
+        rsrc,
+    )
+
+    if world > _BLOCK:
+        raise ValueError(f"world={world} > {_BLOCK}")
+    bc = sdma_bitcode()
+    put_ptr = link_extern(
+        ffi(
+            "cco_sdma_put_ptr_rsig__thread",
+            ["uint64", "int32", "uint64", "uint64", "uint64", "int32"],
+            "int32",
+        ),
+        bitcode_path=bc,
+    )
+    sig_slot = link_extern(
+        ffi("cco_sdma_signal_slot", ["uint64", "int32", "int32"], "uint64"),
+        bitcode_path=bc,
+    )
+    tag = f"r{rank}_w{world}_q{nq}"
+
+    @flyc.jit
+    def spin_until(addr, target, fault):
+        # the u32 at addr reaches target (wrap-safe), or flag a fault after
+        # _SPIN_LIMIT polls (a poll count, as MORI's SdmaAllGatherOp: gfx1250
+        # has no s_memrealtime for a wall-clock deadline)
+        cur = g_ld_sys(addr)
+        polls = i32(0)
+        while before(cur, target) & (polls < i32(_SPIN_LIMIT)):
+            rocdl.s_sleep(1)
+            cur = g_ld_sys(addr)
+            polls = polls + i32(1)
+        if before(cur, target):
+            g_st_sys(fault, i32(1))
+
+    @flyc.kernel(name=f"aiter_sdma_a2a_post_{tag}", known_block_size=[_BLOCK, 1, 1])
+    def post_kernel(
+        dc: fx.Int64,
+        bases: fx.Int64,
+        base: fx.Int64,
+        off_send: fx.Int64,
+        off_recv: fx.Int64,
+        off_ctrl: fx.Int64,
+        chunk: fx.Int64,
+        part: fx.Int64,
+        live: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        ctrl = base + off_ctrl
+        fault = ctrl + fx.Int64(4 * _FAULT)
+        epoch = g_ld_sys(ctrl + fx.Int64(4 * _EPOCH)) + i32(1)
+        rpb = rsrc(bases)
+        if live == i32(1):  # noqa: SIM102 (each `if` is a device branch)
+            if tid < i32(world):  # noqa: SIM102 (each `if` is a device branch)
+                if tid != i32(rank):
+                    peer = fx.Int64(bld(rpb, tid * i32(8), 0, T.i64))
+                    # my receive region is free for this epoch: tell the peer
+                    g_st_sys(peer + off_ctrl + fx.Int64(4 * (_READY + rank)), epoch)
+                    # write into the peer only once it has said the same
+                    spin_until(
+                        ctrl + fx.Int64(4 * _READY) + fx.Int64(tid) * fx.Int64(4),
+                        epoch,
+                        fault,
+                    )
+                    # my chunk for the peer -> my slot of its receive region,
+                    # split over the queues (one poster per (peer, queue): MORI
+                    # loses remote signals of concurrent puts on one queue)
+                    src = base + off_send + chunk * fx.Int64(tid)
+                    dst = peer + off_recv + chunk * fx.Int64(rank)
+                    # the last queue takes the remainder; a list, not an `if`:
+                    # FlyDSL turns every `if` in a kernel into a device branch
+                    sizes = [part] * (nq - 1) + [chunk - part * fx.Int64(nq - 1)]
+                    for q in range_constexpr(nq):
+                        off = part * fx.Int64(q)
+                        put_ptr(dc, tid, dst + off, src + off, sizes[q], i32(q))
+        gpu.barrier()
+        if live == i32(1):  # noqa: SIM102 (each `if` is a device branch)
+            if tid == i32(0):
+                g_st_sys(ctrl + fx.Int64(4 * _EPOCH), epoch)
+
+    @flyc.kernel(name=f"aiter_sdma_a2a_wait_{tag}", known_block_size=[_BLOCK, 1, 1])
+    def wait_kernel(dc: fx.Int64, base: fx.Int64, off_ctrl: fx.Int64, live: fx.Int32):
+        tid = fx.Int32(gpu.thread_id("x"))
+        ctrl = base + off_ctrl
+        fault = ctrl + fx.Int64(4 * _FAULT)
+        if live == i32(1):  # noqa: SIM102 (each `if` is a device branch)
+            if tid < i32(world):  # noqa: SIM102 (each `if` is a device branch)
+                if tid != i32(rank):
+                    for q in range_constexpr(nq):
+                        word = _READY + world + q
+                        cnt = ctrl + (
+                            fx.Int64(word) + fx.Int64(tid) * fx.Int64(nq)
+                        ) * fx.Int64(4)
+                        want = g_ld_sys(cnt) + i32(
+                            1
+                        )  # one put per (peer, queue) a call
+                        spin_until(fx.Int64(sig_slot(dc, tid, i32(q))), want, fault)
+                        g_st_sys(cnt, want)
+        gpu.barrier()
+
+    @flyc.jit
+    def post(
+        dc: fx.Int64,
+        bases: fx.Int64,
+        base: fx.Int64,
+        off_send: fx.Int64,
+        off_recv: fx.Int64,
+        off_ctrl: fx.Int64,
+        chunk: fx.Int64,
+        part: fx.Int64,
+        live: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        post_kernel(
+            dc, bases, base, off_send, off_recv, off_ctrl, chunk, part, live
+        ).launch(grid=(1, 1, 1), block=[_BLOCK, 1, 1], stream=stream)
+
+    @flyc.jit
+    def wait(
+        dc: fx.Int64,
+        base: fx.Int64,
+        off_ctrl: fx.Int64,
+        live: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        wait_kernel(dc, base, off_ctrl, live).launch(
+            grid=(1, 1, 1), block=[_BLOCK, 1, 1], stream=stream
+        )
+
+    return flyc, fx, post, wait
+
+
+class SdmaAllToAll:
+    """Equal-split all-to-all of up to ``max_chunk_bytes`` per (rank, peer) over SDMA.
+
+    ``send_view`` / ``recv_view`` are views of the fixed regions: a producer can
+    write its input straight into ``send_view`` (no copy-in), and the output of
+    a call stays in ``recv_view`` until the next call. ``all_to_all(inp)`` copies
+    ``inp`` in first when it is not already the send view."""
+
+    def __init__(
+        self,
+        max_chunk_bytes: int,
+        *,
+        group=None,
+        num_queues: int = 4,
+        own_copy: str = "cu",
+        device=None,
+    ):
+        if own_copy not in ("cu", "sdma"):
+            raise ValueError(f"own_copy={own_copy!r}: 'cu' or 'sdma'")
+        self.own_copy = own_copy
+        self.comm = SdmaComm(group=group, num_queues=num_queues, device=device)
+        self.group = group
+        self.rank, self.world, self.nq = self.comm.rank, self.comm.world, num_queues
+        self.cap = _round_up(max_chunk_bytes, _ALIGN)
+        ctrl_words = _READY + self.world + self.world * num_queues
+        self.comm.reserve("send", self.world * self.cap)
+        self.comm.reserve("recv", self.world * self.cap)
+        self.comm.reserve("ctrl", _round_up(4 * ctrl_words, _ALIGN))
+        self.comm.commit()
+        self.ctrl = self.comm.view("ctrl", (ctrl_words,), torch.int32)
+        self.ctrl.zero_()
+        torch.cuda.synchronize(self.comm.device)
+        dist.barrier(group=group)  # every ctrl is zero before any peer stores into it
+        self._offs = (
+            self.comm.offset("send"),
+            self.comm.offset("recv"),
+            self.comm.offset("ctrl"),
+        )
+        flyc, fx, post, wait = _kernels(self.rank, self.world, num_queues)
+        self._fx = fx
+        stream = fx.Stream(torch.cuda.current_stream())
+        dc, bases, base = (
+            self.comm.dev_comm.ptr,
+            self.comm.bases.data_ptr(),
+            self.comm.base,
+        )
+        off_send, off_recv, off_ctrl = self._offs
+        # flyc.compile launches the kernel on its example arguments: live=0 makes
+        # that launch a no-op (a live one would post puts and bump the counters).
+        self._post = flyc.compile(
+            post,
+            dc,
+            bases,
+            base,
+            off_send,
+            off_recv,
+            off_ctrl,
+            _ALIGN,
+            _PART_ALIGN,
+            0,
+            stream,
+        )
+        self._wait = flyc.compile(wait, dc, base, off_ctrl, 0, stream)
+        torch.cuda.synchronize(self.comm.device)
+
+    # ---- buffers -------------------------------------------------------------
+    def send_view(self, shape, dtype: torch.dtype) -> torch.Tensor:
+        return self.comm.view("send", shape, dtype)
+
+    def recv_view(self, shape, dtype: torch.dtype) -> torch.Tensor:
+        return self.comm.view("recv", shape, dtype)
+
+    # ---- one call ------------------------------------------------------------
+    def _chunk_of(self, nbytes: int) -> int:
+        if nbytes % self.world:
+            raise ValueError(f"{nbytes} bytes do not split into {self.world} chunks")
+        chunk = nbytes // self.world
+        if chunk % _PART_ALIGN or chunk < _PART_ALIGN * self.nq or chunk > self.cap:
+            raise ValueError(
+                f"chunk of {chunk} B: needs a multiple of {_PART_ALIGN} B, at least "
+                f"{_PART_ALIGN * self.nq} B and at most {self.cap} B"
+            )
+        return chunk
+
+    def start(self, nbytes: int, stream=None) -> None:
+        """Enqueue the posts of one all-to-all of ``nbytes`` (the whole input) and
+        the own-chunk copy. The send region must hold the input in stream order."""
+        stream = stream or torch.cuda.current_stream()
+        chunk = self._chunk_of(nbytes)
+        part = chunk // self.nq // _PART_ALIGN * _PART_ALIGN
+        off_send, off_recv, off_ctrl = self._offs
+        c = self.comm
+        self._post(
+            c.dev_comm.ptr,
+            c.bases.data_ptr(),
+            c.base,
+            off_send,
+            off_recv,
+            off_ctrl,
+            chunk,
+            part,
+            1,
+            self._fx.Stream(stream),
+        )
+        own = self.rank * chunk
+        if self.own_copy == "cu":
+            with torch.cuda.stream(stream):
+                c.storage[off_recv + own : off_recv + own + chunk].copy_(
+                    c.storage[off_send + own : off_send + own + chunk]
+                )
+        else:
+            err = _hip().hipMemcpyAsync(
+                c.base + own + off_recv,
+                c.base + own + off_send,
+                chunk,
+                _HIP_MEMCPY_D2D_NO_CU,
+                ctypes.c_void_p(stream.cuda_stream),
+            )
+            if err:
+                raise RuntimeError(f"hipMemcpyAsync (own chunk) failed: {err}")
+
+    def wait(self, stream=None) -> None:
+        """Enqueue the wait for every peer's chunk of the last ``start``."""
+        stream = stream or torch.cuda.current_stream()
+        _, _, off_ctrl = self._offs
+        self._wait(
+            self.comm.dev_comm.ptr, self.comm.base, off_ctrl, 1, self._fx.Stream(stream)
+        )
+
+    def all_to_all(self, inp: torch.Tensor) -> torch.Tensor:
+        """``all_to_all_single`` of ``inp`` (contiguous, dim 0 split in ``world``
+        equal parts). Returns the receive view, valid until the next call."""
+        if not inp.is_contiguous():
+            raise ValueError("input must be contiguous")
+        send = self.send_view(inp.shape, inp.dtype)
+        if inp.data_ptr() != send.data_ptr():
+            send.copy_(inp)
+        self.start(inp.numel() * inp.element_size())
+        self.wait()
+        return self.recv_view(inp.shape, inp.dtype)
+
+    @property
+    def faulted(self) -> bool:
+        """A spin gave up (some peer never arrived): outputs since are invalid."""
+        return bool(self.ctrl[_FAULT].item())
+
+    def close(self) -> None:
+        self.comm.close()
