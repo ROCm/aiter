@@ -1772,7 +1772,8 @@ def _run_small_m_checks():
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         if get_gfx_runtime() in SMALL_M_ARCHS:
-            # The small-M policies are the only hgemm kernels on this arch.
+            # An arch with the small-M policies and no other hgemm tests here; one
+            # that gets them joins SUPPORTED_GFX and runs both below.
             torch.set_default_device("cuda")
             _run_small_m_checks()
             return
@@ -1959,7 +1960,7 @@ def main():
             )
         ],
     )
-    if get_gfx_runtime() == "gfx950" and dtypes.bf16 in args.dtype:
+    if get_gfx_runtime() in SMALL_M_ARCHS and dtypes.bf16 in args.dtype:
         _run_small_m_checks()
     check_band_rejects()
     check_hgemm_memory_options()

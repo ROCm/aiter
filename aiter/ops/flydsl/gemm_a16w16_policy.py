@@ -350,7 +350,9 @@ def get_flydsl_a16w16_configs(
     out_dtype: torch.dtype,
     has_bias: bool,
 ):
-    """Generate and validate the shape-aware policy catalog used by tuning."""
+    """Generate and validate the shape-aware policy catalog used by tuning: the
+    hgemm policies of this arch, and the small-M policies (gfx942, gfx950) after
+    them, whatever else the arch has."""
 
     if dtype not in (torch.float16, torch.bfloat16):
         return []
@@ -361,9 +363,18 @@ def get_flydsl_a16w16_configs(
         if dtype == out_dtype == torch.bfloat16
         else []
     )
-    if get_gfx_runtime() == "gfx942":
-        # gfx942 has only the small-M policies in this catalog.
-        return small_m_configs
+    return _hgemm_policy_configs(m, n, k, dtype, out_dtype, has_bias) + small_m_configs
+
+
+def _hgemm_policy_configs(
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    has_bias: bool,
+):
+    """The catalog of the hgemm policies of this arch, the small-M ones aside."""
     if get_gfx_runtime() == "gfx1250" and out_dtype == dtype:
         # Re-add the original gfx1250 FT/HT backend to the tuner race next to
         # TDM. Their split-K partials and K-tail handling differ, so each
@@ -503,5 +514,4 @@ def get_flydsl_a16w16_configs(
         + band_configs
         + ring_configs
         + ring_splitk_configs
-        + small_m_configs
     )
