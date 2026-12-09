@@ -91,7 +91,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: 0a1bfb2259f85db4167bfe1e52fb40c68e155cfc # ROCm/aiter#7789 source under validation
           fetch-depth: 0
 
       - name: Load reduced FFM Triton test suite
@@ -99,6 +99,7 @@ jobs:
           FFM_TEST_SOURCE_SHA: ${{ needs.test_source.outputs.sha }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${FFM_TEST_SOURCE_SHA}"
           if ! git cat-file -e "${FFM_TEST_SOURCE_SHA}^{commit}"; then
             git fetch --no-tags --refmap= origin "${FFM_TEST_SOURCE_SHA}"
           fi
