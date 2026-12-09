@@ -1056,8 +1056,7 @@ def compile_moe_gemm1(
                 block_scale = fxh.BlockScale(
                     lds.a.a_lds.ptr,
                     lds.a.a_scale_lds.ptr,
-                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-                    + expert_id * ((N // 128) * (K // 128)),
+                    fxh.expert_block_scales(p_w_scale, expert_id, N, K),
                     _gateup_scale_row,
                 )
 
@@ -1306,8 +1305,7 @@ def compile_moe_gemm1(
                 )
                 gate_blk = blk_n if const_expr(contiguous_n == 128) else blk_n >> 1
                 w_scale = fx.make_view(
-                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-                    + expert_id * (n_blocks * k_blocks),
+                    fxh.expert_block_scales(p_w_scale, expert_id, N, K),
                     fx.make_layout(n_blocks * k_blocks, 1),
                 )
                 scale_tab_a = fx.make_view(

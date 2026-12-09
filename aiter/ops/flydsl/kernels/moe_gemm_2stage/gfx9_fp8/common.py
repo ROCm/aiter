@@ -817,6 +817,13 @@ class BlockScale:
         self.n_block = n_block
 
 
+def expert_block_scales(p_w_scale, expert_id, N, K):
+    """Float32 pointer at an expert's [N // 128, K // 128] weight block scales."""
+    return fx.recast_iter(fx.Float32, _as_ptr(p_w_scale)) + expert_id * (
+        (N // BLOCK_SCALE_K) * (K // BLOCK_SCALE_K)
+    )
+
+
 def block_scale_lds_sizes(K, num_threads, prefetch_k=256):
     """LDS element counts block_quant_to_lds needs: (Float32 group scales,
     BFloat16 rounded row). The row has the margin of the split-K prefetch one
