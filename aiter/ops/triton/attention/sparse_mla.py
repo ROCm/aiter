@@ -506,7 +506,6 @@ def _k3_no_sink(num_heads, device):
 
 _K3_LAZY_TH = 8.0
 _K3_Q_IN_KERNEL = True
-_K3_RED_SPLIT_D = 1
 
 
 @functools.cache
@@ -529,9 +528,9 @@ def _k3_splits(row_programs, row_tiles):
 
 
 def _k3_plan(num_queries, num_heads, row_tiles):
-    """(BLOCK_H, KV split count, warps) of a launch."""
+    """(BLOCK_H, KV split count) of a launch."""
     block_h = 16 if num_heads <= 16 or (num_heads <= 32 and num_queries <= 8) else 32
-    return block_h, _k3_splits(num_queries * -(-num_heads // block_h), row_tiles), 1
+    return block_h, _k3_splits(num_queries * -(-num_heads // block_h), row_tiles)
 
 
 def _forward_k3_640(
@@ -630,11 +629,14 @@ def _forward_k3_640(
     if keys_per_row is None:
         keys_per_row = -(-kv_indices.shape[0] // max(1, num_queries))
     row_tiles = max(0, int(keys_per_row)) // block_k
-    block_h, plan_splits, num_warps = _k3_plan(num_queries, num_heads, row_tiles)
+    block_h, plan_splits = _k3_plan(num_queries, num_heads, row_tiles)
     heads_blocks = -(-num_heads // block_h)
     h_padded = heads_blocks * block_h
     if kv_splits is None:
         kv_splits = plan_splits
+    # A second wave per workgroup gathers half of each tile and computes half
+    # of PV (same bits): twice the gathers in flight, while the waves fit.
+    num_warps = 2 if 2 * num_queries * heads_blocks * kv_splits <= 4 * get_num_sms() else 1
     if kv_splits == 1:
         part_m = part_l = part_acc = out
         pm_strides, pa_strides = (0, 0, 0), (0, 0, 0, 0)
@@ -702,8 +704,9 @@ def _forward_k3_640(
         return (out, lse) if return_lse else out
     if skip_reduce:
         return part_acc[:, :kv_splits], part_m[:, :kv_splits], part_l[:, :kv_splits]
-    red_d = nope // _K3_RED_SPLIT_D
-    _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, _K3_RED_SPLIT_D)](
+    red_split = 2 if num_queries <= 16 else 1  # small T: more, shorter loads
+    red_d = nope // red_split
+    _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, red_split)](
         part_m,
         part_l,
         part_acc,
