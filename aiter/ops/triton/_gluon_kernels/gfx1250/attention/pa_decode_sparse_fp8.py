@@ -51,22 +51,17 @@ def _pv_scale_table(
 @gluon.jit
 def _pv(acc, p_bf, kbuf, v, sc_tab, P_L: gl.constexpr, V_L: gl.constexpr):
     """acc[J] += (P * 2^(e_J - 127)) @ V[:, 64J:64J+64] for the eight 64-column
-    blocks. Block J+1's V is read, converted and its P scaled after block J's
-    WMMAs are issued, so the conversion runs in their shadow. ``v`` is block 0,
-    already read."""
-    NK: gl.constexpr = kbuf.shape[0]
-    vb = v.to(gl.bfloat16)
-    pa = p_bf * sc_tab.index(0).reshape([NK]).load(gl.SliceLayout(0, P_L))[None, :]
+    blocks; block J+1's V read is in flight while block J computes. ``v`` is
+    block 0, already read."""
     for J in gl.static_range(8):
+        s = sc_tab.index(J).reshape([kbuf.shape[0]]).load(gl.SliceLayout(0, P_L))
         if J < 7:
             v_next = kbuf.slice(64 * (J + 1), 64, dim=1).load(V_L)
-            s_next = sc_tab.index(J + 1).reshape([NK]).load(gl.SliceLayout(0, P_L))
             gl.amd.hint.sched_barrier()
-        pv = gl.amd.gfx1250.wmma(pa, vb, acc[J])
+        pv = gl.amd.gfx1250.wmma(p_bf * s[None, :], v.to(gl.bfloat16), acc[J])
         acc = acc[:J] + (pv,) + acc[J + 1 :]
         if J < 7:
-            vb = v_next.to(gl.bfloat16)
-            pa = p_bf * s_next[None, :]
+            v = v_next
     return acc
 
 
