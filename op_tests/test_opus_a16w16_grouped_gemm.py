@@ -843,7 +843,7 @@ def test_k_grouped_strided():
         counts = torch.tensor(rows, dtype=dtypes.i32)
         offset = int(extra > 0)
 
-        def operand(width):
+        def operand(width, R=R, extra=extra, offset=offset, starts=starts, rows=rows):
             buf = torch.full((R, width + extra), float("nan"), dtype=dtypes.bf16)
             x = buf[:, offset : offset + width]
             for start, count in zip(starts, rows):
