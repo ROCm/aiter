@@ -970,20 +970,28 @@ def test_triton_unified_attn(
 
 
 # Query lengths that leave padded rows in the last query block (BLOCK_Q of 2/4/8),
-# on the 3D split-KV path (long KV) and the 2D path (KV <= 512).
+# on the 3D split-KV path (long KV) and the 2D path (KV <= 512). Head 192 / V 128
+# hits the gfx950 MiMo tiles: a BLOCK_M 64 3D tile holds 4 query positions, so 6
+# leaves padded rows, and the 2D prefill tile holds 16, so 264 leaves 8.
 @pytest.mark.parametrize(
-    "num_heads, query_len, kv_len",
+    "num_heads, query_len, kv_len, head_size, v_head_size",
     [
-        ((32, 8), 3, 4096),
-        ((32, 8), 4, 4096),
-        ((16, 1), 3, 4096),
-        ((32, 8), 3, 256),
-        ((32, 8), 5, 256),
+        ((32, 8), 3, 4096, 128, 128),
+        ((32, 8), 4, 4096, 128, 128),
+        ((16, 1), 3, 4096, 128, 128),
+        ((32, 8), 3, 256, 128, 128),
+        ((32, 8), 5, 256, 128, 128),
+        ((16, 1), 6, 2000, 192, 128),
+        ((16, 1), 264, 4096, 192, 128),
     ],
 )
 @torch.inference_mode()
 def test_triton_unified_attn_qq_bias_padded_query_rows(
-    num_heads: tuple[int, int], query_len: int, kv_len: int
+    num_heads: tuple[int, int],
+    query_len: int,
+    kv_len: int,
+    head_size: int,
+    v_head_size: int,
 ) -> None:
     if DEVICE_ARCH in ("gfx1250", "gfx1250-strict"):
         pytest.skip("gfx1250 Gluon kernel does not mask padded qq_bias rows")
@@ -1008,7 +1016,8 @@ def test_triton_unified_attn_qq_bias_padded_query_rows(
         seq_lens=seq_lens,
         num_blocks=2048,
         block_size=16,
-        head_size=128,
+        head_size=head_size,
+        v_head_size=v_head_size,
         num_heads=num_heads,
         device="cuda",
     )
@@ -3248,6 +3257,30 @@ def test_triton_unified_attn_split_head(v_head_size, dtype, seq_lens, block_size
         q_dtype=dtype,
         kv_dtype=dtype,
         out_dtype=dtype,
+        use_q_descale=False,
+        use_kv_descale=False,
+        use_out_scale=False,
+        shuffled_kv_cache=False,
+        backend="triton",
+        v_head_size=v_head_size,
+    )
+
+
+@pytest.mark.parametrize("v_head_size", [128, None])
+def test_triton_unified_attn_single_segment(v_head_size):
+    # pages as long as the context leave one KV segment on gfx950, so the 3D
+    # kernel stores straight into the output, whose rows are V wide, not padded
+    test_triton_unified_attn(
+        seq_lens=[(8, 1024), (1, 700)],
+        num_heads=(16, 1),
+        head_size=192,
+        sliding_window=None,
+        block_size=1024,
+        soft_cap=None,
+        num_blocks=16,
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
         use_q_descale=False,
         use_kv_descale=False,
         use_out_scale=False,

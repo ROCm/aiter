@@ -22,6 +22,7 @@ from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_dtype_str,
     get_unified_attention_config,
+    head_split,
 )
 
 # gfx1250
@@ -591,22 +592,8 @@ def _gfx12_prefill_fill(params: _UAParams, prgms: int, block_q: int):
 
 
 def _head_split(params: _UAParams):
-    """(128, 64) for a 192-wide QK head, else (0, 0).
-
-    The Triton kernel then runs Q.K as two dots, over 128 and 64 columns, instead
-    of one dot over the head padded to 256. Enabled only where it has been measured:
-    gfx950, BF16/FP16 query and KV cache, no sliding window, unshuffled KV cache.
-    """
-    if (
-        DEVICE_ARCH != "gfx950"
-        or params.head_size != 192
-        or params.sliding_window > 0
-        or params.shuffled_kv_cache
-        or params.q_dtype not in (torch.bfloat16, torch.float16)
-        or params.kv_cache_dtype not in (torch.bfloat16, torch.float16)
-    ):
-        return 0, 0
-    return 128, 64
+    # the config lookup keys the split-tuned entries on the same predicate (HS)
+    return head_split(params, DEVICE_ARCH)
 
 
 def use_2d_kernel(params: _UAParams, backend: str = "triton"):
