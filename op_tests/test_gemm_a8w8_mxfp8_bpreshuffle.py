@@ -20,6 +20,7 @@ row is the 8-wave kernel (mxscale_bpreshuffle_8wave_kernel), bitwise equal.
 """
 
 import argparse
+import itertools
 import tempfile
 from unittest import mock
 
@@ -223,6 +224,92 @@ def test_public_gemm_preshuffled_scales(m, n, k):
     }
 
 
+@benchmark()
+def test_gate_up(m, n, k, activation, swiglu_limit):
+    """Shared gate/up with runtime activation limits and nonuniform MX scales."""
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+    from aiter.utility.fp4_utils import e8m0_to_f32, f32_to_mx_e8m0_scale
+    from aiter.utility.mx_types import MxDtypeInt
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(2026)
+    fp8 = torch.float8_e4m3fn
+    # Integer FP8 payloads make the GEMM exact before its BF16 boundary, while
+    # varying scales detect a wrong row/block and produce values past the clamp.
+    x = torch.randint(-2, 3, (m, k), device=device, generator=gen).to(fp8)
+    w = torch.randint(-2, 3, (n, k), device=device, generator=gen).to(fp8)
+    sx = torch.randint(124, 128, (m, k // 32), device=device, generator=gen).to(
+        torch.uint8
+    )
+    sw = torch.randint(124, 128, (n // 32, k // 32), device=device, generator=gen).to(
+        torch.uint8
+    )
+    xd = x.float() * e8m0_to_f32(sx).repeat_interleave(32, 1)
+    wd = w.float() * e8m0_to_f32(sw).repeat_interleave(32, 0).repeat_interleave(32, 1)
+    gu = (xd @ wd.t()).to(torch.bfloat16).float()
+    gate, up = gu[:, 0::2], gu[:, 1::2]
+    limit = swiglu_limit or (7.0 if activation == "swiglu" else float("inf"))
+    if limit < float("inf") and activation != "situv2":
+        assert (gate > limit).any() and (gate < -limit).any()
+        assert (up > limit).any() and (up < -limit).any()
+        gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
+    if activation == "swiglu":
+        mid = gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
+    elif activation == "situv2":
+        mid = 4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)
+        mid = mid * (25.0 * torch.tanh(up / 25.0))
+    else:
+        mid = torch.nn.functional.silu(gate) * up
+    mid = mid.to(torch.bfloat16).float().reshape(m, n // 64, 32)
+    amax = mid.abs().amax(-1).clamp_min(1e-10)
+    ref_scale = f32_to_mx_e8m0_scale(amax, dtype=MxDtypeInt.FP8_E4M3).view(torch.uint8)
+    scale = e8m0_to_f32(ref_scale).unsqueeze(-1)
+    ref = ((mid / scale).to(fp8).float() * scale).reshape(m, n // 2)
+    out = torch.full((m, n // 2), float("nan"), device=device).to(fp8)
+    out_scale = torch.full_like(ref_scale, 255)
+    weight = shuffle_weight(w, (16, 16))
+    act = {
+        "silu": aiter.ActivationType.Silu,
+        "swiglu": aiter.ActivationType.Swiglu,
+        "situv2": aiter.ActivationType.Situv2,
+    }[activation]
+    candidates = {
+        "gate_up": lambda: gemm_a8w8_blockscale_bpreshuffle(
+            x,
+            weight,
+            sx.view(dtypes.fp8_e8m0),
+            sw.view(dtypes.fp8_e8m0),
+            dtype=fp8,
+            out=out,
+            y_scale_out=out_scale,
+            gate_up=True,
+            activation=act,
+            swiglu_limit=swiglu_limit,
+        ),
+    }
+    ret = {"gfx": get_gfx()}
+    flops = 2 * m * n * k
+    nbytes = sum(
+        t.numel() * t.element_size() for t in (x, weight, sx, sw, out, out_scale)
+    )
+    for name, fn in candidates.items():
+        _, us = run_perftest(fn, num_iters=30, num_rotate_args=1)
+        got = out.float() * e8m0_to_f32(out_scale).repeat_interleave(32, 1)
+        # One FP8 rounding step can differ at a tie after approximate sigmoid.
+        err = checkAllclose(ref, got, rtol=0.126, atol=2e-4, tol_err_ratio=0)
+        assert err == 0, f"{activation} limit={swiglu_limit}: activation mismatch"
+        assert checkAllclose(ref_scale.float(), out_scale.float(), rtol=0, atol=0) == 0
+        ret.update(
+            {
+                f"{name} us": us,
+                f"{name} TFLOPS": flops / us / 1e6,
+                f"{name} TB/s": nbytes / us / 1e6,
+                f"{name} err": err,
+            }
+        )
+    return ret
+
+
 def test_w_scale_layout(n=64, kb=16):
     """[N, K/32] e8m0: gfx1250 family at n32k4 offsets, gfx950 unchanged; bad shapes raise."""
     w_scale = torch.randint(0, 255, (n, kb), dtype=torch.uint8, device="cpu")
@@ -258,7 +345,7 @@ def tuned_shapes():
     return shapes
 
 
-if __name__ == "__main__":
+def main():
     torch.set_default_device("cuda")
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter, description=__doc__
@@ -288,13 +375,27 @@ if __name__ == "__main__":
         row-major and pre-shuffled scales (gfx950).
         e.g.: -mnk_public_preshuffled 8192,9856,6144""",
     )
+    parser.add_argument(
+        "--gate-up-mnk",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=[(1, 256, 512), (65, 256, 512), (65, 4608, 5120)],
+        help="Shared gate/up GEMM shapes (gfx1250).",
+    )
+    parser.add_argument(
+        "--activation",
+        choices=["silu", "swiglu", "situv2"],
+        nargs="*",
+        default=["silu", "swiglu", "situv2"],
+    )
+    parser.add_argument("--swiglu-limit", type=float, nargs="*", default=[0.0, 10.0])
     args = parser.parse_args()
 
     test_w_scale_layout()
     if get_gfx() not in ("gfx950", "gfx1250"):
         print(f"skip: gfx950 / gfx1250 only, got {get_gfx()}")
     else:
-        shapes = args.mnk or tuned_shapes()
+        shapes = tuned_shapes() if args.mnk is None else args.mnk
         if args.mnk is None and get_gfx() == "gfx950":
             shapes = shapes + RAGGED_K_MNK_GFX950
         df = pd.DataFrame([test_gemm(*mnk) for mnk in shapes])
@@ -324,3 +425,18 @@ if __name__ == "__main__":
             f"gemm_a8w8_blockscale_bpreshuffle row-major vs pre-shuffled scales:\n"
             f"{df.to_markdown()}"
         )
+
+    if get_gfx() == "gfx1250":
+        rows = [
+            test_gate_up(*mnk, act, limit)
+            for mnk, act, limit in itertools.product(
+                args.gate_up_mnk, args.activation, args.swiglu_limit
+            )
+        ]
+        aiter.logger.info(
+            "Shared gate/up summary:\n%s", pd.DataFrame(rows).to_markdown(index=False)
+        )
+
+
+if __name__ == "__main__":
+    main()

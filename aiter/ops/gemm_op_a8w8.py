@@ -34,6 +34,7 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from .enum import ActivationType
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -2103,6 +2104,7 @@ def gemm_a8w8_blockscale_bpreshuffle_fake(
     *,
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
+    activation: int = int(ActivationType.Silu),
     y_scale_out: Tensor | None = None,
 ) -> Tensor:
     # Must mirror the real signature (incl. out=): the abstract_impl forwards the
@@ -2475,6 +2477,7 @@ def gemm_a8w8_blockscale_bpreshuffle(
     *,
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
+    activation: int = int(ActivationType.Silu),
     y_scale_out: Tensor | None = None,
 ) -> Tensor:
     """Block-scaled A8W8 GEMM whose weight is already in MFMA-fragment order.
@@ -2502,12 +2505,15 @@ def gemm_a8w8_blockscale_bpreshuffle(
     what pins the result to a FIXED address, so this GEMM's consumer can be
     captured into a cudagraph without a per-step input copy.
 
-    ``gate_up=True`` fuses SiLU(gate) * up and group32 MXFP8 quantization.
+    ``gate_up=True`` fuses the gate/up activation and group32 MXFP8 quantization.
+    ``activation`` supports Silu, Swiglu (slope 1.702 and up + 1), and Situv2
+    (the routed defaults beta=4, linear_beta=25).
     Gate/up weight rows must interleave. This buffered gfx1250 path requires
     ``dtype=fp8``, ``out[M,N//2]`` and ``y_scale_out[M,N//64]`` (raw E8M0
     bytes or fp8_e8m0). Input scales are row-major 1x32 E8M0 and weight
     scales are raw 32x32 E8M0 blocks. A positive ``swiglu_limit`` upper-clamps
-    gate and clamps up to [-limit, limit] before SiLU; zero disables clamping.
+    gate and clamps up to [-limit, limit] for SiLU/SwiGLU. Zero means no clamp
+    for SiLU and the routed default limit 7 for SwiGLU. SiTUv2 is unclamped.
     Fusion selects a compatible kernel internally and bypasses provider routing.
 
     ``scales_preshuffled=True`` takes a 1x32 e8m0 pair in
@@ -2556,7 +2562,10 @@ def gemm_a8w8_blockscale_bpreshuffle(
             y_scale_out=y_scale_out,
             gate_up=True,
             swiglu_limit=swiglu_limit,
+            activation=activation,
         )
+    if int(activation) != int(ActivationType.Silu):
+        raise ValueError("activation requires gate_up=True")
     if y_scale_out is not None or swiglu_limit != 0:
         raise ValueError("y_scale_out and swiglu_limit require gate_up=True")
     if out is None and not scales_preshuffled:

@@ -363,7 +363,7 @@ class MegaMoEGfx1250:
         the current stream just before the combine: its producer may run on a
         side stream beside the dispatch and the expert GEMMs.
 
-        ``shared_experts`` runs prepared local MXFP8 SiLU gate/up in S1F and
+        ``shared_experts`` runs prepared local MXFP8 gate/up in S1F and
         down alongside GEMM2, then adds each shared output in combine.
         It requires fused scatter; pass neither shared_add nor
         shared_ready. Its input/scales describe the local hidden_states in
@@ -374,8 +374,8 @@ class MegaMoEGfx1250:
         receive bound; local shared input M only determines the local work size.
         If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
         before combine, using the same prepared inputs and output buffers.
-        A positive swiglu_limit also uses standalone shared computation:
-        the fused shared epilogue currently implements unclamped SiLU only.
+        Shared experts use the recipe's activation and swiglu_limit, including
+        clamped SiLU and SwiGLU in S1F.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
@@ -412,7 +412,7 @@ class MegaMoEGfx1250:
                 next_topk_ids = None
                 hook = disp.fusion.gemm1
             step_kw = {"begin_step": False, "s1f": s1f}
-        fuse_shared = s1f and self.recipe.compute.swiglu_limit == 0
+        fuse_shared = s1f
         if shared_experts is not None:
             if (
                 not getattr(ep._combine, "adds_shared", False)
@@ -469,7 +469,10 @@ class MegaMoEGfx1250:
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
         if shared_experts is not None and not fuse_shared:
-            shared_experts.forward(self.recipe.compute.swiglu_limit)
+            shared_experts.forward(
+                self.recipe.compute.swiglu_limit,
+                activation=self.recipe.compute.activation,
+            )
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (

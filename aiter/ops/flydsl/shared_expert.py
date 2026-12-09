@@ -5,6 +5,8 @@
 
 import torch
 
+from aiter.ops.enum import ActivationType
+
 # (tile_m, tile_n, tile_k, buffers), keyed by resident four-wave CTAs/CU.
 # Input arenas occupy 300, 150 and 78 KiB; output staging aliases the inputs.
 _TILES_BY_OCCUPANCY = {
@@ -15,7 +17,7 @@ _TILES_BY_OCCUPANCY = {
 
 
 class SharedExperts:
-    """Local SiLU shared FFNs with caller-owned MXFP8 inputs.
+    """Local shared FFNs with caller-owned MXFP8 inputs.
 
     ``x`` is [M,H], ``x_scale`` [M,H/32], in original local token order.
     They bypass dispatch entirely; every shared expert reads the same input.
@@ -123,12 +125,19 @@ class SharedExperts:
             self.output,
         )
 
-    def forward(self, swiglu_limit: float = 0.0) -> torch.Tensor:
-        """Run the local shared FFN with fused gate/up, SiLU and quantization.
+    def forward(
+        self,
+        swiglu_limit: float = 0.0,
+        *,
+        activation: ActivationType = ActivationType.Silu,
+    ) -> torch.Tensor:
+        """Run the local shared FFN with fused gate/up activation and quantization.
 
         MoE uses this when S1F is unavailable. Prepared FP8 inputs bypass
         dispatch. GEMM1 writes a2 and its scales directly; a positive
-        swiglu_limit upper-clamps gate and symmetrically clamps up before SiLU.
+        swiglu_limit upper-clamps gate and symmetrically clamps up for SiLU
+        or SwiGLU. SwiGLU defaults to limit 7; SiTUv2 uses the routed default
+        betas (4, 25) without clamping.
         """
         from aiter import dtypes
         from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
@@ -144,6 +153,7 @@ class SharedExperts:
                 y_scale_out=self.a2_scale[expert],
                 gate_up=True,
                 swiglu_limit=swiglu_limit,
+                activation=activation,
             )
             gemm_a8w8_blockscale_bpreshuffle(
                 self.a2[expert],

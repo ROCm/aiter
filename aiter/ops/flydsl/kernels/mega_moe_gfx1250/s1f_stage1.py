@@ -840,6 +840,7 @@ def make_s1f_stage1(
                     lds_base=lds_holder,
                     gate_up=True,
                     occupancy=ctas_per_cu,
+                    activation="swiglu" if stage1_act == 2 else "silu",
                 )
             )
             assert shared_block == block
@@ -1689,6 +1690,7 @@ def make_s1f_stage1(
                             fx.Int32(shared_up[1]),
                             fx.Int32(shared_up[2]),
                             task_id,
+                            f32_swiglu_limit,
                         )
 
             # ================= GEMM1 consumer role (every CTA) =================

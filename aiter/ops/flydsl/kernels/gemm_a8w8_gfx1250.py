@@ -62,7 +62,7 @@ def build_gemm_a8w8_task(
     inline_task=False,
     lds_base=None,
     gate_up: Constexpr[bool] = False,
-    swiglu_limit: Constexpr[float] = 0.0,
+    activation: Constexpr[str] = "silu",
 ):
     """Build the existing FP8 GEMM as a kernel or an inlinable tile task.
 
@@ -86,6 +86,8 @@ def build_gemm_a8w8_task(
         raise ValueError("[FlyDSL gfx1250] fuse_quant_out needs mxfp8_32, split_k==1")
     if gate_up and (not fuse_quant_out or batched or tile_n % 64):
         raise ValueError("gate_up needs non-batched MXFP8 output and tile_n % 64 == 0")
+    if activation not in ("silu", "swiglu", "situv2"):
+        raise ValueError(f"Unsupported gate/up activation: {activation}")
     mx32 = is_mxscale and block_size == 32
     mx128 = is_mxscale and block_size == 128
     if a_scale_preshuffled and not mx32:
@@ -248,7 +250,7 @@ def build_gemm_a8w8_task(
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
-        + ("_gateup" if gate_up else "")
+        + (f"_gateup_{activation}" if gate_up else "")
     )
 
     task_decorator = (
@@ -275,6 +277,9 @@ def build_gemm_a8w8_task(
         tile_id_m: tile_index_type,
         tile_id_n: tile_index_type,
         tile_id_z: tile_index_type,
+        f32_swiglu_limit: fx.Float32,
+        f32_situ_beta: fx.Float32,
+        f32_situ_linear_beta: fx.Float32,
     ):
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
@@ -1063,7 +1068,7 @@ def build_gemm_a8w8_task(
                     if const_expr(gate_up):
                         from aiter.ops.flydsl.kernels.act import (
                             silu_clamped_mul_batch,
-                            silu_mul_batch,
+                            swiglu_mul_batch,
                         )
 
                         gates = [
@@ -1074,13 +1079,27 @@ def build_gemm_a8w8_task(
                             fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e + 1))
                             for e in range_constexpr(32)
                         ]
-                        if const_expr(swiglu_limit > 0):
-                            activated = silu_clamped_mul_batch(
-                                gates, ups, fx.Float32(-swiglu_limit)
+                        if const_expr(activation == "situv2"):
+                            from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+                                batched_situv2,
+                                situv2_consts,
                             )
+
+                            # Match routed gfx1250 SiTUv2: bounded without clamp.
+                            activated = batched_situv2(
+                                list(zip(gates, ups)),
+                                consts=situv2_consts(
+                                    f32_situ_beta, f32_situ_linear_beta
+                                ),
+                                range_constexpr=range_constexpr,
+                            )
+                        elif const_expr(activation == "swiglu"):
+                            activated = swiglu_mul_batch(gates, ups, -f32_swiglu_limit)
                         else:
-                            activated = silu_mul_batch(gates, ups)
-                        # Match separate BF16 gate/up, SiLU, then MXFP8 quant.
+                            activated = silu_clamped_mul_batch(
+                                gates, ups, -f32_swiglu_limit
+                            )
+                        # Preserve BF16 rounding before MXFP8 quantization.
                         vals = [v.to(fx.BFloat16).to(fx.Float32) for v in activated]
                     else:
                         vals = [
@@ -1162,7 +1181,10 @@ def launch_gemm_a8w8(
     arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
     fuse_quant_out: Constexpr[bool] = False,
     gate_up: Constexpr[bool] = False,
-    swiglu_limit: Constexpr[float] = 0.0,
+    swiglu_limit: fx.Float32 = float("inf"),
+    activation: Constexpr[str] = "silu",
+    situ_beta: fx.Float32 = 1.0,
+    situ_linear_beta: fx.Float32 = 1.0,
 ):
     kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
         tile_m=tile_m,
@@ -1185,7 +1207,7 @@ def launch_gemm_a8w8(
         k_tail=k_tail,
         fuse_quant_out=fuse_quant_out,
         gate_up=gate_up,
-        swiglu_limit=swiglu_limit,
+        activation=activation,
     )
     use_cluster = cluster_m > 1 or cluster_n > 1
     gx = (i32_m + (tile_m - 1)) // tile_m
@@ -1209,6 +1231,9 @@ def launch_gemm_a8w8(
         0,
         0,
         0,
+        swiglu_limit,
+        situ_beta,
+        situ_linear_beta,
         value_attrs={
             "rocdl.cluster_dims": f"{cluster_m},{cluster_n},1" if use_cluster else None
         },

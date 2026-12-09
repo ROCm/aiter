@@ -22,13 +22,16 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
     return 1 if resident <= 1 else (2 if resident == 2 else 4)
 
 
-def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupancy=None):
+def build_shared_task(
+    spec, *, m_warp, n_warp, lds_base, gate_up=False, occupancy=None, activation="silu"
+):
     """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb[,experts]) spec.
 
     Occupancy validates the LDS budget; it does not change the supplied tile.
     Gate/up weights interleave gate and up columns. All shared experts read
     the same local input in original token order, bypassing dispatch.
-    SiLU-times-up and MXFP8 quantization produce separate per-expert activations. Down reads these activations and writes BF16.
+    The gate/up activation and MXFP8 quantization produce separate per-expert
+    activations. Down reads these activations and writes BF16.
     M=0 denotes a runtime row count. Task indexing and expert strides always
     use the supplied runtime rows. Returns (task, block, name, layout,
     tiles_per_m_tile); multiply the last value by ceil(rows / tile_m).
@@ -72,6 +75,7 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
         k_tail=bool(k % tk),
         fuse_quant_out=gate_up,
         gate_up=gate_up,
+        activation=activation,
         inline_task=True,
         lds_base=lds_base,
     )
@@ -95,6 +99,7 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
         columns: fx.Int32,
         inner: fx.Int32,
         task_id: fx.Int32,
+        swiglu_limit: fx.Float32 = float("inf"),
     ):
         mt = (rows + tm - 1) // tm
         expert = (
@@ -131,6 +136,9 @@ def build_shared_task(spec, *, m_warp, n_warp, lds_base, gate_up=False, occupanc
             tile // nt,
             tile % nt,
             fx.Int32(0),
+            swiglu_limit,
+            fx.Float32(1.0),
+            fx.Float32(1.0),
         )
 
     return task, block, f"shared_e{experts}_{name}", layout, experts * nt
