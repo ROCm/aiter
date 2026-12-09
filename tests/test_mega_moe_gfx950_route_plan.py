@@ -350,7 +350,7 @@ def test_unit_fresh_buckets(layout, quant):
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
-    the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged). At
+    the config the capacity of 16384 launches there (its tunes of 8192 / 16384 carry over unchanged). At
     32768 every config sends a token row to a destination once (dedup_rows): a route-major payload would not fit
     the symmetric heap.
     """
@@ -766,9 +766,9 @@ def test_staged_m_tile_follows_rank_rows(mtpr):
         assert moe.m_tile(mtpr, rows) == expected, rows
 
 
-def test_ep8_h7168_fused_configs():
-    """EP8 V4-Pro A8W4 small-input kernels take the EP8 V4.1-Flash tune's knobs (without its early GEMM2 CTAs at 512
-    tokens) plus their own per-bucket table (_V4_PRO_EP8_SMALL_KNOBS), and Kimi-K2.6's take that tune's knobs
+def test_ep8_h7168_fused_configs(monkeypatch):
+    """EP8 V4-Pro A8W4 small-input kernels take the EP8 V4.1-Flash tune's knobs plus their own per-bucket table
+    (_V4_PRO_EP8_SMALL_KNOBS), and Kimi-K2.6's take that tune's knobs
     without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
     of the 512-token runtime); at every large-input capacity their kernels take one hidden-7168 tune, with
     dedup rows, the xcd_n schedule (GEMM1 16-row tail folds, xcd_n, ordered_rows, skew_gate) and the 128-row GEMM2
@@ -778,34 +778,24 @@ def test_ep8_h7168_fused_configs():
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
     # Without K2.6's own per-bucket small-input table (test_kimi_k26_small_m_bucket_knobs covers it).
-    k26_table = cfg._K26_EP8_SMALL_KNOBS
-    cfg._K26_EP8_SMALL_KNOBS = {}
-    cfg._fused_config.cache_clear()
-    k26_cases = {
-        (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
-        for mtpr, tokens in _FUSED_CASES
-    }
-    table = cfg._V41_FLASH_EP8_SMALL_KNOBS
-    decode = (
-        cfg._tune_v41_flash_ep8_a8w4_small,
-        cfg._tune_v41_flash_ep8_small_256_of_512,
-        cfg._tune_v41_flash_ep8_small_512,
-    )
-    cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
-    cfg._tune_v41_flash_ep8_a8w4_small = lambda config, *_: config
-    cfg._tune_v41_flash_ep8_small_256_of_512 = lambda config, *_: config
-    cfg._tune_v41_flash_ep8_small_512 = lambda config, *_: config
+    monkeypatch.setattr(cfg, "_K26_EP8_SMALL_KNOBS", {})
     cfg._fused_config.cache_clear()
     try:
+        k26_cases = {
+            (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
+            for mtpr, tokens in _FUSED_CASES
+        }
+        monkeypatch.setattr(cfg, "_V41_FLASH_EP8_SMALL_KNOBS", {})
+        for name in (
+            "_tune_v41_flash_ep8_a8w4_small",
+            "_tune_v41_flash_ep8_small_256_of_512",
+            "_tune_v41_flash_ep8_small_512",
+        ):
+            monkeypatch.setattr(cfg, name, lambda config, *_: config)
+        cfg._fused_config.cache_clear()
         _check_ep8_h7168_fused_configs(k26_cases)
     finally:
-        cfg._V41_FLASH_EP8_SMALL_KNOBS = table
-        (
-            cfg._tune_v41_flash_ep8_a8w4_small,
-            cfg._tune_v41_flash_ep8_small_256_of_512,
-            cfg._tune_v41_flash_ep8_small_512,
-        ) = decode
-        cfg._K26_EP8_SMALL_KNOBS = k26_table
+        monkeypatch.undo()
         cfg._fused_config.cache_clear()
 
 
@@ -866,11 +856,26 @@ def _check_ep8_h7168_fused_configs(k26_cases):
             ), (mtpr, tokens)
             bucket = nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS)
             table = cfg._V4_PRO_EP8_SMALL_KNOBS.get(bucket, {})
-            stage2 = FusedStage2Knobs() if bucket == 512 else flash.fused_stage2
             assert knobs == (
                 replace(flash.fused_stage1, **table.get("fused_stage1", {})),
-                replace(stage2, **table.get("fused_stage2", {})),
+                replace(flash.fused_stage2, **table.get("fused_stage2", {})),
             ), (mtpr, tokens)
+            if bucket == 512:
+                # g1_pair with its early GEMM2 CTAs, on the hot-expert knobs.
+                s1, s2 = knobs
+                assert (s1.g1_pair, s1.n_major_halves, s1.n_major, s1.g2_steal) == (
+                    True,
+                    True,
+                    2,
+                    True,
+                ), (mtpr, tokens)
+                assert (
+                    s2.early_k,
+                    s2.early_p,
+                    s2.comb_hot_reducers,
+                    s2.comb_fp8_flat,
+                    s2.wide_fp8,
+                ) == (2, 12, 512, True, True), (mtpr, tokens)
 
 
 def _check_h7168_xcd_n_schedule(config, where):
