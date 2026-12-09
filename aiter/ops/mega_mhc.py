@@ -2,9 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """HIP delayed Mega-mHC with BF16 or fused MXFP8 output in a single launch."""
 
+import operator
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 
 import torch
@@ -174,6 +175,35 @@ def _select_stream_variant(tokens, hidden=5120):
     if tokens > 4096 and 1 <= (tokens + 15) // 16 % 256 <= 8:
         return "tail", 1
     return "large", 1
+
+
+def _segment_rows(tokens, hidden, has_post):
+    """gfx950 row segments for one call, or None to run T whole.
+
+    Past 2048 tokens the stream kernels leave CUs idle: mid2048 holds at most
+    128 tiles x 2 splits, and `large` runs one tile a CU, so a partial last
+    round of 256 tiles runs sparse. Rows are independent, so whole rounds
+    (4096 rows of `large`, or 2048 of mid2048 under 4096) run as one launch and
+    the rest as a second, on the variant its own row count selects. Measured
+    on MI355X against the single launch: a rest of up to 2048 rows wins
+    (H=5120 T=4352: -41% post, -26% no-post; T=6144: -17% / -5%; T=14336:
+    -4% / -11%); a longer rest ties or loses, as does a rest over 1024 under
+    4096 (T=3072: -7% / -15%; T=3584: +5% / +1%). H=7168 post loses at
+    T=3072 and with a 2048-row rest from 8192 on.
+    """
+    if hidden not in _STREAM_HIDDEN_SIZES or tokens <= 2048:
+        return None
+    if tokens < 4096:
+        if hidden == 7168 and has_post:
+            return None
+        body, limit = 2048, 1024
+    else:
+        body = tokens // 4096 * 4096
+        limit = 1024 if hidden == 7168 and has_post and tokens >= 8192 else 2048
+    rest = tokens - body
+    if not 0 < rest <= limit:
+        return None
+    return body, rest
 
 
 def _select_gfx1250_variant(tokens, cu, hidden=5120):
@@ -441,6 +471,9 @@ class MegaMHCWorkspace:
     generic_counters: Tensor | None = None
     # FP32 partials for the gfx1250 asm kernels; None when they are off.
     asm_partials: Tensor | None = None
+    # gfx950 row segments (see _segment_rows): (has_post, ((rows, workspace),
+    # ...)) pairs, each segment a view of the same storage; None runs T whole.
+    segments: tuple | None = None
 
 
 def _require_tensor(x, name, shape, dtype, device):
@@ -529,7 +562,6 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             raise RuntimeError(
                 f"mega_mhc requires gfx950, gfx942 or gfx1250, got {arch}"
             )
-        blocks = (tokens + 15) // 16
         cu = torch.cuda.get_device_properties(device).multi_processor_count
         asm_words = (
             _asm_partial_words(tokens)
@@ -538,84 +570,146 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             and _asm_scratch_tokens(tokens)
             else 0
         )
-        if arch == "gfx950" and hidden in _STREAM_HIDDEN_SIZES:
-            variant, selected_split = _select_stream_variant(tokens, hidden)
-        elif arch == "gfx1250" and hidden in _STREAM_HIDDEN_SIZES:
-            variant, selected_split = _select_gfx1250_variant(tokens, cu, hidden)
-        else:
-            variant = "generic"
-            selected_split = max(
-                k
-                for k in range(1, 21)
-                if hidden % (32 * k) == 0 and (k == 1 or max(blocks, 1) * k <= cu)
-            )
-        if split_k is not None:
-            variant, selected_split = "generic", split_k
-        distributed = variant in _DISTRIBUTED_VARIANTS
         masked = any(
             os.environ.get(name) is not None
             for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
         )
-        if distributed and (masked or (arch != "gfx1250" and cu < 256)):
-            variant, selected_split, distributed = "generic", 1, False
-        tagged = variant in _TAGGED_VARIANTS
-        split_k = selected_split
-        # gfx1250_split3 and mid640 deal whole 128-column units (ragged for H = 5120).
+        variant, split_k = _select_variant(arch, cu, masked, tokens, hidden, split_k)
+        # gfx950 stream kernels: row segments per post mode (_segment_rows),
+        # each on its own variant over the same storage.
+        plans = {}
         if (
-            not isinstance(split_k, int)
-            or not 1 <= split_k <= 32
-            or (
-                hidden % 128
-                if variant in ("gfx1250_split3", "mid640", "mid576", "mid1360")
-                else hidden % (32 * split_k)
-            )
+            arch == "gfx950"
+            and hidden in _STREAM_HIDDEN_SIZES
+            and variant != "generic"
+            and (variant, split_k) == _select_stream_variant(tokens, hidden)
         ):
-            raise ValueError("split_k must be 1..32 and H divisible by 32*split_k")
-        # The distributed kernels have a bounded wait and handoff path;
-        # still keep the tuned grid at no more than one WG per CU.
-        if distributed and (
-            blocks * split_k > cu
-            if arch == "gfx1250" or variant in _CROSS_XCD_VARIANTS
-            else ((blocks + 7) // 8) * split_k > 32
-        ):
-            raise ValueError("distributed split grid exceeds one workgroup per CU")
-        hip_words = split_k * blocks * 16 * 32
-        # The HIP and asm kernels share one partial buffer: a call runs one of them.
+            for has_post in (False, True):
+                rows = _segment_rows(tokens, hidden, has_post)
+                if rows is not None:
+                    plans[has_post] = rows
+        shapes = [(tokens, variant, split_k)] + [
+            (n, *_select_variant(arch, cu, masked, n, hidden, None))
+            for n in sorted({n for rows in plans.values() for n in rows})
+        ]
+        hip_words = max(k * ((n + 15) // 16) * 16 * 32 for n, _, k in shapes)
+        n_counters = max((n + 15) // 16 * 32 for n, _, _ in shapes)
+        tagged = any(v in _TAGGED_VARIANTS for _, v, _ in shapes)
+        # The HIP and asm kernels share one partial buffer: a call runs one of
+        # them, and segments run one after another.
         if reuse_scratch:
             storage, generic_counters, distributed_counters = _SCRATCH.get(
-                device, max(hip_words, asm_words), blocks * 32
+                device, max(hip_words, asm_words), n_counters
             )
-            counters = distributed_counters if tagged else generic_counters
         else:
             storage = torch.empty(
                 max(hip_words, asm_words), device=device, dtype=torch.float32
             )
             # Initialize both protocols in one operation for a private workspace.
             counter_storage = torch.zeros(
-                (2 if tagged else 1, blocks * 32),
+                (2 if tagged else 1, n_counters),
                 device=device,
                 dtype=torch.int32,
             )
-            counters = counter_storage[0]
-            generic_counters = counter_storage[1] if tagged else counters
-        generic_partials = storage[:hip_words].view(split_k, blocks, 16, 32)
-        partials = (
+            distributed_counters = counter_storage[0]
+            generic_counters = counter_storage[1] if tagged else counter_storage[0]
+        stream = torch.cuda.current_stream(device).cuda_stream
+        views = {
+            (n, v, k): _workspace_view(
+                storage, distributed_counters, generic_counters, n, hidden, k, v, stream
+            )
+            for n, v, k in shapes
+        }
+        by_rows = {n: views[(n, v, k)] for n, v, k in shapes[1:]}
+        return replace(
+            views[shapes[0]],
+            asm_partials=storage[:asm_words] if asm_words else None,
+            segments=tuple(
+                (has_post, tuple((n, by_rows[n]) for n in rows))
+                for has_post, rows in plans.items()
+            )
+            or None,
+        )
+
+
+def _select_variant(arch, cu, masked, tokens, hidden, split_k):
+    """(variant, split_k) for T rows, after the residency and divisibility checks."""
+    blocks = (tokens + 15) // 16
+    if arch == "gfx950" and hidden in _STREAM_HIDDEN_SIZES:
+        variant, selected_split = _select_stream_variant(tokens, hidden)
+    elif arch == "gfx1250" and hidden in _STREAM_HIDDEN_SIZES:
+        variant, selected_split = _select_gfx1250_variant(tokens, cu, hidden)
+    else:
+        variant = "generic"
+        selected_split = max(
+            k
+            for k in range(1, 21)
+            if hidden % (32 * k) == 0 and (k == 1 or max(blocks, 1) * k <= cu)
+        )
+    if split_k is not None:
+        variant, selected_split = "generic", split_k
+    distributed = variant in _DISTRIBUTED_VARIANTS
+    if distributed and (masked or (arch != "gfx1250" and cu < 256)):
+        variant, selected_split, distributed = "generic", 1, False
+    split_k = selected_split
+    # gfx1250_split3 and mid640 deal whole 128-column units (ragged for H = 5120).
+    if (
+        not isinstance(split_k, int)
+        or not 1 <= split_k <= 32
+        or (
+            hidden % 128
+            if variant in ("gfx1250_split3", "mid640", "mid576", "mid1360")
+            else hidden % (32 * split_k)
+        )
+    ):
+        raise ValueError("split_k must be 1..32 and H divisible by 32*split_k")
+    # The distributed kernels have a bounded wait and handoff path;
+    # still keep the tuned grid at no more than one WG per CU.
+    if distributed and (
+        blocks * split_k > cu
+        if arch == "gfx1250" or variant in _CROSS_XCD_VARIANTS
+        else ((blocks + 7) // 8) * split_k > 32
+    ):
+        raise ValueError("distributed split grid exceeds one workgroup per CU")
+    return variant, split_k
+
+
+def _workspace_view(
+    storage,
+    distributed_counters,
+    generic_counters,
+    tokens,
+    hidden,
+    split_k,
+    variant,
+    stream,
+):
+    """A workspace over (a prefix of) shared storage and counters for T rows."""
+    blocks = (tokens + 15) // 16
+    tagged = variant in _TAGGED_VARIANTS
+    generic_partials = storage[: split_k * blocks * 16 * 32].view(
+        split_k, blocks, 16, 32
+    )
+    generic = generic_counters[: blocks * 32]
+    return MegaMHCWorkspace(
+        (
             generic_partials.view(-1)[: split_k * tokens * 32]
             if tagged
             else generic_partials
-        )
-        return MegaMHCWorkspace(
-            partials,
-            counters,
-            tokens,
-            hidden,
-            split_k,
-            torch.cuda.current_stream(device).cuda_stream,
-            variant,
-            generic_partials,
-            generic_counters,
-            storage[:asm_words] if asm_words else None,
-        )
+        ),
+        distributed_counters[: blocks * 32] if tagged else generic,
+        tokens,
+        hidden,
+        split_k,
+        stream,
+        variant,
+        generic_partials,
+        generic,
+    )
+
+
+def _whole(x):
+    return x
 
 
 def _counter_state_ok(workspace):
@@ -632,9 +726,17 @@ def _counter_state_ok(workspace):
         )
     else:
         idle = not bool(counters.count_nonzero().item())
-    return idle and (
-        workspace.generic_counters is None
-        or not bool(workspace.generic_counters.count_nonzero().item())
+    return (
+        idle
+        and (
+            workspace.generic_counters is None
+            or not bool(workspace.generic_counters.count_nonzero().item())
+        )
+        and all(
+            _counter_state_ok(part)
+            for _, parts in workspace.segments or ()
+            for _, part in parts
+        )
     )
 
 
@@ -886,67 +988,79 @@ def mega_mhc(
                 _ASM_CS,
             )
             return residual_out, post_out, comb_out, layer_input, next_pre
-        partials, counters = scratch.partials, scratch.counters
-        variant = scratch.variant
-        split_k = scratch.split_k
-        if sinkhorn_repeat != 20:
-            variant = "generic"
-            partials, counters = (
-                scratch.generic_partials,
-                scratch.generic_counters,
-            )
-            # The generic kernel needs a split that divides H / 32; split 3
-            # scratch holds more than two splits.
-            if h % (32 * split_k):
-                split_k = 2
-                partials = partials[:split_k]
-        elif res_preshuffle and variant == "gfx1250_split3":
-            # The shuffled residual has no ragged split; split 2 fits the same
-            # tagged scratch and one workgroup per CU.
-            variant, split_k = "gfx1250_split2", 2
-            partials = partials[: split_k * t * 32]
-        if (
-            variant in _SMALL_M_VARIANTS
-            and has_post
-            and pre_mix is not None
-            and h == 5120
-            and arch == "gfx950"
-        ):
-            variant = "small_m"
+        # Row segments (_segment_rows) launch one after another on this stream,
+        # each on its own variant and view of the shared scratch.
+        segments = ((t, scratch),)
+        if sinkhorn_repeat == 20 and not res_preshuffle and scratch.segments:
+            segments = dict(scratch.segments).get(has_post, segments)
         launch = _native_launcher(h if h in _STREAM_HIDDEN_SIZES else 0)
-        launch(
-            residual_out,
-            post_out,
-            comb_out,
-            norm,
-            quant_out,
-            quant_scale,
-            next_pre,
-            residual,
-            fn,
-            hc_scale,
-            hc_base,
-            pre_mix if pre_mix is not None else dummy,
-            sublayer_out if has_post else residual,
-            post_layer_mix if has_post else dummy,
-            comb_res_mix if has_post else dummy,
-            norm_weight,
-            partials,
-            counters,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            norm_eps,
-            sinkhorn_repeat,
-            split_k,
-            has_post,
-            pre_mix is None,
-            _STREAM_VARIANTS.index(variant),
-            out_dtype == "mxfp8",
-            res_preshuffle,
-            scale_row_major,
-        )
+        mxfp8 = out_dtype == "mxfp8"
+        whole = len(segments) == 1
+        lo = 0
+        for rows, part in segments:
+            # Whole tensors for one segment; row slices (views) otherwise.
+            cut = _whole if whole else operator.itemgetter(slice(lo, lo + rows))
+            lo += rows
+            partials, counters = part.partials, part.counters
+            variant = part.variant
+            split_k = part.split_k
+            if sinkhorn_repeat != 20:
+                variant = "generic"
+                partials, counters = (
+                    part.generic_partials,
+                    part.generic_counters,
+                )
+                # The generic kernel needs a split that divides H / 32; split 3
+                # scratch holds more than two splits.
+                if h % (32 * split_k):
+                    split_k = 2
+                    partials = partials[:split_k]
+            elif res_preshuffle and variant == "gfx1250_split3":
+                # The shuffled residual has no ragged split; split 2 fits the same
+                # tagged scratch and one workgroup per CU.
+                variant, split_k = "gfx1250_split2", 2
+                partials = partials[: split_k * rows * 32]
+            if (
+                variant in _SMALL_M_VARIANTS
+                and has_post
+                and pre_mix is not None
+                and h == 5120
+                and arch == "gfx950"
+            ):
+                variant = "small_m"
+            launch(
+                cut(residual_out),
+                cut(post_out),
+                cut(comb_out),
+                cut(norm),
+                cut(quant_out) if mxfp8 else quant_out,
+                cut(quant_scale) if mxfp8 else quant_scale,
+                cut(next_pre),
+                cut(residual),
+                fn,
+                hc_scale,
+                hc_base,
+                cut(pre_mix) if pre_mix is not None else dummy,
+                cut(sublayer_out) if has_post else cut(residual),
+                cut(post_layer_mix) if has_post else dummy,
+                cut(comb_res_mix) if has_post else dummy,
+                norm_weight,
+                partials,
+                counters,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                norm_eps,
+                sinkhorn_repeat,
+                split_k,
+                has_post,
+                pre_mix is None,
+                _STREAM_VARIANTS.index(variant),
+                mxfp8,
+                res_preshuffle,
+                scale_row_major,
+            )
     return residual_out, post_out, comb_out, layer_input, next_pre
 
 
