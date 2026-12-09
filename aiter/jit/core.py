@@ -2415,8 +2415,8 @@ def _pybind_develop_hooks():
 def _develop_device(args, kwargs, tensor_cls):
     """Device of the first GPU tensor argument (list elements included), or -1.
 
-    The C++ side guards to that device, so the op needs that device's current
-    stream, as torch ops and the ctypes path use.
+    develop=True C++ entries must guard to that device; the op gets that
+    device's current stream, as a torch op on those tensors would.
     """
     for a in (*args, *kwargs.values()) if kwargs else args:
         if isinstance(a, tensor_cls):
@@ -2725,9 +2725,7 @@ def compile_ops(
                     log_args(func, *args, **kwargs)
                 # develop=True: torch.Tensor -> pybind aiter_tensor_t before C++ (activation, CAR, ...).
                 if develop:
-                    convert, tensor_cls, raw_stream, current_device = (
-                        _pybind_develop_hooks()
-                    )
+                    convert, tensor_cls, raw_stream, _ = _pybind_develop_hooks()
 
                     # Both .so files are loaded by now, so their real paths are
                     # known (a prebuilt module lives in the package dir, a JIT
@@ -2755,9 +2753,8 @@ def compile_ops(
                             for k, v in kwargs.items()
                         }
 
-                    module._set_current_hip_stream(
-                        raw_stream(current_device() if device < 0 else device)
-                    )
+                    # -1 (no GPU tensor) selects the current device's stream.
+                    module._set_current_hip_stream(raw_stream(device))
                 return op(*args, **kwargs)
 
             @torch_compile_guard(device="cuda", gen_fake=gen_fake, calling_func_=func)
