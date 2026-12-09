@@ -55,7 +55,7 @@ from .comm_collectives_host_shared import (
     resident_waves_per_eu,
     resolve_inbox_flags,
 )
-from .kernels.comm.quick_rs_ag import (
+from .kernels.comm.quick_rs_ag_mesh import (
     INBOX_MEMORY,
     chunk_bytes,
     grain_bytes,
