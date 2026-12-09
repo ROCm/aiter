@@ -15,7 +15,7 @@ constexpr int kHd192SplitKvAutoMinKvTiles = 256;
 
 // 0: auto. 1: force the unsplit production kernel. 2-8: force that split count.
 // Auto uses split-3 when KV has at least 256 full 32-token tiles (Sk >= 8192)
-// and the Q grid is at most 4/3 of the CU count; larger grids stay unsplit.
+// and the Q grid is nonempty and at most 4/3 of the CU count.
 int select_hd192_splitkv_num_splits(
     int num_splits, bool kernel_compatible, int seqlen_q, int nhead, int seqlen_k)
 {
@@ -27,7 +27,7 @@ int select_hd192_splitkv_num_splits(
         return 1;
     const int q_wgs =
         ((seqlen_q + kFmhaHd192SplitKvQTile - 1) / kFmhaHd192SplitKvQTile) * nhead;
-    if(q_wgs > static_cast<int>(4 * get_num_cu_func() / 3))
+    if(q_wgs == 0 || q_wgs > static_cast<int>(4 * get_num_cu_func() / 3))
         return 1;
     return kHd192SplitKvDefaultSplits;
 }
@@ -532,6 +532,9 @@ fmha_v3_varlen_fwd(at::Tensor &q,                  // [total_q, hq, d]
                     " would create an empty final KV partition for seqlen_k=",
                     max_seqlen_k);
     }
+
+    if(total_q == 0)
+        return {out, softmax_lse, p, rng_state};
 
     if (max_seqlen_k > 0) {
         ck_tile::stream_config stream_config{stream};

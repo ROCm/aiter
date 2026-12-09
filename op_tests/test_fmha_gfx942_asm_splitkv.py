@@ -3,7 +3,7 @@
 """gfx942 packed-varlen hd192 split-KV FMHA: accuracy and timing.
 
 fmha_v3_varlen_fwd num_splits: 0 = auto, 1 = unsplit, 2-8 = forced split.
-Auto uses split-3 when Sk >= 8192 and Q_tiles * heads <= 4 * CU / 3.
+Auto uses split-3 when Sk >= 8192 and 0 < Q_tiles * heads <= 4 * CU / 3.
 Inputs are packed THD, batch 1, BF16, D_QK=192 / D_V=128, non-causal.
 """
 
@@ -97,7 +97,7 @@ def _public(q, k, v, cu_q, cu_k, scale, return_lse=True, out=None):
 
 def _auto_splits(sq, sk, hq):
     q_wgs = (sq + Q_TILE - 1) // Q_TILE * hq
-    return 3 if sk >= 8192 and q_wgs <= 4 * get_cu_num() // 3 else 1
+    return 3 if sk >= 8192 and 0 < q_wgs <= 4 * get_cu_num() // 3 else 1
 
 
 def _empty_final_split(sk, num_splits):
@@ -217,6 +217,21 @@ def _check_auto_grid_limit():
         assert torch.equal(actual, expected) and torch.equal(lse, expected_lse)
 
 
+def _check_empty_query():
+    q, k, v, cu_q, cu_k, scale = _inputs(0, 8192, 4)
+    for return_lse in (False, True):
+        for out, lse in (
+            _public(q, k, v, cu_q, cu_k, scale, return_lse),
+            _fwd(q, k, v, cu_q, cu_k, scale, 0, return_lse),
+            _fwd(q, k, v, cu_q, cu_k, scale, 1, return_lse),
+            _fwd(q, k, v, cu_q, cu_k, scale, 3, return_lse),
+        ):
+            assert out.shape == (0, 4, HD_V) and out.dtype == q.dtype
+            if return_lse:
+                assert lse.shape == (4, 0) and lse.dtype == torch.float32
+    torch.cuda.synchronize()
+
+
 def _check_backward():
     """Backward consumes the split-KV out/LSE; compare dq/dk/dv to FP32 CPU."""
     for sq, sk, hq in ((129, 8192, 4), (4096, 42700, 12)):
@@ -323,6 +338,7 @@ def main():
     _check_logical_intervals()
     _check_graph_and_compile()
     _check_auto_grid_limit()
+    _check_empty_query()
     _check_backward()
     _check_address_limits()
 
