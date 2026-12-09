@@ -2427,6 +2427,25 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_flash_attn_fwd_gfx1201": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/flash_attn_fwd_gfx1201_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/flash_attn_fwd_gfx1201.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-O3'"
+        ],
+        "flags_extra_hip": [
+            "'-O3'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-mllvm -enable-post-misched=1'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_gdr_decode_packed_bf16": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/gdr_decode_packed_bf16_pybind.cu'",

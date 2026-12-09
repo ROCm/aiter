@@ -3093,6 +3093,18 @@ namespace py = pybind11;
           py::arg("k_out"),                                        \
           py::arg("v_out"));
 
+#define FLASH_ATTN_FWD_GFX1201_PYBIND                                   \
+    m.def("flash_attn_fwd_gfx1201",                                     \
+          &aiter::flash_attn_fwd_gfx1201,                               \
+          "gfx1201 dense flash-attention forward, BF16, head size 128.", \
+          py::arg("q"),                                                 \
+          py::arg("k"),                                                 \
+          py::arg("v"),                                                 \
+          py::arg("out"),                                               \
+          py::arg("softmax_lse"),                                       \
+          py::arg("softmax_scale"),                                     \
+          py::arg("causal"));
+
 #define GDR_DECODE_PACKED_BF16_PYBIND                  \
     m.def("gdr_decode_packed_bf16",                    \
           &aiter::gdr_decode_packed_bf16,               \
