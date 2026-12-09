@@ -7,11 +7,11 @@
     "-DOPUS_ENABLE_RUNTIME_QUERY=0"
   ],
   "device_clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project.git 49c41889681640665400cb01c9fbb4c0a024cde4)",
-  "hip_clang_path": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
+  "hip_clang_path": "/root/workspace/llvm-project/build/bin",
   "hipcc": "/opt/rocm/bin/hipcc",
   "kernels": [
     {
-      "co_sha256": "3236f916473ed8c1e4c81ad85c8a491929940dad68acdbc0d94eaac86f99d196",
+      "co_sha256": "2fa1469700ce0d9684dc1457e70dcc57ce318b990ae8a5e2b3dbd753bf2318cb",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -39,7 +39,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "5199f184fde8fd923d052a2cbde3670b80dbf25500eb6abc21721a5fb13cdf75",
+      "co_sha256": "df25362a175788e3ade8088bfbf30072689137d8ad1aff32e970acc52b991330",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -67,7 +67,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "1e259ed1f4420e489edae88e7a6f2400f7837b16eeaf1eebab117505fca656b3",
+      "co_sha256": "a45046979de6e6dc9d584df415026aee2605861f667b87379e4656da6ba0cda6",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -81,7 +81,7 @@
       "kind": "m_grouped",
       "layout": "nn",
       "offload_arch": "gfx950",
-      "sgpr_count": 77,
+      "sgpr_count": 76,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_m_grouped_256x256x128x64_2x2_16x16x32_0x0x0_nn",
@@ -95,7 +95,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "859916d61d0a444d6178eb75ffbcece0e1fa3b70214d5505686f2eaea466bea4",
+      "co_sha256": "6bbbc0efed08d5a7dacf547c17f9f037bc8bdc2a203a719296a5d8976a65e655",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -109,7 +109,7 @@
       "kind": "m_grouped",
       "layout": "nt",
       "offload_arch": "gfx950",
-      "sgpr_count": 77,
+      "sgpr_count": 76,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_m_grouped_256x256x128x64_2x2_16x16x32_0x0x0_nt",
@@ -123,7 +123,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "e432b66a0108de19088e83277e98361d3541dc22fb6b3d11b47e6122bfecb22e",
+      "co_sha256": "de66c8ba087739368124addf93cbb772fc9d163833e990840056f00e84c82294",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -137,8 +137,8 @@
       "kind": "k_grouped",
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 74,
-      "sgpr_spill_count": 0,
+      "sgpr_count": 106,
+      "sgpr_spill_count": 2,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x256x256x64_2x2_16x16x32_0x0x0_tn",
       "tile": [
@@ -151,7 +151,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "e69bb74b0c04ac51ced12b6541fe508c3e9731193910fd98409d6652b21524a2",
+      "co_sha256": "ea9ddddccc2f5b54f66a68e3e9ecddd8d8ff180c802bef019ec8739d7592b1d4",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -165,8 +165,8 @@
       "kind": "k_grouped",
       "layout": "tn_f32",
       "offload_arch": "gfx950",
-      "sgpr_count": 83,
-      "sgpr_spill_count": 0,
+      "sgpr_count": 106,
+      "sgpr_spill_count": 337,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x256x256x64_2x2_16x16x32_0x0x0_tn_f32",
       "tile": [
@@ -176,10 +176,10 @@
       ],
       "undefined_symbols": [],
       "vgpr_count": 512,
-      "vgpr_spill_count": 0
+      "vgpr_spill_count": 40
     },
     {
-      "co_sha256": "fd0100c34a6426f2c81e96ca1fd1eb8ee74a2d3d91d9351bbb3910dcef1ec0ce",
+      "co_sha256": "fb964d3fdec67d8da97dd4f9e41e0ecce9f12e259047be11df8f209ad915eb47",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -193,7 +193,7 @@
       "kind": "k_grouped",
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 66,
+      "sgpr_count": 78,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x256x128x64_2x2_16x16x32_0x0x0_tn",
@@ -203,11 +203,11 @@
         64
       ],
       "undefined_symbols": [],
-      "vgpr_count": 356,
+      "vgpr_count": 364,
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "acbf04427e62d65e5cd590fb1316cbebcc48adb3c40672c473d193464cfcf2a3",
+      "co_sha256": "a7acc20c31efd2d2d2de83ea63b550bca5b0800c308301232c3212803fcf80ec",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -221,8 +221,8 @@
       "kind": "k_grouped",
       "layout": "tn_f32",
       "offload_arch": "gfx950",
-      "sgpr_count": 75,
-      "sgpr_spill_count": 0,
+      "sgpr_count": 106,
+      "sgpr_spill_count": 60,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x256x128x64_2x2_16x16x32_0x0x0_tn_f32",
       "tile": [
@@ -231,11 +231,11 @@
         64
       ],
       "undefined_symbols": [],
-      "vgpr_count": 308,
+      "vgpr_count": 332,
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "491d49c604b46908fab30a3c27c66fa91e209dd0c4a8ee1cb7615b48b319937b",
+      "co_sha256": "1e78d32211d85c75c0d747604389505cb2b27174946a5332859fb83b2c53d588",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -249,7 +249,7 @@
       "kind": "k_grouped",
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 66,
+      "sgpr_count": 78,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x128x256x64_2x2_16x16x32_0x0x0_tn",
@@ -259,11 +259,11 @@
         64
       ],
       "undefined_symbols": [],
-      "vgpr_count": 356,
+      "vgpr_count": 364,
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "9db8ab942bf2b2c31ec63cbdfd4ca996cff57149d3f358c6084dc0949f3555fa",
+      "co_sha256": "e551856a006b2a3615913f075d1deb59cf2969b5343d8b16c0e97f0c5f8a6505",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -277,8 +277,8 @@
       "kind": "k_grouped",
       "layout": "tn_f32",
       "offload_arch": "gfx950",
-      "sgpr_count": 75,
-      "sgpr_spill_count": 0,
+      "sgpr_count": 106,
+      "sgpr_spill_count": 60,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x128x256x64_2x2_16x16x32_0x0x0_tn_f32",
       "tile": [
@@ -287,11 +287,11 @@
         64
       ],
       "undefined_symbols": [],
-      "vgpr_count": 308,
+      "vgpr_count": 332,
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "5f791c182386579142f2742079f08e685efe32f22c83443a2ffa206ab4980b75",
+      "co_sha256": "8859c4e8ed504ded324a536507bf5c6d97e57fce84e34ff9e560f6045fe9bfe2",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -305,7 +305,7 @@
       "kind": "k_grouped",
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 58,
+      "sgpr_count": 70,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x128x128x64_2x2_16x16x32_0x0x0_tn",
@@ -315,11 +315,11 @@
         64
       ],
       "undefined_symbols": [],
-      "vgpr_count": 160,
+      "vgpr_count": 172,
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "851879738e2bb7a94c604ab5481dd61e5d6c3c45c03b7ad612c925489dd1b846",
+      "co_sha256": "669d8e52d823abdc27537497d859fb3dcbf51f563089fa5aec96a14eee9ee859",
       "device_flags": [
         "-Werror=ignored-attributes",
         "-Wno-deprecated-attributes"
@@ -333,7 +333,7 @@
       "kind": "k_grouped",
       "layout": "tn_f32",
       "offload_arch": "gfx950",
-      "sgpr_count": 67,
+      "sgpr_count": 91,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_bf16_k_grouped_256x128x128x64_2x2_16x16x32_0x0x0_tn_f32",
@@ -343,7 +343,7 @@
         64
       ],
       "undefined_symbols": [],
-      "vgpr_count": 180,
+      "vgpr_count": 192,
       "vgpr_spill_count": 0
     }
   ],

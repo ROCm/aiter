@@ -931,7 +931,10 @@ class GroupedFamily(NamedTuple):
 
 
 # sizeof(opus_gemm_a16w16_{m,k}_grouped_plan_kargs_gfx950)
-_GROUPED_PLAN_KARGS_BYTES = {"m_grouped": 3 * 8 + 2 * 4, "k_grouped": 3 * 8 + 6 * 4}
+_GROUPED_PLAN_KARGS_BYTES = {
+    "m_grouped": 3 * 8 + 2 * 4,
+    "k_grouped": 3 * 8 + 8 * 4,
+}  # k: 7 ints + pad
 # opus.hpp deduction guides carry __host__ __device__ (newer clang warns).
 _GROUPED_FLAGS = ("-Werror=ignored-attributes", "-Wno-deprecated-attributes")
 GROUPED_FAMILIES = {

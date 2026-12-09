@@ -92,8 +92,6 @@ void opus_gemm_a16w16_grouped_launch(
   AITER_CHECK(group.size(0) == (masked ? G : M), entry, ": the group tensor must have ",
               masked ? "G" : "M", " entries");
   AITER_CHECK(K % 64 == 0 && K >= 128, entry, ": K=", K, " must be a multiple of 64 and >= 128");
-  AITER_CHECK(masked || M % OPUS_A16W16_GROUP_ALIGN == 0, entry, ": contiguous M=", M,
-              " must be a multiple of ", OPUS_A16W16_GROUP_ALIGN);
   // contiguous: the plan kernel scans the rows a step of OPUS_M_GROUPED_PLAN_UNROLL *
   // OPUS_M_GROUPED_PLAN_THREADS at a time with an int row index.
   constexpr int M_PLAN_MAX = INT_MAX - OPUS_M_GROUPED_PLAN_UNROLL * OPUS_M_GROUPED_PLAN_THREADS;
@@ -149,10 +147,11 @@ void opus_gemm_a16w16_grouped_launch(
   kargs.stride_a_batch = static_cast<int>(a_batch);
   kargs.stride_c_batch = static_cast<int>(c_batch);
 
-  // Grid: an upper bound of the tiles (<= ceil(rows / 256) per group) x N tiles; extra blocks exit.
+  // Grid: an upper bound of the tiles (ceil(rows / 256) per group) x N tiles; extra blocks exit.
+  // contiguous: a nonempty group takes one tile plus (rows - 1) / 256 more, at most min(G, M) are nonempty.
   const int64_t tiles_n = (N + k.b_n - 1) / k.b_n;
-  const int64_t chunks = (M + OPUS_A16W16_GROUP_ALIGN - 1) / OPUS_A16W16_GROUP_ALIGN;
-  const int64_t slots = masked ? G * ((M + 255) / 256) : (chunks + G + 1) / 2;
+  const int64_t nonempty = std::min(G, M);
+  const int64_t slots = masked ? G * ((M + 255) / 256) : nonempty + (M - nonempty) / 256;
   AITER_CHECK(slots * tiles_n <= INT_MAX, entry, ": grid too large");
   const std::string symbol = std::string(k.name) + (b_t ? "_nn" : "_nt");
   const std::string image = symbol + ".co";
@@ -177,7 +176,7 @@ void opus_gemm_a16w16_grouped_launch(
 }
 
 // K-grouped GEMM (DeepGEMM k_grouped): Y[g] = (C[g] +) XQ[rows of g]^T WQ[rows of g], grouped_layout [G] rows
-// per group; groups over seg_len rows split (fp32 Y), workspace = plan table + turn counters.
+// per group (pad: each rounded up to OPUS_A16W16_GROUP_ALIGN rows before the next group starts, else packed); groups over seg_len rows split (fp32 Y), workspace = plan table + turn counters.
 void opus_gemm_a16w16_k_grouped_launch(
     aiter_tensor_t &XQ,
     aiter_tensor_t &WQ,
@@ -186,7 +185,8 @@ void opus_gemm_a16w16_k_grouped_launch(
     std::optional<aiter_tensor_t> C,
     aiter_tensor_t &workspace,
     int kid,
-    int seg_len)
+    int seg_len,
+    bool pad)
 {
   aiter_detail::g_aiter_can_throw = true;
   const char* entry = "opus_gemm_a16w16_k_grouped_launch";
@@ -228,22 +228,15 @@ void opus_gemm_a16w16_k_grouped_launch(
 
   const int64_t lda = XQ.stride(0), ldb = WQ.stride(0), ldc = Y.stride(1);
   AITER_CHECK(XQ.stride(1) == 1 && lda >= M && WQ.stride(1) == 1 && ldb >= N &&
-                  Y.stride(2) == 1 && ldc >= N && Y.stride(0) >= M * ldc,
+                  Y.stride(2) == 1 && ldc >= N &&
+                  (G == 1 || (Y.stride(0) >= N && (Y.stride(0) - N) / ldc >= M - 1)),
               entry, ": XQ, WQ and the matrices of Y must be row-major");
-  AITER_CHECK(lda % 8 == 0 && ldb % 8 == 0 && ldc % 8 == 0 && N % 8 == 0 && Y.stride(0) % 8 == 0,
-              entry, ": N, the row pitches and the group pitch of Y must be multiples of 8 elements");
-  for (const auto* t : {&XQ, &WQ, &Y})
-    AITER_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0, entry,
-                ": XQ / WQ / Y must be 16-byte aligned");
-  if (C)
-    AITER_CHECK(reinterpret_cast<uintptr_t>(C->data_ptr()) % 16 == 0, entry,
-                ": C must be 16-byte aligned");
   AITER_CHECK(seg_len <= 0 || seg_len % OPUS_A16W16_GROUP_ALIGN == 0, entry, ": seg_len=", seg_len,
               " must be a multiple of ", OPUS_A16W16_GROUP_ALIGN);
   const int seg = seg_len > 0 ? seg_len : NO_SPLIT;
   // A segment is addressed with 32-bit byte offsets: at most max_rows rows (the plan kernel traps past it).
-  const int64_t max_rows = INT_MAX / (2 * std::max(lda, ldb)) - 64;
-  AITER_CHECK(max_rows >= OPUS_A16W16_GROUP_ALIGN && ldc * 256 * 4 <= INT_MAX &&
+  const int64_t max_rows = (INT_MAX / 2) / std::max(lda, ldb) - 64;
+  AITER_CHECK(max_rows >= OPUS_A16W16_GROUP_ALIGN && ldc <= INT_MAX / (256 * 4) &&
                   (seg_len <= 0 || seg_len <= max_rows),
               entry, ": seg_len=", seg_len, " exceeds the kernel's 32-bit offsets (at most ", max_rows, " rows)");
 
@@ -271,6 +264,7 @@ void opus_gemm_a16w16_k_grouped_launch(
   plan.full_items = static_cast<int>(full_items);
   plan.turn_count = static_cast<int>(turn_count);
   plan.max_rows = static_cast<int>(std::min<int64_t>(max_rows, INT_MAX));
+  plan.align = pad ? OPUS_A16W16_GROUP_ALIGN : 1;
 
   opus_gemm_a16w16_k_grouped_kargs_gfx950 kargs{};
   kargs.ptr_a = XQ.data_ptr();
@@ -285,7 +279,14 @@ void opus_gemm_a16w16_k_grouped_launch(
   kargs.stride_a = static_cast<int>(lda);
   kargs.stride_b = static_cast<int>(ldb);
   kargs.stride_c = static_cast<int>(ldc);
-  kargs.write_empty = !(C && C->data_ptr() == Y.data_ptr());
+  // Streaming stores write a Y whose rows start anywhere in a cache line (they share lines between tiles)
+  // far slower than ordinary ones, unless Y is far larger than the caches (as the 4-wave GEMM: 256 MiB).
+  const int64_t c_elem = f32 ? 4 : 2;
+  const bool c_unaligned = (ldc * c_elem) % 64 != 0 || (Y.stride(0) * c_elem) % 64 != 0 ||
+                           reinterpret_cast<uintptr_t>(Y.data_ptr()) % 16 != 0;
+  const bool c_plain = c_unaligned && G * M <= (int64_t{1} << 28) / (N * c_elem);
+  kargs.flags = (C && C->data_ptr() == Y.data_ptr() ? 0 : OPUS_K_GROUPED_WRITE_EMPTY) |
+                (c_plain ? OPUS_K_GROUPED_PLAIN_STORES : 0);
 
   const std::string symbol = std::string(k.name) + (f32 ? "_tn_f32" : "_tn");
   const std::string image = symbol + ".co";

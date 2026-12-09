@@ -21,10 +21,10 @@ Token distributions (-t / --dist), mean M_e = ΣM / G:
     zipf       Zipf over a shuffled group order, max ~4x the mean, 10% of the groups empty
     one_group  every token in one group
     tiny       M_e uniform in [1, 63]
-Edge cases (-p edge): shapes off the tile grid (N not a multiple of 8 / of a tile), more than 64 and
-more than 1024 groups, K-grouped bf16 / fp32 / fp32 += / fp32 = c + with and without a split, the
-layout checks, the traps on an unchecked layout outside the contract, the launcher's rejections,
-and FakeTensor / meta tracing. Repeated launches (-p repeat): the same call --launches times, back
+Edge cases (-p edge) cover packed M-grouped rows, shapes off the tile grid (N not a multiple of 8 /
+of a tile), more than 64 and more than 1024 groups, K-grouped bf16 / fp32 / fp32 += / fp32 = c +
+with and without a split, layout checks, traps on unchecked layouts outside the contract, launcher
+rejections, and FakeTensor / meta tracing. Repeated launches (-p repeat) run the same call --launches times, back
 to back in bursts (nothing waits between the launches of a burst), every output bit-equal to the
 first, checked one
 (the plan kernels: a stale read gives a group the wrong rows).
@@ -172,8 +172,9 @@ def sonicmoe_available():
 
 
 def mixed_rows(m):
-    """Rows the mixed-height kernel runs for a group of m rows: the 256 / 192 / 128-row tiles of least
-    cost (100 / 91 / 65) holding them (mixed_counts in the pipeline)."""
+    """M rows executed by the small-expert tile or the 256 / 192 / 128 mixed tiling."""
+    if m <= 64:
+        return 64 if m > 0 else 0
     best = None
     for a2 in range(2):
         for a1 in range(4):
@@ -181,7 +182,7 @@ def mixed_rows(m):
             cost = 100 * a0 + 91 * a1 + 65 * a2
             if best is None or cost < best[0]:
                 best = (cost, 256 * a0 + 192 * a1 + 128 * a2)
-    return best[1] if m else 0
+    return best[1]
 
 
 def offsets(rows):
@@ -221,7 +222,7 @@ def record(ret, name, us, flops, nbytes, err):
 
 @benchmark()
 def test_m_grouped(config, gemm, pass_, dist):
-    """fwd (nt) / dgrad (nn) of one config, the padded contiguous layout."""
+    """Time fwd (NT) and dgrad (NN) with already permuted padded and packed rows."""
     G, total, gemms = CONFIGS[config]
     N, K = gemms[gemm]
     layout = "nt" if pass_ == "fwd" else "nn"
@@ -238,6 +239,7 @@ def test_m_grouped(config, gemm, pass_, dist):
     d = torch.empty(m_pad, N, dtype=dtypes.bf16)
     d_compact = torch.empty(m_sum, N, dtype=dtypes.bf16)
     valid = grouped_layout >= 0
+    packed_layout = grouped_layout[valid]
 
     def refs():
         c = 0
@@ -258,6 +260,11 @@ def test_m_grouped(config, gemm, pass_, dist):
             d,
             lambda: opus(a, b, d, grouped_layout),
             lambda g: d[starts[g] : starts[g] + rows[g]],
+        ),
+        "opus_packed": (
+            d_compact,
+            lambda: opus(a_compact, b, d_compact, packed_layout),
+            lambda g: d_compact[compact_rows[g] : compact_rows[g + 1]],
         ),
         # gmm's rhs is [G, K, N]: nt passes W as a transposed view
         "triton_gmm": (
@@ -746,6 +753,136 @@ def test_m_grouped_edge(layout, G, N, K, dist, mean):
     return {"gfx": get_gfx_runtime(), "ΣM": sum(rows), "err": err, "max_abs": max_abs}
 
 
+_BOUNDARY_ROWS = (
+    0,
+    1,
+    2,
+    3,
+    7,
+    15,
+    16,
+    17,
+    31,
+    32,
+    33,
+    63,
+    64,
+    65,
+    127,
+    128,
+    129,
+    191,
+    192,
+    255,
+    256,
+    257,
+    513,
+)
+
+
+def test_m_grouped_heterogeneous():
+    """One launch per interface covers empty experts and both sides of M tile boundaries."""
+    rows = _BOUNDARY_ROWS
+    sentinel = -512  # A stray write of NaN to an inactive row must fail too.
+    G, M, K, max_m = len(rows), sum(rows), 128, max(rows)
+    counts = torch.tensor(rows, dtype=dtypes.i32)
+    group = torch.repeat_interleave(
+        torch.arange(G, dtype=dtypes.i32), counts, output_size=M
+    )
+    a = torch.randn(M, K, dtype=dtypes.bf16)
+    starts, capacity, padded_group = padded_layout(rows)
+    a_pad = to_padded(a, rows, starts, capacity)
+    valid = torch.arange(max_m)[None, :] < counts[:, None]
+    a_masked = torch.full((G, max_m, K), float("nan"), dtype=a.dtype)
+    a_masked[valid] = a
+    ranges = list(itertools.pairwise(itertools.accumulate([0, *rows])))
+    for N in (129, 257):
+        b_nt = torch.randn(G, N, K, dtype=dtypes.bf16) * K**-0.5
+        ref = torch.cat(
+            [run_torch(a[s:e], b_nt[g], "nt") for g, (s, e) in enumerate(ranges)]
+        ).to(a.dtype)
+        # NN needs an 8-element row pitch for its [G, K, N] weights.
+        b_nn = torch.zeros(G, K, (N + 7) // 8 * 8, dtype=dtypes.bf16)[:, :, :N]
+        b_nn.copy_(b_nt.transpose(1, 2))
+        for launch, b in (
+            (m_grouped_bf16_gemm_nt_contiguous, b_nt),
+            (m_grouped_bf16_gemm_nn_contiguous, b_nn),
+        ):
+            # the same call takes packed rows and rows padded with -1 (NaN in a_pad): -1 rows stay untouched
+            for x, ids in ((a, group), (a_pad, padded_group)):
+                d = torch.full((x.size(0) + 1, N), sentinel, dtype=a.dtype)
+                launch(x, b, d[:-1], ids)
+                torch.testing.assert_close(d[:-1][ids >= 0], ref, rtol=1e-2, atol=1e-2)
+                assert (d[:-1][ids < 0] == sentinel).all() and (d[-1] == sentinel).all()
+        d = torch.full((G, max_m, N), sentinel, dtype=a.dtype)
+        m_grouped_bf16_gemm_nt_masked(a_masked, b_nt, d, counts, M // G)
+        torch.testing.assert_close(d[valid], ref, rtol=1e-2, atol=1e-2)
+        assert (d[~valid] == sentinel).all()
+    aiter.logger.info("m_grouped heterogeneous packed, padded and masked: passed")
+
+
+def test_k_grouped_strided():
+    """Exercise odd TN widths, unaligned views, split accumulation and destination guards, on
+    padded rows (pad=True) and on packed rows (pad=False)."""
+    cases = (
+        (7, 1, 0, (0, 1, 129, 257)),
+        (16, 17, 0, (0, 0)),
+        (129, 257, 0, _BOUNDARY_ROWS),
+        (257, 129, 2, (0, 1, 129, 257)),
+        (257, 257, 7, (0, 1, 129, 257)),
+        (16, 24, 1, (0, 1, 129, 257)),
+    )
+    for (M, N, extra, rows), pad in itertools.product(cases, (True, False)):
+        # packed: group g right after group g - 1
+        starts = (
+            padded_layout(rows)[0]
+            if pad
+            else list(itertools.accumulate([0, *rows[:-1]]))
+        )
+        R = starts[-1] + rows[-1]  # The final input row has no following pad rows.
+        counts = torch.tensor(rows, dtype=dtypes.i32)
+        offset = int(extra > 0)
+
+        def operand(width):
+            buf = torch.full((R, width + extra), float("nan"), dtype=dtypes.bf16)
+            x = buf[:, offset : offset + width]
+            for start, count in zip(starts, rows):
+                x[start : start + count] = torch.randint(-1, 2, (count, width)).to(
+                    x.dtype
+                )
+            return x
+
+        a, b = operand(M), operand(N)
+        products = torch.stack(
+            [run_torch(a[s : s + n], b[s : s + n], "tn") for s, n in zip(starts, rows)]
+        )
+        for mode, seg in (
+            ("bf16", 0),
+            ("f32", None),
+            ("f32_src", 128),
+            ("f32_acc", 128),
+        ):
+            dtype = dtypes.bf16 if mode == "bf16" else dtypes.fp32
+            buf = torch.full((len(rows), M, N + extra), -999, dtype=dtype)
+            d = buf[..., offset : offset + N]
+            c = None
+            if mode == "f32_acc":
+                c = d
+            elif mode == "f32_src":
+                c = torch.empty_like(buf)[..., offset : offset + N]
+            if c is not None:
+                c.copy_(torch.randint(-5, 6, d.shape))
+            expected = products if c is None else products + c
+            k_grouped_bf16_gemm_tn_contiguous(
+                a, b, d, counts, c=c, seg_len=seg, pad=pad
+            )
+            torch.testing.assert_close(d, expected.to(dtype), rtol=0, atol=0)
+            assert (buf[..., :offset] == -999).all() and (
+                buf[..., offset + N :] == -999
+            ).all()
+    aiter.logger.info("k_grouped odd and unaligned TN, padded and packed rows: passed")
+
+
 @benchmark()
 def test_k_grouped_edge(G, N, K, dist, mean, mode, seg_len):
     """K-grouped off the tile grid, bf16 / fp32 / fp32 += / fp32 = c + output; seg_len: None the
@@ -814,7 +951,7 @@ def test_repeat(kind, G, N, K, dist, mean, seg_len, launches):
 
 
 def test_m_grouped_layout_check():
-    """The M-grouped layout check: every group one run of rows starting at a multiple of 128."""
+    """The M-grouped layout check: every group one run of rows, starting anywhere."""
     N, K = 256, 192
     align = get_mk_alignment_for_contiguous_layout()
 
@@ -826,11 +963,15 @@ def test_m_grouped_layout_check():
         m_grouped_bf16_gemm_nt_contiguous(a, b, d, layout, check_layout=True)
         return a, b, d, layout
 
-    pad = [-1] * (align - 100)
-    # accepted: padded groups, in any order, an empty group
+    padding = [-1] * (align - 100)
+    # accepted: padded or packed groups, in any order, an empty group, rows of no group
     for layout, G in (
-        ([0] * 100 + pad + [1] * align, 2),
-        ([2] * 100 + pad + [0] * 100 + pad, 3),
+        ([0] * 100 + padding + [1] * align, 2),
+        ([2] * 100 + padding + [0] * 100 + padding, 3),
+        ([0] * 100 + [1] * 100 + [-1] * (2 * align - 200), 2),
+        ([1], 3),
+        ([0] + [1] * 127, 2),
+        ([2] * 3 + [0] * 5 + [-1], 3),
     ):
         a, b, d, layout = call(layout, G)
         for g in range(G):
@@ -841,12 +982,13 @@ def test_m_grouped_layout_check():
                     ref, d[rows].float(), rtol=1e-2, atol=1e-2, msg=f"group {g} "
                 )
                 assert err == 0, f"m_grouped layout: group {g}: {err:.2%} outside"
-    # rejected: packed groups, a group in two runs, interleaved rows, an id >= G
+        assert torch.isnan(d[layout < 0]).all(), "a -1 row was written"
+    # rejected: a group in two runs, interleaved rows, an id >= G
     for layout, G, want in (
-        ([0] * 100 + [1] * 100 + [-1] * (2 * align - 200), 2, "multiple of 128"),
-        ([0] * 50 + pad + [0] * 50 + [1] * align, 2, "multiple of 128"),
-        ([0] * align + [1] * align + [0] * align, 2, "multiple of 128"),
-        ([0, 1] * align, 2, "multiple of 128"),
+        ([0] * 50 + padding + [0] * 50 + [1] * align, 2, "one run"),
+        ([0] * align + [1] * align + [0] * align, 2, "one run"),
+        ([0, 1] * align, 2, "one run"),
+        ([0, 1, 0], 2, "one run"),
         ([0] * 100 + [7] * (align - 100), 1, "must be < G"),
     ):
         try:
@@ -861,7 +1003,8 @@ def test_m_grouped_layout_check():
 
 
 def test_k_grouped_layout_check():
-    """The K-grouped layout check: groups start at multiples of 128 rows, the last one unpadded."""
+    """The K-grouped layout check: groups start at multiples of 128 rows, the last one unpadded
+    (pad=True), or one right after the other (pad=False)."""
     N, K = 128, 192
     align = get_mk_alignment_for_contiguous_layout()
 
@@ -873,9 +1016,15 @@ def test_k_grouped_layout_check():
         k_grouped_bf16_gemm_tn_contiguous(dy, x, dw, ks, **kwargs)
         return dy, x, dw
 
-    # accepted: the last group unpadded (one group; two groups, the second at row 128)
-    for rows, total in (([100], 100), ([100, 100], align + 100), ([0, 100], 100)):
-        dy, x, dw = call(rows, total, check_layout=True)
+    # accepted: the last group unpadded (one group; two groups, the second at row 128); packed rows
+    for rows, total, pad in (
+        ([100], 100, True),
+        ([100, 100], align + 100, True),
+        ([0, 100], 100, True),
+        ([100, 100], 200, False),
+        ([0, 37, 50, 129], 216, False),
+    ):
+        dy, x, dw = call(rows, total, check_layout=True, pad=pad)
         start = 0
         for g, m in enumerate(rows):
             ref = run_torch(dy[start : start + m], x[start : start + m], "tn")
@@ -883,7 +1032,7 @@ def test_k_grouped_layout_check():
                 ref, dw[g], rtol=1e-3, atol=1e-3, msg=f"layout {rows}: group {g} "
             )
             assert err == 0, f"layout {rows}: group {g}: {err:.2%} outside rtol/atol"
-            start += -(-m // align) * align
+            start += -(-m // align) * align if pad else m
     # rejected: packed groups (group 1 would be read from row 128, past the 200 rows)
     for rows, total in (([100, 100], 200), ([100, 100], align + 99), ([129], 128)):
         try:
@@ -892,6 +1041,13 @@ def test_k_grouped_layout_check():
             assert "multiple of 128" in str(e), e
         else:
             raise AssertionError(f"layout {rows} in {total} rows was not rejected")
+    # rejected: packed groups past the rows of a / b
+    try:
+        call([100, 100], 199, check_layout=True, pad=False)
+    except ValueError as e:
+        assert "ends at row 200 of 199" in str(e), e
+    else:
+        raise AssertionError("packed groups past the rows were not rejected")
     # rejected: an unsplit group over the 32-bit byte offsets of a (row pitch 2^22: 447 rows); the
     # same rows in two groups pass the check
     pitch, rows = 1 << 22, 448
@@ -920,7 +1076,7 @@ def test_k_grouped_layout_check():
 
 
 # A layout outside the contract traps in the plan kernel, which fails the process: every case runs
-# in a child process. argv[1]: ("k", rows per group, R, seg_len) or ("m", layout, G).
+# in a child process. argv[1]: ("k", rows per group, R, seg_len[, pad]) or ("m", layout, G).
 _BAD_LAYOUT_CHILD = """
 import sys
 import torch
@@ -933,12 +1089,14 @@ from aiter.ops.opus import (
 case = eval(sys.argv[1])
 torch.set_default_device("cuda")
 if case[0] == "k":
-    _, rows, total, seg = case
+    _, rows, total, seg, *rest = case
     dy = torch.randn(total, 128, dtype=dtypes.bf16)
     x = torch.randn(total, 192, dtype=dtypes.bf16)
     dw = torch.zeros(len(rows), 128, 192, dtype=dtypes.fp32)
     ks = torch.tensor(rows, dtype=dtypes.i32)
-    k_grouped_bf16_gemm_tn_contiguous(dy, x, dw, ks, seg_len=seg)
+    k_grouped_bf16_gemm_tn_contiguous(
+        dy, x, dw, ks, seg_len=seg, pad=rest[0] if rest else True
+    )
 else:
     _, layout, G = case
     a = torch.randn(len(layout), 192, dtype=dtypes.bf16)
@@ -955,10 +1113,10 @@ print("FINISHED")
 def test_bad_layout_traps():
     """A layout outside the contract, unchecked (check_layout=False): the plan kernel traps and
     the process fails. K-grouped: a group past the rows of a / b, with and without a split (with a
-    split such a layout has more full segments than R / seg_len). M-grouped: a group starting off
-    a multiple of 128 rows, a group in two runs, an id >= G. Each launch runs in a child process;
-    the layouts inside the contract finish."""
-    pad = [-1] * 28
+    split such a layout has more full segments than R / seg_len). M-grouped: a group in two runs, an id >= G.
+    Each launch runs in a child process. Layouts inside the contract (M-grouped: padded or packed
+    groups, starting anywhere) finish."""
+    padding = [-1] * 28
     # (case, traps)
     for case, traps in (
         (("k", [256, 128], 384, 128), False),
@@ -969,11 +1127,16 @@ def test_bad_layout_traps():
         (("k", [256, 128], 300, 128), True),
         # group 1: one of its two full segments fits
         (("k", [128, 300], 300, 128), True),
-        (("k", [100, 100], 200, None), True),  # packed groups
-        (("m", [0] * 100 + pad + [1] * 128, 2), False),
-        (("m", [0] + [1] * 127, 2), True),  # group 1 starts at row 1
-        (("m", [0] * 100 + [1] * 100 + [-1] * 56, 2), True),  # packed groups
+        (("k", [100, 100], 200, None), True),  # packed groups, pad=True
+        (("k", [100, 100], 200, None, False), False),  # packed groups, pad=False
+        (("k", [300, 100], 400, 128, False), False),  # packed, group 0 split
+        (("k", [100, 100], 199, None, False), True),  # packed, one row past R
+        (("m", [0] * 100 + padding + [1] * 128, 2), False),
+        (("m", [0] + [1] * 127, 2), False),  # group 1 starts at row 1
+        (("m", [0] * 100 + [1] * 100 + [-1] * 56, 2), False),  # packed groups
+        (("m", [0, 1, 1], 2), False),
         (("m", [0] * 128 + [1] * 128 + [0] * 128, 2), True),  # group 0 in two runs
+        (("m", [0, 1, 0], 2), True),
         (("m", [0] * 100 + [7] * 28, 1), True),  # id >= G
     ):
         child = subprocess.run(
@@ -1082,6 +1245,9 @@ def test_traced():
         layout = t(M, dtype=dtypes.i32)
         m_grouped_bf16_gemm_nt_contiguous(t(M, K), t(G, N, K), t(M, N), layout)
         m_grouped_bf16_gemm_nn_contiguous(t(M, K), t(G, K, N), t(M, N), layout)
+        m_grouped_bf16_gemm_nt_contiguous(
+            t(3, K), t(G, N, K), t(3, N), t(3, dtype=dtypes.i32)
+        )
         m_grouped_bf16_gemm_nt_masked(
             t(G, M, K), t(G, N, K), t(G, M, N), t(G, dtype=dtypes.i32), M
         )
@@ -1198,7 +1364,7 @@ def main():
         return rows
 
     if "edge" in args.passes:
-        # (layout, G, N, K, dist, mean M_e): nn needs N % 8 == 0 (the row pitch of b)
+        # These NN cases use contiguous weights with an 8-element row pitch alignment.
         summarize(
             "grouped fwd / dgrad edge",
             run_cases(
@@ -1240,6 +1406,8 @@ def main():
                 ],
             ),
         )
+        test_m_grouped_heterogeneous()
+        test_k_grouped_strided()
         test_m_grouped_layout_check()
         test_k_grouped_layout_check()
         test_bad_layout_traps()

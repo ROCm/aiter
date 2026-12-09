@@ -308,7 +308,7 @@ __device__ inline tile_t k_grouped_tile(const K& kargs, int slot) {
     const int tiles_m = ceil_div(kargs.m, T::B_M);
     const int* const e = kargs.table + 4 * (slot / tiles_m);
     const int group = e[0], rows = e[2];
-    if (group < 0 || (rows == 0 && !kargs.write_empty)) return {-1, 0, 0, 0};   // empty: C_g = src_g (or 0)
+    if (group < 0 || (rows == 0 && !(kargs.flags & OPUS_K_GROUPED_WRITE_EMPTY))) return {-1, 0, 0, 0};   // empty: C_g = src_g (or 0)
     return {(slot % tiles_m) * T::B_M, kargs.m, group, 0, T::B_M, e[1], rows, e[3] & 0xffff, e[3] >> 16};
 }
 
@@ -317,7 +317,6 @@ __device__ inline tile_t k_grouped_tile(const K& kargs, int slot) {
 // opus::sync_threads() is a bare s_barrier: every LDS write / read waits (lgkmcnt) before it.
 __device__ inline void k_grouped_plan_body(const opus_gemm_a16w16_k_grouped_plan_kargs_gfx950& k) {
     constexpr int NT = OPUS_K_GROUPED_PLAN_THREADS;
-    constexpr int ALIGN = OPUS_A16W16_GROUP_ALIGN;
     __shared__ int s_rows[NT], s_full[NT];
     const int tid = opus::thread_id_x();
     auto entry = [&](int i, int group, int row0, int rows, int seg, int nseg) {
@@ -334,7 +333,7 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a16w16_k_grouped_plan
         const int g = base + tid;
         const int size = g < k.groups ? k.grouped_layout[g] : 0;
         const int rows = size < 0 ? 0 : size < k.rows ? size : k.rows;
-        const int f = rows / k.seg_len, padded = (rows + ALIGN - 1) / ALIGN * ALIGN;
+        const int f = rows / k.seg_len, padded = (rows + k.align - 1) & ~(k.align - 1);   // a power of 2
         int sum_rows = padded, sum_full = f;   // inclusive prefix sums over the chunk
         for (int d = 1; d < NT; d <<= 1) {
             s_rows[tid] = sum_rows;
@@ -380,25 +379,23 @@ __device__ inline void k_grouped_plan_body(const opus_gemm_a16w16_k_grouped_plan
         k.turn[i] = 0;
 }
 
-// M-grouped plan (one workgroup, contiguous): the rows and the first row of each group of grouped_layout.
-// A layout outside the contract would compute the wrong rows silently, so it traps (as the K-grouped plan):
-// an id >= G, a group that starts off a multiple of ALIGN rows, a group in more than one run of rows.
+// M-grouped plan (one workgroup, contiguous): the first row and the rows of each group of grouped_layout.
+// A group is one run of rows that starts anywhere, a -1 row belongs to no group: packed rows and rows padded
+// with -1 are the same to it. A layout outside the contract would compute the wrong rows silently, so it
+// traps (as the K-grouped plan): an id >= G, a group in more than one run of rows.
 __device__ inline void m_grouped_plan_body(const opus_gemm_a16w16_m_grouped_plan_kargs_gfx950& k) {
     constexpr int NT = OPUS_M_GROUPED_PLAN_THREADS, MAX_G = OPUS_M_GROUPED_PLAN_MAX_GROUPS;
-    constexpr int ALIGN = OPUS_A16W16_GROUP_ALIGN;
-    __shared__ int s_rows[MAX_G], s_first[MAX_G], s_runs[MAX_G];
+    __shared__ int s_end[MAX_G], s_first[MAX_G];   // the row after a group's run, its first row (none: m)
     const int tid = opus::thread_id_x(), lane_id = tid % 64;
-    auto add = [](int* p, int v) { __hip_atomic_fetch_add(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
-    auto lower = [](int* p, int v) { __hip_atomic_fetch_min(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
+    auto put = [](int* p, int v) { __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
     for (int g = tid; g < k.groups; g += NT) {
-        s_rows[g] = 0;
+        s_end[g] = 0;
         s_first[g] = k.m;
-        s_runs[g] = 0;
     }
     opus::s_waitcnt_lgkmcnt(opus::number<0>{});
     opus::sync_threads();
     // U rows a thread per step, each with the row before it, loaded together (the scan is bound by the
-    // latency of the loads).
+    // latency of the loads). Only the rows where the id changes touch the LDS.
     constexpr int U = OPUS_M_GROUPED_PLAN_UNROLL;   // the launcher keeps M + U * NT in an int
     for (int base = tid - lane_id; base < k.m; base += U * NT) {
         int at[U], before_at[U];
@@ -410,46 +407,50 @@ __device__ inline void m_grouped_plan_body(const opus_gemm_a16w16_m_grouped_plan
         }
 #pragma clang loop unroll(full)
         for (int j = 0; j < U; ++j) {
-            const int row0 = base + j * NT, r = row0 + lane_id;
+            const int r = base + j * NT + lane_id;
             const int g = r < k.m ? at[j] : -1, before = r > 0 ? before_at[j] : -1;
             if (g >= k.groups) __builtin_trap();
-            // A run starts where the id differs from the row before: only at a multiple of ALIGN rows.
-            if (g >= 0 && g != before) {
-                if (r % ALIGN != 0) __builtin_trap();
-                add(&s_runs[g], 1);
-            }
-            const int g0 = __builtin_amdgcn_readfirstlane(g);
-            if (__builtin_amdgcn_ballot_w64(g != g0) == 0) {   // one group (or padding) in the 64 rows
-                if (lane_id == 0 && g >= 0) {
-                    add(&s_rows[g], min(64, k.m - row0));
-                    lower(&s_first[g], r);
-                }
-            } else if (g >= 0) {
-                add(&s_rows[g], 1);
-                lower(&s_first[g], r);
-            }
+            // A run starts where the id differs from the row before: once per group.
+            if (g >= 0 && before != g &&
+                __hip_atomic_exchange(&s_first[g], r, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP) != k.m)
+                __builtin_trap();
+            // ... and ends before the row where the id changes again, or at row M.
+            if (r < k.m && before >= 0 && before < k.groups && before != g) put(&s_end[before], r);
+            if (r == k.m - 1 && g >= 0) put(&s_end[g], k.m);
         }
     }
     opus::s_waitcnt_lgkmcnt(opus::number<0>{});
     opus::sync_threads();
     for (int g = tid; g < k.groups; g += NT) {
-        if (s_runs[g] > 1) __builtin_trap();
-        k.rows[g] = s_rows[g];
-        k.first[g] = s_rows[g] > 0 ? s_first[g] : 0;
+        const int end = s_end[g], first = end > 0 ? s_first[g] : 0;
+        k.rows[g] = end - first;
+        k.first[g] = first;
     }
 }
 
-// Run time of a 256 / 192 / 128-row tile (gfx950, % of 256); keeps a group <= ceil(rows / 256) tiles (grid bound).
+// Run time of a 256 / 192 / 128-row tile (gfx950, % of 256).
 constexpr int MIXED_COST[3] = {100, 91, 65};
+constexpr int MIXED_MAX_192 = 3, MIXED_MAX_128 = 1;
+
+// Even using every cheaper tile saves less than one extra 256-row tile costs.
+// The all-256 candidate therefore bounds the cheapest mix to exactly ceil(rows / 256) tiles.
+static_assert(MIXED_COST[0] >= MIXED_COST[1] && MIXED_COST[0] >= MIXED_COST[2] &&
+              MIXED_MAX_192 * (MIXED_COST[0] - MIXED_COST[1]) +
+              MIXED_MAX_128 * (MIXED_COST[0] - MIXED_COST[2]) < MIXED_COST[0]);
+
+__device__ inline int m_tile_count(unsigned rows) {
+    return (rows + 255) / 256;  // rows is a nonnegative int, including INT_MAX
+}
 
 // counts[h]: the H[h]-row tiles of the cheapest tiling of `rows` rows.
 template<int H0, int H1, int H2>
 __device__ inline void mixed_counts(int rows, int (&counts)[3]) {
+    static_assert(H0 == 256 && H1 == 192 && H2 == 128);
     int best = 0x7fffffff;
-    for (int a2 = 0; a2 <= 1; ++a2) {                                  // 2 H2 tiles: one H0 is cheaper
-        for (int a1 = 0; a1 <= 3; ++a1) {                              // 4 H1 = 3 H0
+    for (int a2 = 0; a2 <= MIXED_MAX_128; ++a2) {                      // 2 H2 tiles: one H0 is cheaper
+        for (int a1 = 0; a1 <= MIXED_MAX_192; ++a1) {                  // 4 H1 = 3 H0
             const int rest = rows - a1 * H1 - a2 * H2;
-            const int a0 = rest > 0 ? (rest + H0 - 1) / H0 : 0;
+            const int a0 = rest > 0 ? m_tile_count(rest) : 0;
             const int cost = a0 * MIXED_COST[0] + a1 * MIXED_COST[1] + a2 * MIXED_COST[2];
             if (cost < best) {
                 best = cost;
@@ -484,22 +485,16 @@ __device__ inline void mixed_band_order(int wgid, int tiles, int tiles_n, int& t
 // M-grouped tile of block wgid: the tiles of all groups numbered in group order (masked: ptr_first nullptr).
 template<int H0, int H1, int H2, class K>
 __device__ inline tile_t m_grouped_tile(const K& kargs, int wgid, int tiles_n, int& n_tile) {
-    constexpr int ALIGN = OPUS_A16W16_GROUP_ALIGN;
     constexpr tile_t none = {-1, 0, 0, 0};
     constexpr int H[3] = {H0, H1, H2};
     const int lane_id = opus::thread_id_x() % 64;
     const int groups = kargs.groups, c = ceil_div(groups, 64);
     auto group_rows = [&](int g) { const int m = kargs.ptr_rows[g]; return m < 0 ? 0 : m < kargs.m ? m : kargs.m; };
-    auto group_tiles = [&](int rows) {
-        int counts[3];
-        mixed_counts<H0, H1, H2>(rows, counts);
-        return rows > 0 ? counts[0] + counts[1] + counts[2] : 0;
-    };
     int lane_tiles = 0;
 #pragma clang loop unroll_count(4)
     for (int i = 0; i < c; ++i) {
         const int g = lane_id * c + i;
-        lane_tiles += group_tiles(g < groups ? group_rows(g) : 0);
+        lane_tiles += m_tile_count(g < groups ? group_rows(g) : 0);
     }
     const int tiles_incl = wave_inclusive_sum(lane_tiles, lane_id);
     const int tiles = __builtin_amdgcn_readlane(tiles_incl, 63);
@@ -511,7 +506,7 @@ __device__ inline tile_t m_grouped_tile(const K& kargs, int wgid, int tiles_n, i
     for (int b = 0; b < c; b += 64) {   // lane l's groups, 64 at a time (one step for G <= 4096)
         const int i = b + lane_id, g = l * c + i;
         const int rows = i < c && g < groups ? group_rows(g) : 0;
-        const int n = group_tiles(rows);
+        const int n = m_tile_count(rows);
         const int t_incl = wave_inclusive_sum(n, lane_id) + tile_base;
         const unsigned long long hit = __builtin_amdgcn_ballot_w64(t < t_incl);
         if (hit != 0) {
@@ -521,7 +516,9 @@ __device__ inline tile_t m_grouped_tile(const K& kargs, int wgid, int tiles_n, i
             int local = t - (__builtin_amdgcn_readlane(t_incl, q) - __builtin_amdgcn_readlane(n, q));
             const bool masked = kargs.ptr_first == nullptr;
             const int row0 = masked ? 0 : kargs.ptr_first[group];
-            const int m_end = masked ? grows : min(row0 + (grows + ALIGN - 1) / ALIGN * ALIGN, kargs.m);
+            const int m_end = min(row0 + grows, kargs.m);   // a tile reads and writes the group's rows only
+            // A group of up to 64 rows: one 64-row tile.
+            if (grows <= 64) return {row0, m_end, group, masked ? group : 0, 64};
             int cnt[3];
             mixed_counts<H0, H1, H2>(grows, cnt);
             int ofs = 0;
@@ -544,7 +541,10 @@ __device__ inline tile_t m_grouped_tile(const K& kargs, int wgid, int tiles_n, i
 // ============================================================================
 // One B_M x B_N tile of C (c_tile, columns from col), LDS smem_ab of at least Traits::LDS_BYTES:
 // 2 x 2 waves, quadrants C00 / C10 / C01 / C11.
-template<typename Traits, typename Kargs>
+// Way (K-grouped): how C goes out. 0: 16-byte streaming stores, no chunk of the tile across column N;
+// 1: the chunk across column N in pieces; 2: as 1 with ordinary stores (see OPUS_K_GROUPED_PLAIN_STORES).
+// A tile picks its body up front: a branch in the write-back itself slows every tile (measured 5-9%).
+template<typename Traits, int Way = 0, typename Kargs>
 __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs,
                                                               const opus_a16w16_grouped::tile_t& c_tile, int col,
                                                               char* const smem_ab) {
@@ -554,6 +554,7 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
     using namespace opus_a16w16_grouped;
 
     using T = opus::remove_cvref_t<Traits>;
+    static_assert(Way == 0 || T::K_GROUPED);
     using D_A = typename T::D_A;
     using D_B = typename T::D_B;
     using D_ACC = typename T::D_ACC;
@@ -573,6 +574,11 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
     }();
 
     // Buffer views of A / B / C: 64-bit tile bases, ranges ending at the tile.
+    // K-grouped operands are read as stored: any M / N, any row pitch, any element-aligned base. A copy that
+    // runs past column M / N reads on into the next row, into columns of C that are never written. The
+    // copies are bounds-checked 4 bytes (2 elements) at a time and one that crosses the end loads zeros, so
+    // the ranges end one element past the segment's last one: that keeps the copy holding the last element
+    // (M / N odd) and still drops the one after it.
     const int stride_out = kargs.stride_c;
     const int c_n_rem = kargs.n - col;
     const int rows_in = c_tile.m_end - row < T::B_M ? c_tile.m_end - row : T::B_M;
@@ -581,7 +587,7 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
             return make_gmem(reinterpret_cast<const D_A*>(kargs.ptr_a)
                                  + static_cast<long long>(c_tile.k_row0) * kargs.stride_a + row,
                              __builtin_amdgcn_readfirstlane(static_cast<unsigned int>(
-                                 max(c_tile.k_rows * kargs.stride_a - row, 0) * sizeof(D_A))));
+                                 (c_tile.k_rows ? (c_tile.k_rows - 1) * kargs.stride_a + kargs.m - row + 1 : 0) * sizeof(D_A))));
         else   // A [M][K] (masked: + the batch of the group)
             return make_gmem(reinterpret_cast<const D_A*>(kargs.ptr_a)
                                  + static_cast<long long>(batch_id) * kargs.stride_a_batch
@@ -594,7 +600,7 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
             return make_gmem(reinterpret_cast<const D_B*>(kargs.ptr_b)
                                  + static_cast<long long>(c_tile.k_row0) * kargs.stride_b + col,
                              __builtin_amdgcn_readfirstlane(static_cast<unsigned int>(
-                                 max(c_tile.k_rows * kargs.stride_b - col, 0) * sizeof(D_B))));
+                                 (c_tile.k_rows ? (c_tile.k_rows - 1) * kargs.stride_b + kargs.n - col + 1 : 0) * sizeof(D_B))));
         else   // B[g]: [N][K] (B_T: [K][N])
             return make_gmem(reinterpret_cast<const D_B*>(kargs.ptr_b) + c_tile.group * kargs.stride_b_group
                                  + col * (T::B_T ? 1 : kargs.stride_b),
@@ -904,14 +910,67 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
             return static_cast<int>(thread_id_x());
         }
     }();
-    // Last tile column with N % VEC_OUT != 0: per-element stores (K-grouped: N % 8 == 0, never).
-    const bool ragged = !T::K_GROUPED && c_n_rem < T::B_N && (c_n_rem % VEC_OUT) != 0;   // wave-uniform
+    // Last tile column with N % VEC_OUT != 0: a chunk lies across column N. The descriptor only bounds rows,
+    // so a 16-byte store there would spill into the next row. M-grouped: per-element stores (wave-uniform);
+    // K-grouped: the tile runs the Way 1 / 2 body.
+    const bool ragged = !T::K_GROUPED && c_n_rem < T::B_N && (c_n_rem % VEC_OUT) != 0;
     // columns >= N: offset 2^31 bytes, dropped by the buffer descriptor
     constexpr int OOB = static_cast<int>((1u << 31) / sizeof(D_OUT));
     constexpr int OUT_ITERS = T::HALF_B_M * T::HALF_B_N / (T::BLOCK_SIZE * VEC_OUT);
+    constexpr int C_PIECES = VEC_OUT == 8 ? 3 : 2;   // log2(VEC_OUT)
     using out_vec_t = opus::vector_t<D_OUT, VEC_OUT>;
-    auto copy_output = [&](int half_tile_m, int half_tile_n, const auto& src) {
-        if (!ragged) {
+    // Way 1 / 2: whole chunks, and the chunk across column N as its columns under N in pieces of VEC_OUT / 2,
+    // / 4, .. 1 elements (one store per set bit of their count), read from the stage again. src holds the
+    // whole chunks only; the pieces read theirs here, all of a size before its stores (a read between the
+    // stores waits for each one: measured 9-20% of an fp32 launch with N odd). Way 2: ordinary stores instead of streaming ones.
+    auto copy_pieces = [&](int half_tile_m, int half_tile_n, const auto& src) __attribute__((always_inline)) {
+        constexpr int AUX = Way == 2 ? 0 : 2;
+        struct chunk_t { int s_ofs, c_ofs, left; };   // offsets in the stage / in C, columns of the chunk under N
+        auto chunk = [&](int i) {
+            const int linear = output_thread_id * VEC_OUT + i * T::BLOCK_SIZE * VEC_OUT;
+            const int r = linear / T::HALF_B_N + half_tile_m * T::HALF_B_M;
+            const int cl = linear % T::HALF_B_N, c = cl + half_tile_n * T::HALF_B_N;
+            return chunk_t{r * c_lds_stride + (FULL ? c : cl), r * stride_out + c, c_n_rem - c};
+        };
+        auto first = [&](const chunk_t& k, int piece) { return k.left & (VEC_OUT - 2 * piece); };   // after the larger pieces
+        auto p_ofs = [&](const chunk_t& k, int piece) {
+            return k.left > 0 && k.left < VEC_OUT && (k.left & piece) ? k.c_ofs + first(k, piece) : OOB;
+        };
+        if constexpr (RMW) {
+            opus::static_for<OUT_ITERS>([&](auto i) {
+                const chunk_t k = chunk(decltype(i)::value);
+                store<VEC_OUT>(g_c, load<VEC_OUT>(s_c, k.s_ofs) + src[decltype(i)::value],
+                               k.left >= VEC_OUT ? k.c_ofs : OOB, 0, opus::number<AUX>{});
+            });
+            opus::static_for<C_PIECES>([&](auto b) {
+                constexpr int piece = VEC_OUT >> (b.value + 1);
+                decltype(g_src.template load<piece>(0)) prev[OUT_ITERS];
+                opus::static_for<OUT_ITERS>([&](auto i) {
+                    prev[decltype(i)::value] = g_src.template load<piece>(p_ofs(chunk(decltype(i)::value), piece));
+                });
+                opus::static_for<OUT_ITERS>([&](auto i) {
+                    const chunk_t k = chunk(decltype(i)::value);
+                    g_c.template store<piece>(load<piece>(s_c, k.s_ofs + first(k, piece)) + prev[decltype(i)::value],
+                                              p_ofs(k, piece), 0, opus::number<AUX>{});
+                });
+            });
+        } else {
+            opus::static_for<OUT_ITERS>([&](auto i) {
+                const chunk_t k = chunk(decltype(i)::value);
+                store<VEC_OUT>(g_c, load<VEC_OUT>(s_c, k.s_ofs), k.left >= VEC_OUT ? k.c_ofs : OOB, 0,
+                               opus::number<AUX>{});
+                opus::static_for<C_PIECES>([&](auto b) {
+                    constexpr int piece = VEC_OUT >> (b.value + 1);
+                    g_c.template store<piece>(load<piece>(s_c, k.s_ofs + first(k, piece)), p_ofs(k, piece), 0,
+                                              opus::number<AUX>{});
+                });
+            });
+        }
+    };
+    auto copy_output = [&](int half_tile_m, int half_tile_n, const auto& src) __attribute__((always_inline)) {
+        if constexpr (Way != 0) {
+            copy_pieces(half_tile_m, half_tile_n, src);
+        } else if (!ragged) {
             opus::static_for<OUT_ITERS>([&](auto i) {
                 const int linear = output_thread_id * VEC_OUT + decltype(i)::value * T::BLOCK_SIZE * VEC_OUT;
                 const int r = linear / T::HALF_B_N + half_tile_m * T::HALF_B_M;
@@ -946,11 +1005,12 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
         // RMW: the src values of the quadrant, loaded before the staging to hide their latency
         out_vec_t src[RMW ? OUT_ITERS : 1];
         if constexpr (RMW) {
-            opus::static_for<OUT_ITERS>([&](auto i) {   // the elements copy_output stores
+            opus::static_for<OUT_ITERS>([&](auto i) {   // the whole chunks copy_output stores
                 const int linear = output_thread_id * VEC_OUT + decltype(i)::value * T::BLOCK_SIZE * VEC_OUT;
                 const int r = linear / T::HALF_B_N + hm * T::HALF_B_M;
                 const int c = linear % T::HALF_B_N + hn * T::HALF_B_N;
-                src[decltype(i)::value] = load<VEC_OUT>(g_src, c < c_n_rem ? r * stride_out + c : OOB);
+                // whole chunks only (Way 0: no chunk of the tile lies across column N)
+                src[decltype(i)::value] = load<VEC_OUT>(g_src, c + VEC_OUT <= c_n_rem ? r * stride_out + c : OOB);
             });
         }
         store<T::VEC_C>(s_c, cast<D_OUT>(quad), u_sc + sc_offset(hm, hn));
@@ -1016,12 +1076,19 @@ __device__ __forceinline__ void gemm_a16w16_k_grouped_body(const Kargs& kargs) {
     const tile_t c_tile = k_grouped_tile<T>(kargs, item * tiles_m + m_tile);
     if (c_tile.row < 0) return;
     __shared__ __attribute__((aligned(16))) char smem_ab[T::LDS_BYTES];
-    gemm_a16w16_grouped_tile_body<Traits>(kargs, c_tile, n_tile * T::B_N, smem_ab);
+    const int col = n_tile * T::B_N, left = kargs.n - col;
+    constexpr int VEC_OUT = 16 / sizeof(typename T::D_OUT);
+    // each body runs to the end: no pinned value crosses the branches
+    const bool plain = (kargs.flags & OPUS_K_GROUPED_PLAIN_STORES) != 0;
+    const bool cut = left < T::B_N && left % VEC_OUT != 0;
+    if (__builtin_expect(!plain && !cut, 1)) gemm_a16w16_grouped_tile_body<Traits>(kargs, c_tile, col, smem_ab);
+    else if (plain) gemm_a16w16_grouped_tile_body<Traits, 2>(kargs, c_tile, col, smem_ab);
+    else gemm_a16w16_grouped_tile_body<Traits, 1>(kargs, c_tile, col, smem_ab);
 #endif // __gfx950__
 #endif // __HIP_DEVICE_COMPILE__
 }
 
-// M-grouped kernel: tile bodies T0 / T1 / T2 (B_M 256 / 192 / 128) picked per group, one shared LDS buffer.
+// M-grouped kernel: a 64-row tile for small experts, otherwise the 256 / 192 / 128 mix.
 template<typename T0, typename T1, typename T2, typename Kargs>
 __device__ __forceinline__ void gemm_a16w16_m_grouped_body(const Kargs& kargs) {
 #ifdef __HIP_DEVICE_COMPILE__
@@ -1031,6 +1098,8 @@ __device__ __forceinline__ void gemm_a16w16_m_grouped_body(const Kargs& kargs) {
                   && !T0::K_GROUPED && !T1::K_GROUPED && !T2::K_GROUPED, "M-grouped tiles of one B_N and layout");
     constexpr int LDS_01 = T0::LDS_BYTES > T1::LDS_BYTES ? T0::LDS_BYTES : T1::LDS_BYTES;
     constexpr int LDS_BYTES = LDS_01 > T2::LDS_BYTES ? LDS_01 : T2::LDS_BYTES;
+    using T64 = opus_gemm_a16w16_grouped_traits_gfx950<64, T0::B_N, T0::B_T>;
+    static_assert(T64::LDS_BYTES <= LDS_BYTES);
     const int num_tiles_n = ceil_div(kargs.n, T0::B_N);
     const int wgid = opus::block_id_x();
     int n_tile;
@@ -1041,6 +1110,7 @@ __device__ __forceinline__ void gemm_a16w16_m_grouped_body(const Kargs& kargs) {
     // each body runs to the end: no pinned value crosses the branches
     if (tile.height == T0::B_M) gemm_a16w16_grouped_tile_body<T0>(kargs, tile, col, smem_ab);
     else if (tile.height == T1::B_M) gemm_a16w16_grouped_tile_body<T1>(kargs, tile, col, smem_ab);
+    else if (tile.height == 64) gemm_a16w16_grouped_tile_body<T64>(kargs, tile, col, smem_ab);
     else gemm_a16w16_grouped_tile_body<T2>(kargs, tile, col, smem_ab);
 #endif // __gfx950__
 #endif // __HIP_DEVICE_COMPILE__

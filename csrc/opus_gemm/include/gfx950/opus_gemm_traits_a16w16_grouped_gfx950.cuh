@@ -6,7 +6,7 @@
 
 #include "opus_gemm_traits_a16w16_gfx950.cuh"
 
-// Every contiguous group (M-grouped rows, K-grouped rows) starts at a multiple of this many rows.
+// Rows a padded K-grouped group is rounded up to (M-grouped groups start anywhere).
 constexpr int OPUS_A16W16_GROUP_ALIGN = 128;
 
 // 4 waves (2 x 2), B_M x B_N x 64 tile, MFMA 16x16x32 bf16. B_T: B [K, N] (NN); K_GROUPED: TN; C_F32: fp32 C.
@@ -129,6 +129,10 @@ constexpr int OPUS_M_GROUPED_PLAN_MAX_GROUPS = 4096;
 // Rows a plan thread scans per step, in units of PLAN_THREADS; the scan runs up to M + UNROLL * THREADS.
 constexpr int OPUS_M_GROUPED_PLAN_UNROLL = 4;
 
+// K-grouped flags. WRITE_EMPTY: an empty group still writes C_g = src_g (or 0). PLAIN_STORES: ordinary
+// stores instead of streaming ones (a C whose rows start anywhere in a cache line).
+constexpr int OPUS_K_GROUPED_WRITE_EMPTY = 1, OPUS_K_GROUPED_PLAIN_STORES = 2;
+
 // K-grouped kernel arguments: C[g] = (src[g] +) A_g^T B_g, group g in rows of A [R][M] / B [R][N]; the segments
 // of a tile add in order through turn (bit-reproducible); table from the plan kernel. Strides in elements.
 struct opus_gemm_a16w16_k_grouped_kargs_gfx950 {
@@ -144,7 +148,7 @@ struct opus_gemm_a16w16_k_grouped_kargs_gfx950 {
     int stride_a;
     int stride_b;
     int stride_c;
-    int write_empty;                    // 1: an empty group still writes C_g = src_g (or 0)
+    int flags;                          // OPUS_K_GROUPED_*
 };
 static_assert(sizeof(opus_gemm_a16w16_k_grouped_kargs_gfx950) == 80);
 
@@ -159,6 +163,8 @@ struct opus_gemm_a16w16_k_grouped_plan_kargs_gfx950 {
     int full_items;                     // full-segment slots (>= the number of full segments)
     int turn_count;
     int max_rows;                       // the most rows a segment may have (32-bit offsets); more: trap
+    int align;                          // a group starts where the groups before it end, each rounded up to
+                                        // align rows: OPUS_A16W16_GROUP_ALIGN (padded) or 1 (packed)
 };
-static_assert(sizeof(opus_gemm_a16w16_k_grouped_plan_kargs_gfx950) == 48);
+static_assert(sizeof(opus_gemm_a16w16_k_grouped_plan_kargs_gfx950) == 56);
 constexpr int OPUS_K_GROUPED_PLAN_THREADS = 1024;

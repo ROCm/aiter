@@ -9,16 +9,20 @@
     k_grouped_bf16_gemm_tn_contiguous(a, b, d, grouped_layout, c=None)
         a [R, M], b [R, N], d [G, M, N]
 
-M-grouped grouped_layout: int32 [M], group of each row (-1 padding, groups 128-aligned).
+All groups share N in each call. Per-expert N_g is outside the scope of these
+DeepGEMM-style tensor interfaces.
+
+M-grouped grouped_layout: int32 [M], group of each row (-1: a row to skip, e.g. padding).
 K-grouped grouped_layout: int32 [G], rows of each group; group g starts at the row where the
-groups before it end, each rounded up to 128 rows (the last one needs no padding). d is written
-in place.
+groups before it end, each rounded up to 128 rows (the last one needs no padding), or right after
+group g - 1 with pad=False (packed rows). d is written in place.
 
 Layout contract (the kernels read grouped_layout on the GPU, nothing is synchronized on the host):
-    M-grouped contiguous: the rows of a group are consecutive, start at a multiple of 128 rows and
-        are followed by -1 rows up to the next multiple of 128; ids are < G.
-    K-grouped: group g takes the rows after the previous groups, each rounded up to 128 rows, and
-        ends by row R; without a split (bf16 d, seg_len 0) a group has at most
+    M-grouped contiguous: each group is one consecutive run of rows and ids are < G. A group starts
+        at any row and M is arbitrary, so packed rows and rows padded with -1 (e.g. every group to
+        128 rows) both work. A -1 row is neither read nor written.
+    K-grouped: group g takes the rows after the previous groups, each rounded up to 128 rows
+        (pad=False: not rounded), and ends by row R; without a split (bf16 d, seg_len 0) a group has at most
         INT_MAX / (2 * max(row pitch of a, b)) - 64 rows.
 A violation never computes the wrong rows silently. The plan kernel traps on an M-grouped layout
 outside the contract, on a K-grouped group that ends past row R and on a segment past the 32-bit
@@ -76,14 +80,13 @@ def _opus_gemm_a16w16_grouped_launch_raw(
 
 
 def get_mk_alignment_for_contiguous_layout() -> int:
-    """Rows every group of a contiguous grouped_layout is padded to."""
+    """Rows every group of a K-grouped layout is padded to. M-grouped layouts need no padding;
+    one padded to this many rows is accepted as well."""
     return _GROUP_ALIGN
 
 
 def _kid_for(n: int) -> int:
-    """M-grouped kid for output width n: B_N 256 (128 when n < 256); the kernel picks
-    256 / 192 / 128-row tiles per group from its rows (no host-side size hint needed).
-    """
+    """Pick B_N from the output width. The kernel chooses the M tile from each group's rows."""
     b_n = 256 if n >= 256 else 128
     kid = next(
         (
@@ -121,9 +124,7 @@ def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
 
 def _check_m_grouped_layout(grouped_layout: torch.Tensor, groups: int) -> None:
     """Reject an M-grouped contiguous layout the plan kernel traps on: an id >= G, or a group that
-    is not one run of rows starting at a multiple of _GROUP_ALIGN (the kernel takes a group's rows
-    from its first row on and sizes its grid for aligned groups). Reads grouped_layout on the
-    host."""
+    is not one run of rows. Reads grouped_layout on the host."""
     if grouped_layout.dim() != 1 or grouped_layout.is_floating_point():
         return  # the launcher rejects it
     layout = grouped_layout.to("cpu", torch.int64)
@@ -142,19 +143,20 @@ def _check_m_grouped_layout(grouped_layout: torch.Tensor, groups: int) -> None:
     first = layout.new_full((groups,), grouped_layout.numel())
     first = first.scatter_reduce(0, layout, rows, "amin")
     last = layout.new_full((groups,), -1).scatter_reduce(0, layout, rows, "amax")
-    bad = (
-        (sizes > 0) & ((last - first + 1 != sizes) | (first % _GROUP_ALIGN != 0))
-    ).nonzero()
+    bad = ((sizes > 0) & (last - first + 1 != sizes)).nonzero()
     if bad.numel():
         g = int(bad[0])
         raise ValueError(
             f"m_grouped grouped_layout: group {g} ({int(sizes[g])} rows, rows {int(first[g])} to "
-            f"{int(last[g])}) must be one run of rows starting at a multiple of {_GROUP_ALIGN} "
-            f"(pad every group to {_GROUP_ALIGN} rows with -1)"
+            f"{int(last[g])}) must be one run of rows"
         )
 
 
-def _launch(a, b, d, group, kid, masked):
+def _launch(a, b, d, group, kid, masked, *, check_layout=False):
+    if check_layout and not _traced(group):
+        _check_m_grouped_layout(group, b.shape[0])
+    if kid is None:
+        kid = _kid_for(b.shape[1])
     # contiguous: the plan kernel's rows / first row per group (int32 [2 G])
     workspace = torch.empty(
         0 if masked else 2 * b.shape[0], dtype=torch.int32, device=a.device
@@ -173,15 +175,12 @@ def m_grouped_bf16_gemm_nt_contiguous(
     check_layout: bool = False,
 ) -> None:
     """d[rows of group g] = a[rows of group g] @ b[g].T; b [G, N, K].
-    check_layout: True raises ValueError for a layout that breaks the contract (packed or
-    interleaved groups, an id >= G). It reads grouped_layout on the host, which waits for the
-    device, so it is off by default; an unchecked bad layout traps in the plan kernel (the
-    process fails). Skipped under FakeTensor / meta tracing (no data to read)."""
-    if check_layout and not _traced(grouped_layout):
-        _check_m_grouped_layout(grouped_layout, b.shape[0])
-    if kid is None:
-        kid = _kid_for(b.shape[1])
-    _launch(a, b, d, grouped_layout, kid, False)
+    grouped_layout: int32 [M], the group of each row, -1 for a row to skip. Every group is one run
+    of rows that starts anywhere, so packed rows and rows padded with -1 both work.
+    check_layout: True validates the group ids and runs on the host. It waits for the device, so
+    it is off by default. Unchecked bad layouts trap in the plan kernel. Skipped under FakeTensor /
+    meta tracing."""
+    _launch(a, b, d, grouped_layout, kid, False, check_layout=check_layout)
 
 
 def m_grouped_bf16_gemm_nn_contiguous(
@@ -193,15 +192,14 @@ def m_grouped_bf16_gemm_nn_contiguous(
     check_layout: bool = False,
 ) -> None:
     """d[rows of group g] = a[rows of group g] @ b[g]; b [G, K, N].
-    check_layout: True raises ValueError for a layout that breaks the contract (packed or
-    interleaved groups, an id >= G). It reads grouped_layout on the host, which waits for the
-    device, so it is off by default; an unchecked bad layout traps in the plan kernel (the
-    process fails). Skipped under FakeTensor / meta tracing (no data to read)."""
-    if check_layout and not _traced(grouped_layout):
-        _check_m_grouped_layout(grouped_layout, b.shape[0])
-    if kid is None:
-        kid = _kid_for(b.shape[2])
-    _launch(a, b.transpose(1, 2), d, grouped_layout, kid, False)
+    grouped_layout: int32 [M], the group of each row, -1 for a row to skip. Every group is one run
+    of rows that starts anywhere, so packed rows and rows padded with -1 both work.
+    check_layout: True validates the group ids and runs on the host. It waits for the device, so
+    it is off by default. Unchecked bad layouts trap in the plan kernel. Skipped under FakeTensor /
+    meta tracing."""
+    _launch(
+        a, b.transpose(1, 2), d, grouped_layout, kid, False, check_layout=check_layout
+    )
 
 
 def m_grouped_bf16_gemm_nt_masked(
@@ -214,8 +212,6 @@ def m_grouped_bf16_gemm_nt_masked(
 ) -> None:
     """d[g, :masked_m[g]] = a[g, :masked_m[g]] @ b[g].T. expected_m: kept for the DeepGEMM
     signature, the kernel sizes its tiles per group from masked_m."""
-    if kid is None:
-        kid = _kid_for(b.shape[1])
     _launch(a, b, d, masked_m, kid, True)
 
 
@@ -231,6 +227,7 @@ def _gen_opus_gemm_a16w16_k_grouped_launch_fake_tensors(
     workspace: torch.Tensor,
     kid: int,
     seg_len: int,
+    pad: bool,
 ) -> torch.Tensor:
     return Y
 
@@ -250,6 +247,7 @@ def _opus_gemm_a16w16_k_grouped_launch_raw(
     workspace: torch.Tensor,
     kid: int,
     seg_len: int,
+    pad: bool,
 ) -> torch.Tensor: ...
 
 
@@ -303,25 +301,32 @@ def _k_grouped_plan(
 
 
 def _check_k_grouped_layout(
-    grouped_layout: torch.Tensor, rows: int, max_rows: int, split: bool
+    grouped_layout: torch.Tensor, rows: int, max_rows: int, split: bool, pad: bool
 ) -> None:
     """Reject a K-grouped layout the plan kernel traps on: a group that, placed as the plan kernel
-    places it (group g at the sum of the groups before it, each rounded up to _GROUP_ALIGN rows),
+    places it (group g at the sum of the groups before it, each rounded up to _GROUP_ALIGN rows
+    when pad),
     runs past the rows of a / b, or an unsplit group of more than max_rows rows (a split group is
     cut into segments of seg_len <= max_rows rows). Reads grouped_layout on the host."""
     if grouped_layout.dim() != 1 or grouped_layout.is_floating_point():
         return  # the launcher rejects it
     # the kernel reads < 0 as 0
     sizes = grouped_layout.to("cpu", torch.int64).clamp(min=0)
-    padded = (sizes + _GROUP_ALIGN - 1) // _GROUP_ALIGN * _GROUP_ALIGN
+    align = _GROUP_ALIGN if pad else 1
+    padded = (sizes + align - 1) // align * align
     ends = padded.cumsum(0) - padded + sizes
     bad = ((sizes > 0) & (ends > rows)).nonzero()
     if bad.numel():
         g = int(bad[0])
         raise ValueError(
             f"k_grouped grouped_layout: group {g} ({int(sizes[g])} rows) ends at row "
-            f"{int(ends[g])} of {rows}; every group must start at a multiple of "
-            f"{_GROUP_ALIGN} rows (pad the groups before it to {_GROUP_ALIGN} rows)"
+            f"{int(ends[g])} of {rows}"
+            + (
+                f"; every group must start at a multiple of {_GROUP_ALIGN} rows (pad the groups "
+                f"before it to {_GROUP_ALIGN} rows, or pass pad=False for packed rows)"
+                if pad
+                else ""
+            )
         )
     bad = (sizes > max_rows).nonzero()
     if not split and bad.numel():
@@ -341,16 +346,21 @@ def k_grouped_bf16_gemm_tn_contiguous(
     kid: int | None = None,
     seg_len: int | None = None,
     check_layout: bool = False,
+    *,
+    pad: bool = True,
 ) -> None:
     """d[g] = (c[g] +) a[rows of g].T @ b[rows of g]; a [R, M], b [R, N], d [G, M, N].
 
-    grouped_layout: int32 [G], rows of each group. The groups are not packed: group g starts at
-    the row where the groups before it end, each rounded up to
-    get_mk_alignment_for_contiguous_layout() (128) rows; the last group needs no padding.
-    c (fp32 d): source, or d itself (in-place +=).
+    M and N can be odd. Row-major inputs and outputs may have odd row pitches.
+    grouped_layout: int32 [G], rows of each group. It holds the same counts for padded and for
+    packed rows, so pad says where the groups are:
+    pad=True (default): group g starts at the row where the groups before it end, each rounded up
+        to get_mk_alignment_for_contiguous_layout() (128) rows; the last group needs no padding.
+    pad=False: packed rows, group g starts right after group g - 1.
+    Optional fp32 c has the same shape and strides as d and may be d itself for in-place addition.
     seg_len: split long groups (default from the shape); segments add in order (deterministic).
     check_layout: True raises ValueError for a layout that runs past the rows of a / b (e.g.
-    packed groups) or has an unsplit group over the kernel's 32-bit offsets. It reads
+    packed groups with pad=True) or has an unsplit group over the kernel's 32-bit offsets. It reads
     grouped_layout on the host, which waits for the device, so it is off by default; unchecked,
     such a layout traps in the plan kernel (the process fails). Skipped under FakeTensor / meta
     tracing (no data to read).
@@ -373,7 +383,7 @@ def k_grouped_bf16_gemm_tn_contiguous(
         full = rows // seg_len if seg_len > 0 else 0
         ws_numel = 4 * (full + groups) + (groups * tiles if full else 0)
     if check_layout and not _traced(grouped_layout):
-        _check_k_grouped_layout(grouped_layout, rows, _k_max_rows(ld), seg_len > 0)
+        _check_k_grouped_layout(grouped_layout, rows, _k_max_rows(ld), seg_len > 0, pad)
     workspace = torch.empty(ws_numel, dtype=torch.int32, device=a.device)
     _run_on_device_of(
         a,
@@ -386,4 +396,5 @@ def k_grouped_bf16_gemm_tn_contiguous(
         workspace,
         kid,
         seg_len,
+        pad,
     )

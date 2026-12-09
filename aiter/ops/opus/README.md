@@ -256,23 +256,39 @@ from aiter.ops.opus import (
 
 # fwd: a [M, K], b [G, N, K], d [M, N]
 m_grouped_bf16_gemm_nt_contiguous(a, b, d, grouped_layout)
-# wgrad: a [R, M], b [R, N], d [G, M, N] (fp32 or bf16)
-k_grouped_bf16_gemm_tn_contiguous(a, b, d, grouped_layout)
+# fwd on packed rows: M is the sum of the experts' token counts
+m_grouped_bf16_gemm_nt_contiguous(a_packed, b, d_packed, packed_layout)
+# wgrad: a [R, M], b [R, N], d [G, M, N] (fp32 or bf16), group_rows [G]
+k_grouped_bf16_gemm_tn_contiguous(a, b, d, group_rows)
+# wgrad on packed rows: R is the sum of the experts' token counts
+k_grouped_bf16_gemm_tn_contiguous(a_packed, b_packed, d, group_rows, pad=False)
 ```
 
 Shapes and dtypes are in the docstring of `gemm_op_a16w16_grouped.py`.
+
+All groups in one call share the logical output width `N`. NT and NN accept
+different valid row counts `M_g` for each expert. In TN each expert has its
+own reduction length and produces an `[M, N]` matrix. TN accepts odd widths
+and row-major tensors with odd row pitches. A distinct
+`N_g` for each expert is outside the scope of these DeepGEMM-style tensor
+interfaces. It would require an interface that describes each expert's shape
+and storage separately.
 
 #### `grouped_layout` contract
 
 The kernels read `grouped_layout` on the GPU; by default nothing is read back
 to the host, so the host cannot validate its contents:
 
-- M-grouped contiguous (`int32 [M]`, the group of each row): the rows of a
-  group are consecutive, start at a multiple of 128 rows and are followed by
-  `-1` rows up to the next multiple of 128; ids are `< G`.
+- M-grouped contiguous (`int32 [M]`) gives each row's group ID, `-1` for a
+  row of no group. IDs must be `< G` and each group occupies one consecutive
+  run of rows. A run starts at any row and `M` is arbitrary, so packed rows
+  and rows padded with `-1` (for example every group to 128 rows) go through
+  the same call. A `-1` row is neither read nor written.
 - K-grouped (`int32 [G]`, the rows of each group): group `g` takes the rows
   after the previous groups, each rounded up to 128 rows, and ends by row `R`
-  (the last group needs no padding). Without a split (bf16 `d`, or
+  (the last group needs no padding). The counts are the same for padded and
+  for packed rows, so packed rows need `pad=False`: group `g` then starts
+  right after group `g - 1`. Without a split (bf16 `d`, or
   `seg_len=0`) a group has at most
   `INT_MAX / (2 * max(row pitch of a, b)) - 64` rows.
 
