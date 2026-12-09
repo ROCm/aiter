@@ -452,9 +452,11 @@ def main():
             )
         )
     df = pd.DataFrame(df).drop(columns=["lens"], errors="ignore")
-    aiter.logger.info(
-        "index_topk_decode_nvfp4 summary (markdown):\n%s", df.to_markdown(index=False)
-    )
+    try:
+        table = df.to_markdown(index=False)
+    except ImportError:  # pandas' markdown needs tabulate
+        table = df.to_string(index=False)
+    aiter.logger.info("index_topk_decode_nvfp4 summary:\n%s", table)
 
 
 if __name__ == "__main__":
