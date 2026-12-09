@@ -423,25 +423,56 @@ __global__ void hadamard_rotate_activation_fp4quant_kernel(DTYPE_O* __restrict__
                                             });
 
 // The kernels walk a [..., head_num, dim] tensor as numel / size(-1) rows that
-// are stride(-2) elements apart, with 16-byte vector loads and stores. Refuse
-// views that are not laid out that way instead of reading the wrong rows.
-static void check_rows(const aiter_tensor_t& t, const char* name)
+// are one row stride apart. Returns that stride, refusing views that are not
+// laid out that way instead of reading the wrong rows. A dim of size 1 carries
+// no layout (PyTorch gives it any stride), so the row stride comes from the
+// innermost dim before the last with size > 1, and the outer dims with size > 1
+// must continue it. With a single row there is no row stride; size(-1) is
+// returned.
+static int64_t row_stride_of(const aiter_tensor_t& t, const char* name)
 {
     AITER_CHECK(t.dim() >= 2, name, " must have at least 2 dims [..., head_num, dim]");
     AITER_CHECK(t.stride(-1) == 1, name, " last dim must be contiguous");
-    const int64_t row_stride = t.stride(-2);
-    AITER_CHECK(row_stride >= t.size(-1),
-                name, " rows must not overlap: stride(-2) ", row_stride, " < last dim ", t.size(-1));
-    AITER_CHECK(row_stride * static_cast<int64_t>(t.element_size()) % 16 == 0,
-                name, " row stride must be a multiple of 16 bytes, got stride(-2) ", row_stride);
-    int64_t expected = row_stride * t.size(-2);
-    for(int d = t.dim() - 3; d >= 0; --d)
+    int64_t row_stride = -1;
+    int64_t expected   = 0;
+    for(int d = t.dim() - 2; d >= 0; --d)
     {
-        AITER_CHECK(t.size(d) == 1 || t.stride(d) == expected,
+        if(t.size(d) == 1)
+            continue;
+        if(row_stride < 0)
+        {
+            row_stride = t.stride(d);
+            expected   = row_stride * t.size(d);
+            continue;
+        }
+        AITER_CHECK(t.stride(d) == expected,
                     name, " leading dims must continue the row stride (stride(", d, ") ",
                     t.stride(d), " != ", expected, "): pass .contiguous() or a [..., head_num, dim] slice");
         expected *= t.size(d);
     }
+    if(row_stride < 0)
+        return t.size(-1);
+    AITER_CHECK(row_stride >= t.size(-1),
+                name, " rows must not overlap: row stride ", row_stride, " < last dim ", t.size(-1));
+    return row_stride;
+}
+
+// The kernels read cos/sin row p at p * (rope_dim / 2). Refuse tables laid out
+// otherwise (a chunk of a [max_pos, rope_dim] cache, a wider table) instead of
+// reading the wrong positions.
+static void check_rope_table(const aiter_tensor_t& t, const char* name, int32_t rope_dim)
+{
+    const int32_t rope_half = rope_dim / 2;
+    AITER_CHECK(t.size(-1) >= rope_half, name, " last dim must be at least rope_dim / 2");
+    if(t.dim() < 2)
+    {
+        AITER_CHECK(t.stride(-1) == 1, name, " last dim must be contiguous");
+        return; // a single row
+    }
+    const int64_t row_stride = row_stride_of(t, name);
+    AITER_CHECK(static_cast<int64_t>(t.numel()) == t.size(-1) || row_stride == rope_half,
+                name, " rows must be exactly rope_dim / 2 = ", rope_half,
+                " elements apart, got ", row_stride, ": pass a contiguous [max_pos, rope_dim / 2] table");
 }
 
 void rotate_activation_fp4quant(aiter_tensor_t& out,
@@ -460,10 +491,8 @@ void rotate_activation_fp4quant(aiter_tensor_t& out,
     AITER_CHECK(out.size(-1) * 2 == dim, "out last dim must be input dim / 2");
     AITER_CHECK(out.numel() * 2 == input.numel(), "out must contain packed fp4 pairs");
     AITER_CHECK(input.dim() >= 2, "input must have at least 2 dims [..., head_num, dim]");
-    check_rows(input, "input");
-    check_rows(out, "out");
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     const int32_t head_num = input.size(-2);
 
@@ -525,10 +554,8 @@ void rotate_activation(aiter_tensor_t& out,
     AITER_CHECK(out.dtype() == input.dtype(), "input and out dtype must be the same");
     AITER_CHECK(out.numel() == input.numel(), "input and out must have the same numel");
     AITER_CHECK(out.size(-1) == dim, "out last dim must equal input dim");
-    check_rows(input, "input");
-    check_rows(out, "out");
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     const int32_t head_num = input.size(-2);
     const bool shuffle_scale = false;
@@ -809,15 +836,11 @@ void rope_rotate_activation_fp4quant(aiter_tensor_t& out,
     AITER_CHECK(dim % group_size == 0, "dim must be divisible by group_size");
     AITER_CHECK(input.stride(-1) == 1 && out.stride(-1) == 1,
                 "input and out last dim must be contiguous");
-    AITER_CHECK(cos.stride(-1) == 1 && sin.stride(-1) == 1,
-                "cos and sin last dim must be contiguous");
-    AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
-                "cos/sin last dim must be at least rope_dim / 2");
+    check_rope_table(cos, "cos", rope_dim);
+    check_rope_table(sin, "sin", rope_dim);
 
-    check_rows(input, "input");
-    check_rows(out, "out");
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     AITER_CHECK(m % head_num == 0, "num rows must be divisible by head_num");
     AITER_CHECK(positions.numel() >= static_cast<size_t>(m / head_num),
@@ -910,15 +933,11 @@ void rope_rotate_activation(aiter_tensor_t& out,
                 "rope_dim must be positive, even, and no larger than dim");
     AITER_CHECK(input.stride(-1) == 1 && out.stride(-1) == 1,
                 "input and out last dim must be contiguous");
-    AITER_CHECK(cos.stride(-1) == 1 && sin.stride(-1) == 1,
-                "cos and sin last dim must be contiguous");
-    AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
-                "cos/sin last dim must be at least rope_dim / 2");
+    check_rope_table(cos, "cos", rope_dim);
+    check_rope_table(sin, "sin", rope_dim);
 
-    check_rows(input, "input");
-    check_rows(out, "out");
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     AITER_CHECK(m % head_num == 0, "num rows must be divisible by head_num");
     AITER_CHECK(positions.numel() >= static_cast<size_t>(m / head_num),
@@ -1166,15 +1185,11 @@ void rope_rotate_activation_fp8quant(aiter_tensor_t& out,
     AITER_CHECK(dim % group_size == 0, "dim must be divisible by group_size");
     AITER_CHECK(input.stride(-1) == 1 && out.stride(-1) == 1,
                 "input and out last dim must be contiguous");
-    AITER_CHECK(cos.stride(-1) == 1 && sin.stride(-1) == 1,
-                "cos and sin last dim must be contiguous");
-    AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
-                "cos/sin last dim must be at least rope_dim / 2");
+    check_rope_table(cos, "cos", rope_dim);
+    check_rope_table(sin, "sin", rope_dim);
 
-    check_rows(input, "input");
-    check_rows(out, "out");
-    const int32_t stride     = input.stride(-2);
-    const int32_t out_stride = out.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
+    const int32_t out_stride = row_stride_of(out, "out");
     const int32_t m = input.numel() / dim;
     AITER_CHECK(m % head_num == 0, "num rows must be divisible by head_num");
     AITER_CHECK(positions.numel() >= static_cast<size_t>(m / head_num),
@@ -1542,13 +1557,10 @@ void rmsnorm_rope_rotate_activation_fp4quant_kvcache(aiter_tensor_t& kvcache,
         AITER_CHECK(kvcache.size(-1) * 2 == dim, "kvcache last dim must be input dim / 2");
         AITER_CHECK(kvcache.stride(-1) == 1, "kvcache last dim must be contiguous");
     }
-    AITER_CHECK(cos.stride(-1) == 1 && sin.stride(-1) == 1,
-                "cos and sin last dim must be contiguous");
-    AITER_CHECK(cos.size(-1) >= rope_dim / 2 && sin.size(-1) >= rope_dim / 2,
-                "cos/sin last dim must be at least rope_dim / 2");
+    check_rope_table(cos, "cos", rope_dim);
+    check_rope_table(sin, "sin", rope_dim);
 
-    check_rows(input, "input");
-    const int32_t stride     = input.stride(-2);
+    const int32_t stride     = row_stride_of(input, "input");
     const int32_t m = input.numel() / dim;
     AITER_CHECK(m % head_num == 0, "num rows must be divisible by head_num");
     const int32_t num_tokens = m / head_num;

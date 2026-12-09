@@ -343,9 +343,10 @@ _REFUSE_SETUP = (
     "sin = torch.zeros_like(cos)\n"
 )
 
-# (case, call, message the host check must give). Each output has as many
-# elements as the input but a last dim the kernel does not write, except the
-# first case, whose input rows cannot be reached with one row stride.
+# (case, call, message the host check must give): input rows that cannot be
+# reached with one row stride; outputs with as many elements as the input but a
+# last dim the kernel does not write; cos/sin tables whose rows are not
+# rope_dim / 2 apart (a chunk of a [max_pos, rope_dim] cache, a wider table).
 _REFUSE_CASES = [
     (
         "non_collapsible_input",
@@ -377,6 +378,23 @@ _REFUSE_CASES = [
         ),
         "out last dim must equal input dim",
     ),
+    (
+        "cos_sin_chunk",
+        (
+            "cs = torch.ones((2048, 64), dtype=x.dtype, device='cuda')\n"
+            "c, s = cs.chunk(2, dim=-1)\n"
+            "aiter.rope_rotate_activation(torch.empty_like(x), x, c, s, pos, 64)\n"
+        ),
+        "cos rows must be exactly rope_dim / 2",
+    ),
+    (
+        "cos_sin_wide",
+        (
+            "c = torch.ones((2048, 64), dtype=x.dtype, device='cuda')\n"
+            "aiter.rope_rotate_activation(torch.empty_like(x), x, c, c, pos, 64)\n"
+        ),
+        "cos rows must be exactly rope_dim / 2",
+    ),
 ]
 
 
@@ -402,6 +420,152 @@ def test_refused_layouts():
             not_refused.append(case)
         rets.append({"op": f"refuse_{case}", "err": 0 if refused else 1})
     assert not not_refused, f"host checks did not refuse: {', '.join(not_refused)}"
+    return rets
+
+
+def view_of(shape, dtype, width, offset=0):
+    """A `shape` view into rows `width` elements wide, starting `offset`
+    elements in: a row stride other than shape[-1] and, with an odd offset, a
+    base pointer that is not 16-byte aligned."""
+    nbytes = torch.empty((), dtype=dtype).element_size()
+    buf = torch.zeros((*shape[:-1], width * nbytes), dtype=torch.uint8, device="cuda")
+    return buf.view(dtype)[..., offset : offset + shape[-1]]
+
+
+def same_bytes(a, b):
+    if a.element_size() == 1:
+        a, b = a.view(torch.uint8), b.view(torch.uint8)
+    return torch.equal(a, b)
+
+
+def run_layout_op(op, x, y=None):
+    """Run op on x, writing y (a contiguous output if None); returns the
+    outputs. cos/sin/positions are seeded so that two runs see the same."""
+    rope_dim, max_pos, N = 64, 2048, x.shape[-1]
+    tokens, rows = x.shape[0], x.numel() // N
+    g = torch.Generator(device="cuda").manual_seed(0)
+    freqs = torch.randn((max_pos, rope_dim // 2), generator=g, device="cuda")
+    cos, sin = torch.cos(freqs).to(x.dtype), torch.sin(freqs).to(x.dtype)
+    positions = torch.randint(0, max_pos, (tokens,), generator=g, device="cuda")
+    if op == "kvcache":
+        y = torch.empty((tokens, N // 2), dtype=dtypes.fp4x2) if y is None else y
+        scale = torch.empty((tokens, N // 32), dtype=dtypes.fp8_e8m0)
+        norm_weight = torch.randn((N,), generator=g, device="cuda").to(x.dtype)
+        slots = torch.arange(tokens, dtype=torch.int64, device="cuda")
+        aiter.rmsnorm_rope_rotate_activation_fp4quant_kvcache(
+            y,
+            scale,
+            x,
+            norm_weight,
+            cos,
+            sin,
+            positions,
+            slots,
+            1e-6,
+            rope_dim,
+            16,
+            group_size=32,
+            shuffle_scale=False,
+            do_rotate_act=False,
+        )
+        return y, scale
+    if op.endswith("fp4"):
+        if y is None:
+            y = torch.empty((*x.shape[:-1], N // 2), dtype=dtypes.fp4x2)
+        scale = torch.empty((rows, N // 32), dtype=dtypes.fp8_e8m0)
+        # Natural scale rows: the shuffled layouts need head_num % 16 == 0.
+        if op == "rope_fp4":
+            aiter.rope_rotate_activation(
+                y,
+                x,
+                cos,
+                sin,
+                positions,
+                rope_dim,
+                out_scale=scale,
+                group_size=32,
+                scale_layout="none",
+            )
+        else:
+            aiter.rotate_activation(
+                y, x, scale=scale, group_size=32, shuffle_scale=False
+            )
+        return y, scale
+    y = torch.empty_like(x, memory_format=torch.contiguous_format) if y is None else y
+    if op == "rope_bf16":
+        aiter.rope_rotate_activation(y, x, cos, sin, positions, rope_dim)
+    else:
+        aiter.rotate_activation(y, x)
+    return (y,)
+
+
+def test_layouts():
+    """Views the host checks accept are read and written as their contiguous
+    copies are, bit for bit: a dim of size 1 (head_num 1) with any stride,
+    rows not a multiple of 16 bytes apart, and base pointers that are not
+    16-byte aligned. A mismatch fails the script."""
+    T, H, N, dtype = 64, 16, 128, torch.bfloat16
+    fp4_ops = [] if get_gfx() == "gfx942" else ["rotate_fp4", "rope_fp4"]
+    wide = torch.randn((T, 2 * N), dtype=dtype, device="cuda")
+    # (case, ops, input, output maker or None for a contiguous output)
+    cases = [
+        ("unit_dim_none_index", fp4_ops + ["rotate_bf16"], wide[:, None, :N], None),
+        (
+            "unit_dim_unsqueeze",
+            fp4_ops
+            + ["rotate_bf16", "rope_bf16"]
+            + ([] if get_gfx() == "gfx942" else ["kvcache"]),
+            wide[:, :N].unsqueeze(1),
+            None,
+        ),
+        (
+            "unit_dim_out",
+            ["rotate_bf16"],
+            wide[:, None, :N],
+            lambda: torch.empty((T, 2 * N), dtype=dtype)[:, :N].unsqueeze(1),
+        ),
+        (
+            "row_stride_132",
+            fp4_ops + ["rotate_bf16", "rope_bf16"],
+            torch.randn((T, H, 132), dtype=dtype, device="cuda")[..., :N],
+            None,
+        ),
+        (
+            "out_row_stride_132",
+            ["rotate_bf16", "rope_bf16"],
+            torch.randn((T, H, N), dtype=dtype, device="cuda"),
+            lambda: view_of((T, H, N), dtype, 132),
+        ),
+        (
+            "misaligned_base",
+            fp4_ops + ["rotate_bf16", "rope_bf16"],
+            torch.randn((T, H, 2 * N), dtype=dtype, device="cuda")[..., 1 : N + 1],
+            None,
+        ),
+        (
+            "out_misaligned_base",
+            ["rotate_bf16", "rope_bf16"],
+            torch.randn((T, H, N), dtype=dtype, device="cuda"),
+            lambda: view_of((T, H, N), dtype, 2 * N, offset=1),
+        ),
+        (
+            "fp4_out_misaligned_base",
+            fp4_ops,
+            torch.randn((T, H, N), dtype=dtype, device="cuda"),
+            lambda: view_of((T, H, N // 2), dtypes.fp4x2, N, offset=1),
+        ),
+    ]
+    rets, mismatched = [], []
+    for case, ops, x, make_out in cases:
+        for op in ops:
+            got = run_layout_op(op, x, None if make_out is None else make_out())
+            want = run_layout_op(op, x.contiguous())
+            same = all(same_bytes(a, b) for a, b in zip(got, want))
+            if not same:
+                aiter.logger.error(f"layout {case} {op}: differs from contiguous")
+                mismatched.append(f"{case}/{op}")
+            rets.append({"op": f"layout_{case}_{op}", "err": 0 if same else 1})
+    assert not mismatched, f"views differ from contiguous: {', '.join(mismatched)}"
     return rets
 
 
@@ -831,7 +995,7 @@ parser.add_argument(
 
 args = parser.parse_args()
 
-df = test_refused_layouts()
+df = test_refused_layouts() + test_layouts()
 for dtype in args.dtype:
     for head_num in args.head_num:
         for dim in args.dim:
