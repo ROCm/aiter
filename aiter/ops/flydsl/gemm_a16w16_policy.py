@@ -386,12 +386,11 @@ _SMBM_TILES = ((4, 1), (8, 1), (8, 2), (12, 1), (16, 1), (16, 2), (16, 4))
 def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
     """The small-M (smw, smbm) catalog of an exact M of 1 to 5, bf16 in and out.
 
-    Every exact-M smw tile; direct smbm tiles, with A read directly or staged
-    in LDS; persistent smbm where A fits in LDS. Not the full product of the
-    axes: smw stages is 0 (1 builds the same kernel) or, on gfx950 at
-    K >= 512, 2; non-temporal B only for a weight of at least 8 MiB; a
-    persistent grid cap only where its last turn idles at most a quarter of
-    the grid.
+    Every exact-M smw tile; smbm tiles with A read directly or staged in LDS,
+    and persistent over N where N needs more workgroups than there are CUs
+    (with fewer, _pn is the same kernel) and the last turn idles at most a
+    quarter of the CUs. smw stages 2 only on gfx950 at K >= 512; non-temporal
+    B only for a weight of at least 8 MiB.
     """
     arch = get_gfx_runtime()
     if not 1 <= m <= SMALL_M_MAX_M or arch not in SMALL_M_ARCHS:
@@ -404,16 +403,12 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
             "m_waves": 1,
             "k_stagger": 0,
             "use_half_tile_interleaved": False,
-            "reduction_bpermute": False,
             "contraction": "",
             "a_lds": False,
             "persistent_n": False,
             **fields,
         }
-        if (
-            small_m_config_error(m, n, k, arch, config) is None
-            and config not in configs
-        ):
+        if small_m_config_error(m, n, k, arch, config) is None:
             configs.append(config)
 
     non_temporal = (
@@ -425,23 +420,13 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
         else (CONTRACTION_SCALAR, CONTRACTION_PACKED)
     )
     wave_stages = (0, 2) if arch == "gfx950" and k >= 64 * 8 else (0,)
-    for (
-        block_m,
-        block_k,
-        block_n,
-        stages,
-        eu,
-        bnt,
-        bpermute,
-        contraction,
-    ) in itertools.product(
+    for block_m, block_k, block_n, stages, eu, bnt, contraction in itertools.product(
         [d for d in range(1, m + 1) if m % d == 0],
         (2, 4, 8),
         [d for d in (1, 2, 4) if n % d == 0],
         wave_stages,
         (2, 4),
         non_temporal,
-        (False, True),
         contractions,
     ):
         add(
@@ -455,25 +440,23 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
             group_m=0,
             waves_per_eu=eu,
             b_non_temporal=bnt,
-            reduction_bpermute=bpermute,
             contraction=contraction,
         )
 
-    # (block_k, k_waves, stages): B load width, K unroll, prefetch stages
-    pipelines = [(4, 1, 1), (8, 1, 1), (8, 2, 1)] + (
-        [(8, 2, 2)] if arch == "gfx950" else []
-    )
+    # (block_k, k_waves): B load width, K unroll; stages is fixed by the arch
+    pipelines = ((4, 1), (8, 1), (8, 2))
+    stages = 2 if arch == "gfx950" else 1
 
     def smbm(waves, block_n, pipeline, eu, **fields):
-        block_k, k_waves, stages = pipeline
         add(
             policy="smbm",
             block_m=4,
             block_n=block_n,
-            block_k=block_k,
+            block_k=pipeline[0],
             stages=stages,
             n_waves=waves,
-            k_waves=k_waves,
+            k_waves=pipeline[1],
+            group_m=1,
             waves_per_eu=eu,
             **fields,
         )
@@ -481,31 +464,23 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
     for (waves, block_n), a_lds, pipeline, eu, bnt in itertools.product(
         _SMBM_TILES, (False, True), pipelines, (0, 2), non_temporal
     ):
-        smbm(waves, block_n, pipeline, eu, group_m=1, b_non_temporal=bnt, a_lds=a_lds)
+        smbm(waves, block_n, pipeline, eu, b_non_temporal=bnt, a_lds=a_lds)
     num_cus = get_cu_num()
     for (waves, block_n), pipeline, eu in itertools.product(
         _SMBM_TILES, (pipelines[0], pipelines[-1]), (0, 2)
     ):
-        # grid caps (group_m workgroups per CU) whose last turn idles at most a
-        # quarter of the grid, one per distinct grid
         workgroups = -(-n // (waves * block_n))
-        grids = set()
-        for group_m in (1, 2, 4) if workgroups >= 2 else ():
-            grid = min(workgroups, num_cus * group_m)
-            if grid not in grids and grid * -(-workgroups // grid) - workgroups <= max(
-                1, grid // 4
-            ):
-                grids.add(grid)
-                smbm(
-                    waves,
-                    block_n,
-                    pipeline,
-                    eu,
-                    group_m=group_m,
-                    b_non_temporal=False,
-                    a_lds=True,
-                    persistent_n=True,
-                )
+        turns = -(-workgroups // num_cus)
+        if turns > 1 and num_cus * turns - workgroups <= num_cus // 4:
+            smbm(
+                waves,
+                block_n,
+                pipeline,
+                eu,
+                b_non_temporal=False,
+                a_lds=True,
+                persistent_n=True,
+            )
     return configs
 
 

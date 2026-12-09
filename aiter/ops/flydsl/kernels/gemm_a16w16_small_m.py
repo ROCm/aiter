@@ -13,16 +13,18 @@ registers, compile for the exact M and run on gfx942 and gfx950.
 * ``smw`` (wave): one wavefront owns ``block_m`` rows x ``block_n`` columns of C,
   with no LDS and no MFMA. Each of its 64 lanes takes ``block_k`` elements of K
   per step, multiplies them with ``v_dot2_f32_bf16`` (gfx950) or FP32 FMAs
-  (gfx942: scalar, or packed with ``_ctp``), and the lanes are summed with DPP
-  (or ``ds_bpermute`` with ``_rbp``). ``stages`` is the number of K tiles loaded
-  before they are accumulated (0 and 1 build the same kernel).
+  (gfx942: scalar, or packed with ``_ctp``), and the lanes are summed with DPP.
+  ``stages`` is 0 (one K tile loaded, then accumulated) or, on gfx950, 2 (two
+  tiles in flight).
   Name fields: t<block_m>x<block_n>x<block_k>x<stages>_ks1_w1x1x1_gm0.
 * ``smbm`` (block MFMA): a workgroup of ``n_waves`` waves, each owning
   ``block_n`` columns, runs the 4x4x4 BF16 MFMA as a 256-wide K-split dot
   engine: B is loaded ``block_k`` elements per lane, ``k_waves * stages``
-  chunks in flight. A is read directly or staged once in LDS (``_lds``); with
-  ``_pn`` the grid is capped at ``group_m`` workgroups per CU, which loop over N.
-  Name fields: t4x<block_n>x<block_k>x<stages>_ks1_w1x<n_waves>x<k_waves>_gm<group_m>.
+  chunks in flight (``stages`` is 2 on gfx950, 1 on gfx942). A is read directly
+  or staged once in LDS (``_lds``); with ``_pn`` the grid is capped at one
+  workgroup per CU, which loop over N (the same kernel when N needs no more
+  workgroups than there are CUs).
+  Name fields: t4x<block_n>x<block_k>x<stages>_ks1_w1x<n_waves>x<k_waves>_gm1.
 
 ``_eu<n>`` sets the waves-per-EU hint (0: none) and ``_bnt`` loads B
 non-temporal. A may be a column slice of a wider activation (a row stride of at
@@ -76,13 +78,9 @@ def block_mfma_staged_k(k: int) -> int:
     return (padded + 7) // 8 * 8
 
 
-def block_mfma_persistent_grid(
-    n: int, n_waves: int, block_n: int, group_m: int, num_cus: int
-) -> tuple[int, int]:
-    """Workgroups and N turns of a persistent smbm grid capped at group_m per CU."""
-    logical_workgroups = _ceil_div(n, n_waves * block_n)
-    grid_workgroups = min(logical_workgroups, num_cus * group_m)
-    return grid_workgroups, _ceil_div(logical_workgroups, grid_workgroups)
+def smbm_turns(n: int, n_waves: int, block_n: int, num_cus: int) -> int:
+    """N turns of a persistent smbm grid capped at one workgroup per CU."""
+    return _ceil_div(_ceil_div(n, n_waves * block_n), num_cus)
 
 
 def small_m_name_error(config: dict, arch: str) -> str | None:
@@ -120,16 +118,16 @@ def small_m_name_error(config: dict, arch: str) -> str | None:
             return "smw block_n must be 1, 2, or 4"
         if config["block_k"] not in (2, 4, 8):
             return "smw block_k must be 2, 4, or 8"
-        if stages not in ((0, 1, 2) if arch == "gfx950" else (0, 1)):
-            return "smw stages must be 0 or 1, or 2 on gfx950"
+        if stages not in ((0, 2) if arch == "gfx950" else (0,)):
+            return "smw stages must be 0, or 2 on gfx950"
         if waves_per_eu not in (1, 2, 4):
             return "smw waves_per_eu must be 1, 2, or 4"
         return None
     if policy == SMALL_M_BLOCK_MFMA_POLICY:
         if config["block_m"] != MFMA_K:
             return "the smbm policy is t4x...: the M of the 4x4x4 MFMA"
-        if config.get("reduction_bpermute") or config.get("contraction", ""):
-            return "the smbm policy has no reduction or contraction mode"
+        if config.get("contraction", ""):
+            return "the smbm policy has no contraction mode"
         if config["n_waves"] not in (4, 8, 12, 16):
             return "smbm n_waves must be 4, 8, 12, or 16"
         if config["block_n"] not in (1, 2, 4):
@@ -138,15 +136,12 @@ def small_m_name_error(config: dict, arch: str) -> str | None:
             return "smbm block_k must be 4 or 8"
         if config["k_waves"] not in (1, 2):
             return "smbm k_waves must be 1 or 2"
-        if stages not in ((1, 2) if arch == "gfx950" else (1,)):
-            return "smbm stages must be 1, or 2 on gfx950"
-        if config.get("persistent_n"):
-            if not config.get("a_lds"):
-                return "a persistent smbm reuses A over N, so it stages A in LDS"
-            if config["group_m"] not in (1, 2, 4):
-                return "smbm group_m must be 1, 2, or 4"
-        elif config["group_m"] != 1:
-            return "smbm group_m caps a persistent grid only"
+        if stages != (2 if arch == "gfx950" else 1):
+            return "smbm stages is 2 on gfx950, 1 on gfx942"
+        if config["group_m"] != 1:
+            return "smbm group_m is 1"
+        if config.get("persistent_n") and not config.get("a_lds"):
+            return "a persistent smbm reuses A over N, so it stages A in LDS"
         if waves_per_eu not in (0, 1, 2, 4):
             return "smbm waves_per_eu must be 0, 1, 2, or 4"
         return None
@@ -167,8 +162,8 @@ def small_m_config_error(m: int, n: int, k: int, arch: str, config: dict) -> str
             return f"smw block_m={config['block_m']} must divide M={m}"
         if n % config["block_n"]:
             return f"smw block_n={config['block_n']} must divide N={n}"
-        if not config.get("reduction_bpermute") and k % config["block_k"]:
-            return "the DPP reduction needs K divisible by block_k"
+        if k % config["block_k"]:
+            return f"smw block_k={config['block_k']} must divide K={k}"
         return None
     if config.get("a_lds"):
         required = m * block_mfma_staged_k(k) * BF16_BYTES
@@ -399,27 +394,11 @@ def _wavefront_reduce_sum_f32(value):
     return _dpp_add_f32(value, DPP_ROW_BCAST31)
 
 
-def _bpermute_reduce_sum_f32(value, lane):
-    value = fx.Float32(value)
-    for stage in range_constexpr(6):
-        partner = lane ^ fx.Int32(1 << stage)
-        peer_i32 = fx.rocdl.ds_bpermute(
-            T.i32, partner * fx.Int32(4), value.bitcast(fx.Int32).ir_value()
-        )
-        value = value + fx.Int32(peer_i32).bitcast(fx.Float32)
-    return value
-
-
-def _reduce_wave_accumulator(accumulator, lane, contraction: str, bpermute: bool):
-    reduce = (
-        (lambda value: _bpermute_reduce_sum_f32(value, lane))
-        if bpermute
-        else _wavefront_reduce_sum_f32
-    )
+def _reduce_wave_accumulator(accumulator, contraction: str):
     if contraction != CONTRACTION_PACKED:
-        return reduce(accumulator)
-    lo = reduce(fx.Vector(accumulator)[0])
-    hi = reduce(fx.Vector(accumulator)[1])
+        return _wavefront_reduce_sum_f32(accumulator)
+    lo = _wavefront_reduce_sum_f32(fx.Vector(accumulator)[0])
+    hi = _wavefront_reduce_sum_f32(fx.Vector(accumulator)[1])
     return fx.Float32(lo) + fx.Float32(hi)
 
 
@@ -536,7 +515,6 @@ def compile_small_m_wave(
     stages: int,
     waves_per_eu: int,
     b_non_temporal: bool,
-    reduction_bpermute: bool,
     contraction: str,
     has_bias: bool,
     strided_a: bool,
@@ -549,7 +527,6 @@ def compile_small_m_wave(
     fields = (
         f"t{block_m}x{block_n}x{block_k}x{stages}_eu{waves_per_eu}"
         + ("_bnt" if b_non_temporal else "")
-        + ("_rbp" if reduction_bpermute else "")
         + (f"_ct{contraction}" if contraction else "")
     )
     kernel_name = _kernel_name(
@@ -563,8 +540,9 @@ def compile_small_m_wave(
     # Preserve the proven one-row-wave launch geometry: row groups in X and
     # output columns in Y. Multi-row waves keep columns in X.
     use_column_grid_y = mp == 1
-    store_lane = 0 if reduction_bpermute else WAVE_SIZE - 1
-    # stages 0 and 1 build the same kernel: load one tile, then accumulate it.
+    # The DPP reduction leaves the sum in the last lane.
+    store_lane = WAVE_SIZE - 1
+    # K tiles loaded before they are accumulated: stages 0 is one.
     depth = max(stages, 1)
 
     @flyc.kernel(name=kernel_name, known_block_size=[WAVE_SIZE, 1, 1])
@@ -659,9 +637,7 @@ def compile_small_m_wave(
 
         reduced = [
             [
-                _reduce_wave_accumulator(
-                    accumulators[row][column], lane, contraction, reduction_bpermute
-                )
+                _reduce_wave_accumulator(accumulators[row][column], contraction)
                 for column in range_constexpr(np)
             ]
             for row in range_constexpr(mp)
@@ -988,7 +964,6 @@ def compile_small_m_block_mfma(
     stages: int,
     n_waves: int,
     k_waves: int,
-    group_m: int,
     waves_per_eu: int,
     b_non_temporal: bool,
     a_lds: bool,
@@ -997,14 +972,15 @@ def compile_small_m_block_mfma(
     has_bias: bool,
     strided_a: bool,
 ):
-    """Launcher of one exact ``(arch, M, N, K)`` smbm kernel, persistent over N
-    with ``persistent_n`` on ``num_cus`` CUs (otherwise ``num_cus`` is unused).
+    """Launcher of one exact ``(arch, M, N, K)`` smbm kernel, with
+    ``persistent_n`` a grid of ``num_cus`` workgroups that loop over N
+    (otherwise ``num_cus`` is unused).
 
     ``strided_a`` compiles a variant that reads A's row stride at run time; the
     packed variant keeps it a compile-time constant.
     """
     fields = (
-        f"t4x{block_n}x{block_k}x{stages}_w1x{n_waves}x{k_waves}_gm{group_m}"
+        f"t4x{block_n}x{block_k}x{stages}_w1x{n_waves}x{k_waves}"
         f"_eu{waves_per_eu}"
         + ("_bnt" if b_non_temporal else "")
         + ("_lds" if a_lds else "")
@@ -1013,12 +989,11 @@ def compile_small_m_block_mfma(
     kernel_name = _kernel_name(
         SMALL_M_BLOCK_MFMA_POLICY, m, n, k, arch, fields, has_bias, strided_a
     )
+    grid_workgroups = _ceil_div(n, n_waves * block_n)
+    persistent_turns = 1
     if persistent_n:
-        grid_workgroups, persistent_turns = block_mfma_persistent_grid(
-            n, n_waves, block_n, group_m, num_cus
-        )
-    else:
-        grid_workgroups, persistent_turns = _ceil_div(n, n_waves * block_n), 1
+        persistent_turns = smbm_turns(n, n_waves, block_n, num_cus)
+        grid_workgroups = min(grid_workgroups, num_cus)
     full_chunks = k // (WAVE_SIZE * block_k)
     schedule_depth = k_waves * stages
     geometry = _BlockGeometry(
@@ -1150,7 +1125,6 @@ def gemm_a16w16_small_m(
     group_m: int,
     waves_per_eu: int,
     b_non_temporal: bool = False,
-    reduction_bpermute: bool = False,
     contraction: str = "",
     a_lds: bool = False,
     persistent_n: bool = False,
@@ -1174,7 +1148,6 @@ def gemm_a16w16_small_m(
         "k_waves": k_waves,
         "group_m": group_m,
         "waves_per_eu": waves_per_eu,
-        "reduction_bpermute": reduction_bpermute,
         "contraction": contraction,
         "a_lds": a_lds,
         "persistent_n": persistent_n,
@@ -1198,12 +1171,15 @@ def gemm_a16w16_small_m(
             stages,
             waves_per_eu,
             b_non_temporal,
-            reduction_bpermute,
             contraction,
             bias is not None,
             strided_a,
         )
     else:
+        num_cus = get_cu_num()
+        # A grid of no more workgroups than CUs makes one turn: the kernel
+        # without _pn.
+        persistent_n = persistent_n and smbm_turns(n, n_waves, block_n, num_cus) > 1
         launcher = compile_small_m_block_mfma(
             m,
             n,
@@ -1214,12 +1190,11 @@ def gemm_a16w16_small_m(
             stages,
             n_waves,
             k_waves,
-            group_m,
             waves_per_eu,
             b_non_temporal,
             a_lds,
             persistent_n,
-            get_cu_num() if persistent_n else 0,
+            num_cus if persistent_n else 0,
             bias is not None,
             strided_a,
         )
