@@ -94,13 +94,14 @@ def e8m0_value(scale, dtype):
     return torch.exp2(scale.view(torch.uint8).to(dtype) - 127)
 
 
-def m_layout(rows):
-    """grouped_layout int32 [M] of an M-grouped contiguous GEMM and the first row of each group:
-    every group padded with -1 to a multiple of ALIGN rows."""
+def m_layout(rows, *, padded=True):
+    """M-grouped row ids and group starts for packed or 128-row padded storage."""
     layout, first = [], []
     for g, r in enumerate(rows):
         first.append(len(layout))
-        layout += [g] * r + [-1] * (-r % ALIGN)
+        layout += [g] * r
+        if padded:
+            layout += [-1] * (-r % ALIGN)
     return torch.tensor(layout, dtype=torch.int32, device=DEV), first
 
 
@@ -113,22 +114,23 @@ def k_first_rows(rows):
     return first, off
 
 
-def m_grouped_inputs(kind, rows, n, k, max_m=None):
+def m_grouped_inputs(kind, rows, n, k, max_m=None, *, padded=True):
     """Operands as the model stores them. a_scale is the transposed per_1x128 scale (storage
     [K/128, M]); the NN weight and its scale are the NT ones as stored, [G, N_w, K_w].
     """
     g = len(rows)
+    n128 = (n + ALIGN - 1) // ALIGN
     if kind == "masked":
         a = rand_fp8(g, max_m, k)
         a_scale = rand_e8m0(g, k // ALIGN, max_m).transpose(1, 2)
     else:
-        m = sum(-(-r // ALIGN) * ALIGN for r in rows)
+        m = sum(r + (-r % ALIGN) for r in rows) if padded else sum(rows)
         a = rand_fp8(m, k)
         a_scale = rand_e8m0(k // ALIGN, m).t()
     if kind == "nn":
-        b, b_scale = rand_fp8(g, k, n), rand_e8m0(g, k // ALIGN, n // ALIGN)
+        b, b_scale = rand_fp8(g, k, n), rand_e8m0(g, k // ALIGN, n128)
     else:
-        b, b_scale = rand_fp8(g, n, k), rand_e8m0(g, n // ALIGN, k // ALIGN)
+        b, b_scale = rand_fp8(g, n, k), rand_e8m0(g, n128, k // ALIGN)
     return a, a_scale, b, b_scale
 
 
@@ -150,7 +152,8 @@ def run_torch_m_grouped(
             ag, sg = a[r0 : r0 + r], a_scale[r0 : r0 + r]
         af = ag.to(dtype) * e8m0_value(sg, dtype).repeat_interleave(ALIGN, 1)
         sb = e8m0_value(b_scale[g], dtype)
-        bf = b[g].to(dtype) * sb.repeat_interleave(ALIGN, 0).repeat_interleave(ALIGN, 1)
+        sb = sb.repeat_interleave(ALIGN, 0).repeat_interleave(ALIGN, 1)
+        bf = b[g].to(dtype) * sb[: b.size(1), : b.size(2)]
         out.append(af @ (bf if kind == "nn" else bf.t()))
     return out
 
@@ -178,7 +181,7 @@ def check(ref, mag, out, msg):
     ref, mag = ref.to(torch.float64), mag.to(torch.float64)
     delta = (out.to(torch.float64) - ref).abs()
     rounding = _RTOL[out.dtype] * ref.abs()
-    bad = delta > rounding + DOT_EPS * mag
+    bad = ~torch.isfinite(out) | (delta > rounding + DOT_EPS * mag)
     worst = float(((delta - rounding).clamp(min=0) / mag.clamp(min=1e-30)).max())
     assert not bool(bad.any()), (
         f"{msg}: {int(bad.sum())} of {bad.numel()} elements outside "
@@ -291,6 +294,54 @@ def check_m_grouped_masked():
         ), "masked and contiguous disagree"
 
 
+_BOUNDARY_ROWS = (0, 1, 3, 15, 17, 63, 65, 127, 128, 129, 255, 256, 257, 513, 0)
+
+
+def check_m_grouped_compact():
+    """One launch mixes group boundaries and an odd N, for each M-grouped interface."""
+    rows, k = _BOUNDARY_ROWS, 640
+    sentinel = -512.0
+    for kind, n, padded in itertools.product(
+        ("nt", "nn"), (1, 129, 257), (False, True)
+    ):
+        a, a_scale, b, b_scale = m_grouped_inputs(kind, rows, n, k, padded=padded)
+        layout, first = m_layout(rows, padded=padded)
+        buf = torch.full((a.size(0) + 1, n), sentinel, dtype=dtypes.bf16, device=DEV)
+        d = buf[:-1]
+        _M_GROUPED[kind](a, a_scale, b, b_scale, d, layout, check_layout=True)
+        ref, mag = m_grouped_expect(
+            kind, a, a_scale, b, b_scale, rows, first, torch.float64
+        )
+        check(
+            ref,
+            mag,
+            m_grouped_valid(kind, d, rows, first),
+            f"{kind} n={n} padded={padded}",
+        )
+        assert bool((d[layout < 0] == sentinel).all()) and bool(
+            (buf[-1] == sentinel).all()
+        )
+
+    for n, max_m in ((3, 17), (129, 257), (257, 513)):
+        sizes = [min(r, max_m) for r in rows]
+        g = len(sizes)
+        a, a_scale, b, b_scale = m_grouped_inputs("masked", sizes, n, k, max_m)
+        mask = torch.tensor(sizes, dtype=torch.int32, device=DEV)
+        d = torch.full((g, max_m, n), sentinel, dtype=dtypes.bf16, device=DEV)
+        m_grouped_fp8_blockscale_gemm_nt_masked(a, a_scale, b, b_scale, d, mask, max_m)
+        ref, mag = m_grouped_expect(
+            "masked", a, a_scale, b, b_scale, sizes, [0] * g, torch.float64
+        )
+        check(
+            ref,
+            mag,
+            m_grouped_valid("masked", d, sizes, None),
+            f"masked n={n} max_m={max_m}",
+        )
+        for group, size in enumerate(sizes):
+            assert bool((d[group, size:] == sentinel).all())
+
+
 def check_broadcast_b_scale():
     """One b_scale (and one b) shared by every group through expand (stride(0) == 0) gives the
     result of the same scale stored G times: a group's range of scales comes from its shape, not
@@ -383,6 +434,85 @@ def check_k_grouped_edges():
             a, a_scale, b, b_scale, again, layout, seg_len=seg_len
         )
         assert torch.equal(d, again), tag + ": not reproducible"
+
+
+def check_k_grouped_compact():
+    """Odd pitches in both operands and scales, including partial source and output vectors."""
+    rows, sentinel = _BOUNDARY_ROWS, -512.0
+    _, r_total = k_first_rows(rows)
+    layout = torch.tensor(rows, dtype=torch.int32, device=DEV)
+    launch = k_grouped_fp8_blockscale_gemm_tn_contiguous
+    for m, n in ((1, 3), (17, 256), (129, 257), (257, 129)):
+        a, b = rand_fp8(r_total, m), rand_fp8(r_total, n)
+        a_scale = rand_e8m0(r_total // ALIGN, m)
+        b_scale = rand_e8m0(r_total // ALIGN, n)
+        ref, mag = k_grouped_expect(a, a_scale, b, b_scale, rows, torch.float64)
+        d = torch.full((len(rows), m, n), sentinel, dtype=dtypes.bf16, device=DEV)
+        launch(a, a_scale, b, b_scale, d, layout)
+        check(ref, mag, d, f"compact TN bf16 m={m} n={n}")
+
+        # Exercise both compact FP32 output and a view with guard columns. The latter
+        # catches stores crossing N on rows other than the last one in each tile.
+        for seg, pitch in ((128, n), (256, n + 2)):
+            buf = torch.full(
+                (len(rows), m, pitch), sentinel, dtype=dtypes.fp32, device=DEV
+            )
+            d = buf[..., :n]
+            c = torch.randn_like(buf)[..., :n]
+            tag = f"compact TN fp32 m={m} n={n} seg_len={seg}"
+            launch(a, a_scale, b, b_scale, d, layout, c=c, seg_len=seg)
+            check(ref + c, mag + c.abs(), d, tag)
+            d.copy_(c)
+            launch(a, a_scale, b, b_scale, d, layout, c=d, seg_len=seg)
+            check(ref + c, mag + c.abs(), d, tag + " in place")
+            assert bool((buf[..., n:] == sentinel).all())
+
+
+def check_k_grouped_packed_tokens():
+    """Mixed K_g with separate operand and scale starts, including split-K."""
+    rows, m, n = _BOUNDARY_ROWS, 129, 257
+    first, r_total = k_first_rows(rows)
+    a, b = rand_fp8(r_total, m), rand_fp8(r_total, n)
+    a_scale, b_scale = rand_e8m0(r_total // ALIGN, m), rand_e8m0(r_total // ALIGN, n)
+    ref, mag = k_grouped_expect(a, a_scale, b, b_scale, rows, torch.float64)
+    # Remove the operand padding from the reference inputs, keeping group-local scale blocks.
+    a, b = (
+        torch.cat(
+            [x[r0 : r0 + r].view(torch.uint8) for r, r0 in zip(rows, first)]
+        ).view(x.dtype)
+        for x in (a, b)
+    )
+    layout = torch.tensor(rows, dtype=torch.int32, device=DEV)
+    launch = k_grouped_fp8_blockscale_gemm_tn_contiguous
+    for dtype, seg_len in ((dtypes.bf16, 0), (dtypes.fp32, 128), (dtypes.fp32, 256)):
+        d = torch.full((len(rows), m, n), -512.0, dtype=dtype, device=DEV)
+        launch(a, a_scale, b, b_scale, d, layout, pad=False, seg_len=seg_len)
+        check(ref, mag, d, f"packed-token TN {dtype} seg_len={seg_len}")
+
+    _raises(
+        "scale rows",
+        launch,
+        a,
+        a_scale[:-1],
+        b,
+        b_scale[:-1],
+        d,
+        layout,
+        pad=False,
+        check_layout=True,
+    )
+    _raises(
+        "a / b have R",
+        launch,
+        a[:-1],
+        a_scale,
+        b[:-1],
+        b_scale,
+        d,
+        layout,
+        pad=False,
+        check_layout=True,
+    )
 
 
 def check_repeated_launches(iters=24):
@@ -564,15 +694,17 @@ def check_traced():
                 check_layout=check_layout,
             )
             for dtype in (dtypes.bf16, dtypes.fp32):
-                k_grouped_fp8_blockscale_gemm_tn_contiguous(
-                    fp8(m, k),
-                    u8(m // ALIGN, k),
-                    fp8(m, n),
-                    u8(m // ALIGN, n),
-                    out(g, k, n, dtype=dtype),
-                    i32(g),
-                    check_layout=check_layout,
-                )
+                for pad, r, s in ((True, m, m // ALIGN), (False, 8, 2)):
+                    k_grouped_fp8_blockscale_gemm_tn_contiguous(
+                        fp8(r, k),
+                        u8(s, k),
+                        fp8(r, n),
+                        u8(s, n),
+                        out(g, k, n, dtype=dtype),
+                        i32(g),
+                        pad=pad,
+                        check_layout=check_layout,
+                    )
         m_grouped_fp8_blockscale_gemm_nt_masked(
             fp8(g, m, k),
             u8(g, k // ALIGN, m).transpose(1, 2),
@@ -600,11 +732,9 @@ def check_layout_validation():
     _check_m_grouped_layout(layout(good), 3)
     _check_m_grouped_layout(layout([-1] * 256), 3)
     _check_m_grouped_layout(layout([1] * 256), 2)
+    _check_m_grouped_layout(layout([0] * 100 + [1] * 156), 2)
     _raises(
-        "multiple of 128", _check_m_grouped_layout, layout([0] * 100 + [1] * 156), 2
-    )
-    _raises(
-        "multiple of 128",
+        "not consecutive",
         _check_m_grouped_layout,
         layout([0] * 100 + [-1] + [0] * 27),
         1,
@@ -621,9 +751,9 @@ def check_layout_validation():
     for kind in ("nt", "nn"):
         a, a_scale, b, b_scale = m_grouped_inputs(kind, [128, 128], 256, 128)
         d = torch.full((256, 256), 777.0, dtype=dtypes.bf16, device=DEV)
-        bad = layout([0] * 100 + [1] * 156)
+        bad = layout([0] * 100 + [1] * 155 + [0])
         _raises(
-            "multiple of 128",
+            "not consecutive",
             _M_GROUPED[kind],
             a,
             a_scale,
@@ -637,13 +767,14 @@ def check_layout_validation():
         assert bool((d == 777.0).all())
 
     # K-grouped: the rows of the groups, each rounded up to 128, must fit R
-    _check_k_grouped_layout(layout([1024, 0, 100, 28]), 1280, 10**9, True)
-    _check_k_grouped_layout(layout([1024, -5]), 1024, 10**9, True)
+    _check_k_grouped_layout(layout([1024, 0, 100, 28]), 1280, 10, 10**9, True)
+    _check_k_grouped_layout(layout([1024, -5]), 1024, 8, 10**9, True)
     _raises(
         "a / b have R = 1024",
         _check_k_grouped_layout,
         layout([1024, 640]),
         1024,
+        8,
         10**9,
         True,
     )
@@ -652,14 +783,21 @@ def check_layout_validation():
         _check_k_grouped_layout,
         layout([100, 100, 100]),
         256,
+        2,
         10**9,
         True,
     )
     # no split: a group past the 32-bit offsets (split: its segments are bounded by seg_len)
-    _check_k_grouped_layout(layout([383, 384]), 1024, 383, True)
-    _check_k_grouped_layout(layout([383, 383]), 1024, 383, False)
+    _check_k_grouped_layout(layout([383, 384]), 1024, 8, 383, True)
+    _check_k_grouped_layout(layout([383, 383]), 1024, 8, 383, False)
     _raises(
-        "32-bit offsets", _check_k_grouped_layout, layout([383, 384]), 1024, 383, False
+        "32-bit offsets",
+        _check_k_grouped_layout,
+        layout([383, 384]),
+        1024,
+        8,
+        383,
+        False,
     )
 
     # an out-of-place fp32 split whose layout overruns R (unchecked: check_layout_traps)
@@ -706,7 +844,7 @@ def check_layout_validation():
 _M_TRAP_LAYOUTS = {
     "m_valid": [0] * 100 + [-1] * 28 + [2] * 128 + [1] * 128,
     "m_id_past_g": [0] * 128 + [3] * 128 + [1] * 128,
-    "m_start_off_128": [0] * 100 + [1] * 156 + [2] * 128,
+    "m_packed_valid": [0] * 100 + [1] * 156 + [2] * 128,
     "m_resumed_after_pad": [0] * 100 + [-1] + [0] * 27 + [1] * 256,
     "m_two_runs": [0] * 128 + [1] * 128 + [0] * 128,
 }
@@ -718,7 +856,12 @@ _K_TRAP_LAYOUTS = {
     "k_group_past_r": [1025, 0],
     "k_group_past_r_no_split": [0, 1025],
 }
-TRAP_CASES = [*_M_TRAP_LAYOUTS, *_K_TRAP_LAYOUTS]
+_K_PACKED_TRAP_CAPACITIES = {
+    "k_packed_valid": (260, 4),
+    "k_packed_past_r": (259, 4),
+    "k_packed_past_scales": (260, 3),
+}
+TRAP_CASES = [*_M_TRAP_LAYOUTS, *_K_TRAP_LAYOUTS, *_K_PACKED_TRAP_CAPACITIES]
 
 
 def run_trap_case(case):
@@ -731,16 +874,29 @@ def run_trap_case(case):
             d = torch.empty(384, 256, dtype=dtypes.bf16, device=DEV)
             _M_GROUPED[kind](a, a_scale, b, b_scale, d, layout)
             torch.cuda.synchronize()
-    else:  # R = 1024 rows: an fp32 split, or bf16 (no split)
-        r_total, m, n = 1024, 256, 256
+    else:
+        m = n = 256
+        pad = case in _K_TRAP_LAYOUTS
+        if pad:
+            rows, r_total, scales = _K_TRAP_LAYOUTS[case], 1024, 8
+        else:
+            rows = [3, 257]
+            r_total, scales = _K_PACKED_TRAP_CAPACITIES[case]
         a, b = rand_fp8(r_total, m), rand_fp8(r_total, n)
-        a_scale = rand_e8m0(r_total // ALIGN, m)
-        b_scale = rand_e8m0(r_total // ALIGN, n)
-        layout = torch.tensor(_K_TRAP_LAYOUTS[case], dtype=torch.int32, device=DEV)
+        a_scale, b_scale = rand_e8m0(scales, m), rand_e8m0(scales, n)
+        layout = torch.tensor(rows, dtype=torch.int32, device=DEV)
         split = "no_split" not in case
         d = torch.empty(2, m, n, dtype=_DT["fp32" if split else "bf16"], device=DEV)
+        seg_len = 512 if pad else ALIGN
         k_grouped_fp8_blockscale_gemm_tn_contiguous(
-            a, a_scale, b, b_scale, d, layout, seg_len=512 if split else None
+            a,
+            a_scale,
+            b,
+            b_scale,
+            d,
+            layout,
+            pad=pad,
+            seg_len=seg_len if split else None,
         )
         torch.cuda.synchronize()
 
@@ -930,8 +1086,11 @@ def main():
 
     check_m_grouped_edges()
     check_m_grouped_masked()
+    check_m_grouped_compact()
     check_broadcast_b_scale()
     check_k_grouped_edges()
+    check_k_grouped_compact()
+    check_k_grouped_packed_tokens()
     check_k_grouped_many_segments()
     check_repeated_launches()
     check_layout_validation()

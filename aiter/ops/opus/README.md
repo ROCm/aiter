@@ -254,25 +254,37 @@ from aiter.ops.opus import (
     m_grouped_fp8_blockscale_gemm_nt_masked,
 )
 
-# fwd: a [M, K], a_scale [M, K/128], b [G, N, K], b_scale [G, N/128, K/128], d [M, N]
+# fwd: a [M, K], a_scale [M, K/128], b [G, N, K], b_scale [G, ceil(N/128), K/128], d [M, N]
 m_grouped_fp8_blockscale_gemm_nt_contiguous(a, a_scale, b, b_scale, d, grouped_layout)
 ```
 
 Shapes, dtypes and scale storage are in the docstring of
 `gemm_op_a8w8_blockscale_grouped.py`.
 
+All groups in a launch share `N`. M-grouped NT, NN and masked GEMMs accept
+different valid row counts `M_g`. K-grouped TN accepts different reduction
+lengths `K_g`, with every result shaped `[M, N]`. An interface with independent
+`N_g` per group would need per-group shape and storage metadata.
+
+Shared `N`, masked `max_m`, and the `M` of a TN output can be odd. The input,
+scale and output tensors can use tight row pitches in their required storage
+orders. A partial 128-column block of M-grouped weights has its own E8M0 scale.
+
 #### `grouped_layout` contract
 
 The kernels read `grouped_layout` on the GPU; by default nothing is read back
 to the host, so the host cannot validate its contents:
 
-- M-grouped contiguous (`int32 [M]`, the group of each row): the rows of a
-  group are consecutive, start at a multiple of 128 rows and are followed by
-  `-1` rows up to the next multiple of 128; ids are `< G`.
-- K-grouped (`int32 [G]`, the rows of each group): group `g` takes the rows
-  after the previous groups, each rounded up to 128 rows, so
-  `sum(ceil(grouped_layout / 128) * 128) <= R` and no group exceeds `R`.
-  Without a split (bf16 `d`, or `seg_len=0`) a group has at most
+- M-grouped contiguous (`int32 [M]`) gives each row's group ID. IDs are `< G`
+  and each group occupies one consecutive run starting at any row. Both
+  packed groups and groups separated by `-1` padding are accepted. The kernel
+  leaves padding rows untouched.
+- K-grouped (`int32 [G]`) stores each group's valid token count `K_g`. With
+  `pad=True` (default), round each group's operand rows up to 128 and use
+  `R / 128` scale rows. With `pad=False`, consecutive groups use `K_g` operand
+  rows each, with no gaps. In both modes the scales of each group occupy
+  `ceil(K_g / 128)` consecutive rows in each scale tensor. Without a split
+  (bf16 `d` or `seg_len=0`), a group has at most
   `INT_MAX / max(row pitch of a, b) - 128` rows.
 
 A layout outside the contract never computes wrong rows silently: the plan

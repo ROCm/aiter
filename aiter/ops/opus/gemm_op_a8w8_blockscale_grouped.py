@@ -3,28 +3,29 @@
 """FP8 blockscale grouped GEMMs with the DeepGEMM interfaces (gfx950 OPUS MXFP8 1x128 4-wave kids).
 
     m_grouped_fp8_blockscale_gemm_nt_contiguous(a, a_scale, b, b_scale, d, grouped_layout)
-        a [M, K], a_scale [M, K/128], b [G, N, K], b_scale [G, N/128, K/128], d [M, N]
+        a [M, K], a_scale [M, K/128], b [G, N, K], b_scale [G, ceil(N/128), K/128], d [M, N]
     m_grouped_fp8_blockscale_gemm_nn_contiguous(a, a_scale, b, b_scale, d, grouped_layout)
-        a [M, K], a_scale [M, K/128], b [G, K, N], b_scale [G, K/128, N/128], d [M, N]
+        a [M, K], a_scale [M, K/128], b [G, K, N], b_scale [G, K/128, ceil(N/128)], d [M, N]
     m_grouped_fp8_blockscale_gemm_nt_masked(a, a_scale, b, b_scale, d, masked_m, expected_m)
-        a [G, max_m, K], a_scale [G, max_m, K/128], b [G, N, K], b_scale [G, N/128, K/128]
+        a [G, max_m, K], a_scale [G, max_m, K/128], b [G, N, K], b_scale [G, ceil(N/128), K/128]
     k_grouped_fp8_blockscale_gemm_tn_contiguous(a, a_scale, b, b_scale, d, grouped_layout, c=None)
-        a [R, M], a_scale [R/128, M], b [R, N], b_scale [R/128, N], d [G, M, N]
+        a [R, M], a_scale [S, M], b [R, N], b_scale [S, N], d [G, M, N]
 
 FP8 e4m3 a / b, E8M0 scales (uint8 or float8_e8m0fnu), nothing shuffled; d written in place.
 M-grouped: a_scale 1x128 (storage [K/128, M]), b_scale 128x128; K-grouped: scales 128x1 along the rows.
-M-grouped grouped_layout: int32 [M], group of each row (-1 padding, groups 128-aligned); masked_m: int32 [G].
+M-grouped grouped_layout: int32 [M], group of each row (-1 padding); masked_m: int32 [G].
 K-grouped grouped_layout: int32 [G], rows of each group.
 
 Layout contract (the kernels read grouped_layout on the GPU, nothing is synchronized on the host):
-    M-grouped contiguous: the rows of a group are consecutive, start at a multiple of 128 rows and are
-        followed by -1 rows up to the next multiple of 128; ids are < G.
-    K-grouped: group g takes the rows after the previous groups, each rounded up to 128 rows, so
-        sum(ceil(grouped_layout / 128) * 128) <= R; without a split (bf16 d, seg_len 0) a group has at
-        most INT_MAX / max(row pitch of a, b) - 128 rows.
+    M-grouped contiguous: each group occupies one consecutive run starting at any row; ids are < G.
+        Both packed rows and rows padded with -1 are accepted. Padding rows are left untouched.
+    K-grouped with pad=True rounds each group's operand rows up to 128 and uses S = R/128.
+        With pad=False, each group uses exactly K_g operand rows without gaps between groups.
+        In both cases each group uses ceil(K_g / 128) scale rows. Without a split (bf16 d or
+        seg_len 0), a group has at most INT_MAX / max(row pitch of a, b) - 128 rows.
 A violation never computes the wrong rows silently. The plan kernel traps on an M-grouped layout
-outside the contract, on a K-grouped group larger than R, on K-grouped groups that sum past R and
-on a segment past the 32-bit offsets: the process fails (the runtime aborts with
+outside the contract, on K-grouped layouts past the operand or scale rows, and on a segment past
+the 32-bit offsets. The process fails (the runtime aborts with
 HSA_STATUS_ERROR_EXCEPTION, or a later launch raises a HIP launch failure), without naming the row.
 To find the cause, rerun the call with check_layout=True.
 check_layout=True verifies the layout on the host first and raises a ValueError that names the row /
@@ -48,6 +49,7 @@ from ...jit.core import compile_ops
 from ._arch import _device_arch_and_cu
 
 _GROUP_ALIGN = 128  # OPUS_A8W8_BS_GROUP_ALIGN
+_K_GROUPED_ITEM_INTS = 5  # OPUS_A8W8_BS_K_GROUPED_ITEM_INTS
 # Split a group into segments of <= 1 / _SEG_SHARE of a CU's share of the work, at least _SEG_MIN rows.
 _SEG_SHARE = 2
 _SEG_MIN = 8192
@@ -68,7 +70,7 @@ def _k_grouped_seg_plan(
 ) -> tuple[int, int]:
     """(seg_len, workspace int32 entries) of one launch; seg_len 0: no split. ld_bytes: row pitch."""
     if not f32:  # bf16 d: no read-modify-write, so no split
-        return 0, 4 * groups
+        return 0, _K_GROUPED_ITEM_INTS * groups
     tiles = -(-m // b_m) * -(-n // b_n)
     align = _GROUP_ALIGN
     # 32-bit byte offsets within one segment of a / b (the launcher checks the same bound)
@@ -77,8 +79,8 @@ def _k_grouped_seg_plan(
         max(rows * tiles // (cu_num * _SEG_SHARE) // align * align, _SEG_MIN), cap
     )
     if rows <= seg:
-        return 0, 4 * groups
-    return seg, 4 * (rows // seg + groups) + groups * tiles
+        return 0, _K_GROUPED_ITEM_INTS * groups
+    return seg, _K_GROUPED_ITEM_INTS * (rows // seg + groups) + groups * tiles
 
 
 def _traced(t: torch.Tensor) -> bool:
@@ -117,13 +119,6 @@ def _check_m_grouped_layout(grouped_layout: torch.Tensor, groups: int) -> None:
         raise ValueError(
             f"grouped_layout[{r}] = {int(lay[r])}: group ids must be < G = {groups}"
         )
-    misaligned = first % _GROUP_ALIGN != 0
-    if misaligned.any():
-        r = int(first[misaligned][0])
-        raise ValueError(
-            f"grouped_layout: group {int(lay[r])} starts at row {r}; every group must start at a "
-            f"multiple of {_GROUP_ALIGN} rows (pad the previous group with -1)"
-        )
     runs = np.bincount(ids, minlength=groups)
     if int(runs.max()) > 1:
         g = int(np.flatnonzero(runs > 1)[0])
@@ -131,10 +126,14 @@ def _check_m_grouped_layout(grouped_layout: torch.Tensor, groups: int) -> None:
 
 
 def _check_k_grouped_layout(
-    grouped_layout: torch.Tensor, rows: int, max_rows: int, split: bool
+    grouped_layout: torch.Tensor,
+    rows: int,
+    scale_rows: int,
+    max_rows: int,
+    split: bool,
+    pad: bool = True,
 ) -> None:
-    """Raise ValueError unless grouped_layout [G] fits the R rows of a / b (and, without a split,
-    every group fits the kernel's 32-bit offsets: max_rows)."""
+    """Check the operand and scale capacities and the unsplit 32-bit offset limit."""
     if (
         grouped_layout.dim() != 1
         or grouped_layout.numel() == 0
@@ -142,11 +141,16 @@ def _check_k_grouped_layout(
     ):
         return  # the launcher rejects the tensor itself
     size = grouped_layout.cpu().clamp(min=0).to(torch.int64)  # the one synchronization
-    total = int(((size + (_GROUP_ALIGN - 1)) // _GROUP_ALIGN * _GROUP_ALIGN).sum())
+    scale_total = int(((size + _GROUP_ALIGN - 1) // _GROUP_ALIGN).sum())
+    total = scale_total * _GROUP_ALIGN if pad else int(size.sum())
     if total > rows:
+        rounding = f" (every group rounded up to {_GROUP_ALIGN})" if pad else ""
         raise ValueError(
-            f"grouped_layout needs {total} rows (every group rounded up to {_GROUP_ALIGN}), "
-            f"a / b have R = {rows}"
+            f"grouped_layout needs {total} rows{rounding}, a / b have R = {rows}"
+        )
+    if scale_total > scale_rows:
+        raise ValueError(
+            f"grouped_layout needs {scale_total} scale rows, a_scale / b_scale have S = {scale_rows}"
         )
     biggest = int(size.max())
     if not split and biggest > max_rows:
@@ -240,9 +244,8 @@ def m_grouped_fp8_blockscale_gemm_nt_contiguous(
 ) -> None:
     """d[rows of group g] = (a * a_scale)[rows of g] @ (b[g] * b_scale[g]).T; b [G, N, K].
 
-    grouped_layout: int32 [M], the group of each row; the rows of a group are consecutive, start at a
-    multiple of 128 rows and are padded with -1 to the next multiple of 128. Anything else traps in
-    the plan kernel (the process fails).
+    grouped_layout: int32 [M], the group of each row. Each group occupies one consecutive run
+    starting at any row. Rows labeled -1 are padding and are left untouched.
     check_layout: True verifies that on the host first (one device-to-host synchronization;
     ValueError naming the row). Skipped under FakeTensor / meta tracing (no data to read).
     """
@@ -264,7 +267,7 @@ def m_grouped_fp8_blockscale_gemm_nn_contiguous(
     check_layout: bool = False,
 ) -> None:
     """d[rows of group g] = (a * a_scale)[rows of g] @ (b[g] * b_scale[g]); b [G, K, N],
-    b_scale [G, K/128, N/128] (the weight of the NT GEMM and its scale, as stored).
+    b_scale [G, K/128, ceil(N/128)] (the weight of the NT GEMM and its scale, as stored).
 
     grouped_layout / check_layout: as m_grouped_fp8_blockscale_gemm_nt_contiguous."""
     if kid is None:
@@ -314,6 +317,7 @@ def _gen_opus_gemm_a8w8_blockscale_k_grouped_launch_fake_tensors(
     workspace: torch.Tensor,
     kid: int,
     seg_len: int,
+    pad: bool = True,
 ) -> torch.Tensor:
     return Y
 
@@ -335,6 +339,7 @@ def _opus_gemm_a8w8_blockscale_k_grouped_launch_raw(
     workspace: torch.Tensor,
     kid: int,
     seg_len: int,
+    pad: bool = True,
 ) -> torch.Tensor: ...
 
 
@@ -359,13 +364,17 @@ def k_grouped_fp8_blockscale_gemm_tn_contiguous(
     kid: int | None = None,
     seg_len: int | None = None,
     check_layout: bool = False,
+    *,
+    pad: bool = True,
 ) -> None:
     """d[g] = (c[g] +) (a * a_scale)[rows of g].T @ (b * b_scale)[rows of g]; a [R, M], b [R, N],
-    d [G, M, N] (N % 256 == 0), the scales 128x1 along the rows: a_scale [R/128, M],
-    b_scale [R/128, N].
+    d [G, M, N], a_scale [S, M], b_scale [S, N].
 
-    grouped_layout: int32 [G], rows of each group; group g takes the rows after the previous groups,
-    each rounded up to 128 rows, so sum(ceil(grouped_layout / 128) * 128) <= R.
+    grouped_layout is int32 [G] with the valid token rows K_g of each group in either mode.
+    With pad=True (default), round each group's operand rows up to 128 and set S = R / 128.
+    With pad=False, each group starts directly after the K_g rows of the preceding group.
+    Both operands use 128x1 scales within each group. Each group uses ceil(K_g / 128) scale rows
+    stored directly after the scales of the preceding group.
     c (fp32 d): source, or d itself (in-place +=).
     seg_len: split long groups (default from the shape); segments add in order (deterministic).
     Without a split (bf16 d, seg_len 0) a group has at most INT_MAX / max(row pitch of a, b) - 128 rows.
@@ -385,12 +394,19 @@ def k_grouped_fp8_blockscale_gemm_tn_contiguous(
     if seg_len is None:
         seg_len = plan_seg
     else:
-        tiles = -(-d.shape[1] // k.B_M) * (d.shape[2] // k.B_N)
+        tiles = -(-d.shape[1] // k.B_M) * -(-d.shape[2] // k.B_N)
         full = rows // seg_len if seg_len > 0 else 0
-        ws_numel = 4 * (full + groups) + (groups * tiles if full else 0)
+        ws_numel = _K_GROUPED_ITEM_INTS * (full + groups) + (
+            groups * tiles if full else 0
+        )
     if check_layout and not _traced(grouped_layout):
         _check_k_grouped_layout(
-            grouped_layout, rows, (2**31 - 1) // max(ld, 1) - 128, seg_len > 0
+            grouped_layout,
+            rows,
+            min(a_scale.shape[0], b_scale.shape[0]),
+            (2**31 - 1) // max(ld, 1) - 128,
+            seg_len > 0,
+            pad,
         )
     workspace = torch.empty(ws_numel, dtype=torch.int32, device=a.device)
     _run_on_device_of(
@@ -406,4 +422,5 @@ def k_grouped_fp8_blockscale_gemm_tn_contiguous(
         workspace,
         kid,
         seg_len,
+        pad,
     )

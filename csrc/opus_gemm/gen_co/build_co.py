@@ -934,7 +934,7 @@ GROUPED_FAMILIES = {
         a8w8_blockscale_grouped_kids_declared,
         _a8w8_blockscale_grouped_stub,
         {"m_grouped": 128, "k_grouped": 104},
-        {"m_grouped": 3 * 8 + 2 * 4, "k_grouped": 3 * 8 + 6 * 4},
+        {"m_grouped": 3 * 8 + 2 * 4, "k_grouped": 3 * 8 + 8 * 4},
         128,
         # opus.hpp deduction guides carry __host__ __device__ (newer clang warns).
         _MXFP8_GROUPED_FLAGS

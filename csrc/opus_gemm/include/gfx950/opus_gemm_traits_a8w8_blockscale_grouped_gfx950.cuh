@@ -2,7 +2,8 @@
 // Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 //
 // Traits of the gfx950 FP8 blockscale grouped GEMMs: FP8 A / B and E8M0 scales as stored, bf16 (or fp32) C.
-// A_T / B_T: operand stored [K, M] / [K, N]; SFB_COL: B scales 1x128 per column (wgrad); C_F32: fp32 C.
+// A_T / B_T mark storage [K, M] / [K, N]. SFB_COL uses 128x1 blocks in stored B
+// for wgrad, one scale per feature column and 128 token rows. C_F32 selects fp32 C.
 #pragma once
 
 #include <cstdint>
@@ -10,7 +11,7 @@
 #include <opus/opus.hpp>
 #include "../opus_gemm_utils.cuh"
 
-// Every contiguous group (M-grouped rows, K-grouped rows) starts at a multiple of this many rows.
+// K-grouped operands start each group on a 128-row scale boundary.
 constexpr int OPUS_A8W8_BS_GROUP_ALIGN = 128;
 
 template<bool A_T_, bool B_T_, int BM = 256, int BN = 256, bool SFB_COL_ = false, bool C_F32_ = false>
@@ -121,14 +122,14 @@ constexpr int OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS = 4096;
 constexpr int OPUS_A8W8_BS_M_GROUPED_PLAN_UNROLL = 4;
 
 // K-grouped kernel arguments: C[g] = (src[g] +) A_g^T B_g, group g in rows of A [R][M] / B [R][N]; the segments
-// of a tile add in order through turn (bit-reproducible); table from the plan kernel. Scales 128x1 along the
-// rows: [R/128][M / N].
+// of a tile add in order through turn (bit-reproducible). The plan table records operand and 128x1 scale rows.
+constexpr int OPUS_A8W8_BS_K_GROUPED_ITEM_INTS = 5;
 struct opus_gemm_a8w8_blockscale_k_grouped_kargs_gfx950 {
     const void* __restrict__ ptr_a;
     const void* __restrict__ ptr_b;
     void* __restrict__ ptr_c;
     const void* __restrict__ ptr_src;
-    const int* __restrict__ table;      // [items][4]
+    const int* __restrict__ table;      // [items][OPUS_A8W8_BS_K_GROUPED_ITEM_INTS]
     int* __restrict__ turn;             // [G][tiles]
     const void* __restrict__ ptr_sfa;
     const void* __restrict__ ptr_sfb;
@@ -147,14 +148,16 @@ static_assert(sizeof(opus_gemm_a8w8_blockscale_k_grouped_kargs_gfx950) == 104);
 // K-grouped plan kernel arguments: grouped_layout [groups] -> table, zeroed turn.
 struct opus_gemm_a8w8_blockscale_k_grouped_plan_kargs_gfx950 {
     const int* __restrict__ grouped_layout;   // [G] rows per group
-    int* __restrict__ table;            // [full_items + G][4]
+    int* __restrict__ table;            // [full_items + G][OPUS_A8W8_BS_K_GROUPED_ITEM_INTS]
     int* __restrict__ turn;             // [turn_count], zeroed
     int groups;                         // G
-    int seg_len;                        // rows per full segment (multiple of OPUS_A8W8_BS_GROUP_ALIGN)
+    int seg_len;                        // 0 or a multiple of OPUS_A8W8_BS_GROUP_ALIGN
     int rows;                           // R
     int full_items;                     // full-segment slots (>= the number of full segments; fewer: trap)
     int turn_count;
     int max_rows;                       // the most rows a segment may have (32-bit offsets); more: trap
+    int scale_rows;                     // scale rows in each operand
+    int pad;                            // round each group's operand rows up to 128
 };
-static_assert(sizeof(opus_gemm_a8w8_blockscale_k_grouped_plan_kargs_gfx950) == 48);
+static_assert(sizeof(opus_gemm_a8w8_blockscale_k_grouped_plan_kargs_gfx950) == 56);
 constexpr int OPUS_A8W8_BS_K_GROUPED_PLAN_THREADS = 1024;

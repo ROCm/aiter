@@ -7,11 +7,11 @@
     "-DOPUS_ENABLE_RUNTIME_QUERY=0"
   ],
   "device_clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project.git 49c41889681640665400cb01c9fbb4c0a024cde4)",
-  "hip_clang_path": "/home/yanfang/llvm-build-amdgpu-pin-op-dst/bin",
+  "hip_clang_path": "/root/workspace/llvm-project/build/bin",
   "hipcc": "/opt/rocm/bin/hipcc",
   "kernels": [
     {
-      "co_sha256": "adcd2c605377fd041dbd5a1bbb5e1871bc9636d736fa43de9a10f4bf6ba16ade",
+      "co_sha256": "887cc78bba6c3898a24139f9e2cfb0ad800cb771390d79e27b09dedd77e0ed3a",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -32,7 +32,7 @@
       "elf_flags": 1359,
       "elf_machine": 224,
       "elf_processor_id": 79,
-      "group_segment_fixed_size": 152064,
+      "group_segment_fixed_size": 152112,
       "kernarg_segment_size": 128,
       "kid": 0,
       "kind": "m_grouped",
@@ -48,11 +48,11 @@
         128
       ],
       "undefined_symbols": [],
-      "vgpr_count": 492,
+      "vgpr_count": 484,
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "21ed41ff833bc32458eb7a711104f392c649988a39022a5530cf2bf78076a994",
+      "co_sha256": "2117ddb49db70c8d5cc5dbc03bdb0bf0fe5a905f9b08ba2497d6a5b0a69cfc23",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -73,13 +73,13 @@
       "elf_flags": 1359,
       "elf_machine": 224,
       "elf_processor_id": 79,
-      "group_segment_fixed_size": 152064,
+      "group_segment_fixed_size": 152112,
       "kernarg_segment_size": 128,
       "kid": 0,
       "kind": "m_grouped",
       "layout": "nt",
       "offload_arch": "gfx950",
-      "sgpr_count": 94,
+      "sgpr_count": 92,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_mxfp8_m_grouped_256x256x256x128_2x2_16x16x128_1x128x128_nt",
@@ -89,11 +89,11 @@
         128
       ],
       "undefined_symbols": [],
-      "vgpr_count": 492,
+      "vgpr_count": 484,
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "169e090151e84076e5f733f4252ba8b9a89eb92250d8d4d85cb9d2a8d1179964",
+      "co_sha256": "89e4f7aad08e73f0f505c459b84291f8398c9d5ec9c18e201080acdb7fd7446d",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -114,16 +114,57 @@
       "elf_flags": 1359,
       "elf_machine": 224,
       "elf_processor_id": 79,
-      "group_segment_fixed_size": 118016,
+      "group_segment_fixed_size": 118064,
       "kernarg_segment_size": 128,
       "kid": 1,
       "kind": "m_grouped",
       "layout": "nn",
       "offload_arch": "gfx950",
-      "sgpr_count": 92,
+      "sgpr_count": 88,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_mxfp8_m_grouped_256x256x128x128_2x2_16x16x128_1x128x128_nn",
+      "tile": [
+        256,
+        128,
+        128
+      ],
+      "undefined_symbols": [],
+      "vgpr_count": 300,
+      "vgpr_spill_count": 0
+    },
+    {
+      "co_sha256": "ff7036a6835f782b4701c887f891240fad3c90d389834d4ca3dda421ca2a6718",
+      "device_flags": [
+        "-fgpu-flush-denormals-to-zero",
+        "-fno-offload-uniform-block",
+        "-fno-gpu-rdc",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-mllvm",
+        "--amdgpu-kernarg-preload-count=32",
+        "-mllvm",
+        "--amdgpu-mfma-vgpr-form",
+        "-mllvm",
+        "--lsr-drop-solution=1",
+        "-mllvm",
+        "-enable-post-misched=0",
+        "-Werror=ignored-attributes",
+        "-Wno-deprecated-attributes"
+      ],
+      "elf_flags": 1359,
+      "elf_machine": 224,
+      "elf_processor_id": 79,
+      "group_segment_fixed_size": 118064,
+      "kernarg_segment_size": 128,
+      "kid": 1,
+      "kind": "m_grouped",
+      "layout": "nt",
+      "offload_arch": "gfx950",
+      "sgpr_count": 82,
+      "sgpr_spill_count": 0,
+      "status": "ready",
+      "symbol": "opus_gemm_gfx950_mxfp8_m_grouped_256x256x128x128_2x2_16x16x128_1x128x128_nt",
       "tile": [
         256,
         128,
@@ -134,7 +175,7 @@
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "6ce1f435bd1354da53ae0473eb44d0d6408d67a4c6f5718ca43b1233c3ffedf6",
+      "co_sha256": "f86d772b0cc53cce57c255199be4ed665857a859d6f742af0e1995ddd5a0e0a9",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -155,54 +196,13 @@
       "elf_flags": 1359,
       "elf_machine": 224,
       "elf_processor_id": 79,
-      "group_segment_fixed_size": 118016,
-      "kernarg_segment_size": 128,
-      "kid": 1,
-      "kind": "m_grouped",
-      "layout": "nt",
-      "offload_arch": "gfx950",
-      "sgpr_count": 88,
-      "sgpr_spill_count": 0,
-      "status": "ready",
-      "symbol": "opus_gemm_gfx950_mxfp8_m_grouped_256x256x128x128_2x2_16x16x128_1x128x128_nt",
-      "tile": [
-        256,
-        128,
-        128
-      ],
-      "undefined_symbols": [],
-      "vgpr_count": 284,
-      "vgpr_spill_count": 0
-    },
-    {
-      "co_sha256": "5b2cf36d6a33218da7ba6671b4268621d538b9685a8fb14712c41b4c3fc7add9",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-enable-post-misched=0",
-        "-Werror=ignored-attributes",
-        "-Wno-deprecated-attributes"
-      ],
-      "elf_flags": 1359,
-      "elf_machine": 224,
-      "elf_processor_id": 79,
-      "group_segment_fixed_size": 151552,
+      "group_segment_fixed_size": 151600,
       "kernarg_segment_size": 104,
       "kid": 10,
       "kind": "k_grouped",
       "layout": "tn",
       "offload_arch": "gfx950",
-      "sgpr_count": 90,
+      "sgpr_count": 94,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_mxfp8_k_grouped_256x256x256x128_2x2_16x16x128_128x1x128x1_tn",
@@ -212,11 +212,11 @@
         128
       ],
       "undefined_symbols": [],
-      "vgpr_count": 492,
+      "vgpr_count": 484,
       "vgpr_spill_count": 0
     },
     {
-      "co_sha256": "213ad76e8c3c6b706a56c443976673320a4c3cec3e277dfa16dfeae88d00146c",
+      "co_sha256": "81c1c622209863e2a7fc75246c3bb05002911b89d831e22152495ccafd0810d8",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -237,13 +237,13 @@
       "elf_flags": 1359,
       "elf_machine": 224,
       "elf_processor_id": 79,
-      "group_segment_fixed_size": 151552,
+      "group_segment_fixed_size": 151600,
       "kernarg_segment_size": 104,
       "kid": 10,
       "kind": "k_grouped",
       "layout": "tn_f32",
       "offload_arch": "gfx950",
-      "sgpr_count": 100,
+      "sgpr_count": 96,
       "sgpr_spill_count": 0,
       "status": "ready",
       "symbol": "opus_gemm_gfx950_mxfp8_k_grouped_256x256x256x128_2x2_16x16x128_128x1x128x1_tn_f32",
@@ -253,7 +253,7 @@
         128
       ],
       "undefined_symbols": [],
-      "vgpr_count": 512,
+      "vgpr_count": 492,
       "vgpr_spill_count": 0
     }
   ],

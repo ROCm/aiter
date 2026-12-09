@@ -58,4 +58,5 @@ void opus_gemm_a8w8_blockscale_k_grouped_launch(aiter_tensor_t& XQ,
                                                 std::optional<aiter_tensor_t> C,
                                                 aiter_tensor_t& workspace,
                                                 int kid,
-                                                int seg_len);
+                                                int seg_len,
+                                                bool pad = true);

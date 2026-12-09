@@ -337,7 +337,8 @@ namespace py = pybind11;
           py::arg("C"),                                   \
           py::arg("workspace"),                           \
           py::arg("kid"),                                 \
-          py::arg("seg_len"));
+          py::arg("seg_len"),                             \
+          py::arg("pad") = true);
 
 #define OPUS_GEMM_A8W8_LAUNCH_PYBIND     \
     m.def("opus_gemm_a8w8_launch",       \

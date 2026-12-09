@@ -587,18 +587,16 @@ void opus_gemm_a8w8_blockscale_grouped_launch(
                      : ": contiguous needs XQ [M, K], WQ [G, N, K], Y [M, N] and their scales");
   const int64_t G = WQ.size(0), N = WQ.size(1), K = WQ.size(2);
   const int64_t M = XQ.size(-2);
+  const int64_t n128 = N / 128 + (N % 128 != 0);
   AITER_CHECK(XQ.size(-1) == K && Y.size(-2) == M && Y.size(-1) == N &&
                   (!masked || (XQ.size(0) == G && Y.size(0) == G && x_scale.size(0) == G)),
               entry, ": shapes of XQ / WQ / Y do not match");
   AITER_CHECK(x_scale.size(-2) == M && x_scale.size(-1) == K / 128 && w_scale.size(0) == G &&
-                  w_scale.size(1) == N / 128 && w_scale.size(2) == K / 128,
-              entry, ": x_scale must be [", masked ? "G, max_m" : "M", ", K/128], w_scale [G, N/128, K/128]");
+                  w_scale.size(1) == n128 && w_scale.size(2) == K / 128,
+              entry, ": x_scale must be [", masked ? "G, max_m" : "M", ", K/128], w_scale [G, ceil(N/128), K/128]");
   AITER_CHECK(group.size(0) == (masked ? G : M), entry, ": the group tensor must have ",
               masked ? "G" : "M", " entries");
   AITER_CHECK(K > 0 && K % 128 == 0, entry, ": K=", K, " must be a positive multiple of 128");
-  AITER_CHECK(N % k.b_n == 0, entry, ": N=", N, " must be a multiple of ", k.b_n);
-  AITER_CHECK(masked || M % OPUS_A8W8_BS_GROUP_ALIGN == 0, entry, ": contiguous M=", M,
-              " must be a multiple of ", OPUS_A8W8_BS_GROUP_ALIGN);
   AITER_CHECK(masked || (G <= OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS && workspace.dtype() == AITER_DTYPE_i32 &&
                          workspace.dim() == 1 && workspace.stride(0) == 1 && workspace.size(0) >= 2 * G),
               entry, ": contiguous needs G <= ", OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS,
@@ -614,9 +612,9 @@ void opus_gemm_a8w8_blockscale_grouped_launch(
   const bool b_t = !(WQ.stride(2) == 1 && WQ.stride(1) >= K);
   AITER_CHECK(!b_t || (WQ.stride(1) == 1 && WQ.stride(2) >= N), entry,
               ": WQ must be K-contiguous [G, N, K] or N-contiguous [G, K, N]");
-  AITER_CHECK(b_t ? (w_scale.stride(1) == 1 && w_scale.stride(2) >= N / 128)
+  AITER_CHECK(b_t ? (w_scale.stride(1) == 1 && w_scale.stride(2) >= n128)
                   : (w_scale.stride(2) == 1 && w_scale.stride(1) >= K / 128),
-              entry, ": w_scale must have the layout of WQ ([G, N/128, K/128] or [G, K/128, N/128])");
+              entry, ": w_scale must have the layout of WQ ([G, ceil(N/128), K/128] or [G, K/128, ceil(N/128)])");
   const int64_t ldb = b_t ? WQ.stride(2) : WQ.stride(1);
   const int64_t ldsfb = b_t ? w_scale.stride(2) : w_scale.stride(1);
   const int64_t lda = XQ.stride(-2), ldc = Y.stride(-2);
@@ -630,17 +628,11 @@ void opus_gemm_a8w8_blockscale_grouped_launch(
   // masked: the groups of Y must not overlap (e.g. an expanded Y), every group writes its own rows.
   AITER_CHECK(!masked || G == 1 || c_batch >= M * ldc, entry,
               ": the groups of a masked Y overlap (Y.stride(0) < max_m * Y.stride(1))");
-  AITER_CHECK(lda % 16 == 0 && ldb % 16 == 0 && WQ.stride(0) % 16 == 0 && a_batch % 16 == 0 &&
-                  ldc % 8 == 0 && ldsfa % 16 == 0 && sfa_batch % 16 == 0,
-              entry, ": XQ / WQ / x_scale pitches must be multiples of 16 bytes, Y's of 8 elements");
-  for (const auto* t : {&XQ, &WQ, &Y, &x_scale})
-    AITER_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0, entry,
-                ": XQ / WQ / Y / x_scale must be 16-byte aligned");
   // The kernel keeps a group of B, its scales, a batch of x_scale and the pitches in 32-bit ints. The
   // groups of w_scale may overlap (stride(0) 0: one broadcast scale); a group's range is its shape's.
-  AITER_CHECK((b_t ? K : N) * ldb <= INT_MAX && (b_t ? K : N) / 128 * ldsfb <= INT_MAX &&
-                  w_scale.stride(0) <= INT_MAX && K / 128 * ldsfa <= INT_MAX &&
-                  sfa_batch <= INT_MAX && lda * 256 <= INT_MAX && ldc * 256 * 2 <= INT_MAX && M <= INT_MAX,
+  AITER_CHECK((b_t ? K : N) <= INT_MAX / ldb && (b_t ? K / 128 : n128) <= INT_MAX / ldsfb &&
+                  w_scale.stride(0) <= INT_MAX && K / 128 <= INT_MAX / ldsfa &&
+                  sfa_batch <= INT_MAX && lda <= INT_MAX / 256 && ldc <= INT_MAX / (256 * 2) && M <= INT_MAX,
               entry, ": a group of XQ / WQ / Y / scales exceeds the kernel's 32-bit offsets");
 
   opus_gemm_a8w8_blockscale_grouped_kargs_gfx950 kargs{};
@@ -667,10 +659,10 @@ void opus_gemm_a8w8_blockscale_grouped_launch(
   kargs.stride_sfb_group = static_cast<int>(w_scale.stride(0));
   kargs.groups = static_cast<int>(G);
 
-  // Grid: an upper bound of the tiles (<= ceil(rows / 256) per group) x N tiles; extra blocks exit.
-  const int64_t tiles_n = N / k.b_n;
-  const int64_t chunks = (M + OPUS_A8W8_BS_GROUP_ALIGN - 1) / OPUS_A8W8_BS_GROUP_ALIGN;
-  const int64_t slots = masked ? G * ((M + 255) / 256) : (chunks + G + 1) / 2;
+  // Each nonempty group takes one tile plus (rows - 1) / 256 more. At most min(G, M) are nonempty.
+  const int64_t tiles_n = (N + k.b_n - 1) / k.b_n;
+  const int64_t nonempty = std::min(G, M);
+  const int64_t slots = masked ? G * ((M + 255) / 256) : nonempty + (M - nonempty) / 256;
   AITER_CHECK(slots * tiles_n <= INT_MAX, entry, ": grid too large");
   const std::string symbol = std::string(k.name) + (b_t ? "_nn" : "_nt");
   const std::string image = symbol + ".co";
@@ -705,7 +697,8 @@ void opus_gemm_a8w8_blockscale_k_grouped_launch(
     std::optional<aiter_tensor_t> C,
     aiter_tensor_t &workspace,
     int kid,
-    int seg_len)
+    int seg_len,
+    bool pad)
 {
   aiter_detail::g_aiter_can_throw = true;
   const char* entry = "opus_gemm_a8w8_blockscale_k_grouped_launch";
@@ -729,13 +722,15 @@ void opus_gemm_a8w8_blockscale_k_grouped_launch(
                   workspace.stride(0) == 1,
               entry, ": workspace must be a contiguous 1-D int32 tensor");
   AITER_CHECK(XQ.dim() == 2 && WQ.dim() == 2 && Y.dim() == 3 && x_scale.dim() == 2 && w_scale.dim() == 2,
-              entry, ": needs XQ [R, M], WQ [R, N], Y [G, M, N], x_scale [R/128, M], w_scale [R/128, N]");
+              entry, ": needs XQ [R, M], WQ [R, N], Y [G, M, N], x_scale [S, M], w_scale [S, N]");
   const int64_t R = XQ.size(0), M = XQ.size(1), N = WQ.size(1), G = Y.size(0);
+  const int64_t S = x_scale.size(0);
   AITER_CHECK(WQ.size(0) == R && Y.size(1) == M && Y.size(2) == N && grouped_layout.size(0) == G, entry,
               ": shapes of XQ / WQ / Y / grouped_layout do not match");
-  AITER_CHECK(R % OPUS_A8W8_BS_GROUP_ALIGN == 0 && x_scale.size(0) == R / 128 && x_scale.size(1) == M &&
-                  w_scale.size(0) == R / 128 && w_scale.size(1) == N,
-              entry, ": R must be a multiple of 128, x_scale [R/128, M], w_scale [R/128, N]");
+  AITER_CHECK(x_scale.size(1) == M && w_scale.size(0) == S && w_scale.size(1) == N,
+              entry, ": scales must have shapes [S, M] and [S, N] with the same S");
+  AITER_CHECK(!pad || (R % OPUS_A8W8_BS_GROUP_ALIGN == 0 && S == R / OPUS_A8W8_BS_GROUP_ALIGN),
+              entry, ": pad=True requires R to be a multiple of 128 and S = R / 128");
   if (C)
     AITER_CHECK(C->dtype() == Y.dtype() && C->dim() == 3 && C->size(0) == G &&
                     C->size(1) == M && C->size(2) == N && C->stride(0) == Y.stride(0) &&
@@ -744,57 +739,48 @@ void opus_gemm_a8w8_blockscale_k_grouped_launch(
   if (M == 0 || N == 0 || G == 0)
     return;
 
-  AITER_CHECK(N % k.b_n == 0, entry, ": N=", N, " must be a multiple of ", k.b_n);
   const int64_t lda = XQ.stride(0), ldb = WQ.stride(0), ldc = Y.stride(1);
   const int64_t ldsfa = x_scale.stride(0), ldsfb = w_scale.stride(0);
   AITER_CHECK(XQ.stride(1) == 1 && lda >= M && WQ.stride(1) == 1 && ldb >= N &&
                   x_scale.stride(1) == 1 && ldsfa >= M && w_scale.stride(1) == 1 && ldsfb >= N &&
                   Y.stride(2) == 1 && ldc >= N && Y.stride(0) >= M * ldc,
               entry, ": XQ, WQ, the scales and the matrices of Y must be row-major");
-  AITER_CHECK(lda % 16 == 0 && ldb % 16 == 0 && ldsfa % 16 == 0 && ldsfb % 16 == 0 && ldc % 8 == 0 &&
-                  Y.stride(0) % 8 == 0,
-              entry, ": the pitches of XQ / WQ / scales must be multiples of 16 bytes, Y's of 8 elements");
-  for (const auto* t : {&XQ, &WQ, &Y, &x_scale, &w_scale})
-    AITER_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0, entry,
-                ": XQ / WQ / Y / scales must be 16-byte aligned");
-  if (C)
-    AITER_CHECK(reinterpret_cast<uintptr_t>(C->data_ptr()) % 16 == 0, entry,
-                ": C must be 16-byte aligned");
   AITER_CHECK(seg_len <= 0 || seg_len % OPUS_A8W8_BS_GROUP_ALIGN == 0, entry, ": seg_len=", seg_len,
               " must be a multiple of ", OPUS_A8W8_BS_GROUP_ALIGN);
-  constexpr int NO_SPLIT = INT_MAX / OPUS_A8W8_BS_GROUP_ALIGN * OPUS_A8W8_BS_GROUP_ALIGN;
-  const int seg = seg_len > 0 ? seg_len : NO_SPLIT;
   // A segment is addressed with 32-bit byte offsets: at most max_rows rows (the plan kernel traps past it).
   const int64_t max_rows = INT_MAX / std::max(lda, ldb) - 128;
-  AITER_CHECK(R <= INT_MAX && max_rows >= OPUS_A8W8_BS_GROUP_ALIGN && ldc * 256 * 4 <= INT_MAX &&
-                  R / 128 * std::max(ldsfa, ldsfb) <= INT_MAX && (seg_len <= 0 || seg_len <= max_rows),
+  AITER_CHECK(R <= INT_MAX && max_rows >= OPUS_A8W8_BS_GROUP_ALIGN && ldc <= INT_MAX / (256 * 4) &&
+                  std::max<int64_t>(S, 1) <= INT_MAX / std::max(ldsfa, ldsfb) &&
+                  (seg_len <= 0 || seg_len <= max_rows),
               entry, ": seg_len=", seg_len, " exceeds the kernel's 32-bit offsets (at most ", max_rows, " rows)");
 
-  const int64_t tiles_m = (M + k.b_m - 1) / k.b_m, tiles_n = N / k.b_n;
+  const int64_t tiles_m = (M + k.b_m - 1) / k.b_m, tiles_n = (N + k.b_n - 1) / k.b_n;
   const int64_t tiles = tiles_m * tiles_n;
-  const int64_t full_items = R / seg;
-  const int64_t turn_count = full_items > 0 ? G * tiles : 0;
+  const int64_t full_items = seg_len > 0 ? R / seg_len : 0;
   const int64_t items = full_items + G;
   // The plan table packs a segment's index and its group's segment count (<= full_items + 1) in 16 bits each.
-  // The kernels index the table (4 ints per item) with 32-bit ints.
-  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX && 4 * items <= INT_MAX, entry,
-              ": grid too large");
+  AITER_CHECK(items <= INT_MAX / tiles && items <= INT_MAX / OPUS_A8W8_BS_K_GROUPED_ITEM_INTS,
+              entry, ": grid too large");
   AITER_CHECK(full_items < 65535, entry, ": seg_len=", seg_len, " splits R=", R, " into ", full_items,
               " segments, at most 65534");
-  AITER_CHECK(workspace.size(0) >= 4 * items + turn_count, entry, ": workspace needs ",
-              4 * items + turn_count, " int32 entries, got ", workspace.size(0));
+  const int64_t table_size = OPUS_A8W8_BS_K_GROUPED_ITEM_INTS * items;
+  const int64_t turn_count = full_items > 0 ? G * tiles : 0;
+  AITER_CHECK(workspace.size(0) >= table_size + turn_count, entry, ": workspace needs ",
+              table_size + turn_count, " int32 entries, got ", workspace.size(0));
 
   int* const ws = static_cast<int*>(workspace.data_ptr());
   opus_gemm_a8w8_blockscale_k_grouped_plan_kargs_gfx950 plan{};
   plan.grouped_layout = static_cast<const int*>(grouped_layout.data_ptr());
   plan.table = ws;
-  plan.turn = ws + 4 * items;
+  plan.turn = ws + table_size;
   plan.groups = static_cast<int>(G);
-  plan.seg_len = seg;
+  plan.seg_len = std::max(seg_len, 0);
   plan.rows = static_cast<int>(R);
   plan.full_items = static_cast<int>(full_items);
   plan.turn_count = static_cast<int>(turn_count);
   plan.max_rows = static_cast<int>(std::min<int64_t>(max_rows, INT_MAX));
+  plan.scale_rows = static_cast<int>(S);
+  plan.pad = pad;
 
   opus_gemm_a8w8_blockscale_k_grouped_kargs_gfx950 kargs{};
   kargs.ptr_a = XQ.data_ptr();

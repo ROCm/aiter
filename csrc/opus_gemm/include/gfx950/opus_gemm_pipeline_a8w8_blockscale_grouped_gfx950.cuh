@@ -231,7 +231,8 @@ __device__ inline auto make_layout_gsfb_mn(int lane_id, int wave_id, int stride_
 }
 
 // ============================================================================
-// Scale factors: A 1x128 packed in an LDS panel of 64 K columns, B 128x128
+// Per-feature scale panel along K. M-grouped uses 1x128 A blocks and 128x128 B blocks.
+// K-grouped uses 128x1 blocks in both stored operands [K, M] and [K, N].
 // ============================================================================
 // Create layout for loading scale factors for A from global memory.
 template<class T>
@@ -404,22 +405,23 @@ __device__ inline auto make_layout_gsfb(int lane_id, int wave_id, int stride_sfb
 
 
 // The tile of a block (row < 0: none): C rows [row, m_end), B group, A / C batch; K-grouped: A / B rows
-// [k_row0, k_row0 + k_rows), segment seg of nseg.
+// [k_row0, k_row0 + k_rows), scales from k_scale0, segment seg of nseg.
 struct tile_t {
     int row, m_end, group, batch;
-    int k_row0 = 0, k_rows = 0, seg = 0, nseg = 1;
+    int k_row0 = 0, k_rows = 0, seg = 0, nseg = 1, k_scale0 = 0;
 };
 
-// K-grouped tile of slot = item * tiles_m + m tile, item = plan table entry {group, row0, rows, seg | nseg << 16}.
+// K-grouped tile of slot = item * tiles_m + m tile.
+// Plan table entry: {group, row0, rows, seg | nseg << 16, scale0}.
 template<class T, class K>
 __device__ inline tile_t k_grouped_tile(const K& kargs, int slot) {
     const int tiles_m = ceil_div(kargs.m, T::B_M);
-    const int* const e = kargs.table + 4 * (slot / tiles_m);
+    const int* const e = kargs.table + OPUS_A8W8_BS_K_GROUPED_ITEM_INTS * (slot / tiles_m);
     const int group = e[0], rows = e[2];
     if (group < 0 || (rows == 0 && !kargs.write_empty)) return {-1, 0, 0, 0};   // empty: C_g = src_g (or 0)
     const unsigned segs = static_cast<unsigned>(e[3]);   // unsigned: nseg takes all of the high 16 bits
     return {(slot % tiles_m) * T::B_M, kargs.m, group, 0, e[1], rows, static_cast<int>(segs & 0xffff),
-            static_cast<int>(segs >> 16)};
+            static_cast<int>(segs >> 16), e[4]};
 }
 
 // K-grouped plan (one workgroup): table = full seg_len segments [0, full_items), then the remainder of each group
@@ -427,83 +429,89 @@ __device__ inline tile_t k_grouped_tile(const K& kargs, int slot) {
 __device__ inline void k_grouped_plan_body(const opus_gemm_a8w8_blockscale_k_grouped_plan_kargs_gfx950& k) {
     constexpr int NT = OPUS_A8W8_BS_K_GROUPED_PLAN_THREADS;
     constexpr int ALIGN = OPUS_A8W8_BS_GROUP_ALIGN;
-    __shared__ int s_rows[NT], s_full[NT];
+    constexpr int ITEM_INTS = OPUS_A8W8_BS_K_GROUPED_ITEM_INTS;
+    __shared__ int64_t s_rows[NT], s_scales[NT], s_full[NT];
     const int tid = opus::thread_id_x();
-    auto entry = [&](int i, int group, int row0, int rows, int seg, int nseg) {
-        const int in = row0 < k.rows ? k.rows - row0 : 0;   // never past row R
-        int* const e = k.table + 4 * i;
+    const int seg_scales = k.seg_len / ALIGN;
+    auto entry = [&](int i, int group, int row0, int rows, int seg, int nseg, int scale0) {
+        int* const e = k.table + ITEM_INTS * i;
         e[0] = group;
         e[1] = row0;
-        e[2] = rows < in ? rows : in;
-        if (e[2] > k.max_rows) __builtin_trap();   // a segment past the 32-bit offsets: fail loudly
+        e[2] = rows;
         e[3] = static_cast<int>(static_cast<unsigned>(seg) | (static_cast<unsigned>(nseg) << 16));
+        e[4] = scale0;
     };
-    int off = 0, full = 0;   // rows / full segments of the previous chunks of NT groups
+    // Count in 64 bits so an invalid layout cannot wrap before the capacity checks.
+    int64_t off = 0, scale_off = 0, full = 0;
     for (int base = 0; base < k.groups; base += NT) {
         const int g = base + tid;
         const int size = g < k.groups ? k.grouped_layout[g] : 0;
-        const int rows = size < 0 ? 0 : size < k.rows ? size : k.rows;
-        const int f = rows / k.seg_len, padded = (rows + ALIGN - 1) / ALIGN * ALIGN;
-        int sum_rows = padded, sum_full = f;   // inclusive prefix sums over the chunk
+        const int rows = size < 0 ? 0 : size;
+        const int scales = (static_cast<unsigned>(rows) + ALIGN - 1) / ALIGN;
+        const int64_t storage_rows = k.pad ? static_cast<int64_t>(scales) * ALIGN : rows;
+        const int f = k.seg_len > 0 ? rows / k.seg_len : 0;
+        int64_t sum_rows = storage_rows, sum_scales = scales, sum_full = f;
         for (int d = 1; d < NT; d <<= 1) {
             s_rows[tid] = sum_rows;
+            s_scales[tid] = sum_scales;
             s_full[tid] = sum_full;
+            opus::s_waitcnt_lgkmcnt(opus::number<0>{});
             opus::sync_threads();
             if (tid >= d) {
                 sum_rows += s_rows[tid - d];
+                sum_scales += s_scales[tid - d];
                 sum_full += s_full[tid - d];
             }
+            opus::s_waitcnt_lgkmcnt(opus::number<0>{});
             opus::sync_threads();
         }
         if (g < k.groups) {
-            const int off_g = off + sum_rows - padded, full_g = full + sum_full - f;
             const int rem = rows - f * k.seg_len;
-            const int nseg = f + (rem > 0 || rows == 0 ? 1 : 0);
-            // The groups sum past R: this one would lose rows (and, split, a later segment would wait for a
-            // dropped one forever), so fail loudly. The first such group sees no wrapped sum. size > R is
-            // tested on its own: rows is clamped to R (no overflow in padded), which alone would fit.
-            if (size > k.rows ||
-                static_cast<unsigned>(off_g) + static_cast<unsigned>(padded) > static_cast<unsigned>(k.rows) ||
-                full_g + f > k.full_items)
+            if (off + sum_rows > k.rows || scale_off + sum_scales > k.scale_rows ||
+                full + sum_full > k.full_items || rem > k.max_rows)
                 __builtin_trap();
+            const int row0 = static_cast<int>(off + sum_rows - storage_rows);
+            const int scale0 = static_cast<int>(scale_off + sum_scales - scales);
+            const int full_g = static_cast<int>(full + sum_full - f);
+            const int nseg = f + (rem > 0 || rows == 0 ? 1 : 0);
             for (int s = 0; s < f; ++s)
-                entry(full_g + s, g, off_g + s * k.seg_len, k.seg_len, s, nseg);
-            entry(k.full_items + g, rem > 0 || rows == 0 ? g : -1, off_g + f * k.seg_len, rem, f, nseg);
+                entry(full_g + s, g, row0 + s * k.seg_len, k.seg_len, s, nseg, scale0 + s * seg_scales);
+            entry(k.full_items + g, rem > 0 || rows == 0 ? g : -1, row0 + f * k.seg_len, rem, f, nseg,
+                  scale0 + f * seg_scales);
         }
         if (tid == NT - 1) {
             s_rows[0] = sum_rows;
+            s_scales[0] = sum_scales;
             s_full[0] = sum_full;
         }
+        opus::s_waitcnt_lgkmcnt(opus::number<0>{});
         opus::sync_threads();
         off += s_rows[0];
+        scale_off += s_scales[0];
         full += s_full[0];
+        opus::s_waitcnt_lgkmcnt(opus::number<0>{});
         opus::sync_threads();
     }
-    for (int i = full + tid; i < k.full_items; i += NT)
-        k.table[4 * i] = -1;
+    for (int i = static_cast<int>(full) + tid; i < k.full_items; i += NT)
+        k.table[ITEM_INTS * i] = -1;
     for (int i = tid; i < k.turn_count; i += NT)
         k.turn[i] = 0;
 }
 
-// M-grouped plan (one workgroup, contiguous): the rows and the first row of each group of grouped_layout.
-// A layout outside the contract would compute the wrong rows silently, so it traps (as the K-grouped plan):
-// an id >= G, a group that starts off a multiple of ALIGN rows, a group in more than one run of rows.
+// M-grouped plan (one workgroup): a group is one consecutive run starting at any row.
+// Record its first and last boundary. Out-of-range ids and repeated runs trap.
 __device__ inline void m_grouped_plan_body(const opus_gemm_a8w8_blockscale_m_grouped_plan_kargs_gfx950& k) {
     constexpr int NT = OPUS_A8W8_BS_M_GROUPED_PLAN_THREADS, MAX_G = OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS;
-    constexpr int ALIGN = OPUS_A8W8_BS_GROUP_ALIGN;
-    __shared__ int s_rows[MAX_G], s_first[MAX_G], s_runs[MAX_G];
+    __shared__ int s_end[MAX_G], s_first[MAX_G];
     const int tid = opus::thread_id_x(), lane_id = tid % 64;
-    auto add = [](int* p, int v) { __hip_atomic_fetch_add(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
-    auto lower = [](int* p, int v) { __hip_atomic_fetch_min(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
+    auto put = [](int* p, int v) { __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
     for (int g = tid; g < k.groups; g += NT) {
-        s_rows[g] = 0;
+        s_end[g] = 0;
         s_first[g] = k.m;
-        s_runs[g] = 0;
     }
+    opus::s_waitcnt_lgkmcnt(opus::number<0>{});
     opus::sync_threads();
-    // U rows a thread per step, each with the row before it, loaded together: the scan is bound by the
-    // latency of the loads (M 917504: 524 us without the checks, 856 / 534 / 463 us with U 1 / 4 / 8;
-    // U 8 costs 0.6 us at M 4096).
+    // Load U rows and their predecessors together. Only run boundaries touch LDS.
     constexpr int U = OPUS_A8W8_BS_M_GROUPED_PLAN_UNROLL;   // the launcher keeps M + U * NT in an int
     for (int base = tid - lane_id; base < k.m; base += U * NT) {
         int at[U], before_at[U];
@@ -515,31 +523,22 @@ __device__ inline void m_grouped_plan_body(const opus_gemm_a8w8_blockscale_m_gro
         }
 #pragma clang loop unroll(full)
         for (int j = 0; j < U; ++j) {
-            const int row0 = base + j * NT, r = row0 + lane_id;
+            const int r = base + j * NT + lane_id;
             const int g = r < k.m ? at[j] : -1, before = r > 0 ? before_at[j] : -1;
             if (g >= k.groups) __builtin_trap();
-            // A run starts where the id differs from the row before: only at a multiple of ALIGN rows.
-            if (g >= 0 && g != before) {
-                if (r % ALIGN != 0) __builtin_trap();
-                add(&s_runs[g], 1);
-            }
-            const int g0 = __builtin_amdgcn_readfirstlane(g);
-            if (__builtin_amdgcn_ballot_w64(g != g0) == 0) {   // one group (or padding) in the 64 rows
-                if (lane_id == 0 && g >= 0) {
-                    add(&s_rows[g], min(64, k.m - row0));
-                    lower(&s_first[g], r);
-                }
-            } else if (g >= 0) {
-                add(&s_rows[g], 1);
-                lower(&s_first[g], r);
-            }
+            if (g >= 0 && before != g &&
+                __hip_atomic_exchange(&s_first[g], r, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP) != k.m)
+                __builtin_trap();
+            if (r < k.m && before >= 0 && before < k.groups && before != g) put(&s_end[before], r);
+            if (r == k.m - 1 && g >= 0) put(&s_end[g], k.m);
         }
     }
+    opus::s_waitcnt_lgkmcnt(opus::number<0>{});
     opus::sync_threads();
     for (int g = tid; g < k.groups; g += NT) {
-        if (s_runs[g] > 1) __builtin_trap();
-        k.rows[g] = s_rows[g];
-        k.first[g] = s_rows[g] > 0 ? s_first[g] : 0;
+        const int end = s_end[g], first = end > 0 ? s_first[g] : 0;
+        k.rows[g] = end - first;
+        k.first[g] = first;
     }
 }
 
@@ -567,16 +566,16 @@ __device__ inline void band_order(int wgid, int tiles, int tiles_n, int& tile, i
 // nullptr). One wave: lane l sums the tiles of groups [l c, l c + c), c = ceil(G / 64).
 template<int B_M, class K>
 __device__ inline tile_t m_grouped_tile(const K& kargs, int wgid, int tiles_n, int& n_tile) {
-    constexpr int ALIGN = OPUS_A8W8_BS_GROUP_ALIGN;
     constexpr tile_t none = {-1, 0, 0, 0};
     const int lane_id = opus::thread_id_x() % 64;
     const int groups = kargs.groups, c = ceil_div(groups, 64);
     auto group_rows = [&](int g) { const int m = kargs.ptr_rows[g]; return m < 0 ? 0 : m < kargs.m ? m : kargs.m; };
+    auto tile_count = [](unsigned rows) { return static_cast<int>((rows + B_M - 1) / B_M); };
     int lane_tiles = 0;
 #pragma clang loop unroll_count(4)
     for (int i = 0; i < c; ++i) {
         const int g = lane_id * c + i;
-        lane_tiles += ceil_div(g < groups ? group_rows(g) : 0, B_M);
+        lane_tiles += tile_count(g < groups ? group_rows(g) : 0);
     }
     const int tiles_incl = wave_inclusive_sum(lane_tiles, lane_id);
     const int tiles = __builtin_amdgcn_readlane(tiles_incl, 63);
@@ -588,7 +587,7 @@ __device__ inline tile_t m_grouped_tile(const K& kargs, int wgid, int tiles_n, i
     for (int b = 0; b < c; b += 64) {   // lane l's groups, 64 at a time (one step for G <= 4096)
         const int i = b + lane_id, g = l * c + i;
         const int rows = i < c && g < groups ? group_rows(g) : 0;
-        const int n = ceil_div(rows, B_M);
+        const int n = tile_count(rows);
         const int t_incl = wave_inclusive_sum(n, lane_id) + tile_base;
         const unsigned long long hit = __builtin_amdgcn_ballot_w64(t < t_incl);
         if (hit != 0) {
@@ -598,12 +597,31 @@ __device__ inline tile_t m_grouped_tile(const K& kargs, int wgid, int tiles_n, i
             const int local = t - (__builtin_amdgcn_readlane(t_incl, q) - __builtin_amdgcn_readlane(n, q));
             const bool masked = kargs.ptr_first == nullptr;
             const int row0 = masked ? 0 : kargs.ptr_first[group];
-            const int m_end = masked ? grows : min(row0 + (grows + ALIGN - 1) / ALIGN * ALIGN, kargs.m);
-            return {row0 + local * B_M, m_end, group, masked ? group : 0};
+            return {row0 + local * B_M, row0 + grows, group, masked ? group : 0};
         }
         tile_base = __builtin_amdgcn_readlane(t_incl, 63);
     }
     return none;
+}
+
+// A view can start several GiB into a tensor. Its bounded range covers only the last live element.
+__device__ inline int64_t matrix_span(int rows, int stride, int width) {
+    return rows > 0 ? static_cast<int64_t>(rows - 1) * stride + width : 0;
+}
+
+// Reload a 16-byte vector clipped at the view end, using only accesses within its valid prefix.
+template<class Gmem>
+__device__ __forceinline__ auto load_partial_vector(Gmem& g, int offset, int bytes) {
+    using namespace opus;
+    constexpr int OOB = 0x7fffffff;
+    using words_t = vector_t<unsigned long long, 2>;
+    const int at4 = bytes & 8, at2 = bytes & 12, at1 = bytes & 14;
+    const auto q8 = __builtin_bit_cast(unsigned long long, load<8>(g, bytes & 8 ? offset : OOB));
+    const auto q4 = static_cast<unsigned long long>(__builtin_bit_cast(unsigned, load<4>(g, bytes & 4 ? offset + at4 : OOB)));
+    const auto q2 = static_cast<unsigned long long>(__builtin_bit_cast(unsigned short, load<2>(g, bytes & 2 ? offset + at2 : OOB)));
+    const auto q1 = static_cast<unsigned long long>(__builtin_bit_cast(unsigned char, load<1>(g, bytes & 1 ? offset + at1 : OOB)));
+    const auto rest = (q4 << ((at4 & 7) * 8)) | (q2 << ((at2 & 7) * 8)) | (q1 << ((at1 & 7) * 8));
+    return __builtin_bit_cast(decltype(load<16>(g, offset)), bytes & 8 ? words_t{q8, rest} : words_t{rest, 0ull});
 }
 
 } // namespace opus_a8w8_bs_grouped
@@ -617,6 +635,7 @@ struct a8w8_bs_tile_view_t {
     void* c;
     unsigned a_range, b_range, sfa_range, sfb_range, c_range;
     int stride_a, stride_b, stride_sfa, stride_sfb, stride_c;
+    int rows, cols;
     int loops;   // K tiles (B_K deep)
     // fp32 C: C = src + the tile's sum; segment seg of nseg waits for *turn == seg, then sets seg + 1.
     const void* src;
@@ -655,9 +674,33 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
     const int wave_id_m = wave_id % T::T_M;
     const int wave_id_n = wave_id / T::T_M;
 
+    // Keep output-only state in LDS while the MFMA loop is live. The first scale-panel
+    // barrier publishes these values to all four waves.
+    struct output_args {
+        D_C* c;
+        const D_C* src;
+        int* turn;
+        unsigned c_range, src_range;
+        int stride, cols, seg, nseg;
+    };
+    __shared__ output_args stored_output;
+    volatile auto& output = stored_output;
+    if (thread_id_x() == 0) {
+        output.c = reinterpret_cast<D_C*>(v.c);
+        output.c_range = v.c_range;
+        output.stride = v.stride_c;
+        output.cols = v.cols;
+        if constexpr (T::C_F32) {
+            output.src = reinterpret_cast<const D_C*>(v.src);
+            output.src_range = v.src_range;
+            output.turn = v.turn;
+            output.seg = v.seg;
+            output.nseg = v.nseg;
+        }
+    }
+
     auto g_a = make_gmem(reinterpret_cast<const D_A*>(v.a), v.a_range);
     auto g_b = make_gmem(reinterpret_cast<const D_B*>(v.b), v.b_range);
-    auto g_c = make_gmem(reinterpret_cast<D_C*>(v.c), v.c_range);
     auto g_sfa = make_gmem(reinterpret_cast<const D_SF*>(v.sfa), v.sfa_range);
     auto g_sfb = make_gmem(reinterpret_cast<const D_SF*>(v.sfb), v.sfb_range);
 
@@ -729,6 +772,43 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
         }
     };
     static_assert(T::HALF_B_M * T::B_K / (T::BLOCK_SIZE * T::VEC_A) == 4, "four copy passes per quadrant");
+
+    // As in the dense MXFP8 pipeline, a transposed operand can read into the next row in lanes
+    // for inactive output columns. Near the operand end, the buffer bound can also reject a vector
+    // containing live columns. Refill just those lanes before their stage is read from LDS.
+    const bool fix_a = T::A_T && v.rows % T::VEC_A != 0;
+    const bool fix_b = T::B_T && v.cols % T::VEC_B != 0;
+    auto fix_operand = [&](auto& g, auto& s, const auto& g_offsets, const auto& s_offsets, auto slot_offset,
+                            int tile_k, int stage, int width, int pitch, unsigned range) {
+        const int tail = width / 16 * 16, bytes = width % 16;
+        if ((tr_copy_lane_id & 7) * 16 == tail % 128) {
+            const int half = tail / 128;
+            const int g_base = tile_k * T::B_K * pitch + half * 128;
+            const int s_base = slot_offset(stage, half) + lane_id * 16;
+            static_for<4>([&](auto pass) {
+                const int offset = g_base + g_offsets[pass];
+                const unsigned left = range - static_cast<unsigned>(offset);
+                if (left >= static_cast<unsigned>(bytes) && left < 16)
+                    store<16>(s, load_partial_vector(g, offset, bytes), s_base + s_offsets[pass]);
+            });
+        }
+    };
+    auto fix_before_read = [&](int tile_k, int stage) {
+        // A clipped access is within 15 bytes of the end, at most the last two K tiles.
+        if ((fix_a || fix_b) && tile_k >= v.loops - 2) {
+            s_waitcnt_vmcnt(number<0>{});
+            if constexpr (T::A_T) {
+                if (fix_a) fix_operand(g_a, s_a, ga_copy_offsets, sa_copy_offsets,
+                                       sa_offset, tile_k, stage, v.rows, v.stride_a, v.a_range);
+            }
+            if constexpr (T::B_T) {
+                if (fix_b) fix_operand(g_b, s_b, gb_copy_offsets, sb_copy_offsets,
+                                       sb_offset, tile_k, stage, v.cols, v.stride_b, v.b_range);
+            }
+            s_waitcnt_lgkmcnt(number<0>{});
+            sync_threads();
+        }
+    };
 
     // LDS -> registers: A / B operand fragment reads.
     auto u_ra = make_layout_ra<T>(lane_id, wave_id_m);
@@ -820,16 +900,18 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
 
     auto fill_scale_panel = [&](int panel_begin) {
         // Per-row scales [K128][rows]: each pass loads 16 contiguous row scales per lane.
-        auto load_rows = [&](auto& g, int stride, auto& raw) {
+        auto load_rows = [&](auto& g, const auto& offsets, int stride, unsigned range, auto& raw) {
             static_for<T::SFA_PASSES_PER_CACHE_PANEL>([&](auto pass_i) {
                 constexpr int pass = decltype(pass_i)::value;
                 const int first_k_group = panel_begin + pass * T::SFA_K_COLUMNS_PER_PASS
                     + wave_id * T::SFA_K_COLUMNS_PER_WAVE;
                 raw[pass] = {};
-                // The bounded resource returns zero for the final partial pass's
-                // K columns past loops, without reading past the view.
-                if (first_k_group < loops)
-                    raw[pass] = load<T::VEC_SCALE_A>(g, sfa_gmem_offsets[pass] + panel_begin * stride);
+                if (first_k_group + lane_id / T::SFA_LANES_PER_K_COLUMN < loops) {
+                    const int offset = offsets[pass] + panel_begin * stride;
+                    const unsigned left = range - static_cast<unsigned>(offset);
+                    raw[pass] = left > 0 && left < T::VEC_SCALE_A
+                        ? load_partial_vector(g, offset, left) : load<T::VEC_SCALE_A>(g, offset);
+                }
             });
         };
         // Quad transpose: one packed dword per row (bytes = its 4 fragments), stored to the panel.
@@ -854,26 +936,19 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
             });
         };
         vector_t<D_SF, T::VEC_SCALE_A> sfa_panel_raw[T::SFA_PASSES_PER_CACHE_PANEL];
-        load_rows(g_sfa, v.stride_sfa, sfa_panel_raw);
+        load_rows(g_sfa, sfa_gmem_offsets, v.stride_sfa, v.sfa_range, sfa_panel_raw);
         if constexpr (T::SFB_COL) {
             static_assert(T::B_N == T::B_M);
             vector_t<D_SF, T::VEC_SCALE_A> sfb_panel_raw[T::SFA_PASSES_PER_CACHE_PANEL];
-            static_for<T::SFA_PASSES_PER_CACHE_PANEL>([&](auto pass_i) {
-                constexpr int pass = decltype(pass_i)::value;
-                const int first_k_group = panel_begin + pass * T::SFA_K_COLUMNS_PER_PASS
-                    + wave_id * T::SFA_K_COLUMNS_PER_WAVE;
-                sfb_panel_raw[pass] = {};
-                if (first_k_group < loops)
-                    sfb_panel_raw[pass] = load<T::VEC_SCALE_A>(g_sfb,
-                        layout_to_offsets<T::VEC_SCALE_A>(u_gsfb_col)[pass] + panel_begin * v.stride_sfb);
-            });
+            const auto sfb_gmem_offsets = layout_to_offsets<T::VEC_SCALE_A>(u_gsfb_col);
+            load_rows(g_sfb, sfb_gmem_offsets, v.stride_sfb, v.sfb_range, sfb_panel_raw);
             // Global reads must finish before DPP/byte permutation and LDS stores.
             s_waitcnt_vmcnt(number<0>{});
             store_rows(s_sfa, sfa_panel_raw);
             store_rows(s_sfb, sfb_panel_raw);
         } else {
             D_SF_PACK raw_b = 0;
-            if (wave_id < T::SCALE_N_HALVES && panel_begin + lane_id < loops)
+            if (wave_id < T::SCALE_N_HALVES && wave_id * T::HALF_B_N < v.cols && panel_begin + lane_id < loops)
                 raw_b = static_cast<D_SF_PACK>(load<1>(g_sfb,
                     u_gsfb + (T::B_T ? panel_begin * v.stride_sfb : panel_begin))[0]);
             // Global reads must finish before DPP/byte permutation and LDS stores.
@@ -914,6 +989,8 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
         });
     }
     fill_scale_panel(0);
+    fix_before_read(0, 0);
+    if (loops > 1) fix_before_read(1, 1);
 
     static_for<2>([&](auto half_i) {
         constexpr int half = decltype(half_i)::value;
@@ -1283,12 +1360,23 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
         s_a.ptr + sa_offset(1, 0), s_b.ptr + sb_offset(1, 0),
         s_a.ptr + sa_offset(0, 0), s_b.ptr + sb_offset(0, 0));
     int tile = 1;
+    const int steady_end = loops - (fix_a || fix_b ? 3 : 2);
 #pragma clang loop unroll_count(2)
-    for (; tile + 2 < loops; ++tile)
+    for (; tile < steady_end; ++tile)
         main_loop_iteration(tile, number<false>{}, number<true>{}, number<true>{},
             s_a.ptr + sa_offset(stage ^ 1, 0), s_b.ptr + sb_offset(stage ^ 1, 0),
             s_a.ptr + sa_offset(stage, 0), s_b.ptr + sb_offset(stage, 0));
+    if constexpr (T::A_T || T::B_T) {
+        if (tile + 2 < loops) {
+            fix_before_read(tile + 1, stage ^ 1);
+            main_loop_iteration(tile, number<false>{}, number<true>{}, number<true>{},
+                s_a.ptr + sa_offset(stage ^ 1, 0), s_b.ptr + sb_offset(stage ^ 1, 0),
+                s_a.ptr + sa_offset(stage, 0), s_b.ptr + sb_offset(stage, 0));
+            ++tile;
+        }
+    }
     if (tile + 1 < loops) {
+        fix_before_read(tile + 1, stage ^ 1);
         main_loop_iteration(tile, number<false>{}, number<true>{}, number<false>{},
             s_a.ptr + sa_offset(stage ^ 1, 0), s_b.ptr + sb_offset(stage ^ 1, 0),
             s_a.ptr + sa_offset(stage, 0), s_b.ptr + sb_offset(stage, 0));
@@ -1311,16 +1399,35 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
     constexpr int VEC_OUT = 16 / sizeof(D_C);  // 16 bytes per lane
     constexpr int OUT_ITERS = T::HALF_B_M * T::HALF_B_N / (T::BLOCK_SIZE * VEC_OUT);
     constexpr bool RMW = T::C_F32;
+    constexpr int C_OOB = 0x7fffffff / sizeof(D_C);
+    auto uniform_ptr = [](auto* p) {
+        const auto bits = reinterpret_cast<uintptr_t>(p);
+        const auto lo = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(bits));
+        const auto hi = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(bits >> 32));
+        return reinterpret_cast<decltype(p)>((static_cast<uint64_t>(hi) << 32) | lo);
+    };
+    D_C* const c_ptr = uniform_ptr(output.c);
+    const int c_stride = __builtin_amdgcn_readfirstlane(output.stride);
+    const int c_cols = __builtin_amdgcn_readfirstlane(output.cols);
     auto s_c = make_smem(reinterpret_cast<D_C*>(smem_ab));
-    auto g_src = make_gmem(reinterpret_cast<const D_C*>(RMW ? v.src : v.c), RMW ? v.src_range : 0u);
+    auto g_c = make_gmem(c_ptr, __builtin_amdgcn_readfirstlane(output.c_range));
+    auto g_src = [&] {
+        if constexpr (RMW) return make_gmem(uniform_ptr(output.src), __builtin_amdgcn_readfirstlane(output.src_range));
+        else return make_gmem(c_ptr, 0u);
+    }();
+    int* turn = nullptr;
+    int seg = 0, nseg = 1;
     const int output_lane_id = opus::lane_id();
     const int output_thread_id = wave_id * T::WARP_SIZE + output_lane_id;
     auto sc_col = [&](int c, int half_tile_n) { return FULL ? c : c - half_tile_n * T::HALF_B_N; };
     // RMW: segment s waits for turn == s (segment s - 1 is dispatched earlier), then acquires C.
     if constexpr (RMW) {
-        if (v.seg > 0) {
+        turn = uniform_ptr(output.turn);
+        seg = __builtin_amdgcn_readfirstlane(output.seg);
+        nseg = __builtin_amdgcn_readfirstlane(output.nseg);
+        if (seg > 0) {
             if (thread_id_x() == 0) {
-                while (__hip_atomic_load(v.turn, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != v.seg)
+                while (__hip_atomic_load(turn, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != seg)
                     __builtin_amdgcn_s_sleep(2);
             }
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
@@ -1348,7 +1455,7 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
                 const int linear = output_thread_id * VEC_OUT + decltype(i)::value * T::BLOCK_SIZE * VEC_OUT;
                 const int r = linear / T::HALF_B_N + half_tile_m * T::HALF_B_M;
                 const int c = linear % T::HALF_B_N + half_tile_n * T::HALF_B_N;
-                src[decltype(i)::value] = load<VEC_OUT>(g_src, r * v.stride_c + c);
+                src[decltype(i)::value] = load<VEC_OUT>(g_src, c + VEC_OUT <= c_cols ? r * c_stride + c : C_OOB);
             });
         }
         stage_quadrant(accumulators, half_tile_m, half_tile_n);
@@ -1361,11 +1468,26 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
             const int linear = output_thread_id * VEC_OUT + decltype(i)::value * T::BLOCK_SIZE * VEC_OUT;
             const int r = linear / T::HALF_B_N + half_tile_m * T::HALF_B_M;
             const int c = linear % T::HALF_B_N + half_tile_n * T::HALF_B_N;
-            const auto value = load<VEC_OUT>(s_c, r * c_lds_stride + sc_col(c, half_tile_n));
-            if constexpr (RMW)
-                store<VEC_OUT>(g_c, value + src[decltype(i)::value], r * v.stride_c + c, 0, number<2>{});
-            else
-                store<VEC_OUT>(g_c, value, r * v.stride_c + c, 0, number<2>{});
+            const int have = c_cols - c;
+            const int s_offset = r * c_lds_stride + sc_col(c, half_tile_n);
+            const int c_offset = r * c_stride + c;
+            if (have >= VEC_OUT) {
+                auto value = load<VEC_OUT>(s_c, s_offset);
+                if constexpr (RMW) value += src[decltype(i)::value];
+                store<VEC_OUT>(g_c, value, c_offset, 0, number<2>{});
+            } else if (have > 0) {
+                // A 16-byte store across column N would touch the next row in a compact C.
+                // Read the source and write the remainder in decreasing power-of-two pieces.
+                static_for<VEC_OUT == 8 ? 3 : 2>([&](auto i_piece) {
+                    constexpr int piece = VEC_OUT >> (decltype(i_piece)::value + 1);
+                    if (have & piece) {
+                        const int start = have & (VEC_OUT - 2 * piece);
+                        auto value = load<piece>(s_c, s_offset + start);
+                        if constexpr (RMW) value += load<piece>(g_src, c_offset + start);
+                        store<piece>(g_c, value, c_offset + start, 0, number<2>{});
+                    }
+                });
+            }
         });
     };
     // Quadrant order C00, C10, C01, C11 (those present in the tile).
@@ -1377,11 +1499,11 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
     }
     // RMW: hand the tile to the next segment once every wave's C stores are visible (release).
     if constexpr (RMW) {
-        if (v.seg + 1 < v.nseg) {
+        if (seg + 1 < nseg) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             sync_threads();
             if (thread_id_x() == 0)
-                __hip_atomic_store(v.turn, v.seg + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(turn, seg + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -1393,41 +1515,46 @@ gemm_a8w8_bs_m_grouped_body(const opus_gemm_a8w8_blockscale_grouped_kargs_gfx950
     using namespace opus_a8w8_bs_grouped;
     using T = opus::remove_cvref_t<Traits>;
     static_assert(!T::A_T && !T::SFB_COL, "M-grouped: A [M, K], 128x128 B scales");
-    const int num_tiles_n = kargs.n / T::B_N;
+    const int num_tiles_n = ceil_div(kargs.n, T::B_N);
     const int wgid = opus::block_id_x();
     int n_tile;
     const tile_t tile = m_grouped_tile<T::B_M>(kargs, wgid, num_tiles_n, n_tile);
     if (tile.row < 0) return;
     const int row = tile.row, col = n_tile * T::B_N, group = tile.group, batch = tile.batch;
     const int rows_in = tile.m_end - row < T::B_M ? tile.m_end - row : T::B_M;
-    const int k128 = kargs.k / T::B_K;
+    const int cols_in = min(kargs.n - col, T::B_N);
+    const int k128 = kargs.k / T::B_K, n128 = ceil_div(kargs.n, 128);
+    const int sfb_col = col / 128;
 
     // Views at the tile, 64-bit bases, ranges ending at the tile (A / C rows) or the group (B / scales).
     a8w8_bs_tile_view_t v;
     const long long b_ofs = T::B_T ? col : static_cast<long long>(col) * kargs.stride_b;
-    const int sfb_ofs = T::B_T ? col / 128 : col / 128 * kargs.stride_sfb;
+    const int sfb_ofs = T::B_T ? sfb_col : sfb_col * kargs.stride_sfb;
     v.a = reinterpret_cast<const char*>(kargs.ptr_a) + batch * kargs.stride_a_batch
         + static_cast<long long>(row) * kargs.stride_a;
-    v.a_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(rows_in * kargs.stride_a));
+    v.a_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(matrix_span(rows_in, kargs.stride_a, kargs.k)));
     v.b = reinterpret_cast<const char*>(kargs.ptr_b) + group * kargs.stride_b_group + b_ofs;
     v.b_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(
-        (T::B_T ? static_cast<long long>(kargs.k) : static_cast<long long>(kargs.n)) * kargs.stride_b - b_ofs));
+        T::B_T ? matrix_span(kargs.k, kargs.stride_b, kargs.n - col) : matrix_span(cols_in, kargs.stride_b, kargs.k)));
     v.sfa = reinterpret_cast<const char*>(kargs.ptr_sfa) + static_cast<long long>(batch) * kargs.stride_sfa_batch + row;
-    v.sfa_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(k128 * kargs.stride_sfa - row));
+    v.sfa_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(matrix_span(k128, kargs.stride_sfa, kargs.m - row)));
     v.sfb = reinterpret_cast<const char*>(kargs.ptr_sfb) + static_cast<long long>(group) * kargs.stride_sfb_group
         + sfb_ofs;
     // from the shape, as b_range: the group stride is 0 for a broadcast w_scale
     v.sfb_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(
-        (T::B_T ? k128 : kargs.n / 128) * kargs.stride_sfb - sfb_ofs));
+        T::B_T ? matrix_span(k128, kargs.stride_sfb, n128 - sfb_col)
+               : matrix_span(n128 - sfb_col, kargs.stride_sfb, k128)));
     v.c = reinterpret_cast<opus::bf16_t*>(kargs.ptr_c) + batch * kargs.stride_c_batch
         + static_cast<long long>(row) * kargs.stride_c + col;
-    v.c_range = __builtin_amdgcn_readfirstlane(
-        static_cast<unsigned>(((rows_in - 1) * kargs.stride_c + T::B_N) * sizeof(opus::bf16_t)));
+    v.c_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(
+        (static_cast<int64_t>(rows_in - 1) * kargs.stride_c + cols_in) * sizeof(opus::bf16_t)));
     v.stride_a = kargs.stride_a;
     v.stride_b = kargs.stride_b;
     v.stride_sfa = kargs.stride_sfa;
     v.stride_sfb = kargs.stride_sfb;
     v.stride_c = kargs.stride_c;
+    v.rows = rows_in;
+    v.cols = cols_in;
     v.loops = k128;
     v.src = nullptr;
     v.src_range = 0;
@@ -1447,7 +1574,7 @@ gemm_a8w8_bs_k_grouped_body(const opus_gemm_a8w8_blockscale_k_grouped_kargs_gfx9
     using D_C = typename T::D_C;
     static_assert(T::A_T && T::B_T && T::SFB_COL, "K-grouped: TN, per-column B scales");
     const int wgid = opus::block_id_x();
-    const int num_tiles_n = kargs.n / T::B_N;
+    const int num_tiles_n = ceil_div(kargs.n, T::B_N);
     const int tiles_m = ceil_div(kargs.m, T::B_M);
     const int item = wgid / (tiles_m * num_tiles_n);
     int m_tile, n_tile;
@@ -1455,32 +1582,36 @@ gemm_a8w8_bs_k_grouped_body(const opus_gemm_a8w8_blockscale_k_grouped_kargs_gfx9
     const tile_t c_tile = k_grouped_tile<T>(kargs, item * tiles_m + m_tile);
     if (c_tile.row < 0) return;
     const int row = c_tile.row, col = n_tile * T::B_N;
-    const int rows_in = kargs.m - row < T::B_M ? kargs.m - row : T::B_M;
+    const int rows_in = min(kargs.m - row, T::B_M), cols_in = min(kargs.n - col, T::B_N);
     // the segment's K tiles; an empty group computes C_g = src_g (or 0) from one tile of zeros
     const int loops = c_tile.k_rows > 0 ? ceil_div(c_tile.k_rows, T::B_K) : 1;
 
     // Views from the segment's first row, ranges ending at its last row.
     a8w8_bs_tile_view_t v;
     const long long r0 = c_tile.k_row0;
-    v.a = reinterpret_cast<const char*>(kargs.ptr_a) + r0 * kargs.stride_a + row;
-    v.a_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(c_tile.k_rows * kargs.stride_a - row, 0)));
-    v.b = reinterpret_cast<const char*>(kargs.ptr_b) + r0 * kargs.stride_b + col;
-    v.b_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(c_tile.k_rows * kargs.stride_b - col, 0)));
+    const bool has_rows = c_tile.k_rows != 0;
+    v.a = reinterpret_cast<const char*>(kargs.ptr_a) + (has_rows ? r0 * kargs.stride_a + row : 0);
+    v.a_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(matrix_span(c_tile.k_rows, kargs.stride_a, kargs.m - row)));
+    v.b = reinterpret_cast<const char*>(kargs.ptr_b) + (has_rows ? r0 * kargs.stride_b + col : 0);
+    v.b_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(matrix_span(c_tile.k_rows, kargs.stride_b, kargs.n - col)));
     const int k128 = ceil_div(c_tile.k_rows, T::B_K);
-    v.sfa = reinterpret_cast<const char*>(kargs.ptr_sfa) + r0 / T::B_K * kargs.stride_sfa + row;
-    v.sfa_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(k128 * kargs.stride_sfa - row, 0)));
-    v.sfb = reinterpret_cast<const char*>(kargs.ptr_sfb) + r0 / T::B_K * kargs.stride_sfb + col;
-    v.sfb_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(max(k128 * kargs.stride_sfb - col, 0)));
+    const long long scale0 = c_tile.k_scale0;
+    v.sfa = reinterpret_cast<const char*>(kargs.ptr_sfa) + (has_rows ? scale0 * kargs.stride_sfa + row : 0);
+    v.sfa_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(matrix_span(k128, kargs.stride_sfa, kargs.m - row)));
+    v.sfb = reinterpret_cast<const char*>(kargs.ptr_sfb) + (has_rows ? scale0 * kargs.stride_sfb + col : 0);
+    v.sfb_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(matrix_span(k128, kargs.stride_sfb, kargs.n - col)));
     const long long c_ofs = c_tile.group * kargs.stride_c_group + static_cast<long long>(row) * kargs.stride_c + col;
     D_C* const c = reinterpret_cast<D_C*>(kargs.ptr_c) + c_ofs;
     v.c = c;
-    v.c_range = __builtin_amdgcn_readfirstlane(
-        static_cast<unsigned>(((rows_in - 1) * kargs.stride_c + T::B_N) * sizeof(D_C)));
+    v.c_range = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(
+        (static_cast<int64_t>(rows_in - 1) * kargs.stride_c + cols_in) * sizeof(D_C)));
     v.stride_a = kargs.stride_a;
     v.stride_b = kargs.stride_b;
     v.stride_sfa = kargs.stride_sfa;
     v.stride_sfb = kargs.stride_sfb;
     v.stride_c = kargs.stride_c;
+    v.rows = rows_in;
+    v.cols = cols_in;
     v.loops = loops;
     // fp32 C: segment 0 adds src (none: 0), later ones C itself
     const void* const src = c_tile.seg > 0 ? static_cast<const void*>(c)
