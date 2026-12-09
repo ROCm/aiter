@@ -171,6 +171,18 @@ def test_align_topk_ids_metadata_with_empty_and_uneven_experts():
     )
 
 
+def test_align_topk_ids_all_routes_target_one_expert():
+    topk_ids = torch.zeros((1025, 8), dtype=torch.int32, device="cuda")
+    topk_weights = torch.rand((1025, 8), dtype=torch.float32, device="cuda")
+
+    _assert_align_matches_reference(
+        topk_ids,
+        topk_weights,
+        num_experts=256,
+        block_m=32,
+    )
+
+
 def test_align_topk_ids_uses_exclusive_scratch_per_stream(isolated_scratch):
     topk_ids = torch.tensor(
         [[0, 1, 1, 7], [7, 7, 3, 3]], dtype=torch.int32, device="cuda"
@@ -327,8 +339,53 @@ def test_align_topk_ids_graph_replay_buckets(m_a, m_b, isolated_scratch):
                 weights,
                 result,
                 num_experts=256,
-                block_m=32,
-            )
+            block_m=32,
+        )
     finally:
         torch.cuda.synchronize()
         del graph_a, graph_b, result_a, result_b
+
+
+def test_align_topk_ids_validates_shapes_and_device():
+    ids = torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+    weights = torch.ones((4, 8), dtype=torch.float32, device="cuda")
+
+    with pytest.raises(ValueError, match="two-dimensional"):
+        topk_align.align_topk_ids(
+            ids.reshape(-1),
+            weights.reshape(-1),
+            num_experts=8,
+            block_m=4,
+        )
+
+    with pytest.raises(ValueError, match="shapes must match"):
+        topk_align.align_topk_ids(
+            ids,
+            weights[:, :4],
+            num_experts=8,
+            block_m=4,
+        )
+
+    with pytest.raises(ValueError, match="same device"):
+        topk_align.align_topk_ids(
+            ids,
+            weights.cpu(),
+            num_experts=8,
+            block_m=4,
+        )
+
+    with pytest.raises(ValueError, match="num_experts must be positive"):
+        topk_align.align_topk_ids(
+            ids,
+            weights,
+            num_experts=0,
+            block_m=4,
+        )
+
+    with pytest.raises(ValueError, match="block_m must be positive"):
+        topk_align.align_topk_ids(
+            ids,
+            weights,
+            num_experts=8,
+            block_m=0,
+        )

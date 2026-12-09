@@ -14,7 +14,7 @@ import triton
 from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a16w16 import (
     _moe_gemm_a16w16 as _moe_gemm_a16w16_kernel_triton,
 )
-from aiter.ops.triton.moe.moe_routing.routing import RoutingData
+from aiter.ops.triton.moe.moe_routing.routing import ExptData, RoutingData
 from aiter.ops.triton.moe.moe_routing.topk_align import (
     align_topk_ids,
     get_topk_align_config,
@@ -175,67 +175,37 @@ def build_routing_from_topk(
     )
 
 
-def _moe_gemm_a16w16_triton(
+def _extract_expt_launch_metadata(expt_data: ExptData | None):
+    if expt_data is None:
+        return None, None, None, None
+    return (
+        expt_data.hist,
+        expt_data.token_offs_pad[-1],
+        expt_data.token_offs_raw,
+        expt_data.block_pid_map,
+    )
+
+
+def _launch_moe_gemm_a16w16_triton(
+    y: torch.Tensor,
     x: torch.Tensor,
     w: torch.Tensor,
     *,
-    routing_data: RoutingData,
-    gather_indx=None,
-    scatter_indx=None,
-    gammas=None,
-    out_dtype=torch.bfloat16,
-    apply_swiglu=False,
-    alpha=1.0,
-    limit=1.0,
-    swiglu_add_residual=True,
-    bias=None,
+    gammas,
+    gather_indx,
+    expt_hist,
+    expt_token_offs_raw,
+    expt_hist_sum,
+    expt_block_pid_map,
+    grid_m: int,
+    grid_n: int,
+    apply_swiglu: bool,
+    n_expts_act: int,
+    config: dict,
+    k: int,
+    n: int,
+    upcast_indices: bool,
 ):
-    assert is_triton_a16w16_available(), (
-        "Triton moe_gemm_a16w16 requires a MOE-GEMM-A16W16 config for the "
-        f"running arch, got {get_arch()!r}"
-    )
-    assert bias is None, "Triton moe_gemm_a16w16 does not support bias"
-    if apply_swiglu:
-        assert alpha == 1.0, "Triton a16w16 only supports alpha=1.0"
-        assert limit == 1.0, "Triton a16w16 only supports limit=1.0"
-        assert (
-            swiglu_add_residual
-        ), "Triton a16w16 requires swiglu_add_residual=True"
-
-    assert x.dtype in (torch.bfloat16, torch.float16)
-    assert w.dtype in (torch.bfloat16, torch.float16)
-    assert x.is_contiguous()
-    assert w.is_contiguous()
-
-    num_rows = x.shape[-2] if gather_indx is None else gather_indx.shape[0]
-    num_experts, n, k = w.shape
-    assert num_experts == routing_data.n_expts_tot
-    assert x.shape[-1] == k
-    cfg = _get_kernel_config_triton(routing_data.block_m, n, k)
-
-    reduction_n_matmul = 2 if apply_swiglu else 1
-    reduction_n_reduction = 1
-    y, y_final = allocate_output(
-        num_rows,
-        n,
-        out_dtype,
-        reduction_n_matmul,
-        reduction_n_reduction,
-        routing_data,
-        scatter_indx,
-        cfg["split_k"],
-        x.device,
-    )
-
-    expt_data = routing_data.expt_data
-    expt_hist = None if expt_data is None else expt_data.hist
-    expt_hist_sum = None if expt_data is None else expt_data.token_offs_pad[-1]
-    expt_token_offs_raw = None if expt_data is None else expt_data.token_offs_raw
-    expt_block_pid_map = None if expt_data is None else expt_data.block_pid_map
-
-    out_n = n // reduction_n_matmul
-    grid_m = routing_data.n_blocks(num_rows, cfg["block_m"])
-    grid_n = triton.cdiv(out_n, cfg["block_n"])
     grid = grid_m * grid_n
 
     _moe_gemm_a16w16_kernel_triton[(grid,)](
@@ -261,35 +231,18 @@ def _moe_gemm_a16w16_triton(
         grid_m,
         grid_n,
         apply_swiglu,
-        routing_data.n_expts_act,
-        cfg["block_m"],
-        cfg["block_n"],
-        cfg["block_k"],
-        cfg["group_m"],
-        cfg["xcd_swizzle"],
-        k % cfg["block_k"] == 0,
-        k % cfg["block_k"],
-        cfg["w_cache_modifier"],
-        False,
-        num_warps=cfg["num_warps"],
-        num_stages=cfg["num_stages"],
-    )
-
-    group_indx = (
-        None
-        if scatter_indx is None
-        else scatter_indx.view(-1, routing_data.n_expts_act)
-    )
-    return reduce_grouped(
-        y,
-        group_indx,
-        y_final,
-        False,
-        alpha,
-        limit,
-        reduction_n_reduction,
-        out_dtype=out_dtype,
-        swiglu_add_residual=swiglu_add_residual,
+        n_expts_act,
+        config["block_m"],
+        config["block_n"],
+        config["block_k"],
+        config["group_m"],
+        config["xcd_swizzle"],
+        k % config["block_k"] == 0,
+        k % config["block_k"],
+        config["w_cache_modifier"],
+        upcast_indices,
+        num_warps=config["num_warps"],
+        num_stages=config["num_stages"],
     )
 
 
@@ -320,6 +273,10 @@ def moe_gemm_a16w16(
     Y[:, :] = 0.
     for e in num_experts:
         Y[idxs_y_m(e), :] += matmul(X[idxs_x_m(e), :], W[e, :, :])
+
+    Backend-specific weight layouts:
+      - Gluon expects ``w`` as ``[E, K, N]``.
+      - Triton expects ``w`` as ``[E, N, K]``.
     """
     arch = get_arch()
     backend_name = None if backend is None else backend.lower()
@@ -348,36 +305,36 @@ def moe_gemm_a16w16(
         apply_swiglu,
     )
 
+    M = x.shape[-2] if gather_indx is None else gather_indx.shape[0]
+    block_m = routing_data.block_m
     if use_triton_a16w16:
+        assert bias is None, "Triton moe_gemm_a16w16 does not support bias"
         assert unpadded_N is None, "Triton moe_gemm_a16w16 has no unpadded_N"
         assert unpadded_K is None, "Triton moe_gemm_a16w16 has no unpadded_K"
-        return _moe_gemm_a16w16_triton(
-            x,
-            w,
-            routing_data=routing_data,
-            gather_indx=gather_indx,
-            scatter_indx=scatter_indx,
-            gammas=gammas,
-            out_dtype=out_dtype,
-            apply_swiglu=apply_swiglu,
-            alpha=alpha,
-            limit=limit,
-            swiglu_add_residual=swiglu_add_residual,
-            bias=bias,
-        )
+        if apply_swiglu:
+            assert alpha == 1.0, "Triton a16w16 only supports alpha=1.0"
+            assert limit == 1.0, "Triton a16w16 only supports limit=1.0"
+            assert swiglu_add_residual, "Triton a16w16 requires swiglu_add_residual=True"
 
-    _moe_gemm_a16w16_gluon, get_moe_a16w16_layouts = _load_gluon_backend()
+        assert x.dtype in (torch.bfloat16, torch.float16)
+        assert w.dtype in (torch.bfloat16, torch.float16)
+        assert x.is_contiguous()
+        assert w.is_contiguous()
 
-    # determine shapes
-    M = x.shape[-2] if gather_indx is None else gather_indx.shape[0]
-    K, N = x.shape[-1], w.shape[-1]
-    block_m = routing_data.block_m
-    if unpadded_N and block_m == 16:
-        N = unpadded_N
-    if unpadded_K and block_m == 16:
-        K = unpadded_K
-
-    config = get_kernel_config_gluon(M, N, K, routing_data, apply_swiglu)
+        num_experts, N, K = w.shape
+        assert num_experts == routing_data.n_expts_tot
+        assert x.shape[-1] == K
+        config = _get_kernel_config_triton(block_m, N, K)
+        _moe_gemm_a16w16_gluon = None
+        get_moe_a16w16_layouts = None
+    else:
+        _moe_gemm_a16w16_gluon, get_moe_a16w16_layouts = _load_gluon_backend()
+        K, N = x.shape[-1], w.shape[-1]
+        if unpadded_N and block_m == 16:
+            N = unpadded_N
+        if unpadded_K and block_m == 16:
+            K = unpadded_K
+        config = get_kernel_config_gluon(M, N, K, routing_data, apply_swiglu)
 
     if apply_swiglu:
         apply_swiglu_matmul = True
@@ -403,74 +360,97 @@ def moe_gemm_a16w16(
     )
     stride_bias = None if bias is None else bias.stride(0)
 
-    expt_data = routing_data.expt_data
-    expt_hist = None if expt_data is None else expt_data.hist
-    expt_hist_sum = None if expt_data is None else expt_data.token_offs_pad[-1]
-    expt_token_offs_raw = None if expt_data is None else expt_data.token_offs_raw
-    expt_block_pid_map = None if expt_data is None else expt_data.block_pid_map
+    expt_hist, expt_hist_sum, expt_token_offs_raw, expt_block_pid_map = (
+        _extract_expt_launch_metadata(routing_data.expt_data)
+    )
 
     grid_m = routing_data.n_blocks(M, config["block_m"])
-    grid_n = triton.cdiv(N, config["block_n"])
-    grid = grid_m * grid_n * config["split_k"]
+    if use_triton_a16w16:
+        # Triton stage1 fusion reduces the logical output-N seen by the matmul grid.
+        out_n = N // reduction_n_matmul
+        grid_n = triton.cdiv(out_n, config["block_n"])
+        _launch_moe_gemm_a16w16_triton(
+            y,
+            x,
+            w,
+            gammas=gammas,
+            gather_indx=gather_indx,
+            expt_hist=expt_hist,
+            expt_token_offs_raw=expt_token_offs_raw,
+            expt_hist_sum=expt_hist_sum,
+            expt_block_pid_map=expt_block_pid_map,
+            grid_m=grid_m,
+            grid_n=grid_n,
+            apply_swiglu=apply_swiglu_matmul,
+            n_expts_act=routing_data.n_expts_act,
+            config=config,
+            k=K,
+            n=N,
+            upcast_indices=should_upcast_indices(x, w, y, gather_indx),
+        )
+    else:
+        # Gluon keeps grid-N in the original output space even when activation fusion is enabled.
+        grid_n = triton.cdiv(N, config["block_n"])
+        grid = grid_m * grid_n * config["split_k"]
 
-    _moe_gemm_a16w16_gluon[(grid,)](
-        y,
-        y.stride(0),
-        y.stride(1),
-        y.stride(2),
-        x,
-        x.stride(0),
-        x.stride(1),
-        w,
-        w.stride(0),  # stride_w_e
-        w.stride(1),  # stride_w_k
-        w.stride(2),  # stride_w_n
-        bias,
-        stride_bias,
-        gammas,
-        M,
-        N,
-        K,
-        gather_indx,
-        expt_hist,
-        expt_token_offs_raw,
-        expt_hist_sum,
-        expt_block_pid_map,
-        grid_m,
-        grid_n,
-        apply_swiglu_matmul,
-        alpha,
-        limit,
-        reduction_n_matmul,
-        swiglu_add_residual,
-        routing_data.n_expts_act,
-        config["block_m"],
-        config["block_n"],
-        config["block_k"],
-        config["group_m"],
-        XCD_SWIZZLE=config["xcd_swizzle"],
-        NUM_BUFFERS=config["num_buffers"],
-        NUM_SUBTILES=config["num_subtiles"],
-        EVEN_K=K % config["block_k"] == 0,
-        **get_moe_a16w16_layouts(
-            config["num_warps"],
+        _moe_gemm_a16w16_gluon[(grid,)](
+            y,
+            y.stride(0),
+            y.stride(1),
+            y.stride(2),
+            x,
+            x.stride(0),
+            x.stride(1),
+            w,
+            w.stride(0),  # stride_w_e
+            w.stride(1),  # stride_w_k
+            w.stride(2),  # stride_w_n
+            bias,
+            stride_bias,
+            gammas,
+            M,
+            N,
+            K,
+            gather_indx,
+            expt_hist,
+            expt_token_offs_raw,
+            expt_hist_sum,
+            expt_block_pid_map,
+            grid_m,
+            grid_n,
+            apply_swiglu_matmul,
+            alpha,
+            limit,
+            reduction_n_matmul,
+            swiglu_add_residual,
+            routing_data.n_expts_act,
             config["block_m"],
             config["block_n"],
             config["block_k"],
-            config["block_n"] // reduction_n_matmul,
-            config["num_ctas"],
-            (
-                16
-                if (gather_indx is not None and gather_indx.dtype == torch.uint16)
-                else 8
+            config["group_m"],
+            XCD_SWIZZLE=config["xcd_swizzle"],
+            NUM_BUFFERS=config["num_buffers"],
+            NUM_SUBTILES=config["num_subtiles"],
+            EVEN_K=K % config["block_k"] == 0,
+            **get_moe_a16w16_layouts(
+                config["num_warps"],
+                config["block_m"],
+                config["block_n"],
+                config["block_k"],
+                config["block_n"] // reduction_n_matmul,
+                config["num_ctas"],
+                (
+                    16
+                    if (gather_indx is not None and gather_indx.dtype == torch.uint16)
+                    else 8
+                ),
+                config["cluster_split"],
             ),
-            config["cluster_split"],
-        ),
-        num_warps=config["num_warps"],
-        UPCAST_INDICES=should_upcast_indices(x, w, y),
-        waves_per_eu=config["waves_per_eu"],
-        num_ctas=config["num_ctas"],
-    )
+            num_warps=config["num_warps"],
+            UPCAST_INDICES=should_upcast_indices(x, w, y),
+            waves_per_eu=config["waves_per_eu"],
+            num_ctas=config["num_ctas"],
+        )
 
     group_indx = (
         None
