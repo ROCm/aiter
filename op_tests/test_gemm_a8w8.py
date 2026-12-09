@@ -375,6 +375,7 @@ def test_gemm(
     # tuning candidates of gemm_a8w8: every fitting tile is checked, the
     # fastest one is reported.
     avg_1wb = err_1wb = tile_1wb = None
+    avg_8wb = err_8wb = block_8wb = None
     if (
         quant_mode == "per-token"
         and dtype in (dtypes.bf16, dtypes.fp16)
@@ -408,6 +409,37 @@ def test_gemm(
             err_1wb = err_f if err_1wb is None else max(err_1wb, err_f)
             if avg_f is not None and (avg_1wb is None or avg_f < avg_1wb):
                 avg_1wb, tile_1wb = avg_f, tile
+
+        # The 8-wave LDS blocks for a row-major B (large M): same contract,
+        # same candidates rule.
+        from aiter.ops.flydsl import gemm_a8w8_rowmajor_8wave as flydsl_8wave
+
+        for block_m, block_n in flydsl_8wave.BLOCKS:
+            if not flydsl_8wave.fits_shape(block_m, block_n, m, n, k):
+                continue
+            block = f"{block_m}x{block_n}"
+            f, avg_f = run_gemm_flydsl(
+                x,
+                weight,
+                x_scale,
+                w_scale,
+                flydsl_8wave.kernel_name(block_m, block_n, quantDtype == dtypes.i8),
+                dtype,
+                benchmark_iters=bpreshuffle_iters,
+            )
+            if bias is not None:
+                f = f + bias
+            err_f = checkAllclose(
+                a,
+                f,
+                msg=f"flydsl 8w row-major B {block}: ",
+                rtol=1e-2,
+                atol=1e-2,
+                catastrophic_check=True,
+            )
+            err_8wb = err_f if err_8wb is None else max(err_8wb, err_f)
+            if avg_f is not None and (avg_8wb is None or avg_f < avg_8wb):
+                avg_8wb, block_8wb = avg_f, block
 
     avg_d = None
     err_d = None
@@ -609,6 +641,9 @@ def test_gemm(
         "flydsl 1w row-major B us": avg_1wb,
         "flydsl 1w row-major B tile": tile_1wb,
         "flydsl 1w row-major B err": err_1wb,
+        "flydsl 8w row-major B us": avg_8wb,
+        "flydsl 8w row-major B block": block_8wb,
+        "flydsl 8w row-major B err": err_8wb,
         "asm us": avg_d,
         "asm err": err_d,
         "hipmm us": avg_hipb,

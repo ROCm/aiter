@@ -1085,6 +1085,8 @@ def gemm_a8w8_flydsl(
     )
 
     tile = parse_1wave_kernel_name(kernel_name)
+    if tile is None and kernel_name.startswith("flydsl_a8w8_8w_"):
+        return _gemm_a8w8_flydsl_8wave(XQ, WQ, x_scale, w_scale, Out, kernel_name)
     if (
         tile is None
         or tile[3]  # a preshuffled-B kernel
@@ -1109,6 +1111,49 @@ def gemm_a8w8_flydsl(
         return None
     _flydsl_launch_1wave = launch_1wave
     return flydsl_1wave_gemm_a8w8(XQ, WQ, x_scale, w_scale, Out, rt, ni, int8)
+
+
+def _gemm_a8w8_flydsl_8wave(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    kernel_name: str,
+) -> Tensor | None:
+    """Run a tuned ``flydsl_a8w8_8w_`` row (gfx950, row-major B, 8-wave LDS
+    blocks) into ``Out``; None for a call that kernel does not take."""
+    from .flydsl.gemm_a8w8_rowmajor_8wave import (
+        fits_shape,
+        flydsl_rowmajor_8wave_gemm_a8w8,
+        parse_8wave_kernel_name,
+    )
+
+    block = parse_8wave_kernel_name(kernel_name)
+    if (
+        block is None
+        or XQ.dim() != 2
+        or WQ.dim() != 2
+        or not get_gfx().startswith("gfx950")
+    ):
+        return None
+    block_m, block_n, int8 = block
+    q_dtype = dtypes.i8 if int8 else dtypes.fp8
+    # CK's own contract: fp32 scales, or scales of the output's dtype.
+    if (
+        XQ.dtype != q_dtype
+        or WQ.dtype != q_dtype
+        or Out.dtype not in (dtypes.bf16, dtypes.fp16)
+        or x_scale.dtype != w_scale.dtype
+        or x_scale.dtype not in (dtypes.fp32, Out.dtype)
+        or x_scale.numel() != XQ.shape[0]
+        or w_scale.numel() != WQ.shape[0]
+        or not fits_shape(block_m, block_n, XQ.shape[0], WQ.shape[0], XQ.shape[1])
+    ):
+        return None
+    return flydsl_rowmajor_8wave_gemm_a8w8(
+        XQ, WQ, x_scale, w_scale, Out, block_m, block_n, int8
+    )
 
 
 def _fallback_split_k(config: dict) -> int:
