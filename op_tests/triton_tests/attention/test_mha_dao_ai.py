@@ -94,6 +94,11 @@ DENSE_CASES = [
     (2, 96, 96, 4, 4, 64, False, True, (-1, -1), 0.17, False),
     (2, 96, 96, 4, 4, 64, True, True, (-1, -1), 0.17, False),
     (1, 128, 128, 8, 8, 64, True, True, (-1, -1), 0.0, False),
+    # Dropout with GQA, MQA and seqlen_q != seqlen_k: the random numbers are indexed by
+    # the query head and by both lengths.
+    (2, 96, 96, 8, 2, 64, False, True, (-1, -1), 0.17, True),  # GQA
+    (2, 96, 96, 4, 1, 64, False, True, (-1, -1), 0.17, False),  # MQA
+    (2, 96, 128, 4, 4, 64, False, True, (-1, -1), 0.17, True),  # sq != sk
 ]
 VARLEN_CASES = [
     (1, 128, 128, 8, 8, 64, True, False, (-1, -1), 0.0, True),  # fwd_varlen causal
@@ -113,6 +118,7 @@ VARLEN_CASES = [
     (2, 96, 96, 4, 4, 64, False, True, (-1, -1), 0.17, False),
     (2, 96, 96, 4, 4, 64, True, True, (-1, -1), 0.17, False),
     (2, 128, 128, 16, 4, 64, False, True, (16, 16), 0.17, False),
+    (2, 96, 128, 4, 4, 64, False, True, (-1, -1), 0.17, False),  # sq != sk
 ]
 # fmt: on
 
