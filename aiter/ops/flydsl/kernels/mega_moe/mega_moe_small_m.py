@@ -10,6 +10,7 @@ GEMM1-output and combine-input storage are views of the instance's shared arenas
 """
 
 import functools
+from dataclasses import replace
 from enum import IntEnum
 
 import flydsl.compiler as flyc
@@ -2200,9 +2201,12 @@ class SmallMRuntime:
     def __init__(self, *, rank: int, world_size: int, model_dim: int, inter_dim: int, experts: int, topk: int,
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
         max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", payload_arena=None,
-        s1_output_arena=None, combine_input=None):
+        s1_output_arena=None, combine_input=None, bf16_wire: bool = False,
+        device: int | None = None):
     # fmt: on
-        """``payload_arena`` / ``s1_output_arena`` / ``combine_input``: storage shared by
+        """``bf16_wire``: every token bucket sends BF16 combine rows, whatever its tuned config says.
+
+        ``payload_arena`` / ``s1_output_arena`` / ``combine_input``: storage shared by
         the routes of one MegaMoEV2 (see GroupMajorPayloadArena, stage1_output_buffers and
         FlyDSLDispatchCombineIntraNodeOp); None allocates."""
         if quant not in FUSED_QUANTS:
@@ -2226,7 +2230,7 @@ class SmallMRuntime:
             raise ValueError("swiglu_limit must be non-negative")
         self.act = act
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
-        self.dev = torch.device("cuda", rank)
+        self.dev = torch.device("cuda", rank if device is None else device)
         # Built directly, the runtime checks the layout MegaMoEV2 gates it to (the kernel splits its
         # work over 8 XCDs and bakes in the FUSED_LAYOUTS shapes), instead of failing at compile.
         if not (
@@ -2248,6 +2252,11 @@ class SmallMRuntime:
             for bucket in FUSED_TOKEN_BUCKETS
             if bucket <= self.mtpr
         }
+        if bf16_wire:
+            self._configs = {
+                bucket: replace(config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True))
+                for bucket, config in self._configs.items()
+            }
         protocols = {
             (bool(k.direct_done), k.tok_counters, k.bf16_head_tokens, k.local_counts)
             for k in (config.fused_stage1 for config in self._configs.values())
@@ -2280,7 +2289,8 @@ class SmallMRuntime:
             num_experts_per_token=self.topk, combine_dtype=torch.bfloat16,
             dispatch_dtype=_dispatch_dtype(self._a_dtype), scale_dim=self._s1_scale_dim, scale_type_size=1,
             enable_std_moe=False, enable_group_major=True, gm_unit_size=self.GM_UNIT_SIZE,
-            gm_scheme="fixedslot", gm_compact=self.GM_COMPACT, max_total_recv_tokens=self.world_size)
+            gm_scheme="fixedslot", gm_compact=self.GM_COMPACT, max_total_recv_tokens=self.world_size,
+            device=self.dev.index)
         # fmt: on
         if payload_arena is None:
             # The token-row regions live past the fixed slots of the payload arena (payload_capacity).
@@ -2478,8 +2488,12 @@ class SmallMRuntime:
         self.w2_scale = w2_scale
         self._s1_disp = disp
 
+    def launch_config(self, run_tokens: int) -> MegaMoEConfig:
+        """Config of a call with ``run_tokens`` rows on this rank; an idle rank takes the 1-token bucket's."""
+        return self._configs[nearest_token_bucket(max(run_tokens, 1), FUSED_TOKEN_BUCKETS)]
+
     def _select_config(self, tokens: int) -> MegaMoEConfig:
-        config = self._configs[nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS)]
+        config = self.launch_config(tokens)
         self._active_config = config
         return config
 
