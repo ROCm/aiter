@@ -9,7 +9,7 @@ import torch
 # Input arenas occupy 300, 150 and 78 KiB; output staging aliases the inputs.
 _TILES_BY_OCCUPANCY = {
     1: (128, 256, 256, 3),
-    2: (64, 128, 256, 3),
+    2: (128, 256, 128, 3),
     4: (64, 128, 128, 3),
 }
 
