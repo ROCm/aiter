@@ -62,10 +62,15 @@ consistent bias towards FlyDSL.
 
 from __future__ import annotations
 
+import atexit
+import multiprocessing
 import os
+import queue
 import re
 import statistics
 import sys
+import time
+import traceback
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -242,6 +247,151 @@ def speedup(base_us: float | None, us: float | None) -> float | None:
     if base_us is None or us is None:
         return None
     return base_us / us
+
+
+# ---------------------------------------------------------------------------
+# Shared rank workers
+# ---------------------------------------------------------------------------
+# A verify spawn costs a process start, ``import torch``/``aiter``, a
+# distributed init and a teardown -- several seconds at TP4 and ~25 s at TP8 --
+# while the engine build and the checks take a fraction of that. With
+# ``FLYDSL_SHARED_WORKERS=1`` a test file runs the spawns that only need an
+# engine as jobs on one long-lived process per rank and world size, which joins
+# its groups once (``setup``). The checks that need a clean process by design
+# (production dispatch, skewed init, first call in capture, cold-start
+# assertions) keep their own spawn.
+SHARED_WORKERS_ENV = "FLYDSL_SHARED_WORKERS"
+# A job sees the parent's environment for these, as a fresh process would
+# inherit it, whatever an earlier job in the worker set or deleted.
+ENV_PREFIXES = ("AITER_", "FLYDSL_")
+
+
+def shared_workers_enabled() -> bool:
+    return os.environ.get(SHARED_WORKERS_ENV, "0") == "1"
+
+
+def _server_loop(rank: int, tp: int, init_method: str, setup, jobs, results) -> None:
+    """One rank of a shared worker: *setup*, then run jobs until told to stop.
+
+    A job is ``(fn, env, kwds)``; ``fn`` takes the ``rank``, ``tp`` and
+    ``init_method`` a spawn target does, and returns what the target would.
+    """
+    setup(rank, tp, init_method)
+    while True:
+        job = jobs.get()
+        if job is None:
+            break
+        fn, env, kwds = job
+        try:
+            for key in [
+                k for k in os.environ if k.startswith(ENV_PREFIXES) and k not in env
+            ]:
+                del os.environ[key]
+            os.environ.update(env)
+            out = fn(rank=rank, tp=tp, init_method=init_method, **kwds)
+            results.put((rank, True, out))
+        except BaseException:  # noqa: BLE001
+            results.put((rank, False, traceback.format_exc()))
+            break
+
+
+class RankServer:
+    """``tp`` long-lived rank processes that run jobs in lockstep."""
+
+    def __init__(self, tp: int, setup, init_method: str):
+        ctx = multiprocessing.get_context("spawn")
+        self.tp = tp
+        self.jobs = [ctx.Queue() for _ in range(tp)]
+        self.results = ctx.Queue()
+        self.procs = [
+            ctx.Process(
+                target=_server_loop,
+                args=(rank, tp, init_method, setup, self.jobs[rank], self.results),
+                daemon=True,
+            )
+            for rank in range(tp)
+        ]
+        for proc in self.procs:
+            proc.start()
+
+    def alive(self) -> bool:
+        return all(p.is_alive() for p in self.procs)
+
+    def run(self, fn, kwds: dict, timeout: float, env_extra: dict | None = None):
+        """*fn* on every rank, with *kwds*. Returns each rank's result, in rank
+        order.
+
+        A job that raises fails with its traceback. One that does not finish in
+        *timeout* seconds, or whose rank dies (a faulted kernel kills it), raises
+        ``multiprocessing.TimeoutError``, which is what a spawn pool raises for a
+        rank that never answers. Either way the other ranks may be stuck in a
+        collective, so the workers are discarded; the next job starts new ones.
+        """
+        env = {k: v for k, v in os.environ.items() if k.startswith(ENV_PREFIXES)}
+        for key, value in (env_extra or {}).items():
+            env.setdefault(key, value)
+        for q in self.jobs:
+            q.put((fn, env, kwds))
+        got: dict[int, object] = {}
+        deadline = time.time() + timeout
+        try:
+            while len(got) < self.tp:
+                try:
+                    rank, ok, payload = self.results.get(timeout=1.0)
+                except queue.Empty:
+                    if time.time() > deadline:
+                        raise multiprocessing.TimeoutError(
+                            f"{self.tp - len(got)} rank(s) did not finish "
+                            f"{fn.__name__} within {timeout:.0f} s"
+                        ) from None
+                    if not self.alive():
+                        raise multiprocessing.TimeoutError(
+                            f"a rank died during {fn.__name__}"
+                        ) from None
+                    continue
+                if not ok:
+                    raise RuntimeError(
+                        f"rank {rank} failed in {fn.__name__}:\n{payload}"
+                    )
+                got[rank] = payload
+        except BaseException:
+            self.close(kill=True)
+            raise
+        return [got[r] for r in range(self.tp)]
+
+    def close(self, kill: bool = False) -> None:
+        _SERVERS.pop(self.tp, None)
+        if not kill:
+            for q in self.jobs:
+                q.put(None)
+            for proc in self.procs:
+                proc.join(timeout=30)
+        for proc in self.procs:
+            if proc.is_alive():
+                proc.terminate()
+        for proc in self.procs:
+            proc.join(timeout=10)
+
+
+_SERVERS: dict[int, RankServer] = {}
+
+
+def rank_server(world_size: int, setup, init_method: str) -> RankServer:
+    """The shared workers of *world_size*, started on first use (and again after
+    a failed job discarded them). *init_method* is a fresh rendezvous."""
+    srv = _SERVERS.get(world_size)
+    if srv is not None and not srv.alive():
+        srv.close(kill=True)
+        srv = None
+    if srv is None:
+        srv = _SERVERS[world_size] = RankServer(world_size, setup, init_method)
+    return srv
+
+
+@atexit.register
+def close_rank_servers() -> None:
+    for srv in list(_SERVERS.values()):
+        srv.close()
 
 
 def gpu_count() -> int:

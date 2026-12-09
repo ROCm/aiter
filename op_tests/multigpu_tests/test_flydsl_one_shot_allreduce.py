@@ -587,6 +587,9 @@ def _teardown(eng, group) -> None:
     torch.cuda.synchronize()
     dist.barrier(group=group)
     eng.close()
+    if _PERSISTENT:
+        # A shared worker keeps its groups for the next job.
+        return
     destroy_model_parallel()
     destroy_distributed_environment()
 
@@ -1071,10 +1074,17 @@ def _zero_bytes_rank(rank: int, tp: int, init_method: str, operation: str) -> di
     return {"rows": rows}
 
 
+# The spawn targets that only need an engine, and so may run on shared workers.
+# Defined once every one of them exists, ahead of ``_spawn``'s first call.
+_SHARED_TARGETS = (_run_rank, _zero_bytes_rank)
+
+
 def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> list:
     """*target* on every rank of a new spawn, with *kwds* and the rendezvous."""
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(f"unsupported world_size={world_size}")
+    if fab.shared_workers_enabled() and target in _SHARED_TARGETS:
+        return _shared(world_size, target, kwds, timeout)
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     pool = Pool(processes=world_size)
     try:
@@ -1104,6 +1114,45 @@ def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> 
     finally:
         pool.join()
     return ranks
+
+
+# ---------------------------------------------------------------------------
+# Shared rank workers (``FLYDSL_SHARED_WORKERS=1``, see ``flydsl_allreduce_bench``)
+# ---------------------------------------------------------------------------
+# The spawns that only need an engine (``_SHARED_TARGETS`` and the fused
+# ``_fused_spawn`` modes) run as jobs on one long-lived process per rank and
+# world size. True inside such a worker: ``_teardown`` then keeps the groups.
+_PERSISTENT = False
+
+
+def _shared_setup(rank: int, tp: int, init_method: str) -> None:
+    """Join a gloo world once: the fused jobs' ``WORLD``. The jobs that go
+    through ``aiter.dist`` add their own NCCL groups on top of it."""
+    import torch.distributed as dist
+
+    global _PERSISTENT
+    torch.cuda.set_device(torch.device(f"cuda:{rank}"))
+    dist.init_process_group(
+        backend="gloo", init_method=init_method, world_size=tp, rank=rank
+    )
+    _PERSISTENT = True
+
+
+def _shared(world_size: int, fn, kwds: dict, timeout, env_extra=None) -> list:
+    init_method = get_distributed_init_method(get_ip(), get_open_port())
+    return fab.rank_server(world_size, _shared_setup, init_method).run(
+        fn, kwds, _spawn_timeout(timeout), env_extra
+    )
+
+
+# ``fused_capture_ready`` asserts that a capture after a one-rung warmup loads and
+# compiles nothing. Kernels another job already ran in the same process would
+# hide that, so it keeps a process of its own.
+_COLD_FUSED_MODES = ("fused_capture_ready",)
+
+
+def _spawn_timeout(timeout) -> float:
+    return float(os.environ.get("FLYDSL_QR_TIMEOUT", str(timeout or SPAWN_TIMEOUT_S)))
 
 
 # Rows are registered up front, grouped by engine, so each engine is built by
@@ -2111,6 +2160,27 @@ def _fused_spawn(
         raise RuntimeError(
             f"OneShotAllReduceRMSNorm needs {world_size} GPUs, have {n_gpu}"
         )
+    if fab.shared_workers_enabled() and mode not in _COLD_FUSED_MODES:
+        gathered = _shared(
+            world_size,
+            _fused_job,
+            {
+                "pairs": list(pairs),
+                "atoms": atoms,
+                "grid_cap": grid_cap,
+                "fanout": fanout,
+                "block": block,
+                "mode": mode,
+                "iters": iters,
+                "split": split,
+                "input_scale": input_scale,
+                "repeat": repeat,
+                "eps": eps,
+            },
+            None,
+            env_extra={"FLYDSL_GPU_ARCH": ARCH} if ARCH is not None else None,
+        )
+        return gathered[0]  # every rank returns the same gathered list
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     out_path = os.path.join(
         tempfile.mkdtemp(prefix="flydsl_one_shot_fused_"), "rank0.json"
@@ -2214,7 +2284,24 @@ def _fused_spawn(
     return ranks
 
 
-def _run_rank_fused(args, rank, device, dist) -> None:
+def _fused_job(rank, tp, init_method, *, pairs, **knobs):
+    """``_run_rank_fused`` as a shared-worker job: the arguments the ``--rank``
+    command line of ``_fused_spawn`` would carry, and the gathered failure lists
+    as the result."""
+    import torch.distributed as dist
+
+    args = argparse.Namespace(
+        tp=tp,
+        tokens=[t for t, _ in pairs],
+        hiddens=[h for _, h in pairs],
+        out=None,
+        persist=True,
+        **knobs,
+    )
+    return _run_rank_fused(args, rank, torch.device(f"cuda:{rank}"), dist)
+
+
+def _run_rank_fused(args, rank, device, dist):
     """``OneShotAllReduceRMSNorm``: the same three questions as the plain kernel,
     plus one the plain kernel cannot ask.
 
@@ -2373,6 +2460,8 @@ def _run_rank_fused(args, rank, device, dist) -> None:
             json.dump({"ranks": gathered}, fh)
     dist.barrier()
     eng.close()
+    if getattr(args, "persist", False):
+        return gathered
     dist.destroy_process_group()
 
 
