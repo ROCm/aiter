@@ -3849,6 +3849,14 @@ def get_2stage_cfgs(
             return None
         return dict(row)
 
+    def tuned_for_activation(tables):
+        """Whether ``tables`` hold the row under the call's own activation:
+        a row found only through the act_type-agnostic table is not."""
+        return bool(tables) and (
+            keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
+            in tables[0]
+        )
+
     if config_file is None and not limit_tag and _flydsl_stage2_fp8_enabled():
         # Rows that are fastest when stage 2 writes FP8 route rows, e.g. a
         # FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
@@ -4240,11 +4248,7 @@ def get_2stage_cfgs(
         and cfg_name1.startswith("impl__flydsl_gfx942__")
         and not bypass_tuned_config
     )
-    if blockscale_impl_row and not (
-        cfg_tables
-        and keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
-        in cfg_tables[0]
-    ):
+    if blockscale_impl_row and not tuned_for_activation(cfg_tables):
         # A row of another activation, found through the act_type-agnostic
         # table. The CK rows these rows replace were never in that table (a CK
         # kernel name carries its activation), so such a call had no tuned row:
@@ -4405,8 +4409,7 @@ def get_2stage_cfgs(
         gfx942_gelu_row = (
             gfx942_impl
             and activation == ActivationType.Gelu
-            and keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
-            in active_cfg_2stages[0]
+            and tuned_for_activation(active_cfg_2stages)
         )
         unsupported = None
         if not weights_shuffled:
