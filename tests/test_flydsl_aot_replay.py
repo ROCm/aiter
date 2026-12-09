@@ -303,6 +303,58 @@ def test_a4w4_csv_rows_reach_flydsl_through_public_replay(monkeypatch):
         get_GEMM_config.cache_clear()
 
 
+def test_k128_sweep_row_replays_all_output_variants(tmp_path, monkeypatch):
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_a8w8
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import K128_SWEEP_NAME
+
+    path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    path.write_text(
+        "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelName\n"
+        f"gfx1250,256,65,1664,128,128x128,flydsl,{K128_SWEEP_NAME}\n"
+    )
+    row = {"libtype": "flydsl", "kernelName": K128_SWEEP_NAME}
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *_: row)
+    jobs = gemm.parse_csv(str(path))
+    with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
+        for job in jobs:
+            gemm.replay(job)
+    # Dense BF16 sweep, generic FP16, row-strided BF16, and both A-preshuffle dtypes.
+    assert len(keys) == 5
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "geometry"),
+    [
+        (16384, 24576, (256, 4, 16)),
+        (16384, 16384, (256, 4, 32)),
+        (16384, 24576, (256, 4, 48)),
+        (315, 16384, (256, 8, 1)),
+        (80, 24576, (64, 2, 2)),
+    ],
+)
+def test_k512_sweep_row_replays_bf16_and_fp16(tmp_path, monkeypatch, m, n, geometry):
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_a8w8
+    from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import K512_SWEEPS
+
+    name = next(name for name, cfg in K512_SWEEPS.items() if cfg == geometry)
+    path = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
+    path.write_text(
+        "gfx,cu_num,M,N,K,q_dtype_w,libtype,kernelName\n"
+        f"gfx1250,256,{m},{n},512,torch.float8_e4m3fn,flydsl,{name}\n"
+    )
+    row = {"libtype": "flydsl", "splitK": 0, "kernelName": name}
+    # The AOT worker sets the target FP8 dtype before importing aiter.
+    monkeypatch.setattr(gemm_op_a8w8.dtypes, "fp8", torch.float8_e4m3fn)
+    monkeypatch.setattr(gemm_op_a8w8, "_bpreshuffle_config", lambda *_: row)
+    jobs = gemm.parse_csv(str(path))
+    with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
+        for job in jobs:
+            gemm.replay(job)
+    assert len(keys) == 3  # BF16 sweep, generic BF16 layout fallback and FP16.
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("with_out", [False, True])
 def test_mm_fallback_with_fp32_output_under_dry_run(dtype, with_out):

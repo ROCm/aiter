@@ -194,30 +194,16 @@ _Q_DTYPE_W_NAMES = {dtypes.fp8: "fp8", dtypes.i8: "int8"}
 
 def run_gemm_flydsl_gfx1250(x, weight_shuffle, x_scale, w_scale, out, kernel_id):
     from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
-        run_preshuffle_gemm_a8_gfx1250,
+        run_gemm_a8w8_bpreshuffle_gfx1250,
     )
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_wmma_common import (
         kernels_list as kernels_list_flydsl_wmma,
     )
 
     ki = kernels_list_flydsl_wmma[kernel_id]
-    run_preshuffle_gemm_a8_gfx1250(
-        x,
-        weight_shuffle,
-        x_scale,
-        w_scale,
-        out,
-        ki.tile_m,
-        ki.tile_n,
-        ki.tile_k,
-        num_buffers=ki.num_buffers,
-        split_k=ki.split_k,
-        cluster_m=ki.cluster_m,
-        cluster_n=ki.cluster_n,
-        m_warp=ki.m_warp,
-        n_warp=ki.n_warp,
+    return run_gemm_a8w8_bpreshuffle_gfx1250(
+        x, weight_shuffle, x_scale, w_scale, out, ki.name
     )
-    return out
 
 
 def generate_data(
@@ -630,6 +616,8 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
         for i in sorted(kernels_list_flydsl_wmma.keys()):
             ki = kernels_list_flydsl_wmma[i]
             if not kernel_fits_shape_wmma(ki, M, N, K):
+                continue
+            if ki.split_k > 1 and not ki.fused_splitk:
                 continue
             info = (info_keys, i, 0, ki.name, "flydsl")
             tasks.append(

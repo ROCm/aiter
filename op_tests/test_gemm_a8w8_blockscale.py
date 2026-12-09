@@ -4,6 +4,8 @@
 import argparse
 import os
 import sys
+from itertools import product
+from unittest.mock import patch
 
 # Add parent directory to path to ensure we use local aiter module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -18,21 +20,23 @@ import aiter
 from aiter import benchmark_data_init as bench_init
 from aiter import dtypes
 from aiter.benchmark_reporting import print_json_table
+from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.gemm_op_a8w8 import (
     gemm_a8w8_blockscale_ck,
     gemm_a8w8_blockscale_cktile,
     gemm_a8w8_blockscale_flydsl,
 )
+from aiter.ops.gemm_op_common import with_mxscale_w_scale_block
 from aiter.ops.shuffle import shuffle_mxfp8fp4_a, shuffle_weight
-from aiter.test_common import benchmark, checkAllclose, perftest
+from aiter.test_common import assertAllclose, benchmark, checkAllclose, perftest
 from aiter.utility import fp4_utils
 
 block_shape = (128, 128)
 TEST_NUM_ITERS = 100
+DEFAULT_MS = (1, 2, 4, 8, 16, *range(32, 513, 32), 1024, 2048, 4096, 6144, 8192, 10240)
 
 
-@perftest(num_iters=TEST_NUM_ITERS)
 def run_torch(x, weight, x_scale, w_scale, dtype=dtypes.bf16, scale_shape=block_shape):
     block_shape_n, block_shape_k = scale_shape
     m, k = x.shape
@@ -103,7 +107,7 @@ def run_triton(x, weightshuffle, x_scale, w_scale, dtype=dtypes.bf16, backend=No
 
 
 @benchmark()
-def test_gemm(
+def benchmark_gemm(
     dtype,
     m,
     n,
@@ -154,7 +158,7 @@ def test_gemm(
         x_scale = fp4_utils.e8m0_to_f32(x_scale_raw)
         w_scale = fp4_utils.e8m0_to_f32(w_scale_raw)
 
-    a, _ = run_torch(x, weight, x_scale, w_scale, dtype, scale_shape)
+    a = run_torch(x, weight, x_scale, w_scale, dtype, scale_shape)
 
     x_scale_t = x_scale.transpose(0, 1).contiguous().view(*x_scale.shape)
     gemm_weight = shuffle_weight(weight, layout=(16, 16)) if ck_preshuffle else weight
@@ -162,9 +166,24 @@ def test_gemm(
     run_func = run_gemm_bpreshuffle if ck_preshuffle else run_gemm
     b, avg_b = run_func(x, gemm_weight, gemm_x_scale, w_scale, dtype)
 
-    err_ck = checkAllclose(a, b, msg="ck", catastrophic_check=True)
-    if w_scale_block == "32x32":
-        assert err_ck <= 0.05, f"m={m} n={n} k={k}: 32x32 mismatch ratio {err_ck}"
+    check = assertAllclose if use_flydsl_fp8_scale else checkAllclose
+    err_ck = check(a, b, msg="ck", catastrophic_check=True)
+    if (
+        use_flydsl_fp8_scale
+        and k == 128
+        and w_scale_block == "128x128"
+        and get_gfx() in ("gfx1250", "gfx1250-strict")
+    ):
+        guarded = b.new_full((m + 2, n), float("nan"))
+        out = guarded[1:-1]
+        assert (
+            aiter.gemm_a8w8_blockscale_bpreshuffle(
+                x, gemm_weight, gemm_x_scale, w_scale, dtype, out=out
+            )
+            is out
+        )
+        assertAllclose(a, out, msg="bpreshuffle out=", catastrophic_check=True)
+        assert torch.isnan(guarded[[0, -1]]).all().item()
     if ck_preshuffle and not use_flydsl_fp8_scale:
         x_scale_strided = x_scale.transpose(0, 1).contiguous().transpose(0, 1)
         b_strided = aiter.gemm_a8w8_blockscale_bpreshuffle(
@@ -196,7 +215,7 @@ def test_gemm(
         ret["apre us"] = avg_e
         ret["apre TFLOPS"] = m * n * k * 2 / avg_e / 1e6
         ret["apre TB/s"] = (x_apre.nbytes + weight.nbytes) / avg_e / 1e6
-        ret["apre err"] = checkAllclose(a, e, msg="apre", catastrophic_check=True)
+        ret["apre err"] = assertAllclose(a, e, msg="apre", catastrophic_check=True)
         ret["apre/ck"] = avg_e / avg_b
 
     if not use_flydsl_fp8_scale:
@@ -248,6 +267,80 @@ def test_gemm(
                 )
 
     return ret
+
+
+def test_k128_sweep_dispatch():
+    """A ragged M uses the production padded-M lookup for both public output forms."""
+    import pytest
+
+    if not torch.cuda.is_available() or get_gfx() != "gfx1250" or get_cu_num() != 256:
+        pytest.skip("the K3 sweep rows target gfx1250 with 256 CUs")
+
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import n_sweep_launcher
+
+    with patch.object(n_sweep_launcher, "lazy", wraps=n_sweep_launcher.lazy) as launch:
+        benchmark_gemm(dtypes.bf16, 79, 12288, 128, use_flydsl=True)
+        launch.assert_called()
+
+
+def test_n_sweep_scale_modes():
+    """Use identical K, tile geometry and ragged M for both scale ABIs."""
+    import pytest
+
+    if not torch.cuda.is_available() or get_gfx() != "gfx1250":
+        pytest.skip("requires gfx1250")
+
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import run_n_sweep
+
+    m, n, k = 79, 256, 128
+    x = torch.randint(-3, 4, (m, k), device="cuda").to(dtypes.fp8)
+    w = torch.randint(-3, 4, (n, k), device="cuda").to(dtypes.fp8)
+    packed = shuffle_weight(w, layout=(16, 16))
+    dot = x.float() @ w.float().T
+    out = torch.empty((m, n), device="cuda", dtype=dtypes.bf16)
+    for mode in ("ptpc", "mx128"):
+        block_n = 1 if mode == "ptpc" else 128
+        a_exp = torch.arange(m, device="cuda") % 3
+        b_exp = torch.arange(n // block_n, device="cuda") % 3
+        a_scale, b_scale = a_exp.float().exp2(), b_exp.float().exp2()
+        expected = dot * a_scale[:, None] * b_scale.repeat_interleave(block_n)
+        if mode == "mx128":
+            a_scale = (a_exp + 127).byte().view(dtypes.fp8_e8m0)
+            b_scale = (b_exp + 127).byte().view(dtypes.fp8_e8m0)
+        out.fill_(float("nan"))
+        run_n_sweep(
+            (out, x, packed, a_scale, b_scale),
+            tile_m=64,
+            m_warp=1,
+            sweep=2,
+            scale_mode=mode,
+        )
+        assertAllclose(
+            expected.bfloat16().float(),
+            out.float(),
+            rtol=0,
+            atol=0,
+            tol_err_ratio=0,
+            msg=f"n_sweep {mode}",
+        )
+
+
+def test_k128_output_strides():
+    import pytest
+
+    if not torch.cuda.is_available() or get_gfx() != "gfx1250":
+        pytest.skip("requires gfx1250")
+    n, k = 12288, 128
+    w = torch.empty((n, k), dtype=dtypes.fp8, device="cuda")
+    sw = w.new_empty((n // 128, 1), dtype=dtypes.fp8_e8m0)
+    for m in (8, 79):  # generic and padded-M sweep rows
+        a = w.new_empty((m, k))
+        sa = sw.new_empty((m, 1))
+        buf = w.new_full((m, 2 * n), 7, dtype=dtypes.bf16)
+        for out in (buf[:, ::2], buf.as_strided((m, n), (n - 1, 1))):
+            with pytest.raises(ValueError, match="non-overlapping, contiguous rows"):
+                aiter.gemm_a8w8_blockscale_bpreshuffle(a, w, sa, sw, out=out)
+        assert (buf == 7).all().item()
 
 
 @perftest(num_iters=TEST_NUM_ITERS)
@@ -367,35 +460,7 @@ parser.add_argument(
     "-m",
     type=int,
     nargs="*",
-    default=[
-        1,
-        2,
-        4,
-        8,
-        16,
-        32,
-        64,
-        96,
-        128,
-        160,
-        192,
-        224,
-        256,
-        288,
-        320,
-        352,
-        384,
-        416,
-        448,
-        480,
-        512,
-        1024,
-        2048,
-        4096,
-        6144,
-        8192,
-        10240,
-    ],
+    default=None,
     help="""M of mnk.
     e.g.: -m 32""",
 )
@@ -403,12 +468,7 @@ parser.add_argument(
     "-nk",
     type=dtypes.str2tuple,
     nargs="*",
-    default=[
-        (24576, 1536),
-        # (32768, 512),
-        # (7168, 16384),
-        # (36864, 7168),
-    ],
+    default=None,
     help="""N&K of mnk.
     e.g.: -nk 24576,1536""",
 )
@@ -475,7 +535,10 @@ parser.add_argument(
     "--csv",
     type=str,
     default=None,
-    help="""CSV file containing M, N, K columns (one shape per row).
+    help="""CSV of M, N, K shapes to run through normal dispatch.
+    Filter its rows with -m, -nk and (when present) --w-scale-block.
+    To replay a custom MX scale winner, set
+    AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE to its tuned CSV.
     e.g.: --csv shapes.csv""",
 )
 parser.add_argument(
@@ -500,110 +563,117 @@ parser.add_argument(
     e.g.: --suffix branch""",
 )
 
-args = parser.parse_args()
 
-data_init_list = args.data_init or ["constant", "uniform"]
-scale_init_list = args.scale_init or ["constant", "auto"]
-if len(data_init_list) == 1:
-    data_init_list *= len(scale_init_list)
-if len(scale_init_list) == 1:
-    scale_init_list *= len(data_init_list)
-if len(data_init_list) != len(scale_init_list):
-    parser.error(
-        "--data-init and --scale-init must have equal length "
-        "(or length 1 to broadcast)"
-    )
-init_pairs = list(zip(data_init_list, scale_init_list))
+def main():
+    args = parser.parse_args()
 
-if args.ck_preshuffle is None:
-    args.ck_preshuffle = (
-        [True] if args.flydsl or args.w_scale_block == "32x32" else [True, False]
-    )
-l_preshuffle = (
-    args.ck_preshuffle if isinstance(args.ck_preshuffle, list) else [args.ck_preshuffle]
-)
-l_apre = args.apre if isinstance(args.apre, list) else [args.apre]
-if args.w_scale_block == "32x32" and (False in l_preshuffle or True in l_apre):
-    parser.error("--w-scale-block 32x32 needs --ck_preshuffle True and no --apre")
-if args.w_scale_block == "32x32" and get_gfx() not in (
-    "gfx950",
-    "gfx1250",
-    "gfx1250-strict",
-):
-    print(f"skip: native 32x32 E8M0 preshuffle is unsupported on {get_gfx()}")
-    sys.exit(0)
+    data_init_list = args.data_init or ["constant", "uniform"]
+    scale_init_list = args.scale_init or ["constant", "auto"]
+    if len(data_init_list) == 1:
+        data_init_list *= len(scale_init_list)
+    if len(scale_init_list) == 1:
+        scale_init_list *= len(data_init_list)
+    if len(data_init_list) != len(scale_init_list):
+        parser.error(
+            "--data-init and --scale-init must have equal length "
+            "(or length 1 to broadcast)"
+        )
+    init_pairs = list(zip(data_init_list, scale_init_list))
 
-df = []
-if args.csv is not None:
-    if not os.path.exists(args.csv):
-        raise FileNotFoundError(f"CSV file not found: {args.csv}")
-    shapes_df = pd.read_csv(args.csv)
-    print(f"Loaded {len(shapes_df)} shapes from {args.csv}", flush=True)
-    for dtype in args.dtype:
-        for preshuffle in l_preshuffle:
-            for data_init, scale_init in init_pairs:
-                for apre in l_apre:
-                    for _, row in shapes_df.iterrows():
-                        ret = test_gemm(
-                            dtype,
-                            int(row["M"]),
-                            int(row["N"]),
-                            int(row["K"]),
-                            ck_preshuffle=preshuffle,
-                            use_flydsl=args.flydsl,
-                            data_init=data_init,
-                            scale_init=scale_init,
-                            seed=args.seed,
-                            apre=apre,
-                            w_scale_block=args.w_scale_block,
-                        )
-                        df.append(ret)
-else:
-    for dtype in args.dtype:
-        for m in args.m:
-            for n, k in args.nk:
-                for ck_p in l_preshuffle:
-                    for apre in l_apre:
-                        for data_init, scale_init in init_pairs:
-                            ret = test_gemm(
-                                dtype,
-                                m,
-                                n,
-                                k,
-                                ck_preshuffle=ck_p,
-                                use_flydsl=args.flydsl,
-                                data_init=data_init,
-                                scale_init=scale_init,
-                                seed=args.seed,
-                                apre=apre,
-                                w_scale_block=args.w_scale_block,
-                            )
-                            df.append(ret)
+    if args.ck_preshuffle is None:
+        args.ck_preshuffle = (
+            [True] if args.flydsl or args.w_scale_block == "32x32" else [True, False]
+        )
+    if args.w_scale_block == "32x32" and (
+        False in args.ck_preshuffle or True in args.apre
+    ):
+        parser.error("--w-scale-block 32x32 needs --ck_preshuffle True and no --apre")
+    if args.w_scale_block == "32x32" and get_gfx() not in (
+        "gfx950",
+        "gfx1250",
+        "gfx1250-strict",
+    ):
+        print(f"skip: native 32x32 E8M0 preshuffle is unsupported on {get_gfx()}")
+        sys.exit(0)
 
-df = pd.DataFrame([row for row in df if row is not None])
-print_json_table("gemm_a8w8_blockscale summary", df)
-if args.table and not df.empty:
-    print("\n" + "=" * 150)
-    print("COMPLETE PERFORMANCE SUMMARY (All Columns)")
-    print("=" * 150)
-    print(df.to_string(index=False))
-    print("=" * 150)
-
-# Correctness check: verify split-K produces matching results
-print("\nRunning split-K correctness checks ...")
-for splitK in [1, 2]:
-    test_splitk_correctness(m=4, n=512, k=16384, splitK=splitK)
-# Two K loops per split for the default CK-Tile tile, the shortest split it runs.
-for m, n, k, splitK in [(8, 256, 512, 1), (8, 256, 1024, 2), (32, 512, 2048, 3)]:
-    test_splitk_correctness(m=m, n=n, k=k, splitK=splitK)
-
-# Save results from benchmarks
-if args.output:
-    os.makedirs(args.output, exist_ok=True)
     if args.csv:
-        csv_filename = os.path.basename(args.csv).replace(".csv", f"_{args.suffix}.csv")
+        table = pd.read_csv(args.csv)
+        if "w_scale_block" in table:
+            table = with_mxscale_w_scale_block(table, args.csv)
+            table = table[table.w_scale_block == args.w_scale_block]
+        mnk = table[["M", "N", "K"]].drop_duplicates()
+        shapes = [
+            (m, n, k)
+            for m, n, k in mnk.itertuples(index=False, name=None)
+            if (args.m is None or m in args.m)
+            and (args.nk is None or (n, k) in args.nk)
+        ]
+        if not shapes:
+            parser.error(f"no matching shapes in {args.csv}")
+        print(f"Loaded {len(shapes)} shapes from {args.csv}", flush=True)
     else:
-        csv_filename = f"gemm_a8w8_blockscale_{args.suffix}.csv"
-    out_path = os.path.join(args.output, csv_filename)
-    df.to_csv(out_path, index=False)
-    print(f"Saved results to: {out_path}")
+        if args.m is None and args.nk is None and get_gfx() == "gfx1250":
+            test_k128_output_strides()
+            test_n_sweep_scale_modes()
+            if get_cu_num() == 256:  # the installed K3 sweep rows
+                test_k128_sweep_dispatch()
+            aiter.logger.info("K=128 blockscale regression checks passed")
+        ms = args.m if args.m is not None else DEFAULT_MS
+        nks = args.nk if args.nk is not None else [(24576, 1536)]
+        shapes = [(m, n, k) for m, (n, k) in product(ms, nks)]
+
+    df = pd.DataFrame(
+        benchmark_gemm(
+            dtype,
+            m,
+            n,
+            k,
+            ck_preshuffle=preshuffle,
+            use_flydsl=args.flydsl,
+            data_init=data_init,
+            scale_init=scale_init,
+            seed=args.seed,
+            apre=apre,
+            w_scale_block=args.w_scale_block,
+        )
+        for dtype, (m, n, k), preshuffle, apre, (data_init, scale_init) in product(
+            args.dtype, shapes, args.ck_preshuffle, args.apre, init_pairs
+        )
+    )
+    print_json_table("gemm_a8w8_blockscale summary", df)
+    if args.table and not df.empty:
+        print("\n" + "=" * 150)
+        print("COMPLETE PERFORMANCE SUMMARY (All Columns)")
+        print("=" * 150)
+        print(df.to_string(index=False))
+        print("=" * 150)
+
+    # These checks exercise the FP32-scale CK kernels.
+    if not args.flydsl or False in args.ck_preshuffle:
+        print("\nRunning split-K correctness checks ...")
+        for splitK in [1, 2]:
+            test_splitk_correctness(m=4, n=512, k=16384, splitK=splitK)
+        # Two K loops per split for the default CK-Tile tile, the shortest split it runs.
+        for m, n, k, splitK in [
+            (8, 256, 512, 1),
+            (8, 256, 1024, 2),
+            (32, 512, 2048, 3),
+        ]:
+            test_splitk_correctness(m=m, n=n, k=k, splitK=splitK)
+
+    # Save results from benchmarks
+    if args.output:
+        os.makedirs(args.output, exist_ok=True)
+        if args.csv:
+            csv_filename = os.path.basename(args.csv).replace(
+                ".csv", f"_{args.suffix}.csv"
+            )
+        else:
+            csv_filename = f"gemm_a8w8_blockscale_{args.suffix}.csv"
+        out_path = os.path.join(args.output, csv_filename)
+        df.to_csv(out_path, index=False)
+        print(f"Saved results to: {out_path}")
+
+
+if __name__ == "__main__":
+    main()

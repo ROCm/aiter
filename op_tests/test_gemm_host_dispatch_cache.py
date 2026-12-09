@@ -80,6 +80,23 @@ def _cached_or_error(b, m, n, k, w32):
         return type(e)
 
 
+def test_ptpc_sweep_rejects_explicit_partials():
+    from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
+        run_gemm_a8w8_bpreshuffle_gfx1250,
+    )
+
+    m, n, k = 16, 24576, 512
+    name = "flydsl_bpreshuffle_wmma_t32x128x512_mw1_nw1_nb2_sk1_cm1_cn1_ps1"
+    with torch.device("meta"):
+        x = torch.empty(m, k, dtype=torch.float8_e4m3fn)
+        w = torch.empty(n, k, dtype=x.dtype)
+        sa, sb = torch.empty(m, 1), torch.empty(n, 1)
+        out = torch.empty(m, n, dtype=torch.bfloat16)
+        partials = torch.empty(1, m, n)
+    with pytest.raises(RuntimeError, match="partials needs split_k > 1"):
+        run_gemm_a8w8_bpreshuffle_gfx1250(x, w, sa, sb, out, name, partials=partials)
+
+
 @pytest.mark.parametrize("cu_num", [256, 64])
 @pytest.mark.parametrize("b", [1, 2, 8])
 @pytest.mark.parametrize("w32", [False, True])
@@ -103,6 +120,36 @@ def test_mx32_parse_cache_returns_private_copies():
     first["tile_m"] = -1
     assert bmm.parse_bmm_mx32_kernel_name(name)["tile_m"] == 64
     assert bmm.parse_bmm_mx32_kernel_name("not_a_kernel") is None
+
+
+def test_ptpc_default_matches_catalog_order():
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    with dry_run("gfx1250", 256):
+        from aiter.ops.flydsl.gemm_tune import (
+            flydsl_gemm_a8w8_bpreshuffle_wmma_common as ptpc,
+        )
+
+        for m, n, k in (
+            (1, 24576, 512),
+            (33, 256, 128),
+            (16383, 16384, 512),
+            (16384, 24576, 512),
+            (16385, 16384, 512),
+            (2, 16, 96),
+        ):
+            want_tm = min(256, max(16, 1 << (m - 1).bit_length()))
+            fits = [
+                ki
+                for ki in ptpc.kernels_list.values()
+                if not ki.n_sweep and ptpc.kernel_fits_shape(ki, m, n, k)
+            ]
+            best = min(
+                fits,
+                key=lambda ki: (abs(ki.tile_m - want_tm), -ki.tile_n, -ki.tile_k),
+                default=None,
+            )
+            assert ptpc.default_kernel_name(m, n, k) == (best.name if best else None)
 
 
 @pytest.fixture
@@ -139,7 +186,7 @@ def test_mxscale_config_precheck_matches_padded_walk(mxscale_table):
 
 @pytest.mark.parametrize("tile_m", [128, 256])
 @pytest.mark.parametrize("offset", [-1, 0, 1])
-def test_mxscale_compute_row_requires_full_m_tile(mxscale_table, tile_m, offset):
+def test_mxscale_compute_row_serves_underfilled_m_tile(mxscale_table, tile_m, offset):
     row = {
         "libtype": "flydsl",
         "kernelName": (
@@ -150,39 +197,9 @@ def test_mxscale_compute_row_requires_full_m_tile(mxscale_table, tile_m, offset)
     mxscale_table.clear()
     for tuned_m in (tile_m, 2 * tile_m):
         mxscale_table[("gfx1250", 256, tuned_m, 7168, 8192, "128x128")] = row
+    # Below the tile, one full tile and a partial second tile all keep the row.
     m = tile_m + offset
-    # All three cases really hit a row: below the tile must be rejected,
-    # exactly one tile and a legal partial second tile must retain the hit.
-    found, _ = find_padded_m_row(
-        mxscale_table,
-        lambda pm: ("gfx1250", 256, pm, 7168, 8192, "128x128"),
-        m,
-        7168,
-        8192,
-    )
-    assert found is row
-    expected = None if offset < 0 else row
-    assert (
-        gemm_op_a8w8.get_mxscale_bpreshuffle_config(m, 7168, 8192, "128x128")
-        is expected
-    )
-
-
-@pytest.mark.parametrize("libtype", [None, "opus", "triton"])
-def test_mxscale_compute_guard_only_applies_to_flydsl_rows(mxscale_table, libtype):
-    # A lookup-only row need not describe a backend. Even a compute-looking
-    # name must not apply a FlyDSL safety rule to another backend's row.
-    row = {
-        "kernelName": (
-            "flydsl_mxfp8_128_bpreshuffle_compute_wmma_"
-            "t128x128x128_mw2_nw2_nb4_sk1_cm1_cn4"
-        )
-    }
-    if libtype is not None:
-        row["libtype"] = libtype
-    mxscale_table.clear()
-    mxscale_table[("gfx1250", 256, 128, 7168, 8192, "128x128")] = row
-    assert gemm_op_a8w8.get_mxscale_bpreshuffle_config(65, 7168, 8192, "128x128") is row
+    assert gemm_op_a8w8.get_mxscale_bpreshuffle_config(m, 7168, 8192, "128x128") is row
 
 
 @pytest.mark.parametrize(
