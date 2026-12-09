@@ -48,8 +48,8 @@ WORKGROUPS_PER_CU = 4
 # at import, restores the 12-08 ones). MI455X, DEP4 rank shapes (N requests x 8
 # rows x 4 index heads, a 4096-column plane), hipgraph replay of 16 layers,
 # us a launch (12-08 -> these), N = 1 / 2 / 3 / 5 / 12:
-# - scorer, 160K: 4.6 / 6.5 / 7.4 / 8.9 / 15.7 -> 4.1 / 5.1 / 5.9 / 7.8 / 14.3;
-#   300K: 6.2 / 8.0 / 9.6 / 13.5 / 27.3 -> 5.2 / 6.7 / 8.2 / 11.9 / 27.4. Each
+# - scorer, 160K: 4.8 / 6.4 / 7.5 / 8.5 / 15.3 -> 4.1 / 5.1 / 5.9 / 7.2 / 14.0;
+#   300K: 6.5 / 7.8 / 9.2 / 12.8 / 27.1 -> 5.1 / 6.4 / 8.0 / 11.1 / 27.2. Each
 #   XCD scores a run of consecutive splits (a score row's neighbouring blocks
 #   are written from one L2, not from eight: the end-of-kernel write-back of
 #   partial lines was ~1.5 us), and the split's [row][block] values are stored
@@ -60,9 +60,7 @@ WORKGROUPS_PER_CU = 4
 # Bit for bit the same scores, ids, tables and context lengths.
 _TUNED = os.environ.get("AITER_M3_DECODE_INDEXER_TUNED", "1") != "0"
 _SCORE_TAIL = _TUNED
-_SELECT_TUNED = (
-    {"cut_rank": True, "compact": True} if _TUNED else {}
-)
+_SELECT_TUNED = {"cut_rank": True, "compact": True} if _TUNED else {}
 
 
 def _score_xcds() -> int:

@@ -200,7 +200,7 @@ def compile_index_select_decode(
         counts = fx.recast_iter(fx.Int32, lds.counts.ptr)
         if const_expr(compact):
             if tid == zero:
-                counts[0] = zero  # the row's survivor count (the copy barrier orders it)
+                counts[0] = zero  # the survivor count (the copy barrier orders it)
 
         # ---- 1. the live row into LDS, whole steps -------------------------
         steps = (n + (STEP - 1)) // STEP

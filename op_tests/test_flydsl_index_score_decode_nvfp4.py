@@ -356,7 +356,10 @@ def check_tuned_builds_bitwise(dev="cuda"):
             if emit:
                 kw = {
                     "sparse_bt": torch.full(
-                        (rows * heads, topk * emit[0]), -7, dtype=torch.int32, device=dev
+                        (rows * heads, topk * emit[0]),
+                        -7,
+                        dtype=torch.int32,
+                        device=dev,
                     ),
                     "sparse_ctx": torch.full(
                         (rows * heads,), -7, dtype=torch.int32, device=dev
