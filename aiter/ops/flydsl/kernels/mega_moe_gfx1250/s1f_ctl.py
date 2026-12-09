@@ -104,6 +104,11 @@ _S1F_MAX_RECV_BY_SHAPE: dict = {
     (8, 6): 1 << 30,
     # EP8 top-16 (K3 decode c1024): bucket 8192 runs stage-1 fused (tile 128).
     (8, 16): 8192,
+    # EP8 top-4 (MiniMax-M3.1 decode, 16 routed experts a rank): fused up to the
+    # widest decode bound (256 requests x 8 rows x 8 ranks). us/layer fused vs
+    # unfused, zipf 1.0: 181 vs 230 at 520 tokens/rank, 246 vs 333 at 1024,
+    # 360 vs 513 at 2048 (tile 128).
+    (8, 4): 16384,
     (16, 6): 1 << 30,
     (2, 7): 1 << 30,
     (4, 7): 1 << 30,
