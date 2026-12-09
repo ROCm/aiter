@@ -848,7 +848,10 @@ def run_ptpc_k512_sweep_ci_correctness():
         ws = w.view(torch.uint8)[cols].view(w.dtype).float()
         reference = (xs @ ws.T) * sb.reshape(-1)[cols] * sa.reshape(-1)[rows, None]
         assertAllclose(
-            reference, eager[rows[:, None], cols].float(), msg="PTPC K512 sweep"
+            reference,
+            eager[rows[:, None], cols].float(),
+            tol_err_ratio=0,
+            msg="PTPC K512 sweep",
         )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
