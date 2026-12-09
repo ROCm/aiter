@@ -298,6 +298,33 @@ grid = 本 rank 的 token 数，每个 WG 负责一个 token t，block 256。
 - **c.** 等 GPU 空出来再跑一遍，更新绝对值。
 - 之后再按原计划做第 3 步的 4 卡 microbench（预先置好 `ready`、没有等待），试 D4（TDM）和 D5（一个 token 拆给多个 WG）。
 
+### 5. 读改成 TDM + LDS（D4，12-09，`ct-heliosr-2b805-c3-2`，还没在卡上跑）
+
+只换读的方式，网格（一个 token 一个 WG）、信号、求和顺序都不动，所以输出应该和 VGPR 版逐位相同。
+`build_combine_pull(read="tdm")`，`NAIVE_PULL_READ=tdm` 打开（在构造时读；默认还是 `vgpr`，等验证完再切）：
+- wave p（p < world）负责 rank p 的那一行。token 去过 p 时：p 不是本 rank 就由 lane 0 轮询 `ready[p]`，
+  然后这个 wave 做 acquire；之后发一条 TDM（1 × 5120 bf16，`tdm_prims` 的裸地址描述符）把整行 10 KB 读进 LDS 的第 p 个槽。
+  token 没去过的 rank 不读，那个槽留着不写，求和时 select 0。
+- `s_wait_tensorcnt 0` 加一次 workgroup barrier 之后，8 个 wave 的每个 lane 从 LDS 读自己那 16 B × 4 个 rank，
+  按 rank 顺序 fp32 加，`global_store_b128` 写 `out`。LDS 每个 WG 40 KB（动态分配）。
+- 顺带的变化：acquire（`global_inv SCOPE_SYS`）只在要读对端的 wave 里做，每个 WG 最多 3 次，原来是 8 次；
+  轮询只用 lane 0，原来是每个 wave 最多 3 个 lane。
+
+ISA（只编译：`~/mega_bench/compile_pull.py`，`HIP_VISIBLE_DEVICES=-1 COMPILE_ONLY=1 FLYDSL_GPU_ARCH=gfx1250`；
+结果在 `~/mega_bench/asm_pull_tdm/{vgpr,tdm}/`）：
+
+| | vgpr | tdm |
+|---|---|---|
+| 读对端 | 12 条 `global_load_b128` | 1 条 `tensor_load_to_lds`（只在 wave p） |
+| 等读完 | `s_wait_loadcnt` | `s_wait_tensorcnt 0` + `s_barrier_signal/wait` |
+| 求和的输入 | VGPR | 12 条 `ds_load_b128` |
+| VGPR | 68 | 45 |
+
+已知的小问题：本 rank 的 `ready` 槽地址（`peer_base(peers, rank)`）被编译器挪进了轮询分支，轮询前多一次本地读。
+
+待跑（`~/mega_bench/series_pull_tdm.sh`，GPU 空闲时）：单卡测试 → MEGA-CHECK 2 / 8 层两种读法、dump 逐位比较
+（`cmp_pull_dumps.py`）→ 预热后 vgpr → tdm → 完整 MegaMoE 交替两轮 → 两种读法的 kernel 表。
+
 ## 待定
 
 | | 选项 | 建议 | 决定 |

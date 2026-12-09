@@ -55,7 +55,9 @@ class NaiveDeviceMoEPipeline(bmm.DeviceMoEPipeline):
             t1, t2 = self.mega.tiles
             print(
                 f"# naive experts: recv rows {self.mega._expert_out.shape[0]}, "
-                f"combine {self.mega.combine_mode}, "
+                f"combine {self.mega.combine_mode}"
+                + (f"/{self.mega.pull_read}" if self.mega.combine_mode == "pull" else "")
+                + ", "
                 f"gemm1 {t1}, gemm2 {t2}, "
                 f"arena {self.mega.layout.total_bytes / 2**20:.1f} MiB",
                 flush=True,

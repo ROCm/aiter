@@ -27,9 +27,10 @@ the expert compute reads them as it read mori's.
     combine_pull
                 combine + barrier + reduce in one kernel, reading instead of
                 pushing: a workgroup per local token; workgroup 0 first tells
-                every rank this rank's y is ready, then every wave waits for the
-                ranks its token went to and reads their y rows of it, summed as
-                reduce sums them
+                every rank this rank's y is ready, then the workgroup waits for
+                the ranks its token went to and reads their y rows of it (per
+                lane into VGPRs, or one TDM per row into LDS), summed as reduce
+                sums them
 
 A push reaches the peer by the time its kernel retires; the barrier after it
 orders it before the peer's reads, the kernel-boundary ordering production's
@@ -52,8 +53,10 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_arg,
     ptr_buf_tensor,
 )
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import tdm_prims as TDM
 from flydsl._mlir.dialects import llvm as _llvm
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import arith, const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.rocdl import readfirstlane
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -100,6 +103,15 @@ def global_load(addr, elem=fx.Int32, count=1):
     ptr = fx.inttoptr(
         fx.PointerType.get(elem.ir_type, fx.AddressSpace.Global, count * elem.width // 8),
         fx.Int64(addr),
+    )
+    return fx.generic_load(ptr, count=count)
+
+
+def lds_load(addr, elem=fx.Int32, count=1):
+    """`count` elements at a 32-bit LDS byte address (per lane), in one load."""
+    ptr = fx.inttoptr(
+        fx.PointerType.get(elem.ir_type, fx.AddressSpace.Shared, count * elem.width // 8),
+        fx.Int32(addr),
     )
     return fx.generic_load(ptr, count=count)
 
@@ -382,18 +394,36 @@ def steady_now():
 
 
 @functools.cache
-def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters=0, stamps=False):
-    """max_iters > 0 (tests): a wait traps after that many polls instead of hanging.
+def build_combine_pull(
+    world, max_tokens, hidden, topk, experts_per_rank, max_iters=0, stamps=False, read="vgpr"
+):
+    """read: how the rows are pulled.
+      "vgpr"  every lane global_loads its 16 B of every rank's row into VGPRs; every
+              wave waits for the ranks the token went to and acquires.
+      "tdm"   wave p < world waits for rank p (if the token went there), acquires,
+              and moves the whole row into LDS with one TDM; after a workgroup
+              barrier every lane sums its 16 B out of LDS.
+    Both sum in rank order, fp32: the same bits.
+    max_iters > 0 (tests): a wait traps after that many polls instead of hanging.
     stamps (diagnostics): thread 0 of every workgroup records when it starts, has
-    signalled, has polled, has acquired, has its loads back and has its stores
-    done into ts[phase % STAMP_SLOTS, t]; the waits it adds for that cost a little."""
+    signalled, has polled, has acquired, has its loads back (tdm: past the
+    barrier, every row in LDS) and has its stores done into ts[phase %
+    STAMP_SLOTS, t]; the waits it adds for that cost a little. Under "tdm" thread
+    0's poll and acquire are wave 0's, i.e. rank 0's row's."""
     UNITS = hidden // 8  # 8 bf16 (16 B) per lane per step
     STEPS = ceildiv(UNITS, BLOCK)
     ROW_BYTES = hidden * 2
-    assert world <= WAVE and hidden % 8 == 0
+    assert world <= WAVE and hidden % 8 == 0 and read in ("vgpr", "tdm")
+    # TDM: one 1 x hidden bf16 tile per row; rows start on 128 B (y's rows do:
+    # the region is 256 B aligned and ROW_BYTES a multiple of 128).
+    # A wave per source rank.
+    assert read != "tdm" or (
+        hidden <= TDM.TDM_MAX_DIM and ROW_BYTES % 128 == 0 and world <= BLOCK // WAVE
+    )
 
     @flyc.kernel(
-        name=f"naive_moe_combine_pull_w{world}_t{max_tokens}_h{hidden}_k{topk}",
+        name=f"naive_moe_combine_pull_w{world}_t{max_tokens}_h{hidden}_k{topk}"
+        + ("_tdm" if read == "tdm" else ""),
         known_block_size=[BLOCK, 1, 1],
     )
     def kernel(
@@ -424,47 +454,95 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
 
         ids_t = ptr_buf_tensor(topk_ids)
         ids = [fx.Int32(ids_t[t * topk + k]) for k in range_constexpr(topk)]
-        # Row rank * max_tokens + t of every rank's y. A rank the token did not go
-        # to reads this rank's own row instead (local, no wait) and adds 0, as
-        # reduce selects 0 for it. The peer table is static: read before the wait.
         used = [went_to(ids, p, experts_per_rank) for p in range_constexpr(world)]
         row = (fx.Int64(rank) * max_tokens + fx.Int64(t)) * ROW_BYTES
-        bases = [
-            peer_base(peers, used[p].select(fx.Int32(p), rank)) + off_y + row
-            for p in range_constexpr(world)
-        ]
 
-        # 2. Every wave waits for the other ranks the token went to (a lane per
-        # rank), then acquires for its own reads below. This rank's y needs no
-        # wait: gather_reduce ran before on this stream.
-        lane = tid % WAVE
-        if (lane < world) & (lane != rank) & went_to(ids, lane, experts_per_rank):
-            comm_ops.spin_until_ge_i64(
-                peer_base(peers, rank) + off_ready + fx.Int64(lane) * 8, now,
-                max_iters=max_iters,
-            )  # fmt: skip
-        if const_expr(stamps):
-            s_poll = steady_now()
-        comm_ops.fence_system_acquire()
-        if const_expr(stamps):
-            s_wait = steady_now()
-
-        # 3. Every load issued before the first add: one cross-GPU round trip.
-        vals = []  # [step][rank]
-        for i in range_constexpr(STEPS):
+        def unit(i):
+            """Lane's 16 B unit of the row at step i (lanes past the row: unit 0)."""
             u = tid + i * BLOCK
             if const_expr((i + 1) * BLOCK > UNITS):
-                u = (u < UNITS).select(u, 0)  # lanes past the row read unit 0
-            vals.append(
-                [Vec(global_load(bases[p] + fx.Int64(u) * 16, fx.Int16, 8))
+                u = (u < UNITS).select(u, 0)
+            return u
+
+        if const_expr(read == "tdm"):
+            # 2. Wave p < world pulls rank p's row of the token, if the token went
+            # there, with one TDM into LDS slot p: it waits for p's ready signal
+            # (not for its own rank's: gather_reduce ran before on this stream),
+            # acquires, then issues. The other waves only sum. The peer table is
+            # static: read before the wait.
+            smem = fx.SharedAllocator(static=False)
+            tiles_ptr = smem.allocate(world * ROW_BYTES, 128)._ptr
+            tiles = fx.Int32(
+                arith.index_cast(T.i32, fx.index_cast(T.index, fx.ptrtoint(tiles_ptr)))
+            )
+            wave = fx.Int32(readfirstlane(T.i32, fx.Int32(tid // WAVE).ir_value()))
+            src = (wave < world).select(wave, rank)
+            pull = (wave < world) & went_to(ids, src, experts_per_rank)
+            remote = pull & (src != rank)
+            src_row = peer_base(peers, src) + off_y + row
+            row_tile = TDM.tdm_group1(hidden, 1, 2)
+            if remote & (tid % WAVE == 0):
+                comm_ops.spin_until_ge_i64(
+                    peer_base(peers, rank) + off_ready + fx.Int64(src) * 8, now,
+                    max_iters=max_iters,
+                )  # fmt: skip
+            if const_expr(stamps):
+                s_poll = steady_now()
+            if remote:
+                comm_ops.fence_system_acquire()
+            if const_expr(stamps):
+                s_wait = steady_now()
+            if pull:
+                TDM.tdm_load(TDM.tdm_group0(tiles + src * ROW_BYTES, src_row), row_tile)
+            TDM.tdm_wait(0)
+            # Every row this workgroup pulled is in LDS. A slot of a rank the token
+            # did not go to stays unwritten; the sum selects 0 for it.
+            gpu.barrier()
+            if const_expr(stamps):
+                s_load = steady_now()
+            # 3. vals[step][rank] out of LDS
+            vals = [
+                [Vec(lds_load(tiles + p * ROW_BYTES + unit(i) * 16, fx.Int16, 8))
                  for p in range_constexpr(world)]
-            )  # fmt: skip
-        # Without it the scheduler issues the last step's loads only after the
-        # first steps' adds, behind a wait for all of them (ISA: s_wait_loadcnt 0x0).
-        rocdl.sched_barrier(0)
-        if const_expr(stamps):
-            fx.rocdl.s_wait_loadcnt(0)
-            s_load = steady_now()
+                for i in range_constexpr(STEPS)
+            ]  # fmt: skip
+        else:
+            # Row rank * max_tokens + t of every rank's y. A rank the token did not
+            # go to reads this rank's own row instead (local, no wait) and adds 0,
+            # as reduce selects 0 for it. The peer table is static: read before
+            # the wait.
+            bases = [
+                peer_base(peers, used[p].select(fx.Int32(p), rank)) + off_y + row
+                for p in range_constexpr(world)
+            ]
+
+            # 2. Every wave waits for the other ranks the token went to (a lane per
+            # rank), then acquires for its own reads below. This rank's y needs no
+            # wait: gather_reduce ran before on this stream.
+            lane = tid % WAVE
+            if (lane < world) & (lane != rank) & went_to(ids, lane, experts_per_rank):
+                comm_ops.spin_until_ge_i64(
+                    peer_base(peers, rank) + off_ready + fx.Int64(lane) * 8, now,
+                    max_iters=max_iters,
+                )  # fmt: skip
+            if const_expr(stamps):
+                s_poll = steady_now()
+            comm_ops.fence_system_acquire()
+            if const_expr(stamps):
+                s_wait = steady_now()
+
+            # 3. Every load issued before the first add: one cross-GPU round trip.
+            vals = [
+                [Vec(global_load(bases[p] + fx.Int64(unit(i)) * 16, fx.Int16, 8))
+                 for p in range_constexpr(world)]
+                for i in range_constexpr(STEPS)
+            ]  # fmt: skip
+            # Without it the scheduler issues the last step's loads only after the
+            # first steps' adds, behind a wait for all of them (ISA: s_wait_loadcnt 0x0).
+            rocdl.sched_barrier(0)
+            if const_expr(stamps):
+                fx.rocdl.s_wait_loadcnt(0)
+                s_load = steady_now()
 
         # 4. Sum in rank order, fp32, as reduce does: bitwise its result.
         out_row = fx.Int64(fx.ptrtoint(out)) + fx.Int64(t) * ROW_BYTES
@@ -577,22 +655,22 @@ def reduce(comb, topk_ids, out, *, experts_per_rank):
 
 def combine_pull(
     peers, layout, phase, topk_ids, out, *, rank, max_tokens, experts_per_rank, max_iters=0,
-    stamps=None,
+    stamps=None, read="vgpr",
 ):
     """combine + barrier + reduce in one kernel: out[t] = sum, over the ranks p
     token t went to, of row rank * max_tokens + t of p's y region, fp32 in rank
     order, after telling every rank this rank's y is ready. phase [1] int64 is
     the barrier's counter (read, not advanced: the barrier after the dispatch
     already advanced it this layer). stamps: None, or a [STAMP_SLOTS, max_tokens,
-    STAMP_FIELDS] int64 tensor for build_combine_pull's diagnostics. Returns
-    out[:tokens]."""
+    STAMP_FIELDS] int64 tensor for build_combine_pull's diagnostics. read: "vgpr"
+    or "tdm", see build_combine_pull. Returns out[:tokens]."""
     world, (tokens, topk), hidden = peers.numel(), topk_ids.shape, out.shape[1]
     # Workgroup 0 sends this rank's ready: an empty grid would hang the peers.
     assert tokens > 0, "combine_pull needs at least one token"
     off = layout.offsets
     _run_compiled(
         build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters,
-                           stamps is not None),
+                           stamps is not None, read),
         ptr_arg(peers), off["y"], off["ready"], ptr_arg(phase),
         ptr_arg(topk_ids.contiguous()), ptr_arg(out), rank,
         ptr_arg(peers if stamps is None else stamps), tokens, current_stream_arg(),

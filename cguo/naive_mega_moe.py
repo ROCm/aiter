@@ -14,6 +14,8 @@ NAIVE_MEGA_COMBINE=push (read at construction) combines as step 3 first did
 instead: combine (each recv row's result pushed back to its source rank) ->
 barrier -> reduce (per token, the sum over the ranks it went to). Both sum the
 same rows in the same order, so the two give the same bits.
+NAIVE_PULL_READ=tdm (read at construction): combine_pull moves each row with one
+TDM into LDS instead of per-lane global loads; the same bits again.
 
 The recv rows keep mori's token-major layout, so the expert compute is the one
 the mori recipe of steps 0-2 ran:
@@ -253,6 +255,11 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         self.combine_mode = os.environ.get("NAIVE_MEGA_COMBINE", "pull")
         if self.combine_mode not in ("pull", "push"):
             raise ValueError(f"NAIVE_MEGA_COMBINE={self.combine_mode!r}: pull or push")
+        # NAIVE_PULL_READ=tdm: combine_pull moves each row with one TDM into LDS
+        # instead of per-lane global loads (vgpr); the same bits either way
+        self.pull_read = os.environ.get("NAIVE_PULL_READ", "vgpr")
+        if self.pull_read not in ("vgpr", "tdm"):
+            raise ValueError(f"NAIVE_PULL_READ={self.pull_read!r}: vgpr or tdm")
         g = geometry
         world, tokens, hidden, topk = g.world_size, g.max_tokens_per_rank, g.model_dim, g.topk
         rows = world * tokens  # recv rows
@@ -353,7 +360,7 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         if self.combine_mode == "pull":
             return combine_pull(
                 self.peers, self.layout, self._phase, topk_ids, self._out, rank=rank,
-                stamps=self._stamps, **exp,
+                stamps=self._stamps, read=self.pull_read, **exp,
             )  # fmt: skip
         combine(self.peers, self.layout, self._recv[2], self._expert_out, rank=rank, **exp)
         barrier(self.peers, self.layout, self._phase, rank)

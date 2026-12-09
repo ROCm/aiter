@@ -12,8 +12,9 @@ and weights of token t (-1 ids past s's token count) and, when one of those ids
 is on that rank, its fp4 / e8m0 row. Combine + reduce: with random rows standing
 in for the expert results (in each rank's y region), every token must get the sum
 of its rows on the ranks it went to, exactly (fp32 in rank order, then bf16).
-Combine_pull: the same rows, bitwise combine + reduce's result, and every rank's
-ready slot must hold every rank's phase afterwards. The ranks launch one after
+Combine_pull, in both read modes (vgpr, tdm): the same rows, bitwise combine +
+reduce's result, and every rank's ready slot must hold every rank's phase
+afterwards. The ranks launch one after
 another, so the host fills in the ready signals of the ranks that have not run
 yet (a missing one traps after max_iters polls instead of hanging). Each case
 runs twice, the second time with fewer tokens and the next phase, so a stale row
@@ -40,6 +41,7 @@ from naive_moe_p2p import (
 
 HIDDEN, EPR, TOPK, WORLD = 5120, 97, 7, 4
 MAX_ITERS = 1 << 20  # polls before a missing ready signal traps
+READS = ("vgpr", "tdm")  # combine_pull read modes
 
 
 def run_case(max_tokens, live, seed):
@@ -111,41 +113,44 @@ def run_case(max_tokens, live, seed):
             if not y[n:].isnan().all():
                 errors.append(f"call {call}: rank {s}'s rows past its tokens were written")
 
-        # the same sums, pulled: phase is the barrier counter after this layer's
-        # dispatch barrier (2 on the first layer)
-        phase = 2 + call
-        for s in range(WORLD):
-            n = ids[s].shape[0]
-            readys[s][s + 1 :] = phase  # the ranks after s have not signalled yet
-            y = torch.full((max_tokens, HIDDEN), float("nan"), dtype=torch.bfloat16, device=dev)
-            ph = torch.full((1,), phase, dtype=torch.int64, device=dev)
-            # the second call also records the diagnostic stamps
-            st = None
-            if call == 1:
-                st = torch.zeros(STAMP_SLOTS, max_tokens, STAMP_FIELDS, dtype=torch.int64, device=dev)
-            got = combine_pull(
-                peers, lay, ph, ids[s], y, rank=s, max_iters=MAX_ITERS, stamps=st, **kw
-            )
-            torch.cuda.synchronize()
-            if st is not None:
-                row = st[phase % STAMP_SLOTS, :n]
-                mask = sum(
-                    ((ids[s] >= p * EPR) & (ids[s] < (p + 1) * EPR)).any(dim=1).long() << p
-                    for p in range(WORLD)
+        # the same sums, pulled, once per read mode: phase is the barrier counter
+        # after this layer's dispatch barrier; every pass takes the next one, so a
+        # pass cannot get through on a ready signal of the pass before
+        for r, read in enumerate(READS):
+            phase = 2 + len(READS) * call + r
+            for s in range(WORLD):
+                n = ids[s].shape[0]
+                readys[s][s + 1 :] = phase  # the ranks after s have not signalled yet
+                y = torch.full((max_tokens, HIDDEN), float("nan"), dtype=torch.bfloat16, device=dev)
+                ph = torch.full((1,), phase, dtype=torch.int64, device=dev)
+                # the second call also records the diagnostic stamps
+                st = None
+                if call == 1:
+                    st = torch.zeros(STAMP_SLOTS, max_tokens, STAMP_FIELDS, dtype=torch.int64, device=dev)
+                got = combine_pull(
+                    peers, lay, ph, ids[s], y, rank=s, max_iters=MAX_ITERS, stamps=st, read=read,
+                    **kw,
                 )
-                if not ((row[:, 1:6] >= row[:, 0:5]).all() and (row[:, 6] == phase).all()
-                        and (row[:, 7] == s).all() and (row[:, 0] > 0).all()
-                        and torch.equal(row[:, 8], mask)):  # fmt: skip
-                    errors.append(f"call {call}: rank {s}'s stamps are off")
-            if not torch.equal(got, pushed[s]):
-                errors.append(f"call {call}: rank {s}'s pulled rows differ from the pushed ones")
-            if not y[n:].isnan().all():
-                errors.append(f"call {call}: rank {s}'s pulled rows past its tokens were written")
-            if ph.item() != phase:
-                errors.append(f"call {call}: rank {s}'s pull changed the phase")
-        for q in range(WORLD):
-            if not (readys[q] == phase).all():
-                errors.append(f"call {call}: rank {q}'s ready slots {readys[q].tolist()}, not {phase}")
+                torch.cuda.synchronize()
+                if st is not None:
+                    row = st[phase % STAMP_SLOTS, :n]
+                    mask = sum(
+                        ((ids[s] >= p * EPR) & (ids[s] < (p + 1) * EPR)).any(dim=1).long() << p
+                        for p in range(WORLD)
+                    )
+                    if not ((row[:, 1:6] >= row[:, 0:5]).all() and (row[:, 6] == phase).all()
+                            and (row[:, 7] == s).all() and (row[:, 0] > 0).all()
+                            and torch.equal(row[:, 8], mask)):  # fmt: skip
+                        errors.append(f"call {call} {read}: rank {s}'s stamps are off")
+                if not torch.equal(got, pushed[s]):
+                    errors.append(f"call {call} {read}: rank {s}'s pulled rows differ from the pushed ones")
+                if not y[n:].isnan().all():
+                    errors.append(f"call {call} {read}: rank {s}'s pulled rows past its tokens were written")
+                if ph.item() != phase:
+                    errors.append(f"call {call} {read}: rank {s}'s pull changed the phase")
+            for q in range(WORLD):
+                if not (readys[q] == phase).all():
+                    errors.append(f"call {call} {read}: rank {q}'s ready slots {readys[q].tolist()}, not {phase}")
 
     ok = not errors
     print(
