@@ -2140,7 +2140,8 @@ def test_r1_v3_routed_calls_never_stage(quant):
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 def test_r1_v3_large_m_configs(quant):
     """EP8 R1 / V3 large-input kernels (both quants) take the EP8 hidden-7168 tune with the xcd_n schedule at every
-    capacity and the 128-row GEMM2 units, each bucket the config the capacity of 16384 launches there (MAX_MTPR_CLASS
+    capacity, the 128-row GEMM2 units, K-half-major GEMM1 K-steps (khalf_pipe) and the leaner epilogues
+    (epi_lean bit 4, epi_vec), each bucket the config the capacity of 16384 launches there (MAX_MTPR_CLASS
     included: with unit128 GEMM2 skip_pad fits there); every bucket of a capacity keeps the runtime knobs.
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
@@ -2153,6 +2154,8 @@ def test_r1_v3_large_m_configs(quant):
             k2 = config.fused_stage2
             assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
             assert k2.unit128_a_look == 1, (mtpr, bucket)
+            assert config.fused_stage1.khalf_pipe, (mtpr, bucket)
+            assert config.fused_stage1.epi_lean & 16 and k2.epi_vec, (mtpr, bucket)
             assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
             tuned = select_fused_config(
                 min(bucket, 16384), 16384, quant=quant, **R1_V3_SHAPE

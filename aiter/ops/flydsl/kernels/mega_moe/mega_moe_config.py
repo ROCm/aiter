@@ -3243,11 +3243,16 @@ _DRAFT_LARGE_TUNE_LAYOUTS = {
 # (850 -> 931 us).
 EP2_DRAFT_BIG_TOKENS = 3072
 # Per-bucket small-input knobs of EP8 DeepSeek-R1 / V3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
-# (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. en_order 7 from 16 tokens: an expert's m-tiles read
-# each weight tile together. Only the unit order changes, so the outputs are those of the tune without it, bit for
-# bit, and ranks of a launch may pick different buckets.
+# (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local (unit order, store and
+# reducer schedule, GEMM1 pair units, GEMM2 stealing), so the outputs are those of the tune without the table, bit
+# for bit, and ranks of a launch may pick different buckets.
+#   - en_order 7 from 16 tokens: an expert's m-tiles read each weight tile together.
+#   - 256 / 512 tokens: V4-Pro's hot-expert knobs (n_major 2 with the flat FP8 combine loads and wide FP8 stores).
+#   - 512 tokens: V4-Pro's 512 bucket (g1_pair, n_major_halves, g2_steal, 512 hot reducers, early GEMM2 CTAs).
 _R1_EP8_SMALL_KNOBS = {
-    bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128, 256, 512)
+    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
+    256: _EP8_SMALL_HOT,
+    512: _V4_PRO_EP8_SMALL_KNOBS[512],
 }
 
 
@@ -3256,6 +3261,17 @@ def _tune_r1_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     V4.1-Flash tune (as EP8 Kimi-K2.6, one 64-expert wave) with _R1_EP8_SMALL_KNOBS."""
     config = _tune_v41_flash_ep8_small(config, bucket)
     return _with_bucket_knobs(config, _R1_EP8_SMALL_KNOBS.get(bucket))
+
+
+def _tune_r1_ep8_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
+    """EP8 DeepSeek-R1 / V3 large-input kernel (32 experts a rank, top-8, 7168x2048), A8W4 and A4W4, every
+    capacity: the EP8 hidden-7168 tune (Kimi-K2.6's dims and top-8) with K-half-major GEMM1 K-steps (khalf_pipe, as
+    the V4-Pro A8W4 GEMM1), the leaner GEMM1 quantize pass and the GEMM2 epilogue's per-unit row decode
+    (_epi_tight); the outputs are those of the tune without them, bit for bit.
+    """
+    config = _tune_ep8_h7168_large(config, expert_waves)
+    config = replace(config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True))
+    return _epi_tight(config, True)
 
 
 @cache
@@ -3290,7 +3306,7 @@ def _fused_config(
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
         elif layout == R1_EP8_LAYOUT:
-            return _tune_ep8_h7168_large(config, expert_waves)
+            return _tune_r1_ep8_large(config, expert_waves)
         if layout in _V4_PRO_LARGE_TUNED_LAYOUTS:
             # Both quants: the EP8 V4-Pro tune (its indexed payload: one row a token and destination).
             config = _tune_v4_pro_large(config, bucket)
