@@ -131,8 +131,18 @@ RANKING = (
                 legacy="FlyDSL per_Token fp8 untuned default",
                 untuned_only=True,
             ),
-            # No 1-stage kernel (Gelu with doweight_stage1): the pair takes every
-            # token count.
+            # No 1-stage kernel (Gelu with doweight_stage1): the default is the pair
+            # at every token count and inter_dim; it raises where it has no tiles.
+            Region(
+                when(
+                    pt_fp8_flydsl_default=True,
+                    fmoe_1stage=False,
+                    m__le=16,
+                    inter_dim_128=False,
+                ),
+                legacy="FlyDSL per_Token fp8 untuned default",
+                untuned_only=True,
+            ),
             Region(
                 when(pt_fp8_flydsl_default=True, fmoe_1stage=False, m__gt=16),
                 legacy="FlyDSL per_Token fp8 untuned default",

@@ -3014,9 +3014,8 @@ def _pt_fp8_flydsl_is_default(
 
     gfx950 with 256 CUs only, where the pair was measured against CK, and only the
     calls the default sends to the 2-stage path (``run_1stage`` is the default's
-    1-stage ASM choice). A tuned row and a caller ``block_size_M`` the
-    pair has no M tile for keep their route; bias and stage-2 scatter raise in
-    get_2stage_cfgs before this is asked. The pair applies
+    1-stage ASM choice). A tuned row keeps its route; bias and
+    stage-2 scatter raise in get_2stage_cfgs before this is asked. The pair applies
     a runtime swiglu_limit itself and, as CK, computes padded columns in full and
     reads w1 as separated gate / up whatever ``gate_mode`` says.
     """
@@ -3033,11 +3032,29 @@ def _pt_fp8_flydsl_is_default(
         and is_shuffled
     ):
         return False
-    # Stage 1 zero-pads K (model_dim) to its 256 tile; stage 2 writes model_dim
-    # in whole 128-column N tiles.
+    # A shape or a caller ``block_size_M`` the pair has no tile for raises in
+    # `_pt_fp8_require_tiles`; it is not handed to CK.
+    return True
+
+
+def _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M):
+    """Raise for a call the per_Token fp8 `_pt` pair has no tiles for.
+
+    Stage 1 zero-pads K (model_dim) to its 256 tile; stage 2 reads inter_dim in
+    whole 128-wide K tiles and writes model_dim in whole 128-column N tiles. A
+    caller ``block_size_M`` sizes the sort, so it has to be an M tile.
+    """
     if model_dim % 128 or inter_dim % 128:
-        return False
-    return block_size_M is None or int(block_size_M) in _PT_FP8_TILE_M
+        raise ValueError(
+            "fused_moe: per_Token fp8 2-stage on gfx950 needs model_dim and "
+            f"inter_dim multiples of 128, got model_dim={model_dim}, "
+            f"inter_dim={inter_dim}"
+        )
+    if block_size_M is not None and int(block_size_M) not in _PT_FP8_TILE_M:
+        raise ValueError(
+            "fused_moe: per_Token fp8 2-stage on gfx950 supports block_size_M "
+            f"{_PT_FP8_TILE_M}, got {block_size_M}"
+        )
 
 
 # Shapes (the tuned-row keys without the token count) whose untuned FlyDSL
@@ -4304,6 +4321,7 @@ def get_2stage_cfgs(
     ):
         # Untuned per_Token fp8 with few tokens: the FlyDSL `_pt` pair instead of
         # CK 2-stage. block_m is the pair's tile_m: it sizes moe_sorting.
+        _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M)
         kn1, kn2, _tile_m = _pt_fp8_untuned_kernels(
             token, topk, expert, model_dim, inter_dim, block_size_M
         )

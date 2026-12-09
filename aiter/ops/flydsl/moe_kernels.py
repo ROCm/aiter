@@ -2755,6 +2755,13 @@ def _flydsl_moe_stage2_impl(
         inter_dim = inter_dim * 2
 
     tile_k = resolve_flydsl_stage2_tile_k(inter_dim, tile_k)
+    if per_token and (inter_dim % tile_k or model_dim % tile_n):
+        # The kernel walks K and N in whole tiles; a tail would be dropped.
+        raise ValueError(
+            "per_token stage2 needs inter_dim a multiple of its K tile "
+            f"({tile_k}) and model_dim a multiple of its N tile ({tile_n}), got "
+            f"inter_dim={inter_dim}, model_dim={model_dim}"
+        )
 
     torch_out_dtype = torch.bfloat16 if out_dtype == "bf16" else torch.float16
 

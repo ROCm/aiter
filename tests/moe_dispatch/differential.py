@@ -174,9 +174,30 @@ def legacy_decline(path, key, declined=None):
             # named 2-stage branch", which `compare()` checks against the
             # golden record's own "error" field instead.
             return None
+        if legacy == "FlyDSL per_Token fp8 untuned default" and _pt_fp8_raises(
+            declined[0]
+        ):
+            # The default raises for a shape or block_size_M the `_pt` pair has
+            # no tiles for; compare() checks the golden record's "error".
+            return None
         # An unlisted branch matches no stage 1: compare() reports it.
         return reason, _LEGACY_2STAGE.get(legacy, ())
     return None
+
+
+def _pt_fp8_raises(problem) -> bool:
+    """Whether `aiter/fused_moe.py`'s `_pt_fp8_require_tiles` raises for `problem`."""
+    from aiter.fused_moe import _pt_fp8_require_tiles
+
+    try:
+        _pt_fp8_require_tiles(
+            problem.shape.model_dim,
+            problem.shape.inter_dim,
+            problem.extras.get("block_size_M"),
+        )
+    except ValueError:
+        return True
+    return False
 
 
 def _relu2_raises_not_ck(problem) -> bool:

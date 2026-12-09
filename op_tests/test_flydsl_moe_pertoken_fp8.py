@@ -254,3 +254,33 @@ def test_per_token_stage2_rejects_block_scales():
             sorted_weights=sorted_weights,
             per_token=True,
         )
+
+
+@pytest.mark.parametrize(
+    "model_dim,inter_dim,block_size_M,match",
+    [
+        (960, 512, None, "multiples of 128"),
+        (4096, 192, None, "multiples of 128"),
+        (4096, 512, 16, "block_size_M"),
+        (4096, 512, 256, "block_size_M"),
+    ],
+)
+def test_untuned_default_raises_without_tiles(
+    model_dim, inter_dim, block_size_M, match
+):
+    # These calls are not handed to CK: the default raises instead of dropping
+    # a K / N tail or sorting with a block the pair has no M tile for.
+    from aiter.fused_moe import _pt_fp8_require_tiles
+
+    with pytest.raises(ValueError, match=match):
+        _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M)
+
+
+@pytest.mark.parametrize(
+    "model_dim,inter_dim,block_size_M",
+    [(4096, 512, None), (896, 384, 64), (2048, 1024, 128)],
+)
+def test_untuned_default_accepts_tiled_shapes(model_dim, inter_dim, block_size_M):
+    from aiter.fused_moe import _pt_fp8_require_tiles
+
+    _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M)
