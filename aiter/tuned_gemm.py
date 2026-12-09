@@ -459,6 +459,21 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
+def _flydsl_kernel_bias(
+    bias: Tensor | None, inp_dtype: torch.dtype, otype: torch.dtype | None
+) -> Tensor | None:
+    """The bias that ``flydsl_gemm`` hands to a kernel that fuses one: a bias of
+    the input dtype at an output of the input dtype. Any other bias, None here,
+    is added after the GEMM."""
+    if (
+        bias is not None
+        and (otype is None or otype == inp_dtype)
+        and bias.dtype == inp_dtype
+    ):
+        return bias
+    return None
+
+
 def _small_m_row_rejects_layout(config, a, b, bias, out) -> bool:
     """Whether ``config`` is a small-M FlyDSL row whose kernels cannot read these operands."""
     kernels = _get_flydsl_gemm_kernels()
@@ -584,7 +599,7 @@ def _gemm_a16w16(
                 "solidx": 0,
             }
     if config["libtype"] == "flydsl" and _small_m_row_rejects_layout(
-        config, inp_view, B, bias, out
+        config, inp_view, B, _flydsl_kernel_bias(bias, inp_view.dtype, otype), out
     ):
         # A small-M row is chosen from shape and dtype alone, but its kernels
         # read only packed B / out and a row-major A: fall back, as for OPUS.
@@ -834,14 +849,7 @@ def flydsl_gemm(
         flydsl_gemm_kernels.RING_POLICY,
         flydsl_gemm_kernels.RING_SPLITK_POLICY,
     )  # no bias fusion, input-dtype output
-    fused_bias = None
-    if (
-        not skinny
-        and bias is not None
-        and (otype is None or otype == inp.dtype)
-        and bias.dtype == inp.dtype
-    ):
-        fused_bias = bias
+    fused_bias = None if skinny else _flydsl_kernel_bias(bias, inp.dtype, otype)
     if skinny or flydsl_config["policy"] in (
         "bs",
         *flydsl_gemm_kernels.SMALL_M_POLICIES,

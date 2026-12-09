@@ -441,6 +441,57 @@ def check_small_m_layout_fallback():
     ), f"strided B on the small-M row of {(m, n, k)}: {err:.2%} outside tolerance"
 
 
+def check_small_m_unfused_bias():
+    """A bias of another dtype than A is added after the GEMM, not by the kernel, so it must not move a small-M row to
+    torch. The shipped rows are all without bias, so a row with bias is made here from one of them.
+    """
+    from aiter import tuned_gemm
+
+    rows = _small_m_rows()
+    if not rows:
+        return
+    m, n, k, name = rows[0]
+    table = tuned_gemm.get_GEMM_A16W16_config_()
+    key = (get_gfx_runtime(), get_cu_num(), m, n, k, False)
+    base = next(
+        index
+        for index, row in table.items()
+        if index[:6] == key
+        and row["kernelName"] == name
+        and index[6] == index[7] == str(dtypes.bf16)
+    )
+    with_bias = (*base[:5], True, *base[6:])
+    table[with_bias] = table[base]
+    tuned_gemm.get_GEMM_A16W16_config.cache_clear()
+
+    def no_torch(*args, **kwargs):
+        raise AssertionError(f"{name} with an fp32 bias fell back to torch")
+
+    torch_entry = tuned_gemm.solMap["torch"]
+    tuned_gemm.solMap["torch"] = no_torch
+    try:
+        torch.manual_seed(SEED)
+        a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+        w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+        bias = torch.empty((n,), dtype=dtypes.fp32, device="cuda").uniform_(-1000, 1000)
+        y = tuned_gemm.tgemm.mm(a, w, bias=bias)
+    finally:
+        tuned_gemm.solMap["torch"] = torch_entry
+        del table[with_bias]
+        tuned_gemm.get_GEMM_A16W16_config.cache_clear()
+    # the output is bf16, so the sum is rounded to bf16 as the dispatcher returns it
+    ref = (run_torch(a, w, dtypes.bf16).float() + bias).to(dtypes.bf16).float()
+    atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+    err = checkAllclose(
+        ref,
+        y.float(),
+        rtol=rtol,
+        atol=atol,
+        msg="small-M row, fp32 bias after the GEMM",
+    )
+    assert err == 0, f"{name} with an fp32 bias: {err:.2%} outside tolerance"
+
+
 def check_small_m_bias_and_strided_a():
     """Bias and a column-slice A compile separate kernel variants: run both for each policy on a shipped config."""
     picked = {}
@@ -1766,6 +1817,7 @@ def _run_small_m_checks():
     check_small_m_exact_m()
     check_small_m_layout_fallback()
     check_small_m_bias_and_strided_a()
+    check_small_m_unfused_bias()
     check_small_m_aot_strided_a()
 
 
