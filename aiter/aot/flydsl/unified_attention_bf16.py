@@ -30,7 +30,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
+import os
 import sys
 
 from aiter.aot.flydsl import replay as _replay
@@ -45,13 +47,19 @@ SCAN_ARCHS = ("gfx950",)
 _CU_NUMS = (128, 256)
 _HEAD_DIM, _VALUE_DIM, _GQA = 192, 128, 16
 _SINK_DTYPES = ("f32", "bf16", "f16")
-_KV_DTYPES = ("bf16", "fp8")
+_KV_DTYPES = ("bf16", "fp8", "fp8_mfma")
+# "fp8_mfma" builds the AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA variant, which is a
+# distinct kernel. It is opt-in at run time, so it is not prebuilt by default:
+# a deployment that sets the flag must ask for it with ``--shape ...:fp8_mfma``,
+# or its first launch compiles.
+_DEFAULT_KV_DTYPES = ("bf16", "fp8")
+_FP8_MFMA_ENV = "AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA"
 # Geometries to pre-compile, per model: (page size, KV heads per rank, left
 # window or 0 for full attention, sink dtype or None, KV cache dtype).
 DEFAULT_SHAPES = {
     "mimo_v2": [
         (page, 1, window, sink, kv)
-        for kv in _KV_DTYPES
+        for kv in _DEFAULT_KV_DTYPES
         for page in (64, 128)
         for window, sink in ((0, None), (127, "f32"))
     ],
@@ -160,9 +168,31 @@ def _job_points(job: dict) -> tuple:
     )
 
 
+@contextlib.contextmanager
+def _fp8_mfma_env(enabled: bool):
+    """Set ``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA`` for one replay, then restore it.
+
+    The router reads the flag per call, so a job that builds the E4M3-MFMA
+    kernel has to set it around its own replay only; worker processes run jobs
+    of mixed ``kv`` in one interpreter.
+    """
+    if not enabled:
+        yield
+        return
+    previous = os.environ.get(_FP8_MFMA_ENV)
+    os.environ[_FP8_MFMA_ENV] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            del os.environ[_FP8_MFMA_ENV]
+        else:
+            os.environ[_FP8_MFMA_ENV] = previous
+
+
 def parse_shape(spec: str) -> tuple[int, int, int, str | None, str]:
     """``"page:kv_heads[:window[:sink[:kv]]]"`` -> ``(page, kv_heads, window,
-    sink, kv)``, ``kv`` "bf16" (default) or "fp8"."""
+    sink, kv)``, ``kv`` "bf16" (default), "fp8" or "fp8_mfma"."""
     parts = spec.strip().split(":")
     page, kv_heads = int(parts[0]), int(parts[1])
     window = int(parts[2]) if len(parts) > 2 else 0
@@ -208,7 +238,7 @@ def jobs_for_shape(
     name = (
         f"ua_bf16_cu{cu_num}_p{page}_hkv{kv_heads}_"
         f"{f'sw{window}' if window else 'full'}_{sink or 'nosink'}"
-        f"{'_kvfp8' if kv == 'fp8' else ''}"
+        f"{'_kv' + kv if kv != 'bf16' else ''}"
     )
     slices = []
     dense = _batches(kv_heads, dense=True, cu_num=cu_num)
@@ -287,28 +317,30 @@ def replay(job: dict) -> None:
             }[job["sink"]],
         )
     window = job["window"]
+    kv = job.get("kv", "bf16")
     kv_dtype, descale = torch.bfloat16, None
-    if job.get("kv", "bf16") == "fp8":
+    if kv != "bf16":
         kv_dtype, descale = torch.float8_e4m3fn, empty(1, dtype=torch.float32)
-    unified_attention_bf16.unified_attention_flydsl(
-        empty(num_tokens, heads, _HEAD_DIM),
-        empty(pages + 1, page, kv_heads, _HEAD_DIM, dtype=kv_dtype),
-        empty(pages + 1, page, kv_heads, _VALUE_DIM, dtype=kv_dtype),
-        empty(num_tokens, heads, _VALUE_DIM),
-        empty(num_seqs + 1, dtype=torch.int32),
-        max_q,
-        empty(num_seqs, dtype=torch.int32),
-        max_k,
-        job["scale"],
-        True,
-        (window, 0) if window else (-1, -1),
-        empty(num_seqs, pages, dtype=torch.int32),
-        0,
-        None,
-        descale,
-        descale,
-        sinks=sinks,
-    )
+    with _fp8_mfma_env(kv == "fp8_mfma"):
+        unified_attention_bf16.unified_attention_flydsl(
+            empty(num_tokens, heads, _HEAD_DIM),
+            empty(pages + 1, page, kv_heads, _HEAD_DIM, dtype=kv_dtype),
+            empty(pages + 1, page, kv_heads, _VALUE_DIM, dtype=kv_dtype),
+            empty(num_tokens, heads, _VALUE_DIM),
+            empty(num_seqs + 1, dtype=torch.int32),
+            max_q,
+            empty(num_seqs, dtype=torch.int32),
+            max_k,
+            job["scale"],
+            True,
+            (window, 0) if window else (-1, -1),
+            empty(num_seqs, pages, dtype=torch.int32),
+            0,
+            None,
+            descale,
+            descale,
+            sinks=sinks,
+        )
 
 
 def describe(job: dict) -> str:
@@ -354,8 +386,8 @@ def configure(parser: argparse.ArgumentParser) -> None:
         "--shape",
         action="append",
         default=[],
-        help="page:kv_heads[:window[:sink[:kv]]] (kv bf16 or fp8), repeatable; "
-        "replaces DEFAULT_SHAPES",
+        help="page:kv_heads[:window[:sink[:kv]]] (kv bf16, fp8 or fp8_mfma), "
+        "repeatable; replaces DEFAULT_SHAPES",
     )
     parser.add_argument(
         "--scale",

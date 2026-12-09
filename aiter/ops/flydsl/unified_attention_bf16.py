@@ -29,10 +29,11 @@ The optimized varlen specialization (``unified_attention_varlen``) covers
 BF16 or FP8 KV, page 128, one KV head, ``max_seqlen_k >= 4096``, a
 direct-output plan and 256 CUs. ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
 keeps the generic varlen kernel while leaving other FlyDSL routes enabled.
-With FP8 KV it widens K and V to BF16 (exact) unless
-``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA=1``, which runs E4M3 MFMAs on Q and P
-quantized to E4M3: faster than BF16 KV on MiMo prefill, at about 4% relative
-RMS error against the dequantized cache instead of 0.3%.
+With FP8 KV it widens K and V to BF16 (exact), about 0.96x the BF16 KV time at
+about 0.3% relative RMS error against the dequantized cache.
+``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA=1`` instead runs E4M3 MFMAs on Q and P
+quantized to E4M3: about 0.81x, at about 4% relative RMS error. The flag
+applies only to this specialization; the other routes always widen.
 
 Hardware: every route accepts any gfx950 device. Only full MI350X and MI355X
 devices have 256 CUs; MI350P and compute-partitioned devices take the generic

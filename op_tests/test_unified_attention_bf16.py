@@ -993,6 +993,35 @@ def test_aot_fp8_kv_shapes_get_their_own_jobs():
     assert kv_dtypes == {"bf16", "fp8"}
 
 
+def test_aot_fp8_mfma_is_requestable_but_not_prebuilt():
+    """The E4M3-MFMA kernel is a distinct build, so it needs its own jobs; it
+    stays out of DEFAULT_SHAPES because the variant is opt-in at run time."""
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    assert aot.parse_shape("128:1:0:none:fp8_mfma") == (128, 1, 0, None, "fp8_mfma")
+    assert "fp8_mfma" not in {s[4] for s in aot.DEFAULT_SHAPES["mimo_v2"]}
+    fp8 = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, 32, kv="fp8")
+    mfma = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, 32, kv="fp8_mfma")
+    assert len(mfma) == len(fp8)
+    assert {j["kernel_name"] for j in mfma}.isdisjoint(j["kernel_name"] for j in fp8)
+    assert all(j["kv"] == "fp8_mfma" for j in mfma)
+
+
+def test_fp8_mfma_flag_is_confined_to_the_optimized_route(monkeypatch, route_spy):
+    """The flag reaches only the optimized varlen specialization, so a shape
+    that takes another route keeps the exact widening whatever it is set to."""
+    q, k, v, out, cu, used, table = _inputs((300, 129, 4097, 64), 64)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    scales = {"k_descale": k_descale, "v_descale": v_descale}
+    exact = torch.empty_like(out)
+    _call(q, k8, v8, exact, cu, used, table, backend="flydsl", **scales)
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", "1")
+    _call(q, k8, v8, out, cu, used, table, backend="flydsl", **scales)
+    assert route_spy == ["uniform", "uniform"]
+    assert torch.equal(out, exact)
+    _check(out, _reference(q, k_ref, v_ref, used, table))
+
+
 def test_disabled_by_environment(monkeypatch, route_spy):
     monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL", "0")
     q, k, v, out, cu, used, table = _inputs((300, 129), 64)
