@@ -2317,6 +2317,7 @@ def _unified_attention_gluon_kernel_3d(
     XCD_REMAP: gl.constexpr = False,  # bool, spec decode: the query blocks of a seq on one XCD
     XCD_ROTATE: gl.constexpr = False,  # bool, decode of one query block a seq: its segments over all XCDs
     KV_CACHE_MOD: gl.constexpr = "",  # cache modifier of the K/V page TDM loads ("" = default policy)
+    EARLY_PREFETCH: gl.constexpr = False,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
@@ -2690,17 +2691,22 @@ def _unified_attention_gluon_kernel_3d(
         j_hbm, next_physical_block_idx = pgm.load_physical_block_idx_safe(
             j_hbm, block_tables_ptr_shifted, j_hbm_start, max_num_tiles_this_seg
         )
+        next_buffer_id = pgm.get_next_buffer_id(buffer_id)
+        _ew: gl.constexpr = (K_OPS + V_OPS) if EARLY_PREFETCH else 0
+        if EARLY_PREFETCH:
+            pgm.tdm_load_global_to_shared_k(physical_block_idx, buffer_id=next_buffer_id, cache_modifier=KV_CACHE_MOD)
+            pgm.tdm_load_global_to_shared_v(physical_block_idx, buffer_id=next_buffer_id, cache_modifier=KV_CACHE_MOD)
         if KV_CACHE_DTYPE == "nvfp4":
-            k = pgm.tdm_shared_load_k(wait_count=K_OPS - 1 + V_OPS, buffer_id=buffer_id)
+            k = pgm.tdm_shared_load_k(wait_count=K_OPS - 1 + V_OPS + _ew, buffer_id=buffer_id)
             k_scales = pgm.tdm_shared_load_k_scales(
-                wait_count=V_OPS, buffer_id=buffer_id
+                wait_count=V_OPS + _ew, buffer_id=buffer_id
             ).to(e4m3_dtype, bitcast=True)
         else:
-            k = pgm.tdm_shared_load_k(wait_count=V_OPS, buffer_id=buffer_id)
+            k = pgm.tdm_shared_load_k(wait_count=V_OPS + _ew, buffer_id=buffer_id)
             k_scales = None
-        next_buffer_id = pgm.get_next_buffer_id(buffer_id)
-        pgm.tdm_load_global_to_shared_k(physical_block_idx, buffer_id=next_buffer_id, cache_modifier=KV_CACHE_MOD)
-        pgm.tdm_load_global_to_shared_v(physical_block_idx, buffer_id=next_buffer_id, cache_modifier=KV_CACHE_MOD)
+        if not EARLY_PREFETCH:
+            pgm.tdm_load_global_to_shared_k(physical_block_idx, buffer_id=next_buffer_id, cache_modifier=KV_CACHE_MOD)
+            pgm.tdm_load_global_to_shared_v(physical_block_idx, buffer_id=next_buffer_id, cache_modifier=KV_CACHE_MOD)
 
         S = pgm.compute_qk(k, q_scales, k_scales)
         if cfg.USE_SOFTCAP:
