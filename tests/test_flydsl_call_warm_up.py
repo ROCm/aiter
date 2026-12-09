@@ -206,7 +206,8 @@ def test_only_a_warmed_up_call_is_held_to_strict_mode(entry, monkeypatch):
     ):
         monkeypatch.setattr(cw, "warm_up_call", lambda sig, on=False: outcome)
         state = cw._settle_call(_site(), args, {})
-        assert (state is not cw._NOT_WARMED_UP) is held, outcome
+        assert (state not in (cw._NOT_WARMED_UP, cw._FAILED)) is held, outcome
+        assert (state is cw._FAILED) is (outcome == aot_warm_up.FAILED)
         if held:
             assert state.entry == _TEST_ENTRY and state.m == 3
     monkeypatch.setenv("AITER_FLYDSL_AOT_WARM_UP", "0")
@@ -325,6 +326,14 @@ def test_the_outermost_entry_call_is_the_one_warmed_up(entry, monkeypatch):
     monkeypatch.setattr(cw, "warm_up_call", warm_up_call)
     outer(torch.empty(3, 8), w, torch.empty(3, 2))
     assert seen == [3, 2] and held[1].m == 2
+    # One whose replay failed: that of the call inside it would fail too.
+    del seen[:]
+    monkeypatch.setattr(
+        cw, "warm_up_call", lambda s, on=False: seen.append(s.m) or aot_warm_up.FAILED
+    )
+    outer(torch.empty(3, 8), w, torch.empty(3, 2))
+    assert seen == [3] and held[2] is None
+    del held[2]
     # A method of a warmed-up instance: the entry calls it makes come first.
     monkeypatch.setattr(cw, "warm_up_call", lambda sig, on=False: "warmed up")
     method = _sig(**_call(9))
@@ -909,15 +918,21 @@ def test_the_replay_bisects_where_the_kernels_change(monkeypatch):
         return {"m": m, "entries": [["c", kernel]], "kernels": []}
 
     named = {m: result(m) for m in (1, 64, 128, 512, 1024, 1 << 20)}
-    assert call_replay._pairs(named) == [(64, 128), (128, 512)]
+
+    # Also between the last M the runtime serves and the first it refuses:
+    # the kernels may change there (at 700 here).
+    def result(m, result=result):
+        if 700 <= m < 900:
+            return {"m": m, "entries": [["c", "d"]], "kernels": []}
+        return result(m)
+
+    assert call_replay._pairs(named) == [(64, 128), (128, 512), (512, 1024)]
     for low, high in call_replay._pairs(named):
         assert call_replay._bisect_pair(low, high, result, named)
-    assert {99, 100, 299, 300} <= set(named)
+    assert {99, 100, 299, 300, 699, 700, 899, 900} <= set(named)
     # Some tens of token counts; nothing between two M that request the
-    # same, nor past a refused one.
-    assert len(named) < 40 and not [
-        m for m in named if 512 < m < 1024 or 1024 < m < 1 << 20
-    ]
+    # same, nor between two refused ones.
+    assert len(named) < 60 and not [m for m in named if 1024 < m < 1 << 20]
 
     # Where the request follows the exact M, it stops.
     def exact(m):

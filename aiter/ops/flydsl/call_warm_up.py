@@ -967,9 +967,12 @@ class _Local(threading.local):
 
 
 _local = _Local()
-# What a frame's warm-up came to, once a launch asked: this, or the settled
-# signature of the call (None until a launch asks).
+# What a frame's warm-up came to, once a launch asked: one of these, or the
+# settled signature of the call (None until a launch asks). ``_FAILED``: its
+# replay failed, which that of a call it makes (the same call, an entry
+# further in) would too.
 _NOT_WARMED_UP = object()
+_FAILED = object()
 _CONSTRUCTOR = ("an instance", None, None)
 # What strict mode found, also where the error raised was caught on the way.
 _violations: list = []
@@ -1028,6 +1031,8 @@ def warm_up_launch(settle: bool = True):
             finally:
                 _local.busy = False
             frame[4] = state
+        if state is _FAILED:
+            return None
         if state is not _NOT_WARMED_UP:
             return state
     return None
@@ -1215,7 +1220,10 @@ def _warm_up(entry: Entry, signature: CallSignature) -> str | None:
                 f"launches build what they miss"
             )
         return aot_warm_up.SKIPPED
-    tables = _tables(entry)
+    # The tuned tables the entry reads, and a file the call itself names (a
+    # metadata config): the stamp holds their contents.
+    named = (s for _, s in signature.args if isinstance(s, str) and os.path.isfile(s))
+    tables = tuple(sorted({*_tables(entry), *map(os.path.abspath, named)}))
 
     def stamp_now():
         return aot_warm_up._stamp(
@@ -1413,6 +1421,8 @@ def _settle_call(site: tuple, args: tuple, kwargs: dict):
         logger.debug(f"FlyDSL AOT warm-up: no signature of a {name} call: {error}")
         return _NOT_WARMED_UP
     outcome = warm_up_call(signature, on=True)
+    if outcome == aot_warm_up.FAILED:
+        return _FAILED
     if outcome not in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
         # Not warmed up (off, skipped, no job, failed, COMPILE_ONLY): nothing
         # to hold its launches to in strict mode.
@@ -1446,7 +1456,7 @@ def replayed_entry(name: str):
                 except Exception as error:  # noqa: BLE001  it goes on without it
                     logger.debug(f"FlyDSL AOT warm-up of a {name} call: {error}")
                     signature = _NOT_WARMED_UP
-                if signature is _NOT_WARMED_UP:
+                if signature is _NOT_WARMED_UP or signature is _FAILED:
                     # Not warmed up: the entries it calls warm their own.
                     return fn(self, *args, **kwargs)
                 self._flydsl_call_signature = signature

@@ -414,12 +414,14 @@ _PAIR_POINTS = 1024
 
 
 def _pairs(named: dict) -> list:
-    """Each two neighbouring served M that request different kernels, with
-    M between them."""
-    served = sorted(m for m, r in named.items() if _identity(r) is not None)
+    """Each two neighbouring M that request different kernels, or of which
+    the runtime refuses one (the kernels may change between the last M it
+    serves and the first it refuses), with M between them."""
+    # (A call without a token count is named once, under None.)
+    told = sorted(m for m, r in named.items() if m is not None and not r.get("fatal"))
     return [
         (low, high)
-        for low, high in zip(served, served[1:])
+        for low, high in zip(told, told[1:])
         if high - low >= 2 and _identity(named[low]) != _identity(named[high])
     ]
 
@@ -589,6 +591,8 @@ def _replay(signature, entry, arch: str) -> bool:
         )
         named.update(_name_points(again))
         absent = _absent({m: named[m] for m in again})
+        # A naming worker that died here told nothing of what is on disk.
+        fatal += [named[m] for m in again if named[m].get("fatal")]
     for reason, count in refused.most_common(10):
         print(f"  [REFUSED] {count} token count(s): {reason}", flush=True)
     if capped:
