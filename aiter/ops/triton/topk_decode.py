@@ -18,6 +18,11 @@ BLOCKS = 256  # filter blocks of a launch to aim at (rows x blocks per row)
 NSL = 8192  # candidate slots of a row, shared out over its filter blocks
 RADIX_ROWS = 64  # more rows go to the one-block radix kernel (measured faster)
 
+FLY_MAX_LEN = 32768  # widest rows of the one-launch FlyDSL kernel (a workgroup a row)
+FLY_MIN_WIDTH = 6144  # narrower rows (past k) go to the radix kernel (measured faster)
+FLY_MAX_ROWS = 256
+FLY_RADIX_WIDTH = 8192  # more rows than RADIX_ROWS take FlyDSL only past this width (measured)
+_fly: dict = {}
 _scratch: dict = {}
 # outgrown scratch stays allocated: captured graphs keep its addresses
 _retired: list = []
@@ -45,7 +50,48 @@ def top_k_per_row_decode_gluon(
     if rows == 0:
         return indices
     if (
-        (rows > RADIX_ROWS or k > CAP // 4)
+        width <= FLY_MAX_LEN
+        and (width <= k or width > FLY_MIN_WIDTH)
+        and (rows <= RADIX_ROWS or width > FLY_RADIX_WIDTH)
+        and rows <= FLY_MAX_ROWS
+        and seq_lens.dtype == torch.int32
+        and width % 4 == 0
+        and logits.stride(0) % 4 == 0
+        and logits.data_ptr() % 16 == 0
+        and k & (k - 1) == 0
+        and 256 <= k <= 4096
+    ):
+        # one launch: a workgroup a row (FlyDSL)
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+        from aiter.ops.flydsl.kernels.topk.topk_decode_onewg import (
+            build_topk_decode_onewg,
+        )
+
+        has_vals = values is not None
+        if has_vals:
+            assert values.dtype == torch.float32 and values.stride(1) == 1
+        # a launcher a device: a compiled handle does not launch on another
+        ln = _fly.get((k, has_vals, logits.device))
+        if ln is None:
+            ln = _fly[(k, has_vals, logits.device)] = build_topk_decode_onewg(k, has_vals)
+        vv = values if has_vals else indices
+        _run_compiled(
+            ln,
+            logits.data_ptr(),
+            logits.stride(0),
+            seq_lens.data_ptr(),
+            next_n,
+            width,
+            indices.data_ptr(),
+            indices.stride(0),
+            vv.data_ptr(),
+            vv.stride(0),
+            rows,
+            torch.cuda.current_stream(),
+        )
+        return indices
+    if (
+        (rows > RADIX_ROWS or k > CAP // 4 or k < width <= FLY_MIN_WIDTH)
         and indices.shape[1] == k
         and indices.is_contiguous()
         and (values is None or (values.shape[1] == k and values.is_contiguous()))

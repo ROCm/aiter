@@ -42,11 +42,16 @@ def _logits(dist, rows, width, g):
     return x
 
 
-# one case a path: copy, one block, split rows (slots, overflow), k-th ties, exact passes, sorted rows
+# one case a path: FlyDSL one launch (sample, crowded waves, missed sample), copy, one block, split rows (slots, overflow), k-th ties, exact passes, sorted rows
 @pytest.mark.parametrize(
     "dist,rows,width,next_n",
     [
         ("random", 8, 6000, 1),
+        ("random", 8, 32768, 1),
+        ("random", 128, 20000, 1),
+        ("ascending", 8, 32768, 1),
+        ("all_equal", 8, 30000, 1),
+        ("nan_inf", 16, 20000, 4),
         ("random", 300, 30000, 1),
         ("random", 16, 200000, 1),
         ("random", 14, 1 << 20, 7),
