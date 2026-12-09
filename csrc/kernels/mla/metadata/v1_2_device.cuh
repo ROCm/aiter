@@ -188,15 +188,17 @@ __device__ bool mla_v12_plan_whole_rows(const MlaMetadataV1KernelParameter& para
     const int32_t tid         = threadIdx.x;
     const int32_t stride      = blockDim.x;
 
+    // Any thread that finds a batch that is not one KV block raises the flag, and
+    // every thread stops at its next pass once it sees it.
+    volatile int32_t* p_flag = p_lds_flag;
     if(tid == 0)
     {
-        *p_lds_flag = (num_batches < 1) ? 1 : 0;
+        *p_flag = (num_batches < 1) ? 1 : 0;
     }
     __syncthreads();
     // Indices past the last batch load the last batch again, so every load of a pass
     // is unconditional and in flight at once.
-    int32_t not_whole = 0;
-    for(int32_t base = tid; (base < num_batches) && !not_whole; base += stride * kUnroll)
+    for(int32_t base = tid; (base < num_batches) && (*p_flag == 0); base += stride * kUnroll)
     {
         int32_t lo[kUnroll], hi[kUnroll];
 #pragma unroll
@@ -206,19 +208,20 @@ __device__ bool mla_v12_plan_whole_rows(const MlaMetadataV1KernelParameter& para
             lo[u]             = p_kv[bid];
             hi[u]             = p_kv[bid + 1];
         }
+        bool not_whole = false;
 #pragma unroll
         for(int32_t u = 0; u < kUnroll; ++u)
         {
             const int32_t seqlen_kv = hi[u] - lo[u];
             not_whole |= (seqlen_kv < 1) || (seqlen_kv > params.kv_granularity);
         }
-    }
-    if(not_whole)
-    {
-        *p_lds_flag = 1;
+        if(not_whole)
+        {
+            *p_flag = 1;
+        }
     }
     __syncthreads();
-    if(*p_lds_flag != 0)
+    if(*p_flag != 0)
     {
         return false;
     }

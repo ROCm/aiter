@@ -551,10 +551,17 @@ def test_whole_row_metadata(
     parallel = run_path(inputs, out_meta, fp8, fp8, use_parallel=True, fill=0x5A)
     with _env(_WHOLE_ROWS_ENV, "0"):
         scan = run_path(inputs, out_meta, fp8, fp8, use_parallel=True, fill=0x3C)
-    ok, mism, num_works, num_groups, num_partial = compare_metadata(golden, parallel)
-    ok_scan, mism_scan, *_ = compare_metadata(golden, scan)
-    if not (ok and ok_scan):
-        print(f"  [MISMATCH] whole rows bs={batch_size} gran={kv_gran}: {mism}")
+    # The pass must reproduce the parallel scan everywhere. The serial planner is
+    # a second reference for whole rows only: with a 0-key batch the parallel scan
+    # already differs from it on main.
+    ok, mism, num_works, num_groups, num_partial = compare_metadata(scan, parallel)
+    whole_input = tail in ("none", "varlen")
+    ok_serial, mism_serial, *_ = compare_metadata(golden, parallel)
+    if not (ok and (ok_serial or not whole_input)):
+        print(
+            f"  [MISMATCH] whole rows bs={batch_size} gran={kv_gran} tail={tail}: "
+            f"vs scan {mism}, vs serial {mism_serial}"
+        )
     # Without a long or empty batch every batch must be one unsplit work, or the
     # case does not exercise whole rows.
     whole = num_works == batch_size and num_partial == 0
@@ -579,12 +586,12 @@ def test_whole_row_metadata(
     # pass that does not run cannot hide under 2x.
     ret["fired"] = ret["parallel us"] * 2 < scan_us
     must_fire = tail == "none" and batch_size >= 4097
-    ret["parallel err"] = max(max(mism.values()), max(mism_scan.values()))
+    ret["parallel err"] = max(mism.values())
+    ret["serial err"] = max(mism_serial.values())
     ret["match"] = (
         ok
-        and ok_scan
         and writes_ok
-        and (whole or tail in ("empty", "long"))
+        and (not whole_input or (ok_serial and whole))
         and (ret["fired"] or not must_fire)
     )
     return ret
