@@ -197,8 +197,14 @@ class FrozenMap(Mapping):
 class CallFacts:
     """What the legacy `fused_moe_2stages` reads on every call besides the dispatch key
     (`MoeProblem.call`). Its cached lookup does not read them, so neither does the
-    resolution: they fix how a resolved plan runs (`resolver.for_call`). The defaults
-    are those of an unset environment; v2 reads the environment once
+    resolution that logs: legacy's lines come from the problem without its facts. The
+    plan a call runs is the resolution of the problem with them, the facts its
+    segments' `Cap.facts` name (`LocalDispatch.call_plan`), as `resolver.for_call`
+    makes it for the call. A fact decides only whether a segment can run the call
+    (`Cap.facts`); it never enters the tuned tables, the dispatch key or the ranking
+    conditions, and the last structure of a ranking region needs none. A fact the
+    tuner would have to choose by belongs in the key, as a feature. The defaults are
+    those of an unset environment; v2 reads the environment once
     (`call_cache.environment()`, until `tuned.clear_cache()`), or on every call with
     AITER_MOEV2_ENV_READ=call.
 
@@ -210,6 +216,8 @@ class CallFacts:
     - `decode_inputs`: the activations and routing tensors are what the fused decode
       sort reads, and `hooks.disable_fused_decode_sort_quant` is off
       (`segments.sort.fused_decode_inputs`).
+    - `unsorted_routes`: the routing tensors are what a GEMM1 that routes the call
+      itself, a block per route, reads (`segments.sort.unsorted_routes_inputs`).
     """
 
     out_over_4gib: bool = False
@@ -218,6 +226,7 @@ class CallFacts:
     mxfp4_intermediate: bool = False
     opus_stage2_fp8: bool = True
     decode_inputs: bool = False
+    unsorted_routes: bool = False
 
 
 # `features`: optional inputs and modes a segment must declare to be chosen.

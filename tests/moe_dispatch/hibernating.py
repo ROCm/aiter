@@ -16,4 +16,9 @@ Golden snapshots: after an intended change to legacy MoE dispatch, run
 the PR.
 """
 
-TESTS: dict = {}
+TESTS: dict = {
+    # The frozen tuned tables (golden/inputs) predate the `_unsorted` rows.
+    "mxmoe.gemm1_unsorted": (
+        "tests/test_moev2_differential.py::test_an_unsorted_mxmoe_row_runs_as_legacy_does"
+    ),
+}

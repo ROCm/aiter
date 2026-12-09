@@ -15,6 +15,7 @@ aiter/moev2/README.md.
 """
 
 import functools
+from dataclasses import replace
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
@@ -24,12 +25,13 @@ from aiter.ops.flydsl.mxfp4_kname import (
     _parse_mxfp4_g1_kname,
     native_scale_layout_for,
     parse_flydsl_v2_gemm2_kernel,
+    parse_g2_kname_any,
 )
 
 from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
-from ..problem import ScaleSpec, scale_spec
+from ..problem import FrozenMap, ScaleSpec, scale_spec
 from .base import Cap, DefaultKernels, RowRejection, UntunedFallback
 from .defaults import BLOCK_SIZE_M
 from .flydsl import (
@@ -46,7 +48,7 @@ from .mxmoe import (
     _mxfp4_a4w4_stage2_fw,
     _mxmoe_gemm2_sort_block_m,
 )
-from .sort import AUX_SORT_OPUS
+from .sort import AUX_SORT_OPUS, Sorted, _sorted, unsorted_routes
 from .stage import Stage1, Stage2
 
 
@@ -843,6 +845,79 @@ class MxmoeGemm1Raw(MxmoeGemm1):
         return None
 
 
+class MxmoeGemm1Unsorted(MxmoeGemm1Raw):
+    """MXMOE stage 1 that also routes the call: a `_unsorted` kernel takes the topk ids
+    and weights unsorted, a sorting block per route, and writes the sort's outputs
+    with its intermediate, so no sort launches. It hands on that routing
+    ("route_blocks") as a side output for GEMM2.
+
+    The call's routing tensors must allow it (`CallFacts.unsorted_routes`), and the
+    row's GEMM2 must accumulate atomically into the zeroed output (`fits_row`); where
+    either fails, `mxmoe.gemm1_raw` runs the row after `sort.aux`. No expert
+    parallelism: both GEMM grids are sized for the routes of all experts."""
+
+    name = "mxmoe.gemm1_unsorted"
+    reach = "hibernating"
+    covers = (Op.SORT, Op.QUANT_INTER)
+
+    @property
+    def capabilities(self):
+        return tuple(
+            replace(
+                cap,
+                features=cap.features - {"ep_mask"},
+                facts=FrozenMap({"unsorted_routes": True}),
+            )
+            for cap in super().capabilities
+        )
+
+    def owns(self, kernel) -> bool:
+        if not super().owns(kernel):
+            return False
+        try:
+            return _parse_mxfp4_g1_kname(kernel.format())["unsorted"]
+        except (KeyError, ValueError):
+            return False
+
+    def fits_row(self, p, row) -> bool:
+        try:
+            return parse_g2_kname_any(row.get("kernelName2", ""))["atomic"]
+        except (KeyError, ValueError):
+            return False
+
+    def reads(self, p):
+        return (CALL_INPUT,)
+
+    def side_outputs(self, p, params):
+        return (Buf("sorted", None, "route_blocks", block_m=params.get("block_m")),)
+
+    def routing_args(self, run):
+        return {
+            "topk_weights": run.c["topk_weight"],
+            "sorted_weights_out": run.values["sorted"].weights,
+        }
+
+    def execute(self, run, params):
+        c = run.c
+        ids, weights, expert_ids, num_valid, moe_buf = unsorted_routes(
+            c["topk_ids"], c.model_dim, c.dtype, c["output"]
+        )
+        # `m_indices` is not read; set, it hands GEMM1 `moe_buf` to zero.
+        _sorted(
+            run,
+            Sorted(
+                ids,
+                weights,
+                expert_ids,
+                num_valid,
+                c["topk_ids"],
+                moe_buf,
+                m_indices=ids,
+            ),
+        )
+        super().execute(run, params)
+
+
 class MxmoeGemm2(Stage2):
     """MXMOE stage 2: a native `flydsl_mxmoe_g2_*` kernel or a layout GEMM2."""
 
@@ -865,7 +940,10 @@ class MxmoeGemm2(Stage2):
         )
 
     def reads(self, p):
-        return (Buf("sorted", None, "aux_sorted"), Buf("inter", None, "mxmoe_sorted"))
+        return (
+            Buf("sorted", None, frozenset({"aux_sorted", "route_blocks"})),
+            Buf("inter", None, "mxmoe_sorted"),
+        )
 
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))

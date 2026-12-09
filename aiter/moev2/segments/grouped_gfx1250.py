@@ -143,7 +143,7 @@ class GroupedGfx1250(Segment):
 
     def produces(self, p, params):
         if not self.p2p:
-            return Buf("routed_out", ScaleSpec(p.out_dtype))
+            return Buf("out", ScaleSpec(p.out_dtype))
         if params.combine == "mori":
             return Buf("routed_out", ScaleSpec(dtypes.bf16), layout=STAGED)
         return Buf("p2p_scatter", COMBINE_FORMATS[params.combine_wire])

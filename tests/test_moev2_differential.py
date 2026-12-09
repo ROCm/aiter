@@ -86,6 +86,26 @@ def test_whole_graph_gpu_case_only_runs_on_its_tuned_architecture():
     )
 
 
+def test_an_unsorted_mxmoe_row_runs_as_legacy_does():
+    """The GPU test of the hibernating `mxmoe.gemm1_unsorted`: the shipped tuned row
+    for this call names an `_unsorted` stage 1, which legacy launches without a sort."""
+    import torch
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import captured_logs, moev2_mode
+
+    import aiter.fused_moe as fm
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if not _path_supports_device("a4w4"):
+        pytest.skip("a4w4 does not support this GPU architecture")
+    case = (2, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4")
+    with moev2_mode("off"), captured_logs() as logs:
+        fm.fused_moe(**gpu_differential._make_call("a4w4", case))
+    assert any("_unsorted" in msg for _, msg in logs), logs
+    assert gpu_differential.run_case("a4w4", case) is None
+
+
 def _kernel(*args, **kwargs):
     pass
 

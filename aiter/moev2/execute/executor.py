@@ -23,6 +23,7 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import normalize_swiglu_limit
 
+from ..dispatch import call_cache
 from ..dispatch.plan import MoePlan
 from ..problem import CallFacts
 from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl
@@ -179,8 +180,9 @@ class Run:
     """One call's walk through its plan: what the segments' `execute` read and write.
 
     `values`: the boundary values by `Buf` kind, each replaced by the segment that
-    produces that kind: "sorted" (`segments.sort.Sorted`), "tokens" and "inter" (the
-    tensor and its scale, None unquantized), "out" (the result). `facts`: the
+    produces that kind, as its primary or a side output: "sorted"
+    (`segments.sort.Sorted`), "tokens" and "inter" (the tensor and its scale, None
+    unquantized), "out" (the result). `facts`: the
     `MoeProblem.call` the plan was made for. `after_sort`: what runs right after the
     sort (`LocalDispatch.relookup`), or None. `held`: launches kept until the run
     returns, so the buffers they bind live as long as in legacy, where they are locals
@@ -245,11 +247,34 @@ def run(c: Call, metadata, plan, q_dtype_a, facts=None, after_sort=None):
     state.block_size_M = None if block_size_M is None else int(block_size_M)
     for choice in plan.segments:
         choice.segment.check_call(state)
-    for choice in plan.segments:
+    check = call_cache.mode() == call_cache.CHECK
+    for i, choice in enumerate(plan.segments):
+        before = dict(state.values) if check else None
         choice.segment.execute(state, choice.params)
+        if check:
+            _check_written(plan, i, before, state.values, state.done)
         if state.done:
             break
     return _return_output(state.values["out"], state.c["output"])
+
+
+def _check_written(plan, i, before, after, done=False):
+    """Raise unless segment `i` of `plan` wrote exactly the `Buf` kinds the plan says
+    it hands on (`MoePlan.handed_on`; the last segment, the output), and the output
+    too where it ended the run (`done`). Plans without boundaries, built by hand, are
+    not checked."""
+    if len(plan.boundaries) != len(plan.segments) - 1:
+        return
+    last = i == len(plan.segments) - 1
+    declared = {"out"} if last else {b.kind for b in plan.handed_on(i)}
+    if done:
+        declared.add("out")
+    written = {k for k, v in after.items() if k not in before or before[k] is not v}
+    if written != declared:
+        raise AssertionError(
+            f"{plan.segments[i].segment.name} wrote {sorted(written)}; "
+            f"its plan hands on {sorted(declared)}"
+        )
 
 
 def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:

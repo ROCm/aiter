@@ -667,7 +667,9 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     (`_sorted_scale_defined`), and other sorted buffers at the routed rows (stage 1
     skips block padding). `[token, topk, inter]` buffers are compared at the slots in
     the sorted ids (stage 1 writes no others: not the slots of experts that are not
-    local, nor the repeats of an expert in one token's top-k), the fp8 rows and fp32
+    local, nor the repeats of an expert in one token's top-k), and under expert
+    parallelism `[token, ...]` buffers at the tokens with such a slot (stage 1 reads no
+    others, and the activation quant may leave them unwritten), the fp8 rows and fp32
     scales of the ASM 1x128 stage 1 buffer each in its own dtype (`_split_1x128_out`),
     and nothing for the output buffer, for the `out` argument of a stage 1 that writes a buffer of
     its own (`_own_stage1_buffer`), nor for the output of a split-K stage 1 (accumulated
@@ -782,9 +784,18 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         slots[ids & 0xFFFFFF, ids >> 24] = True
 
     def routed(t):
-        """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer."""
+        """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer, and
+        under expert parallelism at the tokens with such a slot if it is a
+        `[token, ...]` one."""
         if t.dim() == 3 and t.shape[:2] == topk_ids.shape and slots is not None:
             return _bits(t)[slots].view(t.dtype)
+        if (
+            expert_mask is not None
+            and slots is not None
+            and t.dim() == 2
+            and t.shape[0] == topk_ids.shape[0]
+        ):
+            return _bits(t)[slots.any(dim=1)].view(t.dtype)
         return t
 
     def spread(x, z):

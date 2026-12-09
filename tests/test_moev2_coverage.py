@@ -114,10 +114,13 @@ def test_each_reach_is_checked():
 
 
 def test_the_registered_segments_hold_their_reach():
+    sys.path.insert(0, str(_HERE))
+    from moe_dispatch import hibernating
+
     from aiter.moev2 import paths
 
     registered = paths.registered().values()
-    assert coverage.segment_errors(registered) == []
+    assert coverage.segment_errors(registered, tested=set(hibernating.TESTS)) == []
     ranked = coverage.ranked_segments()
     segments = {s.name: s for p in registered for s in p.segments}
     assert {"sort", "ck.gemm1", "flydsl_fhmoe.gemm2"} <= ranked

@@ -20,8 +20,8 @@ depends on the raw token count; memoized on its inputs and `ACTIVATION_ENV`), th
 and CU count, AITER_ONLINE_TUNE, AITER_MOE_EXPLAIN, a registered presort, legacy's
 grouped gfx1250 branch, the gfx942 a8w4 weight relayout tag (`w1` or `w1_scale`), and
 the call's `MoeProblem.call` (`local.call_facts`: the raw token count against the
-output size, four stage 2 environment variables, and the layout of the activations and
-routing tensors, `topk_weight` included).
+output size, four stage 2 environment variables, the layout of the activations and
+routing tensors, `topk_weight` included, and the route count against the experts).
 What the dispatch caches read on a miss (tuned tables, `overrides`) they already freeze
 until `tuned.clear_cache()`, which clears these caches too (through `paths.reload()`).
 The cache mode and the environment variables the signature and `local.call_facts` read

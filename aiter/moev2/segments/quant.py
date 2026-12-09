@@ -322,7 +322,11 @@ class QuantInter(Segment):
 
     def reads(self, p):
         # Any unquantized intermediate: `asm.stage1` writes bf16 even for fp16 outputs.
-        return (Buf("inter", None),)
+        return (
+            Buf("inter", None),
+            Buf("sorted", None, layout=None),
+            Buf("tokens", None, layout=None),
+        )
 
     def produces(self, p, params):
         return Buf("inter", p.act_in)
@@ -350,7 +354,7 @@ class QuantInter(Segment):
     def execute(self, run, params):
         c = run.c
         if c.quant_type == QuantType.per_1x32:
-            inter_from_stage1(run)
+            inter_from_stage1(run, run.values["tokens"][1])
             return
         a2, _ = run.values["inter"]
         run.values["inter"] = self.run(
@@ -365,14 +369,14 @@ class QuantInter(Segment):
         )
 
 
-def inter_from_stage1(run):
+def inter_from_stage1(run, a1_scale):
     """For `per_1x32`: GEMM2's input from stage 1's output, by legacy's branches,
-    whichever segment covers the intermediate quantization."""
+    whichever segment covers the intermediate quantization (`a1_scale`: GEMM1's
+    activation scale)."""
     c = run.c
     metadata = run.metadata
     token_num, topk, inter_dim = run.token_num, c.topk, c.inter_dim
     routing = run.values["sorted"]
-    _, a1_scale = run.values["tokens"]
     a2, a2_scale = run.values["inter"]
     if isinstance(a2, tuple) and (
         run.stage1_func is _mxfp4_a4w4_stage1_fw

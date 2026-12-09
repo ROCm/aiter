@@ -70,6 +70,11 @@ class Stage1(Segment):
         ones, `call_args` and the bias."""
         return {}
 
+    def routing_args(self, run) -> dict:
+        """For `per_1x32`: the arguments a stage 1 that writes the sort's outputs itself
+        takes ahead of all others."""
+        return {}
+
     def execute(self, run, params: Params) -> None:
         if run.c.quant_type == QuantType.per_1x32:
             self._execute_mxfp4(run)
@@ -139,10 +144,11 @@ class Stage1(Segment):
             ),
         )
         routing = run.values["sorted"]
-        if self.covers[0] == Op.QUANT_A1:
+        if self.covers[0] <= Op.QUANT_A1:
             # It quantizes the caller's activations itself.
-            run.values["tokens"] = (c["hidden_states"], None)
-        a1, a1_scale = run.values["tokens"]
+            a1, a1_scale = c["hidden_states"], None
+        else:
+            a1, a1_scale = run.values["tokens"]
         # The a16w4 FlyDSL stage 1 and the fused-quant stage 1 kernels allocate their
         # own output.
         is_a16w4_port = (
@@ -159,7 +165,7 @@ class Stage1(Segment):
             )
         )
         stage2 = run.plan.starting(Op.GEMM2)
-        extra_stage1_args = self.call_args(c)
+        extra_stage1_args = {**self.routing_args(run), **self.call_args(c)}
         extra_stage2_args = stage2.segment.call_args(c)
         if _needs_swiglu_bias_support(dtype, c.quant_type):
             if metadata.has_bias:
@@ -193,11 +199,11 @@ class Stage1(Segment):
         run.held.append(_stage1_call)
         run.values["inter"] = (_stage1_call(), c["a2_scale"])
         if self.covers[1] == Op.QUANT_INTER:
-            inter_from_stage1(run)
+            inter_from_stage1(run, a1_scale)
 
 
 class Stage2(Segment):
-    """A stage 2: writes into `run.values["out"]` (`launch`)."""
+    """A stage 2: hands on the output `launch` returns as `run.values["out"]`."""
 
     def stage2_args(self, run, params: Params) -> dict:
         """For `per_1x32`: the arguments this family's kernel takes beyond the standard
@@ -219,19 +225,21 @@ class Stage2(Segment):
                 )
             )
 
-    def launch(self, run, params: Params, args: tuple, kwargs: dict) -> None:
-        """Run the stage 2 kernel on `args` and `kwargs`."""
+    def launch(self, run, params: Params, args: tuple, kwargs: dict):
+        """Run the stage 2 kernel on `args` and `kwargs`; returns the output: the plan's
+        output buffer (`Sorted.out`), which `args` passes."""
         _stage2_call = functools.partial(run.metadata.stage2, *args, **kwargs)
         hooks.record_kernel("stage2", _stage2_call)
         run.held.append(_stage2_call)
         _stage2_call()
+        return run.values["sorted"].out
 
     def execute(self, run, params: Params) -> None:
         c = run.c
         w1, w2 = c["w1"], c["w2"]
         routing = run.values["sorted"]
         a2, a2_scale = run.values["inter"]
-        self.launch(
+        run.values["out"] = self.launch(
             run,
             params,
             (
@@ -241,7 +249,7 @@ class Stage2(Segment):
                 routing.ids,
                 routing.expert_ids,
                 routing.num_valid,
-                run.values["out"],
+                routing.out,
                 c.topk,
             ),
             dict(

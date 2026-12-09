@@ -19,7 +19,9 @@ from ..problem import ScaleSpec
 KINDS = ("tokens", "sorted", "inter", "routed_out", "p2p_scatter", "out")
 # How a boundary's rows and scales are arranged: "default", the kind's plain one;
 # "aux_sorted", the MXFP4 sort with its auxiliary outputs; "unsorted", the topk ids and
-# weights unsorted, for kernels that route themselves (`sort.flat`); "v2_sorted" and
+# weights unsorted, for kernels that route themselves (`sort.flat`); "route_blocks", a
+# sorting block per route, the topk ids as the block experts (`mxmoe.gemm1_unsorted`
+# writes it with its intermediate); "v2_sorted" and
 # "mxmoe_sorted", an intermediate in the FlyDSL v2 or the MXMOE stage 1 arrangement,
 # read by their stage 2; "token_major" and "expert_grouped", a dispatch's received
 # rows (the gfx1250 `BatchLayout`); "comb_staging", the gfx1250 combine's staging rows.
@@ -27,6 +29,7 @@ LAYOUTS = (
     "default",
     "aux_sorted",
     "unsorted",
+    "route_blocks",
     "v2_sorted",
     "mxmoe_sorted",
     "token_major",
@@ -37,8 +40,8 @@ LAYOUTS = (
 
 @dataclass(frozen=True)
 class Buf:
-    """A boundary between segments: what one produces (`Segment.produces`) and a
-    later one reads (`Segment.reads`)."""
+    """A boundary between segments: what one produces (`Segment.produces`, or
+    `Segment.side_outputs`) and a later one reads (`Segment.reads`)."""
 
     # fmt None: "sorted" (routing, not values), the caller's own hidden_states, or, in
     # `Segment.reads`, any format. In `Segment.reads` only, layout None: any layout; a

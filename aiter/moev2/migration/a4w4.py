@@ -37,6 +37,7 @@ from ..segments.mxfp4 import (
     FlydslLayoutGemm2Scatter,
     MxmoeGemm1,
     MxmoeGemm1Raw,
+    MxmoeGemm1Unsorted,
     MxmoeGemm2,
     mxfp4,
 )
@@ -58,6 +59,7 @@ SEGMENTS = (
     FlydslGemm1Layout(),
     MxmoeGemm1(),
     MxmoeGemm1Raw(),
+    MxmoeGemm1Unsorted(),
     QuantInter(),
     CkGemm2(),
     CktileGemm2(),

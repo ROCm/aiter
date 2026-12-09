@@ -429,4 +429,4 @@ class CommFusedStage2(Stage2):
         )
         hooks.record_kernel("stage2", _stage2_call)
         run.held.append(_stage2_call)
-        run.values["out"] = _stage2_call()
+        return _stage2_call()

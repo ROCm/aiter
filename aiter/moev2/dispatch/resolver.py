@@ -87,9 +87,11 @@ class Resolution:
 def feasible_plans(problem, segments):
     """`(plans, rejected)`: segment tuples covering the op chain, and `{name: reason}`.
 
-    In a plan, every `Buf` a segment reads matches the last one of that kind produced
-    before it. A segment that fits the chain but in no plan, because of its boundaries,
-    is in `rejected` with the first mismatch found.
+    In a plan, every `Buf` a segment reads matches the newest one of that kind handed
+    on before it, a primary or a side output. A segment that fits the chain but in no
+    plan, because of its boundaries, is in `rejected` with the first mismatch found.
+    A segment whose `Cap`s require call facts is feasible only for a problem whose
+    `call` has them.
     """
     ops = chain(problem)
     rejected = {}
@@ -101,7 +103,10 @@ def feasible_plans(problem, segments):
         else:
             rejected[segment.name] = reason
     reads = {s.name: s.reads(problem) for s in usable}
-    produced = {s.name: s.produces(problem, Params()) for s in usable}
+    produced = {
+        s.name: (s.produces(problem, Params()), *s.side_outputs(problem, Params()))
+        for s in usable
+    }
     mismatches = {}
     placed = set()
 
@@ -122,8 +127,8 @@ def feasible_plans(problem, segments):
             if reason is not None:
                 mismatches.setdefault(segment.name, reason)
                 continue
-            out = produced[segment.name]
-            for rest in walk(ops.index(end) + 1, {**last, out.kind: out}):
+            handed_on = {b.kind: b for b in produced[segment.name]}
+            for rest in walk(ops.index(end) + 1, {**last, **handed_on}):
                 placed.add(segment.name)
                 yield (segment,) + rest
 
@@ -324,8 +329,11 @@ def _silu_limit_1stage(problem) -> bool:
     )
 
 
-def match_row(plans, row):
-    """The plan structure that runs tuned `row`, or a decline reason (str)."""
+def match_row(problem, plans, row):
+    """The plan structure that runs tuned `row` for `problem`, or a decline reason
+    (str). Where several 2-stage structures run it, the one with the fewest segments:
+    a row naming a fused kernel asks for the fused path, and its unfused fallback runs
+    the row where the call cannot run the fused one."""
     if row.get("flat", AsmMoeMode.SORTED) == AsmMoeMode.POST_REDUCE:
         return "post-reduction tuned row"
     k1 = _owned_kernel(row.get("kernelName1", ""))
@@ -363,11 +371,20 @@ def match_row(plans, row):
     k2 = _owned_kernel(row.get("kernelName2", ""))
     if isinstance(k2, str):
         return k2
+    runs = []
     for structure in plans:
         gemm1 = [s for s in structure if _stage1(s)]
         gemm2 = [s for s in structure if s.covers[0] == Op.GEMM2]
-        if gemm1 and gemm2 and gemm1[0].owns(k1) and gemm2[0].owns(k2):
-            return structure
+        if (
+            gemm1
+            and gemm2
+            and gemm1[0].owns(k1)
+            and gemm2[0].owns(k2)
+            and all(s.fits_row(problem, row) for s in structure)
+        ):
+            runs.append(structure)
+    if runs:
+        return min(runs, key=len)
     return f"no segments run kernelName1={k1}, kernelName2={k2}"
 
 
@@ -385,6 +402,13 @@ def _one_stage(structure):
         (s for s in structure if s.covers[0] <= Op.GEMM1 and s.covers[1] >= Op.GEMM2),
         None,
     )
+
+
+def _handed_on(problem, choices):
+    """`(boundaries, side_outputs)` of a plan of `choices` (`MoePlan`)."""
+    boundaries = tuple(c.segment.produces(problem, c.params) for c in choices[:-1])
+    sides = tuple(c.segment.side_outputs(problem, c.params) for c in choices[:-1])
+    return boundaries, sides if any(sides) else ()
 
 
 def _one_stage_plan(
@@ -410,7 +434,7 @@ def _one_stage_plan(
         choices,
         source,
         Params(block_m=block_m, ksplit=ksplit),
-        tuple(c.segment.produces(problem, c.params) for c in choices[:-1]),
+        *_handed_on(problem, choices),
     )
     metadata = MOEMetadata(
         one_stage.build(problem, params),
@@ -463,7 +487,7 @@ def _two_stage_plan(
         tuple(choices),
         source,
         Params(block_m=block_m, ksplit=ksplit),
-        tuple(c.segment.produces(problem, c.params) for c in choices[:-1]),
+        *_handed_on(problem, choices),
     )
     stage1 = plan.covering(Op.GEMM1)
     stage2 = plan.starting(Op.GEMM2)
@@ -621,7 +645,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             cfg = None
         matched = None
         if cfg is not None:
-            matched = match_row(plans, cfg)
+            matched = match_row(problem, plans, cfg)
             if isinstance(matched, str):
                 return declined(matched)
     if matched is not None and len(matched) > 1:
@@ -822,9 +846,10 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
 
 
 def for_call(problem, resolution):
-    """The plan of `resolution` (of `problem` without its `call`, as legacy's cached
-    lookup is keyed) as a `per_1x32` 2-stage call of `problem` runs it: what legacy's
-    `_fused_moe_impl` decides on every call, from `problem.call` and the plan.
+    """The plan of `resolution` (of `problem` with the call facts its segments'
+    capabilities name, `LocalDispatch.call_plan`) as a `per_1x32` 2-stage call of
+    `problem` runs it: what legacy's `_fused_moe_impl` decides on every call, from
+    `problem.call` and the plan.
 
     - Plan parameter `route_reduce`: stage 2 writes a row per route and reduces them
       (its kernel's mode, AITER_FLYDSL_FORCE_REDUCE, AITER_FLYDSL_STAGE2_FP8, or an
@@ -890,9 +915,6 @@ def for_call(problem, resolution):
     names = tuple(c.segment.name for c in plan.segments[:2])
     if names != ("sort", "quant.a1"):
         raise AssertionError(f"the fused decode sort replaces {names}")
-    fused = SegmentChoice(SORT_QUANT_A1, Params())
-    return replace(
-        plan,
-        segments=(fused, *plan.segments[2:]),
-        boundaries=plan.boundaries[1:],
-    )
+    segments = (SegmentChoice(SORT_QUANT_A1, Params()), *plan.segments[2:])
+    boundaries, sides = _handed_on(problem, segments)
+    return replace(plan, segments=segments, boundaries=boundaries, side_outputs=sides)

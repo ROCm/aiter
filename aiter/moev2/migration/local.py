@@ -42,7 +42,7 @@ from ..segments.mxmoe import (
     _mxfp4_inline_sort_unsupported,
 )
 from ..segments.opus import _opus_stage2_fp8_enabled
-from ..segments.sort import fused_decode_inputs
+from ..segments.sort import fused_decode_inputs, unsorted_routes_inputs
 from ..shapes import get_inter_dim, get_padded_M
 
 # After sorting, fused_moe_2stages looks the key up again without these, on the
@@ -105,12 +105,15 @@ def call_facts(call) -> CallFacts:
     or `fhmoe_`, which have the same names)."""
     hidden_states, topk_ids = call["hidden_states"], call["topk_ids"]
     _, model_dim, _ = get_inter_dim(call["w1"].shape, call["w2"].shape)
+    expert_mask = call["expert_mask"]
+    global_experts = call["w1"].shape[0] if expert_mask is None else expert_mask.numel()
     return _call_facts(
         # `requires_flydsl_stage2_reduce` for 2-byte values, which legacy imports with
         # FlyDSL only once a FlyDSL stage 2 runs.
         topk_ids.shape[0] * model_dim * 2 > 0xFFFFFFFF,
         *call_cache.environment().stage2,
         fused_decode_inputs(hidden_states, topk_ids, call["topk_weight"]),
+        unsorted_routes_inputs(topk_ids, call["topk_weight"], global_experts),
     )
 
 
@@ -311,8 +314,8 @@ def key_args_supported(
 class _Decision:
     """`where`: the `dispatch` key; `dispatched`: its result; `fallbacks`: the
     `mxfp4_fallbacks`; `facts`: the call's `MoeProblem.call`; `derived`: its
-    `executor.derive`; `plan`: what the call runs where it takes no fallback, set at the
-    first run."""
+    `executor.derive`; `plan`: what the call runs where it takes no fallback, the plan
+    and its metadata (`call_plan`), set at the first run."""
 
     where: tuple
     q_dtype_a: object
@@ -359,6 +362,11 @@ class LocalDispatch:
         self.segments = tuple(segments)
         self.takes = takes
         self.fhmoe = fhmoe
+        # The call facts some segment's capabilities name: the only ones a call's plan
+        # is resolved with, so calls that differ in no other share a resolution.
+        self.fact_fields = frozenset(
+            fact for s in self.segments for cap in s.capabilities for fact in cap.facts
+        )
         self.peek = tuned.cached(maxsize=2048)(self._peek)
         self.resolve = tuned.cached(maxsize=2048)(self._resolve)
         self.relookup = tuned.cached(maxsize=2048)(self._relookup)
@@ -382,9 +390,20 @@ class LocalDispatch:
         return resolution
 
     def _call_plan(self, problem):
-        """The plan a call of `problem` runs: its resolution's (without
-        `problem.call`), as `resolver.for_call` makes it for the call."""
-        return resolver.for_call(problem, self.peek(replace(problem, call=CallFacts())))
+        """`(plan, metadata)` a call of `problem` runs: the resolution of `problem` with
+        the call facts `fact_fields` names, as `resolver.for_call` makes it for the
+        call. Legacy's lines come from the resolution without facts (`resolve`), which
+        names the same tuned row."""
+        facts = CallFacts(**{f: getattr(problem.call, f) for f in self.fact_fields})
+        with_facts = replace(problem, call=facts)
+        resolution = self.peek(with_facts)
+        if resolution is None:
+            resolver.resolve(with_facts, self.segments, emit_on_raise=False)  # raises
+        if resolution.plan is None:
+            raise RuntimeError(
+                f"the call facts {facts} leave no plan: {resolution.declined}"
+            )
+        return resolver.for_call(problem, resolution), resolution.metadata
 
     def _relookup(self, problem, token):
         """The second lookup, keyed on the `hidden_states` rows rather than `topk_ids`."""
@@ -517,14 +536,14 @@ class LocalDispatch:
                 f"FHMoE block_size_M={c.block_size_M} does not match the selected "
                 f"kernel block size {resolution.metadata.block_m}"
             )
-        plan = resolution.plan
+        plan, metadata = resolution.plan, resolution.metadata
         if problem is not None:
             if dispatched is primary and decision.plan is not None:
-                plan = decision.plan
+                plan, metadata = decision.plan
             else:
-                plan = self.call_plan(replace(problem, call=decision.facts))
+                plan, metadata = self.call_plan(replace(problem, call=decision.facts))
                 if dispatched is primary:
-                    decisions[slot] = replace(decision, plan=plan)
+                    decisions[slot] = replace(decision, plan=(plan, metadata))
         if stage2 is not None:
             if resolution.metadata.run_1stage:
                 raise RuntimeError("_stage2_override requires a two-stage MoE config")
@@ -537,7 +556,7 @@ class LocalDispatch:
             after_sort = functools.partial(self.relookup, problem, token)
         return executor.run(
             c,
-            resolution.metadata,
+            metadata,
             plan,
             q_dtype_a,
             facts=decision.facts,

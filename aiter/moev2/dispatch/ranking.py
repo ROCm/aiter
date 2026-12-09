@@ -493,9 +493,14 @@ def rankable(plans):
 
 
 def _shape_free(segment) -> bool:
-    """Feasibility comes only from `Cap`s, which have no shape condition."""
+    """Feasibility comes only from `Cap`s, which have no shape condition, and none
+    requires a call fact."""
     cls = type(segment)
-    return cls.reject_reason is Segment.reject_reason and cls.accepts is Segment.accepts
+    return (
+        cls.reject_reason is Segment.reject_reason
+        and cls.accepts is Segment.accepts
+        and not any(cap.facts for cap in segment.capabilities)
+    )
 
 
 def _structure_errors(label, names, segments):
@@ -557,7 +562,8 @@ def check_table(table, segments) -> list:
                 if n in by_name and not _shape_free(by_name[n]):
                     errors.append(
                         f"{label}: the last structure is not always feasible: "
-                        f"{n} decides feasibility beyond its capabilities"
+                        f"{n} decides feasibility beyond its capabilities, or "
+                        "by call facts"
                     )
     return errors
 

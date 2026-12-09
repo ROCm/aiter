@@ -39,7 +39,7 @@ from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 from aiter.presorted_moe import aux_sort_capacity
 
 from .. import hooks
-from ..dispatch.buf import Buf
+from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..execute.metadata import AsmMoeMode
 from ..problem import scale_spec
@@ -359,6 +359,20 @@ def _adaptive_moe_sort(
     if emit_aux:
         return (*std, m_indices, reverse_sorted)
     return std
+
+
+def unsorted_routes_inputs(topk_ids, topk_weights, global_experts) -> bool:
+    """`CallFacts.unsorted_routes`: legacy's conditions on the call's routing tensors
+    for an MXMOE stage 1 that routes the call itself: int32 ids and fp32 weights,
+    contiguous, and no more routes than experts (both GEMM grids are sized for a block
+    per expert)."""
+    return (
+        topk_ids.numel() <= global_experts
+        and topk_ids.dtype == dtypes.i32
+        and topk_weights.dtype == dtypes.fp32
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+    )
 
 
 def unsorted_routes(topk_ids, model_dim, dtype, output=None):
@@ -765,7 +779,8 @@ class Sorted(NamedTuple):
     """`run.values["sorted"]`: the sort's routing. `topk_ids`: the ids the stages read
     (the rank-local ones where the sort wrote them); `moe_buf`: the sort's output buffer
     (empty where no stage accumulates into it); `m_indices`, `reverse_sorted`: the
-    auxiliary outputs of `sort.aux`."""
+    auxiliary outputs of `sort.aux`; `out`: the buffer the plan writes its output into
+    (`_sorted` sets it)."""
 
     ids: torch.Tensor
     weights: torch.Tensor
@@ -775,6 +790,7 @@ class Sorted(NamedTuple):
     moe_buf: torch.Tensor | None = None
     m_indices: torch.Tensor | None = None
     reverse_sorted: torch.Tensor | None = None
+    out: torch.Tensor | None = None
 
 
 def call_params(run) -> tuple[bool, bool]:
@@ -786,10 +802,11 @@ def call_params(run) -> tuple[bool, bool]:
 
 
 def _sorted(run, routing):
-    """After the sort: legacy's statements up to its first stage. A 2-stage plan writes
-    its output into the sort's buffer, or into the caller's output or a new one where
-    the sort hands back none. A zero-token 2-stage call is done here, before the tuned
-    lookup (`after_sort`) and any launch, as `fused_moe_2stages` returns."""
+    """After the sort: legacy's statements up to its first stage; hands on `routing`
+    with `out`. A 2-stage plan writes its output into the sort's buffer, or into the
+    caller's output or a new one where the sort hands back none. A zero-token 2-stage
+    call is done here, before the tuned lookup (`after_sort`) and any launch, as
+    `fused_moe_2stages` returns; it hands on `out` itself."""
     c = run.c
     _opus_a8w4.check_route_bucket_metadata(run.metadata, routing.expert_ids, logger)
     two_stage = not run.metadata.run_1stage
@@ -805,8 +822,9 @@ def _sorted(run, routing):
                 (run.token_num, c.model_dim), dtype=run.dtype, device=run.device
             )
         )
-    run.values["sorted"] = routing
-    run.values["out"] = out
+    run.values["sorted"] = routing._replace(out=out)
+    if run.done:
+        run.values["out"] = out
 
 
 class Sort(Segment):
@@ -1074,13 +1092,19 @@ class SortQuantA1(Sort):
     (`_fused_decode_sort_quant`): one launch for the sort and `quant.a1`. No path lists
     it and the resolver never picks it: `resolver.for_call` puts it in place of both
     where legacy's gate passes for the call (`fused_decode_inputs` and
-    `fused_decode_config`). It hands on the sorted routing too."""
+    `fused_decode_config`). GEMM1 reads its sorted routing, a side output."""
 
     name = "sort.quant_a1"
     covers = (Op.SORT, Op.QUANT_A1)
 
+    def reads(self, p):
+        return (CALL_INPUT,)
+
     def produces(self, p, params):
         return Buf("tokens", scale_spec(QuantType.per_1x32, dtypes.fp4x2))
+
+    def side_outputs(self, p, params):
+        return (super().produces(p, params),)
 
     def run(
         self,

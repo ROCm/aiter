@@ -225,6 +225,12 @@ _A4W4 = (
     *((m, 5120, 640, 128, 3, "Silu", False, "bf16", False, "fp4") for m in (8, 64, 256)),
     (8, 5120, 640, 128, 3, "Silu", False, "bf16", False, "fp4", {"variant": "noncontiguous"}),
     *((m, 6144, 512, 257, 9, "Silu", False, "bf16", False, "fp4") for m in (2, 16)),
+    # `_unsorted` MXMOE rows: stage 1 routes the call itself, no sort; with strided
+    # routing tensors or expert_mask, the row runs after the sort.
+    *((m, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4") for m in (1, 2, 4)),
+    *((2, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4", {"variant": v})
+      for v in ("output", "strided_routes")),
+    (2, 5120, 640, 384, 6, "Silu", False, "bf16", True, "fp4"),
     # FlyDSL stage 1 + FlyDSL stage 2, and + CK stage 2.
     *((m, 4096, 1536, 16, 7, "Silu", False, "bf16", False, "fp4") for m in (16, 256)),
     *((m, 5120, 2304, 32, 2, "Silu", False, "bf16", False, "fp4") for m in (8,)),
@@ -697,6 +703,16 @@ def _set_noncontiguous(call):
     call["hidden_states"] = wide[:, : hidden.shape[1]]
 
 
+def _set_strided_routes(call):
+    import torch
+
+    for name in ("topk_ids", "topk_weight"):
+        t = call[name]
+        wide = torch.zeros((t.shape[0], 2 * t.shape[1]), dtype=t.dtype, device="cuda")
+        wide[:, : t.shape[1]] = t
+        call[name] = wide[:, : t.shape[1]]
+
+
 def _set_num_local_tokens_fp8_input(call):
     _set_fp8_input(call)
     _set_num_local_tokens(call)
@@ -710,6 +726,7 @@ _VARIANTS = {
     "num_local_tokens_fp8_input": _set_num_local_tokens_fp8_input,
     "output": _set_output,
     "noncontiguous": _set_noncontiguous,
+    "strided_routes": _set_strided_routes,
     "block_m_32": lambda call: call.update(block_size_M=32),
     "block_m_128": lambda call: call.update(block_size_M=128),
     "swiglu_limit_0": lambda call: call.update(swiglu_limit=0.0),

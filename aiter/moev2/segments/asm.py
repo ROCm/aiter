@@ -585,7 +585,7 @@ class AsmFmoe1Stage(Segment):
             routing.weights,
             routing.expert_ids,
             routing.num_valid,
-            run.values["out"],
+            routing.out,
             c.isG1U1,
             run.block_size_M,
             q_dtype_a=run.q_dtype_a,

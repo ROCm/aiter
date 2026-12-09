@@ -421,8 +421,7 @@ class _FakeLocal:
     def run(self, op, stage2=None):
         self.ran.append((tuple(op["topk_ids"].shape), str(stage2)))
         run = _Run(op)
-        stage2.segment.launch(run, stage2.params, _STAGE2_ARGS, _STAGE2_KWARGS)
-        return run.values["out"]
+        return stage2.segment.launch(run, stage2.params, _STAGE2_ARGS, _STAGE2_KWARGS)
 
 
 def test_the_hook_routes_claimed_calls_to_v2(monkeypatch):

@@ -1681,7 +1681,7 @@ def test_a_tuned_ck_row_on_unshuffled_gfx950_fp8_raises_before_logging(
     assert resolver.resolve(_problem(), a8w8_pt.SEGMENTS).plan.source == "tuned"
 
 
-def test_the_executor_walks_the_plan_and_frees_the_run_on_return():
+def test_the_executor_walks_the_plan_and_frees_the_run_on_return(monkeypatch):
     import gc
     import weakref
 
@@ -1748,6 +1748,32 @@ def test_the_executor_walks_the_plan_and_frees_the_run_on_return():
     lone.name, lone.covers = "lone", (Op.ACT, Op.ACT)
     with pytest.raises(NotImplementedError, match="lone: no execute"):
         executor.run(c, metadata, plan(lone), dtypes.bf16)
+    # In the call cache's check mode, a segment writes exactly the kinds the plan says
+    # it hands on: its primary and side outputs (the last one, the output).
+    monkeypatch.setenv("AITER_MOEV2_CALL_CACHE", "check")
+    call_cache.clear()
+    sorted_buf, tokens = buf.Buf("sorted", None), buf.Buf("tokens", None)
+    declared = dataclasses.replace(walk, boundaries=(sorted_buf,))
+    assert executor.run(c, metadata, declared, dtypes.bf16).tolist() == out.tolist()
+
+    def sort_and_quant(run):
+        sort(run)
+        run.values["tokens"] = (None, None)
+
+    leaky = dataclasses.replace(
+        plan(
+            Own("own.sort", (Op.SORT, Op.SORT), sort_and_quant),
+            Own("own.rest", (Op.QUANT_A1, Op.REDUCE), reduce),
+        ),
+        boundaries=(sorted_buf,),
+    )
+    with pytest.raises(
+        AssertionError,
+        match=r"own.sort wrote \['sorted', 'tokens'\]; its plan hands on \['sorted'\]",
+    ):
+        executor.run(c, metadata, leaky, dtypes.bf16)
+    sided = dataclasses.replace(leaky, side_outputs=((tokens,),))
+    assert executor.run(c, metadata, sided, dtypes.bf16).tolist() == out.tolist()
 
 
 def test_the_fhmoe_stages_take_no_flydsl_stage_arguments():
@@ -2594,6 +2620,7 @@ def _decode_call(tokens=8, **changes):
         "topk_weight": torch.empty(tokens, 10, dtype=dtypes.fp32, device="meta"),
         "w1": torch.empty(512, 1024, 2048, dtype=dtypes.fp4x2, device="meta"),
         "w2": torch.empty(512, 4096, 256, dtype=dtypes.fp4x2, device="meta"),
+        "expert_mask": None,
     }
     return {**call, **changes}
 
@@ -2612,7 +2639,8 @@ def test_call_facts_are_what_legacy_reads_on_every_call(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     call_cache.clear()
-    assert local.call_facts(_decode_call()) == CallFacts(decode_inputs=True)
+    decode = CallFacts(decode_inputs=True, unsorted_routes=True)
+    assert local.call_facts(_decode_call()) == decode
     for name, value, fact in (
         ("AITER_FLYDSL_FORCE_REDUCE", "1", {"force_reduce": True}),
         ("AITER_FLYDSL_STAGE2_FP8", "1", {"stage2_fp8": True}),
@@ -2623,7 +2651,7 @@ def test_call_facts_are_what_legacy_reads_on_every_call(monkeypatch):
             env.setenv(name, value)
             call_cache.clear()
             facts = local.call_facts(_decode_call())
-            assert facts == CallFacts(decode_inputs=True, **fact), name
+            assert facts == dataclasses.replace(decode, **fact), name
         call_cache.clear()
     # Stage 2's bf16 output of M x 4096 values passes 4 GiB at M = 2**19.
     for tokens, over in ((2**19 - 1, False), (2**19, True)):
@@ -2643,6 +2671,19 @@ def test_call_facts_are_what_legacy_reads_on_every_call(monkeypatch):
         assert not local.call_facts(_decode_call()).decode_inputs
     monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx942")
     assert not local.call_facts(_decode_call()).decode_inputs
+    # A GEMM1 that routes the call itself: int32 ids, fp32 weights, both contiguous,
+    # no more routes than global experts.
+    assert local.call_facts(_decode_call(51)).unsorted_routes
+    assert not local.call_facts(_decode_call(52)).unsorted_routes
+    mask = torch.empty(1024, dtype=dtypes.i32, device="meta")
+    assert local.call_facts(_decode_call(52, expert_mask=mask)).unsorted_routes
+    for changes in (
+        {"topk_weight": torch.empty(8, 10, dtype=dtypes.bf16, device="meta")},
+        {"topk_weight": torch.empty(8, 20, dtype=dtypes.fp32, device="meta")[:, ::2]},
+        {"topk_ids": strided},
+        {"topk_ids": torch.empty(8, 10, dtype=torch.int64, device="meta")},
+    ):
+        assert not local.call_facts(_decode_call(**changes)).unsorted_routes, changes
 
 
 def test_the_call_plan_fixes_what_legacy_decides_on_every_call(monkeypatch):
@@ -2667,6 +2708,8 @@ def test_the_call_plan_fixes_what_legacy_decides_on_every_call(monkeypatch):
         *names[2:],
     )
     assert fused.boundaries == res.plan.boundaries[1:]
+    # GEMM1 reads its sorted routing: a side output.
+    assert fused.side_outputs == ((buf.Buf("sorted", None),), ())
     assert fused.segments[0].segment.produces(p, fused.segments[0].params).kind == (
         "tokens"
     )
@@ -2702,6 +2745,84 @@ def test_the_call_plan_fixes_what_legacy_decides_on_every_call(monkeypatch):
     ck = resolver.resolve(_problem(), a8w8_pt.SEGMENTS)
     facts = CallFacts(force_reduce=True, decode_inputs=True)
     assert resolver.for_call(dataclasses.replace(_problem(), call=facts), ck) is ck.plan
+
+
+_UNSORTED_ROW = {
+    **_MXMOE_ROW,
+    "kernelName1": "flydsl_mxmoe_g1_a4w4_16x128x256_f16in_hpf_nt_unsorted",
+}
+
+
+def test_an_unsorted_stage_1_row_runs_without_a_sort_where_the_call_allows(
+    monkeypatch,
+):
+    from aiter.moev2.segments.mxfp4 import MxmoeGemm1Raw, MxmoeGemm1Unsorted
+
+    p = _a4w4_problem(token=2, shape=_MXMOE_SHAPE, is_shuffled=True)
+    allowed = dataclasses.replace(p, call=CallFacts(unsorted_routes=True))
+    fused = ("mxmoe.gemm1_unsorted", "mxmoe.gemm2")
+    raw = ("sort.aux", "mxmoe.gemm1_raw", "mxmoe.gemm2")
+
+    def resolve(problem, row=_UNSORTED_ROW):
+        return _a4w4_resolve(monkeypatch, problem, row)
+
+    # The facts decide only feasibility: legacy's lookup (no facts) names the same
+    # row and logs the same lines.
+    res, base = resolve(allowed), resolve(p)
+    assert (res.plan.structure()[0], base.plan.structure()[0]) == (fused, raw)
+    assert res.logs == base.logs
+    assert res.plan.boundaries == (buf.Buf("inter", None, "mxmoe_sorted"),)
+    assert res.plan.side_outputs == ((buf.Buf("sorted", None, "route_blocks"),),)
+    assert "call fact unsorted_routes is not True" in (
+        MxmoeGemm1Unsorted().reject_reason(p)
+    )
+    # The facts change nothing with a GEMM2 that reduces per route, under expert
+    # parallelism, or for a row whose stage 1 sorts.
+    reduce = {
+        **_UNSORTED_ROW,
+        "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t16x128x128_reduce_sbm16",
+    }
+    ep = _a4w4_problem(token=2, shape=_MXMOE_SHAPE, is_shuffled=True, is_ep=True)
+    for problem, row in ((p, reduce), (ep, _UNSORTED_ROW), (p, _MXMOE_ROW)):
+        with_facts = dataclasses.replace(problem, call=allowed.call)
+        structure = resolve(with_facts, row).plan.structure()
+        assert structure == resolve(problem, row).plan.structure(), row
+        assert "mxmoe.gemm1_unsorted" not in structure[0], row
+    assert resolve(allowed, reduce).plan.structure()[0] == raw
+    # The ranking never ends a region with a segment the call facts decide.
+    from aiter.moev2.dispatch import ranking
+
+    assert not ranking._shape_free(MxmoeGemm1Unsorted())
+    assert ranking._shape_free(MxmoeGemm1Raw())
+
+
+def test_segment_boundaries_follow_the_op_chain():
+    local = ops.chain(_problem())
+    sort_quant = ((ops.Op.SORT, ops.Op.QUANT_A1), ["tokens"], "tokens")
+    assert ops.span_errors(local, *sort_quant, ["sorted"]) == []
+    assert ops.span_errors(local, *sort_quant, []) == [
+        "side outputs []; the ops after it read ['sorted'] from the span"
+    ]
+    unsorted = ((ops.Op.SORT, ops.Op.QUANT_INTER), ["tokens"], "inter")
+    assert ops.span_errors(local, *unsorted, ["sorted"]) == []
+    # The span's own output shadows its earlier ops' outputs of that kind.
+    shadowed = ops.span_errors(local, *unsorted, ["sorted", "inter"])
+    assert shadowed == [
+        "side outputs ['inter', 'sorted']; the ops after it read ['sorted'] from the span"
+    ]
+    assert ops.span_errors(
+        local,
+        (ops.Op.QUANT_A1, ops.Op.QUANT_INTER),
+        ["tokens", "sorted", "inter"],
+        "inter",
+        [],
+    ) == ["reads inter, which no op of the span reads from before it"]
+    assert ops.span_errors(
+        local, (ops.Op.GEMM2, ops.Op.REDUCE), ["inter", "sorted"], "routed_out", []
+    ) == ["produces routed_out; REDUCE writes out"]
+    assert ops.span_errors(
+        local, (ops.Op.GEMM1, ops.Op.ACT), ["tokens"], "inter", []
+    ) == ["reads 0 of sorted; the span reads one from before it"]
 
 
 def test_the_split_fused_decode_gate_matches_legacy(monkeypatch):
@@ -3209,7 +3330,9 @@ def test_prologue_with_a_shared_derive_is_the_calls_own():
         "hidden_states": torch.empty(3, 128, dtype=dtypes.bf16)[:, ::2],
         "topk_weight": torch.empty(3, 2),
         "topk_ids": torch.zeros(3, 2, dtype=torch.int32),
-        "expert_mask": torch.ones(8),
+        # Six routes over five experts, like the first call's eight over four: too many
+        # for `CallFacts.unsorted_routes`, which the signature keys.
+        "expert_mask": torch.ones(5),
     }
     assert call_cache.signature(call, "op") == call_cache.signature(first, "op")
     derived = executor.derive(first, quant_remap)
@@ -3220,7 +3343,7 @@ def test_prologue_with_a_shared_derive_is_the_calls_own():
         assert dataclasses.replace(own, args=None) == dataclasses.replace(
             shared, args=None
         )
-        assert (shared.M, shared.global_E, shared["swiglu_limit"]) == (3, 8, 7.0)
+        assert (shared.M, shared.global_E, shared["swiglu_limit"]) == (3, 5, 7.0)
         hidden = shared["hidden_states"]
         assert hidden.is_contiguous() == prepare
         assert own["hidden_states"].is_contiguous() == prepare
