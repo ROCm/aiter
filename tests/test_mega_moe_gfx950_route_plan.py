@@ -1401,7 +1401,10 @@ _ROUTED_LAYOUTS = {
         for world, redundants in V41_FLASH_REDUNDANT.items()
         for redundant in redundants
     },
+    "r1_v3_ep8": R1_V3_SHAPE,
 }
+# (topk, swiglu_limit) a routed instance of the layout is built with; (6, 10.0) unless listed.
+_ROUTED_TOPK_CLAMP = {"r1_v3_ep8": (R1_V3["topk"], R1_V3["swiglu_limit"])}
 
 
 @pytest.mark.parametrize("mtpr", (128, 1024, 4096, 8192, 16384, 32768))
@@ -1427,6 +1430,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
     world, epr = shape["world_size"], shape["experts_per_rank"]
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
     job = {"experts_per_rank": epr, "model_dim": model_dim, "inter_dim": inter_dim}
+    topk, swiglu_limit = _ROUTED_TOPK_CLAMP.get(layout, (6, 10.0))
     device = torch.device("cuda", 0)
     with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
@@ -1437,10 +1441,10 @@ def test_routed_instance_routes(layout, quant, mtpr):
             model_dim=model_dim,
             inter_dim=inter_dim,
             experts=world * epr,
-            topk=6,
+            topk=topk,
             quant=quant,
             max_tok_per_rank=mtpr,
-            swiglu_limit=10.0,
+            swiglu_limit=swiglu_limit,
             routed=True,
             **aot._weights(job, device),
         )
@@ -1480,7 +1484,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
         hidden_dim=model_dim,
         max_tok_per_rank=mtpr,
         experts_per_rank=epr,
-        topk=6,
+        topk=topk,
         data_type=cfg.dispatch_dtype,
         unit_size=cfg.gm_unit_size,
         scale_dim=cfg.scale_dim,
@@ -1494,7 +1498,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
         "model_dim": model_dim,
         "inter_dim": inter_dim,
         "experts": world * epr,
-        "topk": 6,
+        "topk": topk,
     }
     shared = [staged] + [
         SmallMRuntime.payload_capacity(max_tok_per_rank=m, a_dtype=a_dtype, **fused)
@@ -1792,31 +1796,52 @@ _A4W4_DIGEST_LARGE_MTPRS = {
     "v41_flash_ep8": (1024, 2048, 4096, 8192, 16384),
     "v41_flash_ep4": (8192, 16384),
     "v41_flash_ep2": (8192, 16384),
+    "r1_v3_ep8": (1024, 2048, 4096, 8192, 16384, 32768),
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
     "v41_flash_ep8": "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d",
     "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
     "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
+    "r1_v3_ep8": "abf931f945aa3b4d89b6c998026505d25b342da3eb70f7ae9fa408718a09bc95",
 }
 
 
-@pytest.mark.parametrize("layout", sorted(_A4W4_FUSED_DIGESTS))
-def test_a4w4_fused_configs_unchanged(layout):
+# The A8W4 fused configs of EP8 DeepSeek-V3 (r1_v3_ep8), pinned the same way: R1 / V3 take tunes of other layouts
+# (the EP8 V4.1-Flash small-input tune, the hidden-7168 large-input tune), so a retune of those fails here too. Both
+# quants take one tune, so the digest equals the A4W4 one.
+_R1_V3_A8W4_FUSED_DIGEST = (
+    "abf931f945aa3b4d89b6c998026505d25b342da3eb70f7ae9fa408718a09bc95"
+)
+
+
+def _fused_digest_table(layout, quant):
     shape = _ROUTED_LAYOUTS[layout]
     table = {}
     for mtpr in (256, 512):
         for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
             table[(mtpr, bucket)] = _knob_table(
-                select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+                select_fused_config(bucket, mtpr, quant=quant, **shape)
             )
     for mtpr in _A4W4_DIGEST_LARGE_MTPRS[layout]:
         for bucket in large_m_buckets(mtpr):
             table[(mtpr, bucket)] = _knob_table(
-                select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+                select_fused_config(bucket, mtpr, quant=quant, **shape)
             )
+    return table
+
+
+@pytest.mark.parametrize("layout", sorted(_A4W4_FUSED_DIGESTS))
+def test_a4w4_fused_configs_unchanged(layout):
+    table = _fused_digest_table(layout, "a4w4")
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert digest == _A4W4_FUSED_DIGESTS[layout], table
+
+
+def test_r1_v3_a8w4_fused_configs_unchanged():
+    table = _fused_digest_table("r1_v3_ep8", "a8w4")
+    digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
+    assert digest == _R1_V3_A8W4_FUSED_DIGEST, table
 
 
 @pytest.mark.parametrize("mtpr", (1024, 16384))
@@ -1908,6 +1933,29 @@ def test_r1_v3_large_m_configs(quant):
                 min(bucket, 16384), 16384, quant=quant, **R1_V3_SHAPE
             )
             assert config == tuned, (mtpr, bucket)
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_r1_v3_small_m_hot_buckets(quant):
+    """EP8 R1 / V3 256- and 512-token small-input knobs, both quants and capacities: n_major 2 with the flat FP8
+    combine loads and wide FP8 stores; at 512 also GEMM1 pair units with column halves, GEMM2 stealing, 512
+    hot-combine reducers and early GEMM2 CTAs."""
+    for mtpr, bucket in ((256, 256), (512, 256), (512, 512)):
+        config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
+        k1, k2 = config.fused_stage1, config.fused_stage2
+        assert (k1.en_order, k1.n_major, k2.comb_fp8_flat, k2.wide_fp8) == (
+            7,
+            2,
+            True,
+            True,
+        ), (mtpr, bucket)
+        pair = bucket == 512
+        assert (k1.g1_pair, k1.n_major_halves, k1.g2_steal) == (pair,) * 3, (
+            mtpr,
+            bucket,
+        )
+        if pair:
+            assert (k2.comb_hot_reducers, k2.early_k, k2.early_p) == (512, 2, 12)
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
