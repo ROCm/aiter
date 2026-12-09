@@ -777,6 +777,10 @@ def test_ep8_h7168_fused_configs():
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
+    # Without K2.6's own per-bucket small-input table (test_kimi_k26_small_m_bucket_knobs covers it).
+    k26_table = cfg._K26_EP8_SMALL_KNOBS
+    cfg._K26_EP8_SMALL_KNOBS = {}
+    cfg._fused_config.cache_clear()
     k26_cases = {
         (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
         for mtpr, tokens in _FUSED_CASES
@@ -801,6 +805,43 @@ def test_ep8_h7168_fused_configs():
             cfg._tune_v41_flash_ep8_small_256_of_512,
             cfg._tune_v41_flash_ep8_small_512,
         ) = decode
+        cfg._K26_EP8_SMALL_KNOBS = k26_table
+        cfg._fused_config.cache_clear()
+
+
+def test_kimi_k26_small_m_bucket_knobs():
+    """EP8 Kimi-K2.6's per-bucket small-input table (_K26_EP8_SMALL_KNOBS) sets rank-local knobs only, so every
+    bucket keeps the launch protocol (direct done, tok_done counters, BF16 head rows) of the EP8 V4.1-Flash tune
+    without its table, and the knobs it sets are the table's."""
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
+    tuned = {
+        (mtpr, b): select_fused_config(b, mtpr, **KIMI_K26_SHAPE)
+        for mtpr in (256, 512)
+        for b in FUSED_TOKEN_BUCKETS
+        if b <= mtpr
+    }
+    table = cfg._K26_EP8_SMALL_KNOBS
+    cfg._K26_EP8_SMALL_KNOBS = {}
+    cfg._fused_config.cache_clear()
+    try:
+        for (mtpr, b), config in tuned.items():
+            plain = select_fused_config(b, mtpr, **KIMI_K26_SHAPE)
+            assert config == cfg._with_bucket_knobs(plain, table.get(b)), (mtpr, b)
+            assert config.fused_stage1.en_order == (7 if b >= 16 else 0), (mtpr, b)
+            for field in (
+                "direct_done",
+                "tok_counters",
+                "tok_done",
+                "bf16_head_tokens",
+            ):
+                assert getattr(config.fused_stage1, field) == getattr(
+                    plain.fused_stage1, field
+                ), (mtpr, b, field)
+            if b == 512:
+                assert config.fused_stage2.early_k == 0, (mtpr, b)
+    finally:
+        cfg._K26_EP8_SMALL_KNOBS = table
         cfg._fused_config.cache_clear()
 
 

@@ -2459,6 +2459,34 @@ def _tune_v4_pro_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return _with_bucket_knobs(tuned, _V4_PRO_EP8_SMALL_KNOBS.get(bucket))
 
 
+# Per-bucket small-input knobs of EP8 Kimi-K2.6 A8W4 (48 experts a rank, top-8) on top of the EP8 V4.1-Flash tune it
+# takes (_tune_v41_flash_ep8_small, without that layout's table): bucket -> group -> field -> value. Every knob is
+# rank-local (unit order, store and reducer schedule, early GEMM2 exit), so the outputs are those of the tune without
+# the table, bit for bit, and ranks of a launch may pick different buckets.
+#   - en_order 7 from 16 tokens: an expert's m-tiles read each weight tile together (as V4-Pro's and V4.1-Flash's).
+#   - 256 / 512 tokens: n_major 2 with the flat FP8 combine loads and wide FP8 stores (512: 512 hot reducers), the
+#     V4.1-Flash A8W4 decode knobs, for routes with a hot expert.
+#   - 512 tokens: no early GEMM2 CTAs (as V4-Pro's tune).
+# Tuned on gfx950 (8 ranks, 1..512 tokens a rank; uniform, zipf 1.0 and hot-expert routes).
+_K26_EP8_SMALL_KNOBS = {
+    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
+    256: {
+        "fused_stage1": {"en_order": 7, "n_major": 2},
+        "fused_stage2": {"comb_fp8_flat": True, "wide_fp8": True},
+    },
+    512: {
+        "fused_stage1": {"en_order": 7, "n_major": 2},
+        "fused_stage2": {
+            "comb_fp8_flat": True,
+            "wide_fp8": True,
+            "comb_hot_reducers": 512,
+            "early_k": 0,
+            "early_p": 8,
+        },
+    },
+}
+
+
 def _with_bucket_knobs(config: MegaMoEConfig, knobs: dict | None) -> MegaMoEConfig:
     """``config`` with one bucket's entry of a per-bucket knob table (group -> field -> value)."""
     if not knobs:
@@ -3132,6 +3160,8 @@ def _fused_config(
         config = _tune_v41_flash_ep8_small(config, bucket)
         if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
+        elif layout == K26_EP8_LAYOUT:
+            config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
     elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
         config = _tune_v4_pro_ep8_small(config, bucket)
     elif layout == V41_FLASH_EP8_DRAFT_LAYOUT:
