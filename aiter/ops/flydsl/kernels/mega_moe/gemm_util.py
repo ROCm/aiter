@@ -398,7 +398,8 @@ class BWeightLoader:
         self._stride_k0 = 1024
         self._stride_n0 = model_dim * 8
 
-    def _load_pack(self, row_base_i32, ni, kstep_i32, ksub):
+    def load_pack(self, row_base_i32, ni, kstep_i32, ksub):
+        """One N-group's fp4 pack of one K-half (ksub) of this K-step."""
         lane_row = fx.Int32(self._lane % 16)
         lane_k = fx.Int32(self._lane // 16)
         n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
@@ -417,10 +418,6 @@ class BWeightLoader:
             cache_modifier=self._cache_modifier,
         )
 
-    def load_pack(self, row_base_i32, ni, kstep_i32, ksub):
-        """One N-group's fp4 pack of one K-half (ksub) of this K-step."""
-        return self._load_pack(row_base_i32, ni, kstep_i32, ksub)
-
     def load_step(self, row_base_i32, kstep_i32):
         """list[num_acc_n] of [ksub0_i32x4, ksub1_i32x4] for this K-step."""
         return [
@@ -431,7 +428,7 @@ class BWeightLoader:
     def load_ni(self, row_base_i32, ni, kstep_i32):
         """One N-group's [ksub0, ksub1] fp4 packs (per-ni so the pipe can interleave one next-tile B load)."""
         return [
-            self._load_pack(row_base_i32, ni, kstep_i32, ks)
+            self.load_pack(row_base_i32, ni, kstep_i32, ks)
             for ks in range_constexpr(_PACK)
         ]
 

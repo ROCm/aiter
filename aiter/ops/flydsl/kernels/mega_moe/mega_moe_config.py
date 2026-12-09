@@ -539,8 +539,8 @@ class FusedStage1Knobs:
     # Large-input GEMM1 (pipe_weights): each K-step runs every row group of its first K-half, then of its second
     # (MfmaScaleGU.call_pipe_km), and loads a K-half's next-step B into its registers once its last row group is
     # issued. The A-major pipe keeps a second B buffer whose loop-carried copy waits at the top of every step for
-    # the loads issued late in the step before (vmcnt(0) + 32 moves a step); this one needs neither. Each
-    # accumulator adds the same products in the same order, so the outputs are unchanged bit for bit.
+    # the loads issued late in the step before; this one needs neither. Each accumulator adds the same products in
+    # the same order, so the outputs are unchanged bit for bit.
     khalf_pipe: bool = False
     team: bool = False
     # Large-input parallel plan: an expert's per-tile entries are written by all lanes of its wave, several tiles of
@@ -677,12 +677,6 @@ class FusedStage2Knobs:
     # Large-input fused kernel: a GEMM2 unit takes its thread and lane ids per unit, so the address vectors it
     # derives from them are computed in the unit, not held (spilled) across the units' code.
     unit_fresh: bool = False
-    # Large-input fused kernel: a GEMM2 unit leaves its peer stores in flight; the CTA's next unit drains them and
-    # runs the close (RMW, closing unit's scale and arrival sends) after its K-loop, from a second LDS copy of the
-    # route rows; the CTA's last unit closes after the claim loop. Outputs are unchanged. Off in every tune: on EP8
-    # V4-Pro A8W4 at MTPR 16384 (gfx950, 8 ranks, 3 rounds) it measured 0.996x with the 64-row units (zipf 0.988x,
-    # hot expert 1.002x) and 0.997x on top of the 128-row units (zipf 1.000x), not a robust gain.
-    defer_close: bool = False
     # With unit128: 1 reads each A operand one MFMA group ahead of its use.
     unit128_a_look: int = 0
     # With unit128: the K-step's MFMA groups by which the next step's W2 loads are all issued (0: spread over all).
@@ -704,13 +698,6 @@ class FusedStage2Knobs:
     # sooner (their reduce is one wave's serial load chain). With 8-wave workgroups keep tokens * comb_split / 8 at
     # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2.
     comb_split: int = 1
-    # Large-input fused kernel (BM64 1-stage GEMM2 with a_dma_uniform): each K-step issues the next step's B and
-    # A-scale loads at its top, two steps an iteration in ping-pong registers (gemm2_compute_v2 b_pp), so its MFMAs
-    # no longer wait for loads issued in the same step. Only the load timing changes, not what a unit computes. Off in
-    # every tune: on EP8 V4-Pro A8W4 (gfx950, 8 ranks, MTPR 8192 / 16384 / 32768) it measured 0.972x alone, but
-    # 0.956x against 0.950x without it on top of khalf_pipe + xcd_n2: its early B loads contend for bandwidth with
-    # the GEMM1 CTAs, which khalf_pipe makes faster.
-    b_pp: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2282,11 +2269,22 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
     """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168).
 
-    K2.6 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8
-    V4.1-Flash tune's plus 32-row GEMM1 short tails, and the EP4 V4.1-Flash schedule (_with_h7168_xcd_n_schedule).
+    K2.6 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8 V4.1-Flash tune's plus
+    32-row GEMM1 short tails, with the EP4 V4.1-Flash large-input schedule: GEMM1 folds expert tails of at most 16
+    rows into the preceding m-tile (the A scales then go to the LDS pool, mega_moe_large_m), claims by XCD and
+    n-tile (xcd_n), and the dedup rows leave in the destinations' consumption order (ordered_rows), taken per launch
+    where it gains (skew_gate, or from big_tokens tokens a rank); early GEMM2 CTAs claim 16-m-block groups by XCD
+    after 7/16 of the GEMM1 work. xcd_n and ordered_rows only gain together. On top, the EP8 V4.1-Flash prefill set
+    (_tune_v41_flash_ep8_large) but its mixed 128-row GEMM2 units: the plan's tile loop spread over the wave, one
+    histogram RMW a wave and expert, and the GEMM1 claim / prologue knobs (claim_batch, srcmap_uniform, rows_batch,
+    ascale_wide, w_early, a_look, final_a_align). GEMM2 runs only 128-row units (unit128 1, the GEMM1-style A-major
+    K-loop, with unit128_a_look): half as many units, so half the per-unit claim / wait / close work, and a longer
+    K-loop per unit. Their claims walk m-tiles, so skip_pad's class bytes (one a claimed "m", in the A-scale LDS
+    bytes) fit K2.6's top-8 routes at MTPR 32768 too. Measured on gfx950 (8 ranks, 8192..32768 tokens a rank;
+    uniform, zipf 1.0 and hot-expert routing; outputs unchanged bit for bit).
     """
     # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
-    config = replace(
+    return replace(
         config,
         stage1=replace(config.stage1, num_dispatch_cu=48 * expert_waves),
         fused_stage1=replace(
@@ -2314,42 +2312,6 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
             early_clear=True,
             peer_hoist=True,
             short_tail_rows=32,
-        ),
-        fused_stage2=replace(
-            config.fused_stage2,
-            row_align=128,
-            scale_stage=True,
-            a_dma_uniform=True,
-            skip_pad=True,
-            epi_lean=True,
-            ascale_lds=True,
-            route_i8=True,
-            comb_tok_wait=True,
-        ),
-    )
-    return _with_h7168_xcd_n_schedule(config)
-
-
-def _with_h7168_xcd_n_schedule(config: MegaMoEConfig) -> MegaMoEConfig:
-    """The EP4 V4.1-Flash large-input schedule on an EP8 hidden-7168 (Kimi-K2.6 / DeepSeek-V4-Pro A8W4) tune,
-    measured on gfx950 (8 ranks, 8192..32768 tokens a rank; uniform, zipf 1.0 and hot-expert routing; outputs
-    unchanged bit for bit).
-
-    GEMM1 folds expert tails of at most 16 rows into the preceding m-tile (the A scales then go to the LDS pool,
-    mega_moe_large_m), claims by XCD and n-tile (xcd_n), and the dedup rows leave in the destinations' consumption
-    order (ordered_rows), taken per launch where it gains (skew_gate, or from big_tokens tokens a rank); early
-    GEMM2 CTAs claim 16-m-block groups by XCD after 7/16 of the GEMM1 work. K2.6 / V4-Pro: 0.84x / 0.86x of the
-    time without it (geomean of 9 points). xcd_n and ordered_rows only gain together (either alone 0.98-1.08x,
-    zipf up to 1.25x); big_tokens 12288 gives 0.86-0.87x.
-    With it, the EP8 V4.1-Flash prefill set (_tune_v41_flash_ep8_large) without its 128-row GEMM2 units: the plan's
-    tile loop spread over the wave, one histogram RMW a wave and expert, and the GEMM1 claim / prologue knobs
-    (claim_batch, srcmap_uniform, rows_batch, ascale_wide, w_early, a_look, final_a_align): K2.6 / V4-Pro
-    0.80x / 0.79x of main (0.95x / 0.92x of the schedule alone; plan_spread alone 0.98x / 0.98x).
-    """
-    return replace(
-        config,
-        fused_stage1=replace(
-            config.fused_stage1,
             fold_tail=16,
             xcd_n=True,
             ordered_rows=True,
@@ -2367,12 +2329,22 @@ def _with_h7168_xcd_n_schedule(config: MegaMoEConfig) -> MegaMoEConfig:
         ),
         fused_stage2=replace(
             config.fused_stage2,
+            row_align=128,
+            scale_stage=True,
+            a_dma_uniform=True,
+            skip_pad=True,
+            epi_lean=True,
+            ascale_lds=True,
+            route_i8=True,
+            comb_tok_wait=True,
             xcd_chunk=32,
             m_group=16,
             early_k=2,
             early_p=7,
             early_p_base=16,
             early_xcd=True,
+            unit128=1,
+            unit128_a_look=1,
         ),
     )
 
@@ -2971,13 +2943,9 @@ def _tune_a4w4_large(
 
 def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
     """EP8 DeepSeek-V4-Pro A8W4 large-input GEMM1 pipe and schedule, measured on gfx950 (8 ranks, 16384 tokens a
-    rank; uniform, zipf 1.0 and hot-expert routing; outputs unchanged bit for bit).
-
-    K-half-major GEMM1 K-steps (khalf_pipe: no B drain and register copies at each step top) and the 16-m-tile xcd_n
-    groups (xcd_n2: every W1 tile an XCD streams serves 8 or 16 of its m-tiles), on top of the EP8 V4.1-Flash
-    prefill knobs (a_look, w_early, ...): 0.96x of the time without them (0.958-0.964x). khalf_pipe alone gives
-    0.97x; w_early makes no difference under it. The ping-pong GEMM2 B prefetch (FusedStage2Knobs.b_pp) stays off:
-    on top of khalf_pipe + xcd_n2 it measured 1.006x.
+    rank; uniform, zipf 1.0 and hot-expert routing; outputs unchanged bit for bit): K-half-major GEMM1 K-steps
+    (khalf_pipe: no B drain and register copies at each step top) and the 16-m-tile xcd_n groups (xcd_n2: every W1
+    tile an XCD streams serves 8 or 16 of its m-tiles), on top of the EP8 V4.1-Flash prefill knobs.
     """
     return replace(
         config,
@@ -2991,7 +2959,7 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     # The EP4 V4.1-Flash knob set without what V4-Pro's dims cannot take: GEMM2 fold_tail (with nt_single,
     # early_p_mid) and ascale_lds need A-scale LDS rounds a 3072 inter dim does not give. GEMM1 fold_tail (with
     # mid_tail_rows) is off here (A4W4 not measured with it); A8W4 takes it with the xcd_n schedule
-    # (_with_h7168_xcd_n_schedule). Cached W1 (b_nt 0): each expert's m-tiles reread its slab.
+    # (_tune_ep8_h7168_large). Cached W1 (b_nt 0): each expert's m-tiles reread its slab.
     config = _tune_v41_flash_ep4_large_base(config)
     config = replace(
         config,
@@ -3013,39 +2981,6 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     if bucket >= 8192:
         config = replace(config, fused_stage2=replace(config.fused_stage2, early_p=2))
     return config
-
-
-def _with_v4_pro_a8w4_g2_unit128(config: MegaMoEConfig) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro A8W4 large-input GEMM2 (every capacity and bucket, as the rest of the tune):
-    128-row GEMM2 units (unit128, the GEMM1-style A-major K-loop) with the A look-ahead (unit128_a_look). Half as
-    many units, so half the per-unit claim / wait / close work, and a longer K-loop per unit.
-
-    Measured on gfx950 at 16384 tokens a rank (MTPR 16384; 8 ranks; uniform, zipf 1.0 and hot-expert routing, 3
-    rounds; outputs unchanged bit for bit): 0.947x the 64-row units per call (uniform 0.947, zipf 0.944, hot expert
-    0.951). The deferred unit close (defer_close) on top measured 0.997x (zipf 1.000) and is not used.
-    MTPR 32768 takes the same tune (with the class bytes per m-tile skip_pad and unit128 fit: 144,644 B of LDS)
-    instead of the V4-Pro A4W4 tune with the xcd_n schedule and the GEMM1 pipe it ran before: 0.934x at bs 32768
-    (uniform 0.933, zipf 0.934, hot expert 0.936; 3 rounds; outputs unchanged bit for bit). 64 / 96 producer CTAs
-    there measured 1.003x / 1.000x of the tune's 48.
-    """
-    return replace(
-        config,
-        fused_stage2=replace(config.fused_stage2, unit128=1, unit128_a_look=1),
-    )
-
-
-def _with_k26_a8w4_g2_unit128(config: MegaMoEConfig) -> MegaMoEConfig:
-    """EP8 Kimi-K2.6 A8W4 large-input GEMM2: the V4-Pro A8W4 128-row GEMM2 units (unit128 with unit128_a_look).
-
-    Measured on gfx950 at bs = MTPR (8 ranks; uniform, zipf 1.0 and hot-expert routing, 3 rounds; outputs unchanged
-    bit for bit) against the 64-row units: 0.937x at MTPR 8192, 0.921x at 16384 and 0.914x at 32768, where skip_pad
-    now fits too (class bytes per m-tile: 148,740 B of LDS; one byte an m-block overflowed the 163,840 B).
-    khalf_pipe on top measured 0.919x at 16384 (no gain).
-    """
-    return replace(
-        config,
-        fused_stage2=replace(config.fused_stage2, unit128=1, unit128_a_look=1),
-    )
 
 
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -3097,13 +3032,7 @@ def _fused_config(
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
-                config = _with_v4_pro_a8w4_g2_unit128(
-                    _with_v4_pro_a8w4_gemm_pipe(config)
-                )
-            if layout == K26_EP8_LAYOUT:
-                # skip_pad keeps one byte a claimed GEMM2 "m" in the A-scale LDS bytes. With unit128 the claims
-                # walk m-tiles (half the m-blocks), so the top-8 routes at MTPR 32768 fit too.
-                config = _with_k26_a8w4_g2_unit128(config)
+                config = _with_v4_pro_a8w4_gemm_pipe(config)
             return config
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)

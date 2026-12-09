@@ -22,8 +22,7 @@ from flydsl.expr.rocdl import cvt_pk_f32_fp8, ds_bpermute
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
+from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
 from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.utility import dtypes
 
@@ -2655,8 +2654,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     a_dtype="fp8", use_nt=True, INTER_MAX=8192, has_pad=False, g2_bhoist=True, g2_ascale_pf=True,
     recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none", p2p_cache_mod=2,
     publish=False, p2p_row_nbytes=None, scale_stage_nbytes=0, a_dma_uniform=False, scale_close_sync=False,
-    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0,
-    g2_b_pp=False, g2_defer_close=False):
+    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0):
 # fmt: on
     """Build the single-unit (m_block, n_block) GEMM2 + weighted P2P scatter body.
 
@@ -2669,11 +2667,6 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     m-block's closing unit sends each row's scales as whole 128-byte lines.
     ``scale_close_sync``: every wave of the closing unit drained its scale stores before a row's arrival count
     goes up (the arrival counts gate the Combine, not only a later barrier).
-    ``g2_b_pp``: the GEMM2 K-loop prefetches B a step ahead in ping-pong registers (gemm2_compute_v2 b_pp).
-    ``g2_defer_close`` (publish): a unit's close (drain, close RMW, closing unit's sends) runs in the next unit of the
-    caller, after its K-loop, from a second copy of the route rows; the caller passes ``meta_sel`` (the copy this unit
-    stages, 0 or 1) and ``pend`` (m-block, fold flag of the unit to close, m-block -1: none) and closes the last one
-    with ``c["close"]``.
     ``g2_fold`` (16; BM64 with g2_as_lds and scale staging): a unit whose ``fold`` flag is set also computes, scatters,
     stages and (as the closer) publishes the first 16 rows of the next m-block, its expert's tail of at most 16 rows,
     whose own units are skipped.
@@ -2708,13 +2701,6 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     p2p_cache_mod = int(p2p_cache_mod)
     scale_stage_nbytes = int(scale_stage_nbytes)
     num_n_blocks_c = N_OUT // BN
-    DEFER = bool(g2_defer_close)
-    META_SHIFT = 0
-    if DEFER:
-        # The second route-row copy follows the first.
-        assert publish and not ret_merge
-        META_SHIFT = c["lds_bytes"] - lds_packed_off
-        c = {**c, "lds_bytes": c["lds_bytes"] + META_SHIFT}
     mg = None
     if ret_merge:
         assert publish and scale_stage_nbytes and epi_lean and route_i8 and topk <= 6
@@ -2898,7 +2884,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     def _emit_stage2_body(lds_base_i32, arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_stids,
         arg_sweights, arg_trb, arg_p2p_comb_inp, i32_max_m_blocks, i32_inter, i32_hidden, i32_kpad,
         i32_npad, unit_bx, m_block_idx, tx_i32, lane, wave, addr_close_ctr, addr_p2p_tok_ready, addr_scale_stage,
-        fold=None, claim_ahead=None, ahead=None, ahead_pre=None, next_prep=None, rank=None, meta_sel=None, pend=None):
+        fold=None, claim_ahead=None, ahead=None, ahead_pre=None, next_prep=None, rank=None):
     # fmt: on
         k_bytes = fx.Int32(i32_inter) // fx.Int32(1 if is_f8 else 2)
         m_row = m_block_idx * fx.Int32(BM)
@@ -2928,10 +2914,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 _issue_a_preload(m_row, fold, rows_rt)
         rocdl.sched_barrier(0)
         # Unit-local descriptors: routing metadata, weights and the peer-base table.
-        if const_expr(DEFER):
-            meta = _meta(lds_base_i32 + meta_sel * fx.Int32(META_SHIFT))
-        else:
-            meta = _meta(lds_base_i32)
+        meta = _meta(lds_base_i32)
         tx_m = tx_i32
         if const_expr(meta_batch):
             # m_block_idx >= 0: the thread index, opaque per unit.
@@ -2967,18 +2950,9 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, aStages=aStages,
                 a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_ascale_pf=g2_ascale_pf,
                 experts_per_rank=experts, NW=NW, early_b_load=True,
-                a_dma_uniform=a_dma_uniform, a_scale_lds=g2_as_lds, fold_rows=FOLD, fold=fold, b_pp=bool(g2_b_pp))
+                a_dma_uniform=a_dma_uniform, a_scale_lds=g2_as_lds, fold_rows=FOLD, fold=fold)
         if const_expr(ahead is not None):
             ahead[2]()
-        if const_expr(DEFER):
-            # The previous unit's close, from the other route-row copy: its peer stores retired during this K-loop.
-            p_m, p_fold = pend
-            if p_m >= fx.Int32(0):
-                p_fold_b = p_fold != fx.Int32(0)
-                _publish_tok_ready(lds_base_i32 + (fx.Int32(1) - meta_sel) * fx.Int32(META_SHIFT), tx_i32, p_m,
-                    fx.Int32(i32_hidden) // fx.Int32(BN), addr_close_ctr, addr_p2p_tok_ready, lane, wave, addr_scale_stage,
-                    fold=p_fold_b, rows_rt=p_fold_b.select(fx.Int32(BM + FOLD), fx.Int32(BM)) if const_expr(FOLD) else fx.Int32(BM),
-                    claim_ahead=claim_ahead, rank=rank)
         fold_accs = accm_vecs[BM // 16:]
         accm_vecs = accm_vecs[:BM // 16]
         scale_stage = None
@@ -3012,14 +2986,12 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 n_fold = (nd >> fx.Int32(30)) != fx.Int32(0)
                 _issue_a_preload((nd & fx.Int32(0x3FFFFFFF)) * fx.Int32(BM), n_fold,
                     n_fold.select(fx.Int32(BM + FOLD), fx.Int32(BM)))
-        if const_expr(publish and not DEFER):
+        if const_expr(publish):
             num_n_blocks = fx.Int32(i32_hidden) // fx.Int32(BN)
             _publish_tok_ready(lds_base_i32, tx_i32, m_block_idx, num_n_blocks, addr_close_ctr, addr_p2p_tok_ready, lane, wave,
                 addr_scale_stage, fold=fold, rows_rt=rows_rt, claim_ahead=None if ahead is not None else claim_ahead,
                 next_prep=next_prep, rank=rank)
 
-    if DEFER:
-        c = {**c, "close": _publish_tok_ready, "meta_shift": META_SHIFT, "fold_rows": FOLD}
     return _emit_stage2_body, c
 
 
@@ -3167,9 +3139,6 @@ def large_m_kernel_specs(
     if k2.fast_next:
         assert k2.skip_pad and k2.m_group and not k2.a_ahead and not k2.unit128
         s2_spec += (("g2_fast_next", 1),)
-    if k2.defer_close:
-        assert k2.skip_pad and not (k2.fast_next or k2.a_ahead or int(k2.unit128) == 2 or k2.ret_merge)
-        s2_spec += (("g2_defer_close", 1),)
     if k2.ascale_lds:
         assert k2.a_dma_uniform and s2_bm == 64 and s2_bn // nw == 64
         s2_spec += (("g2_as_lds", True),)
@@ -3272,10 +3241,6 @@ def large_m_kernel_specs(
     if k1.khalf_pipe:
         assert s1.pipe_weights and not k1.pair_k
         s2_spec += (("g1_khalf", 1),)
-    if k2.b_pp:
-        assert k2.a_dma_uniform and int(stage2.block_m) == 64 and inter_dim % (2 * int(stage2.block_k)) == 0
-        assert not k2.unit128
-        s2_spec += (("g2_b_pp", 1),)
     if k1.xcd_n:
         assert not k1.team and k1.fold_tail and k2.early_k and k2.early_xcd
         s2_spec += (("g1_xcd_n", 1),)
@@ -3632,8 +3597,6 @@ def compile_mega_moe_stage1(
     G2_CLASS_BYTE = 32
     G2_FAST_NEXT = bool(_s2.get("g2_fast_next", 0))
     G2_FRESH = bool(_s2.get("g2_fresh", 0))
-    # g2_defer_close: a GEMM2 unit's close runs in the CTA's next unit after its K-loop (make_stage2_body_emitter).
-    G2_DEFER = bool(_s2.get("g2_defer_close", 0))
     # g2_scale_stage: GEMM2 row scales go through a rank-local staging buffer (16 bytes per row and n-block,
     # s2_scale_stage) and leave once per row from the m-block's closing unit.
     if _s2.get("g2_scale_stage", 0):
@@ -4899,9 +4862,9 @@ def compile_mega_moe_stage1(
                             x_r = x_t - x_q * fx.Int32(XCDN_TASKS)
                             if const_expr(G1_XCDN2):
                                 # n-tile x_y for the group's 16 m-tiles, then n-tile 8 + x_y / 2 for its half of them.
-                                x_m = x_q * fx.Int32(16) + (x_r < fx.Int32(16)).select(
-                                    x_r, (x_y & fx.Int32(1)) * fx.Int32(8) + x_r - fx.Int32(16))
-                                x_n = (x_r < fx.Int32(16)).select(x_y, fx.Int32(8) + (x_y >> fx.Int32(1)))
+                                x_m = x_q * fx.Int32(XCDN_GROUP) + (x_r < fx.Int32(XCDN_GROUP)).select(
+                                    x_r, (x_y & fx.Int32(1)) * fx.Int32(XCDN_GROUP // 2) + x_r - fx.Int32(XCDN_GROUP))
+                                x_n = (x_r < fx.Int32(XCDN_GROUP)).select(x_y, fx.Int32(8) + (x_y >> fx.Int32(1)))
                             else:
                                 x_m = x_q * fx.Int32(8) + (x_r < fx.Int32(8)).select(x_r, x_y)
                                 x_n = (x_r < fx.Int32(8)).select(x_y, x_r)
@@ -5594,12 +5557,6 @@ def compile_mega_moe_stage1(
         g2_active = fx.Int32(1) == fx.Int32(1)
         g2_fast = fx.Int32(0)
         assert not SH_LOOP or not (G2_A_AHEAD or G2_FAST_NEXT), "the shared units use the pool between GEMM2 units"
-        assert not G2_DEFER or not (SH_LOOP or G2_A_AHEAD or G2_FAST_NEXT or G2_U128_MIX), "g2_defer_close: one unit body"
-        # g2_defer_close: the unit whose close the next unit runs (m-block -1: none), its fold flag, and the route-row
-        # copy the next unit stages (the pending unit's is the other one).
-        g2_pend_m = fx.Int32(-1)
-        g2_pend_fold = fx.Int32(0)
-        g2_msel = fx.Int32(0)
         while g2_active:
             if const_expr(SH_LOOP):
                 # A shared GEMM2 unit between two routed ones, once every shared GEMM1 unit is done (no wait).
@@ -5657,10 +5614,6 @@ def compile_mega_moe_stage1(
                         "ahead_pre": (g2_pre_b == g2_want).select(fx.Int32(1), fx.Int32(0)),
                     }
 
-                g2_defer_kw = {}
-                if const_expr(G2_DEFER):
-                    g2_defer_kw = {"meta_sel": g2_msel, "pend": (g2_pend_m, g2_pend_fold)}
-
                 def _g2_body(emit, g2_fold_v):
                     g2_tid, g2_lane = tid, s2_lane
                     if const_expr(G2_FRESH):
@@ -5673,7 +5626,7 @@ def compile_mega_moe_stage1(
                         fx.Int32(model_dim), fx.Int32(0), fx.Int32(0),
                         g2_m_b * fx.Int32(g2_num_n_blocks) + g2_n_b, g2_m_b, g2_tid, g2_lane, s2_wave,
                         s2_close_ctr, s2_p2p_tok_ready, s2_scale_stage, fold=g2_fold_v, claim_ahead=_g2_claim_ahead,
-                        next_prep=_g2_next_prep if G2_FAST_NEXT else None, rank=i32_rank, **g2_ahead_kw, **g2_defer_kw)
+                        next_prep=_g2_next_prep if G2_FAST_NEXT else None, rank=i32_rank, **g2_ahead_kw)
                     # fmt: on
 
                 if const_expr(G2_U128_MIX):
@@ -5694,10 +5647,6 @@ def compile_mega_moe_stage1(
                         _g2_body(_emit_stage2_body, g2_fold_b)
                 else:
                     _g2_body(_emit_stage2_body, g2_fold_b)
-                if const_expr(G2_DEFER):
-                    g2_pend_m = g2_m_b
-                    g2_pend_fold = g2_fold_b.select(fx.Int32(1), fx.Int32(0))
-                    g2_msel = fx.Int32(1) - g2_msel
             if const_expr(G2_FAST_NEXT):
                 # Thread 0 wrote it before the last barrier every wave passed (the head's or a unit's close).
                 g2_fast = (g2_unit_b >= fx.Int32(0)).select(
@@ -5706,14 +5655,6 @@ def compile_mega_moe_stage1(
                 g2_active = g2_unit_b != fx.Int32(-1)
             else:
                 g2_active = g2_unit_b >= fx.Int32(0)
-
-        if const_expr(G2_DEFER):  # noqa: SIM102
-            # The last unit's close.
-            if g2_pend_m >= fx.Int32(0):
-                g2_pfold = g2_pend_fold != fx.Int32(0)
-                _s2c["close"](s2_lds_base + (fx.Int32(1) - g2_msel) * fx.Int32(_s2c["meta_shift"]), tid, g2_pend_m,
-                    fx.Int32(g2_num_n_blocks), s2_close_ctr, s2_p2p_tok_ready, s2_lane, s2_wave, s2_scale_stage,
-                    fold=g2_pfold, rows_rt=g2_pfold.select(fx.Int32(S2_BM + _s2c["fold_rows"]), fx.Int32(S2_BM)), rank=i32_rank)
 
         # Close G2 globally before opening Combine. Per-token readiness
         # is route-sensitive; a layer generation barrier is both
