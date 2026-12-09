@@ -39,6 +39,9 @@ _ENV = (
     "AITER_MOEV2",
 )
 E, TOPK, MODEL, INTER = 8, 2, 256, 128
+# `dtypes.fp8` freezes the host's e4m3 flavor at import (fnuz on gfx942, fn on
+# gfx950); the calls here are gfx1250's, whose fp8 is fn.
+fp8 = torch.float8_e4m3fn
 
 
 class _FellThrough(Exception):
@@ -144,7 +147,7 @@ def _mask():
 CASES = {
     "a4w4 swiglu": ({}, {}, True),
     "a8w4 (AITER_FORCE_A8W4)": ({}, {"AITER_FORCE_A8W4": "1"}, True),
-    "quant_dtype_a fp8": ({"quant_dtype_a": dtypes.fp8}, {}, True),
+    "quant_dtype_a fp8": ({"quant_dtype_a": fp8}, {}, True),
     "quant_dtype_a bf16": ({"quant_dtype_a": dtypes.bf16}, {}, False),
     "silu": ({"activation": ActivationType.Silu}, {}, True),
     "situv2 betas": (
@@ -225,16 +228,16 @@ CASES = {
     "quant_type_a mismatch": ({"quant_type_a": QuantType.per_Token}, {}, None),
     "separated": ({"gate_mode": "separated"}, {}, None),
     "bad output buffer": ({"output": "bad output"}, {}, None),
-    "quant_dtype_a2": ({"quant_dtype_a2": dtypes.fp8}, {}, True),
+    "quant_dtype_a2": ({"quant_dtype_a2": fp8}, {}, True),
     "global scales": ({"w1_global_scale": "gs", "w2_global_scale": "gs"}, {}, None),
     # Left to legacy.
-    "deterministic": ({"deterministic": True, "quant_dtype_a": dtypes.fp8}, {}, None),
+    "deterministic": ({"deterministic": True, "quant_dtype_a": fp8}, {}, None),
     "deterministic, no quant_dtype_a": ({"deterministic": True}, {}, None),
     "registered presort": ({"presort": True}, {}, True),
     "stage2_scatter": ({"stage2_scatter": "scatter"}, {}, True),
     "dispatch context": ({"context": True}, {}, True),
     "gfx950, GPU_ARCHS names gfx1250": (
-        {"arch": "gfx950", "quant_dtype_a": dtypes.fp8},
+        {"arch": "gfx950", "quant_dtype_a": fp8},
         {"AITER_USE_GROUPED_GEMM": "1", "GPU_ARCHS": "gfx950;gfx1250"},
         True,
     ),
