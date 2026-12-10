@@ -256,6 +256,13 @@ def test_gemm(
 
     # Correctness sweeps need one reference output, not a reference benchmark.
     a = reference_gemm(x, weight, x_scale, w_scale, bias, dtype, quant_mode=quant_mode)
+    # No element may miss 1e-2. Not on gfx950, where known-good outputs miss it at
+    # K >= 65536.
+    fp8_no_miss = (
+        quantDtype == dtypes.fp8 and quant_mode == "per-token" and get_gfx() == "gfx942"
+    )
+    no_miss_check = assertAllclose if fp8_no_miss else checkAllclose
+    no_miss_ratio = 0 if fp8_no_miss else 0.05
     # skip_ck bypasses gemm_a8w8_CK (module_gemm_a8w8) only.
     # run_gemm_ck_bpreshuffle is gated by quantDtype/quant_mode below.
     if skip_ck or quant_mode != "per-token":
@@ -265,7 +272,17 @@ def test_gemm(
         shape_is_tuned = (quantDtype == dtypes.fp8) and is_shape_tuned(
             m, n, k, quantDtype
         )
-        if shape_is_tuned:
+        if fp8_no_miss:
+            err_b = assertAllclose(
+                a,
+                b,
+                msg="ck (tuned): " if shape_is_tuned else "ck: ",
+                rtol=1e-2,
+                atol=1e-2,
+                tol_err_ratio=0,
+                catastrophic_check=True,
+            )
+        elif shape_is_tuned:
             err_b = checkAllclose(
                 a,
                 b,
@@ -302,8 +319,14 @@ def test_gemm(
         )
         if quantDtype == dtypes.i8 and bias is not None:
             c = c + bias
-        err_c = checkAllclose(
-            a, c, msg="ck bpreshuffle: ", rtol=1e-2, atol=1e-2, catastrophic_check=True
+        err_c = no_miss_check(
+            a,
+            c,
+            msg="ck bpreshuffle: ",
+            rtol=1e-2,
+            atol=1e-2,
+            tol_err_ratio=no_miss_ratio,
+            catastrophic_check=True,
         )
     else:
         avg_c = None
@@ -353,6 +376,7 @@ def test_gemm(
             msg=f"hipmm {quant_mode}: ",
             rtol=1e-2,
             atol=1e-2,
+            tol_err_ratio=no_miss_ratio,
             catastrophic_check=True,
         )
 
@@ -378,12 +402,13 @@ def test_gemm(
             bpreshuffle=True,
         )
         # e = e + bias
-        err_e = checkAllclose(
+        err_e = no_miss_check(
             a,
             e,
             msg="hipmm bpreshuffle: ",
             rtol=1e-2,
             atol=1e-2,
+            tol_err_ratio=no_miss_ratio,
             catastrophic_check=True,
         )
 
