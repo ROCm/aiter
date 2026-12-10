@@ -233,6 +233,8 @@ def fused_recurrent_kda(
     use_tdm_load = config.get("use_tdm_load", False)
     use_tdm_fused_load = config.get("use_tdm_fused_load", False)
     tdm_store_bufs = config.get("tdm_store_bufs", 2)
+    unroll_max = config.get("unroll_max", 4)
+    rms_late = config.get("rms_late", False)
     sched_strategy = config.get("sched_strategy")
     if (
         cache_state_updates
@@ -449,6 +451,8 @@ def fused_recurrent_kda(
                 "stride_state_out_slot": slot_out,
                 "ROW_ALIGNED_SLOTS": state_v_first and slot_in % row == 0,
                 "NUM_SLOTS": num_slots,
+                "UNROLL_MAX": unroll_max,
+                "RMS_LATE": rms_late,
                 "NUM_SLOTS_P2": triton.next_power_of_2(num_slots),
             }
         ),

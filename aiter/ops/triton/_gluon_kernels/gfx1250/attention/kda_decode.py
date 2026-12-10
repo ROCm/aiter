@@ -578,6 +578,8 @@ def fused_recurrent_kda_packed_decode_kernel(
     NUM_SLOTS: gl.constexpr = 1,
     NUM_SLOTS_P2: gl.constexpr = 1,
     ROW_ALIGNED_SLOTS: gl.constexpr = False,  # slot stride % K == 0: pool-wide TDM desc
+    UNROLL_MAX: gl.constexpr = 4,  # unroll the token loop up to this many slots
+    RMS_LATE: gl.constexpr = False,  # gated RMSNorm after the recurrence (latency-bound grids)
 ):
     gl.static_assert(V % BV == 0, "BV must divide V")
     gl.static_assert(32 % SK == 0, "SK must divide the wave")
@@ -635,7 +637,7 @@ def fused_recurrent_kda_packed_decode_kernel(
         and USE_TDM_LOAD
         and USE_INITIAL_STATE
     )
-    RMS_AFTER: gl.constexpr = CONV_AHEAD and USE_RMS_GATE  # gated RMSNorm of every token after the recurrence
+    RMS_AFTER: gl.constexpr = RMS_LATE and CONV_AHEAD and USE_RMS_GATE  # gated RMSNorm of every token after the recurrence
     NV: gl.constexpr = V // BV
     pid = gl.program_id(0)
     i_v = pid % NV
@@ -719,11 +721,18 @@ def fused_recurrent_kda_packed_decode_kernel(
         b_p = beta_ptr + tok0 * stride_beta_token + i_hv * V + i_v * BV
     else:
         b_p = beta_ptr + tok0 * stride_beta_token + i_hv
-    if CONV_AHEAD:  # slot-free token loads, in flight with the slab load
+    if CONV_AHEAD:
         GK: gl.constexpr = gl.BlockedLayout([1, max(1, K // (32 * NUM_WARPS))], [1, 32], [1, NUM_WARPS], [1, 0])
         GV: gl.constexpr = gl.BlockedLayout([1, max(1, V // (32 * NUM_WARPS))], [1, 32], [1, NUM_WARPS], [1, 0])
         gch_k = gl.arange(0, K, layout=gl.SliceLayout(0, GK))[None, :]
         gch_v = gl.arange(0, V, layout=gl.SliceLayout(0, GV))[None, :]
+        if USE_GATE_IN_KERNEL and HAS_DT_BIAS:
+            b_flat = gl.amd.gfx1250.buffer_load(dt_bias_ptr + i_hv * K, gch_k).to(gl.float32)
+            if USE_LOWER_BOUND:
+                b_flat = a_exp * b_flat
+        else:
+            b_flat = 0.0
+    if RMS_AFTER:  # slot-free token loads, in flight with the slab load
         g_all = ()
         og_all = ()
         for t in gl.static_range(NUM_SLOTS):
@@ -738,12 +747,6 @@ def fused_recurrent_kda_packed_decode_kernel(
                         og_p, gch_v + t * stride_og_token, mask=(gch_v >= 0) & (t < n_tok), other=0
                     ),
                 )
-        if USE_GATE_IN_KERNEL and HAS_DT_BIAS:
-            b_flat = gl.amd.gfx1250.buffer_load(dt_bias_ptr + i_hv * K, gch_k).to(gl.float32)
-            if USE_LOWER_BOUND:
-                b_flat = a_exp * b_flat
-        else:
-            b_flat = 0.0
 
     if USE_TDM_FUSED_LOAD:
         KROW: gl.constexpr = _k_row_layout(K, SK, NUM_WARPS)
@@ -965,7 +968,12 @@ def fused_recurrent_kda_packed_decode_kernel(
                     W,
                 )
                 for t in gl.static_range(NUM_SLOTS):
-                    g_t = g_all[t]
+                    if RMS_AFTER:
+                        g_t = g_all[t]
+                    else:
+                        g_t = gl.amd.gfx1250.buffer_load(
+                            g_p, gch_k + t * stride_g_token, mask=(gch_k >= 0) & (t < n_tok), other=0
+                        )
                     a_t = _gate(
                         g_t.to(gl.float32),
                         a_exp,
@@ -977,7 +985,12 @@ def fused_recurrent_kda_packed_decode_kernel(
                     )
                     ca.index(t).store(a_t)
                     if USE_RMS_GATE:
-                        og_t = og_all[t]
+                        if RMS_AFTER:
+                            og_t = og_all[t]
+                        else:
+                            og_t = gl.amd.gfx1250.buffer_load(
+                                og_p, gch_v + t * stride_og_token, mask=(gch_v >= 0) & (t < n_tok), other=0
+                            )
                         if RMS_AFTER:
                             cg.index(t).store(gl.sum(sigmoid(og_t.to(gl.float32)), axis=0))
                         else:
@@ -1045,7 +1058,7 @@ def fused_recurrent_kda_packed_decode_kernel(
     PREFETCH_DEPTH: gl.constexpr = (
         2 if USE_TDM_FUSED_LOAD else (1 if NUM_BUFFERS >= 2 else 0)
     )
-    UNROLL: gl.constexpr = CONV_AHEAD and NUM_SLOTS <= 4  # straight-line bodies while the code stays small
+    UNROLL: gl.constexpr = CONV_AHEAD and NUM_SLOTS <= UNROLL_MAX  # straight-line bodies while the code stays small
     PHASES: gl.constexpr = NUM_SLOTS if UNROLL else (1 if PREFETCH_DEPTH == 0 else 2)
     n_steady = gl.where(n_tok > PREFETCH_DEPTH, n_tok - PREFETCH_DEPTH, 0)
     if RMS_AFTER:  # every token's o, one lane per V row

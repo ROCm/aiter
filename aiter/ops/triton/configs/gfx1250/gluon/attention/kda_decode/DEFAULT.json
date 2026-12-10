@@ -37,7 +37,9 @@
     "use_tdm_load": true,
     "use_tdm_store": true,
     "tdm_store_bufs": 2,
-    "sched_strategy": "max-ilp"
+    "sched_strategy": "max-ilp",
+    "unroll_max": 6,
+    "rms_late": true
   },
   "t_gt1_seq_heads_geq_3072": {
     "BV": 64,
