@@ -93,7 +93,7 @@ def run_benchmark(args):
     )
 
 
-def main():
+def main(args: list[str] | None = None):
     parser = get_parser(kernel_name="fused attention Q/K norm + RoPE")
     parser.description = __doc__
     parser.add_argument(
@@ -106,7 +106,7 @@ def main():
         parser, action="--metric", choices=["time", "bandwidth"], default="time"
     )
     parser.add_argument("--output", action="store_true", help="save the plot")
-    run_benchmark(parser.parse_args())
+    run_benchmark(parser.parse_args(args=args))
 
 
 if __name__ == "__main__":

@@ -394,6 +394,24 @@ This is the Kimi-K3 MLA output gate `x * sigmoid(gate)`. The row width is
 wide (the merged q_a, kv_a and gate projection). The tool runs the fused
 provider only. It supports the `time` and `bandwidth` metrics.
 
+### Fused Q/K norm and RoPE (`fused_qk_norm_rope`)
+
+| Field        | Type | Description                                                         |
+|--------------|------|---------------------------------------------------------------------|
+| `hq`         | int  | Total number of query heads. The tool divides this value by TP.     |
+| `hkv`        | int  | Number of KV heads. The tool divides it by TP (at least 1).         |
+| `head_dim`   | int  | Head dimension. It must be 256.                                     |
+| `rotary_dim` | int  | Rotated width of each head. It must be 64.                          |
+
+This is the Qwen3.5 full-attention prologue: the Q/K GemmaRMSNorm `x * (1 + w)`
+and the partial NeoX RoPE, in one launch. It runs on gfx950 only. The kernel has
+one fixed topology on each GPU: 4 query heads, 1 KV head, head dimension 256 and
+rotary dimension 64. The tool skips a shape that does not match it after the TP
+split. For example, Qwen3.5-35B-A3B (16 query heads, 2 KV heads) runs only with
+`--TP 4`. The tool runs `batch_size` x `seq_len` tokens. It supports the `time`
+and `bandwidth` metrics. The kernel does not apply MRoPE sections. For text, all
+sections use the same position, so the result is the same.
+
 ### KV compressor (`kv_compressor`)
 
 | Field            | Type | Description                                                          |

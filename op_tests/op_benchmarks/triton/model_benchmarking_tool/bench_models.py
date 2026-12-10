@@ -68,6 +68,15 @@ from op_tests.op_benchmarks.triton.bench_chunk_kda import (
 from op_tests.op_benchmarks.triton.bench_fp8_mqa_logits import (
     main as bench_fp8_mqa_logits_main,
 )
+from op_tests.op_benchmarks.triton.bench_fused_attention_qk_norm_rope import (
+    HEAD_DIM as QK_NORM_ROPE_HEAD_DIM,
+)
+from op_tests.op_benchmarks.triton.bench_fused_attention_qk_norm_rope import (
+    QUERY_HEADS as QK_NORM_ROPE_Q_HEADS,
+)
+from op_tests.op_benchmarks.triton.bench_fused_attention_qk_norm_rope import (
+    main as bench_fused_attention_qk_norm_rope_main,
+)
 from op_tests.op_benchmarks.triton.bench_fused_clamp_act_mul import (
     main as bench_fused_clamp_act_mul_main,
 )
@@ -193,6 +202,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
     "moe_situ_epilogue": bench_moe_situ_epilogue_main,
     "fused_sigmoid_mul": bench_fused_sigmoid_mul_main,
+    "fused_qk_norm_rope": bench_fused_attention_qk_norm_rope_main,
     "unified_attention": bench_unified_attention_main,
     "kv_compressor": bench_fused_kv_compress_main,
     "fp8_mqa_logits": bench_fp8_mqa_logits_main,
@@ -235,8 +245,12 @@ KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fp8_mqa_logits": ("time", "throughput"),
     "moe_situ_epilogue": ("time",),
     "fused_sigmoid_mul": ("time", "bandwidth"),
+    "fused_qk_norm_rope": ("time", "bandwidth"),
     "topk_indexer": ("time",),
 }
+
+# The fused Q/K norm + RoPE kernel rotates the first 64 dims of each head.
+QK_NORM_ROPE_ROTARY_DIM = 64
 
 # The fused KV compressor bench supports only this head dimension.
 KV_COMPRESSOR_HEAD_DIM = 512
@@ -1612,6 +1626,62 @@ class FusedClampActMulKernelHandler(KernelHandler):
         }
 
 
+class FusedQkNormRopeKernelHandler(KernelHandler):
+    """Handler for the fused Q/K norm + partial RoPE (Qwen3.5 full attention).
+
+    The kernel has one fixed topology per rank: QK_NORM_ROPE_Q_HEADS query
+    heads, one KV head, head dim 256 and rotary dim 64.
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hq", "hkv"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        hq, hkv = int(shape["hq"]), int(shape["hkv"])
+        head_dim = int(shape["head_dim"])
+        rotary_dim = int(shape["rotary_dim"])
+        if (hq, hkv, head_dim, rotary_dim) != (
+            QK_NORM_ROPE_Q_HEADS,
+            1,
+            QK_NORM_ROPE_HEAD_DIM,
+            QK_NORM_ROPE_ROTARY_DIM,
+        ):
+            return (
+                f"the fused kernel needs {QK_NORM_ROPE_Q_HEADS} query heads, 1 KV "
+                f"head, head_dim={QK_NORM_ROPE_HEAD_DIM} and "
+                f"rotary_dim={QK_NORM_ROPE_ROTARY_DIM} on each GPU; this shape "
+                f"has hq={hq}, hkv={hkv}, head_dim={head_dim}, "
+                f"rotary_dim={rotary_dim} at TP={self._tp}"
+            )
+        return None
+
+    def build_args(self) -> str:
+        return f"-M {self._M} --metric {self._metric}"
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "fused_qk_norm_rope")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "hq": shape["hq"],
+            "hkv": shape["hkv"],
+            "head_dim": shape["head_dim"],
+            "rotary_dim": shape["rotary_dim"],
+            self._metric: bench_result,
+        }
+
+
 class FusedSigmoidMulKernelHandler(KernelHandler):
     """Handler for the fused x * sigmoid(gate) (Kimi-K3 MLA output gate).
 
@@ -1748,6 +1818,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
     (lambda k: k == "sparse_mqa_prefill", SparseMqaPrefillKernelHandler),
     (lambda k: k == "fused_clamp_act_mul", FusedClampActMulKernelHandler),
+    (lambda k: k == "fused_qk_norm_rope", FusedQkNormRopeKernelHandler),
     (lambda k: k == "fused_sigmoid_mul", FusedSigmoidMulKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),
 ]
@@ -1987,6 +2058,10 @@ def run_benchmarks(
                         "use --metric time or bandwidth."
                     )
                     continue
+
+            if kernel == "fused_qk_norm_rope" and arch_info.get_arch() != "gfx950":
+                print(f"{kernel} runs on gfx950 only. Skipping {kernel}.")
+                continue
 
             if kernel == "attn_res" and metric == "throughput":
                 print(
