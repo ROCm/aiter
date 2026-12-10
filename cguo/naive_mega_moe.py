@@ -184,12 +184,11 @@ def naive_moe_experts(
 
     _, psum, a, a_scale, row_map = naive_route_gather(
         x, x_scale, topk_ids, num_valid, first_expert=first_expert, experts=E,
-        align=align, m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k,
-        scatter=(topk_weights, comb.row0, comb.max_tokens, comb.row_units),
+        align=align, m_rows=m_rows, scatter=(topk_weights, comb.row0, comb.max_tokens, comb.row_units),
     )  # fmt: skip
     a2, a2_scale = naive_grouped_gemm_mxfp4(
         a, a_scale, w1, w1_scale, psum, **t1.kwargs(),
-        silu_mxfp4=(t2.tile_m, t2.tile_k),
+        silu_mxfp4=True,
     )  # fmt: skip
     naive_grouped_gemm_mxfp4(
         a2, a2_scale, w2, w2_scale, psum, **t2.kwargs(),

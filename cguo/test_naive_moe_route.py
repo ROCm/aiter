@@ -84,8 +84,7 @@ def run_case(recv, num_valid, rank, seed):
     for call in range(2):  # the second call checks that psum reset the counters
         rows, psum, a, a_scale, row_map = naive_route_gather(
             x, x_s_wire, ids, nv, first_expert=first, experts=EPR, align=align,
-            m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k,
-            scatter=(wts, comb_row0, max_tokens, units),
+            m_rows=m_rows, scatter=(wts, comb_row0, max_tokens, units),
         )  # fmt: skip
         torch.cuda.synchronize()
         if not torch.equal(psum, ref_psum):
@@ -111,8 +110,7 @@ def run_case(recv, num_valid, rank, seed):
         tok = kept.nonzero()[:, 0]
         if not torch.equal(a[r], x[tok]):
             errors.append(f"call {call}: payload rows differ")
-        a_scale_rows = a_scale.permute(0, 2, 1, 3).reshape(m_rows, HIDDEN // 32)
-        if not torch.equal(a_scale_rows[r], x_s_wire[tok, : HIDDEN // 32]):
+        if not torch.equal(a_scale[r], x_s_wire[tok, : HIDDEN // 32]):
             errors.append(f"call {call}: scale rows differ")
         k = kept.nonzero()[:, 1]
         dst = comb_row0[tok // max_tokens] + ((tok % max_tokens) * TOPK + k).to(torch.int32) * units
@@ -124,7 +122,7 @@ def run_case(recv, num_valid, rank, seed):
     ok = not errors
     print(
         f"[{'PASS' if ok else 'FAIL'}] recv={recv} live={num_valid} rank={rank} align={align} "
-        f"m_rows={m_rows} tile_k={t1.tile_k} local_routes={int((ref_rows >= 0).sum())}"
+        f"m_rows={m_rows} local_routes={int((ref_rows >= 0).sum())}"
         + ("" if ok else ": " + "; ".join(errors)),
         flush=True,
     )

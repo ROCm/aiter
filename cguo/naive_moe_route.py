@@ -14,7 +14,7 @@ Input: mori's token-major recv rows (fp4 payload, e8m0 rows, global topk ids,
                the next call (this is its only reader, so no extra launch).
     3. gather  one wave per route. row = starts[e] + slot goes to route_rows,
                the payload row to a[row], and its e8m0 scales straight into
-               GEMM1's [M/tile_m][K/tile_k][tile_m][tile_k/32] layout, and
+               a_scale[row] (row-major, GEMM1's A scale), and
                GEMM2's row map: row_map[row] = (the TDM row of route (s, t, k)'s
                comb slot on its source rank s, the route's weight), production's
                interleaved (dst, weight) row map.
@@ -189,25 +189,20 @@ def build_psum(experts, align):
 
 
 @functools.cache
-def build_gather(hidden, tile_m, tile_k, max_tokens, row_units):
+def build_gather(hidden, max_tokens, row_units):
     """Recv row r is source rank r // max_tokens's token r % max_tokens, and one
     comb slot spans row_units TDM rows (see naive_moe_p2p.CombScatter)."""
     PAY_UNITS = hidden // 2 // 16  # 16-byte buffer ops per payload row
     assert (
         PAY_UNITS % WAVE == 0
     ), f"hidden={hidden}: payload row is not whole waves of 16 B"
-    assert (
-        hidden % tile_k == 0
-    ), f"hidden={hidden} must be a multiple of tile_k={tile_k}"
+    assert hidden % 128 == 0, f"hidden={hidden}: e8m0 rows of whole dwords"
     SC_DW = hidden // 32 // 4  # e8m0 dwords per row
-    K_TILES = hidden // tile_k
-    CHUNK_DW = tile_k // 32 // 4  # dwords of one (row, K tile) scale chunk
-    BLOCK_DW = tile_m * CHUNK_DW  # dwords of one (M tile, K tile) scale block
     ROUTES = BLOCK // WAVE  # routes per workgroup
     MAX_TOKENS, ROW_UNITS = max_tokens, row_units
 
     @flyc.kernel(
-        name=f"naive_moe_gather_h{hidden}_m{tile_m}_k{tile_k}_rowmap",
+        name=f"naive_moe_gather_h{hidden}_rowmap",
         known_block_size=[BLOCK, 1, 1],
     )
     def kernel(
@@ -217,7 +212,7 @@ def build_gather(hidden, tile_m, tile_k, max_tokens, row_units):
         starts: fx.Pointer,  # [experts] int32
         route_rows: fx.Pointer,  # [routes] int32: slot in, contiguous row out
         a: fx.Pointer,  # [M, hidden/2] out
-        a_scale: fx.Pointer,  # [M/tile_m, K_TILES, tile_m, tile_k/32] e8m0 out
+        a_scale: fx.Pointer,  # [M, hidden/32] e8m0 out
         topk_weights: fx.Pointer,  # [routes] fp32
         comb_row0: fx.Pointer,  # [world] int32, rank s's first comb TDM row
         row_map: fx.Pointer,  # [M, 2] int32 out, (TDM row, weight bits)
@@ -265,22 +260,17 @@ def build_gather(hidden, tile_m, tile_k, max_tokens, row_units):
             for i in range_constexpr(PAY_UNITS // WAVE):
                 fx.copy(atom, frags[i], fx.slice(a_t, (dst_u + i * WAVE, None)))
 
-            # Scales: one dword per lane; dword d belongs to K tile d // CHUNK_DW.
+            # Scales: one dword per lane.
             xs_t = ptr_buf_tensor(x_scale)
             as_t = ptr_buf_tensor(a_scale)
             src_d = token * fx.Uint32(x_scale_row_dwords)
-            dst_d = (row // tile_m) * (K_TILES * BLOCK_DW) + (row % tile_m) * CHUNK_DW
             for i in range_constexpr(ceildiv(SC_DW, WAVE)):
                 d = lane + i * WAVE
                 if const_expr((i + 1) * WAVE <= SC_DW):
-                    as_t[dst_d + d // CHUNK_DW * BLOCK_DW + d % CHUNK_DW] = xs_t[
-                        src_d + d
-                    ]
+                    as_t[row * SC_DW + d] = xs_t[src_d + d]
                 else:
                     if d < SC_DW:
-                        as_t[dst_d + d // CHUNK_DW * BLOCK_DW + d % CHUNK_DW] = xs_t[
-                            src_d + d
-                        ]
+                        as_t[row * SC_DW + d] = xs_t[src_d + d]
 
     @flyc.jit
     def launch(
@@ -333,8 +323,6 @@ def naive_route_gather(
     experts,
     align,
     m_rows,
-    tile_m,
-    tile_k,
     scatter,
 ):
     """Route map and GEMM1's A operand, from token-major recv rows.
@@ -343,14 +331,14 @@ def naive_route_gather(
                (row strides may be the wire's)
     topk_ids   [R, K] int32 global ids; experts [first_expert, first_expert + experts)
     num_valid  [1] int32, rows past it are dead
-    align      expert starts are multiples of it; m_rows (a multiple of align)
-               bounds the contiguous rows, tile_m / tile_k are GEMM1's tile
+    align      expert starts are multiples of it (GEMM1's tile_m divides it);
+               m_rows (a multiple of align) bounds the contiguous rows
     Returns
       route_rows [R, K] int32 contiguous row of each route, DROPPED_ROUTE_ROW
                  for routes on other ranks and dead rows
       psum       [experts] int32, expert e owns rows [start[e], psum[e])
       a          [m_rows, hidden/2] uint8
-      a_scale    [m_rows/tile_m, hidden/tile_k, tile_m, tile_k/32] uint8
+      a_scale    [m_rows, hidden/32] uint8
       row_map    [m_rows, 2] int32, GEMM2's per-row (TDM row of the route's
                  comb slot, fp32 weight bits); padding rows unset
 
@@ -361,7 +349,7 @@ def naive_route_gather(
     x, x_scale = x.view(torch.uint8), x_scale.view(torch.uint8)
     R, K = topk_ids.shape
     hidden = 2 * x.shape[1]
-    assert m_rows % align == 0 and align % tile_m == 0
+    assert m_rows % align == 0
     if x.stride(1) != 1 or x.stride(0) % 16 or x.data_ptr() % 16:
         x = x.contiguous()
     if x_scale.stride(1) != 1 or x_scale.stride(0) % 4 or x_scale.data_ptr() % 4:
@@ -375,11 +363,7 @@ def naive_route_gather(
     starts = torch.empty(experts, dtype=torch.int32, device=dev)
     psum = torch.empty(experts, dtype=torch.int32, device=dev)
     a = torch.empty((m_rows, hidden // 2), dtype=torch.uint8, device=dev)
-    a_scale = torch.empty(
-        (m_rows // tile_m, hidden // tile_k, tile_m, tile_k // 32),
-        dtype=torch.uint8,
-        device=dev,
-    )
+    a_scale = torch.empty((m_rows, hidden // 32), dtype=torch.uint8, device=dev)
     weights, comb_row0, max_tokens, row_units = scatter
     weights = weights.to(torch.float32).contiguous()
     assert weights.shape == topk_ids.shape and comb_row0.dtype == torch.int32
@@ -397,7 +381,7 @@ def naive_route_gather(
         stream,
     )
     _run_compiled(
-        build_gather(hidden, tile_m, tile_k, max_tokens, row_units), ptr_arg(x), ptr_arg(x_scale),
+        build_gather(hidden, max_tokens, row_units), ptr_arg(x), ptr_arg(x_scale),
         ptr_arg(topk_ids), ptr_arg(starts), ptr_arg(route_rows), ptr_arg(a), ptr_arg(a_scale),
         ptr_arg(weights), ptr_arg(comb_row0), ptr_arg(row_map),
         R * K, K, first_expert, x.stride(0) // 16, x_scale.stride(0) // 4, stream,

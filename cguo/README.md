@@ -7,7 +7,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `naive_grouped_gemm_mxfp4.py` | naive kernel：`build_naive_grouped_gemm`（编译期配置）、`preshuffle_weights`（权重转线上布局）、`preshuffle_act_scale`（A scale 按 (M tile, K tile) 分块）、`interleave_gate_up`（w1 的 gate / up 按 16 行配对）、`naive_grouped_gemm_mxfp4`（host 入口；`silu_mxfp4` 时 epilogue 做 SiLU·mul + MXFP4，见 `MEGAMOE_GFX1250.md`「第 2 步」；`scatter` 时 epilogue 乘路由权重，用 TDM gather-store 把每行直接写进源 rank 的 `comb` 槽，见 `NAIVE_ALIGN_PLAN.md`「5a / 5b」） |
+| `naive_grouped_gemm_mxfp4.py` | naive kernel：`build_naive_grouped_gemm`（编译期配置）、`preshuffle_weights`（权重转线上布局）、`interleave_gate_up`（w1 的 gate / up 按 16 行配对）、`naive_grouped_gemm_mxfp4`（host 入口；A 和 A scale 都按行排（`[M, K/32]`，第 4 步起）；`silu_mxfp4` 时 epilogue 做 SiLU·mul + MXFP4，见 `MEGAMOE_GFX1250.md`「第 2 步」；`scatter` 时 epilogue 乘路由权重，用 TDM gather-store 把每行直接写进源 rank 的 `comb` 槽，见 `NAIVE_ALIGN_PLAN.md`「5a / 5b」） |
 | `test_naive_grouped_gemm.py` | 正确性：和 torch fp32 参考对比，并检查专家之间的 padding 行没有被写 |
 | `bench_vs_prod.py` | 和线上 kernel 对比速度：dsv41 Flash TP4 a4w4，按 `dsv41_flash_tuned_grouped_fmoe.csv` 的 tile / wave / num_buffers 配置 |
 | `naive_mega_moe.py`、`bench_naive_mega_moe.py`、`test_naive_mega_moe.py` | 在这个 kernel 上搭的 MegaMoE（EP4 端到端），见 `MEGAMOE_GFX1250.md`「naive MegaMoE」 |

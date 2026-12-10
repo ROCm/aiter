@@ -10,9 +10,9 @@ Each K tile of A, W and both e8m0 scales moves global -> LDS by TDM, then LDS
 -> registers in the WMMA lane layout. Everything else is still stripped:
 
 * weights in the production layouts ((16,16)-preshuffled fp4, n32k4 e8m0; see
-  preshuffle_weights), activations plain row-major, activation scales grouped
-  per (M tile, K tile) so each K tile is one contiguous TDM run (see
-  preshuffle_act_scale; production's m16k4 layout serves the same purpose),
+  preshuffle_weights), activations and their e8m0 scales plain row-major (a K
+  tile of scales is one tile_k/32-byte run per row, as production's compact
+  dispatch lands them),
 * m_warp x n_warp waves per workgroup (each owns one sub-tile of the output,
   every wave issues its share of each of the four TDM copies), num_buffers LDS stages
   (production's choice of pipeline: with tile_m <= 32 or two stages all of them are
@@ -22,8 +22,8 @@ Each K tile of A, W and both e8m0 scales moves global -> LDS by TDM, then LDS
 * one V_WMMA_SCALE per (16-row M, 32/16-row N) block, two register slots so
   each K step's WMMAs overlap the next step's LDS reads (across K tiles too),
 * epilogue staged in LDS and written by TDM: bf16, or SiLU(gate) * up
-  quantized to MXFP4 with its e8m0 scales stored straight into GEMM2's A-scale
-  layout (``silu_mxfp4``), or production's EP scatter (``scatter``): every row
+  quantized to MXFP4, GEMM2's A and its row-major e8m0 scales
+  (``silu_mxfp4``), or production's EP scatter (``scatter``): every row
   times its route weight, to bf16, and TDM gather-stores 8 rows at a time to
   the rows a row map names, e.g. a comb slot on another rank (no bias),
 * workgroups in production's grouped swizzle order (GROUP_M M tiles per sweep
@@ -99,12 +99,12 @@ def _silu_mul(g, u):
 @functools.cache
 def build_naive_grouped_gemm(
     *, N, K, n_experts, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, a_is_fp4,
-    silu_mxfp4=None, scatter_stride=None,
+    silu_mxfp4=False, scatter_stride=None,
 ):  # fmt: skip
     """Return the ``@flyc.jit`` launcher for one compile-time configuration.
 
     ``K`` must already be a multiple of ``tile_k`` (the host wrapper pads it).
-    ``silu_mxfp4 = (tile_m2, tile_k2)`` fuses SiLU(gate) * up and the MXFP4 quant
+    ``silu_mxfp4`` fuses SiLU(gate) * up and the MXFP4 quant
     of GEMM2's A into the epilogue; ``scatter_stride`` (bytes between two TDM
     rows of the destination) selects the EP scatter epilogue (see
     naive_grouped_gemm_mxfp4).
@@ -141,8 +141,6 @@ def build_naive_grouped_gemm(
     A_TILE_BYTES = A_ROW_BYTES // K_TILES  # one row inside one K tile
     W_TILE_BYTES = W_ROW_BYTES // K_TILES
     SC_TILE_BYTES = SC_ROW_BYTES // K_TILES  # one dword per WMMA K step
-    AS_BLOCK_BYTES = tile_m * SC_TILE_BYTES  # A scales of one (M tile, K tile)
-    AS_ROW_BYTES = K_TILES * AS_BLOCK_BYTES  # ... of one M tile, every K tile
     A_STEP_BYTES = A_TILE_BYTES // K_STEPS  # one row inside one WMMA K step
     W_STEP_BYTES = W_TILE_BYTES // K_STEPS
     A_DWORDS = A_ROWS * A_STEP_BYTES // (4 * WAVE)  # 8 (fp4) or 16 (fp8)
@@ -169,15 +167,12 @@ def build_naive_grouped_gemm(
     REFILL_AFTER_READ = tile_m <= 32 or NB <= 2
     # C tile, reusing the stages: tile_n bf16, or tile_n / 4 fp4 bytes (silu_mxfp4:
     # tile_n / 2 activated columns). +16 elements spread the ds_store banks.
-    if silu_mxfp4 is not None:
-        Q_TILE_M, Q_TILE_K = silu_mxfp4  # GEMM2's tile_m / tile_k
+    if silu_mxfp4:
         assert a_is_fp4, "silu_mxfp4 pairs gate / up inside 32-row a4w4 WMMA blocks"
         assert WARP_N % (2 * W_ROWS) == 0, (
             f"tile_n/n_warp={WARP_N}: one 32-column MX block takes two WMMA blocks"
         )  # fmt: skip
-        assert (N // 2) % Q_TILE_K == 0, f"N/2={N // 2} must be a multiple of tile_k2"
-        Q_K_TILES = N // 2 // Q_TILE_K  # GEMM2 K tiles
-        Q_KB = Q_TILE_K // 32  # e8m0 bytes of one (row, GEMM2 K tile)
+        Q_ROW = N // 64  # e8m0 bytes of one row of GEMM2's A (N/2 columns)
         C_ELEM, C_N, C_STRIDE = fx.Int8, tile_n // 4, N // 4
     else:
         C_ELEM, C_N, C_STRIDE = fx.BFloat16, tile_n, N
@@ -188,7 +183,7 @@ def build_naive_grouped_gemm(
     # index vector, lane l holds row l % 8 of pass l // 8.
     SCATTER = scatter_stride is not None
     if SCATTER:
-        assert silu_mxfp4 is None, "the scatter epilogue is GEMM2's: bf16 out"
+        assert not silu_mxfp4, "the scatter epilogue is GEMM2's: bf16 out"
         assert scatter_stride % 4 == 0, f"scatter_stride={scatter_stride}: whole dwords"
         S_GRP = 8
         S_GROUPS = ceildiv(tile_m, S_GRP)
@@ -200,7 +195,7 @@ def build_naive_grouped_gemm(
     COPIES = 4
 
     fmt = "a4w4" if a_is_fp4 else "a8w4"
-    epi = "" if silu_mxfp4 is None else f"_silu_q{Q_TILE_M}x{Q_TILE_K}"
+    epi = "_silu" if silu_mxfp4 else ""
     epi += f"_scatter{scatter_stride}" if SCATTER else ""
     name = (
         f"naive_grouped_gemm_tdm_{fmt}_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
@@ -216,10 +211,10 @@ def build_naive_grouped_gemm(
     @flyc.kernel(name=name, known_block_size=[BLOCK, 1, 1])
     def kernel(
         c: fx.Pointer,  # [M, N] bf16, or [M, N/4] fp4 (silu_mxfp4); scatter: TDM row 0
-        c_scale: fx.Pointer,  # silu_mxfp4: [M/tile_m2, N/2/tile_k2, tile_m2, tile_k2/32] e8m0
+        c_scale: fx.Pointer,  # silu_mxfp4: [M, N/64] e8m0
         a: fx.Pointer,  # [M, A_ROW_BYTES]
         w: fx.Pointer,  # [E, N, K/2]
-        a_scale: fx.Pointer,  # [M/tile_m, K_TILES, tile_m, SC_TILE_BYTES] e8m0
+        a_scale: fx.Pointer,  # [M, K/32] e8m0
         w_scale: fx.Pointer,  # [E, N, K/32] e8m0
         psum: fx.Pointer,  # [E] int32
         m_tiles: fx.Int32,  # M tiles in the launched grid
@@ -301,8 +296,7 @@ def build_naive_grouped_gemm(
         tdm_loads = [
             tdm_k_tile(a, m_row0, tile_m, A_ROW_BYTES, A_TILE_BYTES, A_LDS, A_LDS_PITCH),
             tdm_k_tile(w, w_grp0, tile_n // 16, WG_ROW_BYTES, WG_TILE_BYTES, W_LDS),
-            # one row per M tile; K tile kt is its kt-th contiguous block
-            tdm_k_tile(a_scale, fx.Int64(m_tile), 1, AS_ROW_BYTES, AS_BLOCK_BYTES, AS_LDS),
+            tdm_k_tile(a_scale, m_row0, tile_m, SC_ROW_BYTES, SC_TILE_BYTES, AS_LDS),
             tdm_k_tile(w_scale, ws_grp0, tile_n // 32, SB_ROW_BYTES, SB_TILE_BYTES, WS_LDS),
         ]
 
@@ -472,7 +466,7 @@ def build_naive_grouped_gemm(
             # column (v // 8) * 16 + (l // 16) * 8 + v % 8 of the WMMA block.
             rocdl.sched_barrier(0)  # keep the last tile's loads out of the epilogue
             fx.barrier()  # C overwrites the stages: every wave is done reading them
-            if const_expr(silu_mxfp4 is None):  # fp32 -> bf16
+            if const_expr(not silu_mxfp4):  # fp32 -> bf16
                 for wm in range_constexpr(WM_REP):
                     row = wm_base + wm * A_ROWS + row16
                     for wn in range_constexpr(WN_REP):
@@ -493,8 +487,7 @@ def build_naive_grouped_gemm(
                 scale_t = ptr_buf_tensor(c_scale, fx.Int8)
                 for wm in range_constexpr(WM_REP):
                     row = wm_base + wm * A_ROWS + row16
-                    m = blk_m + row
-                    scale_row = (m // Q_TILE_M) * (Q_K_TILES * Q_TILE_M * Q_KB) + (m % Q_TILE_M) * Q_KB
+                    scale_row = (blk_m + row) * Q_ROW
                     for mx in range_constexpr(WN_REP // 2):
                         halves = []
                         for h in range_constexpr(2):
@@ -511,7 +504,7 @@ def build_naive_grouped_gemm(
                             st32(lds_base, row * C_PITCH + col, Vec.from_elements([fx.Int32(packed)], fx.Int32))
                         kb = (blk_n + wn_base + 2 * mx * W_ROWS) // 64  # MX block = column / 32
                         if khalf == 0:  # both halves hold the block's scale
-                            scale_t[scale_row + (kb // Q_KB) * (Q_TILE_M * Q_KB) + kb % Q_KB] = fx.Int8(e8m0)
+                            scale_t[scale_row + kb] = fx.Int8(e8m0)
             fx.barrier()
 
             # ---- 6. LDS -> global, by TDM ----------------------------------------
@@ -528,7 +521,7 @@ def build_naive_grouped_gemm(
             if const_expr(SCATTER):
                 g_off, g_rows, g_stride = fx.Int64(blk_n), scatter_rows, scatter_stride // 2
             else:
-                c_col = blk_n if const_expr(silu_mxfp4 is None) else blk_n // 4
+                c_col = blk_n // 4 if const_expr(silu_mxfp4) else blk_n
                 g_off = fx.Int64(blk_m) * C_STRIDE + fx.Int64(c_col)
                 g_rows, g_stride = valid_rows, C_STRIDE
             g_c = fx.Tensor(
@@ -627,22 +620,6 @@ def interleave_gate_up(w):
     return w.reshape(E, 2, N // 32, 16, *w.shape[2:]).transpose(1, 2).reshape(w.shape)
 
 
-def preshuffle_act_scale(a_scale, tile_m, tile_k):
-    """[M, K/32] e8m0 -> [M/tile_m, Kp/tile_k, tile_m, tile_k/32] (Kp = K rounded up).
-
-    Row-major scales cost the A-scale TDM one tile_k/32-byte run per row; grouped
-    by (M tile, K tile) they are one run per K tile. A real pipeline has the
-    quantizer write this layout, so it stays outside the GEMM like the weights'.
-    """
-    a_scale = a_scale.view(torch.uint8)
-    M = a_scale.shape[0]
-    assert M % tile_m == 0, f"M={M} must be a multiple of tile_m={tile_m}"
-    kp = ceildiv(32 * a_scale.shape[-1], tile_k) * tile_k
-    a_scale = _pad_last_dim(a_scale, kp // 32, 127)
-    blocks = a_scale.view(M // tile_m, tile_m, kp // tile_k, tile_k // 32)
-    return blocks.permute(0, 2, 1, 3).contiguous()
-
-
 def naive_grouped_gemm_mxfp4(
     a,
     a_scale,
@@ -657,26 +634,23 @@ def naive_grouped_gemm_mxfp4(
     n_warp=1,
     num_buffers=2,
     out=None,
-    silu_mxfp4=None,
+    silu_mxfp4=False,
     scatter=None,
 ):
     """Grouped MXFP4 GEMM on the contiguous-M routed layout.
 
     a        [M, K/2] two fp4 per byte (low nibble first)  -> a4w4
              [M, K]   torch.float8_e4m3fn                  -> a8w4
-    a_scale  [M/tile_m, Kp/tile_k, tile_m, tile_k/32] e8m0 from
-             preshuffle_act_scale(a_scale, tile_m, tile_k)
+    a_scale  [M, K/32] e8m0
     w        [E, N, Kp/2] fp4 and w_scale [E, N/32, Kp/128*128] e8m0, both from
              preshuffle_weights(..., tile_k) (Kp = K rounded up to tile_k)
     psum     [E] int32, expert e owns rows [starts[e], psum[e]); starts must be
              multiples of tile_m (build the layout with this tile_m)
     out      [M, N] bf16; rows outside every expert are left untouched
-    silu_mxfp4  (tile_m2, tile_k2), a4w4 only: w's rows are a gate / up pair
-             from interleave_gate_up, and the epilogue writes SiLU(gate) * up as
-             GEMM2's A instead of bf16: fp4 out [M, N/4] (rows outside every
-             expert untouched) and e8m0 out_scale in
-             preshuffle_act_scale(., tile_m2, tile_k2)'s layout,
-             [M/tile_m2, N/2/tile_k2, tile_m2, tile_k2/32]. Scales are per 32
+    silu_mxfp4  a4w4 only: w's rows are a gate / up pair from
+             interleave_gate_up, and the epilogue writes SiLU(gate) * up as
+             GEMM2's A instead of bf16: fp4 out [M, N/4] and e8m0 out_scale
+             [M, N/64] (rows outside every expert untouched). Scales are per 32
              columns with the RoundUp rule (2^ceil(log2(amax / 6))).
     scatter  (row_map, base, stride, rows): production's EP scatter epilogue
              instead of ``out``. Row r becomes bf16(out[r] * weight) and goes to
@@ -696,41 +670,32 @@ def naive_grouped_gemm_mxfp4(
     assert Kp % tile_k == 0, "weights must come from preshuffle_weights(..., tile_k)"
     assert tuple(w_scale.shape) == (n_experts, N // 32, Kp // WMMA_K * 128)
     M = a.shape[0]
-    assert tuple(a_scale.shape) == (M // tile_m, Kp // tile_k, tile_m, tile_k // 32), (
-        "a_scale must come from preshuffle_act_scale(a_scale, tile_m, tile_k)"
-    )
+    assert a_scale.shape[0] == M and a_scale.shape[1] <= Kp // 32, f"a_scale must be [{M}, K/32]"
     a_bytes = Kp // 2 if a_is_fp4 else Kp
     assert a.shape[-1] <= a_bytes, f"a has {a.shape[-1]} bytes per row, Kp={Kp}"
 
     a = _pad_last_dim(a, a_bytes, 0).contiguous()
-    a_scale = a_scale.contiguous()
+    a_scale = _pad_last_dim(a_scale, Kp // 32, 127).contiguous()  # 127: scale 1.0
     w, w_scale = w.contiguous(), w_scale.contiguous()
     psum = psum.to(torch.int32).contiguous()
     assert psum.numel() == n_experts
 
     scatter_stride, scatter_rows = None, 0
     if scatter is not None:
-        assert silu_mxfp4 is None and out is None, "scatter replaces out"
+        assert not silu_mxfp4 and out is None, "scatter replaces out"
         row_map, base, scatter_stride, scatter_rows = scatter
         assert row_map.dtype == torch.int32 and tuple(row_map.shape) == (M, 2)
         assert base % 16 == 0 and scatter_stride % 4 == 0 and 0 < scatter_rows < 2**31
         c_arg = c_scale_arg = flyc.from_c_void_p(fx.Uint8, base)
         rm_arg = ptr_arg(row_map.contiguous())
-    elif silu_mxfp4 is None:
+    elif not silu_mxfp4:
         if out is None:
             out = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
         out_scale = out  # unused by the bf16 epilogue
     else:
-        silu_mxfp4 = tuple(silu_mxfp4)
-        tile_m2, tile_k2 = silu_mxfp4
-        assert M % tile_m2 == 0, f"M={M} must be a multiple of tile_m2={tile_m2}"
         if out is None:
             out = torch.empty((M, N // 4), dtype=torch.uint8, device=a.device)
-        out_scale = torch.empty(
-            (M // tile_m2, N // 2 // tile_k2, tile_m2, tile_k2 // 32),
-            dtype=torch.uint8,
-            device=a.device,
-        )
+        out_scale = torch.empty((M, N // 64), dtype=torch.uint8, device=a.device)
     launch = build_naive_grouped_gemm(
         N=N,
         K=Kp,
@@ -742,7 +707,7 @@ def naive_grouped_gemm_mxfp4(
         n_warp=n_warp,
         num_buffers=num_buffers,
         a_is_fp4=a_is_fp4,
-        silu_mxfp4=silu_mxfp4,
+        silu_mxfp4=bool(silu_mxfp4),
         scatter_stride=scatter_stride,
     )
     if scatter is None:
@@ -763,4 +728,4 @@ def naive_grouped_gemm_mxfp4(
     )
     if scatter is not None:
         return None
-    return out if silu_mxfp4 is None else (out, out_scale)
+    return (out, out_scale) if silu_mxfp4 else out

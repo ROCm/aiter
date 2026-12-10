@@ -30,7 +30,6 @@ from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
 from naive_grouped_gemm_mxfp4 import (
     interleave_gate_up,
     naive_grouped_gemm_mxfp4,
-    preshuffle_act_scale,
     preshuffle_weights,
 )
 
@@ -77,9 +76,8 @@ def run_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb,
 
     out = torch.full((M, N), float("nan"), dtype=torch.bfloat16, device="cuda")
     w_shuf, w_scale_shuf = preshuffle_weights(w, w_scale, tile_k)
-    a_scale_shuf = preshuffle_act_scale(a_scale, tile_m, tile_k)
     naive_grouped_gemm_mxfp4(
-        a, a_scale_shuf, w_shuf, w_scale_shuf, psum, out=out,
+        a, a_scale, w_shuf, w_scale_shuf, psum, out=out,
         tile_m=tile_m, tile_n=tile_n, tile_k=tile_k, m_warp=m_warp, n_warp=n_warp,
         num_buffers=nb,
     )  # fmt: skip
@@ -129,11 +127,10 @@ def run_scatter_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_w
     a_scale = rand_u8(M, K // 32, lo=124, hi=131)
     psum = psum.cuda()
     w_shuf, w_scale_shuf = preshuffle_weights(w, w_scale, tile_k)
-    a_scale_shuf = preshuffle_act_scale(a_scale, tile_m, tile_k)
     kw = dict(tile_m=tile_m, tile_n=tile_n, tile_k=tile_k, m_warp=m_warp, n_warp=n_warp,
               num_buffers=nb)  # fmt: skip
     plain = torch.full((M, N), float("nan"), dtype=torch.bfloat16, device="cuda")
-    naive_grouped_gemm_mxfp4(a, a_scale_shuf, w_shuf, w_scale_shuf, psum, out=plain, **kw)
+    naive_grouped_gemm_mxfp4(a, a_scale, w_shuf, w_scale_shuf, psum, out=plain, **kw)
 
     a_f32 = dequant(a.view(torch.uint8), a_scale, is_fp4)
     valid = torch.zeros(M, dtype=torch.bool, device="cuda")
@@ -164,7 +161,7 @@ def run_scatter_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_w
         row_map = torch.stack([dst_row, wts.view(torch.int32)], dim=1).contiguous()
         dst = torch.full((D + 2, N), float("nan"), dtype=torch.bfloat16, device="cuda")
         naive_grouped_gemm_mxfp4(
-            a, a_scale_shuf, w_shuf, w_scale_shuf, psum, **kw,
+            a, a_scale, w_shuf, w_scale_shuf, psum, **kw,
             scatter=(row_map, dst.data_ptr(), stride, bound),
         )  # fmt: skip
         torch.cuda.synchronize()
@@ -193,19 +190,17 @@ def run_scatter_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_w
 
 
 def run_silu_case(
-    E, inter, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb, tile_m2, tile_k2, seed
+    E, inter, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb, seed
 ):  # fmt: skip
-    """a4w4 GEMM1 [rows, 2*inter] with the silu_mxfp4 epilogue for GEMM2 tiles
-    (tile_m2, tile_k2)."""
+    """a4w4 GEMM1 [rows, 2*inter] with the silu_mxfp4 epilogue."""
     tag = (
         f"silu_mxfp4 E={E} N={2 * inter} K={K} max_rows={max_rows} "
-        f"tile={tile_m}x{tile_n}x{tile_k} w{m_warp}x{n_warp} b{nb} "
-        f"gemm2 tile_m={tile_m2} tile_k={tile_k2}"
+        f"tile={tile_m}x{tile_n}x{tile_k} w{m_warp}x{n_warp} b{nb}"
     )
     gen = torch.Generator().manual_seed(seed)
     rows = torch.randint(0, max_rows + 1, (E,), generator=gen).tolist()
     rows[0] = max(rows[0], 1)
-    starts, psum, M = build_layout(rows, max(tile_m, tile_m2))
+    starts, psum, M = build_layout(rows, tile_m)
 
     def rand_u8(*shape, lo=0, hi=256):
         return torch.randint(lo, hi, shape, generator=gen, dtype=torch.uint8).cuda()
@@ -223,9 +218,9 @@ def run_silu_case(
         interleave_gate_up(w), interleave_gate_up(w_scale), tile_k
     )
     _, out_scale = naive_grouped_gemm_mxfp4(
-        a, preshuffle_act_scale(a_scale, tile_m, tile_k), w_shuf, w_scale_shuf, psum,
+        a, a_scale, w_shuf, w_scale_shuf, psum,
         out=out, tile_m=tile_m, tile_n=tile_n, tile_k=tile_k, m_warp=m_warp,
-        n_warp=n_warp, num_buffers=nb, silu_mxfp4=(tile_m2, tile_k2),
+        n_warp=n_warp, num_buffers=nb, silu_mxfp4=True,
     )  # fmt: skip
     torch.cuda.synchronize()
 
@@ -240,7 +235,7 @@ def run_silu_case(
     q_ref, s_ref = act_mul_and_mxfp4_quant(h[valid], "silu", scaling_mode="roundup")
 
     got_q = out[valid]
-    got_s = out_scale.permute(0, 2, 1, 3).reshape(M, inter // 32)[valid]
+    got_s = out_scale[valid]
     value_miss = (mxfp4_to_f32(got_q) != mxfp4_to_f32(q_ref)).float().mean().item()
     scale_miss = (got_s != s_ref[:, : inter // 32]).float().mean().item()
     cosine = F.cosine_similarity(
@@ -288,11 +283,10 @@ SCATTER_CASES = [
 ]
 
 SILU_CASES = [
-    # E, inter, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers,
-    # GEMM2 tile_m, tile_k
-    (8, 256, 512, 40, 16, 64, 128, 1, 1, 2, 16, 128),
-    (6, 2304, 5120, 70, 32, 256, 256, 1, 4, 2, 32, 128),  # DSV4.1 Flash EP4 tpr 256
-    (6, 2304, 5120, 300, 128, 256, 256, 2, 2, 2, 32, 256),  # 2 MX blocks per wave
+    # E, inter, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers
+    (8, 256, 512, 40, 16, 64, 128, 1, 1, 2),
+    (6, 2304, 5120, 70, 32, 256, 256, 1, 4, 2),  # DSV4.1 Flash EP4 tpr 256
+    (6, 2304, 5120, 300, 128, 256, 256, 2, 2, 2),  # 2 MX blocks per wave
 ]
 
 
