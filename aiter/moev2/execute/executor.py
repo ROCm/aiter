@@ -260,16 +260,16 @@ def run(c: Call, metadata, plan, q_dtype_a, facts=None, after_sort=None):
 
 def _check_written(plan, i, before, after, done=False):
     """Raise unless segment `i` of `plan` wrote exactly the `Buf` kinds the plan says
-    it hands on (`MoePlan.handed_on`; the last segment, the output), and the output
-    too where it ended the run (`done`). Plans without boundaries, built by hand, are
-    not checked."""
+    it hands on (`MoePlan.handed_on`; the last segment, the output), or, where it
+    ended the run (`done`), the output among them. Plans without boundaries, built by
+    hand, are not checked."""
     if len(plan.boundaries) != len(plan.segments) - 1:
         return
     last = i == len(plan.segments) - 1
     declared = {"out"} if last else {b.kind for b in plan.handed_on(i)}
-    if done:
-        declared.add("out")
     written = {k for k, v in after.items() if k not in before or before[k] is not v}
+    if done and "out" in written:
+        return
     if written != declared:
         raise AssertionError(
             f"{plan.segments[i].segment.name} wrote {sorted(written)}; "

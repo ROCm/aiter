@@ -920,7 +920,8 @@ class MxmoeGemm1Unsorted(MxmoeGemm1Raw):
                 m_indices=ids,
             ),
         )
-        super().execute(run, params)
+        if not run.done:
+            super().execute(run, params)
 
 
 class MxmoeGemm2(Stage2):

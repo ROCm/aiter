@@ -110,6 +110,81 @@ def test_an_unsorted_mxmoe_row_runs_as_legacy_does():
     assert gpu_differential.run_case("a4w4", case) is None
 
 
+_ZERO_TOKEN_CASES = {
+    "two-stage": ("a16w16", (5, 2048, 256, 64, 6, "Silu", False, "bf16", False)),
+    "mxfp4": ("a4w4", (5, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4")),
+    # The shipped row (256 CUs) names an `_unsorted` stage 1, which also sorts.
+    "mxfp4 unsorted": (
+        "a4w4",
+        (2, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4"),
+    ),
+}
+
+
+@pytest.mark.parametrize("output", [False, True], ids=["new", "callers"])
+@pytest.mark.parametrize("kind", list(_ZERO_TOKEN_CASES))
+def test_a_zero_token_call_returns_after_the_sort_as_legacy_does(
+    monkeypatch, kind, output
+):
+    """The dummy step of an idle data-parallel rank (#8998): v2 returns an empty
+    `(0, model_dim)` output, the caller's where given, as legacy does, without the
+    second tuned lookup or a GEMM launch."""
+    import importlib
+
+    import torch
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.moev2 import hooks
+    from aiter.moev2.execute import executor
+
+    path_name, case = _ZERO_TOKEN_CASES[kind]
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if not _path_supports_device(path_name):
+        pytest.skip(f"{path_name} does not support this GPU architecture")
+    if kind == "mxfp4 unsorted" and get_cu_num() != 256:
+        pytest.skip("the shipped _unsorted row is tuned for 256 CUs")
+    call = gpu_differential._make_call(path_name, case)
+    for name in ("hidden_states", "topk_ids", "topk_weight"):
+        call[name] = call[name][:0]
+    model_dim = call["w2"].shape[1]
+    if output:
+        call["output"] = torch.empty(
+            (0, model_dim), dtype=call["hidden_states"].dtype, device="cuda"
+        )
+    local = importlib.import_module(f"aiter.moev2.migration.{path_name}").LOCAL
+    runs, relookups, launches = [], [], []
+    run, relookup = executor.run, local.relookup
+
+    def counted_run(c, metadata, plan, *args, **kwargs):
+        runs.append((metadata, plan))
+        return run(c, metadata, plan, *args, **kwargs)
+
+    gpu_differential._clear_dispatch_caches()
+    monkeypatch.setattr(executor, "run", counted_run)
+    monkeypatch.setattr(
+        local, "relookup", lambda *a: relookups.append(a) or relookup(*a)
+    )
+    with moev2_mode("off"):
+        expected = fm.fused_moe(**call)
+    with moev2_mode(path_name), hooks.legacy_kernel_bench(launches):
+        out = fm.fused_moe(**call)
+
+    [(metadata, plan)] = runs
+    assert not metadata.run_1stage
+    if kind == "mxfp4 unsorted":
+        assert plan.segments[0].segment.name == "mxmoe.gemm1_unsorted"
+    assert out.shape == expected.shape == (0, model_dim)
+    assert out.dtype == expected.dtype
+    if output:
+        assert out is call["output"] and expected is call["output"]
+    assert relookups == []
+    assert launches == []
+
+
 def test_an_asm_1x128_stage1_row_runs_as_legacy_does(monkeypatch, tmp_path):
     """The GPU test of the hibernating `asm.stage1_1x128`: the shipped rows that named
     it name FlyDSL now, so the call gets the row they replaced, for the running GPU."""
