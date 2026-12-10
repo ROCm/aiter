@@ -543,7 +543,7 @@ def check_compile():
         xq, x_scale = _quant_op(x)
         assert torch.equal(y, _gemm_op(xq, wq, x_scale, w_scale))
     ops = sum(
-        t in ("aiter.per_token_quant_hip", "aiter.gemm_a8w8_bpreshuffle")
+        t in ("aiter.gemm_a8w8_bpreshuffle", "aiter.per_token_quant_hip")
         for t in targets
     )
     assert ops == 2, f"the compiled graph holds {ops} of the 2 custom ops"
