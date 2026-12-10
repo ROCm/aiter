@@ -39,6 +39,7 @@ call n merge.
 
 import csv
 import ctypes
+import functools
 import math
 import os
 import socket
@@ -65,7 +66,7 @@ from aiter.ops.triton._triton_kernels.attention.k_smoothing import (
 )
 from aiter.ops.triton.attention.utils import copy_heads, lse_merge
 
-__all__ = ["RECIPES", "FusedGatherAttention", "reserve_sdma_queues"]
+__all__ = ["RECIPES", "FusedGatherAttention", "reserve_sdma_queues"]  # noqa: F822
 
 # Kernarg of the dense MHA v4 rows (16-byte slots, as aiter's populate_dense_kernarg and
 # set_lse_kernarg fill them), then the four slots of the ARRIVAL_WAIT builds and the two that
@@ -125,6 +126,7 @@ _DENSE_KERNARG = 656
 _WORKGROUP = 512
 
 # Recipe -> the manifest columns of its dense row: q/k/v formats, v_pack, q/k/v scale modes.
+# Format 3 stands for the GPU's native FP8 E4M3 (see _FP8_FORMAT).
 _ROWS = {
     "bf16": ("2", "2", "2", "0", "0", "0", "0"),
     "fp8": ("3", "3", "3", "0", "1", "1", "1"),
@@ -138,8 +140,8 @@ _ROWS = {
     "f6f4": ("7", "7", "9", "1", "5", "5", "5"),
 }
 
-# The recipes FusedGatherAttention takes.
-RECIPES = tuple(_ROWS)
+# The manifests' FP8 E4M3 format by GPU: gfx942's is FNUZ.
+_FP8_FORMAT = {"gfx942": "4"}
 
 # Quantized recipe -> how it quantizes Q, K and V, as aiter's MHA v4 does. Q and K: "bf16"
 # (none); "fp8r", Hadamard-rotated FP8 with a per-tensor scale; "int8", per-tensor;
@@ -159,6 +161,9 @@ _CODECS = {
 }
 # The K/V codecs laid out per 128-token tile.
 _TILED = ("mx6", "mx4")
+# The K and V codecs whose scales are per tensor or per channel.
+_UNTILED_K = ("bf16", "fp8r", "int8")
+_UNTILED_V = ("fp8", "fp8c")
 # Bytes per token and head of a Q codec, and of a K codec's plain token-major layout.
 _ROW_BYTES = {"bf16": 256, "fp8r": 128, "int8": 128, "mx8": 128, "mx6": 96, "mx4": 64}
 
@@ -206,14 +211,52 @@ def _manifest(path):
         return list(csv.DictReader(line for line in handle if not line.startswith("#")))
 
 
+def _asm_dir(gfx):
+    return os.path.join(
+        os.environ.get("AITER_ASM_DIR", os.path.join(AITER_ROOT_DIR, "hsa")), gfx
+    )
+
+
+def _formats(recipe, gfx):
+    fp8 = _FP8_FORMAT.get(gfx, "3")
+    q, k, v, *rest = _ROWS[recipe]
+    return (*(fp8 if f == "3" else f for f in (q, k, v)), *rest)
+
+
+def __getattr__(name):
+    # RECIPES: the recipes FusedGatherAttention takes on this GPU. Computed on first use, so
+    # importing the module needs no GPU.
+    if name == "RECIPES":
+        return _recipes()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+@functools.cache
+def _recipes():
+    """The recipes with an ARRIVAL_WAIT row on this GPU."""
+    gfx = get_gfx_runtime()
+    csv = os.path.join(_asm_dir(gfx), "fmha_v4_fwd_arrival", "fmha_v4_fwd_arrival.csv")
+    try:
+        rows = _manifest(csv)
+    except FileNotFoundError:
+        rows = []
+    keys = ("q_format", "k_format", "v_format")
+    keys += ("q_scale_mode", "k_scale_mode", "v_scale_mode")
+    have = {tuple(r[k] for k in keys) for r in rows}
+    recipes = []
+    for recipe in _ROWS:
+        q, k, v, _, q_mode, k_mode, v_mode = _formats(recipe, gfx)
+        if (q, k, v, q_mode, k_mode, v_mode) in have:
+            recipes.append(recipe)
+    return tuple(recipes)
+
+
 def _code_objects(recipe, head_dim):
     """((path, symbol, ts_qo, kernarg bytes) of the dense MHA v4 row, the same of its
     ARRIVAL_WAIT build, arrival queues, puts per head) for this GPU."""
     gfx = get_gfx_runtime()
-    asm = os.path.join(
-        os.environ.get("AITER_ASM_DIR", os.path.join(AITER_ROOT_DIR, "hsa")), gfx
-    )
-    q, k, v, v_pack, q_mode, k_mode, v_mode = _ROWS[recipe]
+    asm = _asm_dir(gfx)
+    q, k, v, v_pack, q_mode, k_mode, v_mode = _formats(recipe, gfx)
     want = {
         "q_format": q,
         "k_format": k,
@@ -864,7 +907,7 @@ def reserve_sdma_queues(group=None, num_queues=8, node_size=None, cross_transpor
     over `group`; the arguments are the constructor's.
 
     MORI connects `num_queues` queues to every rank of a group, this rank included, and puts all
-    the loopback ones on SDMA engine 0, which holds 8 queues on gfx950. ROCr also opens queues
+    the loopback ones on SDMA engine 0, which holds 8 queues on gfx942 and gfx950. ROCr also opens queues
     there, for host copies on side streams (a broadcast weight load makes them), and once it
     has, a later gather fails in hsaKmtCreateQueueExt (out of resources). Queues belong to the
     process and later communicators reuse them, so calling this before such copies, right after
@@ -907,7 +950,7 @@ class FusedGatherAttention:
 
     heads, local_seq, head_dim: the per-rank chunk [heads, local_seq, head_dim].
     group: the process group (default: the world).
-    num_queues: puts in flight per peer. The ARRIVAL_WAIT build fixes it (8 on gfx950).
+    num_queues: puts in flight per peer. The ARRIVAL_WAIT build fixes it (8).
     node_size: the K/V group size: ranks per node of the grid, consecutive in the group and on
         one host, at least 2 (default: the group's ranks per host). A smaller node emulates
         more hosts.
@@ -921,9 +964,10 @@ class FusedGatherAttention:
         "fp8", MXFP6 V. "f6f8": MXFP6 Q and K, FP8 V with per-channel scales. "f6f4": MXFP6 Q
         and K, MXFP4 V. With MXFP6 or MXFP4 K or V, local_seq must be a multiple of 128. The
         per-tensor and per-channel scales come from an all-reduce of the amaxes over the group
-        in each call.
+        in each call. RECIPES lists the recipes this GPU has: all of them on gfx950, and on
+        gfx942 bf16, fp8, i8fp8 and bf16fp8, whose FP8 is E4M3 FNUZ.
 
-    Limits: gfx950, head_dim 128, no causal mask. The SDMA puts need MORI_ENABLE_SDMA=1
+    Limits: gfx942 and gfx950, head_dim 128, no causal mask. The SDMA puts need MORI_ENABLE_SDMA=1
     and HSA_ENABLE_IPC_MODE_LEGACY=1; RDMA needs RDMA NICs.
     """
 
@@ -943,6 +987,10 @@ class FusedGatherAttention:
             raise ValueError(f"inputs must be bf16, not {dtype}")
         if recipe not in _ROWS:
             raise ValueError(f"recipe must be one of {sorted(_ROWS)}, not {recipe!r}")
+        if recipe not in _recipes():
+            raise ValueError(
+                f"recipe {recipe!r} has no ARRIVAL_WAIT build on {get_gfx_runtime()}"
+            )
         self.recipe = recipe
         base_row, wait_row, nq, puts = _code_objects(recipe, head_dim)
         if num_queues != nq:
@@ -1233,6 +1281,12 @@ class FusedGatherAttention:
             fr.put()
         k_own, ks_own, v_own, vs_own = ops.own_kv(fr.region)
         k_rem, ks_rem, v_rem, vs_rem = ops.remote_kv(fr.region)
+        if ops.codecs[1] in _UNTILED_K and ops.codecs[2] in _UNTILED_V:
+            # No scale indexes tokens, so shorter views mask the padding; gfx942's FP8 rows
+            # have no per-batch key lengths.
+            k_own, v_own = k_own[:, :own_end], v_own[:, :own_end]
+            k_rem, v_rem = k_rem[:, :rem_end], v_rem[:, :rem_end]
+            own_len = rem_len = None
         d = self.head_dim
         own = {
             "head_dim": d,

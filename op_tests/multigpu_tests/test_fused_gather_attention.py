@@ -11,6 +11,9 @@ the same way (per-tensor scales from the amax over all ranks), and the call is t
 
     python op_tests/multigpu_tests/test_fused_gather_attention.py [--seq 75600] [--node-size 8 4 2]
         [--recipes bf16 fp8 i8fp8 mxfp8 mxfp6 mxfp4 bf16fp8 f8f6 f6f8 f6f4]
+
+--recipes defaults to the recipes the GPU has (fused_gather_attention.RECIPES); WORLD sets the
+ranks (default 8).
 """
 
 import argparse
@@ -24,7 +27,14 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.fused_gather_attention import _CODECS, _TILED, FusedGatherAttention
+from aiter.ops import fused_gather_attention
+from aiter.ops.fused_gather_attention import (
+    _CODECS,
+    _TILED,
+    _UNTILED_K,
+    _UNTILED_V,
+    FusedGatherAttention,
+)
 
 HEAD_DIM = 128
 RECIPES = ["bf16", *_CODECS]
@@ -114,6 +124,7 @@ def _quant_reference(recipe, q, k, v, world, valid):
         AttentionPack,
         AttentionScaleMode,
         mha_v4_packed,
+        native_fp8_format,
     )
 
     F, M = AttentionFormat, AttentionScaleMode
@@ -177,6 +188,10 @@ def _quant_reference(recipe, q, k, v, world, valid):
         "fp8c": M.F32_PER_CHANNEL,
     }
     codecs = (qc, kc, vc)
+    if kc in _UNTILED_K and vc in _UNTILED_V:
+        # As the op does: gfx942's FP8 rows take no per-batch key lengths.
+        kk, vv = kk[:, :valid], vv[:, :valid]
+        seqlens = None
     out = mha_v4_packed(
         qq,
         kk,
@@ -184,7 +199,7 @@ def _quant_reference(recipe, q, k, v, world, valid):
         qs,
         ks,
         vs,
-        *(formats.get(c, F.FP8) for c in codecs),
+        *(formats.get(c, native_fp8_format()) for c in codecs),
         *(modes.get(c, M.E8M0_PER_1X32) for c in codecs),
         v_pack=AttentionPack.V_FOR_FP6_P if vc in _TILED else AttentionPack.DEFAULT,
         softmax_scale=HEAD_DIM**-0.5,
@@ -372,7 +387,6 @@ def main():
     parser.add_argument(
         "--recipes",
         nargs="+",
-        default=RECIPES,
         choices=RECIPES,
     )
     parser.add_argument("--calls", type=int, default=6)
@@ -380,11 +394,16 @@ def main():
     args = parser.parse_args()
 
     arch = get_gfx_runtime()
-    if arch != "gfx950":
+    available = fused_gather_attention.RECIPES
+    if not available:
         print(
             f"SKIP FUSED_GATHER_ATTENTION: unsupported architecture {arch}", flush=True
         )
         return
+    missing = sorted(set(args.recipes or ()) - set(available))
+    if missing:
+        parser.error(f"{arch} has no ARRIVAL_WAIT build for {missing}")
+    args.recipes = args.recipes or list(available)
     world = int(os.environ.get("WORLD", "8"))
     os.environ.setdefault("MORI_ENABLE_SDMA", "1")
     os.environ.setdefault("HSA_ENABLE_IPC_MODE_LEGACY", "1")
