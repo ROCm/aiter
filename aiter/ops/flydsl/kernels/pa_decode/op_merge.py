@@ -539,6 +539,7 @@ class Gfx1250OutputQuant:
         # Local names keep the guarded stores' operands SSA values.
         t, scales = self.t, self.scales
         scale = token_max * fx.Float32(1.0 / t.FP8_MAX)
+        scale = (scale == fx.Float32(0.0)).select(fx.Float32(1.0), scale)
         inv_scale = fx.Float32(rcp_f32(scale))
         if leader:
             scales[token] = scale
@@ -648,10 +649,7 @@ class Gfx1250OutputQuant:
     @flyc.jit
     def store_empty(self, token, tokens, scale, stride_row, stride_head):
         """Zero values quantized with descale ``scale`` for ``tokens`` tokens
-        from ``token`` on. Descale 0 for an empty sequence gives 0xFE bytes, as
-        the separate quant does from 256 values per token up; descale 1 for a
-        padded token past the query's gives FP8 zeros, so a consumer of the
-        whole padded height reads inert finite rows."""
+        from ``token`` on. Empty and padded tokens use the unit descale."""
         t, scales, token = self.t, self.scales, fx.Int32(token)
         g, tid = t.query_group_size, fx.Int32(gpu.thread_id("x"))
         size = tokens * g * t.head_dim

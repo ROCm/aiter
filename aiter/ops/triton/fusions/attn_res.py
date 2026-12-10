@@ -727,7 +727,7 @@ def attn_res_gate(
       ``[.., 1]`` fp32, one per token, derived as ``amax * (1 / finfo(dtype).max)``
       -- bit-exact against ``get_hip_quant(QuantType.per_Token)``, which is what
       a consumer runs on this activation when the fold is off. An all-zero row
-      gets scale 0 and quantizes to zeros.
+      gets unit scale and quantizes to zeros.
       ``block_out`` stays unquantized regardless: those rows return as scoring
       candidates, which need the unquantized values.
 

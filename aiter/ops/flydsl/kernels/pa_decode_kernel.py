@@ -1328,7 +1328,7 @@ def compile_gfx1250_pa_decode(t):
                 quant.store_empty(
                     seq * t.query_length,
                     t.query_length,
-                    fx.Float32(0.0),
+                    fx.Float32(0.0 if t.quant_mx else 1.0),
                     sq_row,
                     sq_head,
                 )
