@@ -148,7 +148,6 @@ class TestExpectedSelection(unittest.TestCase):
         for libtype, kernel in (
             ("asm", "_ZN5aiter39bf16gemm_fp32bf16_tn_64x64_splitk_cleanE"),
             ("flydsl", "flydsl_gemm_a16w16_k"),
-            ("opus", "opus_a16w16_k"),
             ("triton", ""),
             ("torch", ""),
             ("skinny", ""),
@@ -159,6 +158,15 @@ class TestExpectedSelection(unittest.TestCase):
                 self.assertEqual(
                     self.tuner.expected_selection(row),
                     {"libtype": libtype, "kernelName": kernel},
+                )
+
+    def test_an_opus_row_names_its_kernel_id(self):
+        for solidx in (9, "9", 9.0):
+            with self.subTest(solidx=solidx):
+                row = {"libtype": "opus", "solidx": solidx, "kernelName": "opus_k"}
+                self.assertEqual(
+                    self.tuner.expected_selection(row),
+                    {"libtype": "opus", "kernelName": "opus_k", "solidx": 9},
                 )
 
     def test_a_missing_kernel_name_is_empty(self):
@@ -174,6 +182,74 @@ class TestExpectedSelection(unittest.TestCase):
         self.assertIsNone(self.tuner.expected_selection({"M": 1}))
         self.assertIsNone(self.tuner.expected_selection({"libtype": float("nan")}))
         self.assertIsNone(self.tuner.expected_selection({"libtype": ""}))
+
+
+class TestOpusRedirectIsAWrongSelection(unittest.TestCase):
+    """The gfx942 resolver maps kid 9 to 4 and kid 10 to 6 for an N outside
+    the bf16-workspace set. The row keeps its kernel name, so only the kernel
+    id shows the change."""
+
+    GFX, CU_NUM, M, N, K = "gfx942", 304, 256, 1000, 4096
+
+    def tuned_config(self, solidx, n=None):
+        from csrc.opus_gemm.opus_gemm_common import get_kernel_instance
+
+        n = self.N if n is None else n
+        name = get_kernel_instance(self.GFX, "a16w16", solidx, cu_num=self.CU_NUM).name
+        key = (
+            self.GFX,
+            self.CU_NUM,
+            self.M,
+            n,
+            self.K,
+            False,
+            str(torch.bfloat16),
+            str(torch.bfloat16),
+            False,
+            False,
+        )
+        row = {
+            "libtype": "opus",
+            "solidx": solidx,
+            "splitK": 2,
+            "kernelName": name,
+        }
+        with mock.patch.object(tuned, "get_GEMM_A16W16_config_", lambda: {key: row}):
+            config = tuned.get_GEMM_A16W16_tuned_config(
+                self.M,
+                n,
+                self.K,
+                False,
+                str(torch.bfloat16),
+                str(torch.bfloat16),
+                False,
+                False,
+                self.GFX,
+                self.CU_NUM,
+            )
+        return row, config
+
+    def test_a_redirected_kid_differs_from_the_row(self):
+        for requested, resolved in ((9, 4), (10, 6)):
+            with self.subTest(requested=requested):
+                row, config = self.tuned_config(requested)
+                self.assertEqual(config["solidx"], resolved)
+                self.assertNotEqual(tuned.selection_of(config), tuned.selection_of(row))
+
+    def test_an_exact_n_keeps_its_kid(self):
+        row, config = self.tuned_config(9, n=2048)
+        self.assertEqual(config["solidx"], 9)
+        self.assertEqual(tuned.selection_of(config), tuned.selection_of(row))
+
+    def test_the_probe_check_reports_wrong_selection(self):
+        row, config = self.tuned_config(9)
+        status, detail = dispatch_verification._check_expected_selection(
+            _make_tuner().expected_selection(row),
+            [tuned.selection_of(config)],
+        )
+        self.assertEqual(status, "wrong_selection")
+        self.assertIn("'solidx': 9", detail)
+        self.assertIn("'solidx': 4", detail)
 
 
 class TestSelectionMatchesRuntime(unittest.TestCase):
