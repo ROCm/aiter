@@ -2145,6 +2145,32 @@ def grouped_gemm_gfx1250_a8w4(
                     cfg_row.get("persistent_workers2"), 0
                 )
 
+        # Opt-in (default off, 100% bitwise): tuned A8W4 decode tiles for Qwen3.6 (H=2048, I=512, E=256)
+        # at M=24..96 (Stage-2 tn256/w4/b2 saves -28..-39 us/step; Stage-1 tn256/tk256/w4/b2 at M>56 saves -14 us/step).
+        if (
+            os.environ.get("AITER_MOE_A8W4_S2_OPT", "0") == "1"
+            and data_format != "fp4"
+            and expert_mask is None
+            and stage2_scatter is None
+            and model_dim == 2048
+            and inter_dim == 512
+            and E == 256
+            and 24 <= token_num <= 160
+        ):
+            _tdm_kw["tile_m"] = 16
+            _tdm_kw["tile_m2"] = 16
+            _tdm_kw["tile_n2"] = 256
+            _tdm_kw["tile_k2"] = 128
+            _tdm_kw["m_warp2"] = 1
+            _tdm_kw["n_warp2"] = 4
+            _tdm_kw["num_buffers2"] = 2
+            if token_num > 56:
+                _tdm_kw["tile_n"] = 256
+                _tdm_kw["tile_k"] = 256
+                _tdm_kw["m_warp"] = 1
+                _tdm_kw["n_warp"] = 4
+                _tdm_kw["num_buffers"] = 2
+
         # Env overrides for tuning (present-check so any set value wins over CSV /
         # defaults). Stage2 (*2) falls back to the stage1 value when unset. Set
         # AITER_TDM_TILE_M / _TILE_N / _TILE_K / _NUM_BUFFERS (+ *_M2/_N2/_K2/
