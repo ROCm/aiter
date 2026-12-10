@@ -181,6 +181,53 @@ def test_gfx942_per_token_norm():
             torch.testing.assert_close(q.float() * scales, norm, rtol=0.07, atol=0.001)
 
 
+def test_mi308x_gates_norm_matches_three_launch_seam(monkeypatch):
+    import pytest
+
+    select = mega_mhc_module._use_fused_gates_norm
+    assert not select(384, 5120, 304) and not select(385, 5120, 80)
+    if (
+        not torch.cuda.is_available()
+        or get_gfx_runtime() != "gfx942"
+        or torch.cuda.get_device_properties(0).multi_processor_count != 80
+    ):
+        pytest.skip("requires MI308X")
+    for rows in (1, 6, 16, 17, 48, 96, 192, 384):
+        r, y, fn, scale, base, post, comb, pre, weight = make_inputs(
+            rows, 5120, seed=rows
+        )
+        for dtype in ("bf16", "fp8_per_token"):
+            for gate in (None, pre):
+                buf = torch.empty_like(r)
+                args = (r, fn, scale, base, *ARGS, gate)
+                kw = {
+                    "sublayer_out": y,
+                    "post_layer_mix": post,
+                    "comb_res_mix": comb,
+                    "norm_weight": weight,
+                    "residual_out": buf,
+                    "out_dtype": dtype,
+                }
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        mega_mhc_module, "_use_fused_gates_norm", lambda *args: False
+                    )
+                    reference = mega_mhc(*args, **kw)
+                assert reference[0] is buf
+                expected = reference[0].clone()
+                buf.zero_()
+                actual = mega_mhc(*args, **kw)
+                assert actual[0] is buf and torch.equal(expected, buf)
+                for left, right in zip(reference[1:], actual[1:]):
+                    if isinstance(left, tuple):
+                        assert all(
+                            torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                            for a, b in zip(left, right)
+                        )
+                    else:
+                        assert torch.equal(left, right)
+
+
 def reference_for(args, kw):
     reference_kw = dict(kw)
     if kw["pre_mix"] is None:
