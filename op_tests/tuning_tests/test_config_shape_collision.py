@@ -81,6 +81,10 @@ FAMILIES = [
         "AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE",
         "a4w4_mxscale_bpreshuffle_tuned_gemm",
     ),
+    (
+        "AITER_CONFIG_GEMM_A8W4_MXSCALE_BPRESHUFFLE",
+        "a8w4_mxscale_bpreshuffle_tuned_gemm",
+    ),
     ("AITER_CONFIG_A8W8_BATCHED_GEMM", "a8w8_tuned_batched_gemm"),
     ("AITER_CONFIG_BF16_BATCHED_GEMM", "bf16_tuned_batched_gemm"),
     (
