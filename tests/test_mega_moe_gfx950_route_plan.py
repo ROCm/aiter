@@ -837,14 +837,19 @@ def test_max_tokens_is_the_route_switch():
 
 @pytest.mark.parametrize("mtpr", MTPRS)
 def test_staged_m_tile_follows_rank_rows(mtpr):
-    """On the staged route m_tile() is the sort_block_m of the config of the rank's rows (an idle rank's: 1 row)."""
+    """On the staged route (max_tokens=None) m_tile() is the sort_block_m of the config of the rank's rows (an idle
+    rank's: 1 row); an instance without fused routes refuses max_tokens."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
     moe = object.__new__(MegaMoEV2)
     moe.mtpr, moe._bundle_plan = mtpr, _plan(mtpr, small=(), large=False)
     for rows in sorted({0, 1, 3, min(48, mtpr), mtpr}):
         expected = select_mega_moe_config(max(rows, 1), mtpr).stage1.sort_block_m
-        assert moe.m_tile(mtpr, rows) == expected, rows
+        assert moe.m_tile(None, rows) == expected, rows
+    with pytest.raises(
+        ValueError, match="no fused route of this instance takes the call"
+    ):
+        moe.m_tile(mtpr, 1)
 
 
 def test_ep8_h7168_fused_configs(monkeypatch):

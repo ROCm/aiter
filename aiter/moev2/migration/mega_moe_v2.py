@@ -332,6 +332,11 @@ class MegaMoEV2Template(PlanSource):
             kind, capacity = _config().ROUTE_STAGED, plan.mtpr
         else:
             kind, capacity = plan.route_for(max_tokens)
+            if kind == _config().ROUTE_STAGED:
+                raise NotImplementedError(
+                    f"{NAME}: bucket {bucket}: no fused route takes max_tokens={max_tokens} "
+                    f"({_config().unfused_reason(plan)})"
+                )
         params = structure(plan).replace(route=f"{kind}:{capacity}")
         moe_plan = MoePlan((SegmentChoice(segment, params),), "default")
         identity = _canonical(

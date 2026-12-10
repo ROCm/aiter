@@ -31,6 +31,7 @@ from .mega_moe_config import (
     Stage1Config,
     fixed_stage1_epoch_slot_count,
     instance_bundle_plan,
+    unfused_reason,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
@@ -285,7 +286,14 @@ class MegaMoEV2:
             raise ValueError(
                 f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
             )
-        return self._bundle_plan.route_for(max_tokens, small_m=small_m)
+        route = self._bundle_plan.route_for(max_tokens, small_m=small_m)
+        if route[0] == ROUTE_STAGED:
+            # max_tokens is the fused routes' switch: a call none of them takes is refused, never run staged.
+            raise ValueError(
+                f"max_tokens={max_tokens}: no fused route of this instance takes the call "
+                f"({unfused_reason(self._bundle_plan, small_m=small_m)}); max_tokens=None runs it staged"
+            )
+        return route
 
     def _small_m_runtime(self, capacity):
         return self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
@@ -1150,9 +1158,10 @@ class MegaMoEV2:
         and large-input routes always skip -1 slots.
 
         ``max_tokens``: rows of this call on its largest EP rank, counting graph
-        padding, passed identically on every rank; it selects the route among
-        those built (routed=True builds them). None takes the staged route
-        (fixed-slot or compact).
+        padding, passed identically on every rank; it selects the fused route
+        among those built (routed=True builds them), and raises ValueError when
+        none takes it. None takes the staged route (fixed-slot or compact): the
+        only way to it.
 
         The output is a view of the route's combine buffer, valid until the next
         call. ``slice_output=False`` returns the whole buffer: as many rows as

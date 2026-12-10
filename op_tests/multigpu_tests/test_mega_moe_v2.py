@@ -15,10 +15,11 @@ reference and the pinned staged route (uneven, idle, padded ranks), per-layer
 weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
 rows, CUDA graph replay against eager, m_tile() against the m-tile each routed call
 launched, and paired timing against the staged route.
-The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
-8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks,
-DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
-ranks), or MiniMax-M3.1 (--network m31) on 4 ranks, which has no large-input route.
+The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an 8-XCD gfx950, run on its rank
+count: DeepSeek-V4-Pro (--network v4_pro: 8, 4 or 2 ranks; 8 also with --redundant 32 / 64), DeepSeek-V4.1-Flash
+(--network v41_flash: 8, 4 or 2 ranks, with any --redundant of V41_FLASH_FUSED_REDUNDANT) and its draft MoE
+(--network v41_flash_draft: 8 or 4 ranks), Kimi-K2.6 (--network kimi_k26) and Kimi-K3 (--network kimi_k3_route)
+on 8 ranks, MiniMax-M3.1 (--network m31: 4 or 8 ranks).
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
 staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
 
@@ -265,8 +266,10 @@ def _all_ranks(flag, device):
 
 def _fwd(moe, *args, **kwargs):
     """forward() planned for the instance capacity (the EP-wide row bound of every call
-    here): the staged route, or the large-input route when the instance has it."""
-    return moe.forward(*args, max_tokens=moe.mtpr, **kwargs)
+    here): the large-input route when the instance has it, else the staged route (max_tokens=None).
+    """
+    max_tokens = moe.mtpr if moe._bundle_plan.large_m else None
+    return moe.forward(*args, max_tokens=max_tokens, **kwargs)
 
 
 def _next_power_of_two(value):

@@ -825,6 +825,19 @@ class MegaMoEBundlePlan:
         )
 
 
+def unfused_reason(plan: MegaMoEBundlePlan, *, small_m: bool = True) -> str:
+    """Why ``plan`` takes the staged route for a call with max_tokens (route_for), for the refusal's message."""
+    if not plan.small_m_mtprs and not plan.large_m:
+        return (
+            "it builds no fused route: a layout outside FUSED_LAYOUTS (pending a user decision: the V4.1-Flash draft "
+            "MoE on 2 or 1 ranks, DeepSeek-R1 / V3, GLM), fanout masks, a part without the small-input kernel's 8 "
+            "XCDs x 32 CUs, or neither routed=True nor small_m_mtprs"
+        )
+    if not small_m:
+        return "forward_prequant has no small-input route and the instance no large-input one"
+    return f"its small-input capacities {plan.small_m_mtprs} end below the call and it has no large-input route"
+
+
 def v41_flash_base_layout(
     world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
 ) -> tuple[int, int, int, int] | None:

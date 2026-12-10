@@ -593,12 +593,18 @@ def test_template_refuses_a_device_off_gfx950(device, monkeypatch):
     assert template._segment is None
 
 
+def test_template_refuses_routed_without_a_fused_route(device):
+    """routed=True passes max_tokens, which only fused routes take: 49 experts a rank (the shared expert fused into
+    the routed ones) build none, and the bucket is refused rather than run staged."""
+    template = _v4_template(8192, True, routed=True)
+    with pytest.raises(NotImplementedError, match="no fused route takes max_tokens=1"):
+        template.resolve(1, False)
+
+
 @pytest.mark.parametrize(
     "kw, route, dispatch",
     [
         ({}, "staged:8192", "compact"),  # not routed: legacy's default
-        # 49 experts a rank: not fused
-        ({"shared": True, "routed": True}, "staged:8192", "compact"),
         ({"max_tokens": 128}, "staged:128", "fixed_slot"),
         ({"max_tokens": 128, "routed": True}, "small_m:256", "fixed_slot"),
     ],
