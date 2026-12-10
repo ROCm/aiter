@@ -467,6 +467,19 @@ def _parse_tuning_type(value):
     return parsed
 
 
+def _gfx942_flydsl_tuning_quant_type(row):
+    """Quantization for the shape probe, or None for unsupported PTPC dtypes."""
+    if row["q_type"] == str(QuantType.No):
+        return "no"
+    if row["q_type"] != str(QuantType.per_Token):
+        return ""
+    for column in ("q_dtype_a", "q_dtype_w"):
+        dtype = dtypes.normalize_fp8_dtype(_parse_tuning_type(row[column]))
+        if dtype != torch.float8_e4m3fnuz:
+            return None
+    return "ptpc"
+
+
 def _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w) -> bool:
     """gfx942 a8w4 (MXFP8 A x MXFP4 W): `_g942` stage 1 + a16w4 stage 2."""
     return (
@@ -7236,28 +7249,27 @@ class FmoeTuner(TunerCommon):
         YELLOW = "\033[1;33m"
         RED = "\033[0;31m"
         END = "\033[0m"
+        problems = {}
+        for position, (_, row) in enumerate(self.untunedf.iterrows()):
+            quant = _gfx942_flydsl_tuning_quant_type(row)
+            if bool(row["doweight_stage1"]) or quant is None:
+                continue
+            problems[position] = _Problem(
+                batch=int(row["token"]),
+                experts=int(row["expert"]),
+                gateup_dim=int(row["inter_dim"]) * 2,
+                hidden_dim=int(row["model_dim"]),
+                model_dim=int(row["model_dim"]),
+                inter_dim=int(row["inter_dim"]),
+                topk=int(row["topk"]),
+                quant_type=quant,
+            )
         for config_string in get_tune_space():
             config = Config.from_string(config_string)
             eligible_indices = [
                 position
-                for position, (_, row) in enumerate(self.untunedf.iterrows())
-                if not bool(row["doweight_stage1"])
-                and config.unsupported_reason(
-                    _Problem(
-                        batch=int(row["token"]),
-                        experts=int(row["expert"]),
-                        gateup_dim=int(row["inter_dim"]) * 2,
-                        hidden_dim=int(row["model_dim"]),
-                        model_dim=int(row["model_dim"]),
-                        inter_dim=int(row["inter_dim"]),
-                        topk=int(row["topk"]),
-                        quant_type={
-                            str(QuantType.No): "no",
-                            str(QuantType.per_Token): "ptpc",
-                        }.get(row["q_type"], ""),
-                    )
-                )
-                is None
+                for position, problem in problems.items()
+                if config.unsupported_reason(problem) is None
             ]
             if not eligible_indices:
                 continue

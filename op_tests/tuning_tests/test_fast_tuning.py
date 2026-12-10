@@ -83,6 +83,30 @@ class TestFastScanCliSafety(unittest.TestCase):
                 tuner.parse_args()
 
 
+class TestGfx942FlydslTuningFilter(unittest.TestCase):
+    def test_per_token_requires_native_fp8_activations_and_weights(self):
+        import torch
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        with mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz):
+            for act, weight, expected in (
+                ("float8_e4m3fnuz", "float8_e4m3fnuz", "ptpc"),
+                ("float8_e4m3fn", "float8_e4m3fn", "ptpc"),
+                ("float8_e4m3fnuz", "int4", None),
+                ("int8", "float8_e4m3fnuz", None),
+            ):
+                with self.subTest(act=act, weight=weight):
+                    row = {
+                        "q_type": str(moe.QuantType.per_Token),
+                        "q_dtype_a": f"torch.{act}",
+                        "q_dtype_w": f"torch.{weight}",
+                    }
+                    self.assertEqual(
+                        moe._gfx942_flydsl_tuning_quant_type(row), expected
+                    )
+
+
 class TestMxfp4ActivationPrecision(unittest.TestCase):
     def setUp(self):
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
