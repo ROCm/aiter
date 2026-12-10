@@ -44,7 +44,6 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import fly as fly_dialect
 from flydsl.expr import arith, const_expr, gpu, range_constexpr
-from flydsl.expr.typing import T
 
 WAVE = 64
 NWAVE = 4  # waves per group
@@ -87,33 +86,38 @@ def _mfma(mma, a, b, acc):
 
 
 def _exp2(x):
-    return fx.Float32(fx.rocdl.exp2(fx.Float32.ir_type, x.ir_value()))
+    return fx.exp2(x, fastmath="afn")
 
 
 def _fmax(a, b):
     """v_max_f32 (one VALU, no vcc hazard) instead of compare + select: same result on the finite / -inf values
     the max sees here (masked scores are -inf, never NaN)."""
-    return fx.Float32(arith.maxnumf(a, b))
+    return fx.maxnumf(a, b)
+
+
+def _permlane_swap(a, b, rows32):
+    """v_permlane16_swap / v_permlane32_swap of two i32 values; returns the two swapped i32 values.
+    Raw rocdl op + llvm.extractvalue: FlyDSL 0.5.5 has no typed swap, and fx.shuffle_xor(v, 16 / 32, 64) lowers to
+    the swap plus a v_cmp + v_cndmask per use."""
+    from flydsl._mlir.dialects import llvm
+    st = ir.Type.parse("!llvm.struct<(i32, i32)>")
+    f = fx.rocdl.permlane32_swap if rows32 else fx.rocdl.permlane16_swap
+    r = f(st, fx.Int32(a).ir_value(), fx.Int32(b).ir_value(), False, False)
+    return [fx.Int32(llvm.extractvalue(fx.Int32.ir_type, r, [k])) for k in (0, 1)]
 
 
 def _xmax(x, rows32):
     """max(x, x of lane ^ 16) (rows32 False) or of lane ^ 32 (True): one permlane swap and one max3 (the swap of x with
     itself leaves the partner's value in one result and the lane's own in the other)."""
-    from flydsl._mlir.dialects import llvm
-    xi = x.ir_value()
-    xi = fx.Float32(x).bitcast(fx.Int32).ir_value() if hasattr(fx.Float32(x), "bitcast") else xi
-    st = ir.Type.parse("!llvm.struct<(i32, i32)>")
-    f = fx.rocdl.permlane32_swap if rows32 else fx.rocdl.permlane16_swap
-    r = f(st, xi, xi, False, False)
-    a = fx.Int32(llvm.extractvalue(T.i32, r, [0])).bitcast(fx.Float32)
-    b = fx.Int32(llvm.extractvalue(T.i32, r, [1])).bitcast(fx.Float32)
-    return fx.Float32(arith.maximumf(a, b))  # one of a, b is the lane's own x, the other its partner's
+    xi = fx.Float32(x).bitcast(fx.Int32)
+    a, b = (v.bitcast(fx.Float32) for v in _permlane_swap(xi, xi, rows32))
+    return fx.maximumf(a, b)  # one of a, b is the lane's own x, the other its partner's
 
 
 def _pack_fp8(v0, v1, v2, v3):
     """Four f32 -> one i32 of e4m3 bytes (v0 in the low byte)."""
-    lo = fx.rocdl.cvt_pk_fp8_f32(T.i32, v0.ir_value(), v1.ir_value(), fx.Int32(0).ir_value(), False)
-    return fx.Int32(fx.rocdl.cvt_pk_fp8_f32(T.i32, v2.ir_value(), v3.ir_value(), lo, True))
+    lo = fx.rocdl.cvt_pk_fp8_f32(fx.Int32.ir_type, v0, v1, fx.Int32(0), False)
+    return fx.Int32(fx.rocdl.cvt_pk_fp8_f32(fx.Int32.ir_type, v2, v3, lo, True))
 
 
 @lru_cache(maxsize=8)
@@ -133,7 +137,7 @@ def build(topk):
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid % fx.Int32(WAVE)
-        wid = fx.Int32(fx.rocdl.readfirstlane(T.i32, (tid // fx.Int32(WAVE)).ir_value()))
+        wid = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, tid // fx.Int32(WAVE)))
         warp = wid % fx.Int32(NWAVE)  # wave in its group
         grp = wid // fx.Int32(NWAVE)
         g = lane // fx.Int32(16)
@@ -142,9 +146,9 @@ def build(topk):
         tok_ok = tok_raw < n_tok
         tok = tok_ok.select(tok_raw, n_tok - fx.Int32(1))  # an odd T's missing token reruns the last one, unstored
 
-        neg_inf = fx.Float32(arith.constant(float("-inf"), type=T.f32))
-        zero_f = fx.Float32(arith.constant(0.0, type=T.f32))
-        one_f = fx.Float32(arith.constant(1.0, type=T.f32))
+        neg_inf = fx.Float32(float("-inf"))
+        zero_f = fx.Float32(0.0)
+        one_f = fx.Float32(1.0)
 
         # ---- global views
         qn_g = fx.make_view(fx.rocdl.make_buffer_ptr(qn_ptr), fx.make_layout((BIG, H, D_V // 8, 8), (sq_t, sq_h, 8, 1)))
@@ -283,7 +287,7 @@ def build(topk):
         nta = fx.Vector(lds_at(sh.nt, fx.Int32(0), 4, fx.Int32).load())
         ntb = fx.Vector(lds_at(sh.nt, fx.Int32(16), 4, fx.Int32).load())
         ntm = _imax(_imax(_imax(nta[0], nta[1]), _imax(nta[2], nta[3])), _imax(_imax(ntb[0], ntb[1]), _imax(ntb[2], ntb[3])))
-        n_tiles = fx.Int32(fx.rocdl.readfirstlane(T.i32, (ntm + fx.Int32(1)).ir_value()))
+        n_tiles = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, ntm + fx.Int32(1)))
 
         # The keys this lane copies in tile t: latent halves h = 0, 1: key 16w + 8h + L / 8; RoPE: key 16w + L / 4.
         key_h = [warp * fx.Int32(16) + fx.Int32(8 * h) + lane // fx.Int32(8) for h in range_constexpr(2)]
@@ -335,7 +339,6 @@ def build(topk):
         # chunk of the lane: position L % 8 (latent) / L % 4 (RoPE) holds chunk position ^ swizzle(key)
         c_h = [(lane % fx.Int32(8)) ^ ((fx.Int32(4 * h) + lane // fx.Int32(16)) & fx.Int32(7)) for h in range_constexpr(2)]
         c_r = (lane % fx.Int32(4)) ^ ((lane // fx.Int32(16)) & fx.Int32(3))
-        aux0 = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
 
         def tile_voffs(sl):
             return [(sl[h] >= fx.Int32(0)).select(sl[h] * fx.Int32(ROW), fx.Int32(OOB)) + c_h[h] * fx.Int32(16)
@@ -389,7 +392,7 @@ def build(topk):
 
         def mask_add(rope_id):
             """Per element i of this lane's scores: 0 for a valid key, -inf for a masked one (built in V, used in M)."""
-            vmask = fx.Int64(fx.rocdl.ballot(fx.Int64.ir_type, (rope_id >= fx.Int32(0)).ir_value()))
+            vmask = fx.Int64(fx.rocdl.ballot(fx.Int64.ir_type, rope_id >= fx.Int32(0)))
             out = []
             for i in range_constexpr(4):
                 bit = (vmask >> fx.Int64((g * fx.Int32(4) + fx.Int32(i)) * fx.Int32(4))) & fx.Int64(1)
@@ -409,7 +412,7 @@ def build(topk):
             if const_expr(mid is not None):
                 mid()  # independent work in the MFMA-to-VALU hazard window
             if const_expr(madd is None):
-                vmask = fx.Int64(fx.rocdl.ballot(fx.Int64.ir_type, (slot_t[2] >= fx.Int32(0)).ir_value()))
+                vmask = fx.Int64(fx.rocdl.ballot(fx.Int64.ir_type, slot_t[2] >= fx.Int32(0)))
             xs = []
             for i in range_constexpr(4):
                 if const_expr(madd is not None):
@@ -433,7 +436,7 @@ def build(topk):
             if const_expr(mv is None):
                 mv = read_mx()
             # maxima read from LDS: maximumf (NaN-propagating) needs no canonicalisation of its inputs (none is NaN)
-            mx_ = lambda a_, b_: fx.Float32(arith.maximumf(a_, b_))  # noqa: E731
+            mx_ = fx.maximumf
             mw2 = [mx_(mx_(v[0], v[1]), mx_(v[2], v[3])) for v in mv]
             m_t = mx_(mw2[0], mw2[1])
             m_new = mx_(m_i, m_t)
@@ -577,17 +580,14 @@ def build(topk):
                                         fx.BFloat16).bitcast(fx.Int32) for dt in range_constexpr(8)]
         # 16-byte stores: permlane16_swap of the dt-even chunk with the dt-odd chunk leaves lane (g, r) dims
         # 16 (dt_even + g % 2) + 8 (g / 2) .. + 8 of head r (row g ^ 1's 4 dims beside its own)
-        from flydsl._mlir.dialects import llvm
-        st = ir.Type.parse("!llvm.struct<(i32, i32)>")
         outs8 = []
         for p in range_constexpr(4):
             a_ = []
             b_ = []
             for k in range_constexpr(2):
-                rr = fx.rocdl.permlane16_swap(st, fx.Int32(outs[2 * p][k]).ir_value(),
-                                              fx.Int32(outs[2 * p + 1][k]).ir_value(), False, False)
-                a_.append(fx.Int32(llvm.extractvalue(T.i32, rr, [0])))
-                b_.append(fx.Int32(llvm.extractvalue(T.i32, rr, [1])))
+                x_, y_ = _permlane_swap(outs[2 * p][k], outs[2 * p + 1][k], False)
+                a_.append(x_)
+                b_.append(y_)
             outs8.append(fx.Vector.from_elements(a_ + b_, fx.Int32).bitcast(fx.BFloat16))
         out_g8 = fx.make_view(fx.rocdl.make_buffer_ptr(out_ptr), _rowmajor(BIG, H, D_V // 8, 8))
         g1 = g % fx.Int32(2)
