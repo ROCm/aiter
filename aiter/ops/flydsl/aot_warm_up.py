@@ -245,8 +245,8 @@ _NOT_HOST_ENV = (
     "PATH",
     "PYTHONPATH",
     "TMPDIR",
-    # Which rank of a job a process is (the job's size is part of a call
-    # signature): the ranks of a job share their stamps.
+    # Which rank of a job a process is: the ranks of a job share their
+    # stamps.
     "LOCAL_RANK",
     "RANK",
     "GROUP_RANK",
@@ -446,13 +446,21 @@ def dep_stamps(stamp: Path) -> list:
 
 def valid_stamp(stamp: Path) -> Path | None:
     """The stamp of the call replay ``stamp`` names whose dependencies still
-    hold in this process; one whose sources or tables changed is removed."""
+    hold in this process; one whose tables changed is removed."""
     for each in dep_stamps(stamp):
         deps = read_deps(each)
-        changed = deps_changed(deps) if deps is not None else ("sources", "unreadable")
+        try:
+            changed = (
+                deps_changed(deps) if deps is not None else ("unreadable", "no record")
+            )
+        except (AttributeError, TypeError):  # a torn file
+            changed = ("unreadable", "no record")
         if changed is None:
+            # (Used: the last to be dropped where there are too many.)
+            with contextlib.suppress(OSError):
+                os.utime(each)
             return each
-        if changed[0] == "tables":
+        if changed[0] in ("tables", "unreadable"):
             # A table is the cache directory's users' alike: stale for all.
             logger.info(f"FlyDSL AOT warm-up: {each.name} is stale ({changed[1]})")
             with contextlib.suppress(OSError):
@@ -482,9 +490,10 @@ def read_deps(stamp: Path) -> dict | None:
     if not text.startswith("{"):
         return None
     try:
-        return json.loads(text).get("deps")
-    except ValueError:
-        return {"sources": {"(unreadable stamp)": ""}}
+        deps = json.loads(text).get("deps")
+    except (ValueError, AttributeError):
+        return None
+    return deps if isinstance(deps, dict) else None
 
 
 def _stamp(name: str, csv_paths: tuple, target: list[str], jit: bool) -> Path:
@@ -955,12 +964,13 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
         # or a table that changed since is no failure of what is there now.
         try:
             changed = deps_changed(json.loads(recorded))
-        except ValueError:
+        except (ValueError, AttributeError, TypeError):  # no record of ours
             changed = None
         if changed is not None and changed[0] != "env":
+            # Not a failure of what is there now: run it. (The file stays:
+            # it is another aiter's while two share the directory, and the
+            # next failure, or stamp, of this one replaces it.)
             logger.info(f"FlyDSL AOT warm-up: {failed.name} is stale ({changed[1]})")
-            with contextlib.suppress(OSError):
-                failed.unlink()
             return None
     retry, tries = env_number(_RETRY_ENV, _DEFAULT_RETRY, minimum=0), _tries(failed)
     another_rank_s = since is not None and at >= since - 1  # mtime granularity
@@ -1039,6 +1049,21 @@ def run_replay(
     return code, time.time() - started, command, log
 
 
+def _prune(stamp: Path) -> None:
+    """Drop the least recently used stamps of a call replay past
+    ``_MAX_DEP_STAMPS`` (another process may drop one meanwhile)."""
+
+    def used(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    for old in sorted(dep_stamps(stamp), key=used)[:-_MAX_DEP_STAMPS]:
+        with contextlib.suppress(OSError):
+            old.unlink()
+
+
 def stamp_replay(
     stamp: Path,
     what: str,
@@ -1071,11 +1096,7 @@ def stamp_replay(
     tmp.write_text(text)
     os.replace(tmp, stamp)
     if deps is not None:
-        others = [p for p in dep_stamps(stamp.with_suffix("").with_suffix(".done"))]
-        others.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0)
-        for old in others[:-_MAX_DEP_STAMPS]:
-            with contextlib.suppress(OSError):
-                old.unlink()
+        _prune(stamp.with_suffix("").with_suffix(".done"))
     failed.unlink(missing_ok=True)  # of an earlier try
     logger.info(f"FlyDSL AOT warm-up of {what}: {took:.1f} s")
     return WARMED_UP

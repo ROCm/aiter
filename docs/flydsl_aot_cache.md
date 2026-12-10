@@ -448,15 +448,19 @@ mask or wire are the call's own.
   at its end (an export that failed is not taken for a warm-up; nor is a
   key the cache cannot file), a worker dies, or a bisection does not end.
   The entries it built stay; the launches build the rest, with a warning.
-- **The stamp** of a signature is named after the signature
-  (`warm_up/call-<entry>-<digest>.done`) and *holds what its replay
-  depended on, as the replay recorded it*: the aiter sources its processes
+- **The stamp** of a signature is named after the signature and what its
+  replay depended on (`warm_up/call-<entry>-<digest>.<dependencies>.done`)
+  and *holds those dependencies, as the replay recorded them*: the aiter sources its processes
   imported (each with its hash), the variables those sources name (with
   their values; not a rank's own, a device's, a path), and the tuned tables
   it read (`AITER_CONFIGS.reads`: every `AITER_CONFIG_*_FILE` lookup, plus
   a file the call itself names), each with its hash. A stamp is taken for a
   warm-up only while all of them still are what they were; the log says
-  which one changed. Nothing is listed by hand: there is no per-entry list
+  which one changed. One whose table changed is removed; one of other
+  sources or variables is another environment's (another aiter on the same
+  directory during an upgrade, a rank with a variable of its own) and
+  stays beside this one's, the eight most recently used of a signature.
+  Nothing is listed by hand: there is no per-entry list
   of tables or sources to keep in step with the host code (a table an op
   starts to read is in the next stamp), and an edit to a file no replay
   imported, or a variable none of them names, invalidates nothing.

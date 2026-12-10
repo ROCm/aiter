@@ -6,7 +6,7 @@
 ::
 
     signature = every parameter of the entry, the token count M left out
-              + the device (arch, CU count, name) and the EP world size
+              + the device (arch, CU count, name)
 
 Every parameter of the entry is in the signature, by name, defaults applied
 (:class:`Binder`): a parameter added to an entry later is in it without
@@ -252,19 +252,32 @@ def _tensor_spec_of(
     # Innermost first: a dimension is dense if its stride is the extent of
     # those inside it, which then holds for any size of the token dimension.
     # A dimension of size 1 has no stride of its own: it is taken outermost.
-    # Not the token dimension, whose size is the call's: a call of one token
-    # makes the signature a call of five does.
+    # The token dimension is no such dimension, whatever its size in this
+    # call (a call of one token makes the signature a call of five does):
+    # at one token it comes after the dimensions of other sizes, as the
+    # outer dimension it is in every layout a caller passes, and is strided
+    # only where its stride is past the extent of those (a row of a wider
+    # buffer); what torch reports for it below that says nothing.
     fixed_one = [shape[d] == 1 and d != dim for d in range(len(shape))]
+    one_token = dim is not None and shape[dim] == 1
     order = sorted(
-        range(len(shape)), key=lambda d: (fixed_one[d], stride[d], shape[d], -d)
+        range(len(shape)),
+        key=lambda d: (
+            fixed_one[d],
+            one_token and d == dim,
+            stride[d],
+            shape[d],
+            -d,
+        ),
     )
     strides = [None] * len(shape)
     extent = 1
     for d in order:
         if fixed_one[d]:
             continue
-        strides[d] = None if stride[d] == extent else stride[d]
-        extent = stride[d] * shape[d]
+        dense = stride[d] == extent or (one_token and d == dim and stride[d] < extent)
+        strides[d] = None if dense else stride[d]
+        extent = max(stride[d], extent) * shape[d] if dense else stride[d] * shape[d]
     if dim is not None:
         shape = shape[:dim] + (None,) + shape[dim + 1 :]
     return TensorSpec(
@@ -533,7 +546,8 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
             if arg in declared_pads:
                 # The entry says how its callers pad it: nothing to guess.
                 pad = declared_pads[arg]
-                dim = 0 if shape[0] == -(-m // pad) * pad else None
+                rows = -(-m // pad) * pad
+                dim = 0 if len(shape) and shape[0] == rows else None
             else:
                 dim, pad = token_dim(shape, m, arg in tokens)
             if dim is not None:

@@ -192,6 +192,11 @@ def test_a_signature_is_every_argument_but_the_token_count(entry):
         seven = _sig(**_call(7, **many))
         assert one.digest() == seven.digest(), extra
         assert cs.covers(one, seven) and cs.covers(seven, one), extra
+    # What torch reports for the stride of one row says nothing of the
+    # rows a call of more would have (``.t()`` of a column is contiguous).
+    column = torch.empty(64, 1, dtype=torch.bfloat16).t()
+    assert column.shape == (1, 64) and column.stride() == (1, 1)
+    assert _sig(**_call(1, x=column)).digest() == _sig(**_call(7)).digest()
     # The stride of a dimension of size 1 is no part of a layout.
     w = torch.empty(8, 1, 64, dtype=torch.float8_e4m3fn)
     odd = w.as_strided(w.shape, (64, 7, 1))
@@ -1370,6 +1375,12 @@ def test_a_failed_replay_is_not_stamped_and_not_run_again_at_once(replay_env):
     replay_env.table.write_text("a,b\n1,9\n")
     assert cw.warm_up_call(signature) == aot_warm_up.WARMED_UP
     assert len(replay_env.commands) == 2
+    # A failure file of any other content is a failure all the same.
+    other = _sig(**_call(4, limit=3.0))
+    stamp, _, _ = cw._pending(other)
+    for content in ("1 old format\n", "1 reason\n[1, 2]\n", "1 reason\nnull\n"):
+        stamp.with_suffix(".failed").write_text(content)
+        assert cw._pending(other)[0] == aot_warm_up.FAILED, content
 
 
 def test_strict_mode_raises_at_a_build_after_a_warm_up_that_failed(entry, monkeypatch):
@@ -1390,6 +1401,23 @@ def test_strict_mode_raises_at_a_build_after_a_warm_up_that_failed(entry, monkey
         entry.outcome = outcome
         call(*args)
     assert len(cw.violations()) == 1
+    # An instance whose replay failed: its methods' launches too.
+    cw.ENTRIES.pop("test_failed_instance", None)
+
+    @cw.replayed_instance("test_failed_instance")
+    class Model:
+        def __init__(self, *, width):
+            pass
+
+        def forward(self):
+            cw.check_launch("kernel_b", "AOT cache miss of")
+
+    entry.outcome = aot_warm_up.FAILED
+    model = Model(width=4)
+    with pytest.raises(cw.StrictCompileError, match="warm-up failed"):
+        model.forward()
+    entry.outcome = aot_warm_up.SKIPPED
+    Model(width=8).forward()
 
 
 def test_a_caller_with_a_signature_at_every_call_is_not_replayed_without_end(

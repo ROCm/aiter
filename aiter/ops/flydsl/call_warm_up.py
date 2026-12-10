@@ -921,8 +921,12 @@ def _replay_batch(batch: dict) -> dict:
         each, each_stamp = batch[key][0], batch[key][1]
         answer = answers.get(spec) or {}
         # The process may have ended (a crash, a timeout) after it answered
-        # for some of them.
+        # for some of them. One it did not answer for is a failure of the
+        # sources this process imported, as far as anyone can tell: tried
+        # again once one of them changed.
         each_code = answer.get("code", code if code != 0 else "no answer")
+        if "deps" not in answer:
+            answer["deps"] = aot_warm_up.replay_deps(aot_warm_up.imported_sources(), {})
         outcomes[key] = aot_warm_up.stamp_replay(
             each_stamp,
             f"{REPLAY_MODULE} {each.entry} {each.digest()} for {arch} cu_num={cu}",
@@ -1124,6 +1128,8 @@ def _unlock_in_child() -> None:
     if _watch["state"] != "on":
         _watch.update(state=None, originals=[])
         _ACTIVE, _FAST = None, False
+    else:
+        _FAST = _ACTIVE is True
 
 
 os.register_at_fork(after_in_child=_unlock_in_child)
@@ -1168,6 +1174,7 @@ def reconfigure() -> None:
 # which would stall a request for a replay.
 _MAX_SIGNATURES = 256
 _signatures_of_entry: dict = {}
+_reported_capped: set = set()
 
 
 def _may_replay(entry: Entry, signature: CallSignature) -> bool:
@@ -1177,8 +1184,8 @@ def _may_replay(entry: Entry, signature: CallSignature) -> bool:
         return True
     if signature.digest() in seen:
         return True
-    if entry.name not in _reported_unreplayable:
-        _reported_unreplayable.add(entry.name)
+    if entry.name not in _reported_capped:
+        _reported_capped.add(entry.name)
         logger.warning(
             f"FlyDSL AOT warm-up: this process met {_MAX_SIGNATURES} call "
             f"signatures of {entry.name}; further ones are not warmed up "
@@ -1306,9 +1313,11 @@ def replayed_instance(name: str, **declared):
                     signature = _settle_call(site, args, kwargs)
                 except Exception as error:  # noqa: BLE001  it goes on without it
                     logger.warning(f"FlyDSL AOT warm-up of a {name} instance: {error}")
-            if signature is _NOT_WARMED_UP or signature is _FAILED:
+            if signature is _NOT_WARMED_UP:
                 # Not warmed up: the entries it calls warm their own.
                 return init(self, *args, **kwargs)
+            # (Also one whose replay failed: strict mode holds its launches
+            # to that, as it holds an entry call's.)
             self._flydsl_call_signature = signature
             outer = _local.call
             _local.call = _inside(signature)

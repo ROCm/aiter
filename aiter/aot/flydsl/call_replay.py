@@ -712,6 +712,19 @@ def _replay(signature, entry) -> bool:
     return not (fatal or errors or absent or capped)
 
 
+def _deps_so_far() -> dict | None:
+    """What this process imported and read so far, for a signature that
+    failed before its replay could say (its failure is tried again once
+    one of them changed)."""
+    try:
+        from aiter.ops.flydsl import aot_warm_up
+
+        _note_deps()
+        return aot_warm_up.replay_deps(_SOURCES, dict(_READS))
+    except Exception:  # noqa: BLE001  nothing to record
+        return None
+
+
 def _answer(results: str | None, answers: dict) -> None:
     """Write what the signatures replayed so far came to (the whole file
     again, atomically: the process may be ended before the next one)."""
@@ -751,7 +764,7 @@ def main() -> None:
             code, deps = replay(signature, args.arch, args.cu_num)
         except Exception:  # noqa: BLE001  this signature's failure
             traceback.print_exc()
-            code, deps = 1, None
+            code, deps = 1, _deps_so_far()
         sys.stdout.flush()
         answers[spec] = {"code": code, "deps": deps, "seconds": time.time() - started}
         _answer(args.results, answers)
