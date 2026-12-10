@@ -9,14 +9,22 @@ decodes, ~32k query tokens) of a MiMo serving trace, for a global (full causal)
 layer and a sliding-window layer (window 128, FP32 sinks), on FlyDSL and
 Triton with a BF16 cache and with an FP8 (e4m3, per-tensor descale) cache.
 
-Each measurement replays a CUDA graph of one call per layer over
-``--layers`` distinct KV caches (so no cache serves the KV reads), and reports
-the mean per call in microseconds. The B200 column is a fixed reference
-measured on the same shapes.
+Each measurement replays a CUDA graph of one call per layer over ``--layers``
+distinct KV caches and reports the mean per call in microseconds. Rotating the
+caches is meant to keep a single cache from being served out of LLC, but it
+does not prove that: whether it works depends on the shape, the KV dtype and
+the device's cache, and SWA touches only a fraction of each cache. The reported
+number is warmed steady-state latency, which is one metric and not a cold-start
+or HBM-bound one. ``--working-set-sweep`` times a shape at a range of
+``--layers`` so a reader can see where it stops moving; the JSON records the
+per-cache bytes next to the device's L2 size for the same reason. The B200
+column is a fixed reference measured on the same shapes, not a same-run or
+matched-precision comparison.
 
 Usage:
     python op_tests/op_benchmarks/flydsl/bench_unified_attention_mimo_shapes.py
     python ... --suite decode --kv bf16,fp8 --backends flydsl --page 64
+    python ... --suite decode --shapes bs16 --backends flydsl --working-set-sweep
 """
 
 from __future__ import annotations
@@ -121,6 +129,13 @@ class Case:
                 )
             del k, v
             self.layers.append((table, caches))
+        # One layer's K+V, which is the working set a single call reads from
+        # (SWA reads less). Reported against the device's L2 so a reader can
+        # judge the rotation rather than take it on faith.
+        self.kv_bytes = {
+            kv: sum(t.numel() * t.element_size() for t in caches[kv][:2])
+            for kv in kv_dtypes
+        }
 
 
 def run(case, layer, kv, backend, window, sinks):
@@ -179,6 +194,107 @@ def time_us(case, kv, backend, window, sinks, replays):
     return start.elapsed_time(end) * 1e3 / (replays * len(case.layers))
 
 
+def working_set_sweep(shapes, args, kv_dtypes, backends, sinks, counts):
+    """Time one shape at several ``--layers``, to show where rotation stops paying.
+
+    Rotating KV caches is only worth what it buys. If a time keeps falling as
+    caches are added and then flattens, the flat part is the regime where the
+    reads are not being served by a cache that one buffer would have fit in;
+    if it never moves, the rotation was not doing anything for that shape and
+    the single-cache number was already representative.
+    """
+    out = []
+    for suite, name, _weight, queries, contexts, b_full, b_swa in shapes:
+        for layer_type in args.layer_types.split(","):
+            window = WINDOW if layer_type == "swa" else 0
+            layer_sinks = sinks if window else None
+            print(f"\n{name}  {layer_type}  (us per call by KV caches in the graph)")
+            series = {}
+            for layers in counts:
+                case = Case(queries, contexts, args.page, layers, kv_dtypes)
+                replays = args.replays or (20 if suite == "decode" else 3)
+                row = {}
+                for backend in backends:
+                    for kv in kv_dtypes:
+                        try:
+                            row[f"{backend}/{kv}"] = time_us(
+                                case, kv, backend, window, layer_sinks, replays
+                            )
+                        except RuntimeError as error:
+                            print(f"  {backend}/{kv} failed: {str(error)[:120]}")
+                mib = {k: v / 2**20 for k, v in case.kv_bytes.items()}
+                print(
+                    f"  {layers} cache(s), "
+                    + ", ".join(f"{k} {v:.0f} MiB each" for k, v in sorted(mib.items()))
+                    + ": "
+                    + "  ".join(f"{k} {v:9.1f}" for k, v in sorted(row.items()))
+                )
+                series[layers] = row
+                del case
+                torch.cuda.empty_cache()
+            out.append(
+                {
+                    "suite": suite,
+                    "shape": name,
+                    "layer": layer_type,
+                    "b200_us": b_swa if window else b_full,
+                    "by_layers": series,
+                }
+            )
+    return out
+
+
+def provenance():
+    """What a number has to be read against: device, versions, math mode.
+
+    A time is only comparable to another one taken on the same device, clocks,
+    build and compute mode, so the JSON carries all of them rather than leaving
+    a later reader to reconstruct them from the run's surroundings.
+    """
+    import importlib.metadata as md
+    import os
+    import subprocess
+
+    def version(name):
+        try:
+            return md.version(name)
+        except md.PackageNotFoundError:
+            return None
+
+    def sha():
+        try:
+            return subprocess.run(
+                ["git", "-C", os.path.dirname(__file__), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    p = torch.cuda.get_device_properties(0)
+    return {
+        "device": p.name,
+        "arch": getattr(p, "gcnArchName", None),
+        "num_cu": p.multi_processor_count,
+        # Peak clocks, not what the run sustained; a thermally limited run and
+        # a cold one report the same pair.
+        "clock_khz": p.clock_rate,
+        "memory_clock_khz": p.memory_clock_rate,
+        "l2_bytes": p.L2_cache_size,
+        "total_memory": p.total_memory,
+        "visible_devices": os.environ.get("HIP_VISIBLE_DEVICES")
+        or os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "torch": torch.__version__,
+        "hip": torch.version.hip,
+        "flydsl": version("flydsl"),
+        "aiter_sha": sha(),
+        # The opt-in E4M3-MFMA compute mode changes which kernel runs for an
+        # FP8 cache, so an fp8 time means different things with it on and off.
+        "fp8_mfma": os.environ.get("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA"),
+    }
+
+
 def install_route_spy():
     """Names the FlyDSL route of the last call (None: none ran)."""
     from aiter.ops.flydsl import unified_attention_bf16 as fly
@@ -221,6 +337,14 @@ def main():
     )
     p.add_argument("--shapes", default="", help="comma list of decode shapes")
     p.add_argument("--json", help="write the measurements here")
+    p.add_argument(
+        "--working-set-sweep",
+        default="",
+        nargs="?",
+        const="1,2,3,4,6",
+        help="instead of the suite, time the selected shapes at this comma list "
+        "of --layers values (default 1,2,3,4,6)",
+    )
     args = p.parse_args()
 
     take_route = install_route_spy()
@@ -255,6 +379,26 @@ def main():
                 )
             )
 
+    where = provenance()
+    print(
+        f"{where['device']} ({where['arch']}, {where['num_cu']} CU, "
+        f"L2 {where['l2_bytes'] / 2**20:.0f} MiB), torch {where['torch']}, "
+        f"hip {where['hip']}, flydsl {where['flydsl']}, "
+        f"fp8_mfma={where['fp8_mfma']}"
+    )
+
+    if args.working_set_sweep:
+        counts = [int(c) for c in args.working_set_sweep.split(",")]
+        sweep = working_set_sweep(shapes, args, kv_dtypes, backends, sinks, counts)
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(
+                    {"args": vars(args), "where": where, "working_set": sweep},
+                    f,
+                    indent=1,
+                )
+        return
+
     records = []
     variants = [(b, kv) for b in backends for kv in kv_dtypes]
     header = "".join(f"{b[:3]}/{kv:>4} " for b, kv in variants)
@@ -268,18 +412,23 @@ def main():
             layer_sinks = sinks if window else None
             result = {}
             routes = {}
+            errors = {}
             for backend, kv in variants:
                 try:
                     result[(backend, kv)] = time_us(
                         case, kv, backend, window, layer_sinks, replays
                     )
                 except RuntimeError as error:
+                    # Named, not a NaN: a NaN in ``us`` reaches the step totals
+                    # and turns every aggregate it touches into a NaN, which
+                    # reads as a broken benchmark rather than one failed cell.
                     print(f"  {backend}/{kv} failed: {str(error)[:120]}")
-                    result[(backend, kv)] = float("nan")
+                    errors[(backend, kv)] = str(error)
                 routes[(backend, kv)] = take_route() if backend == "flydsl" else "-"
             b200 = b_swa if window else b_full
             line = f"{name:<55} {layer_type:<4} " + "".join(
-                f"{result[v]:9.1f} " for v in variants
+                f"{result[v]:9.1f} " if v in result else f"{'failed':>9} "
+                for v in variants
             )
             fly8, fly16 = result.get(("flydsl", "fp8")), result.get(("flydsl", "bf16"))
             tri8 = result.get(("triton", "fp8"))
@@ -306,6 +455,9 @@ def main():
                     "b200_us": b200,
                     "us": {f"{b}/{kv}": t for (b, kv), t in result.items()},
                     "routes": {f"{b}/{kv}": r for (b, kv), r in routes.items()},
+                    "errors": {f"{b}/{kv}": e for (b, kv), e in errors.items()},
+                    "kv_bytes": case.kv_bytes,
+                    "layers": layers,
                 }
             )
         del case
@@ -314,11 +466,20 @@ def main():
     summarize(records, variants)
     if args.json:
         with open(args.json, "w") as f:
-            json.dump({"args": vars(args), "records": records}, f, indent=1)
+            json.dump(
+                {"args": vars(args), "where": where, "records": records}, f, indent=1
+            )
 
 
 def layer_total(sel, key, count):
-    """``count`` layers of the step-weighted mean time of ``key`` over ``sel``."""
+    """``count`` layers of the step-weighted mean time of ``key`` over ``sel``.
+
+    ``None`` if any row is missing ``key``: a total over the cells that
+    happened to run is not the total it is printed under, and silently
+    averaging the survivors would hide that a variant failed.
+    """
+    if key != "b200" and any(key not in r["us"] for r in sel):
+        return None
     vals = [r["b200_us"] if key == "b200" else r["us"][key] for r in sel]
     weights = [r["weight"] for r in sel]
     return count * sum(w * x for w, x in zip(weights, vals)) / sum(weights)
@@ -335,9 +496,13 @@ def summarize(records, variants):
         for layer, count in (("full", 10), ("swa", 60)):
             sel = [r for r in rows if r["layer"] == layer]
             if sel:
+                totals = {k: layer_total(sel, k, count) for k in keys}
                 print(
                     f"  {layer} x{count:<3} "
-                    + "  ".join(f"{k} {layer_total(sel, k, count):9.1f}" for k in keys)
+                    + "  ".join(
+                        f"{k} {t:9.1f}" if t is not None else f"{k} {'incomplete':>9}"
+                        for k, t in totals.items()
+                    )
                 )
 
 
