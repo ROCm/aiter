@@ -31,7 +31,7 @@ from functools import lru_cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp, T
 
@@ -161,15 +161,6 @@ def _build_down_fused(
         # Column 0 of each stream writes that stream's r2 and rrms.
         is_n0 = n0 == fx.Int32(0)
 
-        gate = []
-        if const_expr(combine):
-            for m in range_constexpr(m_rows):
-                gm = m_base + m
-                iv = fx.BFloat16(inj_g.load(gm * inj_stride + s, vec_size=1)).to(
-                    fx.Float32
-                )
-                gate.append(fx.Float32(2.0) * sigmoid_f32(iv * fx.Float32(inv_hc)))
-
         # One r2 re-form feeds cols_per_wave weight rows. The dots and the sum
         # of squares accumulate lane-wise in HALF-wide fp32 vectors, two FMAs
         # per 16-byte load, which lower to packed FMAs; each reduces to a
@@ -178,7 +169,13 @@ def _build_down_fused(
         sq = [None] * m_rows
         # Occupancy here is bounded by the grid (~1 wave per SIMD), not by
         # registers, so latency is only hidden if every load is in flight before
-        # the first use. The scheduler won't batch them on its own.
+        # the first use. The scheduler won't batch them on its own, and would
+        # hoist the gate and r2 math above them; the sched_barrier below keeps
+        # every load ahead of the first wait.
+        inj_raw = [
+            inj_g.load((m_base + m) * inj_stride + s, vec_size=1)
+            for m in range_constexpr(m_rows if combine else 0)
+        ]
         ks = [i * per_iter + lane * DOWN_VEC for i in range_constexpr(iters)]
         w_raw = [
             [
@@ -216,6 +213,14 @@ def _build_down_fused(
                         for h in range_constexpr(DOWN_VEC // nw_vec)
                     ]
                 )
+        rocdl.sched_barrier(0)
+
+        gate = [
+            fx.Float32(2.0)
+            * sigmoid_f32(fx.BFloat16(iv).to(fx.Float32) * fx.Float32(inv_hc))
+            for iv in inj_raw
+        ]
+
         for i in range_constexpr(iters):
             k = ks[i]
             wv = [
