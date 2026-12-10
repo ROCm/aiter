@@ -226,6 +226,11 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     c_vmem_store = bool(c_vmem_store)
     xcd_swizzle = int(xcd_swizzle)
     rotate_n = bool(rotate_n)
+    if m_run_cap < 1 or m_run_cap & (m_run_cap - 1):
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 mxfp8] m_run_cap (_mr) must be a power of two, "
+            f"got {m_run_cap}"
+        )
     if m_run_cap != 32 and not compute_bound:
         raise RuntimeError(
             "[FlyDSL gfx1250 mxfp8] m_run_cap (_mr) needs a compute-bound kernel"
@@ -234,11 +239,13 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         compute_bound
         and int(num_buffers) == 2
         and persistent_n_tiles > 1
+        and int(split_k) == 1
         and batch == 1
+        and tile_n // n_warp == 128
     ):
         raise RuntimeError(
             "[FlyDSL gfx1250 mxfp8] c_vmem_store (_cv) needs a compute-bound nb2 "
-            "persistent (_ps) kernel with batch 1"
+            "persistent (_ps) split_k=1 batch-1 kernel with warp_tile_n=128"
         )
     if xcd_swizzle and not (
         compute_bound
@@ -254,10 +261,16 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             f"split_k=1 batch-1 kernel and either 1 or a multiple of "
             f"cluster_m={cluster_m}"
         )
-    if rotate_n and not (compute_bound and persistent_n_tiles > 1 and batch == 1):
+    if rotate_n and not (
+        compute_bound
+        and int(num_buffers) in (2, 4)
+        and persistent_n_tiles > 1
+        and int(split_k) == 1
+        and batch == 1
+    ):
         raise RuntimeError(
-            "[FlyDSL gfx1250 mxfp8] rotate_n (_rn) needs a compute-bound "
-            "persistent (_ps) kernel with batch 1"
+            "[FlyDSL gfx1250 mxfp8] rotate_n (_rn) needs a compute-bound nb2/nb4 "
+            "persistent (_ps) split_k=1 batch-1 kernel"
         )
     mx32 = scale_block == MX32_BLOCK_K
     if not mx32 and scale_block != BLOCK_K:
@@ -412,6 +425,28 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
                 f"512 K elements and a whole K-pair; got K={K}, split_k={split_k}, "
                 f"tile_k={tile_k}, K-pair={k_pair}"
             )
+        k_tiles_class = compute_kernel_k_tiles_class(num_k_tiles)
+        sa_panel_one = (
+            not mx32
+            or a_scale_preshuffled
+            or (nb == 2 and (k_tiles_class == 0 or (k_tiles_class == 1 and rotate_n)))
+            or (nb == 4 and (k_pair != 1 or k_tiles_class == 0))
+        )
+        if c_vmem_store and not sa_panel_one:
+            raise RuntimeError(
+                "[FlyDSL gfx1250 mxfp8] c_vmem_store (_cv) needs single-stage A-scale "
+                f"relocation (got K={K}, k_tiles_class={k_tiles_class}, rotate_n={rotate_n})"
+            )
+        if rotate_n and not sa_panel_one:
+            raise RuntimeError(
+                "[FlyDSL gfx1250 mxfp8] rotate_n (_rn) needs single-stage A-scale "
+                f"relocation (got nb={nb}, K={K}, k_tiles_class={k_tiles_class})"
+            )
+    if c_vmem_store and (Out.stride(1) != 1 or Out.stride(0) & 7):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] c_vmem_store (_cv) needs contiguous Out rows "
+            f"with 16-byte-aligned stride(0), got strides={tuple(Out.stride())}"
+        )
     if split_k > 1:
         if Out.stride(1) != 1:
             raise RuntimeError(
@@ -547,7 +582,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             persistent_n_tiles,
             fused,
             a_scale_preshuffled,
-            compute_kernel_k_tiles_class(num_k_tiles),
+            k_tiles_class,
             w_scale_32x32,
             batch > 1,
         )

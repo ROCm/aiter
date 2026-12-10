@@ -164,7 +164,7 @@ def launch_gemm_a8w8_256x256(
 
     N must be a multiple of ``tile_n`` (of ``tile_n * cluster_n`` when
     ``persistent_n_tiles > 1``; otherwise grid.y is padded to whole cluster
-    columns); M is unrestricted (a
+    columns, gated in the wrapper to ``b_scale_32x32``); M is unrestricted (a
     multiple of 2 when ``a_preshuffle``); K must be divisible by 128 and at
     least 512 per split. ``k_tiles_class`` buckets the K-tiles per split:
     0 for <= 16, 1 for <= 64, 2 above; long K loops keep the early merge
@@ -376,7 +376,7 @@ def launch_gemm_a8w8_256x256(
     )
     assert (
         not rotate_n or c_relocate
-    ), "rotate_n needs persistent C relocation (nb2/nb4 _ps, <= 64 K-tiles for nb2)"
+    ), "rotate_n needs persistent C relocation (single-stage A-scale, nb2/nb4 _ps)"
     if c_relocate:
         ARENA_B = max(ARENA_B, Q_END)
     # C goes LDS -> VGPR -> buffer_store, so the next tile's slot-1 refill waits
@@ -385,8 +385,8 @@ def launch_gemm_a8w8_256x256(
     # wait for its C stores.
     C_VMEM = c_vmem_store
     assert not C_VMEM or (
-        c_relocate and num_buffers == 2 and not batched
-    ), "c_vmem_store needs persistent nb2 C relocation without batching"
+        c_relocate and num_buffers == 2 and warp_tile_n == 128 and not batched
+    ), "c_vmem_store needs persistent nb2 C relocation (warp_tile_n=128) without batching"
     C_STORE_TH_NT = 1  # keeps C from evicting the next tile's A/B in L2
     # Drain K-steps whose freed slot takes the next tile's matching K-step, and how
     # many of those loads are already in flight when each drain K-step fences.
@@ -511,22 +511,24 @@ def launch_gemm_a8w8_256x256(
         # cluster column back (else the last tile), as all-out-of-bounds B
         # loads stall the cluster for several us when B is cold. With padded
         # M the mirror loads cost more than they save.
-        n_oob = i32_n - blk_n
-        blk_n_ld, n_oob_ld = blk_n, n_oob
-        if const_expr(cluster_n > 1 and persistent_n_tiles == 1):
-            mirror_n = blk_n - cluster_n * tile_n
-            last_n = (i32_n > tile_n).select(i32_n - tile_n, fx.Int32(0))
-            mirror_n = (mirror_n >= 0).select(mirror_n, last_n)
-            pad_ld = n_oob <= 0
-            if const_expr(use_cluster):
+        N_PAD = const_expr(b_scale_32x32 and cluster_n > 1 and persistent_n_tiles == 1)
+        blk_n_ld = blk_n
+        b_oob = None
+        sb_oob = None
+        c_rows = mn_oob
+        if const_expr(N_PAD):
+            n_oob = i32_n - blk_n
+            if n_oob <= 0:
+                mirror_n = blk_n - cluster_n * tile_n
+                last_n = (i32_n > tile_n).select(i32_n - tile_n, fx.Int32(0))
+                mirror_n = (mirror_n >= 0).select(mirror_n, last_n)
                 m_tiles = (i32_m + (tile_m - 1)) // tile_m
-                pad_ld = pad_ld & ((m_tiles % cm_rt) == 0)
-            blk_n_ld = pad_ld.select(mirror_n, blk_n)
-            n_oob_ld = i32_n - blk_n_ld
+                blk_n_ld = ((m_tiles % cm_rt) == 0).select(mirror_n, blk_n)
+            n_oob_ld = _max0_i32(i32_n - blk_n_ld)
+            b_oob = n_oob_ld // 16
+            sb_oob = n_oob_ld // 32
+            c_rows = (n_oob > 0).select(mn_oob, fx.Int32(0))
         blk_n64_ld = fx.Int64(blk_n_ld)
-        b_oob = n_oob_ld // 16
-        sb_oob = n_oob_ld // (32 if const_expr(mx32) else 128)
-        c_rows = (n_oob > 0).select(mn_oob, fx.Int32(0))
         sa_oob = (
             (
                 (i32_m + 31) // 32 - blk_m // 32
@@ -842,7 +844,8 @@ def launch_gemm_a8w8_256x256(
 
         # A single tile zeroes its accumulators behind the prologue TDMs, while the
         # TDM queue is full; left in place they land after the first-stage wait.
-        ZERO_IN_PROLOGUE = persistent_n_tiles == 1
+        # On unpinned mx128 nb2 that splits the two prologue TDMs and stalls slot 1.
+        ZERO_IN_PROLOGUE = persistent_n_tiles == 1 and (mx32 or num_buffers > 2)
         if const_expr(not ZERO_IN_PROLOGUE):
             _zero_accs()
 
@@ -956,9 +959,9 @@ def launch_gemm_a8w8_256x256(
         lds_load_b128, _ = make_lds_copy_ops(128)
 
         DS_PER_FRAG = 4  # ds_load_b128 per 16-dword fragment
-        # Mid/long-K: ASM-style DS/WMMA sched hints. mx32 short-K stays on plain
-        # `_quad` (full WAR soft-pipe regresses there).
-        ASM_PIPE_ACTIVE = const_expr(k_tiles_class > 0)
+        # Mid/long-K mx32: ASM-style DS/WMMA sched hints (paired with VGPR pins).
+        # Short-K mx32 and unpinned mx128 keep plain `_quad`.
+        ASM_PIPE_ACTIVE = const_expr(mx32 and k_tiles_class > 0)
         # Mid-K: consecutive DS parking + 1×b128 producers (best on 25600×6144).
         # One b128 per thunk needs the 16 MMA slots of a 4x4 quadrant.
         DENSE_MIDK = const_expr(
@@ -1554,6 +1557,10 @@ def launch_gemm_a8w8_256x256(
             seed_delta = _seed_delta(i)
             if const_expr(c_relocate and i < C_EARLY_SLOTS):
                 if fx.Int32(i) >= prev_pref:
+                    if const_expr(C_VMEM and use_cluster):  # noqa: SIM102
+                        if tile_idx > 0:
+                            cluster.cluster_signal_once_per_wg()
+                            cluster.cluster_wait()
                     tdm_ops.tensor_load_2d(_prepare_tdm(i, seed_delta))
             elif const_expr(BB_OK):
                 if defer == 0:

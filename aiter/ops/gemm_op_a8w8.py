@@ -1984,10 +1984,10 @@ def _flydsl_mxfp8_fallback_kernel(
         cu = get_cu_num()
 
         def key(x):
-            # mx128 runs ~waves * sqrt(tile area): a grid short of a wave favours
-            # the smaller tile. mx32 keeps the tile closest to the M tile.
+            # Runs ~waves * sqrt(tile area): a grid short of a wave favours the
+            # smaller tile so CUs stay full.
             ctas = -(-m // x.tile_m) * (n // x.tile_n)
-            cost = 0 if mx32 else (-(-ctas // cu)) ** 2 * x.tile_m * x.tile_n
+            cost = (-(-ctas // cu)) ** 2 * x.tile_m * x.tile_n
             return (
                 cost,
                 abs(x.tile_m - want_tm),
@@ -2011,7 +2011,7 @@ def _flydsl_mxfp8_fallback_kernel(
         ):
             ps4 = dataclasses.replace(best, persistent_n_tiles=4)
             if ps4 in compute and compute_grid_ctas(ps4, m, n) >= 2 * cu:
-                if n >= 32768:
+                if n >= 32768 and best.tile_n // best.n_warp == 128:
                     return dataclasses.replace(ps4, m_run_cap=4, c_vmem_store=True)
                 return ps4
         # Long-K mx32: four one-K-tile slots hide more TDM latency than two
