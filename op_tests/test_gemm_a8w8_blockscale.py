@@ -47,7 +47,6 @@ ONE_WAVE_CHECK_SHAPES = (
     # on plain B, where the 64x32 tile holds one step less in flight.
     (64, 4096, 896),
 )
-ONE_WAVE_TILES = 7  # 1-wave tiles per B layout
 ONE_WAVE_TOL_ERR_RATIO = 0.001  # share of elements outside rtol = atol = 1e-2
 
 
@@ -401,6 +400,7 @@ def test_1wave_correctness(m, n, k, preshuffle_b, dtype=dtypes.bf16):
     that is dropped or scaled by another step's scales is outside the tolerance.
     """
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+        ONE_WAVE_TILES,
         kernel_fits_shape,
         kernels_list,
     )
@@ -437,7 +437,8 @@ def test_1wave_correctness(m, n, k, preshuffle_b, dtype=dtypes.bf16):
         f"test_1wave_correctness(m={m}, n={n}, k={k}, "
         f"preshuffle_b={preshuffle_b}): {errs}"
     )
-    assert len(errs) == ONE_WAVE_TILES, f"1-wave tiles checked: {sorted(errs)}"
+    # every tile of the tune space fits the shapes of this test
+    assert len(errs) == len(ONE_WAVE_TILES), f"1-wave tiles checked: {sorted(errs)}"
     bad = {tile: err for tile, err in errs.items() if err > ONE_WAVE_TOL_ERR_RATIO}
     assert not bad, f"1-wave mismatch (m={m}, n={n}, k={k}, ps={preshuffle_b}): {bad}"
 
