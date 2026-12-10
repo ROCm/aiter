@@ -50,6 +50,10 @@ SEED = 0
 # (m, n, k, block_m, block_n, block_k, stages, split_k, m_waves, n_waves, k_waves,
 #  group_m, hti)
 _TUNED = [
+    # Group-M below, at, and above the 256-workgroup XCD remap threshold.
+    (384, 1152, 1024, 128, 128, 64, 2, 1, 2, 4, 1, 8, False),
+    (2048, 2048, 1024, 128, 128, 64, 2, 1, 2, 4, 1, 8, False),
+    (2176, 2176, 1024, 128, 128, 64, 2, 1, 2, 4, 1, 8, False),
     (8, 4096, 4096, 16, 16, 256, 4, 1, 1, 1, 2, 4, False),
     (16, 4096, 4096, 16, 16, 256, 4, 1, 1, 1, 2, 4, False),
     (32, 4096, 4096, 16, 32, 256, 4, 1, 1, 2, 2, 4, False),
