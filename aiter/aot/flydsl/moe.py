@@ -90,9 +90,6 @@ from aiter_worker_limits import adopt_legacy_max_jobs
 # Keep the default AOT coverage aligned with runtime config resolution.
 DEFAULT_CSVS = [
     AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
-    # Rows tuned with a swiglu_limit (_tag swiglu_limit=N), looked up when a
-    # caller clamps a SiLU; their FlyDSL kernels take the limit at compile time.
-    AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE,
     AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
     AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE,
 ]
@@ -127,12 +124,7 @@ _ROW_FIELDS = (
     "kernelName2",
 )
 # gate_mode is overwritten by each job's variant.
-_ROW_KEY = (
-    "csv_path",
-    *(f for f in _ROW_FIELDS if f != "gate_mode"),
-    "swiglu_limit",
-)
-_SWIGLU_LIMIT_TAG = "swiglu_limit="
+_ROW_KEY = ("csv_path", *(f for f in _ROW_FIELDS if f != "gate_mode"))
 # Jobs of one row share most of their kernels, so one worker replays them in
 # turn; capped so no single worker trails the rest of the build.
 _JOBS_PER_WORKER = 12
@@ -272,23 +264,11 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
     jobs = []
     with open(csv_path, newline="") as f:
         for row in csv.DictReader(f):
-            tag = (row.get("_tag") or "").strip()
-            # The runtime drops these rows when it loads the table (a replaced
-            # row of the swiglu_limit table is `swiglu_limit=N;flydsl_fallback`).
-            if tag == "flydsl_fallback" or tag.endswith(";flydsl_fallback"):
+            # The runtime drops these rows when it loads the table.
+            if (row.get("_tag") or "").strip() == "flydsl_fallback":
                 continue
             if not _reaches_flydsl(row):
                 continue
-            # A row tuned with a swiglu_limit serves only callers that pass it.
-            swiglu_limit = None
-            if tag.startswith(_SWIGLU_LIMIT_TAG):
-                try:
-                    swiglu_limit = float(tag[len(_SWIGLU_LIMIT_TAG) :])
-                except ValueError:
-                    raise ValueError(
-                        f"{csv_path}: _tag {tag!r} of a FlyDSL row is not "
-                        f"{_SWIGLU_LIMIT_TAG}<limit>"
-                    ) from None
             # The runtime picks these grouped rows only under a caller's expert
             # mask (topk -1) or MegaMoE's stage-2 scatter (ep_fused); the table
             # records neither the global expert count nor the real topk.
@@ -303,7 +283,6 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
                             **shape,
                             **variant,
                             "csv_path": csv_path,
-                            "swiglu_limit": swiglu_limit,
                             "m": m,
                             "primary": index == 0,
                             "kernel_name": label,
@@ -418,12 +397,6 @@ def _caller_inputs(job: dict) -> dict:
         w1_scale = group_scale(model_dim, w1_rows)
         w2 = packed_int4(model_dim, inter_dim)
         w2_scale = group_scale(inter_dim, model_dim)
-    elif q_type == QuantType.per_1x128 and q_dtype_w == dtypes.fp8:
-        # One scale per 128x128 weight block (the gfx942 whole-graph rows).
-        w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
-        w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
-        w1_scale = empty(experts, w1_rows // 128, model_dim // 128, dtype=dtypes.fp32)
-        w2_scale = empty(experts, model_dim // 128, inter_dim // 128, dtype=dtypes.fp32)
     elif q_type in (QuantType.per_Token, QuantType.per_Tensor):
         w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
         w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
@@ -510,7 +483,6 @@ def _replay(job: dict) -> None:
         **common,
         beta=job["beta"],
         linear_beta=job["linear_beta"],
-        swiglu_limit=job.get("swiglu_limit"),
         quant_dtype_a=_dtype(job["q_dtype_a"]),
     )
     if _is_grouped(job):
@@ -551,8 +523,6 @@ def _runtime_reads(job: dict):
         env_name = "AITER_CONFIG_GROUPED_FMOE"
     elif _int(job["shared_expert_id"], -1) >= 0:
         env_name = "AITER_CONFIG_FHMOE"
-    elif job.get("swiglu_limit") is not None:
-        env_name = "AITER_CONFIG_FMOE_SWIGLU_LIMIT"
     else:
         env_name = "AITER_CONFIG_FMOE"
     get_config_file = type(AITER_CONFIGS).get_config_file
@@ -574,8 +544,6 @@ def _describe(job: dict) -> str:
         variant.append("num_local_tokens")
     if not job["clamp_shared"]:
         variant.append("clamp_shared=False")
-    if job.get("swiglu_limit") is not None:
-        variant.append(f"swiglu_limit={job['swiglu_limit']:g}")
     return (
         f"{job['kernel_name']}  token={job['token']} m={job['m']} "
         f"dims=({job['model_dim']},{job['inter_dim']}) E={job['expert']} "
