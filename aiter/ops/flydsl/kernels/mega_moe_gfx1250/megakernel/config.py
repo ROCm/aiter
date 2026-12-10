@@ -197,14 +197,18 @@ def _reads_placed(tile) -> bool:
     )
 
 
-def _compact_tiles():
+def _compact_tiles(config):
     """COMPACT_TILES, less the rows whose tiles cannot read IOD-placed
-    weights when they are placed: the next row serves their steps."""
+    weights when they are placed and, for a COMPACT_LARGE_ONLY shape, every
+    bounded row: the next row serves their steps."""
     from ..s1f_ctl import iod_placement_reason
 
+    rows = COMPACT_TILES
+    if (config.hidden_dim, config.geometry.inter_dim) in COMPACT_LARGE_ONLY:
+        rows = tuple(r for r in rows if r[0] is None)
     if iod_placement_reason() is None:
-        return COMPACT_TILES
-    return tuple(r for r in COMPACT_TILES if r[0] is None or _reads_placed(r[1]))
+        return rows
+    return tuple(r for r in rows if r[0] is None or _reads_placed(r[1]))
 
 
 def _placed_reason(variants) -> str | None:
@@ -325,6 +329,15 @@ COMPACT_TILES = (
 #: (compact_ctl, compact_ctl1, ... in arena._ARENA_REGION_ORDER).
 COMPACT_MAX_KERNELS = 4
 assert len(COMPACT_TILES) <= COMPACT_MAX_KERNELS
+#: (hidden, inter) whose compact steps all run the large tile. MiniMax-M3.1
+#: (about tokens/4 rows an expert at EP8) fills its 128-row m-tiles, and the
+#: small tile's 4 CTAs leave no LDS for the FP8 shared experts' tile. EP4
+#: simulating EP8 at 384 / 480 tokens per rank (1536 / 1920 bound), us a
+#: layer, small tile -> large (with its STREAM_TILES), uniform / zipf 1.0:
+#: routed shared replica 163.0 -> 155.9 / 175.6 -> 160.7 and 180.5 -> 168.6 /
+#: 192.6 -> 171.6; FP8 shared (a 64 x 128 shared tile beside the small one)
+#: 166.7 -> 162.4 / 180.6 -> 168.4.
+COMPACT_LARGE_ONLY = frozenset({(6144, 3072)})  # MiniMax-M3.1
 
 
 def compact_variants(config) -> list:
@@ -336,7 +349,7 @@ def compact_variants(config) -> list:
     lo = slots_recv_cap(config) if slots_reason(config) is None else 0
     top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
     out = []
-    for upto, tile, ctas in _compact_tiles():
+    for upto, tile, ctas in _compact_tiles(config):
         if lo >= top:
             break
         hi = top if upto is None else min(top, config.world_size * int(upto))
@@ -423,11 +436,24 @@ STREAM_RUN_ROWS = 8
 #: 64 305.7, 128 306.2, 256 322.5. Its GEMM2 runs four 128-deep stages
 #: instead of two 256-deep ones (same LDS): real EP4, 640 tokens per rank,
 #: interleaved, 274.5 -> 272.4 us a layer (three stages 276.4, five 273.8).
+#: MiniMax-M3.1 takes Kimi-K3's GEMM2 but keeps 128 producers. EP4 simulating
+#: EP8, FP8 shared, 384 tokens per rank, us a layer, uniform / zipf 1.0: the
+#: GEMM2 alone 171.6 -> 165.6 / 176.5 -> 173.0; 48 producers 175.5 / 180.0, 64
+#: 173.6 / 178.4. With GEMM1_XCC_BY_MTILE, GEMM_SHORT_ROWS and REDUCE_ITEMS
+#: (two repeats): 384 tokens 161.8 / 168.0, 480 184.2 -> 175.2 / 189.3 ->
+#: 179.9, 520 192.5 -> 184.3 / 196.0 -> 188.1, 1024 241.6 -> 236.6 / 256.7 ->
+#: 250.6.
 STREAM_TILES = {
     (5120, 2304): dict(num_buffers=3, num_buffers2=3),  # noqa: C408
     (3584, 3072): dict(  # noqa: C408
         num_buffers=3,
         producers=48,
+        lds_interleave2=1,
+        tile_k2=128,
+        num_buffers2=4,
+    ),
+    (6144, 3072): dict(  # noqa: C408
+        num_buffers=3,
         lds_interleave2=1,
         tile_k2=128,
         num_buffers2=4,
@@ -441,9 +467,12 @@ STREAM_TILES = {
 #: so with Kimi-K3's top-16 one item a pass is faster than two. Kimi-K3 SiTUv2,
 #: EP4 simulating EP8 / EP16, steady state, us a layer, 2 -> 1 (same bits):
 #: EP8 512 tokens per rank 263.7 -> 257.0, 640 277.1 -> 270.9, 1024 408.5 ->
-#: 403.5; EP16 256 162.9 -> 161.9, 512 235.2 -> 232.2.
+#: 403.5; EP16 256 162.9 -> 161.9, 512 235.2 -> 232.2. MiniMax-M3.1 (top-4),
+#: EP4 simulating EP8, FP8 shared, 384 tokens per rank, uniform / zipf 1.0:
+#: 171.6 -> 168.3 / 176.5 -> 174.6.
 REDUCE_ITEMS = {
     (3584, 3072): 1,  # Kimi-K3
+    (6144, 3072): 1,  # MiniMax-M3.1
     None: 2,
 }
 
@@ -455,8 +484,11 @@ REDUCE_ITEMS = {
 #: expert, 24 n-tiles), tokens per rank 640, us a layer, off -> on: EP8 on two
 #: nodes 284.7 -> 281.0 and 285.4 -> 281.6, EP4 simulating EP8 277.3 -> 271.4;
 #: EP4 simulating EP16 at 320 tokens per rank 173.3 -> 171.0 (same bits).
+#: MiniMax-M3.1 (about 96 rows an expert), EP4 simulating EP8, FP8 shared, 384
+#: tokens per rank, uniform / zipf 1.0: 171.6 -> 166.9 / 176.5 -> 172.8.
 GEMM1_XCC_BY_MTILE = {
     (3584, 3072): 1,  # Kimi-K3
+    (6144, 3072): 1,  # MiniMax-M3.1
     None: 0,
 }
 
@@ -466,6 +498,8 @@ GEMM1_XCC_BY_MTILE = {
 #: the cache to the rows. Kimi-K3 SiTUv2, real EP4, 640 tokens per rank, us a
 #: layer, four interleaved pairs: (0, 0) 276.8 -> (1, 1) 274.8; (1, 0) and
 #: (0, 1) alone 276.2. slots sets its own (SLOTS_WEIGHT_TDM_TOKENS).
+#: MiniMax-M3.1's compact keeps (0, 0): EP4 simulating EP8, FP8 shared, 384
+#: tokens per rank, (1, 1) 171.8 / 181.4 against 171.6 / 176.5.
 WEIGHT_TDM_TH = {
     (3584, 3072): (1, 1),  # Kimi-K3
     None: (0, 0),
@@ -477,9 +511,14 @@ WEIGHT_TDM_TH = {
 #: the valid rows' results are the same. Kimi-K3 SiTUv2 (about 91 rows an
 #: expert), real EP4, 640 tokens per rank, us a layer, interleaved: (0, 0)
 #: 272.8 -> (96, 0) 268.6; (96, 96) 268.8, (0, 96) 272.6, (112, 112) 269.5,
-#: (80, 80) 276.3; a third mainloop at 112 rows 273.0.
+#: (80, 80) 276.3; a third mainloop at 112 rows 273.0. MiniMax-M3.1 (about 96
+#: rows an expert), EP4 simulating EP8, FP8 shared, 384 tokens per rank,
+#: uniform / zipf 1.0: (96, 0) alone 171.6 -> 167.9 / 176.5 -> 174.5; on top of
+#: the other M3.1 settings (96, 0) 161.8 / 168.0, (112, 0) 162.3 / 168.4,
+#: (96, 96) 162.2 / 168.9.
 GEMM_SHORT_ROWS = {
     (3584, 3072): (96, 0),  # Kimi-K3
+    (6144, 3072): (96, 0),  # MiniMax-M3.1
     None: (0, 0),
 }
 
