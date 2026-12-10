@@ -141,6 +141,9 @@ from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8 import (
 from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8_blockscale import (
     main as bench_moe_gemm_a8w8_blockscale_main,
 )
+from op_tests.op_benchmarks.triton.bench_moe_routing import (
+    main as bench_moe_routing_main,
+)
 from op_tests.op_benchmarks.triton.bench_moe_situ_epilogue import (
     main as bench_moe_situ_epilogue_main,
 )
@@ -219,6 +222,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "kv_compressor": bench_fused_kv_compress_main,
     "fp8_mqa_logits": bench_fp8_mqa_logits_main,
     "pa_mqa_logits_mxfp4": bench_pa_mqa_logits_mxfp4_main,
+    "moe_routing": bench_moe_routing_main,
     # Only the top-k of the scores of the compressed keys of the indexer.
     "topk_indexer": bench_topk_main,
 }
@@ -261,6 +265,7 @@ KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fused_qk_norm_rope": ("time", "bandwidth"),
     "dsv4_qnorm_rope_kv_insert": ("time", "bandwidth"),
     "dsv4_k_cache": ("time", "bandwidth"),
+    "moe_routing": ("time",),
     "topk_indexer": ("time",),
 }
 
@@ -1109,6 +1114,60 @@ class TopkKernelHandler(KernelHandler):
             "N": n,
             "topk": topk,
             "compress_ratio": int(self._shape["compress_ratio"]),
+            self._metric: bench_result,
+        }
+
+
+class MoeRoutingKernelHandler(KernelHandler):
+    """Handler for the full MoE routing (bench_moe_routing.py).
+
+    It times the score function, the top-k and the sort of the tokens by expert.
+    The router GEMM and the hash routing layers are not part of it.
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        # The router is replicated on each rank.
+        return [shape.copy() for shape in shapes]
+
+    def _score_mode(self) -> str:
+        return str(self._shape.get("score_mode", "softmax"))
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        if shape.get("score_mode", "softmax") == "softmax" and shape.get("bias"):
+            return "a selection bias needs score_mode sigmoid or sqrtsoftplus"
+        return None
+
+    def build_args(self) -> str:
+        shape = self._shape
+        args = (
+            f"-M {self._M} -N {shape['N']} --topk {shape['topk']} "
+            f"--score-mode {self._score_mode()} "
+            f"--dtype {shape.get('dtype', 'fp32')} "
+            f"--routed-scaling-factor {shape.get('routed_scaling_factor', 1.0)}"
+        )
+        if shape.get("bias", False):
+            args += " --bias"
+        if shape.get("renorm", False):
+            args += " --renorm"
+        return args
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "moe_routing")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "N": shape["N"],
+            "topk": shape["topk"],
+            "score_mode": self._score_mode(),
+            "bias": bool(shape.get("bias", False)),
+            "renorm": bool(shape.get("renorm", False)),
+            "routed_scaling_factor": shape.get("routed_scaling_factor", 1.0),
             self._metric: bench_result,
         }
 
@@ -1982,6 +2041,7 @@ class UnifiedAttnKernelHandler(KernelHandler):
 _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     # Before the broad "moe" rule: the name contains "moe".
     (lambda k: k == "moe_situ_epilogue", MoeSituEpilogueKernelHandler),
+    (lambda k: k == "moe_routing", MoeRoutingKernelHandler),
     (lambda k: "moe" in k, MoeKernelHandler),
     (lambda k: k == "gemm_afp8wfp8", GemmAfp8Wfp8KernelHandler),
     (lambda k: "gemm" in k and "moe" not in k, GemmKernelHandler),

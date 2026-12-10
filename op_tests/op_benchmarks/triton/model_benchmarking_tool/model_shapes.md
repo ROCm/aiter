@@ -493,6 +493,24 @@ MXFP4 key cache, as the DeepSeek-V4.1 indexer does. It runs on gfx950 only. It
 supports all three metrics. Its `bandwidth` is the unique bytes moved (keys and
 logits), not the bytes read.
 
+### MoE routing (`moe_routing`)
+
+Runs `bench_moe_routing.py`: the full `routing` call of the MoE router. It
+includes the score function, the top-k and the sort of the tokens by expert. It
+does not include the router GEMM or the hash routing layers (DeepSeek-V4
+layers 0 to 2). The bench runs M = `batch_size` x `seq_len` rows. The tool does
+not shard it, and it supports only the `time` metric.
+
+| Field                   | Type   | Description                                                                         |
+|-------------------------|--------|-------------------------------------------------------------------------------------|
+| `N`                     | int    | Number of experts.                                                                  |
+| `topk`                  | int    | Experts for each token.                                                             |
+| `score_mode`            | string | Optional. `"softmax"` (default), `"sigmoid"` or `"sqrtsoftplus"`.                   |
+| `bias`                  | bool   | Optional. Add an fp32 selection bias. Needs `sigmoid` or `sqrtsoftplus`.            |
+| `renorm`                | bool   | Optional. Renormalize the selected weights to sum to 1. Not used by `"softmax"`.    |
+| `routed_scaling_factor` | float  | Optional. Scale of the selected weights. The default is 1.0. Not used by `"softmax"`. |
+| `dtype`                 | string | Optional. Router logits dtype: `"fp32"` (default), `"bf16"` or `"fp16"`.            |
+
 ### Top-k (`topk_indexer`)
 
 Runs `bench_topk.py`. It times only the top-k, in FP32. The tool does not
