@@ -211,6 +211,89 @@ def check_fp8_gqa16_multi_tile_output() -> None:
     assert num_bad == 0, f"{num_bad} of 128 rows wrong after a cache flush"
 
 
+def check_bf16_gqa8_single_split_output(qlen: int) -> None:
+    batch_size, ctx, nhead = 16, 1024, 8
+    kv_lora_rank, qk_rope_head_dim = 512, 64
+    qk_head_dim = kv_lora_rank + qk_rope_head_dim
+    qo_indptr = torch.arange(batch_size + 1, dtype=torch.int) * qlen
+    kv_indptr = torch.arange(batch_size + 1, dtype=torch.int) * ctx
+    kv_indices = torch.randperm(batch_size * ctx, dtype=torch.int)
+    q = torch.randn((batch_size * qlen, nhead, qk_head_dim), dtype=torch.bfloat16)
+    kv_buffer = torch.randn((batch_size * ctx, 1, 1, qk_head_dim), dtype=torch.bfloat16)
+    sm_scale = 1.0 / qk_head_dim**0.5
+    ref, _ = torch_mla_extend(
+        q,
+        kv_buffer.view(-1, 1, qk_head_dim),
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        sm_scale,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        torch.bfloat16,
+        is_causal=True,
+    )
+    numel = batch_size * qlen * nhead * kv_lora_rank
+    guard = 12345.0
+    buf = torch.full((2 * numel,), guard, dtype=torch.bfloat16)
+    out = buf[:numel].view(batch_size * qlen, nhead, kv_lora_rank)
+    aiter.mla.mla_decode_fwd(
+        q,
+        kv_buffer,
+        out,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        torch.ones(batch_size, dtype=torch.int),
+        qlen,
+        sm_scale=sm_scale,
+        num_kv_splits=1,
+        causal=True,
+    )
+    msg = f"bf16 gqa8 qlen{qlen} single split"
+    assert (buf[numel:] == guard).all(), f"{msg}: wrote past the output"
+    assert torch.isfinite(out).all(), f"{msg}: non-finite output"
+    checkAllclose(ref.float(), out.float(), msg=msg)
+    cal_diff(ref, out, msg)
+
+
+def check_planner_rejects_unsupported_heads() -> None:
+    batch_size, ctx, nhead = 4, 512, 8
+    info = aiter.get_mla_metadata_info_v1(
+        batch_size,
+        1,
+        nhead,
+        dtypes.fp8,
+        dtypes.fp8,
+        is_sparse=False,
+        fast_mode=True,
+        num_kv_splits=-1,
+        intra_batch_mode=False,
+    )
+    work_meta, work_indptr, work_info, reduce_indptr, reduce_final, reduce_partial = (
+        torch.empty(shape, dtype=dtype) for shape, dtype in info
+    )
+    with pytest.raises(RuntimeError, match="only supports #heads"):
+        aiter.get_mla_metadata_v1(
+            torch.arange(batch_size + 1, dtype=torch.int),
+            torch.arange(batch_size + 1, dtype=torch.int) * ctx,
+            torch.ones(batch_size, dtype=torch.int),
+            nhead,
+            1,
+            True,
+            work_meta,
+            work_info,
+            work_indptr,
+            reduce_indptr,
+            reduce_final,
+            reduce_partial,
+            max_seqlen_qo=1,
+            uni_seqlen_qo=1,
+            dtype_q_nope=dtypes.fp8,
+            dtype_kv_nope=dtypes.fp8,
+        )
+
+
 def cal_diff(
     x: torch.Tensor, y: torch.Tensor, name: str, use_fp8: bool = False
 ) -> None:
@@ -1522,6 +1605,8 @@ def main():
         aiter.logger.info("mla_decode_stage1_asm_fwd width checks: passed")
         check_merges_only_written_splits(torch.bfloat16, nhead=32, tile=32)
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
+        check_planner_rejects_unsupported_heads()
+        aiter.logger.info("get_mla_metadata_v1 unsupported heads raise: passed")
     # Stage 1 picks the gqa128 kernel from the live device, whatever GPU_ARCHS says.
     if get_gfx_runtime() == "gfx950":
         check_merges_only_written_splits(torch.bfloat16, nhead=128, tile=32)
@@ -1537,6 +1622,9 @@ def main():
     if get_gfx() == "gfx950":
         check_fp8_gqa16_multi_tile_output()
         aiter.logger.info("fp8 gqa16 multi-tile decode: passed")
+        check_bf16_gqa8_single_split_output(qlen=1)
+        check_bf16_gqa8_single_split_output(qlen=2)
+        aiter.logger.info("bf16 gqa8 single-split decode: passed")
         check_merges_only_written_splits(dtypes.fp8, nhead=16, tile=128)
         aiter.logger.info("fp8 gqa16 short-KV multi-split merge: passed")
         check_opus_flat_decode()

@@ -1440,6 +1440,7 @@ def mla_decode_fwd(
                         q.dtype == dtypes.bf16
                         and kv_buffer.dtype == dtypes.bf16
                         and nhead == 8
+                        and max_seqlen_q == 2
                     )
                 )
             )
@@ -1516,6 +1517,7 @@ def mla_decode_fwd(
                     q.dtype == dtypes.bf16
                     and kv_buffer.dtype == dtypes.bf16
                     and nhead == 8
+                    and max_seqlen_q == 2
                 )
             )
         ):
