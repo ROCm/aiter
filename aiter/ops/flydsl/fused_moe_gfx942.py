@@ -299,6 +299,11 @@ class Config:
             and self.default_down
             and problem.quant_type != "no"
             and self.BLOCK_M * problem.inter_dim % 4096 != 0
+            and not (
+                self.BLOCK_M == 32
+                and problem.inter_dim == 576
+                and problem.quant_type == "ptpc"
+            )
         ):
             return "FP8 default Down requires BLOCK_M*inter_dim divisible by 4096"
         if self.use_prefill and problem.gateup_dim % self.BLOCK_N != 0:
@@ -454,7 +459,8 @@ def get_tune_space():
     configs.extend(Config(64, block_n, block_k, True) for block_n, block_k in prefill)
     # A 32-row prefill tile halves the padded rows of sparse experts, and its
     # BF16 Down tile fits the 64 KiB LDS up to inter_dim 1024 (M64: 512). With
-    # FP8 weights its Down tile needs inter_dim divisible by 128.
+    # FP8 weights its Down tile normally needs inter_dim divisible by 128.
+    # The per-token 576-wide tile uses 64-bit copies.
     configs.append(Config(32, 128, 128, True))
     configs.extend(
         Config(

@@ -784,7 +784,6 @@ def compile_moe_gemm2(
                 * (TOPK * K)
                 * (arg_p_input.dtype.width // 8),
             )
-            cp_atom = flyobj.get_buffer_copy_atom(arg_p_input.dtype, 128)
 
             def flatten_A(x):
                 x = fx.select(x, [1, 0])
@@ -841,6 +840,20 @@ def compile_moe_gemm2(
                     for a_block in lds_a_blocks
                 ]
             else:
+                # A 32x576 FP8 tile has 18,432 bytes. Each of the 256 threads
+                # copies nine 64-bit atoms, covering the whole tile.
+                input_copy_bits = (
+                    64
+                    if fx.const_expr(
+                        BLOCK_TILE_SIZE_M == 32
+                        and K == 576
+                        and weight_dtype == fx.Float8E4M3FNUZ
+                    )
+                    else 128
+                )
+                cp_atom = flyobj.get_buffer_copy_atom(
+                    arg_p_input.dtype, input_copy_bits
+                )
                 cp_ldsA0 = flatten_A(ldsA0)
                 cp_rows = flatten_A(
                     fxh.make_1d_coord_tensor(ldsA0, 0, fx.get_iter(arg_p_sorted_ids))
@@ -849,13 +862,17 @@ def compile_moe_gemm2(
                     fxh.make_1d_coord_tensor(ldsA0, 1, fx.make_int_tuple(0))
                 )
                 for dst, row, col in fxh.all_copy_atoms(
-                    cp_ldsA0, cp_rows, cp_cols, atom_bits=128, num_threads=256
+                    cp_ldsA0,
+                    cp_rows,
+                    cp_cols,
+                    atom_bits=input_copy_bits,
+                    num_threads=256,
                 ):
                     sorted_id = row[0].bitcast(fx.Uint32)
                     atom_A = fxh.atom_tensor(
                         arg_p_input,
                         (sorted_id & 0xFFFFFF, sorted_id >> 24, col[0]),
-                        128,
+                        input_copy_bits,
                     )
                     fx.copy(cp_atom, atom_A, dst)
                 fx.gpu.barrier()
