@@ -3200,6 +3200,16 @@ def _tune_m31_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     )
 
 
+# Layouts whose large-input kernel takes the EP8 V4-Pro tune for both quants: Kimi-K3 (top-16 route-major rows
+# would not fit) and MiniMax-M3.1.
+_V4_PRO_LARGE_TUNED_LAYOUTS = (K3_EP8_LAYOUT, M31_EP4_LAYOUT, M31_EP8_LAYOUT)
+# The V4.1-Flash draft MoE's large-input kernel takes the tune of the V4.1-Flash layout of its width (the same dims).
+_DRAFT_LARGE_TUNE_LAYOUTS = {
+    V41_FLASH_EP8_DRAFT_LAYOUT: V41_FLASH_EP8_LAYOUT,
+    V41_FLASH_EP4_DRAFT_LAYOUT: V41_FLASH_EP4_LAYOUT,
+}
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -3216,17 +3226,25 @@ def _fused_config(
         world_size, experts_per_rank, model_dim, inter_dim
     ):
         config = _large_m_config(expert_waves)
+        layout = _DRAFT_LARGE_TUNE_LAYOUTS.get(layout, layout)
         if layout == V41_FLASH_EP4_LAYOUT:
             config = _tune_v41_flash_ep4_large(config, bucket)
         elif layout == V41_FLASH_EP2_LAYOUT:
             config = _tune_v41_flash_ep2_large(config, bucket)
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
-        if layout == K3_EP8_LAYOUT:
-            # Kimi-K3, both quants: the EP8 V4-Pro tune (its indexed payload: one row a token and destination, where
-            # top-16 route-major rows would not fit), GEMM2 without skip_pad (top-16 routes give more m-blocks than
-            # the A-scale LDS bytes hold).
+        if layout in _V4_PRO_LARGE_TUNED_LAYOUTS:
+            # Both quants: the EP8 V4-Pro tune (its indexed payload: one row a token and destination).
             config = _tune_v4_pro_large(config, bucket)
+            if layout == M31_EP8_LAYOUT and quant == "a8w4" and bucket >= 8192:
+                # Measured (routes suite): GEMM2 CTAs leaving GEMM1 after 8/16 of its work, not 2/16, gain 5-6% at
+                # 8192 / 16384 rows (the A8W4 GEMM1 is the longer one).
+                return replace(
+                    config, fused_stage2=replace(config.fused_stage2, early_p=8)
+                )
+            if layout != K3_EP8_LAYOUT:
+                return config
+            # Kimi-K3: GEMM2 without skip_pad (top-16 routes give more m-blocks than the A-scale LDS bytes hold).
             return replace(
                 config, fused_stage2=replace(config.fused_stage2, skip_pad=False)
             )
