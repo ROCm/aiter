@@ -384,9 +384,10 @@ def test_a16w16_aot_cache_serves_a_run_only_process(tmp_path):
     """A fresh FLYDSL_RUNTIME_RUN_ONLY process must load the kernel the AOT
     replay built for a tuned A16W16 row; a cache miss raises there."""
     deadline = time.monotonic() + _BUDGET_S
-    # The children must not inherit FlyDSL, arch or AITER import settings: an inherited
-    # COMPILE_ONLY would make the run-only child skip the launch, a disabled cache would
-    # stop the AOT child from writing the entry the run-only child loads, and CU_NUM,
+    # The children must not inherit FlyDSL, AITER AOT cache, arch or import settings:
+    # an inherited COMPILE_ONLY would make the run-only child skip the launch, an
+    # inherited AITER_FLYDSL_AOT_CACHE_DIR would bypass the fresh cache under tmp_path,
+    # a disabled or verify-mode cache would stop AOT/run-only from matching, and CU_NUM,
     # FLYDSL_GPU_ARCH, ARCH or AITER_AOT_REPLAY would move the arch or CU count one child
     # builds or looks up away from the other's. AITER_AOT_IMPORT and AITER_TRITON_ONLY
     # make `import aiter.tuned_gemm` fail in the run-only child.
@@ -394,6 +395,7 @@ def test_a16w16_aot_cache_serves_a_run_only_process(tmp_path):
         os.environ,
         FLYDSL_RUNTIME_CACHE_DIR=str(tmp_path / "cache"),
         FLYDSL_RUNTIME_ENABLE_CACHE="1",
+        AITER_FLYDSL_AOT_CACHE_DIR=str(tmp_path / "cache" / "aot"),
         AITER_CONFIG_GEMM_BF16=str(tmp_path / "bf16_tuned_gemm.csv"),
     )
     for name in (
@@ -406,6 +408,9 @@ def test_a16w16_aot_cache_serves_a_run_only_process(tmp_path):
         "ARCH",
         "AITER_AOT_IMPORT",
         "AITER_TRITON_ONLY",
+        "AITER_FLYDSL_AOT_CACHE",
+        "AITER_FLYDSL_AOT_ENTRIES_ONLY",
+        "AITER_FLYDSL_AOT_RUNTIME_BUILD",
     ):
         env.pop(name, None)
     # Device 0 is read in a child through the helper gemm_a16w16 looks its row up
@@ -425,7 +430,16 @@ def test_a16w16_aot_cache_serves_a_run_only_process(tmp_path):
     aot = ["-m", "aiter.aot.flydsl.gemm", "--csv", env["AITER_CONFIG_GEMM_BF16"]]
     _run("AOT", aot, {**env, "GPU_ARCHS": "gfx950"}, deadline)
     run_only = ["-c", _HGEMM_RUN_ONLY]
-    _run("RUN_ONLY", run_only, {**env, "FLYDSL_RUNTIME_RUN_ONLY": "1"}, deadline)
+    _run(
+        "RUN_ONLY",
+        run_only,
+        {
+            **env,
+            "FLYDSL_RUNTIME_RUN_ONLY": "1",
+            "AITER_FLYDSL_AOT_RUNTIME_BUILD": "0",
+        },
+        deadline,
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
