@@ -608,6 +608,11 @@ _LOOKUP_SITES = {
     ("aiter/ops/gemm_op_a8w8.py", "gemm_a8w8_mxfp8_bpreshuffle"): (
         "gemm_a8w8_mxfp8_bpreshuffle",
     ),
+    # Public query of the 8-wave row; the pre-shuffled path also runs it to
+    # pick its kernel (_gemm_mxscale_bpreshuffle_preshuffled).
+    ("aiter/ops/gemm_op_a8w8.py", "mxscale_bpreshuffle_8wave_kernel"): (
+        "gemm_a8w8_blockscale_bpreshuffle",
+    ),
     ("aiter/ops/opus/policy.py", "resolve_a8w8_mxscale_bmm_plan"): _OTHER,
     ("aiter/tuned_gemm.py", "_gemm_a16w16"): ("gemm_a16w16",),
 }
