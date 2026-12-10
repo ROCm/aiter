@@ -283,7 +283,11 @@ def test_op_chain_and_buffers():
 
 def test_buf_refuses_an_unknown_layout():
     """A misspelled layout would leave a segment in no plan, silently."""
+    from mori_stand_in import install_mori_stand_in
+
     from aiter.moev2.segments.grouped_gfx1250 import STAGED, TOKEN_LAYOUTS
+
+    install_mori_stand_in()
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
 
     assert buf.Buf("sorted", None, frozenset({"default", "aux_sorted"})).layout
