@@ -1897,18 +1897,25 @@ namespace aiter {
         // inner dims of x and residual as packed rows. No stride is
         // forwarded for those, so reject any layout the kernel would
         // silently misread instead of producing wrong results.
-        AITER_CHECK(out.is_contiguous(), "mhc_post: out must be contiguous");
-        AITER_CHECK(out.size(0) == m && out.size(1) == hc_mult && out.size(2) == hidden_size,
-                    "mhc_post: out shape must be (m, hc_mult, hidden_size)");
-        AITER_CHECK(post_layer_mix.is_contiguous(), "mhc_post: post_layer_mix must be contiguous");
-        AITER_CHECK(post_layer_mix.size(0) == m && post_layer_mix.size(1) == hc_mult
-                        && post_layer_mix.numel() == m * hc_mult,
-                    "mhc_post: post_layer_mix shape must be (m, hc_mult[, 1])");
-        AITER_CHECK(comb_res_mix.is_contiguous(), "mhc_post: comb_res_mix must be contiguous");
-        AITER_CHECK(comb_res_mix.size(0) == m && comb_res_mix.size(1) == hc_mult
-                        && comb_res_mix.size(2) == hc_mult,
-                    "mhc_post: comb_res_mix shape must be (m, hc_mult, hc_mult)");
-        AITER_CHECK(x.stride(-1) == 1, "mhc_post: x last dim must be contiguous");
+        const int64_t expected_out_numel  = static_cast<int64_t>(m) * hc_mult * hidden_size;
+        const int64_t expected_post_numel = static_cast<int64_t>(m) * hc_mult;
+        const int64_t expected_comb_numel = static_cast<int64_t>(m) * hc_mult * hc_mult;
+        const int64_t expected_x_numel    = static_cast<int64_t>(m) * hidden_size;
+        AITER_CHECK(out.is_contiguous() && out.numel() == expected_out_numel,
+                    "mhc_post: out must be contiguous with ",
+                    expected_out_numel,
+                    " elements");
+        AITER_CHECK(post_layer_mix.is_contiguous() && post_layer_mix.numel() == expected_post_numel,
+                    "mhc_post: post_layer_mix must be contiguous with ",
+                    expected_post_numel,
+                    " elements");
+        AITER_CHECK(comb_res_mix.is_contiguous() && comb_res_mix.numel() == expected_comb_numel,
+                    "mhc_post: comb_res_mix must be contiguous with ",
+                    expected_comb_numel,
+                    " elements");
+        AITER_CHECK(x.dim() >= 2 && x.size(0) == m && x.size(-1) == hidden_size &&
+                        x.numel() == expected_x_numel && x.stride(-1) == 1,
+                    "mhc_post: x must have shape (m, [1,] hidden_size) with contiguous last dim");
         AITER_CHECK(residual.stride(-1) == 1 && residual.stride(1) == hidden_size,
                     "mhc_post: residual inner dims must be packed "
                     "(stride(1) == hidden_size, stride(-1) == 1)");
