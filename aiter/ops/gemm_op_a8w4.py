@@ -1,24 +1,33 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-# gfx1250 MXFP8 x MXFP4 GEMM (a8w4) -- ASM, kernarg preload mode.
-# A (activation) is mxfp8 (e4m3, 1 byte/elem); B (weight) is mxfp4 (e2m1,
-# 2 elems/byte). Both operands carry OCP MX e8m0 block scales (block=32). The
-# tuned CSV selects kernel and split count; misses use the .cu heuristic.
-# See csrc/py_itfs_cu/asm_mxfp8fp4gemm.cu.
+# MXFP8 x MXFP4 GEMM (a8w4). A (activation) is mxfp8 (e4m3, 1 byte/elem); B
+# (weight) is mxfp4 (e2m1, 2 elems/byte). Both operands carry OCP MX e8m0 block
+# scales (block=32).
+# gfx1250: ASM, kernarg preload mode. The tuned CSV selects kernel and split
+# count; misses use the .cu heuristic. See csrc/py_itfs_cu/asm_mxfp8fp4gemm.cu.
+# gfx950: the FlyDSL mxscale preshuffle GEMM (flydsl_mxpsh_*_F8_F4_*); its own
+# tuned CSV (a8w4_mxscale_bpreshuffle_tuned_gemm) selects the kernelName, misses
+# use the FlyDSL heuristic tile.
 
+import functools
 
+import pandas as pd
 import torch
 from torch import Tensor
 
-from ..jit.core import compile_ops
+from aiter import logger
+
+from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, compile_ops
 from ..jit.utils.asm_guard import require_gfx1250_asm
+from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from ..utility import dtypes
 from .gemm_op_a8w8 import (
     _mxfp8fp4_gemm_validate,
     _reduce_mxfp8_partials,
     _resolve_mxfp8_gemm_config,
 )
+from .gemm_op_common import get_padded_m, warm_up_tuned_shape
 from .mxfp8fp4gemm_common import mxfp8_compile_guard
 
 
@@ -46,6 +55,89 @@ def _mxfp8_mxfp4_gemm_asm(
     """
 
 
+_A8W4_MXSCALE_TUNED_KEYS = ["gfx", "cu_num", "M", "N", "K"]
+
+
+def _load_a8w4_mxscale_tuned(tuned_file: str) -> dict:
+    """{(gfx, cu_num, M, N, K): row} of the gfx950 a8w4 tuned CSV."""
+    try:
+        df = pd.read_csv(tuned_file).drop_duplicates()
+    except (OSError, pd.errors.EmptyDataError):
+        return {}  # no tuned shapes on this install
+    return df.set_index(_A8W4_MXSCALE_TUNED_KEYS).to_dict("index")
+
+
+@functools.lru_cache(maxsize=1024)
+def _a8w4_mxscale_kernel_name_gfx950(M: int, N: int, K: int) -> str | None:
+    """The tuned row's kernelName at M or a padded M (a row that cannot run the
+    real M is skipped), else the FlyDSL heuristic tile; None if no tile fits."""
+    from .flydsl.mxscale_preshuffle_kernels import (
+        a8w4_kernel_fits,
+        pick_a8w4_kernel_name_gfx950,
+    )
+
+    tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W4_MXSCALE_BPRESHUFFLE_FILE
+    warm_up_tuned_shape(tuned_file, N, K)
+    gfx, cu_num = get_gfx_runtime(), get_cu_num()
+    rows = _load_a8w4_mxscale_tuned(tuned_file)
+    for gl in (None, 0, 1):
+        padded_m = M if gl is None else get_padded_m(M, N, K, gl)
+        row = rows.get((gfx, cu_num, padded_m, N, K))
+        if (
+            row is not None
+            and row["libtype"] == "flydsl"
+            and a8w4_kernel_fits(row["kernelName"], M, N, K)
+        ):
+            if AITER_LOG_TUNED_CONFIG:
+                logger.info(
+                    f"shape is M:{M}, N:{N}, K:{K}, found padded_M: {padded_m} tuned "
+                    f"on cu_num = {cu_num} in {tuned_file}, kernel name is "
+                    f"{row['kernelName']}!"
+                )
+            return str(row["kernelName"])
+    name = pick_a8w4_kernel_name_gfx950(M, N, K)
+    logger.warning(
+        f"[gfx950] gemm_a8w4_mxfp8 untuned M={M}, N={N}, K={K}; falling back to "
+        f"flydsl kernel '{name}'."
+    )
+    return name
+
+
+def _gemm_a8w4_mxfp8_gfx950(
+    A, B, ScaleA, ScaleB, dtype, a_preshuffle, kernelName, splitk
+):
+    """gfx950: the FlyDSL a8w4 mxpsh GEMM. A is row-major (``a_preshuffle``
+    must be False); B is shuffle_weight(., (16, 16)); ScaleA / ScaleB are the
+    e8m0 scales through aiter.ops.shuffle.shuffle_scale. The split count is the
+    kernelName's ``_sk``: an explicit ``splitk`` must agree with it."""
+    from .flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+        parse_kernel_name,
+    )
+    from .flydsl.mxscale_preshuffle_kernels import run_gemm_a8w4_gfx950
+
+    if a_preshuffle:
+        raise NotImplementedError(
+            "gfx950 a8w4 MXFP8xMXFP4 GEMM reads a row-major A: pass a_preshuffle=False"
+        )
+    M, K = A.shape
+    N = B.shape[0]
+    if not kernelName:
+        kernelName = _a8w4_mxscale_kernel_name_gfx950(M, N, K)
+        if kernelName is None:
+            raise NotImplementedError(
+                f"gfx950 a8w4 MXFP8xMXFP4 GEMM: no FlyDSL tile for M={M}, N={N}, "
+                f"K={K}"
+            )
+    p = parse_kernel_name(kernelName)
+    if p is not None and splitk is not None and int(splitk) != p["split_k"]:
+        raise ValueError(
+            f"gfx950 a8w4 MXFP8xMXFP4 GEMM: splitk={splitk} disagrees with "
+            f"{kernelName!r}"
+        )
+    out = torch.empty((M, N), dtype=dtype, device=A.device)
+    return run_gemm_a8w4_gfx950(A, B, ScaleA, ScaleB, out, kernelName)
+
+
 def _gemm_a8w4_mxfp8_fake(
     A: Tensor,
     B: Tensor,
@@ -70,8 +162,18 @@ def gemm_a8w4_mxfp8(
     kernelName: str = "",
     splitk: int | None = None,
 ) -> Tensor:
-    """gfx1250 MXFP8 (activation) x MXFP4 (weight) GEMM (a8w4). D[M,N] bf16 =
-    A @ B^T with e8m0 block scales. Select kernel and split count from
+    """MXFP8 (activation) x MXFP4 (weight) GEMM (a8w4). D[M,N] bf16 =
+    A @ B^T with e8m0 block scales.
+
+    gfx950 runs the FlyDSL mxscale preshuffle GEMM: A row-major (pass
+    ``a_preshuffle=False``), B shuffle_weight(., (16, 16)), ScaleA / ScaleB the
+    [M, K/32] / [N, K/32] e8m0 scales through aiter.ops.shuffle.shuffle_scale,
+    N % 32 == 0. ``kernelName`` is a ``flydsl_mxpsh_*_F8_F4_*`` name; without
+    one, the gfx950 row of a8w4_mxscale_bpreshuffle_tuned_gemm at M (or a
+    padded M) picks it, else the FlyDSL heuristic. The split count is the
+    kernelName's: an explicit ``splitk`` must agree with it.
+
+    gfx1250 (below) runs the ASM kernels. Select kernel and split count from
     ``b_intype=mxfp4`` rows in the shared tuned CSV unless overridden.
     Try exact M first, then get_padded_m at granularity levels 0 and 1; all other
     key fields must match exactly. Reuse a row only if its saved and actual shapes
@@ -113,6 +215,10 @@ def gemm_a8w4_mxfp8(
         # runs to stay in its group's collectives. Answer before the tuned
         # lookup and the preshuffle guard below, which is moot for M=0.
         return torch.empty((0, N), dtype=dtype, device=A.device)
+    if get_gfx_runtime() == "gfx950":
+        return _gemm_a8w4_mxfp8_gfx950(
+            A, B, ScaleA, ScaleB, dtype, a_preshuffle, kernelName, splitk
+        )
     if a_preshuffle and M % 2 != 0:  # A (m/2,k/128) preshuffle
         raise NotImplementedError(
             f"gfx1250 a8w4 MXFP8xMXFP4 GEMM a_preshuffle requires M%2==0, got M={M}"
