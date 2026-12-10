@@ -2368,6 +2368,8 @@ def test_a8w4_leaves_legacy_small_m_gluon_calls_to_legacy(monkeypatch):
         "w2_scale": torch.empty(1),
         "swiglu_limit": 10.0,
     }
+    shape = (*get_inter_dim(base["w1"].shape, base["w2"].shape), 2)
+    monkeypatch.setattr(gluon_small_m, "_MXFP4_A8W4_SMALL_M_DIRECT_SHAPE", shape)
 
     def with_tokens(tokens):
         return {
@@ -2386,12 +2388,19 @@ def test_a8w4_leaves_legacy_small_m_gluon_calls_to_legacy(monkeypatch):
     assert a8w4.claims(with_tokens(3))
     assert len(gate_args) == 4  # 3 tokens returns before the legacy check
     args = gate_args[-1]
-    assert args["shape"] == (*get_inter_dim(base["w1"].shape, base["w2"].shape), 2)
+    assert args["shape"] == shape
     assert args["q_dtype_a"] == dtypes.fp8
     assert args["gate_mode"] == GateMode.INTERLEAVE
     assert args["block_size_M"] is None
     assert args["swiglu_limit"] == 10.0
     assert all(value is None for value in args["must_be_unset"])
+    # Another shape returns before the check's derivations (they cost host time).
+    monkeypatch.setattr(
+        gluon_small_m, "_MXFP4_A8W4_SMALL_M_DIRECT_SHAPE", (*shape[:3], shape[3] + 1)
+    )
+    assert a8w4.claims(with_tokens(1))
+    assert len(gate_args) == 4
+    monkeypatch.setattr(gluon_small_m, "_MXFP4_A8W4_SMALL_M_DIRECT_SHAPE", shape)
     gate_result[0] = False
     assert a8w4.claims(with_tokens(1))
 

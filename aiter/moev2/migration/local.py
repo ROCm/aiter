@@ -232,14 +232,21 @@ def legacy_mxfp4_a8w4_small_m(call) -> bool:
     M, topk = call["topk_ids"].shape
     if not 1 <= M <= gluon_small_m._MXFP4_A8W4_SMALL_M_DIRECT_MAX_M:
         return False
+    # Reject on the weights' dtype and shape before the costlier derivations below:
+    # every 1- and 2-token v2 call evaluates this check (call_cache.STATE).
+    w1, w2, hidden_states = call["w1"], call["w2"], call["hidden_states"]
+    if w1.dtype != dtypes.fp4x2:
+        return False
+    E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    shape = (E, model_dim, inter_dim, topk)
+    if shape != gluon_small_m._MXFP4_A8W4_SMALL_M_DIRECT_SHAPE:
+        return False
     activation = ActivationType(call["activation"])
     quant_type = QuantType(call["quant_type"])
     quant_type = quant_remap.get(quant_type, quant_type)
     swiglu_limit = call["swiglu_limit"]
     if activation == ActivationType.Silu and clamps(swiglu_limit):
         swiglu_limit = normalize_swiglu_limit(swiglu_limit)
-    w1, w2, hidden_states = call["w1"], call["w2"], call["hidden_states"]
-    E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
     block_size_M = call["block_size_M"]
     return gluon_small_m._mxfp4_a8w4_small_m_direct_supported(
         hidden_states=hidden_states,
@@ -247,7 +254,7 @@ def legacy_mxfp4_a8w4_small_m(call) -> bool:
         w2=w2,
         topk_weight=call["topk_weight"],
         topk_ids=call["topk_ids"],
-        shape=(E, model_dim, inter_dim, topk),
+        shape=shape,
         use_g1u1=inter_dim != w1.shape[1],
         activation=activation,
         quant_type=quant_type,
