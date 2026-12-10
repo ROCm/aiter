@@ -14,7 +14,7 @@ bucket's `max_tokens` (routed only).
 """
 
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -185,7 +185,8 @@ class MegaMoEV2Template(PlanSource):
     (`routing.shared_route`). `max_tokens_per_rank`: the instance's capacity, the
     largest `StepInfo.max_tokens_across_ranks` (a power of two). The other fields are
     the constructor's; `routed` (default False, as the constructor's; todo 2.43)
-    builds the small- and large-input routes the layout supports.
+    builds the small- and large-input routes the layout supports; `large_m_mtpr` caps
+    the large-input route (the instance builds the plans' capacity, without a fit).
     `mask_invalid_slots`: the forward argument (None or False: off).
 
     One instance. A bucket's forwards pass `max_tokens` = the bucket's padded count
@@ -217,6 +218,7 @@ class MegaMoEV2Template(PlanSource):
     situ_linear_beta: float = 1.0
     small_m_mtprs: tuple | None = None
     routed: bool = False
+    large_m_mtpr: int | None = None
     fuse_shared_expert: bool = False
     mask_invalid_slots: bool | None = None
 
@@ -293,6 +295,7 @@ class MegaMoEV2Template(PlanSource):
             situ_linear_beta=float(self.situ_linear_beta),
             small_m_mtprs=self.small_m_mtprs,
             routed=bool(self.routed),
+            large_m_mtpr=self.large_m_mtpr,
         )
 
     def bundle_plan(self):
@@ -310,9 +313,12 @@ class MegaMoEV2Template(PlanSource):
 
     def segment(self) -> MegaMoEV2Segment:
         if self._segment is None:
-            expected = structure(self.bundle_plan())
-            self._segment = MegaMoEV2Segment.for_spec(self.spec(), self.weights)
-            self._segment.expected = expected
+            plan, spec = self.bundle_plan(), self.spec()
+            # The instance builds the plans' large-input capacity, not a fit of its own.
+            if plan.large_m:
+                spec = replace(spec, large_m_mtpr=plan.large_m_capacity)
+            self._segment = MegaMoEV2Segment.for_spec(spec, self.weights)
+            self._segment.expected = structure(plan)
         return self._segment
 
     def max_tokens(self, bucket: int):
