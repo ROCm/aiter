@@ -448,7 +448,7 @@ def _opus_reads_layout(operand: Tensor, k: int) -> bool:
 # Routed here, beneath both guarded spellings and `tgemm.mm`, for the reason
 # `rmsnorm` is: every one of them arrives here, so this is where the op begins.
 @_route(op="gemm_a16w16", version=1)
-@replayed_entry("gemm_a16w16")
+@replayed_entry("gemm_a16w16", tokens=("A", "out"), flat=("A", "out"))
 def _gemm_a16w16(
     A: Tensor,
     B: Tensor,

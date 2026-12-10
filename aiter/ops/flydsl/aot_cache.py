@@ -118,6 +118,8 @@ from flydsl.expr.typing import Constexpr
 from flydsl.utils import env as fly_env
 
 from aiter import logger
+from aiter.aot.flydsl import env as aot_env
+from aiter.aot.flydsl.env import env_flag
 from aiter.aot.flydsl.sources import AOT_CACHES
 from aiter.aot.flydsl.sources import COMMON_ENV as _COMMON_ENV
 from aiter.aot.flydsl.sources import COMMON_SOURCES as _COMMON_SOURCES
@@ -176,7 +178,7 @@ _ENV_IGNORED = frozenset(
 
 # Set by a replay that only fills this cache (``replay.py --entries-only``): a
 # prebuild then leaves an entry it finds on disk as it is (``_prebuild``).
-ENTRIES_ONLY_ENV = "AITER_FLYDSL_AOT_ENTRIES_ONLY"
+ENTRIES_ONLY_ENV = aot_env.ENTRIES_ONLY
 
 
 # While a replay asks which entries a call requests (``requested_entries``):
@@ -1215,16 +1217,49 @@ class FlyDSLAotCache:
                 self._prebuild(key, make_exe, args)
                 return
             if kernel is None:
-                with self._lock:
-                    kernel = self._mem.get(key)
-                    if kernel is None:
-                        kernel = self._kernel(key, make_exe, args)
-                        if kernel is None:
-                            # COMPILE_ONLY was set meanwhile (another thread
-                            # preloading): the entry is built, nothing launches.
-                            return
-                        self._mem[key] = kernel
+                kernel = self._load(key, make_exe, args)
+                if kernel is None:
+                    # COMPILE_ONLY was set meanwhile (another thread
+                    # preloading): the entry is built, nothing launches.
+                    return
         kernel(*args)
+
+    def _load(self, key, make_exe, args):
+        """The kernel of ``key`` for this process: loaded from disk, built
+        first where it is missing and this process may build. A warm-up the
+        miss asks for runs first, outside this cache's lock: it may take as
+        long as a replay, and the cache's other keys launch meanwhile."""
+        self._warm_up_miss(key, args)
+        with self._lock:
+            kernel = self._mem.get(key)
+            if kernel is None:
+                kernel = self._kernel(key, make_exe, args)
+                if kernel is not None:
+                    self._mem[key] = kernel
+        return kernel
+
+    def _warm_up_miss(self, key, args) -> None:
+        """If ``key`` has no entry on disk, run the warm-ups that may build
+        it: this cache's replay module (``_warm_up``), and the entry call
+        this launch is part of (a GEMM, a fused MoE:
+        ``call_warm_up.replayed_entry``), whose replay builds the entries
+        of that call at every token count. Called outside ``self._lock``;
+        ``_resolve`` then looks again under it. Nothing raises: what goes
+        wrong here goes wrong there too, where it is handled."""
+        if _MODE == "0" or _load_module is None or self._jit_only or _prebuilding():
+            return
+        try:
+            digest = self._disk_key(key, args)
+            out_dir = self.directory()
+            if self._find(out_dir, digest, args) is not None:
+                return
+            if self._warm_up() and self._find(out_dir, digest, args) is not None:
+                return
+        except Exception:  # noqa: BLE001  _resolve meets it again
+            return
+        from .call_warm_up import warm_up_launch
+
+        warm_up_launch()
 
     def preload(self, key, make_exe, *args):
         """Load the entry for ``key`` into this process without launching it,
@@ -1236,13 +1271,9 @@ class FlyDSLAotCache:
             return None
         kernel = self._mem.get(key)
         if kernel is None:
-            with self._lock:
-                kernel = self._mem.get(key)
-                if kernel is None:
-                    kernel = self._kernel(key, make_exe, args)
-                    if kernel is None:  # COMPILE_ONLY was set meanwhile
-                        return None
-                    self._mem[key] = kernel
+            kernel = self._load(key, make_exe, args)
+            if kernel is None:  # COMPILE_ONLY was set meanwhile
+                return None
         return None if isinstance(kernel, _JitKernel) else kernel
 
     def _prebuild(self, key, make_exe, args) -> None:
@@ -1376,25 +1407,25 @@ class FlyDSLAotCache:
         found = self._find(out_dir, digest, args)
         if found is not None and prebuild and not _is_object(found.with_suffix(".o")):
             found = None  # truncated or foreign: built again below
-        if found is None and not prebuild and self._warm_up():
-            found = self._find(out_dir, digest, args)
         if found is None:
             if prebuild:
                 found = self._find_or_build(make_exe, args, out_dir, sym, digest)
             else:
-                # The entry call this launch is part of (a GEMM, a fused MoE:
-                # ``call_warm_up.replayed_entry``) is warmed up here, where a
-                # launch first misses an entry: its replay builds the
-                # entries of that call at every token count.
-                from .call_warm_up import check_launch, warm_up_launch
+                # The warm-ups this miss asks for ran before the lock was
+                # taken (``_warm_up_miss``): still a miss is a kernel they
+                # did not build. Inside a warmed-up entry call that is one
+                # its replay missed: a WARNING names it, and
+                # AITER_FLYDSL_AOT_STRICT=1 raises. (Only read here: no
+                # replay runs under this cache's lock.)
+                from .call_warm_up import check_launch
 
-                if warm_up_launch() is not None:
-                    found = self._find(out_dir, digest, args)
-                if found is None:
-                    # AITER_FLYDSL_AOT_STRICT=1 inside a warmed-up entry
-                    # call: a miss is a kernel its warm-up did not build.
-                    check_launch(f"{self.name} {key!r}", "AOT cache miss of")
-                    found = self._launch_build(make_exe, args, out_dir, sym, digest)
+                check_launch(
+                    f"{self.name} {key!r}",
+                    "AOT cache miss of",
+                    settle=False,
+                    build=False,
+                )
+                found = self._launch_build(make_exe, args, out_dir, sym, digest)
         elif _MODE == "verify":
             from .call_warm_up import not_a_launch
 
@@ -1473,17 +1504,23 @@ class FlyDSLAotCache:
             found = self._find(out_dir, digest, args)
             if found is not None and _is_object(found.with_suffix(".o")):
                 return found
-            why = None
+            why = note = None
             if not _prebuilding() and not self._build_logged:
                 # Once, even if this build fails: a scan of every sidecar.
                 self._build_logged = True
                 why = self._miss_reason(out_dir)
+                from .call_warm_up import unwarmed_note
+
+                # Where the launch stands to the warm-up of entry calls: a
+                # launch under no entry is one no warm-up builds.
+                note = unwarmed_note()
             found = self._build(make_exe, args, out_dir, sym, digest)
         if why is not None:
             # Once: a prebuild that should have built it may be missing or stale.
             logger.warning(
-                f"[FlyDSL AOT] {self.name}: built {found}.o at a launch; the "
-                f"cache had no entry because {why}. Later builds of "
+                f"[FlyDSL AOT] {self.name}: built {found}.o at a launch"
+                + (f" {note}" if note else "")
+                + f"; the cache had no entry because {why}. Later builds of "
                 f"{self.name} are logged at INFO."
             )
         return found
@@ -1643,12 +1680,7 @@ class FlyDSLAotCache:
         trace, which imports more.
         """
         # Read at each miss: a tuner sets it after aiter is imported.
-        if os.environ.get("AITER_FLYDSL_AOT_RUNTIME_BUILD", "1").strip().lower() in (
-            "0",
-            "false",
-            "no",
-            "off",
-        ):
+        if not env_flag(aot_env.RUNTIME_BUILD, True):
             return "AITER_FLYDSL_AOT_RUNTIME_BUILD=0"
         return self._imported_unlike()
 

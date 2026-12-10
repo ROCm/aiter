@@ -176,7 +176,11 @@ from aiter.ops.flydsl.moe_common import (
     _mxfp4_intermediate_enabled,
     get_flydsl_activation_name,
 )
-from aiter.ops.flydsl.call_warm_up import replayed_entry
+from aiter.ops.flydsl.call_warm_up import (
+    MOE_REPLAY,
+    ORDINARY_STAGE2,
+    replayed_entry,
+)
 from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
     _is_mxfp4_kname,
     _parse_mxfp4_g1_kname,
@@ -329,7 +333,13 @@ def get_topk_valid_mask(
 # The first launch of a call signature (every argument but the token count)
 # that finds no entry builds the FlyDSL kernels of that call at every token
 # count before it launches (aiter/ops/flydsl/call_warm_up.py).
-@replayed_entry("fused_moe")
+@replayed_entry(
+    "fused_moe",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    **MOE_REPLAY,
+)
 @drop_presort_after
 def fused_moe(
     hidden_states,
@@ -1040,7 +1050,14 @@ def fused_moe_(
 # aiter/moev2/execute/executor.py (prologue, run_two_stage, run_whole_graph) and
 # aiter/moev2/api.py (dispatch_key). Mirror changes there or coordinate with the moev2
 # owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
-@replayed_entry("fused_moe_impl")
+@replayed_entry(
+    "fused_moe_impl",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    stand_ins=(("_stage2_override", ORDINARY_STAGE2),),
+    **MOE_REPLAY,
+)
 def _fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -2279,7 +2296,12 @@ def fused_moe_router_supported(
     )
 
 
-@replayed_entry("fused_moe_router")
+@replayed_entry(
+    "fused_moe_router",
+    tokens=("hidden_states", "gating_output"),
+    maybe_tokens=("a1_scale", "a2_scale"),
+    **MOE_REPLAY,
+)
 def fused_moe_router(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,  # [M, global_expert] router logits

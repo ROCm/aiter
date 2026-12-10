@@ -43,14 +43,25 @@ version below.
   `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the JIT path, and the
   first such miss logs a warning saying why. A build prebuilds nothing unless
   asked (`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`, `..._MOE=1`, `..._GEMM=1`): a
-  GEMM call, a fused-MoE call or a MegaMoE instance replays its own call signature at its first launch that finds no entry (the instance: when it is made)
-  (`call_warm_up.replayed_entry` on the entry, `aiter/aot/flydsl/call_replay.py`; a new public
-  entry that launches FlyDSL kernels is added to `call_warm_up.ENTRIES` and wrapped), and the replay of another
-  op is listed there with the caches it fills (`WARM_UP_MODULES`), and the
-  first launch of a process that misses an entry of one runs it for the
-  device (`aot_warm_up.py`). `AITER_FLYDSL_AOT_STRICT=1` raises
-  on a build, trace or compile inside a warmed-up call. All three unless
-  `AITER_FLYDSL_AOT_WARM_UP=0`. Follow
+  GEMM call, a fused-MoE call or a MegaMoE instance replays its own call
+  signature: before serving where the server asks
+  (`call_warm_up.warm_up_calls`), else at its first launch that finds no
+  entry (the instance: when it is made). A new public entry that launches
+  FlyDSL kernels declares itself with `@call_warm_up.replayed_entry(name,
+  tokens=...)` (a class: `@replayed_instance`) on the function its callers
+  call, naming its token parameters, and its module is added to
+  `call_warm_up.ENTRY_MODULES`; the tuned tables it reads are recorded by
+  the replay, not listed. A check that refuses a call by its token count
+  (or a size that follows from it) raises
+  `aiter.utility.unsupported.Unsupported`, which is how
+  `aiter/aot/flydsl/call_replay.py` tells a refusal from a failure; a tag
+  host code reads off a weight tensor is added to
+  `call_signature.TENSOR_ATTRS`. The replay of another op is listed in
+  `sources.py` with the caches it fills (`WARM_UP_MODULES`), and the first
+  launch of a process that misses an entry of one runs it for the device
+  (`aot_warm_up.py`). `AITER_FLYDSL_AOT_STRICT=1` raises on a build, trace
+  or compile inside a warmed-up call; `tests/test_flydsl_strict_gate.py` is
+  its gate on a device. All three unless `AITER_FLYDSL_AOT_WARM_UP=0`. Follow
   `.claude/skills/flydsl-aot-export/SKILL.md` to convert or review one;
   `docs/flydsl_aot_cache.md` has the design.
 - **Legacy `buffer_ops`.** `aiter/ops/flydsl/kernels/buffer_ops.py` exists for

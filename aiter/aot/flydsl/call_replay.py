@@ -5,40 +5,45 @@
 
 """The replay of a call signature (``aiter.ops.flydsl.call_warm_up``).
 
-The runtime's warm-up of an entry call runs::
+The runtime's warm-up of entry calls runs::
 
     python -m aiter.aot.flydsl.call_replay --arch <gfx> --cu-num <cu> \\
-        --entries-only --spec <signature file>
+        --entries-only --results <file> --spec <signature file> [...]
 
 (through ``aot_warm_up_child.py``, with ``replay_env``: the GPUs hidden,
-``AITER_AOT_REPLAY=1``), or with ``--serve`` in place of ``--spec`` one
-signature after another (:func:`serve`: a process's replay server). It
-calls the function the entry's wrapper wraps -- the same the caller called,
-not a copy of its logic -- inside :func:`aiter.aot.flydsl.dry_run.dry_run`,
-on FakeTensors remade from the signature, so the runtime's own host code
-looks its tables up and picks its kernels.
+``AITER_AOT_REPLAY=1``): the signatures one after the other in one process
+(which imports torch and aiter once for all of them), each answered in the
+results file as it ends, with what it depended on (``aot_warm_up.replay_deps``:
+the aiter sources its processes imported, the tuned tables they read). A
+signature is JSON (``call_signature.py``). The replay calls the function the
+entry's wrapper wraps -- the same the caller called, not a copy of its logic
+-- inside :func:`aiter.aot.flydsl.dry_run.dry_run`, on FakeTensors remade
+from the signature, so the runtime's own host code looks its tables up and
+picks its kernels.
 
 A call entry (``fused_moe``, a GEMM, ...) is replayed at every token count M
 the runtime may tell apart (:func:`token_points`): each M from 0 to 16, each
 power of two up to the bound and its neighbours, the runtime's own
-boundaries (the token counts the rows of the entry's tuned tables are tuned
-at, the tiers of ``get_padded_M``, the activation-dtype bounds of
+boundaries (the token counts the rows of the tuned tables the call read are
+tuned at, the tiers of ``get_padded_M``, the activation-dtype bounds of
 ``policy.activation_dtype_bounds``) and the captured M. Where two
 neighbouring M request different kernels, the M between them are bisected
 until every M at which the request changes is found (each choice the
 runtime makes from M is monotonic in M between two of those boundaries). A
 GEMM picks kernels by M's tile counts, which is not monotonic so
-(``Entry.tiles``): every tile edge is named instead. The bound is
-``AITER_FLYDSL_AOT_WARM_UP_MAX_M`` (default ``8 * 131072``): the last tier
-of ``get_padded_M`` serves every M above it with the rows tuned at 131072,
-so above it only M-dependent launch geometry changes, which the powers of
-two up to eight times the tier and the bisection between them reach; no
-deployment profile of aiter's tables passes more tokens a rank. An M the
-runtime refuses (it raises) requests nothing and bounds no bisection.
+(``Entry.tiles``): every tile edge is named instead. The bound is the
+signature's ``max_m`` (``AITER_FLYDSL_AOT_WARM_UP_MAX_M``).
+
+How a call ends at an M is told by the type of what it raises, and by
+nothing else (:func:`_verdict`): ``aiter.utility.unsupported.Unsupported``
+is the runtime refusing that M (it requests nothing and bounds no
+bisection); ``dry_run.OtherBackend`` is a launch of a backend a dry run
+does not carry out; anything else is a failure of the replay, which is then
+not stamped.
 
 An instance entry (``MegaMoEV2``) is constructed from the signature and
-loads every kernel it may launch (``preload_aot_bundles``, ``quantize``), in
-workers that each build a share of them (``aot_cache.build_share``).
+loads every kernel it may launch (``Entry.load``), in workers that each
+build a share of them (``aot_cache.build_share``).
 
 Each M of a call entry is first only named (``aot_cache.requested_entries``:
 host code, no trace; the captured M in this process, whose workers then
@@ -47,20 +52,19 @@ have no object on disk for its arguments; then each such entry is built by
 one worker, which replays the first M that lacks it and builds that entry
 alone (``aot_cache.build_only``), and every M is named again (an object
 bakes the constexpr values of the M that built it). The replay fails (and
-is not stamped) where the captured call itself fails, where an M raises
-what is no refusal of the runtime's (:func:`_verdict`), or where an
-entry it named has no object for some M at the end: an export that failed
-is not taken for a warm-up. An M the runtime refuses still builds what it
-requested before it raised. A bisection stops at ``_PAIR_POINTS`` token
-counts (a warning).
+is not stamped) where the captured call itself is refused or fails, where
+an M fails, or where an entry it named has no object for some M at the end:
+an export that failed is not taken for a warm-up. An M the runtime refuses
+still builds what it requested before it raised. A bisection stops at
+``_PAIR_POINTS`` token counts (a failure).
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
-import pickle
 import sys
 import time
 import traceback
@@ -72,20 +76,52 @@ from aiter.aot.flydsl.common import (
     get_max_workers,
     run_jobs_parallel,
 )
-from aiter.ops.flydsl.call_warm_up import max_m
+from aiter.aot.flydsl import env as aot_env
 
 # The signature this process replays: forked workers inherit it.
 _SIG = None
+_ENTRY = None
 _ARCH = None
 _CU = None
+# What the replay of ``_SIG`` depended on so far: the tuned tables its
+# processes read (``AITER_CONFIG.reads``) and the aiter sources they
+# imported. A worker's own are part of its result (:func:`_worker_deps`).
+_READS: dict = {}
+_SOURCES: set = set()
+_STARTED = [0.0]
 
 
-def mega_moe_tables() -> list:
-    """The tuned table a MegaMoE instance's host code reads: the combine
-    kernels are parameterized by the rows of the device."""
+def _worker_deps() -> dict:
+    """What this (worker) process read and imported that the process it
+    was forked from had not, for its result."""
     from aiter.jit.core import AITER_CONFIGS
+    from aiter.ops.flydsl.aot_warm_up import imported_sources
 
-    return [AITER_CONFIGS.AITER_CONFIG_DISPATCH_COMBINE_INTRANODE_FILE]
+    reads = AITER_CONFIGS.reads or {}
+    return {
+        "reads": [
+            [list(config), path]
+            for config, path in reads.items()
+            if _READS.get(config) != path
+        ],
+        "sources": [s for s in imported_sources() if s not in _SOURCES],
+    }
+
+
+def _note_deps() -> None:
+    """Take what this process read and imported so far (before it forks
+    workers, which then answer only what they add)."""
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.ops.flydsl.aot_warm_up import imported_sources
+
+    _READS.update(AITER_CONFIGS.reads or {})
+    _SOURCES.update(imported_sources())
+
+
+def _merge_deps(result: dict) -> None:
+    for config, path in result.get("reads", ()):
+        _READS[tuple(config)] = path
+    _SOURCES.update(result.get("sources", ()))
 
 
 # A GEMM picks kernels by M's tile counts, which is not monotonic in M: a
@@ -158,7 +194,7 @@ def _sizes(signature) -> set:
 
 def token_points(
     captured: int | None,
-    bound: int | None = None,
+    bound: int,
     tables=(),
     tiles: bool = False,
     sizes=None,
@@ -166,7 +202,6 @@ def token_points(
     """The M a call entry is replayed at first (see the module doc):
     ``tables`` are its tuned tables (``sizes``: see :func:`_tuned_tokens`),
     and with ``tiles`` every tile edge is one."""
-    bound = max_m() if bound is None else bound
     points = set(range(17))
     power = 16
     while power <= bound:
@@ -212,20 +247,12 @@ class _Probes:
 
 
 @contextlib.contextmanager
-def _entry_context(entry_name: str):
-    """What a replay of the entry needs besides the dry run: host queries of
-    the live device stood in (MoE, GEMM), mori's shmem faked (MegaMoE)."""
+def host_context():
+    """What a replay of a GEMM or fused-MoE call needs besides the dry run
+    (``Entry.context``): the host queries of the live device stood in."""
     import importlib
     from unittest import mock
 
-    if entry_name == "mega_moe_v2":
-        import torch
-
-        from aiter.aot.flydsl.mega_moe import _fake_shmem
-
-        with _fake_shmem(torch.device("cuda", 0)):
-            yield
-        return
     from aiter.aot.flydsl.moe import _without_device_queries
 
     def probe(*_args, **_kwargs):
@@ -241,24 +268,40 @@ def _entry_context(entry_name: str):
         yield
 
 
+@contextlib.contextmanager
+def mega_moe_context():
+    """What a replay of a MegaMoE instance needs (``Entry.context``): mori's
+    shmem faked."""
+    import torch
+
+    from aiter.aot.flydsl.mega_moe import _fake_shmem
+
+    with _fake_shmem(torch.device("cuda", 0)):
+        yield
+
+
+def load_mega_moe(instance) -> None:
+    """Request every kernel a MegaMoE instance may launch (``Entry.load``)."""
+    import torch
+
+    instance.preload_aot_bundles()
+    # preload_aot_bundles() leaves out the input quant kernel, which
+    # forward and quantize() launch.
+    instance.quantize(
+        torch.empty((2, instance.model_dim), dtype=torch.bfloat16, device="cuda")
+    )
+
+
 def _run(signature, m) -> None:
     """One call of the signature at M = ``m`` (an instance: constructed and
     loaded), under the dry run the caller entered."""
-    import torch
-
-    from aiter.ops.flydsl.call_warm_up import ENTRIES, remake_call, target_of
+    from aiter.ops.flydsl.call_warm_up import ENTRIES, remake_call, resolve, target_of
 
     entry = ENTRIES[signature.entry]
     target = target_of(signature.entry)
     kwargs = remake_call(signature, m)
     if entry.kind == "instance":
-        instance = target(**kwargs)
-        instance.preload_aot_bundles()
-        # preload_aot_bundles() leaves out the input quant kernel, which
-        # forward and quantize() launch.
-        instance.quantize(
-            torch.empty((2, instance.model_dim), dtype=torch.bfloat16, device="cuda")
-        )
+        resolve(entry.load)(target(**kwargs))
         return
     target(**kwargs)
 
@@ -270,40 +313,23 @@ _FAILED = "failed"  # the dry run itself: the replay must not pass it over
 
 
 def _verdict(error: BaseException) -> str:
-    """What ``error``, raised by a call at an M, says of that M. The runtime
-    refuses with a ValueError, a NotImplementedError, a RuntimeError or an
-    assertion. An error on the way through another backend's code (Triton,
-    the asm gate) is a launch of that backend's, which the runtime carries
-    out. Reaching the GPU runtime, an op FakeTensors do not carry out (its
-    result depends on data), or a TypeError, AttributeError or NameError
-    (the host code tripping over a stand-in of the dry run) is none of the
-    runtime's: a launch at such an M may go on to kernels the replay never
-    saw, so the replay fails."""
-    from torch._subclasses import fake_tensor
+    """What ``error``, raised by a call at an M, says of that M: by its
+    type alone. ``Unsupported`` is the runtime refusing the call, which it
+    raises at that M at run time too. ``OtherBackend`` is the dry run's
+    stand-in for a launch of another backend (Triton), which the runtime
+    carries out. Anything else is none of the runtime's (the dry run
+    reaching the GPU runtime, an op FakeTensors do not carry out, the host
+    code tripping over a stand-in) or a refusal the runtime does not raise
+    as one: a launch at such an M may go on to kernels the replay never
+    saw, so the replay fails, and says what was raised."""
+    from aiter.aot.flydsl.dry_run import OtherBackend
+    from aiter.utility.unsupported import Unsupported
 
-    from aiter.aot.flydsl.dry_run import GpuRuntimeReached
-    from aiter.aot.flydsl.replay import _OTHER_BACKENDS, ReplayHookBroken
-
-    if isinstance(error, (GpuRuntimeReached, ReplayHookBroken)):
-        return _FAILED
-    # The files the error passed, below the entry's wrapper.
-    files = [frame.filename for frame in traceback.extract_tb(error.__traceback__)]
-    files = [f for f in files if not f.endswith(("call_warm_up.py", "call_replay.py"))]
-    # (The replays' own directory is no FlyDSL code: the stand-in of a
-    # Triton launch raises from ``dry_run.py``.)
-    flydsl, aot = f"{os.sep}flydsl{os.sep}", os.path.dirname(os.path.abspath(__file__))
-    if any(m in f for f in files for m in _OTHER_BACKENDS) and not any(
-        flydsl in f and not os.path.abspath(f).startswith(aot) for f in files
-    ):
+    if isinstance(error, Unsupported):
+        return _REFUSED
+    if isinstance(error, OtherBackend):
         return _OTHER_BACKEND
-    fake = (
-        getattr(fake_tensor, "UnsupportedFakeTensorException", ()),
-        getattr(fake_tensor, "DynamicOutputShapeException", ()),
-        getattr(fake_tensor, "DataDependentOutputException", ()),
-    )
-    if isinstance(error, (*fake, TypeError, AttributeError, NameError)):
-        return _FAILED
-    return _REFUSED
+    return _FAILED
 
 
 def _run_each_answer(signature, m) -> None:
@@ -346,17 +372,25 @@ def _replay_point(m=None, only=None, share=None) -> dict:
     entries = kernels = None
     try:
         with requested_kernels() as kernels, collect as entries:
-            with (
-                dry_run(_ARCH, _CU, name=device.get("name"), python_ops=True),
-                _entry_context(signature.entry),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(
+                    dry_run(_ARCH, _CU, name=device.get("name"), python_ops=True)
+                )
+                if _ENTRY.context:
+                    stack.enter_context(_resolve(_ENTRY.context)())
                 _run_each_answer(signature, m)
     except Exception as error:  # noqa: BLE001  judged by its verdict
         verdict = _verdict(error)
         if verdict != _OTHER_BACKEND:
             result["error"] = f"{type(error).__name__}: {error}"
             result["fatal"] = verdict == _FAILED
-            if os.environ.get("AITER_FLYDSL_AOT_TRACEBACK") == "1":
+            if result["fatal"]:
+                # Where it was raised: what a fix (or a typed refusal) needs.
+                frames = traceback.extract_tb(error.__traceback__)
+                at = frames[-1] if frames else None
+                if at is not None:
+                    result["error"] += f" (at {at.filename}:{at.lineno} in {at.name})"
+            if os.environ.get(aot_env.TRACEBACK) == "1":
                 traceback.print_exc()
     if "error" not in result:
         result["kernels"] = sorted(str(k) for k in kernels or ())
@@ -365,6 +399,8 @@ def _replay_point(m=None, only=None, share=None) -> dict:
     result["entries"] = sorted(list(e) for e in (entries or ()))
     result["absent"] = sorted(list(e) for e in getattr(entries, "absent", ()))
     result["compile_time"] = time.time() - started
+    if only is not None or share is not None:
+        result.update(_worker_deps())  # a worker of its own
     return result
 
 
@@ -381,7 +417,8 @@ _BATCH = 16  # token counts a naming worker is forked for, at least
 
 
 def _name_batch(ms=()) -> dict:
-    return {"named": [_replay_point(m) for m in ms], "compile_time": 0.0}
+    named = [_replay_point(m) for m in ms]
+    return {"named": named, "compile_time": 0.0, **_worker_deps()}
 
 
 def _name_points(points: list) -> dict:
@@ -398,12 +435,15 @@ def _name_points(points: list) -> dict:
         if result.get("compile_time") is None:
             alone += batch
         else:
+            _merge_deps(result)
             named.update(zip(batch, result["named"]))
-    jobs = [{"m": m} for m in alone]
-    for m, result in zip(alone, run_jobs_parallel(_replay_point, jobs)):
+    jobs = [{"ms": [m]} for m in alone]
+    for m, result in zip(alone, run_jobs_parallel(_name_batch, jobs)):
         if result.get("compile_time") is None:
-            result = {"m": m, "error": "the worker died", "fatal": True}
-        named[m] = result
+            named[m] = {"m": m, "error": "the worker died", "fatal": True}
+        else:
+            _merge_deps(result)
+            named[m] = result["named"][0]
     return named
 
 
@@ -456,7 +496,12 @@ def _bisect(pairs=()) -> dict:
     named, capped = {}, False
     for low, high in pairs:
         capped |= not _bisect_pair(low, high, _replay_point, named)
-    return {"named": list(named.items()), "capped": capped, "compile_time": 0.0}
+    return {
+        "named": list(named.items()),
+        "capped": capped,
+        "compile_time": 0.0,
+        **_worker_deps(),
+    }
 
 
 def _bisect_points(named: dict) -> bool:
@@ -472,6 +517,7 @@ def _bisect_points(named: dict) -> bool:
             named[low] = {"m": low, "error": "a bisection's worker died", "fatal": True}
             continue
         capped |= result["capped"]
+        _merge_deps(result)
         named.update((m, r) for m, r in result["named"])
     return not capped
 
@@ -502,6 +548,7 @@ def _build_instance() -> dict:
     for result in run_jobs_parallel(_replay_point, jobs):
         if result.get("compile_time") is None:
             result = {"error": "a share's worker failed", "fatal": True}
+        _merge_deps(result)
         if "error" in result:
             named.update(error=result["error"], fatal=result.get("fatal", False))
         named["entries"].update(map(tuple, result.get("entries", ())))
@@ -509,48 +556,90 @@ def _build_instance() -> dict:
     return {None: named}
 
 
-def replay(signature, arch: str, cu_num: int) -> int:
-    """Replay ``signature`` for the device; returns the exit status."""
-    global _SIG, _ARCH, _CU
-    from aiter.ops.flydsl.call_warm_up import ENTRIES, resolve
+def replay(signature, arch: str, cu_num: int) -> tuple:
+    """Replay ``signature`` for the device: (the exit status, what the
+    replay depended on)."""
+    global _SIG, _ARCH, _CU, _ENTRY
+    import importlib
 
-    _SIG, _ARCH, _CU = signature, arch, cu_num
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.ops.flydsl import aot_warm_up
+    from aiter.ops.flydsl.call_warm_up import ENTRIES
+
+    importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
-    started = time.time()
+    _SIG, _ARCH, _CU, _ENTRY = signature, arch, cu_num, entry
+    _READS.clear()
+    _SOURCES.clear()
+    AITER_CONFIGS.reads = {}  # inherited by the workers, each adding its own
+    started = _STARTED[0] = time.time()
     print(f"[aiter] FlyDSL call replay {arch} cu_num={cu_num}: {signature.describe()}")
-    if entry.prepare:
-        resolve(entry.prepare)(arch, cu_num)
-    # Frozen once for the worker pools of the whole replay: each pool would
-    # collect this process's heap again before it forks (half a second).
-    with _lean_fork_parent("fork"):
-        ok = _replay(signature, entry, arch)
+    try:
+        if entry.prepare:
+            _resolve(entry.prepare)(arch, cu_num)
+        # Frozen once for the worker pools of the whole replay: each pool would
+        # collect this process's heap again before it forks (half a second).
+        with _lean_fork_parent("fork"):
+            ok = _replay(signature, entry)
+        _note_deps()
+    finally:
+        AITER_CONFIGS.reads = None
+    # The files the call itself names (a metadata config).
+    named = [
+        spec
+        for _, spec in signature.args
+        if isinstance(spec, str) and os.path.isfile(spec)
+    ]
+    deps = aot_warm_up.replay_deps(_SOURCES, dict(_READS), named)
     print(
         f"[aiter] FlyDSL call replay {'done' if ok else 'FAILED'} in "
-        f"{time.time() - started:.1f} s",
+        f"{time.time() - started:.1f} s ({len(deps['sources'])} sources, "
+        f"{len(deps['tables'])} tables)",
         flush=True,
     )
-    return 0 if ok else 1
+    return (0 if ok else 1), deps
 
 
-def _replay(signature, entry, arch: str) -> bool:
-    from aiter.ops.flydsl.call_warm_up import _tables
+def _resolve(target: str):
+    from aiter.ops.flydsl.call_signature import resolve
 
+    return resolve(target)
+
+
+def _read_tables() -> set:
+    """The tuned tables the replay read so far."""
+    _note_deps()
+    return set(_READS.values())
+
+
+def _replay(signature, entry) -> bool:
     if entry.kind != "instance":
-        points = token_points(
-            signature.m,
-            tables=_tables(entry),
-            tiles=entry.tiles,
-            sizes=_sizes(signature),
-        )
         # The captured call first, in this process: its workers then
         # inherit the modules and tuned tables it loaded, which each would
         # load again (half a second a worker).
-        first = _replay_point(signature.m)
-        named = _name_points([m for m in points if m != signature.m])
-        named[signature.m] = first
+        named = {signature.m: _replay_point(signature.m)}
+        _note_deps()
+        # Then every M the runtime may tell apart; the token counts the
+        # tables are tuned at are part of those, so a table a later M is
+        # the first to read adds its own.
+        tables: set = set()
+        while True:
+            read = _read_tables()
+            if read <= tables and len(named) > 1:
+                break
+            tables = read
+            points = token_points(
+                signature.m,
+                signature.max_m,
+                tables=sorted(tables),
+                tiles=entry.tiles,
+                sizes=_sizes(signature),
+            )
+            named.update(_name_points([m for m in points if m not in named]))
         absent = None
         capped = not _bisect_points(named)
     else:
+        _note_deps()
         named, absent, capped = _build_instance(), {}, False
     fatal = [r for r in named.values() if r.get("fatal")]
     captured = named.get(signature.m if entry.kind != "instance" else None)
@@ -564,7 +653,8 @@ def _replay(signature, entry, arch: str) -> bool:
         absent = _absent(named)
     print(
         f"[aiter] FlyDSL call replay: {len(named)} token counts, "
-        f"{len(covered)} entries, {len(absent)} to build",
+        f"{len(covered)} entries, {len(absent)} to build "
+        f"({time.time() - _STARTED[0]:.1f} s)",
         flush=True,
     )
     # Build each absent entry once, by a replay of an M that requests it;
@@ -582,6 +672,8 @@ def _replay(signature, entry, arch: str) -> bool:
         for job, result in zip(builds, run_jobs_parallel(_replay_point, builds)):
             if result.get("compile_time") is None:
                 errors.append((job, "the worker died"))
+            else:
+                _merge_deps(result)
         again = {
             frozenset(tuple(e) for e in r.get("entries", ())): m
             for m, r in named.items()
@@ -616,98 +708,55 @@ def _replay(signature, entry, arch: str) -> bool:
     return not (fatal or errors or absent or capped)
 
 
-def _end_with_process(parent: int) -> None:
-    """End this process (its workers with it: theirs is the signal) when
-    the process ``parent`` has ended, whichever of its threads started this
-    one."""
-    import ctypes
-    import threading
-    import time
-
-    def watch():
-        while os.getppid() == parent:
-            time.sleep(0.5)
-        os._exit(1)
-
-    threading.Thread(target=watch, daemon=True, name="replay-parent-watch").start()
-    try:
-        ctypes.CDLL(None, use_errno=True).prctl(1, 0, 0, 0, 0)  # PR_SET_PDEATHSIG off
-    except (AttributeError, OSError):
-        pass  # not Linux
-
-
-def serve(fd: int, arch: str, cu_num: int) -> None:
-    """Replay each signature a line of stdin names (``{"spec": its file,
-    "log": where the replay's output goes}``) and answer its exit status on
-    ``fd``: the replay server of a process (``call_warm_up._serve``), which
-    imports aiter once for all its signatures. It ends with stdin, or after
-    ``AITER_FLYDSL_AOT_WARM_UP_SERVER_IDLE`` seconds (default 60) without a
-    signature. It ends with the process that started it, not with the
-    thread of it that did (as ``PR_SET_PDEATHSIG`` has it: a pool thread
-    that made a model's first call and ended would end a replay another
-    thread waits for)."""
-    import json
-    import select
-
-    from aiter.ops.flydsl.call_warm_up import SERVER_IDLE_ENV
-
-    _end_with_process(os.getppid())
-
-    try:
-        idle = float(os.environ[SERVER_IDLE_ENV])
-    except (KeyError, ValueError):
-        idle = 60.0
-    first = True
-    with os.fdopen(fd, "w") as answers:
-        while select.select([sys.stdin], [], [], idle)[0]:
-            line = sys.stdin.readline()
-            if not line:
-                break
-            request = json.loads(line)
-            if not first:
-                sys.stdout.flush()
-                sys.stderr.flush()
-                with open(request["log"], "w") as log:
-                    os.dup2(log.fileno(), 1)
-                    os.dup2(log.fileno(), 2)
-            first = False
-            try:
-                with open(request["spec"], "rb") as f:
-                    code = replay(pickle.load(f), arch, cu_num)
-            except Exception:  # noqa: BLE001  this signature's failure
-                traceback.print_exc()
-                code = 1
-            sys.stdout.flush()
-            sys.stderr.flush()
-            answers.write(f"{request.get('id', '-')} {code}\n")
-            answers.flush()
+def _answer(results: str | None, answers: dict) -> None:
+    """Write what the signatures replayed so far came to (the whole file
+    again, atomically: the process may be ended before the next one)."""
+    if results is None:
+        return
+    tmp = f"{results}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(answers, f)
+    os.replace(tmp, results)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--spec", help="the call signature file")
     parser.add_argument(
-        "--serve",
-        type=int,
-        metavar="FD",
-        help="replay the signatures named on stdin, one a line, and answer "
-        "each exit status on this descriptor",
+        "--spec", nargs="+", required=True, help="the call signature files (JSON)"
+    )
+    parser.add_argument(
+        "--results",
+        help="where each signature's exit status and dependencies are "
+        "written (JSON, by signature file)",
     )
     parser.add_argument("--arch", required=True)
     parser.add_argument("--cu-num", type=int, required=True)
     parser.add_argument("--entries-only", action="store_true")
     args = parser.parse_args()
     if args.entries_only:
-        from aiter.ops.flydsl.aot_cache import ENTRIES_ONLY_ENV
-
-        os.environ[ENTRIES_ONLY_ENV] = "1"
+        os.environ[aot_env.ENTRIES_ONLY] = "1"
     check_replay_process(args.arch)
-    if args.serve is not None:
-        serve(args.serve, args.arch, args.cu_num)
-        return
-    with open(args.spec, "rb") as f:
-        signature = pickle.load(f)
-    sys.exit(replay(signature, args.arch, args.cu_num))
+    from aiter.ops.flydsl.call_signature import CallSignature
+
+    answers: dict = {}
+    for spec in args.spec:
+        started = time.time()
+        try:
+            with open(spec) as f:
+                signature = CallSignature.from_json(json.load(f))
+            code, deps = replay(signature, args.arch, args.cu_num)
+        except Exception:  # noqa: BLE001  this signature's failure
+            traceback.print_exc()
+            code, deps = 1, None
+        sys.stdout.flush()
+        answers[spec] = {"code": code, "deps": deps, "seconds": time.time() - started}
+        _answer(args.results, answers)
+    code = 0 if all(a["code"] == 0 for a in answers.values()) else 1
+    # Every signature is answered and every worker has ended: leave without
+    # taking torch down (half a second the launch that waits would pay).
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 if __name__ == "__main__":

@@ -436,7 +436,7 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
 
 
 @torch_compile_guard(gen_fake=gemm_a4w4_fake)
-@replayed_entry("gemm_a4w4")
+@replayed_entry("gemm_a4w4", tokens=("A", "A_scale"), flat=("A",))
 def gemm_a4w4(
     A: Tensor,  # A:[M, K/2] f4x2
     B: Tensor,  # B:[N, K/2] f4x2

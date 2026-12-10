@@ -522,13 +522,19 @@ def test_a_launch_that_misses_looks_again_after_its_cache_s_warm_up(
         monkeypatch.delenv("COMPILE_ONLY")
         return True
 
-    monkeypatch.setattr(aot_warm_up, "warm_up_module", replay)
-    cache._resolve(("k",), _make_exe, ())
+    def replay_outside_the_lock(name):
+        # The warm-up runs before the launch takes its cache's lock.
+        assert cache._lock.acquire(blocking=False)
+        cache._lock.release()
+        return replay(name)
+
+    monkeypatch.setattr(aot_warm_up, "warm_up_module", replay_outside_the_lock)
+    cache._load(("k",), _make_exe, ())
     # The prebuild inside did not warm up again, and the launch built nothing.
     assert asked == ["a_module"] and cache._builds == 1
     assert len(list(tmp_path.glob("*.o"))) == 1
     # A key the replay does not cover is built at its launch, without another.
-    cache._resolve(("other",), _make_exe, ())
+    cache._load(("other",), _make_exe, ())
     assert asked == ["a_module"] and cache._builds == 2
 
 

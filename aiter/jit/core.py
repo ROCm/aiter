@@ -877,10 +877,22 @@ class AITER_CONFIG:
         mp_lock(lock_path, write_config)
         return new_file_path
 
+    # While a dict (a FlyDSL call replay sets one): what get_config_file was
+    # asked for and answered, {(env_name, default_file, tuned_file_name):
+    # the file}. The replay's stamp holds these tables' contents, so no list
+    # of the tables an op reads has to be kept beside the op.
+    reads = None
+
+    def get_config_file(self, env_name, default_file, tuned_file_name):
+        config_file = self._get_config_file(env_name, default_file, tuned_file_name)
+        if self.reads is not None:
+            self.reads[(env_name, default_file, tuned_file_name)] = config_file
+        return config_file
+
     # Cache is keyed on (self, env_name, ...); this object is a
     # process-lifetime singleton, so the retained reference is not a leak.
     @functools.lru_cache(maxsize=64)  # noqa: B019
-    def get_config_file(self, env_name, default_file, tuned_file_name):
+    def _get_config_file(self, env_name, default_file, tuned_file_name):
         config_env_file = (os.getenv(env_name) or "").strip()
         # default_file = f"{AITER_ROOT_DIR}/aiter/configs/{tuned_file_name}.csv"
         if not config_env_file:
@@ -919,6 +931,10 @@ class AITER_CONFIG:
             # print(f"get config file from environment ", config_file)
         return config_file
 
+
+# (Callers clear the lookup's cache through the public name.)
+AITER_CONFIG.get_config_file.cache_clear = AITER_CONFIG._get_config_file.cache_clear
+AITER_CONFIG.get_config_file.cache_info = AITER_CONFIG._get_config_file.cache_info
 
 AITER_CONFIGS = AITER_CONFIG()
 # config_env end here

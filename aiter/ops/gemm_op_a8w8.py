@@ -1088,7 +1088,7 @@ def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
     return config
 
 
-@replayed_entry("gemm_a8w8_bpreshuffle")
+@replayed_entry("gemm_a8w8_bpreshuffle", tokens=("XQ", "x_scale", "Y"))
 def _gemm_a8w8_bpreshuffle_into(
     XQ: Tensor, WQ: Tensor, x_scale: Tensor, w_scale: Tensor, Y: Tensor
 ) -> Tensor:
@@ -1234,7 +1234,7 @@ def _splitk_deferrable(XQ: Tensor, WQ: Tensor, dtype, max_m: int):
     return name, cfg["split_k"]
 
 
-@replayed_entry("gemm_a8w8_bpreshuffle_splitk_deferred")
+@replayed_entry("gemm_a8w8_bpreshuffle_splitk_deferred", tokens=("XQ", "x_scale"))
 def gemm_a8w8_bpreshuffle_splitk_deferred(
     XQ: Tensor,
     WQ: Tensor,
@@ -1773,7 +1773,7 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
-@replayed_entry("gemm_a8w8_blockscale")
+@replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"))
 def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
     WQ: Tensor,
@@ -2016,7 +2016,7 @@ def _warn_blockscale_asm_row_not_bf16(n: int, k: int, dtype: torch.dtype):
 # independent: gemm_a8w8_blockscale with isBpreshuffled delegates to this one's
 # E8M0 route. Whether they should converge is #7150's question, not this one's;
 # routing them as they are keeps this pilot out of a public API change.
-@replayed_entry("gemm_a8w8_blockscale_bpreshuffle")
+@replayed_entry("gemm_a8w8_blockscale_bpreshuffle", tokens=("XQ", "x_scale", "out"))
 def _gemm_a8w8_blockscale_bpreshuffle_native(
     XQ: Tensor,
     WQ: Tensor,
@@ -2439,7 +2439,7 @@ def gemm_a8w8_blockscale_abpreshuffle_fake(
 
 
 @torch_compile_guard(gen_fake=gemm_a8w8_blockscale_abpreshuffle_fake)
-@replayed_entry("gemm_a8w8_blockscale_abpreshuffle")
+@replayed_entry("gemm_a8w8_blockscale_abpreshuffle", tokens=("x_scale", "XQ", "out"))
 def gemm_a8w8_blockscale_abpreshuffle(
     XQ: Tensor,
     WQ: Tensor,
@@ -3280,7 +3280,7 @@ def gemm_a8w8_mxfp8_bpreshuffle_fake(
 
 
 @torch_compile_guard(gen_fake=gemm_a8w8_mxfp8_bpreshuffle_fake)
-@replayed_entry("gemm_a8w8_mxfp8_bpreshuffle")
+@replayed_entry("gemm_a8w8_mxfp8_bpreshuffle", tokens=("XQ", "x_scale", "out"))
 def gemm_a8w8_mxfp8_bpreshuffle(
     XQ: Tensor,
     WQ: Tensor,

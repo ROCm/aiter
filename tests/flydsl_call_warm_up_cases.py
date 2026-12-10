@@ -5,8 +5,9 @@
 on a gfx950 device of 256 CUs by default (``SIM_ARCH``, ``SIM_CU``), in a
 ``replay_env`` process (``COMPILE_ONLY``, the GPUs hidden)::
 
-    flydsl_call_warm_up_cases.py capture <case> <m0> <sig.pkl>
-        the call signature the wrapped entry makes at its first call (m0 tokens)
+    flydsl_call_warm_up_cases.py capture <case> <m0> <sig.json>
+        the call signature of the caller's call at m0 tokens
+        (``call_warm_up.signatures_of``: nothing is launched)
     flydsl_call_warm_up_cases.py check <case> <out.json> [M ...]
         the caller's call at each M: its entries named (nothing built) and
         looked up in the cache directory
@@ -17,7 +18,6 @@ A case builds its caller's inputs afresh at every M (the weights as
 
 import json
 import os
-import pickle
 import sys
 
 ARCH = os.environ.get("SIM_ARCH", "gfx950")
@@ -295,9 +295,8 @@ MEGA = {
 }
 
 
-def mega_instance(profile, rank=0):
+def mega_arguments(profile, rank=0):
     from aiter.aot.flydsl import mega_moe
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
     job = {
         "experts_per_rank": profile["epr"],
@@ -305,7 +304,7 @@ def mega_instance(profile, rank=0):
         "inter_dim": profile["inter_dim"],
     }
     device = torch.device("cuda", 0)
-    moe_ = MegaMoEV2(
+    return dict(
         rank=rank,
         world_size=profile["world_size"],
         model_dim=profile["model_dim"],
@@ -320,7 +319,12 @@ def mega_instance(profile, rank=0):
         routed=True,
         **mega_moe._weights(job, device),
     )
-    return moe_
+
+
+def mega_instance(profile, rank=0):
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    return MegaMoEV2(**mega_arguments(profile, rank))
 
 
 def mega_context():
@@ -332,39 +336,24 @@ def mega_context():
 def capture(name, m0, out):
     from aiter.ops.flydsl import call_warm_up
 
-    seen = []
-    call_warm_up._ACTIVE = True
-    call_warm_up._enabled = lambda entry: True
+    # The device the case simulates (a replay process has none).
     call_warm_up._device_info = lambda: (("arch", ARCH), ("cu_num", CU), ("name", NAME))
-    call_warm_up.warm_up_call = lambda sig, on=False: seen.append(sig) or "captured"
-    # A function entry is warmed up where a launch of its call misses an
-    # entry, which no launch of a dry run does: the outermost entry call is
-    # noted here and its signature made after it.
-    frames = []
+    if name.startswith("mega_"):
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
-    class Noting(type(call_warm_up._local)):
-        def __setattr__(self, name, value):
-            if name == "call" and value is not None and value[0] is None:
-                frames.append(value)
-            super().__setattr__(name, value)
-
-    call_warm_up._local = Noting()
-    with aot_cache.requested_entries():
-        if name.startswith("mega_"):
-            with dry_run(ARCH, CU, name=NAME), mega_context():
-                mega_instance(MEGA[name])
-        else:
-            with dry_run(
-                ARCH, CU, name=NAME, python_ops=True
-            ), moe._without_device_queries():
-                fn, kw = scenario(name, m0)
-                fn(**kw)
-    if not seen:
-        call_warm_up._settle_call(*frames[0][1:4])
-    assert seen, "no signature captured"
-    sig = seen[0]
-    with open(out, "wb") as f:
-        pickle.dump(sig, f)
+        with dry_run(ARCH, CU, name=NAME), mega_context():
+            calls = [(MegaMoEV2, (), mega_arguments(MEGA[name]))]
+            signatures = call_warm_up.signatures_of(calls)
+    else:
+        with dry_run(
+            ARCH, CU, name=NAME, python_ops=True
+        ), moe._without_device_queries():
+            fn, kw = scenario(name, m0)
+            signatures = call_warm_up.signatures_of([(fn, (), kw)])
+    assert signatures, "the call reaches no entry"
+    sig = signatures[0]
+    with open(out, "w") as f:
+        json.dump(sig.to_json(), f)
     print("CAPTURED", sig.describe()[:3000])
 
 

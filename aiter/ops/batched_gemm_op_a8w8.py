@@ -360,7 +360,7 @@ def _opus_bpreshuffle_kid(
 
 
 # Same family, preshuffled weight.
-@replayed_entry("batched_gemm_a8w8_mxscale_bpreshuffle")
+@replayed_entry("batched_gemm_a8w8_mxscale_bpreshuffle", tokens=("x", "x_scale"))
 def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     x: Tensor,
     wo_a: Tensor,
@@ -463,7 +463,9 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     )
 
 
-@replayed_entry("batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant")
+@replayed_entry(
+    "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant", tokens=("x", "x_scale")
+)
 def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
     x: Tensor,
     wo_a: Tensor,

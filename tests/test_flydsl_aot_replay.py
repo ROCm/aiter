@@ -1745,13 +1745,16 @@ def test_a_rank_does_not_wait_without_end_for_the_lock(warm_up_env, monkeypatch)
 def test_a_fork_during_a_warm_up_does_not_keep_its_lock(monkeypatch):
     from aiter.ops.flydsl import aot_warm_up
 
-    held = aot_warm_up._lock
-    monkeypatch.setattr(aot_warm_up, "_lock", held)  # restored after the test
-    with held:
+    monkeypatch.setattr(aot_warm_up, "_locks", {})  # restored after the test
+    monkeypatch.setattr(aot_warm_up, "_locks_guard", aot_warm_up._locks_guard)
+    held = aot_warm_up.key_lock("a warm-up")
+    assert aot_warm_up.key_lock("a warm-up") is held
+    assert aot_warm_up.key_lock("another") is not held  # one lock a warm-up
+    with held, aot_warm_up._locks_guard:
         aot_warm_up._unlock_in_child()
-        assert aot_warm_up._lock is not held
-        assert aot_warm_up._lock.acquire(blocking=False)
-        aot_warm_up._lock.release()
+        again = aot_warm_up.key_lock("a warm-up")
+        assert again is not held and again.acquire(blocking=False)
+        again.release()
 
 
 def test_a_device_the_replay_has_no_job_for_is_not_warmed_up(
