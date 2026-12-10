@@ -15,8 +15,14 @@
   `torch.ops.aiter.gemm_a8w8_blockscale_bpreshuffle` and `_eager_body` are
   still there for callers that use them.
 
-The first two and the routing contract run on CPU; the numerical checks run
-on any GPU whose arch has the kernel and skip elsewhere.
+* the a4w4 FlyDSL adapter's record of a served call (_A4W4Launch) answers
+  like the checked path in every state it can be in, and the mxpsh name
+  grammar, validity rules and catalog ids of the _nt / _la kernels it serves
+  hold.
+
+The first two, the routing contract and the name / validity / id checks run on
+CPU; the numerical checks run on any GPU whose arch has the kernel and skip
+elsewhere.
 """
 
 import itertools
@@ -324,6 +330,457 @@ def test_blockscale_bpreshuffle_nested_matches_op(m, n, k, w_rows):
         x, w_shuf, xs, ws, dtypes.bf16
     )
     assert torch.equal(nested, via_op)
+
+
+# --- a4w4 MXFP4 FlyDSL mxpsh kernels: names, validity, ids (CPU) -------------
+
+_MX4 = "flydsl_mxpsh_{}_F4_F4_B16_{}_sk{}{}"
+_MFMA_1X32 = {
+    "a_scale_block": "1x32",
+    "b_scale_block": "1x32",
+    "a_scale_layout": "mfma_tile",
+    "b_scale_layout": "mfma_tile",
+}
+
+
+def _mxpsh():
+    from aiter.ops.flydsl.gemm_tune import flydsl_gemm_mxscale_preshuffle_common
+
+    return flydsl_gemm_mxscale_preshuffle_common
+
+
+@pytest.mark.parametrize("suffix", ["", "_nt", "_la", "_nt_la"])
+@pytest.mark.parametrize("tile", ["32x128x256", "64x512x256", "256x256x256"])
+def test_mxpsh_fp4_name_round_trip(tile, suffix):
+    mx = _mxpsh()
+    name = _MX4.format(tile, "w0_x4", 1, suffix)
+    params = mx.parse_kernel_name(name)
+    assert params is not None
+    assert (params["b_nt"], params["b_ahead"]) == ("_nt" in suffix, "_la" in suffix)
+    assert not params["prefetch"] and not params["fused_split_k"]
+    ki = mx.kernelInstance(**params)
+    assert ki.name == name and mx.instance_valid(ki)
+    # Every such kernel has one catalog id, in the range of its variant.
+    ids = [i for i, k in mx.kernels_list.items() if k == ki]
+    assert len(ids) == 1
+    base = {
+        "": 0,
+        "_nt": mx.KERNEL_ID_BASE_NT,
+        "_la": mx.KERNEL_ID_BASE_LA,
+        "_nt_la": mx.KERNEL_ID_BASE_NT_LA,
+    }[suffix]
+    assert base <= ids[0] < base + 1_000_000
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        _MX4.format("32x128x256", "w0_x4", 1, "_la_nt"),  # _nt comes before _la
+        _MX4.format("32x128x256", "w0_x4", 1, "_nt_nt"),
+        _MX4.format("32x128x256", "w0_x4", 1, "_la2"),
+    ],
+)
+def test_mxpsh_name_rejects_unknown_suffix(name):
+    assert _mxpsh().parse_kernel_name(name) is None
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        _MX4.format("32x128x256", "w0_x4", 2, "_nt"),  # split-K
+        _MX4.format("32x128x256", "w0_x4", 2, "_la"),
+        _MX4.format("64x128x128", "w0_x4", 1, "_la"),  # a scale word is 256 K
+        "flydsl_mxpsh_32x128x256_F8_F8_B16_w0_x4_sk1_nt",  # fp8: _pf_nt only
+        "flydsl_mxpsh_32x128x256_F8_F8_B16_w0_x4_sk1_la",
+    ],
+)
+def test_mxpsh_nt_la_instance_rules(name):
+    mx = _mxpsh()
+    params = mx.parse_kernel_name(name)
+    assert params is not None
+    assert not mx.instance_valid(mx.kernelInstance(**params))
+
+
+def test_mxpsh_nt_la_fits_shape_rules():
+    mx = _mxpsh()
+
+    def fits(suffix, m, n, k, tile="32x128x256", **scales):
+        ki = mx.kernelInstance(
+            **mx.parse_kernel_name(_MX4.format(tile, "w0_x4", 1, suffix))
+        )
+        return mx.fits_shape(ki, m, n, k, **{**_MFMA_1X32, **scales})
+
+    for suffix in ("_nt", "_la", "_nt_la"):
+        assert fits(suffix, 32, 53248, 16384)
+        # Pre-shuffled 1x32 scales only.
+        assert not fits(
+            suffix, 32, 53248, 16384, a_scale_layout="row", b_scale_layout="row"
+        )
+        # Whole N and K tiles, as the plain kernel.
+        assert not fits(suffix, 32, 53248 + 64, 16384)
+        assert not fits(suffix, 32, 53248, 16384 + 128)
+    assert not fits(
+        "_la", 32, 53248, 16384, b_scale_block="32x32", b_scale_layout="row"
+    )
+    # _nt: B is read once, by a single M tile; _la takes any M.
+    assert fits("_nt", 1, 53248, 16384) and not fits("_nt", 33, 53248, 16384)
+    assert not fits("_nt_la", 33, 53248, 16384) and fits("_la", 33, 53248, 16384)
+    assert fits("_nt", 64, 53248, 16384, tile="64x128x256")
+    # No byte floor: whether a small B is worth streaming is the tuned row's
+    # measurement, so the name of a tuned row is never refused by size.
+    assert fits("_nt", 32, 512, 256) and fits("_nt_la", 32, 512, 256)
+
+
+def test_mxpsh_catalog_ids_are_append_only():
+    from dataclasses import replace
+
+    mx = _mxpsh()
+    kl = mx.kernels_list
+    # Ids a tuned CSV may hold keep their kernels: first, middle and last of
+    # the plain range as they were before the _nt / _la ranges were appended.
+    assert kl[0].name == "flydsl_mxpsh_32x16x256_F4_F4_B16_w0_x0_sk1"
+    assert kl[5000].name == "flydsl_mxpsh_128x32x256_F4_F4_B16_w4_x0_sk9"
+    assert kl[39167].name == "flydsl_mxpsh_192x192x256_F8_F8_B16_w2_x4_sk32"
+    assert len({ki.name for ki in kl.values()}) == len(kl)
+    bases = {
+        (True, False): mx.KERNEL_ID_BASE_NT,
+        (False, True): mx.KERNEL_ID_BASE_LA,
+        (True, True): mx.KERNEL_ID_BASE_NT_LA,
+    }
+    assert sorted(bases.values()) == [9_000_000, 10_000_000, 11_000_000]
+    seen = dict.fromkeys(bases, 0)
+    for i, ki in kl.items():
+        variant = (ki.b_nt and not ki.prefetch, ki.b_ahead)
+        if variant == (False, False):
+            # Nothing else lives in the new ranges.
+            assert not 9_000_000 <= i < 12_000_000, (i, ki.name)
+            continue
+        base = bases[variant]
+        # Each is the plain kernel of its tile, at that kernel's id + base.
+        assert kl[i - base] == replace(ki, b_nt=False, b_ahead=False), (i, ki.name)
+        seen[variant] += 1
+    assert all(seen.values()), seen
+    # The other mxfp8 kernel families of the table stay clear of the ranges.
+    # (the mxfp8 tuner's xcd-reordered candidates sit at 7M, the K-wave range at 8M).
+    assert mx.KERNEL_ID_BASE_8WAVE < mx.KERNEL_ID_BASE_4WAVE < 7_000_000
+    assert max(mx.kernels_list_4wave, default=0) < 7_000_000
+    assert mx.KERNEL_ID_BASE_KWAVE == 8_000_000
+    assert max(mx.kernels_list_kwave, default=0) < 9_000_000
+    assert max(kl) < 12_000_000
+
+
+@pytest.mark.parametrize("m,n,k", [(1, 53248, 16384), (64, 1024, 1024)])
+def test_mxpsh_untuned_heuristic_keeps_plain_kernels(monkeypatch, m, n, k):
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl import mxscale_preshuffle_kernels as mk
+
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    mk._heuristic_tile.cache_clear()
+    ki = mk._heuristic_tile("fp4", "fp4", m, n, k, tuple(sorted(_MFMA_1X32.items())))
+    mk._heuristic_tile.cache_clear()
+    assert ki is not None and not ki.b_nt and not ki.b_ahead
+
+
+# --- a4w4 cached launch: helpers (CPU) ---------------------------------------
+
+
+def test_env_membership_follows_os_environ(monkeypatch):
+    import os
+
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    name = "AITER_TEST_ENV_MEMBERSHIP"
+    monkeypatch.delenv(name, raising=False)
+    mapping, key = tensor_shim.env_membership(name)
+    assert key not in mapping
+    monkeypatch.setenv(name, "1")
+    assert key in mapping
+    monkeypatch.delenv(name)
+    assert key not in mapping
+    os.environ[name] = ""
+    try:
+        assert key in mapping  # set and empty is still set
+    finally:
+        del os.environ[name]
+    # An os.environ without CPython's dict: the mapping is os.environ itself.
+    plain = {name: "1"}
+    monkeypatch.setattr(tensor_shim.os, "environ", plain)
+    assert tensor_shim.env_membership(name) == (plain, name)
+
+
+def test_current_device_index_is_a_device_getter():
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    assert callable(tensor_shim.current_device_index)
+    if _gpu():
+        assert tensor_shim.current_device_index() == torch.cuda.current_device()
+
+
+def test_recorded_function_reads_the_launchers_compiled_function(monkeypatch):
+    """What recorded_function reads of a launcher with no AOT binding: the
+    function compiled for the device, and none of it under COMPILE_ONLY."""
+    from aiter.ops.flydsl import mxscale_preshuffle_kernels as mk
+
+    class Launcher:
+        def __init__(self):
+            self._cf_by_specialization = {"dev": "compiled"}
+
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    assert mk.recorded_function(Launcher(), "dev") == ("compiled", None, None, None)
+    assert mk.recorded_function(Launcher(), "other")[0] is None
+    assert mk.recorded_function(object(), "dev")[0] is None
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    assert mk.recorded_function(Launcher(), "dev")[0] is None
+
+
+# --- a4w4 cached launch: the record's states (gfx950 GPU) --------------------
+
+_A4_LA = "flydsl_mxpsh_32x128x256_F4_F4_B16_w0_x0_sk1_la"
+_A4_N, _A4_K = 512, 1024
+
+
+def _a4w4_gfx950():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.ops import gemm_op_a4w4
+
+    return _gpu() and gemm_op_a4w4._FLYDSL_AVAILABLE and get_gfx_runtime() == "gfx950"
+
+
+def _a4_operands(m, n=_A4_N, k=_A4_K, seed=0):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+
+    def u8(lo, hi, *shape):
+        return torch.randint(
+            lo, hi, shape, dtype=torch.uint8, device="cuda", generator=gen
+        )
+
+    return (
+        u8(0, 256, m, k // 2),
+        u8(0, 256, n, k // 2),
+        u8(120, 131, (m + 255) // 256 * 256, k // 32),
+        u8(120, 131, (n + 255) // 256 * 256, k // 32),
+    )
+
+
+def _a4_run(a, b, sa, sb, name=_A4_LA, rows=None, fresh=False):
+    """(result, out) of one adapter call into a NaN-filled output."""
+    from aiter.ops import gemm_op_a4w4
+
+    if fresh:
+        gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.clear()
+    m = a.numel() // a.shape[-1]
+    out = torch.full(
+        (rows or m, b.shape[0]), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    result = gemm_op_a4w4._gemm_a4w4_preshuffle(a, b, sa, sb, out, name)
+    torch.cuda.synchronize()
+    return result, out
+
+
+def _a4_same(x, y):
+    return (
+        x is not None
+        and y is not None
+        and x.shape == y.shape
+        and not torch.isnan(x.float()).any().item()
+        and torch.equal(x.view(torch.int16), y.view(torch.int16))
+    )
+
+
+@pytest.fixture
+def a4_record():
+    """The record of one served call of _A4_LA, its operands and the launches
+    that did not take the in-frame path."""
+    if not _a4w4_gfx950():
+        pytest.skip("needs a gfx950 GPU and FlyDSL")
+    from aiter.ops import gemm_op_a4w4
+
+    ops = _a4_operands(48)
+    saved = dict(gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES)
+    result, _ = _a4_run(ops[0][:32].contiguous(), *ops[1:], fresh=True)
+    assert result is not None
+    (record,) = gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.values()
+    wrapped = []
+    launch = record.launch
+
+    def counted(*args):
+        wrapped.append(args[-2])
+        return launch(*args)
+
+    record.launch = counted
+    yield record, ops, wrapped
+    gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.clear()
+    gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.update(saved)
+
+
+def _a4_reference(*ops, **kwargs):
+    """The checked path's answer, leaving the records as they were."""
+    from aiter.ops import gemm_op_a4w4
+
+    saved = dict(gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES)
+    try:
+        return _a4_run(*ops, fresh=True, **kwargs)[0]
+    finally:
+        gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.clear()
+        gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.update(saved)
+
+
+def test_a4w4_record_launches_the_compiled_function_in_frame(a4_record):
+    record, ops, wrapped = a4_record
+    # Fails when the launcher's compiled function is no longer where
+    # recorded_function looks for it (the launch would silently slow down).
+    assert record.fast and record.state[0] is not None
+    assert (record.max_m, record.n, record.k_half) == (None, _A4_N, _A4_K // 2)
+    hit, _ = _a4_run(*ops)  # another M than the recorded call
+    assert not wrapped
+    assert _a4_same(hit, _a4_reference(*ops))
+
+
+def test_a4w4_record_other_operand_layouts(a4_record):
+    _, (a, b, sa, sb), wrapped = a4_record
+    big = _a4_operands(80, seed=1)[0]
+    view = big[5:45]  # storage offset
+    assert _a4_same(_a4_run(view, b, sa, sb)[0], _a4_reference(view.clone(), b, sa, sb))
+    a3 = a[:16].reshape(2, 8, -1).contiguous()  # leading dims
+    hit, _ = _a4_run(a3, b, sa, sb)
+    assert tuple(hit.shape) == (2, 8, _A4_N)
+    flat = _a4_reference(a[:16].contiguous(), b, sa, sb)
+    assert _a4_same(hit.reshape(16, _A4_N), flat)
+    hit, out = _a4_run(a[:7].contiguous(), b, sa, sb, rows=256)  # padded out
+    assert _a4_same(hit, _a4_reference(a[:7].contiguous(), b, sa, sb))
+    assert torch.isnan(out[7:].float()).all().item()
+    assert not wrapped
+
+
+def test_a4w4_record_tensor_classes_take_the_wrapped_launch(a4_record):
+    record, (a, b, sa, sb), wrapped = a4_record
+
+    class Sub(torch.Tensor):
+        pass
+
+    ref = _a4_reference(a, b, sa, sb)
+    param = torch.nn.Parameter(b, requires_grad=False)
+    assert _a4_same(_a4_run(a, param, sa, sb)[0], ref) and not wrapped
+    assert _a4_same(_a4_run(a.as_subclass(Sub), b, sa, sb)[0], ref)
+    assert wrapped == [48]
+    record.raw_stream = None  # a torch without the raw stream getter
+    assert _a4_same(_a4_run(a, b, sa, sb)[0], ref)
+    assert wrapped == [48, 48]
+
+
+def test_a4w4_record_compile_only_launches_nothing(a4_record, monkeypatch):
+    record, ops, wrapped = a4_record
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    _, out = _a4_run(*ops)
+    assert torch.isnan(out.float()).all().item()
+    assert record.state[0] is None and len(wrapped) == 1
+    monkeypatch.delenv("COMPILE_ONLY")
+    hit, _ = _a4_run(*ops)
+    assert record.state[0] is not None and len(wrapped) == 1
+    assert _a4_same(hit, _a4_reference(*ops))
+
+
+def test_a4w4_record_follows_the_aot_cache_epoch(a4_record):
+    record, ops, _ = a4_record
+    aot = record.state[1]
+    if not aot:
+        pytest.skip("the launcher has no AOT binding in this mode")
+    epoch = aot.cache.epoch
+    aot.cache.invalidate()
+    assert aot.cache.epoch != epoch
+    hit, _ = _a4_run(*ops)
+    assert record.state[2] == aot.cache.epoch
+    assert _a4_same(hit, _a4_reference(*ops))
+
+
+def test_a4w4_record_side_stream_and_graph_replay(a4_record):
+    from aiter.ops import gemm_op_a4w4
+
+    _, (a, b, sa, sb), _ = a4_record
+    ref = _a4_reference(a, b, sa, sb)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        hit, _ = _a4_run(a, b, sa, sb)
+    stream.synchronize()
+    assert _a4_same(hit, ref)
+    a2 = a.clone()
+    out = torch.full((48, _A4_N), float("nan"), dtype=torch.bfloat16, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gemm_op_a4w4._gemm_a4w4_preshuffle(a2, b, sa, sb, out, _A4_LA)
+    a2.copy_(_a4_operands(48, seed=2)[0])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert _a4_same(out, _a4_reference(a2, b, sa, sb))
+
+
+def test_a4w4_record_refuses_what_the_checked_path_refuses(a4_record):
+    _, (a, b, sa, sb), _ = a4_record
+    cases = {
+        "short A_scale": (a, b, sa[:32], sb),
+        "short B_scale": (a, b, sa, sb[:256]),
+        "two-byte A": (a.view(torch.int16), b, sa, sb),
+        "strided A": (a[::2], b, sa, sb),
+        "B with a third dim": (a, b.view(_A4_N, -1, 1), sa, sb),
+        "no rows": (a[:0], b, sa, sb),
+    }
+
+    def answer(run, ops):
+        try:
+            result = run(*ops)
+        except Exception as exc:  # noqa: BLE001
+            return type(exc).__name__
+        return None if result is None else tuple(result.shape)
+
+    for what, ops in cases.items():
+        hit = answer(lambda *o: _a4_run(*o)[0], ops)
+        assert hit == answer(_a4_reference, ops), what
+
+
+def test_a4w4_nt_record_stays_on_a_single_m_tile():
+    if not _a4w4_gfx950():
+        pytest.skip("needs a gfx950 GPU and FlyDSL")
+    from aiter.ops import gemm_op_a4w4
+
+    name = "flydsl_mxpsh_32x128x256_F4_F4_B16_w0_x0_sk1_nt"
+    a, b, sa, sb = _a4_operands(64)
+    saved = dict(gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES)
+    try:
+        first, _ = _a4_run(a[:16].contiguous(), b, sa, sb, name, fresh=True)
+        assert first is not None
+        (record,) = gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.values()
+        assert record.max_m == 32
+        # Two M tiles would read B twice: the kernel does not fit, hit or miss.
+        result, out = _a4_run(a, b, sa, sb, name)
+        assert result is None and torch.isnan(out.float()).all().item()
+        hit, _ = _a4_run(a[:32].contiguous(), b, sa, sb, name)
+        miss, _ = _a4_run(a[:32].contiguous(), b, sa, sb, name, fresh=True)
+        plain, _ = _a4_run(
+            a[:32].contiguous(), b, sa, sb, name.removesuffix("_nt"), fresh=True
+        )
+        assert _a4_same(hit, miss) and _a4_same(hit, plain)
+    finally:
+        gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.clear()
+        gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.update(saved)
+
+
+def test_a4w4_split_k_call_keeps_no_record():
+    if not _a4w4_gfx950():
+        pytest.skip("needs a gfx950 GPU and FlyDSL")
+    from aiter.ops import gemm_op_a4w4
+
+    ops = _a4_operands(48)
+    saved = dict(gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES)
+    try:
+        split, _ = _a4_run(*ops, _A4_LA.replace("_sk1_la", "_sk2"), fresh=True)
+        assert not gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES
+        whole, _ = _a4_run(*ops, _A4_LA.removesuffix("_la"), fresh=True)
+        assert len(gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES) == 1
+        assert split is not None and split.shape == whole.shape
+        assert not torch.isnan(split.float()).any().item()
+    finally:
+        gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.clear()
+        gemm_op_a4w4._A4W4_FLYDSL_LAUNCHES.update(saved)
 
 
 if __name__ == "__main__":

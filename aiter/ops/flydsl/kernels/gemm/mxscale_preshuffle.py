@@ -6,6 +6,8 @@ into a scaled 16x16x128 fx.gemm; A streams global->LDS via double-buffered async
 matches the host preshuffle (shuffle_weight_w4(.,16) + shuffle_scale_w4).
 """
 
+from functools import partial
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import fly
@@ -1112,12 +1114,15 @@ def _launch_gemm_impl(
                         words.append(fx.Int32(rocdl.perm_b32(v, v, sel)))
                     return [w for _ in range_constexpr(n_pairs) for w in words]
 
-        def load_b(kt):
+        def load_b(kt, khs=None):
+            # khs: the k-steps to load (None = all); frags come back in (ni, kh) order.
             # buffer_load_dwordx4 into i32[4] frags; fp8 B packs two K0 blocks (lo/hi, 64 K
             # apart, f8f6f4 ABI) into i32[8] — same shuffle as read_a's fp6/fp8 A path.
             ops = []
             for ni in range_constexpr(num_acc_n):
                 for kh in range_constexpr(k_halves):
+                    if const_expr(khs is not None and kh not in khs):
+                        continue
                     lo = fx.make_rmem_tensor(4, Int32)
                     fx.copy_atom_call(
                         b_copy,
@@ -1211,7 +1216,8 @@ def _launch_gemm_impl(
                 ]
             return sb
 
-        def compute(accs, av, bv, sa_v, sb_v, scale_shift=None):
+        def compute(accs, av, bv, sa_v, sb_v, scale_shift=None, mid=None):
+            # mid: called once between the two halves of the k-steps (_la).
             # tile_k=128: shift the active 128-K half of the shared 256-K word into the opsel's low bytes.
             # A row operand's packed word holds only this K-tile: nothing to shift.
             if const_expr(scale_shift is not None):
@@ -1230,6 +1236,8 @@ def _launch_gemm_impl(
             # tile_k=512: steps kh>=2 read the pair's next word (SC_NW per pair).
             for kh in range_constexpr(k_halves):
                 kw, ks = kh // 2, kh % 2
+                if const_expr(mid is not None and kh == k_halves // 2):
+                    mid()
                 for ni in range_constexpr(num_acc_n):
                     np_i, in_b = ni // 2, ni % 2
                     for mi in range_constexpr(m_chunks):
@@ -1399,6 +1407,16 @@ def _launch_gemm_impl(
                 _bv0 = load_b(kt0)
                 _sa0, _sb0 = load_sc(kt0)
                 _n_b, _n_sa = len(_bv0), len(_sa0)
+                # The loop loads B in two parts: the first and the second half
+                # of the k-steps.
+                _kh_mid = k_halves // 2
+                _la_kh = (tuple(range(_kh_mid)), tuple(range(_kh_mid, k_halves)))
+
+                def la_b_part(kt, khs, parts):
+                    rocdl.sched_barrier(0)
+                    parts.append(load_b(kt, khs))
+                    rocdl.sched_barrier(0)
+
                 accs_init = (
                     accs_init
                     + [t.load().ir_value() for t in _bv0]
@@ -1453,21 +1471,41 @@ def _launch_gemm_impl(
                     sb_r = load_sb_raw(kt)
                 av = read_a(cur)
                 if const_expr(_b_ahead):
-                    # The A DMA of tile kt + 1 first, then its B and scale loads,
-                    # then the MFMAs of tile kt on the registers the last
-                    # iteration loaded. vmcnt counts in issue order: the closing
-                    # wait drains the DMA only and leaves B / scales in flight
-                    # across the barrier. The fences keep that issue order (the
-                    # scheduler otherwise moves the DMA behind the B loads and
-                    # the wait no longer covers it).
+                    # The A DMA of tile kt + 1 first, then its scale words, then
+                    # the MFMAs of tile kt on the registers the last iteration
+                    # loaded, with the B loads of tile kt + 1 in two halves:
+                    # the first k-step's B right after the MFMAs of that
+                    # k-step (into the registers they just freed), the second
+                    # k-step's after the rest. At most one K tile of B is in
+                    # flight per wave, and half of it is issued half a tile
+                    # earlier. vmcnt counts in issue order: the closing wait
+                    # drains the DMA only and leaves B / scales in flight across
+                    # the barrier. The fences keep that issue order (the
+                    # scheduler otherwise moves the DMA behind the loads and the
+                    # wait no longer covers it, or hoists B above the MFMAs).
+                    _b_parts = []
                     rocdl.sched_barrier(0)
                     dma_a_to_lds(pf_kt, nxt)
                     rocdl.sched_barrier(0)
-                    bv_n = load_b(pf_kt)
                     sa_n, sb_n = load_sc(pf_kt)
                     rocdl.sched_barrier(0)
-                    accs = compute(accs, av, bv_c, sa_c, sb_c, None)
-                    rocdl.sched_barrier(0)
+                    accs = compute(
+                        accs,
+                        av,
+                        bv_c,
+                        sa_c,
+                        sb_c,
+                        None,
+                        mid=partial(la_b_part, pf_kt, _la_kh[0], _b_parts),
+                    )
+                    la_b_part(pf_kt, _la_kh[1], _b_parts)
+                    # back to load_b's (ni, kh) order
+                    bv_n = [
+                        _b_parts[(_j % k_halves) // _kh_mid][
+                            (_j // k_halves) * _kh_mid + (_j % k_halves) % _kh_mid
+                        ]
+                        for _j in range_constexpr(_n_b)
+                    ]
                     rocdl.s_waitcnt(vmcnt=LA_LOADS, lgkmcnt=0)
                     gpu.barrier()
                     results = yield (

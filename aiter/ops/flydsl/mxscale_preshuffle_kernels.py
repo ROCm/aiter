@@ -28,8 +28,10 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
+from .aot_cache import _JitKernel
 from .aot_launch import aot_factory
 
 # gemm_a8w8_mxfp8_bpreshuffle's gfx950 scales per w_scale block (row-major 1x32
@@ -38,6 +40,7 @@ from .aot_launch import aot_factory
 from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
     MXFP8_ROW_SCALES_BY_W_SCALE_BLOCK,
 )
+from .kernels.tensor_shim import env_membership
 
 _OUT_DTYPE_STR = {torch.bfloat16: "bf16", torch.float16: "fp16"}
 # 256 CUs over 8 XCDs: the fused split-K l2_reduce grid's per-XCD budget.
@@ -570,14 +573,91 @@ def flydsl_mxscale_preshuffle_gemm(
 
 _HEURISTIC_MIN_TILE_N = 32
 
+# Raw-address launches: tensor classes that have storage, and a launcher that
+# has compiled nothing yet.
+PLAIN_TENSORS = (torch.Tensor, torch.nn.Parameter)
+_NO_CF: dict = {}
+
+# The COMPILE_ONLY test of a launch path: ``COMPILE_ONLY_IN[1] in
+# COMPILE_ONLY_IN[0]`` (tensor_shim.env_membership).
+COMPILE_ONLY_IN = env_membership("COMPILE_ONLY")
+
+
+def recorded_function(launcher, device):
+    """``(fn, aot, epoch, exe)``: the compiled function a ``launch_recorded``
+    of ``launcher`` on ``device`` reaches, when a launch may call it with
+    plain addresses and the raw stream handle (None when the launch has to go
+    through ``launch_recorded``), and what it was read under. gfx950 only.
+
+    A function that is already compiled or loaded fills a pointer slot from a
+    plain address. Only that one is returned: a key still to be built or
+    traced is typed by its arguments, where an int is no pointer, and
+    COMPILE_ONLY launches nothing.
+
+    ``fn`` stays the launch's function while COMPILE_ONLY is off,
+    ``launcher`` still has the binding ``aot``, that binding's cache is at
+    ``epoch`` and ``exe`` (the launcher of a key with no AOT entry) is not
+    bound: a caller that keeps it checks those four.
+    """
+    aot = getattr(launcher, "_aiter_aot", None)
+    epoch = exe = None
+    if aot:
+        epoch = aot.cache.epoch
+        fn = aot.kernels.get(device) if aot.epoch == epoch else None
+        if fn.__class__ is _JitKernel:
+            # No AOT entry for the key: the launcher's own compiled
+            # function, unless that launcher is bound again.
+            exe = fn._exe
+            if getattr(exe, "_aiter_aot", None):
+                fn = None
+            else:
+                fn = getattr(exe, "_cf_by_specialization", _NO_CF).get(fn._key)
+    else:
+        fn = getattr(launcher, "_cf_by_specialization", _NO_CF).get(device)
+    if COMPILE_ONLY_IN[1] in COMPILE_ONLY_IN[0]:
+        fn = None
+    return fn, aot, epoch, exe
+
 
 def launch_recorded(launcher, A, B, a_scale, b_scale, Out, M: int, N: int) -> None:
     """Repeat the launch ``flydsl_mxscale_preshuffle_gemm`` put in a
     ``launch_record``, for operands the caller has checked as that call checks
     them: same N, K, dtypes, scale blocks and layouts, any M, on the current
     device (the launch goes to its current stream)."""
-    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+    from .kernels.tensor_shim import (
+        _run_compiled,
+        current_raw_stream,
+        current_stream_arg,
+        ptr_arg,
+    )
 
+    if get_gfx_runtime() == "gfx950":
+        # A small-M launch is host bound, and the five pointer wrappers are a
+        # quarter of its host time: call the compiled function with the
+        # addresses. Tensors with no storage (FakeTensor) take the wrapped
+        # launch below.
+        device = A.device
+        fn = recorded_function(launcher, device)[0]
+        if (
+            fn is not None
+            and A.__class__ in PLAIN_TENSORS
+            and B.__class__ in PLAIN_TENSORS
+            and a_scale.__class__ in PLAIN_TENSORS
+            and b_scale.__class__ in PLAIN_TENSORS
+            and Out.__class__ in PLAIN_TENSORS
+        ):
+            fn(
+                Out.data_ptr(),
+                A.data_ptr(),
+                B.data_ptr(),
+                a_scale.data_ptr(),
+                b_scale.data_ptr(),
+                M,
+                N,
+                # The stream slot takes the raw handle as well.
+                current_raw_stream(device),
+            )
+            return
     _run_compiled(
         launcher,
         ptr_arg(Out),
@@ -612,12 +692,16 @@ def _heuristic_tile(a_dtype, b_dtype, M, N, K, scales):
 
     # scales: candidates_for's scale kwargs as sorted (name, value) pairs, which
     # keep the call hashable for the cache.
-    # tile_k=512, _fsk and _pf are tuned-only options: the heuristic keeps its
-    # untuned picks.
+    # tile_k=512, _fsk, _pf, _nt and _la are tuned-only options: the heuristic
+    # keeps its untuned picks.
     cands = [
         ki
         for _, ki in candidates_for(a_dtype, b_dtype, M, N, K, **dict(scales))
-        if ki.tile_k <= 256 and not ki.fused_split_k and not ki.prefetch
+        if ki.tile_k <= 256
+        and not ki.fused_split_k
+        and not ki.prefetch
+        and not ki.b_nt
+        and not ki.b_ahead
     ]
     if not cands:
         return None

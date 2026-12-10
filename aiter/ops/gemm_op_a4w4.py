@@ -347,55 +347,91 @@ def gemm_a4w4_fake(
     return torch.empty((*A.shape[:-1], n), dtype=dtype, device=A.device)
 
 
-# (kernelName, N, K // 2, output dtype, device) -> (launch_recorded, launch
-# handle, largest M) of the FlyDSL calls _gemm_a4w4_preshuffle has served: a
-# small-M GEMM is host bound, so a call like one of them skips the name parsing,
-# the shape-fit checks and the wrapper. The largest M is None but for a kernel
-# whose shape fit depends on M (_nt: a single M tile), which relaunches up to it.
-_A4W4_FLYDSL_LAUNCHES: dict = {}
+class _A4W4Launch:
+    """A FlyDSL call ``_gemm_a4w4_preshuffle`` has served, kept under what it
+    fixes: (kernelName, N, K // 2, output dtype, device). A small-M GEMM is
+    host bound, so a call like it skips the name parsing, the shape-fit checks
+    and the wrapper: it checks its operands against the fields below and
+    launches again.
 
+    ``launch`` / ``launcher``: launch_recorded and the launcher it repeats.
+    ``max_m``: the largest M of the launch: None, or the M tile of a kernel
+    whose shape fit depends on M (_nt: a single M tile).
+    ``n``, ``k_half``, ``b_shape``, ``scale_cols``, ``b_scale_rows``,
+    ``device``, ``index``: what the key fixes for the operand checks, derived
+    once. ``current_device`` reads the current device's index.
 
-def _a4w4_flydsl_relaunch(known, A, B, A_scale, B_scale, out, m, n) -> bool:
-    """Launch a call like one the FlyDSL branch of ``_gemm_a4w4_preshuffle``
-    has served (same kernel, N, K, output dtype and device) and return True;
-    False when the call needs the checked path. Repeats that path's checks of
-    the operands; the kernel's own (N, K, tile) checks hold for any M."""
-    k_half = A.shape[-1]
-    scale_cols = k_half // 16
-    device = A.device
-    if (
-        m < 1
-        or B.dim() != 2
-        or B.shape[1] != k_half
-        or A_scale.dim() != 2
-        or B_scale.dim() != 2
-        or A_scale.shape[1] != scale_cols
-        or B_scale.shape[1] != scale_cols
-        or A_scale.shape[0] < (m + 255) // 256 * 256
-        or B_scale.shape[0] < (n + 255) // 256 * 256
-        or out.dim() != 2
-        or out.shape[0] < m
-        or out.shape[1] != n
-        or not (
-            A.is_contiguous()
-            and B.is_contiguous()
-            and A_scale.is_contiguous()
-            and B_scale.is_contiguous()
-            and out.is_contiguous()
+    ``fast`` (gfx950): the call launches in its own frame, the compiled
+    function with the operand addresses and the raw stream handle.
+    ``refresh`` / ``state``: recorded_function and its answer (fn, aot, epoch,
+    exe), kept while what it was read under holds (one tuple, so another
+    thread's update is seen whole), else asked again. ``plain``: the tensor
+    classes that have storage; ``raw_stream``: the raw stream getter (None in
+    an old torch); ``compile_only in env``: the COMPILE_ONLY test.
+    """
+
+    __slots__ = (
+        "b_scale_rows",
+        "b_shape",
+        "compile_only",
+        "current_device",
+        "device",
+        "env",
+        "fast",
+        "index",
+        "k_half",
+        "launch",
+        "launcher",
+        "max_m",
+        "n",
+        "plain",
+        "raw_stream",
+        "refresh",
+        "scale_cols",
+        "state",
+    )
+
+    def __init__(self, launch, launcher, max_m, n, k_half, device):
+        self.launch = launch
+        self.launcher = launcher
+        self.max_m = max_m
+        self.n = n
+        self.k_half = k_half
+        self.b_shape = (n, k_half)
+        self.scale_cols = k_half // 16
+        self.b_scale_rows = (n + 255) // 256 * 256
+        self.device = device
+        self.index = device.index
+        self.current_device = torch.cuda.current_device
+        self.fast = False
+        self.refresh = self.state = self.plain = self.raw_stream = None
+        self.env = self.compile_only = None
+
+    def launch_in_frame(self):
+        """Make this a ``fast`` record (gfx950)."""
+        from .flydsl.kernels.tensor_shim import (
+            _get_current_raw_stream,
+            current_device_index,
         )
-        or A.element_size() != 1
-        or B.element_size() != 1
-        or A_scale.element_size() != 1
-        or B_scale.element_size() != 1
-        or B.device != device
-        or A_scale.device != device
-        or B_scale.device != device
-        or out.device != device
-        or torch.cuda.current_device() != device.index
-    ):
-        return False
-    known[0](known[1], A, B, A_scale, B_scale, out, m, n)
-    return True
+        from .flydsl.mxscale_preshuffle_kernels import (
+            COMPILE_ONLY_IN,
+            PLAIN_TENSORS,
+            recorded_function,
+        )
+
+        # CUDA is up (this process has launched on the device): the current
+        # device and stream are read without the torch.cuda wrappers.
+        self.current_device = current_device_index
+        self.refresh = recorded_function
+        self.state = recorded_function(self.launcher, self.device)
+        self.plain = PLAIN_TENSORS
+        self.raw_stream = _get_current_raw_stream
+        self.env, self.compile_only = COMPILE_ONLY_IN
+        self.fast = True
+        return self
+
+
+_A4W4_FLYDSL_LAUNCHES: dict = {}
 
 
 def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
@@ -412,12 +448,92 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
             (kernel_name, B.shape[0], A.shape[-1], out.dtype, A.device)
         )
         if known is not None:
-            m, n = A.numel() // A.shape[-1], B.shape[0]
-            if (known[2] is None or m <= known[2]) and _a4w4_flydsl_relaunch(
-                known, A, B, A_scale, B_scale, out, m, n
-            ):
-                result = out if out.shape[0] == m else out[:m]
-                return result if A.dim() == 2 else result.view(*A.shape[:-1], n)
+            # A call like one served before (_A4W4Launch). It is host bound at
+            # small M, so its checks and its launch stay in this frame. The
+            # checks repeat the checked path's on the operands, each shape read
+            # once; the kernel's own (N, K, tile) checks hold for any M.
+            k_half = known.k_half
+            m = A.numel() // k_half
+            max_m = known.max_m
+            if max_m is None or m <= max_m:
+                n = known.n
+                scale_cols = known.scale_cols
+                device = known.device
+                a_scale_shape = A_scale.shape
+                b_scale_shape = B_scale.shape
+                out_shape = out.shape
+                if not (
+                    m < 1
+                    or B.shape != known.b_shape
+                    or len(a_scale_shape) != 2
+                    or len(b_scale_shape) != 2
+                    or a_scale_shape[1] != scale_cols
+                    or b_scale_shape[1] != scale_cols
+                    or a_scale_shape[0] < (m + 255) // 256 * 256
+                    or b_scale_shape[0] < known.b_scale_rows
+                    or len(out_shape) != 2
+                    or out_shape[0] < m
+                    or out_shape[1] != n
+                    or not (
+                        A.is_contiguous()
+                        and B.is_contiguous()
+                        and A_scale.is_contiguous()
+                        and B_scale.is_contiguous()
+                        and out.is_contiguous()
+                    )
+                    or A.element_size() != 1
+                    or B.element_size() != 1
+                    or A_scale.element_size() != 1
+                    or B_scale.element_size() != 1
+                    or B.device != device
+                    or A_scale.device != device
+                    or B_scale.device != device
+                    or out.device != device
+                    or known.current_device() != known.index
+                ):
+                    launcher = known.launcher
+                    fn = None
+                    if known.fast:
+                        fn, aot, epoch, exe = known.state
+                        if (
+                            fn is None
+                            or known.compile_only in known.env
+                            or getattr(launcher, "_aiter_aot", None) is not aot
+                            or (aot and aot.cache.epoch != epoch)
+                            or (exe is not None and getattr(exe, "_aiter_aot", None))
+                        ):
+                            known.state = state = known.refresh(launcher, device)
+                            fn = state[0]
+                        # Anything but plain tensors launches as on other arches.
+                        plain = known.plain
+                        raw_stream = known.raw_stream
+                        if (
+                            fn is not None
+                            and raw_stream is not None
+                            and A.__class__ in plain
+                            and B.__class__ in plain
+                            and A_scale.__class__ in plain
+                            and B_scale.__class__ in plain
+                            and out.__class__ in plain
+                        ):
+                            fn(
+                                out.data_ptr(),
+                                A.data_ptr(),
+                                B.data_ptr(),
+                                A_scale.data_ptr(),
+                                B_scale.data_ptr(),
+                                m,
+                                n,
+                                raw_stream(known.index),
+                            )
+                        else:
+                            fn = None
+                    if fn is None:
+                        known.launch(launcher, A, B, A_scale, B_scale, out, m, n)
+                    result = out if out_shape[0] == m else out[:m]
+                    if A.dim() == 2:
+                        return result
+                    return result.view(*A.shape[:-1], n)
     name = str(kernel_name)
     if name.startswith("triton_"):
         params = dict(_parse_triton_a4w4_kernel(name))
@@ -511,11 +627,17 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
         )
         # An AOT replay stands in for any arch: it keeps nothing.
         if record and os.environ.get("AITER_AOT_REPLAY") != "1":
-            _A4W4_FLYDSL_LAUNCHES[kernel_name, n, k // 2, out.dtype, A.device] = (
+            known = _A4W4Launch(
                 launch_recorded,
                 record[0],
                 params["tile_m"] if params["b_nt"] else None,
+                n,
+                k // 2,
+                A.device,
             )
+            if get_gfx() == "gfx950":
+                known.launch_in_frame()
+            _A4W4_FLYDSL_LAUNCHES[kernel_name, n, k // 2, out.dtype, A.device] = known
     return out[:m].view(*A.shape[:-1], n)
 
 

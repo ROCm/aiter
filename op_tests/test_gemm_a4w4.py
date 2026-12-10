@@ -62,6 +62,19 @@ SWITCH_CASES = tuple(
     for k in (7168, 3584, 7936)
 )
 SWITCH_RATIO_MAX = 1.15
+# (M, N, K, kernelName): gfx950 FlyDSL mxpsh kernels the tuned table reaches only on its largest
+# shapes, pinned on small ones: _la (B and the scales one K tile ahead), _nt (B non-temporal) and both.
+# K of 1, 3 and 5 K-tiles: the _la loop's prologue alone and its odd tail. The M leave a ragged last M
+# tile (_la) or stay within one M tile (_nt). tile_n 128, 256 and 512 are 2, 4 and 8 B loads a wave.
+PINNED_CASES = (
+    (32, 512, 256, "flydsl_mxpsh_32x128x256_F4_F4_B16_w0_x0_sk1_la"),
+    (48, 512, 768, "flydsl_mxpsh_32x128x256_F4_F4_B16_w0_x0_sk1_la"),
+    (33, 1024, 1280, "flydsl_mxpsh_64x128x256_F4_F4_B16_w0_x4_sk1_la"),
+    (300, 1024, 768, "flydsl_mxpsh_256x256x256_F4_F4_B16_w0_x4_sk1_la"),
+    (16, 512, 768, "flydsl_mxpsh_32x128x256_F4_F4_B16_w0_x4_sk1_nt"),
+    (32, 1024, 1280, "flydsl_mxpsh_32x256x256_F4_F4_B16_w0_x4_sk1_nt_la"),
+    (64, 1024, 768, "flydsl_mxpsh_64x512x256_F4_F4_B16_w0_x4_sk1_nt_la"),
+)
 pd.set_option("display.max_columns", 30)
 pd.set_option("display.width", 1000)
 pd.set_option("display.max_colwidth", 30)
@@ -517,6 +530,51 @@ def test_compute_switch_penalty(
     }
 
 
+@benchmark()
+def test_gemm_pinned(dtype, M, N, K, kernelName):
+    """One FlyDSL mxpsh kernel through the tuned table's adapter, whatever the
+    table picks for the shape: against the reference, and bit-equal to the
+    plain kernel of its tile (the variants change how B is loaded, not what
+    is computed)."""
+    from aiter.ops.gemm_op_a4w4 import _gemm_a4w4_preshuffle
+
+    a, x, wshuffle, x_scales_shuffle, w_scales_shuffle = quantize(dtype, M, N, K)
+
+    def run(name):
+        out = torch.full(((M + 255) // 256 * 256, N), float("nan"), dtype=dtype)
+        return _gemm_a4w4_preshuffle(
+            x, wshuffle, x_scales_shuffle, w_scales_shuffle, out, name
+        )
+
+    result, us = run_perftest(run, kernelName)
+    assert result is not None, f"{kernelName} refused M={M} N={N} K={K}"
+    err = assertAllclose(
+        a.float(),
+        result.float(),
+        msg=f"{kernelName}: a4w4 M={M} N={N} K={K}",
+        catastrophic_check=True,
+    )
+    plain = run(kernelName.removesuffix("_la").removesuffix("_nt"))
+    assert plain is not None and torch.equal(
+        result.view(torch.int16), plain.view(torch.int16)
+    ), f"{kernelName} differs from the plain kernel of its tile M={M} N={N} K={K}"
+    return {
+        "gfx": get_gfx(),
+        "pinned us": us,
+        "pinned TFLOPS": 2 * M * N * K / us / 1e6,
+        "pinned TB/s": (
+            x.nbytes
+            + wshuffle.nbytes
+            + x_scales_shuffle.nbytes
+            + w_scales_shuffle.nbytes
+            + result.nbytes
+        )
+        / us
+        / 1e6,
+        "pinned err": err,
+    }
+
+
 def tuned_shapes():
     """CSV-selected preshuffle shapes on gfx950; all tuned shapes on gfx1250."""
     gfx950 = get_gfx() == "gfx950"
@@ -676,6 +734,16 @@ def main():
         aiter.logger.info(
             "a4w4 compute kernels run alternately vs back to back (markdown):\n%s",
             pd.DataFrame(switch_rows).to_markdown(index=False),
+        )
+    if not gfx1250 and _FLYDSL_AVAILABLE:
+        pinned_rows = [
+            test_gemm_pinned(dtype, *case)
+            for dtype in args.dtype
+            for case in PINNED_CASES
+        ]
+        aiter.logger.info(
+            "a4w4 pinned FlyDSL mxpsh kernels (markdown):\n%s",
+            pd.DataFrame(pinned_rows).to_markdown(index=False),
         )
     if args.csv is not None:
         if not os.path.exists(args.csv):

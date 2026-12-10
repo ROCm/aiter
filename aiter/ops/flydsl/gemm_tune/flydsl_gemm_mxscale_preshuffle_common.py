@@ -50,9 +50,11 @@ KERNEL_ID_BASE_PF_NT = 5_000_000
 # without _pf), appended past the 4-wave range (6M), the mxfp8 tuner's
 # xcd-reordered candidates (7M) and the K-wave range (8M).
 KERNEL_ID_BASE_NT = 9_000_000
-# A plain-loop _nt kernel fits a shape whose B (N x K / 2 bytes of fp4 codes) is
-# read once (a single M tile) and is far larger than the L2 caches.
-_NT_MIN_B_BYTES = 256 << 20
+# A plain-loop _nt kernel fits a shape whose B is read once (a single M tile).
+# Whether streaming B wins there is the tuned row's or the tuner's measurement,
+# not a size rule: a non-temporal load does not fill L2, so a B that warm calls
+# still get from the caches loses with it (measured on MI355X: B of 59 and
+# 235-242 MB 3-15 % slower warm, 436-872 MB 3-15 % faster warm and cold).
 # The fp4 / fp4 tile_k 256 tiles again with B and the scales loaded one K tile
 # ahead by the plain loop (_la), and those of them with B non-temporal (_nt_la).
 KERNEL_ID_BASE_LA = 10_000_000
@@ -457,15 +459,14 @@ def fits_shape(
         if ki.b_nt != (M <= ki.tile_m):
             return False
     # Plain-loop _nt (fp4 / fp4, pre-shuffled scales): only where B is read
-    # once (a single M tile) and far above L2 -- several M tiles reuse B
-    # through L2 and lose with a non-temporal B.
+    # once (a single M tile) -- several M tiles reuse B through L2 and lose
+    # with a non-temporal B.
     if (
         ki.b_nt
         and not ki.prefetch
         and (
             (a_scale_layout, b_scale_layout) != ("mfma_tile", "mfma_tile")
             or M > ki.tile_m
-            or N * K // 2 < _NT_MIN_B_BYTES
         )
     ):
         return False
