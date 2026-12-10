@@ -49,10 +49,16 @@ Notes:
 
 ### Phase 2 — Template, bindings, and checklist
 
-- [ ] Add the family template under `references/` so a new family can start from it.
-- [ ] Encode the FlyDSL bindings from the ticket: `@flyc.jit` entry point, `fx.Constexpr` levers, a per-family validator, default-off knobs, a knob catalog linked to `kernel_tuning_guide.md`, offline search of the full family, production dispatch of the selected subset through the existing CSV format, and every constexpr that changes the binary in the AOT key and `specialization_key`.
-- [ ] Point correctness and measurement at `knob-search-tuning`: `check` before timing, an AITER op test against a torch reference, interleaved `measure_batch`, A/A checks, and paired ratios.
-- [ ] Add the definition-of-done checklist for a new kernel family, a new knob, and a performance change. The performance row points at `knob-search-tuning`.
+- [x] Add the family template under `references/` so a new family can start from it. (`references/family-template.md`)
+- [x] Encode the FlyDSL bindings from the ticket: `@flyc.jit` entry point, `fx.Constexpr` levers, a per-family validator, default-off knobs, a knob catalog linked to `kernel_tuning_guide.md`, offline search of the full family, production dispatch of the selected subset through the existing CSV format, and every constexpr that changes the binary in the AOT key and `specialization_key`. (`references/flydsl-bindings.md`)
+- [x] Point correctness and measurement at `knob-search-tuning`: `check` before timing, an AITER op test against a torch reference, interleaved `measure_batch`, A/A checks, and paired ratios. (`references/family-template.md` section 6 and `references/checklist.md`)
+- [x] Add the definition-of-done checklist for a new kernel family, a new knob, and a performance change. The performance row points at `knob-search-tuning`. (`references/checklist.md`)
+
+Notes:
+
+- 2026-12-10: Verified at the FlyDSL `v0.5.5` tag: the five docs and kernels the bindings cite, `flyc.jit`, `flyc.kernel`, `fx.Constexpr`, `flydsl.autotune` with `Config` and `autotune`, and `docs/layout_system_guide.md`. Verified in AITER: the policy symbols, `aiter/ops/flydsl/AGENTS.md`, and the `tuning_search` names.
+- 2026-12-10: The AITER checkout is on `samaario/kernel-family-authoring`, not `users/vpietila/tuning-search-framework`. The `tuning_search` files are present on this branch. Confirm which branch the framework should come from before the worked example runs.
+- 2026-12-10: `kernel-skills` changes are not staged. `SKILL.md` is modified after its staged version. The branch must not land before Phase 3 settles the worked example.
 
 ### Phase 3 — Worked example
 
