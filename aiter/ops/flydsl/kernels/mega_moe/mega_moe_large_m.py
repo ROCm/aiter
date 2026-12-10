@@ -2955,13 +2955,20 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
         srcmap_row_base = ptr_buf_tensor(arg_trb, fx.Int32)[sort_block_idx] + row_in_sort_block
         if const_expr(u128_pre is not None):
             if tx_m < rows_rt:
+                # unit_weights: the rows leave unweighted, so the prefetched or loaded route weight is not used.
                 if pre_flag != fx.Int32(0):
                     fx.ptr_store(fx.Int32(pre_pf[pf_r]), meta.packed + tx_m)
-                    fx.ptr_store(fx.Int32(pre_pf[pf_r + 1]).bitcast(fx.Float32), meta.weight + tx_m)
+                    if const_expr(unit_weights):
+                        fx.ptr_store(fx.Float32(1.0), meta.weight + tx_m)
+                    else:
+                        fx.ptr_store(fx.Int32(pre_pf[pf_r + 1]).bitcast(fx.Float32), meta.weight + tx_m)
                 else:
                     sorted_pos = srcmap_row_base + tx_m
                     fx.ptr_store(ptr_buf_tensor(arg_stids, fx.Int32)[sorted_pos], meta.packed + tx_m)
-                    fx.ptr_store(ptr_buf_tensor(arg_sweights, fx.Float32)[sorted_pos], meta.weight + tx_m)
+                    if const_expr(unit_weights):
+                        fx.ptr_store(fx.Float32(1.0), meta.weight + tx_m)
+                    else:
+                        fx.ptr_store(ptr_buf_tensor(arg_sweights, fx.Float32)[sorted_pos], meta.weight + tx_m)
         elif tx_m < rows_rt:
             sorted_pos = srcmap_row_base + tx_m
             if const_expr(meta_batch):
