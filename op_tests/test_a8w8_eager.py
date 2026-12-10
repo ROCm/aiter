@@ -572,6 +572,34 @@ def check_cold_compile():
     return rows
 
 
+def check_no_recompile_after_resolution():
+    """Code compiled before the fast paths resolve their pybind modules holds no
+    guard on them: resolving them eagerly afterwards does not recompile it."""
+    m, n, k = 256, 512, 1024
+    x = _rand(m, k)
+    wq, w_scale, _ = _weight(n, k)
+
+    def fn(x, wq, w_scale):
+        xq, x_scale = _quant(x)
+        return _gemm(xq, wq, x_scale, w_scale)
+
+    ck, q = gop._eager_a8w8_ck, quant._eager_quant
+    gop._eager_a8w8_ck = quant._eager_quant = None
+    torch._dynamo.reset()
+    try:
+        with _routed({(m, n, k): CK}):
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            compiled(x, wq, w_scale)
+            fn(x, wq, w_scale)
+            assert gop._eager_a8w8_ck and quant._eager_quant, "modules not resolved"
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                y, calls = _custom_op_calls(lambda: compiled(x, wq, w_scale))
+    finally:
+        gop._eager_a8w8_ck, quant._eager_quant = ck, q
+    assert not isinstance(y, Exception), f"recompiled after module resolution: {y}"
+    return [_row("torch.compile, call after eager module resolution", calls, True)]
+
+
 def check_cuda_graph():
     """Both fast paths captured in a CUDA graph replay to the custom ops' bits."""
     m, n, k = 2112, 8192, 2560
@@ -673,6 +701,7 @@ def main():
     paths += check_plugin_route()
     paths += check_compile()
     paths += check_cold_compile()
+    paths += check_no_recompile_after_resolution()
     paths += check_cuda_graph()
     paths += check_argument_logging()
     summarize("a8w8 eager path checks", paths)

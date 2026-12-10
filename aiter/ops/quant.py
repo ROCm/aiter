@@ -1023,11 +1023,12 @@ def per_token_quant_hip(
 ) -> tuple[Tensor, Tensor]:
     """Dynamic per-token quant of ``x`` to ``quant_dtype``: the quantized
     tensor and its fp32 ``[..., 1]`` scales."""
-    quant = _eager_quant
+    # Read the resolved entries only outside tracing, so compiled code holds no
+    # guard on them and their later eager resolution does not recompile it.
+    quant = None if torch.compiler.is_compiling() else _eager_quant
     if (
         quant
         and scale is None
-        and not torch.compiler.is_compiling()
         and type(quant_dtype) is torch.dtype
         and type(num_rows_factor) is int
         and dynamic_per_token_scaled_quant is _dynamic_per_token_scaled_quant_op
