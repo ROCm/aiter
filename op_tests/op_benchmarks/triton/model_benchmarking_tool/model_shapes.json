@@ -1692,6 +1692,11 @@
                 "N": 248320,
                 "K": 2048,
                 "TP_dim": "N"
+            },
+            {
+                "N": 2048,
+                "K": 4096,
+                "TP_dim": null
             }
         ],
         "moe_op_gemm_a4w4": [
@@ -1763,6 +1768,45 @@
                 "slots": 512,
                 "state_dtype": "fp32",
                 "fp8": false
+            }
+        ],
+        "gated_delta_rule_prefill": [
+            {
+                "comment": "non-fused prefill block, Triton backend",
+                "hk": 16,
+                "dqk": 128,
+                "dv": 128,
+                "ratio": 2
+            }
+        ],
+        "fused_rms_gated_mxfp4_quant": [
+            {
+                "num_heads": 32,
+                "head_dim": 128,
+                "activation": "silu"
+            }
+        ],
+        "causal_conv1d_prefill": [
+            {
+                "k_dim": 2048,
+                "v_dim": 4096
+            }
+        ],
+        "moe_routing": [
+            {
+                "N": 256,
+                "topk": 8,
+                "score_mode": "softmax",
+                "dtype": "bf16"
+            }
+        ],
+        "fused_qk_norm_rope": [
+            {
+                "comment": "Full attention prologue: Q/K GemmaRMSNorm and partial RoPE",
+                "hq": 16,
+                "hkv": 2,
+                "head_dim": 256,
+                "rotary_dim": 64
             }
         ]
     }
