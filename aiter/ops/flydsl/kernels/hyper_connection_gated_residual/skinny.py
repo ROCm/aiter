@@ -40,6 +40,7 @@ from aiter.ops.flydsl.kernels.communication_ops_utils import (
     atomic_add_agent_acq_rel_av_none,
     av_store_b128,
 )
+from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.common import arch_name
 from aiter.ops.flydsl.kernels.tensor_shim import (
     GTensor,
     _run_compiled,
@@ -201,18 +202,30 @@ def _build_down_fused(
             ]
             for i in range_constexpr(iters if combine else 0)
         ]
+        # The RMS sums the raw r2, so (1 + w) goes on one GEMV operand:
+        # x + x * w, or w_dn + w_dn * w when that has fewer vectors per
+        # iteration. Only gfx942 takes the latter; on gfx950 the per-iteration
+        # norm-weight load it needs costs more than the FMAs it saves.
+        affine_w = not fold_w and m_rows >= cols_per_wave and arch_name() == "gfx942"
+        affine_x = not fold_w and not affine_w
         nw_raw = []
         if const_expr(not fold_w):
             nw_g = GTensor(norm_w, T.bf16 if w_bf16 else T.f32, (1, w_len))
             nw_vec = DOWN_VEC if w_bf16 else DOWN_VEC // 2
-            for i in range_constexpr(iters):
+
+            def load_nw(i):
                 base = ks[i] if shared_w else s * stream_dim + ks[i]
-                nw_raw.append(
-                    [
-                        nw_g.load(base + h * nw_vec, vec_size=nw_vec)
-                        for h in range_constexpr(DOWN_VEC // nw_vec)
-                    ]
-                )
+                return [
+                    nw_g.load(base + h * nw_vec, vec_size=nw_vec)
+                    for h in range_constexpr(DOWN_VEC // nw_vec)
+                ]
+
+            # With the affine on w_dn the norm weight is loaded per iteration
+            # instead: in flight with the rest, it takes the multi-row kernel
+            # past 256 VGPRs on gfx942, and grids with more waves than SIMDs
+            # then need a second round.
+            if const_expr(affine_x):
+                nw_raw = [load_nw(i) for i in range_constexpr(iters)]
         rocdl.sched_barrier(0)
 
         gate = [
@@ -227,16 +240,17 @@ def _build_down_fused(
                 fx.Vector(w_raw[i][cc]).to(fx.Float32)
                 for cc in range_constexpr(cols_per_wave)
             ]
-            nwv = None
             if const_expr(not fold_w):
                 nwv = fx.Vector.from_elements(
                     [
                         fx.Vector(part).to(fx.Float32)[e]
-                        for part in nw_raw[i]
+                        for part in (nw_raw[i] if const_expr(affine_x) else load_nw(i))
                         for e in range_constexpr(nw_vec)
                     ],
                     dtype=fx.Float32,
                 )
+                if const_expr(affine_w):
+                    wv = [fmath.fma(w, nwv, w) for w in wv]
             for m in range_constexpr(m_rows):
                 gm = m_base + m
                 off = gm * hidden + s * stream_dim + k
@@ -255,9 +269,7 @@ def _build_down_fused(
                 else:
                     cb = fx.Vector(r_raw[i][m])
                 cf = cb.to(fx.Float32)
-                # The RMS sums the raw r2; only the GEMV sees the affine,
-                # x * (1 + w) formed as x + x * w.
-                xv = cf if const_expr(fold_w) else fmath.fma(cf, nwv, cf)
+                xv = fmath.fma(cf, nwv, cf) if const_expr(affine_x) else cf
                 for h in range_constexpr(2):
                     a, b = h * HALF, (h + 1) * HALF
                     cfh, xvh = cf[a:b], xv[a:b]
