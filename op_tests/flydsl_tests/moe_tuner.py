@@ -5,7 +5,8 @@
 Use --scenario tune [--csv-path input.csv]; tuned parameters are optional.
 Use --tune-from-scratch to build the starting config from CLI workload options.
 SUPPORTED_PARAMS defines the candidates and search order. Change one parameter
-group at a time, optimizing combined GEMM1+GEMM2 latency across input modes.
+group at a time, optimizing GEMM1+GEMM2 latency for uniform random inputs.
+Tuning uses only uniform random data with auto scales for correctness and timing.
 Each trial reuses the benchmark in a fresh subprocess, bounded by --tune-timeout.
 Results: best.csv, summary.json, per-trial logs and failures.json. Failed
 workloads do not stop the remaining rows, but make the command report failure.
@@ -108,20 +109,13 @@ def is_valid(row: dict, model_dim: int, inter_dim: int) -> tuple[bool, str | Non
 
 
 def score(metrics: list[dict]) -> float:
-    """Equal-weight geometric mean of GEMM1+GEMM2 latency across input modes."""
-    if not metrics:
+    """GEMM1+GEMM2 latency of the single random-input correctness check."""
+    if len(metrics) != 1 or not metrics[0].get("pass"):
         return math.inf
-    totals = []
-    for current in metrics:
-        if not current.get("pass"):
-            return math.inf
-        times = [current.get(f"gemm{stage}_us") for stage in (1, 2)]
-        if any(
-            value is None or not math.isfinite(value) or value <= 0 for value in times
-        ):
-            return math.inf
-        totals.append(sum(times))
-    return math.exp(sum(math.log(value) for value in totals) / len(totals))
+    times = [metrics[0].get(f"gemm{stage}_us") for stage in (1, 2)]
+    if any(value is None or not math.isfinite(value) or value <= 0 for value in times):
+        return math.inf
+    return sum(times)
 
 
 def greedy_search(
@@ -419,18 +413,22 @@ def _prepare_output(args) -> Path:
 def run_all(args, cases=None) -> None:
     """Tune the requested local workloads and save logs, metrics and winning CSV.
 
-    Uses the caller's Python environment, routing and initialization settings.
+    Uses the caller's Python environment and routing, with random inputs only.
     Invalid candidates are recorded, never selected. Production CSVs are not
     modified. The outer benchmark command should be launched under gpu-lock.
     """
     from aiter.ops.flydsl import grouped_moe_gfx1250
 
+    args.data_init = ["uniform"]
+    args.scale_init = ["auto"]
+    args.init_pairs = [("uniform", "auto")]
     timeout = _validate_tuning_setup(args)
     output = _prepare_output(args)
     winning_rows, summary, failures = [], [], []
     if cases is None:
         cases = ((args, tokens, None) for tokens in args.tokens)
     for index, (case, tokens, source_row) in enumerate(cases):
+        case.init_pairs = args.init_pairs
         if source_row is None:
             baseline = _baseline(case, tokens)
         else:

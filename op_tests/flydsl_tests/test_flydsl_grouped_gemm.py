@@ -1817,7 +1817,8 @@ def main() -> None:
         "correctness only. kernel: time the gemm1 and gemm2 kernels in "
         "isolation (loop each launch alone). csv: sweep every setting in "
         "--csv-path (one run_moe case per row). tune: greedy search for each "
-        "workload; tuned CSV parameters are optional.",
+        "workload using uniform random data and auto scales only; "
+        "tuned CSV parameters are optional.",
     )
     parser.add_argument(
         "--csv-path",
