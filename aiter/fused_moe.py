@@ -4264,6 +4264,7 @@ def get_2stage_cfgs(
     if blockscale_impl_row:
         from aiter.ops.flydsl.fused_moe_gfx942 import (
             BLOCK_SCALE_SORTED_CONFIG,
+            config_runs,
             row_config,
         )
 
@@ -4279,6 +4280,17 @@ def get_2stage_cfgs(
             and blockscale_ck_cfg is not None
             and row_config(cfg_name1).BLOCK_M > blockscale_ck_cfg["block_m"] == 16
             and model_dim % 512 == 0
+            # The 16-row pipeline has its own shape limits (e.g. inter_dim
+            # divisible by 256): keep the row where it cannot run the call.
+            and config_runs(
+                BLOCK_SCALE_SORTED_CONFIG,
+                token,
+                model_dim,
+                inter_dim,
+                expert,
+                topk,
+                QuantType.per_1x128,
+            )
         ):
             # The row's tile was tuned for its token count, but the count of
             # live rows is a device value the host cannot read: with few of

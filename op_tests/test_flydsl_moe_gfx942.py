@@ -524,27 +524,13 @@ def test_num_local_tokens_dispatch():
         assert kernel(v41, 1, limit, True) is None
 
 
-# The cu_num=80 per_1x128 FlyDSL rows, which the shipped tables no longer
-# name: on 80 CUs their non-atomic Down stages every route in a buffer that
-# needs about 6x the memory of the CK pair (1.3 GiB per call at 8192 tokens of
-# DeepSeek-V3 TP8), so those shapes run the CK pair again. The dispatch of a
-# block-scale FlyDSL row is still tested on these rows.
-BLOCK_SCALE_ROWS = [
-    str(Path(__file__).with_name("flydsl_moe_gfx942_cu80_rows") / name)
-    for name in ("tuned_fmoe_cu80_per_1x128.csv", "ds_v3_cu80_per_1x128.csv")
-]
-
-
 def block_scale_dispatch(
     token, shape, activation, doweight_stage1, cu_num=80, **options
 ):
-    """What get_2stage_cfgs resolves for a per_1x128 call at ``cu_num`` CUs
-    (80 by default): of the cu_num=80 FlyDSL block-scale rows
-    (BLOCK_SCALE_ROWS) at 80 CUs, else of the shipped tuned tables. The FlyDSL
-    config string, or (CK stage-1 kernel, CK stage-2 kernel, block_m)."""
+    """What get_2stage_cfgs resolves for a per_1x128 call of the shipped tuned
+    tables at ``cu_num`` CUs (80 by default): the FlyDSL config string, or (CK
+    stage-1 kernel, CK stage-2 kernel, block_m)."""
     env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
-    if cu_num == 80:
-        env["AITER_CONFIG_FMOE"] = os.pathsep.join(BLOCK_SCALE_ROWS)
     with patch.dict(os.environ, env, clear=True), patch(
         "aiter.fused_moe.cfg_2stages", None
     ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
@@ -2218,19 +2204,80 @@ def test_zero_tokens():
     }
     for name in ("hidden_states", "topk_weight", "topk_ids"):
         kwargs[name] = kwargs[name][:0]
-    with patch("aiter.fused_moe.get_cu_num", return_value=304):
+    assert isinstance(
+        block_scale_dispatch(
+            1, (6144, 256, 257, 9), ActivationType.Silu, False, cu_num=304
+        ),
+        str,
+    )
+    import aiter.fused_moe as fused_moe_module
+
+    resolved = []
+    real_resolve = fused_moe_module.resolve_fused_moe_impl
+
+    def resolve(name):
+        resolved.append(name)
+        return real_resolve(name)
+
+    # The shipped tables only, as block_scale_dispatch reads them.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("AITER_CONFIG_FMOE", "AITER_MOEV2")
+    }
+    with patch.dict(os.environ, env, clear=True), patch(
+        "aiter.fused_moe.cfg_2stages", None
+    ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
+        "aiter.fused_moe.get_cu_num", return_value=304
+    ), patch(
+        "aiter.fused_moe.resolve_fused_moe_impl", resolve
+    ):
+        AITER_CONFIGS.get_config_file.cache_clear()
         get_2stage_cfgs.cache_clear()
         try:
-            assert isinstance(
-                block_scale_dispatch(
-                    1, (6144, 256, 257, 9), ActivationType.Silu, False, cu_num=304
-                ),
-                str,
-            )
             out = fused_moe(**kwargs)
         finally:
+            AITER_CONFIGS.get_config_file.cache_clear()
             get_2stage_cfgs.cache_clear()
     assert out.shape == (0, 6144), out.shape
+    assert any(IMPL in name for name in resolved), resolved
+
+
+def test_no_limit_values_share_a_kernel():
+    """SiLU swiglu_limit 0 (vLLM's "no limit"), inf and None run the same
+    kernels: only a finite positive bound clamps, and AOT prebuilds the
+    unclamped ones. SwiGLU keeps inf (its only way to turn the clamp off)."""
+    config = "16_256_256_True:atomic:0:nt"
+    request, reference, _ = make_case(
+        64, 6144, 256, 257, 9, "per_1x128", "silu", "random", True
+    )
+    impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+    impl(request)
+    compiled = fused_moe_gfx942._get_compiled_kernel.cache_info().currsize
+    for limit in (0.0, float("inf")):
+        output = impl(dataclasses.replace(request, swiglu_limit=limit))
+        check_output(reference, output, f"{config} swiglu_limit={limit}")
+    assert fused_moe_gfx942._get_compiled_kernel.cache_info().currsize == compiled
+    # SwiGLU clamps at 7 unless the limit is inf: only 0 folds into None.
+    key = fused_moe_gfx942._kernel_swiglu_limit
+    assert key("swiglu", float("inf")) == float("inf")
+    assert key("swiglu", 0.0) is None and key("swiglu", 5.0) == 5.0
+    assert key("silu", float("inf")) is None and key("silu", 5.0) == 5.0
+    assert key("gelu", 5.0) is None
+
+
+def test_block_scale_shape_limits():
+    """The block-scaled batch-1 Down runs one wave per route (at most 16), and
+    the 16-row pipeline needs inter_dim divisible by 256: config_runs says no
+    instead of a launch failure or a plan error at call time."""
+    from aiter.ops.flydsl.fused_moe_gfx942 import BLOCK_SCALE_SORTED_CONFIG, config_runs
+
+    per_1x128 = QuantType.per_1x128
+    batch1 = "16_16_16_False:default:0"
+    assert config_runs(batch1, 1, 4096, 128, 64, 16, per_1x128)
+    assert not config_runs(batch1, 1, 4096, 128, 64, 17, per_1x128)
+    assert config_runs(BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 256, 256, 8, per_1x128)
+    assert not config_runs(BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 384, 256, 8, per_1x128)
 
 
 def main():
@@ -2265,6 +2312,8 @@ def main():
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
     test_zero_tokens()
+    test_no_limit_values_share_a_kernel()
+    test_block_scale_shape_limits()
     summarize(
         "Compact task table",
         [
