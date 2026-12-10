@@ -30,6 +30,10 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 | `K`      | int    | Inner dimension K. |
 | `TP_dim` | string \| null | `"N"`, `"K"`, or `null`. |
 
+DeepSeek-V4's `wq_a` and `wkv` are one fused GEMM (`wqkv_a`). It has
+N = `q_lora_rank` + `head_dim`. vLLM does this too. Do not list the two
+GEMMs again as separate shapes.
+
 The DeepSeek-V4 compressor GEMM is BF16 (`gemm_a16w16`). N = 2 x `coff` x
 `head_dim`, where `coff` is 2 for compress ratio 4 and 1 otherwise. On ROCm,
 vLLM runs the CSA compressor and the indexer compressor as one GEMM
