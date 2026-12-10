@@ -61,6 +61,21 @@ __device__ __forceinline__ T move_dpp(const T& input)
     });
 }
 
+// Keep the cross-lane steps that produced `input` ahead of any branch that
+// follows. The ROCm 7.1 compiler can sink the last steps of a reduction (the
+// row_xmask:15 DPP and the permlanex16) into a branch that only some lanes take,
+// such as `if(lane_id == wave_size - 1)` or `if(threadIdx.x == 0)`; those lanes
+// then read lanes that are inactive there and combine partial values. The empty
+// asm emits no instruction, and the compiler cannot move it into a branch.
+template <typename T>
+__device__ __forceinline__ T pin(const T& input)
+{
+    return word_wise(input, [](int v) -> int {
+        asm volatile("" : "+v"(v));
+        return v;
+    });
+}
+
 // Broadcast/read input from src_lane within a logical warp of the given width.
 // width must be a power of 2 and no larger than the wavefront size.
 template <typename T>
@@ -313,6 +328,8 @@ __device__ constexpr T wave_reduce(T local, F reduce_op)
         local = aiter_dpp::shuffle(local, WarpSize - 1, WarpSize);
         // local = thread_broadcast<T, WarpSize, WarpSize>(local, WarpSize - 1);
     }
+#else
+    local = aiter_dpp::pin(local);
 #endif
     return local;
 }
@@ -380,6 +397,8 @@ __device__ constexpr T multithread_reduce(T data, F reduce_op, int thread_num)
             // data = thread_broadcast<T, 64, WarpSize>(data, thread_num - 1);
         }
     }
+#else
+    data = aiter_dpp::pin(data);
 #endif
     return data;
 }
