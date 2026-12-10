@@ -157,6 +157,7 @@ def _launch_gemm_impl(
     prefetch: Constexpr[int] = 1,
     b_nt: Constexpr[bool] = False,
     l2_reduce: Constexpr[bool] = False,
+    b_ahead: Constexpr[bool] = False,
 ):
     BM, BN, BK = tile_m, tile_n, tile_k
     assert a_scale_block in ("1x32", "1x128"), f"a_scale_block {a_scale_block}"
@@ -328,7 +329,28 @@ def _launch_gemm_impl(
 
     PF = int(prefetch)
     _pf = PF > 1
-    assert _pf or not b_nt, "b_nt: the prefetch pipeline's B loads only"
+    # _nt without _pf: the plain loop of an MXFP4 GEMM with pre-shuffled scales.
+    _plain_nt = (
+        (a_dtype, b_dtype) == ("fp4", "fp4")
+        and (a_scale_layout, b_scale_layout) == ("mfma_tile", "mfma_tile")
+        and batch == 1
+        and k_batch == 1
+    )
+    assert _pf or not b_nt or _plain_nt, (
+        "b_nt: the prefetch pipeline's B loads, or the plain fp4 / fp4 loop "
+        "with mfma_tile scales and no split-K"
+    )
+    # b_ahead (_la): the plain MXFP4 loop with B and the scales one K tile ahead
+    # in loop-carried registers. A scale word is one K tile (tile_k 256).
+    _b_ahead = bool(b_ahead)
+    if const_expr(_b_ahead):
+        assert (
+            _plain_nt and not _pf and not _row_any
+        ), "b_ahead: the plain fp4 / fp4 loop with mfma_tile scales, no split-K"
+        assert (a_scale_block, b_scale_block) == ("1x32", "1x32"), "b_ahead: 1x32"
+        assert tiles_per_chunk == 1, "b_ahead: tile_k 256 (one scale word a K tile)"
+        LA_LOADS = num_acc_n * k_halves + m_pairs + n_pairs
+        assert LA_LOADS <= 63, f"b_ahead: vmcnt {LA_LOADS}"
     if const_expr(_pf):
         assert _pa and _pb, "prefetch: row-layout 1x32 A and 1x32 / 32x32 B scales"
         assert (a_dtype, b_dtype) == ("fp8", "fp8") and batch == 1, "prefetch: a8w8"
@@ -451,6 +473,8 @@ def _launch_gemm_impl(
         _kname += f"_pf{PF}"
     if b_nt:
         _kname += "_nt"
+    if _b_ahead:
+        _kname += "_la"
     if fused_l2:
         _kname += "_l2"
 
@@ -726,7 +750,8 @@ def _launch_gemm_impl(
             for ni in range_constexpr(num_acc_n)
         ]
         # b_nt (_nt): B streamed non-temporal (cache policy bit 1),
-        # kernels: a shape with a single M tile reads each B tile once.
+        # kernels: a shape with a single M tile reads each B tile once. Without
+        # _pf (fp4 / fp4, mfma_tile scales) the plain loop's B loads take it.
         b_copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(2 if b_nt else 0), 32)
         bs_copy = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
 
@@ -1299,6 +1324,18 @@ def _launch_gemm_impl(
             # tile iv. K-tile indices are ABSOLUTE (kt0-based) so split-K addresses its own K
             # range; the loop trips k_tiles_local times and the ping-pong parity tracks the local
             # iteration (iv), not the absolute tile.
+            if const_expr(_b_ahead):
+                # _la: B and the scale words of the first K tile, carried into
+                # the loop next to the accumulators.
+                _bv0 = load_b(kt0)
+                _sa0, _sb0 = load_sc(kt0)
+                _n_b, _n_sa = len(_bv0), len(_sa0)
+                accs_init = (
+                    accs_init
+                    + [t.load().ir_value() for t in _bv0]
+                    + [v.ir_value() for v in _sa0]
+                    + [v.ir_value() for v in _sb0]
+                )
             dma_a_to_lds(kt0, fx.Int32(0))
             if const_expr(_panel_any):
                 for j in range_constexpr(SC_C):
@@ -1311,6 +1348,17 @@ def _launch_gemm_impl(
                 fx.Index(0), fx.Index(k_tiles_local), fx.Index(1), init=accs_init
             ):
                 accs = list(state)
+                if const_expr(_b_ahead):
+                    _st = accs
+                    accs = _st[:n_acc]
+                    bv_c = []
+                    for _v in _st[n_acc : n_acc + _n_b]:
+                        _t = fx.make_rmem_tensor(4, Int32)
+                        _t.store(Vec(_v))
+                        bv_c.append(_t)
+                    _o = n_acc + _n_b
+                    sa_c = [fx.Int32(_v) for _v in _st[_o : _o + _n_sa]]
+                    sb_c = [fx.Int32(_v) for _v in _st[_o + _n_sa :]]
                 ivi = fx.Int32(iv)
                 cur = ivi % 2
                 nxt = (ivi + 1) % 2
@@ -1335,6 +1383,31 @@ def _launch_gemm_impl(
                 if const_expr(_rc_b):
                     sb_r = load_sb_raw(kt)
                 av = read_a(cur)
+                if const_expr(_b_ahead):
+                    # The A DMA of tile kt + 1 first, then its B and scale loads,
+                    # then the MFMAs of tile kt on the registers the last
+                    # iteration loaded. vmcnt counts in issue order: the closing
+                    # wait drains the DMA only and leaves B / scales in flight
+                    # across the barrier. The fences keep that issue order (the
+                    # scheduler otherwise moves the DMA behind the B loads and
+                    # the wait no longer covers it).
+                    rocdl.sched_barrier(0)
+                    dma_a_to_lds(pf_kt, nxt)
+                    rocdl.sched_barrier(0)
+                    bv_n = load_b(pf_kt)
+                    sa_n, sb_n = load_sc(pf_kt)
+                    rocdl.sched_barrier(0)
+                    accs = compute(accs, av, bv_c, sa_c, sb_c, None)
+                    rocdl.sched_barrier(0)
+                    rocdl.s_waitcnt(vmcnt=LA_LOADS, lgkmcnt=0)
+                    gpu.barrier()
+                    results = yield (
+                        accs
+                        + [t.load().ir_value() for t in bv_n]
+                        + [v.ir_value() for v in sa_n]
+                        + [v.ir_value() for v in sb_n]
+                    )
+                    continue
                 bv = load_b(kt)
                 if const_expr(_rc_a):
                     sa_r = pack_sa_col(sa_col_raw)
@@ -1359,6 +1432,8 @@ def _launch_gemm_impl(
             # A single loop-carried accumulator is returned directly rather than as
             # a one-element tuple by the SCF builder.
             accs = [results] if n_acc == 1 else results
+            if const_expr(_b_ahead):
+                accs = list(results)[:n_acc]
 
         # Epilogue via fx.copy: a lane owns 4 rows per (mi,ni) accm (row
         # m*16+(l//16)*4+ii, col base+l%16), c_stride apart. The single-row
@@ -1797,6 +1872,7 @@ def launch_gemm(
     prefetch: Constexpr[int] = 1,
     b_nt: Constexpr[bool] = False,
     l2_reduce: Constexpr[bool] = False,
+    b_ahead: Constexpr[bool] = False,
 ):
     """Launch the established non-fused GEMM ABI used by existing configs."""
     _launch_gemm_impl(
@@ -1837,6 +1913,7 @@ def launch_gemm(
         prefetch,
         b_nt,
         l2_reduce,
+        b_ahead,
     )
 
 
@@ -1879,6 +1956,7 @@ def launch_gemm_fused(
     prefetch: Constexpr[int] = 1,
     b_nt: Constexpr[bool] = False,
     l2_reduce: Constexpr[bool] = False,
+    b_ahead: Constexpr[bool] = False,
 ):
     """Launch the M<=16 split-K GEMM with its fused reduction arguments."""
     _launch_gemm_impl(
@@ -1919,6 +1997,7 @@ def launch_gemm_fused(
         prefetch,
         b_nt,
         l2_reduce,
+        b_ahead,
     )
 
 

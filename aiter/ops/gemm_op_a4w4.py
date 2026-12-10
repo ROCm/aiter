@@ -348,9 +348,10 @@ def gemm_a4w4_fake(
 
 
 # (kernelName, N, K // 2, output dtype, device) -> (launch_recorded, launch
-# handle) of the FlyDSL calls _gemm_a4w4_preshuffle has served: a small-M GEMM
-# is host bound, so a call like one of them skips the name parsing, the
-# shape-fit checks and the wrapper.
+# handle, largest M) of the FlyDSL calls _gemm_a4w4_preshuffle has served: a
+# small-M GEMM is host bound, so a call like one of them skips the name parsing,
+# the shape-fit checks and the wrapper. The largest M is None but for a kernel
+# whose shape fit depends on M (_nt: a single M tile), which relaunches up to it.
 _A4W4_FLYDSL_LAUNCHES: dict = {}
 
 
@@ -412,7 +413,9 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
         )
         if known is not None:
             m, n = A.numel() // A.shape[-1], B.shape[0]
-            if _a4w4_flydsl_relaunch(known, A, B, A_scale, B_scale, out, m, n):
+            if (known[2] is None or m <= known[2]) and _a4w4_flydsl_relaunch(
+                known, A, B, A_scale, B_scale, out, m, n
+            ):
                 result = out if out.shape[0] == m else out[:m]
                 return result if A.dim() == 2 else result.view(*A.shape[:-1], n)
     name = str(kernel_name)
@@ -511,6 +514,7 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
             _A4W4_FLYDSL_LAUNCHES[kernel_name, n, k // 2, out.dtype, A.device] = (
                 launch_recorded,
                 record[0],
+                params["tile_m"] if params["b_nt"] else None,
             )
     return out[:m].view(*A.shape[:-1], n)
 

@@ -242,6 +242,7 @@ def flydsl_mxscale_preshuffle_gemm(
     fused_split_k: bool = False,
     prefetch: bool | int = False,
     b_nt: bool = False,
+    b_ahead: bool = False,
     l2_reduce: bool | None = None,
     launch_record: list | None = None,
 ) -> torch.Tensor:
@@ -414,9 +415,35 @@ def flydsl_mxscale_preshuffle_gemm(
             )
     else:
         depth = max(1, int(prefetch))
-    if b_nt and depth < 2:
-        raise ValueError("b_nt streams the prefetch pipeline's B: needs prefetch")
-    pf_tail = (depth, bool(b_nt)) if depth > 1 else ()
+    # _nt without prefetch: the plain loop of an MXFP4 GEMM with pre-shuffled
+    # scales reads B non-temporal (launch_gemm's prefetch = 1, b_nt Constexprs).
+    plain_nt = bool(b_nt) and depth < 2
+    if plain_nt and not (
+        (a_dtype, b_dtype) == ("fp4", "fp4")
+        and layouts == ("mfma_tile", "mfma_tile")
+        and split_k == 1
+    ):
+        raise ValueError(
+            "b_nt streams the prefetch pipeline's B, or the B of an fp4 / fp4 "
+            "GEMM with mfma_tile scales and no split-K"
+        )
+    pf_tail = (depth, bool(b_nt)) if depth > 1 or plain_nt else ()
+    # _la: the plain MXFP4 loop with B and the scales one K tile ahead
+    # (launch_gemm's last Constexpr, after prefetch = 1, b_nt, l2_reduce).
+    if b_ahead:
+        if not (
+            (a_dtype, b_dtype) == ("fp4", "fp4")
+            and layouts == ("mfma_tile", "mfma_tile")
+            and (a_scale_block, b_scale_block) == ("1x32", "1x32")
+            and split_k == 1
+            and depth == 1
+            and int(tile_k) == 256
+        ):
+            raise ValueError(
+                "b_ahead loads B one K tile ahead in the plain loop of an fp4 / "
+                "fp4 GEMM with mfma_tile 1x32 scales, tile_k 256 and no split-K"
+            )
+        pf_tail = (1, bool(b_nt), False, True)
     # Build each runtime pointer wrapper once per op.  The fused ABI carries two
     # additional pointer slots; re-wrapping Out (or the split workspace) for
     # those aliases measurably increases launch gaps on very short decode GEMMs.
@@ -429,7 +456,7 @@ def flydsl_mxscale_preshuffle_gemm(
     if split_k == 1:
         constexprs = (*spec, False, *pf_tail)
         launcher = _gemm_launcher.lazy(constexprs)
-        if launch_record is not None and int(tile_m) != 16 and not pf_tail:
+        if launch_record is not None and int(tile_m) != 16 and depth == 1:
             launch_record.append(launcher)
         _run_compiled(
             launcher,
@@ -701,6 +728,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
         fused_split_k=p["fused_split_k"],
         prefetch=p["prefetch"],
         b_nt=p["b_nt"],
+        b_ahead=p["b_ahead"],
         **dict(scales),
     )
 

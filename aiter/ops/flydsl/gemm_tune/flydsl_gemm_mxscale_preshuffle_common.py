@@ -46,6 +46,16 @@ _EXTRA_TILE_M = (192,)
 KERNEL_ID_BASE_FSK = 2_000_000
 KERNEL_ID_BASE_PF = 4_000_000
 KERNEL_ID_BASE_PF_NT = 5_000_000
+# The fp4 / fp4 tiles again with B streamed non-temporal by the plain loop (_nt
+# without _pf), appended past the 4-wave range (6M).
+KERNEL_ID_BASE_NT = 7_000_000
+# A plain-loop _nt kernel fits a shape whose B (N x K / 2 bytes of fp4 codes) is
+# read once (a single M tile) and is far larger than the L2 caches.
+_NT_MIN_B_BYTES = 256 << 20
+# The fp4 / fp4 tile_k 256 tiles again with B and the scales loaded one K tile
+# ahead by the plain loop (_la), and those of them with B non-temporal (_nt_la).
+KERNEL_ID_BASE_LA = 8_000_000
+KERNEL_ID_BASE_NT_LA = 9_000_000
 _PF_TILE_M_MAX = 192
 _PF_MAX_DEPTH = 8
 _PF_MID_TILE_M = 96
@@ -113,6 +123,7 @@ def make_kernel_name(
     fused_split_k: bool = False,
     prefetch: bool = False,
     b_nt: bool = False,
+    b_ahead: bool = False,
 ) -> str:
     """The one place the mxpsh kernelName is spelled.
 
@@ -127,7 +138,9 @@ def make_kernel_name(
     each tile's last-arriving block (fused_split_k, 1x32 row scales) instead of
     by a separate reduce launch; it is part of the CSV grammar. So are `_pf`, the
     prefetch pipeline (its depth derived by `prefetch_depth`, not named), and
-    `_nt` after it, B streamed non-temporal.
+    `_nt` after it, B streamed non-temporal. `_nt` without `_pf` is the plain
+    loop of an fp4 / fp4 kernel with its B loads non-temporal. `_la`, last, is
+    that plain loop with B and the scales loaded one K tile ahead.
     """
     a, b, o = _DTYPE_SHORT[a_dtype], _DTYPE_SHORT[b_dtype], _DTYPE_SHORT[out_dtype]
     name = (
@@ -135,6 +148,7 @@ def make_kernel_name(
         f"_{a}_{b}_{o}_w{waves_per_eu}_x{xcd_swizzle}_sk{split_k}"
         f"{'_fsk' if fused_split_k else ''}"
         f"{'_pf' if prefetch else ''}{'_nt' if b_nt else ''}"
+        f"{'_la' if b_ahead else ''}"
     )
     return name if blockscale == "none" else f"{name}_bs{blockscale}"
 
@@ -154,7 +168,8 @@ class kernelInstance:
     split_k: int = 1  # 1=no split-K, >1=K-batch (partials reduced in fp32)
     fused_split_k: bool = False  # split-K reduced in-kernel (1x32 row scales)
     prefetch: bool = False  # prefetch pipeline (a8w8 row scales), _pf
-    b_nt: bool = False  # B streamed non-temporal (prefetch only), _nt
+    b_nt: bool = False  # B streamed non-temporal (prefetch, or plain fp4/fp4), _nt
+    b_ahead: bool = False  # B / scales one K tile ahead (plain fp4/fp4), _la
 
     @property
     def name(self) -> str:
@@ -171,12 +186,13 @@ class kernelInstance:
             fused_split_k=self.fused_split_k,
             prefetch=self.prefetch,
             b_nt=self.b_nt,
+            b_ahead=self.b_ahead,
         )
 
 
 _NAME_RE = re.compile(
     r"^flydsl_mxpsh_(\d+)x(\d+)x(\d+)_([A-Z0-9]+)_([A-Z0-9]+)_([A-Z0-9]+)_w(\d+)"
-    r"(?:_x(\d+))?(?:_sk(\d+))?(_fsk)?(_pf)?(_nt)?$"
+    r"(?:_x(\d+))?(?:_sk(\d+))?(_fsk)?(_pf)?(_nt)?(_la)?$"
 )
 
 
@@ -185,12 +201,12 @@ def parse_kernel_name(name: str):
 
     The _x{xcd} and _sk{split_k} suffixes are optional (older names without them
     default to xcd_swizzle=0 / split_k=1); a trailing _fsk sets fused_split_k,
-    then _pf prefetch and _nt b_nt.
+    then _pf prefetch, _nt b_nt and _la b_ahead.
     """
     m = _NAME_RE.match(name.strip())
     if not m:
         return None
-    tm, tn, tk, a, b, o, wpe, xcd, sk, fsk, pf, nt = m.groups()
+    tm, tn, tk, a, b, o, wpe, xcd, sk, fsk, pf, nt, la = m.groups()
     return {
         "tile_m": int(tm),
         "tile_n": int(tn),
@@ -204,6 +220,7 @@ def parse_kernel_name(name: str):
         "fused_split_k": fsk is not None,
         "prefetch": pf is not None,
         "b_nt": nt is not None,
+        "b_ahead": la is not None,
     }
 
 
@@ -332,8 +349,28 @@ def instance_valid(ki: kernelInstance) -> bool:
         ki.tile_m, ki.tile_n
     ):
         return False  # unschedulable occupancy hint -- see _estimate_max_wpe
-    if ki.b_nt and not ki.prefetch:
-        return False  # B is streamed non-temporal by the prefetch pipeline only
+    if (
+        ki.b_nt
+        and not ki.prefetch
+        and not (
+            (ki.a_dtype, ki.b_dtype) == ("fp4", "fp4")
+            and ki.split_k == 1
+            and not ki.fused_split_k
+        )
+    ):
+        # B is streamed non-temporal by the prefetch pipeline, or by the plain
+        # loop of an fp4 / fp4 kernel without split-K.
+        return False
+    if ki.b_ahead and not (
+        (ki.a_dtype, ki.b_dtype) == ("fp4", "fp4")
+        and ki.tile_k == 256
+        and ki.split_k == 1
+        and not ki.fused_split_k
+        and not ki.prefetch
+    ):
+        # B and the scales are loaded one K tile ahead by the plain loop of an
+        # fp4 / fp4 kernel only; a scale word must be one K tile (tile_k 256).
+        return False
     if ki.prefetch and (
         (ki.a_dtype, ki.b_dtype) != ("fp8", "fp8") or ki.tile_m > _PF_TILE_M_MAX
     ):
@@ -401,6 +438,25 @@ def fits_shape(
         # then, and only then -- several M tiles reuse it through L2.
         if ki.b_nt != (M <= ki.tile_m):
             return False
+    # Plain-loop _nt (fp4 / fp4, pre-shuffled scales): only where B is read
+    # once (a single M tile) and far above L2 -- several M tiles reuse B
+    # through L2 and lose with a non-temporal B.
+    if (
+        ki.b_nt
+        and not ki.prefetch
+        and (
+            (a_scale_layout, b_scale_layout) != ("mfma_tile", "mfma_tile")
+            or M > ki.tile_m
+            or N * K // 2 < _NT_MIN_B_BYTES
+        )
+    ):
+        return False
+    # _la carries pre-shuffled 1x32 scale words in registers.
+    if ki.b_ahead and (
+        (a_scale_layout, b_scale_layout) != ("mfma_tile", "mfma_tile")
+        or (a_scale_block, b_scale_block) != ("1x32", "1x32")
+    ):
+        return False
     if (
         "row" in (a_scale_layout, b_scale_layout)
         and estimated_lds_bytes(
@@ -493,6 +549,17 @@ def _build_kernels_list():
             fsk_off = 500_000 if ki.fused_split_k else 0  # below each base + 500k
             out[KERNEL_ID_BASE_PF + fsk_off + j] = pf
             out[KERNEL_ID_BASE_PF_NT + fsk_off + j] = replace(pf, b_nt=True)
+    for i, ki in list(out.items()):
+        nt = replace(ki, b_nt=True)
+        if not ki.prefetch and not ki.b_nt and instance_valid(nt):
+            out[KERNEL_ID_BASE_NT + i] = nt
+    for i, ki in list(out.items()):
+        la = replace(ki, b_ahead=True)
+        if not ki.prefetch and instance_valid(la):
+            if ki.b_nt:
+                out[KERNEL_ID_BASE_NT_LA + i - KERNEL_ID_BASE_NT] = la
+            else:
+                out[KERNEL_ID_BASE_LA + i] = la
     return out
 
 
@@ -607,7 +674,7 @@ from aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave import (
 
 # Ids past the 8-wave ones; dispatch is by kernelName prefix, the base only keeps the
 # CSV rows unambiguous. Disjoint from the other pipelines' ranges (1M 8-wave, 2M
-# ``_fsk``, 3M bmm, 4M / 5M ``_pf`` / ``_pf_nt``): the tuner names a result by the first
+# ``_fsk``, 3M bmm, 4M / 5M ``_pf`` / ``_pf_nt``, 7M ``_nt``, 8M / 9M ``_la`` / ``_nt_la``): the tuner names a result by the first
 # pipeline that holds its id.
 KERNEL_ID_BASE_4WAVE = 6_000_000
 
