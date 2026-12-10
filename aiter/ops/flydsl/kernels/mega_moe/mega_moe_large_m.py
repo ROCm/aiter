@@ -3472,9 +3472,9 @@ def compile_mega_moe_stage1(
     v41_shared: int = 0, v41_shared_plan: tuple = (), w1_gate_up_separated: bool = False,
     act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
 ):
-    # act: the GEMM1 epilogue's gated activation, SiLU or SiTUv2 (Kimi-K3) with compile-time situ_beta /
-    # situ_linear_beta (SiluQuantEpilogue).
-    assert act in ("silu", "situv2") and (act == "situv2" or (situ_beta, situ_linear_beta) == (1.0, 1.0))
+    # act: the GEMM1 epilogue's gated activation (gemm_util.gated_act_f32), SiLU, SwiGLU-OAI or SiTUv2 (Kimi-K3)
+    # with compile-time situ_beta / situ_linear_beta (SiluQuantEpilogue), clamped at swiglu_limit.
+    assert act in ("silu", "swigluoai", "situv2") and (act == "situv2" or (situ_beta, situ_linear_beta) == (1.0, 1.0))
     # fused_stage2 / fused_combine are hashable (key, value) specs and part of the compile key.
     # v41_shared (1 or 2, with shared_add; FusedStage1Knobs.shared_fused): the kernel computes the shared expert of
     # this rank's rows itself, with v41_shared_expert's tiles at GEMM1 K split v41_shared (a workgroup a unit),
@@ -3918,6 +3918,7 @@ def compile_mega_moe_stage1(
         f"_pc{payload_chunk_rows}"
         f"{f'_pmb{payload_min_blocks}' if payload_min_blocks else ''}"
         f"{swiglu_suffix}"
+        f"{'' if act in ('silu', 'situv2') else f'_{act}'}"
         f"{situv2_name_suffix(situ_beta, situ_linear_beta) if act == 'situv2' else ''}"
         f"_s2bm{S2_BM}bn{S2_BN}nw{S2_NW}c{G2_CHUNK}_{S2_KEY}_combu{C_U}"
         f"{'_afp4' if a_fp4 else ''}"
