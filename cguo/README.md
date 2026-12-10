@@ -7,13 +7,13 @@
 
 | 文件 | 作用 |
 |---|---|
-| `naive_grouped_gemm_mxfp4.py` | naive kernel：`build_naive_grouped_gemm`（编译期配置）、`preshuffle_weights`（权重转线上布局）、`interleave_gate_up`（w1 的 gate / up 按 16 行配对）、`naive_grouped_gemm_mxfp4`（host 入口；A 和 A scale 都按行排（`[M, K/32]`，第 4 步起）；`silu_mxfp4` 时 epilogue 做 SiLU·mul + MXFP4，见 `MEGAMOE_GFX1250.md`「第 2 步」；`scatter` 时 epilogue 乘路由权重，用 TDM gather-store 把每行直接写进源 rank 的 `comb` 槽，见 `NAIVE_ALIGN_PLAN.md`「5a / 5b」） |
+| `naive_grouped_gemm_mxfp4.py` | naive kernel：`build_naive_grouped_gemm`（编译期配置）、`preshuffle_weights`（权重转线上布局）、`interleave_gate_up`（w1 的 gate / up 按 16 行配对）、`naive_grouped_gemm_mxfp4`（host 入口；A 和 A scale 都按行排（`[M, K/32]`，第 4 步起）；`silu_mxfp4` 时 epilogue 做 SiLU·mul + MXFP4，见 `MEGAMOE_GFX1250.md`「第 2 步」；`scatter` 时 epilogue 乘路由权重，用 TDM gather-store 把每行直接写进源 rank 的 `comb` 槽，见 `NAIVE_ALIGN_PLAN.md`「5a / 5b」；第 4 步的 `wait`（每个 M tile 先等 flag）、`produce`（前几个 WG 跑生产者）、`expert_shift`（psum 按旋转后的专家顺序），见下面「naive MegaMoE 第 4 步」） |
 | `test_naive_grouped_gemm.py` | 正确性：和 torch fp32 参考对比，并检查专家之间的 padding 行没有被写 |
 | `bench_vs_prod.py` | 和线上 kernel 对比速度：dsv41 Flash TP4 a4w4，按 `dsv41_flash_tuned_grouped_fmoe.csv` 的 tile / wave / num_buffers 配置 |
 | `naive_mega_moe.py`、`bench_naive_mega_moe.py`、`test_naive_mega_moe.py` | 在这个 kernel 上搭的 MegaMoE（EP4 端到端），见 `MEGAMOE_GFX1250.md`「naive MegaMoE」 |
 | `naive_moe_route.py`、`test_naive_moe_route.py` | naive MegaMoE 第 1 步：路由映射 + A 搬运的 3 个 kernel（gather 顺带写 GEMM2 的 row map：每行的目标 TDM 行和权重）和它们的单卡测试 |
 | `naive_moe_p2p.py`、`test_naive_moe_p2p.py` | naive MegaMoE 第 3 / 5 步：替换 mori 的推的 dispatch、barrier、对端地址表，`comb` 的 TDM 行几何（`comb_scatter`），一个 kernel 的 combine（发 ready、只等去过的 rank、本地 7 行按 k 求和），和单卡测试。拉式 combine（`NAIVE_COMBINE_PLAN.md`）已被第 5 步替换 |
-| `naive_moe_plan.py`、`test_naive_moe_plan.py` | naive MegaMoE 第 4 步：plan kernel（4.2，交换各 rank 每个专家的路由数，发送端算出每条路由在接收端的行）、send kernel（4.3，按片段用 TDM 把行直接写进接收端的 GEMM1 A，再置 flag），和单卡测试（4 块显存冒充 4 个 rank，4 个 stream 同时跑）；见下面「naive MegaMoE 第 4 步」 |
+| `naive_moe_plan.py`、`test_naive_moe_plan.py` | naive MegaMoE 第 4 步：plan kernel（4.2，交换各 rank 每个专家的路由数，发送端算出每条路由在接收端的行；4.4 起 shared expert 排在最前、片段按接收端派发 tile 的顺序排）、生产者（`build_producer`：按片段用 TDM 把行直接写进接收端的 GEMM1 A，再置 flag；4.3 是单独的 send kernel，4.4 放进 GEMM1 的前几个 WG），和单卡测试（4 块显存冒充 4 个 rank，4 个 stream 同时跑）；见下面「naive MegaMoE 第 4 步」 |
 
 运行（容器内，在仓库根目录；不要在 `/tmp` 下运行，`/tmp/aiter` 会遮住 aiter 包）：
 
@@ -564,7 +564,7 @@ GEMM1 每个 tile 只等给它送行的 rank（`NAIVE_ALIGN_PLAN.md`「第 4 步
 | 4.1 | A scale 按行排 `[M, K/32]`，发送端可以像写 A 一样整行写 scale | 完成（`90007ef961`） |
 | 4.2 | plan kernel：交换计数，发送端算出每条路由在接收端的行 | 完成 |
 | 4.3 | 生产者先做成单独的 kernel：按片段用 TDM 写到接收端，每个（tile，源 rank）置 flag；GEMM1 每个 tile 等 flag | 完成（正确；比第 5 步慢约 6.7 us/层，见下） |
-| 4.4 | 合成一个 kernel（不常驻）：生产者 block 的 id 在前，GEMM1 block 在后，shared expert 放最前 | |
+| 4.4 | 合成一个 kernel（不常驻）：生产者 block 的 id 在前，GEMM1 block 在后，shared expert 放最前 | 代码完成，单卡测试通过（send 改 `slots=1` 后未重跑）；4 卡未测（GPU 被别人占用，见下） |
 | 4.5 | 4 卡：输出和第 5 步逐位比，MEGA-CHECK，交替计时，kernel 表 | |
 | 4.6 | 清理：删掉 route / psum / gather、dispatch 和它之后的 barrier | |
 
@@ -676,3 +676,55 @@ dispatch、它之后的 barrier、route / psum / gather 不再调用（代码留
     应该接近自身的 5.6 us 加一次同步（第 5 步里最后到的 rank 3，barrier 是 5.5 us），也就是 11 us 左右。
     多出的约 6 us 还不知道在哪：可能是各 rank 逐层轮流最晚到，也可能是交换计数本身慢（跨卡写、轮询）。
     要在 plan 里打时间戳才能分开。
+
+### 4.4：生产者放进 GEMM1，先到先算（代码完成，4 卡未测）
+
+目标：GEMM1 的 tile 谁的行先到谁先算，send 不再整段露在 GEMM1 前面（4.3 里是 13.6 us/层）。
+前向换成：发送端量化 → plan → GEMM1（前 `NAIVE_PRODUCERS` 个 WG 是生产者，其余是 tile，每个 tile 先等 flag）→ GEMM2 → combine。
+
+在 4.4 第一版（`9f8ee9cb3`，只编译过，已 revert，改动存在 stash 里）上又做了三处。它们决定先送到的行是不是 GEMM1 先要算的：
+
+1. **生产者放进 GEMM1**（第一版就有）：
+   - `naive_moe_plan.build_producer` 从 4.3 的 send kernel 拆出来，send kernel 和 GEMM1 共用。一个 wave 是一个 worker，按 `pieces` 的下标间隔 `workers` 领片段。
+   - GEMM1 的 grid 前面多 `NAIVE_PRODUCERS` 个 WG（默认 64，线上 S1F 也是 64）。它们 id 最小、最先派发，在任何 tile 等它们之前已经驻留，所以不会死锁。
+     生产者数必须是 8 的倍数，tile 的 id % 8（所在 XCD）才不变。
+   - 一个 run 槽（8 行 fp4 + e8m0）21760 B，GEMM1 的 LDS 79360 B 放得下 3 个：每个生产者 WG 前 3 个 wave 干活，一次一个 run
+     （读 → 等 → 写 → 等），第 4 个 wave 直接退出。LDS 不涨，每个 CU 驻留的 GEMM1 WG 数不变。
+2. **shared expert 放最前**（plan `rot=1`，GEMM `expert_shift = EPR − 1`）：
+   - shared expert 是 LOCAL_REPLICA（`bench_mega_moe.shared_dispatch_routings`）：每个 token 的 shared 路由都在本 rank。
+     tpr 256 时它有 256 行、8 个 GEMM1 tile，`src_mask` 只有本 rank 一位，不等任何跨卡的行。
+   - 原来它是每个 rank 的最后一个专家，tile 最后才派发。现在 plan 按"位置"排每个 rank 的专家：本地专家 l 放在位置 (l + 1) % EPR，
+     shared expert 在位置 0，它的 tile 是 M tile 0–7，最先派发。
+   - psum / starts 和片段里的专家号都按位置。GEMM 只把取权重的专家号换成 `(位置 + expert_shift) % E`，不用在 setup 时重排约 1 GB 的权重。
+3. **片段按接收端派发 tile 的顺序排**（plan `interleave`）：
+   - GEMM1 按 16 个 M tile 一组派发（`GROUP_M`），每个 rank 都从位置 0 的专家开始。原来片段按全局专家号排，worker w 领第 w、w + workers、… 个：
+     rank 0 的专家最先发完，rank 3 的最后（每个发送端约 400 个片段，64 × 3 个 worker 要分 2–3 轮），而几乎每个路由 tile 都要等齐 4 个来源。
+   - 现在片段按（位置，接收端 rank − 本 rank mod world）排，每一轮都给 4 个接收端前面的专家送行。
+     plan 把每个专家的片段数写到 LDS 的这个下标，block scan 之后再读回来。
+4. **等 flag 的轮询之间 `s_sleep(1)`**：一开始可能有上千个 tile 同时在等，和生产者共用 CU。原来用的 `spin_until_ge_i64` 不睡眠。
+
+开关（`naive_mega_moe.SendCfg`，环境变量；bench 的 `# naive experts` 行会打出来）：
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `NAIVE_PRODUCERS` | 64 | GEMM1 的生产者 WG 数；0：退回 4.3 的单独 send kernel（plan 仍按下面两个开关） |
+| `NAIVE_SHARED_FIRST` | 1 | shared expert 放最前 |
+| `NAIVE_INTERLEAVE` | 1 | 片段按接收端派发 tile 的顺序排 |
+| `NAIVE_WAIT_TRAP` | 0 | 调试：等 flag 超过这么多次轮询就 trap，不挂死 |
+
+测试（12-10，c3-1；跑的时候 GPU 上有别人的 ATOM 服务，空闲，不影响正确性，但 plan 测试打出的耗时不可信）：
+
+- 单卡 plan + send 8/8：4 种配置，每种都跑 4.3 的布局（rot 0、按 slot 排）和 4.4 的布局（rot 1、交错）。参考实现按位置算布局，片段顺序按各自的规则检查。
+- 单卡 GEMM 25/25，新加两个 `expert_shift` 用例。
+- 测完之后 send 加了 `slots` 参数，测试在 4.4 布局下改用 `slots=1`（和 GEMM1 里的生产者一样一次一个 run，覆盖 32 行的 shared 片段分 4 批发的路径），**还没重跑**。
+- 没做单卡融合测试：4 个 GEMM1 在一张卡上时，一个 kernel 的 tile 可能先占满 GPU、等另一个 kernel 还没派发上来的生产者，会死锁。融合只能在 4 卡上验证。
+- 4 卡未跑：GPU 0 / 1 / 3 被别人的 ATOM 服务占着（各 380–440 GB）。脚本 `run_s44.sh` 已写好，对照是 `66b50abfa` 的快照（`naive_step43/`）：
+  1. `DUMP=1 ACC=1 XENV="NAIVE_WAIT_TRAP=4000000" bash run_s44.sh 256 1 "--layers 2 --acc_verify 1"`：2 层 MEGA-CHECK，再用 `cmp_dumps.py` 和 4.3 的输出逐位比（只改了行的位置和发送顺序，每行的算法不变，应当逐位相同）；
+  2. `CFGS="s43 s44 s44p0 s44p128 s44o" bash run_s44.sh 256 3`：交替计时。`s44p0` 是 4.3 的 send kernel 加 4.4 的 plan，`s44o` 是生产者在 GEMM1 里、用 4.3 的布局和顺序，用来分开看融合和顺序各自的收益；
+  3. `PROF=1 bash run_s44.sh 256 1`：kernel 表。
+
+预期和风险：
+
+- 收益上限是 4.3 露在 GEMM1 前面的 send（13.6 us/层）减去第一组 tile 等到行的时间（约一个片段的延迟）。
+- 生产者一次一个 run，吞吐和 4.3 send 的第一版差不多（每 8 行串行，256 个 WG 时 22.9 us）。只要第一组 tile 的行先到、后面的行在 tile 派发之前到齐就够；不够就调大 `NAIVE_PRODUCERS`。
+- 生产者占 GEMM1 的驻留位置（64 个，约占 1000 个的 6%），等待中的 tile 也占着位置不干活。

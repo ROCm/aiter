@@ -50,10 +50,12 @@ def dequant(data, scale, is_fp4):
     return values * e8m0_to_f32(scale).repeat_interleave(32, dim=-1)
 
 
-def run_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb, seed):
+def run_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb, seed, shift=0):
+    """shift: psum entry e computes with expert (e + shift) % E (expert_shift)."""
     tag = (
         f"{fmt} E={E} N={N} K={K} max_rows={max_rows} "
         f"tile={tile_m}x{tile_n}x{tile_k} w{m_warp}x{n_warp} b{nb}"
+        + (f" shift={shift}" if shift else "")
     )
     is_fp4 = fmt == "a4w4"
     gen = torch.Generator().manual_seed(seed)
@@ -79,7 +81,7 @@ def run_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb,
     naive_grouped_gemm_mxfp4(
         a, a_scale, w_shuf, w_scale_shuf, psum, out=out,
         tile_m=tile_m, tile_n=tile_n, tile_k=tile_k, m_warp=m_warp, n_warp=n_warp,
-        num_buffers=nb,
+        num_buffers=nb, expert_shift=shift,
     )  # fmt: skip
     torch.cuda.synchronize()
 
@@ -89,7 +91,8 @@ def run_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb,
     for e in range(E):
         r0, r1 = starts[e], int(psum[e])
         if r1 > r0:
-            ref[r0:r1] = a_f32[r0:r1] @ dequant(w[e], w_scale[e], True).T
+            we = (e + shift) % E
+            ref[r0:r1] = a_f32[r0:r1] @ dequant(w[we], w_scale[we], True).T
             valid[r0:r1] = True
 
     got, exp = out[valid].float(), ref[valid]
@@ -273,6 +276,12 @@ DEFAULT_CASES = [
     ("a4w4", 6, 5120, 576, 300, 16, 512, 128, 1, 8, 2),  # 8 waves: 4 issue, 4 don't
 ]
 
+SHIFT_CASES = [
+    # bf16 case + expert_shift (naive MegaMoE's shared-expert-first layout: E - 1)
+    (("a4w4", 8, 256, 512, 40, 16, 32, 128, 1, 1, 2), 3),
+    (("a4w4", 6, 1152, 5120, 70, 32, 64, 256, 1, 1, 3), 5),
+]
+
 SCATTER_CASES = [
     # fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers
     ("a4w4", 8, 256, 512, 40, 16, 32, 128, 1, 1, 2),  # 1 group, 1 wave
@@ -318,6 +327,7 @@ def main():
         results = []
         if args.cases in ("all", "bf16"):
             results += [run_case(*case, seed=args.seed) for case in DEFAULT_CASES]
+            results += [run_case(*case, seed=args.seed, shift=sh) for case, sh in SHIFT_CASES]
         if args.cases in ("all", "silu"):
             results += [run_silu_case(*case, seed=args.seed) for case in SILU_CASES]
         if args.cases in ("all", "scatter"):

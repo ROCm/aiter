@@ -8,12 +8,15 @@ the shared expert fused: 97 experts per rank, top-7) and the four plans run at
 once on four streams, each waiting for the others' counts (a missing one traps
 after max_iters polls instead of hanging). Against a torch reference of the
 layout in the module docstring, every rank's starts / psum, src_mask of its
-GEMM1 tiles, and its pieces: in expert order, each inside one tile, and
-together every live route exactly once, at its rows. Three calls with
+GEMM1 tiles, and its pieces: in slot order (or, interleaved, in (position,
+receiver) order), each inside one tile, and together every live route exactly
+once, at its rows. Every config runs with step 4.3's layout (rot 0, slot order)
+and step 4.4's (rot 1: each rank's last expert first; interleaved). Three calls with
 different token counts (and some -1 ids) run back to back, so a count left in
 hist by the call before (either parity) would show.
 
-Send (after the plan of each call): on every rank, each row a source sent to it
+Send (after the plan of each call; with step 4.4's layout one run of a piece at
+a time, as GEMM1's producer): on every rank, each row a source sent to it
 must hold the source token's fp4 / e8m0 row, and its row_map entry the route's
 comb TDM row on the source and its weight; every piece's tile flag for its
 source must hold the phase.
@@ -39,11 +42,17 @@ EXPERTS = WORLD * EPR
 MAX_ITERS = 1 << 22  # polls before a missing count traps
 
 
-def reference(ids, align):
-    """counts [WORLD, EXPERTS], start / total [EXPERTS] of the layout."""
+def slots(e, rot):
+    """Global expert ids -> slots p * EPR + (local + rot) % EPR (-1 stays -1)."""
+    local = e % EPR
+    return torch.where(e >= 0, e - local + (local + rot) % EPR, e)
+
+
+def reference(ids, align, rot):
+    """counts [WORLD, EXPERTS], start / total [EXPERTS] of the layout, by slot."""
     counts = torch.zeros(WORLD, EXPERTS, dtype=torch.int64)
     for s, e in enumerate(ids):
-        e = e.flatten().cpu()
+        e = slots(e.flatten().cpu().long(), rot)
         counts[s] = torch.bincount(e[e >= 0], minlength=EXPERTS)
     total = counts.sum(0)
     padded = (total + align - 1) // align * align
@@ -54,8 +63,8 @@ def reference(ids, align):
     return counts, start, total, padded
 
 
-def check(s, out, ids, counts, start, total, padded, tile_m, errors):
-    e_flat = ids.flatten().cpu()
+def check(s, out, ids, counts, start, total, padded, tile_m, rot, interleave, errors):
+    e_flat = slots(ids.flatten().cpu().long(), rot)
     before = counts[:s].sum(0)
     first = start + before
     mine = slice(s * EPR, (s + 1) * EPR)
@@ -76,13 +85,18 @@ def check(s, out, ids, counts, start, total, padded, tile_m, errors):
                 row += c
             if int(mask[j]) != want:
                 errors.append(f"rank {s}: src_mask[{j}] {int(mask[j]):#x}, want {want:#x}")
-    # Pieces: expert order, inside a tile, every live route once at its rows.
+    # Pieces: slot order (interleave: (position, receiver from s on) order),
+    # inside a tile, every live route once at its rows.
     n = int(out.n_pieces.item())
     pcs = out.pieces[:n].cpu().long()
     send = out.send_list.cpu().long()
     live = int((e_flat >= 0).sum())
-    if n and not bool((pcs[1:, 0] >= pcs[:-1, 0]).all()):
-        errors.append(f"rank {s}: pieces out of expert order")
+    key = pcs[:, 0]
+    if interleave:
+        key = (pcs[:, 0] % EPR) * WORLD + (pcs[:, 0] // EPR - s) % WORLD
+    key = key * (1 << 32) + pcs[:, 1]  # an expert's pieces: by first row
+    if n and not bool((key[1:] > key[:-1]).all()):
+        errors.append(f"rank {s}: pieces out of {'(position, receiver)' if interleave else 'slot'} order")
     dest = torch.full((e_flat.numel(),), -1, dtype=torch.int64)
     used = torch.zeros(live, dtype=torch.int64)
     for g, r0, rows, off in pcs.tolist():
@@ -134,7 +148,7 @@ def check_send(s, dest, pcs, ids, x, xs, w, arenas, lay, cs, m_rows, tile_m, pha
             errors.append(f"send {s} -> {p}: flags {torch.unique(flags[tiles, s]).tolist()}, want {phase}")
 
 
-def run_case(max_tokens, tile_m, align, live, seed, iters):
+def run_case(max_tokens, tile_m, align, live, rot, interleave, seed, iters):
     torch.manual_seed(seed)
     dev = torch.device("cuda")
     m_rows = (WORLD * max_tokens * TOPK + EPR * align + align - 1) // align * align
@@ -149,7 +163,8 @@ def run_case(max_tokens, tile_m, align, live, seed, iters):
     outs = [plan_buffers(world=WORLD, max_tokens=max_tokens, topk=TOPK, experts_per_rank=EPR,
                          tile_m=tile_m, m_rows=m_rows, device=dev) for _ in range(WORLD)]  # fmt: skip
     streams = [torch.cuda.Stream() for _ in range(WORLD)]
-    kw = dict(max_tokens=max_tokens, experts_per_rank=EPR, align=align, tile_m=tile_m, max_iters=MAX_ITERS)
+    kw = dict(max_tokens=max_tokens, experts_per_rank=EPR, align=align, tile_m=tile_m, rot=rot,
+              interleave=interleave, max_iters=MAX_ITERS)
 
     def launch(ids):
         main = torch.cuda.current_stream()
@@ -174,8 +189,9 @@ def run_case(max_tokens, tile_m, align, live, seed, iters):
                 t.fill_(-7)
         launch(ids)
         torch.cuda.synchronize()
-        counts, start, total, padded = reference(ids, align)
-        placed = [check(s, outs[s], ids[s], counts, start, total, padded, tile_m, errors) for s in range(WORLD)]
+        counts, start, total, padded = reference(ids, align, rot)
+        placed = [check(s, outs[s], ids[s], counts, start, total, padded, tile_m, rot, interleave, errors)
+                  for s in range(WORLD)]  # fmt: skip
         if errors:
             break
         xs = [(torch.randint(0, 256, (max_tokens, HIDDEN // 2), dtype=torch.uint8, device=dev),
@@ -185,8 +201,9 @@ def run_case(max_tokens, tile_m, align, live, seed, iters):
         for s in range(WORLD):
             streams[s].wait_stream(main)
             with torch.cuda.stream(streams[s]):
+                # step 4.4 (rot): one run in flight, as GEMM1's producer sends
                 send(peers, lay, phases[s], *xs[s], outs[s], cs, rank=s, max_tokens=max_tokens,
-                     experts_per_rank=EPR, tile_m=tile_m)  # fmt: skip
+                     experts_per_rank=EPR, tile_m=tile_m, slots=1 if rot else None)  # fmt: skip
         for s in range(WORLD):
             main.wait_stream(streams[s])
         torch.cuda.synchronize()
@@ -232,10 +249,13 @@ def main():
         (64, 16, 16, 1.0),
         (1024, 64, 64, 0.8),
     ]
+    # (rot, interleave): step 4.3's layout and order, step 4.4's (shared expert first,
+    # pieces in the receivers' tile order)
+    cases = [c + o for c in cases for o in ((0, False), (1, True))]
     failed = 0
-    for i, (mt, tm, al, live) in enumerate(cases):
-        errors, us = run_case(mt, tm, al, live, seed=i, iters=args.iters)
-        tag = f"max_tokens={mt} tile_m={tm} align={al} live={live}"
+    for i, (mt, tm, al, live, rot, il) in enumerate(cases):
+        errors, us = run_case(mt, tm, al, live, rot, il, seed=i, iters=args.iters)
+        tag = f"max_tokens={mt} tile_m={tm} align={al} live={live} rot={rot} interleave={int(il)}"
         if errors:
             failed += 1
             print(f"FAIL {tag}")

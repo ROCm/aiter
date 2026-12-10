@@ -56,7 +56,7 @@ class NaiveDeviceMoEPipeline(bmm.DeviceMoEPipeline):
             print(
                 f"# naive experts: gemm1 rows {self.mega._a.shape[0]} (worst case), "
                 f"gemm1 {t1}, gemm2 {t2}, "
-                f"arena {self.mega.layout.total_bytes / 2**20:.1f} MiB",
+                f"arena {self.mega.layout.total_bytes / 2**20:.1f} MiB, {self.mega.send_cfg}",
                 flush=True,
             )
 
