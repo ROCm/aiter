@@ -7181,17 +7181,35 @@ class FmoeTuner(TunerCommon):
             run_flydsl_moe_gfx942,
         )
 
+        problems = {}
+        for position, (_, row) in enumerate(self.untunedf.iterrows()):
+            quant = _gfx942_flydsl_tuning_quant_type(row)
+            if bool(row["doweight_stage1"]) or quant is None:
+                continue
+            problems[position] = _Problem(
+                batch=int(row["token"]),
+                experts=int(row["expert"]),
+                gateup_dim=int(row["inter_dim"]) * 2,
+                hidden_dim=int(row["model_dim"]),
+                model_dim=int(row["model_dim"]),
+                inter_dim=int(row["inter_dim"]),
+                topk=int(row["topk"]),
+                quant_type=quant,
+            )
+        if not problems:
+            return
+
         results_base = self._run_config_for_shapes(
             args,
-            self.untunedf,
+            self.untunedf.iloc[list(problems)],
             config_file=self.get_out_file(args.tune_file),
         )
         better_kernels = {}
 
-        for i in range(len(self.untunedf)):
-            e2e_us = results_base[i]["e2e_us"]
-            err_ratio = results_base[i].get("err_ratio", 0)
-            status = results_base[i].get("status", "")
+        for result_index, i in enumerate(problems):
+            e2e_us = results_base[result_index]["e2e_us"]
+            err_ratio = results_base[result_index].get("err_ratio", 0)
+            status = results_base[result_index].get("status", "")
             row = self.untunedf.iloc[i]
             row_key = tuple(row[col] for col in self.keys)
             keyname = " ".join(map(str, row_key))
@@ -7254,21 +7272,6 @@ class FmoeTuner(TunerCommon):
         YELLOW = "\033[1;33m"
         RED = "\033[0;31m"
         END = "\033[0m"
-        problems = {}
-        for position, (_, row) in enumerate(self.untunedf.iterrows()):
-            quant = _gfx942_flydsl_tuning_quant_type(row)
-            if bool(row["doweight_stage1"]) or quant is None:
-                continue
-            problems[position] = _Problem(
-                batch=int(row["token"]),
-                experts=int(row["expert"]),
-                gateup_dim=int(row["inter_dim"]) * 2,
-                hidden_dim=int(row["model_dim"]),
-                model_dim=int(row["model_dim"]),
-                inter_dim=int(row["inter_dim"]),
-                topk=int(row["topk"]),
-                quant_type=quant,
-            )
         for config_string in get_tune_space():
             config = Config.from_string(config_string)
             eligible_indices = [

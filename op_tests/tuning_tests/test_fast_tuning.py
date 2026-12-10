@@ -109,6 +109,52 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                         moe._gfx942_flydsl_tuning_quant_type(row), expected
                     )
 
+    def test_e2e_tune_skips_unknown_weight_before_baseline(self):
+        import pandas as pd
+        import torch
+
+        from aiter.ops.flydsl import fused_moe_gfx942
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        dtype = "torch.float8_e4m3fnuz"
+        valid = {
+            "q_type": str(moe.QuantType.per_Token),
+            "q_dtype_a": dtype,
+            "q_dtype_w": dtype,
+            "doweight_stage1": 0,
+            "token": 384,
+            "expert": 385,
+            "inter_dim": 576,
+            "model_dim": 5120,
+            "topk": 7,
+        }
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        rows = pd.DataFrame([dict(valid, q_dtype_w="unknown.weight_type"), valid])
+        tuner.untunedf = rows
+        tuner.keys = list(valid)
+        measured = [{"status": "ok", "e2e_us": 100.0}]
+        with (
+            mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz),
+            mock.patch.object(tuner, "get_out_file", return_value="test.csv"),
+            mock.patch.object(
+                tuner, "_run_config_for_shapes", return_value=measured
+            ) as baseline,
+            mock.patch.object(
+                fused_moe_gfx942, "get_tune_space", return_value=["32_128_128_True"]
+            ),
+            mock.patch.object(tuner, "run_config") as candidate,
+        ):
+
+            def measure(*args, **kwargs):
+                self.assertEqual(tuner.untunedf.to_dict("records"), [valid])
+                return measured
+
+            candidate.side_effect = measure
+            tuner.e2e_tune(SimpleNamespace(tune_file="test.csv"))
+        self.assertEqual(baseline.call_args.args[1].to_dict("records"), [valid])
+        candidate.assert_called_once()
+        self.assertIs(tuner.untunedf, rows)
+
 
 class TestMxfp4ActivationPrecision(unittest.TestCase):
     def setUp(self):
