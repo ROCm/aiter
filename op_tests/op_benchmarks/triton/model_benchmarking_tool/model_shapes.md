@@ -335,6 +335,21 @@ also needs 1024 to 16384 tokens (`batch_size` x `seq_len`) and `batch_size`
 prints a `Skipping ... at batch_size=... seq_len=...` line for each. Decode
 needs `dv` = `dqk`.
 
+### Gated DeltaNet prefill block (`gated_delta_rule_prefill`)
+
+Benchmarks the non-fused chunked prefill (`chunk_gated_delta_rule_opt_vk`,
+stages K1 to K6) from `bench_gated_delta_rule_block.py`. Unlike the fused
+prefill above, it takes the head counts from the shape, so it runs at every TP
+rank. It uses the Triton backend and the `time` metric only: the wall time of
+the whole block, with `batch_size` sequences of `seq_len` tokens.
+
+| Field   | Type | Description                                                     |
+|---------|------|-----------------------------------------------------------------|
+| `hk`    | int  | Total number of key heads. The tool divides this value by TP.   |
+| `dqk`   | int  | Query/key head dimension.                                       |
+| `dv`    | int  | Value head dimension. The default is `dqk`.                     |
+| `ratio` | int  | Optional. Number of value heads per key head. The default is 2. |
+
 ### Short causal conv (`causal_conv1d_prefill`)
 
 | Field        | Type | Description                                                                                                                                         |

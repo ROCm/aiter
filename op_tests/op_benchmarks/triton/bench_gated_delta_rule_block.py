@@ -88,15 +88,23 @@ def _build_case(
     n: int,
     dense: bool,
     snapshot_name: str,
+    hk: int | None = None,
+    hv: int | None = None,
+    head_dim_k: int | None = None,
+    head_dim_v: int | None = None,
 ):
     spec = MODELS[model]
+    hk = 16 if hk is None else hk
+    hv = spec["Hv"] if hv is None else hv
+    head_dim_k = 128 if head_dim_k is None else head_dim_k
+    head_dim_v = 128 if head_dim_v is None else head_dim_v
     snapshot_dtype = DTYPES[snapshot_name] if snapshot_name == "fp32" else None
     if dense:
         return PrefillArgs(
-            K=128,
-            V=128,
-            Hk=16,
-            Hv=spec["Hv"],
+            K=head_dim_k,
+            V=head_dim_v,
+            Hk=hk,
+            Hv=hv,
             tp=tp,
             full_prompt_len=t,
             model_name=f"{spec['label']}-dense-bench",
@@ -108,10 +116,10 @@ def _build_case(
     if n < 1:
         raise SystemExit("--n must be >= 1 for varlen")
     return PrefillArgs(
-        K=128,
-        V=128,
-        Hk=16,
-        Hv=spec["Hv"],
+        K=head_dim_k,
+        V=head_dim_v,
+        Hk=hk,
+        Hv=hv,
         tp=tp,
         full_prompt_len=t,
         model_name=f"{spec['label']}-varlen-bench",
@@ -465,12 +473,16 @@ def _selected_cases(args, PrefillArgs):
             n=args.n,
             dense=args.dense,
             snapshot_name=snap,
+            hk=args.num_k_heads,
+            hv=args.num_v_heads,
+            head_dim_k=args.head_dim_k,
+            head_dim_v=args.head_dim_v,
         )
         cases.append((repr(case), case))
     return cases
 
 
-def main() -> None:
+def main(args: list[str] | None = None) -> None:
     parser = get_parser(kernel_name="Gated Delta Rule Block")
 
     override_parser_action(
@@ -487,6 +499,30 @@ def main() -> None:
         default=1,
         choices=[1, 2, 4, 8],
         help="Tensor-parallel rank count (Hg=Hk/tp, H=Hv/tp).",
+    )
+    parser.add_argument(
+        "--num-k-heads",
+        type=int,
+        default=None,
+        help="Override the global K/Q head count Hk (default 16).",
+    )
+    parser.add_argument(
+        "--num-v-heads",
+        type=int,
+        default=None,
+        help="Override the global V head count Hv (default: the --model value).",
+    )
+    parser.add_argument(
+        "--head-dim-k",
+        type=int,
+        default=None,
+        help="Override the K/Q head dim (default 128).",
+    )
+    parser.add_argument(
+        "--head-dim-v",
+        type=int,
+        default=None,
+        help="Override the V head dim (default 128).",
     )
     parser.add_argument(
         "--t",
@@ -544,7 +580,7 @@ def main() -> None:
     parser.add_argument("--bench-iters", type=int, default=50)
     parser.add_argument("--prof-iters", type=int, default=20)
     parser.add_argument("--seed", type=int, default=20260811)
-    args = parser.parse_args()
+    args = parser.parse_args(args=args)
 
     PrefillArgs = _load_prefill_args_cls()
     selected = _selected_cases(args, PrefillArgs)

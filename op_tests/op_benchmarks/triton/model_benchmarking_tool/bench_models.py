@@ -104,6 +104,9 @@ from op_tests.op_benchmarks.triton.bench_fused_rms_gated_mxfp4_quant import (
 from op_tests.op_benchmarks.triton.bench_fused_sigmoid_mul import (
     main as bench_fused_sigmoid_mul_main,
 )
+from op_tests.op_benchmarks.triton.bench_gated_delta_rule_block import (
+    main as bench_gated_delta_rule_block_main,
+)
 from op_tests.op_benchmarks.triton.bench_gemm_a8w8_blockscale import (
     main as bench_gemm_a8w8_blockscale_main,
 )
@@ -203,6 +206,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "causal_conv1d_prefill": bench_causal_conv1d_prefill_main,
     "gated_delta_net_prefill": bench_fused_gdn_prefill_main,
     "gated_delta_net_decode": bench_fused_gdn_decode_main,
+    "gated_delta_rule_prefill": bench_gated_delta_rule_block_main,
     "sparse_mqa": bench_pa_decode_sparse_main,
     "sparse_mqa_prefill": bench_sparse_attention_dsv4_main,
     "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
@@ -252,6 +256,7 @@ KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "kv_compressor": ("time", "bandwidth"),
     "fp8_mqa_logits": ("time", "throughput"),
     "moe_situ_epilogue": ("time",),
+    "gated_delta_rule_prefill": ("time",),
     "fused_sigmoid_mul": ("time", "bandwidth"),
     "fused_qk_norm_rope": ("time", "bandwidth"),
     "dsv4_qnorm_rope_kv_insert": ("time", "bandwidth"),
@@ -1584,6 +1589,54 @@ class GatedDeltaNetKernelHandler(KernelHandler):
         return row
 
 
+class GatedDeltaRulePrefillKernelHandler(KernelHandler):
+    """Handler for the non-fused Gated DeltaNet prefill (chunk_gated_delta_rule_opt_vk).
+
+    The fused QKVZ prefill kernel (gated_delta_net_prefill) fixes the head
+    counts. This block bench takes them from the shape, so it covers the other
+    TP ranks and the other Qwen3.5 sizes. It runs the Triton backend only and
+    reports the wall time of the whole chunked block (K1..K6).
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hk"])
+            result.append(s)
+        return result
+
+    def _num_v_heads(self, shape: ShapeDict) -> int:
+        return int(shape["hk"]) * int(shape.get("ratio", 2))
+
+    def build_args(self) -> str:
+        shape = self._shape
+        return (
+            f"--t {self._seq_len} --n {self._batch_size} "
+            f"--num-k-heads {shape['hk']} --num-v-heads {self._num_v_heads(shape)} "
+            f"--head-dim-k {shape['dqk']} --head-dim-v {shape.get('dv', shape['dqk'])} "
+            "--backends triton --summary-only --summary-metrics 'wall total'"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        # The summary row ends with the wall time in us.
+        return _last_number(stdout, "gated_delta_rule_prefill") * 1e-3  # us -> ms
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "hk": shape["hk"],
+            "hv": self._num_v_heads(shape),
+            "dqk": shape["dqk"],
+            "dv": shape.get("dv", shape["dqk"]),
+            self._metric: bench_result,
+        }
+
+
 class FusedClampActMulKernelHandler(KernelHandler):
     """Handler for SwiGLU with clamp (bench_fused_clamp_act_mul.py)."""
 
@@ -1951,6 +2004,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "causal_conv1d_prefill", CausalConv1dPrefillKernelHandler),
     (lambda k: k == "attn_res", AttnResKernelHandler),
     (lambda k: k.startswith("gated_delta_net_"), GatedDeltaNetKernelHandler),
+    (lambda k: k == "gated_delta_rule_prefill", GatedDeltaRulePrefillKernelHandler),
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
     (lambda k: k == "sparse_mqa_prefill", SparseMqaPrefillKernelHandler),
     (lambda k: k == "fused_clamp_act_mul", FusedClampActMulKernelHandler),
