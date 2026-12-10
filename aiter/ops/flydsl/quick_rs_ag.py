@@ -274,6 +274,13 @@ class FlyQuickRsAg:
         if self._engine is None:
             raise RuntimeError(f"{_OWNER} is closed")
         num_tiles = max(1, -(-length // self.chunk_bytes))
+        # The kernel's HBM views take 32-bit byte offsets, up to the end of
+        # the last (partial) tile.
+        if num_tiles * self.chunk_bytes > 1 << 32:
+            raise ValueError(
+                f"{length} B per rank, in whole tiles of {self.chunk_bytes} B, "
+                "is over 4 GiB"
+            )
         if stream is None:
             stream = Stream(torch.cuda.current_stream(self._device_index))
         elif not isinstance(stream, Stream):
@@ -439,10 +446,6 @@ class FlyQuickRsAg:
                 f"the gathered tensor is {w * block_bytes} B, over "
                 f"max_bytes={self.max_bytes}"
             )
-        # The stacked store addresses the output with one 32-bit byte offset,
-        # and parks a dropped lane just past it.
-        if stacked and (w + 1) * block_bytes >= 1 << 32:
-            raise ValueError("a stacked gather must stay under 4 GiB")
         if out is None:
             out = torch.empty(out_shape, dtype=shard.dtype, device=shard.device)
         self._check_tensor(out, "out", len(out_shape), dtype)

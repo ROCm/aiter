@@ -72,6 +72,7 @@ from .quick_allreduce_codec import (
     _K_HALF2_1152,
     GROUP,
     SCALE_CODEC_TAG,
+    SECTOR_I32,
     Codec,
     _round_up_to_sector,
     _atom_bf16_to_f16,
@@ -273,6 +274,14 @@ def make_quick_rs_ag_kernel(
         raise ValueError("stacked is an all-gather option")
     if op == "rs" and codec not in RS_CODECS:
         raise ValueError(f"the reduce-scatter takes {RS_CODECS}, got {codec!r}")
+    if _round_up_to_sector(block // GROUP) != block // GROUP:
+        # Every dword a packet pushes must be one its reader polls and
+        # re-arms. A scale plane short of a whole sector would push padding
+        # that LDS never holds and that stays off the sentinel in the inbox,
+        # where a wider codec's later round would take it as landed.
+        raise ValueError(
+            f"block must be a multiple of {GROUP * SECTOR_I32}, got {block}"
+        )
     c = rs_ag_codec(codec, block)
     raw = codec == "raw"
     # Bits move unchanged: no fp16 arithmetic, no conversion at either end.
@@ -362,19 +371,27 @@ def make_quick_rs_ag_kernel(
             out_buf = _buffer_ptr(out_ptr, T.i32, 16, num_records_bytes=out_bytes)
             seg_bytes = aux_bytes
 
-            def _stacked_offset(tile, k):
+            def _stacked_offsets(tile, k):
                 """i32 offset of this lane's 16 B of slice atom *k* of *tile*
-                from source 0, and the stride between sources; a lane past
-                the input gets an offset past the output, so its store drops."""
+                for every source: segment s of source r sits at (s*N + r)*S.
+                A lane past the input gets the end of the output, so its store
+                drops. The offset is whole in 64 bits before that choice, so
+                no source's offset can wrap back into the output."""
                 x = (
                     fx.Int64(tile * fx.Int32(rank_atoms) + fx.Int32(k))
                     * fx.Int64(block * 16)
                     + fx.Int64(tid) * fx.Int64(16)
                 )
                 seg = x // seg_bytes
-                off = seg * fx.Int64(world_size - 1) * seg_bytes + x
-                off = (x < nbytes).select(off, out_bytes)
-                return fx.Int32(off // fx.Int64(4)), fx.Int32(seg_bytes // fx.Int64(4))
+                base = seg * fx.Int64(world_size - 1) * seg_bytes + x
+                live = x < nbytes
+                return [
+                    fx.Int32(
+                        live.select(base + fx.Int64(src) * seg_bytes, out_bytes)
+                        // fx.Int64(4)
+                    )
+                    for src in range_constexpr(world_size)
+                ]
 
         else:
             load_in, _ = _atom_view(inp_ptr, nbytes, num_tiles, rank_atoms, block, tid)
@@ -608,7 +625,7 @@ def make_quick_rs_ag_kernel(
                 polled = _recv(color)
                 for k in range_constexpr(rank_atoms):
                     if const_expr(stacked):
-                        base_i32, src_i32 = _stacked_offset(tile, k)
+                        offs_i32 = _stacked_offsets(tile, k)
                     for src in range_constexpr(world_size):
                         if const_expr(src == self_rank):
                             val = own_dec[k]
@@ -616,13 +633,7 @@ def make_quick_rs_ag_kernel(
                             words, scale = polled[(src, k)]
                             val = _decode(words, scale)
                         if const_expr(stacked):
-                            # Segment s of source r sits at (s*N + r)*S: the
-                            # source-0 offset plus r segments.
-                            _buffer_store(
-                                out_buf,
-                                base_i32 + fx.Int32(src) * src_i32,
-                                _to_hbm(val),
-                            )
+                            _buffer_store(out_buf, offs_i32[src], _to_hbm(val))
                         else:
                             stores[src](tile, k, _to_hbm(val))
             color = _next_buf(color)

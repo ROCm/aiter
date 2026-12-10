@@ -25,12 +25,19 @@ Every case runs on every rank of a spawn, and each rank grades its own output:
   synchronization between them and
   rank 0 late on every call, each on a fresh input and into its own output.
   A slot overwritten while a peer still reads it shows as a wrong answer.
-* ``stress`` (``--stress N``, off by default) -- *N* calls per level drawn at
+* ``stress`` (extended) -- ``--stress-iters`` calls per level drawn at
   random from rs, halo rs, ag, stacked ag and RAW ag, the same draw on every
   rank, on a small and a prefill shape. A GEMM on a side stream keeps
   competing for CUs, and a random rank is late on a random call. Each output
   must equal, bit for bit, the one the same call gave before the stress
   started. A hang shows as a traceback dump and the spawn timeout.
+* ``large`` (extended; TP4 and TP8) -- a stacked RAW
+  gather of two segments whose output is just under 4 GiB, with a partial
+  last tile. A lane past the input must not store anywhere, however far its
+  source's segment is; a 32-bit offset that wraps lands in the output.
+
+A plain run runs every case but the extended ones. ``--extended`` adds them;
+``--stress`` and ``--large`` run only the case they name.
 
 Shapes: an odd number of rows per rank, so the last tile is partial, at
 hiddens of whole and partial scale groups, and a prefill shape.
@@ -59,10 +66,15 @@ SPAWN_TIMEOUT_S = 1200
 # stress: input sets per op, the side GEMM's size and period, and how often
 # a rank logs progress.
 STRESS_SETS = 4
+# Calls per level and shape: 160k per rank over four levels and two shapes.
+STRESS_ITERS = 20_000
 STRESS_GEMM = 4096
 STRESS_GEMM_EVERY = 16
 STRESS_LOG_EVERY = 2000
 STRESS_SHAPES = ((37, 2048), (512, 4608))
+# large: segments per rank, and the bytes past whole tiles of a rank's block.
+LARGE_N = 2
+LARGE_TAIL = 32
 
 
 def _inputs(tp, rows, hidden, seed, device, integer=False):
@@ -103,6 +115,39 @@ def _sum_rank_order(xs):
 def _rel_l2(out, ref):
     ref = ref.float()
     return float((out.float() - ref).norm() / ref.norm().clamp_min(1e-30))
+
+
+def _large_pattern(seg_bytes, i, r, device):
+    """Segment *i* of rank *r* in the large case: bytes that are never 0, the
+    value a dropped lane would store."""
+    x = torch.arange(seg_bytes, dtype=torch.int32, device=device)
+    return ((x * 7 + 13 * i + 29 * r) % 255 + 1).to(torch.uint8)
+
+
+def _large_stacked(m, group, *, rank, tp, device):
+    """The ``large`` case: whether every rank's segments land where they
+    belong, with nothing else written."""
+    from aiter.ops.flydsl.collectives_shared_policy import MAX_PAYLOAD_BYTES
+    from aiter.ops.flydsl.kernels.comm.quick_rs_ag_mesh import chunk_bytes
+
+    # A block B whose output W*B fits under 4 GiB while the parked offset of
+    # the last source's dropped lanes, W*B + (W-1)*B/2, does not.
+    chunk = chunk_bytes(tp, 256)
+    block = int(2**32 / (tp + 1.25)) // chunk * chunk + LARGE_TAIL
+    assert (tp + (tp - 1) / LARGE_N) * block >= 2**32 > tp * block
+    seg = block // LARGE_N
+    shard = torch.stack(
+        [_large_pattern(seg, i, rank, device) for i in range(LARGE_N)]
+    ).view(LARGE_N, 1, seg)
+    with m.FlyQuickRsAg(group, MAX_PAYLOAD_BYTES, device=device) as eng:
+        out = eng.all_gather(shard, level=m.RAW)
+        torch.cuda.synchronize()
+    ok = all(
+        torch.equal(out[i, r], _large_pattern(seg, i, r, device))
+        for i in range(LARGE_N)
+        for r in range(tp)
+    )
+    return dict(case="large", level="RAW", shape=(LARGE_N, seg), err=0.0, ok=ok)
 
 
 def _stress(eng, m, *, rank, tp, iters, rows, hidden, device, seed, log):
@@ -209,12 +254,18 @@ def _worker(*, rank, tp, init_method, cases):
 
     _log("init done")
     try:
-        engines = {
-            name: m.FlyQuickRsAg(gloo, 1 << 30, level=level_of[name], device=device)
-            for name in eng_levels
-        }
-        _log("engines built")
-        if "RAW" in cases["levels"] and not cases.get("only_stress"):
+        # The large case builds its own engine.
+        engines = {}
+        if cases["regular"] or cases["stress"]:
+            engines = {
+                name: m.FlyQuickRsAg(gloo, 1 << 30, level=level_of[name], device=device)
+                for name in eng_levels
+            }
+            _log("engines built")
+        if cases["large"] and tp > 2:
+            _log("large")
+            rows_out.append(_large_stacked(m, gloo, rank=rank, tp=tp, device=device))
+        if "RAW" in cases["levels"] and cases["regular"]:
             eng = next(iter(engines.values()))
             for rows, hidden in cases["shapes"]:
                 _log(f"RAW {rows}x{hidden}")
@@ -245,7 +296,7 @@ def _worker(*, rank, tp, init_method, cases):
                     dict(case="raw_stacked", level="RAW", shape=(rows, hidden), err=0.0, ok=ok)
                 )
 
-        stress_runs = engines.items() if cases.get("stress") else ()
+        stress_runs = engines.items() if cases["stress"] else ()
         for name, eng in stress_runs:
             for rows, hidden in STRESS_SHAPES:
                 _log(f"stress {name} {rows}x{hidden}")
@@ -257,7 +308,7 @@ def _worker(*, rank, tp, init_method, cases):
                     dict(case="stress", level=name, shape=(rows, hidden), err=float(bad),
                          ok=bad == 0)
                 )
-        for name, eng in () if cases.get("only_stress") else engines.items():
+        for name, eng in engines.items() if cases["regular"] else ():
             tol = TOLERANCE[name]
             for rows, hidden in cases["shapes"]:
                 _log(f"{name} {rows}x{hidden}")
@@ -422,23 +473,40 @@ def main():
     ap.add_argument("--tp", type=int, nargs="+", default=[2, 4, 8])
     ap.add_argument("--level", nargs="+", default=list(LEVELS), choices=LEVELS)
     ap.add_argument(
-        "--stress", type=int, default=0, help="calls per level and shape of the stress case"
+        "--extended", action="store_true", help="add the stress and large cases to the run"
     )
-    ap.add_argument("--only-stress", action="store_true", help="run the stress case only")
+    ap.add_argument("--stress", action="store_true", help="run the stress case only")
+    ap.add_argument(
+        "--large", action="store_true", help="run the ~4 GiB stacked gather only (TP4, TP8)"
+    )
+    ap.add_argument(
+        "--stress-iters",
+        type=int,
+        default=STRESS_ITERS,
+        help="calls per level and shape of the stress case",
+    )
     args = ap.parse_args()
+    # --stress and --large pick their cases alone; --extended adds both.
+    regular = not (args.stress or args.large)
+    stress = args.stress or args.extended
+    large = args.large or args.extended
     ngpu = torch.cuda.device_count()
     failed = 0
     for tp in args.tp:
         if tp > ngpu:
             print(f"skip tp={tp}: {ngpu} GPUs")
             continue
+        if not (regular or stress) and tp == 2:
+            print("skip tp=2: the large case needs TP4 or TP8")
+            continue
         per_rank = _spawn(
             tp,
             dict(
                 levels=args.level,
                 shapes=SHAPES,
-                stress=args.stress,
-                only_stress=args.only_stress,
+                regular=regular,
+                stress=args.stress_iters if stress else 0,
+                large=large,
             ),
         )
         print(f"\n### tp={tp}\n")
