@@ -177,6 +177,24 @@ plugin.on_decision(cb)   # called inline on every decision; for telemetry
 `AITER_PLUGINS=0` — in those states nothing is recorded, and a stale answer
 would be worse than none.
 
+## Inspecting providers from the shell
+
+The same three static questions, without writing Python:
+
+```bash
+python -m aiter.plugin list
+python -m aiter.plugin info mylib
+python -m aiter.plugin validate mylib
+```
+
+`list` prints every discovered provider with its declared ops, every skipped
+one with its reason, and the current `enabled` list. `info` prints one
+provider's full declared contract as JSON. `validate` runs the same static
+checks as `plugin.validate()` and exits non-zero if any problem is found — wire
+it into a provider's own CI as a cheap, no-GPU-required gate before a release.
+None of these run a kernel or change what is enabled; they are read-only over
+`status()`/`validate()`.
+
 ## Four things that have actually gone wrong
 
 Each of these cost real debugging time on the first provider to use this
