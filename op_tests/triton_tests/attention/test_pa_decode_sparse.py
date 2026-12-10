@@ -291,7 +291,7 @@ def test_pa_decode_sparse_bf16_overflow(kv_splits, q_value, kv_value, scale):
     kv = torch.full((1, 64), kv_value, dtype=q.dtype, device=q.device)
     ids = torch.tensor([0], dtype=torch.int32, device=q.device)
     ptr = torch.tensor([0, 1], dtype=torch.int32, device=q.device)
-    sink = torch.zeros(8, device=q.device)
+    sink = torch.zeros(8, device=q.device, dtype=torch.float32)
     out = pa_decode_sparse(
         q, kv, ids, ptr, sink, scale, block_h=16, kv_splits=kv_splits
     )
