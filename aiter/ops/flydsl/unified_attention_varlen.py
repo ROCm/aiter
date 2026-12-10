@@ -352,17 +352,30 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             q_tiled = fx.logical_divide(q_buf, fx.make_layout(1, 1))
             q_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
             q_reg = fx.make_rmem_tensor(fx.make_layout(8, 1), fx.BFloat16)
+            # kk -> the fragment's dim offset within a row, the lane's own
+            # 16 g (FP8) or 8 g (BF16) apart. FP8 reads the dims a K read
+            # holds, 64 (kk // 2) + 8 (kk % 2), which is that split written as
+            # shape and stride; BF16 reads the flat 32 kk. Keeping g out of the
+            # map adds it once per row and leaves each fragment's offset the
+            # compile-time constant a buffer load takes as an immediate.
+            dim_map = (
+                fx.make_layout((2, KK // 2), stride=(8, 64))
+                if const_expr(KV_IS_FP8)
+                else fx.make_layout(KK, stride=32)
+            )
             q_ops = []
             for m in range_constexpr(M):
                 q_idx = queries[m]
                 q_idx = (q_idx < valid).select(q_idx, valid - 1)
                 q_row = first_row + q_idx
                 row_elem = q_row * stride_q_row + l16 * stride_q_head
-                # FP8 matches a K read: dims 64 (kk // 2) + 16 g + 8 (kk % 2).
                 row_elem = row_elem + g * (16 if KV_IS_FP8 else 8)
                 ops_m = []
                 for kk in range_constexpr(KK):
-                    dim = (kk // 2) * 64 + (kk % 2) * 8 if KV_IS_FP8 else kk * 32
+                    # The map is all-static, so read the offset back as a
+                    # Python int: it has to stay a constant to ride in the
+                    # load's immediate rather than become address arithmetic.
+                    dim = fx.crd2idx(kk, dim_map).to_py_value()
                     fx.copy(q_atom, fx.slice(q_tiled, (None, row_elem + dim)), q_reg)
                     ops_m.append(fx.Vector(fx.memref_load_vec(q_reg)))
                 q_ops.append(ops_m)
