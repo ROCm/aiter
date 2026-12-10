@@ -8,8 +8,8 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ..act import sigmoid_f32, situ_mul, tanh_via_sigmoid_f32
-from ..dpp_utils import dpp_xor_f32
+from ..act import sigmoid_f32, situ_mul, swiglu_mul_batch, tanh_via_sigmoid_f32
+from ..dpp_utils import dpp_xor_f32, quad_umax_f32
 from ..kernels_common import LOG2E
 from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
@@ -41,16 +41,17 @@ def _token_offset(srcmap_word, row_units, token_base):
 class TileScheduler:
     """Per-tile expert / gate-base-row resolver (flat persistent loop + XCD swizzle live in kernel body)."""
 
-    def __init__(self, *, expert_rsrc, inter_dim, expert_offset=0):
+    def __init__(self, *, expert_rsrc, inter_dim, experts_per_rank=0):
         self._expert_rsrc = expert_rsrc
         self._inter_dim = inter_dim
-        # Dispatch emits global expert IDs while W1 is rank-local.
-        self._expert_offset = int(expert_offset)
+        # Dispatch emits global expert IDs while W1 is rank-local: a rank's IDs
+        # modulo its expert count are its W1 indices.
+        self._experts_per_rank = int(experts_per_rank)
 
     def expert_of(self, m_tile_i32):
         g = self._expert_rsrc[m_tile_i32]
-        if const_expr(self._expert_offset != 0):
-            return g - fx.Int32(self._expert_offset)
+        if const_expr(self._experts_per_rank != 0):
+            return g % fx.Int32(self._experts_per_rank)
         return g
 
     def gate_base_row(self, expert_i32):
@@ -96,8 +97,8 @@ class ATileLoader:
         if const_expr(self._async_copy):
             assert total_threads % 64 == 0
             total_chunks = sort_block_m * (k_step_bytes // 16)
+            # Whole waves per copy round; the last round may leave waves idle (an FP4 fold tile of 160 rows).
             assert total_chunks % 64 == 0
-            assert total_chunks < total_threads or total_chunks % total_threads == 0
             assert row_bytes % 16 == 0 and k_step_bytes % 16 == 0
             # async_lds: the A copies are async LDS DMA, which the compiler does not make an LDS read wait for, so
             # the K-step's A reads do not drain this step's copy into the other buffer (a read of either buffer
@@ -112,19 +113,23 @@ class ATileLoader:
                 128,
             )
 
-    def for_tile(self, tile_row_base_i32, valid_rows_i32=None, row_map=None, srcs=None):
+    def per_unit(self, zero):
+        """Take the thread id plus ``zero`` (0, opaque per unit) from here on: what the next tile derives from it
+        is computed in that tile, not once ahead of the tile loop (where it is spilled and reloaded per tile).
+        """
+        self._tx = fx.thread_idx.x + zero
+
+    def for_tile(self, tile_row_base_i32, row_map=None, srcs=None):
         """Precompute LDS and tile-local global offsets for one M tile.
 
-        ``valid_rows_i32`` clamps the tile descriptor's num_records, so padding
-        rows read back as zero without touching memory.
         ``row_map`` (fused dedup_rows dispatch) with ``srcs = load_row_map()``: tile
         row r reads token row ``srcmap[tile_row_base + r] & 0xFFFFFF`` of the region
         at byte ``row_map["x_token"]`` of x; offsets from ``row_map["x_bytes"]`` on
-        are out of bounds. Without ``valid_rows_i32``, rows whose source slot is not
-        below ``row_map["rows"]`` are the padding.
+        are out of bounds. Rows whose source slot is not below ``row_map["rows"]``
+        are the padding.
         """
         if const_expr(row_map is not None):
-            assert not self._indexed_input and not self._is_fp4
+            assert not self._indexed_input
             input_iter = fx.get_iter(self._x_tensor)
             input_view = fx.Tensor(
                 fx.make_view(
@@ -150,9 +155,6 @@ class ATileLoader:
             num_records = row_map["x_bytes"]
         else:
             num_records = input_bytes
-            if valid_rows_i32 is not None:
-                assert not self._indexed_input
-                num_records = fx.Int32(valid_rows_i32) * fx.Int32(self._row_bytes)
         self._tile_rsrc = ptr_buf_tensor(
             fx.get_iter(input_view),
             fx.Int32,
@@ -182,10 +184,7 @@ class ATileLoader:
                 # Padding rows point past the buffer and read back as 0.
                 src = srcs[len(self._chunks)]
                 mapped_byte = _token_offset(src, self._row_bytes, row_map["x_token"])
-                if const_expr(valid_rows_i32 is None):
-                    real = (src & fx.Int32(0xFFFFFF)) < fx.Int32(row_map["rows"])
-                else:
-                    real = row < valid_rows_i32
+                real = (src & fx.Int32(0xFFFFFF)) < fx.Int32(row_map["rows"])
                 mapped_byte = real.select(mapped_byte, num_records)
                 self._dma_rows.append(mapped_byte)
             source_row = row
@@ -219,16 +218,21 @@ class ATileLoader:
         self._group_chunks = row_map is not None
 
     def load_row_map(self, tile_row_base_i32, srcmap_rsrc):
-        """The srcmap words of this thread's chunk rows (``for_tile`` row_map; ``srcmap_rsrc`` is ``ptr_buf_tensor(srcmap, fx.Int32)``)."""
+        """The srcmap words of this thread's chunk rows (``for_tile`` row_map; ``srcmap_rsrc`` is ``ptr_buf_tensor(srcmap, fx.Int32)``).
+
+        With a partial copy round, the rows of its idle threads past the tile read its last row.
+        """
         chunks_per_row = self._k_step_bytes // 16
-        return [
-            srcmap_rsrc[
-                tile_row_base_i32 + (fx.Int32(c) + self._tx) // fx.Int32(chunks_per_row)
-            ]
-            for c in range_constexpr(
-                0, self._sort_block_m * chunks_per_row, self._total_threads
-            )
-        ]
+        total_chunks = self._sort_block_m * chunks_per_row
+        out = []
+        for c in range_constexpr(0, total_chunks, self._total_threads):
+            row = (fx.Int32(c) + self._tx) // fx.Int32(chunks_per_row)
+            if const_expr(total_chunks % self._total_threads):
+                row = (row < fx.Int32(self._sort_block_m)).select(
+                    row, fx.Int32(self._sort_block_m - 1)
+                )
+            out.append(srcmap_rsrc[tile_row_base_i32 + row])
+        return out
 
     def load_regs(self, k_step_byte_off):
         """Read this K-step's 16-B chunks gmem->reg (VMEM); only the K-step offset varies. Returns (lds_off, vec4)."""
@@ -272,15 +276,16 @@ class ATileLoader:
         )
         chunks_per_row = self._k_step_bytes // 16
         total_chunks = self._sort_block_m * chunks_per_row
-        copy_waves = min(total_chunks, self._total_threads) // 64
         for round_base in range_constexpr(
             0,
             total_chunks,
             self._total_threads,
         ):
+            # A partial round (fewer chunks left than threads) runs on its leading waves only.
+            remaining = total_chunks - round_base
             copy_active = (
-                self._wave < fx.Int32(copy_waves)
-                if const_expr(total_chunks < self._total_threads)
+                self._wave < fx.Int32(remaining // 64)
+                if const_expr(remaining < self._total_threads)
                 else fx.Boolean(True)
             )
 
@@ -438,21 +443,14 @@ class BScaleLoader:
         lane = fx.thread_idx.x % 64
         self._lane_off = lane
 
-    def load_step(self, base_row_i32, kstep_i32, cache_modifier=0):
+    def load_step(self, base_row_i32, kstep_i32):
         base_group = base_row_i32 // fx.Int32(32)
         kterm = kstep_i32 * fx.Int32(64)
         lane = fx.Int32(self._lane_off)
         out = []
         for g in range_constexpr(self._n_groups):
             off = (base_group + fx.Int32(g)) * fx.Int32(self._row_stride) + kterm + lane
-            if const_expr(cache_modifier == 0):
-                out.append(self._rsrc[off])
-            else:
-                out.append(
-                    buf_copy_load(
-                        self._rsrc, off, fx.Int32, cache_modifier=cache_modifier
-                    )
-                )
+            out.append(self._rsrc[off])
         return out
 
 
@@ -470,10 +468,15 @@ class AScaleLoader:
         indexed_input=False,
         row_map_rsrc=None,
         packed=False,
+        wide=False,
     ):
         # packed: LDS dword (s * n_groups + g) * 64 + lane is that lane's load_step word of group g at K-step s.
         self._packed = packed
         assert not (packed and indexed_input)
+        # wide (packed, row_map): a thread stages chunk c of the rows r and r + 16 of one 32-row group, which are
+        # the two rows of a packed word, so it stores whole dwords; every load is issued before the first store.
+        self._wide = bool(wide)
+        assert packed or not wide
         self._rsrc = scale_rsrc
         self._n_scale = model_dim // 32
         self._lane = fx.thread_idx.x % 64
@@ -486,13 +489,18 @@ class AScaleLoader:
         if self._indexed_input:
             assert row_map_rsrc is not None
 
+    def per_unit(self, zero):
+        """As ATileLoader.per_unit."""
+        self._tx = fx.thread_idx.x + zero
+        self._lane = self._tx % 64
+
     def stage(
         self,
         lds_ascale,
         tile_row_base_i32,
         row_map=None,
-        valid_rows_i32=None,
         srcs=None,
+        after_loads=None,
     ):
         """Copy this tile's E8M0 scale block from global memory to LDS.
 
@@ -548,7 +556,67 @@ class AScaleLoader:
                     fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32), fragment, dst
                 )
 
-        if const_expr(row_map is not None):
+        if const_expr(self._wide):
+            assert row_map is not None and not self._indexed_input
+            n_pairs = (self._sort_block_m // 2) * row_chunks
+            i32_ptr = fx.recast_iter(fx.Int32, lds_ascale.ptr)
+
+            @flyc.jit
+            def store_pair(lin: fx.Int32, v0, v1):
+                if lin < fx.Int32(n_pairs):
+                    q = lin // fx.Int32(row_chunks)
+                    c = lin - q * fx.Int32(row_chunks)
+                    # Chunk c holds the scales of K-steps 2c and 2c + 1 (8 bytes each: K half ks, then K lane k).
+                    # The word of K-step s, group g, lane k * 16 + r % 16 is bytes [r, ks 0], [r + 16, ks 0],
+                    # [r, ks 1], [r + 16, ks 1] (AScaleLoader.load_step).
+                    base = (
+                        c * fx.Int32(2 * self._n_groups) + (q >> fx.Int32(4))
+                    ) * fx.Int32(64) + (q & fx.Int32(15))
+                    w0 = Vec(v0)
+                    w1 = Vec(v1)
+                    for h in range_constexpr(2):
+                        for k in range_constexpr(4):
+                            sh = fx.Int32(8 * k)
+                            m8 = fx.Int32(0xFF)
+                            word = (
+                                (w0[2 * h].shrui(sh) & m8)
+                                | ((w1[2 * h].shrui(sh) & m8) << fx.Int32(8))
+                                | ((w0[2 * h + 1].shrui(sh) & m8) << fx.Int32(16))
+                                | ((w1[2 * h + 1].shrui(sh) & m8) << fx.Int32(24))
+                            )
+                            fx.make_view(
+                                fx.add_offset(
+                                    i32_ptr,
+                                    base + fx.Int32(h * self._n_groups * 64 + k * 16),
+                                ),
+                                fx.make_layout(1, 1),
+                            ).store(Vec.from_elements([word], fx.Int32))
+
+            loads = []
+            for i, c0 in enumerate(range_constexpr(0, n_pairs, self._total_threads)):
+                lin = fx.Int32(c0) + self._tx
+                lin_c = (lin < fx.Int32(n_pairs)).select(lin, fx.Int32(n_pairs - 1))
+                chunk = lin_c - (lin_c // fx.Int32(row_chunks)) * fx.Int32(row_chunks)
+                vs = []
+                for h in range_constexpr(2):
+                    src = srcs[2 * i + h]
+                    row_group = _token_offset(src, row_chunks, row_map["scale_token"])
+                    real = (src & fx.Int32(0xFFFFFF)) < fx.Int32(row_map["rows"])
+                    vs.append(
+                        buf_copy_load(
+                            self._rsrc,
+                            real.select(row_group, fx.Int32(0)) + chunk,
+                            fx.Int32,
+                            unit_elems=4,
+                        )
+                    )
+                loads.append((lin, vs))
+            if const_expr(after_loads is not None):
+                after_loads()
+                rocdl.sched_barrier(0)
+            for lin, vs in loads:
+                store_pair(lin, vs[0], vs[1])
+        elif const_expr(row_map is not None):
             assert not self._indexed_input
 
             @flyc.jit
@@ -560,10 +628,7 @@ class AScaleLoader:
                 lin = fx.Int32(c) + self._tx
                 row = lin // fx.Int32(row_chunks)
                 row_group = _token_offset(srcs[i], row_chunks, row_map["scale_token"])
-                if const_expr(valid_rows_i32 is None):
-                    real = (srcs[i] & fx.Int32(0xFFFFFF)) < fx.Int32(row_map["rows"])
-                else:
-                    real = row < valid_rows_i32
+                real = (srcs[i] & fx.Int32(0xFFFFFF)) < fx.Int32(row_map["rows"])
                 copy_mapped(
                     lin,
                     real.select(row_group, fx.Int32(0))
@@ -620,6 +685,17 @@ class AScaleLoader:
         row_chunks = self._n_scale // 16
         assert self._n_scale % 16 == 0
         out = []
+        if const_expr(self._wide):
+            # Two words a copy round: the rows r and r + 16 of this thread's row pair (stage, wide).
+            n_pairs = (self._sort_block_m // 2) * row_chunks
+            for c in range_constexpr(0, n_pairs, self._total_threads):
+                lin = fx.Int32(c) + self._tx
+                lin = (lin < fx.Int32(n_pairs)).select(lin, fx.Int32(n_pairs - 1))
+                q = lin // fx.Int32(row_chunks)
+                row = (q >> fx.Int32(4)) * fx.Int32(32) + (q & fx.Int32(15))
+                out.append(srcmap_rsrc[tile_row_base_i32 + row])
+                out.append(srcmap_rsrc[tile_row_base_i32 + row + fx.Int32(16)])
+            return out
         for c in range_constexpr(
             0, self._sort_block_m * row_chunks, self._total_threads
         ):
@@ -673,7 +749,10 @@ class AScaleLoader:
 class MfmaScaleGU:
     """Gate/up scaled-MFMA atoms for FP8/FP4 A x FP4 B."""
 
-    def __init__(self, *, m_repeat, num_acc_n, a_dtype="fp8"):
+    def __init__(self, *, m_repeat, num_acc_n, a_dtype="fp8", a_look=False):
+        # a_look: the A-major K-steps read each A operand one MFMA group ahead of its use (two operands live), so
+        # its LDS latency passes under the previous group's MFMAs instead of in front of its own.
+        self._a_look = bool(a_look)
         self._m_repeat = m_repeat
         self._num_acc_n = num_acc_n
         self._is_fp4 = a_dtype == "fp4"
@@ -759,18 +838,29 @@ class MfmaScaleGU:
                     )
         return acc, b_next
 
-    def call_pipe_am(self, a_load, b_prev, acc, sa, sb, load_next):
-        """A-major pipe: lazy-A per (mi,ksub) overlaps next A ds_read with MFMA; next-B loads spread over groups."""
+    def call_pipe_am(self, a_load, b_prev, acc, sa, sb, load_next, groups=None):
+        """A-major pipe: lazy-A per (mi,ksub) overlaps next A ds_read with MFMA; next-B loads spread over groups.
+
+        ``groups``: only the first ``groups`` 16-row groups run (the others hold padding rows; their accumulators
+        keep their value)."""
         nn = self._num_acc_n
         b_next = [None] * nn
-        ngrp = self._m_repeat * _PACK
+        m_rep = self._m_repeat if groups is None else int(groups)
+        ngrp = m_rep * _PACK
         g = 0
         nb = 0
-        for mi in range_constexpr(self._m_repeat):
+        a_ahead = a_load(0, 0) if const_expr(self._a_look) else None
+        for mi in range_constexpr(m_rep):
             ia = mi % _PACK
             sa_v = sa[mi // _PACK]
             for ksub in range_constexpr(_PACK):
-                a_op = a_load(mi, ksub)
+                if const_expr(self._a_look):
+                    a_op = a_ahead
+                    if const_expr(g + 1 < ngrp):
+                        a_ahead = a_load((g + 1) // _PACK, (g + 1) % _PACK)
+                        fx.rocdl.sched_barrier(0)
+                else:
+                    a_op = a_load(mi, ksub)
                 tgt = ((g + 1) * nn) // ngrp
                 while nb < tgt:
                     b_next[nb] = load_next(nb)
@@ -793,13 +883,24 @@ class MfmaScaleGU:
             nb += 1
         return acc, b_next
 
-    def call_pipe_am_final(self, a_load, b_prev, acc, sa, sb):
-        """Consume the final prefetched B step without redundant loads."""
-        for mi in range_constexpr(self._m_repeat):
+    def call_pipe_am_final(self, a_load, b_prev, acc, sa, sb, groups=None):
+        """Consume the final prefetched B step without redundant loads (``groups`` as call_pipe_am)."""
+        g = 0
+        m_rep = self._m_repeat if groups is None else int(groups)
+        ngrp = m_rep * _PACK
+        a_ahead = a_load(0, 0) if const_expr(self._a_look) else None
+        for mi in range_constexpr(m_rep):
             ia = mi % _PACK
             sa_v = sa[mi // _PACK]
             for ksub in range_constexpr(_PACK):
-                a_op = a_load(mi, ksub)
+                if const_expr(self._a_look):
+                    a_op = a_ahead
+                    if const_expr(g + 1 < ngrp):
+                        a_ahead = a_load((g + 1) // _PACK, (g + 1) % _PACK)
+                        fx.rocdl.sched_barrier(0)
+                    g += 1
+                else:
+                    a_op = a_load(mi, ksub)
                 for ni in range_constexpr(self._num_acc_n):
                     aidx = self.idx(mi, ni)
                     acc[aidx] = self._mfma(
@@ -834,6 +935,32 @@ def _e8m0_scale(amax):
     return e8m0, quant_scale
 
 
+def _silu_f32(g, fast=False, afn=False):
+    if const_expr(fast):
+        return g * sigmoid_f32(g)
+    # afn: no denormal-result path around the exp2 (same bits for arguments above -126).
+    emu = (g * fx.Float32(-LOG2E)).exp2(fastmath="afn" if afn else None)
+    return g * (fx.Float32(1.0) / (fx.Float32(1.0) + emu))
+
+
+def silu_mul_f32(g, u, swiglu_limit=0.0, fast=False, afn=False):
+    """silu(g) * u; with ``swiglu_limit`` > 0, g is clamped above and u to +-swiglu_limit first."""
+    if swiglu_limit <= 0:
+        return _silu_f32(g, fast) * u
+    assert not afn or swiglu_limit < 80
+    limit = fx.Float32(swiglu_limit)
+    return _silu_f32(-(-g).maximumf(-limit), fast, afn) * fx.clampf(u, -limit, limit)
+
+
+def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False, afn=False):
+    """``act`` of gate g and up u: silu_mul_f32, or SwiGLU-OAI ("swigluoai": g clamped above and u to
+    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1))."""
+    if act == "swigluoai":
+        return swiglu_mul_batch([g], [u], fx.Float32(-swiglu_limit))[0]
+    assert act == "silu", f"unsupported gated act {act!r}"
+    return silu_mul_f32(g, u, swiglu_limit, fast, afn)
+
+
 class SiluQuantEpilogue:
     """silu(gate)*up -> fp8/fp4 + per-32 E8M0 out-scale."""
 
@@ -841,7 +968,7 @@ class SiluQuantEpilogue:
     def __init__(self, *, out_rsrc, out_scale_rsrc, sorted_rsrc, tokens, inter_dim, m_repeat, num_acc_n,
         sort_block_m, tile_n, num_waves, lds_out, evec, swiglu_limit=0.0, always_valid=False,
         out_tensor=None, out_dtype="fp8", act="silu", situ_beta=1.0, situ_linear_beta=1.0,
-        out_cache_modifier=0, tile_rows=None, lean=0, fused_v8=False):
+        out_cache_modifier=0, tile_rows=None, lean=0, fused_v8=False, under=None):
     # fmt: on
         self._out_rsrc = out_rsrc
         self._out_scale_rsrc = out_scale_rsrc
@@ -860,7 +987,8 @@ class SiluQuantEpilogue:
         self._act = act
         self._situ_beta = float(situ_beta)
         self._situ_linear_beta = float(situ_linear_beta)
-        assert act in ("silu", "situv2"), f"unsupported mega_moe act {act!r}"
+        assert act in ("silu", "situv2", "swigluoai"), f"unsupported mega_moe act {act!r}"
+        assert act != "swigluoai" or self._swiglu_limit > 0, "swigluoai requires a positive swiglu_limit"
         if act == "situv2":
             assert self._situ_beta > 0.0 and self._situ_linear_beta > 0.0, \
                 "situv2 requires positive beta / linear_beta"
@@ -879,24 +1007,25 @@ class SiluQuantEpilogue:
         # so Stage1's evec=8 never routes FP4 to the FP8 store path (which would
         # write FP8 words into the Int8 FP4 buffer).
         self._evec = 2 if self._is_fp4 else evec
-        # fused_v8: the fused kernels' evec 8 store pass (_store_quant_vec8_fused: valid rows, a store cache policy,
-        # tile_rows); lean (fused_v8 only): bit 0 = that pass without serial waits, bit 1 = fast SiLU.
+        # fused_v8: the fused kernels' evec 8 store pass (_store_quant_vec8_fused: a store cache policy, tile_rows);
+        # lean (fused_v8 only): bit 0 = that pass without serial waits, bit 1 = fast SiLU.
         assert not (fused_v8 and self._evec == 8) or out_tensor is not None
         assert not lean or (fused_v8 and self._evec == 8)
         self._fused_v8 = fused_v8
+        # under: (..., thread 0's call before the staging pass's barrier), see FusedStage1Knobs.claim_under.
+        self._under = under
         self._lean = bool(lean & 1)
         self._fast_silu = bool(lean & 2)
+        # bit 2: the accumulator staging pass takes its lane offsets from the tile as well (its 64 LDS address
+        # vectors are otherwise hoisted out of the persistent loop, spilled and reloaded one by one per tile).
+        self._acc_fresh = bool(lean & 4)
+        # bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
+        self._tight = bool(lean & 16)
         # Default store cache policy; 17 (sc0|sc1) makes the outputs visible to
         # consumers on other CUs of the same kernel.
         self._out_cache_modifier = int(out_cache_modifier)
         self._lane = fx.thread_idx.x % 64
         self._sorted_scale_cols_i32 = (inter_dim // 32 + 7) // 8 * 8
-
-    def _silu(self, g):
-        if const_expr(self._fast_silu):
-            return g * sigmoid_f32(g)
-        emu = (g * fx.Float32(-LOG2E)).exp2()
-        return g * (fx.Float32(1.0) / (fx.Float32(1.0) + emu))
 
     def _combine(self, acc):
         gui_n = self._num_acc_n // _PACK
@@ -926,12 +1055,8 @@ class SiluQuantEpilogue:
                 for i in range_constexpr(4)
             ]
             return Vec.from_elements(elems, fx.Float32)
-        if self._swiglu_limit <= 0:
-            elems = [self._silu(gv[i]) * uv[i] for i in range_constexpr(4)]
-            return Vec.from_elements(elems, fx.Float32)
-        limit = fx.Float32(self._swiglu_limit)
         elems = [
-            self._silu(-(-gv[i]).maximumf(-limit)) * fx.clampf(uv[i], -limit, limit)
+            gated_act_f32(gv[i], uv[i], self._act, self._swiglu_limit, self._fast_silu)
             for i in range_constexpr(4)
         ]
         return Vec.from_elements(elems, fx.Float32)
@@ -967,14 +1092,9 @@ class SiluQuantEpilogue:
             out_row_base = slot * fx.Int32(self._inter_dim)
         return row_g, valid, out_row_base
 
-    def store(self, acc, tile_i32, tile_row_base_i32, n_tile_base_i32, valid_rows_i32=None, store_cm=None):
-        """Quantize and store one tile.
-
-        ``valid_rows_i32`` drops the output and scale stores of padding rows;
-        ``store_cm`` overrides the constructor's store cache policy.
-        """
-        if store_cm is None:
-            store_cm = self._out_cache_modifier
+    def store(self, acc, tile_i32, tile_row_base_i32, n_tile_base_i32):
+        """Quantize and store one tile."""
+        store_cm = self._out_cache_modifier
         combined = self._combine(acc)
         n_per = len(combined) // self._m_repeat
         out_elem = fx.Int8 if const_expr(self._is_fp4) else fx.Int16
@@ -987,16 +1107,15 @@ class SiluQuantEpilogue:
             out_rsrc = ptr_buf_tensor(
                 fx.get_iter(tile_view),
                 out_elem,
-                num_records_bytes=(
-                    self._sort_block_m * self._out_row_bytes
-                    if valid_rows_i32 is None
-                    else valid_rows_i32 * fx.Int32(self._out_row_bytes)
-                ),
+                num_records_bytes=self._sort_block_m * self._out_row_bytes,
             )
         else:
             out_rsrc = self._out_rsrc
 
         tx = fx.thread_idx.x
+        if const_expr(self._acc_fresh):
+            tile_zero = (tile_i32 < fx.Int32(0)).select(tile_i32, fx.Int32(0))
+            tx = (tx + tile_zero) & fx.Int32(self._num_waves * 64 - 1)
         wave = tx // fx.Int32(64)
         lane = tx % fx.Int32(64)
         l16 = lane % fx.Int32(16)
@@ -1015,13 +1134,15 @@ class SiluQuantEpilogue:
                     idx = row * fx.Int32(cs_tile_n) + col
                     ptr = fx.add_offset(cptr, fx.make_int_tuple(idx))
                     fx.ptr_store(Vec.from_elements([v4[ii]], fx.Float32), ptr)
+        if const_expr(self._under is not None and self._under[1] is not None):
+            self._under[1]()
         gpu.barrier()
 
         if const_expr(self._evec == 8 and self._fused_v8):
-            self._store_quant_vec8_fused(cptr, tile_i32, n_tile_base_i32, cbase, valid_rows_i32, store_cm)
+            self._store_quant_vec8_fused(cptr, tile_i32, n_tile_base_i32, cbase)
             return
         if const_expr(self._evec == 8):
-            assert valid_rows_i32 is None and store_cm == 0
+            assert store_cm == 0
             self._store_quant_vec8(tile_i32, tile_row_base_i32, n_tile_base_i32, cbase, cptr, cs_tile_n)
             return
 
@@ -1051,8 +1172,6 @@ class SiluQuantEpilogue:
                 tok = self._sorted_rsrc[slot]
                 valid = tok < fx.Int32(self._tokens)
                 out_row_base = slot * fx.Int32(self._out_row_bytes)
-            if const_expr(valid_rows_i32 is not None):
-                valid = valid & (row < valid_rows_i32)
             for nr in range_constexpr(n_reps):
                 col0 = fx.Int32(nr * NLANE * EVEC) + nlane * fx.Int32(EVEC)
                 idx = row * fx.Int32(cs_tile_n) + col0
@@ -1098,8 +1217,6 @@ class SiluQuantEpilogue:
 
                 col_s = gcol >> fx.Int32(5)
                 is_writer = (gcol & fx.Int32(31)) == fx.Int32(0)
-                if const_expr(valid_rows_i32 is not None):
-                    is_writer = is_writer & (row < valid_rows_i32)
                 d0 = row_g >> fx.Int32(5)
                 d1 = (row_g >> fx.Int32(4)) & fx.Int32(1)
                 d2 = row_g & fx.Int32(15)
@@ -1173,12 +1290,11 @@ class SiluQuantEpilogue:
             self._out_scale_rsrc[byte_off] = e8m0_v.to(fx.Int8)
         wait_lds_barrier()
 
-    def _store_quant_vec8_fused(self, cptr, tile_i32, n_tile_base_i32, cbase, valid_rows_i32, store_cm):
+    def _store_quant_vec8_fused(self, cptr, tile_i32, n_tile_base_i32, cbase):
         """The fused kernels' store pass with 8 columns per lane: 4 lanes share a 32-column scale group.
 
-        Unlike _store_quant_vec8 it drops padding rows past ``valid_rows_i32``,
-        takes the store cache policy and stores only the tile's leading
-        ``tile_rows`` rows.
+        Unlike _store_quant_vec8 it applies the output cache policy and stores only
+        the tile's leading ``tile_rows`` rows.
         """
         tx = fx.thread_idx.x
         if const_expr(self._lean):
@@ -1202,11 +1318,7 @@ class SiluQuantEpilogue:
             tile_iter,
             fx.Int32,
             unit_elems=2,
-            num_records_bytes=(
-                fx.Int32(self._sort_block_m * self._inter_dim)
-                if valid_rows_i32 is None
-                else valid_rows_i32 * fx.Int32(self._inter_dim)
-            ),
+            num_records_bytes=fx.Int32(self._sort_block_m * self._inter_dim),
         )
         col0 = nlane * fx.Int32(8)
         gcol = n_tile_base_i32 // fx.Int32(2) - cbase + col0
@@ -1225,26 +1337,32 @@ class SiluQuantEpilogue:
             row_g = tile_i32 * fx.Int32(self._sort_block_m) + row
             frag = frags[mr] if const_expr(self._lean) else load_row(mr)
             v = [frag[i] for i in range_constexpr(8)]
-            a = [x.maximumf(fx.Float32(0.0) - x) for x in v]
-            m = a[0]
-            for i in range_constexpr(1, 8):
-                m = m.maximumf(a[i])
-            for off in (1, 2):
-                if const_expr(self._lean):
-                    m = m.maximumf(fx.Float32(dpp_xor_f32(m, off)))
-                else:
-                    m = m.maximumf(m.shuffle_xor(fx.Int32(off), c64))
+            if const_expr(self._tight):
+                m = fx.math.absf(v[0])
+                for i in range_constexpr(1, 8):
+                    m = m.maximumf(fx.math.absf(v[i]))
+                m = quad_umax_f32(m)
+            else:
+                a = [x.maximumf(fx.Float32(0.0) - x) for x in v]
+                m = a[0]
+                for i in range_constexpr(1, 8):
+                    m = m.maximumf(a[i])
+                for off in (1, 2):
+                    if const_expr(self._lean):
+                        m = m.maximumf(fx.Float32(dpp_xor_f32(m, off)))
+                    else:
+                        m = m.maximumf(m.shuffle_xor(fx.Int32(off), c64))
             e8m0_v, quant_scale = _e8m0_scale(m)
             words = []
             for w in range_constexpr(2):
-                lo = rocdl.cvt_pk_fp8_f32(T.i32, v[4 * w] * quant_scale, v[4 * w + 1] * quant_scale, fx.Int32(0), False)
+                q0 = v[4 * w] * quant_scale
+                seed = q0.bitcast(fx.Int32) if const_expr(self._tight) else fx.Int32(0)
+                lo = rocdl.cvt_pk_fp8_f32(T.i32, q0, v[4 * w + 1] * quant_scale, seed, False)
                 words.append(fx.Int32(rocdl.cvt_pk_fp8_f32(
                     T.i32, v[4 * w + 2] * quant_scale, v[4 * w + 3] * quant_scale, lo, True)))
-            valid = fx.Boolean(True) if valid_rows_i32 is None else row < valid_rows_i32
-            out_byte = valid.select(row * fx.Int32(self._inter_dim) + gcol, fx.Int32(0x40000000))
+            out_byte = row * fx.Int32(self._inter_dim) + gcol
             buf_copy_store(out_vec, out_byte // fx.Int32(8), Vec.from_elements(words, fx.Int32), fx.Int32,
-                unit_elems=2, cache_modifier=store_cm)
-            writer = is_writer if valid_rows_i32 is None else is_writer & (row < valid_rows_i32)
+                unit_elems=2, cache_modifier=self._out_cache_modifier)
             d0 = row_g >> fx.Int32(5)
             d1 = (row_g >> fx.Int32(4)) & fx.Int32(1)
             d2 = row_g & fx.Int32(15)
@@ -1252,6 +1370,6 @@ class SiluQuantEpilogue:
             d4 = (col_s >> fx.Int32(2)) & fx.Int32(1)
             d5 = col_s & fx.Int32(3)
             byte_off = d0 * n32 + d3 * fx.Int32(256) + d5 * fx.Int32(64) + d2 * fx.Int32(4) + d4 * fx.Int32(2) + d1
-            byte_off = writer.select(byte_off, fx.Int32(0x40000000))
-            buf_copy_store(self._out_scale_rsrc, byte_off, e8m0_v.to(fx.Int8), fx.Int8, cache_modifier=store_cm)
+            byte_off = is_writer.select(byte_off, fx.Int32(0x40000000))
+            buf_copy_store(self._out_scale_rsrc, byte_off, e8m0_v.to(fx.Int8), fx.Int8, cache_modifier=self._out_cache_modifier)
         wait_lds_barrier()

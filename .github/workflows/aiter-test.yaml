@@ -7,6 +7,8 @@ on:
     # labeled: re-run when adding ci:mi300x for MI300X standard tests or ci:multi-gpu for 8-GPU tests
     types: [opened, synchronize, reopened, ready_for_review, labeled]
     branches: [main]  # Triggers on PRs targeting `main`
+  pull_request_review:
+    types: [submitted]
 
   workflow_dispatch:
   schedule:
@@ -14,13 +16,13 @@ on:
 
 concurrency:
   # Keep scheduled main runs from blocking push-triggered validation.
-  # Keep opt-in label runs from canceling normal PR validation.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ github.event.action == 'labeled' && github.event.label.name || 'default' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # Keep PR validation to one active run per PR and opt-in label.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.number && 'pr' || github.event_name }}-${{ github.event.action == 'labeled' && github.event.label.name || 'default' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'pull_request_review' }}
 
 env:
-  GPU_ARCH_LIST: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
-  AITER_PREBUILD_CACHE_SUFFIX: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942-gfx950' || 'gfx950' }}
+  GPU_ARCH_LIST: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
+  AITER_PREBUILD_CACHE_SUFFIX: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942-gfx950' || 'gfx950' }}
   AITER_WHEEL_ARTIFACT_NAME: aiter-whl-${{ github.run_id }}
   AITER_PREBUILD_MAX_JOBS: "64"
 
@@ -44,13 +46,13 @@ jobs:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           EVENT_ACTION: ${{ github.event.action }}
           LABEL_NAME: ${{ github.event.label.name }}
-          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref }}
           PR_TITLE: ${{ github.event.pull_request.title }}
-          HAS_MULTIGPU_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:multi-gpu') && 'true' || 'false' }}
+          HAS_MULTIGPU_LABEL: ${{ github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'ci:multi-gpu') && 'true' || 'false' }}
         run: |
           set -euo pipefail
 
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+          if [ -z "${PR_NUMBER:-}" ]; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
             if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
               echo "run_multigpu_tests=true" >> "$GITHUB_OUTPUT"
@@ -87,7 +89,9 @@ jobs:
             exit 0
           fi
 
-          if [ "${EVENT_ACTION}" = "labeled" ]; then
+          # ci:extended-test is handled by Extended Test, but Aiter Test should
+          # still use normal changed-file scope instead of creating an empty run.
+          if [ "${EVENT_ACTION}" = "labeled" ] && [ "${LABEL_NAME}" != "ci:extended-test" ]; then
             if [ "${LABEL_NAME}" = "ci:mi300x" ]; then
               echo "run_tests=true" >> "$GITHUB_OUTPUT"
               echo "run_multigpu_tests=false" >> "$GITHUB_OUTPUT"
@@ -152,35 +156,62 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+  ci-gate:
+    uses: ./.github/workflows/heavy-ci-gate.yaml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      paths-ignore: |
+        **/*.md
+        docs/**
+        LICENSE
+        .gitignore
+        .github/actionlint.yaml
+        .github/scripts/aiter_revert_fast.py
+        .github/scripts/sglang_downstream.py
+        .claude/*
+        op_tests/windows/*
+      duplicate-job-patterns: |
+        build_aiter_wheels
+        Standard Tests (1 GPU)
+        Standard Test Results
+
   ci_config:
     if: >-
-      needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
-      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true'
-    needs: detect_aiter_test_scope
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
+      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true')
+    needs: [detect_aiter_test_scope, ci-gate]
     uses: ./.github/workflows/ci-config.yaml
 
   check-signal:
     if: >-
-      needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
-      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true'
-    needs: detect_aiter_test_scope
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
+      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true')
+    needs: [detect_aiter_test_scope, ci-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Wait for Checks workflow
         run: ./.github/scripts/check_signal.sh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECK_SIGNAL_EVENT_NAME: ${{ github.event.pull_request && 'pull_request' || github.event_name }}
+          CHECK_SIGNAL_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref || github.ref_name }}
+          CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
   build_aiter_wheels:
     if: >-
-      needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
-      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true'
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
+      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true')
     runs-on: ${{ matrix.build_enabled && 'build-only-aiter' || 'ubuntu-latest' }}
-    needs: [detect_aiter_test_scope, check-signal, ci_config]
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, ci_config]
     permissions:
       id-token: write
       contents: read
@@ -197,7 +228,7 @@ jobs:
         if: ${{ matrix.build_enabled }}
         id: restore_aiter_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -218,7 +249,7 @@ jobs:
 
       - name: Checkout code
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
@@ -351,14 +382,33 @@ jobs:
 
           wheel = wheels[0]
           with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
               kernels = sorted(
-                  name for name in zf.namelist()
+                  name for name in names
                   if name.startswith("aiter/jit/") and name.endswith(".so")
               )
 
           print("=== Prebuilt kernel validation ===")
           print(f"Wheel: {wheel}")
           print(f"Prebuilt kernel .so files: {len(kernels)}")
+          fly = "aiter/jit/flydsl_cache/"
+          jit = [n for n in names if n.startswith(fly) and n.endswith(".pkl")]
+          aot = [n for n in names if n.startswith(fly + "aot/") and n.endswith(".o")]
+          print(f"FlyDSL JIT artifacts (flydsl_cache/<kernel>/*.pkl): {len(jit)}")
+          print(f"FlyDSL AOT entries (flydsl_cache/aot/<fingerprint>/<cache>/*.o): {len(aot)}")
+          # The build replays the MoE tables only: a tuned GEMM shape is built
+          # on the device at its first lookup (aiter/ops/flydsl/aot_warm_up.py),
+          # so the wheel should carry no entry of a GEMM cache.
+          # The caches of aiter/aot/flydsl/gemm.py's tables (sources.py), not
+          # the MoE ones nor the QKV front's mxfp8_gemm_decode_splitk.
+          gemm_caches = ("preshuffle_gemm", "gemm_", "mxscale_preshuffle", "bmm_")
+          gemm = [n for n in aot if n.split("/")[-2].startswith(gemm_caches)]
+          print(f"FlyDSL AOT entries of GEMM caches: {len(gemm)}")
+          if gemm:
+              print(
+                  f"::warning::The wheel carries {len(gemm)} FlyDSL GEMM AOT entries, e.g. {gemm[0]}: "
+                  "was it built with AITER_FLYDSL_AOT_PREBUILD_GEMM=1, or from a tree with an old flydsl_cache?"
+              )
           for kernel in kernels:
               print(kernel)
 
@@ -383,14 +433,14 @@ jobs:
       - name: Save Aiter wheel cache
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: aiter_wheels
           key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
       - name: Upload wheel as artifact
         if: ${{ matrix.build_enabled }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py${{ matrix.python_version }}
           path: aiter_wheels/*.whl
@@ -416,14 +466,14 @@ jobs:
       contents: read
     steps:
       - name: Download all wheel artifacts
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         with:
           pattern: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py*
           path: all-wheels
           merge-multiple: true
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           aws-region: us-east-1
           role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
@@ -522,16 +572,16 @@ jobs:
           CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.AITER_WHEEL_CLOUDFRONT_DISTRIBUTION_ID }}
 
   split_aiter_tests:
-    if: ${{ needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
+    if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
     runs-on: ubuntu-latest
-    needs: [detect_aiter_test_scope, check-signal, build_aiter_wheels]
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels]
     outputs:
       shard_count: 8
       standard_matrix: ${{ steps.standard_matrix.outputs.matrix }}
       expected_standard_runners: ${{ steps.standard_matrix.outputs.expected_runners }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
@@ -544,6 +594,7 @@ jobs:
           EVENT_ACTION: ${{ github.event.action }}
           LABEL_NAME: ${{ github.event.label.name }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          IS_PR_EVENT: ${{ github.event.pull_request && 'true' || 'false' }}
         run: |
           python3 - <<'PY'
           import json
@@ -551,12 +602,12 @@ jobs:
 
           labels = json.loads(os.environ.get("PR_LABELS") or "[]") or []
           labeled_event = (
-              os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+              os.environ["IS_PR_EVENT"] == "true"
               and os.environ.get("EVENT_ACTION") == "labeled"
           )
           run_mi35x = not labeled_event
           run_mi300x = os.environ["GITHUB_REF"] == "refs/heads/main" or (
-              os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+              os.environ["IS_PR_EVENT"] == "true"
               and (
                   "ci:mi300x" in labels
                   or (
@@ -592,7 +643,7 @@ jobs:
           PY
 
       - name: Upload test shard lists as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aiter_shards
           path: aiter_shard_*.list
@@ -600,9 +651,10 @@ jobs:
 
   prepare_triton_wheel:
     if: >-
-      needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
-      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true'
-    needs: [detect_aiter_test_scope, check-signal, ci_config]
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
+      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true')
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, ci_config]
     uses: ./.github/workflows/prepare-triton-wheel.yaml
     with:
       docker-image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
@@ -613,12 +665,13 @@ jobs:
     name: Detect Multi-GPU Test Scope
     if: >-
       always() &&
+      needs.ci-gate.outputs.should_run == 'true' &&
       (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
       needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true') &&
       needs.check-signal.result == 'success' &&
       needs.build_aiter_wheels.result == 'success' &&
       needs.prepare_triton_wheel.result == 'success'
-    needs: [detect_aiter_test_scope, check-signal, build_aiter_wheels, prepare_triton_wheel]
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels, prepare_triton_wheel]
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -637,7 +690,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+          if [ -z "${PR_NUMBER:-}" ]; then
             if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
               echo "run_multigpu_tests=true" >> "$GITHUB_OUTPUT"
               echo "reason=main_branch" >> "$GITHUB_OUTPUT"
@@ -681,10 +734,11 @@ jobs:
 
   standard:
     if: >-
+      needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x')
     name: Standard Tests (1 GPU)
-    needs: [detect_aiter_test_scope, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
+    needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
@@ -696,7 +750,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
@@ -735,7 +789,7 @@ jobs:
 
       - name: Download test shard lists
         id: download_aiter_shards
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         timeout-minutes: 15
         with:
           name: aiter_shards
@@ -753,7 +807,7 @@ jobs:
       - name: Restore Aiter wheel cache
         id: restore_aiter_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -763,7 +817,7 @@ jobs:
       - name: Download Aiter wheel artifact
         if: steps.restore_aiter_wheel.outputs.cache-hit != 'true'
         id: download_aiter_wheel
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -773,7 +827,7 @@ jobs:
       - name: Retry Download Aiter wheel artifact
         if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel.outcome == 'failure'
         id: retry_aiter_wheel
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py3.12
@@ -786,7 +840,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -796,7 +850,7 @@ jobs:
       - name: Download Triton wheel artifact
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
         id: download_triton_wheel
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -827,7 +881,7 @@ jobs:
         id: restore_ck_submodule
         if: ${{ github.event_name != 'schedule' }}
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -947,7 +1001,7 @@ jobs:
       - name: Save CK submodule cache
         if: ${{ github.event_name != 'schedule' && steps.sync_ck_submodule.outputs.fetched == 'true' }}
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             .git/modules/3rdparty/composable_kernel
@@ -1003,13 +1057,15 @@ jobs:
           for kernel in kernels:
               copy2(kernel, workspace_jit / kernel.name)
 
-          # Source imports discover FlyDSL AOT entries under their own jit dir.
-          # Reuse the wheel's cache instead of JIT-compiling the CSV sweep again.
+          # Source imports discover the FlyDSL cache under their own jit dir:
+          # JIT artifacts (<kernel>/*.pkl) and export_to_c AOT entries
+          # (aot/<fingerprint>/<cache>/*.o). Reuse the wheel's cache instead of
+          # compiling the CSV sweep again.
           installed_cache = installed_jit / "flydsl_cache"
           workspace_cache = workspace_jit / "flydsl_cache"
           if installed_cache.is_dir() and not workspace_cache.exists():
               workspace_cache.symlink_to(installed_cache, target_is_directory=True)
-              print(f"Linked FlyDSL AOT cache from {installed_cache} to {workspace_cache}")
+              print(f"Linked FlyDSL cache from {installed_cache} to {workspace_cache}")
 
           print(
               f"Synced {len(kernels)} prebuilt kernels from {installed_jit} "
@@ -1066,7 +1122,7 @@ jobs:
           python3 ./.github/scripts/collect_logs.py latest_test.log >> $GITHUB_STEP_SUMMARY
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: standard-test-log-${{ matrix.runner }}-shard-${{ matrix.shard_idx }}
@@ -1081,7 +1137,7 @@ jobs:
           always() &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
           matrix.label == 'MI35X'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: moe-2stage-full-matrix-log-${{ github.run_id }}
           path: full_matrix.log
@@ -1100,14 +1156,15 @@ jobs:
   standard-test-finish:
     if: >-
       always() &&
+      needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x')
     name: Standard Test Results
     runs-on: ubuntu-latest
-    needs: [detect_aiter_test_scope, split_aiter_tests, standard]
+    needs: [detect_aiter_test_scope, ci-gate, split_aiter_tests, standard]
     steps:
       - name: Download all test logs
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         timeout-minutes: 15
         continue-on-error: true
         with:
@@ -1154,8 +1211,8 @@ jobs:
 
   multi-gpu:
     name: Multi-GPU Tests (8 GPU)
-    if: ${{ needs.detect_multigpu_test_scope.outputs.run_multigpu_tests == 'true' }}
-    needs: [detect_multigpu_test_scope, build_aiter_wheels, prepare_triton_wheel, ci_config]
+    if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_multigpu_test_scope.outputs.run_multigpu_tests == 'true' }}
+    needs: [ci-gate, detect_multigpu_test_scope, build_aiter_wheels, prepare_triton_wheel, ci_config]
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
@@ -1169,14 +1226,14 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Restore Aiter wheel cache
         id: restore_aiter_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -1186,7 +1243,7 @@ jobs:
       - name: Download Aiter wheel artifact
         if: steps.restore_aiter_wheel.outputs.cache-hit != 'true'
         id: download_aiter_wheel
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -1195,7 +1252,7 @@ jobs:
 
       - name: Retry Download Aiter wheel artifact
         if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel.outcome == 'failure'
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py3.12
@@ -1208,7 +1265,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -1217,7 +1274,7 @@ jobs:
 
       - name: Download Triton wheel artifact
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -1248,7 +1305,7 @@ jobs:
         id: restore_ck_submodule
         if: ${{ github.event_name != 'schedule' }}
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -1348,7 +1405,7 @@ jobs:
       - name: Save CK submodule cache
         if: ${{ github.event_name != 'schedule' && steps.sync_ck_submodule.outputs.fetched == 'true' }}
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             .git/modules/3rdparty/composable_kernel
@@ -1416,6 +1473,13 @@ jobs:
           for kernel in kernels:
               copy2(kernel, workspace_jit / kernel.name)
 
+          # The FlyDSL cache (JIT artifacts and AOT entries), as above.
+          installed_cache = installed_jit / "flydsl_cache"
+          workspace_cache = workspace_jit / "flydsl_cache"
+          if installed_cache.is_dir() and not workspace_cache.exists():
+              workspace_cache.symlink_to(installed_cache, target_is_directory=True)
+              print(f"Linked FlyDSL cache from {installed_cache} to {workspace_cache}")
+
           print(
               f"Synced {len(kernels)} prebuilt kernels from {installed_jit} "
               f"to {workspace_jit}"
@@ -1459,7 +1523,7 @@ jobs:
           bash -c "./.github/scripts/aiter_test.sh"
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: multigpu-test-${{ matrix.runner }}
@@ -1489,17 +1553,18 @@ jobs:
     if: >-
       always() &&
       !cancelled() &&
+      needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
       github.event.action != 'labeled' &&
       github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    needs: [detect_aiter_test_scope, standard]
+    needs: [detect_aiter_test_scope, ci-gate, standard]
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download standard test logs (mi35x only)
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8
         timeout-minutes: 15
         continue-on-error: true
         with:
@@ -1554,7 +1619,7 @@ jobs:
         if: steps.current.outputs.found == 'true' && github.event_name == 'pull_request'
         id: baseline_pinned
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v21
+        uses: dawidd6/action-download-artifact@v28
         timeout-minutes: 15
         with:
           workflow: aiter-test.yaml
@@ -1572,7 +1637,7 @@ jobs:
           github.event_name == 'pull_request'
         id: baseline_main
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v21
+        uses: dawidd6/action-download-artifact@v28
         timeout-minutes: 15
         with:
           workflow: aiter-test.yaml
@@ -1653,7 +1718,7 @@ jobs:
           steps.current.outputs.found == 'true' &&
           (github.event_name == 'push' && github.ref == 'refs/heads/main'
            || github.event_name == 'workflow_dispatch')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tuned-op-bench-${{ github.sha }}
           path: /tmp/publish/
@@ -1661,10 +1726,11 @@ jobs:
 
   aiter-test-gate:
     name: Aiter Test Gate
-    if: always()
+    if: ${{ always() && needs.ci-gate.outputs.should_run == 'true' }}
     runs-on: ubuntu-latest
     needs:
       - detect_aiter_test_scope
+      - ci-gate
       - check-signal
       - build_aiter_wheels
       - split_aiter_tests
@@ -1675,6 +1741,10 @@ jobs:
     steps:
       - name: Evaluate Aiter test gate
         env:
+          CI_GATE_RESULT: ${{ needs.ci-gate.result }}
+          CI_GATE_SHOULD_RUN: ${{ needs.ci-gate.outputs.should_run }}
+          CI_GATE_REASON: ${{ needs.ci-gate.outputs.reason }}
+          CI_GATE_REVIEW_DECISION: ${{ needs.ci-gate.outputs.review_decision }}
           RUN_TESTS: ${{ needs.detect_aiter_test_scope.outputs.run_tests }}
           REQUEST_MULTIGPU_TESTS: ${{ needs.detect_aiter_test_scope.outputs.run_multigpu_tests }}
           RUN_MULTIGPU_TESTS: ${{ needs.detect_multigpu_test_scope.outputs.run_multigpu_tests }}
@@ -1694,6 +1764,10 @@ jobs:
           {
             echo "## Aiter Test Gate"
             echo
+            echo "- Heavy CI gate: ${CI_GATE_RESULT}"
+            echo "- Heavy CI gate decision: ${CI_GATE_SHOULD_RUN:-unknown}"
+            echo "- Heavy CI gate reason: ${CI_GATE_REASON:-unknown}"
+            echo "- Review decision: ${CI_GATE_REVIEW_DECISION:-unknown}"
             echo "- Scope detection: ${DETECT_RESULT}"
             echo "- Aiter tests required: ${RUN_TESTS:-unknown}"
             echo "- Aiter multi-GPU tests requested: ${REQUEST_MULTIGPU_TESTS:-unknown}"
@@ -1710,6 +1784,11 @@ jobs:
           multigpu_required="${RUN_MULTIGPU_TESTS:-false}"
           if [ "${REQUEST_MULTIGPU_TESTS}" = "true" ]; then
             multigpu_required=true
+          fi
+
+          if [ "${CI_GATE_RESULT}" != "success" ]; then
+            echo "::error::Heavy CI gate did not succeed: ${CI_GATE_RESULT}"
+            exit 1
           fi
 
           if [ "${RUN_TESTS}" != "true" ] && [ "${multigpu_required}" != "true" ]; then

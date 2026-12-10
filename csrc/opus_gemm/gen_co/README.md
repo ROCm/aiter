@@ -100,6 +100,7 @@ is retained as historical context in [NAMED_REG_VALIDATION.md](NAMED_REG_VALIDAT
 gen_co/
 ├── co_kernels_gfx1250.json # gfx1250 source of truth (see below)
 ├── co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json
+├── co_kernels_gfx950_a16w16.json
 ├── build_co.py            # the producer
 ├── co_kernels_gfx950_a4w4.json
 ├── gfx950/
@@ -107,7 +108,12 @@ gen_co/
 │   │   ├── <launcher_name>.co
 │   │   ├── build_info.json
 │   │   └── asm/           # debug listings, .gitignored
-│   └── a4w4/              # same contents
+│   ├── a16w16/
+│   │   ├── <kid_name>_<nt|nn|tt|tn>.co
+│   │   ├── <kid_name>_tn_f32_acc.co   # direct kids: TN, fp32 C +=
+│   │   ├── build_info.json
+│   │   └── asm/           # debug listings, .gitignored
+│   └── a4w4/              # same contents as a8w8_blockscale_bpreshuffle/
 └── gfx1250/
     ├── <launcher_name>.co  # bare amdhsa ELF, one kernel each   (tracked)
     ├── build_info.json     # compiler + flags + per-kernel metrics (tracked)
@@ -125,6 +131,10 @@ The default output of `build_co.py --arch gfx950` uses this layout.
 host launcher append
 `gfx950/a8w8_blockscale_bpreshuffle/<launcher_name>.co`.
 The small-shape `direct_b` and `staged_b` families are generated through the JIT.
+
+The gfx950 a16w16 4-wave manifest is `gen_co/co_kernels_gfx950_a16w16.json`: one
+image per (kid, layout NT/NN/TT/TN) in `gfx950/a16w16/`, built with
+`build_co.py --arch gfx950 --family a16w16`.
 
 ### gfx950 a4w4
 

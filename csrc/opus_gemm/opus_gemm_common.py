@@ -32,6 +32,10 @@ _A16W16_CO_TAGS = frozenset(
 # built by the JIT.
 _A4W4_CO_TAGS = frozenset({"a4w4_mxfp4_nt_co"})
 A4W4_TAGS = frozenset({*_A4W4_CO_TAGS, "a4w4_mxfp4_nt_small"})
+# gfx950 a16w16 4-wave family: device code pre-built offline,
+# host launchers JIT-built. a16w16_4wave is the direct launcher, a16w16_4wave_ws
+# the fp32 split-K workspace + reduce launcher.
+_A16W16_4WAVE_GFX950_TAGS = frozenset({"a16w16_4wave", "a16w16_4wave_ws"})
 
 # Legacy cache policy = traits default for split-barrier & persistent a16w16 (see
 # opus_gemm_traits_a16w16_gfx950.cuh).
@@ -555,6 +559,49 @@ class OpusGemmInstance:
         if not self.shuffle_scale:
             return None
         return _opus_sf_shuf_sub()
+
+
+# gfx950 a16w16 tags with a masked K tail. The 4-wave kernels bound their loads
+# at K. The other pipelines zero the register fragments in the last K tile
+# (opus_gemm_k_tail_mask_gfx950.cuh).
+A16W16_K_TAIL_MASKED_TAGS = _A16W16_4WAVE_GFX950_TAGS | frozenset(
+    {"a16w16", "a16w16_persistent", "a16w16_mono_tile", "a16w16_flatmm_splitk"}
+)
+
+# gfx950 a16w16 tags whose hand-scheduled pipelines consume K tiles in pairs
+# (main loop of two tiles plus two epilogue tiles), so ceil(K / B_K) must be
+# even and at least 2. This is independent of K % B_K.
+A16W16_PAIRED_K_TILE_TAGS = frozenset(
+    {"a16w16", "a16w16_persistent", "a16w16_mono_tile"}
+)
+
+
+# A gfx950 kid carries an empty ``arch_prefix`` (the legacy registry) or
+# ``"gfx950"`` (kernels that spell the architecture, such as the 4-wave kids).
+# gfx942 and gfx1250 kids carry their own prefix.
+_GFX950_ARCH_PREFIXES = frozenset({"", "gfx950"})
+
+
+def a16w16_requires_k_aligned(instance: OpusGemmInstance) -> bool:
+    """Whether a gfx950 kid is only correct when K is a multiple of its B_K.
+
+    True for every gfx950 kid (either ``arch_prefix`` spelling) whose pipeline
+    does not mask the K tail, so a new kernel family is alignment-required until
+    its tag is added to ``A16W16_K_TAIL_MASKED_TAGS``. gfx942 and gfx1250 kids are
+    not covered by this rule.
+    """
+    return (
+        instance.arch_prefix in _GFX950_ARCH_PREFIXES
+        and instance.kernel_tag not in A16W16_K_TAIL_MASKED_TAGS
+    )
+
+
+def a16w16_requires_even_k_tiles(instance: OpusGemmInstance) -> bool:
+    """Whether a gfx950 kid needs an even ceil(K / B_K) of at least 2."""
+    return (
+        instance.arch_prefix in _GFX950_ARCH_PREFIXES
+        and instance.kernel_tag in A16W16_PAIRED_K_TILE_TAGS
+    )
 
 
 def a16w16_flatmm_prefetch_k_iter(instance: OpusGemmInstance) -> int:
@@ -2009,7 +2056,8 @@ a16w16_persistent_kernels_list_cpol_nooob = {
 # Locks: BLOCK_SIZE=512, T_M=2, T_N=4, T_K=1, W_M=W_N=16, W_K=32 (MFMA
 # 16x16x32 BF16), VEC=8. Single v_c accumulator over the full B_M x B_N
 # tile per K iter (no quad-subtile, no split barrier). Intrinsically
-# non-OOB (launcher enforces M%B_M==N%B_N==K%B_K==0) and HAS_BIAS=false
+# non-OOB (launcher enforces M%B_M==N%B_N==0; the K tail is masked in-kernel)
+# and HAS_BIAS=false
 # (launcher rejects non-empty bias up front). No splitK.
 #
 # B_M <= 192 hard cap. The 7 tiles below were picked to cover
@@ -3036,6 +3084,105 @@ _GFX1250_PRE_CO_KIDS = (
 assert not (GFX1250_4WAVE_CO_KIDS & _GFX1250_PRE_CO_KIDS), (
     "gfx1250 CO kids overlap an existing gfx1250 family"
 )
+
+# ---- gfx950 a16w16 4-wave family (pre-built .co device images) ----------
+# gen_co/co_kernels_gfx950_a16w16.json lists the kids (kid, tag, tile). Each kid has
+# one image per layout, gen_co/<A16W16_CO_DIR>/<name>_<nt|nn|tt|tn>.co, and direct kids one
+# more for the TN layout adding into fp32 C, <name>_tn_f32_acc.co (built offline by
+# gen_co/build_co.py --arch gfx950 --family a16w16); its launcher picks one from the tensor strides.
+A16W16_CO_JSON = os.path.join(
+    os.path.dirname(__file__), "gen_co", "co_kernels_gfx950_a16w16.json"
+)
+A16W16_CO_DIR = "gfx950/a16w16"
+A16W16_4WAVE_LAYOUTS = ("nt", "nn", "tt", "tn")  # image index = A_T * 2 + B_T
+# Layouts a direct kid is also built for with fp32 C, accumulated: C += the fp32 sums, without
+# the rounding to bf16 (TN: a weight gradient added into an fp32 main_grad; into a zeroed C,
+# the plain fp32 output). Image <layout>_f32_acc; their indices follow the layouts.
+A16W16_4WAVE_FP32_LAYOUTS = ("tn",)
+A16W16_4WAVE_FP32_SUFFIX = "_f32_acc"
+
+
+def _a16w16_4wave_gfx950(tag, bm, bn):
+    workspace = tag == "a16w16_4wave_ws"
+    return OpusGemmInstance(
+        256,
+        bm,
+        bn,
+        64,
+        2,
+        2,
+        16,
+        16,
+        32,
+        8,
+        8,
+        4,
+        0,
+        0,
+        0,
+        tag,
+        # The workspace launcher is the <fp32_t> host specialization of the
+        # workspace ABI and writes bf16 Y only; the direct launcher writes bf16 Y
+        # or (TN, the tn_f32_acc image) adds into fp32 Y.
+        ["fp32_t"] if workspace else ["bf16_t", "fp32_t"],
+        WG_PER_CU=1 if bm * bn > 128 * 128 else 2,
+        arch_prefix="gfx950",
+        # "splitk_" keeps the reduce-TU arch detection in gen_instances.py
+        # (opus_gemm_<arch>_splitk_) working for the workspace kids.
+        name_tag="splitk_4wave_ws" if workspace else "4wave",
+        splitk_workspace_dtype="fp32_t" if workspace else None,
+        # The reducer runs one grid.y block per output row, including batch.
+        max_m=65535 if workspace else None,
+    )
+
+
+def a16w16_4wave_co_images(instance):
+    """[(image, symbol)] of the images of one kid: the four layouts (bf16 C), then (direct kids)
+    the fp32-C build of each of A16W16_4WAVE_FP32_LAYOUTS."""
+    images = A16W16_4WAVE_LAYOUTS
+    if instance.kernel_tag == "a16w16_4wave":
+        images += tuple(
+            layout + A16W16_4WAVE_FP32_SUFFIX for layout in A16W16_4WAVE_FP32_LAYOUTS
+        )
+    return [(image, f"{instance.name}_{image}") for image in images]
+
+
+def _a16w16_4wave_images_present(instance) -> bool:
+    # Same root as the launcher (opus_co_launch_gfx950.cuh).
+    root = os.path.join(
+        os.environ.get("OPUS_GEN_CO_DIR") or os.path.dirname(A16W16_CO_JSON),
+        A16W16_CO_DIR,
+    )
+    return all(
+        os.path.isfile(os.path.join(root, f"{symbol}.co"))
+        for _layout, symbol in a16w16_4wave_co_images(instance)
+    )
+
+
+def _load_a16w16_4wave_gfx950(path):
+    if not os.path.exists(path):
+        return {}
+    import json
+
+    with open(path) as stream:
+        entries = json.load(stream)["gfx950"]
+    instances = {}
+    for entry in entries:
+        kid, tag, (bm, bn) = entry["kid"], entry["tag"], entry["tile"]
+        assert tag in _A16W16_4WAVE_GFX950_TAGS and kid not in instances, entry
+        instances[kid] = _a16w16_4wave_gfx950(tag, bm, bn)
+    return instances
+
+
+# Declared kids; get_registry / get_kernel_instance drop those whose images are
+# missing at call time (as for the gfx1250 CO kids).
+a16w16_co_kernels_declared = _load_a16w16_4wave_gfx950(A16W16_CO_JSON)
+a16w16_co_kernels_list = {
+    kid: instance
+    for kid, instance in a16w16_co_kernels_declared.items()
+    if _a16w16_4wave_images_present(instance)
+}
+GFX950_A16W16_4WAVE_KIDS = frozenset(a16w16_co_kernels_declared)
 
 # Flatten the eight BMM launcher tags into the same canonical exact-kid
 # registry used by every other OPUS family.
@@ -4139,6 +4286,8 @@ gfx950_a16w16_kernels_list = {
     **a16w16_persistent_kernels_list_4g_safe,
     **a16w16_persistent_kernels_list_4g_safe_nooob,
     **a16w16_mono_tile_kernels_list_4g_safe,
+    # Declared records; get_registry drops kids whose .co images are missing.
+    **a16w16_co_kernels_declared,
 }
 
 gfx1250_a16w16_kernels_list = {
@@ -4244,6 +4393,13 @@ def get_registry(family: str, gfx: str, cu_num: int) -> dict[int, object]:
             if instance.kernel_tag not in _A16W16_CO_TAGS
             or os.path.isfile(co_image_path(CO_KERNELS_JSON, instance))
         }
+    if family == "a16w16" and gfx == "gfx950":
+        return {
+            kid: instance
+            for kid, instance in records.items()
+            if instance.kernel_tag not in _A16W16_4WAVE_GFX950_TAGS
+            or _a16w16_4wave_images_present(instance)
+        }
     if family == "a8w8_blockscale_bpreshuffle" and gfx == "gfx950":
         return {
             kid: instance
@@ -4348,20 +4504,23 @@ for _tables in KERNEL_REGISTRY["a16w16"].values():
 # Exact-id kernels kept in every default build.  The high-level A16 caller-side
 # heuristics below the tuned lookup are constrained to these ids; the unified
 # public/C++ launch path still receives one already-resolved exact kid.
-DEFAULT_COMPILED_KIDS_GFX950 = frozenset(
-    {
-        # splitk fallback (small M / non-aligned big M)
-        6,
-        52,  # cc tile 0: (64, 64, 64) WG=2
-        12,
-        58,  # cc tile 6: (64, 32, 128) WG=2
-        14,
-        60,  # cc tile 8: (64, 64, 128) WG=1
-        # persistent fallback (large M, tile-aligned)
-        30,
-        76,  # persistent (256, 256, 64)
-    }
-)
+DEFAULT_COMPILED_KIDS_GFX950 = (
+    frozenset(
+        {
+            # splitk fallback (small M / non-aligned big M)
+            6,
+            52,  # cc tile 0: (64, 64, 64) WG=2
+            12,
+            58,  # cc tile 6: (64, 32, 128) WG=2
+            14,
+            60,  # cc tile 8: (64, 64, 128) WG=1
+            # persistent fallback (large M, tile-aligned)
+            30,
+            76,  # persistent (256, 256, 64)
+        }
+    )
+    | GFX950_A16W16_4WAVE_KIDS
+)  # host-only launchers (device code is pre-built)
 
 DEFAULT_COMPILED_KIDS_GFX942 = frozenset(
     {
@@ -4449,6 +4608,8 @@ OPUS_KERNEL_TAGS_BY_ARCH_FAMILY = {
                 "a16w16_flatmm_splitk",
                 "a16w16_mono_tile",
                 "a16w16_persistent",
+                "a16w16_4wave",
+                "a16w16_4wave_ws",
             }
         ),
         "a8w8": frozenset({"a8w8"}),
@@ -4593,10 +4754,13 @@ def get_kernel_instance(
         # specialization in ``output_dtypes`` is not the Y dtype contract.
         if family == "a16w16" and instance.splitk_workspace_dtype is not None:
             # The current gfx942 BF16-workspace reducer is exact-N and writes
-            # BF16 only.  Other A16 workspace reducers support BF16/FP32 Y.
+            # BF16 only; the gfx950 4wave workspace launchers write BF16 only
+            # (fp32 Y +=: their direct kids, TN).  Other A16 workspace reducers
+            # support BF16/FP32 Y.
             allowed = (
                 {"bf16_t"}
-                if arch == "gfx942" and instance.splitk_workspace_dtype == "bf16_t"
+                if (arch == "gfx942" and instance.splitk_workspace_dtype == "bf16_t")
+                or instance.kernel_tag in _A16W16_4WAVE_GFX950_TAGS
                 else {"bf16_t", "fp32_t"}
             )
             output_compatible = dtype in allowed
@@ -4611,6 +4775,12 @@ def get_kernel_instance(
         and arch == "gfx1250"
         and instance.kernel_tag in _A16W16_CO_TAGS
         and not os.path.isfile(co_image_path(CO_KERNELS_JSON, instance))
+    ):
+        return None
+    if (
+        family == "a16w16"
+        and instance.kernel_tag in _A16W16_4WAVE_GFX950_TAGS
+        and not _a16w16_4wave_images_present(instance)
     ):
         return None
     if (
