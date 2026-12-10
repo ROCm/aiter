@@ -3,16 +3,13 @@
 """DeepSeek-V4.1-Flash DSpark draft MoE (128 experts, topk 3): its EP8 layout (16 experts a rank) on the fused
 routes, and the BF16 return of every default route -- no GPU needed.
 
-By default (combine_wire "auto" or "bf16") the EP8 layout keeps main's routes: calls up to 1024 rows a rank take the
-small-input route (SMALL_M_LAYOUT_MAX_MTPR), larger ones the staged route, and no large-input kernel is built, so every
-route returns BF16 rows. Only combine_wire="fp8" opts in to the large-input kernel (LARGE_M_FP8_OPT_IN_LAYOUTS), with
-A4W4 at the capacities from 2048 (never with A8W4, LARGE_M_LAYOUT_QUANTS, nor at 1024): calls above 1024 rows then take
-it, with the 48-expert EP8 V4.1-Flash large-input tune and FP8 combine rows (the output is BF16). The small-input
-configs are the 48-expert EP8 tune with a BF16 GEMM2 return on every rank (BF16_RETURN_LAYOUTS), and the staged
-route's p2p_quant "auto" resolves to "none" at every capacity. The draft MoE on 1, 2 or 4 ranks (128 / 64 / 32 experts
-a rank) has no fused route; its staged route returns BF16 rows the same way. The target-model layouts keep their
-returns. The multi-GPU check (8 ranks: the return format of each route's configs, a hot-expert small-input call with
-no rank sending FP8 rows and, under combine_wire="fp8", a large-input call, each against the fp32 reference) is
+Calls up to 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR) take the small-input route, larger ones the large-input
+route, whose configs send BF16 rows (large_m_bf16_wire). Every route returns BF16 rows (BF16_RETURN_LAYOUTS): the
+small-input configs are the 48-expert EP8 tune with a BF16 GEMM2 return on every rank, and the staged route's
+p2p_quant "auto" resolves to "none" at every capacity. The draft MoE on 1, 2 or 4 ranks (128 / 64 / 32 experts a
+rank) has no fused route; its staged route returns BF16 rows the same way. The target-model layouts keep their
+returns. The multi-GPU check (8 ranks: the BF16 return of the configs, and the 1024-row small-input runtime on a
+hot-expert route against the fp32 reference, no rank sending FP8 rows) is
 op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci.
 """
 
@@ -130,8 +127,8 @@ def test_layout_gate():
 
 
 def test_ep4_draft_takes_the_ep4_tune():
-    """The EP4 draft layout: the EP4 target tune with BF16 rows, the 1024 bucket the 512 bucket's; no large-input
-    capacity."""
+    """The EP4 draft layout: the EP4 target tune with BF16 rows, the 1024 bucket the 512 bucket's; the large-input
+    capacities past 1024 rows."""
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512, 1024):
             for bucket in _buckets(mtpr):
@@ -149,157 +146,24 @@ def test_ep4_draft_takes_the_ep4_tune():
                     4,
                 )
     assert small_m_max_mtpr(**DRAFT_EP4_SHAPE) == DRAFT_SMALL_MAX
-    for mtpr in LARGE_M_MTPRS:
-        assert not large_m_layout_mtpr(mtpr, **DRAFT_EP4_SHAPE)
 
 
-def test_large_m_capacities():
-    """By default ("auto" / "bf16") the draft layout builds no large-input kernel at any capacity, as on main, and
-    select_fused_config has no config above its 1024-row small-input runtime. combine_wire="fp8" opts in: the A4W4
-    large-input kernel at the large-input capacities its small-input runtimes do not reach (from 2048), as the
-    48-expert layout of the same dims; not at 1024 and never with A8W4 (LARGE_M_LAYOUT_QUANTS: not measured). Its
-    configs send FP8 combine rows (the output is BF16). The 48-expert layout ignores the wire.
-    """
-    assert cfg.V41_FLASH_EP8_DRAFT_LAYOUT not in cfg.SMALL_M_ONLY_LAYOUTS
-    assert cfg.LARGE_M_LAYOUT_QUANTS == {cfg.V41_FLASH_EP8_DRAFT_LAYOUT: ("a4w4",)}
-    assert cfg.LARGE_M_FP8_OPT_IN_LAYOUTS == {cfg.V41_FLASH_EP8_DRAFT_LAYOUT}
-    for mtpr in LARGE_M_MTPRS:
-        above = mtpr > DRAFT_SMALL_MAX
-        for quant in ("a8w4", "a4w4"):
-            assert not large_m_layout_mtpr(mtpr, quant=quant, **DRAFT_SHAPE)
-            for wire in DEFAULT_WIRES:
-                assert not large_m_layout_mtpr(
-                    mtpr, quant=quant, combine_wire=wire, **DRAFT_SHAPE
-                )
-            for wire in WIRES:
-                assert large_m_layout_mtpr(
-                    mtpr, quant=quant, combine_wire=wire, **V41_FLASH_EP8_SHAPE
-                )
-        assert (
-            large_m_layout_mtpr(mtpr, quant="a4w4", combine_wire="fp8", **DRAFT_SHAPE)
-            == above
-        )
-        assert not large_m_layout_mtpr(
-            mtpr, quant="a8w4", combine_wire="fp8", **DRAFT_SHAPE
-        )
-        if above:
-            large = select_fused_config(
-                1, mtpr, quant="a4w4", combine_wire="fp8", **DRAFT_SHAPE
-            )
-            assert large.p2p_quant == "fp8_blockwise_1x32", mtpr
-            assert not large.fused_stage1.bf16_rows_always, mtpr
-            for quant, wire in [("a8w4", "fp8")] + [
-                (q, w) for q in ("a8w4", "a4w4") for w in DEFAULT_WIRES
-            ]:
-                with pytest.raises(ValueError):
-                    select_fused_config(
-                        1, mtpr, quant=quant, combine_wire=wire, **DRAFT_SHAPE
-                    )
-            with pytest.raises(ValueError):
-                select_fused_config(1, mtpr, quant="a4w4", **DRAFT_SHAPE)
-        else:
+def test_large_m_capacities_send_bf16_rows():
+    """The large-input capacities past the 1024-token small-input one; every config of the layout, large-input ones
+    included (large_m_bf16_wire), sends BF16 rows."""
+    for shape in (DRAFT_SHAPE, DRAFT_EP4_SHAPE):
+        for mtpr in LARGE_M_MTPRS:
+            large = mtpr > DRAFT_SMALL_MAX
+            assert large_m_layout_mtpr(mtpr, **shape) == large
             for quant in ("a8w4", "a4w4"):
-                for wire in WIRES:
-                    small = select_fused_config(
-                        1, mtpr, quant=quant, combine_wire=wire, **DRAFT_SHAPE
-                    )
-                    assert small.p2p_quant == "none"
-                    assert small.fused_stage1.bf16_rows_always
-    for quant in ("a8w4", "a4w4"):
-        for wire in WIRES:
-            assert not large_m_layout_mtpr(
-                512, quant=quant, combine_wire=wire, **DRAFT_SHAPE
-            )
-            assert not large_m_layout_mtpr(
-                512, quant=quant, combine_wire=wire, **V41_FLASH_EP8_SHAPE
-            )
-
-
-@pytest.mark.parametrize("mtpr", [m for m in LARGE_M_MTPRS if m > DRAFT_SMALL_MAX])
-def test_large_m_configs_are_the_ep8_tune(mtpr):
-    """Under combine_wire="fp8", every bucket an A4W4 large-input runtime launches: the 48-expert EP8 V4.1-Flash
-    large-input config, knob for knob (_DRAFT_LARGE_TUNE_LAYOUTS), so the buckets of a capacity share one runtime
-    (large_m_runtime_knobs).
-    """
-    knobs = set()
-    for bucket in large_m_buckets(mtpr):
-        draft = select_fused_config(
-            bucket, mtpr, quant="a4w4", combine_wire="fp8", **DRAFT_SHAPE
-        )
-        target = select_fused_config(bucket, mtpr, quant="a4w4", **V41_FLASH_EP8_SHAPE)
-        assert draft == target, bucket
-        knobs.add(large_m_runtime_knobs(draft))
-    assert len(knobs) == 1
-
-
-def _instance_plan(mtpr, quant, wire):
-    """The bundle plan of a routed draft MegaMoEV2 (the layout's default small-input runtimes) built with ``wire``."""
-    small = cfg.instance_small_m_mtprs(None, True, **DRAFT_SHAPE)
-    large = large_m_layout_mtpr(mtpr, quant=quant, combine_wire=wire, **DRAFT_SHAPE)
-    plan = build_mega_moe_bundle_plan(
-        mtpr,
-        a_dtype="fp4" if quant == "a4w4" else "fp8",
-        small_m_mtprs=small,
-        large_m=large and wire != "bf16",
-        **DRAFT_SHAPE,
-    )
-    return plan
-
-
-@pytest.mark.parametrize("quant", ["a4w4", "a8w4"])
-@pytest.mark.parametrize("wire", DEFAULT_WIRES)
-def test_default_wire_keeps_mains_routes(wire, quant):
-    """The default: at every capacity (128..32768) and for every max_tokens 0..capacity, a routed draft instance takes
-    main's route -- the small-input runtime of the smallest capacity that holds the call (up to 1024 rows a rank),
-    staged above -- with no large-input kernel and no large-input config. So every route returns BF16 rows (the
-    staged and small-input returns are pinned below)."""
-    for mtpr in CAPACITIES:
-        plan = _instance_plan(mtpr, quant, wire)
-        assert not plan.large_m, mtpr
-        top = max(plan.small_m_mtprs, default=0)
-        assert top <= DRAFT_SMALL_MAX
-        for max_tokens in range(mtpr + 1):
-            if max_tokens <= top:
-                capacity = min(m for m in plan.small_m_mtprs if m >= max_tokens)
-                expected = (ROUTE_SMALL_M, capacity)
-            else:
-                expected = (ROUTE_STAGED, mtpr)
-            assert plan.route_for(max_tokens) == expected, (mtpr, max_tokens)
-        if mtpr > DRAFT_SMALL_MAX:
-            for tokens in (1, mtpr):
-                with pytest.raises(ValueError):
-                    select_fused_config(
-                        tokens, mtpr, quant=quant, combine_wire=wire, **DRAFT_SHAPE
-                    )
-
-
-@pytest.mark.parametrize("quant", ["a4w4", "a8w4"])
-def test_fp8_wire_opts_in_the_large_route(quant):
-    """combine_wire="fp8": with A4W4 every capacity from 2048 builds the large-input kernel and routes every call
-    above 1024 rows a rank to it (FP8 combine rows), the calls up to 1024 to the small-input runtimes. The 1024 and
-    smaller capacities, and A8W4 at every capacity, keep the default routes."""
-    assert {m for m in LARGE_M_MTPRS if m > DRAFT_SMALL_MAX} == set(CAPACITIES) - {
-        m for m in CAPACITIES if m <= DRAFT_SMALL_MAX
-    }
-    for mtpr in CAPACITIES:
-        plan = _instance_plan(mtpr, quant, "fp8")
-        large = quant == "a4w4" and mtpr > DRAFT_SMALL_MAX
-        assert plan.large_m == large, mtpr
-        top = max(plan.small_m_mtprs, default=0)
-        for max_tokens in range(mtpr + 1):
-            if max_tokens <= top:
-                capacity = min(m for m in plan.small_m_mtprs if m >= max_tokens)
-                expected = (ROUTE_SMALL_M, capacity)
-            elif large:
-                expected = (ROUTE_LARGE_M, mtpr)
-            else:
-                expected = (ROUTE_STAGED, mtpr)
-            assert plan.route_for(max_tokens) == expected, (mtpr, max_tokens)
-        if large:
-            config = select_fused_config(
-                mtpr, mtpr, quant=quant, combine_wire="fp8", **DRAFT_SHAPE
-            )
-            assert config.p2p_quant == "fp8_blockwise_1x32"
+                for bucket in large_m_buckets(mtpr) if large else _buckets(mtpr):
+                    config = select_fused_config(bucket, mtpr, quant=quant, **shape)
+                    assert config.p2p_quant == "none", (shape, mtpr, bucket)
+                    assert large or config.fused_stage1.bf16_rows_always
+    for mtpr in LARGE_M_MTPRS:
+        # The 48-expert layout of the same dims keeps every large-input capacity.
+        assert large_m_layout_mtpr(mtpr, **V41_FLASH_EP8_SHAPE)
+    assert not large_m_layout_mtpr(512, **V41_FLASH_EP8_SHAPE)
 
 
 def test_small_m_max_mtpr():
@@ -310,7 +174,7 @@ def test_small_m_max_mtpr():
         assert small_m_max_mtpr(**shape) == SMALL_M_MAX_MTPR, shape
         assert default_small_m_mtprs(**shape) == (256, 512), shape
     assert small_m_max_mtpr(8, 48, 7168, 3072) == SMALL_M_MAX_MTPR
-    # The other small-input-only layout (MiniMax-M3.1 EP4) stays at 512.
+    # MiniMax-M3.1 EP4 stays at 512.
     assert small_m_max_mtpr(*cfg.M31_EP4_LAYOUT) == SMALL_M_MAX_MTPR
     with pytest.raises(ValueError):
         cfg.small_m_mtprs_for(1024, (256, 512, 1024))
@@ -335,29 +199,13 @@ def test_instance_small_m_mtprs():
 
 @pytest.mark.parametrize("mtpr", [b for b in TOKEN_BUCKETS if b >= 16])
 @pytest.mark.parametrize("small", [(256, 512), (256, 512, 1024)], ids=["s512", "s1024"])
-@pytest.mark.parametrize("wire", WIRES)
-@pytest.mark.parametrize("quant", ["a4w4", "a8w4"])
-def test_route_for_every_max_tokens(mtpr, small, wire, quant):
-    """As MegaMoEV2 builds it: the small-input route up to 1024 rows a rank (and its runtimes' capacity); above, the
-    staged route by default ("auto" / "bf16", as on main), and the A4W4 large-input route at a large-input capacity
-    from 2048 only under combine_wire="fp8" (A8W4 stays staged under every wire).
-    """
-    a_dtype = "fp4" if quant == "a4w4" else "fp8"
-    has_large = large_m_layout_mtpr(mtpr, quant=quant, combine_wire=wire, **DRAFT_SHAPE)
+def test_route_for_every_max_tokens(mtpr, small):
+    """As MegaMoEV2 builds it (default_small_m_mtprs): small-input route up to 1024 rows a rank, the large-input one
+    above on its capacities (past 1024 rows), staged on the others."""
     plan = build_mega_moe_bundle_plan(
         mtpr, a_dtype=a_dtype, small_m_mtprs=small, large_m=has_large, **DRAFT_SHAPE
     )
-    assert plan.large_m == has_large
-    assert has_large == (
-        wire == "fp8"
-        and quant == "a4w4"
-        and mtpr in LARGE_M_MTPRS
-        and mtpr > DRAFT_SMALL_MAX
-    )
-    limit = small_m_route_max_tokens(mtpr, tuple(DRAFT_SHAPE.values()), a_dtype)
-    assert plan.small_m_max_tokens == limit
-    # Every instance keeps the small-input runtimes up to 1024 rows.
-    assert limit == DRAFT_SMALL_MAX
+    assert plan.large_m == (mtpr > DRAFT_SMALL_MAX)
     probes = {0, 1, 3, 255, 256, 257, 511, 512, 513, 520, 767, 768, 1023, 1024}
     probes |= {1025, LARGE_M_MIN_TOKENS, limit, limit + 1, mtpr - 1, mtpr}
     for max_tokens in sorted(probes):
@@ -371,7 +219,9 @@ def test_route_for_every_max_tokens(mtpr, small, wire, quant):
         elif has_large:
             assert (route, capacity) == (ROUTE_LARGE_M, mtpr), max_tokens
         else:
-            assert route == ROUTE_STAGED, max_tokens
+            assert route == (
+                ROUTE_LARGE_M if plan.large_m else ROUTE_STAGED
+            ), max_tokens
 
 
 def test_small_m_1024_configs():

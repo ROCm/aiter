@@ -78,8 +78,8 @@ V4_PRO_EP2_LAYOUT = (2, 192, V4_MODEL_DIM, V4_INTER_DIM)
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
 V41_FLASH_DRAFT_TOPK = 3
-# Its EP8 and EP4 layouts, 16 / 32 experts a rank: fused layouts of the small-input kernel only
-# (SMALL_M_ONLY_LAYOUTS), up to 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR); larger calls keep the staged route.
+# Its EP8 and EP4 layouts, 16 / 32 experts a rank: fused layouts whose small-input route takes up to 1024 rows a
+# rank (SMALL_M_LAYOUT_MAX_MTPR), the large-input one (BF16 rows, large_m_bf16_wire) the larger calls.
 V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
 V41_FLASH_EP4_DRAFT_LAYOUT = (4, V41_FLASH_DRAFT_EXPERTS // 4, 5120, 2304)
 V41_FLASH_FUSED_DRAFT_LAYOUTS = (V41_FLASH_EP8_DRAFT_LAYOUT, V41_FLASH_EP4_DRAFT_LAYOUT)
@@ -134,10 +134,8 @@ FUSED_LAYOUTS = frozenset(
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
-# (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
-SMALL_M_ONLY_LAYOUTS = frozenset(
-    {*V41_FLASH_FUSED_DRAFT_LAYOUTS, M31_EP4_LAYOUT, M31_EP8_LAYOUT}
-)
+# (none left): a call the small-input route cannot take goes staged.
+SMALL_M_ONLY_LAYOUTS = frozenset()
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route by default: the staged route's p2p_quant "auto" resolves to "none" at every MTPR,
 # and the small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is
@@ -169,9 +167,8 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 # the small-input route takes every call its runtimes can.
 SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8 /
-# EP4 DSpark draft MoE (16 / 32 experts a rank, topk 3) returns BF16 rows, which the large-input kernel cannot send
-# (FP8 combine only, SMALL_M_ONLY_LAYOUTS): its 1024-token small-input runtime keeps the 513..1024-row calls (a DEP8
-# decode step of ~86..170 rows x 6 MTP tokens) off the staged route. The SH_SYNC area of the shared_in kernels is
+# EP4 DSpark draft MoE (16 / 32 experts a rank, topk 3): its 1024-token small-input runtime takes the 513..1024-row
+# calls (a DEP8 decode step of ~86..170 rows x 6 MTP tokens). The SH_SYNC area of the shared_in kernels is
 # sized for SMALL_M_MAX_MTPR; the draft layouts have no shared_in.
 SMALL_M_LAYOUT_MAX_MTPR = {layout: 1024 for layout in V41_FLASH_FUSED_DRAFT_LAYOUTS}
 
@@ -937,21 +934,11 @@ def large_m_layout_mtpr(
     quant: str,
     combine_wire: str = "auto",
 ) -> bool:
-    """Whether the large-input kernel is built at capacity ``mtpr`` for a FUSED_LAYOUTS layout, FUSED_QUANTS
-    ``quant`` and an instance's ``combine_wire`` (MegaMoEV2's): every LARGE_M_MTPRS capacity above the layout's
-    small_m_max_mtpr (a capacity its small-input runtimes reach keeps them for every call), except on a
-    SMALL_M_ONLY_LAYOUTS layout (none), for a quant LARGE_M_LAYOUT_QUANTS leaves out, and on a
-    LARGE_M_FP8_OPT_IN_LAYOUTS layout unless combine_wire="fp8": by default the EP8 draft builds none (small-input
-    route up to its runtimes, staged above, BF16 rows). The other layouts' "bf16" drop is MegaMoEV2's
-    (large_m_dropped). The one decision site: MegaMoEV2, MegaV2Spec, LargeMRuntime (the FP8 wire) and
-    select_fused_config all ask it.
+    """Whether the large-input kernel is built at capacity ``mtpr`` for a FUSED_LAYOUTS layout: every LARGE_M_MTPRS
+    capacity past the layout's small-input ones, except on a SMALL_M_ONLY_LAYOUTS layout (none).
     """
     layout = (world_size, experts_per_rank, model_dim, inter_dim)
     if layout in SMALL_M_ONLY_LAYOUTS:
-        return False
-    if layout in LARGE_M_FP8_OPT_IN_LAYOUTS and combine_wire != "fp8":
-        return False
-    if quant not in LARGE_M_LAYOUT_QUANTS.get(layout, FUSED_QUANTS):
         return False
     return mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(*layout)
 
@@ -994,9 +981,11 @@ def small_m_cu_supported(num_cu: int) -> bool:
 
 
 def small_m_route_max_tokens(mtpr: int, layout: tuple, a_dtype: str) -> int:
-    """Largest max_tokens a routed instance gives the small-input route; more rows launch the large-input kernel."""
-    layout = fused_base_layout(*layout)
-    return SMALL_M_ROUTE_MAX_TOKENS.get((layout, mtpr), SMALL_M_MAX_MTPR)
+    """Largest max_tokens a routed instance gives the small-input route (the layout's small_m_max_mtpr unless
+    SMALL_M_ROUTE_MAX_TOKENS lists it); more rows launch the large-input kernel."""
+    return SMALL_M_ROUTE_MAX_TOKENS.get(
+        (fused_base_layout(*layout), mtpr), small_m_max_mtpr(*layout)
+    )
 
 
 def small_m_mtprs_for(
@@ -2014,11 +2003,10 @@ def instance_bundle_plan(
     routed: bool = False,
     stage2_p2p_quant: str = P2P_QUANT_AUTO,
     combine_wire: str = "auto",
-) -> tuple[MegaMoEBundlePlan, bool]:
-    """(bundle plan, large_m_dropped) of a MegaMoEV2 instance on ``arch`` with ``num_cu`` CUs, as its constructor
-    builds it: the fused routes the layout supports (fused_layout_supported) when ``routed`` or pinned by
-    ``small_m_mtprs``. large_m_dropped: the large-input kernel the layout has at ``mtpr``, not built under
-    ``combine_wire="bf16"`` (it sends FP8 combine rows only)."""
+) -> MegaMoEBundlePlan:
+    """Bundle plan of a MegaMoEV2 instance on ``arch`` with ``num_cu`` CUs, as its constructor builds it: the fused
+    routes the layout supports (fused_layout_supported) when ``routed`` or pinned by ``small_m_mtprs``; under
+    ``combine_wire="bf16"`` each sends BF16 combine rows."""
     epr = experts // world_size
     small = instance_small_m_mtprs(
         small_m_mtprs, routed, world_size, epr, model_dim, inter_dim
@@ -2038,11 +2026,15 @@ def instance_bundle_plan(
     large_m = (
         fused
         and routed
-        and mtpr in LARGE_M_MTPRS
-        and (world_size, epr, model_dim, inter_dim) not in SMALL_M_ONLY_LAYOUTS
+        and large_m_layout_mtpr(
+            mtpr,
+            world_size=world_size,
+            experts_per_rank=epr,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+        )
     )
-    dropped = large_m and combine_wire == "bf16"
-    plan = build_mega_moe_bundle_plan(
+    return build_mega_moe_bundle_plan(
         mtpr,
         a_dtype=ACTIVATION_FP4 if quant == "a4w4" else ACTIVATION_FP8,
         p2p_quant=P2P_QUANT_NONE if combine_wire == "bf16" else stage2_p2p_quant,
@@ -2051,9 +2043,8 @@ def instance_bundle_plan(
         inter_dim=inter_dim,
         world_size=world_size,
         small_m_mtprs=tuple(small) if fused and small_m_cu_supported(num_cu) else (),
-        large_m=large_m and not dropped,
+        large_m=large_m,
     )
-    return plan, dropped
 
 
 # Small- and large-input (fused) routes. Their kernels take the same config
@@ -3473,6 +3464,31 @@ def _fused_config(
     return config
 
 
+def large_m_bf16_wire(config: MegaMoEConfig) -> MegaMoEConfig:
+    """Large-input ``config`` sending BF16 combine rows (p2p_quant "none"), without the knobs of the FP8 rows: the
+    GEMM2 row-scale staging and what builds on it (folded tails, 128-row units, the single non-temporal pass), the
+    lean FP8 epilogue, int8 routes, the return merge and the row alignment."""
+    return replace(
+        config,
+        p2p_quant=P2P_QUANT_NONE,
+        fused_stage2=replace(
+            config.fused_stage2,
+            scale_stage=False,
+            fold_tail=0,
+            unit128=0,
+            unit128_a_look=0,
+            unit128_w_groups=0,
+            unit128_gate=False,
+            nt_single=False,
+            epi_lean=False,
+            epi_vec=False,
+            route_i8=False,
+            ret_merge=0,
+            row_align=0,
+        ),
+    )
+
+
 def select_fused_config(
     tokens: int,
     mtpr: int,
@@ -3521,7 +3537,7 @@ def select_fused_config(
         raise ValueError(
             f"experts_per_rank must be in [1, 256], got {experts_per_rank}"
         )
-    return _fused_config(
+    config = _fused_config(
         nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS),
         mtpr,
         world_size,
@@ -3530,3 +3546,14 @@ def select_fused_config(
         inter_dim,
         quant,
     )
+    # The BF16-return layouts' large-input kernel sends BF16 rows (their small-input configs set bf16_rows_always).
+    if (
+        world_size,
+        experts_per_rank,
+        model_dim,
+        inter_dim,
+    ) in BF16_RETURN_LAYOUTS and mtpr > small_m_max_mtpr(
+        world_size, experts_per_rank, model_dim, inter_dim
+    ):
+        return large_m_bf16_wire(config)
+    return config

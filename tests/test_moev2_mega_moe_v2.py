@@ -652,22 +652,17 @@ def test_template_routes(device, kw, route, dispatch):
 
 
 @pytest.mark.parametrize(
-    "experts, topk, quant, small, above",
+    "experts, topk, small",
     [
-        (128, 3, "a4w4", (256, 512, 1024), "staged:8192"),
-        (128, 3, "a8w4", (256, 512, 1024), "staged:8192"),
-        (384, 6, "a8w4", (256, 512), "large_m:8192"),
+        (128, 3, (256, 512, 1024)),
+        (384, 6, (256, 512)),
     ],
     ids=["draft_a4w4", "draft_a8w4", "target"],
 )
-def test_template_fused_routes_on_the_v41_flash_ep8_layouts(
-    device, experts, topk, quant, small, above
-):
-    """The V4.1-Flash draft EP8 layout (16 experts a rank) and the target's (48 a rank,
-    same dims): the small-input kernel up to 1024 rows a rank on the draft layout
-    (SMALL_M_LAYOUT_MAX_MTPR) and 512 on the target's; above it the large-input kernel on
-    the target's, the staged route on the draft's with either quant (its large-input kernel
-    is opt-in, combine_wire="fp8", which the template does not take: main's routes)."""
+def test_template_builds_the_draft_layout_routes(device, experts, topk, small):
+    """The V4.1-Flash draft EP8 layout (16 experts a rank) takes the small-input kernel
+    up to 1024 rows a rank, the target's (48 a rank, same dims) up to 512; both take the
+    large-input kernel above."""
     template = path.MegaMoEV2Template(
         _meta_weights(experts // 8, model=5120, inter=2304),
         world_size=8,
@@ -681,8 +676,9 @@ def test_template_fused_routes_on_the_v41_flash_ep8_layouts(
         routed=True,
     )
     plan = template.bundle_plan()
-    assert plan.small_m_mtprs == small
-    assert plan.large_m == above.startswith("large_m")
+    assert plan.small_m_mtprs == small and plan.large_m
+    assert "route=large_m:8192" in template.resolve(8192, False).description
+    assert "route=small_m:256" in template.resolve(1, False).description
     top = small[-1]
     assert f"route={above}" in template.resolve(8192, False).description
     assert f"route={above}" in template.resolve(top + 1, False).description
