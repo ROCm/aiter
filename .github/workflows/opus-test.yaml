@@ -89,6 +89,12 @@ jobs:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_PASSWORD }}
       options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video --shm-size 16g --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    permissions:
+      contents: read
+      actions: write
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout code
@@ -150,6 +156,9 @@ jobs:
       matrix:
         runner: ["linux-aiter-do-mi350x-dpx-1"]
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: write
 
     steps:
       - name: Checkout code

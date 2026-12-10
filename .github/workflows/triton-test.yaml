@@ -380,6 +380,9 @@ jobs:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
       TRITON_TEST: "op_tests/triton_tests/"
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout code

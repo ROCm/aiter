@@ -35,6 +35,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
