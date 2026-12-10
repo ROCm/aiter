@@ -78,56 +78,59 @@ def smbm_turns(n: int, n_waves: int, block_n: int, num_cus: int) -> int:
     return _ceil_div(_ceil_div(n, n_waves * block_n), num_cus)
 
 
+# The allowed values of each hgemm field, per policy; stages depends on the arch.
+_SMALL_M_FIELDS = {
+    SMALL_M_WAVE_POLICY: {
+        "m_waves": (1,),
+        "n_waves": (1,),
+        "k_waves": (1,),
+        "group_m": (0,),
+        "block_n": (1, 2, 4),
+        "block_k": (2, 4, 8),
+        "waves_per_eu": (1, 2, 4),
+        "a_lds": (False,),
+        "persistent_n": (False,),
+    },
+    SMALL_M_BLOCK_MFMA_POLICY: {
+        "block_m": (MFMA_K,),
+        "m_waves": (1,),
+        "n_waves": (4, 8, 12, 16),
+        "group_m": (1,),
+        "block_n": (1, 2, 4),
+        "block_k": (4, 8),
+        "k_waves": (1, 2),
+        "waves_per_eu": (0, 1, 2, 4),
+    },
+}
+_SMALL_M_STAGES = {
+    (SMALL_M_WAVE_POLICY, "gfx950"): (0, 2),
+    (SMALL_M_WAVE_POLICY, "gfx942"): (0,),
+    (SMALL_M_BLOCK_MFMA_POLICY, "gfx950"): (2,),
+    (SMALL_M_BLOCK_MFMA_POLICY, "gfx942"): (1,),
+}
+
+
 def small_m_name_error(config: dict, arch: str) -> str | None:
     """Why the hgemm ``config`` is not a small-M kernel on ``arch``, or None.
 
     Checks the fields alone; :func:`small_m_config_error` adds the shape."""
-    if arch not in SMALL_M_ARCHS:
-        return f"small-M policies run on gfx942 and gfx950, not {arch}"
+    policy = config.get("policy")
+    if policy not in SMALL_M_POLICIES or arch not in SMALL_M_ARCHS:
+        return f"no small-M policy {policy!r} on {arch}"
     if config.get("split_k", 1) != 1 or config.get("k_stagger", 0):
         return "small-M policies take neither split-K nor K-stagger"
     if config.get("use_half_tile_interleaved"):
         return "small-M policies have no half-tile mode"
-    if config.get("m_waves", 1) != 1:
-        return "small-M policies take m_waves=1"
-    policy = config.get("policy")
-    stages = config["stages"]
-    waves_per_eu = config.get("waves_per_eu")
-    if policy == SMALL_M_WAVE_POLICY:
-        if (config["n_waves"], config["k_waves"], config["group_m"]) != (1, 1, 0):
-            return "the smw policy is one wave: w1x1x1, gm0"
-        if config.get("a_lds") or config.get("persistent_n"):
-            return "the smw policy reads A directly and is not persistent"
-        if config["block_n"] not in (1, 2, 4):
-            return "smw block_n must be 1, 2, or 4"
-        if config["block_k"] not in (2, 4, 8):
-            return "smw block_k must be 2, 4, or 8"
-        if stages not in ((0, 2) if arch == "gfx950" else (0,)):
-            return "smw stages must be 0, or 2 on gfx950"
-        if waves_per_eu not in (1, 2, 4):
-            return "smw waves_per_eu must be 1, 2, or 4"
-        return None
-    if policy == SMALL_M_BLOCK_MFMA_POLICY:
-        if config["block_m"] != MFMA_K:
-            return "the smbm policy is t4x...: the M of the 4x4x4 MFMA"
-        if config["n_waves"] not in (4, 8, 12, 16):
-            return "smbm n_waves must be 4, 8, 12, or 16"
-        if config["block_n"] not in (1, 2, 4):
-            return "smbm block_n must be 1, 2, or 4"
-        if config["block_k"] not in (4, 8):
-            return "smbm block_k must be 4 or 8"
-        if config["k_waves"] not in (1, 2):
-            return "smbm k_waves must be 1 or 2"
-        if stages != (2 if arch == "gfx950" else 1):
-            return "smbm stages is 2 on gfx950, 1 on gfx942"
-        if config["group_m"] != 1:
-            return "smbm group_m is 1"
-        if config.get("persistent_n") and not config.get("a_lds"):
-            return "a persistent smbm reuses A over N, so it stages A in LDS"
-        if waves_per_eu not in (0, 1, 2, 4):
-            return "smbm waves_per_eu must be 0, 1, 2, or 4"
-        return None
-    return f"not a small-M policy: {policy!r}"
+    allowed = {
+        **_SMALL_M_FIELDS[policy],
+        "stages": _SMALL_M_STAGES[policy, arch],
+    }
+    for field, values in allowed.items():
+        if config.get(field, False) not in values:
+            return f"{policy} {field}={config.get(field)!r} is not one of {values}"
+    if config.get("persistent_n") and not config.get("a_lds"):
+        return "a persistent smbm reuses A over N, so it stages A in LDS"
+    return None
 
 
 def small_m_config_error(m: int, n: int, k: int, arch: str, config: dict) -> str | None:
@@ -1069,89 +1072,61 @@ def _validate(a, b, c, bias) -> tuple[int, int, int]:
     return m, n, k
 
 
+# The hgemm fields each compile function takes, in its argument order after M, N, K, arch.
+_WAVE_ARGS = (
+    "block_m",
+    "block_n",
+    "block_k",
+    "stages",
+    "waves_per_eu",
+    "b_non_temporal",
+)
+_BLOCK_ARGS = (
+    "block_n",
+    "block_k",
+    "stages",
+    "n_waves",
+    "k_waves",
+    "waves_per_eu",
+    "b_non_temporal",
+    "a_lds",
+)
+
+
 def gemm_a16w16_small_m(
     a: torch.Tensor,
     b: torch.Tensor,
+    config: dict,
     *,
-    policy: str,
-    block_m: int,
-    block_n: int,
-    block_k: int,
-    stages: int,
-    n_waves: int,
-    k_waves: int,
-    group_m: int,
-    waves_per_eu: int,
-    b_non_temporal: bool = False,
-    a_lds: bool = False,
-    persistent_n: bool = False,
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     stream: torch.cuda.Stream | None = None,
 ) -> torch.Tensor:
-    """out[m, n] = a[m, k] @ b[n, k]^T (+ bias) on the small-M kernel of the
-    hgemm fields; bf16 only, exact M of 1 to 5, gfx942 and gfx950."""
+    """out[m, n] = a[m, k] @ b[n, k]^T (+ bias) on the small-M kernel of the hgemm
+    ``config`` (its policy, tile and small-M fields); bf16 only, exact M of 1 to 5,
+    gfx942 and gfx950."""
     if out is None and a.dim() == 2 and b.dim() == 2:
         out = torch.empty((a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device)
     m, n, k = _validate(a, b, out, bias)
     arch = get_gfx_runtime()
-    config = {
-        "policy": policy,
-        "block_m": block_m,
-        "block_n": block_n,
-        "block_k": block_k,
-        "stages": stages,
-        "n_waves": n_waves,
-        "k_waves": k_waves,
-        "group_m": group_m,
-        "waves_per_eu": waves_per_eu,
-        "a_lds": a_lds,
-        "persistent_n": persistent_n,
-    }
     error = small_m_config_error(m, n, k, arch, config)
     if error is not None:
         raise ValueError(f"small-M GEMM cannot run M={m}, N={n}, K={k}: {error}")
     if m == 1 and a.stride() != (k, 1):
         # A one-row A has no meaningful row stride; the packed kernel serves it.
         a = a.as_strided((1, k), (k, 1))
-    strided_a = a.stride(0) != k
-    if policy == SMALL_M_WAVE_POLICY:
-        launcher = compile_small_m_wave(
-            m,
-            n,
-            k,
-            arch,
-            block_m,
-            block_n,
-            block_k,
-            stages,
-            waves_per_eu,
-            b_non_temporal,
-            bias is not None,
-            strided_a,
-        )
+    variant = (bias is not None, a.stride(0) != k)  # has_bias, strided_a
+    if config["policy"] == SMALL_M_WAVE_POLICY:
+        fields = (config.get(f, False) for f in _WAVE_ARGS)
+        launcher = compile_small_m_wave(m, n, k, arch, *fields, *variant)
     else:
+        fields = (config.get(f, False) for f in _BLOCK_ARGS)
         num_cus = get_cu_num()
-        # A grid of no more workgroups than CUs makes one turn: the kernel
-        # without _pn.
-        persistent_n = persistent_n and smbm_turns(n, n_waves, block_n, num_cus) > 1
+        # A grid of no more workgroups than CUs makes one turn: the kernel without _pn.
+        turns = smbm_turns(n, config["n_waves"], config["block_n"], num_cus)
+        pn = bool(config.get("persistent_n")) and turns > 1
         launcher = compile_small_m_block_mfma(
-            m,
-            n,
-            k,
-            arch,
-            block_n,
-            block_k,
-            stages,
-            n_waves,
-            k_waves,
-            waves_per_eu,
-            b_non_temporal,
-            a_lds,
-            persistent_n,
-            num_cus if persistent_n else 0,
-            bias is not None,
-            strided_a,
+            m, n, k, arch, *fields, pn, num_cus if pn else 0, *variant
         )
     launch_stream = torch.cuda.current_stream(a.device) if stream is None else stream
     with torch.cuda.device(a.device):

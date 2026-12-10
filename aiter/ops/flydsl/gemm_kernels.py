@@ -183,20 +183,18 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
     policy = _REMOVED_TDM_POLICIES.get(policy, policy)
     k_stagger = int(match.group("k_stagger") or 0)
     b_non_temporal = match.group("b_non_temporal") is not None
-    small_m_fields = (
-        "waves_per_eu",
-        "a_lds",
-        "persistent_n",
-    )
-    if policy in SMALL_M_POLICIES:
-        return _small_m_kernel_params(
-            match, dtype, out_dtype, k_stagger, b_non_temporal
-        )
-    if any(match.group(field) is not None for field in small_m_fields):
+    small_m = policy in SMALL_M_POLICIES
+    if not small_m and any(
+        match.group(field) for field in ("waves_per_eu", "a_lds", "persistent_n")
+    ):
         return None
-    if (k_stagger or b_non_temporal) and (
-        match.group("target_gfx") != "gfx950"
-        or policy in (SKINNY_POLICY, RING_POLICY, RING_SPLITK_POLICY)
+    if (
+        (k_stagger or b_non_temporal)
+        and not small_m
+        and (
+            match.group("target_gfx") != "gfx950"
+            or policy in (SKINNY_POLICY, RING_POLICY, RING_SPLITK_POLICY)
+        )
     ):
         return None
     if policy == SKINNY_POLICY and (
@@ -268,46 +266,20 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         except ValueError:
             return None
         params["interleave"] = interleave
+    if small_m:
+        params["use_half_tile_interleaved"] = False
+        params["waves_per_eu"] = int(match.group("waves_per_eu") or -1)
+        params["a_lds"] = match.group("a_lds") is not None
+        params["persistent_n"] = match.group("persistent_n") is not None
+        if (dtype, out_dtype) != ("bf16", "bf16") or small_m_name_error(
+            params, params["target_gfx"]
+        ):
+            return None
     if policy == "bs" and not band_stream_name_supported(params):
         return None
     if policy == RING_POLICY and ring_name_tiling(params) is None:
         return None
     if policy == RING_SPLITK_POLICY and ring_splitk_name_tiling(params) is None:
-        return None
-    return params
-
-
-def _small_m_kernel_params(match, dtype, out_dtype, k_stagger, b_non_temporal):
-    if (
-        dtype != "bf16"
-        or out_dtype != "bf16"
-        or match.group("target_gfx") not in SMALL_M_ARCHS
-        or match.group("waves_per_eu") is None
-    ):
-        return None
-    params = {
-        "block_m": int(match.group("block_m")),
-        "block_n": int(match.group("block_n")),
-        "block_k": int(match.group("block_k")),
-        "stages": int(match.group("stages")),
-        "split_k": int(match.group("split_k")),
-        "m_waves": int(match.group("m_waves")),
-        "n_waves": int(match.group("n_waves")),
-        "k_waves": int(match.group("k_waves")),
-        "group_m": int(match.group("group_m")),
-        "k_stagger": k_stagger,
-        "b_non_temporal": b_non_temporal,
-        "use_half_tile_interleaved": False,
-        "policy": match.group("policy"),
-        "has_bias": match.group("has_bias") == "1",
-        "dtype": dtype,
-        "out_dtype": out_dtype,
-        "target_gfx": match.group("target_gfx"),
-        "waves_per_eu": int(match.group("waves_per_eu")),
-        "a_lds": match.group("a_lds") is not None,
-        "persistent_n": match.group("persistent_n") is not None,
-    }
-    if small_m_name_error(params, params["target_gfx"]) is not None:
         return None
     return params
 
@@ -324,12 +296,13 @@ def _validate_k_stagger(k_stagger, gfx, policy):
 def _validate_b_non_temporal(value, gfx, policy):
     if not isinstance(value, bool):
         raise TypeError("b_non_temporal must be a bool")
-    if value and policy in SMALL_M_POLICIES:
-        if gfx not in SMALL_M_ARCHS:
-            raise ValueError("small-M policies run on gfx942 and gfx950 only")
-        return
-    if value and (
-        gfx != "gfx950" or policy in (SKINNY_POLICY, RING_POLICY, RING_SPLITK_POLICY)
+    if (
+        value
+        and policy not in SMALL_M_POLICIES
+        and (
+            gfx != "gfx950"
+            or policy in (SKINNY_POLICY, RING_POLICY, RING_SPLITK_POLICY)
+        )
     ):
         raise ValueError("b_non_temporal supports gfx950 ft/ht/hti/bs policies only")
 
@@ -462,30 +435,25 @@ def flydsl_hgemm(
             raise ValueError(
                 "small-M policies read the plain weight and write the input dtype"
             )
-        if waves_per_eu is None:
-            raise ValueError("small-M policies need waves_per_eu")
-        if split_k != 1 or m_waves != 1 or k_stagger:
-            raise ValueError(
-                "small-M policies take split_k=1, m_waves=1 and no K-stagger"
-            )
+        config = {
+            "policy": policy,
+            "block_m": block_m,
+            "block_n": block_n,
+            "block_k": block_k,
+            "stages": stages,
+            "split_k": split_k,
+            "m_waves": m_waves,
+            "n_waves": n_waves,
+            "k_waves": k_waves,
+            "group_m": group_m,
+            "k_stagger": k_stagger,
+            "b_non_temporal": b_non_temporal,
+            "waves_per_eu": waves_per_eu,
+            "a_lds": a_lds,
+            "persistent_n": persistent_n,
+        }
         return gemm_a16w16_small_m(
-            a,
-            b,
-            policy=policy,
-            block_m=block_m,
-            block_n=block_n,
-            block_k=block_k,
-            stages=stages,
-            n_waves=n_waves,
-            k_waves=k_waves,
-            group_m=group_m,
-            waves_per_eu=waves_per_eu,
-            b_non_temporal=b_non_temporal,
-            a_lds=a_lds,
-            persistent_n=persistent_n,
-            bias=bias,
-            out=out,
-            stream=launch_stream,
+            a, b, config, bias=bias, out=out, stream=launch_stream
         )
     if policy in TDM_POLICIES:
         if k_waves != 1 or out_dtype not in (None, a.dtype):
