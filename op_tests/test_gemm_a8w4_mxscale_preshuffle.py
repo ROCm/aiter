@@ -4,11 +4,9 @@
 
 A is fp8 e4m3 [M, K] row-major; B is fp4 e2m1 [N, K // 2], shuffle_weight(., (16, 16));
 both carry per-1x32 e8m0 scales in the default shuffle_scale layout ("mfma_tile").
-The reference dequantizes the same quantized operands to fp32. Inputs are scaled by a
-power of two per (row, 32-K block), so a scale applied to the wrong row or K block
-shows up in the error. Those scales make partial sums cancel along K (|ref| can be
-far below sum_k |x||w|), so the per-element bound scales with that magnitude sum
-rather than with |ref| alone; calc_diff is the main criterion, as in DeepGEMM.
+Inputs and criterion follow op_tests/test_gemm_a8w8_mxfp8_bpreshuffle.py: an fp32
+reference over the quantized operands, checkAllclose at its default rtol / atol, and
+no element may miss.
 
 Usage:
     python3 op_tests/test_gemm_a8w4_mxscale_preshuffle.py
@@ -24,9 +22,9 @@ import torch
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.quant import per_1x32_f4_quant, per_1x32_f8_scale_f8_quant
+from aiter.ops.quant import per_group_quant_hip
 from aiter.ops.shuffle import shuffle_scale, shuffle_weight
-from aiter.test_common import benchmark, run_perftest
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
 
 torch.set_default_device("cuda")
@@ -39,14 +37,13 @@ MFMA_TILE_1X32 = {
     "a_scale_layout": "mfma_tile",
     "b_scale_layout": "mfma_tile",
 }
-# DeepGEMM's FP8xFP4 bound (tests/generators.py): 1 - 2<x,y> / (|x|^2 + |y|^2).
-CALC_DIFF_MAX = 0.01
-# Per element: |out - ref| <= ELEM_RTOL * |ref| + ELEM_MAG_TOL * sum_k |x||w|. The
-# first term covers the output rounding (bf16: 2^-9), the second the fp32 accumulation
-# of partial sums that cancel along K.
-ELEM_RTOL = 1e-2
-ELEM_MAG_TOL = 1e-3
 SEED = 0
+# a8w8's weight is fp8(0.02 * randn) with a w_scale in 2^[-5, -1]. fp4 cannot hold
+# 0.02 * randn (it rounds to 0), so the 0.02 ~ 2^-5.6 moves into the scale: fp4(randn)
+# codes with a w_scale in 2^[-11, -7].
+W_SCALE_E8M0 = (116, 121)
+# test_gemm_8wave_preshuffled_scales' A scales, 2^[-3, 3] per row and 32-K group.
+X_SCALE_E8M0 = (124, 131)
 # A fixed tile_k=128 tile: two K-tiles share each 256-K scale word.
 FIXED_TILE = {"tile_m": 32, "tile_n": 64, "tile_k": 128}
 
@@ -54,60 +51,34 @@ FIXED_TILE = {"tile_m": 32, "tile_n": 64, "tile_k": 128}
 # gate_up (4608, 5120) and down (5120, 2304); small shapes cover one or two tiles.
 DEFAULT_NK = [(256, 512), (512, 1024), (4608, 5120), (5120, 2304)]
 DEFAULT_M = [1, 32, 77, 256]
+PLACEMENT_MNK = [(64, 256, 512), (77, 512, 1024)]
 
 
 def calc_diff(x, y):
+    """DeepGEMM's 1 - 2<x,y> / (|x|^2 + |y|^2), reported for reference only."""
     x, y = x.double(), y.double()
     return (1 - 2 * (x * y).sum() / (x * x + y * y).sum()).item()
 
 
-def _block_spread(rows, k):
-    """A power of two in [2^-6, 2^6] per (row, 32-K block): distinct e8m0 scales."""
-    e = torch.randint(-6, 7, (rows, k // SCALE_GROUP_SIZE), dtype=torch.int32)
-    return torch.exp2(e.float()).repeat_interleave(SCALE_GROUP_SIZE, dim=1)
+def random_e8m0(rows, k, bounds):
+    return torch.randint(*bounds, (rows, k // SCALE_GROUP_SIZE), dtype=torch.uint8)
 
 
-def make_operands(m, n, k):
-    """(A fp8, B fp4 row-major, A e8m0 [M, K/32], B e8m0 [N, K/32]) as uint8 views."""
-    x = torch.randn(m, k) * _block_spread(m, k)
-    w = torch.randn(n, k) * _block_spread(n, k)
-    xq, xs = per_1x32_f8_scale_f8_quant(
-        x, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
-    )
-    wq, ws = per_1x32_f4_quant(w, quant_dtype=dtypes.fp4x2)
-    return xq, wq.view(torch.uint8), xs.view(torch.uint8), ws.view(torch.uint8)
+def fp4_weight(n, k):
+    """fp4(randn) codes [N, K // 2] and a random w_scale [N, K // 32], as uint8."""
+    wq = fp4_utils.f32_to_mxfp4(torch.randn(n, k)).view(torch.uint8)
+    return wq, random_e8m0(n, k, W_SCALE_E8M0)
 
 
-def dequant(xq, wq, xs, ws):
-    """The quantized operands as fp32 [M, K] and [N, K]."""
-    x = xq.to(dtypes.fp32) * fp4_utils.e8m0_to_f32(
-        xs.repeat_interleave(SCALE_GROUP_SIZE, dim=1)
+def run_torch(xq, x_scale, wq, w_scale):
+    """fp32 reference from row-major 1x32 A- and B-scales."""
+    x = xq.float() * fp4_utils.e8m0_to_f32(
+        x_scale.repeat_interleave(SCALE_GROUP_SIZE, dim=1)
     )
     w = fp4_utils.mxfp4_to_f32(wq) * fp4_utils.e8m0_to_f32(
-        ws.repeat_interleave(SCALE_GROUP_SIZE, dim=1)
+        w_scale.repeat_interleave(SCALE_GROUP_SIZE, dim=1)
     )
-    return x, w
-
-
-def run_torch(xq, wq, xs, ws):
-    """fp32 reference over the quantized operands; returns fp32 (cast at compare)."""
-    x, w = dequant(xq, wq, xs, ws)
     return x @ w.T
-
-
-def elementwise_check(out, ref, mag):
-    """(fraction of elements outside the bound, max |out - ref| / bound). NaN fails."""
-    out = out.to(dtypes.fp32)
-    bound = ELEM_RTOL * ref.abs() + ELEM_MAG_TOL * mag
-    ratio = ((out - ref).abs() / bound).nan_to_num(nan=float("inf"))
-    return (ratio > 1).float().mean().item(), ratio.max().item()
-
-
-def _markdown(df):
-    try:
-        return df.to_markdown(index=False)
-    except ImportError:  # DataFrame.to_markdown needs the optional tabulate package
-        return df.to_string(index=False)
 
 
 def _run(xq, wq_sh, xs_sh, ws_sh, out, tile):
@@ -156,49 +127,77 @@ def candidate_tiles(m, n, k):
     return tiles
 
 
-@benchmark()
-def test_gemm_a8w4_mxscale(m, n, k, dtype):
-    torch.manual_seed(SEED)
-    xq, wq, xs, ws = make_operands(m, n, k)
-    x, w = dequant(xq, wq, xs, ws)
-    ref = x @ w.T
-    mag = x.abs() @ w.abs().T
-    del x, w
+def run_candidates(xq, x_scale, wq, w_scale, ref, dtype, msg):
+    """Every candidate tile on the shuffled operands: (summary columns, {name: out})."""
+    m, k = xq.shape
+    n = wq.shape[0]
     wq_sh = shuffle_weight(wq, layout=(16, 16))
-    xs_sh = shuffle_scale(xs.view(dtypes.fp8_e8m0)).view(torch.uint8)
-    ws_sh = shuffle_scale(ws.view(dtypes.fp8_e8m0)).view(torch.uint8)
-
-    tiles = candidate_tiles(m, n, k)
+    xs_sh = shuffle_scale(x_scale.view(dtypes.fp8_e8m0)).view(torch.uint8)
+    ws_sh = shuffle_scale(w_scale.view(dtypes.fp8_e8m0)).view(torch.uint8)
     flops = 2 * m * n * k
     nbytes = m * k + n * k // 2 + m * n * dtype.itemsize
-    ret = {"gfx": get_gfx_runtime()}
-    for i, (name, tile) in enumerate(tiles.items()):
+    ret, outs = {"gfx": get_gfx_runtime()}, {}
+    for i, (name, tile) in enumerate(candidate_tiles(m, n, k).items()):
         # NaN-filled: an unwritten element fails the comparison.
         out = torch.full((m, n), float("nan"), dtype=dtype)
         out, us = run_perftest(_run, xq, wq_sh, xs_sh, ws_sh, out, tile)
-        diff = calc_diff(out, ref)
-        err, worst = elementwise_check(out, ref, mag)
-        aiter.logger.info(
-            "a8w4 %s M=%d N=%d K=%d: calc_diff %.3e, %.2f%% outside bound (worst %.3g)",
-            name,
-            m,
-            n,
-            k,
-            diff,
-            100 * err,
-            worst,
-        )
-        assert diff < CALC_DIFF_MAX, f"{name}: calc_diff {diff:.3e}"
-        assert err == 0, f"{name}: {err:.2%} of elements outside the bound"
+        err = checkAllclose(ref, out.float(), msg=f"{name} {msg}: ")
+        assert err == 0, f"{name} {msg}: {err:.2%} off the fp32 reference"
         col = "heuristic" if i == 0 else "tile_k128"
         ret[f"{col} kernel"] = name
-        ret[f"{col} us"] = us
-        ret[f"{col} TFLOPS"] = flops / us / 1e6
-        ret[f"{col} TB/s"] = nbytes / us / 1e6
+        ret[f"{col} us"] = round(us, 2)
+        ret[f"{col} TFLOPS"] = round(flops / us / 1e6, 1)
+        ret[f"{col} TB/s"] = round(nbytes / us / 1e6, 2)
         ret[f"{col} err"] = err
-        ret[f"{col} worst/bound"] = worst
-        ret[f"{col} calc_diff"] = diff
+        ret[f"{col} calc_diff"] = calc_diff(out, ref)
+        outs[col] = out
+    return ret, outs
+
+
+@benchmark()
+def test_gemm_a8w4_mxscale(m, n, k, dtype):
+    torch.manual_seed(SEED)
+    x = torch.randn(m, k, dtype=dtypes.bf16)
+    xq, x_scale = per_group_quant_hip(
+        x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+    )
+    x_scale = x_scale.view(torch.uint8)
+    wq, w_scale = fp4_weight(n, k)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    return run_candidates(xq, x_scale, wq, w_scale, ref, dtype, f"M={m} N={n} K={k}")[0]
+
+
+@benchmark()
+def test_scale_placement(m, n, k):
+    """Random A and B scales per row and 32-K group; the reference with either scale
+    tensor moved by one K group or one row must then miss most elements, so err == 0
+    above means each scale reached its own row and K group."""
+    torch.manual_seed(SEED)
+    xq = torch.randn(m, k).to(dtypes.fp8)
+    x_scale = random_e8m0(m, k, X_SCALE_E8M0)
+    wq, w_scale = fp4_weight(n, k)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    msg = f"placement M={m} N={n} K={k}"
+    ret, outs = run_candidates(xq, x_scale, wq, w_scale, ref, dtypes.bf16, msg)
+    misplaced = {
+        "x_scale K+1": run_torch(xq, x_scale.roll(1, 1), wq, w_scale),
+        "x_scale row+1": run_torch(xq, x_scale.roll(1, 0), wq, w_scale),
+        "w_scale K+1": run_torch(xq, x_scale, wq, w_scale.roll(1, 1)),
+        "w_scale row+1": run_torch(xq, x_scale, wq, w_scale.roll(1, 0)),
+    }
+    out = outs["heuristic"].float()
+    for name, wrong in misplaced.items():
+        miss = checkAllclose(wrong, out, msg=f"{msg} vs {name}: ", printLog=False)
+        assert miss > 0.5, f"{msg}: {name} misses only {miss:.2%}, too weak a check"
+        ret[f"{name} miss"] = miss
     return ret
+
+
+def _markdown(df):
+    try:
+        return df.to_markdown(index=False)
+    except ImportError:  # DataFrame.to_markdown needs the optional tabulate package
+        return df.to_string(index=False)
 
 
 def main():
@@ -231,9 +230,12 @@ def main():
     args = parser.parse_args()
 
     for dtype in args.dtype:
-        df = [test_gemm_a8w4_mxscale(m, n, k, dtype) for m, n, k in args.mnk]
-        df = pd.DataFrame(df)
+        df = pd.DataFrame(
+            [test_gemm_a8w4_mxscale(m, n, k, dtype) for m, n, k in args.mnk]
+        )
         aiter.logger.info("gemm a8w4 mxscale summary (markdown):\n%s", _markdown(df))
+    df = pd.DataFrame([test_scale_placement(m, n, k) for m, n, k in PLACEMENT_MNK])
+    aiter.logger.info("a8w4 scale placement summary (markdown):\n%s", _markdown(df))
 
 
 if __name__ == "__main__":
