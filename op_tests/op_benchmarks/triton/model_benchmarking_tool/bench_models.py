@@ -65,6 +65,9 @@ from op_tests.op_benchmarks.triton.bench_chunk_kda import (
 from op_tests.op_benchmarks.triton.bench_chunk_kda import (
     main as bench_chunk_kda_main,
 )
+from op_tests.op_benchmarks.triton.bench_fp8_mqa_logits import (
+    main as bench_fp8_mqa_logits_main,
+)
 from op_tests.op_benchmarks.triton.bench_fused_clamp_act_mul import (
     main as bench_fused_clamp_act_mul_main,
 )
@@ -167,6 +170,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "sparse_mqa": bench_pa_decode_sparse_main,
     "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
     "unified_attention": bench_unified_attention_main,
+    "fp8_mqa_logits": bench_fp8_mqa_logits_main,
     # Only the top-k of the scores of the compressed keys of the indexer.
     "topk_indexer": bench_topk_main,
 }
@@ -201,6 +205,7 @@ KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fused_rms_gated_mxfp4_quant": ("time", "bandwidth"),
     "mhc_fused_post_pre": ("time", "bandwidth"),
     "causal_conv1d_prefill": ("time", "bandwidth"),
+    "fp8_mqa_logits": ("time", "throughput"),
     "topk_indexer": ("time",),
 }
 
@@ -895,6 +900,56 @@ class TopkKernelHandler(KernelHandler):
         }
 
 
+class IndexerLogitsKernelHandler(KernelHandler):
+    """Base handler for the DeepSeek-V4 indexer logits (one decode step).
+
+    The indexer scores seq_len // compress_ratio compressed keys for each of
+    the tokens_per_seq query tokens of a sequence. Its heads are replicated, so
+    the tool does not divide them by TP.
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        return [shape.copy() for shape in shapes]
+
+    def _q_len(self) -> int:
+        return int(self._shape.get("tokens_per_seq", 1))
+
+    def _kv_len(self) -> int:
+        """Return the keys for each sequence. It is never below the query length."""
+        keys = self._seq_len // int(self._shape["compress_ratio"])
+        return max(keys, self._q_len(), 1)
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "num_heads_q": shape["num_heads_q"],
+            "head_dim": shape["head_dim"],
+            "compress_ratio": shape["compress_ratio"],
+            "q_len": self._q_len(),
+            "kv_len": self._kv_len(),
+            self._metric: bench_result,
+        }
+
+
+class Fp8MqaLogitsKernelHandler(IndexerLogitsKernelHandler):
+    """Handler for the FP8 indexer logits (bench_fp8_mqa_logits.py)."""
+
+    def build_args(self) -> str:
+        shape = self._shape
+        return (
+            f"--batch_size {self._batch_size} --seq_q_l {self._q_len()} "
+            f"--seq_kv_l {self._kv_len()} --num_heads_q {shape['num_heads_q']} "
+            f"--head_dim {shape['head_dim']} --metric {self._metric}"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "fp8_mqa_logits")
+
+
 class MhcKernelHandler(KernelHandler):
     """Handler for DeepSeek-V4 manifold-constrained hyper-connections."""
 
@@ -1362,6 +1417,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "mha", MhaKernelHandler),
     (lambda k: k == "mla", MlaKernelHandler),
     (lambda k: k == "topk_indexer", TopkKernelHandler),
+    (lambda k: k == "fp8_mqa_logits", Fp8MqaLogitsKernelHandler),
     (lambda k: k == "mhc", MhcKernelHandler),
     (lambda k: k == "mhc_fused_post_pre", MhcFusedPostPreKernelHandler),
     (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
@@ -1563,7 +1619,10 @@ def run_benchmarks(
                 )
                 continue
 
-            if kernel == "gemm_afp8wfp8" and not arch_info.is_fp8_avail():
+            if (
+                kernel in ("gemm_afp8wfp8", "fp8_mqa_logits")
+                and not arch_info.is_fp8_avail()
+            ):
                 print(f"FP8 is not supported on this device. Skipping {kernel}.")
                 continue
 

@@ -150,7 +150,7 @@ def run_benchmark(args):
     bench_fp8_mqa_logits.run(save_path="." if args.o else None, print_data=True)
 
 
-def main():
+def main(argv: list[str] | None = None) -> None:
     parser = get_parser(kernel_name="FP8 MQA Logits")
     parser.add_argument("--batch_size", type=int, default=1, help="batch size")
     parser.add_argument("--num_heads_q", type=int, default=64, help="num. q heads")
@@ -176,7 +176,7 @@ def main():
     override_parser_action(
         parser, action="--metric", choices=["time", "throughput"], default="throughput"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     run_benchmark(args)
 
 
