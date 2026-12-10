@@ -1380,9 +1380,10 @@ def make_s1f_stage1(
         raise ValueError(f"producers={producers} must be in [1, workers={workers})")
     if npes > 16:
         raise ValueError("tile_src is a 16-bit source mask")
-    # npes>8 moves rows into bits [31:24]. Those stay signed-positive only
-    # through 127, and a tile that wide is also more than one flag tile.
-    if npes > 8 and int(tile_m) > 127:
+    # npes>8 moves rows into bits [31:24]: a flag tile's rows (<= FLAG_M) fit,
+    # and so does the sum tinfo_join keeps for an m-tile of two flag tiles
+    # (128, read back unsigned through _ROW_MASK). 256 rows do not.
+    if npes > 8 and int(tile_m) > 128:
         raise ValueError(f"npes={npes} packs a tile's rows in 8 bits, tile_m={tile_m}")
     if 4 * npes > FLAG_STRIDE:
         raise ValueError("a tile's flag slot holds one i32 per source")
@@ -1452,11 +1453,6 @@ def make_s1f_stage1(
     if FM % R or FM & (FM - 1) or int(tile_m) % FM or not 1 <= SUB <= 4:
         raise ValueError(
             f"GEMM1 tile_m={tile_m} must be 1 to 4 flag tiles of {FM} rows"
-        )
-    if SUB > 1 and npes > 8:
-        raise ValueError(
-            "an m-tile of several flag tiles joins tile_info's 8-bit source "
-            f"masks, not npes={npes}"
         )
     if row_stride > 0xFFFF:
         raise ValueError("TDM row width is 16-bit")
@@ -1911,8 +1907,8 @@ def make_s1f_stage1(
                 its first row)."""
                 acc = ts[0]
                 for j in range_constexpr(SUB - 1):
-                    acc = (acc | (ts[j + 1] & fx.Int32(0xFF))) + (
-                        ts[j + 1] & fx.Int32(-65536)
+                    acc = (acc | (ts[j + 1] & fx.Int32(_SRC_MASK))) + (
+                        ts[j + 1] & fx.Int32(-(1 << _ROW_SHIFT))
                     )
                 return acc
 
@@ -2106,15 +2102,13 @@ def make_s1f_stage1(
 
                 if const_expr(int(npes) <= 4):
                     return _chunk(0)
-                # npes <= 8: two b128s per lane (one per 4 sources).
-                lo = _chunk(0)
-                hi = _chunk(1)
-                return fx.Vector.from_elements(
-                    [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]][
-                        : int(npes)
-                    ],
-                    dtype=fx.Int32,
-                )
+                # One b128 per 4 sources per lane: two for npes <= 8, four
+                # for npes <= 16.
+                chunks = [_chunk(i) for i in range((int(npes) + 3) // 4)]
+                elems = []
+                for ch in chunks:
+                    elems.extend((ch[0], ch[1], ch[2], ch[3]))
+                return fx.Vector.from_elements(elems[: int(npes)], dtype=fx.Int32)
 
             def ready_sub(fv, ts):
                 """``flag_load_sub``'s m-tile is ready: lane j checks flag
