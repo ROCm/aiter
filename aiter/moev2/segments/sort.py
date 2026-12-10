@@ -217,15 +217,17 @@ def _moe_prepare_unsorted_input(
 ):
     device = topk_ids.device
     M = topk_ids.shape[0]
-    # FLAT kernels zero their own output rows on-device and need an
-    # extra M*8-byte per-token coordination region appended to moe_buf.
-    # We over-allocate as a flat byte buffer and expose only the row part.
+    # FLAT/EMSORT kernels zero their own output rows on-device and publish a
+    # dispatch stamp just past the rows. The EMSORT stack zeroes O from 8 leader
+    # TGs (idy 504..511) and each leader writes its own 8-byte stamp slot, so the
+    # region is 8 slots x 8 bytes = 64 bytes. We over-allocate as a flat byte
+    # buffer and expose only the row part.
     #
-    # The trailing region does not need initialisation; the kernel
-    # tolerates arbitrary contents on the first reference per dispatch.
+    # The trailing region does not need initialisation: every slot is rewritten
+    # by a leader each dispatch before a waiter accepts it.
     elem_size = torch.empty(0, dtype=moebuf_dtype).element_size()
     row_bytes = M * model_dim * elem_size
-    flag_bytes = 8
+    flag_bytes = 64
     flat_buf = torch.empty(row_bytes + flag_bytes, dtype=torch.uint8, device=device)
     moe_buf = flat_buf[:row_bytes].view(moebuf_dtype).view(M, model_dim)
     topk_ids_i32 = (
@@ -342,6 +344,28 @@ def _adaptive_moe_sort(
     if emit_aux:
         return (*std, m_indices, reverse_sorted)
     return std
+
+
+def unsorted_routes(topk_ids, model_dim, dtype, output=None):
+    """The sort outputs, unfilled, for GEMM1 to write in place of the BM16 sort:
+    sorted block b is route b alone, so sorted_expert_ids is topk_ids itself.
+    Returns (sorted_token_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
+    moe_buf); GEMM1 also zeroes moe_buf, which a usable ``output`` stands in for.
+    """
+    device = topk_ids.device
+    M = topk_ids.shape[0]
+    rows = topk_ids.numel() * 16
+    if _adaptive_output_usable(output, M, model_dim, dtype, device):
+        moe_buf = output
+    else:
+        moe_buf = torch.empty((M, model_dim), dtype=dtype, device=device)
+    return (
+        torch.empty(rows, dtype=dtypes.i32, device=device),
+        torch.empty(rows, dtype=dtypes.fp32, device=device),
+        topk_ids.view(-1),
+        torch.empty(2, dtype=dtypes.i32, device=device),
+        moe_buf,
+    )
 
 
 @functools.cache

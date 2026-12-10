@@ -314,6 +314,18 @@ def run_two_stage(c: Call, metadata, plan, q_dtype_a, after_sort=None):
         c["moe_sorting_dispatch_policy"],
         output,
     )
+    token_num = hidden_states.shape[0]
+    if token_num == 0:
+        # fused_moe_2stages answers before its tuned lookup (after_sort).
+        if moe_out.numel() == 0:
+            moe_out = (
+                output
+                if output is not None
+                else torch.empty(
+                    (0, c.model_dim), dtype=moe_out.dtype, device=hidden_states.device
+                )
+            )
+        return moe_out
     if after_sort is not None:
         after_sort()
 
@@ -607,6 +619,19 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
         if need_local_topk_ids:
             local_topk_ids = sorting_ret[5]
     _opus_a8w4.check_route_bucket_metadata(metadata, sorted_expert_ids, logger)
+    token_num = hidden_states.shape[0]
+    if token_num == 0:
+        # fused_moe_2stages answers before its tuned lookup (after_sort).
+        moe_out = moe_buf
+        if moe_out.numel() == 0:
+            moe_out = (
+                output
+                if output is not None
+                else torch.empty(
+                    (0, c.model_dim), dtype=moe_out.dtype, device=hidden_states.device
+                )
+            )
+        return moe_out
     if after_sort is not None:
         after_sort()
 
@@ -809,8 +834,7 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
             sorted_weights,
             c.global_E,
         )
-    _stage2_call = functools.partial(
-        metadata.stage2,
+    stage2_args = (
         a2,
         w1,
         w2,
@@ -819,12 +843,25 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
         num_valid_ids,
         moe_out,
         topk,
+    )
+    stage2_kwargs = dict(
         w2_scale=_e8m0_view(w2, c["w2_scale"]),
         a2_scale=a2_scale,
         block_m=block_size_M,
         sorted_weights=sorted_weights if not doweight_stage1 else None,
         **extra_stage2_args,
     )
+    launch = plan.starting(Op.GEMM2).segment.stage2_launch(c)
+    if launch is None:
+        _stage2_call = functools.partial(metadata.stage2, *stage2_args, **stage2_kwargs)
+        hooks.record_kernel("stage2", _stage2_call)
+        _stage2_call()
+        return _return_output(moe_out, output)
+    _stage2_call = functools.partial(
+        launch,
+        ordinary_stage2=metadata.stage2,
+        stage2_args=stage2_args,
+        stage2_kwargs=stage2_kwargs,
+    )
     hooks.record_kernel("stage2", _stage2_call)
-    _stage2_call()
-    return _return_output(moe_out, output)
+    return _return_output(_stage2_call(), output)
