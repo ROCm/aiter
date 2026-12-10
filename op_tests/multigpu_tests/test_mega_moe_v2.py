@@ -1502,10 +1502,8 @@ def _routes_instance(args, rank, world, device):
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
         raise AssertionError(
-            f"small-input route not built (small_m_mtpr={moe.small_m_mtpr}); it needs a fused "
-            "layout of FUSED_LAYOUTS (DeepSeek-V4-Pro on 8 ranks, DeepSeek-V4.1-Flash on 8, 4 or 2 ranks, "
-            "MiniMax-M3.1 on 4 ranks) "
-            "on an 8-XCD gfx950"
+            f"small-input route not built (small_m_mtpr={moe.small_m_mtpr}); it needs a fused layout "
+            "(mega_moe_config.fused_layout_supported: network, rank count and quant) on an 8-XCD gfx950"
         )
     x, w, ids = _make_inputs(
         moe.small_m_mtpr,
@@ -2789,12 +2787,6 @@ def main():
                 f"[SKIP] the small- and large-input routes need gfx950, got {get_gfx()}"
             )
             return
-        if args.network not in ("v4_pro", "v41_flash", "kimi_k26", "m31") or (
-            args.network == "kimi_k26" and args.quant != "a8w4"
-        ):
-            raise ValueError(
-                "--suite routes needs --network v4_pro, v41_flash or m31, or kimi_k26 with --quant a8w4"
-            )
         if args.shared_in_only and not _shared_in_applies(args):
             raise ValueError(
                 "--shared-in-only needs --network v41_flash --quant a8w4 without --time-only"
