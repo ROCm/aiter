@@ -1127,22 +1127,26 @@ def test_varlen_optimized_logits_below_the_softmax_sentinel(kv, route_spy):
     # keys, which is 24..31 plan tiles (3 tasks each) or 33..40 (4, the cap).
     [pytest.param(23 * 256, 3, id="3-way"), pytest.param(32 * 256, 4, id="4-way")],
 )
-@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+@pytest.mark.parametrize("kv", ["bf16", "fp8", "fp8_mfma"])
 def test_varlen_optimized_tail_reduction_matches_reference(
-    prefix, parts, kv, route_spy
+    prefix, parts, kv, monkeypatch, route_spy
 ):
     if torch.cuda.get_device_properties(0).multi_processor_count != 256:
         pytest.skip("the optimized varlen kernel runs on 256-CU parts")
     qlen = 8192
     q, k, v, out, cu, used, table = _ragged_inputs((qlen,), (prefix + qlen,), 128)
     scales = {}
-    if kv == "fp8":
+    if kv != "bf16":
         k, v, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+        k8, v8 = k, v
         scales = {"k_descale": k_descale, "v_descale": v_descale}
+    # The opt-in variant reduces the same split blocks from an E4M3 numerator,
+    # so it has to meet the plan the other two do and only its accuracy differs.
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", str(int(kv == "fp8_mfma")))
     release_flydsl_resources()
     _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl", **scales)
     assert route_spy == ["optimized"]
-    if kv == "fp8":
+    if kv != "bf16":
         k, v = k_ref, v_ref
 
     # The plan's per-block task counts, longest block first.
@@ -1162,7 +1166,21 @@ def test_varlen_optimized_tail_reduction_matches_reference(
     ]
     assert counts == expected
     assert set(counts[-tail:]) == {parts}
-    _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()))
+    ref = _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu())
+    if kv == "fp8_mfma":
+        # E4M3 P bounds this variant by relative RMS, as elsewhere. The same
+        # plan run with the flag off has to give a different answer, or an
+        # ignored flag would satisfy the bound by never leaving the default.
+        monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", "0")
+        default = torch.empty_like(out)
+        _call(
+            q, k8, v8, default, cu, used, table, qlen=qlen, backend="flydsl", **scales
+        )
+        assert not torch.equal(out, default), "the E4M3 MFMA variant did not run"
+        err = out.float() - ref
+        assert err.norm() / ref.norm() < 6e-2 and err.abs().max() < 0.25
+    else:
+        _check(out, ref)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
@@ -1858,11 +1876,244 @@ def test_fp8_kv_matches_reference(page, case, route_spy):
     _check(out, ref, seqused_k=used, cu_seqlens_q=cu)
 
 
+def test_fp8_kv_graph_replay_follows_new_descales(route_spy):
+    """Descales are device tensors, so a replay has to read the current values.
+
+    A capture that folded them into the launch as host scalars would replay the
+    captured pair; both scales here are non-unit and differ between the two
+    runs, so neither a frozen scale nor a dropped one lands on the reference.
+    """
+    lengths = (16384, 4097, 300, 2048)
+    q, k, v, out, cu, used, table = _inputs(lengths, 64, qlen=1)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    max_k = max(lengths)
+    stream = torch.cuda.Stream()
+
+    def call():
+        _call(
+            q,
+            k8,
+            v8,
+            out,
+            cu,
+            used,
+            table,
+            qlen=1,
+            max_k=max_k,
+            backend="flydsl",
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+
+    with torch.cuda.stream(stream):
+        call()  # Uncaptured warmup, as the other replay tests do.
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        call()
+    assert route_spy == ["uniform", "uniform"]
+
+    for k_scale, v_scale in ((FP8_K_SCALE, FP8_V_SCALE), (2.3, 0.11)):
+        # Requantize in place: the graph holds these exact buffers.
+        new_k8, new_v8, nk, nv, k_ref, v_ref = _fp8_kv(k, v, k_scale, v_scale)
+        k8.copy_(new_k8)
+        v8.copy_(new_v8)
+        k_descale.copy_(nk)
+        v_descale.copy_(nv)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        _check(out, _reference(q, k_ref, v_ref, used, table, 1))
+
+
+def test_fp8_kv_alternating_window_layers_keep_their_own_scales(route_spy):
+    """A MiMo-style stack: full and sliding-window layers in turn, each with its
+    own cache and its own descale pair.
+
+    The per-layer tests each run one call into a fresh process state. Here the
+    layers run back to back as a model would, so a descale or workspace carried
+    from the previous layer would show up as the wrong layer's answer rather
+    than as a crash. Layer 0's scales are deliberately the ones layer 2 does
+    not use, so a stale pair cannot coincide with the right one.
+    """
+    lengths = (4097, 129, 300, 64)
+    q, k, v, out, cu, used, table = _inputs(lengths, 64, qlen=1)
+    layers = [
+        ((-1, -1), 0.37, 1.9),
+        (WINDOW, 2.3, 0.11),
+        ((-1, -1), 0.9, 0.5),
+        (WINDOW, 0.37, 1.9),
+    ]
+    for window, k_scale, v_scale in layers:
+        k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v, k_scale, v_scale)
+        out.fill_(float("nan"))
+        _call(
+            q,
+            k8,
+            v8,
+            out,
+            cu,
+            used,
+            table,
+            qlen=1,
+            backend="flydsl",
+            window_size=window,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+        _check(
+            out,
+            _reference(
+                q,
+                k_ref,
+                v_ref,
+                used,
+                table,
+                1,
+                window=WINDOW[0] + 1 if window != (-1, -1) else 0,
+            ),
+        )
+    assert route_spy == ["uniform", "window", "uniform", "window"]
+
+
+def test_fp8_kv_accepts_the_strides_a_framework_passes(route_spy):
+    """Q arrives as a slice of a fused QKV projection, not as its own tensor.
+
+    Every other case here builds Q contiguous, so its row stride happens to be
+    ``heads * D``. In a server it is the projection's row, wider than Q by the
+    K and V heads beside it, and the cache is the one tensor that is genuinely
+    contiguous. The strides are asserted rather than assumed so this keeps
+    testing the layout it is named for if the helpers change.
+    """
+    lengths = (4097, 129, 300, 64)
+    q, k, v, out, cu, used, table = _inputs(lengths, 64, qlen=1)
+    heads = q.shape[1]
+    qkv = torch.randn(q.shape[0], heads + 2 * HKV, D, device=q.device).bfloat16()
+    qkv[:, :heads] = q
+    q = qkv[:, :heads]
+    assert q.stride() == ((heads + 2 * HKV) * D, D, 1) and not q.is_contiguous()
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    assert k8.is_contiguous() and k8.stride() == (64 * HKV * D, HKV * D, D, 1)
+    assert cu.dtype == torch.int32 and used.dtype == torch.int32
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        qlen=1,
+        backend="flydsl",
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert route_spy == ["uniform"]
+    _check(out, _reference(q, k_ref, v_ref, used, table, 1))
+
+
+def test_fp8_kv_reaches_flydsl_through_the_public_auto_path(route_spy):
+    """What a framework actually calls: no ``backend``, so the dispatcher picks.
+
+    The FP8 correctness cases all pass ``backend="flydsl"``, which proves the
+    kernel is right but not that production reaches it. The descale pair is the
+    part at risk, since a BF16 cache with descales is declined outright.
+    """
+    q, k, v, out, cu, used, table = _inputs((4097, 129, 300, 64), 64)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    del k, v
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert route_spy == ["uniform"]
+    _check(out, _reference(q, k_ref, v_ref, used, table))
+
+
+def test_fp8_kv_declined_by_page_size_falls_back_on_the_auto_path(route_spy):
+    """A decline has to reach Triton with the cache and descales intact.
+
+    Page 16 is unsupported for either cache dtype, so FlyDSL refuses and the
+    dispatcher hands the FP8 tensors and their descales to Triton. A fallback
+    that dropped the descales would answer with the quantized cache read as if
+    it were already dequantized, which the reference below rules out.
+    """
+    q, k, v, out, cu, used, table = _inputs((300, 129, 64), 64)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    del k, v
+    split = k8.shape[1] // 16
+    k16 = k8.reshape(-1, 16, *k8.shape[2:])
+    v16 = v8.reshape(-1, 16, *v8.shape[2:])
+    table16 = (
+        table[:, :, None] * split + torch.arange(split, device=table.device)
+    ).reshape(table.shape[0], -1)
+    table16 = table16.int().contiguous()
+    scales = {"k_descale": k_descale, "v_descale": v_descale}
+    with pytest.raises(RuntimeError, match="page size"):
+        _call(q, k16, v16, out, cu, used, table16, backend="flydsl", **scales)
+    assert route_spy == []
+    _call(q, k16, v16, out, cu, used, table16, **scales)
+    assert route_spy == ["triton"]
+    _check(out, _reference(q, k_ref, v_ref, used, table))
+
+
+@pytest.mark.parametrize(
+    "window", [pytest.param((-1, -1), id="full"), pytest.param(WINDOW, id="window")]
+)
+def test_fp8_kv_two_kv_heads_reads_each_head_s_own_cache(window, route_spy):
+    """An FP8 row is half a BF16 one, so a head's offset into a page is too.
+
+    The other two-KV-head tests read a BF16 cache, where the head stride is the
+    one the generic routes were written against. The check below is only worth
+    anything if it can tell the heads apart, so it also evaluates the reference
+    with the two KV heads exchanged and requires that it fails: a kernel that
+    halved the wrong term would land there rather than nowhere in particular.
+    """
+    query_lengths, lengths = (40, 1, 300, 7), (16384, 4097, 300, 2048)
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, 64, hkv=2)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    del k, v
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        qlen=max(query_lengths),
+        backend="flydsl",
+        window_size=window,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert route_spy == ["window" if window != (-1, -1) else "varlen"]
+    ref_kw = {
+        "cu_seqlens_q": cu.cpu(),
+        "window": WINDOW[0] + 1 if window != (-1, -1) else 0,
+    }
+    _check(out, _reference(q, k_ref, v_ref, used, table, **ref_kw))
+    swapped = _reference(q, k_ref.flip(2), v_ref.flip(2), used, table, **ref_kw)
+    with pytest.raises(AssertionError):
+        _check(out, swapped)
+
+
 @pytest.mark.parametrize(
     "query_lengths,lengths",
     [
         pytest.param((8192,), (8192,), id="prefill-8k"),
         pytest.param((2048,) * 8 + (1,) * 56, (4096,) * 8 + (6000,) * 56, id="mixed"),
+        # A capacity estimate inside the band the specialization takes rather
+        # than above it, as in test_varlen_optimized_covers_one_task_per_cu:
+        # the opt-in variant has to be right where the route is newest.
+        pytest.param((8,) * 4 + (7918,), (8000,) * 5, id="band-chunk-with-decodes"),
     ],
 )
 def test_varlen_optimized_fp8_mfma_matches_reference(
