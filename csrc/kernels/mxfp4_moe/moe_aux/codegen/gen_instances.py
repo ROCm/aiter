@@ -54,6 +54,7 @@ SHAPES = [
     (128, 6144, 512, 4),  # MiniMax-M3 shared expert not fused, TP=8 (INTER 384->512)
     (128, 6144, 768, 4),  # MiniMax-M3 shared expert not fused, TP=4
     (128, 6144, 1536, 4),  # MiniMax-M3 shared expert not fused, TP=2
+    (128, 6144, 3072, 4),  # MiniMax-M3.1 TP=1, shared expert not fused; reuses aux keys
     (256, 3072, 256, 8),  # MiniMax-M2.5 TP=6
     (256, 3072, 512, 8),  # MiniMax-M2.5 (INTER 384 pads to 512)
     (256, 7168, 256, 8),  # DSV3/Kimi-K2 E256
@@ -67,6 +68,7 @@ SHAPES = [
     (513, 2560, 512, 11),  # Qwen3.8-Flash-Next TP=2 (INTER 384 pads to 512)
     (513, 2560, 256, 11),  # Qwen3.8-Flash-Next TP=4 (INTER 160 pads to 256)
     (512, 2048, 512, 10),  # Qwen3-Coder-Next TP=1
+    (256, 2048, 512, 8),  # Qwen4-35B-A3B TP=1
     (256, 6144, 2048, 8),  # GLM-5.3 TP=1
     (256, 6144, 3072, 6),  # Inkling TP=1
     (384, 6144, 2048, 8),  # MiMo-V2.5-Pro TP=1

@@ -60,6 +60,9 @@ _TUNED = [
     (4096, 4096, 4096, 256, 256, 64, 2, 1, 2, 4, 1, 4, True),
     (4096, 4096, 8192, 256, 256, 64, 2, 1, 2, 4, 1, 4, True),
     (8192, 8192, 8192, 256, 256, 64, 2, 1, 2, 4, 1, 4, True),
+    # C crosses the signed 32-bit element-offset boundary in both policies.
+    (31777, 67584, 512, 128, 128, 64, 2, 1, 2, 2, 1, 4, False),
+    (31777, 67584, 512, 256, 256, 64, 2, 1, 2, 4, 1, 4, True),
     (8, 7168, 2048, 16, 16, 64, 8, 1, 1, 1, 1, 4, False),
     (32, 384, 7168, 16, 16, 256, 4, 1, 1, 1, 2, 0, False),
     (32, 14336, 4096, 32, 64, 128, 5, 1, 2, 2, 1, 4, False),
@@ -320,9 +323,18 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
     torch.manual_seed(SEED)
     a = torch.empty((m, k), dtype=dtype, device="cuda").uniform_(-1, 1)
     w = torch.empty((n, k), dtype=dtype, device="cuda").uniform_(-1, 1)
-    # Dirty preallocated C, as the model passes out= a buffer it owns.
-    out = torch.randn((m, n), dtype=dtype, device="cuda")
-    ref = run_torch(a, w, dtype)
+    large_output = m * n > 2**31
+    if large_output:
+        # Sample both sides of the offset boundary without a second full C.
+        row, col = divmod(2**31, n)
+        rows = torch.tensor([0, row - 1, row, m - 1], device=a.device)
+        cols = torch.tensor([0, max(0, col - 1), col, n - 1], device=a.device)
+        out = torch.full((m, n), float("nan"), dtype=dtype, device=a.device)
+        ref = run_torch(a[rows], w[cols], dtype)
+    else:
+        # Dirty preallocated C, as the model passes out= a buffer it owns.
+        out = torch.randn((m, n), dtype=dtype, device=a.device)
+        ref = run_torch(a, w, dtype)
 
     kwargs = {
         "block_m": tile["block_m"],
@@ -376,6 +388,8 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
     for name, fn in candidates.items():
         # Not `out`: `_run_flydsl` closes over the preallocated buffer.
         y, us = run_perftest(fn)
+        if large_output:
+            y = y[rows[:, None], cols]
         err = checkAllclose(
             ref.to(dtypes.fp32),
             y.to(dtypes.fp32),
@@ -1520,6 +1534,226 @@ def check_tdm_contracts(dtype):
         )
 
 
+def check_tdm_swiglu(dtype):
+    """The fused SwiGLU epilogue must match running the GEMM and SwiGLU apart.
+
+    ``swiglu_col`` splits B's columns into a plain block and (gate, up) pairs,
+    so the plain block has to stay bit-identical to the unfused GEMM, and the
+    activated block has to match ``silu(gate) * up`` of those same rounded
+    products. ``swiglu_col == 0`` activates every column.
+
+    Shapes mirror sgl-project/sglang#51476: unequal plain/pairs widths, ``out2``
+    as a column-offset view of a wider buffer, an M that ends on a partial tile,
+    and both consumer tile configs.
+    """
+    from aiter.ops.flydsl import flydsl_gemm_a16w16_tdm as gemm
+
+    # Consumer tile configs from flydsl_swiglu_linear (sglang#51476).
+    consumer_cfgs = (
+        {
+            "name": "main",
+            "block_m": 256,
+            "block_n": 256,
+            "block_k": 128,
+            "stages": 2,
+            "m_waves": 2,
+            "n_waves": 2,
+            "group_m": 8,
+            "interleave": True,
+            # One full tile plus a 16-row remainder, as in the FLUX.2 leftover path.
+            "m": 272,
+        },
+        {
+            "name": "tail",
+            "block_m": 64,
+            "block_n": 256,
+            "block_k": 128,
+            "stages": 2,
+            "m_waves": 1,
+            "n_waves": 4,
+            "group_m": 1,
+            "interleave": True,
+            "m": 16,
+        },
+    )
+    # Unequal widths so out and out2 cannot share a leading stride by accident.
+    k, plain, pairs, prefix = 512, 256, 512, 64
+
+    def _interleave(w):
+        interleaved = w.clone()
+        interleaved[plain:] = torch.stack(
+            (w[plain : plain + pairs], w[plain + pairs :]), dim=1
+        ).flatten(0, 1)
+        return interleaved
+
+    for case in consumer_cfgs:
+        cfg = {key: case[key] for key in case if key not in ("name", "m")}
+        m = case["m"]
+        torch.manual_seed(0)
+        a = torch.randn(m, k, device="cuda", dtype=dtype) / k**0.5
+        w = torch.randn(plain + 2 * pairs, k, device="cuda", dtype=dtype) / k**0.5
+        interleaved = _interleave(w)
+        reference = gemm(a, w.t(), **cfg)
+        expected = (
+            torch.nn.functional.silu(reference[:, plain : plain + pairs].float())
+            * reference[:, plain + pairs :].float()
+        )
+
+        out = torch.empty(m, plain, device="cuda", dtype=dtype)
+        # Column-offset view: leading stride is prefix + pairs, wider than pairs.
+        packed = torch.empty(m, prefix + pairs, device="cuda", dtype=dtype)
+        activated = packed[:, prefix:]
+        assert activated.stride(0) == prefix + pairs
+        assert activated.stride(0) != out.stride(0)
+
+        gemm(a, interleaved.t(), out, swiglu_col=plain, out2=activated, **cfg)
+        assert torch.equal(
+            out, reference[:, :plain]
+        ), f"{case['name']}: swiglu changed the plain columns"
+        assert (
+            checkAllclose(
+                expected,
+                activated.float(),
+                # Median silu(gate)*up is ~4e-4 under 1/sqrt(k) inputs; atol=2**-7
+                # is ~4000 ulps there and accepts a swapped pair order.
+                atol=1e-6,
+                rtol=2**-7,
+                msg=f"fused swiglu epilogue ({case['name']})",
+            )
+            == 0
+        )
+
+        all_activated = torch.empty(m, pairs, device="cuda", dtype=dtype)
+        gemm(a, interleaved[plain:].t(), swiglu_col=0, out2=all_activated, **cfg)
+        assert torch.equal(
+            all_activated, activated
+        ), f"{case['name']}: swiglu_col 0 disagrees with a split"
+
+    # Rejection cases: shapes isolate the named check; assert its message.
+    cfg = {
+        key: consumer_cfgs[0][key]
+        for key in consumer_cfgs[0]
+        if key not in ("name", "m")
+    }
+    m = 256
+    torch.manual_seed(1)
+    a = torch.randn(m, k, device="cuda", dtype=dtype) / k**0.5
+    w = torch.randn(plain + 2 * pairs, k, device="cuda", dtype=dtype) / k**0.5
+    interleaved = _interleave(w)
+    out = torch.empty(m, plain, device="cuda", dtype=dtype)
+    activated = torch.empty(m, pairs, device="cuda", dtype=dtype)
+    all_activated = torch.empty(m, pairs, device="cuda", dtype=dtype)
+    out_full = torch.empty(m, plain + 2 * pairs, device="cuda", dtype=dtype)
+
+    # Partial-N: N is not tile-aligned; out/out2 match the truncated N.
+    partial_n_w = interleaved[:-2]
+    partial_n = partial_n_w.shape[0]
+    partial_pairs = (partial_n - plain) // 2
+    partial_out = torch.empty(m, plain, device="cuda", dtype=dtype)
+    partial_activated = torch.empty(m, partial_pairs, device="cuda", dtype=dtype)
+
+    # Off-grid swiglu_col: N tile-aligned, swiglu_col not a multiple of block_n.
+    off_col = plain + 2
+    off_pairs = (plain + 2 * pairs - off_col) // 2
+    off_out = torch.empty(m, off_col, device="cuda", dtype=dtype)
+    off_activated = torch.empty(m, off_pairs, device="cuda", dtype=dtype)
+
+    # Misaligned out2: start one BF16/FP16 element past a 16-byte boundary.
+    misaligned_storage = torch.empty(m * pairs + 8, device="cuda", dtype=dtype)
+    misaligned = misaligned_storage[1 : 1 + m * pairs].view(m, pairs)
+    assert misaligned.data_ptr() % 16 != 0
+
+    cases = {
+        "no out2": (
+            lambda: gemm(a, interleaved.t(), out, swiglu_col=plain, **cfg),
+            "swiglu epilogue requires out2",
+        ),
+        "out at swiglu_col 0": (
+            lambda: gemm(
+                a, interleaved[plain:].t(), out, swiglu_col=0, out2=all_activated, **cfg
+            ),
+            "out must be None at swiglu_col == 0",
+        ),
+        "out2 without swiglu_col": (
+            lambda: gemm(a, w.t(), out_full, out2=all_activated, **cfg),
+            "out2 requires swiglu_col",
+        ),
+        "partial N tile": (
+            lambda: gemm(
+                a,
+                partial_n_w.t(),
+                partial_out,
+                swiglu_col=plain,
+                out2=partial_activated,
+                **cfg,
+            ),
+            "N to be a multiple of block_n",
+        ),
+        "swiglu_col off the tile grid": (
+            lambda: gemm(
+                a,
+                interleaved.t(),
+                off_out,
+                swiglu_col=off_col,
+                out2=off_activated,
+                **cfg,
+            ),
+            "swiglu_col must be a multiple of block_n",
+        ),
+        "swiglu without interleave": (
+            lambda: gemm(
+                a,
+                interleaved.t(),
+                out,
+                swiglu_col=plain,
+                out2=activated,
+                **{**cfg, "interleave": False},
+            ),
+            "requires interleave=True",
+        ),
+        "swiglu with split-K": (
+            lambda: gemm(
+                a,
+                interleaved.t(),
+                out,
+                swiglu_col=plain,
+                out2=activated,
+                **{**cfg, "split_k": 2},
+            ),
+            "requires split_k == 1",
+        ),
+        "swiglu with bias": (
+            lambda: gemm(
+                a,
+                interleaved.t(),
+                out,
+                torch.zeros(plain + 2 * pairs, device="cuda", dtype=dtype),
+                swiglu_col=plain,
+                out2=activated,
+                **cfg,
+            ),
+            "does not support bias",
+        ),
+        "misaligned out2": (
+            lambda: gemm(
+                a, interleaved.t(), out, swiglu_col=plain, out2=misaligned, **cfg
+            ),
+            "16-byte aligned",
+        ),
+        "overlapping out2": (
+            lambda: gemm(a, interleaved.t(), out, swiglu_col=plain, out2=a, **cfg),
+            "out2 must not overlap",
+        ),
+    }
+    for reason, (call, needle) in cases.items():
+        try:
+            call()
+        except (ValueError, RuntimeError) as err:
+            assert needle in str(err), f"{reason}: expected {needle!r} in {err!r}"
+            continue
+        raise AssertionError(f"TDM swiglu accepted {reason}")
+
+
 def summarize(title, rows):
     df = pd.DataFrame(rows)
     if df.empty:
@@ -1645,6 +1879,7 @@ def main():
             ]
             summarize(f"TDM FP32 partials {dtype}", precision_rows)
             check_tdm_contracts(dtype)
+            check_tdm_swiglu(dtype)
         return
     torch.set_default_device("cuda")
     wanted = set(args.mnk)
