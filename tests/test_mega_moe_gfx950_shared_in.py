@@ -118,6 +118,7 @@ def test_input_contract():
     [
         (1, 1, 1),
         (2, 1, 2),
+        (4, 1, 4),
         (3, 1, 0),
         (0, 1, 0),
         (1, 2, 0),
@@ -150,6 +151,10 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, down, expecte
         ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_nt", 1),
         ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd0", 1),
         ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_sk2", 0),  # not a 4-wave name
+        # The K-wave decode kernel: its K-waves' slices, summed in wave order.
+        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_B16", 4),
+        ("flydsl_mxfp8_kw_96x96_kw2_d2_F8_F8_B16", 2),
+        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_F32", 0),  # not a K-wave name
         (
             "flydsl_newfamily_t16x32x128_sk1",
             0,
@@ -190,10 +195,14 @@ def _v41_tuned_rows():
 def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
     """The small-input route computes the shared expert in its tiles for up to 512 rows a rank: every V4.1-Flash
     tuned row there names a kernel family op_tests/test_mega_moe_v41_shared.py checks (gate_up unsplit or split-K
-    2, down unsplit). A re-tuned row outside them only turns those calls dense; this test flags it for that check.
+    in SHARED_KSPLITS, down unsplit). A re-tuned row outside them only turns those calls dense; this test flags it
+    for that check.
     """
     rows = _v41_tuned_rows()
-    shapes = {(2 * INTER_DIM, MODEL_DIM): (1, 2), (MODEL_DIM, INTER_DIM): (1,)}
+    shapes = {
+        (2 * INTER_DIM, MODEL_DIM): v41.SHARED_KSPLITS,
+        (MODEL_DIM, INTER_DIM): (1,),
+    }
     seen = {shape: 0 for shape in shapes}
     for row in rows:
         shape = (int(row["N"]), int(row["K"]))
@@ -232,7 +241,9 @@ def test_preloaded_variants_cover_the_calls():
                     (2, v41.v41_shared_tile(rows)),
                 } <= set(variants)
         seen |= set(variants)
-    assert seen == {(s, t) for s in (1, 2) for t in ((32, 64, 128), (64, 128, 256))}
+    assert seen == {
+        (s, t) for s in v41.SHARED_KSPLITS for t in ((32, 64, 128), (64, 128, 256))
+    }
 
 
 def _small_stub(layout_ok=True, mtpr=512, world=8, epr=48):

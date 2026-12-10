@@ -75,6 +75,7 @@ from .mega_moe_stage2 import (
 )
 from .quant import pack_mx_fp4_words
 from .v41_shared_expert import (
+    SHARED_KSPLITS,
     dense_gate_up_ksplit,
     make_v41_shared_gemm1,
     make_v41_shared_gemm2,
@@ -1016,7 +1017,7 @@ def compile_mega_moe_stage1(
     # unit). Rank-local: the cross-rank protocol is the one without it. The GEMM1 units run from the kernel's entry
     # (they need no dispatch) on the CTAs of the CUs without a producer, the GEMM2 units after the routed work,
     # before the CTA's combine ticket; each kind is claimed from its own counter of the rank.
-    assert v41_shared in (0, 1, 2)
+    assert v41_shared in (0, *SHARED_KSPLITS)
     if v41_shared:
         assert swiglu_limit > 0 and not tok_done and NUM_WAVES == 4, "v41_shared: clamped SwiGLU, no tok_done"
         assert v41_shared_in_layout(fuse_npes, experts_per_rank, model_dim, inter_dim), "v41_shared: V4.1 layouts"
@@ -2634,7 +2635,7 @@ class SmallMRuntime:
                 variants += v41_shared_variants(bucket, self.mtpr)
                 tile = tuple(config.fused_stage1.shared_tile)
                 if tile:
-                    variants += [(split, tile) for split in (1, 2)]
+                    variants += [(split, tile) for split in SHARED_KSPLITS]
             for v41_shared, tile in variants:
                 if (key, v41_shared, tile) in seen:
                     continue
@@ -2643,7 +2644,7 @@ class SmallMRuntime:
                     v41_shared_tile=tile)
 
     def shared_in_ready(self, tokens: int, shared) -> int:
-        """The GEMM1 K split (1 or 2) with which this runtime's kernel computes ``shared`` (a
+        """The GEMM1 K split (SHARED_KSPLITS) with which this runtime's kernel computes ``shared`` (a
         weights.SharedExpertInput) for a ``tokens``-row call, bit for bit ``routed + shared.dense()``; 0 when it
         does not: not a V4.1-Flash main-model layout, the call's bucket takes tok_done, the tensors do not fit, or
         the dense tuned table runs a split the tiles do not reproduce at that row count

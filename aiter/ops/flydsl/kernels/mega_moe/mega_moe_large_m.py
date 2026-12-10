@@ -112,6 +112,10 @@ from .weights import (
     weight_spec,
 )
 
+# GEMM1 K splits of the large-input kernel's shared expert (its preload builds each): a rank whose dense tuned kernel
+# runs another split there (the K-wave decode GEMM's 4, at a few hundred rows) takes the dense launches.
+LARGE_SHARED_KSPLITS = (1, 2)
+
 
 class DispatchSlot(IntEnum):
     PAIR_BASE = 0
@@ -6856,7 +6860,7 @@ class LargeMRuntime:
                 # The shared_in calls' kernel (shared_add), and with shared_fused its variants of either K split.
                 self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
                 if config.fused_stage1.shared_fused:
-                    for sh_split in (1, 2):
+                    for sh_split in LARGE_SHARED_KSPLITS:
                         self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True,
                             comb_out=x_bf16, shared=(sh_split, None, 0))
 
@@ -6913,7 +6917,7 @@ class LargeMRuntime:
             return 0
         if not v41_shared_plan_enabled():
             return 0
-        return dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim)
+        return dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim, LARGE_SHARED_KSPLITS)
 
     def _shared_kernel_rows(self, config, tokens: int, split: int) -> int:
         """The first rows of a ``tokens``-row shared_in call whose shared expert the kernel computes (whole m-tiles,
@@ -6922,7 +6926,9 @@ class LargeMRuntime:
         part = int(config.fused_stage1.shared_kernel_16ths)
         tile = int(config.fused_stage1.shared_fused[0])
         rows = (tokens * part // 16) // tile * tile
-        if part >= 16 or rows <= 0 or dense_gate_up_ksplit(tokens - rows, self.model_dim, self.inter_dim) != split:
+        if part >= 16 or rows <= 0:
+            return tokens
+        if dense_gate_up_ksplit(tokens - rows, self.model_dim, self.inter_dim, LARGE_SHARED_KSPLITS) != split:
             return tokens
         return rows
 
