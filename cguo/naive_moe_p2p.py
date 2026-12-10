@@ -61,8 +61,9 @@ def ceildiv(a, b):
     return (a + b - 1) // b
 
 
-def arena_regions(*, world, max_tokens, hidden, topk, experts_per_rank):
-    """(name, bytes) of every region of one rank's arena, in layout order."""
+def arena_regions(*, world, max_tokens, hidden, topk, experts_per_rank, m_rows, tile_m):
+    """(name, bytes) of every region of one rank's arena, in layout order. m_rows
+    bounds GEMM1's rows, tile_m is GEMM1's (one flag per tile and source)."""
     rows = world * max_tokens  # recv rows: source rank s's token t at s * max_tokens + t
     return [
         ("recv_x", rows * hidden // 2),  # fp4 rows
@@ -77,6 +78,14 @@ def arena_regions(*, world, max_tokens, hidden, topk, experts_per_rank):
         # [phase parity][source rank][global expert] int64 phase << 32 | route count
         # (naive_moe_plan)
         ("hist", 2 * world * world * experts_per_rank * 8),
+        # GEMM1's A, written by the source ranks (naive_moe_plan.send): fp4 rows
+        # grouped by expert, their e8m0 rows, GEMM2's row map (TDM row of the
+        # route's comb slot, fp32 weight bits), and [GEMM1 tile][source rank]
+        # int64: the phase the source's rows of that tile were sent at
+        ("a", m_rows * hidden // 2),
+        ("a_scale", m_rows * hidden // 32),
+        ("row_map", m_rows * 8),
+        ("flags", m_rows // tile_m * world * 8),
     ]
 
 

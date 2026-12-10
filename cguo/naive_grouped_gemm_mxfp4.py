@@ -51,6 +51,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 import torch.nn.functional as F
+from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops
 from aiter.ops.flydsl.kernels.quant_utils import emit_amax_e8m0_native_scale
 from aiter.ops.flydsl.kernels.tensor_shim import (
@@ -99,7 +100,7 @@ def _silu_mul(g, u):
 @functools.cache
 def build_naive_grouped_gemm(
     *, N, K, n_experts, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, a_is_fp4,
-    silu_mxfp4=False, scatter_stride=None,
+    silu_mxfp4=False, scatter_stride=None, wait_world=0,
 ):  # fmt: skip
     """Return the ``@flyc.jit`` launcher for one compile-time configuration.
 
@@ -107,7 +108,8 @@ def build_naive_grouped_gemm(
     ``silu_mxfp4`` fuses SiLU(gate) * up and the MXFP4 quant
     of GEMM2's A into the epilogue; ``scatter_stride`` (bytes between two TDM
     rows of the destination) selects the EP scatter epilogue (see
-    naive_grouped_gemm_mxfp4).
+    naive_grouped_gemm_mxfp4). ``wait_world`` > 0: every M tile first waits for
+    the flags of its source ranks (naive MegaMoE step 4, see the wrapper's wait).
     """
     assert tile_k % WMMA_K == 0, f"tile_k={tile_k} must be a multiple of {WMMA_K}"
     assert K % tile_k == 0, f"K={K} must be padded to a multiple of tile_k={tile_k}"
@@ -197,6 +199,7 @@ def build_naive_grouped_gemm(
     fmt = "a4w4" if a_is_fp4 else "a8w4"
     epi = "_silu" if silu_mxfp4 else ""
     epi += f"_scatter{scatter_stride}" if SCATTER else ""
+    epi += f"_wait{wait_world}" if wait_world else ""
     name = (
         f"naive_grouped_gemm_tdm_{fmt}_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
         f"_b{NB}_N{N}_K{K}_E{n_experts}{epi}"
@@ -220,6 +223,9 @@ def build_naive_grouped_gemm(
         m_tiles: fx.Int32,  # M tiles in the launched grid
         row_map: fx.Pointer,  # scatter: [M, 2] int32, (TDM row of c, fp32 weight bits)
         scatter_rows: fx.Int32,  # scatter: TDM rows of c; the OOB index, dropped
+        flags: fx.Pointer,  # wait: [M tiles, wait_world] int64, each source's phase
+        src_mask: fx.Pointer,  # wait: [M tiles] int32, the tile's source ranks
+        phase: fx.Pointer,  # wait: [1] int64, the phase to wait for
     ):
         tid = fx.Int32(fx.thread_idx.x)
         lane = tid % WAVE
@@ -438,6 +444,18 @@ def build_naive_grouped_gemm(
                     row = wm_base + wm * A_ROWS + row16
                     ok = row < valid_rows
                     w_rows.append(ok.select(rm_f[(blk_m + ok.select(row, 0)) * 2 + 1], fx.Float32(0.0)))
+            if const_expr(wait_world):
+                # Rows of this tile come from the ranks in src_mask[m_tile]: lane s
+                # of wave 0 waits for rank s's flag (stored after its rows landed),
+                # the barrier holds the other waves until then.
+                if wave == 0:
+                    need = (fx.Int32(ptr_buf_tensor(src_mask)[m_tile]) >> lane) & 1
+                    if (lane < wait_world) & (need != 0):
+                        comm_ops.spin_until_ge_i64(
+                            fx.Int64(fx.ptrtoint(flags)) + fx.Int64(m_tile * wait_world + lane) * 8,
+                            ptr_buf_tensor(phase, fx.Int64)[0],
+                        )
+                fx.barrier()
             if const_expr(REFILL_AFTER_READ):
                 # ---- 4. main loop: all NB stages in flight, refilled once read --
                 for t in range_constexpr(NB):  # prologue: fill every stage
@@ -583,10 +601,16 @@ def build_naive_grouped_gemm(
         m_rows: fx.Int32,
         row_map: fx.Pointer,
         scatter_rows: fx.Int32,
+        flags: fx.Pointer,
+        src_mask: fx.Pointer,
+        phase: fx.Pointer,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         m_tiles = (m_rows + tile_m - 1) // tile_m
-        kernel(c, c_scale, a, w, a_scale, w_scale, psum, m_tiles, row_map, scatter_rows).launch(
+        kernel(
+            c, c_scale, a, w, a_scale, w_scale, psum, m_tiles, row_map, scatter_rows,
+            flags, src_mask, phase,
+        ).launch(  # fmt: skip
             grid=(m_tiles * N_TILES, 1, 1),
             block=(BLOCK, 1, 1),
             stream=stream,
@@ -636,6 +660,7 @@ def naive_grouped_gemm_mxfp4(
     out=None,
     silu_mxfp4=False,
     scatter=None,
+    wait=None,
 ):
     """Grouped MXFP4 GEMM on the contiguous-M routed layout.
 
@@ -659,6 +684,11 @@ def naive_grouped_gemm_mxfp4(
              (TDM row, fp32 weight bits), stride is a multiple of 4 and rows
              bounds the TDM rows (an index >= rows is dropped). Rows outside
              every expert are neither read from row_map nor written.
+    wait     (flags, src_mask, phase): naive MegaMoE step 4, other ranks write a's
+             rows while this kernel runs. M tile m first waits until flags[m, s]
+             >= phase[0] for every source rank s set in src_mask[m]; flags [M /
+             tile_m, world] int64, src_mask [M / tile_m] int32, phase [1] int64.
+             a and a_scale are read in place (no padding copy).
 
     Returns ``out``, ``(out, out_scale)`` with silu_mxfp4, nothing with scatter.
     """
@@ -674,8 +704,19 @@ def naive_grouped_gemm_mxfp4(
     a_bytes = Kp // 2 if a_is_fp4 else Kp
     assert a.shape[-1] <= a_bytes, f"a has {a.shape[-1]} bytes per row, Kp={Kp}"
 
+    a_in, a_scale_in = a, a_scale
     a = _pad_last_dim(a, a_bytes, 0).contiguous()
     a_scale = _pad_last_dim(a_scale, Kp // 32, 127).contiguous()  # 127: scale 1.0
+    wait_world = 0
+    if wait is not None:
+        flags, src_mask, phase = wait
+        assert a is a_in and a_scale is a_scale_in, "wait: a / a_scale are read in place"
+        wait_world = flags.shape[1]
+        assert flags.dtype == torch.int64 and tuple(flags.shape) == (M // tile_m, wait_world)
+        assert src_mask.dtype == torch.int32 and src_mask.numel() >= M // tile_m and M % tile_m == 0
+        wait_args = (ptr_arg(flags), ptr_arg(src_mask), ptr_arg(phase))
+    else:
+        wait_args = (ptr_arg(psum),) * 3  # unused
     w, w_scale = w.contiguous(), w_scale.contiguous()
     psum = psum.to(torch.int32).contiguous()
     assert psum.numel() == n_experts
@@ -709,6 +750,7 @@ def naive_grouped_gemm_mxfp4(
         a_is_fp4=a_is_fp4,
         silu_mxfp4=bool(silu_mxfp4),
         scatter_stride=scatter_stride,
+        wait_world=wait_world,
     )
     if scatter is None:
         c_arg, c_scale_arg, rm_arg = ptr_arg(out), ptr_arg(out_scale), ptr_arg(out)
@@ -724,6 +766,7 @@ def naive_grouped_gemm_mxfp4(
         M,
         rm_arg,
         scatter_rows,
+        *wait_args,
         current_stream_arg(),
     )
     if scatter is not None:

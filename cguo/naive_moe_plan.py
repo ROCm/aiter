@@ -30,6 +30,14 @@ phase parity: a rank that pushes the next phase's counts has seen this phase's
 counts of every rank, so every rank has pushed (and so read) the phase before.
 Every rank waits for every rank's counts, after its own kernels of the previous
 layer, so the plan is also the layer barrier the dispatch barrier was.
+
+send (step 4.3) then ships every piece, a wave per piece: TDM gather-loads of
+its rows of x and x_scale (8 token rows per load, every run of the piece in
+flight at once), TDM gather-stores of them to its rows of the receiver's a /
+a_scale and a row_map entry per row (the route's comb TDM row here, its
+weight), all written through to system scope; once they are done, the phase
+into the receiver's flags[tile][this rank], relaxed (production's S1F
+producer, without its pipeline). GEMM1 waits on those flags per M tile.
 """
 
 import functools
@@ -42,16 +50,26 @@ from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.compact_plan import (
     _wave32_inclusive_scan_i32,
 )
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250.tdm_gather_shim import (
+    make_tensor_gather_descriptor,
+    tensor_store_gather,
+)
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled,
     current_stream_arg,
     ptr_arg,
     ptr_buf_tensor,
 )
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import gpu, range_constexpr, rocdl
+from flydsl.expr.arith import _to_raw as _raw
+from flydsl.expr.rocdl import tdm_ops
+from flydsl.expr.typing import T
 from naive_moe_p2p import WAVE, ceildiv, peer_base
 
 PIECE = 4  # int32 per piece: expert, first row, rows, send_list offset
+RUN = 8  # rows per TDM gather (32-bit indices)
+SCOPE_SYS = 3 << 3  # TDM cache policy: written through to the system scope
+SEND_WAVES = 512  # send workgroups (one wave each): about one piece each at tpr 256
 
 
 def store_relaxed_system(addr, val):
@@ -240,6 +258,151 @@ def build_plan(world, max_tokens, topk, experts_per_rank, align, tile_m, max_ite
     return launch
 
 
+def uniform(v):
+    return fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(v))))
+
+
+def lane_value(v, i):
+    """Lane i's v, wave-uniform."""
+    return fx.Int32(rocdl.readlane(T.i32, _raw(fx.Int32(v)), _raw(fx.Int32(i))))
+
+
+def global_view(addr):
+    """A dword view at a 64-bit global address: what the TDM descriptor wants."""
+    ptr = fx.inttoptr(fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 16), fx.Int64(addr))
+    return fx.Tensor(fx.make_view(ptr, fx.make_layout(1, 1)))
+
+
+@functools.cache
+def build_send(world, max_tokens, hidden, topk, experts_per_rank, tile_m):
+    """The producer: every piece of the plan to its rows on its expert's rank."""
+    EPR, ROUTES = experts_per_rank, max_tokens * topk
+    ROW_DW, SC_DW = hidden // 8, hidden // 128  # dwords of one fp4 row, one e8m0 row
+    assert hidden % 128 == 0 and tile_m % RUN == 0
+    RUNS, H = tile_m // RUN, ceildiv(tile_m, WAVE)  # runs of a piece (<= tile_m rows), rows per lane
+    SLOT = RUN * (ROW_DW + SC_DW) * 4  # LDS bytes of one run: fp4 rows, then e8m0 rows
+
+    @flyc.kernel(
+        name=f"naive_moe_send_w{world}_t{max_tokens}_h{hidden}_k{topk}_e{EPR}_m{tile_m}",
+        known_block_size=[WAVE, 1, 1],
+    )
+    def kernel(
+        peers: fx.Pointer,  # [world] int64 arena bases
+        off_a: fx.Int64,  # the "a", "a_scale", "row_map", "flags" regions
+        off_a_scale: fx.Int64,
+        off_row_map: fx.Int64,
+        off_flags: fx.Int64,
+        phase: fx.Pointer,  # [1] int64, after this layer's plan
+        x: fx.Pointer,  # [tokens, hidden/2] fp4
+        x_scale: fx.Pointer,  # [tokens, hidden/32] e8m0
+        topk_weights: fx.Pointer,  # [tokens, topk] fp32
+        comb_row0: fx.Pointer,  # [world] int32: rank s's first comb TDM row
+        send_list: fx.Pointer,  # the plan's
+        pieces: fx.Pointer,
+        n_pieces: fx.Pointer,
+        rank: fx.Int32,
+        tokens: fx.Int32,
+        row_units: fx.Int32,  # TDM rows per comb slot
+        m_rows: fx.Int32,  # rows of a: the OOB index of the stores
+    ):
+        lane = fx.Int32(fx.thread_idx.x)
+        lds = fx.SharedAllocator(static=True).allocate(RUNS * SLOT)._ptr
+        l_rows = fx.Tensor(fx.make_view(
+            fx.recast_iter(fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 16), lds),
+            fx.make_layout(1, 1),
+        ))  # fmt: skip
+        g_x, g_xs = global_view(fx.ptrtoint(x)), global_view(fx.ptrtoint(x_scale))
+        now = ptr_buf_tensor(phase, fx.Int64)[0]
+        pcs, sl = ptr_buf_tensor(pieces), ptr_buf_tensor(send_list)
+        my_row0 = ptr_buf_tensor(comb_row0)[rank]
+
+        def gather(global_ptr, idx, row_dw, bound, stride, lds_off):
+            return make_tensor_gather_descriptor(
+                global_ptr, l_rows, idx, row_width=row_dw, tensor_dim0=row_dw,
+                tensor_dim1=bound, stride=stride, elem_bytes=4, lds_byte_offset=lds_off,
+            )  # fmt: skip
+
+        for i in range(fx.Int32(fx.block_idx.x), uniform(ptr_buf_tensor(n_pieces)[0]), SEND_WAVES):
+            g, row0 = uniform(pcs[i * PIECE]), uniform(pcs[i * PIECE + 1])
+            n, off = uniform(pcs[i * PIECE + 2]), uniform(pcs[i * PIECE + 3])
+            dst = fx.Int64(rocdl.readfirstlane(T.i64, _raw(peer_base(peers, g // EPR))))
+            g_a, g_as = global_view(dst + off_a), global_view(dst + off_a_scale)
+            # Row q of the piece is lane q % WAVE's route q // WAVE.
+            routes = []
+            for h in range_constexpr(H):
+                q = lane + h * WAVE
+                routes.append(sl[off + (q < n).select(q, 0)])
+
+            def rows(j, value):  # run j's 8 per-row values (wave-uniform), past n: none
+                return [(fx.Int32(j * RUN + r) < n).select(value(j * RUN + r), fx.Int32(-1))
+                        for r in range(RUN)]  # fmt: skip
+
+            # Every run in flight at once: its rows of x and x_scale into its slot,
+            for j in range_constexpr(RUNS):
+                if fx.Int32(j * RUN) < n:
+                    src = rows(j, lambda q: lane_value(routes[q // WAVE] // topk, q % WAVE))
+                    src = [(t >= 0).select(t, tokens) for t in src]
+                    tdm_ops.tensor_load_gather(gather(g_x, src, ROW_DW, tokens, ROW_DW, j * SLOT))
+                    tdm_ops.tensor_load_gather(
+                        gather(g_xs, src, SC_DW, tokens, SC_DW, j * SLOT + RUN * ROW_DW * 4)
+                    )
+            fx.rocdl.s_wait_tensorcnt(0)
+            # ... then to their rows there,
+            for j in range_constexpr(RUNS):
+                if fx.Int32(j * RUN) < n:
+                    dst_rows = rows(j, lambda q: row0 + q)
+                    dst_rows = [(r >= 0).select(r, m_rows) for r in dst_rows]
+                    tensor_store_gather(gather(g_a, dst_rows, ROW_DW, m_rows, ROW_DW, j * SLOT), SCOPE_SYS)
+                    tensor_store_gather(
+                        gather(g_as, dst_rows, SC_DW, m_rows, SC_DW, j * SLOT + RUN * ROW_DW * 4),
+                        SCOPE_SYS,
+                    )
+            # ... and GEMM2's row map: the route's comb slot (t * topk + k = route)
+            # on this rank, and its weight.
+            for h in range_constexpr(H):
+                q = lane + h * WAVE
+                if q < n:
+                    w = fx.Int64(fx.Uint32(ptr_buf_tensor(topk_weights)[routes[h]]))
+                    store_relaxed_system(
+                        dst + off_row_map + fx.Int64(row0 + q) * 8,
+                        (w << 32) | fx.Int64(fx.Uint32(my_row0 + routes[h] * row_units)),
+                    )
+            fx.rocdl.s_wait_tensorcnt(0)
+            # Every row of the piece has landed: its tile's flag for this rank.
+            fx.rocdl.s_wait_storecnt(0)
+            if lane == 0:
+                store_relaxed_system(dst + off_flags + fx.Int64((row0 // tile_m) * world + rank) * 8, now)
+
+    @flyc.jit
+    def launch(
+        peers: fx.Pointer,
+        off_a: fx.Int64,
+        off_a_scale: fx.Int64,
+        off_row_map: fx.Int64,
+        off_flags: fx.Int64,
+        phase: fx.Pointer,
+        x: fx.Pointer,
+        x_scale: fx.Pointer,
+        topk_weights: fx.Pointer,
+        comb_row0: fx.Pointer,
+        send_list: fx.Pointer,
+        pieces: fx.Pointer,
+        n_pieces: fx.Pointer,
+        rank: fx.Int32,
+        tokens: fx.Int32,
+        row_units: fx.Int32,
+        m_rows: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        kernel(
+            peers, off_a, off_a_scale, off_row_map, off_flags, phase, x, x_scale,
+            topk_weights, comb_row0, send_list, pieces, n_pieces, rank, tokens,
+            row_units, m_rows,
+        ).launch(grid=(SEND_WAVES, 1, 1), block=(WAVE, 1, 1), stream=stream)  # fmt: skip
+
+    return launch
+
+
 class Plan(NamedTuple):
     """One rank's plan outputs (see the module docstring)."""
 
@@ -273,3 +436,23 @@ def plan(peers, layout, phase, topk_ids, out, *, rank, max_tokens, experts_per_r
         *(ptr_arg(t) for t in out), rank, tokens, current_stream_arg(),
     )  # fmt: skip
     return out
+
+
+def send(peers, layout, phase, x, x_scale, topk_weights, out, comb, *, rank, max_tokens,
+         experts_per_rank, tile_m):  # fmt: skip
+    """Every route of this rank's plan `out` to its row on its expert's rank:
+    x [>= tokens, hidden/2] fp4 and x_scale [>= tokens, hidden/32] e8m0 rows
+    (contiguous) into its a / a_scale, the route's comb slot here (comb_scatter's
+    geometry) and weight into its row_map, then one flag per piece."""
+    tokens, topk = topk_weights.shape
+    hidden = 2 * x.shape[1]
+    assert x.is_contiguous() and x_scale.is_contiguous() and x_scale.shape[1] == hidden // 32
+    off = layout.offsets
+    m_rows = dict(layout.regions)["row_map"] // 8
+    _run_compiled(
+        build_send(peers.numel(), max_tokens, hidden, topk, experts_per_rank, tile_m),
+        ptr_arg(peers), off["a"], off["a_scale"], off["row_map"], off["flags"], ptr_arg(phase),
+        ptr_arg(x), ptr_arg(x_scale), ptr_arg(topk_weights.contiguous()), ptr_arg(comb.row0),
+        ptr_arg(out.send_list), ptr_arg(out.pieces), ptr_arg(out.n_pieces), rank, tokens,
+        comb.row_units, m_rows, current_stream_arg(),
+    )  # fmt: skip

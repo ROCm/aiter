@@ -13,7 +13,7 @@
 | `naive_mega_moe.py`、`bench_naive_mega_moe.py`、`test_naive_mega_moe.py` | 在这个 kernel 上搭的 MegaMoE（EP4 端到端），见 `MEGAMOE_GFX1250.md`「naive MegaMoE」 |
 | `naive_moe_route.py`、`test_naive_moe_route.py` | naive MegaMoE 第 1 步：路由映射 + A 搬运的 3 个 kernel（gather 顺带写 GEMM2 的 row map：每行的目标 TDM 行和权重）和它们的单卡测试 |
 | `naive_moe_p2p.py`、`test_naive_moe_p2p.py` | naive MegaMoE 第 3 / 5 步：替换 mori 的推的 dispatch、barrier、对端地址表，`comb` 的 TDM 行几何（`comb_scatter`），一个 kernel 的 combine（发 ready、只等去过的 rank、本地 7 行按 k 求和），和单卡测试。拉式 combine（`NAIVE_COMBINE_PLAN.md`）已被第 5 步替换 |
-| `naive_moe_plan.py`、`test_naive_moe_plan.py` | naive MegaMoE 第 4.2 步：dispatch 的 plan kernel（交换各 rank 每个专家的路由数，发送端算出每条路由在接收端的行），和单卡测试（4 块显存冒充 4 个 rank，4 个 stream 同时跑）；见下面「naive MegaMoE 第 4 步」 |
+| `naive_moe_plan.py`、`test_naive_moe_plan.py` | naive MegaMoE 第 4 步：plan kernel（4.2，交换各 rank 每个专家的路由数，发送端算出每条路由在接收端的行）、send kernel（4.3，按片段用 TDM 把行直接写进接收端的 GEMM1 A，再置 flag），和单卡测试（4 块显存冒充 4 个 rank，4 个 stream 同时跑）；见下面「naive MegaMoE 第 4 步」 |
 
 运行（容器内，在仓库根目录；不要在 `/tmp` 下运行，`/tmp/aiter` 会遮住 aiter 包）：
 
@@ -563,7 +563,7 @@ GEMM1 每个 tile 只等给它送行的 rank（`NAIVE_ALIGN_PLAN.md`「第 4 步
 |---|---|---|
 | 4.1 | A scale 按行排 `[M, K/32]`，发送端可以像写 A 一样整行写 scale | 完成（`90007ef961`） |
 | 4.2 | plan kernel：交换计数，发送端算出每条路由在接收端的行 | 完成 |
-| 4.3 | 生产者先做成单独的 kernel：按片段用 TDM 写到接收端，每个（tile，源 rank）置 flag；GEMM1 每个 tile 等 flag | 进行中 |
+| 4.3 | 生产者先做成单独的 kernel：按片段用 TDM 写到接收端，每个（tile，源 rank）置 flag；GEMM1 每个 tile 等 flag | 完成（正确；比第 5 步慢约 8.5 us/层，见下） |
 | 4.4 | 合成一个 kernel（不常驻）：生产者 block 的 id 在前，GEMM1 block 在后，shared expert 放最前 | |
 | 4.5 | 4 卡：输出和第 5 步逐位比，MEGA-CHECK，交替计时，kernel 表 | |
 | 4.6 | 清理：删掉 route / psum / gather、dispatch 和它之后的 barrier | |
@@ -626,3 +626,40 @@ GEMM1 每个 tile 只等给它送行的 rank（`NAIVE_ALIGN_PLAN.md`「第 4 步
   对照：完整版的 `tdm_compact_plan` 是 11.2 us（含发送端量化和等待），现在 naive 接收端的 route + psum + gather 是 3.0 + 2.4 + 5.7。
   4 卡上 plan 还要加上等最慢那个 rank 的时间，原来这部分在 barrier 里（6.5–8.3 us）。
 - 前向还没有接 plan；arena 多了 `hist` 之后，4 卡 2 层 MEGA-CHECK 仍然 PASS（0.042257）。
+
+### 4.3：send kernel，GEMM1 等 flag
+
+前向换成：发送端量化 → plan → send → GEMM1（每个 M tile 先等 flag）→ GEMM2 → combine。
+dispatch、它之后的 barrier、route / psum / gather 不再调用（代码留到 4.6 删）。
+
+- arena 新加 `a`、`a_scale`、`row_map`、`flags`（[GEMM1 tile][源 rank] int64）。tpr 256 时 GEMM1 最坏 10176 行，arena 20.2 → 46.7 MiB。
+- send（`naive_moe_plan.send`）：每个 WG 一个 wave，按 `pieces` 一个片段一个片段地发（照 S1F 的生产者，不带它的 4-wave 流水）：
+  1. 片段的每 8 行一组，TDM gather-load 按 token 号从 `x` / `x_scale` 读进 LDS，一个片段的所有组同时在飞；
+  2. TDM gather-store 写到接收端 `a` / `a_scale` 的连续行，系统级写穿（`SCOPE_SYS`）；每行一个 lane 写 `row_map`（这条路由在本 rank 的 comb TDM 行、权重）；
+  3. 等 `tensorcnt` / `storecnt` 归零，lane 0 把 phase 写进接收端 `flags[tile][本 rank]`。不用 fence，和线上一样。
+- GEMM1（`wait=(flags, src_mask, phase)`）：有活的 tile 在主循环之前，wave 0 的 lane s 等 `src_mask` 里每个来源 rank s 的 flag ≥ phase，
+  然后 workgroup barrier。A / A scale 直接读 arena（等 flag 模式下断言没有补齐拷贝）。
+- 单卡：plan + send 测试 4/4（接收端每行的 fp4 / e8m0、`row_map`、每个片段的 flag）；GEMM 23/23、专家计算 5/5、p2p 4/4。
+- 4 卡（12-10，c3-2，tpr 256）：MEGA-CHECK 2 层 PASS（0.042257），输出和第 5 步 **4 个 rank 逐位相同**。
+- 计时：交替两轮，同一时段，第 5 步用 `a4b2e19fc1` 的快照。GPU 1 上一直有用户允许同跑的 `muse_probe_random`，
+  4.3 的 kernel 表里 rank 1 的 GEMM1 是 105 us（其他 rank 82–87）。两边都比上午 4.1 的 209 慢约 32 us，推测是它造成的，
+  所以只看两者的差：
+
+  | | 第 1 轮 | 第 2 轮 |
+  |---|---|---|
+  | 4.3 | 250.8 | 249.2 |
+  | 第 5 步 | 241.3 | 241.7 |
+
+  kernel 表（rank 0 / 2 / 3；第 5 步一列取自上午 4.1 的表，不是同一时段）：
+
+  | 第 5 步 | us | 4.3 | us |
+  |---|---|---|---|
+  | dispatch + barrier | 8.4 + 8.3 | plan（含等最慢的 rank） | 19.2–20.7 |
+  | route + psum + gather | 3.0 + 2.4 + 5.7 | send | 13.3–13.8 |
+  | GEMM1 | 80.9–82.1 | GEMM1（含等 flag） | 82.0–87.1 |
+
+  - send 的第一版每 8 行一组串行（读 → 等 → 写 → 等），22.9 us；改成一个片段的所有组同时在飞、WG 从 256 加到 512 后 13.6 us。
+  - send 比 dispatch 慢，估计主要是跨卡字节多：按路由发，每个 rank 约 1150 行跨卡（约 3.1 MB），dispatch 按 rank 去重约 1.7 MB。
+    两者的时间比（13.6 / 8.4）和字节比接近。这部分在 4.3 里完全露在 GEMM1 前面；4.4 把 send 放进 GEMM1 的 kernel，
+    让它和 GEMM1 读权重重叠，是第 4 步真正要拿的收益（线上 S1F 也是按路由发）。
+  - plan 的 19–21 us 里大部分是在等最慢的 rank（单独测 plan 自身是 5.6 us），原来这部分在 barrier 里。

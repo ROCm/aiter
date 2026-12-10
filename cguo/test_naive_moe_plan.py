@@ -1,4 +1,5 @@
-"""Correctness of the naive MegaMoE dispatch plan (naive_moe_plan) on one GPU.
+"""Correctness of the naive MegaMoE dispatch plan and send (naive_moe_plan) on
+one GPU.
 
     HIP_VISIBLE_DEVICES=0 python cguo/test_naive_moe_plan.py
 
@@ -11,6 +12,11 @@ GEMM1 tiles, and its pieces: in expert order, each inside one tile, and
 together every live route exactly once, at its rows. Three calls with
 different token counts (and some -1 ids) run back to back, so a count left in
 hist by the call before (either parity) would show.
+
+Send (after the plan of each call): on every rank, each row a source sent to it
+must hold the source token's fp4 / e8m0 row, and its row_map entry the route's
+comb TDM row on the source and its weight; every piece's tile flag for its
+source must hold the phase.
 """
 
 import argparse
@@ -25,8 +31,8 @@ os.environ.setdefault("GPU_MAX_HW_QUEUES", "8")
 import torch  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from naive_moe_p2p import arena_layout, region  # noqa: E402
-from naive_moe_plan import plan, plan_buffers  # noqa: E402
+from naive_moe_p2p import arena_layout, comb_scatter, region  # noqa: E402
+from naive_moe_plan import plan, plan_buffers, send  # noqa: E402
 
 HIDDEN, EPR, TOPK, WORLD = 5120, 97, 7, 4
 EXPERTS = WORLD * EPR
@@ -101,18 +107,45 @@ def check(s, out, ids, counts, start, total, padded, tile_m, errors):
         if not torch.equal(rows, want):
             errors.append(f"rank {s}: expert {g} rows {rows[:4].tolist()}.., want from {int(first[g])}")
             break
+    return dest, pcs
+
+
+def check_send(s, dest, pcs, ids, x, xs, w, arenas, lay, cs, m_rows, tile_m, phase, errors):
+    """What rank s's send left in every rank's arena (dest: each route's row)."""
+    e_flat = ids.flatten().cpu()
+    routes = torch.nonzero(e_flat >= 0).flatten()
+    x, xs, w = x.cpu(), xs.cpu(), w.flatten().cpu()
+    for p in range(WORLD):
+        r = routes[e_flat[routes] // EPR == p]
+        rows, t = dest[r], r // TOPK
+        a = region(arenas[p], lay, "a", torch.uint8, (m_rows, HIDDEN // 2)).cpu()
+        a_s = region(arenas[p], lay, "a_scale", torch.uint8, (m_rows, HIDDEN // 32)).cpu()
+        rm = region(arenas[p], lay, "row_map", torch.int32, (m_rows, 2)).cpu()
+        flags = region(arenas[p], lay, "flags", torch.int64, (m_rows // tile_m, WORLD)).cpu()
+        if not torch.equal(a[rows], x[t]):
+            errors.append(f"send {s} -> {p}: a rows")
+        if not torch.equal(a_s[rows], xs[t]):
+            errors.append(f"send {s} -> {p}: a_scale rows")
+        want = torch.stack([int(cs.row0[s]) + r.int() * cs.row_units, w[r].view(torch.int32)], 1)
+        if not torch.equal(rm[rows], want):
+            errors.append(f"send {s} -> {p}: row_map")
+        tiles = pcs[pcs[:, 0] // EPR == p, 1] // tile_m
+        if not bool((flags[tiles, s] == phase).all()):
+            errors.append(f"send {s} -> {p}: flags {torch.unique(flags[tiles, s]).tolist()}, want {phase}")
 
 
 def run_case(max_tokens, tile_m, align, live, seed, iters):
     torch.manual_seed(seed)
     dev = torch.device("cuda")
-    lay = arena_layout(world=WORLD, max_tokens=max_tokens, hidden=HIDDEN, topk=TOPK,
-                       experts_per_rank=EPR)  # fmt: skip
-    pool = torch.zeros(WORLD * lay.total_bytes, dtype=torch.uint8, device=dev)
-    arenas = [pool[s * lay.total_bytes :][: lay.total_bytes] for s in range(WORLD)]
-    peers = torch.tensor([a.data_ptr() for a in arenas], dtype=torch.int64, device=dev)
-    phases = [torch.ones(1, dtype=torch.int64, device=dev) for _ in range(WORLD)]
     m_rows = (WORLD * max_tokens * TOPK + EPR * align + align - 1) // align * align
+    lay = arena_layout(world=WORLD, max_tokens=max_tokens, hidden=HIDDEN, topk=TOPK,
+                       experts_per_rank=EPR, m_rows=m_rows, tile_m=tile_m)  # fmt: skip
+    pitch = (lay.total_bytes + 4095) // 4096 * 4096  # a multiple of comb's TDM row
+    pool = torch.zeros(WORLD * pitch, dtype=torch.uint8, device=dev)
+    arenas = [pool[s * pitch :][: lay.total_bytes] for s in range(WORLD)]
+    peers = torch.tensor([a.data_ptr() for a in arenas], dtype=torch.int64, device=dev)
+    cs = comb_scatter(peers, lay, max_tokens=max_tokens, hidden=HIDDEN, topk=TOPK)
+    phases = [torch.ones(1, dtype=torch.int64, device=dev) for _ in range(WORLD)]
     outs = [plan_buffers(world=WORLD, max_tokens=max_tokens, topk=TOPK, experts_per_rank=EPR,
                          tile_m=tile_m, m_rows=m_rows, device=dev) for _ in range(WORLD)]  # fmt: skip
     streams = [torch.cuda.Stream() for _ in range(WORLD)]
@@ -142,8 +175,23 @@ def run_case(max_tokens, tile_m, align, live, seed, iters):
         launch(ids)
         torch.cuda.synchronize()
         counts, start, total, padded = reference(ids, align)
+        placed = [check(s, outs[s], ids[s], counts, start, total, padded, tile_m, errors) for s in range(WORLD)]
+        if errors:
+            break
+        xs = [(torch.randint(0, 256, (max_tokens, HIDDEN // 2), dtype=torch.uint8, device=dev),
+               torch.randint(0, 256, (max_tokens, HIDDEN // 32), dtype=torch.uint8, device=dev),
+               torch.rand(ids[s].shape, device=dev)) for s in range(WORLD)]  # fmt: skip
+        main = torch.cuda.current_stream()
         for s in range(WORLD):
-            check(s, outs[s], ids[s], counts, start, total, padded, tile_m, errors)
+            streams[s].wait_stream(main)
+            with torch.cuda.stream(streams[s]):
+                send(peers, lay, phases[s], *xs[s], outs[s], cs, rank=s, max_tokens=max_tokens,
+                     experts_per_rank=EPR, tile_m=tile_m)  # fmt: skip
+        for s in range(WORLD):
+            main.wait_stream(streams[s])
+        torch.cuda.synchronize()
+        for s in range(WORLD):
+            check_send(s, *placed[s], ids[s], *xs[s], arenas, lay, cs, m_rows, tile_m, call + 2, errors)
             if int(phases[s].item()) != call + 2:
                 errors.append(f"call {call}: rank {s}'s phase {int(phases[s].item())}, want {call + 2}")
             hist = region(arenas[s], lay, "hist", torch.int64, (2, WORLD, EXPERTS))[(call + 1) % 2]
