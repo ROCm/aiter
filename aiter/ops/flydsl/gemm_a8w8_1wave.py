@@ -9,6 +9,7 @@ The kernel is ``kernels/gemm_a8w8_1wave.py``.
 from __future__ import annotations
 
 import functools
+import math
 import os
 import re
 
@@ -36,6 +37,9 @@ _LAUNCHES: dict = {}
 _FENCE_WGS = 1024
 _FENCE_STEPS = 8
 _FENCE_B1 = 100 << 20
+# Compute units of the device (MI355X: 8 XCDs of 32). A grid of at most ``_FENCE_WGS`` workgroups is one round at
+# up to ``_FENCE_WGS // _CUS`` workgroups per CU, and that number then picks the launcher too (``_stage_slots``).
+_CUS = 256
 
 
 def _fenced(rt: int, ni: int, n_mb: int, nbg: int, N: int, K: int) -> bool:
@@ -48,13 +52,45 @@ def _fenced(rt: int, ni: int, n_mb: int, nbg: int, N: int, K: int) -> bool:
     )
 
 
-def _grid_class(n_mb: int, nbg: int) -> int:
-    """The launchers of one (tile, N, K): 0 one m-block, 1 more m-blocks on a grid of at most _FENCE_WGS
-    workgroups, 2 a larger grid (the other terms of ``_fenced`` are fixed by the tile, N and K).
+def _per_cu(wgs: int) -> int:
+    """Workgroups a CU must run at once for a grid of ``wgs`` workgroups to be one round; 0 for a grid past
+    ``_FENCE_WGS`` (many rounds)."""
+    return (wgs + _CUS - 1) // _CUS if wgs <= _FENCE_WGS else 0
+
+
+@functools.cache
+def _stage_slots(rt: int, ni: int, K: int, per_cu: int) -> int:
+    """Slots of the LDS ring the operands pass through (kernel ``stage``), 0 for no pass through LDS.
+
+    Staged when K has more steps than the ring of a grid of many rounds holds: a shorter K has every load issued
+    before its first MFMA either way, and the pass through LDS is then only one more hop in a launch of a few
+    microseconds. The ring's LDS sets how many workgroups a CU runs at once, so it follows the grid (``per_cu``
+    of ``_per_cu``): a grid that is one round gets the deepest ring that still lets a CU run that many (the
+    workgroups past a round would run after it on CUs that are nearly idle: 769 .. 1024 workgroups of the 64x64
+    tile ran 1.10-1.44 faster in one round with a ring of two slots than with three slots as 768 + a rest); a
+    deeper ring than that of many rounds only when K cycles it at least twice.
     """
-    if n_mb == 1:
+    from .kernels.gemm_a8w8_1wave import STAGE_PER_CU_MAX, staged_lookahead
+
+    steps = K // BLOCK_K
+    base = staged_lookahead(rt, ni) + 1
+    if steps <= base:
         return 0
-    return 1 if n_mb * nbg <= _FENCE_WGS else 2
+    if not 0 < per_cu <= STAGE_PER_CU_MAX:
+        return base
+    slots = staged_lookahead(rt, ni, per_cu) + 1
+    return base if slots > base and steps <= 2 * slots else slots
+
+
+def _grid_class(n_mb: int, nbg: int) -> int:
+    """The launchers of one (tile, N, K): one m-block (0 .. 7) or more (8 .. 15), and the workgroups a CU runs at
+    once, 0 for a grid of more than ``_FENCE_WGS`` workgroups (the other terms of ``_fenced`` and of
+    ``_stage_slots`` are fixed by the tile, N and K).
+    """
+    wgs = n_mb * nbg
+    if wgs > _FENCE_WGS:
+        return 0 if n_mb == 1 else 8
+    return (wgs + _CUS - 1) // _CUS + (0 if n_mb == 1 else 8)
 
 
 def kernel_name(
@@ -100,15 +136,20 @@ def launcher_changes(kernel_name: str, N: int, K: int, low: int, high: int) -> l
     nbg = (N + 16 * ni - 1) // (16 * ni)
 
     def variant(n_mb: int) -> tuple:
+        stage = 0 if preshuffle_b else _stage_slots(rt, ni, K, _per_cu(n_mb * nbg))
         return (
             n_mb == 1,
-            not preshuffle_b and _fenced(rt, ni, n_mb, nbg, N, K),
+            not preshuffle_b and not stage and _fenced(rt, ni, n_mb, nbg, N, K),
+            stage,
         )
 
-    first, top = (low + rows - 1) // rows, (high + rows - 1) // rows
+    first, top = max(1, (low + rows - 1) // rows), (high + rows - 1) // rows
     changes, last = [], variant(first)
     # the m-block counts at which a term of the variant can change
-    for n_mb in sorted({2, _FENCE_WGS // nbg + 1}):
+    # (one m-block, and each count of workgroups a CU runs at once up to a grid of many rounds)
+    for n_mb in sorted(
+        {2, *(c * _CUS // nbg + 1 for c in range(1, _FENCE_WGS // _CUS + 1))}
+    ):
         if first < n_mb <= top and variant(n_mb) != last:
             changes.append((n_mb - 1) * rows + 1)
             last = variant(n_mb)
@@ -135,6 +176,99 @@ def fits_shape(
     return max(padded_m * K, padded_n * K, c_rows * padded_n * 2) < _I32_MAX
 
 
+# What pick_tile weighs (gfx950, MI355X): the device time of one launch of each tile as this wrapper builds it,
+# from every tile timed on the tuned shapes with the operands cached and with every launch reading them from
+# memory. A staged workgroup's 128-K step is bound by its MFMAs when it has a CU to itself and by the copies the
+# CU serves when it shares one. In ns per step:
+_PICK_MFMA = 17.0  # the MFMAs of one 16x16 block
+_PICK_WG = 12.0  # a workgroup's share of the CU's copies besides its tiles
+_PICK_TILE = 21.0  # the two copies of one 16-row operand tile out of the XCD's cache
+_PICK_FIRST = 36.0  # more for a tile no other workgroup of the XCD has read
+_PICK_NORM = 1.9  # exponent that joins the two bounds
+_PICK_LA1 = 1.35  # a ring of two slots (one step of lookahead)
+_PICK_BLOCK = 0.12  # us per 16x16 block and round: prologue, scales, C store
+# A grid row of workgroups goes round the XCDs: the workgroups that read one A tile are spread over all of them,
+# those that read one B tile over as many as the column blocks leave apart.
+_XCDS = 8
+# A tile whose K steps fit its ring is not staged: us per operand tile and step, one m-block (B read once,
+# non-temporal), a wave alone on its CU whose loop is not fenced (its loads are issued late), us per block.
+_PICK_STEP0 = 0.055
+_PICK_ONE0 = 1.2
+_PICK_LATE0 = 1.6
+_PICK_BLOCK0 = 0.06
+_PICK_MEM = 5.6e6  # bytes of B per us a single m-block is served from memory
+
+
+def _tile_cost(rt: int, ni: int, M: int, N: int, K: int) -> float:
+    """Device time in us pick_tile expects of the ``16 rt x 16 ni`` tile, less what every tile pays."""
+    from .kernels.gemm_a8w8_1wave import CU_LDS, STAGE_PER_CU_MAX, STAGE_TILE
+
+    steps = K // BLOCK_K
+    tiles = rt + ni
+    n_mb = (M + 16 * rt - 1) // (16 * rt)
+    nbg = (N + 16 * ni - 1) // (16 * ni)
+    wgs = n_mb * nbg
+    per_cu = _per_cu(wgs)
+    slots = _stage_slots(rt, ni, K, per_cu)
+    if not slots:
+        rounds = (wgs + _CUS - 1) // _CUS
+        step = _PICK_STEP0 * tiles
+        if n_mb == 1:
+            step *= _PICK_ONE0
+            if rounds == 1 and rt * ni > 1 and not _fenced(rt, ni, n_mb, nbg, N, K):
+                step *= _PICK_LATE0
+        cost = rounds * (_PICK_BLOCK0 * rt * ni + steps * step)
+    else:
+        if per_cu:
+            # one round: the CUs run wgs / _CUS workgroups each
+            rounds, at_once = 1, max(1.0, wgs / _CUS)
+        else:
+            # as many rounds as the ring's LDS makes of the grid
+            at_once = min(STAGE_PER_CU_MAX, CU_LDS // (slots * tiles * STAGE_TILE))
+            rounds = (wgs + _CUS * at_once - 1) // (_CUS * at_once)
+        share_a = max(1.0, nbg / _XCDS)
+        share_b = max(1.0, n_mb * math.gcd(nbg, _XCDS) / _XCDS)
+        copies = at_once * (
+            _PICK_WG
+            + rt * (_PICK_TILE + _PICK_FIRST / share_a)
+            + ni * (_PICK_TILE + _PICK_FIRST / share_b)
+        )
+        step = ((_PICK_MFMA * rt * ni) ** _PICK_NORM + copies**_PICK_NORM) ** (
+            1 / _PICK_NORM
+        )
+        if slots == 2:
+            step *= _PICK_LA1
+        cost = rounds * (_PICK_BLOCK * rt * ni + steps * step * 1e-3)
+    if n_mb == 1:
+        cost = max(cost, N * K / _PICK_MEM)
+    return cost
+
+
+@functools.lru_cache(maxsize=4096)
+def pick_tile(M: int, N: int, K: int) -> tuple[int, int] | None:
+    """(row tiles, column tiles) of the 1-wave tile expected to run this shape fastest on gfx950, or None when
+    no tile can run it.
+
+    Tile math only: the workgroups of each tile, the ring the wrapper gives them, the workgroups a CU then runs
+    at once and the rounds the grid takes, and how many workgroups of an XCD read each operand tile. Equal costs
+    keep the smaller tile.
+    """
+    best = cost = None
+    for rt, ni in TILES:
+        if not fits_shape(rt, ni, M, N, K):
+            continue
+        c = _tile_cost(rt, ni, M, N, K)
+        if cost is None or c < cost:
+            best, cost = (rt, ni), c
+    return best
+
+
+def pick_tile_name(M: int, N: int, K: int, int8: bool) -> str | None:
+    """kernelName of ``pick_tile``'s tile, or None."""
+    tile = pick_tile(M, N, K)
+    return None if tile is None else kernel_name(*tile, int8)
+
+
 @aot_factory("gemm_a8w8_1wave")
 @functools.lru_cache(maxsize=1024)
 def compile_1wave_gemm(
@@ -150,8 +284,10 @@ def compile_1wave_gemm(
     s16: bool = False,
     preshuffle_b: bool = False,
     fence: bool = False,
+    stage: int = 0,
 ):
-    """Compile (and memoize) a 1-wave launcher for one (N, K)."""
+    """Compile (and memoize) a 1-wave launcher for one (N, K). ``stage``: slots of the LDS ring the operands pass
+    through (row-major B only), 0 for none."""
     from .kernels.gemm_a8w8_1wave import compile_gemm_a8w8_1wave
 
     return compile_gemm_a8w8_1wave(
@@ -167,6 +303,8 @@ def compile_1wave_gemm(
         s16=s16,
         preshuffle_b=preshuffle_b,
         fence=fence,
+        stage=stage > 0,
+        LA=stage - 1 if stage else None,
     )
 
 
@@ -245,10 +383,25 @@ def flydsl_1wave_gemm_a8w8(
     a_nt = N <= 16 * ni
     big_out = _big_out(rt, ni, M, N)
     nbg = (N + 16 * ni - 1) // (16 * ni)
-    # measured on row-major B only: a preshuffled B keeps the scheduler's order
-    fence = not preshuffle_b and _fenced(rt, ni, n_mb, nbg, N, K)
+    # A copy to LDS has no register for the scheduler to sink next to an MFMA, so a staged kernel runs unfenced
+    # (fenced it was 10 % slower on the 64x64 / 32x64 tiles and 20 % on 64x32). Staging and the fence were
+    # measured on row-major B only: a preshuffled B loads as it did and keeps the scheduler's order.
+    stage = 0 if preshuffle_b else _stage_slots(rt, ni, K, _per_cu(n_mb * nbg))
+    fence = not preshuffle_b and not stage and _fenced(rt, ni, n_mb, nbg, N, K)
     launcher = compile_1wave_gemm.lazy(
-        N, K, rt, ni, int8, Out.dtype, w_nt, a_nt, big_out, s16, preshuffle_b, fence
+        N,
+        K,
+        rt,
+        ni,
+        int8,
+        Out.dtype,
+        w_nt,
+        a_nt,
+        big_out,
+        s16,
+        preshuffle_b,
+        fence,
+        stage,
     )
     _run_compiled(
         launcher,

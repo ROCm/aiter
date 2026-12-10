@@ -19,8 +19,11 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_a
 
 BLOCK_K = 128  # one v_mfma_f32_16x16x128_f8f6f4 step, or two v_mfma_i32_16x16x64_i8
 NAME_PREFIX = "flydsl_a8w8_8w"
-# (BLOCK_M, BLOCK_N) the tuner offers: LDS 256 * (BLOCK_M + BLOCK_N) bytes
-BLOCKS = ((256, 256), (128, 256))
+# (BLOCK_M, BLOCK_N) the tuner offers: LDS 256 * (BLOCK_M + BLOCK_N) bytes. The larger blocks are for grids of
+# more workgroups than compute units; 128x128 fills the compute units of a smaller grid. The 192-row blocks sit
+# between: two thirds of the workgroups of a 128-row block (one round where it needs two) at a step cost under
+# the 256-row one's.
+BLOCKS = ((256, 256), (192, 256), (192, 128), (128, 256), (128, 128))
 _I32_MAX = 2**31
 _FP8 = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 

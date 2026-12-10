@@ -16,6 +16,11 @@ bounds and store of ``gemm_a8w8_1wave.py``. FP8: one ``v_mfma_f32_16x16x128_f8f6
 MFMA's first operand, so a lane holds 4 adjacent columns of one row of C and stores them as one 8-byte write.
 
 The grid reads each B block once per row of workgroups, where the 1-wave grid reads it once per 16-row tile.
+A workgroup's time per 128-K step grows with its block (128x128 about 0.5 us, 128x256 0.7, 256x256 1.1), so a
+grid that leaves compute units idle with a large block runs faster with the smallest one: 128x128 (one 16-row
+B tile per wave and half) is for the shapes with up to about one workgroup per compute unit. ``BLOCK_M`` may be
+any multiple of 64 from 128 up: a wave holds ``BLOCK_M / 64`` A tiles per half, and a half of 96 rows (192-row
+blocks) is copied in a 64-row round plus a 32-row round that the waves issue in pairs.
 Rows past M and B rows past N read zeros through the buffer bound, and stores past M fall outside the output's
 bound; a column group past N is masked at the store, so N needs only whole 4-column groups. K needs whole 128-K
 steps.
@@ -82,12 +87,20 @@ def _swizzle_128(row, col):
     return swizzled_offset // 128, swizzled_offset % 128
 
 
-def _global_offsets(lane_id, wave_id, K, n_rounds):
-    """Byte offset inside the block's rows of the 16 bytes a lane copies in each round: wave w takes rows
-    ``8 w .. 8 w + 7`` of a 64-row round, at the column that lands swizzled in LDS."""
+def _round_wave(wave_id, rnd, n_rows):
+    """The 8-row slice of 64-row round ``rnd`` a wave copies. When the last round of an ``n_rows`` half has only
+    32 rows, waves w and w + 4 copy the same slice to the same LDS bytes: every wave issues the same number of
+    copies, which the partial vmcnt waits of the K loop count."""
+    return wave_id % 4 if n_rows - rnd * 64 < 64 else wave_id
+
+
+def _global_offsets(lane_id, wave_id, K, n_rows):
+    """Byte offset inside the block's rows of the 16 bytes a lane copies in each round of an ``n_rows`` half:
+    wave w takes rows ``8 w .. 8 w + 7`` of a 64-row round, at the column that lands swizzled in LDS.
+    """
     offsets = []
-    for rnd in range_constexpr(n_rounds):
-        row = lane_id // 8 + wave_id * 8 + rnd * 64
+    for rnd in range_constexpr(ceildiv(n_rows, 64)):
+        row = lane_id // 8 + _round_wave(wave_id, rnd, n_rows) * 8 + rnd * 64
         col = (lane_id % 8) * 16
         r, c = _swizzle_128(row, col)
         offsets.append(r * K + c)
@@ -107,21 +120,23 @@ def _wait_barrier(count):
 
 
 class _G2SLoader:
-    """Global -> LDS copies of one operand: ``n_load_steps`` 64-row rounds, 8 rows per wave."""
+    """Global -> LDS copies of one operand half of ``n_rows`` rows: 64-row rounds, 8 rows per wave."""
 
-    def __init__(self, gl_src, gl_offsets, n_load_steps, lds_dtype, wave_id):
+    def __init__(self, gl_src, gl_offsets, n_rows, lds_dtype, wave_id):
         self.g2lds_atom = fx.make_copy_atom(fx.rocdl.BufferCopyLDS128b(), 128)
         self.LdsPtr_t = fx.PointerType.get(lds_dtype, 2, 512)
         self.gl_src = gl_src
         self.gl_offsets = gl_offsets
-        self.n_load_steps = n_load_steps
+        self.n_rows = n_rows
+        self.n_load_steps = ceildiv(n_rows, 64)
         # The LDS address of a copy is wave-uniform (it goes to m0). Taken from a per-lane wave id, LLVM
         # re-reads lane 0 (a VALU v_readfirstlane) next to each copy of the runtime K loop; read once, the
         # addresses are scalar adds outside the loop.
         self.wave_id = fx.Int32(rocdl.readfirstlane(T.i32, fx.as_ir_value(wave_id)))
 
     def _lds_dst_at(self, lds_dst, step):
-        step_off = self.wave_id * 1024 + step * (8 * 1024)
+        wave = _round_wave(self.wave_id, step, self.n_rows)
+        step_off = wave * 1024 + step * (8 * 1024)
         base_i32 = fx.Int32(fx.ptrtoint(lds_dst.ptr))
         lds_ptr = fx.inttoptr(self.LdsPtr_t, base_i32 + fx.Int32(step_off))
         return fx.make_view(lds_ptr, fx.make_layout(1, 1))
@@ -267,8 +282,8 @@ def compile_gemm_a8w8_rowmajor_8wave(
     pass 2 GiB (32-bit buffer offsets): a workgroup then stores through a descriptor of its own rows. ``s16``: the
     scales have the output's 16-bit type, not fp32.
     """
-    if BLOCK_M < 128 or BLOCK_N < 256 or BLOCK_M % 128 or BLOCK_N % 256:
-        raise ValueError("a8w8 8-wave: need BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0")
+    if BLOCK_M < 128 or BLOCK_N < 128 or BLOCK_M % 64 or BLOCK_N % 128:
+        raise ValueError("a8w8 8-wave: need BLOCK_M % 64 == 0 and BLOCK_N % 128 == 0")
     if K % BLOCK_K or K <= 0:
         raise ValueError("a8w8 8-wave: need K % 128 == 0")
     if N % 4 or N <= 0:
@@ -283,8 +298,9 @@ def compile_gemm_a8w8_rowmajor_8wave(
     N_ACCUMS = N_TILES_A * N_TILES_B
     LDS_BLOCK_M = BLOCK_M // 2
     LDS_BLOCK_N = BLOCK_N // 2
-    N_LDS_STEPS_A = LDS_BLOCK_M // 64
-    N_LDS_STEPS_B = LDS_BLOCK_N // 64
+    # 64-row copy rounds of a half; a half of 96 rows (BLOCK_M = 192) ends with a 32-row round
+    N_LDS_STEPS_A = ceildiv(LDS_BLOCK_M, 64)
+    N_LDS_STEPS_B = ceildiv(LDS_BLOCK_N, 64)
     a_lds_size = LDS_BLOCK_M * BLOCK_K
     b_lds_size = LDS_BLOCK_N * BLOCK_K
     NBG = ceildiv(N, BLOCK_N)
@@ -353,12 +369,12 @@ def compile_gemm_a8w8_rowmajor_8wave(
         a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
         b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
 
-        gl_off_a = _global_offsets(lane_id, wave_id, K, N_LDS_STEPS_A)
-        gl_off_b = _global_offsets(lane_id, wave_id, K, N_LDS_STEPS_B)
+        gl_off_a = _global_offsets(lane_id, wave_id, K, LDS_BLOCK_M)
+        gl_off_b = _global_offsets(lane_id, wave_id, K, LDS_BLOCK_N)
 
         mfma = _Mma(N_TILES_A, N_TILES_B, int8)
-        a_g2s = _G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
-        b_g2s = _G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
+        a_g2s = _G2SLoader(a_div, gl_off_a, LDS_BLOCK_M, F8_IR_t, wave_id)
+        b_g2s = _G2SLoader(b_div, gl_off_b, LDS_BLOCK_N, F8_IR_t, wave_id)
         a_s2r = _S2RLoader(wave_m, N_TILES_A)
         b_s2r = _S2RLoader(wave_n, N_TILES_B)
 
