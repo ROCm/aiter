@@ -80,6 +80,12 @@ from op_tests.op_benchmarks.triton.bench_fused_attention_qk_norm_rope import (
 from op_tests.op_benchmarks.triton.bench_fused_clamp_act_mul import (
     main as bench_fused_clamp_act_mul_main,
 )
+from op_tests.op_benchmarks.triton.bench_fused_deepseek_v4_k_cache import (
+    main as bench_fused_dsv4_k_cache_main,
+)
+from op_tests.op_benchmarks.triton.bench_fused_deepseek_v4_qnorm_rope_kv_insert import (
+    main as bench_fused_dsv4_qnorm_rope_kv_insert_main,
+)
 from op_tests.op_benchmarks.triton.bench_fused_gdn_decode_qkvz import (
     main as bench_fused_gdn_decode_main,
 )
@@ -203,6 +209,8 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "moe_situ_epilogue": bench_moe_situ_epilogue_main,
     "fused_sigmoid_mul": bench_fused_sigmoid_mul_main,
     "fused_qk_norm_rope": bench_fused_attention_qk_norm_rope_main,
+    "dsv4_qnorm_rope_kv_insert": bench_fused_dsv4_qnorm_rope_kv_insert_main,
+    "dsv4_k_cache": bench_fused_dsv4_k_cache_main,
     "unified_attention": bench_unified_attention_main,
     "kv_compressor": bench_fused_kv_compress_main,
     "fp8_mqa_logits": bench_fp8_mqa_logits_main,
@@ -246,6 +254,8 @@ KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "moe_situ_epilogue": ("time",),
     "fused_sigmoid_mul": ("time", "bandwidth"),
     "fused_qk_norm_rope": ("time", "bandwidth"),
+    "dsv4_qnorm_rope_kv_insert": ("time", "bandwidth"),
+    "dsv4_k_cache": ("time", "bandwidth"),
     "topk_indexer": ("time",),
 }
 
@@ -1626,6 +1636,132 @@ class FusedClampActMulKernelHandler(KernelHandler):
         }
 
 
+class Dsv4QnormRopeKvInsertKernelHandler(KernelHandler):
+    """Handler for the DeepSeek-V4 Q/KV producer (norm, RoPE, quant, insert).
+
+    The bench has the variants of the Q pack. fused: the producer emits the
+    a8w8 Q pair. unfused: it writes only the bf16 Q. split: the unfused producer
+    and the standalone Q pack.
+    """
+
+    VARIANTS = ("fused", "unfused", "split")
+    # The attention kernel wants the local head count padded to a multiple of this.
+    HEAD_PAD = 16
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hq"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        variant = shape.get("variant", "fused")
+        if variant not in self.VARIANTS:
+            return f"the variant must be one of {self.VARIANTS}; got {variant!r}"
+        return None
+
+    def _padded_heads(self) -> int:
+        heads = int(self._shape["hq"])
+        return max(self.HEAD_PAD, -(-heads // self.HEAD_PAD) * self.HEAD_PAD)
+
+    def build_args(self) -> str:
+        shape = self._shape
+        args = (
+            f"--tokens {self._M} --heads {shape['hq']} "
+            f"--padded-heads {self._padded_heads()} "
+            f"--variant {shape.get('variant', 'fused')}"
+        )
+        if not shape.get("write_q", True):
+            args += " --no-write-q"
+        return args
+
+    def parse_stdout(self, stdout: str) -> float:
+        # Last row: tokens, microseconds, GB/s.
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        values = lines[-1].split() if lines else []
+        error = f"Unexpected DeepSeek-V4 producer bench output: {lines[-1:]!r}"
+        if len(values) != 3:
+            raise ValueError(error)
+        try:
+            if self._metric == "time":
+                return float(values[1]) * 1e-3  # us -> ms
+            return float(values[2])  # GB/s
+        except ValueError as exc:
+            raise ValueError(error) from exc
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "hq": shape["hq"],
+            "variant": shape.get("variant", "fused"),
+            "write_q": bool(shape.get("write_q", True)),
+            self._metric: bench_result,
+        }
+
+
+class Dsv4KCacheKernelHandler(KernelHandler):
+    """Handler for the DeepSeek-V4 paged K-cache writer and reader.
+
+    The bench times both ops in one run. The record layout follows the arch:
+    gfx950 reads and writes the 584 B packed record, the others the 640 B
+    aligned record (the one of the gfx1250 provider of sparse_mqa).
+    """
+
+    RECORD_BYTES = {"gfx950": 584}
+    DEFAULT_RECORD_BYTES = 640
+    OPS = ("insert", "gather")
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        # One KV head, replicated on each rank.
+        return [shape.copy() for shape in shapes]
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        op = shape.get("op", "insert")
+        if op not in self.OPS:
+            return f"the op must be one of {self.OPS}; got {op!r}"
+        return None
+
+    def build_args(self) -> str:
+        rec = self.RECORD_BYTES.get(arch_info.get_arch(), self.DEFAULT_RECORD_BYTES)
+        return f"--reqs {self._batch_size} --seqs {self._seq_len} --rec {rec}"
+
+    def parse_stdout(self, stdout: str) -> float:
+        # Last row: rec, seq, write us, write GB/s, read us, read GB/s.
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        values = lines[-1].split() if lines else []
+        error = f"Unexpected DeepSeek-V4 K-cache bench output: {lines[-1:]!r}"
+        if len(values) != 6:
+            raise ValueError(error)
+        first = 2 if self._shape.get("op", "insert") == "insert" else 4
+        try:
+            if self._metric == "time":
+                return float(values[first]) * 1e-3  # us -> ms
+            return float(values[first + 1])  # GB/s
+        except ValueError as exc:
+            raise ValueError(error) from exc
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "op": shape.get("op", "insert"),
+            "record_bytes": self.RECORD_BYTES.get(
+                arch_info.get_arch(), self.DEFAULT_RECORD_BYTES
+            ),
+            self._metric: bench_result,
+        }
+
+
 class FusedQkNormRopeKernelHandler(KernelHandler):
     """Handler for the fused Q/K norm + partial RoPE (Qwen3.5 full attention).
 
@@ -1818,6 +1954,8 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
     (lambda k: k == "sparse_mqa_prefill", SparseMqaPrefillKernelHandler),
     (lambda k: k == "fused_clamp_act_mul", FusedClampActMulKernelHandler),
+    (lambda k: k == "dsv4_qnorm_rope_kv_insert", Dsv4QnormRopeKvInsertKernelHandler),
+    (lambda k: k == "dsv4_k_cache", Dsv4KCacheKernelHandler),
     (lambda k: k == "fused_qk_norm_rope", FusedQkNormRopeKernelHandler),
     (lambda k: k == "fused_sigmoid_mul", FusedSigmoidMulKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),

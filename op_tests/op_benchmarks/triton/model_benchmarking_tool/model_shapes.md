@@ -412,6 +412,36 @@ split. For example, Qwen3.5-35B-A3B (16 query heads, 2 KV heads) runs only with
 and `bandwidth` metrics. The kernel does not apply MRoPE sections. For text, all
 sections use the same position, so the result is the same.
 
+### DeepSeek-V4 Q/KV producer (`dsv4_qnorm_rope_kv_insert`)
+
+| Field     | Type   | Description                                                                                              |
+|-----------|--------|----------------------------------------------------------------------------------------------------------|
+| `hq`      | int    | Total number of query heads. The tool divides this value by TP.                                          |
+| `variant` | string | Optional. `"fused"` (the default), `"unfused"` or `"split"`.                                             |
+| `write_q` | bool   | Optional. Write the bf16 Q. The default is true. Set false for the pure-decode shortcut.                 |
+
+The kernel does, for each token, the per-head RMSNorm and GPT-J RoPE of Q, and
+the RoPE, UE8M0 FP8 quant and paged insert of the KV (head dimension 512,
+rotary dimension 64). `"fused"` also emits the a8w8 Q pair. `"unfused"` writes
+only the bf16 Q. `"split"` is the unfused producer and the standalone Q pack,
+as two launches. The tool runs `batch_size` x `seq_len` tokens. The local head
+count is padded to a multiple of 16. The producer writes the 640 B aligned KV
+record only, so it matches the gfx1250 `sparse_mqa` provider and not the 584 B
+record of gfx950. It supports the `time` and `bandwidth` metrics. The bandwidth
+counts the bytes of the selected variant.
+
+### DeepSeek-V4 paged K cache (`dsv4_k_cache`)
+
+| Field | Type   | Description                                              |
+|-------|--------|----------------------------------------------------------|
+| `op`  | string | `"insert"` (quantize and write) or `"gather"` (read and dequantize). |
+
+The shapes do not depend on TP: there is one KV head of dimension 512. The tool
+runs `batch_size` requests of `seq_len` tokens. The record follows the arch:
+584 B (packed) on gfx950 and 640 B (aligned) elsewhere. The bench runs both ops
+in one call, and the tool keeps the one that `op` selects. It supports the
+`time` and `bandwidth` metrics.
+
 ### KV compressor (`kv_compressor`)
 
 | Field            | Type | Description                                                          |
