@@ -228,11 +228,12 @@ def make_ring_gemm1(
     tile_rows=None,
     tight=0,
     sw_cm=_G1_CM,
-    q_cm=_G1_CM
+    q_cm=_G1_CM,
+    situ=(1.0, 1.0)
 ):
-    """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
-    intermediate columns), traced in the kernel by the returned ``tile``; its output
-    m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight).
+    """GEMM1 + ``act`` (gated_act_f32; ``situ``: SiTUv2's (beta, linear_beta)) + MXFP8 quant of one unit
+    (``bm`` rows x ``tile_n // 2`` intermediate columns), traced in the kernel by the returned ``tile``; its
+    output m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight).
     """
     tile_rows = tile_rows or bm
     n_wave = tile_n // nw
@@ -500,6 +501,7 @@ def make_ring_gemm1(
                             act,
                             swiglu_limit,
                             afn=bool(tight & 1),
+                            situ=situ,
                         )
                         for v in range(4)
                     ]

@@ -402,7 +402,8 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
         p = meta.packed[row]
         weight = meta.weight[row]
         t = p & fx.Int32(0x00FFFFFF)
-        # Slots 8..15 set bit 31, so decode the high byte as unsigned.
+        # Decode the high byte unsigned: a slot (0..15, bits 24..27) and an empty (-1) word's 0xFF stay
+        # non-negative, so s < topk rejects the latter.
         s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
         dest_pe = t >> fx.Int32(log2_max_tok)
         dest_lid = t & fx.Int32(mask_max_tok)
@@ -506,8 +507,9 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     if row_nbytes is not None:
         token_nbytes = int(row_nbytes)
     assert not (lean and epi_lean) and not ((lean or epi_lean) and g2_bf16_lds)
-    # The lane-fed peer bases decode the top-k slot as topk <= 8 does.
-    assert tok_off is None or (lean >= 2 and topk <= 8)
+    # The lane-fed peer bases decode the top-k slot with a signed shift, as topk <= 8 does; the route words put the
+    # slot in bits 24..27 for topk <= 16 (source | slot << 24), so that holds up to top-16 (Kimi-K3).
+    assert tok_off is None or (lean >= 2 and topk <= 16)
     assert not bf16_head_tokens or dynamic
     assert not epi_lean or (quant_fp8 and scatter_vec == 8 and elem_view_stores)
     epi_vec = int(epi_lean) >= 2
@@ -659,7 +661,8 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                 # Preserve the established DSV4-Pro instruction sequence.
                 s = p >> fx.Int32(24)
             else:
-                # Slots 8..15 set bit 31, so decode the high byte as unsigned.
+                # Decode the high byte unsigned: a slot (0..15, bits 24..27) and an empty (-1) word's 0xFF stay
+                # non-negative, so s < topk rejects the latter.
                 s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
             if const_expr(not epi_vec):
                 dest_pe = t >> fx.Int32(log2_max_tok)
