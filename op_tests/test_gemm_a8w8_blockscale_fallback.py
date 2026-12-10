@@ -73,9 +73,10 @@ def test_gemm_a8w8_blockscale_leaves_ck_for_untuned_at_or_above_threshold(
     monkeypatch, delta
 ):
     # gfx950 runs the FlyDSL 8-wave kernel there, where it fits the shape (K a
-    # multiple of 256) and for the output dtype it was measured with.
-    fits_8wave = "flydsl" if GFX == "gfx950" else "triton"
-    assert dispatch(monkeypatch, MIN_M + delta) == fits_8wave
+    # multiple of 256), for the output dtype it was measured with, and once
+    # the launch has a K block of work for each wave (4096 more rows do it).
+    busy_8wave = "flydsl" if GFX == "gfx950" and delta == 4096 else "triton"
+    assert dispatch(monkeypatch, MIN_M + delta) == busy_8wave
     assert dispatch(monkeypatch, MIN_M + delta, k=K + BLOCK) == "triton"
     assert dispatch(monkeypatch, MIN_M + delta, dtype=dtypes.fp16) == "triton"
 
@@ -113,8 +114,10 @@ def test_gemm_a8w8_blockscale_uses_ck_on_arch_without_threshold(monkeypatch, gfx
     "m, n, k, preshuffle, tile",
     [
         # plain B: the 8-wave kernel from the Triton threshold up, where it fits
-        (384, 2560, 1280, False, "8w_256x256x128"),
-        (383, 2560, 1280, False, None),
+        # and its workgroups hold a K block of work for each of 4 x 256 waves
+        (384, 14336, 1280, False, "8w_256x256x128"),
+        (384, 12800, 1280, False, None),
+        (383, 14336, 1280, False, None),
         (4096, 2560, 1408, False, None),
         # preshuffled B, one 16-row block: the widest tile that keeps 4 waves
         # on each of 256 CUs, else the narrowest
@@ -124,11 +127,14 @@ def test_gemm_a8w8_blockscale_uses_ck_on_arch_without_threshold(monkeypatch, gfx
         (17, 65536, 1280, True, None),
         (255, 65536, 1280, True, None),
         # preshuffled B, full 8-wave tiles with 4 waves a CU (128 workgroups)
+        # and a K block of work for each wave
         (256, 32768, 1280, True, "8w_256x256x128"),
         (256, 32512, 1280, True, None),
         (4096, 2048, 1280, True, "8w_256x256x128"),
         (4096, 1792, 1280, True, None),
         (4096, 2048, 1408, True, None),
+        (4096, 4096, 512, True, "8w_256x256x128"),
+        (4096, 2048, 512, True, None),
     ],
 )
 def test_flydsl_blockscale_untuned_kernel(m, n, k, preshuffle, tile):
@@ -184,19 +190,23 @@ def test_gemm_a8w8_blockscale_bpreshuffle_untuned_matches_ck(monkeypatch, m, n, 
 
 
 @needs_threshold
-def test_gemm_a8w8_blockscale_untuned_fallback_matches_ck():
+@pytest.mark.parametrize("delta", [0, 4096])
+def test_gemm_a8w8_blockscale_untuned_fallback_matches_ck(monkeypatch, delta):
+    # Triton at the threshold; 4096 rows up gfx950 runs the FlyDSL 8-wave kernel
     gen = torch.Generator(device="cuda").manual_seed(0)
 
     def rand(*shape):
         return torch.rand(shape, generator=gen, device="cuda", dtype=torch.float32)
 
-    xq = (rand(MIN_M, K) / 4).to(dtypes.fp8)
+    m = MIN_M + delta
+    xq = (rand(m, K) / 4).to(dtypes.fp8)
     wq = (rand(N, K) / 4).to(dtypes.fp8)
-    x_scale = rand(MIN_M, K // BLOCK)
+    x_scale = rand(m, K // BLOCK)
     w_scale = rand(N // BLOCK, K // BLOCK)
 
+    monkeypatch.setattr(gemm_mod, "get_CKGEMM_config", lambda *a, **kw: None)
     routed = gemm_mod.gemm_a8w8_blockscale(xq, wq, x_scale, w_scale, dtypes.bf16)
-    expected = torch.empty(MIN_M, N, dtype=dtypes.bf16, device="cuda")
+    expected = torch.empty(m, N, dtype=dtypes.bf16, device="cuda")
     gemm_mod.gemm_a8w8_blockscale_ck(xq, wq, x_scale, w_scale, expected)
 
     torch.testing.assert_close(routed, expected, rtol=2e-2, atol=2e-2)

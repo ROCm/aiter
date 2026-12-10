@@ -1866,24 +1866,30 @@ def _flydsl_blockscale_untuned_kernel(
     """The FlyDSL kernel of a gfx950 FP8 blockscale shape that has no tuned
     row, or None where the fallback (CK heuristic kernel, Triton) stays.
 
-    From the tiles alone, no shape table:
+    From the tiles alone, no shape table. With ``waves`` =
+    ``_BLOCKSCALE_UNTUNED_FLYDSL_WAVES_PER_CU`` x the CUs of the device:
 
     * the 8-wave kernel (a 256 x 256 output tile a workgroup of 8 waves) when
-      M fills the rows of one tile and the launch puts
-      ``_BLOCKSCALE_UNTUNED_FLYDSL_WAVES_PER_CU`` waves on each CU;
+      M fills the rows of one tile, the launch puts ``waves`` waves on the
+      device and its workgroups hold ``waves`` K blocks (128 columns) of work
+      between them; a smaller launch is over before the host has issued it,
+      and the CK heuristic kernel has the shorter host path;
     * a 1-wave kernel when M is one 16-row block: the widest 16-row tile that
       still launches that many waves, else the narrowest (the most workgroups);
     * None between the two (several row blocks, each reading B again, and too
       few rows for the 8-wave tile) and where no kernel fits the shape.
 
-    Plain B takes the first case only, and without the wave count: its
-    fallback there is Triton (``_BLOCKSCALE_TRITON_FALLBACK_MIN_M``), which
-    the 8-wave kernel beats at every shape it fits, and the CK heuristic
-    kernel below it, which the 1-wave kernels do not beat reliably.
+    Plain B takes the first case only, from the Triton threshold
+    (``_BLOCKSCALE_TRITON_FALLBACK_MIN_M``) up and without the wave count:
+    its fallback there is Triton, which the 8-wave kernel beats in wall time
+    at every shape it fits and in device time from that much work up; below
+    the threshold the fallback is the CK heuristic kernel, which the 1-wave
+    kernels do not beat reliably.
     """
     if importlib.util.find_spec("flydsl") is None:
         return None
     from .flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+        TILE_K,
         TILE_M,
         TILE_N,
         kernel_fits_shape,
@@ -1893,15 +1899,16 @@ def _flydsl_blockscale_untuned_kernel(
 
     waves = _BLOCKSCALE_UNTUNED_FLYDSL_WAVES_PER_CU * cu_num
     eight = kernelInstance(preshuffle)
+    workgroups = -(-m // TILE_M) * -(-n // TILE_N)
+    device_bound = workgroups * (k // TILE_K) >= waves and kernel_fits_shape(
+        eight, m, n, k, "gfx950"
+    )
     if not preshuffle:
-        if m >= _BLOCKSCALE_TRITON_FALLBACK_MIN_M["gfx950"] and kernel_fits_shape(
-            eight, m, n, k, "gfx950"
-        ):
+        if m >= _BLOCKSCALE_TRITON_FALLBACK_MIN_M["gfx950"] and device_bound:
             return eight.name
         return None
     if m >= TILE_M:
-        workgroups = -(-m // TILE_M) * -(-n // TILE_N)
-        if 8 * workgroups >= waves and kernel_fits_shape(eight, m, n, k, "gfx950"):
+        if 8 * workgroups >= waves and device_bound:
             return eight.name
         return None
     if m > 16:
