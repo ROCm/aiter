@@ -170,22 +170,24 @@ def _job_points(job: dict) -> tuple:
 
 @contextlib.contextmanager
 def _fp8_mfma_env(enabled: bool):
-    """Set ``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA`` for one replay, then restore it.
+    """Pin ``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA`` for one replay, then restore it.
 
-    The router reads the flag per call, so a job that builds the E4M3-MFMA
-    kernel has to set it around its own replay only; worker processes run jobs
-    of mixed ``kv`` in one interpreter.
+    The router reads the flag per call, so each replay pins it to its own mode:
+    a default job clears an inherited setting as much as an opt-in job sets one.
+    Otherwise a prebuild started with the flag exported would build the E4M3-MFMA
+    kernel twice and ship no default optimized executable. Worker processes run
+    jobs of mixed ``kv`` in one interpreter.
     """
-    if not enabled:
-        yield
-        return
     previous = os.environ.get(_FP8_MFMA_ENV)
-    os.environ[_FP8_MFMA_ENV] = "1"
+    if enabled:
+        os.environ[_FP8_MFMA_ENV] = "1"
+    else:
+        os.environ.pop(_FP8_MFMA_ENV, None)
     try:
         yield
     finally:
         if previous is None:
-            del os.environ[_FP8_MFMA_ENV]
+            os.environ.pop(_FP8_MFMA_ENV, None)
         else:
             os.environ[_FP8_MFMA_ENV] = previous
 

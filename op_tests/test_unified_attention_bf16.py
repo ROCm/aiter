@@ -3,6 +3,7 @@
 
 """Public unified-attention routing: FlyDSL BF16 MiMo route and its fallbacks."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -1097,6 +1098,53 @@ def test_aot_fp8_mfma_is_requestable_but_not_prebuilt():
     assert len(mfma) == len(fp8)
     assert {j["kernel_name"] for j in mfma}.isdisjoint(j["kernel_name"] for j in fp8)
     assert all(j["kv"] == "fp8_mfma" for j in mfma)
+
+
+@pytest.mark.parametrize("ambient", [None, "0", "1"])
+def test_aot_pins_the_fp8_mfma_flag_to_each_job(monkeypatch, ambient):
+    """A replay runs at its job's precision whatever the process inherited, and
+    leaves the environment as it found it: worker processes run jobs of mixed
+    ``kv`` in one interpreter, and a prebuild may be started with the flag set."""
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    if ambient is None:
+        monkeypatch.delenv(aot._FP8_MFMA_ENV, raising=False)
+    else:
+        monkeypatch.setenv(aot._FP8_MFMA_ENV, ambient)
+    for enabled in (False, True, False):
+        with aot._fp8_mfma_env(enabled):
+            assert flydsl_ua._fp8_mfma_enabled() is enabled
+    assert os.environ.get(aot._FP8_MFMA_ENV) == ambient
+
+
+def test_aot_fp8_job_builds_the_default_kernel_under_an_exported_flag(monkeypatch):
+    """The varlen job's launch identities are the job's own. With the flag
+    exported they would otherwise be the E4M3-MFMA ones, and a prebuild would
+    ship no default optimized executable for a worker that runs without it."""
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.aot.flydsl.replay import identified_kernels
+
+    def varlen_job(kv):
+        jobs = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, 8192, cu_num=256, kv=kv)
+        jobs = [job for job in jobs if job["kernel_name"].endswith("_varlen")]
+        # The largest token count, the one that reaches the specialization.
+        return max(jobs, key=lambda job: aot._job_points(job)[job["m"]][1])
+
+    def identities(job, ambient):
+        if ambient is None:
+            monkeypatch.delenv(aot._FP8_MFMA_ENV, raising=False)
+        else:
+            monkeypatch.setenv(aot._FP8_MFMA_ENV, ambient)
+        with dry_run("gfx950", 256, python_ops=True), identified_kernels() as seen:
+            aot.replay(job)
+        return frozenset(seen)
+
+    fp8 = varlen_job("fp8")
+    default, inherited = identities(fp8, None), identities(fp8, "1")
+    opt_in = identities(varlen_job("fp8_mfma"), None)
+    assert default and default != opt_in
+    assert inherited == default
 
 
 def test_fp8_mfma_flag_is_confined_to_the_optimized_route(monkeypatch, route_spy):
