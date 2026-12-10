@@ -54,6 +54,12 @@ from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8 import (
 from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8_blockscale import (
     main as bench_moe_gemm_a8w8_blockscale_main,
 )
+from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
+    _INPUT_CACHE as SPARSE_MQA_INPUT_CACHE,
+)
+from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
+    main as bench_pa_decode_sparse_main,
+)
 from op_tests.op_benchmarks.triton.bench_rmsnorm import main as bench_rmsnorm_main
 from op_tests.op_benchmarks.triton.bench_rope import main as bench_rope_main
 from op_tests.op_benchmarks.triton.bench_unified_attention import DEFAULT_BLOCK_SIZE
@@ -87,6 +93,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "rope": bench_rope_main,
     "mha": bench_mha_main,
     "mla": bench_mla_main,
+    "sparse_mqa": bench_pa_decode_sparse_main,
     "unified_attention": bench_unified_attention_main,
 }
 
@@ -587,6 +594,89 @@ class MlaKernelHandler(KernelHandler):
         }
 
 
+class SparseMqaKernelHandler(KernelHandler):
+    """Handler for DeepSeek-V4 sparse MQA decode benchmarks."""
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hq"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        hkv = int(shape.get("hkv", 1))
+        dqk = int(shape["dqk"])
+        dv = int(shape.get("dv", dqk))
+        if hkv != 1 or dv != dqk:
+            return (
+                "the sparse MQA bench runs one shared KV head with one head "
+                f"dimension; this shape has hkv={hkv}, dqk={dqk}, dv={dv}"
+            )
+        return None
+
+    def seq_lens_for(self, shape: ShapeDict, seq_lens: list[int]) -> list[int]:
+        # Only a shape with compress_ratio depends on seq_len.
+        return seq_lens if "compress_ratio" in shape else seq_lens[:1]
+
+    def _key_lens(self) -> tuple[int, int]:
+        """Return the window and compressed key counts for this seq_len."""
+        shape = self._shape
+        if "compress_ratio" not in shape:
+            return int(shape["kv_len"]), int(shape["extra_len"])
+        extra = self._seq_len // int(shape["compress_ratio"])
+        # extra_len, if set, is the top-k cap.
+        if "extra_len" in shape:
+            extra = min(extra, int(shape["extra_len"]))
+        return min(self._seq_len, int(shape["kv_len"])), extra
+
+    def release(self) -> None:
+        # The bench script caches the tensors of all shapes here.
+        SPARSE_MQA_INPUT_CACHE.clear()
+
+    def build_args(self) -> str:
+        shape = self._shape
+        kv_len, extra_len = self._key_lens()
+        return (
+            f"--shape {self._batch_size} {shape['hq']} {shape['dqk']} {kv_len} "
+            "--providers v4_a8w8 --pool paged "
+            f"--page {shape.get('page', 64)} --extra-len {extra_len} "
+            f"--extra-page {shape.get('extra_page', 64)} "
+            f"--metric {self._metric} --timer profiler"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        result = _last_number(stdout, "sparse_mqa")
+        if self._metric == "time":
+            return result * 1e-3  # us -> ms
+        if self._metric == "bandwidth":
+            return result * 1e3  # TB/s -> GB/s
+        return result
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        kv_len, extra_len = self._key_lens()
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": (
+                self._seq_len if "compress_ratio" in shape else kv_len + extra_len
+            ),
+            "hq": shape["hq"],
+            "hkv": shape.get("hkv", 1),
+            "dqk": shape["dqk"],
+            "dv": shape.get("dv", shape["dqk"]),
+            "compress_ratio": shape.get("compress_ratio"),
+            "kv_len": kv_len,
+            "extra_len": extra_len,
+            "page": shape.get("page", 64),
+            "extra_page": shape.get("extra_page", 64),
+            self._metric: bench_result,
+        }
+
+
 class UnifiedAttnKernelHandler(KernelHandler):
     """Handler for unified attention benchmarks (bench_unified_attention.py)."""
 
@@ -653,6 +743,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "rope", RopeKernelHandler),
     (lambda k: k == "mha", MhaKernelHandler),
     (lambda k: k == "mla", MlaKernelHandler),
+    (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),
 ]
 
@@ -855,6 +946,14 @@ def run_benchmarks(
                     f"Skipping mla for model '{model}': "
                     "bench_mla_decode.py has no config for this model."
                 )
+                continue
+
+            # The v4_a8w8 provider supports gfx1250 only.
+            if kernel == "sparse_mqa" and arch_info.get_arch() not in (
+                "gfx1250",
+                "gfx1250-strict",
+            ):
+                print(f"{kernel} runs on gfx1250 only. Skipping {kernel}.")
                 continue
 
             # MLA only reports time (ms)

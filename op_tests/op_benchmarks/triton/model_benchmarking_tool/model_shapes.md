@@ -110,6 +110,33 @@ count reported by the benchmark against `hq`.
 | `block_size`     | int         | Optional. KV cache block size. Omit the key to use `DEFAULT_BLOCK_SIZE` from `bench_unified_attention.py`. |
 | `sliding_window` | int \| null | Optional. Sliding-window size for unified attention; omit when not used.                                   |
 
+### Sparse MQA decode (`sparse_mqa`)
+
+| Field            | Type | Description                                                                        |
+|------------------|------|------------------------------------------------------------------------------------|
+| `hq`             | int  | Total number of query heads. The tool divides this value by TP.                    |
+| `hkv`            | int  | Number of key/value heads.                                                         |
+| `dqk`            | int  | Query/key head dimension.                                                          |
+| `dv`             | int  | Value head dimension.                                                              |
+| `kv_len`         | int  | Number of keys in the main sliding-window cache.                                   |
+| `extra_len`      | int  | Number of keys in the compressed cache. With `compress_ratio`, optional top-k cap. |
+| `compress_ratio` | int  |  Optional. Context length divided by compressed keys.                              |
+| `page`           | int  | Optional. Page size of the main cache. The default is 64.                          |
+| `extra_page`     | int  | Optional. Page size of the compressed cache. The default is 64.                    |
+
+The tool runs `sparse_mqa` on gfx1250 only. Other architectures are skipped.
+
+The sparse MQA benchmark uses `batch_size` as decode token concurrency.
+A shape without `compress_ratio` has fixed key counts, so the tool runs
+only the first requested `seq_len` value for it.
+
+A shape with `compress_ratio` follows `seq_len`. The tool uses
+`min(seq_len, kv_len)` window keys and `min(seq_len // compress_ratio,
+extra_len)` compressed keys. Without `extra_len`, there is no cap.
+
+The benchmark runs one shared KV head with one head dimension, so the tool
+skips shapes with `hkv` other than 1 or `dv` other than `dqk`.
+
 ## Example
 
 ```json
