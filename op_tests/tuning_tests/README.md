@@ -31,7 +31,7 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_tune_pipeline.py` | 2 | Yes | End-to-end: run each tuner on small shapes (mp=1 + mp=default), verify output CSV; `--compare --update_improved`; `AITER_ONLINE_TUNE` e2e |
 | `test_acceptance.py` | 1 | No | `aiter.utility.acceptance`: the per-element bound. Correct emulated kernels pass. The six must-catch faults (zeroed row, dropped K slice, block x1.5, 2% scale error, bf16 accumulator over K, one element x1.1) are rejected at count 0. The limit of a nonzero count. NaN and inf. The verdict fields and the `err_ratio` mapping. The `acceptance_check` command. The FlyDSL declarations: an unmeasured kernel raises, and every FlyDSL policy is in a table |
 | `test_asm_splitk_guard.py` | 1 | No | `GemmTuner.asm_gemm_all_solutions` SplitK semaphore grid guard |
-| `test_run_config.py` | 2 | Yes | Run --run_config on ALL existing tuned CSVs (configs + model_configs) |
+| `test_run_config.py` | 2 | Yes | Run --run_config on the existing tuned CSVs (configs + model_configs). `test_csrc_bf16` runs a fixed-seed sample of 3 rows per backend. `TUNE_TEST_FULL=1` runs every row. The sample helper has CPU tests. |
 
 ## CI coverage
 

@@ -409,11 +409,16 @@ class TestTunerCommonRunConfig(_StubFamily):
                 tuner.verify_dispatch({"m": 128}, config_file, args)
         # The tuner's own file stands in for the default table and is merged;
         # a model_configs file is not merged with itself; a file the user
-        # set is verified as given, as serving would read it.
-        self.assertEqual(
-            [c.kwargs["config_file"] for c in spawn.call_args_list],
-            [os.pathsep.join([candidate, str(merged)]), str(merged), candidate],
+        # set is verified as given, as serving would read it. The probe reads
+        # copies of the model_configs tables and never the tables themselves.
+        first, second, third = (
+            c.kwargs["config_file"].split(os.pathsep) for c in spawn.call_args_list
         )
+        self.assertEqual(first[0], candidate)
+        self.assertEqual([Path(p).name for p in first[1:]], [merged.name])
+        self.assertEqual([Path(p).name for p in second], [merged.name])
+        self.assertEqual(third, [candidate])
+        self.assertFalse({str(merged)} & set(first + second))
 
     def test_only_a_table_the_tuner_times_itself_is_merged(self):
         tuner = self.make_tuner()
@@ -494,7 +499,111 @@ class TestTunerCommonRunConfig(_StubFamily):
         tuner._substituted_config = candidate
         with mock.patch.object(core, "AITER_ROOT_DIR", self.root):
             merged = tuner._with_model_configs(candidate)
-        self.assertEqual(merged, os.pathsep.join([candidate, str(second)]))
+        head, copy = merged.split(os.pathsep)
+        self.assertEqual(head, candidate)
+        self.assertNotEqual(copy, str(second))
+        self.assertEqual(Path(copy).name, second.name)
+        self.assertEqual(Path(copy).read_text(), second.read_text())
+        tuner._drop_probe_copies()
+        self.assertFalse(Path(copy).exists())
+
+    def make_model_configs(self):
+        model_configs = Path(self.root, "aiter", "configs", "model_configs")
+        model_configs.mkdir(parents=True)
+        tables = {}
+        for name in ("a_stub_tuned.csv", "b_stub_tuned.csv"):
+            tables[name] = model_configs / name
+            tables[name].write_text(f"m,backend\n128,{name[0]}\n")
+        return tables
+
+    def test_a_compare_probe_never_lists_the_output_table(self):
+        from aiter.jit import core
+
+        tuner = self.make_tuner()
+        tuner.table_name = lambda: "stub_tuned"
+        tables = self.make_model_configs()
+        output = tables["a_stub_tuned.csv"]
+        candidate = self.config("triton")
+        tuner._replaced_table = str(output)
+        tuner._substituted_config = candidate
+        with mock.patch.object(core, "AITER_ROOT_DIR", self.root):
+            listed = tuner._with_model_configs(candidate).split(os.pathsep)
+        sources = {str(path) for path in tables.values()}
+        self.assertEqual(len(listed), 2)
+        self.assertEqual(listed[0], candidate)
+        self.assertEqual(Path(listed[1]).name, "b_stub_tuned.csv")
+        self.assertFalse(sources & set(listed))
+
+    def test_a_probe_cleanup_never_rewrites_a_source_table(self):
+        from aiter.jit import core
+
+        tuner = self.make_tuner()
+        tuner.table_name = lambda: "stub_tuned"
+        tables = self.make_model_configs()
+        before = {name: path.read_text() for name, path in tables.items()}
+        output = tables["a_stub_tuned.csv"]
+        tuner._replaced_table = str(output)
+        tuner._substituted_config = str(output)
+        with mock.patch.object(core, "AITER_ROOT_DIR", self.root):
+            listed = tuner._with_model_configs(str(output)).split(os.pathsep)
+        sources = {str(path) for path in tables.values()}
+        self.assertEqual([Path(p).name for p in listed], list(tables))
+        self.assertFalse(sources & set(listed))
+        for path in listed:
+            Path(path).write_text("m,backend\n")
+        self.assertEqual({n: p.read_text() for n, p in tables.items()}, before)
+
+    def test_compare_exits_one_when_the_post_tune_probe_fails(self):
+        import pandas as pd
+
+        failed = [{"shape": "s", "status": "error: failed: duplicate shape"}]
+        passed = [{"shape": "s", "status": "ok"}]
+        for post_tune, code in ((passed, None), (failed, 1)):
+            tuner = self.make_tuner()
+            args = argparse.Namespace(
+                run_config=False,
+                compare=True,
+                tune_file="stub.csv",
+                verbose=False,
+                batch=10,
+                min_improvement_pct=1.0,
+                update_improved=False,
+                sort=False,
+                all=False,
+            )
+            with (
+                self.subTest(post_tune=post_tune),
+                mock.patch.object(tuner, "pre_process"),
+                mock.patch.object(tuner, "get_out_file", return_value="stub.csv"),
+                mock.patch.object(tuner, "_init_compare_report", return_value=None),
+                mock.patch.object(
+                    tuner, "_init_compare_candidate_file", return_value=None
+                ),
+                mock.patch.object(tuner, "_run_compare_benchmark", return_value=[]),
+                mock.patch.object(
+                    tuner, "_run_autoselect_benchmark", return_value=(None, None)
+                ),
+                mock.patch.object(tuner, "tune", return_value=[object()]),
+                mock.patch.object(tuner, "post_process", return_value=[object()]),
+                mock.patch.object(
+                    tuner, "_stamp_power_rows", side_effect=lambda r, a: r
+                ),
+                mock.patch.object(
+                    tuner,
+                    "_apply_compare_batch_results",
+                    return_value=(post_tune, pd.DataFrame()),
+                ),
+                mock.patch.object(tuner, "tune_summary"),
+                mock.patch.object(tuner, "_print_compare_summary"),
+                mock.patch("os.path.exists", return_value=False),
+            ):
+                tuner.untunedf = pd.DataFrame({"m": [128]})
+                if code is None:
+                    tuner._run_selected(args)
+                else:
+                    with self.assertRaises(SystemExit) as raised:
+                        tuner._run_selected(args)
+                    self.assertEqual(raised.exception.code, code)
 
     def test_the_result_line_counts_typed_statuses_and_lists_failed_rows(self):
         from aiter.utility import base_tuner
