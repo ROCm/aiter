@@ -1,4 +1,5 @@
 import argparse
+import gc
 import io
 import json
 import logging
@@ -14,6 +15,7 @@ from typing import TypeAlias
 
 import matplotlib.pyplot as plt
 import pandas as pd
+import torch
 from triton.runtime.errors import OutOfResources
 
 from aiter.ops.triton.utils._triton import arch_info
@@ -193,6 +195,13 @@ class KernelHandler(ABC):
     def seq_lens_for(self, shape: ShapeDict, seq_lens: list[int]) -> list[int]:
         """Return the seq_lens to run for this shape."""
         return seq_lens
+
+    def release(self) -> None:
+        """Free state that a bench script keeps between calls.
+
+        Called once per (model, kernel), before release_gpu_memory().
+        """
+        return
 
     @abstractmethod
     def build_args(self) -> str:
@@ -653,6 +662,16 @@ def validate_result(value: float | str, handler: KernelHandler) -> float | str:
     return value
 
 
+def release_gpu_memory() -> None:
+    """Free GPU memory that one kernel left behind.
+
+    Caches in bench scripts are not freed here. Use KernelHandler.release().
+    """
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+
 def call_function(
     bench_fn: Callable[[list[str]], None], handler: KernelHandler
 ) -> float | str:
@@ -805,24 +824,30 @@ def run_benchmarks(
 
             handler.set_run(model, kernel, run_metric, gemm_layout, mha_layout, TP)
             tp_shapes = handler.get_tp_shapes(shapes)
-            for shape in tp_shapes:
-                reason = handler.unsupported_reason(shape)
-                if reason is not None:
-                    print(f"Skipping {kernel} for model '{model}': {reason}.")
-                    continue
-                for batch_size in batch_sizes:
-                    for seq_len in handler.seq_lens_for(shape, seq_lens):
-                        handler.set_iteration(shape, batch_size, seq_len)
-                        reason = handler.iteration_unsupported_reason()
-                        if reason is not None:
-                            print(
-                                f"Skipping {kernel} for model '{model}' at "
-                                f"batch_size={batch_size} seq_len={seq_len}: "
-                                f"{reason}."
-                            )
-                            continue
-                        bench_result = call_function(bench_fn, handler)
-                        results.append(handler.build_result_row(bench_result))
+            try:
+                for shape in tp_shapes:
+                    reason = handler.unsupported_reason(shape)
+                    if reason is not None:
+                        print(f"Skipping {kernel} for model '{model}': {reason}.")
+                        continue
+                    for batch_size in batch_sizes:
+                        for seq_len in handler.seq_lens_for(shape, seq_lens):
+                            handler.set_iteration(shape, batch_size, seq_len)
+                            reason = handler.iteration_unsupported_reason()
+                            if reason is not None:
+                                print(
+                                    f"Skipping {kernel} for model '{model}' at "
+                                    f"batch_size={batch_size} seq_len={seq_len}: "
+                                    f"{reason}."
+                                )
+                                continue
+                            bench_result = call_function(bench_fn, handler)
+                            results.append(handler.build_result_row(bench_result))
+            finally:
+                # Once per (model, kernel), not per call: a collection and a
+                # cache flush after every shape slow a long sweep down.
+                handler.release()
+                release_gpu_memory()
     return results
 
 
