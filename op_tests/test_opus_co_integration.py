@@ -854,7 +854,9 @@ def test_gfx950_mxfp8_shipped_co_images_match_build_info():
     # The .co images in the tree are the ones build_info.json records (rebuild both with
     # the command in gen_co/README.md; the build is reproducible bit for bit), one per
     # declared kid, without register spills or scratch.
-    image_dir = Path(GFX950_MXFP8_CO_KERNELS_JSON).parent / "gfx950" / "a8w8_blockscale"
+    image_dir = (
+        Path(GFX950_MXFP8_CO_KERNELS_JSON).parent / "gfx950" / "a8w8_blockscale_mxfp8"
+    )
     build_info = json.loads((image_dir / "build_info.json").read_text())
     declared = {
         kid: entry["symbol"] for kid, entry in gfx950_mxfp8_co_kernels_declared.items()
