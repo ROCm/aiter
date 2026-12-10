@@ -77,7 +77,8 @@ def _ce_local_softmax_stats_kernel(
         )
         blk_max = tl.max(blk)
         m_new = tl.maximum(m, blk_max)
-        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(blk - m_new))
+        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+        d = d * tl.exp(m - m_safe) + tl.sum(tl.exp(blk - m_safe))
         m = m_new
 
     tl.store(m_d_Xy_ptr + base, m)
