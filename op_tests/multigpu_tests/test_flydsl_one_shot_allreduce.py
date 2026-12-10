@@ -525,6 +525,7 @@ def _init_dist(rank: int, tp: int, init_method: str, stock: bool):
     ``CustomAllreduce`` is built only if *stock* is set: its IPC pool is
     large, and only the bench scenario runs its kernels.
     """
+    _check_shared_tp_flags(stock=stock)
     # This test builds its own FlyDSL engine. The dispatcher must not build a
     # second one into ``CustomAllreduce``, which would then send the ``cdr``
     # payloads to FlyDSL.
@@ -1124,6 +1125,26 @@ def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> 
 # world size. True inside such a worker: ``_teardown`` then keeps the groups.
 _PERSISTENT = False
 
+# The ``_init_dist`` flags of the first job in a shared worker. That job builds
+# the TP group and later jobs reuse it as built, so one that asked for other
+# flags would silently run without what they build.
+_SHARED_TP_FLAGS = None
+
+
+def _check_shared_tp_flags(**flags) -> None:
+    """In a shared worker, raise if *flags* differ from those its TP group was
+    built with. A fresh spawn builds its own group, so any flags go there."""
+    global _SHARED_TP_FLAGS
+    if not _PERSISTENT:
+        return
+    if _SHARED_TP_FLAGS is None:
+        _SHARED_TP_FLAGS = flags
+    elif flags != _SHARED_TP_FLAGS:
+        raise RuntimeError(
+            f"this shared worker's TP group was built with {_SHARED_TP_FLAGS}, "
+            f"not {flags}: run the job in a fresh spawn"
+        )
+
 
 def _shared_setup(rank: int, tp: int, init_method: str) -> None:
     """Join a gloo world once: the fused jobs' ``WORLD``. The jobs that go
@@ -1138,11 +1159,18 @@ def _shared_setup(rank: int, tp: int, init_method: str) -> None:
     _PERSISTENT = True
 
 
+def _shared_teardown(rank: int, tp: int) -> None:
+    destroy_model_parallel()
+    destroy_distributed_environment()
+
+
 def _shared(world_size: int, fn, kwds: dict, timeout, env_extra=None) -> list:
-    init_method = get_distributed_init_method(get_ip(), get_open_port())
-    return fab.rank_server(world_size, _shared_setup, init_method).run(
-        fn, kwds, _spawn_timeout(timeout), env_extra
-    )
+    return fab.rank_server(
+        world_size,
+        _shared_setup,
+        _shared_teardown,
+        lambda: get_distributed_init_method(get_ip(), get_open_port()),
+    ).run(fn, kwds, _spawn_timeout(timeout), env_extra)
 
 
 # ``fused_capture_ready`` asserts that a capture after a one-rung warmup loads and
@@ -3872,6 +3900,7 @@ def main():
             _verify(args, tps, dts, configs, given, link)
         if args.operation in (None, "ar_rmsnorm"):
             _verify_fused(tps, args.extended)
+    _FAILURES.extend(fab.close_rank_servers())
 
     if _FAILURES:
         raise SystemExit(

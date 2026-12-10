@@ -759,6 +759,7 @@ def _init_dist(rank: int, tp: int, init_method: str, hip: bool, custom=False):
     only if *custom* is: their IPC buffers are large, and only the bench
     scenario runs their kernels (the latter only for ``ar_rmsnorm``).
     """
+    _check_shared_tp_flags(hip=hip, custom=custom)
     # This test builds its own FlyDSL engines. The dispatcher must not build
     # more into ``QuickAllReduce``, which would then send the HIP kernel's
     # payloads to FlyDSL.
@@ -1308,6 +1309,26 @@ def _capture_first_rank(rank: int, tp: int, init_method: str) -> dict:
 _PERSISTENT = False
 _SHARED_GLOO = None
 
+# The ``_init_dist`` flags of the first job in a shared worker. That job builds
+# the TP group and later jobs reuse it as built, so one that asked for other
+# flags would silently run without what they build.
+_SHARED_TP_FLAGS = None
+
+
+def _check_shared_tp_flags(**flags) -> None:
+    """In a shared worker, raise if *flags* differ from those its TP group was
+    built with. A fresh spawn builds its own group, so any flags go there."""
+    global _SHARED_TP_FLAGS
+    if not _PERSISTENT:
+        return
+    if _SHARED_TP_FLAGS is None:
+        _SHARED_TP_FLAGS = flags
+    elif flags != _SHARED_TP_FLAGS:
+        raise RuntimeError(
+            f"this shared worker's TP group was built with {_SHARED_TP_FLAGS}, "
+            f"not {flags}: run the job in a fresh spawn"
+        )
+
 
 def _shared_setup(rank: int, tp: int, init_method: str) -> None:
     """Join the world the way the engine-only workers do: NCCL as the default
@@ -1326,6 +1347,11 @@ def _shared_setup(rank: int, tp: int, init_method: str) -> None:
     )
     _SHARED_GLOO = dist.new_group(backend="gloo")
     _PERSISTENT = True
+
+
+def _shared_teardown(rank: int, tp: int) -> None:
+    destroy_model_parallel()
+    destroy_distributed_environment()
 
 
 def _join_world(rank: int, tp: int, init_method: str, device):
@@ -1352,10 +1378,12 @@ def _leave_world() -> None:
 
 
 def _shared(world_size: int, fn, kwds: dict, timeout: float) -> list:
-    init_method = get_distributed_init_method(get_ip(), get_open_port())
-    return fab.rank_server(world_size, _shared_setup, init_method).run(
-        fn, kwds, timeout
-    )
+    return fab.rank_server(
+        world_size,
+        _shared_setup,
+        _shared_teardown,
+        lambda: get_distributed_init_method(get_ip(), get_open_port()),
+    ).run(fn, kwds, timeout)
 
 
 def _spawn(target, world_size: int, **kwds) -> list:
@@ -4983,6 +5011,7 @@ def main():
             _verify(args, tps, algos, dts, link)
         if args.operation in (None, "ar_rmsnorm"):
             _verify_fused(tps, algos, args.extended)
+    _FAILURES.extend(fab.close_rank_servers())
 
     if _FAILURES:
         raise SystemExit(
