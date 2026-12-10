@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import functools
 import os
 import random
 import sys
@@ -22,8 +23,56 @@ from aiter.ops.triton.utils.shuffle import shuffle_scale_batched, shuffle_weight
 from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_unified_attention_config,
+    has_unified_attention_config,
 )
 from aiter.test_common import checkAllclose
+
+# The gfx1250 Triton decode launch comes from the tuned tables: the attn_decode_2h
+# producer and the attn_3d launch keys in _DECODE_STEER_KEYS. Tests steer them per call
+# by overriding what the tables say; None keeps the table's own value.
+_DECODE_STEER_KEYS = {}
+_DECODE_STEER = {"two_heads": None, **{n: None for n in _DECODE_STEER_KEYS.values()}}
+
+
+def _steer_decode(monkeypatch, **choices):
+    import aiter.ops.triton.attention.unified_attention as ua
+
+    for name, value in choices.items():
+        assert name in _DECODE_STEER, name
+        monkeypatch.setitem(_DECODE_STEER, name, value)
+
+    def has_config(op, backend="triton", arch=None):
+        if op == "attn_decode_2h" and _DECODE_STEER["two_heads"] is not None:
+            return _DECODE_STEER["two_heads"]
+        return has_unified_attention_config(op, backend=backend, arch=arch)
+
+    def config(op, params, backend="triton", arch=None):
+        c = get_unified_attention_config(op, params, backend=backend, arch=arch)
+        if op == "attn_3d" and backend == "triton":
+            for key, name in _DECODE_STEER_KEYS.items():
+                if _DECODE_STEER[name] is not None:
+                    c[key] = _DECODE_STEER[name]
+        return c
+
+    monkeypatch.setattr(ua, "has_unified_attention_config", has_config)
+    monkeypatch.setattr(ua, "get_unified_attention_config", config)
+    if _DECODE_STEER["two_heads"] is not None:
+        # A steered producer choice holds whatever AITER_UA_DECODE_2H the process
+        # started with: the producer table captured the switch at import.
+        monkeypatch.setattr(
+            ua,
+            "_TRITON_SPLIT_DECODE_PRODUCERS",
+            tuple(
+                (sec, True if sec == "attn_decode_2h" else on, sup, launch)
+                for sec, on, sup, launch in ua._TRITON_SPLIT_DECODE_PRODUCERS
+            ),
+        )
+
+
+from op_tests.triton_tests.attention.mha_test_utils import (
+    assert_steered_parity,
+    paged_decode_case,
+)
 from op_tests.triton_tests.quant.test_quant_mxfp4 import (
     torch_dynamic_mxfp4_quant,
 )
@@ -468,6 +517,49 @@ def ref_paged_attn(
         out = out / output_scale
 
     return out.to(out_dtype)
+
+
+@pytest.mark.parametrize("num_heads", [(32, 4), (64, 8)])
+@pytest.mark.parametrize(
+    "batch_size, max_kv_len",
+    [(8, 65537), (8, 1025), (44, 4097), (168, 513), (168, 33000)],
+)
+@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.parametrize("q_fp8", [False, True])
+@torch.inference_mode()
+def test_unified_attn_decode_two_heads(
+    num_heads, batch_size, max_kv_len, use_sinks, q_fp8, monkeypatch
+):
+    """attn_decode_2h: the two-KV-heads producer matches the default 3D decode."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    case = paged_decode_case(
+        generate_data, num_heads, batch_size, max_kv_len, q_fp8, use_sinks
+    )
+    assert_steered_parity(
+        case,
+        unified_attention,
+        functools.partial(_steer_decode, monkeypatch),
+        reference={"two_heads": False},
+        candidate={"two_heads": True},
+    )
+
+
+@pytest.mark.parametrize("q_fp8", [False, True])
+@torch.inference_mode()
+def test_unified_attn_decode_two_heads_long_context(q_fp8, monkeypatch):
+    """attn_decode_2h at a 512K-token context (max_seqlen_k 524289, many tiles per
+    segment): still the 3D decode's bits."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    case = paged_decode_case(generate_data, (32, 4), 2, 524289, q_fp8, use_sinks=True)
+    assert_steered_parity(
+        case,
+        unified_attention,
+        functools.partial(_steer_decode, monkeypatch),
+        reference={"two_heads": False},
+        candidate={"two_heads": True},
+    )
 
 
 @pytest.mark.parametrize(

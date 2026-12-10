@@ -56,7 +56,7 @@ from aiter.ops.triton.utils.config_utils import (
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 _CONFIG_NAME = "UNIFIED-ATTENTION"
-_OPS = ("attn_2d", "attn_3d", "reduce", "kv_split")
+_OPS = ("attn_2d", "attn_3d", "reduce", "kv_split", "attn_decode_2h")
 
 # Groups of RDNA GPUs have similar hardware. Use the same config file until further investigation shows they diverge.
 _ARCH_ALIAS = {
@@ -366,6 +366,24 @@ def _load(op: str, backend, arch: str | None) -> tuple:
     return config[op], axes, cfg_dir
 
 
+@functools.lru_cache(maxsize=64)
+def has_unified_attention_config(
+    op: str, backend: str = "triton", arch: str | None = None
+) -> bool:
+    """Return True if the arch's DEFAULT.json has a section for op.
+
+    A producer with its own table (attn_decode_2h) is taken only on an arch that
+    ships that table, so opting an arch in or out is a config change, not a code one.
+    """
+    if arch is None:
+        arch = arch_info.get_arch()
+    cfg_dir = resolve_config_dir(
+        "attention", _CONFIG_NAME, backend=backend, arch=_ARCH_ALIAS.get(arch, arch)
+    )
+    config = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
+    return config is not None and op in config
+
+
 @functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
 def _get_unified_attention_config_cached(
     op: str,
@@ -416,7 +434,7 @@ def get_unified_attention_config(
     """Load the config for one op.
 
     Args:
-        op: attn_2d | attn_3d | reduce | kv_split.
+        op: attn_2d | attn_3d | reduce | kv_split | attn_decode_2h.
         params: the _UAParams for this call; every axis is read from it.
         backend: "triton" or "gluon". The two take disjoint config
             params, so a config from the wrong backend is not usable.
