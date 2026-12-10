@@ -76,6 +76,64 @@ def test_whole_graph_launches_are_compared_without_a_stage1_record(monkeypatch):
     assert not problems
 
 
+def test_the_executors_whole_graph_recording_compares_equal_to_legacys(monkeypatch):
+    """v2 runs and records its whole-graph launch under `hooks.run_on_v2`; legacy records
+    `partial(full_impl, request)`. The comparison sees through the marker, and the
+    recorded launch keeps it when a benchmark replays it."""
+    import dataclasses
+    from types import SimpleNamespace
+
+    import torch
+    from moe_dispatch.differential import compare_launches
+
+    import aiter.fused_moe_registry as registry
+    from aiter.moev2 import hooks
+    from aiter.moev2.execute import executor
+
+    on_v2 = []
+
+    def whole_graph(request, config):
+        on_v2.append(hooks.on_v2())
+        return request.hidden_states
+
+    monkeypatch.setitem(registry._IMPLEMENTATIONS, "differential_test", whole_graph)
+    impl = registry.resolve_fused_moe_impl(
+        registry.make_fused_moe_impl_kernel_name("differential_test", "unit_config")
+    )
+
+    class Call(dict):
+        activation = quant_type = gate_mode = None
+        dtype = torch.bfloat16
+
+        def __missing__(self, key):
+            return None
+
+    call = Call(
+        hidden_states=torch.ones(1, 2),
+        w1=torch.ones(1, 2, 2),
+        w2=torch.ones(1, 2, 2),
+        topk_weight=torch.ones(1, 1),
+        topk_ids=torch.zeros(1, 1, dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(full_impl=impl, ksplit=0)
+    with hooks.set_kernel_bench_callable() as v2:
+        executor.run_whole_graph(call, metadata, None, None)
+    (_, launch), request = v2[0], v2[0][1].args[1]
+    launch()
+    assert on_v2 == [True, True] and not hooks.on_v2()
+    legacy_request = dataclasses.replace(
+        request,
+        **{
+            f.name: getattr(request, f.name).clone()
+            for f in dataclasses.fields(request)
+            if isinstance(getattr(request, f.name), torch.Tensor)
+        },
+    )
+    legacy = [("whole_graph", partial(impl, legacy_request))]
+    out = torch.empty(1, 2)
+    assert not compare_launches(legacy, v2, call, out, out)
+
+
 def test_whole_graph_gpu_case_only_runs_on_its_tuned_architecture():
     from moe_dispatch import gpu_differential
 
