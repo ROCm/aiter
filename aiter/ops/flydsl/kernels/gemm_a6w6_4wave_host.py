@@ -30,7 +30,9 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.jit.utils.chip_info import get_cdna4_num_xcds
-from aiter.ops.flydsl.kernels.communication_ops_utils import spin_until_ge_i32_system
+from aiter.ops.flydsl.kernels.communication_ops_utils import (
+    spin_until_reached_i32_system,
+)
 from aiter.ops.flydsl.kernels.gemm_a6w6_4wave import (
     B_OFFSET,
     BLOCK_K,
@@ -86,11 +88,11 @@ def _wait_all_slices(w, me, flags, target, wave_id):
     if wave_id == fx.Int32(0):
         for c in range_constexpr(w):
             if fx.Int32(c) != fx.Int32(me):
-                spin_until_ge_i32_system(
+                spin_until_reached_i32_system(
                     flags + fx.Int64(c) * fx.Int64(4), fx.Int32(target), acquire=False
                 )
         last = (fx.Int32(me) == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
-        spin_until_ge_i32_system(
+        spin_until_reached_i32_system(
             flags + fx.Int64(last) * fx.Int64(4), fx.Int32(target), acquire=True
         )
     fx.barrier()
@@ -108,7 +110,7 @@ def _wait_a_slice(t, k1, w, me, flags, target, block, block0):
         if t % fx.Int32(k1) == fx.Int32(0):
             c = t // fx.Int32(k1)
             if c % fx.Int32(w) != fx.Int32(me):
-                spin_until_ge_i32_system(
+                spin_until_reached_i32_system(
                     flags + fx.Int64(c) * fx.Int64(4), fx.Int32(target), acquire=True
                 )
 
@@ -179,9 +181,11 @@ def compile_a6w6_host_4w(
 
     ``k_wait`` = W > 0 makes the GEMM a consumer of its A (one projection, persistent):
     before it loads the first K tile of slice c (K tile c * K1), every wave of a workgroup's
-    first block waits until the Int32 flag at ``flags + 4 c`` is at least ``target``, unless
-    ``c % W == me`` (this rank's own slice, written on its stream before the launch). The flags are system-scope words a producer (an SDMA engine) sets,
-    monotonic across calls. Launch with ``launch(..., flags, target, me, c_m, c_n, stream)``.
+    first block waits until the Int32 flag at ``flags + 4 c`` reaches ``target``, unless
+    ``c % W == me`` (this rank's own slice, written on its stream before the launch). The
+    flags are system-scope words a producer sets once the slice has landed, monotonic
+    across calls; the wait compares their difference to ``target``, so they may wrap at
+    2**32. Launch with ``launch(..., flags, target, me, c_m, c_n, stream)``.
 
     ``out_a`` (one projection) also stores the output as the next A6W6 GEMM's MXFP6 A, bit
     for bit ``quant_mxfp6_gemm`` of the BF16 output (``mxfp6_a_store``), at two zeroed
