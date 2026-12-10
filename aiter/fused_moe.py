@@ -1426,58 +1426,58 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
+    def _lookup_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        return (resolve or get_2stage_cfgs)(
+            get_padded_M(config_M),
+            model_dim,
+            inter_dim,
+            E,
+            config_topk,
+            dtype,
+            q_dtype_a,
+            q_dtype_w,
+            quant_type,
+            isG1U1,
+            activation,
+            doweight_stage1,
+            hidden_pad,
+            intermediate_pad,
+            isShuffled,
+            gate_mode,
+            is_ep=expert_mask is not None,
+            has_stage1_bias=bias1 is not None,
+            has_stage2_bias=bias2 is not None,
+            situ_beta=config_situ_beta,
+            situ_linear_beta=config_situ_linear_beta,
+            swiglu_limit=swiglu_limit,
+            opus_weights_shuffled=getattr(w1, "is_shuffled", False)
+            and getattr(w2, "is_shuffled", False),
+            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+            config_file=_metadata_config_file,
+            _disable_inline_sort=disable_inline_sort,
+            _exclude_mxmoe=exclude_mxmoe,
+            q_dtype_a2=quant_dtype_a2,
+            input_dtype=hidden_states.dtype,
+            has_stage2_scatter=stage2_scatter is not None,
+            has_activation_scales=a1_scale is not None or a2_scale is not None,
+            _has_input_activation_scales=a1_scale is not None,
+            has_num_local_tokens=num_local_tokens is not None,
+            has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
+            block_size_M=block_size_M,
+        )
+
     def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
-        # A loop, not a recursive call: a closure naming itself is a reference
-        # cycle, which keeps this call's tensors alive until the next gc pass.
-        while True:
-            metadata = (resolve or get_2stage_cfgs)(
-                get_padded_M(config_M),
-                model_dim,
-                inter_dim,
-                E,
-                config_topk,
-                dtype,
-                q_dtype_a,
-                q_dtype_w,
-                quant_type,
-                isG1U1,
-                activation,
-                doweight_stage1,
-                hidden_pad,
-                intermediate_pad,
-                isShuffled,
-                gate_mode,
-                is_ep=expert_mask is not None,
-                has_stage1_bias=bias1 is not None,
-                has_stage2_bias=bias2 is not None,
-                situ_beta=config_situ_beta,
-                situ_linear_beta=config_situ_linear_beta,
-                swiglu_limit=swiglu_limit,
-                opus_weights_shuffled=getattr(w1, "is_shuffled", False)
-                and getattr(w2, "is_shuffled", False),
-                gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-                config_file=_metadata_config_file,
-                _disable_inline_sort=disable_inline_sort,
-                _exclude_mxmoe=exclude_mxmoe,
-                q_dtype_a2=quant_dtype_a2,
-                input_dtype=hidden_states.dtype,
-                has_stage2_scatter=stage2_scatter is not None,
-                has_activation_scales=a1_scale is not None or a2_scale is not None,
-                _has_input_activation_scales=a1_scale is not None,
-                has_num_local_tokens=num_local_tokens is not None,
-                has_global_scale=w1_global_scale is not None
-                or w2_global_scale is not None,
-                block_size_M=block_size_M,
-            )
-            if (
-                _stage2_override is None
-                or metadata.full_impl is None
-                or resolve is not None
-            ):
-                break
+        metadata = _lookup_metadata(disable_inline_sort, exclude_mxmoe, resolve)
+        if (
+            _stage2_override is not None
+            and metadata.full_impl is not None
+            and resolve is None
+        ):
             # A staged call cannot run a whole-MoE row: ask for the two-stage
             # config such a row gives it, if it has one.
-            resolve = _staged_2stage_cfgs
+            metadata = _lookup_metadata(
+                disable_inline_sort, exclude_mxmoe, _staged_2stage_cfgs
+            )
         return (
             metadata if _metadata_transform is None else _metadata_transform(metadata)
         )
@@ -3602,7 +3602,11 @@ def get_2stage_cfgs(
                 f"separated weight layout; gate_mode={gate_mode.value!r} "
                 "is not supported."
             )
-        _RELU2_SUPPORTED_QUANT_TYPES = (QuantType.No, QuantType.per_1x32)
+        _RELU2_SUPPORTED_QUANT_TYPES = (
+            QuantType.No,
+            QuantType.per_1x32,
+            QuantType.per_Tensor,
+        )
         if q_type not in _RELU2_SUPPORTED_QUANT_TYPES:
             raise NotImplementedError(
                 "ActivationType.Relu2 only supports q_type in "
@@ -3639,6 +3643,21 @@ def get_2stage_cfgs(
                     "ActivationType.Relu2 CK-Tile path (q_type=per_1x32, "
                     "q_dtype_w=fp4x2) has no validated kernel instance for this "
                     f"configuration: {', '.join(_unsupported_reasons)}."
+                )
+        elif q_type == QuantType.per_Tensor:
+            _gfx = get_gfx_runtime()
+            if _gfx != "gfx950":
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) is "
+                    f"only validated on gfx950; current arch={_gfx!r} has no "
+                    "validated ReLU2 per-tensor FP8 kernel instance."
+                )
+            if q_dtype_a != dtypes.fp8 or q_dtype_w != dtypes.fp8:
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) only "
+                    f"supports FP8 activations and weights; q_dtype_a={q_dtype_a!r}, "
+                    f"q_dtype_w={q_dtype_w!r} has no validated ReLU2 per-tensor "
+                    "kernel instance (e.g. INT8 is not covered)."
                 )
     # Configs are keyed on (gfx, cu_num, ...) so archs that share a cu_num
     # (e.g. gfx950 vs gfx1250, both report 256 CU) don't collide. Legacy CSVs
@@ -5460,6 +5479,11 @@ def fused_moe_2stages(
             if output is not None
             else torch.empty((token_num, model_dim), dtype=dtype, device=device)
         )
+    if token_num == 0:
+        # No tokens to route -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below.
+        return moe_out
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     config_situ_beta, config_situ_linear_beta, normalized_swiglu_limit = (
         _normalize_mxfp4_activation_params(activation, beta, linear_beta, swiglu_limit)
