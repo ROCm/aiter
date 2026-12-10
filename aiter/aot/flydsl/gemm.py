@@ -555,7 +555,9 @@ def _pieces(table: Table, job: dict) -> list[dict]:
     choices are not monotonic in M, so the two ends of the range would not
     bound them (``replay._bisect``). The wrapper names the M where the
     launcher changes; each piece between two of them is a job of its own,
-    replayed at its largest M."""
+    replayed at its largest M. The pieces below the row's own are sizes inside
+    its range (``inside_row``): the lookup pads only some of them up to the
+    row, so one that requests no kernel is no unreached row."""
     if table.caller not in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
         return [job]
     if job["gfx"] != "gfx950" or job["m_low"] >= job["m"]:
@@ -566,7 +568,7 @@ def _pieces(table: Table, job: dict) -> list[dict]:
     for change in launcher_changes(
         job["kernel_name"], job["n"], job["k"], job["m_low"], job["m"]
     ):
-        pieces.append({**job, "m_low": low, "m": change - 1})
+        pieces.append({**job, "m_low": low, "m": change - 1, "inside_row": True})
         low = change
     return [*pieces, {**job, "m_low": low}]
 
