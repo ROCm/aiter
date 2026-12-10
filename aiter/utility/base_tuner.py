@@ -972,6 +972,11 @@ class TunerCommon:
     # have a row, and removes a row auto-select beats.
     COMPARE_AUTOSELECT: ClassVar[bool] = False
     _substituted_config: str | None = None
+    # The tuned table that ``_substituted_config`` stands in for in a compare
+    # run: the ``-o`` table. A probe must not read it next to its own copy.
+    _replaced_table: str | None = None
+    _probe_copy_dir: str | None = None
+    _probe_copies: dict[str, str] | None = None
 
     def lookup_key(self, row) -> tuple:
         """The key a tuned row is found by. Override to canonicalize."""
@@ -1036,18 +1041,55 @@ class TunerCommon:
         default = self.get_arg_defaults().get("tune_file", "")
         return os.path.splitext(os.path.basename(default))[0]
 
+    def _probe_copy(self, path):
+        """A temporary copy of ``path``. The loader rewrites a source file to
+        remove duplicate shapes. A probe reads copies, so it cannot change a
+        source table."""
+        if self._probe_copies is None:
+            self._probe_copies = {}
+        key = os.path.realpath(path)
+        if key not in self._probe_copies:
+            if self._probe_copy_dir is None:
+                self._probe_copy_dir = tempfile.mkdtemp(prefix="aiter-probe-")
+            copy = os.path.join(self._probe_copy_dir, os.path.basename(path))
+            shutil.copyfile(path, copy)
+            self._probe_copies[key] = copy
+        return self._probe_copies[key]
+
+    def _drop_probe_copies(self):
+        if self._probe_copy_dir is not None:
+            shutil.rmtree(self._probe_copy_dir, ignore_errors=True)
+        self._probe_copy_dir = None
+        self._probe_copies = None
+
     def _with_model_configs(self, config_file):
         """``config_file`` plus the model_configs CSVs serving merges with the
         family's default table, so a duplicate shape fails here as it would
         there. Only a table the tuner wrote and times itself stands in for the
         default table; a file the user names, in the config variable or with
-        ``--run_config``, is read as given, as serving reads it."""
+        ``--run_config``, is read as given, as serving reads it.
+
+        A compare run gives the probe copies of the source tables and never a
+        source table. The candidate replaces the ``-o`` table. The loader
+        removes duplicate shapes from the files it reads, so a copy takes that
+        cleanup and a source table never changes."""
         name = self.table_name()
         if not config_file or not name or config_file != self._substituted_config:
             return config_file
+        sources = {os.path.realpath(p): p for p in model_config_files(name)}
         own = os.path.realpath(config_file)
-        extra = [p for p in model_config_files(name) if os.path.realpath(p) != own]
-        return os.pathsep.join([config_file, *extra])
+        replaced = self._replaced_table and os.path.realpath(self._replaced_table)
+        extra = [
+            self._probe_copy(path)
+            for real, path in sources.items()
+            if real not in (own, replaced)
+        ]
+        head = (
+            self._probe_copy(config_file)
+            if own in sources or own == replaced
+            else config_file
+        )
+        return os.pathsep.join([head, *extra])
 
     def _live_hardware(self):
         return {
@@ -1175,6 +1217,7 @@ class TunerCommon:
     def _restore_config_env(self, env_name, old_val, old_rebuild=0):
         """Restore the config env var and AITER_REBUILD to original values."""
         self._substituted_config = None
+        self._drop_probe_copies()
         if env_name is None:
             return
         if old_val is None:
@@ -1208,6 +1251,14 @@ class TunerCommon:
         if not status:
             return "UNKNOWN", ""
         return status.upper(), ""
+
+    def _failed_rows(self, results) -> int:
+        """How many rows the table shows as ERROR or MISMATCH."""
+        return sum(
+            self._split_benchmark_status(result.get("status"))[0]
+            in ("ERROR", "MISMATCH")
+            for result in results
+        )
 
     def _report_run_config(self, results) -> int:
         """Print one ``RUN_CONFIG_RESULT {json}`` line and return how many rows
@@ -2067,6 +2118,7 @@ class TunerCommon:
 
         print(self.untunedf)
         output_file = self.get_out_file(args.tune_file)
+        self._replaced_table = output_file if getattr(args, "compare", False) else None
         if args.verbose:
             logger.info(f"args: {args}")
 
@@ -2245,6 +2297,13 @@ class TunerCommon:
             # counted as tuned.
             if tuning_status != "Finished":
                 logger.error(f"tuning {tuning_status.lower()}; exiting nonzero")
+                sys.exit(1)
+            failed = self._failed_rows(completed_post_tune_results)
+            if failed:
+                logger.error(
+                    f"--compare: the post-tune probe failed for {failed} of "
+                    f"{len(completed_post_tune_results)} rows; exiting nonzero"
+                )
                 sys.exit(1)
 
 
