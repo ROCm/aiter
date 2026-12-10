@@ -433,7 +433,8 @@ def test_unit_fresh_buckets(layout, quant):
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
-    "layout", ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2")
+    "layout",
+    ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2", "r1_v3_ep8"),
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
@@ -599,7 +600,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
-    "layout", ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2")
+    "layout",
+    ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2", "r1_v3_ep8"),
 )
 def test_large_m_small_calls_take_the_min_tokens_config(layout, quant):
     """A large-input call of fewer than LARGE_M_MIN_TOKENS rows launches the config of LARGE_M_MIN_TOKENS, one the
@@ -898,24 +900,33 @@ def test_ep8_h7168_fused_configs():
         cfg._fused_config.cache_clear()
 
 
-def test_kimi_k26_small_m_bucket_knobs():
-    """EP8 Kimi-K2.6's per-bucket small-input table (_K26_EP8_SMALL_KNOBS) sets rank-local knobs only, so every
-    bucket keeps the launch protocol (direct done, tok_done counters, BF16 head rows) of the EP8 V4.1-Flash tune
-    without its table, and the knobs it sets are the table's."""
+@pytest.mark.parametrize(
+    "name, shape, quant",
+    (
+        ("_K26_EP8_SMALL_KNOBS", KIMI_K26_SHAPE, "a8w4"),
+        ("_R1_EP8_SMALL_KNOBS", R1_V3_SHAPE, "a8w4"),
+        ("_R1_EP8_SMALL_KNOBS", R1_V3_SHAPE, "a4w4"),
+    ),
+)
+def test_ep8_h7168_small_m_bucket_knobs(name, shape, quant):
+    """The per-bucket small-input tables of EP8 Kimi-K2.6 (_K26_EP8_SMALL_KNOBS) and R1 / V3 (_R1_EP8_SMALL_KNOBS)
+    set rank-local knobs only, so every bucket keeps the launch protocol (direct done, tok_done counters, BF16 head
+    rows) of the EP8 V4.1-Flash tune without its table, and the knobs it sets are the table's.
+    """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
     tuned = {
-        (mtpr, b): select_fused_config(b, mtpr, **KIMI_K26_SHAPE)
+        (mtpr, b): select_fused_config(b, mtpr, quant=quant, **shape)
         for mtpr in (256, 512)
         for b in FUSED_TOKEN_BUCKETS
         if b <= mtpr
     }
-    table = cfg._K26_EP8_SMALL_KNOBS
-    cfg._K26_EP8_SMALL_KNOBS = {}
+    table = getattr(cfg, name)
+    setattr(cfg, name, {})
     cfg._fused_config.cache_clear()
     try:
         for (mtpr, b), config in tuned.items():
-            plain = select_fused_config(b, mtpr, **KIMI_K26_SHAPE)
+            plain = select_fused_config(b, mtpr, quant=quant, **shape)
             assert config == cfg._with_bucket_knobs(plain, table.get(b)), (mtpr, b)
             for field in (
                 "direct_done",
@@ -927,7 +938,7 @@ def test_kimi_k26_small_m_bucket_knobs():
                     plain.fused_stage1, field
                 ), (mtpr, b, field)
     finally:
-        cfg._K26_EP8_SMALL_KNOBS = table
+        setattr(cfg, name, table)
         cfg._fused_config.cache_clear()
 
 
@@ -1789,12 +1800,13 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
     shape = _ROUTED_LAYOUTS[layout]
     world, epr = shape["world_size"], shape["experts_per_rank"]
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
+    topk, _ = _ROUTED_TOPK_CLAMP.get(layout, (6, 10.0))
     fused = {
         "world_size": world,
         "model_dim": model_dim,
         "inter_dim": inter_dim,
         "experts": world * epr,
-        "topk": 6,
+        "topk": topk,
         "max_tok_per_rank": mtpr,
     }
     fp8 = LargeMRuntime.payload_capacity(a_dtype="fp8", **fused)
@@ -1809,7 +1821,7 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
         config,
         model_dim=model_dim,
         inter_dim=inter_dim,
-        topk=6,
+        topk=topk,
         npes=world,
         mtpr=mtpr,
         experts_per_rank=epr,
@@ -1990,14 +2002,6 @@ _A4W4_FUSED_DIGESTS = {
 }
 
 
-# The A8W4 fused configs of EP8 DeepSeek-V3 (r1_v3_ep8), pinned the same way: R1 / V3 take tunes of other layouts
-# (the EP8 V4.1-Flash small-input tune, the hidden-7168 large-input tune), so a retune of those fails here too. Both
-# quants take one tune, so the digest equals the A4W4 one.
-_R1_V3_A8W4_FUSED_DIGEST = (
-    "abf931f945aa3b4d89b6c998026505d25b342da3eb70f7ae9fa408718a09bc95"
-)
-
-
 def _fused_digest_table(layout, quant):
     shape = _ROUTED_LAYOUTS[layout]
     table = {}
@@ -2021,10 +2025,11 @@ def test_a4w4_fused_configs_unchanged(layout):
     assert digest == _A4W4_FUSED_DIGESTS[layout], table
 
 
-def test_r1_v3_a8w4_fused_configs_unchanged():
-    table = _fused_digest_table("r1_v3_ep8", "a8w4")
-    digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
-    assert digest == _R1_V3_A8W4_FUSED_DIGEST, table
+def test_r1_v3_quants_take_one_tune():
+    """R1 (A4W4) and V3 (A8W4) take one tune, so the A4W4 digest pins both quants."""
+    assert _fused_digest_table("r1_v3_ep8", "a8w4") == _fused_digest_table(
+        "r1_v3_ep8", "a4w4"
+    )
 
 
 @pytest.mark.parametrize("mtpr", (1024, 16384))
@@ -2140,41 +2145,12 @@ def test_r1_v3_fused_layout():
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-def test_r1_v3_routed_calls_never_stage(quant):
-    """Every call of a routed EP8 R1 / V3 instance that passes max_tokens takes a fused route (as
-    test_routed_calls_never_stage), launching a large-input config its runtime builds.
-    """
-    for log2 in range(16):
-        mtpr = 1 << log2
-        plan = build_mega_moe_bundle_plan(
-            mtpr,
-            a_dtype="fp4" if quant == "a4w4" else "fp8",
-            small_m_mtprs=DEFAULT_SMALL_M_MTPRS,
-            large_m=mtpr in LARGE_M_MTPRS,
-            **R1_V3_SHAPE,
-        )
-        built = large_m_buckets(mtpr)
-        for max_tokens in range(0, mtpr + 1, max(1, mtpr // 64)):
-            route, _ = plan.route_for(max_tokens)
-            assert route != ROUTE_STAGED, (mtpr, max_tokens)
-            if route == ROUTE_LARGE_M:
-                bucket = nearest_token_bucket(
-                    max(max_tokens, LARGE_M_MIN_TOKENS), FUSED_TOKEN_BUCKETS
-                )
-                assert bucket in built, (mtpr, max_tokens)
-
-
-@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 def test_r1_v3_large_m_configs(quant):
-    """EP8 R1 / V3 large-input kernels (both quants) take the EP8 hidden-7168 tune with the xcd_n schedule at every
-    capacity, the 128-row GEMM2 units, K-half-major GEMM1 K-steps (khalf_pipe) and the leaner epilogues
-    (epi_lean bit 4, epi_vec), each bucket the config the capacity of 16384 launches there (MAX_MTPR_CLASS
-    included: with unit128 GEMM2 skip_pad fits there); every bucket of a capacity keeps the runtime knobs.
+    """EP8 R1 / V3 large-input kernels (both quants) send a token row to a destination once and take the 128-row
+    GEMM2 units, K-half-major GEMM1 K-steps (khalf_pipe) and the leaner epilogues (epi_lean bit 4, epi_vec) at every
+    capacity (MAX_MTPR_CLASS included: with unit128 GEMM2 skip_pad fits there).
     """
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
-
     for mtpr in LARGE_M_MTPRS:
-        capacity = select_fused_config(mtpr, mtpr, quant=quant, **R1_V3_SHAPE)
         for bucket in large_m_buckets(mtpr):
             config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
             assert config.fused_stage1.dedup_rows, (mtpr, bucket)
@@ -2183,11 +2159,6 @@ def test_r1_v3_large_m_configs(quant):
             assert k2.unit128_a_look == 1, (mtpr, bucket)
             assert config.fused_stage1.khalf_pipe, (mtpr, bucket)
             assert config.fused_stage1.epi_lean & 16 and k2.epi_vec, (mtpr, bucket)
-            assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
-            tuned = select_fused_config(
-                min(bucket, 16384), 16384, quant=quant, **R1_V3_SHAPE
-            )
-            assert config == tuned, (mtpr, bucket)
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
@@ -2211,37 +2182,3 @@ def test_r1_v3_small_m_hot_buckets(quant):
         )
         if pair:
             assert (k2.comb_hot_reducers, k2.early_k, k2.early_p) == (512, 2, 12)
-
-
-@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-def test_r1_v3_small_m_configs(quant):
-    """EP8 R1 / V3 small-input kernels take the EP8 V4.1-Flash tune (without its per-bucket table) with the R1
-    per-bucket knobs, which change no launch protocol knob: every bucket of a capacity keeps them.
-    """
-    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
-
-    for mtpr in DEFAULT_SMALL_M_MTPRS:
-        first = select_fused_config(1, mtpr, quant=quant, **R1_V3_SHAPE)
-        for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
-            config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
-            base = cfg._tune_v41_flash_ep8_small(
-                replace(
-                    config,
-                    stage1=cfg._small_m_stage1(
-                        bucket, cfg._small_m_block_m(bucket, 8), 1
-                    ),
-                    stage2=cfg._small_m_stage2(cfg._small_m_block_m(bucket, 8)),
-                    fused_stage1=FusedStage1Knobs(),
-                    fused_stage2=FusedStage2Knobs(),
-                ),
-                bucket,
-            )
-            assert config == cfg._with_bucket_knobs(
-                base, cfg._R1_EP8_SMALL_KNOBS.get(bucket)
-            ), (mtpr, bucket)
-            k1, f1 = config.fused_stage1, first.fused_stage1
-            assert (k1.direct_done, k1.tok_counters, k1.bf16_head_tokens) == (
-                f1.direct_done,
-                f1.tok_counters,
-                f1.bf16_head_tokens,
-            ), (mtpr, bucket)
