@@ -1255,6 +1255,13 @@ def unified_attention_flydsl(
                 f"{reason}"
             )
         return None
+    if q.shape[0] == 0:
+        # Nothing to attend over, but the routes size their grids from the
+        # sequence count and the captured query bound, not from the row count:
+        # a packed batch of empty sequences launches CTAs whose Q load falls
+        # back to row zero, which this buffer does not have. The contract
+        # checks above have already run, so the answer is the empty out.
+        return out
     if (
         route == "uniform"
         and not explicit

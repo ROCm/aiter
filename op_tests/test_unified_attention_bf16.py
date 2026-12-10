@@ -590,6 +590,45 @@ def test_flydsl_ragged_matches_reference(page, case, route_spy):
     _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()))
 
 
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+@pytest.mark.parametrize(
+    "window", [pytest.param((-1, -1), id="full"), pytest.param(WINDOW, id="swa")]
+)
+@pytest.mark.parametrize("num_seqs", [1, 4])
+def test_flydsl_packed_batch_of_empty_sequences(kv, window, num_seqs, route_spy):
+    """Every sequence empty, so Q and out have no rows at all. The routes size
+    their grids from the sequence count and the captured query bound, so a CTA
+    would load a row zero this buffer does not have; only the stores are
+    guarded. ``RAGGED['empty-seq']`` covers an empty sequence beside live ones,
+    which still has to run."""
+    dev = "cuda"
+    _, k, v, _, _, used, table = _inputs((4096,) * num_seqs, 64, qlen=1)
+    descale = None
+    if kv == "fp8":
+        k, v, descale, _, _, _ = _fp8_kv(k, v)
+    q = torch.randn(0, HQ * HKV, D, device=dev).bfloat16()
+    out = torch.full((0, HQ * HKV, DV), float("nan"), device=dev).bfloat16()
+    cu = torch.zeros(num_seqs + 1, dtype=torch.int32, device=dev)
+    result = _call(
+        q,
+        k,
+        v,
+        out,
+        cu,
+        used,
+        table,
+        qlen=8,
+        backend="flydsl",
+        window_size=window,
+        k_descale=descale,
+        v_descale=descale,
+    )
+    torch.cuda.synchronize()
+    assert result is out and out.shape == (0, HQ * HKV, DV)
+    # Answered from the contract, so no route ran.
+    assert route_spy == []
+
+
 @pytest.mark.parametrize(
     "page,query_lengths",
     # A slot per 16-query block, so each writes out directly: page 64 is never
