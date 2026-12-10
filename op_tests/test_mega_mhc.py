@@ -157,8 +157,15 @@ def test_gfx942_per_token_norm():
     if not torch.cuda.is_available() or get_gfx_runtime() != "gfx942":
         pytest.skip("requires the gfx942 ASM seam")
 
+    check_gfx942_per_token_norm()
+
+
+def check_gfx942_per_token_norm():
     for rows in (0, 1, 48):
         r, y, fn, scale, base, post, comb, pre, weight = make_inputs(rows, 5120)
+        if rows > 1:
+            r[0].zero_()
+            y[0].zero_()
         args = (r, fn, scale, base, *ARGS, pre)
         kw = {
             "sublayer_out": y,
@@ -173,6 +180,11 @@ def test_gfx942_per_token_norm():
         q, scales = result[3]
         assert q.dtype == torch.float8_e4m3fnuz and q.shape == (rows, 5120)
         assert scales.dtype == torch.float32 and scales.shape == (rows, 1)
+        if rows > 1:
+            assert torch.count_nonzero(q[0].float()).item() == 0
+            torch.testing.assert_close(
+                scales[0], torch.full_like(scales[0], 1e-10 / 240), atol=0, rtol=1e-6
+            )
         if rows:
             norm = reference[3].float()
             # BF16 reference includes the rounding that the fused quantizer skips.
@@ -865,6 +877,9 @@ def main():
             "TB/s is effective tensor bandwidth; excludes scratch and repeated loads.",
             flush=True,
         )
+    if arch == "gfx942" and 5120 in args.hidden and "post" in args.mode:
+        check_gfx942_per_token_norm()
+        print("gfx942 per-token FP8 norm: PASS", flush=True)
     small_m_failures = []
     if arch == "gfx950" and 5120 in args.hidden and "post" in args.mode:
         for dtype, m in itertools.product(selected, SMALL_M_TOKEN_COUNTS):
