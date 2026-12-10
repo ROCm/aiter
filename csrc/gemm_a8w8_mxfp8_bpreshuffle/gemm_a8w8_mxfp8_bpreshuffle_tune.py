@@ -1152,15 +1152,18 @@ def _recorded(family, selection):
 def _recording_backends(family):
     """Make the op record what it runs, in the probe child only.
 
-    The mxfp8 table records the row its lookup returns. The mxscale table
-    records the backend that runs, so a row the op drops (an OPUS kernel that
-    does not support the shape, an 8-wave kernel past its bound) is recorded
-    as ``heuristic``. Serving runs the unwrapped functions.
+    On gfx950 the FlyDSL runner reports the kernel it launches, after its own
+    fallbacks (a 4-wave or 8-wave name it cannot run becomes an mxpsh tile).
+    The batched GEMM and OPUS record the name they are handed. On gfx1250 the
+    mxfp8 table records the row its lookup returns. A row the op drops (an
+    OPUS kernel that does not support the shape, an 8-wave kernel past its
+    bound) is recorded as ``heuristic``. Serving runs the unwrapped functions.
     """
     from aiter.ops import gemm_op_a8w8 as op
 
+    mxscale = family == MXSCALE_FAMILY
     patches = []
-    if family == MXFP8_FAMILY:
+    if not mxscale and op.get_gfx() != "gfx950":
 
         def recording_config(resolve):
             @functools.wraps(resolve)
@@ -1174,48 +1177,56 @@ def _recording_backends(family):
 
         patches.append((op, "_get_mxfp8_bpreshuffle_config", recording_config))
     else:
-        from aiter.ops import opus
         from aiter.ops.flydsl import batched_gemm_a8w8, mxscale_preshuffle_kernels
 
-        def recording_opus(run_opus):
-            @functools.wraps(run_opus)
-            def run(*args, kid, **kwargs):
-                from csrc.opus_gemm.opus_gemm_common import get_kernel_instance
+        def flydsl_selection(kernel_name, kernel_id):
+            if kernel_name is None:
+                return {"libtype": "heuristic"}
+            if mxscale:
+                return mxscale_selection("flydsl", kernel_name, kernel_id)
+            return mxfp8_selection("flydsl", kernel_name)
 
-                instance = get_kernel_instance(
-                    op.get_gfx(),
-                    "a8w8_blockscale_bpreshuffle",
-                    int(kid),
-                    cu_num=op.get_cu_num(),
-                )
-                _recorded(family, mxscale_selection("opus", instance.name, int(kid)))
-                return run_opus(*args, kid=kid, **kwargs)
-
-            return run
-
-        def recording_mxpsh(run_mxpsh):
-            @functools.wraps(run_mxpsh)
-            def run(xq, wq, x_scale, w_scale, out, kernel_name=None, *rest, **kwargs):
-                _recorded(family, _flydsl_selection(kernel_name, "mxfp8"))
-                return run_mxpsh(
-                    xq, wq, x_scale, w_scale, out, kernel_name, *rest, **kwargs
-                )
-
-            return run
+        def recording_launch(kernel_name):
+            _recorded(family, flydsl_selection(kernel_name, "mxfp8"))
 
         def recording_bmm(run_bmm):
             @functools.wraps(run_bmm)
             def run(*args, kernel_name=None, **kwargs):
-                _recorded(family, _flydsl_selection(kernel_name, "bmm"))
+                _recorded(family, flydsl_selection(kernel_name, "bmm"))
                 return run_bmm(*args, kernel_name=kernel_name, **kwargs)
 
             return run
 
         patches += [
-            (opus, "opus_gemm", recording_opus),
-            (mxscale_preshuffle_kernels, "run_gemm_a8w8_mxfp8_gfx950", recording_mxpsh),
+            (
+                mxscale_preshuffle_kernels,
+                "launch_observer",
+                lambda _unset: recording_launch,
+            ),
             (batched_gemm_a8w8, "run_bmm_a8w8_mxfp8", recording_bmm),
         ]
+        if mxscale:
+            from aiter.ops import opus
+
+            def recording_opus(run_opus):
+                @functools.wraps(run_opus)
+                def run(*args, kid, **kwargs):
+                    from csrc.opus_gemm.opus_gemm_common import get_kernel_instance
+
+                    instance = get_kernel_instance(
+                        op.get_gfx(),
+                        "a8w8_blockscale_bpreshuffle",
+                        int(kid),
+                        cu_num=op.get_cu_num(),
+                    )
+                    _recorded(
+                        family, mxscale_selection("opus", instance.name, int(kid))
+                    )
+                    return run_opus(*args, kid=kid, **kwargs)
+
+                return run
+
+            patches.append((opus, "opus_gemm", recording_opus))
     originals = [(module, name, getattr(module, name)) for module, name, _ in patches]
     for module, name, wrap in patches:
         setattr(module, name, wrap(getattr(module, name)))
@@ -1224,13 +1235,6 @@ def _recording_backends(family):
     finally:
         for module, name, original in originals:
             setattr(module, name, original)
-
-
-def _flydsl_selection(kernel_name, kernel_id):
-    # No kernel name: the backend picks its tile by heuristic.
-    if kernel_name is None:
-        return {"libtype": "heuristic"}
-    return mxscale_selection("flydsl", kernel_name, kernel_id)
 
 
 LARGE_SHAPE_BYTES = 1 << 30
