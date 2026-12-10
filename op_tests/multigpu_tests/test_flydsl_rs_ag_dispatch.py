@@ -26,11 +26,33 @@ FlyDSL served each call. Every rank grades its own output:
 * ``graph`` -- a reduce-scatter and the all-gather of its result, captured in
   one graph under ``graph_capture()`` (FlyDSL's first launch in the capture)
   and replayed on fresh inputs.
+* ``parts`` -- ``all_gather_parts`` on the object set up from the
+  environment: its RAW kernel compiles at the first call when no window
+  routes RAW. Bit for bit.
 * ``skew`` (one spawn per TP) -- ``AITER_FLY_RS_AG`` unset on the last rank
   alone: no rank builds, the init returns, and calls fall back.
 
 Windows: ``rs_ag_policy.RS_AG_POLICIES``. A level without a window at a TP
 builds nothing, and the spawn reports that instead.
+
+The direct setup (``FlyDSLQuickRsAg(group, level=..., max_bytes=...)``, which
+SGLang's ``QuickRsAg`` wraps) has one spawn per TP over a plain gloo group,
+with ``AITER_FLY_RS_AG`` and the window overrides set to what would turn the
+environment's setup off:
+
+* ``direct parts`` -- ``all_gather_parts`` of one to four parts of different
+  dtypes and widths (the packed MoE input of SGLang's sequence-parallel
+  prefill), a third of whose rows are all ones (the inbox sentinel): bit for
+  bit. ``direct parts staged``: only rank 0's parts are a misaligned and a
+  strided view.
+* ``direct capture`` -- a halo reduce-scatter, a stacked RAW gather, a parts
+  gather and a gather at the level, launched first inside one graph capture,
+  then replayed on fresh inputs. The constructor must have compiled them.
+* ``direct refused`` -- an unknown level, RAW as the reducing level,
+  ``max_bytes`` out of range or different across ranks, five parts, a bad
+  second part: each raises on every rank, and the object still serves calls
+  afterwards. A level or ``max_bytes`` only rank 0 gets wrong raises on every
+  rank too, rather than leaving the others waiting.
 """
 
 import argparse
@@ -49,6 +71,10 @@ HIDDEN = 2048
 TOP_PAYLOAD_BYTES = 64 << 20
 GRAPH_REPLAYS = 3
 SPAWN_TIMEOUT_S = 1200
+# Rows of a direct-setup block: no tile count divides them.
+DIRECT_ROWS = 37
+# Relative L2 of an INT4 reduce-scatter + exact gather on integer data.
+INT4_TOLERANCE = 0.3
 
 
 def _inputs(tp, shape, seed, device, integer=False):
@@ -86,6 +112,26 @@ def _grade(out, ref, level):
         return bad == 0, float(bad)
     err = _rel_l2(out, ref)
     return err <= TOLERANCE[level], err
+
+
+def _random_bytes(shape, dtype, seed):
+    """Random bits as *dtype*, a third of the rows all ones (the inbox
+    sentinel)."""
+    g = torch.Generator().manual_seed(seed)
+    size = torch.empty((), dtype=dtype).element_size()
+    raw = torch.randint(
+        0, 256, (*shape[:-1], shape[-1] * size), dtype=torch.uint8, generator=g
+    )
+    raw[::3] = 255
+    return raw.view(dtype)
+
+
+def _raises(fn, needle):
+    try:
+        fn()
+    except (ValueError, RuntimeError) as e:
+        return needle in str(e)
+    return False
 
 
 def _rows_in(window, tp, row_bytes, *, top=False):
@@ -261,6 +307,23 @@ def _worker(*, rank, tp, init_method, level):
         if t_raw is not None:
             ag("ag_raw", (t_raw // tp, HIDDEN // 2), 0, True, integer=True)
 
+        # The row-block API of the object set up from the environment.
+        parts = [
+            [
+                _random_bytes((64, 48), torch.uint8, 300 + r),
+                _random_bytes((64, 4), torch.int32, 400 + r),
+            ]
+            for r in range(tp)
+        ]
+        ran.clear()
+        outs = fly.all_gather_parts(*(p.to(device) for p in parts[rank]))
+        torch.cuda.synchronize()
+        ok = all(
+            torch.equal(o.cpu(), torch.cat([p[i] for p in parts]))
+            for i, o in enumerate(outs)
+        )
+        record("parts", bool(ran), True, ok, 0.0 if ok else 1.0, 64 * 64 * tp)
+
         if t_rs is not None and t_ag is not None:
             # One shape both windows hold, if there is one.
             t = max(t_rs, t_ag)
@@ -330,6 +393,229 @@ def _skew_worker(*, rank, tp, init_method, level):
     return {"built": built, "err": err}
 
 
+def _direct_worker(*, rank, tp, init_method):
+    """The direct setup over a gloo group, whatever the environment says."""
+    import torch.distributed as dist
+
+    from aiter.dist.device_communicators.flydsl_backends import FlyDSLQuickRsAg
+
+    # What would turn the environment's setup off.
+    os.environ["AITER_FLY_RS_AG"] = "0"
+    os.environ["AITER_FLY_AG_MAX_BYTES"] = "0"
+    os.environ["AITER_FLY_RS_MAX_BYTES"] = "0"
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="gloo", init_method=init_method, rank=rank, world_size=tp
+    )
+    group = dist.group.WORLD
+    rows = []
+
+    def record(case, ok, detail=""):
+        rows.append({"case": case, "ok": bool(ok), "detail": detail})
+
+    try:
+        record("direct supported", FlyDSLQuickRsAg.supported(tp))
+        layout = (
+            ((DIRECT_ROWS, 1024), torch.uint8),
+            ((DIRECT_ROWS, 64), torch.uint8),
+            ((DIRECT_ROWS, 8), torch.float32),
+            ((DIRECT_ROWS, 8), torch.int32),
+        )
+        with FlyDSLQuickRsAg(group, level="FP", max_bytes=1 << 24) as qr:
+            for count in range(1, 5):
+                parts = [
+                    [
+                        _random_bytes(shape, dtype, 100 * count + 10 * r + i)
+                        for i, (shape, dtype) in enumerate(layout[:count])
+                    ]
+                    for r in range(tp)
+                ]
+                outs = qr.all_gather_parts(*(p.to(device) for p in parts[rank]))
+                torch.cuda.synchronize()
+                ok = len(outs) == count
+                for i, out in enumerate(outs):
+                    want = torch.cat([parts[r][i] for r in range(tp)])
+                    ok = ok and out.dtype == want.dtype and out.shape == want.shape
+                    ok = ok and torch.equal(
+                        out.cpu().view(torch.uint8), want.view(torch.uint8)
+                    )
+                record(f"direct parts x{count}", ok)
+
+            one = torch.zeros((DIRECT_ROWS, 16), dtype=torch.uint8, device=device)
+            record(
+                "direct refused: 5 parts",
+                _raises(lambda: qr.all_gather_parts(*[one] * 5), "1 to 4"),
+            )
+            record(
+                "direct refused: gather level INT9",
+                _raises(
+                    lambda: qr.all_gather(one, level="INT9"), "level must be one of"
+                ),
+            )
+            record(
+                "direct refused: bad second part",
+                _raises(
+                    lambda: qr.all_gather_parts(one, one[:, :3].contiguous()),
+                    "multiple of 16",
+                ),
+            )
+            # Only rank 0's parts are a misaligned view and a strided one.
+            parts = [
+                [
+                    _random_bytes((DIRECT_ROWS, 64), torch.uint8, 500 + r),
+                    _random_bytes((DIRECT_ROWS, 8), torch.int32, 600 + r),
+                ]
+                for r in range(tp)
+            ]
+            mine = [p.to(device) for p in parts[rank]]
+            if rank == 0:
+                buf = torch.empty(mine[0].numel() + 1, dtype=torch.uint8, device=device)
+                a = buf[1:].view(mine[0].shape)
+                b = torch.empty((8, DIRECT_ROWS), dtype=torch.int32, device=device).t()
+                a.copy_(mine[0])
+                b.copy_(mine[1])
+                mine = [a, b]
+            outs = qr.all_gather_parts(*mine)
+            torch.cuda.synchronize()
+            record(
+                "direct parts staged",
+                all(
+                    torch.equal(o.cpu(), torch.cat([p[i] for p in parts]))
+                    for i, o in enumerate(outs)
+                ),
+            )
+            # Still serves after the refused calls.
+            outs = qr.all_gather_parts(one)
+            torch.cuda.synchronize()
+            record(
+                "direct serves after refusals",
+                torch.equal(
+                    outs[0].cpu(),
+                    torch.zeros((tp * DIRECT_ROWS, 16), dtype=torch.uint8),
+                ),
+            )
+
+        top = FlyDSLQuickRsAg.MAX_BYTES
+        for case, (level, max_bytes), needle in (
+            ("level INT9", ("INT9", 1 << 20), "level must be one of"),
+            ("level RAW", ("RAW", 1 << 20), "all-gather level only"),
+            ("max_bytes 0", ("INT4", 0), "max_bytes"),
+            ("max_bytes over MAX_BYTES", ("INT4", top + 1), "max_bytes"),
+            (
+                "max_bytes differ",
+                ("INT4", (1 << 20) * (1 + rank % 2)),
+                "differ across ranks",
+            ),
+            (
+                "level INT9 on rank 0 only",
+                ("INT9" if rank == 0 else "FP", 1 << 20),
+                "level must be one of" if rank == 0 else "peer rank refused",
+            ),
+            (
+                "max_bytes 0 on rank 0 only",
+                ("INT4", 0 if rank == 0 else 1 << 20),
+                "max_bytes" if rank == 0 else "peer rank refused",
+            ),
+        ):
+            record(
+                f"direct refused: {case}",
+                _raises(
+                    lambda lv=level, mb=max_bytes: FlyDSLQuickRsAg(
+                        group, level=lv, max_bytes=mb
+                    ),
+                    needle,
+                ),
+            )
+
+        rows += _direct_capture(FlyDSLQuickRsAg, group, rank, tp, device)
+    finally:
+        torch.cuda.synchronize()
+        dist.barrier()
+        dist.destroy_process_group()
+    return rows
+
+
+def _direct_capture(cls, group, rank, tp, device):
+    """The sequence-parallel step's calls, first launched in a graph capture."""
+    import torch.distributed as dist
+
+    s, hidden, halo = 64, 1024, 3
+    full = torch.zeros((tp * s, hidden), dtype=torch.bfloat16, device=device)
+    stacked = torch.zeros((3, s, hidden), dtype=torch.bfloat16, device=device)
+    part_a = torch.zeros((s, 512), dtype=torch.uint8, device=device)
+    part_b = torch.zeros((s, 4), dtype=torch.int32, device=device)
+    rows = []
+    with cls(group, level="INT4", max_bytes=3 * tp * s * hidden * 2) as qr:
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        error = None
+        try:
+            with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+                window = qr.reduce_scatter(full, halo_rows=halo)
+                qkv = qr.all_gather(stacked, level="RAW")
+                got_a, got_b = qr.all_gather_parts(part_a, part_b)
+                block = window[halo:] if rank else window[:s]
+                gathered = qr.all_gather(block)
+        except Exception as e:  # noqa: BLE001
+            error = f"{type(e).__name__}: {e}"
+        vote = torch.tensor([error is None], dtype=torch.int32)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN)
+        rows.append(
+            {"case": "direct capture", "ok": bool(vote.item()), "detail": error or ""}
+        )
+        if not vote.item():
+            return rows
+        for replay in range(GRAPH_REPLAYS):
+            g = [torch.Generator().manual_seed(1000 * replay + r) for r in range(tp)]
+            fulls = [
+                torch.randint(-64, 65, full.shape, generator=g[r]).bfloat16()
+                for r in range(tp)
+            ]
+            stacks = [
+                _random_bytes(tuple(stacked.shape), torch.bfloat16, 50 + 8 * replay + r)
+                for r in range(tp)
+            ]
+            parts_a = [
+                _random_bytes(tuple(part_a.shape), torch.uint8, 60 + 8 * replay + r)
+                for r in range(tp)
+            ]
+            parts_b = [
+                _random_bytes(tuple(part_b.shape), torch.int32, 70 + 8 * replay + r)
+                for r in range(tp)
+            ]
+            full.copy_(fulls[rank])
+            stacked.copy_(stacks[rank])
+            part_a.copy_(parts_a[rank])
+            part_b.copy_(parts_b[rank])
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            total = torch.stack(fulls).float().sum(0)
+            err = float((gathered.float().cpu() - total).norm() / total.norm())
+            ok = (
+                err < INT4_TOLERANCE
+                and torch.equal(
+                    qkv.cpu().view(torch.int16),
+                    torch.cat(stacks, dim=1).view(torch.int16),
+                )
+                and torch.equal(got_a.cpu(), torch.cat(parts_a))
+                and torch.equal(got_b.cpu(), torch.cat(parts_b))
+            )
+            rows.append(
+                {
+                    "case": f"direct replay {replay}",
+                    "ok": ok,
+                    "detail": f"INT4 rel L2 {err:.4f}",
+                }
+            )
+        dist.barrier()
+    return rows
+
+
 def _spawn(target, tp, **kw):
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     pool = get_context("spawn").Pool(processes=tp)
@@ -352,6 +638,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--tp", type=int, nargs="+", default=[2, 4, 8])
     ap.add_argument("--level", nargs="+", default=list(LEVELS), choices=LEVELS)
+    ap.add_argument(
+        "--no-direct", action="store_true", help="skip the direct setup's spawn"
+    )
     args = ap.parse_args()
     ngpu = torch.cuda.device_count()
     failed = 0
@@ -398,6 +687,16 @@ def main():
             f"\nskew tp={tp}: built={[r['built'] for r in per_rank]} "
             f"{'ok' if ok else '**FAIL**'}"
         )
+        if args.no_direct:
+            continue
+        per_rank = _spawn(_direct_worker, tp)
+        print(f"\n### tp={tp} direct setup\n")
+        print("| case | ok (all ranks) | detail (rank 0) |")
+        print("|---|---|---|")
+        for i, row in enumerate(per_rank[0]):
+            ok = all(r[i]["ok"] for r in per_rank)
+            failed += not ok
+            print(f"| {row['case']} | {'yes' if ok else '**NO**'} | {row['detail']} |")
     print(f"\n{failed} failed")
     raise SystemExit(1 if failed else 0)
 

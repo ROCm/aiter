@@ -35,6 +35,10 @@ move the ``raw`` window too.
 
 The level comes from ``AITER_FLY_RS_AG`` (``level_from_env``), which is also
 the opt-in: unset, the communicators build nothing.
+
+A caller that names its level and its largest call itself
+(``FlyDSLQuickRsAg(level=..., max_bytes=...)``) takes ``direct_policy``
+instead: no table row and no environment variable.
 """
 
 from __future__ import annotations
@@ -127,6 +131,7 @@ class RsAgPolicy:
 
 # Payload windows
 # ===============
+
 
 def _quantized(world_size: int, level: str, lo: int) -> RsAgPolicy:
     return RsAgPolicy(
@@ -271,3 +276,30 @@ def resolve_rs_ag_policy(
         level=level,
     )
     return apply_env_overrides(row)
+
+
+def direct_policy(
+    *,
+    world_size: int,
+    level: str,
+    max_bytes: int,
+    arch: str | None = None,
+    link: str | None = None,
+) -> RsAgPolicy:
+    """The policy of a caller that names its level and its largest call
+    itself: every op serves every payload up to *max_bytes*. No table row and
+    no environment variable applies. Raises where the kernels do not run."""
+    world_size = int(world_size)
+    arch = detect_arch() if arch is None else arch
+    link = resolve_link(link)
+    _check_platform(arch, link, world_size, level)
+    window = Window(0, int(max_bytes) + 1)
+    return RsAgPolicy(
+        arch=arch,
+        link=link,
+        world_size=world_size,
+        level=level,
+        rs=window,
+        ag=window,
+        raw=window,
+    )

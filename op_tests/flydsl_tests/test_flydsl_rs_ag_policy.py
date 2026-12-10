@@ -248,14 +248,18 @@ def test_gates_decline_when_disabled_or_missing():
     assert not b.should_fly_rs(x, 0)
 
 
-@pytest.mark.parametrize("row", P.RS_AG_POLICIES, ids=lambda r: f"tp{r.world_size}-{r.level}")
+@pytest.mark.parametrize(
+    "row", P.RS_AG_POLICIES, ids=lambda r: f"tp{r.world_size}-{r.level}"
+)
 def test_raw_is_compiled_only_with_a_raw_window(row):
     """The backend compiles the RAW gather only where a policy can route a
     call to it."""
     lv = getattr(B.quick_rs_ag, row.level)
     levels = B._rs_ag_compile_levels(lv, row.windows())
     assert levels[0] == lv
-    assert (B.quick_rs_ag.RAW in levels) == (row.raw is not None and not row.raw.is_empty)
+    assert (B.quick_rs_ag.RAW in levels) == (
+        row.raw is not None and not row.raw.is_empty
+    )
 
 
 def test_an_ag_override_compiles_raw(monkeypatch):
@@ -266,3 +270,202 @@ def test_an_ag_override_compiles_raw(monkeypatch):
     )
     levels = B._rs_ag_compile_levels(B.quick_rs_ag.INT4, policy.windows())
     assert levels == (B.quick_rs_ag.INT4, B.quick_rs_ag.RAW)
+
+
+# ---- the direct setup ----------------------------------------------------------
+
+
+@pytest.fixture
+def _gfx950_xgmi(monkeypatch):
+    monkeypatch.setattr(P, "detect_arch", lambda: "gfx950")
+    monkeypatch.setattr(P, "resolve_link", lambda link=None: "xgmi")
+
+
+def test_direct_policy_serves_every_op_up_to_max_bytes(_gfx950_xgmi, monkeypatch):
+    # No environment variable applies to the direct setup.
+    monkeypatch.setenv("AITER_FLY_AG_MAX_BYTES", "0")
+    policy = P.direct_policy(world_size=4, level="INT4", max_bytes=1 << 20)
+    assert policy.windows() == {op: Window(0, (1 << 20) + 1) for op in RsAgOp}
+    assert policy.window(RsAgOp.AllGather).contains(1 << 20)
+    assert not policy.window(RsAgOp.AllGather).contains((1 << 20) + 1)
+
+
+def test_direct_policy_refuses_what_the_kernels_do_not_run(monkeypatch):
+    monkeypatch.setattr(P, "detect_arch", lambda: "gfx942")
+    monkeypatch.setattr(P, "resolve_link", lambda link=None: "xgmi")
+    with pytest.raises(AP.NoPolicyError):
+        P.direct_policy(world_size=2, level="FP", max_bytes=1 << 20)
+    with pytest.raises(ValueError):
+        P.direct_policy(world_size=2, level="RAW", max_bytes=1 << 20, arch="gfx950")
+    with pytest.raises(ValueError):
+        P.direct_policy(world_size=6, level="FP", max_bytes=1 << 20, arch="gfx950")
+
+
+def _direct_vote(monkeypatch, peers=None):
+    """Run ``_agree_direct``'s vote on one rank. *peers* maps this rank's
+    digest to ``(highest, lowest)``; by default every rank holds it. Returns
+    the digests this rank voted."""
+    voted = []
+
+    def _vote(digest, group):
+        voted.append(digest)
+        return (digest, digest) if peers is None else peers(digest)
+
+    monkeypatch.setattr(B, "_vote", _vote)
+    return voted
+
+
+def _direct(level="INT4"):
+    b = object.__new__(B.FlyDSLQuickRsAg)
+    b._tag = f"FlyDSL quick RS/AG ({level})"
+    return b
+
+
+def test_direct_digest_tracks_the_level_and_max_bytes(_gfx950_xgmi, monkeypatch):
+    voted = _direct_vote(monkeypatch)
+    for level, max_bytes in (("INT4", 1 << 20), ("INT4", 1 << 21), ("FP", 1 << 20)):
+        policy, mb = _direct(level)._agree_direct(None, 2, level, max_bytes)
+        assert mb == max_bytes and policy.level == level
+    assert len(set(voted)) == 3 and B._POLICY_DECLINED not in voted
+
+
+@pytest.mark.parametrize(
+    "level, max_bytes, needle",
+    [
+        ("RAW", 1 << 20, "all-gather level only"),
+        ("INT9", 1 << 20, "level must be one of"),
+        ("INT4", 0, "max_bytes"),
+        ("INT4", B.FlyDSLQuickRsAg.MAX_BYTES + 1, "max_bytes"),
+        ("INT4", None, "max_bytes"),
+    ],
+)
+def test_direct_refusals_vote_before_raising(
+    _gfx950_xgmi, monkeypatch, level, max_bytes, needle
+):
+    """A rank that refuses its arguments votes the declined marker first, so
+    its peers raise with it rather than wait in the engine's construction."""
+    voted = _direct_vote(monkeypatch)
+    with pytest.raises(ValueError, match=needle):
+        _direct(level)._agree_direct(None, 2, level, max_bytes)
+    assert voted == [B._POLICY_DECLINED]
+
+
+def test_direct_raises_with_a_peer_that_refused_or_differs(_gfx950_xgmi, monkeypatch):
+    _direct_vote(monkeypatch, peers=lambda d: (d, B._POLICY_DECLINED))
+    with pytest.raises(RuntimeError, match="peer rank refused"):
+        _direct()._agree_direct(None, 2, "INT4", 1 << 20)
+    _direct_vote(monkeypatch, peers=lambda d: (d + 1, d))
+    with pytest.raises(ValueError, match="differ across ranks"):
+        _direct()._agree_direct(None, 2, "INT4", 1 << 20)
+
+
+def test_max_bytes_needs_a_level():
+    with pytest.raises(TypeError, match="level"):
+        B.FlyDSLQuickRsAg(None, max_bytes=1 << 20)
+
+
+def test_supported_is_false_without_flydsl(monkeypatch):
+    monkeypatch.setattr(B, "_FLY_IMPORT_OK", False)
+    assert not B.FlyDSLQuickRsAg.supported(2)
+
+
+# ---- the row-block API ---------------------------------------------------------
+
+
+class _Engine:
+    """Records the calls a backend makes, on the CPU."""
+
+    def __init__(self, world=2, max_bytes=1 << 20):
+        self.world_size = world
+        self.max_bytes = max_bytes
+        self.device = torch.device("cpu")
+        self.calls = []
+
+    def all_gather(self, shard, out=None, level=None):
+        self.calls.append(("ag", level))
+        return out
+
+    def reduce_scatter(self, full, out=None, halo_rows=0):
+        self.calls.append(("rs", halo_rows))
+        return out
+
+
+def _served(world=2):
+    b = _backend(world, {})
+    b._tag = "FlyDSL quick RS/AG (INT4)"
+    b.engine = _Engine(world)
+    return b
+
+
+def test_row_block_gather_levels():
+    """No level is the set-up level for bf16 and RAW for any other dtype; a
+    named level reaches the engine as its constant."""
+    b = _served()
+    Q = B.quick_rs_ag
+    b.all_gather(torch.empty((4, 8), dtype=torch.bfloat16))
+    b.all_gather(torch.empty((4, 8), dtype=torch.int32))
+    b.all_gather(torch.empty((4, 8), dtype=torch.bfloat16), level="FP")
+    b.all_gather(torch.empty((4, 8), dtype=torch.uint8), level="RAW")
+    assert b.engine.calls == [("ag", None), ("ag", Q.RAW), ("ag", Q.FP), ("ag", Q.RAW)]
+    with pytest.raises(ValueError, match="level must be one of"):
+        b.all_gather(torch.empty((4, 8), dtype=torch.bfloat16), level="INT9")
+    b.reduce_scatter(torch.empty((4, 8), dtype=torch.bfloat16), halo_rows=3)
+    assert b.engine.calls[-1] == ("rs", 3)
+
+
+def test_row_block_calls_raise_when_disabled():
+    b = _served()
+    b.engine = None
+    with pytest.raises(RuntimeError, match="disabled or closed"):
+        b.reduce_scatter(torch.empty((4, 8), dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize(
+    "parts, needle",
+    [
+        ((), "1 to 4 parts"),
+        ((torch.zeros((4, 16), dtype=torch.uint8),) * 5, "1 to 4 parts"),
+        (
+            (
+                torch.zeros((4, 16), dtype=torch.uint8),
+                torch.zeros((4, 3), dtype=torch.uint8),
+            ),
+            "multiple of 16 bytes",
+        ),
+        (
+            (
+                torch.zeros((4, 16), dtype=torch.uint8),
+                torch.zeros((0, 16), dtype=torch.uint8),
+            ),
+            "multiple of 16 bytes",
+        ),
+        (
+            (
+                torch.zeros((4, 16), dtype=torch.uint8),
+                torch.zeros((1 << 19, 16), dtype=torch.uint8),
+            ),
+            "over max_bytes",
+        ),
+        (
+            (torch.zeros((4, 16), dtype=torch.uint8), torch.zeros(())),
+            r"\(S, \.\.\.\) tensors",
+        ),
+    ],
+)
+def test_parts_are_all_checked_before_the_first_launch(parts, needle):
+    b = _served()
+    with pytest.raises(ValueError, match=needle):
+        b.all_gather_parts(*parts)
+    assert b.engine.calls == []
+
+
+def test_parts_gather_as_raw_bytes_one_row_per_rank():
+    b = _served(world=4)
+    parts = (
+        torch.zeros((4, 16), dtype=torch.uint8),
+        torch.zeros((4, 8), dtype=torch.float32),
+    )
+    outs = b.all_gather_parts(*parts)
+    assert [o.shape for o in outs] == [(16, 16), (16, 8)]
+    assert [o.dtype for o in outs] == [torch.uint8, torch.float32]
+    assert b.engine.calls == [("ag", B.quick_rs_ag.RAW)] * 2
