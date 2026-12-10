@@ -327,8 +327,14 @@ def make_quick_rs_ag_kernel(
     slot = slot_i32(world_size, block)
     pack_rows = n_push * rank_atoms
     PackStorage = make_pack_storage(pack_rows * c.rank_tile_i32)
+    # Names the kernel symbol, so every variant's binary has its own.
+    tag = (
+        f"{op}_{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_g{grid}_{codec}_b{block}"
+        + ("_ownq" if own_via_codec else "")
+        + ("_stacked" if stacked else "")
+    )
 
-    @flyc.kernel(known_block_size=[block, 1, 1])
+    @flyc.kernel(known_block_size=[block, 1, 1], name=f"quick_rs_ag_{tag}")
     def quick_rs_ag(
         nbytes: fx.Int64,
         aux_bytes: fx.Int64,
@@ -348,8 +354,8 @@ def make_quick_rs_ag_kernel(
     ):
         if const_expr(not exact):
             _clamp_fp16_overflow()
-        tid = fx.Int32(gpu.thread_id("x"))
-        bid = fx.Int32(gpu.block_id("x"))
+        tid = fx.Int32(fx.thread_idx.x)
+        bid = fx.Int32(fx.block_idx.x)
 
         wave, lane = thread_lane(tid, block)
         quad_layout = fx.make_layout((QUADS_PER_WAVE, QUAD_LANES), (QUAD_LANES, 1))
@@ -458,8 +464,8 @@ def make_quick_rs_ag_kernel(
                 words.append(hit.select(fx.Int32(0), atom[j]))
                 mask = mask | hit.select(fx.Int32(1 << j), fx.Int32(0))
             esc = mask << (esc_lane * fx.Int32(4))
-            esc = esc | esc.shuffle_xor(1, WAVE)
-            esc = esc | esc.shuffle_xor(2, WAVE)
+            esc = esc | fx.Int32(gpu.shuffle_xor(esc, 1, WAVE))
+            esc = esc | fx.Int32(gpu.shuffle_xor(esc, 2, WAVE))
             return tuple(words), esc
 
         def _quant(atom):
@@ -709,16 +715,7 @@ def make_quick_rs_ag_kernel(
             stream=stream,
         )
 
-    tag = (
-        f"{op}_{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_g{grid}_{codec}_b{block}"
-        + ("_ownq" if own_via_codec else "")
-        + ("_stacked" if stacked else "")
-    )
     launch_quick_rs_ag.func.__name__ = f"launch_quick_rs_ag_{tag}"
-    try:
-        quick_rs_ag.func.__name__ = f"quick_rs_ag_{tag}"
-    except AttributeError:
-        pass
     return {
         "launch": launch_quick_rs_ag,
         "op": op,

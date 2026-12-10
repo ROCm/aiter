@@ -24,7 +24,10 @@ shard's bytes unchanged, whatever its dtype.
 Unlike ``QuickRsAg``, calls need not alternate: one inbox and one colour per
 block serve every kernel, in any order.
 
-Every rank must make the same calls in the same order, as with any collective.
+Every rank must make the same calls in the same order, as with any collective,
+and one object's calls must run one after another: on one stream, or ordered
+across streams by events. Two at once would share the colour array and the
+inbox regions.
 Construction is a collective too: it exchanges IPC handles over *group*, which
 must not be an NCCL group.
 """
@@ -33,10 +36,10 @@ from __future__ import annotations
 
 import logging
 
+import flydsl.expr as fx
 import torch
 import torch.distributed as dist
 from flydsl.compiler.kernel_function import CompilationContext
-from flydsl.expr.typing import Int32, Int64, Stream
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
@@ -305,21 +308,25 @@ class FlyQuickRsAg:
                 f"{length} B per rank, in whole tiles of {self.chunk_bytes} B, "
                 "is over 4 GiB"
             )
-        stream = Stream(torch.cuda.current_stream(self._device_index))
+        stream = fx.Stream(torch.cuda.current_stream(self._device_index))
         args = (
-            Int64(block_bytes),
-            Int64(aux_bytes),
-            Int32(num_tiles),
-            Int64(int(inp.data_ptr())),
-            Int64(int(out.data_ptr())),
-            *(Int64(p) for p in self._engine.peer_args(WORLD)),
-            Int64(self._engine.colors_ptr()),
-            Int32(min(num_tiles, self.grid)),
+            fx.Int64(block_bytes),
+            fx.Int64(aux_bytes),
+            fx.Int32(num_tiles),
+            fx.Int64(int(inp.data_ptr())),
+            fx.Int64(int(out.data_ptr())),
+            *(fx.Int64(p) for p in self._engine.peer_args(WORLD)),
+            fx.Int64(self._engine.colors_ptr()),
+            fx.Int32(min(num_tiles, self.grid)),
             stream,
         )
         launch = spec["launch"]
         self._has_launched = True
         with torch.cuda.device(self._device_index):
+            if getattr(launch, "_cf", None) is not None:
+                # Loaded and checked already, under its hints.
+                _run_compiled(launch, *args)
+                return
             hints = self._load_checked(spec, args)
             with CompilationContext.compile_hints(hints):
                 _run_compiled(launch, *args)
@@ -333,7 +340,7 @@ class FlyQuickRsAg:
         segment-major all-gather. RAW has the all-gathers only. Launches
         nothing."""
         levels = (self.level,) if levels is None else tuple(levels)
-        stream = Stream(torch.cuda.current_stream(self._device_index))
+        stream = fx.Stream(torch.cuda.current_stream(self._device_index))
         for level in levels:
             codec = _codec_of(level)
             variants = [("ag", codec, False, False)]
@@ -346,14 +353,14 @@ class FlyQuickRsAg:
             for op, c, own_q, stk in variants:
                 spec = self._spec(op, c, own_q, stk)
                 args = (
-                    Int64(0),
-                    Int64(0),
-                    Int32(1),
-                    Int64(0),
-                    Int64(0),
-                    *(Int64(p) for p in self._engine.peer_args(WORLD)),
-                    Int64(self._engine.colors_ptr()),
-                    Int32(1),
+                    fx.Int64(0),
+                    fx.Int64(0),
+                    fx.Int32(1),
+                    fx.Int64(0),
+                    fx.Int64(0),
+                    *(fx.Int64(p) for p in self._engine.peer_args(WORLD)),
+                    fx.Int64(self._engine.colors_ptr()),
+                    fx.Int32(1),
                     stream,
                 )
                 with torch.cuda.device(self._device_index):

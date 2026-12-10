@@ -246,3 +246,23 @@ def test_gates_decline_when_disabled_or_missing():
     assert not b.should_fly_ag(x.to(torch.int16), 0)  # no raw window
     b.disabled = True
     assert not b.should_fly_rs(x, 0)
+
+
+@pytest.mark.parametrize("row", P.RS_AG_POLICIES, ids=lambda r: f"tp{r.world_size}-{r.level}")
+def test_raw_is_compiled_only_with_a_raw_window(row):
+    """The backend compiles the RAW gather only where a policy can route a
+    call to it."""
+    lv = getattr(B.quick_rs_ag, row.level)
+    levels = B._rs_ag_compile_levels(lv, row.windows())
+    assert levels[0] == lv
+    assert (B.quick_rs_ag.RAW in levels) == (row.raw is not None and not row.raw.is_empty)
+
+
+def test_an_ag_override_compiles_raw(monkeypatch):
+    """The AG overrides move the RAW window too, so they turn RAW on."""
+    monkeypatch.setenv("AITER_FLY_AG_MIN_BYTES", "0")
+    policy = P.resolve_rs_ag_policy(
+        world_size=2, level="INT4", arch="gfx950", link="xgmi"
+    )
+    levels = B._rs_ag_compile_levels(B.quick_rs_ag.INT4, policy.windows())
+    assert levels == (B.quick_rs_ag.INT4, B.quick_rs_ag.RAW)

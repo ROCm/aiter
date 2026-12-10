@@ -1027,6 +1027,14 @@ def _split_dim(t: torch.Tensor, dim: int) -> int | None:
     return dim
 
 
+def _rs_ag_compile_levels(level: int, windows) -> tuple[int, ...]:
+    """The ``FlyQuickRsAg`` levels whose kernels a call can take: *level*,
+    and RAW only if the policy gives the RAW gather a window."""
+    if rs_ag_policy.RsAgOp.RawGather in windows:
+        return (level, quick_rs_ag.RAW)
+    return (level,)
+
+
 # The variables that set up ``FlyDSLQuickRsAg``, for logs.
 _RS_AG_ENV = "AITER_FLY_RS_AG and AITER_FLY_{RS,AG}_*"
 
@@ -1097,7 +1105,7 @@ class FlyDSLQuickRsAg:
             self.engine = quick_rs_ag.FlyQuickRsAg(
                 group, max_bytes, level=lv, device=device
             )
-            self.engine.compile((lv, quick_rs_ag.RAW))
+            self.engine.compile(_rs_ag_compile_levels(lv, windows))
         except Exception:
             logger.warning(
                 "%s disabled: engine construction or warmup failed.",
