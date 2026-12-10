@@ -115,6 +115,10 @@ from .weights import (
     weight_spec,
 )
 
+# GEMM1 K splits of the large-input kernel's shared expert (its preload builds each): a rank whose dense tuned kernel
+# runs another split there (the K-wave decode GEMM's 4, at a few hundred rows) takes the dense launches.
+LARGE_SHARED_KSPLITS = (1, 2)
+
 
 class DispatchSlot(IntEnum):
     PAIR_BASE = 0
@@ -3133,10 +3137,6 @@ CTL_WORDS = 8
 _SH_DONE, _SH_ALL, _SH_DONE1, _SH_OPEN = 0, 1, 2, 3
 _SH_HEAD1, _SH_HEAD2, _SH_CNT = 16, 16 + 8 * 16, 16 + 16 * 16
 _SH_TILE_ROWS = (32, 64, 128)
-# GEMM1 K splits the large-input kernel computes the shared expert with (of v41_shared_expert.SHARED_KSPLITS): its
-# calls' rows a rank are mostly past the dense gate_up's split-K 4 / 5 rows (up to 160), which run the dense launches,
-# and each preloaded split is one more large-input kernel a shared_fused config builds.
-_SH_KSPLITS = (1, 2)
 
 
 def _sh_tile_done(mtpr):
@@ -3476,7 +3476,7 @@ def compile_mega_moe_stage1(
     # situ_linear_beta (SiluQuantEpilogue).
     assert act in ("silu", "situv2") and (act == "situv2" or (situ_beta, situ_linear_beta) == (1.0, 1.0))
     # fused_stage2 / fused_combine are hashable (key, value) specs and part of the compile key.
-    # v41_shared (K split, with shared_add; FusedStage1Knobs.shared_fused): the kernel computes the shared expert of
+    # v41_shared (1 or 2, with shared_add; FusedStage1Knobs.shared_fused): the kernel computes the shared expert of
     # this rank's rows itself, with v41_shared_expert's tiles at GEMM1 K split v41_shared (a workgroup a unit),
     # into the combine output. v41_shared_plan = FusedStage1Knobs.shared_fused (the tile and who claims its units
     # where). Rank-local.
@@ -3522,7 +3522,7 @@ def compile_mega_moe_stage1(
     assert WORK_SHARDS in (1, 2, 4, 8)
 
     SH = int(v41_shared)
-    assert SH in (0, *_SH_KSPLITS) and (not SH or (shared_add and swiglu_limit > 0 and NUM_WAVES == 8))
+    assert SH in (0, 1, 2) and (not SH or (shared_add and swiglu_limit > 0 and NUM_WAVES == 8))
     (SH_BM, SH_G1_COLS, SH_G2_COLS, SH_FRONT, SH_FRONT_UNITS, SH_FRONT_GATE, SH_PROD, SH_PROD_UNITS, SH_PLAN,
         SH_PLAN_UNITS, SH_MID, SH_MID_UNITS, SH_LOOP) = (
         (int(v) for v in v41_shared_plan[:13]) if SH else (64, 256, 512, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
@@ -7065,7 +7065,7 @@ class LargeMRuntime:
                 # The shared_in calls' kernel (shared_add), and with shared_fused its variants of either K split.
                 self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
                 if config.fused_stage1.shared_fused:
-                    for sh_split in _SH_KSPLITS:
+                    for sh_split in LARGE_SHARED_KSPLITS:
                         self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True,
                             comb_out=x_bf16, shared=(sh_split, None, 0))
 
@@ -7116,16 +7116,15 @@ class LargeMRuntime:
         )
 
     def _shared_fused_split(self, config, tokens: int) -> int:
-        """The GEMM1 K split (one of _SH_KSPLITS) with which ``config``'s kernel computes the shared expert of a
-        ``tokens``-row call (FusedStage1Knobs.shared_fused), bit for bit the dense launches; 0: the dense launches
-        run (the knob is off, the config is not an 8-wave one, or the dense tuned table runs a split the kernel does
-        not take at that row count)."""
+        """The GEMM1 K split (1 or 2) with which ``config``'s kernel computes the shared expert of a ``tokens``-row
+        call (FusedStage1Knobs.shared_fused), bit for bit the dense launches; 0: the dense launches run (the knob
+        is off, the config is not an 8-wave one, or the dense tuned table runs a split the tiles do not reproduce
+        at that row count)."""
         if not config.fused_stage1.shared_fused or self._sh_workspace is None or config.stage1.num_waves != 8:
             return 0
         if not v41_shared_plan_enabled():
             return 0
-        split = dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim)
-        return split if split in _SH_KSPLITS else 0
+        return dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim, LARGE_SHARED_KSPLITS)
 
     def _shared_kernel_rows(self, config, tokens: int, split: int) -> int:
         """The first rows of a ``tokens``-row shared_in call whose shared expert the kernel computes (whole m-tiles,
@@ -7134,7 +7133,9 @@ class LargeMRuntime:
         part = int(config.fused_stage1.shared_kernel_16ths)
         tile = int(config.fused_stage1.shared_fused[0])
         rows = (tokens * part // 16) // tile * tile
-        if part >= 16 or rows <= 0 or dense_gate_up_ksplit(tokens - rows, self.model_dim, self.inter_dim) != split:
+        if part >= 16 or rows <= 0:
+            return tokens
+        if dense_gate_up_ksplit(tokens - rows, self.model_dim, self.inter_dim, LARGE_SHARED_KSPLITS) != split:
             return tokens
         return rows
 

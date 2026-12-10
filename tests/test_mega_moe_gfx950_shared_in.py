@@ -118,11 +118,8 @@ def test_input_contract():
     [
         (1, 1, 1),
         (2, 1, 2),
-        (3, 1, 0),
         (4, 1, 4),
-        (5, 1, 5),
-        (8, 1, 0),
-        (4, 4, 0),
+        (3, 1, 0),
         (0, 1, 0),
         (1, 2, 0),
         (1, 0, 0),
@@ -147,10 +144,6 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, down, expecte
         ("flydsl_bmm_mxfp8_mfma_t16x16x256_w1x1_nb6_sk4_nt_sps", 4),
         ("flydsl_mxpsh_96x128x256_F8_F8_B16_w0_x4_sk1_pf", 1),
         ("flydsl_mxpsh_16x32x512_F8_F8_B16_w0_x0_sk1_pf_nt", 1),
-        # decsk (#9589): its splits' FP32 partials summed in split order.
-        ("flydsl_mxfp8_decsk_t32x128x128_w1x4_sk4_bd2", 4),
-        ("flydsl_mxfp8_decsk_t48x192x128_w1x4_sk5_bd2", 5),
-        ("flydsl_mxfp8_decsk_t64x128x128_w1x4_sk2_bd2", 2),
         ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4", 1),
         # The 8-wave kernel's K split of its tail columns (an FP32 workspace and a reduce): another order.
         ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_2x8_ns4", 0),
@@ -158,6 +151,10 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, down, expecte
         ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_nt", 1),
         ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd0", 1),
         ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_sk2", 0),  # not a 4-wave name
+        # The K-wave decode kernel: its K-waves' slices, summed in wave order.
+        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_B16", 4),
+        ("flydsl_mxfp8_kw_96x96_kw2_d2_F8_F8_B16", 2),
+        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_F32", 0),  # not a K-wave name
         (
             "flydsl_newfamily_t16x32x128_sk1",
             0,
@@ -197,9 +194,9 @@ def _v41_tuned_rows():
 
 def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
     """The small-input route computes the shared expert in its tiles for up to 512 rows a rank. A V4.1-Flash tuned
-    row there names a kernel family op_tests/test_mega_moe_v41_shared.py checks (gate_up unsplit or a SHARED_KSPLITS
-    split, down unsplit), or one the tiles do not reproduce (split 0), whose calls run dense. Each shape keeps at least one row
-    the tiles reproduce, so that check still compares the tiles against a dense kernel.
+    row there names a kernel family op_tests/test_mega_moe_v41_shared.py checks (gate_up unsplit or split-K in
+    SHARED_KSPLITS, down unsplit), or one the tiles do not reproduce (split 0), whose calls run dense. Each shape
+    keeps at least one row the tiles reproduce, so that check still compares the tiles against a dense kernel.
     """
     rows = _v41_tuned_rows()
     shapes = {
@@ -234,40 +231,20 @@ def test_tiles_fit_two_workgroups_a_cu():
     assert max(DispatchSlot) == DispatchSlot.SEND_CNT == DispatchSlot.SH_ACT_SCALE + 1
 
 
-def test_preloaded_variants_cover_the_calls(monkeypatch):
-    # No chip to read the dense tuned table for (as on a CPU-only host): every split of every tile.
-    def no_chip(*args):
-        raise RuntimeError("no gfx arch")
-
-    monkeypatch.setattr(v41, "dense_gate_up_ksplit", no_chip)
+def test_preloaded_variants_cover_the_calls():
     seen = set()
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= 512):
         variants = v41.v41_shared_variants(bucket, 512)
         for rows in range(1, 513):
             if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket:
                 assert {
-                    (split, v41.v41_shared_tile(rows)) for split in v41.SHARED_KSPLITS
+                    (1, v41.v41_shared_tile(rows)),
+                    (2, v41.v41_shared_tile(rows)),
                 } <= set(variants)
         seen |= set(variants)
     assert seen == {
         (s, t) for s in v41.SHARED_KSPLITS for t in ((32, 64, 128), (64, 128, 256))
     }
-
-
-def test_preloaded_variants_follow_the_tuned_table(monkeypatch):
-    """With the dense tuned table readable, a bucket preloads the (split, tile) its rows take and nothing for rows
-    that run dense."""
-    table = {
-        rows: (4 if rows <= 80 else 5 if rows <= 160 else 0) for rows in range(1, 513)
-    }
-    monkeypatch.setattr(v41, "dense_gate_up_ksplit", lambda rows, *a: table[rows])
-    for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= 512):
-        want = {
-            (table[rows], v41.v41_shared_tile(rows))
-            for rows in range(1, 513)
-            if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket and table[rows]
-        }
-        assert set(v41.v41_shared_variants(bucket, 512)) == want, bucket
 
 
 def _small_stub(layout_ok=True, mtpr=512, world=8, epr=48):
