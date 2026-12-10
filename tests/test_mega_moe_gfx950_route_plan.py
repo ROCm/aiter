@@ -2182,14 +2182,14 @@ def test_r1_v3_small_m_hot_buckets(quant):
 # fused routes take at any power-of-two capacity (0: none), the calls past it go staged. Pending fills; an entry
 # goes once its profile is fused at every max_tokens.
 _PRODUCTION_STAGED = {
-    # DeepSeek-V4.1-Flash DSpark draft MoE on EP4 / EP2: not a fused layout.
-    (4, 32, 5120, 2304, 3, "a8w4", "auto"): 0,
-    (4, 32, 5120, 2304, 3, "a4w4", "auto"): 0,
+    # DeepSeek-V4.1-Flash DSpark draft MoE on EP2: not a fused layout.
     (2, 64, 5120, 2304, 3, "a8w4", "auto"): 0,
     (2, 64, 5120, 2304, 3, "a4w4", "auto"): 0,
-    # The EP8 draft MoE: the small-input kernel only (BF16 rows; the large-input kernel sends FP8 rows).
+    # The EP8 / EP4 draft MoE: the small-input kernel only (BF16 rows; the large-input kernel sends FP8 rows).
     (8, 16, 5120, 2304, 3, "a8w4", "auto"): 1024,
     (8, 16, 5120, 2304, 3, "a4w4", "auto"): 1024,
+    (4, 32, 5120, 2304, 3, "a8w4", "auto"): 1024,
+    (4, 32, 5120, 2304, 3, "a4w4", "auto"): 1024,
     # MiniMax-M3.1 EP4 on its BF16 combine wire: the small-input kernel only (SwiGLU-OAI, BF16 rows).
     (4, 32, 6144, 3072, 4, "a8w4", "bf16"): 512,
     (4, 32, 6144, 3072, 4, "a4w4", "bf16"): 512,
