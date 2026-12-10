@@ -24,9 +24,10 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
 
 --suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
 reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W4: the small-input
-route with -1 slots on both bound layers, the staged route once (max_tokens=None), the large-input route, and a
-CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and A4W4: the small- and
-large-input routes; on A8W4 also forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the
+route with -1 slots on both bound layers, a hot-expert small-input call whose combine reads FP8 and BF16 rows,
+the staged route once (max_tokens=None), the large-input route, and a CUDA graph over both layers replayed
+against eager. DeepSeek-V4.1-Flash A8W4 and A4W4: the small-input route (uniform and hot-expert) and the
+large-input route; on A8W4 also forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the
 kernels where the plan takes it. The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the BF16 return of every
 route (configs) and its 1024-row small-input runtime on a hot-expert route, no rank sending FP8 rows.
 
@@ -2318,6 +2319,7 @@ def _run_routes(args, rank, world, device):
 CI_SMALL_ROWS = (64, 1, 33, 0, 50, 64, 2, 17)
 CI_LARGE_ROWS = (2048, 600, 0, 1024, 2048, 7, 1536, 2048)
 CI_DRAFT_ROWS = (1024, 520, 3, 700, 0, 1, 900, 640)
+CI_HOT_ROWS = (128, 96, 128, 0, 128, 77, 128, 128)
 
 
 def _ci_inputs(ctx, rows, seed, hot=False):
@@ -2373,9 +2375,18 @@ def _ci_call(ctx, args, rows, route, seed, hot=False):
     return x, w, ids, out
 
 
+def _ci_hot(ctx, args, seed):
+    """A hot-expert call on the small-input route: rank 0, holding the hot experts, sends FP8 rows to its
+    peers, so their combine reads both formats."""
+    _ci_call(ctx, args, CI_HOT_ROWS, ROUTE_SMALL_M, seed, hot=True)
+    fp8_peers = _fp8_peers(ctx.moe, ctx.device)
+    _ci_report(ctx, fp8_peers > 0, f"{ROUTE_SMALL_M} hot fp8_peers={fp8_peers}")
+
+
 def _ci_v4_pro(ctx, args):
-    """The small-input route with -1 slots on both bound layers, the staged route (max_tokens=None), the
-    large-input route, then a CUDA graph over both layers against eager."""
+    """The small-input route with -1 slots on both bound layers, a hot-expert small-input call, the staged
+    route (max_tokens=None), the large-input route, then a CUDA graph over both layers against eager.
+    """
     moe, rank, device = ctx.moe, ctx.rank, ctx.device
     x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed)
     if rank % 2:
@@ -2388,6 +2399,7 @@ def _ci_v4_pro(ctx, args):
         label = f"{ROUTE_SMALL_M} masked_slots layer={layer} rows={list(CI_SMALL_ROWS)}"
         _ci_check(ctx, args, label, out, x, w, ids, layer)
     ctx.bind(0, 0)
+    _ci_hot(ctx, args, args.seed + 7)
     x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed + 1)
     out = moe.forward(x, w, ids).clone()
     _barrier()
@@ -2397,8 +2409,9 @@ def _ci_v4_pro(ctx, args):
 
 
 def _ci_v41_flash(ctx, args):
-    """The small- and large-input routes; on the FP8 route also forward(shared_in=) == forward() +
-    shared_in.dense() bit for bit, in the kernels on every rank _shared_in_expected_fused names.
+    """The small-input route (uniform, then hot-expert) and the large-input one; on the FP8 route also
+    forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the kernels on every rank
+    _shared_in_expected_fused names.
     """
     moe, rank, device = ctx.moe, ctx.rank, ctx.device
     shared_in = (
@@ -2433,6 +2446,7 @@ def _ci_v41_flash(ctx, args):
             f"{route} shared_in rows={list(rows)} bad_elements={bad} kernel_ranks={kernel_ranks} "
             f"wrong_path_ranks={wrong_path}",
         )
+    _ci_hot(ctx, args, args.seed + 8)
 
 
 def _ci_draft(ctx, args):
