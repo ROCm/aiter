@@ -12,6 +12,7 @@ for both MI308X and MI300X CU counts, and checks the padded sorted reduction.
 import argparse
 import dataclasses
 import functools
+import inspect
 import itertools
 import os
 import re
@@ -28,6 +29,7 @@ from aiter.fused_moe import (
     AUX_SORT_OPUS,
     _staged_2stage_cfgs,
     flydsl_fallback_tag,
+    fused_moe,
     fused_topk,
     get_2stage_cfgs,
     moe_sorting,
@@ -522,13 +524,27 @@ def test_num_local_tokens_dispatch():
         assert kernel(v41, 1, limit, True) is None
 
 
+# The cu_num=80 per_1x128 FlyDSL rows, which the shipped tables no longer
+# name: on 80 CUs their non-atomic Down stages every route in a buffer that
+# needs about 6x the memory of the CK pair (1.3 GiB per call at 8192 tokens of
+# DeepSeek-V3 TP8), so those shapes run the CK pair again. The dispatch of a
+# block-scale FlyDSL row is still tested on these rows.
+BLOCK_SCALE_ROWS = [
+    str(Path(__file__).with_name("flydsl_moe_gfx942_cu80_rows") / name)
+    for name in ("tuned_fmoe_cu80_per_1x128.csv", "ds_v3_cu80_per_1x128.csv")
+]
+
+
 def block_scale_dispatch(
     token, shape, activation, doweight_stage1, cu_num=80, **options
 ):
-    """What get_2stage_cfgs resolves for a per_1x128 call of the shipped tuned
-    tables at ``cu_num`` CUs (80 by default): the FlyDSL config string, or (CK
-    stage-1 kernel, CK stage-2 kernel, block_m)."""
+    """What get_2stage_cfgs resolves for a per_1x128 call at ``cu_num`` CUs
+    (80 by default): of the cu_num=80 FlyDSL block-scale rows
+    (BLOCK_SCALE_ROWS) at 80 CUs, else of the shipped tuned tables. The FlyDSL
+    config string, or (CK stage-1 kernel, CK stage-2 kernel, block_m)."""
     env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
+    if cu_num == 80:
+        env["AITER_CONFIG_FMOE"] = os.pathsep.join(BLOCK_SCALE_ROWS)
     with patch.dict(os.environ, env, clear=True), patch(
         "aiter.fused_moe.cfg_2stages", None
     ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
@@ -2186,6 +2202,37 @@ def test_doweight_first_use_in_graph_capture():
         check_output(reference, impl(request), f"{config} eager after replay")
 
 
+def test_zero_tokens():
+    """A call with no tokens (an idle data-parallel rank's dummy step) on a
+    shape whose 1-token row is a FlyDSL row returns an empty output: the lookup
+    rounds 0 up to that row, whose kernels need at least one token."""
+    # The GLM-5.3 per_1x128 rows (a batch-1 row at 1 token) on 304 CUs.
+    request, _, _ = make_case(
+        1, 6144, 256, 257, 9, "per_1x128", "silu", "random", False
+    )
+    names = inspect.signature(inspect.unwrap(fused_moe)).parameters
+    kwargs = {
+        f.name: getattr(request, f.name)
+        for f in dataclasses.fields(request)
+        if f.name in names and getattr(request, f.name) is not None
+    }
+    for name in ("hidden_states", "topk_weight", "topk_ids"):
+        kwargs[name] = kwargs[name][:0]
+    with patch("aiter.fused_moe.get_cu_num", return_value=304):
+        get_2stage_cfgs.cache_clear()
+        try:
+            assert isinstance(
+                block_scale_dispatch(
+                    1, (6144, 256, 257, 9), ActivationType.Silu, False, cu_num=304
+                ),
+                str,
+            )
+            out = fused_moe(**kwargs)
+        finally:
+            get_2stage_cfgs.cache_clear()
+    assert out.shape == (0, 6144), out.shape
+
+
 def main():
     if get_gfx() != "gfx942":
         aiter.logger.warning(
@@ -2217,6 +2264,7 @@ def main():
     test_block_scale_tiny_groups()
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
+    test_zero_tokens()
     summarize(
         "Compact task table",
         [
