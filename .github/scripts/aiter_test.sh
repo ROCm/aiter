@@ -255,13 +255,15 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_v2.py)
             {
-                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) and the V4.1-Flash draft check on 8 GPUs when supported"
+                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4), the V4.1-Flash draft check and norm suite (Muse Spark EP8 / EP4 A4W4, V4-Pro EP8 A8W4) on 8 GPUs when supported"
             } | tee -a latest_test.log
             # The staged, small-input and large-input routes as production builds
             # them: accuracy against the fp32 reference and the staged route, layer
             # rebinding, CUDA graph replay. Then the EP8 DSpark draft MoE
             # (test_mega_moe_v41.py --check draft): BF16 rows on every route and its
             # small-input runtimes up to 1024 rows a rank against the staged route.
+            # Last, the post-GEMM2 RMSNorm on the staged and large-input routes (V4-Pro A8W4 runs
+            # the large-input tune's unit128_pre prefetch, which has to send unweighted rows too).
             # Needs an 8-XCD gfx950 and mori.
             test_cmd=(
                 timeout 60m
@@ -284,8 +286,14 @@ for file in "${sharded_files[@]}"; do
                         --network v41_flash
                     torchrun --standalone --nproc_per_node=8 \
                         "$(dirname "$test_file")/test_mega_moe_v41.py" --check draft
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
                         --network v41_flash --quant a4w4
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite norm \
+                        --network muse_spark --quant a4w4
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite norm \
+                        --network v4_pro --quant a8w4 --w1-gate-up interleaved
+                    exec torchrun --standalone --nproc_per_node=4 "$test_file" --suite norm \
+                        --network muse_spark --quant a4w4 --mtpr 4096
                 '
                 _ "$file"
             )

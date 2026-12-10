@@ -64,6 +64,36 @@ K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RA
 K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
+# EP8 / EP4 Muse Spark: 256 experts (32 / 64 per rank), top-8, 4096x4096, SiLU without a SwiGLU clamp, A4W4; the
+# large-input kernel only (LARGE_M_ONLY_LAYOUTS).
+MUSE_SPARK_EXPERTS = 256
+MUSE_SPARK_MODEL_DIM, MUSE_SPARK_INTER_DIM = 4096, 4096
+MUSE_SPARK_FUSED_LAYOUT = (
+    8,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+    MUSE_SPARK_EXPERTS,
+    8,
+)
+MUSE_SPARK_EP8_LAYOUT = (
+    8,
+    MUSE_SPARK_EXPERTS // 8,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+)
+MUSE_SPARK_EP4_FUSED_LAYOUT = (
+    4,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+    MUSE_SPARK_EXPERTS,
+    8,
+)
+MUSE_SPARK_EP4_LAYOUT = (
+    4,
+    MUSE_SPARK_EXPERTS // 4,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+)
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -87,12 +117,14 @@ V41_FLASH_FUSED_REDUNDANT = {
 M31_EP4_LAYOUT = (4, 32, 6144, 3072)
 M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6
-# and EP4 MiniMax-M3.1.
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6,
+# EP4 MiniMax-M3.1 and EP8 / EP4 Muse Spark.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
         K26_FUSED_LAYOUT,
+        MUSE_SPARK_FUSED_LAYOUT,
+        MUSE_SPARK_EP4_FUSED_LAYOUT,
         *(
             (layout[0], *layout[2:], 384 + redundant, 6)
             for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
@@ -113,6 +145,8 @@ FUSED_QUANTS = ("a8w4", "a4w4")
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
 # (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
 SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT, M31_EP4_LAYOUT})
+# (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a small-input kernel.
+LARGE_M_ONLY_LAYOUTS = frozenset({MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
 # small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
@@ -192,9 +226,19 @@ def instance_small_m_mtprs(
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
-# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
-_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0}
-_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
+# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7;
+# EP8 / EP4 Muse Spark runs SiLU without a clamp, A4W4 only.
+_FUSED_SWIGLU_LIMITS = {
+    K26_FUSED_LAYOUT: 0.0,
+    M31_FUSED_LAYOUT: 7.0,
+    MUSE_SPARK_FUSED_LAYOUT: 0.0,
+    MUSE_SPARK_EP4_FUSED_LAYOUT: 0.0,
+}
+_FUSED_LAYOUT_QUANTS = {
+    K26_FUSED_LAYOUT: ("a8w4",),
+    MUSE_SPARK_FUSED_LAYOUT: ("a4w4",),
+    MUSE_SPARK_EP4_FUSED_LAYOUT: ("a4w4",),
+}
 _FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
@@ -830,9 +874,9 @@ def fused_layout_supported(
     served with (FUSED_QUANTS, 10.0 and SiLU unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list
     it), on gfx950.
 
-    The small-input kernel serves every such layout up to small_m_max_mtpr(layout)
-    rows a rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
-    of the layouts outside SMALL_M_ONLY_LAYOUTS.
+    The small-input kernel serves every such layout but the LARGE_M_ONLY_LAYOUTS ones up to
+    small_m_max_mtpr(layout) rows a rank on 256-CU parts, the large-input kernel the capacities in
+    LARGE_M_MTPRS of the layouts outside SMALL_M_ONLY_LAYOUTS (large_m_layout_mtpr).
     """
     layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
@@ -2994,6 +3038,8 @@ def _tune_a4w4_large(
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
+    if layout in (MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT):
+        return _tune_muse_spark_large(config, bucket)
     return config
 
 
@@ -3005,6 +3051,24 @@ def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
             config.fused_stage1, khalf_pipe=True, xcd_n2=True, claim_pre=True
         ),
         fused_stage2=replace(config.fused_stage2, unit128_pre=True),
+    )
+
+
+def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """A4W4 EP8 / EP4 Muse Spark: V4-Pro's large-input knobs without the per-token combine wait, plus the
+    GEMM1 fold_tail V4-Pro's hidden 7168 cannot fit in LDS.
+    xcd_n stays off: it needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks, and Muse has 16 of each.
+    EP4 takes the EP8 knobs; of them, only the GEMM1 fold_tail was measured at EP4.
+    """
+    # Measured (norm instance): GEMM1 fold_tail gains 4-7% at MTPR 2048 and 2-3% at 16384 on 8 ranks,
+    # and 4-9% at MTPR 4096 (1024 to 4096 tokens a rank) on 4 ranks.
+    # GEMM2 fold_tail does not fit a 4096 inter dim's A-scale LDS rounds; comb_tok_wait (1-4%) would
+    # need the runtime's own payload arena.
+    config = _tune_v4_pro_large(config, bucket)
+    return replace(
+        config,
+        fused_stage1=replace(config.fused_stage1, fold_tail=16, mid_tail_rows=64),
+        fused_stage2=replace(config.fused_stage2, comb_tok_wait=False),
     )
 
 
@@ -3035,6 +3099,18 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     if bucket >= 8192:
         config = replace(config, fused_stage2=replace(config.fused_stage2, early_p=2))
     return config
+
+
+# skip_pad keeps one claim byte a GEMM2 m-block in the A-scale LDS bytes GEMM2 leaves unused (sort_block_m rows of
+# model_dim / 32 bytes without a GEMM1 fold_tail): top-8 layouts give more m-blocks than that above these MTPRs.
+_SKIP_PAD_MAX_MTPR = {MUSE_SPARK_EP8_LAYOUT: 16384}
+
+
+def _fit_skip_pad(config: MegaMoEConfig, layout, mtpr: int) -> MegaMoEConfig:
+    """``config`` without skip_pad above its layout's _SKIP_PAD_MAX_MTPR."""
+    if mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr):
+        return config
+    return replace(config, fused_stage2=replace(config.fused_stage2, skip_pad=False))
 
 
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -3082,7 +3158,9 @@ def _fused_config(
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
         if quant == "a4w4":
-            return _tune_a4w4_large(config, layout, bucket, mtpr)
+            return _fit_skip_pad(
+                _tune_a4w4_large(config, layout, bucket, mtpr), layout, mtpr
+            )
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
@@ -3172,6 +3250,13 @@ def select_fused_config(
         inter_dim=inter_dim,
     ):
         raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
+    if (
+        mtpr <= SMALL_M_MAX_MTPR
+        and (world_size, experts_per_rank, model_dim, inter_dim) in LARGE_M_ONLY_LAYOUTS
+    ):
+        raise ValueError(
+            f"no small-input config for mtpr={mtpr}: a large-input-only layout"
+        )
     if not 0 <= tokens <= mtpr:
         raise ValueError(f"tokens={tokens} must be in [0, {mtpr}]")
     if not 0 < experts_per_rank <= 256:

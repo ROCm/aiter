@@ -174,6 +174,7 @@ class _Fake(legacy.MegaMoEV2):
         self.model_dim, self.inter_dim, self.topk = model, INTER, topk
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self._s1_fixed_slot = plan.fixed_slot_dispatch
+        self.post_gemm2_rmsnorm, self.w1_gate_up_separated = False, False
         self._small_m_runtimes = [
             _Small(self.log, m, ready) for m in plan.small_m_mtprs
         ]
@@ -211,7 +212,9 @@ class _Fake(legacy.MegaMoEV2):
              prepared)
         )  # fmt: skip
 
-    def _run_stage2(self, run_tokens, stream, slice_output, config, combine_ids=None):
+    def _run_stage2(
+        self, run_tokens, stream, slice_output, config, combine_ids=None, post_norm=None
+    ):
         self.log.append(
             ("stage2", run_tokens, _value(stream), slice_output, config,
              _value(combine_ids))
@@ -355,6 +358,13 @@ CASES = {
         {"max_tokens": 100, "env": "0"},
         True,
     ),
+    "norm weight without the norm": (
+        "routed",
+        {},
+        7,
+        {"max_tokens": 600, "post_gemm2_rms_weight": torch.ones(MODEL).bfloat16()},
+        False,
+    ),
 }
 
 
@@ -400,6 +410,11 @@ PREQUANT = {
     "staged only, max_tokens": ("compact", 6, {"max_tokens": 100}),
     "too many tokens": ("fixed", 129, {}),
     "max_tokens below the rows": ("routed", 6, {"max_tokens": 5}),
+    "norm weight without the norm": (
+        "routed",
+        6,
+        {"max_tokens": 700, "post_gemm2_rms_weight": torch.ones(MODEL).bfloat16()},
+    ),
 }
 
 
@@ -458,6 +473,19 @@ def test_off_gfx950_stays_legacy(streams, monkeypatch):
     with moev2_mode(path.NAME), mock.patch.object(path, "run", runs.append):
         mega.forward(x, wts, ids)
     assert runs == [] and mega.log[-1][0] == "stage2"
+
+
+def test_post_norm_stays_legacy(streams):
+    """The path has no post-GEMM2 RMSNorm: a norm instance runs legacy."""
+    x, wts, ids = _inputs(3)
+    mega = INSTANCES["fixed"]()
+    mega.post_gemm2_rmsnorm, mega._unit_wts = True, torch.ones(mega.mtpr, TOPK)
+    streams.log = mega.log
+    weight = torch.ones(MODEL, dtype=torch.bfloat16)
+    with moev2_mode(path.NAME), mock.patch.object(paths, "route_to_v2") as route:
+        mega.forward(x, wts, ids, post_gemm2_rms_weight=weight)
+    route.assert_not_called()
+    assert mega.log[-1][0] == "stage2"
 
 
 def test_hook_passes_every_argument(streams):
@@ -646,6 +674,64 @@ def test_template_builds_no_large_input_route_on_a_small_input_only_layout(
     assert "route=small_m:256" in template.resolve(1, False).description
     top = small[-1]
     assert f"route=small_m:{top}" in template.resolve(top, False).description
+
+
+@pytest.mark.parametrize("world", [8, 4])
+def test_template_builds_no_small_input_route_on_a_large_input_only_layout(
+    device, world
+):
+    """Muse Spark A4W4 (EP8 and EP4) has the fused large-input kernel only, which takes
+    every call of a routed instance."""
+    template = path.MegaMoEV2Template(
+        _meta_weights(256 // world, model=4096, inter=4096),
+        world_size=world,
+        model_dim=4096,
+        inter_dim=4096,
+        experts=256,
+        topk=8,
+        max_tokens_per_rank=2048,
+        quant="a4w4",
+        routed=True,
+    )
+    plan = template.bundle_plan()
+    assert plan.small_m_mtprs == () and plan.large_m
+    for tokens in (1, 512, 2048):
+        assert "route=large_m:2048" in template.resolve(tokens, False).description
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        seg_mod.MegaV2Spec(
+            8, 7168, 3072, 384, 6, "a8w4", 1024, swiglu_limit=10.0, routed=True
+        ),
+        seg_mod.MegaV2Spec(
+            8, 5120, 2304, 128, 3, "a8w4", 8192, swiglu_limit=10.0, routed=True
+        ),
+        seg_mod.MegaV2Spec(8, 4096, 4096, 256, 8, "a4w4", 2048, routed=True),
+        seg_mod.MegaV2Spec(4, 4096, 4096, 256, 8, "a4w4", 2048, routed=True),
+    ],
+    ids=["v4-pro", "v4.1-flash-draft", "muse-spark-ep8", "muse-spark-ep4"],
+)
+def test_the_spec_plans_what_the_constructor_builds(spec):
+    """The spec's plan is the plan the constructor builds (run dry, as `instance_need`
+    runs it), or `MegaMoEV2Segment.prepare()` refuses the instance: on a layout with
+    both fused routes, one with the small-input route only, and Muse Spark's, with the
+    large-input route only. It needs no mori: the dry run's shmem calls are
+    `_counting_shmem`'s."""
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    weights = _meta_weights(
+        spec.experts // spec.world_size, model=spec.model_dim, inter=spec.inter_dim
+    )
+    dev = torch.device("cuda", 0)
+    with dry_run("gfx950", 256), seg_mod._counting_shmem(dev, []):
+        fake = [
+            torch.empty(t.shape, dtype=t.dtype, device=dev)
+            for t in (weights.w1, weights.w1_scale, weights.w2, weights.w2_scale)
+        ]
+        built = seg_mod._build(spec, 0, *fake)._bundle_plan
+    assert built == spec.bundle_plan("gfx950", 256)
 
 
 @pytest.mark.parametrize(

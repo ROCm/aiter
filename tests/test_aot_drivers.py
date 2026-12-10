@@ -164,9 +164,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         # V4-Pro (3 MTPRs x 3 EPLB profiles x 2 quants), Kimi-K3 (3 x 2),
         # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each), their DSpark
         # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs, a8w4) and
-        # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each) and
-        # M3.1 EP4 (2 x 2); one job serves every rank.
-        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4)
+        # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each),
+        # M3.1 EP4 (2 x 2) and Muse Spark EP8 / EP4 (6 MTPRs each, a4w4); one job serves every rank.
+        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4 + 2 * 6)
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
             sorted(
@@ -409,3 +409,65 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                 },
                 {8192, 16384, 32768},
             )
+
+    def test_muse_spark_profile(self):
+        """Muse Spark as vLLM builds its MoE layers: A4W4 with the zero-centered post-GEMM2
+        RMSNorm on the staged MoE's separated gate/up W1, at every large-input capacity of EP8
+        and EP4, and MegaMoEV2 built with them. No other profile takes the norm or separated W1.
+        """
+        from aiter.aot.flydsl import mega_moe
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+            LARGE_M_MTPRS,
+            MUSE_SPARK_EP4_LAYOUT,
+            MUSE_SPARK_EP8_LAYOUT,
+        )
+
+        jobs = mega_moe.production_jobs()
+        muse = [job for job in jobs if job["post_gemm2_rmsnorm"]]
+        layouts = (MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT)
+        self.assertEqual(
+            sorted(
+                (job["world_size"], job["experts_per_rank"], job["mtpr"])
+                for job in muse
+            ),
+            sorted((*layout[:2], mtpr) for layout in layouts for mtpr in LARGE_M_MTPRS),
+        )
+        self.assertEqual(len({job["kernel_name"] for job in muse}), len(muse))
+        for job in muse:
+            self.assertIn(
+                (
+                    job["world_size"],
+                    job["experts_per_rank"],
+                    job["model_dim"],
+                    job["inter_dim"],
+                ),
+                layouts,
+            )
+            self.assertEqual(
+                (job["topk"], job["quant"], job["swiglu_limit"], job["act"]),
+                (8, "a4w4", 0.0, "silu"),
+            )
+            kwargs = mega_moe._moe_kwargs(job)
+            self.assertEqual(
+                (
+                    kwargs["post_gemm2_rmsnorm"],
+                    kwargs["post_gemm2_rms_zero_centered"],
+                    kwargs["w1_gate_up"],
+                    kwargs["experts"],
+                    kwargs["max_tok_per_rank"],
+                ),
+                (True, True, "separated", 256, job["mtpr"]),
+            )
+        self.assertTrue(
+            all(
+                job["w1_gate_up"] == "interleaved"
+                for job in jobs
+                if not job["post_gemm2_rmsnorm"]
+            )
+        )
+        self.assertFalse(
+            any(
+                job["post_gemm2_rmsnorm"]
+                for job in mega_moe.production_jobs(quants=("a8w4",))
+            )
+        )
