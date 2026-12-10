@@ -372,6 +372,7 @@ def test_config_strings():
     for quant in ("ptpc", "per_tensor"):
         problem = _Problem(512, 385, 1152, 5120, 5120, 576, 7, quant)
         assert (m32.unsupported_reason(problem) is None) == (quant == "ptpc")
+        assert Config.from_string("32_128_64_True").unsupported_reason(problem)
     batch1 = _Problem(1, 8, 256, 512, 512, 128, 2, "no")
     assert Config.from_string("16_16_16_False").unsupported_reason(batch1) is None
     for tile in ("32_16_16_False", "16_16_32_False", "16_128_64_False"):

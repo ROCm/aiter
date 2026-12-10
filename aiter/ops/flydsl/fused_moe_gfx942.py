@@ -300,7 +300,7 @@ class Config:
             and problem.quant_type != "no"
             and self.BLOCK_M * problem.inter_dim % 4096 != 0
             and not (
-                self.BLOCK_M == 32
+                tile == (32, 128, 128)
                 and problem.inter_dim == 576
                 and problem.quant_type == "ptpc"
             )

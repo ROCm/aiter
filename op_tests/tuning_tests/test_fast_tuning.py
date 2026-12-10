@@ -91,16 +91,19 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
 
         with mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz):
             for act, weight, expected in (
-                ("float8_e4m3fnuz", "float8_e4m3fnuz", "ptpc"),
-                ("float8_e4m3fn", "float8_e4m3fn", "ptpc"),
-                ("float8_e4m3fnuz", "int4", None),
-                ("int8", "float8_e4m3fnuz", None),
+                ("torch.float8_e4m3fnuz", "torch.float8_e4m3fnuz", "ptpc"),
+                ("torch.float8_e4m3fn", "torch.float8_e4m3fn", "ptpc"),
+                ("dtypes.fp8", "dtypes.fp8", "ptpc"),
+                ("dtypes.fp8", "dtypes.i4x2", None),
+                ("dtypes.fp8", "unknown.weight_type", None),
+                ("torch.float8_e4m3fnuz", "torch.int4", None),
+                ("torch.int8", "torch.float8_e4m3fnuz", None),
             ):
                 with self.subTest(act=act, weight=weight):
                     row = {
                         "q_type": str(moe.QuantType.per_Token),
-                        "q_dtype_a": f"torch.{act}",
-                        "q_dtype_w": f"torch.{weight}",
+                        "q_dtype_a": act,
+                        "q_dtype_w": weight,
                     }
                     self.assertEqual(
                         moe._gfx942_flydsl_tuning_quant_type(row), expected

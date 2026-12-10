@@ -453,6 +453,8 @@ def _parse_tuning_type(value):
     try:
         if namespace == "torch" and separator:
             parsed = getattr(torch, name)
+        elif namespace == "dtypes" and separator:
+            parsed = getattr(dtypes, name)
         elif namespace == "ActivationType" and separator:
             parsed = str2ActivationType(name)
         elif (namespace == "QuantType" and separator) or not separator:
@@ -474,8 +476,11 @@ def _gfx942_flydsl_tuning_quant_type(row):
     if row["q_type"] != str(QuantType.per_Token):
         return ""
     for column in ("q_dtype_a", "q_dtype_w"):
-        dtype = dtypes.normalize_fp8_dtype(_parse_tuning_type(row[column]))
-        if dtype != torch.float8_e4m3fnuz:
+        try:
+            dtype = _parse_tuning_type(row[column])
+        except ValueError:
+            return None
+        if dtypes.normalize_fp8_dtype(dtype) != torch.float8_e4m3fnuz:
             return None
     return "ptpc"
 
