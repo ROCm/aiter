@@ -137,6 +137,17 @@ extra_len)` compressed keys. Without `extra_len`, there is no cap.
 The benchmark runs one shared KV head with one head dimension, so the tool
 skips shapes with `hkv` other than 1 or `dv` other than `dqk`.
 
+### Manifold-constrained hyper-connections (`mhc`)
+
+| Field | Type   | Description                                     |
+|-------|--------|-------------------------------------------------|
+| `n`   | int    | Number of residual streams.                     |
+| `C`   | int    | Hidden size per residual stream.                |
+| `op`  | string | DSV4 operation: `"pre"`, `"post"`, or `"head"`. |
+
+MHC shapes are replicated and are not divided by TP. The benchmark supports
+the `time` and `bandwidth` metrics.
+
 ## Example
 
 ```json
