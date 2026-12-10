@@ -684,13 +684,18 @@ def gfx1250_candidates(m, n, k):
         k128_sweep_kernels,
         kernel_fits_shape,
         kernels_list,
+        reg_splitk_kernels,
     )
 
     return [
         (kernel_id, ki)
-        for kernel_id, ki in chain(kernels_list.items(), k128_sweep_kernels.items())
+        for kernel_id, ki in chain(
+            kernels_list.items(),
+            k128_sweep_kernels.items(),
+            reg_splitk_kernels.items(),
+        )
         if not ki.a_preshuffle
-        and (ki.split_k == 1 or ki.fused_splitk)
+        and (ki.split_k == 1 or ki.fused_splitk or ki.reg_splitk)
         and kernel_fits_shape(ki, m, n, k, n_tail=True)
     ]
 

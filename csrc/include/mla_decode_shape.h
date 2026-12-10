@@ -59,7 +59,7 @@ inline bool mla_ps1_rows_packed_shape(const std::string_view arch_id,
 {
     return flydsl_ps1 && (arch_id == "gfx1250" || arch_id == "gfx1250-strict") &&
            (q_dtype == AITER_DTYPE_fp8) && (kv_dtype == AITER_DTYPE_fp8) && (num_heads == 96) &&
-           (max_seqlen_qo == 5);
+           ((max_seqlen_qo == 4) || (max_seqlen_qo == 5));
 }
 
 // Unset selects automatically; 1 skips the profitability check and 0 disables packing.
@@ -82,6 +82,28 @@ inline int32_t mla_ps1_qo_pass_rows(const std::string_view arch_id,
                            arch_id, num_heads, max_seqlen_qo, q_dtype, kv_dtype, flydsl_ps1) &&
                        (num_batches >= kMlaPs1PackMinBatches) && (mla_ps1_pack_rows_mode() != 0);
     return packs ? kMlaPs1QoPassRows : 0;
+}
+
+// Query rows of one packed qo tile: the fewest whose query-head rows fill whole KV passes
+// (QH96: 4 rows, 3 passes), at most the whole query. The planner cuts a longer query into
+// such tiles and a shorter last one, as many passes as one tile of the whole query but fewer
+// fp32 partial rows per split (mla_v12_qo_tile_size). AITER_MLA_PS1_PACK_TILE_ROWS=<n> sets
+// the rows instead (n >= max_seqlen_qo: one tile of the whole query).
+inline int32_t mla_ps1_pack_tile_rows(const int32_t num_heads, const int32_t max_seqlen_qo)
+{
+    const int32_t max_rows = (max_seqlen_qo > 1) ? max_seqlen_qo : 1;
+    const char* env        = std::getenv("AITER_MLA_PS1_PACK_TILE_ROWS");
+    const int32_t want     = (env == nullptr) ? 0 : std::atoi(env);
+    if(want > 0)
+    {
+        return (want < max_rows) ? want : max_rows;
+    }
+    int32_t rows = 1;
+    while((rows < max_rows) && ((rows * num_heads) % kMlaPs1QoPassRows != 0))
+    {
+        ++rows;
+    }
+    return rows;
 }
 
 namespace aiter_mla_decode_shape_detail {
