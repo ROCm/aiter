@@ -62,13 +62,13 @@ def unsupported_reason(h: int, hg: int) -> str | None:
     return None
 
 
-def jobs_for_shape(h: int, hg: int) -> list[dict]:
+def jobs_for_shape(h: int, hg: int, cu_num: int = _CU_NUM) -> list[dict]:
     """A job per optional argument pair, over the BV rule's range of batches."""
     return [
         {
             "kernel_name": f"gdn_fused_prefill_h{h}_hg{hg}",
             "gfx": AOT_ARCH_DEFAULT,
-            "cu_num": _CU_NUM,
+            "cu_num": cu_num,
             "H": h,
             "Hg": hg,
             "has_track": has_track,
@@ -80,7 +80,9 @@ def jobs_for_shape(h: int, hg: int) -> list[dict]:
     ]
 
 
-def shape_jobs(shapes: dict[str, list] = DEFAULT_SHAPES) -> list[dict]:
+def shape_jobs(
+    shapes: dict[str, list] = DEFAULT_SHAPES, cu_num: int = _CU_NUM
+) -> list[dict]:
     """Every job of ``shapes``; an unsupported shape warns and is skipped."""
     jobs = []
     for model, entries in shapes.items():
@@ -89,7 +91,7 @@ def shape_jobs(shapes: dict[str, list] = DEFAULT_SHAPES) -> list[dict]:
             if reason:
                 print(f"  [WARN] {model}: {h}:{hg} unsupported ({reason}), skipping")
                 continue
-            jobs.extend(jobs_for_shape(h, hg))
+            jobs.extend(jobs_for_shape(h, hg, cu_num))
     return dedupe_jobs(jobs)
 
 
@@ -136,8 +138,9 @@ def describe(job: dict) -> str:
 
 
 def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
+    cu_num = _replay.job_cu_num(args, _CU_NUM)
     if args is None or not args.shape:
-        return shape_jobs()
+        return shape_jobs(cu_num=cu_num)
     jobs = []
     for spec in args.shape:
         h, hg = parse_shape(spec)
@@ -145,7 +148,7 @@ def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list
         if reason:
             print(f"Error: {spec} is unsupported: {reason}")
             sys.exit(1)
-        jobs.extend(jobs_for_shape(h, hg))
+        jobs.extend(jobs_for_shape(h, hg, cu_num))
     return dedupe_jobs(jobs)
 
 
