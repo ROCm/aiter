@@ -1163,6 +1163,30 @@ def _fallback_split_k(config: dict) -> int:
     return 0 if split is None or math.isnan(split) else int(split)
 
 
+@functools.lru_cache(maxsize=4096)
+def _flydsl_a8w8_untuned_kernel(
+    m: int, n: int, k: int, int8: bool, cu_num: int
+) -> str | None:
+    """The FlyDSL kernel of a gfx950 row-major a8w8 shape that has no tuned
+    row, or None where the CK default kernel stays.
+
+    From the tile alone, no shape table: the 1-wave kernel of 16 x 16 output
+    tiles when M is one 16-row block and the launch is at most one workgroup
+    (one wave) a CU. Such a call is host bound, and that launch has the
+    shorter host path; with more column blocks than CUs, or more row blocks
+    (each reading B again), the CK kernel wins part of the shapes in device
+    time. Measured against CK at M = 1 .. 16384 x the (N, K) of the tuned
+    table (cu_num 256), INT8 and FP8.
+    """
+    if m > 16 or -(-n // 16) > cu_num:
+        return None
+    if importlib.util.find_spec("flydsl") is None:
+        return None
+    from .flydsl.gemm_a8w8_1wave import fits_shape, kernel_name
+
+    return kernel_name(1, 1, int8) if fits_shape(1, 1, m, n, k) else None
+
+
 def gemm_a8w8_CK(
     XQ: Tensor,
     WQ: Tensor,
@@ -1209,6 +1233,15 @@ def gemm_a8w8_CK(
             splitK = ck_config["splitK"]
         else:
             splitK = 0
+            # No tuned row: the FlyDSL default of the shape, where it has one.
+            if bias is None and get_gfx() == "gfx950":
+                name = _flydsl_a8w8_untuned_kernel(
+                    m, n, k, WQ.dtype == dtypes.i8, get_cu_num()
+                )
+                if name is not None:
+                    out = gemm_a8w8_flydsl(XQ, WQ, x_scale, w_scale, Y, name)
+                    if out is not None:
+                        return out
     try:
         return gemm_a8w8_ck(XQ, WQ, x_scale, w_scale, Y, bias, splitK)
     except RuntimeError as e:
