@@ -196,7 +196,14 @@ def generate_data(m, n, k, seed, device="cuda"):
     w_scale = torch.rand([scale_n, scale_k], dtype=dtypes.fp32, device=device)
     weight_shuffle = shuffle_weight(weight, layout=(16, 16))
     out = torch.empty(m, n, dtype=dtypes.bf16, device=device)
-    x_scale_t = x_scale.transpose(0, 1).contiguous().view(*x_scale.shape)
+    x_scale_t = x_scale.transpose(0, 1).contiguous()
+    # gfx950 callers (SGLang) pass the bpreshuffle x_scale as a column-major
+    # [M, K/128] view of these bytes, so validate every kernel with that layout.
+    x_scale_t = (
+        x_scale_t.transpose(0, 1)
+        if get_gfx() == "gfx950"
+        else x_scale_t.view(*x_scale.shape)
+    )
     zero_bias = torch.zeros((1, n), dtype=torch.float32, device=device)
     return {
         "x": x,
