@@ -18,6 +18,7 @@ from ..jit.utils.asm_guard import is_gfx1250_asm_supported
 from ..jit.utils.chip_info import get_gfx_runtime
 
 __all__ = [
+    "MEGA_MHC_OUT_DTYPES",
     "MEGA_MHC_RES_KS",
     "MegaMHCWorkspace",
     "mega_mhc",
@@ -695,7 +696,7 @@ def mega_mhc(
     out_dtype="fp8_per_token" (gfx942 ASM seam only: raw FP32 fn, post-mix,
     H=5120) returns (q, scale) in place of norm: the RMSNorm quantized per row
     by aiter's rmsnorm_quant, q the FP8 (T, H) values (aiter dtypes.fp8) and
-    scale the FP32 (T, 1) per-row scale amax / FP8 max, the pair a per-token
+    scale the FP32 (T, 1) per-row scale max(amax, 1e-10) / FP8 max, the pair a per-token
     FP8 GEMM reads. No BF16 norm is written. It quantizes the FP32 norm, where
     norm + dynamic_per_token_scaled_quant would quantize its BF16 rounding.
 
@@ -791,12 +792,13 @@ def mega_mhc(
                     residual_out,
                     per_token=out_dtype == "fp8_per_token",
                 )
-            fn = mega_mhc_shuffle_fn(fn)
         if out_dtype == "fp8_per_token":
             raise RuntimeError(
                 "Mega-MHC fp8_per_token requires the gfx942 ASM seam: raw FP32 fn, "
                 "post-mix and an ASM-supported H"
             )
+        if not w_preshuffle_bf16:
+            fn = mega_mhc_shuffle_fn(fn)
         if workspace is None:
             scratch = _prepare_scratch(device, t, h)
         else:
