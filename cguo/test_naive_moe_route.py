@@ -82,12 +82,11 @@ def run_case(recv, num_valid, rank, seed):
     comb_row0 = torch.tensor([0, 7, 100003, 4000], dtype=torch.int32, device=dev)
     errors = []
     for call in range(2):  # the second call checks that psum reset the counters
-        scatter = None if call == 0 else (wts, comb_row0, max_tokens, units)
-        got = naive_route_gather(
+        rows, psum, a, a_scale, row_map = naive_route_gather(
             x, x_s_wire, ids, nv, first_expert=first, experts=EPR, align=align,
-            m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k, scatter=scatter,
+            m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k,
+            scatter=(wts, comb_row0, max_tokens, units),
         )  # fmt: skip
-        rows, psum, a, a_scale = got[:4]
         torch.cuda.synchronize()
         if not torch.equal(psum, ref_psum):
             errors.append(f"call {call}: psum differs")
@@ -115,14 +114,12 @@ def run_case(recv, num_valid, rank, seed):
         a_scale_rows = a_scale.permute(0, 2, 1, 3).reshape(m_rows, HIDDEN // 32)
         if not torch.equal(a_scale_rows[r], x_s_wire[tok, : HIDDEN // 32]):
             errors.append(f"call {call}: scale rows differ")
-        if scatter is not None:
-            row_map = got[4]
-            k = kept.nonzero()[:, 1]
-            dst = comb_row0[tok // max_tokens] + ((tok % max_tokens) * TOPK + k).to(torch.int32) * units
-            if not torch.equal(row_map[r, 0], dst):
-                errors.append(f"call {call}: row map destinations differ")
-            if not torch.equal(row_map[r, 1].view(torch.float32), wts[kept]):
-                errors.append(f"call {call}: row map weights differ")
+        k = kept.nonzero()[:, 1]
+        dst = comb_row0[tok // max_tokens] + ((tok % max_tokens) * TOPK + k).to(torch.int32) * units
+        if not torch.equal(row_map[r, 0], dst):
+            errors.append(f"call {call}: row map destinations differ")
+        if not torch.equal(row_map[r, 1].view(torch.float32), wts[kept]):
+            errors.append(f"call {call}: row map weights differ")
 
     ok = not errors
     print(
