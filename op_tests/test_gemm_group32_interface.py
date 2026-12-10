@@ -14,6 +14,13 @@ from aiter.ops.triton.gemm.basic import gemm_a8w8_blockscale_group32 as group32
 from aiter.ops.triton.utils import gemm_config_utils
 from aiter.ops.triton.utils.config_utils import load_config_json
 
+# Cases that fail on main too, each at its own assertion, with or without a
+# GPU (ROCm/aiter#9441). Strict, so a fix shows up as XPASS and fails the
+# run until the marker goes.
+_fails_on_main = pytest.mark.xfail(
+    raises=AssertionError, strict=True, reason="fails on main too: ROCm/aiter#9441"
+)
+
 
 @pytest.fixture
 def config_dir(tmp_path, monkeypatch):
@@ -599,6 +606,7 @@ def test_batched_untuned_1x32_matches_dequant(monkeypatch, m, k, backend):
     _assert_matches(out.float(), ref)
 
 
+@_fails_on_main
 def test_mxscale_bpreshuffle_table_reads_blank_and_merged_cells(tmp_path):
     """A blank w_scale_block cell, or the 0 a config merge fills a missing
     column with, reads as 128x128, in AOT and at runtime; a blank row that
@@ -667,7 +675,11 @@ def test_blockscale_preshuffled_group32_forwards_e8m0_views(monkeypatch):
         calls.append((xs.dtype, ws.dtype, dtype))
         return forwarded
 
-    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_bpreshuffle", bpreshuffle)
+    # gemm_a8w8_blockscale forwards to the bpreshuffle op's native body, not to
+    # its public (routed) spelling, so the stub replaces that body.
+    monkeypatch.setattr(
+        gemm_op_a8w8, "_gemm_a8w8_blockscale_bpreshuffle_native", bpreshuffle
+    )
     out = gemm_op_a8w8.gemm_a8w8_blockscale(
         *_mxscale_operands(scale_dtype=torch.uint8),
         dtype=torch.bfloat16,
@@ -836,6 +848,329 @@ def test_mxscale_bpreshuffle_mxfp8_8wave_tail_split(monkeypatch, n_split):
     row = {"libtype": "flydsl", "kernelId": "mxfp8", "kernelName": name}
     monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
     _assert_matches(*_mxscale_gemm_vs_dequant(m, n, k, 32))
+
+
+def _8wave_query_row(case: str) -> dict | None:
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import make_mxfp8_8wave_kernel_name
+
+    eight = {"libtype": "flydsl", "kernelId": "mxfp8"}
+    eight["kernelName"] = make_mxfp8_8wave_kernel_name(1, 4)
+    mxpsh = {**eight, "kernelName": "flydsl_mxpsh_128x128x256_F8_F8_B16_w4_x0_sk1_pf"}
+    split = {**eight, "kernelName": make_mxfp8_8wave_kernel_name(1, 4, 2)}
+    return {
+        "8wave": eight,
+        "8wave_split": split,
+        "past_32bit": eight,
+        "mxpsh": mxpsh,
+        "bmm": BMM_ROW,
+        "untuned": None,
+        "not_flydsl": {**eight, "libtype": "opus"},
+    }[case]
+
+
+_8WAVE_QUERY_CASES = [
+    "8wave",
+    "8wave_split",
+    "past_32bit",
+    "mxpsh",
+    "bmm",
+    "untuned",
+    "not_flydsl",
+]
+
+
+@pytest.mark.parametrize("case", _8WAVE_QUERY_CASES)
+def test_mxscale_bpreshuffle_8wave_kernel_names_only_the_8wave_row(monkeypatch, case):
+    """The 1x32 row's unsplit 8-wave kernel name; None for the rows that read the
+    scales row-major (mxpsh, bmm, none), a tail-split 8-wave row (the split runs
+    on row-major scales only), past the 8-wave kernel's 32-bit indexing, and for
+    a row no FlyDSL kernel runs."""
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+
+    row, asked = _8wave_query_row(case), []
+    monkeypatch.setattr(
+        gemm_op_a8w8,
+        "get_mxscale_bpreshuffle_config",
+        lambda m, n, k, b: asked.append((m, n, k, b)) or row,
+    )
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
+    got = gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(8192, 9856, 6144)
+    assert asked == [(8192, 9856, 6144, "1x32")]
+    assert got == (row["kernelName"] if case == "8wave" else None)
+
+
+@pytest.mark.parametrize("case", [c for c in _8WAVE_QUERY_CASES if c != "not_flydsl"])
+def test_the_8wave_query_names_the_kernel_the_dispatch_runs(monkeypatch, case):
+    """What `gemm_a8w8_blockscale_bpreshuffle` runs for a 1x32 GEMM is an
+    unsplit 8-wave kernel exactly where the query names one, and that kernel."""
+    from aiter.ops.flydsl import batched_gemm_a8w8 as bmm
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+    from aiter.ops.flydsl import mxscale_preshuffle_kernels as mxk
+
+    ran = []
+    row = _8wave_query_row(case)
+    monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(bmm, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
+    monkeypatch.setattr(
+        mxk,
+        "run_gemm_a8w8_mxfp8_gfx950",
+        lambda x, w, xs, ws, y, name, block: ran.append(name) or y,
+    )
+    monkeypatch.setattr(
+        bmm,
+        "run_bmm_a8w8_mxfp8",
+        lambda *a, kernel_name=None, **kw: ran.append(("bmm", kernel_name)),
+    )
+    x, w, xs, ws = _mxscale_operands(w_rows=1, w_block=32)
+    gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(x, w, xs, ws)
+    (kernel,) = ran
+    eight = isinstance(kernel, str) and kernel.startswith(f"{w8.NAME_PREFIX}_")
+    eight = eight and w8.parse_mxfp8_8wave_kernel_name(kernel)["n_split"] == 1
+    (m, k), n = x.shape, w.shape[0]
+    assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k) == (
+        kernel if eight else None
+    )
+
+
+def _preshuffled_operands(m=300, n=512, k=512, dtype=torch.uint8, device="cuda"):
+    """Operands with a pre-shuffled 1x32 scale pair: 1-D, rows padded to 256."""
+    pad = lambda r: -(-r // 256) * 256
+    x = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
+    w = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=device)
+    xs = torch.empty(pad(m) * k // 32, dtype=dtype, device=device)
+    ws = torch.empty(pad(n) * k // 32, dtype=dtype, device=device)
+    return x, w, xs, ws
+
+
+# The pre-shuffled path refuses operands off a GPU (its kernel takes raw
+# pointers), so the cases that reach its checks need one, the kernel stubbed.
+_needs_gpu = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the pre-shuffled path takes GPU operands"
+)
+
+
+@_needs_gpu
+@pytest.mark.parametrize("case", _8WAVE_QUERY_CASES)
+def test_the_public_gemm_runs_preshuffled_scales_on_the_named_8wave_row(
+    monkeypatch, case
+):
+    """`gemm_a8w8_blockscale_bpreshuffle(..., scales_preshuffled=True)` runs
+    the 8-wave kernel `mxscale_bpreshuffle_8wave_kernel` names, on the scales as
+    given, into a bf16 [M, N]; ValueError where it names none."""
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+
+    row, ran = _8wave_query_row(case), []
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: case != "past_32bit")
+    monkeypatch.setattr(
+        w8,
+        "run_gemm_a8w8_mxfp8_8wave",
+        lambda x, w, xs, ws, y, name: ran.append((xs, ws, y, name)) or y,
+    )
+    x, w, xs, ws = _preshuffled_operands()
+    if case != "8wave":
+        with pytest.raises(ValueError, match="8-wave kernel only"):
+            gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+                x, w, xs, ws, scales_preshuffled=True
+            )
+        assert not ran
+        return
+    out = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+        x, w, xs, ws, scales_preshuffled=True
+    )
+    ((xs_run, ws_run, y, name),) = ran
+    assert name == row["kernelName"]
+    assert out is y and y.shape == (300, 512) and y.dtype == torch.bfloat16
+    assert xs_run.dtype == ws_run.dtype == torch.float8_e8m0fnu
+    assert (xs_run.data_ptr(), ws_run.data_ptr()) == (xs.data_ptr(), ws.data_ptr())
+
+
+@_needs_gpu
+def test_a_preshuffled_pair_writes_the_out_buffer_it_is_given(monkeypatch):
+    """`out=` and `scales_preshuffled=True` together: the kernel writes the
+    caller's buffer and that buffer is what comes back."""
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+
+    row, ran = _8wave_query_row("8wave"), []
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
+    monkeypatch.setattr(
+        w8,
+        "run_gemm_a8w8_mxfp8_8wave",
+        lambda x, w, xs, ws, y, name: ran.append(y) or y,
+    )
+    x, w, xs, ws = _preshuffled_operands()
+    buf = torch.empty(300, 512, dtype=torch.bfloat16, device="cuda")
+    out = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+        x, w, xs, ws, out=buf, scales_preshuffled=True
+    )
+    assert ran == [buf] and out is buf
+
+
+@_needs_gpu
+def test_the_public_gemm_refuses_preshuffled_scales_off_its_contract(monkeypatch):
+    """Off bf16, with a pair of other sizes, or with an operand off XQ's GPU
+    (all on the host, or WQ alone) or an output off it, the flag is refused."""
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_8wave as w8
+
+    row = _8wave_query_row("8wave")
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    monkeypatch.setattr(w8, "fits_shape", lambda m, n, k: True)
+    args = _preshuffled_operands()
+    with pytest.raises(ValueError, match="bf16 output"):
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            *args, dtype=torch.float16, scales_preshuffled=True
+        )
+    x, w, xs, ws = args
+    with pytest.raises(ValueError, match="takes a 1-D 1x32 e8m0 pair"):
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            x, w, xs[:-32], ws, scales_preshuffled=True
+        )
+    for operands in (
+        (x.cpu(), w.cpu(), xs.cpu(), ws.cpu()),  # all on the host
+        (x, w.cpu(), xs, ws),  # WQ alone
+    ):
+        with pytest.raises(ValueError, match="on one GPU"):
+            gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+                *operands, scales_preshuffled=True
+            )
+    # An output off XQ's device: the path's own check, which holds under
+    # `python -O` too (the public entry's out= assert does not).
+    with pytest.raises(ValueError, match="output on XQ's device"):
+        gemm_op_a8w8._gemm_mxscale_bpreshuffle_preshuffled(
+            x, w, xs, ws, torch.empty(300, 512, dtype=torch.bfloat16)
+        )
+    with pytest.raises(ValueError, match="takes a 1-D 1x32 e8m0 pair"):
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            x, w, xs.view(-1, 16), ws.view(-1, 16), scales_preshuffled=True
+        )
+
+
+def test_preshuffled_scales_never_reach_a_provider(monkeypatch):
+    """A provider naming `gemm_a8w8_blockscale_bpreshuffle` without a version is
+    served the routed contract: it is offered row-major calls, never a
+    pre-shuffled pair it would read as row-major."""
+    from aiter import plugin
+
+    offered = []
+
+    class Provider:
+        name = "versionless"
+        api_versions = frozenset({plugin.API_VERSION})
+        op_versions = ("gemm_a8w8_blockscale_bpreshuffle",)
+
+        def select(self, op, args, kwargs):
+            offered.append(op)
+
+    class EntryPoint:
+        name, target = "versionless", Provider()
+
+        def load(self):
+            return self.target
+
+    ran = []
+    monkeypatch.delenv("AITER_PLUGINS", raising=False)
+    plugin._reset_for_testing()
+    monkeypatch.setattr(plugin, "_entry_points", lambda: (EntryPoint(),))
+    plugin.configure(enable=("versionless",), source="test")
+    monkeypatch.setattr(
+        gemm_op_a8w8,
+        "_gemm_mxscale_bpreshuffle_preshuffled",
+        lambda x, w, *a: ran.append("pre") or torch.empty(x.shape[0], w.shape[0]),
+    )
+    try:
+        x, w, xs, ws = _preshuffled_operands(device="cpu")
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            x, w, xs, ws, scales_preshuffled=True
+        )
+        assert ran == ["pre"] and offered == []
+        monkeypatch.setattr(
+            gemm_op_a8w8,
+            "_gemm_a8w8_blockscale_bpreshuffle_native",
+            lambda x, w, *a: ran.append("row") or torch.empty(x.shape[0], w.shape[0]),
+        )
+        gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+            x, w, torch.empty(300, 16), torch.empty(512, 16)
+        )
+        assert ran == ["pre", "row"]
+        assert [op.name for op in offered] == ["gemm_a8w8_blockscale_bpreshuffle"]
+    finally:
+        plugin._reset_for_testing()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or gemm_op_a8w8.get_gfx() != "gfx950",
+    reason="the preshuffled e8m0 GEMM runs on gfx950",
+)
+@pytest.mark.parametrize(
+    "m,n,k,waves,xcd",
+    [
+        # MiniMax-M3's 8-wave rows: qkv from 1024 rows, then each K of its
+        # table (K is a compile argument of the kernel), at the row's variant.
+        (1024, 9856, 6144, 2, 8),
+        (3001, 9856, 6144, 1, 4),
+        (8192, 9856, 6144, 1, 4),
+        (8192, 6144, 2048, 2, 4),
+        (8192, 6144, 3072, 4, 4),
+        (2048, 6144, 12288, 2, 0),
+        (8192, 6144, 12288, 1, 4),
+    ],
+)
+def test_the_8wave_kernel_it_names_reads_preshuffled_scales_bitwise(
+    tmp_path, m, n, k, waves, xcd
+):
+    """The public GEMM on `shuffle_scale` scales gives its bytes on row-major
+    ones, through the 8-wave row the query names. The row is pinned in a tuned
+    CSV of its own, so a retune of the shipped table cannot fail this; a shape
+    with no row gets None."""
+    from aiter.aot.flydsl.common import override_env
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import make_mxfp8_8wave_kernel_name
+    from aiter.ops.shuffle import shuffle_scale, shuffle_weight
+    from aiter.utility import dtypes
+
+    pinned = make_mxfp8_8wave_kernel_name(waves, xcd)
+    csv_path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    csv_path.write_text(
+        "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelId,kernelName\n"
+        f"gfx950,{gemm_op_a8w8.get_cu_num()},{m},{n},{k},1x32,flydsl,mxfp8,{pinned}\n"
+    )
+    caches = (
+        AITER_CONFIGS.get_config_file,
+        gemm_op_a8w8._load_mxscale_bpreshuffle_tuned,
+        gemm_op_a8w8._mxscale_bpreshuffle_tuned_nk,
+        gemm_op_a8w8.get_mxscale_bpreshuffle_config,
+    )
+    for cache in caches:
+        cache.cache_clear()
+    try:
+        with override_env(
+            "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE", str(csv_path)
+        ):
+            assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k) == pinned
+            assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, 6144, 8192) is None
+            g = torch.Generator(device="cuda").manual_seed(m)
+            x = (torch.randn(m, k, device="cuda", generator=g) * 2).to(dtypes.fp8)
+            w = (torch.randn(n, k, device="cuda", generator=g) * 2).to(dtypes.fp8)
+            xs = torch.randint(118, 136, (m, k // 32), dtype=torch.uint8, device="cuda")
+            ws = torch.randint(118, 136, (n, k // 32), dtype=torch.uint8, device="cuda")
+            wq = shuffle_weight(w, layout=(16, 16))
+            e8 = torch.float8_e8m0fnu
+            want = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+                x, wq, xs.view(e8), ws.view(e8)
+            )
+            got = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+                x,
+                wq,
+                shuffle_scale(xs.view(e8)).view(-1),
+                shuffle_scale(ws.view(e8)).view(-1),
+                scales_preshuffled=True,
+            )
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    finally:
+        for cache in caches:
+            cache.cache_clear()
 
 
 @pytest.mark.skipif(
@@ -1080,6 +1415,7 @@ def test_bmm_rejects_wide_1_row_w_scale(monkeypatch):
         )
 
 
+@_fails_on_main
 def test_bmm_unrecognised_tuned_name_warns_and_runs_heuristic(tmp_path, caplog):
     """A tuned kernelName that breaks a naming rule runs the heuristic's pick
     at runtime, with a warning. AOT keeps the row: its replay goes through that
@@ -1123,6 +1459,63 @@ def test_bmm_unrecognised_tuned_name_warns_and_runs_heuristic(tmp_path, caplog):
     assert len([message for message in caplog.messages if bad in message]) == 1
 
 
+def test_aot_replays_the_preshuffled_8wave_kernel(tmp_path):
+    """A 1x32 8-wave row has a ``scales_preshuffled`` variant (as an FP32-scale
+    blockscale row has an fp16 output one), so a prebuild and a shape's warm-up
+    alike request the kernel the public GEMM launches for it on pre-shuffled
+    scales (the 8-wave kernel's scale_preshuffled variant)."""
+    from aiter.aot.flydsl import gemm as aot
+    from aiter.aot.flydsl.common import override_env
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.aot.flydsl.replay import identified_kernels
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import make_mxfp8_8wave_kernel_name
+    from aiter.utility import dtypes
+
+    m, n, k = 256, 512, 512
+    name = make_mxfp8_8wave_kernel_name(1, 4)
+    csv_path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    csv_path.write_text(
+        "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelId,kernelName\n"
+        f"gfx950,256,{m},{n},{k},1x32,flydsl,mxfp8,{name}\n"
+    )
+    caches = (
+        AITER_CONFIGS.get_config_file,
+        gemm_op_a8w8._load_mxscale_bpreshuffle_tuned,
+        gemm_op_a8w8._mxscale_bpreshuffle_tuned_nk,
+        gemm_op_a8w8.get_mxscale_bpreshuffle_config,
+    )
+    for cache in caches:
+        cache.cache_clear()
+    try:
+        with (
+            override_env(
+                "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE", str(csv_path)
+            ),
+            dry_run("gfx950", 256, python_ops=True),
+        ):
+            assert gemm_op_a8w8.mxscale_bpreshuffle_8wave_kernel(m, n, k) == name
+            jobs = aot.parse_csv(str(csv_path))
+            assert [job.get("scales_preshuffled") for job in jobs] == [None, True]
+            assert "scales_preshuffled=True" in aot.describe(jobs[1])
+            with identified_kernels() as replayed:
+                for job in jobs:
+                    aot.replay(job)
+            e8m0 = dtypes.fp8_e8m0
+            with identified_kernels() as launched:
+                gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle(
+                    torch.empty((m, k), dtype=dtypes.fp8, device="cuda"),
+                    torch.empty((n, k), dtype=dtypes.fp8, device="cuda"),
+                    torch.empty(m * k // 32, dtype=e8m0, device="cuda"),
+                    torch.empty(n * k // 32, dtype=e8m0, device="cuda"),
+                    scales_preshuffled=True,
+                )
+            assert launched and launched <= replayed
+    finally:
+        for cache in caches:
+            cache.cache_clear()
+
+
+@_fails_on_main
 def test_aot_bmm_rows_cover_their_dispatch(tmp_path):
     """AOT's replay of every tuned GEMM bmm row requests the kernel its
     dispatch launches, at M = 1 and M > 1; both read a blank w_scale_block

@@ -16,7 +16,7 @@ import aiter
 from aiter import dtypes
 from aiter.jit.core import is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.ops.asm.asm_utils import get_gfx_from_device
 from aiter.ops.asm.mla_decode_v4 import (
     is_mla_v4_fused_eligible,
@@ -1384,6 +1384,18 @@ def mla_decode_fwd(
             and get_gfx() == "gfx950"
         ):
             mgc = 32
+        # gfx950 bf16 gqa128 kernels (a16w16_qh128_qseqlen4 and its msk0 build) do
+        # the same with SUB_KV=32 tiles. Causal qlen > 1 runs the masked subQ128
+        # prefill build instead, which uses 16-token tiles like gfx942.
+        # Stage 1 picks the kernel from the live device, so match it here.
+        if (
+            nhead == 128
+            and q.dtype == dtypes.bf16
+            and kv_buffer.dtype == dtypes.bf16
+            and not (causal and max_seqlen_q > 1)
+            and get_gfx_runtime() == "gfx950"
+        ):
+            mgc = 32
         # gfx950 fp8 gqa16 qlen1 kernel (a8w8_qh16_qseqlen1) does the same with
         # SUB_KV=128 tiles.
         if (
@@ -1514,6 +1526,15 @@ def mla_decode_fwd(
         BLOCK_DV = triton.next_power_of_2(Lv)
         grid = (bs, nhead)
         extra_kargs = {"waves_per_eu": 4}
+        # bf16 128-head causal qlen > 1 runs the masked prefill kernel. It skips
+        # the splits past a query's last token, so stage 2 must skip them too.
+        masked_qh128_bf16 = (
+            get_gfx() in ("gfx942", "gfx950")
+            and nhead == 128
+            and max_seqlen_q > 1
+            and q.dtype == dtypes.bf16
+            and kv_buffer.dtype == dtypes.bf16
+        )
 
         has_final_lse = final_lse is not None
         final_lse_buf = (
@@ -1547,7 +1568,7 @@ def mla_decode_fwd(
             BLOCK_DV=BLOCK_DV,
             Lv=Lv,
             mgc=mgc,
-            CAUSAL_PER_QUERY=bool(kv_shuffled_flag and causal),
+            CAUSAL_PER_QUERY=bool(causal and (kv_shuffled_flag or masked_qh128_bf16)),
             # One (token, head) per CTA, no cross-lane reduction: the merge is
             # memory-latency bound, so max occupancy (num_warps=1) beats wider
             # tiles. Measured 1.7-1.9x over num_warps=4 on gfx950 decode shapes.

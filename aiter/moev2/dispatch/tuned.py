@@ -3,7 +3,8 @@
 """Tuned-table lookup.
 
 `read_table` is the CSV reader the legacy `get_2stage_cfgs` also uses, so both see the
-same rows; `lookup` reproduces the legacy `_lookup_cfg` with its fallbacks.
+same rows; `lookup` reproduces the legacy `_lookup_cfg` with its fallbacks, and
+`stage2_fp8_table` is the table legacy consults under AITER_FLYDSL_STAGE2_FP8=1.
 
 Every cache in v2 dispatch that depends on tuned tables, environment variables or the
 arch is declared with `@cached` (the default-parameter helpers in `segments/defaults.py`
@@ -13,7 +14,8 @@ table.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 The legacy MoE path calls `read_table` and `index_columns` (factored out of its
-`get_cfg_2stages`), `share_default_table` and `clear_cache` through `moev2_tuned`:
+`get_cfg_2stages`), `share_default_table`, `share_stage2_fp8_table` and `clear_cache`
+through `moev2_tuned`:
 changes to them must keep legacy behavior
 (`python tests/moe_dispatch/snapshot.py --check`). Please coordinate any change in this
 module with the moev2 owners (@qli88). See aiter/moev2/README.md.
@@ -226,20 +228,57 @@ def lookup_keys(problem):
     return keys, keys_disabled
 
 
+_shared_stage2_fp8_table = None
+
+
+def share_stage2_fp8_table(source):
+    """Read the AITER_FLYDSL_STAGE2_FP8=1 table through `source()`, as
+    `share_default_table` does for the default table (aiter.fused_moe passes its
+    `cfg_2stages_stage2_fp8` loader)."""
+    global _shared_stage2_fp8_table
+    _shared_stage2_fp8_table = source
+
+
+def stage2_fp8_table():
+    """The AITER_FLYDSL_STAGE2_FP8=1 rows (the legacy `cfg_2stages_stage2_fp8`): exact
+    `act_type` only, so the activation-agnostic dict is empty."""
+    if _shared_stage2_fp8_table is not None:
+        return _shared_stage2_fp8_table()
+    return _own_stage2_fp8_table()
+
+
+@cached
+def _own_stage2_fp8_table():
+    from aiter.jit.core import AITER_CONFIGS
+
+    tune_file = AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE
+    table = _LAST_READ.get((tune_file, False)) or read_table(
+        tune_file, index_columns(False), False
+    )
+    return table[0], {}
+
+
 def lookup(problem, tables=None):
-    """The tuned row for `problem` (the legacy `_lookup_cfg`), or None.
+    """The tuned row for `problem` (the legacy `_lookup_cfg`), or None."""
+    return lookup_with_tier(problem, tables)[0]
+
+
+def lookup_with_tier(problem, tables=None):
+    """`(row, tier)`: the tuned row for `problem` (the legacy `_lookup_cfg`) and the
+    token tier it was looked up at last, or `(None, None)` without a table.
 
     Exact key first, then the activation-agnostic table (default table only), then, for a
     token count above the smallest tier, the smaller tiers in descending order.
     """
     c2s = table_for(problem) if tables is None else tables
     if not c2s:
-        return None
+        return None, None
     keys, keys_disabled = lookup_keys(problem)
     dedicated = problem.extras.get("tuned_table") is not None
     token = problem.shape.m
     primary, fallback = c2s
     lookup_keys_ = keys[:7] + (str(problem.activation.activation),) + keys[8:]
+    tier = token
     result = primary.get(lookup_keys_, None)
     if result is None and not dedicated:
         result = fallback.get(keys_disabled, None)
@@ -247,6 +286,7 @@ def lookup(problem, tables=None):
     if result is None and not dedicated and token > _PADDED_M_TIERS[0]:
         tier_idx = _PADDED_M_TIERS.index(token) if token in _PADDED_M_TIERS else -1
         for fallback_tier in reversed(_PADDED_M_TIERS[:tier_idx]):
+            tier = fallback_tier
             # keys layout: (gfx, cu_num, token, ...); replace token (idx 2).
             keys_fb = lookup_keys_[:2] + (fallback_tier,) + lookup_keys_[3:]
             keys_fb_disabled = keys_disabled[:2] + (fallback_tier,) + keys_disabled[3:]
@@ -255,4 +295,4 @@ def lookup(problem, tables=None):
                 result = fallback.get(keys_fb_disabled, None)
             if result is not None:
                 break
-    return result
+    return result, tier

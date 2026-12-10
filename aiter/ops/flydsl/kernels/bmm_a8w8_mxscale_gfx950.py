@@ -50,8 +50,7 @@ from aiter.ops.flydsl.kernels.kernels_common import (
     set_slp_vectorize_once_used,
 )
 from aiter.ops.flydsl.kernels.mfma_preshuffle_pipeline import group_m_major
-from aiter.ops.flydsl.kernels.quant_utils import emit_mx_e8m0_scale
-from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
+from aiter.ops.flydsl.kernels.quant_utils import emit_mxfp8_quant_bf16_words
 
 WAVE = 64
 MFMA_M = MFMA_N = 16
@@ -1184,39 +1183,7 @@ def launch_bmm_a8w8_mxscale(
                                 fx.copy(read16, src, frag)
                                 w = Vec(frag.load())
                                 words += [w[e] for e in range_constexpr(4)]
-                            # A bf16's f32 value: low half << 16, high half
-                            # masked in place; exact, so no re-rounding.
-                            amax = Float32(0.0)
-                            for w in words:
-                                lo = (w << Int32(16)).bitcast(Float32)
-                                hi = (w & Int32(-65536)).bitcast(Float32)
-                                amax = fx.maxnumf(amax, abs(lo))
-                                amax = fx.maxnumf(amax, abs(hi))
-                            amax = fx.maxnumf(amax, Float32(1e-10))
-                            e8 = emit_mx_e8m0_scale(
-                                amax,
-                                mode=MxScaleRoundModeInt.RoundUp,
-                                dtype=MxDtypeInt.FP8_E4M3,
-                            )
-                            scale = (Int32(e8) << Int32(23)).bitcast(Float32)
-                            # gfx950 v_cvt_scalef32_pk_fp8_bf16 divides a bf16
-                            # pair by the power-of-two scale and RNE-packs two
-                            # e4m3 bytes into one half of the dword.
-                            codes = []
-                            for d in range_constexpr(8):
-                                pk = fx.full(2, 0, fx.Int16).ir_value()
-                                for half in range_constexpr(2):
-                                    pair = Vec.from_elements(
-                                        [words[2 * d + half]], Int32
-                                    ).bitcast(BFloat16)
-                                    pk = rocdl.cvt_scalef32_pk_fp8_bf16(
-                                        T.vec(2, T.i16),
-                                        pk,
-                                        pair.ir_value(),
-                                        scale.ir_value(),
-                                        half,
-                                    )
-                                codes.append(Vec(pk).bitcast(Int32)[0])
+                            codes, e8 = emit_mxfp8_quant_bf16_words(words)
                             for h in range_constexpr(2):
                                 frag = fx.make_rmem_tensor(4, Int32)
                                 frag.store(

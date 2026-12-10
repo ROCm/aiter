@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 
 #include "aiter_hip_common.h"
 #include "asm_fmha_v4_fwd_configs.hpp"
@@ -629,6 +630,33 @@ uint32_t byte_stride(const at::Tensor& tensor, int64_t dim, const char* name)
     return fit_u32(tensor.stride(dim) * tensor.element_size(), name);
 }
 
+// The dense, block-sparse and Sol-Attn objects add a work-group's batch, head and tile offsets
+// in 32-bit arithmetic before the 64-bit base, so past 4 GiB of one buffer they wrap onto its
+// start without faulting. Each stride fitting 32 bits does not bound their sum. Packed K and V
+// keep a token's bytes anywhere in its tile, so their sequence (dim 1) counts in whole tiles.
+// extra_bytes is read past the span, such as Sol-Attn's tilt planes.
+void check_offsets_fit(const at::Tensor& tensor,
+                       const char* name,
+                       int64_t seq_tile    = 1,
+                       int64_t extra_bytes = 0)
+{
+    int64_t last = 0;
+    for(int64_t dim = 0; dim < tensor.dim(); ++dim)
+    {
+        const int64_t tile = dim == 1 ? seq_tile : 1;
+        last += ((tensor.size(dim) + tile - 1) / tile * tile - 1) * tensor.stride(dim);
+    }
+    const int64_t span =
+        tensor.numel() == 0 ? 0 : (last + 1) * tensor.element_size() + extra_bytes;
+    TORCH_CHECK(span <= (int64_t{1} << 32),
+                "MHA v4 ",
+                name,
+                " spans ",
+                span,
+                " bytes, past the 4 GiB its kernel can address; launch fewer batches (or "
+                "kv_splits) at a time");
+}
+
 // Load the row's code object once per process and launch it on the current stream. One cache
 // serves every mode: a row is one (arch, symbol, object) whichever launcher dispatches it.
 void launch_row(const std::string& arch,
@@ -1069,6 +1097,15 @@ void populate_dense_kernarg(FmhaV4Kernarg& args,
     const bool bf16_qk = recipe.q_format == format_id(AttentionFormat::Bf16);
     const bool bf16_v  = recipe.v_format == format_id(AttentionFormat::Bf16);
 
+    // Packed MX operands come in 128-token tiles (64 for hd256 K), whatever the row's KV tile.
+    const int64_t kv_tile = std::lcm<int64_t>(cfg.ts_kv, 128);
+    check_offsets_fit(q, "Q");
+    check_offsets_fit(k, "K", kv_tile);
+    check_offsets_fit(v, "V", kv_tile);
+    check_offsets_fit(q_descale, "Q descale");
+    check_offsets_fit(k_descale, "K descale");
+    check_offsets_fit(v_descale, "V descale");
+    check_offsets_fit(out, "output");
     args.ptr_o.value         = out.data_ptr();
     args.ptr_q.value         = q.data_ptr();
     args.ptr_k.value         = k.data_ptr();
@@ -2191,6 +2228,29 @@ void fmha_v4_fwd_sol(const at::Tensor& q,
         const void* shift_ptr          = shift.data_ptr();
         static_assert(sizeof(ScalarSlot) >= sizeof(shift_ptr));
         std::memcpy(&args.s_mean_v_scale_Bs, &shift_ptr, sizeof(shift_ptr));
+    }
+
+    // The approximate pass adds its pooled offsets in 32 bits as the exact pass does for K and V.
+    const int64_t pooled_tile = std::lcm<int64_t>(cfg.ts_kv, 128);
+    const int64_t tilt_bytes  = tilt_rank * tilt_plane_stride;
+    check_offsets_fit(mean_k, "pooled K", pooled_tile, tilt_bytes);
+    check_offsets_fit(mean_v, "pooled V", pooled_tile, tilt_bytes);
+    check_offsets_fit(block_bitmap, "block bitmap");
+    if(k_needs_pooled_scale)
+    {
+        check_offsets_fit(mean_k_scale.value(), "pooled K scale", pooled_tile);
+    }
+    if(mean_v_scale.has_value())
+    {
+        check_offsets_fit(mean_v_scale.value(), "pooled V scale");
+    }
+    if(mean_k_var.has_value())
+    {
+        check_offsets_fit(mean_k_var.value(), "K variance", pooled_tile);
+    }
+    if(mean_k_var_scale.has_value() && k_needs_pooled_scale)
+    {
+        check_offsets_fit(mean_k_var_scale.value(), "K variance scale", pooled_tile);
     }
 
     launch_row(arch,

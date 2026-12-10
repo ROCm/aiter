@@ -424,7 +424,8 @@ def _preload_compiled(exe, *args, specialization_key=None):
     # A launcher bound to the AOT cache (aot_launch): a prebuild builds its
     # entry as a launch does, and another process loads the entry instead of
     # tracing and returns the loaded function, which takes the launcher's
-    # arguments. A key with no entry is preloaded on the JIT path.
+    # arguments. A key with no entry is built as a launch would; one the
+    # process may not build is preloaded on the JIT path.
     aot = getattr(exe, "_aiter_aot", None)
     if aot:
         if _aot_prebuilding():
@@ -450,8 +451,9 @@ def _preload_compiled(exe, *args, specialization_key=None):
     with _PRELOAD_COMPILE_LOCK:
         old_compile_only = os.environ.get("COMPILE_ONLY")
         # Not a prebuild: a launch of another thread, which sees COMPILE_ONLY
-        # meanwhile, must not build an AOT cache entry in this process. The
-        # flag covers the whole time COMPILE_ONLY is on: set before, reset
+        # meanwhile, builds an AOT cache entry only as a launch may
+        # (aot_cache._runtime_build_refused), and launches nothing. The flag
+        # covers the whole time COMPILE_ONLY is on: set before, reset
         # after, and to what it was (preloads may nest).
         was_preloading = getattr(aot_cache, "_preloading", False)
         if aot_cache is not None:
