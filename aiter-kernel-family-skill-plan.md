@@ -37,11 +37,15 @@ Code written or run for this ticket runs in `flydsl_venv` and is launched throug
 
 ### Phase 1 — Skill procedure
 
-- [ ] Add `plugins/tuning/skills/kernel-family-authoring/SKILL.md`.
-- [ ] State the component architecture: replaceable components, tunable knobs, and a builder that maps a configuration to a kernel.
-- [ ] Point at Phase 1 of `knob-search-tuning` before a structural component, and at Phase 6 round 4 when a new component is a new base.
-- [ ] Write the `description` so it matches starting a family and adding a component, a new base, or a structural lever.
-- [ ] Confirm `knob-search-tuning` has no new reference to this skill.
+- [x] Add `plugins/tuning/skills/kernel-family-authoring/SKILL.md`.
+- [x] State the component architecture: replaceable components, tunable knobs, and a builder that maps a configuration to a kernel.
+- [x] Point at Phase 1 of `knob-search-tuning` before a structural component, and at Phase 6 round 4 when a new component is a new base.
+- [x] Write the `description` so it matches starting a family and adding a component, a new base, or a structural lever.
+- [x] Confirm `knob-search-tuning` has no new reference to this skill.
+
+Notes:
+
+- 2026-12-10: `SKILL.md` is 99 lines, and its description is 507 characters. `python3 tools/validate.py` passes in `kernel-skills`. The skill is uncommitted on `users/samaario/kernel-family-authoring`, which was already checked out. The skill's "Bundled references" section points at `references/`, which Phase 2 creates. The branch must not land before Phase 2 is done.
 
 ### Phase 2 — Template, bindings, and checklist
 
