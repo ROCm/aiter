@@ -44,20 +44,8 @@ _TDM_MAX_PAD_INTERVAL_BYTES = 1024
 _NULL_SCALE_PTR = flyc.from_c_void_p(fx.Uint8, 0)
 
 
-@flyc.jit
-def launch_gemm_a8w8(
-    arg_c: fx.Pointer,
-    arg_a: fx.Pointer,
-    arg_b: fx.Pointer,
-    arg_scale_a: fx.Pointer,
-    arg_scale_b: fx.Pointer,
-    i32_m: fx.Int32,
-    stream: fx.Stream,
-    N: fx.Int32,
-    K: fx.Int32,
-    stride_ascale_k: fx.Int32,
-    i32_lda: fx.Int32,
-    i32_ldc: fx.Int32,
+def build_gemm_a8w8_task(
+    *,
     tile_m: Constexpr[int],
     tile_n: Constexpr[int],
     tile_k: Constexpr[int],
@@ -72,30 +60,46 @@ def launch_gemm_a8w8(
     split_k: Constexpr[int] = 1,
     batched: Constexpr[bool] = False,
     preload_ks: Constexpr[int] = 0,
-    batch: fx.Int32 = 1,
     a_preshuffle: Constexpr[bool] = False,
     a_scale_preshuffled: Constexpr[bool] = False,
     b_scale_32x32: Constexpr[bool] = False,
     k_tail: Constexpr[bool] = False,
-    arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
     fuse_quant_out: Constexpr[bool] = False,
-    arg_out: fx.Pointer = _NULL_SCALE_PTR,
     fused_splitk: Constexpr[bool] = False,
     rank0_splitk: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
+    inline_task=False,
+    lds_base=None,
+    # 0: plain GEMM; 1: SiLU(gate) * up; 2: SwiGLU-OAI, gate * sigmoid(1.702 *
+    # gate) * (up + 1), which needs its clamp (swiglu_limit > 0).
+    gate_up: Constexpr[int] = 0,
+    swiglu_limit: Constexpr[float] = 0.0,
 ):
+    """Build the existing FP8 GEMM as a kernel or an inlinable tile task.
+
+    With ``inline_task``, the caller supplies M/N tile indices and the
+    batch/split-K index, and may lend its LDS arena through ``lds_base[0]``.
+    All workgroup threads must call the task. It retires output stores and
+    ends in a workgroup barrier before the caller can reuse that arena.
+
+    Returns (task, block_threads, kernel_name, layout), where layout contains
+    the required LDS ``arena`` size. Arithmetic and tensor layouts are shared
+    with the standalone launcher, including the split-K partial outputs.
+    """
+    if lds_base is not None and not inline_task:
+        raise ValueError("An external LDS arena requires inline_task=True")
     # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
     # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
     # output and arg_scale_out the row-major [M, (B*N)//32] e8m0 scale -- the
     # (x, x_scale) pair a downstream native-quant GEMM reads, so the standalone
-    # quantize_fp8 after this GEMM is removed. Batched mxfp8_32 only.
-    if fuse_quant_out and not (
-        is_mxscale and block_size == 32 and batched and split_k == 1
-    ):
-        raise ValueError(
-            "[FlyDSL gfx1250] fuse_quant_out needs batched mxfp8_32, split_k==1"
-        )
+    # quantize_fp8 after this GEMM is removed. MXFP8 group-32 only.
+    if fuse_quant_out and not (is_mxscale and block_size == 32 and split_k == 1):
+        raise ValueError("[FlyDSL gfx1250] fuse_quant_out needs mxfp8_32, split_k==1")
+    if gate_up and (not fuse_quant_out or batched or tile_n % 64):
+        raise ValueError("gate_up needs non-batched MXFP8 output and tile_n % 64 == 0")
+    if int(gate_up) not in (0, 1, 2) or (int(gate_up) == 2 and not swiglu_limit > 0):
+        raise ValueError("gate_up is 0, 1 (SiLU) or 2 (SwiGLU-OAI, swiglu_limit > 0)")
     mx32 = is_mxscale and block_size == 32
     mx128 = is_mxscale and block_size == 128
     cluster_splitk = fused_splitk and split_k > 1
@@ -286,9 +290,17 @@ def launch_gemm_a8w8(
         + ("_fsk" if cluster_splitk else "")
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
+        + (("_gateupoai" if int(gate_up) == 2 else "_gateup") if gate_up else "")
     )
 
-    @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
+    task_decorator = (
+        flyc.jit
+        if inline_task
+        else flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
+    )
+    tile_index_type = fx.Int32 if inline_task else Constexpr[int]
+
+    @task_decorator
     def kernel_gemm_a8w8(
         arg_c: fx.Pointer,
         arg_a: fx.Pointer,
@@ -303,6 +315,9 @@ def launch_gemm_a8w8(
         i32_ldc: fx.Int32,
         arg_scale_out_k: fx.Pointer,
         arg_out_k: fx.Pointer,
+        tile_id_m: tile_index_type,
+        tile_id_n: tile_index_type,
+        tile_id_z: tile_index_type,
     ):
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
@@ -315,7 +330,10 @@ def launch_gemm_a8w8(
         ldc64 = fx.Int64(i32_ldc)
 
         tid = fx.Int32(fx.thread_idx.x)
-        bid_x, bid_y, bid_z = fx.block_idx
+        if const_expr(inline_task):
+            bid_x, bid_y, bid_z = tile_id_m, tile_id_n, tile_id_z
+        else:
+            bid_x, bid_y, bid_z = fx.block_idx
         kt_base = fx.Int64(bid_z) * fx.Int64(K_TILES) if split_k > 1 else None
         kt_base_i32 = fx.Int32(bid_z) * fx.Int32(K_TILES) if split_k > 1 else None
         split_idx = bid_z
@@ -358,9 +376,12 @@ def launch_gemm_a8w8(
             nb_oob = (i32_n // 128 - blk_n // 128) if not ALIGNED_N else None
             stride_ask64 = fx.Int64(i32_stride_ascale_k)
 
-        arena = fx.SharedAllocator(static=False)
-        arena.allocate(ARENA_B)
-        base_ptr = arena.base_ptr
+        if const_expr(lds_base is not None):
+            base_ptr = lds_base[0]
+        else:
+            arena = fx.SharedAllocator(static=False)
+            arena.allocate(ARENA_B)
+            base_ptr = arena.base_ptr
 
         def _bidx(p):
             return fx.Int64(fx.ptrtoint(p))
@@ -1216,28 +1237,57 @@ def launch_gemm_a8w8(
             c8 = fx.recast_iter(fx.Int8, arg_c)
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
             v2i32_ty = T.vec(2, T.i32)
-            GN = tile_n // 32  # quant groups per row (constexpr)
+            width_divisor = 2 if gate_up else 1
+            GN = tile_n // (32 * width_divisor)
             TOT = tile_m * GN
             GPT = (TOT + block - 1) // block
             n32_64 = fx.Int64(i32_n) // 32
             srow = ldc64 // 32  # scale row stride = (B*N)//32
             sbase_blk = (
                 bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64 // 32
+            ) + blk_n64 // (32 * width_divisor)
             cbase_blk = (
                 bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64
+            ) + blk_n64 // width_divisor
             for gi in range_constexpr(GPT):
                 gidx = fx.Int32(tid) + gi * block
                 r = gidx // GN
                 j = gidx % GN
                 in_tile = (gidx < TOT) if const_expr(TOT % block != 0) else True
                 if (r < mn_oob) and in_tile:
-                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32
-                    vals = [
-                        fx.Float32(fx.ptr_load(fx.add_offset(lds_bf, lrow + e)))
-                        for e in range_constexpr(32)
-                    ]
+                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32 * width_divisor
+                    if const_expr(gate_up):
+                        from aiter.ops.flydsl.kernels.act import (
+                            silu_clamped_mul_batch,
+                            silu_mul_batch,
+                            swiglu_mul_batch,
+                        )
+
+                        gates = [
+                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e))
+                            for e in range_constexpr(32)
+                        ]
+                        ups = [
+                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e + 1))
+                            for e in range_constexpr(32)
+                        ]
+                        if const_expr(int(gate_up) == 2):
+                            activated = swiglu_mul_batch(
+                                gates, ups, fx.Float32(-swiglu_limit)
+                            )
+                        elif const_expr(swiglu_limit > 0):
+                            activated = silu_clamped_mul_batch(
+                                gates, ups, fx.Float32(-swiglu_limit)
+                            )
+                        else:
+                            activated = silu_mul_batch(gates, ups)
+                        # Match separate BF16 gate/up, SiLU, then MXFP8 quant.
+                        vals = [v.to(fx.BFloat16).to(fx.Float32) for v in activated]
+                    else:
+                        vals = [
+                            fx.Float32(fx.ptr_load(lds_bf + lrow + e))
+                            for e in range_constexpr(32)
+                        ]
                     amax = abs(vals[0])
                     for e in range_constexpr(1, 32):
                         amax = fx.maxnumf(amax, abs(vals[e]))
@@ -1271,6 +1321,88 @@ def launch_gemm_a8w8(
                         fx.add_offset(s8, s_off),
                     )
 
+        if const_expr(inline_task):
+            workgroup_barrier(use_cluster=False)
+
+    return kernel_gemm_a8w8, block, kernel_name, {"arena": ARENA_B}
+
+
+@flyc.jit
+def launch_gemm_a8w8(
+    arg_c: fx.Pointer,
+    arg_a: fx.Pointer,
+    arg_b: fx.Pointer,
+    arg_scale_a: fx.Pointer,
+    arg_scale_b: fx.Pointer,
+    i32_m: fx.Int32,
+    stream: fx.Stream,
+    N: fx.Int32,
+    K: fx.Int32,
+    stride_ascale_k: fx.Int32,
+    i32_lda: fx.Int32,
+    i32_ldc: fx.Int32,
+    tile_m: Constexpr[int],
+    tile_n: Constexpr[int],
+    tile_k: Constexpr[int],
+    m_warp: Constexpr[int],
+    n_warp: Constexpr[int],
+    out_is_f16: Constexpr[int],
+    num_buffers: Constexpr[int],
+    cluster_m: Constexpr[int],
+    cluster_n: Constexpr[int],
+    is_mxscale: Constexpr[bool],
+    block_size: Constexpr[int],
+    split_k: Constexpr[int] = 1,
+    batched: Constexpr[bool] = False,
+    preload_ks: Constexpr[int] = 0,
+    batch: fx.Int32 = 1,
+    a_preshuffle: Constexpr[bool] = False,
+    a_scale_preshuffled: Constexpr[bool] = False,
+    b_scale_32x32: Constexpr[bool] = False,
+    k_tail: Constexpr[bool] = False,
+    arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
+    fuse_quant_out: Constexpr[bool] = False,
+    arg_out: fx.Pointer = _NULL_SCALE_PTR,
+    fused_splitk: Constexpr[bool] = False,
+    rank0_splitk: Constexpr[bool] = False,
+    k_pipe: Constexpr[int] = 0,
+    b_nt: Constexpr[bool] = False,
+    # 0: plain GEMM; 1: SiLU(gate) * up; 2: SwiGLU-OAI, gate * sigmoid(1.702 *
+    # gate) * (up + 1), which needs its clamp (swiglu_limit > 0).
+    gate_up: Constexpr[int] = 0,
+    swiglu_limit: Constexpr[float] = 0.0,
+):
+    kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        m_warp=m_warp,
+        n_warp=n_warp,
+        out_is_f16=out_is_f16,
+        num_buffers=num_buffers,
+        cluster_m=cluster_m,
+        cluster_n=cluster_n,
+        is_mxscale=is_mxscale,
+        block_size=block_size,
+        split_k=split_k,
+        batched=batched,
+        preload_ks=preload_ks,
+        a_preshuffle=a_preshuffle,
+        a_scale_preshuffled=a_scale_preshuffled,
+        b_scale_32x32=b_scale_32x32,
+        k_tail=k_tail,
+        fuse_quant_out=fuse_quant_out,
+        fused_splitk=fused_splitk,
+        rank0_splitk=rank0_splitk,
+        k_pipe=k_pipe,
+        b_nt=b_nt,
+        gate_up=gate_up,
+        swiglu_limit=swiglu_limit,
+    )
+    # The split-K epilogue clusters the K partitions (as in the task builder).
+    cluster_splitk = fused_splitk and split_k > 1
+    cluster_k = split_k if cluster_splitk else 1
+    use_cluster = cluster_m > 1 or cluster_n > 1 or cluster_splitk
     gx = (i32_m + (tile_m - 1)) // tile_m
     gy = (N + (tile_n - 1)) // tile_n
     if use_cluster:
@@ -1290,6 +1422,9 @@ def launch_gemm_a8w8(
         i32_ldc,
         arg_scale_out if fuse_quant_out else arg_c,
         arg_out if fused_splitk else arg_c,
+        0,
+        0,
+        0,
         value_attrs={
             "rocdl.cluster_dims": (
                 f"{cluster_m},{cluster_n},{cluster_k}" if use_cluster else None
