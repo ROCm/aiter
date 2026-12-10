@@ -125,11 +125,11 @@ def _per_token_input(m, n, h_dtype, seed):
 
 
 def test_per_token_quant_zero_row(h_dtype, q_dtype):
-    # Exercise the multi-row, odd-width and wide single-row HIP dispatches.
+    # Include widths shared with group quantization and both ordinary row kernels.
     limit = (
         torch.iinfo(q_dtype).max if q_dtype == dtypes.i8 else torch.finfo(q_dtype).max
     )
-    for width in (256, 257, 5120):
+    for width in (32, 64, 128, 256, 257, 5120):
         x = torch.zeros((8, width), dtype=h_dtype)
         x[1::2, -1] = 2 * limit
         x[1::2, 0] = -2 * limit
@@ -139,6 +139,19 @@ def test_per_token_quant_zero_row(h_dtype, q_dtype):
         actual, scale = get_hip_quant(aiter.QuantType.per_Token)(x, quant_dtype=q_dtype)
         assert torch.equal(scale, expected_scale), (width, h_dtype, q_dtype, scale)
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        if width in (32, 64, 128):
+            from aiter.ops.quant import per_group_quant_hip
+
+            group_out, group_scale = per_group_quant_hip(
+                x, group_size=width, quant_dtype=q_dtype
+            )
+            torch.testing.assert_close(
+                group_scale[::2],
+                torch.full_like(group_scale[::2], 1e-10 / limit),
+                atol=0,
+                rtol=1e-6,
+            )
+            assert (group_out[::2].view(torch.uint8) == 0).all()
 
 
 def test_per_token_quant_multirow(h_dtype, q_dtype):

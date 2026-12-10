@@ -452,7 +452,12 @@ def per_token_quant_hip(
     if 1:
         y = torch.empty(shape, dtype=quant_dtype, device=device)
         dynamic_per_token_scaled_quant(
-            y, x, scale, num_rows=num_rows, num_rows_factor=num_rows_factor
+            y,
+            x,
+            scale,
+            num_rows=num_rows,
+            num_rows_factor=num_rows_factor,
+            per_token_scale=True,
         )
     elif quant_dtype == dtypes.i8:
         M, N = x.view(-1, shape[-1]).shape
@@ -961,6 +966,7 @@ def dynamic_per_token_scaled_quant(
     shuffle_scale: bool = False,
     num_rows: torch.Tensor | None = None,
     num_rows_factor: int = 1,
+    per_token_scale: bool = False,
 ) -> None: ...
 
 

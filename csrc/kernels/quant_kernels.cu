@@ -137,7 +137,7 @@ __device__ __forceinline__ void hadamard32_rotate(opus::vector_t<DTYPE_I, thread
 
 // hadamard32: rotate each 32-element group with hadamard32_rotate before computing its
 // scale. fp4 output with group_size == 32 only, where one thread owns a whole group.
-template <typename DTYPE_I, typename DTYPE_O, int thread_data_size = 32, int32_t group_size = 128, bool shuffle_scale = true, int32_t block_size = 64, bool emit_e8m0_scale = false, bool enable_tdm = false, int tdm_tile_rows = 0, bool full_group_stores = false, bool wide_group_stores = false, bool grid_2d = false, bool mx32_tile = false, int tdm_steps = kDynGqTdmKPT, int mx32_tiles_x = kMx32TilesX<DTYPE_O>, bool hadamard32 = false>
+template <typename DTYPE_I, typename DTYPE_O, int thread_data_size = 32, int32_t group_size = 128, bool shuffle_scale = true, int32_t block_size = 64, bool emit_e8m0_scale = false, bool per_token_scale = false, bool enable_tdm = false, int tdm_tile_rows = 0, bool full_group_stores = false, bool wide_group_stores = false, bool grid_2d = false, bool mx32_tile = false, int tdm_steps = kDynGqTdmKPT, int mx32_tiles_x = kMx32TilesX<DTYPE_O>, bool hadamard32 = false>
 __global__ void __launch_bounds__(block_size)
 dynamic_per_group_scaled_quant_kernel(DTYPE_O* __restrict__ out,
                                       float* __restrict__ scale,
@@ -449,7 +449,7 @@ dynamic_per_group_scaled_quant_kernel(DTYPE_O* __restrict__ out,
         static constexpr bool kScaleMayClip =
             aiter::kDefaultMxScaleRoundMode == aiter::MxScaleRoundMode::RoundDown ||
             aiter::kDefaultMxScaleRoundMode == aiter::MxScaleRoundMode::Even;
-        float absMax = aiter::kAmaxFloor;
+        float absMax = per_token_scale ? 0.f : aiter::kAmaxFloor;
         if constexpr(kTunedForThisArch && std::is_same_v<DTYPE_I, opus::bf16_t> &&
                      thread_data_size % 2 == 0)
         {
@@ -511,6 +511,8 @@ dynamic_per_group_scaled_quant_kernel(DTYPE_O* __restrict__ out,
         else
         {
             inverted_scale = absMax * inverted_DTYPE_MAX;
+            if constexpr(per_token_scale)
+                inverted_scale = inverted_scale == 0.f ? 1.f : inverted_scale;
         }
         // Interleaved layout: this thread's first chunk sits at lane * kChunkElems, and
         // store_vector's interleave mode strides the rest by num_thread_per_group chunks.
@@ -1942,7 +1944,8 @@ void dynamic_per_token_scaled_quant(aiter_tensor_t& out,         // [..., d]
                                     std::optional<aiter_tensor_t> scale_ub,
                                     bool shuffle_scale,
                                     std::optional<aiter_tensor_t> num_rows,
-                                    int num_rows_factor)
+                                    int num_rows_factor,
+                                    bool per_token_scale)
 {
     AITER_CHECK(input.is_contiguous());
     AITER_CHECK(out.is_contiguous());
@@ -1955,6 +1958,8 @@ void dynamic_per_token_scaled_quant(aiter_tensor_t& out,         // [..., d]
     const hipStream_t stream = aiter::getCurrentHIPStream();
     const DynGqDevice dev = dyn_gq_device();
 
+    // Legacy group callers reshape inputs to one group per row. Their scales
+    // use kAmaxFloor. A true FP8/INT8 token uses the same rule at every width.
     if(cols == 32 || cols == 64 || cols == 128)
     {
         DISPATCH_GROUP_SIZE(cols,
@@ -1987,9 +1992,10 @@ void dynamic_per_token_scaled_quant(aiter_tensor_t& out,         // [..., d]
                 AITER_DISPATCH_FLOATING16_TYPES_rmTorch(
                     input.dtype(), "dynamic_per_group_scaled_quant_kernel", [&] {
                         using input_dtype = typename aiter::hip2opus<scalar_t>::type;
-                        auto launch_bs = [&](auto blk_tag) {
+                        auto launch_bs = [&](auto blk_tag, auto token_tag) {
                         constexpr int32_t BS = decltype(blk_tag)::value;
-                        aiter::dynamic_per_group_scaled_quant_kernel<input_dtype, out_t, thread_data_size, _GS, ss, BS>
+                        constexpr bool token = decltype(token_tag)::value;
+                        aiter::dynamic_per_group_scaled_quant_kernel<input_dtype, out_t, thread_data_size, _GS, ss, BS, false, token>
                             <<<grid, block, 0, stream>>>(
                             reinterpret_cast<out_t*>(out.data_ptr()),
                             reinterpret_cast<float*>(scales.data_ptr()),
@@ -2002,10 +2008,18 @@ void dynamic_per_token_scaled_quant(aiter_tensor_t& out,         // [..., d]
                             num_rows_ptr,
                             num_rows_factor);
                         };
-                        if(blk_rt == kBlkTuned)
-                            launch_bs(std::integral_constant<int32_t, kBlkTuned>{});
-                        else
-                            launch_bs(std::integral_constant<int32_t, 64>{});
+                        auto launch = [&](auto token_tag) {
+                            if(blk_rt == kBlkTuned)
+                                launch_bs(std::integral_constant<int32_t, kBlkTuned>{}, token_tag);
+                            else
+                                launch_bs(std::integral_constant<int32_t, 64>{}, token_tag);
+                        };
+                        if constexpr(!std::is_same_v<out_t, opus::fp4_t>)
+                        {
+                            if(per_token_scale)
+                                return launch(std::true_type{});
+                        }
+                        launch(std::false_type{});
                     });
             };
             auto do_launch = [&](auto shuffle_tag) {
@@ -2487,7 +2501,7 @@ void dynamic_per_group_scaled_quant(aiter_tensor_t& out,         // [..., d]
                     // width follows (kGridTileElems).
                     auto tile_kernel = [](auto block_tag, auto rows_tag, auto steps_tag) {
                         return aiter::dynamic_per_group_scaled_quant_kernel<
-                            input_dtype, out_t, 32, _GS, ss, decltype(block_tag)::value, true,
+                            input_dtype, out_t, 32, _GS, ss, decltype(block_tag)::value, true, false,
                             true, decltype(rows_tag)::value, _GS == 128, true, true, false,
                             decltype(steps_tag)::value>;
                     };
@@ -2591,7 +2605,7 @@ void dynamic_per_group_scaled_quant(aiter_tensor_t& out,         // [..., d]
                         {
                             auto mx32_kernel = [](auto tiles_tag) {
                                 return aiter::dynamic_per_group_scaled_quant_kernel<
-                                    input_dtype, out_t, 32, 32, true, 256, true, false, 0, false,
+                                    input_dtype, out_t, 32, 32, true, 256, true, false, false, 0, false,
                                     false, false, true, kDynGqTdmKPT, decltype(tiles_tag)::value>;
                             };
                             auto mx32_grid = [&](int tiles_x) {
@@ -2648,7 +2662,7 @@ void dynamic_per_group_scaled_quant(aiter_tensor_t& out,         // [..., d]
                     auto launch_one = [&](auto blk_tag, auto fgs_tag) {
                     constexpr int32_t BS = decltype(blk_tag)::value;
                     constexpr bool fgs = decltype(fgs_tag)::value;
-                    aiter::dynamic_per_group_scaled_quant_kernel<input_dtype, out_t, thread_data_size, _GS, ss, BS, ee, false,
+                    aiter::dynamic_per_group_scaled_quant_kernel<input_dtype, out_t, thread_data_size, _GS, ss, BS, ee, false, false,
                                                                  0, fgs, false, false, false, kDynGqTdmKPT,
                                                                  kMx32TilesX<out_t>, hh>
                         <<<grid, block, 0, stream>>>(
