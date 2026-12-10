@@ -498,6 +498,7 @@ _fused_recurrent_kda_packed_decode_repr = make_kernel_repr(
         "USE_TDM_LOAD",
         "USE_TDM_FUSED_LOAD",
         "CACHE_STATE_UPDATES",
+        "PACKED_RECORDS",
         "PAD_SLOT_GUARD",
         "USE_CONV",
         "USE_RMS_GATE",
@@ -578,6 +579,7 @@ def fused_recurrent_kda_packed_decode_kernel(
     NUM_SLOTS: gl.constexpr = 1,
     NUM_SLOTS_P2: gl.constexpr = 1,
     ROW_ALIGNED_SLOTS: gl.constexpr = False,  # slot stride % K == 0: pool-wide TDM desc
+    PACKED_RECORDS: gl.constexpr = False,  # token j's record at (j-1)*REC in its slot, not at 0
 ):
     gl.static_assert(V % BV == 0, "BV must divide V")
     gl.static_assert(32 % SK == 0, "SK must divide the wave")
@@ -597,6 +599,12 @@ def fused_recurrent_kda_packed_decode_kernel(
         (not CACHE_STATE_UPDATES) or (V // BV) * (2 * K + BV) <= V * K,
         "per-tile (a, k, err) updates must fit in a state slot",
     )
+    gl.static_assert(
+        (not PACKED_RECORDS)
+        or (CACHE_STATE_UPDATES and (NUM_SLOTS - 1) * (V // BV) * (2 * K + BV) <= V * K),
+        "packed (a, k, err) records must fit in one state slot",
+    )
+    REC: gl.constexpr = (V // BV) * (2 * K + BV) if PACKED_RECORDS else 0
     gl.static_assert(
         (not (USE_CONV or USE_RMS_GATE)) or BV == V,
         "USE_CONV/USE_RMS_GATE need BV == V",
@@ -898,6 +906,7 @@ def fused_recurrent_kda_packed_decode_kernel(
                             + _slot(idx_p, row, cols, j, NUM_SLOTS_P2).to(gl.int64)
                             * stride_state_slot
                             + i_hv * V * K
+                            + (j - 1) * REC
                             + i_v * (2 * K + BV)
                         )
                         a_j = gl.load(r_p + off_k)
@@ -1008,6 +1017,7 @@ def fused_recurrent_kda_packed_decode_kernel(
                     )
                     * stride_state_slot
                     + i_hv * V * K
+                    + (gl.minimum(j + 1, seed) - 1) * REC
                     + i_v * (2 * K + BV)
                 )
                 # next record (clamped to seed: only addresses the loop reads anyway); per-lane addresses avoid waterfalls
@@ -1248,6 +1258,7 @@ def fused_recurrent_kda_packed_decode_kernel(
                                 state_out_ptr
                                 + out_slot.to(gl.int64) * stride_state_out_slot
                                 + i_hv * V * K
+                                + (t - 1) * REC
                                 + i_v * (2 * K + BV)
                             )
                             if STATE_V_FIRST:  # one replica of each broadcast row stores

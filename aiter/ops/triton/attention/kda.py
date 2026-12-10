@@ -64,6 +64,7 @@ def fused_recurrent_kda(
     out_gate: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-5,
+    packed_records: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused recurrent Kimi Delta Attention (KDA), gfx950/gfx1250 Gluon decode path.
 
@@ -103,6 +104,9 @@ def fused_recurrent_kda(
         cache_state_updates: paged + in-place + v-first only: store the
             full slab only for a sequence's first token, then compact
             (a, k, err) records per token for replay after verification.
+        packed_records: with ``cache_state_updates`` (gfx1250), token j >= 1 keeps
+            its record at offset (j - 1) * record size inside its slot instead of
+            at 0, so every record column may name the same slot.
         pad_slot_guard: paged only: state slots <= 0 mark padded sequences
         config: tuning dict (BV, SK, num_warps, num_buffers, use_tdm_store,
             use_tdm_load, use_tdm_fused_load); None resolves a tuned bucket
@@ -355,6 +359,8 @@ def fused_recurrent_kda(
     if cache_state_updates:
         assert is_paged, "cache_state_updates requires ssm_state_indices"
         assert inplace_final_state, "cache_state_updates requires inplace_final_state"
+    if packed_records:
+        assert cache_state_updates and _ARCH != "gfx950", "packed_records: gfx1250 replay only"
     if pad_slot_guard:
         assert is_paged, "pad_slot_guard requires ssm_state_indices"
 
@@ -450,6 +456,7 @@ def fused_recurrent_kda(
                 "ROW_ALIGNED_SLOTS": state_v_first and slot_in % row == 0,
                 "NUM_SLOTS": num_slots,
                 "NUM_SLOTS_P2": triton.next_power_of_2(num_slots),
+                "PACKED_RECORDS": packed_records,
             }
         ),
         num_warps=num_warps,

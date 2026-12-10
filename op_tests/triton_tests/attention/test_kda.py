@@ -610,6 +610,47 @@ def test_cache_state_updates_multi_round():
 
 
 @gfx1250_only
+@pytest.mark.parametrize("T", [2, 6, 8])
+def test_cache_state_updates_packed_records(T):
+    """Records packed into one slot must match per-token slots bitwise."""
+    B, H, D = 3, 4, 128
+    torch.manual_seed(7)
+    rounds = [torch.ones(B, device=DEVICE, dtype=torch.int32)] + [
+        torch.randint(1, T + 1, (B,), device=DEVICE, dtype=torch.int32)
+        for _ in range(3)
+    ]
+    base = to_vk(torch.randn(1 + B * T, H, D, D, device=DEVICE))
+    idx = 1 + torch.arange(B * T, device=DEVICE, dtype=torch.int32).view(B, T)
+    idx_p = idx.clone()
+    idx_p[:, 1:] = idx[:, 1:2]  # every record column names one slot
+    cu = torch.arange(0, B * T + 1, step=T, device=DEVICE).long()
+    res = {}
+    for packed, ind in ((False, idx), (True, idx_p)):
+        pool, outs = base.clone(), []
+        for r, acc in enumerate(rounds):
+            o, _ = fused_recurrent_kda(
+                **_spec_inputs(B * T, H, H, D, seed=31 + r, gate=True),
+                initial_state=pool,
+                cu_seqlens=cu,
+                ssm_state_indices=ind,
+                num_accepted_tokens=acc,
+                cache_state_updates=True,
+                packed_records=packed,
+                config={"BV": D, "num_warps": 4},
+            )
+            outs.append(o)
+        res[packed] = (outs, pool)
+    for o_s, o_p in zip(res[False][0], res[True][0]):
+        assert torch.equal(o_s, o_p)
+    pool_s, pool_p = res[False][1], res[True][1]
+    assert torch.equal(pool_s[idx[:, 0].long()], pool_p[idx[:, 0].long()])
+    rec = 3 * D
+    for t in range(1, T):
+        got = pool_p[idx[:, 1].long()].reshape(B, H, -1)[..., (t - 1) * rec : t * rec]
+        assert torch.equal(pool_s[idx[:, t].long()].reshape(B, H, -1)[..., :rec], got)
+
+
+@gfx1250_only
 @pytest.mark.parametrize(
     ("gate", "beta_headwise", "dtype", "H", "HV"),
     [
