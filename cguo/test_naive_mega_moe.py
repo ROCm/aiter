@@ -7,7 +7,9 @@ Inputs look like what mori's dispatch hands over on the fp4 wire for DSV4.1
 Flash EP4 with the shared expert fused (97 experts per rank, top-7): R recv rows
 of fp4 payload with e8m0 rows wider than hidden/32, global expert ids over
 4 x 97 experts, and only the first num_valid rows live. Tiles come from the CSV
-row production would pick for R recv rows.
+row production would pick for R recv rows. naive_route_gather (naive_moe_route)
+lays GEMM1's A out from them, as the plan and the dispatch do in the layer, and
+GEMM1 waits on each M tile's row count (a_ready), here already complete.
 
 Reference: fp32 GEMM1 on the dequantized operands, SiLU(gate) * up and MXFP4 on
 the fp32 result (act_mul_and_mxfp4_quant, the RoundUp scales GEMM1's epilogue
@@ -26,7 +28,8 @@ from aiter import QuantType, dtypes, get_torch_quant
 from aiter.ops.triton.fusions.activation import act_mul_and_mxfp4_quant
 from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
 
-from naive_mega_moe import naive_expert_weights, naive_moe_experts, naive_tiles
+from naive_mega_moe import contiguous_rows, naive_expert_weights, naive_moe_experts, naive_tiles
+from naive_moe_route import naive_route_gather
 
 HIDDEN, INTER, EPR, TOPK, WORLD = 5120, 2304, 97, 7, 4
 SCALE_STRIDE_PAD = 32  # extra e8m0 bytes per row, like a padded wire scale stride
@@ -73,9 +76,19 @@ def run_case(recv, num_valid, rank, seed):
     nv = torch.full((1,), num_valid, dtype=torch.int32, device=dev)
 
     out = torch.full((recv, HIDDEN), float("nan"), dtype=torch.bfloat16, device=dev)
+    t1 = tiles[0]
+    align = max(t.tile_m for t in tiles)
+    m_rows = contiguous_rows(recv * TOPK, EPR, TOPK, align)
+    route_rows, psum, a, a_scale = naive_route_gather(
+        x_q, x_s_wire, ids, nv, first_expert=first, experts=EPR, align=align,
+        m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k,
+    )  # fmt: skip
+    starts = torch.cat([psum.new_zeros(1), (psum[:-1] + align - 1) // align * align])
+    kept = route_rows[route_rows >= 0].long()
+    tile_rows = torch.bincount(kept // t1.tile_m, minlength=m_rows // t1.tile_m).to(torch.int32)
     naive_moe_experts(
-        x_q, x_s_wire, ids, wts, nv, first_expert=first, w1=w1, w1_scale=w1s,
-        w2=w2, w2_scale=w2s, tiles=tiles, out=out,
+        a, a_scale, route_rows, wts, psum, nv, w1=w1, w1_scale=w1s, w2=w2,
+        w2_scale=w2s, tiles=tiles, out=out, a_ready=(starts, tile_rows),
     )  # fmt: skip
     torch.cuda.synchronize()
 

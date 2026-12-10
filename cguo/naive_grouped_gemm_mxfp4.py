@@ -26,7 +26,9 @@ Each K tile of A, W and both e8m0 scales moves global -> LDS by TDM, then LDS
   layout (``silu_mxfp4``; no bias, no EP scatter),
 * workgroups in production's grouped swizzle order (GROUP_M M tiles per sweep
   over N, so the workgroups sharing an A tile land on one XCD and its L2),
-* K is zero-padded on the host to a multiple of tile_k.
+* K is zero-padded on the host to a multiple of tile_k,
+* ``a_ready`` (naive MegaMoE's GEMM1): other ranks write A's rows while the GEMM
+  runs and count each on its M tile; a tile waits for all of its rows first.
 
 Activations are either MXFP4 (``a4w4``) or MXFP8 e4m3 (``a8w4``); weights are
 always MXFP4. Every scale is one e8m0 per 32 K elements.
@@ -49,6 +51,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 import torch.nn.functional as F
+from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops
 from aiter.ops.flydsl.kernels.quant_utils import emit_amax_e8m0_native_scale
 from aiter.ops.flydsl.kernels.tensor_shim import (
@@ -92,13 +95,14 @@ def _silu_mul(g, u):
 @functools.cache
 def build_naive_grouped_gemm(
     *, N, K, n_experts, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, a_is_fp4,
-    silu_mxfp4=None,
+    silu_mxfp4=None, wait_a=False,
 ):  # fmt: skip
     """Return the ``@flyc.jit`` launcher for one compile-time configuration.
 
     ``K`` must already be a multiple of ``tile_k`` (the host wrapper pads it).
     ``silu_mxfp4 = (tile_m2, tile_k2)`` fuses SiLU(gate) * up and the MXFP4 quant
-    of GEMM2's A into the epilogue (see naive_grouped_gemm_mxfp4).
+    of GEMM2's A into the epilogue (see naive_grouped_gemm_mxfp4). ``wait_a``:
+    each M tile waits for its rows of A first (a_ready there).
     """
     assert tile_k % WMMA_K == 0, f"tile_k={tile_k} must be a multiple of {WMMA_K}"
     assert K % tile_k == 0, f"K={K} must be padded to a multiple of tile_k={tile_k}"
@@ -180,6 +184,7 @@ def build_naive_grouped_gemm(
 
     fmt = "a4w4" if a_is_fp4 else "a8w4"
     epi = "" if silu_mxfp4 is None else f"_silu_q{Q_TILE_M}x{Q_TILE_K}"
+    epi += "_wait" if wait_a else ""
     name = (
         f"naive_grouped_gemm_tdm_{fmt}_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
         f"_b{NB}_N{N}_K{K}_E{n_experts}{epi}"
@@ -200,6 +205,8 @@ def build_naive_grouped_gemm(
         a_scale: fx.Pointer,  # [M/tile_m, K_TILES, tile_m, SC_TILE_BYTES] e8m0
         w_scale: fx.Pointer,  # [E, N, K/32] e8m0
         psum: fx.Pointer,  # [E] int32
+        starts: fx.Pointer,  # wait_a: [E] int32
+        a_rows: fx.Pointer,  # wait_a: [M/tile_m] int32, rows of each M tile arrived
         m_tiles: fx.Int32,  # M tiles in the launched grid
     ):
         tid = fx.Int32(fx.thread_idx.x)
@@ -399,6 +406,18 @@ def build_naive_grouped_gemm(
                 acc[wm][wn].store(Vec.filled(ACC_LEN, 0.0, fx.Float32))
 
         if has_work:
+            # Rows [max(start, blk_m), min(rows_end, tile end)) of A. Polled at system
+            # scope, then A is read as usual, as S1F does: the dispatch wrote them
+            # through to system scope and nothing read them since this launch began.
+            if const_expr(wait_a):
+                first = fx.Int32(ptr_buf_tensor(starts, fx.Int32)[expert])
+                first = (first > blk_m).select(first, blk_m)
+                end = (rows_end < blk_m + tile_m).select(rows_end, blk_m + tile_m)
+                if tid == 0:
+                    comm_ops.spin_until_ge_i32_system(
+                        fx.Int64(fx.ptrtoint(a_rows)) + fx.Int64(m_tile) * 4, end - first
+                    )
+                fx.barrier()
             if const_expr(REFILL_AFTER_READ):
                 # ---- 4. main loop: all NB stages in flight, refilled once read --
                 for t in range_constexpr(NB):  # prologue: fill every stage
@@ -505,11 +524,13 @@ def build_naive_grouped_gemm(
         a_scale: fx.Pointer,
         w_scale: fx.Pointer,
         psum: fx.Pointer,
+        starts: fx.Pointer,
+        a_rows: fx.Pointer,
         m_rows: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         m_tiles = (m_rows + tile_m - 1) // tile_m
-        kernel(c, c_scale, a, w, a_scale, w_scale, psum, m_tiles).launch(
+        kernel(c, c_scale, a, w, a_scale, w_scale, psum, starts, a_rows, m_tiles).launch(
             grid=(m_tiles * N_TILES, 1, 1),
             block=(BLOCK, 1, 1),
             stream=stream,
@@ -574,6 +595,7 @@ def naive_grouped_gemm_mxfp4(
     num_buffers=2,
     out=None,
     silu_mxfp4=None,
+    a_ready=None,
 ):
     """Grouped MXFP4 GEMM on the contiguous-M routed layout.
 
@@ -593,6 +615,10 @@ def naive_grouped_gemm_mxfp4(
              preshuffle_act_scale(., tile_m2, tile_k2)'s layout,
              [M/tile_m2, N/2/tile_k2, tile_m2, tile_k2/32]. Scales are per 32
              columns with the RoundUp rule (2^ceil(log2(amax / 6))).
+    a_ready  (starts [E] int32, a_rows [M/tile_m] int32): rows of A are still
+             arriving, written through to system scope; each M tile polls (system
+             scope) until a_rows[tile] counts all of its rows inside
+             [starts[e], psum[e]).
 
     Returns ``out``, or ``(out, out_scale)`` with silu_mxfp4.
     """
@@ -643,7 +669,9 @@ def naive_grouped_gemm_mxfp4(
         num_buffers=num_buffers,
         a_is_fp4=a_is_fp4,
         silu_mxfp4=silu_mxfp4,
+        wait_a=a_ready is not None,
     )
+    starts, a_rows = a_ready if a_ready is not None else (psum, psum)  # unread without
     _run_compiled(
         launch,
         ptr_arg(out),
@@ -653,6 +681,8 @@ def naive_grouped_gemm_mxfp4(
         ptr_arg(a_scale),
         ptr_arg(w_scale),
         ptr_arg(psum),
+        ptr_arg(starts),
+        ptr_arg(a_rows),
         M,
         current_stream_arg(),
     )

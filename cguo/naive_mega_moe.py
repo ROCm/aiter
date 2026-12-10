@@ -1,35 +1,30 @@
 # SPDX-License-Identifier: MIT
 """MegaMoE whose expert compute is the naive grouped MXFP4 GEMM.
 
-Step 3: no mori. NaiveMegaMoE moves the tokens with naive_moe_p2p over its own
-cco arena, and one layer is
+No mori: NaiveMegaMoE moves the tokens with naive_moe_p2p over its own cco
+arena, and one layer is
 
-    sender quant (dynamic_per_group_scaled_quant, production's) -> dispatch
-    (each token's row to the ranks owning its experts) -> barrier ->
-    naive_moe_experts -> combine_pull (per token: tell every rank this rank's
-    results are ready, wait for the ranks the token went to, read its rows there
-    and sum them)
+    sender quant (dynamic_per_group_scaled_quant, production's) -> plan (every
+    rank's route counts exchanged, a barrier, each route's row on its expert's
+    rank) -> dispatch (each route's row and scales straight into GEMM1's A
+    there) -> naive_moe_experts -> combine_pull (per token: tell every rank
+    this rank's results are ready, wait for the ranks the token went to, read
+    its rows there and sum them)
 
-The recv rows keep mori's token-major layout, so the expert compute is the one
-the mori recipe of steps 0-2 ran:
+The plan lays GEMM1's A out the way the naive GEMM reads it (experts start on
+an ``align`` boundary, psum[e] = start[e] + rows[e]), so the expert compute is
 
-    recv rows: token-major, fp4 wire payload + e8m0 rows, global topk ids / weights
-    1. route map (naive_moe_route: route + psum kernels): every (row, k) on a local
-       expert gets a contiguous row; experts start on a tile boundary,
-       psum[e] = start[e] + rows[e]
-    2. A rows -> contiguous order and their scales straight into GEMM1's
-       (M tile, K tile) layout (naive_moe_route: gather kernel)
-    3. GEMM1, naive kernel, SiLU(gate) * up -> MXFP4 in its epilogue: fp4
-       [rows, inter / 2], scales straight into GEMM2's (M tile, K tile) layout
-       (w1's gate / up rows are paired in 16-row blocks, interleave_gate_up)
-    4. GEMM2, naive kernel: bf16 [rows, hidden]
-    5. per recv row, the weighted sum of its local routes (flydsl_moe_gather_reduce)
+    1. GEMM1, naive kernel, waiting per M tile for its rows to arrive, SiLU(gate)
+       * up -> MXFP4 in its epilogue: fp4 [rows, inter / 2], scales straight into
+       GEMM2's (M tile, K tile) layout (w1's gate / up rows are paired in 16-row
+       blocks, interleave_gate_up)
+    2. GEMM2, naive kernel: bf16 [rows, hidden]
+    3. per recv row, the weighted sum of its local routes (flydsl_moe_gather_reduce)
        into the arena's y region, the row its source rank pulls
 
 Every launch keeps a static grid, sized for the worst case the way production
 sizes it, so the whole layer can be captured into a CUDA graph; tiles past psum
-exit early in the GEMMs. Steps 1 and 2 run over every recv route (dead and
-remote ones exit at once), step 5 over the recv rows.
+exit early in the GEMMs.
 
 Tiles come from the same tuned-CSV row production looks up for this step
 (``expert = experts per rank, topk = -1, token = recv rows rounded up to a power
@@ -67,8 +62,7 @@ from naive_grouped_gemm_mxfp4 import (
     naive_grouped_gemm_mxfp4,
     preshuffle_weights,
 )
-from naive_moe_p2p import arena_layout, barrier, combine_pull, dispatch, peer_table, region
-from naive_moe_route import naive_route_gather
+from naive_moe_p2p import arena_layout, combine_pull, dispatch, peer_table, plan, region
 
 
 @dataclasses.dataclass(frozen=True)
@@ -136,53 +130,46 @@ def contiguous_rows(routes, experts, topk, align):
 
 
 def naive_moe_experts(
-    x,
-    x_scale,
-    topk_ids,
+    a,
+    a_scale,
+    route_rows,
     topk_weights,
+    psum,
     num_valid,
     *,
-    first_expert,
     w1,
     w1_scale,
     w2,
     w2_scale,
     tiles,
     out,
+    a_ready=None,
 ):
-    """Expert compute over token-major recv rows.
+    """Expert compute over GEMM1's A, grouped by expert.
 
-    x            [R, hidden/2] fp4 payload, x_scale [R, >= hidden/32] e8m0 rows
-    topk_ids     [R, K] int32 global ids, topk_weights [R, K] fp32
-    num_valid    [1] int32, rows past it are left out (and out keeps them as is)
+    a            [M, hidden/2] fp4 rows, a_scale their e8m0 in GEMM1's (M tile,
+                 K tile) layout (preshuffle_act_scale's)
+    route_rows   [R, K] int32 row of a of each (recv row, k), -1: none
+    topk_weights [R, K] fp32
+    psum         [E] int32, expert e owns rows [start[e], psum[e]) of a, starts
+                 on multiples of both tiles' tile_m
+    num_valid    [1] int32, recv rows past it are left out (and out keeps them as is)
     w1 / w2      naive layouts from naive_expert_weights, [E, 2*inter, hidden/2]
-                 (gate / up interleaved) / [E, hidden, inter/2]; experts
-                 [first_expert, first_expert + E)
+                 (gate / up interleaved) / [E, hidden, inter/2]
     tiles        (gemm1, gemm2) GemmTile
     out          [R, hidden] bf16: sum over the row's local routes of w * expert(x)
+    a_ready      (starts [E] int32, tile_rows [M / tile_m] int32): GEMM1 waits for
+                 each M tile's rows of a to be counted in tile_rows
     """
-    x, x_scale = x.view(torch.uint8), x_scale.view(torch.uint8)
-    E, _, hidden_half = w1.shape
-    hidden = 2 * hidden_half
-    R, K = topk_ids.shape
     t1, t2 = tiles
-    align = max(t1.tile_m, t2.tile_m)
-    assert (
-        align % t1.tile_m == 0 and align % t2.tile_m == 0
-    ), f"tile_m {t1.tile_m} / {t2.tile_m}: both must divide the larger one"
-    m_rows = contiguous_rows(R * K, E, K, align)
-
-    route_rows, psum, a, a_scale = naive_route_gather(
-        x, x_scale, topk_ids, num_valid, first_expert=first_expert, experts=E,
-        align=align, m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k,
-    )  # fmt: skip
+    M, hidden = a.shape[0], 2 * a.shape[1]
     a2, a2_scale = naive_grouped_gemm_mxfp4(
         a, a_scale, w1, w1_scale, psum, **t1.kwargs(),
-        silu_mxfp4=(t2.tile_m, t2.tile_k),
+        silu_mxfp4=(t2.tile_m, t2.tile_k), a_ready=a_ready,
     )  # fmt: skip
     y = naive_grouped_gemm_mxfp4(a2, a2_scale, w2, w2_scale, psum, **t2.kwargs())
     flydsl_moe_gather_reduce(
-        y.view(1, m_rows, hidden), route_rows, topk_weights, out=out,
+        y.view(1, M, hidden), route_rows, topk_weights, out=out,
         num_valid_tokens=num_valid,
     )  # fmt: skip
     return out
@@ -213,10 +200,26 @@ def naive_expert_weights(w1_qt, w1_scale, w2_qt, w2_scale):
     return w1, w2, w1s, w2s
 
 
+def expert_rows(geometry):
+    """(tiles, align, m_rows): the GEMM tiles, what expert starts are multiples
+    of, and the worst-case rows of GEMM1's A."""
+    g = geometry
+    recv = g.world_size * g.max_tokens_per_rank
+    tiles = naive_tiles(recv, g.experts_per_rank, g.model_dim, g.inter_dim)
+    align = max(t.tile_m for t in tiles)
+    assert all(
+        align % t.tile_m == 0 for t in tiles
+    ), f"tile_m {tiles[0].tile_m} / {tiles[1].tile_m}: both must divide the larger one"
+    return tiles, align, contiguous_rows(recv * g.topk, g.experts_per_rank, g.topk, align)
+
+
 def _arena_layout(geometry):
+    g = geometry
+    tiles, _, m_rows = expert_rows(g)
     return arena_layout(
-        world=geometry.world_size, max_tokens=geometry.max_tokens_per_rank,
-        hidden=geometry.model_dim, topk=geometry.topk,
+        world=g.world_size, max_tokens=g.max_tokens_per_rank, hidden=g.model_dim,
+        topk=g.topk, experts_per_rank=g.experts_per_rank, m_rows=m_rows,
+        tile_m=tiles[0].tile_m,
     )  # fmt: skip
 
 
@@ -236,25 +239,31 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         self.recipe, self.geometry = recipe, geometry
         g = geometry
         world, tokens, hidden, topk = g.world_size, g.max_tokens_per_rank, g.model_dim, g.topk
-        rows = world * tokens  # recv rows
+        E, rows = g.experts_per_rank, world * tokens  # rows: recv rows
         dev = torch.device("cuda", torch.cuda.current_device())
         self.layout = lay = _arena_layout(g)
-        self.tiles = naive_tiles(rows, g.experts_per_rank, hidden, g.inter_dim)
+        self.tiles, self._align, m_rows = expert_rows(g)
+        t1 = self.tiles[0]
         # Not _arena: MegaMoEGfx1250 keeps that name for its transport's arena.
         self._symm = SymmetricArena(communicator, lay)
         try:
             self._symm.zero()
-            base = self._symm.local_ptr("recv_x") - lay.offsets["recv_x"]
+            base = self._symm.local_ptr("a") - lay.offsets["a"]
             mem = _from_gpu_ptr(base, (lay.total_bytes,), torch.uint8)
             self.peers = peer_table(self._symm.handle, world, dev)
-            self._recv = (
-                region(mem, lay, "recv_x", torch.uint8, (rows, hidden // 2)),
-                region(mem, lay, "recv_scale", torch.uint8, (rows, hidden // 32)),
-                region(mem, lay, "recv_ids", torch.int32, (rows, topk)),
+            self._a = (
+                region(mem, lay, "a", torch.uint8, (m_rows, hidden // 2)),
+                region(mem, lay, "a_scale", torch.uint8,
+                       (m_rows // t1.tile_m, hidden // t1.tile_k, t1.tile_m, t1.tile_k // 32)),
+                region(mem, lay, "route_rows", torch.int32, (rows, topk)),
                 region(mem, lay, "recv_wts", torch.float32, (rows, topk)),
-            )
+            )  # fmt: skip
+            self._tile_rows = region(mem, lay, "tile_rows", torch.int32, (m_rows // t1.tile_m,))
             self._x = torch.empty(tokens, hidden // 2, dtype=torch.uint8, device=dev)
             self._x_scale = torch.empty(tokens, hidden // 32, dtype=torch.uint8, device=dev)
+            self._plan_rows = torch.empty(tokens, topk, dtype=torch.int32, device=dev)
+            self._starts = torch.empty(E, dtype=torch.int32, device=dev)
+            self._psum = torch.empty(E, dtype=torch.int32, device=dev)
             # Every recv row is live; one no local expert hit has only dropped routes.
             self._num_valid = torch.full((1,), rows, dtype=torch.int32, device=dev)
             # gather_reduce's output, in the arena: a source rank can read its rows
@@ -313,13 +322,15 @@ class NaiveMegaMoE(MegaMoEGfx1250):
             self._x[:tokens].view(dtypes.fp4x2), hidden_states,
             self._x_scale[:tokens].view(dtypes.fp8_e8m0), 32, shuffle_scale=False,
         )  # fmt: skip
+        t1 = self.tiles[0]
+        plan(self.peers, self.layout, self._phase, topk_ids, self._plan_rows, self._starts,
+             self._psum, rank=rank, align=self._align, **exp)  # fmt: skip
         dispatch(self.peers, self.layout, self._x, self._x_scale, topk_ids, topk_weights,
-                 rank=rank, **exp)  # fmt: skip
-        barrier(self.peers, self.layout, self._phase, rank)
+                 self._plan_rows, rank=rank, tile_m=t1.tile_m, tile_k=t1.tile_k, **exp)  # fmt: skip
         naive_moe_experts(
-            *self._recv, self._num_valid, first_expert=rank * g.experts_per_rank,
-            w1=w1, w1_scale=w1_scale, w2=w2, w2_scale=w2_scale, tiles=self.tiles,
-            out=self._expert_out,
+            *self._a, self._psum, self._num_valid, w1=w1, w1_scale=w1_scale, w2=w2,
+            w2_scale=w2_scale, tiles=self.tiles, out=self._expert_out,
+            a_ready=None if "noatomic" in os.environ.get("NAIVE_DX", "") else (self._starts, self._tile_rows),  # EXP
         )  # fmt: skip
         return combine_pull(
             self.peers, self.layout, self._phase, topk_ids, self._out, rank=rank, **exp
