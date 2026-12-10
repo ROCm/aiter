@@ -123,7 +123,7 @@ def resolve_activation_dtype(
             q_dtype_a = dtypes.fp4x2
 
     if gfx in ("gfx1250", "gfx1250-strict"):
-        if os.environ.get("AITER_FORCE_A8W4", "0") in ("1"):
+        if os.environ.get("AITER_FORCE_A8W4", "0") == "1":
             q_dtype_a = dtypes.fp8
         else:
             q_dtype_a = dtypes.fp4x2
