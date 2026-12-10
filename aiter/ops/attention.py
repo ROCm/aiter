@@ -2153,6 +2153,8 @@ def _mla_cpp_gpu_arch(device_index: int) -> str:
     plan = get_mla_decode_head_plan_v1(
         1, 16, 1, 1, bf16, bf16, True, False, "", 0, 0, 512, 1, 1, *(False,) * 4
     )
+    if plan[0] == "gfx1250-strict":
+        _os.environ.setdefault("AITER_MLA_DECODE_PS1_FLYDSL", "1")
     return plan[0]
 
 
@@ -2319,6 +2321,7 @@ def _mla_decode_launch_plan(
     leaves parsing, the arch and both C++ rules to one cache lookup. PS1 code
     objects additionally use the process-wide gfx1250 stepping gate.
     """
+    _mla_cpp_gpu_arch(torch.cuda.current_device())
     env = _os.environ
     return _mla_decode_launch_plan_cached(
         num_heads,

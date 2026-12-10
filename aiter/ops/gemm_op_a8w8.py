@@ -1109,6 +1109,17 @@ def _gemm_a8w8_bpreshuffle_into(
     # with XQ zero-padded to match.
     if w_k > k:
         XQ = F.pad(XQ.contiguous(), (0, w_k - k), value=0)
+    if get_gfx() == "gfx1250-strict" and not is_int8:
+        from .triton.gemm.basic.gemm_a8w8 import gemm_a8w8_preshuffle
+
+        return gemm_a8w8_preshuffle(
+            XQ,
+            WQ.view(n // 16, w_k * 16),
+            x_scale,
+            w_scale.reshape(1, n),
+            dtype=dtype,
+            y=Y,
+        )
     if config is not None:
         libtype = config["libtype"]
         splitK = int(config["splitK"])

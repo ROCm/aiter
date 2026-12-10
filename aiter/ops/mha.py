@@ -4647,7 +4647,7 @@ def flash_attn_varlen_func(
         if _flydsl_result is not None:
             return _flydsl_result
 
-    if not ENABLE_CK:
+    if not ENABLE_CK or (get_gfx_runtime() == "gfx1250-strict" and not has_all_descales):
         if has_all_descales:
             raise RuntimeError(
                 "prequantized FP8 attention with descales requires ENABLE_CK=1"
