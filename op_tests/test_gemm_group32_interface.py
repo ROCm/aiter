@@ -1356,6 +1356,40 @@ def test_bmm_candidates_time_xcd_swizzles(w_scale_n):
             assert f"{stem}_xcd{g}" in names
 
 
+def test_bmm_candidates_time_persistent(monkeypatch):
+    """An unsplit seed that puts a whole 2+ tiles on each of 256 CUs is also
+    timed persistent, once (its XCD swizzles name one kernel), under the seed's
+    own swizzle; a _pst seed at an M where its grid is not whole, and its
+    split-K neighbours, are not; a _pst name parses and round-trips."""
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import (
+        BMM_MFMA_NAME_PREFIX,
+        bmm_candidate_names,
+        bmm_kernel_name,
+        parse_bmm_kernel_name,
+    )
+
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    stem = f"{BMM_MFMA_NAME_PREFIX}_t160x256x128_w1x4_nb3_sk1_bd2"
+    seed = f"{stem}_xcd8_pst2"
+    cfg = parse_bmm_kernel_name(seed)
+    assert cfg["persist"] == 2 and bmm_kernel_name(**cfg) == seed
+    scales = {"x_scale_k": 32, "w_scale_n": 32, "w_scale_k": 32}
+    for m, persistent in ((480, None), (481, seed), (640, seed), (641, None)):
+        names = bmm_candidate_names(1, m, 32768, 1280, [seed], **scales)
+        assert f"{stem}_xcd8" in names
+        pst = [n for n in names if n.startswith(stem) and "_pst" in n]
+        assert pst == ([persistent] if persistent else []), (m, pst)
+        for c in map(parse_bmm_kernel_name, names):
+            assert not c["persist"] or c["splits"] == 1
+    # A plain seed of the same tile gets the persistent name at 2 tiles/CU.
+    names = bmm_candidate_names(1, 640, 32768, 1280, [f"{stem}_xcd8"], **scales)
+    assert seed in names
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 304)
+    names = bmm_candidate_names(1, 640, 32768, 1280, [seed], **scales)
+    assert not any("_pst" in n for n in names)
+
+
 @pytest.mark.parametrize("block", ["1x32", "32x32", "128x128"])
 def test_mxscale_table_tuner_times_bmm(block):
     """--mxscale_table times bmm on every w_scale block, 1x32's included; a
