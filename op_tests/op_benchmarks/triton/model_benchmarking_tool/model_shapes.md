@@ -380,6 +380,20 @@ the tool does not divide them by TP. The bench reports only time. The SiTU of
 the routed experts is part of the MoE GEMM in the model, and no kernel runs it
 as a separate op. This bench does not cover it.
 
+### Output gate (`fused_sigmoid_mul`)
+
+| Field        | Type | Description                                                                                        |
+|--------------|------|----------------------------------------------------------------------------------------------------|
+| `num_heads`  | int  | Total number of heads. The tool divides this value by TP.                                          |
+| `head_dim`   | int  | Width of one head.                                                                                 |
+| `row_prefix` | int  | Optional. Width of the columns before the gate in a merged row. The gate is a column slice of it. |
+
+This is the Kimi-K3 MLA output gate `x * sigmoid(gate)`. The row width is
+`num_heads` x `head_dim`, and the tool runs `batch_size` x `seq_len` rows. With
+`row_prefix` the gate is a strided slice of a row that is `row_prefix` + width
+wide (the merged q_a, kv_a and gate projection). The tool runs the fused
+provider only. It supports the `time` and `bandwidth` metrics.
+
 ### KV compressor (`kv_compressor`)
 
 | Field            | Type | Description                                                          |

@@ -86,6 +86,9 @@ from op_tests.op_benchmarks.triton.bench_fused_kv_compress_sparse_attn import (
 from op_tests.op_benchmarks.triton.bench_fused_rms_gated_mxfp4_quant import (
     main as bench_fused_rms_gated_mxfp4_quant_main,
 )
+from op_tests.op_benchmarks.triton.bench_fused_sigmoid_mul import (
+    main as bench_fused_sigmoid_mul_main,
+)
 from op_tests.op_benchmarks.triton.bench_gemm_a8w8_blockscale import (
     main as bench_gemm_a8w8_blockscale_main,
 )
@@ -189,6 +192,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "sparse_mqa_prefill": bench_sparse_attention_dsv4_main,
     "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
     "moe_situ_epilogue": bench_moe_situ_epilogue_main,
+    "fused_sigmoid_mul": bench_fused_sigmoid_mul_main,
     "unified_attention": bench_unified_attention_main,
     "kv_compressor": bench_fused_kv_compress_main,
     "fp8_mqa_logits": bench_fp8_mqa_logits_main,
@@ -230,6 +234,7 @@ KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "kv_compressor": ("time", "bandwidth"),
     "fp8_mqa_logits": ("time", "throughput"),
     "moe_situ_epilogue": ("time",),
+    "fused_sigmoid_mul": ("time", "bandwidth"),
     "topk_indexer": ("time",),
 }
 
@@ -1607,6 +1612,53 @@ class FusedClampActMulKernelHandler(KernelHandler):
         }
 
 
+class FusedSigmoidMulKernelHandler(KernelHandler):
+    """Handler for the fused x * sigmoid(gate) (Kimi-K3 MLA output gate).
+
+    The row width is num_heads x head_dim. The gate can be a slice of a wider
+    row (the merged q_a, kv_a and gate projection). row_prefix is the width of
+    the replicated columns in front of the gate.
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["num_heads"])
+            result.append(s)
+        return result
+
+    @staticmethod
+    def _width(shape: ShapeDict) -> int:
+        return int(shape["num_heads"]) * int(shape["head_dim"])
+
+    def build_args(self) -> str:
+        shape = self._shape
+        width = self._width(shape)
+        args = f"-N {self._M} -D {width} --provider fused --metric {self._metric}"
+        if "row_prefix" in shape:
+            row_stride = int(shape["row_prefix"]) + width
+            args += f" --layout strided --row_stride {row_stride}"
+        return args
+
+    def parse_stdout(self, stdout: str) -> float:
+        result = _last_number(stdout, "fused_sigmoid_mul")
+        return result * 1e-3 if self._metric == "time" else result  # us -> ms
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "N": self._width(shape),
+            "row_prefix": shape.get("row_prefix"),
+            self._metric: bench_result,
+        }
+
+
 class UnifiedAttnKernelHandler(KernelHandler):
     """Handler for unified attention benchmarks (bench_unified_attention.py)."""
 
@@ -1696,6 +1748,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
     (lambda k: k == "sparse_mqa_prefill", SparseMqaPrefillKernelHandler),
     (lambda k: k == "fused_clamp_act_mul", FusedClampActMulKernelHandler),
+    (lambda k: k == "fused_sigmoid_mul", FusedSigmoidMulKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),
 ]
 
