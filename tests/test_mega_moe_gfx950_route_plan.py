@@ -1940,3 +1940,280 @@ def test_kimi_k3_large_m_configs(quant):
             else:
                 assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
                 assert config == tuned, (mtpr, bucket)
+
+
+def test_large_m_fit_floor_is_aot_built():
+    """Every capacity a fit can give (from LARGE_M_FIT_MIN_MTPR) is one the AOT profile builds the EP8 Kimi-K3
+    kernels at, so a fitted route never compiles at its first call."""
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_FIT_MIN_MTPR
+
+    assert LARGE_M_FIT_MIN_MTPR == min(aot.DEFAULT_MTPRS)
+    assert {c for c in LARGE_M_MTPRS if c >= LARGE_M_FIT_MIN_MTPR} <= set(
+        aot.DEFAULT_MTPRS
+    )
+
+
+def _fit_instance(route_nbytes, peers=(), mtpr=32768, large_m=True, **layout):
+    """A MegaMoEV2 holding only what _fit_large_m reads: an EP8 Kimi-K3 plan of capacity ``mtpr`` (with the
+    large-input route unless ``large_m`` is False), route buffers ``route_nbytes(capacity)`` (0: without the
+    route) and EP peers whose own capacity is ``peers``; ``moe.exchanged`` records each exchange.
+    """
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    moe = object.__new__(MegaMoEV2)
+    shape = {
+        "world_size": 8,
+        "model_dim": 3584,
+        "inter_dim": 3072,
+        "experts": 896,
+        "topk": 16,
+    }
+    shape.update(layout)
+    for key, value in shape.items():
+        setattr(moe, key, value)
+    moe.rank, moe.mtpr, moe.dev = 0, mtpr, torch.device("cuda", 0)
+    moe._bundle_plan = build_mega_moe_bundle_plan(
+        mtpr, model_dim=3584, inter_dim=3072, experts_per_rank=112, large_m=large_m
+    )
+    moe._route_nbytes = lambda plan: route_nbytes(
+        plan.large_m_capacity if plan.large_m else 0
+    )
+    moe.exchanged = []
+
+    def ep_values(value):
+        moe.exchanged.append(value)
+        return [value, *peers]
+
+    moe._ep_values = ep_values
+    return moe
+
+
+def _fit(moe, large_m_mtpr=None, free=64 << 30, env=""):
+    from unittest import mock
+
+    import torch
+
+    with (
+        mock.patch.object(torch.cuda, "mem_get_info", lambda _dev: (free, 0)),
+        mock.patch.object(torch.cuda, "memory_reserved", lambda _dev: 0),
+        mock.patch.object(torch.cuda, "memory_allocated", lambda _dev: 0),
+        mock.patch.dict("os.environ", {"AITER_MEGA_LARGE_M_MTPR": env}),
+    ):
+        moe._fit_large_m(large_m_mtpr, torch.empty(0))
+    plan = moe._bundle_plan
+    return plan.large_m_capacity if plan.large_m else 0
+
+
+def _k3_route_nbytes(capacity):
+    return capacity << 18  # 8 GiB at 32768, 4 GiB at 16384, 2 GiB at 8192
+
+
+@pytest.mark.parametrize(
+    "free, peers, capacity",
+    (
+        (9 << 30, (), 32768),  # 8 GiB of route buffers and the 1 GiB margin fit
+        ((9 << 30) - 1, (), 16384),  # one byte less: the largest capacity that fits
+        (64 << 30, (32768, 8192), 8192),  # another rank fits less: the minimum
+        (5 << 29, (), 0),  # 4096 would fit, below the floor: no large-input route
+        (1 << 30, (), 0),  # none fits
+    ),
+)
+def test_kimi_k3_large_m_fit(free, peers, capacity):
+    """On LARGE_M_FIT_LAYOUTS (EP8 Kimi-K3) the large-input route takes the largest capacity from
+    LARGE_M_FIT_MIN_MTPR whose buffers fit the free memory of every EP rank with LARGE_M_FIT_MARGIN to spare (the EP
+    minimum); the plan sends larger calls staged.
+    """
+    moe = _fit_instance(_k3_route_nbytes, peers)
+    assert _fit(moe, free=free) == capacity
+    plan = moe._bundle_plan
+    assert moe.exchanged == [capacity if not peers else 32768]
+    if capacity:
+        assert plan.route_for(capacity) == (ROUTE_LARGE_M, capacity)
+    if capacity < 32768:
+        assert plan.route_for(32768) == (ROUTE_STAGED, 32768)
+
+
+_V4_PRO_FIT = {"model_dim": 7168, "experts": 384, "topk": 6}
+
+
+@pytest.mark.parametrize(
+    "layout, cap, env, mtpr, peers, capacity, exchanged",
+    (
+        # EP8 Kimi-K3: large_m_mtpr pins the capacity (0: none; below the fit's floor too), before the variable.
+        ({}, 0, "", 32768, (), 0, [0]),
+        ({}, 4096, "", 32768, (), 4096, [4096]),
+        ({}, 32768, "8192", 32768, (), 32768, [32768]),
+        ({}, 32768, "", 32768, (16384,), 16384, [32768]),  # a peer asked for less
+        # Else AITER_MEGA_LARGE_M_MTPR (0: none; at most the instance capacity), else the fit (nothing is free).
+        ({}, None, "16384", 32768, (), 16384, [16384]),
+        ({}, None, "0", 32768, (), 0, [0]),
+        ({}, None, "32768", 8192, (), 8192, [8192]),
+        ({}, None, " ", 32768, (), 0, [0]),
+        # Elsewhere the variable is ignored and nothing is fitted or exchanged.
+        (_V4_PRO_FIT, None, "16384", 32768, (), 32768, []),
+        (_V4_PRO_FIT, None, "0", 32768, (), 32768, []),
+        (_V4_PRO_FIT, None, "65536", 32768, (), 32768, []),
+        (_V4_PRO_FIT, 16384, "", 32768, (), 16384, []),
+    ),
+)
+def test_large_m_caps(layout, cap, env, mtpr, peers, capacity, exchanged):
+    """large_m_mtpr caps the large-input route; on LARGE_M_FIT_LAYOUTS AITER_MEGA_LARGE_M_MTPR does too, and every
+    rank exchanges its capacity and takes the minimum."""
+    moe = _fit_instance(_k3_route_nbytes, peers, mtpr=mtpr, **layout)
+    assert _fit(moe, cap, free=0, env=env) == capacity
+    assert moe.exchanged == exchanged
+
+
+def test_large_m_cap_errors():
+    """An invalid cap raises; on LARGE_M_FIT_LAYOUTS only after the rank has taken part in the exchange (as -1), so
+    its peers raise too rather than wait; a peer's -1 raises here. A cap on an instance without the large-input
+    route is checked, then ignored."""
+    for bad in (512, 3000, 65536):
+        moe = _fit_instance(_k3_route_nbytes)
+        with pytest.raises(ValueError, match="large_m_mtpr"):
+            _fit(moe, bad)
+        assert moe.exchanged == [-1]
+    moe = _fit_instance(_k3_route_nbytes)
+    with pytest.raises(ValueError, match="AITER_MEGA_LARGE_M_MTPR"):
+        _fit(moe, env="3000")
+    assert moe.exchanged == [-1]
+    with pytest.raises(ValueError, match="rank 1 asked for an invalid"):
+        _fit(_fit_instance(_k3_route_nbytes, (-1,)), 16384)
+    with pytest.raises(ValueError, match="large_m_mtpr"):
+        _fit(
+            _fit_instance(_k3_route_nbytes, model_dim=7168, experts=384, topk=6), 65536
+        )
+    moe = _fit_instance(_k3_route_nbytes, large_m=False)
+    assert _fit(moe, 16384) == 0 and moe.exchanged == []
+    with pytest.raises(ValueError, match="large_m_mtpr"):
+        _fit(_fit_instance(_k3_route_nbytes, large_m=False), 3000)
+
+
+def _large_m_kernel_keys(runtime):
+    """What a large-input runtime's kernels compile from, per bucket config: the stage-1 config, the fused stage-2
+    and combine specs, the GEMM2 chunk, the act and its constants, and the GEMM1 output rows.
+    """
+    keys = []
+    for config in runtime._bucket_configs:
+        s1, kw = runtime._fused_all_kwargs(runtime.mtpr, config)
+        keys.append(
+            (
+                config,
+                s1,
+                kw["fused_stage2"],
+                kw["fused_combine"],
+                kw["fused_g2_chunk"],
+                tuple(sorted(runtime._act_kw.items())),
+                int(runtime._s1_nvm),
+            )
+        )
+    return keys
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_kimi_k3_large_m_cap_instance(quant):
+    """A routed MTPR 32768 EP8 Kimi-K3 instance capped at 16384 or 8192 (built offline, as the AOT replay does,
+    which itself keeps the instance capacity) builds the large-input runtime of the cap and its GEMM1-output arena,
+    whose kernels are those of an instance of that capacity (which the AOT profile builds), and sends calls of more
+    rows a rank to the staged route."""
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    job = {"experts_per_rank": 112, "model_dim": 3584, "inter_dim": 3072}
+    device = torch.device("cuda", 0)
+    kw = dict(
+        rank=0,
+        world_size=8,
+        model_dim=3584,
+        inter_dim=3072,
+        experts=896,
+        quant=quant,
+        routed=True,
+        **_ROUTED_INSTANCE_KW["kimi_k3_ep8"],
+    )
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+        weights = aot._weights(job, device)
+        full = MegaMoEV2(**kw, **weights, max_tok_per_rank=32768)
+        capped = {
+            cap: MegaMoEV2(**kw, **weights, max_tok_per_rank=32768, large_m_mtpr=cap)
+            for cap in (8192, 16384)
+        }
+        for cap, moe in capped.items():
+            native = MegaMoEV2(**kw, **weights, max_tok_per_rank=cap)
+            assert _large_m_kernel_keys(moe._large_m) == _large_m_kernel_keys(
+                native._large_m
+            ), cap
+    assert full._large_m.mtpr == 32768
+    for cap, moe in capped.items():
+        assert moe._large_m.mtpr == cap
+        assert full._route_nbytes(moe._bundle_plan) < full._route_nbytes(
+            full._bundle_plan
+        )
+        assert (moe._s1_output_arena[0].numel() < full._s1_output_arena[0].numel()) == (
+            quant == "a4w4"
+        )
+        for max_tokens in (512, 513, cap, cap + 1, 32768):
+            route = moe._route(1, max_tokens)
+            if max_tokens <= 512:
+                assert route == full._route(1, max_tokens) == (ROUTE_SMALL_M, 512)
+            elif max_tokens <= cap:
+                assert route == (ROUTE_LARGE_M, cap)
+            else:
+                assert route == (ROUTE_STAGED, 32768)
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_route_nbytes_matches_the_dry_run(quant):
+    """_route_nbytes, the fit's estimate, against the device storages an EP8 Kimi-K3 instance holds (built offline,
+    counted as aiter.moev2 instance_need counts them; its symmetric buffers come from the MORI heap), at MTPR 16384
+    without the large-input route and at each capacity a fit gives: the estimate leaves out a small part of the
+    instance and next to nothing of the route's increment, well inside LARGE_M_FIT_MARGIN.
+    """
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.moev2.segments import mega_moe_v2 as seg
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_FIT_MARGIN
+
+    job = {"experts_per_rank": 112, "model_dim": 3584, "inter_dim": 3072}
+    device = torch.device("cuda", 0)
+    held, estimate = {}, {}
+    for cap in (0, 8192, 16384):
+        spec = seg.MegaV2Spec(
+            world_size=8,
+            model_dim=3584,
+            inter_dim=3072,
+            experts=896,
+            quant=quant,
+            max_tok_per_rank=16384,
+            routed=True,
+            large_m_mtpr=cap,
+            **_ROUTED_INSTANCE_KW["kimi_k3_ep8"],
+        )
+        created = []
+        with (
+            dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME),
+            seg._counting_shmem(device, created),
+        ):
+            weights = aot._weights(job, device)
+            fake = [weights[k] for k in ("w1", "w1_scale", "w2", "w2_scale")]
+            mega = seg._build(spec, 0, *fake)
+            skip = {t.untyped_storage()._cdata for t in (*created, *fake)}
+            held[cap] = sum(
+                n for key, n in seg._held_storages(mega).items() if key not in skip
+            )
+            estimate[cap] = mega._route_nbytes(mega._bundle_plan)
+        assert mega._bundle_plan.large_m == bool(cap)
+    for cap, nbytes in held.items():
+        assert 0 <= nbytes - estimate[cap] <= LARGE_M_FIT_MARGIN // 8, cap
+    for cap in (8192, 16384):
+        increment = held[cap] - held[0]
+        assert 0 <= increment - (estimate[cap] - estimate[0]) <= 16 << 20, cap

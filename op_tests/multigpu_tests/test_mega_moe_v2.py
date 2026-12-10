@@ -42,6 +42,9 @@ route (configs) and its 1024-row small-input runtime on a hot-expert route, no r
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4
     # Kimi-K3 EP8 (112 experts a rank, top-16, SiTUv2):
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --mtpr 16384
+    # ... its large-input route capped at 16384 rows a rank (larger calls go staged):
+    AITER_MEGA_LARGE_M_MTPR=16384 torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes \
+        --network kimi_k3_route --quant a4w4 --mtpr 32768 --check-time-acc --time-bs 16384,16385,32768
     # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
     # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
@@ -1377,8 +1380,9 @@ def _staged_forward(moe, x, weights, ids):
 
 
 def _large_forward(moe, x, weights, ids):
-    """The large-input route of the instance."""
-    return moe._forward_route((ROUTE_LARGE_M, moe.mtpr), x, weights, ids)[: x.shape[0]]
+    """The large-input route of the instance (at most its capacity of rows a rank)."""
+    capacity = moe._bundle_plan.large_m_capacity
+    return moe._forward_route((ROUTE_LARGE_M, capacity), x, weights, ids)[: x.shape[0]]
 
 
 def _time_replays(fn, calls, trials, device):
@@ -1972,7 +1976,7 @@ def _routes_timing(ctx, args):
             checks = [
                 ("staged", lambda tx=tx, tw=tw, ti=ti: _staged_forward(moe, tx, tw, ti))
             ]
-            if ctx.large_m:
+            if ctx.large_m and n <= moe._bundle_plan.large_m_capacity:
                 checks.append(
                     (
                         "large_m",
