@@ -23,10 +23,12 @@ Run:
 """
 
 import glob
+import hashlib
 import importlib
 import importlib.util
 import inspect
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -91,10 +93,10 @@ def read_table(path, default_block):
 
 
 def operands(m, n, k, block):
-    """Zero-stride tensors: dispatch reads shapes and dtypes, never data."""
+    """Meta tensors: dispatch reads shapes, dtypes and strides, never data."""
 
     def blank(shape, dtype):
-        return torch.empty((), dtype=dtype).expand(*shape)
+        return torch.empty(shape, dtype=dtype, device="meta")
 
     w_rows, cols = {"1x32": (1, 32), "32x32": (32, 32), "128x128": (128, 128)}[block]
     return (
@@ -217,6 +219,8 @@ class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
             "aiter.ops.flydsl.batched_gemm_a8w8",
             "aiter.ops.flydsl.gemm_a8w8_mxfp8",
             "aiter.ops.flydsl.mxscale_preshuffle_kernels",
+            "aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave",
+            "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave",
             "aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250",
             "aiter.ops.opus",
         ):
@@ -228,11 +232,12 @@ class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         for target, name in (
             ("aiter.ops.flydsl.batched_gemm_a8w8", "run_bmm_a8w8_mxfp8"),
-            ("aiter.ops.flydsl.gemm_a8w8_mxfp8", "run_gemm_a8w8_mxfp8"),
             (
                 "aiter.ops.flydsl.mxscale_preshuffle_kernels",
-                "run_gemm_a8w8_mxfp8_gfx950",
+                "flydsl_mxscale_preshuffle_gemm",
             ),
+            ("aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave", "run_gemm_a8w8_mxfp8_4wave"),
+            ("aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave", "run_gemm_a8w8_mxfp8_8wave"),
             (
                 "aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250",
                 "run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250",
@@ -429,7 +434,10 @@ class TestModelConfigsOfCompare(unittest.TestCase):
     def merged(self, mxscale, config_file="candidate.csv"):
         tuner = make_tuner(mxscale)
         tuner._substituted_config = "candidate.csv"
-        return tuner._with_model_configs(config_file)
+        try:
+            return tuner._with_model_configs(config_file)
+        finally:
+            tuner._drop_probe_copies()
 
     def test_each_table_merges_the_model_files_of_its_own_family(self):
         from aiter.jit.core import model_config_files
@@ -438,7 +446,10 @@ class TestModelConfigsOfCompare(unittest.TestCase):
             with self.subTest(table=table):
                 files = self.merged(mxscale).split(os.pathsep)
                 self.assertEqual(files[0], "candidate.csv")
-                self.assertEqual(sorted(files[1:]), sorted(model_config_files(table)))
+                self.assertEqual(
+                    sorted(os.path.basename(f) for f in files[1:]),
+                    sorted(os.path.basename(f) for f in model_config_files(table)),
+                )
                 self.assertGreater(len(files), 2)
 
     def test_the_mxscale_table_merges_no_mxfp8_file(self):
@@ -448,6 +459,190 @@ class TestModelConfigsOfCompare(unittest.TestCase):
     def test_a_file_the_user_names_is_read_as_given(self):
         for mxscale in (False, True):
             self.assertEqual(self.merged(mxscale, "other.csv"), "other.csv")
+
+
+def digest(paths):
+    return {str(p): hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths}
+
+
+class TestCompareProbeKeepsTheDefaultTablesIntact(unittest.TestCase):
+    """``--compare`` without ``-o`` tunes the default dsv4 table of the mode.
+    The probe must read the candidate and copies, never that table. It used
+    to read both, and the loader emptied the table."""
+
+    MODES: ClassVar[tuple] = (
+        (False, tune.TUNED_FILE, MXFP8_TABLE),
+        (True, tune.MXSCALE_TUNED_FILE, MXSCALE_TABLE),
+    )
+
+    def compare_list(self, tuner, output, directory):
+        candidate = Path(directory, "candidate.csv")
+        shutil.copyfile(output, candidate)
+        tuner._replaced_table = str(output)
+        tuner._substituted_config = str(candidate)
+        return str(candidate), tuner._with_model_configs(str(candidate)).split(
+            os.pathsep
+        )
+
+    def test_the_probe_list_holds_the_candidate_and_copies_only(self):
+        for mxscale, default, table in self.MODES:
+            with self.subTest(table=table), tempfile.TemporaryDirectory() as directory:
+                output = Path(__file__).resolve().parents[2] / default
+                self.assertTrue(output.exists(), output)
+                sources = table_files(table)
+                before = digest(sources)
+                tuner = make_tuner(mxscale)
+                candidate, listed = self.compare_list(tuner, output, directory)
+                self.assertEqual(listed[0], candidate)
+                self.assertFalse({str(p) for p in sources} & set(listed))
+                from aiter.jit.core import model_config_files
+
+                self.assertEqual(
+                    sorted(os.path.basename(p) for p in listed[1:]),
+                    sorted(
+                        os.path.basename(p)
+                        for p in model_config_files(table)
+                        if os.path.basename(p) != output.name
+                    ),
+                )
+                tuner._drop_probe_copies()
+                self.assertEqual(digest(sources), before)
+
+    def test_the_loader_takes_that_list_and_changes_no_source_table(self):
+        from aiter.jit.core import AITER_CONFIGS
+
+        for mxscale, default, table in self.MODES:
+            with self.subTest(table=table), tempfile.TemporaryDirectory() as directory:
+                output = Path(__file__).resolve().parents[2] / default
+                before = digest(table_files(table))
+                tuner = make_tuner(mxscale)
+                _, listed = self.compare_list(tuner, output, directory)
+                AITER_CONFIGS.update_config_files(
+                    os.pathsep.join(listed),
+                    table,
+                    tuner.get_arg_defaults()["config_env_name"],
+                )
+                tuner._drop_probe_copies()
+                self.assertEqual(digest(table_files(table)), before)
+
+    def test_the_old_list_made_the_loader_empty_the_output_table(self):
+        from aiter.jit.core import AITER_CONFIGS
+
+        mxscale, default, table = self.MODES[0]
+        with tempfile.TemporaryDirectory() as directory:
+            sources = [Path(shutil.copy(p, directory)) for p in table_files(table)]
+            output = next(p for p in sources if p.name == Path(default).name)
+            candidate = Path(directory, "candidate.csv")
+            shutil.copyfile(output, candidate)
+            old_list = [str(candidate), *map(str, sources)]
+            with self.assertRaises(RuntimeError):
+                AITER_CONFIGS.update_config_files(
+                    os.pathsep.join(old_list),
+                    table,
+                    make_tuner(mxscale).get_arg_defaults()["config_env_name"],
+                )
+            self.assertEqual(len(pd.read_csv(output)), 0)
+
+
+class TestProbeRecordsTheKernelTheRunnerLaunches(unittest.TestCase):
+    """The real gfx950 runner decides the kernel. Only the GPU launches are
+    stubbed. A 4-wave name the shape does not fit runs an mxpsh tile, and the
+    probe must record that tile."""
+
+    def setUp(self):
+        for module in (
+            "aiter.ops.flydsl.mxscale_preshuffle_kernels",
+            "aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave",
+            "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave",
+            "aiter.ops.flydsl.batched_gemm_a8w8",
+            "aiter.ops.opus",
+        ):
+            try:
+                importlib.import_module(module)
+            except ImportError as error:
+                self.skipTest(f"{module} is not importable: {error}")
+        from aiter.ops.flydsl import gemm_a8w8_mxfp8_4wave, mxscale_preshuffle_kernels
+
+        self.kernels = mxscale_preshuffle_kernels
+        self.four_wave = gemm_a8w8_mxfp8_4wave.make_mxfp8_4wave_kernel_name(True)
+        self.launched = []
+        self.recorded = []
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(
+            self.kernels,
+            "flydsl_mxscale_preshuffle_gemm",
+            lambda *a, **k: self.launched.append("mxpsh"),
+        ).start()
+        mock.patch.object(
+            gemm_a8w8_mxfp8_4wave,
+            "run_gemm_a8w8_mxfp8_4wave",
+            lambda *a, **k: self.launched.append("4wave"),
+        ).start()
+        mock.patch.object(op, "get_gfx", lambda: "gfx950").start()
+        mock.patch.object(
+            dispatch_verification,
+            "record_selection",
+            lambda family, **s: self.recorded.append((family, s)),
+        ).start()
+
+    def run_runner(self, family, n, kernel_name):
+        m, k = 16, 512
+        xq, wq, x_scale, w_scale, out = operands(m, n, k, "1x32")
+        with tune._recording_backends(family):
+            self.kernels.run_gemm_a8w8_mxfp8_gfx950(
+                xq, wq, x_scale, w_scale, out, kernel_name, "1x32"
+            )
+        return self.recorded
+
+    def test_a_4wave_name_that_does_not_fit_records_the_mxpsh_tile(self):
+        mxpsh = self.kernels.pick_mxfp8_kernel_name_gfx950(16, 128, 512, "1x32")
+        self.assertTrue(mxpsh.startswith("flydsl_mxpsh_"), mxpsh)
+        for family, selection in (
+            (
+                tune.MXSCALE_FAMILY,
+                {"libtype": "flydsl", "kernelName": mxpsh, "kernelId": "mxfp8"},
+            ),
+            (tune.MXFP8_FAMILY, {"libtype": "flydsl", "kernelName": mxpsh}),
+        ):
+            with self.subTest(family=family):
+                self.launched.clear()
+                self.recorded.clear()
+                recorded = self.run_runner(family, 128, self.four_wave)
+                self.assertEqual(recorded, [(family, selection)])
+                self.assertEqual(self.launched, ["mxpsh"])
+
+    def test_a_4wave_name_that_fits_records_the_4wave_kernel(self):
+        recorded = self.run_runner(tune.MXSCALE_FAMILY, 256, self.four_wave)
+        self.assertEqual(
+            recorded,
+            [
+                (
+                    tune.MXSCALE_FAMILY,
+                    {
+                        "libtype": "flydsl",
+                        "kernelName": self.four_wave,
+                        "kernelId": "mxfp8",
+                    },
+                )
+            ],
+        )
+        self.assertEqual(self.launched, ["4wave"])
+
+    def test_the_row_that_the_runner_replaces_is_a_wrong_selection(self):
+        row = {
+            "libtype": "flydsl",
+            "kernelName": self.four_wave,
+            "kernelId": "mxfp8",
+            "gfx": "gfx950",
+        }
+        expected = make_tuner(True).expected_selection(row)
+        observed = [self.run_runner(tune.MXSCALE_FAMILY, 128, self.four_wave)[0][1]]
+        status, _ = dispatch_verification._check_expected_selection(expected, observed)
+        self.assertEqual(status, "wrong_selection")
+
+    def test_the_observer_is_removed_after_the_probe(self):
+        self.run_runner(tune.MXSCALE_FAMILY, 128, self.four_wave)
+        self.assertIsNone(self.kernels.launch_observer)
 
 
 class TestSelectionProbe(unittest.TestCase):
