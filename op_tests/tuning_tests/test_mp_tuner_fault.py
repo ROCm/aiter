@@ -356,7 +356,9 @@ def _compiler_cleanup_work_group(
 
         def compile_stub(module_name, sources, *, build_directory, **kwargs):
             child = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(120)"]
+                [sys.executable, "-c", "import time; time.sleep(120)"],
+                # Ninja starts non-console compiles in their own process group.
+                process_group=0,
             )
             identity = [child.pid, psutil.Process(child.pid).create_time()]
             (root / f"{name}.json").write_text(json.dumps(identity))

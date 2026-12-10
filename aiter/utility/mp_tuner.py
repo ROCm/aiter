@@ -170,15 +170,15 @@ def _terminate_pool(pool, task_pids):
     pool.join()
     if os.name == "posix":
         # Read after termination: a worker can start another queued task while
-        # the pool is shutting down. Every tracked task publishes its group ID.
-        for pid in set(task_pids) - {0}:
-            try:
-                # A surviving leader is no longer one of the reaped workers;
-                # do not signal a reused PID belonging to another process.
-                psutil.Process(pid)
-            except psutil.NoSuchProcess:
-                with suppress(ProcessLookupError):
-                    os.killpg(pid, signal.SIGKILL)
+        # the pool is shutting down. Workers call setsid(), so each tracked PID
+        # is a session ID. Ninja gives each compile its own process group inside
+        # that session, so kill every group, not just the worker's. A surviving
+        # PID is no longer a reaped worker; skip it in case it was reused.
+        dead = {pid for pid in set(task_pids) - {0} if not psutil.pid_exists(pid)}
+        for proc in psutil.process_iter():
+            with suppress(psutil.Error, OSError):
+                if os.getsid(proc.pid) in dead:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     else:
         for child in children:
             with suppress(psutil.NoSuchProcess):
