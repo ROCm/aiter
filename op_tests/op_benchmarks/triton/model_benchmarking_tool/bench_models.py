@@ -28,6 +28,12 @@ from op_tests.op_benchmarks.triton.bench_batched_gemm_a16wfp4 import (
 from op_tests.op_benchmarks.triton.bench_batched_gemm_afp4wfp4 import (
     main as bench_batched_gemm_afp4wfp4_main,
 )
+from op_tests.op_benchmarks.triton.bench_chunk_kda import (
+    K3_HEAD_DIM as KDA_PREFILL_HEAD_DIM,
+)
+from op_tests.op_benchmarks.triton.bench_chunk_kda import (
+    main as bench_chunk_kda_main,
+)
 from op_tests.op_benchmarks.triton.bench_gemm_a8w8_blockscale import (
     main as bench_gemm_a8w8_blockscale_main,
 )
@@ -40,6 +46,7 @@ from op_tests.op_benchmarks.triton.bench_gemm_a16w16 import (
 from op_tests.op_benchmarks.triton.bench_gemm_afp4wfp4 import (
     main as bench_gemm_afp4wfp4_main,
 )
+from op_tests.op_benchmarks.triton.bench_kda import main as bench_kda_main
 from op_tests.op_benchmarks.triton.bench_mha import main as bench_mha_main
 from op_tests.op_benchmarks.triton.bench_mhc_dsv4 import main as bench_mhc_dsv4_main
 from op_tests.op_benchmarks.triton.bench_mla_decode import main as bench_mla_main
@@ -95,6 +102,8 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "mha": bench_mha_main,
     "mla": bench_mla_main,
     "mhc": bench_mhc_dsv4_main,
+    "kda_attention_prefill": bench_chunk_kda_main,
+    "kda_attention_decode": bench_kda_main,
     "sparse_mqa": bench_pa_decode_sparse_main,
     "unified_attention": bench_unified_attention_main,
 }
@@ -113,6 +122,10 @@ ROPE_METRIC_NOTE = (
 )
 
 MLA_METRIC_NOTE = "Note: MLA benchmark only reports time (ms)."
+
+# Decode kernels that use batch_size as token concurrency and take their
+# context or state size from the shape, so only the first seq_len runs.
+DECODE_ONLY_KERNELS = ("kda_attention_decode",)
 
 # model_shapes.json model name -> bench_mla_decode.py --model value
 # (<family>-<size> from utils/model_configs.json). The MLA benchmark is skipped
@@ -216,7 +229,7 @@ class KernelHandler(ABC):
 
     def seq_lens_for(self, shape: ShapeDict, seq_lens: list[int]) -> list[int]:
         """Return the seq_lens to run for this shape."""
-        return seq_lens
+        return seq_lens[:1] if self._kernel in DECODE_ONLY_KERNELS else seq_lens
 
     def release(self) -> None:
         """Free state that a bench script keeps between calls.
@@ -710,6 +723,74 @@ class MhcKernelHandler(KernelHandler):
         }
 
 
+class KdaAttentionKernelHandler(KernelHandler):
+    """Handler for Kimi Delta Attention prefill and decode benchmarks."""
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hq"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        dqk = int(shape["dqk"])
+        dv = int(shape["dv"])
+        if self._kernel == "kda_attention_prefill":
+            if dqk == dv == KDA_PREFILL_HEAD_DIM:
+                return None
+            return (
+                "the KDA prefill bench supports only "
+                f"dqk=dv={KDA_PREFILL_HEAD_DIM}; this shape has dqk={dqk}, dv={dv}"
+            )
+        if dv != dqk:
+            return (
+                "the KDA decode bench uses one head dimension for keys and "
+                f"values; this shape has dqk={dqk}, dv={dv}"
+            )
+        return None
+
+    def _tokens(self) -> int:
+        """Prefill sequence length, or decode tokens per sequence per step."""
+        if self._kernel == "kda_attention_prefill":
+            return self._seq_len
+        return int(self._shape.get("tokens_per_seq", 1))
+
+    def build_args(self) -> str:
+        shape = self._shape
+        common = (
+            f"--batch_sizes {self._batch_size} --seq_lens {self._tokens()} "
+            f"--num_heads {shape['hq']} --backends gluon"
+        )
+        if self._kernel == "kda_attention_prefill":
+            metric = "throughput" if self._metric == "bandwidth" else self._metric
+            return f"{common} --metric {metric} --forward-only"
+        return (
+            f"{common} --head_dim {shape['dqk']} -metric {self._metric} "
+            "--gate --paged --state_dtype fp32 --dtype bf16 --no-spread"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        result = _last_number(stdout, "KDA")
+        if self._metric == "time":
+            return result * 1e-3  # us -> ms
+        return result * 1e3  # TB/s -> GB/s
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._tokens(),
+            "hq": shape["hq"],
+            "dqk": shape["dqk"],
+            "dv": shape["dv"],
+            self._metric: bench_result,
+        }
+
+
 class UnifiedAttnKernelHandler(KernelHandler):
     """Handler for unified attention benchmarks (bench_unified_attention.py)."""
 
@@ -777,6 +858,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "mha", MhaKernelHandler),
     (lambda k: k == "mla", MlaKernelHandler),
     (lambda k: k == "mhc", MhcKernelHandler),
+    (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),
 ]
@@ -997,6 +1079,17 @@ def run_benchmarks(
                 print(f"{kernel} runs on gfx1250 only. Skipping {kernel}.")
                 continue
 
+            if kernel.startswith("kda_attention_"):
+                if arch_info.get_arch() not in ("gfx950", "gfx1250"):
+                    print(f"KDA is not supported on this device. Skipping {kernel}.")
+                    continue
+                if metric == "throughput":
+                    print(
+                        f"Skipping {kernel}: TFLOPS throughput is not supported; "
+                        "use --metric time or bandwidth."
+                    )
+                    continue
+
             # MLA only reports time (ms)
             run_metric = "time" if kernel == "mla" else metric
 
@@ -1123,7 +1216,7 @@ def parse_args(
             "Metric to report (throughput=TFLOPS, bandwidth=GB/s, time=ms). Default: time. "
             "RoPE reports total flops (total floating-point operations) in a separate column (see note in output). "
             "MLA benchmark only reports time (ms). "
-            "mhc skips throughput."
+            "mhc and KDA skip throughput."
         ),
     )
     parser.add_argument(
