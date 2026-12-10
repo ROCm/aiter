@@ -86,53 +86,42 @@ _DIRECT_STORE_MAX_M = 80
 # M = 40000 .. 64000: N = 16 .. 48 1.05-1.10, 64 1.02-1.03, 96 1.01-1.03,
 # 128 0.97-0.99).
 _DIRECT_STORE_MAX_N = 96
-# A call of one round runs as long as its slowest workgroup, and the staged
-# store is slower on a column of tiles that is not full (N % 256 != 0),
-# most where a row of it does not end on a 64-byte boundary (N % 32 != 0).
-# Direct over staged, device time, plain and preshuffled B, K = 256 .. 768,
-# the same warm and with inputs read from HBM.
-# One partial column (N < 256):
-#   M <= 128, any N: 1.01-1.09 (N = 192 at M 113 .. 128: 0.98-1.00);
-#   N % 32 != 0, M = 160: 1.01-1.07;
-#   N % 32 != 0, M = 256 .. 16000: N = 104 .. 120 1.02-1.07, 136 .. 152
-#     1.01-1.04, 168 .. 176 1.00-1.02, 184 .. 248 0.95-1.00;
-#   N % 32 == 0, M >= 256: 128 0.96-0.98, 160 0.98-0.99, 192 0.89-0.92,
-#     224 0.94-0.96;
-#   M = 32000: N = 104 .. 112 1.01-1.04, 120 0.99-1.00, 144 1.00, 176 0.98.
-# So it takes the direct store up to these M: any N, N % 32 != 0, N % 32 != 0
-# up to _DIRECT_STORE_TAIL_MAX_N[0], and N up to _DIRECT_STORE_TAIL_MAX_N[1].
-_DIRECT_STORE_TAIL_MAX_M = (128, 160, 16384, 32768)
-_DIRECT_STORE_TAIL_MAX_N = (176, 120)
-# A partial column behind full ones (N > 256), M = 81 .. 128: 1.01-1.07 for
-# N = 264 .. 16496 unless the tail ends on a 64-column boundary (N % 64 == 0:
-# 0.93-1.00, as with full columns); N = 33000 .. 70000 0.99-1.02. M = 129 ..
-# 160 with N % 32 != 0: 1.02-1.04 for N = 368 .. 1136, 0.99 at 2160; M = 192
-# 1.00-1.02, 256 0.97-0.99. So direct up to the first M of the tuple above
-# while N is below the first of these, and up to the second M with
-# N % 32 != 0 while N is below the second.
-_DIRECT_STORE_TAIL_MAX_GRID_N = (32768, 1280)
+# Both cuts above are one quantity, the block of C a workgroup stores: the
+# staged store pays off from about 80 x 256 or 256 x 96 elements. A call
+# whose last column of tiles is not full (N % 256 != 0) is judged by that
+# block instead of by M and N apart: the largest block of the call, rows up
+# to the tile's 256 by columns up to 256, against the block of the column
+# cut. With N % 32 != 0 (BF16 / FP16) no row of C starts on a 64-byte
+# boundary and the staged store, which writes rows in 1 KiB pairs, needs
+# about twice that block to pay off, while the call keeps at most half of
+# the compute units busy (a larger grid stores as with rows on the
+# boundary). A last column that ends on the boundary behind full columns is
+# stored like those (staged past the row cut).
+# Direct over staged, device time on MI355X, 566 shapes with a column that
+# is not full, K = 256 .. 1024, the same warm and with inputs read from HBM:
+# the rule is within 1 % of the faster store on all but 23 and within 2 % on
+# all but 8; its worst is 0.963 (staged, preshuffled B 96 x 288 x 512). Off
+# the boundary the stores cross at N = 176 .. 184 with full tiles of rows
+# and at M = 192 behind full columns; on it, at M = 128 .. 160 for
+# N = 128 .. 192. On grids of more than 128 workgroups with one column,
+# N % 32 != 0: 1.01-1.04 at N = 104 .. 112, 0.93-0.98 at N = 152 .. 184.
+_DIRECT_STORE_MAX_BLOCK = TILE_M * _DIRECT_STORE_MAX_N
+_STORE_ALIGN_COLUMNS = 32
+_DIRECT_STORE_OFF_BOUNDARY_MAX_GRID = 128
 
 
-def _direct_store(M: int, N: int) -> bool:
-    """Whether a call of the 256- or 192-row tile stores C directly instead
-    of through the LDS-staged row store (see the measurements above)."""
+def _direct_store(M: int, N: int, grid: int) -> bool:
+    """Whether a call of the 256- or 192-row tile, of ``grid`` workgroups,
+    stores C directly instead of through the LDS-staged row store."""
     if M <= _DIRECT_STORE_MAX_M or N <= _DIRECT_STORE_MAX_N:
         return True
-    if N % TILE_N == 0:
+    off_boundary = N % _STORE_ALIGN_COLUMNS != 0
+    if N >= TILE_N and not off_boundary:
         return False
-    any_n, unaligned, unaligned_narrow, narrow = _DIRECT_STORE_TAIL_MAX_M
-    if N > TILE_N:
-        wide, wide_unaligned = _DIRECT_STORE_TAIL_MAX_GRID_N
-        if M <= any_n:
-            return N % 64 != 0 and N < wide
-        return M <= unaligned and N % 32 != 0 and N < wide_unaligned
-    if M <= any_n:
-        return True
-    if N <= _DIRECT_STORE_TAIL_MAX_N[1] and M <= narrow:
-        return True
-    return N % 32 != 0 and (
-        M <= unaligned or (N <= _DIRECT_STORE_TAIL_MAX_N[0] and M <= unaligned_narrow)
-    )
+    block = min(M, TILE_M) * min(N, TILE_N)
+    if off_boundary and grid <= _DIRECT_STORE_OFF_BOUNDARY_MAX_GRID:
+        return block <= 2 * _DIRECT_STORE_MAX_BLOCK
+    return block <= _DIRECT_STORE_MAX_BLOCK
 
 
 def _address_launch(K: int) -> bool:
@@ -559,7 +548,9 @@ def _pick_8wave_tile(
         ):
             # Three short rounds instead of two long ones.
             tile_m = 128
-    direct_store = tile_m > 128 and _direct_store(M, N)
+    direct_store = tile_m > 128 and _direct_store(
+        M, N, (M + tile_m - 1) // tile_m * n_tiles
+    )
     return tile_m, tile_n, direct_store
 
 

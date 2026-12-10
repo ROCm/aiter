@@ -70,30 +70,38 @@ PICKS = {
     (1, 81, 528, 512): (256, 256, True),  # N tail: see below
     (1, 64000, 16, 768): (256, 256, True),
     (1, 33000, 96, 768): (192, 256, True),
-    (0, 33000, 104, 1024): (192, 256, False),
-    # one column of tiles that is not full: direct store for a row of
-    # 128-row tiles, further for N % 32 != 0 and for N <= 176 / 120
+    # a last column of tiles that is not full: direct store while the block
+    # a workgroup stores is at most 256 x 96 elements ...
     (1, 127, 128, 512): (256, 256, True),
+    (1, 192, 128, 512): (256, 256, True),
+    (1, 193, 128, 512): (256, 256, False),
+    (1, 128, 192, 512): (256, 256, True),
     (1, 129, 192, 512): (256, 256, False),
+    (1, 5000, 160, 512): (256, 256, False),
+    (1, 20000, 224, 512): (256, 256, False),
+    (0, 33000, 128, 1024): (192, 256, False),
+    # ... or twice that with N % 32 != 0 on at most 128 workgroups
     (0, 160, 248, 768): (256, 256, True),
-    (1, 161, 240, 512): (256, 256, False),
+    (1, 204, 240, 512): (256, 256, True),
+    (1, 205, 240, 512): (256, 256, False),
     (1, 8000, 112, 256): (256, 256, True),
     (0, 5000, 152, 768): (256, 256, True),
-    (1, 5000, 160, 512): (256, 256, False),
-    (0, 5000, 184, 512): (256, 256, False),
-    (1, 20000, 176, 512): (256, 256, False),
-    (0, 20000, 120, 768): (256, 256, True),
-    (1, 127, 256, 512): (256, 256, False),  # a full column: staged
-    # a partial column behind full ones, at most 128 rows: direct store
-    # unless it ends on a 64-column boundary
+    (0, 5000, 184, 512): (256, 256, True),
+    (1, 20000, 176, 512): (256, 256, True),
+    (0, 5000, 200, 512): (256, 256, False),
+    (0, 32768, 152, 768): (256, 256, True),
+    (0, 33000, 152, 1024): (192, 256, False),
+    (0, 33000, 104, 1024): (192, 256, False),
     (1, 100, 368, 512): (256, 256, True),
     (0, 128, 8296, 768): (256, 256, True),
-    (1, 160, 368, 512): (256, 256, True),  # N % 32 != 0: up to 160 rows
-    (1, 161, 368, 512): (256, 256, False),
-    (1, 129, 288, 512): (256, 256, False),
-    (1, 129, 2160, 512): (256, 256, False),
+    (1, 96, 33008, 512): (256, 256, True),
+    (1, 192, 368, 512): (256, 256, True),
+    (1, 193, 368, 512): (256, 256, False),
+    (0, 1000, 1000, 512): (256, 256, False),
+    # on the boundary behind full columns: staged, as with full columns
+    (1, 127, 256, 512): (256, 256, False),
     (1, 100, 384, 512): (256, 256, False),
-    (1, 96, 33008, 512): (256, 256, False),
+    (1, 100, 288, 512): (256, 256, False),
 }
 
 
@@ -144,16 +152,20 @@ def test_tile_pick_invariants():
                             rounds == (3, 2) and tile_m == 128 and K >= 4096
                         )
                     staged_tile = tile_m > 128
+                    block = min(M, 256) * min(N, 256)
                     if M <= 80 or N <= 96:
+                        # few rows or columns stored
                         assert direct is staged_tile
-                    elif N % 64 == 0 and N >= 256:
-                        # no column tail the staged store is slow on
+                    elif N % 32 == 0 and N >= 256:
+                        # full columns, or a last one that ends on a 64-byte
+                        # boundary behind them
                         assert not direct
-                    elif M > 32768 or (N > 256 and (M > 160 or N >= 32768)):
-                        # more rows or columns than any tail rule
-                        assert not direct
-                    elif M <= 128:
-                        assert direct is staged_tile
+                    else:
+                        # twice the block with N % 32 != 0 on at most half
+                        # of the 256 compute units
+                        double = N % 32 != 0 and grid <= 128
+                        limit = 256 * 96 * (2 if double else 1)
+                        assert direct is (staged_tile and block <= limit)
 
 
 def test_scale_a_lds_rules():
