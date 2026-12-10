@@ -2077,7 +2077,7 @@
         ],
         "fused_sigmoid_mul": [
             {
-                "comment": "MLA output gate. The gate is a slice of the merged q_a, kv_a and gate row (2112 = 1536 + 576 columns before it)",
+                "comment": "MLA output gate. 2112 (1536 + 576) q_a and kv_a columns come before it",
                 "num_heads": 96,
                 "head_dim": 128,
                 "row_prefix": 2112

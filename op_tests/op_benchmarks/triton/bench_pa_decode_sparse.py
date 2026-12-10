@@ -188,8 +188,8 @@ METRICS = ("time", "bandwidth", "throughput")
 # (7 real scales + 1 pad), and the scales live in a per-block trailer.
 V4_ROW_BYTES = NOPE_DIM + 2 * ROPE_DIM  # 576
 V4_SC_RAW = NUM_TILES + 1  # 8
-# The gfx950 "trailer" record: 576 B of data per token, then 8 B of scales per
-# token in a trailer behind the data of the whole page.
+# gfx950 "trailer" record: 576 B of data for each token. The 8 B of scales for
+# each token follow the data of the whole page, in a trailer.
 V4_TRAILER_BYTES = V4_ROW_BYTES + V4_SC_RAW  # 584
 # The ALIGNED record: 448 NoPE | 14 duplicated E8M0 | 50 pad | 128 RoPE.
 # 640 = 5*128 keeps every token 128-B aligned, and its first 512 bytes are
@@ -268,10 +268,10 @@ def v4_pack_unified(packed_2buff, rope, page):
 def v4_pack_trailer(packed_2buff, rope, page):
     """2buff row + RoPE plane -> ``[nb, page, 584]`` uint8, the trailer record.
 
-    Per page, ``page`` x 576 B of data (448 fp8 NoPE | 64 bf16 RoPE) come
-    first. Then ``page`` x 8 B of scales follow (7 UE8M0 and one pad byte).
-    The scales are those of the 2buff row, so this cache holds the same
-    quantized values as ``v4_pack_unified``. Mirrors
+    A page has ``page`` x 576 B of data (448 fp8 NoPE | 64 bf16 RoPE), then
+    ``page`` x 8 B of scales (7 UE8M0 and one pad byte). The scales come from
+    the 2buff row, so the cache holds the same quantized values as
+    ``v4_pack_unified``. Mirrors
     ``make_packed_cache(layout="trailer")`` in
     op_tests/triton_tests/attention/test_pa_decode_sparse.py.
     """
@@ -586,9 +586,9 @@ def _make_fn(provider, inp, T, H, D):
         return fn, keys * kv_row + T * H * kv_row + out_bytes
 
     if provider == "v4_a16w8":
-        # gfx950: bf16 Q against the 584 B trailer cache. There is no Q scale
-        # input and no RoPE plane. The kernel needs a paged cache, so it has
-        # no flat pool.
+        # gfx950: bf16 Q against the 584 B trailer cache. The kernel has no Q
+        # scale input and no RoPE plane. It needs a paged cache, so there is no
+        # flat pool.
         if inp.get("pool", "paged") == "flat":
             return None
         x = inp["extra"]

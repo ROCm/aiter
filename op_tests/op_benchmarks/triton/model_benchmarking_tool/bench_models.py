@@ -195,8 +195,8 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     # Fused RMSNorm + residual add + MXFP4 quant. Reuses bench_rmsnorm.py
     # (via its --quant mxfp4 mode), so there is no separate bench script.
     "fused_rms_mxfp4_quant": bench_rmsnorm_main,
-    # Gated RMSNorm with a final MXFP4 quant. The nearest bench to the gated
-    # norm of Kimi o_norm and Qwen3.5 (neither of them quantizes).
+    # Nearest bench to the gated norm of Kimi o_norm and Qwen3.5. It adds an
+    # MXFP4 quant that these norms do not have.
     "fused_rms_gated_mxfp4_quant": bench_fused_rms_gated_mxfp4_quant_main,
     "rope": bench_rope_main,
     "mha": bench_mha_main,
@@ -242,15 +242,15 @@ ROPE_METRIC_NOTE = (
 
 MLA_METRIC_NOTE = "Note: MLA benchmark only reports time (ms)."
 
-# arch -> bench_pa_decode_sparse.py provider. gfx1250 reads fp8 Q and the 640 B
-# record. gfx950 reads bf16 Q and the 584 B record.
+# Provider of bench_pa_decode_sparse.py for each arch. gfx1250 reads fp8 Q and
+# the 640 B record. gfx950 reads bf16 Q and the 584 B record.
 SPARSE_MQA_PROVIDERS: dict[str, str] = {
     "gfx1250": "v4_a8w8",
     "gfx1250-strict": "v4_a8w8",
     "gfx950": "v4_a16w8",
 }
 
-# Kernels whose bench does not report every metric, and the metrics it reports.
+# Metrics that a bench reports, for the kernels that do not report all of them.
 # run_benchmarks skips such a kernel for the other metrics.
 KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fused_clamp_act_mul": ("time", "bandwidth"),
@@ -676,9 +676,8 @@ class FusedRmsGatedMxfp4QuantKernelHandler(KernelHandler):
 class RopeKernelHandler(KernelHandler):
     """Handler for RoPE benchmarks.
 
-    A shape with "inverse": true benchmarks the inverse rotation of one tensor
-    (the DeepSeek-V4 attention output, with num_heads heads). It runs the
-    backward RoPE kernel, which is the inverse rotation, on the sbhd layout.
+    A shape with "inverse": true runs the backward RoPE kernel (the inverse
+    rotation) on one sbhd tensor: the DeepSeek-V4 attention output.
     """
 
     def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
@@ -1667,12 +1666,12 @@ class GatedDeltaNetKernelHandler(KernelHandler):
 
 
 class GatedDeltaRulePrefillKernelHandler(KernelHandler):
-    """Handler for the non-fused Gated DeltaNet prefill (chunk_gated_delta_rule_opt_vk).
+    """Handler for the non-fused Gated DeltaNet prefill.
 
-    The fused QKVZ prefill kernel (gated_delta_net_prefill) fixes the head
-    counts. This block bench takes them from the shape, so it covers the other
-    TP ranks and the other Qwen3.5 sizes. It runs the Triton backend only and
-    reports the wall time of the whole chunked block (K1..K6).
+    It runs chunk_gated_delta_rule_opt_vk. The fused QKVZ prefill kernel
+    (gated_delta_net_prefill) fixes the head counts. This bench takes them from
+    the shape, so it covers the other TP ranks and Qwen3.5 sizes. It runs the
+    Triton backend only and reports the wall time of the whole block (K1..K6).
     """
 
     def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
@@ -1775,7 +1774,7 @@ class Dsv4QnormRopeKvInsertKernelHandler(KernelHandler):
     """
 
     VARIANTS = ("fused", "unfused", "split")
-    # The attention kernel wants the local head count padded to a multiple of this.
+    # The attention kernel needs a head count that is a multiple of this.
     HEAD_PAD = 16
 
     def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
@@ -1839,9 +1838,9 @@ class Dsv4QnormRopeKvInsertKernelHandler(KernelHandler):
 class Dsv4KCacheKernelHandler(KernelHandler):
     """Handler for the DeepSeek-V4 paged K-cache writer and reader.
 
-    The bench times both ops in one run. The record layout follows the arch:
-    gfx950 reads and writes the 584 B packed record, the others the 640 B
-    aligned record (the one of the gfx1250 provider of sparse_mqa).
+    The bench times both ops in one run. The record follows the arch: gfx950
+    uses the 584 B packed record. The others use the 640 B aligned record of
+    the gfx1250 provider of sparse_mqa.
     """
 
     RECORD_BYTES = {"gfx950": 584}
@@ -1895,8 +1894,8 @@ class Dsv4KCacheKernelHandler(KernelHandler):
 class FusedQkNormRopeKernelHandler(KernelHandler):
     """Handler for the fused Q/K norm + partial RoPE (Qwen3.5 full attention).
 
-    The kernel has one fixed topology per rank: QK_NORM_ROPE_Q_HEADS query
-    heads, one KV head, head dim 256 and rotary dim 64.
+    On each rank, the kernel needs QK_NORM_ROPE_Q_HEADS query heads, one KV
+    head, head dim 256 and rotary dim 64.
     """
 
     def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
@@ -1953,7 +1952,7 @@ class FusedSigmoidMulKernelHandler(KernelHandler):
 
     The row width is num_heads x head_dim. The gate can be a slice of a wider
     row (the merged q_a, kv_a and gate projection). row_prefix is the width of
-    the replicated columns in front of the gate.
+    the replicated columns before the gate.
     """
 
     def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
