@@ -288,7 +288,10 @@ def _build(id1, id2, occ):
         m2["module_name"],
         m2["lds_bytes"],
     )
-    name = "moe_fused_s12_" + hashlib.md5(repr(cache_tag).encode()).hexdigest()[:12]
+    name = (
+        "moe_fused_s12_"
+        + hashlib.md5(repr(cache_tag).encode(), usedforsecurity=False).hexdigest()[:12]
+    )
 
     def grids(i1_inter, i1_nblk, i2_n, i2_nblk):
         gx1, gy1 = (fx.Index(g) for g in grid1(i1_inter, i1_nblk))
@@ -558,7 +561,10 @@ def _build_v2(id1, key2, occ):
         repr(sorted(m1["kwargs"].items())),
         comp.module_name,
     )
-    name = "moe_fused_s12v2_" + hashlib.md5(repr(cache_tag).encode()).hexdigest()[:12]
+    name = (
+        "moe_fused_s12v2_"
+        + hashlib.md5(repr(cache_tag).encode(), usedforsecurity=False).hexdigest()[:12]
+    )
 
     def tile_of(r, total_m, num_n):
         if gnum > 0:  # the standalone kernel's spatially-local tile order
