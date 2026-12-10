@@ -48,6 +48,9 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 | `Dim2`  | int | Second dimension (i.e. moe_intermediate_size*2). |
 | `TopK`  | int | Number of experts per token (top-k). |
 
+The tool skips a `moe_op_gemm_a4w4` or `moe_op_gemm_a8w4` shape that needs
+more device memory than the GPU has. Use a larger `--TP` for such shapes.
+
 ### RMSNorm (`rmsnorm`)
 
 | Field | Type | Description |
