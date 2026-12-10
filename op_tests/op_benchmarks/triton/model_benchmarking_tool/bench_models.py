@@ -56,6 +56,9 @@ from op_tests.op_benchmarks.triton.bench_batched_gemm_afp4wfp4 import (
 from op_tests.op_benchmarks.triton.bench_batched_gemm_bf16 import (
     main as bench_batched_gemm_bf16_main,
 )
+from op_tests.op_benchmarks.triton.bench_causal_conv1d_prefill import (
+    main as bench_causal_conv1d_prefill_main,
+)
 from op_tests.op_benchmarks.triton.bench_chunk_kda import (
     K3_HEAD_DIM as KDA_PREFILL_HEAD_DIM,
 )
@@ -158,6 +161,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "kda_attention_prefill": bench_chunk_kda_main,
     "kda_attention_decode": bench_kda_main,
     "attn_res": bench_attn_res_main,
+    "causal_conv1d_prefill": bench_causal_conv1d_prefill_main,
     "gated_delta_net_prefill": bench_fused_gdn_prefill_main,
     "gated_delta_net_decode": bench_fused_gdn_decode_main,
     "sparse_mqa": bench_pa_decode_sparse_main,
@@ -196,6 +200,7 @@ KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fused_clamp_act_mul": ("time", "bandwidth"),
     "fused_rms_gated_mxfp4_quant": ("time", "bandwidth"),
     "mhc_fused_post_pre": ("time", "bandwidth"),
+    "causal_conv1d_prefill": ("time", "bandwidth"),
     "topk_indexer": ("time",),
 }
 
@@ -1068,6 +1073,54 @@ class AttnResKernelHandler(KernelHandler):
         return row
 
 
+class CausalConv1dPrefillKernelHandler(KernelHandler):
+    """Handler for the short causal conv of KDA and Gated DeltaNet (prefill).
+
+    The conv runs on q, k and v together: 2 x k_dim + v_dim channels. The tool
+    splits the channels over TP.
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            keys = ["k_dim", "v_dim"] + (["row_stride"] if "row_stride" in s else [])
+            self._shard_keys(s, keys)
+            result.append(s)
+        return result
+
+    @staticmethod
+    def _row_stride(shape: ShapeDict) -> int:
+        """Return the row stride of x. It is the channel count if not set."""
+        channels = 2 * int(shape["k_dim"]) + int(shape["v_dim"])
+        return max(int(shape.get("row_stride", channels)), channels)
+
+    def build_args(self) -> str:
+        shape = self._shape
+        seqlens = " ".join([str(self._seq_len)] * self._batch_size)
+        return (
+            f"--seqlens {seqlens} --k-dim {shape['k_dim']} --v-dim {shape['v_dim']} "
+            f"--row-stride {self._row_stride(shape)} --one-path "
+            f"--metric {self._metric}"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "causal_conv1d_prefill")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "k_dim": shape["k_dim"],
+            "v_dim": shape["v_dim"],
+            "row_stride": self._row_stride(shape),
+            self._metric: bench_result,
+        }
+
+
 class GatedDeltaNetKernelHandler(KernelHandler):
     """Handler for fused Qwen Gated DeltaNet prefill and decode benchmarks."""
 
@@ -1312,6 +1365,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "mhc", MhcKernelHandler),
     (lambda k: k == "mhc_fused_post_pre", MhcFusedPostPreKernelHandler),
     (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
+    (lambda k: k == "causal_conv1d_prefill", CausalConv1dPrefillKernelHandler),
     (lambda k: k == "attn_res", AttnResKernelHandler),
     (lambda k: k.startswith("gated_delta_net_"), GatedDeltaNetKernelHandler),
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
