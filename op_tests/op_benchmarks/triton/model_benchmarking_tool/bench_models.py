@@ -161,6 +161,10 @@ SPARSE_MQA_PROVIDERS: dict[str, str] = {
     "gfx950": "v4_a16w8",
 }
 
+# Kernels whose bench does not report every metric, and the metrics it reports.
+# run_benchmarks skips such a kernel for the other metrics.
+KERNEL_METRICS: dict[str, tuple[str, ...]] = {}
+
 # These decode kernels use batch_size as token concurrency. They take the
 # context or state size from the shape, so only the first seq_len runs.
 DECODE_ONLY_KERNELS = ("gated_delta_net_decode", "kda_attention_decode")
@@ -1322,6 +1326,13 @@ def run_benchmarks(
                     )
                     continue
 
+            if metric not in KERNEL_METRICS.get(kernel, (metric,)):
+                print(
+                    f"Skipping {kernel}: the {metric} metric is not supported; "
+                    f"use --metric {' or '.join(KERNEL_METRICS[kernel])}."
+                )
+                continue
+
             # MLA only reports time (ms)
             run_metric = "time" if kernel == "mla" else metric
 
@@ -1448,7 +1459,9 @@ def parse_args(
             "Metric to report (throughput=TFLOPS, bandwidth=GB/s, time=ms). Default: time. "
             "RoPE reports total flops (total floating-point operations) in a separate column (see note in output). "
             "MLA benchmark only reports time (ms). "
-            "mhc, attn_res, KDA and Gated DeltaNet skip throughput."
+            "mhc, attn_res, KDA and Gated DeltaNet skip throughput. "
+            "Other kernels skip a metric that their bench does not report "
+            "(see KERNEL_METRICS)."
         ),
     )
     parser.add_argument(
