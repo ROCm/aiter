@@ -674,26 +674,41 @@ class FusedRmsGatedMxfp4QuantKernelHandler(KernelHandler):
 
 
 class RopeKernelHandler(KernelHandler):
-    """Handler for RoPE benchmarks."""
+    """Handler for RoPE benchmarks.
+
+    A shape with "inverse": true benchmarks the inverse rotation of one tensor
+    (the DeepSeek-V4 attention output, with num_heads heads). It runs the
+    backward RoPE kernel, which is the inverse rotation, on the sbhd layout.
+    """
 
     def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
         result = []
         for shape in shapes:
             s = shape.copy()
-            self._shard_keys(s, ["num_heads", "num_kv_heads"])
+            self._shard_keys(s, [k for k in ("num_heads", "num_kv_heads") if k in s])
             result.append(s)
         return result
+
+    def _inverse(self) -> bool:
+        return bool(self._shape.get("inverse", False))
 
     def build_args(self) -> str:
         # There is no support for two_inputs + bshd layout, so we pass bs*sq as seq_len
         shape = self._shape
         M = self._M
         num_heads = int(shape["num_heads"])
-        num_kv_heads = int(shape["num_kv_heads"])
         head_dim = int(shape["head_dim"])
+        rotate_style = str(shape["rotate_style"]).lower()
+        if self._inverse():
+            # One tensor with positions. Only the sbhd layout has this kernel.
+            return (
+                f"-B 1 -S {M} -H {num_heads} -Q 1 -D {head_dim} "
+                f"--rotate_style {rotate_style} --two_inputs false --pos true "
+                "--bwd true -l sbhd"
+            )
+        num_kv_heads = int(shape["num_kv_heads"])
         two_inputs = str(shape["two_inputs"]).lower()
         positions = str(shape["positions"]).lower()
-        rotate_style = str(shape["rotate_style"]).lower()
         Q = num_heads // num_kv_heads
         return (
             f"-B 1 -S {M} -H {num_kv_heads} -Q {Q} -D {head_dim} "
@@ -715,20 +730,23 @@ class RopeKernelHandler(KernelHandler):
 
     def build_result_row(self, bench_result: float | str) -> ResultRow:
         shape = self._shape
-        return {
+        row: ResultRow = {
             "Model": self._model,
             "Kernel": self._kernel,
             "batch_size": None,
             "seq_len": self._M,
             "hq": shape["num_heads"],
-            "hkv": shape["num_kv_heads"],
+            "hkv": shape.get("num_kv_heads"),
             "dqk": None,
             "dv": None,
             # The shape "head_dim" is the rotated width.
             "rotary_dim": shape["head_dim"],
             "rotate_style": shape["rotate_style"],
-            "rope_total_flops": bench_result,
         }
+        if self._inverse():
+            row["inverse"] = True
+        row["rope_total_flops"] = bench_result
+        return row
 
 
 class MhaKernelHandler(KernelHandler):

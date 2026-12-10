@@ -133,6 +133,13 @@ exact one. The bench has no FLOPs, so the tool skips the `throughput` metric.
 | `two_inputs`  | string | `"true"` or `"false"`.                                                                       |
 | `positions`   | string | `"true"` or `"false"`.                                                                       |
 | `rotate_style`| string | `"neox"` or `"gptj"`.                                                                        |
+| `inverse`     | bool   | Optional. Benchmark the inverse rotation of one tensor (the DeepSeek-V4 attention output). |
+
+With `"inverse": true` the shape needs only `num_heads`, `head_dim` and
+`rotate_style`. It runs the backward RoPE kernel, which is the inverse
+rotation, on one sbhd tensor with positions. The tool divides `num_heads` by TP.
+It ignores `num_kv_heads`, `two_inputs` and `positions`. The result row has an
+`inverse` column.
 
 ### MHA — Multi-Head Attention (`mha`)
 
