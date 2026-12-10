@@ -551,18 +551,23 @@ def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
 def _pieces(table: Table, job: dict) -> list[dict]:
     """The job cut where its row's launcher follows M: a gfx950 FP8 blockscale
     row runs another launcher of its kernel past some M of the range it
-    serves (the 8-wave tile and C store, the 1-wave m-block count), and those
-    choices are not monotonic in M, so the two ends of the range would not
-    bound them (``replay._bisect``). The wrapper names the M where the
+    serves (the 8-wave tile and C store, the 1-wave m-block count), so does a
+    1-wave row of the per-token GEMMs (the fence), and those choices are not
+    monotonic in M, so the two ends of the range would not bound them
+    (``replay._bisect``). The wrapper names the M where the
     launcher changes; each piece between two of them is a job of its own,
     replayed at its largest M. The pieces below the row's own are sizes inside
     its range (``inside_row``): the lookup pads only some of them up to the
     row, so one that requests no kernel is no unreached row."""
-    if table.caller not in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
-        return [job]
     if job["gfx"] != "gfx950" or job["m_low"] >= job["m"]:
         return [job]
-    from aiter.ops.flydsl.gemm_a8w8_blockscale import launcher_changes
+    if table.caller in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
+        from aiter.ops.flydsl.gemm_a8w8_blockscale import launcher_changes
+    elif table.caller in (_a8w8, _a8w8_bpreshuffle):
+        # the 1-wave tiles of the per-token GEMMs: the fence follows the grid
+        from aiter.ops.flydsl.gemm_a8w8_1wave import launcher_changes
+    else:
+        return [job]
 
     pieces, low = [], job["m_low"]
     for change in launcher_changes(
