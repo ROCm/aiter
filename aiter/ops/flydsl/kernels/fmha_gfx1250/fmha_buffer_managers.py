@@ -616,10 +616,11 @@ def _tdm_desc_builders(
                 # The row pad is HARDWARE padding here, not an LDS layout stride: the
                 # lowering takes only the pointer from lds_memref, so leaving these at 0
                 # writes rows contiguously at stride w and corrupts every multi-row tile.
-                # Values match what make_tiled_tdm_atom derives on the atom path --
-                # padInterval = w, padAmount = pad_elems.
-                pad_interval=w if pad_elems else 0,
-                pad_amount=pad_elems,
+                # The pad must land each segment's rows at the FULL row stride, so it is
+                # padded_row_elems - w, not pad_elems: the two differ whenever hdim splits
+                # into several pow2 segments (192 -> 128 + 64). Same as the gather path.
+                pad_interval=w if padded_row_elems > w else 0,
+                pad_amount=padded_row_elems - w,
                 num_warps=1,
                 # The runtime band extent. Passed HERE rather than as the view's outer
                 # shape so its packing lands in the body that builds, not at the issue.
