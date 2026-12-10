@@ -34,7 +34,7 @@ from .protocol import (
     ctl_words,
 )
 from .shared import (
-    SH_FALLBACK_TILE,
+    SH_FALLBACK_TILES,
     SH_MAX_EXPERTS,
     shared_ctl_words,
     shared_tile,
@@ -158,7 +158,7 @@ class MegaKernel:
         a step of ``tokens`` local tokens."""
         n_sh, m_sh, hidden = shared_experts.output.shape
         inter = shared_experts.a2.shape[-1]
-        tn = shared_tile(hidden, inter)[1]
+        tn = self._shared_tile(hidden, inter, tokens)[1]
         return (
             1 <= n_sh <= SH_MAX_EXPERTS
             and m_sh == tokens
@@ -166,6 +166,13 @@ class MegaKernel:
             and tokens <= self.config.geometry.max_tokens_per_rank
             and (2 * inter) % tn == 0
             and hidden % tn == 0
+        )
+
+    def _shared_tile(self, hidden, inter, tokens) -> tuple:
+        """The shared GEMMs' tile for a step of ``tokens`` local tokens."""
+        slots_tokens = 0 if self.layout == "compact" else max(1, int(tokens))
+        return shared_tile(
+            int(hidden), int(inter), slots_tokens, self.config.experts_per_rank
         )
 
     def _bound(self, recv_token_bound) -> int:
@@ -190,19 +197,21 @@ class MegaKernel:
     def _launcher(self, stage1_act, placed=(0, 1, 0, 1), shared=()):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
         tile), or (). A tile that does not fit the CU's LDS beside this
-        kernel's arena falls back to ``SH_FALLBACK_TILE``."""
+        kernel's arena falls back to the first of ``SH_FALLBACK_TILES`` that
+        does."""
         key = (stage1_act, placed, shared)
         if key not in self._launches:
-            try:
-                self._launches[key] = self._build(stage1_act, placed, shared)
-            except ValueError as err:
-                if not shared or "do not fit one CU" not in str(err):
-                    raise
-                if tuple(shared[3]) == SH_FALLBACK_TILE:
-                    raise
-                self._launches[key] = self._build(
-                    stage1_act, placed, (*shared[:3], SH_FALLBACK_TILE)
-                )
+            tiles = [tuple(shared[3])] if shared else [None]
+            tiles += [t for t in SH_FALLBACK_TILES if shared and t != tiles[0]]
+            for i, tile in enumerate(tiles):
+                try:
+                    self._launches[key] = self._build(
+                        stage1_act, placed, (*shared[:3], tile) if shared else ()
+                    )
+                    break
+                except ValueError as err:
+                    if i + 1 == len(tiles) or "do not fit one CU" not in str(err):
+                        raise
         return self._launches[key]
 
     def _build(self, stage1_act, placed, shared):
@@ -388,7 +397,7 @@ class MegaKernel:
                 int(n_sh),
                 inter,
                 float(self.config.recipe.compute.swiglu_limit),
-                shared_tile(self.config.hidden_dim, inter),
+                self._shared_tile(self.config.hidden_dim, inter, tokens),
             )
             sh_ptrs = [
                 t.data_ptr()

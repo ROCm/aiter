@@ -58,9 +58,26 @@ SH_LINE = 64
 SH_READY = 32
 #: Shared experts one kernel takes at most (sizes the counter block).
 SH_MAX_EXPERTS = 4
-#: (tile_m, tile_n, tile_k, num_buffers[, m_warp]) of both shared GEMMs when
-#: the shape-tuned tile does not fit the CU's LDS (105 KB of LDS).
-SH_FALLBACK_TILE = (128, 128, 128, 3, 2)
+#: (tile_m, tile_n, tile_k, num_buffers[, m_warp]) of both shared GEMMs, tried
+#: in turn when the shape-tuned tile does not fit the CU's LDS beside the
+#: kernel's arena: 105 KB of LDS, then 75 KB (a 4-CTA compact tile, ~70 KB).
+SH_FALLBACK_TILES = ((128, 128, 128, 3, 2), (64, 128, 128, 3, 1))
+#: slots' shared tile by (hidden, inter): the experts per rank up to which a
+#: step runs it, its (lo, hi] tokens, and the tile. Few tokens make few
+#: 128 x 256 items (each a long K loop on one CTA), and the down tiles wait on
+#: every gate/up tile of their m-tile; but every m-tile reads the shared weights again,
+#: which costs once the routed weights of more experts load HBM. MiniMax-M3.1,
+#: FP8 shared, us a layer, two repeats, 128 x 256 -> 64 x 128. EP4 simulating
+#: EP8 (16 experts per rank), uniform / zipf 1.0: 64 tokens per rank 114.9 ->
+#: 116.3 / 120.2 -> 121.9, 128 126.5 -> 115.2 / 133.7 -> 138.4, 200 135.9 ->
+#: 131.7 / 151.6 -> 147.5, 256 144.3 -> 143.5 / 159.8 -> 159.1 (128 x 128 x
+#: 128 x 3 x 2: 129.2 / 152.1 and 148.6 / 162.0); 384 163.8 -> 164.0 / 185.8
+#: -> 186.0, 480 181.4 -> 192.2 / 204.1 -> 206.2. EP4 (32 experts per rank):
+#: 128 tokens 139.3 -> 146.7, 256 151.3 -> 154.7. compact keeps 128 x 256
+#: (64 x 128 +3 us at 384).
+SH_SLOTS_TILE = {
+    (6144, 3072): (16, (64, 256), (64, 128, 128, 3, 1)),  # MiniMax-M3.1
+}
 #: Debug: AITER_DMK_SH_TILE="m,n,k,b[,mw]" forces one tile for every shape.
 _ENV_TILE = os.environ.get("AITER_DMK_SH_TILE")
 SH_ENV_TILE = (
@@ -82,8 +99,12 @@ NXCC = 8
 SU_LINE0 = 1 + NXCC
 
 
-def shared_tile(hidden: int, inter: int) -> tuple:
-    """The shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp).
+def shared_tile(
+    hidden: int, inter: int, slots_tokens: int = 0, experts_per_rank: int = 0
+) -> tuple:
+    """The shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp); for a
+    slots step of ``slots_tokens`` tokens (0: not slots) beside
+    ``experts_per_rank`` routed experts, SH_SLOTS_TILE's where it applies.
 
     tile_n 256 when it divides both the gate/up and the down widths (else 128),
     with tile_k 128. tile_k 64 gives wrong results (logits_diff ~0.7). The old
@@ -94,6 +115,9 @@ def shared_tile(hidden: int, inter: int) -> tuple:
     """
     if SH_ENV_TILE is not None:
         return SH_ENV_TILE
+    epr, (lo, hi), tile = SH_SLOTS_TILE.get((hidden, inter), (0, (0, 0), None))
+    if lo < slots_tokens <= hi and 0 < experts_per_rank <= epr:
+        return tile
     tn = 256 if (hidden % 256 == 0 and (2 * inter) % 256 == 0) else 128
     return (128, tn, 128, 3, 2)
 
@@ -105,7 +129,7 @@ def shared_ctl_words(*, max_tok_per_rank: int, tile_m: int = SH_MIN_TILE_M) -> i
 
 
 def build_shared_tasks(
-    *, experts, hidden, inter, lds_holder, tile=SH_FALLBACK_TILE, swiglu_limit=0.0
+    *, experts, hidden, inter, lds_holder, tile=SH_FALLBACK_TILES[0], swiglu_limit=0.0
 ):
     """(gate/up task, down task, name suffix, LDS arena bytes) for ``experts``
     shared FFNs of ``hidden`` x ``inter``: the a8w8 inline tasks
