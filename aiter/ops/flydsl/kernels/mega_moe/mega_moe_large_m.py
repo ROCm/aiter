@@ -3053,7 +3053,8 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
             def u128_preload():
                 # The m-tile the close's claim took ahead (-1: none, or not ready); its n-block, raw expert id and
                 # first srcmap row are in the flag words 1..3. Branch-free: without one the same loads go to m-tile 0,
-                # expert 0, n-block 0 (the next unit issues its own copies after these, which land last).
+                # expert 0, n-block 0 (the next unit issues its own copies after these, which land last). After a
+                # CTA's last unit nothing reads them: the combine that follows does not use this LDS.
                 nd = fx.Int32(fx.rocdl.readfirstlane(T.i32, u128_pre[0]()))
                 nd_ok = nd >= fx.Int32(0)
                 fl = _meta(lds_base_i32).flag
