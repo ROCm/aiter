@@ -43,7 +43,9 @@ LABEL = "UNIFIED_ATTENTION_BF16"
 DEFAULT_CSVS: list[str] = []
 AOT_ARCH_DEFAULT = "gfx950"
 SCAN_ARCHS = ("gfx950",)
-# gfx950 serving parts: MI350P and the 256-CU MI350X/MI355X.
+# gfx950 serving parts: MI350P and the 256-CU MI350X/MI355X. Compute partitions
+# report other CU counts and have no prebuilt artifacts, so they build at their
+# first launch; add their counts here to cover them.
 _CU_NUMS = (128, 256)
 _HEAD_DIM, _VALUE_DIM, _GQA = 192, 128, 16
 _SINK_DTYPES = ("f32", "bf16", "f16")

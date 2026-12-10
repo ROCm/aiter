@@ -46,12 +46,24 @@ is the way to get that precision for a model whose Q exceeds the range above.
 runs PV in E4M3 too: about 0.81x, at about 4% relative RMS error. Both the
 default QK quantization and that flag apply only to this specialization.
 
-Hardware: every route accepts any gfx950 device. Only full MI350X and MI355X
-devices have 256 CUs; MI350P and compute-partitioned devices take the generic
-varlen kernel. Correctness depends on the ISA, not the SKU: plans read the
-device's CU count. Performance was measured on MI355X only; MI350X is the same
-chip at a lower power cap and clock, and ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
-or ``AITER_UNIFIED_ATTN_FLYDSL=0`` opts out if it regresses there.
+Hardware: every route accepts any gfx950 device, and the optimized
+specialization additionally asks for 256 CUs. Correctness depends on the ISA,
+not the SKU: plans read the device's CU count. Everything here, the FP8 routes
+included, was developed and measured on one configuration, a full MI355X
+(gfx950, 8 XCDs, 256 CUs, memory unpartitioned), which is the intended target.
+
+A CU count is not a product identity, so that gate admits more than has been
+validated. Full MI350X also has 256 CUs and takes the specialization unmeasured;
+it is the same chip at a lower power cap and clock, so the schedule should hold,
+but no number here was taken on one. Memory partition mode is not queried
+anywhere, and a mode that changes cache bandwidth would change the tuning
+without changing the gate. MI350P (4 XCDs, 128 CUs) and compute-partitioned
+devices fall below 256 CUs and keep the generic varlen kernel, which is the
+documented fallback. ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0`` keeps that
+kernel everywhere and ``AITER_UNIFIED_ATTN_FLYDSL=0`` leaves FlyDSL entirely, so
+an unvalidated configuration that regresses has two ways out. Deploying to a
+configuration other than full MI355X should measure it first, or gate the route
+on the device name rather than on the CU count.
 
 Compilation: ``softmax_scale`` and the host shapes that pick a route are
 compile-time constants, so each new value compiles (or loads) a kernel.
@@ -615,9 +627,11 @@ def _varlen_optimized_spec(q, k, out, num_seqs, max_seqlen_k, num_cu):
     # _route has already applied the generic varlen kill switch.
     if not _varlen_optimized_eligible(q, k, out, max_seqlen_k):
         return None
-    # The specialization's schedule is tuned on the 256-CU MI355X. MI350X has the
-    # same 256 CUs and takes it unmeasured; parts with fewer CUs, including
-    # MI355X compute partitions, keep the generic kernel.
+    # The specialization's schedule is tuned on the full MI355X, the one
+    # configuration it was measured on. A CU count is not a product identity:
+    # full MI350X has the same 256 CUs and takes it unmeasured, and memory
+    # partition mode is not read at all. Parts with fewer CUs, including MI350P
+    # and every compute partition, keep the generic kernel.
     if num_cu != 256:
         return None
     from . import unified_attention_varlen
