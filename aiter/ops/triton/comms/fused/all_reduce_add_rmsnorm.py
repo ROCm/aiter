@@ -42,6 +42,9 @@ Results (4x MI355X, H=8192, us/call, bf16): 5.62 / 15.47 / 79.26 / 293.68 at
 1 / 64 / 512 / 2048 rows, vs aiter CAR + rmsnorm2d_fwd_with_add 6.32 / 15.67 /
 82.04 / 307.96 and aiter's fused allreduce_rmsnorm 7.57 / 16.45 / 86.88 /
 312.40. With fp8 output: 6.01 vs 8.00 (CAR + norm + quant) at 1 row.
+8x MI355X, bf16: 6.04 / 12.34 / 48.21 / 165.97 at 1 / 64 / 512 / 2048 rows, vs
+CAR + norm 6.53 / 12.66 / 49.73 / 170.65 and aiter fused 9.12 / 13.74 / 51.19 /
+176.25. Tested on 2, 4 and 8 GPUs.
 
 Pitfalls found on gfx950 (kept in the kernels): polls are ".cv" loads and
 pushes / re-arms ".wt" stores, or a poll can read a stale cached line; poll

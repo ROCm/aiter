@@ -7,8 +7,8 @@ residual add + RMSNorm, bf16 and static-scale fp8 output. One-shot and
 two-shot row counts (also uneven parts), calls that alternate the two modes
 back to back, and a HIP graph replayed with new data. All ranks must get the
 same bits. Also checks that TL2_CHECK_REPLICATED=1 rejects a residual that
-differs between ranks (the op requires a replicated residual). Runs on 2 and
-4 gfx950 GPUs, and with a 2-rank group on devices 2-3 (group rank != device).
+differs between ranks (the op requires a replicated residual). Runs on 2, 4
+and 8 gfx950 GPUs, and with a 2-rank group on devices 2-3 (group rank != device).
 
     python3 op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
     python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
@@ -34,7 +34,7 @@ ROW_LISTS = [
     [1, 2, 3, 4, 5, 8, 17, 31, 64, 127, 513, 1027, 2048, 3],
 ]
 # (GPUs, row list, device offset): offset 2 puts group ranks 0-1 on devices 2-3
-CASES = [(w, i, 0) for w in (2, 4) for i in range(len(ROW_LISTS))] + [(2, 0, 2)]
+CASES = [(w, i, 0) for w in (2, 4, 8) for i in range(len(ROW_LISTS))] + [(2, 0, 2)]
 
 SKIP = arch_info.get_arch() != "gfx950"
 pytestmark = pytest.mark.skipif(SKIP, reason="needs gfx950 GPUs")
