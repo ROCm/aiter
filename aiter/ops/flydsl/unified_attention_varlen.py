@@ -147,17 +147,12 @@ def shared_ptr(elem_ty):
 def fp8_words(vf32):
     """f32 values (a multiple of 4) as E4M3 (RNE), four to an i32 word.
 
-    Built from the raw ``cvt_pk_fp8_f32`` ROCDL op, which is not stable FlyDSL
-    API: no stable expression packs two f32 into a chosen half of an i32.
+    The typed conversion lowers to the same packed ``cvt_pk_fp8_f32`` pair the
+    raw op gave, byte for byte: checked against it on overflow, infinities, NaN,
+    signed zeros, round-half-to-even ties and subnormals, not only on kernel
+    output (flydsl_fp8kv_scratch/cast_equiv.py).
     """
-    words = []
-    for i in range_constexpr(vf32.shape[0] // 4):
-        b = i * 4
-        # The first conversion writes only the low half; the second overwrites
-        # the high half, so the seed value is dead and any constant will do.
-        lo = fx.rocdl.cvt_pk_fp8_f32(T.i32, vf32[b], vf32[b + 1], fx.Int32(0), False)
-        words.append(fx.rocdl.cvt_pk_fp8_f32(T.i32, vf32[b + 2], vf32[b + 3], lo, True))
-    return fx.Vector.from_elements(words, dtype=fx.Int32)
+    return vf32.to(fx.Float8E4M3FN).bitcast(fx.Int32)
 
 
 # --- tile kernel ----------------------------------------------------------------
@@ -428,6 +423,15 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                     for u in units:
                         us = u * inv
                         hw = fp8_words(us)
+                        # Widening back is exact, so the residual is the part of
+                        # the row the rounded high term did not carry. The raw
+                        # op stays here, unlike the other conversions in this
+                        # file: the typed unpack is byte-equivalent in isolation
+                        # (both halves of a word, both words of a pair, NaN
+                        # included; flydsl_fp8kv_scratch/cast_equiv.py) yet
+                        # substituting it here moves kernel output past
+                        # tolerance on chunked prefill, so something about the
+                        # residual's context and not the conversion is at stake.
                         back = []
                         for i in range_constexpr(2):
                             for sel in (False, True):
@@ -856,6 +860,17 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
         mma_atom = fx.make_mma_atom(
             fx.rocdl.MFMA(16, 16, 32, fx.BFloat16)
         )  # v_mfma_f32_16x16x32_bf16
+        if const_expr(USE_NATIVE_FP8_QK_PV):
+            fp8_mma_atom = fx.make_mma_atom(
+                fx.rocdl.cdna4.MFMA(16, 16, 32, fx.Float8E4M3FN)
+            )  # v_mfma_f32_16x16x32_fp8_fp8
+        if const_expr(USE_TWO_TERM_FP8_QK):
+            # Takes the E8M0 scales as per-call [data, scale] operand groups,
+            # which is what the two-term Q needs: K unit-scaled, Q carrying its
+            # row's power of two.
+            scale_mma_atom = fx.make_mma_atom(
+                fx.rocdl.cdna4.MFMAScale(16, 16, 128, fx.Float8E4M3FN)
+            )  # v_mfma_scale_f32_16x16x128_f8f6f4
 
         def frag(value, dtype):
             """A register fragment holding value, as fx.gemm takes its operands; the
@@ -867,13 +882,25 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
         def mma(acc, a, b):
             """acc + A B: BF16 operands of 8, or FP8 ones as one i64 each.
 
-            The FP8 form is the raw ``mfma_f32_16x16x32_fp8_fp8`` ROCDL op: no
-            stable MMA atom covers the E4M3 operand pair.
+            The FP8 operands arrive packed as one i64 each and are reinterpreted
+            as the atom's eight E4M3 elements; the bitcast carries no conversion.
             """
             if const_expr(USE_NATIVE_FP8_QK_PV):
-                return fx.Vector(
-                    fx.rocdl.mfma_f32_16x16x32_fp8_fp8(T.f32x4, [a, b, acc, 0, 0, 0])
+                acc_frag = frag(acc, fx.Float32)
+
+                def e4m3(word):
+                    return fx.Vector.from_elements([word], dtype=fx.Int64).bitcast(
+                        fx.Float8E4M3FN
+                    )
+
+                fx.gemm(
+                    fp8_mma_atom,
+                    acc_frag,
+                    frag(e4m3(a), fx.Float8E4M3FN),
+                    frag(e4m3(b), fx.Float8E4M3FN),
+                    acc_frag,
                 )
+                return fx.Vector(acc_frag.load())
             acc_frag = frag(acc, fx.Float32)
             fx.gemm(
                 mma_atom,
@@ -887,21 +914,14 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
         def widen(words):
             """The FP8 bytes of i32 ``words``, in order, as BF16 (exact).
 
-            Uses the raw ``cvt_scalef32_pk_bf16_fp8`` ROCDL op, which is not
-            stable FlyDSL API: no stable conversion reaches E4M3 to BF16 in one
-            instruction, and a unit scale makes it exact.
+            E4M3 is a subset of BF16's range and precision, so widening is exact
+            whatever instruction carries it.
             """
-            one = fx.Float32(1.0).ir_value()
-            elems = []
-            for w in words:
-                for hi in (False, True):
-                    pair = fx.Vector(
-                        fx.rocdl.cvt_scalef32_pk_bf16_fp8(
-                            T.vec(2, T.bf16), fx.Int32(w).ir_value(), one, hi
-                        )
-                    )
-                    elems += [pair[0], pair[1]]
-            return fx.Vector.from_elements(elems, dtype=fx.BFloat16)
+            return (
+                fx.Vector.from_elements(list(words), dtype=fx.Int32)
+                .bitcast(fx.Float8E4M3FN)
+                .to(fx.BFloat16)
+            )
 
         def widen_share(stage, slot, raw=None):
             """The shared slot: this lane's 16 FP8 bytes of stage's V tile, widened into 32
@@ -978,36 +998,36 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                     )
                 if const_expr(USE_TWO_TERM_FP8_QK):
                     # Windows of K words matching q_ops' hi/lo windows: 0-7, 4-11,
-                    # then 8-11 with 0-3 (unit E8M0 scales). The raw
-                    # mfma_scale_f32_16x16x128_f8f6f4 ROCDL op is not stable
-                    # FlyDSL API: no stable MMA atom takes the E8M0 scale
-                    # operands this needs to apply Q's power-of-two scale.
+                    # then 8-11 with 0-3 (unit E8M0 scales).
                     w = [
                         k_ops[p][i]
                         for p in range_constexpr(3)
                         for i in range_constexpr(4)
                     ]
                     kwins = [w[0:8], w[4:12], w[8:12] + w[0:4]]
-                    unit = fx.Int32(127)
+                    unit = frag(
+                        fx.Vector.from_elements([fx.Int32(127)], dtype=fx.Int32),
+                        fx.Int32,
+                    )
                     for wi in range_constexpr(3):
-                        a = fx.Vector.from_elements(kwins[wi], dtype=fx.Int32)
+                        a = frag(
+                            fx.Vector.from_elements(kwins[wi], dtype=fx.Int32),
+                            fx.Int32,
+                        )
                         for m in range_constexpr(M):
-                            s_acc[m][c] = fx.Vector(
-                                fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
-                                    T.f32x4,
-                                    [
-                                        a,
-                                        q_ops[m][wi],
-                                        s_acc[m][c],
-                                        0,
-                                        0,
-                                        0,
-                                        unit,
-                                        0,
-                                        q_e8m0[m],
-                                    ],
-                                )
+                            q_scale_e8m0 = frag(
+                                fx.Vector.from_elements([q_e8m0[m]], dtype=fx.Int32),
+                                fx.Int32,
                             )
+                            acc_frag = frag(s_acc[m][c], fx.Float32)
+                            fx.gemm(
+                                scale_mma_atom,
+                                acc_frag,
+                                [a, unit],
+                                [frag(q_ops[m][wi], fx.Int32), q_scale_e8m0],
+                                acc_frag,
+                            )
+                            s_acc[m][c] = fx.Vector(acc_frag.load())
                 for kk in range_constexpr(0 if USE_TWO_TERM_FP8_QK else KK):
                     if const_expr(USE_NATIVE_FP8_QK_PV):
                         k_op = fx.Vector(k_ops[kk // 2]).bitcast(fx.Int64)[kk % 2]
