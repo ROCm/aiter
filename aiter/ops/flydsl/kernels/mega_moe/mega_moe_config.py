@@ -133,9 +133,7 @@ FUSED_LAYOUTS = frozenset(
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
-# (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
-# (none left): a call the small-input route cannot take goes staged.
-SMALL_M_ONLY_LAYOUTS = frozenset()
+
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route by default: the staged route's p2p_quant "auto" resolves to "none" at every MTPR,
 # and the small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is
@@ -909,9 +907,9 @@ def fused_layout_supported(
     """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a FUSED_QUANTS quant and the SwiGLU
     clamp and act it is served with (10.0 and SiLU unless _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list it), on gfx950.
 
-    The small-input kernel serves every such layout but the LARGE_M_ONLY_LAYOUTS ones up to
-    small_m_max_mtpr(layout) rows a rank on 256-CU parts, the large-input kernel the capacities and quants
-    large_m_layout_mtpr() admits.
+    The small-input kernel serves every such layout up to small_m_max_mtpr(layout)
+    rows a rank on 256-CU parts, the large-input kernel the LARGE_M_MTPRS capacities past
+    those (large_m_layout_mtpr).
     """
     layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
@@ -935,12 +933,10 @@ def large_m_layout_mtpr(
     combine_wire: str = "auto",
 ) -> bool:
     """Whether the large-input kernel is built at capacity ``mtpr`` for a FUSED_LAYOUTS layout: every LARGE_M_MTPRS
-    capacity past the layout's small-input ones, except on a SMALL_M_ONLY_LAYOUTS layout (none).
-    """
-    layout = (world_size, experts_per_rank, model_dim, inter_dim)
-    if layout in SMALL_M_ONLY_LAYOUTS:
-        return False
-    return mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(*layout)
+    capacity past the layout's small-input ones."""
+    return mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(
+        world_size, experts_per_rank, model_dim, inter_dim
+    )
 
 
 def large_m_buckets(mtpr: int) -> tuple[int, ...]:
