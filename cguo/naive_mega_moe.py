@@ -2,16 +2,17 @@
 """MegaMoE whose expert compute is the naive grouped MXFP4 GEMM.
 
 No mori: NaiveMegaMoE moves the tokens over its own cco arena, and one layer is
-(step 4.3)
+(step 4.4)
 
     sender quant (dynamic_per_group_scaled_quant, production's) -> plan
     (naive_moe_plan: every rank's route counts, so this rank knows the row of
-    each of its routes on its expert's rank; also the layer barrier) -> send
-    (each route's fp4 / e8m0 row straight into that row of GEMM1's A there, its
-    row-map entry, one flag per piece) -> GEMM1 (each M tile waits for the flags
-    of its source ranks) -> GEMM2 (writes every route's weighted row into its
-    source rank's comb) -> combine (per token: tell every rank this rank's GEMM2
-    is done, wait for the ranks the token went to, sum its comb rows)
+    each of its routes on its expert's rank; also the layer barrier) -> GEMM1,
+    one kernel: its first PRODUCERS workgroups send (each route's fp4 / e8m0 row
+    straight into that row of GEMM1's A there, its row-map entry, one flag per
+    piece), its tiles each wait for the flags of their source ranks -> GEMM2
+    (writes every route's weighted row into its source rank's comb) -> combine
+    (per token: tell every rank this rank's GEMM2 is done, wait for the ranks
+    the token went to, sum its comb rows)
 
 naive_moe_experts is the step-3 expert compute over mori-style token-major recv
 rows (kept until step 4 is done, for its single-GPU test):
@@ -76,7 +77,7 @@ from naive_moe_p2p import (
     peer_table,
     region,
 )
-from naive_moe_plan import plan, plan_buffers, send
+from naive_moe_plan import plan, plan_buffers, producer, producer_args
 from naive_moe_route import naive_route_gather
 
 
@@ -223,6 +224,9 @@ def naive_expert_weights(w1_qt, w1_scale, w2_qt, w2_scale):
     return w1, w2, w1s, w2s
 
 
+PRODUCERS = 64  # GEMM1's producer workgroups (production's S1F_PRODUCERS)
+
+
 def _expert_rows(geometry):
     """(tiles, align, m_rows): the GEMM tiles, the expert start alignment and
     GEMM1's worst-case rows (every rank's every route on this rank)."""
@@ -285,6 +289,10 @@ class NaiveMegaMoE(MegaMoEGfx1250):
             self._x_scale = torch.empty(tokens, hidden // 32, dtype=torch.uint8, device=dev)
             self._out = torch.empty(tokens, hidden, dtype=torch.bfloat16, device=dev)
             self._phase = torch.ones(1, dtype=torch.int64, device=dev)
+            self._producer = producer(
+                lay, self.comb, world=world, max_tokens=tokens, hidden=hidden, topk=topk,
+                experts_per_rank=g.experts_per_rank, tile_m=tile_m, blocks=PRODUCERS,
+            )  # fmt: skip
             torch.cuda.synchronize()
         except BaseException:
             self._symm.close()
@@ -340,11 +348,13 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         t1, t2 = self.tiles
         plan(self.peers, self.layout, self._phase, topk_ids, self._plan, rank=rank,
              align=self.align, tile_m=t1.tile_m, **exp)  # fmt: skip
-        send(self.peers, self.layout, self._phase, self._x, self._x_scale, topk_weights,
-             self._plan, self.comb, rank=rank, tile_m=t1.tile_m, **exp)  # fmt: skip
         a2, a2_scale = naive_grouped_gemm_mxfp4(
             self._a, self._a_scale, w1, w1_scale, self._plan.psum, **t1.kwargs(),
             silu_mxfp4=True, wait=(self._flags, self._plan.src_mask, self._phase),
+            produce=(self._producer, producer_args(
+                self.peers, self._phase, self._x, self._x_scale, topk_weights, self._plan,
+                self.comb, rank=rank,
+            )),
         )  # fmt: skip
         naive_grouped_gemm_mxfp4(
             a2, a2_scale, w2, w2_scale, self._plan.psum, **t2.kwargs(),
