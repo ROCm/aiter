@@ -465,9 +465,11 @@ def test_hgemm_small_m(m, n, k, name):
         ("column-slice A", wide[:, 64 : 64 + k], None),
         ("bias + column-slice A", wide[:, 64 : 64 + k], bias),
     ):
-        ref = run_torch(a, w, dtypes.bf16).float()
+        # the kernels add the bias to the FP32 sum and round once, so the reference does too
+        ref = torch.mm(a.float(), w.float().t())
         if b is not None:
-            ref = (ref + b.float()).to(dtypes.bf16).float()
+            ref = ref + b.float()
+        ref = ref.to(dtypes.bf16).float()
         out = torch.randn((m, n), dtype=dtypes.bf16, device="cuda")  # dirty
         if us is None:
             y, us = run_perftest(
