@@ -1092,9 +1092,9 @@ def _mha_v4_fwd_launch(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1111,9 +1111,9 @@ def _mha_v4_fwd_launch(
         q,
         k,
         v,
-        q_descale,
-        k_descale,
-        v_descale,
+        q if q_descale is None else q_descale,
+        k if k_descale is None else k_descale,
+        v if v_descale is None else v_descale,
         out,
         q_format,
         k_format,
@@ -1133,9 +1133,9 @@ def _mha_v4_fwd_launch_fake(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1219,9 +1219,9 @@ def _mha_v4_fwd_sparse_launch(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1242,9 +1242,9 @@ def _mha_v4_fwd_sparse_launch(
         q,
         k,
         v,
-        q_descale,
-        k_descale,
-        v_descale,
+        q if q_descale is None else q_descale,
+        k if k_descale is None else k_descale,
+        v if v_descale is None else v_descale,
         out,
         q_format,
         k_format,
@@ -1268,9 +1268,9 @@ def _mha_v4_fwd_sparse_launch_fake(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1476,9 +1476,9 @@ def _mha_v4_fwd_sol_launch(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1511,9 +1511,9 @@ def _mha_v4_fwd_sol_launch(
         q,
         k,
         v,
-        q_descale,
-        k_descale,
-        v_descale,
+        q if q_descale is None else q_descale,
+        k if k_descale is None else k_descale,
+        v if v_descale is None else v_descale,
         out,
         q_format,
         k_format,
@@ -1549,9 +1549,9 @@ def _mha_v4_fwd_sol_launch_fake(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1995,13 +1995,15 @@ def mha_v4_packed(
     if lse is None or not return_lse:
         lse = _empty_lse(q, return_lse)
 
+    # A BF16 operand is its own (unread) descale. Passed twice, a compiled caller's fused
+    # producer of that operand would be materialised once per argument.
     launch_args = (
         q,
         k,
         v,
-        q_descale,
-        k_descale,
-        v_descale,
+        None if q_descale is q else q_descale,
+        None if k_descale is k else k_descale,
+        None if v_descale is v else v_descale,
         out,
         int(q_format),
         int(k_format),

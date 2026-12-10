@@ -23,6 +23,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..aot_launch import aot_factory
 from . import buffer_ops
 from .gemm_a16w16_ring_gfx950 import _barrier, _lds_ptr, _sb
 
@@ -34,6 +35,7 @@ NSEG = 5
 LAYOUT_ROW, LAYOUT_RING, LAYOUT_AITER = 0, 1, 2
 
 
+@aot_factory("gemm_a16w16_cat_x_ring_gfx950")
 @functools.cache
 def compile_cat_ring(
     n: int,
@@ -41,7 +43,7 @@ def compile_cat_ring(
     mt: int,
     ks: int,
     r: int,
-    device: int = 0,
+    device=None,
     nr: int = 4,
     layout: int = LAYOUT_RING,
 ):

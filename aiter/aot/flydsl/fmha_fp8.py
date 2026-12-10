@@ -166,7 +166,9 @@ def _variant_jobs(base: dict, causal: bool, cross: bool) -> list[dict]:
     return jobs
 
 
-def jobs_for_shape(h: int, hkv: int, d: int, dv: int, layout: str) -> list[dict]:
+def jobs_for_shape(
+    h: int, hkv: int, d: int, dv: int, layout: str, cu_num: int = _CU_NUM
+) -> list[dict]:
     """A job per causal mask, LSE output, batch and query length, at each grid
     key/value length (the query length itself, without cross attention), and
     one per launcher the wrapper can pick (``_variant_jobs``)."""
@@ -176,7 +178,7 @@ def jobs_for_shape(h: int, hkv: int, d: int, dv: int, layout: str) -> list[dict]
         base = {
             "kernel_name": f"fmha_fp8_h{h}_hkv{hkv}_d{d}_dv{dv}_{layout}",
             "gfx": AOT_ARCH_DEFAULT,
-            "cu_num": _CU_NUM,
+            "cu_num": cu_num,
             "num_heads": h,
             "num_kv_heads": hkv,
             "head_dim": d,
@@ -203,7 +205,9 @@ def jobs_for_shape(h: int, hkv: int, d: int, dv: int, layout: str) -> list[dict]
     return jobs
 
 
-def shape_jobs(shapes: dict[str, list] = DEFAULT_SHAPES) -> list[dict]:
+def shape_jobs(
+    shapes: dict[str, list] = DEFAULT_SHAPES, cu_num: int = _CU_NUM
+) -> list[dict]:
     """Every job of ``shapes``; a shape the kernel's own gate rejects is
     skipped with a warning rather than failing the whole build."""
     jobs = []
@@ -216,7 +220,7 @@ def shape_jobs(shapes: dict[str, list] = DEFAULT_SHAPES) -> list[dict]:
                     f"({reason}), skipping"
                 )
                 continue
-            jobs.extend(jobs_for_shape(h, hkv, d, dv, _layout(layout)))
+            jobs.extend(jobs_for_shape(h, hkv, d, dv, _layout(layout), cu_num))
     return dedupe_jobs(jobs)
 
 
@@ -285,8 +289,9 @@ def describe(job: dict) -> str:
 
 
 def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
+    cu_num = _replay.job_cu_num(args, _CU_NUM)
     if args is None or not args.shape:
-        return shape_jobs()
+        return shape_jobs(cu_num=cu_num)
     jobs = []
     for spec in args.shape:
         h, hkv, d, dv, layout = parse_shape(spec)
@@ -294,7 +299,7 @@ def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list
         if reason:
             print(f"Error: {spec} is unsupported by the FP8 FMHA kernel: {reason}")
             sys.exit(1)
-        jobs.extend(jobs_for_shape(h, hkv, d, dv, layout))
+        jobs.extend(jobs_for_shape(h, hkv, d, dv, layout, cu_num))
     return dedupe_jobs(jobs)
 
 
