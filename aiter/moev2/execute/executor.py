@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes, logger
+from aiter.utility.unsupported import UnsupportedRuntime
 from aiter.fused_moe_registry import FusedMoeRequest
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.moe_common import (
@@ -69,6 +70,18 @@ from .output import (
     _validate_output_buffer_metadata,
     _validate_output_buffer_no_overlap,
 )
+
+
+def _per_token(a2, token_num: int, topk: int):
+    """``a2`` as ``[token_num, topk, -1]``. A call of 0 tokens has no such
+    view (a dimension of no elements cannot be inferred): refused as the
+    runtime's own refusal of the call, by its type, which a FlyDSL call
+    replay tells from a failure (``aiter/utility/unsupported.py``)."""
+    if token_num == 0:
+        raise UnsupportedRuntime(
+            "fused_moe: the 2-stage path takes no call of 0 tokens"
+        )
+    return a2.view(token_num, topk, -1)
 
 
 @dataclass
@@ -779,15 +792,14 @@ def run_mxfp4(c: Call, metadata, plan, q_dtype_a, after_sort=None):
     elif metadata.fuse_quant == "fp4" and isinstance(a2, tuple):
         a2_raw, a2_scale = a2[0], a2[1]
         _fp4_bytes = token_num * topk * (inter_dim // 2)
-        a2 = (
-            a2_raw.view(-1)
-            .view(torch.uint8)[:_fp4_bytes]
-            .view(dtypes.fp4x2)
-            .reshape(token_num, topk, -1)
+        a2 = _per_token(
+            a2_raw.view(-1).view(torch.uint8)[:_fp4_bytes].view(dtypes.fp4x2),
+            token_num,
+            topk,
         )
     elif metadata.fuse_quant == "fp8" and isinstance(a2, tuple):
         a2, a2_scale = a2[0], a2[1]
-        a2 = a2.view(token_num, topk, -1)
+        a2 = _per_token(a2, token_num, topk)
     else:
         a2, a2_scale = quant_inter_mxfp4(
             a2,

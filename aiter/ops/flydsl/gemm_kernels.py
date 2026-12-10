@@ -14,6 +14,7 @@ from torch import Tensor
 from aiter import logger
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from aiter.utility.unsupported import UnsupportedRuntime
 
 from .aot_launch import aot_factory
 from .gemm_a16w16_band import band_stream_name_supported, gemm_a16w16_band
@@ -748,7 +749,7 @@ def flydsl_preshuffle_gemm_a8(
     n = WQ.shape[0]
 
     if m > PRESHUFFLE_M_MAX:
-        raise RuntimeError(
+        raise UnsupportedRuntime(
             f"[FlyDSL] M ({m}) exceeds {PRESHUFFLE_M_MAX}; the preshuffle kernel "
             f"views A and C through a layout bounded by that many rows."
         )

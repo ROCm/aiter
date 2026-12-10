@@ -12,6 +12,7 @@ import torch
 from torch import Tensor
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+from aiter.utility.unsupported import UnsupportedValue
 
 from .aot_launch import aot_factory
 
@@ -98,11 +99,11 @@ def _validate(
     if M is not None and N is not None:
         # Buffer descriptors index in 32-bit; C is bf16 so its byte count doubles.
         if M <= 0 or N <= 0:
-            raise ValueError(
+            raise UnsupportedValue(
                 f"[FlyDSL mxfp8 8wave] M and N must be positive, got M={M}, N={N}"
             )
         if not fits_shape(M, N, K):
-            raise ValueError(
+            raise UnsupportedValue(
                 f"[FlyDSL mxfp8 8wave] M={M} N={N} K={K} overflows 32-bit buffer indexing"
             )
 

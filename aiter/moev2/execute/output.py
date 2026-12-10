@@ -10,6 +10,7 @@ owners (@qli88). See aiter/moev2/README.md.
 """
 
 from aiter.presorted_moe import bytes_overlap
+from aiter.utility.unsupported import UnsupportedRuntime
 
 
 # `output`: caller-provided [M, model_dim] destination.
@@ -34,7 +35,7 @@ def _validate_output_buffer_metadata(output, shape, dtype, device):
         or output.device != device
         or not output.is_contiguous()
     ):
-        raise RuntimeError(
+        raise UnsupportedRuntime(
             f"output mismatch: got shape={tuple(output.shape)} dtype={output.dtype} "
             f"device={output.device} contiguous={output.is_contiguous()}, expected a "
             f"contiguous {tuple(shape)} {dtype} tensor on {device}"

@@ -63,7 +63,12 @@ def require_gfx1250_asm(op_name: str) -> None:
     """Raise on gfx1250-strict/A0; no-op on gfx1250 B0+ and other targets."""
     if _ASM_SUPPORTED or op_name in _A0_ALLOWLIST:
         return
-    raise RuntimeError(
+    # (Imported here: setup.py loads aiter/jit/utils without the package.)
+    from aiter.utility.unsupported import UnsupportedRuntime
+
+    # The runtime's refusal of the call on this device, by its own type
+    # (still a RuntimeError): a FlyDSL call replay takes it for one.
+    raise UnsupportedRuntime(
         f"{op_name} asm is only supported on gfx1250 B0+ "
         "(current device is MI450 A0: gfx1250-strict, or gfx1250 asicRevision 0)."
     )

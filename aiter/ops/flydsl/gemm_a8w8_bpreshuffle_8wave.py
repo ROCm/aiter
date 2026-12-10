@@ -13,6 +13,7 @@ from torch import Tensor
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.utility.unsupported import UnsupportedValue
 
 # Fixed by the kernel: MFMA_Scale(16, 16, 128) over a 128-deep K tile.
 BLOCK_K = 128
@@ -97,11 +98,11 @@ def _validate(
     if M is not None and N is not None:
         # Buffer descriptors index in 32-bit; C is bf16 so its byte count doubles.
         if M <= 0 or N <= 0:
-            raise ValueError(
+            raise UnsupportedValue(
                 f"[FlyDSL 8wave] M and N must be positive, got M={M}, N={N}"
             )
         if M * N * 2 >= _I32_MAX or M * K >= _I32_MAX or N * K >= _I32_MAX:
-            raise ValueError(
+            raise UnsupportedValue(
                 f"[FlyDSL 8wave] M={M} N={N} K={K} overflows 32-bit buffer indexing"
             )
 

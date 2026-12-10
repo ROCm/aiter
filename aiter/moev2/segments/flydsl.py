@@ -32,6 +32,7 @@ from aiter.ops.flydsl.moe_common import (
 from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_scatter_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
+from aiter.utility.unsupported import UnsupportedOperation
 
 
 @functools.lru_cache(maxsize=1)
@@ -169,7 +170,7 @@ def _flydsl_route_output_nbytes(
 
 def _validate_flydsl_route_output_nbytes(route_output_nbytes: int) -> None:
     if route_output_nbytes > FHMOE_BUFFER_MAX_BYTES:
-        raise NotImplementedError(
+        raise UnsupportedOperation(
             "FlyDSL stage2 reduce output exceeds the current 32-bit "
             f"buffer-addressing limit: {route_output_nbytes} bytes"
         )
