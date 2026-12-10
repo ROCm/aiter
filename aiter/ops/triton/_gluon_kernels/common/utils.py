@@ -83,6 +83,11 @@ def sum_combine(a, b):
 
 
 @gluon.jit
+def max_combine(a, b):
+    return gl.maximum(a, b)
+
+
+@gluon.jit
 def l2norm(x):
     f = x.to(gl.float32)
     return f * gl.rsqrt(gl.sum(f * f, axis=1) + 1e-6)[:, None]

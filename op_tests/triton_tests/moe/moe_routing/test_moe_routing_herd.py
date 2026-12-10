@@ -20,6 +20,7 @@ from aiter.ops.triton.moe.moe_routing.routing import (
 )
 from aiter.ops.triton.moe.moe_routing.topk import topk
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from op_tests.triton_tests.moe.moe_test_utils import to_stable_order
 
 
 # --------------------------------------------------------------------------
@@ -178,6 +179,8 @@ def _check_minunique(ref_w, ref_ids, rd, gather, scatter, n_expts_tot, k, block_
 
 def _routing_fields_equal(a_rd, a_g, a_s, b_rd, b_g, b_s):
     """Strict equality of two routing() results (HERD-off / out-of-window == stock)."""
+    a_scal, a_g, a_s = to_stable_order(a_rd, a_g, a_s)
+    b_scal, b_g, b_s = to_stable_order(b_rd, b_g, b_s)
     _assert_int_equal(a_rd.expt_hist, b_rd.expt_hist, "expt_hist")
     _assert_int_equal(a_rd.expt_data.hist, b_rd.expt_data.hist, "expt_data.hist")
     _assert_int_equal(
@@ -186,7 +189,7 @@ def _routing_fields_equal(a_rd, a_g, a_s, b_rd, b_g, b_s):
     _assert_int_equal(a_g.to(torch.int32), b_g.to(torch.int32), "gather")
     _assert_int_equal(a_s.to(torch.int32), b_s.to(torch.int32), "scatter")
     assert torch.allclose(
-        a_rd.gate_scal.float(), b_rd.gate_scal.float(), atol=1e-5, rtol=0
+        a_scal.float(), b_scal.float(), atol=1e-5, rtol=0
     ), "gate_scal differs"
 
 
@@ -238,6 +241,7 @@ def test_routing_herd_disabled_matches_stock(
 
     _disable_herd(monkeypatch)
     tri_rd, tri_g, tri_s = routing(logits, n_expts_act, sm_first=sm_first)
+    tri_scal, tri_g, tri_s = to_stable_order(tri_rd, tri_g, tri_s)
 
     n_gates = n_tokens * n_expts_act
     _assert_int_equal(ref_rd.expt_hist, tri_rd.expt_hist, "expt_hist")
@@ -251,7 +255,7 @@ def test_routing_herd_disabled_matches_stock(
     assert torch.all(tri_g[n_gates:] == -1) and torch.all(tri_s[n_gates:] == -1)
     assert torch.allclose(
         ref_rd.gate_scal.float(),
-        tri_rd.gate_scal[:n_gates].float(),
+        tri_scal[:n_gates].float(),
         atol=2e-2,
         rtol=2e-2,
     )
