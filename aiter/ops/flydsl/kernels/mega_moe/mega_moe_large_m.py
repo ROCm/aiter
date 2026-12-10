@@ -3404,9 +3404,12 @@ def compile_mega_moe_stage1(
     waves_per_eu_hint: int = 2, num_cu: int = 256, num_dispatch_cu: int = 32, b_nt: int = -1,
     work_shards: int = 4, payload_chunk_rows: int = 384, swiglu_limit: float = 0.0, fused_g2_chunk: int = 1,
     payload_min_blocks: int = 0, a_dtype: str = "fp8", shared_add: bool = False,
-    v41_shared: int = 0, v41_shared_plan: tuple = (),
+    v41_shared: int = 0, v41_shared_plan: tuple = (), act: str = "silu", situ_beta: float = 1.0,
+    situ_linear_beta: float = 1.0,
 ):
     # fused_stage2 / fused_combine are hashable (key, value) specs and part of the compile key.
+    # act / situ_beta / situ_linear_beta: GEMM1's gated activation (gemm_util.gated_act_f32: SiLU, SwiGLU-OAI or
+    # SiTUv2), clamped at swiglu_limit.
     # v41_shared (1 or 2, with shared_add; FusedStage1Knobs.shared_fused): the kernel computes the shared expert of
     # this rank's rows itself, with v41_shared_expert's tiles at GEMM1 K split v41_shared (a workgroup a unit),
     # into the combine output. v41_shared_plan = FusedStage1Knobs.shared_fused (the tile and who claims its units
@@ -3842,6 +3845,8 @@ def compile_mega_moe_stage1(
         f"_pc{payload_chunk_rows}"
         f"{f'_pmb{payload_min_blocks}' if payload_min_blocks else ''}"
         f"{swiglu_suffix}"
+        f"{'' if act == 'silu' else f'_{act}'}"
+        f"{f'_b{situ_beta:g}_lb{situ_linear_beta:g}' if act == 'situv2' else ''}"
         f"_s2bm{S2_BM}bn{S2_BN}nw{S2_NW}c{G2_CHUNK}_{S2_KEY}_combu{C_U}"
         f"{'_afp4' if a_fp4 else ''}"
         f"{'_sha' if shared_add else ''}"
@@ -4745,7 +4750,8 @@ def compile_mega_moe_stage1(
             n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=b_cache_modifier,
             swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
             async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
-            evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
+            evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
             fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
             a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
             a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
@@ -4767,7 +4773,8 @@ def compile_mega_moe_stage1(
                     n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=b_cache_modifier,
                     swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
                     async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
-                    evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
+                    evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                     fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
                     a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
                     a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
@@ -4790,7 +4797,8 @@ def compile_mega_moe_stage1(
                 n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=0,
                 swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
                 async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
-                evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
+                evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                 fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
                 a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
                 a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
@@ -4811,7 +4819,8 @@ def compile_mega_moe_stage1(
                 n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=b_cache_modifier,
                 swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
                 async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
-                evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
+                evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                 fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_MID_ROWS, row_map=g1_row_map,
                 a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
                 w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
@@ -6062,7 +6071,7 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
     mfma_amajor=False, swizzle_a=True, async_a_copy=False, num_dispatch_cu=32,
     use_tile_resource=True, waves_per_eu_hint=2, b_nt=-1, work_shards=4, payload_chunk_rows=384,
     swiglu_limit=0.0, fused_g2_chunk=1, payload_min_blocks=0, a_dtype="fp8", shared_add=False, v41_shared=0,
-    v41_shared_plan=()):
+    v41_shared_plan=(), act="silu", situ_beta=1.0, situ_linear_beta=1.0):
     """The persistent kernel's launcher and its fused Stage2/Combine launch arguments.
 
     Returns ``(launch, fused, combine_cur_tok, combine_row_nbytes)``: ``fused`` are the i64 addresses that
@@ -6086,6 +6095,7 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
         b_nt=b_nt, work_shards=int(work_shards), payload_chunk_rows=payload_chunk_rows,
         swiglu_limit=swiglu_limit, fused_g2_chunk=int(fused_g2_chunk), payload_min_blocks=int(payload_min_blocks),
         a_dtype=a_dtype, **({"shared_add": True} if shared_add else {}),
+        **({"act": act, "situ_beta": situ_beta, "situ_linear_beta": situ_linear_beta} if act != "silu" else {}),
         **({"v41_shared": int(v41_shared), "v41_shared_plan": tuple(v41_shared_plan)} if v41_shared else {}),
     )
     fused = (fx.Int64(int(mtile_ctr)), *[fx.Int64(int(v)) for v in s2_args], *[fx.Int64(int(v)) for v in c_args[:5]])
@@ -6215,7 +6225,8 @@ class LargeMRuntime:
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", swiglu_limit: float = 0.0,
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
-        quant_buffers=None, device: int | None = None):
+        quant_buffers=None, device: int | None = None, act: str = "silu", situ_beta: float = 1.0,
+        situ_linear_beta: float = 1.0):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
@@ -6230,14 +6241,13 @@ class LargeMRuntime:
             raise ValueError(f"max_tok_per_rank={max_tok_per_rank} must be a power of two")
         if not fused_layout_supported(
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
-            experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit),
+            experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit), act=act,
         ) or max_tok_per_rank not in LARGE_M_MTPRS or (
             world_size, experts // world_size, model_dim, inter_dim
         ) in SMALL_M_ONLY_LAYOUTS:
             raise ValueError(
-                "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
-                "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 Kimi-K2.6 A8W4 without a SwiGLU clamp; not a "
-                f"small-input-only layout) and a max_tok_per_rank in {LARGE_M_MTPRS}"
+                "the large-input path requires a fused layout on gfx950 (mega_moe_config.fused_layout_supported, "
+                f"not a small-input-only one) and a max_tok_per_rank in {LARGE_M_MTPRS}"
             )
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -6265,6 +6275,7 @@ class LargeMRuntime:
         self.swiglu_limit = float(swiglu_limit)
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
+        self._act_kw = {"act": act, "situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
         # shared_in (V4.1-Flash main-model layouts only): the combine adds the routed sum to the shared expert.
         self._v41_shared = self.swiglu_limit > 0 and v41_shared_in_layout(
             self.world_size, self.epr, self.model_dim, self.inter_dim
@@ -6663,7 +6674,7 @@ class LargeMRuntime:
             waves_per_eu_hint=s1.waves_per_eu_hint, b_nt=s1.b_nt,
             work_shards=s1.work_shards, payload_chunk_rows=s1.payload_chunk_rows,
             payload_min_blocks=config.fused_stage1.payload_min_blocks,
-            swiglu_limit=self.swiglu_limit, a_dtype=self._a_dtype, preload=preload, **fused_kw)
+            swiglu_limit=self.swiglu_limit, a_dtype=self._a_dtype, preload=preload, **self._act_kw, **fused_kw)
         # fmt: on
         self._s1_active_tile_m = s1.sort_block_m
 
@@ -6686,7 +6697,7 @@ class LargeMRuntime:
             waves_per_eu_hint=s1.waves_per_eu_hint, b_nt=s1.b_nt,
             work_shards=s1.work_shards, payload_chunk_rows=s1.payload_chunk_rows,
             payload_min_blocks=config.fused_stage1.payload_min_blocks,
-            swiglu_limit=self.swiglu_limit, a_dtype=self._a_dtype, **fused_kw)
+            swiglu_limit=self.swiglu_limit, a_dtype=self._a_dtype, **self._act_kw, **fused_kw)
         # fmt: on
         op = self._s1_op
         head = (
