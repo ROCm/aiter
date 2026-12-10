@@ -127,6 +127,9 @@ V4_PRO_FUSED_REDUNDANT = (0, 32, 64)
 # EP4 MiniMax-M3.1: (world_size, experts_per_rank, model_dim, inter_dim), top-4, SwiGLU-OAI clamped at 7.
 M31_EP4_LAYOUT = (4, 32, 6144, 3072)
 M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
+# Its EP8 layout, 16 experts a rank.
+M31_EP8_LAYOUT = (8, 16, 6144, 3072)
+M31_EP8_FUSED_LAYOUT = (8, 6144, 3072, 8 * 16, 4)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
 # serve: EP8 DeepSeek-V4-Pro (with V4_PRO_FUSED_REDUNDANT), EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with
 # V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6 and EP4 MiniMax-M3.1.
@@ -151,6 +154,7 @@ FUSED_LAYOUTS = frozenset(
         ),
         M31_FUSED_LAYOUT,
         K3_FUSED_LAYOUT,
+        M31_EP8_FUSED_LAYOUT,
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
@@ -158,7 +162,9 @@ FUSED_LAYOUTS = frozenset(
 FUSED_QUANTS = ("a8w4", "a4w4")
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
 # (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
-SMALL_M_ONLY_LAYOUTS = frozenset({*V41_FLASH_FUSED_DRAFT_LAYOUTS, M31_EP4_LAYOUT})
+SMALL_M_ONLY_LAYOUTS = frozenset(
+    {*V41_FLASH_FUSED_DRAFT_LAYOUTS, M31_EP4_LAYOUT, M31_EP8_LAYOUT}
+)
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route by default: the staged route's p2p_quant "auto" resolves to "none" at every MTPR,
 # and the small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is
@@ -252,8 +258,13 @@ _FUSED_SWIGLU_LIMITS = {
     R1_FUSED_LAYOUT: 0.0,
     M31_FUSED_LAYOUT: 7.0,
     K3_FUSED_LAYOUT: 0.0,
+    M31_EP8_FUSED_LAYOUT: 7.0,
 }
-_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai", K3_FUSED_LAYOUT: "situv2"}
+_FUSED_ACTS = {
+    M31_FUSED_LAYOUT: "swigluoai",
+    M31_EP8_FUSED_LAYOUT: "swigluoai",
+    K3_FUSED_LAYOUT: "situv2",
+}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -3289,6 +3300,16 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+def _tune_m31_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP8 MiniMax-M3.1 small-input kernel (16 experts per rank, top-4): the EP8 DeepSeek-V4.1-Flash tune
+    (_tune_v41_flash_ep8_small), both quants, with a BF16 combine wire at any row count (the M3.1 numerics).
+    """
+    config = _tune_v41_flash_ep8_small(config, bucket)
+    return replace(
+        config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+    )
+
+
 # Per-bucket small-input knobs of EP8 DeepSeek-R1 / V3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
 # (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local (unit order, store and
 # reducer schedule, GEMM1 pair units, GEMM2 stealing), so the outputs are those of the tune without the table, bit
@@ -3328,14 +3349,6 @@ def _tune_r1_ep8_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfi
     config = _tune_ep8_h7168_large(config, expert_waves)
     config = replace(config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True))
     return _epi_tight(config, True)
-
-
-# Large-input kernel of a V4.1-Flash DSpark draft layout: the tune of the V4.1-Flash layout of the same width and
-# dims, at every capacity it is built for (A4W4 from 2048 under combine_wire="fp8", large_m_layout_mtpr; the call
-# has no shared expert, so the tune's in-kernel shared expert plan stays off). Measured on gfx950 for the EP8 draft
-# (A4W4, 8 ranks, uniform routing, a layer alone, 1008 rows a rank at a 1024 capacity): 190 us with this tune, 307
-# us with the untuned _large_m_config.
-_DRAFT_LARGE_TUNE_LAYOUTS = {V41_FLASH_EP8_DRAFT_LAYOUT: V41_FLASH_EP8_LAYOUT}
 
 
 # Per-bucket small-input knobs of EP8 Kimi-K3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
@@ -3460,6 +3473,8 @@ def _fused_config(
         )
     elif layout == M31_EP4_LAYOUT:
         config = _tune_m31_ep4_small(config, bucket)
+    elif layout == M31_EP8_LAYOUT:
+        config = _tune_m31_ep8_small(config, bucket)
     elif layout == K3_EP8_LAYOUT:
         config = _tune_kimi_k3_ep8_small(config, bucket)
     if quant == "a4w4":
