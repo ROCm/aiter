@@ -126,8 +126,13 @@ def generate_data(m, n, k, seed, device="cuda", dtype=dtypes.bf16):
     }
 
 
-def preshuffle_candidates(M, N, K, backends, split_k):
-    """Reuse the FlyDSL catalog; sweep Triton tiles/splits with replayable names."""
+def preshuffle_candidates(M, N, K, backends, split_k, stream_b=False):
+    """Reuse the FlyDSL catalog; sweep Triton tiles/splits with replayable names.
+
+    The FlyDSL kernels that stream B with non-temporal loads (_nt, _nt_la) fit
+    every shape with M <= tile_m, where they would double the sweep, and lose
+    wherever warm calls still get B from the caches: they are swept only with
+    ``stream_b`` (--flydsl_stream_b)."""
     if N % 16 or K % 256:
         return []
     names = []
@@ -151,7 +156,7 @@ def preshuffle_candidates(M, N, K, backends, split_k):
                 a_scale_layout="mfma_tile",
                 b_scale_layout="mfma_tile",
             )
-            if split_k or ki.split_k == 1
+            if (split_k or ki.split_k == 1) and (stream_b or not ki.b_nt)
         )
     if "triton" in backends and M >= 32:
         from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import _get_config
@@ -207,6 +212,15 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
             "--backends",
             default="ck,asm",
             help="Comma-separated candidates: ck,asm,triton,flydsl (gfx950 preshuffle)",
+        )
+        self.parser.add_argument(
+            "--flydsl_stream_b",
+            action="store_true",
+            help="With the flydsl backend, also sweep the kernels that stream B "
+            "with non-temporal loads (_nt, _nt_la). They fit shapes with "
+            "M <= tile_m and about double the FlyDSL candidates there (one JIT "
+            "compile each); worth it only where B is read once and is far "
+            "larger than the caches (hundreds of MB), slower otherwise.",
         )
 
     def run_config(self, args):
@@ -434,7 +448,9 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
 
                     total_kernel_nums = total_kernel_nums + 1
             for candidate_id, name in enumerate(
-                preshuffle_candidates(M, N, K, backends, useSplitK)
+                preshuffle_candidates(
+                    M, N, K, backends, useSplitK, args.flydsl_stream_b
+                )
             ):
                 info = ((gfx, cu_num, M, N, K), 100000 + candidate_id, 0, name)
                 task.append(

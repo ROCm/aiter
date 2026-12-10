@@ -431,6 +431,56 @@ def test_mxpsh_nt_la_fits_shape_rules():
     assert fits("_nt", 32, 512, 256) and fits("_nt_la", 32, 512, 256)
 
 
+def _a4w4_tuner(monkeypatch):
+    """The a4w4 tuner script as a module (its import reseeds torch's RNG)."""
+    import importlib
+    import pathlib
+
+    csrc = pathlib.Path(__file__).resolve().parents[1] / "csrc"
+    monkeypatch.syspath_prepend(str(csrc / "ck_gemm_a4w4_blockscale"))
+    rng = torch.random.get_rng_state()
+    try:
+        return importlib.import_module("gemm_a4w4_blockscale_tune")
+    finally:
+        torch.random.set_rng_state(rng)
+
+
+@pytest.mark.parametrize(
+    "m, n, k",
+    [(1, 5120, 768), (32, 1024, 5120), (128, 5120, 768), (16, 53248, 16384)],
+)
+def test_a4w4_tuner_sweeps_nt_only_on_request(monkeypatch, m, n, k):
+    # fits_shape refuses no _nt name by B size, so the tuner's sweep is where
+    # the non-temporal kernels are cut: off unless asked for, at any B size.
+    tune = _a4w4_tuner(monkeypatch)
+    mx = _mxpsh()
+
+    def sweep(**kwargs):
+        names = tune.preshuffle_candidates(m, n, k, {"flydsl"}, False, **kwargs)
+        assert len(names) == len(set(names))
+        return [mx.kernelInstance(**mx.parse_kernel_name(name)) for name in names]
+
+    default, streamed = sweep(), sweep(stream_b=True)
+    assert default and not any(ki.b_nt for ki in default)
+    assert all(ki.split_k == 1 for ki in streamed)
+    plain = [ki.name for ki in streamed if not ki.b_nt]
+    assert plain == [ki.name for ki in default]
+    # Every _nt / _nt_la candidate is the non-temporal twin of a default one
+    # with M inside its single M tile: the option at most doubles the sweep.
+    nt = [ki for ki in streamed if ki.b_nt]
+    assert nt and all(ki.tile_m >= m for ki in nt)
+    twins = {ki.name.replace("_nt", "") for ki in nt}
+    assert len(twins) == len(nt) and twins <= set(plain)
+    assert twins == {ki.name for ki in default if ki.tile_m >= m}
+
+
+def test_a4w4_tuner_stream_b_option_defaults_off(monkeypatch):
+    tune = _a4w4_tuner(monkeypatch)
+    tuner = tune.GemmA4W4BlockScaleTuner("t", description="t")
+    assert tuner.parser.get_default("flydsl_stream_b") is False
+    assert tuner.parser.get_default("backends") == "ck,asm"
+
+
 def test_mxpsh_catalog_ids_are_append_only():
     from dataclasses import replace
 
