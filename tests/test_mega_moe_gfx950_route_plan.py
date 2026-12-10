@@ -773,7 +773,7 @@ def test_staged_m_tile_follows_rank_rows(mtpr):
         assert moe.m_tile(mtpr, rows) == expected, rows
 
 
-def test_ep8_h7168_fused_configs(monkeypatch):
+def test_ep8_h7168_fused_configs():
     """EP8 V4-Pro A8W4 and Kimi-K2.6 small-input kernels take the EP8 V4.1-Flash tune's
     knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
     of the 512-token runtime), with their own tables; at every capacity their large-input kernels take one
@@ -781,27 +781,29 @@ def test_ep8_h7168_fused_configs(monkeypatch):
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
-    # Without K2.6's own table (test_kimi_k26_small_m_bucket_knobs covers it); the finally below clears the cache.
-    monkeypatch.setattr(cfg, "_K26_EP8_SMALL_KNOBS", {})
-    cfg._fused_config.cache_clear()
-    k26_cases = {
-        (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
-        for mtpr, tokens in _FUSED_CASES
-    }
+    k26_table = cfg._K26_EP8_SMALL_KNOBS
     table = cfg._V41_FLASH_EP8_SMALL_KNOBS
     decode = (
         cfg._tune_v41_flash_ep8_a8w4_small,
         cfg._tune_v41_flash_ep8_small_256_of_512,
         cfg._tune_v41_flash_ep8_small_512,
     )
-    cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
-    cfg._tune_v41_flash_ep8_a8w4_small = lambda config, *_: config
-    cfg._tune_v41_flash_ep8_small_256_of_512 = lambda config, *_: config
-    cfg._tune_v41_flash_ep8_small_512 = lambda config, *_: config
+    # Without K2.6's own table (test_kimi_k26_small_m_bucket_knobs covers it).
+    cfg._K26_EP8_SMALL_KNOBS = {}
     cfg._fused_config.cache_clear()
     try:
+        k26_cases = {
+            (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
+            for mtpr, tokens in _FUSED_CASES
+        }
+        cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
+        cfg._tune_v41_flash_ep8_a8w4_small = lambda config, *_: config
+        cfg._tune_v41_flash_ep8_small_256_of_512 = lambda config, *_: config
+        cfg._tune_v41_flash_ep8_small_512 = lambda config, *_: config
+        cfg._fused_config.cache_clear()
         _check_ep8_h7168_fused_configs(k26_cases)
     finally:
+        cfg._K26_EP8_SMALL_KNOBS = k26_table
         cfg._V41_FLASH_EP8_SMALL_KNOBS = table
         (
             cfg._tune_v41_flash_ep8_a8w4_small,
