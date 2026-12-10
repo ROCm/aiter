@@ -48,6 +48,8 @@ _STREAM_VARIANTS = (
     "mid1024",
     "mid2048",
     "large",
+    # Unselected since row segments (_segment_rows); the ID stays so later IDs
+    # are unchanged.
     "tail",
     "generic",
     # gfx1250: IDs 14.. select the kernels in csrc/kernels/mega_mhc_gfx1250.cu.
@@ -171,9 +173,9 @@ def _select_stream_variant(tokens, hidden=5120):
             if limit == 384 and hidden != 5120:
                 split = 8
             return f"mid{limit}", split
-    # One to eight tiles past whole rounds of 256 CUs: split them over H.
-    if tokens > 4096 and 1 <= (tokens + 15) // 16 % 256 <= 8:
-        return "tail", 1
+    # One to eight tiles past whole rounds of 256 CUs (the old "tail" variant)
+    # always take a row segment in mega_mhc (_segment_rows), and every path
+    # without segments uses generic, so no tail selection remains.
     return "large", 1
 
 
