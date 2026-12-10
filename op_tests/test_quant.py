@@ -777,15 +777,17 @@ if "fp8_mx_nonfinite" in args.quant and get_gfx() in (
         [None, "nan", "posinf", "neginf", "mixed"],
     ):
         test_mxfp8_m32k4(m, n, h_dtype, pattern)
-    # Stage-1 MoE quant + sort at topk 8: M = 256 is the last fused size, 288 splits.
-    for m, h_dtype, pattern in itertools.product(
+    # Stage-1 MoE quant + sort at topk 8: M = 256 is the last fused size, 288 splits;
+    # both take rows up to 16384 columns.
+    for m, n, h_dtype, pattern in itertools.product(
         (256, 288),
+        (7168, 9216, 16384),
         [dtypes.bf16, dtypes.fp16],
         [None, "nan", "posinf", "neginf", "mixed", "snan"],
     ):
-        test_mx_quant_moe_sort_threshold(m, 7168, h_dtype, dtypes.fp8, pattern)
+        test_mx_quant_moe_sort_threshold(m, n, h_dtype, dtypes.fp8, pattern)
         if pattern in (None, "snan") and get_gfx() != "gfx942":
-            test_mx_quant_moe_sort_threshold(m, 7168, h_dtype, dtypes.fp4x2, pattern)
+            test_mx_quant_moe_sort_threshold(m, n, h_dtype, dtypes.fp4x2, pattern)
     # A BF16 Inf beside the finite 2^127 on the generic (group 32 and 128), m32k4 and
     # fused-MoE paths: the scale is 2^127 and the finite value must come out as 1.
     for (m, n), shuffle in itertools.product(((40, 256), (1024, 7168)), [True, False]):
