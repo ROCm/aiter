@@ -34,6 +34,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FusedStage2Knobs,
     build_mega_moe_bundle_plan,
     fused_layout_supported,
+    instance_bundle_plan,
     large_m_buckets,
     large_m_layout_mtpr,
     nearest_token_bucket,
@@ -1839,3 +1840,104 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
         expected = select_mega_moe_config(rows, 8192).stage1.sort_block_m
         assert moe.m_tile(None, rows) == expected, rows
     assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
+
+
+# Production profiles (aiter.aot.flydsl.mega_moe.production_jobs, keyed (world_size, experts_per_rank, model_dim,
+# inter_dim, topk, quant, combine_wire)) whose routed calls are not all fused yet: the largest max_tokens a rank the
+# fused routes take at any power-of-two capacity (0: none), the calls past it go staged. Pending fills; an entry
+# goes once its profile is fused at every max_tokens.
+_PRODUCTION_STAGED = {
+    # DeepSeek-V4-Pro EPLB r32 / r64 (52 / 56 experts a rank): not a fused layout.
+    (8, 52, 7168, 3072, 6, "a8w4", "auto"): 0,
+    (8, 52, 7168, 3072, 6, "a4w4", "auto"): 0,
+    (8, 56, 7168, 3072, 6, "a8w4", "auto"): 0,
+    (8, 56, 7168, 3072, 6, "a4w4", "auto"): 0,
+    # Kimi-K3 (896 experts, top-16, SiTUv2): not a fused layout.
+    (8, 112, 3584, 3072, 16, "a8w4", "auto"): 0,
+    (8, 112, 3584, 3072, 16, "a4w4", "auto"): 0,
+    # DeepSeek-V4.1-Flash DSpark draft MoE on EP4 / EP2: not a fused layout.
+    (4, 32, 5120, 2304, 3, "a8w4", "auto"): 0,
+    (4, 32, 5120, 2304, 3, "a4w4", "auto"): 0,
+    (2, 64, 5120, 2304, 3, "a8w4", "auto"): 0,
+    (2, 64, 5120, 2304, 3, "a4w4", "auto"): 0,
+    # The EP8 draft MoE: the small-input kernel only (BF16 rows; the large-input kernel sends FP8 rows).
+    (8, 16, 5120, 2304, 3, "a8w4", "auto"): 1024,
+    (8, 16, 5120, 2304, 3, "a4w4", "auto"): 1024,
+    # MiniMax-M3.1 EP4 on its BF16 combine wire: the small-input kernel only (SwiGLU-OAI, BF16 rows).
+    (4, 32, 6144, 3072, 4, "a8w4", "bf16"): 512,
+    (4, 32, 6144, 3072, 4, "a4w4", "bf16"): 512,
+}
+
+
+def _production_profiles():
+    from aiter.aot.flydsl import mega_moe as aot
+
+    profiles = {}
+    for job in aot.production_jobs():
+        key = (
+            job["world_size"],
+            job["experts_per_rank"],
+            job["model_dim"],
+            job["inter_dim"],
+            job["topk"],
+            job["quant"],
+            job["combine_wire"],
+        )
+        profiles[key] = job
+    return aot, profiles
+
+
+def test_production_profiles_route_fused():
+    """Every production profile, routed as ATOM builds it (aiter.aot.flydsl.mega_moe) at every power-of-two
+    capacity: each call that passes max_tokens takes a fused route, launching a config its kernel has, unless
+    _PRODUCTION_STAGED lists the profile -- then exactly the calls past its fused rows go staged.
+    """
+    aot, profiles = _production_profiles()
+    assert set(_PRODUCTION_STAGED) <= set(profiles)
+    for key, job in sorted(profiles.items()):
+        world, epr, model_dim, inter_dim, topk, quant, wire = key
+        fused_rows = _PRODUCTION_STAGED.get(key, MAX_MTPR_CLASS)
+        for log2 in range(MAX_MTPR_CLASS.bit_length()):
+            mtpr = 1 << log2
+            plan, _ = instance_bundle_plan(
+                mtpr,
+                arch=aot.ARCH,
+                num_cu=aot.NUM_CU,
+                world_size=world,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                experts=world * epr,
+                topk=topk,
+                quant=quant,
+                swiglu_limit=job["swiglu_limit"],
+                act=job["act"],
+                routed=True,
+                combine_wire=wire,
+            )
+            launched = set()
+            for max_tokens in range(1, mtpr + 1):
+                route, capacity = plan.route_for(max_tokens)
+                assert (route != ROUTE_STAGED) == (max_tokens <= fused_rows), (
+                    key,
+                    mtpr,
+                    max_tokens,
+                    route,
+                )
+                if route == ROUTE_SMALL_M:
+                    launched.add((capacity, max_tokens))
+                elif route == ROUTE_LARGE_M:
+                    launched.add((capacity, max(max_tokens, LARGE_M_MIN_TOKENS)))
+            buckets = {
+                (capacity, nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS))
+                for capacity, rows in launched
+            }
+            for capacity, bucket in buckets:
+                select_fused_config(
+                    bucket,
+                    capacity,
+                    world_size=world,
+                    experts_per_rank=epr,
+                    model_dim=model_dim,
+                    inter_dim=inter_dim,
+                    quant=quant,
+                )

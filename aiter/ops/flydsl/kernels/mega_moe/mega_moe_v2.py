@@ -24,18 +24,13 @@ from ..tensor_shim import torch_stream
 from .dispatch import DISPATCH_TABLE_SIZE, DispatchSlot
 from .mega_moe_config import (
     INDEXED_PAYLOAD_MIN_MTPR,
-    LARGE_M_MTPRS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
-    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     Stage1Config,
-    build_mega_moe_bundle_plan,
     fixed_stage1_epoch_slot_count,
-    fused_layout_supported,
-    instance_small_m_mtprs,
-    small_m_cu_supported,
+    instance_bundle_plan,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
@@ -122,12 +117,12 @@ class MegaMoEV2:
         # routed=True: the caller passes forward(max_tokens=...), so the fused routes this layout supports are
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
-        # small-input capacities either way.
-        small_m_mtprs = instance_small_m_mtprs(
-            small_m_mtprs, routed, self.world_size, self.epr, self.model_dim, self.inter_dim
-        )
-        fused = fused_layout_supported(
+        # small-input capacities either way. Under combine_wire "bf16" the large-input kernel (FP8 combine
+        # only) is not built: the calls it would take go staged.
+        self._bundle_plan, self.large_m_dropped = instance_bundle_plan(
+            self.mtpr,
             arch=get_gfx_runtime(),
+            num_cu=torch.cuda.get_device_properties(self.dev).multi_processor_count,
             world_size=self.world_size,
             model_dim=self.model_dim,
             inter_dim=self.inter_dim,
@@ -137,29 +132,10 @@ class MegaMoEV2:
             swiglu_limit=self.swiglu_limit,
             act=self.act,
             fanout_masks=self._initial_fanout_masks,
-        )
-        num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
-        large_m = (
-            fused
-            and routed
-            and self.mtpr in LARGE_M_MTPRS
-            and (self.world_size, self.epr, self.model_dim, self.inter_dim)
-            not in SMALL_M_ONLY_LAYOUTS
-        )
-        # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged.
-        self.large_m_dropped = large_m and combine_wire == "bf16"
-        self._bundle_plan = build_mega_moe_bundle_plan(
-            self.mtpr,
-            a_dtype=self._a_dtype,
-            p2p_quant=stage2_p2p_quant,
-            experts_per_rank=self.epr,
-            model_dim=self.model_dim,
-            inter_dim=self.inter_dim,
-            world_size=self.world_size,
-            small_m_mtprs=(
-                tuple(small_m_mtprs) if fused and small_m_cu_supported(num_cu) else ()
-            ),
-            large_m=large_m and not self.large_m_dropped,
+            small_m_mtprs=small_m_mtprs,
+            routed=routed,
+            stage2_p2p_quant=stage2_p2p_quant,
+            combine_wire=combine_wire,
         )
         self._active_bundle_entry = None
         self.max_recv = self.world_size * self.mtpr

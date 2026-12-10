@@ -1884,6 +1884,66 @@ def build_mega_moe_bundle_plan(
     )
 
 
+def instance_bundle_plan(
+    mtpr: int,
+    *,
+    arch: str,
+    num_cu: int,
+    world_size: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    quant: str,
+    swiglu_limit: float,
+    act: str = "silu",
+    fanout_masks: tuple[int, ...] = (),
+    small_m_mtprs: tuple[int, ...] | None = None,
+    routed: bool = False,
+    stage2_p2p_quant: str = P2P_QUANT_AUTO,
+    combine_wire: str = "auto",
+) -> tuple[MegaMoEBundlePlan, bool]:
+    """(bundle plan, large_m_dropped) of a MegaMoEV2 instance on ``arch`` with ``num_cu`` CUs, as its constructor
+    builds it: the fused routes the layout supports (fused_layout_supported) when ``routed`` or pinned by
+    ``small_m_mtprs``. large_m_dropped: the large-input kernel the layout has at ``mtpr``, not built under
+    ``combine_wire="bf16"`` (it sends FP8 combine rows only)."""
+    epr = experts // world_size
+    small = instance_small_m_mtprs(
+        small_m_mtprs, routed, world_size, epr, model_dim, inter_dim
+    )
+    fused = fused_layout_supported(
+        arch=arch,
+        world_size=world_size,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=topk,
+        quant=quant,
+        swiglu_limit=swiglu_limit,
+        act=act,
+        fanout_masks=fanout_masks,
+    )
+    large_m = (
+        fused
+        and routed
+        and mtpr in LARGE_M_MTPRS
+        and (world_size, epr, model_dim, inter_dim) not in SMALL_M_ONLY_LAYOUTS
+    )
+    dropped = large_m and combine_wire == "bf16"
+    plan = build_mega_moe_bundle_plan(
+        mtpr,
+        a_dtype=ACTIVATION_FP4 if quant == "a4w4" else ACTIVATION_FP8,
+        p2p_quant=P2P_QUANT_NONE if combine_wire == "bf16" else stage2_p2p_quant,
+        experts_per_rank=epr,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        world_size=world_size,
+        small_m_mtprs=tuple(small) if fused and small_m_cu_supported(num_cu) else (),
+        large_m=large_m and not dropped,
+    )
+    return plan, dropped
+
+
 # Small- and large-input (fused) routes. Their kernels take the same config
 # types as the staged path, tuned on their own for the one layout they support
 # (fused_layout_supported): the small-input kernel per token bucket, the
