@@ -1035,6 +1035,7 @@ def test_a_comparison_made_at_capture_is_the_one_every_replay_runs(monkeypatch):
 import aiter.fused_moe
 import aiter.mla
 import aiter.ops.attention
+import aiter.ops.gemm_fusion.sp_qkv.op
 import aiter.ops.gemm_op_a8w8
 import aiter.ops.mha
 import aiter.ops.mhc

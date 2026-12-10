@@ -617,14 +617,18 @@ def test_template_routes(device, kw, route, dispatch):
 
 
 @pytest.mark.parametrize(
-    "experts, topk, large, route",
-    [(128, 3, False, "staged:8192"), (384, 6, True, "large_m:8192")],
+    "experts, topk, large, small, route",
+    [
+        (128, 3, False, (256, 512, 1024), "staged:8192"),
+        (384, 6, True, (256, 512), "large_m:8192"),
+    ],
 )
 def test_template_builds_no_large_input_route_on_a_small_input_only_layout(
-    device, experts, topk, large, route
+    device, experts, topk, large, small, route
 ):
     """The V4.1-Flash draft EP8 layout (16 experts a rank) has the fused small-input
-    kernel only; the target's (48 a rank, same dims) has both."""
+    kernel only, up to 1024 rows a rank; the target's (48 a rank, same dims) has both,
+    the small-input one up to 512."""
     template = path.MegaMoEV2Template(
         _meta_weights(experts // 8, model=5120, inter=2304),
         world_size=8,
@@ -637,9 +641,11 @@ def test_template_builds_no_large_input_route_on_a_small_input_only_layout(
         routed=True,
     )
     plan = template.bundle_plan()
-    assert plan.small_m_mtprs == (256, 512) and plan.large_m == large
+    assert plan.small_m_mtprs == small and plan.large_m == large
     assert f"route={route}" in template.resolve(8192, False).description
     assert "route=small_m:256" in template.resolve(1, False).description
+    top = small[-1]
+    assert f"route=small_m:{top}" in template.resolve(top, False).description
 
 
 @pytest.mark.parametrize(

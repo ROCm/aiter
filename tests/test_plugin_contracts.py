@@ -642,7 +642,6 @@ _NOT_REGISTERED = {
         "out-buffer in the contract (`y`), and no schema can express it "
         "(`config` is a dict)"
     ),
-    "mla_sparse_prefill_v4": "out-buffer in the contract (`out`)",
     "fp8_paged_mqa_logits": (
         "it returns the Triton cache key, a str, which a custom op cannot "
         "return (bench_deepgemm_attention.py reads it)"
@@ -660,9 +659,6 @@ _NOT_REGISTERED = {
         "out-buffers in the contract (`final_output`, `final_lse`); the HIP "
         "binding beneath it is already registered under its own name"
     ),
-    "causal_conv1d_split_qkv": (
-        "unannotated contract (`metadata`), and it writes `conv_states` in place"
-    ),
     "fused_recurrent_kda": (
         "an out-buffer in the contract (`out`), state written in place "
         "(`initial_state`, `conv_state`), and `config` is a dict no schema can "
@@ -673,7 +669,6 @@ _NOT_REGISTERED = {
         "(`initial_state`, `conv_state`), and `config` is a dict no schema can "
         "express"
     ),
-    "sp_qkv_fused": "unannotated contract",
     "pertoken_quant": (
         "unannotated contract; and its body is pure torch, which inductor "
         "fuses with its neighbours today -- measured, one reduction kernel "
