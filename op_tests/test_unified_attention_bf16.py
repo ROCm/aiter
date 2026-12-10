@@ -1803,6 +1803,58 @@ def test_fp8_kv_sliding_window_matches_reference(
     _check(out, ref)
 
 
+@pytest.mark.parametrize("query_length", [3, 4, 5, 6, 7, 8])
+def test_fp8_kv_sliding_window_covers_every_mtp_length(
+    query_length, monkeypatch, route_spy
+):
+    """A window layout has to divide a tile's K for an FP8 cache, not just BF16.
+
+    An FP8 K row is half a BF16 one's 16-byte chunks, so a slot count that
+    gave each of eight waves a whole share in BF16 left them a fractional one
+    in FP8 and the kernel refused to compile. The lengths between the 1 and 8
+    the other window tests use are where that happened, and which of them fail
+    depends on the batch, so take the whole MTP range.
+    """
+    # Enough sequences x queries that a CTA takes several of a sequence's
+    # queries, as in test_sliding_window_shares_ctas_across_queries; with
+    # fewer, the short lengths fall back to a CTA per query and compile
+    # query_length 1, which is the case that was never broken.
+    lengths = (300, 129, 4097, 64) * 32
+    q, k, v, out, cu, used, table = _inputs(lengths, 64, qlen=query_length)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    compiled = []
+    compile_launch = pingpong.compile_pa_decode_pingpong
+
+    def spy(**kw):
+        compiled.append(kw["query_length"])
+        return compile_launch.lazy(**kw)
+
+    spy.lazy = spy
+    monkeypatch.setattr(pingpong, "compile_pa_decode_pingpong", spy)
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        qlen=query_length,
+        backend="flydsl",
+        window_size=WINDOW,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    # An MTP length has to reach the kernel: at query_length 1 the layout
+    # divides whatever the cache dtype is, so a route that collapsed to it
+    # would pass without testing anything.
+    assert route_spy == ["window"] and compiled and compiled[0] > 1
+    _check(
+        out,
+        _reference(q, k_ref, v_ref, used, table, query_length, window=WINDOW[0] + 1),
+    )
+
+
 @pytest.mark.parametrize("qlen", [1, 8])
 def test_fp8_kv_full_attention_sinks_matches_reference(qlen, route_spy):
     lengths = (300, 129, 4097, 64) * 16

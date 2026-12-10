@@ -118,6 +118,17 @@ def compile_pa_decode_pingpong(
         # Four waves on two 40 KiB stages fit two CTAs per CU, so one CTA's Q
         # load and output store overlap the other's tiles.
         M, R, CH = 2, 4, 4
+    elif window and FP8:
+        # The issuing waves split a tile's K into equal 16-byte shares. An FP8
+        # K row is half a BF16 one's chunks, so a slot count that divides for
+        # BF16 need not: a window's eight waves over 64 tokens of D192 get 12
+        # chunks each in BF16 but 1.5 in FP8. Widen each wave's slot until the
+        # share is whole, which halves the wave count and leaves the stage size
+        # alone; for the MTP lengths that need it this lands on the same
+        # four-wave shape the varlen window above already uses.
+        chunks = TILE * (head_dim // 16)
+        while CH < TILE // 16 and chunks % (WAVE * R * (TILE // (16 * CH))):
+            CH *= 2
     SLOT_TOKENS = 16 * CH
     S = TILE // SLOT_TOKENS
     NWAVES = R * S
