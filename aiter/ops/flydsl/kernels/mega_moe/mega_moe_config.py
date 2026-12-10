@@ -68,11 +68,13 @@ V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
 V41_FLASH_DRAFT_TOPK = 3
-# Its EP8 layout, 16 experts a rank: a fused layout of the small-input kernel only (SMALL_M_ONLY_LAYOUTS), up to
-# 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR); larger calls keep the staged route.
+# Its EP8 and EP4 layouts, 16 / 32 experts a rank: fused layouts of the small-input kernel only
+# (SMALL_M_ONLY_LAYOUTS), up to 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR); larger calls keep the staged route.
 V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
-# The draft MoE on every expert-parallel width (1, 2, 4 or 8 ranks); the EP1 / EP2 / EP4 ones take the staged
-# route only. Every route of each returns BF16 rows (BF16_RETURN_LAYOUTS).
+V41_FLASH_EP4_DRAFT_LAYOUT = (4, V41_FLASH_DRAFT_EXPERTS // 4, 5120, 2304)
+V41_FLASH_FUSED_DRAFT_LAYOUTS = (V41_FLASH_EP8_DRAFT_LAYOUT, V41_FLASH_EP4_DRAFT_LAYOUT)
+# The draft MoE on every expert-parallel width (1, 2, 4 or 8 ranks); the EP1 / EP2 ones take the staged route
+# only. Every route of each returns BF16 rows (BF16_RETURN_LAYOUTS).
 V41_FLASH_DRAFT_LAYOUTS = frozenset(
     (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
 )
@@ -103,11 +105,9 @@ FUSED_LAYOUTS = frozenset(
             for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
             for redundant in redundants
         ),
-        (
-            V41_FLASH_EP8_DRAFT_LAYOUT[0],
-            *V41_FLASH_EP8_DRAFT_LAYOUT[2:],
-            V41_FLASH_DRAFT_EXPERTS,
-            V41_FLASH_DRAFT_TOPK,
+        *(
+            (layout[0], *layout[2:], V41_FLASH_DRAFT_EXPERTS, V41_FLASH_DRAFT_TOPK)
+            for layout in V41_FLASH_FUSED_DRAFT_LAYOUTS
         ),
         M31_FUSED_LAYOUT,
     }
@@ -117,7 +117,7 @@ FUSED_LAYOUTS = frozenset(
 FUSED_QUANTS = ("a8w4", "a4w4")
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
 # (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
-SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT, M31_EP4_LAYOUT})
+SMALL_M_ONLY_LAYOUTS = frozenset({*V41_FLASH_FUSED_DRAFT_LAYOUTS, M31_EP4_LAYOUT})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
 # small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
@@ -146,12 +146,12 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 # (layout, instance capacity) whose large-input kernel is faster than the small-input one from fewer than
 # SMALL_M_MAX_MTPR rows a rank: the small-input route's last max_tokens there (measured on gfx950).
 SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
-# Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8
-# DSpark draft MoE (16 experts a rank, topk 3) returns BF16 rows, which the large-input kernel cannot send (FP8
-# combine only, SMALL_M_ONLY_LAYOUTS): its 1024-token small-input runtime keeps the 513..1024-row calls (a DEP8
+# Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8 /
+# EP4 DSpark draft MoE (16 / 32 experts a rank, topk 3) returns BF16 rows, which the large-input kernel cannot send
+# (FP8 combine only, SMALL_M_ONLY_LAYOUTS): its 1024-token small-input runtime keeps the 513..1024-row calls (a DEP8
 # decode step of ~86..170 rows x 6 MTP tokens) off the staged route. The SH_SYNC area of the shared_in kernels is
-# sized for SMALL_M_MAX_MTPR; the draft layout has no shared_in.
-SMALL_M_LAYOUT_MAX_MTPR = {V41_FLASH_EP8_DRAFT_LAYOUT: 1024}
+# sized for SMALL_M_MAX_MTPR; the draft layouts have no shared_in.
+SMALL_M_LAYOUT_MAX_MTPR = {layout: 1024 for layout in V41_FLASH_FUSED_DRAFT_LAYOUTS}
 
 
 def small_m_max_mtpr(
@@ -2544,19 +2544,21 @@ def _with_bucket_knobs(config: MegaMoEConfig, knobs: dict | None) -> MegaMoEConf
     )
 
 
-def _tune_v41_flash_ep8_draft_small(
-    config: MegaMoEConfig, bucket: int
+def _tune_v41_flash_draft_small(
+    config: MegaMoEConfig, bucket: int, world_size: int
 ) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4.1-Flash DSpark draft MoE (16 experts a rank, topk 3), small-input kernel.
+    """EP8 / EP4 DeepSeek-V4.1-Flash DSpark draft MoE (16 / 32 experts a rank, topk 3), small-input kernel.
 
-    The 48-expert EP8 tune (_tune_v41_flash_ep8_small, without its per-bucket table) with a BF16 GEMM2 return on
-    every rank (bf16_rows_always, BF16_RETURN_LAYOUTS), as the layout's staged route. The activations (MXFP8),
-    weights (FP4) and BF16 return are the staged route's; only the route and its schedule change.
+    The target model's tune of the same world size (_tune_v41_flash_ep8_small / _tune_v41_flash_ep4_small, without
+    their per-bucket tables) with a BF16 GEMM2 return on every rank (bf16_rows_always, BF16_RETURN_LAYOUTS), as the
+    layout's staged route. The activations (MXFP8), weights (FP4) and BF16 return are the staged route's; only the
+    route and its schedule change.
 
     The 1024 bucket (the 1024-token runtime, SMALL_M_LAYOUT_MAX_MTPR) takes the 512 bucket's knobs (its early GEMM2
     claim); its stage geometry (_small_m_stage1 / _small_m_stage2) is the 512 bucket's already.
     """
-    config = _tune_v41_flash_ep8_small(config, min(bucket, SMALL_M_MAX_MTPR))
+    tune = _tune_v41_flash_ep8_small if world_size == 8 else _tune_v41_flash_ep4_small
+    config = tune(config, min(bucket, SMALL_M_MAX_MTPR))
     return replace(
         config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
     )
@@ -3199,8 +3201,8 @@ def _fused_config(
             _tune_v41_flash_ep8_small(config, bucket),
             _V4_PRO_EP8_SMALL_KNOBS.get(bucket),
         )
-    elif layout == V41_FLASH_EP8_DRAFT_LAYOUT:
-        config = _tune_v41_flash_ep8_draft_small(config, bucket)
+    elif layout in V41_FLASH_FUSED_DRAFT_LAYOUTS:
+        config = _tune_v41_flash_draft_small(config, bucket, world_size)
     elif layout in BF16_RETURN_LAYOUTS:
         config = replace(
             config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)

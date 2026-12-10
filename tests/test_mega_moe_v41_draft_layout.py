@@ -58,10 +58,13 @@ DRAFT_SHAPE = {
 V41_FLASH_EP8_SHAPE = dict(DRAFT_SHAPE, experts_per_rank=48)
 SMALL_MTPRS = (256, 512)
 DRAFT_SMALL_MAX = 1024
-# The draft MoE (128 experts) on 1, 2 and 4 ranks: staged route only.
+# The draft MoE (128 experts) on 4 ranks: the EP8 layout's routes, with the EP4 target tune.
+DRAFT_EP4 = dict(DRAFT, world_size=4)
+DRAFT_EP4_SHAPE = dict(DRAFT_SHAPE, world_size=4, experts_per_rank=32)
+# The draft MoE on 1 and 2 ranks: staged route only.
 STAGED_DRAFT_SHAPES = [
     dict(DRAFT_SHAPE, world_size=world, experts_per_rank=128 // world)
-    for world in (1, 2, 4)
+    for world in (1, 2)
 ]
 # The target model (384 experts) on 8, 4 and 2 ranks, V4-Pro, and V4.1-Flash EP8 with EPLB redundant experts.
 TARGET_SHAPES = [
@@ -106,13 +109,39 @@ def _without_ep8_table():
 
 def test_layout_gate():
     assert fused_layout_supported(**DRAFT)
+    assert fused_layout_supported(**DRAFT_EP4)
     for field, value in (
         ("experts", 136),
         ("topk", 4),
-        ("world_size", 4),
+        ("world_size", 2),
         ("model_dim", 7168),
     ):
         assert not fused_layout_supported(**{**DRAFT, field: value}), field
+        assert not fused_layout_supported(**{**DRAFT_EP4, field: value}), field
+
+
+def test_ep4_draft_takes_the_ep4_tune():
+    """The EP4 draft layout: the EP4 target tune with BF16 rows, the 1024 bucket the 512 bucket's; no large-input
+    capacity."""
+    for quant in ("a8w4", "a4w4"):
+        for mtpr in (256, 512, 1024):
+            for bucket in _buckets(mtpr):
+                config = select_fused_config(
+                    bucket, mtpr, quant=quant, **DRAFT_EP4_SHAPE
+                )
+                assert (
+                    config.fused_stage1.bf16_rows_always and config.p2p_quant == "none"
+                )
+                # The EP4 tune's launch protocol (_tune_v41_flash_ep4_small).
+                k1 = config.fused_stage1
+                assert (k1.direct_done, k1.tok_counters, k1.bf16_head_tokens) == (
+                    8,
+                    True,
+                    4,
+                )
+    assert small_m_max_mtpr(**DRAFT_EP4_SHAPE) == DRAFT_SMALL_MAX
+    for mtpr in LARGE_M_MTPRS:
+        assert not large_m_layout_mtpr(mtpr, **DRAFT_EP4_SHAPE)
 
 
 def test_no_large_m_capacity():
