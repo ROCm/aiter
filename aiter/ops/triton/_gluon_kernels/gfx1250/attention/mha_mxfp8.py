@@ -313,9 +313,12 @@ _mha_fwd_repr = make_kernel_repr(
         "BLOCK_M",
         "BLOCK_N",
         "HEAD_DIM",
+        "NUM_BUFFERS",
         "CAUSAL",
         "SHORT_SEQ",
         "USE_SHORT_SEQ_WARP_STAGES",
+        "USE_N_FIRST_SCHEDULE",
+        "CAUSAL_BATCH_CHUNK",
     ],
 )
 
@@ -1005,7 +1008,12 @@ def _mha_fwd_subtiled(
                         q, q_scale, "e4m3", k0, k0_scale, "e4m3", qk_zeros
                     )
                     k1 = local_load_k(
-                        k_buffer, read_idx_k, 1, BLOCK_N, HEAD_DIM_POW2, layout=DOT_LAYOUT_K
+                        k_buffer,
+                        read_idx_k,
+                        1,
+                        BLOCK_N,
+                        HEAD_DIM_POW2,
+                        layout=DOT_LAYOUT_K,
                     )
                     k1_scale = local_load_k_scale(
                         k_scale_buffer,
@@ -1082,7 +1090,12 @@ def _mha_fwd_subtiled(
                         MASK_FIRST=not EARLY_CAUSAL_MASK,
                     )
                     v0 = local_load_v(
-                        v_buffer, read_idx_v, 0, BLOCK_N, HEAD_DIM_POW2, layout=DOT_LAYOUT_V
+                        v_buffer,
+                        read_idx_v,
+                        0,
+                        BLOCK_N,
+                        HEAD_DIM_POW2,
+                        layout=DOT_LAYOUT_V,
                     )
                     v0_scale = local_load_v_scale(
                         v_scale_buffer,
@@ -1103,7 +1116,12 @@ def _mha_fwd_subtiled(
                         p_quant, 0, "e4m3", v0, v0_scale, "e4m3", acc0
                     )
                     v1 = local_load_v(
-                        v_buffer, read_idx_v, 1, BLOCK_N, HEAD_DIM_POW2, layout=DOT_LAYOUT_V
+                        v_buffer,
+                        read_idx_v,
+                        1,
+                        BLOCK_N,
+                        HEAD_DIM_POW2,
+                        layout=DOT_LAYOUT_V,
                     )
                     v1_scale = local_load_v_scale(
                         v_scale_buffer,
@@ -1424,7 +1442,9 @@ def _mha_fwd_subtiled(
                 m_ij = fast_maximum(m_i, gl.reduce(qk, 1, fast_maximum) * qk_scale)
 
             gl.amd.gfx1250.tdm.async_wait(0)
-            acc1 = gl.amd.cdna5.wmma_scaled(p_quant, 0, "e4m3", v1, v1_scale, "e4m3", acc1)
+            acc1 = gl.amd.cdna5.wmma_scaled(
+                p_quant, 0, "e4m3", v1, v1_scale, "e4m3", acc1
+            )
             qk0_shifted = gl.fma(qk0, qk_scale, -m_ij[:, None])
             qk1_shifted = gl.fma(qk1, qk_scale, -m_ij[:, None])
             p0 = gl.exp2(qk0_shifted)

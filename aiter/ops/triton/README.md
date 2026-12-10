@@ -200,6 +200,15 @@ first tries the three-dtype key `DT_<q>_<k>_<v>`, then `DT_<q>_<k>`,
 `DT_<q>_any`, `DT_any_<k>` and `"any"`. See
 [Unified attention](configs/AGENTS.md#unified-attention).
 
+Gluon MXFP8 MHA (`attention/mha_mxfp8.py`) loads `<arch>/gluon/attention/mha/mxfp8.json`,
+copies the mode default (`"default"`, `"causal"`, or `"causal_unequal_seqs"`),
+merges any exact shape override (`B=<B>-HQ=<HQ>-HK=<HK>-SQ=<SQ>-SK=<SK>-D=<D>`)
+from `"noncausal_shapes"` or `"causal_shapes"` (falling back to the mode default
+on miss), and applies `"n_first_schedule"` geometry rules
+(`<mode>-M=<M>-N=<N>-BUF=<BUF>-W=<W>`) when `USE_N_FIRST_SCHEDULE` is not
+explicitly set and `seqlen_k % BLOCK_N == 0`. See
+[MXFP8 MHA (Gluon)](configs/AGENTS.md#mxfp8-mha-gluon).
+
 [`configs/AGENTS.md`](configs/AGENTS.md) has the layout, the file names, the
 loaders, the JSON format and the steps to add a config. To tune a GEMM, use
 the scripts in [`utils/_triton/tuning/`](utils/_triton/tuning/README.md).

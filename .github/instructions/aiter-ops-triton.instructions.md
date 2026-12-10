@@ -170,6 +170,17 @@ In unified attention configs, flag:
   `DT_<q>_any`, `DT_any_<k>`, `any`) without an update to
   `configs/AGENTS.md#unified-attention` and `aiter/ops/triton/README.md`.
 
+In MXFP8 MHA (Gluon) configs (`configs/<arch>/gluon/attention/mha/mxfp8.json`), flag:
+
+- A missing mode default (`"default"`, `"causal"`, `"causal_unequal_seqs"`).
+- Shape override keys in `"noncausal_shapes"` / `"causal_shapes"` that do not
+  follow `B=<B>-HQ=<HQ>-HK=<HK>-SQ=<SQ>-SK=<SK>-D=<D>`, or `"n_first_schedule"`
+  keys that do not follow `<mode>-M=<M>-N=<N>-BUF=<BUF>-W=<W>`.
+- A change to the merge order (mode default, then exact shape override, then
+  `"n_first_schedule"` rule when `USE_N_FIRST_SCHEDULE` is unset) or fallback
+  behavior without an update to `configs/AGENTS.md#mxfp8-mha-gluon` and
+  `aiter/ops/triton/README.md`.
+
 ## Configs: Python code
 
 Tuning values are in JSON files in `configs/`, never in Python or CSV files.

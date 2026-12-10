@@ -309,6 +309,32 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
 
+## MXFP8 MHA (Gluon)
+
+`get_mha_fwd_config(seqlen_q, seqlen_k, causal, *, batch=None, num_q_heads=None, num_k_heads=None, head_dim=None)`
+in `attention/mha_mxfp8.py` reads `<arch>/gluon/attention/mha/mxfp8.json` via
+`resolve_config_dir("attention", "MHA", backend="gluon")` and
+`load_config_json()`.
+
+- **Mode defaults**: Selects `"default"` for noncausal, `"causal_unequal_seqs"`
+  when `causal` and `seqlen_q < seqlen_k`, and `"causal"` when `causal` and
+  `seqlen_q >= seqlen_k`.
+- **Shape overrides and merge order**: Looks up exact shape key
+  `B=<batch>-HQ=<num_q_heads>-HK=<num_k_heads>-SQ=<seqlen_q>-SK=<seqlen_k>-D=<head_dim>`
+  in `"noncausal_shapes"` (noncausal) or `"causal_shapes"` (causal) and merges
+  any matching keys on top of a copy of the mode default. Missing tables or
+  shape keys fall back to the mode default unchanged.
+- **N-first WMMA schedule rules**: When `_HAS_SCHED_BARRIER` is true,
+  `seqlen_k % BLOCK_N == 0`, and `"USE_N_FIRST_SCHEDULE"` was not explicitly set
+  by the mode or shape override, the loader looks up
+  `<mode>-M=<BLOCK_M>-N=<BLOCK_N>-BUF=<NUM_BUFFERS>-W=<num_warps>` under
+  `"n_first_schedule"`. If `min_kv_tiles[str(head_dim)]` exists, it sets
+  `USE_N_FIRST_SCHEDULE` to true when `seqlen_k >= min_kv_tiles * BLOCK_N` and
+  (when `"max_mean_visible_kv_tiles"` is present) mean visible keys
+  `seqlen_k - (seqlen_q - 1) / 2` (causal) or `seqlen_k` (noncausal) is at most
+  `max_mean_visible_kv_tiles * BLOCK_N`. Otherwise `USE_N_FIRST_SCHEDULE`
+  defaults to `False` in the wrapper.
+
 ## Autotune
 
 - Give every `@triton.autotune` its list through
