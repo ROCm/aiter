@@ -109,51 +109,83 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                         moe._gfx942_flydsl_tuning_quant_type(row), expected
                     )
 
-    def test_e2e_tune_skips_unknown_weight_before_baseline(self):
+    def test_e2e_tune_skips_unknown_weight_and_writes_native_fp8_key(self):
+        import tempfile
+
         import pandas as pd
         import torch
 
+        from aiter.moev2.dispatch import tuned
+        from aiter.moev2.problem import MoeProblem
         from aiter.ops.flydsl import fused_moe_gfx942
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
 
-        dtype = "torch.float8_e4m3fnuz"
-        valid = {
-            "q_type": str(moe.QuantType.per_Token),
-            "q_dtype_a": dtype,
-            "q_dtype_w": dtype,
-            "doweight_stage1": 0,
-            "token": 384,
-            "expert": 385,
-            "inter_dim": 576,
-            "model_dim": 5120,
-            "topk": 7,
-        }
+        dtype = torch.float8_e4m3fnuz
+        problem = MoeProblem.from_legacy_key(
+            512,
+            5120,
+            576,
+            385,
+            7,
+            torch.bfloat16,
+            dtype,
+            dtype,
+            moe.QuantType.per_Token,
+            True,
+            moe.ActivationType.Silu,
+            False,
+            0,
+            0,
+            arch="gfx942",
+            cu_num=80,
+        )
+        valid = dict(zip(tuned.index_columns(False), problem.log_keys(), strict=True))
+        valid["act_type"] = str(moe.ActivationType.Silu)
+        alias = dict(valid, q_dtype_w="dtypes.fp8", q_dtype_a="dtypes.fp8")
         tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
-        rows = pd.DataFrame([dict(valid, q_dtype_w="unknown.weight_type"), valid])
-        tuner.untunedf = rows
-        tuner.keys = list(valid)
-        measured = [{"status": "ok", "e2e_us": 100.0}]
+        tuner.keys = tuned.index_columns(False)
+        table = (
+            REPO_ROOT
+            / "aiter/configs/model_configs/dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv"
+        )
+        tuner.columns = pd.read_csv(table, nrows=0).columns.drop("_tag").tolist()
+        config = "32_128_128_True"
         with (
+            tempfile.TemporaryDirectory() as directory,
             mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz),
-            mock.patch.object(tuner, "get_out_file", return_value="test.csv"),
             mock.patch.object(
-                tuner, "_run_config_for_shapes", return_value=measured
+                tuner,
+                "_run_config_for_shapes",
+                return_value=[{"status": "ok", "e2e_us": 120.0}],
             ) as baseline,
             mock.patch.object(
-                fused_moe_gfx942, "get_tune_space", return_value=["32_128_128_True"]
+                fused_moe_gfx942, "get_tune_space", return_value=[config]
             ),
             mock.patch.object(tuner, "run_config") as candidate,
         ):
+            shapes, output = (
+                Path(directory) / name for name in ("shapes.csv", "tuned.csv")
+            )
+            pd.DataFrame(
+                [dict(alias, q_dtype_w="unknown.weight_type"), alias, valid]
+            ).to_csv(shapes, index=False)
+            rows = tuner.get_untuned_gemm_list(shapes)
+            self.assertEqual(len(rows), 2)
+            tuner.untunedf = rows
 
             def measure(*args, **kwargs):
                 self.assertEqual(tuner.untunedf.to_dict("records"), [valid])
-                return measured
+                return [{"status": "ok", "e2e_us": 100.0}]
 
             candidate.side_effect = measure
-            tuner.e2e_tune(SimpleNamespace(tune_file="test.csv"))
-        self.assertEqual(baseline.call_args.args[1].to_dict("records"), [valid])
-        candidate.assert_called_once()
-        self.assertIs(tuner.untunedf, rows)
+            tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+            self.assertEqual(baseline.call_args.args[1].to_dict("records"), [valid])
+            candidate.assert_called_once()
+            self.assertIs(tuner.untunedf, rows)
+            tables = tuned.read_table(str(output), tuner.keys, False)
+            self.assertEqual(len(tables[0]), 1)
+            winner = tuned.lookup(problem, tables)
+            self.assertEqual(winner["kernelName1"], f"impl__flydsl_gfx942__{config}")
 
 
 class TestMxfp4ActivationPrecision(unittest.TestCase):
