@@ -66,7 +66,6 @@ from .helpers import (
     _buffer_store,
     _global_atomic_pk_add_bf16,
     _global_store_dword,
-    _opaque_copies,
     _readfirstlane,
     _s_buffer_load_f32,
     pack_bf16x2_rne,
@@ -580,12 +579,17 @@ def compile_moe_bm128(
             # The feed waves have written the first K block's tile.
             barrier()
             if const_expr(not scale_table):
-                # The first K block's B scales are in. Through an empty asm (_opaque_copies): s_buffer_load has no
-                # memory dependence, and LLVM would sink it past this wait into the K loop's preheader, where,
-                # pending at the loop header, it would turn every lgkmcnt wait of the first block's A reads into
-                # lgkmcnt(0) on each iteration (seen in the ISA without the asm).
+                # The first K block's B scales are in. Through readfirstlane (convergent, so never sunk; it folds away
+                # on SGPRs): s_buffer_load has no memory dependence, and LLVM would sink it past this wait into the K
+                # loop's preheader, where, pending at the loop header, it would turn every lgkmcnt wait of the first
+                # block's A reads into lgkmcnt(0) on each iteration (seen in the ISA without it).
                 rocdl.s_waitcnt(lgkmcnt=0)
-                set_scale_b(_opaque_copies(first_scale_b, "s"))
+                set_scale_b(
+                    [
+                        fx.Float32(rocdl.readfirstlane(T.f32, value.ir_value()))
+                        for value in first_scale_b
+                    ]
+                )
             k_loop(run_k_tile)
             # The last pair has no later MFMA shadow.
             for index in range_constexpr(8):
@@ -736,15 +740,12 @@ def compile_moe_bm128(
                             )
                             for i in range_constexpr(4)
                         ]
-                    # Through one opaque copy, as in the BM256 Down epilogue.
-                    reads = _opaque_copies(
-                        [
-                            Vec(
-                                lds_view(read_base + 4 * i * TRANSPOSE_PITCH, 1).load()
-                            )[0]
-                            for i in range_constexpr(4)
-                        ]
-                    )
+                    reads = [
+                        Vec(lds_view(read_base + 4 * i * TRANSPOSE_PITCH, 1).load())[0]
+                        for i in range_constexpr(4)
+                    ]
+                    # One wait for the 4 reads, as in the BM256 Down epilogue.
+                    rocdl.s_waitcnt(lgkmcnt=0)
                     pair_column = column + pair * 64
                     for i in range_constexpr(4):
                         value = reads[i]

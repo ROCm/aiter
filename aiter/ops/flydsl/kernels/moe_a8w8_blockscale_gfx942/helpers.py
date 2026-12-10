@@ -11,7 +11,6 @@ pipeline.
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -129,31 +128,6 @@ def _global_atomic_pk_add_bf16(base, offset_bytes, word):
     atomic = previous.ir_value().owner
     atomic.attributes["rocdl.no_fine_grained_memory"] = ir.UnitAttr.get()
     atomic.attributes["rocdl.no_remote_memory"] = ir.UnitAttr.get()
-
-
-def _opaque_copies(values, register="v"):
-    """The values (all Int32 or all Float32) through one empty inline asm, in VGPRs ("v") or, wave-uniform, in SGPRs
-    ("s"): their loads complete together, before it."""
-    # Inline asm (it emits no instruction): LLVM can sink none of the loads into the branch that uses its value, which
-    # in the Down epilogues serializes the LDS round trips. Volatile loads or identity DPP moves keep the loads out of
-    # the branches without asm, but measured 0.1-0.2% slower (no ds_read2 pairs, or one more VALU per value).
-    dtype = type(values[0])
-    copies = llvm.inline_asm(
-        ir.Type.parse(
-            "!llvm.struct<(" + ", ".join([str(dtype.ir_type)] * len(values)) + ")>"
-        ),
-        [value.ir_value() for value in values],
-        "",
-        ",".join(
-            [f"={register}"] * len(values)
-            + [str(index) for index in range(len(values))]
-        ),
-        has_side_effects=True,
-    )
-    return [
-        dtype(llvm.extractvalue(dtype.ir_type, copies, [index]))
-        for index in range(len(values))
-    ]
 
 
 def _readfirstlane(value):

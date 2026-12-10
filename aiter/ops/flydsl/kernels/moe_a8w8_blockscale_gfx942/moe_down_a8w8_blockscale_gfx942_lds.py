@@ -44,7 +44,6 @@ from .helpers import (
     _global_atomic_pk_add_bf16,
     _global_ptr,
     _global_store_dword,
-    _opaque_copies,
     _readfirstlane,
     pack_bf16x2_rne,
 )
@@ -613,15 +612,12 @@ def compile_moe_down_a8w8_blockscale_gfx942_lds(
                                 weighted_words(j, c * 4 + n_local, weights[j]), fx.Int32
                             )
                         )
-                    # Through one opaque copy: the 8 reads complete together, none sunk into its atomic's branch.
-                    reads = _opaque_copies(
-                        [
-                            Vec(
-                                lds_view(read_base + 2 * i * TRANSPOSE_PITCH, 1).load()
-                            )[0]
-                            for i in range_constexpr(8)
-                        ]
-                    )
+                    reads = [
+                        Vec(lds_view(read_base + 2 * i * TRANSPOSE_PITCH, 1).load())[0]
+                        for i in range_constexpr(8)
+                    ]
+                    # The 8 reads complete together here: none is sunk into, or waited for inside, its atomic's branch.
+                    rocdl.s_waitcnt(lgkmcnt=0)
                     for i in range_constexpr(8):
                         value = reads[i]
                         row_offset = row_offsets[i]
