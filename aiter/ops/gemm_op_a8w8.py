@@ -856,6 +856,10 @@ def gemm_a8w8_bpreshuffle_flydsl(
             )
 
     if kernel_name.startswith("flydsl_bpreshuffle_8w_"):
+        if Out.dtype != dtypes.bf16 and get_gfx() == "gfx950":
+            # The 8-wave kernel writes bf16 only. Another output dtype is CK's,
+            # as it was before the row was tuned to FlyDSL.
+            return gemm_a8w8_bpreshuffle_ck(XQ, WQ, x_scale, w_scale, Out)
         from .flydsl.gemm_a8w8_bpreshuffle_8wave import run_gemm_a8w8_bpreshuffle_8wave
 
         with _no_torch_function_mode():
