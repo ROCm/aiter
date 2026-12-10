@@ -120,6 +120,9 @@ from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
 from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
     main as bench_pa_decode_sparse_main,
 )
+from op_tests.op_benchmarks.triton.bench_pa_mqa_logits_mxfp4 import (
+    main as bench_pa_mqa_logits_mxfp4_main,
+)
 from op_tests.op_benchmarks.triton.bench_rmsnorm import main as bench_rmsnorm_main
 from op_tests.op_benchmarks.triton.bench_rope import main as bench_rope_main
 from op_tests.op_benchmarks.triton.bench_topk import main as bench_topk_main
@@ -171,6 +174,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
     "unified_attention": bench_unified_attention_main,
     "fp8_mqa_logits": bench_fp8_mqa_logits_main,
+    "pa_mqa_logits_mxfp4": bench_pa_mqa_logits_mxfp4_main,
     # Only the top-k of the scores of the compressed keys of the indexer.
     "topk_indexer": bench_topk_main,
 }
@@ -950,6 +954,32 @@ class Fp8MqaLogitsKernelHandler(IndexerLogitsKernelHandler):
         return _last_number(stdout, "fp8_mqa_logits")
 
 
+class PaMqaLogitsMxfp4KernelHandler(IndexerLogitsKernelHandler):
+    """Handler for the paged MXFP4 indexer logits (bench_pa_mqa_logits_mxfp4.py)."""
+
+    def build_args(self) -> str:
+        shape = self._shape
+        return (
+            f"--batch {self._batch_size} --q-len {self._q_len()} "
+            f"--kv-len {self._kv_len()} --heads {shape['num_heads_q']} "
+            f"--head-size {shape['head_dim']} --json"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        # The bench prints one JSON line. "uniq_tbs" is the unique bytes moved.
+        lines = [line for line in stdout.splitlines() if line.startswith("{")]
+        if not lines:
+            raise ValueError("The pa_mqa_logits_mxfp4 bench printed no JSON row")
+        row = json.loads(lines[-1])["rows"][-1]
+        if "err_msg" in row:
+            raise ValueError(f"The pa_mqa_logits_mxfp4 bench failed: {row['err_msg']}")
+        if self._metric == "time":
+            return float(row["us"]) * 1e-3  # us -> ms
+        if self._metric == "bandwidth":
+            return float(row["uniq_tbs"]) * 1e3  # TB/s -> GB/s
+        return float(row["tflops"])
+
+
 class MhcKernelHandler(KernelHandler):
     """Handler for DeepSeek-V4 manifold-constrained hyper-connections."""
 
@@ -1418,6 +1448,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "mla", MlaKernelHandler),
     (lambda k: k == "topk_indexer", TopkKernelHandler),
     (lambda k: k == "fp8_mqa_logits", Fp8MqaLogitsKernelHandler),
+    (lambda k: k == "pa_mqa_logits_mxfp4", PaMqaLogitsMxfp4KernelHandler),
     (lambda k: k == "mhc", MhcKernelHandler),
     (lambda k: k == "mhc_fused_post_pre", MhcFusedPostPreKernelHandler),
     (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
@@ -1641,6 +1672,10 @@ def run_benchmarks(
                     "Skipping mhc: throughput is not supported; "
                     "use --metric time or bandwidth."
                 )
+                continue
+
+            if kernel == "pa_mqa_logits_mxfp4" and arch_info.get_arch() != "gfx950":
+                print(f"{kernel} runs on gfx950 only. Skipping {kernel}.")
                 continue
 
             # gfx1250 runs the v4_a8w8 provider and gfx950 runs v4_a16w8.
