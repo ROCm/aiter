@@ -233,7 +233,7 @@ def counted_bytes(a):
     return a.tokens * (read + write)
 
 
-def main():
+def main(argv: list[str] | None = None) -> None:
     p = get_parser(kernel_name="DeepSeek-V4 fused KV compressor")
     p.add_argument(
         "--variant",
@@ -293,7 +293,7 @@ def main():
     ov.add_argument("--overlap", action="store_true", default=None)
     ov.add_argument("--no-overlap", dest="overlap", action="store_false")
 
-    a = p.parse_args()
+    a = p.parse_args(argv)
     for k, dflt in VARIANTS[a.variant].items():
         if getattr(a, k, None) is None:
             setattr(a, k, dflt)
