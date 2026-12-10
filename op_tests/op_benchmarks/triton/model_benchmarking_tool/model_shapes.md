@@ -30,13 +30,13 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 | `K`      | int    | Inner dimension K. |
 | `TP_dim` | string \| null | `"N"`, `"K"`, or `null`. |
 
-Every model lists its LM head GEMM (`N` = `vocab_size`, `K` = `hidden_size`,
-`TP_dim` = `"N"` for the vocab-parallel head) under `gemm_a16w16`, because
-checkpoints keep `lm_head` in BF16. It is the entry with the largest `N`.
+Every model lists its LM head GEMM under `gemm_a16w16`: `N` = `vocab_size`,
+`K` = `hidden_size`, `TP_dim` = `"N"`. Checkpoints keep `lm_head` in BF16. It
+is the entry with the largest `N`.
 
 DeepSeek-V4's `wq_a` and `wkv` are one fused GEMM (`wqkv_a`). It has
-N = `q_lora_rank` + `head_dim`. vLLM does this too. Do not list the two
-GEMMs again as separate shapes.
+N = `q_lora_rank` + `head_dim`. vLLM also fuses them. Do not list the two
+GEMMs as separate shapes.
 
 The DeepSeek-V4 compressor GEMM is BF16 (`gemm_a16w16`). N = 2 x `coff` x
 `head_dim`, where `coff` is 2 for compress ratio 4 and 1 otherwise. On ROCm,
@@ -53,10 +53,10 @@ but the bench writes BF16.
 | `K`      | int    | Dimension K. |
 | `TP_dim` | string \| null | `"B"`, `"N"`, `"K"`, or `"null"`. |
 
-DeepSeek-V4's grouped low-rank output projection (`wo_a`) is listed under
-`batched_gemm_a8w8` as a stand-in. vLLM, SGLang and ATOM run it as
-`batched_gemm_bf16` or as an FP8 mxscale batched GEMM, and neither is in
-`KERNEL_DICT` yet. Move the shapes to `batched_gemm_bf16` once it is wired.
+`wo_a` (the DeepSeek-V4 grouped output projection) uses `batched_gemm_a8w8`
+as a stand-in. vLLM, SGLang and ATOM run it as `batched_gemm_bf16` or an FP8
+mxscale batched GEMM. `KERNEL_DICT` has neither. Move the shapes to
+`batched_gemm_bf16` when it exists.
 
 ### MoE GEMM kernels (e.g. `moe_op_gemm_a8w8`, `moe_op_gemm_a8w8_blockscale`, `moe_op_gemm_a8w4`, `moe_op_gemm_a4w4`)
 
@@ -71,19 +71,18 @@ The tool skips a `moe_op_gemm_a4w4` or `moe_op_gemm_a8w4` shape that needs
 more device memory than the GPU has. Use a larger `--TP` for such shapes.
 
 Known issue: on gfx950, `moe_op_gemm_a4w4` for DeepSeek-V4.1-Flash at TP 8 and
-M = 4096 stops the process with a GPU memory access fault. This is the default
-run of `bench_models.py` (batch 1, seq 4096, TP 8). The fault is in the first
-GEMM kernel (`_moe_gemm_a4w4`, `BLOCK_M=64`, `BLOCK_N=512`), not in the tool.
-The same shape passes at M = 128, 256, 512, 1024 and 32768. DeepSeek-V4-Flash
-and DeepSeek-V4-Pro pass at M = 4096. Kimi-K3 was not run at M = 4096.
+M = 4096 stops the process with a GPU memory access fault. M = `batch_size` x
+`seq_len`. This is the default run (batch 1, seq 4096, TP 8). The fault is in
+the first GEMM kernel (`_moe_gemm_a4w4`, `BLOCK_M=64`, `BLOCK_N=512`), not in
+the tool. The shape passes at M = 128, 256, 512, 1024 and 32768.
+DeepSeek-V4-Flash and DeepSeek-V4-Pro pass at M = 4096. Kimi-K3 was not tested
+at M = 4096.
 
-A GPU fault ends the whole `bench_models.py` process. The tool writes the CSV
-only after every kernel has run, so a fault loses all results of that run.
-Until the kernel is fixed, exclude it, for example
-`--kernel '^(?!moe_op_gemm_a4w4$)'`, and run it alone with a different
-`--model`, `--TP` or `--seq_len` (M = `batch_size` x `seq_len`) to see which
-shapes pass. For a long sweep, split the run by `--model` or `--kernel` and
-use a separate `--output_file` for each part.
+A GPU fault ends the process. The tool writes the CSV after all kernels run,
+so the fault loses all results. Until the fix, exclude the kernel, for example
+`--kernel '^(?!moe_op_gemm_a4w4$)'`. To find the passing shapes, run it alone
+with other `--model`, `--TP` or `--seq_len` values. For a long sweep, split the
+run by `--model` or `--kernel`. Use one `--output_file` for each part.
 
 ### RMSNorm (`rmsnorm`)
 
@@ -206,8 +205,8 @@ the `time` and `bandwidth` metrics.
 
 Prefill uses `bench_chunk_kda.py`. Decode uses `bench_kda.py`. Both keys
 support the `time` and `bandwidth` metrics on gfx950 and gfx1250. The
-benchmarks report memory throughput, so the tool does not run them for the
-TFLOPS `throughput` metric.
+benchmarks report memory throughput, so the tool skips the TFLOPS
+`throughput` metric.
 
 Prefill uses `batch_size` and `seq_len`. Decode keeps a fixed-size recurrent
 state, so its cost does not depend on the context length. Decode uses
@@ -256,9 +255,9 @@ and head dimension 128 per GPU, with the interleaved (Qwen3-Next) QKVZ layout.
 The tool skips prefill shapes that do not match it after the TP split. For
 example, Qwen3.5-35B-A3B (16 key heads) runs only with `--TP 4`. The kernel
 also needs 1024 to 16384 tokens (`batch_size` x `seq_len`) and `batch_size`
-<= 64. The tool skips other (`batch_size`, `seq_len`) combinations and prints
-a `Skipping ... at batch_size=... seq_len=...` line for each. Decode needs
-`dv` = `dqk`.
+<= 64. The tool skips other combinations of `batch_size` and `seq_len`, and
+prints a `Skipping ... at batch_size=... seq_len=...` line for each. Decode
+needs `dv` = `dqk`.
 
 ## Example
 

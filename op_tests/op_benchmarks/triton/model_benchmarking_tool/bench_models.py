@@ -18,9 +18,8 @@ import pandas as pd
 import torch
 from triton.runtime.errors import OutOfResources
 
-# Import the constants from the submodule by its dotted path. Importing the module
-# object from the package (``from ...gated_delta_net import fused_gdn_prefill_qkvz``)
-# returns the function of the same name that the package ``__init__`` re-exports.
+# Import from the submodule path. The package re-exports a function with the
+# module name, so a package import returns the function.
 from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
     _HEAD_DIM as GDN_PREFILL_HEAD_DIM,
 )
@@ -154,7 +153,7 @@ ROPE_METRIC_NOTE = (
 
 MLA_METRIC_NOTE = "Note: MLA benchmark only reports time (ms)."
 
-# Decode kernels that use batch_size as token concurrency and take their
+# These decode kernels use batch_size as token concurrency. They take the
 # context or state size from the shape, so only the first seq_len runs.
 DECODE_ONLY_KERNELS = ("gated_delta_net_decode", "kda_attention_decode")
 
@@ -247,15 +246,15 @@ class KernelHandler(ABC):
         ...
 
     def unsupported_reason(self, shape: ShapeDict) -> str | None:
-        """Return why the bench can't run this TP-adjusted shape, or None."""
+        """Return why the bench cannot run this TP-adjusted shape, or None."""
         return None
 
     def iteration_unsupported_reason(self) -> str | None:
-        """Return why the bench can't run the current (shape, batch_size, seq_len).
+        """Return why the bench cannot run the current iteration, or None.
 
         Called after set_iteration(). Use it for limits that depend on the sweep
-        values, not on the shape alone (see unsupported_reason). The reason must
-        not contain the batch_size or seq_len: the caller prints them.
+        values (see unsupported_reason). The reason must not contain batch_size
+        or seq_len. The caller prints them.
         """
         return None
 
@@ -350,7 +349,7 @@ _MOE_TOTAL_RE = re.compile(
 
 
 # The a4w4 and a8w4 benches need about 20 bytes per element of the first
-# projection. Calibrated on a 288 GiB gfx950 device: Kimi-K2 Thinking runs.
+# projection. Measured on a 288 GiB gfx950: Kimi-K2 Thinking fits.
 # DeepSeek-V4-Pro and Kimi-K3 at TP=1 do not.
 MOE_FP32_INIT_KERNELS = ("moe_op_gemm_a4w4", "moe_op_gemm_a8w4")
 MOE_BENCH_BYTES_PER_WEIGHT = 20
@@ -373,7 +372,7 @@ class MoeKernelHandler(KernelHandler):
         if needed <= total:
             return None
         return (
-            f"needs about {needed / gib:.0f} GiB at TP={self._tp}, and the "
+            f"needs about {needed / gib:.0f} GiB at TP={self._tp}. The "
             f"device has {total / gib:.0f} GiB. Use a larger --TP"
         )
 
@@ -659,8 +658,8 @@ class SparseMqaKernelHandler(KernelHandler):
         dv = int(shape.get("dv", dqk))
         if hkv != 1 or dv != dqk:
             return (
-                "the sparse MQA bench runs one shared KV head with one head "
-                f"dimension; this shape has hkv={hkv}, dqk={dqk}, dv={dv}"
+                "the sparse MQA bench needs hkv=1 and dv=dqk; "
+                f"this shape has hkv={hkv}, dqk={dqk}, dv={dv}"
             )
         return None
 
@@ -779,8 +778,8 @@ class KdaAttentionKernelHandler(KernelHandler):
             )
         if dv != dqk:
             return (
-                "the KDA decode bench uses one head dimension for keys and "
-                f"values; this shape has dqk={dqk}, dv={dv}"
+                "the KDA decode bench needs dv=dqk; "
+                f"this shape has dqk={dqk}, dv={dv}"
             )
         return None
 
@@ -868,8 +867,8 @@ class AttnResKernelHandler(KernelHandler):
             "L": shape["L"],
             "attn_res_op": op,
         }
-        # Only the forward op has a layout. The fusion flags select different
-        # kernels, so keep them in the row to tell the variants apart.
+        # Only the forward op has a layout. Fusion flags select different
+        # kernels. Keep them in the row to tell the variants apart.
         if op == "fwd":
             row["layout"] = shape.get("layout", "packed")
         for field, _ in self._FUSION_FLAGS:
@@ -897,10 +896,7 @@ class GatedDeltaNetKernelHandler(KernelHandler):
         if self._kernel == "gated_delta_net_decode":
             if dv == dqk:
                 return None
-            return (
-                "the decode bench uses one head dimension for keys and values; "
-                f"this shape has dqk={dqk}, dv={dv}"
-            )
+            return f"the decode bench needs dv=dqk; this shape has dqk={dqk}, dv={dv}"
         supported = (
             GDN_PREFILL_K_HEADS,
             GDN_PREFILL_V_HEADS,
@@ -1183,8 +1179,7 @@ def call_function(
 def print_and_save_results(
     results: list[ResultRow], metric: str, output_file: str
 ) -> None:
-    # Every selected kernel can be skipped (unsupported arch, metric or shape).
-    # An empty frame has no Model column, so the report below would fail.
+    # Every kernel can be skipped. An empty frame has no Model column.
     if not results:
         print("\nNo results: every selected kernel or shape was skipped.")
         return
@@ -1348,8 +1343,8 @@ def run_benchmarks(
                             bench_result = call_function(bench_fn, handler)
                             results.append(handler.build_result_row(bench_result))
             finally:
-                # Once per (model, kernel), not per call: a collection and a
-                # cache flush after every shape slow a long sweep down.
+                # Once per (model, kernel). A flush after every call slows a
+                # long sweep.
                 handler.release()
                 release_gpu_memory()
     return results

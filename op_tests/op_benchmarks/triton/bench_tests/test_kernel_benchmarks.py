@@ -39,8 +39,8 @@ def get_benchmark_output(
 
 
 def _a8w8_parser() -> argparse.ArgumentParser:
-    """Same parser as bench_gemm_a8w8.parse_args(): it adds --gluon and --shuffle
-    on top of the common flags, and run_benchmark() reads both."""
+    """Same parser as bench_gemm_a8w8.parse_args(). It adds --gluon and --shuffle,
+    which run_benchmark() reads."""
     parser = add_argparse_ff(get_parser("A8W8 GEMM"))
     parser.add_argument("--gluon", action="store_true")
     parser.add_argument("--shuffle", action="store_true")
