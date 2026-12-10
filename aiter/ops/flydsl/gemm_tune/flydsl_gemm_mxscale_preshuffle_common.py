@@ -688,6 +688,14 @@ MXFP8_ROW_SCALES_W128X128 = (
     ("b_scale_block", "128x128"),
     ("b_scale_layout", "row"),
 )
+# gemm_a8w4_mxfp8's gfx950 scales: shuffle_scale'd ("mfma_tile") 1x32 on both
+# operands, the only scales a non-a8w8 combo reads.
+A8W4_MFMA_TILE_SCALES = (
+    ("a_scale_block", "1x32"),
+    ("a_scale_layout", "mfma_tile"),
+    ("b_scale_block", "1x32"),
+    ("b_scale_layout", "mfma_tile"),
+)
 # gemm_a8w8_mxfp8_bpreshuffle's w_scale block -> its kernels' scales (the
 # x_scale block goes with it: 1x128 for 128x128, else 1x32).
 MXFP8_ROW_SCALES_BY_W_SCALE_BLOCK = {

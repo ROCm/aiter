@@ -286,6 +286,23 @@ def _a4w4_mxscale_bpreshuffle(job: dict) -> None:
     )
 
 
+def _a8w4_mxscale_bpreshuffle(job: dict) -> None:
+    """gfx950 a8w4: row-major fp8 A, preshuffled fp4 B, shuffle_scale'd 1x32
+    e8m0 scales (rows padded to 256, K // 32 to 8)."""
+    from aiter.ops.gemm_op_a8w4 import gemm_a8w4_mxfp8
+    from aiter.utility import dtypes
+
+    m, n, k = job["m"], job["n"], job["k"]
+    sc_cols = -(-k // 256) * 8
+    gemm_a8w4_mxfp8(
+        _empty(m, k, dtype=dtypes.fp8),
+        _empty(n, k // 2, dtype=dtypes.fp4x2),
+        _empty(-(-m // 256) * 256, sc_cols, dtype=dtypes.fp8_e8m0),
+        _empty(-(-n // 256) * 256, sc_cols, dtype=dtypes.fp8_e8m0),
+        a_preshuffle=False,
+    )
+
+
 def _a4w4_blockscale(job: dict) -> None:
     """Preshuffled MXFP4 weights and shuffled per-1x32 scales padded to 256 rows."""
     from aiter.ops.gemm_op_a4w4 import gemm_a4w4
@@ -382,6 +399,12 @@ TABLES = (
         ("gfx", "cu_num", "N", "K"),
         _a4w4_mxscale_bpreshuffle,
         all_rows=True,
+    ),
+    Table(
+        "a8w4_mxscale_bpreshuffle_tuned_gemm",
+        "AITER_CONFIG_GEMM_A8W4_MXSCALE_BPRESHUFFLE",
+        ("gfx", "cu_num", "N", "K"),
+        _a8w4_mxscale_bpreshuffle,
     ),
 )
 _TABLES = {table.name: table for table in TABLES}
