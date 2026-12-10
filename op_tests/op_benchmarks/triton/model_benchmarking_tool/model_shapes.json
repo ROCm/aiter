@@ -1960,48 +1960,6 @@
                 "TP_dim": "N"
             }
         ],
-        "batched_gemm_a16wfp4": [
-            {
-                "B": 96,
-                "N": 512,
-                "K": 128,
-                "TP_dim": "B"
-            },
-            {
-                "B": 96,
-                "N": 128,
-                "K": 512,
-                "TP_dim": "B"
-            }
-        ],
-        "batched_gemm_a8w8": [
-            {
-                "B": 96,
-                "N": 512,
-                "K": 128,
-                "TP_dim": "B"
-            },
-            {
-                "B": 96,
-                "N": 128,
-                "K": 512,
-                "TP_dim": "B"
-            }
-        ],
-        "batched_gemm_afp4wfp4": [
-            {
-                "B": 96,
-                "N": 512,
-                "K": 128,
-                "TP_dim": "B"
-            },
-            {
-                "B": 96,
-                "N": 128,
-                "K": 512,
-                "TP_dim": "B"
-            }
-        ],
         "moe_op_gemm_a8w4": [
             {
                 "E": 896,
@@ -2069,6 +2027,60 @@
                 "D": 7168,
                 "L": 9,
                 "op": "gate"
+            }
+        ],
+        "batched_gemm_bf16": [
+            {
+                "B": 96,
+                "N": 512,
+                "K": 128,
+                "TP_dim": "B"
+            },
+            {
+                "B": 96,
+                "N": 128,
+                "K": 512,
+                "TP_dim": "B"
+            }
+        ],
+        "fused_rms_gated_mxfp4_quant": [
+            {
+                "num_heads": 96,
+                "head_dim": 128,
+                "activation": "sigmoid"
+            }
+        ],
+        "causal_conv1d_prefill": [
+            {
+                "k_dim": 12288,
+                "v_dim": 12288
+            }
+        ],
+        "moe_routing": [
+            {
+                "N": 896,
+                "topk": 16,
+                "score_mode": "sigmoid",
+                "bias": true,
+                "renorm": true,
+                "routed_scaling_factor": 1.0,
+                "dtype": "fp32"
+            }
+        ],
+        "moe_situ_epilogue": [
+            {
+                "comment": "SiTU epilogue of the latent MoE, shared expert 2 x 3072",
+                "shared_intermediate_size": 6144,
+                "num_experts": 896,
+                "routed_latent_size": 3584
+            }
+        ],
+        "fused_sigmoid_mul": [
+            {
+                "comment": "MLA output gate. The gate is a slice of the merged q_a, kv_a and gate row (2112 = 1536 + 576 columns before it)",
+                "num_heads": 96,
+                "head_dim": 128,
+                "row_prefix": 2112
             }
         ]
     },
