@@ -2398,7 +2398,7 @@ def _lone_tail_kv_splits(
 ) -> int:
     """Key ranges for a last, partial query tile run apart under kv_splits="auto", or 1.
 
-    When the whole 256-row tiles fill whole rounds of the CUs, the partial tile adds a round of
+    When the whole 256-row tiles cover at least one round of the CUs, the partial tile adds a round of
     its own: a few work-groups walk every key while the rest of the GPU idles ([1, 65664, 3] on
     256 CUs: 768 work-groups, then 3). Splitting every tile shrinks that round only in
     proportion. Running the whole tiles in one launch and the tail rows in a second, their keys
@@ -3001,9 +3001,9 @@ def mha_v4(
     and merged by their LSE, for grids too small to fill the GPU: a short sequence with few
     heads. ``"auto"`` picks the count with mha_v4_kv_splits() and falls back to 1 wherever
     splitting is unsupported. At batch 1 without ``return_lse``, where the whole 256-row query
-    tiles fill whole rounds of the CUs and a last partial tile would run a round alone, it may
-    instead run the whole tiles unsplit and only the tail rows over key ranges, in a second
-    launch. Operands are quantized once, before the split, so per-tensor
+    tiles cover at least one round of the CUs and a last partial tile would run a round alone, it may
+    instead, where the cost model prefers it, run the whole tiles unsplit and only the tail rows
+    over key ranges, in a second launch. Operands are quantized once, before the split, so per-tensor
     scales stay global. For BF16, BF16/FP8, INT8/FP8 and FP8/FP8 operands whose dense row
     exports the LSE (every row on gfx942 and gfx950), without ``block_mask`` or ``seqlens_k``.
     The ranges are

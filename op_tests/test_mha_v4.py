@@ -1700,9 +1700,9 @@ def test_mha_v4_kv_splits_auto_shrinks_a_partial_last_round():
 
 
 def test_mha_v4_kv_splits_auto_runs_a_lone_tail_tile_apart():
-    """When the whole query tiles fill whole rounds, auto runs the tail rows apart over key
-    ranges; where the whole tiles leave room in their last round, or past batch 1, it keeps
-    mha_v4_kv_splits()'s split of the whole grid.
+    """When the whole query tiles cover at least one round, auto runs the tail rows apart over key
+    ranges where the cost model prefers it; where the whole tiles leave room in their last round,
+    or past batch 1, it keeps mha_v4_kv_splits()'s split of the whole grid.
     """
 
     def ranges(batch, rows, heads, q_format=AttentionFormat.BF16):
