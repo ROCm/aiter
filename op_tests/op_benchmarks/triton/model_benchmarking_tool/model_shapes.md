@@ -49,6 +49,15 @@ and FP8 weights with 32x32 scales (DeepSeek-V4.1). It outputs BF16. It needs
 the TN layout and a K that is a multiple of 32 after the TP split. DeepSeek-V4
 Flash and Pro have 128x128 weight scales, so they use `gemm_a8w8_blockscale`.
 
+The DeepSeek-V4.1-Flash entry also lists the Engram `wkv` GEMM
+(N = 25600, K = 6144) and the DSpark draft shapes: `main_proj` (N = 5120,
+K = 15360), the draft router (N = 128), the Markov head (N = 129280, K = 256),
+the 128-expert top-3 draft MoE, and the draft sparse MQA block (`extra_len` 5).
+It leaves out the Engram embed and gate (no kernel), the DSpark confidence head
+(N = 1) and the vision encoder. The MTP projections (`mtp_e_proj`, `mtp_h_proj`
+of DeepSeek-V4-Flash and -Pro, `mtp.fc` of Qwen3.5) are ordinary GEMM shapes in
+their model entries.
+
 ### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`, `batched_gemm_bf16`)
 
 | Field     | Type   | Description |
