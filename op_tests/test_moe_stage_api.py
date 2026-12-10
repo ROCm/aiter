@@ -747,8 +747,21 @@ def test_mxmoe_v2_metadata_supports_overrides():
     assert supported(M3_G2.replace("_reduce_", "_atomic_"))
     assert not supported(M3_G2.replace("_reduce_persist", "_scatter"))
     assert not supported("flydsl_mxmoe_g2_a4w4_128x256x256")  # native GEMM2
-    # BM 16 with an FP4 intermediate: GEMM1 sorts the routes itself.
+    # BM 16: moe_sorting's fused aux sort, whose order varies between prepares.
     metadata = _make_mxfp4_metadata(M3_G1_BM16, M3_G2_BM16, "separated", 0)
+    assert not supports_stage2_overrides(metadata)
+
+
+def test_mxmoe_v2_overrides_follow_the_aux_sort_rule(monkeypatch):
+    """The refusal is the aux sort's own rule (``_aux_uses_opus``), not a block
+    size: a sort block it sent to the fused sort, whose order varies between
+    prepares, would take no overrides at BM 128 too."""
+    import aiter.fused_moe as fm
+    from aiter.moev2.segments.mxmoe import _make_mxfp4_metadata
+
+    metadata = _make_mxfp4_metadata(M3_G1, M3_G2, "separated", 0)
+    assert supports_stage2_overrides(metadata)
+    monkeypatch.setattr(fm, "_aux_uses_opus", lambda output_aux, block_size: False)
     assert not supports_stage2_overrides(metadata)
 
 

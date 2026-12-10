@@ -2649,21 +2649,16 @@ def _scaled_dim(dim: int, cols: int, ref_cols: int) -> int:
     return dim * cols // ref_cols
 
 
-def _mxmoe_sort_block_m(stage2: Callable, block_m: int | None) -> int:
-    """The block an MXMOE stage2's routes are sorted in: its v2 GEMM2's
-    ``_sbm``, else the call's ``block_m``, which the wrapper then sorts with."""
-    cfg = parse_flydsl_v2_gemm2_kernel(stage2.keywords["kernelName2"])
-    return int(cfg["sort_block_m"] or block_m or 0)
-
-
 def _mxmoe_sort_order_varies(stage2: Callable, block_m: int | None) -> bool:
     """Whether an MXMOE stage2's routes can come sorted in another order from
     one prepare to the next. Its rows are sorted by ``moe_sorting`` before
-    GEMM1; in blocks of 16 that can be the fused aux sort
-    (``_adaptive_moe_sort``, taken while the routed rows are few for the
-    experts, ``_aux_uses_opus``), whose order is not fixed, where the Opus
-    sort's is. (Every "mxmoe_v2" stage2 has an FP4 intermediate.)"""
-    return _mxmoe_sort_block_m(stage2, block_m) == 16
+    GEMM1, with the Opus aux sort, whose order is fixed, or the fused one
+    (``_adaptive_moe_sort``), whose order is not: whatever ``_aux_uses_opus``
+    does not send to Opus for the sort block (the GEMM2's ``_sbm``, else the
+    call's ``block_m``). Without a token count that is a block of 16. (Every
+    "mxmoe_v2" stage2 has an FP4 intermediate.)"""
+    sort_block_m = _mxmoe_gemm2_sort_block_m(stage2.keywords["kernelName2"], block_m)
+    return not _aux_uses_opus(AUX_SORT_OPUS, sort_block_m)
 
 
 def _mxmoe_a2_scale_shape(
@@ -2676,7 +2671,7 @@ def _mxmoe_a2_scale_shape(
     if _stage2_override_kind(stage2) != "mxmoe_v2" or inputs.a2_scale is None:
         return None
     kernel_name2 = stage2.keywords["kernelName2"]
-    block_m = _mxmoe_sort_block_m(stage2, inputs._kwargs.get("block_m"))
+    block_m = _mxmoe_gemm2_sort_block_m(kernel_name2, inputs._kwargs.get("block_m"))
     if not block_m:
         return None
     out_dtype = "fp8" if inputs.a2.dtype == dtypes.fp8 else "fp4"
@@ -2929,6 +2924,9 @@ def fused_moe_run_stage2(
       scales join band by band only where each rank's scale groups are a
       multiple of 8 (256 intermediate columns); else drop each rank's pad
       groups first (unshuffle, join, ``aiter.ops.shuffle.shuffle_scale``).
+      Its check is of the shape only: a band-by-band join that happens to have
+      the gathered width's columns (5 to 7 scale groups a rank at TP2) passes
+      with its pad groups misplaced.
 
     Replacing operands must be contiguous, on the same device, of the same
     dtype, with matching K for ``w2`` and ``a2``, E8M0 scales with enough
