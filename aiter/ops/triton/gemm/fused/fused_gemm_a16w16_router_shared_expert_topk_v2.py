@@ -57,6 +57,7 @@ _EARLY_RSTD = os.environ.get("AITER_ROUTER_SHARED_V2_EARLY_RSTD", "0") == "1"
 _CNT_SPLIT = int(os.environ.get("AITER_ROUTER_SHARED_V2_CNT_SPLIT", "1"))
 _ROWS = tuple(int(v) for v in os.environ.get("AITER_ROUTER_SHARED_V2_ROWS", "8,8").split(","))
 _SCHED = int(os.environ.get("AITER_ROUTER_SHARED_V2_SCHED", "0"))
+_WIDE_OPT = os.environ.get("AITER_ROUTER_SHARED_V2_WIDE_OPT", "0") == "1"
 _FWS: dict = {}
 _LSC: dict = {}
 _PLANS: dict = {}
@@ -93,7 +94,11 @@ def _plan(M, nr, ngu, nd, num_cus):
     n_ru = n_r * mb if wide else n_r  # router units (wide: one a router-row slice and M block)
     n_gu = ngu // rows_g * (2 if wide else 1)  # gate/up programs
     n_d = nd // bn2
-    rpt0 = _RPT_WIDE if wide else (2 if (sched == 2 and M == 4) else _RPT.get(M, _DEFAULT_RPT))
+    rpt0 = (
+        (2 if (_WIDE_OPT and M <= 32) else _RPT_WIDE)
+        if wide
+        else (2 if (sched == 2 and M == 4) else _RPT.get(M, _DEFAULT_RPT))
+    )
     for rpt in (rpt0, 2, 4, 8):
         if rpt < rpt0:
             continue
@@ -130,8 +135,8 @@ def _plan(M, nr, ngu, nd, num_cus):
         meta["CNT_SPLIT"] = _CNT_SPLIT
     if _EARLY_RSTD and not wide:
         meta["EARLY_RSTD"] = 1
-    if _XCD_RANKS and not wide:
-        # (narrow only: the wide variant with the remap lost masked_m entries at 32 rows, cause not found)
+    if _XCD_RANKS and ((not wide) or (_WIDE_OPT and not (M == 32 and rpt == 4))):
+        # narrow always; wide under AITER_ROUTER_SHARED_V2_WIDE_OPT=1 (M=32 uses RPT=2, avoiding M=32/RPT=4 codegen bug)
         meta["XCD_RANKS"] = _XCD_RANKS
     if sched > 0:
         meta["SCHED"] = sched
