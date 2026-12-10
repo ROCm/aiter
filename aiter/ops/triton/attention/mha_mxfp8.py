@@ -12,6 +12,39 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 
+def _match_dispatch_rule(
+    rule: dict,
+    mode: str,
+    base_config: dict,
+    seqlen_q: int,
+    seqlen_k: int,
+    batch: int | None,
+    num_q_heads: int | None,
+    head_dim: int | None,
+) -> bool:
+    if rule.get("mode") != mode:
+        return False
+    if "head_dim" in rule and head_dim != rule["head_dim"]:
+        return False
+    if "min_seqlen_k" in rule and seqlen_k < rule["min_seqlen_k"]:
+        return False
+    if "max_seqlen_k" in rule and seqlen_k > rule["max_seqlen_k"]:
+        return False
+    if (
+        "unaligned_seqlen_k_mod" in rule
+        and seqlen_k % rule["unaligned_seqlen_k_mod"] == 0
+    ):
+        return False
+    if "min_programs" in rule:
+        if batch is None or num_q_heads is None:
+            return False
+        block_m = rule["config"].get("BLOCK_M", base_config["BLOCK_M"])
+        programs = batch * num_q_heads * triton.cdiv(seqlen_q, block_m)
+        if programs < rule["min_programs"]:
+            return False
+    return True
+
+
 def get_mha_fwd_config(
     seqlen_q,
     seqlen_k,
@@ -27,16 +60,15 @@ def get_mha_fwd_config(
     configs = load_config_json(f"{cfg_dir}/mxfp8.json")
     if causal:
         key = "causal_unequal_seqs" if seqlen_q < seqlen_k else "causal"
-        shapes = "causal_shapes"
     else:
         key = "default"
-        shapes = "noncausal_shapes"
-    shape_key = (
-        f"B={batch}-HQ={num_q_heads}-HK={num_k_heads}"
-        f"-SQ={seqlen_q}-SK={seqlen_k}-D={head_dim}"
-    )
     config = dict(configs[key])
-    config.update(configs.get(shapes, {}).get(shape_key, {}))
+    for rule in configs.get("dispatch", ()):
+        if _match_dispatch_rule(
+            rule, key, config, seqlen_q, seqlen_k, batch, num_q_heads, head_dim
+        ):
+            config.update(rule["config"])
+            break
     block_n = config["BLOCK_N"]
     if not _HAS_SCHED_BARRIER or seqlen_k % block_n or "USE_N_FIRST_SCHEDULE" in config:
         return config

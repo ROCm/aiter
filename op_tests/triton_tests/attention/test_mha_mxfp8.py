@@ -207,18 +207,20 @@ def test_mha_mxfp8_exceptional_scale(sq, sk, causal, sm_scale, scores):
     torch.testing.assert_close(out.float(), o_ref, atol=0.02, rtol=0.02)
 
 
-def test_mha_mxfp8_batched_causal():
+@pytest.mark.parametrize("seqlen", [4096, 8192])
+def test_mha_mxfp8_batched_causal(seqlen):
     if get_arch() != "gfx1250":
         pytest.skip("Only supported on gfx1250")
     torch.manual_seed(0)
-    shape = (32, 8, 8192, 128)
+    shape = (32, 8, seqlen, 128)
     q_ref, q, qs = init_qkv(shape, -1)
     k_ref, k, ks = init_qkv(shape, -1)
     v_ref, v, vs = init_qkv(shape, -2)
     out = mha_fwd(q, k, v, qs, ks, vs, causal=True)
     assert torch.isfinite(out).all()
 
-    # Check both sides of every query tile boundary, including the final drain.
+    # Check both sides of every query tile boundary, including the final drain
+    # and the CAUSAL_BATCH_CHUNK=4 mapping at S=4096.
     starts = torch.arange(0, shape[2], 128, device="cuda")
     rows = torch.cat((starts, starts + 127)).sort().values
     scores = q_ref.index_select(2, rows) @ k_ref.transpose(-2, -1)
@@ -229,3 +231,29 @@ def test_mha_mxfp8_batched_causal():
     torch.testing.assert_close(
         out.index_select(2, rows).float(), ref, atol=0.02, rtol=0.02
     )
+
+
+@pytest.mark.parametrize(
+    "b, hq, hk, seqlen",
+    [
+        (1, 2, 2, 512),
+        (4, 32, 8, 2048),
+    ],
+)
+def test_mha_mxfp8_causal_masked_nan(b, hq, hk, seqlen):
+    """A NaN in a masked future key must not contaminate earlier query rows."""
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("Only supported on gfx1250")
+    torch.manual_seed(0)
+    _, q, qs = init_qkv((b, hq, seqlen, 128), -1)
+    _, k, ks = init_qkv((b, hk, seqlen, 128), -1)
+    _, v, vs = init_qkv((b, hk, seqlen, 128), -2)
+    out_clean = mha_fwd(q, k, v, qs, ks, vs, causal=True)
+
+    k_nan = k.clone()
+    k_nan[:, :, 1, :] = float("nan")
+    out_nan = mha_fwd(q, k_nan, v, qs, ks, vs, causal=True)
+
+    assert torch.isfinite(out_nan[:, :, 0]).all()
+    assert torch.equal(out_nan[:, :, 0], out_clean[:, :, 0])
+    assert torch.isnan(out_nan[:, :, 1]).any()

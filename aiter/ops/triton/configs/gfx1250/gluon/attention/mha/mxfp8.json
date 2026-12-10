@@ -6,6 +6,73 @@
         "NUM_BUFFERS": 2,
         "num_warps": 4
     },
+    "causal_unequal_seqs": {
+        "USE_SHORT_SEQ_WARP_STAGES": true,
+        "BLOCK_M": 128,
+        "BLOCK_N": 256,
+        "NUM_BUFFERS": 2,
+        "num_warps": 4
+    },
+    "causal": {
+        "USE_SHORT_SEQ_WARP_STAGES": true,
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "NUM_BUFFERS": 2,
+        "num_warps": 4
+    },
+    "dispatch": [
+        {
+            "mode": "causal",
+            "head_dim": 128,
+            "min_seqlen_k": 1024,
+            "min_programs": 384,
+            "config": {
+                "BLOCK_M": 256,
+                "BLOCK_N": 128,
+                "NUM_BUFFERS": 3,
+                "num_warps": 4
+            }
+        },
+        {
+            "mode": "default",
+            "head_dim": 64,
+            "min_seqlen_k": 128,
+            "max_seqlen_k": 256,
+            "min_programs": 256,
+            "config": {
+                "USE_SHORT_SEQ_WARP_STAGES": false
+            }
+        },
+        {
+            "mode": "default",
+            "head_dim": 128,
+            "max_seqlen_k": 256,
+            "unaligned_seqlen_k_mod": 16,
+            "min_programs": 256,
+            "config": {
+                "USE_SHORT_SEQ_WARP_STAGES": false
+            }
+        },
+        {
+            "mode": "causal",
+            "head_dim": 64,
+            "min_seqlen_k": 129,
+            "max_seqlen_k": 256,
+            "min_programs": 256,
+            "config": {
+                "USE_SHORT_SEQ_WARP_STAGES": false
+            }
+        },
+        {
+            "mode": "causal",
+            "head_dim": 128,
+            "max_seqlen_k": 256,
+            "min_programs": 256,
+            "config": {
+                "USE_SHORT_SEQ_WARP_STAGES": false
+            }
+        }
+    ],
     "n_first_schedule": {
         "default-M=256-N=128-BUF=2-W=4": {
             "min_kv_tiles": {"96": 16, "128": 8}
@@ -17,92 +84,5 @@
             "min_kv_tiles": {"128": 3},
             "max_mean_visible_kv_tiles": 48
         }
-    },
-    "noncausal_shapes": {
-        "B=32-HQ=8-HK=8-SQ=128-SK=128-D=64": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        },
-        "B=32-HQ=8-HK=8-SQ=192-SK=192-D=64": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        },
-        "B=32-HQ=8-HK=8-SQ=256-SK=256-D=64": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        },
-        "B=32-HQ=8-HK=8-SQ=100-SK=100-D=128": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        },
-        "B=32-HQ=8-HK=8-SQ=200-SK=200-D=128": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        }
-    },
-    "causal_unequal_seqs": {
-        "USE_SHORT_SEQ_WARP_STAGES": true,
-        "BLOCK_M": 128,
-        "BLOCK_N": 256,
-        "NUM_BUFFERS": 2,
-        "num_warps": 4
-    },
-    "causal_shapes": {
-        "B=1-HQ=32-HK=32-SQ=4096-SK=4096-D=128": {
-            "BLOCK_M": 256,
-            "BLOCK_N": 128,
-            "NUM_BUFFERS": 3,
-            "num_warps": 4
-        },
-        "B=1-HQ=32-HK=32-SQ=8192-SK=8192-D=128": {
-            "BLOCK_M": 256,
-            "BLOCK_N": 128,
-            "NUM_BUFFERS": 3,
-            "num_warps": 4
-        },
-        "B=1-HQ=32-HK=32-SQ=16384-SK=16384-D=128": {
-            "BLOCK_M": 256,
-            "BLOCK_N": 128,
-            "NUM_BUFFERS": 3,
-            "num_warps": 4
-        },
-        "B=32-HQ=8-HK=8-SQ=4096-SK=4096-D=128": {
-            "BLOCK_M": 256,
-            "BLOCK_N": 128,
-            "NUM_BUFFERS": 3,
-            "num_warps": 4
-        },
-        "B=32-HQ=8-HK=8-SQ=8192-SK=8192-D=128": {
-            "BLOCK_M": 256,
-            "BLOCK_N": 128,
-            "NUM_BUFFERS": 3,
-            "num_warps": 4
-        },
-        "B=32-HQ=8-HK=8-SQ=16384-SK=16384-D=128": {
-            "BLOCK_M": 256,
-            "BLOCK_N": 128,
-            "NUM_BUFFERS": 3,
-            "num_warps": 4
-        },
-        "B=32-HQ=8-HK=8-SQ=192-SK=192-D=64": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        },
-        "B=32-HQ=8-HK=8-SQ=256-SK=256-D=64": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        },
-        "B=32-HQ=8-HK=8-SQ=100-SK=100-D=128": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        },
-        "B=32-HQ=8-HK=8-SQ=128-SK=128-D=128": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        },
-        "B=32-HQ=8-HK=8-SQ=200-SK=200-D=128": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        },
-        "B=32-HQ=8-HK=8-SQ=256-SK=256-D=128": {
-            "USE_SHORT_SEQ_WARP_STAGES": false
-        }
-    },
-    "causal": {
-        "USE_SHORT_SEQ_WARP_STAGES": true,
-        "BLOCK_M": 128,
-        "BLOCK_N": 128,
-        "NUM_BUFFERS": 2,
-        "num_warps": 4
     }
 }

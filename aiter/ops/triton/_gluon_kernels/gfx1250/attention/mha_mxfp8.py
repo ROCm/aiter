@@ -28,11 +28,6 @@ def fast_maximum(a, b):
     return gl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
 
 
-@gluon.jit
-def fast_minimum(a, b):
-    return gl.minimum(a, b, propagate_nan=tl.PropagateNan.ALL)
-
-
 @gluon.constexpr_function
 def _scale_split(sm_scale):
     # Returns the Q sign and a positive log2 scale. FP32 rounds a scale with
@@ -239,8 +234,10 @@ def apply_mask(
         cols = cols.to(gl.float32) * 8.0
         # 8 * (row - col) + 4 is >= 4 if visible and <= -4 if future. Clamped
         # to 1, the FMA overflows to +inf (2 * FLT_MAX) or -inf (<= -3 * FLT_MAX).
+        # Adding 0.0 lets LLVM prove qk is never sNaN, avoiding scalar v_max_num
+        # canonicalization while IEEE minNum replaces masked NaNs with -inf.
         diff = gl.minimum(rows[:, None] - cols[None, :], 1.0)
-        qk = fast_minimum(qk, gl.fma(diff, FLT_MAX, FLT_MAX))
+        qk = gl.minimum(qk + 0.0, gl.fma(diff, FLT_MAX, FLT_MAX))
     else:
         mask = offs_n[None, :] < SEQLEN_K
         qk = tl.where(mask, qk, float("-inf"))
