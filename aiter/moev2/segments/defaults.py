@@ -67,17 +67,6 @@ def get_ksplit(token, topk, expert, inter_dim, model_dim, quant_type=None):
     if token * topk > expert:
         return 0
     cu_num = get_cu_num()
-    # gfx942 (304 CU) per_1x128: split-K stage 1 is slower than the fused non-split
-    # kernel once a second token is padded in (workspace memset and a separate
-    # silu_and_mul); only the single-token bucket still gains from it. Measured on
-    # 304 CUs only, so other CU counts keep the tile-count heuristic.
-    if (
-        quant_type == QuantType.per_1x128
-        and token >= 2
-        and cu_num == 304
-        and get_gfx_runtime() == "gfx942"
-    ):
-        return 0
     tileN = 128
 
     tgM = token * topk  # decode tile num
@@ -92,5 +81,21 @@ def get_ksplit(token, topk, expert, inter_dim, model_dim, quant_type=None):
     # at least split = 2
     for i in reversed(range(2, split_max + 1)):
         if (model_dim % i == 0) and ((model_dim // i) % tilek == 0):
+            # gfx942 (304 CU) per_1x128, model_dim <= 4096: from two padded tokens,
+            # a split of 2-4 is slower than the fused non-split kernel (workspace
+            # memset and a separate silu_and_mul). Larger splits, which shapes with
+            # few N tiles get (small inter_dim, e.g. TP8 shards), are kept: split 8
+            # still won there. At model_dim 7168 split 4 still won, so larger
+            # model_dim keeps the heuristic. Measured on 304 CUs only, so other CU
+            # counts keep it too.
+            if (
+                i <= 4
+                and model_dim <= 4096
+                and quant_type == QuantType.per_1x128
+                and token >= 2
+                and cu_num == 304
+                and get_gfx_runtime() == "gfx942"
+            ):
+                return 0
             return i
     return 0

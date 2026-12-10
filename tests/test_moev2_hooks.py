@@ -88,6 +88,7 @@ def test_clear_cache_recomputes_the_default_parameters(monkeypatch):
         ("gfx942", 304, 1, 8),
         ("gfx942", 304, 2, 0),
         ("gfx942", 304, 4, 0),
+        ("gfx942", 304, 8, 0),
         ("gfx942", 80, 2, 2),
         ("gfx950", 304, 2, 4),
     ],
@@ -103,6 +104,14 @@ def test_block_scale_default_ksplit_by_arch(monkeypatch, gfx, cu, token, expecte
     try:
         got = defaults.default_ksplit(QuantType.per_1x128, token, 8, 256, 512, 2048)
         assert got == expected
+        # inter_dim 128 (one N tile): a split of 8 is kept, also on gfx942
+        assert defaults.default_ksplit(QuantType.per_1x128, 2, 8, 256, 128, 2048) == (
+            8 if cu == 304 else 4
+        )
+        # model_dim 7168 keeps the heuristic (split 4 at 304 CUs, 2 at 80)
+        assert defaults.default_ksplit(QuantType.per_1x128, 4, 8, 256, 256, 7168) == (
+            4 if cu == 304 else 2
+        )
         # the MXFP4 scale type keeps the tile-count heuristic on every arch
         assert defaults.default_ksplit(QuantType.per_1x32, 2, 8, 256, 512, 2048) == (
             4 if cu == 304 else 2
