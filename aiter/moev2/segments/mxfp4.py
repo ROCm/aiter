@@ -1,0 +1,758 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Segments of the MXFP4 (`per_1x32` fp4) FlyDSL kernels: FlyDSL 2-stage and MXMOE.
+
+Which buffers a stage writes depends on its kernel name (a fused fp4 output, the v2
+sorted layout of a layout GEMM2, the MXMOE layout), so each kind is its own segment and
+the boundary check keeps the legacy pairings: a FlyDSL stage 1 is followed by
+`quant.inter` (`flydsl.gemm1`) or writes the fp4 intermediate itself
+(`flydsl.gemm1_q`, `flydsl.gemm1_layout`); a layout GEMM2 with the scatter epilog and
+MXMOE read the auxiliary sort (`sort.aux`).
+
+NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
+Please do not modify this code without coordinating with the moev2 owners (@qli88). See
+aiter/moev2/README.md.
+"""
+
+import functools
+
+import aiter
+from aiter import ActivationType, QuantType, dtypes
+from aiter.ops.flydsl.moe_common import GateMode, get_flydsl_activation_name
+from aiter.ops.flydsl.mxfp4_kname import (
+    _is_mxfp4_kname,
+    _parse_mxfp4_g1_kname,
+    native_scale_layout_for,
+    parse_flydsl_v2_gemm2_kernel,
+)
+
+from ..dispatch import kernel_names, overrides
+from ..dispatch.buf import Buf
+from ..dispatch.ops import Op
+from ..problem import ScaleSpec, scale_spec
+from .base import Cap, DefaultKernels, RowRejection, Segment, UntunedFallback
+from .defaults import BLOCK_SIZE_M
+from .flydsl import (
+    _flydsl_stage1_wrapper,
+    _flydsl_stage2_wrapper,
+    _flydsl_v2_stage2_wrapper,
+)
+from .mxmoe import (
+    _is_inline_sort_cfg,
+    _is_mxfp4_inline_sort,
+    _make_mxfp4_metadata,
+    _mxfp4_a4w4_stage1_fw,
+    _mxfp4_a4w4_stage2_fw,
+    _mxmoe_gemm2_sort_block_m,
+)
+from .sort import AUX_SORT_OPUS
+
+
+def mxfp4():
+    """fp4 values with one E8M0 scale per 32 (`QuantType.per_1x32`)."""
+    return scale_spec(QuantType.per_1x32, dtypes.fp4x2)
+
+
+def a16w4():
+    """bf16 activations into MXFP4 weights: not quantized, `bf16/1x32` as `scale_spec`
+    gives it."""
+    return scale_spec(QuantType.per_1x32, dtypes.bf16)
+
+
+def mxfp8():
+    """fp8 values with one E8M0 scale per 32 (`QuantType.per_1x32`)."""
+    return scale_spec(QuantType.per_1x32, dtypes.fp8)
+
+
+A16W4_ARCHS = frozenset({"gfx942", "gfx950"})
+
+
+def wi4():
+    """int4 weights with one bf16 scale per 32 (`QuantType.per_1x32`, a16wi4)."""
+    return scale_spec(QuantType.per_1x32, dtypes.i4x2)
+
+
+def a4w4_caps(pads=False):
+    """`pads`: the kernels take the hidden/intermediate padding (FlyDSL does, MXMOE
+    does not)."""
+    return (
+        Cap(
+            arch=frozenset({"gfx950"}),
+            act_in=frozenset({mxfp4()}),
+            w1=frozenset({mxfp4()}),
+            w2=frozenset({mxfp4()}),
+            out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+            activation=frozenset({"silu", "gelu", "swiglu", "situv2"}),
+            gate_mode=frozenset({"separated"}),
+            g1u1=frozenset({True}),
+            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            pads=pads,
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+        ),
+    )
+
+
+def a8w4_caps(pads=False):
+    """mxfp8 activations into MXFP4 weights. The FlyDSL heuristic runs them with gate
+    and up interleaved; tuned rows run on either layout. `pads`: as `a4w4_caps`."""
+    return (
+        Cap(
+            arch=frozenset({"gfx950"}),
+            act_in=frozenset({mxfp8()}),
+            w1=frozenset({mxfp4()}),
+            w2=frozenset({mxfp4()}),
+            out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+            activation=frozenset({"silu", "swiglu", "situv2"}),
+            gate_mode=frozenset({"separated", "interleave"}),
+            g1u1=frozenset({True}),
+            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            pads=pads,
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+        ),
+    )
+
+
+def a16w4_caps():
+    """The FlyDSL a16w4 (`abf16_wfp4`) kernels: SiTUv2, and Swiglu off CK-Tile."""
+    return (
+        Cap(
+            arch=A16W4_ARCHS,
+            act_in=frozenset({a16w4()}),
+            w1=frozenset({mxfp4()}),
+            w2=frozenset({mxfp4()}),
+            out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+            activation=frozenset({"swiglu", "situv2"}),
+            gate_mode=frozenset({"separated"}),
+            g1u1=frozenset({True}),
+            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            pads=True,
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+        ),
+    )
+
+
+def a16wi4_caps():
+    """The FlyDSL a16wi4 (`abf16_wint4`) kernels: Silu and SiTUv2."""
+    return (
+        Cap(
+            arch=A16W4_ARCHS,
+            act_in=frozenset({a16w4()}),
+            w1=frozenset({wi4()}),
+            w2=frozenset({wi4()}),
+            out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+            activation=frozenset({"silu", "situv2"}),
+            gate_mode=frozenset({"separated"}),
+            g1u1=frozenset({True}),
+            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            pads=True,
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+        ),
+    )
+
+
+def swiglu_bias(p, tuned=True) -> bool:
+    """The legacy `enable_bias`: FlyDSL stages add the bias for Swiglu with a 16-bit
+    output only, and ignore it otherwise. For a tuned row legacy also requires fp4
+    weights; its heuristic does not."""
+    return (
+        p.activation.activation == ActivationType.Swiglu
+        and p.out_dtype in (dtypes.bf16, dtypes.fp16)
+        and p.quant_type == QuantType.per_1x32
+        and (not tuned or p.w1.dtype == dtypes.fp4x2)
+    )
+
+
+def mxfp8_caps(pads=False):
+    """mxfp8 activations and weights: the FlyDSL kernels on gfx950, Silu and Swiglu.
+    `pads`: as `a4w4_caps`."""
+    return (
+        Cap(
+            arch=frozenset({"gfx950"}),
+            act_in=frozenset({mxfp8()}),
+            w1=frozenset({mxfp8()}),
+            w2=frozenset({mxfp8()}),
+            out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+            activation=frozenset({"silu", "swiglu"}),
+            gate_mode=frozenset({"separated", "interleave"}),
+            g1u1=frozenset({True}),
+            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            pads=pads,
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+        ),
+    )
+
+
+def _row_names(row):
+    return (
+        str(row.get("kernelName1", "") or "").strip(),
+        str(row.get("kernelName2", "") or "").strip(),
+    )
+
+
+def mxfp4_row_rejection(p, row) -> RowRejection | None:
+    """The legacy `get_2stage_cfgs` checks, in its order, that discard a tuned row with
+    an Opus, FlyDSL or MXMOE kernel. (Its stage 2 checks are with `cktile.gemm2` and
+    `opus.gemm2`, its post-reduction check with the resolver.)"""
+    kn1, kn2 = _row_names(row)
+    activation = p.activation.activation
+    inline = _is_inline_sort_cfg(kn1, kn2)
+    if (kn1.startswith("opus_") or kn2.startswith("opus_")) and not p.fully_shuffled:
+        return RowRejection(
+            f"[fused_moe] discarding Opus tuned config for {p.log_keys()}: "
+            "both w1 and w2 must be marked is_shuffled=True; using default "
+            "heuristics"
+        )
+    if kn1.startswith("opus_") and activation not in (
+        ActivationType.Silu,
+        ActivationType.Swiglu,
+        ActivationType.Situv2,
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding Opus tuned config for unsupported "
+            f"activation {activation}; using default heuristics"
+        )
+    if (kn1.startswith("flydsl_") or kn2.startswith("flydsl_")) and activation not in (
+        ActivationType.Silu,
+        ActivationType.Swiglu,
+        ActivationType.Situv2,
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding FlyDSL tuned config for unsupported "
+            f"activation {activation}; using default heuristics"
+        )
+    # The a16w4 FlyDSL stage 1 reads W1 in the standard layout and takes no bias,
+    # and neither is in the row key.
+    if kn1.startswith("flydsl_moe1_abf16_") and (
+        "bias1" in p.features
+        or "bias2" in p.features
+        or p.gate_mode == GateMode.INTERLEAVE
+        or p.layout.gate_up_interleave is True
+    ):
+        return RowRejection(
+            "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
+            "per-expert bias or interleaved gate/up weights; using default "
+            "heuristics"
+        )
+    # The bf16 operand preparation serves only Swiglu and SiTUv2; another activation
+    # matching the row through the activation-disabled fallback gets fp4 A.
+    if kn1.startswith("flydsl_moe1_abf16_wfp4_") and activation not in (
+        ActivationType.Swiglu,
+        ActivationType.Situv2,
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding a16w4 FlyDSL tuned config for "
+            f"activation {activation}: the bf16 operand preparation "
+            "supports only Swiglu and SiTUv2; using default heuristics"
+        )
+    # The sort runs with the caller's block size, which is not in the row key; stage 2
+    # rejects a sorting layout other than the row's.
+    block_size_M = p.extras.get("block_size_M")
+    row_block_m = row.get("block_m", BLOCK_SIZE_M)
+    if (
+        kn1.startswith("flydsl_moe1_abf16_wfp4_")
+        and block_size_M is not None
+        and int(block_size_M) != int(row_block_m)
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding a16w4 FlyDSL tuned config: block_size_M="
+            f"{block_size_M} differs from the row's block_m={row_block_m}; "
+            "using default heuristics"
+        )
+    if p.extras.get("disable_inline_sort") and inline:
+        return RowRejection("[fused_moe] discarding tuned inline-sort config")
+    if inline:
+        inline_metadata = _make_mxfp4_metadata(
+            kn1,
+            kn2,
+            p.gate_mode,
+            row.get("ksplit", 0),
+            block_m=row.get("block_m", BLOCK_SIZE_M),
+            run_1stage=row.get("run_1stage", False),
+            has_stage1_bias="bias1" in p.features,
+            has_stage2_bias="bias2" in p.features,
+        )
+        if not _is_mxfp4_inline_sort(inline_metadata):
+            return RowRejection(
+                "[fused_moe] discarding tuned inline-sort config with "
+                "incomplete metadata"
+            )
+    if not _is_mxfp4_kname(kn1):
+        return None
+    s = p.shape
+    parsed_g1 = _parse_mxfp4_g1_kname(kn1)
+    configured_act = parsed_g1["act"]
+    try:
+        expected_act = get_flydsl_activation_name(activation)
+    except ValueError:
+        expected_act = None
+    swiglu_limit = p.activation.swiglu_limit
+    reason = None
+    if expected_act is None:
+        reason = f"no MXMOE kernel for activation {activation!r}"
+    elif configured_act != expected_act:
+        reason = (
+            f"activation {configured_act!r} does not match runtime {expected_act!r}"
+        )
+    elif swiglu_limit and expected_act not in ("silu", "swiglu"):
+        reason = (
+            f"MXMOE cannot apply swiglu_limit={swiglu_limit!r} to "
+            f"activation {expected_act!r}"
+        )
+    elif p.extras.get("exclude_mxmoe"):
+        reason = "excluded for this invocation"
+    elif parsed_g1["inline_quant"] and p.in_dtype not in (None, dtypes.bf16):
+        reason = f"inline GEMM1 reads BF16 and cannot accept {p.in_dtype} input"
+    elif not (
+        int(row.get("block_m", BLOCK_SIZE_M))
+        == parsed_g1["BM"]
+        == _mxmoe_gemm2_sort_block_m(kn2, parsed_g1["BM"])
+    ):
+        reason = (
+            f"sort block_m={row.get('block_m', BLOCK_SIZE_M)} and GEMM2 {kn2!r} "
+            f"must both match GEMM1 BM={parsed_g1['BM']}"
+        )
+    # BM16 makes the masked Opus aux sort use dispatch_policy=1, which hangs at >= 819
+    # experts (#8014).
+    elif p.is_ep and parsed_g1["BM"] == 16:
+        reason = "BM16 MXMOE is not supported under EP yet"
+    elif p.is_ep and activation != ActivationType.Situv2:
+        reason = f"MXMOE under EP is only validated for SiTUv2, got {activation}"
+    elif p.is_ep and parse_flydsl_v2_gemm2_kernel(kn2) is None:
+        reason = f"EP requires a flydsl_moe2_layout_ GEMM2, got {kn2!r}"
+    elif p.is_ep and parse_flydsl_v2_gemm2_kernel(kn2)["epilog"] == "scatter":
+        reason = "the scatter GEMM2 epilog is not validated under EP"
+    elif not p.is_ep and not aiter.is_mxfp4_moe_shape_supported(
+        s.experts, s.model_dim, s.inter_dim, s.topk
+    ):
+        reason = (
+            "generated MXFP4 auxiliary kernels do not cover "
+            f"(expert={s.experts}, model_dim={s.model_dim}, "
+            f"inter_dim={s.inter_dim}, topk={s.topk})"
+        )
+    elif "bias2" in p.features and parse_flydsl_v2_gemm2_kernel(kn2) is None:
+        reason = f"stage2 bias requires a flydsl_moe2_layout_ kernel, got {kn2!r}"
+    if reason is None:
+        return None
+    return RowRejection(
+        f"[fused_moe] discarding MXMOE config ({kn1!r}, {kn2!r}): {reason}; "
+        f"using default heuristics"
+    )
+
+
+def flydsl_default_kernels(p) -> DefaultKernels:
+    """The legacy heuristic FlyDSL fallback (`use_mxfp4_flydsl` without a tuned row)."""
+    from aiter.ops.flydsl.moe_kernels import (
+        flydsl_kernel_name,
+        get_flydsl_kernel_params,
+        pick_flydsl_stage2_tile_k,
+    )
+
+    token = p.shape.m
+    if p.w1.dtype == dtypes.i4x2:
+        return _a16wi4_default_kernels(p)
+    out_type = "bf16" if p.out_dtype == dtypes.bf16 else "f16"
+    act = p.act_in.dtype
+    a_type = "bf16" if act == dtypes.bf16 else "fp4" if act == dtypes.fp4x2 else "fp8"
+    w_type = "fp8" if p.w1.dtype == dtypes.fp8 else "fp4"
+    s2_tk = pick_flydsl_stage2_tile_k(p.shape.inter_dim)
+    # Per token tier: (tile_m, stage1 suffix, stage2 suffix).
+    if token < 2048:
+        tile_m, s1_sfx, s2_sfx = 32, "_w2", "_bnt2"
+    elif token < 4096:
+        tile_m, s1_sfx, s2_sfx = 64, "_w3_bnt0", ""
+    elif token < 16384:
+        tile_m, s1_sfx, s2_sfx = 128, "_w2_bnt0", ""
+    else:
+        tile_m, s1_sfx, s2_sfx = 64, "_w4_bnt0", ""
+    base_kn1 = flydsl_kernel_name(1, a_type, w_type, out_type, tile_m, 128, 256)
+    base_kn2 = flydsl_kernel_name(
+        2, a_type, w_type, out_type, tile_m, 128, s2_tk, "atomic"
+    )
+    kn1 = f"{base_kn1}{s1_sfx}"
+    kn2 = f"{base_kn2}{s2_sfx}"
+    # fp8 stage1 kernel names always carry a "_gui" suffix.
+    if a_type == "fp8":
+        kn1 = f"{kn1}_gui"
+        base_kn1 = f"{base_kn1}_gui"
+    if get_flydsl_kernel_params(kn1) is None:
+        kn1 = base_kn1
+    if get_flydsl_kernel_params(kn2) is None:
+        kn2 = base_kn2
+    warning = UntunedFallback(
+        p.log_keys(), f"heuristic FlyDSL fallback ({kn1=}, {kn2=})"
+    )
+    return DefaultKernels(kn1, kn2, tile_m, -1, warning)
+
+
+def _a16wi4_default_kernels(p) -> DefaultKernels:
+    """The legacy untuned a16wi4 fallback: one tile per token tier, bf16 output names
+    whatever the output dtype, no split-K (the kernels split K inside a block)."""
+    from aiter.ops.flydsl.moe_kernels import flydsl_kernel_name
+
+    token = p.shape.m
+    tile_m = 16 if token < 2048 else 32 if token < 16384 else 64
+    kn1 = flydsl_kernel_name(1, "bf16", "int4", "bf16", tile_m, 128, 128)
+    kn2 = flydsl_kernel_name(2, "bf16", "int4", "bf16", tile_m, 128, 128, "atomic")
+    warning = UntunedFallback(p.log_keys(), f"untuned a16wi4 fallback ({kn1=}, {kn2=})")
+    return DefaultKernels(kn1, kn2, tile_m, 0, warning)
+
+
+def _stage1_fused_quant(kernel_name) -> str:
+    """What a FlyDSL stage 1 quantizes its output to, from its name ("" for none)."""
+    options = kernel_name.split("_t")[-1]
+    return "fp8" if "_fp8" in options else ("fp4" if "_fp4" in options else "")
+
+
+class _FlydslStage1(Segment):
+    prefixes = (kernel_names.FLYDSL,)
+
+    @property
+    def capabilities(self):
+        return a4w4_caps(pads=True) + a8w4_caps(pads=True) + mxfp8_caps(pads=True)
+
+    def reads(self, p):
+        return (Buf("sorted", None), Buf("tokens", p.act_in))
+
+    def check_row(self, p, row, kernel_name1=""):
+        return mxfp4_row_rejection(p, row)
+
+    def row_params(self, p, row):
+        return {"tuned": True}
+
+    def build(self, p, params):
+        return functools.partial(
+            _flydsl_stage1_wrapper,
+            kernelName=params.kernel,
+            activation=p.activation.activation,
+            inter_dim_pad=p.layout.intermediate_pad,
+            model_dim_pad=p.layout.hidden_pad,
+        )
+
+    def metadata_fields(self, p, params):
+        return {"has_bias": swiglu_bias(p, tuned=params.get("tuned", False))}
+
+
+class FlydslGemm1(_FlydslStage1):
+    """A FlyDSL stage 1 writing the unquantized intermediate."""
+
+    name = "flydsl.gemm1"
+    covers = (Op.GEMM1, Op.ACT)
+
+    @property
+    def capabilities(self):
+        return (
+            a4w4_caps(pads=True)
+            + a8w4_caps(pads=True)
+            + mxfp8_caps(pads=True)
+            + a16w4_caps()
+            + a16wi4_caps()
+        )
+
+    def owns(self, kernel) -> bool:
+        return (
+            kernel is not None
+            and kernel.family == kernel_names.FLYDSL
+            and kernel.stage == 1
+            and _stage1_fused_quant(kernel.format()) == ""
+        )
+
+    def produces(self, p, params):
+        return Buf("inter", ScaleSpec(p.out_dtype))
+
+    def default_kernels(self, p):
+        return flydsl_default_kernels(p)
+
+
+class FlydslGemm1Quant(_FlydslStage1):
+    """A FlyDSL stage 1 that quantizes its output to MXFP4 or mxfp8 (`_fp4` or `_fp8`
+    in its options)."""
+
+    name = "flydsl.gemm1_q"
+    reach = "tuned"
+    covers = (Op.GEMM1, Op.QUANT_INTER)
+
+    def owns(self, kernel) -> bool:
+        return (
+            kernel is not None
+            and kernel.family == kernel_names.FLYDSL
+            and kernel.stage == 1
+            and _stage1_fused_quant(kernel.format()) != ""
+        )
+
+    def declines_row(self, p, row):
+        kn1, _ = _row_names(row)
+        fused = dtypes.fp8 if _stage1_fused_quant(kn1) == "fp8" else dtypes.fp4x2
+        if kn1.startswith("flydsl_moe1_") and fused != p.act_in.dtype:
+            return "FlyDSL stage 1 quantizes to another dtype than the activations"
+        return None
+
+    def produces(self, p, params):
+        return Buf("inter", p.act_in)
+
+    def metadata_fields(self, p, params):
+        return {
+            **super().metadata_fields(p, params),
+            "fuse_quant": _stage1_fused_quant(params.kernel),
+        }
+
+
+class FlydslGemm1Layout(_FlydslStage1):
+    """A FlyDSL stage 1 writing the sorted, quantized input of a layout GEMM2."""
+
+    name = "flydsl.gemm1_layout"
+    reach = "tuned"
+    covers = (Op.GEMM1, Op.QUANT_INTER)
+
+    def owns(self, kernel) -> bool:
+        return (
+            kernel is not None
+            and kernel.family == kernel_names.FLYDSL
+            and kernel.stage == 1
+        )
+
+    def reads(self, p):
+        return (
+            Buf("sorted", None, frozenset({"default", "aux_sorted"})),
+            Buf("tokens", p.act_in),
+        )
+
+    def produces(self, p, params):
+        # fp4 or fp8, as the GEMM2 name says.
+        return Buf("inter", None, "v2_sorted")
+
+    def build(self, p, params):
+        stage1 = super().build(p, params)
+        stage1.keywords["out_dtype"] = self._a_dtype(params)
+        return stage1
+
+    def metadata_fields(self, p, params):
+        return {
+            **super().metadata_fields(p, params),
+            "fuse_quant": self._a_dtype(params),
+        }
+
+    @staticmethod
+    def _a_dtype(params):
+        return parse_flydsl_v2_gemm2_kernel(params.kernel2)["a_dtype"]
+
+
+class FlydslGemm2(Segment):
+    name = "flydsl.gemm2"
+    prefixes = (kernel_names.FLYDSL,)
+    covers = (Op.GEMM2, Op.REDUCE)
+
+    @property
+    def capabilities(self):
+        return (
+            a4w4_caps(pads=True)
+            + a8w4_caps(pads=True)
+            + mxfp8_caps(pads=True)
+            + a16w4_caps()
+            + a16wi4_caps()
+        )
+
+    def owns(self, kernel) -> bool:
+        return (
+            kernel is not None
+            and kernel.family == kernel_names.FLYDSL
+            and kernel.stage == 2
+        )
+
+    def reads(self, p):
+        return (Buf("sorted", None), Buf("inter", p.act_in))
+
+    def produces(self, p, params):
+        return Buf("out", ScaleSpec(p.out_dtype))
+
+    def check_row(self, p, row, kernel_name1=""):
+        return mxfp4_row_rejection(p, row)
+
+    def build(self, p, params):
+        return functools.partial(
+            _flydsl_stage2_wrapper,
+            kernelName=params.kernel,
+            inter_dim_pad=p.layout.intermediate_pad,
+            model_dim_pad=p.layout.hidden_pad,
+        )
+
+    def row_params(self, p, row):
+        return {"tuned": True}
+
+    def metadata_fields(self, p, params):
+        return {"stage2_has_bias": swiglu_bias(p, tuned=params.get("tuned", False))}
+
+
+class FlydslLayoutGemm2(Segment):
+    """A FlyDSL v2 GEMM2 (`flydsl_moe2_layout_*`) with the atomic or reduce epilog."""
+
+    name = "flydsl_layout.gemm2"
+    reach = "tuned"
+    prefixes = (kernel_names.FLYDSL_LAYOUT,)
+    covers = (Op.GEMM2, Op.REDUCE)
+    scatter = False
+
+    @property
+    def capabilities(self):
+        return a4w4_caps() + a8w4_caps() + mxfp8_caps()
+
+    def owns(self, kernel) -> bool:
+        if kernel is None or kernel.family != kernel_names.FLYDSL_LAYOUT:
+            return False
+        cfg = parse_flydsl_v2_gemm2_kernel(kernel.format())
+        return cfg is not None and (cfg["epilog"] == "scatter") == self.scatter
+
+    def reads(self, p):
+        return (Buf("sorted", None), Buf("inter", None, "v2_sorted"))
+
+    def produces(self, p, params):
+        return Buf("out", ScaleSpec(p.out_dtype))
+
+    def check_row(self, p, row, kernel_name1=""):
+        return mxfp4_row_rejection(p, row)
+
+    def stage2_kernel(self, p, kernel_name1, kernel_name2):
+        """An fp8 GEMM2 input (`q_dtype_a2`, else AITER_SITUV2_A4W4_FP8_INTER) renames
+        an fp4 layout GEMM2 to its fp8 twin."""
+        fp8_inter = (
+            p.inter.dtype == dtypes.fp8
+            if p.inter is not None
+            else overrides.a4w4_fp8_inter()
+        )
+        if (
+            fp8_inter
+            and p.act_in.dtype == dtypes.fp4x2
+            and kernel_name2.startswith("flydsl_moe2_layout_afp4_")
+            and kernel_name1.startswith("flydsl_moe1_")
+        ):
+            return kernel_name2.replace("_afp4_", "_afp8_", 1)
+        return kernel_name2
+
+    def build(self, p, params):
+        s = p.shape
+        return functools.partial(
+            _flydsl_v2_stage2_wrapper,
+            kernelName=params.kernel,
+            model_dim=s.model_dim,
+            inter_dim=s.inter_dim,
+            num_experts=s.experts,
+        )
+
+    def metadata_fields(self, p, params):
+        return {
+            "skip_inter_quant": True,
+            "output_aux": AUX_SORT_OPUS if self.scatter else False,
+            "stage2_has_bias": swiglu_bias(p),
+        }
+
+
+class FlydslLayoutGemm2Scatter(FlydslLayoutGemm2):
+    """A FlyDSL v2 GEMM2 with the scatter epilog: it reads the auxiliary sort."""
+
+    name = "flydsl_layout.gemm2_scatter"
+    scatter = True
+
+    def reads(self, p):
+        return (Buf("sorted", None, "aux_sorted"), Buf("inter", None, "v2_sorted"))
+
+
+class MxmoeGemm1(Segment):
+    """MXMOE stage 1 (`flydsl_mxmoe_g1_*`): quantizes its input unless handed fp4,
+    and writes its own sorted, quantized intermediate."""
+
+    name = "mxmoe.gemm1"
+    prefixes = (kernel_names.MXMOE,)
+    covers = (Op.GEMM1, Op.QUANT_INTER)
+
+    @property
+    def capabilities(self):
+        return a4w4_caps() + a8w4_caps()
+
+    def owns(self, kernel) -> bool:
+        return (
+            kernel is not None
+            and kernel.family == kernel_names.MXMOE
+            and kernel.stage == 1
+        )
+
+    def reads(self, p):
+        return (Buf("sorted", None, "aux_sorted"), Buf("tokens", None))
+
+    def produces(self, p, params):
+        return Buf("inter", None, "mxmoe_sorted")
+
+    def check_row(self, p, row, kernel_name1=""):
+        return mxfp4_row_rejection(p, row)
+
+    def build(self, p, params):
+        p1 = _parse_mxfp4_g1_kname(params.kernel)
+        return functools.partial(
+            _mxfp4_a4w4_stage1_fw,
+            kernelName1=params.kernel,
+            interleave=(p.gate_mode == GateMode.INTERLEAVE),
+            native_scale_layout=native_scale_layout_for(
+                p1["BM"], p1["out_dtype"], params.kernel2
+            ),
+        )
+
+    def default_kernels(self, p):
+        """The legacy heuristic MXMOE fallback (SiTUv2 without a tuned row)."""
+        s = p.shape
+        token, topk, expert = s.m, s.topk, s.experts
+        bm = 64 if token < 512 else 128
+        rows_per_expert = -(-token * topk // expert)
+        g1_swz = min(6, max(1, -(-rows_per_expert // bm)))
+        g1_sfx = f"_xcd{g1_swz}" if g1_swz > 1 else ""
+        kn1 = f"flydsl_mxmoe_g1_a4w4_{bm}x256x256_situv2{g1_sfx}"
+        kn2 = f"flydsl_moe2_layout_afp4_wfp4_bf16_t{bm}x256x128_reduce_sbm{bm}"
+        warning = UntunedFallback(
+            p.log_keys(), f"heuristic MXMOE fallback (kn1={kn1!r}, kn2={kn2!r})"
+        )
+        return DefaultKernels(kn1, kn2, bm, 0, warning)
+
+    def metadata_fields(self, p, params):
+        p1 = _parse_mxfp4_g1_kname(params.kernel)
+        return {
+            "block_m": p1["BM"],
+            "fuse_quant": p1["out_dtype"],
+            "output_aux": AUX_SORT_OPUS,
+            "prequant": p1["a_dtype"] == "fp8" and not p1["inline_quant"],
+            "has_bias": "bias1" in p.features,
+        }
+
+
+class MxmoeGemm2(Segment):
+    """MXMOE stage 2: a native `flydsl_mxmoe_g2_*` kernel or a layout GEMM2."""
+
+    name = "mxmoe.gemm2"
+    prefixes = (kernel_names.MXMOE, kernel_names.FLYDSL_LAYOUT)
+    covers = (Op.GEMM2, Op.REDUCE)
+
+    @property
+    def capabilities(self):
+        return a4w4_caps() + a8w4_caps()
+
+    def owns(self, kernel) -> bool:
+        if kernel is None or kernel.stage != 2:
+            return False
+        if kernel.family == kernel_names.MXMOE:
+            return True
+        return (
+            kernel.family == kernel_names.FLYDSL_LAYOUT
+            and parse_flydsl_v2_gemm2_kernel(kernel.format()) is not None
+        )
+
+    def reads(self, p):
+        return (Buf("sorted", None, "aux_sorted"), Buf("inter", None, "mxmoe_sorted"))
+
+    def produces(self, p, params):
+        return Buf("out", ScaleSpec(p.out_dtype))
+
+    def check_row(self, p, row, kernel_name1=""):
+        return mxfp4_row_rejection(p, row)
+
+    def build(self, p, params):
+        return functools.partial(_mxfp4_a4w4_stage2_fw, kernelName2=params.kernel)
+
+    def metadata_fields(self, p, params):
+        is_layout_gemm2 = parse_flydsl_v2_gemm2_kernel(params.kernel) is not None
+        return {"stage2_has_bias": "bias2" in p.features and is_layout_gemm2}

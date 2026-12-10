@@ -1582,8 +1582,8 @@ namespace aiter {
         return sa.first < sb.second && sb.first < sa.second;
     }
 
-    // FP32 -> DTYPE_I rounded to nearest even on every arch (opus::cast truncates
-    // BF16 on gfx942 by default).
+    // FP32 -> DTYPE_I rounded to nearest even on every arch, whatever
+    // OPUS_FP32_to_BF16_DEFAULT the module is built with.
     template <typename T>
     __device__ __forceinline__ T mhc_post_round_rne(float v)
     {
@@ -1736,7 +1736,8 @@ namespace aiter {
             }
             // Round the reduced value to nearest even, as a cast of the FP32
             // reduction does. (The streams above keep mhc_post's own store
-            // rounding, which truncates BF16 on gfx942.)
+            // rounding: OPUS_FP32_to_BF16_DEFAULT, nearest even unless the module
+            // is built to truncate.)
             opus::vector_t<DTYPE_I, reduce_vec> reduced;
             for(int k = 0; k < reduce_vec; k++) {
                 reduced[k] = mhc_post_round_rne<DTYPE_I>(acc[k]);
@@ -2853,6 +2854,24 @@ namespace aiter {
 
         static constexpr int tile_mk = tile_m * tile_k;
         static_assert(tile_mk % warp_size == 0, "tile_mk must be divisible by block_size");
+        // Involutive GF(2) column XOR swizzle over 16B (8-bf16) chunks for CDNA3/CDNA4 LDS:
+        //   tile_k == 64 (128B row): col ^ (((row & 7) ^ ((row >> 3) & 1)) * 8) -> 0 stalls (was 56 CDNA3 / 12 CDNA4)
+        //   tile_k == 32 ( 64B row): col ^ (((row >> 1) & 3) * 8)               -> 0 stalls (was 24 CDNA3 /  4 CDNA4)
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+        static constexpr bool use_lds_swz = false;
+#else
+        static constexpr bool use_lds_swz =
+            !res_shuf && !decode_direct_store && (warp_size == 64) && (sizeof(DTYPE_I) == 2) && (tile_k == 64 || tile_k == 32);
+#endif
+        [[maybe_unused]] auto swz_lds_col = [](int row, int col) -> int {
+            if constexpr (tile_k == 64) {
+                return col ^ (((row & 7) ^ ((row >> 3) & 1)) * 8);
+            } else if constexpr (tile_k == 32) {
+                return col ^ (((row >> 1) & 3) * 8);
+            } else {
+                return col;
+            }
+        };
 #if defined(__gfx1250__) || defined(__gfx1250_strict__)
         // ---- gfx1250 x (layer_input) load via TDM: a plain 2D tile ----
         // x lands in LDS as row*tile_k + hidden (exactly what compute_store_tile
@@ -2890,15 +2909,18 @@ namespace aiter {
             static constexpr int threads_per_row = tile_k / x_async_load_vec;
             if(threadIdx.x < x_async_load_threads) {
                 DTYPE_I* s_x_wr_ptr = s_x + slot * tile_mk;
-                int offset_base = threadIdx.x / threads_per_row * x_stride + threadIdx.x % threads_per_row * x_async_load_vec + k_split_offset + k * tile_k;
+                const int vec_col = (threadIdx.x % threads_per_row) * x_async_load_vec;
                 static constexpr int s_offset_i = x_async_load_threads * x_async_load_vec;
-                [[maybe_unused]] const int row_base = threadIdx.x / threads_per_row;
+                const int row_base = threadIdx.x / threads_per_row;
                 for(int i = 0; i < x_load_waitcnt; i++) {
+                    const int row_i = row_base + rows_per_load * i;
+                    const int g_col = use_lds_swz ? swz_lds_col(row_i, vec_col) : vec_col;
+                    const int g_off = row_i * x_stride + g_col + k_split_offset + k * tile_k;
                     int s_offset = i * s_offset_i + threadIdx.x * x_async_load_vec;
                     if constexpr (mhc_async_load_oob_guard) {
-                        if (row_base + rows_per_load * i < m_oob) {
+                        if (row_i < m_oob) {
                             async_load<x_async_load_vec>(g_x, s_x_wr_ptr + s_offset,
-                                offset_base + rows_per_load * i * x_stride, 0, opus::number<0>{}, opus::number<GROUP_NT>{});
+                                g_off, 0, opus::number<0>{}, opus::number<GROUP_NT>{});
                         } else {
                             #pragma unroll
                             for (int v = 0; v < x_async_load_vec; v++) {
@@ -2907,7 +2929,7 @@ namespace aiter {
                         }
                     } else {
                         async_load<x_async_load_vec>(g_x, s_x_wr_ptr + s_offset,
-                            offset_base + rows_per_load * i * x_stride, 0, opus::number<0>{}, opus::number<GROUP_NT>{});
+                            g_off, 0, opus::number<0>{}, opus::number<GROUP_NT>{});
                     }
                 }
             }
@@ -3006,15 +3028,17 @@ namespace aiter {
             static constexpr int rows_per_load = r_async_load_vec * warp_size / tile_k;
             static constexpr int threads_per_row = tile_k / r_async_load_vec;
             DTYPE_I* s_residual_wr_ptr = s_residual + slot * (hc_mult * tile_mk);
-            int offset_base = lane_id / threads_per_row * hc_hidden_size + warp_id * hidden_size
-                + lane_id % threads_per_row * r_async_load_vec + k_split_offset + k * tile_k;
+            const int vec_col = (lane_id % threads_per_row) * r_async_load_vec;
             static constexpr int s_offset_i = warp_size * r_async_load_vec;
             int s_offset = warp_id * tile_mk + lane_id * r_async_load_vec;
-            [[maybe_unused]] const int row_base = lane_id / threads_per_row;
+            const int row_base = lane_id / threads_per_row;
             for(int i = 0; i < residual_load_waitcnt; i++) {
+                const int row_i = row_base + rows_per_load * i;
+                const int g_col = use_lds_swz ? swz_lds_col(row_i, vec_col) : vec_col;
+                const int g_off = row_i * hc_hidden_size + warp_id * hidden_size + g_col + k_split_offset + k * tile_k;
                 if constexpr (mhc_async_load_oob_guard) {
-                    if (row_base + rows_per_load * i < m_oob) {
-                        async_load<r_async_load_vec>(g_res, s_residual_wr_ptr + s_offset, offset_base + rows_per_load * hc_hidden_size * i, 0, opus::number<0>{}, opus::number<GROUP_NT>{});
+                    if (row_i < m_oob) {
+                        async_load<r_async_load_vec>(g_res, s_residual_wr_ptr + s_offset, g_off, 0, opus::number<0>{}, opus::number<GROUP_NT>{});
                     } else {
                         #pragma unroll
                         for (int v = 0; v < r_async_load_vec; v++) {
@@ -3022,7 +3046,7 @@ namespace aiter {
                         }
                     }
                 } else {
-                    async_load<r_async_load_vec>(g_res, s_residual_wr_ptr + s_offset, offset_base + rows_per_load * hc_hidden_size * i, 0, opus::number<0>{}, opus::number<GROUP_NT>{});
+                    async_load<r_async_load_vec>(g_res, s_residual_wr_ptr + s_offset, g_off, 0, opus::number<0>{}, opus::number<GROUP_NT>{});
                 }
                 s_offset += s_offset_i;
             }
@@ -3163,14 +3187,17 @@ namespace aiter {
                 for(int j = 0; j < band_j; j++) {
                     opus::vector_t<float, ds_read_vec> res;
                     using DTYPE_I_vec = opus::vector_t<DTYPE_I, ds_read_vec>;
-                    DTYPE_I_vec x_vec;
-                    if constexpr (batch_lds) x_vec = pref_x[j];
-                    else x_vec = *(reinterpret_cast<DTYPE_I_vec*>(s_x_rd_ptr + s_offset));
-                    DTYPE_I_vec residual_vec[hc_mult];
                     // k_local within the k-step; ds_read_vec == KS keeps each read
                     // inside exactly one kk run, so only the addressing changes.
                     [[maybe_unused]] const int res_kl = s_offset % tile_k;
                     [[maybe_unused]] const int res_row = b * mfma_m + lane_id % mfma_m;
+                    const int s_rd_off = use_lds_swz
+                        ? (res_row * tile_k + swz_lds_col(res_row, res_kl))
+                        : s_offset;
+                    DTYPE_I_vec x_vec;
+                    if constexpr (batch_lds) x_vec = pref_x[j];
+                    else x_vec = *(reinterpret_cast<DTYPE_I_vec*>(s_x_rd_ptr + s_rd_off));
+                    DTYPE_I_vec residual_vec[hc_mult];
                     if constexpr (batch_lds) {
                         for (int h = 0; h < hc_mult; ++h) residual_vec[h] = pref_res[j][h];
                     } else if constexpr (res_shuf) {
@@ -3184,7 +3211,7 @@ namespace aiter {
                         }
                     } else {
                         for(int h = 0; h < hc_mult; h++) {
-                            residual_vec[h] = *(reinterpret_cast<DTYPE_I_vec*>(s_residual_rd_ptr + s_offset + h * tile_mk));
+                            residual_vec[h] = *(reinterpret_cast<DTYPE_I_vec*>(s_residual_rd_ptr + s_rd_off + h * tile_mk));
                         }
                     }
                     if constexpr (!batch_lds) s_wait_all_dscnt(opus::number<hc_mult>{});
