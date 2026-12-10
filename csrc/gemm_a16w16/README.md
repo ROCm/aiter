@@ -146,6 +146,7 @@ python3 csrc/gemm_a16w16/gemm_a16w16_tune.py \
 
 ### `--compare` / `--update_improved`
 Run pre-tune and post-tune benchmark, print comparison. With `--update_improved`, update the tuned CSV for shapes improved by at least `--min_improvement_pct` (default 3%).
+The post-tune check runs each shape in a fresh process, with the candidate table and copies of the `model_configs` tables. The source tables never change during the check. The command exits 1 when a post-tune check fails.
 
 ### `--mp`
 Number of GPUs to use for parallel tuning. Default: all available.
