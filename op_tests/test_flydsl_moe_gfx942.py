@@ -2213,17 +2213,21 @@ def main():
     )
     args = parser.parse_args()
 
+    # gfx950 runs this backend for its per-token FP8 rows: the dispatch tests
+    # on the gfx942 tables and the block-scale (per_1x128) kernels are gfx942's.
+    gfx942 = get_gfx() == "gfx942"
     test_config_strings()
     test_num_local_tokens_dispatch()
-    test_gelu_doweight_dispatch()
-    test_block_scale_dispatch()
-    test_replaced_row_dispatch_304()
-    test_limit_table_dispatch()
-    test_block_scale_block_size_m()
-    test_block_scale_row_count()
-    test_block_scale_tiny_groups()
-    test_quant_per_tensor()
-    test_doweight_first_use_in_graph_capture()
+    if gfx942:
+        test_gelu_doweight_dispatch()
+        test_block_scale_dispatch()
+        test_replaced_row_dispatch_304()
+        test_limit_table_dispatch()
+        test_block_scale_block_size_m()
+        test_block_scale_row_count()
+        test_block_scale_tiny_groups()
+        test_quant_per_tensor()
+        test_doweight_first_use_in_graph_capture()
     summarize(
         "Compact task table",
         [
@@ -2260,6 +2264,14 @@ def main():
         ],
     )
     rows = shipped_rows()
+    if not gfx942:
+        rows = [row for row in rows if row[5] != "per_1x128"]
+        edge_cases = [case for case in EDGE_CASES if case[5] != "per_1x128"]
+        for case in cross_config_cases(rows) + edge_cases:
+            check_moe(*case)
+        timed = [row for row in rows if not args.batch or row[0] in args.batch]
+        summarize("Whole MoE", [test_moe(*row) for row in timed])
+        return
     for case in cross_config_cases(rows) + EDGE_CASES:
         check_moe(*case)
     # The cu_num=304 rows (tagged, so not in shipped_rows()) at their own token
