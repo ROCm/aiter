@@ -97,6 +97,28 @@ def _bucket_batch_chunks(num_seqs: int, causal: bool):
     return None
 
 
+# Whether this process asked for the warm-up of these kernels (or needs none).
+_warmed_up = False
+
+
+def _warm_up() -> None:
+    """No build prebuilds these kernels, and they have no AOT cache: the first
+    launch of a process runs the replay that compiles the router's key space
+    into FlyDSL's cache (``aiter.aot.flydsl.unified_attention``), so each key
+    then only traces. Not settled under ``COMPILE_ONLY``: a later launch asks."""
+    global _warmed_up
+    from .aot_warm_up import warm_up_module
+
+    _warmed_up = warm_up_module("unified_attention") is not None
+
+
+def _kernel(*key, **variant):
+    """The launcher of a key (``_get_kernel``), after this process's warm-up."""
+    if not _warmed_up:
+        _warm_up()
+    return _get_kernel(*key, **variant)
+
+
 # Packed BN64 adds batch_chunks and interleaved to the key, so it is several times
 # the base config space; a thrash would retrace (~75 ms per flyc.compile).
 @lru_cache(maxsize=512)
@@ -802,7 +824,7 @@ def flydsl_unified_attention(
         bn64_args = {"total_q": int(q.shape[0])}
 
     with torch.cuda.device(q.device.index):
-        kernel = _get_kernel(
+        kernel = _kernel(
             num_query_heads,
             num_kv_heads,
             bool(causal),

@@ -723,12 +723,25 @@ def compile_conv3d_implicit(param: Conv3dImplicitParam):
                 stream=stream,
             )
 
+    # FlyDSL >= 0.5.5 (new LLVM) spills the dense (groups == 1) implicit-GEMM main
+    # loop; reverse local assignment removes the spills. Grouped / depthwise
+    # convs are tiny gathers and get slower with it, so they keep the defaults.
+    _hints = CONV_COMPILE_HINTS
+    if groups == 1:
+        _hints = {
+            **CONV_COMPILE_HINTS,
+            "llvm_options": {
+                **CONV_COMPILE_HINTS.get("llvm_options", {}),
+                "greedy-reverse-local-assignment": True,
+            },
+        }
+
     def _launch(y, x, weight, bias, stream=None):
-        with CompilationContext.compile_hints(CONV_COMPILE_HINTS):
+        with CompilationContext.compile_hints(_hints):
             return launch(y, x, weight, bias, *extra_args, stream=_as_stream(stream))
 
     def _compile(y, x, weight, bias, stream=None):
-        with CompilationContext.compile_hints(CONV_COMPILE_HINTS):
+        with CompilationContext.compile_hints(_hints):
             return flyc.compile(
                 launch, y, x, weight, bias, *extra_args, _as_stream(stream)
             )
@@ -739,6 +752,7 @@ def compile_conv3d_implicit(param: Conv3dImplicitParam):
     # object rather than captured here alone.
     _launch.extra_args = extra_args
     _launch.launcher = launch
+    _launch.compile_hints = _hints
     dyn_closure = (
         _dyn_hw_closure_key(kernel_grid, im2col_plan, scatter_plan, dyn_unit)
         if param.dyn_hw

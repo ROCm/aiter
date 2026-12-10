@@ -16,7 +16,16 @@ MAX_WAIT_SECONDS="${MAX_WAIT_SECONDS:-2700}"
 RETRY_INTERVAL_SECONDS="${RETRY_INTERVAL_SECONDS:-30}"
 REPO="${GITHUB_REPOSITORY:-}"
 
+get_effective_event_name() {
+  printf '%s\n' "${CHECK_SIGNAL_EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
+}
+
 get_target_branch() {
+  if [ -n "${CHECK_SIGNAL_HEAD_REF:-}" ]; then
+    printf '%s\n' "${CHECK_SIGNAL_HEAD_REF}"
+    return
+  fi
+
   if [ -n "${GITHUB_HEAD_REF:-}" ]; then
     printf '%s\n' "${GITHUB_HEAD_REF}"
     return
@@ -42,7 +51,12 @@ PY
 }
 
 get_target_head_sha() {
-  case "${GITHUB_EVENT_NAME:-}" in
+  if [ -n "${CHECK_SIGNAL_SHA:-}" ]; then
+    printf '%s\n' "${CHECK_SIGNAL_SHA}"
+    return
+  fi
+
+  case "$(get_effective_event_name)" in
     pull_request|pull_request_target)
       python3 - <<'PY'
 import json
@@ -65,8 +79,10 @@ PY
 
 find_checks_run_id() {
   local target_branch target_head_sha
+  local event_name
   target_branch="$(get_target_branch)"
   target_head_sha="$(get_target_head_sha)"
+  event_name="$(get_effective_event_name)"
 
   if [ -z "${REPO}" ]; then
     echo "GITHUB_REPOSITORY is required to locate the Checks workflow run." >&2
@@ -91,8 +107,8 @@ find_checks_run_id() {
   fi
 
   # Nightly workflows reuse the Checks result from the push run on the same SHA.
-  if [ -n "${GITHUB_EVENT_NAME:-}" ] && [ "${GITHUB_EVENT_NAME}" != "schedule" ]; then
-    gh_args+=(--event "${GITHUB_EVENT_NAME}")
+  if [ -n "${event_name:-}" ] && [ "${event_name}" != "schedule" ]; then
+    gh_args+=(--event "${event_name}")
   fi
 
   gh "${gh_args[@]}" \
