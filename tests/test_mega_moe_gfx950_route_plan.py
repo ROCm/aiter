@@ -38,6 +38,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FusedStage2Knobs,
     build_mega_moe_bundle_plan,
     fused_layout_supported,
+    instance_bundle_plan,
     large_m_buckets,
     large_m_layout_mtpr,
     nearest_token_bucket,
@@ -2335,305 +2336,102 @@ def test_r1_v3_small_m_hot_buckets(quant):
             assert (k2.comb_hot_reducers, k2.early_k, k2.early_p) == (512, 2, 12)
 
 
-# MegaMoEV2's post-GEMM2 norm and w1_gate_up.
+# Production profiles (aiter.aot.flydsl.mega_moe.production_jobs, keyed (world_size, experts_per_rank, model_dim,
+# inter_dim, topk, quant, combine_wire)) whose routed calls are not all fused yet: the largest max_tokens a rank the
+# fused routes take at any power-of-two capacity (0: none), the calls past it go staged. Pending fills; an entry
+# goes once its profile is fused at every max_tokens.
+_PRODUCTION_STAGED = {
+    # DeepSeek-V4-Pro EPLB r32 / r64 (52 / 56 experts a rank): not a fused layout.
+    (8, 52, 7168, 3072, 6, "a8w4", "auto"): 0,
+    (8, 52, 7168, 3072, 6, "a4w4", "auto"): 0,
+    (8, 56, 7168, 3072, 6, "a8w4", "auto"): 0,
+    (8, 56, 7168, 3072, 6, "a4w4", "auto"): 0,
+    # DeepSeek-V4.1-Flash DSpark draft MoE on EP4 / EP2: not a fused layout.
+    (4, 32, 5120, 2304, 3, "a8w4", "auto"): 0,
+    (4, 32, 5120, 2304, 3, "a4w4", "auto"): 0,
+    (2, 64, 5120, 2304, 3, "a8w4", "auto"): 0,
+    (2, 64, 5120, 2304, 3, "a4w4", "auto"): 0,
+    # The EP8 draft MoE: the small-input kernel only (BF16 rows; the large-input kernel sends FP8 rows).
+    (8, 16, 5120, 2304, 3, "a8w4", "auto"): 1024,
+    (8, 16, 5120, 2304, 3, "a4w4", "auto"): 1024,
+    # MiniMax-M3.1 EP4 on its BF16 combine wire: the small-input kernel only (SwiGLU-OAI, BF16 rows).
+    (4, 32, 6144, 3072, 4, "a8w4", "bf16"): 512,
+    (4, 32, 6144, 3072, 4, "a4w4", "bf16"): 512,
+}
 
 
-def _muse_norm_job(world=8, mtpr=2048):
+def _production_profiles():
     from aiter.aot.flydsl import mega_moe as aot
 
-    (job,) = (
-        job
-        for job in aot.production_jobs()
-        if job["post_gemm2_rmsnorm"]
-        and (job["world_size"], job["mtpr"]) == (world, mtpr)
-    )
-    return job
-
-
-def _build_muse(device, world=8, mtpr=2048, **overrides):
-    """The production Muse Spark instance of a job (norm, separated W1), built dry, with constructor
-    ``overrides``."""
-    from aiter.aot.flydsl import mega_moe as aot
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-    job = _muse_norm_job(world, mtpr)
-    return MegaMoEV2(
-        **{**aot._moe_kwargs(job), **overrides}, **aot._weights(job, device)
-    )
-
-
-@pytest.fixture
-def dry():
-    """The AOT dry-run context (FakeTensors on a logical cuda:0) and its device."""
-    import torch
-
-    from aiter.aot.flydsl import mega_moe as aot
-    from aiter.aot.flydsl.dry_run import dry_run
-
-    device = torch.device("cuda", 0)
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
-        yield device
-
-
-def test_mega_moe_v2_refuses_an_unknown_w1_gate_up(dry):
-    with pytest.raises(ValueError, match="w1_gate_up must be"):
-        _build_muse(dry, w1_gate_up="gate_first")
-
-
-@pytest.mark.parametrize(
-    "overrides, match",
-    [
-        ({}, "post_gemm2_rmsnorm: the small-input route"),
-        (
-            {"post_gemm2_rmsnorm": False, "post_gemm2_rms_zero_centered": False},
-            "w1_gate_up='separated': the small-input route",
-        ),
-    ],
-)
-def test_norm_and_separated_w1_refuse_small_input_capacities(dry, overrides, match):
-    """Norm and separated W1 have no small-input route: their capacities are refused."""
-    with pytest.raises(ValueError, match=match):
-        _build_muse(dry, small_m_mtprs=(256,), **overrides)
-
-
-def test_norm_instance_shape(dry):
-    """A norm instance builds no small-input route."""
-    import torch
-
-    moe = _build_muse(dry)
-    assert moe._bundle_plan.small_m_mtprs == ()
-    assert moe._small_m_runtimes == []
-    assert moe._bundle_plan.large_m and moe._large_m is not None
-    assert moe._unit_wts.shape == (moe.mtpr, moe.topk)
-    assert moe._unit_wts.dtype == torch.float32
-    assert (
-        moe.comb_cfg.combine_block_num
-        == torch.cuda.get_device_properties(moe.dev).multi_processor_count
-    )
-    assert moe.comb_cfg.combine_warp_num_per_block == 8
-
-
-@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-@pytest.mark.parametrize("layout", sorted(_ROUTED_LAYOUTS))
-def test_post_norm_excludes_the_v41_flash_large_input_tunes(layout, quant):
-    """V4.1-Flash large-input tunes split columns or merge rows, which the norm excludes."""
-    shape = _ROUTED_LAYOUTS[layout]
-    unsupported = {
-        (mtpr, bucket)
-        for mtpr in LARGE_M_MTPRS
-        for bucket in large_m_buckets(mtpr)
-        if not post_norm_supported(
-            select_fused_config(bucket, mtpr, quant=quant, **shape)
+    profiles = {}
+    for job in aot.production_jobs():
+        key = (
+            job["world_size"],
+            job["experts_per_rank"],
+            job["model_dim"],
+            job["inter_dim"],
+            job["topk"],
+            job["quant"],
+            job["combine_wire"],
         )
-    }
-    assert bool(unsupported) == layout.startswith("v41_flash"), unsupported
-    for world in MUSE_SPARK_WORLDS:
-        for mtpr in LARGE_M_MTPRS:
-            for bucket in large_m_buckets(mtpr):
-                assert post_norm_supported(
-                    select_fused_config(
-                        bucket, mtpr, quant="a4w4", **_muse_spark_shape(world)
-                    )
+        profiles[key] = job
+    return aot, profiles
+
+
+def test_production_profiles_route_fused():
+    """Every production profile, routed as ATOM builds it (aiter.aot.flydsl.mega_moe) at every power-of-two
+    capacity: each call that passes max_tokens takes a fused route, launching a config its kernel has, unless
+    _PRODUCTION_STAGED lists the profile -- then exactly the calls past its fused rows go staged.
+    """
+    aot, profiles = _production_profiles()
+    assert set(_PRODUCTION_STAGED) <= set(profiles)
+    for key, job in sorted(profiles.items()):
+        world, epr, model_dim, inter_dim, topk, quant, wire = key
+        fused_rows = _PRODUCTION_STAGED.get(key, MAX_MTPR_CLASS)
+        for log2 in range(MAX_MTPR_CLASS.bit_length()):
+            mtpr = 1 << log2
+            plan, _ = instance_bundle_plan(
+                mtpr,
+                arch=aot.ARCH,
+                num_cu=aot.NUM_CU,
+                world_size=world,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                experts=world * epr,
+                topk=topk,
+                quant=quant,
+                swiglu_limit=job["swiglu_limit"],
+                act=job["act"],
+                routed=True,
+                combine_wire=wire,
+            )
+            launched = set()
+            for max_tokens in range(1, mtpr + 1):
+                route, capacity = plan.route_for(max_tokens)
+                assert (route != ROUTE_STAGED) == (max_tokens <= fused_rows), (
+                    key,
+                    mtpr,
+                    max_tokens,
+                    route,
                 )
-
-
-@pytest.mark.parametrize(
-    "shape, mtpr",
-    [
-        (V41_FLASH_EP8_SHAPE, 8192),
-        (V41_FLASH_EP4_SHAPE, 8192),
-        (V41_FLASH_EP2_SHAPE, 8192),
-    ],
-    ids=["ep8", "ep4", "ep2"],
-)
-def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mtpr):
-    """A norm instance with a comb_split / ret_merge bucket is refused at construction."""
-    from aiter.aot.flydsl import mega_moe as aot
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-    job = next(
-        job
-        for job in aot.production_jobs(quants=("a4w4",))
-        if job["mtpr"] == mtpr
-        and not job["post_gemm2_rmsnorm"]
-        and all(job[key] == value for key, value in shape.items())
-    )
-    kwargs = aot._moe_kwargs(job)
-    with pytest.raises(ValueError, match="post_gemm2_rmsnorm: the large-input config"):
-        MegaMoEV2(**dict(kwargs, post_gemm2_rmsnorm=True), **aot._weights(job, dry))
-    # The same instance without the norm builds.
-    MegaMoEV2(**kwargs, **aot._weights(job, dry))
-
-
-def test_bind_weights_refuses_w1_tags_against_the_layout(dry):
-    """bind_weights checks the tags before rebinding."""
-    from aiter.aot.flydsl import mega_moe as aot
-
-    moe = _build_muse(dry)
-    job = _muse_norm_job()
-    interleaved = aot._weights(dict(job, w1_gate_up="interleaved"), dry)
-    with pytest.raises(ValueError, match="w1 is interleaved"):
-        moe.bind_weights(**interleaved)
-    # The matching order still binds.
-    moe.bind_weights(**aot._weights(job, dry))
-
-
-def _norm_stub(mtpr=2048, topk=8, model_dim=64):
-    """Norm instance without its constructor (CPU)."""
-    import torch
-
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-    moe = object.__new__(MegaMoEV2)
-    moe.post_gemm2_rmsnorm, moe.post_gemm2_rms_zero_centered = True, True
-    moe.mtpr, moe.topk, moe.model_dim = mtpr, topk, model_dim
-    moe.dev = torch.device("cpu")
-    moe._unit_wts = torch.ones(mtpr, topk)
-    moe._bundle_plan = _plan(mtpr, small=(), large=True)
-    return moe
-
-
-def test_post_norm_arguments_are_checked_before_any_launch():
-    """Refusals come before dispatch, so no rank waits on a peer that raised."""
-    import torch
-
-    moe = _norm_stub()
-    weight = torch.ones(moe.model_dim, dtype=torch.bfloat16)
-    assert moe._post_norm(weight, 1e-5) == (weight, 1e-5)
-    assert moe._post_norm(weight, 1)[1] == 1.0
-    bad_weights = [
-        ("is required", None),
-        ("contiguous bfloat16", weight.float()),
-        (
-            "contiguous bfloat16",
-            torch.ones(2 * moe.model_dim, dtype=torch.bfloat16)[::2],
-        ),
-        ("must have shape", torch.ones(moe.model_dim + 1, dtype=torch.bfloat16)),
-        (
-            "must have shape",
-            torch.ones(moe.model_dim, dtype=torch.bfloat16, device="meta"),
-        ),
-    ]
-    for match, bad in bad_weights:
-        with pytest.raises(ValueError, match=match):
-            moe._post_norm(bad, 1e-6)
-    with pytest.raises(ValueError, match="contiguous bfloat16"):
-        moe._post_norm([1.0] * moe.model_dim, 1e-6)
-    for eps in (0, -1e-6, float("nan")):
-        with pytest.raises(ValueError, match="eps must be positive"):
-            moe._post_norm(weight, eps)
-    # Without the norm, a weight is a mistake and none is the call.
-    moe.post_gemm2_rmsnorm = False
-    assert moe._post_norm(None, 1e-6) is None
-    with pytest.raises(ValueError, match="needs post_gemm2_rmsnorm=True"):
-        moe._post_norm(weight, 1e-6)
-
-
-def test_staged_post_norm_sends_unit_weights_and_combines_with_the_routers():
-    import torch
-
-    moe = _norm_stub()
-    weight = torch.ones(moe.model_dim, dtype=torch.bfloat16)
-    wts = torch.rand(5, moe.topk)
-    sent, norm = moe._staged_post_norm(wts, 5, (weight, 1e-5))
-    assert sent.shape == (5, moe.topk) and bool((sent == 1).all())
-    assert sent.data_ptr() == moe._unit_wts.data_ptr()
-    assert norm[0] is weight and norm[1] == 1e-5 and norm[2] is wts
-    # Without the norm the router weights are the dispatch weights.
-    assert moe._staged_post_norm(wts, 5, None) == (wts, None)
-    for bad in (
-        wts.double(),
-        torch.rand(5, 2 * moe.topk)[:, ::2],
-        torch.rand(4, moe.topk),
-        torch.rand(5, moe.topk, device="meta"),
-    ):
-        with pytest.raises(ValueError):
-            moe._staged_post_norm(bad, 5, (weight, 1e-5))
-
-
-class _Recorder:
-    """Records the calls of the method it replaces."""
-
-    def __init__(self, result="out"):
-        self.calls, self.result = [], result
-
-    def __call__(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
-        return self.result
-
-
-def test_norm_reaches_every_route(monkeypatch):
-    """forward() hands (weight, eps) to the route it picks; without a weight it refuses before any launch."""
-    import contextlib
-
-    import torch
-
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
-
-    monkeypatch.setattr(mega_moe_v2, "torch_stream", lambda stream: stream)
-    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
-    moe = _norm_stub()
-    weight = torch.ones(moe.model_dim, dtype=torch.bfloat16)
-    rows = 5
-    x = torch.zeros(rows, moe.model_dim, dtype=torch.bfloat16)
-    x_q, scales = torch.zeros(rows, moe.model_dim // 2, dtype=torch.uint8), None
-    wts = torch.rand(rows, moe.topk)
-    ids = torch.zeros(rows, moe.topk, dtype=torch.int32)
-    norm = {"post_gemm2_rms_weight": weight, "post_gemm2_rms_eps": 1e-5}
-
-    # forward(): the route picked by max_tokens, with _post_norm()'s tuple.
-    moe._forward_route = forward_route = _Recorder()
-    for max_tokens, route in ((None, ROUTE_STAGED), (2048, ROUTE_LARGE_M)):
-        forward_route.calls.clear()
-        assert moe.forward(x, wts, ids, max_tokens=max_tokens, **norm) == "out"
-        ((args, kwargs),) = forward_route.calls
-        assert args[0] == (route, 2048) and kwargs["post_norm"] == (weight, 1e-5)
-    # shared_in: the dense path adds its rows to the routed ones, the norm still on the routed call.
-    shared = torch.ones(rows, moe.model_dim, dtype=torch.bfloat16)
-    moe._large_m = types.SimpleNamespace(shared_in_ready=lambda *_: False)
-    forward_route.result = torch.zeros(moe.mtpr, moe.model_dim, dtype=torch.bfloat16)
-    forward_route.calls.clear()
-    out = moe.forward(
-        x,
-        wts,
-        ids,
-        max_tokens=2048,
-        shared_in=types.SimpleNamespace(dense=lambda: shared),
-        **norm,
-    )
-    assert forward_route.calls[0][1]["post_norm"] == (weight, 1e-5)
-    assert bool((out[:rows] == 1).all()) and not bool(out[rows:].any())
-    # A norm instance's calls need a weight; nothing launches without one.
-    forward_route.calls.clear()
-    with pytest.raises(ValueError, match="post_gemm2_rms_weight is required"):
-        moe.forward(x, wts, ids, max_tokens=2048)
-    with pytest.raises(ValueError, match="post_gemm2_rms_weight is required"):
-        moe.forward_prequant(x_q, scales, wts, ids, max_tokens=2048)
-    assert not forward_route.calls
-
-    # _launch_route(): the large-input route's keyword is there with the norm and absent without it.
-    moe._large_m = large = types.SimpleNamespace(forward=_Recorder())
-    moe._launch_route(
-        (ROUTE_LARGE_M, 2048), x, wts, ids, True, None, None, 2048, (weight, 1e-5)
-    )
-    moe._launch_route((ROUTE_LARGE_M, 2048), x, wts, ids, True, None, None, 2048, None)
-    assert large.forward.calls[0][1]["post_norm"] == (weight, 1e-5)
-    assert "post_norm" not in large.forward.calls[1][1]
-
-    # forward_prequant(): staged through _run_joint, large-input as the keyword.
-    moe._run_joint = run_joint = _Recorder()
-    assert moe.forward_prequant(x_q, scales, wts, ids, **norm) == "out"
-    ((args, kwargs),) = run_joint.calls
-    sent = args[2]
-    assert sent.data_ptr() == moe._unit_wts.data_ptr() and sent.shape == (
-        rows,
-        moe.topk,
-    )
-    assert kwargs["post_norm"][:2] == (weight, 1e-5) and kwargs["post_norm"][2] is wts
-    moe._large_m = types.SimpleNamespace(forward_prequant=_Recorder())
-    assert moe.forward_prequant(x_q, scales, wts, ids, max_tokens=2048, **norm) == "out"
-    ((args, kwargs),) = moe._large_m.forward_prequant.calls
-    assert kwargs["post_norm"] == (weight, 1e-5)
+                if route == ROUTE_SMALL_M:
+                    launched.add((capacity, max_tokens))
+                elif route == ROUTE_LARGE_M:
+                    launched.add((capacity, max(max_tokens, LARGE_M_MIN_TOKENS)))
+            buckets = {
+                (capacity, nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS))
+                for capacity, rows in launched
+            }
+            for capacity, bucket in buckets:
+                select_fused_config(
+                    bucket,
+                    capacity,
+                    world_size=world,
+                    experts_per_rank=epr,
+                    model_dim=model_dim,
+                    inter_dim=inter_dim,
+                    quant=quant,
+                )
 
 
 # EP8 Kimi-K3: 896 experts (112 a rank), top-16, 3584x3072, SiTUv2 without a SwiGLU clamp.

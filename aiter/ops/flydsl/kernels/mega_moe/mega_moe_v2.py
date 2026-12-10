@@ -30,15 +30,8 @@ from .mega_moe_config import (
     ROUTE_SMALL_M,
     MegaMoEConfig,
     Stage1Config,
-    build_mega_moe_bundle_plan,
     fixed_stage1_epoch_slot_count,
-    fused_layout_supported,
-    instance_small_m_mtprs,
-    large_m_buckets,
-    large_m_layout_mtpr,
-    post_norm_supported,
-    select_fused_config,
-    small_m_cu_supported,
+    instance_bundle_plan,
 )
 from .mega_moe_stage1 import stage1_output_buffers, stage1_output_nbytes
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
@@ -153,26 +146,12 @@ class MegaMoEV2:
         # routed=True: the caller passes forward(max_tokens=...), so the fused routes this layout supports are
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
-        # small-input capacities either way. On FUSED_ONLY_LAYOUTS (EP8 Kimi-K3) an instance with fused routes
-        # takes no staged route (MegaMoEBundlePlan.fused_only).
-        self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
-        self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
-        if self.post_gemm2_rmsnorm:
-            if small_m_mtprs:
-                raise ValueError("post_gemm2_rmsnorm: the small-input route has no post-GEMM2 RMSNorm")
-            small_m_mtprs = ()
-            self._unit_wts = torch.ones(
-                self.mtpr, self.topk, dtype=torch.float32, device=self.dev
-            )
-        if self.w1_gate_up_separated:
-            if small_m_mtprs:
-                raise ValueError("w1_gate_up='separated': the small-input route reads interleaved W1")
-            small_m_mtprs = ()
-        small_m_mtprs = instance_small_m_mtprs(
-            small_m_mtprs, routed, self.world_size, self.epr, self.model_dim, self.inter_dim
-        )
-        fused = fused_layout_supported(
+        # small-input capacities either way. Under combine_wire "bf16" the large-input kernel (FP8 combine
+        # only) is not built: the calls it would take go staged.
+        self._bundle_plan, self.large_m_dropped = instance_bundle_plan(
+            self.mtpr,
             arch=get_gfx_runtime(),
+            num_cu=torch.cuda.get_device_properties(self.dev).multi_processor_count,
             world_size=self.world_size,
             model_dim=self.model_dim,
             inter_dim=self.inter_dim,
@@ -182,56 +161,10 @@ class MegaMoEV2:
             swiglu_limit=self.swiglu_limit,
             act=self.act,
             fanout_masks=self._initial_fanout_masks,
-        )
-        num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
-        large_m = (
-            fused
-            and routed
-            and large_m_layout_mtpr(
-                self.mtpr,
-                world_size=self.world_size,
-                experts_per_rank=self.epr,
-                model_dim=self.model_dim,
-                inter_dim=self.inter_dim,
-                quant=quant,
-                combine_wire=combine_wire,
-            )
-        )
-        # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged
-        # (FUSED_ONLY_LAYOUTS raise in build_mega_moe_bundle_plan instead).
-        self.large_m_dropped = large_m and combine_wire == "bf16"
-        if self.post_gemm2_rmsnorm and large_m and not self.large_m_dropped:
-            # Refuse here: a bucket's config with comb_split / ret_merge fails only at its first call.
-            for bucket in large_m_buckets(self.mtpr):
-                config = select_fused_config(
-                    bucket, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
-                    model_dim=self.model_dim, inter_dim=self.inter_dim, quant=quant,
-                    combine_wire=self.combine_wire,
-                )
-                if not post_norm_supported(config):
-                    k2 = config.fused_stage2
-                    raise ValueError(
-                        f"post_gemm2_rmsnorm: the large-input config of the {bucket}-token bucket has "
-                        f"comb_split={k2.comb_split}, ret_merge={k2.ret_merge}, which "
-                        "the post-GEMM2 RMSNorm excludes (it needs each route's whole unweighted row)"
-                    )
-        self._bundle_plan = build_mega_moe_bundle_plan(
-            self.mtpr,
-            a_dtype=self._a_dtype,
-            p2p_quant=stage2_p2p_quant,
-            experts_per_rank=self.epr,
-            model_dim=self.model_dim,
-            inter_dim=self.inter_dim,
-            world_size=self.world_size,
-            small_m_mtprs=(
-                tuple(small_m_mtprs)
-                if fused
-                and small_m_cu_supported(num_cu)
-                and (self.world_size, self.epr, self.model_dim, self.inter_dim)
-                not in LARGE_M_ONLY_LAYOUTS
-                else ()
-            ),
-            large_m=large_m and not self.large_m_dropped,
+            small_m_mtprs=small_m_mtprs,
+            routed=routed,
+            stage2_p2p_quant=stage2_p2p_quant,
+            combine_wire=combine_wire,
         )
         self._active_bundle_entry = None
         self.max_recv = self.world_size * self.mtpr

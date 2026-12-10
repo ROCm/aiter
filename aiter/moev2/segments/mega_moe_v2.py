@@ -78,18 +78,10 @@ class MegaV2Spec:
     def bundle_plan(self, arch: str, num_cu: int):
         """The instance's bundle plan, as its constructor builds it on `arch` with
         `num_cu` CUs."""
-        cfg = _config()
-        epr = self.experts // self.world_size
-        small = cfg.instance_small_m_mtprs(
-            self.small_m_mtprs,
-            self.routed,
-            self.world_size,
-            epr,
-            self.model_dim,
-            self.inter_dim,
-        )
-        fused = cfg.fused_layout_supported(
+        return _config().instance_bundle_plan(
+            self.max_tok_per_rank,
             arch=arch,
+            num_cu=num_cu,
             world_size=self.world_size,
             model_dim=self.model_dim,
             inter_dim=self.inter_dim,
@@ -99,34 +91,10 @@ class MegaV2Spec:
             swiglu_limit=float(self.swiglu_limit),
             act=self.act,
             fanout_masks=tuple(int(m) for m in self.fanout_masks),
-        )
-        return cfg.build_mega_moe_bundle_plan(
-            self.max_tok_per_rank,
-            a_dtype="fp4" if self.quant == "a4w4" else "fp8",
-            p2p_quant=self.stage2_p2p_quant,
-            experts_per_rank=epr,
-            model_dim=self.model_dim,
-            inter_dim=self.inter_dim,
-            world_size=self.world_size,
-            small_m_mtprs=(
-                tuple(small)
-                if fused
-                and cfg.small_m_cu_supported(num_cu)
-                and (self.world_size, epr, self.model_dim, self.inter_dim)
-                not in cfg.LARGE_M_ONLY_LAYOUTS
-                else ()
-            ),
-            large_m=fused
-            and self.routed
-            and cfg.large_m_layout_mtpr(
-                self.max_tok_per_rank,
-                world_size=self.world_size,
-                experts_per_rank=epr,
-                model_dim=self.model_dim,
-                inter_dim=self.inter_dim,
-                quant=self.quant,
-            ),
-        )
+            small_m_mtprs=self.small_m_mtprs,
+            routed=self.routed,
+            stage2_p2p_quant=self.stage2_p2p_quant,
+        )[0]
 
 
 def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale, device=None):
