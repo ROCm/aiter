@@ -1,7 +1,9 @@
-# The gfx942 short-query path of unified_attention (kernel_unified_attention_short_q):
-# speculative-decode verify batches (q_len 2-4) against an fp32 torch reference and
-# against the 3D split-KV launch they took before, on gpt-oss shapes (64/8 heads,
-# head 64, page 64, BF16 KV, with and without sinks).
+# The gfx942 short-query path of unified_attention (kernel_unified_attention_short_q
+# and, from _GFX942_SHORT_Q_BALANCED_MIN_SEQS sequences on, the equal-work split
+# kernel_unified_attention_short_q_balanced): speculative-decode verify batches
+# (q_len 2-4) against an fp32 torch reference and against the 3D split-KV launch they
+# took before, on gpt-oss shapes (64/8 heads, head 64, page 64, BF16 KV, with and
+# without sinks), each split forced on every case.
 import pytest
 import torch
 
@@ -135,6 +137,21 @@ def _uniform(n, ctx, q_len=3):
     return [(q_len, ctx)] * n
 
 
+def _ragged(n, lo=2000, hi=130000, q_len=3, seed=0):
+    """A serving batch's context mix: n contexts spread over [lo, hi)."""
+    g = torch.Generator().manual_seed(seed)
+    ctx = torch.randint(lo, hi, (n,), generator=g).tolist()
+    return [(q_len, c) for c in ctx]
+
+
+# the split each test forces: the fixed segment count, or the equal-work split
+SPLITS = {"fixed": 1 << 30, "balanced": 1}
+
+
+def _force_split(monkeypatch, split):
+    monkeypatch.setattr(ua, "_GFX942_SHORT_Q_BALANCED_MIN_SEQS", SPLITS[split])
+
+
 CASES = {
     "q3 35 seqs @46.4k": _uniform(35, 46400),
     "q3 1 seq @47.6k (64 segments)": _uniform(1, 47600),
@@ -146,22 +163,50 @@ CASES = {
     "q 1-4 mixed": [(4, 9000), (1, 3000), (2, 8000), (3, 47600), (4, 70), (1, 0)],
     "q2 34 seqs @47.6k": _uniform(34, 47600, 2),
     "q4 34 seqs @47.6k": _uniform(34, 47600, 4),
+    "q3 35 seqs ragged 2k-130k": _ragged(35),
+    "q3 1 seq @130k among 8 short (chunk from the longest)": _uniform(8, 2000)
+    + _uniform(1, 130000),
+    "q3 segment ends at the causal limit": [(3, 64 * m - 1) for m in (2, 17, 200)]
+    + [(3, 64 * m) for m in (2, 17, 200)]
+    + _uniform(2, 3000),
+    "q 1-4 mixed over 9 seqs": [
+        (4, 9000),
+        (1, 3000),
+        (2, 8000),
+        (3, 47600),
+        (4, 70),
+        (1, 0),
+        (2, 130000),
+        (3, 64),
+        (4, 20000),
+    ],
 }
 
 
+@pytest.mark.parametrize("split", list(SPLITS))
 @pytest.mark.parametrize("use_sinks", [True, False])
 @pytest.mark.parametrize("name", list(CASES))
-def test_short_q_matches_reference_and_3d(name, use_sinks, monkeypatch):
+def test_short_q_matches_reference_and_3d(name, use_sinks, split, monkeypatch):
     rows = CASES[name]
     b = _batch(rows)
     sinks = _sinks() if use_sinks else None
+    _force_split(monkeypatch, split)
     calls = []
-    short_q = ua._unified_attention_short_q_triton
-    monkeypatch.setattr(
-        ua, "_unified_attention_short_q_triton", lambda p: calls.append(1) or short_q(p)
-    )
+    for fn in (
+        "_unified_attention_short_q_triton",
+        "_unified_attention_short_q_balanced_triton",
+    ):
+        orig = getattr(ua, fn)
+        monkeypatch.setattr(
+            ua,
+            fn,
+            lambda *a, _fn=fn, _orig=orig, **k: calls.append(_fn) or _orig(*a, **k),
+        )
     out = _unified_attention(b, sinks)
     assert calls, "the batch did not take the short-query path"
+    assert (split == "balanced") == (
+        "_unified_attention_short_q_balanced_triton" in calls
+    )
     ref = _torch_ref(rows, b, sinks)
     monkeypatch.setattr(ua, "use_short_q_kernel", lambda *a, **k: False)
     out_3d = _unified_attention(b, sinks)
@@ -170,30 +215,60 @@ def test_short_q_matches_reference_and_3d(name, use_sinks, monkeypatch):
     assert _within_ulp(out, out_3d)
 
 
-def test_short_q_padded_batch():
+@pytest.mark.parametrize("split", list(SPLITS))
+def test_short_q_padded_batch(split, monkeypatch):
     """CUDA-graph padding (seq_len 0 sequences, trailing token rows): the real
-    rows match the 3D launch, the padded rows get what its reduce writes."""
-    rows = _uniform(29, 9000)
+    rows match the 3D launch; the padded rows get what its reduce writes (the
+    fixed split) or zeros (the equal-work split)."""
+    _force_split(monkeypatch, split)
+    rows = _ragged(29, hi=60000)
     b = _batch(rows, pad_seqs=3, pad_tokens=9)
     sinks = _sinks()
     out = _unified_attention(b, sinks)
-    orig = ua.use_short_q_kernel
-    ua.use_short_q_kernel = lambda *a, **k: False
-    try:
-        out_3d = _unified_attention(b, sinks)
-    finally:
-        ua.use_short_q_kernel = orig
+    monkeypatch.setattr(ua, "use_short_q_kernel", lambda *a, **k: False)
+    out_3d = _unified_attention(b, sinks)
     torch.cuda.synchronize()
     n = 3 * 29
     assert _within_ulp(out[:n], out_3d[:n])
-    assert torch.equal(out[n:].isnan(), out_3d[n:].isnan())
-    assert torch.equal(out[n:].nan_to_num(), out_3d[n:].nan_to_num())
+    if split == "balanced":
+        assert torch.equal(out[n:], torch.zeros_like(out[n:]))
+    else:
+        assert torch.equal(out[n:].isnan(), out_3d[n:].isnan())
+        assert torch.equal(out[n:].nan_to_num(), out_3d[n:].nan_to_num())
 
 
-@pytest.mark.parametrize("num_seqs", [1, 8, 48, 64])
+@pytest.mark.parametrize("num_seqs", [7, 8])
+def test_short_q_balanced_threshold(num_seqs, monkeypatch):
+    """The equal-work split from _GFX942_SHORT_Q_BALANCED_MIN_SEQS sequences on."""
+    calls = []
+    orig = ua._unified_attention_short_q_balanced_triton
+    monkeypatch.setattr(
+        ua,
+        "_unified_attention_short_q_balanced_triton",
+        lambda *a, **k: calls.append(1) or orig(*a, **k),
+    )
+    b = _batch(_uniform(num_seqs, 3000))
+    _unified_attention(b, _sinks())
+    assert bool(calls) == (num_seqs >= ua._GFX942_SHORT_Q_BALANCED_MIN_SEQS)
+
+
+@pytest.mark.parametrize("split", list(SPLITS))
+def test_short_q_dominant_sink(split, monkeypatch):
+    """A sink far above every score: counted once per row on both splits."""
+    _force_split(monkeypatch, split)
+    rows = _ragged(12, hi=40000)
+    b = _batch(rows)
+    sinks = torch.full((NUM_HEADS,), 12.0, device="cuda")
+    out = _unified_attention(b, sinks)
+    ref = _torch_ref(rows, b, sinks)
+    torch.cuda.synchronize()
+    assert (out.float() - ref).abs().max().item() <= 3e-2
+
+
+@pytest.mark.parametrize("num_seqs", [1, 8, 35, 48, 64])
 def test_short_q_graph_replay(num_seqs):
-    """Captured once, replayed on other context lengths and queries of the same
-    shapes: identical to an eager launch."""
+    """Captured once, replayed on other context lengths (uniform and ragged) and
+    queries of the same shapes: identical to an eager launch."""
     sinks = _sinks()
     b = _batch(_uniform(num_seqs, 47600), seed=4)
     out = torch.empty_like(b["q"])
@@ -226,8 +301,16 @@ def test_short_q_graph_replay(num_seqs):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run(out)
-    for ctx in (47600, 20000, 64, 0):
-        b["seqused_k"].fill_(ctx + 3)
+    ragged = torch.tensor(
+        [c + 3 for _, c in _ragged(num_seqs, hi=47600, seed=num_seqs)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    for ctx in (47600, 20000, 64, 0, "ragged"):
+        if ctx == "ragged":
+            b["seqused_k"].copy_(ragged)
+        else:
+            b["seqused_k"].fill_(ctx + 3)
         b["q"].normal_()
         graph.replay()
         eager = run(torch.empty_like(out))

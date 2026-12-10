@@ -17,6 +17,8 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention import (
 )
 from aiter.ops.triton._triton_kernels.attention.unified_attention_short_q import (
     kernel_unified_attention_short_q,
+    kernel_unified_attention_short_q_balanced,
+    reduce_segments_short_q_balanced,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
@@ -144,6 +146,16 @@ _UA2D_FUSED_EPILOGUE_MIN_KV = int(
 # query rows per KV head, the shapes it was tuned and tested on.
 _GFX942_SHORT_Q_MAX_SEQLEN_Q = 4
 _GFX942_SHORT_Q_MAX_ROWS = 32
+# From this many sequences on, the short-query path splits the KV in equal-work
+# segments (kernel_unified_attention_short_q_balanced): one chunk length for the batch,
+# _GFX942_SHORT_Q_BALANCED_ITEMS_PER_CU work items per CU and KV head (2.5; 2-5 swept),
+# at most _GFX942_SHORT_Q_BALANCED_MAX_SEGMENTS per sequence. A serving batch mixes
+# 2k-130k contexts, where the fixed split's long sequences form the tail of the grid:
+# 35-51 sequences of that mix on MI300X read at 82-84% of HBM against 71-77%. Under 8
+# sequences the fixed split is as fast or faster (one 130k sequence: 111 against 126 us).
+_GFX942_SHORT_Q_BALANCED_MIN_SEQS = 8
+_GFX942_SHORT_Q_BALANCED_MAX_SEGMENTS = 64
+_GFX942_SHORT_Q_BALANCED_ITEMS_PER_CU = 2.5
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
@@ -715,6 +727,13 @@ def _short_q_num_segments(num_seqs: int) -> int:
 def _unified_attention_short_q_triton(
     params: _UAParams, final_out, output_gate=None, output_rows=None
 ):
+    if (
+        params.num_seqs >= _GFX942_SHORT_Q_BALANCED_MIN_SEQS
+        and output_gate is None
+        and output_rows is None
+    ):
+        _unified_attention_short_q_balanced_triton(params, final_out)
+        return
     NUM_SEGMENTS = _short_q_num_segments(params.num_seqs)
     segm_output = torch.empty(
         params.num_tokens,
@@ -780,6 +799,91 @@ def _unified_attention_short_q_triton(
         params.block_size,
         output_gate=output_gate,
         output_rows=output_rows,
+    )
+
+
+def _unified_attention_short_q_balanced_triton(params: _UAParams, final_out):
+    # The grid and the partials depend on the batch shape only (TARGET + num_seqs
+    # work items per KV head), so a CUDA graph replays the launch on any context
+    # lengths; both kernels derive the split from seq_lens on the device.
+    target = int(get_num_sms() * _GFX942_SHORT_Q_BALANCED_ITEMS_PER_CU)
+    num_items = target + params.num_seqs
+    block_m = max(
+        16,
+        triton.next_power_of_2(int(params.max_seqlen_q) * params.num_queries_per_kv),
+    )
+    seqs_padded = max(16, triton.next_power_of_2(params.num_seqs))
+    part_output = torch.empty(
+        num_items,
+        params.num_kv_heads,
+        block_m,
+        params.head_size_v,
+        dtype=torch.float32,
+        device=params.q.device,
+    )
+    part_max = torch.empty(
+        num_items,
+        params.num_kv_heads,
+        block_m,
+        dtype=torch.float32,
+        device=params.q.device,
+    )
+    part_expsum = torch.empty_like(part_max)
+    kernel_unified_attention_short_q_balanced[(num_items * params.num_kv_heads,)](
+        part_output_ptr=part_output,
+        part_max_ptr=part_max,
+        part_expsum_ptr=part_expsum,
+        query_ptr=params.q,
+        key_cache_ptr=params.k,
+        value_cache_ptr=params.v,
+        sink_ptr=params.sinks,
+        block_tables_ptr=params.block_table,
+        seq_lens_ptr=params.seqused_k,
+        query_start_len_ptr=params.cu_seqlens_q,
+        qk_scale=params.softmax_scale * 1.4426950408889634,
+        num_seqs=params.num_seqs,
+        query_stride_0=params.q.stride(0),
+        query_stride_1=params.q.stride(1),
+        block_table_stride=params.block_table.stride(0),
+        stride_k_cache_0=params.k.stride(0),
+        stride_k_cache_1=params.k.stride(1),
+        stride_k_cache_2=params.k.stride(2),
+        stride_v_cache_0=params.v.stride(0),
+        stride_v_cache_1=params.v.stride(1),
+        stride_v_cache_2=params.v.stride(2),
+        num_kv_heads=params.num_kv_heads,
+        num_queries_per_kv=params.num_queries_per_kv,
+        BLOCK_M=block_m,
+        HEAD_SIZE=params.head_size,
+        BLOCK_SIZE=params.block_size,
+        MAX_SEGMENTS=_GFX942_SHORT_Q_BALANCED_MAX_SEGMENTS,
+        TARGET=target,
+        SEQS_PADDED=seqs_padded,
+        USE_SINKS=(params.sinks is not None),
+        num_warps=1,
+        num_stages=1,
+        waves_per_eu=2,
+    )
+    reduce_segments_short_q_balanced[(params.num_tokens, params.num_kv_heads)](
+        output_ptr=final_out,
+        part_output_ptr=part_output,
+        part_max_ptr=part_max,
+        part_expsum_ptr=part_expsum,
+        seq_lens_ptr=params.seqused_k,
+        query_start_len_ptr=params.cu_seqlens_q,
+        num_seqs=params.num_seqs,
+        output_stride_0=final_out.stride(0),
+        output_stride_1=final_out.stride(1),
+        num_kv_heads=params.num_kv_heads,
+        num_queries_per_kv=params.num_queries_per_kv,
+        BLOCK_M=block_m,
+        HEAD_SIZE=params.head_size_v,
+        BLOCK_SIZE=params.block_size,
+        MAX_SEGMENTS=_GFX942_SHORT_Q_BALANCED_MAX_SEGMENTS,
+        TARGET=target,
+        SEQS_PADDED=seqs_padded,
+        num_warps=2,
+        num_stages=1,
     )
 
 
