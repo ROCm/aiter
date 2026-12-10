@@ -52,6 +52,36 @@ FIXED_TILE = {"tile_m": 32, "tile_n": 64, "tile_k": 128}
 DEFAULT_NK = [(256, 512), (512, 1024), (4608, 5120), (5120, 2304)]
 DEFAULT_M = [1, 32, 77, 256]
 PLACEMENT_MNK = [(64, 256, 512), (77, 512, 1024)]
+# The public op's default shapes when its tuned table has no row for this GPU, as
+# test_gemm_a8w8_mxfp8_bpreshuffle.py falls back: the gfx950 (N, K) of the FP8
+# DeepSeek-V4.1-Flash dense table (model_configs/dsv41_a8w8_blockscale_mxscale_*),
+# its attention, indexer, compressor, shared-expert, Engram and DSpark layers and
+# their TP / SP shards, less K = 288 / 320 / 576 (the kernel needs K % 128 == 0).
+DSV41_DENSE_NK = [
+    (512, 5120),
+    (640, 5120),
+    (1152, 5120),
+    (1536, 5120),
+    (1792, 5120),
+    (2304, 5120),
+    (3200, 6144),
+    (4096, 1280),
+    (4608, 5120),
+    (5120, 1024),
+    (5120, 1152),
+    (5120, 2048),
+    (5120, 2304),
+    (5120, 4096),
+    (5120, 8192),
+    (5120, 15360),
+    (6400, 6144),
+    (8192, 1280),
+    (12800, 6144),
+    (16384, 1280),
+    (25600, 6144),
+    (32768, 1280),
+]
+DSV41_M = [1, 32, 256]
 
 
 def calc_diff(x, y):
@@ -193,6 +223,72 @@ def test_scale_placement(m, n, k):
     return ret
 
 
+@benchmark()
+def test_gemm_a8w4_mxfp8(m, n, k, dtype):
+    """The public op as a caller runs it: no kernelName, so the tuned row of this GPU
+    or the heuristic picks the tile; once into a new tensor, once into out=."""
+    from aiter.ops.gemm_op_a8w4 import (
+        _a8w4_mxscale_kernel_name_gfx950,
+        gemm_a8w4_mxfp8,
+    )
+
+    torch.manual_seed(SEED)
+    x = torch.randn(m, k, dtype=dtypes.bf16)
+    xq, x_scale = per_group_quant_hip(
+        x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+    )
+    x_scale = x_scale.view(torch.uint8)
+    wq, w_scale = fp4_weight(n, k)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    args = (
+        xq,
+        shuffle_weight(wq, layout=(16, 16)),
+        shuffle_scale(x_scale.view(dtypes.fp8_e8m0)),
+        shuffle_scale(w_scale.view(dtypes.fp8_e8m0)),
+    )
+    # NaN-filled: an unwritten element fails the comparison.
+    out = torch.full((m, n), float("nan"), dtype=dtype)
+    candidates = {
+        "op": lambda: gemm_a8w4_mxfp8(*args, dtype=dtype),
+        "op out=": lambda: gemm_a8w4_mxfp8(*args, out=out),
+    }
+    ret = {
+        "gfx": get_gfx_runtime(),
+        "kernel": _a8w4_mxscale_kernel_name_gfx950(m, n, k),
+    }
+    for name, fn in candidates.items():
+        got, us = run_perftest(fn)
+        err = checkAllclose(ref, got.float(), msg=f"{name} M={m} N={n} K={k}: ")
+        assert err == 0, f"{name} M={m} N={n} K={k}: {err:.2%} off the fp32 reference"
+        assert got.shape == (m, n) and got.dtype == dtype
+        ret[f"{name} us"] = round(us, 2)
+        ret[f"{name} TFLOPS"] = round(2 * m * n * k / us / 1e6, 1)
+        ret[f"{name} TB/s"] = round((m * k + n * k // 2 + m * n * 2) / us / 1e6, 2)
+        ret[f"{name} err"] = err
+    return ret
+
+
+def tuned_shapes():
+    """The (M, N, K) of this GPU's rows in gemm_a8w4_mxfp8's tuned table, else the
+    DeepSeek-V4.1-Flash dense defaults."""
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    try:
+        table = pd.read_csv(
+            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W4_MXSCALE_BPRESHUFFLE_FILE
+        )
+    except (OSError, pd.errors.EmptyDataError):
+        table = pd.DataFrame(columns=["gfx", "cu_num", "M", "N", "K"])
+    table = table[
+        (table["gfx"] == get_gfx_runtime()) & (table["cu_num"] == get_cu_num())
+    ]
+    shapes = list(table[["M", "N", "K"]].itertuples(index=False, name=None))
+    if not shapes:  # not tuned on this machine yet
+        return [(m, n, k) for (n, k), m in itertools.product(DSV41_DENSE_NK, DSV41_M)]
+    return shapes
+
+
 def _markdown(df):
     try:
         return df.to_markdown(index=False)
@@ -225,7 +321,16 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=[(m, n, k) for (n, k), m in itertools.product(DEFAULT_NK, DEFAULT_M)],
-        help="M,N,K shapes, e.g. -s 32,4608,5120",
+        help="M,N,K shapes of the kernel check, e.g. -s 32,4608,5120",
+    )
+    parser.add_argument(
+        "-mnk_op",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=None,
+        help="""M,N,K shapes of the public gemm_a8w4_mxfp8 check; default: every
+        tuned shape of this GPU, else the DeepSeek-V4.1-Flash dense shapes.
+        e.g.: -mnk_op 32,4608,5120 1,32768,1280""",
     )
     args = parser.parse_args()
 
@@ -234,6 +339,13 @@ def main():
             [test_gemm_a8w4_mxscale(m, n, k, dtype) for m, n, k in args.mnk]
         )
         aiter.logger.info("gemm a8w4 mxscale summary (markdown):\n%s", _markdown(df))
+        df = pd.DataFrame(
+            [
+                test_gemm_a8w4_mxfp8(m, n, k, dtype)
+                for m, n, k in (args.mnk_op or tuned_shapes())
+            ]
+        )
+        aiter.logger.info("gemm_a8w4_mxfp8 summary (markdown):\n%s", _markdown(df))
     df = pd.DataFrame([test_scale_placement(m, n, k) for m, n, k in PLACEMENT_MNK])
     aiter.logger.info("a8w4 scale placement summary (markdown):\n%s", _markdown(df))
 
