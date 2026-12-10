@@ -1328,6 +1328,15 @@ def _install_config_policy(moe, config_tokens, unify_fields):
 # ---- routes suite: the instance production builds ----------------------------
 
 
+def _small_route(moe, max_tokens):
+    """The route of a call of up to small_m_mtpr rows: the small-input one up to the layout's last small-input
+    max_tokens, the large-input kernel above it."""
+    plan = moe._bundle_plan
+    if plan.large_m and max_tokens > plan.small_m_max_tokens:
+        return ROUTE_LARGE_M
+    return ROUTE_SMALL_M
+
+
 def _routed(moe, x, weights, ids, max_tokens, expect=None):
     """forward() as production calls it: max_tokens, the call's rows on its largest
     EP rank, picks the route; ``expect`` checks which one."""
@@ -1430,7 +1439,7 @@ def _check_epoch_wrap_and_zero_rows(moe, bind, case, large_case, device):
         torch.cuda.synchronize()
         _barrier()
         for _ in range(4):
-            out = _routed(moe, xi, wi, ii, mt, ROUTE_SMALL_M)[:real]
+            out = _routed(moe, xi, wi, ii, mt, _small_route(moe, mt))[:real]
             mism += int((out != expect[:real]).any(dim=-1).sum().item())
             if large_expect is not None:
                 out = _large_forward(moe, *large_case[:3])[: large_case[4]]
@@ -1611,7 +1620,9 @@ def _routes_accuracy(ctx, args):
                 tpr, rank, ctx.x, ctx.w, ctx.ids, experts, pad
             )
             max_tokens = max(max(tpr), 1)
-            out_g = _routed(moe, xi, wi, ii, max_tokens, ROUTE_SMALL_M).clone()
+            out_g = _routed(
+                moe, xi, wi, ii, max_tokens, _small_route(moe, max_tokens)
+            ).clone()
             _barrier()
             out_m = _staged_forward(moe, xi, wi, ii).clone()
             _barrier()
@@ -1682,7 +1693,7 @@ def _routes_edges(ctx, args):
             continue
         xi, wi, ii = x[:n].clone(), w[:n].clone(), ids[:n].clone()
         ii[(torch.arange(n, device=device) % 5) < share] = hot
-        out = _routed(moe, xi, wi, ii, n, ROUTE_SMALL_M).clone()
+        out = _routed(moe, xi, wi, ii, n, _small_route(moe, n)).clone()
         _barrier()
         rel_ref = _rel_l2(out, _moe_reference(moe, xi, wi, ii, ctx.refw[0]))
         ok = rel_ref < args.rtol and _all_ranks(torch.isfinite(out).all(), device)

@@ -21,11 +21,13 @@
   "version": 1
  },
  "causal_conv1d_split_qkv": {
-  "fingerprint": "5eff4a987c2c089a",
-  "signature": "x:positional:torch.Tensor, weight:positional:torch.Tensor, bias:positional:torch.Tensor | None, conv_states:positional:torch.Tensor, query_start_loc:positional:torch.Tensor, k_dim:positional:int, v_dim:positional:int, cache_indices:positional:torch.Tensor | None=None, has_initial_state:positional:torch.Tensor | None=None, activation:positional:str | None='silu', pad_slot_id:positional:int=PAD_SLOT_ID, block_m:positional:int=64, block_n:positional:int=32, num_warps:positional:int=4, metadata:positional=None, preserve_input_dtype:positional:bool=False, -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]",
+  "fingerprint": "12ab349120834157",
+  "signature": "x:positional:torch.Tensor, weight:positional:torch.Tensor, bias:positional:torch.Tensor | None, conv_states:positional:torch.Tensor, query_start_loc:positional:torch.Tensor, k_dim:positional:int, v_dim:positional:int, cache_indices:positional:torch.Tensor | None=None, has_initial_state:positional:torch.Tensor | None=None, activation:positional:str | None='silu', pad_slot_id:positional:int | None=PAD_SLOT_ID, block_m:positional:int=64, block_n:positional:int=32, num_warps:positional:int=4, preserve_input_dtype:positional:bool=False, -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]",
   "source": "aiter/ops/triton/gated_delta_net/causal_conv1d_prefill.py",
-  "supersedes": [],
-  "version": 1
+  "supersedes": [
+   1
+  ],
+  "version": 2
  },
  "flash_attn_varlen": {
   "fingerprint": "2ac4a7f8a7746195",
@@ -204,11 +206,13 @@
   "version": 2
  },
  "mla_sparse_prefill_v4": {
-  "fingerprint": "6ba41f4ad9135d81",
-  "signature": "q_nope:positional:torch.Tensor, q_rope:positional:torch.Tensor, unified_kv_nope:positional:torch.Tensor, unified_kv_rope:positional:torch.Tensor, kv_indices_prefix:positional:torch.Tensor, kv_indptr_prefix:positional:torch.Tensor, kv_nope:positional:torch.Tensor, kv_rope:positional:torch.Tensor, kv_indices_extend:positional:torch.Tensor, kv_indptr_extend:positional:torch.Tensor, attn_sink:positional:torch.Tensor | None, softmax_scale:positional:float, out:positional:torch.Tensor | None=None, num_kv_splits:positional:int | None=None, -> torch.Tensor",
+  "fingerprint": "9b0e10ed9f4df0b5",
+  "signature": "q_nope:positional:torch.Tensor, q_rope:positional:torch.Tensor, unified_kv_nope:positional:torch.Tensor, unified_kv_rope:positional:torch.Tensor, kv_indices_prefix:positional:torch.Tensor, kv_indptr_prefix:positional:torch.Tensor, kv_nope:positional:torch.Tensor, kv_rope:positional:torch.Tensor, kv_indices_extend:positional:torch.Tensor, kv_indptr_extend:positional:torch.Tensor, attn_sink:positional:torch.Tensor | None, softmax_scale:positional:float, num_kv_splits:positional:int | None=None, -> torch.Tensor",
   "source": "aiter/ops/mla_sparse_prefill.py",
-  "supersedes": [],
-  "version": 1
+  "supersedes": [
+   1
+  ],
+  "version": 2
  },
  "mla_sparse_prefill_v41": {
   "fingerprint": "2a6ccac42e08a5fa",
@@ -273,11 +277,13 @@
   "version": 1
  },
  "sp_qkv_fused": {
-  "fingerprint": "9f14942435574b5f",
-  "signature": "q:positional, x:positional, x_scale:positional, w:positional, w_scale:positional, q_norm_w:positional, k_norm_w:positional, cos_cache:positional, sin_cache:positional, positions:positional, slot_mapping:positional, k_cache:positional, v_cache:positional, k_scale:positional, v_scale:positional, mode:keyword-only, k:keyword-only=None, v:keyword-only=None, index_q:keyword-only=None, index_q_norm_w:keyword-only=None, index_k_norm_w:keyword-only=None, index_cache:keyword-only=None, eps:keyword-only=1e-06, group:keyword-only=None, stream:keyword-only=None, -> None",
+  "fingerprint": "e033d9ca528b027c",
+  "signature": "q:positional:torch.Tensor, x:positional:torch.Tensor, x_scale:positional:torch.Tensor, w:positional:torch.Tensor, w_scale:positional:torch.Tensor, q_norm_w:positional:torch.Tensor, k_norm_w:positional:torch.Tensor, cos_cache:positional:torch.Tensor, sin_cache:positional:torch.Tensor, positions:positional:torch.Tensor, slot_mapping:positional:torch.Tensor, k_cache:positional:torch.Tensor, v_cache:positional:torch.Tensor, k_scale:positional:torch.Tensor, v_scale:positional:torch.Tensor, op_mode:keyword-only:str, k:keyword-only:torch.Tensor | None=None, v:keyword-only:torch.Tensor | None=None, index_q:keyword-only:torch.Tensor | None=None, index_q_norm_w:keyword-only:torch.Tensor | None=None, index_k_norm_w:keyword-only:torch.Tensor | None=None, index_cache:keyword-only:torch.Tensor | None=None, eps:keyword-only:float=1e-06, -> None",
   "source": "aiter/ops/gemm_fusion/sp_qkv/op.py",
-  "supersedes": [],
-  "version": 1
+  "supersedes": [
+   1
+  ],
+  "version": 2
  },
  "spec_verify_pick": {
   "fingerprint": "cfea9312f201e44c",
