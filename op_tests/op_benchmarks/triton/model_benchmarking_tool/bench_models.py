@@ -978,10 +978,10 @@ def parse_args(
         "--metric",
         type=str,
         choices=["throughput", "bandwidth", "time"],
-        default="throughput",
+        default="time",
         help=(
-            "Metric to report (throughput=TFLOPS, bandwidth=GB/s, time=ms). Default: throughput. "
-            "RoPE reports total flops (total floating-point operations) in a separate column (see note in output)."
+            "Metric to report (throughput=TFLOPS, bandwidth=GB/s, time=ms). Default: time. "
+            "RoPE reports total flops (total floating-point operations) in a separate column (see note in output). "
             "MLA benchmark only reports time (ms)."
         ),
     )
