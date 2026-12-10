@@ -196,7 +196,16 @@ def _pa_decode_sparse(
 
         # Scale the FP32 dot product to avoid rounding the scaled query
         # back to FP16/BF16 before accumulation.
-        scores = tl.dot(q, tl.trans(kv)) * qk_scale
+        raw = tl.dot(q, tl.trans(kv))
+        scores = raw * qk_scale
+        if q_ptr.dtype.element_ty == tl.bfloat16:
+            # A finite scaled product can exceed FP32 range before scaling.
+            # Recompute only overflowing pairs with the original query scale.
+            failed = ~(tl.abs(raw) < float("inf"))
+            if tl.max(failed.to(tl.int32), axis=None):
+                scaled_q = (q.to(tl.float32) * qk_scale).to(tl.bfloat16)
+                retry = tl.dot(scaled_q, tl.trans(kv))
+                scores = tl.where(failed, retry, scores)
         scores = tl.where(h_mask[:, None] & valid[None, :], scores, float("-inf"))
 
         m_block = tl.max(scores, axis=1)
