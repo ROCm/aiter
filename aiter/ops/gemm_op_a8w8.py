@@ -178,6 +178,190 @@ def _parse_flydsl_kernel_name(kernel_name: str):
     return (tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split)
 
 
+# gfx950 launch records of the FlyDSL 4-wave / 8-wave per-token calls this
+# process has served: kernelName -> {(N, K, out dtype, device): record}.
+_flydsl_bpreshuffle_records = {}
+
+
+def _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out) -> bool:
+    """Launch a 4-wave / 8-wave call like one the checked path has launched
+    before (same kernel, N, K, output dtype and device) and return True; False
+    when the call needs the checked path. Their wrappers cost about twice the
+    host time of the launch itself, which bounds the wall time of short calls,
+    so this repeats only the checks the launch depends on and passes the same
+    flat views the wrapper builds."""
+    x_shape = XQ.shape
+    w_shape = WQ.shape
+    if len(x_shape) != 2 or len(w_shape) != 2:
+        return False
+    M, K = x_shape
+    N = w_shape[0]
+    device = XQ.device
+    record = known.get((N, K, Out.dtype, device))
+    if record is None:
+        return False
+    run, launcher, key, max_m, fp8, stream_arg, bias, semaphore = record
+    if (
+        w_shape[1] != K
+        or not 0 < M <= max_m
+        or Out.shape != (M, N)
+        or XQ.dtype is not fp8
+        or WQ.dtype is not fp8
+        or x_scale.dtype is not torch.float32
+        or w_scale.dtype is not torch.float32
+        or x_scale.nelement() != M
+        or w_scale.nelement() != N
+        or WQ.device != device
+        or Out.device != device
+        or x_scale.device != device
+        or w_scale.device != device
+        or not XQ.is_contiguous()
+        or not WQ.is_contiguous()
+        or not Out.is_contiguous()
+        or not x_scale.is_contiguous()
+        or not w_scale.is_contiguous()
+        or torch.cuda.current_device() != device.index
+    ):
+        return False
+    int8 = torch.int8
+    # Contiguous operands: ravel() is the flat view, at less host time than
+    # view(-1).
+    out = Out.ravel()
+    if x_scale.dim() != 1:
+        x_scale = x_scale.ravel()
+    if w_scale.dim() != 1:
+        w_scale = w_scale.ravel()
+    if semaphore is None:
+        # 8-wave launcher: (A, B, C, A scale, B scale, M, N, stream).
+        run(
+            launcher,
+            XQ.view(int8).ravel(),
+            WQ.view(int8).ravel(),
+            out,
+            x_scale,
+            w_scale,
+            M,
+            N,
+            stream_arg(device),
+        )
+    else:
+        # 4-wave launcher without split-K: C is its own workspace.
+        run(
+            launcher,
+            out,
+            out,
+            semaphore,
+            XQ.view(int8).ravel(),
+            WQ.view(int8).ravel(),
+            x_scale,
+            w_scale,
+            bias,
+            M,
+            N,
+            stream_arg(device),
+            specialization_key=key,
+        )
+    return True
+
+
+def _flydsl_bpreshuffle_keep(
+    XQ, WQ, x_scale, w_scale, Out, kernel_name, parsed=None
+) -> None:
+    """Record the 8-wave launch, or with ``parsed`` the 4-wave launch, the
+    checked path has just made, for ``_flydsl_bpreshuffle_relaunch``. gfx950
+    only, fp8 operands with fp32 scales on one device, no split-K: the
+    argument types the launcher was then compiled for."""
+    import os
+
+    # An AOT replay stands in for any arch: it keeps nothing.
+    if get_gfx() != "gfx950" or os.environ.get("AITER_AOT_REPLAY") == "1":
+        return
+    fp8 = XQ.dtype
+    device = XQ.device
+    if (
+        XQ.dim() != 2
+        or WQ.dim() != 2
+        or WQ.dtype is not fp8
+        or "float8" not in str(fp8)
+        or x_scale.dtype is not torch.float32
+        or w_scale.dtype is not torch.float32
+        or device.type != "cuda"
+        or WQ.device != device
+        or Out.device != device
+        or x_scale.device != device
+        or w_scale.device != device
+    ):
+        return
+    N, K = WQ.shape[0], XQ.shape[1]
+    known = _flydsl_bpreshuffle_records.get(kernel_name)
+    if known is not None and (N, K, Out.dtype, device) in known:
+        return
+    from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+
+    if parsed is None:
+        from .flydsl.gemm_a8w8_bpreshuffle_8wave import (
+            _I32_MAX,
+            compile_8wave_gemm,
+            parse_8wave_kernel_name,
+        )
+
+        cfg = parse_8wave_kernel_name(kernel_name)
+        # The launcher flydsl_8wave_gemm_a8 runs (same factory arguments).
+        launcher = compile_8wave_gemm(
+            K=K,
+            block_m=cfg["block_m"],
+            block_n=cfg["block_n"],
+            waves_per_eu=cfg["waves_per_eu"],
+            xcd_swizzle=cfg["xcd_swizzle"],
+        )
+        key = bias = semaphore = None
+        # _validate: M * N * 2 and M * K below 2**31.
+        max_m = min((_I32_MAX - 1) // (2 * N), (_I32_MAX - 1) // K)
+    else:
+        from .flydsl.gemm_kernels import PRESHUFFLE_M_MAX, _preshuffle_launcher
+
+        tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split = parsed
+        if k_split != 1:
+            return
+        # The launcher flydsl_preshuffle_gemm_a8 runs: the same factory
+        # arguments in the same order, which is what its cache keys.
+        launcher = _preshuffle_launcher.lazy(
+            N=N,
+            K=K,
+            tile_m=tm,
+            tile_n=tn,
+            tile_k=tk,
+            in_dtype="fp8",
+            out_dtype="bf16" if Out.dtype == torch.bfloat16 else "fp16",
+            use_async_copy=bool(acp),
+            waves_per_eu=None if wpe <= 0 else wpe,
+            enable_scheduler=str(scheduler).lower() != "off",
+            xcd_swizzle=int(xcd_swizzle),
+            lds_stage=int(lds_stage),
+            split_k=1,
+        )
+        key = (torch.float32, torch.float32, device)
+        # The placeholders of the launcher's bias and semaphore arguments.
+        bias = torch.empty(0, dtype=Out.dtype, device=device)
+        semaphore = torch.empty(0, dtype=torch.int32, device=device)
+        # The launcher takes at most PRESHUFFLE_M_MAX rows and packs the
+        # element counts of A and C as int32.
+        i32_max = (1 << 31) - 1
+        max_m = min(PRESHUFFLE_M_MAX, i32_max // K, i32_max // N)
+    if known is None:
+        known = _flydsl_bpreshuffle_records.setdefault(kernel_name, {})
+    known[N, K, Out.dtype, device] = (
+        _run_compiled,
+        launcher,
+        key,
+        max_m,
+        fp8,
+        current_stream_arg,
+        bias,
+        semaphore,
+    )
+
+
 # The FlyDSL per-token 1-wave wrapper's launch of a call it has served before
 # (launch_1wave), once that module is imported.
 # torch.set_default_device (ATOM's ModelRunner, the MoE tuner) installs a
@@ -199,6 +383,13 @@ def gemm_a8w8_bpreshuffle_flydsl(
     config: dict,
 ) -> Tensor:
     global _flydsl_launch_1wave
+    # A 4-wave / 8-wave call like one served before on gfx950 (the records
+    # exist on no other arch) skips the wrapper as well.
+    known = _flydsl_bpreshuffle_records.get(config.get("kernelName"))
+    if known is not None:
+        with _no_torch_function_mode():
+            if _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out):
+                return Out
     launch_1wave = _flydsl_launch_1wave
     # A small-M launch is host bound: a 1-wave call like one served before
     # skips the dispatch below (launch_1wave repeats the checks it depends on).
@@ -231,9 +422,11 @@ def gemm_a8w8_bpreshuffle_flydsl(
         from .flydsl.gemm_a8w8_bpreshuffle_8wave import run_gemm_a8w8_bpreshuffle_8wave
 
         with _no_torch_function_mode():
-            return run_gemm_a8w8_bpreshuffle_8wave(
+            out = run_gemm_a8w8_bpreshuffle_8wave(
                 XQ, WQ, x_scale, w_scale, Out, kernel_name
             )
+            _flydsl_bpreshuffle_keep(XQ, WQ, x_scale, w_scale, Out, kernel_name)
+        return out
 
     if kernel_name.startswith("flydsl_bpreshuffle_1w_"):
         from .flydsl.gemm_a8w8_1wave import launch_1wave, run_gemm_a8w8_1wave
@@ -286,6 +479,7 @@ def gemm_a8w8_bpreshuffle_flydsl(
         enable_scheduler=str(scheduler).lower() != "off",
         split_k=k_split,
     )
+    _flydsl_bpreshuffle_keep(XQ, WQ, x_scale, w_scale, Out, kernel_name, parsed)
     return Out
 
 
