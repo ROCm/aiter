@@ -36,6 +36,7 @@ from .aot_launch import aot_factory
 # x_scale; 1x32 or 32x32 w_scale), defined next to its tune pipelines;
 # re-exported for the runner and AOT.
 from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+    A8W4_MFMA_TILE_SCALES,
     MXFP8_ROW_SCALES_BY_W_SCALE_BLOCK,
 )
 
@@ -254,7 +255,8 @@ def flydsl_mxscale_preshuffle_gemm(
     scale_prefetch: bool = False,
     kernarg_preload: bool = True,
 ) -> torch.Tensor:
-    """Run the gfx950 MXFP4/6/8 preshuffle GEMM. a8w8 = a_dtype="fp8", b_dtype="fp8".
+    """Run the gfx950 MXFP4/6/8 preshuffle GEMM. a8w8 = a_dtype="fp8", b_dtype="fp8";
+    a8w4 = "fp8" / "fp4", which (as a4w4 / a6w4) takes mfma_tile 1x32 scales only.
 
     A is [M, K]; N is taken from Out ([M, N]); K from A. Returns Out.
     ``kernarg_preload=False`` (a ``_npl`` row) compiles the GEMM kernel without
@@ -716,6 +718,108 @@ def run_gemm_a8w8_mxfp8_gfx950(
         scale_prefetch=p["scale_prefetch"],
         kernarg_preload=p["kernarg_preload"],
         **dict(scales),
+    )
+
+
+_A8W4_SCALE_KWARGS = dict(A8W4_MFMA_TILE_SCALES)
+
+
+@functools.lru_cache(maxsize=4096)
+def a8w4_launch_params(kernel_name, M, N, K):
+    """(tile_m, tile_n, tile_k, waves_per_eu, xcd_swizzle, split_k) of an a8w4
+    mxpsh ``kernel_name`` that runs this shape, else None. Cached: the name
+    parse and the catalog checks cost a decode GEMM's launch time."""
+    from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+        fits_shape,
+        instance_valid,
+        kernelInstance,
+        parse_kernel_name,
+    )
+
+    p = parse_kernel_name(str(kernel_name))
+    if p is None or (p["a_dtype"], p["b_dtype"]) != ("fp8", "fp4"):
+        return None
+    ki = kernelInstance(**p)
+    if not (instance_valid(ki) and fits_shape(ki, M, N, K, **_A8W4_SCALE_KWARGS)):
+        return None
+    return (
+        ki.tile_m,
+        ki.tile_n,
+        ki.tile_k,
+        ki.waves_per_eu,
+        ki.xcd_swizzle,
+        ki.split_k,
+    )
+
+
+def a8w4_kernel_fits(kernel_name, M, N, K):
+    """Whether ``kernel_name`` is an a8w4 mxpsh kernel that runs this shape."""
+    return a8w4_launch_params(kernel_name, M, N, K) is not None
+
+
+def pick_a8w4_kernel_name_gfx950(M, N, K):
+    """The heuristic a8w4 mxpsh kernelName for an untuned shape, or None."""
+    ki = _heuristic_tile("fp8", "fp4", M, N, K, A8W4_MFMA_TILE_SCALES)
+    return None if ki is None else ki.name
+
+
+def run_gemm_a8w4_gfx950(A, B, a_scale, b_scale, Out, kernel_name):
+    """gfx950 fp8 A x fp4 B GEMM with shuffle_scale'd e8m0 scales, into ``Out``.
+
+    A [M, K] fp8 row-major; B [N, K // 2] fp4, shuffle_weight(., (16, 16));
+    a_scale / b_scale the [M, K // 32] / [N, K // 32] e8m0 scales through
+    aiter.ops.shuffle.shuffle_scale (rows padded to 256). ``kernel_name`` is an
+    a8w4 mxpsh kernelName (``a8w4_kernel_fits``).
+    """
+    M, K = int(A.shape[0]), int(A.shape[-1])
+    N = int(Out.shape[-1])
+    for name, t in (("A", A), ("B", B), ("a_scale", a_scale), ("b_scale", b_scale)):
+        if not t.is_contiguous() or t.element_size() != 1:
+            raise ValueError(
+                f"[FlyDSL gfx950 a8w4] {name} must be a contiguous 1-byte tensor, got "
+                f"{t.dtype} shape {tuple(t.shape)} stride {tuple(t.stride())}"
+            )
+    if tuple(B.shape) != (N, K // 2):
+        raise ValueError(
+            f"[FlyDSL gfx950 a8w4] B must be [N, K // 2] = {(N, K // 2)}, got "
+            f"{tuple(B.shape)}"
+        )
+    # The kernel bounds b_scale to N // 32 whole 32-row chunks: the scales of a
+    # last half chunk would read as 0.
+    if N % 32 != 0:
+        raise NotImplementedError(f"[FlyDSL gfx950 a8w4] needs N % 32 == 0, got N={N}")
+    # Each operand's scale is read in 32-row x 256-K chunks (shuffle_scale pads
+    # rows to 256 and K // 32 to 8).
+    sc_cols = -(-K // 256) * 8
+    for name, t, rows in (("a_scale", a_scale, M), ("b_scale", b_scale, N)):
+        need = -(-rows // 32) * 32 * sc_cols
+        if t.numel() < need:
+            raise ValueError(
+                f"[FlyDSL gfx950 a8w4] {name} holds {t.numel()} bytes; the "
+                f"shuffle_scale layout of {rows} rows x K={K} needs {need}"
+            )
+    params = a8w4_launch_params(kernel_name, M, N, K)
+    if params is None:
+        raise ValueError(
+            f"[FlyDSL gfx950 a8w4] {kernel_name!r} is not an a8w4 mxpsh kernel for "
+            f"M={M}, N={N}, K={K}"
+        )
+    tile_m, tile_n, tile_k, waves_per_eu, xcd_swizzle, split_k = params
+    return flydsl_mxscale_preshuffle_gemm(
+        A,
+        B,
+        a_scale,
+        b_scale,
+        Out,
+        a_dtype="fp8",
+        b_dtype="fp4",
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        waves_per_eu=waves_per_eu,
+        xcd_swizzle=xcd_swizzle,
+        split_k=split_k,
+        **_A8W4_SCALE_KWARGS,
     )
 
 

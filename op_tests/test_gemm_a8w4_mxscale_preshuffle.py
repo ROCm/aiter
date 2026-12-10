@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""FlyDSL mxscale preshuffle GEMM with an MXFP8 A and an MXFP4 B (a8w4, gfx950).
+
+A is fp8 e4m3 [M, K] row-major; B is fp4 e2m1 [N, K // 2], shuffle_weight(., (16, 16));
+both carry per-1x32 e8m0 scales in the default shuffle_scale layout ("mfma_tile").
+Inputs and criterion follow op_tests/test_gemm_a8w8_mxfp8_bpreshuffle.py: an fp32
+reference over the quantized operands, checkAllclose at its default rtol / atol, and
+no element may miss.
+
+Usage:
+    python3 op_tests/test_gemm_a8w4_mxscale_preshuffle.py
+    python3 op_tests/test_gemm_a8w4_mxscale_preshuffle.py -s 32,4608,5120
+"""
+
+import argparse
+import itertools
+
+import pandas as pd
+import torch
+
+import aiter
+from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.quant import per_group_quant_hip
+from aiter.ops.shuffle import shuffle_scale, shuffle_weight
+from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.utility import fp4_utils
+
+torch.set_default_device("cuda")
+
+SUPPORTED_GFX = ["gfx950"]
+SCALE_GROUP_SIZE = 32
+MFMA_TILE_1X32 = {
+    "a_scale_block": "1x32",
+    "b_scale_block": "1x32",
+    "a_scale_layout": "mfma_tile",
+    "b_scale_layout": "mfma_tile",
+}
+SEED = 0
+# a8w8's weight is fp8(0.02 * randn) with a w_scale in 2^[-5, -1]. fp4 cannot hold
+# 0.02 * randn (it rounds to 0), so the 0.02 ~ 2^-5.6 moves into the scale: fp4(randn)
+# codes with a w_scale in 2^[-11, -7].
+W_SCALE_E8M0 = (116, 121)
+# test_gemm_8wave_preshuffled_scales' A scales, 2^[-3, 3] per row and 32-K group.
+X_SCALE_E8M0 = (124, 131)
+# A fixed tile_k=128 tile: two K-tiles share each 256-K scale word.
+FIXED_TILE = {"tile_m": 32, "tile_n": 64, "tile_k": 128}
+
+# DeepSeek-V4.1-Flash (dim 5120) dense FP8xFP4 shapes as (N, K): the shared expert
+# gate_up (4608, 5120) and down (5120, 2304); small shapes cover one or two tiles.
+DEFAULT_NK = [(256, 512), (512, 1024), (4608, 5120), (5120, 2304)]
+DEFAULT_M = [1, 32, 77, 256]
+PLACEMENT_MNK = [(64, 256, 512), (77, 512, 1024)]
+
+
+def calc_diff(x, y):
+    """DeepGEMM's 1 - 2<x,y> / (|x|^2 + |y|^2), reported for reference only."""
+    x, y = x.double(), y.double()
+    return (1 - 2 * (x * y).sum() / (x * x + y * y).sum()).item()
+
+
+def random_e8m0(rows, k, bounds):
+    return torch.randint(*bounds, (rows, k // SCALE_GROUP_SIZE), dtype=torch.uint8)
+
+
+def fp4_weight(n, k):
+    """fp4(randn) codes [N, K // 2] and a random w_scale [N, K // 32], as uint8."""
+    wq = fp4_utils.f32_to_mxfp4(torch.randn(n, k)).view(torch.uint8)
+    return wq, random_e8m0(n, k, W_SCALE_E8M0)
+
+
+def run_torch(xq, x_scale, wq, w_scale):
+    """fp32 reference from row-major 1x32 A- and B-scales."""
+    x = xq.float() * fp4_utils.e8m0_to_f32(
+        x_scale.repeat_interleave(SCALE_GROUP_SIZE, dim=1)
+    )
+    w = fp4_utils.mxfp4_to_f32(wq) * fp4_utils.e8m0_to_f32(
+        w_scale.repeat_interleave(SCALE_GROUP_SIZE, dim=1)
+    )
+    return x @ w.T
+
+
+def _run(xq, wq_sh, xs_sh, ws_sh, out, tile):
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import (
+        flydsl_mxscale_preshuffle_gemm,
+    )
+
+    return flydsl_mxscale_preshuffle_gemm(
+        xq,
+        wq_sh,
+        xs_sh,
+        ws_sh,
+        out,
+        a_dtype="fp8",
+        b_dtype="fp4",
+        **tile,
+        **MFMA_TILE_1X32,
+    )
+
+
+def candidate_tiles(m, n, k):
+    """{name: launch params}: the heuristic tile (tile_k 256 / split-K at small M) and,
+    when it fits, the fixed tile_k=128 tile."""
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+        fits_shape,
+        kernelInstance,
+    )
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import _heuristic_tile
+
+    tiles = {}
+    ki = _heuristic_tile("fp8", "fp4", m, n, k, tuple(sorted(MFMA_TILE_1X32.items())))
+    assert ki is not None, f"no cataloged a8w4 mxpsh tile fits M={m} N={n} K={k}"
+    tiles[ki.name] = {
+        "tile_m": ki.tile_m,
+        "tile_n": ki.tile_n,
+        "tile_k": ki.tile_k,
+        "waves_per_eu": ki.waves_per_eu,
+        "xcd_swizzle": ki.xcd_swizzle,
+        "split_k": ki.split_k,
+    }
+    fixed = kernelInstance(
+        **FIXED_TILE, a_dtype="fp8", b_dtype="fp4", out_dtype="bf16", waves_per_eu=0
+    )
+    if fits_shape(fixed, m, n, k, **MFMA_TILE_1X32):
+        tiles.setdefault(fixed.name, dict(FIXED_TILE))
+    return tiles
+
+
+def run_candidates(xq, x_scale, wq, w_scale, ref, dtype, msg):
+    """Every candidate tile on the shuffled operands: (summary columns, {name: out})."""
+    m, k = xq.shape
+    n = wq.shape[0]
+    wq_sh = shuffle_weight(wq, layout=(16, 16))
+    xs_sh = shuffle_scale(x_scale.view(dtypes.fp8_e8m0)).view(torch.uint8)
+    ws_sh = shuffle_scale(w_scale.view(dtypes.fp8_e8m0)).view(torch.uint8)
+    flops = 2 * m * n * k
+    nbytes = m * k + n * k // 2 + m * n * dtype.itemsize
+    ret, outs = {"gfx": get_gfx_runtime()}, {}
+    for i, (name, tile) in enumerate(candidate_tiles(m, n, k).items()):
+        # NaN-filled: an unwritten element fails the comparison.
+        out = torch.full((m, n), float("nan"), dtype=dtype)
+        out, us = run_perftest(_run, xq, wq_sh, xs_sh, ws_sh, out, tile)
+        err = checkAllclose(ref, out.float(), msg=f"{name} {msg}: ")
+        assert err == 0, f"{name} {msg}: {err:.2%} off the fp32 reference"
+        col = "heuristic" if i == 0 else "tile_k128"
+        ret[f"{col} kernel"] = name
+        ret[f"{col} us"] = round(us, 2)
+        ret[f"{col} TFLOPS"] = round(flops / us / 1e6, 1)
+        ret[f"{col} TB/s"] = round(nbytes / us / 1e6, 2)
+        ret[f"{col} err"] = err
+        ret[f"{col} calc_diff"] = calc_diff(out, ref)
+        outs[col] = out
+    return ret, outs
+
+
+@benchmark()
+def test_gemm_a8w4_mxscale(m, n, k, dtype):
+    torch.manual_seed(SEED)
+    x = torch.randn(m, k, dtype=dtypes.bf16)
+    xq, x_scale = per_group_quant_hip(
+        x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+    )
+    x_scale = x_scale.view(torch.uint8)
+    wq, w_scale = fp4_weight(n, k)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    return run_candidates(xq, x_scale, wq, w_scale, ref, dtype, f"M={m} N={n} K={k}")[0]
+
+
+@benchmark()
+def test_scale_placement(m, n, k):
+    """Random A and B scales per row and 32-K group; the reference with either scale
+    tensor moved by one K group or one row must then miss most elements, so err == 0
+    above means each scale reached its own row and K group."""
+    torch.manual_seed(SEED)
+    xq = torch.randn(m, k).to(dtypes.fp8)
+    x_scale = random_e8m0(m, k, X_SCALE_E8M0)
+    wq, w_scale = fp4_weight(n, k)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    msg = f"placement M={m} N={n} K={k}"
+    ret, outs = run_candidates(xq, x_scale, wq, w_scale, ref, dtypes.bf16, msg)
+    misplaced = {
+        "x_scale K+1": run_torch(xq, x_scale.roll(1, 1), wq, w_scale),
+        "x_scale row+1": run_torch(xq, x_scale.roll(1, 0), wq, w_scale),
+        "w_scale K+1": run_torch(xq, x_scale, wq, w_scale.roll(1, 1)),
+        "w_scale row+1": run_torch(xq, x_scale, wq, w_scale.roll(1, 0)),
+    }
+    out = outs["heuristic"].float()
+    for name, wrong in misplaced.items():
+        miss = checkAllclose(wrong, out, msg=f"{msg} vs {name}: ", printLog=False)
+        assert miss > 0.5, f"{msg}: {name} misses only {miss:.2%}, too weak a check"
+        ret[f"{name} miss"] = miss
+    return ret
+
+
+def _markdown(df):
+    try:
+        return df.to_markdown(index=False)
+    except ImportError:  # DataFrame.to_markdown needs the optional tabulate package
+        return df.to_string(index=False)
+
+
+def main():
+    if get_gfx_runtime() not in SUPPORTED_GFX:
+        aiter.logger.warning(
+            "FlyDSL a8w4 mxscale GEMM unsupported on %s; skipping", get_gfx_runtime()
+        )
+        return
+
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="FlyDSL mxscale preshuffle GEMM, fp8 A x fp4 B (gfx950)",
+    )
+    parser.add_argument(
+        "-d",
+        "--dtype",
+        type=dtypes.str2Dtype,
+        nargs="*",
+        default=[dtypes.bf16],
+        help="Output dtype(s), e.g. -d bf16 fp16",
+    )
+    parser.add_argument(
+        "-s",
+        "--mnk",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=[(m, n, k) for (n, k), m in itertools.product(DEFAULT_NK, DEFAULT_M)],
+        help="M,N,K shapes, e.g. -s 32,4608,5120",
+    )
+    args = parser.parse_args()
+
+    for dtype in args.dtype:
+        df = pd.DataFrame(
+            [test_gemm_a8w4_mxscale(m, n, k, dtype) for m, n, k in args.mnk]
+        )
+        aiter.logger.info("gemm a8w4 mxscale summary (markdown):\n%s", _markdown(df))
+    df = pd.DataFrame([test_scale_placement(m, n, k) for m, n, k in PLACEMENT_MNK])
+    aiter.logger.info("a8w4 scale placement summary (markdown):\n%s", _markdown(df))
+
+
+if __name__ == "__main__":
+    main()
