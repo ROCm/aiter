@@ -49,7 +49,7 @@ and FP8 weights with 32x32 scales (DeepSeek-V4.1). It outputs BF16. It needs
 the TN layout and a K that is a multiple of 32 after the TP split. DeepSeek-V4
 Flash and Pro have 128x128 weight scales, so they use `gemm_a8w8_blockscale`.
 
-### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`)
+### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`, `batched_gemm_bf16`)
 
 | Field     | Type   | Description |
 |----------|--------|-------------|
@@ -58,10 +58,10 @@ Flash and Pro have 128x128 weight scales, so they use `gemm_a8w8_blockscale`.
 | `K`      | int    | Dimension K. |
 | `TP_dim` | string \| null | `"B"`, `"N"`, `"K"`, or `"null"`. |
 
-`wo_a` (the DeepSeek-V4 grouped output projection) uses `batched_gemm_a8w8`
-as a stand-in. vLLM, SGLang and ATOM run it as `batched_gemm_bf16` or an FP8
-mxscale batched GEMM. `KERNEL_DICT` has neither. Move the shapes to
-`batched_gemm_bf16` when it exists.
+DeepSeek-V4's grouped low-rank output projection (`wo_a`) and the Kimi-K3 MLA
+absorb batched GEMMs are listed under `batched_gemm_bf16`. vLLM, SGLang and
+ATOM run `wo_a` in BF16 (or as an FP8 mxscale batched GEMM, which `KERNEL_DICT`
+does not have). The reference runs the Kimi-K3 absorb batched GEMMs in BF16.
 
 ### MoE GEMM kernels (e.g. `moe_op_gemm_a8w8`, `moe_op_gemm_a8w8_blockscale`, `moe_op_gemm_a8w4`, `moe_op_gemm_a4w4`)
 
