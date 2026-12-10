@@ -1932,6 +1932,57 @@ def test_fp8_kv_matches_reference(page, case, route_spy):
     _check(out, ref, seqused_k=used, cu_seqlens_q=cu)
 
 
+@pytest.mark.parametrize("page", [64, 128])
+def test_fp8_kv_last_partition_carries_a_distinct_value(page, route_spy):
+    """A deterministic cell: the answer is one exact number and a dropped
+    partition is not near it.
+
+    The random long-context cases bound error against an FP32 reference, which
+    an omitted final partition can slip under. Here every key is identical, so
+    the weights are uniform, and only the final 256 keys hold a different
+    value: the exact answer is ``1 + 256/ctx``, and losing that partition gives
+    exactly 1. Both scales are powers of two and every value is an E4M3
+    integer, so the quantization is exact and the number is the kernel's alone.
+    """
+    ctx, batch, part = 16384, 4, 256
+    dev = "cuda"
+    pages_per_seq = ctx // page
+    num_pages = batch * pages_per_seq + 1
+    k = torch.zeros(num_pages, page, HKV, D, device=dev)
+    k[:, :, :, 0] = 8.0
+    v = torch.ones(num_pages, page, HKV, DV, device=dev)
+    table = (1 + torch.arange(num_pages - 1, device=dev, dtype=torch.int32)).reshape(
+        batch, pages_per_seq
+    )
+    # The last ``part`` keys of every sequence, in the pages its table ends on.
+    tail = table[:, -(part // page) :].reshape(-1).long()
+    v[tail] = 2.0
+    q = torch.zeros(batch, HQ * HKV, D, device=dev).bfloat16()
+    q[:, :, 0] = 1.0
+    out = torch.full((batch, HQ * HKV, DV), float("nan"), device=dev).bfloat16()
+    cu = torch.arange(batch + 1, dtype=torch.int32, device=dev)
+    used = torch.full((batch,), ctx, dtype=torch.int32, device=dev)
+    k8, v8, k_descale, v_descale, _, _ = _fp8_kv(k, v, 0.5, 0.25)
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        qlen=1,
+        backend="flydsl",
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert route_spy == ["uniform"]
+    exact = 1.0 + part / ctx
+    torch.testing.assert_close(
+        out.float(), torch.full_like(out, exact, dtype=torch.float32), atol=2e-3, rtol=0
+    )
+
+
 def test_fp8_kv_graph_replay_follows_new_descales(route_spy):
     """Descales are device tensors, so a replay has to read the current values.
 
@@ -2173,7 +2224,10 @@ def test_fp8_kv_two_kv_heads_reads_each_head_s_own_cache(window, route_spy):
     "query_lengths,lengths",
     [
         pytest.param((8192,), (8192,), id="prefill-8k"),
-        pytest.param((2048,) * 8 + (1,) * 56, (4096,) * 8 + (6000,) * 56, id="mixed"),
+        # The mixed prefill shape is not repeated here: the default FP8 route
+        # already covers it in FP8_CASES, and what this test adds over that is
+        # the opt-in variant, which the two cells below exercise where the
+        # route is newest rather than on a third random shape.
         # A capacity estimate inside the band the specialization takes rather
         # than above it, as in test_varlen_optimized_covers_one_task_per_cu:
         # the opt-in variant has to be right where the route is newest.
@@ -2209,14 +2263,47 @@ def test_varlen_optimized_fp8_mfma_matches_reference(
     assert err.abs().max() < 0.25
 
 
-@pytest.mark.parametrize("page", [64, 128])
-@pytest.mark.parametrize("sinks", [None, torch.float32], ids=["no-sinks", "sinks"])
+# The window route compiles on page size and sink dtype, so those axes earn a
+# cell each; the query shape only changes masking. Crossing all three repeated
+# the same kernel on different data, and left the sink dtypes the BF16-cache
+# window test covers (fp32, bf16, fp16) untested against an FP8 cache.
 @pytest.mark.parametrize(
-    "query_lengths,lengths",
+    "page,sinks,query_lengths,lengths",
     [
-        pytest.param((8,) * 16, (54000,) * 16, id="uniform-q8-b16-54k"),
-        pytest.param((1,) * 4, (300, 129, 4097, 64), id="uniform-q1"),
-        pytest.param((40, 1, 300, 7), (16384, 4097, 300, 2048), id="ragged"),
+        pytest.param(
+            64, None, (8,) * 16, (54000,) * 16, id="p64-no-sinks-uniform-q8-b16-54k"
+        ),
+        pytest.param(
+            128,
+            torch.float32,
+            (8,) * 16,
+            (54000,) * 16,
+            id="p128-fp32-uniform-q8-b16-54k",
+        ),
+        pytest.param(
+            64, torch.float32, (1,) * 4, (300, 129, 4097, 64), id="p64-fp32-uniform-q1"
+        ),
+        pytest.param(
+            128,
+            None,
+            (40, 1, 300, 7),
+            (16384, 4097, 300, 2048),
+            id="p128-no-sinks-ragged",
+        ),
+        pytest.param(
+            64,
+            torch.bfloat16,
+            (40, 1, 300, 7),
+            (16384, 4097, 300, 2048),
+            id="p64-bf16-ragged",
+        ),
+        pytest.param(
+            128,
+            torch.float16,
+            (1,) * 4,
+            (300, 129, 4097, 64),
+            id="p128-fp16-uniform-q1",
+        ),
     ],
 )
 def test_fp8_kv_sliding_window_matches_reference(

@@ -10,7 +10,8 @@ layer and a sliding-window layer (window 128, FP32 sinks), on FlyDSL and
 Triton with a BF16 cache and with an FP8 (e4m3, per-tensor descale) cache.
 
 Each measurement replays a CUDA graph of one call per layer over ``--layers``
-distinct KV caches and reports the mean per call in microseconds. Rotating the
+distinct KV caches and reports the median round's per call in microseconds,
+so one hiccup inside a timed run does not move the cell. Rotating the
 caches is meant to keep a single cache from being served out of LLC, but it
 does not prove that: whether it works depends on the shape, the KV dtype and
 the device's cache, and SWA touches only a fraction of each cache. The reported
@@ -165,8 +166,16 @@ def run(case, layer, kv, backend, window, sinks):
     )
 
 
-def time_us(case, kv, backend, window, sinks, replays):
-    """Mean per-call time of a graph of one call per layer, in us."""
+def time_us(case, kv, backend, window, sinks, replays, rounds=5):
+    """Median per-call time of a graph of one call per layer, in us.
+
+    Aiter's ``run_perftest`` times one call and drops abnormal samples. The
+    first half would replace what this harness measures, since the point here
+    is a chain of layers sharing a working set rather than a call in
+    isolation, but the second half applies: a single scheduling hiccup inside
+    one timed run moves a mean by more than the differences being looked for.
+    The replays are split into rounds and the median round is reported.
+    """
     stream = torch.cuda.Stream()
     # The inputs were built on the default stream.
     stream.wait_stream(torch.cuda.current_stream())
@@ -182,16 +191,22 @@ def time_us(case, kv, backend, window, sinks, replays):
             run(case, layer, kv, backend, window, sinks)
     graph.replay()
     torch.cuda.synchronize()
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
-        enable_timing=True
-    )
-    start.record()
-    for _ in range(replays):
-        graph.replay()
-    end.record()
-    end.synchronize()
+    # Keep the replay budget the caller asked for; a prefill cell only gets a
+    # few, so there it is one replay per round rather than fewer rounds.
+    per_round = max(1, replays // rounds)
+    samples = []
+    for _ in range(max(1, replays // per_round)):
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
+            enable_timing=True
+        )
+        start.record()
+        for _ in range(per_round):
+            graph.replay()
+        end.record()
+        end.synchronize()
+        samples.append(start.elapsed_time(end) * 1e3 / (per_round * len(case.layers)))
     del graph
-    return start.elapsed_time(end) * 1e3 / (replays * len(case.layers))
+    return sorted(samples)[len(samples) // 2]
 
 
 def working_set_sweep(shapes, args, kv_dtypes, backends, sinks, counts):
