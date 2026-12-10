@@ -3599,7 +3599,11 @@ def get_2stage_cfgs(
                 f"separated weight layout; gate_mode={gate_mode.value!r} "
                 "is not supported."
             )
-        _RELU2_SUPPORTED_QUANT_TYPES = (QuantType.No, QuantType.per_1x32)
+        _RELU2_SUPPORTED_QUANT_TYPES = (
+            QuantType.No,
+            QuantType.per_1x32,
+            QuantType.per_Tensor,
+        )
         if q_type not in _RELU2_SUPPORTED_QUANT_TYPES:
             raise NotImplementedError(
                 "ActivationType.Relu2 only supports q_type in "
@@ -3636,6 +3640,21 @@ def get_2stage_cfgs(
                     "ActivationType.Relu2 CK-Tile path (q_type=per_1x32, "
                     "q_dtype_w=fp4x2) has no validated kernel instance for this "
                     f"configuration: {', '.join(_unsupported_reasons)}."
+                )
+        elif q_type == QuantType.per_Tensor:
+            _gfx = get_gfx_runtime()
+            if _gfx != "gfx950":
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) is "
+                    f"only validated on gfx950; current arch={_gfx!r} has no "
+                    "validated ReLU2 per-tensor FP8 kernel instance."
+                )
+            if q_dtype_a != dtypes.fp8 or q_dtype_w != dtypes.fp8:
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) only "
+                    f"supports FP8 activations and weights; q_dtype_a={q_dtype_a!r}, "
+                    f"q_dtype_w={q_dtype_w!r} has no validated ReLU2 per-tensor "
+                    "kernel instance (e.g. INT8 is not covered)."
                 )
     # Configs are keyed on (gfx, cu_num, ...) so archs that share a cu_num
     # (e.g. gfx950 vs gfx1250, both report 256 CU) don't collide. Legacy CSVs
@@ -5457,6 +5476,11 @@ def fused_moe_2stages(
             if output is not None
             else torch.empty((token_num, model_dim), dtype=dtype, device=device)
         )
+    if token_num == 0:
+        # No tokens to route -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below.
+        return moe_out
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     config_situ_beta, config_situ_linear_beta, normalized_swiglu_limit = (
         _normalize_mxfp4_activation_params(activation, beta, linear_beta, swiglu_limit)
