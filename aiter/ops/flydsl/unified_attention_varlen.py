@@ -760,8 +760,10 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
 
         # Raw-score state [m (M), l (M), O (M * NB)]: m is a row-uniform reference,
         # held negated and scaled (-m_raw * scale_log2, the exp2 addend); NREF_UNSET
-        # marks a row with no reference yet: every finite score then exponentiates
-        # to inf, which the tile-sum test catches. l is per lane.
+        # marks a row with no reference yet. Scores near zero then exponentiate to
+        # inf and the tile-sum test catches them, but ones below -NREF_UNSET
+        # underflow instead, so the softmax also tests the marker itself. l is per
+        # lane.
         init = (
             [fx.Float32(NREF_UNSET)] * M
             + [zero] * M
@@ -782,8 +784,19 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                         rmax, fx.Float32(fx.gpu.shuffle_xor(rmax, sh, WAVE))
                     )
                 ms_old = -st[m]
-                ms_new = fx.maxnumf(ms_old, rmax * qk_scales[m])
+                cand = rmax * qk_scales[m]
+                # NREF_UNSET is finite, so a row still carrying it has to take the
+                # candidate outright rather than max against it: a max would pin
+                # the reference above every logit of a row whose scores all sit
+                # below -NREF_UNSET. A fully masked tile leaves the row unset.
+                unset = st[m] == fx.Float32(NREF_UNSET)
+                take = unset & (cand > neg_inf)
+                ms_new = take.select(cand, fx.maxnumf(ms_old, cand))
                 alpha = fx.Float32(fx.exp2(ms_old - ms_new, fastmath="fast"))
+                # Nothing is accumulated against the sentinel, and the step down
+                # from it can overflow exp2, so that row drops its l and O rather
+                # than scaling them.
+                alpha = take.select(zero, alpha)
                 m_new = -ms_new
                 out_m.append(m_new)
                 out_l.append(st[M + m] * alpha)
@@ -1047,6 +1060,11 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             over = tsum[0] > fx.Float32(SUM_LIMIT)
             for m in range_constexpr(1, M):
                 over = over | (tsum[m] > fx.Float32(SUM_LIMIT))
+            for m in range_constexpr(M):
+                # Scores below -NREF_UNSET underflow exp2 instead of overflowing
+                # it, so a row with no reference yet asks for the max pass on its
+                # own account rather than through its tile sum.
+                over = over | (fx.Float32(state[m]) == fx.Float32(NREF_UNSET))
             if any_lane(over):
                 lmax = []
                 for m in range_constexpr(M):
@@ -1290,7 +1308,9 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             """Normalize O by l and store it: unsplit blocks as bf16 rows of out,
             split ones as FP32 partials with m and l."""
             m_fin = [
-                (final[m] < fx.Float32(NREF_UNSET)).select(-final[m], neg_inf)
+                # Equality, not an ordering: a reference set from the data can be
+                # any finite value, including one past the sentinel's magnitude.
+                (final[m] != fx.Float32(NREF_UNSET)).select(-final[m], neg_inf)
                 for m in range_constexpr(M)
             ]
             l_fin = []

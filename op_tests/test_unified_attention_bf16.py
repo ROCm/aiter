@@ -857,6 +857,50 @@ def test_varlen_optimized_task_budget_is_one_per_cu():
     assert unified_attention_varlen.workspace_requirements(16 * 255, 1, 256)
 
 
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+def test_varlen_optimized_logits_below_the_softmax_sentinel(kv, route_spy):
+    """Softmax is shift invariant, so a row whose logits all sit far below the
+    NREF_UNSET marker still attends. Those scores underflow exp2 instead of
+    overflowing it, which is the one case the tile-sum test cannot see."""
+    num_cu = torch.cuda.get_device_properties(0).multi_processor_count
+    if num_cu != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    tokens, ctx, page = 4096, 8192, 128
+    pages = ctx // page
+    dev = "cuda"
+    # q . k is -49152 over the 192 dims, or -5118 in log2 units once scaled:
+    # past the sentinel, and well inside bf16's range.
+    q = torch.full((tokens, HQ * HKV, D), 2.0, device=dev, dtype=torch.bfloat16)
+    k = torch.full((pages + 1, page, HKV, D), -128.0, device=dev)
+    v = torch.ones(pages + 1, page, HKV, DV, device=dev)
+    descale = None
+    if kv == "fp8":
+        descale = torch.full((1, 1), 0.25, device=dev)
+        k, v = (t.div(0.25).to(torch.float8_e4m3fn) for t in (k, v))
+    else:
+        k, v = k.bfloat16(), v.bfloat16()
+    out = torch.full((tokens, HQ * HKV, DV), float("nan"), device=dev).bfloat16()
+    table = torch.arange(1, pages + 1, dtype=torch.int32, device=dev).view(1, pages)
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
+    _call(
+        q,
+        k,
+        v,
+        out,
+        cu,
+        torch.tensor([ctx], dtype=torch.int32, device=dev),
+        table,
+        qlen=tokens,
+        max_k=ctx,
+        backend="flydsl",
+        k_descale=descale,
+        v_descale=descale,
+    )
+    assert route_spy == ["optimized"]
+    # Every key is visible and every value is 1, so every row averages to 1.
+    _check(out, torch.ones_like(out, dtype=torch.float32))
+
+
 @pytest.mark.parametrize(
     "prefix,parts",
     # One 8192-query prefill: its shortest blocks (the tail) see prefix + 16..2048
