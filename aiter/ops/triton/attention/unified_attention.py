@@ -231,6 +231,7 @@ class _UAParams(NamedTuple):
     shuffled_kv_cache: bool
     use_alibi_slopes: bool  # alibi_slopes is not None
     use_qq_bias: bool  # qq_bias is not None
+    bidirectional_query_block: bool
 
     # device
     num_sms: int  # CU count; occupancy targets are derived from it
@@ -651,6 +652,20 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     if backend == "gluon" and _gfx950_gluon_supported(params):
         return not _gfx950_split_grid(params)
 
+    # A wide (latent) head over a window with a handful of 2D programs, e.g. the
+    # Kimi DFlash2 draft's one 576-wide head at batch <= 8: each program walks
+    # its whole window alone, so the split grid wins. Off unless the env sets
+    # the program bound (64 for Kimi DFlash2 at TP8).
+    wide_split_max = int(os.environ.get("AITER_UA_WIDE_SPLIT_MAX_PRGMS", "0"))
+    if (
+        wide_split_max
+        and params.head_size >= 512
+        and params.sliding_window > 0
+        and params.max_seqlen_q <= _SW_SPLIT_MAX_Q
+        and params.max_seqlen_q * params.num_queries_per_kv <= 128
+        and params.num_2d_prgms <= wide_split_max
+    ):
+        return False
     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
         return True
 
@@ -666,8 +681,16 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
         # cu_count * 4, hence the // 16.
         gate = params.target_num_prgms // 16
 
+    # A window call over short query blocks (decode, spec-decode verify, a
+    # drafted block) splits as the gfx950 Gluon path does: the 3D kernel carves
+    # only the window's tiles, where the 2D grid walks each window in a single
+    # program per (query block, KV head).
+    window_split = (
+        params.max_seqlen_q <= _SW_SPLIT_MAX_Q
+        and params.max_seqlen_q * params.num_queries_per_kv <= 128
+    )
     return (
-        (params.sliding_window > 0)
+        (params.sliding_window > 0 and not window_split)
         or (params.max_seqlen_k <= max_seqlen_k_2d)
         or (params.num_2d_prgms > gate)
     )
@@ -724,6 +747,7 @@ def unified_attention(
     output_gate: torch.Tensor | None = None,
     output_rows: torch.Tensor | None = None,
     deterministic: bool = False,
+    bidirectional_query_block: bool = False,
 ):
     """Paged attention over a ragged batch.
 
@@ -763,6 +787,8 @@ def unified_attention(
         assert (
             _is_gluon_available()
         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+        if bidirectional_query_block and DEVICE_ARCH != "gfx950":
+            backend = "triton"
 
     use_alibi_slopes = alibi_slopes is not None
     use_qq_bias = qq_bias is not None
@@ -914,6 +940,7 @@ def unified_attention(
         shuffled_kv_cache=shuffled_kv_cache,
         use_alibi_slopes=use_alibi_slopes,
         use_qq_bias=use_qq_bias,
+        bidirectional_query_block=bidirectional_query_block,
         num_sms=cu_count,
         target_num_prgms=target_num_prgms,
         sinks=sinks,
@@ -1289,6 +1316,8 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_2d", params, backend="triton")
+    if params.bidirectional_query_block:
+        config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
@@ -1347,6 +1376,7 @@ def _unified_attention_2d_triton(params: _UAParams):
         USE_SOFTCAP=(params.softcap > 0),
         USE_SINKS=(params.sinks is not None),
         SLIDING_WINDOW=params.sliding_window,
+        BIDIRECTIONAL_QUERY_BLOCK=params.bidirectional_query_block,
         stride_k_cache_0=params.k.stride(0),
         stride_k_cache_1=params.k.stride(1),
         stride_k_cache_2=params.k.stride(2),
@@ -1375,6 +1405,8 @@ def _unified_attention_3d_triton(
 ):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_3d", params, backend="triton")
+    if params.bidirectional_query_block:
+        config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
@@ -1425,6 +1457,7 @@ def _unified_attention_3d_triton(
         USE_SOFTCAP=(params.softcap > 0),
         USE_SINKS=(params.sinks is not None),
         SLIDING_WINDOW=params.sliding_window,
+        BIDIRECTIONAL_QUERY_BLOCK=params.bidirectional_query_block,
         stride_k_cache_0=params.k.stride(0),
         stride_k_cache_1=params.k.stride(1),
         stride_k_cache_2=params.k.stride(2),
@@ -2000,6 +2033,7 @@ def _unified_attention_gfx950(
         out_scale_ptr=params.output_scale,
         USE_SINKS=(params.sinks is not None),
         SLIDING_WINDOW=params.sliding_window,
+        BIDIRECTIONAL_QUERY_BLOCK=params.bidirectional_query_block,
         num_blocks=params.num_blocks,
         stride_k_cache_0=params.k.stride(0),
         stride_k_cache_1=params.k.stride(1),
