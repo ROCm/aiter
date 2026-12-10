@@ -68,8 +68,9 @@ skip_tests=(
     "op_tests/multigpu_tests/test_mori_all2all.py"
     # runs as its own CI step before this suite ("Mori smoke test" in aiter-test.yaml)
     "op_tests/multigpu_tests/test_mori_smoke.py"
-    # torchrun CLI test with a required --check {draft,tables} argument; run manually, e.g.
-    # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check draft
+    # torchrun CLI test with a required --check {draft,tables} argument: its --check draft runs on 8 GPUs inside the
+    # test_mega_moe_v2.py routes case below; run --check tables manually, e.g.
+    # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check tables
     "op_tests/multigpu_tests/test_mega_moe_v41.py"
     # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
     "op_tests/multigpu_tests/bench_mega_moe_m31.py"
@@ -128,6 +129,32 @@ for file in "${sharded_files[@]}"; do
             # kernel configuration. Dedicated runs can retain 100 iterations.
             test_cmd=(timeout 60m env "AITER_GEMM_TEST_ITERS=${AITER_GEMM_TEST_ITERS:-1}" python3 "$file")
             ;;
+        op_tests/test_gemm_group32_interface.py)
+            # pytest-style with no __main__, so direct execution would only
+            # import it. Run it under pytest on a gfx950 GPU (the live one, not
+            # the GPU_ARCHS build list), where its cases were checked, and say
+            # so when skipping it elsewhere. A probe that fails fails the file:
+            # it must not fall back to an import that runs no case.
+            test_cmd=(
+                timeout 60m
+                bash -c '
+                    set -euo pipefail
+                    test_file=$1
+                    arch=$(python3 -c \
+                        "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
+                    if [[ -z "$arch" ]]; then
+                        echo "$test_file: the GPU arch probe printed nothing"
+                        exit 1
+                    fi
+                    if [[ "$arch" != "gfx950" ]]; then
+                        echo "Skipping $test_file: requires gfx950, got $arch"
+                        exit 0
+                    fi
+                    exec python3 -m pytest -q "$test_file"
+                '
+                _ "$file"
+            )
+            ;;
         tests/test_*.py)
             # The focused regression suite is pytest-style with no runnable
             # __main__, so `python3 "$file"` would exit 0 without executing a
@@ -135,10 +162,15 @@ for file in "${sharded_files[@]}"; do
             # no tests are collected, so an empty run cannot report success.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py)
+        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
+            ;;
+        op_tests/cpp/test_pa_decode_gluon_aot.py)
+            # Compile the Gluon PA AOT path (D256 and padded D192) and check its
+            # width guards; the 144-case accuracy sweep stays a manual run.
+            test_cmd=(timeout 60m python3 -m pytest -q -k "not normal_accuracy" "$file")
             ;;
         op_tests/test_moe_cktile_stage1_splitk.py)
             # The standalone benchmark omits selector and expected-error tests.
@@ -223,11 +255,14 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_v2.py)
             {
-                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) on 8 GPUs when supported"
+                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) and the V4.1-Flash draft check on 8 GPUs when supported"
             } | tee -a latest_test.log
             # The staged, small-input and large-input routes as production builds
             # them: accuracy against the fp32 reference and the staged route, layer
-            # rebinding, CUDA graph replay. Needs an 8-XCD gfx950 and mori.
+            # rebinding, CUDA graph replay. Then the EP8 DSpark draft MoE
+            # (test_mega_moe_v41.py --check draft): BF16 rows on every route and its
+            # small-input runtimes up to 1024 rows a rank against the staged route.
+            # Needs an 8-XCD gfx950 and mori.
             test_cmd=(
                 timeout 60m
                 bash -c '
@@ -247,6 +282,8 @@ for file in "${sharded_files[@]}"; do
                     torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
                     torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
                         --network v41_flash
+                    torchrun --standalone --nproc_per_node=8 \
+                        "$(dirname "$test_file")/test_mega_moe_v41.py" --check draft
                     exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
                         --network v41_flash --quant a4w4
                 '
