@@ -824,7 +824,7 @@ def routing_sigmoid_decode_gluon(
                     else:
                         kf = gl.where(cm3, k64, 0)
                         top = gl.zeros([R, K], gl.uint64, L16)
-                        for j in gl.static_range(K):
+                        for j in range(K):
                             mf = gl.max(gl.max(kf, axis=2), axis=1)
                             kf = gl.where(kf == mf[:, None, None], 0, kf)
                             mf16 = gl.convert_layout(mf, gl.SliceLayout(1, L16))
@@ -870,7 +870,32 @@ def routing_sigmoid_decode_gluon(
             ntl = (cnt + ((1 << BLOCK_M_LOG2) - 1)) >> BLOCK_M_LOG2
             # counts and tiles both stay below 2^15 (T * K < 32768): one packed int32 scan
             hv = gl.convert_layout(cnt | (ntl << 16), L1)
-            hx = gl.associative_scan(hv, 0, _add) - hv
+            if EP >= 32 * NUM_WARPS:
+                # exclusive scan: in-lane, DPP row scan + permlanex16 across the wave, warp totals through LDS
+                EPT: gl.constexpr = EP // (32 * NUM_WARPS)
+                L3S: gl.constexpr = gl.BlockedLayout([1, 1, EPT], [1, 32, 1], [NUM_WARPS, 1, 1], [2, 1, 0])
+                LW2: gl.constexpr = gl.BlockedLayout([1, NUM_WARPS], [32, 1], [NUM_WARPS, 1], [1, 0])
+                hv3 = gl.convert_layout(gl.reshape(hv, [NUM_WARPS, 32, EPT]), L3S)
+                ein = gl.associative_scan(hv3, 2, _add) - hv3
+                lt = gl.sum(hv3, axis=2)
+                rs = gl.inline_asm_elementwise(
+                    "v_mov_b32 $0, $1\ns_nop 1\nv_add_nc_u32_dpp $0, $0, $0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\ns_nop 1\n"
+                    "v_add_nc_u32_dpp $0, $0, $0 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\ns_nop 1\n"
+                    "v_add_nc_u32_dpp $0, $0, $0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\ns_nop 1\n"
+                    "v_add_nc_u32_dpp $0, $0, $0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+                    "=&v,v", [lt], dtype=gl.int32, is_pure=True, pack=1)
+                rx = gl.inline_asm_elementwise("s_nop 1\nv_permlanex16_b32 $0, $1, -1, -1", "=&v,v", [rs], dtype=gl.int32, is_pure=True, pack=1)
+                ln2 = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(2, L3S)))[None, :]
+                li = rs + gl.where(ln2 >= 16, rx, 0)
+                wt = gl.convert_layout(gl.max(gl.where(ln2 == 31, li, 0), axis=1), gl.SliceLayout(0, LW2))
+                wi = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, LW2))
+                wj = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(0, LW2))
+                wex = gl.sum(gl.where(wj[None, :] < wi[:, None], wt[None, :], 0), axis=1)
+                wex = gl.convert_layout(wex, gl.SliceLayout(1, gl.SliceLayout(2, L3S)))
+                hx3 = ein + (li - lt + wex[:, None])[:, :, None]
+                hx = gl.convert_layout(gl.reshape(hx3, [EP]), L1)
+            else:
+                hx = gl.associative_scan(hv, 0, _add) - hv
             e1 = gl.arange(0, EP, layout=L1)
             em = e1 < E
             offs = hx & 0xFFFF
