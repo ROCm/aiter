@@ -23,6 +23,7 @@ import pytest
 
 import aiter.fused_moe as legacy
 from aiter.moev2 import api, envs, paths
+from aiter.moev2.dispatch import call_cache
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -90,6 +91,23 @@ def test_nothing_registered_routes_nothing(monkeypatch):
         _set(monkeypatch, value)
         assert not paths.any_active()
         assert paths.route_to_v2({}) is None
+
+
+def test_entry_hooks_build_no_call_where_no_path_is_active(monkeypatch):
+    import aiter.fhmoe
+
+    _fake_path("a4w4", entry="op")
+    _set(monkeypatch, "a4w4")
+    assert paths.any_active() and paths.any_active("op")
+    assert not paths.any_active("api") and not paths.any_active("fhmoe")
+    hooks = 0
+    for module in (legacy, aiter.fhmoe):
+        source = inspect.getsource(module)
+        for entry in ("api", "op", "fhmoe"):
+            if f'route_to_v2(call, "{entry}")' in source:
+                hooks += 1
+                assert f'any_active("{entry}")' in source, entry
+    assert hooks == 3
 
 
 def test_unknown_path_name_is_an_error(monkeypatch):
@@ -187,7 +205,8 @@ def test_legacy_fused_moe_routes_claimed_calls(monkeypatch):
     assert out == ("v2", "a16w16")
     (call,) = calls
     assert call["splitk"] == 3 and call["w1"] == "w1"
-    assert set(call) == set(inspect.signature(legacy.fused_moe).parameters)
+    params = inspect.signature(legacy.fused_moe).parameters
+    assert set(call) == {*params, call_cache.SIGNATURE}
 
 
 def test_op_entry_sees_the_custom_op_arguments(monkeypatch):
@@ -201,7 +220,8 @@ def test_op_entry_sees_the_custom_op_arguments(monkeypatch):
     out = legacy.fused_moe(*_cpu_moe_args(), activation=ActivationType.Gelu)
     assert torch.equal(out, marker)
     (call,) = calls
-    assert set(call) == set(inspect.signature(legacy.fused_moe_fake).parameters)
+    params = inspect.signature(legacy.fused_moe_fake).parameters
+    assert set(call) == {*params, call_cache.SIGNATURE}
     assert call["activation"] == ActivationType.Gelu.value
     assert call["quant_type"] == QuantType.No.value
     assert call["block_size_M"] == -1 and call["ep_source_token_map"] is None
@@ -240,6 +260,31 @@ def test_op_entry_path_records_into_the_legacy_kernel_bench(monkeypatch):
     monkeypatch.setattr(legacy, "kernel_bench_callable", bench)
     legacy.fused_moe(*_cpu_moe_args())
     assert bench == [("stage1", run)]
+
+
+def test_op_entry_path_sees_the_legacy_fused_decode_sort_quant_switch(monkeypatch):
+    import torch
+
+    from aiter.moev2 import hooks
+
+    seen = []
+
+    def run(call):
+        seen.append(hooks.fused_decode_sort_quant_disabled())
+        return torch.zeros(2, 8, dtype=torch.bfloat16)
+
+    paths.register(paths.Path("a4w4", lambda call: True, run, entry="op"))
+    _set(monkeypatch, "a4w4")
+    monkeypatch.setattr(legacy, "_fused_decode_sort_quant_disabled", True)
+    legacy.fused_moe(*_cpu_moe_args())
+    assert seen == [True]
+    assert not hooks.fused_decode_sort_quant_disabled()
+    # Unset in legacy, the switch leaves the v2 hook as the caller set it.
+    monkeypatch.setattr(legacy, "_fused_decode_sort_quant_disabled", False)
+    legacy.fused_moe(*_cpu_moe_args())
+    with hooks.disable_fused_decode_sort_quant():
+        legacy.fused_moe(*_cpu_moe_args())
+    assert seen == [True, False, True]
 
 
 def test_torch_compile_traces_the_hooks_with_a_path_active(monkeypatch):
@@ -391,19 +436,103 @@ def test_graduation_can_be_scoped_to_archs(monkeypatch):
     assert paths.active() == ()
 
 
+def test_a_graduated_path_runs_by_default_only_what_its_gate_covered(
+    monkeypatch, caplog
+):
+    paths.register(
+        paths.Path(
+            "a8w8_pt",
+            lambda call: True,
+            lambda call: None,
+            graduated=True,
+            graduated_claims=lambda call: call["weights"] == "fp8",
+            why_not=lambda call: None,
+        )
+    )
+    fp8, int8 = {"weights": "fp8"}, {"weights": "int8"}
+    assert paths.route_to_v2(fp8).name == "a8w8_pt"
+    monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
+    monkeypatch.setenv("AITER_MOE_EXPLAIN", "1")
+    with caplog.at_level(logging.INFO, logger="aiter"):
+        assert paths.route_to_v2(int8) is None
+    assert (
+        "path a8w8_pt does not claim a call (a format not graduated yet" in caplog.text
+    )
+    _set(monkeypatch, "a8w8_pt")
+    assert paths.route_to_v2(int8).name == "a8w8_pt"
+
+
 def test_unknown_entry_is_an_error():
     with pytest.raises(ValueError, match="entry"):
         paths.Path("a4w4", lambda call: True, lambda call: None, entry="fused_moe")
 
 
 def test_builtin_paths():
-    from aiter.moev2.migration import a8w8_pt
+    from aiter.moev2.migration import (
+        a4w4,
+        a8w4,
+        a8w8_blockscale,
+        a8w8_pt,
+        a8w8_ptok,
+        a16w4,
+        a16w16,
+        a16wi4,
+        comm_fused,
+        fhmoe,
+        grouped_gfx1250,
+        mega_moe_gfx1250,
+        mega_moe_tp,
+        mega_moe_v2,
+        mxfp8,
+    )
 
-    assert paths._BUILTIN_MODULES == ("aiter.moev2.migration.a8w8_pt",)
-    assert a8w8_pt.PATH.name == "a8w8_pt" and a8w8_pt.PATH.entry == "op"
-    assert a8w8_pt.PATH.dispatch_record is not None
+    local = (
+        a8w8_pt,
+        a16w16,
+        a8w8_ptok,
+        a8w8_blockscale,
+        a4w4,
+        a16w4,
+        a16wi4,
+        a8w4,
+        mxfp8,
+        fhmoe,
+    )
+    modules = local + (
+        comm_fused,
+        grouped_gfx1250,
+        mega_moe_gfx1250,
+        mega_moe_v2,
+        mega_moe_tp,
+    )
+    assert paths._BUILTIN_MODULES == tuple(m.__name__ for m in modules)
+    for module in local:
+        entry = "fhmoe" if module is fhmoe else "op"
+        assert module.PATH.name == module.NAME and module.PATH.entry == entry
+        assert module.PATH.dispatch_record is not None
+        assert module.PATH.segments and module.PATH.takes is not None
+        assert module.PATH.why_not is module.why_not
+        assert module.PATH.supported_archs == frozenset(module.ARCHS)
+    # The comm-fused stage 1 is the a8w4 path's; the runner set is not resolved.
+    assert comm_fused.PATH.entry == "comm_fused"
+    assert comm_fused.PATH.dispatch_record is None and not comm_fused.PATH.segments
+    # The grouped gfx1250 branch runs before the 2-stage lookup: no key, no resolver.
+    assert grouped_gfx1250.PATH.entry == "op"
+    assert grouped_gfx1250.PATH.dispatch_record is None
+    assert not grouped_gfx1250.PATH.segments
+    assert grouped_gfx1250.PATH.supported_archs == {"gfx1250", "gfx1250-strict"}
+    # The mega pipelines own their instance; the hook passes it, there is no resolver.
+    assert mega_moe_gfx1250.PATH.entry == "mega_gfx1250"
+    assert mega_moe_gfx1250.PATH.dispatch_record is None
+    assert not mega_moe_gfx1250.PATH.segments
+    assert mega_moe_v2.PATH.entry == "mega_v2"
+    assert mega_moe_v2.PATH.dispatch_record is None
+    assert not mega_moe_v2.PATH.segments
+    assert mega_moe_tp.PATH.entry == "mega_tp"
+    assert mega_moe_tp.PATH.dispatch_record is None
+    assert not mega_moe_tp.PATH.segments
     # No path graduates: each runs only when enabled with AITER_MOEV2.
-    assert not a8w8_pt.PATH.graduated
+    assert not any(m.PATH.graduated for m in modules)
 
 
 def test_gpu_suites_cover_exactly_the_planned_paths():

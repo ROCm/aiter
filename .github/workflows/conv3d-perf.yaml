@@ -62,7 +62,7 @@ jobs:
             "$GITHUB_SHA" "$GITHUB_REF" "$PHYSICAL_GPU" "$DOCKER_IMAGE" > "$root/logs/dispatch.txt"
 
       - name: Checkout the dispatched commit without persistent credentials
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: conv3d-perf-src-${{ github.run_id }}-${{ github.run_attempt }}
@@ -355,7 +355,7 @@ jobs:
 
       - name: Upload isolated Conv3d logs even on failure
         if: ${{ always() && env.RUN_ROOT != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: conv3d-perf-log-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.RUN_ROOT }}/logs/
