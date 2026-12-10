@@ -2132,6 +2132,16 @@ pack_fp8_qk_group(opus::vector_t<opus::fp8_t, 32> values, int lane)
 // Two FP8 K slots carry values, group32 scales and 32 validity flags each.
 // A single BF16 V slot is materialized from the current K slot before PV.
 // CTA barriers bracket V use so another wave cannot overwrite live PV inputs.
+struct H64DirectKLayout
+{
+    // Four 16-byte chunks per lane, four waves. A 32-byte gap separates
+    // consecutive wave slices. Packed scales and row-valid flags follow K.
+    static constexpr int wave_stride  = 64 * 16 + 32;
+    static constexpr int scale_offset = 4 * 4 * wave_stride;
+    static constexpr int flags_offset = scale_offset + 32 * 16;
+    static constexpr int slot_bytes   = flags_offset + 32 * sizeof(uint32_t);
+};
+
 template <int KvLayout, int RawPitch = 528>
 struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
 {
@@ -2191,7 +2201,7 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
     {
         return prefetch_row(this->row(tile * 32 + (lane / 8) * 4 + wave), wave, lane);
     }
-    template <class RawPointer>
+    template <bool PackQkScales, bool DirectK, class RawPointer>
     __device__ __forceinline__ void
     commit_raw(const RawTile& raw, RawPointer raw_dst, int wave, int lane) const
     {
@@ -2201,12 +2211,32 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
         // Every row owned by this wave is valid. Bit 1 in its first row's
         // existing flag lets QK skip the per-score mask loads on full tiles.
         const bool all_live = __builtin_amdgcn_ballot_w64(raw.live) == ~uint64_t(0);
-        opus::static_for<4>([&](auto j) {
-            const int d = int(j) * 128 + (lane % 8) * 16;
-            *reinterpret_cast<OPUS_LDS_ADDR opus::vector_t<uint32_t, 4>*>(bytes + row * RawPitch +
-                                                                          d) = raw.bytes[int(j)];
-        });
-        if constexpr(RawPitch == 544)
+        if constexpr(!DirectK)
+        {
+            opus::static_for<4>([&](auto j) {
+                const int d = int(j) * 128 + (lane % 8) * 16;
+                *reinterpret_cast<OPUS_LDS_ADDR opus::vector_t<uint32_t, 4>*>(
+                    bytes + row * RawPitch + d) = raw.bytes[int(j)];
+            });
+        }
+        if constexpr(PackQkScales)
+        {
+            // Each lane group uses one byte from each of four group32 scale words.
+            // Pack its four QK steps into the existing 16-byte LDS scale row.
+            static_assert(RawPitch == 528);
+            if((lane & 7) < 4)
+            {
+                const int shift = (lane & 3) * 8;
+                const uint32_t codes =
+                    ((raw.scales[0] >> shift) & 255u) | (((raw.scales[1] >> shift) & 255u) << 8) |
+                    (((raw.scales[2] >> shift) & 255u) << 16) | ((raw.scales[3] >> shift) << 24);
+                const int scale_row =
+                    DirectK ? H64DirectKLayout::scale_offset + row * 16 : row * RawPitch + 512;
+                *reinterpret_cast<OPUS_LDS_ADDR uint32_t*>(bytes + scale_row + (lane & 3) * 4) =
+                    raw.live ? codes : 0x7f7f7f7fu;
+            }
+        }
+        else if constexpr(RawPitch == 544)
         {
             if((lane & 7) < 4)
                 *reinterpret_cast<OPUS_LDS_ADDR uint32_t*>(bytes + row * RawPitch + 512 +
@@ -2215,9 +2245,10 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
         }
         if((lane & 7) == 0)
         {
-            *reinterpret_cast<OPUS_LDS_ADDR uint32_t*>(bytes + 32 * RawPitch + row * 4) =
+            constexpr int flags_offset = DirectK ? H64DirectKLayout::flags_offset : 32 * RawPitch;
+            *reinterpret_cast<OPUS_LDS_ADDR uint32_t*>(bytes + flags_offset + row * 4) =
                 uint32_t(raw.live) | (uint32_t(all_live) << 1);
-            if constexpr(RawPitch != 544)
+            if constexpr(!PackQkScales && RawPitch != 544)
             {
                 const opus::vector_t<uint32_t, 4> codes =
                     raw.live ? raw.scales
@@ -2228,7 +2259,11 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
             }
         }
     }
-    template <bool CacheScales, int WaveGroups = 1, class Pointer, class RawPointer>
+    template <bool CacheScales,
+              int WaveGroups = 1,
+              bool DirectK   = false,
+              class Pointer,
+              class RawPointer>
     __device__ __forceinline__ void
     dequant_current(RawPointer raw_src,
                     Pointer dst,
@@ -2251,8 +2286,11 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
                 if(__builtin_amdgcn_readfirstlane(threadIdx.x / 256) != int(j) / 2)
                     return;
             const int d = int(j) * 128 + (lane % 8) * 16;
-            auto bits   = *reinterpret_cast<OPUS_LDS_ADDR const opus::vector_t<uint32_t, 4>*>(
-                bytes + row * RawPitch + d);
+            const int offset = DirectK
+                                   ? (int(j) * 4 + wave) * H64DirectKLayout::wave_stride + lane * 16
+                                   : row * RawPitch + d;
+            auto bits =
+                *reinterpret_cast<OPUS_LDS_ADDR const opus::vector_t<uint32_t, 4>*>(bytes + offset);
             float scale;
             if constexpr(CacheScales)
                 scale =
@@ -2288,6 +2326,40 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
 // Padding each source to a tile preserves the original masks and row order.
 struct Fp8QkTwoSource64 : Fp8QkSource64<fused_kv_layout::strided_fp8_rows>
 {
+    template <class RawPointer>
+    __device__ __forceinline__ RawTile
+    prefetch_to_lds(int32_t row, RawPointer dst, int wave, int lane) const
+    {
+        RawTile tile{};
+        tile.live        = current.valid_row(row);
+        const auto* zero = reinterpret_cast<const uint8_t*>(fused_zero_kv);
+        const uint8_t* data =
+            tile.live
+                ? current.cache.template data<fused_kv_layout::strided_fp8_rows>(current.pool, row)
+                : zero;
+        const auto* scales = (__attribute__((address_space(1)))
+                              const Words4*)(tile.live ? current.cache.scale(row) : zero);
+        tile.scales        = {scales->x, scales->y, scales->z, scales->w};
+
+        const uint32_t base = __builtin_amdgcn_readfirstlane(
+            uint32_t(reinterpret_cast<uintptr_t>(dst)) + wave * H64DirectKLayout::wave_stride);
+        const uint8_t* src = data + (lane % 8) * 16;
+        opus::static_for<4>([&](auto chunk) {
+            constexpr int i = int(chunk);
+            // The immediate advances both addresses. Compensate M0 so each
+            // wave writes its own contiguous 64 x 16-byte slice of the tile.
+            const uint32_t m0   = base + i * (4 * H64DirectKLayout::wave_stride - 128);
+            const uint8_t* addr = src;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx950__)
+            asm volatile("s_mov_b32 m0, %0\n\ts_nop 0\n\tglobal_load_lds_dwordx4 %1, off offset:%2"
+                         :
+                         : "s"(m0), "v"(addr), "n"(i * 128)
+                         : "m0", "memory");
+#endif
+        });
+        return tile;
+    }
+
     mutable Fp8QkSource64<fused_kv_layout::strided_fp8_rows> current;
     Fp8QkSource64<fused_kv_layout::strided_fp8_rows> extend;
     int prefix_tiles;
@@ -2317,7 +2389,13 @@ struct Fp8QkTwoSource64 : Fp8QkSource64<fused_kv_layout::strided_fp8_rows>
 };
 
 namespace fused_mla_32rows {
-template <class Traits, bool H64Schedule = false, int WaveGroups = 1, int PVReuse = 1, class Source>
+template <class Traits,
+          bool H64Schedule  = false,
+          int WaveGroups    = 1,
+          int PVReuse       = 1,
+          bool PackQkScales = false,
+          bool DirectK      = false,
+          class Source>
 __device__ void fp8_qk_decode_accum64(const Source& source,
                                       int valid_kv_len,
                                       int num_kv_tiles,
@@ -2387,15 +2465,16 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
     };
 
     auto* raw_cur  = reinterpret_cast<OPUS_LDS_ADDR uint8_t*>(reinterpret_cast<uintptr_t>(raw_lds));
-    auto* raw_next = raw_cur + 32 * Source::raw_pitch + 128;
+    constexpr int flags_offset = DirectK ? H64DirectKLayout::flags_offset : 32 * Source::raw_pitch;
+    auto* raw_next             = raw_cur + flags_offset + 128;
     vector_t<uint32_t, 4> tile_flags;
     auto mask_scores = [&](auto& s) {
         vector_t<uint32_t, 4> flags;
         if constexpr(H64Schedule || WaveGroups == 2)
             flags = tile_flags;
         else
-            flags = *reinterpret_cast<OPUS_LDS_ADDR const vector_t<uint32_t, 4>*>(
-                raw_cur + 32 * Source::raw_pitch);
+            flags = *reinterpret_cast<OPUS_LDS_ADDR const vector_t<uint32_t, 4>*>(raw_cur +
+                                                                                  flags_offset);
         const uint32_t full = flags[0] & flags[1] & flags[2] & flags[3];
         if(__builtin_amdgcn_readfirstlane(full) & 2u)
             return;
@@ -2408,8 +2487,7 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
             int first = int(n) * 16 + (mask_lane / 16) * 4;
             static_for<4>([&](auto j) {
                 int k = first + int(j);
-                if(!reinterpret_cast<OPUS_LDS_ADDR const uint32_t*>(raw_cur +
-                                                                    32 * Source::raw_pitch)[k])
+                if(!reinterpret_cast<OPUS_LDS_ADDR const uint32_t*>(raw_cur + flags_offset)[k])
                     s[int(n) * 4 + int(j)] = -INFINITY;
             });
         });
@@ -2420,11 +2498,27 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
     auto compute_qk = [&](auto& s) {
         vector_t<float, 4> score[2]{};
         // Two K operand slots overlap the next LDS read with the current MFMA.
-        // Each operand issues two ds_read_b128 and one scale-byte read. Keep
-        // partial waits and scheduling fences paired; the compiler may insert
-        // a stronger wait when it reorders the initial scale loads.
+        // Each K operand has two data reads. The unpacked layout also issues
+        // a scale-byte read per operand. Partial waits count the younger slot.
+        static_assert(!PackQkScales || (H64Schedule && WaveGroups == 1 && PVReuse == 1));
         vector_t<fp8_t, 32> keys[2];
-        int scales[2];
+        uint32_t scales[2];
+        if constexpr(PackQkScales)
+        {
+            static_for<2>([&](auto n) {
+                const uint32_t addr = uint32_t(reinterpret_cast<uintptr_t>(
+                    raw_cur + (lane_id % 16) * (DirectK ? 16 : Source::raw_pitch) +
+                    (lane_id / 16) * 4));
+                uint32_t packed;
+                asm volatile("ds_read_b32 %0, %1 offset:%2"
+                             : "=v"(packed)
+                             : "v"(addr),
+                               "n"(DirectK ? H64DirectKLayout::scale_offset + int(n) * 256
+                                           : 512 + int(n) * 16 * Source::raw_pitch)
+                             : "memory");
+                scales[int(n)] = packed;
+            });
+        }
         auto load_k = [&](auto index) {
             constexpr int i = int(index), slot = i % 2, step = i / 2, n = i % 2;
             const int row = n * 16 + lane_id % 16;
@@ -2434,32 +2528,44 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
                 // partial waits below. Immediate offsets avoid per-load VALU work.
                 vector_t<uint32_t, 4> words;
                 const uint32_t addr = uint32_t(reinterpret_cast<uintptr_t>(
-                    raw_cur + (lane_id % 16) * Source::raw_pitch + (lane_id / 16) * 16));
+                    raw_cur +
+                    (DirectK ? (lane_id % 4) * H64DirectKLayout::wave_stride +
+                                   ((lane_id % 16) / 4) * 128
+                             : (lane_id % 16) * Source::raw_pitch) +
+                    (lane_id / 16) * 16));
                 asm volatile("ds_read_b128 %0, %1 offset:%2"
                              : "=v"(words)
                              : "v"(addr),
-                               "n"(n * 16 * Source::raw_pitch + step * 128 + int(half) * 64)
+                               "n"((DirectK ? n * 512 + step * 4 * H64DirectKLayout::wave_stride
+                                            : n * 16 * Source::raw_pitch + step * 128) +
+                                   int(half) * 64)
                              : "memory");
                 auto part = __builtin_bit_cast(vector_t<fp8_t, 16>, words);
                 set_slice(
                     keys[slot], part, number<int(half) * 16>{}, number<int(half) * 16 + 16>{});
             });
-            const uint32_t scale_addr = uint32_t(
-                reinterpret_cast<uintptr_t>(raw_cur + (lane_id % 16) * Source::raw_pitch +
-                                            Source::scale_skew(lane_id % 16) + lane_id / 16));
-            uint32_t code;
-            asm volatile("ds_read_u8 %0, %1 offset:%2"
-                         : "=v"(code)
-                         : "v"(scale_addr), "n"(n * 16 * Source::raw_pitch + 512 + step * 4)
-                         : "memory");
-            scales[slot] = code;
+            if constexpr(!PackQkScales)
+            {
+                const uint32_t scale_addr = uint32_t(
+                    reinterpret_cast<uintptr_t>(raw_cur + (lane_id % 16) * Source::raw_pitch +
+                                                Source::scale_skew(lane_id % 16) + lane_id / 16));
+                uint32_t code;
+                asm volatile("ds_read_u8 %0, %1 offset:%2"
+                             : "=v"(code)
+                             : "v"(scale_addr), "n"(n * 16 * Source::raw_pitch + 512 + step * 4)
+                             : "memory");
+                scales[slot] = code;
+            }
         };
         auto issue_qk = [&](auto index) {
             constexpr int i = int(index), slot = i % 2, step = i / 2, n = i % 2;
             auto kw  = __builtin_bit_cast(vector_t<uint32_t, 8>, keys[slot]);
             auto qw  = __builtin_bit_cast(vector_t<uint32_t, 8>, v_q[step]);
             auto acc = score[n];
-            int ks = scales[slot], qs = q_scales[step];
+            int ks   = scales[slot];
+            if constexpr(PackQkScales)
+                ks = (scales[n] >> (step * 8)) & 255u;
+            int qs = q_scales[step];
             asm volatile("v_mfma_scale_f32_16x16x128_f8f6f4 %0, %1, %2, %0, %3, %4"
                          : "+v"(acc)
                          : "v"(kw), "v"(qw), "v"(ks), "v"(qs));
@@ -2467,12 +2573,12 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
         };
         load_k(0_I);
         load_k(1_I);
-        s_waitcnt_lgkmcnt(3_I);
+        s_waitcnt_lgkmcnt(number < PackQkScales ? 2 : 3 > {});
         __builtin_amdgcn_sched_barrier(0);
         static_for<6>([&](auto i) {
             issue_qk(i);
             load_k(number<int(i) + 2>{});
-            s_waitcnt_lgkmcnt(3_I);
+            s_waitcnt_lgkmcnt(number < PackQkScales ? 2 : 3 > {});
             __builtin_amdgcn_sched_barrier(0);
         });
         issue_qk(6_I);
@@ -2527,10 +2633,19 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
     {
         if(load_wave)
         {
-            const auto initial = source.prefetch(0, warp_id, lane_id);
+            auto initial = [&]() {
+                if constexpr(DirectK)
+                    return source.prefetch_to_lds(
+                        source.prefetch_index((lane_id / 8) * 4 + warp_id),
+                        raw_cur,
+                        warp_id,
+                        lane_id);
+                else
+                    return source.prefetch(0, warp_id, lane_id);
+            }();
             if constexpr(H64Schedule)
                 current_scales = initial.scales;
-            source.commit_raw(initial, raw_cur, warp_id, lane_id);
+            source.template commit_raw<PackQkScales, DirectK>(initial, raw_cur, warp_id, lane_id);
         }
     }
     else
@@ -2550,7 +2665,13 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
             {
                 auto current_row = next_row;
                 asm volatile("" : "+v"(current_row));
-                next_raw = source.prefetch_row(current_row, warp_id, lane_id);
+                if constexpr(DirectK)
+                {
+                    if(tile_idx + 1 < num_kv_tiles)
+                        next_raw = source.prefetch_to_lds(current_row, raw_next, warp_id, lane_id);
+                }
+                else
+                    next_raw = source.prefetch_row(current_row, warp_id, lane_id);
                 next_row = source.prefetch_index((tile_idx + 2) * 32 + (lane_id / 8) * 4 + warp_id);
             }
         }
@@ -2558,10 +2679,10 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
 
         if constexpr(H64Schedule || WaveGroups == 2)
         {
-            // Issue validity before K operands. The first lgkmcnt(3) drains this
+            // Issue validity before K operands. The first partial wait drains this
             // older read along with operand 0; no additional wait is needed after QK.
             const uint32_t flags_addr =
-                uint32_t(reinterpret_cast<uintptr_t>(raw_cur + 32 * Source::raw_pitch));
+                uint32_t(reinterpret_cast<uintptr_t>(raw_cur + flags_offset));
             asm volatile("ds_read_b128 %0, %1" : "=v"(tile_flags) : "v"(flags_addr) : "memory");
         }
         compute_qk(v_s);
@@ -2573,7 +2694,8 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
             if(load_wave && tile_idx + 1 < num_kv_tiles)
             {
                 if constexpr(Source::is_packed)
-                    source.commit_raw(next_raw, raw_next, warp_id, lane_id);
+                    source.template commit_raw<PackQkScales, DirectK>(
+                        next_raw, raw_next, warp_id, lane_id);
                 else
                     source.template load_tile<T>(
                         tile_idx + 1, s_kv.ptr, u_gkv, u_skv, warp_id, lane_id);
@@ -2583,7 +2705,7 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
         // Reuse the sole V slot only after the previous iteration's barrier.
         // The H64 schedule carries scale words across iterations; H128 keeps
         // native LDS scale reads to avoid its measured register-pressure cost.
-        source.template dequant_current<H64Schedule, WaveGroups>(
+        source.template dequant_current<H64Schedule, WaveGroups, DirectK>(
             raw_cur, s_kv.ptr, warp_id, lane_id, current_scales);
 
         D_ACC row_max = track_max<T>(v_s, temperature_scale, actual_max);
@@ -2621,7 +2743,8 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
             if(load_wave && tile_idx + 1 < num_kv_tiles)
             {
                 if constexpr(Source::is_packed)
-                    source.commit_raw(next_raw, raw_next, warp_id, lane_id);
+                    source.template commit_raw<PackQkScales, DirectK>(
+                        next_raw, raw_next, warp_id, lane_id);
                 else
                     source.template load_tile<T>(
                         tile_idx + 1, s_kv.ptr, u_gkv, u_skv, warp_id, lane_id);
@@ -2692,7 +2815,7 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
         __builtin_amdgcn_s_barrier(); // All PV reads finish before V is reused.
 
         if constexpr(H64Schedule)
-            if(load_wave)
+            if(load_wave && (!DirectK || tile_idx + 1 < num_kv_tiles))
                 current_scales = next_raw.scales;
         std::swap(raw_cur, raw_next);
     }

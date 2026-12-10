@@ -34,7 +34,7 @@ jobs:
   gate:
     # Cheap pre-filter (a PR comment carrying the phrase); the real, quote-aware + allowlist
     # check runs in the step below on this free GitHub-hosted runner, so an unauthorized comment
-    # never starts a job on the single self-hosted box.
+    # never starts a job on the self-hosted box.
     # The bot's own comments are issue_comment events too, so every card, queue notice and
     # failure report used to start a run of this workflow -- gated off a moment later, but only
     # after taking a hosted-runner slot that the real requests are queueing for. Eighteen reviews
@@ -53,12 +53,12 @@ jobs:
     outputs:
       ok: ${{ steps.queue.outputs.ok }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false      # queue_gate.py ships with the skill
       - name: Authorize (trigger + allowlist) before any self-hosted checkout
         id: auth
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           AITER_REVIEW_AUTHORIZED: ${{ vars.AITER_REVIEW_AUTHORIZED }}   # optional; empty -> authorized.txt
         with:
@@ -105,6 +105,7 @@ jobs:
           AITER_BOT_TOKEN: ${{ secrets.AITER_BOT_TOKEN }}
           OWNER_OVERRIDE: ${{ vars.AITER_RUNNER_OWNER }}
           MAX_WAIT_HOURS: ${{ vars.AITER_MAX_WAIT_HOURS }}   # optional; default 8
+          AITER_REVIEW_LANES: ${{ vars.AITER_REVIEW_LANES }}  # optional; default 1 = one review at a time
         run: python3 .claude/skills/review-pr/queue_gate.py
 
   watchdog:
@@ -120,7 +121,7 @@ jobs:
       contents: read
       actions: read           # read this run's own jobs to see whether the review ever started
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Report a review that never got a runner
@@ -137,14 +138,14 @@ jobs:
     runs-on: [self-hosted, box308]        # label the runner with these at registration
     outputs:
       notified: ${{ steps.notify.outputs.notified }}
-    timeout-minutes: 120    # bound a wedged review; the single runner must not be pinned for GitHub's 6h default
+    timeout-minutes: 120    # bound a wedged review; one lane of the pool must not be pinned for GitHub's 6h default
     env:
       PR: ${{ github.event.issue.number }}          # issue number == PR number here
       COMMENTER: ${{ github.event.comment.user.login }}
       REVIEW_AUTO_VALIDATE: '0'   # kernel validation off by default (self-hosted + public repo)
     steps:
       - name: Checkout tooling (base/main, trusted)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0                 # full history: fetch.sh needs the PR + merge-target refs
           persist-credentials: false
@@ -213,7 +214,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Report a review that vanished without reporting

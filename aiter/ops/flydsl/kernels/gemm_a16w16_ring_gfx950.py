@@ -32,6 +32,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..aot_launch import aot_factory
 from . import buffer_ops
 
 LAYOUT_ROW, LAYOUT_RING, LAYOUT_AITER = 0, 1, 2  # weight layouts (``shuffled``)
@@ -96,6 +97,7 @@ def fits(n: int, k: int, mt: int, mh: int, r: int) -> bool:
     )
 
 
+@aot_factory("gemm_a16w16_ring_gfx950")
 @functools.cache
 def compile_ring(
     n: int,
@@ -104,7 +106,7 @@ def compile_ring(
     mh: int,
     r: int,
     shuffled: int = LAYOUT_RING,
-    device: int = 0,
+    device=None,
 ):
     """Launcher for N, K and ``mt`` 16-row fragments per wave, ``mh`` M halves, ring depth ``r``.
 

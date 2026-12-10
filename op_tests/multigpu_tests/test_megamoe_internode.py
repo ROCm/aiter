@@ -794,13 +794,12 @@ def prepare_weights(shape, rank, device, *, seed, gate_up_w1=False):
     small-op fused_moe (INTERLEAVE gating)."""
     import torch
 
+    from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
     from aiter.ops.quant import per_1x32_f4_quant
     from aiter.ops.shuffle import (
         shuffle_scale_a16w4,
-        shuffle_weight,
         shuffle_weight_a16w4,
     )
-    from aiter.utility.fp4_utils import e8m0_shuffle
 
     generator = torch.Generator(device=device).manual_seed(90_000 + rank + seed - 1234)
     # One BF16 source at a time: holding both while FP4 quantization builds its
@@ -818,7 +817,6 @@ def prepare_weights(shape, rank, device, *, seed, gate_up_w1=False):
     if gate_up_w1:
         w1g = shuffle_weight_a16w4(w1q, 16, True)
         w1gs = shuffle_scale_a16w4(w1s, shape.local_experts, True)
-    w1q, w1s = shuffle_weight(w1q, layout=(16, 16)), e8m0_shuffle(w1s)
     torch.cuda.empty_cache()
     w2 = torch.randn(
         (shape.local_experts, shape.hidden, shape.inter),
@@ -829,10 +827,8 @@ def prepare_weights(shape, rank, device, *, seed, gate_up_w1=False):
     w2.mul_(shape.inter**-0.25)
     w2q, w2s = per_1x32_f4_quant(w2, shuffle=False)
     del w2
-    w2q = shuffle_weight_a16w4(w2q, 16, False)
-    w2s = shuffle_scale_a16w4(w2s, shape.local_experts, False)
     torch.cuda.empty_cache()
-    return Weights(w1q, w1s, w2q, w2s, w1g, w1gs)
+    return Weights(*MegaMoEInternode.prepare_weights(w1q, w1s, w2q, w2s), w1g, w1gs)
 
 
 def coalesce_reference_routes(ids, weights, *, experts_per_rank, num_experts):
@@ -1061,17 +1057,27 @@ class PooledCommunicator:
         self._multiple_windows = multiple_windows
         self._memories = []
         self._next_allocation = 0
+        # What the operator being built asked of this communicator.
+        self.requested = []
+        self.dev_comms = 0
 
     def begin_allocations(self):
         # Operators register/deregister collectively in the same plan order.
         # Each simultaneous window needs its own allocation; reset only after
         # the previous operator has released its windows and graphs.
         self._next_allocation = 0
+        self.requested = []
+        self.dev_comms = 0
 
     def __getattr__(self, name):
         return getattr(self._comm, name)
 
+    def create_dev_comm(self, *args, **kwargs):
+        self.dev_comms += 1
+        return self._comm.create_dev_comm(*args, **kwargs)
+
     def alloc_mem(self, size):
+        self.requested.append(int(size))
         if self._multiple_windows:
             index = self._next_allocation
             self._next_allocation += 1
@@ -1820,32 +1826,33 @@ class Runner:
         return rec
 
     def run_fused(self, shape, shared, reference, fixture):
+        from aiter.ops.flydsl.kernels.mega_moe_gfx1250.arena import (
+            _CCO_VMM_GRANULARITY,
+            _cco_alloc_bytes,
+        )
         from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
 
         torch, dist, args, device = self.torch, self.dist, self.args, self.device
         tokens = shared.input_rows if shared.input_rows is not None else shape.tokens
         w = shared.prepared_weights
+        vmm_args = {
+            "world_size": EP_SIZE,
+            "gpus_per_node": GPUS_PER_NODE,
+            "model_dim": shape.hidden,
+            "inter_dim": shape.inter,
+            "experts": shape.experts,
+            "topk": shape.topk,
+            "quant": args.fused_quant,
+            "comm_quant": args.comm_quant,
+            "max_recv_routes_per_rank": args.max_recv_routes_per_rank,
+        }
         if self.comm is None:
-            from aiter.ops.flydsl.kernels.mega_moe_internode.mega_moe_internode import (
-                build_window_layout,
+            # The pool lives for the whole run and only grows, so it holds at
+            # most every TPR's operator at once.
+            vmm = sum(
+                MegaMoEInternode.required_vmm_bytes(**vmm_args, max_tok_per_rank=t)
+                for t in args.tprs
             )
-
-            # The pool lives for the whole run and TPRs run in descending
-            # order, so size it for this (largest) window: worst-case receive
-            # capacity (K3 EP32 TPR 4096 ~18 GiB) at the largest tile group.
-            need = build_window_layout(
-                model_dim=shape.hidden,
-                inter_dim=shape.inter,
-                experts=shape.experts,
-                topk=shape.topk,
-                max_tok_per_rank=shape.tokens,
-                max_recv_routes_per_rank=args.max_recv_routes_per_rank,
-                tile_group=4,
-                comm_quant=args.comm_quant,
-                quant=args.fused_quant,
-                world_size=EP_SIZE,
-            ).total_bytes
-            vmm = max(16 << 30, (need + need // 8 + (1 << 30) - 1) >> 30 << 30)
             # Above TPR 1024 the operator places rail regions in several windows.
             self.comm = PooledCommunicator(
                 self.rank,
@@ -1879,6 +1886,22 @@ class Runner:
                 communicator=self.comm,
                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
             )
+            need = MegaMoEInternode.required_vmm_bytes(
+                **vmm_args, max_tok_per_rank=shape.tokens
+            )
+            took = (
+                sum(
+                    _cco_alloc_bytes(n, _CCO_VMM_GRANULARITY)
+                    for n in self.comm.requested
+                )
+                + self.comm.dev_comms * _CCO_VMM_GRANULARITY
+            )
+            if took > need:
+                raise AssertionError(
+                    f"TPR {shape.tokens}: operator took {took} B of per_rank_vmm, "
+                    f"required_vmm_bytes says {need} B"
+                )
+            self._vmm_bytes = (need, took)
         reuse_op = getattr(self, "reuse_route_operator", False)
         if reuse_op:
             if op.mtpr != shape.tokens or op.topk != shape.topk:
@@ -1886,6 +1909,8 @@ class Runner:
             self._route_fused_op = op
         res = {
             "quant": args.fused_quant,
+            "required_vmm_bytes": self._vmm_bytes[0],
+            "allocated_vmm_bytes": self._vmm_bytes[1],
             "cco_buffer_layout": op.buffer_layout,
             "gda_context_count": op._gda_context_count,
             "stage2_context_base": op._stage2_context_base,

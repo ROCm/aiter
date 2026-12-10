@@ -503,6 +503,35 @@ def _make_exe():
     return lambda: None
 
 
+def test_a_launch_that_misses_looks_again_after_its_cache_s_warm_up(
+    monkeypatch, tmp_path
+):
+    """A cache that names a replay module runs it at its first miss, and
+    loads the entry the replay built instead of building one."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_warm_up_at_miss")
+    cache._warm_up_module = "a_module"
+    asked = []
+
+    def replay(name):
+        # What the replay process does: a prebuild of the entry.
+        asked.append(name)
+        monkeypatch.setenv("COMPILE_ONLY", "1")
+        cache._resolve(("k",), _make_exe, ())
+        monkeypatch.delenv("COMPILE_ONLY")
+        return True
+
+    monkeypatch.setattr(aot_warm_up, "warm_up_module", replay)
+    cache._resolve(("k",), _make_exe, ())
+    # The prebuild inside did not warm up again, and the launch built nothing.
+    assert asked == ["a_module"] and cache._builds == 1
+    assert len(list(tmp_path.glob("*.o"))) == 1
+    # A key the replay does not cover is built at its launch, without another.
+    cache._resolve(("other",), _make_exe, ())
+    assert asked == ["a_module"] and cache._builds == 2
+
+
 def test_launch_without_an_entry_builds_it_unless_a_source_changed(
     monkeypatch, tmp_path
 ):
@@ -542,6 +571,34 @@ def test_launch_without_an_entry_builds_it_unless_a_source_changed(
     monkeypatch.setenv("COMPILE_ONLY", "1")
     assert cache._kernel(("k",), _make_exe, ()) is None
     assert len(list(tmp_path.glob("*.o"))) == 1
+
+
+def test_an_entries_only_prebuild_leaves_an_entry_on_disk_alone(monkeypatch, tmp_path):
+    """A replay that only fills the cache (a table's warm-up) does not trace
+    a kernel again for every row that requests it."""
+    from aiter.ops.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_entries_only")
+    cache._resolve(("k",), _make_exe, ())  # a launch built it
+    launched = []
+
+    class Jit:
+        def __init__(self, exe, key):
+            pass
+
+        def __call__(self, *args):
+            launched.append(args)
+
+    monkeypatch.setattr(aot_cache, "_JitKernel", Jit)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    cache._prebuild(("k",), _make_exe, ())
+    assert len(launched) == 1  # FlyDSL's compile-only launch, for a replay
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    cache._prebuild(("k",), _make_exe, ())
+    assert len(launched) == 1
+    # An entry that is not there is still built.
+    cache._prebuild(("k2",), _make_exe, ())
+    assert len(list(tmp_path.glob("*.o"))) == 2 and len(launched) == 1
 
 
 def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
@@ -676,6 +733,125 @@ def test_launch_during_a_preload_builds_and_launches_nothing(monkeypatch, tmp_pa
     assert ("k",) not in cache._mem
 
 
+def test_kept_gfx942_moe_launch_is_not_called_under_compile_only(monkeypatch):
+    """`launch_compiled` keeps the function of a launcher's first launch. Under
+    COMPILE_ONLY (a prebuild, a preload, an AOT dry run, whose tensors have no
+    memory) a kept function must not be called, the launcher goes the compile
+    path again, and what that returns is not kept."""
+    import torch
+
+    from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common
+
+    calls, compiles = [], []
+    exe, tensor = _Launcher(), torch.zeros(4)
+    monkeypatch.setattr(common, "_COMPILED", {exe: lambda *args: calls.append(args)})
+
+    def compile_and_keep(launcher, *args):
+        compiles.append(launcher)
+        return lambda *a: None
+
+    monkeypatch.setattr(common, "_compile_and_keep", compile_and_keep)
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    common.launch_compiled(exe, "stream", tensor, 3)
+    assert calls == [(tensor.data_ptr(), 3, "stream")] and not compiles
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    kept = common._COMPILED[exe]
+    common.launch_compiled(exe, "stream", tensor, 3)
+    assert len(calls) == 1 and compiles == [exe]
+    assert common._COMPILED[exe] is kept
+    # A launcher first seen under COMPILE_ONLY keeps nothing either.
+    other = _Launcher()
+    common.launch_compiled(other, "stream", tensor, 3)
+    assert other not in common._COMPILED and compiles == [exe, other]
+    monkeypatch.delenv("COMPILE_ONLY")
+    common.launch_compiled(exe, "stream", tensor, 3)
+    assert len(calls) == 2
+    common.launch_compiled(other, "stream", tensor, 3)
+    assert other in common._COMPILED
+
+
+def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
+    """`_unit_weights` keeps one buffer of ones per size, and `absmax_workgroups`
+    the device's CU count. A buffer first asked for under COMPILE_ONLY may be
+    an AOT dry run's fake tensor (no memory, address 0), and the dry run's CU
+    count is another device's: neither is kept, and what a real call kept is
+    not handed to a dry run."""
+    import torch
+
+    from aiter.ops.flydsl import fused_moe_gfx942
+    from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import quant
+
+    made = []
+    monkeypatch.setattr(fused_moe_gfx942, "_ones", lambda *key: made.append(key) or key)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    weights = torch.zeros(5000)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    fresh = fused_moe_gfx942._unit_weights(weights)
+    assert not made and fresh.shape == (8192,) and bool((fresh == 1).all())
+    monkeypatch.delenv("COMPILE_ONLY")
+    assert fused_moe_gfx942._unit_weights(weights) == (8192, weights.device)
+
+    cu_count = [304]
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: type("P", (), {"multi_processor_count": cu_count[0]}),
+    )
+    quant._max_workgroups.cache_clear()
+    x = torch.zeros(1 << 24, dtype=torch.float32)
+    try:
+        assert quant.absmax_workgroups(x) == 8 * 304  # kept for the device
+        cu_count[0] = 80
+        monkeypatch.setenv("COMPILE_ONLY", "1")
+        assert quant.absmax_workgroups(x) == 8 * 80  # the dry run's device
+        monkeypatch.delenv("COMPILE_ONLY")
+        assert quant.absmax_workgroups(x) == 8 * 304  # still the kept one
+    finally:
+        quant._max_workgroups.cache_clear()
+
+
+def test_gfx942_moe_keeps_no_sort_workspace_size_of_a_dry_run(monkeypatch):
+    """The block-scale 32/64-row pipelines keep the Opus sort's workspace size
+    per shape. An AOT dry run answers that query itself (0: it launches no
+    sort); a size first asked for there must not be kept, or the real sort of
+    the same shape would get no workspace, and a dry run takes its own answer
+    even when a real call kept one."""
+    import aiter
+    from aiter.ops.flydsl import fused_moe_gfx942
+
+    answer = [4096]
+    asked = []
+
+    def workspace_size(batch, experts, topk, policy, device_index):
+        asked.append((batch, experts, topk, policy, device_index))
+        return answer[0]
+
+    monkeypatch.setattr(aiter, "moe_sorting_opus_get_workspace_size", workspace_size)
+    fused_moe_gfx942._kept_sort_workspace_bytes.cache_clear()
+    shape = (2048, 128, 8, 0)
+    try:
+        answer[0] = 0
+        monkeypatch.setenv("COMPILE_ONLY", "1")
+        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 0
+        monkeypatch.delenv("COMPILE_ONLY")
+        answer[0] = 4096
+        assert (
+            fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
+        )  # not the dry run's
+        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
+        assert len(asked) == 2  # kept for the device
+        answer[0] = 0
+        monkeypatch.setenv("COMPILE_ONLY", "1")
+        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 0  # the dry run's own
+        monkeypatch.delenv("COMPILE_ONLY")
+        assert (
+            fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
+        )  # still the kept one
+        assert asked == [(2048, 128, 8, 0, 0)] * 3
+    finally:
+        fused_moe_gfx942._kept_sort_workspace_bytes.cache_clear()
+
+
 def test_failed_launch_build_logs_each_key(monkeypatch, tmp_path):
     from aiter.ops.flydsl import aot_cache
 
@@ -728,6 +904,22 @@ def test_failed_launch_build_logs_each_key(monkeypatch, tmp_path):
     monkeypatch.setattr(aot_cache, "_MODE", "1")
     assert isinstance(cache._kernel(("e",), _make_exe, ()), aot_cache._JitKernel)
     assert len(errors) == 1 and "_UndeclaredSourceError" in errors[0], errors
+
+
+def test_entries_share_flydsls_cache_directory(monkeypatch, tmp_path):
+    from aiter.ops.flydsl import aot_cache
+
+    # By default under FlyDSL's own cache directory, read at each call.
+    monkeypatch.delenv("AITER_FLYDSL_AOT_CACHE_DIR", raising=False)
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "fly"))
+    assert aot_cache.cache_root() == tmp_path / "fly" / "aot"
+    cache = aot_cache.FlyDSLAotCache("test_cache_root")
+    assert cache.directory().parent.parent == tmp_path / "fly" / "aot"
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "late"))
+    assert aot_cache.cache_root() == tmp_path / "late" / "aot"
+    # AITER_FLYDSL_AOT_CACHE_DIR still overrides it.
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "own"))
+    assert aot_cache.cache_root() == tmp_path / "own"
 
 
 def test_a_miss_says_why_the_cache_has_no_entry(monkeypatch, tmp_path):
@@ -1068,6 +1260,108 @@ def test_preload_of_a_bound_launcher_without_an_entry(monkeypatch, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_lazy_launcher_builds_only_without_an_entry(monkeypatch, tmp_path):
+    import inspect
+
+    from aiter.ops.flydsl.aot_launch import lazy_launcher
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    def handle(name, key, device):
+        factory, events, errors = _bound_preload_setup(monkeypatch, tmp_path, name)
+        builds = []
+
+        def lazy(device):
+            def build():
+                builds.append((key, device))
+                return inspect.unwrap(factory)(key)  # the launcher, unbound
+
+            return lazy_launcher(factory.aot_cache, ("k", key), build, device=device)
+
+        return lazy(device), lazy, events, errors, builds
+
+    # A prebuild builds the launcher once, for the entry.
+    exe, _, events, errors, builds = handle("test_lazy_launcher", 4, 0)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    tensor_shim._run_compiled(exe, 1, 2)
+    assert events == ["export"] and builds == [(4, 0)]
+    monkeypatch.delenv("COMPILE_ONLY")
+
+    # A process that has the entry loads it, on any device, and never builds
+    # the launcher.
+    exe, _, events, errors, builds = handle("test_lazy_launcher", 4, 1)
+    tensor_shim._run_compiled(exe, 3, 4)
+    tensor_shim._run_compiled(exe, 5, 6)
+    assert events == ["load", ("loaded function", (3, 4)), ("loaded function", (5, 6))]
+    assert not builds
+
+    # Without an entry a launch builds the launcher once, for the entry, and
+    # loads it; the cache's first build says why there was no entry.
+    exe, _, events, errors, builds = handle("test_lazy_launcher", 6, 0)
+    tensor_shim._run_compiled(exe, 1, 2)
+    tensor_shim._run_compiled(exe, 3, 4)
+    assert events == [
+        "export",
+        "load",
+        ("loaded function", (1, 2)),
+        ("loaded function", (3, 4)),
+    ]
+    assert builds == [(6, 0)]
+    assert len(errors) == 1 and "built" in errors[0], errors
+
+    # Told not to build: one warning, and one launcher for every JIT launch of
+    # a device; another device's handle has its own.
+    exe, lazy, events, errors, builds = handle("test_lazy_launcher", 5, 0)
+    monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+    tensor_shim._run_compiled(exe, 1, 2)
+    tensor_shim._run_compiled(exe, 3, 4)
+    assert events == ["jit launch", "jit function"] and builds == [(5, 0)]
+    assert len(errors) == 1 and "no prebuilt entry" in errors[0], errors
+    other = lazy(1)
+    tensor_shim._run_compiled(other, 5, 6)
+    assert builds == [(5, 0), (5, 1)]
+    # A second handle of a key and device launches the first's launcher,
+    # without building its own; later misses are logged at INFO.
+    tensor_shim._run_compiled(lazy(0), 7, 8)
+    assert builds == [(5, 0), (5, 1)] and len(errors) == 1
+
+
+def test_lazy_launcher_retries_a_failed_build_and_is_plain_in_mode_0(
+    monkeypatch, tmp_path
+):
+    import inspect
+
+    from aiter.ops.flydsl import aot_cache
+    from aiter.ops.flydsl.aot_launch import lazy_launcher
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    factory, events, errors = _bound_preload_setup(
+        monkeypatch, tmp_path, "test_lazy_launcher_retry"
+    )
+    launch = inspect.unwrap(factory)(0)
+    calls = []
+
+    def build():
+        calls.append(None)
+        if len(calls) == 1:
+            raise RuntimeError("trace failed")
+        return launch
+
+    # On the JIT path, where a miss calls build() for the launch.
+    monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+    exe = lazy_launcher(factory.aot_cache, ("k",), build, device=0)
+    with pytest.raises(RuntimeError, match="trace failed"):
+        tensor_shim._run_compiled(exe, 1, 2)
+    tensor_shim._run_compiled(exe, 3, 4)
+    assert len(calls) == 2
+    # The failed miss is not kept: the retry looks the entry up again (its
+    # miss logged at INFO).
+    assert events == ["jit launch"] and len(errors) == 1
+
+    # Mode 0: the launcher itself, built at once.
+    monkeypatch.setattr(aot_cache, "_MODE", "0")
+    assert lazy_launcher(factory.aot_cache, ("k",), lambda: launch) is launch
+
+
 def test_deleted_source_is_not_hashed(tmp_path):
     from aiter.ops.flydsl import aot_cache
 
@@ -1403,13 +1697,13 @@ def child():
 
     picked = {}
     for row in t.shipped_rows():
-        if row[5] in QUANTS and Config.from_string(row[-1]).use_prefill:
+        if row[5] in QUANTS and Config.from_string(row[7]).use_prefill:
             picked.setdefault(row[5], row)
     prebuild = "COMPILE_ONLY" in os.environ
-    for token, md, inter, e, topk, quant, act, config in picked.values():
+    for token, md, inter, e, topk, quant, act, config, doweight in picked.values():
         try:
             impl, request, _, _ = t.check_moe(
-                token, md, inter, e, topk, quant, act, "random", config
+                token, md, inter, e, topk, quant, act, "random", config, None, doweight
             )
         except AssertionError:
             if not prebuild:
@@ -1594,8 +1888,10 @@ def test_gdn_h_and_pa_plan_through_aot_cache():
             assert s["builds"] == 0, f"{name} built at a launch: {s}"
         assert not any(Path(cache_dir).rglob("*.o")), "a launch wrote the AOT cache"
 
-        # By default it builds the entries it misses, for the next process.
-        built_run, state = run_mode("1", cache_dir, child=child)
+        # It builds the entries it misses, for the next process. (Without the
+        # warm-up of these caches, which builds them in a replay: below.)
+        alone = {"AITER_FLYDSL_AOT_WARM_UP": "0"}
+        built_run, state = run_mode("1", cache_dir, alone, child=child)
         for name, s in state.items():
             assert s["builds"] == 2 and s["jit"] == 0, f"{name} launch build: {s}"
         built = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
@@ -1608,9 +1904,21 @@ def test_gdn_h_and_pa_plan_through_aot_cache():
         after = {p: p.stat().st_mtime_ns for p in Path(cache_dir).rglob("*.o")}
         assert after == built, "aot hit rewrote the AOT cache"
 
+    # By default the first miss of a cache no build prebuilds runs its replay
+    # for this device: the planner's builds every variant, so the launches
+    # load and build nothing; the GDN's builds the tuned rows, and a shape
+    # outside them is built at its launch.
+    with tempfile.TemporaryDirectory() as cache_dir:
+        warm = {"AITER_FLYDSL_AOT_WARM_UP": ""}
+        warmed, state = run_mode("1", cache_dir, warm, child=child)
+        assert all(s["entries"] == 2 and s["jit"] == 0 for s in state.values()), state
+        assert state["pa_decode_plan"]["builds"] == 0, state
+        assert len(list(Path(cache_dir).rglob("warm_up/*.done"))) == 2
+        assert not list(Path(cache_dir).rglob("warm_up/*.failed"))
+
     assert (
-        jit == miss == built_run == hit
-    ), f"outputs differ:\n{jit}\n{miss}\n{built_run}\n{hit}"
+        jit == miss == built_run == hit == warmed
+    ), f"outputs differ:\n{jit}\n{miss}\n{built_run}\n{hit}\n{warmed}"
 
 
 if __name__ == "__main__":

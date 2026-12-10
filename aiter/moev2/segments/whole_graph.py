@@ -14,36 +14,48 @@ from aiter import ActivationType, dtypes
 from aiter.fused_moe_registry import FusedMoeImplResolutionError, resolve_fused_moe_impl
 from aiter.ops.flydsl.moe_common import GateMode
 
-from ..dispatch import kernel_names
-from ..dispatch.buf import Buf
+from ..dispatch import kernel_names, tuned
+from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
 from .base import RowRejection, Segment
-from .ck import a8w8_per_tensor_caps
+from .ck import a8w8_per_tensor_caps, a8w8_per_token_caps, a16w16_caps
 
 __all__ = ["FusedMoeImplResolutionError", "WholeGraph", "resolve_fused_moe_impl"]
 
 
 class WholeGraph(Segment):
     name = "impl.whole_graph"
+    reach = "tuned"
     prefixes = (kernel_names.IMPL,)
     covers = (Op.SORT, Op.REDUCE)
 
     @property
     def capabilities(self):
-        return a8w8_per_tensor_caps()
+        return a8w8_per_tensor_caps() + a8w8_per_token_caps() + a16w16_caps()
+
+    def reads(self, p):
+        return (CALL_INPUT,)
 
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
 
     def check_row(self, p, row, kernel_name1=""):
         if kernel_name1.startswith("impl__flydsl_"):
+            # As in fused_moe.get_2stage_cfgs: the gfx942 backend also runs
+            # num_local_tokens and doweight_stage1, and GELU on a row tuned for it.
+            gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
+            gfx942_gelu_row = (
+                gfx942_impl
+                and p.activation.activation == ActivationType.Gelu
+                and tuned.lookup(p, (tuned.table_for(p)[0], {})) is row
+            )
             unsupported = None
             if not p.fully_shuffled:
                 unsupported = "both w1 and w2 must be marked is_shuffled=True"
             elif "bias1" in p.features or "bias2" in p.features:
                 unsupported = "per-expert bias"
-            elif "doweight_stage1" in p.features:
+            elif "doweight_stage1" in p.features and not gfx942_impl:
                 unsupported = "doweight_stage1=True"
             elif p.in_dtype is not None and p.in_dtype != dtypes.bf16:
                 unsupported = f"activation dtype {p.in_dtype}"
@@ -51,15 +63,16 @@ class WholeGraph(Segment):
                 unsupported = "stage2_scatter"
             elif "act_scales" in p.features:
                 unsupported = "prequantized activations"
-            elif "num_local_tokens" in p.features:
+            elif "num_local_tokens" in p.features and not gfx942_impl:
                 unsupported = "num_local_tokens"
             elif p.layout.hidden_pad or p.layout.intermediate_pad:
                 unsupported = "hidden/intermediate padding"
             elif p.gate_mode is not GateMode.SEPARATED:
                 unsupported = f"gate mode {p.gate_mode.value!r}"
-            elif p.activation.activation not in (
-                ActivationType.Silu,
-                ActivationType.Swiglu,
+            elif (
+                p.activation.activation
+                not in (ActivationType.Silu, ActivationType.Swiglu)
+                and not gfx942_gelu_row
             ):
                 unsupported = f"activation {p.activation.activation}"
             if unsupported is not None:
