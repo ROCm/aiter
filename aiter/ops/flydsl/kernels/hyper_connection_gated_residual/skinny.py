@@ -172,7 +172,8 @@ def _build_down_fused(
         # registers, so latency is only hidden if every load is in flight before
         # the first use. The scheduler won't batch them on its own, and would
         # hoist the gate and r2 math above them; the sched_barrier below keeps
-        # every load ahead of the first wait.
+        # every load ahead of the first wait. Not for multi-row kernels on
+        # gfx942: there it holds them at 256 VGPRs, and M=4 runs ~12% slower.
         inj_raw = [
             inj_g.load((m_base + m) * inj_stride + s, vec_size=1)
             for m in range_constexpr(m_rows if combine else 0)
@@ -206,7 +207,8 @@ def _build_down_fused(
         # x + x * w, or w_dn + w_dn * w when that has fewer vectors per
         # iteration. Only gfx942 takes the latter; on gfx950 the per-iteration
         # norm-weight load it needs costs more than the FMAs it saves.
-        affine_w = not fold_w and m_rows >= cols_per_wave and arch_name() == "gfx942"
+        gfx942 = arch_name() == "gfx942"
+        affine_w = not fold_w and m_rows >= cols_per_wave and gfx942
         affine_x = not fold_w and not affine_w
         nw_raw = []
         if const_expr(not fold_w):
@@ -226,7 +228,8 @@ def _build_down_fused(
             # then need a second round.
             if const_expr(affine_x):
                 nw_raw = [load_nw(i) for i in range_constexpr(iters)]
-        rocdl.sched_barrier(0)
+        if const_expr(not gfx942 or m_rows == 1):
+            rocdl.sched_barrier(0)
 
         gate = [
             fx.Float32(2.0)
