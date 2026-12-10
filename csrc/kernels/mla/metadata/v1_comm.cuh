@@ -107,6 +107,10 @@ struct MlaMetadataV1KernelParameter
     int32_t tail_done_threshold;
     // Query-head rows covered by one packed KV pass; 0 disables row packing.
     int32_t qo_pass_rows;
+    // Query rows per packed qo tile (mla_v12_qo_tile_size); read only when qo_pass_rows > 0.
+    int32_t qo_pack_tile_rows;
+    // A split packed tile goes to the reduce as one reduce tile per row.
+    bool reduce_packed_rows;
     // Maximum KV passes per work item.
     int32_t max_tile_passes;
     // Apply the row-packing profitability heuristic.

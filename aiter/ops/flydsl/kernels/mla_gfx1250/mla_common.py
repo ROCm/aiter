@@ -141,7 +141,7 @@ MAX_Q_TILE_ROWS = 4
 MAX_TILED_SEQLEN_Q = 8
 
 # FP8 shapes the planner may pack into one work item per request.
-ROW_PACKED_SHAPES = ((96, 5),)
+ROW_PACKED_SHAPES = ((96, 4), (96, 5))
 PASS_GROUPS = NUM_WAVES * MAX_GROUPS_PER_WAVE
 
 

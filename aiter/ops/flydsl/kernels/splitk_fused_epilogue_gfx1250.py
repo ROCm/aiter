@@ -8,6 +8,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
 
 from .gemm_common_gfx1250 import flush_lds_store, workgroup_barrier
 from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
@@ -269,3 +270,168 @@ def emit_fused_splitk_epilogue(
         )
         fx.copy(store_atom, tO2s[None, 0], tO2g[None, 0])
         fx.rocdl.tdm_ops.tensor_wait(0)
+
+
+# Stores and loads of the register exchange at the cluster's coherence scope:
+# SCOPE_SE, what LLVM emits for a gfx1250 syncscope("cluster") release / acquire.
+CPOL_CLUSTER = 8
+
+
+def register_splitk_plane_vec4(tile_m, tile_n, split_k):
+    """dwordx4 units one split publishes: the (split_k - 1) / split_k of a tile it does not own."""
+    return tile_m * tile_n // 4 * (split_k - 1) // split_k
+
+
+# Plain Python, not @flyc.jit: every branch below is on trace-time constants or a
+# select, so there is no control flow for the AST rewriter to turn into scf.
+def emit_register_splitk_epilogue(
+    *,
+    elem,
+    accs,
+    wmma_n_rep,
+    tid,
+    block,
+    tile_m,
+    tile_n,
+    wmb,
+    wnb,
+    lane16,
+    kgrp,
+    partials,
+    out,
+    c_off,
+    ldc64,
+    mn_oob,
+    split_k,
+    split_idx,
+    flat_tile,
+):
+    """Split-K reduction straight from the accumulator registers.
+
+    Accumulator fragment ``f`` (``accs[f]``: 8 FP32 of one output row per lane,
+    columns ``kgrp * 8`` on) is owned by split ``f % split_k``. Each split
+    stores the fragments it does not own in accumulator order (lane-contiguous
+    dwordx4 pairs) to its plane of the tile's FP32 scratch and, after one
+    cluster barrier, every split loads the peer copies of the fragments it owns,
+    sums the split_k parts in split order (the order the row-stripe epilogue
+    sums them) and stores them as ``elem``. Unlike that epilogue nothing goes
+    through LDS or TDM, so the K splits need no other cluster barrier; the
+    launch must not multicast (cluster = the K splits of one tile).
+    """
+    S = split_k
+    n_acc = len(accs)
+    groups = n_acc // S
+    vec = 4
+    plane = register_splitk_plane_vec4(tile_m, tile_n, S)
+    z = fx.Int32(split_idx)
+    scratch = ptr_buf_tensor(
+        fx.recast_iter(
+            fx.PointerType.get(fx.Float32.ir_type, partials.address_space), partials
+        )
+        + fx.Int64(flat_tile) * (S * plane * vec),
+        fx.Float32,
+        unit_elems=vec,
+        num_records_bytes=fx.Int64(S * plane * vec * 4),
+    )
+
+    def _half(v, h):
+        return Vec.from_elements(
+            [v[h * vec + j] for j in range_constexpr(vec)], fx.Float32
+        )
+
+    def _by_split(values):
+        # values[r] for r == z; z is uniform, so these are scalar-condition selects.
+        v = values[0]
+        for r in range_constexpr(1, S):
+            v = (z == r).select(values[r], v)
+        return v
+
+    def _slot(g, k):
+        # dwordx4 index of half 0 of the k-th published fragment of group g
+        return (g * (S - 1) + k) * 2 * block + tid
+
+    # Publish: in group g, slot k holds fragment g * S + (k if k < z else k + 1),
+    # the k-th of the group's fragments this split does not own.
+    for g in range_constexpr(groups):
+        for k in range_constexpr(S - 1):
+            v = _by_split(
+                [
+                    Vec(accs[g * S + (k if k < zz else k + 1)])
+                    for zz in range_constexpr(S)
+                ]
+            )
+            for h in range_constexpr(2):
+                buf_copy_store(
+                    scratch,
+                    z * plane + _slot(g, k) + h * block,
+                    _half(v, h),
+                    fx.Float32,
+                    vec,
+                    cache_modifier=CPOL_CLUSTER,
+                )
+    # No stable FlyDSL call retires this wave's stores; a retired store is visible
+    # to every workgroup of the cluster.
+    fx.rocdl.s_wait_storecnt(0)
+    cluster.cluster_barrier()
+
+    # Gather every peer copy of the owned fragments before summing any of them.
+    peers = []
+    for g in range_constexpr(groups):
+        row = []
+        for p in range_constexpr(S - 1):
+            src = (z > p).select(fx.Int32(p), fx.Int32(p + 1))
+            k_src = (z < src).select(z, z - 1)  # src's slot for fragment g * S + z
+            row.append(
+                [
+                    buf_copy_load(
+                        scratch,
+                        src * plane + _slot(g, k_src) + h * block,
+                        fx.Float32,
+                        vec,
+                        cache_modifier=CPOL_CLUSTER,
+                    )
+                    for h in range_constexpr(2)
+                ]
+            )
+        peers.append(row)
+
+    # Rows past M fall outside the descriptor and are dropped; a tile has at most
+    # tile_m rows, so the record count cannot overflow.
+    rows = fx.max(0, fx.min(mn_oob, tile_m))
+    output = ptr_buf_tensor(
+        fx.recast_iter(fx.PointerType.get(elem.ir_type, out.address_space), out)
+        + c_off,
+        elem,
+        unit_elems=8,
+        num_records_bytes=fx.Int64(rows) * ldc64 * (elem.width // 8),
+    )
+    ldc8 = fx.Int32(ldc64 // 8)
+    for g in range_constexpr(groups):
+        own = _by_split([Vec(accs[g * S + zz]) for zz in range_constexpr(S)])
+        total = []
+        for h in range_constexpr(2):
+            mine = _half(own, h)
+            src = [peers[g][p][h] for p in range_constexpr(S - 1)]
+            acc = None
+            for s in range_constexpr(S):
+                # Split s's part: its loaded copy, or this split's own at s == z.
+                if s == 0:
+                    part = (z == 0).select(mine, src[0])
+                elif s == S - 1:
+                    part = (z == S - 1).select(mine, src[S - 2])
+                else:
+                    part = (z < s).select(src[s - 1], (z == s).select(mine, src[s]))
+                acc = part if acc is None else acc + part
+            total.append(acc)
+        value = Vec.from_elements(
+            [total[h][j] for h in range_constexpr(2) for j in range_constexpr(vec)],
+            fx.Float32,
+        )
+        # 8-element unit of this lane's row piece of fragment g * S + z
+        unit = []
+        for zz in range_constexpr(S):
+            wm, wn = (g * S + zz) // wmma_n_rep, (g * S + zz) % wmma_n_rep
+            unit.append(
+                (wmb + wm * 16 + lane16) * ldc8 + (wnb + wn * 16 + kgrp * 8) // 8
+            )
+        buf_copy_store(output, _by_split(unit), value.to(elem), elem, 8)
