@@ -1259,8 +1259,9 @@ def _a8w8_bpreshuffle_eager(
     torch-function mode or functorch transform, for tensor subclasses that
     intercept ops, inputs autograd would record, operands other than FP8
     (INT8 runs FlyDSL kernels), arguments the op rejects or pads (bias, an
-    unsupported output dtype, a K-padded WQ, other ranks), shapes whose kernel
-    is not CK, and a rebound ``gemm_a8w8_bpreshuffle_ck``.
+    unsupported output dtype, a K-padded WQ, other ranks), an XQ with no rows
+    (the op answers it before the tuned lookup), shapes whose kernel is not
+    CK, and a rebound ``gemm_a8w8_bpreshuffle_ck``.
     The kernel comes from `_bpreshuffle_kernel`, as on the op path, so
     ``get_GEMM_config_with_quant_type`` is called through the module attribute
     on every call.
@@ -1283,7 +1284,7 @@ def _a8w8_bpreshuffle_eager(
         return None
     m, k = XQ.shape
     n, w_k = WQ.shape
-    if w_k != k:
+    if m == 0 or w_k != k:
         return None
     config, fallback = _bpreshuffle_kernel(m, n, k, k, dtypes.fp8)
     if config is not None:

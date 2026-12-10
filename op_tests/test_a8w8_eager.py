@@ -304,6 +304,14 @@ def check_gemm_declines():
         exact = _check_bits(y, lambda: _gemm_op(xq, wq, x_scale, w_scale), "no_grad")
         rows.append(_row("GEMM, under no_grad", calls, False, exact))
 
+        # An XQ with no rows (an idle data-parallel rank's dummy step) is
+        # answered by the custom op before its tuned lookup.
+        assert gop._eager_a8w8_ck is not None, "GEMM fast path not resolved"
+        assert (
+            gop._a8w8_bpreshuffle_eager(xq[:0], wq, x_scale[:0], w_scale, None, BF16)
+            is None
+        ), "GEMM, no rows: taken by the fast path"
+
     # The custom op zero-pads XQ to a K-padded weight's K.
     wq_pad, w_scale_pad, _ = _weight(n, k + 128)
     with _routed({(m, n, k): CK}):
