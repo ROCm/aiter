@@ -22,7 +22,7 @@
             "any": {"num_stages": 1, "waves_per_eu": 3}
         },
         "v2_w_dot": {
-            "any": {"num_stages": 1, "num_warps": 2, "waves_per_eu": 2}
+            "any": {"num_stages": 1, "num_warps": 4, "waves_per_eu": 3}
         }
     }
 }
