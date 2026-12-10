@@ -1163,6 +1163,13 @@ def _fallback_split_k(config: dict) -> int:
     return 0 if split is None or math.isnan(split) else int(split)
 
 
+# Waves per CU a gfx950 8-wave launch needs before it is the default of a
+# row-major a8w8 shape with no tuned row. Measured against the CK default
+# kernel on M = 256 .. 16384 x the (N, K) of the tuned table (cu_num 256): at 8
+# the 320-workgroup grids of the long-K shapes lose, from 12 to 64 none does.
+_A8W8_UNTUNED_FLYDSL_WAVES_PER_CU = 16
+
+
 @functools.lru_cache(maxsize=4096)
 def _flydsl_a8w8_untuned_kernel(
     m: int, n: int, k: int, int8: bool, cu_num: int
@@ -1170,21 +1177,45 @@ def _flydsl_a8w8_untuned_kernel(
     """The FlyDSL kernel of a gfx950 row-major a8w8 shape that has no tuned
     row, or None where the CK default kernel stays.
 
-    From the tile alone, no shape table: the 1-wave kernel of 16 x 16 output
-    tiles when M is one 16-row block and the launch is at most one workgroup
-    (one wave) a CU. Such a call is host bound, and that launch has the
-    shorter host path; with more column blocks than CUs, or more row blocks
-    (each reading B again), the CK kernel wins part of the shapes in device
-    time. Measured against CK at M = 1 .. 16384 x the (N, K) of the tuned
-    table (cu_num 256), INT8 and FP8.
+    From the tiles alone, no shape table:
+
+    * the 1-wave kernel of 16 x 16 output tiles when M is one 16-row block and
+      the launch is at most one workgroup (one wave) a CU. Such a call is host
+      bound, and that launch has the shorter host path; with more column
+      blocks than CUs the CK kernel wins part of the shapes in device time;
+    * the 8-wave kernel (a 256 x 256 output block a workgroup of 8 waves) when
+      M fills the rows of one block, the launch puts ``waves`` =
+      ``_A8W8_UNTUNED_FLYDSL_WAVES_PER_CU`` x the CUs of the device waves on
+      it and its workgroups hold ``waves`` K steps (128 columns) of work
+      between them; on a smaller grid or a shorter launch the CK kernel wins
+      part of the shapes;
+    * None between the two (several row blocks, each reading B again, and too
+      few rows for the 8-wave block) and where no kernel fits the shape.
+
+    Measured against CK at M = 1 .. 16384 x the (N, K) of the tuned table
+    (cu_num 256), INT8 and FP8.
     """
-    if m > 16 or -(-n // 16) > cu_num:
-        return None
     if importlib.util.find_spec("flydsl") is None:
         return None
-    from .flydsl.gemm_a8w8_1wave import fits_shape, kernel_name
+    if m <= 16:
+        from .flydsl.gemm_a8w8_1wave import fits_shape, kernel_name
 
-    return kernel_name(1, 1, int8) if fits_shape(1, 1, m, n, k) else None
+        if -(-n // 16) > cu_num or not fits_shape(1, 1, m, n, k):
+            return None
+        return kernel_name(1, 1, int8)
+    from .flydsl import gemm_a8w8_rowmajor_8wave as eight
+
+    block_m, block_n = eight.BLOCKS[0]
+    waves = _A8W8_UNTUNED_FLYDSL_WAVES_PER_CU * cu_num
+    workgroups = -(-m // block_m) * -(-n // block_n)
+    if (
+        m < block_m
+        or 8 * workgroups < waves
+        or workgroups * (k // eight.BLOCK_K) < waves
+        or not eight.fits_shape(block_m, block_n, m, n, k)
+    ):
+        return None
+    return eight.kernel_name(block_m, block_n, int8)
 
 
 def gemm_a8w8_CK(

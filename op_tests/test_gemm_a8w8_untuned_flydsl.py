@@ -2,7 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """gemm_a8w8 (row-major B) on a shape with no tuned row: the gfx950 FlyDSL
-default of a one-block launch, and the CK default kernel everywhere else."""
+defaults (the 1-wave tile of a one-block launch, the 8-wave block of a grid
+that fills the device), and the CK default kernel everywhere else."""
 
 import pytest
 import torch
@@ -21,6 +22,8 @@ needs_gfx950 = pytest.mark.skipif(GFX != "gfx950", reason="gfx950 default pick")
 
 TILE_I8 = "flydsl_a8w8_1w_16x16x128_I8_I8_B16"
 TILE_F8 = "flydsl_a8w8_1w_16x16x128_F8_F8_B16"
+BLOCK_I8 = "flydsl_a8w8_8w_256x256x128_I8_I8_B16"
+BLOCK_F8 = "flydsl_a8w8_8w_256x256x128_F8_F8_B16"
 
 
 @pytest.mark.parametrize(
@@ -30,9 +33,19 @@ TILE_F8 = "flydsl_a8w8_1w_16x16x128_F8_F8_B16"
         (16, 4096, 1024, True, 256, TILE_I8),
         (16, 4096, 1024, False, 256, TILE_F8),
         (9, 100, 5120, False, 256, TILE_F8),
-        # more row blocks than one
+        # more row blocks than one, fewer rows than an 8-wave block
         (17, 1280, 8192, True, 256, None),
+        (255, 131072, 8192, True, 256, None),
+        # 8-wave blocks: 16 waves a CU on the grid, and as many K steps
+        (256, 131072, 1024, True, 256, BLOCK_I8),
+        (2048, 16384, 1024, False, 256, BLOCK_F8),
+        (4096, 8192, 8192, True, 256, BLOCK_I8),
+        (2048, 8192, 1024, True, 128, BLOCK_I8),
+        (256, 130816, 1024, True, 256, None),
+        (2048, 10240, 8192, True, 256, None),
         (4096, 1280, 8192, False, 256, None),
+        (512, 207616, 128, False, 256, None),
+        (2048, 16384, 1000, True, 256, None),
         # more 16-column blocks than CUs
         (16, 4100, 1024, True, 256, None),
         (1, 8192, 1024, False, 256, None),
@@ -92,12 +105,21 @@ def _run(monkeypatch, m, n, k, int8, **kwargs):
 
 @needs_gfx950
 @pytest.mark.parametrize("int8", [True, False])
-@pytest.mark.parametrize("m, n, k", [(1, 1280, 8192), (16, 4096, 1024), (5, 100, 512)])
+@pytest.mark.parametrize(
+    "m, n, k, names",
+    [
+        (1, 1280, 8192, (TILE_I8, TILE_F8)),
+        (16, 4096, 1024, (TILE_I8, TILE_F8)),
+        (5, 100, 512, (TILE_I8, TILE_F8)),
+        (2048, 16384, 1024, (BLOCK_I8, BLOCK_F8)),
+        (300, 131072, 1024, (BLOCK_I8, BLOCK_F8)),
+    ],
+)
 @pytest.mark.parametrize("dtype", [dtypes.bf16, dtypes.fp16])
-def test_gemm_a8w8_untuned_one_block_runs_flydsl(monkeypatch, m, n, k, int8, dtype):
+def test_gemm_a8w8_untuned_runs_flydsl(monkeypatch, m, n, k, names, int8, dtype):
     pytest.importorskip("flydsl")
     out, ran, ck = _run(monkeypatch, m, n, k, int8, dtype=dtype)
-    assert ran == [TILE_I8 if int8 else TILE_F8]
+    assert ran == [names[0] if int8 else names[1]]
     assert out.dtype == dtype and out.shape == (m, n)
     # two kernels, two summation orders: within the output dtype's rounding
     torch.testing.assert_close(out.float(), ck.float(), rtol=2e-2, atol=2e-2)
@@ -105,7 +127,8 @@ def test_gemm_a8w8_untuned_one_block_runs_flydsl(monkeypatch, m, n, k, int8, dty
 
 @pytest.mark.parametrize("int8", [True, False])
 @pytest.mark.parametrize(
-    "m, n, k", [(17, 1280, 8192), (16, 4100, 1024), (256, 8192, 512)]
+    "m, n, k",
+    [(17, 1280, 8192), (16, 4100, 1024), (256, 8192, 512), (2048, 10240, 2048)],
 )
 def test_gemm_a8w8_untuned_other_shapes_run_ck(monkeypatch, m, n, k, int8):
     out, ran, ck = _run(monkeypatch, m, n, k, int8)
