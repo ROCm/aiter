@@ -988,6 +988,8 @@ def _mega_mhc_asm(
             else torch.empty((0, h), device=device, dtype=torch.bfloat16)
         )
         return residual_out, post_out, comb_out, norm, next_pre
+    if sinkhorn_repeat < 1:
+        raise ValueError("mega_mhc: sinkhorn_repeat must be >= 1")
     layer_input = torch.empty((t, h), device=device, dtype=torch.bfloat16)
     num_cu = torch.cuda.get_device_properties(device).multi_processor_count
     if _use_fused_gates_norm(t, h, num_cu) and norm_weight.data_ptr() % 8 == 0:

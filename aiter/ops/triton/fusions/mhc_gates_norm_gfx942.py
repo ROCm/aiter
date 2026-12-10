@@ -3,6 +3,7 @@
 """Complete MI308X seam gates and normalize the collapsed activation in one launch."""
 
 import functools
+import struct
 
 import torch
 import triton
@@ -359,7 +360,7 @@ def _gates_norm_kernel(
 @functools.cache
 def _f32(x):
     """x rounded to FP32, as a Python float (an FP32 kernel argument)."""
-    return float(torch.tensor(x, dtype=torch.float32))
+    return struct.unpack("f", struct.pack("f", x))[0]
 
 
 def finish_gates_norm(
