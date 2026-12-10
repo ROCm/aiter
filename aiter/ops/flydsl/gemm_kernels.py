@@ -268,7 +268,9 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         params["interleave"] = interleave
     if small_m:
         params["use_half_tile_interleaved"] = False
-        params["waves_per_eu"] = int(match.group("waves_per_eu") or -1)
+        if match.group("waves_per_eu") is None:
+            return None
+        params["waves_per_eu"] = int(match.group("waves_per_eu"))
         params["a_lds"] = match.group("a_lds") is not None
         params["persistent_n"] = match.group("persistent_n") is not None
         if (dtype, out_dtype) != ("bf16", "bf16") or small_m_name_error(

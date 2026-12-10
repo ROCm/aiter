@@ -27,7 +27,11 @@ from .kernels.gemm_a16w16_kernel_gfx1250 import LDS_PAD_A, LDS_PAD_B
 from .kernels.gemm_a16w16_skinny_gfx950 import skinny_config_error
 from .kernels.gemm_a16w16_small_m import (
     SMALL_M_ARCHS,
+    SMALL_M_BLOCK_MFMA_POLICY,
+    SMALL_M_FIELDS,
     SMALL_M_MAX_M,
+    SMALL_M_STAGES,
+    SMALL_M_WAVE_POLICY,
     small_m_config_error,
 )
 
@@ -410,17 +414,21 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
     non_temporal = (
         (False, True) if n * k * 2 >= _SMALL_M_NON_TEMPORAL_BYTES else (False,)
     )
-    wave_stages = (0, 2) if arch == "gfx950" and k >= 64 * 8 else (0,)
+    smw = SMALL_M_FIELDS[SMALL_M_WAVE_POLICY]
+    # two K tiles in flight only where K has at least two of the widest
+    wave_stages = [
+        s for s in SMALL_M_STAGES[SMALL_M_WAVE_POLICY, arch] if s < 2 or k >= 512
+    ]
     for block_m, block_k, block_n, stages, eu, bnt in itertools.product(
         [d for d in range(1, m + 1) if m % d == 0],
-        (2, 4, 8),
-        [d for d in (1, 2, 4) if n % d == 0],
+        smw["block_k"],
+        [d for d in smw["block_n"] if n % d == 0],
         wave_stages,
-        (2, 4),
+        smw["waves_per_eu"],
         non_temporal,
     ):
         add(
-            policy="smw",
+            policy=SMALL_M_WAVE_POLICY,
             block_m=block_m,
             block_n=block_n,
             block_k=block_k,
@@ -434,11 +442,12 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
 
     # (block_k, k_waves): B load width, K unroll; stages is fixed by the arch
     pipelines = ((4, 1), (8, 1), (8, 2))
-    stages = 2 if arch == "gfx950" else 1
+    (stages,) = SMALL_M_STAGES[SMALL_M_BLOCK_MFMA_POLICY, arch]
+    smbm_eu = SMALL_M_FIELDS[SMALL_M_BLOCK_MFMA_POLICY]["waves_per_eu"]
 
     def smbm(waves, block_n, pipeline, eu, **fields):
         add(
-            policy="smbm",
+            policy=SMALL_M_BLOCK_MFMA_POLICY,
             block_m=4,
             block_n=block_n,
             block_k=pipeline[0],
@@ -451,12 +460,12 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
         )
 
     for (waves, block_n), a_lds, pipeline, eu, bnt in itertools.product(
-        _SMBM_TILES, (False, True), pipelines, (0, 2), non_temporal
+        _SMBM_TILES, (False, True), pipelines, smbm_eu, non_temporal
     ):
         smbm(waves, block_n, pipeline, eu, b_non_temporal=bnt, a_lds=a_lds)
     num_cus = get_cu_num()
     for (waves, block_n), pipeline, eu in itertools.product(
-        _SMBM_TILES, (pipelines[0], pipelines[-1]), (0, 2)
+        _SMBM_TILES, (pipelines[0], pipelines[-1]), smbm_eu
     ):
         workgroups = -(-n // (waves * block_n))
         turns = -(-workgroups // num_cus)

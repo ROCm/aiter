@@ -482,9 +482,7 @@ def _small_m_row_rejects_layout(config, a, b, bias, out) -> bool:
         return False
     from aiter.ops.flydsl.kernels.gemm_a16w16_small_m import small_m_layout_supported
 
-    return not small_m_layout_supported(a, b, bias) or (
-        out is not None and not out.is_contiguous()
-    )
+    return not small_m_layout_supported(a, b, bias, out)
 
 
 def _opus_reads_layout(operand: Tensor, k: int) -> bool:

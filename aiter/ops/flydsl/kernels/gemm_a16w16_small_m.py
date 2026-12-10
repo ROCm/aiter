@@ -79,8 +79,9 @@ def smbm_turns(n: int, n_waves: int, block_n: int, num_cus: int) -> int:
     return _ceil_div(_ceil_div(n, n_waves * block_n), num_cus)
 
 
-# The allowed values of each hgemm field, per policy; stages depends on the arch.
-_SMALL_M_FIELDS = {
+# The allowed values of each hgemm field, per policy, and of stages per arch: the one
+# definition of the small-M space, which the tuning catalog (gemm_a16w16_policy.py) walks.
+SMALL_M_FIELDS = {
     SMALL_M_WAVE_POLICY: {
         "m_waves": (1,),
         "n_waves": (1,),
@@ -88,7 +89,7 @@ _SMALL_M_FIELDS = {
         "group_m": (0,),
         "block_n": (1, 2, 4),
         "block_k": (2, 4, 8),
-        "waves_per_eu": (1, 2, 4),
+        "waves_per_eu": (2, 4),
         "a_lds": (False,),
         "persistent_n": (False,),
     },
@@ -100,10 +101,10 @@ _SMALL_M_FIELDS = {
         "block_n": (1, 2, 4),
         "block_k": (4, 8),
         "k_waves": (1, 2),
-        "waves_per_eu": (0, 1, 2, 4),
+        "waves_per_eu": (0, 2),
     },
 }
-_SMALL_M_STAGES = {
+SMALL_M_STAGES = {
     (SMALL_M_WAVE_POLICY, "gfx950"): (0, 2),
     (SMALL_M_WAVE_POLICY, "gfx942"): (0,),
     (SMALL_M_BLOCK_MFMA_POLICY, "gfx950"): (2,),
@@ -123,8 +124,8 @@ def small_m_name_error(config: dict, arch: str) -> str | None:
     if config.get("use_half_tile_interleaved"):
         return "small-M policies have no half-tile mode"
     allowed = {
-        **_SMALL_M_FIELDS[policy],
-        "stages": _SMALL_M_STAGES[policy, arch],
+        **SMALL_M_FIELDS[policy],
+        "stages": SMALL_M_STAGES[policy, arch],
     }
     for field, values in allowed.items():
         if config.get(field, False) not in values:
@@ -595,8 +596,6 @@ def compile_small_m_wave(
             stream=stream,
         )
 
-    # the cache_identity the launch passes, so that the JIT path's disk cache tells the kernels apart
-    launch.small_m_name = kernel_name
     return launch
 
 
@@ -961,8 +960,6 @@ def compile_small_m_block_mfma(
             stream=stream,
         )
 
-    # the cache_identity the launch passes, so that the JIT path's disk cache tells the kernels apart
-    launch.small_m_name = kernel_name
     return launch
 
 
@@ -1032,12 +1029,20 @@ def _validate(a, b, c, bias) -> tuple[int, int, int]:
 
 
 @functools.lru_cache(maxsize=4096)
-def _small_m_kernel_name(m, n, k, arch, config_items, has_bias, strided_a, num_cus):
-    """The compiled kernel's name and JIT cache identity: the hgemm name with M, N, K."""
+def _small_m_launcher(m, n, k, arch, config_items, has_bias, strided_a, num_cus):
+    """The launcher and kernel name of one call, checked and built once per config and
+    shape: the name (also the JIT cache identity) is the hgemm name with M, N, K."""
     from ..gemm_kernels import flydsl_hgemm_kernel_name
 
     config = dict(config_items)
-    return flydsl_hgemm_kernel_name(
+    error = small_m_config_error(m, n, k, arch, config)
+    if error is not None:
+        raise ValueError(f"small-M GEMM cannot run M={m}, N={n}, K={k}: {error}")
+    if config["policy"] == SMALL_M_BLOCK_MFMA_POLICY:
+        # A grid of no more workgroups than CUs makes one turn: the kernel without _pn.
+        turns = smbm_turns(n, config["n_waves"], config["block_n"], num_cus)
+        config["persistent_n"] = bool(config.get("persistent_n")) and turns > 1
+    name = flydsl_hgemm_kernel_name(
         dtype="bf16",
         out_dtype="bf16",
         config=config,
@@ -1048,6 +1053,16 @@ def _small_m_kernel_name(m, n, k, arch, config_items, has_bias, strided_a, num_c
         + (f"_cus{num_cus}" if config.get("persistent_n") else "")
         + ("_sA" if strided_a else "")
     )
+    variant = (has_bias, strided_a, name)
+    if config["policy"] == SMALL_M_WAVE_POLICY:
+        fields = (config.get(f, False) for f in _WAVE_ARGS)
+        return compile_small_m_wave(m, n, k, arch, *fields, *variant), name
+    fields = (config.get(f, False) for f in _BLOCK_ARGS)
+    pn = config["persistent_n"]
+    launcher = compile_small_m_block_mfma(
+        m, n, k, arch, *fields, pn, num_cus if pn else 0, *variant
+    )
+    return launcher, name
 
 
 # The hgemm fields each compile function takes, in its argument order after M, N, K, arch.
@@ -1086,33 +1101,19 @@ def gemm_a16w16_small_m(
     if out is None and a.dim() == 2 and b.dim() == 2:
         out = torch.empty((a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device)
     m, n, k = _validate(a, b, out, bias)
-    arch = get_gfx_runtime()
-    error = small_m_config_error(m, n, k, arch, config)
-    if error is not None:
-        raise ValueError(f"small-M GEMM cannot run M={m}, N={n}, K={k}: {error}")
     if m == 1 and a.stride() != (k, 1):
         # A one-row A has no meaningful row stride; the packed kernel serves it.
         a = a.as_strided((1, k), (k, 1))
-    has_bias, strided_a = bias is not None, a.stride(0) != k
-    config = dict(config)
-    num_cus = get_cu_num()
-    if config["policy"] == SMALL_M_BLOCK_MFMA_POLICY:
-        # A grid of no more workgroups than CUs makes one turn: the kernel without _pn.
-        turns = smbm_turns(n, config["n_waves"], config["block_n"], num_cus)
-        config["persistent_n"] = bool(config.get("persistent_n")) and turns > 1
-    name = _small_m_kernel_name(
-        m, n, k, arch, tuple(sorted(config.items())), has_bias, strided_a, num_cus
+    launcher, name = _small_m_launcher(
+        m,
+        n,
+        k,
+        get_gfx_runtime(),
+        tuple(sorted(config.items())),
+        bias is not None,
+        a.stride(0) != k,
+        get_cu_num(),
     )
-    variant = (has_bias, strided_a, name)
-    if config["policy"] == SMALL_M_WAVE_POLICY:
-        fields = (config.get(f, False) for f in _WAVE_ARGS)
-        launcher = compile_small_m_wave(m, n, k, arch, *fields, *variant)
-    else:
-        fields = (config.get(f, False) for f in _BLOCK_ARGS)
-        pn = config["persistent_n"]
-        launcher = compile_small_m_block_mfma(
-            m, n, k, arch, *fields, pn, num_cus if pn else 0, *variant
-        )
     launch_stream = torch.cuda.current_stream(a.device) if stream is None else stream
     with torch.cuda.device(a.device):
         _run_compiled(
@@ -1121,7 +1122,7 @@ def gemm_a16w16_small_m(
             b,
             out,
             b if bias is None else bias,  # a kernel tensor slot cannot be None
-            launcher.small_m_name,
+            name,
             fx.Stream(launch_stream),
             # A compiled handle is bound to the device it was loaded on.
             specialization_key=a.device,
