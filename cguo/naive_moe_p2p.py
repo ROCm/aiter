@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Naive MegaMoE step 3: mori's dispatch and combine replaced by a plain push and
-a pull over one cco symmetric arena per rank.
+"""Naive MegaMoE: mori's dispatch and combine replaced by a plain push over one
+cco symmetric arena per rank, and GEMM2 writing every route's result straight
+into its source rank's arena (step 5).
 
 Every rank keeps the same regions at the same offsets (arena_regions), so rank
 p's region is ``peers[p] + offset``: ``peers`` is the device table of every
@@ -19,21 +20,23 @@ the expert compute reads them as it read mori's.
                 experts
     barrier     one wave, a lane per peer: release, push this rank's phase to
                 every peer's slot, wait for every peer's push, acquire
-    combine_pull
-                a workgroup per local token: workgroup 0 first tells every rank
-                this rank's y (each recv row's result: the expert compute already
-                summed the token's local routes) is ready; wave p waits for rank p
-                if the token went there and moves its y row of the token into LDS
-                with one TDM; the sum over those ranks, in rank order, fp32
+    (GEMM2)     its EP scatter epilogue writes route (t, k) of source rank s,
+                times the route weight, into comb[t, k] of s (comb_scatter gives
+                it the geometry)
+    combine     a workgroup per local token: workgroup 0 first tells every rank
+                this rank's GEMM2 (the kernel before) is done writing into their
+                comb; wave 0 waits for the ranks the token went to, acquires; the
+                sum of the local comb[t, 0..topk-1], in k order, fp32
 
 A push reaches the peer by the time its kernel retires; the barrier after it
 orders it before the peer's reads, the kernel-boundary ordering production's
-fused combine relies on too. The pull reads rows an earlier kernel wrote on the
-peer: the peer's release before its ready store and the reader's acquire after
-its wait order them.
+fused combine relies on too. The combine reads rows other ranks' GEMM2 wrote
+here: their release before their ready store and the acquire after the wait
+order them.
 """
 
 import functools
+from typing import NamedTuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -47,14 +50,11 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_arg,
     ptr_buf_tensor,
 )
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import tdm_prims as TDM
-from flydsl.expr import arith, const_expr, gpu, range_constexpr
-from flydsl.expr.rocdl import readfirstlane
-from flydsl.expr.typing import T
+from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 WAVE = 32
-BLOCK = 256  # dispatch / combine_pull workgroup
+BLOCK = 256  # dispatch / combine workgroup
 
 
 def ceildiv(a, b):
@@ -69,11 +69,11 @@ def arena_regions(*, world, max_tokens, hidden, topk):
         ("recv_scale", rows * hidden // 32),  # e8m0 rows
         ("recv_ids", rows * topk * 4),  # global topk ids
         ("recv_wts", rows * topk * 4),  # topk weights
-        # [recv row, hidden] bf16: each recv row's result (the weighted sum of its
-        # local routes), in the arena so its source rank can read it from here
-        ("y", rows * hidden * 2),
+        # [max_tokens, topk, hidden] bf16: route (t, k) of this rank's token t,
+        # times its weight, written here by the GEMM2 of the rank that ran it
+        ("comb", max_tokens * topk * hidden * 2),
         ("barrier", world * 8),  # the last phase each peer pushed here
-        ("ready", world * 8),  # the last phase each peer said its y is ready at
+        ("ready", world * 8),  # the last phase each peer's GEMM2 finished at
     ]
 
 
@@ -267,21 +267,19 @@ def build_dispatch(world, max_tokens, hidden, topk, experts_per_rank):
 
 
 @functools.cache
-def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters=0):
+def build_combine(world, max_tokens, hidden, topk, experts_per_rank, max_iters=0):
     """max_iters > 0 (tests): a wait traps after that many polls instead of hanging."""
     UNITS = hidden // 8  # 8 bf16 (16 B) per lane per step
     ROW_BYTES = hidden * 2
-    # TDM: one 1 x hidden bf16 tile per row; rows start on 128 B (y's rows do: the
-    # region is 256 B aligned and ROW_BYTES a multiple of 128). A wave per rank.
-    assert hidden <= TDM.TDM_MAX_DIM and ROW_BYTES % 128 == 0 and world <= BLOCK // WAVE
+    assert hidden % 8 == 0 and world <= WAVE
 
     @flyc.kernel(
-        name=f"naive_moe_combine_pull_w{world}_t{max_tokens}_h{hidden}_k{topk}",
+        name=f"naive_moe_combine_w{world}_t{max_tokens}_h{hidden}_k{topk}",
         known_block_size=[BLOCK, 1, 1],
     )
     def kernel(
         peers: fx.Pointer,  # [world] int64 arena bases
-        off_y: fx.Int64,  # the "y" region: [world * max_tokens, hidden] bf16
+        off_comb: fx.Int64,  # the "comb" region: [max_tokens, topk, hidden] bf16
         off_ready: fx.Int64,  # the "ready" region: [world] int64, slot p = p's phase
         phase: fx.Pointer,  # [1] int64, the barrier's next phase: read, not advanced
         topk_ids: fx.Pointer,  # [tokens, topk] int32 global ids
@@ -291,9 +289,9 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
         tid = fx.Int32(fx.thread_idx.x)
         t = fx.Int32(fx.block_idx.x)
         now = ptr_buf_tensor(phase, fx.Int64)[0]
-        # 1. This rank's y is ready (gather_reduce, the kernel before, wrote it):
-        # one lane per rank of workgroup 0. It only signals, so it never waits on
-        # a workgroup that is not running yet.
+        # 1. This rank's GEMM2 (the kernel before) is done writing into every
+        # rank's comb: one lane per rank of workgroup 0. It only signals, so it
+        # never waits on a workgroup that is not running yet.
         if (t == 0) & (tid < world):
             comm_ops.fence_system_release()
             comm_ops.store_i64_global_system(
@@ -301,58 +299,46 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
             )
         ids_t = ptr_buf_tensor(topk_ids)
         ids = [fx.Int32(ids_t[t * topk + k]) for k in range_constexpr(topk)]
-        used = []  # per rank: did the token go there
-        for p in range_constexpr(world):
-            hit = on_rank(ids[0], p, experts_per_rank)
-            for k in range_constexpr(1, topk):
-                hit = hit | on_rank(ids[k], p, experts_per_rank)
-            used.append(hit)
-        # 2. Wave p < world pulls rank p's row of the token (row rank * max_tokens
-        # + t of p's y), if the token went there, with one TDM into LDS slot p: it
-        # waits for p's ready signal (not for its own rank's: gather_reduce ran
-        # before on this stream), acquires, then issues. The peer table is static:
-        # read before the wait.
-        smem = fx.SharedAllocator(static=False)
-        tiles_ptr = smem.allocate(world * ROW_BYTES, 128)._ptr
-        tiles = fx.Int32(arith.index_cast(T.i32, fx.index_cast(T.index, fx.ptrtoint(tiles_ptr))))
-        wave = fx.Int32(readfirstlane(T.i32, fx.Int32(tid // WAVE).ir_value()))
-        src = (wave < world).select(wave, rank)
-        pull = on_rank(ids[0], src, experts_per_rank)
+        # 2. Wave 0, lane p: wait for rank p if the token went there (not for this
+        # rank: its GEMM2 ran before on this stream). One acquire, then the
+        # workgroup barrier hands it to the other waves.
+        local = on_rank(ids[0], rank, experts_per_rank) | (ids[0] < 0)
         for k in range_constexpr(1, topk):
-            pull = pull | on_rank(ids[k], src, experts_per_rank)
-        pull = pull & (wave < world)
-        remote = pull & (src != rank)
-        src_row = peer_base(peers, src) + off_y + (fx.Int64(rank) * max_tokens + fx.Int64(t)) * ROW_BYTES
-        if remote & (tid % WAVE == 0):
-            comm_ops.spin_until_ge_i64(
-                peer_base(peers, rank) + off_ready + fx.Int64(src) * 8, now,
-                max_iters=max_iters,
-            )  # fmt: skip
-        if remote:
+            local = local & (on_rank(ids[k], rank, experts_per_rank) | (ids[k] < 0))
+        any_remote = ~local  # some route ran on another rank
+        here = ptr_buf_tensor(peers, fx.Int64)[rank]
+        if any_remote & (tid < WAVE):
+            hit = on_rank(ids[0], tid, experts_per_rank)
+            for k in range_constexpr(1, topk):
+                hit = hit | on_rank(ids[k], tid, experts_per_rank)
+            if hit & (tid < world) & (tid != rank):
+                comm_ops.spin_until_ge_i64(
+                    here + off_ready + fx.Int64(tid) * 8, now, max_iters=max_iters
+                )
             comm_ops.fence_system_acquire()
-        if pull:
-            TDM.tdm_load(TDM.tdm_group0(tiles + src * ROW_BYTES, src_row), TDM.tdm_group1(hidden, 1, 2))
-        TDM.tdm_wait(0)
-        # Every row this workgroup pulled is in LDS.
         gpu.barrier()
-        # 3. The sum, in rank order, fp32
+        # 3. The sum of the token's routes, in k order, fp32: every load first.
+        comb_row = here + off_comb + fx.Int64(t) * (topk * ROW_BYTES)
         out_row = fx.Int64(fx.ptrtoint(out)) + fx.Int64(t) * ROW_BYTES
         for i in range_constexpr(ceildiv(UNITS, BLOCK)):
             u = tid + i * BLOCK
             if u < UNITS:
+                rows = [
+                    global_load(comb_row + (k * ROW_BYTES) + fx.Int64(u) * 16, fx.Int16, 8)
+                    for k in range_constexpr(topk)
+                ]
                 acc = [fx.Float32(0.0)] * 8
-                for p in range_constexpr(world):
-                    v = Vec(lds_load(tiles + p * ROW_BYTES + u * 16, fx.Int16, 8))
-                    v = v.bitcast(fx.BFloat16).to(fx.Float32)
-                    # a rank the token did not go to left its slot unwritten: select, not add
-                    acc = [acc[e] + used[p].select(v[e], fx.Float32(0.0)) for e in range_constexpr(8)]
+                for k in range_constexpr(topk):
+                    v = Vec(rows[k]).bitcast(fx.BFloat16).to(fx.Float32)
+                    # a dropped route (id < 0) left its slot unwritten: select, not add
+                    acc = [acc[e] + (ids[k] >= 0).select(v[e], fx.Float32(0.0)) for e in range_constexpr(8)]
                 res = Vec.from_elements(acc, fx.Float32).to(fx.BFloat16).bitcast(fx.Int16)
                 global_store(out_row + fx.Int64(u) * 16, res)
 
     @flyc.jit
     def launch(
         peers: fx.Pointer,
-        off_y: fx.Int64,
+        off_comb: fx.Int64,
         off_ready: fx.Int64,
         phase: fx.Pointer,
         topk_ids: fx.Pointer,
@@ -361,7 +347,7 @@ def build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_it
         tokens: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        kernel(peers, off_y, off_ready, phase, topk_ids, out, rank).launch(
+        kernel(peers, off_comb, off_ready, phase, topk_ids, out, rank).launch(
             grid=(tokens, 1, 1), block=(BLOCK, 1, 1), stream=stream
         )
 
@@ -399,18 +385,55 @@ def dispatch(peers, layout, x, x_scale, topk_ids, topk_weights, *, rank, max_tok
     )  # fmt: skip
 
 
-def combine_pull(peers, layout, phase, topk_ids, out, *, rank, max_tokens, experts_per_rank, max_iters=0):
-    """out[t] = sum, over the ranks p token t went to, of row rank * max_tokens + t
-    of p's y region, fp32 in rank order, after telling every rank this rank's y is
-    ready. phase [1] int64 is the barrier's counter (read, not advanced: the
-    barrier after the dispatch already advanced it this layer). Returns out[:tokens]."""
+class CombScatter(NamedTuple):
+    """Where GEMM2's scatter epilogue writes: every rank's comb region as rows of
+    one TDM view (the cco window maps the arenas into one VA range, so they are
+    `stride`-byte rows of a single base, production's pe * K + slot fold)."""
+
+    base: int  # address of TDM row 0: the lowest rank's comb
+    row0: torch.Tensor  # [world] int32 (device): rank s's comb starts at row row0[s]
+    stride: int  # bytes per TDM row: the largest power of two dividing a comb slot
+    row_units: int  # TDM rows per comb slot (route row) = hidden * 2 / stride
+    rows: int  # TDM rows up to the end of the highest comb: the OOB index
+    max_tokens: int
+
+
+def comb_scatter(peers, layout, *, max_tokens, hidden, topk):
+    """CombScatter of the arenas in `peers` (read back to the host once)."""
+    row_bytes = hidden * 2
+    stride = row_bytes & -row_bytes
+    bases = [int(p) + layout.offsets["comb"] for p in peers.tolist()]
+    low = min(bases)
+    assert low % 16 == 0 and all((b - low) % stride == 0 for b in bases), (
+        f"comb regions are not {stride} B apart: {[hex(b) for b in bases]}"
+    )
+    row0 = [(b - low) // stride for b in bases]
+    row_units = row_bytes // stride
+    rows = max(row0) + max_tokens * topk * row_units
+    assert rows < 2**31, f"comb regions span {rows} TDM rows: past a 32-bit index"
+    return CombScatter(
+        low,
+        torch.tensor(row0, dtype=torch.int32, device=peers.device),
+        stride,
+        row_units,
+        rows,
+        max_tokens,
+    )
+
+
+def combine(peers, layout, phase, topk_ids, out, *, rank, max_tokens, experts_per_rank, max_iters=0):
+    """out[t] = sum over k of this rank's comb[t, k] (route k of token t, weighted,
+    written by the rank that ran it), fp32 in k order, after telling every rank
+    this rank's GEMM2 is done and waiting for the ranks token t went to. phase
+    [1] int64 is the barrier's counter (read, not advanced: the barrier after the
+    dispatch already advanced it this layer). Returns out[:tokens]."""
     world, (tokens, topk), hidden = peers.numel(), topk_ids.shape, out.shape[1]
     # Workgroup 0 sends this rank's ready: an empty grid would hang the peers.
-    assert tokens > 0, "combine_pull needs at least one token"
+    assert tokens > 0, "combine needs at least one token"
     off = layout.offsets
     _run_compiled(
-        build_combine_pull(world, max_tokens, hidden, topk, experts_per_rank, max_iters),
-        ptr_arg(peers), off["y"], off["ready"], ptr_arg(phase),
+        build_combine(world, max_tokens, hidden, topk, experts_per_rank, max_iters),
+        ptr_arg(peers), off["comb"], off["ready"], ptr_arg(phase),
         ptr_arg(topk_ids.contiguous()), ptr_arg(out), rank, tokens, current_stream_arg(),
     )  # fmt: skip
     return out[:tokens]

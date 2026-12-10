@@ -9,6 +9,8 @@ Reference: route_map below, the torch route map naive_mega_moe used in step 0.
 Slots inside an expert come from atomics, so rows are compared as sets: psum
 must match, every kept route must own a distinct row of its expert, every other
 route must be dropped, and each row must hold its token's payload and scales.
+The second call also fills GEMM2's row map: each kept route's row must name its
+comb slot's TDM row on its source rank and carry its weight.
 """
 
 import argparse
@@ -74,12 +76,18 @@ def run_case(recv, num_valid, rank, seed):
     nv = torch.full((1,), num_valid, dtype=torch.int32, device=dev)
 
     ref_rows, ref_psum = route_map(ids, nv, first, EPR, align)
+    # recv row r is source rank r // max_tokens's token r % max_tokens
+    max_tokens, units = recv // WORLD, 5
+    wts = torch.rand(recv, TOPK, device=dev)
+    comb_row0 = torch.tensor([0, 7, 100003, 4000], dtype=torch.int32, device=dev)
     errors = []
     for call in range(2):  # the second call checks that psum reset the counters
-        rows, psum, a, a_scale = naive_route_gather(
+        scatter = None if call == 0 else (wts, comb_row0, max_tokens, units)
+        got = naive_route_gather(
             x, x_s_wire, ids, nv, first_expert=first, experts=EPR, align=align,
-            m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k,
+            m_rows=m_rows, tile_m=t1.tile_m, tile_k=t1.tile_k, scatter=scatter,
         )  # fmt: skip
+        rows, psum, a, a_scale = got[:4]
         torch.cuda.synchronize()
         if not torch.equal(psum, ref_psum):
             errors.append(f"call {call}: psum differs")
@@ -107,6 +115,14 @@ def run_case(recv, num_valid, rank, seed):
         a_scale_rows = a_scale.permute(0, 2, 1, 3).reshape(m_rows, HIDDEN // 32)
         if not torch.equal(a_scale_rows[r], x_s_wire[tok, : HIDDEN // 32]):
             errors.append(f"call {call}: scale rows differ")
+        if scatter is not None:
+            row_map = got[4]
+            k = kept.nonzero()[:, 1]
+            dst = comb_row0[tok // max_tokens] + ((tok % max_tokens) * TOPK + k).to(torch.int32) * units
+            if not torch.equal(row_map[r, 0], dst):
+                errors.append(f"call {call}: row map destinations differ")
+            if not torch.equal(row_map[r, 1].view(torch.float32), wts[kept]):
+                errors.append(f"call {call}: row map weights differ")
 
     ok = not errors
     print(

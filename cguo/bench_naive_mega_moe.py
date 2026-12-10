@@ -54,7 +54,7 @@ class NaiveDeviceMoEPipeline(bmm.DeviceMoEPipeline):
         if self.dist_ctx.rank == 0:
             t1, t2 = self.mega.tiles
             print(
-                f"# naive experts: recv rows {self.mega._expert_out.shape[0]}, "
+                f"# naive experts: recv rows {self.mega._recv[0].shape[0]}, "
                 f"gemm1 {t1}, gemm2 {t2}, "
                 f"arena {self.mega.layout.total_bytes / 2**20:.1f} MiB",
                 flush=True,

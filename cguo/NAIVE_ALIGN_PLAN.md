@@ -75,6 +75,51 @@ GEMM 本身不慢：naive 的 GEMM1 81.7、GEMM2 50.4；完整版 S1F 的 92.4 �
   输出和现在不再逐位相同，要重新过 MEGA-CHECK。
 - 跨卡流量：每个 token 约 7 行（现在约 3.5 行，读），在 GEMM2 的 epilogue 里写，可以和计算重叠。
 
+### 5a / 5b 的实现（12-10，`cguo_dsv41`）
+
+结果（tpr 256，us/层；和 `yutongwu_m31_c3` 的 ATOM 服务同时跑，用户同意；日志 `~/mega_bench/logs_step5/`）：
+
+| | 1 | 2 | 3 | 平均 |
+|---|---|---|---|---|
+| 第 5 步 | 212.6 | 212.0 | 212.2 | **212.3** |
+| 拉（`96f7d9ac5` 的快照） | 219.1 | 217.7 | — | **218.4** |
+| 完整 MegaMoE | 203.7 | 204.0 | — | **203.9** |
+
+- 单卡测试全过（route 7/7、grouped GEMM 23/23 含 5 个 scatter 用例、p2p 4/4、`naive_moe_experts` 5/5）。
+- 2 层 MEGA-CHECK PASS，logits diff 0.042257（拉是 0.042265；求和方式变了，本来就不逐位相同）。
+- 比拉快 6.1，离完整版还差 8.4。第 3 轮的拉和完整版没跑（用户让直接抓 kernel 表）。
+- kernel 表（第 5 步）：GEMM2 54.2（拉的表 50.4，c3-1），combine 10.6，gather 7.5（带 row map，原来 6.6），
+  barrier 6.5；拉和完整版的表在补跑。
+
+
+- **E2 定为 TDM**：GEMM2 的 epilogue 照完整版的 `enable_ep_scatter` 写，不是每个 lane `global_store`。
+  - 主循环之前，每个 lane 读 row map：它那一行的目标 TDM 行号，和它在每个 16 行 WMMA 块里那一行的权重。
+    tpr 256 的 tile（32x512x128，4 个 wave）每个 lane 3 条 `buffer_load_b32`。超出专家有效行数的行，行号换成越界值、
+    权重 0。
+  - epilogue：fp32 先乘权重再转 bf16（64 条 `v_pk_mul_f32`），写进 LDS 的 C tile；之后每个 wave 按 8 行一组发
+    `tensor_store_from_lds` 的 gather 模式（8 个 32 位行号，`v_readlane` 取出来），最后 `s_wait_tensorcnt 0`。
+    tpr 256 每个 wave 1 条；tile_m 128、1 个 wave 时 16 条（4 个行号向量）。
+  - 地址：cco 窗口把各 rank 的 arena 映射在同一段 VA 里，所以所有 rank 的 `comb` 是同一个 base 下的行。
+    一个 TDM 行取 `comb` 一个槽（10240 B）里最大的 2 的幂，2048 B，一个槽 5 行；base 取各 rank `comb` 里最低的地址，
+    rank s 的起始行 `row0[s]` 在建 arena 时从 peers 表算一次（`naive_moe_p2p.comb_scatter`），断言整除、不超 32 位。
+    route (s, t, k) 的目标行 = `row0[s] + (t * topk + k) * 5`，由 gather kernel 在写 `route_rows` 时顺带写进 row map
+    （`[m_rows, 2]` int32：行号、权重的位）。
+  - VGPR 225（`next_free_vgpr`），LDS 75008 B。
+  - 一处和完整版的差别：主循环第一个 stage 的 `fx.barrier()` 带 `s_wait_loadcnt 0`，所以 row map 的读只和第一个
+    K tile 的 TDM 等待重叠，没有和整个主循环重叠。完整版用 raw drain（只等 dscnt / tensorcnt）避开了。
+- **E3 先用每个 lane load**：`combine`（`naive_moe_p2p.build_combine`），每个 token 一个 workgroup。
+  - WG 0 的前 world 个 lane：release，把 phase 写进每个 rank 的 `ready[本 rank]`，意思是"我的 GEMM2 写完了"。
+  - wave 0：lane p 在 token 有路由到 rank p（p 不是本 rank）时轮询 `ready[p]`；有远端路由才做一次 acquire
+    （`global_inv scope:SCOPE_SYS`），然后 workgroup barrier。比拉的版本少：一个 workgroup 最多 1 次 `global_inv`。
+  - 求和：每个 lane 每 16 B 先发 7 条 `global_load_b128`（k = 0..6 的 `comb[t, k]`），再按 k 的顺序 fp32 加，
+    id < 0 的路由不加；转 bf16 写 `out`。
+- **E5 直接替换**：arena 的 `y` 换成 `comb`；`flydsl_moe_gather_reduce` 和 `combine_pull` 删掉；对比用 `96f7d9ac5`
+  的快照（`~/mega_bench/naive_pull/`）。
+- 测试都改了：route 测 row map；grouped GEMM 加 scatter 用例（权重 1 时和普通输出逐位相同，越界行号和 padding 行不写）；
+  p2p 测 `comb_scatter` 和 `combine`（和 torch 按 k 顺序 fp32 加逐位比）；`naive_moe_experts` 写 4 块假 `comb`，
+  按路由和 fp32 参考比。
+- 跑的脚本：`~/mega_bench/series_step5.sh`（单卡测试不过就停；2 层 MEGA-CHECK；和拉、完整版交替 3 轮；kernel 表）。
+
 ### 验证
 
 - 单卡测试：GEMM2 的 epilogue 写到 4 块假 arena（peers 表），combine 的结果和 torch 参考（每条路由 w·y 转 bf16，
@@ -123,8 +168,8 @@ bias、shared expert 加法（`shared_add` / `shared_ready`）、量化的 combi
 | | 选项 | 建议 | 决定 |
 |---|---|---|---|
 | E1 顺序 | 先第 5 步 / 先第 4 步 | 先 5：改的是 GEMM2 的 epilogue 和 `combine_pull`，刚做完的拉可以直接改；4 要新写 plan kernel、改接收区布局 | |
-| E2 第 5 步写对端 | 每个 lane `global_store` / TDM store | 先 `global_store`（epilogue 里行已经在寄存器），慢了再试 TDM | |
-| E3 combine 读本地 | 每个 lane load / TDM 进 LDS | 两个都试，TDM 要 70 KB LDS | |
+| E2 第 5 步写对端 | 每个 lane `global_store` / TDM store | 先 `global_store`（epilogue 里行已经在寄存器），慢了再试 TDM | TDM gather-store（12-10，用户定） |
+| E3 combine 读本地 | 每个 lane load / TDM 进 LDS | 两个都试，TDM 要 70 KB LDS | 先每个 lane load |
 | E4 第 4 步的形态 | 两个 kernel + flag / 像 S1F 的一个常驻 kernel | 先两个 kernel，4b 测完再定 | |
 | E5 旧路径 | 环境变量保留 / 直接替换 | 直接替换，代码保持最少（和 `5168a1078` 的清理一样）；对比用上一个提交跑 | |
 

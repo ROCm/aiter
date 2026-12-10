@@ -9,15 +9,20 @@ of fp4 payload with e8m0 rows wider than hidden/32, global expert ids over
 4 x 97 experts, and only the first num_valid rows live. Tiles come from the CSV
 row production would pick for R recv rows.
 
+GEMM2 scatters every route into the comb region of its source rank: recv row r
+is rank r // max_tokens's token r % max_tokens, and four slices of one buffer
+stand in for the four ranks' comb regions ([max_tokens, topk, hidden] each).
+
 Reference: fp32 GEMM1 on the dequantized operands, SiLU(gate) * up and MXFP4 on
 the fp32 result (act_mul_and_mxfp4_quant, the RoundUp scales GEMM1's epilogue
-uses), fp32 GEMM2, weighted sum over the row's local routes. Rows past num_valid
-must stay untouched.
+uses), fp32 GEMM2, times the route's weight, per (row, k) on a local expert.
+Every other comb slot (remote routes, rows past num_valid) must stay untouched.
 """
 
 import argparse
 import os
 import sys
+from types import SimpleNamespace
 
 import torch
 
@@ -27,6 +32,7 @@ from aiter.ops.triton.fusions.activation import act_mul_and_mxfp4_quant
 from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
 
 from naive_mega_moe import naive_expert_weights, naive_moe_experts, naive_tiles
+from naive_moe_p2p import comb_scatter
 
 HIDDEN, INTER, EPR, TOPK, WORLD = 5120, 2304, 97, 7, 4
 SCALE_STRIDE_PAD = 32  # extra e8m0 bytes per row, like a padded wire scale stride
@@ -72,16 +78,26 @@ def run_case(recv, num_valid, rank, seed):
     wts = (wts / wts.sum(-1, keepdim=True)).contiguous()
     nv = torch.full((1,), num_valid, dtype=torch.int32, device=dev)
 
-    out = torch.full((recv, HIDDEN), float("nan"), dtype=torch.bfloat16, device=dev)
+    # the four ranks' comb regions; viewed [recv, topk, hidden], row r is (s, t)
+    max_tokens = recv // WORLD
+    pool = torch.full(
+        (WORLD, max_tokens, TOPK, HIDDEN), float("nan"), dtype=torch.bfloat16, device=dev
+    )
+    peers = torch.tensor([pool[s].data_ptr() for s in range(WORLD)], dtype=torch.int64, device=dev)
+    comb = comb_scatter(
+        peers, SimpleNamespace(offsets={"comb": 0}), max_tokens=max_tokens, hidden=HIDDEN,
+        topk=TOPK,
+    )  # fmt: skip
     naive_moe_experts(
         x_q, x_s_wire, ids, wts, nv, first_expert=first, w1=w1, w1_scale=w1s,
-        w2=w2, w2_scale=w2s, tiles=tiles, out=out,
+        w2=w2, w2_scale=w2s, tiles=tiles, comb=comb,
     )  # fmt: skip
     torch.cuda.synchronize()
+    got = pool.view(recv, TOPK, HIDDEN)
 
-    # reference, expert by expert over the live rows
+    # reference, expert by expert over the live rows, one result per route
     xf = dequant(x_q, x_s)
-    ref = torch.zeros(recv, HIDDEN, device=dev)
+    ref = torch.zeros(recv, TOPK, HIDDEN, device=dev)
     live_ids = ids[:num_valid].long() - first
     for e in torch.unique(live_ids[(live_ids >= 0) & (live_ids < EPR)]).tolist():
         hit = live_ids == e
@@ -89,19 +105,20 @@ def run_case(recv, num_valid, rank, seed):
         h = xf[rows] @ dequant(w1_q[e], w1_s[e]).T
         a2, a2_s = act_mul_and_mxfp4_quant(h, "silu", scaling_mode="roundup")
         y = dequant(a2, a2_s[:, : INTER // 32]) @ dequant(w2_q[e], w2_s[e]).T
-        ref[rows] += (wts[rows] * hit[rows]).sum(dim=1, keepdim=True) * y
+        rr, kk = hit.nonzero(as_tuple=True)
+        ref[rr, kk] = wts[rr, kk, None] * y[torch.searchsorted(rows, rr)]
+    kept = torch.zeros(recv, TOPK, dtype=torch.bool, device=dev)
+    kept[:num_valid] = (live_ids >= 0) & (live_ids < EPR)
 
-    got, exp = out[:num_valid].float(), ref[:num_valid]
-    rel_err = ((got - exp).abs().max() / exp.abs().max()).item()
-    cos = torch.nn.functional.cosine_similarity(
-        got.flatten(), exp.flatten(), dim=0
-    ).item()
-    dead_untouched = bool(out[num_valid:].isnan().all())
-    ok = rel_err < 2e-2 and cos > 0.9999 and dead_untouched
+    gk, exp = got[kept].float(), ref[kept]
+    rel_err = ((gk - exp).abs().max() / exp.abs().max()).item()
+    cos = torch.nn.functional.cosine_similarity(gk.flatten(), exp.flatten(), dim=0).item()
+    others_untouched = bool(got[~kept].isnan().all())
+    ok = rel_err < 2e-2 and cos > 0.9999 and others_untouched
     print(
         f"[{'PASS' if ok else 'FAIL'}] recv={recv} live={num_valid} rank={rank} "
-        f"gemm1 {tiles[0]} gemm2 {tiles[1]}: rel_err={rel_err:.3e} cos={cos:.6f} "
-        f"dead_rows_untouched={dead_untouched}",
+        f"gemm1 {tiles[0]} gemm2 {tiles[1]}: routes={int(kept.sum())} rel_err={rel_err:.3e} "
+        f"cos={cos:.6f} other_slots_untouched={others_untouched}",
         flush=True,
     )
     return ok

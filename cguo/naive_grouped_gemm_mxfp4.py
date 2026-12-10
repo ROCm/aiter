@@ -23,7 +23,9 @@ Each K tile of A, W and both e8m0 scales moves global -> LDS by TDM, then LDS
   each K step's WMMAs overlap the next step's LDS reads (across K tiles too),
 * epilogue staged in LDS and written by TDM: bf16, or SiLU(gate) * up
   quantized to MXFP4 with its e8m0 scales stored straight into GEMM2's A-scale
-  layout (``silu_mxfp4``; no bias, no EP scatter),
+  layout (``silu_mxfp4``), or production's EP scatter (``scatter``): every row
+  times its route weight, to bf16, and TDM gather-stores 8 rows at a time to
+  the rows a row map names, e.g. a comb slot on another rank (no bias),
 * workgroups in production's grouped swizzle order (GROUP_M M tiles per sweep
   over N, so the workgroups sharing an A tile land on one XCD and its L2),
 * K is zero-padded on the host to a multiple of tile_k.
@@ -58,8 +60,13 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_buf_tensor,
 )
 from aiter.ops.shuffle import shuffle_scale_n32k4, shuffle_weight
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250.tdm_gather_shim import (
+    make_tensor_gather_descriptor,
+    tensor_store_gather,
+)
 from aiter.utility.mx_types import MxDtypeInt
 from flydsl.expr import as_ir_value, const_expr, range_constexpr, rocdl
+from flydsl.expr.arith import _to_raw as _raw
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -92,13 +99,15 @@ def _silu_mul(g, u):
 @functools.cache
 def build_naive_grouped_gemm(
     *, N, K, n_experts, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, a_is_fp4,
-    silu_mxfp4=None,
+    silu_mxfp4=None, scatter_stride=None,
 ):  # fmt: skip
     """Return the ``@flyc.jit`` launcher for one compile-time configuration.
 
     ``K`` must already be a multiple of ``tile_k`` (the host wrapper pads it).
     ``silu_mxfp4 = (tile_m2, tile_k2)`` fuses SiLU(gate) * up and the MXFP4 quant
-    of GEMM2's A into the epilogue (see naive_grouped_gemm_mxfp4).
+    of GEMM2's A into the epilogue; ``scatter_stride`` (bytes between two TDM
+    rows of the destination) selects the EP scatter epilogue (see
+    naive_grouped_gemm_mxfp4).
     """
     assert tile_k % WMMA_K == 0, f"tile_k={tile_k} must be a multiple of {WMMA_K}"
     assert K % tile_k == 0, f"K={K} must be padded to a multiple of tile_k={tile_k}"
@@ -174,12 +183,25 @@ def build_naive_grouped_gemm(
         C_ELEM, C_N, C_STRIDE = fx.BFloat16, tile_n, N
     C_PITCH = C_N + 16
     LDS_BYTES = max(NB * STAGE_BYTES, tile_m * C_PITCH * C_ELEM.width // 8)
+    # EP scatter (production's enable_ep_scatter): 8-row TDM gather-stores, one
+    # 32-bit row index each. Wave w issues groups w, w + NUM_WAVES, ...; in each
+    # index vector, lane l holds row l % 8 of pass l // 8.
+    SCATTER = scatter_stride is not None
+    if SCATTER:
+        assert silu_mxfp4 is None, "the scatter epilogue is GEMM2's: bf16 out"
+        assert scatter_stride % 4 == 0, f"scatter_stride={scatter_stride}: whole dwords"
+        S_GRP = 8
+        S_GROUPS = ceildiv(tile_m, S_GRP)
+        S_PASSES = ceildiv(S_GROUPS, NUM_WAVES)
+        S_PER_VEC = WAVE // S_GRP  # passes per index vector
+        S_VECS = ceildiv(S_PASSES, S_PER_VEC)
     # TDM copies per wave per K tile (its share of A, W and both scales);
     # s_wait_tensorcnt counts this wave's own.
     COPIES = 4
 
     fmt = "a4w4" if a_is_fp4 else "a8w4"
     epi = "" if silu_mxfp4 is None else f"_silu_q{Q_TILE_M}x{Q_TILE_K}"
+    epi += f"_scatter{scatter_stride}" if SCATTER else ""
     name = (
         f"naive_grouped_gemm_tdm_{fmt}_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
         f"_b{NB}_N{N}_K{K}_E{n_experts}{epi}"
@@ -193,7 +215,7 @@ def build_naive_grouped_gemm(
 
     @flyc.kernel(name=name, known_block_size=[BLOCK, 1, 1])
     def kernel(
-        c: fx.Pointer,  # [M, N] bf16, or [M, N/4] fp4 (silu_mxfp4)
+        c: fx.Pointer,  # [M, N] bf16, or [M, N/4] fp4 (silu_mxfp4); scatter: TDM row 0
         c_scale: fx.Pointer,  # silu_mxfp4: [M/tile_m2, N/2/tile_k2, tile_m2, tile_k2/32] e8m0
         a: fx.Pointer,  # [M, A_ROW_BYTES]
         w: fx.Pointer,  # [E, N, K/2]
@@ -201,6 +223,8 @@ def build_naive_grouped_gemm(
         w_scale: fx.Pointer,  # [E, N, K/32] e8m0
         psum: fx.Pointer,  # [E] int32
         m_tiles: fx.Int32,  # M tiles in the launched grid
+        row_map: fx.Pointer,  # scatter: [M, 2] int32, (TDM row of c, fp32 weight bits)
+        scatter_rows: fx.Int32,  # scatter: TDM rows of c; the OOB index, dropped
     ):
         tid = fx.Int32(fx.thread_idx.x)
         lane = tid % WAVE
@@ -399,6 +423,28 @@ def build_naive_grouped_gemm(
                 acc[wm][wn].store(Vec.filled(ACC_LEN, 0.0, fx.Float32))
 
         if has_work:
+            if const_expr(SCATTER):
+                # Production's order: every row's TDM row and weight are loaded
+                # before the main loop, so their latency hides behind it. Rows past
+                # the expert's valid rows (and lanes past the last group) get the
+                # OOB index, which the gather-store drops, and weight 0.
+                rm_t = ptr_buf_tensor(row_map)
+                valid_rows = rows_end - blk_m
+                dst_lanes = []
+                for v in range_constexpr(S_VECS):
+                    s_pass = lane // S_GRP + v * S_PER_VEC
+                    s_group = wave + s_pass * NUM_WAVES
+                    s_row = s_group * S_GRP + lane % S_GRP
+                    ok = (s_pass < S_PASSES) & (s_group < S_GROUPS) & (s_row < valid_rows)
+                    d = fx.Int32(rm_t[(blk_m + ok.select(s_row, 0)) * 2])
+                    dst_lanes.append(ok.select(d, scatter_rows))
+                rm_f = ptr_buf_tensor(row_map, fx.Float32)
+                w_rows = []  # weight of this lane's output row, per WMMA row block
+                for wm in range_constexpr(WM_REP):
+                    row = wm_base + wm * A_ROWS + row16
+                    ok = row < valid_rows
+                    wv = rm_f[(blk_m + ok.select(row, 0)) * 2 + 1]
+                    w_rows.append(ok.select(wv, fx.Float32(0.0)))
             if const_expr(REFILL_AFTER_READ):
                 # ---- 4. main loop: all NB stages in flight, refilled once read --
                 for t in range_constexpr(NB):  # prologue: fill every stage
@@ -431,7 +477,15 @@ def build_naive_grouped_gemm(
                 for wm in range_constexpr(WM_REP):
                     row = wm_base + wm * A_ROWS + row16
                     for wn in range_constexpr(WN_REP):
-                        vals = acc[wm][wn].load().to(fx.BFloat16)
+                        if const_expr(SCATTER):
+                            # weighted before the bf16 rounding: the combine only adds
+                            v = Vec(acc[wm][wn].load())
+                            vals = Vec.from_elements(
+                                [v[i] * w_rows[wm] for i in range_constexpr(ACC_LEN)],
+                                fx.Float32,
+                            ).to(fx.BFloat16)
+                        else:
+                            vals = acc[wm][wn].load().to(fx.BFloat16)
                         for f in range_constexpr(ACC_LEN // 8):
                             col = wn_base + wn * W_ROWS + f * 16 + khalf * 8
                             out8 = vals.shuffle(vals, list(range(f * 8, f * 8 + 8)))
@@ -469,32 +523,73 @@ def build_naive_grouped_gemm(
             def c_ptr(p, space):
                 return fx.recast_iter(fx.PointerType.get(C_ELEM.ir_type, space, 16), p)
 
-            # The global view ends at the expert's last valid row and at the tile's
-            # last column, so TDM drops the padding rows and the LDS pad columns.
-            c_col = blk_n if const_expr(silu_mxfp4 is None) else blk_n // 4
-            g_c = fx.Tensor(
-                fx.make_view(
-                    c_ptr(c, fx.AddressSpace.Global) + (fx.Int64(blk_m) * C_STRIDE + fx.Int64(c_col)),
-                    fx.make_layout((rows_end - blk_m, C_N), (C_STRIDE, 1)),
+            if const_expr(SCATTER):
+                # Row i of an 8-row group goes to TDM row idx[i] of c, i.e. byte
+                # idx * scatter_stride + blk_n * 2: columns past tile_n (the LDS
+                # pad) and indices >= scatter_rows (padding rows) are dropped.
+                g_rows = fx.Tensor(
+                    fx.make_view(
+                        c_ptr(c, fx.AddressSpace.Global),
+                        fx.make_layout((scatter_rows, C_N), (scatter_stride // 2, 1)),
+                    )
                 )
-            )
-            box = (tile_m, C_PITCH)
-            atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                fx.rocdl.TensorStore(), g_c, fx.make_layout(box, (C_PITCH, 1)), box,
-                num_warps=NUM_WAVES,
-            )  # fmt: skip
-            s_c = fx.Tensor(
-                fx.make_view(
-                    c_ptr(lds, fx.AddressSpace.Shared),
-                    fx.make_layout((box, 1), ((C_PITCH, 1), tile_m * C_PITCH)),
+                l_rows = fx.Tensor(
+                    fx.make_view(
+                        c_ptr(lds, fx.AddressSpace.Shared),
+                        fx.make_layout((tile_m, C_PITCH), (C_PITCH, 1)),
+                    )
                 )
-            )
-            s_part, g_part = fx.rocdl.cdna5.tdm_partition(
-                atom, wave, fx.make_layout(NUM_WAVES, 1), s_c,
-                fx.zipped_divide(coord, box)[None, (0, None)],
-            )  # fmt: skip
-            fx.copy(atom, s_part[None, 0], g_part[None, 0])  # each wave: its rows
-            fx.rocdl.s_wait_tensorcnt(0)  # the LDS tile must outlive the store
+
+                def scatter_group(group, v, vp):
+                    idx = [
+                        fx.Int32(rocdl.readlane(T.i32, _raw(dst_lanes[v]), _raw(fx.Int32(vp * S_GRP + i))))
+                        for i in range_constexpr(S_GRP)
+                    ]  # fmt: skip
+                    tensor_store_gather(
+                        make_tensor_gather_descriptor(
+                            g_rows, l_rows, idx, row_width=C_PITCH, tensor_dim0=C_N,
+                            tensor_dim1=scatter_rows.ir_value(), stride=scatter_stride // 2,
+                            elem_bytes=2, index_size=32,
+                            lds_byte_offset=group * (S_GRP * C_PITCH * 2),
+                            global_byte_offset=blk_n * 2,
+                        )
+                    )  # fmt: skip
+
+                for sp in range_constexpr(S_PASSES):
+                    group = wave + sp * NUM_WAVES
+                    if const_expr(S_GROUPS % NUM_WAVES):
+                        if group < S_GROUPS:
+                            scatter_group(group, sp // S_PER_VEC, sp % S_PER_VEC)
+                    else:
+                        scatter_group(group, sp // S_PER_VEC, sp % S_PER_VEC)
+                fx.rocdl.s_wait_tensorcnt(0)  # the LDS tile must outlive the stores
+            else:
+                # The global view ends at the expert's last valid row and at the tile's
+                # last column, so TDM drops the padding rows and the LDS pad columns.
+                c_col = blk_n if const_expr(silu_mxfp4 is None) else blk_n // 4
+                g_c = fx.Tensor(
+                    fx.make_view(
+                        c_ptr(c, fx.AddressSpace.Global) + (fx.Int64(blk_m) * C_STRIDE + fx.Int64(c_col)),
+                        fx.make_layout((rows_end - blk_m, C_N), (C_STRIDE, 1)),
+                    )
+                )
+                box = (tile_m, C_PITCH)
+                atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                    fx.rocdl.TensorStore(), g_c, fx.make_layout(box, (C_PITCH, 1)), box,
+                    num_warps=NUM_WAVES,
+                )  # fmt: skip
+                s_c = fx.Tensor(
+                    fx.make_view(
+                        c_ptr(lds, fx.AddressSpace.Shared),
+                        fx.make_layout((box, 1), ((C_PITCH, 1), tile_m * C_PITCH)),
+                    )
+                )
+                s_part, g_part = fx.rocdl.cdna5.tdm_partition(
+                    atom, wave, fx.make_layout(NUM_WAVES, 1), s_c,
+                    fx.zipped_divide(coord, box)[None, (0, None)],
+                )  # fmt: skip
+                fx.copy(atom, s_part[None, 0], g_part[None, 0])  # each wave: its rows
+                fx.rocdl.s_wait_tensorcnt(0)  # the LDS tile must outlive the store
 
     @flyc.jit
     def launch(
@@ -506,10 +601,12 @@ def build_naive_grouped_gemm(
         w_scale: fx.Pointer,
         psum: fx.Pointer,
         m_rows: fx.Int32,
+        row_map: fx.Pointer,
+        scatter_rows: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         m_tiles = (m_rows + tile_m - 1) // tile_m
-        kernel(c, c_scale, a, w, a_scale, w_scale, psum, m_tiles).launch(
+        kernel(c, c_scale, a, w, a_scale, w_scale, psum, m_tiles, row_map, scatter_rows).launch(
             grid=(m_tiles * N_TILES, 1, 1),
             block=(BLOCK, 1, 1),
             stream=stream,
@@ -574,6 +671,7 @@ def naive_grouped_gemm_mxfp4(
     num_buffers=2,
     out=None,
     silu_mxfp4=None,
+    scatter=None,
 ):
     """Grouped MXFP4 GEMM on the contiguous-M routed layout.
 
@@ -593,8 +691,15 @@ def naive_grouped_gemm_mxfp4(
              preshuffle_act_scale(., tile_m2, tile_k2)'s layout,
              [M/tile_m2, N/2/tile_k2, tile_m2, tile_k2/32]. Scales are per 32
              columns with the RoundUp rule (2^ceil(log2(amax / 6))).
+    scatter  (row_map, base, stride, rows): production's EP scatter epilogue
+             instead of ``out``. Row r becomes bf16(out[r] * weight) and goes to
+             TDM row row_map[r, 0] of the address base, i.e. bytes
+             [base + row_map[r, 0] * stride, + 2N); row_map [M, 2] int32 holds
+             (TDM row, fp32 weight bits), stride is a multiple of 4 and rows
+             bounds the TDM rows (an index >= rows is dropped). Rows outside
+             every expert are neither read from row_map nor written.
 
-    Returns ``out``, or ``(out, out_scale)`` with silu_mxfp4.
+    Returns ``out``, ``(out, out_scale)`` with silu_mxfp4, nothing with scatter.
     """
     a_is_fp4 = a.dtype != torch.float8_e4m3fn
     a, a_scale = a.view(torch.uint8), a_scale.view(torch.uint8)
@@ -616,7 +721,15 @@ def naive_grouped_gemm_mxfp4(
     psum = psum.to(torch.int32).contiguous()
     assert psum.numel() == n_experts
 
-    if silu_mxfp4 is None:
+    scatter_stride, scatter_rows = None, 0
+    if scatter is not None:
+        assert silu_mxfp4 is None and out is None, "scatter replaces out"
+        row_map, base, scatter_stride, scatter_rows = scatter
+        assert row_map.dtype == torch.int32 and tuple(row_map.shape) == (M, 2)
+        assert base % 16 == 0 and scatter_stride % 4 == 0 and 0 < scatter_rows < 2**31
+        c_arg = c_scale_arg = flyc.from_c_void_p(fx.Uint8, base)
+        rm_arg = ptr_arg(row_map.contiguous())
+    elif silu_mxfp4 is None:
         if out is None:
             out = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
         out_scale = out  # unused by the bf16 epilogue
@@ -643,17 +756,24 @@ def naive_grouped_gemm_mxfp4(
         num_buffers=num_buffers,
         a_is_fp4=a_is_fp4,
         silu_mxfp4=silu_mxfp4,
+        scatter_stride=scatter_stride,
     )
+    if scatter is None:
+        c_arg, c_scale_arg, rm_arg = ptr_arg(out), ptr_arg(out_scale), ptr_arg(out)
     _run_compiled(
         launch,
-        ptr_arg(out),
-        ptr_arg(out_scale),
+        c_arg,
+        c_scale_arg,
         ptr_arg(a),
         ptr_arg(w),
         ptr_arg(a_scale),
         ptr_arg(w_scale),
         ptr_arg(psum),
         M,
+        rm_arg,
+        scatter_rows,
         current_stream_arg(),
     )
+    if scatter is not None:
+        return None
     return out if silu_mxfp4 is None else (out, out_scale)

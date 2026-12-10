@@ -9,6 +9,11 @@ Every case checks (1) the valid rows against dequant(a) @ dequant(w[e]).T and
 (2) that the padding rows between experts were not written. The silu_mxfp4
 cases (GEMM1 with SiLU(gate) * up + MXFP4 in its epilogue) compare the fp4
 values and the e8m0 scales with act_mul_and_mxfp4_quant of the fp32 reference.
+The scatter cases (GEMM2's EP scatter epilogue) send every valid row to a
+shuffled slot of a destination buffer: with weight 1 the slot must equal the
+plain kernel's row bit for bit, with random weights it must match weight *
+reference; a row whose index is past the bound, the padding rows (pointed at
+slot 0, which a valid row owns) and the unused slots must not be written.
 """
 
 import argparse
@@ -101,6 +106,92 @@ def run_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb,
     return ok
 
 
+def run_scatter_case(fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb, seed):
+    tag = (
+        f"scatter {fmt} E={E} N={N} K={K} max_rows={max_rows} "
+        f"tile={tile_m}x{tile_n}x{tile_k} w{m_warp}x{n_warp} b{nb}"
+    )
+    is_fp4 = fmt == "a4w4"
+    gen = torch.Generator().manual_seed(seed)
+    rows = torch.randint(0, max_rows + 1, (E,), generator=gen).tolist()
+    rows[0] = max(rows[0], 2)  # at least two valid rows: one is dropped
+    starts, psum, M = build_layout(rows, tile_m)
+
+    def rand_u8(*shape, lo=0, hi=256):
+        return torch.randint(lo, hi, shape, generator=gen, dtype=torch.uint8).cuda()
+
+    w = rand_u8(E, N, K // 2)
+    w_scale = rand_u8(E, N, K // 32, lo=124, hi=131)
+    if is_fp4:
+        a = rand_u8(M, K // 2)
+    else:
+        a = (torch.randn(M, K, generator=gen) * 2).to(torch.float8_e4m3fn).cuda()
+    a_scale = rand_u8(M, K // 32, lo=124, hi=131)
+    psum = psum.cuda()
+    w_shuf, w_scale_shuf = preshuffle_weights(w, w_scale, tile_k)
+    a_scale_shuf = preshuffle_act_scale(a_scale, tile_m, tile_k)
+    kw = dict(tile_m=tile_m, tile_n=tile_n, tile_k=tile_k, m_warp=m_warp, n_warp=n_warp,
+              num_buffers=nb)  # fmt: skip
+    plain = torch.full((M, N), float("nan"), dtype=torch.bfloat16, device="cuda")
+    naive_grouped_gemm_mxfp4(a, a_scale_shuf, w_shuf, w_scale_shuf, psum, out=plain, **kw)
+
+    a_f32 = dequant(a.view(torch.uint8), a_scale, is_fp4)
+    valid = torch.zeros(M, dtype=torch.bool, device="cuda")
+    ref = torch.zeros(M, N, dtype=torch.float32, device="cuda")
+    for e in range(E):
+        r0, r1 = starts[e], int(psum[e])
+        if r1 > r0:
+            ref[r0:r1] = a_f32[r0:r1] @ dequant(w[e], w_scale[e], True).T
+            valid[r0:r1] = True
+
+    # Valid row i (in row order) goes to slot perm[i]; one TDM row is the largest
+    # power of two dividing a slot, as comb_scatter picks it.
+    vrows = valid.nonzero().flatten()
+    D = vrows.numel()
+    row_bytes = 2 * N
+    stride = row_bytes & -row_bytes
+    units = row_bytes // stride
+    bound = D * units  # TDM rows: slots [0, D); slot D is where index `bound` would land
+    perm = torch.randperm(D, generator=gen).cuda()
+    dst_row = torch.zeros(M, dtype=torch.int32, device="cuda")  # padding rows -> slot 0
+    dst_row[vrows] = (perm * units).to(torch.int32)
+    dropped = vrows[D // 2]
+    dst_row[dropped] = bound  # past the bound: dropped
+
+    errors = []
+    for weighted in (False, True):
+        wts = torch.rand(M, generator=gen).cuda() + 0.5 if weighted else torch.ones(M, device="cuda")
+        row_map = torch.stack([dst_row, wts.view(torch.int32)], dim=1).contiguous()
+        dst = torch.full((D + 2, N), float("nan"), dtype=torch.bfloat16, device="cuda")
+        naive_grouped_gemm_mxfp4(
+            a, a_scale_shuf, w_shuf, w_scale_shuf, psum, **kw,
+            scatter=(row_map, dst.data_ptr(), stride, bound),
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        keep = vrows != dropped
+        slots = perm[keep]
+        got = dst[slots]
+        if not weighted:
+            if not torch.equal(got, plain[vrows[keep]]):
+                errors.append("w=1 rows differ from the plain kernel's")
+        else:
+            exp = ref[vrows[keep]] * wts[vrows[keep], None]
+            rel = ((got.float() - exp).abs().max() / exp.abs().max().clamp_min(1e-30)).item()
+            cos = F.cosine_similarity(got.float().flatten(), exp.flatten(), dim=0).item()
+            if not (rel < 1e-2 and cos > 0.9999):
+                errors.append(f"weighted rows rel_err={rel:.3e} cos={cos:.6f}")
+        untouched = torch.ones(D + 2, dtype=torch.bool, device="cuda")
+        untouched[slots] = False
+        if not dst[untouched].isnan().all():
+            errors.append(f"weighted={weighted}: the dropped row's slot or the tail was written")
+    ok = not errors
+    print(
+        f"[{'PASS' if ok else 'FAIL'}] {tag}: rows={sum(rows)} M={M} TDM row {stride} B"
+        + ("" if ok else ": " + "; ".join(errors))
+    )
+    return ok
+
+
 def run_silu_case(
     E, inter, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, nb, tile_m2, tile_k2, seed
 ):  # fmt: skip
@@ -187,6 +278,15 @@ DEFAULT_CASES = [
     ("a4w4", 6, 5120, 576, 300, 16, 512, 128, 1, 8, 2),  # 8 waves: 4 issue, 4 don't
 ]
 
+SCATTER_CASES = [
+    # fmt, E, N, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers
+    ("a4w4", 8, 256, 512, 40, 16, 32, 128, 1, 1, 2),  # 1 group, 1 wave
+    ("a4w4", 6, 5120, 2304, 70, 32, 512, 128, 1, 4, 2),  # DSV4.1 Flash EP4 tpr 256 gemm2
+    ("a4w4", 6, 5120, 576, 300, 16, 512, 128, 1, 8, 2),  # 2 groups, 8 waves: 6 idle
+    ("a4w4", 6, 5120, 576, 300, 128, 32, 128, 1, 1, 2),  # 16 passes: 4 index vectors
+    ("a8w4", 6, 5120, 576, 300, 128, 256, 128, 2, 2, 4),  # 4 passes per wave
+]
+
 SILU_CASES = [
     # E, inter, K, max_rows, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers,
     # GEMM2 tile_m, tile_k
@@ -211,7 +311,7 @@ def main():
     p.add_argument("--num-buffers", type=int, default=2)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument(
-        "--cases", choices=("all", "bf16", "silu"), default="all",
+        "--cases", choices=("all", "bf16", "silu", "scatter"), default="all",
         help="built-in cases to run when --fmt is not given",
     )  # fmt: skip
     args = p.parse_args()
@@ -222,10 +322,12 @@ def main():
         results = [run_case(*case, args.num_buffers, seed=args.seed)]
     else:
         results = []
-        if args.cases != "silu":
+        if args.cases in ("all", "bf16"):
             results += [run_case(*case, seed=args.seed) for case in DEFAULT_CASES]
-        if args.cases != "bf16":
+        if args.cases in ("all", "silu"):
             results += [run_silu_case(*case, seed=args.seed) for case in SILU_CASES]
+        if args.cases in ("all", "scatter"):
+            results += [run_scatter_case(*case, seed=args.seed) for case in SCATTER_CASES]
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
 
