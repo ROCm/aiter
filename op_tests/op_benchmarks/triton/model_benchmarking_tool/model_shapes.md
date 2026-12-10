@@ -90,6 +90,15 @@ run by `--model` or `--kernel`. Use one `--output_file` for each part.
 |-------|------|-------------|
 | `N`   | int  | Normalization dimension. |
 
+### Fused RMSNorm and MXFP4 quant (`fused_rms_mxfp4_quant`)
+
+| Field | Type | Description              |
+|-------|------|--------------------------|
+| `N`   | int  | Normalization dimension. |
+
+It reads the same shape as `rmsnorm`. It runs RMSNorm with a residual add, and
+ends with an MXFP4 quant.
+
 ### RoPE (`rope`)
 
 | Field         | Type   | Description                                                                                  |
