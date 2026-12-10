@@ -22,6 +22,7 @@ from aiter.fused_moe import (
     _flydsl_route_output_nbytes,
     _is_flydsl_stage2,
     _stage2_runtime_uses_route_reduce,
+    ck_moe_stage1,
     cktile_moe_stage1,
     cktile_moe_stage2,
     fused_moe,
@@ -46,6 +47,7 @@ from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
 )
+from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
 from aiter.ops.moe_limits import normalize_swiglu_limit
 from aiter.ops.opus.moe_stage2_a8w4 import _route_workspace_token_capacity
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant, per_1x32_i4_quant
@@ -140,6 +142,11 @@ def _record_fmoe_g1u1_launches(launches):
         yield
     finally:
         aiter.fmoe_g1u1 = real
+
+
+# One fp32 scale per 128x128 weight block and per 1x128 activation block. A tuned
+# FlyDSL row names per_1x128; per_128x128 is the same data under the test's name.
+_BLOCK_SCALE_QUANTS = (aiter.QuantType.per_128x128, aiter.QuantType.per_1x128)
 
 
 @benchmark()
@@ -258,7 +265,7 @@ def test_fmoe(
         w2_qt, w2_scale = per_1x32_f8_scale_f8_quant(
             w2, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
         )
-    elif qType == aiter.QuantType.per_128x128:
+    elif qType in _BLOCK_SCALE_QUANTS:
 
         def weight_per_128x128_quant(weight, quant_dtype):
             E, dim1, dim2 = weight.shape
@@ -313,7 +320,7 @@ def test_fmoe(
             reference_aq_dtype = runtime_aq_dtype
 
     # Quant-ing a
-    if qType == aiter.QuantType.per_128x128:
+    if qType in _BLOCK_SCALE_QUANTS:
         a1_qt, a1_scale = aiter.pertoken_quant(
             input.view(token, -1, 128), quant_dtype=AQDType
         )
@@ -508,9 +515,11 @@ def test_fmoe(
                 or getattr(w2_qt_aiter, "is_shuffled", False),
                 gateMode,
             )
-            if metadata.fuse_quant == "fp4":
+            kn1 = str(getattr(metadata.stage1, "keywords", {}).get("kernelName1", ""))
+            if metadata.fuse_quant == "fp4" and "_bf16q" not in kn1:
                 # Fused Swiglu MXFP4 quantizes the f32 activation directly.
                 # Keep the torch reference at f32 until the quantization step.
+                # A _bf16q GEMM1 rounds to bf16 first, like the bf16 reference.
                 stage1_ref_dtype = dtypes.fp32
 
     # --ref-dtype fp32: keep the reference intermediate in fp32 so the a2 mxfp4
@@ -540,7 +549,7 @@ def test_fmoe(
     )
 
     # ######################## stage 2 start ###########
-    if qType == aiter.QuantType.per_128x128:
+    if qType in _BLOCK_SCALE_QUANTS:
         a2_qt, a2_scale = aiter.pertoken_quant(
             out1_ref.view(token, -1, 128), quant_dtype=AQDType
         )
@@ -1074,6 +1083,20 @@ def _iter_csv_cases():
                 and str(row.get("q_type", "")) == "QuantType.per_1x32"
             )
         ):
+            continue
+        # gfx942 a8w4 rows need their own weight relayout and the separated gate/up
+        # layout, which this sweep does not prepare (it gives a8w4 the interleaved
+        # GUGU weights), and they run on MI325X only. test_flydsl_moe_a8w4_gfx942.py
+        # covers them.
+        if is_a8w4_gfx942_kernel(kernel_name1):
+            aiter.logger.info(
+                "skip row token=%s dim=(%s,%s): %s is covered by "
+                "test_flydsl_moe_a8w4_gfx942.py",
+                row.get("token"),
+                row.get("model_dim"),
+                row.get("inter_dim"),
+                kernel_name1,
+            )
             continue
         if args.csv_filter:
             _kn = kernel_name1 + " " + kernel_name2
@@ -2503,6 +2526,214 @@ def test_output_buffer_contract():
     aiter.logger.info("moe_2stage: output buffer contract passed")
 
 
+def test_relu2_gate_only_regression():
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info("skip Relu2 gate-only regression on %s", get_gfx_runtime())
+        return
+    model_dim, inter_dim, E, topk = 7168, 256, 257, 9
+    dispatched = []
+    orig_ck_moe_stage1 = ck_moe_stage1
+
+    def _tracking_ck_moe_stage1(*args, **kwargs):
+        dispatched.append(True)
+        return orig_ck_moe_stage1(*args, **kwargs)
+
+    import aiter.fused_moe as _fused_moe_mod
+
+    for token in (1, 16, 32, 64, 128):
+        dispatched.clear()
+        _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
+        try:
+            torch.manual_seed(0)
+            test_fmoe(
+                dtype=torch.bfloat16,
+                token=token,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                E=E,
+                topk=topk,
+                actType=aiter.ActivationType.Relu2,
+                gateMode=GateMode.SEPARATED.value,
+                qType=aiter.QuantType.No,
+                AQDType=None,
+                WQDType=None,
+                use_g1u1=False,
+                strict_accuracy=True,
+                check_aot_cache=False,
+            )
+        finally:
+            _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+        assert dispatched, (
+            f"{token=}: expected the legacy ck_moe_stage1 path to be used for "
+            f"gate-only no-quant BF16 Relu2, but it was never dispatched"
+        )
+    aiter.logger.info("moe_2stage: Relu2 gate-only multi-expert regression test passed")
+
+
+def test_relu2_rejects_unsupported_quant_configs():
+    """ReLU2 must reject quant/dtype combinations with no validated kernel
+    instance (e.g. per_1x128 FP8 blockscale) instead of silently dispatching
+    to an untested instance."""
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 unsupported-quant-config rejection on %s", get_gfx_runtime()
+        )
+        return
+    model_dim, inter_dim, E, topk = 7168, 256, 257, 9
+
+    # per_1x128 FP8 blockscale: no ReLU2 kernel instance exists for this
+    # quant/activation combination anywhere in the codegen pipeline.
+    try:
+        get_2stage_cfgs(
+            get_padded_M(128),
+            model_dim,
+            inter_dim,
+            E,
+            topk,
+            torch.bfloat16,
+            dtypes.fp8,
+            dtypes.fp8,
+            aiter.QuantType.per_1x128,
+            False,
+            aiter.ActivationType.Relu2,
+            False,
+            0,
+            0,
+            True,
+            GateMode.SEPARATED.value,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Relu2 + per_1x128, none raised"
+        )
+    except NotImplementedError:
+        pass
+
+    # per_1x32 (CK-Tile route) with a non-fp4x2 weight dtype: the only
+    # validated CK-Tile ReLU2 weight dtype is fp4x2.
+    try:
+        get_2stage_cfgs(
+            get_padded_M(128),
+            6144,
+            512,
+            129,
+            5,
+            torch.bfloat16,
+            dtypes.bf16,
+            dtypes.bf16,
+            aiter.QuantType.per_1x32,
+            False,
+            aiter.ActivationType.Relu2,
+            False,
+            0,
+            0,
+            True,
+            GateMode.SEPARATED.value,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Relu2 per_1x32 with "
+            "non-fp4x2 weight dtype, none raised"
+        )
+    except NotImplementedError:
+        pass
+
+    # Sanity: both genuinely supported combinations must still be accepted.
+    get_2stage_cfgs(
+        get_padded_M(128),
+        model_dim,
+        inter_dim,
+        E,
+        topk,
+        torch.bfloat16,
+        None,
+        None,
+        aiter.QuantType.No,
+        False,
+        aiter.ActivationType.Relu2,
+        False,
+        0,
+        0,
+        True,
+        GateMode.SEPARATED.value,
+    )
+    get_2stage_cfgs(
+        get_padded_M(128),
+        6144,
+        512,
+        129,
+        5,
+        torch.bfloat16,
+        dtypes.bf16,
+        dtypes.fp4x2,
+        aiter.QuantType.per_1x32,
+        False,
+        aiter.ActivationType.Relu2,
+        False,
+        0,
+        0,
+        True,
+        GateMode.SEPARATED.value,
+        opus_weights_shuffled=True,
+    )
+    aiter.logger.info(
+        "moe_2stage: Relu2 unsupported-quant-config rejection test passed"
+    )
+
+
+def test_relu2_stage1_rejects_unsafe_args():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    E, model_dim, inter_dim, topk, token = 4, 128, 64, 2, 8
+    w1 = torch.randn(E, inter_dim, model_dim, dtype=torch.bfloat16, device=device)
+    w2 = torch.randn(E, model_dim, inter_dim, dtype=torch.bfloat16, device=device)
+    hidden_states = torch.randn(token, model_dim, dtype=torch.bfloat16, device=device)
+    sorted_token_ids = torch.zeros(token * topk, dtype=torch.int32, device=device)
+    sorted_expert_ids = torch.zeros(token * topk, dtype=torch.int32, device=device)
+    num_valid_ids = torch.tensor([token * topk], dtype=torch.int32, device=device)
+
+    def make_out(width):
+        return torch.empty(token * topk, width, dtype=torch.bfloat16, device=device)
+
+    # sorted_weights must be rejected for Relu2, regardless of output shape.
+    try:
+        aiter.ck_moe_stage1_fwd(
+            hidden_states,
+            w1,
+            w2,
+            sorted_token_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            make_out(inter_dim),
+            topk,
+            sorted_weights=torch.ones(token * topk, dtype=torch.float32, device=device),
+            activation=aiter.ActivationType.Relu2,
+        )
+        raise AssertionError(
+            "expected ValueError for Relu2 + sorted_weights, none raised"
+        )
+    except ValueError:
+        pass
+
+    # A gated-style half-width output buffer must be rejected for Relu2.
+    try:
+        aiter.ck_moe_stage1_fwd(
+            hidden_states,
+            w1,
+            w2,
+            sorted_token_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            make_out(inter_dim // 2),
+            topk,
+            activation=aiter.ActivationType.Relu2,
+        )
+        raise AssertionError(
+            "expected ValueError for Relu2 with undersized output, none raised"
+        )
+    except ValueError:
+        pass
+
+    aiter.logger.info("moe_2stage: Relu2 stage1 unsafe-args rejection test passed")
+
+
 def test_swiglu_mxfp4_nonsplit_nobias_dispatch():
     if get_gfx() != "gfx950":
         aiter.logger.info(
@@ -3234,6 +3465,9 @@ else:
     if get_gfx() in ("gfx942", "gfx950"):
         run_blockscale_limit_cases()
     run_plain_fp8_limit_cases()
+    test_relu2_gate_only_regression()
+    test_relu2_rejects_unsupported_quant_configs()
+    test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
     test_swiglu_oai_flat_dispatch()

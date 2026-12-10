@@ -1,0 +1,66 @@
+name: Heavy CI Gate
+
+on:
+  workflow_call:
+    inputs:
+      paths-ignore:
+        description: Newline-separated path patterns that do not require heavy CI.
+        required: false
+        type: string
+        default: ''
+      duplicate-job-patterns:
+        description: Newline-separated job name substrings used to detect existing heavy CI for the same head.
+        required: false
+        type: string
+        default: ''
+    outputs:
+      should_run:
+        description: Whether heavy CI should run.
+        value: ${{ jobs.ci-gate.outputs.should_run }}
+      reason:
+        description: Gate decision reason.
+        value: ${{ jobs.ci-gate.outputs.reason }}
+      review_decision:
+        description: Current-head review decision computed by the gate.
+        value: ${{ jobs.ci-gate.outputs.review_decision }}
+
+jobs:
+  ci-gate:
+    name: Check Heavy CI Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+      reason: ${{ steps.gate.outputs.reason }}
+      review_decision: ${{ steps.gate.outputs.review_decision }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Checkout trusted gate script
+        uses: actions/checkout@v7
+        continue-on-error: true
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: trusted-gate
+          sparse-checkout: |
+            .github/scripts/check_heavy_ci_gate.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Check approval gate
+        id: gate
+        env:
+          CI_GATE_PATHS_IGNORE: ${{ inputs.paths-ignore }}
+          CI_GATE_DUPLICATE_JOB_PATTERNS: ${{ inputs.duplicate-job-patterns }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gate_script="trusted-gate/.github/scripts/check_heavy_ci_gate.sh"
+          if [ ! -f "${gate_script}" ]; then
+            echo "::warning::Trusted gate script is not present on the base commit; using the PR copy for this bootstrap run."
+            gate_script=".github/scripts/check_heavy_ci_gate.sh"
+          fi
+          bash "${gate_script}"
