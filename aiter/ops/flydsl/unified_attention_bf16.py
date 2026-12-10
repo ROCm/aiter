@@ -56,10 +56,11 @@ and that flag apply only to this specialization.
 That flag is experimental and should not be enabled in serving yet. P is cast
 to E4M3 with no per-row scale, so a probability far enough below its row's peak
 leaves the numerator while the denominator, summed in FP32, keeps it. A row
-that attends sharply over a long context loses the whole tail that way even
-though the tail carries most of its mass, which an average over random batches
-does not bound. Raising P into range needs a lower rescale threshold for this
-path, so it costs rescales.
+that attends sharply over a long context loses the whole tail that way, even
+when the tail carries most of its mass. An aggregate error figure over random
+batches will not show this, because the rows it happens to are rare. Raising P
+into range would need a lower rescale threshold for this path, which costs
+rescales.
 
 Hardware: every route accepts any gfx950 device, and the optimized
 specialization additionally asks for 256 CUs. Correctness depends on the ISA,

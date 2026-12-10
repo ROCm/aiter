@@ -150,10 +150,9 @@ def shared_ptr(elem_ty):
 def fp8_words(vf32):
     """f32 values (a multiple of 4) as E4M3 (RNE), four to an i32 word.
 
-    Four elements go in one i32, the low pair written before the high one. The
-    typed conversion lowers to the same packed ``cvt_pk_fp8_f32`` pair a raw op
-    gives, byte for byte on overflow, infinities, NaN, signed zeros,
-    round-half-to-even ties and subnormals.
+    The low pair occupies the word's low bytes. The MFMA reads those bytes by
+    position, so the order is part of the contract and not an implementation
+    detail.
     """
     return vf32.to(fx.Float8E4M3FN).bitcast(fx.Int32)
 
@@ -439,15 +438,13 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                         hw = fp8_words(us)
                         # Decode the rounded high term before forming the
                         # residual: widening back is exact, so what is left is
-                        # the part of the row that term did not carry. The raw
-                        # op stays here, unlike the other conversions in this
-                        # file. The typed unpack is byte-equivalent in isolation
-                        # (both halves of a word, both words of a pair, NaN
-                        # included), yet substituting it here moves kernel
-                        # output past tolerance on chunked prefill, so what the
-                        # typed form fails to preserve is something about this
-                        # use and not the conversion itself. Do not swap it
-                        # without rerunning the FP8 prefill cases.
+                        # the part of the row that term did not carry.
+                        #
+                        # This unpack must stay the raw op. The typed cast
+                        # yields the same bytes for a given word but not the
+                        # same kernel output here, so the two are not
+                        # interchangeable at this site; FP8 prefill accuracy is
+                        # what a swap breaks.
                         back = []
                         for i in range_constexpr(2):
                             for sel in (False, True):
@@ -928,10 +925,9 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             return fx.Vector(acc_frag.load())
 
         def widen(words):
-            """The FP8 bytes of i32 ``words``, in order, as BF16 (exact).
+            """The FP8 bytes of i32 ``words``, in order, as BF16.
 
-            E4M3 is a subset of BF16's range and precision, so widening is exact
-            whatever instruction carries it.
+            E4M3 is a subset of BF16's range and precision, so this is exact.
             """
             return (
                 fx.Vector.from_elements(list(words), dtype=fx.Int32)
@@ -1637,10 +1633,10 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
         # zeroed by the plan) for tasks n_ctas, n_ctas + 1, ..., so
         # tasks still start in plan order (longest first) on whichever CTA frees up
         # first. The ticket reaches the other waves through the last LDS word of
-        # the allocation, which the next task's DMA writes only after its prologue
-        # barriers. On BF16 the ring ends there and reuses the word once the
-        # ticket reads are done; on FP8 the word sits past the DMA scratch and is
-        # reserved, since the ring is smaller than the allocation.
+        # the allocation. On BF16 that word is the ring's last, so the next
+        # task's DMA overwrites it and the prologue barriers order that write
+        # after the ticket reads. FP8 places the word past the ring and the DMA
+        # scratch, where nothing overwrites it.
         # The LDS ring's byte base: an ir.Value pointer, which scf control flow can
         # carry (SharedStorage cannot).
         lds = fx.recast_iter(

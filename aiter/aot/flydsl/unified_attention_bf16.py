@@ -52,10 +52,11 @@ _SINK_DTYPES = ("f32", "bf16", "f16")
 # A shape's ``kv`` field names a cache dtype and a compute mode together, which
 # is how a deployment asks for them, but they are two separate things: there is
 # no third cache dtype. "fp8_mfma" is the FP8 cache plus the opt-in E4M3-MFMA
-# compute mode, which is a distinct kernel, experimental (its E4M3 P drops a
-# row's tail; see the route module) and opt-in at run time. It is therefore not
-# prebuilt by default: a deployment that exports the flag must ask for it with
-# ``--shape ...:fp8_mfma``, or its first launch compiles.
+# compute mode, which is a distinct kernel and experimental: its E4M3 P can
+# empty a sharply attending row, which ``aiter.ops.flydsl.unified_attention_bf16``
+# states as a contract. It is therefore not prebuilt by default; a deployment
+# that exports the flag must ask for it with ``--shape ...:fp8_mfma``, or its
+# first launch compiles.
 _KV_MODES = {
     # spelling: (cache dtype, native E4M3 QK and PV)
     "bf16": ("bf16", False),
