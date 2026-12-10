@@ -31,10 +31,10 @@ Entry points: sparse_mla_fp8_prefill_flydsl(q_nope, q_rope, kv, indices, sm_scal
 Debug switches (default off): POISON (LDS NaN fill), BARRIER_COUNT (barrier_ledger()).
 
 The public entry point is aiter.ops.flydsl.sparse_mla_fp8_prefill_flydsl; this module holds the kernel builder.
-Low-level calls kept on purpose (no typed fx form in FlyDSL 0.5.x for these): rocdl.raw_ptr_buffer_load_async_lds
-(the async LDS DMA: the synchronous form makes LLVM put an s_waitcnt vmcnt(0) before every LDS read of the ring),
-rocdl.cvt_pk_fp8_f32 (e4m3 packing of q and P), the permlane swaps of the cross-lane max, and fly mma_atom_call_ssa
-(MFMAs on raw i32 fragments read out of LDS).
+Low-level calls kept on purpose (FlyDSL 0.5.5): the permlane16/32 swaps (_permlane_swap: no typed swap), and
+rocdl.cvt_pk_fp8_f32 (_pack_fp8: the typed .to(Float8E4M3FN) is 1.2 % slower, see there). The LDS DMA uses the async
+copy atom (cdna4.BufferLoadAsyncLDS: no vmcnt wait before the ring's LDS reads; the synchronous BufferCopyLDS would
+add one), the MFMAs fx.gemm on register fragments.
 """
 import math
 from functools import lru_cache
@@ -42,8 +42,7 @@ from functools import lru_cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import fly as fly_dialect
-from flydsl.expr import arith, const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr
 
 WAVE = 64
 NWAVE = 4  # waves per group
@@ -79,10 +78,16 @@ def _rowmajor(*shape):
 
 
 def _mfma(mma, a, b, acc):
-    out = fly_dialect.mma_atom_call_ssa([fx.Vector.make_type(4, fx.Float32)], mma, a, b, acc)
-    if isinstance(out, (list, tuple)):
-        out = out[0]
-    return fx.Vector(out)
+    """acc + A B on one MFMA atom; a, b are i32 vectors of packed e4m3 bytes (4 per i32), acc 4 x f32."""
+    def frag(v):
+        v = fx.Vector(v).bitcast(fx.Float8E4M3FN)
+        t = fx.make_rmem_tensor(fx.make_layout(len(v), 1), fx.Float8E4M3FN)
+        t.store(v)
+        return t
+    c = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Float32)
+    c.store(acc)
+    fx.gemm(mma, c, frag(a), frag(b), c)
+    return fx.Vector(c.load())
 
 
 def _exp2(x):
@@ -115,7 +120,9 @@ def _xmax(x, rows32):
 
 
 def _pack_fp8(v0, v1, v2, v3):
-    """Four f32 -> one i32 of e4m3 bytes (v0 in the low byte)."""
+    """Four f32 -> one i32 of e4m3 bytes (v0 in the low byte).
+    Raw rocdl op: the typed Vector.to(fx.Float8E4M3FN) emits the same two v_cvt_pk_fp8_f32 (and frees 10 VGPRs) but
+    reorders the loop (3 more s_nop, AGPR copies through VGPRs): 1.2 % slower on the 4 real dumps (FlyDSL 0.5.5, gfx950)."""
     lo = fx.rocdl.cvt_pk_fp8_f32(fx.Int32.ir_type, v0, v1, fx.Int32(0), False)
     return fx.Int32(fx.rocdl.cvt_pk_fp8_f32(fx.Int32.ir_type, v2, v3, lo, True))
 
