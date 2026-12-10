@@ -782,6 +782,160 @@ def test_mhc_post_noncontiguous(m=4, hidden_size=256, hc_mult=4, dtype=dtypes.bf
     return {"mhc_post_noncontiguous": "rejected"}
 
 
+def _assert_mhc_post_raises(
+    case_name: str,
+    expected_substr: str,
+    out: torch.Tensor,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+) -> None:
+    try:
+        aiter.mhc_post(out, x, residual, post_layer_mix, comb_res_mix)
+    except RuntimeError as e:
+        assert expected_substr in str(e), f"{case_name}: unexpected error: {e}"
+    else:
+        raise AssertionError(f"{case_name}: invalid input was not rejected")
+
+
+def test_mhc_post_shape_and_stride_checks(
+    m=4, hidden_size=256, hc_mult=4, dtype=dtypes.bf16
+):
+    """Negative tests for every shape, numel, and inner-stride check in mhc_post."""
+    gen = make_generator(0)
+    x = fill((m, hidden_size), "norm", gen, dtype=dtype)
+    residual = fill((m, hc_mult, hidden_size), "norm", gen, dtype=dtype)
+    post_ok = fill((m, hc_mult, 1), "norm", gen, dtype=dtypes.fp32)
+    comb_ok = fill((m, hc_mult, hc_mult), "norm", gen, dtype=dtypes.fp32)
+    out_ok = torch.empty_like(residual)
+
+    x_msg = "mhc_post: x must have shape (m, [1,] hidden_size) with contiguous last dim"
+    res_msg = (
+        "mhc_post: residual inner dims must be packed "
+        "(stride(1) == hidden_size, stride(-1) == 1)"
+    )
+
+    # 1. x with wrong last dimension
+    x_bad_last = torch.empty((m, hidden_size // 2), dtype=dtype, device=x.device)
+    _assert_mhc_post_raises(
+        "x_wrong_last_dim", x_msg, out_ok, x_bad_last, residual, post_ok, comb_ok
+    )
+
+    # 2. x with too few rows
+    x_bad_rows = torch.empty((m - 1, hidden_size), dtype=dtype, device=x.device)
+    _assert_mhc_post_raises(
+        "x_too_few_rows", x_msg, out_ok, x_bad_rows, residual, post_ok, comb_ok
+    )
+
+    # 3. x with non-unit inner stride
+    x_base = torch.empty((m, hidden_size * 2), dtype=dtype, device=x.device)
+    x_bad_stride = x_base[:, ::2]
+    assert x_bad_stride.shape == (m, hidden_size) and x_bad_stride.stride(-1) != 1
+    _assert_mhc_post_raises(
+        "x_nonunit_inner_stride",
+        x_msg,
+        out_ok,
+        x_bad_stride,
+        residual,
+        post_ok,
+        comb_ok,
+    )
+
+    # 4. residual with unpacked dim-1 stride (stride(1) != hidden_size)
+    res_base_dim1 = torch.empty(
+        (m, hc_mult * 2, hidden_size), dtype=dtype, device=x.device
+    )
+    res_bad_dim1 = res_base_dim1[:, ::2, :]
+    assert res_bad_dim1.stride(-1) == 1 and res_bad_dim1.stride(1) != hidden_size
+    _assert_mhc_post_raises(
+        "residual_unpacked_dim1", res_msg, out_ok, x, res_bad_dim1, post_ok, comb_ok
+    )
+
+    # 5. residual with non-unit inner stride (stride(-1) != 1)
+    res_base_last = torch.empty(
+        (m, hc_mult, hidden_size * 2), dtype=dtype, device=x.device
+    )
+    res_bad_last = res_base_last[:, :, ::2]
+    assert res_bad_last.stride(-1) != 1
+    _assert_mhc_post_raises(
+        "residual_nonunit_inner_stride",
+        res_msg,
+        out_ok,
+        x,
+        res_bad_last,
+        post_ok,
+        comb_ok,
+    )
+
+    # 6. out with extra trailing dimension (size(0) matches, numel() wrong)
+    out_extra_dim = torch.empty(
+        (m, hc_mult, hidden_size, 2), dtype=dtype, device=x.device
+    )
+    _assert_mhc_post_raises(
+        "out_extra_trailing_dim",
+        "mhc_post: out must be contiguous with ",
+        out_extra_dim,
+        x,
+        residual,
+        post_ok,
+        comb_ok,
+    )
+
+    # 7. comb_res_mix with extra trailing dimension (numel() wrong)
+    comb_extra_dim = torch.empty(
+        (m, hc_mult, hc_mult, 2), dtype=dtypes.fp32, device=x.device
+    )
+    _assert_mhc_post_raises(
+        "comb_res_mix_extra_trailing_dim",
+        "mhc_post: comb_res_mix must be contiguous with ",
+        out_ok,
+        x,
+        residual,
+        post_ok,
+        comb_extra_dim,
+    )
+
+    # 8. post_layer_mix with wrong number of elements
+    post_extra_dim = torch.empty((m, hc_mult, 2), dtype=dtypes.fp32, device=x.device)
+    _assert_mhc_post_raises(
+        "post_layer_mix_wrong_numel",
+        "mhc_post: post_layer_mix must be contiguous with ",
+        out_ok,
+        x,
+        residual,
+        post_extra_dim,
+        comb_ok,
+    )
+
+    return {"mhc_post_shape_and_stride_checks": "rejected"}
+
+
+def test_mhc_post_flat_contiguous_shapes(
+    m=4, hidden_size=256, hc_mult=4, dtype=dtypes.bf16
+):
+    """Positive tests confirming valid flat contiguous out and 1-D post_layer_mix."""
+    gen = make_generator(0)
+    x = fill((m, hidden_size), "norm", gen, dtype=dtype)
+    residual = fill((m, hc_mult, hidden_size), "norm", gen, dtype=dtype)
+    post_ok = fill((m, hc_mult, 1), "norm", gen, dtype=dtypes.fp32)
+    comb_ok = fill((m, hc_mult, hc_mult), "norm", gen, dtype=dtypes.fp32)
+    out_ref = mhc_post_ref(x, residual, post_ok, comb_ok)
+
+    # 9. Flat contiguous out of shape (m * hc_mult, hidden_size)
+    out_flat = torch.empty((m * hc_mult, hidden_size), dtype=dtype, device=x.device)
+    aiter.mhc_post(out_flat, x, residual, post_ok, comb_ok)
+    checkAllclose(out_ref.view(m * hc_mult, hidden_size), out_flat, msg="out_flat")
+
+    # 10. 1-D contiguous post_layer_mix of shape (m * hc_mult,)
+    out_from_1d = torch.empty_like(residual)
+    post_1d = post_ok.view(m * hc_mult).contiguous()
+    aiter.mhc_post(out_from_1d, x, residual, post_1d, comb_ok)
+    checkAllclose(out_ref, out_from_1d, msg="out_from_1d")
+
+    return {"mhc_post_flat_contiguous_shapes": "passed"}
+
+
 def mhc_post_pre_ref(
     layer_input: torch.Tensor,
     residual_in: torch.Tensor,
@@ -1302,6 +1456,12 @@ print_json_table("mhc_pre summary", df)
 
 if not args.hc_head:
     test_mhc_post_noncontiguous(
+        m=args.m[0], hidden_size=args.hidden_size[0], dtype=args.dtype[0]
+    )
+    test_mhc_post_shape_and_stride_checks(
+        m=args.m[0], hidden_size=args.hidden_size[0], dtype=args.dtype[0]
+    )
+    test_mhc_post_flat_contiguous_shapes(
         m=args.m[0], hidden_size=args.hidden_size[0], dtype=args.dtype[0]
     )
     df = []
