@@ -954,9 +954,58 @@ def test_varlen_optimized_dispatch_cu_count_and_kill_switch(monkeypatch):
     assert calls == ["baseline"]
 
     calls.clear()
+    # Back to the CU count that selects the optimized route, so the switch is
+    # the only thing sending this call to the baseline.
+    monkeypatch.setattr(flydsl_ua, "_num_cu", lambda _device: 256)
     monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED", "0")
     _call(*args, qlen=qlen, backend="flydsl")
     assert calls == ["baseline"]
+
+
+@pytest.mark.parametrize("ambient", ["0", "1"])
+def test_fp8_mfma_flag_selects_the_tile_kernel_variant(ambient, monkeypatch):
+    """The opt-in is a compile-time argument, which no route spy can see.
+
+    Both modes take the optimized route and are recorded as ``optimized``, so
+    the only evidence of which kernel ran is the factory key: ``fp8_mfma`` and
+    the kernel name it builds. The ambient setting is pinned both ways because
+    a job has to clear an inherited flag as much as it has to set one.
+    """
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    qlen = 8192
+    q, k, v, out, cu, used, table = _inputs((qlen,), 128, qlen=qlen)
+    k8, v8, k_descale, v_descale, _, _ = _fp8_kv(k, v)
+    del k, v
+    keys = []
+    compile_tile = unified_attention_varlen.compile_tile_kernel
+
+    def spy(*a, **kw):
+        keys.append(kw.get("fp8_mfma"))
+        return compile_tile.lazy(*a, **kw)
+
+    spy.lazy = spy
+    monkeypatch.setattr(unified_attention_varlen, "compile_tile_kernel", spy)
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", ambient)
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        qlen=qlen,
+        backend="flydsl",
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert keys == [ambient == "1"]
+    # A BF16 cache has no E4M3 MFMA variant to select, whatever the flag says.
+    keys.clear()
+    q, k, v, out, cu, used, table = _inputs((qlen,), 128, qlen=qlen)
+    _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl")
+    assert keys == [False]
 
 
 @pytest.mark.parametrize(
@@ -1014,7 +1063,12 @@ def test_varlen_optimized_covers_one_task_per_cu(query_lengths, lengths, kv, rou
     assert route_spy == ["optimized"]
     if kv == "fp8":
         k, v = k_ref, v_ref
-    _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()))
+    _check(
+        out,
+        _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()),
+        seqused_k=used,
+        cu_seqlens_q=cu,
+    )
 
 
 def test_varlen_optimized_task_budget_is_one_per_cu():
@@ -1180,7 +1234,9 @@ def test_varlen_optimized_tail_reduction_matches_reference(
         err = out.float() - ref
         assert err.norm() / ref.norm() < 6e-2 and err.abs().max() < 0.25
     else:
-        _check(out, ref)
+        # Every row here sees 8192 keys or more, which is exactly where an
+        # omitted partition hides inside the default tolerance.
+        _check(out, ref, seqused_k=used, cu_seqlens_q=cu)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
@@ -1923,7 +1979,12 @@ def test_fp8_kv_graph_replay_follows_new_descales(route_spy):
         out.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-        _check(out, _reference(q, k_ref, v_ref, used, table, 1))
+        _check(
+            out,
+            _reference(q, k_ref, v_ref, used, table, 1),
+            seqused_k=used,
+            cu_seqlens_q=cu,
+        )
 
 
 def test_fp8_kv_alternating_window_layers_keep_their_own_scales(route_spy):
@@ -2099,7 +2160,10 @@ def test_fp8_kv_two_kv_heads_reads_each_head_s_own_cache(window, route_spy):
         "cu_seqlens_q": cu.cpu(),
         "window": WINDOW[0] + 1 if window != (-1, -1) else 0,
     }
-    _check(out, _reference(q, k_ref, v_ref, used, table, **ref_kw))
+    # Full attention reaches rows that see 8192+ keys, where the default
+    # tolerance would absorb an omitted partition; a window never does.
+    long_rows = {"seqused_k": used, "cu_seqlens_q": cu} if window == (-1, -1) else {}
+    _check(out, _reference(q, k_ref, v_ref, used, table, **ref_kw), **long_rows)
     swapped = _reference(q, k_ref.flip(2), v_ref.flip(2), used, table, **ref_kw)
     with pytest.raises(AssertionError):
         _check(out, swapped)
