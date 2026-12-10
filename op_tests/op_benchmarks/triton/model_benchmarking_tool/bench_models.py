@@ -120,6 +120,9 @@ from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8 import (
 from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8_blockscale import (
     main as bench_moe_gemm_a8w8_blockscale_main,
 )
+from op_tests.op_benchmarks.triton.bench_moe_situ_epilogue import (
+    main as bench_moe_situ_epilogue_main,
+)
 from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
     _INPUT_CACHE as SPARSE_MQA_INPUT_CACHE,
 )
@@ -185,6 +188,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "sparse_mqa": bench_pa_decode_sparse_main,
     "sparse_mqa_prefill": bench_sparse_attention_dsv4_main,
     "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
+    "moe_situ_epilogue": bench_moe_situ_epilogue_main,
     "unified_attention": bench_unified_attention_main,
     "kv_compressor": bench_fused_kv_compress_main,
     "fp8_mqa_logits": bench_fp8_mqa_logits_main,
@@ -225,6 +229,7 @@ KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "causal_conv1d_prefill": ("time", "bandwidth"),
     "kv_compressor": ("time", "bandwidth"),
     "fp8_mqa_logits": ("time", "throughput"),
+    "moe_situ_epilogue": ("time",),
     "topk_indexer": ("time",),
 }
 
@@ -989,6 +994,51 @@ class SparseMqaPrefillKernelHandler(KernelHandler):
         }
 
 
+class MoeSituEpilogueKernelHandler(KernelHandler):
+    """Handler for the merged MoE SiTU epilogue (Kimi-K3).
+
+    The kernel applies SiTU to the shared expert and splits the merged
+    projection into the shared output, the router logits and the routed latent.
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            # The shared expert is column parallel. The router and the routed
+            # latent are replicated on each rank.
+            self._shard_keys(s, ["shared_intermediate_size"])
+            result.append(s)
+        return result
+
+    def build_args(self) -> str:
+        shape = self._shape
+        return (
+            f"--m {self._M} "
+            f"--shared-intermediate-size {shape['shared_intermediate_size']} "
+            f"--num-experts {shape['num_experts']} "
+            f"--routed-latent-size {shape['routed_latent_size']}"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        # The bench prints a table of microseconds. The last column is the value.
+        return _last_number(stdout, "moe_situ_epilogue") * 1e-3  # us -> ms
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "shared_intermediate_size": shape["shared_intermediate_size"],
+            "experts": shape["num_experts"],
+            "routed_latent_size": shape["routed_latent_size"],
+            self._metric: bench_result,
+        }
+
+
 class TopkKernelHandler(KernelHandler):
     """Handler for the top-k of the DeepSeek-V4 indexer (bench_topk.py).
 
@@ -1619,6 +1669,8 @@ class UnifiedAttnKernelHandler(KernelHandler):
 
 
 _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
+    # Before the broad "moe" rule: the name contains "moe".
+    (lambda k: k == "moe_situ_epilogue", MoeSituEpilogueKernelHandler),
     (lambda k: "moe" in k, MoeKernelHandler),
     (lambda k: k == "gemm_afp8wfp8", GemmAfp8Wfp8KernelHandler),
     (lambda k: "gemm" in k and "moe" not in k, GemmKernelHandler),

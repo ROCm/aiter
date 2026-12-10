@@ -364,6 +364,22 @@ activations of a MoE with MXFP4 weights, and `"fp8"` for the activations of a
 blockscale GEMM. The bench reports no FLOPs, so the tool skips the
 `throughput` metric.
 
+### MoE SiTU epilogue (`moe_situ_epilogue`)
+
+| Field                      | Type | Description                                                                         |
+|----------------------------|------|-------------------------------------------------------------------------------------|
+| `shared_intermediate_size` | int  | Width of the shared gate and of the shared up projection. The tool divides this value by TP. |
+| `num_experts`              | int  | Width of the router logits.                                                         |
+| `routed_latent_size`       | int  | Width of the routed latent.                                                         |
+
+This is the Kimi-K3 epilogue of the merged projection `[shared gate, shared up,
+router logits, routed latent]`. It applies SiTU to the shared expert, and it
+copies the router logits (FP32) and the routed latent (BF16). The tool runs
+`batch_size` x `seq_len` rows. The router and the latent are replicated, so
+the tool does not divide them by TP. The bench reports only time. The SiTU of
+the routed experts is part of the MoE GEMM in the model, and no kernel runs it
+as a separate op. This bench does not cover it.
+
 ### KV compressor (`kv_compressor`)
 
 | Field            | Type | Description                                                          |
