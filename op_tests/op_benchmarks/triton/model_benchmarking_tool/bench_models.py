@@ -177,6 +177,23 @@ class KernelHandler(ABC):
         """Return shapes adjusted for tensor parallelism."""
         ...
 
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        """Return why the bench can't run this TP-adjusted shape, or None."""
+        return None
+
+    def iteration_unsupported_reason(self) -> str | None:
+        """Return why the bench can't run the current (shape, batch_size, seq_len).
+
+        Called after set_iteration(). Use it for limits that depend on the sweep
+        values, not on the shape alone (see unsupported_reason). The reason must
+        not contain the batch_size or seq_len: the caller prints them.
+        """
+        return None
+
+    def seq_lens_for(self, shape: ShapeDict, seq_lens: list[int]) -> list[int]:
+        """Return the seq_lens to run for this shape."""
+        return seq_lens
+
     @abstractmethod
     def build_args(self) -> str:
         """Return args_str for the bench subprocess."""
@@ -789,9 +806,21 @@ def run_benchmarks(
             handler.set_run(model, kernel, run_metric, gemm_layout, mha_layout, TP)
             tp_shapes = handler.get_tp_shapes(shapes)
             for shape in tp_shapes:
+                reason = handler.unsupported_reason(shape)
+                if reason is not None:
+                    print(f"Skipping {kernel} for model '{model}': {reason}.")
+                    continue
                 for batch_size in batch_sizes:
-                    for seq_len in seq_lens:
+                    for seq_len in handler.seq_lens_for(shape, seq_lens):
                         handler.set_iteration(shape, batch_size, seq_len)
+                        reason = handler.iteration_unsupported_reason()
+                        if reason is not None:
+                            print(
+                                f"Skipping {kernel} for model '{model}' at "
+                                f"batch_size={batch_size} seq_len={seq_len}: "
+                                f"{reason}."
+                            )
+                            continue
                         bench_result = call_function(bench_fn, handler)
                         results.append(handler.build_result_row(bench_result))
     return results
