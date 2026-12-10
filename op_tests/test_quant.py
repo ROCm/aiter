@@ -124,6 +124,23 @@ def _per_token_input(m, n, h_dtype, seed):
     return x, min(m, 16)
 
 
+def test_per_token_quant_zero_row(h_dtype, q_dtype):
+    # Exercise the multi-row, odd-width and wide single-row HIP dispatches.
+    limit = (
+        torch.iinfo(q_dtype).max if q_dtype == dtypes.i8 else torch.finfo(q_dtype).max
+    )
+    for width in (256, 257, 5120):
+        x = torch.zeros((8, width), dtype=h_dtype)
+        x[1::2, -1] = 2 * limit
+        x[1::2, 0] = -2 * limit
+        expected, expected_scale = get_torch_quant(aiter.QuantType.per_Token)(
+            x, quant_dtype=q_dtype
+        )
+        actual, scale = get_hip_quant(aiter.QuantType.per_Token)(x, quant_dtype=q_dtype)
+        assert torch.equal(scale, expected_scale), (width, h_dtype, q_dtype, scale)
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
 def test_per_token_quant_multirow(h_dtype, q_dtype):
     # cols 256: two rows a wave; 384: one wave a row; 1000 / 2048: 2 / 4 vectors a lane.
     # M sweeps the rows-per-thread choice.
@@ -663,6 +680,7 @@ list_m = args.m or [1, 2, 16, 32, 64, 128, 192, 256, 512, 1024, 16384, 163840]
 
 for (q_type, q_dtype), h_dtype in itertools.product(list_quant, args.dtype):
     if q_type == aiter.QuantType.per_Token:
+        test_per_token_quant_zero_row(h_dtype, q_dtype)
         test_per_token_quant_multirow(h_dtype, q_dtype)
 
 for (

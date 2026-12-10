@@ -1249,6 +1249,12 @@ __global__ void scaled_quant_tail_kernel(DTYPE_O* __restrict__ out,
     scaled_quant_impl<DTYPE_I, DTYPE_O, true>(out, input, scale, cols);
 }
 
+// Match pertoken_quant when the dynamic FP8/INT8 scale rounds to zero.
+__device__ __forceinline__ float nonzero_per_token_scale(float scale)
+{
+    return scale == 0.f ? 1.f : scale;
+}
+
 template <typename DTYPE_I, typename DTYPE_O, int thread_data_size = 16>
 __global__ void
 dynamic_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
@@ -1268,6 +1274,8 @@ dynamic_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
     }
     auto res         = data_to_per_row_scale<DTYPE_I, DTYPE_O, thread_data_size>(input, cols);
     float row_scale  = std::get<0>(res);
+    if constexpr(!std::is_same_v<DTYPE_O, opus::fp4_t>)
+        row_scale = nonzero_per_token_scale(row_scale);
     DTYPE_I* vec_ptr = reinterpret_cast<DTYPE_I*>(&std::get<1>(res));
 
     if(threadIdx.x == 0)
@@ -1318,7 +1326,7 @@ dynamic_per_token_scaled_quant_tail_kernel(DTYPE_O* __restrict__ out,
             return;
     }
     auto res         = data_to_per_row_scale<DTYPE_I, DTYPE_O, thread_data_size, true>(input, cols);
-    float row_scale  = std::get<0>(res);
+    float row_scale  = nonzero_per_token_scale(std::get<0>(res));
     DTYPE_I* vec_ptr = reinterpret_cast<DTYPE_I*>(&std::get<1>(res));
 
     if(threadIdx.x == 0)
@@ -1536,7 +1544,7 @@ dynamic_per_token_scaled_quant_multirow_kernel(DTYPE_O* __restrict__ out,
         const int64_t row      = wave_row + half;
         if(row >= valid_rows)
             continue;
-        const float row_scale = absMax[r] * inverted_DTYPE_MAX;
+        const float row_scale = nonzero_per_token_scale(absMax[r] * inverted_DTYPE_MAX);
         if(row_lane == 0)
             scale[row] = row_scale;
         const float inverted_scale = __builtin_amdgcn_rcpf(row_scale);
