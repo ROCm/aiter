@@ -7,61 +7,24 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import numpy as np
 import torch
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.utils.arith import _to_raw as _raw
-from flydsl.utils import env
 
 from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 from aiter.ops.flydsl.aot_launch import bind_aot
-from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from . import common as fxh
-from .common import launch_compiled
+from .common import _ptr
 
 _ABSMAX_AOT_CACHE = FlyDSLAotCache("moe_gfx942_absmax")
 _QUANT_AOT_CACHE = FlyDSLAotCache("moe_gfx942_quant_per_tensor")
 
 
-# Input bytes per workgroup of the absmax and quant kernels, up to 8 per CU.
-_WORKGROUP_BYTES = 8192
-# 128-bit loads the absmax kernel issues before it uses the first.
-_ABSMAX_LOADS = 8
-
-
-def _device_workgroups(device: torch.device) -> int:
-    return 8 * torch.cuda.get_device_properties(device).multi_processor_count
-
-
-_max_workgroups = functools.lru_cache(maxsize=64)(_device_workgroups)
-
-
-def absmax_workgroups(x: torch.Tensor) -> int:
-    """Workgroups ``flydsl_absmax`` and ``flydsl_quant_per_tensor`` run for x:
-    their ``Amax`` argument holds one f32 more than this."""
-    num_bytes = x.numel() * x.element_size()
-    # An AOT dry run stands in for another device under the same torch.device:
-    # its CU count is neither kept nor read from what a real launch kept.
-    limit = _device_workgroups if env.compile.compile_only else _max_workgroups
-    return min(max(-(-num_bytes // _WORKGROUP_BYTES), 1), limit(x.device))
-
-
-def _wave_reduce_max(x, wave_size=64):
-    w = x
-    for _sh_exp in range_constexpr((wave_size - 1).bit_length()):
-        off = wave_size // (2 << _sh_exp)
-        peer = w.shuffle_xor(off, wave_size)
-        w = w.maximumf(peer)
-    return w
-
-
 @functools.cache
 def flydsl_absmax():
-    """Absolute maxima of A as f32: workgroup ``i`` of ``Amax.numel() - 1``
-    stores its maximum to ``Amax[1 + i]``. ``flydsl_quant_per_tensor`` reduces
-    them, so no workgroup waits on another and Amax needs no initial value."""
     num_threads = 64
 
     @flyc.kernel(known_block_size=[num_threads, 1, 1])
@@ -87,21 +50,27 @@ def flydsl_absmax():
         div_tensor = fx.logical_divide(A, fx.make_layout(num_values, 1))
         num_atoms = fx.Int32(fxh.div_up(neles, num_values))
         i0 = fx.thread_idx.x
-        # An atom past the view reads as zero through the bounds-checked buffer.
-        for atom_idx in range(i0, num_atoms, num_threads * _ABSMAX_LOADS):
-            frags = []
-            for load in range_constexpr(_ABSMAX_LOADS):
-                src = div_tensor[None, atom_idx + load * num_threads]
-                frag = fx.make_fragment_like(src)
-                fx.copy(copy_atom, src, frag)
-                frags.append(frag)
-            for frag in frags:
-                vabs = fx.math.absf(frag.load().to(fx.Float32))
-                vmax = vabs.reduce(fx.ReductionOp.MAX, vmax)
+        for atom_idx in range(i0, num_atoms, num_threads):
+            src = div_tensor[None, atom_idx]
+            frag = fx.make_fragment_like(src)
+            fx.copy(copy_atom, src, frag)
+            vec = frag.load().to(fx.Float32)
+            vabs = fx.math.absf(vec)
+            vmax = vabs.reduce(fx.ReductionOp.MAX, vmax)
 
-        vmax = _wave_reduce_max(vmax)
+        WARP_SIZE = 64
+
+        def wave_reduce_max(x):
+            w = x
+            for _sh_exp in range_constexpr((WARP_SIZE - 1).bit_length()):
+                off = WARP_SIZE // (2 << _sh_exp)
+                peer = w.shuffle_xor(off, WARP_SIZE)
+                w = w.maximumf(peer)
+            return w
+
+        vmax = wave_reduce_max(vmax)
         if tid == 0:
-            Amax[worker_id + 1] = vmax
+            fx.atomic_max(Amax, vmax, syncscope="agent")
 
     @flyc.jit
     def launch(
@@ -117,26 +86,25 @@ def flydsl_absmax():
 
     bind_aot(launch, _ABSMAX_AOT_CACHE, ())
 
-    def callable(A: torch.Tensor, Amax: torch.Tensor, stream=None):
-        if stream is None:
-            stream = current_stream_arg()
+    def callable(A: torch.Tensor, Amax: torch.Tensor):
+        stream = torch.cuda.current_stream()
+        wg_count = (
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            * 8
+        )
         A_bits = A.numel() * A.element_size() * 8
         assert A_bits % 128 == 0, f"{A_bits=} is not aligned to 128 bits"
-        launch_compiled(launch, stream, A, Amax, A.numel(), Amax.numel() - 1)
+        _run_compiled(launch, _ptr(A), _ptr(Amax), A.numel(), wg_count, stream)
 
     return callable
 
 
 @functools.cache
 def flydsl_quant_per_tensor(torch_dtype):
-    """Quantize A to ``torch_dtype`` with the per-tensor scale absmax / fmax.
-    ``Amax[1:]`` holds the maxima ``flydsl_absmax`` stored on the same grid;
-    every workgroup reduces them and the first writes the scale to ``Amax[0]``."""
     num_threads = 64
     fmax = torch.finfo(torch_dtype).max
-    # torch divides a tensor by a scalar as a multiply by its f32 reciprocal;
-    # the kernel does the same, so the scale has the bits of ``amax / fmax``.
-    inv_fmax = float(np.float32(1.0) / np.float32(fmax))
 
     @flyc.kernel(known_block_size=[num_threads, 1, 1])
     def quantize_per_tensor(
@@ -145,13 +113,7 @@ def flydsl_quant_per_tensor(torch_dtype):
         worker_id = fx.block_idx.x
         num_workers = fx.grid_dim.x
 
-        tid = fx.thread_idx.x
-        amax = fx.Float32(0.0)
-        for part_idx in range(tid, fx.Int32(num_workers), num_threads):
-            amax = amax.maximumf(fx.Float32(Amax[part_idx + 1]))
-        amax = _wave_reduce_max(amax)
-        if (worker_id == 0) & (tid == 0):
-            Amax[0] = amax * fx.Float32(inv_fmax)
+        amax = fx.Float32(Amax[0])
         inv_scale = (amax == 0.0).select(
             fx.Float32(0.0),
             fx.Float32(rocdl.rcp(T.f32, amax) * fx.Float32(fmax)),
@@ -239,11 +201,16 @@ def flydsl_quant_per_tensor(torch_dtype):
 
     bind_aot(launch, _QUANT_AOT_CACHE, (torch_dtype,))
 
-    def callable(A: torch.Tensor, Amax: torch.Tensor, B: torch.Tensor, stream=None):
-        if stream is None:
-            stream = current_stream_arg()
+    def callable(A: torch.Tensor, Amax: torch.Tensor, B: torch.Tensor):
+        stream = torch.cuda.current_stream()
+        wg_count = (
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            * 8
+        )
         A_bits = A.numel() * A.element_size() * 8
         assert A_bits % 128 == 0, f"{A_bits=} is not aligned to 128 bits"
-        launch_compiled(launch, stream, A, Amax, B, A.numel(), Amax.numel() - 1)
+        _run_compiled(launch, _ptr(A), _ptr(Amax), _ptr(B), A.numel(), wg_count, stream)
 
     return callable
