@@ -775,7 +775,8 @@ __global__ void __launch_bounds__(1024, 1) ar_rmsnorm_gfx1250(
             if(active && bf16_output != nullptr)
                 reinterpret_cast<P*>(bf16_output)[idx] = o;
             const float fp8_max = opus::cast<opus::fp32_t>(opus::numeric_limits<OutT>::max());
-            const float scale   = block_allreduce_f32<true, TWO_STAGE>(amax) * (float)(1. / fp8_max);
+            const float scaled  = block_allreduce_f32<true, TWO_STAGE>(amax) * (float)(1. / fp8_max);
+            const float scale   = scaled == 0.f ? 1.f : scaled;
             const float inv     = __builtin_amdgcn_rcpf(scale);
             if(active)
             {
@@ -1734,7 +1735,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
         lamport_lds_barrier();
         const float row_amax = __builtin_bit_cast(float, amax_bits);
         const float fp8_max  = opus::cast<opus::fp32_t>(opus::numeric_limits<OutT>::max());
-        const float scale    = row_amax * (float)(1. / fp8_max);
+        const float scaled   = row_amax * (float)(1. / fp8_max);
+        const float scale    = scaled == 0.f ? 1.f : scaled;
         const float inv      = __builtin_amdgcn_rcpf(scale);
 #pragma unroll
         for(int k = 0; k < PACKS; ++k)
