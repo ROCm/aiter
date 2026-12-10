@@ -1426,8 +1426,8 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
-    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
-        metadata = (resolve or get_2stage_cfgs)(
+    def _lookup_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        return (resolve or get_2stage_cfgs)(
             get_padded_M(config_M),
             model_dim,
             inter_dim,
@@ -1465,6 +1465,9 @@ def _fused_moe_impl(
             has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
             block_size_M=block_size_M,
         )
+
+    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        metadata = _lookup_metadata(disable_inline_sort, exclude_mxmoe, resolve)
         if (
             _stage2_override is not None
             and metadata.full_impl is not None
@@ -1472,7 +1475,7 @@ def _fused_moe_impl(
         ):
             # A staged call cannot run a whole-MoE row: ask for the two-stage
             # config such a row gives it, if it has one.
-            return _resolve_metadata(
+            metadata = _lookup_metadata(
                 disable_inline_sort, exclude_mxmoe, _staged_2stage_cfgs
             )
         return (
