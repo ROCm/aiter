@@ -16,18 +16,19 @@ aiter/moev2/README.md.
 
 import functools
 import math
-import os
 from dataclasses import dataclass, replace
 
 from aiter import ActivationType, QuantType, dtypes, logger, presorted_moe
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import api, paths
 from ..dispatch import call_cache, overrides, resolver, tuned
+from ..dispatch.ops import Op
 from ..execute import executor
 from ..policy import quant_remap, resolve_activation_dtype
 from ..problem import FrozenMap
+from ..segments import grouped_gfx1250
 from ..segments.flydsl_fhmoe import _validate_fhmoe_metadata_consistency
 from ..segments.mxmoe import (
     _is_mxfp4_inline_sort,
@@ -200,36 +201,21 @@ def why_not(
     return None
 
 
-@functools.cache
-def _grouped_gfx1250():
-    from aiter.ops.flydsl import grouped_moe_gfx1250
-
-    return grouped_moe_gfx1250
-
-
 def legacy_grouped_gfx1250(call) -> bool:
     """`grouped_gemm_gfx1250_a8w4` runs the call instead of returning None (its checks
     before the launch, for a per_1x32 g1u1 call of fp8 activations into MXFP4 weights
     with Silu, Swiglu or SiTUv2, or a call legacy rejects before that branch)."""
-    if GateMode(call["gate_mode"]) != GateMode.INTERLEAVE:
-        return False
-    grouped = _grouped_gfx1250()
-    if not grouped._use_grouped_gemm_enabled():
-        return False
-    if os.environ.get("AITER_DISABLE_GROUPED_A8W4", "0") == "1":
-        return False
-    if call["w1_scale"] is None or call["w2_scale"] is None:
-        return False
-    if call["expert_mask"] is not None and call["doweight_stage1"]:
-        return False
-    gfx_env = ";".join(
-        str(os.environ.get(k, "")).lower()
-        for k in ("GPU_ARCHS", "TARGET_ARCH", "AITER_GPU_ARCHS")
-    )
     return (
-        get_gfx() in ("gfx1250", "gfx1250-strict")
-        or "gfx1250" in gfx_env
-        or os.environ.get("AITER_FORCE_GFX1250", "0") in grouped._TRUTHY_ENV
+        GateMode(call["gate_mode"]) == GateMode.INTERLEAVE
+        and grouped_gfx1250.enabled()
+        and call["w1_scale"] is not None
+        and call["w2_scale"] is not None
+        and not (
+            call["expert_mask"] is not None
+            and call["doweight_stage1"]
+            and call["topk_ids"].shape[0]
+        )
+        and grouped_gfx1250.arch_named()
     )
 
 
@@ -303,6 +289,18 @@ def _relookup_problem(problem, token, block_m):
     if "block_size_M" not in extras and block_m is not None:
         extras["block_size_M"] = int(block_m)
     return replace(problem, inter=None, shape=shape, extras=FrozenMap(extras))
+
+
+def with_stage2(plan, choice):
+    """`plan` with `choice` (a `SegmentChoice` covering GEMM2..REDUCE) as its stage 2."""
+    if choice.segment.covers != (Op.GEMM2, Op.REDUCE):
+        raise ValueError(f"{choice.segment!r} does not cover GEMM2..REDUCE")
+    segments = tuple(
+        choice if s.segment.covers[0] == Op.GEMM2 else s for s in plan.segments
+    )
+    if choice not in segments:
+        raise ValueError(f"plan has no stage 2: {plan.describe()}")
+    return replace(plan, segments=segments)
 
 
 class LocalDispatch:
@@ -389,8 +387,9 @@ class LocalDispatch:
             return primary, None
         return primary, problem
 
-    def run(self, call, q_dtype_a=None, config_file=None):
-        """`q_dtype_a`, `config_file`: as `api.dispatch_key` takes them.
+    def run(self, call, q_dtype_a=None, config_file=None, stage2=None):
+        """`q_dtype_a`, `config_file`: as `api.dispatch_key` takes them. `stage2`: a
+        `SegmentChoice` that replaces the plan's stage 2 (`comm_fused.stage2_rs`).
 
         `_decide` is cached per call signature (`call_cache`, left in `call` by
         `route_to_v2`); `_execute` runs on every call."""
@@ -406,7 +405,7 @@ class LocalDispatch:
             fresh = self._decide(call, forced)
             call_cache.check((key, forced), "dispatch", decision, fresh)
         if decision is not paths.DECLINED:
-            return self._execute(call, decision, decisions, slot, first)
+            return self._execute(call, decision, decisions, slot, first, stage2)
         if first:
             decisions[slot] = decision
         return paths.DECLINED
@@ -433,12 +432,12 @@ class LocalDispatch:
                 return paths.DECLINED
         return _Decision(where, q_dtype_a, dispatched, fallbacks)
 
-    def _execute(self, call, decision, decisions, slot, first):
+    def _execute(self, call, decision, decisions, slot, first, stage2=None):
         """The per-call steps of `run`. `first`: the decision is new, so the first
         lookup logs now, as legacy's does on the call that resolves the key; it goes
         into `decisions[slot]` once its checks pass."""
         c = executor.prologue(call, quant_remap)
-        args, _, arch, cu_num, token = decision.where
+        token = decision.where[-1]
         q_dtype_a = decision.q_dtype_a
         dispatched = decision.dispatched
         if first:
@@ -448,24 +447,14 @@ class LocalDispatch:
         self._check_fhmoe(dispatched[0])
         if first:
             decisions[slot] = replace(decision, dispatched=dispatched)
-        for fallback_kwargs, warning in decision.fallbacks:
-            message = warning(c)
-            if not message:
-                continue
-            logger.warning(message)
-            dispatched = self.dispatch(
-                args, tuple(fallback_kwargs.items()), arch, cu_num, token
-            )
-            self._check_fhmoe(dispatched[0])
-            if not fallback_kwargs["_exclude_mxmoe"]:
-                continue
-            block_m = dispatched[0].metadata.block_m
-            if int(block_m) != int(c.block_size_M):
-                raise NotImplementedError(
-                    f"No fallback backend supports block_size_M={c.block_size_M}; "
-                    f"resolved backend requires block_m={block_m}"
-                )
+        dispatched = self._apply_fallbacks(c, decision, dispatched, warn=True)
         resolution, problem = dispatched
+        if stage2 is not None:
+            if resolution.metadata.run_1stage:
+                raise RuntimeError("_stage2_override requires a two-stage MoE config")
+            if c.quant_type != QuantType.per_1x32:
+                raise NotImplementedError("a replaced stage 2 needs per_1x32")
+            resolution = replace(resolution, plan=with_stage2(resolution.plan, stage2))
         if (
             self.fhmoe
             and c.block_size_M is not None
@@ -490,6 +479,46 @@ class LocalDispatch:
         return run(
             c, resolution.metadata, resolution.plan, q_dtype_a, after_sort=after_sort
         )
+
+    def resolve_call(self, call, q_dtype_a=None, config_file=None):
+        """The resolution `run(call)` runs, MXFP4 fallbacks included, without running
+        it, or None where `run` declines; raises where `run` raises before running.
+        The lookups log here or at the first `run` of the key, whichever comes first;
+        a fallback's warning only at `run`. The lookup after sorting, which only
+        checks, is left to `run`."""
+        decision = self._decide(call, (q_dtype_a, config_file))
+        if decision is paths.DECLINED:
+            return None
+        dispatched = self.dispatch(*decision.where, emit=True)
+        if dispatched is None:
+            return None
+        self._check_fhmoe(dispatched[0])
+        c = executor.prologue(call, quant_remap)
+        return self._apply_fallbacks(c, decision, dispatched, warn=False)[0]
+
+    def _apply_fallbacks(self, c, decision, dispatched, warn):
+        """`dispatched` after the `decision.fallbacks` the prepared call `c` takes;
+        `warn`: log their warnings."""
+        args, _, arch, cu_num, token = decision.where
+        for fallback_kwargs, warning in decision.fallbacks:
+            message = warning(c)
+            if not message:
+                continue
+            if warn:
+                logger.warning(message)
+            dispatched = self.dispatch(
+                args, tuple(fallback_kwargs.items()), arch, cu_num, token
+            )
+            self._check_fhmoe(dispatched[0])
+            if not fallback_kwargs["_exclude_mxmoe"]:
+                continue
+            block_m = dispatched[0].metadata.block_m
+            if int(block_m) != int(c.block_size_M):
+                raise NotImplementedError(
+                    f"No fallback backend supports block_size_M={c.block_size_M}; "
+                    f"resolved backend requires block_m={block_m}"
+                )
+        return dispatched
 
     def _check_fhmoe(self, resolution):
         """`_use_fhmoe_wrappers`, which legacy applies to each `_resolve_metadata`
