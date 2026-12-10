@@ -724,7 +724,7 @@ above is reached through them:
 - **Counting** (not in this PR yet, phase 5). `aiter.moev2.paths.outcomes()` counts
   served, declined and unclaimed calls per path; `AITER_MOEV2_TRACE=<file>` writes one
   JSON line per distinct outcome and call shape.
-- **`aiter.moev2.fused_moe`** always runs on v2, whatever `AITER_MOEV2` says: it tries
+- **`aiter.moev2.api.fused_moe`** always runs on v2, whatever `AITER_MOEV2` says: it tries
   the paths that claim the call, and raises `NotImplementedError` when none claims it.
 
 ### 3.10 A complete example

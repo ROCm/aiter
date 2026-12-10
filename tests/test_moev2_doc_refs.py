@@ -10,7 +10,9 @@ or a removal fails here instead of leaving a reference behind:
 - `x.py` or `dir/x.py`: some file of the repo;
 - `module.name[.attr]` (a moev2 module by its dotted path or its unique basename):
   the module defines the name, and the class the attribute; a variable named like
-  its module (`plan.covering`) may name the attribute of any class there;
+  its module (`plan.covering`) may name the attribute of any class there; with the
+  `aiter.moev2.` prefix, the module must exist (or `aiter/moev2/__init__.py` define
+  the name);
 - `Class.attr` (a moev2 class): the class or a base inside moev2 has the attribute,
   a method, a class attribute or a `self.attr` it assigns;
 - `family.stage` (a segment name, e.g. `mxmoe.gemm1_unsorted`): some segment has it.
@@ -119,7 +121,8 @@ class _Index:
         if not re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)+", name):
             return None
         parts = name.split(".")
-        if parts[:2] == ["aiter", "moev2"]:
+        explicit = parts[:2] == ["aiter", "moev2"]
+        if explicit:
             parts = parts[2:]
         elif parts[0] == "aiter":
             return None
@@ -151,6 +154,10 @@ class _Index:
             if parts[0] in self.families:
                 return "no segment has this name"
             return f"{f.relative_to(MOEV2)} has no {rest[0]}"
+        if explicit:
+            if parts[0] in self.toplevel[MOEV2 / "__init__.py"]:
+                return None
+            return f"no module aiter.moev2.{parts[0]}"
         if parts[0] in self.classes:
             return (
                 None
@@ -244,6 +251,17 @@ def test_doc_references_exist():
         if error:
             bad.append(f"{where}: `{token}`: {error}")
     assert not bad, "references to names that do not exist:\n" + "\n".join(bad)
+
+
+def test_an_explicit_moev2_reference_needs_its_module():
+    index = _index()
+    assert index.error("aiter.moev2.does_not_exist.foo") == (
+        "no module aiter.moev2.does_not_exist"
+    )
+    assert index.error("aiter.moev2.dispatch.plan.MoePlan") is None
+    assert index.error("aiter.moev2.dispatch.plan.NoSuchName") == (
+        "dispatch/plan.py has no NoSuchName"
+    )
 
 
 def test_not_yet_names_are_still_missing():
