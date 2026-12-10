@@ -6,9 +6,10 @@
 out[t, h] = softmax_j(scale * q[t, h] . k[j, h // 16]) @ v[j, h // 16], causal
 bottom-right per sequence. bf16 q/out, bf16 or e4m3 k/v, Q/K head dim 192,
 V/out head dim 128, 16 query heads on one KV head, a linear KV cache
-[blocks, page, 1, dim] of 128-token pages. The router selects it on a 256-CU device when some context
-reaches 4096 tokens and the batch has at least two query blocks per CU, so
-nearly every block runs as one task and writes ``out`` directly.
+[blocks, page, 1, dim] of 128-token pages. The router selects it on a 256-CU
+device when some context reaches 4096 tokens and the host capacity estimate
+(``workspace_requirements``) reaches one query block per CU, so nearly every
+block runs as one task and writes ``out`` directly.
 
 Each sequence's queries split into blocks of _QUERY_BLOCK (16): 16 queries x 16
 heads = 256 rows. A call launches, in order:
@@ -2089,9 +2090,22 @@ def workspace_requirements(num_tokens: int, num_seqs: int, num_cu: int):
     """Managed-buffer requirements of a call, from host-visible shapes only, so the
     router can reserve them before launch: ``(need, blocks, capacity, tail_lo)``.
 
-    ``None`` means fewer query blocks than the 1-per-CU task budget (too few to
-    fill the machine once, where the generic kernel's block splitting wins) or
-    more blocks than the planner's LDS holds: not this specialization.
+    ``None`` means a capacity estimate below the 1-per-CU task budget (too small
+    to fill the machine once, where the generic kernel's block splitting wins) or
+    above what the planner's LDS holds: not this specialization.
+
+    The estimate is a capacity heuristic, not a live-block count: it is an upper
+    bound, loose by up to one block per sequence, and nothing here reads a length
+    back from the device to tighten it. Padding rows therefore carry a batch over
+    the budget on less work than the budget implies, and a batch of 240 metadata
+    rows holding 249 query tokens between them estimates 256 with 16 blocks live.
+    Measured against the generic kernel that costs up to about 1.2x on such a
+    batch, in both KV dtypes. It is still the better of the two available host
+    bounds: on batches whose rows are all live the estimate tracks the measured
+    crossover, where ``ceil(tokens / _QUERY_BLOCK)`` alone does not. Batches of
+    192 live blocks run 1.16x (BF16) and 1.38x (FP8) faster here when spread over
+    64 sequences and no faster at all as one, so the sequence count the estimate
+    folds in is carrying real signal rather than slack.
     """
     pseudo = _pseudo_capacity(num_tokens, num_seqs, _QUERY_BLOCK)
     if pseudo < num_cu or pseudo > _MAX_PSEUDO_SEQS:

@@ -853,9 +853,9 @@ def test_varlen_optimized_matches_reference(query_lengths, lengths, route_spy):
 @pytest.mark.parametrize(
     "query_lengths,lengths",
     [
-        # Between one and two query blocks per CU, which the specialization takes
-        # and the generic kernel used to: a chunked prefill beside MTP decodes,
-        # and the band's two edges.
+        # A capacity estimate between one and two times the CU count, the band
+        # the specialization takes: a chunked prefill beside MTP decodes, and
+        # the band's two edges.
         pytest.param((8,) * 4 + (7918,), (8000,) * 5, id="chunk-with-decodes"),
         pytest.param((4096,), (8000,), id="bottom-edge"),
         pytest.param((8160,), (16000,), id="top-edge"),
@@ -892,9 +892,62 @@ def test_varlen_optimized_covers_one_task_per_cu(query_lengths, lengths, kv, rou
 
 def test_varlen_optimized_task_budget_is_one_per_cu():
     """Below one query block per CU the generic kernel's block splitting wins."""
-    # One sequence of n blocks is a pseudo-capacity of n + 1.
+    # One sequence of n blocks is a capacity estimate of n + 1.
     assert unified_attention_varlen.workspace_requirements(16 * 254, 1, 256) is None
     assert unified_attention_varlen.workspace_requirements(16 * 255, 1, 256)
+
+
+def test_varlen_optimized_capacity_estimate_counts_padding_rows():
+    """The budget is spent against an upper bound on query blocks, so empty rows
+    of sequence metadata carry a batch over it on fewer live blocks than the
+    budget names. Pinned because it is a known looseness of the heuristic, not
+    because it is wanted: tightening it would have to read lengths off the
+    device, and on batches whose rows are all live the estimate is what tracks
+    the measured crossover."""
+    # 240 rows holding 249 query tokens between them: 16 live blocks, estimate 256.
+    assert unified_attention_varlen.workspace_requirements(249, 240, 256)
+    # The same work in one row is declined.
+    assert unified_attention_varlen.workspace_requirements(249, 1, 256) is None
+
+
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+def test_varlen_optimized_dispatch_at_the_capacity_boundary(kv, monkeypatch):
+    """Dispatch turns where the spec does, on both sides and in both KV dtypes.
+    The GPU cases above all sit above the boundary; this one straddles it."""
+    calls = []
+
+    def optimized(*call_args, **kwargs):
+        calls.append("optimized")
+        return call_args[3]
+
+    def baseline(*call_args, **kwargs):
+        calls.append("baseline")
+        return call_args[3]
+
+    monkeypatch.setattr(flydsl_ua, "_unified_attention_varlen_optimized", optimized)
+    monkeypatch.setattr(flydsl_ua, "_unified_attention_varlen", baseline)
+    monkeypatch.setattr(flydsl_ua, "_num_cu", lambda _device: 256)
+    # One sequence of n blocks estimates n + 1, so 255 blocks is the first taken.
+    for blocks, expected in ((254, "baseline"), (255, "optimized")):
+        q, k, v, out, cu, used, table = _ragged_inputs((16 * blocks,), (8000,), 128)
+        scales = {}
+        if kv == "fp8":
+            k, v, k_descale, v_descale, _, _ = _fp8_kv(k, v)
+            scales = {"k_descale": k_descale, "v_descale": v_descale}
+        calls.clear()
+        _call(
+            q,
+            k,
+            v,
+            out,
+            cu,
+            used,
+            table,
+            qlen=16 * blocks,
+            backend="flydsl",
+            **scales,
+        )
+        assert calls == [expected], f"{blocks} blocks took {calls}"
 
 
 @pytest.mark.parametrize("kv", ["bf16", "fp8"])

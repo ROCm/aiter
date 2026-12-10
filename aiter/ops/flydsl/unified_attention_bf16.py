@@ -214,7 +214,11 @@ def _fp8_mfma_enabled() -> bool:
 
 
 def _pseudo_capacity(num_tokens, num_seqs, block=_QUERY_BLOCK):
-    # Sequence i has ceil(q_i / b) <= q_i / b + (b - 1) / b query blocks.
+    # An upper bound on the batch's query blocks, from host-visible shapes only:
+    # sequence i has ceil(q_i / b) <= q_i / b + (b - 1) / b of them. Callers size
+    # workspaces by it, so it has to bound the real count; they must not read it
+    # as the count, which it overshoots by up to one block per sequence and by
+    # the whole of any padding row.
     return -(-num_tokens // block) + num_seqs
 
 
