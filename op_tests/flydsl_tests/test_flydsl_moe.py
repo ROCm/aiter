@@ -498,6 +498,68 @@ def test_flydsl_v2_stage2_scatter_ldspa(token, model_dim, inter_dim, tile_n, til
     _check_close(d["ref"], outs[base + "_ldspa"].float(), f"scatter_ldspa_t{token}")
 
 
+@pytest.mark.parametrize("token", [1, 37, 300])
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_v2_stage2_reduce_top1_direct(token, monkeypatch):
+    """With top-1 routes, the reduce epilogue writes out directly: the same bits
+    (up to the sign of zero) as GEMM2 into a scratch plus the moe reduction."""
+    from aiter.fused_moe import _mxfp4_a4w4_stage2_fw
+    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+    from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
+
+    E, topk, model_dim, inter_dim = 16, 1, 512, 256
+    d = _a4w4_scatter_stage2_inputs(token, model_dim, inter_dim, E, topk, seed=7)
+    scratch = torch.empty((token, 1, model_dim), dtype=torch.bfloat16, device="cuda")
+    mxfp4_moe_gemm2(
+        inter_sorted_quant=d["inter_q"],
+        inter_sorted_shuffled_scale=d["inter_s"].view(torch.uint8),
+        w2_u8=d["w2_sh"].view(torch.uint8),
+        w2_scale_u8=d["w2_ssh"].view(torch.uint8),
+        sorted_expert_ids=d["sei"],
+        cumsum_tensor=d["nvi"],
+        sorted_token_ids=d["sti"],
+        sorted_weights=d["sw"],
+        out=scratch,
+        M_logical=token,
+        max_sorted=d["sti"].shape[0],
+        NE=E,
+        D_HIDDEN=model_dim,
+        D_INTER=inter_dim,
+        topk=topk,
+        BM=128,
+        BN=256,
+        BK=256,
+        a_dtype="fp4",
+        b_dtype="fp4",
+        epilog="reduce",
+        SBM=128,
+    )
+    ref = torch.empty((token, model_dim), dtype=torch.bfloat16, device="cuda")
+    _run_moe_reduction(scratch, ref, token, topk, model_dim)
+    out = torch.full_like(ref, float("nan"))
+    monkeypatch.setattr("aiter.ops.flydsl.moe_kernels._run_moe_reduction", None)
+    _mxfp4_a4w4_stage2_fw(
+        d["inter_q"],
+        torch.empty((E, 2 * inter_dim, 1), dtype=torch.uint8, device="cuda"),
+        d["w2_sh"],
+        d["sti"],
+        d["sei"],
+        d["nvi"],
+        out,
+        topk,
+        w2_scale=d["w2_ssh"],
+        a2_scale=d["inter_s"],
+        block_m=128,
+        sorted_weights=d["sw"],
+        topk_weights=d["topk_weights"],
+        kernelName2="flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x256_reduce_sbm128",
+    )
+    torch.cuda.synchronize()
+    zero = (ref == 0) & (out == 0)
+    assert torch.equal(ref.view(torch.int16)[~zero], out.view(torch.int16)[~zero])
+    _check_close(d["ref"], out.float(), f"reduce_top1_direct_t{token}")
+
+
 def test_ldspa_kernel_names_match_the_generator():
     """_ldspa names parse only where get_flydsl_stage2_v2_kernels makes them."""
     from aiter.ops.flydsl.moe_kernels import get_flydsl_stage2_v2_kernels
