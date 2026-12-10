@@ -59,6 +59,22 @@ struct FusedNormRopeAttnRopeCastArgs
     uint32_t* split_flags; // see FusedNormRopeAttnRopeCastParams::split_flags
     __device__ __forceinline__ const int* prefix_at(int begin) const { return prefix + begin; }
 };
+// The compact workspace stores only the queries beyond the selected CU boundary.
+inline constexpr int h64_compact_tail_base(int tokens, int splits)
+{
+    if(tokens > 256 && tokens <= 264 && splits == 4)
+        return 256;
+    if((tokens > 512 && tokens <= 520 && splits == 8) ||
+       (tokens > 520 && tokens <= 560 && splits == 4) ||
+       (tokens > 560 && tokens <= 600 && splits == 2))
+        return 512;
+    return 0;
+}
+
+hipError_t launch_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
+hipError_t reduce_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
+hipError_t launch_h64_separate_kv32(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
+
 hipError_t
 launch_fused_norm_rope_attn_rope_cast(const FusedNormRopeAttnRopeCastArgs*, int, hipStream_t);
 
