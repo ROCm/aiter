@@ -66,12 +66,11 @@ tuning, AOT and production; see [MXFP4 settings](../../aiter/aot/flydsl/README.m
 #### `--e2e_tune` and `--ep-size`
 
 `--e2e_tune` times whole `fused_moe` calls instead of single kernels. For every
-shape it times the call with the rows of the output file (when that file does
-not exist yet, with the rows `fused_moe` reads by default), then each
+shape it times the call with the rows of the output file, then each
 configuration of the whole-graph FlyDSL backends that supports the shape, and
 writes a row `impl__<backend>__<config>` only where a backend is faster:
 
-- `flydsl_gfx942`: gfx942 BF16, per-token and per-tensor FP8 MoE;
+- `flydsl_gfx942`: gfx942 BF16 and FP8 MoE;
 - `flydsl_gfx942_fp8_blockscale`: gfx942 FP8 block-scale MoE (`per_1x128`, SiLU
   or GELU, BF16 output, `model_dim` a multiple of 256, `inter_dim` a multiple
   of 128 up to 8192), FlyDSL GateUp + Down in 256-row sorted blocks. Its configs choose
@@ -80,13 +79,8 @@ writes a row `impl__<backend>__<config>` only where a backend is faster:
   the other rows cleared). Its rows also serve expert-parallel calls (`expert_mask`,
   `num_local_tokens`) and FP8 activations that come with their `a1_scale`.
 
-A candidate replaces a shape's row only if its output's calc_diff (1 - cosine
-similarity in float64, as in the op tests) against the torch reference is at
-most `--e2e_max_calc_diff` (default 1e-3) and it is at least
-`--min_improvement_pct` (default 3%) faster than the baseline; a baseline that
-fails the reference check is replaced by the fastest valid candidate. With
-`-o2`, every timed call (baselines included) is written with its `e2e_us`,
-`err_ratio`, `calc_diff` and gain.
+A candidate is written only if its output's calc_diff (1 - cosine similarity)
+against the torch reference is at most `--e2e_max_calc_diff` (default 1e-3).
 
 With `--ep-size N`, every timed call runs on rank 0 of N-way expert parallelism:
 `token` is the dispatch buffer row count, `expert` the local expert count, and
@@ -118,7 +112,7 @@ python3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py \
 - **Default**: `""` (empty string)
 - **Description**: Optional output file to store **all** tuning results (not just the best ones). Useful for profiling and analyzing all kernel candidates.
 
-This option applies to ordinary fMoE tuning and to `--e2e_tune`.
+This option applies to ordinary fMoE tuning.
 
 **Example**:
 ```bash

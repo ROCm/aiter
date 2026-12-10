@@ -307,7 +307,7 @@ class TunerCommon:
             dest="min_improvement_pct",
             type=_improvement_pct,
             default=defaults.get("min_improvement_pct", 3.0),
-            help="With --compare --update_improved, update tuned CSV only when a valid pre/post benchmark shows at least this percent improvement. Shapes with no valid pre-run baseline but passing post-run are still allowed to update. gemm_moe_tune.py --e2e_tune applies the same bar to its candidates.",
+            help="With --compare --update_improved, update tuned CSV only when a valid pre/post benchmark shows at least this percent improvement. Shapes with no valid pre-run baseline but passing post-run are still allowed to update.",
         )
         self.parser.add_argument(
             "--select",
