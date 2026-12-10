@@ -88,8 +88,23 @@ GEMM 本身不慢：naive 的 GEMM1 81.7、GEMM2 50.4；完整版 S1F 的 92.4 �
 - 单卡测试全过（route 7/7、grouped GEMM 23/23 含 5 个 scatter 用例、p2p 4/4、`naive_moe_experts` 5/5）。
 - 2 层 MEGA-CHECK PASS，logits diff 0.042257（拉是 0.042265；求和方式变了，本来就不逐位相同）。
 - 比拉快 6.1，离完整版还差 8.4。第 3 轮的拉和完整版没跑（用户让直接抓 kernel 表）。
-- kernel 表（第 5 步）：GEMM2 54.2（拉的表 50.4，c3-1），combine 10.6，gather 7.5（带 row map，原来 6.6），
-  barrier 6.5；拉和完整版的表在补跑。
+- kernel 表（`--profile_table 1`，classic graph 路径，每次调用的 us，4 个 rank 平均；`logs_step5/*_kernels.log`，
+  三张表在同一台机器、前后 10 分钟内抓的）：
+
+| | 拉 | 第 5 步 | 完整 MegaMoE |
+|---|---|---|---|
+| GEMM2 | 50.7 | 54.2（scatter epilogue） | 54.2（`epscatter`） |
+| combine | gather_reduce 5.7 + `combine_pull` 16.1 | `combine` 10.6 | sync 6.5 + fused 3.8 |
+| **combine 一侧小计** | **72.5** | **64.7** | **64.4** |
+| 发送端量化 + dispatch + barrier | 2.3 + 8.4 + 7.6 | 2.3 + 8.1 + 6.5 | `tdm_compact_plan` 11.2 |
+| route + psum + gather | 2.8 + 2.3 + 6.7 | 3.0 + 2.3 + 7.5（带 row map） | 没有 |
+| GEMM1 | 81.1 | 81.5 | S1F 92.1 |
+| **dispatch 一侧小计** | **111.1** | **111.2** | **103.3** |
+| 表里合计 | 222.0 | 214.2 | 206.6 |
+
+  - combine 一侧和完整版对齐了（64.7 对 64.4）：GEMM2 的 scatter 和完整版一样多花 3.5；combine 一个 kernel
+    10.6，和完整版的 sync + fused（10.3）差不多。
+  - 剩下的差距全在 dispatch 一侧（+7.9），也就是第 4 步。gather 因为写 row map 多了 0.8。
 
 
 - **E2 定为 TDM**：GEMM2 的 epilogue 照完整版的 `enable_ep_scatter` 写，不是每个 lane `global_store`。
