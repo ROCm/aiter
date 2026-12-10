@@ -5,7 +5,7 @@
 import torch
 from torch import Tensor
 
-from ..jit.core import ENABLE_CK
+from ..jit.core import ENABLE_CK, compile_ops
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..utility import dtypes
@@ -26,8 +26,75 @@ def gen_layer_norm_fake_tensors(
     )
 
 
+@compile_ops(
+    "module_norm", fc_name="layernorm2d_fwd", gen_fake=gen_layer_norm_fake_tensors
+)
+def layer_norm_ck(
+    input: Tensor,
+    # normalized_shape: List[int],
+    weight: Tensor | None = None,
+    bias: Tensor | None = None,
+    epsilon: float = 1e-5,
+    x_bias: Tensor | None = None,
+) -> Tensor: ...
+
+
+@compile_ops(
+    "module_norm", fc_name="layernorm2d_fwd", gen_fake=gen_layer_norm_fake_tensors
+)
+def layernorm2d_fwd_ck(
+    input: Tensor,
+    # normalized_shape: List[int],
+    weight: Tensor,
+    bias: Tensor,
+    epsilon: float = 1e-5,
+    x_bias: Tensor | None = None,
+) -> Tensor: ...
+
+
+@compile_ops("module_norm", fc_name="layernorm2d_fwd_with_add")
+def layernorm2d_fwd_with_add_ck(
+    out: Tensor,
+    input: Tensor,
+    residual_in: Tensor,
+    residual_out: Tensor,
+    weight: Tensor,
+    bias: Tensor,
+    epsilon: float,
+    x_bias: Tensor | None = None,
+) -> None: ...
+
+
+@compile_ops("module_norm", fc_name="layernorm2d_fwd_with_smoothquant")
+def layernorm2d_fwd_with_smoothquant_ck(
+    out: Tensor,
+    input: Tensor,
+    xscale: Tensor,
+    yscale: Tensor,
+    weight: Tensor,
+    bias: Tensor,
+    epsilon: float,
+    x_bias: Tensor | None = None,
+) -> None: ...
+
+
+@compile_ops("module_norm", fc_name="layernorm2d_fwd_with_add_smoothquant")
+def layernorm2d_fwd_with_add_smoothquant_ck(
+    out: Tensor,
+    input: Tensor,
+    residual_in: Tensor,
+    residual_out: Tensor,
+    xscale: Tensor,
+    yscale: Tensor,
+    weight: Tensor,
+    bias: Tensor,
+    epsilon: float,
+    x_bias: Tensor | None = None,
+) -> None: ...
+
+
 # The Triton kernels take 2-D rows with unit column stride and have no x_bias
-# input; the CK kernels added x_bias to the input and treated any shape as
+# input; the CK kernels add x_bias to the input and treat any shape as
 # (numel / N, N). The FlyDSL backend takes its rows from here without x_bias.
 def _rows(input: Tensor, x_bias: Tensor | None) -> Tensor:
     if x_bias is not None:
@@ -53,7 +120,7 @@ def _copy_back(out: Tensor, rows: Tensor) -> None:
 
 
 # The registered fake allocates the result with empty_like(input), as the CK
-# binding did, which keeps a dense permuted layout; the kernels return
+# binding does, which keeps a dense permuted layout; the kernels return
 # contiguous rows.
 def _like_input(input: Tensor, rows: Tensor) -> Tensor:
     y = rows.view(input.shape)
@@ -83,21 +150,62 @@ def _use_triton() -> bool:
     return not ENABLE_CK or get_gfx() in ("gfx1250", "gfx1250-strict")
 
 
-# The CK binding rejected None for weight / bias; reject it the same way here.
+# The FlyDSL kernels are laid out for 64-lane waves and validated on these
+# architectures; the others that do not take Triton keep the CK kernels.
+_FLYDSL_GFX = ("gfx942", "gfx950")
+
+
+def _use_flydsl() -> bool:
+    return get_gfx() in _FLYDSL_GFX
+
+
+# The CK binding rejects None for weight / bias; reject it the same way here.
 def _check_affine(weight: Tensor | None, bias: Tensor | None) -> None:
     if weight is None or bias is None:
         raise TypeError("LayerNorm requires weight and bias tensors")
 
 
-# The FlyDSL kernels take contiguous [M, N] rows and [N] parameters, so the
-# functions below copy a strided or permuted tensor. x_bias is its first N
-# elements, added to every row in fp32, as the CK kernels did.
+# The FlyDSL kernels take [M, N] rows with a row stride per tensor, as the CK
+# kernels do, and contiguous [N] parameters. x_bias is its first N elements,
+# added to every row in fp32, as the CK kernels do.
 def _x_bias_n(x_bias: Tensor | None, n: int) -> Tensor | None:
     return None if x_bias is None else x_bias.reshape(-1)[:n].contiguous()
 
 
-# Unsupported and mismatched dtypes raise RuntimeError, as the CK bindings did
-# for the input, weight and bias; they read any other tensor as the input
+# Whether the FlyDSL kernels can address a tensor's rows in place.
+def _flydsl_addresses(rows: Tensor) -> bool:
+    from .flydsl.layernorm import MAX_ROW_STRIDE
+
+    m, n = rows.shape
+    return (n <= 1 or rows.stride(1) == 1) and (
+        m <= 1 or rows.stride(0) <= MAX_ROW_STRIDE
+    )
+
+
+# A tensor the FlyDSL kernels read, as (numel / N, N) rows: in place when its
+# rows are contiguous, as for a row-strided 2-D tensor, and copied otherwise.
+def _flydsl_rows(t: Tensor, n: int) -> Tensor:
+    # A reshape costs more than the checks of the whole call.
+    rows = t if t.dim() == 2 and t.shape[1] == n else t.reshape(-1, n)
+    if rows.is_contiguous() or _flydsl_addresses(rows):
+        return rows
+    return rows.contiguous()
+
+
+# A tensor the FlyDSL kernels write: in place under the same condition when
+# its rows do not overlap, and through a temporary for _copy_back otherwise.
+def _flydsl_out_rows(out: Tensor, n: int) -> Tensor:
+    rows = out.dim() == 2 and out.shape[1] == n
+    if out.is_contiguous():
+        # A view costs more than the checks of the whole call.
+        return out if rows else out.view(-1, n)
+    if rows and _flydsl_addresses(out) and (out.shape[0] <= 1 or out.stride(0) >= n):
+        return out
+    return torch.empty((out.numel() // n, n), dtype=out.dtype, device=out.device)
+
+
+# Unsupported and mismatched dtypes raise RuntimeError, as the CK bindings do
+# for the input, weight and bias; those read any other tensor as the input
 # dtype.
 def _check_same_dtype(input: Tensor, **tensors: Tensor) -> None:
     for name, t in tensors.items():
@@ -148,7 +256,9 @@ def _layer_norm_flydsl(
     _check_flydsl_dtypes(input, weight, bias, x_bias)
     from .flydsl.layernorm import layernorm_rows
 
-    rows = _rows(input, None).contiguous()
+    n = input.shape[-1]
+    rows = _flydsl_rows(input, n)
+    # Contiguous also for row-strided rows, which are not dense.
     out = torch.empty_like(rows)
     layernorm_rows(
         out,
@@ -156,9 +266,11 @@ def _layer_norm_flydsl(
         weight.contiguous(),
         bias.contiguous(),
         epsilon,
-        _x_bias_n(x_bias, input.shape[-1]),
+        _x_bias_n(x_bias, n),
     )
-    return _like_input(input, out)
+    # [M, N] input read in place: the contiguous rows are the result, as
+    # empty_like(input) is contiguous for it.
+    return out if rows is input else _like_input(input, out)
 
 
 def _layernorm_add_flydsl(
@@ -179,12 +291,12 @@ def _layernorm_add_flydsl(
 
     n = input.shape[-1]
     _check_numel(input, out=out, residual_in=residual_in, residual_out=residual_out)
-    y = _out_rows(out, n, contiguous=True)
-    res_out = _out_rows(residual_out, n, contiguous=True)
+    y = _flydsl_out_rows(out, n)
+    res_out = _flydsl_out_rows(residual_out, n)
     layernorm_add_rows(
         y,
-        _rows(input, None).contiguous(),
-        residual_in.reshape(-1, n).contiguous(),
+        _flydsl_rows(input, n),
+        _flydsl_rows(residual_in, n),
         res_out,
         weight.contiguous(),
         bias.contiguous(),
@@ -213,7 +325,7 @@ def _layernorm_smoothquant_flydsl(
         {"residual_in": residual_in, "residual_out": residual_out} if add else {}
     )
     _check_flydsl_dtypes(input, weight, bias, x_bias, **residuals)
-    # The output and scale dtypes the CK kernels were built for; they wrote
+    # The output and scale dtypes the CK kernels are built for; they write
     # nothing for any other scale dtype.
     if out.dtype not in (torch.int8, dtypes.fp8):
         raise RuntimeError(
@@ -233,19 +345,22 @@ def _layernorm_smoothquant_flydsl(
         raise ValueError(
             f"yscale must hold one element per row ({m}), got {tuple(yscale.shape)}"
         )
-    y = _out_rows(out, n, contiguous=True)
-    y_scale = _out_rows(yscale, 1, contiguous=True)
-    res_out = _out_rows(residual_out, n, contiguous=True) if add else None
+    y = _flydsl_out_rows(out, n)
+    if yscale.dim() == 2 and yscale.shape[1] == 1 and yscale.is_contiguous():
+        y_scale = yscale
+    else:
+        y_scale = _out_rows(yscale, 1, contiguous=True)
+    res_out = _flydsl_out_rows(residual_out, n) if add else None
     layernorm_smoothquant_rows(
         y,
-        _rows(input, None).contiguous(),
+        _flydsl_rows(input, n),
         xscale.contiguous(),
         y_scale,
         weight.contiguous(),
         bias.contiguous(),
         epsilon,
         _x_bias_n(x_bias, n),
-        residual_in.reshape(-1, n).contiguous() if add else None,
+        _flydsl_rows(residual_in, n) if add else None,
         res_out,
     )
     _copy_back(out, y)
@@ -268,7 +383,9 @@ def layer_norm(
 
         out = layer_norm_triton(_rows(input, x_bias), weight, bias, epsilon)
         return _like_input(input, out)
-    return _layer_norm_flydsl(input, weight, bias, epsilon, x_bias)
+    if _use_flydsl():
+        return _layer_norm_flydsl(input, weight, bias, epsilon, x_bias)
+    return layer_norm_ck(input, weight, bias, epsilon, x_bias)
 
 
 @torch_compile_guard(gen_fake=gen_layer_norm_fake_tensors)
@@ -285,7 +402,9 @@ def layernorm2d_fwd(
 
         out = layer_norm_triton(_rows(input, x_bias), weight, bias, epsilon)
         return _like_input(input, out)
-    return _layer_norm_flydsl(input, weight, bias, epsilon, x_bias)
+    if _use_flydsl():
+        return _layer_norm_flydsl(input, weight, bias, epsilon, x_bias)
+    return layernorm2d_fwd_ck(input, weight, bias, epsilon, x_bias)
 
 
 @torch_compile_guard(gen_fake=lambda *args, **kwargs: None)
@@ -311,7 +430,12 @@ def layernorm2d_fwd_with_add(
         _copy_back(out, y)
         _copy_back(residual_out, res_out)
         return
-    _layernorm_add_flydsl(
+    if _use_flydsl():
+        _layernorm_add_flydsl(
+            out, input, residual_in, residual_out, weight, bias, epsilon, x_bias
+        )
+        return
+    layernorm2d_fwd_with_add_ck(
         out, input, residual_in, residual_out, weight, bias, epsilon, x_bias
     )
 
@@ -345,8 +469,13 @@ def layernorm2d_fwd_with_smoothquant(
         )
         _copy_back(out, y)
         return
-    _layernorm_smoothquant_flydsl(
-        out, input, None, None, xscale, yscale, weight, bias, epsilon, x_bias
+    if _use_flydsl():
+        _layernorm_smoothquant_flydsl(
+            out, input, None, None, xscale, yscale, weight, bias, epsilon, x_bias
+        )
+        return
+    layernorm2d_fwd_with_smoothquant_ck(
+        out, input, xscale, yscale, weight, bias, epsilon, x_bias
     )
 
 
@@ -385,7 +514,21 @@ def layernorm2d_fwd_with_add_smoothquant(
         _copy_back(out, y)
         _copy_back(residual_out, res_out)
         return
-    _layernorm_smoothquant_flydsl(
+    if _use_flydsl():
+        _layernorm_smoothquant_flydsl(
+            out,
+            input,
+            residual_in,
+            residual_out,
+            xscale,
+            yscale,
+            weight,
+            bias,
+            epsilon,
+            x_bias,
+        )
+        return
+    layernorm2d_fwd_with_add_smoothquant_ck(
         out,
         input,
         residual_in,
@@ -397,11 +540,3 @@ def layernorm2d_fwd_with_add_smoothquant(
         epsilon,
         x_bias,
     )
-
-
-# The names of the CK bindings these interfaces replaced.
-layer_norm_ck = layer_norm
-layernorm2d_fwd_ck = layernorm2d_fwd
-layernorm2d_fwd_with_add_ck = layernorm2d_fwd_with_add
-layernorm2d_fwd_with_smoothquant_ck = layernorm2d_fwd_with_smoothquant
-layernorm2d_fwd_with_add_smoothquant_ck = layernorm2d_fwd_with_add_smoothquant

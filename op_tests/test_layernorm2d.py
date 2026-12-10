@@ -3,10 +3,8 @@
 
 import argparse
 import itertools
-import json
 import math
 import sys
-from pathlib import Path
 
 import pandas as pd
 import torch
@@ -197,14 +195,10 @@ def run_ref(x, weight, bias, eps, x_bias):
 
 
 def _assert_no_ck():
-    """The module of the CK layernorm kernels (module_norm) was not loaded,
-    and is not left to build."""
+    """The module of the CK layernorm kernels (module_norm), which serves the
+    other architectures, was not loaded."""
     loaded = [name for name in sys.modules if name.endswith("module_norm")]
     assert not loaded, f"the module of the CK layernorm kernels was loaded: {loaded}"
-    config = Path(aiter.__file__).parent / "jit" / "optCompilerConfig.json"
-    assert "module_norm" not in json.loads(
-        config.read_text()
-    ), "the JIT build configuration still has module_norm"
 
 
 def _check_float(name, out, ref, bound):
@@ -466,16 +460,6 @@ def _check_quant(name, q, yscale, ref):
     return err, (out - target).abs().max().item()
 
 
-# The names the CK bindings had, now names of the public interfaces.
-CK_ALIASES = {
-    "layer_norm_ck": "layer_norm",
-    "layernorm2d_fwd_ck": "layernorm2d_fwd",
-    "layernorm2d_fwd_with_add_ck": "layernorm2d_fwd_with_add",
-    "layernorm2d_fwd_with_smoothquant_ck": "layernorm2d_fwd_with_smoothquant",
-    "layernorm2d_fwd_with_add_smoothquant_ck": "layernorm2d_fwd_with_add_smoothquant",
-}
-
-
 # The AOT cache, and so the kernel, each interface launches.
 FLYDSL_KERNEL = {
     "layer_norm": "layernorm",
@@ -486,10 +470,9 @@ FLYDSL_KERNEL = {
 }
 
 
-def _interface_calls(suffix=""):
-    """One small call of every interface (or, with ``suffix="_ck"``, of every
-    alias), with and without x_bias and for every output dtype: yields the
-    name and what the call wrote."""
+def _interface_calls():
+    """One small call of every interface, with and without x_bias and for
+    every output dtype: yields the name and what the call wrote."""
     n = 64
     torch.manual_seed(0)
     x = torch.randn(4, n, dtype=dtypes.bf16)
@@ -497,7 +480,7 @@ def _interface_calls(suffix=""):
     xscale = torch.randn(n, dtype=dtypes.fp32)
 
     def fn(name):
-        return getattr(aiter, name + suffix)
+        return getattr(aiter, name)
 
     for xb in (None, w):
         yield "layer_norm", (fn("layer_norm")(x, w, w, 1e-5, xb),)
@@ -521,9 +504,8 @@ def _interface_calls(suffix=""):
 
 
 def test_flydsl_backend():
-    """On the architectures CK served, every layernorm interface launches a
-    FlyDSL kernel, one launch per call, and so does its ``*_ck`` name, which
-    is the same function and gives the same result."""
+    """On the architectures in ``FLYDSL_GFX``, every layernorm interface
+    launches a FlyDSL kernel, one launch per call, and not the CK module."""
     from aiter.ops.flydsl import layernorm as flydsl_layernorm
 
     launches = []
@@ -536,27 +518,16 @@ def test_flydsl_backend():
         launches.append(aot.cache.name if aot else None)
         return run_compiled(*args, **kwargs)
 
-    for alias, name in CK_ALIASES.items():
-        assert getattr(aiter, alias) is getattr(aiter, name), f"{alias} is not {name}"
-        assert getattr(aiter_norm, alias) is getattr(aiter_norm, name), alias
-
     flydsl_layernorm._run_compiled = counting
     try:
         results = list(_interface_calls())
-        aliased = list(_interface_calls("_ck"))
     finally:
         flydsl_layernorm._run_compiled = run_compiled
     # One launch per call, of the kernel of that interface.
     expected = [FLYDSL_KERNEL[name.split()[0]] for name, _ in results]
-    assert len(launches) == 2 * len(expected) and all(
-        got in (want, None) for got, want in zip(launches, expected * 2, strict=True)
-    ), (
-        f"FlyDSL launches {launches} for the calls "
-        f"{[name for name, _ in results]}, then of their *_ck names"
-    )
-    for (name, outs), (_, alias_outs) in zip(results, aliased, strict=True):
-        for a, b in zip(outs, alias_outs, strict=True):
-            assert torch.equal(a, b), f"{name}: the *_ck name gives another result"
+    assert len(launches) == len(expected) and all(
+        got in (want, None) for got, want in zip(launches, expected, strict=True)
+    ), f"FlyDSL launches {launches} for the calls {[name for name, _ in results]}"
     _assert_no_ck()
 
 
