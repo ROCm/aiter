@@ -2,11 +2,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """
-TritonAllReduce(fp8=True) (aiter/ops/triton/triton_ar), the lossy fp8
+TritonAllReduce(fp8=True) (aiter/ops/triton/comms/triton_ar.py), the lossy fp8
 all-gather mode, vs the fp32 sum quantized the same way (one scale, amax /
 448, per 128 values), with one fp8 step of slack for rounding ties. bf16 and
 fp16, uneven sizes, eager and HIP graph replay. All ranks must get the same
-bits. Runs on 2 and 4 gfx950 GPUs.
+bits. Runs on 2, 4 and 8 gfx950 GPUs.
 
     python3 op_tests/multigpu_tests/triton_test/test_triton_ar_fp8.py
     python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_triton_ar_fp8.py
@@ -25,7 +25,7 @@ from aiter.test_common import ensure_spawn_method
 
 # Elements, all above the 64 KB one-shot limit (fp8 applies to two-shot only).
 SIZES = [65544, 262144, 1048576, 1048584, 4194304, 4194312, 262152]
-WORLDS = [2, 4]
+WORLDS = [2, 4, 8]
 
 SKIP = arch_info.get_arch() != "gfx950"
 pytestmark = pytest.mark.skipif(SKIP, reason="needs gfx950 GPUs")
@@ -43,7 +43,7 @@ def _qref(s, dtype):
 
 
 def _worker(rank, world, init_method):
-    from aiter.ops.triton.triton_ar import TritonAllReduce
+    from aiter.ops.triton.comms.triton_ar import TritonAllReduce
 
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
@@ -51,15 +51,16 @@ def _worker(rank, world, init_method):
         "gloo", init_method=init_method, rank=rank, world_size=world
     )
     try:
-        ar = TritonAllReduce(rank, world, max_bytes=max(SIZES) * 2, fp8=True)
-        ar.register(dist.group.WORLD)
+        ar = TritonAllReduce(dist.group.WORLD, max_bytes=max(SIZES) * 2, fp8=True)
         failures = []
         for dtype in (torch.bfloat16, torch.float16):
 
             def inputs(n, seed, dtype=dtype):
                 g = torch.Generator(device=dev).manual_seed(seed)
                 xs = [
-                    torch.randn(n, generator=g, device=dev).to(dtype)
+                    torch.randn(n, generator=g, dtype=torch.float32, device=dev).to(
+                        dtype
+                    )
                     for _ in range(world)
                 ]
                 return xs[rank], sum(t.float() for t in xs)
@@ -116,16 +117,16 @@ def _worker(rank, world, init_method):
                 for n, y, nw in zip(SIZES, gouts, new):
                     check(f"graph {tag} seed {seed}", n, y, nw[1])
             del gr
+        if ar.error() != [0, 0, 0, 0]:
+            failures.append(f"rank {rank}: error record {ar.error()}")
         dist.barrier()
+        ar.close()
         return failures
     finally:
         dist.destroy_process_group()
 
 
 def _run(world):
-    from aiter.ops.triton.triton_ar.triton_ar import _load_ipc
-
-    _load_ipc()  # build the IPC helper once, before the ranks start
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with mp.Pool(processes=world) as pool:
@@ -150,8 +151,8 @@ if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
         for world in WORLDS:
             if torch.cuda.device_count() < world:
                 logger.warning(
-                    f"test_triton_ar_fp8: {world} GPUs skipped, not enough GPUs"
+                    "test_triton_ar_fp8: %d GPUs skipped, not enough GPUs", world
                 )
                 continue
             test_triton_ar_fp8(world)
-            logger.info(f"test_triton_ar_fp8: {world} GPUs passed")
+            logger.info("test_triton_ar_fp8: %d GPUs passed", world)
