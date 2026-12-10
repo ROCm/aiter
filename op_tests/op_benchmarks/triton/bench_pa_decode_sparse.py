@@ -22,6 +22,12 @@ Providers
                              and the form that carries the second stream.
                              (default)
 
+``v4_a16w8``        the gfx950 decode kernel: bf16 Q against vLLM's default
+                    ``fp8_ds_mla`` "trailer" cache, ``[nb, page, 584]`` uint8.
+                    Each page holds 576 B of NoPE and RoPE data per token,
+                    then 8 B of UE8M0 scales per token. It carries the second
+                    stream like ``v4_a8w8``, and needs ``--pool paged``.
+
 ``asm``             the reference point for ``--pool flat``:
                     ``aiter.mla.mla_decode_fwd_v4_nm`` ->
                     ``_ZN5aiter35mla_a8w8_qh64_1tg_16mx4_64nx1_sparseE``. Reads
@@ -48,9 +54,9 @@ vLLM's decode attends over TWO paged caches per token, in one pass:
 
 So the production shapes are **128 + 256** and **128 + 8**, not a single 384- or
 136-long stream. ``--kv_len`` is the main stream; ``--extra-len`` /
-``--extra-page`` add the second one. Only ``v4_a8w8`` can attend over both in
-one pass, so the other providers sit the two-stream rows out rather than report
-a different amount of work in the same column.
+``--extra-page`` add the second one. Only ``v4_a8w8`` and ``v4_a16w8`` can
+attend over both in one pass, so the other providers sit the two-stream rows
+out rather than report a different amount of work in the same column.
 
 Usage
 -----
@@ -128,6 +134,18 @@ wall-clocks the same as a large one.
       --extra-page 64 \
       --metric bandwidth \
       --timer profiler
+
+  # gfx950: the a16w8 provider on the same CSA shape. It reads the 584 B
+  # trailer cache with bf16 Q, so it moves other bytes than v4_a8w8. Do not
+  # compare its TB/s with a gfx1250 row.
+  python op_tests/op_benchmarks/triton/bench_pa_decode_sparse.py \
+      --shape 64 32 512 128 \
+      --providers v4_a16w8 \
+      --page 64 \
+      --extra-len 256 \
+      --extra-page 64 \
+      --metric time \
+      --timer profiler
 """
 
 import argparse
@@ -162,12 +180,17 @@ NUM_TILES = NOPE_DIM // 64  # 7 E8M0 quant groups
 # + the gqa remap in csrc/py_itfs_cu/asm_mla_v4.cu).
 _ASM_SHIPPED_GQA = (16, 64, 128)
 
-ALL_PROVIDERS = ("bf16", "v4_a8w8", "asm")
+ALL_PROVIDERS = ("bf16", "v4_a8w8", "v4_a16w8", "asm")
+# The providers that attend over the second (top-k) stream in one pass.
+TWO_STREAM_PROVIDERS = ("v4_a8w8", "v4_a16w8")
 METRICS = ("time", "bandwidth", "throughput")
 # vLLM's fp8_ds_mla record: 448 B fp8 NoPE | 128 B bf16 RoPE | 8 B UE8M0
 # (7 real scales + 1 pad), and the scales live in a per-block trailer.
 V4_ROW_BYTES = NOPE_DIM + 2 * ROPE_DIM  # 576
 V4_SC_RAW = NUM_TILES + 1  # 8
+# The gfx950 "trailer" record: 576 B of data per token, then 8 B of scales per
+# token in a trailer behind the data of the whole page.
+V4_TRAILER_BYTES = V4_ROW_BYTES + V4_SC_RAW  # 584
 # The ALIGNED record: 448 NoPE | 14 duplicated E8M0 | 50 pad | 128 RoPE.
 # 640 = 5*128 keeps every token 128-B aligned, and its first 512 bytes are
 # byte-identical to a 2buff row.
@@ -240,6 +263,40 @@ def v4_pack_unified(packed_2buff, rope, page):
     )  # [P, 640]
     assert rec.shape[1] == V4_REC_BYTES
     return rec.reshape(nb, page, V4_REC_BYTES).contiguous()
+
+
+def v4_pack_trailer(packed_2buff, rope, page):
+    """2buff row + RoPE plane -> ``[nb, page, 584]`` uint8, the trailer record.
+
+    Per page, ``page`` x 576 B of data (448 fp8 NoPE | 64 bf16 RoPE) come
+    first. Then ``page`` x 8 B of scales follow (7 UE8M0 and one pad byte).
+    The scales are those of the 2buff row, so this cache holds the same
+    quantized values as ``v4_pack_unified``. Mirrors
+    ``make_packed_cache(layout="trailer")`` in
+    op_tests/triton_tests/attention/test_pa_decode_sparse.py.
+    """
+    u8 = packed_2buff.view(torch.uint8)
+    p = u8.shape[0]
+    assert p % page == 0, f"{p} rows is not a whole number of {page}-row pages"
+    nb = p // page
+    data = torch.cat(
+        [
+            u8[:, :NOPE_DIM],
+            rope.reshape(p, ROPE_DIM).view(torch.uint8).reshape(p, 2 * ROPE_DIM),
+        ],
+        dim=-1,
+    )  # [P, 576]
+    scales = torch.zeros((p, V4_SC_RAW), dtype=torch.uint8, device=u8.device)
+    # The 2buff row stores each of the 7 scales twice. Keep one of each pair.
+    scales[:, :NUM_TILES] = u8[:, NOPE_DIM : NOPE_DIM + 2 * NUM_TILES : 2]
+    pages = torch.cat(
+        [
+            data.reshape(nb, page * V4_ROW_BYTES),
+            scales.reshape(nb, page * V4_SC_RAW),
+        ],
+        dim=-1,
+    )
+    return pages.reshape(nb, page, V4_TRAILER_BYTES).contiguous()
 
 
 def paged_cache(packed_2buff, rope, page):
@@ -335,6 +392,7 @@ def build_inputs(
     extra_len=0,
     extra_page=DEFAULT_PAGE,
     pool="paged",
+    layout="aligned",
 ):
     """Inputs for one shape, memoized.
 
@@ -342,6 +400,9 @@ def build_inputs(
     cache a 5-provider sweep rebuilds and re-quantizes the whole KV pool 5
     times -- at T=512, kv_len=384 that is ~100M elements quantized three
     different ways per provider, which dominated the sweep's wall clock.
+
+    ``layout`` picks the paged fp8 record: ``aligned`` is the 640 B record of
+    gfx1250, ``trailer`` is the 584 B record of gfx950.
     """
     key = (
         T,
@@ -354,6 +415,7 @@ def build_inputs(
         page,
         extra_len,
         extra_page,
+        layout,
     )
     if key in _INPUT_CACHE:
         return _INPUT_CACHE[key]
@@ -390,7 +452,8 @@ def build_inputs(
 
     kv_packed, kv_rope = v4_pack_2buff(kv)
     q_packed, q_rope = v4_pack_2buff(q)
-    unified = paged_cache(kv_packed, kv_rope, page)
+    make_paged = v4_pack_trailer if layout == "trailer" else paged_cache
+    unified = make_paged(kv_packed, kv_rope, page)
 
     # The top-k stream: its own cache, its own scattered index set.
     extra = None
@@ -400,7 +463,7 @@ def build_inputs(
         x_kv = torch.randn(x_pool, D, dtype=torch.bfloat16, device=device) * 0.5
         x_packed, x_rope = v4_pack_2buff(x_kv)
         extra = {
-            "cache": paged_cache(x_packed, x_rope, extra_page),
+            "cache": make_paged(x_packed, x_rope, extra_page),
             "indices": build_topk_indices(
                 T, extra_len, x_npages, extra_page, device, gen
             ),
@@ -430,8 +493,8 @@ def build_inputs(
 
 def _make_fn(provider, inp, T, H, D):
     """Return ``(callable, bytes_moved)`` for one provider, or None if unsupported."""
-    if inp["extra"] is not None and provider != "v4_a8w8":
-        # Only the vLLM paged path attends over two caches in one pass. Timing
+    if inp["extra"] is not None and provider not in TWO_STREAM_PROVIDERS:
+        # Only the vLLM paged paths attend over two caches in one pass. Timing
         # the others on the main stream alone would be a different amount of
         # work reported in the same column.
         return None
@@ -522,6 +585,36 @@ def _make_fn(provider, inp, T, H, D):
         keys = n_idx + (x["n_idx"] if x is not None else 0)
         return fn, keys * kv_row + T * H * kv_row + out_bytes
 
+    if provider == "v4_a16w8":
+        # gfx950: bf16 Q against the 584 B trailer cache. There is no Q scale
+        # input and no RoPE plane. The kernel needs a paged cache, so it has
+        # no flat pool.
+        if inp.get("pool", "paged") == "flat":
+            return None
+        x = inp["extra"]
+        kw = (
+            {
+                "extra_cache": x["cache"],
+                "extra_indices": x["indices"],
+                "extra_indptr": x["indptr"],
+            }
+            if x is not None
+            else {}
+        )
+        fn = lambda: pa_decode_sparse(
+            inp["q"],
+            inp["unified"],
+            ind,
+            iptr,
+            sink,
+            scale,
+            has_invalid=False,
+            **kw,
+        )
+        keys = n_idx + (x["n_idx"] if x is not None else 0)
+        # Per key: 576 B of data and 8 B of scale. Q is bf16, not fp8.
+        return fn, keys * V4_TRAILER_BYTES + T * H * D * 2 + out_bytes
+
     raise ValueError(f"unknown provider {provider}")
 
 
@@ -586,6 +679,7 @@ def bench_fn(
         extra_len=extra_len,
         extra_page=extra_page,
         pool=pool,
+        layout="trailer" if provider == "v4_a16w8" else "aligned",
     )
     inp["block_k"] = block_k
     made = _make_fn(provider, inp, T, H, D)
@@ -763,7 +857,8 @@ def parse_args(argv=None):
         help="Keys in the SECOND (top-k) stream, attended in the same pass. "
         "vLLM's decode always has one: 256 on CSA layers (compress_ratio 4) or "
         "8 on HCA layers (compress_ratio 128), against a 128-key SWA main "
-        "stream. 0 leaves the bench single-stream. Only v4_a8w8 supports it.",
+        "stream. 0 leaves the bench single-stream. Only v4_a8w8 and v4_a16w8 "
+        "support it.",
     )
     p.add_argument(
         "--extra-page",
