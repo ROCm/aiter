@@ -196,10 +196,9 @@ def instance_small_m_mtprs(
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
-# SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
-# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
+# SwiGLU clamp and act each FUSED_LAYOUTS layout is served with (10.0 and SiLU unless listed): EP8 Kimi-K2.6 runs
+# SiLU without a clamp; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
 _FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0}
-_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
 _FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
@@ -850,9 +849,8 @@ def fused_layout_supported(
     act: str = "silu",
     fanout_masks: tuple[int, ...] = (),
 ) -> bool:
-    """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a quant, SwiGLU clamp and act it is
-    served with (FUSED_QUANTS, 10.0 and SiLU unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list
-    it), on gfx950.
+    """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a FUSED_QUANTS quant and the SwiGLU
+    clamp and act it is served with (10.0 and SiLU unless _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list it), on gfx950.
 
     The small-input kernel serves every such layout up to small_m_max_mtpr(layout)
     rows a rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
@@ -862,7 +860,7 @@ def fused_layout_supported(
     return (
         arch.split(":", 1)[0] == "gfx950"
         and layout in FUSED_LAYOUTS
-        and quant in _FUSED_LAYOUT_QUANTS.get(layout, FUSED_QUANTS)
+        and quant in FUSED_QUANTS
         and swiglu_limit == _FUSED_SWIGLU_LIMITS.get(layout, 10.0)
         and act == _FUSED_ACTS.get(layout, "silu")
         and not fanout_masks
@@ -3045,7 +3043,7 @@ def _tune_a4w4_small(
         return _tune_v41_flash_ep4_a4w4_small(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
         return _tune_v41_flash_ep2_a4w4_small(config, bucket)
-    if layout == V4_PRO_EP8_LAYOUT:
+    if layout in (V4_PRO_EP8_LAYOUT, K26_EP8_LAYOUT):
         return _tune_a4w4_v4_pro_small(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_small(config, bucket)
@@ -3076,7 +3074,7 @@ def _tune_a4w4_large(
         return _tune_v41_flash_ep4_a4w4_large(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
         return _tune_v41_flash_ep2_a4w4_large(config, bucket)
-    if layout == V4_PRO_EP8_LAYOUT:
+    if layout in (V4_PRO_EP8_LAYOUT, K26_EP8_LAYOUT):
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
@@ -3166,7 +3164,14 @@ def _fused_config(
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
         if quant == "a4w4":
-            return _tune_a4w4_large(config, layout, bucket, mtpr)
+            config = _tune_a4w4_large(config, layout, bucket, mtpr)
+            if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
+                # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
+                # give more m-blocks than those bytes hold.
+                return replace(
+                    config, fused_stage2=replace(config.fused_stage2, skip_pad=False)
+                )
+            return config
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
@@ -3187,14 +3192,12 @@ def _fused_config(
             config = _with_bucket_knobs(config, _V41_FLASH_EP4_SMALL_KNOBS.get(bucket))
     elif layout == V41_FLASH_EP2_LAYOUT:
         config = _tune_v41_flash_ep2_small(config, bucket)
-    elif layout == V41_FLASH_EP8_LAYOUT or (
-        quant == "a8w4" and layout == K26_EP8_LAYOUT
-    ):
-        # EP8 Kimi-K2.6 A8W4 takes the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and launch protocol.
+    elif layout in (V41_FLASH_EP8_LAYOUT, K26_EP8_LAYOUT):
+        # EP8 Kimi-K2.6 takes the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and launch protocol.
         config = _tune_v41_flash_ep8_small(config, bucket)
         if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
-        elif layout == K26_EP8_LAYOUT:
+        elif quant == "a8w4":
             config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
     elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
         config = _with_bucket_knobs(

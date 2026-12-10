@@ -899,7 +899,7 @@ def _check_ep8_h7168_fused_configs(k26_cases):
 def test_kimi_k26_fused_layout():
     """EP8 Kimi-K2.6 takes the fused routes with A8W4 and no SwiGLU clamp only."""
     assert fused_layout_supported(**KIMI_K26)
-    assert not fused_layout_supported(**dict(KIMI_K26, quant="a4w4"))
+    assert fused_layout_supported(**dict(KIMI_K26, quant="a4w4"))
     assert not fused_layout_supported(**dict(KIMI_K26, swiglu_limit=10.0))
     assert not fused_layout_supported(**dict(V4_PRO, swiglu_limit=0.0))
 
