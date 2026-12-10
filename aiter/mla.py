@@ -2009,9 +2009,10 @@ def _mla_decode_fwd_routed(
 # backend pin, and `@compile_ops` sits on the asm bindings beneath it. The
 # contract is the whole signature, schedule metadata included: a provider with
 # its own schedule reads what it needs from it and ignores the rest -- except
-# `return_logits`, dropped entirely rather than pinned: with it True, `o`
-# cannot stand in for `logits` (see below), so those calls stay on
-# `_mla_decode_fwd_native`, unregistered, permanently.
+# `return_logits`, dropped entirely rather than pinned: `o` cannot stand in
+# for the partial `logits` a caller may read, so only an explicit
+# `return_logits=False` is routed; the default (None) and True stay on
+# `_mla_decode_fwd_native`, unregistered, with their original results.
 #
 # v2 added has_partials, a hint that only permits skipping work: a v1
 # provider that ignores it still computes the v2 result, so v1 stays
@@ -2025,7 +2026,7 @@ def _mla_decode_fwd_routed(
 # branch), so the registered form just always uses it, and the `lse`-alone
 # return follows `mla_paged_decode`'s precedent for the same reason: a custom
 # op cannot return `Optional[Tensor]`, so "no lse" is a size-0 tensor instead
-# of `None`, translated back to `None` here for every existing caller.
+# of `None`, translated back to `None` here for the opted-in caller.
 def mla_decode_fwd(
     q: torch.Tensor,
     kv_buffer: torch.Tensor,
@@ -2050,7 +2051,7 @@ def mla_decode_fwd(
     q_scale: torch.Tensor | None = None,
     kv_scale: torch.Tensor | None = None,
     intra_batch_mode: bool = False,
-    return_logits: bool = False,
+    return_logits: bool | None = None,
     return_lse: bool = False,
     # round-robin context-parallel (CP): when cp_world_size > 1 the local KV is a
     # round-robin shard of a global sequence (global pos p -> rank p % W). The
@@ -2077,15 +2078,23 @@ def mla_decode_fwd(
     for this op; see `_mla_decode_fwd_native` for the dispatch and
     `_mla_decode_fwd_routed` for the registered contract.
 
-    `return_logits=True` bypasses routing unconditionally: it asks for the
-    real per-split partial logits, which the registered contract never
-    returns (see `_mla_decode_fwd_routed`). Every other call (the common
-    case) is routed; this changes only whether a provider could intercept
-    it, never the result -- `o` is still mutated in place and returned, and
-    `lse` is still `None` when `return_lse` is False, exactly as before this
-    contract existed.
+    `return_logits` picks the path, and the default keeps the result every
+    existing caller already gets:
+
+    - ``None`` (default): `_mla_decode_fwd_native`, unrouted, returning
+      exactly what this function returned before routing existed -- including
+      the per-split FP32 partial `logits` that some dispatch branches hand
+      back as the first result, which existing callers (e.g.
+      op_tests/test_mla_persistent.py) read.
+    - ``False``: an explicit "I only need `o` / `lse`". Routed through
+      `_mla_decode_fwd_routed`, so a provider may serve it; returns
+      ``(o, lse)`` with `o` mutated in place and `lse` ``None`` unless
+      `return_lse`.
+    - ``True``: the real per-split partial logits, native and unrouted, since
+      the registered contract never returns them (see
+      `_mla_decode_fwd_routed`).
     """
-    if return_logits:
+    if return_logits is not False:
         return _mla_decode_fwd_native(
             q,
             kv_buffer,
@@ -2110,7 +2119,7 @@ def mla_decode_fwd(
             q_scale=q_scale,
             kv_scale=kv_scale,
             intra_batch_mode=intra_batch_mode,
-            return_logits=return_logits,
+            return_logits=bool(return_logits),
             return_lse=return_lse,
             g_kv_indptr=g_kv_indptr,
             cp_world_size=cp_world_size,
@@ -3309,12 +3318,16 @@ def mla_decode_fwd_v4_nm(
     (no separate FP32 partial exists to copy from). A `fake` cannot assert a
     tensor doesn't alias its own mutated argument when sometimes it does, so
     the routed form never takes that path: it always pays one small
-    cast+copy instead for the no-split (and gfx1250 fused) cases. A caller
-    who wants the original zero-copy result back passes `logits` explicitly,
-    which reaches `_mla_decode_fwd_v4_nm_native` directly, unchanged.
+    cast+copy instead for the no-split (and gfx1250 fused) cases. This
+    wrapper then restores the single-pass result callers have always
+    received -- a BF16 view onto `output` -- so the routed default returns
+    the same tensor as before; only the gfx1250 fused multi-pass `logits`
+    differs, as a contiguous FP32 copy of the same values instead of a
+    strided view into kernel scratch. Naming `logits` / `attn_lse` reaches
+    `_mla_decode_fwd_v4_nm_native` directly, unchanged.
     """
     if logits is None and attn_lse is None:
-        return _mla_decode_fwd_v4_nm_routed(
+        logits, attn_lse = _mla_decode_fwd_v4_nm_routed(
             q,
             qrope,
             kv_buffer,
@@ -3331,6 +3344,15 @@ def mla_decode_fwd_v4_nm(
             num_kv_splits=num_kv_splits,
             kv_last_page_lens=kv_last_page_lens,
         )
+        if logits.size(1) == 1:
+            # Single pass: the native launch returns `logits` as a BF16 view
+            # onto `output` (the result is written there zero-copy), and
+            # existing callers read it. The routed contract must return a
+            # fresh FP32 copy instead (see `_mla_decode_fwd_v4_nm_routed`),
+            # so hand back the same view the native path always gave; its
+            # values are `output`'s, whoever served the call.
+            logits = output.view(logits.shape)
+        return logits, attn_lse
     return _mla_decode_fwd_v4_nm_native(
         q,
         qrope,

@@ -1226,7 +1226,9 @@ def _route_cases():
         # alone, as `mla_paged_decode` below: an empty tensor when
         # return_lse is False (a custom op cannot return `Optional[Tensor]`,
         # and `logits` sometimes aliases the mutated `o` -- see
-        # `_mla_decode_fwd_routed`'s docstring in aiter/mla.py).
+        # `_mla_decode_fwd_routed`'s docstring in aiter/mla.py). Only an
+        # explicit return_logits=False is routed; the default stays native so
+        # existing callers keep their original first result.
         "mla_decode_fwd": (
             lambda: mla_decode_fwd(
                 _z(2, 4, 576),
@@ -1238,6 +1240,7 @@ def _route_cases():
                 torch.ones(2, dtype=torch.int32),
                 1,
                 logit_cap=30.0,
+                return_logits=False,
             ),
             "logit_cap",
             30.0,
@@ -1479,6 +1482,46 @@ def test_the_public_name_hands_a_provider_the_whole_contract(monkeypatch, case):
         assert result[1] is None, "return_lse=False must give no lse"
     elif isinstance(served, torch.Tensor):
         assert torch.equal(result, served)
+
+
+@pytest.mark.parametrize("return_logits", [None, True])
+def test_mla_decode_fwd_default_keeps_the_native_result(monkeypatch, return_logits):
+    """Only an explicit return_logits=False is routed.
+
+    The native path hands some callers per-split FP32 partial logits as the
+    first result even when they leave return_logits out, and they read it
+    (op_tests/test_mla_persistent.py does). The routed contract returns `o`
+    there instead, so routing the default would change what an existing
+    caller gets back. The provider is enabled and must come out untouched;
+    the native body is replaced so this runs without a device.
+    """
+    from aiter import mla
+
+    provider = _serve(monkeypatch, "mla_decode_fwd", _candidate("aklr", _z(0)))
+    sentinel = ("native-ran", None)
+    seen = {}
+
+    def native(*args, **kwargs):
+        seen.update(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(mla, "_mla_decode_fwd_native", native)
+    kwargs = {} if return_logits is None else {"return_logits": return_logits}
+    result = mla.mla_decode_fwd(
+        _z(2, 4, 576),
+        _z(8, 1, 1, 576),
+        _z(2, 4, 512),
+        torch.tensor([0, 1, 2], dtype=torch.int32),
+        torch.tensor([0, 4, 8], dtype=torch.int32),
+        _z(8, dtype=torch.int32),
+        torch.ones(2, dtype=torch.int32),
+        1,
+        **kwargs,
+    )
+
+    assert result is sentinel, "the call did not reach the native body"
+    assert seen["return_logits"] is bool(return_logits)
+    assert provider.asked == [], "a provider was asked to select"
 
 
 @pytest.mark.parametrize(
