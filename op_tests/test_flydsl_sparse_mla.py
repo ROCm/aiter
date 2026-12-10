@@ -44,7 +44,7 @@ from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 
-SUPPORTED_GFX = ["gfx950"]
+SUPPORTED_GFX = ["gfx942", "gfx950"]
 KV_LORA_RANK = 512
 ROPE_DIM = 64
 # fp8_ds_mla record: 512 fp8 latent, 4 f32 per-128 scales, 64 bf16 rope.
