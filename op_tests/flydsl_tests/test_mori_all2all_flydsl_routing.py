@@ -522,8 +522,8 @@ def test_group_major_heap_device_mismatch_refused():
 
 
 def test_resolve_device_matches_heap():
-    """An explicit device equal to the heap's is accepted; so is a heap on
-    the device given as an index."""
+    """An explicit device is used as given, with or without a heap; a heap on
+    another device is refused."""
     from types import SimpleNamespace
 
     heap = SimpleNamespace(device=torch.device("cuda", 3))
@@ -531,3 +531,17 @@ def test_resolve_device_matches_heap():
     assert op_mod._resolve_device(3, None) == torch.device("cuda", 3)
     with pytest.raises(ValueError, match="symmetric heap is on device"):
         op_mod._resolve_device(2, heap)
+
+
+def test_resolve_device_defaults_to_current_device(monkeypatch):
+    """Without a device the op lives on the current device: a heap on the
+    plain ``cuda`` device (no index) is that device, a heap on another device
+    is refused."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    assert op_mod._resolve_device(None, None) == torch.device("cuda", 2)
+    heap = SimpleNamespace(device=torch.device("cuda"))
+    assert op_mod._resolve_device(None, heap) == torch.device("cuda", 2)
+    with pytest.raises(ValueError, match="symmetric heap is on device"):
+        op_mod._resolve_device(None, SimpleNamespace(device=torch.device("cuda", 0)))

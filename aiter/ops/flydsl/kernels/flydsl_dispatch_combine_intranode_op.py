@@ -310,10 +310,6 @@ class FlyDSLDispatchCombineConfig:
     # CUDA device index of the op's buffers and inputs; None: the current device.
     device: int | None = None
 
-    @property
-    def device_index(self) -> int:
-        return torch.cuda.current_device() if self.device is None else self.device
-
     def __post_init__(self):
         if self.data_type is not None and (
             self.dispatch_dtype not in (None, self.data_type)
@@ -847,7 +843,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
         # The current device unless ``config.device`` is set, as mori uses: the
         # EP rank need not be the device index (one visible GPU per process, a
         # strided EP group).
-        self._dev = torch.device("cuda", config.device_index)
+        self._dev = _resolve_device(config.device, None)
         r = config.rank
         if group is not None and (
             dist.get_rank(group=group) != r
@@ -953,7 +949,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 indexed_payload=config.gm_indexed_payload,
                 heap=self._heap,
                 payload_arena=gm_payload_arena,
-                device=config.device_index,
+                device=self._dev.index,
             )
             # Fused dispatch and combine share one receive-count buffer.
             self._gm.total_recv = self.total_recv
