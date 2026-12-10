@@ -221,6 +221,30 @@ and read all compressed keys. DeepSeek-V4.1 layers use `compress_ratio` 2 or
 1 with top-k 512. V4.1 stores compressed keys as FP4, but the bench reads
 FP8 keys. Treat the V4.1 results as a stand-in.
 
+### Sparse MQA prefill (`sparse_mqa_prefill`)
+
+| Field            | Type | Description                                                              |
+|------------------|------|--------------------------------------------------------------------------|
+| `hq`             | int  | Total number of query heads. The tool divides this value by TP.          |
+| `hkv`            | int  | Number of key/value heads. It must be 1.                                 |
+| `dqk`            | int  | Query/key head dimension. It must be 512.                                |
+| `dv`             | int  | Value head dimension. It must be equal to `dqk`.                         |
+| `kv_len`         | int  | Number of keys in the sliding window.                                    |
+| `extra_len`      | int  | Optional. Cap on the compressed keys of a query (the indexer top-k).     |
+| `compress_ratio` | int  | Optional. Context length divided by compressed keys.                     |
+
+This runs `pa_prefill_sparse`, the public entry of `bench_sparse_attention_dsv4.py`,
+on every architecture that has it. The tool runs `batch_size` x `seq_len` queries
+(M) in one launch. Each query selects at most `min(seq_len, kv_len)` window keys
+and, for a shape with `compress_ratio`, `min(seq_len // compress_ratio,
+extra_len)` compressed keys. A shape without `compress_ratio` has window keys
+only. The bench draws a random key count for each query, from a quarter of this
+maximum to the maximum, so the average is below the top-k. It reports FLOPs and
+bytes for the keys that it drew. The KV pool is BF16 and has M + M / `compress_ratio`
+rows. It is a stand-in for the FP8 cache of the model. The tool supports the
+`time`, `throughput` and `bandwidth` metrics. Use a small `--batch_size` and
+`--seq_len`: the Q tensor has M x `hq` x 512 elements.
+
 ### Manifold-constrained hyper-connections (`mhc`)
 
 | Field | Type   | Description                                     |

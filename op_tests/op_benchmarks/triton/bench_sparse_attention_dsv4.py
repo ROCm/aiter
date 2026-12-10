@@ -42,6 +42,9 @@ except ImportError:
 
 sparse_attn_prefill_kernel = csa_prefill_tl
 
+ALL_BACKENDS = ("triton", "pa_prefill_sparse", "gluon")
+DEFAULT_BACKENDS = ["triton", "pa_prefill_sparse"] + (["gluon"] if HAS_GLUON else [])
+
 
 NOPE_DIM = 448
 ROPE_DIM = 64
@@ -254,6 +257,7 @@ def _time_backend(backend, q, kv, indices, indptr, num_queries, num_heads, scale
 
 def run_prefill_bench(args, device: str):
     print("\n========== PREFILL ==========")
+    backends = args.backends
     rows = []
     for cfg in args.prefill_cfgs:
         num_queries, num_heads, num_kv, topk = cfg
@@ -278,78 +282,28 @@ def run_prefill_bench(args, device: str):
         def _perf(ms, bytes_moved=bytes_moved, flops=flops):
             return flops / (ms * 1e-3) / 1e12, bytes_moved / (ms * 1e-3) / 1e9
 
-        tri_ms = _time_backend(
-            "triton", q, kv, indices, indptr, num_queries, num_heads, scale
-        )
-        tri_tflops, tri_gbps = _perf(tri_ms)
-        pa_ms = _time_backend(
-            "pa_prefill_sparse", q, kv, indices, indptr, num_queries, num_heads, scale
-        )
-        pa_tflops, _pa_gbps = _perf(pa_ms)
-        pa_cols = (pa_ms, pa_tflops, f"{tri_ms / pa_ms:.2f}x")
+        times = {}
+        row = [num_queries, num_heads, num_kv, topk]
+        for backend in backends:
+            ms = _time_backend(
+                backend, q, kv, indices, indptr, num_queries, num_heads, scale
+            )
+            times[backend] = ms
+            tflops, gbps = _perf(ms)
+            row += [ms, tflops, gbps]
+        if "triton" in times:
+            for backend in backends:
+                if backend != "triton":
+                    ms = times[backend]
+                    speedup = times["triton"] / ms if ms > 0 else float("nan")
+                    row.append(f"{speedup:.2f}x")
+        rows.append(tuple(row))
 
-        if HAS_GLUON:
-            glu_ms = _time_backend(
-                "gluon", q, kv, indices, indptr, num_queries, num_heads, scale
-            )
-            glu_tflops, _glu_gbps = _perf(glu_ms)
-            speedup = tri_ms / glu_ms if glu_ms > 0 else float("nan")
-            rows.append(
-                (
-                    num_queries,
-                    num_heads,
-                    num_kv,
-                    topk,
-                    tri_ms,
-                    tri_tflops,
-                    *pa_cols,
-                    glu_ms,
-                    glu_tflops,
-                    f"{speedup:.2f}x",
-                )
-            )
-        else:
-            rows.append(
-                (
-                    num_queries,
-                    num_heads,
-                    num_kv,
-                    topk,
-                    tri_ms,
-                    tri_tflops,
-                    tri_gbps,
-                    *pa_cols,
-                )
-            )
-
-    if HAS_GLUON:
-        headers = [
-            "Q",
-            "H",
-            "Kv",
-            "topk",
-            "triton ms",
-            "triton TFLOPS",
-            "pa_prefill_sparse ms",
-            "pa_prefill_sparse TFLOPS",
-            "vs triton",
-            "gluon ms",
-            "gluon TFLOPS",
-            "speedup",
-        ]
-    else:
-        headers = [
-            "Q",
-            "H",
-            "Kv",
-            "topk",
-            "triton ms",
-            "triton TFLOPS",
-            "triton GB/s",
-            "pa_prefill_sparse ms",
-            "pa_prefill_sparse TFLOPS",
-            "vs triton",
-        ]
+    headers = ["Q", "H", "Kv", "topk"]
+    for backend in backends:
+        headers += [f"{backend} ms", f"{backend} TFLOPS", f"{backend} GB/s"]
+    if "triton" in backends:
+        headers += [f"{b} vs triton" for b in backends if b != "triton"]
     _print_table("PREFILL", headers, rows)
 
 
@@ -369,7 +323,7 @@ def _print_table(title, headers, rows):
         print("| " + " | ".join(s.rjust(widths[i]) for i, s in enumerate(c)) + " |")
 
 
-def check_correctness(device: str):
+def check_correctness(device: str, backends: list[str]):
     """Quick torch-reference correctness gate, run once before profiling.
 
     Validates every available backend (Triton, and Gluon on gfx950) with and
@@ -386,7 +340,6 @@ def check_correctness(device: str):
     indices, indptr, _ = _build_csr(num_queries, num_kv, topk, device)
     scale = 1.0 / (HEAD_DIM**0.5)
 
-    backends = ["triton", "pa_prefill_sparse"] + (["gluon"] if HAS_GLUON else [])
     for backend in backends:
         for has_sink in (False, True):
             attn_sink = (
@@ -420,7 +373,7 @@ def check_correctness(device: str):
             )
 
 
-def _parse_args():
+def _parse_args(argv: list[str] | None = None):
     p = get_parser(kernel_name="Sparse Attention DSV4")
     p.add_argument(
         "--shapes",
@@ -442,13 +395,30 @@ def _parse_args():
             "16384,8,65536,640",
         ],
     )
-    args = p.parse_args()
+    p.add_argument(
+        "--backends",
+        nargs="+",
+        choices=ALL_BACKENDS,
+        default=None,
+        help="Backends to correctness-check and time. Default: every backend "
+        "that is available (gluon only on gfx950).",
+    )
+    p.add_argument(
+        "--no-check",
+        action="store_true",
+        help="Skip the slow torch-reference correctness check.",
+    )
+    args = p.parse_args(argv)
     args.prefill_cfgs = [tuple(int(x) for x in s.split(",")) for s in args.prefill_cfgs]
+    if args.backends is None:
+        args.backends = DEFAULT_BACKENDS
+    if "gluon" in args.backends and not HAS_GLUON:
+        p.error("--backends gluon needs gfx950 and Triton >= 3.6")
     return args
 
 
-def main():
-    args = _parse_args()
+def main(argv: list[str] | None = None):
+    args = _parse_args(argv)
     device = "cuda"
     print(
         f"GPU: {torch.cuda.get_device_name(0)}  "
@@ -461,7 +431,8 @@ def main():
         else "Backends: Triton only (Gluon kernel unavailable)"
     )
     if args.shapes in ("all", "prefill"):
-        check_correctness(device)
+        if not args.no_check:
+            check_correctness(device, args.backends)
         run_prefill_bench(args, device)
 
 

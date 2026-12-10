@@ -131,6 +131,12 @@ from op_tests.op_benchmarks.triton.bench_pa_mqa_logits_mxfp4 import (
 )
 from op_tests.op_benchmarks.triton.bench_rmsnorm import main as bench_rmsnorm_main
 from op_tests.op_benchmarks.triton.bench_rope import main as bench_rope_main
+from op_tests.op_benchmarks.triton.bench_sparse_attention_dsv4 import (
+    HEAD_DIM as SPARSE_PREFILL_HEAD_DIM,
+)
+from op_tests.op_benchmarks.triton.bench_sparse_attention_dsv4 import (
+    main as bench_sparse_attention_dsv4_main,
+)
 from op_tests.op_benchmarks.triton.bench_topk import main as bench_topk_main
 from op_tests.op_benchmarks.triton.bench_unified_attention import DEFAULT_BLOCK_SIZE
 from op_tests.op_benchmarks.triton.bench_unified_attention import (
@@ -177,6 +183,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "gated_delta_net_prefill": bench_fused_gdn_prefill_main,
     "gated_delta_net_decode": bench_fused_gdn_decode_main,
     "sparse_mqa": bench_pa_decode_sparse_main,
+    "sparse_mqa_prefill": bench_sparse_attention_dsv4_main,
     "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
     "unified_attention": bench_unified_attention_main,
     "kv_compressor": bench_fused_kv_compress_main,
@@ -889,6 +896,99 @@ class SparseMqaKernelHandler(KernelHandler):
         }
 
 
+class SparseMqaPrefillKernelHandler(KernelHandler):
+    """Handler for DeepSeek-V4 sparse MQA prefill (pa_prefill_sparse).
+
+    The bench runs M = batch_size x seq_len queries. Each query attends to the
+    window keys and to the compressed keys that the indexer selected. The
+    bench draws ragged key counts, from a quarter of the maximum to the maximum.
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hq"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        hkv = int(shape.get("hkv", 1))
+        dqk = int(shape["dqk"])
+        dv = int(shape.get("dv", dqk))
+        if hkv != 1 or dqk != SPARSE_PREFILL_HEAD_DIM or dv != dqk:
+            return (
+                f"the sparse prefill bench needs hkv=1 and dqk=dv="
+                f"{SPARSE_PREFILL_HEAD_DIM}; this shape has hkv={hkv}, "
+                f"dqk={dqk}, dv={dv}"
+            )
+        return None
+
+    def _dims(self) -> tuple[int, int, int]:
+        """Return the number of queries, KV rows and the maximum keys per query."""
+        shape = self._shape
+        window = min(self._seq_len, int(shape["kv_len"]))
+        extra = 0
+        pool = self._M
+        if "compress_ratio" in shape:
+            ratio = int(shape["compress_ratio"])
+            extra = self._seq_len // ratio
+            # extra_len, if set, is the top-k cap.
+            if "extra_len" in shape:
+                extra = min(extra, int(shape["extra_len"]))
+            pool += self._M // ratio
+        return self._M, pool, window + extra
+
+    def iteration_unsupported_reason(self) -> str | None:
+        if self._dims()[2] < 1:
+            return "the shape selects no keys"
+        return None
+
+    def build_args(self) -> str:
+        queries, pool, topk = self._dims()
+        return (
+            "--shapes prefill --no-check --backends pa_prefill_sparse "
+            f"--prefill_cfgs {queries},{self._shape['hq']},{pool},{topk}"
+        )
+
+    def parse_stdout(self, stdout: str) -> float:
+        # The last table row holds the run: | Q | H | Kv | topk | ... |
+        rows = [
+            [cell.strip() for cell in line.strip().strip("|").split("|")]
+            for line in stdout.splitlines()
+            if line.lstrip().startswith("|")
+        ]
+        header = next((r for r in rows if r and r[0] == "Q"), None)
+        if header is None or len(rows) < 3:
+            raise ValueError(f"Unexpected sparse prefill bench output: {stdout!r}")
+        column = {
+            "time": "pa_prefill_sparse ms",
+            "throughput": "pa_prefill_sparse TFLOPS",
+            "bandwidth": "pa_prefill_sparse GB/s",
+        }[self._metric]
+        value = rows[-1][header.index(column)]
+        if re.search(r"\b(nan|inf)\b", value, re.IGNORECASE):
+            raise ValueError(f"Invalid sparse prefill bench value: {value!r}")
+        return float(value)
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        queries, pool, topk = self._dims()
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "hq": shape["hq"],
+            "dqk": shape["dqk"],
+            "compress_ratio": shape.get("compress_ratio"),
+            "kv_len": shape["kv_len"],
+            "extra_len": shape.get("extra_len"),
+            "topk": topk,
+            self._metric: bench_result,
+        }
+
+
 class TopkKernelHandler(KernelHandler):
     """Handler for the top-k of the DeepSeek-V4 indexer (bench_topk.py).
 
@@ -1542,6 +1642,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "attn_res", AttnResKernelHandler),
     (lambda k: k.startswith("gated_delta_net_"), GatedDeltaNetKernelHandler),
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
+    (lambda k: k == "sparse_mqa_prefill", SparseMqaPrefillKernelHandler),
     (lambda k: k == "fused_clamp_act_mul", FusedClampActMulKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),
 ]
