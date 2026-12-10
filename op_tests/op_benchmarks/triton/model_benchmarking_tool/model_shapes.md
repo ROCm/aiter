@@ -66,6 +66,21 @@ DeepSeek-V4's grouped low-rank output projection (`wo_a`) is listed under
 The tool skips a `moe_op_gemm_a4w4` or `moe_op_gemm_a8w4` shape that needs
 more device memory than the GPU has. Use a larger `--TP` for such shapes.
 
+Known issue: on gfx950, `moe_op_gemm_a4w4` for DeepSeek-V4.1-Flash at TP 8 and
+M = 4096 stops the process with a GPU memory access fault. This is the default
+run of `bench_models.py` (batch 1, seq 4096, TP 8). The fault is in the first
+GEMM kernel (`_moe_gemm_a4w4`, `BLOCK_M=64`, `BLOCK_N=512`), not in the tool.
+The same shape passes at M = 128, 256, 512, 1024 and 32768. DeepSeek-V4-Flash
+and DeepSeek-V4-Pro pass at M = 4096. Kimi-K3 was not run at M = 4096.
+
+A GPU fault ends the whole `bench_models.py` process. The tool writes the CSV
+only after every kernel has run, so a fault loses all results of that run.
+Until the kernel is fixed, exclude it, for example
+`--kernel '^(?!moe_op_gemm_a4w4$)'`, and run it alone with a different
+`--model`, `--TP` or `--seq_len` (M = `batch_size` x `seq_len`) to see which
+shapes pass. For a long sweep, split the run by `--model` or `--kernel` and
+use a separate `--output_file` for each part.
+
 ### RMSNorm (`rmsnorm`)
 
 | Field | Type | Description |
@@ -158,7 +173,9 @@ skips shapes with `hkv` other than 1 or `dv` other than `dqk`.
 For DeepSeek-V4, `kv_len` is the 128-key sliding window. CSA layers
 use `compress_ratio` 4 and `extra_len` set to the indexer top-k
 (`index_topk` in the model config). HCA layers use `compress_ratio` 128
-and read all compressed keys.
+and read all compressed keys. DeepSeek-V4.1 layers use `compress_ratio` 2 or
+1 with top-k 512. V4.1 stores compressed keys as FP4, but the bench reads
+FP8 keys. Treat the V4.1 results as a stand-in.
 
 ### Manifold-constrained hyper-connections (`mhc`)
 
