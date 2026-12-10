@@ -1192,6 +1192,39 @@ def test_aot_fp8_mfma_is_requestable_but_not_prebuilt():
     assert all(j["kv"] == "fp8_mfma" for j in mfma)
 
 
+def test_aot_shape_models_the_compute_mode_apart_from_the_cache_dtype():
+    """``fp8_mfma`` is the FP8 cache plus a compute mode, not a third cache
+    dtype: the replay picks its tensors from the dtype and the flag from the
+    mode."""
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    assert aot._KV_MODES["bf16"] == ("bf16", False)
+    assert aot._KV_MODES["fp8"] == ("fp8", False)
+    assert aot._KV_MODES["fp8_mfma"] == ("fp8", True)
+    # Both FP8 spellings build from the same cache dtype.
+    assert aot._KV_MODES["fp8_mfma"][0] == aot._KV_MODES["fp8"][0]
+
+
+def test_aot_shape_declines_surplus_fields_and_unreachable_modes():
+    """A shape string that cannot mean what it says is refused rather than
+    trimmed: the mode only reaches a kernel through the optimized varlen route,
+    so asking for it on a page or geometry that cannot select that route would
+    build the ordinary kernel under an opt-in name."""
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    with pytest.raises(ValueError, match="fields"):
+        aot.parse_shape("128:1:0:none:fp8:extra")
+    with pytest.raises(ValueError, match="optimized varlen route"):
+        aot.parse_shape("64:1:0:none:fp8_mfma")
+    with pytest.raises(ValueError, match="optimized varlen route"):
+        aot.parse_shape("128:2:0:none:fp8_mfma")
+    with pytest.raises(ValueError, match="optimized varlen route"):
+        aot.parse_shape("128:1:127:f32:fp8_mfma")
+    # The reachable one still parses, and page 64 is fine without the mode.
+    assert aot.parse_shape("128:1:0:none:fp8_mfma")[4] == "fp8_mfma"
+    assert aot.parse_shape("64:1:0:none:fp8")[4] == "fp8"
+
+
 @pytest.mark.parametrize("ambient", [None, "0", "1"])
 def test_aot_pins_the_fp8_mfma_flag_to_each_job(monkeypatch, ambient):
     """A replay runs at its job's precision whatever the process inherited, and

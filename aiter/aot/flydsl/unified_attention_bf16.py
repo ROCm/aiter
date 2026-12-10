@@ -49,20 +49,32 @@ SCAN_ARCHS = ("gfx950",)
 _CU_NUMS = (128, 256)
 _HEAD_DIM, _VALUE_DIM, _GQA = 192, 128, 16
 _SINK_DTYPES = ("f32", "bf16", "f16")
-_KV_DTYPES = ("bf16", "fp8", "fp8_mfma")
-# "fp8_mfma" builds the AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA variant, which is a
-# distinct kernel. It is experimental (its E4M3 P drops a row's tail; see the
-# route module), and opt-in at run time, so it is not prebuilt by default:
-# a deployment that sets the flag must ask for it with ``--shape ...:fp8_mfma``,
-# or its first launch compiles.
-_DEFAULT_KV_DTYPES = ("bf16", "fp8")
+# A shape's ``kv`` field names a cache dtype and a compute mode together, which
+# is how a deployment asks for them, but they are two separate things: there is
+# no third cache dtype. "fp8_mfma" is the FP8 cache plus the opt-in E4M3-MFMA
+# compute mode, which is a distinct kernel, experimental (its E4M3 P drops a
+# row's tail; see the route module) and opt-in at run time. It is therefore not
+# prebuilt by default: a deployment that exports the flag must ask for it with
+# ``--shape ...:fp8_mfma``, or its first launch compiles.
+_KV_MODES = {
+    # spelling: (cache dtype, native E4M3 QK and PV)
+    "bf16": ("bf16", False),
+    "fp8": ("fp8", False),
+    "fp8_mfma": ("fp8", True),
+}
+_KV_SPELLINGS = tuple(_KV_MODES)
+_DEFAULT_KV_SPELLINGS = ("bf16", "fp8")
+# The compute mode only reaches a kernel through the optimized varlen route, so
+# a shape that cannot select that route cannot express it (see parse_shape).
+_NATIVE_FP8_PAGE = 128
+_NATIVE_FP8_KV_HEADS = 1
 _FP8_MFMA_ENV = "AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA"
 # Geometries to pre-compile, per model: (page size, KV heads per rank, left
 # window or 0 for full attention, sink dtype or None, KV cache dtype).
 DEFAULT_SHAPES = {
     "mimo_v2": [
         (page, 1, window, sink, kv)
-        for kv in _DEFAULT_KV_DTYPES
+        for kv in _DEFAULT_KV_SPELLINGS
         for page in (64, 128)
         for window, sink in ((0, None), (127, "f32"))
     ],
@@ -199,14 +211,34 @@ def parse_shape(spec: str) -> tuple[int, int, int, str | None, str]:
     """``"page:kv_heads[:window[:sink[:kv]]]"`` -> ``(page, kv_heads, window,
     sink, kv)``, ``kv`` "bf16" (default), "fp8" or "fp8_mfma"."""
     parts = spec.strip().split(":")
+    if not 2 <= len(parts) <= 5:
+        # Declining a surplus field rather than dropping it: a sixth field is a
+        # misunderstanding of the format, and silently building the shape the
+        # caller did not ask for is worse than refusing.
+        raise ValueError(
+            f"shape takes page:kv_heads[:window[:sink[:kv]]], got {len(parts)} "
+            f"fields in {spec!r}"
+        )
     page, kv_heads = int(parts[0]), int(parts[1])
     window = int(parts[2]) if len(parts) > 2 else 0
     sink = parts[3] if len(parts) > 3 and parts[3] not in ("", "none") else None
     kv = parts[4] if len(parts) > 4 else "bf16"
     if sink is not None and sink not in _SINK_DTYPES:
         raise ValueError(f"sink dtype must be one of {_SINK_DTYPES}, got {sink!r}")
-    if kv not in _KV_DTYPES:
-        raise ValueError(f"KV dtype must be one of {_KV_DTYPES}, got {kv!r}")
+    if kv not in _KV_MODES:
+        raise ValueError(f"KV mode must be one of {_KV_SPELLINGS}, got {kv!r}")
+    if _KV_MODES[kv][1] and (
+        page != _NATIVE_FP8_PAGE or kv_heads != _NATIVE_FP8_KV_HEADS or window
+    ):
+        # The flag would be set for a replay that cannot reach the optimized
+        # route, so the job would build the ordinary kernel under an opt-in name
+        # and ship nothing extra. Refusing says so instead of pretending.
+        raise ValueError(
+            f"{kv!r} needs the optimized varlen route: page "
+            f"{_NATIVE_FP8_PAGE}, {_NATIVE_FP8_KV_HEADS} KV head and full "
+            f"attention, got page {page}, {kv_heads} KV heads and "
+            f"{f'window {window}' if window else 'full attention'}"
+        )
     return page, kv_heads, window, sink, kv
 
 
@@ -322,11 +354,11 @@ def replay(job: dict) -> None:
             }[job["sink"]],
         )
     window = job["window"]
-    kv = job.get("kv", "bf16")
+    cache_dtype, native_fp8 = _KV_MODES[job.get("kv", "bf16")]
     kv_dtype, descale = torch.bfloat16, None
-    if kv != "bf16":
+    if cache_dtype == "fp8":
         kv_dtype, descale = torch.float8_e4m3fn, empty(1, dtype=torch.float32)
-    with _fp8_mfma_env(kv == "fp8_mfma"):
+    with _fp8_mfma_env(native_fp8):
         unified_attention_bf16.unified_attention_flydsl(
             empty(num_tokens, heads, _HEAD_DIM),
             empty(pages + 1, page, kv_heads, _HEAD_DIM, dtype=kv_dtype),
@@ -391,7 +423,9 @@ def configure(parser: argparse.ArgumentParser) -> None:
         "--shape",
         action="append",
         default=[],
-        help="page:kv_heads[:window[:sink[:kv]]] (kv bf16, fp8 or fp8_mfma), "
+        help="page:kv_heads[:window[:sink[:kv]]]; kv is a cache dtype and "
+        "compute mode together, one of bf16, fp8 or fp8_mfma (FP8 cache, "
+        "native E4M3 MFMAs, optimized varlen route only); "
         "repeatable; replaces DEFAULT_SHAPES",
     )
     parser.add_argument(

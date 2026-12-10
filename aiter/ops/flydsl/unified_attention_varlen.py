@@ -2137,8 +2137,6 @@ def workspace_requirements(num_tokens: int, num_seqs: int, num_cu: int):
 
 def run(
     q,
-    k,
-    v,
     out,
     cu_seqlens_q,
     seqused_k,
@@ -2147,19 +2145,19 @@ def run(
     workspace,
     num_cu,
     spec,
-    kv_args,
+    kv,
+    page_size,
     fp8_mfma=False,
 ):
     """Launch the specialization on caller-owned, graph-stable workspace.
 
-    ``spec`` is this call's non-None ``workspace_requirements``; the router
-    has checked dtypes, layouts and the page-128 / one-KV-head geometry.
-    ``kv_args`` is the router's ``(kv_dtype, k, v, k_scale, v_scale)`` launch
-    arguments. ``fp8_mfma`` (FP8 KV only) selects compile_tile_kernel's
-    E4M3-MFMA variant.
+    ``spec`` is this call's non-None ``workspace_requirements`` and ``page_size``
+    the page the router validated; between them and ``kv`` the K and V tensors
+    themselves are not needed here. ``kv`` is the router's ``_KVLaunch``: the
+    compile-time KV dtype and the four device operands. ``fp8_mfma`` (FP8 KV
+    only) selects compile_tile_kernel's E4M3-MFMA variant.
     """
-    kv_dtype, k_arg, v_arg, k_scale, v_scale = kv_args
-    if k.shape[2] != 1 or q.shape[1] != _GQA:
+    if q.shape[1] != _GQA:
         raise RuntimeError("the optimized varlen kernel takes one KV head")
     need, pseudo, capacity, tail_lo = spec
     for name, (size, dtype) in need.items():
@@ -2212,17 +2210,17 @@ def run(
     )
     _run_compiled(
         compile_tile_kernel.lazy(
-            k.shape[1],
+            page_size,
             float(softmax_scale),
-            kv_dtype=kv_dtype,
-            fp8_mfma=fp8_mfma and kv_dtype == "fp8",
+            kv_dtype=kv.kv_dtype,
+            fp8_mfma=fp8_mfma and kv.kv_dtype == "fp8",
         ),
         ptr_arg(pmax, fx.Float32),
         ptr_arg(psum, fx.Float32),
         flyc.from_c_void_p(fx.Float32, pout_addr),
         ptr_arg(q, fx.BFloat16),
-        k_arg,
-        v_arg,
+        kv.k,
+        kv.v,
         ptr_arg(block_table, fx.Int32),
         ptr_arg(out, fx.BFloat16),
         int(block_table.shape[1]),
@@ -2234,8 +2232,8 @@ def run(
         ptr_arg(reduce_info, fx.Int32),
         ptr_arg(ticket, fx.Int32),
         min(capacity, num_cu),
-        k_scale,
-        v_scale,
+        kv.k_scale,
+        kv.v_scale,
         stream,
     )
     # Rows of the split blocks (at or past tail_lo) in out.

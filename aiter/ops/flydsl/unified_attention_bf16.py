@@ -103,6 +103,7 @@ from __future__ import annotations
 
 import functools
 import os
+import typing
 
 import torch
 from torch._subclasses.fake_tensor import is_fake
@@ -624,6 +625,19 @@ def _partial_need(num_kv_heads, capacity, rows):
     }
 
 
+class _KVLaunch(typing.NamedTuple):
+    """The KV half of a kernel launch: the compile-time ``kv_dtype`` and the four
+    device operands that go with it. Every launcher takes the same five, so they
+    travel as one value instead of four parallel positional arguments, and a
+    callee reads them by name rather than by position."""
+
+    kv_dtype: str
+    k: object
+    v: object
+    k_scale: object
+    v_scale: object
+
+
 def _kv_launch_args(k, v, k_descale, v_descale):
     """The ping-pong kernel's ``kv_dtype`` and its K, V, K-scale and V-scale
     launch arguments. FP8 without a descale reads a unit scale."""
@@ -635,14 +649,16 @@ def _kv_launch_args(k, v, k_descale, v_descale):
     kv_dtype = _KV_DTYPES[k.dtype]
     if kv_dtype == "bf16":
         null = flyc.from_c_void_p(fx.Float32, 0)
-        return kv_dtype, ptr_arg(k, fx.BFloat16), ptr_arg(v, fx.BFloat16), null, null
+        return _KVLaunch(
+            kv_dtype, ptr_arg(k, fx.BFloat16), ptr_arg(v, fx.BFloat16), null, null
+        )
     from .pa_decode import _constant_scale
 
     scales = (
         ptr_arg(_constant_scale(k.device, 1.0) if s is None else s, fx.Float32)
         for s in (k_descale, v_descale)
     )
-    return kv_dtype, ptr_arg(k, fx.Int8), ptr_arg(v, fx.Int8), *scales
+    return _KVLaunch(kv_dtype, ptr_arg(k, fx.Int8), ptr_arg(v, fx.Int8), *scales)
 
 
 def _canonical_out(q, out):
@@ -715,8 +731,6 @@ def _unified_attention_varlen_optimized(
             workspace["captured"] = True
         return unified_attention_varlen.run(
             q,
-            k,
-            v,
             out,
             cu_seqlens_q,
             seqused_k,
@@ -726,6 +740,8 @@ def _unified_attention_varlen_optimized(
             num_cu,
             spec,
             _kv_launch_args(k, v, k_descale, v_descale),
+            # Validated by _varlen_optimized_eligible.
+            int(k.shape[1]),
             fp8_mfma=_fp8_mfma_enabled(),
         )
 
