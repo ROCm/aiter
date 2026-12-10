@@ -40,24 +40,33 @@ from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
 
-_GLUON_FWD_CONFIG = {"BLOCK_M": 64, "BLOCK_N": 32, "num_warps": 4, "waves_per_eu": 4}
-
 
 def _use_gluon_fwd(q, k, v, config) -> bool:
     # gfx1250 always uses Gluon for supported inputs; AITER_HSTU_FWD_GLUON=0 opts out.
+    # No Gluon config is shipped for gfx1250-strict. data_ptr() cannot be traced, so
+    # compiled graphs use Triton.
     if config is not None or os.environ.get("AITER_HSTU_FWD_GLUON") == "0":
         return False
-    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+    if get_arch() != "gfx1250" or torch.compiler.is_compiling():
         return False
     dq, dv = q.shape[-1], v.shape[-1]
+    # TDM needs 16B-aligned K/V bases, row pitches and head pitches.
     return (
         q.dtype in (torch.bfloat16, torch.float16)
         and q.dtype == k.dtype == v.dtype
         and dq % 32 == 0
         and dv % 16 == 0
+        and dq <= 512
+        and dv <= 512
         and (dq & (dq - 1)) == 0
         and (dv & (dv - 1)) == 0
         and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+        and all(
+            t.data_ptr() % 16 == 0
+            and (t.stride(0) * t.element_size()) % 16 == 0
+            and (t.stride(1) * t.element_size()) % 16 == 0
+            for t in (k, v)
+        )
     )
 
 
@@ -155,10 +164,11 @@ def triton_hstu_attention_fwd(
 
     if _use_gluon_fwd(q, k, v, config):
         from aiter.ops.triton._gluon_kernels.gfx1250.attention.hstu_attention import (
+            _get_gluon_fwd_config,
             _hstu_attn_fwd_gluon,
         )
 
-        cfg = _GLUON_FWD_CONFIG
+        cfg = _get_gluon_fwd_config()
         _hstu_attn_fwd_gluon[(triton.cdiv(N, cfg["BLOCK_M"]), Z * H)](
             Q=q,
             K=k,

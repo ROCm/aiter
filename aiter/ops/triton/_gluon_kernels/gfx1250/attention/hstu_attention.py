@@ -12,7 +12,31 @@ the next sequence of the jagged batch.
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+
 _LOG2E = gl.constexpr(1.4426950408889634)
+
+_hstu_attn_fwd_gluon_repr = make_kernel_repr(
+    "_hstu_attn_fwd_gluon",
+    [
+        "CAUSAL",
+        "HAS_MULTIPLE_TARGETS",
+        "HAS_CONTEXTUAL_SEQ_LEN",
+        "HAS_MAX_ATTN_LEN",
+        "HAS_SORT_BY_LENGTH_INDICES",
+        "BLOCK_D_Q",
+        "BLOCK_D_V",
+        "BLOCK_M",
+        "BLOCK_N",
+        "num_warps",
+    ],
+)
+
+
+def _get_gluon_fwd_config() -> dict:
+    cfg_dir = resolve_config_dir("attention", "HSTU_ATTN_FWD", backend="gluon")
+    return dict(load_config_json(f"{cfg_dir}/DEFAULT.json")["any"])
 
 
 @gluon.jit
@@ -96,7 +120,7 @@ def _hstu_block(
     return gl.amd.gfx1250.wmma(p, v, acc)
 
 
-@gluon.jit
+@gluon.jit(repr=_hstu_attn_fwd_gluon_repr)
 def _hstu_attn_fwd_gluon(
     Q,
     K,
