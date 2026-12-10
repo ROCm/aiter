@@ -30,6 +30,12 @@ cannot be validated there.
     python tests/moe_dispatch/gpu_differential.py --path a8w8_pt
     python tests/moe_dispatch/gpu_differential.py --path a16w16 --synth-table
 
+`--path comm_fused` runs the TP8 tests/moe_dispatch/comm_fused_differential.py instead;
+`--path grouped_gfx1250` the GPU test of tests/test_moev2_grouped_gfx1250.py (gfx1250);
+`--path mega_moe_gfx1250` has none yet (multi-GPU gfx1250) and fails;
+`--path mega_moe_v2` the EP8 tests/moe_dispatch/mega_moe_v2_differential.py;
+`--path mega_moe_tp` the TP4 tests/moe_dispatch/mega_moe_tp_differential.py.
+
 Shipped tables have per-tensor rows for gfx942 only (and bf16 rows for gfx942 and a few
 gfx950 shapes). `--synth-table` adds the path's gfx942 CK rows, copied to the running
 arch, to the arch's own rows in a temporary AITER_CONFIG_FMOE, so the tuned CK branch
@@ -1168,6 +1174,36 @@ def main(argv=None):
     front = [str(_HERE.parent), str(_HERE.parents[1])]
     sys.path[:] = front + [p for p in sys.path if p not in front]
     os.environ.setdefault("AITER_MOEV2_CALL_CACHE", "check")
+    if args.path == "comm_fused":
+        from moe_dispatch import comm_fused_differential
+
+        return comm_fused_differential.main()
+    if args.path == "mega_moe_gfx1250":
+        print(
+            "mega_moe_gfx1250: no multi-GPU gfx1250 differential yet; the CPU gate is "
+            "tests/test_moev2_mega_moe_gfx1250.py"
+        )
+        return 1
+    if args.path == "mega_moe_v2":
+        sys.path.insert(0, str(_HERE.parent))
+        from moe_dispatch import mega_moe_v2_differential
+
+        return mega_moe_v2_differential.main()
+    if args.path == "mega_moe_tp":
+        sys.path.insert(0, str(_HERE.parent))
+        from moe_dispatch import mega_moe_tp_differential
+
+        return mega_moe_tp_differential.main()
+    if args.path == "grouped_gfx1250":
+        test = _HERE.parent / "test_moev2_grouped_gfx1250.py"
+        cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            f"{test}::test_gpu_outputs_match_legacy",
+        ]
+        return subprocess.run(cmd, cwd=_REPO, check=False).returncode
     if args.child or not args.synth_table:
         return _child(args)
 
