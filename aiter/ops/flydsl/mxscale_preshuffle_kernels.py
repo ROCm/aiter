@@ -17,7 +17,7 @@ Operand convention (the weight is preshuffled caller-side):
 
 ``run_gemm_a8w8_mxfp8_gfx950`` is the entry point that gemm_a8w8_mxfp8_bpreshuffle,
 gemm_a8w8_blockscale_bpreshuffle's "mxfp8" rows and the tuner share: raw scales,
-a tuned kernelName (mxpsh or 8-wave) or the heuristic.
+a tuned kernelName (mxpsh, 8-wave, 4-wave or K-wave) or the heuristic.
 """
 
 from __future__ import annotations
@@ -45,11 +45,15 @@ _GFX950_CUS_PER_XCD = 32
 
 
 @functools.cache
-def _gemm_exe(fused):
+def _gemm_exe(fused, kernarg_preload=True):
     from .kernels.gemm.mxscale_preshuffle import launch_gemm, launch_gemm_fused
+    from .kernels.tensor_shim import set_kernarg_preload
 
     launcher = launch_gemm_fused if fused else launch_gemm
-    return flyc.jit(launcher.func)
+    exe = flyc.jit(launcher.func)
+    # kernarg preload: decode-size launches wait on their first kernarg s_load;
+    # a row named ``_npl`` runs without it (measured slower there)
+    return set_kernarg_preload(exe) if kernarg_preload else exe
 
 
 @functools.cache
@@ -59,18 +63,22 @@ def _reduce_exe():
 
     # flyc.jit(.func) starts with empty compile_hints, so the hint on
     # launch_splitk_reduce itself never reaches this reduction.
-    return set_slp_vectorize_once_used(flyc.jit(launch_splitk_reduce.func), False)
+    from .kernels.tensor_shim import set_kernarg_preload
+
+    return set_kernarg_preload(
+        set_slp_vectorize_once_used(flyc.jit(launch_splitk_reduce.func), False)
+    )
 
 
 @functools.cache
-def _bound_gemm_exe(fused: bool, constexprs: tuple):
-    """``_gemm_exe(fused)`` with its Constexpr tail bound.
+def _bound_gemm_exe(fused: bool, constexprs: tuple, kernarg_preload: bool = True):
+    """``_gemm_exe(fused, kernarg_preload)`` with its Constexpr tail bound.
 
     The bound launcher takes only the runtime arguments, which is all an
     exported launcher can take. The call inlines while tracing, and the
     launcher keeps ``_gemm_exe``'s compile hints, so it compiles the same kernel.
     """
-    exe = _gemm_exe(fused)
+    exe = _gemm_exe(fused, kernarg_preload)
     if fused:
 
         @flyc.jit
@@ -131,14 +139,14 @@ def _bound_gemm_exe(fused: bool, constexprs: tuple):
 
 @aot_factory("mxscale_preshuffle_gemm")
 @functools.cache
-def _gemm_launcher(constexprs: tuple):
-    return _bound_gemm_exe(False, constexprs)
+def _gemm_launcher(constexprs: tuple, kernarg_preload: bool = True):
+    return _bound_gemm_exe(False, constexprs, kernarg_preload)
 
 
 @aot_factory("mxscale_preshuffle_gemm_fused")
 @functools.cache
-def _gemm_fused_launcher(constexprs: tuple):
-    return _bound_gemm_exe(True, constexprs)
+def _gemm_fused_launcher(constexprs: tuple, kernarg_preload: bool = True):
+    return _bound_gemm_exe(True, constexprs, kernarg_preload)
 
 
 @aot_factory("mxscale_preshuffle_splitk_reduce")
@@ -244,11 +252,15 @@ def flydsl_mxscale_preshuffle_gemm(
     b_nt: bool = False,
     b_ahead: bool = False,
     l2_reduce: bool | None = None,
+    scale_prefetch: bool = False,
+    kernarg_preload: bool = True,
     launch_record: list | None = None,
 ) -> torch.Tensor:
     """Run the gfx950 MXFP4/6/8 preshuffle GEMM. a8w8 = a_dtype="fp8", b_dtype="fp8".
 
     A is [M, K]; N is taken from Out ([M, N]); K from A. Returns Out.
+    ``kernarg_preload=False`` (a ``_npl`` row) compiles the GEMM kernel without
+    kernarg preload; the split-K reduce keeps it.
 
     ``launch_record``: a list that receives the launch handle when this call
     is a single launch whose kernel does not depend on M (no split-K, no
@@ -427,9 +439,15 @@ def flydsl_mxscale_preshuffle_gemm(
             "b_nt streams the prefetch pipeline's B, or the B of an fp4 / fp4 "
             "GEMM with mfma_tile scales and no split-K"
         )
-    pf_tail = (depth, bool(b_nt)) if depth > 1 or plain_nt else ()
+    if scale_prefetch and depth < 2:
+        raise ValueError("scale_prefetch (_sp) is a prefetch pipeline option")
+    # scale_prefetch rides after l2_reduce; left off, the tail (and so the
+    # compile key) stays what it was before the option existed
+    sp_tail = (False, True) if scale_prefetch else ()
+    pf_tail = (depth, bool(b_nt), *sp_tail) if depth > 1 or plain_nt else ()
     # _la: the plain MXFP4 loop with B and the scales one K tile ahead
-    # (launch_gemm's last Constexpr, after prefetch = 1, b_nt, l2_reduce).
+    # (launch_gemm's last Constexpr, after prefetch = 1, b_nt, l2_reduce and
+    # scale_prefetch).
     if b_ahead:
         if not (
             (a_dtype, b_dtype) == ("fp4", "fp4")
@@ -443,7 +461,7 @@ def flydsl_mxscale_preshuffle_gemm(
                 "b_ahead loads B one K tile ahead in the plain loop of an fp4 / "
                 "fp4 GEMM with mfma_tile 1x32 scales, tile_k 256 and no split-K"
             )
-        pf_tail = (1, bool(b_nt), False, True)
+        pf_tail = (1, bool(b_nt), False, False, True)
     # Build each runtime pointer wrapper once per op.  The fused ABI carries two
     # additional pointer slots; re-wrapping Out (or the split workspace) for
     # those aliases measurably increases launch gaps on very short decode GEMMs.
@@ -455,7 +473,7 @@ def flydsl_mxscale_preshuffle_gemm(
 
     if split_k == 1:
         constexprs = (*spec, False, *pf_tail)
-        launcher = _gemm_launcher.lazy(constexprs)
+        launcher = _gemm_launcher.lazy(constexprs, kernarg_preload)
         if launch_record is not None and int(tile_m) != 16 and depth == 1:
             launch_record.append(launcher)
         _run_compiled(
@@ -497,10 +515,13 @@ def flydsl_mxscale_preshuffle_gemm(
 
         if l2_reduce is None:
             l2_reduce = -(-num_tiles // 8) * split_k <= _GFX950_CUS_PER_XCD
-        fused_tail = (depth, bool(b_nt), True) if fused_f32 and l2_reduce else pf_tail
+        if fused_f32 and l2_reduce:
+            fused_tail = (depth, bool(b_nt), True, *sp_tail[1:])
+        else:
+            fused_tail = pf_tail
         constexprs = (*spec, fused_f32, *fused_tail)
         _run_compiled(
-            _gemm_fused_launcher.lazy(constexprs),
+            _gemm_fused_launcher.lazy(constexprs, kernarg_preload),
             ptr_arg(workspace),
             a_ptr,
             b_ptr,
@@ -522,7 +543,7 @@ def flydsl_mxscale_preshuffle_gemm(
     tmp_ptr = ptr_arg(tmp)
     constexprs = (*spec, False, *pf_tail)
     _run_compiled(
-        _gemm_launcher.lazy(constexprs),
+        _gemm_launcher.lazy(constexprs, kernarg_preload),
         tmp_ptr,
         a_ptr,
         b_ptr,
@@ -635,11 +656,12 @@ def run_gemm_a8w8_mxfp8_gfx950(
     padding): the kernel stages them through LDS itself. w_scale is
     [N, K // 32] for a 1x32 ``w_scale_block`` or [N // 32, K // 32] for 32x32;
     None reads the block off its shape. ``kernel_name`` is a tuned
-    row's mxpsh, 8-wave or 4-wave kernelName, else the heuristic picks an mxpsh tile.
+    row's mxpsh, 8-wave, 4-wave or K-wave kernelName, else the heuristic picks an mxpsh tile.
     """
     from ..gemm_op_common import mxscale_w_scale_block
     from .gemm_a8w8_mxfp8_4wave import NAME_PREFIX as MXFP8_4WAVE_PREFIX
     from .gemm_a8w8_mxfp8_8wave import NAME_PREFIX as MXFP8_8WAVE_PREFIX
+    from .gemm_a8w8_mxfp8_kwave import NAME_PREFIX as MXFP8_KWAVE_PREFIX
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import parse_kernel_name
 
     if w_scale_block is None:
@@ -654,7 +676,27 @@ def run_gemm_a8w8_mxfp8_gfx950(
         )
 
     warn_untuned = False
-    if kernel_name is not None and kernel_name.startswith(f"{MXFP8_4WAVE_PREFIX}_"):
+    if kernel_name is not None and kernel_name.startswith(f"{MXFP8_KWAVE_PREFIX}_"):
+        from .gemm_a8w8_mxfp8_kwave import kwave_plan, run_gemm_a8w8_mxfp8_kwave
+
+        # The K-wave kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M lookup
+        # can hand its row to an M it does not take: that call runs the heuristic tile.
+        # The (name, shape) check is cached, and the entry does not repeat it.
+        plan = kwave_plan(
+            kernel_name,
+            w_scale_block,
+            XQ.shape,
+            WQ.shape,
+            x_scale.shape,
+            w_scale.shape,
+            (XQ.dtype, WQ.dtype, x_scale.dtype, w_scale.dtype),
+        )
+        if plan is not None and Out.dtype == torch.bfloat16:
+            return run_gemm_a8w8_mxfp8_kwave(
+                XQ, WQ, x_scale, w_scale, Out, plan, w_scale_block
+            )
+        kernel_name = None
+    elif kernel_name is not None and kernel_name.startswith(f"{MXFP8_4WAVE_PREFIX}_"):
         from .gemm_a8w8_mxfp8_4wave import fits_shape as fits_4wave
 
         # A padded-M lookup can hand a row to an M the kernel does not take (32-bit
@@ -729,6 +771,8 @@ def run_gemm_a8w8_mxfp8_gfx950(
         prefetch=p["prefetch"],
         b_nt=p["b_nt"],
         b_ahead=p["b_ahead"],
+        scale_prefetch=p["scale_prefetch"],
+        kernarg_preload=p["kernarg_preload"],
         **dict(scales),
     )
 

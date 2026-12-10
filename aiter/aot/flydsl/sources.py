@@ -212,6 +212,10 @@ AOT_CACHES = {
             "../../utility/mx_types.py",
         ),
     },
+    "gemm_a8w8_mxfp8_kwave": {
+        # the MFMA / operand helpers come from the QKV front chain
+        "sources": ("kernels/mxfp8_gemm_kwave_decode.py", *_QKV_FRONT),
+    },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
         "sources": ("kernels/gemm_a16w16_ring_gfx950.py",),
@@ -265,6 +269,7 @@ AOT_CACHES = {
     "gemm_a16w16_tdm_gfx1250": {
         "sources": (
             "kernels/gemm_a16w16_tdm_gfx1250.py",
+            "kernels/act.py",
             "kernels/gemm_a16w16_gfx950_utils.py",
             "kernels/gemm_a16w16_kernel_gfx1250.py",
             "kernels/communication_ops_utils.py",

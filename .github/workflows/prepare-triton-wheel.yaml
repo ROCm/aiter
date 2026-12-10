@@ -36,7 +36,7 @@ jobs:
       cache_key: ${{ steps.triton_cache_key.outputs.cache_key }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Compute Triton wheel cache key
         id: triton_cache_key
@@ -72,7 +72,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -110,13 +110,13 @@ jobs:
       - name: Save Triton wheel cache
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true' && steps.download_triton_wheel.outputs.source == 'image'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: triton_wheels
           key: ${{ steps.triton_cache_key.outputs.cache_key }}
 
       - name: Upload Triton wheel artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.artifact-name }}
           path: triton_wheels/
