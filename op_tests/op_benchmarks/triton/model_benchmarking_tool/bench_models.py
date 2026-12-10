@@ -18,6 +18,27 @@ import pandas as pd
 import torch
 from triton.runtime.errors import OutOfResources
 
+# Import the constants from the submodule by its dotted path. Importing the module
+# object from the package (``from ...gated_delta_net import fused_gdn_prefill_qkvz``)
+# returns the function of the same name that the package ``__init__`` re-exports.
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
+    _HEAD_DIM as GDN_PREFILL_HEAD_DIM,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
+    _K_HEADS as GDN_PREFILL_K_HEADS,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
+    _MAX_BATCH as GDN_PREFILL_MAX_BATCH,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
+    _MAX_TOKENS as GDN_PREFILL_MAX_TOKENS,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
+    _MIN_TOKENS as GDN_PREFILL_MIN_TOKENS,
+)
+from aiter.ops.triton.gated_delta_net.fused_gdn_prefill_qkvz import (
+    _V_HEADS as GDN_PREFILL_V_HEADS,
+)
 from aiter.ops.triton.utils._triton import arch_info
 from op_tests.op_benchmarks.triton.bench_attn_res import main as bench_attn_res_main
 from op_tests.op_benchmarks.triton.bench_batched_gemm_a8w8 import (
@@ -34,6 +55,12 @@ from op_tests.op_benchmarks.triton.bench_chunk_kda import (
 )
 from op_tests.op_benchmarks.triton.bench_chunk_kda import (
     main as bench_chunk_kda_main,
+)
+from op_tests.op_benchmarks.triton.bench_fused_gdn_decode_qkvz import (
+    main as bench_fused_gdn_decode_main,
+)
+from op_tests.op_benchmarks.triton.bench_fused_gdn_prefill_qkvz import (
+    main as bench_fused_gdn_prefill_main,
 )
 from op_tests.op_benchmarks.triton.bench_gemm_a8w8_blockscale import (
     main as bench_gemm_a8w8_blockscale_main,
@@ -106,6 +133,8 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "kda_attention_prefill": bench_chunk_kda_main,
     "kda_attention_decode": bench_kda_main,
     "attn_res": bench_attn_res_main,
+    "gated_delta_net_prefill": bench_fused_gdn_prefill_main,
+    "gated_delta_net_decode": bench_fused_gdn_decode_main,
     "sparse_mqa": bench_pa_decode_sparse_main,
     "unified_attention": bench_unified_attention_main,
 }
@@ -127,7 +156,7 @@ MLA_METRIC_NOTE = "Note: MLA benchmark only reports time (ms)."
 
 # Decode kernels that use batch_size as token concurrency and take their
 # context or state size from the shape, so only the first seq_len runs.
-DECODE_ONLY_KERNELS = ("kda_attention_decode",)
+DECODE_ONLY_KERNELS = ("gated_delta_net_decode", "kda_attention_decode")
 
 # model_shapes.json model name -> bench_mla_decode.py --model value
 # (<family>-<size> from utils/model_configs.json). The MLA benchmark is skipped
@@ -847,6 +876,123 @@ class AttnResKernelHandler(KernelHandler):
         return row
 
 
+class GatedDeltaNetKernelHandler(KernelHandler):
+    """Handler for fused Qwen Gated DeltaNet prefill and decode benchmarks."""
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        result = []
+        for shape in shapes:
+            s = shape.copy()
+            self._shard_keys(s, ["hk"])
+            result.append(s)
+        return result
+
+    def unsupported_reason(self, shape: ShapeDict) -> str | None:
+        hk = int(shape["hk"])
+        hv = hk * int(shape.get("ratio", 2))
+        dqk = int(shape["dqk"])
+        dv = int(shape.get("dv", dqk))
+        if self._kernel == "gated_delta_net_decode":
+            if dv == dqk:
+                return None
+            return (
+                "the decode bench uses one head dimension for keys and values; "
+                f"this shape has dqk={dqk}, dv={dv}"
+            )
+        supported = (
+            GDN_PREFILL_K_HEADS,
+            GDN_PREFILL_V_HEADS,
+            GDN_PREFILL_HEAD_DIM,
+            GDN_PREFILL_HEAD_DIM,
+        )
+        if (hk, hv, dqk, dv) == supported:
+            return None
+        return (
+            "the fused prefill kernel supports only "
+            f"hk={supported[0]}, hv={supported[1]}, dqk=dv={supported[2]} per GPU; "
+            f"this shape has hk={hk}, hv={hv}, dqk={dqk}, dv={dv} at TP={self._tp}"
+        )
+
+    def iteration_unsupported_reason(self) -> str | None:
+        if self._kernel != "gated_delta_net_prefill":
+            return None
+        tokens = self._M
+        if (
+            GDN_PREFILL_MIN_TOKENS <= tokens <= GDN_PREFILL_MAX_TOKENS
+            and self._batch_size <= GDN_PREFILL_MAX_BATCH
+        ):
+            return None
+        return (
+            "the fused prefill kernel covers "
+            f"{GDN_PREFILL_MIN_TOKENS}-{GDN_PREFILL_MAX_TOKENS} tokens "
+            f"(batch_size x seq_len) and batch_size <= {GDN_PREFILL_MAX_BATCH}"
+        )
+
+    def build_args(self) -> str:
+        shape = self._shape
+        common = f"--num-k-heads {shape['hk']} --head-dim {shape['dqk']}"
+        if self._kernel == "gated_delta_net_prefill":
+            return f"--shapes {self._batch_size}x{self._seq_len} {common}"
+
+        args = (
+            f"--batch {self._batch_size} {common} "
+            f"--ratio {shape.get('ratio', 2)} "
+            f"--layout {shape.get('layout', 'flat')} "
+            f"--slots {shape.get('slots', 512)} "
+            f"--state-dtype {shape.get('state_dtype', 'fp32')}"
+        )
+        if not shape.get("fp8", False):
+            args += " --no-fp8"
+        return args
+
+    def parse_stdout(self, stdout: str) -> float:
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        is_prefill = self._kernel == "gated_delta_net_prefill"
+        if is_prefill and "(uncovered)" in lines[-1]:
+            raise ValueError(
+                "The fused prefill kernel has no tile for "
+                f"batch={self._batch_size}, tokens={self._M}. It covers "
+                f"{GDN_PREFILL_MIN_TOKENS}-{GDN_PREFILL_MAX_TOKENS} tokens "
+                f"and batch <= {GDN_PREFILL_MAX_BATCH}."
+            )
+        values = lines[-1].split()
+        # Prefill rows: batch, seqlen, tokens, tile, us, Mtok/s, TB/s, %peak.
+        # Decode rows: batch, us, GB moved, TB/s, %peak.
+        if len(values) != (8 if is_prefill else 5):
+            raise ValueError(f"Unexpected Gated DeltaNet bench output: {lines[-1]!r}")
+        try:
+            if self._metric == "time":
+                return float(values[-4]) * 1e-3  # us -> ms
+            return float(values[-2]) * 1e3  # TB/s -> GB/s
+        except (IndexError, ValueError) as error:
+            raise ValueError(
+                f"Unexpected Gated DeltaNet bench output: {lines[-1]!r}"
+            ) from error
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        ratio = int(shape.get("ratio", 2))
+        is_decode = self._kernel == "gated_delta_net_decode"
+        row: ResultRow = {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": 1 if is_decode else self._seq_len,
+            "hk": shape["hk"],
+            "hv": int(shape["hk"]) * ratio,
+            "dqk": shape["dqk"],
+            "dv": shape.get("dv", shape["dqk"]),
+        }
+        # The prefill kernel has one fixed (interleaved) QKVZ layout.
+        if is_decode:
+            row["layout"] = shape.get("layout", "flat")
+            row["state_dtype"] = shape.get("state_dtype", "fp32")
+            row["fp8"] = bool(shape.get("fp8", False))
+            row["slots"] = shape.get("slots", 512)
+        row[self._metric] = bench_result
+        return row
+
+
 class UnifiedAttnKernelHandler(KernelHandler):
     """Handler for unified attention benchmarks (bench_unified_attention.py)."""
 
@@ -916,6 +1062,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "mhc", MhcKernelHandler),
     (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
     (lambda k: k == "attn_res", AttnResKernelHandler),
+    (lambda k: k.startswith("gated_delta_net_"), GatedDeltaNetKernelHandler),
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),
 ]
@@ -1154,6 +1301,20 @@ def run_benchmarks(
                 )
                 continue
 
+            if kernel.startswith("gated_delta_net_"):
+                if arch_info.get_arch() != "gfx950":
+                    print(
+                        "Fused Gated DeltaNet is not supported on this device. "
+                        f"Skipping {kernel}."
+                    )
+                    continue
+                if metric == "throughput":
+                    print(
+                        f"Skipping {kernel}: TFLOPS throughput is not supported; "
+                        "use --metric time or bandwidth."
+                    )
+                    continue
+
             # MLA only reports time (ms)
             run_metric = "time" if kernel == "mla" else metric
 
@@ -1280,7 +1441,7 @@ def parse_args(
             "Metric to report (throughput=TFLOPS, bandwidth=GB/s, time=ms). Default: time. "
             "RoPE reports total flops (total floating-point operations) in a separate column (see note in output). "
             "MLA benchmark only reports time (ms). "
-            "mhc, attn_res and KDA skip throughput."
+            "mhc, attn_res, KDA and Gated DeltaNet skip throughput."
         ),
     )
     parser.add_argument(
