@@ -842,15 +842,21 @@ def launch_gemm_a8w8_256x256(
                     z = _pin(z, "acc", cf_i)
                 cf.store(z)
 
-        # A single tile zeroes its accumulators behind the prologue TDMs, while the
-        # TDM queue is full; left in place they land after the first-stage wait.
-        # On unpinned mx128 nb2 that splits the two prologue TDMs and stalls slot 1.
-        ZERO_IN_PROLOGUE = persistent_n_tiles == 1 and (mx32 or num_buffers > 2)
+        # A single mx32 tile zeroes its accumulators behind the prologue TDMs,
+        # while the TDM queue is full; left in place they land after the
+        # first-stage wait. Unpinned mx128 keeps zeroing before the prologue.
+        ZERO_IN_PROLOGUE = persistent_n_tiles == 1 and mx32
         if const_expr(not ZERO_IN_PROLOGUE):
             _zero_accs()
 
+        # 128x128 mx32 has only 4 WMMA slots per quadrant: pin accumulators
+        # only and leave A/B/scale registers to the allocator.
+        _PIN_AB_ACTIVE = const_expr(
+            _PIN_VGPR_ACTIVE and not (mx32 and tile_m == 128 and tile_n == 128)
+        )
+
         def _rmem(n, v, *, kind=None, slot=0):
-            if const_expr(_PIN_VGPR_ACTIVE and kind is not None):
+            if const_expr(_PIN_AB_ACTIVE and kind is not None):
                 v = _pin(v, kind, slot)
             t = fx.make_rmem_tensor(n, fx.Int32)
             t.store(v)
@@ -960,8 +966,10 @@ def launch_gemm_a8w8_256x256(
 
         DS_PER_FRAG = 4  # ds_load_b128 per 16-dword fragment
         # Mid/long-K mx32: ASM-style DS/WMMA sched hints (paired with VGPR pins).
-        # Short-K mx32 and unpinned mx128 keep plain `_quad`.
-        ASM_PIPE_ACTIVE = const_expr(mx32 and k_tiles_class > 0)
+        # Short-K mx32, mid-K 128-row mx32 tiles, and unpinned mx128 keep plain `_quad`.
+        ASM_PIPE_ACTIVE = const_expr(
+            mx32 and k_tiles_class > 0 and not (tile_m == 128 and k_tiles_class == 1)
+        )
         # Mid-K: consecutive DS parking + 1×b128 producers (best on 25600×6144).
         # One b128 per thunk needs the 16 MMA slots of a 4x4 quadrant.
         DENSE_MIDK = const_expr(
@@ -969,7 +977,7 @@ def launch_gemm_a8w8_256x256(
         )
         # Scale pin helps huge-N mid-K; global pin regresses short-K (~2×).
         PIN_SCALE_ACTIVE = const_expr(
-            _PIN_VGPR_ACTIVE and k_tiles_class == 1 and persistent_n_tiles > 1
+            _PIN_AB_ACTIVE and k_tiles_class == 1 and persistent_n_tiles > 1
         )
         # a4w4 WAR soft-pipe: non-mx short-K only (mx32 mid-K stays on `_quad`).
         WAR_SCHED = const_expr(
