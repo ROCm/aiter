@@ -113,6 +113,7 @@ from op_tests.op_benchmarks.triton.bench_pa_decode_sparse import (
 )
 from op_tests.op_benchmarks.triton.bench_rmsnorm import main as bench_rmsnorm_main
 from op_tests.op_benchmarks.triton.bench_rope import main as bench_rope_main
+from op_tests.op_benchmarks.triton.bench_topk import main as bench_topk_main
 from op_tests.op_benchmarks.triton.bench_unified_attention import DEFAULT_BLOCK_SIZE
 from op_tests.op_benchmarks.triton.bench_unified_attention import (
     main as bench_unified_attention_main,
@@ -158,6 +159,8 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "sparse_mqa": bench_pa_decode_sparse_main,
     "fused_clamp_act_mul": bench_fused_clamp_act_mul_main,
     "unified_attention": bench_unified_attention_main,
+    # Only the top-k of the scores of the compressed keys of the indexer.
+    "topk_indexer": bench_topk_main,
 }
 
 # Shape dicts from model_shapes.json (int, str values)
@@ -188,6 +191,7 @@ SPARSE_MQA_PROVIDERS: dict[str, str] = {
 KERNEL_METRICS: dict[str, tuple[str, ...]] = {
     "fused_clamp_act_mul": ("time", "bandwidth"),
     "fused_rms_gated_mxfp4_quant": ("time", "bandwidth"),
+    "topk_indexer": ("time",),
 }
 
 # These decode kernels use batch_size as token concurrency. They take the
@@ -841,6 +845,46 @@ class SparseMqaKernelHandler(KernelHandler):
         }
 
 
+class TopkKernelHandler(KernelHandler):
+    """Handler for the top-k of the DeepSeek-V4 indexer (bench_topk.py).
+
+    One row for each sequence, with seq_len // compress_ratio candidates (a
+    decode step).
+    """
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        # The indexer is replicated on each rank.
+        return [shape.copy() for shape in shapes]
+
+    def _dims(self) -> tuple[int, int, int]:
+        """Return the rows, the candidates and the top-k of the bench."""
+        shape = self._shape
+        n = max(self._seq_len // int(shape["compress_ratio"]), 1)
+        # The indexer cannot select more keys than it has.
+        return self._batch_size, n, min(int(shape["topk"]), n)
+
+    def build_args(self) -> str:
+        rows, n, topk = self._dims()
+        return f"--shape {rows} {n} --topk {topk} --metric {self._metric}"
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "topk")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        rows, n, topk = self._dims()
+        return {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": rows,
+            "N": n,
+            "topk": topk,
+            "compress_ratio": int(self._shape["compress_ratio"]),
+            self._metric: bench_result,
+        }
+
+
 class MhcKernelHandler(KernelHandler):
     """Handler for DeepSeek-V4 manifold-constrained hyper-connections."""
 
@@ -1234,6 +1278,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "rope", RopeKernelHandler),
     (lambda k: k == "mha", MhaKernelHandler),
     (lambda k: k == "mla", MlaKernelHandler),
+    (lambda k: k == "topk_indexer", TopkKernelHandler),
     (lambda k: k == "mhc", MhcKernelHandler),
     (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
     (lambda k: k == "attn_res", AttnResKernelHandler),

@@ -306,6 +306,21 @@ activations of a MoE with MXFP4 weights, and `"fp8"` for the activations of a
 blockscale GEMM. The bench reports no FLOPs, so the tool skips the
 `throughput` metric.
 
+### Top-k (`topk_indexer`)
+
+Runs `bench_topk.py`. It times only the top-k, in FP32. The tool does not
+shard it, and skips the `throughput` and `bandwidth` metrics.
+
+`topk_indexer` selects the compressed keys of the DeepSeek-V4 indexer. The
+bench runs one row for each sequence (a decode step) with `seq_len` /
+`compress_ratio` candidates, and sweeps `seq_len`. It selects at most as many
+keys as it has candidates. It does not include the indexer scores.
+
+| Field            | Type | Description                                |
+|------------------|------|--------------------------------------------|
+| `compress_ratio` | int  | Context length divided by compressed keys. |
+| `topk`           | int  | Keys to select (`index_topk`).             |
+
 ## Example
 
 ```json

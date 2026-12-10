@@ -325,10 +325,10 @@ def run_benchmark(args, x_vals_list, bencher: RotatingBufferBench):
         else:
             raise ValueError("Unknown metric: " + args.metric)
 
-    bench_topk.run(save_path=".", print_data=True)
+    bench_topk.run(save_path="." if args.o else None, print_data=True)
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     parser = get_parser(kernel_name="Top-K")
 
     parser.add_argument(
@@ -348,6 +348,9 @@ def parse_args():
     # enough to keep consecutive calls from reusing a cache-resident input.
     override_parser_action(parser, action="--rot-bufs-min-pool-len", default=2)
     parser.add_argument(
+        "-o", action="store_true", help="Write performance results to CSV file."
+    )
+    parser.add_argument(
         "--save-dir", type=Path, default=Path("./figs"), help="Directory for PNG output"
     )
     parser.add_argument(
@@ -365,11 +368,11 @@ def parse_args():
         action="store_true",
         help="Run latency and memory benchmarks",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main():
-    args = parse_args()
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
     )
@@ -394,7 +397,8 @@ def main():
         M, N, K = 1024, 128256, 16
         run_benchmark(args, [(M, N, K)], bencher)
 
-    args.save_dir.mkdir(parents=True, exist_ok=True)
+    if args.roofline or args.run_latency_memory:
+        args.save_dir.mkdir(parents=True, exist_ok=True)
     if args.roofline:
         run_roofline(args, bencher)
     if args.run_latency_memory:
