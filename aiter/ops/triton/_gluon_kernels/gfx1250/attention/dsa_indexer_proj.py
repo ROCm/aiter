@@ -27,9 +27,11 @@ def sliced_layouts(BM, BN, BK, KS, num_warps):
         elif BN >= 32 * n_w:
             bases.append([0, 0, n_w])
             n_w *= 2
-        else:
+        elif BM >= 32 * m_w:
             bases.append([0, m_w, 0])
             m_w *= 2
+        else:  # the tile is smaller than the warps: replicate
+            bases.append([0, 0, 0])
     wmma = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,

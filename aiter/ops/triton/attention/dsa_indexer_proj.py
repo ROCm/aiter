@@ -32,24 +32,30 @@ def _launch(M: int, NQ: int, KQ: int, NKV: int, KKV: int) -> dict:
     nw = 4
     bk_q, ks_q = _reduction(M, NQ, KQ)
     bk_kv, ks_kv = _reduction(M, NKV, KKV)
-    bm = 16 if M <= 16 else 32
+    # tile rows and LDS ring bytes swept on MI455X (24 cold weight sets) at M = 8..288
+    bm_q, bm_kv = (16 if M <= 48 else 32), 16
+    lds_q = 98304 if M <= 192 else 49152
+    lds_kv = 163840 if M <= 96 else 98304
     # a plain chain (ks = 1) is the same at any BLOCK_K: take 128 and spread warps over N
-    bk_q, bk_kv = (128 if ks_q == 1 else bk_q), (128 if ks_kv == 1 else bk_kv)
+    bk_q, bk_kv = (128 if ks_q == 1 else bk_q), (512 if ks_kv == 1 else bk_kv)
     bn_q = max(32, 16 * nw // ks_q)
-    bn_kv = 8 if ks_kv >= nw and M <= 128 else max(16, 16 * nw // ks_kv)
+    # a plain kv chain (M <= 4) stays 16 wide: its replicated warps beat 64-wide tiles
+    bn_kv = 8 if ks_kv >= nw and M <= 128 else 16
     # LDS rings: 96 KB for q, 160 KB for kv
-    nb_q = max(2, min(4, KQ // bk_q, 98304 // ((bm + bn_q) * bk_q * 2)))
-    nb_kv = max(2, min(8, KKV // bk_kv, 163840 // ((bm + bn_kv) * bk_kv * 2)))
+    nb_q = max(2, min(4, KQ // bk_q, lds_q // ((bm_q + bn_q) * bk_q * 2)))
+    nb_kv = max(
+        2, min(8, KKV // bk_kv, lds_kv // ((bm_kv + bn_kv) * bk_kv * 2))
+    )
     names = ("SH_A", "SH_B", "WMMA", "OP_A", "OP_B", "RED_SMEM", "RED_REG")
-    lq = sliced_layouts(bm, bn_q, bk_q, ks_q, nw)
-    lkv = sliced_layouts(bm, bn_kv, bk_kv, ks_kv, nw)
+    lq = sliced_layouts(bm_q, bn_q, bk_q, ks_q, nw)
+    lkv = sliced_layouts(bm_kv, bn_kv, bk_kv, ks_kv, nw)
     cfg = dict(
-        BM_Q=bm,
+        BM_Q=bm_q,
         BN_Q=bn_q,
         BK_Q=bk_q,
         KS_Q=ks_q,
         NB_Q=nb_q,
-        BM_KV=bm,
+        BM_KV=bm_kv,
         BN_KV=bn_kv,
         BK_KV=bk_kv,
         KS_KV=ks_kv,
@@ -57,7 +63,9 @@ def _launch(M: int, NQ: int, KQ: int, NKV: int, KKV: int) -> dict:
         **{f"{n}_Q": v for n, v in zip(names, lq)},
         **{f"{n}_KV": v for n, v in zip(names, lkv)},
     )
-    grid = triton.cdiv(M, bm) * (triton.cdiv(NQ, bn_q) + triton.cdiv(NKV, bn_kv))
+    grid = triton.cdiv(M, bm_q) * triton.cdiv(NQ, bn_q) + triton.cdiv(
+        M, bm_kv
+    ) * triton.cdiv(NKV, bn_kv)
     return dict(cfg=cfg, grid=grid, num_warps=nw)
 
 
