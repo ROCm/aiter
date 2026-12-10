@@ -180,9 +180,12 @@ def test_fused_layout_gate():
     # A4W4 takes both fused kernels (small- and large-input) on every layout, like A8W4.
     for layout in (V4_PRO, V41_FLASH_EP4, V41_FLASH_EP2, V41_FLASH_EP8):
         assert fused_layout_supported(**{**layout, "quant": "a4w4"})
+    # EP4 / EP2 DeepSeek-V4-Pro.
+    assert fused_layout_supported(**{**V4_PRO, "world_size": 4})
+    assert fused_layout_supported(**{**V4_PRO, "world_size": 2, "quant": "a4w4"})
     for field, value in (
         ("arch", "gfx942"),
-        ("world_size", 4),
+        ("world_size", 16),
         ("model_dim", 6144),
         ("inter_dim", 2048),
         ("experts", 424),
