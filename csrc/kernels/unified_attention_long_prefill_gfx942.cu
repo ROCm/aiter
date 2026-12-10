@@ -4,18 +4,20 @@
 // gfx942 HIP kernel for long prefill calls of paged attention at head size 512 with FP8 (e4m3fnuz) q and
 // KV, 8 query heads per KV head and KV pages of 64 tokens (Gemma 4 31B's global layers): the program of
 // the unified-attention 2d kernel (a query block of 16 tokens x 8 query heads = 128 rows per KV head,
-// 32-key tiles, causal, the 2d grid with AITER's query-block numbering and early exit), spent as follows.
+// 32-key tiles, causal, AITER's query-block numbering and early exit), spent as follows.
 //
-// One workgroup of 4 waves; each wave owns 32 rows (two 16-row MFMA blocks), so every K and V fragment
-// read from LDS feeds two MFMAs: half the LDS bytes per MFMA of an 8-wave kernel of 16 rows per wave. The
-// 32 x 512 fp32 output accumulator of a wave (256 registers) lives in AGPRs at one wave per SIMD; the P.V
-// MFMAs and the rescale are inline asm so the compiler never moves it (its allocator otherwise splits the
-// accumulator between VGPRs and AGPRs and copies or spills it every tile).
+// One workgroup of 4 waves per work item (KV head, query block); each wave owns 32 rows (two 16-row MFMA
+// blocks), so every K and V fragment read from LDS feeds two MFMAs: half the LDS bytes per MFMA of an
+// 8-wave kernel of 16 rows per wave. The 32 x 512 fp32 output accumulator of a wave (256 registers) lives
+// in AGPRs at one wave per SIMD; the P.V MFMAs and the rescale are inline asm so the compiler never moves
+// it (its allocator otherwise splits the accumulator between VGPRs and AGPRs and copies or spills it
+// every tile).
 //
 // Online softmax: a wave-uniform branch per 16-row block rescales the accumulator only when a row's tile
-// max exceeds its running max, as often as the 2d kernel moves its max, but without touching the 256
-// registers on the other tiles. P = exp2(s - m + POFF): the running max maps to 2^POFF (7), so the FP8
-// cast of P flushes 7 binades less than with P <= 1; the softmax scale is folded into the exp2 FMA.
+// max exceeds its running max (not on the first tile, whose accumulator is still zero), as often as the
+// 2d kernel moves its max, but without touching the 256 registers on the other tiles. P = exp2(s - m +
+// POFF): the running max maps to 2^POFF (7), so the FP8 cast of P flushes 7 binades less than with
+// P <= 1; the softmax scale is folded into the exp2 FMA.
 //
 // Orientation (16x16x32 FP8 MFMA, D[m][n] = sum_k A[m][k] B[k][n]; A: m = lane%16, k = 8*(lane/16)+s;
 // B: n = lane%16, k = 8*(lane/16)+s; D: n = lane%16, m = 4*(lane/16)+t):
@@ -26,14 +28,21 @@
 //
 // LDS (64 KB): K[2][32 keys][512] (16-byte chunks XOR-swizzled by key&7) and V^T[2][512 dims][32 keys]
 // (rows permuted and 8-byte slots swizzled so the transposed writes and the operand reads are free of
-// bank conflicts). K and V are double-buffered with the next tiles' global loads in registers; one
-// barrier per 32-key tile. In a tile, QK(j+1) runs with P(j)'s exponentials and the K(j+2) stores
-// between its MFMA groups, then PV(j) with the V(j+1) transposes and stores, the operand reads a few
-// groups ahead (an explicit software pipeline with scheduling fences). Query blocks are dispatched
-// longest first.
+// bank conflicts), double-buffered, one barrier per 32-key tile. In tile j the K(j+2) and V(j+1) stores
+// run at the start of QK(j+1), each K store followed by the K(j+3) load into its registers and the V(j+2)
+// loads after the V stores, so every global load has a whole tile before its store; P(j)'s exponentials
+// run in QK(j+1)'s second half, then PV(j). The prologue keeps the first three tiles' loads in flight
+// together.
 //
-// MI300X, Gemma 4 31B global layers (32 q / 4 KV heads): 1.13-1.25x the Gluon long-prefill kernel on
-// 16k-token chunks (64.9-73.9% of the FP8 peak on 23-120k of context), with a lower error against fp32.
+// Work items run longest first. The items of the last round (from n_unsplit on) can be split into nseg
+// segments of their full key tiles (segment-major, so a round of segments reads one key range); each
+// segment writes its unnormalized output, running max and sum, and ua_long_prefill_gfx942_combine merges
+// them. The host picks the split from the call's sequence lengths: a call whose items leave the last
+// round of workgroups part-empty (1,694 tokens on Gemma 4 31B: 424 items on 304 CUs, 70% of the CU time)
+// then fills the GPU.
+//
+// MI300X, Gemma 4 31B global layers (32 q / 4 KV heads): 71-81% of the FP8 peak on 16k-token chunks on
+// 28-108k of context (the 2d kernel 44-48%), with a lower error against fp32.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -53,6 +62,7 @@ constexpr int BLOCK_SIZE = 64;  // the KV page size
 constexpr int KD = 3, VD = 4;  // K and V operand reads in flight ahead of their MFMA groups
 constexpr int HEAD = 512, QPK = 8, TILE = 32, BQ = 16, TPB = BLOCK_SIZE / TILE;
 constexpr int KBYTES = TILE * HEAD;  // 16 KB per K or V tile
+constexpr int PSTRIDE = 128 * HEAD + 256;  // floats per partial output: 128 rows x 512, max[128], sum[128]
 
 // the device code is gfx942's (its MFMA, AGPRs and FP8 format); other targets of a multi-arch build
 // get an empty kernel, which the dispatcher never launches there
@@ -253,15 +263,20 @@ __device__ __forceinline__ uint64_t pack_p(const float (&p)[2][4]) {
   return (uint64_t)(uint32_t)lo | ((uint64_t)(uint32_t)hi << 32);
 }
 
-// One tile of the main loop: QK(j+1) with P(j)'s exponentials and the K(j+2) stores between its MFMA
-// groups, then PV(j) with the V(j+1) transposes and stores, the operand reads KD and VD groups ahead.
-// The fences keep this order (the compiler otherwise clusters the LDS writes and sinks the reads).
+// One tile of the main loop: QK(j+1) with the K(j+2) and V(j+1) stores at its start (each K store
+// followed by the K(j+3) load into its registers, the V(j+2) loads after the V stores) and P(j)'s
+// exponentials in its second half, then PV(j), the operand reads KD and VD groups ahead. The loads get a
+// whole tile before their stores. The fences keep this order (the compiler otherwise clusters the LDS
+// writes and sinks the reads).
 __device__ __forceinline__ void fused_tile(floatx4 (&S)[2][2], const uint64_t (&Q)[2][16], floatx4 (&acc)[2][32],
                                            const float (&mref)[2], float (&lsum)[2], float qk_scale,
                                            const uint8_t* kread, const uint8_t* vread, uint8_t* kwrite,
-                                           uint8_t* vwrite, const KV& r, const Off& o) {
+                                           uint8_t* vwrite, KV& r, const Off& o, const uint8_t* knext,
+                                           const uint8_t* vnext, int k_s1, int v_s1, int tid) {
   float p[2][2][4];
   u32x4 ka[KD + 1];
+  const uint8_t* kg = knext + (long)(tid >> 3) * k_s1 + (tid & 7) * 16;
+  const uint8_t* vg = vnext + (long)(4 * (tid & 7)) * v_s1 + (tid >> 3) * 16;
 #pragma unroll
   for (int g = 0; g < KD; ++g) ka[g] = *(const u32x4*)(kread + (o.kld ^ ((g & 7) << 4)) + (g >> 3) * 16 * HEAD);
   floatx4 Sn[2][2];
@@ -281,14 +296,16 @@ __device__ __forceinline__ void fused_tile(floatx4 (&S)[2][2], const uint64_t (&
     Sn[1][kb] = mfma(a0, Q[1][2 * kp], Sn[1][kb]);
     Sn[0][kb] = mfma(a1, Q[0][2 * kp + 1], Sn[0][kb]);
     Sn[1][kb] = mfma(a1, Q[1][2 * kp + 1], Sn[1][kb]);
-    if ((g & 1) && g < 8) {  // P(j) piece (rb, kq) = g >> 1
-      const int rb = g >> 2, kq = (g >> 1) & 1;
+    if (g < 4) {
+      *(u32x4*)(kwrite + o.kst + 128 * g) = r.k[g];
+      r.k[g] = *(const u32x4*)(kg + g * 128);
+    }
+    if (g >= 4 && g < 8) store_vt_part(r, vwrite, o, g - 4);
+    if (g >= 8 && g < 12) r.v[g - 8] = *(const u32x4*)(vg + (long)(g - 8) * v_s1);
+    if (g >= 8 && (g & 1) == 0) {  // P(j) piece (rb, kq)
+      const int pc = (g - 8) >> 1, rb = pc >> 1, kq = pc & 1;
 #pragma unroll
       for (int t = 0; t < 4; ++t) p[rb][kq][t] = __builtin_amdgcn_exp2f(fmaf(S[rb][kq][t], qk_scale, POFF - mref[rb]));
-    }
-    if ((g & 1) && g >= 9) {
-      const int m = (g - 9) >> 1;
-      *(u32x4*)(kwrite + o.kst + 128 * m) = r.k[m];
     }
     __builtin_amdgcn_sched_barrier(0);
   }
@@ -319,7 +336,6 @@ __device__ __forceinline__ void fused_tile(floatx4 (&S)[2][2], const uint64_t (&
     const uint64_t a = va[db % (VD + 1)];
     mfma_acc(acc[0][db], a, P[0]);
     mfma_acc(acc[1][db], a, P[1]);
-    if ((db & 7) == 3) store_vt_part(r, vwrite, o, db >> 3);
     __builtin_amdgcn_sched_barrier(0);
   }
 }
@@ -342,12 +358,16 @@ __device__ __forceinline__ void rescale_tile(const floatx4 (&S)[2][2], floatx4 (
 #pragma unroll
     for (int rb = 0; rb < 2; ++rb) {
       if (rb == 0 ? b0 != 0 : b1 != 0) {
+        // the first tile (mref = -inf, alpha 0) finds the accumulator still zero
+        const bool first = __builtin_amdgcn_readfirstlane(__float_as_uint(mref[rb])) == __float_as_uint(-INFINITY);
         float mn = fmaxf(mref[rb], wave_max_g(mx[rb]) * qk_scale);
-        float alpha = __builtin_amdgcn_exp2f(mref[rb] - mn);  // 0 on the first tile (mref = -inf)
+        float alpha = __builtin_amdgcn_exp2f(mref[rb] - mn);
         mref[rb] = mn;
         lsum[rb] *= alpha;
+        if (!first) {
 #pragma unroll
-        for (int db = 0; db < 32; ++db) acc_scale(acc[rb][db], alpha);
+          for (int db = 0; db < 32; ++db) acc_scale(acc[rb][db], alpha);
+        }
       }
     }
   }
@@ -377,15 +397,28 @@ __global__ __launch_bounds__(256, 1) void ua_long_prefill_gfx942_kernel(
     const uint8_t* __restrict__ vc, const int* __restrict__ bt, const int* __restrict__ seq_lens,
     const int* __restrict__ cu_q, float scale, const float* __restrict__ qd, const float* __restrict__ kd,
     const float* __restrict__ vd, int num_seqs, int bt_stride, int q_s0, int q_s1, int o_s0, int o_s1,
-    long k_s0, int k_s1, int k_s2, long v_s0, int v_s1, int v_s2) {
+    long k_s0, int k_s1, int k_s2, long v_s0, int v_s1, int v_s2, int n_kv, int n_qb, int n_unsplit, int nseg,
+    float* __restrict__ part, int* __restrict__ part_rows) {
 #if defined(__gfx942__)
   __shared__ __attribute__((aligned(16))) uint8_t smem[4 * KBYTES];
 #define kbuf(i) (smem + (i) * KBYTES)
 #define vbuf(i) (smem + (2 + (i)) * KBYTES)
 
-  // the sequence of this query block (blocks numbered as AITER's: start // BQ + seq), longest first
-  const int kv_head = blockIdx.x;
-  const int qb = (int)(gridDim.y - 1 - blockIdx.y);
+  // work items (KV head, query block) longest first, item i = (head i % n_kv, block n_qb - 1 - i / n_kv),
+  // blocks numbered as AITER's (start // BQ + seq); items from n_unsplit on are split into nseg segments
+  // of their full key tiles (segment-major, so a round of segments reads one key range), whose partial
+  // outputs ua_long_prefill_gfx942_combine merges: the last round's items then fill the GPU
+  const int id = blockIdx.x;
+  int item = id, seg = 0, nsg = 1;
+  if (id >= n_unsplit) {
+    const int nsplit = n_kv * n_qb - n_unsplit;
+    seg = (id - n_unsplit) / nsplit;
+    item = n_unsplit + (id - n_unsplit) % nsplit;
+    nsg = nseg;
+  }
+  const int kv_head = item % n_kv;
+  const int qb = n_qb - 1 - item / n_kv;
+  const int sidx = item - n_unsplit;  // the split item's index (partial outputs, row map)
   int lo = 0, hi = num_seqs;
   while (lo < hi) {
     int mid = (lo + hi) >> 1;
@@ -396,7 +429,10 @@ __global__ __launch_bounds__(256, 1) void ua_long_prefill_gfx942_kernel(
   const int q_start = cu_q[seq];
   const int q_len = cu_q[seq + 1] - q_start;
   const int qb_local = qb - (q_start / BQ + seq);
-  if (qb_local * BQ >= q_len) return;
+  if (qb_local * BQ >= q_len) {
+    if (nsg > 1 && seg == 0 && threadIdx.x < 128) part_rows[sidx * 128 + threadIdx.x] = -1;
+    return;
+  }
   const int seq_len = seq_lens[seq];
   const int ctx = seq_len - q_len;
 
@@ -429,18 +465,20 @@ __global__ __launch_bounds__(256, 1) void ua_long_prefill_gfx942_kernel(
     for (int db = 0; db < 32; ++db) acc[rb][db] = floatx4{0, 0, 0, 0};
   float mref[2] = {-INFINITY, -INFINITY}, lsum[2] = {0.f, 0.f};
 
-  // tiles every row of the block sees whole, then the diagonal ones
+  // tiles every row of the block sees whole, then the diagonal ones; a segment takes the full tiles
+  // [f0, f1), the last one the diagonal tiles too
   const int first_lim = ctx + qb_local * BQ + 1;
   const int last_lim = min(ctx + qb_local * BQ + BQ, seq_len);
   const int n_full = first_lim / TILE;
-  const int n_all = (last_lim + TILE - 1) / TILE;
+  const int f0 = (int)((long)n_full * seg / nsg), f1 = (int)((long)n_full * (seg + 1) / nsg);
+  const int n_all = seg == nsg - 1 ? (last_lim + TILE - 1) / TILE : f1;
 
   // the block table in two VGPR windows of 64 pages (lane i: pages wb + i and wb + 64 + i), read with
   // v_readlane: no scalar loads in the loop (their lgkmcnt would drain the LDS reads)
   const int n_pages = (seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
-  int wb = 0;
-  int bt_lo = lane < n_pages ? bt_row[lane] : 0;
-  int bt_hi = 64 + lane < n_pages ? bt_row[64 + lane] : 0;
+  int wb = (f0 / TPB) & ~63;
+  int bt_lo = wb + lane < n_pages ? bt_row[wb + lane] : 0;
+  int bt_hi = wb + 64 + lane < n_pages ? bt_row[wb + 64 + lane] : 0;
   auto page = [&](int p) -> long {
     int idx = p - wb;
     return idx < 64 ? __builtin_amdgcn_readlane(bt_lo, idx) : __builtin_amdgcn_readlane(bt_hi, idx - 64);
@@ -466,34 +504,38 @@ __global__ __launch_bounds__(256, 1) void ua_long_prefill_gfx942_kernel(
   KV r;
   Off off;
   make_off(off, tid);
-  if (n_full > 0) {
-    const int last = n_full - 1;
-    load_k(r, kpage(0), k_s1, tid);
-    load_v(r, vpage(0), v_s1, tid);
-    store_k(r, kbuf(0), off);
-    store_vt(r, vbuf(0), off);
-    load_k(r, kpage(min(1, last)), k_s1, tid);
-    store_k(r, kbuf(1), off);
-    load_k(r, kpage(min(2, last)), k_s1, tid);
-    load_v(r, vpage(min(1, last)), v_s1, tid);
+  if (f1 > f0) {
+    const int last = f1 - 1;
+    {  // the first three tiles' loads in flight together
+      KV r1;
+      load_k(r1, kpage(f0), k_s1, tid);
+      load_v(r1, vpage(f0), v_s1, tid);
+      load_k(r, kpage(min(f0 + 1, last)), k_s1, tid);
+      load_v(r, vpage(min(f0 + 1, last)), v_s1, tid);
+      store_k(r1, kbuf(0), off);
+      store_vt(r1, vbuf(0), off);
+      load_k(r1, kpage(min(f0 + 2, last)), k_s1, tid);
+      store_k(r, kbuf(1), off);
+#pragma unroll
+      for (int m = 0; m < 4; ++m) r.k[m] = r1.k[m];
+    }
     __syncthreads();
     qk_tile(S, Q, kbuf(0), off);
     __syncthreads();
-    // iteration j: S(j) in registers, K(j+1) in kbuf((j+1)&1), V(j) in vbuf(j&1); K(j+2) and V(j+1) in
-    // registers go to the buffers read in iteration j-1
-    for (int j = 0; j < n_full; ++j) {
+    // iteration j (i = j - f0): S(j) in registers, K(j+1) in kbuf((i+1)&1), V(j) in vbuf(i&1); K(j+2) and
+    // V(j+1) in registers go to the buffers read in iteration j-1, K(j+3) and V(j+2) are loaded into them
+    for (int j = f0; j < f1; ++j) {
+      const int i = j - f0;
       opaque(off);
       rescale_tile(S, acc, mref, lsum, qk_scale);
-      fused_tile(S, Q, acc, mref, lsum, qk_scale, kbuf((j + 1) & 1), vbuf(j & 1), kbuf(j & 1), vbuf((j + 1) & 1),
-                 r, off);
       advance(min(j + 2, last) / TPB);
-      load_k(r, kpage(min(j + 3, last)), k_s1, tid);
-      load_v(r, vpage(min(j + 2, last)), v_s1, tid);
+      fused_tile(S, Q, acc, mref, lsum, qk_scale, kbuf((i + 1) & 1), vbuf(i & 1), kbuf(i & 1), vbuf((i + 1) & 1),
+                 r, off, kpage(min(j + 3, last)), vpage(min(j + 2, last)), k_s1, v_s1, tid);
       __syncthreads();
     }
   }
   // the diagonal tiles: causal mask, keys past seq_len zeroed
-  for (int j = n_full; j < n_all; ++j) {
+  for (int j = f1; j < n_all; ++j) {
     const int nvalid = min(TILE, seq_len - j * TILE);
     advance(j / TPB);
     load_k_masked(r, kpage(j), k_s1, tid, nvalid);
@@ -521,6 +563,26 @@ __global__ __launch_bounds__(256, 1) void ua_long_prefill_gfx942_kernel(
   }
 
   acc_fence();
+  if (nsg > 1) {  // the unnormalized output, its running max and sum, and (segment 0) the rows' output offsets
+    float* po = part + (long)(sidx * nseg + seg) * PSTRIDE;
+#pragma unroll
+    for (int rb = 0; rb < 2; ++rb) {
+      const int row = 32 * w + 16 * rb + l16;
+      const float L = wave_sum_g(lsum[rb]);
+#pragma unroll
+      for (int db = 0; db < 32; ++db) *(floatx4*)(po + row * HEAD + 16 * db + 4 * g) = acc_get(acc[rb][db]) * v_scale;
+      if (g == 0) {
+        po[128 * HEAD + row] = mref[rb];
+        po[128 * HEAD + 128 + row] = L;
+        if (seg == 0) {
+          const int tok = qb_local * BQ + 4 * w + 2 * rb + (l16 >> 3);
+          part_rows[sidx * 128 + row] =
+              tok < q_len ? (q_start + tok) * o_s0 + (kv_head * QPK + (l16 & 7)) * o_s1 : -1;
+        }
+      }
+    }
+    return;
+  }
 #pragma unroll
   for (int rb = 0; rb < 2; ++rb) {
     int tok = qb_local * BQ + 4 * w + 2 * rb + (l16 >> 3);
@@ -543,6 +605,34 @@ __global__ __launch_bounds__(256, 1) void ua_long_prefill_gfx942_kernel(
 #endif  // __gfx942__
 }
 
+// Merges the segments of the split items of ua_long_prefill_gfx942_kernel: row b % 128 of split item
+// b / 128, 4 dims per thread
+__global__ __launch_bounds__(128) void ua_long_prefill_gfx942_combine(uint16_t* __restrict__ out,
+                                                                const float* __restrict__ part,
+                                                                const int* __restrict__ part_rows, int nseg) {
+#if defined(__gfx942__)
+  const int sidx = blockIdx.x >> 7, row = blockIdx.x & 127;
+  const int dst = part_rows[blockIdx.x];
+  if (dst < 0) return;
+  const float* p0 = part + (long)sidx * nseg * PSTRIDE;
+  float M = -INFINITY;
+  for (int s = 0; s < nseg; ++s) M = fmaxf(M, p0[(long)s * PSTRIDE + 128 * HEAD + row]);
+  floatx4 o = {0, 0, 0, 0};
+  float L = 0.f;
+  for (int s = 0; s < nseg; ++s) {
+    const float* ps = p0 + (long)s * PSTRIDE;
+    const float wgt = __builtin_amdgcn_exp2f(ps[128 * HEAD + row] - M);  // 0 for an empty segment (-inf)
+    L += wgt * ps[128 * HEAD + 128 + row];
+    o += wgt * *(const floatx4*)(ps + row * HEAD + 4 * threadIdx.x);
+  }
+  o *= 1.f / L;
+  u32x2 pk;
+  pk[0] = (uint32_t)f2bf(o[0]) | ((uint32_t)f2bf(o[1]) << 16);
+  pk[1] = (uint32_t)f2bf(o[2]) | ((uint32_t)f2bf(o[3]) << 16);
+  *(u32x2*)(out + dst + 4 * threadIdx.x) = pk;
+#endif  // __gfx942__
+}
+
 }  // namespace
 
 namespace aiter {
@@ -558,7 +648,11 @@ void unified_attention_long_prefill_gfx942(const aiter_tensor_t& out,
                                            const aiter_tensor_t& q_descale,
                                            const aiter_tensor_t& k_descale,
                                            const aiter_tensor_t& v_descale,
-                                           int num_seqs)
+                                           int num_seqs,
+                                           int num_unsplit,
+                                           int num_segments,
+                                           const aiter_tensor_t& part,
+                                           const aiter_tensor_t& part_rows)
 {
     AITER_CHECK(q.dtype() == AITER_DTYPE_fp8 && k_cache.dtype() == AITER_DTYPE_fp8 &&
                     v_cache.dtype() == AITER_DTYPE_fp8,
@@ -583,8 +677,28 @@ void unified_attention_long_prefill_gfx942(const aiter_tensor_t& out,
     if(num_tokens == 0 || num_seqs == 0)
         return;
 
-    const dim3 grid(num_kv_heads, num_tokens / BQ + num_seqs);
-    ua_long_prefill_gfx942_kernel<<<grid, dim3(256), 0, aiter::getCurrentHIPStream()>>>(
+    // work items (KV head, query block of AITER's numbering), longest first; those from num_unsplit on
+    // run as num_segments segments each, merged by the combine
+    const int n_qb    = int(num_tokens / BQ + num_seqs);
+    const int n_items = int(num_kv_heads) * n_qb;
+    if(num_segments <= 1 || num_unsplit >= n_items)
+    {
+        num_unsplit  = n_items;
+        num_segments = 1;
+    }
+    AITER_CHECK(num_unsplit >= 0, "unified_attention_long_prefill_gfx942: num_unsplit >= 0");
+    const int nsplit = n_items - num_unsplit;
+    if(nsplit > 0)
+    {
+        AITER_CHECK(part.dtype() == AITER_DTYPE_fp32 &&
+                        int64_t(part.numel()) >= int64_t(nsplit) * num_segments * PSTRIDE,
+                    "unified_attention_long_prefill_gfx942: part needs (items - num_unsplit) x num_segments x "
+                    "(128 x 512 + 256) fp32");
+        AITER_CHECK(part_rows.dtype() == AITER_DTYPE_i32 && int64_t(part_rows.numel()) >= int64_t(nsplit) * 128,
+                    "unified_attention_long_prefill_gfx942: part_rows needs (items - num_unsplit) x 128 int32");
+    }
+    const hipStream_t stream = aiter::getCurrentHIPStream();
+    ua_long_prefill_gfx942_kernel<<<dim3(num_unsplit + nsplit * num_segments), dim3(256), 0, stream>>>(
         static_cast<uint16_t*>(out.data_ptr()),
         static_cast<const uint8_t*>(q.data_ptr()),
         static_cast<const uint8_t*>(k_cache.data_ptr()),
@@ -607,8 +721,23 @@ void unified_attention_long_prefill_gfx942(const aiter_tensor_t& out,
         int(k_cache.stride(2)),
         long(v_cache.stride(0)),
         int(v_cache.stride(1)),
-        int(v_cache.stride(2)));
+        int(v_cache.stride(2)),
+        int(num_kv_heads),
+        n_qb,
+        num_unsplit,
+        num_segments,
+        nsplit > 0 ? static_cast<float*>(part.data_ptr()) : nullptr,
+        nsplit > 0 ? static_cast<int*>(part_rows.data_ptr()) : nullptr);
     HIP_CALL_LAUNCH(hipGetLastError());
+    if(nsplit > 0)
+    {
+        ua_long_prefill_gfx942_combine<<<dim3(nsplit * 128), dim3(128), 0, stream>>>(
+            static_cast<uint16_t*>(out.data_ptr()),
+            static_cast<const float*>(part.data_ptr()),
+            static_cast<const int*>(part_rows.data_ptr()),
+            num_segments);
+        HIP_CALL_LAUNCH(hipGetLastError());
+    }
 }
 
 }  // namespace aiter
