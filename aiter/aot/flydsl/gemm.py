@@ -367,7 +367,8 @@ TABLES = (
         "AITER_CONFIG_GEMM_A8W8",
         ("gfx", "cu_num", "N", "K", "q_dtype_w"),
         _a8w8,
-        kernel_prefix="flydsl_a8w8_1w_",
+        # the 1-wave tiles (flydsl_a8w8_1w_) and the 8-wave blocks (_8w_)
+        kernel_prefix="flydsl_a8w8_",
     ),
     Table(
         "a8w8_bpreshuffle_tuned_gemm",
