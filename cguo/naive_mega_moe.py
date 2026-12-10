@@ -225,6 +225,7 @@ def _arena_layout(geometry):
     return arena_layout(
         world=geometry.world_size, max_tokens=geometry.max_tokens_per_rank,
         hidden=geometry.model_dim, topk=geometry.topk,
+        experts_per_rank=geometry.experts_per_rank,
     )  # fmt: skip
 
 

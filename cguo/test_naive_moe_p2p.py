@@ -38,7 +38,7 @@ def run_case(max_tokens, live, seed):
     torch.manual_seed(seed)
     dev = torch.device("cuda")
     rows = WORLD * max_tokens
-    lay = arena_layout(world=WORLD, max_tokens=max_tokens, hidden=HIDDEN, topk=TOPK)
+    lay = arena_layout(world=WORLD, max_tokens=max_tokens, hidden=HIDDEN, topk=TOPK, experts_per_rank=EPR)
     pitch = (lay.total_bytes + 4095) // 4096 * 4096  # a multiple of comb's TDM row
     pool = torch.zeros(WORLD * pitch, dtype=torch.uint8, device=dev)
     arenas = [pool[s * pitch :][: lay.total_bytes] for s in range(WORLD)]

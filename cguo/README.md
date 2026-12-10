@@ -13,12 +13,14 @@
 | `naive_mega_moe.py`、`bench_naive_mega_moe.py`、`test_naive_mega_moe.py` | 在这个 kernel 上搭的 MegaMoE（EP4 端到端），见 `MEGAMOE_GFX1250.md`「naive MegaMoE」 |
 | `naive_moe_route.py`、`test_naive_moe_route.py` | naive MegaMoE 第 1 步：路由映射 + A 搬运的 3 个 kernel（gather 顺带写 GEMM2 的 row map：每行的目标 TDM 行和权重）和它们的单卡测试 |
 | `naive_moe_p2p.py`、`test_naive_moe_p2p.py` | naive MegaMoE 第 3 / 5 步：替换 mori 的推的 dispatch、barrier、对端地址表，`comb` 的 TDM 行几何（`comb_scatter`），一个 kernel 的 combine（发 ready、只等去过的 rank、本地 7 行按 k 求和），和单卡测试。拉式 combine（`NAIVE_COMBINE_PLAN.md`）已被第 5 步替换 |
+| `naive_moe_plan.py`、`test_naive_moe_plan.py` | naive MegaMoE 第 4.2 步：dispatch 的 plan kernel（交换各 rank 每个专家的路由数，发送端算出每条路由在接收端的行），和单卡测试（4 块显存冒充 4 个 rank，4 个 stream 同时跑）；见下面「naive MegaMoE 第 4 步」 |
 
 运行（容器内，在仓库根目录；不要在 `/tmp` 下运行，`/tmp/aiter` 会遮住 aiter 包）：
 
 ```bash
 HIP_VISIBLE_DEVICES=0 python cguo/test_naive_grouped_gemm.py
 HIP_VISIBLE_DEVICES=0 python cguo/bench_vs_prod.py --tokens 1 16 128 1024 8192 32768
+HIP_VISIBLE_DEVICES=0 python cguo/test_naive_moe_plan.py
 ```
 
 20261111 镜像那台机器上 torch profiler 默认抓不到 kernel，`bench_vs_prod.py` 打出 0 us，要套
@@ -551,3 +553,76 @@ naive 慢 2.4%，和 benchmark 的 1.02 倍一致；差距全在稳态循环里�
 9. **融合 epilogue。** bias、SwiGLU / SiTUv2、gemm1 输出的 MX 量化（`stage1_quant_out`，可以直接写成 gemm2 要的预排布 A）、gemm2 的 EP scatter。
 10. **epilogue 和最后一个 K step 交错。** 把第一次 barrier 提前，用 `sched_group_barrier` 让 cvt/`ds_store` 和最后的 WMMA 交错（见「epilogue 能否和最后的 WMMA 重叠」）。收益有限。
 11. **persistent kernel / tile 调度。** 解决小 M 填不满 GPU、大 M 尾轮不均的问题；顺带可以让 TDM store 和下一个 tile 的主循环重叠（线上 `defer_c_wait`）。
+
+## naive MegaMoE 第 4 步：dispatch 对齐（进行中）
+
+目标：去掉接收端的 route / psum / gather 和 dispatch 之后的 barrier，让发送端直接把行写到接收端按专家排好的位置，
+GEMM1 每个 tile 只等给它送行的 rank（`NAIVE_ALIGN_PLAN.md`「第 4 步」）。12-10 拆成 6 小步：
+
+| 小步 | 内容 | 状态 |
+|---|---|---|
+| 4.1 | A scale 按行排 `[M, K/32]`，发送端可以像写 A 一样整行写 scale | 完成（`90007ef961`） |
+| 4.2 | plan kernel：交换计数，发送端算出每条路由在接收端的行 | 完成 |
+| 4.3 | 生产者先做成单独的 kernel：按片段用 TDM 写到接收端，每个（tile，源 rank）置 flag；GEMM1 每个 tile 等 flag | 进行中 |
+| 4.4 | 合成一个 kernel（不常驻）：生产者 block 的 id 在前，GEMM1 block 在后，shared expert 放最前 | |
+| 4.5 | 4 卡：输出和第 5 步逐位比，MEGA-CHECK，交替计时，kernel 表 | |
+| 4.6 | 清理：删掉 route / psum / gather、dispatch 和它之后的 barrier | |
+
+### 4.1：A scale 按行排
+
+- GEMM 的 A scale 从分块的 `[M/tile_m, K/tile_k, tile_m, tile_k/32]` 改成按行排的 `[M, K/32]`，TDM 读法和读 A 一样。
+  读进 LDS 后的布局不变，WMMA 不用动。删掉 `preshuffle_act_scale`。
+- GEMM1 的 `silu_mxfp4` epilogue 按行写 GEMM2 的 A scale；gather 整行拷贝 scale，不再需要 GEMM1 的 tile 参数。
+- 结果（12-10，`ct-heliosr-2b805-c3-2`，`cguo_dsv41`，tpr 256；对照的改前是 `3c83bf50df`。GPU 上有用户允许同跑的
+  `muse_probe_random`，约 640 MB）：
+
+  | | 改后 | 改前 |
+  |---|---|---|
+  | MEGA-CHECK 2 层 | PASS，0.042257 | PASS，0.042257 |
+  | 输出 dump | 4 个 rank 逐位相同 | |
+  | 第 1 / 2 轮（us/层） | 209.2 / 209.2 | 211.4 / 211.7 |
+  | gather（kernel 表） | 5.7 | 8.0 |
+  | GEMM1（rank 0 / 2 / 3） | 82.1 / 81.0 / 80.9 | 82.9 / 80.3 / 80.8 |
+
+  - 快的约 2.3 us 都在 gather：它不再按 GEMM1 的 tile 布局写 scale。GEMM1 / GEMM2 没变。
+  - 改前那张 kernel 表的 rank 1 被 muse_probe 拖慢（GEMM1 102.7 us，其他 rank 的 combine 等它到 37 us），表里只比 rank 0 / 2 / 3。
+  - 单卡：GEMM 23/23、route 7/7、专家计算 5/5、p2p 4/4。`bench_vs_prod` 的 GEMM 时间在噪声内不变。
+
+### 4.2：plan kernel（`naive_moe_plan.py`）
+
+每个 rank 一个 WG，每个全局专家一个 lane（EP4：388 个专家，416 个 lane）：
+
+1. 用 LDS 原子加统计本 rank 每个专家的路由数，同时给每条路由一个序号。
+2. 把 `phase << 32 | 计数` 写到每个 rank 的 `hist[phase 奇偶][本 rank][专家]`（arena 新加的区域，24.8 KB）。
+   值里带着 phase，所以用普通的系统级写和轮询，不需要 fence。奇偶两个槽交替用：一个 rank 写下一层的计数时，
+   已经看到了所有 rank 这一层的计数，所以所有 rank 都已经读完了上一层。
+3. 等齐 4 个 rank 的计数，每个 rank 算出同一套布局：专家 g 在接收端的起点 = 同一 rank 上前面各专家 padding 后行数之和；
+   各来源 rank 按编号依次排在后面。三次 block scan（wave 内 DPP 扫描 + LDS 汇总各 wave）。
+4. phase 加一。每个 rank 都要等所有 rank 的计数，而它是在上一层的 kernel 之后才发计数的，所以 plan 同时是层与层之间的同步，
+   接替 dispatch 之后的 barrier。
+
+输出（本 rank 用）：
+
+| 输出 | 内容 | 谁用 |
+|---|---|---|
+| `starts` / `psum` | 本 rank 各专家的行范围，格式和 route kernel 的一样 | GEMM |
+| `send_list` | 本 rank 的路由（`t * topk + k`），按专家分组 | 4.3 的生产者 |
+| `pieces` | （专家，接收端首行，行数，`send_list` 偏移），按 GEMM1 tile 边界切开，一个片段只喂一个 tile；按专家排 | 4.3 的生产者 |
+| `src_mask` | 本 rank 每个 GEMM1 tile 有哪些来源 rank 的行（padding tile 为 0） | 4.3 里 GEMM1 等 flag |
+
+- 单卡测试：4 种配置（tpr 256 tile 32 / align 32、align 64（有纯 padding 的 tile）、tpr 64 tile 16、tpr 1024 tile 64）全过。
+  和 torch 参考逐项比：`starts` / `psum`、`src_mask`、片段按专家排序且不跨 tile、每条有效路由正好出现一次且落在它的行上。
+  每种配置连跑 3 次，两个奇偶槽都被复用；有 3% 的路由 id 是 -1。
+- 单卡上 4 个 plan 必须在 4 个硬件队列上：HIP 默认每张卡 4 个队列，和默认 stream 轮转共用，两个互相等待的 plan 落到同一个队列就死锁。
+  测试里设 `GPU_MAX_HW_QUEUES=8`。4 卡实跑每个 rank 一张卡，没有这个问题。
+- 耗时（rocprofv3，`hist` 预先填好一个很大的 phase，plan 不等任何 rank，量的是它自己的工作）：
+
+  | | tpr 256（tile 32） | tpr 1024（tile 64） |
+  |---|---|---|
+  | 第一版 | 6.6（最快 5.8） | 11.5 |
+  | 4 个来源的计数一起读，再轮询没到的 | 6.1 | 10.9 |
+  | `topk_ids` 一次全部读出，再做 LDS 原子加 | **5.6**（最快 4.9） | **9.1** |
+
+  对照：完整版的 `tdm_compact_plan` 是 11.2 us（含发送端量化和等待），现在 naive 接收端的 route + psum + gather 是 3.0 + 2.4 + 5.7。
+  4 卡上 plan 还要加上等最慢那个 rank 的时间，原来这部分在 barrier 里（6.5–8.3 us）。
+- 前向还没有接 plan；arena 多了 `hist` 之后，4 卡 2 层 MEGA-CHECK 仍然 PASS（0.042257）。

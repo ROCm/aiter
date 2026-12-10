@@ -61,7 +61,7 @@ def ceildiv(a, b):
     return (a + b - 1) // b
 
 
-def arena_regions(*, world, max_tokens, hidden, topk):
+def arena_regions(*, world, max_tokens, hidden, topk, experts_per_rank):
     """(name, bytes) of every region of one rank's arena, in layout order."""
     rows = world * max_tokens  # recv rows: source rank s's token t at s * max_tokens + t
     return [
@@ -74,6 +74,9 @@ def arena_regions(*, world, max_tokens, hidden, topk):
         ("comb", max_tokens * topk * hidden * 2),
         ("barrier", world * 8),  # the last phase each peer pushed here
         ("ready", world * 8),  # the last phase each peer's GEMM2 finished at
+        # [phase parity][source rank][global expert] int64 phase << 32 | route count
+        # (naive_moe_plan)
+        ("hist", 2 * world * world * experts_per_rank * 8),
     ]
 
 
