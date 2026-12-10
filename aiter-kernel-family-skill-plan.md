@@ -28,7 +28,7 @@ Code written or run for this ticket runs in `flydsl_venv` and is launched throug
 
 - AITER is not edited to link to the skill, and `aiter/ops/flydsl/AGENTS.md` is not edited. The skill may link to that file when an AITER checkout contains it, and skip it otherwise.
 - If an AITER integration happens later, only the AITER-specific parts move. The generic guide stays in `kernel-family-authoring`. Upstream of kernel-agnostic parts to FlyDSL is optional and is not this ticket.
-- The search engine stays `aiter.utility.tuning_search` on `users/vpietila/tuning-search-framework`. Merging that branch is a prerequisite of a later AITER pull request that runs the example, not of this skill change. Whether that merge counts as changing AITER's tuning infrastructure stays open for that later route.
+- The search engine is `aiter.utility.tuning_search`. Take the framework from the checked-out `samaario/kernel-family-authoring` branch, which sits on top of `users/vpietila/tuning-search-framework` (tip `d6e2ae6dc9`, checked as an ancestor on 2026-12-10). Do not switch to or merge the other branch for this ticket. Merging the framework into AITER main is a prerequisite of a later AITER pull request that runs the example, not of this skill change. Whether that merge counts as changing AITER's tuning infrastructure stays open for that later route.
 - If the worked example runs in AITER, it targets FlyDSL 0.5.5 as pinned in `requirements.txt` and passes its op test. FlyDSL docs and skills are read from the `v0.5.5` tag.
 - rocKE-only machinery is not ported: the paired Python and C++ generators and their LLVM-IR checks, stored reference outputs, the `library` / `platform` layering rule, the hipDNN request contract, the SDPA routing appendix, and the CTest tier rules.
 - Out of scope: enabling FlyDSL autotune inside Attlas, changing AITER's tuning infrastructure or config CSV format, shipping full kernel families to AITER main, editing `knob-search-tuning`, and copying the whole skill into AITER.
@@ -57,20 +57,36 @@ Notes:
 Notes:
 
 - 2026-12-10: Verified at the FlyDSL `v0.5.5` tag: the five docs and kernels the bindings cite, `flyc.jit`, `flyc.kernel`, `fx.Constexpr`, `flydsl.autotune` with `Config` and `autotune`, and `docs/layout_system_guide.md`. Verified in AITER: the policy symbols, `aiter/ops/flydsl/AGENTS.md`, and the `tuning_search` names.
-- 2026-12-10: The AITER checkout is on `samaario/kernel-family-authoring`, not `users/vpietila/tuning-search-framework`. The `tuning_search` files are present on this branch. Confirm which branch the framework should come from before the worked example runs.
+- 2026-12-10: The AITER checkout is on `samaario/kernel-family-authoring`, which is the framework source for this ticket. It sits on top of `users/vpietila/tuning-search-framework`, and the `tuning_search` files are present on it. This is now a fixed decision above.
 - 2026-12-10: `kernel-skills` changes are not staged. `SKILL.md` is modified after its staged version. The branch must not land before Phase 3 settles the worked example.
 
 ### Phase 3 — Worked example
 
 The skill contains this example. It is one family, and it is not one of the slots filled in Phase 4.
 
-- [ ] Choose the one existing AITER FlyDSL kernel family and record it here.
-- [ ] Show its knobs as `fx.Constexpr` parameters, the validator, the `tuning_search` search space and backend (`check` before timing), and how the production subset is published.
-- [ ] Write the case-study note next to that example.
-- [ ] If the example needs kernel changes, put those in a separate AITER pull request and keep the write-up in the skill.
-- [ ] If the example runs, run it from `flydsl_venv` through gpuq, on FlyDSL 0.5.5, and record that its op test passed.
+- [x] Choose the one existing AITER FlyDSL kernel family and record it here.
+- [x] Show its knobs as `fx.Constexpr` parameters, the validator, the `tuning_search` search space and backend (`check` before timing), and how the production subset is published. (`references/worked-example-gemm-a16w16.md`, sections 2 to 6)
+- [x] Write the case-study note next to that example. (Same file, sections 7 to 9: results, lessons, what was not done.)
+- [x] If the example needs kernel changes, put those in a separate AITER pull request and keep the write-up in the skill. (No kernel changes. Only the new driver goes in the separate AITER pull request.)
+- [x] If the example runs, run it from `flydsl_venv` through gpuq, on FlyDSL 0.5.5, and record that its op test passed. (See the run record below.)
 
-Choice:
+Choice: the A16W16 GEMM family on gfx950, base path only (`gemm_a16w16` in `aiter/ops/flydsl/kernels/gemm_a16w16_gfx950.py`, full-tile and half-tile-interleaved kernels). Chosen 2026-12-10 because it already has the template's parts: a frozen `fx.Constexpr` configuration (`GemmA16W16Gfx950Param`), a validator (`make_gemm_a16w16_param_and_validate`), a pruner and enumerator in `gemm_a16w16_policy.py`, and a launcher whose cache key carries the whole configuration. The ring, band, skinny, and gfx1250 variants are out of the example. Consequence for Phase 4: no a16w16 GEMM family may be an evaluation family, so the GEMM slot there needs a different GEMM, such as an a8w8 variant.
+
+Working notes:
+
+- The driver is a new AITER file, `op_tests/tune_flydsl_gemm_a16w16.py`. It is the first `tune_*.py` driver in the repo, so the skill's "copy an existing driver" advice has nothing to copy yet. It stays untracked here and goes in the separate AITER pull request.
+- `--baseline tuned` (the default) uses the row of the op test's `_TUNED` table for the shape. `--baseline default` uses `gemm_a16w16`'s own defaults. The defaults gave 2.9x, 1.7x, and 1.02x for 256, 1024, and 4096 M. The tuned rows gave 1.18x, 1.07x, and 1.015x. `_TUNED` stands in for the dispatcher pick. A production run baselines against its tuned CSV rows.
+- `FLYDSL_GPU_ARCH=gfx950` lets the validator run with no device access, so space and validity checks run outside a gpuq lease.
+
+Run record (2026-12-10), all from `/workspaces/aiter/flydsl_venv/bin/python`, FlyDSL 0.5.5, one gfx950 GPU per lease through `gpuq`, GPU phases only:
+
+- Self-test: four planted output faults, all caught (NaN, zeroed tile, constant offset, 3% scale). Re-run after the black and ruff pass: still passes.
+- Search, `hill`, 64 evaluations per problem, tuned baseline. Seed 0: 256x4096x4096 1.18x (p 0.006), 1024x4096x4096 1.07x (p 0.002), 4096x4096x4096 1.015x (p 0.077). Seed 1: 1.22x, 1.10x, 1.00x (p 1.0).
+- Op test with the tuned rows: passed, error 0.
+- Winners round-trip through `flydsl_hgemm_kernel_name` and `get_flydsl_hgemm_kernel_params`. Nothing was written to a CSV.
+- Driver passes `black` and `ruff check` from the venv. Not yet checked with the CI-pinned ruff 0.16.0.
+- Open gaps, listed in the example: no resource or spill read, no A/A, no recompiled copy, no held-out set, no route table, no planted faults in kernel source.
+- Staged, not committed (2026-12-10): the new reference and the `SKILL.md` edit in `kernel-skills`, and the driver and this plan in `aiter`. The driver belongs in the separate AITER pull request.
 
 ### Phase 4 — Select the evaluation families
 
