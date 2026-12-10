@@ -124,6 +124,28 @@ def test_m31_fused_layout():
                 assert config.fused_stage1.bf16_rows_always
 
 
+def test_m31_ep8_fused_layout():
+    """EP8 MiniMax-M3.1 (16 experts a rank): the small-input kernel only, SwiGLU-OAI at 7, both quants, BF16 rows
+    on every rank."""
+    m31 = dict(V4_PRO, model_dim=6144, inter_dim=3072, experts=128, topk=4)
+    m31.update(act="swigluoai", swiglu_limit=7.0)
+    for quant in ("a8w4", "a4w4"):
+        assert fused_layout_supported(**{**m31, "quant": quant})
+    assert not fused_layout_supported(**{**m31, "act": "silu"})
+    shape = {
+        "world_size": 8,
+        "experts_per_rank": 16,
+        "model_dim": 6144,
+        "inter_dim": 3072,
+    }
+    assert tuple(shape.values()) in SMALL_M_ONLY_LAYOUTS
+    for quant in ("a8w4", "a4w4"):
+        for mtpr in (256, 512):
+            for tokens in (1, 104, mtpr):
+                config = select_fused_config(tokens, mtpr, **shape, quant=quant)
+                assert config.fused_stage1.bf16_rows_always
+
+
 def test_bf16_wire_drops_aligned_pair_stage2():
     """p2p_quant="none" (combine_wire="bf16") takes the plain Stage2 where "auto" tunes the FP8-only aligned pair."""
     hits = 0
