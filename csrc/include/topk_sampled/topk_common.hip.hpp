@@ -18,11 +18,11 @@
 #include "topk_fp32_key.h"
 
 constexpr int WAVE_SIZE = opus::get_warp_size();
-// The kernels are wave64 code tuned for gfx950, and their launch plan assumes
-// its 256 CUs and 160 KiB of LDS (topk_shape.hip.hpp). A device pass for any
-// other target compiles each kernel to a trap so the module that carries them
+// The kernels are tuned for gfx950 (wave64) and also built for gfx1250 (wave32);
+// the launch plan assumes 256 CUs and 160 KiB of LDS (topk_shape.hip.hpp). A
+// device pass for any other target compiles each kernel to a trap so the module
 // still builds there; topk_sampled_supports() keeps them from being launched.
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx950__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx950__) && !defined(__gfx1250__)
 #define TOPK_SAMPLED_DEVICE 0
 #else
 #define TOPK_SAMPLED_DEVICE 1
@@ -38,7 +38,7 @@ constexpr int RADIX_PASSES = 4; // 4 x 8-bit covers all 32 sortable bits
 constexpr int HIST_REP   = 4;
 constexpr int HIST_SLOTS = 256 * HIST_REP;
 
-constexpr int MAX_WAVES_PER_BLOCK = 16;
+constexpr int MAX_WAVES_PER_BLOCK = 1024 / WAVE_SIZE;
 
 // Phase A sampling geometry: NUM_CHUNKS contiguous runs of CHUNK floats each.
 // Contiguous runs (not stride-1-of-32) so the DRAM traffic equals the useful
@@ -601,8 +601,8 @@ constexpr int WIDE_FINE         = 1 << WIDE_BITS;
 constexpr int WIDE_COARSE_SLOTS = WIDE_COARSE * HIST_REP;
 constexpr int WIDE_WORDS        = WIDE_COARSE_SLOTS + WIDE_FINE;
 static_assert(!TOPK_SAMPLED_DEVICE ||
-                  (WIDE_COARSE == WAVE_SIZE && WIDE_FINE == WIDE_COARSE * WAVE_SIZE),
-              "the two-level scan puts one bucket per lane at each level");
+                  (WIDE_COARSE % WAVE_SIZE == 0 && WIDE_FINE == WIDE_COARSE * WIDE_COARSE),
+              "the two-level scan puts WIDE_COARSE / WAVE_SIZE buckets per lane at each level");
 
 __host__ __device__ static inline constexpr int wide_buffer_count(int nwide, bool reuse)
 {
@@ -631,7 +631,77 @@ __device__ __forceinline__ void block_find_pivot_wide_wave0(const uint32_t* __re
                                                             uint32_t* __restrict__ s_scan,
                                                             int ek)
 {
-    if(threadIdx.x < WAVE_SIZE)
+    if constexpr(WIDE_COARSE != WAVE_SIZE)
+    {
+        // wave32: lane l owns buckets [PL l, PL l + PL) at each level.
+        constexpr int PL = WIDE_COARSE / WAVE_SIZE;
+        if(threadIdx.x < WAVE_SIZE)
+        {
+            const int lane = (int)threadIdx.x;
+            uint32_t cv[PL];
+            uint32_t ct = 0;
+#pragma unroll
+            for(int j = 0; j < PL; j++)
+            {
+                cv[j] = 0;
+#pragma unroll
+                for(int r = 0; r < HIST_REP; r++)
+                    cv[j] += s_coarse[(lane * PL + j) * HIST_REP + r];
+                ct += cv[j];
+            }
+            uint32_t acc = wave_suffix_sum(ct) - ct;
+            int cj       = -1;
+            uint32_t ca  = 0;
+#pragma unroll
+            for(int j = PL - 1; j >= 0; j--)
+            {
+                const uint32_t nxt = acc;
+                acc += cv[j];
+                if(ek > 0 && acc >= (uint32_t)ek && nxt < (uint32_t)ek)
+                {
+                    cj = j;
+                    ca = nxt;
+                }
+            }
+            const uint64_t cbal    = __ballot(cj >= 0);
+            const int csrc         = cbal != 0ull ? __builtin_ctzll(cbal) : 0;
+            const int cb           = csrc * PL + (int)wave_bcast((uint32_t)cj, csrc);
+            const uint32_t above_c = wave_bcast(ca, csrc);
+
+            uint32_t fv[PL];
+            uint32_t ft = 0;
+#pragma unroll
+            for(int j = 0; j < PL; j++)
+            {
+                fv[j] = cbal != 0ull ? s_fine[cb * WIDE_COARSE + lane * PL + j] : 0u;
+                ft += fv[j];
+            }
+            acc        = above_c + wave_suffix_sum(ft) - ft;
+            int fj     = -1;
+            uint32_t fa = 0;
+#pragma unroll
+            for(int j = PL - 1; j >= 0; j--)
+            {
+                const uint32_t nxt = acc;
+                acc += fv[j];
+                if(ek > 0 && acc >= (uint32_t)ek && nxt < (uint32_t)ek)
+                {
+                    fj = j;
+                    fa = nxt;
+                }
+            }
+            const uint64_t fbal = __ballot(fj >= 0);
+            const int fsrc      = fbal != 0ull ? __builtin_ctzll(fbal) : 0;
+            const int fb        = fsrc * PL + (int)wave_bcast((uint32_t)fj, fsrc);
+            const uint32_t af   = wave_bcast(fa, fsrc);
+            if(cbal != 0ull && fbal != 0ull && lane == 0)
+            {
+                s_scan[0] = (uint32_t)(cb * WIDE_COARSE + fb);
+                s_scan[1] = af;
+            }
+        }
+    }
+    else if(threadIdx.x < WAVE_SIZE)
     {
         const int lane = (int)threadIdx.x;
         uint32_t cv    = 0;
@@ -1158,8 +1228,8 @@ __host__ __device__ constexpr int stable_win_reps(int nwin)
     return 2 * 4 * nwin <= HIST_SLOTS ? 4 : 2 * 2 * nwin <= HIST_SLOTS ? 2 : 1;
 }
 static_assert(2 * STABLE_WIN_MAX <= HIST_SLOTS, "the window counts live in s_hist");
-static_assert(!TOPK_SAMPLED_DEVICE || STABLE_WIN_WORDS == 4 * WAVE_SIZE,
-              "one 16-byte load per lane covers a bitmap");
+static_assert(!TOPK_SAMPLED_DEVICE || STABLE_WIN_WORDS % (4 * WAVE_SIZE) == 0,
+              "16-byte loads per lane cover a bitmap");
 
 template <bool WRITE_VALUES, bool NAN_ONE, typename ColFn>
 __device__ __forceinline__ void block_gather_by_window(int c,

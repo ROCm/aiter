@@ -1630,7 +1630,7 @@ int64_t topk_sampled_workspace_size(int64_t numRows, int64_t stride0, int64_t k)
     return static_cast<int64_t>(sampled::ws_layout(M, cap).total);
 }
 
-// gfx950 only: elsewhere the kernels are traps (TOPK_SAMPLED_DEVICE), and the
+// gfx950 and gfx1250 only: elsewhere the kernels are traps (TOPK_SAMPLED_DEVICE), and the
 // launch plan's LDS would not fit -- at N=262144 k=2048 phase_c asks for
 // 100,352 B of dynamic LDS at M=1 and 67,584 B at M=64, against gfx942's
 // 65,536 B. Answered per device: one process can drive gfx942 and gfx950 GPUs
@@ -1651,8 +1651,9 @@ static bool sampled_device_ok(int device)
     }
     hipDeviceProp_t prop;
     HIP_CALL(hipGetDeviceProperties(&prop, device));
-    const bool ok = std::strncmp(prop.gcnArchName, "gfx950", 6) == 0 &&
-                    (prop.gcnArchName[6] == '\0' || prop.gcnArchName[6] == ':');
+    const char* a = prop.gcnArchName;
+    const bool ok = (std::strncmp(a, "gfx950", 6) == 0 && (a[6] == '\0' || a[6] == ':')) ||
+                    (std::strncmp(a, "gfx1250", 7) == 0 && (a[7] == '\0' || a[7] == ':'));
     if(device < kCached)
         verdict[device].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;

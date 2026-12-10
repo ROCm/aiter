@@ -137,8 +137,10 @@ __global__ void phase_b_filter_coop(const float* __restrict__ input,
     // then every 512-thread block reserves 40 KB it cannot use -- measured at 7 to
     // 14% (m=4096 n=131072 goes 540.1 to 615.2us with sixteen waves' staging).
     // Sized at launch instead, each block reserves exactly what its width needs.
+    // Per-wave share of a block's staging, which the host sizes in wave64 units.
+    constexpr int WSTAGE_WAVE = WSTAGE_CAP_COOP * WAVE_SIZE / 64;
     extern __shared__ uint64_t wbuf[];
-    uint64_t* buf      = wbuf + (size_t)wid * WSTAGE_CAP_COOP;
+    uint64_t* buf      = wbuf + (size_t)wid * WSTAGE_WAVE;
     uint64_t* row_base = cand_pack + (size_t)row * cap;
     (void)nwaves;
 
@@ -156,7 +158,7 @@ __global__ void phase_b_filter_coop(const float* __restrict__ input,
     const int iters    = (i1 > i0) ? ((i1 - i0) + stride - 1) / stride : 0;
 
     int bcnt                    = 0;
-    constexpr int COOP_DRAIN_AT = WSTAGE_CAP_COOP - 4 * WAVE_SIZE;
+    constexpr int COOP_DRAIN_AT = WSTAGE_WAVE - 4 * WAVE_SIZE;
     // Sticky per wave. Once a drain finds the row's candidate area full the row is
     // marked bad and phase_c falls back for it, so nothing this wave stages after
     // that is ever read. Staging still runs -- bcnt restarts from 0, so every

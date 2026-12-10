@@ -2859,7 +2859,8 @@ def test_sampled_nan_order():
     """topk_select ranks a NaN of either sign above +inf and returns the input's
     own bits; top_k_per_row_prefill keeps the sign order its radix paths use."""
     rows, N, k = T._SAMPLED_PREFILL_MAX_ROWS, _SAMPLED_N, 512
-    if not aiter.topk_sampled_supports(rows, N, k):
+    # routing checks: only where `sampled` routes (gfx1250 serves it unrouted)
+    if not aiter.topk_sampled_supports(rows, N, k) or not T._sampled_on_device(0):
         print("[sampled_nan] SKIP: `sampled` does not serve this shape here")
         return
     torch.manual_seed(1)
@@ -3134,16 +3135,17 @@ def test_sampled_stable_contract():
                 ), f"k={k}: {m} rows, nan_high={nan_high}"
         assert torch.equal(idx, _per_row_stable(x, rs, re, k, True)), f"k={k}: FlyDSL"
 
-        with _use_sampled(True):
-            assert (
-                S._choose(rows, N, N, k, 64, False, "low", False, True, 0, True)
-                == "sampled"
-            ), f"k={k}: tie='low' must exercise `sampled`"
-            got = aiter.topk_select(x, k, tie="low")[1]
-        full = _bounds(rows, N)
-        assert torch.equal(
-            got, _stable_ref(x, *full, k, _nan_high_key)
-        ), f"k={k}: tie='low'"
+        if T._sampled_on_device(0):
+            with _use_sampled(True):
+                assert (
+                    S._choose(rows, N, N, k, 64, False, "low", False, True, 0, True)
+                    == "sampled"
+                ), f"k={k}: tie='low' must exercise `sampled`"
+                got = aiter.topk_select(x, k, tie="low")[1]
+            full = _bounds(rows, N)
+            assert torch.equal(
+                got, _stable_ref(x, *full, k, _nan_high_key)
+            ), f"k={k}: tie='low'"
 
         # One row, three batch sizes, first and last place: one answer.
         probe = x[3:4]
@@ -3155,13 +3157,17 @@ def test_sampled_stable_contract():
                     b[pos] = probe[0]
                     s, e = _bounds(m, N)
                     idx = _sampled_stable(b, s, e, k)[0]
-                    sel = aiter.topk_select(b, k, tie="low")[1]
+                    routed = T._sampled_on_device(0)
+                    sel = aiter.topk_select(b, k, tie="low")[1] if routed else idx
                     outs.append((idx[pos], sel[pos]))
         for a, b in outs[1:]:
             assert torch.equal(a, outs[0][0]) and torch.equal(
                 b, outs[0][1]
             ), f"k={k}: a row's answer moved with its batch"
 
+    if not T._sampled_on_device(0):
+        print("[sampled_stable] PASS (routing checks skipped: `sampled` does not route here)")
+        return
     # tie='low' takes -0.0 and +0.0 as one value on `stream`, and `sampled`
     # does not, so it stands in for `decode` only; `deterministic` promises no
     # direction and takes it on both. Neither takes it past

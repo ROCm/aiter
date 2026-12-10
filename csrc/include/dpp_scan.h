@@ -38,12 +38,18 @@ __device__ __forceinline__ T row_inclusive_sum_dpp(T x)
     return x;
 }
 
-// Inclusive add-scan across one wave64. Take T unsigned when two 16-bit counts
+// Inclusive add-scan across one wave (wave64, or wave32 on gfx1250). Take T unsigned when two 16-bit counts
 // share a dword: the total may set bit 31 though neither field carries.
 template <typename T>
 __device__ __forceinline__ T wave_inclusive_sum_dpp(T x)
 {
     x = row_inclusive_sum_dpp(x);
+    if constexpr(opus::get_warp_size() == 32)
+    {
+        // wave32 (no row_bcast on gfx10+): the upper row adds lane 15's total.
+        const T lo = (T)__builtin_amdgcn_readlane((int)x, 15);
+        return __builtin_amdgcn_mbcnt_lo(~0u, 0u) >= 16 ? x + lo : x;
+    }
     x = dpp_add<0x142, 0xa, 0xf>(x); // row_bcast:15
     x = dpp_add<0x143, 0xc, 0xf>(x); // row_bcast:31
     return x;
