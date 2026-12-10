@@ -103,25 +103,12 @@ def bench_fn(
     gating: bool,
     activation: str | None = None,
     e2e_fused: bool = False,
+    bias: bool = False,
+    no_y: bool = False,
     **kwargs,
 ):
     # NOTE: Assume bias and output has the same dtype
     c_dtype = torch.bfloat16
-    bencher.build_pool(
-        [
-            functools.partial(
-                generate_ff_inputs,
-                batch,
-                hidden_dim,
-                intermediate_dim,
-                c_dtype,
-                layout=layout,
-                gating=gating,
-                output=True,
-            )
-        ],
-        [_POOL_KEYS if e2e_fused else _POOL_KEYS_INTERMEDIATE],
-    )
     elem = c_dtype.itemsize
 
     # flops
@@ -137,28 +124,64 @@ def bench_fn(
         if activation is not None:
             flops += batch * intermediate_dim
 
-    # memory transfer
-    if gating:
-        mem_read = (batch * intermediate_dim) * elem + (
-            hidden_dim * intermediate_dim * 2
-        ) * elem
-    else:
-        mem_read = (
-            batch * intermediate_dim * elem + (hidden_dim * intermediate_dim) * elem
-        )
+    # memory transfer: read x (batch x hidden), w1 and w2, write y (batch x hidden)
+    w1_elems = hidden_dim * intermediate_dim * (2 if gating else 1)
+    w2_elems = intermediate_dim * hidden_dim
+    mem_read = (batch * hidden_dim + w1_elems + w2_elems) * elem
     mem_write = (batch * hidden_dim) * elem
+
+    # -no_y: do not pass y, so the call allocates it.
+    rot_keys = _POOL_KEYS if e2e_fused else _POOL_KEYS_INTERMEDIATE
+    if no_y:
+        rot_keys = rot_keys[:-1] + ["_"]
+    fixed_gens, fixed_keys = None, None
+    if bias:
+        # The same b_up and b_down on every call.
+        fixed_gens = [
+            lambda: (
+                torch.randn(intermediate_dim, dtype=c_dtype, device="cuda"),
+                torch.randn(hidden_dim, dtype=c_dtype, device="cuda"),
+            )
+        ]
+        fixed_keys = [["b_up", "b_down"]]
+        mem_read += (intermediate_dim + hidden_dim) * elem
     mem = mem_read + mem_write
+    bencher.build_pool(
+        [
+            functools.partial(
+                generate_ff_inputs,
+                batch,
+                hidden_dim,
+                intermediate_dim,
+                c_dtype,
+                layout=layout,
+                gating=gating,
+                output=True,
+            )
+        ],
+        [rot_keys],
+        fixed_gens,
+        fixed_keys,
+    )
 
     if e2e_fused:
         fn = ff_a16w16_fused_gated if gating else ff_a16w16_fused_ungated
 
-        def kernel_fn(x, w1, w2, y):
-            fn(x, w1, w2, c_dtype, y=y, activation=activation)
+        def kernel_fn(x, w1, w2, y=None, b_up=None, b_down=None):
+            fn_kwargs = {"activation": activation}
+            if y is not None:
+                # The fused kernels add to a given y by default; overwrite it, so
+                # that every timed call computes the result (with a zero fill of y
+                # when the config has more than one program along N).
+                fn_kwargs.update(y=y, accumulate=False)
+            if b_up is not None:
+                fn_kwargs.update(b_up=b_up, b_down=b_down)
+            fn(x, w1, w2, c_dtype, **fn_kwargs)
 
     else:
         fn = ff_a16w16_gated if gating else ff_a16w16_nogate
 
-        def kernel_fn(x, w1, w2, intermediate, y):
+        def kernel_fn(x, w1, w2, intermediate, y=None):
             fn(
                 x,
                 w1,
@@ -208,6 +231,8 @@ def run_model_benchmark(args, bencher):
             gating=not args.ungated,
             activation=args.activation,
             e2e_fused=args.e2e,
+            bias=args.bias,
+            no_y=args.no_y,
         )
 
     bench_a16w16.run(save_path="." if args.o else None, print_data=True)
@@ -237,6 +262,8 @@ def run_shape_benchmark(args, bencher):
             gating=not args.ungated,
             activation=args.activation,
             e2e_fused=args.e2e,
+            bias=args.bias,
+            no_y=args.no_y,
         )
 
     bench_a16w16.run(save_path="." if args.o else None, print_data=True)
@@ -284,7 +311,21 @@ def parse_args():
     parser.add_argument(
         "-e2e", action="store_true", help="Bench end-to-end (E2E) fused kernel."
     )
-    return get_ff_args(parser)
+    parser.add_argument(
+        "-bias",
+        action="store_true",
+        help="Pass b_up and b_down (ungated E2E fused kernel only).",
+    )
+    parser.add_argument(
+        "-no_y",
+        action="store_true",
+        help="Do not pass y; the call allocates the output. Without it, y is passed "
+        "and the fused (-e2e) kernels overwrite it (accumulate=False).",
+    )
+    args, defaults = get_ff_args(parser)
+    if args.bias and not (args.e2e and args.ungated):
+        parser.error("-bias needs -e2e and -ungated")
+    return args, defaults
 
 
 def main():

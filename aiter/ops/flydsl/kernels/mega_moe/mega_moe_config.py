@@ -68,8 +68,8 @@ V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
 V41_FLASH_DRAFT_TOPK = 3
-# Its EP8 layout, 16 experts a rank: a fused layout of the small-input kernel only (SMALL_M_ONLY_LAYOUTS); larger
-# calls keep the staged route.
+# Its EP8 layout, 16 experts a rank: a fused layout of the small-input kernel only (SMALL_M_ONLY_LAYOUTS), up to
+# 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR); larger calls keep the staged route.
 V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
 # The draft MoE on every expert-parallel width (1, 2, 4 or 8 ranks); the EP1 / EP2 / EP4 ones take the staged
 # route only. Every route of each returns BF16 rows (BF16_RETURN_LAYOUTS).
@@ -141,6 +141,52 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 # (layout, instance capacity) whose large-input kernel is faster than the small-input one from fewer than
 # SMALL_M_MAX_MTPR rows a rank: the small-input route's last max_tokens there (measured on gfx950).
 SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
+# Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8
+# DSpark draft MoE (16 experts a rank, topk 3) returns BF16 rows, which the large-input kernel cannot send (FP8
+# combine only, SMALL_M_ONLY_LAYOUTS): its 1024-token small-input runtime keeps the 513..1024-row calls (a DEP8
+# decode step of ~86..170 rows x 6 MTP tokens) off the staged route. The SH_SYNC area of the shared_in kernels is
+# sized for SMALL_M_MAX_MTPR; the draft layout has no shared_in.
+SMALL_M_LAYOUT_MAX_MTPR = {V41_FLASH_EP8_DRAFT_LAYOUT: 1024}
+
+
+def small_m_max_mtpr(
+    world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
+) -> int:
+    """Largest small-input capacity of a layout (SMALL_M_MAX_MTPR unless SMALL_M_LAYOUT_MAX_MTPR lists it)."""
+    return SMALL_M_LAYOUT_MAX_MTPR.get(
+        (world_size, experts_per_rank, model_dim, inter_dim), SMALL_M_MAX_MTPR
+    )
+
+
+def default_small_m_mtprs(
+    world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
+) -> tuple[int, ...]:
+    """The small-input capacities a routed MegaMoEV2 builds by default: DEFAULT_SMALL_M_MTPRS, and the powers of two
+    past them up to the layout's small_m_max_mtpr."""
+    top = small_m_max_mtpr(world_size, experts_per_rank, model_dim, inter_dim)
+    extra = tuple(
+        1 << b for b in range(SMALL_M_MAX_MTPR.bit_length(), top.bit_length())
+    )
+    return DEFAULT_SMALL_M_MTPRS + extra
+
+
+def instance_small_m_mtprs(
+    small_m_mtprs: tuple[int, ...] | None,
+    routed: bool,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+) -> tuple[int, ...]:
+    """The small-input capacities a MegaMoEV2 instance (and MegaV2Spec) builds: the pinned
+    small_m_mtprs, else default_small_m_mtprs of the layout when routed, else none."""
+    if small_m_mtprs is not None:
+        return tuple(small_m_mtprs)
+    if not routed:
+        return ()
+    return default_small_m_mtprs(world_size, experts_per_rank, model_dim, inter_dim)
+
+
 # Instance capacities the large-input persistent kernel is built for, on every fused layout. At 32768 every layout
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
@@ -765,8 +811,8 @@ def fused_layout_supported(
     served with (FUSED_QUANTS, 10.0 and SiLU unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list
     it), on gfx950.
 
-    The small-input kernel serves every such layout up to SMALL_M_MAX_MTPR rows a
-    rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
+    The small-input kernel serves every such layout up to small_m_max_mtpr(layout)
+    rows a rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
     of the layouts outside SMALL_M_ONLY_LAYOUTS.
     """
     layout = (world_size, model_dim, inter_dim, experts, topk)
@@ -825,18 +871,19 @@ def small_m_route_max_tokens(mtpr: int, layout: tuple, a_dtype: str) -> int:
     return SMALL_M_ROUTE_MAX_TOKENS.get((layout, mtpr), SMALL_M_MAX_MTPR)
 
 
-def small_m_mtprs_for(mtpr: int, mtprs=DEFAULT_SMALL_M_MTPRS) -> tuple[int, ...]:
+def small_m_mtprs_for(
+    mtpr: int, mtprs=DEFAULT_SMALL_M_MTPRS, *, max_mtpr: int = SMALL_M_MAX_MTPR
+) -> tuple[int, ...]:
     """Small-input capacities an instance of capacity ``mtpr`` can reach.
 
     A call picks the smallest capacity >= its max_tokens, so capacities above
-    the first one that covers ``mtpr`` are never used.
+    the first one that covers ``mtpr`` are never used. ``max_mtpr``: the
+    layout's largest small-input capacity (small_m_max_mtpr).
     """
     mtprs = sorted({int(m) for m in mtprs})
     for m in mtprs:
-        if m <= 0 or m & (m - 1) or m > SMALL_M_MAX_MTPR:
-            raise ValueError(
-                f"small_m_mtprs: {m} must be a power of two <= {SMALL_M_MAX_MTPR}"
-            )
+        if m <= 0 or m & (m - 1) or m > max_mtpr:
+            raise ValueError(f"small_m_mtprs: {m} must be a power of two <= {max_mtpr}")
     reachable = [m for m in mtprs if m < mtpr]
     reachable += [m for m in mtprs if m >= mtpr][:1]
     return tuple(reachable)
@@ -1800,7 +1847,17 @@ def build_mega_moe_bundle_plan(
         entries=tuple(entries),
         stage1_variants=tuple(stage1_variants),
         stage2_variants=tuple(stage2_variants),
-        small_m_mtprs=small_m_mtprs_for(mtpr, small_m_mtprs) if small_m_mtprs else (),
+        small_m_mtprs=(
+            small_m_mtprs_for(
+                mtpr,
+                small_m_mtprs,
+                max_mtpr=small_m_max_mtpr(
+                    world_size, experts_per_rank, model_dim, inter_dim
+                ),
+            )
+            if small_m_mtprs
+            else ()
+        ),
         large_m=large_m,
         small_m_max_tokens=small_m_route_max_tokens(
             mtpr, (world_size, experts_per_rank, model_dim, inter_dim), a_dtype
@@ -2313,8 +2370,11 @@ def _tune_v41_flash_ep8_draft_small(
     The 48-expert EP8 tune (_tune_v41_flash_ep8_small, without its per-bucket table) with a BF16 GEMM2 return on
     every rank (bf16_rows_always, BF16_RETURN_LAYOUTS), as the layout's staged route. The activations (MXFP8),
     weights (FP4) and BF16 return are the staged route's; only the route and its schedule change.
+
+    The 1024 bucket (the 1024-token runtime, SMALL_M_LAYOUT_MAX_MTPR) takes the 512 bucket's knobs (its early GEMM2
+    claim); its stage geometry (_small_m_stage1 / _small_m_stage2) is the 512 bucket's already.
     """
-    config = _tune_v41_flash_ep8_small(config, bucket)
+    config = _tune_v41_flash_ep8_small(config, min(bucket, SMALL_M_MAX_MTPR))
     return replace(
         config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
     )
@@ -2902,7 +2962,9 @@ def _fused_config(
         world_size, experts_per_rank, model_dim, inter_dim
     ) or (world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64
-    if mtpr in LARGE_M_MTPRS:
+    if mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(
+        world_size, experts_per_rank, model_dim, inter_dim
+    ):
         config = _large_m_config(expert_waves)
         if layout == V41_FLASH_EP4_LAYOUT:
             config = _tune_v41_flash_ep4_large(config, bucket)
@@ -2983,7 +3045,7 @@ def select_fused_config(
     inter_dim: int = V4_INTER_DIM,
     quant: str = "a8w4",
 ) -> MegaMoEConfig:
-    """Small-input (MTPR <= SMALL_M_MAX_MTPR) or large-input (MTPR in LARGE_M_MTPRS)
+    """Small-input (MTPR <= small_m_max_mtpr(layout)) or large-input (MTPR in LARGE_M_MTPRS)
     config of a fused_layout_supported() layout (default: EP8 DeepSeek-V4-Pro) and
     FUSED_QUANTS quant for ``tokens`` rows on a rank; an idle rank takes the 1-token
     config. The large-input route passes the call's EP-wide max_tokens, at least
@@ -2993,7 +3055,9 @@ def select_fused_config(
         raise ValueError(f"quant={quant!r} must be one of {FUSED_QUANTS}")
     if mtpr <= 0 or mtpr & (mtpr - 1):
         raise ValueError(f"mtpr={mtpr} must be a positive power of two")
-    if mtpr > SMALL_M_MAX_MTPR and not large_m_layout_mtpr(
+    if mtpr > small_m_max_mtpr(
+        world_size, experts_per_rank, model_dim, inter_dim
+    ) and not large_m_layout_mtpr(
         mtpr,
         world_size=world_size,
         experts_per_rank=experts_per_rank,
