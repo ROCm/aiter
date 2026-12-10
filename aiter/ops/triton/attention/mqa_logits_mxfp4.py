@@ -194,6 +194,7 @@ def mxfp4_paged_mqa_logits(
     block_tables: torch.Tensor,
     max_model_len: int,
     out: torch.Tensor | None = None,
+    keys: tuple | None = None,
 ) -> torch.Tensor:
     """
     Decode / MTP-verify indexer logits over a paged MXFP4 cache.
@@ -208,6 +209,11 @@ def mxfp4_paged_mqa_logits(
                   [B, next_n] / [B * next_n] int32, the keys each row sees
     block_tables: [B, max_blocks] int32
     out:          optional [B * next_n, >= max_model_len] float32, unit column stride
+    keys:         optional (k, norm_weight, norm_bias, eps, slots): also LayerNorm + MXFP4
+                  quantize the raw bf16 keys k [B * next_n, >= 128] (unit column stride)
+                  into their int64 cache slots [<= B * next_n] (negative: none), as
+                  vLLM's indexer prologue does, before scoring: row n of request b's key
+                  sits at its last visible position (page size 64, natural layout)
 
     Returns out (or a new [B * next_n, max_model_len] float32 tensor) holding the
     logits of the keys each row sees; other entries are untouched.
@@ -249,6 +255,32 @@ def mxfp4_paged_mqa_logits(
             triton.cdiv(max(1, max_model_len), block_size),
         ),
     )
+    key_args = {}
+    if keys is not None:
+        k, norm_w, norm_b, eps, slots = keys
+        if (
+            block_size != 64
+            or k.dtype != torch.bfloat16
+            or k.stride(1) != 1
+            or k.shape[0] != batch * next_n
+            or k.shape[1] < 128
+            or slots.dtype != torch.int64
+            or slots.numel() > batch * next_n
+            or (slots.numel() and slots.stride(0) != 1)
+            or norm_w.dtype != torch.float32
+            or norm_b.dtype != torch.float32
+        ):
+            raise ValueError("mxfp4_paged_mqa_logits: keys (k bf16, fp32 norm, int64 slots)")
+        key_args = dict(
+            key_ptr=k,
+            stride_key=k.stride(0),
+            norm_w_ptr=norm_w,
+            norm_b_ptr=norm_b,
+            eps=eps,
+            slot_ptr=slots,
+            num_keys=slots.numel(),
+            KEYS=True,
+        )
     paged[(batch, splits)](
         q,
         cache,
@@ -273,5 +305,6 @@ def mxfp4_paged_mqa_logits(
         SUB_N=cfg["SUB_N"],
         NUM_BUFFERS=cfg["NUM_BUFFERS"],
         num_warps=nw,
+        **key_args,
     )
     return out

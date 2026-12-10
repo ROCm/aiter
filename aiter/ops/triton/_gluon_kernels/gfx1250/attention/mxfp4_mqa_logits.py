@@ -36,6 +36,104 @@ def _page_descs(kv_ptr, page, stride_blk, PAGE: gl.constexpr, k_sl, s_sl):
     return k_desc, s_desc
 
 
+@gluon.jit
+def _welford_pair(mean, m2, OFF: gl.constexpr, COUNT: gl.constexpr):
+    """torch's cuWelfordCombine of lanes i and i + OFF of [R, 2 * OFF], COUNT values each."""
+    R: gl.constexpr = mean.shape[0]
+    own_mean, other_mean = gl.split(gl.permute(gl.reshape(mean, [R, 2, OFF]), [0, 2, 1]))
+    own_m2, other_m2 = gl.split(gl.permute(gl.reshape(m2, [R, 2, OFF]), [0, 2, 1]))
+    delta = own_mean - other_mean
+    mean = 0.5 * other_mean + 0.5 * own_mean
+    return mean, (other_m2 + own_m2) + delta * delta * (COUNT * 0.5)
+
+
+@gluon.jit
+def _index_keys(kv_ptr, stride_kv, norm_w_ptr, norm_b_ptr, eps, rows, live, NP: gl.constexpr):
+    """vLLM's fused-prologue key of each row: bf16 LayerNorm as torch 2.13 on gfx1250
+    (Welford, 32 lanes x 4, tree), then MXFP4. Returns e2m1 bytes [NP, 64] and e8m0 [NP, 4]."""
+    # a row a thread: every combine and split stays in registers
+    KL: gl.constexpr = gl.BlockedLayout([1, 32, 4], [32, 1, 1], [gl.num_warps(), 1, 1], [2, 1, 0])
+    r3 = gl.convert_layout(rows, gl.SliceLayout(1, gl.SliceLayout(2, KL)))[:, None, None]
+    l3 = gl.convert_layout(live, gl.SliceLayout(1, gl.SliceLayout(2, KL)))[:, None, None]
+    lane = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(2, KL)))[None, :, None]
+    jj = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, KL)))[None, None, :]
+    d = lane * 4 + jj
+    x = gl.load(kv_ptr + r3.to(gl.int64) * stride_kv + d, mask=l3 & (d < 128), other=0.0)
+    x = x.to(gl.float32)
+    mean = gl.zeros([NP, 32], gl.float32, gl.SliceLayout(2, KL))
+    m2 = gl.zeros([NP, 32], gl.float32, gl.SliceLayout(2, KL))
+    for j in gl.static_range(4):
+        v = gl.sum(gl.where(jj == j, x, 0.0), 2)
+        delta = v - mean
+        # v_rcp_f32 reciprocals; only 1/3 is inexact
+        rcp = 0.3333333134651184 if j == 2 else 1.0 / (j + 1.0)
+        mean = gl.fma(delta, rcp, mean)
+        m2 = gl.fma(delta, v - mean, m2)
+    mean, m2 = _welford_pair(mean, m2, 16, 4)
+    mean, m2 = _welford_pair(mean, m2, 8, 8)
+    mean, m2 = _welford_pair(mean, m2, 4, 16)
+    mean, m2 = _welford_pair(mean, m2, 2, 32)
+    mean, m2 = _welford_pair(mean, m2, 1, 64)
+    mean = gl.convert_layout(gl.sum(mean, 1), gl.SliceLayout(1, gl.SliceLayout(2, KL)))
+    m2 = gl.convert_layout(gl.sum(m2, 1), gl.SliceLayout(1, gl.SliceLayout(2, KL)))
+    rstd = gl.rsqrt(m2 / 128.0 + eps)[:, None, None]
+    w = gl.load(norm_w_ptr + d).to(gl.bfloat16).to(gl.float32)
+    bb = gl.load(norm_b_ptr + d).to(gl.bfloat16).to(gl.float32)
+    t = rstd * (x - mean[:, None, None])
+    y = gl.fma(w, t, bb)
+    bits = y.to(gl.int32, bitcast=True)
+    # torch rounds element 2 of each 4 once (v_fma_mixlo_bf16): break ties
+    exact = gl.fma(w.to(gl.float64), t.to(gl.float64), bb.to(gl.float64) - y)
+    tie = ((bits & 0xFFFF) == 0x8000) & (d % 4 == 2)
+    step = gl.where((exact > 0) == (y > 0), 1, -1)
+    bits = gl.where(tie & (exact != 0), bits + step, bits)
+    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+    v = gl.reshape(bits.to(gl.float32, bitcast=True), [NP, 4, 32])
+    scale = gl.maximum(gl.max(gl.abs(v), 2) / 6.0, 1.0e-4)
+    sb = scale.to(gl.int32, bitcast=True)
+    expo = gl.minimum(((sb >> 23) & 255) + ((sb & 0x7FFFFF) != 0), 254)
+    scale = (expo << 23).to(gl.float32, bitcast=True)
+    xq = v / gl.expand_dims(scale, 2)
+    a = gl.abs(xq)
+    code = (a > 0.25).to(gl.uint8)
+    code += (a >= 0.75).to(gl.uint8)
+    code += (a > 1.25).to(gl.uint8)
+    code += (a >= 1.75).to(gl.uint8)
+    code += (a > 2.5).to(gl.uint8)
+    code += (a >= 3.5).to(gl.uint8)
+    code += (a > 5.0).to(gl.uint8)
+    code |= ((xq < 0) & (code != 0)).to(gl.uint8) << 3
+    lo, hi = gl.split(gl.reshape(code, [NP, 64, 2]))
+    return lo | (hi << 4), expo.to(gl.uint8)
+
+
+
+@gluon.jit
+def _patch_page(k_buf, s_buf, keys, scs, sel, offs, PAGE: gl.constexpr):
+    """Overwrite the LDS copy of a cache page with the rows' new keys at offs where sel."""
+    NW: gl.constexpr = gl.num_warps()
+    NP: gl.constexpr = keys.shape[0]
+    PL: gl.constexpr = gl.BlockedLayout([1, 16], [8, 4], [NW, 1], [1, 0])
+    SL: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [NW, 1], [1, 0])
+    page = k_buf.load(PL)
+    sc = s_buf.load(SL)
+    r = gl.arange(0, PAGE, layout=gl.SliceLayout(1, PL))[:, None]
+    rs = gl.arange(0, PAGE, layout=gl.SliceLayout(1, SL))[:, None]
+    rn = gl.arange(0, NP, layout=gl.SliceLayout(1, keys.type.layout))
+    rns = gl.arange(0, NP, layout=gl.SliceLayout(1, scs.type.layout))
+    for n in gl.static_range(NP):
+        hit = gl.sum(gl.where((rn == n) & sel, 1, 0), 0) > 0
+        off = gl.sum(gl.where(rn == n, offs, 0), 0)
+        kn = gl.sum(gl.where(rn[:, None] == n, keys.to(gl.int32), 0), 0)
+        sn = gl.sum(gl.where(rns[:, None] == n, scs.to(gl.int32), 0), 0)
+        kn = gl.convert_layout(kn.to(gl.uint8), gl.SliceLayout(0, PL))
+        sn = gl.convert_layout(sn.to(gl.uint8), gl.SliceLayout(0, SL))
+        page = gl.where((r == off) & hit, kn[None, :], page)
+        sc = gl.where((rs == off) & hit, sn[None, :], sc)
+    k_buf.store(page)
+    s_buf.store(sc)
+
+
 @gluon.jit(repr=_gluon_mxfp4_paged_mqa_logits_kernel_repr)
 def _gluon_mxfp4_paged_mqa_logits_kernel(
     q_ptr,  # uint8 packed e2m1 [B, NEXT_N, 32, 64], contiguous per request
@@ -60,8 +158,21 @@ def _gluon_mxfp4_paged_mqa_logits_kernel(
     NUM_WARPS: gl.constexpr,
     SUB_N: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
+    key_ptr=None,  # bf16 [B * NEXT_N, >= 128] raw keys (KEYS), row stride stride_key
+    stride_key=0,
+    norm_w_ptr=None,  # fp32 [128] LayerNorm weight / bias (KEYS)
+    norm_b_ptr=None,
+    eps=0.0,
+    slot_ptr=None,  # int64 [num_keys] cache slots, negative = no key (KEYS)
+    num_keys=0,
+    KEYS: gl.constexpr = False,
 ):
-    """Paged MXFP4 decode logits: request b's NEXT_N rows over the s-th share of its pages."""
+    """Paged MXFP4 decode logits: request b's NEXT_N rows over the s-th share of its pages.
+
+    KEYS also does the vLLM indexer prologue's key insert: the program owning the page of
+    row n's position (its row context - 1) LayerNorms + quantizes the key, writes it to the
+    cache slot and patches its own LDS copy of the page. No program reads another's write.
+    """
     H: gl.constexpr = 32
     D: gl.constexpr = 64  # e2m1 bytes per key
     NB: gl.constexpr = NUM_BUFFERS
@@ -140,6 +251,53 @@ def _gluon_mxfp4_paged_mqa_logits_kernel(
             gl.amd.gfx1250.tdm.async_load(kd, [0, 0], k_smem.index(j), pred=j < n_my)
             gl.amd.gfx1250.tdm.async_load(sd, [0, 0], s_smem.index(j), pred=j < n_my)
 
+        if KEYS:
+            NP: gl.constexpr = 8 if NEXT_N <= 8 else NEXT_N
+            KB: gl.constexpr = gl.BlockedLayout([1, 16], [8, 4], [NW, 1], [1, 0])
+            SB: gl.constexpr = gl.BlockedLayout([1, 4], [32, 1], [NW, 1], [1, 0])
+            rn = gl.arange(0, NP, layout=gl.SliceLayout(1, KB))
+            row = b * NEXT_N + rn
+            valid = (rn < NEXT_N) & (row < num_keys)
+            slot = gl.load(slot_ptr + row, mask=valid, other=-1).to(gl.int64)
+            if CTX_PER_ROW:
+                rc = gl.load(ctx_ptr + row, mask=rn < NEXT_N, other=0)
+            else:
+                rc = ctx - NEXT_N + rn + 1
+            pos = gl.minimum(rc, ctx) - 1
+            lp = gl.maximum(pos, 0) // PAGE
+            inside = (pos >= 0) & (lp < n_tiles)
+            own = valid & (slot >= 0) & inside & (lp % num_kv_splits == pid_s)
+            write = own | (valid & (slot >= 0) & (~inside) & (pid_s == 0))
+            phys = gl.load(bt_row + lp, mask=own, other=-1).to(gl.int64)
+            k_step = (lp - pid_s) // num_kv_splits
+            patch = own & (slot // PAGE == phys)
+            p_lo = gl.min(gl.where(patch, k_step, 1 << 30), 0)
+            p_hi = gl.max(gl.where(patch, k_step, -1), 0)
+            k_off = (slot % PAGE).to(gl.int32)
+            keys = gl.zeros([NP, D], gl.uint8, KB)
+            scs = gl.zeros([NP, 4], gl.uint8, SB)
+            if gl.max(write.to(gl.int32), 0) > 0:
+                keys, scs = _index_keys(
+                    key_ptr, stride_key, norm_w_ptr, norm_b_ptr, eps, row, write, NP
+                )
+                keys = gl.convert_layout(keys, KB)
+                scs = gl.convert_layout(scs, SB)
+                base = kv_ptr + (slot // PAGE) * stride_blk + (slot % PAGE) * D
+                gl.store(
+                    base[:, None] + gl.arange(0, D, layout=gl.SliceLayout(0, KB))[None, :],
+                    keys,
+                    mask=write[:, None],
+                )
+                sbase = gl.convert_layout(
+                    kv_ptr + (slot // PAGE) * stride_blk + PAGE * D + (slot % PAGE) * 4,
+                    gl.SliceLayout(1, SB),
+                )
+                gl.store(
+                    sbase[:, None] + gl.arange(0, 4, layout=gl.SliceLayout(0, SB))[None, :],
+                    scs,
+                    mask=gl.convert_layout(write, gl.SliceLayout(1, SB))[:, None],
+                )
+
         z = gl.zeros([NW, MW, SUB_N], gl.int32, mma)
         wl, col_r, row_r = _fp32_leaves(w, z, BM)
         row_c = gl.minimum(row_r, NEXT_N - 1)
@@ -156,6 +314,11 @@ def _gluon_mxfp4_paged_mqa_logits_kernel(
         o_base = logits_ptr + (b * NEXT_N).to(gl.int64) * stride_logits + kv0
         o_offs = row_c * stride_logits + col_r
         gl.amd.gfx1250.tdm.async_wait(2 * (NB - 1))
+        if KEYS:
+            if (p_lo == 0) | (p_hi == 0):
+                _patch_page(
+                    k_smem.index(0), s_smem.index(0), keys, scs, patch & (k_step == 0), k_off, PAGE
+                )
 
         k_bcast = gl.zeros([NW, D, SUB_N], gl.uint8, dot_b)
         ks_bcast = gl.zeros([NW, SUB_N, 4], gl.uint8, sc_b)
@@ -178,6 +341,17 @@ def _gluon_mxfp4_paged_mqa_logits_kernel(
                 else:
                     # page i + 1 has landed; refill this slot with page i + NB
                     gl.amd.gfx1250.tdm.async_wait(2 * (NB - 2))
+                    if KEYS:
+                        if (p_lo == i + 1) | (p_hi == i + 1):
+                            _patch_page(
+                                k_smem.index((i + 1) % NB),
+                                s_smem.index((i + 1) % NB),
+                                keys,
+                                scs,
+                                patch & (k_step == i + 1),
+                                k_off,
+                                PAGE,
+                            )
                     nb = i + NB  # its id: lane nb & 31 of the current chunk
                     if (nb & 31) == 0:
                         id_cur = id_nxt
