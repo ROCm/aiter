@@ -654,7 +654,8 @@ def mega_mhc(
     w_preshuffle_bf16=False takes the raw FP32 fn (24, 4*H) instead. On gfx942
     with H=5120, post-mix and BF16 output it runs the ASM seam kernels
     (aiter.mhc_fused_post_pre_delayed) and aiter.rms_norm, writing into
-    residual_out; workspace is unused there. The norm then rounds the layer
+    residual_out. On 80-CU MI308X (1–384 rows), gate completion and RMSNorm
+    share a launch. Workspace is unused there. The norm then rounds the layer
     input to BF16 before RMSNorm, so it can differ by one BF16 ulp. Elsewhere
     fn is packed with mega_mhc_shuffle_fn on every call before the HIP kernel;
     pack once and pass w_preshuffle_bf16=True to avoid that cost.
@@ -939,6 +940,11 @@ def mega_mhc(
     return residual_out, post_out, comb_out, layer_input, next_pre
 
 
+def _use_fused_gates_norm(rows, hidden, num_cu):
+    # The two-launch crossover was measured on the 80-CU MI308X.
+    return 0 < rows <= 384 and hidden == 5120 and num_cu == 80
+
+
 def _mega_mhc_asm(
     residual,
     fn,
@@ -961,7 +967,12 @@ def _mega_mhc_asm(
     """gfx942 H=5120 path of mega_mhc: ASM seam kernels, then aiter.rms_norm
     (or rmsnorm_quant's per-row FP8 with ``per_token``)."""
     from ..utility import dtypes
-    from .mhc import _mhc_seam_asm_launch
+    from .mhc import (
+        _mhc_identity_pre,
+        _mhc_seam_asm_launch,
+        _mhc_seam_partials,
+        _mhc_seam_small_max_t,
+    )
     from .rmsnorm import rms_norm, rmsnorm_quant
 
     t, _, h = residual.shape
@@ -979,7 +990,54 @@ def _mega_mhc_asm(
             else torch.empty((0, h), device=device, dtype=torch.bfloat16)
         )
         return residual_out, post_out, comb_out, norm, next_pre
+    if sinkhorn_repeat < 1:
+        raise ValueError("mega_mhc: sinkhorn_repeat must be >= 1")
     layer_input = torch.empty((t, h), device=device, dtype=torch.bfloat16)
+    num_cu = torch.cuda.get_device_properties(device).multi_processor_count
+    if _use_fused_gates_norm(t, h, num_cu) and norm_weight.data_ptr() % 8 == 0:
+        from .triton.fusions.mhc_gates_norm_gfx942 import finish_gates_norm
+
+        seam_in = (
+            residual,
+            sublayer_out,
+            post_layer_mix.view(t, 4),
+            comb_res_mix,
+            _mhc_identity_pre(t, 4, device) if pre_mix is None else pre_mix,
+        )
+        part = _mhc_seam_partials(
+            residual_out,
+            layer_input,
+            seam_in,
+            fn,
+            num_cu,
+            _mhc_seam_small_max_t(num_cu),
+        )
+        norm = quant if per_token else torch.empty_like(layer_input)
+        finish_gates_norm(
+            part,
+            layer_input,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            norm,
+            scale if per_token else None,
+            post_out,
+            comb_out,
+            next_pre,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_eps,
+        )
+        return (
+            residual_out,
+            post_out,
+            comb_out,
+            (norm, scale) if per_token else norm,
+            next_pre,
+        )
     _mhc_seam_asm_launch(
         residual_out,
         layer_input,

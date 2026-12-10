@@ -19,6 +19,7 @@ import itertools
 import math
 import os
 from functools import cache
+from unittest.mock import patch
 
 import pandas as pd
 import torch
@@ -191,6 +192,93 @@ def check_gfx942_per_token_norm():
                 scales, norm.abs().amax(1, keepdim=True) / 240, rtol=0.004, atol=1e-8
             )
             torch.testing.assert_close(q.float() * scales, norm, rtol=0.07, atol=0.001)
+
+
+def test_mi308x_gates_norm_matches_three_launch_seam():
+    import pytest
+
+    select = mega_mhc_module._use_fused_gates_norm
+    assert not select(384, 5120, 304) and not select(385, 5120, 80)
+    if (
+        not torch.cuda.is_available()
+        or get_gfx_runtime() != "gfx942"
+        or torch.cuda.get_device_properties(0).multi_processor_count != 80
+    ):
+        pytest.skip("requires MI308X")
+    check_mi308x_gates_norm()
+
+
+def check_mi308x_gates_norm():
+    import pytest
+
+    from aiter.ops.triton.fusions import mhc_gates_norm_gfx942 as gates
+
+    for rows in (1, 6, 16, 17, 48, 96, 192, 384):
+        r, y, fn, scale, base, post, comb, pre, weight = make_inputs(
+            rows, 5120, seed=rows
+        )
+        for dtype in ("bf16", "fp8_per_token"):
+            for gate in (None, pre):
+                buf = torch.empty_like(r)
+                args = (r, fn, scale, base, *ARGS, gate)
+                kw = {
+                    "sublayer_out": y,
+                    "post_layer_mix": post,
+                    "comb_res_mix": comb,
+                    "norm_weight": weight,
+                    "residual_out": buf,
+                    "out_dtype": dtype,
+                }
+                with patch.object(
+                    gates, "finish_gates_norm", wraps=gates.finish_gates_norm
+                ) as finish:
+                    with patch.object(
+                        mega_mhc_module, "_use_fused_gates_norm", return_value=False
+                    ):
+                        reference = mega_mhc(*args, **kw)
+                    finish.assert_not_called()
+                    assert reference[0] is buf
+                    expected = reference[0].clone()
+                    buf.zero_()
+                    actual = mega_mhc(*args, **kw)
+                    finish.assert_called_once()
+                assert actual[0] is buf and torch.equal(expected, buf)
+                for left, right in zip(reference[1:], actual[1:]):
+                    if isinstance(left, tuple):
+                        assert all(
+                            torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                            for a, b in zip(left, right)
+                        )
+                    else:
+                        assert torch.equal(left, right)
+
+    r, y, fn, scale, base, post, comb, pre, weight = make_inputs(1, 5120)
+    kw = {
+        "sublayer_out": y,
+        "post_layer_mix": post,
+        "comb_res_mix": comb,
+        "norm_weight": weight,
+    }
+    for fused in (False, True):
+        with (
+            patch.object(mega_mhc_module, "_use_fused_gates_norm", return_value=fused),
+            pytest.raises(ValueError, match="sinkhorn_repeat must be >= 1"),
+        ):
+            mega_mhc(r, fn, scale, base, *ARGS[:-1], 0, pre, **kw)
+
+    # The kernels are warmed above. Exercise a cold host reciprocal under
+    # capture with CUDA as the default device, just after a BF16 call.
+    args = (r, fn, scale, base, *ARGS, pre)
+    reference = mega_mhc(*args, **kw, out_dtype="fp8_per_token")[3]
+    gates._f32.cache_clear()
+    with torch.device("cuda"):
+        mega_mhc(*args, **kw)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = mega_mhc(*args, **kw, out_dtype="fp8_per_token")[3]
+        graph.replay()
+    for actual, expected in zip(captured, reference):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
 def reference_for(args, kw):
@@ -737,6 +825,14 @@ def main():
         parser.error("Mega-MHC mxfp8 requires gfx950 or gfx1250")
     if args.res_preshuffle and arch != "gfx1250":
         parser.error("Mega-MHC res_preshuffle requires gfx1250")
+    if (
+        arch == "gfx942"
+        and torch.cuda.get_device_properties(0).multi_processor_count == 80
+        and 5120 in args.hidden
+        and "post" in args.mode
+    ):
+        check_mi308x_gates_norm()
+        print("MI308X combined gate completion and RMSNorm: PASS", flush=True)
     if args.asm_suite:
         if arch != "gfx1250":
             parser.error("--asm-suite requires gfx1250")
