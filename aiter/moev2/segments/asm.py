@@ -173,6 +173,12 @@ def fused_moe_1stage(
                 "shuffle_weight_a8w4_gfx942 / shuffle_scale_a8w4_gfx942 (tagged "
                 f"a8w4_gfx942_layout); got tags (w1, w1_scale) = {_w1_relaid}"
             )
+    if hidden_states.shape[0] == 0:
+        # No tokens to route -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before any of the
+        # branches below reach a kernel launch: the first one (pure bf16)
+        # dispatches immediately, before token_num is even read.
+        return moe_buf
     if quant_type == QuantType.No and activation == ActivationType.Silu and not isG1U1:
         # pure bf16
         aiter.fmoe(
