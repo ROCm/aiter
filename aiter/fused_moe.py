@@ -1553,6 +1553,8 @@ def _fused_moe_impl(
                 call_unsupported_reason,
             )
 
+            # The copy the launch takes below anyway, so a strided input keeps the row.
+            hidden_states = hidden_states.contiguous()
             reason = call_unsupported_reason(
                 hidden_states,
                 w1,
@@ -1563,6 +1565,7 @@ def _fused_moe_impl(
                 topk_ids,
                 num_local_tokens,
                 block_size_M,
+                activation,
             )
             if reason is not None:
                 _warn_flydsl_blockscale_fallback(reason)

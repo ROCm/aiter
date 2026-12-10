@@ -189,6 +189,7 @@ def call_unsupported_reason(
     topk_ids,
     num_local_tokens=None,
     block_size_m=None,
+    activation=ActivationType.Silu,
 ):
     """None when this call can run on the backend, else why not."""
     tokens, topk = topk_ids.shape
@@ -204,6 +205,8 @@ def call_unsupported_reason(
         return f"weight dtypes {w1.dtype} / {w2.dtype}"
     if block_size_m not in (None, SORT_BLOCK_M):
         return f"block_size_M={block_size_m} (the sort block is {SORT_BLOCK_M})"
+    if activation not in ACTIVATIONS:
+        return f"activation {activation}"
     if hidden_states.shape != (tokens, hidden_dim):
         return f"hidden_states shape {tuple(hidden_states.shape)}"
     if hidden_states.dtype == dtypes.fp8:
@@ -228,12 +231,30 @@ def call_unsupported_reason(
             return f"{name} must be a contiguous FP32 {list(shape)}"
     if not (w1.is_contiguous() and w2.is_contiguous()):
         return "weights must be contiguous"
+    if not hidden_states.is_contiguous():
+        return "hidden_states must be contiguous"
+    device = hidden_states.device
+    if device.type != "cuda":
+        return f"hidden_states on {device}"
+    # GateUp and Down take raw pointers and run on the hidden_states device.
+    buffers = {
+        "hidden_states": hidden_states,
+        "w1": w1,
+        "w2": w2,
+        "w1_scale": w1_scale,
+        "w2_scale": w2_scale,
+        "a1_scale": a1_scale,
+        "topk_ids": topk_ids,
+    }
+    for name, tensor in buffers.items():
+        if tensor is not None and tensor.device != device:
+            return f"{name} on {tensor.device}, hidden_states on {device}"
     if num_local_tokens is not None and not (
         isinstance(num_local_tokens, torch.Tensor)
-        and num_local_tokens.is_cuda
+        and num_local_tokens.device == device
         and num_local_tokens.dtype == dtypes.i32
     ):
-        return "num_local_tokens must be a CUDA int32 tensor"
+        return "num_local_tokens must be an int32 tensor on the hidden_states device"
     return shape_unsupported_reason(tokens, hidden_dim, inter_dim, topk, experts)
 
 
@@ -342,9 +363,8 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
         topk_ids,
         num_local_tokens,
         block_size_m,
+        activation,
     )
-    if reason is None and activation not in ACTIVATIONS:
-        reason = f"activation {activation}"
     if reason is not None:
         raise NotImplementedError(f"gfx942 FlyDSL FP8 block-scale MoE: {reason}")
     tokens, topk = topk_ids.shape
@@ -368,9 +388,11 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
             hidden_states, quant_dtype=dtypes.fp8, num_rows=num_local_tokens
         )
         a1_scale_t = a1_scale.t().contiguous()
+    # A misaligned output is computed in an aligned buffer and copied back.
     out = (
         output
-        if output is not None
+        # at least 4-Byte alignment for global_atomic_pk_add_bf16
+        if output is not None and output.data_ptr() % 4 == 0
         else torch.empty((tokens, model_dim), dtype=dtypes.bf16, device=device)
     )
     single_store = config.out_mode == "single_store"
@@ -390,7 +412,7 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
             torch.empty((0, 0), dtype=out.dtype, device=device) if single_store else out
         ),
     )
-    return fused_moe_a8w8_blockscale_gfx942(
+    fused_moe_a8w8_blockscale_gfx942(
         a1,
         a1_scale_t,
         w1,
@@ -407,6 +429,7 @@ def run_flydsl_moe_fp8_blockscale_gfx942(
         single_store=single_store,
         activation=activation,
     )
+    return out if output is None or out is output else output.copy_(out)
 
 
 def run_flydsl_moe_fp8_blockscale_gfx942_impl(
