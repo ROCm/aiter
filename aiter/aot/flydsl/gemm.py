@@ -518,7 +518,9 @@ def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
             job["b"] = _int(job["b"])
         own = _variants(table, job, flydsl)
         if not probe:
-            jobs += [{**job, **variant} for variant in own]
+            jobs += [
+                {**piece, **variant} for piece in _pieces(table, job) for variant in own
+            ]
             continue
         jobs += [
             {**job, **variant, "probe_only": True}
@@ -526,6 +528,29 @@ def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
             if variant not in own
         ]
     return jobs
+
+
+def _pieces(table: Table, job: dict) -> list[dict]:
+    """The job cut where its row's launcher follows M: a gfx950 FP8 blockscale
+    row runs another launcher of its kernel past some M of the range it
+    serves (the 8-wave tile and C store, the 1-wave m-block count), and those
+    choices are not monotonic in M, so the two ends of the range would not
+    bound them (``replay._bisect``). The wrapper names the M where the
+    launcher changes; each piece between two of them is a job of its own,
+    replayed at its largest M."""
+    if table.caller not in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
+        return [job]
+    if job["gfx"] != "gfx950" or job["m_low"] >= job["m"]:
+        return [job]
+    from aiter.ops.flydsl.gemm_a8w8_blockscale import launcher_changes
+
+    pieces, low = [], job["m_low"]
+    for change in launcher_changes(
+        job["kernel_name"], job["n"], job["k"], job["m_low"], job["m"]
+    ):
+        pieces.append({**job, "m_low": low, "m": change - 1})
+        low = change
+    return [*pieces, {**job, "m_low": low}]
 
 
 def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:

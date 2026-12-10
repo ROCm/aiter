@@ -381,6 +381,16 @@ def _lookahead_1wave_rule(ki, n_mb: int, N: int, K: int) -> int | None:
     return 2
 
 
+def _variant_1wave(ki, n_mb: int, N: int, K: int) -> tuple:
+    """(non-temporal B loads, lookahead) of the 1-wave launcher a call of
+    ``n_mb`` m-blocks runs: the compile arguments that follow M."""
+    # One m-block reads every B byte once: load preshuffled B non-temporally.
+    # Plain B loads faster cached, except on short K (K < 512), where the
+    # call is a few microseconds and the cached loads lose on cold B.
+    w_nt = n_mb == 1 and (ki.preshuffle_b or K < 512)
+    return w_nt, _lookahead_1wave(ki, n_mb, N, K)
+
+
 def launch_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name, preshuffle_b) -> bool:
     """Launch a 1-wave tile for a call like one ``run_gemm_a8w8_blockscale``
     has served: same kernel, N, K, output dtype and device, every tensor in
@@ -471,12 +481,8 @@ def _run_1wave(XQ, WQ, x_scale, w_scale, Out, ki, kernel_name) -> Tensor:
     xq, wq = XQ.contiguous(), WQ.contiguous()
     out_contiguous = Out.contiguous()
     n_mb = (M + 16 * ki.rt - 1) // (16 * ki.rt)
-    # One m-block reads every B byte once: load preshuffled B non-temporally.
-    # Plain B loads faster cached, except on short K (K < 512), where the
-    # call is a few microseconds and the cached loads lose on cold B.
-    w_nt = n_mb == 1 and (ki.preshuffle_b or K < 512)
     launcher = _compile_gemm.lazy(
-        N, K, kernel_name, XQ.device, Out.dtype, w_nt, _lookahead_1wave(ki, n_mb, N, K)
+        N, K, kernel_name, XQ.device, Out.dtype, *_variant_1wave(ki, n_mb, N, K)
     )
     _run_compiled(
         launcher,
@@ -555,6 +561,56 @@ def _pick_8wave_tile(
             tile_m = 128
     direct_store = tile_m > 128 and _direct_store(M, N)
     return tile_m, tile_n, direct_store
+
+
+def _variant_8wave(ki, M: int, N: int, K: int) -> tuple:
+    """(tile rows, tile columns, column ScaleA, direct C store) of the 8-wave
+    launcher a gfx950 call of M rows runs: the compile arguments that follow M.
+    """
+    tile_m, tile_n, direct_store = _pick_8wave_tile(M, N, K, ki.preshuffle_b)
+    # The tile also decides the ScaleA layout: with plain B a sub-tile keeps
+    # its smaller row-major scale block in LDS up to a larger K than the
+    # 256-row tile (the 128x128 tile at any K, by windows), and the call then
+    # runs no transpose copy. One row past the 256-row tile's K: the caller's
+    # [1, K/128] ScaleA is also the [K/128, 1] column layout, so there is no
+    # transpose copy for the sub-tile's LDS staging to save. Keep the
+    # column-layout kernel, which stages nothing.
+    scale_a_column = (
+        M == 1
+        and scale_a_row_major(ki, K, tile_m, tile_n)
+        and not scale_a_row_major(ki, K)
+    )
+    return tile_m, tile_n, scale_a_column, direct_store
+
+
+def launcher_changes(kernel_name: str, N: int, K: int, low: int, high: int) -> list:
+    """The M in (low, high] at which a gfx950 call of this kernel runs another
+    launcher than at M - 1. The launcher follows M (the 8-wave tile and C
+    store, the 1-wave m-block count), and not monotonically, so a prebuild
+    that samples a tuned row's range visits these M (``aiter/aot/flydsl``).
+    """
+    ki = kernels_by_name.get(kernel_name)
+    if ki is None or low >= high:
+        return []
+    changes = []
+    if ki.waves == 1:
+        # The launcher follows the m-block count only.
+        rows = 16 * ki.rt
+        first = (low + rows - 1) // rows
+        last = _variant_1wave(ki, first, N, K)
+        for n_mb in range(first + 1, (high + rows - 1) // rows + 1):
+            variant = _variant_1wave(ki, n_mb, N, K)
+            if variant != last:
+                changes.append((n_mb - 1) * rows + 1)
+                last = variant
+        return changes
+    last = _variant_8wave(ki, low, N, K)
+    for m in range(low + 1, high + 1):
+        variant = _variant_8wave(ki, m, N, K)
+        if variant != last:
+            changes.append(m)
+            last = variant
+    return changes
 
 
 def _launch_8wave(XQ, WQ, x_scale, w_scale, Out, kernel_name, M, N, K) -> bool:
@@ -677,24 +733,12 @@ def run_gemm_a8w8_blockscale(
         # (_run_8wave). The device keeps one launcher per device on the JIT
         # path; on disk the entry is shared by every device.
         device = XQ.device
-        tile_m, tile_n, direct_store = _pick_8wave_tile(M, N, K, preshuffle_b)
+        tile_m, tile_n, scale_a_column, direct_store = _variant_8wave(ki, M, N, K)
         if (tile_m != TILE_M or direct_store) and (
             _GFX_OF_DEVICE.get(device) or _gfx_of(device)
         ) != "gfx950":
-            tile_m, tile_n, direct_store = TILE_M, TILE_N, False
-        # The tile also decides the ScaleA layout: with plain B a sub-tile
-        # keeps its smaller row-major scale block in LDS up to a larger K
-        # than the 256-row tile (the 128x128 tile at any K, by windows), and
-        # the call then runs no transpose copy.
-        sa_row_major = scale_a_row_major(ki, K, tile_m, tile_n)
-        scale_a_column = False
-        if M == 1 and sa_row_major and not scale_a_row_major(ki, K):
-            # One row past the 256-row tile's K: the caller's [1, K/128]
-            # ScaleA is also the [K/128, 1] column layout, so there is no
-            # transpose copy for the sub-tile's LDS staging to save. Keep
-            # the column-layout kernel, which stages nothing.
-            scale_a_column = True
-            sa_row_major = False
+            tile_m, tile_n, scale_a_column, direct_store = TILE_M, TILE_N, False, False
+        sa_row_major = not scale_a_column and scale_a_row_major(ki, K, tile_m, tile_n)
         # Trailing compile arguments are passed only up to the last one that
         # differs from its default, so a variant has one launcher key.
         if direct_store:
