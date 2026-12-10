@@ -27,12 +27,12 @@ until `tuned.clear_cache()`, which clears these caches too (through `paths.reloa
 The cache mode and the environment variables the signature and `local.call_facts` read
 are read once (`environment()`) until then as well: a serving process does not change
 them, and a CUDA graph replay reads none of them. A process that changes one between
-calls without `tuned.clear_cache()` gets decisions that mix the old and new values. For
-the stage 2 variables (`local.stage2_environment`) the result can be wrong, not only
-another kernel: the FlyDSL and MXMOE stage 2 kernels read them again at launch, so the
-plan (whether the sort zeroes the output for an atomic GEMM2, `route_reduce`) and the
-kernel's mode can disagree. Change them mid-run only with AITER_MOEV2_ENV_READ=call or
-after `tuned.clear_cache()`.
+calls without `tuned.clear_cache()` gets decisions that mix the old and new values. The
+FlyDSL and MXMOE stage 2 kernels, which read the stage 2 variables
+(`local.stage2_environment`) again at launch in legacy, take the plan's reading
+(`mxfp4._flydsl_stage2_args`), so that the kernel's mode agrees with the plan's sort
+(whether it zeroes the output for an atomic GEMM2, `route_reduce`). For a change to
+take effect mid-run, use AITER_MOEV2_ENV_READ=call or `tuned.clear_cache()`.
 
 AITER_MOEV2_CALL_CACHE: unset or "1" uses the cache, "0" decides every call afresh,
 "check" also decides every cache hit afresh and raises `CallCacheMismatch` where the two

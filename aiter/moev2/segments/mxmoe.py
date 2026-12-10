@@ -375,6 +375,7 @@ def _mxfp4_a4w4_stage2(
     cshuffle=False,
     inter_real=None,  # w2.inter_real (unpadded inter for non-256-aligned shards)
     use_valid_token_count=False,
+    mxfp4_intermediate=None,
 ):
     _xcd2 = _parse_mxfp4_g2_kname(kernelName2).get("xcd_swizzle", 0)
     if atomic:
@@ -384,7 +385,9 @@ def _mxfp4_a4w4_stage2(
             BM == 128 and D_HIDDEN == 7168 and D_INTER == 512 and NE in (257, 385)
         )
 
-        if _mx_shape_ok and _mxfp4_intermediate_enabled():
+        if mxfp4_intermediate is None:
+            mxfp4_intermediate = _mxfp4_intermediate_enabled()
+        if _mx_shape_ok and mxfp4_intermediate:
             flat_out_q = torch.empty(
                 (max_sorted, D_HIDDEN // 2), dtype=torch.uint8, device=device
             )
@@ -628,10 +631,14 @@ def _mxfp4_a4w4_stage2_fw(
     scatter_intermediate=None,
     expert_mask=None,
     topk_ids=None,
+    stage2_fp8=None,
+    mxfp4_intermediate=None,
     **_kwargs,
 ):
-    """``scatter_intermediate``: see ``_flydsl_v2_stage2_wrapper``. The native
-    MXMOE GEMM2 ignores it and returns the complete ``moe_out``."""
+    """``scatter_intermediate``, ``stage2_fp8``, ``mxfp4_intermediate``: see
+    ``_flydsl_v2_stage2_wrapper``. The native MXMOE GEMM2 ignores
+    ``scatter_intermediate`` and ``stage2_fp8`` and returns the complete
+    ``moe_out``."""
     if scatter_intermediate is not None:
         scatter_intermediate.clear()  # no items of an earlier call
 
@@ -686,6 +693,8 @@ def _mxfp4_a4w4_stage2_fw(
             reverse_sorted=reverse_sorted,
             use_valid_token_count=use_valid_token_count,
             scatter_intermediate=scatter_intermediate,
+            stage2_fp8=stage2_fp8,
+            mxfp4_intermediate=mxfp4_intermediate,
         )
     if bias2 is not None:
         raise ValueError(f"MXMOE GEMM2 {kernelName2!r} does not support bias")
@@ -715,6 +724,7 @@ def _mxfp4_a4w4_stage2_fw(
         cshuffle=cfg["cshuffle"],
         inter_real=inter_real,
         use_valid_token_count=use_valid_token_count,
+        mxfp4_intermediate=mxfp4_intermediate,
     )
 
     if out is not moe_out:

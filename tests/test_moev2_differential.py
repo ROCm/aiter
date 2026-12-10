@@ -185,6 +185,57 @@ def test_a_zero_token_call_returns_after_the_sort_as_legacy_does(
     assert launches == []
 
 
+@pytest.mark.parametrize("env_read", ["once", "call"])
+def test_stage2_reduces_as_the_sort_prepared_its_output(monkeypatch, env_read):
+    """AITER_FLYDSL_FORCE_REDUCE from 1 to 0 between two calls of one process, on a
+    shipped FlyDSL row whose GEMM2 is atomic. With AITER_MOEV2_ENV_READ=once the second
+    call keeps the first call's plan: its sort leaves the output unzeroed for a route
+    reduction, so stage 2 must take the plan's reading and reduce. With `call` the
+    second call zeroes the output and accumulates. The caller's output starts as NaN,
+    so an accumulation into an output the sort did not zero shows."""
+    import torch
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from aiter.moev2 import hooks
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if get_gfx_runtime() != "gfx950" or get_cu_num() != 256:
+        # The tuned lookup does not fall back across CU counts.
+        pytest.skip("the shipped atomic FlyDSL row is tuned for gfx950 with 256 CUs")
+    case = (5, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4")
+    call = gpu_differential._make_call("a4w4", case)
+    monkeypatch.setenv("AITER_MOEV2_ENV_READ", env_read)
+    gpu_differential._clear_dispatch_caches()
+    expected = {}
+    for force_reduce in ("1", "0"):
+        monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", force_reduce)
+        with moev2_mode("off"):
+            expected[force_reduce == "1"] = fm.fused_moe(**call).clone()
+
+    launches, outputs = [], []
+    # One mode switch: switching reloads the environment v2 read once.
+    with moev2_mode("a4w4"):
+        for force_reduce in ("1", "0"):
+            monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", force_reduce)
+            nan = torch.full_like(expected[True], float("nan"))
+            with hooks.legacy_kernel_bench(launches):
+                outputs.append(fm.fused_moe(**call, output=nan).clone())
+
+    stage2 = [launch for name, launch in launches if name == "stage2"]
+    assert [s.keywords["kernelName"] for s in stage2] == [
+        "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_bnt2"
+    ] * 2
+    reduced = [s.keywords["force_reduce"] for s in stage2]
+    assert reduced == [True, env_read == "once"]
+    for out, reduce in zip(outputs, reduced):
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out, expected[reduce], atol=1e-2, rtol=1.6e-2)
+
+
 def test_an_asm_1x128_stage1_row_runs_as_legacy_does(monkeypatch, tmp_path):
     """The GPU test of the hibernating `asm.stage1_1x128`: the shipped rows that named
     it name FlyDSL now, so the call gets the row they replaced, for the running GPU."""

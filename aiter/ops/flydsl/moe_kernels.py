@@ -2497,6 +2497,9 @@ def _flydsl_moe_stage2_impl(
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    force_reduce: bool | None = None,
+    stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
@@ -2609,6 +2612,8 @@ def _flydsl_moe_stage2_impl(
     model_dim = w2.shape[1]
     inter_dim = inter_states.shape[2]
 
+    if stage2_fp8 is None:
+        stage2_fp8 = os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
     mode = resolve_flydsl_stage2_mode(
         mode,
         token_num,
@@ -2616,6 +2621,9 @@ def _flydsl_moe_stage2_impl(
         2,
         b_dtype,
         return_per_slot,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
 
     accumulate = mode != "reduce" and not return_per_slot
@@ -2688,10 +2696,7 @@ def _flydsl_moe_stage2_impl(
 
     target = out
     _s2_fp8_inter = (
-        (not accumulate)
-        and (not return_per_slot)
-        and use_mx_gemm
-        and os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
+        (not accumulate) and (not return_per_slot) and use_mx_gemm and stage2_fp8
     )
     _s2_gemm_out_dtype = "fp8" if _s2_fp8_inter else out_dtype
 
@@ -2843,6 +2848,9 @@ def flydsl_moe_stage2(
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    force_reduce: bool | None = None,
+    stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
@@ -2869,6 +2877,11 @@ def flydsl_moe_stage2(
         negative (dropped routes), whose per-slot rows the GEMM never writes.
     use_valid_token_count: atomic a16w-mix only; bound scatter rows by
         num_valid_ids[1] (the sort's real token count) when out is padded.
+
+    force_reduce, stage2_fp8, requires_reduce: as `resolve_flydsl_stage2_mode`
+        takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8
+        here. A caller whose sort zeroed `out` (or not) by an earlier reading passes
+        that reading, so that the mode here agrees with it.
     """
     return _flydsl_moe_stage2_impl(
         inter_states=inter_states,
@@ -2907,6 +2920,9 @@ def flydsl_moe_stage2(
         fused_shared_w2_scale=fused_shared_w2_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
 
 

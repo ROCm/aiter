@@ -514,6 +514,31 @@ def _expand(launch):
     return dict(expanded)
 
 
+def _without_plan_settings(launch, call):
+    """A stage 2 `launch` without the stage 2 settings v2 passes it from the plan
+    (`mxfp4._flydsl_stage2_args`), which legacy's launch reads itself, and why one
+    differs from that reading, or None. Legacy's launch passes none."""
+    import functools
+
+    from aiter.moev2.shapes import get_inter_dim
+
+    def out_over_4gib():
+        _, model_dim, _ = get_inter_dim(call["w1"].shape, call["w2"].shape)
+        return call["topk_ids"].shape[0] * model_dim * 2 > 0xFFFFFFFF
+
+    legacy_reads = {
+        "force_reduce": lambda: os.environ.get("AITER_FLYDSL_FORCE_REDUCE") == "1",
+        "stage2_fp8": lambda: os.environ.get("AITER_FLYDSL_STAGE2_FP8") == "1",
+        "mxfp4_intermediate": lambda: os.environ.get("AITER_MXFP4_INTERMEDIATE") == "1",
+        "requires_reduce": out_over_4gib,
+    }
+    passed = {k: v for k, v in launch.keywords.items() if k in legacy_reads}
+    differ = {k: v for k, v in passed.items() if v != legacy_reads[k]()}
+    rest = {k: v for k, v in launch.keywords.items() if k not in legacy_reads}
+    why = f"plan settings {differ} differ from legacy's reading" if differ else None
+    return functools.partial(launch.func, *launch.args, **rest), why
+
+
 def _float_gap(x, y, noise, z=None):
     """Why floating-point `x` (legacy) and `y` (v2) are not close, or None.
 
@@ -849,6 +874,11 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     seconds = [None] * len(legacy) if legacy2 is None else [l for _, l in legacy2]
     for (name, a), (_, b), second_launch in zip(legacy, v2, seconds):
         second = {} if second_launch is None else _expand(second_launch)
+        if name == "stage2":
+            # Stage 2 of either run, which can be v2's (the engine tests compare two).
+            (a, why_a), (b, why_b) = (_without_plan_settings(x, call) for x in (a, b))
+            if why_a or why_b:
+                problems[name, "settings"] = why_a or why_b
         if a.func != b.func:
             problems[name, ""] = f"{name}: {a.func} vs {b.func}"
             continue

@@ -432,8 +432,20 @@ def _flydsl_stage2_args(run):
         _mxfp4_a4w4_stage2_fw,
     ):
         return {}
-    c = run.c
-    args = {}
+    c, facts = run.c, run.facts
+    # The stage 2 variables as the plan read them: they decided whether the sort
+    # zeroed the output (`route_reduce`).
+    if stage2_func is _flydsl_stage2_wrapper:
+        args = {
+            "force_reduce": facts.force_reduce,
+            "stage2_fp8": facts.stage2_fp8,
+            "requires_reduce": facts.out_over_4gib,
+        }
+    else:
+        args = {
+            "stage2_fp8": facts.stage2_fp8,
+            "mxfp4_intermediate": facts.mxfp4_intermediate,
+        }
     if c["expert_mask"] is not None:
         args["expert_mask"] = c["expert_mask"]
         args["topk_ids"] = run.values["sorted"].topk_ids
@@ -451,7 +463,7 @@ def _flydsl_stage2_args(run):
     if (
         uses_flydsl_v2_stage2
         and not c["doweight_stage1"]
-        and (run.facts.stage2_fp8 or run.facts.mxfp4_intermediate)
+        and (facts.stage2_fp8 or facts.mxfp4_intermediate)
     ):
         # FP8/FP4 route-output reduction applies the route weights after GEMM2.
         args["topk_weights"] = c["topk_weight"]

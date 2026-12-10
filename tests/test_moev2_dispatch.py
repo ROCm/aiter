@@ -1870,7 +1870,15 @@ def test_the_flydsl_stage2_arguments_keep_legacys_order():
         facts=CallFacts(),
     )
     args = _flydsl_stage2_args(run)
-    assert list(args) == ["topk_ids", "use_valid_token_count"]
+    # The plan's stage 2 settings, then legacy's arguments in legacy's order.
+    assert list(args) == [
+        "force_reduce",
+        "stage2_fp8",
+        "requires_reduce",
+        "topk_ids",
+        "use_valid_token_count",
+    ]
+    assert not (args["force_reduce"] or args["stage2_fp8"] or args["requires_reduce"])
     assert args["topk_ids"] is topk_ids
 
 
