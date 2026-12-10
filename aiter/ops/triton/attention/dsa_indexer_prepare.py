@@ -5,7 +5,7 @@
 
 Two launches do the wq_b, wk and weights_proj projections and the K LayerNorm, RoPE,
 Hadamard, ue8m0 FP8 quant, index-K cache write and head gate weights.
-dsa_indexer_prepare_supported reports the calls that are covered (gfx950, Triton 3.8).
+dsa_indexer_prepare_supported reports the calls that are covered (gfx950).
 """
 
 import functools
@@ -77,9 +77,6 @@ def dsa_indexer_prepare_supported(
     arch = arch_info.get_arch()
     if arch != "gfx950":
         return False, f"gfx950 only, got {arch}"
-    ok, reason = arch_info.gluon_dialect_supported()
-    if not ok:
-        return False, reason
 
     if x.ndim != 2 or x.dtype is not torch.bfloat16 or x.stride(1) != 1:
         return (
