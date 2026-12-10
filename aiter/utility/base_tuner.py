@@ -2074,6 +2074,7 @@ class TunerCommon:
         if args.run_config:
             if self.untunedf.empty:
                 logger.info("No shapes to benchmark, nothing to run")
+                self._report_run_config([])
                 return pd.DataFrame()
             if run_config_file:
                 defaults = self.get_arg_defaults()

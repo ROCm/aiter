@@ -565,6 +565,28 @@ class TestTunerCommonRunConfig(_StubFamily):
                         tuner._run_selected(args)
                     self.assertEqual(raised.exception.code, code)
 
+    def test_run_config_prints_an_empty_result_line_when_no_row_matches(self):
+        import pandas as pd
+
+        from aiter.utility import base_tuner
+
+        tuner = self.make_tuner()
+        args = argparse.Namespace(
+            run_config=True, tune_file="stub.csv", verbose=False, errRatio=0.05
+        )
+        with (
+            mock.patch.object(tuner, "pre_process"),
+            mock.patch.object(tuner, "get_out_file", return_value="stub.csv"),
+            mock.patch.object(tuner, "run_config") as run_config,
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            tuner.untunedf = pd.DataFrame()
+            tuner._run_selected(args)
+        run_config.assert_not_called()
+        line = stdout.getvalue().splitlines()[-1]
+        report = json.loads(line.removeprefix(base_tuner.RUN_CONFIG_RESULT_PREFIX))
+        self.assertEqual(report, {"counts": {}, "failures": []})
+
     def test_a_row_keyed_on_another_gpu_fails_without_spawning(self):
         tuner = self.make_tuner()
         args = argparse.Namespace(warmup=1, iters=1, timeout=60)
