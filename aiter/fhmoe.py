@@ -27,9 +27,6 @@ from dataclasses import replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fhmoe_contract import (
-    FHMOE_BUFFER_MAX_BYTES,
-)
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
@@ -194,19 +191,14 @@ def _supports_mxfp8_fhmoe_config(
     intermediate_pad: int,
     gate_mode: GateMode,
     doweight_stage1: bool,
-    force_reduce: bool,
-    stage2_fp8: bool,
 ) -> bool:
     try:
         from aiter.fused_moe import (
-            _flydsl_route_output_nbytes,
-            _stage2_runtime_uses_route_reduce,
             get_2stage_cfgs,
             get_padded_M,
         )
 
         max_bucket = get_padded_M(max_tokens)
-        max_metadata = None
         required_tokens = {
             get_padded_M(1 << exponent) for exponent in range(max_tokens.bit_length())
         }
@@ -239,30 +231,6 @@ def _supports_mxfp8_fhmoe_config(
                 q_dtype_a=dtypes.fp8,
                 q_dtype_w=dtypes.fp8,
                 gate_mode=gate_mode,
-            ):
-                return False
-            if token == max_bucket:
-                max_metadata = metadata
-        if max_metadata is None:
-            return False
-        if _stage2_runtime_uses_route_reduce(
-            max_metadata.stage2,
-            max_tokens,
-            model_dim,
-            force_reduce=force_reduce,
-            stage2_fp8=stage2_fp8,
-        ):
-            output_element_size = torch.empty((), dtype=dtype).element_size()
-            if (
-                _flydsl_route_output_nbytes(
-                    max_metadata.stage2,
-                    max_tokens,
-                    topk,
-                    model_dim,
-                    output_element_size,
-                    stage2_fp8=stage2_fp8,
-                )
-                > FHMOE_BUFFER_MAX_BYTES
             ):
                 return False
     except (
@@ -313,8 +281,6 @@ def supports_mxfp8_fhmoe_config(
         intermediate_pad=intermediate_pad,
         gate_mode=gate_mode,
         doweight_stage1=doweight_stage1,
-        force_reduce=os.environ.get("AITER_FLYDSL_FORCE_REDUCE", "0") == "1",
-        stage2_fp8=os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1",
     )
 
 

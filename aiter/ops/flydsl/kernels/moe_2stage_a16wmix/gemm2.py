@@ -170,11 +170,11 @@ def _reduce_bf16_epilog(
 ):
     """Unique-row store into [token*topk+slot, N] for a follow-up moe_reduce.
 
-    Same 4-wave N-split / MFMA acc layout and BufferCopy loads/stores as
+    Same 4-wave N-split / MFMA acc layout and BufferCopy loads as
     ``_atomic_bf16_epilog``. Writes routing-weighted bf16 into LDS, remaps to
-    (MLane=8, NLane=32), and buffer-stores — no atomics. Invalid/padded rows
-    are skipped; every valid (token, slot) is unique so a later topk sum is
-    race-free.
+    (MLane=8, NLane=32), and emits 64-bit global pointer stores — no atomics.
+    Invalid/padded rows are skipped; every valid (token, slot) is unique so a
+    later topk sum is race-free.
     """
     _kMChunks = BM // 16
     M_REPS = BM // 8
@@ -197,11 +197,10 @@ def _reduce_bf16_epilog(
 
     stids = _flat_buffer(arg_stids, T.i32, 4)
     sweights = _flat_buffer(arg_sweights, T.f32, 4)
-    out_bf16 = _flat_buffer(arg_out, T.bf16, 4)
+    out_bf16_ptr = global_typed_ptr(arg_out, T.bf16, align=4)
 
     load_i32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
     load_f32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
-    store_bf16x2 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.BFloat16)
 
     def load_scalar(atom, src, index, elem_ty):
         frag = fx.make_rmem_tensor(1, elem_ty)
@@ -235,13 +234,11 @@ def _reduce_bf16_epilog(
     for mr in range_constexpr(M_REPS):
         row_in_block = fx.Int32(mr * 8) + m_lane
         token_id = packed[mr] & fx.Int32(0x00FFFFFF)
-        slot = packed[mr] >> fx.Int32(24)
+        slot = (packed[mr] >> fx.Int32(24)) & fx.Int32(0xFF)
         if (token_id < i32_M) & (slot < fx.Int32(TOPK)):
             row_base_addr = (
-                (token_id * fx.Int32(TOPK) + slot) * fx.Int32(N_OUT)
-                + n_block_idx * fx.Int32(BN)
-                + col_start
-            )
+                fx.Int64(token_id) * fx.Int64(TOPK) + fx.Int64(slot)
+            ) * fx.Int64(N_OUT) + fx.Int64(n_block_idx * fx.Int32(BN) + col_start)
             for s in range_constexpr(_s_count):
                 idx0 = row_in_block * fx.Int32(BN) + col_start + fx.Int32(s * 64)
                 pk = Vec(
@@ -253,10 +250,8 @@ def _reduce_bf16_epilog(
                         align=4,
                     )
                 )
-                out_frag = fx.make_rmem_tensor(2, fx.BFloat16)
-                out_frag.store(pk)
-                out_off = row_base_addr + fx.Int32(s * 64)
-                fx.copy(store_bf16x2, out_frag, out_bf16[None, out_off])
+                out_off = row_base_addr + fx.Int64(s * 64)
+                fx.ptr_store(pk, out_bf16_ptr + out_off)
 
 
 def _gemm2_body_a16w4(
