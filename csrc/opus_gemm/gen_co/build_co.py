@@ -108,11 +108,11 @@ from codegen.gen_instances_gfx1250 import (
 # kid), and this script exists to create exactly those files.
 from opus_gemm_common import (
     A8W8_MXFP8_KARGS_BYTES,
+    A16W16_4WAVE_FP32_SUFFIX,
     a8w8_mxfp8_bpreshuffle_co_kernels_declared,
     a8w8_mxfp8_co_images,
     a8w8_mxfp8_co_kernels_declared,
     a8w8_mxfp8_co_traits_args,
-    A16W16_4WAVE_FP32_SUFFIX,
     a16w16_4wave_co_images,
     a16w16_co_kernels_declared,
     gfx950_co_kernels_declared,
