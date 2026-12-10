@@ -564,7 +564,7 @@ GEMM1 每个 tile 只等给它送行的 rank（`NAIVE_ALIGN_PLAN.md`「第 4 步
 | 4.1 | A scale 按行排 `[M, K/32]`，发送端可以像写 A 一样整行写 scale | 完成（`90007ef961`） |
 | 4.2 | plan kernel：交换计数，发送端算出每条路由在接收端的行 | 完成 |
 | 4.3 | 生产者先做成单独的 kernel：按片段用 TDM 写到接收端，每个（tile，源 rank）置 flag；GEMM1 每个 tile 等 flag | 完成（正确；比第 5 步慢约 8.5 us/层，见下） |
-| 4.4 | 合成一个 kernel（不常驻）：生产者 block 的 id 在前，GEMM1 block 在后，shared expert 放最前 | 代码完成，只编译过，未测（见下） |
+| 4.4 | 合成一个 kernel（不常驻）：生产者 block 的 id 在前，GEMM1 block 在后，shared expert 放最前 | |
 | 4.5 | 4 卡：输出和第 5 步逐位比，MEGA-CHECK，交替计时，kernel 表 | |
 | 4.6 | 清理：删掉 route / psum / gather、dispatch 和它之后的 barrier | |
 
@@ -663,31 +663,3 @@ dispatch、它之后的 barrier、route / psum / gather 不再调用（代码留
     两者的时间比（13.6 / 8.4）和字节比接近。这部分在 4.3 里完全露在 GEMM1 前面；4.4 把 send 放进 GEMM1 的 kernel，
     让它和 GEMM1 读权重重叠，是第 4 步真正要拿的收益（线上 S1F 也是按路由发）。
   - plan 的 19–21 us 里大部分是在等最慢的 rank（单独测 plan 自身是 5.6 us），原来这部分在 barrier 里。
-- 复测（12-10 08:09–08:12，c3-2，严格模式：GPU 上没有任何别人的进程，包括 muse_probe）：
-
-  | | 预热 | 第 1 轮 |
-  |---|---|---|
-  | 4.3（`66b50abfa4` 快照） | 249.9 | 249.7 |
-  | 第 5 步（`a4b2e19fc1` 快照） | | 240.5 |
-
-  GPU 空闲时两边仍然差 9.2 us，绝对值也和有 muse_probe 时一样，所以上面"慢 32 us 是 muse_probe 造成的"这个推测不成立。
-  完整 MegaMoE 那一轮被重新出现的 muse_probe 作废，之后按要求停掉，没有同一时段的完整版对照；
-  上午 209 和现在 240 之间差在哪还不知道。
-
-### 4.4：生产者放进 GEMM1 的 kernel（代码完成，未测）
-
-前向换成：发送端量化 → plan → GEMM1（前 64 个 WG 是生产者，其余是 tile，每个 tile 先等 flag）→ GEMM2 → combine。
-
-- 生产者（`naive_moe_plan.build_producer`）从 4.3 的 send kernel 里拆出来，send kernel（单卡测试用）和 GEMM1 共用：
-  - 一个 wave 是一个 worker，按 `pieces` 的下标间隔 `workers` 领片段；
-  - 一个片段的 run（8 行）每批 `slots` 个：读进 LDS → 等 → 写到接收端 → 等（下一批要复用 LDS），然后写 `row_map`、等 storecnt、置 flag；
-  - send kernel 用 `slots = 4`（和 4.3 一样，一个片段的所有 run 同时在飞），GEMM1 里用 `slots = 1`；
-  - 无效行的 token 号换成 `max_tokens`（越界，TDM 丢弃），不再需要 `tokens` 参数；arena 偏移、`row_units`、`m_rows` 变成编译期常量。
-- GEMM1（`produce=(producer, args)`，`naive_grouped_gemm_mxfp4`）：
-  - grid 前面多 `PRODUCERS = 64` 个 WG（线上 S1F 也是 64）。id 最小，最先被派发，所以在任何 tile 等它们之前就已经驻留，不会死锁；
-  - 生产者 WG 里只有 LDS 放得下的 wave 干活：一个 run 槽 21760 B，GEMM1 的 LDS 79360 B，放下 3 个，第 4 个 wave 直接退出。
-    LDS 不涨，GEMM1 每个 CU 的驻留 WG 数不变；
-  - tile 部分不变：`bid` 减去生产者数，生产者 WG 的 `has_work` 为假。
-- 只编译（`~/mega_bench/compile_step44.py`，tpr 256）：GEMM1 kernel 名 `..._silu_wait4_prod64x3`，LDS 79360 B、VGPR 152、无溢出（4.3 的 GEMM1 是 79360 B / 153）。
-- 没做：片段按"专家优先、目标 rank 按 rank 轮转"排序，shared expert 放最前（目前片段按全局专家号排，tile 按专家号派发）；
-  单卡融合测试、4 卡验证和计时（4.5）。

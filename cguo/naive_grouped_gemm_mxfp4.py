@@ -100,7 +100,7 @@ def _silu_mul(g, u):
 @functools.cache
 def build_naive_grouped_gemm(
     *, N, K, n_experts, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, a_is_fp4,
-    silu_mxfp4=False, scatter_stride=None, wait_world=0, producer=None,
+    silu_mxfp4=False, scatter_stride=None, wait_world=0,
 ):  # fmt: skip
     """Return the ``@flyc.jit`` launcher for one compile-time configuration.
 
@@ -110,8 +110,6 @@ def build_naive_grouped_gemm(
     rows of the destination) selects the EP scatter epilogue (see
     naive_grouped_gemm_mxfp4). ``wait_world`` > 0: every M tile first waits for
     the flags of its source ranks (naive MegaMoE step 4, see the wrapper's wait).
-    ``producer`` (naive_moe_plan.Producer): its fn runs in the first
-    producer.blocks workgroups (naive MegaMoE step 4.4, see the wrapper's produce).
     """
     assert tile_k % WMMA_K == 0, f"tile_k={tile_k} must be a multiple of {WMMA_K}"
     assert K % tile_k == 0, f"K={K} must be padded to a multiple of tile_k={tile_k}"
@@ -194,12 +192,6 @@ def build_naive_grouped_gemm(
         S_PASSES = ceildiv(S_GROUPS, NUM_WAVES)
         S_PER_VEC = WAVE // S_GRP  # passes per index vector
         S_VECS = ceildiv(S_PASSES, S_PER_VEC)
-    # Producer workgroups first (lowest ids: dispatched first, so resident before
-    # any tile waits for them), in the waves whose share of the LDS fits.
-    P_BLOCKS = producer.blocks if producer else 0
-    if producer:
-        PROD_WAVES = min(NUM_WAVES, LDS_BYTES // producer.wave_bytes)
-        assert PROD_WAVES > 0, f"a producer wave takes {producer.wave_bytes} B, the tile {LDS_BYTES}"
     # TDM copies per wave per K tile (its share of A, W and both scales);
     # s_wait_tensorcnt counts this wave's own.
     COPIES = 4
@@ -208,7 +200,6 @@ def build_naive_grouped_gemm(
     epi = "_silu" if silu_mxfp4 else ""
     epi += f"_scatter{scatter_stride}" if SCATTER else ""
     epi += f"_wait{wait_world}" if wait_world else ""
-    epi += f"_prod{P_BLOCKS}x{PROD_WAVES}" if producer else ""
     name = (
         f"naive_grouped_gemm_tdm_{fmt}_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
         f"_b{NB}_N{N}_K{K}_E{n_experts}{epi}"
@@ -235,15 +226,6 @@ def build_naive_grouped_gemm(
         flags: fx.Pointer,  # wait: [M tiles, wait_world] int64, each source's phase
         src_mask: fx.Pointer,  # wait: [M tiles] int32, the tile's source ranks
         phase: fx.Pointer,  # wait: [1] int64, the phase to wait for
-        p_peers: fx.Pointer,  # producer: its arguments (naive_moe_plan.producer_args)
-        p_x: fx.Pointer,
-        p_x_scale: fx.Pointer,
-        p_topk_weights: fx.Pointer,
-        p_comb_row0: fx.Pointer,
-        p_send_list: fx.Pointer,
-        p_pieces: fx.Pointer,
-        p_n_pieces: fx.Pointer,
-        p_rank: fx.Int32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
         lane = tid % WAVE
@@ -252,7 +234,7 @@ def build_naive_grouped_gemm(
         wave = fx.Int32(rocdl.readfirstlane(T.i32, tid // WAVE))  # wave-uniform
         wm_base = (wave // n_warp) * WARP_M  # this wave's block inside the tile
         wn_base = (wave % n_warp) * WARP_N
-        bid = fx.Int32(fx.block_idx.x) - P_BLOCKS  # < 0: a producer
+        bid = fx.Int32(fx.block_idx.x)
         group = bid // (GROUP_M * N_TILES)
         in_group = bid - group * (GROUP_M * N_TILES)
         rest = m_tiles - group * GROUP_M  # the last group may hold fewer M tiles
@@ -278,21 +260,12 @@ def build_naive_grouped_gemm(
         expert = (expert < n_experts).select(expert, n_experts - 1)
         rows_end = psum_t[expert]  # first row past this expert's valid rows
         has_work = blk_m < psum_t[n_experts - 1]  # later tiles are all padding
-        if const_expr(producer):
-            has_work = has_work & (bid >= 0)
 
         # ---- 2. TDM: K tile kt of `rows` row-major rows -> LDS ---------------
         lds = fx.SharedAllocator(static=True).allocate(LDS_BYTES)._ptr
         lds_i8 = fx.recast_iter(
             fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Shared, 16), lds
         )
-        if const_expr(producer):
-            if (bid < 0) & (wave < PROD_WAVES):
-                producer.fn(
-                    lds, wave * producer.wave_bytes, (bid + P_BLOCKS) * PROD_WAVES + wave,
-                    phase, p_peers, p_x, p_x_scale, p_topk_weights, p_comb_row0,
-                    p_send_list, p_pieces, p_n_pieces, p_rank, workers=P_BLOCKS * PROD_WAVES,
-                )  # fmt: skip
 
         def tdm_k_tile(src, first_row, rows, row_bytes, tile_bytes, lds_offset, lds_pitch=None):
             """One TDM descriptor; copy(kt, stage) moves this wave's share of K tile
@@ -631,24 +604,14 @@ def build_naive_grouped_gemm(
         flags: fx.Pointer,
         src_mask: fx.Pointer,
         phase: fx.Pointer,
-        p_peers: fx.Pointer,
-        p_x: fx.Pointer,
-        p_x_scale: fx.Pointer,
-        p_topk_weights: fx.Pointer,
-        p_comb_row0: fx.Pointer,
-        p_send_list: fx.Pointer,
-        p_pieces: fx.Pointer,
-        p_n_pieces: fx.Pointer,
-        p_rank: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         m_tiles = (m_rows + tile_m - 1) // tile_m
         kernel(
             c, c_scale, a, w, a_scale, w_scale, psum, m_tiles, row_map, scatter_rows,
-            flags, src_mask, phase, p_peers, p_x, p_x_scale, p_topk_weights, p_comb_row0,
-            p_send_list, p_pieces, p_n_pieces, p_rank,
+            flags, src_mask, phase,
         ).launch(  # fmt: skip
-            grid=(P_BLOCKS + m_tiles * N_TILES, 1, 1),
+            grid=(m_tiles * N_TILES, 1, 1),
             block=(BLOCK, 1, 1),
             stream=stream,
         )
@@ -698,7 +661,6 @@ def naive_grouped_gemm_mxfp4(
     silu_mxfp4=False,
     scatter=None,
     wait=None,
-    produce=None,
 ):
     """Grouped MXFP4 GEMM on the contiguous-M routed layout.
 
@@ -727,10 +689,6 @@ def naive_grouped_gemm_mxfp4(
              >= phase[0] for every source rank s set in src_mask[m]; flags [M /
              tile_m, world] int64, src_mask [M / tile_m] int32, phase [1] int64.
              a and a_scale are read in place (no padding copy).
-    produce  (producer, args): with wait, naive MegaMoE step 4.4: the kernel also
-             runs naive_moe_plan's producer (naive_moe_plan.producer) in its first
-             workgroups, with args from naive_moe_plan.producer_args; it writes
-             the rows (and flags) that wait waits for.
 
     Returns ``out``, ``(out, out_scale)`` with silu_mxfp4, nothing with scatter.
     """
@@ -759,10 +717,6 @@ def naive_grouped_gemm_mxfp4(
         wait_args = (ptr_arg(flags), ptr_arg(src_mask), ptr_arg(phase))
     else:
         wait_args = (ptr_arg(psum),) * 3  # unused
-    producer, prod_args = None, (ptr_arg(psum),) * 8 + (0,)  # unused
-    if produce is not None:
-        assert wait is not None, "produce: GEMM1 waits for what its producer writes"
-        producer, prod_args = produce
     w, w_scale = w.contiguous(), w_scale.contiguous()
     psum = psum.to(torch.int32).contiguous()
     assert psum.numel() == n_experts
@@ -797,7 +751,6 @@ def naive_grouped_gemm_mxfp4(
         silu_mxfp4=bool(silu_mxfp4),
         scatter_stride=scatter_stride,
         wait_world=wait_world,
-        producer=producer,
     )
     if scatter is None:
         c_arg, c_scale_arg, rm_arg = ptr_arg(out), ptr_arg(out_scale), ptr_arg(out)
@@ -814,7 +767,6 @@ def naive_grouped_gemm_mxfp4(
         rm_arg,
         scatter_rows,
         *wait_args,
-        *prod_args,
         current_stream_arg(),
     )
     if scatter is not None:
