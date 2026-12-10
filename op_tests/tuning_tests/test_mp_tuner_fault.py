@@ -355,11 +355,19 @@ def _compiler_cleanup_work_group(
     if name in ("trigger", "peer") and not (root / f"{name}.json").exists():
 
         def compile_stub(module_name, sources, *, build_directory, **kwargs):
+            # Ninja starts non-console compiles in their own process group,
+            # still inside the worker's session. The child joins its group
+            # itself and reports back, so the test records it only afterwards.
             child = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(120)"],
-                # Ninja starts non-console compiles in their own process group.
-                process_group=0,
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, time; os.setpgrp(); print(flush=True); time.sleep(120)",
+                ],
+                stdout=subprocess.PIPE,
             )
+            child.stdout.readline()
+            child.stdout.close()
             identity = [child.pid, psutil.Process(child.pid).create_time()]
             (root / f"{name}.json").write_text(json.dumps(identity))
             # Both workers must own a compiler before the first one fails.
