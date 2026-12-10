@@ -156,8 +156,10 @@ def build(topk):
         idx_g = fx.make_view(fx.rocdl.make_buffer_ptr(idx_ptr), fx.make_layout((BIG, TOPK), (si_t, 1)))
         out_g = fx.make_view(fx.rocdl.make_buffer_ptr(out_ptr), _rowmajor(BIG, H, D_V // 4, 4))
         # bounded by the pool: a masked key (id -1) reads past it, so its DMA writes zeros (never another row's NaN)
-        kv_rsrc = fx.rocdl.get_buffer_rsrc(
-            fx.rocdl.make_buffer_ptr(kv_ptr, num_records_bytes=fx.Int64(n_slots) * fx.Int64(ROW)))
+        kv_buf = fx.rocdl.make_buffer_ptr(kv_ptr, num_records_bytes=fx.Int64(n_slots) * fx.Int64(ROW))
+        idx_buf = fx.rocdl.make_buffer_ptr(idx_ptr)
+        qn_buf = fx.rocdl.make_buffer_ptr(qn_ptr)
+        qr_buf = fx.rocdl.make_buffer_ptr(qr_ptr)
 
         # ---- LDS: the 2-slot KV ring, P, and the cross-wave max / sum exchanges
         @fx.struct
@@ -179,8 +181,18 @@ def build(topk):
                 it = fx.add_offset(fx.recast_iter(dt, arr.ptr), fx.make_int_tuple(byte_off // fx.Int32(4)))
             return fx.Tensor(fx.make_view(it, fx.make_layout(n, 1)))
 
-        def lds_llvm_ptr(arr, byte_off):
-            return fx.to_llvm_ptr(fx.add_offset(fx.recast_iter(fx.Uint8, arr.ptr), fx.make_int_tuple(byte_off)))
+        # async LDS DMA (buffer_load ... lds): the backend inserts no vmcnt wait before the LDS reads of the staged
+        # data; the copies are grouped with asyncmark() and retired with wait_asyncmark(n)
+        dma128 = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), fx.Int32)
+        dma128_bf16 = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), fx.BFloat16)
+        dma32 = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS32b(), fx.Int32)
+
+        def dma(atom, gbuf, elem_off, dt, n, arr, byte_off):
+            """Each lane copies n dt elements at gbuf + elem_off (per lane) to LDS arr + byte_off (wave-uniform; the
+            hardware places lane L's bytes at byte_off + L * n * size)."""
+            src = fx.make_view(fx.add_offset(gbuf, fx.make_int_tuple(elem_off)), fx.make_layout(n, 1))
+            it = fx.add_offset(fx.recast_iter(dt, arr.ptr), fx.make_int_tuple(byte_off // fx.Int32(dt.width // 8)))
+            fx.copy(atom, src, fx.make_view(it, fx.make_layout(n, 1)))
 
         if const_expr(POISON):
             nanv = fx.Vector.from_elements([fx.Int32(-1)] * 4, fx.Int32)
@@ -216,18 +228,12 @@ def build(topk):
         mma_qk = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, fx.Float8E4M3FN))
         mma_pv = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FN))
 
-        aux0 = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
-        idx_rsrc = fx.rocdl.get_buffer_rsrc(fx.rocdl.make_buffer_ptr(idx_ptr))
-
         def dma_idx(tt):
             """The 64 slot ids of tile tt -> this group's id ring slot tt % 4 (every wave of the group copies the same
             256 bytes: identical writes, no branch around a DMA)."""
             tc = (tt < fx.Int32(TILES_MAX)).select(tt, fx.Int32(TILES_MAX - 1))
-            voff = (tok * si_t + tc * fx.Int32(BN) + lane) * fx.Int32(4)
             dst = (grp * fx.Int32(4) + tt % fx.Int32(4)) * fx.Int32(BN * 4)
-            fx.rocdl.raw_ptr_buffer_load_async_lds(
-                idx_rsrc, lds_llvm_ptr(sh.ix, dst), fx.Int32(4).ir_value(), voff.ir_value(),
-                fx.Int32(0).ir_value(), fx.Int32(0).ir_value(), aux=aux0)
+            dma(dma32, idx_buf, tok * si_t + tc * fx.Int32(BN) + lane, fx.Int32, 1, sh.ix, dst)
 
         # the id ring of tiles 0..3 and q, issued first: their latency overlaps the index row's
         for j in range_constexpr(4):
@@ -237,20 +243,14 @@ def build(topk):
         QP = 1040
         QR = 16 * QP
         qb = kvg + fx.Int32(TILE_BYTES)
-        qn_rsrc = fx.rocdl.get_buffer_rsrc(fx.rocdl.make_buffer_ptr(qn_ptr))
-        qr_rsrc = fx.rocdl.get_buffer_rsrc(fx.rocdl.make_buffer_ptr(qr_ptr))
         for jq in range_constexpr(4):
             hq = warp + fx.Int32(4 * jq)
-            fx.rocdl.raw_ptr_buffer_load_async_lds(
-                qn_rsrc, lds_llvm_ptr(sh.kv, qb + hq * fx.Int32(QP)), fx.Int32(16).ir_value(),
-                ((tok * sq_t + hq * sq_h) * fx.Int32(2) + lane * fx.Int32(16)).ir_value(),
-                fx.Int32(0).ir_value(), fx.Int32(0).ir_value(), aux=aux0)
+            dma(dma128_bf16, qn_buf, tok * sq_t + hq * sq_h + lane * fx.Int32(8), fx.BFloat16, 8,
+                sh.kv, qb + hq * fx.Int32(QP))
         kq_ = warp % fx.Int32(2)  # waves 2, 3 repeat waves 0, 1's RoPE copies (identical bytes)
-        fx.rocdl.raw_ptr_buffer_load_async_lds(
-            qr_rsrc, lds_llvm_ptr(sh.kv, qb + fx.Int32(QR) + kq_ * fx.Int32(1024)), fx.Int32(16).ir_value(),
-            ((tok * sr_t + (kq_ * fx.Int32(8) + lane // fx.Int32(8)) * sr_h) * fx.Int32(2)
-             + (lane % fx.Int32(8)) * fx.Int32(16)).ir_value(),
-            fx.Int32(0).ir_value(), fx.Int32(0).ir_value(), aux=aux0)
+        dma(dma128_bf16, qr_buf,
+            tok * sr_t + (kq_ * fx.Int32(8) + lane // fx.Int32(8)) * sr_h + (lane % fx.Int32(8)) * fx.Int32(8),
+            fx.BFloat16, 8, sh.kv, qb + fx.Int32(QR) + kq_ * fx.Int32(1024))
         fx.rocdl.asyncmark()
         # ---- prologue 1: the index row. Lane L reads idx[tok, L + 64 j]: element j belongs to tile j.
         # wave w of a group scans tiles PER * w .. PER * w + PER - 1 of its token's row; every wave publishes its partial
@@ -341,9 +341,11 @@ def build(topk):
         c_r = (lane % fx.Int32(4)) ^ ((lane // fx.Int32(16)) & fx.Int32(3))
 
         def tile_voffs(sl):
-            return [(sl[h] >= fx.Int32(0)).select(sl[h] * fx.Int32(ROW), fx.Int32(OOB)) + c_h[h] * fx.Int32(16)
+            """Per-lane KV offsets of a tile's DMA in 4-byte elements: latent halves, RoPE; OOB for a masked key."""
+            return [(sl[h] >= fx.Int32(0)).select(sl[h] * fx.Int32(ROW // 4), fx.Int32(OOB // 4)) + c_h[h] * fx.Int32(4)
                     for h in range_constexpr(2)] + [
-                (sl[2] >= fx.Int32(0)).select(sl[2] * fx.Int32(ROW), fx.Int32(OOB)) + c_r * fx.Int32(16) + fx.Int32(D_V)]
+                (sl[2] >= fx.Int32(0)).select(sl[2] * fx.Int32(ROW // 4), fx.Int32(OOB // 4)) + c_r * fx.Int32(4)
+                + fx.Int32(D_V // 4)]
 
         def dma_tile(slot_id, sl, vo=None):
             dma_tile_at(kvg + slot_id * fx.Int32(TILE_BYTES), sl, vo)
@@ -356,15 +358,9 @@ def build(topk):
                 for b in range_constexpr(4):
                     dst = sbase + fx.Int32(b * BLK_BYTES + 1024 * h) + warp * fx.Int32(2048)
                     # the instruction offset moves the LDS address too: the block offset goes in voffset
-                    fx.rocdl.raw_ptr_buffer_load_async_lds(
-                        kv_rsrc, lds_llvm_ptr(sh.kv, dst), fx.Int32(16).ir_value(),
-                        (voff + fx.Int32(128 * b)).ir_value(), fx.Int32(0).ir_value(), fx.Int32(0).ir_value(),
-                        aux=aux0)
-            voff = vo[2]
+                    dma(dma128, kv_buf, voff + fx.Int32(32 * b), fx.Int32, 4, sh.kv, dst)
             dst = sbase + fx.Int32(ROPE_OFF) + warp * fx.Int32(1024)
-            fx.rocdl.raw_ptr_buffer_load_async_lds(
-                kv_rsrc, lds_llvm_ptr(sh.kv, dst), fx.Int32(16).ir_value(), voff.ir_value(),
-                fx.Int32(0).ir_value(), fx.Int32(0).ir_value(), aux=aux0)
+            dma(dma128, kv_buf, vo[2], fx.Int32, 4, sh.kv, dst)
             fx.rocdl.asyncmark()
 
         # per-lane LDS read offsets (relative to the slot), all loop-invariant
