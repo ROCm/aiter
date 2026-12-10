@@ -272,6 +272,11 @@ def prefetch_w1(kc):
     EPR, H, N1, NT1, PREF_B = kc.EPR, kc.H, kc.N1, kc.NT1, kc.PREF_B
     addr_ctl, arg_w1, bid, i32_rows = kc.addr_ctl, kc.arg_w1, kc.bid, kc.i32_rows
     tid, tile_n, tok = kc.tid, kc.tile_n, kc.tok
+    pref = bid != fx.Int32(0)
+    if const_expr(kc.SE):
+        # The shared items (megakernel.shared) ran until the plan was out,
+        # or this CTA takes no static item: nothing to read ahead for.
+        pref = pref & (kc.sh_planned == fx.Int32(0))
     # While the plan is pending HBM is idle: read the W1 slice this
     # CTA's first item most likely needs (m-tile bid // NT1 is
     # expert bid // NT1 when every expert before it has rows), so
@@ -280,7 +285,7 @@ def prefetch_w1(kc):
     # an impossible value (global_prefetch hints measured no gain).
     e_p = bid // fx.Int32(NT1)
     n_p = bid - e_p * fx.Int32(NT1)
-    if (bid != fx.Int32(0)) & (tok >= fx.Int32(PREF_MIN_TOK)) & (e_p < fx.Int32(EPR)):
+    if pref & (tok >= fx.Int32(PREF_MIN_TOK)) & (e_p < fx.Int32(EPR)):
         w1_base = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_w1)))
         rsrc_w1p = create_buffer_resource_from_addr(
             w1_base

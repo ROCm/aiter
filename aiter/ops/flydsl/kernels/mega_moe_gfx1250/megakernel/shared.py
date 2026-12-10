@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Local MXFP8 shared experts inside the megakernel (aiter.ops.flydsl
+.shared_expert.SharedExperts' FFNs): every shared expert reads the rank's own
+FP8 input, so it needs no dispatch and can fill the CUs while the routed
+rows are in flight.
+
+The shared items -- every gate/up tile (SiLU and MXFP8 quantization fused,
+a2 and its e8m0 out), then every down tile (bf16 out) -- come from a claim
+head per XCC group, each over its own n-tiles (every m-tile of them, so a
+weight slice is read through one L2). Every CTA but 0 claims them after its
+dispatch, until its plan is out
+(slots: its plan replica or gate; compact: the rows-landed gate; STREAM has
+no such signal and runs them all) or none is left. Whatever is left the CTAs
+claim once their GEMM items closed: their GEMM2 rows feed the peers, the
+shared outputs only this rank's reduce. A down tile of (expert, m-tile)
+waits for that m-tile's gate/up tiles, which every group's CTAs claim before
+any down tile of theirs, and a gate/up tile waits on nothing, so no claim
+order deadlocks. The reduce adds each
+shared output to the routed sum once the last down tile retired
+(protocol.reduce), with the staged combine's rounding.
+
+Counters, past the route stamps of the local control tensor, ``SH_LINE``
+words a line, each word on its own 128 B line: line 0 counts the down tiles
+(word 0) and holds the launch generation the last one stores (``SH_READY``);
+line 1 + x XCC group x's claim heads, a parity each; line SU_LINE0 + e * MTS
++ m the same as line 0 for the gate/up tiles of expert e's m-tile m. The
+last tile takes its count back to zero; CTA 0 zeroes the next launch's
+heads."""
+
+from __future__ import annotations
+
+import os
+
+import flydsl.expr as fx
+from flydsl.expr import const_expr, rocdl
+
+from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
+from aiter.ops.flydsl.kernels.buffer_ops import (
+    buffer_store,
+    create_buffer_resource_from_addr,
+)
+from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
+
+from ..s1f_stage1 import SCOPE_DEV, _uniform
+from .protocol import (
+    GATE_STRIDE,
+    POLL_SLEEP,
+    TR_SH0,
+    TR_SH1,
+    TR_SH2,
+    _load_i32_dev,
+    device_fn,
+)
+
+SH_LINE = 64
+SH_READY = 32
+#: Shared experts one kernel takes at most (sizes the counter block).
+SH_MAX_EXPERTS = 4
+#: (tile_m, tile_n, tile_k, num_buffers[, m_warp]) of both shared GEMMs when
+#: the shape-tuned tile does not fit the CU's LDS (105 KB of LDS).
+SH_FALLBACK_TILE = (128, 128, 128, 3, 2)
+#: Debug: AITER_DMK_SH_TILE="m,n,k,b[,mw]" forces one tile for every shape.
+_ENV_TILE = os.environ.get("AITER_DMK_SH_TILE")
+SH_ENV_TILE = (
+    tuple(int(v) for v in _ENV_TILE.split(",")) if _ENV_TILE is not None else None
+)
+#: The smallest tile_m shared_tile can return: the counter block is sized for it.
+SH_MIN_TILE_M = min(64, SH_ENV_TILE[0]) if SH_ENV_TILE is not None else 64
+#: CTAs (the top block ids, a multiple of NXCC) that run the shared items
+#: first, beside the others' GEMM items; 0: every CTA but 0 runs them while
+#: its plan is pending. Debug: AITER_DMK_SH_CTAS.
+SH_CTAS = int(os.environ.get("AITER_DMK_SH_CTAS", "128"))
+#: AITER_DMK_NOTRAP site of a down tile's wait on its gate/up tiles.
+SH_SITE = 8
+#: LDS broadcast word of a claim (protocol's bc block).
+BC_CLAIM = 24
+#: XCC groups (bid % NXCC), a claim head each.
+NXCC = 8
+#: The first gate/up counter line (past the down line and the heads).
+SU_LINE0 = 1 + NXCC
+
+
+def shared_tile(hidden: int, inter: int) -> tuple:
+    """The shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp).
+
+    tile_n 256 when it divides both the gate/up and the down widths (else 128),
+    with tile_k 128. tile_k 64 gives wrong results (logits_diff ~0.7). The old
+    128 x 128 x 128 x 3 tile gives NaN from 640 tokens a rank on the Kimi-K3
+    shape (HEAD, reproduced at limits 3 and 10), so it is no longer the default.
+    Against the old tile, 128 x 256 x 128 x 3 x 2 is 1-3 us a layer faster at
+    32..512 tokens a rank (DSV4.1 Flash, Kimi-K3), within run-to-run noise.
+    """
+    if SH_ENV_TILE is not None:
+        return SH_ENV_TILE
+    tn = 256 if (hidden % 256 == 0 and (2 * inter) % 256 == 0) else 128
+    return (128, tn, 128, 3, 2)
+
+
+def shared_ctl_words(*, max_tok_per_rank: int, tile_m: int = SH_MIN_TILE_M) -> int:
+    """i32 words of the shared counter block."""
+    mts = -(-int(max_tok_per_rank) // int(tile_m))
+    return (SU_LINE0 + SH_MAX_EXPERTS * mts) * SH_LINE
+
+
+def build_shared_tasks(
+    *, experts, hidden, inter, lds_holder, tile=SH_FALLBACK_TILE, swiglu_limit=0.0
+):
+    """(gate/up task, down task, name suffix, LDS arena bytes) for ``experts``
+    shared FFNs of ``hidden`` x ``inter``: the a8w8 inline tasks
+    SharedExperts' S1F path runs, their C stores SCOPE_DEV (the down tiles
+    and the reduce read them on other XCCs). A positive ``swiglu_limit`` clamps
+    the gate/up epilogue (gate upper-clamped, up symmetric, then SiLU)."""
+    tm, tn, tk, nb = (int(v) for v in tile[:4])
+    mw = int(tile[4]) if len(tile) > 4 else 1
+    H, SI = int(hidden), int(inter)
+    if not 1 <= int(experts) <= SH_MAX_EXPERTS:
+        raise ValueError(f"the megakernel takes 1..{SH_MAX_EXPERTS} shared experts")
+    if (2 * SI) % tn or H % tn or tn % 64 or SI % 32 or H % 32:
+        raise ValueError(f"shared tile_n={tn} must divide 2*{SI} and {H}")
+    tasks, arena = [], 0
+    for gate_up, k in ((True, H), (False, SI)):
+        task, block, _name, lay = build_gemm_a8w8_task(
+            tile_m=tm,
+            tile_n=tn,
+            tile_k=tk,
+            m_warp=mw,
+            n_warp=4 // mw,
+            out_is_f16=0,
+            num_buffers=min(nb, (k + tk - 1) // tk + 1),
+            cluster_m=1,
+            cluster_n=1,
+            is_mxscale=True,
+            block_size=32,
+            b_scale_32x32=True,
+            k_tail=bool(k % tk),
+            fuse_quant_out=gate_up,
+            gate_up=gate_up,
+            inline_task=True,
+            lds_base=lds_holder,
+            c_cache_modifier=SCOPE_DEV,
+            swiglu_limit=float(swiglu_limit) if gate_up else 0.0,
+        )
+        if block != 128:
+            raise ValueError(f"expected a 4-wave shared GEMM block, got {block}")
+        tasks.append(task)
+        arena = max(arena, int(lay["arena"]))
+    sfx = f"_sh{int(experts)}x{SI}_t{tm}x{tn}x{tk}b{nb}w{mw}"
+    if swiglu_limit > 0:
+        sfx += f"_cl{float(swiglu_limit):g}"
+    return tasks[0], tasks[1], sfx, arena
+
+
+@device_fn
+def bind(kc):
+    """kc.sh_work (claim and run shared items) and kc.sh_wait_done (after
+    bind_protocol); CTA 0 zeroes the next launch's claim head."""
+    H, SE, SI = kc.H, kc.SE, kc.SI
+    NTU, NTD, MTS, TMS, SH_BASE = kc.SH_NTU, kc.SH_NTD, kc.SH_MTS, kc.SH_TM, kc.SH_BASE
+    SH_WORDS, COMPACT, STREAM = kc.SH_WORDS, kc.COMPACT, kc.STREAM
+    PLAN_TAG, PLAN_W, PLAN_SLOT, GATE_P = (
+        kc.PLAN_TAG,
+        kc.PLAN_W,
+        kc.PLAN_SLOT,
+        kc.GATE_P,
+    )
+    addr_ctl, alive, bc, bid, gen = kc.addr_ctl, kc.alive, kc.bc, kc.bid, kc.gen
+    is_t0, par, rsrc_ctl, stamp, tok = kc.is_t0, kc.par, kc.rsrc_ctl, kc.stamp, kc.tok
+    spin_end, spin_fail, tid = kc.spin_end, kc.spin_fail, kc.tid
+    up_task, down_task = kc.sh_up, kc.sh_down
+    a_x, a_xs, a_w1, a_w1s, a_w2, a_w2s, a_a2, a_a2s, a_out = kc.sh_args
+
+    sh_va = addr_ctl + fx.Int64(SH_BASE * 4)
+    rsrc_sh = create_buffer_resource_from_addr(sh_va, num_records_bytes=4 * SH_WORDS)
+    mt = (tok + fx.Int32(TMS - 1)) // fx.Int32(TMS)
+    n_sd = fx.Int32(SE * NTD) * mt
+    # This CTA's XCC group (protocol.gemm_queue's XQ note) and its items:
+    # every m-tile of n-tiles x, x + NXCC, ..., gate/up then down, m fastest,
+    # so the group's CTAs read a weight slice through their one L2.
+    xcc = bid & fx.Int32(NXCC - 1)
+    nju = (fx.Int32(NTU + NXCC - 1) - xcc) // fx.Int32(NXCC)
+    njd = (fx.Int32(NTD + NXCC - 1) - xcc) // fx.Int32(NXCC)
+    n_up = fx.Int32(SE) * nju * mt
+    total = n_up + fx.Int32(SE) * njd * mt
+    head_va = sh_va + fx.Int64(
+        ((fx.Int32(1) + xcc) * fx.Int32(SH_LINE) + par * fx.Int32(SH_READY)) * 4
+    )
+    bc_claim = fx.Int64(bc + fx.Int32(BC_CLAIM))
+    m64 = fx.Int64(tok)
+
+    if (bid == fx.Int32(0)) & (tid < fx.Int32(NXCC)):
+        buffer_store(
+            fx.Int32(0),
+            rsrc_sh,
+            (fx.Int32(1) + tid) * fx.Int32(SH_LINE)
+            + (fx.Int32(1) - par) * fx.Int32(SH_READY),
+            cache_modifier=SCOPE_DEV,
+        )
+
+    def plan_out():
+        """t0: whether this CTA's plan replica tag or gate is set (a hint:
+        the plan's own wait follows)."""
+        if const_expr(PLAN_TAG and not COMPACT):
+            w = fx.Int32(PLAN_W) + (bid & fx.Int32(127)) * fx.Int32(PLAN_SLOT)
+            cur = _load_i32_dev(rsrc_ctl, w + fx.Int32(1))
+        else:
+            cur = _load_i32_dev(
+                rsrc_ctl, fx.Int32(GATE_P) + bid * fx.Int32(GATE_STRIDE)
+            )
+        return fx.Int32((cur == gen).select(fx.Int32(1), fx.Int32(0)))
+
+    def claim(check):
+        """The CTA's next item; -1 (``check``) once its plan is out. One
+        thread decides, so every wave takes the same branch."""
+        if is_t0:
+            if const_expr(check and not STREAM):
+                v = fx.Int32(-1)
+                if plan_out() == fx.Int32(0):
+                    v = fx.Int32(comm_ops.atomic_add_agent(head_va, fx.Int32(1)))
+            else:
+                v = fx.Int32(comm_ops.atomic_add_agent(head_va, fx.Int32(1)))
+            comm_ops.store_i32_lds(bc_claim, v)
+        rocdl.s_wait_dscnt(0)
+        rocdl.s_barrier_signal(-1)
+        rocdl.s_barrier_wait(-1)
+        return _uniform(comm_ops.load_i32_lds(bc_claim))
+
+    def decode(c):
+        """(gate/up?, (expert, m-tile) step e * mt + m, n-tile) of item c."""
+        is_up = c < n_up
+        v = fx.Int32(is_up.select(c, c - n_up))
+        nj = fx.Int32(is_up.select(nju, njd))
+        per_e = nj * mt
+        per_e = fx.Int32((per_e > fx.Int32(0)).select(per_e, fx.Int32(1)))
+        e = v // per_e
+        r = v - e * per_e
+        j = r // mt
+        m = r - j * mt
+        return is_up, e * mt + m, xcc + j * fx.Int32(NXCC)
+
+    def up_item(q, n):
+        e = q // mt
+        m = q - e * mt
+        e64 = fx.Int64(e)
+        up_task(
+            fx.recast_iter(fx.Int8, a_a2) + e64 * m64 * fx.Int64(SI),
+            fx.recast_iter(fx.Int8, a_x),
+            fx.recast_iter(fx.Int8, a_w1) + e64 * fx.Int64(2 * SI * H),
+            fx.recast_iter(fx.Int8, a_xs),
+            fx.recast_iter(fx.Int8, a_w1s) + e64 * fx.Int64(2 * SI * H // 1024),
+            tok,
+            fx.Int32(2 * SI),
+            fx.Int32(H),
+            fx.Int32(H // 32),
+            fx.Int32(H),
+            fx.Int32(SI),
+            fx.recast_iter(fx.Int8, a_a2s) + e64 * m64 * fx.Int64(SI // 32),
+            m,
+            n,
+            fx.Int32(0),
+        )
+        # Every wave's a2 / e8m0 stores (SCOPE_DEV) retired: count it.
+        rocdl.s_wait_storecnt(0)
+        rocdl.s_barrier_signal(-1)
+        rocdl.s_barrier_wait(-1)
+        if is_t0:
+            line = fx.Int32(SU_LINE0) + e * fx.Int32(MTS) + m
+            cnt_va = sh_va + fx.Int64(line) * fx.Int64(SH_LINE * 4)
+            old = fx.Int32(comm_ops.atomic_add_agent(cnt_va, fx.Int32(1)))
+            if old == fx.Int32(NTU - 1):
+                buffer_store(
+                    gen,
+                    rsrc_sh,
+                    line * fx.Int32(SH_LINE) + fx.Int32(SH_READY),
+                    cache_modifier=SCOPE_DEV,
+                )
+                comm_ops.atomic_add_agent(cnt_va, fx.Int32(-NTU))
+
+    def down_item(q, n):
+        e = q // mt
+        m = q - e * mt
+        e64 = fx.Int64(e)
+        rdy_w = (fx.Int32(SU_LINE0) + e * fx.Int32(MTS) + m) * fx.Int32(
+            SH_LINE
+        ) + fx.Int32(SH_READY)
+        cur = _uniform(_load_i32_dev(rsrc_sh, rdy_w))
+        t_end = spin_end()
+        live = fx.Int32(1)
+        while (cur != gen) & (live != fx.Int32(0)):
+            fx.rocdl.s_sleep(POLL_SLEEP)
+            cur = _uniform(_load_i32_dev(rsrc_sh, rdy_w))
+            live = alive(t_end)
+        if cur != gen:
+            spin_fail(SH_SITE)
+        out_e = fx.recast_iter(fx.Int8, a_out) + e64 * m64 * fx.Int64(H * 2)
+        down_task(
+            out_e,
+            fx.recast_iter(fx.Int8, a_a2) + e64 * m64 * fx.Int64(SI),
+            fx.recast_iter(fx.Int8, a_w2) + e64 * fx.Int64(H * SI),
+            fx.recast_iter(fx.Int8, a_a2s) + e64 * m64 * fx.Int64(SI // 32),
+            fx.recast_iter(fx.Int8, a_w2s) + e64 * fx.Int64(H * SI // 1024),
+            tok,
+            fx.Int32(H),
+            fx.Int32(SI),
+            fx.Int32(SI // 32),
+            fx.Int32(SI),
+            fx.Int32(H),
+            out_e,
+            m,
+            n,
+            fx.Int32(0),
+        )
+        # The task waited its TDM output store before its closing barrier.
+        if is_t0:
+            old = fx.Int32(comm_ops.atomic_add_agent(sh_va, fx.Int32(1)))
+            if old == n_sd - fx.Int32(1):
+                buffer_store(gen, rsrc_sh, fx.Int32(SH_READY), cache_modifier=SCOPE_DEV)
+                comm_ops.atomic_add_agent(sh_va, fx.Int32(0) - n_sd)
+
+    def work(pre):
+        """Claim and run shared items until none is left (or, ``pre``, the
+        plan is out); returns 1 if it stopped for the plan."""
+        n_items = fx.Int32(0)
+        c = claim(pre)
+        while (c >= fx.Int32(0)) & (c < total):
+            n_items = n_items + fx.Int32(1)
+            is_up, q, n = decode(c)
+            if is_up:
+                up_item(q, n)
+            else:
+                down_item(q, n)
+            c = claim(pre)
+        stamp(TR_SH0 if pre else TR_SH1)
+        if const_expr(not pre):
+            stamp(TR_SH2, fx.Int64(n_items))
+        return fx.Int32((c < fx.Int32(0)).select(fx.Int32(1), fx.Int32(0)))
+
+    def wait_done():
+        """Wave 0 of CTA 0: the last down tile retired (before the reduce
+        gates)."""
+        if n_sd > fx.Int32(0):
+            cur = _uniform(_load_i32_dev(rsrc_sh, fx.Int32(SH_READY)))
+            t_end = spin_end()
+            live = fx.Int32(1)
+            while (cur != gen) & (live != fx.Int32(0)):
+                fx.rocdl.s_sleep(1)
+                cur = _uniform(_load_i32_dev(rsrc_sh, fx.Int32(SH_READY)))
+                live = alive(t_end)
+            if cur != gen:
+                spin_fail(SH_SITE)
+
+    kc.sh_work, kc.sh_wait_done = work, wait_done

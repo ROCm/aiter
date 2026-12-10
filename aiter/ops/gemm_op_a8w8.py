@@ -2121,10 +2121,16 @@ def gemm_a8w8_blockscale_bpreshuffle_fake(
     dtype: torch.dtype = dtypes.bf16,
     out: Tensor | None = None,
     scales_preshuffled: bool = False,
+    *,
+    gate_up: bool = False,
+    swiglu_limit: float = 0.0,
+    y_scale_out: Tensor | None = None,
 ) -> Tensor:
     # Must mirror the real signature (incl. out=): the abstract_impl forwards the
     # out= kwarg here at trace time. When out is given the real fn returns it, so
     # the fake returns it too (preserves tensor identity for mutation/aliasing).
+    if gate_up and (out is None or y_scale_out is None):
+        raise ValueError("gate_up requires out and y_scale_out buffers")
     if out is not None:
         return out
     return torch.empty(XQ.shape[0], WQ.shape[0], dtype=dtype, device=XQ.device)
@@ -2493,6 +2499,10 @@ def gemm_a8w8_blockscale_bpreshuffle(
     dtype: torch.dtype = dtypes.bf16,
     out: Tensor | None = None,
     scales_preshuffled: bool = False,
+    *,
+    gate_up: bool = False,
+    swiglu_limit: float = 0.0,
+    y_scale_out: Tensor | None = None,
 ) -> Tensor:
     """Block-scaled A8W8 GEMM whose weight is already in MFMA-fragment order.
 
@@ -2530,7 +2540,50 @@ def gemm_a8w8_blockscale_bpreshuffle(
     the same reason as a different contract: a provider serving the routed
     contract reads row-major scales, so it is never offered a 1-D pair, even
     one enabled for this op; no plugin decision is recorded for these calls.
+
+    ``gate_up=True`` fuses SiLU(gate) * up and group32 MXFP8 quantization.
+    Gate/up weight rows must interleave. This buffered gfx1250 path requires
+    ``dtype=fp8``, ``out[M,N//2]`` and ``y_scale_out[M,N//64]`` (raw E8M0
+    bytes or fp8_e8m0). Input scales are row-major 1x32 E8M0 and weight
+    scales are raw 32x32 E8M0 blocks. A positive ``swiglu_limit`` upper-clamps
+    gate and clamps up to [-limit, limit] before SiLU; zero disables clamping.
+    Fusion selects a compatible kernel internally and bypasses provider routing.
     """
+    if gate_up:
+        if out is None or y_scale_out is None:
+            raise ValueError("gate_up requires out and y_scale_out buffers")
+        if scales_preshuffled:
+            raise ValueError("gate_up does not take scales_preshuffled scales")
+        if dtype != torch.float8_e4m3fn:
+            raise ValueError("gate_up requires dtype=torch.float8_e4m3fn")
+        if not is_gfx1250_family(get_gfx()):
+            raise NotImplementedError("fused gate_up MXFP8 GEMM requires gfx1250")
+        from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+            run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
+        )
+
+        # The ordinary tuned winner may use a compute kernel or split-K,
+        # neither of which supports the gate/up epilogue. Use the shared
+        # FFN's validated four-CTA configuration for this fused contract.
+        nb = min(3, max(2, XQ.shape[1] // 128))
+        kernel_name = (
+            f"flydsl_mxfp8_32_bpreshuffle_wmma_t64x128x128_"
+            f"mw2_nw2_nb{nb}_sk1_cm1_cn1"
+        )
+        return run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+            XQ,
+            WQ,
+            x_scale,
+            w_scale,
+            out,
+            kernel_name,
+            w_scale_32x32=True,
+            y_scale_out=y_scale_out,
+            gate_up=True,
+            swiglu_limit=swiglu_limit,
+        )
+    if y_scale_out is not None or swiglu_limit != 0:
+        raise ValueError("y_scale_out and swiglu_limit require gate_up=True")
     if out is None and not scales_preshuffled:
         return _gemm_a8w8_blockscale_bpreshuffle_routed(XQ, WQ, x_scale, w_scale, dtype)
     return _gemm_a8w8_blockscale_bpreshuffle_native(
