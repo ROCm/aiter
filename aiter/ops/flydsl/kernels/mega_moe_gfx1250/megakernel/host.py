@@ -19,7 +19,6 @@ from .config import (
     slots_cap,
     slots_recv_cap,
     slots_tile,
-    slots_tokens,
     stream_layout,
     stream_reason,
     stream_tile_cap,
@@ -91,7 +90,7 @@ class MegaKernel:
                 )
         else:
             cap = self.cap = slots_cap(config)
-            t = self.tile = slots_tile(slots_tokens(config))
+            t = self.tile = slots_tile(config)
             self.recv_cap = slots_recv_cap(config)
             rows = epr * cap
             self.mt_cap = epr * (cap // t["tile_m"])

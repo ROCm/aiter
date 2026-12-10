@@ -108,6 +108,7 @@ def make_megakernel(
     g2_early=0,
     g2_early_after=1,
     lds_interleave2=0,
+    weight_th=None,
     shared_experts=(),
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
@@ -150,6 +151,10 @@ def make_megakernel(
 
     ``lds_interleave2``: GEMM2's builder ``lds_soa_load_interleave`` (config.STREAM_TILES
     sets it per shape).
+
+    ``weight_th``: the weight TDM loads' (GEMM1, GEMM2) temporal hint; None
+    takes config.WEIGHT_TDM_TH's by shape (config.slots_tile sets it per step
+    size).
     """
     COMPACT = layout == "compact"
     if layout not in ("slots", "compact"):
@@ -398,7 +403,9 @@ def make_megakernel(
     RED_UN = REDUCE_ITEMS.get((H, I), REDUCE_ITEMS[None]) if COMPACT else 1
     from .config import WEIGHT_TDM_TH
 
-    TH1, TH2 = (int(t) for t in WEIGHT_TDM_TH.get((H, I), WEIGHT_TDM_TH[None]))
+    if weight_th is None:
+        weight_th = WEIGHT_TDM_TH.get((H, I), WEIGHT_TDM_TH[None])
+    TH1, TH2 = (int(t) for t in weight_th)
     from .config import GEMM_SHORT_ROWS
 
     # The short mainloop keeps the first half of the tile's row groups.

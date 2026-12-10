@@ -75,29 +75,64 @@ SLOTS_TILE_M16 = dict(  # noqa: C408 - the builder's keyword names
     tile_k2=256,
     num_buffers2=2,
 )
-#: Tokens per rank past which the 32-row, then the 64-row tile is faster.
+#: Tokens per rank past which the 32-row, then the 64-row tile is faster. The
+#: 64-row switch by (hidden, inter): it pays once an expert's rows pass 32
+#: (a 32-row tile then runs a second, mostly empty m-tile). MiniMax-M3.1
+#: (128 experts, top-4 + 1 shared replica) reaches that sooner: EP4, MoE alone,
+#: us a layer, 32 -> 64 rows: 192 tokens per rank 96.6 -> 99.7, 224 104.1 ->
+#: 101.4, 256 115.2 -> 102.6.
 SLOTS_TILE_M32_TOKENS = 64
-SLOTS_TILE_M64_TOKENS = 256
+SLOTS_TILE_M64_TOKENS = {
+    (6144, 3072): 192,  # MiniMax-M3.1
+    None: 256,
+}
+#: The 64-row tile's GEMM2 by (hidden, inter). MiniMax-M3.1, EP4, 256 tokens
+#: per rank, us a layer: 512 x 128 b3 99.6 -> 512 x 256 b2 98.0 (with
+#: SLOTS_WEIGHT_TDM_TOKENS); 512 tokens per rank 130.0 -> 128.9.
+SLOTS_TILE_M64 = {
+    (6144, 3072): dict(tile_k2=256, num_buffers2=2),  # noqa: C408
+    None: {},
+}
+#: Tokens per rank up to which slots streams its weight TDM loads (WEIGHT_TDM_TH
+#: (1, 1)), by (hidden, inter); 0 = never. It pays while an expert's rows fit
+#: one m-tile (each weight read once a launch); past that its m-tiles share
+#: the weights through L2. MiniMax-M3.1, EP4, MoE alone, us a layer, two
+#: repeats, (0, 0) -> (1, 1): 8 tokens per rank 78.4 -> 72.9, 64 93.9 -> 89.5,
+#: 128 94.9 -> 91.7, 192 96.7 -> 94.5, 256 102.6 -> 99.6, 384 104.3 -> 102.3,
+#: 512 128.9 -> 134.2 (the 64-row tile then holds about 78 rows an expert).
+SLOTS_WEIGHT_TDM_TOKENS = {
+    (6144, 3072): 384,  # MiniMax-M3.1
+    None: 0,
+}
 SLOTS_CTAS_PER_CU = 2
 
 
-def slots_tile(max_tokens_per_rank: int) -> dict:
-    """The decode tiles for an instance serving up to this many tokens."""
+def slots_tile(config) -> dict:
+    """The decode tiles for an instance serving up to slots_tokens tokens."""
+    from ..s1f_ctl import iod_placement_reason
+
+    max_tokens_per_rank = slots_tokens(config)
+    shape = (config.hidden_dim, config.geometry.inter_dim)
     tile = dict(SLOTS_TILE)
-    if int(max_tokens_per_rank) > SLOTS_TILE_M64_TOKENS:
+    if max_tokens_per_rank > SLOTS_TILE_M64_TOKENS.get(
+        shape, SLOTS_TILE_M64_TOKENS[None]
+    ):
         tile["tile_m"] = 64
-    elif int(max_tokens_per_rank) > SLOTS_TILE_M32_TOKENS:
+        tile.update(SLOTS_TILE_M64.get(shape, SLOTS_TILE_M64[None]))
+    elif max_tokens_per_rank > SLOTS_TILE_M32_TOKENS:
         tile["tile_m"] = 32
     else:
         tile.update(SLOTS_TILE_M16)
-        from ..s1f_ctl import iod_placement_reason
-
-        if iod_placement_reason() is not None:
-            # A placed W2 (512 x 128 layout) is read by 512 x 128 tiles: the
-            # 16-row tile keeps the other tiles' GEMM2.
-            tile.update(
-                tile_k2=SLOTS_TILE["tile_k2"], num_buffers2=SLOTS_TILE["num_buffers2"]
-            )
+    if iod_placement_reason() is not None:
+        # A placed W2 (512 x 128 layout) is read by 512 x 128 tiles: every
+        # tile keeps SLOTS_TILE's GEMM2.
+        tile.update(
+            tile_k2=SLOTS_TILE["tile_k2"], num_buffers2=SLOTS_TILE["num_buffers2"]
+        )
+    if max_tokens_per_rank <= SLOTS_WEIGHT_TDM_TOKENS.get(
+        shape, SLOTS_WEIGHT_TDM_TOKENS[None]
+    ):
+        tile["weight_th"] = (1, 1)
     return tile
 
 
@@ -111,7 +146,7 @@ def slots_reason(config) -> str | None:
         return "AITER_MEGAKERNEL is off"
     from ..s1f_ctl import iod_placement_reason
 
-    tile = slots_tile(slots_tokens(config))
+    tile = slots_tile(config)
     why = iod_placement_reason()
     if why is not None:
         # Placed weights stop slots only when its tiles cannot read them
@@ -247,7 +282,7 @@ def slots_cap(config) -> int:
     """Rows each local expert reserves. A token's top-k experts are distinct, so
     an expert gets at most one row per token its rank receives, and a served
     step receives at most ``slots_recv_cap`` tokens."""
-    tm = slots_tile(slots_tokens(config))["tile_m"]
+    tm = slots_tile(config)["tile_m"]
     rows = slots_recv_cap(config)
     return (rows + tm - 1) // tm * tm
 
@@ -430,7 +465,7 @@ GEMM1_XCC_BY_MTILE = {
 #: read once a launch (about one m-tile an expert), so streaming them leaves
 #: the cache to the rows. Kimi-K3 SiTUv2, real EP4, 640 tokens per rank, us a
 #: layer, four interleaved pairs: (0, 0) 276.8 -> (1, 1) 274.8; (1, 0) and
-#: (0, 1) alone 276.2.
+#: (0, 1) alone 276.2. slots sets its own (SLOTS_WEIGHT_TDM_TOKENS).
 WEIGHT_TDM_TH = {
     (3584, 3072): (1, 1),  # Kimi-K3
     None: (0, 0),
