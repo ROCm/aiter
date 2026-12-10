@@ -694,7 +694,15 @@ that `release_flydsl_resources` drops: a hit never calls the factory.
 
 The BF16 unified attention's replay is not in `AOT_MODULES`, so a build does
 not run it: run `python -m aiter.aot.flydsl.unified_attention_bf16` to
-prebuild its entries. It was validated on gfx950 (MI355X, FlyDSL 0.5.3):
+prebuild its entries. That is deliberate. `DEFAULT_SHAPES` crosses both CU
+counts, both page sizes, every sink dtype, full and windowed attention and
+all three KV modes, which costs far more build time than a wheel should spend
+on coverage most installs never reach. Installing an ordinary wheel therefore
+leaves these routes to JIT as traffic reaches new combinations; a deployment
+that wants them warm runs this module itself and ships the cache it produces,
+narrowed with `--shape`, `--cu-num`, `--scale` and `--max-tokens` to the
+geometries it actually serves. `--check` re-derives every key and costs about
+as much as building, so treat it as a release gate rather than a quick probe. It was validated on gfx950 (MI355X, FlyDSL 0.5.3):
 its op test and `op_tests/test_flydsl_pa_decode.py` pass on an empty cache
 directory (building the entries), again on it (no builds), under `verify`
 and under mode `0`; a benchmark of its routes, which never releases, builds

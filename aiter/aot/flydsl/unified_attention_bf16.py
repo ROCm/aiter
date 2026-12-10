@@ -21,6 +21,20 @@ A job is one slice of that grid; its ``m`` indexes the slice's points
 (``_points``). ``SCAN_ARCHS`` has every point identified without compiling
 and one point per new set of kernels replayed for real.
 
+This module is deliberately not in the wheel build's module list, so
+installing an ordinary Aiter wheel gives a serving process no warm coverage
+for these routes: it JIT-compiles as traffic reaches new combinations. A
+deployment that wants them warm runs this module itself and ships the
+resulting cache. That is a choice about build cost, not an oversight.
+``DEFAULT_SHAPES`` crosses both CU counts, both page sizes, every sink dtype,
+full and windowed attention and all three KV modes, which is far more than any
+one deployment uses, and the grid of points under each is what makes the build
+expensive. Narrow it with ``--shape``, ``--cu-num``, ``--scale`` and
+``--max-tokens`` to the geometries actually served; a single shape at a single
+CU count is a small fraction of the default. Note that ``--check`` re-derives
+every key and so costs about as much as building, which makes it a gate rather
+than a quick probe.
+
 Usage:
     python -m aiter.aot.flydsl.unified_attention_bf16             # DEFAULT_SHAPES
     python -m aiter.aot.flydsl.unified_attention_bf16 --shape 64:1:127:f32
