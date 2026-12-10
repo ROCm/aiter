@@ -400,7 +400,8 @@ def rms_norm(input: torch.Tensor, weight: torch.Tensor, epsilon: float):
     Applies Root Mean Square Layer Normalization over a mini-batch of inputs.
 
     Key parameters:
-    - Input: The input tensor to be normalized with shape (M, N).
+    - Input: The input tensor to be normalized with shape (M, N). An input whose
+      column stride is not 1 is copied to a contiguous tensor first.
     - Weight: The learnable weights tensor with shape (N, ).
     - Epsilon: A value added to the denominator for numerical stability.
 

@@ -256,7 +256,8 @@ def layer_norm(
     Applies Layer Normalization over a mini-batch of inputs.
 
     Key parameters:
-    - input: The input tensor to be normalized with shape (M, N).
+    - input: The input tensor to be normalized with shape (M, N). An input whose
+      column stride is not 1 is copied to a contiguous tensor first.
     - weight: The learnable weights tensor with shape (N, ).
     - bias: The learnable bias tensor with shape (N, )
     - eps: A value added to the denominator for numerical stability.

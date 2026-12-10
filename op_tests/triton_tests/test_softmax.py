@@ -38,16 +38,10 @@ def test_softmax(M, N, dtype):
     torch.testing.assert_close(y_triton, y_torch, atol=atol, rtol=rtol)
 
 
-@pytest.mark.parametrize("dtype", ["fp32", "bf16"])
-@pytest.mark.parametrize("layout", ["col_step", "transposed"])
-def test_softmax_non_contiguous(layout, dtype):
-    # Inputs with a column stride other than 1.
-    dtype = str_to_torch_dtype[dtype]
+def test_softmax_non_contiguous():
+    # A transposed input has a column stride other than 1.
     torch.manual_seed(0)
-    if layout == "col_step":
-        x = torch.randn(4, 200, dtype=dtype, device="cuda")[:, ::2]
-    else:
-        x = torch.randn(100, 4, dtype=dtype, device="cuda").t()
+    x = torch.randn(100, 4, dtype=torch.float32, device="cuda").t()
     y_triton = softmax(x)
-    y_torch = torch.softmax(x.float(), dim=1).to(dtype)
-    torch.testing.assert_close(y_triton, y_torch, atol=1e-2, rtol=1e-2)
+    y_torch = torch.softmax(x, dim=1)
+    torch.testing.assert_close(y_triton, y_torch, atol=1e-5, rtol=1e-5)

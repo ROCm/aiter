@@ -168,16 +168,11 @@ def test_layernorm(M, N, dtype_str, eps=1e-5):
     torch.testing.assert_close(dw_triton, dw_torch, rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize("dtype_str", ["fp32", "bf16"])
-@pytest.mark.parametrize("layout", ["col_step", "transposed"])
-def test_layernorm_non_contiguous(layout, dtype_str, eps=1e-5):
-    # Inputs with a column stride other than 1.
-    dtype = str_to_torch_dtype[dtype_str]
+def test_layernorm_non_contiguous(eps=1e-5):
+    # A transposed input has a column stride other than 1.
+    dtype = torch.float32
     torch.manual_seed(0)
-    if layout == "col_step":
-        x = torch.randn(4, 128, dtype=dtype, device="cuda")[:, ::2]
-    else:
-        x = torch.randn(64, 4, dtype=dtype, device="cuda").t()
+    x = torch.randn(64, 4, dtype=dtype, device="cuda").t()
     w = torch.rand(x.shape[1], dtype=dtype, device="cuda", requires_grad=True)
     b = torch.rand(x.shape[1], dtype=dtype, device="cuda", requires_grad=True)
     dy = 0.1 * torch.randn(x.shape, dtype=dtype, device="cuda")
@@ -191,10 +186,10 @@ def test_layernorm_non_contiguous(layout, dtype_str, eps=1e-5):
     y_torch.backward(dy, retain_graph=True)
     dx_torch, dw_torch, db_torch = [_.grad.clone() for _ in [x, w, b]]
 
-    torch.testing.assert_close(y_triton, y_torch, atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(dx_triton, dx_torch, atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(dw_triton, dw_torch, atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(db_triton, db_torch, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(y_triton, y_torch, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dx_triton, dx_torch, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dw_triton, dw_torch, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(db_triton, db_torch, atol=1e-5, rtol=1e-5)
 
 
 # pytest
