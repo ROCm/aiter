@@ -279,6 +279,10 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: mori is not installed"
                         exit 0
                     fi
+                    # V4.1-Flash EP2 (2 ranks): its A8W4 small-input tune of 16-64 rows a rank
+                    # (g2_steal, g2_cut_last) runs only at 2 ranks.
+                    torchrun --standalone --nproc_per_node=2 "$test_file" --suite routes \
+                        --network v41_flash
                     torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
                     torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
                         --network v41_flash

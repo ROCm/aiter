@@ -852,8 +852,9 @@ def test_kimi_k26_large_m_capacities():
 
 # Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune; the large-input
 # launch-protocol knobs free_launch / early_counts / early_presend / source_plan, exact_chunks and wave_tasks;
-# bf16_rows_always and en_order with the V4.1-Flash draft layout and per-bucket tables; the decode knobs): they enter
-# the table only when set, so a pinned digest changes only where a config sets one.
+# bf16_rows_always and en_order with the V4.1-Flash draft layout and per-bucket tables; the decode knobs;
+# g2_steal and g2_cut_last with the EP2 V4.1-Flash A8W4 small-input tune): they enter the table only when set,
+# so a pinned digest changes only where a config sets one.
 _LATE_KNOBS = (
     "fast_gate",
     "order_tokens_sh",
@@ -892,6 +893,8 @@ _LATE_KNOBS = (
     "claim_under",
     "epi_vec",
     "epi_tight",
+    "g2_steal",
+    "g2_cut_last",
 )
 
 
@@ -1314,7 +1317,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "cd91845b8b5b79418e851bbd05b44383006ea8a28fbedd3d38712d9143e3a6d0"
+_EP2_FUSED_DIGEST = "91e353daabb8efe05708b43c9a1a4cded05052b6f38cf4c65ad23bc31c0e22af"
 
 
 def test_ep2_fused_configs_unchanged():
