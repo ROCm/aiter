@@ -2845,14 +2845,20 @@ def test_mha_v4_hd256_gqa_matches_repeated_kv(recipe):
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
-@parametrize("recipe", ["bf16", "mxfp4", "mxfp6", "mxfp8"])
-def test_mha_v4_hd256_addresses_batches_past_4gib(recipe):
+@parametrize(
+    "recipe, causal",
+    [(r, False) for r in ("bf16", "mxfp4", "mxfp6", "mxfp8")]
+    + [(r, True) for r in ("mxfp4", "mxfp6", "mxfp8")],
+)
+def test_mha_v4_hd256_addresses_batches_past_4gib(recipe, causal):
     # 1 GiB of output (and BF16 Q) per batch: batch 4 starts at 4 GiB. Shared K/V keep the
-    # batch-wide K mean and V scale those of one batch.
+    # batch-wide K mean and V scale those of one batch. Causal takes as many keys as queries,
+    # so every row sees some.
     torch.manual_seed(54)
     batch = 5
     q = torch.randn((batch, 16384, 128, 256), device="cuda", dtype=torch.bfloat16)
-    k = torch.randn((1, 256, 8, 256), device="cuda", dtype=torch.bfloat16)
+    keys = 16384 if causal else 256
+    k = torch.randn((1, keys, 8, 256), device="cuda", dtype=torch.bfloat16)
     v = torch.randn_like(k)
     if recipe == "bf16":
         formats, scale_modes = (AttentionFormat.BF16,) * 3, {}
@@ -2860,21 +2866,36 @@ def test_mha_v4_hd256_addresses_batches_past_4gib(recipe):
         formats, scale_modes = _mx_recipe_args(recipe)
 
     out = mha_v4(
-        q, k.repeat(batch, 1, 1, 1), v.repeat(batch, 1, 1, 1), *formats, **scale_modes
+        q,
+        k.repeat(batch, 1, 1, 1),
+        v.repeat(batch, 1, 1, 1),
+        *formats,
+        causal=causal,
+        **scale_modes,
     )
     assert out.nbytes > 2**32
     for b in (0, batch - 1):
-        alone = mha_v4(q[b : b + 1], k, v, *formats, **scale_modes).float()
+        alone = mha_v4(
+            q[b : b + 1], k, v, *formats, causal=causal, **scale_modes
+        ).float()
         error = (out[b : b + 1].float() - alone).norm() / alone.norm()
         assert error < 1e-2, (b, error.item())
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
 @parametrize(
-    "recipe, sequence_k",
-    [("bf16", 1 << 18), ("mxfp4", 1 << 20), ("mxfp6", 3 << 18), ("mxfp8", 1 << 19)],
+    "recipe, sequence_k, causal",
+    [
+        ("bf16", 1 << 18, False),
+        ("mxfp4", 1 << 20, False),
+        ("mxfp6", 3 << 18, False),
+        ("mxfp8", 1 << 19, False),
+        ("mxfp4", 1 << 20, True),
+        ("mxfp6", 3 << 18, True),
+        ("mxfp8", 1 << 19, True),
+    ],
 )
-def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k):
+def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k, causal):
     # At least 1 GiB of packed K and of packed V per batch: batch 4 starts past 4 GiB in both.
     # Each batch's V holds the same largest value, so MXFP8's per-tensor V scale is that of
     # one batch; the K mean is per batch already.
@@ -2891,10 +2912,15 @@ def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k):
     else:
         formats, scale_modes = _mx_recipe_args(recipe)
 
-    out = mha_v4(q, k, v, *formats, **scale_modes)
+    out = mha_v4(q, k, v, *formats, causal=causal, **scale_modes)
     for b in (0, batch - 1):
         alone = mha_v4(
-            q[b : b + 1], k[b : b + 1], v[b : b + 1], *formats, **scale_modes
+            q[b : b + 1],
+            k[b : b + 1],
+            v[b : b + 1],
+            *formats,
+            causal=causal,
+            **scale_modes,
         ).float()
         error = (out[b : b + 1].float() - alone).norm() / alone.norm()
         assert error < 1e-2, (b, error.item())
