@@ -170,6 +170,21 @@ def rs_ag_codec(name: str, block: int):
     return table[name]
 
 
+def check_block(block: int) -> None:
+    """Raise unless the kernels can run *block* threads per workgroup.
+
+    Every dword a packet pushes must be one its reader polls and re-arms. A
+    scale plane short of a whole sector would push padding that LDS never
+    holds and that stays off the sentinel in the inbox, where a wider codec's
+    later round would take it as landed.
+    """
+    block = int(block)
+    if block < 1 or _round_up_to_sector(block // GROUP) != block // GROUP:
+        raise ValueError(
+            f"block must be a multiple of {GROUP * SECTOR_I32}, got {block}"
+        )
+
+
 def rank_atoms_of(world_size: int) -> int:
     return ATOMS // int(world_size)
 
@@ -274,14 +289,7 @@ def make_quick_rs_ag_kernel(
         raise ValueError("stacked is an all-gather option")
     if op == "rs" and codec not in RS_CODECS:
         raise ValueError(f"the reduce-scatter takes {RS_CODECS}, got {codec!r}")
-    if _round_up_to_sector(block // GROUP) != block // GROUP:
-        # Every dword a packet pushes must be one its reader polls and
-        # re-arms. A scale plane short of a whole sector would push padding
-        # that LDS never holds and that stays off the sentinel in the inbox,
-        # where a wider codec's later round would take it as landed.
-        raise ValueError(
-            f"block must be a multiple of {GROUP * SECTOR_I32}, got {block}"
-        )
+    check_block(block)
     c = rs_ag_codec(codec, block)
     raw = codec == "raw"
     # Bits move unchanged: no fp16 arithmetic, no conversion at either end.

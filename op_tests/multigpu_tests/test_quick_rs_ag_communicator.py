@@ -15,8 +15,12 @@ covers what the communicator adds, on every rank of a spawn:
   and a gather at the level, launched first inside one CUDA graph capture,
   then replayed on fresh inputs. The constructor must have compiled them.
 * ``refused`` -- an unknown level, RAW as the reducing level, ``max_bytes``
-  out of range or different across ranks, five parts: each raises on every
-  rank, and the communicator still serves calls afterwards.
+  out of range or different across ranks, five parts, a bad second part:
+  each raises on every rank, and the communicator still serves calls
+  afterwards. A level or ``max_bytes`` only rank 0 gets wrong raises on
+  every rank too, rather than leaving the others waiting.
+* ``parts staged`` -- a parts gather where only rank 0 passes a misaligned
+  and a strided part: bit for bit.
 """
 
 import argparse
@@ -106,6 +110,38 @@ def _worker(*, rank, tp, init_method):
                     lambda: qr.all_gather(one, level=7), "unknown quick reduce level"
                 ),
             )
+            record(
+                "refused: bad second part",
+                _raises(
+                    lambda: qr.all_gather_parts(one, one[:, :3].contiguous()),
+                    "multiple of 16",
+                ),
+            )
+            # Only rank 0's parts are a misaligned view and a strided one.
+            parts = [
+                [
+                    _random_bytes((ROWS, 64), torch.uint8, 500 + r),
+                    _random_bytes((ROWS, 8), torch.int32, 600 + r),
+                ]
+                for r in range(tp)
+            ]
+            mine = [p.to(device) for p in parts[rank]]
+            if rank == 0:
+                buf = torch.empty(mine[0].numel() + 1, dtype=torch.uint8, device=device)
+                a = buf[1:].view(mine[0].shape)
+                b = torch.empty((8, ROWS), dtype=torch.int32, device=device).t()
+                a.copy_(mine[0])
+                b.copy_(mine[1])
+                mine = [a, b]
+            outs = qr.all_gather_parts(*mine)
+            torch.cuda.synchronize()
+            record(
+                "parts staged",
+                all(
+                    torch.equal(o.cpu(), torch.cat([p[i] for p in parts]))
+                    for i, o in enumerate(outs)
+                ),
+            )
             # Still serves after the refused calls.
             outs = qr.all_gather_parts(one)
             torch.cuda.synchronize()
@@ -122,6 +158,14 @@ def _worker(*, rank, tp, init_method):
             ((0,), "max_bytes"),
             ((m.MAX_BYTES + 1,), "max_bytes"),
             (((1 << 20) * (1 + rank % 2),), "differ across ranks"),
+            (
+                (1 << 20, 9 if rank == 0 else m.FP),
+                "unknown quick reduce level" if rank == 0 else "peer rank refused",
+            ),
+            (
+                (0 if rank == 0 else 1 << 20,),
+                "max_bytes" if rank == 0 else "peer rank refused",
+            ),
         ):
             record(
                 f"refused: QuickRsAg{args}",

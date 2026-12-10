@@ -127,7 +127,9 @@ def _plan_differences(plans) -> str:
 _POLICY_DECLINED = 0
 
 
-def vote_on_digest(digest: int, group, *, tag: str) -> bool:
+def vote_on_digest(
+    digest: int, group, *, tag: str, env: str = "AITER_FLY_AR*"
+) -> bool:
     """Whether every rank of *group* holds the same digest, and it is not the
     declined marker.
 
@@ -135,7 +137,8 @@ def vote_on_digest(digest: int, group, *, tag: str) -> bool:
     leave its peers waiting in one. Every rank that reaches a FlyDSL init calls
     this, whatever its own verdict: FlyDSL off, not importable, an unsupported
     arch or a policy it cannot resolve all vote ``_POLICY_DECLINED``. If any
-    rank would build and the digests differ, every rank logs it.
+    rank would build and the digests differ, every rank logs it, naming the
+    environment variables *env* that set the backend up.
     """
     both = torch.tensor([digest, -digest], dtype=torch.int64)
     dist.all_reduce(both, op=dist.ReduceOp.MAX, group=group)
@@ -144,9 +147,9 @@ def vote_on_digest(digest: int, group, *, tag: str) -> bool:
         return digest != _POLICY_DECLINED
     logger.warning(
         "%s disabled: the ranks disagree on the FlyDSL setup (check that the "
-        "AITER_FLY_AR* variables, the arch and the link are the same on every "
-        "rank).",
+        "%s variables, the arch and the link are the same on every rank).",
         tag,
+        env,
     )
     return False
 
@@ -1024,6 +1027,10 @@ def _split_dim(t: torch.Tensor, dim: int) -> int | None:
     return dim
 
 
+# The variables that set up ``FlyDSLQuickRsAg``, for logs.
+_RS_AG_ENV = "AITER_FLY_RS_AG and AITER_FLY_{RS,AG}_*"
+
+
 class FlyDSLQuickRsAg:
     """The Lamport row-block reduce-scatter and all-gather
     (``FlyQuickRsAg``) behind the communicators' ``reduce_scatter`` and
@@ -1035,7 +1042,8 @@ class FlyDSLQuickRsAg:
     contiguous blocks are served, in the windows of the policy (``resolve_rs_ag_policy``).
 
     The gates look at shapes, dtypes and sizes only, so every rank takes the
-    same path. A misaligned input or output is staged through a fresh tensor.
+    same path. A strided or misaligned input or output is staged through a
+    fresh tensor.
 
     Construction is collective: every rank of *group* must construct it, and
     all of them build or decline together. Every kernel a call can take is
@@ -1075,7 +1083,7 @@ class FlyDSLQuickRsAg:
                 logger.debug("%s disabled: %s", self._tag, e)
             except ValueError as e:
                 logger.warning("%s disabled: %s", self._tag, e)
-        if not vote_on_digest(digest, group, tag=self._tag):
+        if not vote_on_digest(digest, group, tag=self._tag, env=_RS_AG_ENV):
             return
 
         self.device = device
@@ -1125,7 +1133,7 @@ class FlyDSLQuickRsAg:
             return None
         if not isinstance(t, torch.Tensor) or t.device != self.device:
             return None
-        if not t.is_contiguous() or t.numel() == 0:
+        if t.numel() == 0:
             return None
         return _split_dim(t, dim)
 
@@ -1148,15 +1156,12 @@ class FlyDSLQuickRsAg:
         :meth:`should_fly_rs` said yes."""
         w = self.world_size
         n = inp.numel() // w
-        if inp.data_ptr() % 16:
-            inp = inp.clone()
-        direct = (
-            out.is_contiguous() and out.data_ptr() % 16 == 0 and not _overlap(inp, out)
-        )
-        dst = out if direct else torch.empty(n, dtype=inp.dtype, device=inp.device)
-        self.engine.reduce_scatter(inp.view(w, n), dst.view(1, n))
-        if not direct:
-            out.copy_(dst.view(out.shape))
+        # reshape copies a strided input. The engine stages a misaligned one,
+        # and an output it cannot write in place.
+        if out.is_contiguous():
+            self.engine.reduce_scatter(inp.reshape(w, n), out.view(1, n))
+        else:
+            out.copy_(self.engine.reduce_scatter(inp.reshape(w, n)).view(out.shape))
         return out
 
     def _gather_window(self, inp: torch.Tensor):
@@ -1183,11 +1188,10 @@ class FlyDSLQuickRsAg:
         d = _split_dim(inp, dim)
         w, n = self.world_size, inp.numel()
         shape = inp.shape[:d] + (w * inp.shape[d],) + inp.shape[d + 1 :]
-        if inp.data_ptr() % 16:
-            inp = inp.clone()
         out = torch.empty((w, n), dtype=inp.dtype, device=inp.device)
         level = None if inp.dtype == torch.bfloat16 else quick_rs_ag.RAW
-        self.engine.all_gather(inp.view(1, n), out, level=level)
+        # reshape copies a strided input; the engine stages a misaligned one.
+        self.engine.all_gather(inp.reshape(1, n), out, level=level)
         return out.view(shape)
 
     def close(self):
@@ -1206,10 +1210,3 @@ class FlyDSLQuickRsAg:
             self.close()
         except (AttributeError, RuntimeError, TypeError):
             pass
-
-
-def _overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    a0, b0 = a.data_ptr(), b.data_ptr()
-    a1 = a0 + a.numel() * a.element_size()
-    b1 = b0 + b.numel() * b.element_size()
-    return max(a0, b0) < min(a1, b1)

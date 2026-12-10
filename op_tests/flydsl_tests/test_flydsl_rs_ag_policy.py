@@ -33,6 +33,14 @@ def _clean_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _on_cpu():
+    """The backends here live on the CPU. Some suites of the same session set
+    the default device to CUDA when they are imported."""
+    with torch.device("cpu"):
+        yield
+
+
 @pytest.mark.parametrize(
     "raw, level",
     [
@@ -186,7 +194,6 @@ def test_gates():
     assert b.should_fly_rs(x.view(1, 64, 512), 1)
     assert not b.should_fly_rs(x, 1)
     assert not b.should_fly_rs(x[:32], 0)  # below the window
-    assert not b.should_fly_rs(x.t(), 0)  # not contiguous
     assert not b.should_fly_rs(x.float(), 0)  # fp32
     assert not b.should_fly_rs(torch.empty((66, 512), dtype=torch.bfloat16), 0)
     # 16 B blocks: 4 ranks x 4 B is not enough.
@@ -202,15 +209,34 @@ def test_gates():
     assert not b.should_fly_ag(torch.empty((3,), dtype=torch.int32), 0)
 
 
-def test_gates_ignore_the_address():
-    """The address of a call does not change the path, or ranks whose
-    allocations differ would part ways."""
+def test_gates_ignore_the_address_and_strides():
+    """The address and strides of a call do not change the path, or ranks
+    whose allocations or views differ would part ways."""
     b = _backend(2, {RsAgOp.ReduceScatter: _OPEN, RsAgOp.AllGather: _OPEN})
     buf = torch.empty(1024 + 8, dtype=torch.bfloat16)
     x = buf[1 : 1 + 1024].view(64, 16)
     assert x.data_ptr() % 16
     assert b.should_fly_rs(x, 0)
     assert b.should_fly_ag(x, 0)
+    strided = torch.empty((16, 64), dtype=torch.bfloat16).t()
+    assert not strided.is_contiguous()
+    assert b.should_fly_rs(strided, 0)
+    assert b.should_fly_ag(strided, 0)
+
+
+def test_rs_ag_skew_names_its_variables(monkeypatch):
+    """A digest skew of the reduce-scatter / all-gather names its own
+    variables, not the all-reduce's."""
+
+    def _skewed(t, **_):
+        t[0] += 1  # the highest digest is not the lowest
+
+    warned = []
+    monkeypatch.setattr(B.dist, "all_reduce", _skewed)
+    monkeypatch.setattr(B.logger, "warning", lambda msg, *a: warned.append(msg % a))
+    assert not B.vote_on_digest(7, None, tag="rs/ag", env=B._RS_AG_ENV)
+    assert len(warned) == 1
+    assert "AITER_FLY_RS_AG" in warned[0] and "AITER_FLY_AR" not in warned[0]
 
 
 def test_gates_decline_when_disabled_or_missing():

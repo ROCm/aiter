@@ -83,18 +83,31 @@ class QuickRsAg:
 
     def __init__(self, group, max_bytes: int, level: int = INT4, *, device=None):
         self._engine = None
-        _check_level(level)
-        if level == RAW:
-            raise ValueError(
-                "RAW is an all-gather level only: construct with FP / INT8 / INT6 "
-                "/ INT4 and pass level=RAW to all_gather"
-            )
-        if not 0 < max_bytes <= MAX_BYTES:
-            raise ValueError(f"max_bytes must be in (0, {MAX_BYTES}], got {max_bytes}")
         world_size = dist.get_world_size(group)
         if world_size not in WORLD_SIZES:
             raise ValueError(
                 f"quick RS/AG serves world size 2, 4 or 8, got {world_size}"
+            )
+        # The level and max_bytes come from each process: a rank that refused
+        # them alone would leave its peers waiting in the engine's
+        # construction, so the ranks raise together.
+        try:
+            _check_level(level)
+            if level == RAW:
+                raise ValueError(
+                    "RAW is an all-gather level only: construct with FP / INT8 / "
+                    "INT6 / INT4 and pass level=RAW to all_gather"
+                )
+            if not 0 < max_bytes <= MAX_BYTES:
+                raise ValueError(
+                    f"max_bytes must be in (0, {MAX_BYTES}], got {max_bytes}"
+                )
+            error = None
+        except (ValueError, TypeError) as e:
+            error = e
+        if not all_ranks_agree(error is None, group):
+            raise error or RuntimeError(
+                "QuickRsAg: a peer rank refused its level or max_bytes"
             )
         from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
 
@@ -148,9 +161,14 @@ class QuickRsAg:
 
     def all_gather_parts(self, *parts: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Exact all-gather of up to four separately allocated parts of this
-        rank's block: each a contiguous ``(S, ...)`` tensor of any dtype and a
+        rank's block: each a non-empty ``(S, ...)`` tensor of any dtype and a
         multiple of 16 bytes, gathered into ``(W*S, ...)``, blocks in rank
-        order. No concatenation before the gather and no copies after it."""
+        order. No concatenation before the gather and no copies after it,
+        unless a part is strided or misaligned.
+
+        Every part is checked before the first is launched: a refusal after
+        a launch would leave the peers waiting in it."""
+        engine = self.engine
         if not 1 <= len(parts) <= MAX_PARTS:
             raise ValueError(
                 f"all_gather_parts takes 1 to {MAX_PARTS} parts, got {len(parts)}"
@@ -158,16 +176,31 @@ class QuickRsAg:
         for part in parts:
             if not isinstance(part, torch.Tensor) or part.dim() < 1:
                 raise ValueError("all_gather_parts takes (S, ...) tensors")
-            if not part.is_contiguous() or part.device != parts[0].device:
+            if part.device != engine.device:
                 raise ValueError(
-                    "all_gather_parts takes contiguous tensors on one device"
+                    f"all_gather_parts takes tensors on {engine.device}, got "
+                    f"{part.device}"
+                )
+            nbytes = part.numel() * part.element_size()
+            if nbytes == 0 or nbytes % 16:
+                raise ValueError(
+                    f"each part must be a non-empty multiple of 16 bytes, got "
+                    f"{nbytes} B"
+                )
+            if self.world_size * nbytes > self.max_bytes:
+                raise ValueError(
+                    f"a part gathers to {self.world_size * nbytes} B, over "
+                    f"max_bytes={self.max_bytes}"
                 )
         outs = []
         for part in parts:
+            # Viewing the bytes needs a contiguous part; the engine stages a
+            # misaligned one.
+            part = part.contiguous()
             rows = part.shape[0]
             out = part.new_empty((rows * self.world_size, *part.shape[1:]))
             # As bytes, one row per rank: RAW moves any dtype.
-            self.engine.all_gather(
+            engine.all_gather(
                 part.view(-1).view(torch.uint8).view(1, -1),
                 out.view(-1).view(torch.uint8).view(self.world_size, -1),
                 level=RAW,

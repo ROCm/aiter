@@ -57,6 +57,7 @@ from .comm_collectives_host_shared import (
 )
 from .kernels.comm.quick_rs_ag_mesh import (
     INBOX_MEMORY,
+    check_block,
     chunk_bytes,
     grain_bytes,
     lds_bytes,
@@ -129,29 +130,37 @@ class FlyQuickRsAg:
         self._has_launched = False
         rank = dist.get_rank(group=group)
         world_size = dist.get_world_size(group=group)
+        # Properties of the group, the same on every rank.
         check_world_size(world_size)
         _validate_ipc_process_group(
             group, rank=rank, world_size=world_size, owner=_OWNER
         )
-        arch = require_arch(owner=_OWNER)
-        if arch not in SUPPORTED_ARCHS:
-            raise RuntimeError(f"{_OWNER} supports {SUPPORTED_ARCHS}, got {arch}")
-        link = resolve_link(None)
-        if link not in SUPPORTED_LINKS:
-            raise RuntimeError(f"{_OWNER} supports {SUPPORTED_LINKS}, got {link}")
-        max_bytes = int(max_bytes)
-        if not 0 < max_bytes <= MAX_PAYLOAD_BYTES:
+        # Every rank shares its verdict first and they all raise together.
+        try:
+            arch, link, codec = self._check_args(max_bytes, level, block)
+            if device is None:
+                device = torch.device("cuda", torch.cuda.current_device())
+            device = torch.device(device)
+            error = None
+        except (ValueError, RuntimeError, TypeError) as e:
+            error = e
+        # Every rank must also agree on what shapes the inbox and on what a
+        # call accepts; a mismatch would hang the first call.
+        mine = (max_bytes, level, block, grid_cap)
+        theirs = [None] * world_size
+        dist.all_gather_object(
+            theirs, (mine, None if error is None else repr(error)), group=group
+        )
+        if error is not None:
+            raise error
+        failed = {r: e for r, (_, e) in enumerate(theirs) if e is not None}
+        if failed:
+            raise RuntimeError(f"{_OWNER}: construction failed on peer ranks: {failed}")
+        if any(t != mine for t, _ in theirs):
             raise ValueError(
-                f"max_bytes must be in (0, {MAX_PAYLOAD_BYTES}], got {max_bytes}"
+                f"{_OWNER}: (max_bytes, level, block, grid_cap) differ across "
+                f"ranks: {[t for t, _ in theirs]}"
             )
-        if level == RAW:
-            raise ValueError(
-                "RAW is an all-gather level only; pass it to all_gather(level=RAW)"
-            )
-        codec = _codec_of(level)
-        if device is None:
-            device = torch.device("cuda", torch.cuda.current_device())
-        device = torch.device(device)
         self._device_index = (
             device.index if device.index is not None else torch.cuda.current_device()
         )
@@ -159,20 +168,9 @@ class FlyQuickRsAg:
         self.group = group
         self.rank = int(rank)
         self.world_size = int(world_size)
-        self.max_bytes = max_bytes
+        self.max_bytes = int(max_bytes)
         self.level = int(level)
         self.block = int(block)
-
-        # Every rank must agree on what shapes the inbox and on what a call
-        # accepts; a mismatch would hang the first call, so fail here instead.
-        mine = (max_bytes, int(level), int(block), grid_cap)
-        theirs = [None] * world_size
-        dist.all_gather_object(theirs, mine, group=group)
-        if any(t != mine for t in theirs):
-            raise ValueError(
-                f"{_OWNER}: (max_bytes, level, block, grid_cap) differ across "
-                f"ranks: {theirs}"
-            )
 
         with torch.cuda.device(self._device_index):
             cu_count = self._cu_count = int(
@@ -212,6 +210,28 @@ class FlyQuickRsAg:
             )
         self._hints = {}
         self.chunk_bytes = chunk_bytes(world_size, self.block)
+
+    @staticmethod
+    def _check_args(max_bytes, level, block) -> tuple[str, str, str]:
+        """``(arch, link, codec)`` of this process, or raise if it cannot
+        build the engine *max_bytes*, *level* and *block* ask for."""
+        arch = require_arch(owner=_OWNER)
+        if arch not in SUPPORTED_ARCHS:
+            raise RuntimeError(f"{_OWNER} supports {SUPPORTED_ARCHS}, got {arch}")
+        link = resolve_link(None)
+        if link not in SUPPORTED_LINKS:
+            raise RuntimeError(f"{_OWNER} supports {SUPPORTED_LINKS}, got {link}")
+        if not 0 < int(max_bytes) <= MAX_PAYLOAD_BYTES:
+            raise ValueError(
+                f"max_bytes must be in (0, {MAX_PAYLOAD_BYTES}], got {max_bytes}"
+            )
+        if level == RAW:
+            raise ValueError(
+                "RAW is an all-gather level only; pass it to all_gather(level=RAW)"
+            )
+        codec = _codec_of(level)
+        check_block(block)
+        return arch, link, codec
 
     # ---- kernels -----------------------------------------------------------
 
@@ -267,10 +287,10 @@ class FlyQuickRsAg:
         self._hints[spec["tag"]] = hints
         return hints
 
-    def _launch(self, spec, inp, out, *, block_bytes, aux_bytes, length, stream=None):
-        """Launch *spec*'s kernel. *length* is the bytes each rank's slice of
-        the call spans (the reduce-scatter's block plus halo, the
-        all-gather's block), which sets the tile count."""
+    def _launch(self, spec, inp, out, *, block_bytes, aux_bytes, length):
+        """Launch *spec*'s kernel on the current stream. *length* is the bytes
+        each rank's slice of the call spans (the reduce-scatter's block plus
+        halo, the all-gather's block), which sets the tile count."""
         if self._engine is None:
             raise RuntimeError(f"{_OWNER} is closed")
         num_tiles = max(1, -(-length // self.chunk_bytes))
@@ -281,10 +301,7 @@ class FlyQuickRsAg:
                 f"{length} B per rank, in whole tiles of {self.chunk_bytes} B, "
                 "is over 4 GiB"
             )
-        if stream is None:
-            stream = Stream(torch.cuda.current_stream(self._device_index))
-        elif not isinstance(stream, Stream):
-            stream = Stream(stream)
+        stream = Stream(torch.cuda.current_stream(self._device_index))
         args = (
             Int64(block_bytes),
             Int64(aux_bytes),
@@ -340,6 +357,11 @@ class FlyQuickRsAg:
 
     # ---- checks ------------------------------------------------------------
 
+    # A call raises only on what every rank's call shares: dtypes, shapes and
+    # sizes. Addresses and strides are this rank's own, and a raise on one
+    # rank alone would leave its peers spinning in the kernel, so a tensor
+    # the kernel cannot take as it is goes through a fresh one instead.
+
     def _check_tensor(self, t, name: str, ndim: int, dtype=torch.bfloat16) -> None:
         if not isinstance(t, torch.Tensor):
             raise TypeError(f"{name} must be a torch.Tensor")
@@ -349,27 +371,42 @@ class FlyQuickRsAg:
             raise ValueError(f"{name} must be on {self.device}, got {t.device}")
         if t.dim() != ndim:
             raise ValueError(f"{name} must be {ndim}-D, got shape {tuple(t.shape)}")
-        if not t.is_contiguous():
-            raise ValueError(f"{name} must be contiguous")
-        if int(t.data_ptr()) % 16:
-            raise ValueError(f"{name} must be 16-byte aligned")
         if t.numel() == 0:
             raise ValueError(f"{name} must not be empty")
 
     @staticmethod
-    def _check_disjoint(a, b) -> None:
-        a0, b0 = int(a.data_ptr()), int(b.data_ptr())
-        a1 = a0 + a.numel() * a.element_size()
-        b1 = b0 + b.numel() * b.element_size()
-        if max(a0, b0) < min(a1, b1):
-            raise ValueError("input and output must not overlap")
+    def _direct(t) -> bool:
+        """Whether the kernel can take *t* as it is."""
+        return t.is_contiguous() and int(t.data_ptr()) % 16 == 0
+
+    @classmethod
+    def _staged_input(cls, t):
+        """*t*, or a contiguous, aligned copy of it."""
+        return t if cls._direct(t) else t.clone(memory_format=torch.contiguous_format)
+
+    @classmethod
+    def _output_of(cls, inp, out):
+        """Where the kernel writes *out*: *out* itself, or a fresh tensor to
+        copy into it afterwards if *out* is strided, misaligned or overlaps
+        *inp*, which the kernel reads while it writes."""
+        a0, b0 = int(inp.data_ptr()), int(out.data_ptr())
+        a1 = a0 + inp.numel() * inp.element_size()
+        b1 = b0 + out.numel() * out.element_size()
+        if cls._direct(out) and not max(a0, b0) < min(a1, b1):
+            return out
+        return torch.empty(out.shape, dtype=out.dtype, device=out.device)
 
     # ---- ops ---------------------------------------------------------------
 
     def reduce_scatter(self, full, out=None, halo_rows: int = 0, *, stream=None):
         """This rank's rows of the sum of every rank's *full*, plus
-        *halo_rows* rows before them (after them on rank 0)."""
+        *halo_rows* rows before them (after them on rank 0). On *stream*, a
+        ``torch.cuda.Stream``, if given, else the current stream."""
+        if stream is not None:
+            with torch.cuda.stream(stream):
+                return self.reduce_scatter(full, out, halo_rows)
         self._check_tensor(full, "full", 2)
+        full = self._staged_input(full)
         rows, hidden = full.shape
         w = self.world_size
         if rows % w:
@@ -400,17 +437,18 @@ class FlyQuickRsAg:
             raise ValueError(
                 f"out must be {(s + halo_rows, hidden)}, got {tuple(out.shape)}"
             )
-        self._check_disjoint(full, out)
+        dst = self._output_of(full, out)
         spec = self._spec("rs", codec, halo_rows > 0 and codec != "bf16")
         self._launch(
             spec,
             full,
-            out,
+            dst,
             block_bytes=block_bytes,
             aux_bytes=halo_bytes,
             length=block_bytes + halo_bytes,
-            stream=stream,
         )
+        if dst is not out:
+            out.copy_(dst)
         return out
 
     def all_gather(self, shard, out=None, level=None, *, stream=None):
@@ -421,8 +459,12 @@ class FlyQuickRsAg:
         is rank ``r``'s segment ``s``.
 
         At ``level=RAW`` *shard* may be any dtype; its bytes arrive unchanged.
-        Every other level takes bf16.
+        Every other level takes bf16. On *stream*, a ``torch.cuda.Stream``,
+        if given, else the current stream.
         """
+        if stream is not None:
+            with torch.cuda.stream(stream):
+                return self.all_gather(shard, out, level)
         level = self.level if level is None else int(level)
         codec = _codec_of(level)
         if not isinstance(shard, torch.Tensor):
@@ -430,6 +472,7 @@ class FlyQuickRsAg:
         dtype = shard.dtype if level == RAW else torch.bfloat16
         stacked = shard.dim() == 3
         self._check_tensor(shard, "shard", 3 if stacked else 2, dtype)
+        shard = self._staged_input(shard)
         w = self.world_size
         if stacked:
             n, s, hidden = shard.shape
@@ -451,19 +494,20 @@ class FlyQuickRsAg:
         self._check_tensor(out, "out", len(out_shape), dtype)
         if tuple(out.shape) != out_shape:
             raise ValueError(f"out must be {out_shape}, got {tuple(out.shape)}")
-        self._check_disjoint(shard, out)
+        dst = self._output_of(shard, out)
         # One segment is the plain gather.
         stacked = stacked and n > 1
         spec = self._spec("ag", codec, False, stacked)
         self._launch(
             spec,
             shard,
-            out,
+            dst,
             block_bytes=block_bytes,
             aux_bytes=seg_bytes if stacked else 0,
             length=block_bytes,
-            stream=stream,
         )
+        if dst is not out:
+            out.copy_(dst)
         return out
 
     # ---- lifetime ----------------------------------------------------------

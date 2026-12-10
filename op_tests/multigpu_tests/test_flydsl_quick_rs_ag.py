@@ -20,6 +20,12 @@ Every case runs on every rank of a spawn, and each rank grades its own output:
 * ``raw`` -- ``all_gather(level=RAW)`` of int32 data a third of whose
   dwords, and every seventh row, are all ones (the inbox sentinel), and a
   stacked uint8 gather mostly of ``0xFF``: bit for bit, on every rank.
+* ``staged`` -- the same calls with this rank's own addresses and strides:
+  even ranks pass a misaligned input (and to the reduce-scatter an output
+  that overlaps it), odd ranks strided ones. Each must equal the plain call
+  bit for bit, and no rank may refuse alone.
+* ``refused`` -- an engine whose ``max_bytes`` only rank 0 gets wrong: every
+  rank must raise, none hang.
 * ``seq`` -- reduce-scatters and all-gathers back to back in a mixed order
   (two of a kind in a row included, and RAW gathers between them) with no
   synchronization between them and
@@ -103,6 +109,18 @@ def _raw_inputs(tp, rows, cols, seed, device, dtype):
         x[::7] = -1 if info.min < 0 else info.max
         xs.append(x.to(device))
     return xs
+
+
+def _rank_local(t, rank):
+    """A copy of *t* whose address or strides are this rank's own: misaligned
+    on even ranks, transposed storage on odd ones."""
+    if rank % 2 == 0:
+        buf = torch.empty(t.numel() + 8, dtype=t.dtype, device=t.device)
+        out = buf[1 : 1 + t.numel()].view(t.shape)
+    else:
+        out = torch.empty(t.shape[::-1], dtype=t.dtype, device=t.device).t()
+    out.copy_(t)
+    return out
 
 
 def _sum_rank_order(xs):
@@ -265,6 +283,14 @@ def _worker(*, rank, tp, init_method, cases):
         if cases["large"] and tp > 2:
             _log("large")
             rows_out.append(_large_stacked(m, gloo, rank=rank, tp=tp, device=device))
+        if cases["regular"]:
+            _log("refused")
+            try:
+                m.FlyQuickRsAg(gloo, 0 if rank == 0 else 1 << 20, device=device)
+                ok = False
+            except (ValueError, RuntimeError) as e:
+                ok = ("max_bytes" if rank == 0 else "peer ranks") in str(e)
+            rows_out.append(dict(case="refused", level="-", shape=(0, 0), err=0.0, ok=ok))
         if "RAW" in cases["levels"] and cases["regular"]:
             eng = next(iter(engines.values()))
             for rows, hidden in cases["shapes"]:
@@ -405,6 +431,25 @@ def _worker(*, rank, tp, init_method, cases):
                 else:
                     ok &= err <= tol
                 rows_out.append(dict(case="halo", level=name, shape=(rows, hidden), err=err, ok=bool(ok)))
+
+                # staged
+                out_s = _rank_local(torch.empty_like(xs[rank][:rows]), rank + 1)
+                eng.reduce_scatter(_rank_local(xs[rank], rank), out_s)
+                # Even ranks: an output that overlaps the input the kernel reads.
+                over = xs[rank].clone()
+                out_o = over[:rows] if rank % 2 == 0 else torch.empty_like(over[:rows])
+                eng.reduce_scatter(over, out_o)
+                rs_plain = eng.reduce_scatter(xs[rank])
+                shard = xs[rank][lo:hi].contiguous()
+                ag_s = eng.all_gather(_rank_local(shard, rank))
+                ag_plain = eng.all_gather(shard)
+                torch.cuda.synchronize()
+                ok = (
+                    torch.equal(out_s, rs_plain)
+                    and torch.equal(out_o, rs_plain)
+                    and torch.equal(ag_s, ag_plain)
+                )
+                rows_out.append(dict(case="staged", level=name, shape=(rows, hidden), err=0.0, ok=ok))
 
             # seq: back to back, rank 0 late on every call.
             rows, hidden = cases["shapes"][-1]
