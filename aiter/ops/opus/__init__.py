@@ -136,8 +136,8 @@ def gemm_a8w8_blockscale_opus(
 
 
 __all__ = [
-    "gemm_a16w16_layout_opus",
     "gemm_a8w8_blockscale_opus",
+    "gemm_a16w16_layout_opus",
     "gemm_a16w16_opus",
     "opus_bmm",
     "opus_gemm",
