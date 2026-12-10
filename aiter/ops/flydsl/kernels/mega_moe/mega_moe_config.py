@@ -70,37 +70,10 @@ R1_EP8_LAYOUT = (8, R1_EXPERTS_PER_RANK, R1_MODEL_DIM, R1_INTER_DIM)
 K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 K3_FUSED_LAYOUT = (8, K3_MODEL_DIM, K3_INTER_DIM, 8 * KIMI_K3_EXPERTS_PER_RANK, 16)
 K3_EP8_LAYOUT = (8, KIMI_K3_EXPERTS_PER_RANK, K3_MODEL_DIM, K3_INTER_DIM)
-# EP8 DeepSeek-V4-Pro, the default fused layout.
+# EP8 DeepSeek-V4-Pro, the default fused layout, and its EP4 / EP2 layouts (96 / 192 experts a rank).
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
-# EP8 / EP4 Muse Spark: 256 experts, top-8, 4096x4096, unclamped SiLU (large-input kernel only).
-MUSE_SPARK_EXPERTS = 256
-MUSE_SPARK_MODEL_DIM, MUSE_SPARK_INTER_DIM = 4096, 4096
-MUSE_SPARK_FUSED_LAYOUT = (
-    8,
-    MUSE_SPARK_MODEL_DIM,
-    MUSE_SPARK_INTER_DIM,
-    MUSE_SPARK_EXPERTS,
-    8,
-)
-MUSE_SPARK_EP8_LAYOUT = (
-    8,
-    MUSE_SPARK_EXPERTS // 8,
-    MUSE_SPARK_MODEL_DIM,
-    MUSE_SPARK_INTER_DIM,
-)
-MUSE_SPARK_EP4_FUSED_LAYOUT = (
-    4,
-    MUSE_SPARK_MODEL_DIM,
-    MUSE_SPARK_INTER_DIM,
-    MUSE_SPARK_EXPERTS,
-    8,
-)
-MUSE_SPARK_EP4_LAYOUT = (
-    4,
-    MUSE_SPARK_EXPERTS // 4,
-    MUSE_SPARK_MODEL_DIM,
-    MUSE_SPARK_INTER_DIM,
-)
+V4_PRO_EP4_LAYOUT = (4, 96, V4_MODEL_DIM, V4_INTER_DIM)
+V4_PRO_EP2_LAYOUT = (2, 192, V4_MODEL_DIM, V4_INTER_DIM)
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -131,7 +104,7 @@ M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
 M31_EP8_LAYOUT = (8, 16, 6144, 3072)
 M31_EP8_FUSED_LAYOUT = (8, 6144, 3072, 8 * 16, 4)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro (with V4_PRO_FUSED_REDUNDANT), EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with
+# serve: EP8 (with V4_PRO_FUSED_REDUNDANT) / EP4 / EP2 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with
 # V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6 and EP4 MiniMax-M3.1.
 FUSED_LAYOUTS = frozenset(
     {
@@ -139,10 +112,10 @@ FUSED_LAYOUTS = frozenset(
             (8, V4_MODEL_DIM, V4_INTER_DIM, 384 + redundant, 6)
             for redundant in V4_PRO_FUSED_REDUNDANT
         ),
+        (4, V4_MODEL_DIM, V4_INTER_DIM, 384, 6),
+        (2, V4_MODEL_DIM, V4_INTER_DIM, 384, 6),
         K26_FUSED_LAYOUT,
         R1_FUSED_LAYOUT,
-        MUSE_SPARK_FUSED_LAYOUT,
-        MUSE_SPARK_EP4_FUSED_LAYOUT,
         *(
             (layout[0], *layout[2:], 384 + redundant, 6)
             for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
@@ -3207,6 +3180,8 @@ def _tune_a4w4_large(
         return replace(
             config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True)
         )
+    if layout in (V4_PRO_EP4_LAYOUT, V4_PRO_EP2_LAYOUT):
+        return _tune_v4_pro_narrow_large(config, layout, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     if layout in (MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT):
@@ -3269,15 +3244,16 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
-# skip_pad's claim bytes must fit the A-scale LDS; top-8 layouts overflow it above these MTPRs.
-_SKIP_PAD_MAX_MTPR = {MUSE_SPARK_EP8_LAYOUT: 16384}
-
-
-def _fit_skip_pad(config: MegaMoEConfig, layout, mtpr: int) -> MegaMoEConfig:
-    """``config`` without skip_pad above its layout's _SKIP_PAD_MAX_MTPR."""
-    if mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr):
-        return config
-    return replace(config, fused_stage2=replace(config.fused_stage2, skip_pad=False))
+def _tune_v4_pro_narrow_large(
+    config: MegaMoEConfig, layout: tuple[int, int, int, int], bucket: int
+) -> MegaMoEConfig:
+    """EP4 / EP2 DeepSeek-V4-Pro large-input kernel, both quants: the EP8 V4-Pro tune (_tune_v4_pro_large, the EP4
+    V4.1-Flash knobs V4-Pro's dims take), with EP2's 96 producer CTAs (its 3 64-expert waves) as V4.1-Flash EP2.
+    """
+    config = _tune_v4_pro_large(config, bucket)
+    if layout == V4_PRO_EP2_LAYOUT:
+        config = replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+    return config
 
 
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -3436,6 +3412,8 @@ def _fused_config(
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
             return config
+        if layout in (V4_PRO_EP4_LAYOUT, V4_PRO_EP2_LAYOUT):
+            return _tune_v4_pro_narrow_large(config, layout, bucket)
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
         return config
@@ -3450,6 +3428,11 @@ def _fused_config(
         if quant == "a8w4":
             config = _with_bucket_knobs(config, _V41_FLASH_EP4_SMALL_KNOBS.get(bucket))
     elif layout == V41_FLASH_EP2_LAYOUT:
+        config = _tune_v41_flash_ep2_small(config, bucket)
+    elif layout == V4_PRO_EP4_LAYOUT:
+        # EP4 / EP2 DeepSeek-V4-Pro take the V4.1-Flash tune of their width (its per-bucket table is V4.1-Flash's).
+        config = _tune_v41_flash_ep4_small(config, bucket)
+    elif layout == V4_PRO_EP2_LAYOUT:
         config = _tune_v41_flash_ep2_small(config, bucket)
     elif layout in (V41_FLASH_EP8_LAYOUT, K26_EP8_LAYOUT):
         # EP8 Kimi-K2.6 takes the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and launch protocol.
@@ -3467,10 +3450,6 @@ def _fused_config(
         config = _tune_v41_flash_draft_small(config, bucket, world_size)
     elif layout == R1_EP8_LAYOUT:
         config = _tune_r1_ep8_small(config, bucket)
-    elif layout in BF16_RETURN_LAYOUTS:
-        config = replace(
-            config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
-        )
     elif layout == M31_EP4_LAYOUT:
         config = _tune_m31_ep4_small(config, bucket)
     elif layout == M31_EP8_LAYOUT:
