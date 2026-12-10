@@ -11,8 +11,10 @@ accepts (`_VARIANTS`: all of them for a8w8_pt, `_GENERIC_VARIANTS` for the fp8 p
 blockscale and `per_1x32` paths). Where legacy raises, v2 must raise the same error,
 either running the call or declining it to legacy (the outcome is printed); for the
 variants in `_RAISES` both must raise the listed error, and v2 must run the call. These
-cases (`RAIS`) are counted at the end. A JIT build that fails is a problem unless its
-module is in `_KNOWN_BUILD_FAILS` (legacy modules that never build).
+cases (`RAIS`) are counted at the end. A case with the option "legacy" is a call the
+path leaves to legacy: the path must not claim it, for the reason given, and both runs
+must log the same lines and raise the same error or none. A JIT build that fails is a
+problem unless its module is in `_KNOWN_BUILD_FAILS` (legacy modules that never build).
 
 Kernels legacy does not repeat are listed in `differential._unrepeatable_stage1`: the
 integer tensors quantized from their output are compared within legacy's own spread
@@ -83,8 +85,12 @@ _REPO = _HERE.parents[1]
 # "swiglu_limit", "g1u0" (gate-only w1), "interleave" (gate/up interleaved w1, a16w4,
 # a8w4 and mxfp8), "std_shuffle" (a16w4/a8w4 "fp4" and "mxfp8" weights shuffled as
 # a4w4's, untagged), "env" (environment variables set for the legacy and the v2 runs),
-# "variant" (one of `_VARIANTS`, an input `claims` accepts beyond the plain call).
+# "variant" (one of `_VARIANTS`, an input `claims` accepts beyond the plain call),
+# "legacy" (the start of the `why_not` reason the path leaves the call to legacy for).
 _SWIGLU_0 = {"variant": "swiglu_limit_0"}
+# Gate-only Relu2, which the path does not run (#9185: legacy runs the fp8 calls with
+# `ck_moe_stage1` on gfx950 and raises for int8 or on another arch).
+_RELU2_LEGACY = {"g1u0": True, "legacy": "activation"}
 _A8W8_PT_DEFAULT = (
     *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False) for m in (1, 16, 64, 256, 1024, 4096)),
     *((m, 4096, 384, 128, 8, "Gelu", False, "bf16", False) for m in (1, 32, 512)),
@@ -108,6 +114,12 @@ _A8W8_PT_DEFAULT = (
     *((m, 2048, 256, 64, 6, "Silu", False, "fp16", False, "i8") for m in (5, 200)),
     *((m, 7168, 256, 64, 8, "Silu", False, "bf16", True, "i8") for m in (512,)),
     *((m, 6144, 4096, 8, 2, "Silu", False, "bf16", False, "i8") for m in (512,)),
+    # NemotronH-120B-A12B-FP8's shape, fewer experts.
+    *((m, 1024, 2688, 64, 22, "Relu2", False, "bf16", False, "fp8", _RELU2_LEGACY)
+      for m in (1, 64, 512)),
+    (64, 1024, 2688, 64, 22, "Relu2", False, "bf16", False, "fp8",
+     {**_RELU2_LEGACY, "variant": "a1_a2_scales"}),
+    (64, 1024, 2688, 64, 22, "Relu2", False, "bf16", False, "i8", _RELU2_LEGACY),
 )  # fmt: skip
 
 _A8W8_PT_GFX942_CU80 = (
@@ -1098,6 +1110,15 @@ def _run_case(path_name, case):
         v2_error = _raised(lambda: fm.fused_moe(**call))
     if _without_build_output(legacy_logs) != _without_build_output(v2_logs):
         return f"{case}: log lines differ\n    legacy: {legacy_logs}\n    v2:     {v2_logs}"
+    left = case[10].get("legacy") if len(case) > 10 else None
+    if left is not None:
+        why = _why_not(path_name, case)
+        if why is None or not why.startswith(left):
+            return f"{case}: expected {path_name} to leave it to legacy ({left}...), got {why}"
+        if legacy_error != v2_error:
+            return f"{case}: legacy raises {legacy_error}; v2 raises {v2_error}"
+        print(f"     left to legacy ({why}): {legacy_error or 'runs'}"[:200])
+        return None
     expected = _RAISES.get(case_variant(case))
     if expected is not None and not (v2_error and expected in v2_error):
         return (
