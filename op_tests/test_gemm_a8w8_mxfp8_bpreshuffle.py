@@ -10,6 +10,17 @@ Both gfx950 and gfx1250 read row-major x_scale [M, K/32]. gfx950 reads
 row-major w_scale [N, K/32]; gfx1250 reads 32x4 shuffled w_scale, as laid out
 by shuffle_mxfp8_bpreshuffle_scale (whose layout test_w_scale_layout checks).
 
+gfx950 also checks two backends of the FlyDSL dispatcher (run_gemm_a8w8_mxfp8_gfx950)
+on an injected kernelName, independent of the tuned tables:
+- the K-wave decode GEMM (flydsl_mxfp8_kw_*): K split over a workgroup's waves and
+  summed in LDS, vs the fp32 reference, with distinct per-row 1x32 / per-block 32x32
+  scales, ragged M, odd tile counts, 1-4 K-waves and a NaN-filled output, and every
+  tile the DSv4.1 table names at its own row's shape;
+- ``_npl`` names launch without kernarg preload, bitwise equal to the name without;
+- the public ops refuse an out that is not [M, N];
+- mxpsh scale prefetch (``_sp``): bit-identical to the same kernel without it, on
+  DeepSeek-V4.1 decode rows and deep-prefetch (PF >= 5) configs.
+
 On gfx950 it also runs the 8-wave kernel with preshuffled
 (aiter.ops.shuffle.shuffle_scale, flattened) x/w scales over the shapes given by
 -mnk_preshuffled: the result must equal the row-major-scale result bit for bit,
@@ -20,6 +31,7 @@ row is the 8-wave kernel (mxscale_bpreshuffle_8wave_kernel), bitwise equal.
 """
 
 import argparse
+import itertools
 import tempfile
 from unittest import mock
 
@@ -99,6 +111,45 @@ def pin_public_preshuffled_rows(directory):
 # entry falls back to the batched GEMM's heuristic (DeepSeek-V4.1's
 # shared-expert down projection at TP8).
 RAGGED_K_MNK_GFX950 = [(6, 5120, 288), (2048, 5120, 288)]
+
+# gfx950 K-wave decode GEMM: DSv4.1 decode wo_b, gate_up, wq_b; ragged M (250, 17) and
+# K split 3 ways (2304). Tiles (block_m, block_n, K-waves, A-ring depth): odd 16-row
+# (80, 112) / 16-column (80) tile counts, 1-4 K-waves, the 16-row tiles the dsv41 table
+# runs at small M; a tile that does not fit a shape is skipped.
+KWAVE_MNK_GFX950 = [
+    (288, 5120, 8192),
+    (250, 5120, 8192),
+    (17, 5120, 8192),
+    (288, 4608, 5120),
+    (240, 5120, 2304),
+    (64, 32768, 1280),
+]
+KWAVE_TILES_GFX950 = [
+    (96, 64, 2, 3),
+    (80, 80, 2, 3),
+    (112, 64, 3, 2),
+    (32, 128, 1, 3),
+    (64, 64, 4, 3),
+    (16, 16, 4, 3),
+    (16, 32, 4, 3),
+]
+KWAVE_W_SCALE_BLOCKS = ["32x32", "1x32"]
+
+# gfx950 mxpsh ``_sp`` (M, N, K, tile): DSv4.1 decode rows (dsv41 mxscale table), then
+# deep prefetch (PF 7-8) with a partial last M tile. K tiles past the scale ring
+# (SC_NB chunks of 4) wrap it at PF 3 (M=288/384, split-K included) and PF 7-8.
+SP_CASES_GFX950 = [
+    (192, 1792, 5120, "48x32x512_F8_F8_B16_w2_x4_sk1"),
+    (192, 4608, 5120, "64x64x512_F8_F8_B16_w4_x4_sk1"),
+    (288, 4608, 5120, "96x64x256_F8_F8_B16_w4_x4_sk1"),
+    (384, 4608, 5120, "64x128x256_F8_F8_B16_w4_x1_sk1"),
+    (192, 5120, 2304, "64x64x256_F8_F8_B16_w2_x4_sk1"),
+    (288, 5120, 2304, "48x128x256_F8_F8_B16_w4_x2_sk1"),
+    (288, 5120, 8192, "96x128x256_F8_F8_B16_w2_x4_sk2"),  # split-K + reduce
+    (384, 5120, 8192, "64x128x256_F8_F8_B16_w4_x1_sk1"),
+    (200, 1792, 5120, "32x64x128_F8_F8_B16_w2_x4_sk1"),
+    (100, 1024, 8192, "32x32x256_F8_F8_B16_w2_x4_sk1"),
+]
 
 
 def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128)):
@@ -249,6 +300,199 @@ def test_w_scale_layout(n=64, kb=16):
     aiter.logger.info("shuffle_mxfp8_bpreshuffle_scale layout: OK")
 
 
+@benchmark()
+def test_gemm_gfx950(m, n, k, kernel, w_scale_block):
+    """gfx950: one backend kernelName injected into the dispatcher (no tuned table),
+    against the fp32 reference, with e8m0 scales distinct per row / 32-K block (a scale
+    on the wrong row or block moves the result by a power of two) and a NaN-filled
+    output (an element never stored fails). Beside it a baseline:
+    - K-wave (flydsl_mxfp8_kw_*): the mxpsh heuristic tile; a 1x32 w_scale repeating a
+      32x32 one must also give the 32x32 bits;
+    - mxpsh ``_pf_sp``: the same kernel without ``_sp``, whose bits ``_sp`` must match
+      (same MFMAs, same K order) over repeated runs, where a scale read racing its
+      DMA would show as a flaky mismatch."""
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave import parse_mxfp8_kwave_kernel_name
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+        parse_kernel_name,
+    )
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+
+    sp = kernel.endswith("_sp")
+    baseline = kernel[: -len("_sp")] if sp else None
+    if sp:
+        assert parse_kernel_name(kernel)["scale_prefetch"], kernel
+        assert not parse_kernel_name(baseline)["scale_prefetch"], baseline
+    else:
+        assert parse_mxfp8_kwave_kernel_name(kernel) is not None, kernel
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = (torch.randn(m, k, generator=g) * 2).to(dtypes.fp8)
+    w = (torch.randn(n, k, generator=g) * 2).to(dtypes.fp8)
+    xs, ws32, ws1 = (
+        torch.randint(122, 133, shape, dtype=torch.uint8, generator=g).view(
+            dtypes.fp8_e8m0
+        )
+        for shape in ((m, k // 32), (n // 32, k // 32), (n, k // 32))
+    )
+    wsh = shuffle_weight(w, layout=(16, 16))
+    ws, w_block = (ws32, (32, 32)) if w_scale_block == "32x32" else (ws1, (1, 32))
+    # per element: the bf16 rounding of the output (2^-8 relative) plus 5e-5 of
+    # sum |x w|, the scale of the fp32 summation-order and fp8-product error
+    ref = run_torch(x, xs, w, ws, w_block)
+    absref = run_torch(x.float().abs(), xs, w.float().abs(), ws, w_block)
+    nan_out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+
+    flops = 2 * m * n * k
+    nbytes = m * k + n * k + m * n * 2
+    ret = {"gfx": get_gfx()}
+    outs = {}
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_kwave as kwave_mod
+
+    for cname, kname in {"kernel": kernel, "baseline": baseline}.items():
+        out = outs[cname] = nan_out.clone()
+        # the dispatcher falls back to the mxpsh heuristic when a K-wave row does not
+        # run the shape: the K-wave entry must actually have run (and only for it)
+        with mock.patch.object(
+            kwave_mod,
+            "run_gemm_a8w8_mxfp8_kwave",
+            wraps=kwave_mod.run_gemm_a8w8_mxfp8_kwave,
+        ) as kwave_spy:
+            _, us = run_perftest(
+                run_gemm_a8w8_mxfp8_gfx950,
+                x, wsh, xs, ws, out, kname, w_scale_block,
+                num_iters=20, num_warmup=3,
+            )  # fmt: skip
+        ran_kwave = kwave_spy.call_count > 0
+        assert ran_kwave == (cname == "kernel" and not sp), (kname, ran_kwave)
+        assert not torch.isnan(out).any(), f"{kname}: unwritten output elements"
+        err = checkAllclose(
+            ref / absref, out.float() / absref, rtol=2**-8, atol=5e-5, msg=f"{kname}: "
+        )
+        assert err == 0, f"{kname}: {err:.2%} of elements outside rtol/atol"
+        ret[f"{cname} us"] = us
+        ret[f"{cname} TFLOPS"] = flops / us / 1e6
+        ret[f"{cname} TB/s"] = nbytes / us / 1e6
+        ret[f"{cname} err"] = err
+
+    same = []
+    if sp:
+        for _ in range(5):
+            got = nan_out.clone()
+            run_gemm_a8w8_mxfp8_gfx950(x, wsh, xs, ws, got, kernel, w_scale_block)
+            same.append((got, outs["baseline"]))
+    elif w_scale_block == "1x32":
+        # the 1x32 form of the 32x32 scale goes through the shuffled-scale path: same sums
+        ws32_as_1x32 = ws32.view(torch.uint8).repeat_interleave(32, 0)
+        out1, out32 = nan_out.clone(), nan_out.clone()
+        run_gemm_a8w8_mxfp8_gfx950(
+            x, wsh, xs, ws32_as_1x32.view(dtypes.fp8_e8m0), out1, kernel, "1x32"
+        )
+        run_gemm_a8w8_mxfp8_gfx950(x, wsh, xs, ws32, out32, kernel, "32x32")
+        same.append((out1, out32))
+    for a, b in same:
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16)), kernel
+    return ret
+
+
+def test_bad_out_raises(m=17, n=5120, k=8192):
+    """The public ops refuse an ``out`` that is not ``[M, N]`` on A's device before any
+    backend runs: every backend writes through a raw address, so a (1, N) out would
+    take stores past its end. A non-contiguous out of the right shape still runs the
+    K-wave kernel, bitwise equal to a contiguous one."""
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+
+    x = (torch.randn(m, k) * 2).to(dtypes.fp8)
+    w = shuffle_weight((torch.randn(n, k) * 0.02).to(dtypes.fp8), layout=(16, 16))
+    xs = torch.randint(124, 131, (m, k // 32), dtype=torch.uint8).view(dtypes.fp8_e8m0)
+    ws1, ws32 = (
+        torch.randint(122, 127, shape, dtype=torch.uint8).view(dtypes.fp8_e8m0)
+        for shape in ((n, k // 32), (n // 32, k // 32))
+    )
+    for op, ws in (
+        (aiter.gemm_a8w8_mxfp8_bpreshuffle, ws1),
+        (gemm_a8w8_blockscale_bpreshuffle, ws32),
+    ):
+        try:
+            op(x, w, xs, ws, out=torch.empty(1, n, dtype=dtypes.bf16))
+        except ValueError:
+            continue
+        raise AssertionError(f"{op.__name__} ran into a (1, {n}) out")
+    name = "flydsl_mxfp8_kw_64x64_kw4_d3_F8_F8_B16"
+    out = torch.empty(m, n, dtype=dtypes.bf16)
+    run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws32, out, name, "32x32")
+    strided = torch.full((n, m), float("nan"), dtype=dtypes.bf16).T  # (M, N) view
+    run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws32, strided, name, "32x32")
+    assert torch.equal(strided, out), "non-contiguous out differs from contiguous out"
+    aiter.logger.info("public ops: (1, N) out rejected; K-wave strided out OK")
+
+
+# ``_npl`` rows (kimik3, minimax_m3) and the kernel each names, at its row's shape
+NPL_CASES_GFX950 = [
+    ("mxpsh", 2, 3072, 512, "flydsl_mxpsh_16x16x256_F8_F8_B16_w4_x0_sk1_pf_nt"),
+    (
+        "bmm",
+        1024,
+        3072,
+        6144,
+        "flydsl_bmm_mxfp8_mfma_t64x192x128_w1x4_nb4_sk1_bd2_xcd4",
+    ),
+]
+
+
+def test_npl_runs_without_preload():
+    """A ``_npl`` kernelName launches its kernel without kernarg preload (the launcher
+    factory gets kernarg_preload=False; the name without ``_npl`` gets True), and the
+    output is bitwise the one with preload."""
+    from aiter.ops.flydsl import batched_gemm_a8w8_gfx950 as bmm
+    from aiter.ops.flydsl import mxscale_preshuffle_kernels as mxpsh
+
+    for kind, m, n, k, name in NPL_CASES_GFX950:
+        x = (torch.randn(m, k) * 2).to(dtypes.fp8)
+        w = shuffle_weight((torch.randn(n, k) * 0.02).to(dtypes.fp8), layout=(16, 16))
+        xs = torch.randint(124, 131, (m, k // 32), dtype=torch.uint8)
+        ws = torch.randint(122, 127, (n, k // 32), dtype=torch.uint8)
+        xs, ws = xs.view(dtypes.fp8_e8m0), ws.view(dtypes.fp8_e8m0)
+        factory = mxpsh._gemm_launcher if kind == "mxpsh" else bmm._bound_launcher
+        outs = {}
+        for kname in (name, name + "_npl"):
+            out = torch.empty(m, n, dtype=dtypes.bf16)
+            with mock.patch.object(factory, "lazy", wraps=factory.lazy) as spy:
+                if kind == "mxpsh":
+                    mxpsh.run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, out, kname, "1x32")
+                else:
+                    bmm.run_bmm_a8w8_mxfp8_gfx950(
+                        x.view(m, 1, k), w.view(1, n, k), xs.view(m, 1, -1),
+                        ws.view(1, n, -1), out.view(m, 1, n), kname,
+                    )  # fmt: skip
+            preload = {call.args[1] for call in spy.call_args_list}
+            assert preload == {not kname.endswith("_npl")}, (kname, preload)
+            outs[kname] = out
+        assert torch.equal(*outs.values()), f"{name}: _npl changed the output"
+    aiter.logger.info(f"_npl: {len(NPL_CASES_GFX950)} kernels run without preload")
+
+
+def kwave_table_cases():
+    """One case per K-wave tile the DSv4.1 mxscale table names, at its smallest-M row
+    (M, N, K, w_scale_block): every tile a row can run, at a shape it runs."""
+    path = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE
+    table = pd.read_csv(path)
+    table = table[
+        (table["gfx"] == "gfx950")
+        & table["kernelName"].str.startswith("flydsl_mxfp8_kw_", na=False)
+    ].sort_values("M")
+    rows = table.drop_duplicates("kernelName")
+    assert len(rows), f"no K-wave row in {path}"
+    return [
+        (int(r.M), int(r.N), int(r.K), r.kernelName, r.w_scale_block)
+        for r in rows.itertuples()
+    ]
+
+
+def summarize(title, rows):
+    aiter.logger.info(f"{title} summary:\n{pd.DataFrame(rows).to_markdown()}")
+
+
 def tuned_shapes():
     table = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE)
     table = table[(table["gfx"] == get_gfx()) & (table["cu_num"] == get_cu_num())]
@@ -297,13 +541,42 @@ if __name__ == "__main__":
         shapes = args.mnk or tuned_shapes()
         if args.mnk is None and get_gfx() == "gfx950":
             shapes = shapes + RAGGED_K_MNK_GFX950
-        df = pd.DataFrame([test_gemm(*mnk) for mnk in shapes])
-        aiter.logger.info(f"gemm_a8w8_mxfp8_bpreshuffle summary:\n{df.to_markdown()}")
+        summarize("gemm_a8w8_mxfp8_bpreshuffle", [test_gemm(*mnk) for mnk in shapes])
     if get_gfx() == "gfx950":
-        df = pd.DataFrame(
-            [test_gemm_8wave_preshuffled_scales(*mnk) for mnk in args.mnk_preshuffled]
+        from aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave import (
+            fits_shape,
+            make_mxfp8_kwave_kernel_name,
         )
-        aiter.logger.info(f"8-wave preshuffled scales summary:\n{df.to_markdown()}")
+
+        test_bad_out_raises()
+        test_npl_runs_without_preload()
+
+        cases = [
+            (m, n, k, make_mxfp8_kwave_kernel_name(*tile), wsb)
+            for wsb, (m, n, k), tile in itertools.product(
+                KWAVE_W_SCALE_BLOCKS, KWAVE_MNK_GFX950, KWAVE_TILES_GFX950
+            )
+            # a tile that cannot run the shape (K split / tile / LDS) is skipped
+            if fits_shape(
+                m, n, k, dict(zip(("block_m", "block_n", "k_waves", "depth"), tile))
+            )
+        ]
+        assert cases, "no K-wave (shape, tile) pair fits"
+        cases += kwave_table_cases()
+        cases += [
+            (m, n, k, f"flydsl_mxpsh_{tile}_pf_sp", wsb)
+            for wsb, (m, n, k, tile) in itertools.product(
+                KWAVE_W_SCALE_BLOCKS, SP_CASES_GFX950
+            )
+        ]
+        summarize(
+            "gfx950 K-wave / mxpsh _sp backends",
+            [test_gemm_gfx950(*case) for case in cases],
+        )
+        summarize(
+            "8-wave preshuffled scales",
+            [test_gemm_8wave_preshuffled_scales(*mnk) for mnk in args.mnk_preshuffled],
+        )
         pinned = args.mnk_public_preshuffled == PUBLIC_PRESHUFFLED_MNK
         with tempfile.TemporaryDirectory() as directory:
             if pinned:

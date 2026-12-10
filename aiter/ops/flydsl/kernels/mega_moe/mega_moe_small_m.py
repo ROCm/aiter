@@ -5,7 +5,7 @@
 
 Dispatch publishes each route into its expert's fixed slot on the destination rank; the row itself goes once
 per token and destination into a token-row region. The runtime serves up to 512
-tokens per rank and owns its protocol state and combine output; inside MegaMoEV2 its payload,
+tokens per rank (1024 for the SMALL_M_LAYOUT_MAX_MTPR layouts) and owns its protocol state and combine output; inside MegaMoEV2 its payload,
 GEMM1-output and combine-input storage are views of the instance's shared arenas.
 """
 
@@ -61,6 +61,7 @@ from .mega_moe_config import (
     nearest_token_bucket,
     select_fused_config,
     small_m_cu_supported,
+    small_m_max_mtpr,
 )
 from .mega_moe_fused_gemm import AddrBuffer, load_at, store_at
 from .mega_moe_stage1 import (
@@ -978,7 +979,7 @@ def compile_mega_moe_stage1(
     a_dtype: str = "fp8", act: str = "silu", v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256),
     n_major: int = 0, comb_fp8_flat: bool = False,
     local_counts: bool = False, g1_pair: bool = False, g2_wide_fp8: bool = False,
-    n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False,
+    n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False, g2_steal: bool = False,
     comb_flag_first: bool = False, g2_spread: bool = False, prod_cnt_first: bool = False, epi_tight: int = 0, g1_pair_first: bool = False,
     sh_slice_w: int = 0, g1_cache_follow: bool = False,
 ):
@@ -1118,7 +1119,12 @@ def compile_mega_moe_stage1(
         flag_first=bool(comb_flag_first) and tok_counters)
     # The GEMM2 scratch words (the claim result, the plan word) are written while GEMM1 runs: past its A buffers.
     g2_scratch_off = max(g2_lay["bytes"], g1_a_bytes)
-    lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + 16 + 15) // 16 * 16)
+    # g2_steal: one more scratch word (at +16), the stolen unit: (XCD offset << 16 | unit in that XCD's slice), so a
+    # rank's GEMM2 units (g2_n_blocks a sorted m-tile; an expert's rows pad to whole m-tiles) stay below 2^16.
+    G2_STEAL = bool(g2_steal)
+    max_m_tiles = (fz_npes * fz_mtpr * min(fz_k, fz_epr) + sort_block_m - 1) // sort_block_m + fz_epr
+    assert not G2_STEAL or max_m_tiles * g2_n_blocks < 1 << 16
+    lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + (20 if G2_STEAL else 16) + 15) // 16 * 16)
     # The shared units run before and after the routed work, in the pool.
     if v41_shared:
         lds_pool_bytes = max(lds_pool_bytes, v41_shared_lds_bytes(model_dim=model_dim, inter_dim=inter_dim,
@@ -1199,7 +1205,7 @@ def compile_mega_moe_stage1(
         f"{f'_ek{G2_EARLY_K}p{G2_EARLY_P}' if G2_EARLY_K else ''}"
         f"{'_stw' if stream_w else ''}"
         f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_gpf' if g1_pair_first else ''}{f'_sw{sh_slice_w}' if sh_slice_w else ''}{'_gcf' if g1_cache_follow else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
-        f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}"
+        f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}{'_gs' if g2_steal else ''}"
         f"{'_afp4' if a_fp4 else ''}"
         f"{'_px' if sh_prod_xcd else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
         f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
@@ -1910,7 +1916,7 @@ def compile_mega_moe_stage1(
                 wide_fp8=g2_wide_fp8, wide_spread=bool(g2_spread), wide_tight=bool(epi_tight & 8))
             # fmt: on
 
-        def _run_g2(g2_m, g2_n, g2_cw=None):
+        def _run_g2(g2_m, g2_n, g2_cw=None, stolen=None):
             if const_expr(g2_cw is None):
                 g2_cw = cached_w
             g2_m = fx.Int32(rocdl.readfirstlane(T.i32, g2_m))
@@ -1935,6 +1941,11 @@ def compile_mega_moe_stage1(
             rocdl.sched_barrier(0)
             if (tid == fx.Int32(0)) & (got != launch_epoch):
                 comm_ops.spin_from_until_eq_i32(a_g2_ready + fx.Int64(g2_m) * fx.Int64(4), launch_epoch, got)
+            if const_expr(stolen is not None):
+                # Another XCD wrote the m-tile's GEMM1 output (its ready store released it past that XCD's L2):
+                # this XCD's L2 may hold stale lines of it.
+                if (tid == fx.Int32(0)) & (stolen != fx.Int32(0)):
+                    comm_ops.fence_agent_acquire()
             fx.barrier()
             # As in GEMM1, a rank that receives many rows reads W2 through the cache.
             def run_full():
@@ -1954,6 +1965,37 @@ def compile_mega_moe_stage1(
         # GEMM2 waits for the plan CTA's flag (its first unit drops the L1 after its ready wait).
         if tid == fx.Int32(0):
             comm_ops.spin_until_shifted_eq_i64(_disp_ptr(DispatchSlot.PLAN_NV), launch_epoch, shift=32)
+        def _g2_slice(shard):
+            # (first unit, units, claim word, claim base) of XCD ``shard``'s GEMM2 slice (see g2_base above).
+            lo = ((shard * total_work) // fx.Int32(8)) & fx.Int32(-cut_tiles)
+            hi = ((shard + fx.Int32(1)) * total_work) // fx.Int32(8) & fx.Int32(-cut_tiles)
+            base = (lo * fx.Int32(g2_n_blocks)) // fx.Int32(N_TILES)
+            head = a_work_head + fx.Int64(shard) * fx.Int64(64)
+            claim_base = hi - lo
+            if const_expr(G2_EARLY_K > 0):
+                head = head + fx.Int64(12)
+                claim_base = fx.Int32(0)
+            return base, (hi * fx.Int32(g2_n_blocks)) // fx.Int32(N_TILES) - base, head, claim_base
+
+        steal_word = lds_typed_ptr(fx.Int32(g2_scratch_off + 16), T.i32, align=4) if G2_STEAL else None
+
+        def _steal():
+            # Thread 0: claim the next GEMM2 unit of the first other XCD (in XCD order from this one) whose GEMM1
+            # units are all claimed and whose GEMM2 slice has units left; (k << 16 | unit in its slice) for XCD
+            # work_shard + k, or -1. The counter reads go out together; one fetch-add claims.
+            cands = []
+            for k in range_constexpr(1, 8):
+                _base, units, head, claim_base = _g2_slice((work_shard + fx.Int32(k)) & fx.Int32(7))
+                cands.append((units, head, claim_base,
+                    fx.Int32(comm_ops.load_i32_global_agent(head)) - claim_base))
+            res = fx.Int32(-1)
+            for k in range_constexpr(1, 8):
+                units, head, claim_base, seen = cands[k - 1]
+                if (res < fx.Int32(0)) & (seen >= fx.Int32(0)) & (seen < units):
+                    got = fx.Int32(comm_ops.atomic_add_agent(head, fx.Int32(1))) - claim_base
+                    res = (got < units).select(fx.Int32(k << 16) | got, fx.Int32(-1))
+            return res
+
         while g2_active:
             fx.barrier()
             if tid == fx.Int32(0):
@@ -1964,17 +2006,30 @@ def compile_mega_moe_stage1(
                 # to memory): only the CU's L1 can be stale, and no load of this CU reaches the m-tile before its
                 # ready epoch, so the L1 is dropped here, before the unit's loads.
                 comm_ops.invalidate_l1()
+                if const_expr(G2_STEAL):
+                    stolen_unit = fx.Int32(-1)
+                    if fx.ptr_load(g2_scratch) >= g2_units:
+                        stolen_unit = _steal()
+                    fx.ptr_store(stolen_unit, steal_word)
             fx.barrier()
             g2_local = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(g2_scratch).ir_value()))
-            if g2_local < g2_units:
-                g2_u = g2_base + g2_local
+            u_base, u_units, u_local, u_stolen = g2_base, g2_units, g2_local, None
+            if const_expr(G2_STEAL):
+                s_word = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(steal_word).ir_value()))
+                u_stolen = (s_word >= fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                v_base, v_units, _head, _cb = _g2_slice((work_shard + (s_word >> fx.Int32(16))) & fx.Int32(7))
+                u_base = (u_stolen != fx.Int32(0)).select(v_base, g2_base)
+                u_units = (u_stolen != fx.Int32(0)).select(v_units, g2_units)
+                u_local = (u_stolen != fx.Int32(0)).select(s_word & fx.Int32(0xFFFF), g2_local)
+            if u_local < u_units:
+                g2_u = u_base + u_local
                 g2_cw = None
                 g2_pos = g2_u
                 if const_expr(N_MAJOR > 1):
                     if skew != fx.Int32(0):
-                        g2_u = _n_major_unit(g2_pos, g2_base, g2_base + g2_units, g2_n_blocks)
+                        g2_u = _n_major_unit(g2_pos, u_base, u_base + u_units, g2_n_blocks)
                 if const_expr(en_order & 2):
-                    g2_en, g2_grp = en_remap(g2_pos, g2_base, g2_base + g2_units, g2_n_blocks)
+                    g2_en, g2_grp = en_remap(g2_pos, u_base, u_base + u_units, g2_n_blocks)
                     if const_expr(N_MAJOR > 1):
                         # A rank with a hot expert keeps its n_major order.
                         g2_u = (skew != fx.Int32(0)).select(g2_u, g2_en)
@@ -1983,8 +2038,8 @@ def compile_mega_moe_stage1(
                     if const_expr(en_order & 4):
                         g2_cw = cached_w | (g2_grp >= fx.Int32(2)).select(fx.Int32(1), fx.Int32(0))
                 g2_m = g2_u // fx.Int32(g2_n_blocks)
-                _run_g2(g2_m, g2_u - g2_m * fx.Int32(g2_n_blocks), g2_cw)
-            g2_active = g2_local < g2_units
+                _run_g2(g2_m, g2_u - g2_m * fx.Int32(g2_n_blocks), g2_cw, u_stolen)
+            g2_active = u_local < u_units
             g2_fetch = fx.Int32(1)
 
         def reset_running_addr():
@@ -2117,6 +2172,7 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
         **({"g1_cache_follow": True} if k1.g1_cache_follow else {}),
         **({"epi_tight": k1.epi_tight} if k1.epi_tight else {}),
         # (Passed only when set: the other configs keep their kernels' cache keys.)
+        **({"g2_steal": True} if k1.g2_steal else {}),
         **({"bf16_rows_always": True} if k1.bf16_rows_always else {}),
         **({"en_order": k1.en_order} if k1.en_order else {}),
     )
@@ -2124,7 +2180,8 @@ def _kernel_knobs(config: MegaMoEConfig) -> dict:
 
 
 class SmallMRuntime:
-    """Small-input single-kernel MegaMoE (MTPR <= 512) with one in-flight launch per instance.
+    """Small-input single-kernel MegaMoE (MTPR <= 512; 1024 for the SMALL_M_LAYOUT_MAX_MTPR layouts) with one
+    in-flight launch per instance.
 
     Owns its protocol state and combine output; the payload, GEMM1-output and combine-input
     storage may be passed in as shared arenas. Weights are bound by pointer so one instance
@@ -2215,8 +2272,9 @@ class SmallMRuntime:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
             raise ValueError(f"max_tok_per_rank={max_tok_per_rank} must be a power of two")
-        if max_tok_per_rank > SMALL_M_MAX_MTPR:
-            raise ValueError(f"max_tok_per_rank={max_tok_per_rank} > {SMALL_M_MAX_MTPR}")
+        max_mtpr = small_m_max_mtpr(int(world_size), int(experts) // int(world_size), int(model_dim), int(inter_dim))
+        if max_tok_per_rank > max_mtpr:
+            raise ValueError(f"max_tok_per_rank={max_tok_per_rank} > {max_mtpr}")
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.model_dim = int(model_dim)
@@ -2271,6 +2329,8 @@ class SmallMRuntime:
         self._v41_shared = self.swiglu_limit > 0 and v41_shared_in_layout(
             self.world_size, self.epr, self.model_dim, self.inter_dim
         )
+        # The SH_SYNC area holds one GEMM1 count and ready word per 32-row m-tile of SMALL_M_MAX_MTPR rows.
+        assert not self._v41_shared or self.mtpr <= SMALL_M_MAX_MTPR, "shared_in: SH_SYNC sized for SMALL_M_MAX_MTPR"
         # The combine reducers run at the end of the kernel on a fully resident grid, so they are not bounded by
         # one XCD's residency.
         self._reducers = _COMBINE_REDUCERS
