@@ -10,6 +10,9 @@
         "default-M=256-N=128-BUF=2-W=4": {
             "min_kv_tiles": {"96": 16, "128": 8}
         },
+        "causal-M=256-N=128-BUF=3-W=4": {
+            "min_kv_tiles": {"128": 8}
+        },
         "causal_unequal_seqs-M=128-N=256-BUF=2-W=4": {
             "min_kv_tiles": {"128": 3},
             "max_mean_visible_kv_tiles": 48
@@ -47,6 +50,12 @@
             "num_warps": 4
         },
         "B=1-HQ=32-HK=32-SQ=8192-SK=8192-D=128": {
+            "BLOCK_M": 256,
+            "BLOCK_N": 128,
+            "NUM_BUFFERS": 3,
+            "num_warps": 4
+        },
+        "B=1-HQ=32-HK=32-SQ=16384-SK=16384-D=128": {
             "BLOCK_M": 256,
             "BLOCK_N": 128,
             "NUM_BUFFERS": 3,

@@ -204,7 +204,22 @@ def mha_fwd(
     use_short_seq_warp_stages = short_seq and config["USE_SHORT_SEQ_WARP_STAGES"]
 
     grid_m = triton.cdiv(seqlen_q, BLOCK_M)
-    grid = (num_q_heads, grid_m, batch)
+    # When one causal batch under-fills the 256 CUs (e.g. B=32, H=8, S=4096 ->
+    # 128 WGs/batch), chunk 4 batches with M outer to eliminate tail imbalance
+    # while preserving L2 K/V reuse across query tiles.
+    if (
+        causal
+        and not short_seq
+        and batch >= 4
+        and batch % 4 == 0
+        and grid_m >= 4
+        and num_q_heads * grid_m <= 128
+    ):
+        causal_batch_chunk = 4
+        grid = (num_q_heads, grid_m * causal_batch_chunk, batch // causal_batch_chunk)
+    else:
+        causal_batch_chunk = 1
+        grid = (num_q_heads, grid_m, batch)
     _mha_fwd_subtiled[grid](
         q_ptr=q,
         k_ptr=k,
@@ -263,6 +278,7 @@ def mha_fwd(
         WMMA_LAYOUT_QK=WMMA_LAYOUT_QK,
         WMMA_LAYOUT_O=WMMA_LAYOUT_O,
         USE_N_FIRST_SCHEDULE=n_first_schedule,
+        CAUSAL_BATCH_CHUNK=causal_batch_chunk,
         num_warps=config["num_warps"],
         waves_per_eu=0,
     )
