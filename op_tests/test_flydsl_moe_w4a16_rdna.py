@@ -368,8 +368,9 @@ def check_rejects_raw_pointer_misuse():
 def test_topk_weighted_sum(tokens, cols, pad, top_k, dtype, with_ids):
     """topk_weighted_sum against an f32 torch sum. With ids, one route per
     token has no expert (at a random position), a NaN row and an inf weight:
-    it must add nothing, and the sum must be bit-exact. ``pad`` pads the row
-    strides of out and rows; the padding must stay untouched."""
+    it must add nothing, and the sum must be bit-exact (fp16: except where the
+    f32 sum is an exact f16 tie). ``pad`` pads the row strides of out and rows;
+    the padding must stay untouched."""
     torch.manual_seed(0)
     ids = torch.randint(0, 16, (tokens, top_k), dtype=torch.int32, device="cuda")
     if with_ids:
@@ -404,7 +405,14 @@ def test_topk_weighted_sum(tokens, cols, pad, top_k, dtype, with_ids):
         for k in range(top_k):
             p = rows[:, k, :cols].float() * weights[:, k, None]
             exact = exact + p.where(valid[:, k], 0.0)
-        assert torch.equal(out, exact.to(dtype)), "top-k sum not bit-exact"
+        ex = exact.to(dtype)
+        same = out == ex
+        if dtype == dtypes.fp16:
+            # FlyDSL 0.5.5 fuses the last add with the f16 convert
+            # (v_fma_mixlo_f16) and rounds once, so an f32 sum that is an
+            # exact f16 tie may round to the other neighbour.
+            same |= out.float() + ex.float() == 2 * exact
+        assert same.all(), "top-k sum not bit-exact"
     flops = 2 * tokens * top_k * cols
     nbytes = tokens * (top_k + 1) * cols * out.element_size()
     return {
