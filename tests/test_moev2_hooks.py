@@ -35,6 +35,48 @@ def test_sort_impl_override_is_restored_on_error():
     assert hooks.sort_impl("default") == "default"
 
 
+@pytest.mark.parametrize("module", ["aiter.fused_moe", "aiter.moev2.segments.sort"])
+def test_a_rebound_sort_implementation_runs_on_the_legacy_sort(monkeypatch, module):
+    """#9070: code written before the sort moved to aiter.moev2 rebinds
+    `aiter.fused_moe._moe_sorting_impl`. Legacy's sort runs it, with one warning, also
+    for a caller that imported `moe_sorting` from aiter.fused_moe; a rebinding in the
+    sort module still runs, without a warning."""
+    import importlib
+    from types import SimpleNamespace
+
+    import torch
+
+    import aiter.fused_moe as fm
+    from aiter.fused_moe import moe_sorting
+    from aiter.moev2.segments import sort
+
+    warnings, sorted_ids = [], []
+    monkeypatch.setattr(sort, "_USE_CK_MOE_SORTING", False)
+    monkeypatch.setattr(sort, "_USE_FLYDSL_MOE_SORTING", False)
+    monkeypatch.setattr(fm, "logger", SimpleNamespace(warning=warnings.append))
+
+    def unpatched_sort(*args, **kwargs):
+        raise AssertionError("the rebound sort implementation did not run")
+
+    monkeypatch.setattr(sort, "_moe_sorting_impl", unpatched_sort)
+    monkeypatch.setattr(
+        importlib.import_module(module),
+        "_moe_sorting_impl",
+        lambda topk_ids, *args, **kwargs: sorted_ids.append(topk_ids) or "sorted",
+    )
+    fm._warn_sort_impl_rebound.cache_clear()
+    try:
+        topk_ids = torch.zeros((3, 2), dtype=torch.int32)
+        for sort_call in (fm.moe_sorting, moe_sorting):
+            assert sort_call(topk_ids, torch.ones((3, 2)), 8, 128, torch.bfloat16) == (
+                "sorted"
+            )
+        assert len(sorted_ids) == 2 and all(t is topk_ids for t in sorted_ids)
+        assert len(warnings) == (module == "aiter.fused_moe")
+    finally:
+        fm._warn_sort_impl_rebound.cache_clear()
+
+
 def test_clear_cache_clears_registered_caches():
     calls = []
 
