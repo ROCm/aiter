@@ -11,8 +11,8 @@ or a removal fails here instead of leaving a reference behind:
 - `module.name[.attr]` (a moev2 module by its dotted path or its unique basename):
   the module defines the name, and the class the attribute; a variable named like
   its module (`plan.covering`) may name the attribute of any class there; with the
-  `aiter.moev2.` prefix, the module must exist (or `aiter/moev2/__init__.py` define
-  the name);
+  `aiter.moev2.` prefix, the module must exist at that dotted path (or
+  `aiter/moev2/__init__.py` define the name);
 - `Class.attr` (a moev2 class): the class or a base inside moev2 has the attribute,
   a method, a class attribute or a `self.attr` it assigns;
 - `family.stage` (a segment name, e.g. `mxmoe.gemm1_unsorted`): some segment has it.
@@ -75,14 +75,16 @@ class _Index:
         self.relpaths = {str(p.relative_to(REPO)) for p in py}
         self.basenames = {p.name for p in py}
         self.trees = {f: ast.parse(f.read_text()) for f in sorted(MOEV2.rglob("*.py"))}
-        self.modules = {}  # dotted path below aiter.moev2 -> file
+        self.canonical = {}  # dotted path below aiter.moev2 -> file
         by_basename = collections.defaultdict(list)
         for f in self.trees:
             rel = f.relative_to(MOEV2).with_suffix("")
             parts = rel.parts[:-1] if rel.name == "__init__" else rel.parts
             if parts:
-                self.modules[".".join(parts)] = f
+                self.canonical[".".join(parts)] = f
                 by_basename[parts[-1]].append(f)
+        # Abbreviated references may name a module by its unique basename too.
+        self.modules = dict(self.canonical)
         for name, fs in by_basename.items():
             if len(fs) == 1:
                 self.modules.setdefault(name, fs[0])
@@ -130,8 +132,9 @@ class _Index:
             return None
         if name in self.segments:
             return None
+        modules = self.canonical if explicit else self.modules
         for i in range(len(parts), 0, -1):
-            f = self.modules.get(".".join(parts[:i]))
+            f = modules.get(".".join(parts[:i]))
             if f is None:
                 continue
             rest = parts[i:]
@@ -262,6 +265,15 @@ def test_an_explicit_moev2_reference_needs_its_module():
     assert index.error("aiter.moev2.dispatch.plan.NoSuchName") == (
         "dispatch/plan.py has no NoSuchName"
     )
+
+
+def test_an_explicit_moev2_reference_does_not_take_a_basename_alias():
+    """`plan` is `dispatch/plan.py`'s unique basename: an abbreviated reference may use
+    it, a fully qualified one names the module by its dotted path."""
+    index = _index()
+    assert index.modules["plan"] == index.canonical["dispatch.plan"]
+    assert index.error("plan.MoePlan") is None
+    assert index.error("aiter.moev2.plan.MoePlan") == "no module aiter.moev2.plan"
 
 
 def test_not_yet_names_are_still_missing():
