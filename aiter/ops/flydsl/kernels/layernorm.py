@@ -29,11 +29,13 @@ All four are one kernel, ``_build_rows_module``, that computes what the CK
 Started from FlyDSL ``kernels/norm/layernorm_kernel.py`` (commit e19823b8),
 whose tile load, store and bf16 conversion helpers remain.
 
-The operands are bare pointers: contiguous ``[M, N]`` rows and contiguous
-``[N]`` parameters of the input dtype, an fp32 ``[N]`` ``XScale``, an fp32
-``[M]`` ``YScale`` and, for the quantizing kernels, an ``Output`` of bytes.
-The launch wrappers in ``aiter/ops/flydsl/layernorm.py`` check that. ``N``,
-the dtype and ``eps`` are compile-time constants.
+The operands are bare pointers: ``M`` rows of ``N`` contiguous elements and
+contiguous ``[N]`` parameters of the input dtype, an fp32 ``[N]`` ``XScale``,
+an fp32 ``[M]`` ``YScale`` and, for the quantizing kernels, an ``Output`` of
+bytes. As in the CK kernels, each tensor of rows comes with its row stride in
+elements, a launch argument. The launch wrappers in
+``aiter/ops/flydsl/layernorm.py`` check that. ``N``, the dtype and ``eps``
+are compile-time constants.
 """
 
 from typing import NamedTuple
@@ -159,6 +161,23 @@ def _tile_view(buf, width: int):
     if const_expr(width == 1):
         return buf
     return fx.logical_divide(buf, fx.make_layout(width, 1))
+
+
+# Elements a view of strided rows can address; the buffers have no record
+# bound, so this only sizes the layout.
+_ROWS_VIEW_ELEMS = 1 << 30
+
+
+def _rows_view(ptr, width: int):
+    """The elements from ``ptr`` on as a buffer whose tile ``i`` is the
+    ``width`` elements starting at element ``i``: rows with a runtime stride
+    do not start on a multiple of ``width``."""
+    buf = fx.rocdl.make_buffer_tensor(ptr.view(fx.make_layout(_ROWS_VIEW_ELEMS, 1)))
+    if const_expr(width == 1):
+        return buf
+    return fx.make_view(
+        fx.get_iter(buf), fx.make_layout((width, _ROWS_VIEW_ELEMS), (1, 1))
+    )
 
 
 def _tile_atom(width: int, elem_bits: int):
@@ -361,6 +380,10 @@ def _build_rows_module(
         ResidualOut: fx.Pointer,
         XScale: fx.Pointer,
         YScale: fx.Pointer,
+        InStride: fx.Int32,
+        ResInStride: fx.Int32,
+        OutStride: fx.Int32,
+        ResOutStride: fx.Int32,
         M: fx.Int32,
     ):
         bid = fx.block_idx.x
@@ -385,46 +408,44 @@ def _build_rows_module(
 
         # One buffer per block and operand, so that its descriptor is uniform
         # over the wave; a thread addresses its row inside it.
-        block_layout = fx.make_layout(ROWS * N, 1)
         row_layout_n = fx.make_layout(N, 1)
-        block_offset = fx.Int64(bid) * (ROWS * N)
+        first_row = fx.Int64(bid) * ROWS
 
-        Input_buf = fx.rocdl.make_buffer_tensor(
-            (Input + block_offset).view(block_layout)
-        )
-        Output_buf = fx.rocdl.make_buffer_tensor(
-            (Output + block_offset).view(block_layout)
-        )
+        def block_rows(ptr, stride, width):
+            """The block's rows of an operand, by element (``_rows_view``)."""
+            return _rows_view(ptr + first_row * fx.Int64(stride), width)
+
+        def row_elem(stride, tile):
+            """Where tile ``tile`` of this thread's row starts in the block."""
+            elem = tile * VEC
+            if const_expr(ROWS > 1):
+                elem = elem + row_in_block * stride
+            return elem
+
         Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma.view(row_layout_n))
         Beta_buf = fx.rocdl.make_buffer_tensor(Beta.view(row_layout_n))
 
         atom = _tile_atom(VEC, 16)
-        in_t = _tile_view(Input_buf, VEC)
+        in_t = block_rows(Input, InStride, VEC)
         gamma_t = _tile_view(Gamma_buf, VEC)
         beta_t = _tile_view(Beta_buf, VEC)
         if const_expr(x_bias):
             XBias_buf = fx.rocdl.make_buffer_tensor(XBias.view(row_layout_n))
             xb_t = _tile_view(XBias_buf, VEC)
         if const_expr(add):
-            ResidualIn_buf = fx.rocdl.make_buffer_tensor(
-                (ResidualIn + block_offset).view(block_layout)
-            )
-            ResidualOut_buf = fx.rocdl.make_buffer_tensor(
-                (ResidualOut + block_offset).view(block_layout)
-            )
-            res_in_t = _tile_view(ResidualIn_buf, VEC)
-            res_out_t = _tile_view(ResidualOut_buf, VEC)
+            res_in_t = block_rows(ResidualIn, ResInStride, VEC)
+            res_out_t = block_rows(ResidualOut, ResOutStride, VEC)
         if const_expr(quant):
             XScale_buf = fx.rocdl.make_buffer_tensor(XScale.view(row_layout_n))
             YScale_buf = fx.rocdl.make_buffer_tensor(
                 (YScale + fx.Int64(bid) * ROWS).view(fx.make_layout(ROWS, 1))
             )
             xscale_t = _tile_view(XScale_buf, QUANT_VEC)
-            out_q_t = _tile_view(Output_buf, QUANT_VEC)
+            out_q_t = block_rows(Output, OutStride, QUANT_VEC)
             atom_xs = _tile_atom(QUANT_VEC, 32)
             atom_q = _tile_atom(QUANT_VEC, 8)
         else:
-            out_t = _tile_view(Output_buf, VEC)
+            out_t = block_rows(Output, OutStride, VEC)
 
         # ── Pass 1: the value to normalize and the row statistics ────────
         cached = []
@@ -434,21 +455,40 @@ def _build_rows_module(
             is_valid = tile < TILES
             if const_expr(ROWS > 1):
                 is_valid = is_valid & in_row
-            idx = is_valid.select(row_in_block * TILES + tile, 0)
             col = is_valid.select(tile, 0)
-            x_e = _load_tile(VEC, elem_dtype, atom, in_t, idx)
+            x_e = _load_tile(
+                VEC,
+                elem_dtype,
+                atom,
+                in_t,
+                is_valid.select(row_elem(InStride, tile), 0),
+            )
             x = x_e.to(fx.Float32)
             if const_expr(x_bias):
                 x = x + _load_tile(VEC, elem_dtype, atom, xb_t, col).to(fx.Float32)
             if const_expr(add):
                 # As the CK kernel did: x_bias first, then the residual.
-                x = x + _load_tile(VEC, elem_dtype, atom, res_in_t, idx).to(fx.Float32)
+                res_in = _load_tile(
+                    VEC,
+                    elem_dtype,
+                    atom,
+                    res_in_t,
+                    is_valid.select(row_elem(ResInStride, tile), 0),
+                )
+                x = x + res_in.to(fx.Float32)
                 x_e = _to_elem_tile(
                     VEC, dtype_str, elem_dtype, USE_HW_CVT_PK_BF16_F32, x
                 )
                 x = x_e.to(fx.Float32)
                 if is_valid:
-                    _store_tile(VEC, elem_dtype, atom, x_e, res_out_t, idx)
+                    _store_tile(
+                        VEC,
+                        elem_dtype,
+                        atom,
+                        x_e,
+                        res_out_t,
+                        row_elem(ResOutStride, tile),
+                    )
             if const_expr(not TWO_PASS):
                 # The rounded sum with ``add``, the input without: x_bias is
                 # loaded again rather than kept in fp32.
@@ -503,13 +543,20 @@ def _build_rows_module(
                 if const_expr(ROWS > 1):
                     is_valid = is_valid & in_row
                 if is_valid:
-                    idx = row_in_block * TILES + tile
                     if const_expr(not TWO_PASS):
                         x_e = cached[rep]
                     elif const_expr(add):
-                        x_e = _load_tile(VEC, elem_dtype, atom, res_out_t, idx)
+                        x_e = _load_tile(
+                            VEC,
+                            elem_dtype,
+                            atom,
+                            res_out_t,
+                            row_elem(ResOutStride, tile),
+                        )
                     else:
-                        x_e = _load_tile(VEC, elem_dtype, atom, in_t, idx)
+                        x_e = _load_tile(
+                            VEC, elem_dtype, atom, in_t, row_elem(InStride, tile)
+                        )
                     x = x_e.to(fx.Float32)
                     if const_expr(x_bias and not add):
                         x = x + _load_tile(VEC, elem_dtype, atom, xb_t, tile).to(
@@ -522,7 +569,9 @@ def _build_rows_module(
                     y_e = _to_elem_tile(
                         VEC, dtype_str, elem_dtype, USE_HW_CVT_PK_BF16_F32, y
                     )
-                    _store_tile(VEC, elem_dtype, atom, y_e, out_t, idx)
+                    _store_tile(
+                        VEC, elem_dtype, atom, y_e, out_t, row_elem(OutStride, tile)
+                    )
         else:
             # Keep the smooth-scaled result and find the row's largest magnitude.
             thread_row_max = c_zero_f
@@ -577,10 +626,10 @@ def _build_rows_module(
                 if const_expr(ROWS > 1):
                     is_valid = is_valid & in_row
                 if is_valid:
-                    idx = row_in_block * TILES + tile
+                    elem = row_elem(OutStride, tile)
                     q = _quantize_tile(VEC, quant_dtype_str, y_local[rep] * inv_scale)
                     if const_expr(VEC == 1):
-                        Output_buf[idx] = q
+                        out_q_t[elem] = q
                     else:
                         for k in range_constexpr(QUANT_STORES):
                             _store_vec(
@@ -589,11 +638,12 @@ def _build_rows_module(
                                 fx.Int8,
                                 q[k],
                                 out_q_t,
-                                idx * QUANT_STORES + k,
+                                elem + k * QUANT_VEC,
                             )
 
     # ── JIT host launchers ────────────────────────────────────────────────
-    # An operand a kernel does not read is given Gamma.
+    # An operand a kernel does not read is given Gamma, and a stride it does
+    # not use one of the others.
     GRID_ROUND = ROWS - 1
 
     if quant and add:
@@ -609,6 +659,10 @@ def _build_rows_module(
             ResidualOut: fx.Pointer,
             YScale: fx.Pointer,
             XBias: fx.Pointer,
+            in_stride: fx.Int32,
+            res_in_stride: fx.Int32,
+            out_stride: fx.Int32,
+            res_out_stride: fx.Int32,
             m_in: fx.Int32,
             stream: fx.Stream = fx.Stream(None),  # noqa: B008
         ):
@@ -622,6 +676,10 @@ def _build_rows_module(
                 ResidualOut,
                 XScale,
                 YScale,
+                in_stride,
+                res_in_stride,
+                out_stride,
+                res_out_stride,
                 m_in,
             )
             launcher.launch(
@@ -643,11 +701,26 @@ def _build_rows_module(
             Output: fx.Pointer,
             YScale: fx.Pointer,
             XBias: fx.Pointer,
+            in_stride: fx.Int32,
+            out_stride: fx.Int32,
             m_in: fx.Int32,
             stream: fx.Stream = fx.Stream(None),  # noqa: B008
         ):
             launcher = layernorm_rows_kernel(
-                Input, Gamma, Beta, Output, XBias, Gamma, Gamma, XScale, YScale, m_in
+                Input,
+                Gamma,
+                Beta,
+                Output,
+                XBias,
+                Gamma,
+                Gamma,
+                XScale,
+                YScale,
+                in_stride,
+                in_stride,
+                out_stride,
+                out_stride,
+                m_in,
             )
             launcher.launch(
                 grid=((m_in + GRID_ROUND) // ROWS, 1, 1),
@@ -668,6 +741,10 @@ def _build_rows_module(
             Output: fx.Pointer,
             ResidualOut: fx.Pointer,
             XBias: fx.Pointer,
+            in_stride: fx.Int32,
+            res_in_stride: fx.Int32,
+            out_stride: fx.Int32,
+            res_out_stride: fx.Int32,
             m_in: fx.Int32,
             stream: fx.Stream = fx.Stream(None),  # noqa: B008
         ):
@@ -681,6 +758,10 @@ def _build_rows_module(
                 ResidualOut,
                 Gamma,
                 Gamma,
+                in_stride,
+                res_in_stride,
+                out_stride,
+                res_out_stride,
                 m_in,
             )
             launcher.launch(
@@ -700,11 +781,26 @@ def _build_rows_module(
             Beta: fx.Pointer,
             Output: fx.Pointer,
             XBias: fx.Pointer,
+            in_stride: fx.Int32,
+            out_stride: fx.Int32,
             m_in: fx.Int32,
             stream: fx.Stream = fx.Stream(None),  # noqa: B008
         ):
             launcher = layernorm_rows_kernel(
-                Input, Gamma, Beta, Output, XBias, Gamma, Gamma, Gamma, Gamma, m_in
+                Input,
+                Gamma,
+                Beta,
+                Output,
+                XBias,
+                Gamma,
+                Gamma,
+                Gamma,
+                Gamma,
+                in_stride,
+                in_stride,
+                out_stride,
+                out_stride,
+                m_in,
             )
             launcher.launch(
                 grid=((m_in + GRID_ROUND) // ROWS, 1, 1),
@@ -720,11 +816,26 @@ def _build_rows_module(
         Gamma: fx.Pointer,
         Beta: fx.Pointer,
         Output: fx.Pointer,
+        in_stride: fx.Int32,
+        out_stride: fx.Int32,
         m_in: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         launcher = layernorm_rows_kernel(
-            Input, Gamma, Beta, Output, Gamma, Gamma, Gamma, Gamma, Gamma, m_in
+            Input,
+            Gamma,
+            Beta,
+            Output,
+            Gamma,
+            Gamma,
+            Gamma,
+            Gamma,
+            Gamma,
+            in_stride,
+            in_stride,
+            out_stride,
+            out_stride,
+            m_in,
         )
         launcher.launch(
             grid=((m_in + GRID_ROUND) // ROWS, 1, 1),
@@ -738,15 +849,18 @@ def _build_rows_module(
 def build_layernorm_module(
     N: int, dtype_str: str, eps: float = EPS, x_bias: bool = False
 ):
-    """``launch(Input, Gamma, Beta, Output, [XBias,] m, stream)``."""
+    """``launch(Input, Gamma, Beta, Output, [XBias,] in_stride, out_stride, m,
+    stream)``; the strides are the row strides of ``Input`` and ``Output`` in
+    elements."""
     return _build_rows_module(N, dtype_str, eps, x_bias, False, None)
 
 
 def build_fused_add_layernorm_module(
     N: int, dtype_str: str, eps: float = EPS, x_bias: bool = False
 ):
-    """``launch(Input, ResidualIn, Gamma, Beta, Output, ResidualOut, XBias, m,
-    stream)``; without ``x_bias``, ``XBias`` is not read."""
+    """``launch(Input, ResidualIn, Gamma, Beta, Output, ResidualOut, XBias,
+    in_stride, res_in_stride, out_stride, res_out_stride, m, stream)``; without
+    ``x_bias``, ``XBias`` is not read."""
     return _build_rows_module(N, dtype_str, eps, x_bias, True, None)
 
 
@@ -757,8 +871,8 @@ def build_layernorm_smoothquant_module(
     eps: float = EPS,
     x_bias: bool = False,
 ):
-    """``launch(Input, Gamma, Beta, XScale, Output, YScale, XBias, m,
-    stream)``; without ``x_bias``, ``XBias`` is not read."""
+    """``launch(Input, Gamma, Beta, XScale, Output, YScale, XBias, in_stride,
+    out_stride, m, stream)``; without ``x_bias``, ``XBias`` is not read."""
     return _build_rows_module(N, dtype_str, eps, x_bias, False, quant_dtype_str)
 
 
@@ -770,5 +884,6 @@ def build_fused_add_layernorm_smoothquant_module(
     x_bias: bool = False,
 ):
     """``launch(Input, ResidualIn, Gamma, Beta, XScale, Output, ResidualOut,
-    YScale, XBias, m, stream)``; without ``x_bias``, ``XBias`` is not read."""
+    YScale, XBias, in_stride, res_in_stride, out_stride, res_out_stride, m,
+    stream)``; without ``x_bias``, ``XBias`` is not read."""
     return _build_rows_module(N, dtype_str, eps, x_bias, True, quant_dtype_str)

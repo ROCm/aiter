@@ -1761,6 +1761,67 @@ namespace py = pybind11;
           py::arg("window_size_left") = -1,           \
           py::arg("sink")             = std::nullopt);
 
+#define NORM_PYBIND                                \
+    m.def("layernorm2d_fwd",                       \
+          &layernorm2d,                            \
+          py::arg("input"),                        \
+          py::arg("weight"),                       \
+          py::arg("bias"),                         \
+          py::arg("epsilon") = 1e-5f,              \
+          py::arg("x_bias")  = std::nullopt);       \
+    m.def("layernorm2d_fwd_with_add",              \
+          &layernorm2d_with_add,                   \
+          py::arg("out"),                          \
+          py::arg("input"),                        \
+          py::arg("residual_in"),                  \
+          py::arg("residual_out"),                 \
+          py::arg("weight"),                       \
+          py::arg("bias"),                         \
+          py::arg("epsilon"),                      \
+          py::arg("x_bias") = std::nullopt);       \
+    m.def("layernorm2d_fwd_with_smoothquant",      \
+          &layernorm2d_with_smoothquant,           \
+          py::arg("out"),                          \
+          py::arg("input"),                        \
+          py::arg("xscale"),                       \
+          py::arg("yscale"),                       \
+          py::arg("weight"),                       \
+          py::arg("bias"),                         \
+          py::arg("epsilon"),                      \
+          py::arg("x_bias") = std::nullopt);       \
+    m.def("layernorm2d_fwd_with_add_smoothquant",  \
+          &layernorm2d_with_add_smoothquant,       \
+          py::arg("out"),                          \
+          py::arg("input"),                        \
+          py::arg("residual_in"),                  \
+          py::arg("residual_out"),                 \
+          py::arg("xscale"),                       \
+          py::arg("yscale"),                       \
+          py::arg("weight"),                       \
+          py::arg("bias"),                         \
+          py::arg("epsilon"),                      \
+          py::arg("x_bias") = std::nullopt);       \
+    m.def("layernorm2d_fwd_with_dynamicquant",     \
+          &layernorm2d_with_dynamicquant,          \
+          py::arg("out"),                          \
+          py::arg("input"),                        \
+          py::arg("yscale"),                       \
+          py::arg("weight"),                       \
+          py::arg("bias"),                         \
+          py::arg("epsilon"),                      \
+          py::arg("x_bias") = std::nullopt);       \
+    m.def("layernorm2d_fwd_with_add_dynamicquant", \
+          &layernorm2d_with_add_dynamicquant,      \
+          py::arg("out"),                          \
+          py::arg("input"),                        \
+          py::arg("residual_in"),                  \
+          py::arg("residual_out"),                 \
+          py::arg("yscale"),                       \
+          py::arg("weight"),                       \
+          py::arg("bias"),                         \
+          py::arg("epsilon"),                      \
+          py::arg("x_bias") = std::nullopt);
+
 #define POS_ENCODING_PYBIND                                               \
     m.def("rotary_embedding_fwd", &rotary_embedding, "rotary_embedding"); \
     m.def("batched_rotary_embedding", &batched_rotary_embedding, "batched_rotary_embedding");
