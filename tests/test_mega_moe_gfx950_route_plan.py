@@ -163,7 +163,7 @@ def test_fused_layout_gate():
         ("world_size", 4),
         ("model_dim", 6144),
         ("inter_dim", 2048),
-        ("experts", 416),
+        ("experts", 424),
         ("topk", 8),
         ("quant", "a8w8"),
         ("swiglu_limit", 0.0),
@@ -221,6 +221,36 @@ def test_v41_flash_redundant_experts(world):
                     # The large-input plan's waves each take at most 64 of the (now more) local experts.
                     if config.fused_stage1.bucket_pairs:
                         assert -(-epr // (config.stage1.num_waves - 1)) <= 64
+
+
+def test_v4_pro_redundant_experts():
+    """EP8 DeepSeek-V4-Pro with 384 + R experts takes the fused routes for its EPLB profiles (R 32 / 64) only, with
+    the R=0 layout's configs."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        FUSED_QUANTS,
+        V4_PRO_FUSED_REDUNDANT,
+        fused_base_layout,
+    )
+
+    for redundant in range(-8, 80):
+        for quant in FUSED_QUANTS:
+            supported = fused_layout_supported(
+                **{**V4_PRO, "experts": 384 + redundant, "quant": quant}
+            )
+            assert supported == (redundant in V4_PRO_FUSED_REDUNDANT), redundant
+    base = {"world_size": 8, "model_dim": 7168, "inter_dim": 3072}
+    for redundant in V4_PRO_FUSED_REDUNDANT[1:]:
+        epr = (384 + redundant) // 8
+        assert fused_base_layout(8, epr, 7168, 3072) == (8, 48, 7168, 3072)
+        for mtpr in (256, 512, *LARGE_M_MTPRS):
+            for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
+                for quant in FUSED_QUANTS:
+                    config = select_fused_config(
+                        bucket, mtpr, quant=quant, experts_per_rank=epr, **base
+                    )
+                    assert config == select_fused_config(
+                        bucket, mtpr, quant=quant, experts_per_rank=48, **base
+                    ), (redundant, mtpr, bucket, quant)
 
 
 def test_small_m_capacities_pruned_to_reachable():
@@ -1847,11 +1877,6 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
 # fused routes take at any power-of-two capacity (0: none), the calls past it go staged. Pending fills; an entry
 # goes once its profile is fused at every max_tokens.
 _PRODUCTION_STAGED = {
-    # DeepSeek-V4-Pro EPLB r32 / r64 (52 / 56 experts a rank): not a fused layout.
-    (8, 52, 7168, 3072, 6, "a8w4", "auto"): 0,
-    (8, 52, 7168, 3072, 6, "a4w4", "auto"): 0,
-    (8, 56, 7168, 3072, 6, "a8w4", "auto"): 0,
-    (8, 56, 7168, 3072, 6, "a4w4", "auto"): 0,
     # Kimi-K3 (896 experts, top-16, SiTUv2): not a fused layout.
     (8, 112, 3584, 3072, 16, "a8w4", "auto"): 0,
     (8, 112, 3584, 3072, 16, "a4w4", "auto"): 0,
