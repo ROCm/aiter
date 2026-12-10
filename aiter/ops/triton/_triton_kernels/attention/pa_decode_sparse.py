@@ -199,9 +199,9 @@ def _pa_decode_sparse(
         raw = tl.dot(q, tl.trans(kv))
         scores = raw * qk_scale
         if q_ptr.dtype.element_ty == tl.bfloat16:
-            # A finite scaled product can exceed FP32 range before scaling.
-            # Recompute only overflowing pairs with the original query scale.
-            failed = ~(tl.abs(raw) < float("inf"))
+            # The dot or the subsequent base-2 scaling can overflow FP32.
+            # Preserve finite scores in the tile when retrying with scaled Q.
+            failed = ~(tl.abs(scores) < float("inf"))
             if tl.max(failed.to(tl.int32), axis=None):
                 scaled_q = (q.to(tl.float32) * qk_scale).to(tl.bfloat16)
                 retry = tl.dot(scaled_q, tl.trans(kv))
