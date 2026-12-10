@@ -23,7 +23,6 @@ from ..flydsl_dispatch_combine_intranode_op import (
 from ..tensor_shim import torch_stream
 from .dispatch import DISPATCH_TABLE_SIZE, DispatchSlot
 from .mega_moe_config import (
-    DEFAULT_SMALL_M_MTPRS,
     INDEXED_PAYLOAD_MIN_MTPR,
     LARGE_M_MTPRS,
     ROUTE_LARGE_M,
@@ -35,6 +34,7 @@ from .mega_moe_config import (
     build_mega_moe_bundle_plan,
     fixed_stage1_epoch_slot_count,
     fused_layout_supported,
+    instance_small_m_mtprs,
     small_m_cu_supported,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
@@ -123,8 +123,9 @@ class MegaMoEV2:
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
         # small-input capacities either way.
-        if small_m_mtprs is None:
-            small_m_mtprs = DEFAULT_SMALL_M_MTPRS if routed else ()
+        small_m_mtprs = instance_small_m_mtprs(
+            small_m_mtprs, routed, self.world_size, self.epr, self.model_dim, self.inter_dim
+        )
         fused = fused_layout_supported(
             arch=get_gfx_runtime(),
             world_size=self.world_size,
