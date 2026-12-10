@@ -102,7 +102,8 @@ DMA_AFTER_EXP = (1, 7, 13, 19, 25)
 # FP8 halves the bytes: 3 loads each (K, V, and a K share on waves 0-3).
 DMA_AFTER_EXP_FP8 = (1, 9, 17)
 
-# E4M3 range and the smallest Q scale for fp8_mfma's per-row Q quantization.
+# E4M3 range and the smallest Q scale of the per-row Q quantization both FP8
+# QK paths use (two E4M3 terms by default, one under fp8_mfma).
 FP8_MAX = 448.0
 MIN_NORMAL_F32 = 1.17549435e-38
 
@@ -183,12 +184,19 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
 
     ``kv_dtype`` "fp8" takes float8_e4m3fn K/V and the launch's ``k_scale`` and
     ``v_scale`` FP32 device scalars (unread for "bf16"): the K descale joins the
-    softmax scale and the V descale the output normalization. K and V are
-    widened to BF16 after the LDS reads (exact), which costs about 0.96x the
-    BF16 time at about 0.3% relative RMS error against the dequantized cache.
-    ``fp8_mfma`` instead runs QK and PV as E4M3 MFMAs with Q (per row) and P
-    quantized to E4M3: about 0.81x the BF16 time, at about 4% relative RMS
-    error. Both ratios are MiMo mixed steps on page 128.
+    softmax scale and the V descale the output normalization. V is widened to
+    BF16 after its LDS read (exact), but QK runs as scaled E4M3 MFMAs on
+    unwidened K against a Q scaled per row and split into two E4M3 terms, which
+    costs about 0.96x the BF16 time at about 0.3% relative RMS error against the
+    dequantized cache on model-like data. The two terms add mantissa, not
+    exponent range, so a Q row's small components are lost once an outlier sets
+    the scale far above them, whatever the cache holds: the error matches the
+    widening routes to a per-row dynamic range of 2**12, rises through 3.6% at
+    2**15, and is total past 2**19. The generic, window and decode routes widen
+    both K and V and leave Q in BF16 instead.
+    ``fp8_mfma`` additionally quantizes P to E4M3 and runs PV as E4M3 MFMAs:
+    about 0.81x the BF16 time, at about 4% relative RMS error. Both ratios are
+    MiMo mixed steps on page 128.
     """
     assert block_size >= TILE and block_size & (block_size - 1) == 0
     assert kv_dtype in ("bf16", "fp8")

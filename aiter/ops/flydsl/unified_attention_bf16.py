@@ -29,11 +29,22 @@ The optimized varlen specialization (``unified_attention_varlen``) covers
 BF16 or FP8 KV, page 128, one KV head, ``max_seqlen_k >= 4096``, a
 direct-output plan and 256 CUs. ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
 keeps the generic varlen kernel while leaving other FlyDSL routes enabled.
-With FP8 KV it widens K and V to BF16 (exact), about 0.96x the BF16 KV time at
-about 0.3% relative RMS error against the dequantized cache.
-``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA=1`` instead runs E4M3 MFMAs on Q and P
-quantized to E4M3: about 0.81x, at about 4% relative RMS error. The flag
-applies only to this specialization; the other routes always widen.
+With FP8 KV it widens V to BF16 (exact) but runs QK as scaled E4M3 MFMAs: Q is
+scaled per row and split into two E4M3 terms, and K is read from LDS unwidened.
+That is about 0.96x the BF16 KV time at about 0.3% relative RMS error against
+the dequantized cache on model-like data, so it is not a quantize-the-cache-only
+path. Its accuracy is a property of Q's distribution rather than of the cache:
+the two terms add mantissa, not exponent range, so a row's small components are
+lost once an outlier sets the scale far above them. Measured on a fixture that
+holds the signal fixed while one outlier channel grows, the error matches the
+widening routes (0.12%) to a per-row dynamic range of 2**12, then rises through
+1.1% at 2**13, 3.6% at 2**15 and 12.8% at 2**17, and is total past 2**19. The
+generic, window and decode routes instead widen both K and V and keep Q in BF16,
+which is distribution-independent; ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
+is the way to get that precision for a model whose Q exceeds the range above.
+``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA=1`` additionally quantizes P to E4M3 and
+runs PV in E4M3 too: about 0.81x, at about 4% relative RMS error. Both the
+default QK quantization and that flag apply only to this specialization.
 
 Hardware: every route accepts any gfx950 device. Only full MI350X and MI355X
 devices have 256 CUs; MI350P and compute-partitioned devices take the generic

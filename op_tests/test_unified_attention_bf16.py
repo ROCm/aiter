@@ -1434,6 +1434,84 @@ FP8_CASES = {
 }
 
 
+def _q_outlier_inputs(outlier, small=2.0**-13, tokens=4096, ctx=8192, page=128):
+    """A cache whose keys alternate sign by token with matching values, read by
+    queries of one large channel and 191 small ones. The large channel meets a
+    zero key channel, so it carries no signal and only sets Q's row scale; every
+    row's exact answer is ``tanh(191 * small * 448 / sqrt(D))``, near 0.637."""
+    dev = "cuda"
+    pages = ctx // page
+    q = torch.full((tokens, HQ * HKV, D), small, device=dev, dtype=torch.bfloat16)
+    q[:, :, 0] = outlier
+    sign = torch.where(torch.arange(pages * page, device=dev) % 2 == 0, 1.0, -1.0)
+    sign = sign.view(pages, page, 1, 1)
+    k = torch.full((pages, page, HKV, D), 448.0, device=dev) * sign
+    k[:, :, :, 0] = 0.0
+    v = torch.ones(pages, page, HKV, DV, device=dev) * sign
+    # Page 0 is never referenced by a live token.
+    k = torch.cat([torch.zeros_like(k[:1]), k])
+    v = torch.cat([torch.zeros_like(v[:1]), v])
+    table = torch.arange(1, pages + 1, dtype=torch.int32, device=dev).view(1, pages)
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
+    used = torch.tensor([ctx], dtype=torch.int32, device=dev)
+    return q, k, v, table, cu, used
+
+
+@pytest.mark.parametrize(
+    "exponent,optimized_is_exact",
+    [pytest.param(12, True, id="in-range"), pytest.param(19, False, id="out-of-range")],
+)
+def test_optimized_fp8_qk_is_bounded_by_q_dynamic_range(
+    exponent, optimized_is_exact, monkeypatch, route_spy
+):
+    """The optimized route quantizes Q to two E4M3 terms, which add mantissa and
+    not exponent range: a row's components below about ``absmax * 2**-18`` reach
+    neither term. At a per-row dynamic range of 2**12 that costs nothing, and
+    past 2**19 every logit collapses to the same value. The widening routes read
+    the same cache with Q in BF16, so they are accurate at both ends. This pins
+    the contract the module documents; a kernel that widened K, or scaled the
+    residual separately, would make the out-of-range case pass and should update
+    that text."""
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    small = 2.0**-13
+    q, k, v, table, cu, used = _q_outlier_inputs(small * 2.0**exponent, small=small)
+    descale = torch.ones(1, device="cuda")
+    k8, v8 = (t.to(torch.float8_e4m3fn) for t in (k, v))
+    ref = _reference(
+        q, k8.float(), v8.float(), used, table, qlen=q.shape[0], cu_seqlens_q=cu.cpu()
+    )
+    scale = ref.pow(2).mean().sqrt()
+
+    def rel_rms(enabled):
+        out = torch.full_like(ref, float("nan")).bfloat16()
+        monkeypatch.setenv(
+            "AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED", "1" if enabled else "0"
+        )
+        _call(
+            q,
+            k8,
+            v8,
+            out,
+            cu,
+            used,
+            table,
+            qlen=q.shape[0],
+            backend="flydsl",
+            k_descale=descale,
+            v_descale=descale,
+        )
+        return ((out.float() - ref).pow(2).mean().sqrt() / scale).item()
+
+    optimized, widened = rel_rms(True), rel_rms(False)
+    assert route_spy == ["optimized", "varlen"]
+    assert widened < 0.01
+    assert (optimized < 0.01) is optimized_is_exact
+    if not optimized_is_exact:
+        # Every logit collapses to the same value, so the signed values cancel.
+        assert optimized > 0.9
+
+
 @pytest.mark.parametrize("page", [64, 128])
 @pytest.mark.parametrize("case", list(FP8_CASES), ids=list(FP8_CASES))
 def test_fp8_kv_matches_reference(page, case, route_spy):
