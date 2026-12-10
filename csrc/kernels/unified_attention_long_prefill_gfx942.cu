@@ -48,8 +48,18 @@
 // round of workgroups part-empty (1,694 tokens on Gemma 4 31B: 424 items on 304 CUs, 70% of the CU time)
 // then fills the GPU.
 //
-// MI300X, Gemma 4 31B global layers (32 q / 4 KV heads): 78-84% of the measured FP8 peak on 16k-token
-// chunks on 27-108k of context (the 2d kernel 44-48%), with a lower error against fp32.
+// The kernel is issue-bound at one wave per SIMD: the wave issues one instruction per 4 cycles and a
+// 16x16x32 FP8 MFMA takes 16, so every VALU, SALU or LDS instruction that does not fit an MFMA's shadow
+// adds its issue time. The main loop is therefore unrolled by two, so each half's K and V buffers are
+// compile-time: every LDS access is one of 29 loop-invariant lane offsets plus an immediate, and S(j) and
+// S(j+1) alternate between two register sets instead of being copied. The loop head's page and address
+// arithmetic runs in unsigned 32-bit pieces (KV block strides under 2^32 bytes, which the launcher checks)
+// and reads both block-table windows instead of branching between them. In the QK steps the V(j+1) stores
+// take two steps per part (transposes, then LDS writes), the V(j+2) loads follow them, and P(j)'s
+// exponentials run two per step, so the work fits the MFMA shadows.
+//
+// MI300X, Gemma 4 31B global layers (32 q / 4 KV heads): 84-89% of the measured FP8 peak on 16k-token
+// chunks on 28-108k of context (the 2d kernel 44-48%), with a lower error against fp32.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <type_traits>
@@ -710,8 +720,7 @@ __device__ __forceinline__ void load_v_masked(KV& r, const uint8_t* vpage, int v
     r.v[i] = (4 * (tid & 7) + i) < nvalid ? *(const u32x4*)(p + (long)i * v_s1) : u32x4{0, 0, 0, 0};
 }
 
-// per-lane LDS offsets in four registers; every access is base ^ const (+ immediate), recomputed in the
-// loop (opaque()) instead of hoisted as one register per access
+// per-lane LDS offsets in four registers; make_lds expands them into the loop-invariant offsets of each access
 struct Off {
   int kst;  // K store: key*512 + ((t&7) ^ (key&7))*16, + 128 m
   int vst;  // V^T store: 512dg + 32(dg&3) + 8(q&3) + 4(q>>2), ^ (bb<<5 | k<<3), + 128k
@@ -728,10 +737,6 @@ __device__ __forceinline__ void make_off(Off& o, int tid) {
   o.kld = l16 * HEAD + 128 * g + 16 * (l16 & 7);
   const int slot = g ^ ((l16 >> 2) & 3);
   o.vld = 32 * l16 + 8 * slot;
-}
-
-__device__ __forceinline__ void opaque(Off& o) {
-  asm volatile("" : "+v"(o.kst), "+v"(o.vst), "+v"(o.kld), "+v"(o.vld));
 }
 
 __device__ __forceinline__ void store_k(const KV& r, uint8_t* kb, const Off& o) {
@@ -798,33 +803,58 @@ __device__ __forceinline__ uint64_t pack_p(const float (&p)[2][4]) {
   return (uint64_t)(uint32_t)lo | ((uint64_t)(uint32_t)hi << 32);
 }
 
-// One tile of the main loop: QK(j+1) with the K(j+2) and V(j+1) stores at its start (each K store
-// followed by the K(j+3) load into its registers, the V(j+2) loads after the V stores) and P(j)'s
-// exponentials in its second half, then PV(j), the operand reads KD and VD groups ahead. The loads get a
-// whole tile before their stores. The fences keep this order (the compiler otherwise clusters the LDS
-// writes and sinks the reads).
-__device__ __forceinline__ void fused_tile(floatx4 (&S)[2][2], const uint64_t (&Q)[2][16], const float (&mref)[2], float (&lsum)[2], float qk_scale,
-                                           const uint8_t* kread, const uint8_t* vread, uint8_t* kwrite,
-                                           uint8_t* vwrite, KV& r, const Off& o, const uint8_t* knext,
-                                           const uint8_t* vnext, int k_s1, int v_s1, int tid) {
-  float p[2][2][4];
-  u32x4 ka[KD + 1];
-  const uint8_t* kg = knext + (long)(tid >> 3) * k_s1 + (tid & 7) * 16;
-  const uint8_t* vg = vnext + (long)(4 * (tid & 7)) * v_s1 + (tid >> 3) * 16;
+// the loop-invariant LDS lane offsets (each access adds only an immediate: the buffer and the step)
+struct Lds {
+  uint32_t kld[8];   // K operand: kld ^ (kp << 4)
+  uint32_t vld[4];   // V^T operand: vld ^ (x << 5)
+  uint32_t vst[16];  // V^T store of part k, dword bb: vst ^ ((bb << 5) | (k << 3))
+  uint32_t kst;      // K store
+};
+
+__device__ __forceinline__ void make_lds(Lds& L, const Off& o) {
 #pragma unroll
-  for (int g = 0; g < KD; ++g) ka[g] = *(const u32x4*)(kread + (o.kld ^ ((g & 7) << 4)) + (g >> 3) * 16 * HEAD);
-  floatx4 Sn[2][2];
+  for (int kp = 0; kp < 8; ++kp) L.kld[kp] = o.kld ^ (kp << 4);
+#pragma unroll
+  for (int x = 0; x < 4; ++x) L.vld[x] = o.vld ^ (x << 5);
+#pragma unroll
+  for (int k = 0; k < 4; ++k)
+#pragma unroll
+    for (int bb = 0; bb < 4; ++bb) L.vst[4 * k + bb] = o.vst ^ ((bb << 5) | (k << 3));
+  L.kst = o.kst;
+  // opaque: computed once, never rematerialized in the loop
+  asm volatile("" : "+v"(L.kld[0]), "+v"(L.kld[1]), "+v"(L.kld[2]), "+v"(L.kld[3]), "+v"(L.kld[4]), "+v"(L.kld[5]),
+               "+v"(L.kld[6]), "+v"(L.kld[7]), "+v"(L.vld[0]), "+v"(L.vld[1]), "+v"(L.vld[2]), "+v"(L.vld[3]), "+v"(L.kst));
+  asm volatile("" : "+v"(L.vst[0]), "+v"(L.vst[1]), "+v"(L.vst[2]), "+v"(L.vst[3]), "+v"(L.vst[4]), "+v"(L.vst[5]),
+               "+v"(L.vst[6]), "+v"(L.vst[7]), "+v"(L.vst[8]), "+v"(L.vst[9]), "+v"(L.vst[10]), "+v"(L.vst[11]),
+               "+v"(L.vst[12]), "+v"(L.vst[13]), "+v"(L.vst[14]), "+v"(L.vst[15]));
+}
+
+// One tile of the main loop with the buffers of parity PAR (i = j - f0 even: QK(j+1) reads kbuf 1, PV(j) vbuf 0,
+// the stores go to kbuf 0 and vbuf 1; odd: the other way round): QK(j+1) into Sn (the other register set than
+// S = S(j)) with the K(j+2) stores at steps 0-3 (each followed by the K(j+3) load into its registers), the V(j+1)
+// stores at steps 4-11 (a part's transposes and its writes on alternate steps), the V(j+2) loads at 12-15 and
+// P(j)'s exponentials two per step from step 8, then PV(j), the operand reads KD and VD groups ahead. The loads
+// get a whole tile before their stores. The sched_barriers keep this placement: the work between two QK steps'
+// MFMAs fits their issue shadow better spread than in blocks (iter-52: 86.1% against 85.0% on profile 18's 26
+// shapes with the V parts on single steps and four exponentials on every other step).
+template <int PAR>
+__device__ __forceinline__ void fused2(const floatx4 (&S)[2][2], floatx4 (&Sn)[2][2], const uint64_t (&Q)[2][16],
+                                       const float (&mref)[2], float (&lsum)[2], float qk_scale, uint8_t* smem, KV& r,
+                                       const Lds& L, const uint8_t* kg, const uint8_t* vg, int v_s1) {
+  constexpr int KR = (1 - PAR) * KBYTES, VR = (2 + PAR) * KBYTES, KW = PAR * KBYTES, VW = (3 - PAR) * KBYTES;
+  float p[2][2][4];
+  uint32_t vto[4];
+  u32x4 ka[KD + 1];
+#pragma unroll
+  for (int g = 0; g < KD; ++g) ka[g] = *(const u32x4*)(smem + KR + (g >> 3) * 16 * HEAD + L.kld[g & 7]);
 #pragma unroll
   for (int i = 0; i < 2; ++i) Sn[i][0] = Sn[i][1] = floatx4{0, 0, 0, 0};
   __builtin_amdgcn_sched_barrier(0);
-  // compile-time steps: the exponentials stay at their steps between the MFMAs (with a runtime loop the
-  // compiler gathered them after the last QK MFMAs, 1.6% slower with the transposed accumulator)
   unroll<0, 16>([&](auto G) {
     constexpr int g = decltype(G)::value;
-    const int kb = g >> 3, kp = g & 7;
-    if (g + KD < 16)
-      ka[(g + KD) % (KD + 1)] =
-          *(const u32x4*)(kread + (o.kld ^ (((g + KD) & 7) << 4)) + ((g + KD) >> 3) * 16 * HEAD);
+    constexpr int kb = g >> 3, kp = g & 7;
+    if constexpr (g + KD < 16)
+      ka[(g + KD) % (KD + 1)] = *(const u32x4*)(smem + KR + ((g + KD) >> 3) * 16 * HEAD + L.kld[(g + KD) & 7]);
     const u32x4 a = ka[g % (KD + 1)];
     uint64_t a0 = (uint64_t)a[0] | ((uint64_t)a[1] << 32);
     uint64_t a1 = (uint64_t)a[2] | ((uint64_t)a[3] << 32);
@@ -832,16 +862,33 @@ __device__ __forceinline__ void fused_tile(floatx4 (&S)[2][2], const uint64_t (&
     Sn[1][kb] = mfma(a0, Q[1][2 * kp], Sn[1][kb]);
     Sn[0][kb] = mfma(a1, Q[0][2 * kp + 1], Sn[0][kb]);
     Sn[1][kb] = mfma(a1, Q[1][2 * kp + 1], Sn[1][kb]);
-    if (g < 4) {
-      *(u32x4*)(kwrite + o.kst + 128 * g) = r.k[g];
+    if constexpr (g < 4) {
+      *(u32x4*)(smem + KW + 128 * g + L.kst) = r.k[g];
       r.k[g] = *(const u32x4*)(kg + g * 128);
     }
-    if (g >= 4 && g < 8) store_vt_part(r, vwrite, o, g - 4);
-    if (g >= 8 && g < 12) r.v[g - 8] = *(const u32x4*)(vg + (long)(g - 8) * v_s1);
-    if (g >= 8 && (g & 1) == 0) {  // P(j) piece (rb, kq)
-      const int pc = (g - 8) >> 1, rb = pc >> 1, kq = pc & 1;
+    // V part k over two steps: its 4x4 byte transposes at step 4 + 2k, its LDS writes at 5 + 2k
+    if constexpr (g >= 4 && g < 12 && (g & 1) == 0) {
+      constexpr int k = (g - 4) >> 1;
+      uint32_t w0 = r.v[0][k], w1 = r.v[1][k], w2 = r.v[2][k], w3 = r.v[3][k];
+      uint32_t a_ = __builtin_amdgcn_perm(w1, w0, 0x05010400u);
+      uint32_t b_ = __builtin_amdgcn_perm(w1, w0, 0x07030602u);
+      uint32_t c_ = __builtin_amdgcn_perm(w3, w2, 0x05010400u);
+      uint32_t d_ = __builtin_amdgcn_perm(w3, w2, 0x07030602u);
+      vto[0] = __builtin_amdgcn_perm(c_, a_, 0x05040100u);
+      vto[1] = __builtin_amdgcn_perm(c_, a_, 0x07060302u);
+      vto[2] = __builtin_amdgcn_perm(d_, b_, 0x05040100u);
+      vto[3] = __builtin_amdgcn_perm(d_, b_, 0x07060302u);
+    }
+    if constexpr (g >= 5 && g < 12 && (g & 1) == 1) {
+      constexpr int k = (g - 5) >> 1;
 #pragma unroll
-      for (int t = 0; t < 4; ++t) p[rb][kq][t] = __builtin_amdgcn_exp2f(fmaf(S[rb][kq][t], qk_scale, POFF - mref[rb]));
+      for (int bb = 0; bb < 4; ++bb) *(uint32_t*)(smem + VW + 128 * k + L.vst[4 * k + bb]) = vto[bb];
+    }
+    if constexpr (g >= 12) r.v[g - 12] = *(const u32x4*)(vg + (long)(g - 12) * v_s1);  // after the last V part
+    if constexpr (g >= 8) {  // P(j)'s exponentials, two per step: (rb, kq, t pair) = ((g-8) >> 2, ((g-8) >> 1) & 1, (g-8) & 1)
+      constexpr int pc = g - 8, rb = pc >> 2, kq = (pc >> 1) & 1, t0 = 2 * (pc & 1);
+#pragma unroll
+      for (int t = t0; t < t0 + 2; ++t) p[rb][kq][t] = __builtin_amdgcn_exp2f(fmaf(S[rb][kq][t], qk_scale, POFF - mref[rb]));
     }
     __builtin_amdgcn_sched_barrier(0);
   });
@@ -856,19 +903,14 @@ __device__ __forceinline__ void fused_tile(floatx4 (&S)[2][2], const uint64_t (&
     lsum[rb] += sum;
     P[rb] = pack_p(p[rb]);
   }
-#pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    S[i][0] = Sn[i][0];
-    S[i][1] = Sn[i][1];
-  }
   uint64_t va[VD + 1];
 #pragma unroll
-  for (int db = 0; db < VD; ++db) va[db] = *(const uint64_t*)(vread + (o.vld ^ ((db & 3) << 5)) + 512 * db);
+  for (int db = 0; db < VD; ++db) va[db] = *(const uint64_t*)(smem + VR + 512 * db + L.vld[db & 3]);
   pre_pv_fence();
   unroll<0, 32>([&](auto I) {
     constexpr int db = decltype(I)::value;
-    if (db + VD < 32)
-      va[(db + VD) % (VD + 1)] = *(const uint64_t*)(vread + (o.vld ^ (((db + VD) & 3) << 5)) + 512 * (db + VD));
+    if constexpr (db + VD < 32)
+      va[(db + VD) % (VD + 1)] = *(const uint64_t*)(smem + VR + 512 * (db + VD) + L.vld[(db + VD) & 3]);
     const uint64_t a = va[db % (VD + 1)];
     mfma_pin<db>(a, P[0]);
     mfma_pin<32 + db>(a, P[1]);
@@ -1029,24 +1071,29 @@ __global__ __launch_bounds__(256, 1) void ua_long_prefill_gfx942_kernel(
   int wb = (f0 / TPB) & ~63;
   int bt_lo = wb + lane < n_pages ? bt_row[wb + lane] : 0;
   int bt_hi = wb + 64 + lane < n_pages ? bt_row[wb + 64 + lane] : 0;
-  auto page = [&](int p) -> long {
-    int idx = p - wb;
-    return idx < 64 ? __builtin_amdgcn_readlane(bt_lo, idx) : __builtin_amdgcn_readlane(bt_hi, idx - 64);
+  // tiles, pages and strides are non-negative and the block strides fit 32 bits (the host checks): unsigned
+  // shifts and masks, a 32x32->64 multiply per address, both windows read and the page picked by a select
+  const uint32_t ks0 = (uint32_t)k_s0, vs0 = (uint32_t)v_s0;
+  const uint32_t kt = (uint32_t)(TILE * k_s1), vt = (uint32_t)(TILE * v_s1);
+  auto page = [&](uint32_t p) -> uint32_t {
+    const uint32_t idx = p - (uint32_t)wb;
+    const uint32_t a = __builtin_amdgcn_readlane(bt_lo, idx & 63), b = __builtin_amdgcn_readlane(bt_hi, idx & 63);
+    return idx < 64 ? a : b;
   };
-  auto advance = [&](int p) {  // keep page p (and p + 1) inside the windows
-    if (p - wb >= 64) {
+  auto advance = [&](uint32_t p) {  // keep page p (and p + 1) inside the windows
+    if (__builtin_expect(p - (uint32_t)wb >= 64, 0)) {
       wb += 64;
       bt_lo = bt_hi;
       bt_hi = wb + 64 + lane < n_pages ? bt_row[wb + 64 + lane] : 0;
     }
   };
-  auto kpage = [&](int j) {
-    long blk = page(j / TPB);
-    return khead + blk * k_s0 + (long)((j % TPB) * TILE) * k_s1;
+  auto kpage = [&](uint32_t j) {
+    const uint32_t blk = page(j / TPB);
+    return khead + ((uint64_t)blk * ks0 + (j % TPB) * kt);
   };
-  auto vpage = [&](int j) {
-    long blk = page(j / TPB);
-    return vhead + blk * v_s0 + (long)((j % TPB) * TILE) * v_s1;
+  auto vpage = [&](uint32_t j) {
+    const uint32_t blk = page(j / TPB);
+    return vhead + ((uint64_t)blk * vs0 + (j % TPB) * vt);
   };
 
   floatx4 S[2][2];
@@ -1074,13 +1121,28 @@ __global__ __launch_bounds__(256, 1) void ua_long_prefill_gfx942_kernel(
     __syncthreads();
     // iteration j (i = j - f0): S(j) in registers, K(j+1) in kbuf((i+1)&1), V(j) in vbuf(i&1); K(j+2) and
     // V(j+1) in registers go to the buffers read in iteration j-1, K(j+3) and V(j+2) are loaded into them
-    for (int j = f0; j < f1; ++j) {
-      const int i = j - f0;
-      opaque(off);
+    Lds L;
+    make_lds(L, off);
+    const long kgo = (long)(tid >> 3) * k_s1 + (tid & 7) * 16, vgo = (long)(4 * (tid & 7)) * v_s1 + (tid >> 3) * 16;
+    floatx4 S2[2][2];
+    int j = f0;
+    for (; j + 1 < f1; j += 2) {
       rescale_tile(S, mref, lsum, qk_scale);
       advance(min(j + 2, last) / TPB);
-      fused_tile(S, Q, mref, lsum, qk_scale, kbuf((i + 1) & 1), vbuf(i & 1), kbuf(i & 1), vbuf((i + 1) & 1),
-                 r, off, kpage(min(j + 3, last)), vpage(min(j + 2, last)), k_s1, v_s1, tid);
+      fused2<0>(S, S2, Q, mref, lsum, qk_scale, smem, r, L, kpage(min(j + 3, last)) + kgo,
+                vpage(min(j + 2, last)) + vgo, v_s1);
+      __syncthreads();
+      rescale_tile(S2, mref, lsum, qk_scale);
+      advance(min(j + 3, last) / TPB);
+      fused2<1>(S2, S, Q, mref, lsum, qk_scale, smem, r, L, kpage(min(j + 4, last)) + kgo,
+                vpage(min(j + 3, last)) + vgo, v_s1);
+      __syncthreads();
+    }
+    if (j < f1) {
+      rescale_tile(S, mref, lsum, qk_scale);
+      advance(min(j + 2, last) / TPB);
+      fused2<0>(S, S2, Q, mref, lsum, qk_scale, smem, r, L, kpage(min(j + 3, last)) + kgo,
+                vpage(min(j + 2, last)) + vgo, v_s1);
       __syncthreads();
     }
   }
@@ -1233,6 +1295,8 @@ void unified_attention_long_prefill_gfx942(const aiter_tensor_t& out,
                     k_cache.stride(1) < lim && k_cache.stride(2) < lim && v_cache.stride(1) < lim &&
                     v_cache.stride(2) < lim && block_table.stride(0) < lim,
                 "unified_attention_long_prefill_gfx942: strides in 32 bits only");
+    AITER_CHECK(k_cache.stride(0) < (int64_t(1) << 32) && v_cache.stride(0) < (int64_t(1) << 32),
+                "unified_attention_long_prefill_gfx942: KV block strides under 2^32 only");
     if(num_tokens == 0 || num_seqs == 0)
         return;
 

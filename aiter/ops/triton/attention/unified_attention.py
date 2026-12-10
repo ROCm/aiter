@@ -1353,6 +1353,7 @@ def _gfx942_long_prefill_hip_supported(params: _UAParams) -> bool:
         and max(params.k.stride(1), params.k.stride(2)) < lim
         and max(params.v.stride(1), params.v.stride(2)) < lim
         and params.block_table.stride(0) < lim
+        and max(params.k.stride(0), params.v.stride(0)) < 2**32
     )
 
 

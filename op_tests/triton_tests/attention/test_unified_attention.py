@@ -3518,6 +3518,7 @@ def test_triton_unified_attn_gfx942_long_prefill_hip(
         )
 
     launched = []
+    launched_params = []
     for name in (
         "_unified_attention_2d_gfx942_long_prefill_hip",
         "_unified_attention_2d_triton",
@@ -3528,6 +3529,7 @@ def test_triton_unified_attn_gfx942_long_prefill_hip(
             name,
             lambda params, _launch=launch, _name=name: (
                 launched.append(_name),
+                launched_params.append(params),
                 _launch(params),
             ),
         )
@@ -3539,6 +3541,18 @@ def test_triton_unified_attn_gfx942_long_prefill_hip(
     )
     assert launched == [expected]
     assert not ua._gfx942_long_prefill_hip_failed
+    if hip_route:
+        # a KV block stride of 2^32 bytes or more: the 2d kernel (the HIP
+        # kernel's page arithmetic is in 32-bit pieces)
+        def wide(t):
+            return t.as_strided(
+                (1,) + tuple(t.shape[1:]), (2**32,) + tuple(t.stride()[1:])
+            )
+
+        p = launched_params[0]
+        assert hip_supported(p)
+        assert not hip_supported(p._replace(k=wide(p.k)))
+        assert not hip_supported(p._replace(v=wide(p.v)))
     if hip_route and len(seq_lens) == 1 and ua.get_num_sms() == 304:
         # the split plan on MI300X: a part-empty last round splits
         num_unsplit, num_segments = ua._gfx942_long_prefill_hip_plan(
