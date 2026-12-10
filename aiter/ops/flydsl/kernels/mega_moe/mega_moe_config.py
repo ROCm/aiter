@@ -63,7 +63,7 @@ K26_MODEL_DIM, K26_INTER_DIM = 7168, 2048
 K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RANK, 8)
 K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 # DeepSeek-R1 (A4W4) / DeepSeek-V3 (A8W4): 256 experts (32 per rank at EP8), top-8, 7168x2048, SiLU without a SwiGLU
-# clamp (Kimi-K2.6's dims).
+# clamp.
 R1_FUSED_LAYOUT = (8, R1_MODEL_DIM, R1_INTER_DIM, 8 * R1_EXPERTS_PER_RANK, 8)
 R1_EP8_LAYOUT = (8, R1_EXPERTS_PER_RANK, R1_MODEL_DIM, R1_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
@@ -2401,7 +2401,8 @@ _V41_FLASH_EP4_SMALL_KNOBS = {
 }
 
 
-# The V4.1-Flash hot-expert knobs (with en_order 7) EP8 V4-Pro and Kimi-K2.6 A8W4 take at 256 and 512 tokens.
+# The V4.1-Flash hot-expert knobs (with en_order 7) EP8 V4-Pro, Kimi-K2.6 A8W4 and R1 / V3 take at 256 and 512
+# tokens.
 _EP8_SMALL_HOT = {
     "fused_stage1": {"en_order": 7, "n_major": 2},
     "fused_stage2": {"comb_fp8_flat": True, "wide_fp8": True},
@@ -3073,48 +3074,36 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
 # reducer schedule, GEMM1 pair units, GEMM2 stealing), so the outputs are those of the tune without the table, bit
 # for bit, and ranks of a launch may pick different buckets.
 #   - en_order 7 from 16 tokens: an expert's m-tiles read each weight tile together.
-#   - 256 / 512 tokens: n_major 2 with the flat FP8 combine loads and wide FP8 stores, for routes with a hot expert.
-#   - 512 tokens: GEMM1 pair units with column halves, GEMM2 stealing across XCDs, 512 hot-combine reducers and early
-#     GEMM2 CTAs (early_k 2, early_p 12).
-# The values equal V4-Pro A8W4's (_V4_PRO_EP8_SMALL_KNOBS) at these buckets but are R1 / V3's own, so a V4-Pro retune
-# leaves them as they are.
+#   - 256 / 512 tokens: the hot-expert knobs (_EP8_SMALL_HOT).
+#   - 512 tokens: GEMM1 pair units with column halves (on the tune's early GEMM2 CTAs), GEMM2 stealing across XCDs
+#     and 512 hot-combine reducers.
 _R1_EP8_SMALL_KNOBS = {
     **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
-    256: {
-        "fused_stage1": {"en_order": 7, "n_major": 2},
-        "fused_stage2": {"comb_fp8_flat": True, "wide_fp8": True},
-    },
+    256: _EP8_SMALL_HOT,
     512: {
         "fused_stage1": {
-            "en_order": 7,
-            "n_major": 2,
+            **_EP8_SMALL_HOT["fused_stage1"],
             "g1_pair": True,
             "n_major_halves": True,
             "g2_steal": True,
         },
-        "fused_stage2": {
-            "comb_fp8_flat": True,
-            "wide_fp8": True,
-            "comb_hot_reducers": 512,
-            "early_k": 2,
-            "early_p": 12,
-        },
+        "fused_stage2": {**_EP8_SMALL_HOT["fused_stage2"], "comb_hot_reducers": 512},
     },
 }
 
 
 def _tune_r1_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP8 DeepSeek-R1 / V3 small-input kernel (32 experts a rank, top-8, 7168x2048), A8W4 and A4W4: the EP8
-    V4.1-Flash tune (as EP8 Kimi-K2.6, one 64-expert wave) with _R1_EP8_SMALL_KNOBS."""
+    V4.1-Flash tune (one 64-expert wave) with _R1_EP8_SMALL_KNOBS."""
     config = _tune_v41_flash_ep8_small(config, bucket)
     return _with_bucket_knobs(config, _R1_EP8_SMALL_KNOBS.get(bucket))
 
 
 def _tune_r1_ep8_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
     """EP8 DeepSeek-R1 / V3 large-input kernel (32 experts a rank, top-8, 7168x2048), A8W4 and A4W4, every
-    capacity: the EP8 hidden-7168 tune (Kimi-K2.6's dims and top-8) with K-half-major GEMM1 K-steps (khalf_pipe, as
-    the V4-Pro A8W4 GEMM1), the leaner GEMM1 quantize pass and the GEMM2 epilogue's per-unit row decode
-    (_epi_tight); the outputs are those of the tune without them, bit for bit.
+    capacity: the EP8 hidden-7168 tune with K-half-major GEMM1 K-steps (khalf_pipe), the leaner GEMM1 quantize pass
+    and the GEMM2 epilogue's per-unit row decode (_epi_tight); the outputs are those of the tune without them, bit
+    for bit.
     """
     config = _tune_ep8_h7168_large(config, expert_waves)
     config = replace(config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True))
