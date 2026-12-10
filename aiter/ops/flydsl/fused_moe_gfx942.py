@@ -1243,20 +1243,23 @@ def _run_decode(
     return cur_out
 
 
-
 def _kernel_swiglu_limit(activation_str: str, swiglu_limit):
     """The swiglu_limit compile key: one value per kernel the call runs.
 
     SiLU clamps only at a finite positive bound, so 0 (vLLM's "no limit"), inf
     and None all run the unclamped kernel, the one AOT prebuilds (None).
     SwiGLU clamps at 7 for None and 0, and only inf turns its clamp off, so
-    only 0 folds into None there. GELU takes no limit.
+    only 0 folds into None there. GELU takes no limit. Values come back as
+    floats so equal limits share a key; a negative or NaN SiLU limit raises.
     """
     if activation_str == "gelu" or swiglu_limit is None:
         return None
     if activation_str == "swiglu":
-        return swiglu_limit if swiglu_limit else None
-    return swiglu_limit if 0 < float(swiglu_limit) < float("inf") else None
+        return float(swiglu_limit) if swiglu_limit else None
+    from aiter.ops.moe_limits import normalize_swiglu_limit
+
+    return normalize_swiglu_limit(swiglu_limit)
+
 
 def run_flydsl_moe_gfx942(
     hidden_states: torch.Tensor,

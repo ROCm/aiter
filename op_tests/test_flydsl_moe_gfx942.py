@@ -2220,11 +2220,7 @@ def test_zero_tokens():
         return real_resolve(name)
 
     # The shipped tables only, as block_scale_dispatch reads them.
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("AITER_CONFIG_FMOE", "AITER_MOEV2")
-    }
+    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
     with patch.dict(os.environ, env, clear=True), patch(
         "aiter.fused_moe.cfg_2stages", None
     ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
@@ -2277,7 +2273,9 @@ def test_block_scale_shape_limits():
     assert config_runs(batch1, 1, 4096, 128, 64, 16, per_1x128)
     assert not config_runs(batch1, 1, 4096, 128, 64, 17, per_1x128)
     assert config_runs(BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 256, 256, 8, per_1x128)
-    assert not config_runs(BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 384, 256, 8, per_1x128)
+    assert not config_runs(
+        BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 384, 256, 8, per_1x128
+    )
 
 
 def main():
