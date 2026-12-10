@@ -114,6 +114,16 @@ MLA_BENCH_MODELS: dict[str, str] = {
 }
 
 
+def _last_number(stdout: str, label: str) -> float:
+    """Return the last number on the last non-empty line of a bench's stdout."""
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    values = re.findall(r"-?\d+(?:\.\d+)?", lines[-1]) if lines else []
+    if not values:
+        last_line = lines[-1] if lines else ""
+        raise ValueError(f"Unexpected {label} bench output format: {last_line!r}")
+    return float(values[-1])
+
+
 class KernelHandler(ABC):
     """Base class for kernel-specific benchmark logic and result building."""
 
@@ -365,12 +375,7 @@ class RmsnormKernelHandler(KernelHandler):
         return f"--shape {M} {N} --metric {self._metric}"
 
     def parse_stdout(self, stdout: str) -> float:
-        lines = [line for line in stdout.splitlines() if line.strip()]
-        data_line = lines[-1]
-        last_row_values = list(map(float, re.findall(r"-?\d+(?:\.\d+)?", data_line)))
-        if not last_row_values:
-            raise ValueError(f"Unexpected RMSNorm bench output format: {data_line}")
-        return last_row_values[-1]
+        return _last_number(stdout, "RMSNorm")
 
     def build_result_row(self, bench_result: float | str) -> ResultRow:
         shape = self._shape
