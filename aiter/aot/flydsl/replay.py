@@ -679,8 +679,12 @@ def replay_arch(
     )
     results, probes = [], []
     for batch, outcome in zip(batches, outcomes):
-        # A worker that died takes its whole batch with it.
-        results += outcome.get("results") or [{"compile_time": None}] * len(batch)
+        # A worker that died takes its whole batch with it. A batch of sizes
+        # inside rows' ranges only has probes and no result of its own.
+        if "results" in outcome:
+            results += outcome["results"]
+        else:
+            results += [{"compile_time": None}] * len(batch)
         probes += outcome.get("probes") or []
     failed = sum(1 for r in results if r["compile_time"] is None)
     # Grouped by reason, the sizes it quotes masked.
