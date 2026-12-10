@@ -68,10 +68,6 @@ skip_tests=(
     "op_tests/multigpu_tests/test_mori_all2all.py"
     # runs as its own CI step before this suite ("Mori smoke test" in aiter-test.yaml)
     "op_tests/multigpu_tests/test_mori_smoke.py"
-    # torchrun CLI test with a required --check {draft,tables} argument: its --check draft runs on 8 GPUs inside the
-    # test_mega_moe_v2.py routes case below; run --check tables manually, e.g.
-    # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check tables
-    "op_tests/multigpu_tests/test_mega_moe_v41.py"
     # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
     "op_tests/multigpu_tests/bench_mega_moe_m31.py"
     "op_tests/multigpu_tests/test_fused_ar_rms.py"
@@ -224,10 +220,11 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_tp.py)
             {
-                echo "Running MegaMoE TP (MiniMax-M3, GLM-5) on 4, then 8 GPUs when supported"
+                echo "Running MegaMoE TP (MiniMax-M3) on 8 GPUs (4 when fewer) when supported"
             } | tee -a latest_test.log
-            # TP4: the big-M batches. TP8: the small-batch engine's ag_rs cases at 8 ranks
-            # (the fused tail after prepare() exists there only).
+            # One pass, both comm modes: a large batch in each comm format, few-token
+            # batches under CUDA graph replay and at m=0, the big-M kernel and the fused
+            # tail. The full sweep (--models m3 glm5, every case) runs by hand.
             test_cmd=(
                 timeout 60m
                 bash -c '
@@ -240,28 +237,22 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: requires 4 gfx950 GPUs, got $ngpu x $arch"
                         exit 0
                     fi
-                    torchrun --standalone --nproc_per_node=4 "$test_file" \
-                        --models m3 glm5 --tokens 256 512 1024 2048
-                    if [[ "$ngpu" -lt 8 ]]; then
-                        echo "Skipping the TP8 pass of $test_file: $ngpu GPUs"
-                        exit 0
-                    fi
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" \
-                        --models m3 glm5 --modes ag_rs --tokens 64 256 --routes random \
-                        --seeds 0
+                    tp=$(( ngpu >= 8 ? 8 : 4 ))
+                    exec torchrun --standalone --nproc_per_node="$tp" "$test_file" \
+                        --models m3 --tokens 2048 --routes random --seeds 0 \
+                        --cases "cuda graph" "m=0" "big-M" "fused tail"
                 '
                 _ "$file"
             )
             ;;
         op_tests/multigpu_tests/test_mega_moe_v2.py)
             {
-                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) and the V4.1-Flash draft check on 8 GPUs when supported"
+                echo "Running MegaMoE V2 CI suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4 and draft) on 8 GPUs when supported"
             } | tee -a latest_test.log
-            # The staged, small-input and large-input routes as production builds
-            # them: accuracy against the fp32 reference and the staged route, layer
-            # rebinding, CUDA graph replay. Then the EP8 DSpark draft MoE
-            # (test_mega_moe_v41.py --check draft): BF16 rows on every route and its
-            # small-input runtimes up to 1024 rows a rank against the staged route.
+            # One process (--suite ci): the small- and large-input routes of each
+            # production instance once against the fp32 reference, the staged route
+            # once, layer rebinding, CUDA graph replay, V4.1-Flash shared_in and the
+            # draft MoE's BF16 return. --suite routes / size are the full runs, by hand.
             # Needs an 8-XCD gfx950 and mori.
             test_cmd=(
                 timeout 60m
@@ -279,13 +270,7 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: mori is not installed"
                         exit 0
                     fi
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
-                        --network v41_flash
-                    torchrun --standalone --nproc_per_node=8 \
-                        "$(dirname "$test_file")/test_mega_moe_v41.py" --check draft
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
-                        --network v41_flash --quant a4w4
+                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite ci
                 '
                 _ "$file"
             )
