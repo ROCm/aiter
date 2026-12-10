@@ -7,20 +7,23 @@ Each mode runs in a fresh process, because trace cost only shows there:
 
 * ``jit``: ``AITER_FLYDSL_AOT_CACHE=0``. FlyDSL traces every config, even
   when its own disk cache is warm.
-* ``aot miss``: ``=1`` with an empty cache directory. Traces and exports.
+* ``aot miss``: ``=1`` with an empty cache directory and
+  ``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``. Traces, as ``jit`` does, and writes
+  nothing. A ``COMPILE_ONLY`` run then prebuilds the entries.
 * ``aot hit``: ``=1`` again on the same directory. Loads the ``.o`` with
   ``flyc.load_module``, no trace.
 * ``aot verify``: ``=verify`` on the same directory. Re-traces each hit and
   requires the re-exported object to match the cached one byte for byte.
 
 Each mode records the first-call time and the error against torch. All modes must also produce bitwise identical outputs, and each
-must have taken the path it names: a miss exports an ``.o``/``.json`` pair per
-entry, a hit neither traces nor writes, and no mode falls back to the JIT. The
+must have taken the path it names: the prebuild exports an ``.o``/``.json``
+pair per entry, a miss and a hit write nothing, and a hit does not trace. The
 test skips with a FlyDSL that has no ``flyc.load_module``, where every mode
 would run the JIT.
 
-It also checks invalidation by what an entry was built under: setting a
-variable the build read selects another build.
+It also checks that another value of a declared variable selects other
+entries, and that a launch builds those it misses (``aot launch build``),
+which the next process hits.
 """
 
 import argparse
@@ -88,19 +91,34 @@ def child(cases):
     )
     from aiter.ops.flydsl.aot_cache import _JitKernel
 
-    # The cache calls the launcher factory only to trace: count those calls.
+    # Every trace, exported or JIT, goes through flyc.compile: count those.
     traces = 0
+    compile = flyc.compile
+
+    @functools.wraps(compile)
+    def counting_compile(*args, **kwargs):
+        nonlocal traces
+        traces += 1
+        return compile(*args, **kwargs)
+
+    flyc.compile = counting_compile
+
+    # A hit never calls the launcher factory: count those calls. The factory
+    # also reads a variable, as a kernel reads a tuning switch, which the
+    # cache declares.
+    cache = gemm_kernels._preshuffle_launcher.aot_cache
+    cache._env = (*cache._env, TEST_ENV)
+    factories = 0
     compile_fn = gemm_kernels._get_compile_fn
 
     @functools.wraps(compile_fn)
-    def counting_compile_fn():
-        nonlocal traces
-        traces += 1
+    def reading_compile_fn():
+        nonlocal factories
+        factories += 1
         os.environ.get(TEST_ENV)
-        dict(os.environ)  # a bulk read must not be recorded
         return compile_fn()
 
-    gemm_kernels._get_compile_fn = counting_compile_fn
+    gemm_kernels._get_compile_fn = reading_compile_fn
 
     for (m, n, k), qname in cases:
         tm, tn, tk, sk = CASES[(m, n, k)]
@@ -123,13 +141,14 @@ def child(cases):
         digest = hashlib.sha256(out.view(torch.int16).cpu().numpy().tobytes())
         rec = {"first_ms": first_ms, "err": err, "out": digest.hexdigest()}
         print("RESULT " + json.dumps([[m, n, k], qname, rec]), flush=True)
-    cache = gemm_kernels._PRESHUFFLE_AOT_CACHE
+    cache = gemm_kernels._preshuffle_launcher.aot_cache
     kernels = list(cache._mem.values())
     state = {
         "entries": len(kernels),
         "jit": sum(isinstance(k, _JitKernel) for k in kernels),
         "builds": cache._builds,
         "traces": traces,
+        "factories": factories,
     }
     print("STATE " + json.dumps(state), flush=True)
 
@@ -175,14 +194,23 @@ def check_paths(cache_dir, cases):
     n = len(cases)
 
     RESULTS["jit"], state = run_mode("0", cache_dir, cases)
-    assert state["jit"] == state["entries"], f"mode 0 did not run the JIT: {state}"
+    assert state["entries"] == 0, f"mode 0 launched through the cache: {state}"
+    assert state["traces"] == n, f"mode 0 did not trace every case: {state}"
     assert not cache_files(cache_dir), "mode 0 wrote the AOT cache"
 
-    RESULTS["aot miss"], state = run_mode("1", cache_dir, cases)
-    entries = state["entries"]
-    assert 0 < entries <= n, f"aot miss: {state}"
-    assert state["jit"] == 0, f"aot miss fell back to the JIT: {state}"
-    assert state["builds"] == entries, f"aot miss did not export every entry: {state}"
+    # Told not to build, a process that launches traces a miss, as mode 0 does.
+    no_build = {"AITER_FLYDSL_AOT_RUNTIME_BUILD": "0"}
+    RESULTS["aot miss"], state = run_mode("1", cache_dir, cases, no_build)
+    assert state["jit"] == state["entries"] > 0, f"aot miss: {state}"
+    assert state["builds"] == 0, f"aot miss built an entry: {state}"
+    assert not cache_files(cache_dir), "a launch wrote the AOT cache"
+
+    # The prebuild: the same calls under COMPILE_ONLY export every entry and
+    # launch nothing.
+    _, state = run_mode("1", cache_dir, cases, {"COMPILE_ONLY": "1"})
+    entries = state["builds"]
+    assert 0 < entries <= n, f"prebuild: {state}"
+    assert state["entries"] == 0, f"prebuild launched: {state}"
     built = cache_files(cache_dir)
     objects = {p[: -len(".o")] for p in built if p.endswith(".o")}
     sidecars = {p[: -len(".json")] for p in built if p.endswith(".json")}
@@ -190,20 +218,31 @@ def check_paths(cache_dir, cases):
     assert objects == sidecars, f"unpaired entries: {sorted(objects ^ sidecars)}"
     for p in sidecars:
         env = json.loads(Path(p + ".json").read_text())["env"]
-        assert env == {TEST_ENV: None}, f"{p}.json records {sorted(env)}"
+        assert TEST_ENV in env and env[TEST_ENV] is None, f"{p}.json: {env}"
 
     RESULTS["aot hit"], state = run_mode("1", cache_dir, cases)
-    expected = {"entries": entries, "jit": 0, "builds": 0, "traces": 0}
-    assert state == expected, f"aot hit traced or rebuilt: {state}"
+    expected = {"entries": entries, "jit": 0, "builds": 0, "traces": 0, "factories": 0}
+    assert state == expected, f"aot hit traced or built: {state}"
     assert cache_files(cache_dir) == built, "aot hit rewrote the AOT cache"
 
     RESULTS["aot verify"], state = run_mode("verify", cache_dir, cases)
     assert state["jit"] == 0 and state["builds"] == 0, f"aot verify: {state}"
     assert cache_files(cache_dir) == built, "aot verify rewrote the AOT cache"
 
-    rebuilt = {**expected, "builds": entries, "traces": entries}
+    # Another value of a declared variable selects other entries: none here.
+    _, state = run_mode("1", cache_dir, cases, {TEST_ENV: "1", **no_build})
+    assert state["jit"] == state["entries"] > 0, f"a declared variable hit: {state}"
+    assert cache_files(cache_dir) == built, "a miss rewrote the AOT cache"
+
+    # By default a launch builds the entries it misses, for the next process.
+    RESULTS["aot launch build"], state = run_mode(
+        "1", cache_dir, cases, {TEST_ENV: "1"}
+    )
+    assert state["builds"] == entries and state["jit"] == 0, f"launch build: {state}"
+    assert len(cache_files(cache_dir)) == 2 * len(built), "a launch built no entry"
     _, state = run_mode("1", cache_dir, cases, {TEST_ENV: "1"})
-    assert state == rebuilt, f"a variable the build read did not rebuild: {state}"
+    expected = {"entries": entries, "jit": 0, "builds": 0, "traces": 0, "factories": 0}
+    assert state == expected, f"what a launch built was not hit: {state}"
 
 
 def test_aot_cache():

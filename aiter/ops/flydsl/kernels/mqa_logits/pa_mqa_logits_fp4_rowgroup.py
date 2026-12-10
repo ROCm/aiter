@@ -52,7 +52,6 @@ import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, rocdl
-from flydsl.expr import math as fmath
 from flydsl.expr.primitive import range_constexpr
 from flydsl.expr.typing import Float4E2M1FN, Int32, T, as_ir_value
 
@@ -274,13 +273,17 @@ def _readlane(v, lane):
     return fx.Int32(rocdl.readlane(T.i32, fx.Int32(v), fx.Int32(lane)))
 
 
-def _relu2(x):
-    """2 relu(x) as x + |x|: one v_add_f32, the abs a source modifier (the 1/2
-    is in the head weights). Not asm: it reads the MFMA result, and only a
-    compiled op gets the MFMA -> VALU wait states. Its only consumers are the
-    asm FMAs, so there is nothing for it to be packed with."""
-    x = fx.Float32(x)
-    return x + fx.Float32(fmath.absf(x))
+def _relu(x):
+    """relu(x) as maximum(x, 0): one v_maximum3_f32 on gfx950. Not asm: it reads
+    the MFMA result, and only a compiled op gets the MFMA -> VALU wait states.
+
+    Not x + |x| (2 relu(x), abs as a free source modifier): newer LLVM pairs
+    those adds into v_pk_add_f32, which has no abs modifier, so every pair costs
+    two v_and_b32 and the packed op's extra MFMA -> VALU nops (+576 VALU,
+    +369 s_nop in this kernel; 9-22% slower at DSV4 decode shapes). gfx950 has
+    no packed f32 maximum, so this op stays one VALU per logit. The product
+    with the head weight is bitwise the same: 2x * (w / 2) == x * w."""
+    return fx.Float32(fx.Float32(x).maximumf(fx.Float32(0.0)))
 
 
 def _fma(a, b, c):
@@ -1044,9 +1047,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                                 w4.append((dw & fx.Int32(-65536)).bitcast(fx.Float32))
                         else:
                             w4 = fx.Vector(raw[mi]).bitcast(fx.Float32)
-                        # the 1/2 of relu as (x + |x|) / 2
-                        half = weight_scale * 0.5
-                        w_r.append([w4[e] * half for e in range(4)])
+                        w_r.append([w4[e] * weight_scale for e in range(4)])
                     w_lane.append(w_r)
 
                 # ---- each row's exclusive key bound, and the wave's walk ----
@@ -1156,7 +1157,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                         for mi in range_constexpr(m_tiles):
                             logit = fx.Vector(accs[r][mi].load())
                             for e in range_constexpr(4):
-                                t = _relu2(logit[e])
+                                t = _relu(logit[e])
                                 w = w_lane[r][mi][e]
                                 total = (
                                     _vop("v_mul_f32 $0, $1, $2", t, w)

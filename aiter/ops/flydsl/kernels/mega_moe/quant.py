@@ -3,6 +3,8 @@
 
 """FlyDSL 1x32 MXFP4/MXFP8 quantization with E8M0 scales."""
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -10,6 +12,10 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp, T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
+
+from ..quant_utils import emit_mx_e8m0_scale
 from ..tensor_shim import _run_compiled, buf_copy_atom, ptr_buf_tensor
 
 BLOCK = 64
@@ -18,6 +24,21 @@ GROUP = 32
 # fp32 bits of 1/max_pos for RoundUp ceil_pow2(amax/max_pos): fp4 max_pos=6, fp8 e4m3=448.
 _FP4_INV_MAX_POS_BITS = 0x3E2AAAAB
 _FP8_E4M3_INV_MAX_POS_BITS = 0x3B124925
+
+
+def pack_mx_fp4_words(act, e8m0):
+    """Pack f32 values (8 per i32 word) to FP4 E2M1 under the E8M0 scale ``e8m0``."""
+    dequant_scale = (e8m0 << fx.Int32(23)).bitcast(fx.Float32)
+    words = []
+    for word in range_constexpr(len(act) // 8):
+        packed = fx.Int32(0)
+        for pair in range_constexpr(4):
+            idx = word * 8 + pair * 2
+            packed = rocdl.cvt_scalef32_pk_fp4_f32(
+                T.i32, packed, act[idx], act[idx + 1], dequant_scale, pair
+            )
+        words.append(packed)
+    return words
 
 
 def _load_i32x4(buffer, index):
@@ -44,13 +65,11 @@ def emit_per_1x32_mx_fp8_group(in_buf, out_buf, scale_buf, group_id):
         for elem in range_constexpr(8):
             act.append(values[elem])
 
-    working = (
-        local_max * fx.Int32(_FP8_E4M3_INV_MAX_POS_BITS).bitcast(fx.Float32)
-    ).bitcast(fx.Int32)
-    mantissa = working & fx.Int32(0x7FFFFF)
-    biased_exp = (working >> fx.Int32(23)) & fx.Int32(0xFF)
-    e8m0 = (mantissa != fx.Int32(0)).select(biased_exp + fx.Int32(1), biased_exp)
-    e8m0 = (e8m0 > fx.Int32(255)).select(fx.Int32(255), e8m0)
+    e8m0 = fx.Int32(
+        emit_mx_e8m0_scale(
+            local_max, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP8_E4M3
+        )
+    )
     scale_buf[group_id] = e8m0.to(fx.Uint8)
 
     quant_scale = ((fx.Int32(254) - e8m0) << fx.Int32(23)).bitcast(fx.Float32)
@@ -84,30 +103,14 @@ def emit_per_1x32_mx_fp4_group(in_buf, out_buf, scale_buf, group_id):
         for elem in range_constexpr(8):
             act.append(values[elem])
 
-    working = (local_max * fx.Int32(_FP4_INV_MAX_POS_BITS).bitcast(fx.Float32)).bitcast(
-        fx.Int32
+    e8m0 = fx.Int32(
+        emit_mx_e8m0_scale(
+            local_max, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP4_E2M1
+        )
     )
-    mantissa = working & fx.Int32(0x7FFFFF)
-    biased_exp = (working >> fx.Int32(23)) & fx.Int32(0xFF)
-    e8m0 = (mantissa != fx.Int32(0)).select(biased_exp + fx.Int32(1), biased_exp)
-    e8m0 = (e8m0 > fx.Int32(255)).select(fx.Int32(255), e8m0)
     scale_buf[group_id] = e8m0.to(fx.Uint8)
 
-    dequant_scale = (e8m0 << fx.Int32(23)).bitcast(fx.Float32)
-    words = []
-    for word in range_constexpr(GROUP // 8):
-        packed = fx.Int32(0)
-        for pair in range_constexpr(4):
-            idx = word * 8 + pair * 2
-            packed = rocdl.cvt_scalef32_pk_fp4_f32(
-                T.i32,
-                packed,
-                act[idx],
-                act[idx + 1],
-                dequant_scale,
-                pair,
-            )
-        words.append(packed)
+    words = pack_mx_fp4_words(act, e8m0)
     _store_i32x4(out_buf, group_id, fx.Vector.from_elements(words, fx.Int32))
 
 
@@ -150,32 +153,46 @@ def build_per_1x32_mx_quant_module(n: int, quant_mode: str):
     return launch
 
 
-_LAUNCHER_CACHE = {}
+@aot_factory("mega_moe_mx_quant")
+@functools.cache
+def _quant_launcher(n: int, quant_mode: str):
+    return build_per_1x32_mx_quant_module(n, quant_mode)
 
 
 def _get_launcher(n: int, quant_mode: str):
-    key = (int(n), quant_mode)
-    launcher = _LAUNCHER_CACHE.get(key)
-    if launcher is None:
-        launcher = build_per_1x32_mx_quant_module(n, quant_mode)
-        _LAUNCHER_CACHE[key] = launcher
-    return launcher
+    """The launch handle of the 1x32 MX quant launcher (``_quant_launcher.lazy``):
+    pass it to ``_run_compiled`` or ``_preload_compiled``."""
+    return _quant_launcher.lazy(int(n), quant_mode)
 
 
-def per_1x32_mx_quant(x, quant_mode="fp4", stream=None):
-    """Quantize BF16 rows to MXFP4 or MXFP8 payloads with E8M0 scales."""
+def per_1x32_mx_quant(x, quant_mode="fp4", stream=None, out=None):
+    """Quantize BF16 rows to MXFP4 or MXFP8 payloads with E8M0 scales.
+
+    ``out``: contiguous (payload, scales) to write instead of allocating; the
+    FP4 payload is passed as uint8 bytes.
+    """
     assert x.dtype == torch.bfloat16, f"x must be bf16, got {x.dtype}"
     x = x.contiguous()
     m, n = x.shape
     assert n % GROUP == 0, f"n={n} must be divisible by {GROUP}"
     scale_n = n // GROUP
     if quant_mode == "fp4":
-        y = torch.empty((m, n // 2), dtype=torch.uint8, device=x.device)
+        y_shape, y_dtype = (m, n // 2), torch.uint8
     elif quant_mode == "fp8":
-        y = torch.empty((m, n), dtype=torch.float8_e4m3fn, device=x.device)
+        y_shape, y_dtype = (m, n), torch.float8_e4m3fn
     else:
         raise ValueError(f"quant_mode must be fp4|fp8, got {quant_mode!r}")
-    scale = torch.empty((m, scale_n), dtype=torch.uint8, device=x.device)
+    if out is None:
+        y = torch.empty(y_shape, dtype=y_dtype, device=x.device)
+        scale = torch.empty((m, scale_n), dtype=torch.uint8, device=x.device)
+    else:
+        y, scale = out
+        assert y.shape == y_shape and y.dtype == y_dtype and y.is_contiguous()
+        assert (
+            scale.shape == (m, scale_n)
+            and scale.dtype == torch.uint8
+            and scale.is_contiguous()
+        )
     grid_blocks = (m * scale_n + BLOCK - 1) // BLOCK
     fx_stream = fx.Stream(
         stream if stream is not None else torch.cuda.current_stream().cuda_stream
