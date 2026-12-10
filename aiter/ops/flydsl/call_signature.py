@@ -226,8 +226,11 @@ def _tensor_spec(tensor, token=None) -> TensorSpec:
     attrs = ()
     extra = getattr(tensor, "__dict__", None)
     if extra:
+        # (By name: as a signature read back from its file has them.)
         attrs = tuple(
-            (name, spec_of(extra[name])) for name in TENSOR_ATTRS if name in extra
+            (name, spec_of(extra[name]))
+            for name in sorted(TENSOR_ATTRS)
+            if name in extra
         )
     return _tensor_spec_of(
         shape,
@@ -248,15 +251,17 @@ def _tensor_spec_of(
 ) -> TensorSpec:
     # Innermost first: a dimension is dense if its stride is the extent of
     # those inside it, which then holds for any size of the token dimension.
-    # A dimension of size 1 has no stride of its own (a tensor of one token
-    # is any layout of it): it is taken outermost.
+    # A dimension of size 1 has no stride of its own: it is taken outermost.
+    # Not the token dimension, whose size is the call's: a call of one token
+    # makes the signature a call of five does.
+    fixed_one = [shape[d] == 1 and d != dim for d in range(len(shape))]
     order = sorted(
-        range(len(shape)), key=lambda d: (shape[d] == 1, stride[d], shape[d], -d)
+        range(len(shape)), key=lambda d: (fixed_one[d], stride[d], shape[d], -d)
     )
     strides = [None] * len(shape)
     extent = 1
     for d in order:
-        if shape[d] == 1:
+        if fixed_one[d]:
             continue
         strides[d] = None if stride[d] == extent else stride[d]
         extent = stride[d] * shape[d]
@@ -382,7 +387,7 @@ def from_json(data):
             device=t["device"],
             token_dim=t["token_dim"],
             align=int(t["align"]),
-            attrs=tuple((k, from_json(v)) for k, v in t["attrs"].items()),
+            attrs=tuple(sorted((k, from_json(v)) for k, v in t["attrs"].items())),
             token_pad=int(t["token_pad"]),
             lead=int(t["lead"]),
         )
@@ -470,10 +475,6 @@ class Binder:
             for p in params
             if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
         )
-        # ``*args`` / ``**kwargs`` of the entry itself are no named parameter.
-        self.variadic = tuple(
-            p.name for p in params if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
-        )
         self.defaults = {p.name: p.default for p in params if p.default is not p.empty}
 
     def bind(self, args, kwargs) -> dict:
@@ -509,6 +510,7 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
             )
             break
     stand_ins, normalize = dict(entry.stand_ins), dict(entry.normalize)
+    declared_pads = dict(entry.pads)
     args = []
     for arg, value in bound.items():
         if arg in entry.opaque_when_set and _is_set(value):
@@ -528,7 +530,12 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
             shape, lead = value.shape, 1
             if arg in flat and len(shape) > 2 and value.is_contiguous():
                 shape, lead = _flat(shape), len(shape) - 1
-            dim, pad = token_dim(shape, m, arg in tokens)
+            if arg in declared_pads:
+                # The entry says how its callers pad it: nothing to guess.
+                pad = declared_pads[arg]
+                dim = 0 if shape[0] == -(-m // pad) * pad else None
+            else:
+                dim, pad = token_dim(shape, m, arg in tokens)
             if dim is not None:
                 token = (dim, pad, lead)
         args.append((arg, spec_of(value, token)))
@@ -559,9 +566,13 @@ def _same_tensor(known: TensorSpec, spec: TensorSpec, m: int) -> bool:
     if known == spec:
         return True
     blank = dict(shape=(), strides=(), order=(), token_dim=None, token_pad=1)
-    return dataclasses.replace(known, **blank) == dataclasses.replace(
-        spec, **blank
-    ) and layout(known, m) == layout(spec, m)
+    if dataclasses.replace(known, **blank) != dataclasses.replace(spec, **blank):
+        return False
+    (shape, strides), (other, other_strides) = layout(known, m), layout(spec, m)
+    # (The stride of a dimension of size 1 is no part of a layout.)
+    return shape == other and all(
+        a == b or size == 1 for a, b, size in zip(strides, other_strides, shape)
+    )
 
 
 def covers(known: CallSignature, signature: CallSignature) -> bool:

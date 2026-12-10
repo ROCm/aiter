@@ -34,6 +34,7 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from ..utility.unsupported import UnsupportedRuntime
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -2419,7 +2420,7 @@ def _abpreshuffle_config_from_bpreshuffle(m: int, n: int, k: int, w_scale) -> di
             f"generic bpreshuffle winner '{borrowed['kernelName']}'."
         )
         return borrowed
-    raise RuntimeError(
+    raise UnsupportedRuntime(
         f"gemm_a8w8_blockscale_abpreshuffle: no FlyDSL config for M={m}, N={n}, K={k}"
     )
 
@@ -2439,7 +2440,12 @@ def gemm_a8w8_blockscale_abpreshuffle_fake(
 
 
 @torch_compile_guard(gen_fake=gemm_a8w8_blockscale_abpreshuffle_fake)
-@replayed_entry("gemm_a8w8_blockscale_abpreshuffle", tokens=("x_scale", "XQ", "out"))
+# (shuffle_mxfp8fp4_a packs adjacent row pairs: XQ has M rounded up to 2 rows.)
+@replayed_entry(
+    "gemm_a8w8_blockscale_abpreshuffle",
+    tokens=("x_scale", "XQ", "out"),
+    pads=(("XQ", 2),),
+)
 def gemm_a8w8_blockscale_abpreshuffle(
     XQ: Tensor,
     WQ: Tensor,

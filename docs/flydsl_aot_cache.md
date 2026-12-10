@@ -294,7 +294,7 @@ mask or wire are the call's own.
 
 - **The signature** (`call_signature.py`) is every parameter of the entry,
   by name, defaults applied, but the token count M; and the device (arch,
-  CU count, name), the EP world size and the token bound of a replay. Every
+  CU count, name) and the token bound of a replay. Every
   parameter is in it, so one added to an entry later is too. What a
   parameter's *value* may be is a closed set, each kind written as JSON and
   remade by its own code (no pickle, no reflection): None, bool, str, int,
@@ -358,7 +358,8 @@ mask or wire are the call's own.
   ```
 
   `warm_up_calls` runs each function as far as its first entry and no
-  further (the entry's wrapper hands the call over instead of making it:
+  further, so each entry call of a model is named on its own (a function
+  that makes two is warmed up for the first) (the entry's wrapper hands the call over instead of making it:
   nothing launches, the tensors need no data), and replays the signatures
   that have no valid stamp in **one** process, which imports torch and
   aiter once. It returns `[(signature, outcome)]`.
@@ -461,7 +462,9 @@ mask or wire are the call's own.
   imported, or a variable none of them names, invalidates nothing.
   *Trade-offs.* The sources are those imported, a superset of those the
   call ran (`import aiter` imports most ops): never too few, sometimes too
-  many. A version or git hash instead would miss uncommitted edits of an
+  many. A failure is recorded with the same dependencies (`.failed`), and
+  is tried again once a source or a table of those changed, besides the
+  retries of a module's warm-up. A version or git hash instead would miss uncommitted edits of an
   editable install; a hand-kept list per entry would go stale silently,
   which shows as kernels built at launches. A variable read through a name
   that is no literal in the sources is not seen (`sources.COMMON_ENV` and
@@ -479,15 +482,17 @@ mask or wire are the call's own.
   aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]`) builds the kernels
   of every tuned GEMM row of the device in one replay per table beforehand,
   by the rows (`aiter.aot.flydsl.gemm`).
-- **A build at a launch is never silent.** A kernel that is still built
+- **A build at a launch is named.** A kernel that is still built
   at a launch *inside a warmed-up call* is one its replay did not build: a
   WARNING names it once, with the signature and where it was launched from
   (strict mode raises instead). One built *under no warmed-up call* (a
   launch beneath no entry, or an entry whose warm-up was skipped or failed)
   is named by a WARNING at its first build, with where it was launched
   from: the AOT cache's own "built ... at a launch" line for its caches, a
-  "JIT compile of ..." line for a kernel that goes through none. With the
-  warm-up switched off there is nothing to say.
+  "JIT compile of ..." line for a kernel that goes through none (from the
+  process's first entry call on, when FlyDSL is watched; a mere trace,
+  which every process makes of such a kernel, is not reported outside a
+  warmed-up call). With the warm-up switched off there is nothing to say.
 - **Not replayed**: a call under `torch.compile` tracing (the eager call
   beneath its guard is), a call whose signature holds a value outside the
   closed set (a process group, a closure with no stand-in), a call with the
@@ -506,10 +511,15 @@ mask or wire are the call's own.
   `_fused_moe_impl` where a caller enters at `fused_moe_` or `fhmoe_`
   directly; the public `flydsl_*` kernel functions called directly (§7).
 - **Strict mode.** `AITER_FLYDSL_AOT_STRICT=1`: inside an entry call whose
-  warm-up is done (not one switched off, skipped or failed), an AOT cache
-  miss at a launch, or a FlyDSL trace or compile on the JIT path, raises
-  `StrictCompileError` with the kernel and the whole signature
-  (`call_warm_up.violations()` lists them, also where a caller caught it).
+  warm-up is done, an AOT cache miss at a launch, or a FlyDSL trace or
+  compile on the JIT path, raises `StrictCompileError` with the kernel and
+  the whole signature (`call_warm_up.violations()` lists them, also where a
+  caller caught it); so does a build inside a call whose replay *failed*.
+  A call whose warm-up is switched off or skipped (an unreplayable
+  argument, a read-only cache directory) is held to nothing, and neither is
+  a launch beneath no entry or in another thread than the entry call's: a
+  job that runs strict as a gate also checks that its calls were stamped,
+  as the gate test does.
   For validation and CI: `tests/test_flydsl_strict_gate.py` runs
   representative GEMM and fused-MoE callers on a device under it (`pytest
   -m flydsl_strict_gate tests`).

@@ -187,11 +187,6 @@ def assert_targets_covered(
         )
 
 
-# Switches under which an entry records or tunes the shapes it is called
-# with (``tuned_gemm.save_shapes``, ``fused_moe``'s online tuner).
-_TUNING_SWITCHES = ("AITER_TUNE_GEMM", "AITER_ONLINE_TUNE")
-
-
 def replay_env(arch: str, workers: int | None = None) -> dict[str, str]:
     """Environment of a process that replays the runtime for ``arch``. aiter
     fixes some arch-dependent values at import (e.g. ``dtypes.fp8``), so the
@@ -204,7 +199,7 @@ def replay_env(arch: str, workers: int | None = None) -> dict[str, str]:
     # A replay calls the runtime's entries at every token count: it must
     # not act as the tuning run its parent may be (which records each shape
     # it meets, or tunes one it has no row for).
-    for name in _TUNING_SWITCHES:
+    for name in aot_env.TUNING_SWITCHES:
         env.pop(name, None)
     env.update(
         GPU_ARCHS=arch,

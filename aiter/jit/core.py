@@ -877,11 +877,14 @@ class AITER_CONFIG:
         mp_lock(lock_path, write_config)
         return new_file_path
 
-    # While a dict (a FlyDSL call replay sets one): what get_config_file was
-    # asked for and answered, {(env_name, default_file, tuned_file_name):
-    # the file}. The replay's stamp holds these tables' contents, so no list
-    # of the tables an op reads has to be kept beside the op.
-    reads = None
+    # In a FlyDSL replay process (a dict from its import on): what
+    # get_config_file was asked for and answered since the process began,
+    # {(env_name, default_file, tuned_file_name): the file}. A call replay's
+    # stamp holds these tables' contents, so no list of the tables an op
+    # reads has to be kept beside the op. Never reset: the lookups above
+    # this keep what they loaded for the process, so a table is asked for
+    # once however many calls read it.
+    reads = {} if os.environ.get("AITER_AOT_REPLAY") == "1" else None
 
     def get_config_file(self, env_name, default_file, tuned_file_name):
         config_file = self._get_config_file(env_name, default_file, tuned_file_name)

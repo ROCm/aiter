@@ -35,15 +35,16 @@ from a shell.
 A call of a GEMM or fused-MoE entry and a MegaMoE instance are warmed up by
 their call signature instead (``call_warm_up.py``): the first launch of a
 process that finds no entry inside a call with a signature replays that call
-(``aiter.aot.flydsl.call_replay``) at every token count, through
-:func:`_run_once` and :func:`_replay` as the modules here are. No build
+(``aiter.aot.flydsl.call_replay``) at every token count, with the locks
+and stamps of its own signature (:func:`stamp_lock`, :func:`replay_slot`,
+:func:`run_replay`, :func:`stamp_replay`), not those of a cache directory. No build
 prebuilds the tuned GEMM or MoE tables or the MegaMoE profiles either,
 unless ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1``, ``AITER_FLYDSL_AOT_PREBUILD_MOE=1``
 or ``AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`` asks for it
 (``aiter/aot/flydsl/common.py``). ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``
 turns the GEMM and MoE calls' warm-up off, and leaves the modules' and
 MegaMoE's on. Such a replay takes few workers, half of the CPUs and at most
-64 (``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count): it runs beside
+32 (``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count): it runs beside
 a process that serves.
 
 :func:`warm_up_tuned_tables` builds the kernels of every tuned row of the
@@ -253,6 +254,9 @@ _NOT_HOST_ENV = (
     "MASTER_ADDR",
     "MASTER_PORT",
     "TORCHELASTIC_",
+    # What a replay does not inherit (it would record or tune every token
+    # count it replays): no part of what a replay ran under.
+    *aot_env.TUNING_SWITCHES,
 )
 
 
@@ -315,10 +319,11 @@ def _stamp_env() -> list:
 #            the call itself names, each with its hash
 #
 # A stamp is taken for a warm-up only while all of them still are what they
-# were (:func:`deps_changed`). One whose sources or tables changed is stale
-# for good and removed; one whose variables have other values is another
-# environment's (a rank with a variable of its own, a second deployment on
-# the same directory) and stays beside this one's. Nothing is listed by hand: an edit to a file
+# were (:func:`deps_changed`). One whose tables changed is stale for good
+# and removed; one whose variables or sources are others is another
+# environment's (a rank with a variable of its own, a second deployment or
+# another aiter on the same directory) and stays beside this one's, up to
+# ``_MAX_DEP_STAMPS`` of them. Nothing is listed by hand: an edit to a file
 # the replay never imported leaves the stamp, and a table an op starts to
 # read is in the next stamp. Not seen: a variable read through a name that
 # is no literal in the sources (``COMMON_ENV`` and the AOT caches' declared
@@ -447,16 +452,24 @@ def valid_stamp(stamp: Path) -> Path | None:
         changed = deps_changed(deps) if deps is not None else ("sources", "unreadable")
         if changed is None:
             return each
-        if changed[0] != "env":
+        if changed[0] == "tables":
+            # A table is the cache directory's users' alike: stale for all.
             logger.info(f"FlyDSL AOT warm-up: {each.name} is stale ({changed[1]})")
             with contextlib.suppress(OSError):
                 each.unlink()
         else:
+            # Other variables, or other sources (another aiter on the same
+            # cache directory, during an upgrade): theirs, left to them.
             logger.debug(
                 f"FlyDSL AOT warm-up: {each.name} is another environment's "
                 f"({changed[1]})"
             )
     return None
+
+
+# The stamps of one call replay that are kept: those of the environments
+# and aiter versions that share a cache directory, the oldest dropped.
+_MAX_DEP_STAMPS = 8
 
 
 def read_deps(stamp: Path) -> dict | None:
@@ -934,9 +947,21 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
     failed = stamp.with_suffix(".failed")
     try:
         at = failed.stat().st_mtime
-        reason = failed.read_text().strip()
+        reason, _, recorded = failed.read_text().strip().partition("\n")
     except OSError:
         return None
+    if recorded:
+        # A call replay's failure, with what it depended on: one of a source
+        # or a table that changed since is no failure of what is there now.
+        try:
+            changed = deps_changed(json.loads(recorded))
+        except ValueError:
+            changed = None
+        if changed is not None and changed[0] != "env":
+            logger.info(f"FlyDSL AOT warm-up: {failed.name} is stale ({changed[1]})")
+            with contextlib.suppress(OSError):
+                failed.unlink()
+            return None
     retry, tries = env_number(_RETRY_ENV, _DEFAULT_RETRY, minimum=0), _tries(failed)
     another_rank_s = since is not None and at >= since - 1  # mtime granularity
     if tries < _MAX_TRIES and time.time() - at >= retry and not another_rank_s:
@@ -1032,7 +1057,9 @@ def stamp_replay(
         reason = (
             f"{_tries(failed) + 1} {what}: exit {code} after {took:.1f} s, see {log}"
         )
-        failed.write_text(reason + "\n")
+        # (With what a call replay depended on: ``_stamped`` runs it again
+        # once a source or a table of those changed.)
+        failed.write_text(reason + "\n" + (json.dumps(deps) + "\n" if deps else ""))
         logger.warning(f"FlyDSL AOT warm-up failed: {reason}")
         return FAILED
     if deps is None:
@@ -1043,6 +1070,12 @@ def stamp_replay(
     tmp = stamp.with_suffix(f".tmp{os.getpid()}.{threading.get_ident()}")
     tmp.write_text(text)
     os.replace(tmp, stamp)
+    if deps is not None:
+        others = [p for p in dep_stamps(stamp.with_suffix("").with_suffix(".done"))]
+        others.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0)
+        for old in others[:-_MAX_DEP_STAMPS]:
+            with contextlib.suppress(OSError):
+                old.unlink()
     failed.unlink(missing_ok=True)  # of an earlier try
     logger.info(f"FlyDSL AOT warm-up of {what}: {took:.1f} s")
     return WARMED_UP

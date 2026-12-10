@@ -569,11 +569,16 @@ def replay(signature, arch: str, cu_num: int) -> tuple:
     importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
     _SIG, _ARCH, _CU, _ENTRY = signature, arch, cu_num, entry
-    _READS.clear()
-    _SOURCES.clear()
-    AITER_CONFIGS.reads = {}  # inherited by the workers, each adding its own
+    # What this process read and imported so far stays (also for an earlier
+    # signature of the batch): the lookups keep a table they loaded, so a
+    # later signature that reads it asks for no file again. A signature's
+    # stamp may hold a table or a source another one of its batch used:
+    # more than it needs, never less.
+    if AITER_CONFIGS.reads is None:
+        AITER_CONFIGS.reads = {}
     started = _STARTED[0] = time.time()
     print(f"[aiter] FlyDSL call replay {arch} cu_num={cu_num}: {signature.describe()}")
+    ok = False
     try:
         if entry.prepare:
             _resolve(entry.prepare)(arch, cu_num)
@@ -581,9 +586,8 @@ def replay(signature, arch: str, cu_num: int) -> tuple:
         # collect this process's heap again before it forks (half a second).
         with _lean_fork_parent("fork"):
             ok = _replay(signature, entry)
-        _note_deps()
     finally:
-        AITER_CONFIGS.reads = None
+        _note_deps()
     # The files the call itself names (a metadata config).
     named = [
         spec

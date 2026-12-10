@@ -141,6 +141,10 @@ class Entry:
     all their dimensions but the last (``[..., K]`` activations a GEMM
     flattens). ``maybe_tokens``: those that have a token dimension when they
     have M rows (an activation scale per token, or a per-tensor one).
+    ``pads``: (parameter, rows) pairs: a ``tokens`` parameter the callers
+    pad to whole blocks of that many rows (M rounded up to it), where the
+    entry knows the block; one it does not declare is read off the call
+    (``call_signature.token_dim``), which a single call may leave open.
     ``normalize``: (parameter, value) pairs the signature holds that value
     for (a MegaMoE instance's rank: the kernels take the rank at launch).
     ``stand_ins``: (parameter, ``module:function``) pairs: a hook of the
@@ -172,6 +176,7 @@ class Entry:
     tokens: tuple = ()
     flat: tuple = ()
     maybe_tokens: tuple = ()
+    pads: tuple = ()
     normalize: tuple = ()
     stand_ins: tuple = ()
     opaque_when_set: tuple = ()
@@ -188,6 +193,7 @@ class Entry:
             *self.tokens,
             *self.flat,
             *self.maybe_tokens,
+            *(k for k, _ in self.pads),
             *(k for k, _ in self.normalize),
             *(k for k, _ in self.stand_ins),
             *self.opaque_when_set,
@@ -245,6 +251,12 @@ def _declare(name: str, fn, kind: str, declared: dict) -> Entry:
         )
     if kind == "call" and not entry.tokens:
         raise TypeError(f"the entry {name!r} declares no token parameter")
+    unpadded = [p for p, _ in entry.pads if p not in entry.tokens]
+    if unpadded:
+        raise TypeError(
+            f"the entry {name!r} declares the padding of {', '.join(unpadded)}, "
+            f"which it declares no token parameter"
+        )
     known = ENTRIES.get(name)
     if known is not None and (known.module, known.qualname) != (
         entry.module,
@@ -385,6 +397,17 @@ def launch_origin(skip: int = 1) -> str:
     return "unknown"
 
 
+def _warm_up_failed() -> bool:
+    """Whether an entry call this thread is inside of had a replay that
+    failed."""
+    frame = _local.call
+    while frame is not None:
+        if frame[4] is _FAILED:
+            return True
+        frame = frame[0]
+    return False
+
+
 def unwarmed_note() -> str | None:
     """For the log of a build at a launch that is part of no warmed-up
     call: where it stands to the entries and where it was launched from.
@@ -429,10 +452,19 @@ def check_launch(
     every process makes of a kernel that goes through no AOT cache) is
     named by a WARNING once a kernel, with where it was launched from,
     unless the warm-up is off; the AOT cache says so itself for its own
-    builds (``report=False`` there)."""
+    builds (it passes ``build=False`` and adds :func:`unwarmed_note` to
+    its own line)."""
     if _local.checking or _local.busy:
         return
     signature = warm_up_launch(settle)
+    if signature is None and strict() and _warm_up_failed():
+        # Strict mode holds a call to "nothing is built at a launch": a
+        # replay that failed leaves its kernels to the launches.
+        _violations.append((kernel, None))
+        raise StrictCompileError(
+            f"FlyDSL {what} {kernel} at a launch inside an entry call whose "
+            f"warm-up failed (see the warning of that warm-up for its log)"
+        )
     if signature is not None and strict():
         _violations.append((kernel, signature))
         raise StrictCompileError(
@@ -443,10 +475,18 @@ def check_launch(
         return
     if signature is not None:
         _reported.add((kernel, False))
+        # (A trace is of a kernel that goes through no AOT cache: every
+        # process traces it, whatever a replay built.)
+        why = (
+            "did not build it"
+            if build or "miss" in what
+            else "cannot spare a process the trace of a kernel that goes "
+            "through no AOT cache"
+        )
         logger.warning(
             f"FlyDSL {what} {kernel} at a launch: the warm-up of "
-            f"{signature.describe()} did not build it "
-            f"(launched from {launch_origin(2)}). Later builds of it are not "
+            f"{signature.describe()} {why} "
+            f"(launched from {launch_origin(2)}). Later ones of it are not "
             f"logged; {STRICT_ENV}=1 raises instead."
         )
     elif build:
@@ -957,7 +997,9 @@ def warm_up_calls(calls) -> list:
     """Warm up, before serving, every entry call of ``calls`` (as
     :func:`signatures_of` takes them) for the current GPU: the signatures
     without a valid stamp are replayed by one process, which a server
-    waits for here instead of at a request. The tensors of a call need no
+    waits for here instead of at a request. Of a function that makes
+    several entry calls, the first is warmed up (the function returns
+    there): name each entry call of a model. The tensors of a call need no
     data and may have any token count (``torch.empty``): only their shape,
     dtype, layout and attributes are read. Returns [(signature, what its
     warm-up came to)] (``aot_warm_up``'s outcomes; ``OFF`` where the
@@ -1034,24 +1076,19 @@ def _device_info_cached(index: int) -> tuple:
 
 
 def _device_info() -> tuple:
-    """The device the call runs on, as the replay needs it: arch, CU count,
-    name (the tuned combine table is keyed on it) and the EP world size."""
-    info = []
+    """The device the call runs on, as the replay needs it: arch, CU count
+    and name (the tuned combine table is keyed on it). (Not the size of the
+    job: a replay process has no process group, so no kernel it builds is
+    picked by one; an entry that takes the world size takes it as an
+    argument.)"""
     try:
         import torch
 
         if torch.cuda.is_available():
-            info.extend(_device_info_cached(torch.cuda.current_device()))
+            return _device_info_cached(torch.cuda.current_device())
     except Exception:  # noqa: BLE001  no device: the warm-up is skipped
         pass
-    try:
-        import torch.distributed as dist
-
-        if dist.is_available() and dist.is_initialized():
-            info.append(("world_size", int(dist.get_world_size())))
-    except Exception:  # noqa: BLE001
-        pass
-    return tuple(info)
+    return ()
 
 
 # --- An entry call -----------------------------------------------------------
@@ -1073,6 +1110,23 @@ _ACTIVE = None
 _FAST = False
 _slow_lock = threading.Lock()
 _slow_users = [0]
+
+
+def _unlock_in_child() -> None:
+    """A fork while another thread holds one of this module's locks copies
+    it held, and the thread that would release it is not in the child."""
+    global _slow_lock, _watch_lock, _ACTIVE, _FAST
+    _slow_lock, _watch_lock = threading.Lock(), threading.Lock()
+    _slow_users[0] = 0
+    _local.collecting = None
+    # (A fork in the middle of the first entry call: the child reads the
+    # switches, and watches FlyDSL, at its own first entry call.)
+    if _watch["state"] != "on":
+        _watch.update(state=None, originals=[])
+        _ACTIVE, _FAST = None, False
+
+
+os.register_at_fork(after_in_child=_unlock_in_child)
 
 
 def _activate() -> bool:
@@ -1107,6 +1161,34 @@ def reconfigure() -> None:
         _ACTIVE, _FAST = None, False
 
 
+# The signatures of one entry a process replays at its launches, at most:
+# a model has some tens (its layers' shapes). Far more are one caller whose
+# signature follows something it should not (a tensor with a token
+# dimension the entry does not declare: a signature a token count), each of
+# which would stall a request for a replay.
+_MAX_SIGNATURES = 256
+_signatures_of_entry: dict = {}
+
+
+def _may_replay(entry: Entry, signature: CallSignature) -> bool:
+    seen = _signatures_of_entry.setdefault(entry.name, set())
+    if len(seen) < _MAX_SIGNATURES:
+        seen.add(signature.digest())
+        return True
+    if signature.digest() in seen:
+        return True
+    if entry.name not in _reported_unreplayable:
+        _reported_unreplayable.add(entry.name)
+        logger.warning(
+            f"FlyDSL AOT warm-up: this process met {_MAX_SIGNATURES} call "
+            f"signatures of {entry.name}; further ones are not warmed up "
+            f"(their launches build what they miss). A parameter of it may "
+            f"follow the token count without being declared one "
+            f"(replayed_entry(tokens=...)): {signature.describe()}"
+        )
+    return False
+
+
 def _settle_call(site: tuple, args: tuple, kwargs: dict):
     """What the warm-up of the entry call (``site``: the Entry and its
     binder) comes to: its settled signature (its own, or the one whose
@@ -1128,6 +1210,8 @@ def _settle_call(site: tuple, args: tuple, kwargs: dict):
         logger.debug(
             f"FlyDSL AOT warm-up: no signature of a {entry.name} call: {error}"
         )
+        return _NOT_WARMED_UP
+    if _known(signature) is None and not _may_replay(entry, signature):
         return _NOT_WARMED_UP
     outcome = warm_up_signatures([signature])[0]
     if outcome == aot_warm_up.FAILED:

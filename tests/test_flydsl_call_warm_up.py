@@ -175,6 +175,27 @@ def test_a_signature_is_every_argument_but_the_token_count(entry):
     assert per_token.key() != _sig(**_call(5, scale=torch.empty(1))).key()
     # The token bound a replay goes up to is part of it.
     assert _sig(max_m=64, **_call(5)).digest() != base.digest()
+    # A call of one token (a decode step, often a process's first call) is
+    # the signature of a call of many: the token dimension is no dimension
+    # of size 1, whatever its size in the call that was captured.
+    for extra in (
+        {},
+        {"scale": torch.empty(1, 1)},
+        {"x": torch.empty(1, 128, dtype=torch.bfloat16)[:, :64]},
+    ):
+        one = _sig(**_call(1, **extra))
+        many = {k: v for k, v in extra.items()}
+        if "scale" in many:
+            many["scale"] = torch.empty(7, 1)
+        if "x" in many:
+            many["x"] = torch.empty(7, 128, dtype=torch.bfloat16)[:, :64]
+        seven = _sig(**_call(7, **many))
+        assert one.digest() == seven.digest(), extra
+        assert cs.covers(one, seven) and cs.covers(seven, one), extra
+    # The stride of a dimension of size 1 is no part of a layout.
+    w = torch.empty(8, 1, 64, dtype=torch.float8_e4m3fn)
+    odd = w.as_strided(w.shape, (64, 7, 1))
+    assert cs.covers(_sig(**_call(5, w=w)), _sig(**_call(5, w=odd)))
 
 
 def test_a_signature_holds_nothing_that_changes_from_call_to_call(entry):
@@ -228,6 +249,11 @@ def test_a_signature_is_json_and_reads_back_the_same(entry):
     assert "pickle" not in text and "\\u0080" not in text
     read = _round_trip(signature)
     assert read == signature and read.key() == signature.key()
+    assert cs.covers(read, signature) and cs.covers(signature, read)
+    assert [k for k, _ in dict(read.args)["w"].attrs] == [
+        "aiter_shuffle_layout",
+        "is_shuffled",
+    ]
     assert read.digest() == signature.digest()
     # A file of another format is refused, not guessed at.
     with pytest.raises(ValueError):
@@ -338,6 +364,13 @@ def test_token_rows_padded_to_whole_blocks_follow_the_token_count(entry):
     assert dict(exact.args)["ids"].token_pad == 1
     padded = _sig(**call(8, 32))
     assert not cs.covers(exact, padded) and cs.covers(padded, _sig(**call(32, 32)))
+    # An entry that knows the block declares it: nothing is left open.
+    _declare(_plain, pads=(("ids", 32),))
+    exact, padded = _sig(**call(32, 32)), _sig(**call(8, 32))
+    assert dict(exact.args)["ids"].token_pad == 32
+    assert exact.digest() == padded.digest() == _sig(**call(1, 32)).digest()
+    with pytest.raises(TypeError, match="padding of w"):
+        _declare(_plain, pads=(("w", 2),))
 
 
 def test_a_flat_token_argument_has_its_tokens_in_every_leading_dimension(entry):
@@ -1254,10 +1287,19 @@ def test_a_stamp_holds_while_what_its_replay_depended_on_does(
     assert cw.warm_up_call(signature) == aot_warm_up.ALREADY_WARMED_UP
     assert again() == aot_warm_up.ALREADY_WARMED_UP
     assert len(replay_env.commands) == 3
-    # A source that changed leaves every stamp stale.
+    # A source that changed (an update of aiter) leaves no stamp valid; the
+    # old ones are another aiter's, which may still use the directory.
     replay_env.source_digest = "edited"
     assert again() == aot_warm_up.WARMED_UP
-    assert len(replay_env.commands) == 4 and len(stamps()) == 1
+    assert again() == aot_warm_up.ALREADY_WARMED_UP
+    assert len(replay_env.commands) == 4 and len(stamps()) == 3
+    replay_env.source_digest = "as-imported"
+    assert again() == aot_warm_up.ALREADY_WARMED_UP
+    # They do not pile up without end.
+    for n in range(aot_warm_up._MAX_DEP_STAMPS + 3):
+        replay_env.source_digest = f"edit {n}"
+        assert again() == aot_warm_up.WARMED_UP
+    assert len(stamps()) == aot_warm_up._MAX_DEP_STAMPS
 
 
 def test_what_a_replay_depended_on_is_what_it_imported_and_read(monkeypatch, tmp_path):
@@ -1292,8 +1334,14 @@ def test_what_a_replay_depended_on_is_what_it_imported_and_read(monkeypatch, tmp
         "RANK",
         aot_env.STRICT,
         aot_env.WARM_UP,
+        # What a replay does not inherit is no part of what it ran under.
+        *aot_env.TUNING_SWITCHES,
     ):
         assert name not in deps["env"], name
+    from aiter.aot.flydsl.common import replay_env as env_of
+
+    monkeypatch.setenv("AITER_TUNE_GEMM", "1")
+    assert not set(aot_env.TUNING_SWITCHES) & set(env_of("gfx950"))
     assert [t.get("config", t.get("path")) for t in deps["tables"]] == [
         list(config),
         str(named),
@@ -1316,6 +1364,60 @@ def test_a_failed_replay_is_not_stamped_and_not_run_again_at_once(replay_env):
     replay_env.returncode = 0
     assert cw.warm_up_call(signature) == aot_warm_up.FAILED
     assert len(replay_env.commands) == 1
+    # A failure is one of the sources and tables its replay ran on: once
+    # one of them changed (a fix), the replay is run again.
+    replay_env.new_process()
+    replay_env.table.write_text("a,b\n1,9\n")
+    assert cw.warm_up_call(signature) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 2
+
+
+def test_strict_mode_raises_at_a_build_after_a_warm_up_that_failed(entry, monkeypatch):
+    """Strict mode holds a call to "nothing is built at a launch": a replay
+    that failed leaves the call's kernels to its launches, which is what
+    strict mode is there to find. A call whose warm-up is off or skipped is
+    held to nothing."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    monkeypatch.setenv(cw.STRICT_ENV, "1")
+    args = (torch.empty(4, 64), torch.empty(8, 8), torch.empty(4, 4))
+    call = _declare(lambda x, w, ids: cw.check_launch("kernel_a", "AOT cache miss of"))
+    entry.outcome = aot_warm_up.FAILED
+    with pytest.raises(cw.StrictCompileError, match="warm-up failed"):
+        call(*args)
+    assert cw.violations() == [("kernel_a", None)]
+    for outcome in (aot_warm_up.SKIPPED, aot_warm_up.NO_JOB):
+        entry.outcome = outcome
+        call(*args)
+    assert len(cw.violations()) == 1
+
+
+def test_a_caller_with_a_signature_at_every_call_is_not_replayed_without_end(
+    entry, monkeypatch, logged
+):
+    """A parameter that follows the token count without being declared a
+    token parameter makes a signature of every call: after some, the
+    process stops replaying that entry and says which call."""
+    monkeypatch.setattr(cw, "_MAX_SIGNATURES", 3)
+    monkeypatch.setattr(cw, "_signatures_of_entry", {})
+    monkeypatch.setattr(cw, "_reported_unreplayable", set())
+    call = _declare(lambda x, w, ids, parts=None: cw.warm_up_launch())
+    w = torch.empty(8, 8)
+
+    def at(m):  # ``parts`` holds a per-token tensor the entry cannot blank
+        return call(torch.empty(m, 8), w, torch.empty(m, 2), parts=[torch.empty(m)])
+
+    assert [at(m) is not None for m in (1, 2, 3, 4, 5, 2)] == [
+        True,
+        True,
+        True,
+        False,
+        False,
+        True,
+    ]
+    assert len(entry) == 4
+    [warning] = _warnings(logged)
+    assert "3 call signatures" in warning and "parts=" in warning
 
 
 def test_no_device_is_a_quiet_skip(replay_env, monkeypatch, logged):
@@ -1901,6 +2003,46 @@ _CASES = pathlib.Path(__file__).with_name("flydsl_call_warm_up_cases.py")
 _GLUON_MISMATCH = "AMDWMMALayout.__init__() got an unexpected keyword argument"
 
 
+def test_signatures_of_one_table_replayed_together_each_hold_the_table(tmp_path):
+    """A real replay process for two signatures that read the same tuned
+    table (a server's ``warm_up_calls``): the table's lookups keep what
+    they loaded for the process, and the second signature still holds the
+    table in its stamp, starts from its tuned token counts, and builds what
+    it builds replayed alone."""
+    pytest.importorskip("aiter.fused_moe")
+    env = _replay_process(tmp_path)
+    env["AITER_FLYDSL_AOT_WARM_UP_MAX_M"] = "4096"
+    specs = []
+    for case, m0 in (("gemm_a16w16_3d_1000_3000", 5), ("gemm_a16w16_384_7168", 8)):
+        spec = tmp_path / f"{case}.json"
+        code, out = _run(
+            [sys.executable, str(_CASES), "capture", case, str(m0), str(spec)],
+            env,
+            _REPO_ROOT,
+        )
+        assert code == 0, out[-3000:]
+        specs.append(str(spec))
+
+    def replay(cache, *which):
+        results = tmp_path / f"{cache}.results"
+        each = {**env, "AITER_FLYDSL_AOT_CACHE_DIR": str(tmp_path / cache)}
+        command = [sys.executable, "-m", cw.REPLAY_MODULE, "--arch", "gfx950"]
+        command += ["--cu-num", "256", "--entries-only", "--results", str(results)]
+        code, out = _run([*command, "--spec", *which], each, _REPO_ROOT)
+        assert code == 0, out[-4000:]
+        answers = json.loads(results.read_text())
+        objects = {p.name for p in (tmp_path / cache).rglob("*.o")}
+        return [answers[spec]["deps"]["tables"] for spec in which], objects
+
+    (first, second), together = replay("together", *specs)
+    (alone,), _ = replay("alone", specs[1])
+    assert second and [t["config"] for t in second] == [t["config"] for t in alone]
+    assert [t["config"] for t in first] == [t["config"] for t in second]
+    _, of_first = replay("first", specs[0])
+    _, of_second = replay("second", specs[1])
+    assert together == of_first | of_second and len(of_second) > 10
+
+
 def _replay_process(tmp_path, arch="gfx950"):
     from aiter.aot.flydsl.common import replay_env as env_of
 
@@ -1950,6 +2092,9 @@ def _run(command, env, cwd):
         ("gemm_mxscale_1792_5120", 100, "gfx1250"),
         ("gemm_mxfp8_8192_1536", 8, "gfx1250"),
         ("gemm_a4w4_3584_7168", 40, "gfx1250"),
+        # (7) activations preshuffled in row pairs (an odd M padded by a
+        # row), captured at an even M, which does not show the padding.
+        ("gemm_abpreshuffle_6144_7168", 512, "gfx1250"),
     ],
 )
 def test_a_warmed_up_call_builds_nothing_at_any_token_count(tmp_path, case, m0, arch):

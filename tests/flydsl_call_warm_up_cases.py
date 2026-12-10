@@ -188,6 +188,13 @@ def gemm_call(name, m):
             inp=_empty(1, m, k, dtype=dtypes.bf16),
             weights=_empty(n, k, dtype=dtypes.bf16),
         )
+    if kind == "gemm_abpreshuffle":  # e8m0 block scales, A preshuffled in row pairs
+        return a8w8.gemm_a8w8_blockscale_abpreshuffle, dict(
+            XQ=_empty(m + (m & 1), k, dtype=fp8),
+            WQ=_empty(n, k, dtype=fp8),
+            x_scale=_empty(m, k // 128, dtype=e8m0),
+            w_scale=_empty(n // 128, k // 128, dtype=e8m0),
+        )
     if kind == "gemm_bpreshuffle":  # per-token fp8
         return a8w8.gemm_a8w8_bpreshuffle, dict(
             XQ=_empty(m, k, dtype=fp8),

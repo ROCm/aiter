@@ -72,6 +72,12 @@ REPLAY = "AITER_AOT_REPLAY"
 ENTRIES_ONLY = "AITER_FLYDSL_AOT_ENTRIES_ONLY"
 TRACEBACK = "AITER_FLYDSL_AOT_TRACEBACK"
 
+# Switches under which an entry records or tunes the shapes it is called
+# with (``tuned_gemm.save_shapes``, ``fused_moe``'s online tuner). A replay
+# calls the entries at every token count: it does not inherit them
+# (``common.replay_env``), so no stamp is made under them either.
+TUNING_SWITCHES = ("AITER_TUNE_GEMM", "AITER_ONLINE_TUNE")
+
 # name -> (default, what it does): every variable the warm-up reads.
 WARM_UP_ENV = {
     WARM_UP: ("1", "0: no warm-up at all (modules, calls, instances)"),
@@ -79,7 +85,10 @@ WARM_UP_ENV = {
         "1",
         "0: no warm-up of GEMM and fused-MoE calls (modules and MegaMoE stay on)",
     ),
-    WARM_UP_MAX_M: ("1048576", "the largest token count a call is replayed at"),
+    WARM_UP_MAX_M: (
+        "8 x get_padded_M's last tier",
+        "the largest token count a call is replayed at",
+    ),
     WARM_UP_TIMEOUT: ("1800", "seconds a replay may take, and a wait for one"),
     WARM_UP_RETRY: ("3600", "seconds after which a failed replay is run again"),
     WARM_UP_JOBS: ("32", "worker processes of one replay (a module's: a build's)"),
