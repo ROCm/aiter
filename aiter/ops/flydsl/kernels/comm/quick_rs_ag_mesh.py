@@ -103,7 +103,6 @@ from .transport import (
     LAMPORT_FILL_BYTE,
     LAMPORT_SENTINEL,
     QUAD_LANES,
-    QUADS_PER_WAVE,
     WAVE,
     _buffer_ptr,
     _buffer_store,
@@ -133,6 +132,9 @@ INBOX_MEMORY = "uncached"
 # a row sees the same groups.
 EXACT_GRAIN = 16
 GROUP_GRAIN = 32
+# The extent of a layout's outermost mode, which no index decodes past. Its
+# modulo is not folded (FlyDSL 0.5.5): a few VALU per decode.
+UNBOUNDED = 2**31 - 1
 # Threads that share one escape word of the ``raw`` codec, 4 bits each: the
 # word's top half stays zero, so it is never the sentinel.
 RAW_SHARE = 4
@@ -357,16 +359,23 @@ def make_quick_rs_ag_kernel(
         tid = fx.Int32(fx.thread_idx.x)
         bid = fx.Int32(fx.block_idx.x)
 
-        wave, lane = thread_lane(tid, block)
-        quad_layout = fx.make_layout((QUADS_PER_WAVE, QUAD_LANES), (QUAD_LANES, 1))
-        quad, lane_in_quad = fx.idx2crd(lane, quad_layout).unpack()
-        quad_id = wave * fx.Int32(QUADS_PER_WAVE) + quad
+        _, lane = thread_lane(tid, block)
+        # Quads of four lanes: a wave holds QUADS_PER_WAVE of them, in order.
+        quad_layout = fx.make_layout((quads_per_block, QUAD_LANES), (QUAD_LANES, 1))
+        quad_id, lane_in_quad = fx.idx2crd(tid, quad_layout).unpack()
         scale_slot, pair_in_slot = scale_slot_of(tid, block)
 
-        pack_layout = fx.make_layout((pack_rows, c.rank_tile_i32), (c.rank_tile_i32, 1))
+        # Packet (peer j, rank-atom k) is row k + j * rank_atoms; a scalar row
+        # (``lds_write_packet``) decodes to the same (k, j).
+        pack_layout = fx.make_layout(
+            ((rank_atoms, n_push), c.rank_tile_i32),
+            ((c.rank_tile_i32, rank_atoms * c.rank_tile_i32), 1),
+        )
+        # The inbox: (region, block, source) slots of the widest codec, each
+        # holding this codec's rank-atom packets.
         wire_layout = fx.make_layout(
-            (BUFFERS, grid, world_size),
-            (grid * world_size * slot, world_size * slot, slot),
+            (BUFFERS, grid, world_size, rank_atoms, c.rank_tile_i32),
+            (grid * world_size * slot, world_size * slot, slot, c.rank_tile_i32, 1),
         )
         allocator = fx.SharedAllocator()
         lds = allocator.allocate(PackStorage).peek()
@@ -399,27 +408,26 @@ def make_quick_rs_ag_kernel(
             load_in, _ = _atom_view(inp_ptr, nbytes, num_tiles, rank_atoms, block, tid)
             out_bytes = fx.Int64(world_size) * nbytes
             out_buf = _buffer_ptr(out_ptr, T.i32, 16, num_records_bytes=out_bytes)
-            seg_bytes = aux_bytes
+            seg_v = fx.Int32(aux_bytes // fx.Int64(16))
+            n_v = fx.Int32(nbytes // fx.Int64(16))
+            end_v = fx.Int32(world_size) * n_v
+            split = fx.make_layout((seg_v, UNBOUNDED), (1, seg_v))
+            out_layout = fx.make_layout(
+                (seg_v, world_size, UNBOUNDED),
+                (1, seg_v, fx.Int32(world_size) * seg_v),
+            )
 
             def _stacked_offsets(tile, k):
                 """i32 offset of this lane's 16 B of slice atom *k* of *tile*
-                for every source: segment s of source r sits at (s*N + r)*S.
-                A lane past the input gets the end of the output, so its store
-                drops. The offset is whole in 64 bits before that choice, so
-                no source's offset can wrap back into the output."""
-                x = fx.Int64(tile * fx.Int32(rank_atoms) + fx.Int32(k)) * fx.Int64(
-                    block * 16
-                ) + fx.Int64(tid) * fx.Int64(16)
-                seg = x // seg_bytes
-                base = seg * fx.Int64(world_size - 1) * seg_bytes + x
-                live = x < nbytes
-                return [
-                    fx.Int32(
-                        live.select(base + fx.Int64(src) * seg_bytes, out_bytes)
-                        // fx.Int64(4)
-                    )
-                    for src in range_constexpr(world_size)
-                ]
+                for every source. A lane past the input gets the end of the
+                output, so its store drops."""
+                v = (tile * fx.Int32(rank_atoms) + fx.Int32(k)) * fx.Int32(block) + tid
+                in_seg, seg = fx.idx2crd(v, split).unpack()
+                offs = []
+                for src in range_constexpr(world_size):
+                    at = fx.get_scalar(fx.crd2idx((in_seg, src, seg), out_layout))
+                    offs.append((v < n_v).select(at, end_v) * fx.Int32(4))
+                return offs
 
         else:
             load_in, _ = _atom_view(inp_ptr, nbytes, num_tiles, rank_atoms, block, tid)
@@ -446,8 +454,10 @@ def make_quick_rs_ag_kernel(
                 return val
             return _atom_f16_to_bf16(val)
 
-        def _wire_i32(buf, src):
-            return fx.get_scalar(fx.crd2idx((buf, bid, fx.Int32(src)), wire_layout))
+        def _wire_i32(buf, src, k, vec_idx=0):
+            """i32 offset of *vec_idx* in packet *k* from *src* in region *buf*."""
+            coord = (buf, bid, fx.Int32(src), fx.Int32(k), fx.Int32(vec_idx))
+            return fx.get_scalar(fx.crd2idx(coord, wire_layout))
 
         esc_lane = tid & fx.Int32(RAW_SHARE - 1)
         esc_leader = esc_lane == fx.Int32(0)
@@ -497,15 +507,11 @@ def make_quick_rs_ag_kernel(
             region *buf*. No drain and no flag: the words are the flag."""
 
             def _lds_ptr(j, k, vec_idx):
-                row = j
-                if const_expr(rank_atoms != 1):
-                    row = j * fx.Int32(rank_atoms) + fx.Int32(k)
-                return smem_ptr + fx.get_scalar(fx.crd2idx((row, vec_idx), pack_layout))
+                coord = ((fx.Int32(k), j), vec_idx)
+                return smem_ptr + fx.get_scalar(fx.crd2idx(coord, pack_layout))
 
             def _wire(k, vec_idx):
-                if const_expr(rank_atoms != 1):
-                    vec_idx = vec_idx + fx.Int32(k * c.rank_tile_i32)
-                return _wire_i32(buf, self_rank) + vec_idx
+                return _wire_i32(buf, self_rank, k, vec_idx)
 
             fanout_striped(
                 stripes,
@@ -526,7 +532,7 @@ def make_quick_rs_ag_kernel(
             of each packet, the escaped dwords put back to all ones."""
             offs, rearm = [], []
             for src, k in keys:
-                base = _wire_i32(buf, src) + fx.Int32(k * c.rank_tile_i32)
+                base = _wire_i32(buf, src, k)
                 for w in range_constexpr(4):
                     off = base + fx.Int32(w * block) + tid
                     offs.append(off)
@@ -560,10 +566,7 @@ def make_quick_rs_ag_kernel(
                 c,
                 tid,
                 scale_slot,
-                (
-                    _wire_i32(buf, src) + fx.Int32(k * c.rank_tile_i32)
-                    for src, k in keys
-                ),
+                (_wire_i32(buf, src, k) for src, k in keys),
             )
             got = lamport_poll(inbox, self_inbox, offs)
             lamport_rearm_dwords(inbox, rearm, rearm_cm)
