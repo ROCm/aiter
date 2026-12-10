@@ -35,8 +35,9 @@ class _LdsF32View:
 def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
     a_scale_lds, a_lds_i32, K_ITERS, M_REPEAT, NUM_ACC_N, A_K_STEP_BYTES, pipe_weights,
     mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero=False,
-    row_map=None, w_early=False, m_groups=0):
+    row_map=None, w_early=False, m_groups=0, under=None):
 # fmt: on
+    # under: (thread 0's call before the last K-step barrier, ...), see FusedStage1Knobs.claim_under.
     # m_groups: only the tile's first m_groups 16-row groups hold real rows; the K-steps skip the others' A reads
     # and MFMAs (their outputs are those of zero accumulators).
     assert not m_groups or (pipe_weights and mfma_amajor and not pair_k and 0 < m_groups < M_REPEAT)
@@ -327,6 +328,8 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 wait_lds_barrier()
             state = yield list(acc)
         acc = [Vec(r) for r in state]
+    if const_expr(under is not None and under[0] is not None):
+        under[0]()
     # The epilogue aliases A_buf as cshuffle LDS after every wave finishes its final A ds_read.
     wait_lds_barrier()
     epi.store(acc, m_tile, tile_row_base, n_tile_base)
@@ -342,7 +345,8 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     source_rows=0, a_dtype="fp8", out_dtype="fp8", swiglu_limit=0.0, pair_k=False, evec,
     act="silu", situ_beta=1.0, situ_linear_beta=1.0, narrow_final_a=False,
     out_cache_modifier=0, tile_zero=False, fused_v8=False, epi_lean=0, row_map=None, short_rows=0, fold_rows=0,
-    a_async_lds=False, ascale_packed=False, a_look=False, w_early=False, ascale_wide=False, m_groups=0):
+    a_async_lds=False, ascale_packed=False, a_look=False, w_early=False, ascale_wide=False, m_groups=0,
+    fresh=False, under=None):
     # fmt: on
     """Build the GEMM1 atoms and return its expert resolver and tile runner.
 
@@ -400,7 +404,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
             num_waves=num_waves, lds_out=c_tile, swiglu_limit=swiglu_limit, always_valid=True,
             out_tensor=out_tensor if use_tile_resource else None, evec=evec, out_dtype=out_dtype,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta, out_cache_modifier=out_cache_modifier,
-            tile_rows=tile_rows, lean=epi_lean, fused_v8=fused_v8)
+            tile_rows=tile_rows, lean=epi_lean, fused_v8=fused_v8, under=under)
         # fmt: on
 
     epi = make_epilogue(m_repeat)
@@ -414,8 +418,16 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         m_tile, _n = _decode(flat)
         return sched.expert_of(m_tile)
 
+    def _per_unit(m_tile, loaders):
+        # fresh: m_tile >= 0, so this adds 0 to the loaders' thread id, opaque per unit.
+        if const_expr(fresh):
+            zero = (m_tile < fx.Int32(0)).select(m_tile, fx.Int32(0))
+            for loader in loaders:
+                loader.per_unit(zero)
+
     def do_scheduled_tile(flat):
         m_tile, n_tile = _decode(flat)
+        _per_unit(m_tile, (a_gather, a_scale))
         n_tile_base = n_wave_base + n_tile * fx.Int32(tile_n)
         expert = sched.expert_of(m_tile)
         # fmt: off
@@ -423,7 +435,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
             a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
             a_scale_lds, a_lds_i32, k_iters, m_repeat, num_acc_n,
             a_k_step_bytes, pipe_weights, mfma_amajor, async_a_copy,
-            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero, row_map, w_early, m_groups)
+            trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero, row_map, w_early, m_groups, under)
         # fmt: on
 
     if const_expr(not short_rows):
@@ -442,12 +454,13 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
 
     def do_short_tile(flat):
         m_tile, n_tile = _decode(flat)
+        _per_unit(m_tile, (a_gather_s, a_scale_s))
         n_tile_base = n_wave_base + n_tile * fx.Int32(tile_n)
         expert = sched.expert_of(m_tile)
         # fmt: off
         do_tile(m_tile, n_tile_base, expert, sched, a_gather_s, a_s2r, b_loader, b_scale, a_scale_s, mfma_s, epi_s,
             a_buf, a_scale_lds, a_lds_i32, k_iters, s_repeat, num_acc_n, a_k_step_bytes, pipe_weights, mfma_amajor,
-            async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero, row_map, w_early)
+            async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero, row_map, w_early, 0, under)
         # fmt: on
 
     if const_expr(not fold_rows):
@@ -469,13 +482,14 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
 
     def do_fold_tile(flat):
         m_tile, n_tile = _decode(flat)
+        _per_unit(m_tile, (a_gather_f, a_scale_f))
         n_tile_base = n_wave_base + n_tile * fx.Int32(tile_n)
         expert = sched.expert_of(m_tile)
         # fmt: off
         do_tile(m_tile, n_tile_base, expert, sched, a_gather_f, a_s2r, b_loader, b_scale, a_scale_f, mfma_f, epi_f,
             a_buf, a_scale_lds, f_rows * a_k_step_bytes // 4, k_iters, f_repeat, num_acc_n, a_k_step_bytes,
             pipe_weights, mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, False, pair_k, narrow_final_a, tile_zero,
-            row_map, w_early)
+            row_map, w_early, 0, under)
         # fmt: on
 
     return expert_of_flat, do_scheduled_tile, do_short_tile, do_fold_tile

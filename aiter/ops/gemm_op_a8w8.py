@@ -777,6 +777,11 @@ def gemm_a8w8_ASM(
     m = XQ.shape[0]
     n = WQ.shape[0]
     k = XQ.shape[-1]
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the asm kernel launch below.
+        return torch.empty(m, n, dtype=dtype, device=XQ.device)
     kernelName = ""
     asm_config = None
     if x_scale.dtype == dtypes.fp32 and w_scale.dtype == dtypes.fp32:
@@ -824,6 +829,11 @@ def gemm_a8w8_CK(
     m = XQ.shape[0]
     n = WQ.shape[0]
     k = XQ.shape[-1]
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the CK kernel launch below.
+        return torch.empty(m, n, dtype=dtype, device=XQ.device)
 
     q_dtype_w = WQ.dtype if WQ.dtype in [dtypes.fp8, dtypes.i8] else dtypes.i8
     ck_config = get_GEMM_config_with_quant_type(
@@ -1101,6 +1111,12 @@ def _gemm_a8w8_bpreshuffle_into(
     k = XQ.shape[-1]
     w_k = WQ.shape[-1]
     dtype = Y.dtype
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup below (gemm_a8w8_bpreshuffle_out already does this itself,
+        # so this mainly protects gemm_a8w8_bpreshuffle).
+        return Y
     is_int8 = XQ.dtype == dtypes.i8
 
     config = _bpreshuffle_config(XQ, WQ)
@@ -1786,8 +1802,9 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     """E8M0 block-scale GEMM on (16, 16)-preshuffled weights, scales raw (as
     quantized): a 128-wide x_scale has column-major bytes (blockscale), a
     32-wide one is row-major (group32/MX). A tuned row's kernelId names the
-    backend: "mxfp8" is gfx950's mxpsh / 8-wave GEMM (run_gemm_a8w8_mxfp8_gfx950),
-    "bmm" the flydsl batched GEMM (flydsl.batched_gemm_a8w8) run with B = 1.
+    backend: "mxfp8" is gfx950's FlyDSL MXFP8 dispatcher (run_gemm_a8w8_mxfp8_gfx950),
+    which runs the row's mxpsh, 8-wave, 4-wave or K-wave kernelName; "bmm" the flydsl
+    batched GEMM (flydsl.batched_gemm_a8w8) run with B = 1.
     Both are tuned with the x_scale block that goes with the w_scale's (1x128
     with 128x128, else 1x32); untuned shapes and other x_scale blocks run bmm
     under its heuristic."""
@@ -1909,6 +1926,11 @@ def _gemm_a8w8_blockscale_native(
     m = XQ.shape[0]
     n = WQ.shape[0]
     k = XQ.shape[1]
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before any of the
+        # branches below reach a tuned lookup or a kernel launch.
+        return torch.empty(m, n, dtype=dtype, device=XQ.device)
     if isBpreshuffled:
         if is_group32:
             assert (
@@ -2172,15 +2194,24 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
     # per-step input copy). The ck/cktile/asm/opus/flydsl paths below take Y
     # positionally and write into it, so honoring `out` there is free. The
     # triton-fallback branches self-allocate their output and CANNOT honor `out`
-    # -> assert loud rather than silently returning a different address.
+    # -> raise rather than silently returning a different address.
     if out is not None:
-        assert out.shape == (m, n) and out.dtype == dtype and out.device == XQ.device, (
-            f"gemm_a8w8_blockscale_bpreshuffle: out buffer {tuple(out.shape)}/"
-            f"{out.dtype} != expected ({m},{n})/{dtype}"
-        )
+        # a ValueError, not an assert: the backends write [m, n] through a raw
+        # address, and python -O would drop the assert
+        if out.shape != (m, n) or out.dtype != dtype or out.device != XQ.device:
+            raise ValueError(
+                f"gemm_a8w8_blockscale_bpreshuffle: out buffer {tuple(out.shape)}/"
+                f"{out.dtype} != expected ({m},{n})/{dtype}"
+            )
         Y = out
     else:
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before any of the
+        # branches below reach a tuned lookup or a kernel launch.
+        return Y
 
     if scales_preshuffled:
         # The 8-wave kernel of the tuned row, on scales it reads as given: a
@@ -2627,6 +2658,12 @@ def gemm_a8w8_blockscale_abpreshuffle(
         Y = out
     else:
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the arch
+        # check, the tuned lookup and the kernel launch below.
+        return Y
 
     if not (
         is_gfx1250_family(get_gfx())
@@ -3241,6 +3278,11 @@ def gemm_a8w8_mxfp8(
         raise NotImplementedError(
             f"gfx1250 a8w8 MXFP8 GEMM requires N%16==0, got N={N}"
         )
+    if M == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup and the preshuffle guard below, which is moot for M=0.
+        return torch.empty((0, N), dtype=dtype, device=A.device)
     if a_preshuffle and M % 2 != 0:  # A (m/2,k/128) preshuffle
         raise NotImplementedError(
             f"gfx1250 a8w8 MXFP8 GEMM a_preshuffle requires M%2==0, got M={M}"
@@ -3343,7 +3385,7 @@ def _get_mxfp8_bpreshuffle_config(
 
     A FlyDSL tuned row wins (exact M, else a padded M, the walk
     get_CKGEMM_config makes); an untuned shape uses the FlyDSL heuristic.
-    gfx950 rows are FlyDSL mxpsh / 8-wave kernels, or (kernelId "bmm") the
+    gfx950 rows are FlyDSL mxpsh, 8-wave, 4-wave or K-wave kernels, or (kernelId "bmm") the
     batched GEMM at B = 1; an untuned gfx950 shape runs the mxpsh heuristic
     tile.
     """
@@ -3438,6 +3480,13 @@ def gemm_a8w8_mxfp8_bpreshuffle(
     gfx = get_gfx()
     if a_scale_preshuffled and not is_gfx1250_family(gfx):
         raise ValueError("a_scale_preshuffled is supported only on gfx1250")
+    if out is not None and (tuple(out.shape) != (M, N) or out.device != XQ.device):
+        # every backend writes [M, N] through a raw address: a smaller or foreign
+        # buffer would take stores outside it
+        raise ValueError(
+            f"gemm_a8w8_mxfp8_bpreshuffle: out {tuple(out.shape)} on {out.device}, "
+            f"expected ({M}, {N}) on {XQ.device}"
+        )
     Y = torch.empty(M, N, dtype=dtype, device=XQ.device) if out is None else out
     if M == 0:
         return Y

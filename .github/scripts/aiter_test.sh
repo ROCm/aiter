@@ -68,8 +68,9 @@ skip_tests=(
     "op_tests/multigpu_tests/test_mori_all2all.py"
     # runs as its own CI step before this suite ("Mori smoke test" in aiter-test.yaml)
     "op_tests/multigpu_tests/test_mori_smoke.py"
-    # torchrun CLI test with a required --check {draft,tables} argument; run manually, e.g.
-    # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check draft
+    # torchrun CLI test with a required --check {draft,tables} argument: its --check draft runs on 8 GPUs inside the
+    # test_mega_moe_v2.py routes case below; run --check tables manually, e.g.
+    # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check tables
     "op_tests/multigpu_tests/test_mega_moe_v41.py"
     # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
     "op_tests/multigpu_tests/bench_mega_moe_m31.py"
@@ -254,11 +255,14 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_v2.py)
             {
-                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) on 8 GPUs when supported"
+                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) and the V4.1-Flash draft check on 8 GPUs when supported"
             } | tee -a latest_test.log
             # The staged, small-input and large-input routes as production builds
             # them: accuracy against the fp32 reference and the staged route, layer
-            # rebinding, CUDA graph replay. Needs an 8-XCD gfx950 and mori.
+            # rebinding, CUDA graph replay. Then the EP8 DSpark draft MoE
+            # (test_mega_moe_v41.py --check draft): BF16 rows on every route and its
+            # small-input runtimes up to 1024 rows a rank against the staged route.
+            # Needs an 8-XCD gfx950 and mori.
             test_cmd=(
                 timeout 60m
                 bash -c '
@@ -278,6 +282,8 @@ for file in "${sharded_files[@]}"; do
                     torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
                     torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
                         --network v41_flash
+                    torchrun --standalone --nproc_per_node=8 \
+                        "$(dirname "$test_file")/test_mega_moe_v41.py" --check draft
                     exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
                         --network v41_flash --quant a4w4
                 '
