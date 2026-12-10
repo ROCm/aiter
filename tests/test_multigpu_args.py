@@ -36,6 +36,27 @@ def test_default_tp(gfx, n_gpu, want):
     assert multigpu_default_tp(gfx, n_gpu) == want
 
 
+def test_default_tp_reads_the_running_gpu(monkeypatch):
+    # GPU_ARCHS="gfx950;gfx1250" on a gfx950 host: get_gfx (the last build target)
+    # would say gfx1250 and cap the run at 4.
+    from aiter.jit.utils import chip_info
+
+    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
+    assert multigpu_default_tp(n_gpu=8) == 8
+
+
+def test_default_tp_does_not_probe_without_two_gpus(monkeypatch):
+    from aiter.jit.utils import chip_info
+
+    def no_device():
+        raise RuntimeError("no GPU to probe")
+
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", no_device)
+    assert multigpu_default_tp(n_gpu=0) == 0
+    assert multigpu_default_tp(n_gpu=1) == 1
+
+
 def test_default_run_is_one_tp_and_one_dtype():
     args = _parse([], dtypes=("bf16", "fp16"))
     assert resolve_multigpu_args(args, "gfx950", 8) == ([8], [torch.bfloat16])

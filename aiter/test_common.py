@@ -61,13 +61,17 @@ MULTIGPU_DEFAULT_TP = {"gfx9": 8, "gfx1250": 4}
 def multigpu_default_tp(gfx: str | None = None, n_gpu: int | None = None) -> int:
     """The world size of a multi-GPU test's default run. The cap is 8 on gfx9, 4 on
     gfx1250 and 8 on any other arch; the result is the visible GPU count if that is
-    lower."""
-    if gfx is None:
-        from aiter.jit.utils.chip_info import get_gfx
-
-        gfx = get_gfx()
+    lower. The arch is the running GPU's (get_gfx_runtime), not the last GPU_ARCHS
+    build target that get_gfx returns."""
     if n_gpu is None:
         n_gpu = torch.cuda.device_count()
+    if n_gpu < 2:
+        # Every cap is at least 4, so the GPU count is the answer; no device to probe.
+        return n_gpu
+    if gfx is None:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        gfx = get_gfx_runtime()
     family = "gfx9" if gfx.startswith("gfx9") else gfx
     return min(MULTIGPU_DEFAULT_TP.get(family, 8), n_gpu)
 
