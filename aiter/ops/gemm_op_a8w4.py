@@ -103,17 +103,15 @@ def _a8w4_mxscale_kernel_name_gfx950(M: int, N: int, K: int) -> str | None:
     return name
 
 
-def _gemm_a8w4_mxfp8_gfx950(
-    A, B, ScaleA, ScaleB, dtype, a_preshuffle, kernelName, splitk
-):
-    """gfx950: the FlyDSL a8w4 mxpsh GEMM. A is row-major (``a_preshuffle``
-    must be False); B is shuffle_weight(., (16, 16)); ScaleA / ScaleB are the
-    e8m0 scales through aiter.ops.shuffle.shuffle_scale. The split count is the
-    kernelName's ``_sk``: an explicit ``splitk`` must agree with it."""
-    from .flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
-        parse_kernel_name,
+def _gemm_a8w4_mxfp8_gfx950(A, B, ScaleA, ScaleB, Y, a_preshuffle, kernelName, splitk):
+    """gfx950: the FlyDSL a8w4 mxpsh GEMM into ``Y``. A is row-major
+    (``a_preshuffle`` must be False); B is shuffle_weight(., (16, 16)); ScaleA /
+    ScaleB are the e8m0 scales through aiter.ops.shuffle.shuffle_scale. The
+    split count is the kernelName's ``_sk``: an explicit ``splitk`` must agree."""
+    from .flydsl.mxscale_preshuffle_kernels import (
+        a8w4_launch_params,
+        run_gemm_a8w4_gfx950,
     )
-    from .flydsl.mxscale_preshuffle_kernels import run_gemm_a8w4_gfx950
 
     if a_preshuffle:
         raise NotImplementedError(
@@ -128,14 +126,13 @@ def _gemm_a8w4_mxfp8_gfx950(
                 f"gfx950 a8w4 MXFP8xMXFP4 GEMM: no FlyDSL tile for M={M}, N={N}, "
                 f"K={K}"
             )
-    p = parse_kernel_name(kernelName)
-    if p is not None and splitk is not None and int(splitk) != p["split_k"]:
+    params = a8w4_launch_params(kernelName, M, N, K)
+    if params is not None and splitk is not None and int(splitk) != params[-1]:
         raise ValueError(
             f"gfx950 a8w4 MXFP8xMXFP4 GEMM: splitk={splitk} disagrees with "
             f"{kernelName!r}"
         )
-    out = torch.empty((M, N), dtype=dtype, device=A.device)
-    return run_gemm_a8w4_gfx950(A, B, ScaleA, ScaleB, out, kernelName)
+    return run_gemm_a8w4_gfx950(A, B, ScaleA, ScaleB, Y, kernelName)
 
 
 def _gemm_a8w4_mxfp8_fake(
@@ -144,36 +141,42 @@ def _gemm_a8w4_mxfp8_fake(
     ScaleA: Tensor,
     ScaleB: Tensor,
     dtype: torch.dtype = dtypes.bf16,
-    a_preshuffle: bool = True,
+    a_preshuffle: bool | None = None,
     kernelName: str = "",
     splitk: int | None = None,
+    out: Tensor | None = None,
 ) -> Tensor:
+    if out is not None:
+        return out
     return torch.empty((A.shape[0], B.shape[0]), dtype=dtype, device=A.device)
 
 
-@mxfp8_compile_guard(mutates_args=[], gen_fake=_gemm_a8w4_mxfp8_fake)
+@mxfp8_compile_guard(mutates_args=["out"], gen_fake=_gemm_a8w4_mxfp8_fake)
 def gemm_a8w4_mxfp8(
     A: Tensor,  # A:[M, K]   mxfp8 e4m3
     B: Tensor,  # B:[N, K/2] mxfp4 e2m1
     ScaleA: Tensor,  # ScaleA:[M, K/32] e8m0
     ScaleB: Tensor,  # ScaleB:[N, K/32] e8m0
     dtype: torch.dtype = dtypes.bf16,
-    a_preshuffle: bool = True,
+    a_preshuffle: bool | None = None,
     kernelName: str = "",
     splitk: int | None = None,
+    out: Tensor | None = None,
 ) -> Tensor:
-    """MXFP8 (activation) x MXFP4 (weight) GEMM (a8w4). D[M,N] bf16 =
-    A @ B^T with e8m0 block scales.
+    """MXFP8 (activation) x MXFP4 (weight) GEMM (a8w4). D[M,N] = A @ B^T with
+    e8m0 block scales; returns ``out`` (a contiguous [M, N]) or a new tensor of
+    ``dtype``, as gemm_a8w8_mxfp8_bpreshuffle does. ``a_preshuffle=None`` is
+    the arch's layout: False on gfx950, True on gfx1250.
 
-    gfx950 runs the FlyDSL mxscale preshuffle GEMM: A row-major (pass
-    ``a_preshuffle=False``), B shuffle_weight(., (16, 16)), ScaleA / ScaleB the
-    [M, K/32] / [N, K/32] e8m0 scales through aiter.ops.shuffle.shuffle_scale,
-    N % 32 == 0. ``kernelName`` is a ``flydsl_mxpsh_*_F8_F4_*`` name; without
-    one, the gfx950 row of a8w4_mxscale_bpreshuffle_tuned_gemm at M (or a
-    padded M) picks it, else the FlyDSL heuristic. The split count is the
-    kernelName's: an explicit ``splitk`` must agree with it.
+    gfx950 runs the FlyDSL mxscale preshuffle GEMM: A row-major, B
+    shuffle_weight(., (16, 16)), ScaleA / ScaleB the [M, K/32] / [N, K/32] e8m0
+    scales through aiter.ops.shuffle.shuffle_scale, N % 32 == 0, a bf16 or fp16
+    output. ``kernelName`` is a ``flydsl_mxpsh_*_F8_F4_*`` name; without one,
+    the gfx950 row of a8w4_mxscale_bpreshuffle_tuned_gemm at M (or a padded M)
+    picks it, else the FlyDSL heuristic. The split count is the kernelName's:
+    an explicit ``splitk`` must agree with it.
 
-    gfx1250 (below) runs the ASM kernels. Select kernel and split count from
+    gfx1250 (below) runs the ASM kernels into a bf16 output. Select kernel and split count from
     ``b_intype=mxfp4`` rows in the shared tuned CSV unless overridden.
     Try exact M first, then get_padded_m at granularity levels 0 and 1; all other
     key fields must match exactly. Reuse a row only if its saved and actual shapes
@@ -198,7 +201,15 @@ def gemm_a8w4_mxfp8(
     M = A.shape[0]
     N = B.shape[0]
     K = A.shape[1]
-    if dtype != dtypes.bf16:
+    if out is not None:
+        if tuple(out.shape) != (M, N) or not out.is_contiguous():
+            raise ValueError(
+                f"a8w4 MXFP8xMXFP4 GEMM: out must be a contiguous {(M, N)}, got "
+                f"{tuple(out.shape)} stride {tuple(out.stride())}"
+            )
+        dtype = out.dtype
+    # gfx950 also writes fp16; gfx1250 narrows to bf16 below.
+    if dtype not in (dtypes.bf16, dtypes.fp16):
         raise NotImplementedError(
             f"gfx1250 a8w4 MXFP8xMXFP4 GEMM: unsupported output dtype {dtype}"
         )
@@ -214,11 +225,26 @@ def gemm_a8w4_mxfp8(
         # No rows to compute -- e.g. the dummy step an idle data-parallel rank
         # runs to stay in its group's collectives. Answer before the tuned
         # lookup and the preshuffle guard below, which is moot for M=0.
-        return torch.empty((0, N), dtype=dtype, device=A.device)
-    if get_gfx_runtime() == "gfx950":
-        return _gemm_a8w4_mxfp8_gfx950(
-            A, B, ScaleA, ScaleB, dtype, a_preshuffle, kernelName, splitk
+        if dtype != dtypes.bf16 and get_gfx_runtime() != "gfx950":
+            raise NotImplementedError(
+                f"gfx1250 a8w4 MXFP8xMXFP4 GEMM: unsupported output dtype {dtype}"
+            )
+        return (
+            out
+            if out is not None
+            else torch.empty((0, N), dtype=dtype, device=A.device)
         )
+    if get_gfx_runtime() == "gfx950":
+        Y = torch.empty((M, N), dtype=dtype, device=A.device) if out is None else out
+        return _gemm_a8w4_mxfp8_gfx950(
+            A, B, ScaleA, ScaleB, Y, a_preshuffle, kernelName, splitk
+        )
+    if dtype != dtypes.bf16:
+        raise NotImplementedError(
+            f"gfx1250 a8w4 MXFP8xMXFP4 GEMM: unsupported output dtype {dtype}"
+        )
+    if a_preshuffle is None:
+        a_preshuffle = True
     if a_preshuffle and M % 2 != 0:  # A (m/2,k/128) preshuffle
         raise NotImplementedError(
             f"gfx1250 a8w4 MXFP8xMXFP4 GEMM a_preshuffle requires M%2==0, got M={M}"
@@ -231,7 +257,7 @@ def gemm_a8w4_mxfp8(
             A, B, kernelName or None, "mxfp4", int(bool(a_preshuffle)), splitk
         )
     allocate = torch.zeros if splitk > 1 else torch.empty
-    out = allocate(
+    raw = allocate(
         (splitk, M, N) if splitk > 1 else (M, N), dtype=dtype, device=A.device
     )
     _mxfp8_mxfp4_gemm_asm(
@@ -239,9 +265,13 @@ def gemm_a8w4_mxfp8(
         B,
         ScaleA,
         ScaleB,
-        out,
+        raw,
         kernelName if kernelName else None,
         int(bool(a_preshuffle)),
         splitk,
     )
-    return _reduce_mxfp8_partials(out) if splitk > 1 else out
+    result = _reduce_mxfp8_partials(raw) if splitk > 1 else raw
+    if out is None:
+        return result
+    # The ASM writes its own buffer; a caller's out receives a copy.
+    return out.copy_(result)
