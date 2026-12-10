@@ -92,6 +92,11 @@ tag_regex = "^(?:[\\w-]+-)?(?P<version>[vV]?\\d+(?:\\.\\d+){0,2}[^-+]*(?:-(?:pre
 filterwarnings = [
     "ignore:`torch.jit.script_method` is deprecated:DeprecationWarning",
 ]
+markers = [
+    # tests/test_flydsl_strict_gate.py: the FlyDSL call warm-up on a real
+    # gfx950 device under AITER_FLYDSL_AOT_STRICT=1 (a GPU runner's gate).
+    "flydsl_strict_gate: needs a gfx950 device; a warmed-up call builds nothing at a launch",
+]
 
 [tool.black]
 # Same reason as ruff's `.claude` exclude above: narrowing .gitignore made the bot's tooling

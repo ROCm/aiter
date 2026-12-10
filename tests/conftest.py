@@ -31,11 +31,6 @@ import types
 # Every aiter.moev2 call cache hit is also decided afresh, and a difference raises
 # (aiter/moev2/dispatch/call_cache.py).
 os.environ.setdefault("AITER_MOEV2_CALL_CACHE", "check")
-# No fused-MoE call warms itself up (aiter.ops.flydsl.call_warm_up): the
-# dispatch tests call the entries under a simulated arch, where a replay for
-# the real device would only cost time (and log). The warm-up's own tests
-# turn it on.
-os.environ.setdefault("AITER_FLYDSL_AOT_WARM_UP_SHAPES", "0")
 
 _PLUGIN = (
     pathlib.Path(__file__).resolve().parents[1] / "aiter" / "plugin" / "__init__.py"
@@ -75,3 +70,31 @@ def requires_built_aiter() -> None:
     package = sys.modules.get("aiter")
     if package is None or getattr(package, "__aiter_stub__", False):
         pytest.skip("needs a built AITER", allow_module_level=True)
+
+
+# The tests that call the GEMM and fused-MoE entries under a simulated arch
+# (the aiter.moev2 dispatch tests): a replay for the real device would build
+# nothing they launch, and only cost time. Only these: every other test runs
+# with the calls' warm-up on, as a user's process does
+# (aiter.ops.flydsl.call_warm_up; tests/test_flydsl_strict_gate.py is its
+# gate on a device).
+_SIMULATED_ARCH_TESTS = ("test_moev2_", "test_moe_dispatch_")
+
+try:
+    import pytest
+except ImportError:  # imported as a plain module (requires_built_aiter)
+    pytest = None
+
+if pytest is not None:
+
+    @pytest.fixture
+    def no_call_warm_up(monkeypatch):
+        """No GEMM or fused-MoE call warms itself up during the test."""
+        monkeypatch.setenv("AITER_FLYDSL_AOT_WARM_UP_SHAPES", "0")
+
+    def pytest_collection_modifyitems(items):
+        for item in items:
+            module = getattr(item, "module", None)
+            name = getattr(module, "__name__", "").rpartition(".")[2]
+            if name.startswith(_SIMULATED_ARCH_TESTS):
+                item.add_marker(pytest.mark.usefixtures("no_call_warm_up"))
