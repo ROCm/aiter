@@ -179,9 +179,142 @@ def _parse_flydsl_kernel_name(kernel_name: str):
     return (tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split)
 
 
-# gfx950 launch records of the FlyDSL 4-wave / 8-wave per-token calls this
-# process has served: kernelName -> {(N, K, out dtype, device): record}.
+# gfx950 launch records of the FlyDSL per-token calls this process has served:
+# kernelName -> the relaunch of that pipeline, bound to its records (False: a
+# name that keeps none).
 _flydsl_bpreshuffle_records = {}
+
+
+class _FlydslFlatOperand:
+    """A contiguous tensor as the flat view a FlyDSL compiled function is
+    launched with: that function reads the address, the element count and the
+    stride of a tensor argument, and building this costs a third of a flat
+    torch view. The bound ``data_ptr`` keeps the tensor alive."""
+
+    __slots__ = ("data_ptr", "shape")
+
+    def __init__(self, data_ptr, count):
+        self.data_ptr = data_ptr
+        self.shape = (count,)
+
+    def stride(self):
+        return (1,)
+
+
+def _flydsl_bpreshuffle_handle(launcher, key):
+    """The compiled function ``_run_compiled(launcher, ...,
+    specialization_key=key)`` dispatches to once it has launched, for a record
+    that calls it directly from then on; None while there is none to keep (a
+    compile-only process, a launcher with no cache entry or a loaded one that
+    checks its arguments): the record then keeps launching through
+    ``_run_compiled``."""
+    import flydsl.compiler as flyc
+    from flydsl.utils import env
+
+    if env.compile.compile_only:
+        return None
+    binding = getattr(launcher, "_aiter_aot", None)
+    if binding:
+        # What the AOT cache launches for the launcher, in this epoch.
+        if binding.epoch != binding.cache.epoch:
+            return None
+        cf = binding.kernels.get(key)
+        exe = getattr(cf, "_exe", None)
+        if exe is not None:
+            # No entry: the cache's stand-in for the JIT path, which keeps
+            # its function in the launcher it runs, under the cache's key.
+            inner = getattr(exe, "_aiter_aot", None)
+            if inner:
+                exe = inner.launcher()
+            key = cf._key
+            if key is None:
+                cf = getattr(exe, "_cf", None)
+            else:
+                cf = getattr(exe, "_cf_by_specialization", {}).get(key)
+    elif key is None:
+        cf = getattr(launcher, "_cf", None)
+    else:
+        cf = getattr(launcher, "_cf_by_specialization", {}).get(key)
+    return cf if isinstance(cf, flyc.CompiledFunction) else None
+
+
+@functools.cache
+def _flydsl_argument_block():
+    """The type of the argument block a compiled FlyDSL function is launched
+    with, one block per thread (the function reads it while the launch runs):
+    ``call`` is the ``pack_into`` that writes the launch's values, the block,
+    the function's entry and the slot addresses the entry takes."""
+    import ctypes
+    import threading
+
+    class _FlydslArgumentBlock(threading.local):
+        def __init__(self, exe, layout, image, offsets):
+            block = ctypes.create_string_buffer(image, len(image))
+            base = ctypes.addressof(block)
+            argv = (ctypes.c_void_p * len(offsets))(*[base + o for o in offsets])
+            self.call = (layout.pack_into, block, exe, argv)
+
+    return _FlydslArgumentBlock
+
+
+def _flydsl_bpreshuffle_block(cf, args, varying, values):
+    """An argument block of ``cf`` that the relaunch packs ``values`` into (one
+    integer per argument slot of the arguments ``varying`` of ``args``:
+    address and element count of a flat operand, else the value) to launch
+    ``cf(*args)`` without the per-argument dispatch of the call, which is a
+    quarter of the host time of a 4-wave / 8-wave relaunch. The slots are
+    those the function's own dispatch fills, laid out for one ``pack_into``,
+    and the block is kept only if packing ``values`` writes the bytes that
+    dispatch writes for ``args``; False otherwise (another slot layout, a
+    traced kernel): the relaunch then keeps calling ``cf``."""
+    import struct
+
+    state = getattr(cf, "_call_state", None)
+    spec = getattr(state, "_spec", None)
+    exe = getattr(state, "_func_exe", None)
+    if (
+        not spec
+        or exe is None
+        or getattr(state, "_presets", True)
+        or getattr(state, "_predispatch", True) is not None
+    ):
+        return False
+    try:
+        # What the dispatch of cf(*args) writes, slot by slot.
+        slots = {}
+        for index, (arg, ctype, fill) in enumerate(spec):
+            if fill is None:
+                return False
+            storage = ctype()
+            fill(args[arg], storage)
+            slots.setdefault(arg, []).append((index, bytes(storage)))
+        offsets = [0] * len(spec)
+        fmt = ""
+        written = []
+        for arg in varying:
+            for index, raw in slots.pop(arg):
+                code = {8: "Q", 4: "i"}.get(len(raw))
+                if code is None:
+                    return False
+                fmt += code
+                # Native alignment: the slot ends where the format so far does.
+                offsets[index] = struct.calcsize(fmt) - len(raw)
+                written.append((offsets[index], raw))
+        layout = struct.Struct(fmt)
+        image = bytearray(layout.pack(*values))
+        if any(image[at : at + len(raw)] != raw for at, raw in written):
+            return False
+        # The arguments every launch of the record repeats keep the bytes of
+        # this dispatch, behind the packed ones.
+        for group in slots.values():
+            for index, raw in group:
+                image += bytes(-len(image) % 8)
+                offsets[index] = len(image)
+                image += raw
+        return _flydsl_argument_block()(exe, layout, bytes(image), offsets)
+    except (AttributeError, LookupError, TypeError, ValueError, struct.error):
+        # Not the slots this was written for.
+        return False
 
 
 def _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out) -> bool:
@@ -189,8 +322,11 @@ def _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out) -> bool:
     before (same kernel, N, K, output dtype and device) and return True; False
     when the call needs the checked path. Their wrappers cost about twice the
     host time of the launch itself, which bounds the wall time of short calls,
-    so this repeats only the checks the launch depends on and passes the same
-    flat views the wrapper builds."""
+    so this repeats only the checks the launch depends on and, once
+    ``_run_compiled`` has launched the record, calls the compiled function of
+    that launch with the operands' flat views, then launches it from its
+    argument block (``_flydsl_bpreshuffle_block``). The caller has checked
+    that every operand is contiguous."""
     x_shape = XQ.shape
     w_shape = WQ.shape
     if len(x_shape) != 2 or len(w_shape) != 2:
@@ -201,7 +337,20 @@ def _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out) -> bool:
     record = known.get((N, K, Out.dtype, device))
     if record is None:
         return False
-    run, launcher, key, max_m, fp8, stream_arg, bias, semaphore = record
+    (
+        cf,
+        binding,
+        raw_stream,
+        launcher,
+        key,
+        max_m,
+        fp8,
+        bias,
+        semaphore,
+        block,
+        sparse_max_m,
+        sparse,
+    ) = record
     if (
         w_shape[1] != K
         or not 0 < M <= max_m
@@ -216,14 +365,98 @@ def _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out) -> bool:
         or Out.device != device
         or x_scale.device != device
         or w_scale.device != device
-        or not XQ.is_contiguous()
-        or not WQ.is_contiguous()
-        or not Out.is_contiguous()
-        or not x_scale.is_contiguous()
-        or not w_scale.is_contiguous()
         or torch.cuda.current_device() != device.index
     ):
         return False
+    if M <= sparse_max_m:
+        # The launcher the wrapper picks for a grid of at most one workgroup
+        # per CU (gemm_kernels.preshuffle_a_lds_preload_max_m), with its own
+        # compiled function and argument block.
+        record = sparse
+        cf, binding, launcher, block = record[0], record[1], record[3], record[9]
+    if cf is not None and (binding is None or binding.epoch == binding.cache.epoch):
+        c = Out.data_ptr()
+        mn = M * N
+        if semaphore is None:
+            # 8-wave launcher: (A, B, C, A scale, B scale, M, N, stream).
+            varying = (0, 1, 2, 3, 4, 5, 6, 7)
+            values = (
+                XQ.data_ptr(),
+                M * K,
+                WQ.data_ptr(),
+                N * K,
+                c,
+                mn,
+                x_scale.data_ptr(),
+                M,
+                w_scale.data_ptr(),
+                N,
+                M,
+                N,
+                raw_stream(device.index),
+            )
+        else:
+            # 4-wave launcher without split-K: C is its own workspace; the
+            # semaphore and the bias are the record's placeholders.
+            varying = (0, 1, 3, 4, 5, 6, 8, 9, 10)
+            values = (
+                c,
+                mn,
+                c,
+                mn,
+                XQ.data_ptr(),
+                M * K,
+                WQ.data_ptr(),
+                N * K,
+                x_scale.data_ptr(),
+                M,
+                w_scale.data_ptr(),
+                N,
+                M,
+                N,
+                raw_stream(device.index),
+            )
+        if block:
+            pack, target, exe, argv = block.call
+            pack(target, 0, *values)
+            exe(argv)
+            return True
+        # Neither the dtype nor the rank of a tensor argument is read: the
+        # flat operands stand for the int8 / fp32 views the function was
+        # compiled with, and the raw handle for the stream.
+        flat = _FlydslFlatOperand
+        out = flat(Out.data_ptr, mn)
+        if semaphore is None:
+            args = (
+                flat(XQ.data_ptr, M * K),
+                flat(WQ.data_ptr, N * K),
+                out,
+                flat(x_scale.data_ptr, M),
+                flat(w_scale.data_ptr, N),
+                M,
+                N,
+                values[-1],
+            )
+        else:
+            args = (
+                out,
+                out,
+                semaphore,
+                flat(XQ.data_ptr, M * K),
+                flat(WQ.data_ptr, N * K),
+                flat(x_scale.data_ptr, M),
+                flat(w_scale.data_ptr, N),
+                bias,
+                M,
+                N,
+                values[-1],
+            )
+        cf(*args)
+        if block is None:
+            record[9] = _flydsl_bpreshuffle_block(cf, args, varying, values)
+        return True
+    from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+
     int8 = torch.int8
     # Contiguous operands: ravel() is the flat view, at less host time than
     # view(-1).
@@ -233,8 +466,7 @@ def _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out) -> bool:
     if w_scale.dim() != 1:
         w_scale = w_scale.ravel()
     if semaphore is None:
-        # 8-wave launcher: (A, B, C, A scale, B scale, M, N, stream).
-        run(
+        _run_compiled(
             launcher,
             XQ.view(int8).ravel(),
             WQ.view(int8).ravel(),
@@ -243,11 +475,10 @@ def _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out) -> bool:
             w_scale,
             M,
             N,
-            stream_arg(device),
+            current_stream_arg(device),
         )
     else:
-        # 4-wave launcher without split-K: C is its own workspace.
-        run(
+        _run_compiled(
             launcher,
             out,
             out,
@@ -259,10 +490,165 @@ def _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out) -> bool:
             bias,
             M,
             N,
-            stream_arg(device),
+            current_stream_arg(device),
             specialization_key=key,
         )
+    if raw_stream is not None:
+        record[0] = _flydsl_bpreshuffle_handle(launcher, key)
+        record[9] = None
     return True
+
+
+def _flydsl_bpreshuffle_relaunch_1wave(
+    first,
+    name,
+    block_rows,
+    block_cols,
+    grid_class,
+    direct,
+    XQ,
+    WQ,
+    x_scale,
+    w_scale,
+    Out,
+) -> bool:
+    """``launch_1wave`` with the same checks, calling the compiled function
+    of the launch directly once ``launch_1wave`` has launched it: a small-M
+    1-wave call is host bound, and the dispatch through ``_run_compiled``
+    and the stream wrapper are about a sixth of its host time; from its
+    second direct launch on the function is launched from its argument block
+    (``_flydsl_bpreshuffle_block``). The caller has checked that every
+    operand is contiguous."""
+    x_shape = XQ.shape
+    w_shape = WQ.shape
+    if len(x_shape) != 2 or len(w_shape) != 2:
+        return False
+    M, K = x_shape
+    N = w_shape[0]
+    device = XQ.device
+    s_dtype = x_scale.dtype
+    n_mb = (M + block_rows - 1) // block_rows
+    # launch_1wave's key of the launch (a preshuffled B).
+    key = (
+        name,
+        True,
+        N,
+        K,
+        Out.dtype,
+        device,
+        grid_class(n_mb, (N + block_cols - 1) // block_cols),
+        s_dtype,
+    )
+    record = direct.get(key)
+    if record is None:
+        return first(direct, key, XQ, WQ, x_scale, w_scale, Out)
+    cf, binding, raw_stream, max_m, fp8, block = record
+    if (
+        w_shape[1] != K
+        or not 0 < M <= max_m
+        or Out.shape != (M, N)
+        or XQ.dtype not in fp8
+        or WQ.dtype not in fp8
+        or w_scale.dtype is not s_dtype
+        or x_scale.nelement() != M
+        or w_scale.nelement() != N
+        or WQ.device != device
+        or Out.device != device
+        or x_scale.device != device
+        or w_scale.device != device
+        or torch.cuda.current_device() != device.index
+    ):
+        return False
+    if binding is not None and binding.epoch != binding.cache.epoch:
+        # The AOT cache was invalidated: launch_1wave launches what it
+        # loads now.
+        direct.pop(key, None)
+        return first(direct, key, XQ, WQ, x_scale, w_scale, Out)
+    values = (
+        XQ.data_ptr(),
+        WQ.data_ptr(),
+        x_scale.data_ptr(),
+        w_scale.data_ptr(),
+        Out.data_ptr(),
+        M,
+        n_mb,
+        raw_stream(device.index),
+    )
+    if block:
+        pack, target, exe, argv = block.call
+        pack(target, 0, *values)
+        exe(argv)
+        return True
+    cf(*values)
+    if block is None:
+        # Scalar arguments: one slot each, the launch's own values.
+        record[5] = _flydsl_bpreshuffle_block(
+            cf, values, (0, 1, 2, 3, 4, 5, 6, 7), values
+        )
+    return True
+
+
+def _flydsl_bpreshuffle_first_1wave(
+    launch_1wave, launches, raw_stream, fp8, direct, key, XQ, WQ, x_scale, w_scale, Out
+) -> bool:
+    """``launch_1wave`` for a call ``_flydsl_bpreshuffle_relaunch_1wave`` has
+    no compiled function for; it keeps the one this launch dispatched to. A
+    kernel whose launches have none to keep goes back to ``launch_1wave``."""
+    name = key[0]
+    if not launch_1wave(XQ, WQ, x_scale, w_scale, Out, name, True):
+        return False
+    launcher, max_m, q_dtype = launches[key]
+    if q_dtype is not None:
+        fp8 = (q_dtype,)
+    cf = _flydsl_bpreshuffle_handle(launcher, None)
+    if cf is None:
+        _flydsl_bpreshuffle_records[name] = False
+    else:
+        binding = getattr(launcher, "_aiter_aot", None) or None
+        # Last: the function's argument block, None until its first direct
+        # launch.
+        direct[key] = [cf, binding, raw_stream, max_m, fp8, None]
+    return True
+
+
+def _flydsl_bpreshuffle_keep_1wave(kernel_name) -> None:
+    """Bind the relaunch of a 1-wave kernel the checked path is about to
+    launch. gfx950 only: every other arch, and an AOT replay, which stands in
+    for any arch, keep ``launch_1wave``."""
+    import os
+
+    if os.environ.get("AITER_AOT_REPLAY") == "1":
+        return
+    relaunch = False
+    if get_gfx() == "gfx950":
+        from .flydsl.gemm_a8w8_1wave import (
+            _FP8,
+            _LAUNCHES,
+            _grid_class,
+            launch_1wave,
+            parse_1wave_kernel_name,
+        )
+        from .flydsl.kernels.tensor_shim import _get_current_raw_stream
+
+        tile = parse_1wave_kernel_name(kernel_name)
+        # (row tiles, column tiles, INT8, preshuffled B)
+        if tile is not None and tile[3] and _get_current_raw_stream is not None:
+            relaunch = functools.partial(
+                _flydsl_bpreshuffle_relaunch_1wave,
+                functools.partial(
+                    _flydsl_bpreshuffle_first_1wave,
+                    launch_1wave,
+                    _LAUNCHES,
+                    _get_current_raw_stream,
+                    _FP8,
+                ),
+                kernel_name,
+                16 * int(tile[0]),
+                16 * int(tile[1]),
+                _grid_class,
+                {},
+            )
+    _flydsl_bpreshuffle_records.setdefault(kernel_name, relaunch)
 
 
 def _flydsl_bpreshuffle_keep(
@@ -294,10 +680,10 @@ def _flydsl_bpreshuffle_keep(
     ):
         return
     N, K = WQ.shape[0], XQ.shape[1]
-    known = _flydsl_bpreshuffle_records.get(kernel_name)
-    if known is not None and (N, K, Out.dtype, device) in known:
+    relaunch = _flydsl_bpreshuffle_records.get(kernel_name)
+    if relaunch and (N, K, Out.dtype, device) in relaunch.args[0]:
         return
-    from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+    from .flydsl.kernels import tensor_shim
 
     if parsed is None:
         from .flydsl.gemm_a8w8_bpreshuffle_8wave import (
@@ -315,31 +701,48 @@ def _flydsl_bpreshuffle_keep(
             waves_per_eu=cfg["waves_per_eu"],
             xcd_swizzle=cfg["xcd_swizzle"],
         )
-        key = bias = semaphore = None
+        key = bias = semaphore = sparse_launcher = None
+        sparse_max_m = 0
         # _validate: M * N * 2 and M * K below 2**31.
         max_m = min((_I32_MAX - 1) // (2 * N), (_I32_MAX - 1) // K)
     else:
-        from .flydsl.gemm_kernels import PRESHUFFLE_M_MAX, _preshuffle_launcher
+        from .flydsl.gemm_kernels import (
+            PRESHUFFLE_M_MAX,
+            _preshuffle_launcher,
+            preshuffle_a_lds_preload_max_m,
+        )
 
         tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split = parsed
         if k_split != 1:
             return
-        # The launcher flydsl_preshuffle_gemm_a8 runs: the same factory
-        # arguments in the same order, which is what its cache keys.
-        launcher = _preshuffle_launcher.lazy(
-            N=N,
-            K=K,
-            tile_m=tm,
-            tile_n=tn,
-            tile_k=tk,
-            in_dtype="fp8",
-            out_dtype="bf16" if Out.dtype == torch.bfloat16 else "fp16",
-            use_async_copy=bool(acp),
-            waves_per_eu=None if wpe <= 0 else wpe,
-            enable_scheduler=str(scheduler).lower() != "off",
-            xcd_swizzle=int(xcd_swizzle),
-            lds_stage=int(lds_stage),
-            split_k=1,
+        # The launchers flydsl_preshuffle_gemm_a8 runs: the same factory
+        # arguments in the same order, which is what its cache keys. The key
+        # of a record has no M, so it holds both the launcher of a dense grid
+        # and, for the M the wrapper sends there, the one of a sparse grid.
+        scheduler_on = str(scheduler).lower() != "off"
+        compile_kwargs = {
+            "N": N,
+            "K": K,
+            "tile_m": tm,
+            "tile_n": tn,
+            "tile_k": tk,
+            "in_dtype": "fp8",
+            "out_dtype": "bf16" if Out.dtype == torch.bfloat16 else "fp16",
+            "use_async_copy": bool(acp),
+            "waves_per_eu": None if wpe <= 0 else wpe,
+            "enable_scheduler": scheduler_on,
+            "xcd_swizzle": int(xcd_swizzle),
+            "lds_stage": int(lds_stage),
+            "split_k": 1,
+        }
+        launcher = _preshuffle_launcher.lazy(**compile_kwargs)
+        sparse_max_m = preshuffle_a_lds_preload_max_m(
+            N, tm, tn, tk, "fp8", bool(acp), scheduler_on, 1
+        )
+        sparse_launcher = (
+            _preshuffle_launcher.lazy(**compile_kwargs, a_lds_preload=True)
+            if sparse_max_m
+            else None
         )
         key = (torch.float32, torch.float32, device)
         # The placeholders of the launcher's bias and semaphore arguments.
@@ -349,17 +752,37 @@ def _flydsl_bpreshuffle_keep(
         # element counts of A and C as int32.
         i32_max = (1 << 31) - 1
         max_m = min(PRESHUFFLE_M_MAX, i32_max // K, i32_max // N)
-    if known is None:
-        known = _flydsl_bpreshuffle_records.setdefault(kernel_name, {})
-    known[N, K, Out.dtype, device] = (
-        _run_compiled,
+    if not relaunch:
+        relaunch = _flydsl_bpreshuffle_records[kernel_name] = functools.partial(
+            _flydsl_bpreshuffle_relaunch, {}
+        )
+
+    # The compiled function of the launch (None until the record's first
+    # launch through _run_compiled), then the launcher's AOT binding and
+    # torch's stream query, which that function is called with; last, that
+    # function's argument block (None until its first direct launch).
+    def record(launcher, sparse_max_m, sparse):
+        return [
+            None,
+            getattr(launcher, "_aiter_aot", None) or None,
+            tensor_shim._get_current_raw_stream,
+            launcher,
+            key,
+            max_m,
+            fp8,
+            bias,
+            semaphore,
+            None,
+            sparse_max_m,
+            sparse,
+        ]
+
+    # Last, the largest M of a sparse grid and the record of its launcher
+    # (0 and None when the kernel has none).
+    relaunch.args[0][N, K, Out.dtype, device] = record(
         launcher,
-        key,
-        max_m,
-        fp8,
-        current_stream_arg,
-        bias,
-        semaphore,
+        sparse_max_m,
+        record(sparse_launcher, 0, None) if sparse_max_m else None,
     )
 
 
@@ -384,14 +807,27 @@ def gemm_a8w8_bpreshuffle_flydsl(
     config: dict,
 ) -> Tensor:
     global _flydsl_launch_1wave
-    # A 4-wave / 8-wave call like one served before on gfx950 (the records
-    # exist on no other arch) skips the wrapper as well.
-    known = _flydsl_bpreshuffle_records.get(config.get("kernelName"))
-    if known is not None:
+    # A call like one served before on gfx950 (no other arch binds a relaunch)
+    # skips the dispatch and the wrapper below. A relaunch repeats the checks
+    # of launch_1wave, so a call it leaves to the checked path skips that too.
+    # A strided operand is what the checked path exists for (it copies): that
+    # is tested before any record lookup, A and Out first, so such a call
+    # costs one or two is_contiguous() here and no failed lookup.
+    relaunch = _flydsl_bpreshuffle_records.get(config.get("kernelName"))
+    if relaunch:
         with _no_torch_function_mode():
-            if _flydsl_bpreshuffle_relaunch(known, XQ, WQ, x_scale, w_scale, Out):
+            if (
+                XQ.is_contiguous()
+                and Out.is_contiguous()
+                and x_scale.is_contiguous()
+                and w_scale.is_contiguous()
+                and WQ.is_contiguous()
+                and relaunch(XQ, WQ, x_scale, w_scale, Out)
+            ):
                 return Out
-    launch_1wave = _flydsl_launch_1wave
+        launch_1wave = None
+    else:
+        launch_1wave = _flydsl_launch_1wave
     # A small-M launch is host bound: a 1-wave call like one served before
     # skips the dispatch below (launch_1wave repeats the checks it depends on).
     if launch_1wave is not None:
@@ -433,6 +869,8 @@ def gemm_a8w8_bpreshuffle_flydsl(
         from .flydsl.gemm_a8w8_1wave import launch_1wave, run_gemm_a8w8_1wave
 
         _flydsl_launch_1wave = launch_1wave
+        if relaunch is None:
+            _flydsl_bpreshuffle_keep_1wave(kernel_name)
         with _no_torch_function_mode():
             return run_gemm_a8w8_1wave(XQ, WQ, x_scale, w_scale, Out, kernel_name)
 
