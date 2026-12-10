@@ -101,7 +101,7 @@ def launcher_changes(kernel_name: str, N: int, K: int, low: int, high: int) -> l
 
     def variant(n_mb: int) -> tuple:
         return (
-            n_mb == 1 and (preshuffle_b or K < 512),
+            n_mb == 1,
             not preshuffle_b and _fenced(rt, ni, n_mb, nbg, N, K),
         )
 
@@ -240,10 +240,8 @@ def flydsl_1wave_gemm_a8w8(
     sb = _as_1d(w_scale, N, "w_scale", s_dtype)
     out_contig = Out.contiguous()
     n_mb = (M + 16 * rt - 1) // (16 * rt)
-    # An operand the grid reads once is loaded non-temporally: A with one column block, B with one m-block and,
-    # row-major, a short K. A long row of a row-major B is a stream the default cache policy serves faster than
-    # non-temporal loads (measured on row-major B only: a preshuffled B keeps the non-temporal load at every K).
-    w_nt = n_mb == 1 and (preshuffle_b or K < 512)
+    # An operand the grid reads once is loaded non-temporally: B with one m-block, A with one column block.
+    w_nt = n_mb == 1
     a_nt = N <= 16 * ni
     big_out = _big_out(rt, ni, M, N)
     nbg = (N + 16 * ni - 1) // (16 * ni)

@@ -1179,25 +1179,28 @@ def _flydsl_a8w8_untuned_kernel(
 
     From the tiles alone, no shape table:
 
-    * the 1-wave kernel of 16 x 16 output tiles when M is one 16-row block and
-      the launch is at most one workgroup (one wave) a CU. Such a call is host
-      bound, and that launch has the shorter host path; with more column
-      blocks than CUs the CK kernel wins part of the shapes in device time;
+    * the 1-wave kernel of 16 x 16 output tiles when M is less than one 16-row
+      block and the launch is at most one workgroup (one wave) a CU. Such a
+      call is host bound, and that launch has the shorter host path; with
+      more column blocks than CUs, or at M = 16 (a full row block of the CK
+      kernel, its fastest launch), the CK kernel wins part of the shapes in
+      device time;
     * the 8-wave kernel (a 256 x 256 output block a workgroup of 8 waves) when
       M fills the rows of one block, the launch puts ``waves`` =
       ``_A8W8_UNTUNED_FLYDSL_WAVES_PER_CU`` x the CUs of the device waves on
       it and its workgroups hold ``waves`` K steps (128 columns) of work
       between them; on a smaller grid or a shorter launch the CK kernel wins
       part of the shapes;
-    * None between the two (several row blocks, each reading B again, and too
-      few rows for the 8-wave block) and where no kernel fits the shape.
+    * None between the two (a full row block or several, each reading B
+      again, and too few rows for the 8-wave block) and where no kernel fits
+      the shape.
 
     Measured against CK at M = 1 .. 16384 x the (N, K) of the tuned table
     (cu_num 256), INT8 and FP8.
     """
     if importlib.util.find_spec("flydsl") is None:
         return None
-    if m <= 16:
+    if m < 16:
         from .flydsl.gemm_a8w8_1wave import fits_shape, kernel_name
 
         if -(-n // 16) > cu_num or not fits_shape(1, 1, m, n, k):

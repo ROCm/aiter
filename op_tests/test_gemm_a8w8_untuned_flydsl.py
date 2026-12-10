@@ -2,8 +2,9 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """gemm_a8w8 (row-major B) on a shape with no tuned row: the gfx950 FlyDSL
-defaults (the 1-wave tile of a one-block launch, the 8-wave block of a grid
-that fills the device), and the CK default kernel everywhere else."""
+defaults (the 1-wave tile of a launch of less than one row block, the 8-wave
+block of a grid that fills the device), and the CK default kernel everywhere
+else."""
 
 import pytest
 import torch
@@ -30,10 +31,12 @@ BLOCK_F8 = "flydsl_a8w8_8w_256x256x128_F8_F8_B16"
     "m, n, k, int8, cu_num, name",
     [
         (1, 1280, 8192, True, 256, TILE_I8),
-        (16, 4096, 1024, True, 256, TILE_I8),
-        (16, 4096, 1024, False, 256, TILE_F8),
+        (15, 4096, 1024, True, 256, TILE_I8),
+        (15, 4096, 1024, False, 256, TILE_F8),
         (9, 100, 5120, False, 256, TILE_F8),
-        # more row blocks than one, fewer rows than an 8-wave block
+        # a full row block or more, fewer rows than an 8-wave block
+        (16, 4096, 1024, True, 256, None),
+        (16, 1280, 8192, False, 256, None),
         (17, 1280, 8192, True, 256, None),
         (255, 131072, 8192, True, 256, None),
         # 8-wave blocks: 16 waves a CU on the grid, and as many K steps
@@ -47,13 +50,13 @@ BLOCK_F8 = "flydsl_a8w8_8w_256x256x128_F8_F8_B16"
         (512, 207616, 128, False, 256, None),
         (2048, 16384, 1000, True, 256, None),
         # more 16-column blocks than CUs
-        (16, 4100, 1024, True, 256, None),
+        (15, 4100, 1024, True, 256, None),
         (1, 8192, 1024, False, 256, None),
-        (16, 4096, 1024, True, 128, None),
-        (16, 2048, 1024, True, 128, TILE_I8),
+        (15, 4096, 1024, True, 128, None),
+        (15, 2048, 1024, True, 128, TILE_I8),
         # shapes the kernel does not take: K not in 128 steps, N not in 4s
-        (16, 1280, 1000, True, 256, None),
-        (16, 1282, 1024, True, 256, None),
+        (15, 1280, 1000, True, 256, None),
+        (15, 1282, 1024, True, 256, None),
     ],
 )
 def test_flydsl_a8w8_untuned_kernel(m, n, k, int8, cu_num, name):
@@ -109,7 +112,7 @@ def _run(monkeypatch, m, n, k, int8, **kwargs):
     "m, n, k, names",
     [
         (1, 1280, 8192, (TILE_I8, TILE_F8)),
-        (16, 4096, 1024, (TILE_I8, TILE_F8)),
+        (15, 4096, 1024, (TILE_I8, TILE_F8)),
         (5, 100, 512, (TILE_I8, TILE_F8)),
         (2048, 16384, 1024, (BLOCK_I8, BLOCK_F8)),
         (300, 131072, 1024, (BLOCK_I8, BLOCK_F8)),
@@ -128,7 +131,13 @@ def test_gemm_a8w8_untuned_runs_flydsl(monkeypatch, m, n, k, names, int8, dtype)
 @pytest.mark.parametrize("int8", [True, False])
 @pytest.mark.parametrize(
     "m, n, k",
-    [(17, 1280, 8192), (16, 4100, 1024), (256, 8192, 512), (2048, 10240, 2048)],
+    [
+        (16, 1280, 8192),
+        (17, 1280, 8192),
+        (15, 4100, 1024),
+        (256, 8192, 512),
+        (2048, 10240, 2048),
+    ],
 )
 def test_gemm_a8w8_untuned_other_shapes_run_ck(monkeypatch, m, n, k, int8):
     out, ran, ck = _run(monkeypatch, m, n, k, int8)
@@ -137,7 +146,7 @@ def test_gemm_a8w8_untuned_other_shapes_run_ck(monkeypatch, m, n, k, int8):
 
 
 def test_gemm_a8w8_untuned_calls_flydsl_does_not_take_run_ck(monkeypatch):
-    m, n, k = 16, 1280, 1024
+    m, n, k = 15, 1280, 1024
     bias = torch.zeros(n, dtype=dtypes.bf16, device="cuda")
     out, ran, ck = _run(monkeypatch, m, n, k, True, bias=bias)
     assert ran == [] and torch.equal(out, ck)
@@ -147,5 +156,5 @@ def test_gemm_a8w8_untuned_calls_flydsl_does_not_take_run_ck(monkeypatch):
 
 def test_gemm_a8w8_untuned_other_arch_runs_ck(monkeypatch):
     monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx942")
-    out, ran, ck = _run(monkeypatch, 16, 1280, 1024, True)
+    out, ran, ck = _run(monkeypatch, 15, 1280, 1024, True)
     assert ran == [] and torch.equal(out, ck)
