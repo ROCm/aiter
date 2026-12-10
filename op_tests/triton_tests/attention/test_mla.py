@@ -37,6 +37,7 @@ def input_helper(
     num_blocks: int | None,
     varlen: bool,
     device: str = "cuda",
+    seq_lens_kv: list[int] | None = None,
 ):
     """Generates the paged-KV shapes/tensors shared by the decode and prefill
     tests. ``decode_qlen > 0`` fixes the query length (decode); ``0`` lets it
@@ -45,17 +46,25 @@ def input_helper(
     ``num_blocks`` is the size of the block pool to draw (possibly repeated)
     block indices from. Pass ``None`` to instead allocate exactly as many
     blocks as needed and assign each sequence a unique set of blocks (e.g. for
-    benchmarking realistic KV cache footprint/bandwidth)."""
+    benchmarking realistic KV cache footprint/bandwidth).
+
+    ``seq_lens_kv`` sets explicit per-sequence KV lengths; it overrides
+    ``ctx_lens``/``varlen`` for the KV side."""
     qk_head_dim = kv_lora_rank + qk_rope_head_dim
 
     cu_seqlens_q = torch.zeros(batch_size + 1, dtype=torch.int, device=device)
     seq_lens_qo = torch.empty(batch_size, dtype=torch.int, device=device)
-    seq_lens_kv = torch.empty(batch_size, dtype=torch.int, device=device)
-    if varlen:
+    if seq_lens_kv is not None:
+        assert len(seq_lens_kv) == batch_size
+        seq_lens_kv = torch.tensor(seq_lens_kv, dtype=torch.int, device=device)
+    elif varlen:
+        seq_lens_kv = torch.empty(batch_size, dtype=torch.int, device=device)
         for i in range(batch_size):
             seq_lens_kv[i] = max(random.normalvariate(ctx_lens, ctx_lens / 2), ctx_lens)
     else:
-        seq_lens_kv.fill_(ctx_lens)
+        seq_lens_kv = torch.full(
+            (batch_size,), ctx_lens, dtype=torch.int, device=device
+        )
     if decode_qlen > 0:
         seq_lens_qo.fill_(decode_qlen)
     else:
@@ -1108,12 +1117,24 @@ def _paged_seq_info(block_table, seq_lens, use_2d_view):
 
 
 def _mla_gluon_paged(
-    mla_gluon, q_nope, q_pe, kv_c, page_table, seq_info, use_2d_view, kv_scale, info
+    mla_gluon,
+    q_nope,
+    q_pe,
+    kv_c,
+    page_table,
+    seq_info,
+    use_2d_view,
+    kv_scale,
+    info,
+    q_scale=1.0,
+    sm_scale=None,
 ):
     """mla_gluon with q [batch, qlen, nhead, d]; returns (o, lse) in that shape."""
     batch, qlen, nhead, kv_lora_rank = q_nope.shape
     if qlen == 1:
         q_nope, q_pe = q_nope[:, 0], q_pe[:, 0]
+    if sm_scale is None:
+        sm_scale = 1.0 / (kv_c.shape[-1] ** 0.5)
     o = torch.empty(q_nope.shape, dtype=torch.bfloat16, device="cuda")
     o, lse = mla_gluon(
         q_nope=q_nope,
@@ -1122,13 +1143,14 @@ def _mla_gluon_paged(
         o=o,
         page_table=page_table,
         seq_info=seq_info,
-        sm_scale=1.0 / (kv_c.shape[-1] ** 0.5),
+        sm_scale=sm_scale,
         k_pe=None,
         kv_pe_offset=kv_lora_rank,
         use_2d_view=use_2d_view,
         kv_scale=kv_scale,
         return_lse=True,
         kv_split_info=info,
+        q_scale=q_scale,
     )
     return o.view(batch, qlen, nhead, kv_lora_rank), lse.view(batch, qlen, nhead)
 
@@ -1231,21 +1253,86 @@ def test_mla_gluon_decode_split_rebalance(batch, qlen, nhead, kv_dtype, use_2d_v
     torch.testing.assert_close(lse, lse_ref, atol=1e-3, rtol=0)
 
 
+@pytest.mark.parametrize("with_sink", [True, False])
+@pytest.mark.parametrize("num_queries", [64, 256])
+def test_mla_gluon_prefill_attn_sink(num_queries, with_sink):
+    """Prefill mode with 64 heads (bh64): 64 queries get 4 KV splits, 256 one. The
+    sink is in the softmax once for each query, not once for each split, and an
+    empty query gives o = 0 and lse = sink (-inf without a sink)."""
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("Gluon MLA decode is gfx950-only")
+    from aiter.ops.triton.gluon.mla_gluon import mla_gluon
+
+    random.seed(0)
+    torch.manual_seed(0)
+    nhead = 64
+    # bh64 needs more than 3 * BLOCK_N keys in each split
+    lens = [random.randint(1000, 3000) for _ in range(num_queries)]
+    lens[2] = 0
+    kv_c, block_table, q_nope, _ = _split_rebalance_inputs(
+        len(lens), 1, nhead, torch.bfloat16, max(lens)
+    )
+    # one 512-wide row is the key and the value
+    kv_c = kv_c[:, :512].contiguous()
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    page_table, seq_info = _paged_seq_info(block_table, seq_lens, use_2d_view=False)
+    sm_scale = 1.0 / (kv_c.shape[-1] ** 0.5)
+    attn_sink = (
+        torch.randn(nhead, dtype=torch.float32, device="cuda") + 4.0
+        if with_sink
+        else None
+    )
+    o, lse = mla_gluon(
+        q_nope=q_nope[:, 0],
+        q_pe=None,
+        kv_c=kv_c,
+        # NaN, so that a row the kernel does not write fails
+        o=torch.full(
+            q_nope[:, 0].shape, float("nan"), dtype=torch.bfloat16, device="cuda"
+        ),
+        page_table=page_table,
+        seq_info=seq_info,
+        sm_scale=sm_scale,
+        # the bh64 bound is for non-empty splits; an empty query returns before
+        # the main loop
+        min_kv_seq_len=min(n for n in lens if n),
+        return_lse=True,
+        has_pe=False,
+        attn_sink=attn_sink,
+    )
+    o_ref, lse_ref = _mla_gluon_ref(
+        q_nope, q_nope[..., :0], kv_c, lens, block_table, sm_scale, 1.0, attn_sink
+    )
+    scale = o_ref.abs().max().item()
+    torch.testing.assert_close(
+        o.view(o_ref.shape).float(), o_ref, atol=2**-6 * scale, rtol=2**-6
+    )
+    torch.testing.assert_close(lse.view(lse_ref.shape), lse_ref, atol=1e-3, rtol=0)
+
+
+# 200 sequences: one KV split each by default; the shorter long sequence keeps
+# kv_c below 2 GB
+@pytest.mark.parametrize("batch, long_len", [(60, 12000), (200, 6000)])
+@pytest.mark.parametrize("split_rebalance", [True, False])
 @pytest.mark.parametrize("qlen", [1, 2])
 @pytest.mark.parametrize(
     "nhead, kv_dtype", [(8, torch.float8_e4m3fn), (16, torch.bfloat16)]
 )
-def test_mla_gluon_decode_split_rebalance_attn_sink(qlen, nhead, kv_dtype):
-    """With kv_split_info, a sequence has several segments; the sink is in the
-    softmax once for each sequence, not once for each segment."""
+def test_mla_gluon_decode_attn_sink(
+    batch, long_len, split_rebalance, qlen, nhead, kv_dtype
+):
+    """With several KV splits (60 sequences: 2 or 4 each by default, more for the
+    long ones with kv_split_info) the sink is in the softmax once for each
+    sequence, not once for each split; with one split (200 sequences) an empty
+    sequence gives o = 0 and lse = sink."""
     if DEVICE_ARCH != "gfx950":
         pytest.skip("Gluon MLA decode is gfx950-only")
     from aiter.ops.triton.gluon.mla_gluon import mla_gluon, mla_gluon_split_metadata
 
     random.seed(0)
     torch.manual_seed(0)
-    lens = [random.randint(qlen, 3000) for _ in range(60)]
-    lens[1] = 12000
+    lens = [random.randint(qlen, 3000) for _ in range(batch)]
+    lens[1] = long_len
     if qlen == 1:
         lens[2] = 0
     kv_c, block_table, q_nope, q_pe = _split_rebalance_inputs(
@@ -1256,13 +1343,18 @@ def test_mla_gluon_decode_split_rebalance_attn_sink(qlen, nhead, kv_dtype):
     sm_scale = 1.0 / (kv_c.shape[-1] ** 0.5)
     # sinks near the logits, so that they change the softmax
     attn_sink = torch.randn(nhead, dtype=torch.float32, device="cuda") + 4.0
-    info = mla_gluon_split_metadata(seq_lens, nhead, kv_dtype, qlen=qlen)
+    info = (
+        mla_gluon_split_metadata(seq_lens, nhead, kv_dtype, qlen=qlen)
+        if split_rebalance
+        else None
+    )
     q_n, q_p = (q_nope[:, 0], q_pe[:, 0]) if qlen == 1 else (q_nope, q_pe)
     o, lse = mla_gluon(
         q_nope=q_n,
         q_pe=q_p,
         kv_c=kv_c,
-        o=torch.empty(q_n.shape, dtype=torch.bfloat16, device="cuda"),
+        # NaN, so that a row the kernel does not write fails
+        o=torch.full(q_n.shape, float("nan"), dtype=torch.bfloat16, device="cuda"),
         page_table=block_table,
         seq_info=seq_lens,
         sm_scale=sm_scale,
@@ -1280,6 +1372,110 @@ def test_mla_gluon_decode_split_rebalance_attn_sink(qlen, nhead, kv_dtype):
         o.view(o_ref.shape).float(), o_ref, atol=2**-6 * scale, rtol=2**-6
     )
     torch.testing.assert_close(lse.view(lse_ref.shape), lse_ref, atol=1e-3, rtol=0)
+
+
+def _fp8_query(q, q_scale):
+    """q / q_scale in float8_e4m3fn, and its dequantized fp32 value."""
+    q_fp8 = (q.float() / q_scale).to(torch.float8_e4m3fn)
+    return q_fp8, q_fp8.float() * q_scale
+
+
+@pytest.mark.parametrize("qlen", [1, 2])
+@pytest.mark.parametrize("nhead", [8, 16, 32])
+@pytest.mark.parametrize("use_2d_view", [True, False])
+@pytest.mark.parametrize("split_rebalance", [False, True])
+def test_mla_gluon_decode_fp8_query(qlen, nhead, use_2d_view, split_rebalance):
+    """fp8 query (fp8 QK and PV) against an fp32 reference on the same fp8 data."""
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("Gluon MLA decode is gfx950-only")
+    from aiter.ops.triton.gluon.mla_gluon import mla_gluon, mla_gluon_split_metadata
+
+    random.seed(0)
+    torch.manual_seed(0)
+    lens = [random.randint(qlen, 3000) for _ in range(60)]
+    lens[1] = 12000
+    if qlen == 1:
+        lens[2] = 0
+    kv_dtype = torch.float8_e4m3fn
+    kv_c, block_table, q_nope, q_pe = _split_rebalance_inputs(
+        len(lens), qlen, nhead, kv_dtype, max(lens)
+    )
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    page_table, seq_info = _paged_seq_info(block_table, seq_lens, use_2d_view)
+    kv_scale, q_scale = 0.5, 0.25
+    q_nope, q_nope_ref = _fp8_query(q_nope, q_scale)
+    q_pe, q_pe_ref = _fp8_query(q_pe, q_scale)
+    info = None
+    if split_rebalance:
+        info = mla_gluon_split_metadata(
+            seq_info, nhead, kv_dtype, qlen=qlen, use_2d_view=use_2d_view
+        )
+    sm_scale = 1.0 / (kv_c.shape[-1] ** 0.5)
+    o, lse = _mla_gluon_paged(
+        mla_gluon,
+        q_nope,
+        q_pe,
+        kv_c,
+        page_table,
+        seq_info,
+        use_2d_view,
+        kv_scale,
+        info,
+        q_scale=q_scale,
+    )
+    o_ref, lse_ref = _mla_gluon_ref(
+        q_nope_ref, q_pe_ref, kv_c, lens, block_table, sm_scale, kv_scale
+    )
+    # fp8 probabilities have 3 mantissa bits, so the output error is larger
+    # than for a bf16 query (about the error of an fp8 attention with fp8 P).
+    # The mean bound catches a bias that the max bound allows.
+    scale = o_ref.abs().max().item()
+    torch.testing.assert_close(o.float(), o_ref, atol=2**-4 * scale, rtol=0)
+    mean_err = (o.float() - o_ref).abs().mean().item()
+    assert mean_err <= 2**-7 * scale, f"mean err {mean_err:.3e} (scale {scale:.3e})"
+    torch.testing.assert_close(lse, lse_ref, atol=1e-3, rtol=0)
+
+
+def test_mla_gluon_fp8_query_rejects():
+    """An fp8 query runs only in the bh16bn128 decode, with a bf16 o."""
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("Gluon MLA decode is gfx950-only")
+    from aiter.ops.triton.gluon.mla_gluon import mla_gluon
+
+    fp8 = torch.float8_e4m3fn
+    batch, seq_len = 4, 256
+
+    def call(nhead=8, q_dtype=fp8, q_pe_dtype=fp8, kv_dtype=fp8, o_dtype=None, **kw):
+        f32 = torch.float32
+        q_nope = torch.randn((batch, nhead, 512), dtype=f32, device="cuda").to(q_dtype)
+        q_pe = torch.randn((batch, nhead, 64), dtype=f32, device="cuda").to(q_pe_dtype)
+        kv_c = torch.randn((batch * seq_len, 576), dtype=f32, device="cuda").to(
+            kv_dtype
+        )
+        o_dtype = o_dtype or torch.bfloat16
+        mla_gluon(
+            q_nope=q_nope,
+            q_pe=q_pe,
+            kv_c=kv_c,
+            o=torch.empty((batch, nhead, 512), dtype=o_dtype, device="cuda"),
+            page_table=torch.arange(
+                batch * seq_len, dtype=torch.int32, device="cuda"
+            ).view(batch, seq_len),
+            seq_info=torch.full((batch,), seq_len, dtype=torch.int32, device="cuda"),
+            sm_scale=0.1,
+            **kw,
+        )
+
+    with pytest.raises(AssertionError, match="needs fp8 KV"):
+        call(kv_dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="bh16bn128"):
+        call(nhead=128)
+    with pytest.raises(AssertionError, match="one dtype"):
+        call(q_pe_dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="o must be bf16"):
+        call(o_dtype=torch.float32)
+    with pytest.raises(AssertionError, match="q_scale is for an fp8 query"):
+        call(q_dtype=torch.bfloat16, q_pe_dtype=torch.bfloat16, q_scale=0.5)
 
 
 def test_mla_gluon_split_metadata_not_applicable():
@@ -1542,6 +1738,123 @@ def test_mla_decode_fwd_lds_pipeline_eligibility(
         assert isinstance(result, tuple) and len(result) == 3
     else:
         assert result is output
+
+
+def _strided_block_cache(blocks, row_stride, first_row=0):
+    n, block_size, num_kv_heads, head_dim = blocks.shape
+    num_rows = first_row + n
+    flat = torch.full(
+        (num_rows * row_stride,), 0xFF, dtype=torch.uint8, device=blocks.device
+    ).view(blocks.dtype)
+    cache = flat.as_strided(
+        (num_rows, block_size, num_kv_heads, head_dim),
+        (row_stride, num_kv_heads * head_dim, head_dim, 1),
+    )
+    cache[first_row:].copy_(blocks)
+    return cache
+
+
+def _paged_decode_inputs(ctx_lens, q_len, num_query_heads, block_size, page=64):
+    kv_lora_rank, qk_rope_head_dim = 512, 64
+    cu_seqlens_q, seq_lens, max_seqlen, blocks, kv, q, _, _ = input_helper(
+        batch_size=len(ctx_lens),
+        ctx_lens=max(ctx_lens),
+        decode_qlen=q_len,
+        num_query_heads=num_query_heads,
+        num_kv_heads=1,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_size=block_size,
+        num_blocks=None,
+        varlen=False,
+        seq_lens_kv=[c + q_len for c in ctx_lens],
+    )
+    # Expand each block id into the ids of the pages it holds.
+    pages_per_block = block_size // page
+    page_table = (
+        blocks[:, :, None] * pages_per_block
+        + torch.arange(pages_per_block, dtype=torch.int32, device=blocks.device)
+    ).view(blocks.shape[0], -1)
+    return {
+        "q": q.clamp_(-4, 4).to(e4m3_dtype),
+        "kv": kv.clamp_(-4, 4).to(e4m3_dtype),
+        "page_table": page_table,
+        "seq_lens": seq_lens,
+        "cu_seqlens_q": cu_seqlens_q,
+        "max_seqlen": max_seqlen,
+        "kv_lora_rank": kv_lora_rank,
+        "qk_rope_head_dim": qk_rope_head_dim,
+        "pages_per_block": pages_per_block,
+        "page": page,
+    }
+
+
+def _run_paged_decode(inp, kv_buffer, page_table, pages_per_block):
+    q = inp["q"]
+    out = torch.full(
+        (q.shape[0], q.shape[1], inp["kv_lora_rank"]),
+        float("nan"),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    mla_decode_fwd(
+        q,
+        kv_buffer,
+        out,
+        inp["cu_seqlens_q"],
+        inp["seq_lens"],
+        inp["max_seqlen"],
+        page_table,
+        1.0 / (q.shape[-1] ** 0.5),
+        inp["kv_lora_rank"],
+        inp["qk_rope_head_dim"],
+        True,
+        torch.tensor([0.05], dtype=torch.float32, device="cuda"),
+        torch.tensor([0.07], dtype=torch.float32, device="cuda"),
+        pages_per_block=pages_per_block,
+    )
+    return out
+
+
+def _check_strided_matches_contiguous(inp, row_stride, first_row=0):
+    kv, page, ppb = inp["kv"], inp["page"], inp["pages_per_block"]
+    ref = _run_paged_decode(
+        inp, kv.view(-1, page, 1, kv.shape[-1]), inp["page_table"], 1
+    )
+    assert torch.isfinite(ref.float()).all()
+    cache = _strided_block_cache(kv, row_stride, first_row)
+    out = _run_paged_decode(inp, cache, inp["page_table"] + first_row * ppb, ppb)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("block_size", [2048, 1024])
+@pytest.mark.parametrize("q_len", [1, 8])
+@pytest.mark.parametrize("num_query_heads", [24, 96])
+@pytest.mark.parametrize("ctx_lens", [[1, 777, 4100, 131064], [2047, 2048, 2049]])
+@torch.inference_mode()
+def test_mla_decode_fwd_strided_blocks(block_size, q_len, num_query_heads, ctx_lens):
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("pages_per_block is gfx1250 only")
+    torch.manual_seed(0)
+    inp = _paged_decode_inputs(ctx_lens, q_len, num_query_heads, block_size)
+    _check_strided_matches_contiguous(inp, block_size * inp["kv"].shape[-1] + 8)
+
+
+@torch.inference_mode()
+def test_mla_decode_fwd_strided_blocks_over_4gb():
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("pages_per_block is gfx1250 only")
+    block_size, head_dim = 2048, 576
+    row_stride = 3 * block_size * head_dim + 5 * 576 + 64
+    num_rows = (2**32 + 2**30) // row_stride + 1
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < num_rows * row_stride + 2**31:
+        pytest.skip("needs ~7 GiB free")
+    torch.manual_seed(0)
+    inp = _paged_decode_inputs([40 * 1024, 30 * 1024 + 17], 8, 96, block_size)
+    first_row = num_rows - inp["kv"].shape[0]
+    assert first_row * row_stride > 2**31
+    _check_strided_matches_contiguous(inp, row_stride, first_row)
 
 
 @pytest.mark.parametrize("query_stride", [1, 2])
