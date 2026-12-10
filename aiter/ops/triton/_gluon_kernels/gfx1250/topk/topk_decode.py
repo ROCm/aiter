@@ -288,7 +288,8 @@ def _sample_threshold(row, L, K: gl.constexpr, S: gl.constexpr, hist, sm):
     if ok & (cnt <= gl.maximum(m // 8, 16)):
         T = _key(vlo + b.to(gl.float32) / sc) - 1
     else:
-        T, _t = _select(sk, valid, m, lo, hi, hist, sm, 2)
+        # three levels resolve the exact key: a tie group at T goes to the tie lists, not the candidates
+        T, _t = _select(sk, valid, m, lo, hi, hist, sm, 3)
     return T
 
 
