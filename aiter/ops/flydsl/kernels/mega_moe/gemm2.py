@@ -1026,20 +1026,18 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
         return _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, base, load_next, M_REP, NACC, a_look, w_groups)
 
     # Prologue: the A scales and the first A step; every wave's copies land before the first LDS read.
-    if const_expr(pre is None):
+    def prologue():
         issue_a_scale_lds_u128(arg_ascale, lds_base_i32, as_lds_off, m_row, wave, lane, INTER=INTER, NW=NW,
             rows=ROWS, atom=a_atom)
         issue_a(0, fx.Int32(0))
-        b0 = [load_ni(ni, fx.Int32(0)) for ni in range_constexpr(NACC)]
-        sb0 = load_sb(fx.Int32(0))
+        return [load_ni(ni, fx.Int32(0)) for ni in range_constexpr(NACC)], load_sb(fx.Int32(0))
+
+    if const_expr(pre is None):
+        b0, sb0 = prologue()
     else:
         pf = Vec.from_elements([fx.Int32(pre[1][i]) for i in range_constexpr(PF_N)], fx.Int32)
         if pre[0] == fx.Int32(0):
-            issue_a_scale_lds_u128(arg_ascale, lds_base_i32, as_lds_off, m_row, wave, lane, INTER=INTER, NW=NW,
-                rows=ROWS, atom=a_atom)
-            issue_a(0, fx.Int32(0))
-            pf = Vec.from_elements(_u128_pf_flat([load_ni(ni, fx.Int32(0)) for ni in range_constexpr(NACC)],
-                load_sb(fx.Int32(0)), e_raw), fx.Int32)
+            pf = Vec.from_elements(_u128_pf_flat(*prologue(), e_raw), fx.Int32)
         b0 = [[Vec.from_elements([fx.Int32(pf[(ni * 2 + h) * 4 + i]) for i in range_constexpr(4)], fx.Int32)
             for h in range_constexpr(2)] for ni in range_constexpr(NACC)]
         sb0 = [fx.Int32(pf[NACC * 8 + g]) for g in range_constexpr(NB_SC)]

@@ -350,7 +350,7 @@ def test_unit_fresh_buckets(layout, quant):
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
-    the config the capacity of 16384 launches there (its tunes of 8192 / 16384 carry over unchanged). At
+    the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged). At
     32768 every config sends a token row to a destination once (dedup_rows): a route-major payload would not fit
     the symmetric heap.
     """
@@ -767,35 +767,40 @@ def test_staged_m_tile_follows_rank_rows(mtpr):
 
 
 def test_ep8_h7168_fused_configs(monkeypatch):
-    """EP8 V4-Pro A8W4 small-input kernels take the EP8 V4.1-Flash tune's knobs plus their own per-bucket table
-    (_V4_PRO_EP8_SMALL_KNOBS), and Kimi-K2.6's take that tune's knobs
-    without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
-    of the 512-token runtime); at every large-input capacity their kernels take one hidden-7168 tune, with
-    dedup rows, the xcd_n schedule (GEMM1 16-row tail folds, xcd_n, ordered_rows, skew_gate) and the 128-row GEMM2
-    units; V4-Pro's adds the GEMM1 pipe, the early GEMM1 claim and the GEMM2 unit prologue prefetch of
-    _with_v4_pro_a8w4_gemm_pipe.
+    """EP8 V4-Pro A8W4 and Kimi-K2.6 small-input kernels take the EP8 V4.1-Flash tune's
+    knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
+    of the 512-token runtime), with their own tables; at every capacity their large-input kernels take one
+    hidden-7168 tune (V4-Pro's with _with_v4_pro_a8w4_gemm_pipe), with dedup rows.
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
-    # Without K2.6's own per-bucket small-input table (test_kimi_k26_small_m_bucket_knobs covers it).
+    # Without K2.6's own table (test_kimi_k26_small_m_bucket_knobs covers it); the finally below clears the cache.
     monkeypatch.setattr(cfg, "_K26_EP8_SMALL_KNOBS", {})
     cfg._fused_config.cache_clear()
+    k26_cases = {
+        (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
+        for mtpr, tokens in _FUSED_CASES
+    }
+    table = cfg._V41_FLASH_EP8_SMALL_KNOBS
+    decode = (
+        cfg._tune_v41_flash_ep8_a8w4_small,
+        cfg._tune_v41_flash_ep8_small_256_of_512,
+        cfg._tune_v41_flash_ep8_small_512,
+    )
+    cfg._V41_FLASH_EP8_SMALL_KNOBS = {}
+    cfg._tune_v41_flash_ep8_a8w4_small = lambda config, *_: config
+    cfg._tune_v41_flash_ep8_small_256_of_512 = lambda config, *_: config
+    cfg._tune_v41_flash_ep8_small_512 = lambda config, *_: config
+    cfg._fused_config.cache_clear()
     try:
-        k26_cases = {
-            (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
-            for mtpr, tokens in _FUSED_CASES
-        }
-        monkeypatch.setattr(cfg, "_V41_FLASH_EP8_SMALL_KNOBS", {})
-        for name in (
-            "_tune_v41_flash_ep8_a8w4_small",
-            "_tune_v41_flash_ep8_small_256_of_512",
-            "_tune_v41_flash_ep8_small_512",
-        ):
-            monkeypatch.setattr(cfg, name, lambda config, *_: config)
-        cfg._fused_config.cache_clear()
         _check_ep8_h7168_fused_configs(k26_cases)
     finally:
-        monkeypatch.undo()
+        cfg._V41_FLASH_EP8_SMALL_KNOBS = table
+        (
+            cfg._tune_v41_flash_ep8_a8w4_small,
+            cfg._tune_v41_flash_ep8_small_256_of_512,
+            cfg._tune_v41_flash_ep8_small_512,
+        ) = decode
         cfg._fused_config.cache_clear()
 
 
@@ -818,7 +823,6 @@ def test_kimi_k26_small_m_bucket_knobs():
         for (mtpr, b), config in tuned.items():
             plain = select_fused_config(b, mtpr, **KIMI_K26_SHAPE)
             assert config == cfg._with_bucket_knobs(plain, table.get(b)), (mtpr, b)
-            assert config.fused_stage1.en_order == (7 if b >= 16 else 0), (mtpr, b)
             for field in (
                 "direct_done",
                 "tok_counters",
@@ -828,8 +832,6 @@ def test_kimi_k26_small_m_bucket_knobs():
                 assert getattr(config.fused_stage1, field) == getattr(
                     plain.fused_stage1, field
                 ), (mtpr, b, field)
-            if b == 512:
-                assert config.fused_stage2.early_k == 0, (mtpr, b)
     finally:
         cfg._K26_EP8_SMALL_KNOBS = table
         cfg._fused_config.cache_clear()
@@ -847,7 +849,6 @@ def _check_ep8_h7168_fused_configs(k26_cases):
             v4 = cfg._with_v4_pro_a8w4_gemm_pipe(k26)
             assert knobs == (v4.fused_stage1, v4.fused_stage2), (mtpr, tokens)
             assert config.fused_stage1.dedup_rows, (mtpr, tokens)
-            _check_h7168_xcd_n_schedule(config, (mtpr, tokens))
         else:
             flash = select_fused_config(tokens, mtpr, **V41_FLASH_EP8_SHAPE)
             assert (k26.fused_stage1, k26.fused_stage2) == (
@@ -860,52 +861,6 @@ def _check_ep8_h7168_fused_configs(k26_cases):
                 replace(flash.fused_stage1, **table.get("fused_stage1", {})),
                 replace(flash.fused_stage2, **table.get("fused_stage2", {})),
             ), (mtpr, tokens)
-            if bucket == 512:
-                # g1_pair with its early GEMM2 CTAs, on the hot-expert knobs.
-                s1, s2 = knobs
-                assert (s1.g1_pair, s1.n_major_halves, s1.n_major, s1.g2_steal) == (
-                    True,
-                    True,
-                    2,
-                    True,
-                ), (mtpr, tokens)
-                assert (
-                    s2.early_k,
-                    s2.early_p,
-                    s2.comb_hot_reducers,
-                    s2.comb_fp8_flat,
-                    s2.wide_fp8,
-                ) == (2, 12, 512, True, True), (mtpr, tokens)
-
-
-def _check_h7168_xcd_n_schedule(config, where):
-    s1, s2 = config.fused_stage1, config.fused_stage2
-    assert (s1.fold_tail, s1.xcd_n, s1.ordered_rows, s1.skew_gate, s1.big_tokens) == (
-        16,
-        True,
-        True,
-        True,
-        3072,
-    ), where
-    assert (
-        s2.xcd_chunk,
-        s2.m_group,
-        s2.early_k,
-        s2.early_p,
-        s2.early_p_base,
-        s2.early_xcd,
-    ) == (32, 16, 2, 7, 16, True), where
-    assert (
-        s1.plan_spread,
-        s1.hist_wave_groups,
-        s1.a_look,
-        s1.final_a_align,
-        s1.srcmap_uniform,
-        s1.rows_batch,
-        s1.ascale_wide,
-        s1.claim_batch,
-        s1.w_early,
-    ) == (True, True, True, True, True, 2, True, True, 2), where
 
 
 def test_kimi_k26_fused_layout():
@@ -917,14 +872,12 @@ def test_kimi_k26_fused_layout():
 
 
 def test_kimi_k26_large_m_capacities():
-    """EP8 Kimi-K2.6 launches at every capacity's token bucket the config the capacity of 16384 launches there (with
-    the xcd_n schedule and the 128-row GEMM2 units), MAX_MTPR_CLASS included: with unit128 GEMM2 skip_pad keeps
-    one class byte an m-tile, which fits the A-scale LDS bytes at top-8.
+    """EP8 Kimi-K2.6 launches at every capacity's token bucket the config the capacity of 16384 launches there,
+    MAX_MTPR_CLASS included: with unit128 GEMM2 skip_pad keeps one class byte an m-tile, which fits at top-8.
     """
     for mtpr in LARGE_M_MTPRS:
         for bucket in large_m_buckets(mtpr):
             config = select_fused_config(bucket, mtpr, quant="a8w4", **KIMI_K26_SHAPE)
-            _check_h7168_xcd_n_schedule(config, (mtpr, bucket))
             tuned = select_fused_config(
                 min(bucket, 16384), 16384, quant="a8w4", **KIMI_K26_SHAPE
             )

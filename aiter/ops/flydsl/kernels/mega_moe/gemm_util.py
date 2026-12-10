@@ -887,12 +887,9 @@ class MfmaScaleGU:
     def call_pipe_km(self, a_load, b_prev, acc, sa, sb, load_next_k):
         """K-half-major pipe: every row group of K-half 0, then every row group of K-half 1.
 
-        A K-half's B is dead after its last row group, so ``load_next_k(ni, ksub)`` issues its next-step load right
-        there into the same registers. The A-major pipe needs a second B buffer instead, whose loop-carried copy waits
-        at the top of every step for the loads issued late in the step before; here no copy is needed and each half
-        has half a step to land in. Each row group's A fragment is read from LDS while the previous row group's
-        MFMAs run (whatever a_look). Every accumulator still adds K-half 0 before K-half 1, so the results are those
-        of call_pipe_am bit for bit.
+        A K-half's B is dead after its last row group, so ``load_next_k(ni, ksub)`` loads its next step into the same
+        registers there: no second B buffer (and no loop-carried copy waiting at every step's top) as in the A-major
+        pipe. Every accumulator still adds K-half 0 before K-half 1: the results are call_pipe_am's bit for bit.
         """
         nn = self._num_acc_n
         b_next = [[None] * _PACK for _ in range(nn)]
