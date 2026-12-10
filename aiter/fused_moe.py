@@ -212,8 +212,9 @@ _SORT_IMPL = _moe_sorting_impl
 def moe_sorting(*args, **kwargs):
     """`aiter.moev2.segments.sort.moe_sorting`. Code written before the sort moved there
     rebinds `aiter.fused_moe._moe_sorting_impl`; that still takes effect, with a warning,
-    for the callers of this function (#9070). It is not a supported API."""
-    if _moe_sorting_impl is not _SORT_IMPL:
+    for the legacy callers of this function, not inside a v2 call (#9070). It is not a
+    supported API."""
+    if _moe_sorting_impl is not _SORT_IMPL and not moev2_hooks.on_v2():
         _warn_sort_impl_rebound()
         kwargs["impl"] = _moe_sorting_impl
     return moev2_sort.moe_sorting(*args, **kwargs)

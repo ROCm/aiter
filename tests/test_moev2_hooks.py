@@ -77,6 +77,62 @@ def test_a_rebound_sort_implementation_runs_on_the_legacy_sort(monkeypatch, modu
         fm._warn_sort_impl_rebound.cache_clear()
 
 
+def test_a_rebound_sort_implementation_is_not_run_by_a_v2_whole_graph_call(
+    monkeypatch,
+):
+    """#9070: v2's whole-graph segment runs backends that legacy also calls, and the
+    gfx942 FlyDSL one sorts through `aiter.fused_moe.moe_sorting`. A rebinding of
+    `aiter.fused_moe._moe_sorting_impl` takes effect on the legacy call only."""
+    from types import SimpleNamespace
+
+    import torch
+
+    import aiter.fused_moe as fm
+    import aiter.ops.flydsl.fused_moe_gfx942 as backend
+    from aiter.moev2.execute import executor
+    from aiter.moev2.segments import sort
+
+    warnings, ran = [], []
+    monkeypatch.setattr(sort, "_USE_CK_MOE_SORTING", False)
+    monkeypatch.setattr(sort, "_USE_FLYDSL_MOE_SORTING", False)
+    monkeypatch.setattr(fm, "logger", SimpleNamespace(warning=warnings.append))
+    monkeypatch.setattr(
+        sort, "_moe_sorting_impl", lambda *args, **kwargs: ran.append("sort")
+    )
+    monkeypatch.setattr(
+        fm, "_moe_sorting_impl", lambda *args, **kwargs: ran.append("rebound")
+    )
+    topk_ids = torch.zeros((3, 2), dtype=torch.int32)
+    topk_weights = torch.ones((3, 2))
+    out = torch.empty((3, 128), dtype=torch.bfloat16)
+
+    def backend_impl(request):
+        backend.moe_sorting(
+            request.topk_ids, request.topk_weight, 8, 128, torch.bfloat16
+        )
+        return out
+
+    class Call(dict):
+        activation = quant_type = gate_mode = None
+        dtype = torch.bfloat16
+
+        def __missing__(self, key):
+            return None
+
+    call = Call(
+        hidden_states=out, w1=out, w2=out, topk_weight=topk_weights, topk_ids=topk_ids
+    )
+    metadata = SimpleNamespace(full_impl=backend_impl, ksplit=0)
+    fm._warn_sort_impl_rebound.cache_clear()
+    try:
+        assert executor.run_whole_graph(call, metadata, None, None) is out
+        assert (ran, warnings) == (["sort"], [])
+        backend.moe_sorting(topk_ids, topk_weights, 8, 128, torch.bfloat16)
+        assert ran == ["sort", "rebound"] and len(warnings) == 1
+    finally:
+        fm._warn_sort_impl_rebound.cache_clear()
+
+
 def test_clear_cache_clears_registered_caches():
     calls = []
 
