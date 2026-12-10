@@ -479,6 +479,17 @@ def spin_until_reached_i32_agent(addr_i64, target):
 
 
 @flyc.jit
+def spin_until_reached_i32_system(addr_i64, target, *, acquire=False):
+    """``spin_until_reached_i32_agent`` for a system-visible counter, one that a peer or a
+    copy engine writes; ``acquire`` makes every poll an acquire."""
+    target = fx.Int32(target)
+    cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
+    while cur - target < fx.Int32(0):
+        fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
+
+
+@flyc.jit
 def spin_until_eq_i32(addr_i64, val):
     """Spin until an i32 flag equals ``val``."""
     cur = fx.Int32(load_i32_acquire(addr_i64))
