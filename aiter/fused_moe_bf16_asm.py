@@ -226,7 +226,9 @@ def asm_moe(
                 a8 = torch.empty((M, model_dim), dtype=a8_type, device=device)
                 a8_scale = torch.empty(M, dtype=dtypes.fp32, device=device)
                 if per_tensor_quant_scale is None:
-                    aiter.dynamic_per_token_scaled_quant(a8, hidden_states, a8_scale)
+                    aiter.dynamic_per_token_scaled_quant(
+                        a8, hidden_states, a8_scale, per_token_scale=True
+                    )
                 else:
                     aiter.static_per_tensor_quant(
                         a8, hidden_states, per_tensor_quant_scale

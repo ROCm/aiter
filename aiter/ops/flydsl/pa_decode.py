@@ -1995,6 +1995,7 @@ def pa_decode(
                 quantized_output[:rows].view(rows, -1),
                 output.view(rows, -1),
                 output_scale[:rows],
+                per_token_scale=True,
             )
         # A tile that quantizes launches CTAs for the padded rows as the
         # one-partition direct kernel and as clusters of one sequence. Other
