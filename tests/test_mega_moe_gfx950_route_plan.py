@@ -144,6 +144,31 @@ def test_m31_ep8_fused_layout():
                 assert config.fused_stage1.bf16_rows_always
 
 
+def test_k3_fused_layout():
+    """EP8 Kimi-K3 (112 experts a rank, top-16): fused with its SiTUv2 without a clamp only, both quants; the
+    large-input route on every capacity past the small-input ones, its indexed payload (one row a token and
+    destination) and GEMM2 without skip_pad."""
+    k3 = dict(V4_PRO, model_dim=3584, inter_dim=3072, experts=896, topk=16)
+    k3.update(act="situv2", swiglu_limit=0.0)
+    for quant in ("a8w4", "a4w4"):
+        assert fused_layout_supported(**{**k3, "quant": quant})
+    assert not fused_layout_supported(**{**k3, "act": "silu"})
+    assert not fused_layout_supported(**{**k3, "swiglu_limit": 10.0})
+    shape = {
+        "world_size": 8,
+        "experts_per_rank": 112,
+        "model_dim": 3584,
+        "inter_dim": 3072,
+    }
+    assert all(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
+    for quant in ("a8w4", "a4w4"):
+        for mtpr in LARGE_M_MTPRS:
+            for bucket in large_m_buckets(mtpr):
+                config = select_fused_config(bucket, mtpr, **shape, quant=quant)
+                assert config.fused_stage1.dedup_rows
+                assert not config.fused_stage2.skip_pad
+
+
 def test_bf16_wire_drops_aligned_pair_stage2():
     """p2p_quant="none" (combine_wire="bf16") takes the plain Stage2 where "auto" tunes the FP8-only aligned pair."""
     hits = 0
@@ -1902,9 +1927,6 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
 # fused routes take at any power-of-two capacity (0: none), the calls past it go staged. Pending fills; an entry
 # goes once its profile is fused at every max_tokens.
 _PRODUCTION_STAGED = {
-    # Kimi-K3 (896 experts, top-16, SiTUv2): the small-input route only.
-    (8, 112, 3584, 3072, 16, "a8w4", "auto"): 512,
-    (8, 112, 3584, 3072, 16, "a4w4", "auto"): 512,
     # DeepSeek-V4.1-Flash DSpark draft MoE on EP2: not a fused layout.
     (2, 64, 5120, 2304, 3, "a8w4", "auto"): 0,
     (2, 64, 5120, 2304, 3, "a4w4", "auto"): 0,

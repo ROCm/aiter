@@ -340,7 +340,6 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
-            SMALL_M_ONLY_LAYOUTS,
             V41_FLASH_DRAFT_LAYOUTS,
         )
 
@@ -366,10 +365,6 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             )
             self.assertIn(layout, V41_FLASH_DRAFT_LAYOUTS)
             self.assertEqual(job["swiglu_limit"], mega_moe.SWIGLU_LIMIT)
-        self.assertFalse(
-            {(job["world_size"], job["experts_per_rank"], 5120, 2304) for job in draft}
-            & SMALL_M_ONLY_LAYOUTS
-        )
 
     def test_v41_flash_ep8_profile(self):
         from aiter.aot.flydsl import mega_moe

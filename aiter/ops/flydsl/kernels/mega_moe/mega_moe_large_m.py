@@ -318,6 +318,22 @@ def _token_row(addr, unit_i32=4):
     return ptr_buf_tensor(addr, fx.Int32, unit_elems=unit_i32)
 
 
+def _row_blocks(fz_n_i32, unit_i32):
+    """Column blocks of a token row (_token_row): a row of 512 values past whole blocks (Kimi-K3's 3584) ends on a
+    half block (_block_lane)."""
+    block = 64 * unit_i32
+    assert (
+        fz_n_i32 % (block // 2) == 0
+    ), "a token row must tile by 32-lane half column blocks"
+    return -(-fz_n_i32 // block)
+
+
+def _block_lane(lane, c, fz_n_i32, unit_i32):
+    """The unit lane ``lane`` copies in column block c: its own, or in a half block lane & 31's (lanes 32..63 load
+    and store the first 32 lanes' units again, the same bytes)."""
+    return lane & fx.Int32(31) if (c + 1) * 64 * unit_i32 > fz_n_i32 else lane
+
+
 @flyc.jit
 def _copy_token_row(source_rsrc, destination_rsrc, lane, *, fz_safe_end_i32, fz_n_i32):
     assert fz_n_i32 % 4 == 0, "a token row is copied in dwordx4 units"
@@ -1629,8 +1645,7 @@ def emit_presend(
     p_rx = dp(DispatchSlot.P2P_TOKEN)
     p_sc = dp(DispatchSlot.P2P_SCALE)
     p_row_arrived = dp(DispatchSlot.P2P_ROW_ARRIVED)
-    row_blocks = fz_n_i32 // (64 * fz_unit_i32)
-    assert row_blocks * 64 * fz_unit_i32 == fz_n_i32, "a token row must tile by 64-lane column blocks"
+    row_blocks = _row_blocks(fz_n_i32, fz_unit_i32)
     lane = fx.thread_idx.x & fx.Int32(63)
     warp = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.thread_idx.x >> fx.Int32(6)))
     r_idx = AddrBuffer(addr_in_idx)
@@ -1650,7 +1665,8 @@ def emit_presend(
             send_row = send_row & (lowest >= presend_from)
         if send_row:
             source_row = _token_row(addr_in_tok + fx.Int64(token) * fx.Int64(fz_nbytes), fz_unit_i32)
-            row_values = [buf_copy_load(source_row, lane + fx.Int32(c * 64), unit_elems=fz_unit_i32)
+            row_values = [buf_copy_load(source_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    unit_elems=fz_unit_i32)
                 for c in range_constexpr(row_blocks)]
             if const_expr(fz_enable_scales):
                 row_values.append(load_at(r_sc, token * fx.Int32(fz_scale_n_i32)
@@ -1659,7 +1675,8 @@ def emit_presend(
             destination_row = _token_row(ptr_buf_tensor(p_rx, fx.Int64)[destination]
                 + fx.Int64(token_row) * fx.Int64(fz_nbytes), fz_unit_i32)
             for c in range_constexpr(row_blocks):
-                buf_copy_store(destination_row, lane + fx.Int32(c * 64), row_values[c], unit_elems=fz_unit_i32)
+                buf_copy_store(destination_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    row_values[c], unit_elems=fz_unit_i32)
             if const_expr(fz_enable_scales):  # noqa: SIM102
                 if lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32):
                     store_at(row_values[-1], AddrBuffer(load_at(AddrBuffer(p_sc), destination, fx.Int64, 1)),
@@ -1694,8 +1711,7 @@ def emit_presend_ordered(
     p_rx = dp(DispatchSlot.P2P_TOKEN)
     p_sc = dp(DispatchSlot.P2P_SCALE)
     p_row_arrived = dp(DispatchSlot.P2P_ROW_ARRIVED)
-    row_blocks = fz_n_i32 // (64 * fz_unit_i32)
-    assert row_blocks * 64 * fz_unit_i32 == fz_n_i32, "a token row must tile by 64-lane column blocks"
+    row_blocks = _row_blocks(fz_n_i32, fz_unit_i32)
     lane = fx.thread_idx.x & fx.Int32(63)
     warp = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.thread_idx.x >> fx.Int32(6)))
     r_idx = AddrBuffer(addr_in_idx)
@@ -1741,7 +1757,8 @@ def emit_presend_ordered(
             row_token = word >> fx.Int32(3)
             row_destination = word & fx.Int32(7)
             source_row = _token_row(addr_in_tok + fx.Int64(row_token) * fx.Int64(fz_nbytes), fz_unit_i32)
-            row_values = [buf_copy_load(source_row, lane + fx.Int32(c * 64), unit_elems=fz_unit_i32)
+            row_values = [buf_copy_load(source_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    unit_elems=fz_unit_i32)
                 for c in range_constexpr(row_blocks)]
             if const_expr(fz_enable_scales):
                 row_values.append(load_at(r_sc, row_token * fx.Int32(fz_scale_n_i32)
@@ -1752,7 +1769,8 @@ def emit_presend_ordered(
         for token_row, peers, row_values in rows:
             destination_row = _token_row(peers[0] + fx.Int64(token_row) * fx.Int64(fz_nbytes), fz_unit_i32)
             for c in range_constexpr(row_blocks):
-                buf_copy_store(destination_row, lane + fx.Int32(c * 64), row_values[c], unit_elems=fz_unit_i32)
+                buf_copy_store(destination_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    row_values[c], unit_elems=fz_unit_i32)
             if const_expr(fz_enable_scales):  # noqa: SIM102
                 if lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32):
                     store_at(row_values[-1], AddrBuffer(peers[1]),
@@ -1881,8 +1899,7 @@ def emit_ordered_rows(
     a_claim = dp(DispatchSlot.LOCAL_CURSOR)
     r_copy = AddrBuffer(dp(DispatchSlot.PAIR_BASE))
     r_pair = AddrBuffer(dp(DispatchSlot.PAIR_ORDER))
-    row_blocks = fz_n_i32 // (64 * fz_unit_i32)
-    assert row_blocks * 64 * fz_unit_i32 == fz_n_i32, "a token row must tile by 64-lane column blocks"
+    row_blocks = _row_blocks(fz_n_i32, fz_unit_i32)
     r_sc = AddrBuffer(addr_in_sc, fx.Int32(fz_mtpr * fz_scale_n_i32 * 4))
     payload_epoch = (expected // fx.Int32(fz_npes)) * fx.Int32(2) - parity
     tid = fx.thread_idx.x
@@ -2000,7 +2017,8 @@ def emit_ordered_rows(
             for entry in entries:
                 token = entry & fx.Int32(0xFFFFFF)
                 source_row = _token_row(addr_in_tok + fx.Int64(token) * fx.Int64(fz_nbytes), fz_unit_i32)
-                row_values = [buf_copy_load(source_row, lane + fx.Int32(c * 64), unit_elems=fz_unit_i32)
+                row_values = [buf_copy_load(source_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    unit_elems=fz_unit_i32)
                     for c in range_constexpr(row_blocks)]
                 if const_expr(fz_enable_scales):
                     row_values.append(load_at(r_sc, token * fx.Int32(fz_scale_n_i32)
@@ -2013,7 +2031,8 @@ def emit_ordered_rows(
                 destination_row = _token_row(ptr_buf_tensor(p_rx, fx.Int64)[to]
                     + fx.Int64(token_row) * fx.Int64(fz_nbytes), fz_unit_i32)
                 for c in range_constexpr(row_blocks):
-                    buf_copy_store(destination_row, lane + fx.Int32(c * 64), row_values[c], unit_elems=fz_unit_i32)
+                    buf_copy_store(destination_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    row_values[c], unit_elems=fz_unit_i32)
                 if const_expr(fz_enable_scales):  # noqa: SIM102
                     if lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32):
                         store_at(row_values[-1], AddrBuffer(load_at(AddrBuffer(p_sc), to, fx.Int64, 1)),
@@ -2124,8 +2143,8 @@ def emit_dispatch_payload(
     assert dedup == batch_rows
     assert not presend_experts or batch_rows
     if const_expr(batch_rows):
-        row_blocks = fz_n_i32 // (64 * fz_unit_i32)
-        assert payload_chunk_rows <= num_waves * 64 and row_blocks * 64 * fz_unit_i32 == fz_n_i32
+        row_blocks = _row_blocks(fz_n_i32, fz_unit_i32)
+        assert payload_chunk_rows <= num_waves * 64
         assert not fz_enable_scales or fz_scale_n_i32 % 4 == 0
         r_sc = AddrBuffer(addr_in_sc, fx.Int32(fz_mtpr * fz_scale_n_i32 * 4))
         # The chunk's sent-row list in the (then idle) LDS pool: a count at word 4, the rows from word 16.
@@ -2372,7 +2391,8 @@ def emit_dispatch_payload(
                 values = []
                 for token in tokens:
                     source_row = _token_row(addr_in_tok + fx.Int64(token) * fx.Int64(fz_nbytes), fz_unit_i32)
-                    row_values = [buf_copy_load(source_row, lane + fx.Int32(c * 64), unit_elems=fz_unit_i32)
+                    row_values = [buf_copy_load(source_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    unit_elems=fz_unit_i32)
                         for c in range_constexpr(row_blocks)]
                     if const_expr(fz_enable_scales):
                         row_values.append(load_at(r_sc, token * fx.Int32(fz_scale_n_i32)
@@ -2383,7 +2403,8 @@ def emit_dispatch_payload(
                     token_row = rank * fx.Int32(fz_mtpr) + token
                     destination_row = _token_row(wt_token + fx.Int64(token_row) * fx.Int64(fz_nbytes), fz_unit_i32)
                     for c in range_constexpr(row_blocks):
-                        buf_copy_store(destination_row, lane + fx.Int32(c * 64), row_values[c], unit_elems=fz_unit_i32)
+                        buf_copy_store(destination_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    row_values[c], unit_elems=fz_unit_i32)
                     if const_expr(fz_enable_scales):  # noqa: SIM102
                         if lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32):
                             store_at(row_values[-1], wt_scale,
@@ -2480,7 +2501,8 @@ def emit_dispatch_payload(
                 values = []
                 for token in tokens:
                     source_row = _token_row(addr_in_tok + fx.Int64(token) * fx.Int64(fz_nbytes), fz_unit_i32)
-                    row_values = [buf_copy_load(source_row, lane + fx.Int32(c * 64), unit_elems=fz_unit_i32)
+                    row_values = [buf_copy_load(source_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    unit_elems=fz_unit_i32)
                         for c in range_constexpr(row_blocks)]
                     if const_expr(fz_enable_scales):
                         row_values.append(load_at(r_sc, token * fx.Int32(fz_scale_n_i32)
@@ -2491,7 +2513,8 @@ def emit_dispatch_payload(
                     token_row = rank * fx.Int32(fz_mtpr) + token
                     destination_row = _token_row(token_remote + fx.Int64(token_row) * fx.Int64(fz_nbytes), fz_unit_i32)
                     for c in range_constexpr(row_blocks):
-                        buf_copy_store(destination_row, lane + fx.Int32(c * 64), row_values[c], unit_elems=fz_unit_i32)
+                        buf_copy_store(destination_row, _block_lane(lane, c, fz_n_i32, fz_unit_i32) + fx.Int32(c * 64),
+                    row_values[c], unit_elems=fz_unit_i32)
                     if const_expr(fz_enable_scales):  # noqa: SIM102
                         if lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32):
                             store_at(row_values[-1], scale_remote_rsrc,
