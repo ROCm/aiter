@@ -309,8 +309,19 @@ KV_PRODUCER_WARPS = NUM_WAVES // 2
 # live at 4 VGPR each, num_prefetch = RING - 2*LAG in flight, instead of bursting a whole
 # tile before the first wmma. Keep RING a multiple of 4 -- an odd wrap flips slot parity,
 # costing a cycle on half the wmma.
-PVQK_RING = 20
 PVQK_LAG = 2
+
+
+def get_pvqk_ring_size(num_q_tiles, qk_hdim, vo_hdim):
+    """PV+QK ring depth. Empirical: tuned per (qk_hdim, vo_hdim) on sq=sk=16k/64k.
+    28 never spills on any config, but loses 0.6-3% on qk=256 and on v=64 unless
+    qk=128. num_q_tiles never changed the verdict."""
+    del num_q_tiles
+    if qk_hdim >= 256 or (vo_hdim == 64 and qk_hdim != 128):
+        return 20
+    return 28
+
+
 # Ring-head loads issued at the END of a body (under the softmax VALU) and carried across
 # the back edge, instead of at the top of the body that consumes them. Clamped to
 # num_prefetch; 0 restores the un-carried head. Costs 4 VGPR per carried load.
@@ -573,7 +584,7 @@ def _pv_qk_gemm(
     warp_type,
     o_acc_list=None,
     head=None,
-    ring=PVQK_RING,
+    ring,
     ring_lag=PVQK_LAG,
     vld_per_frag=2,
     phase="pvqk",
@@ -1556,6 +1567,7 @@ def _attention_core_multi_kv_tiles(
     K load, HI shadows it), which is why only this middle part is duplicated.
     """
     BLOCK_M = _block_m(num_q_tiles_per_wave)
+    _pvqk_ring = get_pvqk_ring_size(num_q_tiles_per_wave, qk_hdim, v_hdim)
     lane_idx = prologue["lane_idx"]
     kv_head = prologue["kv_head"]
     q_head_idx = prologue["q_head_idx"]
@@ -1717,7 +1729,7 @@ def _attention_core_multi_kv_tiles(
     _num_vld = v_mgr.num_ds_loads()
     _vld_group = v_mgr.loads_per_frag  # pin the head in whole V fragments
     _num_prefetch = _ring_num_prefetch(
-        _num_vld + k_mgr.num_ds_loads(), PVQK_RING, PVQK_LAG
+        _num_vld + k_mgr.num_ds_loads(), _pvqk_ring, PVQK_LAG
     )
     # The lagging half opens its body with softmax, so its ring head is issued there and
     # consumed after the barrier -- within one body, nothing to carry.
@@ -2159,6 +2171,7 @@ def _attention_core_multi_kv_tiles(
                 warp_type=warp_type,
                 o_acc_list=o_resc,
                 head=pvqk_head,
+                ring=_pvqk_ring,
                 tap=_bar_tap,
                 user_data=_bar_ud,
             )
@@ -2213,6 +2226,7 @@ def _attention_core_multi_kv_tiles(
                 warp_type=warp_type,
                 o_acc_list=o_acc,
                 head=pvqk_head,
+                ring=_pvqk_ring,
                 tap=_tap,
                 user_data=_tap_data,
                 unfence=PVQK_UNFENCE_GEMM,
@@ -2448,6 +2462,7 @@ def _attention_core_one_kv_tile(
     so the tile is never overwritten and the whole body needs exactly ONE barrier -- the
     fence that publishes the tile.
     """
+    _pvqk_ring = get_pvqk_ring_size(num_q_tiles_per_wave, qk_hdim, v_hdim)
     lane_idx = _lane_id()
     kv_head, q_head_idx, seq_idx = _packed_tile_indices(
         gqa_ratio, warp_idx, lane_idx, num_q_tiles_per_wave
@@ -2590,11 +2605,12 @@ def _attention_core_one_kv_tile(
         n_block=n_block,
         warp_type=WarpType.LO,
         o_acc_list=[[] for _ in range(num_q_tiles)],
+        ring=_pvqk_ring,
         phase="qk",
     )
 
     # PV's ring head goes out before softmax so its LDS latency hides under the VALU.
-    _num_prefetch = _ring_num_prefetch(v_mgr.num_ds_loads(), PVQK_RING, PVQK_LAG)
+    _num_prefetch = _ring_num_prefetch(v_mgr.num_ds_loads(), _pvqk_ring, PVQK_LAG)
     rocdl.sched_barrier(0)
     pv_head = []
     for j in range(_num_prefetch):
@@ -2647,6 +2663,7 @@ def _attention_core_one_kv_tile(
         warp_type=WarpType.LO,
         o_acc_list=None,
         head=pv_head,
+        ring=_pvqk_ring,
         phase="pv",
     )
 
