@@ -117,7 +117,10 @@ MLA_BENCH_MODELS: dict[str, str] = {
 def _last_number(stdout: str, label: str) -> float:
     """Return the last number on the last non-empty line of a bench's stdout."""
     lines = [line for line in stdout.splitlines() if line.strip()]
-    values = re.findall(r"-?\d+(?:\.\d+)?", lines[-1]) if lines else []
+    # Reject nan and inf. A failed shape prints them.
+    values = []
+    if lines and not re.search(r"\b(nan|inf)\b", lines[-1], re.IGNORECASE):
+        values = re.findall(r"-?\d+(?:\.\d+)?", lines[-1])
     if not values:
         last_line = lines[-1] if lines else ""
         raise ValueError(f"Unexpected {label} bench output format: {last_line!r}")
@@ -726,11 +729,16 @@ def call_function(
         if warning_output:
             # TODO: Replace this print statement with proper logging - warning.
             print(f"Warnings stream isn't empty: [{warning_output}]")
-        if stderr.getvalue():
+        stderr_output = stderr.getvalue()
+        if stderr_output:
             # TODO: Replace this print statement with proper logging - error.
-            print(f"Standard error stream isn't empty: [{stderr.getvalue()}]")
-        else:
+            print(f"Standard error stream isn't empty: [{stderr_output}]")
+        # Stderr alone does not fail the call. Parse stdout first.
+        try:
             result = validate_result(handler.parse_stdout(stdout.getvalue()), handler)
+        except (ValueError, IndexError):
+            if not stderr_output:
+                raise
     except OutOfResources as e:
         # Parse the error message to extract required LDS and hardware limit.
         # Expected format: "out of resource: shared memory, Required: XXXX, Hardware limit: XXXX..."
@@ -759,6 +767,12 @@ def call_function(
 def print_and_save_results(
     results: list[ResultRow], metric: str, output_file: str
 ) -> None:
+    # Every selected kernel can be skipped (unsupported arch, metric or shape).
+    # An empty frame has no Model column, so the report below would fail.
+    if not results:
+        print("\nNo results: every selected kernel or shape was skipped.")
+        return
+
     df = pd.DataFrame(results)
 
     # Exclude metric columns and rope_total_flops from Int64 conversion
