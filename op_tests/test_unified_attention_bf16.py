@@ -1785,3 +1785,114 @@ def test_fp8_kv_declines_bad_descales_and_q_descale(route_spy):
             v_descale=v_descale,
         )
     assert route_spy == []
+
+
+def test_fp8_kv_declines_scales_that_are_not_per_tensor(route_spy):
+    """Element 0 is the whole scale, so a dense per-head or per-sequence tensor
+    would be read as a global one. A broadcast view of a single element, which
+    is how vLLM passes its scales, stays acceptable."""
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64)
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    heads = torch.full((HQ * HKV,), FP8_K_SCALE, device=k.device)
+    with pytest.raises(RuntimeError, match="k_descale is per-tensor"):
+        _call(
+            q,
+            k8,
+            v8,
+            out,
+            cu,
+            used,
+            table,
+            backend="flydsl",
+            k_descale=heads,
+            v_descale=v_descale,
+        )
+    with pytest.raises(RuntimeError, match="v_descale is per-tensor"):
+        _call(
+            q,
+            k8,
+            v8,
+            out,
+            cu,
+            used,
+            table,
+            backend="flydsl",
+            k_descale=k_descale,
+            v_descale=heads,
+        )
+    assert route_spy == []
+    # A zero-stride view of one element is still per-tensor.
+    out.fill_(float("nan"))
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        backend="flydsl",
+        k_descale=k_descale.expand(4, HKV),
+        v_descale=v_descale.expand(4, HKV),
+    )
+    assert route_spy == ["uniform"]
+    _check(out, _reference(q, k_ref, v_ref, used, table))
+
+
+def test_fp8_kv_declines_one_descale_without_the_other(route_spy):
+    """The Triton fallback reads its descales only when both are given, so one
+    alone would mean different math on either side of the fallback."""
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64)
+    k8, v8, k_descale, v_descale, _, _ = _fp8_kv(k, v)
+    for scales in ({"k_descale": k_descale}, {"v_descale": v_descale}):
+        with pytest.raises(RuntimeError, match="given together or not at all"):
+            _call(q, k8, v8, out, cu, used, table, backend="flydsl", **scales)
+    assert route_spy == []
+
+
+def test_fp8_kv_declines_fake_descales(route_spy):
+    """``ptr_arg`` turns a FakeTensor into a null pointer, so a fake scale must
+    not reach a launch beside real Q/K/V."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64)
+    k8, v8, _, v_descale, _, _ = _fp8_kv(k, v)
+    with FakeTensorMode():
+        fake = torch.empty((1,), device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="FakeTensor"):
+        _call(
+            q,
+            k8,
+            v8,
+            out,
+            cu,
+            used,
+            table,
+            backend="flydsl",
+            k_descale=fake,
+            v_descale=v_descale,
+        )
+    assert route_spy == []
+
+
+def test_fp8_kv_zero_queries_with_a_positive_k_descale(route_spy):
+    """Every logit is then the same, so attention is uniform over the visible
+    keys. The kernels owe a finite positive ``softmax_scale * k_descale``, but
+    they owe nothing about Q."""
+    q, k, v, out, cu, used, table = _inputs((300, 129, 4097, 64), 64)
+    q.zero_()
+    k8, v8, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+    _call(
+        q,
+        k8,
+        v8,
+        out,
+        cu,
+        used,
+        table,
+        backend="flydsl",
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert route_spy == ["uniform"]
+    _check(out, _reference(q, k_ref, v_ref, used, table))

@@ -7,8 +7,17 @@ Validated scope: BF16 paged attention on gfx950 with the linear
 ``[blocks, page, kv_heads, dim]`` KV cache, the MiMo V2.6 attention geometry
 (Q/K 192, V/output 128, 16 query heads per KV head), page sizes 64 and 128,
 causal full attention and causal sliding windows. The KV cache may also be
-float8_e4m3fn with per-tensor ``k_descale``/``v_descale`` (first element read,
-as Triton; None is 1.0); queries and output stay BF16.
+float8_e4m3fn with per-tensor ``k_descale``/``v_descale``; queries and output
+stay BF16. The scales are per tensor, as Triton: the kernels read element 0, so
+a scalar, a one-element tensor or a broadcast view of one is accepted and
+anything addressing more than one element is declined rather than silently read
+as a global scale. Give both or neither, since the Triton fallback reads its
+descales only when both are present. Omitting them is 1.0. The caller owes a
+finite positive ``softmax_scale * k_descale``: the kernels compare unscaled
+maxima and pre-mask with ``-inf``, so a zero or negative K scale yields NaN
+rather than the uniform attention the mathematics would give. Reading the value
+here would synchronize on a device scalar, so that contract belongs to whoever
+produces the scales.
 
 - Uniform query length 1 to 8 per sequence, with or without sinks: the
   ping-pong decode kernel, planner and reducer. Without ``explicit``, batches
@@ -397,7 +406,10 @@ def _common_decline(
         return "disabled by AITER_UNIFIED_ATTN_FLYDSL=0"
     if not q.is_cuda:
         return "query is not on a GPU"
-    if any(is_fake(t) for t in (q, k, v, out, seqused_k, block_table, sinks)):
+    if any(
+        is_fake(t)
+        for t in (q, k, v, out, seqused_k, block_table, sinks, k_descale, v_descale)
+    ):
         # AOT deliberately traces FakeTensors under compile-only. Outside that
         # mode ptr_arg turns them into null pointers, which must never launch.
         from flydsl.utils import env
@@ -421,11 +433,28 @@ def _common_decline(
             return "BF16 KV takes no k/v descales"
     else:
         for name, s in (("k_descale", k_descale), ("v_descale", v_descale)):
-            # Per-tensor, as Triton: only the first element is read.
-            if s is not None and (
-                s.dtype != torch.float32 or s.numel() < 1 or s.device != q.device
-            ):
+            if s is None:
+                continue
+            if s.dtype != torch.float32 or s.numel() < 1 or s.device != q.device:
                 return f"{name} must be a float32 tensor on the query device"
+            if s.layout != torch.strided:
+                return f"{name} must be a strided tensor, got {s.layout}"
+            # Per-tensor, as Triton: the kernels read element 0. Accept what
+            # addresses exactly one element, a scalar or a broadcast view of one
+            # as vLLM passes, and decline the rest rather than read a per-head or
+            # per-sequence scale as if it were global.
+            if any(
+                size != 1 and stride != 0 for size, stride in zip(s.shape, s.stride())
+            ):
+                return (
+                    f"{name} is per-tensor: pass a scalar, a one-element tensor "
+                    f"or a broadcast of one, got shape {tuple(s.shape)} with "
+                    f"strides {tuple(s.stride())}"
+                )
+        if (k_descale is None) != (v_descale is None):
+            # Triton's 2D kernel reads its descales only when both are given, so
+            # one alone would mean different math on either side of the fallback.
+            return "k_descale and v_descale must be given together or not at all"
     if output_scale is not None:
         return "output_scale is not supported"
     if alibi_slopes is not None or qq_bias is not None:
