@@ -19,6 +19,7 @@ import torch
 from triton.runtime.errors import OutOfResources
 
 from aiter.ops.triton.utils._triton import arch_info
+from op_tests.op_benchmarks.triton.bench_attn_res import main as bench_attn_res_main
 from op_tests.op_benchmarks.triton.bench_batched_gemm_a8w8 import (
     main as bench_batched_gemm_a8w8_main,
 )
@@ -104,6 +105,7 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "mhc": bench_mhc_dsv4_main,
     "kda_attention_prefill": bench_chunk_kda_main,
     "kda_attention_decode": bench_kda_main,
+    "attn_res": bench_attn_res_main,
     "sparse_mqa": bench_pa_decode_sparse_main,
     "unified_attention": bench_unified_attention_main,
 }
@@ -791,6 +793,60 @@ class KdaAttentionKernelHandler(KernelHandler):
         }
 
 
+class AttnResKernelHandler(KernelHandler):
+    """Handler for Kimi attention-residual benchmarks."""
+
+    # Shape field and the bench_attn_res.py flag it enables.
+    _FUSION_FLAGS = (
+        ("add_hidden", "--add-hidden"),
+        ("add_hidden2", "--add-hidden2"),
+        ("close_block", "--close-block"),
+        ("onorm", "--onorm"),
+    )
+
+    def get_tp_shapes(self, shapes: list[ShapeDict]) -> list[ShapeDict]:
+        return [shape.copy() for shape in shapes]
+
+    def build_args(self) -> str:
+        shape = self._shape
+        op = str(shape.get("op", "gate"))
+        args = (
+            f"-N {self._M} -D {shape['D']} -L {shape['L']} "
+            f"--op {op} --metric {self._metric} --dtype bf16"
+        )
+        if op == "fwd":
+            args += f" --layout {shape.get('layout', 'packed')}"
+        for field, flag in self._FUSION_FLAGS:
+            if shape.get(field):
+                args += f" {flag}"
+        return args
+
+    def parse_stdout(self, stdout: str) -> float:
+        return _last_number(stdout, "attn_res")
+
+    def build_result_row(self, bench_result: float | str) -> ResultRow:
+        shape = self._shape
+        op = str(shape.get("op", "gate"))
+        row: ResultRow = {
+            "Model": self._model,
+            "Kernel": self._kernel,
+            "batch_size": self._batch_size,
+            "seq_len": self._seq_len,
+            "M": self._M,
+            "D": shape["D"],
+            "L": shape["L"],
+            "attn_res_op": op,
+        }
+        # Only the forward op has a layout. The fusion flags select different
+        # kernels, so keep them in the row to tell the variants apart.
+        if op == "fwd":
+            row["layout"] = shape.get("layout", "packed")
+        for field, _ in self._FUSION_FLAGS:
+            row[field] = bool(shape.get(field))
+        row[self._metric] = bench_result
+        return row
+
+
 class UnifiedAttnKernelHandler(KernelHandler):
     """Handler for unified attention benchmarks (bench_unified_attention.py)."""
 
@@ -859,6 +915,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: k == "mla", MlaKernelHandler),
     (lambda k: k == "mhc", MhcKernelHandler),
     (lambda k: k.startswith("kda_attention_"), KdaAttentionKernelHandler),
+    (lambda k: k == "attn_res", AttnResKernelHandler),
     (lambda k: k == "sparse_mqa", SparseMqaKernelHandler),
     (lambda k: k == "unified_attention", UnifiedAttnKernelHandler),
 ]
@@ -1090,6 +1147,13 @@ def run_benchmarks(
                     )
                     continue
 
+            if kernel == "attn_res" and metric == "throughput":
+                print(
+                    "Skipping attn_res: throughput is not supported; "
+                    "use --metric time or bandwidth."
+                )
+                continue
+
             # MLA only reports time (ms)
             run_metric = "time" if kernel == "mla" else metric
 
@@ -1216,7 +1280,7 @@ def parse_args(
             "Metric to report (throughput=TFLOPS, bandwidth=GB/s, time=ms). Default: time. "
             "RoPE reports total flops (total floating-point operations) in a separate column (see note in output). "
             "MLA benchmark only reports time (ms). "
-            "mhc and KDA skip throughput."
+            "mhc, attn_res and KDA skip throughput."
         ),
     )
     parser.add_argument(
