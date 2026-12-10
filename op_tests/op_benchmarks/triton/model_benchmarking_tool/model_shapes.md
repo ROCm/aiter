@@ -30,6 +30,12 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 | `K`      | int    | Inner dimension K. |
 | `TP_dim` | string \| null | `"N"`, `"K"`, or `null`. |
 
+The DeepSeek-V4 compressor GEMM is BF16 (`gemm_a16w16`). N = 2 x `coff` x
+`head_dim`, where `coff` is 2 for compress ratio 4 and 1 otherwise. On ROCm,
+vLLM runs the CSA compressor and the indexer compressor as one GEMM
+(N = 2048 + 512). The HCA compressor has N = 1024. vLLM writes FP32 output,
+but the bench writes BF16.
+
 ### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`)
 
 | Field     | Type   | Description |
@@ -38,6 +44,11 @@ For a new kernel to be run by the script, the corresponding benchmark must be im
 | `N`      | int    | Dimension N. |
 | `K`      | int    | Dimension K. |
 | `TP_dim` | string \| null | `"B"`, `"N"`, `"K"`, or `"null"`. |
+
+DeepSeek-V4's grouped low-rank output projection (`wo_a`) is listed under
+`batched_gemm_a8w8` as a stand-in. vLLM, SGLang and ATOM run it as
+`batched_gemm_bf16` or as an FP8 mxscale batched GEMM, and neither is in
+`KERNEL_DICT` yet. Move the shapes to `batched_gemm_bf16` once it is wired.
 
 ### MoE GEMM kernels (e.g. `moe_op_gemm_a8w8`, `moe_op_gemm_a8w8_blockscale`, `moe_op_gemm_a8w4`, `moe_op_gemm_a4w4`)
 
@@ -139,6 +150,11 @@ extra_len)` compressed keys. Without `extra_len`, there is no cap.
 
 The benchmark runs one shared KV head with one head dimension, so the tool
 skips shapes with `hkv` other than 1 or `dv` other than `dqk`.
+
+For DeepSeek-V4, `kv_len` is the 128-key sliding window. CSA layers
+use `compress_ratio` 4 and `extra_len` set to the indexer top-k
+(`index_topk` in the model config). HCA layers use `compress_ratio` 128
+and read all compressed keys.
 
 ### Manifold-constrained hyper-connections (`mhc`)
 
