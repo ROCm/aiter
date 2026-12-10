@@ -477,11 +477,16 @@ def test_builtin_paths():
         a16w4,
         a16w16,
         a16wi4,
+        comm_fused,
         fhmoe,
+        grouped_gfx1250,
+        mega_moe_gfx1250,
+        mega_moe_tp,
+        mega_moe_v2,
         mxfp8,
     )
 
-    modules = (
+    local = (
         a8w8_pt,
         a16w16,
         a8w8_ptok,
@@ -493,14 +498,39 @@ def test_builtin_paths():
         mxfp8,
         fhmoe,
     )
+    modules = local + (
+        comm_fused,
+        grouped_gfx1250,
+        mega_moe_gfx1250,
+        mega_moe_v2,
+        mega_moe_tp,
+    )
     assert paths._BUILTIN_MODULES == tuple(m.__name__ for m in modules)
-    for module in modules:
+    for module in local:
         entry = "fhmoe" if module is fhmoe else "op"
         assert module.PATH.name == module.NAME and module.PATH.entry == entry
         assert module.PATH.dispatch_record is not None
         assert module.PATH.segments and module.PATH.takes is not None
         assert module.PATH.why_not is module.why_not
         assert module.PATH.supported_archs == frozenset(module.ARCHS)
+    # The comm-fused stage 1 is the a8w4 path's; the runner set is not resolved.
+    assert comm_fused.PATH.entry == "comm_fused"
+    assert comm_fused.PATH.dispatch_record is None and not comm_fused.PATH.segments
+    # The grouped gfx1250 branch runs before the 2-stage lookup: no key, no resolver.
+    assert grouped_gfx1250.PATH.entry == "op"
+    assert grouped_gfx1250.PATH.dispatch_record is None
+    assert not grouped_gfx1250.PATH.segments
+    assert grouped_gfx1250.PATH.supported_archs == {"gfx1250", "gfx1250-strict"}
+    # The mega pipelines own their instance; the hook passes it, there is no resolver.
+    assert mega_moe_gfx1250.PATH.entry == "mega_gfx1250"
+    assert mega_moe_gfx1250.PATH.dispatch_record is None
+    assert not mega_moe_gfx1250.PATH.segments
+    assert mega_moe_v2.PATH.entry == "mega_v2"
+    assert mega_moe_v2.PATH.dispatch_record is None
+    assert not mega_moe_v2.PATH.segments
+    assert mega_moe_tp.PATH.entry == "mega_tp"
+    assert mega_moe_tp.PATH.dispatch_record is None
+    assert not mega_moe_tp.PATH.segments
     # No path graduates: each runs only when enabled with AITER_MOEV2.
     assert not any(m.PATH.graduated for m in modules)
 
