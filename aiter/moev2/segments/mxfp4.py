@@ -423,6 +423,16 @@ def _stage1_fused_quant(kernel_name) -> str:
     return "fp8" if "_fp8" in options else ("fp4" if "_fp4" in options else "")
 
 
+def _flydsl_stage2_settings(facts):
+    """The classic FlyDSL stage 2's variables as the plan read them: they decided whether
+    the sort zeroed the output (`route_reduce`)."""
+    return {
+        "force_reduce": facts.force_reduce,
+        "stage2_fp8": facts.stage2_fp8,
+        "requires_reduce": facts.out_over_4gib,
+    }
+
+
 def _flydsl_stage2_args(run):
     """`Stage2.stage2_args` of the FlyDSL and MXMOE stage 2 kernels."""
     stage2_func = run.stage2_func
@@ -436,11 +446,7 @@ def _flydsl_stage2_args(run):
     # The stage 2 variables as the plan read them: they decided whether the sort
     # zeroed the output (`route_reduce`).
     if stage2_func is _flydsl_stage2_wrapper:
-        args = {
-            "force_reduce": facts.force_reduce,
-            "stage2_fp8": facts.stage2_fp8,
-            "requires_reduce": facts.out_over_4gib,
-        }
+        args = _flydsl_stage2_settings(facts)
     else:
         args = {
             "stage2_fp8": facts.stage2_fp8,

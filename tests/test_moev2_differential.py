@@ -186,13 +186,32 @@ def test_a_zero_token_call_returns_after_the_sort_as_legacy_does(
 
 
 @pytest.mark.parametrize("env_read", ["once", "call"])
-def test_stage2_reduces_as_the_sort_prepared_its_output(monkeypatch, env_read):
+@pytest.mark.parametrize(
+    "path_name, case, kernel_name",
+    [
+        (
+            "a4w4",
+            (5, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4"),
+            "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_bnt2",
+        ),
+        (
+            "fhmoe",
+            (64, 256, 128, 9, 2, "Silu", False, "bf16", False, "fp4"),
+            "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic_bnt2",
+        ),
+    ],
+    ids=["a4w4", "fhmoe"],
+)
+def test_stage2_reduces_as_the_sort_prepared_its_output(
+    monkeypatch, env_read, path_name, case, kernel_name
+):
     """AITER_FLYDSL_FORCE_REDUCE from 1 to 0 between two calls of one process, on a
-    shipped FlyDSL row whose GEMM2 is atomic. With AITER_MOEV2_ENV_READ=once the second
-    call keeps the first call's plan: its sort leaves the output unzeroed for a route
-    reduction, so stage 2 must take the plan's reading and reduce. With `call` the
-    second call zeroes the output and accumulates. The caller's output starts as NaN,
-    so an accumulation into an output the sort did not zero shows."""
+    FlyDSL kernel whose GEMM2 is atomic: a shipped a4w4 row, and the FHMoE heuristic's
+    kernel (its stage 2 runs through the FHMoE wrappers). With AITER_MOEV2_ENV_READ=once
+    the second call keeps the first call's plan: its sort leaves the output unzeroed
+    for a route reduction, so stage 2 must take the plan's reading and reduce. With
+    `call` the second call zeroes the output and accumulates. The caller's output
+    starts as NaN, so an accumulation into an output the sort did not zero shows."""
     import torch
     from moe_dispatch import gpu_differential
     from moe_dispatch.differential import moev2_mode
@@ -203,11 +222,12 @@ def test_stage2_reduces_as_the_sort_prepared_its_output(monkeypatch, env_read):
 
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
-    if get_gfx_runtime() != "gfx950" or get_cu_num() != 256:
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("the FlyDSL kernels are gfx950's")
+    if path_name == "a4w4" and get_cu_num() != 256:
         # The tuned lookup does not fall back across CU counts.
         pytest.skip("the shipped atomic FlyDSL row is tuned for gfx950 with 256 CUs")
-    case = (5, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4")
-    call = gpu_differential._make_call("a4w4", case)
+    call = gpu_differential._make_call(path_name, case)
     monkeypatch.setenv("AITER_MOEV2_ENV_READ", env_read)
     gpu_differential._clear_dispatch_caches()
     expected = {}
@@ -218,7 +238,7 @@ def test_stage2_reduces_as_the_sort_prepared_its_output(monkeypatch, env_read):
 
     launches, outputs = [], []
     # One mode switch: switching reloads the environment v2 read once.
-    with moev2_mode("a4w4"):
+    with moev2_mode(path_name):
         for force_reduce in ("1", "0"):
             monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", force_reduce)
             nan = torch.full_like(expected[True], float("nan"))
@@ -226,9 +246,7 @@ def test_stage2_reduces_as_the_sort_prepared_its_output(monkeypatch, env_read):
                 outputs.append(fm.fused_moe(**call, output=nan).clone())
 
     stage2 = [launch for name, launch in launches if name == "stage2"]
-    assert [s.keywords["kernelName"] for s in stage2] == [
-        "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_bnt2"
-    ] * 2
+    assert [s.keywords["kernelName"] for s in stage2] == [kernel_name] * 2
     reduced = [s.keywords["force_reduce"] for s in stage2]
     assert reduced == [True, env_read == "once"]
     for out, reduce in zip(outputs, reduced):

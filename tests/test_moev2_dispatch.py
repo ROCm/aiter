@@ -1845,19 +1845,26 @@ def test_the_executor_walks_the_plan_and_frees_the_run_on_return(monkeypatch):
     assert executor.run(c, metadata, sided, dtypes.bf16).tolist() == out.tolist()
 
 
-def test_the_fhmoe_stages_take_no_flydsl_stage_arguments():
+def test_the_fhmoe_stages_take_no_flydsl_call_arguments():
+    """Stage 2 takes only the plan's settings (they decided whether the sort zeroed
+    the output), none of the plain FlyDSL stage 2's call arguments."""
     from aiter.moev2.segments import flydsl_fhmoe
 
     run = types.SimpleNamespace(
         stage1_func=flydsl_fhmoe._flydsl_fhmoe_stage1_wrapper,
         stage2_func=flydsl_fhmoe._flydsl_fhmoe_stage2_wrapper,
+        facts=CallFacts(force_reduce=True, out_over_4gib=True),
     )
     for gemm1 in (
         flydsl_fhmoe.FlydslFhmoeGemm1(),
         flydsl_fhmoe.FlydslFhmoeGemm1Quant(),
     ):
         assert gemm1.stage1_args(run, None) == {}
-    assert flydsl_fhmoe.FlydslFhmoeGemm2().stage2_args(run, Params()) == {}
+    assert flydsl_fhmoe.FlydslFhmoeGemm2().stage2_args(run, Params()) == {
+        "force_reduce": True,
+        "stage2_fp8": False,
+        "requires_reduce": True,
+    }
 
 
 def test_the_flydsl_stage2_arguments_keep_legacys_order():
