@@ -1303,20 +1303,14 @@
                 "TP_dim": null
             }
         ],
-        "batched_gemm_a8w8": [
-            {
-                "B": 16,
-                "N": 1024,
-                "K": 4096,
-                "TP_dim": "B"
-            }
-        ],
         "moe_op_gemm_a8w4": [
             {
                 "E": 384,
                 "Dim1": 7168,
                 "Dim2": 6144,
-                "TopK": 6
+                "TopK": 6,
+                "act_dtype": "mx8",
+                "swiglu_limit": 10.0
             }
         ],
         "moe_op_gemm_a4w4": [
@@ -1324,7 +1318,8 @@
                 "E": 384,
                 "Dim1": 7168,
                 "Dim2": 6144,
-                "TopK": 6
+                "TopK": 6,
+                "swiglu_limit": 10.0
             }
         ],
         "rmsnorm": [
@@ -1349,6 +1344,35 @@
                 "two_inputs": "true",
                 "positions": "true",
                 "rotate_style": "gptj"
+            },
+            {
+                "comment": "inverse RoPE of the attention output",
+                "num_heads": 128,
+                "head_dim": 64,
+                "rotate_style": "gptj",
+                "inverse": true
+            }
+        ],
+        "dsv4_qnorm_rope_kv_insert": [
+            {
+                "comment": "Producer with the a8w8 Q pair (pack_q)",
+                "hq": 128,
+                "variant": "fused"
+            },
+            {
+                "comment": "Producer with the bf16 Q only",
+                "hq": 128,
+                "variant": "unfused"
+            }
+        ],
+        "dsv4_k_cache": [
+            {
+                "comment": "Window KV insert",
+                "op": "insert"
+            },
+            {
+                "comment": "Window KV gather",
+                "op": "gather"
             }
         ],
         "sparse_mqa": [
@@ -1386,6 +1410,36 @@
                 "extra_page": 2
             }
         ],
+        "sparse_mqa_prefill": [
+            {
+                "comment": "SWA",
+                "hq": 128,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "extra_len": 0
+            },
+            {
+                "comment": "CSA, index top-k 1024",
+                "hq": 128,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 4,
+                "extra_len": 1024
+            },
+            {
+                "comment": "HCA",
+                "hq": 128,
+                "hkv": 1,
+                "dqk": 512,
+                "dv": 512,
+                "kv_len": 128,
+                "compress_ratio": 128
+            }
+        ],
         "mhc": [
             {
                 "n": 4,
@@ -1401,6 +1455,67 @@
                 "n": 4,
                 "C": 7168,
                 "op": "head"
+            }
+        ],
+        "batched_gemm_bf16": [
+            {
+                "B": 16,
+                "N": 1024,
+                "K": 4096,
+                "TP_dim": "B"
+            }
+        ],
+        "fused_clamp_act_mul": [
+            {
+                "comment": "Routed experts",
+                "N": 3072,
+                "swiglu_limit": 10.0,
+                "quant": "ue8m0",
+                "topk": 6
+            },
+            {
+                "comment": "Shared expert",
+                "N": 3072,
+                "swiglu_limit": 10.0,
+                "quant": "fp8"
+            }
+        ],
+        "moe_routing": [
+            {
+                "N": 384,
+                "topk": 6,
+                "score_mode": "sqrtsoftplus",
+                "bias": true,
+                "renorm": true,
+                "routed_scaling_factor": 2.5,
+                "dtype": "fp32"
+            }
+        ],
+        "topk_indexer": [
+            {
+                "comment": "CSA",
+                "compress_ratio": 4,
+                "topk": 1024
+            }
+        ],
+        "fp8_mqa_logits": [
+            {
+                "comment": "CSA",
+                "num_heads_q": 64,
+                "head_dim": 128,
+                "compress_ratio": 4
+            }
+        ],
+        "kv_compressor": [
+            {
+                "comment": "CSA",
+                "compress_ratio": 4,
+                "head_dim": 512
+            },
+            {
+                "comment": "HCA",
+                "compress_ratio": 128,
+                "head_dim": 512
             }
         ]
     },
