@@ -154,17 +154,31 @@ _SH_READY = _SH_CNT + SMALL_M_MAX_MTPR // 32
 _SH_SYNC_WORDS = _SH_READY + SMALL_M_MAX_MTPR // 32
 
 
-def _quantize_row_mx(row_rsrc, lane, chunks, fz_scale_n_i32, fp4=False):
-    """Quantize one bf16 row per wave to MXFP8 (MXFP4 with ``fp4``) in the fixed-slot payload layout.
+def _quantize_row_mx(row_rsrc, lane, values, fz_scale_n_i32, fp4=False):
+    """Quantize one bf16 row of ``values`` per wave to MXFP8 (MXFP4 with ``fp4``) in the fixed-slot payload layout.
 
     Chunk c of lane l holds elements [c*1024 + l*16, +16) as one i32x4 of FP8 (i32x2 of FP4), so a 32-element
     scale group is a lane pair. Lane w < fz_scale_n_i32 returns packed scale word w (groups 4w..4w+3), matching the
-    [token, n/32] u8 scales. Matches quant.per_1x32_mx_quant for finite inputs.
+    [token, n/32] u8 scales. Matches quant.per_1x32_mx_quant for finite inputs. A row of 512 values past whole
+    chunks ends on a half chunk: its lanes 32..63 quantize lanes 0..31's values again (_send_token_rows stores the
+    same words again).
     """
-    assert fz_scale_n_i32 * 4 == chunks * 32, "1x32 scales must cover the row"
+    assert (
+        values % 512 == 0 and fz_scale_n_i32 * 4 == values // 32
+    ), "1x32 scales must cover the row"
+    chunks = -(-values // 1024)
     mx_dtype = MxDtypeInt.FP4_E2M1 if fp4 else MxDtypeInt.FP8_E4M3
+
+    def chunk_lane(c):
+        return lane & fx.Int32(31) if (c + 1) * 1024 > values else lane
+
     raw = [
-        load_at(row_rsrc, lane * fx.Int32(8) + fx.Int32(c * 512 + h * 4), fx.Int32, 4)
+        load_at(
+            row_rsrc,
+            chunk_lane(c) * fx.Int32(8) + fx.Int32(c * 512 + h * 4),
+            fx.Int32,
+            4,
+        )
         for c in range(chunks)
         for h in range(2)
     ]
@@ -317,11 +331,10 @@ def prefetch_direct_fixed_slot_token(
         # Raw v_readlane (scalar result), as _readlane_i64.
         dj = fx.Int32(fx.rocdl.readlane(T.i32, lane_destination, j))
         send = send & ~((fx.Int32(j) < lane) & (dj == destination))
-    assert fz_dim % 1024 == 0, "rows must be whole 1024-value wave chunks"
     row_values, scale = _quantize_row_mx(
         AddrBuffer(addr_in_tok + fx.Int64(source_token) * fx.Int64(2 * fz_dim)),
         lane,
-        fz_dim // 1024,
+        fz_dim,
         fz_scale_n_i32,
         fz_fp4,
     )
@@ -357,7 +370,9 @@ def _send_token_rows(rpf, source_token, lane, spread, warp_u, *, num_waves, fz_k
                 _readlane_i64(rpf["remote"]["rx"], j) + rpf["token_rows"] + token_row * fx.Int64(fz_nbytes),
                 fx.Int32, unit_elems=lane_i32)
             for i in range_constexpr(len(rpf["row_values"])):
-                buf_copy_store(destination_row, lane + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
+                # A half chunk (_quantize_row_mx) ends the row: lanes 32..63 store lane & 31's words again.
+                unit = lane & fx.Int32(31) if (i + 1) * 256 * lane_i32 > fz_nbytes else lane
+                buf_copy_store(destination_row, unit + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
                     unit_elems=lane_i32)
             if const_expr(fz_enable_scales):
                 if lane < fx.Int32(fz_scale_n_i32):
@@ -960,10 +975,10 @@ def _use_direct_fixed_slot(npes, experts_per_rank, max_tokens_per_rank, cap, til
     if tile_m <= 0 or max_tokens_per_rank <= 0:
         return False
     required_cap = ((npes * max_tokens_per_rank + tile_m - 1) // tile_m) * tile_m
-    # 384 + R (0 <= R <= 64) experts over EP8 / EP4 / EP2, plus the EP8 / 16-expert draft layout and the
-    # EP4 / 32-expert MiniMax-M3.1 layout.
+    # 384 + R (0 <= R <= 64) experts over EP8 / EP4 / EP2, plus the EP8 / 16-expert layouts (V4.1-Flash draft,
+    # MiniMax-M3.1), the EP4 / 32-expert ones and EP8 / 112-expert Kimi-K3.
     family = npes in (8, 4, 2) and 0 <= npes * experts_per_rank - 384 <= 64
-    return (family or (npes, experts_per_rank) in ((8, 16), (4, 32))) and cap == required_cap
+    return (family or (npes, experts_per_rank) in ((8, 16), (4, 32), (8, 112))) and cap == required_cap
 
 
 # fmt: off
@@ -977,7 +992,8 @@ def compile_mega_moe_stage1(
     num_dispatch_cu: int = 32, b_nt: int = 3, swiglu_limit: float = 0.0,
     g2_early: tuple = (0, 0), head_uniform: bool = False, g2_epi_lean: int = 0, direct_done: int = 0,
     tok_done: bool = False, tok_counters: bool = False, bf16_head_tokens: int = 0, stream_w: bool = False,
-    a_dtype: str = "fp8", act: str = "silu", v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256),
+    a_dtype: str = "fp8", act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+    v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256),
     n_major: int = 0, comb_fp8_flat: bool = False,
     local_counts: bool = False, g1_pair: bool = False, g2_wide_fp8: bool = False,
     n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False, g2_steal: bool = False,
@@ -1198,6 +1214,7 @@ def compile_mega_moe_stage1(
     kernel_name = (
         f"megamoe_small_stage1_w{NUM_WAVES}_gm{grid_mult}_dcu{dispatch_blocks}_wpe{waves_per_eu_hint}"
         f"_bnt{b_cache_modifier}{swiglu_suffix}{'' if act == 'silu' else '_' + act}"
+        f"{f'_b{situ_beta:g}_lb{situ_linear_beta:g}' if act == 'situv2' else ''}"
         f"_fused{'_'.join(str(v) for v in fused)}"
         f"{f'_g2l{g2_epi_lean}' if g2_epi_lean else ''}"
         f"{'_hu' if head_uniform else ''}{f'_dn{direct_done}' if direct_done else ''}"
@@ -1443,16 +1460,16 @@ def compile_mega_moe_stage1(
 
         ring_g1 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
-            act=act, tight=G1_TIGHT, **_g1_cm(cm))
+            act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta, tight=G1_TIGHT, **_g1_cm(cm))
             for cm in {b_cache_modifier, 0}}
         # An m-tile of at most half the rows is its expert's only one: its half-height bodies stream the weights.
         ring_g1_half = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
-            swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m, tight=G1_TIGHT,
+            swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta, tile_rows=sort_block_m, tight=G1_TIGHT,
             **_g1_cm(b_cache_modifier)) if half_rows else None
         ring_g1_pair = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=2 * sort_block_m, pf=ring_pfp, nbuf=ring_nbp, w_cm=0, swiglu_limit=swiglu_limit,
-            act=act, tile_rows=sort_block_m, tight=G1_TIGHT, **_g1_cm(0)) if G1_PAIR else None
+            act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta, tile_rows=sort_block_m, tight=G1_TIGHT, **_g1_cm(0)) if G1_PAIR else None
         ring_g2_start, ring_g2_run = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sort_block_m,
             bn=g2_bn, nw=NUM_WAVES, pf=ring_pf2, nbuf=ring_nb2)
         ring_g2_run_half = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=half_rows, bn=g2_bn,
@@ -2258,7 +2275,8 @@ class SmallMRuntime:
     # fmt: off
     def __init__(self, *, rank: int, world_size: int, model_dim: int, inter_dim: int, experts: int, topk: int,
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
-        max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", payload_arena=None,
+        max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", situ_beta: float = 1.0,
+        situ_linear_beta: float = 1.0, payload_arena=None,
         s1_output_arena=None, combine_input=None, bf16_wire: bool = False,
         device: int | None = None):
     # fmt: on
@@ -2288,6 +2306,9 @@ class SmallMRuntime:
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
         self.act = act
+        # The activation's compile arguments: the SiTUv2 betas only with SiTUv2, so the other kernels' keys stay.
+        self._act_kw = {"act": act, **({"situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
+            if act == "situv2" else {})}
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self.dev = torch.device("cuda", rank if device is None else device)
         # Built directly, the runtime checks the layout MegaMoEV2 gates it to (the kernel splits its
@@ -2579,7 +2600,7 @@ class SmallMRuntime:
             num_dispatch_cu=min(stage1.num_dispatch_cu,
                 (v41_shared and config.fused_stage1.shared_dispatch_cu) or stage1.num_dispatch_cu),
             waves_per_eu_hint=stage1.waves_per_eu_hint, b_nt=stage1.b_nt, swiglu_limit=self.swiglu_limit,
-            a_dtype=self._a_dtype, act=self.act, **_kernel_knobs(config),
+            a_dtype=self._a_dtype, **self._act_kw, **_kernel_knobs(config),
             **({"v41_shared": v41_shared, "v41_shared_tile": tuple(v41_shared_tile),
                 "sh_prod_xcd": self._shared_prod_xcd(config)} if v41_shared else {}))
         # fmt: on

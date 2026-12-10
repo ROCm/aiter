@@ -987,11 +987,26 @@ def silu_mul_f32(g, u, swiglu_limit=0.0, fast=False, afn=False):
     return _silu_f32(-(-g).maximumf(-limit), fast, afn) * fx.clampf(u, -limit, limit)
 
 
-def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False, afn=False):
-    """``act`` of gate g and up u: silu_mul_f32, or SwiGLU-OAI ("swigluoai": g clamped above and u to
-    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1))."""
+def gated_act_f32(
+    g,
+    u,
+    act,
+    swiglu_limit=0.0,
+    fast=False,
+    afn=False,
+    situ_beta=1.0,
+    situ_linear_beta=1.0,
+):
+    """``act`` of gate g and up u: silu_mul_f32, SwiGLU-OAI ("swigluoai": g clamped above and u to
+    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1)) or SiTUv2 ("situv2", Kimi-K3's hidden_act "situ":
+    situ_beta * tanh(g / situ_beta) * sigmoid(g) * situ_linear_beta * tanh(u / situ_linear_beta), no clamp: tanh
+    saturates; the betas are baked per network)."""
     if act == "swigluoai":
         return swiglu_mul_batch([g], [u], fx.Float32(-swiglu_limit))[0]
+    if act == "situv2":
+        b, lb = fx.Float32(situ_beta), fx.Float32(situ_linear_beta)
+        br, lbr = fx.Float32(1.0 / situ_beta), fx.Float32(1.0 / situ_linear_beta)
+        return situ_mul(g, u, b, br, lb, lbr, tanh=tanh_via_sigmoid_f32)
     assert act == "silu", f"unsupported gated act {act!r}"
     return silu_mul_f32(g, u, swiglu_limit, fast, afn)
 
@@ -1074,24 +1089,9 @@ class SiluQuantEpilogue:
     def _act_mul(self, gate_v4, up_v4):
         gv = Vec(gate_v4)
         uv = Vec(up_v4)
-        if const_expr(self._act == "situv2"):
-            # SiTUv2 (Kimi-K3 hidden_act="situ"):
-            #   situ(g)    = beta * tanh(g / beta) * sigmoid(g)
-            #   situ_up(u) = linear_beta * tanh(u / linear_beta)
-            # No hard clamp -- tanh self-saturates, matching SGLang SituAndMul and
-            # the split-K silu_and_mul_fq situv2 path.  beta/linear_beta are baked
-            # per network (one K3 value), so they stay compile-time here.
-            b = fx.Float32(self._situ_beta)
-            br = fx.Float32(1.0 / self._situ_beta)
-            lb = fx.Float32(self._situ_linear_beta)
-            lbr = fx.Float32(1.0 / self._situ_linear_beta)
-            elems = [
-                situ_mul(gv[i], uv[i], b, br, lb, lbr, tanh=tanh_via_sigmoid_f32)
-                for i in range_constexpr(4)
-            ]
-            return Vec.from_elements(elems, fx.Float32)
         elems = [
-            gated_act_f32(gv[i], uv[i], self._act, self._swiglu_limit, self._fast_silu)
+            gated_act_f32(gv[i], uv[i], self._act, self._swiglu_limit, self._fast_silu,
+                situ_beta=self._situ_beta, situ_linear_beta=self._situ_linear_beta)
             for i in range_constexpr(4)
         ]
         return Vec.from_elements(elems, fx.Float32)

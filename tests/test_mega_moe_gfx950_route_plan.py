@@ -1904,9 +1904,9 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
 # fused routes take at any power-of-two capacity (0: none), the calls past it go staged. Pending fills; an entry
 # goes once its profile is fused at every max_tokens.
 _PRODUCTION_STAGED = {
-    # Kimi-K3 (896 experts, top-16, SiTUv2): not a fused layout.
-    (8, 112, 3584, 3072, 16, "a8w4", "auto"): 0,
-    (8, 112, 3584, 3072, 16, "a4w4", "auto"): 0,
+    # Kimi-K3 (896 experts, top-16, SiTUv2): the small-input route only.
+    (8, 112, 3584, 3072, 16, "a8w4", "auto"): 512,
+    (8, 112, 3584, 3072, 16, "a4w4", "auto"): 512,
     # DeepSeek-V4.1-Flash DSpark draft MoE on EP2: not a fused layout.
     (2, 64, 5120, 2304, 3, "a8w4", "auto"): 0,
     (2, 64, 5120, 2304, 3, "a4w4", "auto"): 0,

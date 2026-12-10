@@ -226,6 +226,8 @@ class MegaMoEV2:
                     max_tok_per_rank=m,
                     swiglu_limit=self.swiglu_limit,
                     act=self.act,
+                    situ_beta=self.situ_beta,
+                    situ_linear_beta=self.situ_linear_beta,
                     payload_arena=self._payload_arena if m in self._small_m_shared else None,
                     s1_output_arena=self._s1_output_arena,
                     combine_input=self._combine_input if m in self._small_m_shared else None,

@@ -95,9 +95,12 @@ M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
 # Its EP8 layout, 16 experts a rank.
 M31_EP8_LAYOUT = (8, 16, 6144, 3072)
 M31_EP8_FUSED_LAYOUT = (8, 6144, 3072, 8 * 16, 4)
+# EP8 Kimi-K3: 896 experts (112 a rank), top-16, 3584x3072, SiTUv2 without a SwiGLU clamp.
+K3_EP8_LAYOUT = (8, KIMI_K3_EXPERTS_PER_RANK, 3584, 3072)
+K3_FUSED_LAYOUT = (8, 3584, 3072, 8 * KIMI_K3_EXPERTS_PER_RANK, 16)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
 # serve: EP8 (with V4_PRO_FUSED_REDUNDANT) / EP4 / EP2 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with
-# V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6 and EP4 MiniMax-M3.1.
+# V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6, EP8 Kimi-K3 and EP4 / EP8 MiniMax-M3.1.
 FUSED_LAYOUTS = frozenset(
     {
         *(
@@ -107,6 +110,7 @@ FUSED_LAYOUTS = frozenset(
         (4, V4_MODEL_DIM, V4_INTER_DIM, 384, 6),
         (2, V4_MODEL_DIM, V4_INTER_DIM, 384, 6),
         K26_FUSED_LAYOUT,
+        K3_FUSED_LAYOUT,
         *(
             (layout[0], *layout[2:], 384 + redundant, 6)
             for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
@@ -124,9 +128,10 @@ FUSED_LAYOUTS = frozenset(
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
-# (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
+# (M3.1: its epilogue is SiLU only, its combine wire FP8 only; Kimi-K3: top-16 not tuned there yet): a call the
+# small-input route cannot take goes staged.
 SMALL_M_ONLY_LAYOUTS = frozenset(
-    {*V41_FLASH_FUSED_DRAFT_LAYOUTS, M31_EP4_LAYOUT, M31_EP8_LAYOUT}
+    {*V41_FLASH_FUSED_DRAFT_LAYOUTS, M31_EP4_LAYOUT, M31_EP8_LAYOUT, K3_EP8_LAYOUT}
 )
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
@@ -207,13 +212,18 @@ def instance_small_m_mtprs(
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp and act each FUSED_LAYOUTS layout is served with (10.0 and SiLU unless listed): EP8 Kimi-K2.6 runs
-# SiLU without a clamp; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
+# SiLU without a clamp, EP8 Kimi-K3 SiTUv2 without one; MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
 _FUSED_SWIGLU_LIMITS = {
     K26_FUSED_LAYOUT: 0.0,
+    K3_FUSED_LAYOUT: 0.0,
     M31_FUSED_LAYOUT: 7.0,
     M31_EP8_FUSED_LAYOUT: 7.0,
 }
-_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai", M31_EP8_FUSED_LAYOUT: "swigluoai"}
+_FUSED_ACTS = {
+    K3_FUSED_LAYOUT: "situv2",
+    M31_FUSED_LAYOUT: "swigluoai",
+    M31_EP8_FUSED_LAYOUT: "swigluoai",
+}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -3237,12 +3247,12 @@ def _fused_config(
         config = _tune_v41_flash_ep4_small(config, bucket)
     elif layout == V4_PRO_EP2_LAYOUT:
         config = _tune_v41_flash_ep2_small(config, bucket)
-    elif layout in (V41_FLASH_EP8_LAYOUT, K26_EP8_LAYOUT):
-        # EP8 Kimi-K2.6 takes the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and launch protocol.
+    elif layout in (V41_FLASH_EP8_LAYOUT, K26_EP8_LAYOUT, K3_EP8_LAYOUT):
+        # EP8 Kimi-K2.6 / Kimi-K3 take the EP8 V4.1-Flash tune: its launch protocol on 8 ranks.
         config = _tune_v41_flash_ep8_small(config, bucket)
         if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
-        elif quant == "a8w4":
+        elif quant == "a8w4" and layout == K26_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
     elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
         config = _with_bucket_knobs(
@@ -3259,6 +3269,11 @@ def _fused_config(
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:
         config = _tune_v41_flash_ep8_a8w4_small(config, bucket)
+    if layout == K3_EP8_LAYOUT:
+        # Kimi-K3 routes 16 top-k slots, tok_done's lane-fed peer bases decode at most 8.
+        config = replace(
+            config, fused_stage1=replace(config.fused_stage1, tok_done=False)
+        )
     if layout == V41_FLASH_EP8_LAYOUT and (bucket, mtpr) == (256, 512):
         config = _tune_v41_flash_ep8_small_256_of_512(
             config,
