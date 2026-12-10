@@ -116,10 +116,10 @@ from codegen.gen_instances_gfx1250 import (
 # kid), and this script exists to create exactly those files.
 from opus_gemm_common import (
     A16W16_4WAVE_FP32_SUFFIX,
-    a16w16_4wave_co_images,
-    a16w16_co_kernels_declared,
     a4w4_bpreshuffle_co_kernels_declared,
     a4w4_bpreshuffle_co_traits_args,
+    a16w16_4wave_co_images,
+    a16w16_co_kernels_declared,
     gfx950_co_kernels_declared,
     gfx1250_4wave_co_kernels_declared,
 )
