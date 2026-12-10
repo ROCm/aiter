@@ -261,6 +261,7 @@ AOT_CACHES = {
     "gemm_a16w16_tdm_gfx1250": {
         "sources": (
             "kernels/gemm_a16w16_tdm_gfx1250.py",
+            "kernels/act.py",
             "kernels/gemm_a16w16_gfx950_utils.py",
             "kernels/gemm_a16w16_kernel_gfx1250.py",
             "kernels/communication_ops_utils.py",
