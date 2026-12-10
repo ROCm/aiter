@@ -407,15 +407,6 @@ def _reduce_mfma_scalar(accumulator):
     return result + fx.Float32(_dpp_move_f32(result, 0x143))
 
 
-def _kernel_name(policy, m, n, k, arch, fields, has_bias, strided_a) -> str:
-    """The compiled kernel's name and cache tag: the hgemm fields with M, N, K."""
-    return (
-        f"flydsl_small_m_{policy}_{arch}_m{m}_n{n}_k{k}_{fields}"
-        + ("_bias" if has_bias else "")
-        + ("_sA" if strided_a else "")
-    )
-
-
 # smw: one wave per block_m x block_n tile of C.
 def _wave_accumulate(
     accumulators, a_vectors, b_vectors, block_m, block_n, block_k, dot2
@@ -455,6 +446,7 @@ def compile_small_m_wave(
     b_non_temporal: bool,
     has_bias: bool,
     strided_a: bool,
+    kernel_name: str,
 ):
     """Launcher of one exact ``(arch, M, N, K)`` smw kernel (``A, B, C, BIAS,
     cache_identity, stream``; BIAS is any tensor without bias).
@@ -462,12 +454,6 @@ def compile_small_m_wave(
     ``strided_a`` compiles a variant that reads A's row stride at run time. The
     packed variant keeps the stride a compile-time constant.
     """
-    fields = f"t{block_m}x{block_n}x{block_k}x{stages}_eu{waves_per_eu}" + (
-        "_bnt" if b_non_temporal else ""
-    )
-    kernel_name = _kernel_name(
-        SMALL_M_WAVE_POLICY, m, n, k, arch, fields, has_bias, strided_a
-    )
     mp, np, kvec = block_m, block_n, block_k
     # gfx950 contracts bf16 pairs with v_dot2_f32_bf16; gfx942 has no BF16 dot2 and
     # uses scalar FP32 FMAs (packed FP32 FMAs measured no faster on the shipped rows).
@@ -912,6 +898,7 @@ def compile_small_m_block_mfma(
     num_cus: int,
     has_bias: bool,
     strided_a: bool,
+    kernel_name: str,
 ):
     """Launcher of one exact ``(arch, M, N, K)`` smbm kernel, with
     ``persistent_n`` a grid of ``num_cus`` workgroups that loop over N
@@ -920,16 +907,6 @@ def compile_small_m_block_mfma(
     ``strided_a`` compiles a variant that reads A's row stride at run time; the
     packed variant keeps it a compile-time constant.
     """
-    fields = (
-        f"t4x{block_n}x{block_k}x{stages}_w1x{n_waves}x{k_waves}"
-        f"_eu{waves_per_eu}"
-        + ("_bnt" if b_non_temporal else "")
-        + ("_lds" if a_lds else "")
-        + (f"_pn_cus{num_cus}" if persistent_n else "")
-    )
-    kernel_name = _kernel_name(
-        SMALL_M_BLOCK_MFMA_POLICY, m, n, k, arch, fields, has_bias, strided_a
-    )
     grid_workgroups = _ceil_div(n, n_waves * block_n)
     persistent_turns = 1
     if persistent_n:
@@ -1054,6 +1031,25 @@ def _validate(a, b, c, bias) -> tuple[int, int, int]:
     return m, n, k
 
 
+@functools.lru_cache(maxsize=4096)
+def _small_m_kernel_name(m, n, k, arch, config_items, has_bias, strided_a, num_cus):
+    """The compiled kernel's name and JIT cache identity: the hgemm name with M, N, K."""
+    from ..gemm_kernels import flydsl_hgemm_kernel_name
+
+    config = dict(config_items)
+    return flydsl_hgemm_kernel_name(
+        dtype="bf16",
+        out_dtype="bf16",
+        config=config,
+        has_bias=has_bias,
+        target_gfx=arch,
+    ) + (
+        f"_m{m}_n{n}_k{k}"
+        + (f"_cus{num_cus}" if config.get("persistent_n") else "")
+        + ("_sA" if strided_a else "")
+    )
+
+
 # The hgemm fields each compile function takes, in its argument order after M, N, K, arch.
 _WAVE_ARGS = (
     "block_m",
@@ -1097,16 +1093,23 @@ def gemm_a16w16_small_m(
     if m == 1 and a.stride() != (k, 1):
         # A one-row A has no meaningful row stride; the packed kernel serves it.
         a = a.as_strided((1, k), (k, 1))
-    variant = (bias is not None, a.stride(0) != k)  # has_bias, strided_a
+    has_bias, strided_a = bias is not None, a.stride(0) != k
+    config = dict(config)
+    num_cus = get_cu_num()
+    if config["policy"] == SMALL_M_BLOCK_MFMA_POLICY:
+        # A grid of no more workgroups than CUs makes one turn: the kernel without _pn.
+        turns = smbm_turns(n, config["n_waves"], config["block_n"], num_cus)
+        config["persistent_n"] = bool(config.get("persistent_n")) and turns > 1
+    name = _small_m_kernel_name(
+        m, n, k, arch, tuple(sorted(config.items())), has_bias, strided_a, num_cus
+    )
+    variant = (has_bias, strided_a, name)
     if config["policy"] == SMALL_M_WAVE_POLICY:
         fields = (config.get(f, False) for f in _WAVE_ARGS)
         launcher = compile_small_m_wave(m, n, k, arch, *fields, *variant)
     else:
         fields = (config.get(f, False) for f in _BLOCK_ARGS)
-        num_cus = get_cu_num()
-        # A grid of no more workgroups than CUs makes one turn: the kernel without _pn.
-        turns = smbm_turns(n, config["n_waves"], config["block_n"], num_cus)
-        pn = bool(config.get("persistent_n")) and turns > 1
+        pn = config["persistent_n"]
         launcher = compile_small_m_block_mfma(
             m, n, k, arch, *fields, pn, num_cus if pn else 0, *variant
         )
