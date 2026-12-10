@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import importlib.util
 import math
 import operator
 from pathlib import Path
@@ -1806,6 +1807,75 @@ def gemm_a8w8_bpreshuffle_out(
 # runs one fixed tile shape at every M. Measured per arch; do not extrapolate.
 _BLOCKSCALE_TRITON_FALLBACK_MIN_M = {"gfx942": 2048, "gfx950": 384}
 
+# Waves per CU a gfx950 FlyDSL launch needs before it is the default of an
+# FP8 blockscale shape with no tuned row. Measured against the fallbacks on
+# M = 1 .. 16384 x the (N, K) of the tuned tables (cu_num 256): at 2 a tenth of
+# the points lose to the CK heuristic kernel, at 4 none does.
+_BLOCKSCALE_UNTUNED_FLYDSL_WAVES_PER_CU = 4
+
+
+@functools.lru_cache(maxsize=4096)
+def _flydsl_blockscale_untuned_kernel(
+    m: int, n: int, k: int, preshuffle: bool, cu_num: int
+) -> str | None:
+    """The FlyDSL kernel of a gfx950 FP8 blockscale shape that has no tuned
+    row, or None where the fallback (CK heuristic kernel, Triton) stays.
+
+    From the tiles alone, no shape table:
+
+    * the 8-wave kernel (a 256 x 256 output tile a workgroup of 8 waves) when
+      M fills the rows of one tile and the launch puts
+      ``_BLOCKSCALE_UNTUNED_FLYDSL_WAVES_PER_CU`` waves on each CU;
+    * a 1-wave kernel when M is one 16-row block: the widest 16-row tile that
+      still launches that many waves, else the narrowest (the most workgroups);
+    * None between the two (several row blocks, each reading B again, and too
+      few rows for the 8-wave tile) and where no kernel fits the shape.
+
+    Plain B takes the first case only, and without the wave count: its
+    fallback there is Triton (``_BLOCKSCALE_TRITON_FALLBACK_MIN_M``), which
+    the 8-wave kernel beats at every shape it fits, and the CK heuristic
+    kernel below it, which the 1-wave kernels do not beat reliably.
+    """
+    if importlib.util.find_spec("flydsl") is None:
+        return None
+    from .flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+        TILE_M,
+        TILE_N,
+        kernel_fits_shape,
+        kernelInstance,
+        kernels_list,
+    )
+
+    waves = _BLOCKSCALE_UNTUNED_FLYDSL_WAVES_PER_CU * cu_num
+    eight = kernelInstance(preshuffle)
+    if not preshuffle:
+        if m >= _BLOCKSCALE_TRITON_FALLBACK_MIN_M["gfx950"] and kernel_fits_shape(
+            eight, m, n, k, "gfx950"
+        ):
+            return eight.name
+        return None
+    if m >= TILE_M:
+        workgroups = -(-m // TILE_M) * -(-n // TILE_N)
+        if 8 * workgroups >= waves and kernel_fits_shape(eight, m, n, k, "gfx950"):
+            return eight.name
+        return None
+    if m > 16:
+        return None
+    one_block = [
+        ki
+        for ki in kernels_list.values()
+        if ki.waves == 1
+        and ki.rt == 1
+        and ki.preshuffle_b
+        and kernel_fits_shape(ki, m, n, k, "gfx950")
+    ]
+    if not one_block:
+        return None
+    busy = [ki for ki in one_block if -(-n // (16 * ki.ni)) >= waves]
+    if busy:
+        return max(busy, key=lambda ki: ki.ni).name
+    return min(one_block, key=lambda ki: ki.ni).name
+
 
 @functools.lru_cache(maxsize=1024)
 def _warn_blockscale_split_k_row_not_bf16(n: int, k: int, dtype: torch.dtype):
@@ -2324,8 +2394,16 @@ def _gemm_a8w8_blockscale_native(
         return _blockscale_triton(
             XQ, WQ, x_scale, w_scale, dtype, group32=is_group32, split_k=split_k
         )
-    min_m = _BLOCKSCALE_TRITON_FALLBACK_MIN_M.get(get_gfx())
+    gfx = get_gfx()
+    min_m = _BLOCKSCALE_TRITON_FALLBACK_MIN_M.get(gfx)
     if min_m is not None and m >= min_m:
+        if gfx == "gfx950" and dtype == dtypes.bf16:
+            name = _flydsl_blockscale_untuned_kernel(m, n, k, False, get_cu_num())
+            if name is not None:
+                Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+                return gemm_a8w8_blockscale_flydsl(
+                    XQ, WQ, x_scale, w_scale, Y, {"kernelName": name}
+                )
         return _blockscale_triton(XQ, WQ, x_scale, w_scale, dtype)
     Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
     try:
@@ -2749,6 +2827,17 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
         elif libtype == "flydsl" and kernelName.startswith("flydsl_blockscale_"):
             return gemm_a8w8_blockscale_flydsl(
                 XQ, WQ, x_scale, w_scale, Y, config, isBpreshuffled=True
+            )
+    if (
+        config is None
+        and gfx == "gfx950"
+        and dtype == dtypes.bf16
+        and x_scale.dtype == w_scale.dtype == dtypes.fp32
+    ):
+        name = _flydsl_blockscale_untuned_kernel(m, n, k, True, cu)
+        if name is not None:
+            return gemm_a8w8_blockscale_flydsl(
+                XQ, WQ, x_scale, w_scale, Y, {"kernelName": name}, isBpreshuffled=True
             )
     try:
         return gemm_a8w8_blockscale_bpreshuffle_ck(XQ, WQ, x_scale, w_scale, Y)
