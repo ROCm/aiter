@@ -27,7 +27,7 @@ from aiter.ops.opus.launch_plan import _get_cached_a16w16_launch_plan
 
 _arch_ok, _detected_gfx = _detect_arch({"gfx950", "gfx942", "gfx1250"})
 
-from aiter.ops.opus import opus_bmm, opus_gemm
+from aiter.ops.opus import gemm_a16w16_layout_opus, opus_bmm, opus_gemm
 from aiter.test_common import checkAllclose, run_perftest
 
 
@@ -334,6 +334,607 @@ def test_gfx950_batch_first_bmm_matches_torch():
     _assert_matches_golden(actual, A, B)
 
 
+def _gfx950_layout_inputs(layout, M, N, K):
+    """bf16 A [M, K] / B [N, K] and the logical views stored as ``layout``."""
+    A = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    B = torch.randn((N, K), device="cuda", dtype=torch.bfloat16)
+    XQ = A if layout[0] == "N" else A.t().contiguous().t()
+    WQ = B if layout[1] == "T" else B.t().contiguous().t()
+    return A, B, XQ, WQ
+
+
+# gemm_a16w16_layout_opus: NT goes through the tuned gemm_a16w16_opus path; NN /
+# TT / TN pick the kid by shape (direct tiles for large outputs, split-K kids for
+# small outputs with a long K, split-K for a bias).
+@pytest.mark.parametrize("layout", ("NT", "NN", "TT", "TN"))
+@pytest.mark.parametrize(
+    ("M", "N", "K", "has_bias"),
+    (
+        (1, 1024, 7168, False),
+        (64, 2048, 7168, False),
+        (336, 784, 2112, True),
+        (4096, 1536, 512, False),
+        (2048, 7168, 1024, True),
+    ),
+)
+def test_gfx950_layout_api_matches_torch(layout, M, N, K, has_bias):
+    """NT / NN / TT / TN storage, read from the strides of the logical views."""
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4A7E + M + N + K)
+    A, B, XQ, WQ = _gfx950_layout_inputs(layout, M, N, K)
+    bias = torch.randn((N,), device="cuda", dtype=torch.bfloat16) if has_bias else None
+    actual = gemm_a16w16_layout_opus(XQ, WQ, bias)
+    torch.cuda.synchronize()
+    _assert_matches_golden(actual, A, B, bias)
+
+
+def test_gfx950_layout_api_explicit_kid_and_out():
+    """kernelId runs that kid (split-K kids pick their split) into ``out``."""
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4A7F)
+    A, B, XQ, WQ = _gfx950_layout_inputs("TN", 256, 512, 4096)
+    for kid in (1003, 1011):
+        out = torch.empty((256, 512), device="cuda", dtype=torch.bfloat16)
+        actual = gemm_a16w16_layout_opus(XQ, WQ, kernelId=kid, out=out)
+        torch.cuda.synchronize()
+        assert actual is out
+        _assert_matches_golden(actual, A, B)
+
+
+def test_gfx950_layout_api_rejects():
+    """Unsupported storage, kids outside the 4-wave family, K and dtype."""
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    _, _, XQ, WQ = _gfx950_layout_inputs("NT", 64, 128, 256)
+    with pytest.raises(ValueError, match="NT / NN / TT / TN storage"):
+        gemm_a16w16_layout_opus(XQ[:, ::2], WQ[:, ::2])
+    with pytest.raises(ValueError, match="4-wave kids"):
+        gemm_a16w16_layout_opus(XQ, WQ, kernelId=6)
+    with pytest.raises(ValueError, match="FP32 for TN operands"):
+        gemm_a16w16_layout_opus(XQ, WQ, dtype=torch.float32)
+    with pytest.raises(ValueError, match="BF16 or \\(TN\\) FP32"):
+        gemm_a16w16_layout_opus(XQ, WQ, dtype=torch.float16)
+
+
+# Every 4-wave kid (1000-1007 direct, 1008-1015 split-K) in every layout, on
+# shapes that are not multiples of any tile: the last tile row / column is
+# masked. M and N are odd: the direct kids take the per-element store of the last
+# tile column, and rows stored [K, M] / [K, N] are no multiple of 8 elements.
+@pytest.mark.parametrize("layout", ("NT", "NN", "TT", "TN"))
+@pytest.mark.parametrize("kid", range(1000, 1016))
+def test_gfx950_layout_every_kid_partial_tiles(kid, layout):
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    M, N = 333, 331
+    K = 2112  # 33 K tiles: an uneven split on the split-K kids
+    torch.manual_seed(0x4A80 + kid)
+    A, B, XQ, WQ = _gfx950_layout_inputs(layout, M, N, K)
+    actual = gemm_a16w16_layout_opus(XQ, WQ, kernelId=kid)
+    torch.cuda.synchronize()
+    _assert_matches_golden(actual, A, B)
+
+
+# FP32 Y of TN (the tn_f32_acc image of every direct kid): Y += the fp32 sums. Partial
+# tiles in M and N, N not a multiple of 16; ``accumulate`` adds into previous values, the
+# plain output goes into a NaN-filled buffer (zeroed by the wrapper, then every element
+# written).
+@pytest.mark.parametrize("accumulate", (False, True))
+@pytest.mark.parametrize("kid", range(1000, 1008))
+def test_gfx950_layout_tn_fp32_every_direct_kid(kid, accumulate):
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    M, N, K = 328, 344, 2112
+    torch.manual_seed(0x4AA0 + kid)
+    A, B, XQ, WQ = _gfx950_layout_inputs("TN", M, N, K)
+    golden = A.float() @ B.float().t()
+    if accumulate:
+        prev = torch.randn((M, N), device="cuda") * K**0.5
+        out = prev.clone()
+        golden = golden + prev
+    else:
+        out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.float32)
+    actual = gemm_a16w16_layout_opus(
+        XQ, WQ, dtype=torch.float32, out=out, kernelId=kid, accumulate=accumulate
+    )
+    torch.cuda.synchronize()
+    assert actual is out
+    # the fp32 sum of exact bf16 products against fp32 torch: summation order only
+    torch.testing.assert_close(actual, golden, rtol=1e-4, atol=4e-4 * K**0.5)
+    if not accumulate:  # and it is not the bf16 result cast up
+        assert (actual != actual.to(torch.bfloat16).float()).float().mean() > 0.9
+
+
+@pytest.mark.parametrize("layout", ("NT", "NN", "TT", "TN"))
+@pytest.mark.parametrize(("kid", "split_k"), ((1003, 0), (1011, 2)))
+def test_gfx950_layout_bmm_matches_torch(kid, split_k, layout):
+    """Batch > 1 through opus_bmm: the layout is read per batch-first operand."""
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    batch, M, N, K = 3, 200, 312, 2112
+    torch.manual_seed(0x4A90 + kid)
+    A = torch.randn((batch, M, K), device="cuda", dtype=torch.bfloat16)
+    B = torch.randn((batch, N, K), device="cuda", dtype=torch.bfloat16)
+    XQ = A if layout[0] == "N" else A.transpose(1, 2).contiguous().transpose(1, 2)
+    WQ = B if layout[1] == "T" else B.transpose(1, 2).contiguous().transpose(1, 2)
+    Y = torch.empty((batch, M, N), device="cuda", dtype=torch.bfloat16)
+    actual = opus_bmm(XQ, WQ, Y, family="a16w16", kid=kid, split_k=split_k)
+    torch.cuda.synchronize()
+    assert actual is Y
+    _assert_matches_golden(actual, A, B)
+
+
+@pytest.mark.parametrize("b_layout", ("T", "N"))
+def test_gfx950_layout_api_single_row_any_storage(b_layout):
+    """M == 1 stored [K, 1] (strides (1, 1)) is K-contiguous, as the launcher reads."""
+    from aiter.ops.opus.gemm_op_a16w16 import _a16w16_direction
+
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    N, K = 1024, 7168
+    torch.manual_seed(0x4A81)
+    XQ = torch.randn((K, 1), device="cuda", dtype=torch.bfloat16).t()
+    assert XQ.stride() == (1, 1)
+    A = XQ.contiguous()
+    B = torch.randn((N, K), device="cuda", dtype=torch.bfloat16)
+    WQ = B if b_layout == "T" else B.t().contiguous().t()
+    assert _a16w16_direction(XQ, WQ) == "N" + b_layout
+    actual = gemm_a16w16_layout_opus(XQ, WQ)
+    torch.cuda.synchronize()
+    _assert_matches_golden(actual, A, B)
+
+
+@pytest.mark.parametrize("layout", ("NT", "NN", "TT", "TN"))
+@pytest.mark.parametrize("kid", (None, 1003, 1011))
+def test_gfx950_layout_api_padded_leading_dimension(kid, layout):
+    """Operands sliced from a wider buffer (strides (P, 1) / (1, P), P above the
+    extent) are read in place, as the launcher takes them."""
+    from aiter.ops.opus.gemm_op_a16w16 import _a16w16_direction
+
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    M, N, K = 328, 344, 2112
+    torch.manual_seed(0x4A82)
+
+    def padded(rows, transposed):
+        if transposed:  # stored [K, rows + 24], the logical view is its transpose
+            return torch.randn((K, rows + 24), device="cuda", dtype=torch.bfloat16)[
+                :, :rows
+            ].t()
+        return torch.randn((rows, K + 64), device="cuda", dtype=torch.bfloat16)[:, :K]
+
+    XQ, WQ = padded(M, layout[0] == "T"), padded(N, layout[1] == "N")
+    assert not XQ.is_contiguous() and not WQ.is_contiguous()
+    assert XQ.stride() == ((1, M + 24) if layout[0] == "T" else (K + 64, 1))
+    assert WQ.stride() == ((1, N + 24) if layout[1] == "N" else (K + 64, 1))
+    assert _a16w16_direction(XQ, WQ) == layout
+    actual = gemm_a16w16_layout_opus(XQ, WQ, kernelId=kid)
+    torch.cuda.synchronize()
+    _assert_matches_golden(actual, XQ.contiguous(), WQ.contiguous())
+
+
+# A tuned row is looked up at the padded M, so the kid of an M bucket has to run
+# every M under it: odd M / N and both sides of each wave and tile edge, on every
+# 4-wave kid in the layout the tuned path launches (NT).
+_GFX950_4WAVE_UNALIGNED = (1, 3, 7, 9, 17, 63, 65, 127, 129, 255, 257, 513, 1023, 1025)
+
+
+@pytest.mark.parametrize("kid", range(1000, 1016))
+def test_gfx950_4wave_nt_every_kid_unaligned_m_n(kid):
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4AB0 + kid)
+    shapes = [(m, 331, 192) for m in _GFX950_4WAVE_UNALIGNED]
+    shapes += [(333, n, 192) for n in _GFX950_4WAVE_UNALIGNED]
+    # a long K (the split-K kids split it) and an M just above a tuned bucket
+    shapes += [(1, 331, 4096), (65, 129, 4096), (257, 1025, 4096), (8193, 2048, 256)]
+    for M, N, K in shapes:
+        A, B, XQ, WQ = _gfx950_layout_inputs("NT", M, N, K)
+        actual = gemm_a16w16_layout_opus(XQ, WQ, kernelId=kid)
+        torch.cuda.synchronize()
+        assert actual.shape == (M, N)
+        _assert_matches_golden(actual, A, B)
+
+
+def test_gfx950_4wave_shape_predicate_any_shape():
+    """Any M, N, K and leading dimension in every layout: the kernels read the
+    operands as stored and cut the last K tile at K."""
+    from aiter.ops.opus.gemm_op_a16w16 import a16w16_4wave_kid_runs
+    from aiter.ops.opus.launch_plan import (
+        _plan_gfx950_4wave_split_k,
+        _supports_a16w16_shape,
+    )
+    from csrc.opus_gemm.opus_gemm_common import get_registry
+
+    registry = get_registry("a16w16", "gfx950", 256)
+    direct, split = registry[1003], registry[1011]
+    for K in (1, 3, 37, 63, 65, 100, 129, 1000, 2113):
+        assert _supports_a16w16_shape(direct, M=64, N=64, K=K)
+        for kid in (1003, 1011):
+            plan = _get_cached_a16w16_launch_plan(
+                **_a16_policy_args("gfx950", 64, 64, K), kid=kid, split_k=0
+            )
+            assert plan.resolved_kid == kid
+        for layout in ("NT", "NN", "TT", "TN"):
+            for M, N in ((64, 64), (1, 1), (3, 5), (67, 61)):
+                assert a16w16_4wave_kid_runs(direct, M, N, K, 0, layout)
+                assert a16w16_4wave_kid_runs(
+                    direct, M, N, K, 0, layout, lda=K + M + 3, ldb=K + N + 5
+                )
+    # a leading dimension holds the row
+    assert not a16w16_4wave_kid_runs(direct, 64, 64, 100, 0, "NT", lda=99)
+    assert not a16w16_4wave_kid_runs(direct, 64, 64, 100, 0, "TN", ldb=63)
+    # the kernel's 32-bit byte offsets
+    assert not a16w16_4wave_kid_runs(direct, 1 << 15, 64, 1 << 15, 0, "NT")
+    assert not a16w16_4wave_kid_runs(direct, 1 << 16, 1 << 14, 64, 0, "NT")
+    # two K tiles per split, counting the cut one
+    for K, tiles in ((1, 2), (64, 2), (129, 3), (193, 4), (4097, 65)):
+        assert _plan_gfx950_4wave_split_k(K=K, requested=8) == min(8, tiles // 2)
+        assert a16w16_4wave_kid_runs(split, 64, 64, K, tiles // 2, "TN")
+        assert not a16w16_4wave_kid_runs(split, 64, 64, K, tiles // 2 + 1, "TN")
+
+
+def _gfx950_padded_layout_inputs(layout, M, N, K):
+    """Dense A [M, K] / B [N, K] and their logical views stored as ``layout`` in
+    buffers with rows padded to 8 elements; the padding and the buffer past the
+    operand are NaN, so nothing read past M, N or K may reach Y."""
+
+    def stored(rows, transposed):
+        dense = torch.randn((rows, K), device="cuda", dtype=torch.bfloat16)
+        shape = (
+            (K + 70, -(-rows // 8) * 8) if transposed else (rows + 2, -(-K // 8) * 8)
+        )
+        buffer = torch.full(shape, float("nan"), device="cuda", dtype=torch.bfloat16)
+        view = buffer[:K, :rows] if transposed else buffer[:rows, :K]
+        view.copy_(dense.t() if transposed else dense)
+        return dense, view.t() if transposed else view
+
+    A, XQ = stored(M, layout[0] == "T")
+    B, WQ = stored(N, layout[1] == "N")
+    return A, B, XQ, WQ
+
+
+# K that is no multiple of 64 (odd K, K under one tile, one element past a tile), with
+# M and N off every tile and vector edge: the last K tile is cut at K.
+@pytest.mark.parametrize("layout", ("NT", "NN", "TT", "TN"))
+@pytest.mark.parametrize("kid", range(1000, 1016))
+def test_gfx950_4wave_every_kid_k_tail(kid, layout):
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4AC0 + kid)
+    M, N = 67, 61
+    for K in (1, 3, 37, 63, 64, 65, 100, 127, 129, 191, 1000, 2113, 4097):
+        A, B, XQ, WQ = _gfx950_padded_layout_inputs(layout, M, N, K)
+        actual = gemm_a16w16_layout_opus(XQ, WQ, kernelId=kid)
+        torch.cuda.synchronize()
+        assert torch.isfinite(actual).all(), (layout, K)
+        _assert_matches_golden(actual, A, B)
+        # the selector's pick (a split-K kid from K = 6144 up) runs the same shape
+        if K in (65, 4097):
+            _assert_matches_golden(gemm_a16w16_layout_opus(XQ, WQ), A, B)
+
+
+def _gfx950_compact_layout_inputs(layout, M, N, K, offset_a=0, offset_b=0):
+    """Dense A [M, K] / B [N, K] and their logical views stored as ``layout``
+    unpadded, ``offset`` elements into a buffer that is NaN before and after the
+    operand: rows of any length at any address, nothing around them may reach Y."""
+
+    def stored(rows, transposed, offset):
+        dense = torch.randn((rows, K), device="cuda", dtype=torch.bfloat16)
+        flat = torch.full(
+            (offset + rows * K + 300,),
+            float("nan"),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        shape = (K, rows) if transposed else (rows, K)
+        view = flat[offset : offset + rows * K].view(shape)
+        view.copy_(dense.t() if transposed else dense)
+        return dense, view.t() if transposed else view
+
+    A, XQ = stored(M, layout[0] == "T", offset_a)
+    B, WQ = stored(N, layout[1] == "N", offset_b)
+    return A, B, XQ, WQ
+
+
+_COMPACT_SHAPES = (
+    (1, 1, 1),
+    (3, 5, 1),
+    (3, 5, 7),
+    (67, 61, 37),
+    (64, 64, 63),
+    (67, 61, 65),
+    (33, 129, 100),
+    (257, 131, 191),
+    (65, 67, 1001),
+    (1025, 63, 2113),
+)
+
+
+# The kernels read unpadded operands of any M, N, K where they are: rows that are no
+# multiple of 8 elements, K under one K tile, data at any element address. Straight
+# through the launcher (no entry-point preparation), every kid in every layout.
+@pytest.mark.parametrize("layout", ("NT", "NN", "TT", "TN"))
+@pytest.mark.parametrize("kid", range(1000, 1016))
+def test_gfx950_4wave_every_kid_reads_compact_storage(kid, layout):
+    from aiter.ops.opus.gemm_op_a16w16 import _launch_a16w16_gemm
+
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4AE0 + kid)
+    for index, (M, N, K) in enumerate(_COMPACT_SHAPES):
+        offsets = ((0, 0), (1, 3), (5, 2))[index % 3]
+        A, B, XQ, WQ = _gfx950_compact_layout_inputs(layout, M, N, K, *offsets)
+        if M == 1 or N == 1:  # one row is K-contiguous whichever way it was made
+            XQ, WQ = (A if M == 1 else XQ), (B if N == 1 else WQ)
+        actual = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+        _launch_a16w16_gemm(XQ, WQ, actual, kid=kid)
+        torch.cuda.synchronize()
+        assert torch.isfinite(actual).all(), (layout, M, N, K)
+        _assert_matches_golden(actual, A, B)
+
+
+# The same through the layout entry point (kid picked by shape, or given).
+@pytest.mark.parametrize("layout", ("NT", "NN", "TT", "TN"))
+@pytest.mark.parametrize("kid", (None, 1000, 1003, 1007, 1008, 1011, 1015))
+def test_gfx950_layout_api_any_unpadded_shape(kid, layout):
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4AE0 + (kid or 0))
+    for index, (M, N, K) in enumerate(_COMPACT_SHAPES):
+        offsets = ((0, 0), (1, 3), (5, 2))[index % 3]
+        A, B, XQ, WQ = _gfx950_compact_layout_inputs(layout, M, N, K, *offsets)
+        actual = gemm_a16w16_layout_opus(XQ, WQ, kernelId=kid)
+        torch.cuda.synchronize()
+        assert actual.shape == (M, N)
+        assert torch.isfinite(actual).all(), (layout, M, N, K)
+        _assert_matches_golden(actual, A, B)
+
+
+# The kernel copies 4 bytes at a time: with an odd row length the copy of the last
+# element takes the 2 bytes after the operand. An operand ending on a page boundary is
+# read in place when its device allocation goes on (a slice; M = 4096 rows of an odd K
+# in a block the allocator rounded up); one filling its allocation to the last page is
+# the single case the launcher refuses and the entry point copies.
+@pytest.mark.parametrize("layout", ("NT", "TN"))
+def test_gfx950_layout_api_operand_ending_on_a_page(layout):
+    from aiter.ops.opus.gemm_op_a16w16 import _launch_a16w16_gemm
+
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4AE8)
+    M, N, K = 67, 64, 129
+    A = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    B = torch.randn((N, K), device="cuda", dtype=torch.bfloat16)
+    WQ = B if layout == "NT" else B.t().contiguous().t()
+
+    def stored(flat, start):
+        block = flat[start : start + M * K]
+        XQ = block.view(M, K) if layout == "NT" else block.view(K, M).t()
+        XQ.copy_(A)
+        assert (XQ.data_ptr() + M * K * 2) % 4096 == 0
+        return XQ
+
+    # inside a buffer: straight through the launcher
+    flat = torch.zeros((M * K + 4096,), device="cuda", dtype=torch.bfloat16)
+    XQ = stored(flat, (-(flat.data_ptr() + M * K * 2) % 4096) // 2)
+    actual = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    _launch_a16w16_gemm(XQ, WQ, actual, kid=1003)
+    _assert_matches_golden(actual, A, B)
+    # the last elements of a device allocation of whole pages (12 MiB: the caching
+    # allocator takes blocks of 10 MiB and more from the device as they are)
+    elements = 6 << 20
+    torch.cuda.empty_cache()  # no cached block to cut it from
+    raw = torch.cuda.caching_allocator_alloc(elements * 2)
+    try:
+        flat = torch.as_tensor(_DeviceBlock(raw, elements), device="cuda")
+        flat = flat.view(torch.bfloat16)
+        XQ = stored(flat, elements - M * K)
+        with pytest.raises(RuntimeError, match="at the end of its allocation"):
+            _launch_a16w16_gemm(XQ, WQ, actual, kid=1003)
+        _assert_matches_golden(gemm_a16w16_layout_opus(XQ, WQ, kernelId=1003), A, B)
+    finally:
+        del flat, XQ
+        torch.cuda.caching_allocator_delete(raw)
+
+
+class _DeviceBlock:
+    """bf16 [elements] over raw device memory (``__cuda_array_interface__``)."""
+
+    def __init__(self, pointer, elements):
+        self.__cuda_array_interface__ = {
+            "shape": (elements,),
+            "typestr": "<i2",
+            "data": (pointer, False),
+            "version": 2,
+        }
+
+
+# fp32 Y of unpadded TN operands of any shape: one row / one K is stored [K, rows]
+# as much as [rows, K], and runs the TN fp32 kernel.
+@pytest.mark.parametrize("accumulate", (False, True))
+def test_gfx950_layout_api_fp32_any_unpadded_shape(accumulate):
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4AF0)
+    shapes = [(1, 1, 1), (1, 1, 100), (1, 5, 7), (3, 1, 65), (3, 5, 1), (8, 8, 1)]
+    shapes += [(67, 61, 37), (65, 129, 1001), (1, 130, 2049), (257, 1, 128)]
+    for M, N, K in shapes:
+        A, B, XQ, WQ = _gfx950_layout_inputs("TN", M, N, K)
+        prev = torch.randn((M, N), device="cuda") if accumulate else None
+        out = prev.clone() if accumulate else None
+        actual = gemm_a16w16_layout_opus(
+            XQ, WQ, dtype=torch.float32, out=out, accumulate=accumulate
+        )
+        torch.cuda.synchronize()
+        golden = A.float() @ B.float().t() + (prev if accumulate else 0)
+        torch.testing.assert_close(actual, golden, rtol=1e-4, atol=4e-4 * K**0.5)
+
+
+# The weight gradient: TN with K = the token count (any), fp32 Y +=.
+@pytest.mark.parametrize("kid", range(1000, 1008))
+def test_gfx950_4wave_tn_fp32_k_tail(kid):
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4AD0 + kid)
+    M, N = 67, 61
+    for K in (1, 37, 65, 1000, 2113):
+        A, B, XQ, WQ = _gfx950_padded_layout_inputs("TN", M, N, K)
+        prev = torch.randn((M, N), device="cuda")
+        out = prev.clone()
+        actual = gemm_a16w16_layout_opus(
+            XQ, WQ, dtype=torch.float32, out=out, kernelId=kid, accumulate=True
+        )
+        torch.cuda.synchronize()
+        golden = prev + A.float() @ B.float().t()
+        torch.testing.assert_close(actual, golden, rtol=1e-4, atol=4e-4 * K**0.5)
+
+
+def test_gfx950_4wave_selector_splits_long_k():
+    """Few tiles and a long K run the split-K kid of the tile; ``direct`` (fp32 Y)
+    and outputs with more tiles than CUs stay on the direct kids."""
+    from aiter.ops.opus.gemm_op_a16w16 import _select_a16w16_4wave_kid
+    from csrc.opus_gemm.opus_gemm_common import get_registry
+
+    tag = {k: i.kernel_tag for k, i in get_registry("a16w16", "gfx950", 256).items()}
+
+    def pick(*shape, **kwargs):
+        return tag[_select_a16w16_4wave_kid(*shape, "gfx950", 256, **kwargs)]
+
+    for layout in ("NN", "TT", "TN"):
+        assert pick(layout, 64, 64, 16384) == "a16w16_4wave_ws"
+        assert pick(layout, 64, 64, 16384, direct=True) == "a16w16_4wave"
+        assert pick(layout, 64, 64, 6144) == "a16w16_4wave_ws"
+        # under _A16W16_4WAVE_SPLIT_MIN_K the reduce launch costs more than a split saves
+        for K in (512, 2048, 4096):
+            assert pick(layout, 64, 64, K) == "a16w16_4wave"
+        assert pick(layout, 4096, 4096, 16384) == "a16w16_4wave"
+        assert pick(layout, 64, 64, 512, has_bias=True) == "a16w16_4wave_ws"
+
+
+def test_gfx950_4wave_selector_respects_reduce_row_limit():
+    from aiter.ops.opus.gemm_op_a16w16 import (
+        _select_a16w16_4wave_kid,
+        a16w16_4wave_kid_runs,
+    )
+    from csrc.opus_gemm.opus_gemm_common import get_registry
+
+    registry = get_registry("a16w16", "gfx950", 256)
+    for layout in ("NT", "NN", "TT", "TN"):
+        assert a16w16_4wave_kid_runs(registry[1011], 65535, 256, 128, 1, layout)
+        assert not a16w16_4wave_kid_runs(registry[1011], 65536, 256, 128, 1, layout)
+        assert (
+            _select_a16w16_4wave_kid(
+                layout, 65536, 256, 128, "gfx950", 256, has_bias=True
+            )
+            is None
+        )
+        kid = _select_a16w16_4wave_kid(layout, 65536, 256, 8192, "gfx950", 256)
+        assert registry[kid].kernel_tag == "a16w16_4wave"
+
+
+def test_gfx950_layout_api_rejects_before_launch(monkeypatch):
+    """Operands of 2^31 bytes or more, which the launcher refuses, are refused
+    in Python, for an explicit kernelId as for the selector."""
+    from aiter.ops.opus import gemm_op_a16w16
+    from aiter.ops.opus.launch_plan import _supports_a16w16_shape
+    from csrc.opus_gemm.opus_gemm_common import get_registry
+
+    def launched(*args, **kwargs):
+        raise AssertionError("reached the launcher")
+
+    monkeypatch.setattr(gemm_op_a16w16, "_launch_a16w16_backend", launched)
+    monkeypatch.setattr(
+        gemm_op_a16w16, "_device_arch_and_cu", lambda *args: ("gfx950", 256)
+    )
+    gemm_op_a16w16._select_a16w16_4wave_kid.cache_clear()
+    registry = get_registry("a16w16", "gfx950", 256)
+
+    def meta(*shape):
+        return torch.empty(shape, device="meta", dtype=torch.bfloat16)
+
+    # A [2^24, 128] is 2^32 bytes; Y (2^24 x 8) is small.
+    assert not gemm_op_a16w16.a16w16_4wave_kid_runs(
+        registry[1004], 1 << 24, 8, 128, 0, "NN"
+    )
+    for kid in (None, 1004):
+        with pytest.raises(ValueError, match="32-bit byte offsets"):
+            gemm_a16w16_layout_opus(meta(1 << 24, 128), meta(128, 8).t(), kernelId=kid)
+    # A padded leading dimension counts: [2^23 - 8, 128] rows of a [.., 256] buffer.
+    with pytest.raises(ValueError, match="32-bit byte offsets"):
+        gemm_a16w16_layout_opus(
+            meta((1 << 23) - 8, 256)[:, :128], meta(128, 8).t(), kernelId=1004
+        )
+
+    # The gfx950 flatmm / split-barrier launchers refuse an odd K.
+    for kid in (6, 12):
+        assert _supports_a16w16_shape(registry[kid], M=64, N=64, K=258)
+        assert not _supports_a16w16_shape(registry[kid], M=64, N=64, K=257)
+    mono_tile = registry[135]
+    assert _supports_a16w16_shape(mono_tile, M=1536, N=1536, K=126)
+    assert not _supports_a16w16_shape(mono_tile, M=1536, N=1536, K=127)
+
+
+def test_layout_kid_pick_is_cached(monkeypatch):
+    """The shape-based kid pick filters the registry once per distinct shape."""
+    from aiter.ops.opus import gemm_op_a16w16
+
+    calls = []
+    get_registry = gemm_op_a16w16.get_registry
+
+    def counting(*args):
+        calls.append(args)
+        return get_registry(*args)
+
+    monkeypatch.setattr(gemm_op_a16w16, "get_registry", counting)
+    gemm_op_a16w16._select_a16w16_4wave_kid.cache_clear()
+    shape = ("TN", 2048, 7168, 1024, "gfx950", 256, True)
+    picks = [gemm_op_a16w16._select_a16w16_4wave_kid(*shape) for _ in range(3)]
+    gemm_op_a16w16._select_a16w16_4wave_kid.cache_clear()
+    assert picks[0] is not None and picks == picks[:1] * 3
+    assert calls == [("a16w16", "gfx950", 256)]
+
+
+def test_legacy_a16w16_tune_rejects_unsupported_layout():
+    """opus_gemm_a16w16_tune validates the layout like the public launchers."""
+    from aiter.ops.opus import gemm_op_a16w16
+
+    tune = gemm_op_a16w16.opus_gemm_a16w16_tune
+    XQ = torch.empty((1, 8, 16), device="meta", dtype=torch.bfloat16)
+    WQ = torch.empty((1, 32, 16), device="meta", dtype=torch.bfloat16)
+    Y = torch.empty((1, 8, 32), device="meta", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="must be 3D"):
+        tune(XQ[0], WQ[0], Y[0], 6)
+    with pytest.raises(ValueError, match="WQ shape mismatch"):
+        tune(XQ, WQ[:, :, :8], Y, 6)
+    with pytest.raises(ValueError, match="Y shape mismatch"):
+        tune(XQ, WQ, Y[:, :, :16], 6)
+    wide = torch.empty((1, 8, 64), device="meta", dtype=torch.bfloat16)
+    with pytest.raises(NotImplementedError, match="XQ must be K-contiguous"):
+        tune(wide[:, :, ::4], WQ, Y, 6)
+    with pytest.raises(NotImplementedError, match="Y must have contiguous strides"):
+        tune(XQ, WQ, wide[:, :, ::2], 6)
+
+
+def test_gfx950_legacy_a16w16_tune_layouts():
+    """A [K, M] operand needs a 4-wave kid through opus_gemm_a16w16_tune too."""
+    from aiter.ops.opus import gemm_op_a16w16
+
+    if _runtime_arch() != "gfx950":
+        pytest.skip("requires gfx950 hardware")
+    torch.manual_seed(0x4A82)
+    A, B, XQ, WQ = _gfx950_layout_inputs("TN", 256, 512, 512)
+    XQ, WQ = XQ.unsqueeze(0), WQ.unsqueeze(0)
+    Y = torch.empty((1, 256, 512), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(NotImplementedError, match="TN operands need a gfx950"):
+        gemm_op_a16w16.opus_gemm_a16w16_tune(XQ, WQ, Y, 6)
+    actual = gemm_op_a16w16.opus_gemm_a16w16_tune(XQ, WQ, Y, 1003)
+    torch.cuda.synchronize()
+    assert actual is Y
+    _assert_matches_golden(actual[0], A, B)
+
+
 @pytest.mark.parametrize(
     ("arch", "kid", "M", "N", "K", "split_k", "out_dtype"),
     [
@@ -582,6 +1183,24 @@ def test_a16w16_launch_plan_preserves_split_k_limits(arch, kid, K, split_k, erro
         _get_cached_a16w16_launch_plan(
             **_a16_policy_args(arch, 1, 64, K), kid=kid, split_k=split_k
         )
+
+
+@pytest.mark.parametrize(("batch", "M"), ((1, 65535), (3, 21845)))
+def test_gfx950_4wave_launch_plan_reduce_row_limit(batch, M):
+    args = _a16_policy_args("gfx950", M, 256, 256)
+    args["batch"] = batch
+    plan = _get_cached_a16w16_launch_plan(**args, kid=1011, split_k=2)
+    assert plan.workspace_spec is not None
+
+    args["M"] += 1
+    with pytest.raises(
+        ValueError, match=r"split-K reduce requires batch \* M <= 65535"
+    ):
+        _get_cached_a16w16_launch_plan(**args, kid=1011, split_k=2)
+    assert (
+        _get_cached_a16w16_launch_plan(**args, kid=1003, split_k=0).workspace_spec
+        is None
+    )
 
 
 def test_gfx1250_split_k_reducer_row_limit():
@@ -956,11 +1575,9 @@ def test_gfx950_heuristic_does_not_try_secondary_kids(monkeypatch):
 
 # ---- partial-K contract (ROCm/aiter#5954) --------------------------------
 # The gfx950 split-barrier, persistent, mono_tile (each with a 4g_safe form) and
-# flatmm_splitk pipelines (A16W16_K_TAIL_MASKED_TAGS) zero the K tail (k >= K) of
-# the A and B register fragments in the last K tile, so a partial K must give the
-# same result whatever bytes (including NaN/Inf) sit past logical K in each row.
-# Any other gfx950 tag stays alignment-required (a16w16_requires_k_aligned) and is
-# tested separately below.
+# flatmm_splitk pipelines zero the K tail in the last K tile. The 4-wave kernels
+# bound their loads at K. A partial K must give the same result whatever bytes
+# (including NaN/Inf) sit past logical K in each row.
 #
 # GPU coverage depends on the build. A default build compiles kids
 # 6, 12, 14, 30, 52, 58, 60, 76 (DEFAULT_COMPILED_KIDS_GFX950) plus the kids named
@@ -1065,7 +1682,7 @@ def test_gfx950_unmasked_tag_requires_aligned_k(arch_prefix):
     )
 
     kid6 = _gfx950_a16_registry()[6]
-    for tag in ("a16w16_flatmm", "a16w16_4wave"):
+    for tag in ("a16w16_flatmm", "a16w16_unmasked"):
         assert tag not in A16W16_K_TAIL_MASKED_TAGS
         unmasked = dataclasses.replace(kid6, kernel_tag=tag, arch_prefix=arch_prefix)
         assert a16w16_requires_k_aligned(unmasked), (tag, arch_prefix)
@@ -1233,7 +1850,7 @@ def test_gfx950_tuner_rejects_partial_k_for_unmasked_tag(arch_prefix):
     kid_rejects_shape = _tuner_rejects_shape()
     kid6 = _gfx950_a16_registry()[6]
     unmasked = dataclasses.replace(
-        kid6, kernel_tag="a16w16_4wave", arch_prefix=arch_prefix
+        kid6, kernel_tag="a16w16_unmasked", arch_prefix=arch_prefix
     )
     assert kid_rejects_shape(unmasked, 1536, 1536, 16 * kid6.B_K + 2, 256)
 

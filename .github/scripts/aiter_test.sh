@@ -68,8 +68,10 @@ skip_tests=(
     "op_tests/multigpu_tests/test_mori_all2all.py"
     # runs as its own CI step before this suite ("Mori smoke test" in aiter-test.yaml)
     "op_tests/multigpu_tests/test_mori_smoke.py"
-    # torchrun CLI test with a required --check {draft,tables} argument; run manually, e.g.
+    # torchrun CLI test with a required --check {draft,tables} argument; run it manually
+    # with the test_mega_moe_v2.py routes suite below, e.g.
     # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check draft
+    # (and --check tables)
     "op_tests/multigpu_tests/test_mega_moe_v41.py"
     # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
     "op_tests/multigpu_tests/bench_mega_moe_m31.py"
@@ -87,10 +89,11 @@ skip_tests=(
     "op_tests/multigpu_tests/test_custom_allreduce_graph_buffer_reuse.py"
     "op_tests/multigpu_tests/test_reuse_identical_rank_groups.py"
     "op_tests/multigpu_tests/test_init_dist_env.py"
-    # MegaMoE V2 routes suite: three torchrun launches, one per network. Run manually on
-    # 8 gfx950 GPUs with mori installed:
+    # MegaMoE V2 routes suite: three torchrun launches, one per network, plus the
+    # V4.1-Flash EP8 draft check. Run manually on 8 gfx950 GPUs with mori installed:
     # torchrun --standalone --nproc_per_node=8 op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes
-    # (then add --network v41_flash, and --network v41_flash --quant a4w4)
+    # (then add --network v41_flash, and --network v41_flash --quant a4w4), and
+    # torchrun --standalone --nproc_per_node=8 op_tests/multigpu_tests/test_mega_moe_v41.py --check draft
     "op_tests/multigpu_tests/test_mega_moe_v2.py"
 )
 # Every other multi-GPU test runs at its defaults: one world size, one dtype, one process
