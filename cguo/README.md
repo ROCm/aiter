@@ -563,7 +563,7 @@ GEMM1 每个 tile 只等给它送行的 rank（`NAIVE_ALIGN_PLAN.md`「第 4 步
 |---|---|---|
 | 4.1 | A scale 按行排 `[M, K/32]`，发送端可以像写 A 一样整行写 scale | 完成（`90007ef961`） |
 | 4.2 | plan kernel：交换计数，发送端算出每条路由在接收端的行 | 完成 |
-| 4.3 | 生产者先做成单独的 kernel：按片段用 TDM 写到接收端，每个（tile，源 rank）置 flag；GEMM1 每个 tile 等 flag | 完成（正确；比第 5 步慢约 8.5 us/层，见下） |
+| 4.3 | 生产者先做成单独的 kernel：按片段用 TDM 写到接收端，每个（tile，源 rank）置 flag；GEMM1 每个 tile 等 flag | 完成（正确；比第 5 步慢约 6.7 us/层，见下） |
 | 4.4 | 合成一个 kernel（不常驻）：生产者 block 的 id 在前，GEMM1 block 在后，shared expert 放最前 | |
 | 4.5 | 4 卡：输出和第 5 步逐位比，MEGA-CHECK，交替计时，kernel 表 | |
 | 4.6 | 清理：删掉 route / psum / gather、dispatch 和它之后的 barrier | |
@@ -641,25 +641,38 @@ dispatch、它之后的 barrier、route / psum / gather 不再调用（代码留
   然后 workgroup barrier。A / A scale 直接读 arena（等 flag 模式下断言没有补齐拷贝）。
 - 单卡：plan + send 测试 4/4（接收端每行的 fp4 / e8m0、`row_map`、每个片段的 flag）；GEMM 23/23、专家计算 5/5、p2p 4/4。
 - 4 卡（12-10，c3-2，tpr 256）：MEGA-CHECK 2 层 PASS（0.042257），输出和第 5 步 **4 个 rank 逐位相同**。
-- 计时：交替两轮，同一时段，第 5 步用 `a4b2e19fc1` 的快照。GPU 1 上一直有用户允许同跑的 `muse_probe_random`，
-  4.3 的 kernel 表里 rank 1 的 GEMM1 是 105 us（其他 rank 82–87）。两边都比上午 4.1 的 209 慢约 32 us，推测是它造成的，
-  所以只看两者的差：
+- 计时（12-10 08:06–08:11，`ct-heliosr-2b805-c3-1`，`cguo_gemm_1111`，tpr 256，8 层，GPU 上没有任何别人的进程）：
+  两边各预热一次丢掉，再按 4.3 → 第 5 步交替 3 轮。第 5 步用 `a4b2e19fc1` 的 `cguo/` 快照
+  （`/home/cguo/gemm_repro_1111/mega/naive_step5/`，脚本 `run_s43.sh`）。单位 us/层：
 
-  | | 第 1 轮 | 第 2 轮 |
-  |---|---|---|
-  | 4.3 | 250.8 | 249.2 |
-  | 第 5 步 | 241.3 | 241.7 |
+  | | 第 1 轮 | 第 2 轮 | 第 3 轮 | 平均 |
+  |---|---|---|---|---|
+  | 4.3 | 217.7 | 215.7 | 215.8 | **216.4** |
+  | 第 5 步 | 209.3 | 210.4 | 209.2 | **209.7** |
 
-  kernel 表（rank 0 / 2 / 3；第 5 步一列取自上午 4.1 的表，不是同一时段）：
+  - 4.3 慢 6.7 us/层。第 5 步的 209.7 和上午 4.1 的 209.2 一致。
+  - 这里原来是 c3-2 上的 250 / 241（GPU 1 上同跑 `muse_probe_random`）。之后在 c3-2 上停掉所有别人的进程重测，
+    仍是 249.7 / 240.5（差 9.2），而第 5 步上午在 c3-2 上还是 209。所以两边多出的约 31 us 是 c3-2 那台机器下午变慢了，
+    和 muse_probe、和代码都无关；c3-2 恢复之前，计时都在 c3-1 上做。
 
-  | 第 5 步 | us | 4.3 | us |
+  kernel 表（同一时段，两个版本紧挨着跑，`PROF=1 bash run_s43.sh 256 1`；这两次运行的 per_layer_us 是 216.3 / 209.4）。
+  第 5 步那张表丢了记录：rank 0–2 的 kernel 加起来是 223–230 us，超过 209 的层时间，barrier 偏大，不能用；
+  rank 3 加起来 210.4，和层时间对得上。所以按 rank 3 比；4.3 的表记录完整，括号里是它四个 rank 的范围：
+
+  | | 第 5 步（rank 3） | | 4.3（rank 3） |
   |---|---|---|---|
-  | dispatch + barrier | 8.4 + 8.3 | plan（含等最慢的 rank） | 19.2–20.7 |
-  | route + psum + gather | 3.0 + 2.4 + 5.7 | send | 13.3–13.8 |
-  | GEMM1 | 80.9–82.1 | GEMM1（含等 flag） | 82.0–87.1 |
+  | dispatch | 8.5 | send | 13.6（13.2–13.6） |
+  | barrier + route + psum + gather | 5.5 + 2.9 + 2.4 + 5.9 = 16.6 | plan（含等别的 rank） | 18.1（16.2–18.1） |
+  | GEMM1 | 81.4 | GEMM1（含等 flag） | 83.6（81.1–84.1） |
+  | GEMM2 + combine | 50.2 + 12.3 | GEMM2 + combine | 50.2 + 12.2 |
+  | 加起来（含层间的 torch kernel 和量化，约 41） | 210.4 | | 218.5 |
 
+  - 多出的时间按 rank 3 拆：send 比 dispatch 多 5.1，GEMM1 等 flag 多 2.2，plan 比它接替的 barrier + route + psum + gather 多 1.5。
   - send 的第一版每 8 行一组串行（读 → 等 → 写 → 等），22.9 us；改成一个片段的所有组同时在飞、WG 从 256 加到 512 后 13.6 us。
   - send 比 dispatch 慢，估计主要是跨卡字节多：按路由发，每个 rank 约 1150 行跨卡（约 3.1 MB），dispatch 按 rank 去重约 1.7 MB。
-    两者的时间比（13.6 / 8.4）和字节比接近。这部分在 4.3 里完全露在 GEMM1 前面；4.4 把 send 放进 GEMM1 的 kernel，
+    两者的时间比（13.6 / 8.5）和字节比接近。这部分在 4.3 里完全露在 GEMM1 前面；4.4 把 send 放进 GEMM1 的 kernel，
     让它和 GEMM1 读权重重叠，是第 4 步真正要拿的收益（线上 S1F 也是按路由发）。
-  - plan 的 19–21 us 里大部分是在等最慢的 rank（单独测 plan 自身是 5.6 us），原来这部分在 barrier 里。
+  - plan 在四个 rank 上都是 16.2–18.1 us，没有哪个 rank 明显短。如果多出的只是在等最慢的 rank，最后到的那个 rank
+    应该接近自身的 5.6 us 加一次同步（第 5 步里最后到的 rank 3，barrier 是 5.5 us），也就是 11 us 左右。
+    多出的约 6 us 还不知道在哪：可能是各 rank 逐层轮流最晚到，也可能是交换计数本身慢（跨卡写、轮询）。
+    要在 plan 里打时间戳才能分开。
