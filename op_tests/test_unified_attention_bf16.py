@@ -315,6 +315,133 @@ def test_shrinking_batch_reuses_workspace(monkeypatch, route_spy):
     assert route_spy == ["uniform", "uniform"]
 
 
+# One unified-attention call per KV dtype and route, with nothing else in the
+# process. Run as a child twice: once to populate a cache, once under
+# FLYDSL_RUNTIME_RUN_ONLY=1, where a miss raises instead of compiling.
+_AOT_REUSE_CHILD = """
+import os
+import sys
+import torch
+from aiter.ops.flydsl import unified_attention_bf16 as fly
+
+D, DV, GQA = 192, 128, 16
+seqs, ctx, page = 8, 1024, 128
+pages = -(-ctx // page)
+dev = "cuda"
+
+
+def optimized(kv, native):
+    # One chunked prefill whose capacity estimate lands in the band the
+    # specialization takes, the shape test_varlen_optimized_covers_one_task_per_cu
+    # uses for its bottom edge.
+    qlen, length, opages = 4096, 8000, -(-8000 // page)
+    dt = torch.float8_e4m3fn if kv == "fp8" else torch.bfloat16
+    descale = torch.ones(1, dtype=torch.float32, device=dev) if kv == "fp8" else None
+    os.environ["AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA"] = "1" if native else "0"
+    fly.unified_attention_flydsl(
+        torch.randn(qlen, GQA, D, device=dev, dtype=torch.bfloat16),
+        torch.zeros(opages + 1, page, 1, D, device=dev, dtype=dt),
+        torch.zeros(opages + 1, page, 1, DV, device=dev, dtype=dt),
+        torch.empty(qlen, GQA, DV, device=dev, dtype=torch.bfloat16),
+        torch.tensor([0, qlen], dtype=torch.int32, device=dev),
+        qlen,
+        torch.full((1,), length, dtype=torch.int32, device=dev),
+        length,
+        D**-0.5,
+        True,
+        (-1, -1),
+        torch.arange(opages, dtype=torch.int32, device=dev).reshape(1, opages) + 1,
+        0,
+        None,
+        descale,
+        descale,
+        sinks=None,
+    )
+
+
+for kv in ("bf16", "fp8"):
+    dt = torch.float8_e4m3fn if kv == "fp8" else torch.bfloat16
+    descale = torch.ones(1, dtype=torch.float32, device=dev) if kv == "fp8" else None
+    for window in (0, 127):
+        fly.unified_attention_flydsl(
+            torch.randn(seqs, GQA, D, device=dev, dtype=torch.bfloat16),
+            torch.zeros(seqs * pages + 1, page, 1, D, device=dev, dtype=dt),
+            torch.zeros(seqs * pages + 1, page, 1, DV, device=dev, dtype=dt),
+            torch.empty(seqs, GQA, DV, device=dev, dtype=torch.bfloat16),
+            torch.arange(seqs + 1, dtype=torch.int32, device=dev),
+            1,
+            torch.full((seqs,), ctx, dtype=torch.int32, device=dev),
+            ctx,
+            D**-0.5,
+            True,
+            (window, 0) if window else (-1, -1),
+            torch.arange(seqs * pages, dtype=torch.int32, device=dev).reshape(
+                seqs, pages
+            )
+            + 1,
+            0,
+            None,
+            descale,
+            descale,
+            sinks=None,
+        )
+        print(f"ok {kv} {window}", flush=True)
+
+# The optimized route needs the whole machine, so it only runs where the file's
+# other optimized tests do.
+if torch.cuda.get_device_properties(0).multi_processor_count == 256:
+    for kv, native in (("bf16", False), ("fp8", False), ("fp8", True)):
+        optimized(kv, native)
+        print(f"ok optimized {kv} {int(native)}", flush=True)
+"""
+
+
+def _aot_child(home, run_only):
+    """The child above in its own process, with ``home`` as its FlyDSL cache."""
+    import subprocess
+    import sys
+
+    env = dict(os.environ, HOME=str(home))
+    if run_only:
+        # Refuse to compile, so finishing is proof that nothing had to be.
+        env["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
+        env["AITER_FLYDSL_AOT_RUNTIME_BUILD"] = "0"
+    else:
+        env.pop("FLYDSL_RUNTIME_RUN_ONLY", None)
+        env.pop("AITER_FLYDSL_AOT_RUNTIME_BUILD", None)
+    return subprocess.run(
+        [sys.executable, "-c", _AOT_REUSE_CHILD],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=900,
+        check=False,
+    )
+
+
+def test_aot_cache_is_reused_by_a_fresh_process(tmp_path):
+    """A second process launches these kernels without compiling any of them.
+
+    The other AOT tests assert labels and factory-cache sizes, which a JIT
+    build satisfies equally well, and every test after the first
+    ``release_flydsl_resources`` in this file runs on the JIT path for the rest
+    of the process. This asserts the thing itself, out of process: populate a
+    cache, then run under ``FLYDSL_RUNTIME_RUN_ONLY=1``, where a miss raises.
+    """
+    built = _aot_child(tmp_path / "warm", run_only=False)
+    assert built.returncode == 0, built.stderr[-3000:]
+    reused = _aot_child(tmp_path / "warm", run_only=True)
+    assert reused.returncode == 0, reused.stderr[-3000:]
+    # The same launches as the populating run, not a subset: a kernel the
+    # second process skipped would never be asked for from the cache.
+    assert reused.stdout == built.stdout and built.stdout.count("ok ") >= 4
+
+    # The same run against a cache that was never populated has to fail, or
+    # the assertion above would hold for a process that compiled everything.
+    cold = _aot_child(tmp_path / "cold", run_only=True)
+    assert cold.returncode != 0 and "no usable AOT cache" in cold.stderr
+
+
 def test_release_frees_workspaces_and_kernels(route_spy):
     q, k, v, out, cu, used, table = _inputs((4097, 129, 300), 64, qlen=1)
     release_flydsl_resources()
@@ -1185,11 +1312,20 @@ def test_aot_fp8_mfma_is_requestable_but_not_prebuilt():
 
     assert aot.parse_shape("128:1:0:none:fp8_mfma") == (128, 1, 0, None, "fp8_mfma")
     assert "fp8_mfma" not in {s[4] for s in aot.DEFAULT_SHAPES["mimo_v2"]}
-    fp8 = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, 32, kv="fp8")
-    mfma = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, 32, kv="fp8_mfma")
+    # The native-MFMA kernel exists only on the optimized varlen route, and
+    # that route needs a batch big enough to fill the machine, so a token
+    # budget has to be realistic or these jobs cover the opt-in name without
+    # ever building the kernel it is for.
+    budget = aot.DEFAULT_MAX_TOKENS
+    fp8 = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, budget, cu_num=256, kv="fp8")
+    mfma = aot.jobs_for_shape(
+        128, 1, 0, None, D**-0.5, budget, cu_num=256, kv="fp8_mfma"
+    )
     assert len(mfma) == len(fp8)
     assert {j["kernel_name"] for j in mfma}.isdisjoint(j["kernel_name"] for j in fp8)
     assert all(j["kv"] == "fp8_mfma" for j in mfma)
+    varlen = [j["tokens"] for j in mfma if j["route"] == "varlen"]
+    assert max(varlen) >= 256 * unified_attention_varlen._QUERY_BLOCK
 
 
 def test_aot_shape_models_the_compute_mode_apart_from_the_cache_dtype():
