@@ -29,13 +29,13 @@ from aiter.ops.triton._triton_kernels.attention.hstu_attention import (
     _hstu_attn_bwd,
     _hstu_attn_fwd,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 # @manual=//triton:triton
 from aiter.ops.triton.utils.common_utils import (
     prev_power_of_2,
     switch_to_contiguous_if_needed,
 )
-from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -61,7 +61,7 @@ def _use_gluon_fwd(q, k, v, config) -> bool:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _gluon_fwd_layouts(BLOCK_M, BLOCK_N, DimQ, DimV, num_warps):
     import triton.experimental.gluon.language as gl
 
@@ -80,20 +80,20 @@ def _gluon_fwd_layouts(BLOCK_M, BLOCK_N, DimQ, DimV, num_warps):
         reg_bases=reg_bases,
         instr_shape=[16, 16, 32],
     )
-    return dict(
-        QK_LAYOUT=wmma,
-        PV_LAYOUT=wmma,
-        SMEM_K=gl.PaddedSharedLayout.with_identity_for(
+    return {
+        "QK_LAYOUT": wmma,
+        "PV_LAYOUT": wmma,
+        "SMEM_K": gl.PaddedSharedLayout.with_identity_for(
             [[DimQ, 8]], [BLOCK_N, DimQ], [1, 0]
         ),
-        SMEM_V=gl.PaddedSharedLayout.with_identity_for(
+        "SMEM_V": gl.PaddedSharedLayout.with_identity_for(
             [[DimV, 16]], [BLOCK_N, DimV], [1, 0]
         ),
-        Q_DOT=gl.DotOperandLayout(0, wmma, 8),
-        K_DOT=gl.DotOperandLayout(1, wmma, 8),
-        P_DOT=gl.DotOperandLayout(0, wmma, 8),
-        V_DOT=gl.DotOperandLayout(1, wmma, 8),
-    )
+        "Q_DOT": gl.DotOperandLayout(0, wmma, 8),
+        "K_DOT": gl.DotOperandLayout(1, wmma, 8),
+        "P_DOT": gl.DotOperandLayout(0, wmma, 8),
+        "V_DOT": gl.DotOperandLayout(1, wmma, 8),
+    }
 
 
 def triton_hstu_attention_fwd(

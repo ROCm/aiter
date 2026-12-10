@@ -262,36 +262,35 @@ def _hstu_attn_fwd_gluon(
             )
 
         # Target tokens: the diagonal block after the history keys.
-        if HAS_MULTIPLE_TARGETS and CAUSAL:
-            if uih_end < start_m:
-                for start_n in range(start_m, start_m + BLOCK_M, BLOCK_N):
-                    gl.amd.gfx1250.tdm.async_load(k_desc, [start_n, 0], k_smem.index(0))
-                    gl.amd.gfx1250.tdm.async_load(v_desc, [start_n, 0], v_smem.index(0))
-                    gl.amd.gfx1250.tdm.async_wait(0)
-                    k = k_smem.index(0).permute([1, 0]).load(layout=K_DOT)
-                    v = v_smem.index(0).load(layout=V_DOT)
-                    acc = _hstu_block(
-                        q,
-                        k,
-                        v,
-                        acc,
-                        start_m,
-                        start_n,
-                        seq_len,
-                        n_targets,
-                        alpha,
-                        inv_n,
-                        contextual_seq_len,
-                        max_attn_len,
-                        CAUSAL,
-                        HAS_MULTIPLE_TARGETS,
-                        HAS_CONTEXTUAL_SEQ_LEN,
-                        HAS_MAX_ATTN_LEN,
-                        BLOCK_M,
-                        BLOCK_N,
-                        QK_LAYOUT,
-                        P_DOT,
-                    )
+        if HAS_MULTIPLE_TARGETS and CAUSAL and uih_end < start_m:
+            for start_n in range(start_m, start_m + BLOCK_M, BLOCK_N):
+                gl.amd.gfx1250.tdm.async_load(k_desc, [start_n, 0], k_smem.index(0))
+                gl.amd.gfx1250.tdm.async_load(v_desc, [start_n, 0], v_smem.index(0))
+                gl.amd.gfx1250.tdm.async_wait(0)
+                k = k_smem.index(0).permute([1, 0]).load(layout=K_DOT)
+                v = v_smem.index(0).load(layout=V_DOT)
+                acc = _hstu_block(
+                    q,
+                    k,
+                    v,
+                    acc,
+                    start_m,
+                    start_n,
+                    seq_len,
+                    n_targets,
+                    alpha,
+                    inv_n,
+                    contextual_seq_len,
+                    max_attn_len,
+                    CAUSAL,
+                    HAS_MULTIPLE_TARGETS,
+                    HAS_CONTEXTUAL_SEQ_LEN,
+                    HAS_MAX_ATTN_LEN,
+                    BLOCK_M,
+                    BLOCK_N,
+                    QK_LAYOUT,
+                    P_DOT,
+                )
 
         offs_om = start_m + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, PV_LAYOUT))
         offs_ov = gl.arange(0, BLOCK_D_V, layout=gl.SliceLayout(0, PV_LAYOUT))
