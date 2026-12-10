@@ -686,16 +686,18 @@ def _decode_with_backend(
 
     rows, width = logits.shape
     width = width if plane_width is None else plane_width
+    # Both rejections precede the empty-batch return: a zero-row call is still a
+    # call finite_only cannot serve, and answering it by returning would hide that.
     if finite_only and width > _ONE_WORKGROUP_MAX_ROW_WIDTH:
         raise ValueError(
             f"finite_only needs rows of at most {_ONE_WORKGROUP_MAX_ROW_WIDTH}"
         )
+    if finite_only and backend == BACKEND_ADAPTIVE:
+        raise ValueError("finite_only does not run on the adaptive decode kernel")
     if rows == 0:
         return
     stream = torch.cuda.current_stream(logits.device)
 
-    if finite_only and backend == BACKEND_ADAPTIVE:
-        raise ValueError("finite_only does not run on the adaptive decode kernel")
     # The bare arch name, resolved once: the gate and the kernel build below must
     # agree on it, and the selector keys its radix layout and LDS on it.
     arch = arch or get_gfx_runtime()
