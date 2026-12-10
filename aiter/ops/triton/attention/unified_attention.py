@@ -652,6 +652,20 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     if backend == "gluon" and _gfx950_gluon_supported(params):
         return not _gfx950_split_grid(params)
 
+    # A wide (latent) head over a window with a handful of 2D programs, e.g. the
+    # Kimi DFlash2 draft's one 576-wide head at batch <= 8: each program walks
+    # its whole window alone, so the split grid wins. Off unless the env sets
+    # the program bound (64 for Kimi DFlash2 at TP8).
+    wide_split_max = int(os.environ.get("AITER_UA_WIDE_SPLIT_MAX_PRGMS", "0"))
+    if (
+        wide_split_max
+        and params.head_size >= 512
+        and params.sliding_window > 0
+        and params.max_seqlen_q <= _SW_SPLIT_MAX_Q
+        and params.max_seqlen_q * params.num_queries_per_kv <= 128
+        and params.num_2d_prgms <= wide_split_max
+    ):
+        return False
     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
         return True
 
@@ -667,8 +681,16 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
         # cu_count * 4, hence the // 16.
         gate = params.target_num_prgms // 16
 
+    # A window call over short query blocks (decode, spec-decode verify, a
+    # drafted block) splits as the gfx950 Gluon path does: the 3D kernel carves
+    # only the window's tiles, where the 2D grid walks each window in a single
+    # program per (query block, KV head).
+    window_split = (
+        params.max_seqlen_q <= _SW_SPLIT_MAX_Q
+        and params.max_seqlen_q * params.num_queries_per_kv <= 128
+    )
     return (
-        (params.sliding_window > 0)
+        (params.sliding_window > 0 and not window_split)
         or (params.max_seqlen_k <= max_seqlen_k_2d)
         or (params.num_2d_prgms > gate)
     )
