@@ -47,6 +47,7 @@ from aiter.jit.utils.chip_info import (
     get_lds_capacity_bytes,
 )
 
+from ..aot_launch import aot_factory
 from .tensor_shim import _run_compiled
 
 SMALL_M_WAVE_POLICY = "smw"
@@ -183,11 +184,6 @@ def small_m_layout_supported(
 
 
 # Layout, address, and data-movement helpers.
-def _unused_tensor_arg(value, placeholder):
-    """FlyDSL kernel tensor slots cannot be None; use ``placeholder`` when unused."""
-    return placeholder if value is None else value
-
-
 def _make_buffer_matrix(tensor, rows: int, columns: int, row_stride=None):
     """Buffer-backed ``rows x columns`` view of a row-major tensor.
 
@@ -420,27 +416,6 @@ def _kernel_name(policy, m, n, k, arch, fields, has_bias, strided_a) -> str:
     )
 
 
-def _make_launcher(launch, has_bias: bool, cache_tag: str):
-    def launcher(A, B, C, bias=None, stream=_DEFAULT_STREAM):
-        if has_bias != (bias is not None):
-            raise ValueError(
-                f"this small-M kernel was compiled {'with' if has_bias else 'without'} bias"
-            )
-        return _run_compiled(
-            launch,
-            A,
-            B,
-            C,
-            _unused_tensor_arg(bias, B),
-            cache_tag,
-            stream,
-            # A compiled handle is bound to the device it was loaded on.
-            specialization_key=A.device,
-        )
-
-    return launcher
-
-
 # smw: one wave per block_m x block_n tile of C.
 def _wave_accumulate(
     accumulators, a_vectors, b_vectors, block_m, block_n, block_k, dot2
@@ -465,6 +440,7 @@ def _wave_accumulate(
     return accumulators
 
 
+@aot_factory("gemm_a16w16_small_m_wave")
 @functools.lru_cache(maxsize=2048)
 def compile_small_m_wave(
     m: int,
@@ -480,7 +456,8 @@ def compile_small_m_wave(
     has_bias: bool,
     strided_a: bool,
 ):
-    """Launcher of one exact ``(arch, M, N, K)`` smw kernel.
+    """Launcher of one exact ``(arch, M, N, K)`` smw kernel (``A, B, C, BIAS,
+    cache_identity, stream``; BIAS is any tensor without bias).
 
     ``strided_a`` compiles a variant that reads A's row stride at run time. The
     packed variant keeps the stride a compile-time constant.
@@ -632,7 +609,9 @@ def compile_small_m_wave(
             stream=stream,
         )
 
-    return _make_launcher(launch, has_bias, kernel_name)
+    # the cache_identity the launch passes, so that the JIT path's disk cache tells the kernels apart
+    launch.small_m_name = kernel_name
+    return launch
 
 
 # smbm: a workgroup of n_waves waves, each owning block_n columns, on the 4x4x4 MFMA.
@@ -914,6 +893,7 @@ def _make_block_kernel(
     return block_mfma_kernel
 
 
+@aot_factory("gemm_a16w16_small_m_block_mfma")
 @functools.lru_cache(maxsize=2048)
 def compile_small_m_block_mfma(
     m: int,
@@ -1004,7 +984,9 @@ def compile_small_m_block_mfma(
             stream=stream,
         )
 
-    return _make_launcher(launch, has_bias, kernel_name)
+    # the cache_identity the launch passes, so that the JIT path's disk cache tells the kernels apart
+    launch.small_m_name = kernel_name
+    return launch
 
 
 # Host side.
@@ -1130,5 +1112,15 @@ def gemm_a16w16_small_m(
         )
     launch_stream = torch.cuda.current_stream(a.device) if stream is None else stream
     with torch.cuda.device(a.device):
-        launcher(a, b, out, bias=bias, stream=fx.Stream(launch_stream))
+        _run_compiled(
+            launcher,
+            a,
+            b,
+            out,
+            b if bias is None else bias,  # a kernel tensor slot cannot be None
+            launcher.small_m_name,
+            fx.Stream(launch_stream),
+            # A compiled handle is bound to the device it was loaded on.
+            specialization_key=a.device,
+        )
     return out

@@ -227,6 +227,8 @@ AOT_CACHES = {
     },
     "gemm_a16w16_band_gfx950": {},
     "gemm_a16w16_skinny_gfx950": {},
+    "gemm_a16w16_small_m_wave": {},
+    "gemm_a16w16_small_m_block_mfma": {},
     # gfx1250 GEMM
     "gemm_a8w8_gfx1250": {
         "sources": ("kernels/gemm_a8w8_gfx1250.py", *_GFX1250_A8W8_GEMM),
