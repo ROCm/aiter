@@ -67,12 +67,12 @@ from .mega_moe_config import (
     K26_INTER_DIM,
     K26_MODEL_DIM,
     LARGE_M_MIN_TOKENS,
-    LARGE_M_MTPRS,
-    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     fused_layout_supported,
     fused_quant,
+    large_m_bf16_wire,
     large_m_buckets,
+    large_m_layout_mtpr,
     large_m_runtime_knobs,
     select_fused_config,
 )
@@ -3118,12 +3118,14 @@ def large_m_kernel_specs(
     if model_dim % s2_bn:
         raise ValueError(f"model_dim={model_dim} is not divisible by fused Stage2 BN={s2_bn}")
     p2p_quant = config.p2p_quant
-    assert p2p_quant == "fp8_blockwise_1x32", p2p_quant
+    # The combine rows: FP8 with one E8M0 scale per 32 values, or BF16 (p2p_quant "none", large_m_bf16_wire), which
+    # take none of the FP8 rows' knobs.
+    assert p2p_quant in ("fp8_blockwise_1x32", "none"), p2p_quant
+    assert p2p_quant != "none" or not (k2.scale_stage or k2.epi_lean or k2.row_align), "BF16 rows: no FP8 knobs"
     g2_bhoist, g2_ascale_pf, _sp, _gn, _m01, _bf = _resolve_g2_knobs(
         stage2.b_hoist, stage2.ascale_prefetch, stage2.spatial_partition, False, False
     )
-    # The P2P rows are FP8 with one E8M0 scale per 32 values.
-    row_nbytes = stage2_p2p_row_nbytes(model_dim, "fp8_blockwise_1x32")
+    row_nbytes = stage2_p2p_row_nbytes(model_dim, p2p_quant)
     if k2.row_align:
         row_nbytes = ceildiv(row_nbytes, int(k2.row_align)) * int(k2.row_align)
     # fmt: off
@@ -3370,7 +3372,7 @@ def large_m_kernel_specs(
         assert k1.payload_min_blocks and k1.payload_small_tokens
         s2_spec += (("disp_pmb_small", (int(k1.payload_small_blocks), int(k1.payload_small_tokens) * topk)),)
     c_spec = (
-        ("blockwise", True), ("topk", topk), ("model_dim", model_dim), ("npes", npes), ("max_tok", mtpr),
+        ("blockwise", p2p_quant != "none"), ("topk", topk), ("model_dim", model_dim), ("npes", npes), ("max_tok", mtpr),
         ("combine_token_bytes", 2 * model_dim),
     )
     if k2.comb_tok_wait:
@@ -3770,13 +3772,13 @@ def compile_mega_moe_stage1(
     G2_CHUNK_MIN_EXPERT_ROWS = 2048
     G2_SKEWED_CHUNK = 8
     _c = dict(fused_combine)
-    if not _c["blockwise"]:
-        raise ValueError("the fused combine reads the FP8 blockwise transport")
+    # blockwise: the rows are FP8 with an E8M0 scale per 32 values; else BF16.
+    C_BLOCKWISE = bool(_c["blockwise"])
     C_TOPK, C_MTPR = int(_c["topk"]), int(_c["max_tok"])
     C_OUT_BYTES = int(_c["combine_token_bytes"])
     if int(_c["model_dim"]) != model_dim or model_dim % 256:
         raise ValueError("fused Combine model_dim must match Stage1 and tile by 256")
-    # One i32 (4 FP8 values) per lane step.
+    # 4 values a lane step: one i32 of FP8 (two of BF16).
     C_N_I32 = model_dim // 4
     C_LOAD_CACHE = 19
     C_STORE_CACHE = 2
@@ -3801,6 +3803,7 @@ def compile_mega_moe_stage1(
     C_TOK_WAIT = bool(_c.get("tok_wait", False))
     # route_i8: the rows hold offset int8 (u8 = q + 128) instead of E4M3.
     C_ROUTE_I8 = bool(_c.get("route_i8", False))
+    assert C_BLOCKWISE or not C_ROUTE_I8
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -3895,7 +3898,7 @@ def compile_mega_moe_stage1(
         dn = r // gm
         return m0 + (r - dn * gm), dn
 
-    def _c_accum_step(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid):
+    def _c_accum_fp8(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid):
         vals = [[] for _ in range(U)]
         sc_raw = [[] for _ in range(U)]
         for c_k in range_constexpr(C_TOPK):
@@ -3909,13 +3912,7 @@ def compile_mega_moe_stage1(
                 sc_b = buffer_load(c_srsrcs[c_k], (c_ec + fx.Int32(u * 64)) // fx.Int32(8), vec_width=1,
                     dtype=T.i8, mask=(c_lane & fx.Int32(7)) == fx.Int32(0), cache_modifier=C_LOAD_CACHE)
                 sc_raw[u].append(fx.Uint8(sc_b).to(fx.Uint32).bitcast(fx.Int32))
-        c_shared = []
-        if const_expr(SH):
-            # The shared rows with the route loads (one batch); written through by this rank's workgroups (another
-            # XCD's, possibly).
-            for u in range_constexpr(U):
-                c_shared.append(buffer_load(c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32,
-                    cache_modifier=_SC0_SC1_CACHE, **({"soffset_bytes": u * 512} if u > 0 else {})))
+        c_shared = _c_shared_rows(c_ec, U, c_out_rsrc)
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
             if const_expr(C_ROUTE_I8):
@@ -3945,14 +3942,45 @@ def compile_mega_moe_stage1(
                 # while another wave of the SIMD runs MFMA (ROCm/aiter#7818). Same operations, same bits.
                 c_off = fx.Float32(128.0) * c_sc_sum
                 c_acc = Vec.from_elements([fx.Float32(c_acc[e]) - c_off for e in range_constexpr(4)], fx.Float32)
-            skw = {"soffset_bytes": u * 512} if u > 0 else {}
-            c_res = c_acc.to(fx.BFloat16)
-            if const_expr(shared_add):
-                c_mine = c_shared[u] if SH else buffer_load(
-                    c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, **skw)
-                c_res = (c_res.to(fx.Float32) + Vec(c_mine).bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
-            buffer_store(c_res.bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
-                cache_modifier=C_STORE_CACHE, **skw)
+            _c_store(c_ec, u, c_acc, c_shared, c_out_rsrc)
+
+    def _c_shared_rows(c_ec, U, c_out_rsrc):
+        c_shared = []
+        if const_expr(SH):
+            # The shared rows with the route loads (one batch); written through by this rank's workgroups (another
+            # XCD's, possibly).
+            for u in range_constexpr(U):
+                c_shared.append(buffer_load(c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32,
+                    cache_modifier=_SC0_SC1_CACHE, **({"soffset_bytes": u * 512} if u > 0 else {})))
+        return c_shared
+
+    def _c_store(c_ec, u, c_acc, c_shared, c_out_rsrc):
+        skw = {"soffset_bytes": u * 512} if u > 0 else {}
+        c_res = c_acc.to(fx.BFloat16)
+        if const_expr(shared_add):
+            c_mine = c_shared[u] if SH else buffer_load(
+                c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, **skw)
+            c_res = (c_res.to(fx.Float32) + Vec(c_mine).bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
+        buffer_store(c_res.bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
+            cache_modifier=C_STORE_CACHE, **skw)
+
+    def _c_accum_bf16(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid):
+        # BF16 rows: the 4 values of a lane step are two i32, the output's columns.
+        vals = [[buffer_load(c_rsrcs[c_k], c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, cache_modifier=C_LOAD_CACHE,
+            **({"soffset_bytes": u * 512} if u > 0 else {})) for c_k in range_constexpr(C_TOPK)]
+            for u in range_constexpr(U)]
+        c_shared = _c_shared_rows(c_ec, U, c_out_rsrc)
+        for u in range_constexpr(U):
+            c_acc = Vec.filled(4, 0.0, fx.Float32)
+            for c_k in range_constexpr(C_TOPK):
+                # An invalid (-1) slot's row is never written this launch: zero its words.
+                c_w = Vec(vals[u][c_k])
+                c_w = Vec.from_elements(
+                    [c_valid[c_k].select(fx.Int32(c_w[e]), fx.Int32(0)) for e in range_constexpr(2)], fx.Int32)
+                c_acc = c_acc + c_w.bitcast(fx.BFloat16).to(fx.Float32)
+            _c_store(c_ec, u, c_acc, c_shared, c_out_rsrc)
+
+    _c_accum_step = _c_accum_fp8 if C_BLOCKWISE else _c_accum_bf16
     @flyc.jit
     def stage1_body(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
@@ -6226,7 +6254,7 @@ class LargeMRuntime:
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", swiglu_limit: float = 0.0,
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
         quant_buffers=None, device: int | None = None, act: str = "silu", situ_beta: float = 1.0,
-        situ_linear_beta: float = 1.0):
+        situ_linear_beta: float = 1.0, bf16_wire: bool = False):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
@@ -6242,12 +6270,11 @@ class LargeMRuntime:
         if not fused_layout_supported(
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit), act=act,
-        ) or max_tok_per_rank not in LARGE_M_MTPRS or (
-            world_size, experts // world_size, model_dim, inter_dim
-        ) in SMALL_M_ONLY_LAYOUTS:
+        ) or not large_m_layout_mtpr(max_tok_per_rank, world_size=world_size, experts_per_rank=experts // world_size,
+            model_dim=model_dim, inter_dim=inter_dim):
             raise ValueError(
-                "the large-input path requires a fused layout on gfx950 (mega_moe_config.fused_layout_supported, "
-                f"not a small-input-only one) and a max_tok_per_rank in {LARGE_M_MTPRS}"
+                "the large-input path requires a fused layout on gfx950 (mega_moe_config.fused_layout_supported) and "
+                "one of its large-input capacities (mega_moe_config.large_m_layout_mtpr)"
             )
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -6257,6 +6284,8 @@ class LargeMRuntime:
         self.epr = int(experts // world_size)
         self.topk = int(topk)
         self.mtpr = int(max_tok_per_rank)
+        # bf16_wire: every config sends BF16 combine rows (large_m_bf16_wire), whatever its tune says.
+        self._bf16_wire = bool(bf16_wire)
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         # Packed FP4 rows hold two values a byte; the quant kernel writes them as uint8.
         self._a_row_bytes = self.model_dim // 2 if self._a_dtype == "fp4" else self.model_dim
@@ -6560,10 +6589,11 @@ class LargeMRuntime:
         self.select_layer_state(layer_slot)
 
     def _config_for(self, tokens: int) -> MegaMoEConfig:
-        return select_fused_config(
+        config = select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
             model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
         )
+        return large_m_bf16_wire(config) if self._bf16_wire else config
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:
         config = self._config_for(tokens)

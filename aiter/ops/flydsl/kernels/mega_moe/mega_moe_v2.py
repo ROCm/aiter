@@ -63,8 +63,8 @@ class MegaMoEV2:
     # fmt: on
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
-        # combine_wire="bf16": every route this instance builds sends its combine rows as BF16; a route that
-        # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs).
+        # combine_wire="bf16": every route this instance builds sends its combine rows as BF16. "auto": each
+        # route's own choice (stage2_p2p_quant, the tuned configs).
         if combine_wire not in ("auto", "bf16"):
             raise ValueError(f"combine_wire must be 'auto' or 'bf16', got {combine_wire!r}")
         self.combine_wire = combine_wire
@@ -117,9 +117,8 @@ class MegaMoEV2:
         # routed=True: the caller passes forward(max_tokens=...), so the fused routes this layout supports are
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
-        # small-input capacities either way. Under combine_wire "bf16" the large-input kernel (FP8 combine
-        # only) is not built: the calls it would take go staged.
-        self._bundle_plan, self.large_m_dropped = instance_bundle_plan(
+        # small-input capacities either way.
+        self._bundle_plan = instance_bundle_plan(
             self.mtpr,
             arch=get_gfx_runtime(),
             num_cu=torch.cuda.get_device_properties(self.dev).multi_processor_count,
@@ -195,6 +194,7 @@ class MegaMoEV2:
                 act=self.act,
                 situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta,
+                bf16_wire=combine_wire == "bf16",
                 state_slots=self.large_m_state_slots,
                 payload_arena=self._payload_arena if self._large_m_shares_payload else None,
                 s1_output_arena=self._s1_output_arena,
@@ -245,8 +245,6 @@ class MegaMoEV2:
                 f", small-input capacities {plan.small_m_mtprs}" if plan.small_m_mtprs else "",
                 ", large-input route" if plan.large_m else "",
             )
-            if self.large_m_dropped:
-                logger.warning("MegaMoEV2 combine_wire='bf16': large-input route not built (FP8 combine only)")
 
     @property
     def small_m_mtpr(self) -> int:

@@ -93,7 +93,7 @@ class MegaV2Spec:
             small_m_mtprs=self.small_m_mtprs,
             routed=self.routed,
             stage2_p2p_quant=self.stage2_p2p_quant,
-        )[0]
+        )
 
 
 def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale, device=None):

@@ -1557,7 +1557,11 @@ def _non_bf16_wire_routes(moe):
         if not (config.fused_stage1.bf16_rows_always or config.fused_stage1.tok_done)
     ]
     if moe._large_m is not None:
-        bad.append("large-input (FP8 combine only)")
+        bad += [
+            f"large-input ({config.p2p_quant})"
+            for config in moe._large_m._bucket_configs
+            if config.p2p_quant != "none"
+        ]
     return bad
 
 
@@ -2260,8 +2264,7 @@ def _run_routes(args, rank, world, device):
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} small_m_mtpr={moe.small_m_mtpr} "
             f"large_m={ctx.large_m} world={world} experts={moe.experts} redundant={args.redundant} "
-            f"combine_wire={moe.combine_wire}"
-            f"{' (large-input route not built)' if moe.large_m_dropped else ''}",
+            f"combine_wire={moe.combine_wire}",
             flush=True,
         )
     if moe.combine_wire == "bf16":

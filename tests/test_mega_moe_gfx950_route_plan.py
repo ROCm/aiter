@@ -28,7 +28,6 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
-    SMALL_M_ONLY_LAYOUTS,
     TOKEN_BUCKETS,
     FusedStage1Knobs,
     FusedStage2Knobs,
@@ -98,7 +97,8 @@ def _plan(mtpr, *, small=DEFAULT_SMALL_M_MTPRS, large=None):
 
 
 def test_m31_fused_layout():
-    """EP4 MiniMax-M3.1: fused with its SwiGLU-OAI at 7 only, both quants, no large-input route, BF16 rows on every rank."""
+    """EP4 MiniMax-M3.1: fused with its SwiGLU-OAI at 7 only, both quants, the large-input route on every capacity
+    past the small-input ones, BF16 rows on every rank of the small-input route."""
     m31 = dict(
         V4_PRO, world_size=4, model_dim=6144, inter_dim=3072, experts=128, topk=4
     )
@@ -114,9 +114,7 @@ def test_m31_fused_layout():
         "model_dim": 6144,
         "inter_dim": 3072,
     }
-    assert tuple(shape.values()) in SMALL_M_ONLY_LAYOUTS
-    assert not SMALL_M_ONLY_LAYOUTS & {(4, 96, 5120, 2304), (8, 48, 7168, 3072)}
-    assert not any(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
+    assert all(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512):
             for tokens in (1, 104, mtpr):
@@ -125,8 +123,8 @@ def test_m31_fused_layout():
 
 
 def test_m31_ep8_fused_layout():
-    """EP8 MiniMax-M3.1 (16 experts a rank): the small-input kernel only, SwiGLU-OAI at 7, both quants, BF16 rows
-    on every rank."""
+    """EP8 MiniMax-M3.1 (16 experts a rank): SwiGLU-OAI at 7, both quants, the large-input route on every capacity
+    past the small-input ones, BF16 rows on every rank of the small-input route."""
     m31 = dict(V4_PRO, model_dim=6144, inter_dim=3072, experts=128, topk=4)
     m31.update(act="swigluoai", swiglu_limit=7.0)
     for quant in ("a8w4", "a4w4"):
@@ -138,7 +136,7 @@ def test_m31_ep8_fused_layout():
         "model_dim": 6144,
         "inter_dim": 3072,
     }
-    assert tuple(shape.values()) in SMALL_M_ONLY_LAYOUTS
+    assert all(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512):
             for tokens in (1, 104, mtpr):
@@ -1910,14 +1908,6 @@ _PRODUCTION_STAGED = {
     # DeepSeek-V4.1-Flash DSpark draft MoE on EP2: not a fused layout.
     (2, 64, 5120, 2304, 3, "a8w4", "auto"): 0,
     (2, 64, 5120, 2304, 3, "a4w4", "auto"): 0,
-    # The EP8 / EP4 draft MoE: the small-input kernel only (BF16 rows; the large-input kernel sends FP8 rows).
-    (8, 16, 5120, 2304, 3, "a8w4", "auto"): 1024,
-    (8, 16, 5120, 2304, 3, "a4w4", "auto"): 1024,
-    (4, 32, 5120, 2304, 3, "a8w4", "auto"): 1024,
-    (4, 32, 5120, 2304, 3, "a4w4", "auto"): 1024,
-    # MiniMax-M3.1 EP4 on its BF16 combine wire: the small-input kernel only (SwiGLU-OAI, BF16 rows).
-    (4, 32, 6144, 3072, 4, "a8w4", "bf16"): 512,
-    (4, 32, 6144, 3072, 4, "a4w4", "bf16"): 512,
 }
 
 
@@ -1951,7 +1941,7 @@ def test_production_profiles_route_fused():
         fused_rows = _PRODUCTION_STAGED.get(key, MAX_MTPR_CLASS)
         for log2 in range(MAX_MTPR_CLASS.bit_length()):
             mtpr = 1 << log2
-            plan, _ = instance_bundle_plan(
+            plan = instance_bundle_plan(
                 mtpr,
                 arch=aot.ARCH,
                 num_cu=aot.NUM_CU,

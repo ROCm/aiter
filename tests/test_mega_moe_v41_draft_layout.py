@@ -3,8 +3,8 @@
 """DeepSeek-V4.1-Flash DSpark draft MoE (128 experts, topk 3): BF16 return on every route, and its EP8 layout (16
 experts a rank) on the small-input route -- no GPU needed.
 
-The layout is a fused layout without a large-input kernel: calls up to 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR)
-take the small-input route, larger ones the staged route. Every route returns BF16 rows (BF16_RETURN_LAYOUTS): the
+Calls up to 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR) take the small-input route, larger ones the large-input
+route, whose configs send BF16 rows (large_m_bf16_wire). Every route returns BF16 rows (BF16_RETURN_LAYOUTS): the
 small-input configs are the 48-expert EP8 tune with a BF16 GEMM2 return on every rank, and the staged route's
 p2p_quant "auto" resolves to "none" at every capacity. The draft MoE on 1, 2 or 4 ranks (128 / 64 / 32 experts a
 rank) has no fused route; its staged route returns BF16 rows the same way. The target-model layouts keep their
@@ -26,6 +26,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
     P2P_FP8_MIN_MTPR,
+    ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
     SMALL_M_MAX_MTPR,
@@ -33,6 +34,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     build_mega_moe_bundle_plan,
     default_small_m_mtprs,
     fused_layout_supported,
+    large_m_buckets,
     large_m_layout_mtpr,
     select_fused_config,
     select_mega_moe_config,
@@ -121,8 +123,8 @@ def test_layout_gate():
 
 
 def test_ep4_draft_takes_the_ep4_tune():
-    """The EP4 draft layout: the EP4 target tune with BF16 rows, the 1024 bucket the 512 bucket's; no large-input
-    capacity."""
+    """The EP4 draft layout: the EP4 target tune with BF16 rows, the 1024 bucket the 512 bucket's; the large-input
+    capacities past 1024 rows."""
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512, 1024):
             for bucket in _buckets(mtpr):
@@ -140,21 +142,23 @@ def test_ep4_draft_takes_the_ep4_tune():
                     4,
                 )
     assert small_m_max_mtpr(**DRAFT_EP4_SHAPE) == DRAFT_SMALL_MAX
-    for mtpr in LARGE_M_MTPRS:
-        assert not large_m_layout_mtpr(mtpr, **DRAFT_EP4_SHAPE)
 
 
-def test_no_large_m_capacity():
+def test_large_m_capacities_send_bf16_rows():
+    """The large-input capacities past the 1024-token small-input one; every config of the layout, large-input ones
+    included (large_m_bf16_wire), sends BF16 rows."""
+    for shape in (DRAFT_SHAPE, DRAFT_EP4_SHAPE):
+        for mtpr in LARGE_M_MTPRS:
+            large = mtpr > DRAFT_SMALL_MAX
+            assert large_m_layout_mtpr(mtpr, **shape) == large
+            for quant in ("a8w4", "a4w4"):
+                for bucket in large_m_buckets(mtpr) if large else _buckets(mtpr):
+                    config = select_fused_config(bucket, mtpr, quant=quant, **shape)
+                    assert config.p2p_quant == "none", (shape, mtpr, bucket)
+                    assert large or config.fused_stage1.bf16_rows_always
     for mtpr in LARGE_M_MTPRS:
-        assert not large_m_layout_mtpr(mtpr, **DRAFT_SHAPE)
         # The 48-expert layout of the same dims keeps every large-input capacity.
         assert large_m_layout_mtpr(mtpr, **V41_FLASH_EP8_SHAPE)
-        if mtpr > DRAFT_SMALL_MAX:
-            with pytest.raises(ValueError):
-                select_fused_config(1, mtpr, **DRAFT_SHAPE)
-        else:
-            # The 1024-token capacity is a small-input one for the draft layout (no FP8 large-input config).
-            assert select_fused_config(1, mtpr, **DRAFT_SHAPE).p2p_quant == "none"
     assert not large_m_layout_mtpr(512, **V41_FLASH_EP8_SHAPE)
 
 
@@ -166,7 +170,7 @@ def test_small_m_max_mtpr():
         assert small_m_max_mtpr(**shape) == SMALL_M_MAX_MTPR, shape
         assert default_small_m_mtprs(**shape) == (256, 512), shape
     assert small_m_max_mtpr(8, 48, 7168, 3072) == SMALL_M_MAX_MTPR
-    # The other small-input-only layout (MiniMax-M3.1 EP4) stays at 512.
+    # MiniMax-M3.1 EP4 stays at 512.
     assert small_m_max_mtpr(*cfg.M31_EP4_LAYOUT) == SMALL_M_MAX_MTPR
     with pytest.raises(ValueError):
         cfg.small_m_mtprs_for(1024, (256, 512, 1024))
@@ -192,14 +196,15 @@ def test_instance_small_m_mtprs():
 @pytest.mark.parametrize("mtpr", [b for b in TOKEN_BUCKETS if b >= 16])
 @pytest.mark.parametrize("small", [(256, 512), (256, 512, 1024)], ids=["s512", "s1024"])
 def test_route_for_every_max_tokens(mtpr, small):
-    """As MegaMoEV2 builds it (default_small_m_mtprs): small-input route up to 1024 rows a rank, staged above."""
+    """As MegaMoEV2 builds it (default_small_m_mtprs): small-input route up to 1024 rows a rank, the large-input one
+    above on its capacities (past 1024 rows), staged on the others."""
     plan = build_mega_moe_bundle_plan(
         mtpr,
         small_m_mtprs=small,
         large_m=large_m_layout_mtpr(mtpr, **DRAFT_SHAPE),
         **DRAFT_SHAPE,
     )
-    assert not plan.large_m
+    assert plan.large_m == (mtpr > DRAFT_SMALL_MAX)
     probes = {0, 1, 3, 255, 256, 257, 511, 512, 513, 520, 767, 768, 1023, 1024}
     probes |= {1025, LARGE_M_MIN_TOKENS, mtpr - 1, mtpr}
     for max_tokens in sorted(probes):
@@ -210,7 +215,9 @@ def test_route_for_every_max_tokens(mtpr, small):
             assert route == ROUTE_SMALL_M, max_tokens
             assert capacity == min(m for m in plan.small_m_mtprs if m >= max_tokens)
         else:
-            assert route == ROUTE_STAGED, max_tokens
+            assert route == (
+                ROUTE_LARGE_M if plan.large_m else ROUTE_STAGED
+            ), max_tokens
 
 
 def test_small_m_1024_configs():

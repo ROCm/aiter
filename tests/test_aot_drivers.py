@@ -335,8 +335,8 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         )
 
     def test_v41_flash_draft_profiles(self):
-        """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs; the EP8
-        one is a small-input-only layout (no large-input kernel), the others take the staged route.
+        """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs; the EP8 and
+        EP4 ones have a large-input kernel there (BF16 rows), the EP2 one takes the staged route.
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -366,10 +366,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             )
             self.assertIn(layout, V41_FLASH_DRAFT_LAYOUTS)
             self.assertEqual(job["swiglu_limit"], mega_moe.SWIGLU_LIMIT)
-        self.assertEqual(
+        self.assertFalse(
             {(job["world_size"], job["experts_per_rank"], 5120, 2304) for job in draft}
-            & SMALL_M_ONLY_LAYOUTS,
-            {(8, 16, 5120, 2304)},
+            & SMALL_M_ONLY_LAYOUTS
         )
 
     def test_v41_flash_ep8_profile(self):
