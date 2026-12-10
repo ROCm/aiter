@@ -196,7 +196,12 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
     both K and V and leave Q in BF16 instead.
     ``fp8_mfma`` additionally quantizes P to E4M3 and runs PV as E4M3 MFMAs:
     about 0.81x the BF16 time, at about 4% relative RMS error. Both ratios are
-    MiMo mixed steps on page 128.
+    MiMo mixed steps on page 128. It is experimental: P is cast without a
+    per-row scale, and since every P is at most ``2**SUM_LOG2`` while E4M3 holds
+    448, there is no room to lift it. A probability below about 2**-10 of its
+    row's peak therefore reaches the numerator as zero while the FP32 ``l``
+    still counts it, which empties a sharply attending row whose mass sits in a
+    long tail.
     """
     assert block_size >= TILE and block_size & (block_size - 1) == 0
     assert kv_dtype in ("bf16", "fp8")

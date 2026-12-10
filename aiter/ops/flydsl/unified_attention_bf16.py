@@ -46,6 +46,17 @@ is the way to get that precision for a model whose Q exceeds the range above.
 runs PV in E4M3 too: about 0.81x, at about 4% relative RMS error. Both the
 default QK quantization and that flag apply only to this specialization.
 
+That flag is experimental and should not be enabled in serving yet. P is cast
+to E4M3 with no per-row scale, so a probability below about 2**-10 of its row's
+peak leaves the numerator while the denominator, summed in FP32, keeps it. A
+row that attends sharply over a long context loses the whole tail that way even
+though the tail carries most of its mass: on a fixture of one high key and 8191
+keys 8 nats below it, the flag returns 0 where the answer is 0.717, while the
+default FP8 route is within 0.3%. The 4% figure above is an average over random
+batches and does not bound this. Raising P into range needs a lower rescale
+threshold for this path, so it costs rescales; see
+``docs/flydsl_fp8_kv_followups.md``.
+
 Hardware: every route accepts any gfx950 device, and the optimized
 specialization additionally asks for 256 CUs. Correctness depends on the ISA,
 not the SKU: plans read the device's CU count. Everything here, the FP8 routes

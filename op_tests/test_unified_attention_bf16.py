@@ -1512,6 +1512,61 @@ def test_optimized_fp8_qk_is_bounded_by_q_dynamic_range(
         assert optimized > 0.9
 
 
+def test_native_fp8_pv_drops_a_sharp_row_s_tail(monkeypatch, route_spy):
+    """``fp8_mfma`` casts P to E4M3 with no per-row scale, so a probability
+    below about 2**-10 of its row's peak reaches the numerator as zero while
+    the FP32 denominator keeps it. Here the peak's value is zero and every
+    other value is one, so all the mass is in a tail 8 nats down: the flag
+    returns an empty row and the default FP8 route does not. This pins the
+    limitation the module documents, and should be updated by a kernel that
+    lifts P into E4M3's range."""
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    tokens, ctx, page = 4096, 8192, 128
+    pages = ctx // page
+    dev = "cuda"
+    q = torch.zeros(tokens, HQ * HKV, D, device=dev, dtype=torch.bfloat16)
+    q[:, :, 0] = 1.0
+    k = torch.zeros(pages, page, HKV, D, device=dev)
+    v = torch.ones(pages, page, HKV, DV, device=dev)
+    # 112 / sqrt(192) is 8.08 nats, and 112 is exact in E4M3.
+    k[0, 0, :, 0] = 112.0
+    v[0, 0] = 0.0
+    k = torch.cat([torch.zeros_like(k[:1]), k])
+    v = torch.cat([torch.zeros_like(v[:1]), v])
+    table = torch.arange(1, pages + 1, dtype=torch.int32, device=dev).view(1, pages)
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
+    used = torch.tensor([ctx], dtype=torch.int32, device=dev)
+    descale = torch.ones(1, device=dev)
+    k8, v8 = (t.to(torch.float8_e4m3fn) for t in (k, v))
+    ref = _reference(
+        q, k8.float(), v8.float(), used, table, qlen=tokens, cu_seqlens_q=cu.cpu()
+    )
+    scale = ref.pow(2).mean().sqrt()
+
+    def rel_rms(mfma):
+        out = torch.full_like(ref, float("nan")).bfloat16()
+        monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", "1" if mfma else "0")
+        _call(
+            q,
+            k8,
+            v8,
+            out,
+            cu,
+            used,
+            table,
+            qlen=tokens,
+            backend="flydsl",
+            k_descale=descale,
+            v_descale=descale,
+        )
+        return ((out.float() - ref).pow(2).mean().sqrt() / scale).item()
+
+    assert rel_rms(False) < 0.01
+    assert rel_rms(True) > 0.5
+    assert route_spy == ["optimized", "optimized"]
+
+
 @pytest.mark.parametrize("page", [64, 128])
 @pytest.mark.parametrize("case", list(FP8_CASES), ids=list(FP8_CASES))
 def test_fp8_kv_matches_reference(page, case, route_spy):

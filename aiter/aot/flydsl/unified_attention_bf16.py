@@ -51,7 +51,8 @@ _HEAD_DIM, _VALUE_DIM, _GQA = 192, 128, 16
 _SINK_DTYPES = ("f32", "bf16", "f16")
 _KV_DTYPES = ("bf16", "fp8", "fp8_mfma")
 # "fp8_mfma" builds the AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA variant, which is a
-# distinct kernel. It is opt-in at run time, so it is not prebuilt by default:
+# distinct kernel. It is experimental (its E4M3 P drops a row's tail; see the
+# route module), and opt-in at run time, so it is not prebuilt by default:
 # a deployment that sets the flag must ask for it with ``--shape ...:fp8_mfma``,
 # or its first launch compiles.
 _DEFAULT_KV_DTYPES = ("bf16", "fp8")
