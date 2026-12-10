@@ -94,8 +94,9 @@ from aiter.moev2.segments.ck_tile import (  # noqa: F401
     cktile_moe_stage1,
     cktile_moe_stage2,
 )
-from aiter.moev2.segments.defaults import (
+from aiter.moev2.segments.defaults import (  # noqa: F401
     BLOCK_SIZE_M,
+    default_block_m,
     get_block_size_M,
     get_ksplit,
     use_nt,
@@ -4582,12 +4583,7 @@ def get_2stage_cfgs(
         block_m = (
             BLOCK_SIZE_M
             if run_1stage
-            else (
-                # block_m=16 CK stage1 uses KPerBlock=256 (K=model_dim)
-                (64 if token > 32 else 16 if model_dim % 256 == 0 else 32)
-                if q_type == QuantType.per_1x128
-                else get_block_size_M(token, topk, expert, inter_dim)
-            )
+            else default_block_m(q_type, token, topk, expert, inter_dim, model_dim)
         )
         ksplit = (
             ksplit
