@@ -8,8 +8,8 @@ bottom-right per sequence. bf16 q/out, bf16 or e4m3 k/v, Q/K head dim 192,
 V/out head dim 128, 16 query heads on one KV head, a linear KV cache
 [blocks, page, 1, dim] of 128-token pages. The router selects it on a 256-CU
 device when some context reaches 4096 tokens and the host capacity estimate
-(``workspace_requirements``) reaches one query block per CU, so nearly every
-block runs as one task and writes ``out`` directly.
+(``workspace_requirements``) reaches one query block per CU. The planner then
+splits only the selected tail blocks; the rest write directly to ``out``.
 
 Each sequence's queries split into blocks of _QUERY_BLOCK (16): 16 queries x 16
 heads = 256 rows. A call launches, in order:
@@ -90,14 +90,17 @@ WIDEN_READ_AT_EXP = 17
 # the FP8 lead is shorter to keep the same fraction of the phase covered.
 LDS_READ_LEAD = 10
 LDS_READ_LEAD_FP8 = 8
-# Issue this many of PV's leading V blocks in the softmax phase: tile it's stage
-# landed before the previous step's QK and is refilled only later. Only fp8_mfma
-# uses this; the shared BF16 slot is not the ring, and BF16 lost time to it.
+# Issue this many of PV's leading V blocks in the softmax phase: the tile's own
+# stage landed before the previous step's QK and is refilled only later, so the
+# data is there to read. Only native FP8 PV does this; the widening path reads V
+# from the shared BF16 slot, which is not the ring and is not free to read early.
 EARLY_V_BLOCKS = 2
 # Each tile's K/V DMA is split over all 8 waves (3 K + 2 V loads each), issued
 # after the exp2 of these softmax values (0 .. M * CH * 4 - 1).
 DMA_AFTER_EXP = (1, 7, 13, 19, 25)
-# FP8 halves the bytes: 3 loads each (K, V, and a K share on waves 0-3).
+# FP8 halves the bytes, so 3 loads each: K, V, and a second K share that only
+# waves 0-3 have data for. Waves 4-7 issue an empty load in its place so every
+# wave reaches the same vmcnt, which is what the partial waits below count.
 DMA_AFTER_EXP_FP8 = (1, 9, 17)
 
 # E4M3 range and the smallest Q scale of the per-row Q quantization both FP8
@@ -147,10 +150,10 @@ def shared_ptr(elem_ty):
 def fp8_words(vf32):
     """f32 values (a multiple of 4) as E4M3 (RNE), four to an i32 word.
 
-    The typed conversion lowers to the same packed ``cvt_pk_fp8_f32`` pair the
-    raw op gave, byte for byte: checked against it on overflow, infinities, NaN,
-    signed zeros, round-half-to-even ties and subnormals, not only on kernel
-    output (flydsl_fp8kv_scratch/cast_equiv.py).
+    Four elements go in one i32, the low pair written before the high one. The
+    typed conversion lowers to the same packed ``cvt_pk_fp8_f32`` pair a raw op
+    gives, byte for byte on overflow, infinities, NaN, signed zeros,
+    round-half-to-even ties and subnormals.
     """
     return vf32.to(fx.Float8E4M3FN).bitcast(fx.Int32)
 
@@ -179,22 +182,20 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
     ``v_scale`` FP32 device scalars (unread for "bf16"): the K descale joins the
     softmax scale and the V descale the output normalization. V is widened to
     BF16 after its LDS read (exact), but QK runs as scaled E4M3 MFMAs on
-    unwidened K against a Q scaled per row and split into two E4M3 terms, which
-    costs about 0.96x the BF16 time at about 0.3% relative RMS error against the
-    dequantized cache on model-like data. The two terms add mantissa, not
-    exponent range, so a Q row's small components are lost once an outlier sets
-    the scale far above them, whatever the cache holds: the error matches the
-    widening routes to a per-row dynamic range of 2**12, rises through 3.6% at
-    2**15, and is total past 2**19. The generic, window and decode routes widen
-    both K and V and leave Q in BF16 instead.
-    ``fp8_mfma`` additionally quantizes P to E4M3 and runs PV as E4M3 MFMAs:
-    about 0.81x the BF16 time, at about 4% relative RMS error. Both ratios are
-    MiMo mixed steps on page 128. It is experimental: P is cast without a
-    per-row scale, and since every P is at most ``2**SUM_LOG2`` while E4M3 holds
-    448, there is no room to lift it. A probability below about 2**-10 of its
-    row's peak therefore reaches the numerator as zero while the FP32 ``l``
-    still counts it, which empties a sharply attending row whose mass sits in a
-    long tail.
+    unwidened K. For that, each Q row is scaled by its own power of two and
+    split into a rounded E4M3 value and a rounded residual; the K windows
+    repeat the matching K terms, and E8M0 restores the row's scale. The two
+    terms add mantissa and not exponent range, so a Q row's components far
+    below the one that sets its scale reach neither term, whatever the cache
+    holds. The generic, window and decode routes widen both K and V and leave
+    Q in BF16 instead.
+
+    ``fp8_mfma`` instead takes one E4M3 Q term, quantizes P to E4M3 and runs
+    PV as E4M3 MFMAs. It is experimental: P is cast without a per-row scale,
+    and since every P is at most ``2**SUM_LOG2`` while E4M3 holds 448, there is
+    no room to lift it. A probability far enough below its row's peak therefore
+    reaches the numerator as zero while the FP32 ``l`` still counts it, which
+    empties a sharply attending row whose mass sits in a long tail.
     """
     assert block_size >= TILE and block_size & (block_size - 1) == 0
     assert kv_dtype in ("bf16", "fp8")
@@ -436,15 +437,17 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                     for u in units:
                         us = u * inv
                         hw = fp8_words(us)
-                        # Widening back is exact, so the residual is the part of
-                        # the row the rounded high term did not carry. The raw
+                        # Decode the rounded high term before forming the
+                        # residual: widening back is exact, so what is left is
+                        # the part of the row that term did not carry. The raw
                         # op stays here, unlike the other conversions in this
-                        # file: the typed unpack is byte-equivalent in isolation
+                        # file. The typed unpack is byte-equivalent in isolation
                         # (both halves of a word, both words of a pair, NaN
-                        # included; flydsl_fp8kv_scratch/cast_equiv.py) yet
-                        # substituting it here moves kernel output past
-                        # tolerance on chunked prefill, so something about the
-                        # residual's context and not the conversion is at stake.
+                        # included), yet substituting it here moves kernel
+                        # output past tolerance on chunked prefill, so what the
+                        # typed form fails to preserve is something about this
+                        # use and not the conversion itself. Do not swap it
+                        # without rerunning the FP8 prefill cases.
                         back = []
                         for i in range_constexpr(2):
                             for sel in (False, True):
@@ -525,11 +528,10 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
         # c ^ swizzle(token): the XOR spreads the read lanes over the LDS banks.
         # Rows of 24 chunks are not a power of two, so no SwizzleType.
         if const_expr(KV_IS_FP8):
-            # K: within the aligned four chunks a read covers. Of the XORs in
-            # 0..3 of token bits 0..3 only those of bits 1 and 2 left the 192-byte
-            # rows free of SQ_LDS_BANK_CONFLICT (bits 2 alone, 0 or 3: 37% of
-            # LDS cycles). V: the eight rows of a transpose read (see v_lds) on
-            # distinct chunks.
+            # K: token bits 1 and 2, which spread a read's lanes over the banks
+            # without taking it outside the aligned four chunks it covers. V
+            # adds token bit 4, which is what separates the eight rows one
+            # transpose read gathers (see v_lds) onto distinct chunks.
             def k_swizzle(tok):
                 return (tok >> 1) & 3
 
@@ -790,10 +792,11 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
             k_lds_hi = [b + 2 * K_STRIDE for b in k_lds]
             # The K bases sit at or above 64 KiB: a known constant there makes
             # LLVM fold base + offset into values too wide for the 16-bit DS
-            # field, one VGPR each (+4 to +14 VGPRs, 0.5% slower). The asm hides
-            # the constant once per task; the mask restores the 16-byte alignment
-            # it hides (without it K reads split into ds_read2_b64, an address add
-            # each).
+            # field, which it then materializes in a VGPR per read. Hide the
+            # upper base constant once per task so each per-read displacement
+            # fits imm16, and mask back the 16-byte alignment the asm hides,
+            # without which a K read splits into ds_read2_b64 and an address
+            # add of its own.
             k_lds_hi = [opaque(b) & fx.Int32(-16) for b in k_lds_hi]
             k_lds = [opaque(b) & fx.Int32(-16) for b in k_lds]
 
@@ -1634,7 +1637,10 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
         # zeroed by the plan) for tasks n_ctas, n_ctas + 1, ..., so
         # tasks still start in plan order (longest first) on whichever CTA frees up
         # first. The ticket reaches the other waves through the last LDS word of
-        # stage 3, which the next task's DMA writes only after its prologue barriers.
+        # the allocation, which the next task's DMA writes only after its prologue
+        # barriers. On BF16 the ring ends there and reuses the word once the
+        # ticket reads are done; on FP8 the word sits past the DMA scratch and is
+        # reserved, since the ring is smaller than the allocation.
         # The LDS ring's byte base: an ir.Value pointer, which scf control flow can
         # carry (SharedStorage cannot).
         lds = fx.recast_iter(
@@ -2131,17 +2137,15 @@ def workspace_requirements(num_tokens: int, num_seqs: int, num_cu: int):
     above what the planner's LDS holds: not this specialization.
 
     The estimate is a capacity heuristic, not a live-block count: it is an upper
-    bound, loose by up to one block per sequence, and nothing here reads a length
-    back from the device to tighten it. Padding rows therefore carry a batch over
-    the budget on less work than the budget implies, and a batch of 240 metadata
-    rows holding 249 query tokens between them estimates 256 with 16 blocks live.
-    Measured against the generic kernel that costs up to about 1.2x on such a
-    batch, in both KV dtypes. It is still the better of the two available host
-    bounds: on batches whose rows are all live the estimate tracks the measured
-    crossover, where ``ceil(tokens / _QUERY_BLOCK)`` alone does not. Batches of
-    192 live blocks run 1.16x (BF16) and 1.38x (FP8) faster here when spread over
-    64 sequences and no faster at all as one, so the sequence count the estimate
-    folds in is carrying real signal rather than slack.
+    bound on live query blocks, loose by up to one block per sequence, and
+    nothing here reads a length back from the device to tighten it. Padding rows
+    therefore carry a batch over the budget on less work than the budget implies
+    (240 metadata rows holding 249 query tokens between them estimate 256 with
+    16 blocks live), and such a batch is slower here than on the generic kernel.
+    It is still the better of the two host bounds available: it folds in the
+    sequence count, which is what separates blocks spread over many sequences
+    from the same number of blocks in one, and ``ceil(tokens / _QUERY_BLOCK)``
+    alone does not.
     """
     pseudo = _pseudo_capacity(num_tokens, num_seqs, _QUERY_BLOCK)
     if pseudo < num_cu or pseudo > _MAX_PSEUDO_SEQS:

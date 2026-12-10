@@ -2237,8 +2237,9 @@ def test_fp8_kv_two_kv_heads_reads_each_head_s_own_cache(window, route_spy):
 def test_varlen_optimized_fp8_mfma_matches_reference(
     query_lengths, lengths, monkeypatch, route_spy
 ):
-    """The opt-in E4M3 MFMA variant: Q and P in E4M3 bound its error by
-    relative RMS (about 4%) instead of elementwise."""
+    """The opt-in E4M3 MFMA variant: Q and P in E4M3 put its error outside an
+    elementwise bound, so compare it to the FP32 reference by relative RMS and
+    max absolute error instead."""
     if torch.cuda.get_device_properties(0).multi_processor_count != 256:
         pytest.skip("the optimized varlen kernel runs on 256-CU parts")
     q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, 128)

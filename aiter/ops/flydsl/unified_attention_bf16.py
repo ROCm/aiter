@@ -8,7 +8,7 @@ Validated scope: BF16 paged attention on gfx950 with the linear
 (Q/K 192, V/output 128, 16 query heads per KV head), page sizes 64 and 128,
 causal full attention and causal sliding windows. The KV cache may also be
 float8_e4m3fn with per-tensor ``k_descale``/``v_descale``; queries and output
-stay BF16. The scales are per tensor, as Triton: the kernels read element 0, so
+stay BF16. The scales are per tensor: the kernels read element 0, so
 a scalar, a one-element tensor or a broadcast view of one is accepted and
 anything addressing more than one element is declined rather than silently read
 as a global scale. Give both or neither, since the Triton fallback reads its
@@ -38,33 +38,28 @@ The optimized varlen specialization (``unified_attention_varlen``) covers
 BF16 or FP8 KV, page 128, one KV head, ``max_seqlen_k >= 4096``, a
 direct-output plan and 256 CUs. ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
 keeps the generic varlen kernel while leaving other FlyDSL routes enabled.
+It writes unsplit blocks directly to ``out`` and reduces only split tail blocks.
+
 With FP8 KV it widens V to BF16 (exact) but runs QK as scaled E4M3 MFMAs: Q is
 scaled per row and split into two E4M3 terms, and K is read from LDS unwidened.
-That is about 0.96x the BF16 KV time at about 0.3% relative RMS error against
-the dequantized cache on model-like data, so it is not a quantize-the-cache-only
-path. Its accuracy is a property of Q's distribution rather than of the cache:
-the two terms add mantissa, not exponent range, so a row's small components are
-lost once an outlier sets the scale far above them. Measured on a fixture that
-holds the signal fixed while one outlier channel grows, the error matches the
-widening routes (0.12%) to a per-row dynamic range of 2**12, then rises through
-1.1% at 2**13, 3.6% at 2**15 and 12.8% at 2**17, and is total past 2**19. The
-generic, window and decode routes instead widen both K and V and keep Q in BF16,
-which is distribution-independent; ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
-is the way to get that precision for a model whose Q exceeds the range above.
-``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA=1`` additionally quantizes P to E4M3 and
-runs PV in E4M3 too: about 0.81x, at about 4% relative RMS error. Both the
-default QK quantization and that flag apply only to this specialization.
+So this is not a quantize-the-cache-only path, and its accuracy is a property
+of Q's distribution rather than of the cache: the two terms add mantissa and
+not exponent range, so a row's components far below the one that sets its scale
+reach neither term. The generic, window and decode routes instead widen both K
+and V and keep Q in BF16, which is distribution-independent;
+``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0`` is the way to get that
+precision for a model whose Q range exceeds what two terms carry.
+``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA=1`` instead takes one E4M3 Q term and
+quantizes P to E4M3, running PV in E4M3 too. Both the default QK quantization
+and that flag apply only to this specialization.
 
 That flag is experimental and should not be enabled in serving yet. P is cast
-to E4M3 with no per-row scale, so a probability below about 2**-10 of its row's
-peak leaves the numerator while the denominator, summed in FP32, keeps it. A
-row that attends sharply over a long context loses the whole tail that way even
-though the tail carries most of its mass: on a fixture of one high key and 8191
-keys 8 nats below it, the flag returns 0 where the answer is 0.717, while the
-default FP8 route is within 0.3%. The 4% figure above is an average over random
-batches and does not bound this. Raising P into range needs a lower rescale
-threshold for this path, so it costs rescales; see
-``docs/flydsl_fp8_kv_followups.md``.
+to E4M3 with no per-row scale, so a probability far enough below its row's peak
+leaves the numerator while the denominator, summed in FP32, keeps it. A row
+that attends sharply over a long context loses the whole tail that way even
+though the tail carries most of its mass, which an average over random batches
+does not bound. Raising P into range needs a lower rescale threshold for this
+path, so it costs rescales.
 
 Hardware: every route accepts any gfx950 device, and the optimized
 specialization additionally asks for 256 CUs. Correctness depends on the ISA,
@@ -85,8 +80,11 @@ an unvalidated configuration that regresses has two ways out. Deploying to a
 configuration other than full MI355X should measure it first, or gate the route
 on the device name rather than on the CU count.
 
-Compilation: ``softmax_scale`` and the host shapes that pick a route are
-compile-time constants, so each new value compiles (or loads) a kernel.
+Compilation: ``softmax_scale``, page size, KV dtype, sink dtype and the host
+shapes that pick a route are compile-time constants, so each new combination
+of them compiles (or loads) a kernel. Tensor dimensions and strides passed at
+run time do not, unless they select a different one of those keys: a batch
+that grows or sequences that lengthen reuse the kernel already built.
 
 Graph capture: first run an uncaptured call on the capture stream with the same
 route-selecting host arguments as the call to capture. A larger workspace alone
@@ -444,10 +442,10 @@ def _common_decline(
                 return f"{name} must be a float32 tensor on the query device"
             if s.layout != torch.strided:
                 return f"{name} must be a strided tensor, got {s.layout}"
-            # Per-tensor, as Triton: the kernels read element 0. Accept what
-            # addresses exactly one element, a scalar or a broadcast view of one
-            # as vLLM passes, and decline the rest rather than read a per-head or
-            # per-sequence scale as if it were global.
+            # Per-tensor: the kernels read element 0. Accept what addresses
+            # exactly one element, a scalar or a broadcast view of one as a
+            # serving adapter passes, and decline the rest rather than read a
+            # per-head or per-sequence scale as if it were global.
             if any(
                 size != 1 and stride != 0 for size, stride in zip(s.shape, s.stride())
             ):

@@ -11,8 +11,8 @@ Triton with a BF16 cache and with an FP8 (e4m3, per-tensor descale) cache.
 
 Each measurement replays a CUDA graph of one call per layer over ``--layers``
 distinct KV caches and reports the median round's per call in microseconds,
-so one hiccup inside a timed run does not move the cell. Rotating the
-caches is meant to keep a single cache from being served out of LLC, but it
+so one hiccup inside a timed run does not move the cell. Rotating distinct KV
+buffers across the graph's calls is meant to reduce cross-call reuse, but it
 does not prove that: whether it works depends on the shape, the KV dtype and
 the device's cache, and SWA touches only a fraction of each cache. The reported
 number is warmed steady-state latency, which is one metric and not a cold-start
@@ -120,7 +120,9 @@ class Case:
                 caches["bf16"] = (k.bfloat16(), v.bfloat16(), None, None)
             if "fp8" in kv_dtypes:
                 k_scale, v_scale = 0.25, 0.25
-                # vLLM passes per-tensor descales expanded to [num_seqs, kv_heads].
+                # Exercise broadcast views of per-tensor FP8 descales, the shape
+                # a serving adapter reaches the kernel with when it expands one
+                # scale to [num_seqs, kv_heads].
                 shape = (len(contexts), 1)
                 caches["fp8"] = (
                     (k / k_scale).to(torch.float8_e4m3fn),

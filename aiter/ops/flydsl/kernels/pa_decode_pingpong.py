@@ -41,8 +41,9 @@ from .utils import uniform_i32 as _uni
 from .utils import uniform_i64 as _uni64
 
 TILE = 64
-# Scores may exceed the row's reference max by 2**RESCALE_LOG2 before P is
-# rescaled; BF16 P and f32 l and O hold that range.
+# Move the softmax reference when a logit exceeds it by this many log2 units,
+# which caps the largest unnormalized P at 2**RESCALE_LOG2 before rescaling.
+# BF16 P and f32 l and O hold that range.
 RESCALE_LOG2 = 8.0
 
 
@@ -109,7 +110,8 @@ def compile_pa_decode_pingpong(
     FP8 = kv_dtype == "fp8"
     # FP8 K reads cover two 32-dim MFMA steps, so Q/K dims split into 64s.
     assert not FP8 or head_dim % 64 == 0
-    # Windows and varlen query blocks reuse KV across CTAs, so keep it cacheable.
+    # Uniform full attention reads each KV byte once, so stream it non-temporally;
+    # varlen and windows reuse KV across CTAs and keep cacheable reads.
     dma_aux = 0 if window or varlen else 2
     # Direct window output is written once: stream it past the reused KV.
     OAUX = 2 if window else 0
@@ -347,12 +349,11 @@ def compile_pa_decode_pingpong(
 
         if const_expr(FP8):
             # A K read's 16 lanes take one chunk of tokens 0..15, 192 bytes
-            # apart, XORed in 0..3 (inside the chunk's aligned four). Of the
-            # XORs of token bits 0..3 only those of bits 1 and 2 measured free
-            # of SQ_LDS_BANK_CONFLICT (bits 2 alone: 37% of LDS cycles in the
-            # optimized varlen kernel). A V transpose read's 32 lanes take 16
-            # tokens differing in bits 0, 1, 2 and 4: bit 0 picks the 128-byte
-            # half of the banks, the XOR the chunk.
+            # apart. Use token bits 1 and 2 to spread them over the banks
+            # without leaving the aligned four chunks the read covers. A V
+            # transpose read's 32 lanes take 16 tokens differing in bits 0, 1,
+            # 2 and 4: bit 0 picks the 128-byte half of the banks and the XOR
+            # the chunk, so V adds bit 4 to separate the rows it gathers.
             def k_swizzle(t):
                 return (t >> 1) & 3
 
@@ -529,7 +530,15 @@ def compile_pa_decode_pingpong(
             return fx.Vector(frags[0].load())
 
         def widen(words):
-            """The FP8 bytes of i32 ``words``, in order, as BF16 (exact)."""
+            """The FP8 bytes of i32 ``words``, in order, as BF16 (exact).
+
+            E4M3 is a subset of BF16's range and precision, so widening is
+            exact whatever instruction carries it. This one takes a scale
+            operand and is given 1.0: the cache's descale is applied once to
+            the softmax scale and once to the output normalization, not per
+            element, so there is nothing for it to fold in here and a unit
+            scale keeps the conversion a plain packed widen.
+            """
             one = fx.Float32(1.0).ir_value()
             elems = []
             for w in words:

@@ -111,9 +111,15 @@ def unified_attention(
     records a planner refresh, so sequence lengths may change between replays.
     Calls and graph replays sharing workspace must not overlap.
 
-    FlyDSL BF16 contract: the configurations validated in
-    ``aiter.ops.flydsl.unified_attention_bf16`` (gfx950, BF16 linear KV, the
-    MiMo V2.6 geometry); ``backend="flydsl"`` names the declined property.
+    FlyDSL BF16-Q contract: the configurations validated in
+    ``aiter.ops.flydsl.unified_attention_bf16`` (gfx950, the MiMo V2.6
+    geometry, a linear KV cache in BF16 or float8_e4m3fn with Q and out in
+    BF16); ``backend="flydsl"`` names the declined property. An FP8 cache
+    needs ``k_descale`` and ``v_descale`` together, each per tensor: a scalar,
+    a one-element tensor or a broadcast view of one. Anything addressing more
+    than one element is declined rather than read as a global scale, and only
+    one of the pair is declined too, since the Triton fallback reads its
+    descales only when both are present. Omitting both means 1.0.
     Before graph capture, warm up uncaptured on the capture stream with the
     same route-selecting host arguments; a larger workspace does not imply that
     every kernel specialization is compiled. A FlyDSL CUDA graph may replay only
