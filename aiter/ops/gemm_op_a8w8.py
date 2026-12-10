@@ -831,6 +831,11 @@ def gemm_a8w8_CK(
             splitK = ck_config["splitK"]
         else:
             splitK = 0
+        # CK rejects KBatch > 1 for bfloat16 output when hardware BF16 atomic
+        # add is unavailable (CDNA1/CDNA2: gfx908/gfx90a). Clamp CSV-selected
+        # splitK to 0 so bf16 callers keep using the tuned tile without failing.
+        if splitK > 0 and dtype == dtypes.bf16 and get_gfx() in ("gfx908", "gfx90a"):
+            splitK = 0
     Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
     try:
         return gemm_a8w8_ck(XQ, WQ, x_scale, w_scale, Y, bias, splitK)
