@@ -159,7 +159,12 @@ def test_gfx942_per_token_norm():
     for rows in (0, 1, 48):
         r, y, fn, scale, base, post, comb, pre, weight = make_inputs(rows, 5120)
         args = (r, fn, scale, base, *ARGS, pre)
-        kw = {"sublayer_out": y, "post_layer_mix": post, "comb_res_mix": comb, "norm_weight": weight}
+        kw = {
+            "sublayer_out": y,
+            "post_layer_mix": post,
+            "comb_res_mix": comb,
+            "norm_weight": weight,
+        }
         reference = mega_mhc(*args, **kw)
         result = mega_mhc(*args, **kw, out_dtype="fp8_per_token")
         for index in (0, 1, 2, 4):
@@ -170,7 +175,9 @@ def test_gfx942_per_token_norm():
         if rows:
             norm = reference[3].float()
             # BF16 reference includes the rounding that the fused quantizer skips.
-            torch.testing.assert_close(scales, norm.abs().amax(1, keepdim=True) / 240, rtol=0.004, atol=1e-8)
+            torch.testing.assert_close(
+                scales, norm.abs().amax(1, keepdim=True) / 240, rtol=0.004, atol=1e-8
+            )
             torch.testing.assert_close(q.float() * scales, norm, rtol=0.07, atol=0.001)
 
 
