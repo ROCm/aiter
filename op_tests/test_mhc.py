@@ -770,7 +770,7 @@ def test_mhc_post_noncontiguous(m=4, hidden_size=256, hc_mult=4, dtype=dtypes.bf
         else:
             raise AssertionError(f"{name}: non-contiguous input was not rejected")
     # A strided out must also be rejected.
-    out_base = torch.empty((m, hc_mult, hidden_size * 2), dtype=dtype)
+    out_base = torch.empty((m, hc_mult, hidden_size * 2), dtype=dtype, device=x.device)
     out_bad = out_base[:, :, ::2]
     assert not out_bad.is_contiguous()
     try:
