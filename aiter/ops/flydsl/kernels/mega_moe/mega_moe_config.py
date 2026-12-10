@@ -3286,6 +3286,15 @@ def _tune_m31_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     )
 
 
+# Layouts whose large-input kernel takes the EP8 V4-Pro tune for both quants: MiniMax-M3.1.
+_V4_PRO_LARGE_TUNED_LAYOUTS = (M31_EP4_LAYOUT, M31_EP8_LAYOUT)
+# The V4.1-Flash draft MoE's large-input kernel takes the tune of the V4.1-Flash layout of its width (the same dims).
+_DRAFT_LARGE_TUNE_LAYOUTS = {
+    V41_FLASH_EP8_DRAFT_LAYOUT: V41_FLASH_EP8_LAYOUT,
+    V41_FLASH_EP4_DRAFT_LAYOUT: V41_FLASH_EP4_LAYOUT,
+}
+
+
 # Per-bucket small-input knobs of EP8 DeepSeek-R1 / V3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
 # (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local (unit order, store and
 # reducer schedule, GEMM1 pair units, GEMM2 stealing), so the outputs are those of the tune without the table, bit
@@ -3398,6 +3407,16 @@ def _fused_config(
             config = _tune_r1_ep8_large(config, expert_waves)
         elif layout == K3_EP8_LAYOUT:
             config = _tune_kimi_k3_ep8_large(config, expert_waves, mtpr)
+        if layout in _V4_PRO_LARGE_TUNED_LAYOUTS:
+            # Both quants: the EP8 V4-Pro tune (its indexed payload: one row a token and destination).
+            config = _tune_v4_pro_large(config, bucket)
+            if layout == M31_EP8_LAYOUT and quant == "a8w4" and bucket >= 8192:
+                # Measured (routes suite): GEMM2 CTAs leaving GEMM1 after 8/16 of its work, not 2/16, gain 5-6% at
+                # 8192 / 16384 rows (the A8W4 GEMM1 is the longer one).
+                return replace(
+                    config, fused_stage2=replace(config.fused_stage2, early_p=8)
+                )
+            return config
         if quant == "a4w4":
             config = _tune_a4w4_large(config, layout, bucket, mtpr)
             if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
