@@ -25,6 +25,7 @@ one benched case per TP row, select a single file with ``--csv-path``).
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import math
 import os
@@ -1686,8 +1687,123 @@ def _run_csv_file(args, csv_path: str) -> None:
         )
 
 
+def csv_tuning_cases(args):
+    """Yield each supported CSV row with its own workload and starting config."""
+    with open(args.csv_path, newline="") as stream:
+        records = list(csv.DictReader(stream))
+    if not records:
+        raise ValueError(f"CSV has no data rows: {args.csv_path}")
+    for index, row in enumerate(records, start=2):
+        try:
+            gfx = row.get("gfx", "").strip()
+            if gfx and not gfx.startswith("gfx1250"):
+                raise ValueError(f"requires gfx1250, got {gfx}")
+            for field, expected in (
+                ("dtype", "torch.bfloat16"),
+                ("q_dtype_w", "torch.float4_e2m1fn_x2"),
+                ("q_type", "QuantType.per_1x32"),
+            ):
+                if row.get(field, "").strip() not in ("", expected):
+                    raise ValueError(f"unsupported {field}={row[field]}")
+            case = copy.copy(args)
+            for field, column in (
+                ("tokens", "token"),
+                ("model_dim", "model_dim"),
+                ("inter_dim", "inter_dim"),
+                ("experts", "expert"),
+                ("topk", "topk"),
+            ):
+                number = float(row[column])
+                if not number.is_integer():
+                    raise ValueError(f"{column} must be an integer")
+                setattr(case, field, int(number))
+            if case.topk == -1 or row.get("ep_fused", "") in ("1", "1.0"):
+                raise ValueError("EP rows require an EP benchmark")
+            if not 0 <= case.shared_experts < case.topk <= case.experts:
+                raise ValueError("expected shared-experts < topk <= experts")
+            if case.tokens <= 0 or min(case.model_dim, case.inter_dim) < 256:
+                raise ValueError("expected tokens > 0 and dimensions >= 256")
+            if row.get("q_dtype_a"):
+                case.data_format = _csv_data_format(row["q_dtype_a"])
+            if row.get("act_type"):
+                activation = _csv_activation(row["act_type"])
+                case.act = next(
+                    key for key, value in _ACT_BY_NAME.items() if value == activation
+                )
+            else:
+                case.act = case.act or "swiglu"
+        except (KeyError, ValueError) as exc:
+            print(f"[tune] CSV line {index}: skipped ({exc})", flush=True)
+            continue
+        yield case, case.tokens, row
+
+
+def run_case(args, tokens: int, data_init: str, scale_init: str) -> dict:
+    """Run one benchmark initialization, shared by ordinary runs and tuning."""
+    tol = VERIFY_TOL_A8W4 if args.data_format == "a8w4" else VERIFY_TOL_A4W4
+    # raise_on_fail=False so one out-of-gate token does not abort the
+    # sweep; the failure is recorded and reported after the table.
+    metrics = run_moe(
+        args.data_format,
+        experts=args.experts,
+        tokens=tokens,
+        topk=args.topk,
+        shared_experts=args.shared_experts,
+        model_dim=args.model_dim,
+        inter_dim=args.inter_dim,
+        tol=tol,
+        activation=_ACT_BY_NAME.get(args.act, ActivationType.Swiglu),
+        swiglu_limit=args.swiglu_limit,
+        situ_beta=args.situ_beta,
+        situ_linear_beta=args.situ_linear_beta,
+        use_bias=not args.no_bias,
+        check_aot_cache=args.scenario != "tune" and not args.no_check_aot_cache,
+        raise_on_fail=False,
+        bench=args.scenario == "bench",
+        kernel_bench=args.scenario in ("kernel", "tune"),
+        warmup=args.warmup,
+        iters=args.iters,
+        seed=args.seed,
+        data_init=data_init,
+        scale_init=scale_init,
+        post_gemm2_rmsnorm=args.post_gemm2_rmsnorm != "none",
+        post_gemm2_rms_eps=args.post_gemm2_rms_eps,
+        post_gemm2_rms_zero_centered=args.post_gemm2_rmsnorm == "zero_centered",
+    )
+    return {
+        "data_format": args.data_format,
+        "act": args.act,
+        "data_init": data_init,
+        "scale_init": scale_init,
+        "seed": args.seed,
+        "experts": args.experts,
+        "shared_experts": args.shared_experts,
+        "tokens": tokens,
+        "topk": args.topk,
+        "model_dim": args.model_dim,
+        "inter_dim": args.inter_dim,
+        "logits_diff": metrics["logits_diff"],
+        "rel_l2": metrics["rel_l2"],
+        "pass": metrics["passed"],
+        "us": metrics.get("us"),
+        "TFLOPS": metrics.get("tflops"),
+        "Bandwidth (GB/s)": metrics.get("bandwidth_gbs"),
+        "gemm1_us": metrics.get("gemm1_us"),
+        "gemm2_us": metrics.get("gemm2_us"),
+        "gemm1_TFLOPS": metrics.get("gemm1_tflops"),
+        "gemm1_Bandwidth (GB/s)": metrics.get("gemm1_bandwidth_gbs"),
+        "gemm2_TFLOPS": metrics.get("gemm2_tflops"),
+        "gemm2_Bandwidth (GB/s)": metrics.get("gemm2_bandwidth_gbs"),
+    }
+
+
 def main() -> None:
     global AITER_MOE_EXPERT_BALANCE
+
+    if __package__:
+        from op_tests.flydsl_tests import moe_tuner
+    else:
+        import moe_tuner
 
     if not is_gfx1250():
         print("skipping: requires gfx1250")
@@ -1695,18 +1811,32 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--scenario",
-        choices=("bench", "verify", "kernel", "csv"),
+        choices=("bench", "verify", "kernel", "csv", "tune"),
         default="bench",
         help="bench: time fused_moe end-to-end (CUDA graph). verify: eager "
         "correctness only. kernel: time the gemm1 and gemm2 kernels in "
         "isolation (loop each launch alone). csv: sweep every setting in "
-        "--csv-path (one run_moe case per row).",
+        "--csv-path (one run_moe case per row). tune: greedy search for each "
+        "workload; tuned CSV parameters are optional.",
     )
     parser.add_argument(
         "--csv-path",
         default=None,
-        help="CSV of grouped-MoE settings to sweep with --scenario csv "
-        "(default: all tuned gfx1250 TP CSVs). Each TP row is one case.",
+        help="Grouped-MoE configuration CSV. With scenario csv/tune, run/tune "
+        "every supported workload row; otherwise use it for configuration lookup.",
+    )
+    parser.add_argument(
+        "--tune-from-scratch",
+        action="store_true",
+        help="With scenario tune, build the starting config from CLI workload "
+        "options instead of looking up a tuned CSV; cannot use --csv-path.",
+    )
+    parser.add_argument(
+        "--tune-timeout",
+        type=float,
+        default=moe_tuner.DEFAULT_TIMEOUT_SECONDS,
+        help="Seconds per tuning candidate, including subprocess startup, JIT "
+        "compilation and all initialization modes (default and maximum: 30).",
     )
     parser.add_argument("--data-format", choices=("a4w4", "a8w4"), default="a8w4")
     parser.add_argument("--experts", type=int, default=256)
@@ -1815,6 +1945,10 @@ def main() -> None:
     )
     parser.add_argument("--post-gemm2-rms-eps", type=float, default=1e-6)
     args = parser.parse_args()
+    if args.tune_from_scratch and (args.scenario != "tune" or args.csv_path):
+        parser.error("--tune-from-scratch requires --scenario tune and no --csv-path")
+    if args.csv_path:
+        os.environ["AITER_CONFIG_GROUPED_FMOE"] = os.path.abspath(args.csv_path)
     if args.balanced_routing:
         AITER_MOE_EXPERT_BALANCE = True
     data_init_list = args.data_init or ["constant", "uniform"]
@@ -1840,6 +1974,12 @@ def main() -> None:
         run_csv_scenario(args)
         return
 
+    if args.scenario == "tune" and args.csv_path:
+        if not args.real_gemm:
+            parser.error("tuning requires real GEMM kernels")
+        moe_tuner.run_all(args, csv_tuning_cases(args))
+        return
+
     if not 0 <= args.shared_experts < args.topk <= args.experts:
         parser.error("Expected 0 <= shared-experts < topk <= experts")
 
@@ -1852,76 +1992,21 @@ def main() -> None:
         )
 
     set_data_format(args.data_format)
+    if args.scenario == "tune":
+        if not args.real_gemm:
+            parser.error("tuning requires real GEMM kernels")
+        moe_tuner.run_all(args)
+        return
 
-    # --tokens accepts one or more counts; run once per value. Each iteration
-    # sets args.tokens to a single int so run_moe reads it unchanged.
+    # Run each requested token count with the same initialization pairs.
     token_list = args.tokens if isinstance(args.tokens, list) else [args.tokens]
-    # None (unset) defaults to swiglu for the single-shape scenarios.
-    activation = _ACT_BY_NAME.get(args.act, ActivationType.Swiglu)
     rows = []
     for _tok in token_list:
-        args.tokens = _tok
         if len(token_list) > 1:
             print(f"\n===== tokens={_tok} =====", flush=True)
 
         for data_init, scale_init in args.init_pairs:
-            tol = VERIFY_TOL_A8W4 if args.data_format == "a8w4" else VERIFY_TOL_A4W4
-            # raise_on_fail=False so one out-of-gate token does not abort the
-            # sweep; the failure is recorded and reported after the table.
-            metrics = run_moe(
-                args.data_format,
-                experts=args.experts,
-                tokens=args.tokens,
-                topk=args.topk,
-                shared_experts=args.shared_experts,
-                model_dim=args.model_dim,
-                inter_dim=args.inter_dim,
-                tol=tol,
-                activation=activation,
-                swiglu_limit=args.swiglu_limit,
-                situ_beta=args.situ_beta,
-                situ_linear_beta=args.situ_linear_beta,
-                use_bias=not args.no_bias,
-                check_aot_cache=not args.no_check_aot_cache,
-                raise_on_fail=False,
-                bench=args.scenario == "bench",
-                kernel_bench=args.scenario == "kernel",
-                warmup=args.warmup,
-                iters=args.iters,
-                seed=args.seed,
-                data_init=data_init,
-                scale_init=scale_init,
-                post_gemm2_rmsnorm=args.post_gemm2_rmsnorm != "none",
-                post_gemm2_rms_eps=args.post_gemm2_rms_eps,
-                post_gemm2_rms_zero_centered=args.post_gemm2_rmsnorm == "zero_centered",
-            )
-            rows.append(
-                {
-                    "data_format": args.data_format,
-                    "act": args.act,
-                    "data_init": data_init,
-                    "scale_init": scale_init,
-                    "seed": args.seed,
-                    "experts": args.experts,
-                    "shared_experts": args.shared_experts,
-                    "tokens": _tok,
-                    "topk": args.topk,
-                    "model_dim": args.model_dim,
-                    "inter_dim": args.inter_dim,
-                    "logits_diff": metrics["logits_diff"],
-                    "rel_l2": metrics["rel_l2"],
-                    "pass": metrics["passed"],
-                    "us": metrics.get("us"),
-                    "TFLOPS": metrics.get("tflops"),
-                    "Bandwidth (GB/s)": metrics.get("bandwidth_gbs"),
-                    "gemm1_us": metrics.get("gemm1_us"),
-                    "gemm2_us": metrics.get("gemm2_us"),
-                    "gemm1_TFLOPS": metrics.get("gemm1_tflops"),
-                    "gemm1_Bandwidth (GB/s)": metrics.get("gemm1_bandwidth_gbs"),
-                    "gemm2_TFLOPS": metrics.get("gemm2_tflops"),
-                    "gemm2_Bandwidth (GB/s)": metrics.get("gemm2_bandwidth_gbs"),
-                }
-            )
+            rows.append(run_case(args, _tok, data_init, scale_init))
 
     # Always print the summary table (verify and bench).
     summarize(rows)

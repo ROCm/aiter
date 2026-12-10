@@ -313,6 +313,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # True and 1 differ, so each has one type whatever the caller passed.
     gemm_spec = (
+        int(N),
         int(K),
         int(tile_m),
         int(tile_n),
@@ -376,7 +377,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         ptr_arg(w_scales, fx.Int32),
         contiguous_m,
         stream,
-        N,
         *gemm_spec,
         ptr_arg(m_tile_map),
         *route_spec,

@@ -229,3 +229,26 @@ def test_changing_arena_selects_a_new_specialization(dispatch):
         )
     assert len(compiled) == 2
     assert len(launches) == 3
+
+
+def test_changing_n_selects_a_new_specialization(dispatch):
+    compiled, launches = dispatch
+    data = torch.empty((64, 256), dtype=torch.uint8, device="meta")
+    ids = torch.empty(64, dtype=torch.int32, device="meta")
+    for n in (4608, 1152, 4608):
+        out = torch.empty((64, n), dtype=torch.bfloat16, device="meta")
+        grouped.flydsl_grouped_gemm_a8w4_masked(
+            out,
+            data,
+            data,
+            data,
+            data,
+            ids,
+            n_experts=384,
+            contiguous_m=64,
+            N=n,
+            K=256,
+            stream=0,
+        )
+    assert len(compiled) == 2
+    assert len(launches) == 3
