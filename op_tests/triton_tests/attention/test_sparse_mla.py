@@ -667,8 +667,6 @@ def test_sparse_mla_fp8_h64_decode(C, draw):
     """GLM-5.2 EP8 decode: 64 heads, fp8 q, a -1-padded [C, 2048] table and fp8
     dots run gfx950's 64-head decode kernels (sparse_mla_fp8_h64_*.py)."""
     _skip_unless_supported("fp8", "tensor")
-    if not arch_info.gluon_dialect_supported()[0]:
-        pytest.skip(arch_info.gluon_dialect_supported()[1])
     sm = 0.0625
     q8, q_scale, cache, ks, ptr, ids = _h64_inputs(C, draw, seed=C)
     if C > 1:
@@ -692,8 +690,6 @@ def test_sparse_mla_fp8_h64_decode_big_pool(C, span):
     """Caches past 2 GB gather with 64-bit offsets, and past 4 GB the uint32
     slot offsets give way to int64. The live rows are at the end of the pool."""
     _skip_unless_supported("fp8", "tensor")
-    if not arch_info.gluon_dialect_supported()[0]:
-        pytest.skip(arch_info.gluon_dialect_supported()[1])
     sm = 0.0625
     q8, q_scale, cache, ks, ptr, ids = _h64_inputs(C, "wide", seed=C)
     live = cache.shape[0]
@@ -717,8 +713,6 @@ def test_sparse_mla_fp8_h64_decode_big_pool(C, span):
 def test_sparse_mla_fp8_h64_decode_out_buffer():
     """A caller's output wider than kv_lora_rank is written in its leading columns."""
     _skip_unless_supported("fp8", "tensor")
-    if not arch_info.gluon_dialect_supported()[0]:
-        pytest.skip(arch_info.gluon_dialect_supported()[1])
     C, sm = 16, 0.0625
     q8, q_scale, cache, ks, ptr, ids = _h64_inputs(C, "benign")
     buf = torch.full((C, 64, KV_LORA + 64), 7.0, dtype=torch.bfloat16, device="cuda")
@@ -737,8 +731,6 @@ def test_sparse_mla_fp8_h64_decode_wide_out():
     """An out buffer that spans more than 2 GB keeps the previous path, because
     the 64-head kernels store through 32-bit offsets."""
     _skip_unless_supported("fp8", "tensor")
-    if not arch_info.gluon_dialect_supported()[0]:
-        pytest.skip(arch_info.gluon_dialect_supported()[1])
     C, sm = 8, 0.0625
     q8, q_scale, cache, ks, ptr, ids = _h64_inputs(C, "benign", pool=1 << 16)
     pitch = (1 << 30) // (C - 1) + 1  # bf16 elements between rows

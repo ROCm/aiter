@@ -751,8 +751,6 @@ def _h64_decode_config(q, cache, block_size, table_width, out) -> dict | None:
     if out is not None and max_addressable_bytes(out) >= 2**31 - 1:
         return None
     cfg = _h64_rows().get(f"M_{C}")
-    if cfg is None or not arch_info.gluon_dialect_supported()[0]:
-        return None
     return cfg
 
 
