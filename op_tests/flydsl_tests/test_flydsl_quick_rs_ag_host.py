@@ -39,3 +39,29 @@ def test_accepted_blocks_push_only_polled_dwords(block, codec):
     c = K.rs_ag_codec(codec, block)
     if c.has_scale:
         assert c.rank_tile_i32 - c.scale_i32_off == block // GROUP
+
+
+# ---- support probe -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "world, arch, link, expect",
+    [
+        (2, "gfx950", "xgmi", True),
+        (8, "gfx950", "xgmi", True),
+        (2, "gfx950", "pcie", False),
+        (2, "gfx942", "xgmi", False),
+        (3, "gfx950", "xgmi", False),
+    ],
+)
+def test_supported_checks_world_arch_and_link(monkeypatch, world, arch, link, expect):
+    """``supported`` says yes only where the constructor would not refuse the
+    platform, so a caller that asks first never meets that refusal."""
+    import aiter.jit.utils.chip_info as chip_info
+    from aiter.dist.device_communicators import quick_rs_ag as Q
+    from aiter.ops.flydsl import quick_rs_ag as F
+
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setattr(F, "resolve_link", lambda link_=None: link)
+    assert F.FlyQuickRsAg.supported(world) is expect
+    assert Q.supported(world) is expect

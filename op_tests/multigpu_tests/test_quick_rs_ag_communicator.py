@@ -273,6 +273,8 @@ def _spawn(tp):
 
 
 def main():
+    from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
+
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--tp", type=int, nargs="+", default=[2, 4, 8])
     args = ap.parse_args()
@@ -280,6 +282,9 @@ def main():
     for tp in args.tp:
         if tp > torch.cuda.device_count():
             print(f"skip tp={tp}: {torch.cuda.device_count()} GPUs")
+            continue
+        if not FlyQuickRsAg.supported(tp):
+            print(f"skip tp={tp}: quick RS/AG needs gfx950 over xGMI")
             continue
         per_rank = _spawn(tp)
         print(f"\n### tp={tp}\n")

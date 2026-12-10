@@ -24,6 +24,12 @@ Every case runs on every rank of a spawn, and each rank grades its own output:
   even ranks pass a misaligned input (and to the reduce-scatter an output
   that overlaps it), odd ranks strided ones. Each must equal the plain call
   bit for bit, and no rank may refuse alone.
+* ``nan`` -- ``rs``, ``ag`` and ``halo`` on inputs with a NaN in every scale
+  group, and with dwords of two NaNs ``0xFFFF`` (the inbox sentinel) that
+  only one rank has.
+  Where the reference is finite, the answer must pass as ``rs`` and ``ag``
+  do: a NaN costs only its own value, not its group's. ``FP`` must keep every
+  NaN. Halo rows must still equal their owner's bit for bit.
 * ``refused`` -- an engine whose ``max_bytes`` only rank 0 gets wrong: every
   rank must raise, none hang.
 * ``seq`` -- reduce-scatters and all-gathers back to back in a mixed order
@@ -121,6 +127,44 @@ def _rank_local(t, rank):
         out = torch.empty(t.shape[::-1], dtype=t.dtype, device=t.device).t()
     out.copy_(t)
     return out
+
+
+def _with_nans(x, r):
+    """Rank *r*'s *x* with a NaN first in every scale group, and every 97th
+    dword, from a rank's own offset, all ones: two NaNs ``0xFFFF``, the inbox
+    sentinel, where the other ranks have numbers."""
+    y = x.clone()
+    y.view(-1)[::16] = float("nan")
+    y.view(torch.int32).view(-1)[1 + r :: 97] = -1
+    return y
+
+
+def _matches_but_nans(out, ref, level, tol):
+    """``(ok, err)`` of *out* against *ref* where *ref* is finite, graded as
+    ``rs`` and ``ag`` are; ``FP`` must also be NaN wherever *ref* is."""
+    fin = torch.isfinite(ref)
+    err = _rel_l2(out[fin], ref[fin])
+    if level == "FP":
+        ok = torch.equal(out[fin], ref[fin].to(torch.bfloat16))
+        return bool(ok and torch.isnan(out[~fin]).all()), err
+    return err <= tol, err
+
+
+def _halo_rows_match(alls, rows, h):
+    """Whether every rank's *h* halo rows equal, bit for bit, the same rows
+    on their owner. *alls* is every rank's halo reduce-scatter of
+    *rows*-row blocks."""
+    bits = [a.view(torch.int16) for a in alls]
+    ok = True
+    for r, o in enumerate(bits):
+        if r == 0:
+            # rows [rows, rows + h): the first h rows rank 1 owns.
+            ok &= torch.equal(o[rows:rows + h], bits[1][h:2 * h])
+        else:
+            prev = bits[r - 1]
+            prev_own_tail = prev[rows - h:rows] if r == 1 else prev[rows:rows + h]
+            ok &= torch.equal(o[:h], prev_own_tail)
+    return bool(ok)
 
 
 def _sum_rank_order(xs):
@@ -301,7 +345,7 @@ def _worker(*, rank, tp, init_method, cases):
                 out = eng.all_gather(xs[rank][lo:hi].contiguous(), level=m.RAW)
                 torch.cuda.synchronize()
                 want = torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xs)])
-                ok = torch.equal(out, want) and _same_on_all_ranks(out)
+                ok = _same_on_all_ranks(out) and torch.equal(out, want)
                 rows_out.append(dict(case="raw", level="RAW", shape=(rows, hidden), err=0.0, ok=ok))
                 # Stacked bytes.
                 sets = [
@@ -317,7 +361,7 @@ def _worker(*, rank, tp, init_method, cases):
                         for i in range(STACK_N)
                     ]
                 )
-                ok = torch.equal(out, want) and _same_on_all_ranks(out)
+                ok = _same_on_all_ranks(out) and torch.equal(out, want)
                 rows_out.append(
                     dict(case="raw_stacked", level="RAW", shape=(rows, hidden), err=0.0, ok=ok)
                 )
@@ -412,17 +456,7 @@ def _worker(*, rank, tp, init_method, cases):
                 torch.cuda.synchronize()
                 alls = [torch.empty_like(out_h) for _ in range(tp)]
                 dist.all_gather(alls, out_h)
-                ok = True
-                for r in range(tp):
-                    o = alls[r]
-                    if r == 0:
-                        # rows [rows, rows + h): the first h rows rank 1 owns.
-                        own1 = alls[1][h:2 * h] if tp > 1 else None
-                        ok &= torch.equal(o[rows:rows + h], own1)
-                    else:
-                        prev = alls[r - 1]
-                        prev_own_tail = prev[rows - h:rows] if r - 1 == 0 else prev[rows:rows + h]
-                        ok &= torch.equal(o[:h], prev_own_tail)
+                ok = _halo_rows_match(alls, rows, h)
                 # The block itself must still be within tolerance.
                 own = out_h[h:] if rank else out_h[:rows]
                 err = _rel_l2(own, ref[lo:hi])
@@ -431,6 +465,27 @@ def _worker(*, rank, tp, init_method, cases):
                 else:
                     ok &= err <= tol
                 rows_out.append(dict(case="halo", level=name, shape=(rows, hidden), err=err, ok=bool(ok)))
+
+                # nan
+                xn = [_with_nans(x, r) for r, x in enumerate(xs)]
+                out = eng.reduce_scatter(xn[rank])
+                ag = eng.all_gather(xn[rank][lo:hi].contiguous())
+                out_h = eng.reduce_scatter(xn[rank], halo_rows=h)
+                torch.cuda.synchronize()
+                ok_rs, err_rs = _matches_but_nans(out, _sum_rank_order(xn)[lo:hi], name, tol)
+                want = torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xn)])
+                ok_ag, err_ag = _matches_but_nans(ag, want, name, tol)
+                # Collectives first: a rank must not skip one another enters.
+                same = _same_on_all_ranks(ag.view(torch.uint8))
+                alls = [torch.empty_like(out_h) for _ in range(tp)]
+                dist.all_gather(alls, out_h)
+                halo_ok = _halo_rows_match(alls, rows, h)
+                ok = ok_rs and ok_ag and same and halo_ok
+                if not ok:
+                    _log(f"nan {name} {rows}x{hidden}: rs {ok_rs} ag {ok_ag} same {same} halo {halo_ok}")
+                rows_out.append(
+                    dict(case="nan", level=name, shape=(rows, hidden), err=max(err_rs, err_ag), ok=ok)
+                )
 
                 # staged
                 out_s = _rank_local(torch.empty_like(xs[rank][:rows]), rank + 1)
@@ -514,6 +569,8 @@ def _spawn(tp, cases):
 
 
 def main():
+    from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
+
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--tp", type=int, nargs="+", default=[2, 4, 8])
     ap.add_argument("--level", nargs="+", default=list(LEVELS), choices=LEVELS)
@@ -540,6 +597,9 @@ def main():
     for tp in args.tp:
         if tp > ngpu:
             print(f"skip tp={tp}: {ngpu} GPUs")
+            continue
+        if not FlyQuickRsAg.supported(tp):
+            print(f"skip tp={tp}: quick RS/AG needs gfx950 over xGMI")
             continue
         if not (regular or stress) and tp == 2:
             print("skip tp=2: the large case needs TP4 or TP8")

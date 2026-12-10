@@ -47,14 +47,9 @@ def supported(world_size: int) -> bool:
     if world_size not in WORLD_SIZES:
         return False
     try:
-        from aiter.ops.flydsl import rs_ag_policy
-        from aiter.ops.flydsl.collectives_shared_policy import detect_link
         from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
 
-        return (
-            FlyQuickRsAg.supported(world_size)
-            and detect_link() in rs_ag_policy.SUPPORTED_LINKS
-        )
+        return FlyQuickRsAg.supported(world_size)
     except Exception:  # noqa: BLE001
         return False
 

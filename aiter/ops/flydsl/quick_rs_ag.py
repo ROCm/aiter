@@ -107,12 +107,16 @@ class FlyQuickRsAg:
 
     @staticmethod
     def supported(world_size: int) -> bool:
-        """Whether this build runs at *world_size* on this device."""
+        """Whether this build runs at *world_size* on this device and link:
+        the checks of the constructor that do not need a group."""
         try:
             check_world_size(int(world_size))
             from aiter.jit.utils.chip_info import get_gfx_runtime
 
-            return get_gfx_runtime() in SUPPORTED_ARCHS
+            return (
+                get_gfx_runtime() in SUPPORTED_ARCHS
+                and resolve_link(None) in SUPPORTED_LINKS
+            )
         except (ValueError, RuntimeError):
             return False
 

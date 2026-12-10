@@ -28,9 +28,11 @@ Codecs are the mesh's (``int4``, ``int5``, ``int6``; packed fp16 arithmetic),
 the all-gather. ``bf16`` sends the payload bits unchanged and reduces in fp32 in
 rank order, with one rounding at the end. That is exact and deterministic. A
 dword whose two halves are the NaN ``0xFFFF`` goes out as ``0x7FFF7FFF``, which
-is still two NaNs, so it is never the sentinel. ``raw`` moves bytes of any
-dtype bit for bit: an all-ones dword goes out as 0 with its bit set in an
-escape word, one per thread quartet, which the reader polls with the data.
+is still two NaNs, so it is never the sentinel; a rank adds its own share that
+way too. A NaN of the sum comes out as ``0x7FC0``, whatever its payloads.
+``raw`` moves bytes of any dtype bit for bit: an all-ones dword goes out as 0
+with its bit set in an escape word, one per thread quartet, which the reader
+polls with the data.
 
 **Own share.** The reduce-scatter adds its own slice exactly by default. With
 ``own_via_codec`` it quantizes and decodes the slice first, as a peer's would
@@ -109,7 +111,6 @@ from .transport import (
     _global_ptr,
     _lds_free,
     atom_bf16_to_f32,
-    atom_f32_to_bf16,
     fanout_striped,
     fanout_stripes,
     lds_write_packet,
@@ -246,6 +247,21 @@ def _atom_view(addr, nbytes, num_tiles, atoms, block, tid):
         fx.copy(copy_atom, frag, dst)
 
     return load, store
+
+
+def _canonical_nan_bf16(acc_f32):
+    """8 f32 -> 16 B of bf16, as ``atom_f32_to_bf16``, with every NaN the
+    one NaN ``0x7FC0``.
+
+    Two NaNs of different payloads add to the payload of the add's first
+    operand, and each rank's kernel may order the operands its own way, so
+    without this a halo row could differ from its owner's in a NaN's bits. On
+    the bits, after the rounding: a select of NaN for NaN on the floats may be
+    folded away.
+    """
+    bits = acc_f32.to(fx.BFloat16).bitcast(fx.Int16)
+    nan = (bits & fx.Int16(0x7FFF)) > fx.Int16(0x7F80)
+    return nan.select(fx.full_like(bits, 0x7FC0), bits).bitcast(fx.Int32)
 
 
 def make_quick_rs_ag_kernel(
@@ -385,11 +401,9 @@ def make_quick_rs_ag_kernel(
                 A lane past the input gets the end of the output, so its store
                 drops. The offset is whole in 64 bits before that choice, so
                 no source's offset can wrap back into the output."""
-                x = (
-                    fx.Int64(tile * fx.Int32(rank_atoms) + fx.Int32(k))
-                    * fx.Int64(block * 16)
-                    + fx.Int64(tid) * fx.Int64(16)
-                )
+                x = fx.Int64(tile * fx.Int32(rank_atoms) + fx.Int32(k)) * fx.Int64(
+                    block * 16
+                ) + fx.Int64(tid) * fx.Int64(16)
                 seg = x // seg_bytes
                 base = seg * fx.Int64(world_size - 1) * seg_bytes + x
                 live = x < nbytes
@@ -560,12 +574,15 @@ def make_quick_rs_ag_kernel(
                     acc = None
                     for src in range_constexpr(world_size):
                         if const_expr(src == self_rank):
-                            v = own[k]
+                            # As a peer receives it: a dword of two NaNs
+                            # 0xFFFF as 0x7FFF7FFF, so a halo row's NaN
+                            # payloads match its owner's.
+                            v = _decode(_quant(own[k])[0], None)
                         else:
                             v = _decode(polled[(src, k)][0], None)
                         f = atom_bf16_to_f32(v)
                         acc = f if const_expr(acc is None) else acc + f
-                    out.append(atom_f32_to_bf16(acc))
+                    out.append(_canonical_nan_bf16(acc))
                 else:
                     acc = None
                     for src in range_constexpr(world_size):

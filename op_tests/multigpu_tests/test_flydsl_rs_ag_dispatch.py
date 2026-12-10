@@ -347,6 +347,8 @@ def _spawn(target, tp, **kw):
 
 
 def main():
+    from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
+
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--tp", type=int, nargs="+", default=[2, 4, 8])
     ap.add_argument("--level", nargs="+", default=list(LEVELS), choices=LEVELS)
@@ -356,6 +358,9 @@ def main():
     for tp in args.tp:
         if tp > ngpu:
             print(f"skip tp={tp}: {ngpu} GPUs")
+            continue
+        if not FlyQuickRsAg.supported(tp):
+            print(f"skip tp={tp}: quick RS/AG needs gfx950 over xGMI")
             continue
         for level in args.level:
             per_rank = _spawn(_worker, tp, level=level)

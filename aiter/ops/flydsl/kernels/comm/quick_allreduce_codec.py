@@ -422,7 +422,12 @@ def _shuffle_f16x2(vec, xor_off):
 
 
 def _pair_signed_ext_f16(atom):
-    """Signed extremum of 16 fp16 (this thread's 8 + xor-1 neighbor)."""
+    """Signed extremum of 16 fp16 (this thread's 8 + xor-1 neighbor).
+
+    Both ends ignore NaN, so a NaN costs only its own value: were one end to
+    propagate it, the extremum would be NaN and the group's finite values
+    would decode against the largest scale.
+    """
     p0, p1, p2, p3 = (
         _f16x2(atom[0]),
         _f16x2(atom[1]),
@@ -430,9 +435,9 @@ def _pair_signed_ext_f16(atom):
         _f16x2(atom[3]),
     )
     wmax = fx.maxnumf(fx.maxnumf(p0, p1), fx.maxnumf(p2, p3))
-    wmin = fx.min(fx.min(p0, p1), fx.min(p2, p3))
+    wmin = fx.minnumf(fx.minnumf(p0, p1), fx.minnumf(p2, p3))
     wmax = fx.maxnumf(wmax, _shuffle_f16x2(wmax, 1))
-    wmin = fx.min(wmin, _shuffle_f16x2(wmin, 1))
+    wmin = fx.minnumf(wmin, _shuffle_f16x2(wmin, 1))
     pk = (abs(wmax) > abs(wmin)).select(wmax, wmin)
     lo, hi = pk[0], pk[1]
     return fx.Float32((abs(lo) > abs(hi)).select(lo, hi))
@@ -704,7 +709,10 @@ def lamport_safe_plane_words(codec, words, tid):
       ones means its eight values all sit at ``q >= +112`` against an extremum
       of the other sign in its pair neighbour. Value 0 moves to code ``0xEF``
       (``q = +111``), at most 16 steps, the same edit as INT5's leader (high
-      field bit 0 cleared, nibble set to 15).
+      field bit 0 cleared, nibble set to 15). When the other seven low
+      nibbles are all 15 too, that edit makes the nibble plane all ones, and
+      the nibble-plane rule below steps value 0 once more, to ``0xEE``
+      (``q = +110``).
     * Nibble plane: all eight low nibbles 15 can happen, when this thread's
       eight values all sit at ``q = +7`` against an extremum of the other sign
       in its pair neighbour. Flip bit 0: one code step on value 0 of this
