@@ -30,6 +30,25 @@ from aiter.utility import fp4_utils
 
 block_shape = (128, 128)
 TEST_NUM_ITERS = 100
+# (M, N, K) of the FlyDSL 1-wave correctness checks, each run on plain and
+# preshuffled B. All launch at most 256 workgroups per tile, where the wrapper
+# raises the lookahead of the 16x64 and larger tiles.
+ONE_WAVE_CHECK_SHAPES = (
+    # 56 K steps: every tile runs its runtime K loop, plain B with A scales
+    # loaded four steps at a time.
+    (16, 4096, 7168),
+    # 25 K steps (a last A-scale group of one step) with the K loop on some
+    # tiles and without on the others, several m-blocks, a partial column tile.
+    (64, 4080, 3200),
+    # 2 K steps (no whole A-scale group): non-temporal loads of plain B, a
+    # lookahead that covers all of K.
+    (1, 2048, 256),
+    # 7 K steps: a last A-scale group of three steps, the most loads per step
+    # on plain B, where the 64x32 tile holds one step less in flight.
+    (64, 4096, 896),
+)
+ONE_WAVE_TILES = 7  # 1-wave tiles per B layout
+ONE_WAVE_TOL_ERR_RATIO = 0.001  # share of elements outside rtol = atol = 1e-2
 
 
 @perftest(num_iters=TEST_NUM_ITERS)
@@ -371,6 +390,135 @@ def test_splitk_correctness(m=4, n=2112, k=7168, dtype=dtypes.bf16, splitK=1):
     )
 
 
+def test_1wave_correctness(m, n, k, preshuffle_b, dtype=dtypes.bf16):
+    """Check every FlyDSL 1-wave tile that fits (m, n, k) against the torch reference.
+
+    The benchmark's default (N, K) launches more workgroups than CUs and has 12
+    K steps, so it leaves out what the 1-wave wrapper and kernel do on other
+    shapes: the lookahead chosen by grid size, the runtime K loop over groups of
+    four A scales on plain B, a last group that would pass K, and the
+    non-temporal B loads of short K. The operands are positive, so a K step
+    that is dropped or scaled by another step's scales is outside the tolerance.
+    """
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+        kernel_fits_shape,
+        kernels_list,
+    )
+
+    block_shape_n, block_shape_k = block_shape
+    scale_n = (n + block_shape_n - 1) // block_shape_n
+    scale_k = (k + block_shape_k - 1) // block_shape_k
+    x = (torch.rand((m, k), dtype=dtypes.fp32, device="cuda") / 10).to(dtypes.fp8)
+    weight = (torch.rand((n, k), dtype=dtypes.fp32, device="cuda") / 10).to(dtypes.fp8)
+    x_scale = torch.rand([m, scale_k], dtype=dtypes.fp32, device="cuda")
+    w_scale = torch.rand([scale_n, scale_k], dtype=dtypes.fp32, device="cuda")
+    ref, _ = run_torch(x, weight, x_scale, w_scale, dtype)
+    if preshuffle_b:
+        # The bpreshuffle entry takes B in the (16, 16) layout and the bytes of
+        # the transposed A scale.
+        weight = shuffle_weight(weight, layout=(16, 16))
+        x_scale = x_scale.transpose(0, 1).contiguous().view(*x_scale.shape)
+
+    errs = {}
+    for ki in kernels_list.values():
+        if ki.waves != 1 or ki.preshuffle_b != preshuffle_b:
+            continue
+        if not kernel_fits_shape(ki, m, n, k, get_gfx()):
+            continue
+        out = torch.empty((m, n), dtype=dtype, device="cuda")
+        gemm_a8w8_blockscale_flydsl(
+            x, weight, x_scale, w_scale, out, {"kernelName": ki.name}, preshuffle_b
+        )
+        tile = f"{16 * ki.rt}x{16 * ki.ni}"
+        errs[tile] = checkAllclose(
+            ref, out, msg=f"flydsl 1w {tile} ps{int(preshuffle_b)}"
+        )
+    print(
+        f"test_1wave_correctness(m={m}, n={n}, k={k}, "
+        f"preshuffle_b={preshuffle_b}): {errs}"
+    )
+    assert len(errs) == ONE_WAVE_TILES, f"1-wave tiles checked: {sorted(errs)}"
+    bad = {tile: err for tile, err in errs.items() if err > ONE_WAVE_TOL_ERR_RATIO}
+    assert not bad, f"1-wave mismatch (m={m}, n={n}, k={k}, ps={preshuffle_b}): {bad}"
+
+
+def test_1wave_lookahead_bound():
+    """Check that no 1-wave kernel the wrapper compiles passes the vmcnt counter.
+
+    ``s_waitcnt`` counts at most 63 outstanding loads. For every tile, B layout,
+    K up to 64 steps and both sides of the 256-workgroup rule, count the loads
+    the kernel keeps in flight at the wrapper's lookahead. No GPU launch.
+    """
+    from aiter.ops.flydsl.gemm_a8w8_blockscale import _lookahead_1wave
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+        kernels_list,
+    )
+    from aiter.ops.flydsl.kernels.gemm_a8w8_blockscale_1wave import (
+        VMCNT_MAX,
+        default_lookahead,
+        loads_in_flight,
+    )
+
+    over = {}
+    checked = 0
+    for ki in kernels_list.values():
+        if ki.waves != 1:
+            continue
+        for steps in range(1, 65):
+            for n, n_mb in ((64, 1), (4096, 1), (4096, 64)):
+                k = 128 * steps
+                la = _lookahead_1wave(ki, n_mb, n, k)
+                if la is None:
+                    la = default_lookahead(ki.rt, ki.ni)
+                loads = loads_in_flight(ki.rt, ki.ni, k, ki.preshuffle_b, la)
+                checked += 1
+                if loads > VMCNT_MAX:
+                    over[(ki.name, n, n_mb, k, la)] = loads
+    print(f"test_1wave_lookahead_bound: {checked} kernels, over the counter: {over}")
+    assert checked and not over, f"1-wave loads in flight > {VMCNT_MAX}: {over}"
+
+
+def test_1wave_lookahead_host_cost():
+    """Check that the wrapper counts the loads in flight once per kernel.
+
+    The count walks every K step in Python; the wrapper asks for the lookahead
+    on each call, ahead of the compiled-kernel lookup, so a repeated call must
+    not count again. No GPU launch.
+    """
+    import aiter.ops.flydsl.kernels.gemm_a8w8_blockscale_1wave as kernel_1wave
+    from aiter.ops.flydsl.gemm_a8w8_blockscale import _lookahead_1wave
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+        kernels_list,
+    )
+
+    count = kernel_1wave.loads_in_flight
+    calls = []
+
+    def counting(*args):
+        calls.append(args)
+        return count(*args)
+
+    kernel_1wave.loads_in_flight = counting
+    try:
+        repeated = {}
+        for ki in kernels_list.values():
+            if ki.waves != 1:
+                continue
+            # K past the 64 steps of test_1wave_lookahead_bound, so the first
+            # call here has to count.
+            for k in (128 * 125, 128 * 127):
+                first = _lookahead_1wave(ki, 1, 512, k)
+                seen = len(calls)
+                again = _lookahead_1wave(ki, 1, 512, k)
+                if len(calls) != seen or again != first:
+                    repeated[(ki.name, k)] = (first, again, len(calls) - seen)
+    finally:
+        kernel_1wave.loads_in_flight = count
+    print(f"test_1wave_lookahead_host_cost: {len(calls)} counts, repeated: {repeated}")
+    assert calls, "the wrapper never counted the loads in flight"
+    assert not repeated, f"loads in flight counted again on a repeated call: {repeated}"
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -619,6 +767,16 @@ for splitK in [1, 2]:
 # Two K loops per split for the default CK-Tile tile, the shortest split it runs.
 for m, n, k, splitK in [(8, 256, 512, 1), (8, 256, 1024, 2), (32, 512, 2048, 3)]:
     test_splitk_correctness(m=m, n=n, k=k, splitK=splitK)
+
+# Correctness check: the 1-wave FlyDSL tiles on the shapes the benchmark's
+# default (N, K) does not reach (see test_1wave_correctness).
+if get_gfx() == "gfx950":
+    print("\nRunning FlyDSL 1-wave correctness checks ...")
+    test_1wave_lookahead_bound()
+    test_1wave_lookahead_host_cost()
+    for m, n, k in ONE_WAVE_CHECK_SHAPES:
+        for preshuffle_b in (False, True):
+            test_1wave_correctness(m, n, k, preshuffle_b)
 
 # Save results from benchmarks
 if args.output:

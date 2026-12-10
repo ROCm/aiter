@@ -28,11 +28,9 @@ ONE_WAVE_TILES = ((1, 1), (1, 2), (1, 4), (2, 2), (2, 4), (4, 2), (4, 4), (1, 8)
 # column blocks (narrow N), or where the 8-wave tile cannot run.
 ONE_WAVE_MAX_M = 2048
 ONE_WAVE_MAX_COLUMN_BLOCKS = 4
-# With plain B the 8-wave kernel reads ScaleA in the caller's row-major
-# [M, K/128] layout up to this K: it keeps the workgroup's [256, K/128] scale
-# block in LDS, which has room for it next to the A/B tiles up to K/128 = 26.
-# Above it the launch path passes a [K/128, M] copy.
-SCALE_A_ROW_MAJOR_MAX_K = 3328
+# LDS of a gfx950 workgroup, and one padded 128x128 FP8 A or B tile in it.
+LDS_BYTES = 160 * 1024
+AB_SLOT_BYTES = 16896
 
 
 @dataclass(frozen=True)
@@ -67,13 +65,91 @@ def lds_bytes(K: int) -> int:
     return 8 * 16896 + 2 * 512 * 4
 
 
-def scale_a_row_major(ki: kernelInstance, K: int) -> bool:
+def ab_lds_slots(tile_m: int, tile_n: int) -> int:
+    """A/B tiles the 8-wave kernel keeps in LDS: a ping-pong pair of each
+    128-row A half and 128-column B half (the 192-row tile's bottom A half is
+    64 rows, half a slot), or a ring of four A and four B tiles for the
+    128x128 tile."""
+    if tile_n == TILE_N and tile_m != TILE_M:
+        return 6 if tile_m == 128 else 7
+    return 8
+
+
+def scale_a_block(K: int, tile_m: int) -> tuple[int, int]:
+    """(row stride, size), in dwords, of the LDS block that holds a
+    workgroup's row-major [tile_m, K/128] ScaleA. A wave reads 16 rows' scales
+    per LDS read; a row stride of 2 * odd dwords puts them in 16 different
+    banks. The block is filled by whole 512-dword loads (one dword per lane),
+    so it is rounded up to them."""
+    stride = K // 128
+    if stride % 4 == 0:
+        stride += 2
+    return stride, (tile_m * stride + 511) // 512 * 512
+
+
+def scale_a_block_fits(K: int, tile_m: int, tile_n: int) -> bool:
+    """Whether the ScaleA block fits a workgroup's LDS next to its A/B tiles."""
+    return (
+        ab_lds_slots(tile_m, tile_n) * AB_SLOT_BYTES + scale_a_block(K, tile_m)[1] * 4
+        <= LDS_BYTES
+    )
+
+
+def scale_a_window() -> tuple[int, int, int]:
+    """(K tiles, row stride, size), the last two in dwords, of one of the two
+    LDS windows in which the 128x128 tile keeps a workgroup's row-major
+    ScaleA when the whole block does not fit: [128 rows, K tiles of the
+    window], the largest pair that fits next to the A/B slots. The stride
+    follows the bank rule of scale_a_block. While the K loop reads one window
+    it refills the other with 512-dword loads (one dword per lane) that each
+    start at a row, the last one at the row that makes it end with the tile's
+    last row: two loads per loop iteration of four K tiles. The window is a
+    power of two K tiles: the K loop turns a K tile into (window, column)
+    with a shift and a mask (a division there measured 7 % slower)."""
+    budget = (LDS_BYTES - ab_lds_slots(128, 128) * AB_SLOT_BYTES) // 4
+    best = None
+    for tiles in (4, 8, 16, 32, 64):
+        stride = tiles + 2
+        rows = 512 // stride
+        size = (128 - rows) * stride + 512
+        loads = -(-(128 - rows) // rows) + 1
+        if rows < 128 and 2 * size <= budget and loads <= tiles // 2:
+            best = tiles, stride, size
+    return best
+
+
+def _scale_a_block_max_k(tile_m: int, tile_n: int) -> int:
+    # The block grows with K, so the largest K that fits bounds every K of the
+    # kernel (a multiple of 256).
+    K = 256
+    while scale_a_block_fits(K + 256, tile_m, tile_n):
+        K += 256
+    return K
+
+
+# With plain B the 8-wave kernel reads ScaleA in the caller's row-major
+# [M, K/128] layout while the workgroup's [tile rows, K/128] scale block fits
+# LDS next to the tile's A/B slots; this is the largest such K of each tile
+# (256x256: 3328, 192x256: 7424, 128x256: 15104, 128x128: 6912). Above it the
+# 128x128 tile keeps two windows of the block in LDS (scale_a_window) and the
+# launch path passes the other tiles a [K/128, M] copy.
+SCALE_A_ROW_MAJOR_MAX_K = {
+    tile: _scale_a_block_max_k(*tile)
+    for tile in ((TILE_M, TILE_N), (192, TILE_N), (128, TILE_N), (128, 128))
+}
+
+
+def scale_a_row_major(
+    ki: kernelInstance, K: int, tile_m: int = TILE_M, tile_n: int = TILE_N
+) -> bool:
     """Whether the kernel of ``ki`` reads ScaleA as row-major [M, K/128]. The
-    answer depends on the compile key (kernel, K) only. The 8-wave kernel runs
-    on gfx950 only (``kernel_fits_shape``)."""
+    answer depends on the compile key (kernel, K, 8-wave tile) only. The
+    8-wave kernel runs on gfx950 only (``kernel_fits_shape``)."""
     if ki.waves == 1:
         return not ki.preshuffle_b
-    return not ki.preshuffle_b and K <= SCALE_A_ROW_MAJOR_MAX_K
+    return not ki.preshuffle_b and (
+        K <= SCALE_A_ROW_MAJOR_MAX_K[tile_m, tile_n] or (tile_m, tile_n) == (128, 128)
+    )
 
 
 def one_wave_fits_shape(ki: kernelInstance, M: int, N: int, K: int, gfx: str) -> bool:
@@ -95,7 +171,7 @@ def kernel_fits_shape(ki: kernelInstance, M: int, N: int, K: int, gfx: str) -> b
         return False
     if N % (16 if ki.preshuffle_b else 8):
         return False
-    if lds_bytes(K) > 160 * 1024:
+    if lds_bytes(K) > LDS_BYTES:
         return False
     # A/B/C bases are rebased in i64 per WG. Only local descriptor-relative
     # spans must fit signed i32, including the two speculative K prefetches.

@@ -20,9 +20,15 @@ read zeros through the buffer bound and their stores fall outside the output's b
 at the store.
 
 ScaleA is read in the layout the caller holds: ``[M, K / 128]`` row-major with plain B, ``[K / 128, M]`` (the bytes
-of the transposed scale) with preshuffled B. ScaleB is ``[ceil(N / 128), K / 128]``. No load is non-temporal:
-measured on MI355X that is neutral for a 15 MB weight and 18% slower for a 51 MB one at M <= 16.
+of the transposed scale) with preshuffled B. ScaleB is ``[ceil(N / 128), K / 128]``.
+
+Row-major ScaleA costs one cache line per row for every load, as much as an operand load, and a row's scales of four
+consecutive steps are 16 contiguous bytes: every tile reads them with one 4-dword load per row tile and 4 steps
+(``SA4``), each step taking its element at trace time. The steps of a last group that would pass K keep the
+per-step load (a 4-dword load past the end of the scale buffer reads zeros for the last row).
 """
+
+import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -33,10 +39,13 @@ from flydsl.expr.typing import Vector as Vec
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 
+# Non-temporal B loads (a one-m-block GEMM reads every weight byte once)
+W_CACHE_MOD = 2
 # VGPRs held at once before the register allocator starts parking 8-VGPR operands (see qkv_chain_cooperative.py)
 VGPR_BUDGET = 192
 PD = 4  # MFMAs between a product and its four FMAs (the 8-wave kernel's distance: no hazard nops)
 LA_MAX = 8
+VMCNT_MAX = 63  # the vmcnt field of s_waitcnt is 6 bits
 
 
 def scale_groups(NI: int) -> int:
@@ -56,11 +65,25 @@ def default_lookahead(RT: int, NI: int) -> int:
     return max(1, min(LA_MAX, free // slot_vgprs(RT, NI) - 1))
 
 
-def kernel_name(RT, NI, LA, N, K, preshuffle_b, out_bf16):
+def loads_in_flight(RT: int, NI: int, K: int, preshuffle_b: bool, LA: int) -> int:
+    """Most buffer loads outstanding at once: step ``s + LA`` is issued before the wait for step ``s``, so the loads
+    of ``LA + 1`` consecutive steps. A step is two loads per operand and one per ScaleB group, plus its ScaleA: one
+    load per row tile on every step (preshuffled B, or a last 4-step group that would pass K), else on the first
+    step of each 4-step group. ``s_waitcnt`` counts at most ``VMCNT_MAX`` of them."""
+    SW = K // 128
+    per_step = []
+    for t in range(SW):
+        whole_group = not preshuffle_b and t - t % 4 + 4 <= SW
+        scale_a = RT if not whole_group or t % 4 == 0 else 0
+        per_step.append(2 * (RT + NI) + scale_groups(NI) + scale_a)
+    return max(sum(per_step[s : s + LA + 1]) for s in range(SW))
+
+
+def kernel_name(RT, NI, LA, N, K, preshuffle_b, out_bf16, w_nt=False):
     tile = f"1w_{16 * RT}x{16 * NI}_la{LA}_n{N}_k{K}"
     scale = f"ps{int(preshuffle_b)}_sa{'km' if preshuffle_b else 'mk'}"
     out = "bf16" if out_bf16 else "f16"
-    return f"gemm_a8w8_blockscale_{tile}_{scale}_{out}"
+    return f"gemm_a8w8_blockscale_{tile}_{scale}_{out}" + ("_nt" if w_nt else "")
 
 
 def compile_gemm_fp8_1wave(
@@ -71,6 +94,7 @@ def compile_gemm_fp8_1wave(
     K: int,
     preshuffle_b: bool,
     out_bf16: bool = True,
+    w_nt: bool = False,
     LA: int | None = None,
 ):
     """Launcher of the ``16 RT x 16 NI`` tile for one (N, K). Grid = ``ceil(N / (16 NI)) x ceil(M / (16 RT))``
@@ -91,11 +115,13 @@ def compile_gemm_fp8_1wave(
     SG = scale_groups(NI)
     TILES = RT * NI
     U = LA + 1  # slots of the ring
+    SA4 = not preshuffle_b
     NBG = ceildiv(N, 16 * NI)
     n_tail = N % (16 * NI) != 0
     # B: bytes between two steps, and between the two 64-K halves of a step
     w_step, w_half = (2048, 1024) if preshuffle_b else (128, 64)
-    name = kernel_name(RT, NI, LA, N, K, preshuffle_b, out_bf16)
+    w_kw = {"cache_modifier": W_CACHE_MOD} if w_nt else {}
+    name = kernel_name(RT, NI, LA, N, K, preshuffle_b, out_bf16, w_nt)
 
     @flyc.kernel(name=name, known_block_size=[64, 1, 1])
     def kernel(
@@ -152,15 +178,20 @@ def compile_gemm_fp8_1wave(
             sa_step = 4
         sw_dw = [(n16[g if SG > 1 else 0] // 8) * KB for g in range_constexpr(SG)]
 
-        def load_pair(rsrc, dw, off, half):
+        def load_pair(rsrc, dw, off, half, kw):
             h0 = Vec(
                 buffer_ops.buffer_load(
-                    rsrc, dw, vec_width=4, dtype=fx.Int32, soffset_bytes=off
+                    rsrc, dw, vec_width=4, dtype=fx.Int32, soffset_bytes=off, **kw
                 )
             )
             h1 = Vec(
                 buffer_ops.buffer_load(
-                    rsrc, dw, vec_width=4, dtype=fx.Int32, soffset_bytes=off + half
+                    rsrc,
+                    dw,
+                    vec_width=4,
+                    dtype=fx.Int32,
+                    soffset_bytes=off + half,
+                    **kw,
                 )
             )
             return Vec.from_elements(
@@ -174,22 +205,47 @@ def compile_gemm_fp8_1wave(
                 )
             )
 
-        def load_step(s):
+        def load_scale4(rsrc, dw, off):
+            return Vec(
+                buffer_ops.buffer_load(
+                    rsrc, dw, vec_width=4, dtype=fx.Float32, soffset_bytes=off
+                )
+            )
+
+        def in_sa4(t):
+            """Step ``t`` takes ScaleA from its 4-step group's load: the whole group is inside K."""
+            return SA4 and t - t % 4 + 4 <= SW
+
+        def load_step(s, t=0, bat=None):
             """Operands and scales of step ``s`` (a trace-time int or an i32): NI B operands, RT A operands, RT A
-            scales, SG B scales."""
+            scales, SG B scales. ``t`` is the trace-time part of ``s`` (``s - t`` is a multiple of 4): a step of a
+            ScaleA group has no A scales of its own, and the group's first step loads them into ``bat[t]``.
+            """
             w = [
-                load_pair(w_rsrc, w_dw[ni], s * w_step, w_half)
+                load_pair(w_rsrc, w_dw[ni], s * w_step, w_half, w_kw)
                 for ni in range_constexpr(NI)
             ]
-            a = [load_pair(a_rsrc, a_dw[rt], s * 128, 64) for rt in range_constexpr(RT)]
-            sa = [
-                load_scale(sa_rsrc, sa_dw[rt], s * sa_step)
+            a = [
+                load_pair(a_rsrc, a_dw[rt], s * 128, 64, {})
                 for rt in range_constexpr(RT)
             ]
+            if const_expr(in_sa4(t)):
+                sa = []
+                if const_expr(t % 4 == 0):
+                    bat[t] = [
+                        load_scale4(sa_rsrc, sa_dw[rt], s * 4)
+                        for rt in range_constexpr(RT)
+                    ]
+            else:
+                sa = [
+                    load_scale(sa_rsrc, sa_dw[rt], s * sa_step)
+                    for rt in range_constexpr(RT)
+                ]
             sw = [load_scale(sw_rsrc, sw_dw[g], s * 4) for g in range_constexpr(SG)]
             return w + a + sa + sw
 
-        SLOT = NI + 2 * RT + SG  # values of a slot
+        # values of a slot inside the runtime loop (every ScaleA group there is whole)
+        SLOT = NI + RT + (0 if SA4 else RT) + SG
 
         def retire(acc, fifo):
             """C += P * scale for the oldest pending product."""
@@ -199,9 +255,13 @@ def compile_gemm_fp8_1wave(
                 [fx.fma(pv[e], sc, cv[e]) for e in range(4)], fx.Float32
             )
 
-        def compute_step(slot, acc, fifo):
+        def compute_step(slot, acc, fifo, t=0, bat=None):
             w, a = slot[:NI], slot[NI : NI + RT]
-            sa, sw = slot[NI + RT : NI + 2 * RT], slot[NI + 2 * RT :]
+            if const_expr(in_sa4(t)):
+                sa = [bat[t - t % 4][rt][t % 4] for rt in range_constexpr(RT)]
+                sw = slot[NI + RT :]
+            else:
+                sa, sw = slot[NI + RT : NI + 2 * RT], slot[NI + 2 * RT :]
             for rt in range_constexpr(RT):
                 sc = [sa[rt] * sw[g] for g in range_constexpr(SG)]
                 # sched_barrier fences keep "four FMAs, one MFMA": the FMAs of the product issued PD MFMAs ago run
@@ -239,18 +299,25 @@ def compile_gemm_fp8_1wave(
             for i in range_constexpr(PD)
         ]
         slots = [None] * U
+        bat = {}  # ScaleA of a 4-step group, by the group's first step
         for s in range_constexpr(min(LA, SW)):
-            slots[s] = load_step(s)
+            slots[s] = load_step(s, s, bat)
             # keep the prologue loads in issue order (step 0 first): without the fence the scheduler issues step 0
             # last, and the wait before the first MFMAs of every ring trip then drains all the lookahead loads.
-            # With LA == 1 there is one prologue step and the waits are already exact: no fence, same code as before
-            if const_expr(LA >= 2):
+            # With LA == 1 there is one prologue step and the waits are already exact: no fence, same code as before.
+            # The 16-row tiles on preshuffled B with several m-blocks (w_nt off) also keep the unfenced code: fenced,
+            # they lose on cold B.
+            if const_expr(LA >= 2 and (not preshuffle_b or w_nt or RT >= 2)):
                 rocdl.sched_barrier(0)
 
-        def pack(acc, fifo, slots):
+        def pack(acc, fifo, slots, bat, t0):
             flat = list(acc) + [f[0] for f in fifo] + [f[1] for f in fifo]
             for sl in slots[:LA]:
                 flat += sl
+            if const_expr(SA4):
+                # the ScaleA groups of the steps in flight at a trip boundary, t0 .. t0 + LA - 1
+                for t in range_constexpr(t0, t0 + LA, 4):
+                    flat += bat[t]
             return [fx.as_ir_value(v) for v in flat]
 
         def unpack(st):
@@ -272,26 +339,43 @@ def compile_gemm_fp8_1wave(
                     + [fx.Float32(v) for v in vals[NI + RT :]]
                 )
                 o += SLOT
-            return acc, fifo, slots + [None]
+            bat = {}
+            if const_expr(SA4):
+                for t in range_constexpr(0, LA, 4):
+                    bat[t] = [Vec(v) for v in st[o : o + RT]]
+                    o += RT
+            return acc, fifo, slots + [None], bat
 
-        # runtime loop over whole rings while every refill is inside K: trip c refills steps c U + LA .. c U + LA + U - 1
-        LOOP = (SW - LA) // U
+        # runtime loop over trips of UL steps (whole rings) while every refill is inside K: trip c refills steps
+        # c UL + LA .. c UL + LA + UL - 1. With ScaleA groups a trip is also whole groups, every group it loads is
+        # inside K, and it is long enough (UL > LA + 3) that a group carried in is dead before the group carried out
+        # in its place is loaded: no register copies at the back edge
+        if const_expr(SA4):
+            UL = math.lcm(U, 4)
+            UL *= ceildiv(LA + 4, UL)
+            LOOP = (SW - 4 * ceildiv(LA, 4)) // UL
+        else:
+            UL = U
+            LOOP = (SW - LA) // U
         if const_expr(LOOP < 2):
             LOOP = 0
         if const_expr(LOOP):
-            init = [fx.as_ir_value(fx.Int32(0))] + pack(acc, fifo, slots)
+            init = [fx.as_ir_value(fx.Int32(0))] + pack(acc, fifo, slots, bat, 0)
             for _i, st in range(0, LOOP, 1, init=init):
                 base = fx.Int32(st[0])
-                acc, fifo, slots = unpack(st[1:])
-                for j in range_constexpr(U):
-                    slots[(j + LA) % U] = load_step(base + (j + LA))
-                    compute_step(slots[j], acc, fifo)
-                results = yield [fx.as_ir_value(base + U)] + pack(acc, fifo, slots)
-            acc, fifo, slots = unpack(results[1:])
-        for s in range_constexpr(LOOP * U, SW):
+                acc, fifo, slots, bat = unpack(st[1:])
+                for j in range_constexpr(UL):
+                    slots[(j + LA) % U] = load_step(base + (j + LA), j + LA, bat)
+                    compute_step(slots[j % U], acc, fifo, j, bat)
+                results = yield [fx.as_ir_value(base + UL)] + pack(
+                    acc, fifo, slots, bat, UL
+                )
+            acc, fifo, slots, bat = unpack(results[1:])
+            bat = {t + LOOP * UL: v for t, v in bat.items()}
+        for s in range_constexpr(LOOP * UL, SW):
             if const_expr(s + LA < SW):
-                slots[(s + LA) % U] = load_step(s + LA)
-            compute_step(slots[s % U], acc, fifo)
+                slots[(s + LA) % U] = load_step(s + LA, s + LA, bat)
+            compute_step(slots[s % U], acc, fifo, s, bat)
         for _ in range_constexpr(PD):
             retire(acc, fifo)
 
