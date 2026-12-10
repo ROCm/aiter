@@ -71,6 +71,12 @@ does not have). The reference runs the Kimi-K3 absorb batched GEMMs in BF16.
 | `Dim1`  | int | First dimension (i.e. hidden_size). |
 | `Dim2`  | int | Second dimension (i.e. moe_intermediate_size*2). |
 | `TopK`  | int | Number of experts per token (top-k). |
+| `swiglu_limit` | float | Optional. `moe_op_gemm_a4w4` and `moe_op_gemm_a8w4` only. Run the DeepSeek-V4 SwiGLU in the first GEMM: `silu(clamp(gate, max=L)) * clamp(up, -L, L)`, with no residual. It is 10.0 for DeepSeek-V4. The default keeps the bench defaults. |
+| `act_dtype` | string | Optional. `moe_op_gemm_a8w4` only. Activation format: `"fp8"` (static per-tensor scale, the default) or `"mx8"` (MXFP8, one E8M0 scale for each 32 values). DeepSeek-V4 uses `"mx8"`. |
+
+The clamp limit has almost no effect on the run time. `act_dtype` changes the
+kernel path. `moe_op_gemm_a4w4` has no `act_dtype`: its activations are always
+MXFP4.
 
 The tool skips a `moe_op_gemm_a4w4` or `moe_op_gemm_a8w4` shape that needs
 more device memory than the GPU has. Use a larger `--TP` for such shapes.

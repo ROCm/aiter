@@ -449,6 +449,8 @@ _MOE_TOTAL_RE = re.compile(
 # projection. Measured on a 288 GiB gfx950: Kimi-K2 Thinking fits.
 # DeepSeek-V4-Pro and Kimi-K3 at TP=1 do not.
 MOE_FP32_INIT_KERNELS = ("moe_op_gemm_a4w4", "moe_op_gemm_a8w4")
+# The MoE benches that take --swiglu-limit (the DeepSeek-V4 SwiGLU clamp).
+MOE_SWIGLU_LIMIT_KERNELS = ("moe_op_gemm_a4w4", "moe_op_gemm_a8w4")
 MOE_BENCH_BYTES_PER_WEIGHT = 20
 
 
@@ -480,7 +482,13 @@ class MoeKernelHandler(KernelHandler):
         dim1 = shape["Dim1"]
         dim2 = shape["Dim2"]
         topk = shape["TopK"]
-        return f"--M {M} --shape {dim1} {dim2} --experts {E} {topk}"
+        args = f"--M {M} --shape {dim1} {dim2} --experts {E} {topk}"
+        # Only the a8w4 bench has an activation format flag.
+        if "act_dtype" in shape and self._kernel == "moe_op_gemm_a8w4":
+            args += f" --act-dtype {shape['act_dtype']}"
+        if "swiglu_limit" in shape and self._kernel in MOE_SWIGLU_LIMIT_KERNELS:
+            args += f" --swiglu-limit {shape['swiglu_limit']}"
+        return args
 
     def parse_stdout(self, stdout: str) -> float:
         matches = list(_MOE_TOTAL_RE.finditer(stdout))
@@ -501,7 +509,7 @@ class MoeKernelHandler(KernelHandler):
 
     def build_result_row(self, bench_result: float | str) -> ResultRow:
         shape = self._shape
-        return {
+        row: ResultRow = {
             "Model": self._model,
             "Kernel": self._kernel,
             "batch_size": None,
@@ -511,8 +519,14 @@ class MoeKernelHandler(KernelHandler):
             "moe_dim1": shape["Dim1"],
             "moe_dim2": shape["Dim2"],
             "topk": shape["TopK"],
-            self._metric: bench_result,
         }
+        # Keep the variant in the row. It selects a different kernel path.
+        if "act_dtype" in shape and self._kernel == "moe_op_gemm_a8w4":
+            row["act_dtype"] = shape["act_dtype"]
+        if "swiglu_limit" in shape and self._kernel in MOE_SWIGLU_LIMIT_KERNELS:
+            row["swiglu_limit"] = shape["swiglu_limit"]
+        row[self._metric] = bench_result
+        return row
 
 
 class RmsnormKernelHandler(KernelHandler):

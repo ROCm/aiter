@@ -477,6 +477,17 @@ _POOL_FIELDS = [
 ]
 
 
+def _swiglu_kwargs(swiglu_limit):
+    """Arguments of moe_gemm_a4w4 for the SwiGLU of layer 1.
+
+    None keeps the wrapper defaults. A limit runs the DeepSeek-V4 SwiGLU:
+    silu(clamp(gate, max=limit)) * clamp(up, -limit, limit), with no residual.
+    """
+    if swiglu_limit is None:
+        return {}
+    return {"alpha": 1.0, "limit": swiglu_limit, "swiglu_add_residual": False}
+
+
 def _generate_pool_inputs(
     batch,
     dim1,
@@ -495,6 +506,7 @@ def _generate_pool_inputs(
     mori,
     rank,
     dev,
+    swiglu_limit=None,
 ):
     """One full weight-init draw: weights, routing, and the layer-1 output
     layer 2 reads. Regenerated per pool entry, so replaying through the pool
@@ -599,6 +611,7 @@ def _generate_pool_inputs(
             apply_swiglu=True,
             out_mx_quant=fused_quant,
             backend=backend,
+            **_swiglu_kwargs(swiglu_limit),
         )
 
     # layer 2 reads layer 1's output; get it once here, outside the timed
@@ -636,7 +649,7 @@ def _generate_pool_inputs(
     )
 
 
-def _layer1_fn(preshuffle, fused_quant, backend):
+def _layer1_fn(preshuffle, fused_quant, backend, swiglu_limit=None):
     def _fn(x1, w1, x1_scale, w1_scale, b1, rdata, gather_indx, swizzle_mx_scale1, **_):
         return moe_gemm_a4w4(
             x1,
@@ -651,6 +664,7 @@ def _layer1_fn(preshuffle, fused_quant, backend):
             apply_swiglu=True,
             out_mx_quant=fused_quant,
             backend=backend,
+            **_swiglu_kwargs(swiglu_limit),
         )
 
     return _fn
@@ -730,6 +744,7 @@ def bench_mlp(
     fused_quant=False,
     ep=1,
     mori=None,
+    swiglu_limit=None,
 ):
     # mori is the --multi-gpu bundle from init_mori_combine (None = single rank)
     rank = 0 if mori is None else mori.rank
@@ -805,6 +820,7 @@ def bench_mlp(
         mori,
         rank,
         dev,
+        swiglu_limit,
     )
 
     rot_bufs = bencher.build_pool(
@@ -812,7 +828,7 @@ def bench_mlp(
         [_POOL_FIELDS],
     )
 
-    layer1_fn = _layer1_fn(preshuffle, fused_quant, backend)
+    layer1_fn = _layer1_fn(preshuffle, fused_quant, backend, swiglu_limit)
     layer2_fn = _layer2_fn(preshuffle, backend)
 
     combine_fn = None
@@ -924,6 +940,7 @@ def roofline_mlp(
     fused_quant=False,
     ep=1,
     mori=None,
+    swiglu_limit=None,
     name="",
 ):
     # Put all outputs under logs/<name>/ and write a CSV file (not a directory-as-stem).
@@ -942,6 +959,8 @@ def roofline_mlp(
         stem += "-balanced"
     if fused_quant:
         stem += "-fusedquant"
+    if swiglu_limit is not None:
+        stem += f"-swiglulimit={swiglu_limit:g}"
     if ep > 1:
         stem += f"-ep{ep}"
     if mori is not None:
@@ -974,6 +993,7 @@ def roofline_mlp(
         fused_quant=fused_quant,
         ep=ep,
         mori=mori,
+        swiglu_limit=swiglu_limit,
         bench_fn=bench_mlp,  # function to benchmark
         intensity_proxy_name="batch",  # intensity proxy name
         intensity_proxy_values=batch_sizes,  # intensity proxy values to sweep
@@ -1097,6 +1117,14 @@ def parse_args(args: list[str] | None = None):
         "alone. combine needs --multi-gpu. Default: all of them.",
     )
     parser.add_argument(
+        "--swiglu-limit",
+        type=float,
+        default=None,
+        help="Run the DeepSeek-V4 SwiGLU in layer 1: silu(clamp(gate, max=L)) * "
+        "clamp(up, -L, L), with alpha 1 and no residual. Default: unset, i.e. "
+        "the moe_gemm_a4w4 defaults.",
+    )
+    parser.add_argument(
         "--num-weight-inits",
         type=int,
         default=1,
@@ -1210,6 +1238,7 @@ def main(args: list[str] | None = None) -> None:
         fused_quant=parsed_args.fused_quant,
         ep=parsed_args.ep,
         mori=mori,
+        swiglu_limit=parsed_args.swiglu_limit,
         # dedupe, keeping the canonical report order rather than argv order
         layers=tuple(n for n in all_layers if n in layers),
         num_weight_inits=parsed_args.num_weight_inits,

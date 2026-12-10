@@ -537,6 +537,7 @@ def bench_mlp(
     routed_experts,
     layers=LAYERS,
     num_weight_inits=1,
+    swiglu_limit=None,
 ):
     assert dim2 % TP == 0, f"{dim2=}, {TP=}, dim2 must be divisible by TP"
     assert x_dtype in ACT_DTYPES, f"{x_dtype=} must be one of {ACT_DTYPES}"
@@ -563,7 +564,10 @@ def bench_mlp(
     assert layers, "at least one layer must be selected"
     assert set(layers) <= set(LAYERS), f"unknown layer(s) in {layers=}"
 
-    if activation == "silu":
+    if swiglu_limit is not None:
+        # DeepSeek-V4 SwiGLU: silu(clamp(gate, max=L)) * clamp(up, -L, L).
+        alpha, limit, swiglu_add_residual = 1.0, swiglu_limit, False
+    elif activation == "silu":
         alpha, limit, swiglu_add_residual = 1.0, None, False
     else:
         alpha, limit, swiglu_add_residual = 1.7, 7.0, True
@@ -705,6 +709,7 @@ def roofline_mlp(
     routed_experts,
     layers=LAYERS,
     num_weight_inits=1,
+    swiglu_limit=None,
     name="",
 ):
     # Put all outputs under logs/<name>/ and write a CSV file (not a directory-as-stem).
@@ -719,6 +724,8 @@ def roofline_mlp(
     )
     if routed_experts is not None:
         stem += f"-routed={routed_experts}"
+    if swiglu_limit is not None:
+        stem += f"-swiglulimit={swiglu_limit:g}"
     stem += f"-{backend_name(backend)}"
     if preshuffle:
         stem += "-preshuffled"
@@ -743,6 +750,7 @@ def roofline_mlp(
         routed_experts,  # fixed args
         layers,
         num_weight_inits,
+        swiglu_limit=swiglu_limit,  # forwarded to bench_mlp via **kwargs
         bench_fn=bench_mlp,  # function to benchmark
         intensity_proxy_name="batch",  # intensity proxy name
         intensity_proxy_values=batch_sizes,  # intensity proxy values to sweep
@@ -811,6 +819,14 @@ def parse_args(args: list[str] | None = None):
         choices=["silu", "swiglu"],
         default="silu",
         help="Activation function applied to MOE layer 1 (default: silu).",
+    )
+    parser.add_argument(
+        "--swiglu-limit",
+        type=float,
+        default=None,
+        help="Run the DeepSeek-V4 SwiGLU in layer 1: silu(clamp(gate, max=L)) * "
+        "clamp(up, -L, L), with alpha 1 and no residual. It overrides "
+        "--activation. Default: unset, i.e. the --activation setting.",
     )
     parser.add_argument(
         "--routed-experts",
@@ -885,6 +901,7 @@ def main(args: list[str] | None = None) -> None:
         # dedupe, keeping the canonical report order rather than argv order
         layers=tuple(n for n in LAYERS if n in parsed_args.layers),
         num_weight_inits=parsed_args.num_weight_inits,
+        swiglu_limit=parsed_args.swiglu_limit,
         name="moe_gemm_a8w4",
     )
 
