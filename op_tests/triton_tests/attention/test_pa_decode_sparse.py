@@ -248,6 +248,27 @@ def _reduce_partials_torch(
     return out
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("kv_splits", [1, 4])
+def test_pa_decode_sparse_orthogonal_query(dtype, kv_splits):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if arch_info.get_arch() in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("exercises the Triton flat-pool kernel")
+
+    # Each pair cancels exactly. With one valid key and sink logit zero,
+    # the expected attention weight is exactly one half.
+    q = torch.tensor([3, 5], device="cuda", dtype=dtype).repeat(1, 8, 32)
+    kv = torch.tensor([5, -3], device="cuda", dtype=dtype).repeat(1, 32)
+    ids = torch.tensor([-1, 0], device="cuda", dtype=torch.int32)
+    ptr = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
+    sink = torch.zeros(8, device="cuda", dtype=torch.float32)
+    out = pa_decode_sparse(
+        q, kv, ids, ptr, sink, 0.125, block_h=16, kv_splits=kv_splits
+    )
+    torch.testing.assert_close(out, (0.5 * kv).expand_as(q), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("T", [1, 64, 256, 2437])
 @pytest.mark.parametrize("H", [16, 32, 64, 128])
 @pytest.mark.parametrize("D", [512])
