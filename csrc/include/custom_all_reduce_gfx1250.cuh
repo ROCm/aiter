@@ -2037,6 +2037,9 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
             const float dot = lamport_wave_sum(lane < waves ? partial[2 + 2 * r][lane] : 0.f);
             const float sq  = lamport_wave_sum(lane < waves ? partial[3 + 2 * r][lane] : 0.f);
             lb[r]           = dot * rsqrtf(sq * inv_h + eps);
+            // the same in every lane: SGPRs past 4 GPUs, where the VGPRs run out
+            if constexpr(ngpus > 4)
+                lb[r] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, lb[r])));
             m_b             = r == 0 ? lb[r] : fmaxf(m_b, lb[r]);
         }
     }
@@ -2104,19 +2107,38 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
 #pragma unroll
         for(int j = 0; j < pack_size; ++j)
             acc[j] = 0.f;
+        if constexpr(ngpus > 4)
+        {
+            // one copy with selects: a copy a rank spills past 4 GPUs
 #pragma unroll
-        for(int rr = 0; rr < ngpus; ++rr)
-            if(rr == rank)
+            for(int g = 0; g < ngpus; ++g)
             {
+                const int at = (g - rank - 1 + ngpus) % ngpus;
+                P v          = local[k].data;
 #pragma unroll
-                for(int g = 0; g < ngpus; ++g)
-                {
-                    const P v = g == rr ? local[k].data : scratch[k][(g - rr - 1 + ngpus) % ngpus].data;
+                for(int i = 0; i < ngpus - 1; ++i)
+                    v = at == i ? scratch[k][i].data : v;
 #pragma unroll
-                    for(int j = 0; j < pack_size; ++j)
-                        acc[j] += (float)__builtin_bit_cast(FP, v)[j];
-                }
+                for(int j = 0; j < pack_size; ++j)
+                    acc[j] += (float)__builtin_bit_cast(FP, v)[j];
             }
+        }
+        else
+        {
+#pragma unroll
+            for(int rr = 0; rr < ngpus; ++rr)
+                if(rr == rank)
+                {
+#pragma unroll
+                    for(int g = 0; g < ngpus; ++g)
+                    {
+                        const P v = g == rr ? local[k].data : scratch[k][(g - rr - 1 + ngpus) % ngpus].data;
+#pragma unroll
+                        for(int j = 0; j < pack_size; ++j)
+                            acc[j] += (float)__builtin_bit_cast(FP, v)[j];
+                    }
+                }
+        }
         P d, p;
 #pragma unroll
         for(int j = 0; j < pack_size; ++j)
@@ -2178,6 +2200,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_attn_res_gfx1250(
             if(r >= nb)
                 break;
             e_b[r] = e_b[r] * rden;
+            if constexpr(ngpus > 4)
+                e_b[r] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, e_b[r])));
         }
     }
 
