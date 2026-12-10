@@ -66,6 +66,10 @@ K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 # clamp.
 R1_FUSED_LAYOUT = (8, R1_MODEL_DIM, R1_INTER_DIM, 8 * R1_EXPERTS_PER_RANK, 8)
 R1_EP8_LAYOUT = (8, R1_EXPERTS_PER_RANK, R1_MODEL_DIM, R1_INTER_DIM)
+# Kimi-K3: 896 experts (112 per rank at EP8), top-16, 3584x3072, SiTUv2 without a SwiGLU clamp.
+K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
+K3_FUSED_LAYOUT = (8, K3_MODEL_DIM, K3_INTER_DIM, 8 * KIMI_K3_EXPERTS_PER_RANK, 16)
+K3_EP8_LAYOUT = (8, KIMI_K3_EXPERTS_PER_RANK, K3_MODEL_DIM, K3_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
 # EP8 / EP4 Muse Spark: 256 experts, top-8, 4096x4096, unclamped SiLU (large-input kernel only).
@@ -141,6 +145,7 @@ FUSED_LAYOUTS = frozenset(
             V41_FLASH_DRAFT_TOPK,
         ),
         M31_FUSED_LAYOUT,
+        K3_FUSED_LAYOUT,
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
@@ -167,7 +172,6 @@ LARGE_M_FP8_OPT_IN_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT})
 # same), so it is opt-in there (LARGE_M_FP8_OPT_IN_LAYOUTS): only under combine_wire="fp8" do the EP8 draft's A4W4
 # calls above 1024 rows a rank (capacities from 2048) take it, with FP8 rows.
 BF16_RETURN_LAYOUTS = V41_FLASH_DRAFT_LAYOUTS
-K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 # EPLB redundant-expert profiles (r32 / r64) share V4-Pro's shape and FP4
 # prelude but have no per-bucket tuner of their own.
 V4_EPLB_EXPERTS_PER_RANKS = (52, 56)
@@ -249,20 +253,21 @@ LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
 # listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7;
 # EP8 DeepSeek-R1 / V3 SiLU without a clamp, A4W4 (R1) and A8W4 (V3); EP8 / EP4 Muse Spark SiLU without a
-# clamp, A4W4 only.
+# clamp, A4W4 only; EP8 Kimi-K3 SiTUv2 without a clamp.
 _FUSED_SWIGLU_LIMITS = {
     K26_FUSED_LAYOUT: 0.0,
     M31_FUSED_LAYOUT: 7.0,
     R1_FUSED_LAYOUT: 0.0,
     MUSE_SPARK_FUSED_LAYOUT: 0.0,
     MUSE_SPARK_EP4_FUSED_LAYOUT: 0.0,
+    K3_FUSED_LAYOUT: 0.0,
 }
 _FUSED_LAYOUT_QUANTS = {
     K26_FUSED_LAYOUT: ("a8w4",),
     MUSE_SPARK_FUSED_LAYOUT: ("a4w4",),
     MUSE_SPARK_EP4_FUSED_LAYOUT: ("a4w4",),
 }
-_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
+_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai", K3_FUSED_LAYOUT: "situv2"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -2372,13 +2377,15 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 
 def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
     """EP8 hidden-7168 large-input kernel: Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) with 48 experts per rank,
-    DeepSeek-R1 / V3 (top-8) with 32.
+    DeepSeek-R1 / V3 (top-8) with 32; EP8 Kimi-K3 (112 experts per rank, hidden 3584, top-16) builds on it too
+    (_tune_kimi_k3_ep8_large).
 
     K2.6, R1 / V3 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8 V4.1-Flash tune's
     plus 32-row GEMM1 short tails, the EP4 V4.1-Flash large-input xcd_n schedule (16-row GEMM1 tail folds; xcd_n with
     ordered_rows, which only gain together; early GEMM2 CTAs by XCD), the EP8 V4.1-Flash prefill set but its mixed
     GEMM2 units, and 128-row GEMM2 units only (unit128 1). Their claims walk m-tiles, so skip_pad's class bytes fit
-    the top-8 routes (K2.6, R1 / V3) at MTPR 32768 too.
+    the top-8 routes (K2.6, R1 / V3) at MTPR 32768 too (not K3's top-16 ones: _tune_kimi_k3_ep8_large drops
+    skip_pad there).
     """
     # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
     return replace(
@@ -3093,6 +3100,11 @@ def _tune_a4w4_large(
         return _tune_v41_flash_ep2_a4w4_large(config, bucket)
     if layout == V4_PRO_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
+    if layout == K3_EP8_LAYOUT:
+        # The K-half-major GEMM1 pipe (outputs unchanged bit for bit).
+        return replace(
+            config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True)
+        )
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     if layout in (MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT):
@@ -3235,6 +3247,57 @@ def _tune_r1_ep8_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfi
 _DRAFT_LARGE_TUNE_LAYOUTS = {V41_FLASH_EP8_DRAFT_LAYOUT: V41_FLASH_EP8_LAYOUT}
 
 
+# Per-bucket small-input knobs of EP8 Kimi-K3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
+# (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local, so the outputs are those of
+# the tune without the table, bit for bit, and ranks of a launch may pick different buckets.
+#   - en_order 7 from 16 to 256 tokens: an expert's m-tiles read each weight tile together;
+#   - A8W4 only, at 256 and 512 tokens: the hot-expert knobs of _EP8_SMALL_HOT without its en_order (n_major 2, flat
+#     FP8 combine loads, wide FP8 stores).
+_K3_EP8_SMALL_KNOBS = {
+    bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128, 256)
+}
+_K3_EP8_A8W4_SMALL_KNOBS = {
+    bucket: {
+        "fused_stage1": {"n_major": 2},
+        "fused_stage2": _EP8_SMALL_HOT["fused_stage2"],
+    }
+    for bucket in (256, 512)
+}
+
+
+def _tune_kimi_k3_ep8_small(
+    config: MegaMoEConfig, bucket: int, quant: str
+) -> MegaMoEConfig:
+    """EP8 Kimi-K3 small-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4: the EP8
+    V4.1-Flash tune with _K3_EP8_SMALL_KNOBS (and _K3_EP8_A8W4_SMALL_KNOBS for A8W4)."""
+    config = _tune_v41_flash_ep8_small(config, bucket)
+    config = _with_bucket_knobs(config, _K3_EP8_SMALL_KNOBS.get(bucket))
+    if quant == "a8w4":
+        config = _with_bucket_knobs(config, _K3_EP8_A8W4_SMALL_KNOBS.get(bucket))
+    return config
+
+
+def _tune_kimi_k3_ep8_large(
+    config: MegaMoEConfig, expert_waves: int, mtpr: int
+) -> MegaMoEConfig:
+    """EP8 Kimi-K3 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4, every
+    capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its expert_waves) with the two-column xcd_n
+    schedule (xcd_n2: K3's GEMM1 has 12 n-tiles). At MAX_MTPR_CLASS the GEMM2 skip_pad class bytes of the top-16
+    m-tiles do not fit the LDS next to the 3584-wide A scales: that capacity runs without skip_pad and the 128-row
+    GEMM2 units that need it.
+    """
+    config = _tune_ep8_h7168_large(config, expert_waves)
+    config = replace(config, fused_stage1=replace(config.fused_stage1, xcd_n2=True))
+    if mtpr < MAX_MTPR_CLASS:
+        return config
+    return replace(
+        config,
+        fused_stage2=replace(
+            config.fused_stage2, skip_pad=False, unit128=0, unit128_a_look=0
+        ),
+    )
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -3262,6 +3325,8 @@ def _fused_config(
             config = _tune_v41_flash_ep8_large(config, bucket)
         elif layout == R1_EP8_LAYOUT:
             config = _tune_r1_ep8_large(config, expert_waves)
+        elif layout == K3_EP8_LAYOUT:
+            config = _tune_kimi_k3_ep8_large(config, expert_waves, mtpr)
         if quant == "a4w4":
             return _fit_skip_pad(
                 _tune_a4w4_large(config, layout, bucket, mtpr), layout, mtpr
@@ -3310,6 +3375,8 @@ def _fused_config(
         )
     elif layout == M31_EP4_LAYOUT:
         config = _tune_m31_ep4_small(config, bucket)
+    elif layout == K3_EP8_LAYOUT:
+        config = _tune_kimi_k3_ep8_small(config, bucket, quant)
     if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:
