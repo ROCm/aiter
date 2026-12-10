@@ -217,8 +217,9 @@ def make_gemm_a16w16_gfx950_param(
             f"ldg_y_threads={ldg_y_threads}, ldg_x_threads={ldg_x_threads}, "
             f"block_threads={block_threads}"
         )
-    ldg_a_iters = (block_m * block_k) // (block_threads * async_load_vec_size)
-    ldg_b_iters = (block_n * block_k) // (block_threads * async_load_vec_size)
+    load_elems_per_iter = block_threads * async_load_vec_size
+    ldg_a_iters = (block_m * block_k + load_elems_per_iter - 1) // load_elems_per_iter
+    ldg_b_iters = (block_n * block_k + load_elems_per_iter - 1) // load_elems_per_iter
     if use_half_tile_interleaved:
         half_ldg_a_iters = ((block_m // 2) * block_k) // (
             block_threads * async_load_vec_size
@@ -246,22 +247,22 @@ def make_gemm_a16w16_gfx950_param(
                 f"block_threads={block_threads}, async_load_vec_size={async_load_vec_size}, "
                 f"half_ldg_b_iters={half_ldg_b_iters}"
             )
-    if ldg_a_iters * block_threads * async_load_vec_size != block_m * block_k:
+    if ldg_a_iters * load_elems_per_iter < block_m * block_k:
         raise ValueError(
-            "A async load tile must be exactly covered by whole-thread vector loads: "
+            "A async load tile is not covered by whole-thread vector loads: "
             f"block_m={block_m}, block_k={block_k}, "
             f"block_threads={block_threads}, async_load_vec_size={async_load_vec_size}, "
             f"ldg_a_iters={ldg_a_iters}, "
-            f"covered={ldg_a_iters * block_threads * async_load_vec_size}, "
+            f"covered={ldg_a_iters * load_elems_per_iter}, "
             f"required={block_m * block_k}"
         )
-    if ldg_b_iters * block_threads * async_load_vec_size != block_n * block_k:
+    if ldg_b_iters * load_elems_per_iter < block_n * block_k:
         raise ValueError(
-            "B async load tile must be exactly covered by whole-thread vector loads: "
+            "B async load tile is not covered by whole-thread vector loads: "
             f"block_n={block_n}, block_k={block_k}, "
             f"block_threads={block_threads}, async_load_vec_size={async_load_vec_size}, "
             f"ldg_b_iters={ldg_b_iters}, "
-            f"covered={ldg_b_iters * block_threads * async_load_vec_size}, "
+            f"covered={ldg_b_iters * load_elems_per_iter}, "
             f"required={block_n * block_k}"
         )
     assert (stages - 2) * (ldg_a_iters + ldg_b_iters) < 63
@@ -339,7 +340,8 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     a_layout = "t" if param.a_is_transposed else "n"
     b_layout = "t" if param.b_is_transposed else "n"
     name += f"_l{a_layout}{b_layout}"
-    name += "_phti" if param.use_half_tile_interleaved else "_pft"
+    # The suffix invalidates native FlyDSL artifacts of an older HTI body.
+    name += "_phti_lds3" if param.use_half_tile_interleaved else "_pft"
     return name
 
 
@@ -407,6 +409,7 @@ def make_gemm_ab_load_context(
     )
 
 
+@flyc.jit
 def async_load_to_lds(
     tile: AsyncLoadTile,
     context: GemmABLoadContext,
@@ -422,8 +425,34 @@ def async_load_to_lds(
     elem_bytes = tile.src_base.dtype.width // 8
     lds_ptr = tile.lds_base + fx.Int32(context.wave_offset) // elem_bytes
     g2s_copy_layout = fx.make_layout(async_load_vec_size, 1)
+    tile_elems = tile.outer_tile_size * block_k
+
+    def emit_load(lds_ptr, global_offset):
+        src = fx.make_view(tile.src_base + global_offset, g2s_copy_layout)
+        dst = fx.make_view(lds_ptr, g2s_copy_layout)
+        rocdl.sched_barrier(0)
+        if const_expr(tile.non_temporal):
+            # The async copy atom has no cache-policy operand. Keep the raw
+            # load async too, so the existing asyncmark/wait_asyncmark groups
+            # still track its completion. src_base is the buffer origin;
+            # lds_ptr is wave-uniform and hardware adds the lane offset.
+            rocdl.raw_ptr_buffer_load_async_lds(
+                fx.rocdl.get_buffer_rsrc(tile.src_base),
+                fx.to_llvm_ptr(lds_ptr),
+                fx.Int32(GFX950_DMA_BYTES).ir_value(),
+                fx.Int32(global_offset * elem_bytes).ir_value(),
+                fx.Int32(0).ir_value(),
+                fx.Int32(0).ir_value(),
+                aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2),
+            )
+        else:
+            fx.copy_atom_call(context.async_g2s_copy_atom, src, dst)
+        rocdl.sched_barrier(0)
+
     for i in range_constexpr(load_iters):
         global_tid = block_threads * i + tid
+        # Only an iteration that reaches past the tile needs the per-thread check.
+        all_threads_load = block_threads * (i + 1) * async_load_vec_size <= tile_elems
         if const_expr(tile.bpreshuffle):
             outer_local_idx = global_tid % 16 + global_tid // (block_k * 2) * 16
             k_local_idx = (
@@ -470,26 +499,10 @@ def async_load_to_lds(
                 + row % 16 * 8
                 + col % 8
             )
-        src = fx.make_view(tile.src_base + global_offset, g2s_copy_layout)
-        dst = fx.make_view(lds_ptr, g2s_copy_layout)
-        rocdl.sched_barrier(0)
-        if const_expr(tile.non_temporal):
-            # The async copy atom has no cache-policy operand. Keep the raw
-            # load async too, so the existing asyncmark/wait_asyncmark groups
-            # still track its completion. src_base is the buffer origin;
-            # lds_ptr is wave-uniform and hardware adds the lane offset.
-            rocdl.raw_ptr_buffer_load_async_lds(
-                fx.rocdl.get_buffer_rsrc(tile.src_base),
-                fx.to_llvm_ptr(lds_ptr),
-                fx.Int32(GFX950_DMA_BYTES).ir_value(),
-                fx.Int32(global_offset * elem_bytes).ir_value(),
-                fx.Int32(0).ir_value(),
-                fx.Int32(0).ir_value(),
-                aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2),
-            )
-        else:
-            fx.copy_atom_call(context.async_g2s_copy_atom, src, dst)
-        rocdl.sched_barrier(0)
+        if const_expr(all_threads_load):  # noqa: SIM114
+            emit_load(lds_ptr, global_offset)
+        elif global_tid * async_load_vec_size < tile_elems:
+            emit_load(lds_ptr, global_offset)
         if i < load_iters - 1:
             lds_ptr = lds_ptr + block_threads * async_load_vec_size
 
@@ -798,20 +811,74 @@ def gemm_a16w16_gfx950_kernel(
                 thr_sA_s2r[None, None, block_k_iter],
                 frag_A_retile[None, None, block_k_iter],
             )
-            fx.gemm(
-                tiled_mma,
-                frag_C,
-                frag_A_chunk,
-                frag_B[None, None, block_k_iter],
-                frag_C,
-                traversal_order=fx.GemmTraversalOrder.KNM,
-            )
+            if const_expr(
+                (block_m, block_n) in ((224, 192), (192, 224)) and not param.is_split_k
+            ):
+                fx.gemm(
+                    tiled_mma,
+                    frag_C,
+                    frag_A_chunk,
+                    frag_B[None, None, block_k_iter],
+                    frag_C,
+                    traversal_order=fx.GemmTraversalOrder.NMK,
+                )
+            elif const_expr((block_m, block_n) == (160, 192) and not param.is_split_k):
+                fx.gemm(
+                    tiled_mma,
+                    frag_C,
+                    frag_A_chunk,
+                    frag_B[None, None, block_k_iter],
+                    frag_C,
+                    traversal_order=fx.GemmTraversalOrder.NKM,
+                )
+            elif const_expr(
+                (block_n == 192 or block_n == 224) and not param.is_split_k
+            ):
+                fx.gemm(
+                    tiled_mma,
+                    frag_C,
+                    frag_A_chunk,
+                    frag_B[None, None, block_k_iter],
+                    frag_C,
+                    traversal_order=fx.GemmTraversalOrder.MKN,
+                )
+            else:
+                fx.gemm(
+                    tiled_mma,
+                    frag_C,
+                    frag_A_chunk,
+                    frag_B[None, None, block_k_iter],
+                    frag_C,
+                    traversal_order=fx.GemmTraversalOrder.KNM,
+                )
 
         for k_slice in range_constexpr(k_waves):
             if k_wave_idx == k_slice:
                 for block_k_iter in range_constexpr(k_mma_iters_per_wave):
                     k_iter = k_slice * k_mma_iters_per_wave + block_k_iter
                     compute_k_chunk(k_iter)
+        # A 256-wide tile with two stages keeps the default schedule: these
+        # hints change its time by -8% to +8%, by shape.
+        if const_expr(
+            (block_n in (192, 224, 320) or (block_n == 256 and stages >= 3))
+            and block_k == 64
+            and k_waves == 1
+            and not is_split_k
+        ):
+            mma_m_repeat = block_m // param.m_waves // param.mma_m
+            mma_n_repeat = block_n // param.n_waves // param.mma_n
+            ds_reads_per_k = mma_m_repeat + mma_n_repeat
+            mfmas_per_k = mma_m_repeat * mma_n_repeat
+            mfmas_per_read = mfmas_per_k // ds_reads_per_k
+            mfma_remainder = mfmas_per_k - mfmas_per_read * ds_reads_per_k
+            rocdl.sched_dsrd(ds_reads_per_k)
+            if const_expr(mfma_remainder > 0):
+                rocdl.sched_mfma(mfma_remainder)
+            for _ in range_constexpr(ds_reads_per_k):
+                rocdl.sched_dsrd(1)
+                rocdl.sched_mfma(mfmas_per_read)
+            rocdl.sched_mfma(mfmas_per_k)
+            rocdl.sched_barrier(0)
 
     # Prime the staged LDS pipeline: preload the first `stages - 1` K tiles
     # before entering the main loop that overlaps async loads with compute.
@@ -1458,7 +1525,7 @@ def gemm_a16w16_gfx950(
     )
     gemm_a16w16_kernel_impl._known_block_size = [param.block_threads, 1, 1]
     gemm_a16w16_kernel_impl._func.__name__ = make_gemm_a16w16_gfx950_kernel_name(param)
-    gemm_a16w16_kernel_impl(
+    kernel_call = gemm_a16w16_kernel_impl(
         out,
         a,
         b,
@@ -1474,11 +1541,35 @@ def gemm_a16w16_gfx950(
         b_leading_stride,
         tiled_mma,
         param,
-    ).launch(
-        grid=(num_pid_m * num_pid_n, split_k, 1),
-        block=(param.block_threads, 1, 1),
-        stream=stream,
     )
+    if const_expr(param.block_n in (192, 224, 320) and not param.is_split_k):
+        waves_per_eu = (
+            1
+            if const_expr(param.block_m >= 288)
+            else (
+                2
+                if const_expr(param.block_n == 320)
+                else (
+                    4
+                    if const_expr(
+                        (param.block_m, param.block_n) in ((192, 192), (224, 192))
+                    )
+                    else 3
+                )
+            )
+        )
+        kernel_call.launch(
+            grid=(num_pid_m * num_pid_n, split_k, 1),
+            block=(param.block_threads, 1, 1),
+            stream=stream,
+            value_attrs={"rocdl.waves_per_eu": waves_per_eu},
+        )
+    else:
+        kernel_call.launch(
+            grid=(num_pid_m * num_pid_n, split_k, 1),
+            block=(param.block_threads, 1, 1),
+            stream=stream,
+        )
 
 
 gemm_a16w16_gfx950.compile_hints = {
@@ -1543,6 +1634,37 @@ def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
             or result.block_m * result.block_n % c_elements_per_iteration != 0
         ):
             return None
+    return result
+
+
+def validate_gemm_a16w16_candidate(m, n, k, kwargs):
+    """Return a launchable and catalog-safe gfx950 A16W16 configuration."""
+    result = make_gemm_a16w16_param_and_validate(m, n, k, kwargs)
+    if result is None:
+        return None
+
+    # Do not generate HTI atomic split-K candidates.
+    if result.use_half_tile_interleaved and result.is_split_k:
+        return None
+
+    # The small-M HTI load layout does not mask a ragged second N half.
+    if result.use_half_tile_interleaved and result.block_m < 128 and n % result.block_n:
+        return None
+
+    # HTI BN256 needs four N waves to cover both halves safely.
+    if (
+        result.use_half_tile_interleaved
+        and result.block_n == 256
+        and result.n_waves < 4
+    ):
+        return None
+
+    # Larger per-wave accumulator grids spill heavily and include configurations
+    # that fail LLVM machine verification before launch.
+    mma_m_steps = result.block_m // (result.m_waves * result.mma_m)
+    mma_n_steps = result.block_n // (result.n_waves * result.mma_n)
+    if mma_m_steps * mma_n_steps > 64:
+        return None
     return result
 
 
