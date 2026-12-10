@@ -45,7 +45,6 @@ NOT_YET = {
         "resolver.candidate_row",
         "ranking.requires_tuned",
         "overrides.lookup",
-        "defaults.tunable",
         "aiter.moev2.paths.outcomes",
         "aiter/moev2/tuning/candidates.py",
         "aiter/moev2/tuning/refit_ranking.py",
