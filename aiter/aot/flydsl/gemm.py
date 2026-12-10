@@ -56,6 +56,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from aiter.aot.flydsl import cells
 from aiter.aot.flydsl import replay as _replay
 from aiter.jit.core import AITER_CONFIGS
 
@@ -99,13 +100,9 @@ def _dtype(name: str):
     return getattr(torch, str(name).strip().split(".")[-1])
 
 
-def _int(value, default: int = 0) -> int:
-    value = str(value or "").strip()
-    return int(float(value)) if value else default
-
-
-def _flag(value) -> bool:
-    return str(value or "").strip().lower() in ("1", "true", "yes")
+# A cell of a tuned table, read as every replay reads one (cells.py).
+_int = cells.as_int
+_flag = cells.as_flag
 
 
 def _blocks(w_scale_block: str, default: str) -> tuple[int, int]:

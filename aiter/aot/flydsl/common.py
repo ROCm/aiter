@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from multiprocessing.connection import wait as wait_for_sentinels
 from typing import Any
 
+from aiter.aot.flydsl import env as aot_env
 from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter_worker_limits import (
     configure_worker_subprocesses,
@@ -186,6 +187,11 @@ def assert_targets_covered(
         )
 
 
+# Switches under which an entry records or tunes the shapes it is called
+# with (``tuned_gemm.save_shapes``, ``fused_moe``'s online tuner).
+_TUNING_SWITCHES = ("AITER_TUNE_GEMM", "AITER_ONLINE_TUNE")
+
+
 def replay_env(arch: str, workers: int | None = None) -> dict[str, str]:
     """Environment of a process that replays the runtime for ``arch``. aiter
     fixes some arch-dependent values at import (e.g. ``dtypes.fp8``), so the
@@ -195,6 +201,11 @@ def replay_env(arch: str, workers: int | None = None) -> dict[str, str]:
     imported in full rather than in AOT mode."""
     env = dict(os.environ)
     env.pop("AITER_AOT_IMPORT", None)
+    # A replay calls the runtime's entries at every token count: it must
+    # not act as the tuning run its parent may be (which records each shape
+    # it meets, or tunes one it has no row for).
+    for name in _TUNING_SWITCHES:
+        env.pop(name, None)
     env.update(
         GPU_ARCHS=arch,
         AITER_AOT_REPLAY="1",
@@ -259,7 +270,7 @@ def _run_one_to_file(
     os.environ.pop(_SLOTS_ENV, None)
     configure_worker_subprocesses()
     result = worker(**kwargs)
-    if os.environ.get("AITER_FLYDSL_AOT_ENTRIES_ONLY") == "1":
+    if os.environ.get(aot_env.ENTRIES_ONLY) == "1":
         # A warm-up's replay: an entry whose export failed (and was compiled
         # on the JIT path instead) fails the job, so that the replay is not
         # stamped as if it had built it.
@@ -674,9 +685,9 @@ def run_jobs_parallel(
 # ``AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1``) asks for it, e.g. for an image
 # whose cache directory cannot be written at run time.
 SHAPE_WARM_UP_MODULES = ("aiter.aot.flydsl.gemm",)
-PREBUILD_GEMM_ENV = "AITER_FLYDSL_AOT_PREBUILD_GEMM"
-PREBUILD_MOE_ENV = "AITER_FLYDSL_AOT_PREBUILD_MOE"
-PREBUILD_MEGA_MOE_ENV = "AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE"
+PREBUILD_GEMM_ENV = aot_env.PREBUILD_GEMM
+PREBUILD_MOE_ENV = aot_env.PREBUILD_MOE
+PREBUILD_MEGA_MOE_ENV = aot_env.PREBUILD_MEGA_MOE
 # The variable that makes a build prebuild a module the runtime warms up.
 PREBUILD_ENVS = {
     "aiter.aot.flydsl.gemm": PREBUILD_GEMM_ENV,
@@ -686,9 +697,9 @@ PREBUILD_ENVS = {
 
 
 def prebuild_asked(env_name: str) -> bool:
-    """Whether a build was asked to prebuild what ``env_name`` names:
-    ``1``, ``true``, ``yes`` or ``on`` (any case)."""
-    return os.environ.get(env_name, "").strip().lower() in ("1", "true", "yes", "on")
+    """Whether a build was asked to prebuild what ``env_name`` names (a
+    switch as every other of the warm-up's: ``env.env_flag``)."""
+    return aot_env.env_flag(env_name, False)
 
 
 # The FlyDSL AOT modules setup.py runs beside the MoE and MegaMoE replays,

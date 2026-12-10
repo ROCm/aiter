@@ -72,6 +72,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from unittest import mock
 
+from aiter.aot.flydsl import cells
 from aiter.aot.flydsl.common import (
     aot_target_archs,
     assert_targets_covered,
@@ -162,14 +163,9 @@ _FP8 = ("float8_e4m3fn", "float8_e4m3fnuz")
 _FP4 = "float4_e2m1fn_x2"
 
 
-def _int(value, default=0) -> int:
-    value = str(value or "").strip()
-    return int(float(value)) if value else default
-
-
-def _flag(value) -> bool:
-    # ``1.0``: the cell of a frame written back with pandas.
-    return str(value or "").strip().lower() in ("1", "1.0", "true", "yes")
+# A cell of a tuned table, read as every replay reads one (cells.py).
+_int = cells.as_int
+_flag = cells.as_flag
 
 
 def _name(value) -> str:
@@ -368,9 +364,7 @@ _SHAPE_CELLS = {
 }
 
 
-def _no_cell(value) -> bool:
-    """A cell a table leaves unset; a frame written back writes it ``nan``."""
-    return str(value or "").strip().lower() in ("", "nan", "none")
+_no_cell = cells.is_unset
 
 
 def shape_cells(only: list[str]) -> dict[str, str]:
@@ -388,20 +382,14 @@ def shape_cells(only: list[str]) -> dict[str, str]:
     return cells
 
 
-# What a grouped lookup finds its rows by, besides the device: a device
-# borrows a row of another CU count where it has none of these itself.
-_GROUPED_LOOKUP = (
-    "token",
-    "model_dim",
-    "inter_dim",
-    "expert",
-    "topk",
-    "act_type",
-    "dtype",
-    "q_dtype_a",
-    "q_dtype_w",
-    "q_type",
-)
+def _grouped_lookup() -> tuple:
+    """What a grouped lookup finds its rows by, besides the device (the
+    runtime's own list: ``grouped_moe_gfx1250.GROUPED_CONFIG_KEYS``): a
+    device borrows a row of another CU count where it has none of these
+    itself."""
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import GROUPED_CONFIG_KEYS
+
+    return tuple(k for k in GROUPED_CONFIG_KEYS if k not in ("gfx", "cu_num"))
 
 
 def arch_jobs(
@@ -446,10 +434,9 @@ def arch_jobs(
         elif _is_grouped(job):
             # A row without a CU count is the device's own.
             (kept if unset else borrowed).append({**job, "cu_num": str(cu_num)})
-    own = {tuple(job[key] for key in _GROUPED_LOOKUP) for job in kept}
-    kept += [
-        job for job in borrowed if tuple(job[key] for key in _GROUPED_LOOKUP) not in own
-    ]
+    lookup = _grouped_lookup() if borrowed else ()
+    own = {tuple(job[key] for key in lookup) for job in kept}
+    kept += [job for job in borrowed if tuple(job[key] for key in lookup) not in own]
     return dedupe_jobs(kept)
 
 

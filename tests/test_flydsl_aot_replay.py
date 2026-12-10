@@ -2449,3 +2449,54 @@ def test_a_device_s_moe_replay_borrows_the_grouped_rows_it_lacks(moe_shape_env):
     assert at_64 == [j for j in jobs if j["token"] == "64" and j["cu_num"] == "128"]
     assert tokens("gfx950", 128) == [] and tokens("gfx950", 256) == [(16, "256")]
     assert len(moe.arch_jobs(jobs, "gfx1250")) == len(at_64) * 4
+
+
+def test_the_replays_read_a_table_s_cells_one_way():
+    """A flag, an unset cell and an integer of a tuned table read the same
+    in every replay (``aiter/aot/flydsl/cells.py``), also a cell a tool
+    rewrote on the way (``1.0``, ``nan``)."""
+    from aiter.aot.flydsl import cells, gemm, moe
+
+    assert moe._flag is gemm._flag is cells.as_flag
+    assert moe._int is gemm._int is cells.as_int
+    for cell, flag in (("1", True), ("1.0", True), (" True ", True), ("yes", True)):
+        assert cells.as_flag(cell) is flag
+    for cell in ("0", "0.0", "", None, "nan", "no", "2"):
+        assert cells.as_flag(cell) is False
+    for cell in ("", " ", None, "nan", "NaN", "None"):
+        assert cells.is_unset(cell) and cells.as_int(cell, -1) == -1
+    assert not cells.is_unset("0") and cells.as_int("0", -1) == 0
+    assert cells.as_int("64") == cells.as_int("64.0") == 64
+
+
+def test_the_grouped_rows_a_replay_tells_apart_are_the_lookup_s_keys():
+    """The replay of the grouped MoE table finds a device's rows by the
+    columns the runtime's lookup keys on: one list
+    (``GROUPED_CONFIG_KEYS``), which is the keys ``_find_grouped_config``
+    builds, and columns of the table."""
+    import ast
+    import csv
+
+    from aiter.aot.flydsl import moe
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+
+    tree = ast.parse(pathlib.Path(grouped.__file__).read_text())
+    [lookup] = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_find_grouped_config"
+    ]
+    [keys] = [
+        tuple(key.value for key in node.value.keys)
+        for node in ast.walk(lookup)
+        if isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", None) == "keys"
+        and isinstance(node.value, ast.Dict)
+    ]
+    assert keys == grouped.GROUPED_CONFIG_KEYS
+    assert moe._grouped_lookup() == tuple(k for k in keys if k not in ("gfx", "cu_num"))
+    table = _REPO_ROOT / "aiter/configs/tuned_grouped_fmoe.csv"
+    with open(table, newline="") as f:
+        columns = set(next(csv.reader(f)))
+    assert set(keys) <= columns and set(moe._SHAPE_CELLS) <= columns
+    assert set(keys) <= set(moe._ROW_FIELDS), set(keys) - set(moe._ROW_FIELDS)

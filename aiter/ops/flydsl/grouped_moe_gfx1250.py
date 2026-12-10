@@ -192,6 +192,27 @@ def grouped_config_path() -> str:
     return str(cfg_path)
 
 
+# The columns a row of the grouped table is found by: the keys of
+# ``_find_grouped_config``, in its order. The AOT replay of the table
+# (aiter/aot/flydsl/moe.py) tells its rows apart by the same columns, from
+# this list; tests/test_flydsl_aot_replay.py holds it to the lookup.
+GROUPED_CONFIG_KEYS = (
+    "gfx",
+    "cu_num",
+    "token",
+    "model_dim",
+    "inter_dim",
+    "expert",
+    "topk",
+    "act_type",
+    "dtype",
+    "q_dtype_a",
+    "q_dtype_w",
+    "q_type",
+    "ep_fused",
+)
+
+
 def _load_grouped_config_rows():
     cfg_path = grouped_config_path()
     cached = _GROUPED_CONFIG_CACHE.get(cfg_path)
@@ -241,6 +262,7 @@ def _find_grouped_config(
     """
     from aiter.jit.utils.chip_info import get_cu_num
 
+    # (The columns of GROUPED_CONFIG_KEYS, in its order.)
     keys = {
         "gfx": str(get_gfx()),
         "cu_num": str(get_cu_num()),
