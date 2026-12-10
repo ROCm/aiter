@@ -6,19 +6,20 @@ Triton kernels of the fused all-reduce + residual add + RMSNorm op
 (aiter/ops/triton/comms/fused/all_reduce_add_rmsnorm.py): plain Triton,
 Triton 3.4+, gfx950.
 
-Kernel 1, _ar_kernel: Lamport all-reduce of x plus the residual, element-wise
-over the flat tensor in chunks of BLK words (2 bf16 per word), so any size
-uses many programs. Writes residual_out (bf16).
-  one-shot: push the chunk to every peer; poll; sum in rank order + residual.
-  two-shot: the flat tensor is cut into NGPU parts; rank p owns part p.
-            Phase 1 pushes chunk j of part p to rank p. The owner sums its
-            chunk in rank order + residual and pushes the result to every
-            peer (phase 2), which copy it into residual_out. Every rank
-            receives ~2 (n-1)/n of the data instead of n-1 copies.
+Kernel 1, the Lamport all-reduce of x plus the residual, writes residual_out
+(bf16), in one of two modes:
+  _ar_ws_kernel (one-shot): every rank pushes its chunk to every peer, then sums
+            all ranks + the residual.
+  _ar_ws2_kernel (two-shot): the flat tensor is cut into NGPU parts; rank p owns
+            part p. Phase 1 pushes chunk j of part p to rank p; the owner sums
+            it + the residual and pushes the result to every peer (phase 2).
+            Every rank receives ~2 (n-1)/n of the data instead of n-1 copies.
+Both use a wave split, as aiter CAR: a [NGPU, BLK] tile with num_warps = NGPU,
+so wave g handles GPU g (one push, one poll, one re-arm a lane).
 Kernel 2, _norm_kernel: local RMSNorm of residual_out, one program per row,
-bf16 or static-scale fp8 out (as trms QUANT).
+bf16 or static-scale fp8 out.
 
-Polls are cache-volatile loads (cache_modifier=".cv"); see _poll.
+Polls are cache-volatile loads (cache_modifier=".cv").
 Pushes are write-through stores (cache_modifier=".wt"): the inbox is uncached
 on its owner, but the sender's IPC mapping can hold a pushed line in the
 sender's L2 until eviction or kernel end. 2 ranks waiting for each other then
@@ -73,17 +74,6 @@ def _hint(offs):
 
 
 @triton.jit
-def _poll(ptrs, mask):
-    # .cv: the load bypasses the caches. The inbox is uncached memory, but
-    # without it a poll could keep reading a stale cached line on the
-    # receiver: the data was in memory, the kernel never saw it (2026-11-16).
-    w = tl.load(ptrs, mask=mask, other=0, cache_modifier=".cv")
-    return tl.inline_asm_elementwise(
-        "", "=v,0,~{memory}", [w], dtype=tl.int32, is_pure=False, pack=1
-    )
-
-
-@triton.jit
 def _sentinel(w):
     return ((w & 0xFFFF) == 0xFFFF) | ((w & -65536) == -65536)
 
@@ -113,194 +103,6 @@ def _pack(f_lo, f_hi):
     return (f_hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16) | (
         f_lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
     )
-
-
-@triton.jit
-def _wait(
-    me,
-    base,
-    offs,
-    m,
-    dbg_ptr,
-    pid,
-    NGPU: tl.constexpr,
-    RANK: tl.constexpr,
-    SLOT: tl.constexpr,
-    MAXIT: tl.constexpr,
-):
-    # Wait until the slots of all peers in [base] hold data at offs (masked).
-    # MAXIT > 0 (debug): stop after MAXIT polls and record, per peer, how
-    # many values never arrived in dbg_ptr[pid * 8 + peer].
-    pending = 1
-    it = 0
-    while pending > 0 and (MAXIT == 0 or it < MAXIT):
-        pending = 0
-        it += 1
-        for g in tl.static_range(NGPU):
-            if g != RANK:
-                w = _poll(me + _hint(base + g * SLOT + offs), m)
-                pending += tl.sum((_sentinel(w) & m).to(tl.int32), axis=0)
-    if MAXIT > 0:
-        for g in tl.static_range(NGPU):
-            if g != RANK:
-                w = _poll(me + _hint(base + g * SLOT + offs), m)
-                tl.store(
-                    dbg_ptr + pid * 8 + g,
-                    tl.sum((_sentinel(w) & m).to(tl.int32), axis=0),
-                )
-
-
-@triton.jit
-def _rearm(
-    me,
-    base,
-    offs,
-    BLK: tl.constexpr,
-    NGPU: tl.constexpr,
-    RANK: tl.constexpr,
-    SLOT: tl.constexpr,
-):
-    full = tl.full([BLK], -1, tl.int32)
-    for g in tl.static_range(NGPU):
-        if g != RANK:
-            tl.store(me + _hint(base + g * SLOT + offs), full)
-
-
-# repr: the config constants (not RANK / SLOT / BASE: per rank or per size)
-_ar_kernel_repr = make_kernel_repr("_ar_kernel", ["NGPU", "BLK", "MODE", "HAS_RES"])
-
-
-@triton.jit(repr=_ar_kernel_repr)
-def _ar_kernel(
-    x_ptr,
-    res_ptr,
-    res_out_ptr,
-    cnt_ptr,
-    nw,
-    dbg_ptr,
-    B0,
-    B1,
-    B2,
-    B3,
-    B4,
-    B5,
-    B6,
-    B7,
-    RANK: tl.constexpr,
-    NGPU: tl.constexpr,
-    SLOT: tl.constexpr,
-    BLK: tl.constexpr,
-    MODE: tl.constexpr,
-    HAS_RES: tl.constexpr,
-    MAXIT: tl.constexpr = 0,
-):
-    # nw = words in the tensor; one program = BLK words of every part it owns.
-    pid = tl.program_id(0)
-    loc = _hint(pid * BLK + tl.arange(0, BLK))  # position inside a slot
-    c = tl.load(cnt_ptr + pid)
-    me = _aptr(_pick(B0, B1, B2, B3, B4, B5, B6, B7, RANK))
-    BUF: tl.constexpr = NGPU * SLOT  # words of one buffer
-    REGION: tl.constexpr = 3 * BUF  # words of one region
-
-    if MODE == 1:
-        m = loc < nw
-        xw = tl.load(x_ptr + loc, mask=m, other=0)
-        send = _canon(xw)
-        for g in tl.static_range(NGPU):
-            if g != RANK:
-                dst = _aptr(_pick(B0, B1, B2, B3, B4, B5, B6, B7, g))
-                tl.store(
-                    dst + _hint(c * BUF + RANK * SLOT + loc),
-                    send,
-                    mask=m,
-                    cache_modifier=".wt",
-                )
-        _wait(me, c * BUF, loc, m, dbg_ptr, pid, NGPU, RANK, SLOT, MAXIT)
-        a_lo = tl.zeros([BLK], dtype=tl.float32)
-        a_hi = tl.zeros([BLK], dtype=tl.float32)
-        for g in tl.static_range(NGPU):
-            if g == RANK:
-                w = xw
-            else:
-                w = _poll(me + _hint(c * BUF + g * SLOT + loc), m)
-            a_lo += _lo(w)
-            a_hi += _hi(w)
-        if HAS_RES:
-            rw = tl.load(res_ptr + loc, mask=m, other=0)
-            a_lo += _lo(rw)
-            a_hi += _hi(rw)
-        tl.store(res_out_ptr + loc, _pack(a_lo, a_hi), mask=m)
-        _rearm(me, ((c + 2) % 3) * BUF, loc, BLK, NGPU, RANK, SLOT)
-    else:
-        # parts of PART words; part p = [p * PART, min((p + 1) * PART, nw))
-        PART = (nw + NGPU - 1) // NGPU
-        PART = tl.multiple_of((PART + BLK - 1) // BLK * BLK, BLK)
-        R1 = REGION  # phase 1 region
-        R2 = 2 * REGION  # phase 2 region
-        # phase 1: chunk pid of part p goes to rank p
-        for p in tl.static_range(NGPU):
-            if p != RANK:
-                gpos = _hint(p * PART + loc)
-                mp = (loc < PART) & (gpos < nw)
-                v = tl.load(x_ptr + gpos, mask=mp, other=0)
-                dst = _aptr(_pick(B0, B1, B2, B3, B4, B5, B6, B7, p))
-                tl.store(
-                    dst + _hint(R1 + c * BUF + RANK * SLOT + loc),
-                    _canon(v),
-                    mask=mp,
-                    cache_modifier=".wt",
-                )
-        # reduce my part
-        gme = _hint(RANK * PART + loc)
-        mm = (loc < PART) & (gme < nw)
-        xw = tl.load(x_ptr + gme, mask=mm, other=0)
-        _wait(me, R1 + c * BUF, loc, mm, dbg_ptr, pid, NGPU, RANK, SLOT, MAXIT)
-        a_lo = tl.zeros([BLK], dtype=tl.float32)
-        a_hi = tl.zeros([BLK], dtype=tl.float32)
-        for g in tl.static_range(NGPU):
-            if g == RANK:
-                w = xw
-            else:
-                w = _poll(me + _hint(R1 + c * BUF + g * SLOT + loc), mm)
-            a_lo += _lo(w)
-            a_hi += _hi(w)
-        if HAS_RES:
-            rw = tl.load(res_ptr + gme, mask=mm, other=0)
-            a_lo += _lo(rw)
-            a_hi += _hi(rw)
-        red = _pack(a_lo, a_hi)
-        tl.store(res_out_ptr + gme, red, mask=mm)
-        # phase 2: my reduced chunk to every peer
-        sred = _canon(red)
-        for g in tl.static_range(NGPU):
-            if g != RANK:
-                dst = _aptr(_pick(B0, B1, B2, B3, B4, B5, B6, B7, g))
-                tl.store(
-                    dst + _hint(R2 + c * BUF + RANK * SLOT + loc),
-                    sred,
-                    mask=mm,
-                    cache_modifier=".wt",
-                )
-        # receive the other parts: one wait for all peers, then copy
-        pending = 1
-        while pending > 0:
-            pending = 0
-            for p in tl.static_range(NGPU):
-                if p != RANK:
-                    mp = (loc < PART) & (p * PART + loc < nw)
-                    w = _poll(me + _hint(R2 + c * BUF + p * SLOT + loc), mp)
-                    pending += tl.sum((_sentinel(w) & mp).to(tl.int32), axis=0)
-        for p in tl.static_range(NGPU):
-            if p != RANK:
-                gpos = _hint(p * PART + loc)
-                mp = (loc < PART) & (gpos < nw)
-                w = _poll(me + _hint(R2 + c * BUF + p * SLOT + loc), mp)
-                tl.store(res_out_ptr + gpos, w, mask=mp)
-        r = (c + 2) % 3
-        _rearm(me, R1 + r * BUF, loc, BLK, NGPU, RANK, SLOT)
-        _rearm(me, R2 + r * BUF, loc, BLK, NGPU, RANK, SLOT)
-    tl.debug_barrier()
-    tl.store(cnt_ptr + pid, (c + 1) % 3)
 
 
 @triton.jit

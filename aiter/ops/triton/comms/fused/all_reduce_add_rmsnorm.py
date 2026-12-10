@@ -64,7 +64,6 @@ import triton
 from aiter.ops.triton._triton_kernels.comms.fused.all_reduce_add_rmsnorm import (
     ONE,
     TWO,
-    _ar_kernel,
     _ar_ws2_kernel,
     _ar_ws_kernel,
     _norm_kernel,
@@ -144,16 +143,12 @@ class TlLamport2RMSNorm:
     twice. TL2_CHECK_REPLICATED=1 checks this on every eager call (slow:
     a gloo all-gather; debug only)."""
 
-    # 256 words, 1 wave: best of the 2026-11-16 sweep (one wave also makes the
-    # wait loop's reduction wave-local)
     def __init__(
         self,
         rank,
         nGPU,
         hidden,
         max_rows,
-        blk_words=256,
-        num_warps=1,
         one_shot_max_rows=4,
         two_shot_max_rows=None,
         device=None,
@@ -176,41 +171,31 @@ class TlLamport2RMSNorm:
         )
         assert dev.type == "cuda" and dev.index is not None, "device must name one GPU"
         self.words = hidden // 2
-        self.blk, self.num_warps = blk_words, num_warps
         self.one_max = one_shot_max_rows
         self.two_max = max_rows if two_shot_max_rows is None else two_shot_max_rows
         max_words = max_rows * self.words
-        # slot: words a source can write at most (one-shot: all; two-shot: a part)
-        self.slot = triton.cdiv(max_words, blk_words) * blk_words
         # wave-split chunk: words per wave row, from DEFAULT.json or config
         self.config = _get_config(hidden) if config is None else dict(config)
         self.ws_blk = int(self.config["WS_BLK"])
         assert self.ws_blk in (64, 128, 256, 512), f"WS_BLK {self.ws_blk} not supported"
-        self.max_programs = triton.cdiv(max_words, min(blk_words, self.ws_blk))
-        self.wave_split = os.environ.get("TL2_WS", "1") == "1" and nGPU in (2, 4, 8)
-        if self.wave_split:
-            # one-shot region for one_max rows, two-shot regions for one part
-            ws = self.ws_blk
-            self.slot1 = triton.cdiv(min(self.one_max, max_rows) * self.words, ws) * ws
-            self.slot2 = triton.cdiv(triton.cdiv(max_words, nGPU), ws) * ws
-            self.base2 = 3 * nGPU * self.slot1
-            words_total = 3 * nGPU * (self.slot1 + 2 * self.slot2)
-        else:
-            words_total = 9 * nGPU * self.slot
-        self.inbox_bytes = words_total * 4
+        # slots: the words a source writes at most, one-shot (one_max rows) and
+        # two-shot (one part); inbox: [one-shot | two-shot phase 1 | phase 2],
+        # each [3 buffers][NGPU sources][slot words]
+        ws = self.ws_blk
+        self.slot1 = triton.cdiv(min(self.one_max, max_rows) * self.words, ws) * ws
+        self.slot2 = triton.cdiv(triton.cdiv(max_words, nGPU), ws) * ws
+        self.base2 = 3 * nGPU * self.slot1
+        self.inbox_bytes = 3 * nGPU * (self.slot1 + 2 * self.slot2) * 4
         self.device = dev
         self._inbox = None  # allocated by register(), which gets the group
-        # One counter row per mode: a round of one mode must not advance the
-        # other mode's buffers, which only that mode re-arms.
-        # row 2: the wave-split one-shot kernel (its own program geometry)
-        # rows 2 / 3: the wave-split one-shot / two-shot kernels
-        self.cnt = torch.zeros((4, self.max_programs), dtype=torch.int32, device=dev)
+        # One round counter per program, one row per mode (one-shot, two-shot): a
+        # round of one mode must not advance the other mode's buffers, which only
+        # that mode re-arms.
+        programs = max(self.slot1, self.slot2) // ws
+        self.cnt = torch.zeros((2, programs), dtype=torch.int32, device=dev)
 
         self._bases = None
         self.norm_warps = min(16, self.words // 256)
-        # debug: TL2_MAXIT > 0 caps the polls and records missing values
-        self.maxit = int(os.environ.get("TL2_MAXIT", "0"))
-        self.dbg = torch.zeros(self.max_programs * 8, dtype=torch.int32, device=dev)
 
     def register(self, gloo_group):
         """Allocates the inbox of this rank and maps the peers'. Collective: all
@@ -229,50 +214,8 @@ class TlLamport2RMSNorm:
             self._inbox.close()
             self._inbox = None
 
-    def precompile(self, quant_modes=(False, True), has_res=(True, False)):
-        """Compile both kernels for every mode without running them. Call on
-        all ranks before the first collective call (debug aid for compile skew)."""
-        dev = self.cnt.device
-        z = torch.zeros(self.words * 8, dtype=torch.int32, device=dev)
-        with _no_buffer_ops():
-            for mode in (ONE, TWO):
-                for hr in has_res:
-                    _ar_kernel.warmup(
-                        z,
-                        z,
-                        z,
-                        self.cnt[0],
-                        16,
-                        self.dbg,
-                        *([1 << 40] * 8),
-                        RANK=self.rank,
-                        NGPU=self.nGPU,
-                        SLOT=self.slot,
-                        BLK=self.blk,
-                        MODE=mode,
-                        HAS_RES=hr,
-                        MAXIT=self.maxit,
-                        num_warps=self.num_warps,
-                        grid=(1,),
-                    )
-            for q in quant_modes:
-                _norm_kernel.warmup(
-                    z,
-                    z,
-                    z.view(torch.int16) if q else z,
-                    torch.ones(1, device=dev),
-                    1e-6,
-                    W=self.words,
-                    QUANT=q,
-                    FP8_MAX=448.0,
-                    num_warps=self.norm_warps,
-                    grid=(1,),
-                )
-
     def mode(self, rows):
-        if rows <= self.one_max or self.nGPU == 1:
-            return ONE
-        return TWO
+        return ONE if rows <= self.one_max else TWO
 
     def __call__(self, x, residual, weight, eps, out_scale=None, parts=("ar", "norm")):
         rows, hidden = x.shape
@@ -357,17 +300,12 @@ class TlLamport2RMSNorm:
         # parts: ("ar",) / ("norm",) run one kernel alone, for timing breakdowns
         iv = lambda t: t.view(torch.int32)
         mode = self.mode(rows)
-        if mode == ONE:
-            grid = triton.cdiv(nw, self.blk)
-        else:
-            part = triton.cdiv(triton.cdiv(nw, self.nGPU), self.blk) * self.blk
-            grid = part // self.blk
-        if "ar" in parts and mode == ONE and self.wave_split:
+        if "ar" in parts and mode == ONE:
             _ar_ws_kernel[(triton.cdiv(nw, self.ws_blk),)](
                 iv(x),
                 iv(residual) if residual is not None else iv(x),
                 iv(res_out),
-                self.cnt[2],
+                self.cnt[0],
                 nw,
                 *self._bases,
                 RANK=self.rank,
@@ -377,13 +315,13 @@ class TlLamport2RMSNorm:
                 HAS_RES=residual is not None,
                 num_warps=self.nGPU,
             )
-        elif "ar" in parts and mode == TWO and self.wave_split:
+        elif "ar" in parts:
             part = triton.cdiv(triton.cdiv(nw, self.nGPU), self.ws_blk) * self.ws_blk
             _ar_ws2_kernel[(part // self.ws_blk,)](
                 iv(x),
                 iv(residual) if residual is not None else iv(x),
                 iv(res_out),
-                self.cnt[3],
+                self.cnt[1],
                 nw,
                 *self._bases,
                 RANK=self.rank,
@@ -393,24 +331,6 @@ class TlLamport2RMSNorm:
                 HAS_RES=residual is not None,
                 BASE=self.base2,
                 num_warps=self.nGPU,
-            )
-        elif "ar" in parts:
-            _ar_kernel[(grid,)](
-                iv(x),
-                iv(residual) if residual is not None else iv(x),
-                iv(res_out),
-                self.cnt[mode - 1],
-                nw,
-                self.dbg,
-                *self._bases,
-                RANK=self.rank,
-                NGPU=self.nGPU,
-                SLOT=self.slot,
-                BLK=self.blk,
-                MODE=mode,
-                HAS_RES=residual is not None,
-                MAXIT=self.maxit,
-                num_warps=self.num_warps,
             )
         if "norm" in parts:
             _norm_kernel[(rows,)](
