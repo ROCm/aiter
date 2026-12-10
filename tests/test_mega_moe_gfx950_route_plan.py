@@ -174,8 +174,10 @@ def test_fused_layout_gate():
     assert small_m_cu_supported(256) and not small_m_cu_supported(128)
 
 
-# DeepSeek-V4.1-Flash (world_size, R) with R EPLB redundant experts the fused routes serve.
-V41_FLASH_REDUNDANT = {8: (8, 16, 32), 4: (8, 16, 32, 64), 2: (8, 16, 32)}
+# DeepSeek-V4.1-Flash (world_size, R) with R EPLB redundant experts the fused routes serve (every R <= 64 the
+# world size divides), and the ones the routed-instance tests build (ATOM's profiles, odd experts a rank, R=64).
+V41_FLASH_REDUNDANT = {w: tuple(range(w, 65, w)) for w in (8, 4, 2)}
+V41_FLASH_ROUTED_REDUNDANT = {8: (8, 24, 64), 4: (4, 64), 2: (2, 32, 64)}
 _V41_FLASH = {
     8: (V41_FLASH_EP8, V41_FLASH_EP8_SHAPE),
     4: (V41_FLASH_EP4, V41_FLASH_EP4_SHAPE),
@@ -1422,7 +1424,7 @@ _ROUTED_LAYOUTS = {
     "v41_flash_ep2": V41_FLASH_EP2_SHAPE,
     **{
         f"v41_flash_ep{world}_r{redundant}": _v41_flash_shape(world, redundant)
-        for world, redundants in V41_FLASH_REDUNDANT.items()
+        for world, redundants in V41_FLASH_ROUTED_REDUNDANT.items()
         for redundant in redundants
     },
 }

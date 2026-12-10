@@ -77,11 +77,10 @@ V41_FLASH_DRAFT_LAYOUTS = frozenset(
     (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
 )
 # EPLB redundant experts R the fused routes serve per V4.1-Flash layout: 384 + R experts, replicas taken as more
-# local experts with the R=0 tune (v41_flash_base_layout). The other R take the staged route.
+# local experts with the R=0 tune (v41_flash_base_layout): every R up to 64 the layout's world size divides.
 V41_FLASH_FUSED_REDUNDANT = {
-    V41_FLASH_EP8_LAYOUT: (0, 8, 16, 32),
-    V41_FLASH_EP4_LAYOUT: (0, 8, 16, 32, 64),
-    V41_FLASH_EP2_LAYOUT: (0, 8, 16, 32),
+    layout: tuple(r for r in range(65) if (384 + r) % layout[0] == 0)
+    for layout in (V41_FLASH_EP8_LAYOUT, V41_FLASH_EP4_LAYOUT, V41_FLASH_EP2_LAYOUT)
 }
 # EPLB redundant experts R the fused routes serve on EP8 DeepSeek-V4-Pro (its r32 / r64 profiles): 384 + R
 # experts with the R=0 tune (fused_base_layout).
