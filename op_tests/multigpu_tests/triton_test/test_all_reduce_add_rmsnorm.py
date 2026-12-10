@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """
-TlLamport2RMSNorm (aiter/ops/triton/triton_rmsnorm): fused all-reduce +
+TlLamport2RMSNorm (aiter/ops/triton/comms/fused/all_reduce_add_rmsnorm.py): fused all-reduce +
 residual add + RMSNorm, bf16 and static-scale fp8 output. One-shot and
 two-shot row counts (also uneven parts), calls that alternate the two modes
 back to back, and a HIP graph replayed with new data. All ranks must get the
@@ -10,8 +10,8 @@ same bits. Also checks that TL2_CHECK_REPLICATED=1 rejects a residual that
 differs between ranks (the op requires a replicated residual). Runs on 2 and
 4 gfx950 GPUs, and with a 2-rank group on devices 2-3 (group rank != device).
 
-    python3 op_tests/multigpu_tests/triton_test/test_triton_rmsnorm.py
-    python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_triton_rmsnorm.py
+    python3 op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
+    python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
 """
 
 import multiprocessing as mp
@@ -41,7 +41,7 @@ pytestmark = pytest.mark.skipif(SKIP, reason="needs gfx950 GPUs")
 
 
 def _worker(rank, world, init_method, rows_list, offset):
-    from aiter.ops.triton.triton_rmsnorm import TlLamport2RMSNorm
+    from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm import TlLamport2RMSNorm
 
     torch.cuda.set_device(rank + offset)
     dev = torch.device("cuda", rank + offset)
@@ -177,15 +177,13 @@ def _worker(rank, world, init_method, rows_list, offset):
             del os.environ["TL2_CHECK_REPLICATED"]
         torch.cuda.synchronize()
         dist.barrier()
+        op.close()
         return failures
     finally:
         dist.destroy_process_group()
 
 
 def _run(world, rows_list, offset):
-    from aiter.ops.triton.triton_rmsnorm.tl_lamport2 import _load_ipc
-
-    _load_ipc()  # build the IPC helper once, before the ranks start
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with mp.Pool(processes=world) as pool:
@@ -197,7 +195,7 @@ def _run(world, rows_list, offset):
 
 
 @pytest.mark.parametrize("world,rows_idx,offset", CASES)
-def test_triton_rmsnorm(world, rows_idx, offset):
+def test_all_reduce_add_rmsnorm(world, rows_idx, offset):
     if torch.cuda.device_count() < world + offset:
         pytest.skip(f"needs {world + offset} GPUs")
     failures = _run(world, ROW_LISTS[rows_idx], offset)
@@ -206,16 +204,16 @@ def test_triton_rmsnorm(world, rows_idx, offset):
 
 if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
     if SKIP:
-        logger.warning("test_triton_rmsnorm skipped: needs gfx950 GPUs")
+        logger.warning("test_all_reduce_add_rmsnorm skipped: needs gfx950 GPUs")
     else:
         for world, rows_idx, offset in CASES:
             if torch.cuda.device_count() < world + offset:
                 logger.warning(
-                    f"test_triton_rmsnorm: {world} GPUs skipped, not enough GPUs"
+                    f"test_all_reduce_add_rmsnorm: {world} GPUs skipped, not enough GPUs"
                 )
                 continue
-            test_triton_rmsnorm(world, rows_idx, offset)
+            test_all_reduce_add_rmsnorm(world, rows_idx, offset)
             logger.info(
-                f"test_triton_rmsnorm: {world} GPUs, row list {rows_idx}, "
+                f"test_all_reduce_add_rmsnorm: {world} GPUs, row list {rows_idx}, "
                 f"device offset {offset} passed"
             )

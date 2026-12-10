@@ -1,6 +1,10 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
 """
-tl_lamport2.py -- all-reduce + residual-add + RMSNorm as 2 kernels, after
-aiter CAR's structure (2026-11-16). Plain Triton: runs with Triton 3.4+.
+Triton kernels of the fused all-reduce + residual add + RMSNorm op
+(aiter/ops/triton/comms/fused/all_reduce_add_rmsnorm.py): plain Triton,
+Triton 3.4+, gfx950.
 
 Kernel 1, _ar_kernel: Lamport all-reduce of x plus the residual, element-wise
 over the flat tensor in chunks of BLK words (2 bf16 per word), so any size
@@ -30,48 +34,12 @@ Inbox of each rank, int32 words: [one-shot | two-shot phase 1 | phase 2],
 each [3 buffers][NGPU sources][SLOT words].
 """
 
-import os
-
-import torch
-import torch.distributed as dist
 import triton
 import triton.language as tl
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-MAX_GPUS = 8
-_ipc = None
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
-
-def _load_ipc():
-    """JIT-build csrc/lamport_ipc.cpp into ~/.aiter/triton_rmsnorm/torch-<version>/
-    (TRITON_RMSNORM_BUILD_DIR overrides): one directory per torch build, and
-    the package directory may be read-only. Build once in one process before
-    a multi-rank run."""
-    global _ipc
-    if _ipc is None:
-        from torch.utils.cpp_extension import load
-
-        rocm = os.environ.get("ROCM_PATH", "/opt/rocm")
-        tag = torch.__version__.replace("+", "_")
-        root = os.environ.get(
-            "TRITON_RMSNORM_BUILD_DIR",
-            os.path.join(os.path.expanduser("~"), ".aiter", "triton_rmsnorm"),
-        )
-        build = os.path.join(root, f"torch-{tag}")
-        os.makedirs(build, exist_ok=True)
-        _ipc = load(
-            name="_lamport_ipc",
-            sources=[os.path.join(_HERE, "csrc", "lamport_ipc.cpp")],
-            extra_include_paths=[
-                os.path.join(_HERE, "csrc"),
-                os.path.join(rocm, "include"),
-            ],
-            extra_cflags=["-D__HIP_PLATFORM_AMD__"],
-            extra_ldflags=[f"-L{rocm}/lib", "-lamdhip64"],
-            build_directory=build,
-            verbose=False,
-        )
-    return _ipc
+ONE, TWO = 1, 2
 
 
 @triton.jit
@@ -92,33 +60,6 @@ def _pick(B0, B1, B2, B3, B4, B5, B6, B7, G: tl.constexpr):
     if G == 7:
         r = B7
     return r
-
-
-ONE, TWO = 1, 2
-
-
-def _no_buffer_ops():
-    """Compile and launch with Triton's AMD buffer-ops pass off, for these
-    kernels only. With it on (Triton 3.8 default), some masked inbox polls
-    became buffer loads that never saw the peers' pushes: every rank but one
-    waited forever (2026-11-16). Older Triton has no such knob."""
-    import contextlib
-
-    try:
-        from triton import knobs
-
-        amd = knobs.amd
-        assert hasattr(amd, "use_buffer_ops")
-    except (ImportError, AttributeError, AssertionError):  # Triton without the knob
-        return contextlib.nullcontext()
-
-    @contextlib.contextmanager
-    def scope():
-        with amd.scope():
-            amd.use_buffer_ops = False
-            yield
-
-    return scope()
 
 
 @triton.jit
@@ -225,7 +166,11 @@ def _rearm(
             tl.store(me + _hint(base + g * SLOT + offs), full)
 
 
-@triton.jit
+# repr: the config constants (not RANK / SLOT / BASE: per rank or per size)
+_ar_kernel_repr = make_kernel_repr("_ar_kernel", ["NGPU", "BLK", "MODE", "HAS_RES"])
+
+
+@triton.jit(repr=_ar_kernel_repr)
 def _ar_kernel(
     x_ptr,
     res_ptr,
@@ -373,7 +318,11 @@ def _bases_vec(B0, B1, B2, B3, B4, B5, B6, B7, NGPU: tl.constexpr):
     return v
 
 
-@triton.jit
+# repr: the config constants (not RANK / SLOT / BASE: per rank or per size)
+_ar_ws_kernel_repr = make_kernel_repr("_ar_ws_kernel", ["NGPU", "BLK", "HAS_RES"])
+
+
+@triton.jit(repr=_ar_ws_kernel_repr)
 def _ar_ws_kernel(
     x_ptr,
     res_ptr,
@@ -445,7 +394,11 @@ def _ar_ws_kernel(
     tl.store(cnt_ptr + pid, (c + 1) % 3)
 
 
-@triton.jit
+# repr: the config constants (not RANK / SLOT / BASE: per rank or per size)
+_ar_ws2_kernel_repr = make_kernel_repr("_ar_ws2_kernel", ["NGPU", "BLK", "HAS_RES"])
+
+
+@triton.jit(repr=_ar_ws2_kernel_repr)
 def _ar_ws2_kernel(
     x_ptr,
     res_ptr,
@@ -549,7 +502,11 @@ def _ar_ws2_kernel(
     tl.store(cnt_ptr + pid, (c + 1) % 3)
 
 
-@triton.jit
+# repr: the config constants (not RANK / SLOT / BASE: per rank or per size)
+_norm_kernel_repr = make_kernel_repr("_norm_kernel", ["W", "QUANT"])
+
+
+@triton.jit(repr=_norm_kernel_repr)
 def _norm_kernel(
     v_ptr,
     w_ptr,
@@ -580,285 +537,3 @@ def _norm_kernel(
         tl.store(out_ptr + offs, ((b_hi << 8) | b_lo).to(tl.int16))
     else:
         tl.store(out_ptr + offs, _pack(y_lo, y_hi))
-
-
-class TlLamport2RMSNorm:
-    """out, residual_out = RMSNorm(all-reduce(x) + residual), bf16 in, bf16 or
-    static-scale fp8 out, at most max_rows rows of hidden values (power of 2,
-    512 to 16384). one_shot_max_rows / two_shot_max_rows pick the mode.
-
-    residual and weight must be identical on all ranks, as in tensor
-    parallelism (the residual stream is replicated). In two-shot mode the
-    owner of each part adds its residual before rounding once, and the result
-    goes to every rank; adding each rank's own residual afterwards would round
-    twice. TL2_CHECK_REPLICATED=1 checks this on every eager call (slow:
-    a gloo all-gather; debug only)."""
-
-    # 256 words, 1 wave: best of the 2026-11-16 sweep (one wave also makes the
-    # wait loop's reduction wave-local)
-    def __init__(
-        self,
-        rank,
-        nGPU,
-        hidden,
-        max_rows,
-        blk_words=256,
-        num_warps=1,
-        one_shot_max_rows=4,
-        two_shot_max_rows=None,
-        device=None,
-    ):
-        """rank: position in the group (peer indexing only); device: this
-        process's GPU, default the current device (e.g. device 4 for rank 0
-        of a group on devices 4-7)."""
-        assert (
-            nGPU <= MAX_GPUS and hidden & (hidden - 1) == 0 and 512 <= hidden <= 16384
-        )
-        assert 0 <= rank < nGPU
-        self.rank, self.nGPU, self.hidden, self.max_rows = rank, nGPU, hidden, max_rows
-        if device is None:
-            device = torch.cuda.current_device()
-        dev = (
-            torch.device("cuda", device)
-            if isinstance(device, int)
-            else torch.device(device)
-        )
-        assert dev.type == "cuda" and dev.index is not None, "device must name one GPU"
-        self.words = hidden // 2
-        self.blk, self.num_warps = blk_words, num_warps
-        self.one_max = one_shot_max_rows
-        self.two_max = max_rows if two_shot_max_rows is None else two_shot_max_rows
-        max_words = max_rows * self.words
-        # slot: words a source can write at most (one-shot: all; two-shot: a part)
-        self.slot = triton.cdiv(max_words, blk_words) * blk_words
-        # wave-split chunk: 64 words per wave row (triton_ar sweep, 2026-11-16;
-        # was 256). TL2_WS_BLK overrides.
-        self.ws_blk = int(os.environ.get("TL2_WS_BLK", "64"))
-        self.max_programs = triton.cdiv(max_words, min(blk_words, self.ws_blk))
-        self.wave_split = os.environ.get("TL2_WS", "1") == "1" and nGPU in (2, 4, 8)
-        if self.wave_split:
-            # one-shot region for one_max rows, two-shot regions for one part
-            ws = self.ws_blk
-            self.slot1 = triton.cdiv(min(self.one_max, max_rows) * self.words, ws) * ws
-            self.slot2 = triton.cdiv(triton.cdiv(max_words, nGPU), ws) * ws
-            self.base2 = 3 * nGPU * self.slot1
-            words_total = 3 * nGPU * (self.slot1 + 2 * self.slot2)
-        else:
-            words_total = 9 * nGPU * self.slot
-        self.inbox_bytes = words_total * 4
-        self._buf = _load_ipc().UncachedIpcBuffer(
-            rank, nGPU, self.inbox_bytes, 0xFF, dev.index
-        )
-        # One counter row per mode: a round of one mode must not advance the
-        # other mode's buffers, which only that mode re-arms.
-        # row 2: the wave-split one-shot kernel (its own program geometry)
-        # rows 2 / 3: the wave-split one-shot / two-shot kernels
-        self.cnt = torch.zeros((4, self.max_programs), dtype=torch.int32, device=dev)
-
-        self._bases = None
-        self.norm_warps = min(16, self.words // 256)
-        # debug: TL2_MAXIT > 0 caps the polls and records missing values
-        self.maxit = int(os.environ.get("TL2_MAXIT", "0"))
-        self.dbg = torch.zeros(self.max_programs * 8, dtype=torch.int32, device=dev)
-
-    def register(self, gloo_group):
-        self._group = gloo_group
-        self._buf.exchange(gloo_group)
-        b = [int(v) for v in self._buf.get_peer_bases_cpu()]
-        self._bases = b + [b[self.rank]] * (MAX_GPUS - len(b))
-
-    def precompile(self, quant_modes=(False, True), has_res=(True, False)):
-        """Compile both kernels for every mode without running them. Call on
-        all ranks before the first collective call (debug aid for compile skew)."""
-        dev = self.cnt.device
-        z = torch.zeros(self.words * 8, dtype=torch.int32, device=dev)
-        with _no_buffer_ops():
-            for mode in (ONE, TWO):
-                for hr in has_res:
-                    _ar_kernel.warmup(
-                        z,
-                        z,
-                        z,
-                        self.cnt[0],
-                        16,
-                        self.dbg,
-                        *([1 << 40] * 8),
-                        RANK=self.rank,
-                        NGPU=self.nGPU,
-                        SLOT=self.slot,
-                        BLK=self.blk,
-                        MODE=mode,
-                        HAS_RES=hr,
-                        MAXIT=self.maxit,
-                        num_warps=self.num_warps,
-                        grid=(1,),
-                    )
-            for q in quant_modes:
-                _norm_kernel.warmup(
-                    z,
-                    z,
-                    z.view(torch.int16) if q else z,
-                    torch.ones(1, device=dev),
-                    1e-6,
-                    W=self.words,
-                    QUANT=q,
-                    FP8_MAX=448.0,
-                    num_warps=self.norm_warps,
-                    grid=(1,),
-                )
-
-    def mode(self, rows):
-        if rows <= self.one_max or self.nGPU == 1:
-            return ONE
-        return TWO
-
-    def __call__(self, x, residual, weight, eps, out_scale=None, parts=("ar", "norm")):
-        rows, hidden = x.shape
-        assert (
-            x.dtype == torch.bfloat16
-            and hidden == self.hidden
-            and rows <= self.max_rows
-        )
-        assert (
-            x.is_cuda and x.device == self.cnt.device
-        ), "x must be on this rank's device"
-        assert x.is_contiguous() and x.data_ptr() % 16 == 0
-        # the kernels read residual and weight as packed contiguous bf16 with
-        # no bounds or dtype checks of their own
-        if residual is not None:
-            assert residual.shape == x.shape and residual.dtype == x.dtype
-            assert residual.device == x.device
-            assert residual.is_contiguous() and residual.data_ptr() % 16 == 0
-        assert weight.shape == (hidden,) and weight.dtype == x.dtype
-        assert weight.device == x.device
-        assert weight.is_contiguous() and weight.data_ptr() % 16 == 0
-        quant = out_scale is not None
-        if quant:
-            assert out_scale.numel() == 1 and out_scale.dtype == torch.float32
-            assert out_scale.device == x.device and out_scale.is_contiguous()
-        out = torch.empty(
-            x.shape, dtype=torch.float8_e4m3fn if quant else x.dtype, device=x.device
-        )
-        res_out = torch.empty_like(x)
-        if rows == 0:
-            return out, (res_out if residual is not None else None)
-        if os.environ.get("TL2_CHECK_REPLICATED") == "1":
-            self._check_replicated(residual, weight)
-        nw = rows * self.words
-        with _no_buffer_ops():
-            self._launch(
-                x,
-                residual,
-                weight,
-                eps,
-                out_scale,
-                out,
-                res_out,
-                rows,
-                nw,
-                quant,
-                parts,
-            )
-        return out, (res_out if residual is not None else None)
-
-    def _check_replicated(self, residual, weight):
-        """Raise if residual or weight differs between ranks (debug; eager only)."""
-        if torch.cuda.is_current_stream_capturing():
-            return
-        for name, t in (("residual", residual), ("weight", weight)):
-            if t is None:
-                continue
-            # bit-exact digest: sum of the 16-bit patterns, as int64
-            mine = t.contiguous().view(torch.int16).to(torch.int64).sum().view(1).cpu()
-            parts = [torch.empty_like(mine) for _ in range(self.nGPU)]
-            dist.all_gather(parts, mine, group=self._group)
-            if any(int(p) != int(parts[0]) for p in parts):
-                raise ValueError(
-                    f"{name} differs between ranks: TlLamport2RMSNorm needs it "
-                    "identical on all ranks (two-shot mode adds the owner's)"
-                )
-
-    def _launch(
-        self,
-        x,
-        residual,
-        weight,
-        eps,
-        out_scale,
-        out,
-        res_out,
-        rows,
-        nw,
-        quant,
-        parts=("ar", "norm"),
-    ):
-        # parts: ("ar",) / ("norm",) run one kernel alone, for timing breakdowns
-        iv = lambda t: t.view(torch.int32)
-        mode = self.mode(rows)
-        if mode == ONE:
-            grid = triton.cdiv(nw, self.blk)
-        else:
-            part = triton.cdiv(triton.cdiv(nw, self.nGPU), self.blk) * self.blk
-            grid = part // self.blk
-        if "ar" in parts and mode == ONE and self.wave_split:
-            _ar_ws_kernel[(triton.cdiv(nw, self.ws_blk),)](
-                iv(x),
-                iv(residual) if residual is not None else iv(x),
-                iv(res_out),
-                self.cnt[2],
-                nw,
-                *self._bases,
-                RANK=self.rank,
-                NGPU=self.nGPU,
-                SLOT=self.slot1,
-                BLK=self.ws_blk,
-                HAS_RES=residual is not None,
-                num_warps=self.nGPU,
-            )
-        elif "ar" in parts and mode == TWO and self.wave_split:
-            part = triton.cdiv(triton.cdiv(nw, self.nGPU), self.ws_blk) * self.ws_blk
-            _ar_ws2_kernel[(part // self.ws_blk,)](
-                iv(x),
-                iv(residual) if residual is not None else iv(x),
-                iv(res_out),
-                self.cnt[3],
-                nw,
-                *self._bases,
-                RANK=self.rank,
-                NGPU=self.nGPU,
-                SLOT=self.slot2,
-                BLK=self.ws_blk,
-                HAS_RES=residual is not None,
-                BASE=self.base2,
-                num_warps=self.nGPU,
-            )
-        elif "ar" in parts:
-            _ar_kernel[(grid,)](
-                iv(x),
-                iv(residual) if residual is not None else iv(x),
-                iv(res_out),
-                self.cnt[mode - 1],
-                nw,
-                self.dbg,
-                *self._bases,
-                RANK=self.rank,
-                NGPU=self.nGPU,
-                SLOT=self.slot,
-                BLK=self.blk,
-                MODE=mode,
-                HAS_RES=residual is not None,
-                MAXIT=self.maxit,
-                num_warps=self.num_warps,
-            )
-        if "norm" in parts:
-            _norm_kernel[(rows,)](
-                iv(res_out),
-                iv(weight),
-                out.view(torch.int16) if quant else iv(out),
-                out_scale if quant else self.cnt,
-                eps,
-                W=self.words,
-                QUANT=quant,
-                FP8_MAX=float(torch.finfo(torch.float8_e4m3fn).max),
-                num_warps=self.norm_warps,
-            )
