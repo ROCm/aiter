@@ -31,7 +31,14 @@ from .protocol import (
     CTL_FAIL,
     RT_N,
     TR_N,
+    TR_SH0,
     ctl_words,
+)
+from .shared import (
+    SH_FALLBACK_TILE,
+    SH_MAX_EXPERTS,
+    shared_ctl_words,
+    shared_tile,
 )
 
 
@@ -117,8 +124,12 @@ class MegaKernel:
             npes=config.world_size,
             compact=compact,
         )
+        # Control words, trace stamps, route stamps, shared-expert counters.
         self.ctl = torch.zeros(
-            self._ctl_words + 2 * TR_N * self.workers + 8 * RT_N,
+            self._ctl_words
+            + 2 * TR_N * self.workers
+            + 8 * RT_N
+            + shared_ctl_words(max_tok_per_rank=geo.max_tokens_per_rank),
             dtype=torch.int32,
             device=device,
         )
@@ -143,6 +154,21 @@ class MegaKernel:
             return self.recv_lo < bound <= self.recv_hi
         return bound <= self.recv_cap
 
+    def serves_shared(self, shared_experts, tokens) -> bool:
+        """Whether this kernel can run ``shared_experts`` (SharedExperts) over
+        a step of ``tokens`` local tokens."""
+        n_sh, m_sh, hidden = shared_experts.output.shape
+        inter = shared_experts.a2.shape[-1]
+        tn = shared_tile(hidden, inter)[1]
+        return (
+            1 <= n_sh <= SH_MAX_EXPERTS
+            and m_sh == tokens
+            and hidden == self.config.hidden_dim
+            and tokens <= self.config.geometry.max_tokens_per_rank
+            and (2 * inter) % tn == 0
+            and hidden % tn == 0
+        )
+
     def _bound(self, recv_token_bound) -> int:
         return (
             self.config.max_recv if recv_token_bound is None else int(recv_token_bound)
@@ -162,41 +188,57 @@ class MegaKernel:
         tab2, bp2, g2 = lookup(w2, w2_scale, h, i, t["tile_n2"], t["tile_k2"])
         return (tab1, tab2), (bp1, g1 or 1, bp2, g2 or 1)
 
-    def _launcher(self, stage1_act, placed=(0, 1, 0, 1)):
-        key = (stage1_act, placed)
+    def _launcher(self, stage1_act, placed=(0, 1, 0, 1), shared=()):
+        """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
+        tile), or (). A tile that does not fit the CU's LDS beside this
+        kernel's arena falls back to ``SH_FALLBACK_TILE``."""
+        key = (stage1_act, placed, shared)
         if key not in self._launches:
-            config, arena = self.config, self.res.arena
-            geo = config.geometry
-            self._launches[key] = make_megakernel(
-                rank=config.rank,
-                npes=config.world_size,
-                experts=geo.experts,
-                experts_per_rank=config.experts_per_rank,
-                topk=config.topk,
-                model_dim=config.hidden_dim,
-                inter_dim=geo.inter_dim,
-                max_tok_per_rank=geo.max_tokens_per_rank,
-                cap=self.cap,
-                row_stride=self.row,
-                off_disp=arena.offset(self.regions[0]),
-                off_rowmap=arena.offset(self.regions[1]),
-                off_ctl=arena.offset(self.regions[2]),
-                off_comb_inp=arena.offset("comb_inp"),
-                comb_slot_stride=config.combine_slot_stride_for(0),
-                arena_handle=arena.handle,
-                stage1_act=stage1_act,
-                workers=self.workers,
-                ctas_per_cu=self.ctas_per_cu,
-                layout=self.layout,
-                mt_cap=self.mt_cap,
-                stream=self.stream,
-                b_placed1=placed[0],
-                loc_group1=placed[1],
-                b_placed2=placed[2],
-                loc_group2=placed[3],
-                **dict({"producers": STREAM_PRODUCERS}, **self.tile),
-            )
+            try:
+                self._launches[key] = self._build(stage1_act, placed, shared)
+            except ValueError as err:
+                if not shared or "do not fit one CU" not in str(err):
+                    raise
+                if tuple(shared[3]) == SH_FALLBACK_TILE:
+                    raise
+                self._launches[key] = self._build(
+                    stage1_act, placed, (*shared[:3], SH_FALLBACK_TILE)
+                )
         return self._launches[key]
+
+    def _build(self, stage1_act, placed, shared):
+        config, arena = self.config, self.res.arena
+        geo = config.geometry
+        return make_megakernel(
+            rank=config.rank,
+            npes=config.world_size,
+            experts=geo.experts,
+            experts_per_rank=config.experts_per_rank,
+            topk=config.topk,
+            model_dim=config.hidden_dim,
+            inter_dim=geo.inter_dim,
+            max_tok_per_rank=geo.max_tokens_per_rank,
+            cap=self.cap,
+            row_stride=self.row,
+            off_disp=arena.offset(self.regions[0]),
+            off_rowmap=arena.offset(self.regions[1]),
+            off_ctl=arena.offset(self.regions[2]),
+            off_comb_inp=arena.offset("comb_inp"),
+            comb_slot_stride=config.combine_slot_stride_for(0),
+            arena_handle=arena.handle,
+            stage1_act=stage1_act,
+            workers=self.workers,
+            ctas_per_cu=self.ctas_per_cu,
+            layout=self.layout,
+            mt_cap=self.mt_cap,
+            stream=self.stream,
+            b_placed1=placed[0],
+            loc_group1=placed[1],
+            b_placed2=placed[2],
+            loc_group2=placed[3],
+            shared_experts=shared,
+            **dict({"producers": STREAM_PRODUCERS}, **self.tile),
+        )
 
     def _activation(self):
         """(the builder's stage-1 epilogue code: 1 silu, 2 swiglu, 3 SiTUv2;
@@ -269,6 +311,7 @@ class MegaKernel:
             sl,
             1.0,
             1.0,
+            *(ptr(buf) for _ in range(9)),
             fx.Stream(torch.cuda.current_stream()),
         )
         self._line_up(self._launcher(stage1_act), args)
@@ -285,7 +328,11 @@ class MegaKernel:
         w2_scale,
         recv_token_bound=None,
         situ=(1.0, 1.0),
+        shared_experts=None,
     ):
+        """``shared_experts``: a SharedExperts over this step's hidden_states
+        (its prepared FP8 input), which the kernel runs and adds to the
+        output with the staged combine's rounding (megakernel.shared)."""
         import flydsl.compiler as flyc
         import flydsl.expr as fx
         import torch
@@ -327,7 +374,38 @@ class MegaKernel:
         w1_u8 = _grouped_weight_uint8(w1)
         w2_u8 = _grouped_weight_uint8(w2)
         (tab1, tab2), placed = self._placement(w1_u8, w1_scale, w2_u8, w2_scale)
-        launch = self._launcher(stage1_act, placed)
+        if shared_experts is None:
+            shared, sh_ptrs = (), [self.ctl.data_ptr()] * 9
+        else:
+            se = shared_experts
+            n_sh, m_sh, _ = se.output.shape
+            if not self.serves_shared(se, tokens):
+                raise ValueError(
+                    f"the megakernel takes 1..{SH_MAX_EXPERTS} shared experts "
+                    f"over this step's {tokens} tokens, got {n_sh} over {m_sh}"
+                )
+            inter = int(se.a2.shape[-1])
+            shared = (
+                int(n_sh),
+                inter,
+                float(self.config.recipe.compute.swiglu_limit),
+                shared_tile(self.config.hidden_dim, inter),
+            )
+            sh_ptrs = [
+                t.data_ptr()
+                for t in (
+                    se.x,
+                    se.x_scale,
+                    se.w1,
+                    se.w1_scale,
+                    se.w2,
+                    se.w2_scale,
+                    se.a2,
+                    se.a2_scale,
+                    se.output,
+                )
+            ]
+        launch = self._launcher(stage1_act, placed, shared)
         args = (
             ptr(self.a2.data_ptr()),
             ptr(disp),
@@ -352,6 +430,7 @@ class MegaKernel:
             sl,
             float(situ[0]),
             float(situ[1]),
+            *(ptr(p) for p in sh_ptrs),
             fx.Stream(torch.cuda.current_stream()),
         )
         if not self._lined_up:
@@ -406,7 +485,8 @@ class MegaKernel:
             if c.numel() == 0:
                 continue
             cols.append(f"{n}={c.min():.1f}/{c.median():.1f}/{c.max():.1f}")
-        rt = self.ctl[self._ctl_words + 2 * TR_N * self.workers :].view(torch.int64)
+        rt0 = self._ctl_words + 2 * TR_N * self.workers
+        rt = self.ctl[rt0 : rt0 + 8 * RT_N].view(torch.int64)
         rt = rt.view(RT_N, 4).cpu().double()
         ok = (rt[:, 0] >= t0) & (rt[:, 1] >= rt[:, 0])
         if ok.any():
@@ -422,6 +502,13 @@ class MegaKernel:
         cols.append(
             "cta0:" + ",".join(f"{n}={rel[0, 14 + k]:.1f}" for k, n in enumerate(lead))
         )
+        sh = tr[:, TR_SH0] >= t0
+        if sh.any():
+            cols.append(
+                f"shared:pre_end={rel[sh, TR_SH0].median():.1f}/{rel[sh, TR_SH0].max():.1f},"
+                f"post_end={rel[:, TR_SH0 + 1].max():.1f},"
+                f"post_items={int(tr[:, TR_SH0 + 2].clamp(0, 1 << 20).sum())}"
+            )
         if self.layout == "compact":
             x1 = rel[:, 23][tr[:, 23] >= t0]
             cols.append(

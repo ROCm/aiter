@@ -139,10 +139,13 @@ GATE_SLEEP = 32
 #: planned, GEMM1 done, GEMM2 done, combine flags seen, end. Slots 24-26 hold
 #: the CTA's GEMM item count, its last item's start and its first GEMM2
 #: item's start; slot 27 CTA 0's every-row-landed time (EARLY).
-TR_N = 30
+TR_N = 33
 TR_ITEMS, TR_LAST_ITEM, TR_FIRST_G2, TR_LANDED = 24, 25, 26, 27
 #: STREAM: a producer CTA's pipeline start and end.
 TR_PROD0, TR_PROD1 = 28, 29
+#: Shared experts (megakernel.shared): a CTA's end of the items before the
+#: plan and after the close, and its item count after the close.
+TR_SH0, TR_SH1, TR_SH2 = 30, 31, 32
 RT_N = 1024
 
 #: slots' W1 prefetch: the fewest tokens of a step that runs it, and the 16 B
@@ -953,6 +956,14 @@ def gemm_queue(kc, n_mt):
 
     XQ = bool(STREAM and kc.XQ)
     q_head = fx.Int32(CTL_QHEAD * 4) + par * fx.Int32(128)
+    # Shared experts on a CTA set (megakernel.shared, SH_CTAS): the top
+    # SH_CTAS CTAs run them first and take no static item -- the claims
+    # start past the other CTAs' and a shared CTA joins with one. The XCC
+    # queues have no static items; SLOC's stay by rank.
+    NSH = int(kc.SH_CTAS) if kc.SE else 0
+    SHQ = bool(NSH) and not XQ and not (kc.SLOC and not STREAM)
+    if const_expr(SHQ):
+        SQ = SQ - NSH
     if const_expr(XQ):
         # GEMM1 by XCC: XCC x runs n-tiles x, x + NXCC, ... of every m-tile,
         # so the m-tiles of one expert read each W1 slice through one L2.
@@ -1055,6 +1066,15 @@ def gemm_queue(kc, n_mt):
                     1,
                     SCOPE_DEV,
                 )
+                comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + old_q)
+            rocdl.s_wait_dscnt(0)
+            rocdl.s_barrier_signal(-1)
+            rocdl.s_barrier_wait(-1)
+            u = _uniform(comm_ops.load_i32_lds(bc_next))
+    if const_expr(SHQ):  # noqa: SIM102 - preserve DSL staging
+        if bid >= fx.Int32(G - NSH):
+            if is_t0:
+                old_q = _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
                 comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + old_q)
             rocdl.s_wait_dscnt(0)
             rocdl.s_barrier_signal(-1)
@@ -1383,10 +1403,19 @@ def reduce(kc):
     open_gates, peer_va, poll_peer_flags = kc.open_gates, kc.peer_va, kc.poll_peer_flags
     rank, rsrc_ids, stamp, tok = kc.rank, kc.rsrc_ids, kc.stamp, kc.tok
     wait_gate, wave, wave_gid = kc.wait_gate, kc.wave, kc.wave_gid
+    SE = kc.SE
+    if const_expr(SE):
+        sh_wait_done = kc.sh_wait_done
+        rsrc_sho = create_buffer_resource_from_addr(
+            fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, kc.sh_args[8])))
+        )
     # ======================== 5. REDUCE ========================
-    # CTA 0 alone polls the peers' comb_flag, then opens the gates.
+    # CTA 0 alone polls the peers' comb_flag (and the shared experts' last
+    # down tile), then opens the gates.
     if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
         poll_peer_flags(CF_OFF, 5)
+        if const_expr(SE):
+            sh_wait_done()
         stamp(18)
         open_gates(GATE_C, GATE_STRIDE)
         stamp(19)
@@ -1447,9 +1476,29 @@ def reduce(kc):
                         cache_modifier=SCOPE_SYS,
                     )
                     vals.append((valid, raw))
-            items.append((t, ch, in_u, vals))
+            # Shared expert e's bf16 [tok, H] rows (the down tiles stored
+            # them SCOPE_DEV, possibly from another XCC).
+            shs = []
+            if const_expr(SE):
+                o_dw = (
+                    t * fx.Int32(H) + ch * fx.Int32(RED_ELEMS) + lane * fx.Int32(8)
+                ) // fx.Int32(2)
+                for e in range_constexpr(SE):
+                    for j in range_constexpr(2):
+                        shs.append(
+                            buffer_load(
+                                rsrc_sho,
+                                o_dw
+                                + fx.Int32(e * H // 2) * tok
+                                + fx.Int32(WAVE * 4 * j),
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=SCOPE_DEV,
+                            )
+                        )
+            items.append((t, ch, in_u, vals, shs))
         for u in range_constexpr(RED_UN):
-            t, ch, in_u, vals = items[u]
+            t, ch, in_u, vals, shs = items[u]
             accs = [fx.full(8, 0.0, fx.Float32) for _ in range_constexpr(2)]
             for k in range_constexpr(K):
                 for j in range_constexpr(2):
@@ -1462,8 +1511,18 @@ def reduce(kc):
             ) // fx.Int32(2)
             if in_u:
                 for j in range_constexpr(2):
+                    # The staged combine's rounding: bf16(sum), then
+                    # bf16(f32(that) + f32(shared[e])) per shared expert.
+                    res = accs[j].to(fx.BFloat16)
+                    for e in range_constexpr(SE):
+                        res = (
+                            res.to(fx.Float32)
+                            + fx.Vector(shs[2 * e + j])
+                            .bitcast(fx.BFloat16)
+                            .to(fx.Float32)
+                        ).to(fx.BFloat16)
                     buffer_store(
-                        accs[j].to(fx.BFloat16).bitcast(fx.Int32),
+                        res.bitcast(fx.Int32),
                         rsrc_out,
                         o_dw + fx.Int32(WAVE * 4 * j),
                     )

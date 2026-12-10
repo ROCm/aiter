@@ -385,10 +385,18 @@ STREAM_RUN_ROWS = 8
 #: loads. EP4 simulating EP8, 640 tokens per rank: 64 producers -1.3% and the
 #: interleave -2.0% on their own against 282.9 us a layer. Real 2-node EP8, 640
 #: tokens per rank, interleaved with S1F (301.8): 48 producers 294.9, 32 299.6,
-#: 64 305.7, 128 306.2, 256 322.5.
+#: 64 305.7, 128 306.2, 256 322.5. Its GEMM2 runs four 128-deep stages
+#: instead of two 256-deep ones (same LDS): real EP4, 640 tokens per rank,
+#: interleaved, 274.5 -> 272.4 us a layer (three stages 276.4, five 273.8).
 STREAM_TILES = {
     (5120, 2304): dict(num_buffers=3, num_buffers2=3),  # noqa: C408
-    (3584, 3072): dict(num_buffers=3, producers=48, lds_interleave2=1),  # noqa: C408
+    (3584, 3072): dict(  # noqa: C408
+        num_buffers=3,
+        producers=48,
+        lds_interleave2=1,
+        tile_k2=128,
+        num_buffers2=4,
+    ),
     None: dict(num_buffers=3),  # noqa: C408
 }
 
@@ -415,6 +423,29 @@ REDUCE_ITEMS = {
 GEMM1_XCC_BY_MTILE = {
     (3584, 3072): 1,  # Kimi-K3
     None: 0,
+}
+
+#: The weight TDM loads' temporal hint (the builder's ``tdm_b_th``, gfx12
+#: CPol TH) of (GEMM1, GEMM2), by (hidden, inter). Each expert's weights are
+#: read once a launch (about one m-tile an expert), so streaming them leaves
+#: the cache to the rows. Kimi-K3 SiTUv2, real EP4, 640 tokens per rank, us a
+#: layer, four interleaved pairs: (0, 0) 276.8 -> (1, 1) 274.8; (1, 0) and
+#: (0, 1) alone 276.2.
+WEIGHT_TDM_TH = {
+    (3584, 3072): (1, 1),  # Kimi-K3
+    None: (0, 0),
+}
+
+#: (GEMM1, GEMM2) rows up to which an m-tile runs a second mainloop that
+#: issues its WMMAs for those rows only (the builder's ``mma_m_groups``), by
+#: (hidden, inter); 0 = one mainloop. A multiple of 16 above half the m-tile;
+#: the valid rows' results are the same. Kimi-K3 SiTUv2 (about 91 rows an
+#: expert), real EP4, 640 tokens per rank, us a layer, interleaved: (0, 0)
+#: 272.8 -> (96, 0) 268.6; (96, 96) 268.8, (0, 96) 272.6, (112, 112) 269.5,
+#: (80, 80) 276.3; a third mainloop at 112 rows 273.0.
+GEMM_SHORT_ROWS = {
+    (3584, 3072): (96, 0),  # Kimi-K3
+    None: (0, 0),
 }
 
 
