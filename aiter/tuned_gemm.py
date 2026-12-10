@@ -28,6 +28,7 @@ from aiter.jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.ops.gemm_op_a16w16 import gemm_a16w16_asm_has_kernel
 from aiter.ops.gemm_op_common import get_padded_m, warm_up_tuned_shape
 from aiter.plugin import route as _route
 
@@ -199,6 +200,19 @@ def get_GEMM_A16W16_tuned_config(
                         f"run on {runtime_gfx}; falling back to next candidate."
                     )
                     config = None
+            elif (
+                config["libtype"] == "asm"
+                and gemm_a16w16_asm_has_kernel(N, bpreshuffle, bias) != 1
+            ):
+                # The asm module's kernel table holds only the arches it was
+                # built for (GPU_ARCHS): without the running one, launching this
+                # row raises, so treat it as missing and let the default decide.
+                logger.warning(
+                    f"asm kernel '{config['kernelName']}' from tuned config has no "
+                    f"bf16gemm kernel table for {runtime_gfx} in this build; "
+                    "falling back to next candidate."
+                )
+                config = None
             if config is None:
                 continue
             # OPUS resolves kernel ids for the exact arch, so a borrowed gfx1250
@@ -277,6 +291,55 @@ def get_GEMM_A16W16_tuned_config(
     return None
 
 
+# FlyDSL HGEMM kernels that read a preshuffled B on gfx950, by the largest M each
+# serves (None: any M), tried in order. The skinny (psk) kernels only run
+# M <= block_m and are the fastest there; the full-tile (pft) kernel runs any M.
+# Served for N % 64 == 0 and K % 64 == 0. Only the fallback for a missing asm
+# kernel uses these.
+_FLYDSL_BPRESHUFFLE_FALLBACK = (
+    (
+        8,
+        "flydsl_hgemm_abf16_wbf16_bf16_t8x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
+    ),
+    (
+        16,
+        "flydsl_hgemm_abf16_wbf16_bf16_t16x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
+    ),
+    (
+        32,
+        "flydsl_hgemm_abf16_wbf16_bf16_t32x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
+    ),
+    (
+        None,
+        "flydsl_hgemm_abf16_wbf16_bf16_t128x128x64x4_ks1_w4x4x1_bias0_ktail0_gm0_pft_gfx950",
+    ),
+)
+
+
+def _flydsl_bpreshuffle_fallback_kernel(
+    M: int, N: int, K: int, gfx: str, dtype: str, otype: str
+) -> str | None:
+    """A FlyDSL kernel for a bf16 GEMM with a preshuffled B, or None.
+
+    Serves gfx950 bf16 -> bf16 with N % 64 == 0 and K % 64 == 0 (the kernels'
+    block_k, no K tail). None as well when FlyDSL is not importable.
+    """
+    if gfx != "gfx950" or N % 64 != 0 or K % 64 != 0:
+        return None
+    if eval(dtype) != dtypes.bf16 or eval(otype) != dtypes.bf16:
+        return None
+    try:
+        kernels = _get_flydsl_gemm_kernels()
+    except ImportError:
+        return None
+    for max_m, name in _FLYDSL_BPRESHUFFLE_FALLBACK:
+        if (max_m is None or M <= max_m) and kernels.get_flydsl_hgemm_kernel_params(
+            name
+        ) is not None:
+            return name
+    return None
+
+
 @functools.lru_cache(maxsize=4096)
 def get_GEMM_A16W16_config(
     M: int,
@@ -322,10 +385,34 @@ def get_GEMM_A16W16_config(
                 and K % 64 == 0
                 and (eval(otype) == dtypes.bf16 or eval(otype) == dtypes.fp32)
             ):
-                default_config["libtype"] = "asm"
-                default_config["solidx"] = 0
-                default_config["splitK"] = None
-                default_config["kernelName"] = None
+                if gemm_a16w16_asm_has_kernel(N, True, bias) == 1:
+                    default_config["libtype"] = "asm"
+                    default_config["solidx"] = 0
+                    default_config["splitK"] = None
+                    default_config["kernelName"] = None
+                else:
+                    # The asm heuristic would select nothing and its launch would
+                    # raise -- under CUDA-graph capture that takes the server down.
+                    # A preshuffled B cannot go to torch, so fall back to FlyDSL.
+                    fly_name = _flydsl_bpreshuffle_fallback_kernel(
+                        M, N, K, gfx, dtype, otype
+                    )
+                    assert fly_name is not None, (
+                        f"no solution for {M=} {N=} {K=} {dtype=} {otype=} {bias=}, "
+                        f"{bpreshuffle=}: the gemm_a16w16_asm module has no bf16gemm "
+                        f"kernel for {gfx} (built without it in GPU_ARCHS?) and no "
+                        "FlyDSL fallback serves this shape"
+                    )
+                    logger.warning(
+                        f"gemm_a16w16_asm has no bf16gemm kernel for {gfx} at "
+                        f"N={N} bpreshuffle=True bias={bias}; the module was likely "
+                        f"built without {gfx} in GPU_ARCHS (GPU_ARCHS="
+                        f"{os.environ.get('GPU_ARCHS', 'native')!r} now). Falling back "
+                        f"to FlyDSL {fly_name} for M={M} K={K}."
+                    )
+                    default_config["libtype"] = "flydsl"
+                    default_config["solidx"] = 0
+                    default_config["kernelName"] = fly_name
             else:
                 assert (
                     False
