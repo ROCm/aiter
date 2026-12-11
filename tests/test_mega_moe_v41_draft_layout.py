@@ -161,6 +161,22 @@ def test_large_m_capacities_send_bf16_rows():
     assert not large_m_layout_mtpr(512, **V41_FLASH_EP8_SHAPE)
 
 
+def test_ep2_draft_orders_rows_from_3072_tokens():
+    """The EP2 draft's large-input kernels take the ordered schedule from cfg.EP2_DRAFT_BIG_TOKENS tokens a rank (the
+    rows an expert V4.1-Flash EP2 holds at its 12288); V4.1-Flash EP2 keeps its own threshold.
+    """
+    ep2 = dict(DRAFT_EP2_SHAPE, experts_per_rank=192)
+    for quant in ("a8w4", "a4w4"):
+        for mtpr in LARGE_M_MTPRS[1:]:
+            for bucket in large_m_buckets(mtpr):
+                draft = select_fused_config(
+                    bucket, mtpr, quant=quant, **DRAFT_EP2_SHAPE
+                )
+                target = select_fused_config(bucket, mtpr, quant=quant, **ep2)
+                assert draft.fused_stage1.big_tokens == cfg.EP2_DRAFT_BIG_TOKENS
+                assert target.fused_stage1.big_tokens == 12288
+
+
 def test_small_m_max_mtpr():
     """The draft layout's small-input route reaches 1024 rows a rank; every other layout keeps SMALL_M_MAX_MTPR."""
     assert small_m_max_mtpr(**DRAFT_SHAPE) == DRAFT_SMALL_MAX == 1024
