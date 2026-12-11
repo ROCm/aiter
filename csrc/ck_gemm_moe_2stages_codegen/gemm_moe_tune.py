@@ -501,7 +501,11 @@ def _load_e2e_routes(path, shapes):
             raise ValueError(
                 f"Missing captured E2E routes for (token, expert, topk)={key}"
             )
-        ids, weights = captures[key]
+        capture = captures[key]
+        if not isinstance(capture, (tuple, list)) or len(capture) not in (2, 3):
+            raise ValueError(f"Expected (IDs, weights[, live token count]) for {key}")
+        ids, weights = capture[:2]
+        live = capture[2] if len(capture) == 3 else None
         token, expert, topk = key
         if not (
             isinstance(ids, torch.Tensor)
@@ -514,13 +518,20 @@ def _load_e2e_routes(path, shapes):
             raise ValueError(
                 f"Expected int32 IDs and float32 weights of shape {(token, topk)} for {key}"
             )
+        if isinstance(live, torch.Tensor):
+            if live.numel() != 1 or live.dtype not in (torch.int32, torch.int64):
+                raise ValueError(f"Expected one integer live token count for {key}")
+            live = live.item()
+        if live is not None and (type(live) is not int or not 0 <= live <= token):
+            raise ValueError(f"Invalid live token count for {key}: {live!r}")
         if (
-            (ids < 0).any()
+            (ids < -1).any()
+            or ((ids == -1) & (weights != 0)).any()
             or (ids >= expert).any()
             or not torch.isfinite(weights).all()
         ):
             raise ValueError(f"Invalid expert ID or nonfinite route weight for {key}")
-        routes[key] = (ids.contiguous(), weights.contiguous())
+        routes[key] = (ids.contiguous(), weights.contiguous(), live)
     return routes
 
 
@@ -953,9 +964,11 @@ _ZERO_OUTPUT_ERROR = "error:output is all zeros (kernel produced no output)"
 def _invalid_output_status(out, ref):
     if not _all_finite(ref):
         return "error:nonfinite reference"
+    if ref.count_nonzero() == 0:
+        return "error:reference is all zeros or empty"
     if not _all_finite(out):
         return "mismatch:nonfinite output"
-    if out.count_nonzero() == 0 and ref.count_nonzero() > 0:
+    if out.count_nonzero() == 0:
         return _ZERO_OUTPUT_ERROR
     return None
 
@@ -1201,7 +1214,8 @@ class FmoeTuner(TunerCommon):
             metavar="FILE.pt",
             help="Use captured routes for --e2e_tune. Save a torch dictionary keyed by "
             "(token, expert, topk), with each value a pair of [token, topk] tensors "
-            "(int32 expert IDs, float32 routing weights). Include every requested "
+            "(int32 expert IDs, float32 weights) or a triple adding the live token count. "
+            "Use ID -1 with zero weight for unused slots. Include every requested "
             "physical width and its padded serving tier.",
         )
         self.parser.add_argument(
@@ -5888,13 +5902,21 @@ class FmoeTuner(TunerCommon):
                 w2_qt_fmoe.is_shuffled = True
 
                 routes = getattr(args, "_captured_e2e_routes", None)
+                live = None
+                routing_args = {}
                 if routes is None:
                     score = torch.randn((token, expert), dtype=dtype, device="cuda")
                     topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
                 else:
-                    ids, weights = routes[(token, expert, topk)]
+                    ids, weights, live = routes[(token, expert, topk)]
                     topk_ids = ids.to(hidden.device)
                     topk_weights = weights.to(hidden.device)
+                    if live is not None:
+                        routing_args["num_local_tokens"] = torch.tensor(
+                            [live], dtype=torch.int32, device=hidden.device
+                        )
+                        # Padding must not determine the reference activation scale.
+                        hidden[live:].zero_()
                 if q_type == QuantType.per_1x128:
                     a1_qt, a1_scale = aiter.pertoken_quant(
                         hidden.view(token, -1, 128), quant_dtype=q_dtype_a
@@ -5959,6 +5981,7 @@ class FmoeTuner(TunerCommon):
                     dtype=dtype,
                     num_warmup=args.warmup,
                     num_iters=args.iters,
+                    **routing_args,
                 )
                 # a16wi4: per_1x32_i4_quant stores int4 in an int8 container.
                 # The torch reference detects int4 weights by the i4x2 dtype, so
@@ -5983,6 +6006,9 @@ class FmoeTuner(TunerCommon):
                     doweight_stage1=doweight_stage1,
                     swiglu_limit=swiglu_limit,
                 )
+                if live is not None:
+                    # The serving kernel leaves inactive output rows unspecified.
+                    out, ref = out[:live], ref[:live]
                 invalid_status = _invalid_output_status(out, ref)
                 if invalid_status:
                     diag = tensor_compare_diagnostics(ref, out)

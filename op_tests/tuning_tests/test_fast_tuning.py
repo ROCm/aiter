@@ -208,7 +208,8 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             def candidate(measure_args, **kwargs):
                 self.assertIs(observed[0], measure_args._captured_e2e_routes)
                 self.assertEqual(list(tuner.untunedf.token), [384, 512])
-                for key, (ids, weights) in observed[0].items():
+                for key, (ids, weights, live) in observed[0].items():
+                    self.assertIsNone(live)
                     self.assertTrue(torch.equal(ids, captures[key][0]))
                     self.assertTrue(torch.equal(weights, captures[key][1]))
                 return timings
@@ -226,6 +227,41 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 tuner.e2e_tune(args)
                 measure.assert_called_once()
             self.assertFalse(hasattr(args, "_captured_e2e_routes"))
+
+    def test_captured_padding_and_live_token_count(self):
+        import tempfile
+
+        import torch
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        key = (32, 385, 7)
+        ids = torch.arange(7, dtype=torch.int32).expand(32, 7).clone()
+        weights = torch.ones_like(ids, dtype=torch.float32)
+        ids[1:3, -2:] = -1
+        weights[1:3, -2:] = 0
+        shapes = _ptpc_shapes([32])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "routes.pt"
+            for value, expected in (
+                (4, 4),
+                (torch.tensor([4], dtype=torch.int32), 4),
+                (0, 0),
+                (32, 32),
+            ):
+                torch.save({key: (ids, weights, value)}, path)
+                i, w, live = moe._load_e2e_routes(path, shapes)[key]
+                self.assertEqual(live, expected)
+                self.assertTrue(torch.equal(ids, i) and torch.equal(weights, w))
+            for invalid in (-1, 33, 1.5, True, torch.tensor([1.0, 2.0])):
+                with self.subTest(invalid=invalid):
+                    torch.save({key: (ids, weights, invalid)}, path)
+                    with self.assertRaisesRegex(ValueError, "live token count"):
+                        moe._load_e2e_routes(path, shapes)
+            weights[1, -1] = 1
+            torch.save({key: (ids, weights, 4)}, path)
+            with self.assertRaisesRegex(ValueError, "Invalid expert ID"):
+                moe._load_e2e_routes(path, shapes)
 
     def test_fp16_hidden_is_ineligible_for_ptpc(self):
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
@@ -869,6 +905,11 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                     moe._invalid_output_status(invalid, invalid),
                     "error:nonfinite reference",
                 )
+        for empty in (torch.zeros_like(finite), finite[:0]):
+            self.assertEqual(
+                moe._invalid_output_status(empty, empty),
+                "error:reference is all zeros or empty",
+            )
         self.assertIsNone(moe._invalid_output_status(finite, finite))
         self.assertEqual(
             moe._invalid_output_status(torch.zeros_like(finite), finite),
