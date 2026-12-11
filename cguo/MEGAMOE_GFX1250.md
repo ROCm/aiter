@@ -89,6 +89,27 @@
 - 分离版本以前记的是在录 graph 那一步失败（11-05 在另一个容器里的 both/both 也卡在 capture 预热，见 `~/mega.md`）。
   这次在镜像的 mori 上它停在 arena setup（缺 ROCm/mori#844）；换成新 mori 后能正常录 graph，见「naive MegaMoE / mori 版本」。
 
+## main 上 MegaMoE full 支持的模型（12-11，main `9367c4644`）
+
+MegaMoE full（S1F + GEMM2 融合 scatter，`MegaMoEGfx1250`）不按模型名开关，按形状走（hidden、inter、每卡专家数、topk、
+EP 大小）。下表是 main 上有调优行或实测记录的模型。
+
+| 模型 | 形状（hidden / inter / 专家 / topk） | EP | 主要 PR（合入日期） |
+|---|---|---|---|
+| DeepSeek-V4-Pro | 7168 / 3072 / 384 / 6 | EP4；EP8 有调优行；EP2 在 #8889 验过 | #4785（08-21）：gfx1250 MegaMoE 的第一个 PR（stage2），在这个形状上测；`bench_mega_moe.py` 的默认参数也是它（61 层）。#5489（09-17）：DSV4 conc2048 decode 优化。#8189（12-01）：EP8 调优行（`tuned_grouped_fmoe.csv`，expert 48）。#8889（12-02）：S1F 打包 A 的 store 数溢出 storecnt，V4-Pro 服务起不来，这个 PR 修的 |
+| DeepSeek-V4.1 Flash | 5120 / 2304 / 384 / 6；融合 shared 后 topk 7，EP4 每卡 97 个专家 | EP2 / 4 / 8 / 16 | #7068（10-28）：第一批调优行，EP2 / 4 / 8，a4w4 和 a8w4，在 MegaMoE 融合流程里调。#7315（11-03）：S1F 默认开，默认值在 DSV4.1 Flash DEP4 上调。#5899（11-13）：EP2 / EP4 所有宽度走 S1F，加 97 专家行。#7960（11-14）、#7921（11-26）：EP4 重调和 prefill。#8189（12-01）：EP8 / EP16 所有宽度走 S1F。#9124（12-09）：EP16 decode tile 和 compact plan 的 LDS 上限 |
+| DeepSeek-R1 | 7168 / 2048 / 256 / 8；融合 shared 后 EP4 每卡 65 个专家，topk 9 | EP4 | #6430（10-30）：bench 加 `--fused_shared_experts`，按 ATOM DP+EP 和 DeepSeek-R1 的跑法。#7726（11-13）：DSR1 EP 调优。#8262（11-23）：DSR1 EP4 MegaMoE 的 ep_fused=1 调优行，tpr 12288 每层 2361 → 1994.5 us |
+| Kimi-K3 | 3584 / 3072 / 每卡 112 个专家（EP8）/ 16，SiTUv2 | EP8（两台机器） | #8189（12-01）：tile_m 128 的 S1F 放开到 EP5–8，(8, 16) 接收上限 8192，EP8 调优行，`tdm_b_th` 接进 S1F。tpr 320 每层 275.7 → 231.0 us |
+
+- S1F 覆盖范围（`s1f_ctl.py` 的 `_S1F_MAX_RECV_BY_SHAPE`，默认上限 4096）：
+  - topk 6（V4-Pro、V4.1 Flash）在 EP2 / 4 / 8 / 16 不设上限；topk 7（V4.1 Flash 融合 shared）在 EP2 / 4 不设上限。
+  - K3 的 (8, 16) 上限 8192。
+  - DSR1 的 (4, 9) 不在表里，用 4096：接收量超过 4096（约 tpr 455 以上）回退成分开的 dispatch + GEMM1。
+  - prefill 的 256 tile + 打包 A 只对 hidden 5120（V4.1 Flash）开；V4-Pro 没测，不开（#8889）。
+- 不在 main 上：K3 的 decode megakernel（#7345）只在 `k3-455-dev` 分支（#9096 移植）。
+- 不算支持：Qwen3.5-35B-A3B 的 CSV 有 gfx1250 EP4 行（#6915，11-26），但提交没有说明，找不到 MegaMoE 实测；
+  MiniMax M3、GPT-OSS、Kimi K2、Qwen3.8 的 CSV 没有 EP 行，只用于 TP / 单卡 grouped MoE。
+
 ## baseline case：DSV4.1 Flash EP4，融合 shared expert，tpr 256
 
 | 项 | 值 | 依据 |
