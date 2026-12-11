@@ -43,6 +43,8 @@ _HIP_MEMCPY_D2D_NO_CU = 1024  # hipMemcpyDeviceToDeviceNoCU (hip/driver_types.h)
 _ALIGN = 256  # every chunk starts 256-byte aligned in the send / recv regions
 _PART_ALIGN = 16  # SDMA linear copies: 16-byte granules
 _BLOCK = 64  # threads of the two kernels; thread p serves peer p
+_WAVE = 32  # gfx1250
+_SDMA_REMOTE_SIGNAL = 1 << 3  # mori.cco.device.ops.SdmaFlags.REMOTE_SIGNAL
 _SPIN_LIMIT = 1 << 26  # polls before a wait gives up (s_sleep 1 apiece: seconds)
 
 # ctrl region, int32 words
@@ -68,6 +70,12 @@ def _hip():
     ]
     lib.hipMemcpyAsync.restype = ctypes.c_int
     return lib
+
+
+@functools.cache
+def _has_put2d_ptr() -> bool:
+    with open(sdma_bitcode(), "rb") as f:
+        return b"cco_sdma_put2d_ptr__thread" in f.read()
 
 
 @functools.cache
@@ -102,6 +110,15 @@ def _kernels(rank: int, world: int, nq: int):
     )
     sig_slot = link_extern(
         ffi("cco_sdma_signal_slot", ["uint64", "int32", "int32"], "uint64"),
+        bitcode_path=bc,
+    )
+    put2d_ptr = link_extern(
+        ffi(
+            "cco_sdma_put2d_ptr__thread",
+            ["uint64", "int32", "uint64", "int32", "uint64", "int32"]
+            + ["int32", "int32", "int32", "int32"],
+            "int32",
+        ),
         bitcode_path=bc,
     )
     tag = f"r{rank}_w{world}_q{nq}"
@@ -165,6 +182,75 @@ def _kernels(rank: int, world: int, nq: int):
             if tid == i32(0):
                 g_st_sys(ctrl + fx.Int64(4 * _EPOCH), epoch)
 
+    # post2d: one wave per (peer, queue). Lanes of one wave posting to different
+    # (peer, queue) are submitted one group after another (~3.5 us per 2D group),
+    # waves run side by side; still one poster per (peer, queue).
+    block2d = world * nq * _WAVE
+    if block2d > 1024:
+        raise ValueError(f"world={world} x num_queues={nq}: > 1024 threads")
+
+    @flyc.kernel(name=f"aiter_sdma_a2a_post2d_{tag}", known_block_size=[block2d, 1, 1])
+    def post2d_kernel(
+        dc: fx.Int64,
+        bases: fx.Int64,
+        base: fx.Int64,
+        off_send: fx.Int64,
+        off_recv: fx.Int64,
+        off_ctrl: fx.Int64,
+        chunk: fx.Int64,
+        row_bytes: fx.Int32,
+        rows: fx.Int32,
+        part_rows: fx.Int32,
+        live: fx.Int32,
+    ):
+        # post_kernel with layout="rows": my chunk for the peer (rows x
+        # row_bytes) lands as columns rank * row_bytes .. of the peer's
+        # [rows, world * row_bytes] receive region; part_rows rows a queue,
+        # the last queue takes the remainder
+        tid = fx.Int32(gpu.thread_id("x"))
+        slot = tid // i32(_WAVE)
+        p = slot // i32(nq)
+        q = slot - p * i32(nq)
+        ctrl = base + off_ctrl
+        fault = ctrl + fx.Int64(4 * _FAULT)
+        epoch = g_ld_sys(ctrl + fx.Int64(4 * _EPOCH)) + i32(1)
+        rpb = rsrc(bases)
+        dpitch = row_bytes * i32(world)
+        # q // (nq - 1) is 1 on the last queue only (no `if`: a device branch)
+        last = q // i32(nq - 1) if nq > 1 else i32(1)
+        height = part_rows + last * (rows - part_rows * i32(nq))
+        if live == i32(1):  # noqa: SIM102 (each `if` is a device branch)
+            if tid - slot * i32(_WAVE) == i32(0):  # noqa: SIM102
+                if p != i32(rank):
+                    peer = fx.Int64(bld(rpb, p * i32(8), 0, T.i64))
+                    if q == i32(0):
+                        g_st_sys(peer + off_ctrl + fx.Int64(4 * (_READY + rank)), epoch)
+                    spin_until(
+                        ctrl + fx.Int64(4 * _READY) + fx.Int64(p) * fx.Int64(4),
+                        epoch,
+                        fault,
+                    )
+                    y = fx.Int64(part_rows * q)
+                    put2d_ptr(
+                        dc,
+                        p,
+                        peer
+                        + off_recv
+                        + fx.Int64(row_bytes) * fx.Int64(rank)
+                        + y * fx.Int64(dpitch),
+                        dpitch,
+                        base + off_send + chunk * fx.Int64(p) + y * fx.Int64(row_bytes),
+                        row_bytes,
+                        row_bytes,
+                        height,
+                        q,
+                        _SDMA_REMOTE_SIGNAL,
+                    )
+        gpu.barrier()
+        if live == i32(1):  # noqa: SIM102 (each `if` is a device branch)
+            if tid == i32(0):
+                g_st_sys(ctrl + fx.Int64(4 * _EPOCH), epoch)
+
     @flyc.kernel(name=f"aiter_sdma_a2a_wait_{tag}", known_block_size=[_BLOCK, 1, 1])
     def wait_kernel(dc: fx.Int64, base: fx.Int64, off_ctrl: fx.Int64, live: fx.Int32):
         tid = fx.Int32(gpu.thread_id("x"))
@@ -203,6 +289,35 @@ def _kernels(rank: int, world: int, nq: int):
         ).launch(grid=(1, 1, 1), block=[_BLOCK, 1, 1], stream=stream)
 
     @flyc.jit
+    def post2d(
+        dc: fx.Int64,
+        bases: fx.Int64,
+        base: fx.Int64,
+        off_send: fx.Int64,
+        off_recv: fx.Int64,
+        off_ctrl: fx.Int64,
+        chunk: fx.Int64,
+        row_bytes: fx.Int32,
+        rows: fx.Int32,
+        part_rows: fx.Int32,
+        live: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        post2d_kernel(
+            dc,
+            bases,
+            base,
+            off_send,
+            off_recv,
+            off_ctrl,
+            chunk,
+            row_bytes,
+            rows,
+            part_rows,
+            live,
+        ).launch(grid=(1, 1, 1), block=[block2d, 1, 1], stream=stream)
+
+    @flyc.jit
     def wait(
         dc: fx.Int64,
         base: fx.Int64,
@@ -214,7 +329,7 @@ def _kernels(rank: int, world: int, nq: int):
             grid=(1, 1, 1), block=[_BLOCK, 1, 1], stream=stream
         )
 
-    return flyc, fx, post, wait
+    return flyc, fx, post, post2d, wait
 
 
 class SdmaAllToAll:
@@ -223,7 +338,12 @@ class SdmaAllToAll:
     ``send_view`` / ``recv_view`` are views of the fixed regions: a producer can
     write its input straight into ``send_view`` (no copy-in), and the output of
     a call stays in ``recv_view`` until the next call. ``all_to_all(inp)`` copies
-    ``inp`` in first when it is not already the send view."""
+    ``inp`` in first when it is not already the send view.
+
+    ``layout="rows"``: the input is a [world * R, C] matrix and the output is
+    [R, world * C] (chunk i at columns i * C ..), the gather of the lm_head
+    logits, written in place by 2D SDMA copies instead of a permute afterwards.
+    Needs MORI's ``cco_sdma_put2d_ptr__thread`` and R >= num_queues."""
 
     def __init__(
         self,
@@ -232,11 +352,24 @@ class SdmaAllToAll:
         group=None,
         num_queues: int = 4,
         own_copy: str = "cu",
+        layout: str = "stacked",
         device=None,
     ):
         if own_copy not in ("cu", "sdma"):
             raise ValueError(f"own_copy={own_copy!r}: 'cu' or 'sdma'")
+        if layout not in ("stacked", "rows"):
+            raise ValueError(f"layout={layout!r}: 'stacked' or 'rows'")
+        if layout == "rows" and own_copy != "cu":
+            raise ValueError("layout='rows' copies the own chunk with the CU")
+        if layout == "rows" and not _has_put2d_ptr():
+            # checked up front: a kernel that fails to load leaves a HIP error
+            # that the next torch launch reports as its own
+            raise RuntimeError(
+                "layout='rows' needs MORI's cco_sdma_put2d_ptr__thread "
+                "(ROCm/mori#1202), not in " + sdma_bitcode()
+            )
         self.own_copy = own_copy
+        self.layout = layout
         self.comm = SdmaComm(group=group, num_queues=num_queues, device=device)
         self.group = group
         self.rank, self.world, self.nq = self.comm.rank, self.comm.world, num_queues
@@ -255,7 +388,7 @@ class SdmaAllToAll:
             self.comm.offset("recv"),
             self.comm.offset("ctrl"),
         )
-        flyc, fx, post, wait = _kernels(self.rank, self.world, num_queues)
+        flyc, fx, post, post2d, wait = _kernels(self.rank, self.world, num_queues)
         self._fx = fx
         stream = fx.Stream(torch.cuda.current_stream())
         dc, bases, base = (
@@ -266,19 +399,36 @@ class SdmaAllToAll:
         off_send, off_recv, off_ctrl = self._offs
         # flyc.compile launches the kernel on its example arguments: live=0 makes
         # that launch a no-op (a live one would post puts and bump the counters).
-        self._post = flyc.compile(
-            post,
-            dc,
-            bases,
-            base,
-            off_send,
-            off_recv,
-            off_ctrl,
-            _ALIGN,
-            _PART_ALIGN,
-            0,
-            stream,
-        )
+        if layout == "rows":
+            self._post = flyc.compile(
+                post2d,
+                dc,
+                bases,
+                base,
+                off_send,
+                off_recv,
+                off_ctrl,
+                _ALIGN,
+                _PART_ALIGN,
+                num_queues,
+                1,
+                0,
+                stream,
+            )
+        else:
+            self._post = flyc.compile(
+                post,
+                dc,
+                bases,
+                base,
+                off_send,
+                off_recv,
+                off_ctrl,
+                _ALIGN,
+                _PART_ALIGN,
+                0,
+                stream,
+            )
         self._wait = flyc.compile(wait, dc, base, off_ctrl, 0, stream)
         torch.cuda.synchronize(self.comm.device)
 
@@ -301,14 +451,18 @@ class SdmaAllToAll:
             )
         return chunk
 
-    def start(self, nbytes: int, stream=None) -> None:
+    def start(self, nbytes: int, stream=None, row_bytes: int = 0) -> None:
         """Enqueue the posts of one all-to-all of ``nbytes`` (the whole input) and
-        the own-chunk copy. The send region must hold the input in stream order."""
+        the own-chunk copy. The send region must hold the input in stream order.
+        ``row_bytes``: the input's row size, for layout="rows"."""
         stream = stream or torch.cuda.current_stream()
         chunk = self._chunk_of(nbytes)
-        part = chunk // self.nq // _PART_ALIGN * _PART_ALIGN
         off_send, off_recv, off_ctrl = self._offs
         c = self.comm
+        if self.layout == "rows":
+            self._start_rows(chunk, int(row_bytes), stream)
+            return
+        part = chunk // self.nq // _PART_ALIGN * _PART_ALIGN
         self._post(
             c.dev_comm.ptr,
             c.bases.data_ptr(),
@@ -338,6 +492,41 @@ class SdmaAllToAll:
             if err:
                 raise RuntimeError(f"hipMemcpyAsync (own chunk) failed: {err}")
 
+    def _start_rows(self, chunk: int, row_bytes: int, stream) -> None:
+        if row_bytes <= 0 or row_bytes % _PART_ALIGN or chunk % row_bytes:
+            raise ValueError(
+                f"row of {row_bytes} B: needs a multiple of {_PART_ALIGN} B "
+                f"dividing the chunk ({chunk} B)"
+            )
+        rows = chunk // row_bytes
+        if rows < self.nq or row_bytes * self.world >= 1 << 31:
+            raise ValueError(
+                f"{rows} rows of {row_bytes} B: needs >= {self.nq} rows and "
+                "a 32-bit output pitch"
+            )
+        off_send, off_recv, off_ctrl = self._offs
+        c = self.comm
+        self._post(
+            c.dev_comm.ptr,
+            c.bases.data_ptr(),
+            c.base,
+            off_send,
+            off_recv,
+            off_ctrl,
+            chunk,
+            row_bytes,
+            rows,
+            rows // self.nq,
+            1,
+            self._fx.Stream(stream),
+        )
+        own = self.rank * chunk
+        recv = c.storage[off_recv : off_recv + self.world * chunk]
+        with torch.cuda.stream(stream):
+            recv.view(rows, self.world, row_bytes)[:, self.rank].copy_(
+                c.storage[off_send + own : off_send + own + chunk].view(rows, row_bytes)
+            )
+
     def wait(self, stream=None) -> None:
         """Enqueue the wait for every peer's chunk of the last ``start``."""
         stream = stream or torch.cuda.current_stream()
@@ -348,12 +537,22 @@ class SdmaAllToAll:
 
     def all_to_all(self, inp: torch.Tensor) -> torch.Tensor:
         """``all_to_all_single`` of ``inp`` (contiguous, dim 0 split in ``world``
-        equal parts). Returns the receive view, valid until the next call."""
+        equal parts). Returns the receive view, valid until the next call:
+        ``inp``'s shape, or [R, world * C] for layout="rows" (``inp`` 2D)."""
         if not inp.is_contiguous():
             raise ValueError("input must be contiguous")
         send = self.send_view(inp.shape, inp.dtype)
         if inp.data_ptr() != send.data_ptr():
             send.copy_(inp)
+        if self.layout == "rows":
+            if inp.dim() != 2 or inp.shape[0] % self.world:
+                raise ValueError("layout='rows' takes a [world * R, C] input")
+            row_bytes = inp.shape[1] * inp.element_size()
+            self.start(inp.numel() * inp.element_size(), row_bytes=row_bytes)
+            self.wait()
+            return self.recv_view(
+                (inp.shape[0] // self.world, inp.shape[1] * self.world), inp.dtype
+            )
         self.start(inp.numel() * inp.element_size())
         self.wait()
         return self.recv_view(inp.shape, inp.dtype)

@@ -24,6 +24,9 @@ Methods, each returning this rank's [R, V]:
   sdma       aiter.ops.sdma_all_to_all.SdmaAllToAll (x copied into its send
              region) + the permute
   sdma_zc    x already in the SDMA send region + the permute
+  sdma2d     SdmaAllToAll(layout="rows"): 2D SDMA copies write [R, V] directly
+             (x copied into its send region), no permute
+  sdma2d_zc  the same with x already in the send region
 
 Every method is first compared bit for bit with rccl. Timing: --rounds calls
 back to back behind a pre-spin (the GPU time, not the host launch rate), the
@@ -59,8 +62,17 @@ PERF_ROWS = (6, 12, 48, 96, 192, 384, 768, 1536)
 CHECK_ROWS = (6, 96, 768)
 RACE_ROWS = 96
 RACE_ITERS = 8
-METHODS = ("rccl", "allgather", "cu", "cu_reg", "sdma", "sdma_zc")
-GRAPHABLE = ("allgather", "cu", "cu_reg", "sdma", "sdma_zc")
+METHODS = (
+    "rccl",
+    "allgather",
+    "cu",
+    "cu_reg",
+    "sdma",
+    "sdma_zc",
+    "sdma2d",
+    "sdma2d_zc",
+)
+GRAPHABLE = ("allgather", "cu", "cu_reg", "sdma", "sdma_zc", "sdma2d", "sdma2d_zc")
 
 
 def _free_port() -> int:
@@ -77,18 +89,35 @@ class Exchange:
         self.vshard = VOCAB // world
         self.ca = tp.device_communicator.ca_comm
         self.sdma, self.sdma_err = None, ""
+        self.sdma2d, self.sdma2d_err = None, ""
         if use_sdma:
-            try:
-                from aiter.ops.sdma_all_to_all import SdmaAllToAll
+            from aiter.ops.sdma_all_to_all import SdmaAllToAll
 
+            try:
                 self.sdma = SdmaAllToAll(
                     max_rows * self.vshard * 2, group=tp.cpu_group, num_queues=4
                 )
             except Exception as exc:  # noqa: BLE001 -- reported, the rest still runs
                 self.sdma_err = f"{type(exc).__name__}: {exc}"
+            try:
+                # one queue: more add post cost, not bandwidth (R=768: 118.8 us
+                # with 1, 124.8 with 4, 153 with 8)
+                self.sdma2d = SdmaAllToAll(
+                    max_rows * self.vshard * 2,
+                    group=tp.cpu_group,
+                    num_queues=1,
+                    layout="rows",
+                )
+            except Exception as exc:  # noqa: BLE001 -- reported, the rest still runs
+                self.sdma2d_err = f"{type(exc).__name__}: {exc}"
 
     def methods(self):
-        return [m for m in METHODS if self.sdma is not None or not m.startswith("sdma")]
+        def ok(m):
+            if m.startswith("sdma2d"):
+                return self.sdma2d is not None
+            return self.sdma is not None or not m.startswith("sdma")
+
+        return [m for m in METHODS if ok(m)]
 
     def data(self, rows, seed):
         gen = torch.Generator(device="cuda").manual_seed(1000 * seed + self.rank)
@@ -110,6 +139,8 @@ class Exchange:
             self.tp.all_to_all_buffer(x.shape, x.dtype, 0).copy_(x)
         elif method == "sdma_zc":
             self.sdma.send_view(x.shape, x.dtype).copy_(x)
+        elif method == "sdma2d_zc":
+            self.sdma2d.send_view(x.shape, x.dtype).copy_(x)
 
     def call(self, method, x, rows):
         """One exchange of x [W * R, V / W]; returns [R, V]. For cu_reg and
@@ -133,6 +164,13 @@ class Exchange:
             self.sdma.start(x.numel() * x.element_size())
             self.sdma.wait()
             return self.unpack(self.sdma.recv_view(x.shape, x.dtype), rows)
+        if method == "sdma2d":
+            return self.sdma2d.all_to_all(x)
+        if method == "sdma2d_zc":
+            row_bytes = x.shape[1] * x.element_size()
+            self.sdma2d.start(x.numel() * x.element_size(), row_bytes=row_bytes)
+            self.sdma2d.wait()
+            return self.sdma2d.recv_view((rows, VOCAB), x.dtype)
         raise ValueError(method)
 
     def served(self, method, x):
@@ -168,8 +206,8 @@ def _check(ex, rows):
     assert torch.equal(
         ex.tp.all_to_all(x, 0, 0), recv
     ), f"R={rows}: cu (gather 0) differs"
-    if ex.sdma is not None:
-        assert not ex.sdma.faulted, "an SDMA wait gave up"
+    for op in (ex.sdma, ex.sdma2d):
+        assert op is None or not op.faulted, "an SDMA wait gave up"
 
 
 def _check_race(ex, rows=RACE_ROWS, iters=RACE_ITERS):
@@ -297,6 +335,10 @@ def _worker(rank, world, port, args, results):
     ex = Exchange(tp, rank, world, max_rows, use_sdma=not args.no_sdma)
     if ex.sdma_err and rank == 0:
         logger.warning("SDMA all-to-all unavailable, not compared: %s", ex.sdma_err)
+    if ex.sdma2d_err and rank == 0:
+        logger.warning(
+            "2D SDMA all-to-all unavailable, not compared: %s", ex.sdma2d_err
+        )
     if not args.no_check:
         for rows in CHECK_ROWS:
             _check(ex, rows)
@@ -306,8 +348,9 @@ def _worker(rank, world, port, args, results):
         results.put((rank, [_perf_rows(ex, r, args) for r in perf_rows]))
     torch.cuda.synchronize()
     tp.barrier()
-    if ex.sdma is not None:
-        ex.sdma.close()
+    for op in (ex.sdma, ex.sdma2d):
+        if op is not None:
+            op.close()
     destroy_model_parallel()
     destroy_distributed_environment()
 
