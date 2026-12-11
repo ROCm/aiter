@@ -137,8 +137,10 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
     """
     import pandas as pd
 
+    from aiter.jit.core import normalize_fmoe_flags
+
     df = pd.read_csv(tune_file, dtype={"_tag": str})
-    df = ensure_gfx_column(df)
+    df = normalize_fmoe_flags(ensure_gfx_column(df))
     if tag is not None:
         tags = df["_tag"] if "_tag" in df.columns else pd.Series("", index=df.index)
         df = df[tags.fillna("").astype(str) == tag]

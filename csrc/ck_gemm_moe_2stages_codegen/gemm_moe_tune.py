@@ -492,6 +492,12 @@ def _read_e2e_output(path, keys):
 
 def _gfx942_flydsl_tuning_quant_type(row):
     """Quantization for the shape probe, or None for unsupported PTPC dtypes."""
+    try:
+        hidden_dtype = _parse_tuning_type(row["dtype"])
+    except ValueError:
+        return None
+    if hidden_dtype != torch.bfloat16:
+        return None
     if row["q_type"] == str(QuantType.No):
         return "no"
     if row["q_type"] != str(QuantType.per_Token):
@@ -7162,8 +7168,10 @@ class FmoeTuner(TunerCommon):
     _legacy_table_gfx = None
 
     def _normalize_tuned_identity(self, frame):
+        from aiter.jit.core import normalize_fmoe_flags
         from aiter.moev2.dispatch.tuned import ensure_gfx_column
 
+        frame = normalize_fmoe_flags(frame)
         if "gfx" in self.keys and "cu_num" in frame:
             return ensure_gfx_column(frame, legacy_gfx=self._legacy_table_gfx)
         return super()._normalize_tuned_identity(frame)
@@ -7219,9 +7227,11 @@ class FmoeTuner(TunerCommon):
                 ]
                 if len(dedup_cols) == len(self.keys):
                     if getattr(args, "e2e_tune", False):
-                        keys = _gfx942_serving_shapes(self.untunedf[dedup_cols])
-                        mask = pd.MultiIndex.from_frame(keys).isin(
-                            pd.MultiIndex.from_frame(self.tunedf[dedup_cols])
+                        keys = _gfx942_serving_shapes(
+                            self._normalize_tuned_identity(self.untunedf[dedup_cols])
+                        )
+                        mask = keys.apply(tuple, axis=1).isin(
+                            self.tunedf[dedup_cols].apply(tuple, axis=1)
                         )
                     else:
                         mask = self._already_tuned_mask(dedup_cols)
@@ -7320,7 +7330,7 @@ class FmoeTuner(TunerCommon):
             _write_csv_atomic(
                 pd.DataFrame(columns=self.columns), output_file, index=False
             )
-        physical = self.untunedf.assign(
+        physical = self._normalize_tuned_identity(self.untunedf).assign(
             token=_gfx942_token_counts(self.untunedf["token"])
         )
         # Additional CSVs are read-only. Inserting a key owned by one of
@@ -7366,7 +7376,10 @@ class FmoeTuner(TunerCommon):
         problems = {}
         for position, (_, row) in enumerate(shapes.iterrows()):
             quant = _gfx942_flydsl_tuning_quant_type(row)
-            if not row["use_g1u1"] or row["doweight_stage1"] or quant is None:
+            if (row["use_g1u1"], row["doweight_stage1"]) != (
+                True,
+                False,
+            ) or quant is None:
                 continue
             problems[position] = _Problem(
                 batch=int(row["token"]),
@@ -7379,6 +7392,7 @@ class FmoeTuner(TunerCommon):
                 quant_type=quant,
             )
         if not problems:
+            print("No eligible gfx942 FlyDSL shapes to tune.")
             return
 
         results_base = self._gfx942_e2e_baselines(
@@ -7459,6 +7473,8 @@ class FmoeTuner(TunerCommon):
         YELLOW = "\033[1;33m"
         RED = "\033[0;31m"
         END = "\033[0m"
+        attempted = 0
+        valid_timings = 0
         for config_string in get_tune_space():
             config = Config.from_string(config_string)
             eligible_indices = [
@@ -7468,6 +7484,7 @@ class FmoeTuner(TunerCommon):
             ]
             if not eligible_indices:
                 continue
+            attempted += len(eligible_indices)
             all_untunedf = self.untunedf
             self.untunedf = shapes.iloc[eligible_indices].reset_index(drop=True)
             try:
@@ -7511,6 +7528,7 @@ class FmoeTuner(TunerCommon):
                         f"{k['name']} {RED} {e2e_us=:.3f} {status=} {END} {kernelName1}"
                     )
                     continue
+                valid_timings += 1
                 print(
                     f"{k['name']} {YELLOW} {float(k['e2e_us_base']):.3f}us -> {float(e2e_us):.3f}us (err: {err_ratio*100:.0f}%) {END} {kernelName1}"
                 )
@@ -7607,6 +7625,10 @@ class FmoeTuner(TunerCommon):
                 ]
             _write_csv_atomic(merged_df, output_file, index=False)
             print(f"{output_file} has been updated with {len(tune_results)} entries!")
+        elif not attempted:
+            print("No eligible gfx942 FlyDSL configs for the requested shapes.")
+        elif not valid_timings:
+            print(f"No valid candidate timings in {attempted} attempted comparisons.")
         else:
             print("No improvements found during e2e tuning.")
 

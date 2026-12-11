@@ -308,6 +308,25 @@ AITER_CONFIG_PAGED_MQA_LOGITS = os.getenv(
 )
 
 
+def normalize_fmoe_flags(frame):
+    """Use the same MoE shape keys for boolean and numeric CSV flag spellings."""
+    flags = {
+        "true": True,
+        "1": True,
+        "1.0": True,
+        "false": False,
+        "0": False,
+        "0.0": False,
+    }
+    columns = {}
+    for name in ("use_g1u1", "doweight_stage1"):
+        if name in frame and not frame[name].empty:
+            values = frame[name]
+            parsed = values.astype(str).str.strip().str.lower().map(flags)
+            columns[name] = parsed.where(parsed.notna(), values)
+    return frame.assign(**columns) if columns else frame
+
+
 def _runtime_power_selection() -> bool:
     """True when a running ``import aiter`` asked for power tables (AITER_SELECT).
 
@@ -618,6 +637,8 @@ class AITER_CONFIG:
 
         # Numeric columns compare as numbers, so 256 and 256.0 are one shape.
         comparable = merge_df.apply(as_numbers)
+        if merge_name in ("tuned_fmoe", "tuned_grouped_fmoe"):
+            comparable = normalize_fmoe_flags(comparable)
         duplicated_mask = comparable.duplicated(subset=dedup_keys, keep=False)
         if not duplicated_mask.any():
             return

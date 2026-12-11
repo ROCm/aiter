@@ -126,6 +126,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             ):
                 with self.subTest(act=act, weight=weight):
                     row = {
+                        "dtype": "torch.bfloat16",
                         "q_type": str(moe.QuantType.per_Token),
                         "q_dtype_a": act,
                         "q_dtype_w": weight,
@@ -133,6 +134,50 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                     self.assertEqual(
                         moe._gfx942_flydsl_tuning_quant_type(row), expected
                     )
+
+    def test_fp16_hidden_is_ineligible_for_ptpc(self):
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        row = _ptpc_shapes([32]).iloc[0].copy()
+        row["dtype"] = "torch.float16"
+        self.assertIsNone(moe._gfx942_flydsl_tuning_quant_type(row))
+
+    def test_mixed_boolean_keys_survive_serving_merge(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.moev2.dispatch import tuned
+
+        shapes = _ptpc_shapes([32, 256])
+        keys = list(shapes.columns)
+        with tempfile.TemporaryDirectory() as directory:
+            base, overlay = (
+                Path(directory) / name for name in ("base.csv", "overlay.csv")
+            )
+            shapes.iloc[:1].assign(kernelName1="first", us=20).to_csv(base, index=False)
+            other = shapes.iloc[1:].assign(
+                use_g1u1=1, doweight_stage1=0, kernelName1="second", us=21
+            )
+            other.to_csv(overlay, index=False)
+
+            def merge():
+                return AITER_CONFIGS.update_config_files(
+                    os.pathsep.join(map(str, (base, overlay))),
+                    "tuned_fmoe",
+                    output_dir=directory,
+                )
+
+            tables = tuned.read_table(merge(), keys, False)
+            for key, name in zip(
+                shapes.itertuples(index=False, name=None), ("first", "second")
+            ):
+                with self.subTest(token=key[2]):
+                    hit, tier = tuned.lookup_table_key(key, tables)
+                    self.assertIsNotNone(hit)
+                    self.assertEqual((hit["kernelName1"], tier), (name, key[2]))
+            other.assign(token=32).to_csv(overlay, index=False)
+            with self.assertRaisesRegex(RuntimeError, "duplicate shape"):
+                merge()
 
     def test_e2e_tune_skips_unknown_weight_and_writes_native_fp8_key(self):
         import importlib
