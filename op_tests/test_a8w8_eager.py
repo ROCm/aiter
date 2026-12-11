@@ -20,6 +20,7 @@ import contextlib
 import itertools
 import json
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -164,6 +165,30 @@ def _host_us(fn, iters=50):
     return elapsed / iters * 1e6
 
 
+# Each arm is timed four times, in ABBA order twice, so that neither arm is
+# always the one timed first; the tables report the medians.
+TIMING_ORDER = ("op", "eager", "eager", "op") * 2
+
+
+def _time(candidates, what):
+    """Median device us (`run_perftest`) and host us (`_host_us`) per call of
+    each arm of ``candidates`` over `TIMING_ORDER`; each device time is logged."""
+    runs = {name: ([], []) for name in candidates}
+    for name in TIMING_ORDER:
+        device, host = runs[name]
+        device.append(run_perftest(candidates[name])[1])
+        host.append(_host_us(candidates[name]))
+    aiter.logger.info(
+        "%s: device us per run %s",
+        what,
+        {name: [round(us, 2) for us in device] for name, (device, _) in runs.items()},
+    )
+    return {
+        name: (statistics.median(device), statistics.median(host))
+        for name, (device, host) in runs.items()
+    }
+
+
 def _row(case, calls, custom_op, bitwise=None):
     """A row of the path table: the call reached a custom op iff ``custom_op``."""
     path = "custom op" if calls else "fast path"
@@ -189,14 +214,15 @@ def test_gemm(m, n, k, dtype, config):
         assert y.dtype == dtype and y.shape == (m, n)
         ret["bitwise"] = _check_bits(y, candidates["op"], f"GEMM {m}x{n}x{k}")
         for name, fn in candidates.items():
-            result, us = run_perftest(fn)
-            err = checkAllclose(ref.float(), result.float(), msg=f"{name}: ")
+            err = checkAllclose(ref.float(), fn().float(), msg=f"{name}: ")
             assert err == 0, f"{name}: {err:.2%} of elements off the reference"
+            ret[f"{name} err"] = err
+        timed = _time(candidates, f"GEMM {m}x{n}x{k} {dtype} {config}")
+        for name, (us, host_us) in timed.items():
             ret[f"{name} us"] = us
-            ret[f"{name} host us"] = _host_us(fn)
+            ret[f"{name} host us"] = host_us
             ret[f"{name} TFLOPS"] = flops / us / 1e6
             ret[f"{name} TB/s"] = nbytes / us / 1e6
-            ret[f"{name} err"] = err
     return ret
 
 
@@ -216,10 +242,12 @@ def test_quant(shape, in_dtype, quant_dtype):
     nbytes = x.numel() * (x.element_size() + q.element_size())
     ret = {"gfx": get_gfx_runtime()}
     for name, fn in candidates.items():
-        (q, scale), us = run_perftest(fn)
+        q, scale = fn()
         _check_quant(x, q, scale, name)
+    timed = _time(candidates, f"quant {shape} {in_dtype} -> {quant_dtype}")
+    for name, (us, host_us) in timed.items():
         ret[f"{name} us"] = us
-        ret[f"{name} host us"] = _host_us(fn)
+        ret[f"{name} host us"] = host_us
         ret[f"{name} TB/s"] = nbytes / us / 1e6
     return ret
 
