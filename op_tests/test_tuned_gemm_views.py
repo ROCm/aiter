@@ -255,3 +255,46 @@ def test_skinny_honors_padded_destination_and_weight(monkeypatch):
     assert actual is out
     torch.testing.assert_close(out, x.reshape(m, k) @ w.T, rtol=0, atol=0)
     assert torch.all(storage[:, n] == -17)
+
+
+def test_rejects_weight_with_different_logical_k(monkeypatch):
+    x = torch.zeros((2, 3, 32), dtype=torch.bfloat16)[:, :2]
+    w = torch.zeros((64, 32), dtype=x.dtype)[:, :16]
+    monkeypatch.setattr(
+        _arch, "_device_arch_and_cu", lambda device: pytest.fail("unexpected dispatch")
+    )
+    with pytest.raises(ValueError, match="weight"):
+        gemm.tgemm.mm(x, w)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_flydsl_gfx950_padded_fp32_output(monkeypatch, native):
+    if native and (
+        not torch.cuda.is_available()
+        or _arch._device_arch_and_cu(torch.device("cuda", 0)) != ("gfx950", 256)
+    ):
+        pytest.skip("gfx950 FlyDSL configuration")
+    if not native:
+        monkeypatch.setattr(
+            _arch, "_device_arch_and_cu", lambda device: ("gfx950", 256)
+        )
+
+        def launch(a, b, *, out, **kw):
+            assert out is None or out.is_contiguous()
+            return torch.mm(a.float(), b.float().T, out=out)
+
+        monkeypatch.setattr(gemm._get_flydsl_gemm_kernels(), "flydsl_hgemm", launch)
+    device = "cuda" if native else "cpu"
+    n, k = (6144, 2048) if native else (16, 32)
+    x = torch.ones((2, 3, k), device=device, dtype=torch.bfloat16)[:, :2]
+    w = torch.ones((n, k), device=device, dtype=x.dtype)
+    cfg = {
+        "libtype": "flydsl",
+        "solidx": 91,
+        "kernelName": "flydsl_hgemm_abf16_wbf16_fp32_t16x16x128x6_ks1_w1x1x1_bias0_ktail0_gm4_pft_gfx950",
+    }
+    monkeypatch.setattr(gemm, "get_GEMM_A16W16_config", lambda **kw: cfg)
+    store = torch.full((4, n + 1), -17.0, device=device)
+    out = store[:, :n]
+    assert gemm.tgemm.mm(x, w, otype=torch.float32, out=out) is out
+    assert torch.all(out == k) and torch.all(store[:, n] == -17)

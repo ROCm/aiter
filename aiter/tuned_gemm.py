@@ -503,6 +503,8 @@ def _gemm_a16w16(
     # needs a packed input but still uses the requested accumulator dtype.
     inp_view = A.flatten(0, -2) if batched else A
     m, k = inp_view.shape
+    if B.ndim != 2 or B.size(1) != k:
+        raise ValueError(f"gemm_a16w16: expected weight [N, {k}], got {tuple(B.shape)}")
     n = B.shape[0]
     use_bias = bias is not None
     otype = otype if otype is not None else inp_view.dtype
@@ -848,10 +850,11 @@ def flydsl_gemm(
         policy = flydsl_config["policy"]
     else:
         policy = "ht" if flydsl_config["use_half_tile_interleaved"] else "ft"
+    direct = out if out is None or out.is_contiguous() else None
     result = flydsl_gemm_kernels.flydsl_hgemm(
         inp,
         weights,
-        out=out,
+        out=direct,
         bias=fused_bias,
         block_m=flydsl_config["block_m"],
         block_n=flydsl_config["block_n"],
@@ -874,7 +877,7 @@ def flydsl_gemm(
         result = result.to(bias.dtype) + bias if out is None else result.add_(bias)
     if otype is not None and result.dtype != otype:
         result = result.to(otype)
-    return result
+    return _into(out, result)
 
 
 def opus_gemm(
