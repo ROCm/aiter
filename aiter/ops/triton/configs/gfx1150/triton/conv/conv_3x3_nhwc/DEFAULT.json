@@ -342,14 +342,6 @@
             "num_warps": 2,
             "waves_per_eu": 2
         },
-        "N=2,C=320,H=64,W=64,K=640,R=3,S=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1": {
-            "BLOCK_K": 32,
-            "BLOCK_M": 64,
-            "BLOCK_N": 128,
-            "GROUP_SIZE_M": 4,
-            "num_stages": 1,
-            "num_warps": 2
-        },
         "N=2,C=640,H=128,W=128,K=320,R=3,S=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1": {
             "BLOCK_K": 64,
             "BLOCK_M": 64,
@@ -366,31 +358,6 @@
             "num_stages": 1,
             "num_warps": 2,
             "waves_per_eu": 2
-        },
-        "N=2,C=640,H=32,W=32,K=1280,R=3,S=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1": {
-            "BLOCK_K": 32,
-            "BLOCK_M": 128,
-            "BLOCK_N": 64,
-            "GROUP_SIZE_M": 4,
-            "num_stages": 1,
-            "num_warps": 2
-        },
-        "N=2,C=640,H=64,W=64,K=640,R=3,S=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1": {
-            "BLOCK_K": 32,
-            "BLOCK_M": 64,
-            "BLOCK_N": 128,
-            "GROUP_SIZE_M": 8,
-            "num_stages": 1,
-            "num_warps": 2,
-            "waves_per_eu": 2
-        },
-        "N=2,C=640,H=64,W=64,K=640,R=3,S=3,sh=2,sw=2,ph=1,pw=1,dh=1,dw=1": {
-            "BLOCK_K": 32,
-            "BLOCK_M": 64,
-            "BLOCK_N": 64,
-            "GROUP_SIZE_M": 1,
-            "num_stages": 2,
-            "num_warps": 2
         },
         "N=2,C=960,H=128,W=128,K=320,R=3,S=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1": {
             "BLOCK_K": 64,
