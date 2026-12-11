@@ -3439,8 +3439,13 @@ def launch_gemm_a8w4_tdm(
                 # the FP8 task reuses the same arena with a different layout.
                 workgroup_barrier()
                 shared_tasks = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
+                # Start shared work at the first worker with fewer routed tiles.
+                shared_offset = tasks % persistent_workers
+                shared_worker = (
+                    fx.block_idx.x + persistent_workers - shared_offset
+                ) % persistent_workers
                 for shared_task_id in range(
-                    fx.block_idx.x, shared_tasks, persistent_workers
+                    shared_worker, shared_tasks, persistent_workers
                 ):
                     shared_task(
                         arg_shared_out,
