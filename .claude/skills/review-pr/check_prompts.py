@@ -247,6 +247,30 @@ def check_runner_label_exclusive():
     return 0
 
 
+def check_lanes_var_wired():
+    """queue_gate.py divides its wait by AITER_REVIEW_LANES, the number of runner agents on
+    the box. The count arrives as a repo var the workflow must pass through -- and one it
+    does not pass is not an error anyone sees: from the day the second agent is registered,
+    every requester is quoted a single-lane wait, N times too long, and the too-deep refusal
+    fires N times early, silently. The reader and the pass-through must move together."""
+    gate = (HERE / "queue_gate.py").read_text(encoding="utf-8")
+    wf = WORKFLOW.read_text(encoding="utf-8")
+    reads = 'tunable(env, "AITER_REVIEW_LANES"' in gate
+    passed = re.search(r"AITER_REVIEW_LANES: \$\{\{ vars\.AITER_REVIEW_LANES \}\}", wf)
+    if reads and passed:
+        print("\u2705 the gate reads AITER_REVIEW_LANES and the workflow passes it")
+        return 0
+    if reads:
+        print("\u274c queue_gate.py reads AITER_REVIEW_LANES but the workflow does not pass it "
+              "-- the repo var would silently do nothing")
+        return 1
+    if passed:
+        print("\u274c the workflow passes AITER_REVIEW_LANES but queue_gate.py no longer reads it")
+        return 1
+    print("\u274c neither queue_gate.py nor the workflow mentions AITER_REVIEW_LANES")
+    return 1
+
+
 def check_publish_needs_post_flag():
     """_publish.py's only closure against posting with excess write access is its missing
     `--post` flag: on the self-hosted box it falls back to ~/.git-credentials, a human PAT
@@ -436,6 +460,7 @@ def main():
     bad += check_no_self_trigger()
     bad += check_notified_handoff()
     bad += check_runner_label_exclusive()
+    bad += check_lanes_var_wired()
     bad += check_publish_needs_post_flag()
     bad += check_publish_review_is_advisory()
     bad += check_anchoring_has_a_citation_check()

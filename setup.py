@@ -24,7 +24,7 @@ this_dir = os.path.dirname(os.path.abspath(__file__))
 OPT_COMPILER_CONFIG = os.path.join(this_dir, "aiter", "jit", "optCompilerConfig.json")
 PACKAGE_NAME = "amd-aiter"
 
-FLYDSL_VERSION = "flydsl==0.5.3"
+FLYDSL_VERSION = "flydsl==0.5.5"
 
 BUILD_TARGET = os.environ.get("BUILD_TARGET", "auto")
 PREBUILD_KERNELS = int(os.environ.get("PREBUILD_KERNELS", "0"))
@@ -133,6 +133,11 @@ if _torch_version_below("2.9.1"):
     )
     print(
         "[aiter] To use aiter-compatible triton, please upgrade torch to 2.9.1 or later."
+    )
+elif sys.version_info < (3, 11):
+    print(
+        "[aiter] aiter's triton (3.9) needs Python 3.11 or newer; skipping the triton install"
+        f"{f' (keeping {_triton_info[0]}=={_triton_info[1]})' if _triton_info else ''}."
     )
 elif AITER_USE_SYSTEM_TRITON and _triton_info:
     print(
@@ -414,7 +419,11 @@ if PREBUILD_KERNELS != 0:
             get_worker_count(), len(all_opts_args_build)
         )
 
-        # --- FlyDSL AOT pre-compilation (MOE + GEMM, before CK) ---
+        # --- FlyDSL AOT pre-compilation (MoE and MegaMoE, before CK) ---
+        # The tuned GEMM tables are not replayed here: the runtime builds the
+        # FlyDSL kernels of a GEMM shape on the device, the first time a
+        # process looks the shape up (aiter/ops/flydsl/aot_warm_up.py).
+        # AITER_FLYDSL_AOT_PREBUILD_GEMM=1 replays them here too.
         if not IS_WINDOWS:
             _prev_aot_import = os.environ.get("AITER_AOT_IMPORT")
             os.environ["AITER_AOT_IMPORT"] = "1"

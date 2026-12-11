@@ -1035,12 +1035,14 @@ def test_a_comparison_made_at_capture_is_the_one_every_replay_runs(monkeypatch):
 import aiter.fused_moe
 import aiter.mla
 import aiter.ops.attention
+import aiter.ops.gemm_fusion.sp_qkv.op
 import aiter.ops.gemm_op_a8w8
 import aiter.ops.mha
 import aiter.ops.mhc
 import aiter.ops.mla_sparse_prefill
 import aiter.ops.pa_sparse_prefill_opus
 import aiter.ops.quant
+import aiter.ops.sample
 import aiter.ops.topk
 import aiter.ops.triton.attention.kda
 import aiter.ops.triton.attention.pa_mqa_logits
@@ -1112,11 +1114,12 @@ def _mhc_result():
     return (_z(2, 4, 1), _z(2, 4, 4), _z(2, 64, dtype=torch.bfloat16), _z(2, 4, 64))
 
 
-def _gluon_args():
+def _gluon_args(dtype=torch.bfloat16):
+    """A decode call with a query and KV of dtype (bf16, or float8_e4m3fn)."""
     return {
-        "q_nope": _z(2, 4, 512, dtype=torch.bfloat16),
-        "q_pe": _z(2, 4, 64, dtype=torch.bfloat16),
-        "kv_c": _z(8, 576, dtype=torch.bfloat16),
+        "q_nope": _z(2, 4, 512, dtype=dtype),
+        "q_pe": _z(2, 4, 64, dtype=dtype),
+        "kv_c": _z(8, 576, dtype=dtype),
         "o": _z(2, 4, 512, dtype=torch.bfloat16),
         "page_table": _z(2, 4, dtype=torch.int32),
         "seq_info": torch.tensor([4, 4], dtype=torch.int32),
@@ -1220,6 +1223,13 @@ def _route_cases():
             2.5,
             None,
         ),
+        # The routed contract drops `logits`/`return_logits` and returns lse
+        # alone, as `mla_paged_decode` below: an empty tensor when
+        # return_lse is False (a custom op cannot return `Optional[Tensor]`,
+        # and `logits` sometimes aliases the mutated `o` -- see
+        # `_mla_decode_fwd_routed`'s docstring in aiter/mla.py). Only an
+        # explicit return_logits=False is routed; the default stays native so
+        # existing callers keep their original first result.
         "mla_decode_fwd": (
             lambda: mla_decode_fwd(
                 _z(2, 4, 576),
@@ -1231,15 +1241,18 @@ def _route_cases():
                 torch.ones(2, dtype=torch.int32),
                 1,
                 logit_cap=30.0,
+                return_logits=False,
             ),
             "logit_cap",
             30.0,
-            (out, None),
+            _z(0),
         ),
         # The provider returns lse alone: an empty tensor when return_lse is False.
         "mla_paged_decode": (
-            lambda: mla_gluon.mla_gluon(**_gluon_args(), kv_scale=2.0),
-            "kv_scale",
+            lambda: mla_gluon.mla_gluon(
+                **_gluon_args(torch.float8_e4m3fn), q_scale=2.0
+            ),
+            "q_scale",
             2.0,
             _z(0),
         ),
@@ -1379,6 +1392,23 @@ def _route_cases():
             1e-6,
             _z(1, 2, 8),
         ),
+        "spec_verify_pick": (
+            lambda: aiter.spec_verify_pick(
+                _z(2, dtype=torch.int32),
+                _z(2, dtype=torch.int32),
+                _z(4, 8, dtype=torch.bfloat16),
+                _z(2, 8),
+                _z(2, 8),
+                _z(2),
+                torch.tensor([0, 2], dtype=torch.int64),
+                torch.tensor([1, 3], dtype=torch.int64),
+                torch.tensor([1, 2], dtype=torch.int32),
+                greedy_eps=0.5,
+            ),
+            "greedy_eps",
+            0.5,
+            None,
+        ),
     }
 
 
@@ -1403,6 +1433,7 @@ _ROUTE_CASES = [
     "causal_conv1d_split_qkv",
     "fused_recurrent_kda",
     "fused_recurrent_kda_packed_decode",
+    "spec_verify_pick",
 ]
 
 
@@ -1428,7 +1459,7 @@ def test_the_public_name_hands_a_provider_the_whole_contract(monkeypatch, case):
     decision = plugin.last_decision()
     assert (decision.route, decision.provider) == ("provider", "aklr")
     assert len(provider.asked) == 1
-    args, _ = provider.asked[0]
+    args, kwargs = provider.asked[0]
     # The signature route() captured: the contract a provider implements.
     positional = [
         p.name
@@ -1439,13 +1470,90 @@ def test_the_public_name_hands_a_provider_the_whole_contract(monkeypatch, case):
         f"{op}: the provider was handed {len(args)} arguments, the contract has "
         f"{len(positional)}"
     )
-    assert (
-        args[positional.index(name)] == value
-    ), f"{op}: {name} did not arrive in its place in the contract"
-    if case == "mla_paged_decode":
+    if name in positional:
+        assert (
+            args[positional.index(name)] == value
+        ), f"{op}: {name} did not arrive in its place in the contract"
+    else:
+        # A keyword-only parameter of the contract reaches the provider by name.
+        assert (
+            kwargs[name] == value
+        ), f"{op}: keyword-only {name} did not arrive by keyword"
+    if case in ("mla_paged_decode", "mla_decode_fwd"):
         assert result[1] is None, "return_lse=False must give no lse"
     elif isinstance(served, torch.Tensor):
         assert torch.equal(result, served)
+
+
+@pytest.mark.parametrize("return_logits", [None, True])
+def test_mla_decode_fwd_default_keeps_the_native_result(monkeypatch, return_logits):
+    """Only an explicit return_logits=False is routed.
+
+    The native path hands some callers per-split FP32 partial logits as the
+    first result even when they leave return_logits out, and they read it
+    (op_tests/test_mla_persistent.py does). The routed contract returns `o`
+    there instead, so routing the default would change what an existing
+    caller gets back. The provider is enabled and must come out untouched;
+    the native body is replaced so this runs without a device.
+    """
+    from aiter import mla
+
+    provider = _serve(monkeypatch, "mla_decode_fwd", _candidate("aklr", _z(0)))
+    sentinel = ("native-ran", None)
+    seen = {}
+
+    def native(*args, **kwargs):
+        seen.update(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(mla, "_mla_decode_fwd_native", native)
+    kwargs = {} if return_logits is None else {"return_logits": return_logits}
+    result = mla.mla_decode_fwd(
+        _z(2, 4, 576),
+        _z(8, 1, 1, 576),
+        _z(2, 4, 512),
+        torch.tensor([0, 1, 2], dtype=torch.int32),
+        torch.tensor([0, 4, 8], dtype=torch.int32),
+        _z(8, dtype=torch.int32),
+        torch.ones(2, dtype=torch.int32),
+        1,
+        **kwargs,
+    )
+
+    assert result is sentinel, "the call did not reach the native body"
+    assert seen["return_logits"] is bool(return_logits)
+    assert provider.asked == [], "a provider was asked to select"
+
+
+@pytest.mark.parametrize(
+    "dtype, changes, message",
+    [
+        (torch.bfloat16, {"q_scale": 2.0}, "q_scale is for an fp8 query"),
+        (
+            torch.float8_e4m3fn,
+            {"kv_c": _z(8, 576, dtype=torch.bfloat16)},
+            "needs fp8 KV",
+        ),
+        (
+            torch.float8_e4m3fn,
+            {"q_pe": _z(2, 4, 64, dtype=torch.bfloat16)},
+            "one dtype",
+        ),
+        (torch.float8_e4m3fn, {"o": _z(2, 4, 512)}, "o must be bf16"),
+    ],
+    ids=["bf16 query with q_scale", "fp8 query, bf16 KV", "mixed query", "fp32 o"],
+)
+def test_mla_gluon_checks_the_contract_before_a_provider(
+    monkeypatch, dtype, changes, message
+):
+    """A call that breaks the mla_paged_decode contract raises with a provider
+    enabled, and the provider is not asked."""
+    from aiter.ops.triton.gluon import mla_gluon
+
+    provider = _serve(monkeypatch, "mla_paged_decode", _candidate("aklr", _z(0)))
+    with pytest.raises(AssertionError, match=message):
+        mla_gluon.mla_gluon(**{**_gluon_args(dtype), **changes})
+    assert provider.select_calls == 0
 
 
 def test_the_old_triton_path_is_the_module_at_the_new_one():
@@ -1524,6 +1632,15 @@ def _pinned_cases():
             (mla_gluon, "_mla_gluon_launch"),
             (out, None),
         ),
+        "mla_gluon with kv_split_info": (
+            "mla_paged_decode",
+            lambda: mla_gluon.mla_gluon(
+                **_gluon_args(),
+                kv_split_info=(_z(8, 8, dtype=torch.int32), _z(3, dtype=torch.int32)),
+            ),
+            (mla_gluon, "_mla_gluon_launch"),
+            (out, None),
+        ),
     }
 
 
@@ -1538,6 +1655,7 @@ def _pinned_cases():
         "mhc_fused_post_pre, backend=",
         "mla_gluon prefill mode",
         "mla_gluon with a sink",
+        "mla_gluon with kv_split_info",
     ],
 )
 def test_a_pinned_call_runs_aiter_s_own_and_asks_no_provider(monkeypatch, case):
