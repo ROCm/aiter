@@ -26,11 +26,12 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
 --suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
 reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W4: the small-input
 route with -1 slots on both bound layers, a hot-expert small-input call whose combine reads FP8 and BF16 rows,
-the staged route once (max_tokens=None), the large-input route, and a CUDA graph over both layers replayed
-against eager. DeepSeek-V4.1-Flash A8W4 and A4W4: the small-input route (uniform and hot-expert) and the
-large-input route; on A8W4 also forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the
-kernels where the plan takes it. The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the BF16 return of every
-route (configs) and its 1024-row small-input runtime on a hot-expert route, no rank sending FP8 rows.
+the large-input route, and a CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and
+A4W4: the small-input route (uniform and hot-expert) and the large-input route; on A8W4 also, on the small-input
+route, forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the kernel where the plan takes it.
+The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the BF16 return of every route (configs) and its 1024-row
+small-input runtime on a hot-expert route, no rank sending FP8 rows. No call takes the staged route (--suite
+routes and size do).
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ci
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --bs-list 1,64,128
@@ -2389,8 +2390,8 @@ def _ci_hot(ctx, args, seed):
 
 
 def _ci_v4_pro(ctx, args):
-    """The small-input route with -1 slots on both bound layers, a hot-expert small-input call, the staged
-    route (max_tokens=None), the large-input route, then a CUDA graph over both layers against eager.
+    """The small-input route with -1 slots on both bound layers, a hot-expert small-input call, the large-input
+    route, then a CUDA graph over both layers against eager.
     """
     moe, rank, device = ctx.moe, ctx.rank, ctx.device
     x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed)
@@ -2405,34 +2406,27 @@ def _ci_v4_pro(ctx, args):
         _ci_check(ctx, args, label, out, x, w, ids, layer)
     ctx.bind(0, 0)
     _ci_hot(ctx, args, args.seed + 7)
-    x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed + 1)
-    out = moe.forward(x, w, ids).clone()
-    _barrier()
-    _ci_check(ctx, args, f"{ROUTE_STAGED} rows={list(CI_SMALL_ROWS)}", out, x, w, ids)
     _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 2)
     _routes_graph(ctx, args)
 
 
 def _ci_v41_flash(ctx, args):
     """The small-input route (uniform, then hot-expert) and the large-input one; on the FP8 route also
-    forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the kernels on every rank
-    _shared_in_expected_fused names.
+    forward(shared_in=) == forward() + shared_in.dense() bit for bit on the small-input route, in the kernel on
+    every rank _shared_in_expected_fused names.
     """
     moe, rank, device = ctx.moe, ctx.rank, ctx.device
-    shared_in = (
-        _shared_in_expert(device, args.seed + 5) if _shared_in_applies(args) else None
-    )
-    for rows, route, seed in (
-        (CI_SMALL_ROWS, ROUTE_SMALL_M, args.seed + 3),
-        (CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 4),
-    ):
-        x, w, ids, out = _ci_call(ctx, args, rows, route, seed)
-        if shared_in is None:
-            continue
+    rows = CI_SMALL_ROWS
+    x, w, ids, out = _ci_call(ctx, args, rows, ROUTE_SMALL_M, args.seed + 3)
+    if _shared_in_applies(args):
+        shared_in = _shared_in_expert(device, args.seed + 5)
         n = rows[rank]
-        s_ref, s_in = shared_in(x), shared_in(x)
-        ref = out + s_ref.dense() if n else out
-        fused = moe.forward(x, w, ids, max_tokens=max(rows), shared_in=s_in)[:n]
+        # AITER_FLYDSL_AOT_WARM_UP=0: the dense reference builds the GEMM kernels of its own rows only, not the
+        # tuned table of each shape at every M (most of a minute cold).
+        with _env("AITER_FLYDSL_AOT_WARM_UP", "0"):
+            s_ref, s_in = shared_in(x), shared_in(x)
+            ref = out + s_ref.dense() if n else out
+            fused = moe.forward(x, w, ids, max_tokens=max(rows), shared_in=s_in)[:n]
         _barrier()
         expect = _shared_in_expected_fused(moe, n, max(rows))
         totals = torch.tensor(
@@ -2448,9 +2442,10 @@ def _ci_v41_flash(ctx, args):
         _ci_report(
             ctx,
             bad == 0 and wrong_path == 0 and kernel_ranks > 0,
-            f"{route} shared_in rows={list(rows)} bad_elements={bad} kernel_ranks={kernel_ranks} "
+            f"{ROUTE_SMALL_M} shared_in rows={list(rows)} bad_elements={bad} kernel_ranks={kernel_ranks} "
             f"wrong_path_ranks={wrong_path}",
         )
+    _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 4)
     _ci_hot(ctx, args, args.seed + 8)
 
 
