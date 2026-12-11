@@ -24,7 +24,7 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 import functools
 
 from aiter import logger
-from aiter.jit.utils.chip_info import gfx_from_cu_num
+from aiter.jit.utils.chip_info import ensure_gfx_column
 from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
 
 from ..shapes import _PADDED_M_TIERS
@@ -89,31 +89,6 @@ DEDICATED_INDEX_COLUMNS = (
 
 def index_columns(dedicated: bool) -> list:
     return list(INDEX_COLUMNS + (DEDICATED_INDEX_COLUMNS if dedicated else ()))
-
-
-def ensure_gfx_column(df, *, legacy_gfx=None):
-    """Guarantee a usable `gfx` column, migrating legacy cu_num-only CSVs."""
-    if "gfx" not in df.columns:
-        df = df.copy()
-        df["gfx"] = (
-            legacy_gfx if legacy_gfx is not None else df["cu_num"].map(gfx_from_cu_num)
-        )
-        return df
-    # Backfill placeholder/missing gfx (e.g. 0 filled when merging a config
-    # that lacks the column against ones that have it).
-    gfx = df["gfx"]
-    bad = gfx.isna() | gfx.astype(str).str.strip().isin(["0", "0.0", "", "nan", "None"])
-    if bad.any():
-        df = df.copy()
-        df["gfx"] = gfx.astype(object).where(
-            ~bad,
-            (
-                legacy_gfx
-                if legacy_gfx is not None
-                else df.loc[bad, "cu_num"].map(gfx_from_cu_num)
-            ),
-        )
-    return df
 
 
 def default_tuned_rows(df):
