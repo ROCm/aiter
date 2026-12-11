@@ -145,37 +145,15 @@
   v_lshl_add_u32 v5, v25, 0x2, s38
   s_lshl_b32 s37, s24, 0xb
   s_add_u32 s37, s37, 0x20800
-  v_mov_b32 v234, s25
-  v_bfe_u32 v232, v3, 0x2, 0x1
-  v_xor_b32 v232, v3, v232
-  v_and_b32 v233, 0x3, v3
-  v_bfe_u32 v235, v3, 0x3, 0x1
-  v_xor_b32 v233, v235, v233
-  v_xor_b32 v233, v234, v233
-  v_lshl_add_u32 v12, v232, 0x2, v233
-  v_lshlrev_b32 v12, 0x4, v12
-  v_add_u32 v12, s37, v12
+  s_lshl_b32 s38, s25, 0x8
+  s_add_u32 s38, s37, s38
+  v_lshl_add_u32 v12, v3, 0x4, s38
   v_add_u32 v12, v4, v12
-  v_lshl_add_u32 v234, v26, 0x1, 0x0
-  v_bfe_u32 v232, v2, 0x2, 0x1
-  v_xor_b32 v232, v2, v232
-  v_and_b32 v233, 0x3, v2
-  v_bfe_u32 v235, v2, 0x3, 0x1
-  v_xor_b32 v233, v235, v233
-  v_xor_b32 v233, v234, v233
-  v_lshl_add_u32 v13, v232, 0x2, v233
-  v_lshlrev_b32 v13, 0x4, v13
-  v_add_u32 v13, s37, v13
-  v_lshl_add_u32 v234, v26, 0x1, 0x1
-  v_bfe_u32 v232, v2, 0x2, 0x1
-  v_xor_b32 v232, v2, v232
-  v_and_b32 v233, 0x3, v2
-  v_bfe_u32 v235, v2, 0x3, 0x1
-  v_xor_b32 v233, v235, v233
-  v_xor_b32 v233, v234, v233
-  v_lshl_add_u32 v14, v232, 0x2, v233
-  v_lshlrev_b32 v14, 0x4, v14
-  v_add_u32 v14, s37, v14
+  v_lshl_add_u32 v13, v26, 0x5, v3
+  v_and_b32 v232, 0x10, v2
+  v_lshl_add_u32 v13, v232, 0x2, v13
+  v_lshl_add_u32 v13, v13, 0x4, s37
+  v_add_u32 v14, 0x100, v13
   s_lshl_b32 s37, s24, 0x9
   s_add_u32 s37, s37, 0x21800
   v_lshl_add_u32 v16, v3, 0x4, s37
@@ -243,6 +221,8 @@
   v_mov_b32 v24, 0x0
   v_mov_b32 v27, 0xff800000
   s_mov_b32 s34, 0xff800000
+  v_mov_b32 v7, 0x80000000
+  s_mov_b32 s46, 0x0
   s_cmp_eq_u32 s25, 0x0
   s_cbranch_scc0 .Lmla_hd512_fp8_pp_seed_flags_done
   s_and_saveexec_b64 s[42:43], 0x1
@@ -706,14 +686,13 @@
   v_exp_f32 v183, v183
   v_cvt_pk_fp8_f32 v232, v176, v177
   v_cvt_pk_fp8_f32 v232, v178, v179 op_sel:[0, 0, 1]
-  ds_write_b32 v12, v232 offset:0
+  v_cvt_pk_fp8_f32 v233, v180, v181
+  v_cvt_pk_fp8_f32 v233, v182, v183 op_sel:[0, 0, 1]
+  ds_write2st64_b32 v12, v232, v233 offset0:0 offset1:4
   v_add_f32 v234, v176, v177
   v_add_f32 v235, v178, v179
   v_add_f32 v234, v235, v234
   v_add_f32 v208, v234, v208
-  v_cvt_pk_fp8_f32 v233, v180, v181
-  v_cvt_pk_fp8_f32 v233, v182, v183 op_sel:[0, 0, 1]
-  ds_write_b32 v12, v233 offset:1024
   v_add_f32 v234, v180, v181
   v_add_f32 v235, v182, v183
   v_add_f32 v234, v235, v234
@@ -725,12 +704,7 @@
   ds_read_b64_tr_b8 v[252:253], v11 offset:8256
   ds_read_b64_tr_b8 v[254:255], v11 offset:12288
   s_and_saveexec_b64 s[42:43], 0x1
-  v_mov_b32 v232, 0x80000000
-  ds_write_b32 v12, v232
-  s_mov_b64 exec, s[42:43]
-  s_and_saveexec_b64 s[42:43], 0x1
-  v_mov_b32 v232, 0x1
-  ds_or_b32 v17, v232
+  ds_write_b32 v12, v7
   s_mov_b64 exec, s[42:43]
   .Lmla_hd512_fp8_pp_softmax_done:
   v_xor_b32 v10, 0x8000, v10
@@ -754,12 +728,11 @@
   s_sub_u32 s36, s27, s36
   s_xor_b32 s35, s30, 0x0
   s_waitcnt lgkmcnt(0)
-  v_or_b32 v232, v192, v196
-  v_cmp_lt_i32 vcc, v232, 0x0
-  s_nop 0
+  v_min_i32 v232, v192, v196
+  v_cmp_eq_u32 vcc, v7, v232
+  s_cmp_gt_i32 s36, 0x0
   s_cbranch_vccnz .Lmla_hd512_fp8_pp_rollback
   .Lmla_hd512_fp8_pp_matrix_phase:
-  s_cmp_gt_i32 s36, 0x0
   s_cbranch_scc0 .Lmla_hd512_fp8_pp_matrix_drain
   v_mfma_f32_32x32x64_f8f6f4 v[96:111], v[160:167], v[192:199], v[96:111]
   ds_read2_b32 v[220:221], v238 offset0:0 offset1:8
@@ -842,26 +815,20 @@
   v_fma_f32 v177, v201, s32, v23
   s_setprio 0
   s_barrier
-  ds_read_b32 v246, v18
   v_mfma_f32_16x16x128_f8f6f4 v[204:207], v[192:199], v[80:87], v[204:207]
+  v_fma_f32 v178, v202, s32, v23
   s_add_u32 m0, s35, 0x1800
   s_nop 0
   buffer_load_dwordx4 v[30:31], s[16:19], s61 idxen offen lds
   ds_read_b64_tr_b8 v[160:161], v10 offset:0
   s_cbranch_vccnz .Lmla_hd512_fp8_pp_seam_invalid
-  v_fma_f32 v178, v202, s32, v23
   v_mfma_f32_16x16x128_f8f6f4 v[204:207], v[212:219], v[88:95], v[204:207]
+  v_fma_f32 v179, v203, s32, v23
   s_add_u32 m0, s35, 0x1c00
   s_nop 0
   buffer_load_dwordx4 v[30:31], s[16:19], s62 idxen offen lds
-  v_fma_f32 v179, v203, s32, v23
   ds_read_b64_tr_b8 v[162:163], v10 offset:4160
   .Lmla_hd512_fp8_pp_seam_checked:
-  s_waitcnt lgkmcnt(2)
-  v_readfirstlane_b32 s37, v246
-  s_cmp_eq_u32 s37, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp_seam_peer_overflow
-  .Lmla_hd512_fp8_pp_seam_peer_done:
   ds_read_b64_tr_b8 v[164:165], v10 offset:8192
   ds_read_b64_tr_b8 v[166:167], v10 offset:12352
   s_add_u32 s37, s26, 0x80
@@ -907,23 +874,18 @@
   v_exp_f32 v183, v183
   v_cvt_pk_fp8_f32 v232, v176, v177
   v_cvt_pk_fp8_f32 v232, v178, v179 op_sel:[0, 0, 1]
-  ds_write_b32 v12, v232 offset:0
+  v_cvt_pk_fp8_f32 v233, v180, v181
+  v_cvt_pk_fp8_f32 v233, v182, v183 op_sel:[0, 0, 1]
+  ds_write2st64_b32 v12, v232, v233 offset0:0 offset1:4
   v_add_f32 v234, v176, v177
   v_add_f32 v235, v178, v179
   v_add_f32 v234, v235, v234
   v_add_f32 v208, v234, v208
-  v_cvt_pk_fp8_f32 v233, v180, v181
-  v_cvt_pk_fp8_f32 v233, v182, v183 op_sel:[0, 0, 1]
-  ds_write_b32 v12, v233 offset:1024
   v_add_f32 v234, v180, v181
   v_add_f32 v235, v182, v183
   v_add_f32 v234, v235, v234
   v_add_f32 v209, v234, v209
   s_branch .Lmla_hd512_fp8_pp_softmax_done
-  .Lmla_hd512_fp8_pp_seam_peer_overflow:
-  s_barrier
-  s_barrier
-  s_branch .Lmla_hd512_fp8_pp_seam_peer_done
   .Lmla_hd512_fp8_pp_seam_invalid:
   v_mfma_f32_16x16x128_f8f6f4 v[204:207], v[212:219], v[88:95], v[204:207]
   v_cmp_gt_u32 vcc, s18, v228
@@ -994,14 +956,6 @@
   s_cbranch_scc1 .Lmla_hd512_fp8_pp_finish
   .Lmla_hd512_fp8_pp_handoff:
   s_barrier
-  ds_read_b32 v232, v18
-  s_waitcnt lgkmcnt(0)
-  v_readfirstlane_b32 s37, v232
-  s_cmp_eq_u32 s37, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp_peer_ready
-  s_barrier
-  s_barrier
-  .Lmla_hd512_fp8_pp_peer_ready:
   s_cmp_lt_u32 s26, s27
   s_cbranch_scc1 .Lmla_hd512_fp8_pp_softmax_active
   s_cmp_lt_u32 s26, s28
@@ -1316,7 +1270,17 @@
   ds_write_b32 v15, v234 offset:256
   s_mov_b64 exec, s[42:43]
   s_waitcnt lgkmcnt(0)
-  s_barrier
+  s_add_u32 s46, s46, 0x4
+  s_and_saveexec_b64 s[42:43], 0x1
+  v_mov_b32 v232, 0x1
+  ds_add_u32 v17, v232
+  s_mov_b64 exec, s[42:43]
+  .Lmla_hd512_fp8_pp_local_max:
+  ds_read_b32 v233, v17
+  s_waitcnt lgkmcnt(0)
+  v_cmp_gt_u32 vcc, s46, v233
+  s_nop 0
+  s_cbranch_vccnz .Lmla_hd512_fp8_pp_local_max
   v_mov_b64 v[208:209], v[210:211]
   ds_read_b128 v[232:235], v16 offset:0
   ds_read_b128 v[236:239], v16 offset:256
@@ -1415,15 +1379,17 @@
   v_add_f32 v234, v235, v234
   v_add_f32 v209, v234, v209
   s_waitcnt lgkmcnt(0)
-  s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp_rollback_flag_cleared
+  s_add_u32 s46, s46, 0x4
   s_and_saveexec_b64 s[42:43], 0x1
-  v_mov_b32 v232, 0x0
-  ds_write_b32 v17, v232
+  v_mov_b32 v232, 0x1
+  ds_add_u32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp_rollback_flag_cleared:
+  .Lmla_hd512_fp8_pp_local_p:
+  ds_read_b32 v233, v17
   s_waitcnt lgkmcnt(0)
-  s_barrier
+  v_cmp_gt_u32 vcc, s46, v233
+  s_nop 0
+  s_cbranch_vccnz .Lmla_hd512_fp8_pp_local_p
   ds_read_b128 v[192:195], v13
   ds_read_b128 v[196:199], v14
   s_add_u32 s37, s29, 0x200
@@ -1433,6 +1399,7 @@
   s_sub_u32 s36, s27, s36
   s_xor_b32 s35, s30, 0x0
   s_waitcnt lgkmcnt(0)
+  s_cmp_gt_i32 s36, 0x0
   s_branch .Lmla_hd512_fp8_pp_matrix_phase
   s_endpgm
 .globl mla_hd512_fp8_pp_wide
@@ -4277,37 +4244,15 @@
   v_lshl_add_u32 v5, v25, 0x2, s38
   s_lshl_b32 s37, s24, 0xb
   s_add_u32 s37, s37, 0x20800
-  v_mov_b32 v234, s25
-  v_bfe_u32 v232, v3, 0x2, 0x1
-  v_xor_b32 v232, v3, v232
-  v_and_b32 v233, 0x3, v3
-  v_bfe_u32 v235, v3, 0x3, 0x1
-  v_xor_b32 v233, v235, v233
-  v_xor_b32 v233, v234, v233
-  v_lshl_add_u32 v12, v232, 0x2, v233
-  v_lshlrev_b32 v12, 0x4, v12
-  v_add_u32 v12, s37, v12
+  s_lshl_b32 s38, s25, 0x8
+  s_add_u32 s38, s37, s38
+  v_lshl_add_u32 v12, v3, 0x4, s38
   v_add_u32 v12, v4, v12
-  v_lshl_add_u32 v234, v26, 0x1, 0x0
-  v_bfe_u32 v232, v2, 0x2, 0x1
-  v_xor_b32 v232, v2, v232
-  v_and_b32 v233, 0x3, v2
-  v_bfe_u32 v235, v2, 0x3, 0x1
-  v_xor_b32 v233, v235, v233
-  v_xor_b32 v233, v234, v233
-  v_lshl_add_u32 v13, v232, 0x2, v233
-  v_lshlrev_b32 v13, 0x4, v13
-  v_add_u32 v13, s37, v13
-  v_lshl_add_u32 v234, v26, 0x1, 0x1
-  v_bfe_u32 v232, v2, 0x2, 0x1
-  v_xor_b32 v232, v2, v232
-  v_and_b32 v233, 0x3, v2
-  v_bfe_u32 v235, v2, 0x3, 0x1
-  v_xor_b32 v233, v235, v233
-  v_xor_b32 v233, v234, v233
-  v_lshl_add_u32 v14, v232, 0x2, v233
-  v_lshlrev_b32 v14, 0x4, v14
-  v_add_u32 v14, s37, v14
+  v_lshl_add_u32 v13, v26, 0x5, v3
+  v_and_b32 v232, 0x10, v2
+  v_lshl_add_u32 v13, v232, 0x2, v13
+  v_lshl_add_u32 v13, v13, 0x4, s37
+  v_add_u32 v14, 0x100, v13
   s_lshl_b32 s37, s24, 0x9
   s_add_u32 s37, s37, 0x21800
   v_lshl_add_u32 v16, v3, 0x4, s37

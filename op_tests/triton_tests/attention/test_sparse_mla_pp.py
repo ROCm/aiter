@@ -184,6 +184,31 @@ def test_pp_rollback_at_tail(pp):
     assert_reference(q, kv, rows, qs, ks, out, lse)
 
 
+@pytest.mark.parametrize("kv_splits", [1, 2])
+def test_pp_repeated_band_rollback(pp, kv_splits):
+    # Exactly one of the four waves sees the new maximum in each tile.
+    # Rotate its owner; the other waves must use the same rollback generation.
+    n, tiles = 8, 32
+    gen = torch.Generator(device="cuda").manual_seed(72719)
+    rows = torch.arange(n, device="cuda")
+    q = torch.zeros((n, 32, 512), device="cuda")
+    q[rows, 3 * rows, 0] = 4
+    q = q.to(FP8)
+    kv = random_fp8((16, 512), gen).float()
+    kv[:, 0] = 16 * torch.arange(16, device="cuda")
+    kv = kv.to(FP8)
+    ids = torch.zeros((n, tiles, 64), device="cuda", dtype=torch.int32)
+    for tile in range(2, tiles):
+        epoch, band = divmod(tile, 2)
+        owner = (rows + epoch + band) % 4
+        ids[rows, tile, 16 * owner + (rows + epoch) % 16] = epoch
+    ids = ids.flatten(1)
+    ptr = torch.arange(n + 1, device="cuda", dtype=torch.int32) * ids.shape[1]
+    qs, ks = scales()
+    out, lse = run(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
+    assert_reference(q, kv, ids, qs, ks, out, lse)
+
+
 @pytest.mark.parametrize("kv_splits", [2, 4, 8, 16, 32])
 def test_pp_split_ragged(pp, kv_splits):
     gen = torch.Generator(device="cuda").manual_seed(1967)
