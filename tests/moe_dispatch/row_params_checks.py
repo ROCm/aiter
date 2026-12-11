@@ -13,11 +13,13 @@ either direction, and `--update` rewrites them. A change that adds such a choice
 covers one, updates the file with it.
 
 The groups (todos in docs/fused_moe_revamp_todos.md): legacy tuners `param_space` does
-not mirror yet (MXMOE, FHMoE, the gfx942 whole-graph configs: 5.58), rows no legacy
-tuner produces (per-1x32 1-stage ASM other than post-reduce, the a16w4 CK-Tile Swiglu
+not mirror yet (FHMoE, the gfx942 whole-graph configs: 5.58), rows no legacy tuner
+produces (per-1x32 1-stage ASM other than post-reduce, the a16w4 CK-Tile Swiglu
 branch, per-1x32 FlyDSL on gfx942, a16w4 FlyDSL kernels and a16w16 CK `nt` values the
-legacy tuner does not list), the CK blockscale split-K instances (5.57), and the gfx942
-`a16_` 1-stage kernels run with `xbf16` (5.60).
+legacy tuner does not list, MXMOE rows outside the MXMOE tuner's candidates, e.g.
+the a8w4 block_m 16 `_unsorted` ones), the CK
+blockscale split-K instances (5.57), and the gfx942 `a16_` 1-stage kernels run with
+`xbf16` (5.60).
 
     python tests/moe_dispatch/row_params_checks.py --check [--arch gfx950] [-v]
     python tests/moe_dispatch/row_params_checks.py --update [--arch gfx950]
