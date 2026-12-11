@@ -142,6 +142,24 @@ def test_pp_ragged_refills(pp):
     assert torch.equal(lse, again_lse)
 
 
+def test_pp_handoff_duplicate_head_fragments(pp):
+    # Both 16-head QK fragments have identical inputs. A premature VALU
+    # read of one score bank can pass a sampled relative-error check.
+    n, keys = 1024, 2048
+    gen = torch.Generator(device="cuda").manual_seed(4701)
+    half = random_fp8((n, 16, 512), gen)
+    q = torch.cat((half, half), dim=1)
+    kv = random_fp8((16384, 512), gen)
+    ids = torch.randint(len(kv), (n, keys), device="cuda", dtype=torch.int32, generator=gen)
+    ids = ids.sort(dim=1).values
+    ids[1::2, ::7] = -1
+    ptr = torch.arange(n + 1, device="cuda", dtype=torch.int32) * keys
+    qs, ks = scales()
+    out, lse = run(q, kv, ptr, ids.flatten(), qs, ks)
+    assert torch.equal(out[:, :16], out[:, 16:])
+    assert torch.equal(lse[:, :16], lse[:, 16:])
+
+
 def test_pp_rollback_at_tail(pp):
     gen = torch.Generator(device="cuda").manual_seed(1765)
     q = torch.zeros((BATCH, 32, 512), dtype=torch.float32, device="cuda")
