@@ -3,16 +3,20 @@
 """The converted shipped tuned tables (`aiter/configs/moev2/`) against the legacy ones.
 
 Converts the legacy tables (`convert.shipped_sources`: the default table's files, read
-as their merge by `convert.merged_tables`, and the FHMoE table) on every simulated arch
-(`arch_sim.ARCHS` and `arch_sim.TABLE_ONLY_ARCHS`)
+as their merge by `convert.merged_tables`, with the rows FlyDSL rows replaced, and the
+FHMoE table; `convert.stage2_fp8_sources`, the AITER_FLYDSL_STAGE2_FP8=1 table's files,
+read as their merge) on every simulated arch (`arch_sim.ARCHS` and
+`arch_sim.TABLE_ONLY_ARCHS`)
 into v2 plan-file rows (`convert.convert_table`): one file per legacy file at the same
 path under `aiter/configs/moev2/`, each arch's rows in table order, the archs in the
 order the file first has them. `sources.csv` there records each legacy file's sha256.
 A row of a gfx and CU count no simulated arch has is an error. `--check` fails when a
 converted file or `sources.csv` differs from the committed one, a committed file is not
-produced, or the rows given no plan-file row differ from `golden/convert_skipped.json`
-(counts per legacy file and reason; the `flydsl_fallback` rows, which the read drops
-and dispatch never sees, are not counted); `--update` rewrites them all.
+produced, or the rows given no plan differ from `golden/convert_skipped.json` (counts
+per legacy file and reason; "(cells kept)": held as their cells), or the snapshot's
+frozen converted inputs
+(`snapshot.FROZEN_CONVERTED`, what v2 dispatch reads in the CPU harness) differ from a
+conversion of its frozen legacy inputs; `--update` rewrites them all.
 
     python tests/moe_dispatch/convert_tables.py --check [-v]
     python tests/moe_dispatch/convert_tables.py --update
@@ -25,6 +29,7 @@ import io
 import json
 import pathlib
 import sys
+import tempfile
 from collections import Counter
 
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -39,25 +44,36 @@ def _csv(columns, rows) -> str:
     return out.getvalue()
 
 
-def convert_all():
-    """`(files, skipped)`: `{path under CONVERTED: text}` of every converted file and
-    `sources.csv`, and `{legacy file: [(key, reason)]}`."""
+def convert(main, fhmoe, base, fp8=()):
+    """`(files, skipped)`: `{path under base: text}` of the converted tables of the
+    legacy files `main` (read as their merge, with the rows FlyDSL rows replaced as
+    `tuned_plans.REPLACED_MODE` rows), `fhmoe` and `fp8` (the AITER_FLYDSL_STAGE2_FP8=1
+    files, read as their merge; paths under `base`), and
+    `{legacy file: [(key, reason)]}`."""
     from aiter.moev2.dispatch import convert, tuned, tuned_plans
     from moe_dispatch import arch_sim
 
-    main, fhmoe = convert.shipped_sources()
     tables = {
         pathlib.Path(n): (t, None) for n, t in convert.merged_tables(main).items()
     }
-    tables[fhmoe] = (
+    replaced = {
+        pathlib.Path(n): t
+        for n, t in convert.merged_tables(main, tuned.FLYDSL_FALLBACK_TAG).items()
+    }
+    tables[pathlib.Path(fhmoe)] = (
         tuned.read_table(str(fhmoe), tuned.index_columns(True), True),
         fhmoe,
     )
+    if fp8:
+        tables.update(
+            (pathlib.Path(n), (t, None)) for n, t in convert.merged_tables(fp8).items()
+        )
     simulated = {**arch_sim.ARCHS, **arch_sim.TABLE_ONLY_ARCHS}
     archs = {v: k for k, v in simulated.items()}
     order = {}
     for source, ((primary, _), _) in tables.items():
-        combos = dict.fromkeys((k[0], int(k[1])) for k in primary)
+        held = (*primary, *replaced.get(source, ({}, {}))[0])
+        combos = dict.fromkeys((k[0], int(k[1])) for k in held)
         unknown = [c for c in combos if c not in archs]
         if unknown:
             raise ValueError(f"{source}: rows of {unknown}, which no arch simulates")
@@ -71,19 +87,82 @@ def convert_all():
                     continue
                 fhmoe_table = None if dedicated is None else str(dedicated)
                 rows, missed = convert.convert_table(table, gfx, cu_num, fhmoe_table)
+                if source in replaced:
+                    more, also = convert.convert_table(
+                        replaced[source],
+                        gfx,
+                        cu_num,
+                        mode=tuned_plans.REPLACED_MODE,
+                    )
+                    rows += more
+                    missed += [(k, f"{r} (a replaced row)") for k, r in also]
                 converted[(source, (gfx, cu_num))] = rows
                 skipped[source] += missed
-    columns = tuned_plans.COLUMNS + convert.INFO_COLUMNS
-    files, sources = {}, []
+    columns = tuned_plans.COLUMNS + convert.INFO_COLUMNS + (tuned_plans.CELLS,)
+    files = {}
     for source in tables:
-        name = source.relative_to(convert.CONFIGS).as_posix()
+        name = source.relative_to(base).as_posix()
         rows = [r for combo in order[source] for r in converted[(source, combo)]]
         files[name] = _csv(columns, rows)
-        sha = hashlib.sha256(source.read_bytes()).hexdigest()
-        sources.append({"source": name, "sha256": sha})
-    files[convert.SOURCES] = _csv(("source", "sha256"), sources)
-    named = {s.relative_to(convert.CONFIGS).as_posix(): v for s, v in skipped.items()}
+    named = {s.relative_to(base).as_posix(): v for s, v in skipped.items()}
     return files, named
+
+
+def convert_all():
+    """`(files, skipped)` of the shipped tables (`convert`), with `sources.csv`."""
+    from aiter.moev2.dispatch import convert as v2_convert
+
+    main, fhmoe = v2_convert.shipped_sources()
+    fp8 = v2_convert.stage2_fp8_sources()
+    files, skipped = convert(main, fhmoe, v2_convert.CONFIGS, fp8)
+    sources = [
+        {"source": name, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+        for name, source in (
+            (p.relative_to(v2_convert.CONFIGS).as_posix(), p)
+            for p in (*main, fhmoe, *fp8)
+        )
+    ]
+    files[v2_convert.SOURCES] = _csv(("source", "sha256"), sources)
+    return files, skipped
+
+
+def convert_frozen(inputs) -> dict:
+    """`{name: text}`: the converted copies (`snapshot.FROZEN_CONVERTED` names) of the
+    snapshot's frozen legacy tables, which are in the directory `inputs`."""
+    from moe_dispatch import snapshot
+
+    main = inputs / snapshot.FROZEN_TABLES["fmoe"]
+    fhmoe = inputs / snapshot.FROZEN_TABLES["fhmoe"]
+    files, _ = convert([main], fhmoe, inputs)
+    return {
+        snapshot.FROZEN_CONVERTED[k]: files[snapshot.FROZEN_TABLES[k]]
+        for k in snapshot.FROZEN_TABLES
+    }
+
+
+def _frozen_problems(update) -> list:
+    """Converts the snapshot's frozen inputs; rewrites their converted copies with
+    `update`, else the problems with them."""
+    from moe_dispatch import snapshot
+
+    with tempfile.TemporaryDirectory() as scratch:
+        inputs = pathlib.Path(scratch)
+        for name in snapshot.FROZEN_TABLES.values():
+            (inputs / name).write_bytes(snapshot.read_input(name))
+        texts = convert_frozen(inputs)
+    if update:
+        for name, text in texts.items():
+            snapshot.write_input(name, text.encode())
+        return []
+    problems = []
+    for name, text in texts.items():
+        try:
+            frozen = snapshot.read_input(name).decode()
+        except FileNotFoundError:
+            frozen = None
+        if frozen != text:
+            problems.append(f"differs from the frozen inputs' conversion: {name}")
+    return problems
 
 
 def main(argv=None):
@@ -113,7 +192,7 @@ def main(argv=None):
     print(f"{len(files) - 1} converted files, {rows} rows")
     for source, by_reason in counts.items():
         for reason, n in by_reason.items():
-            print(f"  no plan-file row: {n:5d} {source}: {reason}")
+            print(f"  no plan: {n:5d} {source}: {reason}")
         if args.verbose:
             for key, reason in skipped[source]:
                 print(f"    {key}: {reason}")
@@ -125,7 +204,8 @@ def main(argv=None):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         SKIPPED.write_text(json.dumps(counts, indent=1) + "\n")
-        print(f"wrote {convert.CONVERTED} and {SKIPPED}")
+        _frozen_problems(update=True)
+        print(f"wrote {convert.CONVERTED}, {SKIPPED} and the frozen converted inputs")
         return 0
     committed = {
         p.relative_to(convert.CONVERTED).as_posix(): p.read_text()
@@ -140,15 +220,16 @@ def main(argv=None):
     ]
     expected = json.loads(SKIPPED.read_text()) if SKIPPED.exists() else {}
     if counts != expected:
-        problems.append(f"the rows given no plan-file row differ from {SKIPPED.name}")
+        problems.append(f"the rows given no plan differ from {SKIPPED.name}")
+    problems += _frozen_problems(update=False)
     for problem in problems:
         print(problem)
     print(f"{len(problems)} problems")
     if problems:
         print(
             "if the change is intended, run python tests/moe_dispatch/convert_tables.py "
-            "--update and commit aiter/configs/moev2/ and "
-            f"{SKIPPED.relative_to(_HERE.parents[1])}"
+            "--update and commit aiter/configs/moev2/, "
+            f"{SKIPPED.relative_to(_HERE.parents[1])} and the frozen converted inputs"
         )
     return 1 if problems else 0
 

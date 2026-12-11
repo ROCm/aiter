@@ -54,7 +54,7 @@ the moev2 docstrings and comments still exists.
 - **source**: where a plan came from. `plan.SOURCES`
 - **resolution**: a plan with its metadata and legacy log lines, or a decline.
   `resolver.Resolution`, `resolver.resolve`
-- **tuned row**: the tuned-table row a problem's key finds. `tuned.lookup`;
+- **tuned row**: the tuned-table row a problem's key finds. `tuned_table.lookup`;
   `resolver.match_row` picks the structure that runs it.
 - **default ranking**, **entry**, **region**: what runs without a tuned row.
   `ranking.Entry`, `ranking.Region`; the table is `ranking_table.py`.
