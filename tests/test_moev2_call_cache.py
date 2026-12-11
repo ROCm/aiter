@@ -454,7 +454,9 @@ def test_check_mode_compares_the_dispatch_decision(monkeypatch):
     monkeypatch.setattr(
         a8w8_pt.LOCAL,
         "_decide",
-        lambda c, f: dataclasses.replace(decide(c, f), q_dtype_a=dtypes.bf16),
+        lambda c, f, cells=None: dataclasses.replace(
+            decide(c, f, cells), q_dtype_a=dtypes.bf16
+        ),
     )
     again = dict(_calls()[0][1])
     assert paths.route_to_v2(again, entry) is path
@@ -490,9 +492,9 @@ def test_a_hit_skips_only_the_decision(monkeypatch, mode):
     monkeypatch.setattr(executor, "prologue", counting_prologue)
     dispatch = a8w8_pt.LOCAL.dispatch
 
-    def counting_dispatch(*args, emit=True):
+    def counting_dispatch(*args, emit=True, cells=None):
         counts["emitted"] += emit
-        return dispatch(*args, emit=emit)
+        return dispatch(*args, emit=emit, cells=cells)
 
     monkeypatch.setattr(a8w8_pt.LOCAL, "dispatch", counting_dispatch)
     for _ in range(3):
@@ -509,13 +511,15 @@ def test_declines_are_cached_and_clear_cache_forgets(monkeypatch):
     from aiter.moev2.migration import a8w8_pt
 
     monkeypatch.setenv(MODE, "1")
-    monkeypatch.setattr(a8w8_pt.LOCAL, "_decide", lambda c, f: paths.DECLINED)
+    monkeypatch.setattr(
+        a8w8_pt.LOCAL, "_decide", lambda c, f, cells=None: paths.DECLINED
+    )
     for _ in range(2):
         call = dict(_calls()[0][1])
         assert paths.route_to_v2(call, "op").run(call) is paths.DECLINED
     [entry] = paths._ROUTES.values()
     assert entry.path is a8w8_pt.PATH
-    assert entry.decisions == {(a8w8_pt.LOCAL, (None, None)): paths.DECLINED}
+    assert entry.decisions == {(a8w8_pt.LOCAL, (None, None), None): paths.DECLINED}
     tuned.clear_cache()
     assert not paths._ROUTES.values()
     paths.route_to_v2(dict(_calls()[0][1]), "op")

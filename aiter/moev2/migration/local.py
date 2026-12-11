@@ -321,8 +321,10 @@ def key_args_supported(
 class _Decision:
     """`where`: the `dispatch` key; `dispatched`: its result; `fallbacks`: the
     `mxfp4_fallbacks`; `facts`: the call's `MoeProblem.call`; `derived`: its
-    `executor.derive`; `plan`: what the call runs where it takes no fallback, the plan
-    and its metadata (`call_plan`), set at the first run."""
+    `executor.derive`; `cells`: the items of a legacy comm_fused row's cells, which
+    resolve in place of the key's tuned row; `plan`: what the call runs where it
+    takes no fallback, the plan and its metadata (`call_plan`), set at the first
+    run."""
 
     where: tuple
     q_dtype_a: object
@@ -330,6 +332,7 @@ class _Decision:
     fallbacks: tuple
     facts: CallFacts
     derived: object = None
+    cells: tuple = None
     plan: object = field(default=None, compare=False)
 
 
@@ -362,6 +365,14 @@ def with_stage2(plan, choice):
     )
 
 
+def _items(cells):
+    return None if cells is None else tuple(sorted(cells.items()))
+
+
+def _cells(items):
+    return None if items is None else dict(items)
+
+
 class LocalDispatch:
     """`fhmoe`: the calls come from `fhmoe_` (the shared expert in the problem, the
     selected block size enforced)."""
@@ -382,50 +393,58 @@ class LocalDispatch:
         self.mxfp4_fallbacks = tuned.cached(maxsize=2048)(self._mxfp4_fallbacks)
         self.call_plan = tuned.cached(maxsize=2048)(self._call_plan)
 
-    def _peek(self, problem):
-        """The resolution, with nothing emitted; None where resolving raises."""
+    def _peek(self, problem, cells):
+        """The resolution, with nothing emitted; None where resolving raises. `cells`
+        (items, or None): resolved in place of the key's tuned row. Required here and in
+        the other cached methods, so that every caller keys their caches alike."""
         try:
-            return resolver.resolve(problem, self.segments, emit_on_raise=False)
+            return resolver.resolve(
+                problem, self.segments, emit_on_raise=False, cells=_cells(cells)
+            )
         except Exception:  # noqa: BLE001 - callers decline, or resolve again to raise
             return None
 
-    def _resolve(self, problem, relookup):
-        resolution = self.peek(problem)
+    def _resolve(self, problem, relookup, cells):
+        resolution = self.peek(problem, cells)
         if resolution is None:
             # Raises, after emitting the lines legacy logs before raising.
-            resolution = resolver.resolve(problem, self.segments)
+            resolution = resolver.resolve(problem, self.segments, cells=_cells(cells))
         resolution.emit()
         return resolution
 
-    def _call_plan(self, problem):
+    def _call_plan(self, problem, cells):
         """`(plan, metadata)` a call of `problem` runs: the resolution of `problem` with
         the call facts `fact_fields` names, as `resolver.for_call` makes it for the
         call. Legacy's lines come from the resolution without facts (`resolve`), which
         names the same tuned row."""
         facts = CallFacts(**{f: getattr(problem.call, f) for f in self.fact_fields})
         with_facts = replace(problem, call=facts)
-        resolution = self.peek(with_facts)
+        resolution = self.peek(with_facts, cells)
         if resolution is None:
-            resolver.resolve(with_facts, self.segments, emit_on_raise=False)  # raises
+            # Raises.
+            resolver.resolve(
+                with_facts, self.segments, emit_on_raise=False, cells=_cells(cells)
+            )
         if resolution.plan is None:
             raise RuntimeError(
                 f"the call facts {facts} leave no plan: {resolution.declined}"
             )
         return resolver.for_call(problem, resolution), resolution.metadata
 
-    def _relookup(self, problem, token):
-        """The second lookup, keyed on the `hidden_states` rows rather than `topk_ids`."""
-        metadata = getattr(self.peek(problem), "metadata", None)
+    def _relookup(self, problem, token, cells):
+        """The second lookup, keyed on the `hidden_states` rows rather than `topk_ids`;
+        `cells`: the first lookup's (the second reads the tuned table)."""
+        metadata = getattr(self.peek(problem, cells), "metadata", None)
         block_m = None if metadata is None else metadata.block_m
-        return self.resolve(_relookup_problem(problem, token, block_m), True)
+        return self.resolve(_relookup_problem(problem, token, block_m), True, None)
 
-    def relookup_decline(self, problem, token):
+    def relookup_decline(self, problem, token, cells=None):
         """Why the second lookup sends the call back to legacy, or None.
 
         Legacy raises there after the sort; v2 cannot emit the lines of a lookup it
         declines.
         """
-        first = self.peek(problem)
+        first = self.peek(problem, cells)
         if (
             first is None
             or first.plan is None
@@ -433,33 +452,41 @@ class LocalDispatch:
             or first.metadata.run_1stage
         ):
             return None
-        second = self.peek(_relookup_problem(problem, token, first.metadata.block_m))
+        second = self.peek(
+            _relookup_problem(problem, token, first.metadata.block_m), None
+        )
         if second is None:
             return "the lookup after the sort raises"
         if second.plan is None:
             return f"the lookup after the sort declines ({second.declined})"
         return None
 
-    def _dispatch(self, args, kwargs_items, arch, cu_num, token=None, emit=True):
+    def _dispatch(
+        self, args, kwargs_items, arch, cu_num, token=None, emit=True, cells=None
+    ):
         """`(resolution, problem)` for a key, or None when not taken or declined.
 
         `token` is the bucketed `hidden_states` row count; None for a lookup that no
         call follows (the FHMoE capability checks). `problem` is None for whole-graph
         plans, which no second lookup follows (1-stage plans return it unused). With `emit` False nothing is logged, and a
-        key whose resolution raises gives `_UNRESOLVED`.
+        key whose resolution raises gives `_UNRESOLVED`. `cells` (items): a legacy
+        comm_fused row's, resolved in place of the key's tuned row.
         """
         problem = api.problem_from_key(
             args, dict(kwargs_items), arch, cu_num, self.fhmoe
         )
         if not self.takes(problem):
             return None
-        reason = None if token is None else self.relookup_decline(problem, token)
+        reason = None if token is None else self.relookup_decline(problem, token, cells)
         if reason is not None:
             if emit and overrides.explain():
                 line = f"declined: {reason}; the legacy code runs this call"
                 resolver.Resolution(None, declined=reason, explain=(line,)).emit()
             return None
-        primary = self.resolve(problem, False) if emit else self.peek(problem)
+        if emit:
+            primary = self.resolve(problem, False, cells)
+        else:
+            primary = self.peek(problem, cells)
         if primary is None:
             return _UNRESOLVED
         if primary.plan is None:
@@ -468,22 +495,24 @@ class LocalDispatch:
             return primary, None
         return primary, problem
 
-    def run(self, call, q_dtype_a=None, config_file=None, stage2=None):
+    def run(self, call, q_dtype_a=None, config_file=None, stage2=None, cells=None):
         """`q_dtype_a`, `config_file`: as `api.dispatch_key` takes them. `stage2`: a
         `SegmentChoice` that replaces the plan's stage 2 (`comm_fused.stage2_rs`).
+        `cells`: a legacy comm_fused row's, run in place of the key's tuned row.
 
         `_decide` is cached per call signature (`call_cache`, left in `call` by
         `route_to_v2`); `_execute` runs on every call."""
         forced = (q_dtype_a, config_file)
+        cells = _items(cells)
         mode, key, cached = call.get(call_cache.SIGNATURE, _UNCACHED)
         decisions = {} if cached is None else cached.decisions
-        slot = (self, forced)
+        slot = (self, forced, cells)
         decision = decisions.get(slot, call_cache.MISS)
         first = decision is call_cache.MISS
         if first:
-            decision = self._decide(call, forced)
+            decision = self._decide(call, forced, cells)
         elif mode == call_cache.CHECK:
-            fresh = self._decide(call, forced)
+            fresh = self._decide(call, forced, cells)
             call_cache.check((key, forced), "dispatch", decision, fresh)
         if decision is not paths.DECLINED:
             return self._execute(call, decision, decisions, slot, first, stage2)
@@ -491,7 +520,7 @@ class LocalDispatch:
             decisions[slot] = decision
         return paths.DECLINED
 
-    def _decide(self, call, forced):
+    def _decide(self, call, forced, cells=None):
         """DECLINED, or the `_Decision` for the call; nothing is logged but a decline's
         lines. Reads only what `call_cache.signature` keys."""
         # A declined call goes back to legacy before the prologue copies anything.
@@ -502,18 +531,18 @@ class LocalDispatch:
             return paths.DECLINED
         token = get_padded_M(preview["hidden_states"].shape[0])
         where = (args, tuple(kwargs.items()), get_gfx_runtime(), get_cu_num(), token)
-        dispatched = self.dispatch(*where, emit=False)
+        dispatched = self.dispatch(*where, emit=False, cells=cells)
         if dispatched is None:
-            self.dispatch(*where, emit=True)
+            self.dispatch(*where, emit=True, cells=cells)
             return paths.DECLINED
         fallbacks = ()
         if preview.quant_type == QuantType.per_1x32:
-            fallbacks = self.mxfp4_fallbacks(*where, preview.block_size_M)
+            fallbacks = self.mxfp4_fallbacks(*where, preview.block_size_M, cells)
             if fallbacks is None:
                 return paths.DECLINED
         facts = call_facts(preview)
         return _Decision(
-            where, q_dtype_a, dispatched, fallbacks, facts, preview.derived
+            where, q_dtype_a, dispatched, fallbacks, facts, preview.derived, cells
         )
 
     def _execute(self, call, decision, decisions, slot, first, stage2=None):
@@ -525,7 +554,7 @@ class LocalDispatch:
         q_dtype_a = decision.q_dtype_a
         dispatched = decision.dispatched
         if first:
-            dispatched = self.dispatch(*decision.where, emit=True)
+            dispatched = self.dispatch(*decision.where, emit=True, cells=decision.cells)
             if dispatched is None:
                 return paths.DECLINED
         self._check_fhmoe(dispatched[0])
@@ -561,7 +590,9 @@ class LocalDispatch:
             if dispatched is primary and decision.plan is not None:
                 plan, metadata = decision.plan
             else:
-                plan, metadata = self.call_plan(replace(problem, call=decision.facts))
+                plan, metadata = self.call_plan(
+                    replace(problem, call=decision.facts), decision.cells
+                )
                 if dispatched is primary:
                     decisions[slot] = replace(decision, plan=(plan, metadata))
         if stage2 is not None:
@@ -573,7 +604,9 @@ class LocalDispatch:
         after_sort = None
         # A 1-stage plan has no second lookup.
         if problem is not None and not resolution.metadata.run_1stage:
-            after_sort = functools.partial(self.relookup, problem, token)
+            after_sort = functools.partial(
+                self.relookup, problem, token, decision.cells
+            )
         return executor.run(
             c,
             metadata,
@@ -583,16 +616,16 @@ class LocalDispatch:
             after_sort=after_sort,
         )
 
-    def resolve_call(self, call, q_dtype_a=None, config_file=None):
+    def resolve_call(self, call, q_dtype_a=None, config_file=None, cells=None):
         """The resolution `run(call)` runs, MXFP4 fallbacks included, without running
         it, or None where `run` declines; raises where `run` raises before running.
         The lookups log here or at the first `run` of the key, whichever comes first;
         a fallback's warning only at `run`. The lookup after sorting, which only
-        checks, is left to `run`."""
-        decision = self._decide(call, (q_dtype_a, config_file))
+        checks, is left to `run`. `cells`: as `run` takes them."""
+        decision = self._decide(call, (q_dtype_a, config_file), _items(cells))
         if decision is paths.DECLINED:
             return None
-        dispatched = self.dispatch(*decision.where, emit=True)
+        dispatched = self.dispatch(*decision.where, emit=True, cells=decision.cells)
         if dispatched is None:
             return None
         self._check_fhmoe(dispatched[0])
@@ -610,7 +643,12 @@ class LocalDispatch:
             if warn:
                 logger.warning(message)
             dispatched = self.dispatch(
-                args, tuple(fallback_kwargs.items()), arch, cu_num, token
+                args,
+                tuple(fallback_kwargs.items()),
+                arch,
+                cu_num,
+                token,
+                cells=decision.cells,
             )
             self._check_fhmoe(dispatched[0])
             if not fallback_kwargs["_exclude_mxmoe"]:
@@ -631,7 +669,9 @@ class LocalDispatch:
         if self.fhmoe and resolution.plan is not None:
             _validate_fhmoe_metadata_consistency(resolution.metadata)
 
-    def _mxfp4_fallbacks(self, args, kwargs_items, arch, cu_num, token, block_size_M):
+    def _mxfp4_fallbacks(
+        self, args, kwargs_items, arch, cu_num, token, block_size_M, cells=None
+    ):
         """`_fused_moe_impl`'s second resolutions, in its order, as `(kwargs, warning)`
         pairs: an MXMOE row whose block size the caller (`block_size_M`) overrides,
         then a tuned inline-sort row this call cannot run, are discarded and the key
@@ -645,7 +685,7 @@ class LocalDispatch:
         """
         kwargs = dict(kwargs_items)
         fallbacks = []
-        first = self._peek_key(args, kwargs, arch, cu_num, token)
+        first = self._peek_key(args, kwargs, arch, cu_num, token, cells)
         if first is None or first is paths.DECLINED:
             return ()
         metadata = first.metadata
@@ -660,7 +700,7 @@ class LocalDispatch:
                 f"BM={metadata.block_m}"
             )
             fallback_kwargs = {**kwargs, "_exclude_mxmoe": True}
-            first = self._peek_key(args, fallback_kwargs, arch, cu_num, token)
+            first = self._peek_key(args, fallback_kwargs, arch, cu_num, token, cells)
             if first is paths.DECLINED:
                 return None
             message = (
@@ -677,7 +717,10 @@ class LocalDispatch:
         fallback_kwargs = {**kwargs, "_disable_inline_sort": True}
         # Declined even if the row could run: the check probes a JIT module, which
         # legacy loads only after the first lookup has logged.
-        if self._peek_key(args, fallback_kwargs, arch, cu_num, token) is paths.DECLINED:
+        if (
+            self._peek_key(args, fallback_kwargs, arch, cu_num, token, cells)
+            is paths.DECLINED
+        ):
             return None
 
         def inline_sort_warning(c):
@@ -710,13 +753,13 @@ class LocalDispatch:
         fallbacks.append((fallback_kwargs, inline_sort_warning))
         return tuple(fallbacks)
 
-    def _peek_key(self, args, kwargs, arch, cu_num, token):
+    def _peek_key(self, args, kwargs, arch, cu_num, token, cells=None):
         """A key's first resolution, with nothing emitted: DECLINED where `dispatch`
         declines the key, None where it raises."""
         problem = api.problem_from_key(args, kwargs, arch, cu_num, self.fhmoe)
-        if not self.takes(problem) or self.relookup_decline(problem, token):
+        if not self.takes(problem) or self.relookup_decline(problem, token, cells):
             return paths.DECLINED
-        first = self.peek(problem)
+        first = self.peek(problem, cells)
         if first is not None and first.plan is None:
             return paths.DECLINED
         return first
