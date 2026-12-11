@@ -3310,6 +3310,11 @@ _DRAFT_LARGE_TUNE_LAYOUTS = {
     V41_FLASH_EP4_DRAFT_LAYOUT: V41_FLASH_EP4_LAYOUT,
     V41_FLASH_EP2_DRAFT_LAYOUT: V41_FLASH_EP2_LAYOUT,
 }
+# The EP2 draft MoE (64 experts a rank, top-3) takes the EP2 V4.1-Flash tune's ordered schedule (skew_gate) from
+# 3072 tokens a rank, not that tune's 12288. Measured (routes suite, A8W4, MTPR 16384, uniform routing): 3072 tokens
+# 1388 -> 1230 us, 4096 2041 -> 1655 us, 8192 4183 -> 3257 us (staged 3965 us); at 2048 the ordered rows lose
+# (850 -> 931 us).
+EP2_DRAFT_BIG_TOKENS = 3072
 
 
 # Per-bucket small-input knobs of EP8 DeepSeek-R1 / V3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
@@ -3413,11 +3418,19 @@ def _fused_config(
         world_size, experts_per_rank, model_dim, inter_dim
     ):
         config = _large_m_config(expert_waves)
+        draft_ep2 = layout == V41_FLASH_EP2_DRAFT_LAYOUT
         layout = _DRAFT_LARGE_TUNE_LAYOUTS.get(layout, layout)
         if layout == V41_FLASH_EP4_LAYOUT:
             config = _tune_v41_flash_ep4_large(config, bucket)
         elif layout == V41_FLASH_EP2_LAYOUT:
             config = _tune_v41_flash_ep2_large(config, bucket)
+            if draft_ep2:
+                config = replace(
+                    config,
+                    fused_stage1=replace(
+                        config.fused_stage1, big_tokens=EP2_DRAFT_BIG_TOKENS
+                    ),
+                )
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
         elif layout == R1_EP8_LAYOUT:
