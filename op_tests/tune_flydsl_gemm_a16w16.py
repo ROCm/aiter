@@ -9,8 +9,18 @@ a CUDA graph with the caches flushed outside the timed bracket, and
 ``measure_batch`` interleaves the configs' reps in shuffled order.
 
     FLYDSL_GPU_ARCH=gfx950 python op_tests/tune_flydsl_gemm_a16w16.py --dry-run
+    # compile split: list the candidates (short device query), compile them on the
+    # CPU, then lease the GPU for the measurement only
+    gpuq --num-gpus=1 --time=1m python op_tests/tune_flydsl_gemm_a16w16.py \
+        --dump-candidates <dir>/candidates.json -p 256x4096x4096 1024x4096x4096
+    HIP_VISIBLE_DEVICES="" python op_tests/tune_flydsl_gemm_a16w16.py \
+        --prebuild --candidates <dir>/candidates.json
     gpuq --num-gpus=1 --time=<dur> python op_tests/tune_flydsl_gemm_a16w16.py \
-        -p 4096x4096x4096 --budget 32 --strategy hill
+        -p 256x4096x4096 --strategy exhaustive --budget 3800 --out-dir <dir>/run
+    # held-out check of a winner on fresh inputs, against the tuned row of each shape
+    gpuq --num-gpus=1 --time=<dur> python op_tests/tune_flydsl_gemm_a16w16.py \
+        --verify-config <dir>/winner.json --verify-out <dir>/verify.json \
+        -p 128x4096x4096 512x4096x4096 1024x4096x4096 --input-seed 1 --reps 40
 """
 
 import argparse
@@ -58,13 +68,80 @@ DEFAULT = {
 }
 
 
+def padded_m_mirror(M, N, K, gl):
+    """Python mirror of ``getPaddedM`` in csrc/py_itfs_cu/gemm_common.cu.
+
+    The C++ op needs its JIT module (module_gemm_common), which does not link on
+    this host, so the lookup uses this copy. Checked against the source.
+    """
+    if gl == 0:
+        if 0 < M < 16:
+            p = 1
+            while p < M:
+                p *= 2
+            return p
+        if M <= 256:
+            return (M + 15) // 16 * 16
+        if M <= 1024:
+            return (M + 31) // 32 * 32
+        if M <= 4096:
+            return (M + 63) // 64 * 64
+        return (M + 127) // 128 * 128
+    if gl == 1:
+        if M > 8192 and N > 4096:
+            return 8192
+        p = 1
+        while p < M:
+            p *= 2
+        return p
+    return M
+
+
+def production_config(m, n, k):
+    """The row the runtime serves for (m, n, k) on gfx950, from the merged production table.
+
+    Runs the runtime's exact-match lookup with :func:`padded_m_mirror` in place of
+    the padded-M op. For an M with no row of its own, this is the row of the
+    padded M.
+    """
+    import torch
+
+    import aiter.tuned_gemm as tuned
+    from aiter.ops.flydsl.gemm_kernels import get_flydsl_hgemm_kernel_params
+
+    saved = tuned.get_padded_m
+    tuned.get_padded_m = padded_m_mirror
+    try:
+        row = tuned.get_GEMM_A16W16_tuned_config(
+            m,
+            n,
+            k,
+            False,
+            str(torch.bfloat16),
+            str(torch.bfloat16),
+            False,
+            False,
+            gfx="gfx950",
+            cu_num=256,
+        )
+    finally:
+        tuned.get_padded_m = saved
+    if row is None or row["libtype"] != "flydsl":
+        raise SystemExit(f"{m}x{n}x{k}: production does not serve a FlyDSL row")
+    params = get_flydsl_hgemm_kernel_params(row["kernelName"])
+    return {name: params[name] for name in KNOBS}
+
+
 def baseline_config(m, n, k, which):
     """The configuration to beat: the op test's tuned tile for (m, n, k), else the defaults.
 
-    The tuned tile is the row of test_flydsl_hgemm._TUNED for the problem, a stand-in
-    for the dispatcher's pick (production serves its tuned CSV rows). That module is
-    importable because this script's directory is on sys.path.
+    The tuned tile is the row of test_flydsl_hgemm._TUNED for the problem. That table is
+    not the dispatcher's pick. ``production`` instead returns the row the runtime serves
+    (see :func:`production_config`). That module is importable because this script's
+    directory is on sys.path.
     """
+    if which == "production":
+        return production_config(m, n, k)
     config = dict(DEFAULT)
     if which == "tuned":
         from test_flydsl_hgemm import _TUNED
@@ -125,6 +202,80 @@ def make_space(m, n, k):
     return SearchSpace(params, is_valid=is_valid, name=f"gemm_a16w16_{m}x{n}x{k}")
 
 
+# The knobs of the configuration, in the order the driver searches them.
+KNOBS = (
+    "block_m",
+    "block_n",
+    "block_k",
+    "stages",
+    "split_k",
+    "m_waves",
+    "n_waves",
+    "k_waves",
+    "group_m",
+    "use_half_tile_interleaved",
+    "k_stagger",
+    "b_non_temporal",
+)
+
+
+def production_rows(m, n, k):
+    """The FT/HTI candidates of production's enumerator, as KNOBS dicts.
+
+    Ring, split-K ring, band and skinny candidates carry a ``policy`` key and run
+    other kernels, so they are left out. Any other extra field is an error: it
+    would be a lever this driver does not search.
+    """
+    from aiter.ops.flydsl.gemm_a16w16_policy import get_flydsl_a16w16_configs
+
+    rows = {}
+    for cfg in get_flydsl_a16w16_configs(
+        m, n, k, torch.bfloat16, torch.bfloat16, False
+    ):
+        if "policy" in cfg:
+            continue
+        extra = set(cfg) - set(KNOBS)
+        if extra:
+            raise ValueError(f"unexpected candidate fields {sorted(extra)}")
+        row = {name: cfg.get(name, DEFAULT[name]) for name in KNOBS}
+        rows[tuple(row[name] for name in KNOBS)] = row
+    return list(rows.values())
+
+
+def make_production_space(m, n, k):
+    """Exactly the candidates production's enumerator emits for the problem."""
+    rows = production_rows(m, n, k)
+    keys = {tuple(row[name] for name in KNOBS) for row in rows}
+    params = tuple(
+        (
+            Param.boolean(name)
+            if isinstance(DEFAULT[name], bool)
+            else Param.ordinal(name, sorted({row[name] for row in rows}))
+        )
+        for name in KNOBS
+    )
+
+    def is_valid(config):
+        return tuple(config[name] for name in KNOBS) in keys and (
+            make_gemm_a16w16_param_and_validate(m, n, k, _validator_kwargs(config))
+            is not None
+        )
+
+    return SearchSpace(params, is_valid=is_valid, name=f"gemm_a16w16_prod_{m}x{n}x{k}")
+
+
+SPACES = {"driver": make_space, "production": make_production_space}
+
+
+def encode_baseline(space, config):
+    """The baseline as a point of the space, or None if the space does not contain it."""
+    try:
+        point = space.encode(config)
+    except (KeyError, ValueError, TypeError):
+        return None
+    return point if space.valid(point) else None
+
+
 def tolerance(k, split_k, k_waves):
     """The bf16 rule of test_flydsl_hgemm._atol_rtol."""
     return 2e-1 * (k / 8192) ** 0.5 * split_k * k_waves, 2e-1
@@ -144,9 +295,9 @@ def grade(out, ref, k, split_k, k_waves):
 
 
 class Problem:
-    def __init__(self, m, n, k):
+    def __init__(self, m, n, k, seed=SEED):
         self.m, self.n, self.k = m, n, k
-        gen = torch.Generator(device="cuda").manual_seed(SEED)
+        gen = torch.Generator(device="cuda").manual_seed(seed)
         self.w = torch.empty((n, k), dtype=torch.bfloat16, device="cuda")
         self.w.uniform_(-1, 1, generator=gen)
         self.cases = []
@@ -229,16 +380,19 @@ def _file_id(path):
     return hashlib.sha1(Path(path).read_bytes()).hexdigest()[:12]
 
 
-def build_environment(which):
-    """Build IDs that enter the cache fingerprint: kernel source and baseline policy."""
+def build_environment(which, space_name):
+    """Build IDs that enter the cache fingerprint: kernel source, baseline policy, space."""
     policy = "default-kwargs"
     if which == "tuned":
         import test_flydsl_hgemm
 
         policy = f"op-test-tuned-table:{_file_id(test_flydsl_hgemm.__file__)}"
+    elif which == "production":
+        policy = "merged-production-table"
     return {
         "kernel_source": _file_id(kernel_module.__file__),
         "dispatch_policy": policy,
+        "search_space": space_name,
     }
 
 
@@ -247,14 +401,116 @@ def parse_problem(text):
     return m, n, k
 
 
-def dry_run(problems, which):
-    """CPU only: size and validity of the space, and the baseline's validity."""
+def dry_run(problems, which, space_name):
+    """CPU only: size and validity of the space, and whether it holds the baseline."""
     for m, n, k in problems:
-        space = make_space(m, n, k)
+        space = SPACES[space_name](m, n, k)
+        base_ok = encode_baseline(space, baseline_config(m, n, k, which)) is not None
+        if space_name == "production":
+            rows = production_rows(m, n, k)
+            valid = sum(space.valid(space.encode(row)) for row in rows)
+            print(
+                f"{m}x{n}x{k}: {valid} production candidates; baseline in set: {base_ok}"
+            )
+            continue
         total = space.size()
         valid = sum(1 for g in space.enumerate() if space.valid(g))
-        base_ok = space.valid(space.encode(baseline_config(m, n, k, which)))
         print(f"{m}x{n}x{k}: {valid} valid of {total}; baseline valid: {base_ok}")
+
+
+def dump_candidates(problems, path):
+    """Write the production candidates of each problem to JSON (a short device-property query)."""
+    rows = {f"{m}x{n}x{k}": production_rows(m, n, k) for m, n, k in problems}
+    Path(path).write_text(json.dumps(rows, indent=1))
+    print({key: len(value) for key, value in rows.items()})
+
+
+def prebuild(rows_by_problem):
+    """CPU only: compile the launches of the candidates into the AOT cache.
+
+    Runs the real host code under :func:`aiter.aot.flydsl.dry_run.dry_run` on
+    FakeTensors, so nothing reaches the GPU. The measurement run then loads the
+    entries instead of compiling them. Covers the search's problem shape and
+    the edge shape of ``check``, which uses the same kernels.
+    """
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    for key, rows in rows_by_problem.items():
+        m, n, k = (int(v) for v in key.split("x"))
+        built = failed = 0
+        with dry_run("gfx950", 256, python_ops=True):
+            w = torch.empty((n, k), dtype=torch.bfloat16, device="cuda")
+            b = w.t()
+            for rows_m in (m, EDGE_M):
+                a = torch.empty((rows_m, k), dtype=torch.bfloat16, device="cuda")
+                out = torch.empty((rows_m, n), dtype=torch.bfloat16, device="cuda")
+                for row in rows:
+                    try:
+                        gemm_a16w16(a, b, out=out, user_kwargs=dict(row))
+                        built += 1
+                    except Exception as exc:  # noqa: BLE001 - recorded, not fatal
+                        failed += 1
+                        print(f"  failed {row}: {type(exc).__name__}: {str(exc)[:200]}")
+        print(f"{m}x{n}x{k}: {built} launches prebuilt, {failed} failed")
+
+
+def verify(config, shapes, input_seed, reps, warmup, out_path, which="tuned"):
+    """Held-out check of one configuration against the baseline of each shape.
+
+    ``which`` names the baseline (see :func:`baseline_config`). Fresh inputs from
+    ``input_seed``. Both configs are compiled and checked first (their entries are
+    prebuilt on the CPU), then their reps are interleaved in shuffled order, as in
+    the search. The paired test asks whether the winner is faster: positive
+    differences are baseline minus winner.
+    """
+    import statistics
+
+    from aiter.utility.tuning_search.stats import paired_t_greater
+    from aiter.utility.tuning_search.trial import Fidelity
+
+    fidelity = Fidelity(name="verify", reps=reps, warmup=warmup)
+    environment = build_environment(which, "production")
+    report = {}
+    for m, n, k in shapes:
+        base = baseline_config(m, n, k, which)
+        for label, cfg in (("winner", config), (which, base)):
+            if (
+                make_gemm_a16w16_param_and_validate(m, n, k, _validator_kwargs(cfg))
+                is None
+            ):
+                raise SystemExit(f"{label} is not valid at {m}x{n}x{k}")
+        problem = Problem(m, n, k, seed=input_seed)
+        backend = make_backend(problem, input_seed, environment)
+        items = {}
+        for label, cfg in (("winner", config), (which, base)):
+            key = json.dumps(sorted(cfg.items()))
+            outcome = backend.compile(cfg, key)
+            if not outcome.ok:
+                raise SystemExit(
+                    f"{label} did not compile at {m}x{n}x{k}: {outcome.detail}"
+                )
+            ok, why = backend.check(cfg, key, outcome.artifact)
+            if not ok:
+                raise SystemExit(f"{label} failed the check at {m}x{n}x{k}: {why}")
+            items[label] = (cfg, key, outcome.artifact)
+        win, tun = backend.measure_batch([items["winner"], items[which]], fidelity)
+        diffs = [t - w for t, w in zip(tun, win)]
+        row = {
+            "winner_median_ms": statistics.median(win),
+            "baseline": which,
+            "baseline_median_ms": statistics.median(tun),
+            "speedup": statistics.median(tun) / statistics.median(win),
+            "p_value": paired_t_greater(diffs),
+            "reps": reps,
+            "input_seed": input_seed,
+        }
+        report[f"{m}x{n}x{k}"] = row
+        print(
+            f"{m}x{n}x{k} seed {input_seed}: winner {row['winner_median_ms']:.4f} ms, "
+            f"{which} {row['baseline_median_ms']:.4f} ms, speedup {row['speedup']:.3f}, "
+            f"p={row['p_value']:.4g}"
+        )
+    Path(out_path).write_text(json.dumps(report, indent=2))
 
 
 def self_test():
@@ -292,30 +548,75 @@ def main(argv=None):
     ap.add_argument("--budget", type=int, default=32)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out-dir", default="op_tests/dump_data/tuning/flydsl_gemm_a16w16")
-    ap.add_argument("--baseline", choices=("tuned", "default"), default="tuned")
+    ap.add_argument(
+        "--baseline", choices=("tuned", "default", "production"), default="tuned"
+    )
+    ap.add_argument(
+        "--space",
+        choices=tuple(SPACES),
+        default="production",
+        help="production: the candidates of get_flydsl_a16w16_configs; driver: the wider grid",
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument(
+        "--dump-candidates", metavar="PATH", help="write production candidates to JSON"
+    )
+    ap.add_argument(
+        "--prebuild",
+        action="store_true",
+        help="CPU only: compile the candidates in --candidates into the AOT cache",
+    )
+    ap.add_argument(
+        "--candidates", metavar="PATH", help="candidates JSON for --prebuild"
+    )
+    ap.add_argument(
+        "--verify-config", metavar="PATH", help="winner config JSON to verify"
+    )
+    ap.add_argument(
+        "--verify-out", metavar="PATH", help="where --verify-config writes its report"
+    )
+    ap.add_argument("--input-seed", type=int, default=1)
+    ap.add_argument("--reps", type=int, default=40)
+    ap.add_argument("--warmup", type=int, default=5)
     args = ap.parse_args(argv)
     problems = [parse_problem(p) for p in args.problem]
     if args.dry_run:
-        return dry_run(problems, args.baseline)
+        return dry_run(problems, args.baseline, args.space)
     if args.self_test:
         return self_test()
+    if args.verify_config:
+        winner = json.loads(Path(args.verify_config).read_text())
+        return verify(
+            winner,
+            problems,
+            args.input_seed,
+            args.reps,
+            args.warmup,
+            args.verify_out or "verify.json",
+            which=args.baseline,
+        )
+    if args.dump_candidates:
+        return dump_candidates(problems, args.dump_candidates)
+    if args.prebuild:
+        if not args.candidates:
+            raise SystemExit("--prebuild needs --candidates (from --dump-candidates)")
+        return prebuild(json.loads(Path(args.candidates).read_text()))
     out_root = Path(args.out_dir)
-    environment = build_environment(args.baseline)
+    environment = build_environment(args.baseline, args.space)
     for m, n, k in problems:
-        space = make_space(m, n, k)
+        space = SPACES[args.space](m, n, k)
         problem = Problem(m, n, k)
         out_dir = out_root / f"{m}x{n}x{k}"
         out_dir.mkdir(parents=True, exist_ok=True)
-        baseline = space.encode(baseline_config(m, n, k, args.baseline))
+        baseline = encode_baseline(space, baseline_config(m, n, k, args.baseline))
         result = tune(
             space,
             make_backend(problem, args.seed, environment),
             strategy=args.strategy,
             budget=Budget(evaluations=args.budget),
             seed=args.seed,
-            baseline=baseline if space.valid(baseline) else None,
+            baseline=baseline,
             trace=out_dir / "trace.jsonl",
             checkpoint=out_dir / "checkpoint.json",
             cache_path=out_dir / "cache.json",
