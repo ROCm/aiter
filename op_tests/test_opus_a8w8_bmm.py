@@ -808,14 +808,20 @@ def _align_kids():
 _ALIGN_INPUTS = {}
 
 
-def _align_inputs(m, n, k):
-    """Quantized inputs + fp32 reference for one shape, shared across kids."""
-    key = (m, n, k)
+def _align_inputs(m, n, k, group_n, group_k):
+    """Share inputs and their fp32 reference across kids with the same scale blocks."""
+    key = (m, n, k, group_n, group_k)
     if key not in _ALIGN_INPUTS:
         g = _ALIGN_G
-        O_mx, xs_mx, xs_fp32 = _quant_per_token_e8m0(_block_varied((g, m, k), k))
-        W_mx, ws_mx, ws_fp32 = _quant_block_e8m0(_block_varied((g, n, k), k))
-        ref = run_torch(O_mx, W_mx, xs_fp32, ws_fp32).transpose(0, 1)
+        O_mx, xs_mx, xs_fp32 = _quant_per_token_e8m0(
+            _block_varied((g, m, k), k), group=group_k
+        )
+        W_mx, ws_mx, ws_fp32 = _quant_block_e8m0(
+            _block_varied((g, n, k), k), group=group_k, group_n=group_n
+        )
+        ref = run_torch(
+            O_mx, W_mx, xs_fp32, ws_fp32, group=group_k, group_n=group_n
+        ).transpose(0, 1)
         _ALIGN_INPUTS[key] = (
             O_mx.transpose(0, 1),
             W_mx,
@@ -830,7 +836,9 @@ def _align_inputs(m, n, k):
 
 def _align_run(kid, inst, m, n, k):
     """Return (ok, rel_err). ok False means the launcher refused the shape."""
-    O_in, W_mx, W_sh, scale_for, ref = _align_inputs(m, n, k)
+    O_in, W_mx, W_sh, scale_for, ref = _align_inputs(
+        m, n, k, inst.GROUP_N, inst.GROUP_K
+    )
     # A preshuffled kid reading the row-major buffer does not fail, it just
     # returns a wrong answer, so the weight has to follow the kid -- and so must
     # the scales.
