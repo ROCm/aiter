@@ -41,9 +41,11 @@ def prepare_chunk_indices(
         ]
     )
     # Numbering the sequences by counting first chunks would give the chunks
-    # after an empty sequence the empty one's id.
+    # after an empty sequence the empty one's id. output_size spares the
+    # device-to-host read that sizing the result would take.
     seq_ids = torch.repeat_interleave(
         torch.arange(len(lens), dtype=cu_seqlens.dtype, device=cu_seqlens.device),
         counts,
+        output_size=indices.numel(),
     )
     return torch.stack([seq_ids, indices], 1).to(cu_seqlens)
