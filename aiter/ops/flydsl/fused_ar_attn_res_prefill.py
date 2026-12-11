@@ -17,6 +17,7 @@ Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default
   rs_unroll  phase-1 packs per thread per loop trip with rs_direct (loads of all of them in flight). Same bits.
   ps_round   round ps = prefix + S to bf16 before scoring and mixing, as sglang attn_res_hip and the reference do
              (the stored prefix_out bits are what downstream reads). Changes the out bits (closer to the reference).
+             On by default in FusedARAttnRes.fused(); off only when knobs sets ps_round=0.
   two_pass   production's read (attn_res_hip _agg_kernel): all nvb + 1 scores in one block reduction (one barrier
              instead of nvb + 1), global max before exp, then the mix from the raw bank rows held in registers.
              fp32 reassociation of the softmax; tolerance gate.
@@ -2528,11 +2529,15 @@ class FusedARAttnRes(FlyAR2Stage):
         salt=0,
     ):
         """bank: [M, nvb, H] view (any row / block stride). One grid-barrier counter slot per NWG, so geometries
-        can be interleaved (inside CUDA graphs too) without ever resetting a counter."""
+        can be interleaved (inside CUDA graphs too) without ever resetting a counter.
+
+        ps_round is on unless knobs sets it to 0: without it the read scores the unrounded fp32 prefix + S, and at
+        TP8 M 1024 nvb 8 (256 x 2) 11.2% of out is not correctly rounded (max error 0.036) against 0.018% (0.0156).
+        """
         M, H = inp.shape
         n = inp.numel()
         assert n <= self.max_numel and M % self.world == 0
-        kn = {k: int(v) for k, v in (knobs or {}).items() if int(v)}
+        kn = {k: int(v) for k, v in {"ps_round": 1, **(knobs or {})}.items() if int(v)}
         if kn.get("cpq") or kn.get("cpin"):
             pass  # in-kernel copy-in
         elif kn.get("cpown"):
