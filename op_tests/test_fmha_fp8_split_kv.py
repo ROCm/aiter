@@ -13,7 +13,7 @@ import os
 import pytest
 import torch
 
-from aiter.ops import mha
+from aiter.ops import fmha_fp8_split_kv, mha
 from aiter.ops.fmha_fp8_split_kv import (
     can_split,
     fmha_fwd_fp8_varlen_asm_split,
@@ -191,6 +191,25 @@ def test_provided_output_keeps_raw_validation(invalid, monkeypatch):
     monkeypatch.setenv("AITER_FMHA_FP8_SPLIT_KV", "2")
     with pytest.raises(RuntimeError, match="out"):
         mha.fmha_fwd_fp8_varlen_asm(q, k, v, s, s, s, cu_q, cu_k, mq, mk, out=out)
+
+
+def test_empty_query_keeps_raw_dispatch(monkeypatch):
+    """An empty q launches no prep program, so the split cu_seqlens would never be written."""
+    _, k, v, s, _, cu_k, _, mk = _inputs(1, 64, 16384)
+    q = torch.empty(0, H, DQK, device=k.device, dtype=FP8)
+    cu_q = torch.zeros(2, device=k.device, dtype=torch.int32)
+    calls = []
+    monkeypatch.setenv("AITER_FMHA_FP8_SPLIT_KV", "4")
+    monkeypatch.setattr(
+        fmha_fp8_split_kv,
+        "fmha_fwd_fp8_varlen_asm_split",
+        lambda *args, **kwargs: calls.append("split"),
+    )
+    monkeypatch.setattr(
+        mha, "_fmha_fwd_fp8_varlen_asm", lambda *args: calls.append("raw")
+    )
+    mha.fmha_fwd_fp8_varlen_asm(q, k, v, s, s, s, cu_q, cu_k, 64, mk)
+    assert calls == ["raw"]
 
 
 def test_dispatch_and_causal_untouched():

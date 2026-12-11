@@ -934,7 +934,9 @@ def fmha_fwd_fp8_varlen_asm(
             and out.shape == (q.shape[0], q.shape[1], v.shape[2])
             and _can_impl_fmha_varlen_asm_d192_strides(q, k, v, out)
         )
-        if parts > 1 and can_split(q) and split_out_ok:
+        # Program 0 of the prep kernel writes the split cu_seqlens; an empty q
+        # launches no program, so it stays on the raw kernel.
+        if parts > 1 and q.shape[0] > 0 and can_split(q) and split_out_ok:
             return fmha_fwd_fp8_varlen_asm_split(
                 _fmha_fwd_fp8_varlen_asm,
                 q,
