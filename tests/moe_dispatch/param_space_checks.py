@@ -28,7 +28,8 @@ gets the gfx950 keys (where its kernels run) and filters them itself
 filters widened for every FHMoE contract (decided in 5.1i), checked per snapshot
 FHMoE call (the problem with its shared expert) and on synthetic gfx950 calls: legacy's
 candidates, where its contract matches, must be in the widened rules, and v2 lists
-exactly those.
+exactly those. The whole-graph configs (`whole_graph`, tags `("impl", kernel, block_m,
+False)`) are `FmoeTuner.e2e_tune`'s, on gfx942 and gfx950, where its kernels run.
 
     python tests/moe_dispatch/param_space_checks.py --check [--arch gfx950]
 """
@@ -180,11 +181,14 @@ def _synthetic_calls(info, gfx, cu_num):
 def legacy_tunes(info, family):
     """Whether legacy `tune()` lists `family`'s candidates for `info`: g1u1, per-1x32
     only on gfx950, but gfx942 a8w4, which it tunes over FlyDSL alone. MXMOE's and
-    FHMoE's own tuners take the gfx950 keys."""
+    FHMoE's own tuners take the gfx950 keys; `--e2e_tune` the gfx942 and gfx950 ones,
+    where its kernels run."""
     from aiter import QuantType
 
     if family in ("mxmoe", "fhmoe"):
         return info[0] == "gfx950"
+    if family == "whole_graph":
+        return info[0] in ("gfx942", "gfx950")
     if not info[12]:
         return False
     if _is_a8w4_g942(info):
@@ -472,6 +476,79 @@ def synthetic_fhmoe_calls(gfx, cu_num):
     return out
 
 
+def _legacy_e2e(tuner, info, call):
+    """`FmoeTuner.e2e_tune` (`--e2e_tune`): the configs of `get_tune_space()` its shape
+    probe keeps for a key without doweight, less those whose timing fails
+    (`run_flydsl_moe_gfx942` raises: hidden states other than bf16, an activation it
+    has no kernel for, weights other than bf16 unquantized or fp8 fnuz with a quant
+    type it plans, g1u0 (its gate-up check), a config its plan rejects for the key's
+    quant type, per-1x128 Swiglu off the prefill pipeline; the decode configs over 256
+    tokens, or with `model_dim` not a multiple of 256 or `inter_dim` of 64 (their
+    split-K and batch-1 asserts)), and `QuantType.No` keys with weights other than bf16
+    (the tuner times bf16 weights whatever the key's; dispatch raises on the row's
+    weight dtype)."""
+    import dataclasses
+
+    import torch
+
+    from aiter import ActivationType, QuantType
+    from aiter.fused_moe_registry import make_fused_moe_impl_kernel_name
+    from aiter.ops.flydsl.fused_moe_gfx942 import (
+        _ACTIVATION_STR,
+        _QUANT_TYPE_STR,
+        Config,
+        _Problem,
+        get_tune_space,
+    )
+
+    token, model_dim, inter_dim, expert, topk, act, dtype = info[2:9]
+    q_w, q_type, g1u1, doweight = info[10:14]
+    if doweight:
+        return set()
+    bf16 = q_w == torch.bfloat16 and q_type == QuantType.No
+    fp8 = (
+        q_w == torch.float8_e4m3fnuz
+        and q_type != QuantType.No
+        and q_type in _QUANT_TYPE_STR
+    )
+    if (
+        dtype != torch.bfloat16
+        or act not in _ACTIVATION_STR
+        or not (bf16 or fp8)
+        or not g1u1
+    ):
+        return set()
+    probe = _Problem(
+        batch=token,
+        experts=expert,
+        gateup_dim=inter_dim * 2,
+        hidden_dim=model_dim,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        topk=topk,
+        quant_type="no" if q_type == QuantType.No else "",
+    )
+    planned = dataclasses.replace(probe, quant_type=_QUANT_TYPE_STR[q_type])
+    out = set()
+    for config_string in get_tune_space():
+        config = Config.from_string(config_string)
+        if (
+            config.unsupported_reason(probe) is not None
+            or config.unsupported_reason(planned) is not None
+        ):
+            continue
+        if not config.use_prefill and (
+            not 1 <= token <= 256
+            or model_dim % 256
+            or inter_dim % 64
+            or (q_type == QuantType.per_1x128 and act == ActivationType.Swiglu)
+        ):
+            continue
+        name = make_fused_moe_impl_kernel_name("flydsl_gfx942", config_string)
+        out.add(("impl", name, config.BLOCK_M, False))
+    return out
+
+
 def _legacy_flydsl_layout(tuner, info, call):
     return _tags(tuner.gen_flydsl_v2_2stages_task(info, _BLOCK_MS))
 
@@ -509,7 +586,15 @@ and `synthetic_fhmoe_calls`), with the shared expert in the problem."""
 
 
 def _families():
-    from aiter.moev2.segments import asm, ck, ck_tile, flydsl_fhmoe, mxfp4, opus
+    from aiter.moev2.segments import (
+        asm,
+        ck,
+        ck_tile,
+        flydsl_fhmoe,
+        mxfp4,
+        opus,
+        whole_graph,
+    )
 
     fhmoe = (
         flydsl_fhmoe.FlydslFhmoeGemm1(),
@@ -558,6 +643,7 @@ def _families():
                 mxfp4.MxmoeGemm2(),
             ),
         ),
+        "whole_graph": Family(_legacy_e2e, (whole_graph.WholeGraph(),)),
         "fhmoe": Family(_legacy_fhmoe, fhmoe, fhmoe=True),
     }
 
@@ -574,6 +660,8 @@ def _candidate(segment, params):
     from aiter.moev2.dispatch.ops import Op
 
     kernel, block_m = params["kernel"], params["block_m"]
+    if segment.name == "impl.whole_graph":
+        return "impl", kernel, block_m, False
     if segment.covers[0] <= Op.GEMM1 and segment.covers[1] >= Op.GEMM2:
         stage = "asm_1stage_xbf16" if params.get("xbf16") else "asm_1stage"
         return stage, kernel, block_m, int(params.get("flat", 0))

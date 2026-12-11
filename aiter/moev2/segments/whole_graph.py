@@ -14,8 +14,11 @@ Please do not modify this code without coordinating with the moev2 owners (@qli8
 aiter/moev2/README.md.
 """
 
+import dataclasses
 import functools
 import logging
+
+import torch
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe_registry import (
@@ -31,7 +34,7 @@ from ..dispatch import kernel_names, tuned
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
-from .base import RowRejection, Segment
+from .base import Params, RowRejection, Segment
 from .ck import (
     a8w8_blockscale_caps,
     a8w8_per_tensor_caps,
@@ -78,6 +81,44 @@ def _tuned_for_its_activation(p) -> bool:
     tier = tuned.lookup_with_tier(p)[1]
     exact = keys[:2] + (tier,) + keys[3:7] + (str(p.activation.activation),) + keys[8:]
     return exact in tuned.table_for(p)[0]
+
+
+# The quant type names of `run_flydsl_moe_gfx942`'s FP8 configs.
+_FP8_QUANT_NAMES = {
+    QuantType.per_Token: "ptpc",
+    QuantType.per_Tensor: "per_tensor",
+    QuantType.per_1x128: "per_1x128",
+}
+
+
+def _flydsl_unsupported(p, gfx942_impl, gelu_row):
+    """What of the call a FlyDSL whole-graph row cannot run, as `fused_moe.get_2stage_cfgs`
+    discards it (None: nothing). The gfx942 backend (`gfx942_impl`) also runs
+    num_local_tokens and doweight_stage1, and GELU on a row keyed on it (`gelu_row`)."""
+    if not p.fully_shuffled:
+        return "both w1 and w2 must be marked is_shuffled=True"
+    if "bias1" in p.features or "bias2" in p.features:
+        return "per-expert bias"
+    if "doweight_stage1" in p.features and not gfx942_impl:
+        return "doweight_stage1=True"
+    if p.in_dtype is not None and p.in_dtype != dtypes.bf16:
+        return f"activation dtype {p.in_dtype}"
+    if "scatter" in p.features:
+        return "stage2_scatter"
+    if "act_scales" in p.features:
+        return "prequantized activations"
+    if "num_local_tokens" in p.features and not gfx942_impl:
+        return "num_local_tokens"
+    if p.layout.hidden_pad or p.layout.intermediate_pad:
+        return "hidden/intermediate padding"
+    if p.gate_mode is not GateMode.SEPARATED:
+        return f"gate mode {p.gate_mode.value!r}"
+    if (
+        p.activation.activation not in (ActivationType.Silu, ActivationType.Swiglu)
+        and not gelu_row
+    ):
+        return f"activation {p.activation.activation}"
+    return None
 
 
 def gfx942_blockscale(p, row, logs):
@@ -165,39 +206,14 @@ class WholeGraph(Segment):
         """As `Segment.check_row`; `fallback` is the CK pair a rejected gfx942
         block-scale row runs instead (`gfx942_blockscale`), for the warning."""
         if kernel_name1.startswith("impl__flydsl_"):
-            # As in fused_moe.get_2stage_cfgs: the gfx942 backend also runs
-            # num_local_tokens and doweight_stage1, and GELU on a row tuned for it.
             gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
-            gfx942_gelu_row = (
-                gfx942_impl
+            unsupported = _flydsl_unsupported(
+                p,
+                gfx942_impl,
+                gelu_row=gfx942_impl
                 and p.activation.activation == ActivationType.Gelu
-                and _tuned_for_its_activation(p)
+                and _tuned_for_its_activation(p),
             )
-            unsupported = None
-            if not p.fully_shuffled:
-                unsupported = "both w1 and w2 must be marked is_shuffled=True"
-            elif "bias1" in p.features or "bias2" in p.features:
-                unsupported = "per-expert bias"
-            elif "doweight_stage1" in p.features and not gfx942_impl:
-                unsupported = "doweight_stage1=True"
-            elif p.in_dtype is not None and p.in_dtype != dtypes.bf16:
-                unsupported = f"activation dtype {p.in_dtype}"
-            elif "scatter" in p.features:
-                unsupported = "stage2_scatter"
-            elif "act_scales" in p.features:
-                unsupported = "prequantized activations"
-            elif "num_local_tokens" in p.features and not gfx942_impl:
-                unsupported = "num_local_tokens"
-            elif p.layout.hidden_pad or p.layout.intermediate_pad:
-                unsupported = "hidden/intermediate padding"
-            elif p.gate_mode is not GateMode.SEPARATED:
-                unsupported = f"gate mode {p.gate_mode.value!r}"
-            elif (
-                p.activation.activation
-                not in (ActivationType.Silu, ActivationType.Swiglu)
-                and not gfx942_gelu_row
-            ):
-                unsupported = f"activation {p.activation.activation}"
             if unsupported is not None:
                 using = (
                     "default heuristics"
@@ -211,6 +227,68 @@ class WholeGraph(Segment):
         if p.is_ep:
             return RowRejection(None)
         return None
+
+    def param_space(self, p):
+        """The configs legacy `FmoeTuner.e2e_tune` (`--e2e_tune`) times and keeps: those
+        of `get_tune_space()` its shape probe (`Config.unsupported_reason` without the
+        quant type) keeps where `run_flydsl_moe_gfx942` runs: bf16 output, g1u1, no
+        doweight (the tuner refuses it); bf16 weights unquantized or fp8 fnuz weights
+        per-token, per-tensor or per-1x128; Silu, Swiglu or Gelu; the config valid for
+        the call's quant type (per-1x128 Swiglu only on the prefill pipeline); the
+        decode configs up to 256 tokens, with `model_dim` a multiple of 256 and
+        `inter_dim` of 64, as their split-K and batch-1 kernels assert. None where
+        dispatch discards a gfx942 row (`check_row`, the row keyed on the call's
+        activation as a tuned one is), or EP."""
+        if (
+            not self.accepts(p)
+            or not p.is_g1u1
+            or p.out_dtype != dtypes.bf16
+            or "doweight_stage1" in p.features
+            or p.is_ep
+        ):
+            return ()
+        operand_dtypes = {p.w1.dtype, p.w2.dtype, p.act_in.dtype}
+        bf16 = p.quant_type == QuantType.No and operand_dtypes == {dtypes.bf16}
+        fp8 = p.quant_type in _FP8_QUANT_NAMES and operand_dtypes == {
+            torch.float8_e4m3fnuz
+        }
+        gelu = p.activation.activation == ActivationType.Gelu
+        if not (bf16 or fp8) or _flydsl_unsupported(p, True, gelu) is not None:
+            return ()
+        from aiter.ops.flydsl.fused_moe_gfx942 import Config, _Problem, get_tune_space
+
+        s = p.shape
+        probe = _Problem(
+            batch=s.m,
+            experts=s.experts,
+            gateup_dim=2 * s.inter_dim,
+            hidden_dim=s.model_dim,
+            model_dim=s.model_dim,
+            inter_dim=s.inter_dim,
+            topk=s.topk,
+            quant_type="no" if bf16 else "",
+        )
+        problems = [probe]
+        if fp8:
+            problems.append(
+                dataclasses.replace(probe, quant_type=_FP8_QUANT_NAMES[p.quant_type])
+            )
+        block_scale_swiglu = (
+            p.quant_type == QuantType.per_1x128
+            and p.activation.activation == ActivationType.Swiglu
+        )
+        out = []
+        for config_string in get_tune_space():
+            config = Config.from_string(config_string)
+            if any(config.unsupported_reason(q) is not None for q in problems):
+                continue
+            if not config.use_prefill and (
+                s.m > 256 or s.model_dim % 256 or s.inter_dim % 64 or block_scale_swiglu
+            ):
+                continue
+            name = make_fused_moe_impl_kernel_name("flydsl_gfx942", config_string)
+            out.append(Params(kernel=name, block_m=config.BLOCK_M))
+        return tuple(out)
 
     def build(self, p, params):
         return params.impl
