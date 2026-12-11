@@ -13,12 +13,11 @@ either direction, and `--update` rewrites them. A change that adds such a choice
 covers one, updates the file with it.
 
 The groups (todos in docs/fused_moe_revamp_todos.md): rows no legacy tuner produces
-(the a16w4 CK-Tile Swiglu branch, per-1x32 FlyDSL on gfx942, a16w4 FlyDSL kernels and
-a16w16 CK `nt` values the legacy tuner does not list, MXMOE rows outside the MXMOE
-tuner's candidates, e.g. the a8w4 block_m 16 `_unsorted` ones, gfx942 per-1x128
-whole-graph rows `e2e_tune` does not write: doweight, options outside
-`get_tune_space`, a block_m other than the config's), and the CK blockscale split-K
-instances (5.57).
+(per-1x32 FlyDSL on gfx942, a16w4 FlyDSL kernels and a16w16 CK `nt` values the legacy
+tuner does not list, MXMOE rows outside the MXMOE tuner's candidates, e.g. the a8w4
+block_m 16 `_unsorted` ones, gfx942 per-1x128 whole-graph rows `e2e_tune` does not
+write: doweight, options outside `get_tune_space`, a block_m other than the
+config's), and the CK blockscale split-K instances (5.57).
 
     python tests/moe_dispatch/row_params_checks.py --check [--arch gfx950] [-v]
     python tests/moe_dispatch/row_params_checks.py --update [--arch gfx950]
