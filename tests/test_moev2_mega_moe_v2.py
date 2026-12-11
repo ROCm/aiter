@@ -522,9 +522,10 @@ def test_template_refuses_a_device_off_gfx950(device, monkeypatch):
     assert template._segment is None
 
 
-def test_template_refuses_routed_without_a_fused_route(device):
-    """routed=True passes max_tokens, which only fused routes take: GLM-5.2 on 2 ranks (128 experts a rank) builds
-    none, and the bucket is refused rather than run staged."""
+def test_template_routes_untuned_layouts_fused(device):
+    """routed=True passes max_tokens, which only fused routes take: GLM-5.2 on 2 ranks (128 experts a rank) has no
+    tune and takes the fused routes on the default configs for every bucket; a layout past a kernel limit (an
+    inter dim not a multiple of 256) is refused, naming it."""
     template = path.MegaMoEV2Template(
         _meta_weights(128, model=6144, inter=2048),
         world_size=2,
@@ -535,8 +536,22 @@ def test_template_refuses_routed_without_a_fused_route(device):
         max_tokens_per_rank=8192,
         routed=True,
     )
-    with pytest.raises(NotImplementedError, match="no fused route takes max_tokens=1"):
-        template.resolve(1, False)
+    plan = template.bundle_plan()
+    assert plan.small_m_mtprs == (256, 512) and plan.large_m
+    assert "route=small_m:256" in template.resolve(1, False).description
+    assert "route=large_m:8192" in template.resolve(8192, False).description
+    template = path.MegaMoEV2Template(
+        _meta_weights(128, model=6144, inter=2176),
+        world_size=2,
+        model_dim=6144,
+        inter_dim=2176,
+        experts=256,
+        topk=8,
+        max_tokens_per_rank=8192,
+        routed=True,
+    )
+    with pytest.raises(ValueError, match="inter_dim=2176"):
+        template.bundle_plan()
 
 
 def test_template_fuses_the_shared_expert_routes(device):
@@ -968,6 +983,7 @@ def test_the_construction_weights_must_be_on_the_engines_device(device, monkeypa
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=64,
+        routed=False,
     )
     with pytest.raises(
         ValueError,
@@ -1000,6 +1016,7 @@ def test_the_instance_runs_on_the_engines_device_not_its_rank(
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=64,
+        routed=False,
     )
     built = []
     segment = template.segment()
@@ -1054,6 +1071,7 @@ def test_abort_drops_a_built_instance(streams, device):
         experts=8,
         topk=TOPK,
         max_tokens_per_rank=16,
+        routed=False,
     )
     segment = template.segment()
     ctx = eng.EngineContext(None, 1, 2, None, None)

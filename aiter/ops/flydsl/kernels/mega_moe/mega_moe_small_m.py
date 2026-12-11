@@ -55,8 +55,9 @@ from .mega_moe_config import (
     FUSED_QUANTS,
     FUSED_TOKEN_BUCKETS,
     SMALL_M_MAX_MTPR,
+    SMALL_M_PAYLOAD_ABI_BYTES,
     MegaMoEConfig,
-    fused_layout_supported,
+    fused_limit_violation,
     fused_quant,
     nearest_token_bucket,
     select_fused_config,
@@ -972,15 +973,12 @@ def g2_lds_layout(*, BM, npes, compute_bytes):
 
 
 def _use_direct_fixed_slot(npes, experts_per_rank, max_tokens_per_rank, cap, tile_m):
+    """Whether the fixed-slot dispatch serves the launch: 1..256 experts a rank (the combine resets one expert counter
+    a thread) and a receive capacity of every source row (npes x mtpr, whole m-tiles)."""
     if tile_m <= 0 or max_tokens_per_rank <= 0:
         return False
     required_cap = ((npes * max_tokens_per_rank + tile_m - 1) // tile_m) * tile_m
-    # 384 + R (0 <= R <= 64) experts over EP8 / EP4 / EP2, plus the EP8 / 16-expert layouts (V4.1-Flash draft,
-    # MiniMax-M3.1), the EP4 / 32-expert ones, the EP2 / 64-expert V4.1-Flash draft, the EP8 / 32-expert GLM-5.2 /
-    # DeepSeek-R1 / V3, the EP4 / 64-expert GLM-5.2, EP8 / 112-expert Kimi-K3 and the one-rank V4.1-Flash draft.
-    family = npes in (8, 4, 2) and 0 <= npes * experts_per_rank - 384 <= 64
-    others = ((8, 16), (4, 32), (2, 64), (8, 32), (4, 64), (8, 112), (1, 128))
-    return (family or (npes, experts_per_rank) in others) and cap == required_cap
+    return 0 < experts_per_rank <= 256 and cap == required_cap
 
 
 # fmt: off
@@ -1062,9 +1060,8 @@ def compile_mega_moe_stage1(
     assert fz_cap % fz_tile_m == 0, f"fuse_cap({fz_cap}) % tile_m({fz_tile_m}) != 0"
     if not _use_direct_fixed_slot(fz_npes, fz_epr, fz_mtpr, fz_cap, fz_tile_m):
         raise ValueError(
-            "small-input stage1 needs an EP8 / EP4 / EP2 fixed-slot layout of 384 + R experts, the EP8 / 16-expert, "
-            "EP4 / 32-expert, EP2 / 64-expert, EP8 / 32-expert, EP4 / 64-expert, EP8 / 112-expert or one-rank "
-            "128-expert one"
+            f"small-input stage1 needs 1..256 experts a rank (got {fz_epr}) and fuse_cap = npes x mtpr in whole "
+            f"m-tiles (got {fz_cap} for {fz_npes} x {fz_mtpr}, tile_m {fz_tile_m})"
         )
     fz_total_experts = fz_npes * fz_epr
     # local_counts: see emit_direct_fixed_slot_payload's send_cnt. An expert's slots are then grouped by source rank.
@@ -2174,7 +2171,7 @@ _PLAN_FP8_ROWS_BIT = 30
 # The word the combine leaves in the rows of the bf16_head_tokens tokens (FusedStage1Knobs) once it summed them.
 _ROW_POISON = -1
 # Byte offset (from the payload / scale buffer base) that the token-row regions end below.
-_TOKEN_REGION_END = (1 << 31) - (1 << 16)
+_TOKEN_REGION_END = SMALL_M_PAYLOAD_ABI_BYTES
 
 
 def _kernel_knobs(config: MegaMoEConfig) -> dict:
@@ -2271,6 +2268,7 @@ class SmallMRuntime:
                 experts_per_rank=experts // world_size,
                 model_dim=model_dim,
                 inter_dim=inter_dim,
+                topk=topk,
                 quant=fused_quant(a_dtype),
             ).fused_stage1.tok_done
             for bucket in FUSED_TOKEN_BUCKETS
@@ -2316,14 +2314,14 @@ class SmallMRuntime:
             if act == "situv2" else {})}
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self.dev = torch.device("cuda", rank if device is None else device)
-        # Built directly, the runtime checks the layout MegaMoEV2 gates it to (the kernel bakes in the
-        # FUSED_LAYOUTS shapes), instead of failing at compile.
-        if not fused_layout_supported(
+        # Built directly, the runtime checks the kernels' limits MegaMoEV2 checks, instead of failing at compile.
+        violation = fused_limit_violation(
             arch=get_gfx_runtime(), world_size=self.world_size, model_dim=self.model_dim,
             inter_dim=self.inter_dim, experts=self.experts, topk=self.topk, quant=quant,
-            swiglu_limit=self.swiglu_limit, act=self.act,
-        ):
-            raise ValueError("SmallMRuntime supports the fused layouts on gfx950 only")
+            swiglu_limit=self.swiglu_limit, act=self.act, mtpr=self.mtpr,
+        )
+        if violation is not None:
+            raise ValueError(f"the small-input kernel cannot serve this layout: {violation}")
         # The kernel splits its work over the 8 XCDs x 32 CUs every gfx950 has.
         num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
         if not small_m_cu_supported(num_cu):
@@ -2333,7 +2331,7 @@ class SmallMRuntime:
         self._configs = {
             bucket: select_fused_config(
                 bucket, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
-                model_dim=self.model_dim, inter_dim=self.inter_dim, quant=quant,
+                model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk, quant=quant,
             )
             for bucket in FUSED_TOKEN_BUCKETS
             if bucket <= self.mtpr
@@ -2409,10 +2407,13 @@ class SmallMRuntime:
         op = self.comb_op._gm
         assert op is not None, "combine op was built without enable_group_major"
         self._s1_op = op
-        # One GEMM2 count and ready word an m-tile. The 32-row m-tiles of the small buckets (at most one per 32
-        # routed rows and one more per expert) fit them too.
-        metadata_blocks = (op.num_valid_max + self.sort_block_m - 1) // self.sort_block_m
-        assert ceildiv(self.world_size * self.mtpr * self.topk, 32) + self.epr <= metadata_blocks
+        # One GEMM2 count and ready word an m-tile: the 64-row m-tiles of the padded slots, or the 32-row m-tiles of
+        # the small buckets (at most one per 32 routed rows, a token routing min(topk, experts a rank) rows to a
+        # rank, and one more per expert), whichever are more.
+        metadata_blocks = max(
+            ceildiv(op.num_valid_max, self.sort_block_m),
+            ceildiv(self.world_size * self.mtpr * min(self.topk, self.epr), 32) + self.epr,
+        )
         self._s1_nvm = op.num_valid_max
         self._s1_cap = op.ll_cap
         self._s1_epoch_parity = torch.zeros(1, dtype=torch.int32, device=self.dev)
@@ -2435,7 +2436,11 @@ class SmallMRuntime:
         scales_end = scales_off + token_rows * op.scale_n_i32 * 4
         assert arena is not None and rows_end <= arena.rx_bytes and scales_end <= arena.scale_i32 * 4
         assert rows_off % 16 == 0 and scales_off % 16 == 0
-        assert max(rows_end, scales_end) <= _TOKEN_REGION_END, "token rows past the u32 buffer offsets"
+        if max(rows_end, scales_end) > _TOKEN_REGION_END:
+            raise ValueError(
+                f"max_tok_per_rank={self.mtpr}: the dispatched token rows end at byte {max(rows_end, scales_end)}, "
+                f"past the 32-bit buffer offsets ({_TOKEN_REGION_END})"
+            )
         self._s1_token_offsets = (rows_off, scales_off)
 
         self._s1_out, self._s1_osd = stage1_output_buffers(

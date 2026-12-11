@@ -15,7 +15,8 @@ reference and the pinned staged route (uneven, idle, padded ranks), per-layer
 weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
 rows, CUDA graph replay against eager, m_tile() against the m-tile each routed call
 launched, and paired timing against the staged route.
-The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an 8-XCD gfx950, run on its rank
+The fused routes take any layout within the fused kernels' limits (mega_moe_config.fused_limit_violation) on an
+8-XCD gfx950: a tuned one (TUNED_LAYOUTS) runs its tune, any other the default config. The networks, each on its rank
 count: DeepSeek-V4-Pro (--network v4_pro: 8, 4 or 2 ranks; 8 also with --redundant 32 / 64), DeepSeek-V4.1-Flash
 (--network v41_flash: 8, 4 or 2 ranks, with any --redundant of V41_FLASH_FUSED_REDUNDANT) and its draft MoE
 (--network v41_flash_draft: 8, 4 or 2 ranks), DeepSeek-V4-Pro with its shared expert fused (--network
@@ -1012,7 +1013,7 @@ def _check_large_m_edges(
     else:
         raise AssertionError("Stage1 accepted float8_e4m3fn scales")
 
-    # The instance's own layout (one of FUSED_LAYOUTS: EP8 DeepSeek-V4-Pro, EP8 / EP4 / EP2 DeepSeek-V4.1-Flash).
+    # The instance's own layout is within the fused limits; an activation the kernels lack is refused.
     layout = {
         "arch": "gfx950",
         "world_size": moe.world_size,
@@ -1024,16 +1025,18 @@ def _check_large_m_edges(
         "swiglu_limit": moe.swiglu_limit,
     }
     if not fused_layout_supported(**layout) or fused_layout_supported(
-        act="situv2", **layout
+        act="gelu", **layout
     ):
-        raise AssertionError("the large/small-input paths must be gated to SiLU")
+        raise AssertionError(
+            "the large/small-input paths must refuse an activation they lack"
+        )
     # The small-input kernel shards its work over 8 XCDs: a 4-XCD (128-CU) part is not eligible.
     if not small_m_cu_supported(256) or small_m_cu_supported(128):
         raise AssertionError("the small-input path must be gated to 8-XCD parts")
     if rank == 0:
         print(
             f"[LARGE-M] bs={tokens} explicit_stream=PASS "
-            f"rank_local_mask={'PASS' if check_mask else 'SKIP'} silu_gate=PASS "
+            f"rank_local_mask={'PASS' if check_mask else 'SKIP'} act_gate=PASS "
             f"strided_weights=PASS xcd_gate=PASS slot_refusal={slot_refusal} "
             "scale_dtype=PASS null_stream=PASS",
             flush=True,
@@ -1515,8 +1518,8 @@ def _routes_instance(args, rank, world, device):
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
         raise AssertionError(
-            f"small-input route not built (small_m_mtpr={moe.small_m_mtpr}); it needs a fused layout "
-            "(mega_moe_config.fused_layout_supported: network, rank count and quant) on an 8-XCD gfx950"
+            f"small-input route not built (small_m_mtpr={moe.small_m_mtpr}); it needs a layout within the fused "
+            "limits (mega_moe_config.fused_limit_violation) on an 8-XCD gfx950"
         )
     x, w, ids = _make_inputs(
         moe.small_m_mtpr,

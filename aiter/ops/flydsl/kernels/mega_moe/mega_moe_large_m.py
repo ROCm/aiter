@@ -68,7 +68,7 @@ from .mega_moe_config import (
     K26_MODEL_DIM,
     LARGE_M_MIN_TOKENS,
     MegaMoEConfig,
-    fused_layout_supported,
+    fused_limit_violation,
     fused_quant,
     large_m_bf16_wire,
     large_m_buckets,
@@ -6192,6 +6192,7 @@ class LargeMRuntime:
         model_dim,
         inter_dim,
         experts,
+        topk,
         max_tok_per_rank,
         a_dtype="fp8",
     ):
@@ -6206,6 +6207,7 @@ class LargeMRuntime:
             experts_per_rank=experts // world_size,
             model_dim=model_dim,
             inter_dim=inter_dim,
+            topk=topk,
             quant=fused_quant(a_dtype),
         ).fused_stage1.dedup_rows
 
@@ -6238,6 +6240,7 @@ class LargeMRuntime:
                 model_dim=model_dim,
                 inter_dim=inter_dim,
                 experts=experts,
+                topk=topk,
                 max_tok_per_rank=max_tok_per_rank,
                 a_dtype=a_dtype,
             ),
@@ -6269,6 +6272,7 @@ class LargeMRuntime:
             experts_per_rank=experts // world_size,
             model_dim=model_dim,
             inter_dim=inter_dim,
+            topk=topk,
             quant=fused_quant(a_dtype),
         ).fused_stage2.comb_tok_wait
 
@@ -6291,14 +6295,18 @@ class LargeMRuntime:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
             raise ValueError(f"max_tok_per_rank={max_tok_per_rank} must be a power of two")
-        if not fused_layout_supported(
+        violation = fused_limit_violation(
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit), act=act,
-        ) or not large_m_layout_mtpr(max_tok_per_rank, world_size=world_size, experts_per_rank=experts // world_size,
+            mtpr=max_tok_per_rank,
+        )
+        if violation is not None:
+            raise ValueError(f"the large-input kernel cannot serve this layout: {violation}")
+        if not large_m_layout_mtpr(max_tok_per_rank, world_size=world_size, experts_per_rank=experts // world_size,
             model_dim=model_dim, inter_dim=inter_dim):
             raise ValueError(
-                "the large-input path requires a fused layout on gfx950 (mega_moe_config.fused_layout_supported) and "
-                "one of its large-input capacities (mega_moe_config.large_m_layout_mtpr)"
+                f"max_tok_per_rank={max_tok_per_rank}: the large-input kernel takes the LARGE_M_MTPRS capacities "
+                "past the layout's small-input ones (mega_moe_config.large_m_layout_mtpr)"
             )
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -6322,6 +6330,16 @@ class LargeMRuntime:
         )
         if any(large_m_runtime_knobs(c) != runtime_knobs for c in self._bucket_configs):
             raise ValueError("the large-input configs of a capacity must agree on large_m_runtime_knobs")
+        # The combine input (mtpr x topk return rows) is one buffer resource: its byte offsets are 32-bit.
+        p2p_quant, row_align = runtime_knobs[0], int(runtime_knobs[4])
+        row_nbytes = stage2_p2p_row_nbytes(self.model_dim, p2p_quant)
+        if row_align:
+            row_nbytes = ceildiv(row_nbytes, row_align) * row_align
+        if self.mtpr * self.topk * row_nbytes >= _BUFFER_OFFSET_ABI_BYTES:
+            raise ValueError(
+                f"max_tok_per_rank={self.mtpr}: the large-input combine rows ({self.mtpr} x top-{self.topk} x "
+                f"{row_nbytes} B) exceed the 32-bit buffer-resource ABI"
+            )
         self.state_slots = int(state_slots)
         if self.state_slots <= 0:
             raise ValueError("state_slots must be positive")
@@ -6344,7 +6362,8 @@ class LargeMRuntime:
             enable_std_moe=False, enable_group_major=True, gm_unit_size=self.GM_UNIT_SIZE,
             gm_scheme=mega_scheme, gm_compact=self.GM_COMPACT,
             gm_indexed_payload=self.indexed_payload(world_size=self.world_size, model_dim=self.model_dim,
-                inter_dim=self.inter_dim, experts=self.experts, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype),
+                inter_dim=self.inter_dim, experts=self.experts, topk=self.topk, max_tok_per_rank=self.mtpr,
+                a_dtype=self._a_dtype),
             max_total_recv_tokens=self.world_size, device=self.dev.index)
         # fmt: on
         self.comb_op = FlyDSLDispatchCombineIntraNodeOp(
@@ -6615,7 +6634,7 @@ class LargeMRuntime:
     def _config_for(self, tokens: int) -> MegaMoEConfig:
         config = select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
-            model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
+            model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk, quant=fused_quant(self._a_dtype),
         )
         return large_m_bf16_wire(config) if self._bf16_wire else config
 

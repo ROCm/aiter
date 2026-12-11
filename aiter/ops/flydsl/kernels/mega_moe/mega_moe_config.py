@@ -116,11 +116,12 @@ GLM52_EP4_FUSED_LAYOUT = (4, 6144, 2048, 4 * 64, 8)
 # EP8 DeepSeek-V4-Pro with its shared expert as one more local expert a rank (MegaMoEV2Template's
 # fuse_shared_expert): 392 experts, top-7, the EP8 V4-Pro tune (fused_base_layout).
 V4_PRO_SHARED_FUSED_LAYOUT = (8, V4_MODEL_DIM, V4_INTER_DIM, 384 + 8, 7)
-# (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 (with V4_PRO_FUSED_REDUNDANT) / EP4 / EP2 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with
-# V41_FLASH_FUSED_REDUNDANT) and its EP8 / EP4 / EP2 / EP1 draft MoE, EP8 V4-Pro with its shared expert fused, EP8 Kimi-K2.6,
-# EP8 Kimi-K3, EP4 / EP8 MiniMax-M3.1, EP8 / EP4 GLM-5.2 and EP8 DeepSeek-R1 / V3.
-FUSED_LAYOUTS = frozenset(
+# (world_size, model_dim, inter_dim, experts, topk) of the layouts whose fused (small- and large-input) configs are
+# tuned: EP8 (with V4_PRO_FUSED_REDUNDANT) / EP4 / EP2 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with
+# V41_FLASH_FUSED_REDUNDANT) and its EP8 / EP4 / EP2 / EP1 draft MoE, EP8 V4-Pro with its shared expert fused, EP8
+# Kimi-K2.6, EP8 Kimi-K3, EP4 / EP8 MiniMax-M3.1, EP8 / EP4 GLM-5.2 and EP8 DeepSeek-R1 / V3. Every other layout
+# within the kernels' limits (fused_limit_violation) runs the default configs (_default_fused_config).
+TUNED_LAYOUTS = frozenset(
     {
         *(
             (8, V4_MODEL_DIM, V4_INTER_DIM, 384 + redundant, 6)
@@ -195,6 +196,22 @@ def small_m_max_mtpr(
     )
 
 
+# The small-input payload (per expert world_size x capacity fixed-slot rows, rounded to 64-row m-tiles, 256 more, then
+# world_size x capacity token rows) ends within the 32-bit buffer offsets GEMM1 reads it through, short of the last
+# 64 KiB the kernel's buffer resources keep past it.
+SMALL_M_PAYLOAD_ABI_BYTES = (1 << 31) - (1 << 16)
+
+
+def small_m_payload_fits(
+    capacity: int, *, world_size: int, experts_per_rank: int, model_dim: int, quant: str
+) -> bool:
+    """Whether a small-input runtime of ``capacity`` keeps its payload within SMALL_M_PAYLOAD_ABI_BYTES."""
+    slots = -(-world_size * capacity // 64) * 64
+    rows = experts_per_rank * slots + 256 + world_size * capacity
+    row_bytes = model_dim // 2 if quant == "a4w4" else model_dim
+    return rows * row_bytes <= SMALL_M_PAYLOAD_ABI_BYTES
+
+
 def default_small_m_mtprs(
     world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
 ) -> tuple[int, ...]:
@@ -228,23 +245,27 @@ def instance_small_m_mtprs(
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
-# SwiGLU clamp and act each FUSED_LAYOUTS layout is served with (10.0 and SiLU unless listed): EP8 Kimi-K2.6,
-# GLM-5.2 and DeepSeek-R1 / V3 run SiLU without a clamp, EP8 Kimi-K3 SiTUv2 without one; MiniMax-M3.1 runs
-# SwiGLU-OAI clamped at 7.
-_FUSED_SWIGLU_LIMITS = {
-    K26_FUSED_LAYOUT: 0.0,
-    GLM52_FUSED_LAYOUT: 0.0,
-    GLM52_EP4_FUSED_LAYOUT: 0.0,
-    K3_FUSED_LAYOUT: 0.0,
-    R1_FUSED_LAYOUT: 0.0,
-    M31_FUSED_LAYOUT: 7.0,
-    M31_EP8_FUSED_LAYOUT: 7.0,
-}
-_FUSED_ACTS = {
-    K3_FUSED_LAYOUT: "situv2",
-    M31_FUSED_LAYOUT: "swigluoai",
-    M31_EP8_FUSED_LAYOUT: "swigluoai",
-}
+# The fused kernels' hard limits (fused_limit_violation):
+#   - world_size a power of two up to 8: the small-input producers split evenly over the destinations
+#     (num_dispatch_cu % npes, mega_moe_small_m.compile_mega_moe_stage1), the large-input presend / ordered sends
+#     give each destination one wave of 8 (mega_moe_large_m.emit_presend_ordered).
+#   - 1..256 experts a rank: the small-input combine resets one expert counter a thread (256 threads), the
+#     large-input plan's 64-expert waves.
+#   - topk 1..16 (MegaMoEV2), at most the experts.
+#   - model_dim a multiple of 512 (the ring GEMM cores' K, the half-1024-chunk row copy of the token rows, the
+#     512-column large-input GEMM2 tiles) up to 8192 (the small-input dispatch's 64 packed scale words a row);
+#     inter_dim a multiple of 256 (the GEMM1 tiles and the ring GEMM2 K).
+#   - acts silu / situv2 / swigluoai (swigluoai clamped: swiglu_limit > 0).
+#   - capacities (max_tok_per_rank) powers of two up to the largest LARGE_M_MTPRS (16-bit tagged counts), whose
+#     dispatched token rows (world_size x max_tok_per_rank rows of the quantized model_dim) sit within the 32-bit
+#     buffer offsets GEMM1 reads them through.
+FUSED_MAX_WORLD_SIZE = 8
+FUSED_MAX_EXPERTS_PER_RANK = 256
+FUSED_MAX_TOPK = 16
+FUSED_MODEL_DIM_ALIGN, FUSED_INTER_DIM_ALIGN = 512, 256
+FUSED_MAX_MODEL_DIM = 8192
+FUSED_ACTS = ("silu", "situv2", "swigluoai")
+FUSED_TOKEN_ROWS_ABI_BYTES = 1 << 31
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -856,8 +877,8 @@ def unfused_reason(plan: MegaMoEBundlePlan) -> str:
     """Why ``plan`` takes the staged route for a call with max_tokens (route_for), for the refusal's message."""
     if not plan.small_m_mtprs and not plan.large_m:
         return (
-            "it builds no fused route: its layout is not one of FUSED_LAYOUTS (layouts without a tune are not "
-            "fused), or it was built with routed=False or with small_m_mtprs=() below the LARGE_M_MTPRS capacities"
+            "it builds no fused route: it was built with routed=False or with small_m_mtprs=() below the "
+            "LARGE_M_MTPRS capacities"
         )
     return f"its small-input capacities {plan.small_m_mtprs} end below the call and it has no large-input route"
 
@@ -907,28 +928,101 @@ def fused_layout_supported(
     swiglu_limit: float,
     act: str = "silu",
 ) -> bool:
-    """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a FUSED_QUANTS quant and the SwiGLU
-    clamp and act it is served with (10.0 and SiLU unless _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list it), on gfx950.
+    """Whether the fused kernels support this layout: it is within their limits (fused_limit_violation).
 
     The small-input kernel serves every such layout up to small_m_max_mtpr(layout)
     rows a rank on 256-CU parts, the large-input kernel the LARGE_M_MTPRS capacities past
     those (large_m_layout_mtpr).
     """
-    layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
-        arch.split(":", 1)[0] == "gfx950"
-        and layout in FUSED_LAYOUTS
-        and quant in FUSED_QUANTS
-        and swiglu_limit == _FUSED_SWIGLU_LIMITS.get(layout, 10.0)
-        and act == _FUSED_ACTS.get(layout, "silu")
+        fused_limit_violation(
+            arch=arch,
+            world_size=world_size,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+            quant=quant,
+            swiglu_limit=swiglu_limit,
+            act=act,
+        )
+        is None
     )
+
+
+def fused_limit_violation(
+    *,
+    arch: str,
+    world_size: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    quant: str,
+    swiglu_limit: float,
+    act: str = "silu",
+    mtpr: int | None = None,
+) -> str | None:
+    """The fused kernels' hard limit this layout (and capacity ``mtpr``, when given) breaks, as a message naming it;
+    None when the fused routes serve it. A layout of TUNED_LAYOUTS runs its tune, any other the default configs.
+    """
+    if arch.split(":", 1)[0] != "gfx950":
+        return f"the fused kernels are built for gfx950, not {arch}"
+    if quant not in FUSED_QUANTS:
+        return f"quant={quant!r}: the fused kernels run {FUSED_QUANTS}"
+    if act not in FUSED_ACTS:
+        return f"act={act!r}: the fused kernels run {FUSED_ACTS}"
+    if swiglu_limit < 0 or (act == "swigluoai" and swiglu_limit <= 0):
+        return f"swiglu_limit={swiglu_limit}: non-negative, and positive for swigluoai"
+    if (
+        world_size <= 0
+        or world_size & (world_size - 1)
+        or world_size > FUSED_MAX_WORLD_SIZE
+    ):
+        return (
+            f"world_size={world_size}: a power of two up to {FUSED_MAX_WORLD_SIZE} (the producers split evenly "
+            "over the destinations, one wave a destination)"
+        )
+    if (
+        experts % world_size
+        or not 0 < experts // world_size <= FUSED_MAX_EXPERTS_PER_RANK
+    ):
+        return (
+            f"experts={experts} over world_size={world_size}: 1..{FUSED_MAX_EXPERTS_PER_RANK} experts a rank "
+            "(one combine counter a thread, 64-expert plan waves)"
+        )
+    if not 0 < topk <= min(FUSED_MAX_TOPK, experts):
+        return f"topk={topk}: 1..{FUSED_MAX_TOPK}, at most the experts"
+    if (
+        model_dim <= 0
+        or model_dim % FUSED_MODEL_DIM_ALIGN
+        or model_dim > FUSED_MAX_MODEL_DIM
+    ):
+        return (
+            f"model_dim={model_dim}: a multiple of {FUSED_MODEL_DIM_ALIGN} (GEMM K steps, half-1024-chunk row "
+            f"copies, GEMM2 tiles) up to {FUSED_MAX_MODEL_DIM} (64 packed scale words a dispatched row)"
+        )
+    if inter_dim <= 0 or inter_dim % FUSED_INTER_DIM_ALIGN:
+        return f"inter_dim={inter_dim}: a multiple of {FUSED_INTER_DIM_ALIGN} (GEMM1 tiles, GEMM2 K steps)"
+    if mtpr is not None and (
+        mtpr <= 0 or mtpr & (mtpr - 1) or mtpr > LARGE_M_MTPRS[-1]
+    ):
+        return f"max_tok_per_rank={mtpr}: a power of two up to {LARGE_M_MTPRS[-1]} (16-bit tagged count words)"
+    if mtpr is not None:
+        row_bytes = model_dim // 2 if quant == "a4w4" else model_dim
+        if world_size * mtpr * row_bytes >= FUSED_TOKEN_ROWS_ABI_BYTES:
+            return (
+                f"max_tok_per_rank={mtpr}: the dispatched token rows ({world_size} ranks x {mtpr} x {row_bytes} B) "
+                "exceed the 32-bit buffer-resource offsets"
+            )
+    return None
 
 
 def large_m_layout_mtpr(
     mtpr: int, *, world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
 ) -> bool:
-    """Whether the large-input kernel is built at capacity ``mtpr`` for a FUSED_LAYOUTS layout: every LARGE_M_MTPRS
-    capacity past the layout's small-input ones."""
+    """Whether the large-input kernel is built at capacity ``mtpr`` for a layout within the fused limits: every
+    LARGE_M_MTPRS capacity past the layout's small-input ones."""
     return mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(
         world_size, experts_per_rank, model_dim, inter_dim
     )
@@ -1982,25 +2076,46 @@ def instance_bundle_plan(
     stage2_p2p_quant: str = P2P_QUANT_AUTO,
     combine_wire: str = "auto",
 ) -> MegaMoEBundlePlan:
-    """Bundle plan of a MegaMoEV2 instance on ``arch``, as its constructor builds it: the fused routes the layout
-    supports (fused_layout_supported) when ``routed`` or pinned by ``small_m_mtprs``; under ``combine_wire="bf16"``
-    each sends BF16 combine rows. The staged route's fanout masks (a staged dispatch hint) do not enter it.
+    """Bundle plan of a MegaMoEV2 instance on ``arch``, as its constructor builds it: the fused routes when
+    ``routed`` or pinned by ``small_m_mtprs``, for any layout within the fused kernels' limits (a layout past one
+    raises, naming it: fused_limit_violation); under ``combine_wire="bf16"`` each sends BF16 combine rows. The
+    staged route's fanout masks (a staged dispatch hint) do not enter it.
     """
     epr = experts // world_size
     small = instance_small_m_mtprs(
         small_m_mtprs, routed, world_size, epr, model_dim, inter_dim
     )
-    fused = fused_layout_supported(
-        arch=arch,
-        world_size=world_size,
-        model_dim=model_dim,
-        inter_dim=inter_dim,
-        experts=experts,
-        topk=topk,
-        quant=quant,
-        swiglu_limit=swiglu_limit,
-        act=act,
-    )
+    if small_m_mtprs is None:
+        # A default capacity whose payload passes the 32-bit offsets is left to the large-input route.
+        small = tuple(
+            capacity
+            for capacity in small
+            if small_m_payload_fits(
+                capacity,
+                world_size=world_size,
+                experts_per_rank=epr,
+                model_dim=model_dim,
+                quant=quant,
+            )
+        )
+    fused = routed or bool(small)
+    if fused:
+        violation = fused_limit_violation(
+            arch=arch,
+            world_size=world_size,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+            quant=quant,
+            swiglu_limit=swiglu_limit,
+            act=act,
+            mtpr=mtpr,
+        )
+        if violation is not None:
+            raise ValueError(
+                f"the fused MegaMoE kernels cannot serve this layout: {violation}"
+            )
     large_m = (
         fused
         and routed
@@ -2012,6 +2127,17 @@ def instance_bundle_plan(
             inter_dim=inter_dim,
         )
     )
+    if (
+        routed
+        and small_m_mtprs is None
+        and not large_m
+        and max(small, default=0) < mtpr
+    ):
+        raise ValueError(
+            f"the fused MegaMoE kernels cannot serve this layout: max_tok_per_rank={mtpr}: the small-input payload "
+            f"({epr} experts x {world_size} x {max(mtpr, DEFAULT_SMALL_M_MTPRS[0])} fixed-slot rows of {model_dim} {quant} columns) passes the "
+            f"32-bit buffer offsets, and the large-input kernel starts at {LARGE_M_MTPRS[0]}"
+        )
     return build_mega_moe_bundle_plan(
         mtpr,
         a_dtype=ACTIVATION_FP4 if quant == "a4w4" else ACTIVATION_FP8,
@@ -2026,8 +2152,8 @@ def instance_bundle_plan(
 
 
 # Small- and large-input (fused) routes. Their kernels take the same config
-# types as the staged path, tuned on their own for the one layout they support
-# (fused_layout_supported): the small-input kernel per token bucket, the
+# types as the staged path, tuned per TUNED_LAYOUTS layout (the default configs
+# for every other one): the small-input kernel per token bucket, the
 # large-input kernel one config per capacity.
 
 
@@ -3285,6 +3411,52 @@ def _tune_r1_ep8_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfi
     return _epi_tight(config, True)
 
 
+def _default_fused_config(
+    bucket: int,
+    mtpr: int,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+    topk: int,
+) -> MegaMoEConfig:
+    """Config of a layout without a tune (not in TUNED_LAYOUTS), both quants, any layout within the kernels' limits.
+
+    Large-input: the EP8 DeepSeek-V4-Pro tune (_tune_v4_pro_large; Kimi-K3, MiniMax-M3.1 and EP4 / EP2 V4-Pro run it
+    too): one payload row a token and destination (dedup_rows) at every capacity, so the payload is npes x mtpr rows
+    and fits the symmetric heap at 32768; no knob bound to a top-k or expert count (ret_merge, early_counts), and no
+    skip_pad (its class bytes hold the m-blocks of few routes a rank). More than two 64-expert waves take 96 producer
+    CTAs (the EP2 tunes'), so the consumers keep most of the grid.
+    Small-input: the EP8 DeepSeek-V4.1-Flash tune on 8 ranks, the EP4 one on fewer (the draft MoE's choice, run on 8,
+    4, 2 and 1 ranks), 96 producer CTAs past two expert waves (the EP2 tune's), and tok_done only up to top-8 (its
+    lane-fed peer bases decode at most 8 slots).
+    """
+    expert_waves = (experts_per_rank + 63) // 64
+    if mtpr > small_m_max_mtpr(world_size, experts_per_rank, model_dim, inter_dim):
+        config = _tune_v4_pro_large(_large_m_config(expert_waves), bucket)
+        config = replace(
+            config, fused_stage2=replace(config.fused_stage2, skip_pad=False)
+        )
+    else:
+        block_m = _small_m_block_m(bucket, world_size)
+        config = MegaMoEConfig(
+            stage1=_small_m_stage1(bucket, block_m, expert_waves),
+            stage2=_small_m_stage2(block_m),
+            p2p_quant="none",
+        )
+        tune = (
+            _tune_v41_flash_ep8_small if world_size == 8 else _tune_v41_flash_ep4_small
+        )
+        config = tune(config, min(bucket, SMALL_M_MAX_MTPR))
+        if topk > 8:
+            config = replace(
+                config, fused_stage1=replace(config.fused_stage1, tok_done=False)
+            )
+    if expert_waves > 2:
+        config = replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+    return config
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -3293,8 +3465,19 @@ def _fused_config(
     experts_per_rank: int,
     model_dim: int,
     inter_dim: int,
+    topk: int,
     quant: str,
 ) -> MegaMoEConfig:
+    if (
+        world_size,
+        model_dim,
+        inter_dim,
+        world_size * experts_per_rank,
+        topk,
+    ) not in TUNED_LAYOUTS:
+        return _default_fused_config(
+            bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, topk
+        )
     layout = fused_base_layout(world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64
     if mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(
@@ -3402,7 +3585,14 @@ def _fused_config(
         config = _tune_v41_flash_ep8_small_256_of_512(
             config,
             _fused_config(
-                512, mtpr, world_size, experts_per_rank, model_dim, inter_dim, quant
+                512,
+                mtpr,
+                world_size,
+                experts_per_rank,
+                model_dim,
+                inter_dim,
+                topk,
+                quant,
             ),
             quant,
         )
@@ -3444,14 +3634,15 @@ def select_fused_config(
     experts_per_rank: int = REFERENCE_EXPERTS_PER_RANK,
     model_dim: int = V4_MODEL_DIM,
     inter_dim: int = V4_INTER_DIM,
+    topk: int = 6,
     quant: str = "a8w4",
 ) -> MegaMoEConfig:
     """Small-input (MTPR <= small_m_max_mtpr(layout)) or large-input (MTPR in LARGE_M_MTPRS)
-    config of a fused_layout_supported() layout (default: EP8 DeepSeek-V4-Pro) and
-    FUSED_QUANTS quant for ``tokens`` rows on a rank; an idle rank takes the 1-token
-    config. The large-input route passes the call's EP-wide max_tokens, at least
-    LARGE_M_MIN_TOKENS (or the capacity), so every rank of a launch selects the
-    same config."""
+    config of a layout within the fused kernels' limits (default: EP8 DeepSeek-V4-Pro, top-6) and
+    FUSED_QUANTS quant for ``tokens`` rows on a rank: its tune for a TUNED_LAYOUTS layout, else
+    the default configs. An idle rank takes the 1-token config. The large-input route passes the
+    call's EP-wide max_tokens, at least LARGE_M_MIN_TOKENS (or the capacity), so every rank of a
+    launch selects the same config."""
     if quant not in FUSED_QUANTS:
         raise ValueError(f"quant={quant!r} must be one of {FUSED_QUANTS}")
     if mtpr <= 0 or mtpr & (mtpr - 1):
@@ -3468,10 +3659,12 @@ def select_fused_config(
         raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
     if not 0 <= tokens <= mtpr:
         raise ValueError(f"tokens={tokens} must be in [0, {mtpr}]")
-    if not 0 < experts_per_rank <= 256:
+    if not 0 < experts_per_rank <= FUSED_MAX_EXPERTS_PER_RANK:
         raise ValueError(
-            f"experts_per_rank must be in [1, 256], got {experts_per_rank}"
+            f"experts_per_rank must be in [1, {FUSED_MAX_EXPERTS_PER_RANK}], got {experts_per_rank}"
         )
+    if not 0 < topk <= FUSED_MAX_TOPK:
+        raise ValueError(f"topk must be in [1, {FUSED_MAX_TOPK}], got {topk}")
     config = _fused_config(
         nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS),
         mtpr,
@@ -3479,6 +3672,7 @@ def select_fused_config(
         experts_per_rank,
         model_dim,
         inter_dim,
+        topk,
         quant,
     )
     # The BF16-return layouts' large-input kernel sends BF16 rows (their small-input configs set bf16_rows_always).
