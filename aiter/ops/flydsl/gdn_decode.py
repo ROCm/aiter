@@ -119,6 +119,15 @@ def _span_bytes(t: torch.Tensor, dims) -> int:
     return (sum((t.shape[d] - 1) * t.stride(d) for d in dims) + 1) * t.element_size()
 
 
+def _conv_slots_disjoint(conv_states: torch.Tensor) -> bool:
+    """Every (slot, channel, tap) of a [slots, C, 3] conv pool is its own element:
+    the kernels write each channel's history back, and each request its slot."""
+    slots, C, W = conv_states.shape
+    s0, s1, s2 = conv_states.stride()
+    in_slot = (s2 == 1 and s1 >= W) or (s1 == 1 and s2 >= C)
+    return in_slot and (slots <= 1 or s0 >= (C - 1) * s1 + (W - 1) * s2 + 1)
+
+
 def _rows_fit_i32(t: torch.Tensor) -> bool:
     """The kernels address in_proj rows with 32-bit buffer offsets: the whole span,
     the last row included, must stay below 2 GiB."""
@@ -279,6 +288,10 @@ def _unsupported_reason(
         (lambda: conv_states.shape[1] >= C, f"conv_states.shape[1] >= {C}"),
         # FlyDSL compiles a tensor argument for its unit-stride axis
         (lambda: 1 in conv_states.stride()[1:], "a unit-stride conv_states axis"),
+        (
+            lambda: _conv_slots_disjoint(conv_states),
+            "conv_states whose slots, channels and taps do not overlap",
+        ),
         # a slot is addressed from its 64-bit base with 32-bit offsets
         (
             lambda: _span_bytes(conv_states[:1], (1, 2)) < 2**31,
@@ -306,6 +319,11 @@ def _unsupported_reason(
             lambda: ssm_states.dtype == torch.float32
             and ssm_states.stride()[1:] == (D * D, D, 1),
             "an fp32 SSM state pool with contiguous heads",
+        ),
+        # decode updates each slot in place
+        (
+            lambda: ssm_states.shape[0] <= 1 or ssm_states.stride(0) >= HV * D * D,
+            "SSM state slots that do not overlap",
         ),
         # base alignment of each load width: ba, dt_bias and A_log are read as
         # aligned dwords (a bf16 is picked by its index parity), the conv weights

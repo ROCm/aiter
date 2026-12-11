@@ -1566,6 +1566,36 @@ def test_gdn_fused_rejects_undersized_or_misplaced_buffers():
         (4, C, 3), (C * 6, 6, 2)
     )
     assert not gdn_fused_decode_supported(qkvz, ba, spread, *params, qkvz_layout="flat")
+    # aliased conv pools: channels expanded from one (stride 0), or slots expanded
+    # from one: write-backs of different channels or requests would collide
+    one_channel = torch.zeros(4, 1, 3, dtype=dtypes.bf16).expand(4, C, 3)
+    assert not gdn_fused_decode_supported(
+        qkvz, ba, one_channel, *params, qkvz_layout="flat"
+    )
+    one_slot = torch.zeros(1, C, 3, dtype=dtypes.bf16).expand(4, C, 3)
+    assert not gdn_fused_decode_supported(
+        qkvz, ba, one_slot, *params, qkvz_layout="flat"
+    )
+    one_state = torch.zeros(1, HV, D, D, dtype=dtypes.fp32).expand(4, HV, D, D)
+    assert not gdn_fused_decode_supported(
+        qkvz,
+        ba,
+        conv_states,
+        conv_weights,
+        A_log,
+        dt_bias,
+        one_state,
+        H,
+        qkvz_layout="flat",
+    )
+    # the two accepted conv layouts: [slots, C, 3] and channel-unit-stride
+    assert gdn_fused_decode_supported(
+        qkvz,
+        ba,
+        conv_states.transpose(1, 2).contiguous().transpose(1, 2),
+        *params,
+        qkvz_layout="flat",
+    )
     # in_proj rows past 2 GiB of 32-bit buffer offsets (shape and strides only)
     huge = torch.empty(0, device="meta", dtype=dtypes.bf16).as_strided(
         (1 << 16, C + HV * D), (1 << 15, 1)
