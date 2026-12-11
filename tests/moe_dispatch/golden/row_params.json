@@ -23,7 +23,6 @@
   "a4w4 | mxmoe.gemm1_raw | not a candidate": 9,
   "a4w4 | mxmoe.gemm2 | not a candidate": 8,
   "a8w4 | mxmoe.gemm1_raw | no candidates": 107,
-  "a8w4 | mxmoe.gemm2 | not a candidate": 107,
-  "a8w8_blockscale | ck.gemm1 | not a candidate": 7
+  "a8w4 | mxmoe.gemm2 | not a candidate": 107
  }
 }

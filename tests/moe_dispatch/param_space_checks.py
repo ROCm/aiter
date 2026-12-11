@@ -48,9 +48,6 @@ _HERE = pathlib.Path(__file__).resolve().parent
 _REPO = _HERE.parent.parent
 
 _BLOCK_MS = [16, 32, 64, 128]
-_CK_SPLITK = (
-    "CK 1x128 split-K stage 1: legacy's tuner queues them, v2 lists none yet (5.1k3)"
-)
 
 
 def _legacy_tuner():
@@ -315,12 +312,10 @@ def _legacy_asm_1stage(tuner, info, call):
 def _legacy_ck(tuner, info, call):
     if _is_a8w4(info) or _ck_module_fails(info):
         return set()  # a8w4: the CK-Tile generator, family `cktile`
-    legacy = {
+    return {
         (tag[1], tag[2], tag[3], bool(tag[6]))
         for (tag, *_rest) in tuner.gen_2stages_task(info, _BLOCK_MS)
     }
-    splitk = {c for c in legacy if "Splitk" in c[1]}
-    return legacy - splitk, {_CK_SPLITK} if splitk else set()
 
 
 class _EveryKey(dict):
@@ -791,7 +786,9 @@ def _stage(segment):
 
 def _candidate(segment, params):
     """The legacy tuner's tag for a v2 candidate: `(stage, kernel, block_m, nt)`, for a
-    1-stage segment `(asm_1stage[_xbf16], kernel, block_m, flat)`."""
+    1-stage segment `(asm_1stage[_xbf16], kernel, block_m, flat)`. A CK 1x128 stage 1
+    kernel carries a split-K other than 0 as the tuner's `_sk{ksplit}` name suffix; any
+    other CK candidate setting `ksplit` gets a suffix no legacy tag has."""
     from aiter.moev2.dispatch.ops import Op
 
     kernel, block_m = params["kernel"], params["block_m"]
@@ -800,6 +797,11 @@ def _candidate(segment, params):
     if segment.covers[0] <= Op.GEMM1 and segment.covers[1] >= Op.GEMM2:
         stage = "asm_1stage_xbf16" if params.get("xbf16") else "asm_1stage"
         return stage, kernel, block_m, int(params.get("flat", 0))
+    if segment.name == "ck.gemm1" and "blkscale" in kernel:
+        ksplit = params.get("ksplit")
+        kernel = kernel if ksplit == 0 else f"{kernel}_sk{ksplit}"
+    elif segment.name.startswith("ck.") and "ksplit" in params:
+        kernel = f"{kernel}_ksplit{params['ksplit']}"
     return _stage(segment), kernel, block_m, bool(params.get("nt", False))
 
 
