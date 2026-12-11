@@ -110,11 +110,32 @@ SRC_FILES = (
 CUS = 256
 
 
+# The tuned TP8 config (the one the end-to-end runs used). Against prodca at nvb 8 on 8x MI355X (2026-12-11, SGLang
+# 39013d21c8): 111.4 vs 110.0 us at M 1024, 173.9 vs 218.7 at 2048, 310.1 vs 424.6 at 4096; the old untuned
+# geometry (nwg 256 / 128) took 206.1, 494.5 and 1066.8 us.
+TUNED_TP8 = {
+    "nwg": 512,
+    "nwaves": 4,
+    "wpe": 2,
+    "stag": 4,
+    "ps_round": 1,
+    "row_map": 2,
+    "data_mem": 1,
+    "rs_wgs": 160,
+    "cpq": 8,
+    "cpq_l": 1,
+    "lsync": 2,
+    "p2d": 1,
+}
+
+
 def default_cfg(M):
-    """The current default: pf_mini2 fused2s's geometry (best cells of the TP8 sparse sweep) with ps_round on.
-    Without ps_round (the kernel as copied) the read scores the unrounded fp32 prefix + S and fails the
-    production-level gate: 11.8% of out not correctly rounded vs prodca's 0.02% at M=1024 nvb 8
-    (runs/1130_002932_exact_compile_smoke4); with it 0.018%."""
+    """The default arm and the base every --configs entry overrides: the tuned config at TP8, at TP4 pf_mini2
+    fused2s's geometry. ps_round is on in both: without it the read scores the unrounded fp32 prefix + S and fails
+    the production-level gate (11.8% of out not correctly rounded vs prodca's 0.02% at M=1024 nvb 8; 0.018% with
+    it)."""
+    if WORLD == 8:
+        return dict(TUNED_TP8)
     nwg, nw = (256, 2) if M <= 1024 else (128, 4)
     return {"nwg": nwg, "nwaves": nw, "ps_round": 1}
 
