@@ -474,7 +474,7 @@ def _flydsl_kernel_bias(
     return None
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _is_small_m_kernel_name(name: str) -> bool:
     """Whether a tuned FlyDSL kernel name is a small-M row; parsed once per name."""
     kernels = _get_flydsl_gemm_kernels()
