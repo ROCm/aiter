@@ -18,7 +18,11 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import (
+    get_gfx,
+    get_gfx_runtime,
+    get_gfx_runtime_for_device,
+)
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 CONV_DIM = 8192
@@ -623,16 +627,13 @@ GDN_FRONT_GFX = ["gfx942"]
 GDN_HEAD_DIM = 128
 
 
-def _runtime_gfx():
-    """The live arch, or None without a GPU, so that collection still works there."""
-    try:
-        return get_gfx_runtime()
-    except Exception:  # noqa: BLE001 -- no GPU or an unknown one
-        return None
+def _gdn_front_gfx() -> bool:
+    """True on a GDN front arch; False without a GPU, so collection still works."""
+    return torch.cuda.is_available() and get_gfx_runtime_for_device(0) in GDN_FRONT_GFX
 
 
 _gdn_front_only = pytest.mark.skipif(
-    _runtime_gfx() not in GDN_FRONT_GFX,
+    not _gdn_front_gfx(),
     reason="FlyDSL GDN prefill front is gfx942 only",
 )
 
@@ -1180,7 +1181,7 @@ def main():
         pd.DataFrame(rows).to_markdown(index=False),
     )
 
-    if _runtime_gfx() in GDN_FRONT_GFX:
+    if _gdn_front_gfx():
         # CI runs this file as a script: run the GDN front correctness, pad-slot,
         # metadata and rejection cases before the sweep, and fail on a miss.
         status = pytest.main(

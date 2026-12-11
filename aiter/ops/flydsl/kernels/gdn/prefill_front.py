@@ -274,7 +274,7 @@ def create_gdn_prefill_front_kernel(
         x_row_units: fx.Int32,
         conv_slot_bytes: fx.Int64,
         total_chunks: fx.Int32,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        stream: fx.Stream,
     ):
         kernel(
             x_mem,

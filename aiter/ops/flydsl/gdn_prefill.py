@@ -20,6 +20,8 @@ import functools
 
 import torch
 
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
 from ..prefill_batch_metadata import (
     CausalConvPrefillMetadata,
     ChunkGrid,
@@ -76,20 +78,14 @@ def gdn_prefill_front_supported(
     """
     if qkvz_layout != _QKVZ_LAYOUT:
         return False
-    try:
-        from aiter.jit.utils.chip_info import get_gfx_runtime
-
-        if get_gfx_runtime() != "gfx942":
-            return False
-    except Exception:  # noqa: BLE001 - no device or unknown arch
-        return False
     D, H, HV = _HEAD_DIM, num_k_heads, num_v_heads
     if (H, HV) not in _QWEN38_HEADS:
         return False
+    if not qkvz.is_cuda or get_gfx_runtime_for_device(qkvz.device) != "gfx942":
+        return False
     C = 2 * H * D + HV * D
     return (
-        qkvz.is_cuda
-        and conv_weight.device == conv_state.device == qkvz.device
+        conv_weight.device == conv_state.device == qkvz.device
         and qkvz.dim() == 2
         and qkvz.dtype == conv_weight.dtype == conv_state.dtype == torch.bfloat16
         and qkvz.stride(-1) == 1
