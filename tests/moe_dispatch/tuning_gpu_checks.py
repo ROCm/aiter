@@ -39,6 +39,12 @@ _LEGACY_FAILS = (
 )
 
 
+def legacy_fails(label, reason) -> bool:
+    return any(
+        label == known and reason.startswith(prefix) for known, prefix in _LEGACY_FAILS
+    )
+
+
 def collect(arch, out):
     """Pickle `{path: [(args, kwargs, fhmoe, label)]}` for the keys each path takes."""
     from collections import defaultdict
@@ -160,10 +166,7 @@ def main(argv=None):
                 print(f"  skipped {label}: {result.reason}", flush=True)
             elif result.reason.startswith("NotImplementedError: "):
                 print(f"  legacy raises {label}: {result.reason}", flush=True)
-            elif any(
-                label == known and result.reason.startswith(prefix)
-                for known, prefix in _LEGACY_FAILS
-            ):
+            elif legacy_fails(label, result.reason):
                 print(f"  legacy fails {label}: {result.reason}", flush=True)
             else:
                 problems.append(f"{label}: {result.reason}")
