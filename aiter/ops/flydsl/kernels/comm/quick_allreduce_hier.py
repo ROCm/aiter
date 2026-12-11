@@ -90,7 +90,7 @@ from ...allreduce_policy import (
     HIER_LOCAL_SCHEDULES,
     HIER_SUPER_TILES,
 )
-from .quick_allreduce_codec import (
+from .shared_codec import (
     SCALE_CODEC_TAG,
     _clamp_fp16_overflow,
     _codec_dequant,

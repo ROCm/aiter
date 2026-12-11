@@ -31,7 +31,7 @@ from flydsl.expr.typing import ReductionOp, T, as_ir_value
 
 from .. import buffer_ops
 from ..quant_utils import emit_mx_e8m0_scale
-from .quick_allreduce_codec import _atom_bf16_to_f16
+from .shared_codec import _atom_bf16_to_f16
 from .quick_allreduce_fusions import (
     MXFP4_GROUP,
     make_row_io,

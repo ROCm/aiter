@@ -15,7 +15,7 @@ node.
 | `quick_allreduce_hier.py` | The quantized **hierarchical** kernel, for ranks that split into two groups (the CPU sockets of a PCIe host): a reduce-scatter in each group, an exchange between partner ranks, an all-gather in each group. Each local lap runs the mesh or the ring. |
 | `quick_allreduce_epilogue.py` | The plain epilogue of the mesh and the ring, and the hooks every mesh or ring epilogue implements. |
 | `quick_allreduce_rmsnorm.py` | The residual-add + RMSNorm epilogues of the mesh and the ring. |
-| `quick_allreduce_codec.py` | The INT4, INT5, INT6 and FP16 wire codecs. The mesh and the ring use them. |
+| `shared_codec.py` | The INT4, INT5, INT6 and FP16 wire codecs. The mesh and the ring use them. |
 | `quick_allreduce_pull.py` | The exact bf16 **pull** kernels of the fused Gemma all-reduce + RMSNorm on graph-registered inputs. |
 | `transport.py` | Tile geometry, the inbox cache policy, and the peer store and load primitives. All three kernels use them. |
 | `quick_allreduce_lamport.py` | The Lamport handshake's receive (poll and spin), re-arm and post-push release, which the mesh, the ring and the hierarchical kernel share. Each kernel keeps its own buffer count and re-arm timing. |
@@ -131,7 +131,7 @@ ways (`TwoShotRung.handshake`, or the `handshake` argument of
   at the tail of the slot. The receiver spins on that sector.
 * `lamport`: no flag. An unwritten inbox dword holds a sentinel, all ones, and
   the sender keeps its packets off that value (`lamport_safe_plane_words` in
-  `quick_allreduce_codec.py`). Each thread polls the packet words that it
+  `shared_codec.py`). Each thread polls the packet words that it
   reads until none is the sentinel, then writes the sentinel back. This
   removes the drain, the flag store and two barriers from each lap. The poll,
   the re-arm and the release are in `quick_allreduce_lamport.py`.
@@ -659,7 +659,7 @@ and how it prevents bias in the comparison.
 
 FlyDSL 0.5.0 and later key the JIT cache on the traced kernel IR. A change to a
 helper in another module, for example `transport.py`,
-`quick_allreduce_codec.py`, `quick_allreduce_lamport.py` or the epilogue modules (`*_epilogue.py`,
+`shared_codec.py`, `quick_allreduce_lamport.py` or the epilogue modules (`*_epilogue.py`,
 `*_rmsnorm.py`), changes the IR of every kernel that uses it, so FlyDSL
 compiles a new binary.
 

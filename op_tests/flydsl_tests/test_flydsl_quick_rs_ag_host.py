@@ -12,7 +12,7 @@ from __future__ import annotations
 import pytest
 
 from aiter.ops.flydsl.kernels.comm import quick_rs_ag_mesh as K
-from aiter.ops.flydsl.kernels.comm.quick_allreduce_codec import GROUP
+from aiter.ops.flydsl.kernels.comm.shared_codec import GROUP
 
 
 def _build(block, codec="int4", op="ag"):

@@ -70,7 +70,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from ...allreduce_policy import SUPPORTED_WORLDS
-from .quick_allreduce_codec import (
+from .shared_codec import (
     _K_HALF2_1152,
     GROUP,
     SCALE_CODEC_TAG,

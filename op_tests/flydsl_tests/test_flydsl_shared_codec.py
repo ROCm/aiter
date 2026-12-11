@@ -47,7 +47,7 @@ from flydsl.expr.typing import Int32, Int64, Stream, T
 
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.allreduce_policy import MAX_BLOCK
-from aiter.ops.flydsl.kernels.comm.quick_allreduce_codec import (
+from aiter.ops.flydsl.kernels.comm.shared_codec import (
     CODECS,
     SCALE_CODEC_TAG,
     SECTOR_I32,
