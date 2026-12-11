@@ -252,11 +252,14 @@ def table_for(problem):
     return _default_table() if tune_file is None else _dedicated_table(tune_file)
 
 
+def activation_disabled_key(key):
+    return key[:7] + (_ACT_TYPE_DISABLED_KEY,) + key[8:]
+
+
 def lookup_keys(problem):
     """`(keys, keys_disabled)` the legacy lookup uses; `keys` is also the log key."""
     keys = problem.log_keys()
-    keys_disabled = keys[:7] + (_ACT_TYPE_DISABLED_KEY,) + keys[8:]
-    return keys, keys_disabled
+    return keys, activation_disabled_key(keys)
 
 
 _shared_stage2_fp8_table = None
@@ -314,7 +317,7 @@ def lookup_with_tier(problem, tables=None):
 def lookup_table_key(key, tables, *, dedicated=False):
     """Look up a literal serving key, including activation and token-tier fallbacks."""
     token = key[2]
-    keys_disabled = key[:7] + (_ACT_TYPE_DISABLED_KEY,) + key[8:]
+    keys_disabled = activation_disabled_key(key)
     primary, fallback = tables
     tier = token
     result = primary.get(key, None)

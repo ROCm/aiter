@@ -613,6 +613,7 @@ class AITER_CONFIG:
         """Reject duplicate shapes in `merge_df`, keyed on the columns of the
         family's *untuned* CSV. On collision, rewrite each source file keeping
         the best (lowest `us`) row per key and raise so the caller re-runs.
+        Newly equivalent MoE flag spellings require manual resolution.
 
         `source_pairs` is [(path, df)] in the same row order as `merge_df`, so
         the write-back can map merged rows back to their originating file.
@@ -636,9 +637,9 @@ class AITER_CONFIG:
             return values if values[written].notna().all() else column
 
         # Numeric columns compare as numbers, so 256 and 256.0 are one shape.
-        comparable = merge_df.apply(as_numbers)
-        if merge_name in ("tuned_fmoe", "tuned_grouped_fmoe"):
-            comparable = normalize_fmoe_flags(comparable)
+        numeric_keys = merge_df.apply(as_numbers)
+        moe_table = merge_name in ("tuned_fmoe", "tuned_grouped_fmoe")
+        comparable = normalize_fmoe_flags(numeric_keys) if moe_table else numeric_keys
         duplicated_mask = comparable.duplicated(subset=dedup_keys, keep=False)
         if not duplicated_mask.any():
             return
@@ -654,6 +655,17 @@ class AITER_CONFIG:
             f"to their paths, separated by '{os.pathsep}'; this also skips the "
             f"model_configs/ scan.\n"
         )
+        if moe_table:
+            # Flag normalization can reveal a collision between previously distinct
+            # source keys. Keep those source rows available for explicit resolution.
+            previous_keys = numeric_keys.loc[duplicated_mask].drop_duplicates(subset=dedup_keys)
+            if comparable.loc[previous_keys.index].duplicated(subset=dedup_keys).any():
+                raise RuntimeError(
+                    dup_header
+                    + "Equivalent boolean and numeric MoE flags collide. Resolve the source rows manually.\n"
+                    + env_hint
+                    + f"Duplicate rows:\n{dup_rows.to_string(index=False)}"
+                )
         # A latency table has no ``select`` column, and power_merge_conflict
         # would return None. Skip the import in that case. setup.py loads this
         # module as ``jit.core`` before the aiter package exists; importing
