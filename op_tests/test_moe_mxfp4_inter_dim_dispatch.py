@@ -12,12 +12,11 @@ import aiter
 import aiter.fused_moe as fused_moe_module
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import cktile_moe_stage2, get_2stage_cfgs
-from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import shuffle_scale
 
 _SKIP = pytest.mark.skipif(
-    get_gfx() not in ("gfx942", "gfx950"),
+    fused_moe_module.get_gfx_runtime() not in ("gfx942", "gfx950"),
     reason="CDNA (gfx942/gfx950) required for MXFP4 MoE dispatch",
 )
 
@@ -310,7 +309,8 @@ _FP8_STAGE1 = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w4_gui_fp8"
             64,
             64,
             marks=pytest.mark.skipif(
-                get_gfx() != "gfx950", reason="the Opus stage 2 runs only on gfx950"
+                fused_moe_module.get_gfx_runtime() != "gfx950",
+                reason="the Opus stage 2 runs only on gfx950",
             ),
         ),
     ],
@@ -354,23 +354,46 @@ def test_padded_stage1_writes_the_columns_stage2_reads(
     assert meta.stage1.keywords["inter_dim_pad"] == stage1_pad
 
 
+_V1_FP4_ROW = {
+    "block_m": 32,
+    "ksplit": 0,
+    "kernelName1": _FP4_STAGE1,
+    "kernelName2": "flydsl_moe2_afp4_wfp4_bf16_t32x128x128_atomic",
+    "run_1stage": False,
+}
+
+
 @_SKIP
-def test_padded_a16w4_stage1_gets_no_pad(monkeypatch):
-    """The bf16-activation v1 FlyDSL stage 2 (a16w-mix) reads every column, so a
-    padded call gives its stage 1 no pad to leave unwritten."""
+@pytest.mark.parametrize(
+    ("inter_dim", "q_dtype_a", "row", "has_stage2_bias", "stage1_pad"),
+    [
+        # The bf16-activation v1 FlyDSL stage 2 (a16w-mix) reads every column.
+        (A16W4_INTER, dtypes.bf16, A16W4_ROW, False, 0),
+        # The v1 FlyDSL stage 2 skips whole 128-column blocks, unless it has a bias.
+        (INTER_DIM, dtypes.fp4x2, _V1_FP4_ROW, False, 128),
+        (INTER_DIM, dtypes.fp4x2, _V1_FP4_ROW, True, 0),
+    ],
+    ids=["a16w4", "v1", "v1-stage2-bias"],
+)
+def test_padded_swiglu_stage1_writes_the_columns_stage2_reads(
+    monkeypatch, inter_dim, q_dtype_a, row, has_stage2_bias, stage1_pad
+):
+    """Swiglu rows with pad 256: stage 1 leaves unwritten only what stage 2 skips."""
     monkeypatch.setattr(
-        fused_moe_module, "cfg_2stages", ({_tuned_key(A16W4_INTER): A16W4_ROW}, {})
+        fused_moe_module,
+        "cfg_2stages",
+        ({_tuned_key(inter_dim, q_dtype_a=q_dtype_a): row}, {}),
     )
     get_2stage_cfgs.cache_clear()
     try:
         meta = get_2stage_cfgs(
             TOKEN,
             MODEL_DIM,
-            A16W4_INTER,
+            inter_dim,
             E,
             TOPK,
             dtypes.bf16,
-            dtypes.bf16,
+            q_dtype_a,
             dtypes.fp4x2,
             QuantType.per_1x32,
             True,
@@ -379,13 +402,15 @@ def test_padded_a16w4_stage1_gets_no_pad(monkeypatch):
             0,
             256,
             is_shuffled=True,
+            has_stage2_bias=has_stage2_bias,
             opus_weights_shuffled=True,
         )
     finally:
         get_2stage_cfgs.cache_clear()
 
-    assert meta.stage1.keywords["kernelName"] == A16W4_ROW["kernelName1"]
-    assert meta.stage1.keywords["inter_dim_pad"] == 0
+    assert meta.stage1.keywords["kernelName"] == row["kernelName1"]
+    assert meta.stage2.keywords["kernelName"] == row["kernelName2"]
+    assert meta.stage1.keywords["inter_dim_pad"] == stage1_pad
 
 
 def _collect_warnings(monkeypatch):
