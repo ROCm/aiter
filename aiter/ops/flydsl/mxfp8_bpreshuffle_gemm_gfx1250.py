@@ -19,8 +19,6 @@ import re
 import torch
 from torch import Tensor
 
-from aiter.utility.unsupported import UnsupportedRuntime
-
 from .aot_launch import aot_factory
 
 _run_compiled = None
@@ -263,7 +261,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             "split_k must be positive and cluster dimensions must be 1..15"
         )
     if min(M, N, K, tile_m, tile_n, tile_k) < 1:
-        raise UnsupportedRuntime("GEMM dimensions and tiles must be positive")
+        raise RuntimeError("GEMM dimensions and tiles must be positive")
 
     if N % _BLOCK_N != 0 or K % BLOCK_K != 0:
         raise RuntimeError(

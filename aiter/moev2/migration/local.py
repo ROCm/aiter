@@ -558,11 +558,7 @@ class LocalDispatch:
                     decisions[slot] = replace(decision, plan=(plan, metadata))
         if stage2 is not None:
             if resolution.metadata.run_1stage:
-                from aiter.utility.unsupported import UnsupportedRuntime
-
-                raise UnsupportedRuntime(
-                    "_stage2_override requires a two-stage MoE config"
-                )
+                raise RuntimeError("_stage2_override requires a two-stage MoE config")
             if c.quant_type != QuantType.per_1x32:
                 raise NotImplementedError("a replaced stage 2 needs per_1x32")
             plan = with_stage2(plan, stage2)

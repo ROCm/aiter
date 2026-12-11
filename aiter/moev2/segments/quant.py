@@ -29,7 +29,6 @@ from aiter import (
 from aiter import get_hip_quant as get_quant
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname
-from aiter.utility.unsupported import UnsupportedRuntime
 
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
@@ -299,7 +298,7 @@ def quant_inter_mxfp4(
             sorted_weights=sorted_weights,
             num_experts_upper_bound=routing_num_experts,
         )
-        return _per_token(a2, token_num, topk), a2_scale
+        return a2.view(token_num, topk, -1), a2_scale
     if w1_dtype == dtypes.i4x2:
         # a16wi4: the stage 1 output is bf16, not quantized.
         return a2, None
@@ -314,7 +313,7 @@ def quant_inter_mxfp4(
         sorted_weights=sorted_weights,
         num_experts_upper_bound=routing_num_experts,
     )
-    return _per_token(a2, token_num, topk), a2_scale
+    return a2.view(token_num, topk, -1), a2_scale
 
 
 class QuantInter(Segment):
@@ -379,18 +378,6 @@ class QuantInter(Segment):
         )
 
 
-def _per_token(a2, token_num: int, topk: int):
-    """``a2`` as ``[token_num, topk, -1]``. A call of 0 tokens has no such
-    view (a dimension of no elements cannot be inferred): refused as the
-    runtime's own refusal of the call, by its type, which a FlyDSL call
-    replay tells from a failure (``aiter/utility/unsupported.py``)."""
-    if token_num == 0:
-        raise UnsupportedRuntime(
-            "fused_moe: the 2-stage path takes no call of 0 tokens"
-        )
-    return a2.view(token_num, topk, -1)
-
-
 def inter_from_stage1(run, a1_scale):
     """For `per_1x32`: GEMM2's input from stage 1's output, by legacy's branches,
     whichever segment covers the intermediate quantization (`a1_scale`: GEMM1's
@@ -409,14 +396,15 @@ def inter_from_stage1(run, a1_scale):
     elif metadata.fuse_quant == "fp4" and isinstance(a2, tuple):
         a2_raw, a2_scale = a2[0], a2[1]
         _fp4_bytes = token_num * topk * (inter_dim // 2)
-        a2 = _per_token(
-            a2_raw.view(-1).view(torch.uint8)[:_fp4_bytes].view(dtypes.fp4x2),
-            token_num,
-            topk,
+        a2 = (
+            a2_raw.view(-1)
+            .view(torch.uint8)[:_fp4_bytes]
+            .view(dtypes.fp4x2)
+            .reshape(token_num, topk, -1)
         )
     elif metadata.fuse_quant == "fp8" and isinstance(a2, tuple):
         a2, a2_scale = a2[0], a2[1]
-        a2 = _per_token(a2, token_num, topk)
+        a2 = a2.view(token_num, topk, -1)
     else:
         a2, a2_scale = quant_inter_mxfp4(
             a2,

@@ -6,7 +6,6 @@ import functools
 import math
 import os
 import re
-import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
@@ -199,7 +198,6 @@ from aiter.ops.opus.moe_stage1_a8w4 import (
     opus_a8w4_stage1_wrapper as _opus_a8w4_stage1_wrapper,
 )
 from aiter.plugin import route as _route
-from aiter.utility.unsupported import UnsupportedRuntime
 from aiter.presorted_moe import (  # noqa: F401  register_presorted_moe is public
     aux_sort_capacity,
     bytes_overlap,
@@ -1641,11 +1639,7 @@ def _fused_moe_impl(
     if _stage2_override is not None and (
         metadata.run_1stage or metadata.full_impl is not None
     ):
-        # The config of this token count has no separate stage 2: a refusal
-        # of the call (still a RuntimeError, as fused_moe_prepare_stage2
-        # documents), which a FlyDSL call replay tells from a failure by its
-        # type (aiter/utility/unsupported.py).
-        raise UnsupportedRuntime("_stage2_override requires a two-stage MoE config")
+        raise RuntimeError("_stage2_override requires a two-stage MoE config")
     if presorted_aux and not metadata.output_aux:
         presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     asm_mode = AsmMoeMode(metadata.flat)
@@ -3804,21 +3798,8 @@ def get_2stage_cfgs(
                 f"\n{token},{model_dim},{inter_dim},{expert},{topk},{activation},{dtype},{q_dtype_a},{q_dtype_ws},{q_type},{int(use_g1u1)},{int(doweight_stage1)}"
             )
         logger.info("\033[34m Start tuning fmoe")
-        subprocess.run(
-            [
-                PY,
-                os.path.join(
-                    AITER_CSRC_DIR, "ck_gemm_moe_2stages_codegen", "gemm_moe_tune.py"
-                ),
-                "-i",
-                untune_file,
-                "-o",
-                tune_file,
-                "-o2",
-                profile_file,
-                "--last",
-            ],
-            check=False,
+        os.system(  # nosec B605
+            f"{PY} {AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py -i {untune_file} -o {tune_file} -o2 {profile_file} --last"
         )
 
     def FinalFunc():
@@ -5482,18 +5463,6 @@ def _clear_dispatch_caches():
 get_2stage_cfgs.cache_clear = _clear_dispatch_caches
 
 
-def _per_token(a2, token_num: int, topk: int):
-    """``a2`` as ``[token_num, topk, -1]``. A call of 0 tokens has no such
-    view (a dimension of no elements cannot be inferred): refused as the
-    runtime's own refusal of the call, by its type, which a FlyDSL call
-    replay tells from a failure (``aiter/utility/unsupported.py``)."""
-    if token_num == 0:
-        raise UnsupportedRuntime(
-            "fused_moe: the 2-stage path takes no call of 0 tokens"
-        )
-    return a2.view(token_num, topk, -1)
-
-
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic in
 # its segments (`execute`: aiter/moev2/segments/stage.py, sort.py, quant.py and each
 # stage family's `stage1_args` / `stage2_args`). Mirror changes there or coordinate
@@ -5936,14 +5905,15 @@ def fused_moe_2stages(
     elif metadata.fuse_quant == "fp4" and isinstance(a2, tuple):
         a2_raw, a2_scale = a2[0], a2[1]
         _fp4_bytes = token_num * topk * (inter_dim // 2)
-        a2 = _per_token(
-            a2_raw.view(-1).view(torch.uint8)[:_fp4_bytes].view(dtypes.fp4x2),
-            token_num,
-            topk,
+        a2 = (
+            a2_raw.view(-1)
+            .view(torch.uint8)[:_fp4_bytes]
+            .view(dtypes.fp4x2)
+            .reshape(token_num, topk, -1)
         )
     elif metadata.fuse_quant == "fp8" and isinstance(a2, tuple):
         a2, a2_scale = a2[0], a2[1]
-        a2 = _per_token(a2, token_num, topk)
+        a2 = a2.view(token_num, topk, -1)
     elif (
         quant_type == QuantType.per_1x32
         and dtype in [dtypes.bf16, dtypes.fp16]
@@ -5979,7 +5949,7 @@ def fused_moe_2stages(
                 sorted_weights=sorted_weights,
                 num_experts_upper_bound=routing_num_experts,
             )
-            a2 = _per_token(a2, token_num, topk)
+            a2 = a2.view(token_num, topk, -1)
         else:
             a2 = a2.to(dtypes.fp8)
             a2_scale = a1_scale
@@ -6006,7 +5976,7 @@ def fused_moe_2stages(
             sorted_weights=sorted_weights,
             num_experts_upper_bound=routing_num_experts,
         )
-        a2 = _per_token(a2, token_num, topk)
+        a2 = a2.view(token_num, topk, -1)
     elif quant_type == QuantType.per_1x128 and metadata.stage1.func is asm_stage1:
         a2_v = a2[:token_num, :, :]
         a2_scale = (

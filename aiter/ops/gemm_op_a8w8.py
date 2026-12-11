@@ -34,7 +34,6 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
-from ..utility.unsupported import UnsupportedRuntime
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -2576,7 +2575,7 @@ def _abpreshuffle_config_from_bpreshuffle(m: int, n: int, k: int, w_scale) -> di
             f"generic bpreshuffle winner '{borrowed['kernelName']}'."
         )
         return borrowed
-    raise UnsupportedRuntime(
+    raise RuntimeError(
         f"gemm_a8w8_blockscale_abpreshuffle: no FlyDSL config for M={m}, N={n}, K={k}"
     )
 
