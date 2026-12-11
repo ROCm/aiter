@@ -10,6 +10,7 @@ reclaimed from a reference cycle, destroy() skipped the open XPUB socket and
 `zmq_ctx_term()` blocked forever.
 """
 
+import selectors
 import subprocess
 import sys
 
@@ -37,6 +38,10 @@ def test_a_queue_collected_from_a_cycle_does_not_hang():
         [sys.executable, "-c", _CHILD], stdout=subprocess.PIPE, text=True
     )
     try:
+        # Bounded too: a child stuck before "ready" must not hang the run.
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            assert sel.select(300), "child did not start within 300s"
         assert proc.stdout.readline().strip() == "ready", "child failed to start"
         try:
             proc.wait(timeout=30)
