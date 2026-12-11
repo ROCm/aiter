@@ -211,6 +211,7 @@ def flydsl_qsa_sparse_decode(
     attn = build_sparse_decode_attn(
         group_size=group_size,
         topk=topk,
+        tokens_per_split_cap=tokens_per_split,
         softmax_scale=float(softmax_scale),
         single_split=single_split,
         row_req_i64=row_req_pool_indices.dtype == torch.int64,
