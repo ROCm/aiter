@@ -135,6 +135,98 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                         moe._gfx942_flydsl_tuning_quant_type(row), expected
                     )
 
+    def test_e2e_captured_routes_require_every_physical_width(self):
+        import tempfile
+
+        import torch
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([384, 512])
+        data = {}
+        for m in (384, 512):
+            ids = torch.arange(7, dtype=torch.int32).expand(m, 7)
+            weights = torch.rand(m, 7, dtype=torch.float32)
+            data[m, 385, 7] = (ids, weights)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "routes.pt"
+            torch.save(data, path)
+            routes = moe._load_e2e_routes(path, shapes)
+            for key, (ids, weights) in data.items():
+                torch.testing.assert_close(routes[key][0], ids, rtol=0, atol=0)
+                torch.testing.assert_close(routes[key][1], weights, rtol=0, atol=0)
+                self.assertTrue(routes[key][0].is_contiguous())
+            key = (512, 385, 7)
+            ids, weights = data.pop(key)
+            torch.save(data, path)
+            with self.assertRaisesRegex(ValueError, "Missing captured E2E routes"):
+                moe._load_e2e_routes(path, shapes)
+            for invalid in (
+                (ids.long(), weights),
+                (ids + 385, weights),
+                (ids, weights * float("nan")),
+            ):
+                with self.subTest():
+                    torch.save({**data, key: invalid}, path)
+                    with self.assertRaises(ValueError):
+                        moe._load_e2e_routes(path, shapes)
+
+    def test_e2e_baseline_and_candidate_share_one_capture_for_all_widths(self):
+        import tempfile
+
+        import torch
+
+        from aiter.ops.flydsl import fused_moe_gfx942 as fly
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = _ptpc_shapes([384])
+        tuner.keys = tuner.columns = list(tuner.untunedf.columns)
+        captures = {
+            (m, 385, 7): (
+                torch.arange(7, dtype=torch.int32).repeat(m, 1),
+                torch.rand(m, 7),
+            )
+            for m in (384, 512)
+        }
+        timings = [{"e2e_us": 100, "status": "ok"}] * 2
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "routes.pt"
+            torch.save(captures, path)
+            args = SimpleNamespace(
+                tune_file=str(Path(directory) / "out.csv"), e2e_routes=path
+            )
+            observed = []
+
+            def baseline(measure_args, shapes, config):
+                observed.append(measure_args._captured_e2e_routes)
+                self.assertEqual(list(shapes.token), [384, 512])
+                path.unlink()
+                return dict(zip(shapes.index, timings, strict=True))
+
+            def candidate(measure_args, **kwargs):
+                self.assertIs(observed[0], measure_args._captured_e2e_routes)
+                self.assertEqual(list(tuner.untunedf.token), [384, 512])
+                for key, (ids, weights) in observed[0].items():
+                    self.assertTrue(torch.equal(ids, captures[key][0]))
+                    self.assertTrue(torch.equal(weights, captures[key][1]))
+                return timings
+
+            with (
+                mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz),
+                mock.patch.object(
+                    fly, "get_tune_space", return_value=["32_128_128_True"]
+                ),
+                mock.patch.object(tuner, "_gfx942_e2e_baselines", side_effect=baseline),
+                mock.patch.object(
+                    tuner, "run_config", side_effect=candidate
+                ) as measure,
+            ):
+                tuner.e2e_tune(args)
+                measure.assert_called_once()
+            self.assertFalse(hasattr(args, "_captured_e2e_routes"))
+
     def test_fp16_hidden_is_ineligible_for_ptpc(self):
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
 

@@ -490,6 +490,40 @@ def _read_e2e_output(path, keys):
         return pd.DataFrame(columns=keys)
 
 
+def _load_e2e_routes(path, shapes):
+    """Validate one recorded (ids, weights) pair for each physical routing shape."""
+    captures = torch.load(path, map_location="cpu", weights_only=True)
+    routes = {}
+    for key in shapes[["token", "expert", "topk"]].itertuples(index=False, name=None):
+        if key in routes:
+            continue
+        if not isinstance(captures, dict) or key not in captures:
+            raise ValueError(
+                f"Missing captured E2E routes for (token, expert, topk)={key}"
+            )
+        ids, weights = captures[key]
+        token, expert, topk = key
+        if not (
+            isinstance(ids, torch.Tensor)
+            and ids.dtype == torch.int32
+            and ids.shape == (token, topk)
+            and isinstance(weights, torch.Tensor)
+            and weights.dtype == torch.float32
+            and weights.shape == ids.shape
+        ):
+            raise ValueError(
+                f"Expected int32 IDs and float32 weights of shape {(token, topk)} for {key}"
+            )
+        if (
+            (ids < 0).any()
+            or (ids >= expert).any()
+            or not torch.isfinite(weights).all()
+        ):
+            raise ValueError(f"Invalid expert ID or nonfinite route weight for {key}")
+        routes[key] = (ids.contiguous(), weights.contiguous())
+    return routes
+
+
 @contextmanager
 def _e2e_output_lock(path):
     import fcntl
@@ -1163,6 +1197,14 @@ class FmoeTuner(TunerCommon):
             "with atomic/reduce layout GEMM2. 0 (default) keeps the dense data.",
         )
         self.parser.add_argument(
+            "--e2e-routes",
+            metavar="FILE.pt",
+            help="Use captured routes for --e2e_tune. Save a torch dictionary keyed by "
+            "(token, expert, topk), with each value a pair of [token, topk] tensors "
+            "(int32 expert IDs, float32 routing weights). Include every requested "
+            "physical width and its padded serving tier.",
+        )
+        self.parser.add_argument(
             "--ep-seed",
             type=int,
             default=0,
@@ -1173,6 +1215,8 @@ class FmoeTuner(TunerCommon):
 
     def parse_args(self) -> argparse.Namespace:
         args = super().parse_args()
+        if args.e2e_routes and not args.e2e_tune:
+            self.parser.error("--e2e-routes requires --e2e_tune")
         try:
             self.swiglu_limit = normalize_swiglu_limit(args.swiglu_limit)
         except ValueError as exc:
@@ -5843,8 +5887,14 @@ class FmoeTuner(TunerCommon):
                 w1_qt_fmoe.is_shuffled = True
                 w2_qt_fmoe.is_shuffled = True
 
-                score = torch.randn((token, expert), dtype=dtype, device="cuda")
-                topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
+                routes = getattr(args, "_captured_e2e_routes", None)
+                if routes is None:
+                    score = torch.randn((token, expert), dtype=dtype, device="cuda")
+                    topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
+                else:
+                    ids, weights = routes[(token, expert, topk)]
+                    topk_ids = ids.to(hidden.device)
+                    topk_weights = weights.to(hidden.device)
                 if q_type == QuantType.per_1x128:
                     a1_qt, a1_scale = aiter.pertoken_quant(
                         hidden.view(token, -1, 128), quant_dtype=q_dtype_a
@@ -7456,6 +7506,17 @@ class FmoeTuner(TunerCommon):
             print("No eligible gfx942 FlyDSL shapes to tune.")
             return
 
+        route_path = getattr(args, "e2e_routes", None)
+        if route_path:
+            # Keep an immutable input selection across the baseline, retry and
+            # candidate calls even if the capture file changes during tuning.
+            args = argparse.Namespace(**vars(args))
+            args._captured_e2e_routes = _load_e2e_routes(
+                route_path, shapes.loc[list(problems)]
+            )
+            print(
+                f"Using captured E2E routing from {route_path} for {len(args._captured_e2e_routes)} physical shape(s)."
+            )
         snapshot = _read_e2e_output(output_file, self.keys)
         results_base = self._gfx942_e2e_baselines(
             args, shapes.loc[list(problems)], config_files
