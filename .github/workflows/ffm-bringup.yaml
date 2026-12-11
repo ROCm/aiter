@@ -191,8 +191,13 @@ jobs:
 
       - name: Summarize results and check compiled barrier coverage
         if: ${{ always() && hashFiles('ffm-attn-res.xml') != '' }}
-        shell: python
         run: |
+          docker run --rm -i \
+            -e AITER_TEST_SHA \
+            -v "${GITHUB_WORKSPACE}/ffm-attn-res.xml:/workspace/ffm-attn-res.xml:ro" \
+            -w /workspace \
+            --entrypoint python3 \
+            "${FFM_IMAGE}" - >> "${GITHUB_STEP_SUMMARY}" <<'PY'
           import os
           import xml.etree.ElementTree as ET
           from collections import Counter
@@ -202,16 +207,16 @@ jobs:
           for case in cases:
               outcome = next((tag for tag in ("error", "failure", "skipped") if case.find(tag) is not None), "passed")
               results[(case.get("classname"), case.get("name"))] = outcome
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              print("Tested AITER commit `" + os.environ["AITER_TEST_SHA"] + "`", file=summary)
-              print("\n| Test module | Passed | Failed | Errors | Skipped |", file=summary)
-              print("|---|---:|---:|---:|---:|", file=summary)
-              for module in sorted({module for module, _ in results}):
-                  counts = Counter(result for (name, _), result in results.items() if name == module)
-                  print(f"| {module} | {counts['passed']} | {counts['failure']} | {counts['error']} | {counts['skipped']} |", file=summary)
+          print("Tested AITER commit `" + os.environ["AITER_TEST_SHA"] + "`")
+          print("\n| Test module | Passed | Failed | Errors | Skipped |")
+          print("|---|---:|---:|---:|---:|")
+          for module in sorted({module for module, _ in results}):
+              counts = Counter(result for (name, _), result in results.items() if name == module)
+              print(f"| {module} | {counts['passed']} | {counts['failure']} | {counts['error']} | {counts['skipped']} |")
           for quant in ("False", "True"):
               expected = f"test_attn_res_gate_tdm_refill_barrier[{quant}]"
               assert [result for (_, name), result in results.items() if name == expected] == ["passed"], expected
+          PY
 
       - name: Upload focused pytest report
         if: ${{ always() && hashFiles('ffm-attn-res.xml') != '' }}
