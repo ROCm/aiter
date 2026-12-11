@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Wait for Checks workflow
         run: ./.github/scripts/check_signal.sh
@@ -68,7 +68,7 @@ jobs:
         run: git config --global core.longpaths true
 
       - name: Checkout aiter repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
@@ -79,7 +79,7 @@ jobs:
           python-version: "3.13"
 
       - name: Cache pip wheels
-        uses: actions/cache@v6
+        uses: actions/cache@v6.1.0
         with:
           path: ~\AppData\Local\pip\Cache
           key: pip-${{ runner.os }}-${{ env.GFX }}-rocm${{ env.ROCM_VERSION }}-torch${{ env.TORCH_VERSION }}

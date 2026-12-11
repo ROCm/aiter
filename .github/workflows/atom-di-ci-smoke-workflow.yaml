@@ -178,7 +178,7 @@ jobs:
           PY
 
       - name: Checkout ATOM source
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           repository: ROCm/ATOM
           ref: main
@@ -513,7 +513,7 @@ jobs:
         run: tar -C ATOM -czf atom-source.tar.gz .
 
       - name: Upload ATOMesh smoke config
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: atom-di-ci-smoke-config
           path: |
@@ -701,7 +701,7 @@ jobs:
           done
       - name: Upload ATOMesh smoke artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: atom-di-ci-smoke-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ignore

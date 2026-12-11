@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Wait for Checks workflow
         # Only PRs wait for the pre-checks. Runs on main test main as it is.
@@ -97,7 +97,7 @@ jobs:
       needs_mi300x: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') || steps.select.outputs.needs_mi300x == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:triton-300x') }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           # Compare the event's merge commit with its base parent.
           fetch-depth: 2
@@ -128,7 +128,7 @@ jobs:
           echo "shards=[${shards}]" >> "$GITHUB_OUTPUT"
 
       - name: Upload test shard lists as artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: triton_shards
           path: triton_shard_*.list
@@ -161,7 +161,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 1
           submodules: 'recursive'
@@ -213,7 +213,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@v6.1.0
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -338,7 +338,7 @@ jobs:
           fi
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         # Not success(): a shard that trips the autotuning gate is exactly the
         # run whose log is worth keeping, and success() skips the upload for
         # it -- so the evidence only ever existed in the live Actions log,
@@ -377,7 +377,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 1
           submodules: 'recursive'
@@ -395,7 +395,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@v6.1.0
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -509,7 +509,7 @@ jobs:
           fi
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         # Not success(): a shard that trips the autotuning gate is exactly the
         # run whose log is worth keeping, and success() skips the upload for
         # it -- so the evidence only ever existed in the live Actions log,
@@ -582,7 +582,7 @@ jobs:
       issues: write
     steps:
       - name: Checkout the watchers list
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           sparse-checkout: .github/triton-nightly-watchers.txt
           sparse-checkout-cone-mode: false
