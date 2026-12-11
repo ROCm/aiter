@@ -24,7 +24,8 @@ import re
 import torch
 from torch import Tensor
 
-from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from aiter.utility import graph_alloc
+from aiter.utility.graph_alloc import persistent_alloc
 
 from .aot_launch import aot_factory
 
@@ -364,22 +365,41 @@ def compile_mxfp8_decsk_gemm(
     )
 
 
-@capture_scoped_cache
+_DECSK_COUNTERS: dict = {}
+
+
 def _decsk_counters(device: int, stream: int) -> Tensor:
-    """Epoch counters of one (device, stream): calls on a stream never overlap, so they share
-    a set. A call waits for its counters to advance one epoch past the value it found, which
-    needs every counter at a multiple of ``DECSK_EPOCH`` when a call starts: a set is zeroed
-    when built and only whole calls add to it. A set first built inside a CUDA-graph capture
-    is zeroed by that graph's replays only, so ``capture_scoped_cache`` keeps it to that
-    capture (eager calls and other captures never see it before a replay zeroes it). Graphs
-    captured on one stream must not replay concurrently."""
+    """Epoch counters of one (device, stream, capture): eager calls on a stream never
+    overlap, so they share a set. A call waits for its counters to advance one epoch past the
+    value it found, which needs every counter at a multiple of ``DECSK_EPOCH`` when a call
+    starts: a set is zeroed when built and only whole calls add to it. Every CUDA-graph
+    capture builds a set of its own, zeroed by that graph's replays, even when the capture
+    stream already has an eager set: a graph can replay on another stream, overlapping eager
+    calls on the capture stream, and must not share their counters (eager calls and other
+    captures never see a captured set). Replays of one graph must not run concurrently.
+    Torch before 2.10 cannot allocate a persistent buffer inside a
+    capture, so there a capture reuses the stream's eager set when it has one, and its
+    replays must not overlap eager calls on the capture stream."""
     from .kernels.mxfp8_gemm_decode import DECSK_CNT_STRIDE, DECSK_GRID_MAX
 
-    # >= 2 splits, <= 8 waves a workgroup
-    with persistent_alloc(torch.device("cuda", device)):
-        return torch.zeros(
-            DECSK_GRID_MAX // 2 * 8 * DECSK_CNT_STRIDE, dtype=torch.int32, device=device
-        )
+    capture = (
+        graph_alloc._capture_id(stream)
+        if torch.cuda.is_current_stream_capturing()
+        else None
+    )
+    key = (device, stream, capture)
+    cnt = _DECSK_COUNTERS.get(key)
+    if cnt is None and capture is not None and not graph_alloc.ROUTES_INSIDE_CAPTURE:
+        cnt = _DECSK_COUNTERS.get((device, stream, None))
+    if cnt is None:
+        # >= 2 splits, <= 8 waves a workgroup
+        with persistent_alloc(torch.device("cuda", device)):
+            cnt = _DECSK_COUNTERS[key] = torch.zeros(
+                DECSK_GRID_MAX // 2 * 8 * DECSK_CNT_STRIDE,
+                dtype=torch.int32,
+                device=device,
+            )
+    return cnt
 
 
 def run_gemm_a8w8_mxfp8_decsk(

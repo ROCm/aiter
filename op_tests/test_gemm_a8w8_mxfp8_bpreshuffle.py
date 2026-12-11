@@ -424,9 +424,11 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
     bitwise equal to the eager call. Twice: with the counters created by an eager call on
     the capture stream first (warm), and created inside the capture (cold: that graph's own
     set, zeroed on every replay; an eager call between the capture and the first replay
-    runs on a set of its own)."""
+    runs on a set of its own). Warm too, the capture gets a set of its own, so a replay on
+    another stream overlapping eager calls on the capture stream stays bitwise equal."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_decode as decode_mod
     from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+    from aiter.utility import graph_alloc
 
     name = f"flydsl_mxfp8_decsk_{tile}"
     g = torch.Generator(device="cuda").manual_seed(1)
@@ -478,12 +480,35 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
                 torch.cuda.synchronize()
                 assert sets[-1] not in sets[:-1], "eager call used the captured set"
                 assert same(eager), (name, "eager before the first replay")
+        if warm:
+            eager_set = decode_mod._DECSK_COUNTERS.get(
+                (torch.cuda.current_device(), stream.cuda_stream, None)
+            )
+            if graph_alloc.ROUTES_INSIDE_CAPTURE:
+                assert eager_set.data_ptr() not in sets, "capture used the eager set"
         for _ in range(3):
             for o in outs:
                 o.fill_(float("nan"))
             graph.replay()
             torch.cuda.synchronize()
             assert all(same(o) for o in outs), (name, warm)
+        if warm and graph_alloc.ROUTES_INSIDE_CAPTURE:
+            # replay on another stream while eager calls run on the capture stream
+            other = torch.cuda.Stream()
+            eagers = [
+                torch.full((m, n), float("nan"), dtype=dtypes.bf16) for _ in range(4)
+            ]
+            for o in outs:
+                o.fill_(float("nan"))
+            torch.cuda.synchronize()
+            with torch.cuda.stream(other):
+                graph.replay()
+            with torch.cuda.stream(stream):
+                for e in eagers:
+                    run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, e, name, "32x32")
+            torch.cuda.synchronize()
+            assert all(same(o) for o in outs), (name, "replay overlapping eager")
+            assert all(same(e) for e in eagers), (name, "eager overlapping replay")
         outs[0].fill_(float("nan"))
         with torch.cuda.stream(stream):
             run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, outs[0], name, "32x32")
