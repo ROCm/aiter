@@ -29,6 +29,8 @@ static inline int map_activation_to_ck_stage1(int activation)
         return 3;
     case ActivationType::GeluTanh:
         return 4;
+    case ActivationType::Relu2:
+        return 5;
     default:
         TORCH_CHECK(false, "Unsupported activation for ck_moe_stage1: ", activation);
         return -1;
@@ -93,12 +95,15 @@ void ck_moe_stage1(torch::Tensor &hidden_states,     // [m, k], input token
     const bool clamp_enabled = swiglu_limit > 0.0 && std::isfinite(swiglu_limit);
     TORCH_CHECK(!clamp_enabled ||
                     (activation == static_cast<int>(ActivationType::Silu) &&
-                     quant_type == static_cast<int>(QuantType::per_1x128) &&
+                     (quant_type == static_cast<int>(QuantType::per_1x128) ||
+                      quant_type == static_cast<int>(QuantType::per_Token) ||
+                      quant_type == static_cast<int>(QuantType::per_Tensor)) &&
                      splitk.value_or(1) <= 1 &&
                      (kernelName.empty() ||
                       (kernelName.find("_silu_") != std::string::npos &&
                        kernelName.find("Splitk") == std::string::npos))),
-                "Runtime SiLU clamp requires non-split per_1x128 CK SiLU");
+                "Runtime SiLU clamp requires non-split per_1x128 / per_Token / per_Tensor "
+                "CK SiLU");
     // std::cerr << __FILE__ << ":" << __LINE__ << " ck_moe_stage1 called!" << nt << " " << block_m.value() << std::endl;
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(device_of(out));
     at::hip::getCurrentHIPStream();
@@ -118,8 +123,9 @@ void ck_moe_stage1(torch::Tensor &hidden_states,     // [m, k], input token
     int tokens = hidden_states.size(0);
     int sorted_size = std::min(int64_t(tokens * topk * block_m.value()), sorted_token_ids.size(0));
     int E = w1.size(0);
-    int N = w1.size(1) / 2;
     int K = hidden_states.size(-1);
+    bool is_gated_activation = static_cast<ActivationType>(activation) != ActivationType::Relu2;
+    int N = is_gated_activation ? w1.size(1) / 2 : w1.size(1);
     int MPerBlock = block_m.value();
 
     void *hidden_states_ptr = hidden_states.data_ptr();
