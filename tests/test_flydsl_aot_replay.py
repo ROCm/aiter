@@ -998,6 +998,7 @@ def _run_aot_with(
     gemm=True,
     prebuild_moe=True,
     prebuild_mega_moe=True,
+    keep=False,
 ):
     """``run_aot`` over stand-in stages; returns what each saw when it ran."""
     import threading
@@ -1079,7 +1080,7 @@ def _run_aot_with(
     monkeypatch.setattr(common, "assert_no_strict_errata_products", lambda _: None)
     error = None
     try:
-        common.run_aot(str(tmp_path / "cache"))
+        common.run_aot(str(tmp_path / "cache"), keep=keep)
     except (AssertionError, RuntimeError) as e:
         error = e
     assert common._SLOTS_ENV not in os.environ
@@ -1173,6 +1174,29 @@ def test_a_default_build_prebuilds_nothing(monkeypatch, tmp_path):
     assert error is None
     assert seen == []
     assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_an_editable_install_s_build_keeps_the_runtime_s_cache(
+    monkeypatch, tmp_path, keep
+):
+    """A build removes an earlier build's cache directory from the package
+    (it would ship), unless it is an editable install's, where that
+    directory is the runtime's own cache (``setup.py``: ``keep``)."""
+    warmed = tmp_path / "cache" / "aot" / "warm_up" / "call-x.done"
+    warmed.parent.mkdir(parents=True)
+    warmed.write_text("{}")
+    seen, error = _run_aot_with(
+        monkeypatch,
+        tmp_path,
+        workers=64,
+        gemm=False,
+        prebuild_moe=False,
+        prebuild_mega_moe=False,
+        keep=keep,
+    )
+    assert error is None and seen == []
+    assert warmed.exists() == keep
 
 
 def test_run_aot_runs_the_stages_in_turn_on_a_small_budget(monkeypatch, tmp_path):
