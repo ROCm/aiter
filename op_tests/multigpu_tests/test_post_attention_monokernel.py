@@ -3,14 +3,16 @@
 
 """Multi-rank correctness and timing for the post-attention monokernel.
 
-One row per (world_size, rows, heads_local, out_features). Every row runs four calls back
-to back, with no synchronization between them (both receive parities, twice): a plain
-projection, a gated residual, a residual with a gate of ones and a plain one again, each on
-a stand-in attention output that differs per rank and call. Afterwards every call's result
-must match, bit for bit and on every rank, the A6W6 host ops on the output all-to-all's
-result (RCCL's) with the same epilogue; the plain projection must also be within MXFP6
-error of the BF16 one. Then one call is timed. With --wrap the calls take the flags across
-their 32-bit wrap. Before the worlds run, MORI_ENABLE_SDMA off must be refused.
+One row per (world_size, rows, heads_local, out_features). Every row runs --rounds rounds of
+four calls back to back, with no synchronization between them (both receive parities, twice
+a round): a plain projection, a gated residual, a residual with a gate of ones and a plain
+one again, each on a stand-in attention output that differs per rank and call. Afterwards
+every call's result must match, bit for bit and on every rank, the A6W6 host ops on the
+output all-to-all's result (RCCL's) with the same epilogue; the plain projection must also
+be within MXFP6 error of the BF16 one. A flag that landed before its data, or a stale line
+of a receive buffer, shows as a mismatch. Then one call is timed. With --wrap the calls take
+the flags across their 32-bit wrap. Before the worlds run, MORI_ENABLE_SDMA off must be
+refused.
 
 A world reruns, up to three times, when no rank reports an error and every rank that died
 by a signal was bootstrapping MORI, as in MORI's bootstrap port race. A death after that
@@ -81,7 +83,7 @@ def _exact(got, want, label):
         raise AssertionError(f"{label}: {wrong} of {got.numel()} differ")
 
 
-def _build(rows, heads_local, n):
+def _build(rows, heads_local, n, rounds):
     from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import host_weight_order
     from aiter.ops.flydsl.post_attention_monokernel import PostAttentionMonokernel
 
@@ -109,13 +111,15 @@ def _build(rows, heads_local, n):
         group=dist.group.WORLD,
     )
     _CTX.bootstrapping[_CTX.rank] = 0
-    attentions = [_attention(i, rows, heads_local) for i in range(len(EPILOGUES))]
+    calls = len(EPILOGUES) * rounds
+    attentions = [_attention(i, rows, heads_local) for i in range(calls)]
 
     def epilogue(i):
-        kind = EPILOGUES[i]
+        j = i % len(EPILOGUES)
+        kind = EPILOGUES[j]
         if kind == "plain":
             return {}
-        return {"residual": residuals[i], "gate": gates[i] if kind == "gated" else None}
+        return {"residual": residuals[j], "gate": gates[j] if kind == "gated" else None}
 
     def call(i=0):
         return mono(attentions[i], packed, scale, bias, **epilogue(i))
@@ -124,7 +128,7 @@ def _build(rows, heads_local, n):
         from aiter.ops.flydsl.a6w6_host_ops import a6w6_host_linear
 
         torch.cuda.synchronize()
-        results = [call(i) for i in range(len(EPILOGUES))]
+        results = [call(i) for i in range(calls)]
         torch.cuda.synchronize()
         for i, got in enumerate(results):
             x = _exchanged(attentions[i], rows)
@@ -132,9 +136,10 @@ def _build(rows, heads_local, n):
             want = a6w6_host_linear(
                 a, a_scale, packed, scale, bias, rows=rows, in_features=k, **epilogue(i)
             )
-            label = f"rank {_CTX.rank} call {i + 1} ({EPILOGUES[i]})"
+            kind = EPILOGUES[i % len(EPILOGUES)]
+            label = f"rank {_CTX.rank} call {i + 1} ({kind})"
             _exact(got, want, label)
-            if EPILOGUES[i] == "plain":
+            if kind == "plain":
                 exact = x.float() @ weight.float().t() + bias
                 rel = float((got.float() - exact).norm() / exact.norm())
                 if rel > 0.05:
@@ -155,14 +160,17 @@ def _agree(world_size, failure, label):
 
 
 @benchmark()
-def test_monokernel(world_size, rows, heads_local, out_features, wrap):
-    label = f"rows={rows} heads_local={heads_local} out={out_features} wrap={wrap}"
+def test_monokernel(world_size, rows, heads_local, out_features, wrap, rounds):
+    label = (
+        f"rows={rows} heads_local={heads_local} out={out_features} wrap={wrap} "
+        f"rounds={rounds}"
+    )
     mono = None
     failure = None
     try:
-        mono, call, check = _build(rows, heads_local, out_features)
+        mono, call, check = _build(rows, heads_local, out_features, rounds)
         if wrap:
-            # The four checked calls take the flags from 2**31 - 2 to 2**31 + 1.
+            # The checked calls take the flags from 2**31 - 2 on, across 2**31.
             mono._skip_calls(2**31 - 3)
         check()
     except Exception as exc:  # noqa: BLE001
@@ -325,6 +333,13 @@ def main():
         action="store_true",
         help="start each case where its checked calls take the flags across 2**31",
     )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="rounds of four checked calls back to back (every result is kept: use "
+        "several only at small shapes)",
+    )
     args = parser.parse_args()
     if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
         aiter.logger.warning("the post-attention monokernel needs gfx950; skipping")
@@ -333,7 +348,9 @@ def main():
     shapes = [tuple(int(v) for v in shape.split(",")) for shape in args.shapes]
     rows = []
     for world_size in args.world_sizes:
-        cases = [(m, heads_local, n, args.wrap) for m, heads_local, n in shapes]
+        cases = [
+            (m, heads_local, n, args.wrap, args.rounds) for m, heads_local, n in shapes
+        ]
         rows += _run_world(world_size, cases)
     df = pd.DataFrame(rows)
     aiter.logger.info(
