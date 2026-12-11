@@ -135,6 +135,48 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                         moe._gfx942_flydsl_tuning_quant_type(row), expected
                     )
 
+    def test_e2e_m32_k576_candidates_preserve_quantization(self):
+        import tempfile
+
+        import torch
+
+        from aiter.ops.flydsl.fused_moe_gfx942 import Config
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([384, 384])
+        shapes.loc[1, "q_type"] = str(moe.QuantType.per_Tensor)
+        tuner.untunedf = shapes
+        tuner.keys = tuner.columns = list(shapes.columns)
+        timing = {"status": "ok", "e2e_us": 100.0}
+        measured = {}
+
+        def measure(args, config_string, **kwargs):
+            rows = tuner.untunedf
+            measured[config_string] = set(zip(rows.token, rows.q_type))
+            return [timing] * len(rows)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz),
+            mock.patch.object(
+                tuner,
+                "_gfx942_e2e_baselines",
+                side_effect=lambda args, rows, config: dict.fromkeys(
+                    rows.index, timing
+                ),
+            ),
+            mock.patch.object(tuner, "run_config", side_effect=measure),
+        ):
+            tuner.e2e_tune(SimpleNamespace(tune_file=str(Path(directory) / "out.csv")))
+
+        per_token = {(m, str(moe.QuantType.per_Token)) for m in (384, 512)}
+        per_tensor = {(m, str(moe.QuantType.per_Tensor)) for m in (384, 512)}
+        self.assertEqual(measured[Config(32, 128, 128, True).to_string()], per_token)
+        self.assertEqual(
+            measured[Config(16, 128, 64, False).to_string()], per_token | per_tensor
+        )
+
     def test_e2e_captured_routes_require_every_physical_width(self):
         import tempfile
 
