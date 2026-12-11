@@ -65,7 +65,14 @@ _UNSUPPORTED_ARGS = (
 )
 _BIAS_ARGS = ("bias1", "bias2")
 _ACT_PARAM_ARGS = ("beta", "linear_beta")
-SILU_GELU = (ActivationType.Silu, ActivationType.Gelu)
+# Of the activations the CK codegen maps (`ACT_OP_MAP`), all but Relu2.
+CK_ACTIVATIONS = (
+    ActivationType.Silu,
+    ActivationType.Gelu,
+    ActivationType.Swiglu,
+    ActivationType.GeluTanh,
+)
+CK_ACTIVATION_KINDS = tuple(a.name.lower() for a in CK_ACTIVATIONS)
 SEPARATED = (GateMode.SEPARATED,)
 
 
@@ -150,7 +157,7 @@ def why_not(
     *,
     act_dtypes=None,
     act_dtype_arg=False,
-    activations=SILU_GELU,
+    activations=CK_ACTIVATIONS,
     gate_modes=SEPARATED,
     bias=False,
     act_params=False,
@@ -266,7 +273,7 @@ def key_args_supported(
     problem,
     archs,
     *,
-    activations=("silu", "gelu"),
+    activations=CK_ACTIVATION_KINDS,
     gate_modes=SEPARATED,
     act_params=False,
     bias=False,

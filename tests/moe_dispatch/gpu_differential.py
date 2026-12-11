@@ -93,6 +93,7 @@ _SWIGLU_0 = {"variant": "swiglu_limit_0"}
 # Gate-only Relu2, which the path does not run (#9185: legacy runs the fp8 calls with
 # `ck_moe_stage1` on gfx950 and raises for int8 or on another arch).
 _RELU2_LEGACY = {"g1u0": True, "legacy": "activation"}
+_SWIGLU_GELUTANH = ("Swiglu", "GeluTanh")
 _A8W8_PT_DEFAULT = (
     *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False) for m in (1, 16, 64, 256, 1024, 4096)),
     *((m, 4096, 384, 128, 8, "Gelu", False, "bf16", False) for m in (1, 32, 512)),
@@ -116,6 +117,10 @@ _A8W8_PT_DEFAULT = (
     *((m, 2048, 256, 64, 6, "Silu", False, "fp16", False, "i8") for m in (5, 200)),
     *((m, 7168, 256, 64, 8, "Silu", False, "bf16", True, "i8") for m in (512,)),
     *((m, 6144, 4096, 8, 2, "Silu", False, "bf16", False, "i8") for m in (512,)),
+    # Swiglu and GeluTanh: CK stage 1 (ASM for int8), the CK module of the activation.
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 1024)),
+    *((m, 2048, 256, 64, 6, "Swiglu", True, "fp16", False) for m in (200,)),
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False, "i8") for a in _SWIGLU_GELUTANH for m in (16, 512)),
     # NemotronH-120B-A12B-FP8's shape, fewer experts.
     *((m, 1024, 2688, 64, 22, "Relu2", False, "bf16", False, "fp8", _RELU2_LEGACY)
       for m in (1, 64, 512)),
@@ -139,6 +144,9 @@ _A16W16_DEFAULT = (
     # Shapes with shipped gfx950 cu256 rows (tuned CK there, default elsewhere).
     *((m, 6144, 512, 192, 8, "Silu", False, "bf16", False) for m in (1, 512, 2048)),
     *((m, 4096, 384, 128, 8, "Silu", False, "bf16", False) for m in (64, 1024)),
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 1024)),
+    *((m, 2048, 256, 64, 6, a, False, "fp16", False) for a in _SWIGLU_GELUTANH for m in (5, 200)),
+    *((m, 7168, 256, 64, 8, "Swiglu", True, "bf16", True) for m in (16,)),
 )  # fmt: skip
 
 # Variants that do not depend on the quant format (no static per-tensor scales).
@@ -192,6 +200,14 @@ _A8W8_PTOK_DEFAULT = (
     *((16, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"variant": v})
       for v in _GENERIC_VARIANTS),
     (300, 4096, 512, 64, 4, "Gelu", True, "bf16", False, "fp8", _SWIGLU_0),
+    # Swiglu and GeluTanh: no 1-stage kernel, so CK stage 1 (ASM for int8) at every
+    # token count; and the shape of the gfx942 cu80 MiniMax-M3 rows.
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 512)),
+    *((m, 6144, 384, 128, 4, "Swiglu", False, "bf16", False) for m in (16, 256)),
+    *((m, 4096, 512, 64, 4, "Swiglu", True, "bf16", False) for m in (8, 300)),
+    *((m, 7168, 256, 64, 8, "GeluTanh", False, "bf16", True) for m in (16,)),
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False, "i8") for a in _SWIGLU_GELUTANH for m in (16, 64)),
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False, "i4") for a in _SWIGLU_GELUTANH for m in (8, 512)),
 )  # fmt: skip
 
 # gfx950's default 1-stage ASM region is `token > 32` (bf16 output, no doweight_stage1,
@@ -243,6 +259,11 @@ _A8W8_BLOCKSCALE_DEFAULT = (
     # the FLAT kernels ignore (todo 5.25).
     *((m, 4096, 1024, 288, 8, "Silu", False, "bf16", False) for m in (4,)),
     *((m, 2048, 512, 512, 10, "Silu", False, "bf16", False) for m in (1,)),
+    # Swiglu and GeluTanh: no 1-stage kernel; the Swiglu module fails to build. At 1
+    # token CK split-K (ksplit 14), whose post-activation takes neither (both raise);
+    # at 16 the tiles fill the CUs (ksplit 0).
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 16, 512)),
+    *((m, 4096, 384, 128, 8, "Swiglu", True, "bf16", False) for m in (64,)),
 )  # fmt: skip
 
 # gfx950: shapes of each shipped cu256 row family, untuned shapes (the FlyDSL heuristic on
