@@ -68,15 +68,12 @@ skip_tests=(
     "op_tests/multigpu_tests/test_mori_all2all.py"
     # runs as its own CI step before this suite ("Mori smoke test" in aiter-test.yaml)
     "op_tests/multigpu_tests/test_mori_smoke.py"
-    # torchrun CLI test with a required --check {draft,tables} argument; run manually, e.g.
-    # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check draft
-    "op_tests/multigpu_tests/test_mega_moe_v41.py"
     # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
     "op_tests/multigpu_tests/bench_mega_moe_m31.py"
     "op_tests/multigpu_tests/test_fused_ar_rms.py"
     "op_tests/multigpu_tests/triton_test/test_reduce_scatter_all_gather.py"
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
-    "op_tests/multigpu_tests/flydsl_allreduce_bench.py"
+    "op_tests/multigpu_tests/flydsl_collectives_bench.py"
     "op_tests/multigpu_tests/bench_fused_ar_rms_gemma.py"
 )
 
@@ -223,10 +220,11 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_tp.py)
             {
-                echo "Running MegaMoE TP (MiniMax-M3, GLM-5) on 4, then 8 GPUs when supported"
+                echo "Running MegaMoE TP (MiniMax-M3) on 8 GPUs (4 when fewer) when supported"
             } | tee -a latest_test.log
-            # TP4: the big-M batches. TP8: the small-batch engine's ag_rs cases at 8 ranks
-            # (the fused tail after prepare() exists there only).
+            # One pass, both comm modes: a large batch in each comm format, few-token
+            # batches under CUDA graph replay and at m=0, the big-M kernel and the fused
+            # tail. The full sweep (--models m3 glm5, every case) runs by hand.
             test_cmd=(
                 timeout 60m
                 bash -c '
@@ -239,26 +237,24 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: requires 4 gfx950 GPUs, got $ngpu x $arch"
                         exit 0
                     fi
-                    torchrun --standalone --nproc_per_node=4 "$test_file" \
-                        --models m3 glm5 --tokens 256 512 1024 2048
-                    if [[ "$ngpu" -lt 8 ]]; then
-                        echo "Skipping the TP8 pass of $test_file: $ngpu GPUs"
-                        exit 0
-                    fi
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" \
-                        --models m3 glm5 --modes ag_rs --tokens 64 256 --routes random \
-                        --seeds 0
+                    tp=$(( ngpu >= 8 ? 8 : 4 ))
+                    exec torchrun --standalone --nproc_per_node="$tp" "$test_file" \
+                        --models m3 --tokens 2048 --routes random --seeds 0 \
+                        --cases "cuda graph" "m=0" "big-M" "fused tail"
                 '
                 _ "$file"
             )
             ;;
         op_tests/multigpu_tests/test_mega_moe_v2.py)
             {
-                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) on 8 GPUs when supported"
+                echo "Running MegaMoE V2 CI suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4 and draft) on 8 GPUs when supported"
             } | tee -a latest_test.log
-            # The staged, small-input and large-input routes as production builds
-            # them: accuracy against the fp32 reference and the staged route, layer
-            # rebinding, CUDA graph replay. Needs an 8-XCD gfx950 and mori.
+            # One process (--suite ci): the small- and large-input routes of each
+            # production instance once against the fp32 reference (plus a hot-expert
+            # small-input call mixing FP8 and BF16 combine rows), the staged route
+            # once, layer rebinding, CUDA graph replay, V4.1-Flash shared_in and the
+            # draft MoE's BF16 return. --suite routes / size are the full runs, by hand.
+            # Needs an 8-XCD gfx950 and mori.
             test_cmd=(
                 timeout 60m
                 bash -c '
@@ -275,11 +271,7 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: mori is not installed"
                         exit 0
                     fi
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
-                        --network v41_flash
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
-                        --network v41_flash --quant a4w4
+                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite ci
                 '
                 _ "$file"
             )
@@ -334,7 +326,7 @@ for file in "${sharded_files[@]}"; do
             } | tee -a latest_test.log
             test_cmd=(env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m python3 "$file")
             ;;
-        op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
+        op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_shared_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_f4gemm.py)

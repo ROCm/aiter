@@ -47,7 +47,7 @@ from flydsl.expr.typing import Int32, Int64, Stream, T
 
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.allreduce_policy import MAX_BLOCK
-from aiter.ops.flydsl.kernels.comm.quick_allreduce_codec import (
+from aiter.ops.flydsl.kernels.comm.shared_codec import (
     CODECS,
     SCALE_CODEC_TAG,
     SECTOR_I32,
@@ -407,6 +407,27 @@ def test_degenerate_groups_stay_finite(codec_name):
     assert bool(torch.isfinite(y.float()).all()), "codec produced NaN or Inf"
     zeros = y.reshape(-1, GROUP_ELEMS)[0::4]
     assert bool((zeros == 0).all()), "an all-zero group did not stay zero"
+
+
+@pytest.mark.parametrize("codec_name", CODEC_NAMES)
+def test_nan_does_not_zero_its_group(codec_name):
+    """A NaN in a group must not take the group's finite values with it.
+
+    The group extremum ignores NaN on both sides. Were the minimum to
+    propagate it, the extremum would be NaN, its scale the largest one, and
+    the other 15 values would come back as 0.
+    """
+    x = _payload(n_tiles=2, seed=47).reshape(-1, GROUP_ELEMS)
+    x[0::4, 0] = float("nan")
+    y = codec_roundtrip(x.reshape(-1), codec_name).reshape(-1, GROUP_ELEMS)
+    finite = x[0::4, 1:].float()
+    ext = _signed_extremum(finite).abs().unsqueeze(-1)
+    err = (y[0::4, 1:].float() - finite).abs()
+    bound = _err_bound(CODECS[codec_name].bias)
+    assert bool((err <= ext * bound).all()), (
+        f"finite values of a group with a NaN off by up to "
+        f"{float((err / ext).max()):.3f} of the extremum (bound {bound:.3f})"
+    )
 
 
 # fp16's largest finite value: the kernels saturate to it on load, so it is the

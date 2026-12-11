@@ -94,12 +94,13 @@ def _round_up_to_sector(n_i32: int) -> int:
 # Dequant bit-trick: code | 0x6400 then + (-(1024+bias)) as f16x2 reconstructs
 # (q - bias). fp16 with exponent field 1024.0 holds the integer in its low
 # mantissa bits, so this works for any field that fits below bit 10 -- 4 bits
-# with bias 8, 5 bits with bias 16, 6 bits with bias 32.
+# with bias 8, 5 bits with bias 16, 6 bits with bias 32, 8 bits with bias 128.
 _K_MASK_000F = 0x000F000F
 _K_HALF2_1024 = 0x64006400
 _K_HALF2_1032 = 0xE408E408  # -1032.0 fp16x2 = -(1024 + 8)
 _K_HALF2_1040 = 0xE410E410  # -1040.0 fp16x2 = -(1024 + 16)
 _K_HALF2_1056 = 0xE420E420  # -1056.0 fp16x2 = -(1024 + 32)
+_K_HALF2_1152 = 0xE480E480  # -1152.0 fp16x2 = -(1024 + 128)
 
 # Largest finite fp16. The encode scale is materialised as fp16, so anything
 # above this becomes Inf there; see _codec_quant.
@@ -421,7 +422,12 @@ def _shuffle_f16x2(vec, xor_off):
 
 
 def _pair_signed_ext_f16(atom):
-    """Signed extremum of 16 fp16 (this thread's 8 + xor-1 neighbor)."""
+    """Signed extremum of 16 fp16 (this thread's 8 + xor-1 neighbor).
+
+    Both ends ignore NaN, so a NaN costs only its own value: were one end to
+    propagate it, the extremum would be NaN and the group's finite values
+    would decode against the largest scale.
+    """
     p0, p1, p2, p3 = (
         _f16x2(atom[0]),
         _f16x2(atom[1]),
@@ -429,9 +435,9 @@ def _pair_signed_ext_f16(atom):
         _f16x2(atom[3]),
     )
     wmax = fx.maxnumf(fx.maxnumf(p0, p1), fx.maxnumf(p2, p3))
-    wmin = fx.min(fx.min(p0, p1), fx.min(p2, p3))
+    wmin = fx.minnumf(fx.minnumf(p0, p1), fx.minnumf(p2, p3))
     wmax = fx.maxnumf(wmax, _shuffle_f16x2(wmax, 1))
-    wmin = fx.min(wmin, _shuffle_f16x2(wmin, 1))
+    wmin = fx.minnumf(wmin, _shuffle_f16x2(wmin, 1))
     pk = (abs(wmax) > abs(wmin)).select(wmax, wmin)
     lo, hi = pk[0], pk[1]
     return fx.Float32((abs(lo) > abs(hi)).select(lo, hi))
@@ -572,6 +578,10 @@ def _compact_hi(packed_hi, lane, hi_bits):
     The xor-1 step is the same pairing :func:`_pair_signed_ext_f16` already
     uses for the group-16 extremum -- no second convention is introduced.
     """
+    if hi_bits == 4:
+        # One thread's eight 4-bit fields fill the i32 (INT8): the halves are
+        # already dense and nothing is shared.
+        return packed_hi
     n_lo = 4 * hi_bits
     mask_lo = (1 << n_lo) - 1
     c = (packed_hi & fx.Int32(mask_lo)) | (
@@ -596,6 +606,8 @@ def _compact_hi(packed_hi, lane, hi_bits):
 
 def _expand_hi(word, tid, hi_bits):
     """Inverse of :func:`_compact_hi`, for the calling thread's slice."""
+    if hi_bits == 4:
+        return word
     thread_bits = 8 * hi_bits
     share = 4 // hi_bits
     n_lo = 4 * hi_bits
@@ -693,6 +705,14 @@ def lamport_safe_plane_words(codec, words, tid):
       16), so the four threads' nibble words are 0. The quartet's leader moves
       its value 0 from code 16 to 15 (``q = -1``): one step of a scale that is
       0, or the INT5 floor ``2**-11`` when the extremum is below ``2**-16``.
+    * INT8 extra plane: the dword is this thread's eight high nibbles. All
+      ones means its eight values all sit at ``q >= +112`` against an extremum
+      of the other sign in its pair neighbour. Value 0 moves to code ``0xEF``
+      (``q = +111``), at most 16 steps, the same edit as INT5's leader (high
+      field bit 0 cleared, nibble set to 15). When the other seven low
+      nibbles are all 15 too, that edit makes the nibble plane all ones, and
+      the nibble-plane rule below steps value 0 once more, to ``0xEE``
+      (``q = +110``).
     * Nibble plane: all eight low nibbles 15 can happen, when this thread's
       eight values all sit at ``q = +7`` against an extremum of the other sign
       in its pair neighbour. Flip bit 0: one code step on value 0 of this
@@ -707,7 +727,7 @@ def lamport_safe_plane_words(codec, words, tid):
         return tuple((w == sentinel).select(fx.Int32(0x7FFF7FFF), w) for w in words)
     nib = words[0]
     rest = tuple(words[1:])
-    if codec.hi2_i32_off is not None and codec.hi_bits == 1:
+    if codec.hi2_i32_off is not None and codec.hi_bits in (1, 4):
         hi = words[1]
         hit = hi == sentinel
         leader, _ = hi_slot_of(tid, codec.hi_share)

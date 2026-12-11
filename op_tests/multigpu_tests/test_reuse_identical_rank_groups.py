@@ -122,12 +122,14 @@ class _StubCommunicator:
             self.pynccl_comm = reuse_from.pynccl_comm
             self.ca_comm = reuse_from.ca_comm
             self.qr_comm = reuse_from.qr_comm
+            self.rs_ag_comm = reuse_from.rs_ag_comm
         else:
-            # Sentinels for the per-group NCCL/CA/QR buffers; distinct ids
+            # Sentinels for the per-group NCCL/CA/QR/RS-AG buffers; distinct ids
             # counted == memory saved.
             self.pynccl_comm = object()
             self.ca_comm = object()
             self.qr_comm = object()
+            self.rs_ag_comm = object()
         self.destroyed = False
         type(self).instances.append(self)
 
@@ -410,7 +412,8 @@ def test_reuse_flag_disagreement_asserts():
 # *different* coordinator is still reducing over.
 # --------------------------------------------------------------------------- #
 class _RecordingComm:
-    """Stands in for qr_comm/ca_comm, counting close() so destroy can be graded."""
+    """Stands in for qr_comm/ca_comm/rs_ag_comm, counting close() so destroy can
+    be graded."""
 
     def __init__(self):
         self.closed = 0
@@ -422,7 +425,7 @@ class _RecordingComm:
 def _run_real_destroy(owns: bool):
     """Drive the real ``CudaCommunicator.destroy`` over recording comms.
 
-    ``__new__`` plus the four attributes destroy() touches, rather than a real
+    ``__new__`` plus the five attributes destroy() touches, rather than a real
     construction: the behaviour under test is the ownership branch, and building
     a genuine communicator would need a process group and two GPUs to reach it.
     """
@@ -432,36 +435,37 @@ def _run_real_destroy(owns: bool):
     comm.pynccl_comm = None
     comm.qr_comm = _RecordingComm()
     comm.ca_comm = _RecordingComm()
+    comm.rs_ag_comm = _RecordingComm()
     comm._owns_comms = owns
     comm._all2all_manager = None
 
-    qr, ca = comm.qr_comm, comm.ca_comm
+    qr, ca, rs_ag = comm.qr_comm, comm.ca_comm, comm.rs_ag_comm
     CudaCommunicator.destroy(comm)
-    return comm, qr, ca
+    return comm, qr, ca, rs_ag
 
 
 def test_destroy_closes_owned_allreduce_comms():
-    """An owning coordinator closes both slots, and closes them exactly once.
+    """An owning coordinator closes every slot, and closes each exactly once.
 
     Dropping the reference instead would defer the IPC teardown to garbage
-    collection, which can land after the process group is gone -- both slots can
+    collection, which can land after the process group is gone -- every slot can
     hold inboxes opened against every peer.
     """
-    comm, qr, ca = _run_real_destroy(owns=True)
-    assert (qr.closed, ca.closed) == (1, 1)
-    assert comm.qr_comm is None and comm.ca_comm is None
+    comm, qr, ca, rs_ag = _run_real_destroy(owns=True)
+    assert (qr.closed, ca.closed, rs_ag.closed) == (1, 1, 1)
+    assert comm.qr_comm is None and comm.ca_comm is None and comm.rs_ag_comm is None
 
 
 def test_destroy_leaves_borrowed_allreduce_comms_open():
     """A borrower drops its references without closing.
 
-    Under reuse the two coordinators share one pair of communicators, so closing
+    Under reuse the two coordinators share one set of communicators, so closing
     here would pull the inboxes out from under the group that built them.
     """
-    comm, qr, ca = _run_real_destroy(owns=False)
-    assert (qr.closed, ca.closed) == (0, 0)
+    comm, qr, ca, rs_ag = _run_real_destroy(owns=False)
+    assert (qr.closed, ca.closed, rs_ag.closed) == (0, 0, 0)
     # Still cleared: the borrower must not keep a live handle either.
-    assert comm.qr_comm is None and comm.ca_comm is None
+    assert comm.qr_comm is None and comm.ca_comm is None and comm.rs_ag_comm is None
 
 
 def test_destroy_is_idempotent():
@@ -470,9 +474,9 @@ def test_destroy_is_idempotent():
     second hipIpcCloseMemHandle over the same peers."""
     from aiter.dist.device_communicators.communicator_cuda import CudaCommunicator
 
-    comm, qr, ca = _run_real_destroy(owns=True)
+    comm, qr, ca, rs_ag = _run_real_destroy(owns=True)
     CudaCommunicator.destroy(comm)
-    assert (qr.closed, ca.closed) == (1, 1)
+    assert (qr.closed, ca.closed, rs_ag.closed) == (1, 1, 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -509,6 +513,7 @@ def _assert_shares(a, b):
     assert ca.pynccl_comm is cb.pynccl_comm
     assert ca.ca_comm is cb.ca_comm
     assert ca.qr_comm is cb.qr_comm
+    assert ca.rs_ag_comm is cb.rs_ag_comm
 
 
 def _gpu_worker(rank, world_size, port, topo, reuse):
@@ -553,6 +558,9 @@ def _gpu_worker(rank, world_size, port, topo, reuse):
         )
         assert ep.device_communicator.ca_comm is source.device_communicator.ca_comm
         assert ep.device_communicator.qr_comm is source.device_communicator.qr_comm
+        assert (
+            ep.device_communicator.rs_ag_comm is source.device_communicator.rs_ag_comm
+        )
         # Shared handles, single owner. Both slots can hold IPC inboxes opened
         # against every peer, so if the borrower also claimed ownership its
         # destroy() would close them while the source is still reducing.

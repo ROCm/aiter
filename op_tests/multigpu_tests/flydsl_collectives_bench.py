@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Shared timing and reporting for the FlyDSL all-reduce tests' ``bench`` scenario.
+"""Shared timing and reporting for the FlyDSL collective tests' ``bench`` scenario.
 
 ``test_flydsl_one_shot_allreduce.py`` and ``test_flydsl_quick_allreduce.py``
 each compare a FlyDSL kernel with the stock kernels production runs on the same
@@ -10,6 +10,10 @@ residual add + RMSNorm (``--operation ar_rmsnorm``). This module is how both of
 them time and report that comparison, so the two tests cannot drift apart on
 method. It also reads the candidate files (``load_candidates``) through which
 the tuning suite pins FlyDSL configurations.
+
+``test_flydsl_quick_rs_ag.py`` (reduce-scatter and all-gather) uses the same
+timing, grading and reporting functions, without the all-reduce-only options
+of ``add_bench_args``.
 
 The comparison is meant to be unbiased between the candidates. Every rule
 below removes a difference that is in the harness, not in the kernel:
@@ -62,6 +66,7 @@ consistent bias towards FlyDSL.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import statistics
@@ -148,6 +153,15 @@ def capture(thunk, inner: int = GRAPH_INNER) -> torch.cuda.CUDAGraph:
             thunk()
     torch.cuda.synchronize()
     return g
+
+
+def sqnr_db(out: torch.Tensor, ref: torch.Tensor) -> float:
+    """SQNR of *out* against *ref* in dB; ``inf`` where they are equal."""
+    ref = ref.float()
+    noise = (out.float() - ref).pow(2).sum()
+    if noise == 0:
+        return math.inf
+    return float(10 * torch.log10(ref.pow(2).sum() / noise))
 
 
 def graded_replay(g, out, group):
@@ -285,7 +299,7 @@ def select_world_sizes(
     return tps
 
 
-def add_bench_args(parser) -> None:
+def add_bench_args(parser, *, candidates: bool = True, baselines: bool = True) -> None:
     """The command-line options of the ``bench`` scenario."""
     parser.add_argument(
         "--scenario",
@@ -329,43 +343,50 @@ def add_bench_args(parser) -> None:
         default=None,
         help="bench: also write every row and column to PATH as CSV.",
     )
-    parser.add_argument(
-        "--candidates",
-        metavar="PATH",
-        default=None,
-        help="bench: also time the pinned FlyDSL configurations in this\n"
-        "candidate file (see load_candidates in flydsl_allreduce_bench.py),\n"
-        "next to the shipping engine, as columns named after each row.",
-    )
-    parser.add_argument(
-        "--candidate-set",
-        metavar="NAME",
-        default=None,
-        help="bench: only the --candidates rows tagged NAME in their sets\n"
-        "column. Default every row.",
-    )
-    parser.add_argument(
-        "--baselines",
-        choices=BASELINES,
-        default="all",
-        help="bench: which stock columns to time next to the FlyDSL engines.\n"
-        "all (default): every stock kernel and unfused path.\n"
-        "reference: only the stock kernel production dispatch.",
-    )
-    parser.add_argument(
-        "--list-candidates",
-        action="store_true",
-        help="Print every FlyDSL configuration this test can pin for\n"
-        "--operation (default ar) as a --candidates file (CSV) on stdout.\n",
-    )
+    if candidates:
+        parser.add_argument(
+            "--candidates",
+            metavar="PATH",
+            default=None,
+            help="bench: also time the pinned FlyDSL configurations in this\n"
+            "candidate file (see load_candidates in flydsl_collectives_bench.py),\n"
+            "next to the shipping engine, as columns named after each row.",
+        )
+        parser.add_argument(
+            "--candidate-set",
+            metavar="NAME",
+            default=None,
+            help="bench: only the --candidates rows tagged NAME in their sets\n"
+            "column. Default every row.",
+        )
+    if baselines:
+        parser.add_argument(
+            "--baselines",
+            choices=BASELINES,
+            default="all",
+            help="bench: which stock columns to time next to the FlyDSL engines.\n"
+            "all (default): every stock kernel and unfused path.\n"
+            "reference: only the stock kernel production dispatch.",
+        )
+    if candidates:
+        parser.add_argument(
+            "--list-candidates",
+            action="store_true",
+            help="Print every FlyDSL configuration this test can pin for\n"
+            "--operation (default ar) as a --candidates file (CSV) on stdout.\n",
+        )
 
 
 def check_bench_args(parser, args) -> None:
+    """Validate the options of ``add_bench_args``; the all-reduce-only ones
+    are absent from *args* when they were switched off there."""
+    candidates = getattr(args, "candidates", None)
+    candidate_set = getattr(args, "candidate_set", None)
     if args.reps < 1 or args.rounds < 1:
         parser.error("--reps and --rounds must be positive")
-    if args.list_candidates:
+    if getattr(args, "list_candidates", False):
         for flag, val in (
-            ("--candidates", args.candidates),
+            ("--candidates", candidates),
             ("--report", args.report),
             ("--csv", args.csv),
         ):
@@ -376,14 +397,14 @@ def check_bench_args(parser, args) -> None:
             ("--shape-csv", args.shape_csv),
             ("--report", args.report),
             ("--csv", args.csv),
-            ("--candidates", args.candidates),
-            ("--candidate-set", args.candidate_set),
+            ("--candidates", candidates),
+            ("--candidate-set", candidate_set),
         ):
             if val is not None:
                 parser.error(f"{flag} needs --scenario bench")
-    if args.candidate_set is not None and args.candidates is None:
+    if candidate_set is not None and candidates is None:
         parser.error("--candidate-set needs --candidates")
-    if args.baselines != "all" and args.scenario != "bench":
+    if getattr(args, "baselines", "all") != "all" and args.scenario != "bench":
         parser.error("--baselines needs --scenario bench")
     if args.shape_csv is not None:
         if args.mnk is not None:

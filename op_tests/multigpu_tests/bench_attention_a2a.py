@@ -780,7 +780,7 @@ def _resolve_inbox(mode, world_size):
     falls back to uncached as in the op. The link is only reported, as
     "unknown" when it cannot be detected.
     """
-    from aiter.ops.flydsl.allreduce_policy import detect_link
+    from aiter.ops.flydsl.collectives_shared_policy import detect_link
     from aiter.ops.flydsl.comm_collectives_host_shared import resolve_inbox_flags
 
     try:

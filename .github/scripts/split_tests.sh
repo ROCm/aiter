@@ -64,7 +64,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/tuning_tests/test_mixed_mxfp_tuning.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_allreduce_policy.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_allreduce_rank_agreement.py" \
-                "$TEST_DIR/flydsl_tests/test_flydsl_quick_allreduce_codec.py" \
+                "$TEST_DIR/flydsl_tests/test_flydsl_shared_codec.py" \
                 "$TEST_DIR/flydsl_tests/test_gemm2_valid_token_count.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_gemm_a16w16_ring.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py" \
@@ -78,6 +78,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "tests/test_mega_moe_gfx950_route_plan.py" \
                 "tests/test_flydsl_aot_cache.py" \
                 "tests/test_flydsl_aot_launch.py" \
+                "tests/test_mori_sdma_bitcode.py" \
                 "tests/test_ar_rmsnorm_routing.py" \
                 "tests/test_flydsl_pull_mxfp8_ready.py"
             # aiter.moev2's regression suite: legacy against v2 on simulated arches,
