@@ -75,9 +75,9 @@ def arena_regions(*, world, max_tokens, hidden, topk, experts_per_rank, m_rows, 
         ("comb", max_tokens * topk * hidden * 2),
         ("barrier", world * 8),  # the last phase each peer pushed here
         ("ready", world * 8),  # the last phase each peer's GEMM2 finished at
-        # [phase parity][source rank][global expert] int64 phase << 32 | route count
-        # (naive_moe_plan)
-        ("hist", 2 * world * world * experts_per_rank * 8),
+        # [phase parity][source rank][global expert, rounded up to whole waves]
+        # int32 phase tag << 16 | route count (naive_moe_plan)
+        ("hist", 2 * world * ceildiv(world * experts_per_rank, WAVE) * WAVE * 4),
         # GEMM1's A, written by the source ranks (naive_moe_plan.send): fp4 rows
         # grouped by expert, their e8m0 rows, GEMM2's row map (TDM row of the
         # route's comb slot, fp32 weight bits), and [GEMM1 tile][source rank]

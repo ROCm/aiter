@@ -4,9 +4,9 @@
 No mori: NaiveMegaMoE moves the tokens over its own cco arena, and one layer is
 (step 4.4)
 
-    sender quant (dynamic_per_group_scaled_quant, production's) -> plan
-    (naive_moe_plan: every rank's route counts, so this rank knows the row of
-    each of its routes on its expert's rank; also the layer barrier) -> GEMM1,
+    plan (naive_moe_plan: every rank's route counts, so this rank knows the row
+    of each of its routes on its expert's rank; also the layer barrier; its
+    other workgroups quantize the tokens, production's sender quant) -> GEMM1,
     one kernel: its first SendCfg.producers workgroups send (each route's fp4 /
     e8m0 row straight into that row of GEMM1's A there, its row-map entry, one
     flag per piece; pieces in the order the receivers start their tiles), its
@@ -63,7 +63,6 @@ from aiter.ops.flydsl.kernels.mega_moe_gfx1250.arena import (
     _cco_alloc_bytes,
 )
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import _from_gpu_ptr
-from aiter.ops.quant import dynamic_per_group_scaled_quant
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from naive_grouped_gemm_mxfp4 import (
@@ -233,16 +232,17 @@ class SendCfg:
     NAIVE_PRODUCERS      GEMM1's producer workgroups (default 64, production's
                          S1F_PRODUCERS; a multiple of 8, so every tile keeps
                          its id % 8, its XCD); 0: step 4.3's send kernel before GEMM1
-    NAIVE_SHARED_FIRST   1 (default): every rank lays out its last expert, the
-                         fused shared one, first (plan rot 1), so its tiles,
-                         which only need this rank's rows, start first
+    NAIVE_SHARED_FIRST   1 (default): the pieces of every rank's last expert,
+                         the fused shared one, go first and GEMM1 starts at its
+                         tiles (they only need this rank's rows); the layout
+                         stays (production S1F's shared-first order)
     NAIVE_INTERLEAVE     1 (default): pieces in (position, receiver) order, the
                          order the receivers' GEMM1s start their tiles in
     NAIVE_WAIT_TRAP      > 0 (debug): a GEMM1 flag wait traps after that many polls
     """
 
     producers: int = 64
-    rot: int = 1
+    shared_first: bool = True
     interleave: bool = True
     wait_max_iters: int = 0
 
@@ -254,14 +254,14 @@ class SendCfg:
         env = os.environ.get
         return cls(
             producers=int(env("NAIVE_PRODUCERS", "64")),
-            rot=int(env("NAIVE_SHARED_FIRST", "1") != "0"),
+            shared_first=env("NAIVE_SHARED_FIRST", "1") != "0",
             interleave=env("NAIVE_INTERLEAVE", "1") != "0",
             wait_max_iters=int(env("NAIVE_WAIT_TRAP", "0")),
         )
 
     def __str__(self):
         how = f"producers {self.producers}" if self.producers else "send kernel"
-        return f"{how}, shared first {self.rot}, interleave {int(self.interleave)}"
+        return f"{how}, shared first {int(self.shared_first)}, interleave {int(self.interleave)}"
 
 
 def _expert_rows(geometry):
@@ -381,15 +381,11 @@ class NaiveMegaMoE(MegaMoEGfx1250):
             raise ValueError(f"topk_ids / topk_weights must be [{tokens}, {g.topk}]")
         exp = dict(max_tokens=g.max_tokens_per_rank, experts_per_rank=g.experts_per_rank)
 
-        dynamic_per_group_scaled_quant(
-            self._x[:tokens].view(dtypes.fp4x2), hidden_states,
-            self._x_scale[:tokens].view(dtypes.fp8_e8m0), 32, shuffle_scale=False,
-        )  # fmt: skip
         t1, t2 = self.tiles
         cfg = self.send_cfg
-        plan(self.peers, self.layout, self._phase, topk_ids, self._plan, rank=rank,
-             align=self.align, tile_m=t1.tile_m, rot=cfg.rot, interleave=cfg.interleave,
-             **exp)  # fmt: skip
+        plan(self.peers, self.layout, self._phase, hidden_states, self._x, self._x_scale,
+             topk_ids, self._plan, rank=rank, align=self.align, tile_m=t1.tile_m,
+             shared_first=cfg.shared_first, interleave=cfg.interleave, **exp)  # fmt: skip
         produce = None
         if self._producer is None:
             send(self.peers, self.layout, self._phase, self._x, self._x_scale, topk_weights,
@@ -399,17 +395,14 @@ class NaiveMegaMoE(MegaMoEGfx1250):
                 self.peers, self._phase, self._x, self._x_scale, topk_weights, self._plan,
                 self.comb, rank=rank,
             ))  # fmt: skip
-        # psum lists the experts by position: position q is local expert q - rot.
-        shift = (g.experts_per_rank - cfg.rot) % g.experts_per_rank
         a2, a2_scale = naive_grouped_gemm_mxfp4(
             self._a, self._a_scale, w1, w1_scale, self._plan.psum, **t1.kwargs(),
             silu_mxfp4=True, wait=(self._flags, self._plan.src_mask, self._phase),
-            produce=produce, expert_shift=shift, wait_max_iters=cfg.wait_max_iters,
+            produce=produce, last_first=cfg.shared_first, wait_max_iters=cfg.wait_max_iters,
         )  # fmt: skip
         naive_grouped_gemm_mxfp4(
             a2, a2_scale, w2, w2_scale, self._plan.psum, **t2.kwargs(),
             scatter=(self._row_map, self.comb.base, self.comb.stride, self.comb.rows),
-            expert_shift=shift,
         )  # fmt: skip
         return combine(
             self.peers, self.layout, self._phase, topk_ids, self._out, rank=rank, **exp

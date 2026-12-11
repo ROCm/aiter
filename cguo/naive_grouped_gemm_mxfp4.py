@@ -120,7 +120,7 @@ def _wait_flag(addr, want, *, max_iters=0):
 @functools.cache
 def build_naive_grouped_gemm(
     *, N, K, n_experts, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, a_is_fp4,
-    silu_mxfp4=False, scatter_stride=None, wait_world=0, producer=None, expert_shift=0,
+    silu_mxfp4=False, scatter_stride=None, wait_world=0, producer=None, last_first=False,
     wait_max_iters=0,
 ):  # fmt: skip
     """Return the ``@flyc.jit`` launcher for one compile-time configuration.
@@ -133,7 +133,7 @@ def build_naive_grouped_gemm(
     the flags of its source ranks (naive MegaMoE step 4, see the wrapper's wait).
     ``producer`` (naive_moe_plan.Producer): its fn runs in the first
     producer.blocks workgroups (naive MegaMoE step 4.4, see the wrapper's produce).
-    ``expert_shift``: see the wrapper. ``wait_max_iters`` > 0 (debug): a flag
+    ``last_first``: see the wrapper. ``wait_max_iters`` > 0 (debug): a flag
     wait traps after that many polls.
     """
     assert tile_k % WMMA_K == 0, f"tile_k={tile_k} must be a multiple of {WMMA_K}"
@@ -232,8 +232,8 @@ def build_naive_grouped_gemm(
     epi += f"_scatter{scatter_stride}" if SCATTER else ""
     epi += f"_wait{wait_world}" if wait_world else ""
     epi += f"_prod{P_BLOCKS}x{PROD_WAVES}" if producer else ""
-    epi += f"_shift{expert_shift}" if expert_shift else ""
-    assert 0 <= expert_shift < n_experts
+    epi += "_lastfirst" if last_first else ""
+    assert not last_first or n_experts >= 2
     name = (
         f"naive_grouped_gemm_tdm_{fmt}_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
         f"_b{NB}_N{N}_K{K}_E{n_experts}{epi}"
@@ -283,6 +283,17 @@ def build_naive_grouped_gemm(
         rest = m_tiles - group * GROUP_M  # the last group may hold fewer M tiles
         group_tiles = (rest < GROUP_M).select(rest, GROUP_M)
         m_tile = group * GROUP_M + in_group % group_tiles
+        psum_t = ptr_buf_tensor(psum, fx.Int32)
+        if const_expr(last_first):
+            # The live tiles [0, live) start at the last expert's first one, sh:
+            # sh, .., live - 1, 0, .., sh - 1 (production S1F's shared-first
+            # queue rotation; experts start on tile boundaries, so sh is the end
+            # of the expert before, rounded up).
+            live = (psum_t[n_experts - 1] + (tile_m - 1)) // tile_m
+            sh = (psum_t[n_experts - 2] + (tile_m - 1)) // tile_m
+            rot = m_tile + sh
+            rot = (rot >= live).select(rot - live, rot)
+            m_tile = (m_tile < live).select(rot, m_tile)
         blk_m = m_tile * tile_m
         blk_n = (in_group // group_tiles) * tile_n
 
@@ -290,7 +301,6 @@ def build_naive_grouped_gemm(
         # Experts start on tile_m boundaries, so the owner is the number of
         # experts that end at or before blk_m. Each lane counts a strided slice
         # of psum, then the wave sums the counts.
-        psum_t = ptr_buf_tensor(psum, fx.Int32)
         hits = fx.Int32(0)
         for i in range_constexpr(ceildiv(n_experts, WAVE)):
             e = lane + i * WAVE
@@ -349,14 +359,8 @@ def build_naive_grouped_gemm(
             return lambda kt, stage: fx.copy(atom, g_part[None, kt], s_part[None, stage])
 
         m_row0 = fx.Int64(blk_m)
-        # psum is in position order; position e computes with expert
-        # (e + expert_shift) % n_experts's weights.
-        w_expert = expert
-        if const_expr(expert_shift):
-            w_expert = expert + expert_shift
-            w_expert = (w_expert >= n_experts).select(w_expert - n_experts, w_expert)
-        w_grp0 = fx.Int64(w_expert) * (N // 16) + fx.Int64(blk_n // 16)  # 16-row groups
-        ws_grp0 = fx.Int64(w_expert) * (N // 32) + fx.Int64(blk_n // 32)  # 32-row groups
+        w_grp0 = fx.Int64(expert) * (N // 16) + fx.Int64(blk_n // 16)  # 16-row groups
+        ws_grp0 = fx.Int64(expert) * (N // 32) + fx.Int64(blk_n // 32)  # 32-row groups
         tdm_loads = [
             tdm_k_tile(a, m_row0, tile_m, A_ROW_BYTES, A_TILE_BYTES, A_LDS, A_LDS_PITCH),
             tdm_k_tile(w, w_grp0, tile_n // 16, WG_ROW_BYTES, WG_TILE_BYTES, W_LDS),
@@ -730,7 +734,7 @@ def naive_grouped_gemm_mxfp4(
     scatter=None,
     wait=None,
     produce=None,
-    expert_shift=0,
+    last_first=False,
     wait_max_iters=0,
 ):
     """Grouped MXFP4 GEMM on the contiguous-M routed layout.
@@ -764,10 +768,10 @@ def naive_grouped_gemm_mxfp4(
              runs naive_moe_plan's producer (naive_moe_plan.producer) in its first
              workgroups, with args from naive_moe_plan.producer_args; it writes
              the rows (and flags) that wait waits for.
-    expert_shift  psum lists the experts in a rotated order: entry e (rows
-             [starts[e], psum[e])) computes with w[(e + expert_shift) % E]
-             (naive MegaMoE: the plan puts the last expert, the fused shared
-             one, first with expert_shift = E - 1).
+    last_first  the M tiles run from the last expert's first tile on, then
+             wrap around to tile 0 (naive MegaMoE's GEMM1: the fused shared
+             expert, whose rows are all this rank's, first; production S1F's
+             shared-first order). Same output.
     wait_max_iters  > 0 (debug): a flag wait traps after that many polls.
 
     Returns ``out``, ``(out, out_scale)`` with silu_mxfp4, nothing with scatter.
@@ -836,7 +840,7 @@ def naive_grouped_gemm_mxfp4(
         scatter_stride=scatter_stride,
         wait_world=wait_world,
         producer=producer,
-        expert_shift=expert_shift,
+        last_first=bool(last_first),
         wait_max_iters=wait_max_iters if wait is not None else 0,
     )
     if scatter is None:

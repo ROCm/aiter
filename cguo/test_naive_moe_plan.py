@@ -1,5 +1,5 @@
-"""Correctness of the naive MegaMoE dispatch plan and send (naive_moe_plan) on
-one GPU.
+"""Correctness of the naive MegaMoE dispatch plan (with its quant) and send
+(naive_moe_plan) on one GPU.
 
     HIP_VISIBLE_DEVICES=0 python cguo/test_naive_moe_plan.py
 
@@ -8,18 +8,19 @@ the shared expert fused: 97 experts per rank, top-7) and the four plans run at
 once on four streams, each waiting for the others' counts (a missing one traps
 after max_iters polls instead of hanging). Against a torch reference of the
 layout in the module docstring, every rank's starts / psum, src_mask of its
-GEMM1 tiles, and its pieces: in slot order (or, interleaved, in (position,
-receiver) order), each inside one tile, and together every live route exactly
-once, at its rows. Every config runs with step 4.3's layout (rot 0, slot order)
-and step 4.4's (rot 1: each rank's last expert first; interleaved). Three calls with
+GEMM1 tiles, and its pieces: in (receiver, expert) order (or in step 4.4's:
+the shared expert first, (expert, receiver) interleaved), each inside one tile,
+and together every live route exactly once, at its rows. Every rank's x / x_scale
+must equal dynamic_per_group_scaled_quant's bit for bit (some groups all zero,
+some tiny, some huge). Every config runs with both orders. Three calls with
 different token counts (and some -1 ids) run back to back, so a count left in
 hist by the call before (either parity) would show.
 
-Send (after the plan of each call; with step 4.4's layout one run of a piece at
-a time, as GEMM1's producer): on every rank, each row a source sent to it
-must hold the source token's fp4 / e8m0 row, and its row_map entry the route's
-comb TDM row on the source and its weight; every piece's tile flag for its
-source must hold the phase.
+Send (after the plan of each call, from the plan's x / x_scale; with step 4.4's
+order one run of a piece at a time, as GEMM1's producer): on every rank, each
+row a source sent to it must hold the source token's fp4 / e8m0 row, and its
+row_map entry the route's comb TDM row on the source and its weight; every
+piece's tile flag for its source must hold the phase.
 """
 
 import argparse
@@ -32,27 +33,23 @@ import sys
 os.environ.setdefault("GPU_MAX_HW_QUEUES", "8")
 
 import torch  # noqa: E402
+from aiter import dtypes  # noqa: E402
+from aiter.ops.quant import dynamic_per_group_scaled_quant  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from naive_moe_p2p import arena_layout, comb_scatter, region  # noqa: E402
-from naive_moe_plan import plan, plan_buffers, send  # noqa: E402
+from naive_moe_plan import hist_lanes, plan, plan_buffers, send  # noqa: E402
 
 HIDDEN, EPR, TOPK, WORLD = 5120, 97, 7, 4
 EXPERTS = WORLD * EPR
 MAX_ITERS = 1 << 22  # polls before a missing count traps
 
 
-def slots(e, rot):
-    """Global expert ids -> slots p * EPR + (local + rot) % EPR (-1 stays -1)."""
-    local = e % EPR
-    return torch.where(e >= 0, e - local + (local + rot) % EPR, e)
-
-
-def reference(ids, align, rot):
-    """counts [WORLD, EXPERTS], start / total [EXPERTS] of the layout, by slot."""
+def reference(ids, align):
+    """counts [WORLD, EXPERTS], start / total [EXPERTS] of the layout."""
     counts = torch.zeros(WORLD, EXPERTS, dtype=torch.int64)
     for s, e in enumerate(ids):
-        e = slots(e.flatten().cpu().long(), rot)
+        e = e.flatten().cpu().long()
         counts[s] = torch.bincount(e[e >= 0], minlength=EXPERTS)
     total = counts.sum(0)
     padded = (total + align - 1) // align * align
@@ -63,8 +60,16 @@ def reference(ids, align, rot):
     return counts, start, total, padded
 
 
-def check(s, out, ids, counts, start, total, padded, tile_m, rot, interleave, errors):
-    e_flat = slots(ids.flatten().cpu().long(), rot)
+def piece_key(g, s, shared_first, interleave):
+    """The order rank s's pieces on global experts g come in (build_plan's)."""
+    p, q = g // EPR, g % EPR
+    if shared_first:
+        q = (q + 1) % EPR
+    return q * WORLD + (p - s) % WORLD if interleave else p * EPR + q
+
+
+def check(s, out, ids, counts, start, total, padded, tile_m, shared_first, interleave, errors):
+    e_flat = ids.flatten().cpu().long()
     before = counts[:s].sum(0)
     first = start + before
     mine = slice(s * EPR, (s + 1) * EPR)
@@ -85,18 +90,15 @@ def check(s, out, ids, counts, start, total, padded, tile_m, rot, interleave, er
                 row += c
             if int(mask[j]) != want:
                 errors.append(f"rank {s}: src_mask[{j}] {int(mask[j]):#x}, want {want:#x}")
-    # Pieces: slot order (interleave: (position, receiver from s on) order),
-    # inside a tile, every live route once at its rows.
+    # Pieces: in piece_key order, inside a tile, every live route once at its rows.
     n = int(out.n_pieces.item())
     pcs = out.pieces[:n].cpu().long()
     send = out.send_list.cpu().long()
     live = int((e_flat >= 0).sum())
-    key = pcs[:, 0]
-    if interleave:
-        key = (pcs[:, 0] % EPR) * WORLD + (pcs[:, 0] // EPR - s) % WORLD
+    key = piece_key(pcs[:, 0], s, shared_first, interleave)
     key = key * (1 << 32) + pcs[:, 1]  # an expert's pieces: by first row
     if n and not bool((key[1:] > key[:-1]).all()):
-        errors.append(f"rank {s}: pieces out of {'(position, receiver)' if interleave else 'slot'} order")
+        errors.append(f"rank {s}: pieces out of order")
     dest = torch.full((e_flat.numel(),), -1, dtype=torch.int64)
     used = torch.zeros(live, dtype=torch.int64)
     for g, r0, rows, off in pcs.tolist():
@@ -148,7 +150,30 @@ def check_send(s, dest, pcs, ids, x, xs, w, arenas, lay, cs, m_rows, tile_m, pha
             errors.append(f"send {s} -> {p}: flags {torch.unique(flags[tiles, s]).tolist()}, want {phase}")
 
 
-def run_case(max_tokens, tile_m, align, live, rot, interleave, seed, iters):
+def hidden_states(n, dev):
+    """[n, HIDDEN] bf16 tokens, some 32-column groups all zero, tiny or huge."""
+    h = torch.randn(n, HIDDEN // 32, 32, device=dev) * 4
+    pick = torch.rand(n, HIDDEN // 32, 1, device=dev)
+    h = torch.where(pick < 0.02, 0.0, h)
+    h = torch.where((pick >= 0.02) & (pick < 0.04), h * 1e-30, h)
+    h = torch.where((pick >= 0.04) & (pick < 0.06), h * 1e30, h)
+    return h.reshape(n, HIDDEN).to(torch.bfloat16).contiguous()
+
+
+def check_quant(s, h, x, xs, errors):
+    """Rank s's plan quantized h [n, HIDDEN] into x / xs as the HIP quant does."""
+    n = h.shape[0]
+    want = torch.empty(n, HIDDEN // 2, dtype=torch.uint8, device=h.device)
+    want_s = torch.empty(n, HIDDEN // 32, dtype=torch.uint8, device=h.device)
+    dynamic_per_group_scaled_quant(want.view(dtypes.fp4x2), h, want_s.view(dtypes.fp8_e8m0), 32,
+                                   shuffle_scale=False)  # fmt: skip
+    if not torch.equal(xs[:n], want_s):
+        errors.append(f"rank {s}: x_scale, {int((xs[:n] != want_s).sum())} bytes differ")
+    if not torch.equal(x[:n], want):
+        errors.append(f"rank {s}: x, {int((x[:n] != want).sum())} bytes differ")
+
+
+def run_case(max_tokens, tile_m, align, live, shared_first, interleave, seed, iters):
     torch.manual_seed(seed)
     dev = torch.device("cuda")
     m_rows = (WORLD * max_tokens * TOPK + EPR * align + align - 1) // align * align
@@ -163,47 +188,55 @@ def run_case(max_tokens, tile_m, align, live, rot, interleave, seed, iters):
     outs = [plan_buffers(world=WORLD, max_tokens=max_tokens, topk=TOPK, experts_per_rank=EPR,
                          tile_m=tile_m, m_rows=m_rows, device=dev) for _ in range(WORLD)]  # fmt: skip
     streams = [torch.cuda.Stream() for _ in range(WORLD)]
-    kw = dict(max_tokens=max_tokens, experts_per_rank=EPR, align=align, tile_m=tile_m, rot=rot,
-              interleave=interleave, max_iters=MAX_ITERS)
+    kw = dict(max_tokens=max_tokens, experts_per_rank=EPR, align=align, tile_m=tile_m,
+              shared_first=shared_first, interleave=interleave, max_iters=MAX_ITERS)
+    xq = [(torch.empty(max_tokens, HIDDEN // 2, dtype=torch.uint8, device=dev),
+           torch.empty(max_tokens, HIDDEN // 32, dtype=torch.uint8, device=dev))
+          for _ in range(WORLD)]  # fmt: skip
 
-    def launch(ids):
+    def launch(hs, ids):
         main = torch.cuda.current_stream()
         for s in range(WORLD):
             streams[s].wait_stream(main)
             with torch.cuda.stream(streams[s]):
-                plan(peers, lay, phases[s], ids[s], outs[s], rank=s, **kw)
+                plan(peers, lay, phases[s], hs[s], *xq[s], ids[s], outs[s], rank=s, **kw)
         for s in range(WORLD):
             main.wait_stream(streams[s])
 
     errors = []
     for call, frac in enumerate((live, live / 2, live)):
-        ids = []
+        ids, hs = [], []
         for s in range(WORLD):
             n = max(1, min(max_tokens, int(max_tokens * frac) - s))  # ranks differ a little
             e = torch.rand(n, EXPERTS, device=dev).topk(TOPK, dim=-1).indices
             e[:, -1] = s * EPR + EPR - 1  # the token's own shared expert
             e[torch.rand(n, TOPK, device=dev) < 0.03] = -1  # dropped routes
             ids.append(e.to(torch.int32).contiguous())
+            hs.append(hidden_states(n, dev))
         for o in outs:  # stale outputs must not pass
             for t in o:
                 t.fill_(-7)
-        launch(ids)
+        for x, x_s in xq:
+            x.fill_(0x77)
+            x_s.fill_(0x77)
+        launch(hs, ids)
         torch.cuda.synchronize()
-        counts, start, total, padded = reference(ids, align, rot)
-        placed = [check(s, outs[s], ids[s], counts, start, total, padded, tile_m, rot, interleave, errors)
-                  for s in range(WORLD)]  # fmt: skip
+        counts, start, total, padded = reference(ids, align)
+        placed = []
+        for s in range(WORLD):
+            placed.append(check(s, outs[s], ids[s], counts, start, total, padded, tile_m,
+                                shared_first, interleave, errors))  # fmt: skip
+            check_quant(s, hs[s], *xq[s], errors)
         if errors:
             break
-        xs = [(torch.randint(0, 256, (max_tokens, HIDDEN // 2), dtype=torch.uint8, device=dev),
-               torch.randint(0, 256, (max_tokens, HIDDEN // 32), dtype=torch.uint8, device=dev),
-               torch.rand(ids[s].shape, device=dev)) for s in range(WORLD)]  # fmt: skip
+        xs = [(*xq[s], torch.rand(ids[s].shape, device=dev)) for s in range(WORLD)]
         main = torch.cuda.current_stream()
         for s in range(WORLD):
             streams[s].wait_stream(main)
             with torch.cuda.stream(streams[s]):
-                # step 4.4 (rot): one run in flight, as GEMM1's producer sends
+                # step 4.4's order: one run in flight, as GEMM1's producer sends
                 send(peers, lay, phases[s], *xs[s], outs[s], cs, rank=s, max_tokens=max_tokens,
-                     experts_per_rank=EPR, tile_m=tile_m, slots=1 if rot else None)  # fmt: skip
+                     experts_per_rank=EPR, tile_m=tile_m, slots=1 if shared_first else None)  # fmt: skip
         for s in range(WORLD):
             main.wait_stream(streams[s])
         torch.cuda.synchronize()
@@ -211,8 +244,9 @@ def run_case(max_tokens, tile_m, align, live, rot, interleave, seed, iters):
             check_send(s, *placed[s], ids[s], *xs[s], arenas, lay, cs, m_rows, tile_m, call + 2, errors)
             if int(phases[s].item()) != call + 2:
                 errors.append(f"call {call}: rank {s}'s phase {int(phases[s].item())}, want {call + 2}")
-            hist = region(arenas[s], lay, "hist", torch.int64, (2, WORLD, EXPERTS))[(call + 1) % 2]
-            if not bool(((hist >> 32) == call + 1).all()):
+            lanes = hist_lanes(WORLD, EPR)
+            hist = region(arenas[s], lay, "hist", torch.int32, (2, WORLD, lanes))[(call + 1) % 2]
+            if not bool(((hist >> 16) == call + 1).all()):
                 errors.append(f"call {call}: rank {s}'s hist tags")
         if errors:
             break
@@ -228,7 +262,7 @@ def run_case(max_tokens, tile_m, align, live, rot, interleave, seed, iters):
                 streams[s].wait_stream(main)
                 with torch.cuda.stream(streams[s]):
                     ev[s][0].record()
-                    plan(peers, lay, phases[s], ids[s], outs[s], rank=s, **kw)
+                    plan(peers, lay, phases[s], hs[s], *xq[s], ids[s], outs[s], rank=s, **kw)
                     ev[s][1].record()
             for s in range(WORLD):
                 main.wait_stream(streams[s])
@@ -249,13 +283,13 @@ def main():
         (64, 16, 16, 1.0),
         (1024, 64, 64, 0.8),
     ]
-    # (rot, interleave): step 4.3's layout and order, step 4.4's (shared expert first,
+    # (shared_first, interleave): step 4.3's order, step 4.4's (shared expert first,
     # pieces in the receivers' tile order)
-    cases = [c + o for c in cases for o in ((0, False), (1, True))]
+    cases = [c + o for c in cases for o in ((False, False), (True, True))]
     failed = 0
-    for i, (mt, tm, al, live, rot, il) in enumerate(cases):
-        errors, us = run_case(mt, tm, al, live, rot, il, seed=i, iters=args.iters)
-        tag = f"max_tokens={mt} tile_m={tm} align={al} live={live} rot={rot} interleave={int(il)}"
+    for i, (mt, tm, al, live, sf, il) in enumerate(cases):
+        errors, us = run_case(mt, tm, al, live, sf, il, seed=i, iters=args.iters)
+        tag = f"max_tokens={mt} tile_m={tm} align={al} live={live} shared_first={int(sf)} interleave={int(il)}"
         if errors:
             failed += 1
             print(f"FAIL {tag}")
