@@ -1,15 +1,11 @@
 {
  "gfx1201": {},
  "gfx942": {
-  "a16w4 | flydsl.gemm1 | no candidates": 32,
-  "a16w4 | flydsl.gemm2 | no candidates": 32,
-  "a16wi4 | flydsl.gemm1 | no candidates": 48,
-  "a16wi4 | flydsl.gemm2 | no candidates": 48,
+  "a16w4 | flydsl.gemm2 | not a candidate": 17,
   "a8w8_blockscale | impl.whole_graph | not a candidate": 4
  },
  "gfx942_cu80": {
-  "a16w4 | flydsl.gemm1 | no candidates": 32,
-  "a16w4 | flydsl.gemm2 | no candidates": 32,
+  "a16w4 | flydsl.gemm2 | not a candidate": 9,
   "a8w8_blockscale | impl.whole_graph | differs: block_m": 3,
   "a8w8_blockscale | impl.whole_graph | no candidates": 96,
   "a8w8_blockscale | impl.whole_graph | not a candidate": 52
