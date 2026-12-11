@@ -658,7 +658,9 @@ class AITER_CONFIG:
         if moe_table:
             # Flag normalization can reveal a collision between previously distinct
             # source keys. Keep those source rows available for explicit resolution.
-            previous_keys = numeric_keys.loc[duplicated_mask].drop_duplicates(subset=dedup_keys)
+            previous_keys = numeric_keys.loc[duplicated_mask].drop_duplicates(
+                subset=dedup_keys
+            )
             if comparable.loc[previous_keys.index].duplicated(subset=dedup_keys).any():
                 raise RuntimeError(
                     dup_header

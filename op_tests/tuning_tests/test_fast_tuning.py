@@ -305,7 +305,9 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                     self.assertEqual((hit["kernelName1"], tier), (name, key[2]))
             other.assign(token=32).to_csv(overlay, index=False)
             before = (base.read_bytes(), overlay.read_bytes())
-            with self.assertRaisesRegex(RuntimeError, "Equivalent boolean and numeric MoE flags"):
+            with self.assertRaisesRegex(
+                RuntimeError, "Equivalent boolean and numeric MoE flags"
+            ):
                 merge()
             self.assertEqual((base.read_bytes(), overlay.read_bytes()), before)
 
