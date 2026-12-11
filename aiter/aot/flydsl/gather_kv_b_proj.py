@@ -18,6 +18,13 @@ tensor, as ATOM passes it; a host scale is read with ``float()``, which a dry ru
 cannot do, and stays a JIT compile. Nothing is replayed for gfx1250-strict (MI450
 A0): its errata disable the FP8 16x16x128 WMMA both kernels are built on.
 
+No build runs this module: the first gfx1250 launch of a process does, for the
+device's CU count (``sources.WARM_UP_MODULES``), and the kernels land in
+FlyDSL's own cache, as the op has no AOT cache. That replay
+(``--entries-only``) finds no AOT entry to tell row counts apart by, so it
+replays a BF16 job at the ends of its range only, which reach both multicast
+choices.
+
 Usage:
     python -m aiter.aot.flydsl.gather_kv_b_proj                # DEFAULT_SHAPES
     python -m aiter.aot.flydsl.gather_kv_b_proj --heads 16     # ad hoc head count
@@ -53,14 +60,15 @@ def unsupported_reason(heads: int) -> str | None:
     return None
 
 
-def jobs_for_heads(heads: int) -> list[dict]:
-    """FP8 (head loop when the head count is even) and BF16 outputs."""
+def jobs_for_heads(heads: int, cu_num: int = _CU_NUM) -> list[dict]:
+    """FP8 (head loop when the head count is even) and BF16 outputs, for a
+    device with ``cu_num`` CUs."""
     jobs = []
     for out_fp8 in (True, False):
         job = {
             "kernel_name": f"gather_kv_b_proj_gfx1250_h{heads}",
             "gfx": AOT_ARCH_DEFAULT,
-            "cu_num": _CU_NUM,
+            "cu_num": cu_num,
             "heads": heads,
             "out_fp8": out_fp8,
             "m": _MAX_ROWS,
@@ -71,7 +79,9 @@ def jobs_for_heads(heads: int) -> list[dict]:
     return jobs
 
 
-def shape_jobs(shapes: dict[str, list] = DEFAULT_SHAPES) -> list[dict]:
+def shape_jobs(
+    shapes: dict[str, list] = DEFAULT_SHAPES, cu_num: int = _CU_NUM
+) -> list[dict]:
     jobs = []
     for model, entries in shapes.items():
         for heads in entries:
@@ -81,7 +91,7 @@ def shape_jobs(shapes: dict[str, list] = DEFAULT_SHAPES) -> list[dict]:
                     f"  [WARN] {model}: {heads} heads unsupported ({reason}), skipping"
                 )
                 continue
-            jobs.extend(jobs_for_heads(heads))
+            jobs.extend(jobs_for_heads(heads, cu_num))
     return dedupe_jobs(jobs)
 
 
@@ -138,15 +148,16 @@ def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list
     # fail_build_on_missing_target_feature). A0 falls back to the runtime JIT.
     if args is not None and is_strict_identity(getattr(args, "arch", None) or ""):
         return []
+    cu_num = _replay.job_cu_num(args, _CU_NUM)
     if args is None or not args.heads:
-        return shape_jobs()
+        return shape_jobs(cu_num=cu_num)
     jobs = []
     for heads in args.heads:
         reason = unsupported_reason(heads)
         if reason:
             print(f"Error: {heads} heads unsupported: {reason}")
             sys.exit(1)
-        jobs.extend(jobs_for_heads(heads))
+        jobs.extend(jobs_for_heads(heads, cu_num))
     return dedupe_jobs(jobs)
 
 

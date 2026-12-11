@@ -1786,6 +1786,8 @@ def test_warm_up_all_says_what_each_module_came_to(warm_up_env, monkeypatch, cap
     outcomes = aot_warm_up.warm_up_all()
     assert list(outcomes) == list(WARM_UP_MODULES)
     assert outcomes.pop("chunk_gdn_h") == aot_warm_up.NO_JOB  # no table here
+    # Its jobs are for gfx1250, and this device is a gfx950.
+    assert outcomes.pop("gather_kv_b_proj") == aot_warm_up.NO_JOB
     assert set(outcomes.values()) == {aot_warm_up.WARMED_UP}
     assert aot_warm_up.warm_up_all(["conv"]) == {"conv": aot_warm_up.WARMED_UP}
 
@@ -1817,6 +1819,60 @@ def test_the_unified_attention_launch_asks_for_its_warm_up_once(monkeypatch):
     kernels._kernel(8, 4)
     kernels._kernel(8, 4)
     assert kernels._warmed_up and asked == ["unified_attention"] * 2
+
+
+def test_the_gfx1250_gather_launch_asks_for_its_warm_up_once(monkeypatch):
+    from aiter.ops.flydsl import aot_warm_up
+    from aiter.ops.flydsl import gather_kv_b_proj_gfx1250 as op
+
+    asked, settled = [], [None, aot_warm_up.WARMED_UP]
+    monkeypatch.setattr(
+        aot_warm_up, "warm_up_module", lambda name: asked.append(name) or settled.pop(0)
+    )
+    launched = []
+
+    def run(launcher, *args, specialization_key):
+        launched.append((launcher, specialization_key))
+
+    fx_stub = SimpleNamespace(Stream=lambda stream: stream)
+    monkeypatch.setattr(
+        op, "_projection_runtime", lambda: ("tile", lambda t: t, fx_stub, run)
+    )
+    monkeypatch.setattr(op, "_head_loop_runtime", lambda: ("head_loop", lambda *a: 2))
+    monkeypatch.setattr(op, "_num_cus", lambda index: 256)
+    monkeypatch.setattr(op.torch.cuda, "current_stream", lambda device=None: None)
+    monkeypatch.delenv("AITER_GATHER_KVB_HEAD_LOOP", raising=False)
+    monkeypatch.setattr(op, "_warmed_up", False)
+    t = torch.zeros(1)
+
+    def launch(fp8: bool) -> None:
+        scales = {"k_out_scale": t, "v_out_scale": t} if fp8 else {}
+        op._run_projection(t, t, t, t, t, t, t, 96, 8, 1, **scales)
+
+    # Not settled (COMPILE_ONLY): the next launch asks again; then no more.
+    launch(True)
+    assert not op._warmed_up
+    launch(False)
+    launch(True)
+    assert op._warmed_up and asked == ["gather_kv_b_proj"] * 2
+    assert [launcher for launcher, _ in launched] == ["head_loop", "tile", "head_loop"]
+
+
+def test_the_gfx1250_gather_replay_makes_its_jobs_for_the_device():
+    from aiter.aot.flydsl import gather_kv_b_proj as module
+
+    def jobs(cu_num, arch=None):
+        args = SimpleNamespace(heads=[], arch=arch, cu_num=cu_num)
+        return module.collect_jobs([], args)
+
+    assert {job["cu_num"] for job in jobs(None)} == {256}
+    # A warm-up passes the device's --cu-num, and main() keeps only its jobs.
+    found = jobs(128)
+    assert found and {job["cu_num"] for job in found} == {128}
+    assert {job["heads"] for job in found} == {96, 48, 24, 12}
+    assert {job["out_fp8"] for job in found} == {True, False}
+    # gfx1250-strict disables the WMMA both kernels are built on.
+    assert jobs(128, arch="gfx1250-strict") == []
 
 
 def test_processes_that_start_together_run_one_warm_up(tmp_path):

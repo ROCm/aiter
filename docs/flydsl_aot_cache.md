@@ -188,8 +188,8 @@ the directory if it grows too big.
 
 **Warming an op up that no build prebuilds.** A build prebuilds the MoE and
 MegaMoE tables only (and the tuned GEMM tables if it is asked to, below). The
-planner, GDN, conv, FP8 attention, QKV front and unified attention replays
-run at first use instead
+planner, GDN, conv, FP8 attention, QKV front, unified attention and gfx1250
+MLA gather replays run at first use instead
 (`aiter/ops/flydsl/aot_warm_up.py`). They are listed in
 `aiter/aot/flydsl/sources.py` (`WARM_UP_MODULES`), each with the caches it
 fills, the tuned table it replays and the archs of its job list. The first
@@ -237,9 +237,10 @@ is built at its launch, as before. The serving process never enters
   cannot write the cache directory, which logs a warning naming the prebuild
   to run; a device whose CU count cannot be read; a module whose job list is
   for another arch (no replay is started).
-- **Unified attention** has no AOT cache: it asks at its first launch, and
-  its replay fills FlyDSL's own cache, where its stamp and lock are too
-  (`<FlyDSL cache>/aiter_warm_up/`). AOT mode `0` does not turn it off;
+- **Unified attention** and the **gfx1250 MLA gather** (`gather_kv_b_proj`)
+  have no AOT cache: each asks at its first launch, and its replay fills
+  FlyDSL's own cache, where its stamp and lock are too
+  (`<FlyDSL cache>/aiter_warm_up/`). AOT mode `0` does not turn them off;
   `FLYDSL_RUNTIME_ENABLE_CACHE=0`, which leaves nothing to keep, does.
 
 A server that must not stall on a first request calls

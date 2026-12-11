@@ -578,4 +578,5 @@ WARM_UP_MODULES = {
         "archs": ("gfx950",),
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
+    "gather_kv_b_proj": {"caches": (), "jit": True, "archs": ("gfx1250",)},
 }

@@ -38,6 +38,21 @@ def _head_loop_runtime():
     return launch_gather_kv_b_proj_hl_gfx1250, heads_per_group
 
 
+# Whether this process asked for the warm-up of these kernels (or needs none).
+_warmed_up = False
+
+
+def _warm_up() -> None:
+    """No build prebuilds these kernels, and they have no AOT cache: the first
+    launch of a process runs the replay that compiles them for every head count
+    of ``aiter.aot.flydsl.gather_kv_b_proj`` into FlyDSL's cache, so each launch
+    then only traces. Not settled under ``COMPILE_ONLY``: a later launch asks."""
+    global _warmed_up
+    from .aot_warm_up import warm_up_module
+
+    _warmed_up = warm_up_module("gather_kv_b_proj") is not None
+
+
 @functools.lru_cache(maxsize=16)
 def _num_cus(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
@@ -75,6 +90,8 @@ def _run_projection(
     v_out_scale: Tensor | None = None,
 ) -> None:
     """Launch the fixed-width indexed MLA WMMA kernel."""
+    if not _warmed_up:
+        _warm_up()
     launch_projection, ptr_arg, fx, run_compiled = _projection_runtime()
 
     scale_is_ptr = activation_scale.device.type != "cpu"

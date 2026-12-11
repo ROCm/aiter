@@ -6,7 +6,8 @@
 A build prebuilds the MoE and MegaMoE tables only. The replay modules of the
 ops without a tuned shape to warm up by (``WARM_UP_MODULES`` in
 ``aiter/aot/flydsl/sources.py``: the planner, GDN, conv, FP8 attention, QKV
-front and unified attention) run at first use instead: the first launch of a
+front, unified attention and the gfx1250 MLA gather) run at first use
+instead: the first launch of a
 process that finds no entry on disk for a cache one of them fills runs that
 module's replay for this GPU's arch
 and CU count, in a process of its own::
