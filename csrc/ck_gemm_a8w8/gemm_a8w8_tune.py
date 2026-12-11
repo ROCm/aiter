@@ -97,6 +97,10 @@ def generate_data(
     }
 
 
+# kernelId of the first FlyDSL candidate of a shape (aiter/ops/flydsl/gemm_a8w8_1wave.py)
+FLYDSL_KERNEL_ID_BASE = 100000
+
+
 def gemm_a8w8_ref(x, weight, x_scale, w_scale, dtype=dtypes.bf16, q_dtype_w=dtypes.fp8):
     return run_torch(x, weight, x_scale, w_scale, dtype=dtype, quant_dtype=q_dtype_w)
 
@@ -104,6 +108,29 @@ def gemm_a8w8_ref(x, weight, x_scale, w_scale, dtype=dtypes.bf16, q_dtype_w=dtyp
 def run_gemm_a8w8(x, weight, x_scale, w_scale, out, kernelId, splitK):
 
     aiter.gemm_a8w8_tune(x, weight, x_scale, w_scale, out, kernelId, splitK)
+    return out
+
+
+def flydsl_candidates(M, N, K, q_dtype_w):
+    """kernelNames of the gfx950 FlyDSL 1-wave tiles (row-major B) that take the shape."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.ops.flydsl import gemm_a8w8_1wave as flydsl_1wave
+
+    if not get_gfx_runtime().startswith("gfx950"):
+        return []
+    int8 = q_dtype_w == dtypes.i8
+    return [
+        flydsl_1wave.kernel_name(rt, ni, int8)
+        for rt, ni in flydsl_1wave.TILES
+        if flydsl_1wave.fits_shape(rt, ni, M, N, K)
+    ]
+
+
+def run_gemm_a8w8_flydsl(x, weight, x_scale, w_scale, out, kernel_name):
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_flydsl
+
+    if gemm_a8w8_flydsl(x, weight, x_scale, w_scale, out, kernel_name) is None:
+        raise ValueError(f"Unlaunchable A8W8 tune candidate: {kernel_name}")
     return out
 
 
@@ -131,7 +158,11 @@ class GemmA8W8Tuner(GemmCommonTuner):
         _op._GEMM_QUANT_TYPE_HAS_GFX.clear()
 
     def _setup_specific_arguments(self):
-        pass
+        self.parser.add_argument(
+            "--backends",
+            default="ck",
+            help="Comma-separated candidates: ck,flydsl (gfx950 1-wave tiles)",
+        )
 
     def calculate(self, results, bpes=(1, 1, 2)):
         return super().calculate(results, bpes=(1, 1, 2))
@@ -213,6 +244,9 @@ class GemmA8W8Tuner(GemmCommonTuner):
         gemm_keys = ["x", "weight", "x_scale", "w_scale", "out"]
         ref_keys = ["x", "weight", "x_scale", "w_scale"]
         seed = 0
+        backends = set(args.backends.split(","))
+        if not backends or not backends <= {"ck", "flydsl"}:
+            raise ValueError(f"Unknown --backends: {args.backends}")
 
         for i in range(len(untunedf)):
             M = untunedf.loc[i, "M"]
@@ -220,7 +254,7 @@ class GemmA8W8Tuner(GemmCommonTuner):
             K = untunedf.loc[i, "K"]
             q_dtype_w = untunedf.loc[i, "q_dtype_w"]
 
-            kernels_num = len(kernels_list)
+            kernels_num = len(kernels_list) if "ck" in backends else 0
             total_kernel_nums = 0
             info_keys = (gfx, cu_num, M, N, K, q_dtype_w)
 
@@ -263,6 +297,40 @@ class GemmA8W8Tuner(GemmCommonTuner):
                         )
                     )
                     total_kernel_nums = total_kernel_nums + 1
+
+            # A winning FlyDSL row is written with its kernelName; the CK
+            # choice it replaces goes to fallbackKernelName / fallbackSplitK
+            # by hand (README.md).
+            names = (
+                flydsl_candidates(int(M), int(N), int(K), eval(q_dtype_w))
+                if "flydsl" in backends
+                else ()
+            )
+            for candidate_id, name in enumerate(names):
+                info = (info_keys, FLYDSL_KERNEL_ID_BASE + candidate_id, 0, name)
+                task.append(
+                    (
+                        info,
+                        generate_data,
+                        (M, N, K, seed, dtypes.bf16, eval(q_dtype_w)),
+                        run_gemm_a8w8_flydsl,
+                        (gemm_keys, name),
+                        {
+                            "num_warmup": args.warmup,
+                            "num_iters": args.iters,
+                        },
+                        gemm_a8w8_ref,
+                        (ref_keys, dtypes.bf16, eval(q_dtype_w)),
+                        {},
+                        None,
+                        1e-2,
+                        1e-2,
+                        None,
+                        None,
+                        ("out",),
+                    )
+                )
+                total_kernel_nums = total_kernel_nums + 1
 
             tasks_data.append((total_kernel_nums, ()))
 

@@ -566,9 +566,15 @@ def _replay_batch(
             if low_m is not None and low_m < job["m"]:
                 probes += _entries_below(module, job, low_m)[0]
             continue
-        result, high = replay_job(module, job)
-        result["row"] = True
-        results.append(result)
+        # A job its module cut out of a row's range, below the row's own size
+        # (``inside_row``), is a size inside that range: a probe.
+        inside = bool(job.get("inside_row"))
+        result, high = replay_job(module, job, probe=inside)
+        if inside:
+            probes.append(result)
+        else:
+            result["row"] = True
+            results.append(result)
         if low_m is None or low_m >= job["m"] or high is None:
             continue
         if entries_only:
@@ -597,7 +603,9 @@ def _replay_batch(
 def _kind(job: dict) -> str:
     """What a job replays besides its size: rows of one kind are one shape
     under one kernelName, and mostly request the same kernels."""
-    cells = {k: v for k, v in job.items() if k not in ("m", "m_low", "tuned")}
+    cells = {
+        k: v for k, v in job.items() if k not in ("m", "m_low", "tuned", "inside_row")
+    }
     return repr(sorted(cells.items()))
 
 
@@ -671,8 +679,12 @@ def replay_arch(
     )
     results, probes = [], []
     for batch, outcome in zip(batches, outcomes):
-        # A worker that died takes its whole batch with it.
-        results += outcome.get("results") or [{"compile_time": None}] * len(batch)
+        # A worker that died takes its whole batch with it. A batch of sizes
+        # inside rows' ranges only has probes and no result of its own.
+        if "results" in outcome:
+            results += outcome["results"]
+        else:
+            results += [{"compile_time": None}] * len(batch)
         probes += outcome.get("probes") or []
     failed = sum(1 for r in results if r["compile_time"] is None)
     # Grouped by reason, the sizes it quotes masked.

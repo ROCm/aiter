@@ -41,10 +41,12 @@ class TestFlydslA8w8BpreshuffleCandidates(unittest.TestCase):
 
         self.assertEqual(
             [pipeline.name for pipeline in PIPELINES],
-            ["preshuffle", "8wave", "int8_4wave"],
+            ["preshuffle", "8wave", "int8_4wave", "1wave"],
         )
         ids = [set(pipeline.kernels_list) for pipeline in PIPELINES]
-        self.assertFalse(ids[0] & ids[1] or ids[0] & ids[2] or ids[1] & ids[2])
+        for i, first in enumerate(ids):
+            for second in ids[i + 1 :]:
+                self.assertFalse(first & second)
 
     def test_generic_int8_candidates_are_named_for_replay(self):
         from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (

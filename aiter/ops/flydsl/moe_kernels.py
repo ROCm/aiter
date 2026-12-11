@@ -19,6 +19,34 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 
 _KERNEL_PARAMS: dict[str, dict] = {}
 
+_ON_GFX950: bool | None = None
+
+
+def _outside_torch_function_modes_on_gfx950(stage):
+    """Run a stage launch outside torch-function modes on gfx950.
+
+    ``torch.set_default_device`` (ATOM's ModelRunner, the MoE tuner) installs
+    one, and every tensor attribute read then passes its Python hook: about
+    0.6 us each on MI355X, about 50 reads in the two stages of a call. The
+    stages allocate every tensor on an explicit device, so the mode changes
+    nothing else there.
+    """
+
+    @functools.wraps(stage)
+    def run(*args, **kwargs):
+        global _ON_GFX950
+        if _ON_GFX950 is None:
+            from aiter.jit.utils.chip_info import get_gfx_runtime
+
+            _ON_GFX950 = get_gfx_runtime() == "gfx950"
+        if not _ON_GFX950:
+            return stage(*args, **kwargs)
+        with torch._C.DisableTorchFunction():
+            return stage(*args, **kwargs)
+
+    return run
+
+
 # HIP limits grid.y/grid.z to 65535.
 _HIP_MAX_GRID_DIM_Y = 65535
 
@@ -1769,6 +1797,7 @@ def flydsl_silu_and_mul_interleaved(
 # Public API
 
 
+@_outside_torch_function_modes_on_gfx950
 def _flydsl_moe_stage1_impl(
     a: torch.Tensor,
     w1: torch.Tensor,
@@ -2451,6 +2480,7 @@ def flydsl_moe_stage1(
     )
 
 
+@_outside_torch_function_modes_on_gfx950
 def _flydsl_moe_stage2_impl(
     inter_states: torch.Tensor,
     w2: torch.Tensor,

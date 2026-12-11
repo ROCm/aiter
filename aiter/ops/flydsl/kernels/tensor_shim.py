@@ -308,6 +308,29 @@ def check_e8m0(
 _get_current_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
+# The current device's index without the torch.cuda wrapper (which checks on
+# every call that CUDA is initialized), for a process that has launched on
+# CUDA. Torch builds without the getter keep the public API.
+current_device_index = (
+    getattr(torch._C, "_cuda_getDevice", None) or torch.cuda.current_device
+)
+
+
+def env_membership(name: str):
+    """``(mapping, key)`` such that ``key in mapping`` is ``name in
+    os.environ`` at any later time, for a test on a launch path.
+
+    os.environ's own ``in`` encodes the name and raises and catches a KeyError
+    when it is unset (a third of a microsecond). CPython keeps the variables in
+    a dict that every os.environ update writes: that dict and the name as it
+    is stored there, or os.environ itself where it has no such dict."""
+    data = getattr(os.environ, "_data", None)
+    encodekey = getattr(os.environ, "encodekey", None)
+    if type(data) is dict and encodekey is not None:
+        return data, encodekey(name)
+    return os.environ, name
+
+
 def current_raw_stream(device=None) -> int:
     """Handle of the current stream on ``device`` (default: the current device).
 

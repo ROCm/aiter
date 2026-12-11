@@ -130,7 +130,7 @@ _ROW_FIELDS = (
 _ROW_KEY = (
     "csv_path",
     *(f for f in _ROW_FIELDS if f != "gate_mode"),
-    "swiglu_limit",
+    "row_limit",
 )
 _SWIGLU_LIMIT_TAG = "swiglu_limit="
 # Jobs of one row share most of their kernels, so one worker replays them in
@@ -138,6 +138,10 @@ _SWIGLU_LIMIT_TAG = "swiglu_limit="
 _JOBS_PER_WORKER = 12
 _FP8 = ("float8_e4m3fn", "float8_e4m3fnuz")
 _FP4 = "float4_e2m1fn_x2"
+# The SiLU clamp serving passes to a per-token FP8 whole-graph row (the
+# DeepSeek-V4 routed experts, as mega_moe.SWIGLU_LIMIT). The limit is a
+# constant of the row's stage-1 kernels, so the clamped call is its own entry.
+WHOLE_GRAPH_SILU_LIMIT = 10.0
 
 
 def _int(value, default=0) -> int:
@@ -243,6 +247,19 @@ def _variants(row: dict) -> list[dict]:
             # A stage-2 bias rules out some stage-2 backends (Opus), and the
             # runtime then re-selects the whole config.
             biases += ["both", "stage1"]
+    # A per-token FP8 whole-graph row and a blockscale 1-wave stage 1 also
+    # serve the calls that clamp SiLU (fused_moe.get_2stage_cfgs keeps the row
+    # for them); the clamped stage 1 is its own kernel.
+    limits = [None]
+    if _name(row["act_type"]) == "Silu" and (
+        (
+            _name(row["kernelName1"]).startswith("impl__flydsl_gfx942__")
+            and _name(row["q_type"]) == "per_Token"
+            and _name(row["q_dtype_w"]) in _FP8
+        )
+        or _name(row["kernelName1"]).startswith("flydsl_moe1_blockscale_1w_")
+    ):
+        limits.append(WHOLE_GRAPH_SILU_LIMIT)
     betas = [(None, None)]
     if _name(row["act_type"]) == "Situv2":
         # Unset betas launch with the model defaults; plain SiTU (1.0) must be
@@ -257,12 +274,14 @@ def _variants(row: dict) -> list[dict]:
             "linear_beta": linear_beta,
             "local_tokens": local_tokens,
             "clamp_shared": clamp_shared,
+            "swiglu_limit": swiglu_limit,
         }
         for local_tokens in (False, True)
         for gate_mode in gate_modes
         for bias in biases
         for beta, linear_beta in betas
         for clamp_shared in clamps
+        for swiglu_limit in limits
     ]
 
 
@@ -297,13 +316,18 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
             shape = {field: (row.get(field) or "").strip() for field in _ROW_FIELDS}
             label = f"{shape['kernelName1'] or '-'} | {shape['kernelName2'] or '-'}"
             for index, variant in enumerate(_variants(shape)):
+                if swiglu_limit is not None:
+                    # The row's own limit is the only one its callers pass.
+                    if variant["swiglu_limit"] is not None:
+                        continue
+                    variant = {**variant, "swiglu_limit": swiglu_limit}
                 for m in _token_points(_int(shape["token"]), edges):
                     jobs.append(
                         {
                             **shape,
                             **variant,
                             "csv_path": csv_path,
-                            "swiglu_limit": swiglu_limit,
+                            "row_limit": swiglu_limit,
                             "m": m,
                             "primary": index == 0,
                             "kernel_name": label,
@@ -433,6 +457,16 @@ def _caller_inputs(job: dict) -> dict:
         else:
             w1_scale = empty(experts, 1, dtype=dtypes.fp32)
             w2_scale = empty(experts, 1, dtype=dtypes.fp32)
+    elif q_type == QuantType.per_1x128 and q_dtype_w == dtypes.fp8:
+        # FP8 blockscale: one fp32 scale per 128x128 weight block.
+        w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
+        w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
+        w1_scale = empty(
+            experts, (w1_rows // 128) * (model_dim // 128), 1, dtype=dtypes.fp32
+        )
+        w2_scale = empty(
+            experts, (model_dim // 128) * (inter_dim // 128), 1, dtype=dtypes.fp32
+        )
     elif (
         q_type == QuantType.No and q_dtype_a == dtypes.bf16 and q_dtype_w == dtypes.bf16
     ):
@@ -551,7 +585,7 @@ def _runtime_reads(job: dict):
         env_name = "AITER_CONFIG_GROUPED_FMOE"
     elif _int(job["shared_expert_id"], -1) >= 0:
         env_name = "AITER_CONFIG_FHMOE"
-    elif job.get("swiglu_limit") is not None:
+    elif job.get("row_limit") is not None:
         env_name = "AITER_CONFIG_FMOE_SWIGLU_LIMIT"
     else:
         env_name = "AITER_CONFIG_FMOE"

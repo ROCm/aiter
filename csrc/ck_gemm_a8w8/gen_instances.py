@@ -307,9 +307,26 @@ torch::Tensor
 
 def get_tune_dict(tune_dict_csv):
     if os.path.exists(tune_dict_csv):
-        return build_tune_dict(
-            pd.read_csv(tune_dict_csv), default_kernels_dict, kernels_list
-        )
+        df = pd.read_csv(tune_dict_csv)
+        # A FlyDSL row (kernelName flydsl_...) never enters the CK registry. It
+        # keeps the CK kernel it replaced in fallbackKernelName for the calls
+        # FlyDSL does not take: that kernel stays in the lookup at the row's
+        # shape; a row without one leaves the shape to the default kernels.
+        flydsl = df["kernelName"].astype(str).str.startswith("flydsl_")
+        if flydsl.any():
+            ids = {k.name: i for i, k in kernels_list.items()}
+            fallback = (
+                df["fallbackKernelName"].fillna("").astype(str)
+                if "fallbackKernelName" in df.columns
+                else pd.Series("", index=df.index)
+            )
+            df = df[~flydsl | (fallback != "")].copy()
+            rows = df["kernelName"].astype(str).str.startswith("flydsl_")
+            # an unknown name maps to an id the registry refuses
+            df.loc[rows, "kernelId"] = [
+                ids.get(name, -1) for name in fallback[df.index][rows]
+            ]
+        return build_tune_dict(df, default_kernels_dict, kernels_list)
     return default_kernels_dict
 
 

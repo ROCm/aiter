@@ -21,7 +21,7 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 from flydsl.utils import env
 
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep
 
 # RTA can be enabled if accuracy is acceptable. Simplified RTA may reverse NaNs although it should not
@@ -90,6 +90,12 @@ def _ptr(t):
     return flyc.from_c_void_p(_TORCH_TO_FX[t.dtype], t.data_ptr())
 
 
+def fp8_elem():
+    """FP8 element type of the arch the kernel is built for: its MFMA and conversions read FP8 bytes as E4M3FNUZ on
+    gfx942 and as OCP E4M3FN on gfx950."""
+    return fx.Float8E4M3FN if get_gfx() == "gfx950" else fx.Float8E4M3FNUZ
+
+
 # A Float32 pointer argument for a scale the kernel never reads.
 UNREAD_SCALE = flyc.from_c_void_p(fx.Float32, 0)
 
@@ -120,8 +126,9 @@ def launch_compiled(exe, stream, *args):
 
 
 def get_down_device_config():
-    if get_gfx_runtime() != "gfx942":
-        raise RuntimeError("specialized Down kernels require gfx942")
+    """(MI308 task topology, XCD count). MI300X and MI355X have 8 XCDs and take the generic task order."""
+    if get_gfx_runtime() not in ("gfx942", "gfx950"):
+        raise RuntimeError("specialized Down kernels require gfx942 or gfx950")
     is_mi308 = get_cu_num() == 80
     return is_mi308, 4 if is_mi308 else 8
 
@@ -541,6 +548,7 @@ class FlyObjCache:
         mfma_N = 16
         mfma_K = {
             fx.Float8E4M3FNUZ: 32,
+            fx.Float8E4M3FN: 32,
             fx.BFloat16: 16,
             fx.Float16: 16,
             fx.Float32: 4,

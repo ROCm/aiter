@@ -14,6 +14,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 from . import common as fxh
 from .common import (
     _f32_to_bf16,
+    fp8_elem,
     make_gemm_helpers,
     validate_gemm_options,
 )
@@ -166,7 +167,7 @@ def compile_moe_gemm1(
                 f"got BM={BLOCK_TILE_SIZE_M}, K={K}"
             )
         a_lds_size = BLOCK_TILE_SIZE_M * TILE_K
-        lds_elem = fx.Float8E4M3FNUZ if weight_dtype == "fp8" else fx.BFloat16
+        lds_elem = fp8_elem() if weight_dtype == "fp8" else fx.BFloat16
         # per_1x128 scale tables, filled once per workgroup: one row of per-token
         # activation factors per K block plus a last row, then gate and up
         # weight factors per K block. K blocks are split over 256 // BM threads
@@ -214,7 +215,7 @@ def compile_moe_gemm1(
     if weight_dtype == "bf16":
         weight_dtype = fx.BFloat16
     elif weight_dtype == "fp8":
-        weight_dtype = fx.Float8E4M3FNUZ
+        weight_dtype = fp8_elem()
 
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
         K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK

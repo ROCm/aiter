@@ -12,6 +12,7 @@ from flydsl.expr.typing import Vector as Vec
 from . import common as fxh
 from .common import (
     _f32_to_bf16,
+    fp8_elem,
     make_gemm_helpers,
     validate_gemm_options,
 )
@@ -162,7 +163,7 @@ def compile_moe_gemm2(
     if weight_dtype == "bf16":
         weight_dtype = fx.BFloat16
     elif weight_dtype == "fp8":
-        weight_dtype = fx.Float8E4M3FNUZ
+        weight_dtype = fp8_elem()
 
     # A 16-row block-scale Down with a long K whose workgroup owns at most
     # _K_OUTER_MAX_TILES 64-column tiles loops over K outside its columns and

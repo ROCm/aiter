@@ -114,6 +114,12 @@ _TILE_PRELOAD_TABLE = {
 
 _TILE_PRELOAD_DEFAULT = (0, 0)
 
+# Next-tile global loads issued ahead of the A LDS reads when a tile reads all
+# of them before its first MFMA (a_lds_preload). Measured on the 128x128x256
+# and 64x128x256 FP8 tiles at <= one workgroup per CU, 0-8 loads ahead: the
+# tile time has its minimum at 3 on both, below the table's 4 and 8.
+_A_LDS_PRELOAD_VMEM = 3
+
 
 def _get_preload(tile_m, tile_n, tile_k):
     """Look up (dsrd_preload, dvmem_preload) from the tile table."""
@@ -143,11 +149,17 @@ def compile_preshuffle_gemm(
     xcd_swizzle: int = 0,
     lds_stage: int = 2,
     split_k: int = 1,
+    a_lds_preload: bool = False,
 ):
     """Compile preshuffle GEMM (fp8/int8/fp16/bf16).
     Signature: fn(C, out, semaphore, A, B, scale_a, scale_b, bias, M, N, stream).
     For split_k > 1, C is an fp32 partial workspace and the last arriving split
     performs the reduction and final conversion inside the same kernel launch.
+    a_lds_preload (8-bit inputs on gfx950, with the scheduler): every A LDS
+    read of a tile is issued ahead of its first MFMA instead of the tile
+    table's count, behind _A_LDS_PRELOAD_VMEM of the next tile's global loads
+    instead of the table's. The launcher chooses it per call
+    (gemm_kernels.preshuffle_a_lds_preload_max_m).
     """
     if in_dtype not in ("fp8", "int8", "fp16", "bf16"):
         raise ValueError(f"in_dtype must be fp8/int8/fp16/bf16, got {in_dtype!r}")
@@ -197,6 +209,12 @@ def compile_preshuffle_gemm(
     gpu_arch = get_rocm_arch()
     is_gfx942 = str(gpu_arch).startswith("gfx942")
     is_gfx950 = str(gpu_arch).startswith("gfx950")
+    if a_lds_preload and not (is_8bit and is_gfx950 and enable_scheduler):
+        raise ValueError(
+            "a_lds_preload needs 8-bit inputs, gfx950 and enable_scheduler; "
+            f"got in_dtype={in_dtype!r}, arch={gpu_arch}, "
+            f"enable_scheduler={enable_scheduler}"
+        )
     use_mfma_scale_128 = is_fp8 and is_gfx950 and (tile_k % 128 == 0)
     use_mfma_k32 = is_f16_or_bf16 and is_gfx950
 
@@ -231,6 +249,9 @@ def compile_preshuffle_gemm(
     num_gmem_loads = num_a_loads + num_b_loads
     if is_8bit and is_gfx950:
         dsrd_preload, dvmem_preload = _get_preload(tile_m, tile_n, tile_k)
+        if a_lds_preload:
+            dsrd_preload = num_ds_load
+            dvmem_preload = _A_LDS_PRELOAD_VMEM
     else:
         dsrd_preload, dvmem_preload = (0, 0)
 

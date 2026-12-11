@@ -160,6 +160,7 @@ AOT_CACHES = {
         "sources": (
             "gemm_tune/flydsl_gemm_a8w8_blockscale_common.py",
             "kernels/gemm_a8w8_blockscale_8wave.py",
+            "kernels/gemm_a8w8_blockscale_1wave.py",
         ),
     },
     "gemm_a8w8_mxfp8_8wave": {
@@ -174,6 +175,12 @@ AOT_CACHES = {
             "kernels/gemm_a8w8_8wave.py",
             "kernels/mfma_preshuffle_pipeline.py",
         ),
+    },
+    "gemm_a8w8_1wave": {
+        "sources": ("kernels/gemm_a8w8_1wave.py",),
+    },
+    "gemm_a8w8_rowmajor_8wave": {
+        "sources": ("kernels/gemm_a8w8_rowmajor_8wave.py",),
     },
     "gemm_a8w8_int8_4wave": {
         "sources": (
@@ -287,6 +294,12 @@ AOT_CACHES = {
     "moe_gfx942_quant_per_tensor": {
         "sources": _GFX942_MOE,
         "env": _GFX942_MOE_ENV,
+    },
+    "moe_blockscale_1wave": {
+        "sources": (
+            "kernels/moe_blockscale_1wave.py",
+            "kernels/act.py",
+        ),
     },
     "moe_a16wmix_gemm1": {
         "sources": _A16WMIX_MOE,

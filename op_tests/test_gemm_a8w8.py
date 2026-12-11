@@ -172,6 +172,28 @@ def run_gemm_ck_bpreshuffle(x, weight, x_scale, w_scale, bias=None, dtype=dtypes
 
 
 @gemm_perftest
+def run_gemm_flydsl_bpreshuffle(
+    x, weightshuffle, x_scale, w_scale, kernel_name, dtype=dtypes.bf16
+):
+    out = torch.empty(x.shape[0], weightshuffle.shape[0], dtype=dtype, device=x.device)
+    return aiter.gemm_a8w8_bpreshuffle_flydsl(
+        x, weightshuffle, x_scale, w_scale, out, {"kernelName": kernel_name}
+    )
+
+
+@gemm_perftest
+def run_gemm_flydsl(x, weight, x_scale, w_scale, kernel_name, dtype=dtypes.bf16):
+    """A FlyDSL 1-wave tile of gemm_a8w8 (row-major weight) by kernelName."""
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_flydsl
+
+    out = torch.empty(x.shape[0], weight.shape[0], dtype=dtype, device=x.device)
+    assert (
+        gemm_a8w8_flydsl(x, weight, x_scale, w_scale, out, kernel_name) is not None
+    ), f"gemm_a8w8_flydsl does not take {kernel_name}"
+    return out
+
+
+@gemm_perftest
 def run_gemm_asm(x, weightshuffle, x_scale, w_scale, bias=None, dtype=dtypes.bf16):
     return aiter.gemm_a8w8_ASM(x, weightshuffle, x_scale, w_scale, bias)
 
@@ -308,6 +330,116 @@ def test_gemm(
     else:
         avg_c = None
         err_c = None
+
+    # The gfx950 FlyDSL 1-wave tiles (small and medium M) are tuning candidates
+    # of the per-token FP8 GEMM: every fitting tile is checked, the fastest one
+    # is reported.
+    avg_1w = err_1w = tile_1w = None
+    if (
+        quant_mode == "per-token"
+        and quantDtype == dtypes.fp8
+        and dtype in (dtypes.bf16, dtypes.fp16)
+        and get_gfx() == "gfx950"
+    ):
+        from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+            kernel_fits_shape_1wave,
+            kernels_list_1wave,
+        )
+
+        for flydsl_kernel in kernels_list_1wave.values():
+            if not kernel_fits_shape_1wave(flydsl_kernel, m, n, k):
+                continue
+            tile = f"{16 * flydsl_kernel.rt}x{16 * flydsl_kernel.ni}"
+            f, avg_f = run_gemm_flydsl_bpreshuffle(
+                x,
+                weightshuffle,
+                x_scale,
+                w_scale,
+                flydsl_kernel.name,
+                dtype,
+                benchmark_iters=bpreshuffle_iters,
+            )
+            err_f = checkAllclose(
+                a,
+                f,
+                msg=f"flydsl 1w {tile}: ",
+                rtol=1e-2,
+                atol=1e-2,
+                catastrophic_check=True,
+            )
+            err_1w = err_f if err_1w is None else max(err_1w, err_f)
+            if avg_f is not None and (avg_1w is None or avg_f < avg_1w):
+                avg_1w, tile_1w = avg_f, tile
+
+    # The gfx950 FlyDSL 1-wave tiles with a row-major B (FP8 and INT8) are
+    # tuning candidates of gemm_a8w8: every fitting tile is checked, the
+    # fastest one is reported.
+    avg_1wb = err_1wb = tile_1wb = None
+    avg_8wb = err_8wb = block_8wb = None
+    if (
+        quant_mode == "per-token"
+        and dtype in (dtypes.bf16, dtypes.fp16)
+        and get_gfx() == "gfx950"
+    ):
+        from aiter.ops.flydsl import gemm_a8w8_1wave as flydsl_1wave
+
+        for rt, ni in flydsl_1wave.TILES:
+            if not flydsl_1wave.fits_shape(rt, ni, m, n, k):
+                continue
+            tile = f"{16 * rt}x{16 * ni}"
+            f, avg_f = run_gemm_flydsl(
+                x,
+                weight,
+                x_scale,
+                w_scale,
+                flydsl_1wave.kernel_name(rt, ni, quantDtype == dtypes.i8),
+                dtype,
+                benchmark_iters=bpreshuffle_iters,
+            )
+            if bias is not None:
+                f = f + bias
+            err_f = checkAllclose(
+                a,
+                f,
+                msg=f"flydsl 1w row-major B {tile}: ",
+                rtol=1e-2,
+                atol=1e-2,
+                catastrophic_check=True,
+            )
+            err_1wb = err_f if err_1wb is None else max(err_1wb, err_f)
+            if avg_f is not None and (avg_1wb is None or avg_f < avg_1wb):
+                avg_1wb, tile_1wb = avg_f, tile
+
+        # The 8-wave LDS blocks for a row-major B (large M): same contract,
+        # same candidates rule.
+        from aiter.ops.flydsl import gemm_a8w8_rowmajor_8wave as flydsl_8wave
+
+        for block_m, block_n in flydsl_8wave.BLOCKS:
+            if not flydsl_8wave.fits_shape(block_m, block_n, m, n, k):
+                continue
+            block = f"{block_m}x{block_n}"
+            f, avg_f = run_gemm_flydsl(
+                x,
+                weight,
+                x_scale,
+                w_scale,
+                flydsl_8wave.kernel_name(block_m, block_n, quantDtype == dtypes.i8),
+                dtype,
+                benchmark_iters=bpreshuffle_iters,
+            )
+            if bias is not None:
+                f = f + bias
+            err_f = checkAllclose(
+                a,
+                f,
+                msg=f"flydsl 8w row-major B {block}: ",
+                rtol=1e-2,
+                atol=1e-2,
+                catastrophic_check=True,
+            )
+            err_8wb = err_f if err_8wb is None else max(err_8wb, err_f)
+            if avg_f is not None and (avg_8wb is None or avg_f < avg_8wb):
+                avg_8wb, block_8wb = avg_f, block
 
     avg_d = None
     err_d = None
@@ -503,6 +635,15 @@ def test_gemm(
         "ck err": err_b,
         "ck bpreshuffle us": avg_c,
         "ck bpreshuffle err": err_c,
+        "flydsl 1w us": avg_1w,
+        "flydsl 1w tile": tile_1w,
+        "flydsl 1w err": err_1w,
+        "flydsl 1w row-major B us": avg_1wb,
+        "flydsl 1w row-major B tile": tile_1wb,
+        "flydsl 1w row-major B err": err_1wb,
+        "flydsl 8w row-major B us": avg_8wb,
+        "flydsl 8w row-major B block": block_8wb,
+        "flydsl 8w row-major B err": err_8wb,
         "asm us": avg_d,
         "asm err": err_d,
         "hipmm us": avg_hipb,

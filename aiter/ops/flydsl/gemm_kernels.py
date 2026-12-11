@@ -650,6 +650,54 @@ PRESHUFFLE_SPLIT_K_WORKSPACE_ELEMS = (
 )
 
 
+# FP8 tiles of the gfx950 async-copy preshuffle kernel that hold every A LDS
+# read of a tile in registers ahead of its MFMAs (compile_preshuffle_gemm's
+# a_lds_preload) without a VGPR spill it did not have: 128x128x256 goes from
+# 210 to 236-242 VGPRs, 64x128x256 stays at 154-160. 256x128x128 spills with
+# them, and so does 128x128x256 without the async copy.
+PRESHUFFLE_A_LDS_PRELOAD_TILES = frozenset({(128, 128, 256), (64, 128, 256)})
+
+
+def preshuffle_a_lds_preload_max_m(
+    n: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    in_dtype: str = "fp8",
+    use_async_copy: bool = True,
+    enable_scheduler: bool = True,
+    split_k: int = 1,
+) -> int:
+    """Largest M whose call compiles the preshuffle kernel with a_lds_preload,
+    0 when no M does.
+
+    With at most one workgroup per compute unit a tile is bound by the latency
+    of its own loads, not by memory traffic: each A LDS read issued just ahead
+    of the MFMA that consumes it makes that MFMA wait, and issuing all of them
+    first removes the waits. On a denser grid the same order is slower, so the
+    choice follows the grid of the call, ceil(M / tile_m) * ceil(N / tile_n) *
+    split_k workgroups against the device's CU count, and reaches only the
+    gfx950 FP8 async-copy tiles of PRESHUFFLE_A_LDS_PRELOAD_TILES. Every other
+    call compiles what it did without the option.
+    """
+    if (
+        in_dtype != "fp8"
+        or not use_async_copy
+        or not enable_scheduler
+        or (tile_m, tile_n, tile_k) not in PRESHUFFLE_A_LDS_PRELOAD_TILES
+    ):
+        return 0
+    # The arch the compiler targets (compile_preshuffle_gemm asks the same).
+    from flydsl.runtime.device import get_rocm_arch
+
+    if not str(get_rocm_arch()).startswith("gfx950"):
+        return 0
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    columns = -(-n // tile_n) * split_k
+    return min(tile_m * (get_cu_num() // columns), PRESHUFFLE_M_MAX)
+
+
 @functools.cache
 def _get_preshuffle_split_workspace(
     device: torch.device,
@@ -813,6 +861,20 @@ def flydsl_preshuffle_gemm_a8(
         "lds_stage": int(lds_stage),
         "split_k": int(split_k),
     }
+    # A sparse grid of a tile with the register room reads A from LDS ahead of
+    # the tile's MFMAs. The argument is passed only then, so every other call
+    # keeps its launcher and its cache entry.
+    if m <= preshuffle_a_lds_preload_max_m(
+        n,
+        tile_m,
+        tile_n,
+        tile_k,
+        in_dtype,
+        bool(use_async_copy),
+        bool(enable_scheduler),
+        int(split_k),
+    ):
+        compile_kwargs["a_lds_preload"] = True
 
     def _as_i8(t):
         return t.view(torch.int8) if "float8" in str(t.dtype) else t
