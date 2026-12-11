@@ -286,6 +286,21 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_quant_reduce_scatter": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/quant_reduce_scatter_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/quant_reduce_scatter.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "f'-DOPUS_FP32_to_BF16_DEFAULT={os.environ.get(\"OPUS_FP32_to_BF16_DEFAULT\", 5)}'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_quick_reduce_scatter": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/quick_reduce_scatter_pybind.cu'",
