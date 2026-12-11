@@ -428,6 +428,13 @@ class RotaryEmbedding(nn.Module):
                 )
             return query.view(query_shape), key.view(key_shape)
         else:
+            # A lone tensor takes the [s, b, h, d] kernels (there is no thd
+            # single-tensor one): the tokens as s with one b, positions and
+            # offsets as [s, 1], and the caches as [positions, 1, 1, dim / 2].
+            query_ = query_.unsqueeze(1)
+            cos = cos.view(cos.shape[0], 1, 1, -1)
+            sin = sin.view(sin.shape[0], 1, 1, -1)
+            positions = positions.view(-1, 1)
             if offsets is None:
                 ops.rope_cached_positions_fwd_inplace(
                     query_,
@@ -444,7 +451,7 @@ class RotaryEmbedding(nn.Module):
                     cos,
                     sin,
                     positions,
-                    offsets,
+                    offsets.view(-1, 1),
                     rotate_style,
                     reuse_freqs_front_part=True,
                     nope_first=is_nope_first,
