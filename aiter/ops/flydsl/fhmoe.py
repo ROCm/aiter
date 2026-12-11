@@ -408,8 +408,13 @@ def flydsl_fhmoe_stage2(
     shared_w2: torch.Tensor,
     shared_w2_scale: torch.Tensor,
     shared_expert_id: int,
+    force_reduce: bool | None = None,
+    stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> torch.Tensor:
-    """Run stage2 with MXFP4/MXFP8 routed and separately stored FP8 shared weights."""
+    """Run stage2 with MXFP4/MXFP8 routed and separately stored FP8 shared weights.
+
+    force_reduce, stage2_fp8, requires_reduce: as `flydsl_moe_stage2` takes them."""
     compile_kernel = functools.partial(
         compile_flydsl_fhmoe_stage2,
         shared_expert_id=shared_expert_id,
@@ -450,6 +455,9 @@ def flydsl_fhmoe_stage2(
         return_per_slot=return_per_slot,
         expert_mask=expert_mask,
         topk_ids=topk_ids,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
         _compile_kernel=compile_kernel,
         _build_mx_args=build_mx_args,
     )

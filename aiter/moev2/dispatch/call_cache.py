@@ -18,13 +18,29 @@ function by its class in `PARAMS`:
 and adds what the decision reads besides the parameters: the activation dtype (which
 depends on the raw token count; memoized on its inputs and `ACTIVATION_ENV`), the arch
 and CU count, AITER_ONLINE_TUNE, AITER_MOE_EXPLAIN, a registered presort, legacy's
-grouped gfx1250 branch and the gfx942 a8w4 weight relayout tag (`w1` or `w1_scale`).
+grouped gfx1250 branch, the gfx942 a8w4 weight relayout tag (`w1` or `w1_scale`), and
+the call's `MoeProblem.call` (`local.call_facts`: the raw token count against the
+output size, four stage 2 environment variables, the layout of the activations and
+routing tensors, `topk_weight` included, and the route count against the experts).
 What the dispatch caches read on a miss (tuned tables, `overrides`) they already freeze
 until `tuned.clear_cache()`, which clears these caches too (through `paths.reload()`).
+The cache mode and the environment variables the signature and `local.call_facts` read
+are read once (`environment()`) until then as well: a serving process does not change
+them, and a CUDA graph replay reads none of them. A process that changes one between
+calls without `tuned.clear_cache()` gets decisions that mix the old and new values. The
+FlyDSL (FHMoE's too) and MXMOE stage 2 kernels, which read the stage 2 variables
+(`local.stage2_environment`) again at launch in legacy, take the plan's reading
+(`mxfp4._flydsl_stage2_args`, `FlydslFhmoeGemm2.stage2_args`), so that the kernel's
+mode agrees with the plan's sort (whether it zeroes the output for an atomic GEMM2,
+`route_reduce`). For a change to take effect mid-run, use AITER_MOEV2_ENV_READ=call or
+`tuned.clear_cache()`.
 
-AITER_MOEV2_CALL_CACHE, read on every call: unset or "1" uses the cache, "0" decides
-every call afresh, "check" also decides every cache hit afresh and raises
-`CallCacheMismatch` where the two differ (the tests and the GPU harnesses set it).
+AITER_MOEV2_CALL_CACHE: unset or "1" uses the cache, "0" decides every call afresh,
+"check" also decides every cache hit afresh and raises `CallCacheMismatch` where the two
+differ (the tests and the GPU harnesses set it).
+AITER_MOEV2_ENV_READ: unset or "once" reads them once, "call" on every call, as the
+legacy code does (the GPU suites set it: their scripts change variables between calls).
+Itself read once, until `clear()`.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -52,7 +68,11 @@ logger = logging.getLogger("aiter")
 
 AITER_MOEV2_CALL_CACHE = "AITER_MOEV2_CALL_CACHE"
 OFF, ON, CHECK = "0", "1", "check"
+AITER_MOEV2_ENV_READ = "AITER_MOEV2_ENV_READ"
+ONCE, EACH_CALL = "once", "call"
 
+# How `signature` keys a parameter (the classes of `PARAMS`; the module docstring
+# describes each).
 VALUE, PRESENT, WEIGHT, ROWS, EXEC = "value", "present", "weight", "rows", "exec"
 KINDS = (VALUE, PRESENT, WEIGHT, ROWS, EXEC)
 
@@ -95,7 +115,7 @@ PARAMS = {
     "shared_w2": PRESENT,
     "shared_w1_scale": PRESENT,
     "shared_w2_scale": PRESENT,
-    "topk_weight": EXEC,
+    "topk_weight": EXEC,  # its layout through `local.call_facts`
     "output": EXEC,
     "moe_sorting_dispatch_policy": EXEC,
     "splitk": EXEC,
@@ -119,6 +139,12 @@ ENTRY_FUNCTIONS = {
     "fhmoe": ("aiter.fhmoe", "fhmoe_"),
 }
 
+# The other `paths.ENTRIES`, decided afresh on every call: a `comm_fused` call passes
+# the `_fused_moe_impl` arguments as one `moe_args` value, which no class projects; a
+# `mega_gfx1250` call passes its instance, whose recv views its path's claim reads; a
+# `mega_v2` or `mega_tp` call passes its instance, and its path claims by device alone.
+UNCACHED_ENTRIES = frozenset({"comm_fused", "mega_gfx1250", "mega_v2", "mega_tp"})
+
 # Where `route_to_v2` leaves `(mode, signature, Entry)` in the call for
 # `LocalDispatch.run`; the signature and the entry are None where the call is not cached.
 SIGNATURE = "_moev2_call_signature"
@@ -129,6 +155,9 @@ class CallCacheMismatch(RuntimeError):
 
 
 class _Miss:
+    """What a lookup that found nothing returns (`Store.get`, `Entry.decisions`):
+    not None, which a cached decision can be."""
+
     def __repr__(self):
         return "MISS"
 
@@ -137,10 +166,19 @@ MISS = _Miss()
 
 
 def mode() -> str:
+    return environment().mode
+
+
+def _read_mode() -> str:
     raw = os.environ.get(AITER_MOEV2_CALL_CACHE, ON).strip().lower()
     if raw in (OFF, "off", "false"):
         return OFF
     return CHECK if raw == CHECK else ON
+
+
+def _read_env_read() -> str:
+    raw = os.environ.get(AITER_MOEV2_ENV_READ, ONCE).strip().lower()
+    return EACH_CALL if raw == EACH_CALL else ONCE
 
 
 def entry_params(entry) -> tuple:
@@ -173,6 +211,9 @@ def _rows(t):
 
 
 class _Projection:
+    """The parameter part of `signature` for the calls at one entry: the entry's
+    parameters, grouped once by their class in `PARAMS`."""
+
     def __init__(self, entry, names):
         unclassified = [n for n in names if n not in PARAMS]
         if unclassified:
@@ -206,6 +247,8 @@ _lock = threading.Lock()
 
 
 def _projection(entry):
+    if entry in UNCACHED_ENTRIES:
+        return None
     try:
         return _projections[entry]
     except KeyError:
@@ -254,10 +297,10 @@ def _resolve_activation_dtype(
     )
 
 
-def _activation_dtype(call):
+def _activation_dtype(call, env):
     w1 = call["w1"]
     return _resolve_activation_dtype(
-        tuple(map(os.environ.get, ACTIVATION_ENV)),
+        env.activation,
         call["quant_type"],
         w1.dtype,
         call["activation"],
@@ -277,6 +320,11 @@ def _local():
     return local
 
 
+# The fields of `_state`, named for `describe`: what the decision reads that is
+# neither a parameter nor in `local.call_facts`. The last two predict that the
+# legacy code takes the call down a branch no v2 segment runs; the paths decline
+# those calls (`local.legacy_grouped_gfx1250`, `local.gfx942_a8w4_layout`), and the
+# two go when v2 runs those kernels.
 STATE = (
     "arch",
     "cu_num",
@@ -288,12 +336,66 @@ STATE = (
 )
 
 
-def _state(call):
+@dataclasses.dataclass(frozen=True)
+class Environment:
+    """What `route_to_v2`, `signature` and `local.call_facts` read from the
+    environment, as their readers parse it: `read`, AITER_MOEV2_ENV_READ; `mode`,
+    AITER_MOEV2_CALL_CACHE; `activation`, the values of `ACTIVATION_ENV`;
+    `online_tune`, `explain`: `overrides.online_tune()`, `overrides.explain()`;
+    `stage2`, `local.stage2_environment()`."""
+
+    read: str
+    mode: str
+    activation: tuple
+    online_tune: bool
+    explain: bool
+    stage2: tuple
+
+
+def _read_environment() -> Environment:
+    return Environment(
+        _read_env_read(),
+        _read_mode(),
+        tuple(map(os.environ.get, ACTIVATION_ENV)),
+        overrides.online_tune(),
+        overrides.explain(),
+        _local().stage2_environment(),
+    )
+
+
+_first_environment = functools.cache(_read_environment)
+
+
+def environment() -> Environment:
+    """The `Environment`, read at the first call after `clear()`, or on every call
+    where that read has AITER_MOEV2_ENV_READ=call."""
+    env = _first_environment()
+    return env if env.read == ONCE else _read_environment()
+
+
+def _read_grouped_gfx1250() -> tuple:
+    from ..segments import grouped_gfx1250
+
+    return grouped_gfx1250.enabled(), grouped_gfx1250.arch_named()
+
+
+_first_grouped_gfx1250 = functools.cache(_read_grouped_gfx1250)
+
+
+def grouped_gfx1250() -> tuple:
+    """`grouped_gfx1250.enabled()` and `arch_named()`, read as `environment()` is, at
+    the first call that asks (they import the grouped gfx1250 kernels)."""
+    if _first_environment().read == ONCE:
+        return _first_grouped_gfx1250()
+    return _read_grouped_gfx1250()
+
+
+def _state(call, env):
     return (
         get_gfx_runtime(),
         get_cu_num(),
-        overrides.online_tune(),
-        overrides.explain(),
+        env.online_tune,
+        env.explain,
         getattr(presorted_moe._PRESORTED_MOE, "aux", None) is not None,
         _local().legacy_grouped_gfx1250(call),
         _local().gfx942_a8w4_layout(call),
@@ -306,17 +408,31 @@ def signature(call, entry):
     projection = _projection(entry)
     if projection is None:
         return None
+    env = environment()
     try:
-        key = (entry, projection(call), _activation_dtype(call), _state(call))
+        key = (
+            entry,
+            projection(call),
+            _activation_dtype(call, env),
+            _state(call, env),
+            _local().call_facts(call),
+        )
         hash(key)
-    except (KeyError, TypeError, AttributeError, ValueError, RuntimeError):
+    except (
+        KeyError,
+        TypeError,
+        AttributeError,
+        ValueError,
+        RuntimeError,
+        ZeroDivisionError,
+    ):
         return None
     return key
 
 
 def describe(key) -> dict:
     """`signature`'s key by field name, for error messages."""
-    entry, (values, present, weights, rows), act_dtype, state = key
+    entry, (values, present, weights, rows), act_dtype, state, facts = key
     names = _projections[entry].names
     fields = {"entry": entry}
     fields.update(zip(names[VALUE], values))
@@ -325,12 +441,16 @@ def describe(key) -> dict:
     fields.update(zip(names[ROWS], rows))
     fields["activation dtype"] = act_dtype
     fields.update(zip(STATE, state))
+    fields["call facts"] = facts
     return fields
 
 
 class Entry:
-    """What is cached for one signature: the path `route_to_v2` picks, and the dispatch
-    decisions of `LocalDispatch.run`, by dispatcher and forced arguments."""
+    """What is cached for one signature: `path`, the path `route_to_v2` picks (None:
+    no path claims the call, and the legacy code runs it), and `decisions`, the
+    dispatch decisions of `LocalDispatch.run`, by dispatcher and forced arguments,
+    filled as the path runs. Not `ranking.Entry`, an entry of the default ranking
+    table."""
 
     __slots__ = ("decisions", "path")
 
@@ -340,8 +460,10 @@ class Entry:
 
 
 class Store:
-    """`Entry`s by signature; `clear()` empties every store. Bounded: full, it starts
-    over."""
+    """The call cache: an `Entry` per signature (`paths._ROUTES` is the one store).
+    `get` gives `MISS` for an absent signature or for None (a call that cannot be
+    keyed), and `put` ignores None. `clear()` empties every store. Bounded: full,
+    it starts over."""
 
     def __init__(self, maxsize=4096):
         self.maxsize = maxsize
@@ -367,6 +489,7 @@ class Store:
         return list(self._data.values())
 
 
+# Every `Store`, for `clear()`.
 _STORES: list = []
 
 
@@ -374,6 +497,8 @@ def clear():
     for store in _STORES:
         store.clear()
     _resolve_activation_dtype.cache_clear()
+    _first_environment.cache_clear()
+    _first_grouped_gfx1250.cache_clear()
 
 
 def _differences(cached, fresh):
