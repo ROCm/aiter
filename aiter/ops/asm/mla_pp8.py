@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Code-object launch for gfx950 H32/D512 sparse MLA."""
+
+import ctypes
+import math
+import os
+from typing import ClassVar
+
+import torch
+
+from aiter.jit.core import AITER_ASM_DIR
+from aiter.ops.asm.asm_utils import (
+    device_guard,
+    get_function,
+    launch_co,
+    register_asm_custom_op,
+)
+
+_CODE_OBJECT = os.path.join(
+    AITER_ASM_DIR, "gfx950", "sparse_mla_pp8", "mla_hd512_fp8_pp8.co"
+)
+
+
+class _Kernarg(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("q", ctypes.c_uint64),
+        ("kv", ctypes.c_uint64),
+        ("indices", ctypes.c_uint64),
+        ("indptr", ctypes.c_uint64),
+        ("out", ctypes.c_uint64),
+        ("lse", ctypes.c_uint64),
+        ("q_scale", ctypes.c_uint64),
+        ("kv_scale", ctypes.c_uint64),
+        ("kv_rows", ctypes.c_uint32),
+        ("scale_log2e", ctypes.c_float),
+        ("kv_stride_bytes", ctypes.c_uint32),
+        ("index_count", ctypes.c_uint32),
+    ]
+
+
+assert ctypes.sizeof(_Kernarg) == 80
+
+
+def _launch(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indptr: torch.Tensor,
+    indices: torch.Tensor,
+    q_scale: torch.Tensor,
+    kv_scale: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor | None,
+    softmax_scale: float,
+) -> None:
+    device = q.device.index
+    with device_guard(device):
+        args = _Kernarg(
+            q.data_ptr(),
+            kv.data_ptr(),
+            indices.data_ptr(),
+            indptr.data_ptr(),
+            out.data_ptr(),
+            0 if lse is None else lse.data_ptr(),
+            q_scale.data_ptr(),
+            kv_scale.data_ptr(),
+            kv.shape[0],
+            softmax_scale * math.log2(math.e),
+            kv.stride(0) * kv.element_size(),
+            indices.numel(),
+        )
+        if (args.q | args.kv | args.out) & 15:
+            raise ValueError("PP8 requires 16-byte aligned Q, KV and output")
+        # A caller can supply an output view into input storage.
+        out_end = args.out + out.numel() * out.element_size()
+        for inp in (q, kv, indices, indptr, q_scale, kv_scale):
+            if not inp.numel():
+                continue
+            start = inp.data_ptr()
+            span = (
+                1 + sum((n - 1) * stride for n, stride in zip(inp.shape, inp.stride()))
+            ) * inp.element_size()
+            if args.out < start + span and start < out_end:
+                raise ValueError("PP8 output must not overlap an input")
+        symbol = "mla_hd512_fp8_pp8"
+        if (args.kv_rows - 1) * args.kv_stride_bytes + 512 > 1 << 32:
+            symbol += "_wide"
+        func = get_function(_CODE_OBJECT, symbol, device)
+        launch_co(func, (q.shape[0], 1, 1), (512, 1, 1), args)
+
+
+_launch_op = register_asm_custom_op("sparse_mla_pp8_out", _launch, ("out", "lse"))
+
+
+def try_mla_pp8(q, kv, indptr, indices, q_scale, kv_scale, out, return_lse, scale):
+    """Return BF16 output and optional FP32 LSE, or None for unsupported inputs."""
+    n = q.shape[0]
+    if not (
+        512 <= n <= 1 << 17
+        and q.is_cuda
+        and q.is_contiguous()
+        and q.storage_offset() % 16 == 0
+        and kv.device == q.device
+        and kv.ndim == 2
+        and kv.size(1) == 512
+        and 0 < kv.size(0) < 1 << 31
+        and kv.stride(1) == 1
+        and 512 <= kv.stride(0) < 1 << 14
+        and kv.stride(0) % 16 == 0
+        and kv.storage_offset() % 16 == 0
+        and indptr.dtype == indices.dtype == torch.int32
+        and indptr.is_contiguous()
+        and indices.is_contiguous()
+        and indices.numel() < 1 << 30
+        and q_scale.device == kv_scale.device == q.device
+        and math.isfinite(scale)
+        and scale > 0
+    ):
+        return None
+    if out is None:
+        out = torch.empty_like(q, dtype=torch.bfloat16)
+    elif not (
+        out.shape == q.shape
+        and out.device == q.device
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+        and out.storage_offset() % 8 == 0
+    ):
+        return None
+    lse = (
+        torch.empty(q.shape[:2], dtype=torch.float32, device=q.device)
+        if return_lse
+        else None
+    )
+    _launch_op(q, kv, indptr, indices, q_scale, kv_scale, out, lse, float(scale))
+    return out, lse
