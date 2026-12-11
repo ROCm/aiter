@@ -4,7 +4,10 @@
 import pytest
 import torch
 
-from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse
+from aiter.ops.triton.attention.pa_prefill_sparse import (
+    _single_pass_unsupported,
+    pa_prefill_sparse,
+)
 from aiter.ops.triton.utils._triton import arch_info
 
 DEVICE_ARCH = arch_info.get_arch()
@@ -599,6 +602,18 @@ def test_pa_prefill_sparse_gfx950_single_pass(T, H, with_sink, scale, monkeypatc
     out = torch.full_like(q, float("nan"))
     pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, scale, out=out)
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+# The single-pass kernel masks scores to -inf before scaling them, so a negative
+# scale (or NaN) goes to mla_gluon instead; 0 is served (see _qk_scale).
+@pytest.mark.parametrize(
+    ("scale", "served"),
+    [(512**-0.5, True), (0.0, True), (-(512**-0.5), False), (float("nan"), False)],
+)
+def test_single_pass_serves_only_non_negative_scales(scale, served):
+    q = torch.empty(4, 32, 512, dtype=torch.bfloat16)
+    kv = torch.empty(16, 512, dtype=torch.bfloat16)
+    assert (_single_pass_unsupported(q, kv, None, scale) is None) == served
 
 
 # Head dims other than 512 take the autotuned launch on every arch; 576 also

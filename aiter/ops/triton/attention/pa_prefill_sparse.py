@@ -242,7 +242,7 @@ def pa_prefill_sparse(
         # `mla_gluon` adds the sink once per key split, leaves rows without
         # keys unwritten when it runs one split, and at H=64 asserts unless T
         # is a multiple of 64 and gets rows with few keys wrong.
-        if _single_pass_unsupported(q, unified_kv, has_invalid) is None:
+        if _single_pass_unsupported(q, unified_kv, has_invalid, softmax_scale) is None:
             _single_pass_prefill(
                 q,
                 unified_kv,
@@ -375,7 +375,10 @@ _SINGLE_PASS_HEADS = (32, 64)
 
 
 def _single_pass_unsupported(
-    q: torch.Tensor, unified_kv: torch.Tensor, has_invalid: bool | None
+    q: torch.Tensor,
+    unified_kv: torch.Tensor,
+    has_invalid: bool | None,
+    softmax_scale: float,
 ) -> str | None:
     """Why the gfx950 single-pass kernel cannot serve the call, or None."""
     _, H, D = q.shape
@@ -392,6 +395,10 @@ def _single_pass_unsupported(
         )
     if has_invalid is True:
         return "reads valid slots only: has_invalid must not be True"
+    # It masks the scores past a row's last key to -inf before scaling them,
+    # which a negative scale would turn into +inf.
+    if not softmax_scale >= 0:
+        return f"needs softmax_scale >= 0, got {softmax_scale}"
     return None
 
 
