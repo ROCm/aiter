@@ -30,7 +30,7 @@ from aiter.fused_moe_registry import (
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import hooks
-from ..dispatch import kernel_names, tuned
+from ..dispatch import kernel_names, tuned_table
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
@@ -77,10 +77,7 @@ def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_st
 def _tuned_for_its_activation(p) -> bool:
     """Whether the call's tuned row is keyed on the call's activation, at the token tier
     it was found at, rather than found through the activation-agnostic table."""
-    keys = p.log_keys()
-    tier = tuned.lookup_with_tier(p)[1]
-    exact = keys[:2] + (tier,) + keys[3:7] + (str(p.activation.activation),) + keys[8:]
-    return exact in tuned.table_for(p)[0]
+    return tuned_table.lookup(p).exact
 
 
 # The quant type names of `run_flydsl_moe_gfx942`'s FP8 configs.
@@ -147,10 +144,11 @@ def gfx942_blockscale(p, row, logs):
     from aiter.ops.flydsl.fused_moe_gfx942 import BLOCK_SCALE_SORTED_CONFIG, row_config
 
     config = row_config(row["kernelName1"])
-    replaced, replaced_tier = tuned.lookup_with_tier(p, tuned.flydsl_fallback_table())
+    found = tuned_table.lookup(p)
+    replaced, replaced_tier = found.replaced
     if (
         replaced is not None
-        and replaced_tier == tuned.lookup_with_tier(p)[1]
+        and replaced_tier == found.tier
         and str(replaced.get("kernelName1", "")).startswith("moe_ck2stages")
     ):
         pair = dict(replaced)

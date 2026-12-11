@@ -16,15 +16,16 @@ reads them.
 
 A row gets none (`convert_table` gives the reason) when its key is not read, when
 dispatch never looks its key up (an FHMoE row outside the contracts that read the
-FHMoE table, whose calls read the main table; a key looked up as another), when no
-path takes the key, and per path: no feasible plan, `match_row` declines the row,
-it holds Opus route columns (`ROUTE_COLUMNS`), or its cells do not come back from
-the candidates.
+FHMoE table, whose calls read the main table; a key looked up as another), or when no
+path takes the key. When some path taking it gets no plan (no feasible plan,
+`match_row` declines the row, it holds Opus route columns (`ROUTE_COLUMNS`), or its
+cells do not come back from the candidates), the row is held as the cells dispatch
+reads (`row_cells`, column `cells`, no structure) on every path taking it, which v2
+dispatch reads as it reads a legacy row.
 """
 
 import math
 import os
-import pathlib
 import tempfile
 
 import torch
@@ -42,6 +43,14 @@ from ..segments.flydsl_fhmoe import (
 )
 from . import resolver, tuned, tuned_plans
 from .ops import Op
+from .tuned_table import (  # noqa: F401
+    CONFIGS,
+    CONVERTED,
+    ROUTE_COLUMNS,
+    SOURCES,
+    shipped_sources,
+    stage2_fp8_sources,
+)
 
 KEY_FIELDS = (
     "token",
@@ -58,25 +67,19 @@ KEY_FIELDS = (
     "doweight_stage1",
 )
 INFO_COLUMNS = tuned_plans.INFO_COLUMNS
-MODE = "legacy"
-CONFIGS = pathlib.Path(__file__).resolve().parents[2] / "configs"
-# The converted shipped tables, one per legacy file at the same path under it, and
-# `SOURCES` (columns source, sha256: each legacy file, relative to `CONFIGS`, and its
-# sha256).
-CONVERTED = CONFIGS / "moev2"
-SOURCES = "sources.csv"
-_SOURCE_COLUMN = "_moev2_source"
-# Read by Opus stage 2 into the launch metadata (`route_bucket_metadata`).
-ROUTE_COLUMNS = (
-    "route_bucket",
-    "route_bucket_name",
-    "expected_sorted_blocks",
-    "expected_route_blocks",
-    "min_sorted_blocks",
-    "min_route_blocks",
-    "max_sorted_blocks",
-    "max_route_blocks",
+MODE = tuned_plans.LEGACY_MODE
+# The columns of a legacy row dispatch reads (`row_cells`).
+CELL_COLUMNS = (
+    "kernelName1",
+    "kernelName2",
+    "block_m",
+    "ksplit",
+    "nt",
+    "run_1stage",
+    "xbf16",
+    "flat",
 )
+_SOURCE_COLUMN = "_moev2_source"
 
 
 def _dtype(text):
@@ -248,13 +251,26 @@ def plan_row(problem, segments, row):
     return structure, candidates
 
 
-def convert_table(table, arch, cu_num, fhmoe_table=None):
+def row_cells(row) -> dict:
+    """The cells of legacy tuned `row` dispatch reads, as the legacy reader gives them
+    (`CELL_COLUMNS` and the Opus route columns that are set), a 1-stage row's
+    kernelName2 empty as in `cells`."""
+    held = [c for c in CELL_COLUMNS if c in row]
+    held += [c for c in ROUTE_COLUMNS if not _blank(row.get(c))]
+    out = {c: row[c].item() if hasattr(row[c], "item") else row[c] for c in held}
+    if "kernelName2" in out and resolver._row_values(row)[1]:
+        out["kernelName2"] = ""
+    return out
+
+
+def convert_table(table, arch, cu_num, fhmoe_table=None, mode=MODE):
     """`(rows, skipped)` of a legacy tuned table read by `tuned.read_table` (its
     primary rows; `fhmoe_table`: the dedicated table's file name, the table being
     it), for its rows of `arch` and `cu_num` (the others are left out): the
-    plan-file rows (dicts over `tuned_plans.COLUMNS + INFO_COLUMNS`), in table
-    order, and `[(key, reason)]` for each row, or each path of a row, that gets
-    none."""
+    plan-file rows (dicts over `tuned_plans.COLUMNS + INFO_COLUMNS + (CELLS,)`, of
+    `mode`), in table order, and `[(key, reason)]` for each row, or each path of a
+    row, that gets no plan. A row some path taking its key gets no plan on is held as
+    its cells (`row_cells`) on every such path; the reasons say "(cells kept)"."""
     primary, _ = table
     columns = tuned.index_columns(fhmoe_table is not None)
     rows, skipped = [], []
@@ -277,45 +293,38 @@ def convert_table(table, arch, cu_num, fhmoe_table=None):
         if not names:
             skipped.append((key, "no path takes the key"))
             continue
-        for name in names:
-            converted = plan_row(problem, paths.registered()[name].segments, row)
-            if isinstance(converted, str):
-                skipped.append((key, f"{name}: {converted}"))
-                continue
-            structure, candidates = converted
+        converted = {
+            name: plan_row(problem, paths.registered()[name].segments, row)
+            for name in names
+        }
+        failed = {n: c for n, c in converted.items() if isinstance(c, str)}
+        for name, plan in converted.items():
             out = dict(zip(tuned_plans.KEY_COLUMNS, tuned_plans.key_values(problem)))
-            out.update(
-                path=name,
-                structure=tuned_plans.STRUCTURE_SEPARATOR.join(
-                    s.name for s in structure
-                ),
-                candidates=tuned_plans.encode_candidates(candidates),
-                e2e_us=_text(row.get("us")),
-                mode=MODE,
-            )
+            out.update(path=name, e2e_us=_text(row.get("us")), mode=mode)
             out.update({c: _text(row.get(c)) for c in INFO_COLUMNS})
+            if failed:
+                out.update(structure="", candidates="")
+                out[tuned_plans.CELLS] = tuned_plans.encode_cells(row_cells(row))
+                if name in failed:
+                    skipped.append((key, f"{name}: {failed[name]} (cells kept)"))
+            else:
+                structure, candidates = plan
+                out.update(
+                    structure=tuned_plans.STRUCTURE_SEPARATOR.join(
+                        s.name for s in structure
+                    ),
+                    candidates=tuned_plans.encode_candidates(candidates),
+                )
             rows.append(out)
     return rows, skipped
 
 
-def shipped_sources():
-    """`(main, fhmoe)`: the legacy files the default table merges (`tuned_fmoe.csv`,
-    then the `model_configs/` tables `get_config_file` globs, here sorted) and the
-    FHMoE table."""
-    models = sorted(
-        p
-        for p in (CONFIGS / "model_configs").glob("*tuned_fmoe*.csv")
-        if p.is_file() and "untuned" not in p.name
-    )
-    return [CONFIGS / "tuned_fmoe.csv", *models], CONFIGS / "tuned_fhmoe.csv"
-
-
-def merged_tables(files) -> dict:
+def merged_tables(files, tag=None) -> dict:
     """`{file: (primary, {})}` of the legacy tuned CSVs `files` merged as the default
     table is (`update_config_files`: the cells as text, a lacking `gfx` column from
     `cu_num`, any other column a file lacks "0" in it; `tuned.read_table` reads the
-    merge back), each `file` with its primary rows of the merge, as `convert_table`
-    takes a table. Raises for a key in two rows: where the merge raises (also with the
+    merge back, with `tag` if given), each `file` with its primary rows of the merge,
+    as `convert_table` takes a table. Raises for a key in two rows: where the merge raises (also with the
     same `_tag`), and where `read_table` would keep the first of two rows, which in the
     legacy merge depends on the order the directory lists the files."""
     import pandas as pd
@@ -348,9 +357,9 @@ def merged_tables(files) -> dict:
 
     index = tuned.index_columns(False)
     keys = merged[index].apply(as_numbers)
-    tag = merged.get("_tag", pd.Series("", index=merged.index))
-    same_tag = keys.assign(_tag=tag).duplicated(keep=False)
-    read = keys[tag != tuned.FLYDSL_FALLBACK_TAG]
+    tags = merged.get("_tag", pd.Series("", index=merged.index))
+    same_tag = keys.assign(_tag=tags).duplicated(keep=False)
+    read = keys[tags != tuned.FLYDSL_FALLBACK_TAG]
     first_kept = read.duplicated(keep=False)
     twice = merged[same_tag | first_kept.reindex(merged.index, fill_value=False)]
     if len(twice):
@@ -358,8 +367,7 @@ def merged_tables(files) -> dict:
     with tempfile.TemporaryDirectory() as scratch:
         name = os.path.join(scratch, "merged.csv")
         merged.to_csv(name, index=False)
-        primary, _ = tuned.read_table(name, tuned.index_columns(False), False)
-        tuned._LAST_READ.pop((name, False), None)
+        primary, _ = tuned.read_table(name, tuned.index_columns(False), False, tag)
     tables = {str(n): ({}, {}) for n in files}
     for key, row in primary.items():
         row = dict(row)

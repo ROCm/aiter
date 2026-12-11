@@ -16,7 +16,6 @@ Please do not modify this code without coordinating with the moev2 owners (@qli8
 aiter/moev2/README.md.
 """
 
-import csv
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -54,7 +53,7 @@ from ..segments.whole_graph import (
     gfx942_blockscale,
     resolve_fused_moe_impl,
 )
-from . import kernel_names, overrides, ranking, tuned, tuned_plans
+from . import kernel_names, overrides, ranking, tuned_table
 from .buf import CALL_INPUT
 from .ops import Op, chain
 from .plan import MoePlan, SegmentChoice
@@ -258,12 +257,20 @@ def _owned_kernel(raw):
     return kernel
 
 
-def select_row(problem, logs):
+def _no_stage2(raw) -> bool:
+    """A 1-stage row's kernelName2: empty, the literal "Null", or a blank cell (NaN)."""
+    return raw in ("", "Null") or (isinstance(raw, float) and math.isnan(raw))
+
+
+def select_row(problem, logs, found=None):
     """The row legacy `get_2stage_cfgs` checks: `_lookup_cfg`, then the
     AITER_FLYDSL_STAGE2_FP8=1 row, then, for a padded MXFP4 call without one, the
     FLAT/EMSORT 1-stage row tuned at the logical width. Appends the lines legacy logs.
+    `found`: the key's `tuned_table.lookup`, if already looked up.
     """
-    cfg = tuned.lookup(problem)
+    if found is None:
+        found = tuned_table.lookup(problem)
+    cfg = found.cells
     if problem.extras.get("tuned_table") is not None:
         return cfg
     keys = problem.log_keys()
@@ -274,11 +281,9 @@ def select_row(problem, logs):
         and normalize_swiglu_limit(problem.activation.swiglu_limit)
     )
     if not limit_tag and _flydsl_stage2_fp8_enabled():
-        fp8_cfg, fp8_tier = tuned.lookup_with_tier(problem, tuned.stage2_fp8_table())
+        fp8_cfg, fp8_tier = tuned_table.stage2_fp8(problem)
         # A row of a smaller token tier does not replace a row of this tier.
-        if fp8_cfg is not None and (
-            cfg is None or fp8_tier >= tuned.lookup_with_tier(problem)[1]
-        ):
+        if fp8_cfg is not None and (cfg is None or fp8_tier >= found.tier):
             line = (
                 f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for "
                 f"{keys}"
@@ -286,18 +291,15 @@ def select_row(problem, logs):
             logs.append((INFO, line))
             cfg = fp8_cfg
     pad = problem.layout.intermediate_pad
-    table = tuned.table_for(problem)
     if (
         cfg is None
         and pad
-        and table
         and problem.quant_type == QuantType.per_1x32
         and problem.w1.dtype == dtypes.fp4x2
         and activation in (ActivationType.Silu, ActivationType.Gelu)
     ):
         logical = keys[4] - pad
-        logical_keys = keys[:4] + (logical,) + keys[5:7] + (str(activation),) + keys[8:]
-        logical_cfg = table[0].get(logical_keys)
+        logical_cfg = tuned_table.exact_cells(problem, inter_dim=logical)
         if (
             logical_cfg is not None
             and logical_cfg.get("run_1stage") == 1
@@ -682,17 +684,8 @@ def resolve(problem, segments, emit_on_raise=True, *, row=None) -> Resolution:
     if not plans:
         return declined("no feasible plan")
     keys = problem.log_keys()
-    try:
-        chosen = (
-            ()
-            if row is not None or overrides.bypass_tuned()
-            else tuned_plans.lookup(problem)
-        )
-    except (OSError, ValueError, KeyError, csv.Error) as error:
-        chosen = ()
-        file_logs.append(
-            (WARNING, f"[fused_moe] moev2 tuned plan file not read: {error}")
-        )
+    found = None if row is not None else tuned_table.lookup(problem)
+    chosen = () if found is None or overrides.bypass_tuned() else found.tuner
     for names, candidates in chosen:
         structure = next((s for s in plans if _names(s) == names), None)
         built = (
@@ -701,7 +694,7 @@ def resolve(problem, segments, emit_on_raise=True, *, row=None) -> Resolution:
             else Resolution(None, declined="the structure is not feasible here")
         )
         if built.plan is not None:
-            note(f"tuned plan file: selected {built.plan.describe()}")
+            note(f"tuned plan: selected {built.plan.describe()}")
             message = f"[fused_moe] moev2 tuned plan {_plan_name(structure)} for {keys}"
             return Resolution(
                 built.plan,
@@ -715,7 +708,7 @@ def resolve(problem, segments, emit_on_raise=True, *, row=None) -> Resolution:
     for _, message in file_logs:
         note(message)
     logs = list(file_logs)
-    cfg = select_row(problem, logs) if row is None else dict(row)
+    cfg = select_row(problem, logs, found) if row is None else dict(row)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None

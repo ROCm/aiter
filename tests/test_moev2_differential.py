@@ -306,6 +306,8 @@ def test_an_asm_1x128_stage1_row_runs_as_legacy_does(monkeypatch, tmp_path):
     pd.DataFrame([row]).to_csv(table, index=False)
     columns = tuned.index_columns(False)
     monkeypatch.setattr(fm, "cfg_2stages", tuned.read_table(str(table), columns, False))
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE", str(table))
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE_MODE", "replace")
     fm.get_2stage_cfgs.cache_clear()
     tuned.clear_cache()
     with moev2_mode("off"), captured_logs() as logs:

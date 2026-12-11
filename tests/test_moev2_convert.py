@@ -14,10 +14,11 @@ import re
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 from aiter.moev2 import envs, paths
-from aiter.moev2.dispatch import convert, resolver, tuned, tuned_plans
+from aiter.moev2.dispatch import convert, resolver, tuned, tuned_plans, tuned_table
 from aiter.moev2.engine import _canonical
 
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -130,15 +131,20 @@ def _outcome(problem, segments):
     )
 
 
-def _cells_table(problem, out):
-    segments = {s.name: s for s in paths.registered()[out["path"]].segments}
-    structure = tuple(
-        segments[n] for n in tuned_plans.structure_names(out["structure"])
-    )
-    cells = resolver.candidate_row(
-        structure, tuned_plans.decode_candidates(out["candidates"])
-    )
-    return {tuned.exact_key(problem): cells}, {}
+def _plan_file(tmp_path, rows):
+    path = tmp_path / "converted.csv"
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, tuned_plans.COLUMNS + convert.INFO_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def _outcome_reading(path, problem, segments, monkeypatch):
+    monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, str(path))
+    monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "replace")
+    tuned.clear_cache()
+    return _outcome(problem, segments)
 
 
 def test_cells_read_a_row_as_dispatch_does():
@@ -179,7 +185,7 @@ def test_cells_read_a_row_as_dispatch_does():
 
 
 def _check_main_row(line, arch, cu_num, tmp_path, monkeypatch):
-    _, table = _table(tmp_path, _MAIN_HEADER, [line])
+    legacy_file, table = _table(tmp_path, _MAIN_HEADER, [line])
     rows, skipped = convert.convert_table(table, arch, cu_num)
     assert skipped == []
     (out,) = rows
@@ -194,12 +200,9 @@ def _check_main_row(line, arch, cu_num, tmp_path, monkeypatch):
     assert out["e2e_us"] == out["us"] == line.split(",")[20]
     assert convert.paths_taking(problem) == [out["path"]]
     segments = paths.registered()[out["path"]].segments
-    monkeypatch.setattr(tuned, "_shared_default_table", lambda: table)
-    legacy = _outcome(problem, segments)
-    monkeypatch.setattr(
-        tuned, "_shared_default_table", lambda: _cells_table(problem, out)
-    )
-    assert _outcome(problem, segments) == legacy
+    legacy = _outcome_reading(legacy_file, problem, segments, monkeypatch)
+    plan_file = _plan_file(tmp_path, rows)
+    assert _outcome_reading(plan_file, problem, segments, monkeypatch) == legacy
     assert legacy[0] == "tuned"
 
 
@@ -231,10 +234,10 @@ def test_a_converted_fhmoe_row_resolves_as_its_legacy_row(line, tmp_path, monkey
         dict(zip(tuned.index_columns(True), key)), "gfx950", 256, name
     )
     segments = paths.registered()["fhmoe"].segments
-    monkeypatch.setattr(tuned, "_dedicated_table", lambda f: table)
-    legacy = _outcome(problem, segments)
-    monkeypatch.setattr(tuned, "_dedicated_table", lambda f: _cells_table(problem, out))
-    assert _outcome(problem, segments) == legacy
+    legacy = _outcome_reading(name, problem, segments, monkeypatch)
+    plan_file = _plan_file(tmp_path, rows)
+    assert _outcome_reading(plan_file, problem, segments, monkeypatch) == legacy
+    assert legacy[0] == "tuned"
 
 
 def test_rows_without_a_plan_row_say_why(tmp_path):
@@ -246,14 +249,20 @@ def test_rows_without_a_plan_row_say_why(tmp_path):
     lines = [bogus, gfx942, unread, routed]
     _, table = _table(tmp_path, _MAIN_HEADER + ",route_bucket", lines)
     rows, skipped = convert.convert_table(table, "gfx950", 256)
-    assert rows == []
     reasons = [r for _, r in skipped]
     assert reasons[0].startswith("a8w8_ptok: dispatch declines the row: unknown kernel")
+    assert reasons[0].endswith(" (cells kept)")
     assert reasons[1].startswith("the key is not read: ")
     assert reasons[2].endswith(
-        ": Opus route columns the plan file does not hold: route_bucket"
+        ": Opus route columns the plan file does not hold: route_bucket (cells kept)"
     )
     assert len(reasons) == 3
+    # The rows a path gets no plan for are held as the cells dispatch reads.
+    primary = list(table[0].values())
+    held = {r["path"]: r[tuned_plans.CELLS] for r in rows}
+    assert all(r["structure"] == r["candidates"] == "" for r in rows)
+    assert held["a8w8_ptok"] == tuned_plans.encode_cells(convert.row_cells(primary[0]))
+    assert tuned_plans.decode_cells(rows[-1][tuned_plans.CELLS])["route_bucket"] == "b1"
 
     other_shared = _fhmoe_row(shared_expert_id=383)
     separated = _fhmoe_row(gate_mode="GateMode.SEPARATED")
@@ -271,7 +280,7 @@ def test_rows_without_a_plan_row_say_why(tmp_path):
     ]
 
 
-def test_a_row_whose_cells_do_not_come_back_has_none(tmp_path):
+def test_a_row_whose_cells_do_not_come_back_is_held_as_its_cells(tmp_path):
     from moe_dispatch import arch_sim
 
     with arch_sim.simulated_arch("gfx942_cu80"):
@@ -282,10 +291,16 @@ def test_a_row_whose_cells_do_not_come_back_has_none(tmp_path):
             [_IMPL.format(m=1, k2=""), _IMPL.format(m=2, k2="stage2")],
         )
         rows, skipped = convert.convert_table(table, "gfx942", 80)
-    assert [r["token"] for r in rows] == ["1"]
+    assert [r["token"] for r in rows] == ["1", "2"]
+    assert rows[0]["structure"] and not rows[0].get(tuned_plans.CELLS)
+    assert (
+        tuned_plans.decode_cells(rows[1][tuned_plans.CELLS])["kernelName2"] == "stage2"
+    )
     ((key, reason),) = skipped
     assert key[2] == 2
-    assert reason.endswith(": the cells do not come back: kernelName2 'stage2' vs ''")
+    assert reason.endswith(
+        ": the cells do not come back: kernelName2 'stage2' vs '' (cells kept)"
+    )
 
 
 def test_the_committed_converted_tables_are_the_shipped_ones():
@@ -320,7 +335,6 @@ def test_merged_tables_read_the_files_as_their_merge(tmp_path):
     assert convert.cells(next(iter(alone[0].values())))["xbf16"] == 1
     ((key, _),) = tables[str(lacking)][0].items()
     assert key[:2] == ("gfx950", 256)
-    assert not any("merged.csv" in str(k[0]) for k in tuned._LAST_READ)
 
     twice = tmp_path / "twice.csv"
     twice.write_text(f"{_MAIN_HEADER}\n{_ROWS['ck_2stage']}\n")
@@ -356,25 +370,45 @@ def test_the_shipped_sources_are_the_legacy_files():
     assert fhmoe == convert.CONFIGS / "tuned_fhmoe.csv"
 
 
-def test_the_plan_file_reads_converted_rows(tmp_path, monkeypatch):
+def test_converted_rows_read_back_as_the_legacy_rows_cells(tmp_path, monkeypatch):
     _, table = _table(
         tmp_path, _MAIN_HEADER, [_ROWS["ck_2stage"], _ROWS["opus_2stage"]]
     )
     rows, _ = convert.convert_table(table, "gfx950", 256)
-    plan_file = tmp_path / "converted.csv"
-    with open(plan_file, "w", newline="") as f:
-        writer = csv.DictWriter(f, tuned_plans.COLUMNS + convert.INFO_COLUMNS)
-        writer.writeheader()
-        writer.writerows(rows)
-    monkeypatch.setenv(envs.AITER_MOEV2_TUNED_PLANS, str(plan_file))
+    plan_file = _plan_file(tmp_path, rows)
+    monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, str(plan_file))
+    monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "replace")
     tuned.clear_cache()
-    for key, out in zip(table[0], rows):
+    for key, row in table[0].items():
         problem = convert.problem_of(
             dict(zip(tuned.index_columns(False), key)), "gfx950", 256
         )
-        assert tuned_plans.lookup(problem) == (
-            (
-                tuned_plans.structure_names(out["structure"]),
-                tuned_plans.decode_candidates(out["candidates"]),
-            ),
-        )
+        found = tuned_table.lookup(problem)
+        assert (found.tuner, found.cells) == ((), convert.cells(row))
+
+
+def test_row_cells_hold_what_dispatch_reads():
+    row = {
+        "kernelName1": "k1",
+        "kernelName2": "Null",
+        "block_m": np.int64(32),
+        "ksplit": 0,
+        "run_1stage": 1,
+        "flat": 0,
+        "us": 1.5,
+        "route_bucket": "b1",
+        "min_route_blocks": math.nan,
+    }
+    cells = convert.row_cells(row)
+    assert cells == {
+        "kernelName1": "k1",
+        "kernelName2": "",
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": 1,
+        "flat": 0,
+        "route_bucket": "b1",
+    }
+    assert type(cells["block_m"]) is int
+    two_stage = convert.row_cells({**row, "run_1stage": 0})
+    assert two_stage["kernelName2"] == "Null"
