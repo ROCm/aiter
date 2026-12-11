@@ -6,7 +6,7 @@ Use --scenario tune [--csv-path input.csv]; tuned parameters are optional.
 Use --tune-from-scratch to build the starting config from CLI workload options.
 SUPPORTED_PARAMS defines the candidates and search order. Change one parameter
 group at a time, optimizing GEMM1+GEMM2 latency for uniform random inputs.
-Each GEMM searches tile M and the supported N/K pairs jointly.
+Both GEMMs share tile M; each stage searches that M with its own N/K pairs.
 Tuning uses only uniform random data with auto scales for correctness and timing.
 Each trial reuses the benchmark in a fresh subprocess, bounded by --tune-timeout.
 Results: best.csv, summary.json, per-trial logs and failures.json. Failed
@@ -35,7 +35,10 @@ from unittest import mock
 
 # Stage 1 / stage 2 CSV columns. These pairs are not separate search axes.
 STAGE_AXES = {
-    "tile": (("tile_m", "tile_n", "tile_k"), ("tile_m2", "tile_n2", "tile_k2")),
+    "tile": (
+        ("tile_m", "tile_m2", "tile_n", "tile_k"),
+        ("tile_m", "tile_m2", "tile_n2", "tile_k2"),
+    ),
     "wave_grid": (("m_warp", "n_warp"), ("m_warp2", "n_warp2")),
     "num_buffers": (("num_buffers",), ("num_buffer_stage2",)),
     "cluster": (("cluster_m", "cluster_n"), ("cluster_m2", "cluster_n2")),
@@ -45,7 +48,7 @@ STAGE_AXES = {
 # Curated from existing grouped-MoE CSV settings; edit this table to tune.
 SUPPORTED_PARAMS = {
     "tile": tuple(
-        (tile_m, *tile_nk)
+        (tile_m, tile_m, *tile_nk)
         for tile_m, tile_nk in itertools.product(
             (16, 32, 64, 128, 256),
             ((128, 128), (128, 256), (256, 128), (256, 256), (384, 128), (512, 128)),
@@ -72,7 +75,7 @@ class _TuningError(RuntimeError):
 
 
 def candidate_axes() -> list[tuple]:
-    """Expand the candidate table into independent stage-specific coordinates."""
+    """Expand stage-specific candidates, updating both M tiles together."""
     axes = []
     for name, candidates in SUPPORTED_PARAMS.items():
         values = [
@@ -85,12 +88,14 @@ def candidate_axes() -> list[tuple]:
 
 def is_valid(row: dict, model_dim: int, inter_dim: int) -> tuple[bool, str | None]:
     """Check basic parameter compatibility; compilation decides resource limits."""
+    if int(row["tile_m"]) != int(row["tile_m2"]):
+        return False, "GEMM1 and GEMM2 must use the same tile_m when tuning"
     for stage, n_dim in enumerate((2 * inter_dim, model_dim)):
 
         def values(axis, stage=stage):
             return tuple(int(row[field]) for field in STAGE_AXES[axis][stage])
 
-        tile_m, tile_n, tile_k = values("tile")
+        tile_m, _, tile_n, tile_k = values("tile")
         wave_m, wave_n = values("wave_grid")
         (buffers,) = values("num_buffers")
         (split_k,) = values("split_k")
