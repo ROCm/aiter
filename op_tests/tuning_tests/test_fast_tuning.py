@@ -574,6 +574,45 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             self.assertEqual(result[0]["e2e_us"], 80.0)
             self.assertEqual(second.read_bytes(), before)
 
+    def test_e2e_restores_active_serving_table_after_timing(self):
+        import tempfile
+
+        import aiter.fused_moe as fmoe
+        from aiter.jit.core import AITER_CONFIGS
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([384])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = shapes
+        tuner.keys = tuner.columns = shapes.columns.tolist()
+        with tempfile.TemporaryDirectory() as directory:
+            active, target = (
+                Path(directory) / n for n in ("serving.csv", "output.csv")
+            )
+            shapes.to_csv(active, index=False)
+            shapes.iloc[:0].to_csv(target, index=False)
+
+            def measure(args):
+                snapshot = Path(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE)
+                self.assertTrue(snapshot.exists())
+                self.assertNotIn(snapshot, (target, active))
+                self.assertEqual(fmoe.cfg_2stages_stage2_fp8, ({}, {}))
+                return [{"status": "ok", "e2e_us": 10}]
+
+            with (
+                mock.patch.dict(os.environ, AITER_CONFIG_FMOE=str(active)),
+                mock.patch.object(tuner, "run_config", side_effect=measure),
+            ):
+                AITER_CONFIGS.get_config_file.cache_clear()
+                try:
+                    tuner._gfx942_e2e_baselines(
+                        SimpleNamespace(tune_file=str(target)), shapes, target
+                    )
+                    self.assertEqual(Path(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE), active)
+                    self.assertIsNone(fmoe.cfg_2stages_stage2_fp8)
+                finally:
+                    AITER_CONFIGS.get_config_file.cache_clear()
+
     def test_invalid_moe_reference_is_inconclusive(self):
         import torch
 

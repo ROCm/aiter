@@ -1068,7 +1068,7 @@ class FmoeTuner(TunerCommon):
         "config_env_name": "AITER_CONFIG_FMOE",
     }
 
-    def _clear_op_caches(self):
+    def _clear_op_caches(self, *, benchmarking=True):
         import aiter.fused_moe as fmoe_module
 
         if hasattr(fmoe_module, "cfg_2stages"):
@@ -1076,9 +1076,19 @@ class FmoeTuner(TunerCommon):
         # --run_config times the rows of the given table, also with
         # AITER_FLYDSL_STAGE2_FP8=1: no row of the stage2 FP8 table replaces them.
         if hasattr(fmoe_module, "cfg_2stages_stage2_fp8"):
-            fmoe_module.cfg_2stages_stage2_fp8 = ({}, {})
+            fmoe_module.cfg_2stages_stage2_fp8 = ({}, {}) if benchmarking else None
         if hasattr(fmoe_module, "get_2stage_cfgs"):
             fmoe_module.get_2stage_cfgs.cache_clear()
+
+    def _restore_config_env(self, env_name, old_val, old_rebuild=0):
+        super()._restore_config_env(env_name, old_val, old_rebuild)
+        if env_name:
+            from aiter.jit.core import AITER_CONFIGS
+
+            # The benchmark may have cached a private CSV that is about to
+            # disappear. Resolve the restored environment on the next call.
+            AITER_CONFIGS.get_config_file.cache_clear()
+            self._clear_op_caches(benchmarking=False)
 
     def _setup_specific_arguments(self):
 
