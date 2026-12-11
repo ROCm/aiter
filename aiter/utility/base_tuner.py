@@ -685,13 +685,16 @@ class TunerCommon:
                     tunedf.loc[missing, "gfx"] = self.get_gfx()
         return tunedf
 
+    def _get_stored_retune_shapes(self, path):
+        return self.get_untuned_gemm_list(path)
+
     def get_retune_gemm_list(self, args):
         """get retune gemm list from tune_file and untune_file"""
         if args.untune_file is None:
             raise ValueError("untune_file must be specified for retuning")
         if self.get_out_file(args.tune_file) == args.untune_file:
             # retune all shapes in tune_file
-            self.untunedf = self.get_untuned_gemm_list(args.untune_file)
+            self.untunedf = self._get_stored_retune_shapes(args.untune_file)
             gfx = self.get_gfx()
             cu_num = self.get_cu_num()
             if "gfx" not in self.untunedf.columns:

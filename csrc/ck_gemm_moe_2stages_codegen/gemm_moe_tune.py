@@ -7124,8 +7124,8 @@ class FmoeTuner(TunerCommon):
             return ensure_gfx_column(frame)
         return super()._normalize_tuned_identity(frame)
 
-    def get_untuned_gemm_list(self, untuned_gemm_file):
-        frame = super().get_untuned_gemm_list(untuned_gemm_file)
+    def _get_stored_retune_shapes(self, path):
+        frame = super()._get_stored_retune_shapes(path)
         if "cu_num" in frame:
             return self._normalize_tuned_identity(frame)
         return frame
@@ -7197,10 +7197,22 @@ class FmoeTuner(TunerCommon):
         # A duplicate anywhere can invalidate the whole first read, including
         # fallback dispatch for shapes that have no explicit tuning row.
         retry = measure(shapes.loc[failed])
+        # A repeatable numerical mismatch establishes that the current selection
+        # is incorrect. A runner failure leaves its correctness and latency unknown.
+        unresolved = [
+            i
+            for i, result in retry.items()
+            if not valid(result)
+            and not (
+                result["status"].startswith("mismatch:")
+                and timings[i]["status"].startswith("mismatch:")
+            )
+        ]
         timings.update(retry)
-        unresolved = [i for i, result in retry.items() if not valid(result)]
         if unresolved:
             existing = self._normalize_tuned_identity(_read_csv(output_file))
+            if "_tag" in existing:
+                existing = existing[existing["_tag"].fillna("") != "flydsl_fallback"]
             keys = self._normalize_fp8_columns(existing[self.keys].copy())
             stored = set(keys.itertuples(index=False, name=None))
             for i in unresolved:
@@ -7358,7 +7370,7 @@ class FmoeTuner(TunerCommon):
                 status = results_cur[result_index]["status"]
                 err_ratio = results_cur[result_index].get("err_ratio", 0)
                 # skip invalid kernel
-                if e2e_us < 0 or status != "ok":
+                if status != "ok" or not math.isfinite(e2e_us) or e2e_us <= 0:
                     print(
                         f"{k['name']} {RED} {e2e_us=:.3f} {status=} {END} {kernelName1}"
                     )

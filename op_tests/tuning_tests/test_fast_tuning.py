@@ -250,6 +250,33 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             winner = tuned.lookup(problem, tables)
             self.assertEqual(winner["kernelName1"], f"impl__flydsl_gfx942__{config}")
 
+            # A slower but correct candidate may replace a repeatably incorrect
+            # winner, or introduce a default when only a fallback tag exists.
+            for tag, status in (
+                ("", "mismatch:err_ratio=1"),
+                ("flydsl_fallback", "error:launch"),
+            ):
+                with self.subTest(tag=tag):
+                    pd.DataFrame(
+                        [dict(native, _tag=tag)], columns=tuner.columns + ["_tag"]
+                    ).to_csv(output, index=False)
+                    tuner.untunedf = pd.DataFrame([valid])
+                    baseline.side_effect = None
+                    baseline.return_value = [{"status": status, "e2e_us": 30.0}]
+                    tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+                    tables = tuned.read_table(str(output), tuner.keys, False)
+                    if tag:
+                        tagged = tuned.read_table(
+                            str(output), tuner.keys, False, tag=tag
+                        )
+                        self.assertEqual(
+                            tuned.lookup(problem, tagged)["kernelName1"], "old-native"
+                        )
+                    self.assertEqual(
+                        tuned.lookup(problem, tables)["kernelName1"],
+                        f"impl__flydsl_gfx942__{config}",
+                    )
+
     def test_numeric_arch_placeholders_in_tuner_and_serving(self):
         import pandas as pd
 
@@ -287,6 +314,67 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             self.assertEqual(result, {2: good, 6: good, 8: failed})
             self.assertEqual(
                 measure.call_args.args[1]["token"].tolist(), [64, 128, 256]
+            )
+
+    def test_failed_baselines_retry_mismatches_and_fallback_only_rows(self):
+        import tempfile
+
+        import pandas as pd
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = ["token"]
+        shapes = pd.DataFrame({"token": [32, 64, 128, 256]})
+        mismatch = {"status": "mismatch:catastrophic err_ratio=1", "e2e_us": 37.0}
+        error = {"status": "error:launch", "e2e_us": -1}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tuned.csv"
+            shapes.assign(_tag=["", "flydsl_fallback", "", "0"]).to_csv(
+                output, index=False
+            )
+            with mock.patch.object(
+                tuner,
+                "_run_config_for_shapes",
+                side_effect=[
+                    [mismatch, error, error, mismatch],
+                    [mismatch, error, mismatch, error],
+                ],
+            ):
+                result = tuner._gfx942_e2e_baselines(None, shapes, output)
+            self.assertEqual(result, {0: mismatch, 1: error})
+
+    def test_grouped_retune_separate_cu_only_shapes_use_current_arch(self):
+        import tempfile
+
+        import pandas as pd
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.GroupedFmoeTuner.__new__(moe.GroupedFmoeTuner)
+        tuner.keys = ["gfx", "cu_num", "token"]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "untuned.csv"
+            output = Path(directory) / "tuned.csv"
+            pd.DataFrame({"cu_num": [256, 80], "token": [32, 64]}).to_csv(
+                source, index=False
+            )
+            args = SimpleNamespace(
+                all=True, untune_file=str(source), tune_file=str(output), verbose=False
+            )
+            with (
+                mock.patch.object(tuner, "get_gfx", return_value="gfx1250"),
+                mock.patch.object(tuner, "get_cu_num", return_value=256),
+                mock.patch.object(
+                    tuner,
+                    "get_tuned_gemm_list",
+                    return_value=pd.DataFrame(columns=tuner.keys),
+                ),
+            ):
+                tuner.pre_process(args)
+            self.assertEqual(
+                tuner.untunedf.to_dict("records"),
+                [{"gfx": "gfx1250", "cu_num": 256, "token": 32}],
             )
 
 
