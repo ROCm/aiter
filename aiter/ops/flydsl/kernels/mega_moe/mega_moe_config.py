@@ -842,12 +842,15 @@ def unfused_reason(plan: MegaMoEBundlePlan, *, small_m: bool = True) -> str:
     """Why ``plan`` takes the staged route for a call with max_tokens (route_for), for the refusal's message."""
     if not plan.small_m_mtprs and not plan.large_m:
         return (
-            "it builds no fused route: a layout outside FUSED_LAYOUTS (one EP rank, GLM-5.2 on 4 ranks and layouts "
-            "without a tune are not fused), fanout masks, a part without the small-input kernel's 8 XCDs x 32 CUs, "
-            "or neither routed=True nor small_m_mtprs"
+            "it builds no fused route: its layout is not one of FUSED_LAYOUTS (one EP rank, GLM-5.2 on 4 ranks and "
+            "layouts without a tune are not fused), or it was built with routed=False or with small_m_mtprs=() "
+            "below the LARGE_M_MTPRS capacities"
         )
     if not small_m:
-        return "forward_prequant has no small-input route and the instance no large-input one"
+        return (
+            "forward_prequant takes the large-input route only (prequantized input has no small-input route), "
+            "which an instance below the LARGE_M_MTPRS capacities does not build"
+        )
     return f"its small-input capacities {plan.small_m_mtprs} end below the call and it has no large-input route"
 
 
@@ -895,7 +898,6 @@ def fused_layout_supported(
     quant: str,
     swiglu_limit: float,
     act: str = "silu",
-    fanout_masks: tuple[int, ...] = (),
 ) -> bool:
     """Whether the fused kernels support this layout: one of FUSED_LAYOUTS with a FUSED_QUANTS quant and the SwiGLU
     clamp and act it is served with (10.0 and SiLU unless _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list it), on gfx950.
@@ -911,7 +913,6 @@ def fused_layout_supported(
         and quant in FUSED_QUANTS
         and swiglu_limit == _FUSED_SWIGLU_LIMITS.get(layout, 10.0)
         and act == _FUSED_ACTS.get(layout, "silu")
-        and not fanout_masks
     )
 
 
@@ -1960,7 +1961,6 @@ def instance_bundle_plan(
     mtpr: int,
     *,
     arch: str,
-    num_cu: int,
     world_size: int,
     model_dim: int,
     inter_dim: int,
@@ -1969,15 +1969,15 @@ def instance_bundle_plan(
     quant: str,
     swiglu_limit: float,
     act: str = "silu",
-    fanout_masks: tuple[int, ...] = (),
     small_m_mtprs: tuple[int, ...] | None = None,
-    routed: bool = False,
+    routed: bool = True,
     stage2_p2p_quant: str = P2P_QUANT_AUTO,
     combine_wire: str = "auto",
 ) -> MegaMoEBundlePlan:
-    """Bundle plan of a MegaMoEV2 instance on ``arch`` with ``num_cu`` CUs, as its constructor builds it: the fused
-    routes the layout supports (fused_layout_supported) when ``routed`` or pinned by ``small_m_mtprs``; under
-    ``combine_wire="bf16"`` each sends BF16 combine rows."""
+    """Bundle plan of a MegaMoEV2 instance on ``arch``, as its constructor builds it: the fused routes the layout
+    supports (fused_layout_supported) when ``routed`` or pinned by ``small_m_mtprs``; under ``combine_wire="bf16"``
+    each sends BF16 combine rows. The staged route's fanout masks (a staged dispatch hint) do not enter it.
+    """
     epr = experts // world_size
     small = instance_small_m_mtprs(
         small_m_mtprs, routed, world_size, epr, model_dim, inter_dim
@@ -1992,7 +1992,6 @@ def instance_bundle_plan(
         quant=quant,
         swiglu_limit=swiglu_limit,
         act=act,
-        fanout_masks=fanout_masks,
     )
     large_m = (
         fused
@@ -2013,7 +2012,7 @@ def instance_bundle_plan(
         model_dim=model_dim,
         inter_dim=inter_dim,
         world_size=world_size,
-        small_m_mtprs=tuple(small) if fused and small_m_cu_supported(num_cu) else (),
+        small_m_mtprs=tuple(small) if fused else (),
         large_m=large_m,
     )
 

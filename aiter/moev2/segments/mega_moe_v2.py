@@ -48,10 +48,6 @@ def _config():
     return mega_moe_config
 
 
-def _num_cu(device) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
 @dataclass(frozen=True)
 class MegaV2Spec:
     """A `MegaMoEV2` instance: its constructor arguments besides the rank and the
@@ -72,15 +68,13 @@ class MegaV2Spec:
     situ_beta: float = 1.0
     situ_linear_beta: float = 1.0
     small_m_mtprs: tuple | None = None
-    routed: bool = False
+    routed: bool = True
 
-    def bundle_plan(self, arch: str, num_cu: int):
-        """The instance's bundle plan, as its constructor builds it on `arch` with
-        `num_cu` CUs."""
+    def bundle_plan(self, arch: str):
+        """The instance's bundle plan, as its constructor builds it on `arch`."""
         return _config().instance_bundle_plan(
             self.max_tok_per_rank,
             arch=arch,
-            num_cu=num_cu,
             world_size=self.world_size,
             model_dim=self.model_dim,
             inter_dim=self.inter_dim,
@@ -89,7 +83,6 @@ class MegaV2Spec:
             quant=self.quant,
             swiglu_limit=float(self.swiglu_limit),
             act=self.act,
-            fanout_masks=tuple(int(m) for m in self.fanout_masks),
             small_m_mtprs=self.small_m_mtprs,
             routed=self.routed,
             stage2_p2p_quant=self.stage2_p2p_quant,

@@ -548,9 +548,8 @@ def _v4_template(max_tokens, shared=False, weights=None, **kw):
 
 @pytest.fixture
 def device(monkeypatch):
-    """A gfx950 with 256 CUs, as the template reads it."""
+    """A gfx950, as the template reads it."""
     monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(path, "_num_cu", lambda device: 256)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
 
@@ -623,9 +622,9 @@ def test_template_fuses_the_shared_expert_routes(device):
 @pytest.mark.parametrize(
     "kw, route, dispatch",
     [
-        ({}, "staged:8192", "compact"),  # not routed: legacy's default
-        ({"max_tokens": 128}, "staged:128", "fixed_slot"),
-        ({"max_tokens": 128, "routed": True}, "small_m:256", "fixed_slot"),
+        ({"routed": False}, "staged:8192", "compact"),
+        ({"max_tokens": 128, "routed": False}, "staged:128", "fixed_slot"),
+        ({"max_tokens": 128}, "small_m:256", "fixed_slot"),
     ],
 )
 def test_template_routes(device, kw, route, dispatch):
@@ -760,7 +759,7 @@ def _fake_module(built, small=None):
         if small is not None:
             spec = dataclasses.replace(spec, small_m_mtprs=small)
         mega = _Fake(
-            spec.bundle_plan("gfx950", 256),
+            spec.bundle_plan("gfx950"),
             quant=kw["quant"],
             rank=kw["rank"],
             ctor=kw,
@@ -893,6 +892,7 @@ def test_staged_engine_binds_and_runs(streams, device, monkeypatch, shared):
         topk=TOPK,
         max_tokens_per_rank=16,
         fuse_shared_expert=shared,
+        routed=False,
     )
     built, appended = [], []
 
@@ -990,6 +990,7 @@ def test_a_prepared_instance_serves_only_its_rank_of_its_group(
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=64,
+        routed=False,
     )
     built = []
     _engine(template, built, rank=3)
@@ -1018,6 +1019,7 @@ def test_the_engines_group_must_be_mori_s_world(streams, device, monkeypatch):
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=64,
+        routed=False,
     )
     built = []
     with pytest.raises(ValueError, match="rank 0 of a 4-rank group, MORI PE 4 of 8"):
@@ -1092,6 +1094,7 @@ def test_engine_refuses_counts_above_the_instance_capacity(
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=32768,
+        routed=False,
     )
     built = []
     engine = _engine(template, built, max_tokens=32769)

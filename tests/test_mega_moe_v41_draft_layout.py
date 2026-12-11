@@ -328,7 +328,7 @@ def test_one_rank_has_no_fused_route():
     is refused (MegaMoEV2._route) and max_tokens=None runs staged."""
     assert not fused_layout_supported(**DRAFT_EP1)
     for mtpr in (256, 512, 16384):
-        plan = cfg.instance_bundle_plan(mtpr, num_cu=256, routed=True, **DRAFT_EP1)
+        plan = cfg.instance_bundle_plan(mtpr, **DRAFT_EP1)
         assert plan.small_m_mtprs == () and not plan.large_m
         assert plan.route_for(min(10, mtpr))[0] == ROUTE_STAGED
         assert "one EP rank" in cfg.unfused_reason(plan)

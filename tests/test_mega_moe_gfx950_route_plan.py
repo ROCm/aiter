@@ -218,7 +218,6 @@ def test_fused_layout_gate():
     ):
         assert not fused_layout_supported(**{**V4_PRO, field: value}), field
     assert not fused_layout_supported(**V4_PRO, act="situv2")
-    assert not fused_layout_supported(**V4_PRO, fanout_masks=(3,) * 8)
     assert small_m_cu_supported(256) and not small_m_cu_supported(128)
 
 
@@ -1723,7 +1722,7 @@ def test_routed_calls_never_stage(layout, quant):
     """On a fused layout every call of a routed instance (both fused routes built) at a power-of-two capacity up to
     32768 that passes max_tokens takes a fused route: the small-input route up to 512 rows a rank, the large-input
     route for the rest, launching a config its runtime builds. Without the small-input route (prequantized input, or
-    a part without 256 CUs) the large-input route takes every call from capacity 1024; below it such a call stages.
+    small_m_mtprs=()) the large-input route takes every call from capacity 1024; below it no fused route does.
     """
     shape = _ROUTED_LAYOUTS[layout]
     for log2 in range(16):
@@ -2055,7 +2054,6 @@ def test_production_profiles_route_fused():
             plan = instance_bundle_plan(
                 mtpr,
                 arch=aot.ARCH,
-                num_cu=aot.NUM_CU,
                 world_size=world,
                 model_dim=model_dim,
                 inter_dim=inter_dim,

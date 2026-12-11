@@ -7,10 +7,10 @@ legacy's order (the call's route, the shared expert's handling, the launch strea
 then the route's runtime or the staged steps), with the instance's own kernels and
 bundle entries. `claims`: a gfx950 device; elsewhere the call stays legacy.
 
-`MegaMoEV2Template` serves the segment to `MoeEngine` with one instance (staged, as
-legacy's constructor and vLLM build it, or routed) and a caller's per-layer handling:
-the shared-expert route, then the layer's weights bound, then the forward with the
-bucket's `max_tokens` (routed only).
+`MegaMoEV2Template` serves the segment to `MoeEngine` with one instance (routed, or
+staged with `routed=False`) and a caller's per-layer handling: the shared-expert
+route, then the layer's weights bound, then the forward with the bucket's
+`max_tokens` (routed only).
 """
 
 import functools
@@ -28,7 +28,6 @@ from ..segments.mega_moe_v2 import (
     MegaV2Spec,
     _config,
     _mega,
-    _num_cu,
     structure,
 )
 
@@ -184,8 +183,8 @@ class MegaMoEV2Template(PlanSource):
     last) and each token one more route, appended by the engine
     (`routing.shared_route`). `max_tokens_per_rank`: the instance's capacity, the
     largest `StepInfo.max_tokens_across_ranks` (a power of two). The other fields are
-    the constructor's; `routed` (default False, as the constructor's; todo 2.43)
-    builds the small- and large-input routes the layout supports.
+    the constructor's; `routed` (default True, as the constructor's) builds the small-
+    and large-input routes the layout supports, `routed=False` the staged route only.
     `mask_invalid_slots`: the forward argument (None or False: off).
 
     One instance. A bucket's forwards pass `max_tokens` = the bucket's padded count
@@ -216,7 +215,7 @@ class MegaMoEV2Template(PlanSource):
     situ_beta: float = 1.0
     situ_linear_beta: float = 1.0
     small_m_mtprs: tuple | None = None
-    routed: bool = False
+    routed: bool = True
     fuse_shared_expert: bool = False
     mask_invalid_slots: bool | None = None
 
@@ -304,8 +303,7 @@ class MegaMoEV2Template(PlanSource):
                     f"{NAME}: MegaMoEV2 runs on gfx950; this device is "
                     f"{get_gfx_runtime()}"
                 )
-            device = torch.device("cuda", torch.cuda.current_device())
-            self._plan = self.spec().bundle_plan(get_gfx_runtime(), _num_cu(device))
+            self._plan = self.spec().bundle_plan(get_gfx_runtime())
         return self._plan
 
     def segment(self) -> MegaMoEV2Segment:

@@ -2313,17 +2313,18 @@ class SmallMRuntime:
             if act == "situv2" else {})}
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self.dev = torch.device("cuda", rank if device is None else device)
-        # Built directly, the runtime checks the layout MegaMoEV2 gates it to (the kernel splits its
-        # work over 8 XCDs and bakes in the FUSED_LAYOUTS shapes), instead of failing at compile.
-        if not (
-            fused_layout_supported(
-                arch=get_gfx_runtime(), world_size=self.world_size, model_dim=self.model_dim,
-                inter_dim=self.inter_dim, experts=self.experts, topk=self.topk, quant=quant,
-                swiglu_limit=self.swiglu_limit, act=self.act,
-            )
-            and small_m_cu_supported(torch.cuda.get_device_properties(self.dev).multi_processor_count)
+        # Built directly, the runtime checks the layout MegaMoEV2 gates it to (the kernel bakes in the
+        # FUSED_LAYOUTS shapes), instead of failing at compile.
+        if not fused_layout_supported(
+            arch=get_gfx_runtime(), world_size=self.world_size, model_dim=self.model_dim,
+            inter_dim=self.inter_dim, experts=self.experts, topk=self.topk, quant=quant,
+            swiglu_limit=self.swiglu_limit, act=self.act,
         ):
-            raise ValueError("SmallMRuntime supports the fused layouts on 8-XCD gfx950 only")
+            raise ValueError("SmallMRuntime supports the fused layouts on gfx950 only")
+        # The kernel splits its work over the 8 XCDs x 32 CUs every gfx950 has.
+        num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
+        if not small_m_cu_supported(num_cu):
+            raise RuntimeError(f"the small-input kernel needs the 256 CUs of a gfx950; this device has {num_cu}")
         # The config of every token bucket. The ranks of a launch may pick different buckets, so the knobs that
         # change what ranks or launches exchange are the same for every bucket (one protocol per runtime).
         self._configs = {
