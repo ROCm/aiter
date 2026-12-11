@@ -7235,6 +7235,8 @@ class FmoeTuner(TunerCommon):
         )
 
     def _gfx942_e2e_baselines(self, args, shapes, config_files):
+        from aiter.jit.core import AITER_CONFIGS
+
         def valid(result):
             us = result["e2e_us"]
             return result["status"] == "ok" and math.isfinite(us) and us > 0
@@ -7258,7 +7260,16 @@ class FmoeTuner(TunerCommon):
             config = os.pathsep.join(sources)
 
             def measure(frame):
-                results = self._run_config_for_shapes(args, frame, config_file=config)
+                try:
+                    merged = AITER_CONFIGS.update_config_files(
+                        config, "tuned_fmoe", "AITER_CONFIG_FMOE", output_dir=directory
+                    )
+                except (OSError, ValueError, RuntimeError) as error:
+                    return {
+                        i: {"status": f"error:{error}", "e2e_us": -1}
+                        for i in frame.index
+                    }
+                results = self._run_config_for_shapes(args, frame, config_file=merged)
                 return dict(zip(frame.index, results, strict=True))
 
             timings = measure(shapes)
@@ -7270,6 +7281,16 @@ class FmoeTuner(TunerCommon):
                     else:
                         # An unsuccessful launch does not establish that the
                         # candidate improves the serving table or its heuristic.
+                        token = int(shapes.at[i, "token"])
+                        bucket = int(
+                            _gfx942_serving_shapes(shapes.loc[[i]])["token"].iloc[0]
+                        )
+                        print(
+                            f"Skipping serving bucket {bucket}, token {token}: "
+                            f"baseline inconclusive ({timings[i]['status']}, "
+                            f"{timings[i]['e2e_us']} us; retry {result['status']}, "
+                            f"{result['e2e_us']} us)."
+                        )
                         del timings[i]
         return timings
 
@@ -7304,7 +7325,17 @@ class FmoeTuner(TunerCommon):
         )
         # Additional CSVs are read-only. Inserting a key owned by one of
         # them into the first file would break the runtime duplicate check.
-        additional = os.fspath(args.tune_file).split(os.pathsep)[1:]
+        config_files = os.fspath(args.tune_file)
+        is_default = os.path.realpath(config_files) == os.path.realpath(
+            AITER_CONFIG_FMOE
+        )
+        if is_default and not os.getenv("AITER_CONFIG_FMOE", "").strip():
+            from aiter.jit.core import model_config_files
+
+            config_files = os.pathsep.join(
+                [config_files, *model_config_files("tuned_fmoe")]
+            )
+        additional = config_files.split(os.pathsep)[1:]
         if additional:
             tables = [
                 default_tuned_rows(
@@ -7315,11 +7346,18 @@ class FmoeTuner(TunerCommon):
                 != os.path.realpath(self.get_out_file(args.tune_file))
             ]
             if tables:
-                owned = pd.MultiIndex.from_frame(pd.concat(tables)[self.keys])
-                keys = pd.MultiIndex.from_frame(
-                    _gfx942_serving_shapes(physical[self.keys])
+                # Model CSVs mix boolean flags with integer 0/1. Tuple keys
+                # preserve the serving dictionary's equality across both types.
+                owned = set(
+                    pd.concat(tables)[self.keys].itertuples(index=False, name=None)
                 )
-                physical = physical.loc[~keys.isin(owned)]
+                keys = _gfx942_serving_shapes(physical[self.keys])
+                physical = physical.loc[
+                    [
+                        key not in owned
+                        for key in keys.itertuples(index=False, name=None)
+                    ]
+                ]
         # A winner serves its whole bucket. Measure its representative and each requested width.
         shapes = pd.concat([physical, _gfx942_serving_shapes(physical)])
         shapes = shapes.drop_duplicates(subset=self.keys).reset_index(drop=True)
@@ -7344,8 +7382,13 @@ class FmoeTuner(TunerCommon):
             return
 
         results_base = self._gfx942_e2e_baselines(
-            args, shapes.loc[list(problems)], args.tune_file
+            args, shapes.loc[list(problems)], config_files
         )
+        if not results_base:
+            print(
+                "No candidate timings collected: all eligible baselines were inconclusive."
+            )
+            return
         problems = {i: problems[i] for i in results_base}
         better_kernels = {}
 

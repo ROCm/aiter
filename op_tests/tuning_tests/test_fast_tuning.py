@@ -141,7 +141,6 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
         import pandas as pd
         import torch
 
-        from aiter.jit.core import AITER_CONFIGS
         from aiter.moev2.dispatch import tuned
         from aiter.moev2.problem import MoeProblem
         from aiter.ops.flydsl import fused_moe_gfx942
@@ -233,13 +232,6 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             def time_baseline(args, frame, config_file):
                 self.assertEqual(frame.to_dict("records"), [valid])
                 source = moe._read_csv(config_file)
-                try:
-                    AITER_CONFIGS._raise_on_duplicate_shapes(
-                        source, [(config_file, source)], "tuned_fmoe"
-                    )
-                except RuntimeError as error:
-                    self.assertIn("duplicate shape", str(error))
-                    return [{"status": str(error), "e2e_us": -1}]
                 kept = source.loc[
                     (source["kernelName1"] == "old-native") & source["use_g1u1"], "us"
                 ]
@@ -249,7 +241,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             baseline.side_effect = time_baseline
             candidate.side_effect = measure
             tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
-            self.assertEqual(baseline.call_count, 2)
+            baseline.assert_called_once()
             candidate.assert_called_once()
             self.assertIs(tuner.untunedf, rows)
             tables = tuned.read_table(str(output), tuner.keys, False)
@@ -507,10 +499,16 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 ) as measure,
                 mock.patch.object(tuner, "run_config") as candidate,
             ):
-                tuner.e2e_tune(args)
+                with mock.patch("builtins.print") as report:
+                    tuner.e2e_tune(args)
+                messages = "\n".join(str(c.args[0]) for c in report.call_args_list)
+                self.assertIn("Skipping serving bucket 131072, token 131072", messages)
+                self.assertIn("error:launch", messages)
+                self.assertIn("No candidate timings collected", messages)
+                self.assertNotIn("No improvements found", messages)
             for call_args, kwargs in measure.call_args_list:
                 self.assertEqual(call_args[1]["token"].tolist(), [131072])
-                self.assertEqual(len(kwargs["config_file"].split(os.pathsep)), 2)
+                self.assertEqual(len(kwargs["config_file"].split(os.pathsep)), 1)
                 self.assertNotEqual(kwargs["config_file"], config)
             self.assertEqual(measure.call_count, 2)
             candidate.assert_not_called()
@@ -535,6 +533,35 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 self.assertEqual(winner["kernelName1"], "stored")
             self.assertEqual(second.read_bytes(), before[1])
 
+    def test_default_e2e_tune_preserves_shipped_ptpc_bucket(self):
+        import tempfile
+
+        from aiter.jit.core import model_config_files
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shipped = "dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv"
+        self.assertIn(shipped, [Path(p).name for p in model_config_files("tuned_fmoe")])
+        shapes = _ptpc_shapes([32])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = shapes
+        tuner.keys = tuner.columns = shapes.columns.tolist()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "aiter/configs/tuned_fmoe.csv"
+            output.parent.mkdir(parents=True)
+            shapes.iloc[:0].to_csv(output, index=False)
+            before = output.read_bytes()
+            args = SimpleNamespace(tune_file=str(output), select="latency")
+            with (
+                mock.patch.object(moe, "AITER_CONFIG_FMOE", str(output)),
+                mock.patch.dict(os.environ, AITER_CONFIG_FMOE=""),
+                mock.patch.object(tuner, "_run_config_for_shapes") as baseline,
+                mock.patch.object(tuner, "run_config") as candidate,
+            ):
+                tuner.e2e_tune(args)
+            baseline.assert_not_called()
+            candidate.assert_not_called()
+            self.assertEqual(output.read_bytes(), before)
+
     def test_e2e_baseline_duplicate_repair_only_touches_private_sources(self):
         import tempfile
 
@@ -553,15 +580,22 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             before = second.read_bytes()
 
             def measure(args, frame, config_file):
-                try:
-                    merged = AITER_CONFIGS.update_config_files(
-                        config_file, "tuned_fmoe", "AITER_CONFIG_FMOE"
-                    )
-                except RuntimeError as error:
-                    self.assertIn("duplicate shape", str(error))
-                    return [{"status": "error:duplicate", "e2e_us": -1}]
-                primary, _ = tuned.read_table(merged, tuner.keys, False)
+                merged = Path(config_file)
+                self.assertNotIn(merged, (first, second))
+                self.assertNotEqual(merged.parent.name, "aiter_configs")
+                primary, _ = tuned.read_table(str(merged), tuner.keys, False)
                 self.assertEqual(len(primary), 1)
+                # Interleave a different real serving merge before reading the
+                # measured table again, as another tuner on the node could.
+                other = first.with_name("competing.csv")
+                _ptpc_shapes([256]).assign(us=12).to_csv(other, index=False)
+                competing = AITER_CONFIGS.update_config_files(
+                    os.pathsep.join(map(str, (first, other))),
+                    "tuned_fmoe",
+                    "AITER_CONFIG_FMOE",
+                )
+                self.assertNotEqual(str(merged), competing)
+                self.assertEqual(moe._read_csv(merged)["token"].tolist(), [32])
                 return [{"status": "ok", "e2e_us": 80.0}]
 
             with mock.patch.object(
@@ -570,7 +604,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 result = tuner._gfx942_e2e_baselines(
                     None, shapes, os.pathsep.join(map(str, (first, second)))
                 )
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 1)
             self.assertEqual(result[0]["e2e_us"], 80.0)
             self.assertEqual(second.read_bytes(), before)
 

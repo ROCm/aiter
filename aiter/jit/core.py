@@ -767,7 +767,12 @@ class AITER_CONFIG:
         return [k for k in keys if k in merge_df.columns] or None
 
     def update_config_files(
-        self, file_path: str, merge_name: str, env_name: str | None = None
+        self,
+        file_path: str,
+        merge_name: str,
+        env_name: str | None = None,
+        *,
+        output_dir=None,
     ):
         path_list = file_path.split(os.pathsep) if file_path else []
         if len(path_list) <= 1:
@@ -863,7 +868,11 @@ class AITER_CONFIG:
         import tempfile
         from pathlib import Path
 
-        config_path = Path(tempfile.gettempdir()) / "aiter_configs"
+        config_path = (
+            Path(output_dir)
+            if output_dir is not None
+            else Path(tempfile.gettempdir()) / "aiter_configs"
+        )
         if not config_path.exists():
             config_path.mkdir(parents=True, exist_ok=True)
         new_file_path = str(config_path / f"{merge_name}.csv")
