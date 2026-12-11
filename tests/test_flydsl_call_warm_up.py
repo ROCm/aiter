@@ -704,7 +704,6 @@ def test_torch_compile_traces_through_an_entry_without_a_graph_break(entry):
     assert cw._local.call is None and not entry
 
 
-
 _FIRST_CALL_COMPILED = r"""
 import sys, torch
 import torch._dynamo as dynamo
@@ -757,6 +756,7 @@ def test_a_process_first_entry_call_under_torch_compile_fullgraph(warm_up):
     assert done.returncode == 0 and done.stdout.strip().endswith("ok"), (
         done.stdout[-2000:] + done.stderr[-4000:]
     )
+
 
 # --- Frames: where a call is warmed up ---------------------------------------
 
@@ -2182,6 +2182,10 @@ def _run(command, env, cwd):
         # (7) activations preshuffled in row pairs (an odd M padded by a
         # row), captured at an even M, which does not show the padding.
         ("gemm_abpreshuffle_6144_7168", 512, "gfx1250"),
+        # (8) a staged call (fused_moe_prepare_stage2) of a top-1 MXFP4
+        # shape whose tuned rows are 1-stage below 128 tokens, where the
+        # runtime refuses a staged call.
+        ("staged_topk1", 256, "gfx950"),
     ],
 )
 def test_a_warmed_up_call_builds_nothing_at_any_token_count(tmp_path, case, m0, arch):
@@ -2230,4 +2234,6 @@ def test_a_warmed_up_call_builds_nothing_at_any_token_count(tmp_path, case, m0, 
     assert code == 0, out[-4000:]
     totals = json.loads(report.read_text())["totals"]
     assert totals["miss"] == 0 and totals["error"] == 0, out[-4000:]
-    assert totals["hit"] >= (1 if case.startswith("mega_") else 40), totals
+    # (The runtime refuses a staged call of staged_topk1 below 128 tokens.)
+    least = 1 if case.startswith("mega_") else 30 if case == "staged_topk1" else 40
+    assert totals["hit"] >= least, totals

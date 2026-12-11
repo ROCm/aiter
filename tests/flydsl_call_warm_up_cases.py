@@ -156,11 +156,22 @@ def scenario(name, m):
         )
     if name == "dsv41_flash":  # DSV4.1 Flash routed a4w4 (the tuned shape itself)
         return fused_moe, moe_call(m, 5120, 640, 384, 6, FP4)
+    if name == "staged_topk1":
+        # fused_moe_prepare_stage2 on a tuned top-1 MXFP4 shape whose rows
+        # below 128 tokens are 1-stage: the runtime refuses a staged call there.
+        return staged_moe, moe_call(m, 4096, 512, 256, 1, FP4)
     if name.startswith("mega_"):
         return "mega", MEGA[name]
     if name.startswith("gemm_"):
         return gemm_call(name, m)
     raise KeyError(name)
+
+
+def staged_moe(**kw):
+    """A staged fused MoE: ``fused_moe_prepare_stage2``, then its stage 2."""
+    from aiter.fused_moe import fused_moe_prepare_stage2, fused_moe_run_stage2
+
+    return fused_moe_run_stage2(fused_moe_prepare_stage2(**kw))
 
 
 def _empty(*shape, dtype):

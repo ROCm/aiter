@@ -1634,7 +1634,11 @@ def _fused_moe_impl(
     if _stage2_override is not None and (
         metadata.run_1stage or metadata.full_impl is not None
     ):
-        raise RuntimeError("_stage2_override requires a two-stage MoE config")
+        # The config of this token count has no separate stage 2: a refusal
+        # of the call (still a RuntimeError, as fused_moe_prepare_stage2
+        # documents), which a FlyDSL call replay tells from a failure by its
+        # type (aiter/utility/unsupported.py).
+        raise UnsupportedRuntime("_stage2_override requires a two-stage MoE config")
     if presorted_aux and not metadata.output_aux:
         presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     asm_mode = AsmMoeMode(metadata.flat)
