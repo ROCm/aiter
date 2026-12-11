@@ -403,12 +403,19 @@ def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left):
     )
     assert err_lse == 0, f"{err_lse:.2%} of LSE elements outside tolerance"
 
-    # timed launches write a NaN-filled preallocated output; every launch must
-    # reproduce the first result bit for bit
-    out_t = torch.full_like(out, float("nan"))
-    (_, lse_t), us = run_perftest(call, out_t)
-    assert torch.equal(out_t.view(torch.int16), out.view(torch.int16))
-    assert torch.equal(lse_t, lse)
+    # Untimed relaunches into NaN-poisoned buffers must reproduce the first
+    # result bit for bit. The wrapper allocates the LSE, so a freed NaN block
+    # of the same size is offered to the caching allocator right before each call.
+    out_r = torch.empty_like(out)
+    for _ in range(10):
+        out_r.fill_(float("nan"))
+        poison = torch.full_like(lse, float("nan"))
+        del poison
+        _, lse_r = call(out_r)
+        assert torch.equal(out_r.view(torch.int16), out.view(torch.int16))
+        assert torch.equal(lse_r, lse)
+
+    _, us = run_perftest(call, torch.empty_like(out))
 
     q_pos = torch.arange(seqlen_k - seqlen_q, seqlen_k)
     first_key = (q_pos - window_left).clamp(min=0) if window_left >= 0 else 0

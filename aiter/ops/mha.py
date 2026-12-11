@@ -1170,7 +1170,8 @@ def fmha_fwd_mxfp8_asm(
       is read on the host). The logit is softmax_scale * q_scale * k_scale *
       (q . k) and the output is multiplied by v_scale. The LSE is always
       computed. Q must be a bshd view of contiguous bhsd memory and ``out``
-      must have its strides.
+      must have its strides. Run one eager paged call with the largest shape
+      before capturing a HIP graph that contains paged calls.
 
     Returns:
         (out, lse). The kernel always touches the lse buffer; when
@@ -1242,13 +1243,20 @@ def _fmha_fwd_mxfp8_paged_asm(
 
 
 # Per-device buffer of e8m0 unit scales (0x7f bytes) for the paged kernels,
-# grown on demand so steady-state calls allocate nothing.
+# grown on demand so steady-state calls allocate nothing. A fill issued during
+# graph capture would only be recorded, so the buffer must be created eagerly.
 _FMHA_PAGED_UNIT_SCALES: dict = {}
 
 
 def _fmha_paged_unit_scales(device: torch.device, nbytes: int) -> Tensor:
     buf = _FMHA_PAGED_UNIT_SCALES.get(device)
     if buf is None or buf.numel() < nbytes:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "fmha_fwd_mxfp8_asm: run the paged path eagerly with the largest "
+                "shape before graph capture (its scale buffer cannot be created "
+                "during capture)"
+            )
         buf = torch.full(
             (max(nbytes, 1 << 20),), 0x7F, dtype=torch.uint8, device=device
         )
