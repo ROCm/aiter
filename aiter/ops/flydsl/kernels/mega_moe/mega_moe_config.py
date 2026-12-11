@@ -73,7 +73,7 @@ V41_FLASH_DRAFT_TOPK = 3
 # Its EP8, EP4 and EP2 layouts, 16 / 32 / 64 experts a rank (the target model's widths): fused layouts whose
 # small-input route takes up to 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR), the large-input one (BF16 rows,
 # large_m_bf16_wire) the larger calls. Every route of each returns BF16 rows (BF16_RETURN_LAYOUTS). One rank is not
-# an expert-parallel layout: no fused route serves it.
+# an expert-parallel layout: no fused route serves it, its staged route returns BF16 rows too.
 V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
 V41_FLASH_EP4_DRAFT_LAYOUT = (4, V41_FLASH_DRAFT_EXPERTS // 4, 5120, 2304)
 V41_FLASH_EP2_DRAFT_LAYOUT = (2, V41_FLASH_DRAFT_EXPERTS // 2, 5120, 2304)
@@ -145,7 +145,9 @@ FUSED_QUANTS = ("a8w4", "a4w4")
 # small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
 # the default (non-mega) MoE backend, whose MoRI combine returns BF16: every V4.1-Flash draft layout, whatever its
 # expert-parallel width.
-BF16_RETURN_LAYOUTS = frozenset(V41_FLASH_DRAFT_LAYOUTS)
+BF16_RETURN_LAYOUTS = frozenset(
+    (*V41_FLASH_DRAFT_LAYOUTS, (1, V41_FLASH_DRAFT_EXPERTS, 5120, 2304))
+)
 K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 # EPLB redundant-expert profiles (r32 / r64) share V4-Pro's shape and FP4
 # prelude but have no per-bucket tuner of their own.

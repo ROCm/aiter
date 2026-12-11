@@ -7,7 +7,7 @@ Calls up to 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR) take the small-input rout
 route, whose configs send BF16 rows (large_m_bf16_wire). Every route returns BF16 rows (BF16_RETURN_LAYOUTS): the
 small-input configs are the 48-expert EP8 tune with a BF16 GEMM2 return on every rank, and the staged route's
 p2p_quant "auto" resolves to "none" at every capacity. One rank (128 experts) is not an expert-parallel layout: no
-fused route, and no BF16 return of its own. The target-model layouts keep their returns. The multi-GPU check (8
+fused route; its staged route returns BF16 rows the same way. The target-model layouts keep their returns. The multi-GPU check (8
 ranks: the BF16 return of the configs, and the 1024-row small-input runtime on a hot-expert route against the fp32
 reference, no rank sending FP8 rows) is op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci.
 """
@@ -325,6 +325,7 @@ def test_other_layouts_keep_their_returns(mtpr):
             (8, 16, 5120, 2304),
             (4, 32, 5120, 2304),
             (2, 64, 5120, 2304),
+            (1, 128, 5120, 2304),
         }
     )
     for shape in TARGET_SHAPES:
@@ -351,11 +352,13 @@ def test_one_rank_has_no_fused_route():
 
 
 @pytest.mark.parametrize(
-    "shape", (DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE), ids=lambda s: f"ep{s['world_size']}"
+    "shape",
+    (DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE, DRAFT_EP1_SHAPE),
+    ids=lambda s: f"ep{s['world_size']}",
 )
 @pytest.mark.parametrize("mtpr", [b for b in TOKEN_BUCKETS if b >= 16])
 def test_narrow_draft_layouts_stage_bf16_at_every_capacity(shape, mtpr):
-    """The draft MoE on 4 / 2 ranks (the DEP4 / DEP2 draft instance has a 16384-token capacity, where "auto"
+    """The draft MoE on 4 / 2 / 1 ranks (the DEP4 / DEP2 draft instance has a 16384-token capacity, where "auto"
     picked FP8 rows) returns BF16 rows on its staged route; only the return format and the FP8-only aligned-pair
     Stage2 differ from what "auto" picked before."""
     plan = build_mega_moe_bundle_plan(mtpr, **shape)
