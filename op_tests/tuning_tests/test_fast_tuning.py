@@ -1547,6 +1547,110 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             self.assertEqual(result[0]["e2e_us"], 80.0)
             self.assertEqual(second.read_bytes(), before)
 
+    def test_e2e_baseline_measures_active_stage2_fallback_and_preserves_ownership(self):
+        import tempfile
+
+        import pandas as pd
+        import torch
+
+        import aiter.fused_moe as fmoe
+        from aiter.moev2.dispatch.resolver import select_row
+        from aiter.moev2.problem import MoeProblem
+        from aiter.ops.flydsl import fused_moe_gfx942 as fly
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([32768, 131072])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = shapes
+        tuner.keys = list(shapes.columns)
+        schema = (
+            REPO_ROOT
+            / "aiter/configs/model_configs/dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv"
+        )
+        tuner.columns = pd.read_csv(schema, nrows=0).columns.drop("_tag").tolist()
+        problem = MoeProblem.from_legacy_key(
+            131072,
+            5120,
+            576,
+            385,
+            7,
+            torch.bfloat16,
+            torch.float8_e4m3fnuz,
+            torch.float8_e4m3fnuz,
+            moe.QuantType.per_Token,
+            True,
+            moe.ActivationType.Silu,
+            False,
+            0,
+            0,
+            arch="gfx942",
+            cu_num=80,
+        )
+        for candidate_us, change_override, saved in [
+            (80, False, False),
+            (40, False, True),
+            (40, True, False),
+        ]:
+            with (
+                self.subTest(us=candidate_us, changed=change_override),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                output, override = (
+                    Path(directory) / n for n in ("main.csv", "stage2.csv")
+                )
+                first = shapes.iloc[:1]
+                first.assign(kernelName1="default", us=100).to_csv(output, index=False)
+                first.assign(kernelName1="override", us=60).to_csv(
+                    override, index=False
+                )
+                before = output.read_bytes()
+                measured = []
+
+                def measure(
+                    args,
+                    target_fused_moe=None,
+                    *,
+                    measured=measured,
+                    change_override=change_override,
+                    first=first,
+                    override=override,
+                    candidate_us=candidate_us,
+                    **kwargs,
+                ):
+                    measured.append(tuner.untunedf.token.tolist())
+                    if target_fused_moe is None:
+                        row = select_row(problem, [])
+                        latency = row["us"]
+                    else:
+                        if change_override:
+                            first.assign(kernelName1="new", us=20).to_csv(
+                                override, index=False
+                            )
+                        latency = candidate_us
+                    return [{"status": "ok", "e2e_us": latency}] * len(tuner.untunedf)
+
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        AITER_FLYDSL_STAGE2_FP8="1",
+                        AITER_CONFIG_FMOE_STAGE2_FP8=str(override),
+                        AITER_MXFP4_TUNE_SWIGLU_LIMIT="",
+                    ),
+                    mock.patch.object(
+                        fly, "get_tune_space", return_value=["32_128_128_True"]
+                    ),
+                    mock.patch.object(tuner, "run_config", side_effect=measure),
+                ):
+                    tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+                    self.assertIsNone(fmoe.cfg_2stages_stage2_fp8)
+                self.assertEqual(measured, [[131072], [131072]])
+                if saved:
+                    self.assertEqual(
+                        pd.read_csv(output).token.tolist(), [32768, 131072]
+                    )
+                else:
+                    self.assertEqual(output.read_bytes(), before)
+
     def test_e2e_restores_active_serving_table_after_timing(self):
         import tempfile
 

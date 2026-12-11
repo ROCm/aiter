@@ -70,6 +70,7 @@ from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
+    _flydsl_stage2_fp8_enabled,
     get_flydsl_activation_name,
     resolve_swiglu_limit,
 )
@@ -511,6 +512,17 @@ def _e2e_config_files(tune_file):
 
         return os.pathsep.join([config_files, *model_config_files("tuned_fmoe")])
     return config_files
+
+
+def _e2e_stage2_files():
+    from aiter.jit.core import AITER_CONFIG_FMOE_STAGE2_FP8, model_config_files
+
+    if not _flydsl_stage2_fp8_enabled():
+        return ""
+    explicit = os.environ.get("AITER_CONFIG_FMOE_STAGE2_FP8", "").strip()
+    return explicit or os.pathsep.join(
+        [AITER_CONFIG_FMOE_STAGE2_FP8, *model_config_files("tuned_stage2_fp8_fmoe")]
+    )
 
 
 def _gfx942_hidden_dtype(value):
@@ -1209,6 +1221,8 @@ class FmoeTuner(TunerCommon):
         "config_env_name": "AITER_CONFIG_FMOE",
     }
 
+    _e2e_baseline_stage2 = ({}, {})
+
     def _clear_op_caches(self, *, benchmarking=True):
         import aiter.fused_moe as fmoe_module
 
@@ -1217,7 +1231,9 @@ class FmoeTuner(TunerCommon):
         # --run_config times the rows of the given table, also with
         # AITER_FLYDSL_STAGE2_FP8=1: no row of the stage2 FP8 table replaces them.
         if hasattr(fmoe_module, "cfg_2stages_stage2_fp8"):
-            fmoe_module.cfg_2stages_stage2_fp8 = ({}, {}) if benchmarking else None
+            fmoe_module.cfg_2stages_stage2_fp8 = (
+                self._e2e_baseline_stage2 if benchmarking else None
+            )
         if hasattr(fmoe_module, "get_2stage_cfgs"):
             fmoe_module.get_2stage_cfgs.cache_clear()
 
@@ -7415,55 +7431,89 @@ class FmoeTuner(TunerCommon):
             .isin(self.tunedf[dedup_cols].apply(tuple, axis=1))
         )
 
+    def _e2e_private_config(self, directory, files, name, env):
+        from aiter.jit.core import AITER_CONFIGS
+
+        # The serving merge can repair CSVs. Only give it private copies.
+        originals = {}
+        for i, source in enumerate(os.fspath(files).split(os.pathsep)):
+            if os.path.isfile(source):
+                copy = str(Path(directory) / f"{name}-{i}.csv")
+                shutil.copyfile(source, copy)
+                originals[copy] = source
+        if not originals:
+            if env != "AITER_CONFIG_FMOE":
+                raise FileNotFoundError(f"No existing serving config in {files}")
+            # A new primary output starts with the serving heuristic.
+            empty = str(Path(directory) / f"{name}-empty.csv")
+            pd.DataFrame(columns=self.columns).to_csv(empty, index=False)
+        try:
+            merged = AITER_CONFIGS.update_config_files(
+                os.pathsep.join(originals) if originals else empty,
+                name,
+                env,
+                output_dir=directory,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            message = str(error)
+            for private, original in originals.items():
+                message = message.replace(private, original)
+            raise ValueError(
+                f"Cannot load serving config {files}: {message}"
+            ) from error
+        return merged, originals
+
     @contextmanager
     def _e2e_serving_snapshot(self, config_files, wanted):
-        from aiter.jit.core import AITER_CONFIGS
         from aiter.moev2.dispatch.tuned import (
             default_tuned_rows,
             lookup_table_key,
             read_table,
         )
 
-        # Serving may repair duplicate rows before it raises. Preserve the
-        # source files and only measure a configuration serving can load as-is.
         with tempfile.TemporaryDirectory() as directory:
-            sources = []
-            overlay_keys = set()
+            merged, copies = self._e2e_private_config(
+                directory, config_files, "tuned_fmoe", "AITER_CONFIG_FMOE"
+            )
             primary = pd.DataFrame(columns=self.keys)
-            originals = {}
-            for i, source in enumerate(os.fspath(config_files).split(os.pathsep)):
-                if os.path.isfile(source):
-                    copy = Path(directory) / f"{i}.csv"
-                    shutil.copyfile(source, copy)
-                    sources.append(str(copy))
-                    originals[str(copy)] = source
-                    rows = _read_e2e_output(copy, self.keys)
-                    if i == 0:
-                        primary = rows
-                    else:
-                        rows = default_tuned_rows(self._normalize_tuned_identity(rows))
-                        overlay_keys.update(
-                            rows[self.keys].itertuples(index=False, name=None)
-                        )
-            if not sources:
-                header = Path(directory) / "empty.csv"
-                pd.DataFrame(columns=self.columns).to_csv(header, index=False)
-                sources.append(str(header))
-            config = os.pathsep.join(sources)
-
-            try:
-                merged = AITER_CONFIGS.update_config_files(
-                    config, "tuned_fmoe", "AITER_CONFIG_FMOE", output_dir=directory
-                )
-            except (OSError, ValueError, RuntimeError) as error:
-                message = str(error)
-                for private, original in originals.items():
-                    message = message.replace(private, original)
-                raise ValueError(
-                    f"Cannot load serving config {config_files}: {message}"
-                ) from error
+            overlay_keys = set()
+            first = os.fspath(config_files).split(os.pathsep)[0]
+            for copy, original in copies.items():
+                rows = _read_e2e_output(copy, self.keys)
+                if original == first:
+                    primary = rows
+                else:
+                    rows = default_tuned_rows(self._normalize_tuned_identity(rows))
+                    overlay_keys.update(
+                        rows[self.keys].itertuples(index=False, name=None)
+                    )
 
             tables = read_table(merged, self.keys, False, share=False)
+            stage2 = ({}, {})
+            stage2_files = _e2e_stage2_files()
+            if stage2_files:
+                override, _ = self._e2e_private_config(
+                    directory,
+                    stage2_files,
+                    "tuned_stage2_fp8_fmoe",
+                    "AITER_CONFIG_FMOE_STAGE2_FP8",
+                )
+                stage2 = (read_table(override, self.keys, False, share=False)[0], {})
+                applicable = stage2[0]
+                if normalize_swiglu_limit(
+                    os.environ.get("AITER_MXFP4_TUNE_SWIGLU_LIMIT") or None
+                ):
+                    # Serving skips stage2 overrides when choosing a tagged SiLU row.
+                    quant_types = {str(q) for q in RUNTIME_SILU_LIMIT_QUANT_TYPES}
+                    applicable = {
+                        k: r
+                        for k, r in applicable.items()
+                        if k[7] != str(ActivationType.Silu) or k[11] not in quant_types
+                    }
+                # Exact activation only. Within a token tier the override has
+                # priority; a larger default tier continues to beat a smaller override.
+                tables = (ChainMap(applicable, tables[0]), tables[1])
+                overlay_keys.update(applicable)
             exact = self._e2e_bucket_rows(primary, wanted)
             dependents = _e2e_candidate_dependents(tables, wanted)
             selection = {}
@@ -7478,7 +7528,12 @@ class FmoeTuner(TunerCommon):
                 selection[key] = _E2EServingBucket(
                     (tier, serving, exact.get(key)), dependents[key]
                 )
-            yield merged, selection, overlay_keys
+            previous = self._e2e_baseline_stage2
+            self._e2e_baseline_stage2 = stage2
+            try:
+                yield merged, selection, overlay_keys
+            finally:
+                self._e2e_baseline_stage2 = previous
 
     def _gfx942_e2e_baselines(self, args, shapes, merged):
         def valid(result):
@@ -7531,9 +7586,10 @@ class FmoeTuner(TunerCommon):
 
     def _save_e2e_winners(self, output_file, config_files, winners, snapshot):
         winners = winners.assign(_tag="")
-        with _e2e_table_locks(_e2e_config_files(config_files)), _e2e_output_lock(
-            output_file
-        ):
+        sources = _e2e_config_files(config_files)
+        with _e2e_table_locks(
+            os.pathsep.join([sources, _e2e_stage2_files()])
+        ), _e2e_output_lock(output_file):
             new_keys = winners[self.keys].apply(tuple, axis=1)
             with self._e2e_serving_snapshot(
                 _e2e_config_files(config_files), set(snapshot)
@@ -7676,22 +7732,28 @@ class FmoeTuner(TunerCommon):
             print("No eligible gfx942 FlyDSL shapes to tune.")
             return
 
-        route_path = getattr(args, "e2e_routes", None)
-        if route_path:
-            # Keep an immutable input selection across the baseline, retry and
-            # candidate calls even if the capture file changes during tuning.
-            args = argparse.Namespace(**vars(args))
-            args._captured_e2e_routes = _load_e2e_routes(
-                route_path, shapes.loc[positions]
-            )
-            print(
-                f"Using captured E2E routing from {route_path} for {len(args._captured_e2e_routes)} physical shape(s)."
-            )
         with self._e2e_serving_snapshot(config_files, requested) as (
             merged,
             snapshot,
-            _,
+            owned,
         ):
+            positions = [
+                i for i in positions if tuple(serving_keys.loc[i]) not in owned
+            ]
+            if not positions:
+                print("Eligible buckets are already owned by a serving overlay.")
+                return
+            route_path = getattr(args, "e2e_routes", None)
+            if route_path:
+                # Keep an immutable input selection across the baseline, retry and
+                # candidate calls even if the capture file changes during tuning.
+                args = argparse.Namespace(**vars(args))
+                args._captured_e2e_routes = _load_e2e_routes(
+                    route_path, shapes.loc[positions]
+                )
+                print(
+                    f"Using captured E2E routing from {route_path} for {len(args._captured_e2e_routes)} physical shape(s)."
+                )
             results_base = self._gfx942_e2e_baselines(
                 args, shapes.loc[positions], merged
             )
