@@ -15,6 +15,31 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 
+def _ptpc_shapes(tokens, index=None):
+    import pandas as pd
+
+    from aiter.moev2.dispatch.tuned import index_columns
+
+    row = (
+        "gfx942",
+        80,
+        0,
+        5120,
+        576,
+        385,
+        7,
+        "ActivationType.Silu",
+        "torch.bfloat16",
+        "torch.float8_e4m3fnuz",
+        "torch.float8_e4m3fnuz",
+        "QuantType.per_Token",
+        True,
+        False,
+    )
+    keys = index_columns(False)
+    return pd.DataFrame([dict(zip(keys, row), token=t) for t in tokens], index=index)
+
+
 class TestFastScanCliSafety(unittest.TestCase):
     def test_generic_fmoe_rejects_fast_scan_before_dispatch(self):
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
@@ -81,6 +106,77 @@ class TestFastScanCliSafety(unittest.TestCase):
                 self.assertRaises(SystemExit),
             ):
                 tuner.parse_args()
+
+
+class TestGfx942FlydslTuningFilter(unittest.TestCase):
+    def test_mixed_boolean_keys_survive_serving_merge(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.moev2.dispatch import tuned
+
+        shapes = _ptpc_shapes([32, 256])
+        keys = list(shapes.columns)
+        with tempfile.TemporaryDirectory() as directory:
+            base, overlay = (
+                Path(directory) / name for name in ("base.csv", "overlay.csv")
+            )
+            shapes.iloc[:1].assign(kernelName1="first", us=20).to_csv(base, index=False)
+            other = shapes.iloc[1:].assign(
+                use_g1u1=1, doweight_stage1=0, kernelName1="second", us=21
+            )
+            other.to_csv(overlay, index=False)
+
+            def merge():
+                return AITER_CONFIGS.update_config_files(
+                    os.pathsep.join(map(str, (base, overlay))),
+                    "tuned_fmoe",
+                    output_dir=directory,
+                )
+
+            tables = tuned.read_table(merge(), keys, False)
+            for key, name in zip(
+                shapes.itertuples(index=False, name=None), ("first", "second")
+            ):
+                with self.subTest(token=key[2]):
+                    hit, tier = tuned.lookup_table_key(key, tables)
+                    self.assertIsNotNone(hit)
+                    self.assertEqual((hit["kernelName1"], tier), (name, key[2]))
+            other.assign(token=32).to_csv(overlay, index=False)
+            before = (base.read_bytes(), overlay.read_bytes())
+            with self.assertRaisesRegex(
+                RuntimeError, "Equivalent boolean and numeric MoE flags"
+            ):
+                merge()
+            self.assertEqual((base.read_bytes(), overlay.read_bytes()), before)
+
+    def test_dedicated_serving_tables_reject_boolean_aliases_in_both_orders(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = (Path(directory) / n for n in ("a.csv", "b.csv"))
+            row = _ptpc_shapes([512])
+            row.assign(kernelName1="first", us=1).to_csv(first, index=False)
+            row.assign(
+                use_g1u1="1", doweight_stage1="0", kernelName1="second", us=2
+            ).to_csv(second, index=False)
+            original = (first.read_bytes(), second.read_bytes())
+            for table in ("tuned_swiglu_limit_fmoe", "tuned_stage2_fp8_fmoe"):
+                for order in ((first, second), (second, first)):
+                    with self.subTest(table=table, first=order[0].name):
+                        with self.assertRaisesRegex(
+                            RuntimeError, "Equivalent boolean and numeric MoE flags"
+                        ):
+                            AITER_CONFIGS.update_config_files(
+                                os.pathsep.join(map(str, order)),
+                                table,
+                                output_dir=directory,
+                            )
+                        self.assertEqual(
+                            (first.read_bytes(), second.read_bytes()), original
+                        )
 
 
 class TestMxfp4ActivationPrecision(unittest.TestCase):

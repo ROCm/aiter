@@ -91,18 +91,35 @@ def index_columns(dedicated: bool) -> list:
     return list(INDEX_COLUMNS + (DEDICATED_INDEX_COLUMNS if dedicated else ()))
 
 
-def ensure_gfx_column(df):
+def ensure_gfx_column(df, *, legacy_gfx=None):
     """Guarantee a usable `gfx` column, migrating legacy cu_num-only CSVs."""
     if "gfx" not in df.columns:
         df = df.copy()
-        df["gfx"] = df["cu_num"].map(gfx_from_cu_num)
+        df["gfx"] = (
+            legacy_gfx if legacy_gfx is not None else df["cu_num"].map(gfx_from_cu_num)
+        )
         return df
     # Backfill placeholder/missing gfx (e.g. 0 filled when merging a config
     # that lacks the column against ones that have it).
-    bad = df["gfx"].isna() | df["gfx"].astype(str).isin(["0", "", "nan", "None"])
+    gfx = df["gfx"]
+    bad = gfx.isna() | gfx.astype(str).str.strip().isin(["0", "0.0", "", "nan", "None"])
     if bad.any():
         df = df.copy()
-        df.loc[bad, "gfx"] = df.loc[bad, "cu_num"].map(gfx_from_cu_num)
+        df["gfx"] = gfx.astype(object).where(
+            ~bad,
+            (
+                legacy_gfx
+                if legacy_gfx is not None
+                else df.loc[bad, "cu_num"].map(gfx_from_cu_num)
+            ),
+        )
+    return df
+
+
+def default_tuned_rows(df):
+    """Rows available to the ordinary untagged serving lookup."""
+    if "_tag" in df:
+        return df[df["_tag"].fillna("") != FLYDSL_FALLBACK_TAG]
     return df
 
 
@@ -111,22 +128,24 @@ def ensure_gfx_column(df):
 _LAST_READ: dict = {}
 
 
-def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
+def read_table(tune_file, _INDEX_COLS, dedicated, tag=None, *, share=True):
     """Read one tuned CSV into `(primary, fallback)` dicts keyed on `_INDEX_COLS`.
 
     `fallback` ignores `act_type` and is empty for a dedicated table. A `tag` keeps
     only the rows with that `_tag` (rows tuned with a swiglu_limit); such a read is
-    not shared through `_LAST_READ`.
+    not shared through `_LAST_READ`. Pass `share=False` for a temporary snapshot.
     """
     import pandas as pd
 
-    df = pd.read_csv(tune_file)
-    df = ensure_gfx_column(df)
+    from aiter.jit.core import normalize_fmoe_flags
+
+    df = pd.read_csv(tune_file, dtype={"_tag": str})
+    df = normalize_fmoe_flags(ensure_gfx_column(df))
     if tag is not None:
         tags = df["_tag"] if "_tag" in df.columns else pd.Series("", index=df.index)
         df = df[tags.fillna("").astype(str) == tag]
-    elif "_tag" in df.columns:
-        df = df[df["_tag"].fillna("") != FLYDSL_FALLBACK_TAG]
+    else:
+        df = default_tuned_rows(df)
 
     # Primary dict: keep original act_type for exact-match lookup.
     df_primary = df.copy()
@@ -143,7 +162,7 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
 
     if dedicated:
         result = (primary, {})
-        if tag is None:
+        if tag is None and share:
             _LAST_READ[(tune_file, dedicated)] = result
         return result
 
@@ -173,7 +192,7 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
     fallback = df_fallback.set_index(_INDEX_COLS).to_dict("index")
 
     result = (primary, fallback)
-    if tag is None:
+    if tag is None and share:
         _LAST_READ[(tune_file, dedicated)] = result
     return result
 
@@ -233,11 +252,14 @@ def table_for(problem):
     return _default_table() if tune_file is None else _dedicated_table(tune_file)
 
 
+def activation_disabled_key(key):
+    return key[:7] + (_ACT_TYPE_DISABLED_KEY,) + key[8:]
+
+
 def lookup_keys(problem):
     """`(keys, keys_disabled)` the legacy lookup uses; `keys` is also the log key."""
     keys = problem.log_keys()
-    keys_disabled = keys[:7] + (_ACT_TYPE_DISABLED_KEY,) + keys[8:]
-    return keys, keys_disabled
+    return keys, activation_disabled_key(keys)
 
 
 _shared_stage2_fp8_table = None
@@ -285,13 +307,20 @@ def lookup_with_tier(problem, tables=None):
     c2s = table_for(problem) if tables is None else tables
     if not c2s:
         return None, None
-    keys, keys_disabled = lookup_keys(problem)
-    dedicated = problem.extras.get("tuned_table") is not None
-    token = problem.shape.m
-    primary, fallback = c2s
-    lookup_keys_ = keys[:7] + (str(problem.activation.activation),) + keys[8:]
+    keys = problem.log_keys()
+    key = keys[:7] + (str(problem.activation.activation),) + keys[8:]
+    return lookup_table_key(
+        key, c2s, dedicated=problem.extras.get("tuned_table") is not None
+    )
+
+
+def lookup_table_key(key, tables, *, dedicated=False):
+    """Look up a literal serving key, including activation and token-tier fallbacks."""
+    token = key[2]
+    keys_disabled = activation_disabled_key(key)
+    primary, fallback = tables
     tier = token
-    result = primary.get(lookup_keys_, None)
+    result = primary.get(key, None)
     if result is None and not dedicated:
         result = fallback.get(keys_disabled, None)
     # Tier fallback: if current tier not found, try smaller tiers in descending order
@@ -300,7 +329,7 @@ def lookup_with_tier(problem, tables=None):
         for fallback_tier in reversed(_PADDED_M_TIERS[:tier_idx]):
             tier = fallback_tier
             # keys layout: (gfx, cu_num, token, ...); replace token (idx 2).
-            keys_fb = lookup_keys_[:2] + (fallback_tier,) + lookup_keys_[3:]
+            keys_fb = key[:2] + (fallback_tier,) + key[3:]
             keys_fb_disabled = keys_disabled[:2] + (fallback_tier,) + keys_disabled[3:]
             result = primary.get(keys_fb, None)
             if result is None:
