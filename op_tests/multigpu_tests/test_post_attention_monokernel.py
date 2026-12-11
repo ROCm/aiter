@@ -10,9 +10,9 @@ one again, each on a stand-in attention output that differs per rank and call. A
 every call's result must match, bit for bit and on every rank, the A6W6 host ops on the
 output all-to-all's result (RCCL's) with the same epilogue; the plain projection must also
 be within MXFP6 error of the BF16 one. A flag that landed before its data, or a stale line
-of a receive buffer, shows as a mismatch. Then one call is timed. With --wrap the calls take
-the flags across their 32-bit wrap. Before the worlds run, MORI_ENABLE_SDMA off must be
-refused.
+of a receive buffer, shows as a mismatch. A call on another stream must then be refused, and
+one call is timed. With --wrap the calls take the flags across their 32-bit wrap. Before the
+worlds run, MORI_ENABLE_SDMA off must be refused.
 
 A world reruns, up to three times, when no rank reports an error and every rank that died
 by a signal was bootstrapping MORI, as in MORI's bootstrap port race. A death after that
@@ -173,6 +173,7 @@ def test_monokernel(world_size, rows, heads_local, out_features, wrap, rounds):
             # The checked calls take the flags from 2**31 - 2 on, across 2**31.
             mono._skip_calls(2**31 - 3)
         check()
+        _check_stream_refusal(call)
     except Exception as exc:  # noqa: BLE001
         failure = exc
         traceback.print_exc()
@@ -281,6 +282,19 @@ def _run_world(world_size, cases):
             codes,
         )
     raise RuntimeError(f"world {world_size}: ranks died in all {ATTEMPTS} attempts")
+
+
+def _check_stream_refusal(call):
+    """A call on another stream than the session's first is refused before it runs
+    anything, so no rank goes on alone."""
+    with torch.cuda.stream(torch.cuda.Stream()):
+        try:
+            call()
+        except RuntimeError as exc:
+            if "stream" in str(exc):
+                return
+            raise
+    raise AssertionError("a call on another stream was not refused")
 
 
 def _check_sdma_refusal():
