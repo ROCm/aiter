@@ -2934,6 +2934,96 @@ def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k, causal)
         assert error < 1e-2, (b, error.item())
 
 
+_HD128_RECIPES_64 = ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")
+
+
+def _pin_per_tensor_scale(x, channel=0):
+    """Make row (b, 0, 0) of every batch 128 * e_channel: the largest value of each batch, also
+    after FP8's Hadamard rotation (11.3 in every lane), so per-tensor scales are one batch's."""
+    x[:, 0, 0] = 0
+    x[:, 0, 0, channel] = 128.0
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 validation")
+@parametrize(
+    "recipe, causal", [(r, c) for r in _HD128_RECIPES_64 for c in (False, True)]
+)
+def test_mha_v4_hd128_addresses_batches_past_4gib(recipe, causal):
+    # 1 GiB of output (and BF16 Q) per batch: batch 4 starts at 4 GiB.
+    torch.manual_seed(56)
+    batch = 5
+    q = torch.randn((batch, 32768, 128, 128), device="cuda", dtype=torch.bfloat16)
+    _pin_per_tensor_scale(q)
+    keys = 32768 if causal else 256
+    k = torch.randn((1, keys, 8, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    formats, scale_modes = _causal_recipe_args(recipe)
+
+    out = mha_v4(
+        q,
+        k.repeat(batch, 1, 1, 1),
+        v.repeat(batch, 1, 1, 1),
+        *formats,
+        causal=causal,
+        **scale_modes,
+    )
+    assert out.nbytes > 2**32
+    for b in (0, batch - 1):
+        alone = mha_v4(
+            q[b : b + 1], k, v, *formats, causal=causal, **scale_modes
+        ).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 validation")
+@parametrize(
+    "recipe, sequence_k, causal",
+    [
+        (r, n, c)
+        for r, n in (
+            ("mxfp4", 1 << 21),
+            ("mxfp6", 3 << 19),
+            ("mxfp8", 1 << 20),
+            ("fp8", 1 << 20),
+            ("i8fp8", 1 << 20),
+        )
+        for c in (False, True)
+    ],
+)
+def test_mha_v4_hd128_addresses_kv_batches_past_4gib(recipe, sequence_k, causal):
+    # At least 1 GiB of packed K and of packed V per batch: batch 4 starts past 4 GiB in both.
+    torch.manual_seed(57)
+    batch, heads = 5, 8
+    q = torch.randn((batch, 256, heads, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(
+        (batch, sequence_k, heads, 128), device="cuda", dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    # No query reads channel 0, so the pinned key, which every batch shares, draws no more
+    # attention than any other and the output stays each batch's own.
+    q[..., 0] = 0
+    _pin_per_tensor_scale(q, channel=1)
+    _pin_per_tensor_scale(k)
+    _pin_per_tensor_scale(v)
+    # One KV range: "auto" would split one batch more than five, which FP8 does not repeat.
+    formats, scale_modes = _causal_recipe_args(recipe)
+    scale_modes = {**scale_modes, "kv_splits": 1}
+
+    out = mha_v4(q, k, v, *formats, causal=causal, **scale_modes)
+    for b in (0, batch - 1):
+        alone = mha_v4(
+            q[b : b + 1],
+            k[b : b + 1],
+            v[b : b + 1],
+            *formats,
+            causal=causal,
+            **scale_modes,
+        ).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
 # The hd256 BF16 row's own paths: dense-short (under two KV tiles), a single key, a partial
 # last query tile and a long anti-phase run with a partial KV tail.
 _BF16_HD256_SHAPES = _HD256_SHAPES + [
