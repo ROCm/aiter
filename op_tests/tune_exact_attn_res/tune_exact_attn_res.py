@@ -1337,6 +1337,9 @@ def rank_main(rank, args, init_method):
     )
     maxM = max([args.M] + list(args.edge))
     w = Worker(rank, args.out_dir, maxM)
+    # os._exit skips the interpreter's exit status, so a rank that raised must pass a nonzero code itself
+    # (an exception in ab() used to leave every rank at exit code 0)
+    rc = 1
     try:
         if rank == 0:
             comm = Comm(w)
@@ -1353,6 +1356,7 @@ def rank_main(rank, args, init_method):
                 )  # the followers leave their loop also when the controller raised
         else:
             _follower(w)
+        rc = 0
     finally:
         for fz in w.fzs.values():
             with contextlib.suppress(Exception):
@@ -1360,7 +1364,7 @@ def rank_main(rank, args, init_method):
         # no destroy_process_group: with the RCCL subgroup alive it hung at exit after the M=8192 A/B had written
         # its results (runs/1130_012038_exact_ab5b_M8192_v8); results and logs are closed by now
         sys.stdout.flush()
-        os._exit(0)
+        os._exit(rc)
 
 
 def main():
