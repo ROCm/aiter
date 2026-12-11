@@ -214,6 +214,7 @@ def check_correctness():
             > 0
         )
     fails += check_bias()
+    fails += check_op_schema()
     fails += check_invalid_inputs()
     return fails
 
@@ -240,6 +241,15 @@ def check_bias():
         )
         fails += int(not ok)
     return fails
+
+
+def check_op_schema():
+    """The op must register with its real signature (no injected `dummy` argument)."""
+    schema = str(torch.ops.aiter.fmha_fwd_hd32_op.default._schema)
+    if "dummy" in schema:
+        print(f"hd32 op schema has an injected argument: {schema}")
+        return 1
+    return 0
 
 
 def check_invalid_inputs():

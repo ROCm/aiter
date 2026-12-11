@@ -19,8 +19,6 @@ with row ``token % L``; because rotating K inside the kernel makes every q-block
 ``fmha_hd32_rope_k`` (a separate pass) and call the attention with the rotated K.
 """
 
-from __future__ import annotations
-
 import math
 
 import torch
