@@ -174,4 +174,4 @@ op_tests/triton_tests/triton_metadata_redirect/test_metadata_redirect.py	1
 op_tests/triton_tests/utils/test_common_utils.py	1
 op_tests/triton_tests/utils/test_fast_launch.py	1
 op_tests/triton_tests/utils/test_gluon_mx_e8m0_scale.py	1
-op_tests/triton_tests/utils/test_unified_attention_utils.py	1
+op_tests/triton_tests/utils/test_unified_attention_recovery_config.py	1
