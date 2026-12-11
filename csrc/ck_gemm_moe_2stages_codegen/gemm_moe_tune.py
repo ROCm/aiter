@@ -601,25 +601,27 @@ def _e2e_output_lock(path):
 
 
 def _gfx942_flydsl_tuning_quant_type(row):
-    """Quantization for the shape probe, or None for unsupported PTPC dtypes."""
+    """Match the shape probe to the operands accepted by the gfx942 backend."""
+    from aiter.ops.flydsl.fused_moe_gfx942 import _ACTIVATION_STR, _QUANT_TYPE_STR
+
     try:
+        activation = _parse_tuning_type(row["act_type"])
         hidden_dtype = _parse_tuning_type(row["dtype"])
+        quant = _parse_tuning_type(row["q_type"])
+        operands = [
+            dtypes.normalize_fp8_dtype(_parse_tuning_type(row[column]))
+            for column in ("q_dtype_a", "q_dtype_w")
+        ]
     except ValueError:
         return None
-    if hidden_dtype != torch.bfloat16:
+    if hidden_dtype != torch.bfloat16 or activation not in _ACTIVATION_STR:
         return None
-    if row["q_type"] == str(QuantType.No):
-        return "no"
-    if row["q_type"] != str(QuantType.per_Token):
-        return ""
-    for column in ("q_dtype_a", "q_dtype_w"):
-        try:
-            dtype = _parse_tuning_type(row[column])
-        except ValueError:
-            return None
-        if dtypes.normalize_fp8_dtype(dtype) != torch.float8_e4m3fnuz:
-            return None
-    return "ptpc"
+    if quant == QuantType.per_128x128:
+        quant = QuantType.per_1x128  # run_config uses the canonical block-scale type.
+    expected = torch.bfloat16 if quant == QuantType.No else torch.float8_e4m3fnuz
+    if any(dtype != expected for dtype in operands):
+        return None
+    return _QUANT_TYPE_STR.get(quant)
 
 
 def _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w) -> bool:
@@ -7639,7 +7641,15 @@ class FmoeTuner(TunerCommon):
                 topk=int(row["topk"]),
                 quant_type=quant,
             )
-        if not problems:
+        configs = [(name, Config.from_string(name)) for name in get_tune_space()]
+        eligible = {
+            name: [
+                i for i, p in problems.items() if config.unsupported_reason(p) is None
+            ]
+            for name, config in configs
+        }
+        positions = sorted({i for indices in eligible.values() for i in indices})
+        if not positions:
             print("No eligible gfx942 FlyDSL shapes to tune.")
             return
 
@@ -7649,7 +7659,7 @@ class FmoeTuner(TunerCommon):
             # candidate calls even if the capture file changes during tuning.
             args = argparse.Namespace(**vars(args))
             args._captured_e2e_routes = _load_e2e_routes(
-                route_path, shapes.loc[list(problems)]
+                route_path, shapes.loc[positions]
             )
             print(
                 f"Using captured E2E routing from {route_path} for {len(args._captured_e2e_routes)} physical shape(s)."
@@ -7660,14 +7670,13 @@ class FmoeTuner(TunerCommon):
             _,
         ):
             results_base = self._gfx942_e2e_baselines(
-                args, shapes.loc[list(problems)], merged
+                args, shapes.loc[positions], merged
             )
         if not results_base:
             print(
                 "No candidate timings collected: all eligible baselines were inconclusive."
             )
             return
-        problems = {i: problems[i] for i in results_base}
         better_kernels = {}
 
         for i, result in results_base.items():
@@ -7739,13 +7748,8 @@ class FmoeTuner(TunerCommon):
         END = "\033[0m"
         attempted = 0
         valid_timings = 0
-        for config_string in get_tune_space():
-            config = Config.from_string(config_string)
-            eligible_indices = [
-                position
-                for position, problem in problems.items()
-                if config.unsupported_reason(problem) is None
-            ]
+        for config_string, config in configs:
+            eligible_indices = [i for i in eligible[config_string] if i in results_base]
             if not eligible_indices:
                 continue
             attempted += len(eligible_indices)

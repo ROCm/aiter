@@ -127,6 +127,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 with self.subTest(act=act, weight=weight):
                     row = {
                         "dtype": "torch.bfloat16",
+                        "act_type": "ActivationType.Silu",
                         "q_type": str(moe.QuantType.per_Token),
                         "q_dtype_a": act,
                         "q_dtype_w": weight,
@@ -223,7 +224,12 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
 
         tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
-        tuner.untunedf = _ptpc_shapes([384])
+        tuner.untunedf = _ptpc_shapes([384, 192])
+        tuner.untunedf.loc[1, ["expert", "q_type", "q_dtype_w"]] = [
+            129,
+            "QuantType.per_1x32",
+            "dtypes.fp4x2",
+        ]
         tuner.keys = tuner.columns = list(tuner.untunedf.columns)
         captures = {
             (m, 385, 7): (
