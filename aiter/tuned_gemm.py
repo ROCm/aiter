@@ -474,11 +474,17 @@ def _flydsl_kernel_bias(
     return None
 
 
+@functools.lru_cache(maxsize=None)
+def _is_small_m_kernel_name(name: str) -> bool:
+    """Whether a tuned FlyDSL kernel name is a small-M row; parsed once per name."""
+    kernels = _get_flydsl_gemm_kernels()
+    params = kernels.get_flydsl_hgemm_kernel_params(name)
+    return params is not None and params["policy"] in kernels.SMALL_M_POLICIES
+
+
 def _small_m_row_rejects_layout(config, a, b, bias, out) -> bool:
     """Whether ``config`` is a small-M FlyDSL row whose kernels cannot read these operands."""
-    kernels = _get_flydsl_gemm_kernels()
-    params = kernels.get_flydsl_hgemm_kernel_params(str(config.get("kernelName", "")))
-    if params is None or params["policy"] not in kernels.SMALL_M_POLICIES:
+    if not _is_small_m_kernel_name(str(config.get("kernelName", ""))):
         return False
     from aiter.ops.flydsl.kernels.gemm_a16w16_small_m import small_m_layout_supported
 
