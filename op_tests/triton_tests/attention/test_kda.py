@@ -610,6 +610,49 @@ def test_cache_state_updates_multi_round():
 
 
 @gfx1250_only
+@pytest.mark.parametrize("T", [2, 6, 8])
+def test_cache_state_updates_external_records(T):
+    """Records in an external buffer must match per-token slots bitwise."""
+    B, H, D = 3, 4, 128
+    torch.manual_seed(7)
+    rounds = [torch.ones(B, device=DEVICE, dtype=torch.int32)] + [
+        torch.randint(1, T + 1, (B,), device=DEVICE, dtype=torch.int32)
+        for _ in range(3)
+    ]
+    base = to_vk(torch.randn(1 + B * T, H, D, D, device=DEVICE))
+    idx = 1 + torch.arange(B * T, device=DEVICE, dtype=torch.int32).view(B, T)
+    idx_e = idx[:, :1].expand(B, T).contiguous()  # draft columns unused
+    rows = torch.tensor([4, 0, 2], device=DEVICE, dtype=torch.int32)
+    records = torch.full((5, H, T - 1, 3 * D), float("nan"), device=DEVICE)
+    cu = torch.arange(0, B * T + 1, step=T, device=DEVICE).long()
+    res = {}
+    for ext, ind in ((False, idx), (True, idx_e)):
+        pool, outs = base.clone(), []
+        for r, acc in enumerate(rounds):
+            o, _ = fused_recurrent_kda(
+                **_spec_inputs(B * T, H, H, D, seed=31 + r, gate=True),
+                initial_state=pool,
+                cu_seqlens=cu,
+                ssm_state_indices=ind,
+                num_accepted_tokens=acc,
+                cache_state_updates=True,
+                replay_records=records if ext else None,
+                replay_record_rows=rows if ext else None,
+                config={"BV": D, "num_warps": 4},
+            )
+            outs.append(o)
+        res[ext] = (outs, pool)
+    for o_s, o_e in zip(res[False][0], res[True][0]):
+        assert torch.equal(o_s, o_e)
+    pool_s, pool_e = res[False][1], res[True][1]
+    assert torch.equal(pool_s[idx[:, 0].long()], pool_e[idx[:, 0].long()])
+    for t in range(1, T):
+        want = pool_s[idx[:, t].long()].reshape(B, H, -1)[..., : 3 * D]
+        assert torch.equal(want, records[rows.long(), :, t - 1])
+    assert torch.isnan(records[[1, 3]]).all(), "wrote outside its record rows"
+
+
+@gfx1250_only
 @pytest.mark.parametrize(
     ("gate", "beta_headwise", "dtype", "H", "HV"),
     [

@@ -64,6 +64,8 @@ def fused_recurrent_kda(
     out_gate: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-5,
+    replay_records: torch.Tensor | None = None,
+    replay_record_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused recurrent Kimi Delta Attention (KDA), gfx950/gfx1250 Gluon decode path.
 
@@ -103,6 +105,11 @@ def fused_recurrent_kda(
         cache_state_updates: paged + in-place + v-first only: store the
             full slab only for a sequence's first token, then compact
             (a, k, err) records per token for replay after verification.
+        replay_records: with ``cache_state_updates`` (gfx1250), keep the records
+            here instead of in the draft-token state slots: fp32
+            [rows, HV, >= tokens - 1, (V // BV) * (2K + BV)], token j >= 1 of a
+            sequence at [row, :, j - 1]. The draft-token slots are then unused.
+        replay_record_rows: [N] int32 record row of each sequence (clamped).
         pad_slot_guard: paged only: state slots <= 0 mark padded sequences
         config: tuning dict (BV, SK, num_warps, num_buffers, use_tdm_store,
             use_tdm_load, use_tdm_fused_load); None resolves a tuned bucket
@@ -357,6 +364,10 @@ def fused_recurrent_kda(
         assert inplace_final_state, "cache_state_updates requires inplace_final_state"
     if pad_slot_guard:
         assert is_paged, "pad_slot_guard requires ssm_state_indices"
+    if replay_records is not None:
+        assert cache_state_updates and _ARCH != "gfx950", "replay_records: gfx1250 replay only"
+        assert replay_records.dtype == torch.float32 and replay_records.stride(-1) == 1
+        assert replay_record_rows is not None and replay_record_rows.shape[0] >= N
 
     if _LOG_INFO:
         _LOGGER.info(
@@ -367,6 +378,9 @@ def fused_recurrent_kda(
     num_slots = 1
     if is_paged and ssm_state_indices.ndim > 1 and (cache_state_updates or not use_conv):
         num_slots = ssm_state_indices.shape[-1]
+    if replay_records is not None:
+        assert replay_records.shape[1] == HV and replay_records.shape[2] >= num_slots - 1
+        assert replay_records.shape[3] == (V // BV) * (2 * K + BV), "record row size"
     grid = (triton.cdiv(V, BV) * N * HV,)
     fused_recurrent_kda_packed_decode_kernel[grid](
         q_ptr=q,
@@ -450,6 +464,19 @@ def fused_recurrent_kda(
                 "ROW_ALIGNED_SLOTS": state_v_first and slot_in % row == 0,
                 "NUM_SLOTS": num_slots,
                 "NUM_SLOTS_P2": triton.next_power_of_2(num_slots),
+                **(
+                    {
+                        "record_ptr": replay_records,
+                        "record_rows_ptr": replay_record_rows,
+                        "stride_rec_row": replay_records.stride(0),
+                        "stride_rec_head": replay_records.stride(1),
+                        "stride_rec_tok": replay_records.stride(2),
+                        "num_record_rows": replay_records.shape[0],
+                        "EXTERNAL_RECORDS": True,
+                    }
+                    if replay_records is not None
+                    else {}
+                ),
             }
         ),
         num_warps=num_warps,

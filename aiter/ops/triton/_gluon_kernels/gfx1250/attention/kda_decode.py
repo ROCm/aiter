@@ -498,6 +498,7 @@ _fused_recurrent_kda_packed_decode_repr = make_kernel_repr(
         "USE_TDM_LOAD",
         "USE_TDM_FUSED_LOAD",
         "CACHE_STATE_UPDATES",
+        "EXTERNAL_RECORDS",
         "PAD_SLOT_GUARD",
         "USE_CONV",
         "USE_RMS_GATE",
@@ -578,6 +579,13 @@ def fused_recurrent_kda_packed_decode_kernel(
     NUM_SLOTS: gl.constexpr = 1,
     NUM_SLOTS_P2: gl.constexpr = 1,
     ROW_ALIGNED_SLOTS: gl.constexpr = False,  # slot stride % K == 0: pool-wide TDM desc
+    record_ptr=None,  # EXTERNAL_RECORDS: [rows, HV, tokens - 1, (V // BV) * (2K + BV)] fp32
+    record_rows_ptr=None,  # EXTERNAL_RECORDS: [N] record row of each sequence
+    stride_rec_row=0,
+    stride_rec_head=0,
+    stride_rec_tok=0,
+    num_record_rows=1,
+    EXTERNAL_RECORDS: gl.constexpr = False,  # replay records outside the state slots
 ):
     gl.static_assert(V % BV == 0, "BV must divide V")
     gl.static_assert(32 % SK == 0, "SK must divide the wave")
@@ -596,6 +604,10 @@ def fused_recurrent_kda_packed_decode_kernel(
     gl.static_assert(
         (not CACHE_STATE_UPDATES) or (V // BV) * (2 * K + BV) <= V * K,
         "per-tile (a, k, err) updates must fit in a state slot",
+    )
+    gl.static_assert(
+        (not EXTERNAL_RECORDS) or (CACHE_STATE_UPDATES and IS_CONTINUOUS_BATCHING),
+        "external records are a paged cache_state_updates mode",
     )
     gl.static_assert(
         (not (USE_CONV or USE_RMS_GATE)) or BV == V,
@@ -665,6 +677,17 @@ def fused_recurrent_kda_packed_decode_kernel(
             seed = gl.maximum(gl.load(num_accepted_ptr + i_n).to(gl.int32) - 1, 0)
         else:
             seed = 0
+        if EXTERNAL_RECORDS:  # this sequence's record row, clamped into the buffer
+            rec_row = gl.minimum(
+                gl.maximum(gl.load(record_rows_ptr + i_n).to(gl.int32), 0),
+                num_record_rows - 1,
+            )
+            rec_p = (
+                record_ptr
+                + rec_row.to(gl.int64) * stride_rec_row
+                + i_hv * stride_rec_head
+                + i_v * (2 * K + BV)
+            )
     off_k = gl.arange(0, K, layout=K_LAYOUT)
     off_v = gl.arange(0, BV, layout=V_LAYOUT)
 
@@ -876,15 +899,18 @@ def fused_recurrent_kda_packed_decode_kernel(
         if (
             CACHE_STATE_UPDATES and IS_SPEC_DECODING
         ):  # record min(1, seed) in flight with the state load
-            r_p = (
-                state_ptr
-                + _slot(idx_p, row, cols, gl.minimum(seed, 1), NUM_SLOTS_P2).to(
-                    gl.int64
+            if EXTERNAL_RECORDS:
+                r_p = rec_p
+            else:
+                r_p = (
+                    state_ptr
+                    + _slot(idx_p, row, cols, gl.minimum(seed, 1), NUM_SLOTS_P2).to(
+                        gl.int64
+                    )
+                    * stride_state_slot
+                    + i_hv * V * K
+                    + i_v * (2 * K + BV)
                 )
-                * stride_state_slot
-                + i_hv * V * K
-                + i_v * (2 * K + BV)
-            )
             a_n = gl.zeros([K], gl.float32, K_LAYOUT)
             k_n = gl.zeros([K], gl.float32, K_LAYOUT)
             e_n = gl.zeros([BV], gl.float32, V_LAYOUT)
@@ -893,13 +919,16 @@ def fused_recurrent_kda_packed_decode_kernel(
                 for j in gl.static_range(1, NUM_SLOTS):
                     a_j, k_j, e_j = a_n, k_n, e_n
                     if j <= seed:
-                        r_p = (
-                            state_ptr
-                            + _slot(idx_p, row, cols, j, NUM_SLOTS_P2).to(gl.int64)
-                            * stride_state_slot
-                            + i_hv * V * K
-                            + i_v * (2 * K + BV)
-                        )
+                        if EXTERNAL_RECORDS:
+                            r_p = rec_p + (j - 1) * stride_rec_tok
+                        else:
+                            r_p = (
+                                state_ptr
+                                + _slot(idx_p, row, cols, j, NUM_SLOTS_P2).to(gl.int64)
+                                * stride_state_slot
+                                + i_hv * V * K
+                                + i_v * (2 * K + BV)
+                            )
                         a_j = gl.load(r_p + off_k)
                         k_j = gl.load(r_p + K + off_k)
                         e_j = gl.load(r_p + 2 * K + off_v)
@@ -1001,15 +1030,18 @@ def fused_recurrent_kda_packed_decode_kernel(
                     k_n.to(gl.float32),
                     e_n.to(gl.float32),
                 )
-                r_p = (
-                    state_ptr
-                    + _slot(idx_p, row, cols, gl.minimum(j + 1, seed), NUM_SLOTS_P2).to(
-                        gl.int64
+                if EXTERNAL_RECORDS:
+                    r_p = rec_p + (gl.minimum(j + 1, seed) - 1) * stride_rec_tok
+                else:
+                    r_p = (
+                        state_ptr
+                        + _slot(
+                            idx_p, row, cols, gl.minimum(j + 1, seed), NUM_SLOTS_P2
+                        ).to(gl.int64)
+                        * stride_state_slot
+                        + i_hv * V * K
+                        + i_v * (2 * K + BV)
                     )
-                    * stride_state_slot
-                    + i_hv * V * K
-                    + i_v * (2 * K + BV)
-                )
                 # next record (clamped to seed: only addresses the loop reads anyway); per-lane addresses avoid waterfalls
                 a_n = gl.load(r_p + off_k)
                 k_n = gl.load(r_p + K + off_k)
@@ -1244,12 +1276,15 @@ def fused_recurrent_kda_packed_decode_kernel(
                                     off_s,
                                 )
                         else:
-                            r_p = (
-                                state_out_ptr
-                                + out_slot.to(gl.int64) * stride_state_out_slot
-                                + i_hv * V * K
-                                + i_v * (2 * K + BV)
-                            )
+                            if EXTERNAL_RECORDS:
+                                r_p = rec_p + (t - 1) * stride_rec_tok
+                            else:
+                                r_p = (
+                                    state_out_ptr
+                                    + out_slot.to(gl.int64) * stride_state_out_slot
+                                    + i_hv * V * K
+                                    + i_v * (2 * K + BV)
+                                )
                             if STATE_V_FIRST:  # one replica of each broadcast row stores
                                 rk = r_p + off_k[None, :] + off_v[:, None] * 0
                                 rv = r_p + 2 * K + off_v[:, None] + off_k[None, :] * 0
