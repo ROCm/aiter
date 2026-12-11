@@ -58,7 +58,10 @@ def clear_cache():
 
 
 _ACT_TYPE_DISABLED_KEY = "__ignore__"
+# `_tag` of a row a FlyDSL row replaced, kept next to it (legacy `flydsl_fallback_tag`).
+FLYDSL_FALLBACK_TAG = "flydsl_fallback"
 
+# The columns a tuned-table row is keyed on.
 INDEX_COLUMNS = (
     "gfx",
     "cu_num",
@@ -116,7 +119,7 @@ def ensure_gfx_column(df, *, legacy_gfx=None):
 def default_tuned_rows(df):
     """Rows available to the ordinary untagged serving lookup."""
     if "_tag" in df:
-        return df[df["_tag"].fillna("") != "flydsl_fallback"]
+        return df[df["_tag"].fillna("") != FLYDSL_FALLBACK_TAG]
     return df
 
 
@@ -230,6 +233,15 @@ def _own_default_table():
 def _dedicated_table(tune_file):
     return _LAST_READ.get((tune_file, True)) or read_table(
         tune_file, index_columns(True), True
+    )
+
+
+@cached
+def flydsl_fallback_table():
+    """The default table's rows that its FlyDSL rows replaced, as `read_table` reads
+    them: the legacy `_replaced_ck_row` table."""
+    return read_table(
+        default_table_file(), index_columns(False), False, tag=FLYDSL_FALLBACK_TAG
     )
 
 

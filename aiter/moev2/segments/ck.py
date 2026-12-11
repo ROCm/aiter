@@ -24,7 +24,8 @@ from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..policy import quant_remap
 from ..problem import ScaleSpec, scale_spec
-from .base import Cap, Segment
+from .base import Cap
+from .stage import Stage1, Stage2
 
 
 def ck_moe_stage1(
@@ -269,7 +270,7 @@ def ck_stage1_caps():
     return tuple(replace(cap, g1u1=frozenset({True})) for cap in ck_2stage_caps())
 
 
-class CkGemm1(Segment):
+class CkGemm1(Stage1):
     name = "ck.gemm1"
     prefixes = (kernel_names.CK2STAGES,)
     covers = (Op.GEMM1, Op.ACT)
@@ -277,6 +278,11 @@ class CkGemm1(Segment):
     @property
     def capabilities(self):
         return ck_stage1_caps()
+
+    def stage1_args(self, run, activation):
+        if run.stage1_func is ck_moe_stage1 and activation.silu_limit is not None:
+            return {"swiglu_limit": activation.silu_limit}
+        return {}
 
     def owns(self, kernel) -> bool:
         """An empty kernelName1 runs the CK heuristic kernel."""
@@ -325,7 +331,7 @@ class CkGemm1(Segment):
         )
 
 
-class CkGemm2(Segment):
+class CkGemm2(Stage2):
     name = "ck.gemm2"
     prefixes = (kernel_names.CK2STAGES,)
     covers = (Op.GEMM2, Op.REDUCE)
