@@ -7184,7 +7184,7 @@ class FmoeTuner(TunerCommon):
         problems = {}
         for position, (_, row) in enumerate(self.untunedf.iterrows()):
             quant = _gfx942_flydsl_tuning_quant_type(row)
-            if bool(row["doweight_stage1"]) or quant is None:
+            if not row["use_g1u1"] or row["doweight_stage1"] or quant is None:
                 continue
             problems[position] = _Problem(
                 batch=int(row["token"]),
@@ -7379,9 +7379,13 @@ class FmoeTuner(TunerCommon):
                 if key_cols:
                     # Remove from existing any rows that will be replaced by new results
                     new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
-                    keep_mask = (
-                        ~existing_df[key_cols].apply(tuple, axis=1).isin(new_keys)
+                    # Compare legacy fp8 spellings without rewriting unrelated rows.
+                    existing_keys = self._normalize_fp8_columns(
+                        existing_df[key_cols].copy()
                     )
+                    keep_mask = ~existing_keys.apply(tuple, axis=1).isin(new_keys)
+                    if "_tag" in existing_df:
+                        keep_mask |= existing_df["_tag"].fillna("").ne("")
                     merged_df = pd.concat(
                         [existing_df[keep_mask], new_tunedf], ignore_index=True
                     )

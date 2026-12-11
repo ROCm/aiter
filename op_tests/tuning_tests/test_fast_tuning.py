@@ -167,10 +167,21 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 Path(directory) / name for name in ("shapes.csv", "tuned.csv")
             )
             pd.DataFrame(
-                [dict(alias, q_dtype_w="unknown.weight_type"), alias, valid]
+                [
+                    dict(alias, q_dtype_w="unknown.weight_type"),
+                    dict(valid, use_g1u1=False),
+                    alias,
+                    valid,
+                ]
             ).to_csv(shapes, index=False)
             rows = tuner.get_untuned_gemm_list(shapes)
-            self.assertEqual(len(rows), 2)
+            self.assertEqual(len(rows), 3)
+            legacy = dict(alias, _tag="", kernelName1="legacy")
+            tagged = dict(legacy, _tag="other", kernelName1="tagged")
+            other = dict(legacy, gfx="gfx950", kernelName1="other-arch")
+            pd.DataFrame(
+                [legacy, tagged, other], columns=tuner.columns + ["_tag"]
+            ).to_csv(output, index=False)
             tuner.untunedf = rows
 
             def measure(*args, **kwargs):
@@ -183,7 +194,15 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             candidate.assert_called_once()
             self.assertIs(tuner.untunedf, rows)
             tables = tuned.read_table(str(output), tuner.keys, False)
-            self.assertEqual(len(tables[0]), 1)
+            written = pd.read_csv(output)
+            self.assertEqual(len(written), 3)
+            preserved = written[written["kernelName1"].isin(["tagged", "other-arch"])]
+            self.assertEqual(set(preserved["kernelName1"]), {"tagged", "other-arch"})
+            self.assertTrue(preserved["q_dtype_a"].eq("dtypes.fp8").all())
+            tuner.tunedf = written
+            self.assertEqual(
+                tuner._already_tuned_mask(tuner.keys).tolist(), [False, False, True]
+            )
             winner = tuned.lookup(problem, tables)
             self.assertEqual(winner["kernelName1"], f"impl__flydsl_gfx942__{config}")
 
