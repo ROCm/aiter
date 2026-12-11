@@ -96,10 +96,13 @@ def ensure_gfx_column(df):
         return df
     # Backfill placeholder/missing gfx (e.g. 0 filled when merging a config
     # that lacks the column against ones that have it).
-    bad = df["gfx"].isna() | df["gfx"].astype(str).isin(["0", "", "nan", "None"])
+    gfx = df["gfx"]
+    bad = gfx.isna() | gfx.astype(str).str.strip().isin(["0", "0.0", "", "nan", "None"])
     if bad.any():
         df = df.copy()
-        df.loc[bad, "gfx"] = df.loc[bad, "cu_num"].map(gfx_from_cu_num)
+        df["gfx"] = gfx.astype(object).where(
+            ~bad, df.loc[bad, "cu_num"].map(gfx_from_cu_num)
+        )
     return df
 
 

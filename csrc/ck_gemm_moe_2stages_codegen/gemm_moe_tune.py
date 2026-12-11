@@ -7117,6 +7117,19 @@ class FmoeTuner(TunerCommon):
         else:
             return pd.DataFrame()
 
+    def _normalize_tuned_identity(self, frame):
+        from aiter.moev2.dispatch.tuned import ensure_gfx_column
+
+        if "gfx" in self.keys and "cu_num" in frame:
+            return ensure_gfx_column(frame)
+        return super()._normalize_tuned_identity(frame)
+
+    def get_untuned_gemm_list(self, untuned_gemm_file):
+        frame = super().get_untuned_gemm_list(untuned_gemm_file)
+        if "cu_num" in frame:
+            return self._normalize_tuned_identity(frame)
+        return frame
+
     def pre_process(self, args):
         if args.all:
             self.get_retune_gemm_list(args)
@@ -7181,17 +7194,17 @@ class FmoeTuner(TunerCommon):
         if not failed or not os.path.isfile(output_file):
             return timings
 
-        # The config loader may repair duplicate rows and fail the first read.
-        # Retry existing selections before comparing a candidate to them.
-        existing = self._normalize_tuned_identity(_read_csv(output_file))
-        existing_keys = self._normalize_fp8_columns(existing[self.keys].copy())
-        stored = set(existing_keys.itertuples(index=False, name=None))
-        retry = [i for i in failed if tuple(shapes.loc[i, self.keys]) in stored]
-        if retry:
-            for i, result in measure(shapes.loc[retry]).items():
-                if valid(result):
-                    timings[i] = result
-                else:
+        # A duplicate anywhere can invalidate the whole first read, including
+        # fallback dispatch for shapes that have no explicit tuning row.
+        retry = measure(shapes.loc[failed])
+        timings.update(retry)
+        unresolved = [i for i, result in retry.items() if not valid(result)]
+        if unresolved:
+            existing = self._normalize_tuned_identity(_read_csv(output_file))
+            keys = self._normalize_fp8_columns(existing[self.keys].copy())
+            stored = set(keys.itertuples(index=False, name=None))
+            for i in unresolved:
+                if tuple(shapes.loc[i, self.keys]) in stored:
                     print(
                         f"Keeping existing MoE row after failed baseline retry: {shapes.loc[i, self.keys].to_dict()}"
                     )
@@ -7402,18 +7415,19 @@ class FmoeTuner(TunerCommon):
             key_cols = []
             if os.path.exists(output_file):
                 existing_df = _read_csv(output_file)
+                identity = self._normalize_tuned_identity(existing_df)
                 # Build key for dedup: use the untuned input columns
                 key_cols = [
                     c
                     for c in self.keys
-                    if c in new_tunedf.columns and c in existing_df.columns
+                    if c in new_tunedf.columns and c in identity.columns
                 ]
                 if key_cols:
                     # Remove from existing any rows that will be replaced by new results
                     new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
                     # Compare legacy fp8 spellings without rewriting unrelated rows.
                     existing_keys = self._normalize_fp8_columns(
-                        existing_df[key_cols].copy()
+                        identity[key_cols].copy()
                     )
                     keep_mask = ~existing_keys.apply(tuple, axis=1).isin(new_keys)
                     if "_tag" in existing_df:
@@ -7432,9 +7446,11 @@ class FmoeTuner(TunerCommon):
             if sort_cols:
                 # The default reader keeps the first row when tagged variants
                 # share a winner's key. Keep new untagged winners first.
-                merged_df = merged_df.sort_values(
-                    sort_cols, kind="stable", ignore_index=True
-                )
+                identity = self._normalize_tuned_identity(merged_df)
+                keys = self._normalize_fp8_columns(identity[sort_cols].copy())
+                merged_df = merged_df.loc[
+                    keys.sort_values(sort_cols, kind="stable").index
+                ]
             _write_csv_atomic(merged_df, output_file, index=False)
             print(f"{output_file} has been updated with {len(tune_results)} entries!")
         else:

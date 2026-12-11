@@ -168,13 +168,24 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             legacy = dict(alias, _tag="", kernelName1="legacy", us=122.0)
             bare = dict(legacy, q_dtype_a="fp8", q_dtype_w="fp8", us=121.0)
             native = dict(valid, _tag="", kernelName1="old-native", us=120.0)
-            tagged = dict(native, _tag="0", kernelName1="tagged")
+            tagged = dict(native, gfx="0", _tag="0", kernelName1="tagged")
+            old_arch = dict(native, gfx="0", kernelName1="legacy-arch")
             duplicate = dict(native, us=180.0)
             other = dict(legacy, gfx="gfx950", kernelName1="other-arch")
             unknown = dict(legacy, q_dtype_w="unknown.weight_type")
             single = dict(native, use_g1u1=False)
             pd.DataFrame(
-                [unknown, single, legacy, bare, native, duplicate, tagged, other],
+                [
+                    unknown,
+                    single,
+                    legacy,
+                    bare,
+                    native,
+                    duplicate,
+                    old_arch,
+                    tagged,
+                    other,
+                ],
                 columns=tuner.columns + ["_tag"],
             ).to_csv(output, index=False)
             args = SimpleNamespace(
@@ -239,6 +250,19 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             winner = tuned.lookup(problem, tables)
             self.assertEqual(winner["kernelName1"], f"impl__flydsl_gfx942__{config}")
 
+    def test_numeric_arch_placeholders_in_tuner_and_serving(self):
+        import pandas as pd
+
+        from aiter.moev2.dispatch.tuned import ensure_gfx_column
+        from csrc.ck_gemm_moe_2stages_codegen.gemm_moe_tune import FmoeTuner
+
+        tuner = FmoeTuner.__new__(FmoeTuner)
+        tuner.keys = ["gfx", "cu_num"]
+        numeric = pd.DataFrame({"gfx": [0, None], "cu_num": [80, 304]})
+        for normalize in (ensure_gfx_column, tuner._normalize_tuned_identity):
+            self.assertEqual(normalize(numeric)["gfx"].tolist(), ["gfx942", "gfx942"])
+        self.assertEqual(numeric["gfx"].iloc[0], 0)
+
     def test_failed_baseline_retry_keeps_existing_selection(self):
         import tempfile
 
@@ -248,7 +272,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
 
         tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
         tuner.keys = ["token"]
-        shapes = pd.DataFrame({"token": [32, 64, 128]}, index=[2, 4, 6])
+        shapes = pd.DataFrame({"token": [32, 64, 128, 256]}, index=[2, 4, 6, 8])
         failed = {"status": "error", "e2e_us": -1}
         good = {"status": "ok", "e2e_us": 90.0}
         with tempfile.TemporaryDirectory() as directory:
@@ -257,11 +281,13 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             with mock.patch.object(
                 tuner,
                 "_run_config_for_shapes",
-                side_effect=[[good, failed, failed], [failed]],
+                side_effect=[[good, failed, failed, failed], [failed, good, failed]],
             ) as measure:
                 result = tuner._gfx942_e2e_baselines(None, shapes, output)
-            self.assertEqual(result, {2: good, 6: failed})
-            self.assertEqual(measure.call_args.args[1]["token"].tolist(), [64])
+            self.assertEqual(result, {2: good, 6: good, 8: failed})
+            self.assertEqual(
+                measure.call_args.args[1]["token"].tolist(), [64, 128, 256]
+            )
 
 
 class TestMxfp4ActivationPrecision(unittest.TestCase):
