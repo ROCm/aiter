@@ -2163,6 +2163,52 @@ def summarize(name, rows):
     )
 
 
+def test_batch1_gateup_tile():
+    """The batch-1 Gate/Up takes 64 output channels a workgroup where 32 would
+    launch three or more workgroups per CU, and 32 elsewhere. The tile only
+    partitions the channels: the Gate/Up output is the same bits either way."""
+    rule = fused_moe_gfx942._batch1_gateup_block_n
+
+    def tile(batch, inter_dim, topk, cu_count):
+        problem = _Problem(
+            batch, 385, 2 * inter_dim, 5120, 5120, inter_dim, topk, "ptpc"
+        )
+        with patch(
+            "aiter.ops.flydsl.fused_moe_gfx942.get_cu_num", return_value=cu_count
+        ):
+            return rule(problem)
+
+    # DeepSeek-V4.1-Flash TP4 decode: 36 tiles of 32 channels x 7 routes.
+    assert tile(1, 576, 7, 80) == 64
+    assert tile(1, 576, 7, 304) == 32
+    # Its draft (top-3) widens from four tokens on.
+    assert tile(1, 576, 3, 80) == 32
+    assert tile(4, 576, 3, 80) == 64
+    # A Gate/Up width that 64 does not divide keeps 32.
+    assert tile(8, 48, 8, 1) == 32
+
+    request, _, _ = make_case(1, 2048, 512, 33, 8, "ptpc", "silu", "random", False)
+    impl = resolve_fused_moe_impl(
+        make_fused_moe_impl_kernel_name(IMPL, "16_16_16_False:default:0")
+    )
+    gateup = {}
+    for block_n in (32, 64):
+        seen = []
+        with patch(
+            "aiter.ops.flydsl.fused_moe_gfx942._batch1_gateup_block_n",
+            return_value=block_n,
+        ), patch(
+            "aiter.ops.flydsl.fused_moe_gfx942._gateup_output",
+            side_effect=lambda *args, seen=seen: seen.append(_gateup_output(*args))
+            or seen[-1],
+        ):
+            impl(request)
+        torch.cuda.synchronize()
+        assert len(seen) == 1, block_n
+        gateup[block_n] = seen[0]
+    assert torch.equal(gateup[32], gateup[64])
+
+
 def test_doweight_first_use_in_graph_capture():
     """doweight_stage1 whose first call is captured in a CUDA graph: eager calls
     before and after the replay, and the replay itself, match the reference."""
@@ -2217,6 +2263,7 @@ def main():
     test_block_scale_tiny_groups()
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
+    test_batch1_gateup_tile()
     summarize(
         "Compact task table",
         [
