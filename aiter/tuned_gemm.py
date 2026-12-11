@@ -451,9 +451,8 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
-def _opus_reads_layout(operand: Tensor, k: int) -> bool:
-    """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
-    with an optional padded leading dimension. It raises on any other layout."""
+def _gemm_reads_rows(operand: Tensor, k: int) -> bool:
+    """Whether each row has contiguous K elements and a valid leading stride."""
     return operand.stride(-1) == 1 and operand.stride(0) >= k
 
 
@@ -552,7 +551,7 @@ def _gemm_a16w16(
             cu_num=cu_num,
         )
         if config["libtype"] == "opus" and not (
-            _opus_reads_layout(inp_view, k) and _opus_reads_layout(B, k)
+            _gemm_reads_rows(inp_view, k) and _gemm_reads_rows(B, k)
         ):
             # Both backends read arbitrary strides, and an OPUS row implies no
             # scales and no bpreshuffle, which is all Triton requires.
@@ -774,8 +773,21 @@ def asm_gemm(
 ):
     kernelName = config.get("kernelName") if config else None
     splitK = config.get("splitK") if config else None
-    result = _result_buffer(out, inp.shape[0], weights.shape[0], otype, inp.device)
-    return gemm_a16w16_asm(inp, weights, result, bias, splitK, kernelName, bpreshuffle)
+    k = inp.shape[1]
+    if not (_gemm_reads_rows(inp, k) and _gemm_reads_rows(weights, k)):
+        if not bpreshuffle:
+            return torch_gemm(
+                inp, weights, solidx, bias, otype, scale_a, scale_b, scale_c, out=out
+            )
+        # Shuffled weights are opaque to Torch. Pack their logical bytes for ASM.
+        inp = inp.contiguous()
+        weights = weights.contiguous()
+    direct = out if out is None or out.is_contiguous() else None
+    result = _result_buffer(direct, inp.shape[0], weights.shape[0], otype, inp.device)
+    result = gemm_a16w16_asm(
+        inp, weights, result, bias, splitK, kernelName, bpreshuffle
+    )
+    return out.copy_(result) if out is not None and direct is None else result
 
 
 @functools.cache
@@ -877,6 +889,7 @@ def opus_gemm(
             scale_c,
             bpreshuffle,
             config,
+            out=out,
         )
     assert (
         scale_a is None and scale_b is None and scale_c is None
@@ -885,7 +898,8 @@ def opus_gemm(
     splitK = int(config.get("splitK", 0)) if config is not None else 0
     m, _k = inp.shape
     n = weights.shape[0]
-    Y = _result_buffer(out, m, n, otype or inp.dtype, inp.device)
+    direct = out if out is None or out.is_contiguous() else None
+    Y = _result_buffer(direct, m, n, otype or inp.dtype, inp.device)
     _opus_launch(
         inp,
         weights,
@@ -896,7 +910,7 @@ def opus_gemm(
         family="a16w16",
     )
     # The OPUS launcher already applies bias, including split-K reduction.
-    return Y
+    return _into(out, Y)
 
 
 def triton_gemm(
