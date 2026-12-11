@@ -37,11 +37,12 @@ EPI_DSV41 = (
     ("add_rmsnorm_fp4", False),
 )
 SHAPES = (
-    ("q38", 64, 10, 8192, 256, 256, "fp4", "silu", EPI_Q38),
-    ("k3", 128, 16, 3584, 384, 384, "fp8", "situ", EPI_K3),
-    ("flash_next", 64, 10, 2560, 384, 256, "fp4", "silu", EPI_RAW),
-    ("v4_flash", 64, 6, 4096, 256, 256, "fp4", "silu", EPI_RAW),
-    ("dsv41_flash", 129, 7, 5120, 640, 640, "fp8", "silu", EPI_DSV41),
+    ("q38", 64, 10, 8192, 256, 256, "fp4", "fp4", "silu", EPI_Q38),
+    ("k3", 128, 16, 3584, 384, 384, "fp8", "fp4", "situ", EPI_K3),
+    ("flash_next", 64, 10, 2560, 384, 256, "fp4", "fp4", "silu", EPI_RAW),
+    ("v4_flash", 64, 6, 4096, 256, 256, "fp4", "fp4", "silu", EPI_RAW),
+    ("dsv41_flash", 129, 7, 5120, 640, 640, "fp8", "fp4", "silu", EPI_DSV41),
+    ("dsv41_flash_a2fp8", 129, 7, 5120, 640, 640, "fp8", "fp8", "silu", EPI_DSV41),
 )
 
 
@@ -55,7 +56,9 @@ def _dq_mx(q: torch.Tensor, s: torch.Tensor, fp8: bool = False) -> torch.Tensor:
 
 
 @torch.no_grad()
-def _setup(E, D, I, a_dt, act, tp, rank, dev, return_raw: bool = False):
+def _setup(
+    E, D, I, a_dt, act, tp, rank, dev, return_raw: bool = False, a2_dt: str = "fp4"
+):
     import aiter as ai
     from aiter.ops.shuffle import shuffle_weight
     from aiter.utility import fp4_utils
@@ -86,8 +89,19 @@ def _setup(E, D, I, a_dt, act, tp, rank, dev, return_raw: bool = False):
             h = gp * (25.0 * torch.tanh(u / 25.0))
             if act != "situ":
                 h = torch.nn.functional.silu(g) * u
-            hq, hs = ai.per_1x32_f4_quant(h.contiguous())
-            ye = (_dq_mx(hq, hs) * wts[ti, si].unsqueeze(-1)) @ w2_dq[e].t()
+            if a2_dt == "fp8":
+                hq, hs = q8(
+                    h.bfloat16().contiguous(),
+                    None,
+                    ai.dtypes.fp8,
+                    ai.dtypes.fp8_e8m0,
+                    False,
+                )
+                h_dq = _dq_mx(hq, hs, fp8=True)
+            else:
+                hq, hs = ai.per_1x32_f4_quant(h.contiguous())
+                h_dq = _dq_mx(hq, hs)
+            ye = (h_dq * wts[ti, si].unsqueeze(-1)) @ w2_dq[e].t()
             out.index_add_(0, ti, ye)
         return out
 
@@ -172,15 +186,15 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
             assert all(torch.equal(bi, p) for p in peers)
 
     try:
-        for sname, E, k, D, i2, i4, a_dt, act, epi_cases in SHAPES:
-            if sname == "dsv41_flash" and tp != 4:
+        for sname, E, k, D, i2, i4, a_dt, a2_dt, act, epi_cases in SHAPES:
+            if sname in ("dsv41_flash", "dsv41_flash_a2fp8") and tp != 4:
                 continue
             I = i2 if tp == 2 else i4
             odd = (16, 517) if sname in ("q38", "flash_next") else (256, 1021)
             med_t = 2048 if full else 1024
             toks = odd if full else (256, 517)
             w1, w2, w1_ss, w2_ss, oracle, raw_w = _setup(
-                E, D, I, a_dt, act, tp, rank, dev, return_raw=True
+                E, D, I, a_dt, act, tp, rank, dev, return_raw=True, a2_dt=a2_dt
             )
             ctx = TpAsmContext(gloo, dev, max(*toks, med_t), D, k, E, I)
             try:
@@ -205,7 +219,12 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
                             t.fill_(0xFF)
                         ctx.poison_ipc()
                         sync()
-                        kw = {"residual_out": rb, "a_dtype": a_dt, "act": act}
+                        kw = {
+                            "residual_out": rb,
+                            "a_dtype": a_dt,
+                            "a2_dtype": a2_dt,
+                            "act": act,
+                        }
                         ri, wi = (res if is_add else None), (nw if is_norm else None)
                         for xi, li in ((xa, la), (xb, lb)):
                             ca = (xi, ids, wts, w1, w2, w1_ss, w2_ss, ri, wi, EPS, gm)
@@ -253,7 +272,7 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
                 tms = [
                     tm_c
                     for tm_c in (32, 64)
-                    if (tp, D, I, k, tm_c, a_dt, act, epi_m, int(gm_m), 0) in reg
+                    if (tp, D, I, k, tm_c, a_dt, a2_dt, act, epi_m, int(gm_m), 0) in reg
                 ]
                 assert 64 in tms
                 for tm_try in tms:
@@ -265,6 +284,7 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
                         sbm,
                         residual_out=rbm,
                         a_dtype=a_dt,
+                        a2_dtype=a2_dt,
                         act=act,
                         tile_m=tm_try,
                     )
@@ -282,7 +302,7 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
                     sync()
 
                 # 1b. GU-interleaved weights on k3 and dsv41_flash (auto-detected tag & explicit override)
-                if sname in ("k3", "dsv41_flash"):
+                if sname in ("k3", "dsv41_flash", "dsv41_flash_a2fp8"):
                     from aiter.ops.shuffle import (
                         shuffle_scale_a16w4,
                         shuffle_weight_a16w4,
@@ -296,7 +316,7 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
                     epi_gu, gm_gu = epi_cases[0]
                     ri_gu = res if epi_gu.startswith("add_rmsnorm") else None
                     wi_gu = nw if epi_gu != "raw_bf16" else None
-                    kw_gu = {"a_dtype": a_dt, "act": act}
+                    kw_gu = {"a_dtype": a_dt, "a2_dtype": a2_dt, "act": act}
                     for tm_gu in (32, 64):
                         ob_sep, rb_sep, sb_sep = alloc_epi(xa.shape[0], D, epi_gu)
                         c_sep = TpMoeCall(
@@ -380,7 +400,12 @@ def _worker(rank: int, tp: int, init_m: str, full: bool) -> None:
                 # 2. Epoch-wrap + >= 4 back-to-back unsynced replays (2-buffer ctrl without zero_)
                 epi, gm = epi_cases[0]
                 ob, rb, sb = alloc_epi(xa.shape[0], D, epi)
-                kw = {"residual_out": rb, "a_dtype": a_dt, "act": act}
+                kw = {
+                    "residual_out": rb,
+                    "a_dtype": a_dt,
+                    "a2_dtype": a2_dt,
+                    "act": act,
+                }
                 ri = res if epi.startswith("add_rmsnorm") else None
                 wi = nw if epi != "raw_bf16" else None
                 cg = TpMoeCall(xa, ids, wts, w1, w2, w1_ss, w2_ss, ri, wi, EPS, gm)
@@ -431,7 +456,7 @@ def test_zero_flydsl_import() -> None:
     )
     c2 = (
         "from aiter.ops.asm.fmoe_tp_sdma import load_fmoe_tp_sdma_registry as r; "
-        "assert len(EPI_MODES)==10 and len(r())==314"
+        "assert len(EPI_MODES)==10 and len(r())==370"
     )
     env = {**os.environ, "PYTHONPATH": f"{_REPO_ROOT}:{os.getenv('PYTHONPATH', '')}"}
     subprocess.run([sys.executable, "-c", f"{c1}{c2}"], check=True, env=env)

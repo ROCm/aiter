@@ -22,7 +22,9 @@ from aiter import dtypes
 from aiter.jit.core import AITER_ASM_DIR, build_ctypes_module
 from aiter.ops.asm import asm_utils as _au
 
-_CSV_STR = frozenset({"a_dtype", "act", "epi_mode", "knl_name", "co_name", "sha256"})
+_CSV_STR = frozenset(
+    {"a_dtype", "a2_dtype", "act", "epi_mode", "knl_name", "co_name", "sha256"}
+)
 _KFD = "/sys/class/kfd/kfd/topology/nodes"
 _RING_B, _FLAG_B, _INT4_B = 256 * 1024, 4096, 1168
 _CTRL_WORDS, _CTRL_TOTAL_WORDS = 40960, 81920
@@ -297,8 +299,15 @@ def load_fmoe_tp_sdma_registry(co_dir=None):
     raw = os.fspath(co_dir) if co_dir else os.getenv("AITER_ASM_TP_CO_DIR")
     rdir = os.path.abspath(raw or f"{base}/gfx950/fmoe_tp_sdma")
     rows = _au.load_asm_cfg_csv(f"{rdir}/fmoe_tp_sdma.csv", _CSV_STR)
-    ks, ts = ("world", "model_dim", "inter_dim", "topk"), ("a_dtype", "act", "epi_mode")
-    rk = lambda r: (*(r[c] for c in ks), r.get("tile_m", 64), *(r[c] for c in ts))
+    ks = ("world", "model_dim", "inter_dim", "topk")
+    rk = lambda r: (
+        *(r[c] for c in ks),
+        r.get("tile_m", 64),
+        r["a_dtype"],
+        r.get("a2_dtype", "fp4"),
+        r["act"],
+        r["epi_mode"],
+    )
     reg = {}
     for r in rows:
         ver = r.get("layout_version")
@@ -416,7 +425,7 @@ class TpAsmContext:
                 rt, ne = self.max_tokens * self.topk - self.topk, self.num_experts
                 nb64, nb32 = -(-(rt + ne * 64) // 64), -(-(rt + ne * 32) // 32)
                 max_nb, max_r = max(nb64, nb32, pr // 64), max(nb64 * 64, nb32 * 32)
-                st.hq = eu8(max_nb * 64, self.inter_dim // 2)
+                st.hq = eu8(max_nb * 64, self.inter_dim)
                 st.hss = eu8(max_nb, 2 * (((self.inter_dim // 32) + 7) // 8) * 256)
                 st.ss_part = torch.empty(self.max_tokens, dtype=dtypes.fp32, device=dev)
                 ei32 = lambda n: torch.empty(n, dtype=dtypes.i32, device=dev)
@@ -580,7 +589,11 @@ def tp_moe_layer_asm(
     ctx._ensure_open()
     res_o, co_dir = kw.get("residual_out"), kw.get("co_dir")
     out_scale_shuffled = bool(kw.get("out_scale_shuffled", False))
-    a_dt, act_n = kw.get("a_dtype", "fp4"), kw.get("act", "silu")
+    a_dt, a2_dt, act_n = (
+        kw.get("a_dtype", "fp4"),
+        kw.get("a2_dtype", "fp4"),
+        kw.get("act", "silu"),
+    )
     act_n = "situ" if act_n == "situv2" else act_n
     if out_scale_shuffled:
         if epi_mode in ("add_rmsnorm_fp4", "rmsnorm_only_fp4"):
@@ -589,9 +602,15 @@ def tp_moe_layer_asm(
             raise ValueError(
                 f"out_scale_shuffled=True requires fp4 epilogue mode, got {epi_mode!r}"
             )
-    bad_m = epi_mode not in EPI_MODES or a_dt not in ("fp4", "fp8")
+    bad_m = (
+        epi_mode not in EPI_MODES
+        or a_dt not in ("fp4", "fp8")
+        or a2_dt not in ("fp4", "fp8")
+    )
     if bad_m or act_n not in ("silu", "situ"):
-        raise ValueError(f"unsupported epi={epi_mode!r}, a_dtype={a_dt!r}")
+        raise ValueError(
+            f"unsupported epi={epi_mode!r}, a_dtype={a_dt!r}, a2_dtype={a2_dt!r}"
+        )
     ok_1b = lambda t, s: t.shape == s and t.is_contiguous() and t.element_size() == 1
     if call.x.device != ctx.device or not call.x.is_contiguous():
         raise ValueError(f"x must be contiguous on {ctx.device}")
@@ -748,7 +767,19 @@ def tp_moe_layer_asm(
     gm = 0 if not is_norm else int(bool(call.gemma))
     gu_i = _resolve_gu_interleave(call, kw)
     reg = load_fmoe_tp_sdma_registry(ctx.co_dir if co_dir is None else co_dir)
-    mk = lambda tm: (ctx.world, d, inter, topk, tm, a_dt, act_n, epi_mode, gm, gu_i)
+    mk = lambda tm: (
+        ctx.world,
+        d,
+        inter,
+        topk,
+        tm,
+        a_dt,
+        a2_dt,
+        act_n,
+        epi_mode,
+        gm,
+        gu_i,
+    )
     tm = _select_tile_m(tokens, num_experts, d, inter, topk, reg, mk, kw.get("tile_m"))
     if (entry := reg.get(key := mk(tm))) is None:
         raise NotImplementedError(f"no precompiled .co for {key}")

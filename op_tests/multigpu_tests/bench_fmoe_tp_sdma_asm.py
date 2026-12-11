@@ -139,7 +139,12 @@ def _bench_rank(rank: int, tp: int, init_m: str, cfg: dict) -> None:
             qr.allreduce(mo, ar_s)
             ai.rmsnorm_quant(out_s, ar_s, sc_s, nw, EPS, 32, False)
 
-    base_kw = {"a_dtype": a_dt, "act": act, "tile_m": tm_arg}
+    base_kw = {
+        "a_dtype": a_dt,
+        "a2_dtype": cfg.get("a2_dtype", "fp4"),
+        "act": act,
+        "tile_m": tm_arg,
+    }
     run_asm = lambda: tp_moe_layer_asm(
         call, ctx, epi, out_a, sc_a, residual_out=res_a, **base_kw
     )
@@ -214,6 +219,7 @@ def main() -> None:
         ("--tokens", {"type": int, "default": 16384}),
         ("--epi-mode", {"default": "auto"}),
         ("--tile-m", {"choices": ("auto", "32", "64"), "default": "auto"}),
+        ("--a2-dtype", {"choices": ("fp4", "fp8"), "default": "fp4"}),
         ("--rounds", {"type": int, "default": 7}),
         ("--iters", {"type": int, "default": 3}),
     ):
