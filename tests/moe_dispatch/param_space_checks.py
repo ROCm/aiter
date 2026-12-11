@@ -922,10 +922,6 @@ def known_difference(family, info, raised):
         return Known("gfx1201: no v2 path (todo 1b.2)")
     if family == "flydsl" and _is_a8w4_g942(info):
         return Known("gfx942 a8w4: no v2 segment runs the `_g942` stage 1")
-    if family == "flydsl" and q_type == QuantType.per_1x32 and info[13]:
-        return Known(
-            "per-1x32 doweight: the FlyDSL capabilities leave it out (todo 1e.7)"
-        )
     if family == "cktile" and info[4] % 256:
         return Known(
             "CK-Tile MXFP4 at inter_dim % 256: dispatch discards the stage 2 row",
@@ -935,11 +931,6 @@ def known_difference(family, info, raised):
         return Known("CK-Tile a8w4 Gelu: the CK-Tile capabilities leave it out")
     if family == "opus" and _activation(info) not in ("silu", "swiglu", "situv2"):
         return Known(f"Opus stage 2 for {_activation(info)}: no a8w4 stage 1 runs it")
-    if family == "opus" and info[13]:
-        return Known(
-            "Opus stage 2 doweight: `opus.gemm2` leaves it out; its only legacy "
-            "partner is FlyDSL stage 1 (todo 1e.7)"
-        )
     if family == "mxmoe" and not aiter.is_mxfp4_moe_shape_supported(
         info[5], info[3], info[4], info[6]
     ):
