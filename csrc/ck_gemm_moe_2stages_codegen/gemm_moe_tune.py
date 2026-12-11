@@ -114,7 +114,7 @@ from aiter.ops.shuffle import (
     shuffle_weight_a16w4,
 )
 from aiter.utility import fp4_utils
-from aiter.utility.base_tuner import TunerCommon
+from aiter.utility.base_tuner import TunerCommon, _read_csv, _write_csv_atomic
 from aiter.utility.dtypes import str2ActivationType, str2Dtype
 from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent, moe_mxfp4_sort
 from aiter.utility.mp_tuner import (
@@ -7167,6 +7167,37 @@ class FmoeTuner(TunerCommon):
             .isin(self.tunedf[dedup_cols].apply(tuple, axis=1))
         )
 
+    def _gfx942_e2e_baselines(self, args, shapes, output_file):
+        def measure(frame):
+            results = self._run_config_for_shapes(args, frame, config_file=output_file)
+            return dict(zip(frame.index, results, strict=True))
+
+        def valid(result):
+            us = result["e2e_us"]
+            return result["status"] == "ok" and math.isfinite(us) and us > 0
+
+        timings = measure(shapes)
+        failed = [i for i, result in timings.items() if not valid(result)]
+        if not failed or not os.path.isfile(output_file):
+            return timings
+
+        # The config loader may repair duplicate rows and fail the first read.
+        # Retry existing selections before comparing a candidate to them.
+        existing = self._normalize_tuned_identity(_read_csv(output_file))
+        existing_keys = self._normalize_fp8_columns(existing[self.keys].copy())
+        stored = set(existing_keys.itertuples(index=False, name=None))
+        retry = [i for i in failed if tuple(shapes.loc[i, self.keys]) in stored]
+        if retry:
+            for i, result in measure(shapes.loc[retry]).items():
+                if valid(result):
+                    timings[i] = result
+                else:
+                    print(
+                        f"Keeping existing MoE row after failed baseline retry: {shapes.loc[i, self.keys].to_dict()}"
+                    )
+                    del timings[i]
+        return timings
+
     def e2e_tune(self, args):
         """
         Choosing best kernels based on (stage1_us + stage2_us) or (single_stage_us)
@@ -7182,7 +7213,7 @@ class FmoeTuner(TunerCommon):
         )
 
         # Retuning a result CSV can leave repeated keys after timings are stripped.
-        shapes = self.untunedf.drop_duplicates(subset=self.keys)
+        shapes = self.untunedf.drop_duplicates(subset=self.keys).reset_index(drop=True)
         problems = {}
         for position, (_, row) in enumerate(shapes.iterrows()):
             quant = _gfx942_flydsl_tuning_quant_type(row)
@@ -7201,21 +7232,21 @@ class FmoeTuner(TunerCommon):
         if not problems:
             return
 
-        results_base = self._run_config_for_shapes(
-            args,
-            shapes.iloc[list(problems)],
-            config_file=self.get_out_file(args.tune_file),
+        output_file = self.get_out_file(args.tune_file)
+        results_base = self._gfx942_e2e_baselines(
+            args, shapes.loc[list(problems)], output_file
         )
+        problems = {i: problems[i] for i in results_base}
         better_kernels = {}
 
-        for result_index, i in enumerate(problems):
-            e2e_us = results_base[result_index]["e2e_us"]
-            err_ratio = results_base[result_index].get("err_ratio", 0)
-            status = results_base[result_index].get("status", "")
+        for i, result in results_base.items():
+            e2e_us = result["e2e_us"]
+            err_ratio = result.get("err_ratio", 0)
+            status = result.get("status", "")
             row = shapes.iloc[i]
             row_key = tuple(row[col] for col in self.keys)
             keyname = " ".join(map(str, row_key))
-            baseline_valid = status == "ok" and e2e_us > 0
+            baseline_valid = status == "ok" and math.isfinite(e2e_us) and e2e_us > 0
             better_kernels[i] = {
                 "name": keyname,
                 "row": row,
@@ -7365,13 +7396,12 @@ class FmoeTuner(TunerCommon):
         if tune_results:
             new_tunedf = pd.DataFrame(tune_results, columns=self.columns)
             new_tunedf["_tag"] = ""
-            output_file = self.get_out_file(args.tune_file)
             # Merge with existing tuned file: keep existing rows that are not
             # being updated, so repeated runs don't lose entries for shapes
             # where the new kernel doesn't beat the baseline.
             key_cols = []
             if os.path.exists(output_file):
-                existing_df = pd.read_csv(output_file)
+                existing_df = _read_csv(output_file)
                 # Build key for dedup: use the untuned input columns
                 key_cols = [
                     c
@@ -7405,7 +7435,7 @@ class FmoeTuner(TunerCommon):
                 merged_df = merged_df.sort_values(
                     sort_cols, kind="stable", ignore_index=True
                 )
-            merged_df.to_csv(output_file, index=False)
+            _write_csv_atomic(merged_df, output_file, index=False)
             print(f"{output_file} has been updated with {len(tune_results)} entries!")
         else:
             print("No improvements found during e2e tuning.")

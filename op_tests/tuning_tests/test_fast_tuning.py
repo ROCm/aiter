@@ -115,6 +115,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
         import pandas as pd
         import torch
 
+        from aiter.jit.core import AITER_CONFIGS
         from aiter.moev2.dispatch import tuned
         from aiter.moev2.problem import MoeProblem
         from aiter.ops.flydsl import fused_moe_gfx942
@@ -167,12 +168,13 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             legacy = dict(alias, _tag="", kernelName1="legacy", us=122.0)
             bare = dict(legacy, q_dtype_a="fp8", q_dtype_w="fp8", us=121.0)
             native = dict(valid, _tag="", kernelName1="old-native", us=120.0)
-            tagged = dict(native, _tag="other", kernelName1="tagged")
+            tagged = dict(native, _tag="0", kernelName1="tagged")
+            duplicate = dict(native, us=180.0)
             other = dict(legacy, gfx="gfx950", kernelName1="other-arch")
             unknown = dict(legacy, q_dtype_w="unknown.weight_type")
             single = dict(native, use_g1u1=False)
             pd.DataFrame(
-                [unknown, single, legacy, bare, native, tagged, other],
+                [unknown, single, legacy, bare, native, duplicate, tagged, other],
                 columns=tuner.columns + ["_tag"],
             ).to_csv(output, index=False)
             args = SimpleNamespace(
@@ -191,17 +193,34 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 self.assertEqual(tuner.untunedf.to_dict("records"), [valid])
                 return [{"status": "ok", "e2e_us": 100.0}]
 
+            def time_baseline(args, frame, config_file):
+                self.assertEqual(frame.to_dict("records"), [valid])
+                source = moe._read_csv(config_file)
+                try:
+                    AITER_CONFIGS._raise_on_duplicate_shapes(
+                        source, [(config_file, source)], "tuned_fmoe"
+                    )
+                except RuntimeError as error:
+                    self.assertIn("duplicate shape", str(error))
+                    return [{"status": str(error), "e2e_us": -1}]
+                kept = source.loc[
+                    (source["kernelName1"] == "old-native") & source["use_g1u1"], "us"
+                ]
+                self.assertEqual(kept.tolist(), [120.0])
+                return [{"status": "ok", "e2e_us": 120.0}]
+
+            baseline.side_effect = time_baseline
             candidate.side_effect = measure
             tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
-            self.assertEqual(baseline.call_args.args[1].to_dict("records"), [valid])
+            self.assertEqual(baseline.call_count, 2)
             candidate.assert_called_once()
             self.assertIs(tuner.untunedf, rows)
             tables = tuned.read_table(str(output), tuner.keys, False)
-            written = pd.read_csv(output)
+            written = pd.read_csv(output, dtype={"_tag": str})
             self.assertEqual(len(written), 5)
             preserved = written[written["kernelName1"].isin(["tagged", "other-arch"])]
             self.assertEqual(set(preserved["kernelName1"]), {"tagged", "other-arch"})
-            tagged_table = tuned.read_table(str(output), tuner.keys, False, tag="other")
+            tagged_table = tuned.read_table(str(output), tuner.keys, False, tag="0")
             self.assertEqual(
                 tuned.lookup(problem, tagged_table)["kernelName1"], "tagged"
             )
@@ -219,6 +238,30 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             self.assertEqual(tuner._already_tuned_mask(tuner.keys).tolist(), [True])
             winner = tuned.lookup(problem, tables)
             self.assertEqual(winner["kernelName1"], f"impl__flydsl_gfx942__{config}")
+
+    def test_failed_baseline_retry_keeps_existing_selection(self):
+        import tempfile
+
+        import pandas as pd
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = ["token"]
+        shapes = pd.DataFrame({"token": [32, 64, 128]}, index=[2, 4, 6])
+        failed = {"status": "error", "e2e_us": -1}
+        good = {"status": "ok", "e2e_us": 90.0}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tuned.csv"
+            pd.DataFrame({"token": [32, 64]}).to_csv(output, index=False)
+            with mock.patch.object(
+                tuner,
+                "_run_config_for_shapes",
+                side_effect=[[good, failed, failed], [failed]],
+            ) as measure:
+                result = tuner._gfx942_e2e_baselines(None, shapes, output)
+            self.assertEqual(result, {2: good, 6: failed})
+            self.assertEqual(measure.call_args.args[1]["token"].tolist(), [64])
 
 
 class TestMxfp4ActivationPrecision(unittest.TestCase):
