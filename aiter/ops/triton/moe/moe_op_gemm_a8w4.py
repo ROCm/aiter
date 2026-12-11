@@ -500,15 +500,6 @@ def moe_gemm_a8w4(
             "emits per-(token, expert) rows and never reduces them. Fold the "
             "residual into the combine's output instead."
         )
-        # The fused epilogue scatters from registers with buffer_store. A
-        # scatter has no common tile origin, so the whole row index sits in the
-        # 32-bit voffset, which counts bytes.
-        _y = ep_scatter.out
-        _last_byte = (_y.numel() - 1) * _y.element_size()
-        assert _last_byte < 2**31, (
-            f"ep_scatter window is {_last_byte + 1} bytes, over the 32-bit "
-            f"buffer offset. Split the combine window."
-        )
     # Fold the EP scatter into the GEMM epilogue when the kernel we are about to
     # launch has one. Only the two non-persistent gluon kernels do: the persistent
     # decode kernel writes back inside its N-tile loop through a rolling
@@ -523,6 +514,18 @@ def moe_gemm_a8w4(
         # epilogue sees only its own partial.
         and config["split_k"] == 1
     )
+    if fused_ep_scatter and ep_scatter.out.numel():
+        # The fused epilogue scatters from registers with buffer_store. A
+        # scatter has no common tile origin, so the whole row index sits in the
+        # 32-bit voffset, which counts bytes. The bound is the last element
+        # that the strides can address, not the element count of the view.
+        _y = ep_scatter.out
+        _span = sum((n - 1) * abs(st) for n, st in zip(_y.shape, _y.stride())) + 1
+        assert _span * _y.element_size() <= 2**31, (
+            f"ep_scatter window spans {_span * _y.element_size()} bytes, over "
+            f"the 32-bit buffer offset. Split the combine window or set "
+            f"ep_scatter.fused=False."
+        )
     y, y_final = allocate_output(
         M,
         padded_N,
