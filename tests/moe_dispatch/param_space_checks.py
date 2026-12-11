@@ -21,7 +21,10 @@ goes through legacy dispatch itself (a one-row tuned table swapped into `fused_m
 is a known difference v2 declines on purpose. Opus stage 1 candidates are listed once
 per legacy task: token-major output in `opus` (with stage 2), sorted output in
 `opus_sorted`. A 1-stage candidate (`asm_1stage`) is `(asm_1stage[_xbf16], kernel,
-block_m, flat)`.
+block_m, flat)`. MXMOE (`mxmoe`) is the separate `Mxfp4FlydslTuner` at its full search
+without expert parallelism, each of its candidate pairs a stage 1 and a stage 2 tag; it
+gets the gfx950 keys (where its kernels run) and filters them itself
+(`_unsupported_row_reason`).
 
     python tests/moe_dispatch/param_space_checks.py --check [--arch gfx950]
 """
@@ -120,7 +123,8 @@ def tuner_keys(gfx, cu_num):
 
 def synthetic_keys(gfx, cu_num):
     """gfx950 per-1x32 keys the snapshot lacks: fp16 output, a4w4 Gelu, the gpt-oss
-    model_dim 2880, a8w4 Swiglu at every CK-Tile token tier."""
+    model_dim 2880, a8w4 Swiglu at every CK-Tile token tier, a4w4 g1u0 (at a shape the
+    MXMOE auxiliary kernels cover)."""
     if gfx != "gfx950":
         return []
     from aiter import ActivationType, QuantType, dtypes
@@ -139,7 +143,12 @@ def synthetic_keys(gfx, cu_num):
         for dtype in (dtypes.bf16, dtypes.fp16)
         for token in (4096, 20000)
     ]
-    return [
+    g1u0 = [
+        (gfx, cu_num, token, 7168, 256, 256, 8, ActivationType.Silu)
+        + (dtypes.bf16, fp4, fp4, QuantType.per_1x32, False, False)
+        for token in (16, 512)
+    ]
+    return g1u0 + [
         (gfx, cu_num, token, model_dim, inter_dim, 128, 4, activation)
         + (dtype, q_a, fp4, QuantType.per_1x32, True, doweight)
         for (dtype, q_a, activation, model_dim, inter_dim), token in tokens
@@ -166,9 +175,12 @@ def _synthetic_calls(info, gfx, cu_num):
 
 def legacy_tunes(info, family):
     """Whether legacy `tune()` lists `family`'s candidates for `info`: g1u1, per-1x32
-    only on gfx950, but gfx942 a8w4, which it tunes over FlyDSL alone."""
+    only on gfx950, but gfx942 a8w4, which it tunes over FlyDSL alone. MXMOE's own
+    tuner takes the gfx950 keys."""
     from aiter import QuantType
 
+    if family == "mxmoe":
+        return info[0] == "gfx950"
     if not info[12]:
         return False
     if _is_a8w4_g942(info):
@@ -323,6 +335,29 @@ def _legacy_flydsl_layout(tuner, info, call):
     return _tags(tuner.gen_flydsl_v2_2stages_task(info, _BLOCK_MS))
 
 
+@functools.cache
+def _mxmoe_tuner(tune):
+    tuner = tune.Mxfp4FlydslTuner.__new__(tune.Mxfp4FlydslTuner)
+    tuner.keys = []
+    return tuner
+
+
+def _legacy_mxmoe(tuner, info, call):
+    """`Mxfp4FlydslTuner._candidate_rows` at its full search, for the keys its
+    `_unsupported_row_reason` takes (the key has no gate layout: the precision's)."""
+    names = ("token", "model_dim", "inter_dim", "expert", "topk", "act_type", "dtype")
+    names += ("q_dtype_a", "q_dtype_w", "q_type", "use_g1u1", "doweight_stage1")
+    row = {k: str(v) for k, v in zip(names, info[2:])}
+    tune = sys.modules[type(tuner).__module__]
+    mxmoe = _mxmoe_tuner(tune)
+    if mxmoe._unsupported_row_reason(row) is not None:
+        return set()
+    candidates = mxmoe._candidate_rows(row, full_search=True)
+    return {("stage1", c["kernelName1"], c["block_m"], False) for c in candidates} | {
+        ("stage2", c["kernelName2"], c["block_m"], False) for c in candidates
+    }
+
+
 Family = collections.namedtuple("Family", "legacy segments per_call", defaults=(False,))
 """`legacy(tuner, info, call)`: the legacy candidates, or `(candidates, dropped
 reasons)`; `per_call`: checked for each snapshot call of the key (the call's layout
@@ -370,13 +405,22 @@ def _families():
             functools.partial(_legacy_opus, sorted_out=True),
             (opus.OpusGemm1Layout(),),
         ),
+        "mxmoe": Family(
+            _legacy_mxmoe,
+            (
+                mxfp4.MxmoeGemm1(),
+                mxfp4.MxmoeGemm1Raw(),
+                mxfp4.MxmoeGemm1Unsorted(),
+                mxfp4.MxmoeGemm2(),
+            ),
+        ),
     }
 
 
 def _stage(segment):
     from aiter.moev2.dispatch.ops import Op
 
-    return "stage1" if Op.GEMM1 in segment.covers else "stage2"
+    return "stage1" if segment.covers[0] <= Op.GEMM1 <= segment.covers[1] else "stage2"
 
 
 def _candidate(segment, params):
@@ -422,6 +466,7 @@ def known_difference(family, info, raised):
     or None."""
     import torch
 
+    import aiter
     from aiter import QuantType
 
     gfx, q_a, q_w, q_type = info[0], info[9], info[10], info[11]
@@ -459,6 +504,14 @@ def known_difference(family, info, raised):
         return Known(
             "Opus stage 2 doweight: `opus.gemm2` leaves it out; its only legacy "
             "partner is FlyDSL stage 1 (todo 1e.7)"
+        )
+    if family == "mxmoe" and not aiter.is_mxfp4_moe_shape_supported(
+        info[5], info[3], info[4], info[6]
+    ):
+        return Known(
+            "MXMOE shape outside the generated auxiliary kernels: dispatch discards "
+            "the tuned row (todo 5.61)",
+            declined=True,
         )
     if family == "asm_1stage" and q_w == torch.uint32:
         return Known(
