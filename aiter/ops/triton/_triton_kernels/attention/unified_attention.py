@@ -1275,10 +1275,9 @@ def kernel_unified_attention_decode_2h(
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
-    BLOCK_M is 16 = 8 query heads x 2 KV heads, so no row is padding. QK runs against both
-    heads' K at once through a block-diagonal Q (zeros outside each row's own head half);
-    PV accumulates [16, 128] and each row keeps its own head's half. Writes the same split
-    partials as kernel_unified_attention with GRID_3D (split KV only), so the same reduce follows.
+    BLOCK_M is 16 = 8 query heads x 2 KV heads. Form separate QK scores for each KV head
+    and select each row's own scores before softmax. PV accumulates [16, 128] and each row
+    keeps its own head's half. The split partials use the generic producer's layout.
     """
     HD: tl.constexpr = 64
     TILE: tl.constexpr = 64
@@ -1304,17 +1303,16 @@ def kernel_unified_attention_decode_2h(
     offs_d2 = tl.arange(
         0, 2 * HD
     )  # both heads' dims, head-major: column c = (c // 64, c % 64)
+    offs_d = tl.arange(0, HD)
     offs_t = tl.arange(0, TILE)
     q_head = pair_idx * 16 + offs_m
 
-    # block-diagonal Q [16, 128]: row m holds its query in its own KV head's 64 columns
-    own = (offs_d2[None, :] // HD) == (offs_m[:, None] // 8)
     q_off = (
         seq_idx * query_stride_0
         + q_head[:, None] * query_stride_1
-        + (offs_d2[None, :] % HD)
+        + offs_d[None, :]
     )
-    Q = tl.load(query_ptr + q_off, mask=own, other=0.0)
+    Q = tl.load(query_ptr + q_off)
 
     if USE_SINKS:
         if segm_idx == 0:
@@ -1337,8 +1335,8 @@ def kernel_unified_attention_decode_2h(
     # in-page offsets of the two heads (adjacent in NHD: 128 contiguous bytes a token)
     kv_head0 = pair_idx * 2
     k_off_page = (
-        kv_head0 * HD + offs_d2[:, None] + offs_t[None, :] * stride_k_cache_1
-    )  # [128, 64]
+        kv_head0 * HD + offs_d[:, None] + offs_t[None, :] * stride_k_cache_1
+    )  # [64, 64]
     v_off_page = (
         kv_head0 * HD + offs_t[:, None] * stride_v_cache_1 + offs_d2[None, :]
     )  # [64, 128]
@@ -1346,13 +1344,15 @@ def kernel_unified_attention_decode_2h(
 
     for j in range(segm_tile_start, tile_end):
         page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
-        K = tl.load(
-            key_cache_ptr + page * stride_k_cache_0 + k_off_page, cache_modifier=".cg"
-        ).to(Q.dtype)
+        k_ptr = key_cache_ptr + page * stride_k_cache_0 + k_off_page
+        K_even = tl.load(k_ptr, cache_modifier=".cg").to(Q.dtype)
+        K_odd = tl.load(k_ptr + HD, cache_modifier=".cg").to(Q.dtype)
+        S = qk_scale * tl.where(
+            offs_m[:, None] < 8, tl.dot(Q, K_even), tl.dot(Q, K_odd)
+        )
         V = tl.load(
             value_cache_ptr + page * stride_v_cache_0 + v_off_page, cache_modifier=".cg"
         ).to(Q.dtype)
-        S = qk_scale * tl.dot(Q, K)  # [16, 64]
         if (j + 1) * TILE > seq_len:
             S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
         m_j = tl.maximum(M, tl.max(S, axis=1))
@@ -1370,7 +1370,6 @@ def kernel_unified_attention_decode_2h(
     acc3 = tl.reshape(acc, (16, 2, HD))
     sel = tl.arange(0, 2)[None, :, None] == (offs_m // 8)[:, None, None]
     out = tl.sum(tl.where(sel, acc3, 0.0), axis=1)
-    offs_d = tl.arange(0, HD)
     segm_output_offset = (
         seq_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HD)
         + q_head[:, None] * (NUM_SEGMENTS_PER_SEQ * HD)
