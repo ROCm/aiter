@@ -92,11 +92,8 @@ def pre_attention_monokernel_unsupported(
         return f"profile must be a name or an AttentionA2AProfile, got {profile!r}"
     if prep is not None and not isinstance(prep, PrepSpec):
         return f"prep must be a PrepSpec, got {prep!r}"
-    if prep is not None and prep.hadamard != profile.hadamard:
-        return (
-            f"the prep's Hadamard ({prep.hadamard}) must follow profile "
-            f"{profile.name}'s ({profile.hadamard})"
-        )
+    if prep is not None and profile.hadamard and not prep.hadamard:
+        return f"profile {profile.name} needs the prep's Q/K Hadamard"
     if (
         prep is not None
         and prep.hadamard
@@ -211,9 +208,11 @@ class PreAttentionMonokernel:
     ``rows``: tokens per rank. ``heads``: heads of each role before the exchange, 128
     channels each. ``K``: input width of the projection. ``profile``: an Attention A2A
     profile, by name or ``AttentionA2AProfile``. ``prep``: the Q/K prep, a ``PrepSpec``;
-    its ``hadamard`` follows the profile's. ``valid_kv_len``: global tokens before the
-    sequence padding, trimming K/V for profiles with direct K/V output. ``gemm``: the host
-    GEMM, ``"int8"`` or ``"a6w6"``.
+    its ``hadamard`` is on where the profile's is, and may be on where it is not
+    (``int8-e4m3``): Q and K pass the same rotation, which leaves the scores unchanged,
+    and the quantization takes the rotated values. ``valid_kv_len``: global tokens
+    before the sequence padding, trimming K/V for profiles with direct K/V output.
+    ``gemm``: the host GEMM, ``"int8"`` or ``"a6w6"``.
     """
 
     def __init__(
