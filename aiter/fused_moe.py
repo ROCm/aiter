@@ -123,6 +123,14 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _validate_flydsl_route_output_nbytes,
     stage2_uses_route_reduce,
 )
+from aiter.moev2.segments.gluon_small_m import (  # noqa: F401
+    _MXFP4_A8W4_SMALL_M_DIRECT_MAX_M,
+    _MXFP4_A8W4_SMALL_M_DIRECT_SHAPE,
+    _MXFP4_A8W4_SMALL_M_DIRECT_SHUFFLE_LAYOUT,
+    _get_mxfp4_a8w4_small_m,
+    _mxfp4_a8w4_small_m_direct_supported,
+    _supports_mxfp4_a8w4_small_m_direct_layout,
+)
 from aiter.moev2.segments.mxmoe import (  # noqa: F401
     _is_inline_sort_cfg,
     _is_inline_sort_kname,
@@ -844,6 +852,22 @@ def _can_use_bf16_g1u1_small_m_direct(
     )
 
 
+# Internal benchmark/test hook (not a public switch): set True to keep these
+# calls on the tuned two-stage path, so both can be measured from one build.
+_mxfp4_a8w4_small_m_direct_disabled = False
+
+
+def _can_use_mxfp4_a8w4_small_m_direct(**kwargs) -> bool:
+    """Whether `_fused_moe_impl` runs this call on the 1- and 2-token Gluon kernels:
+    `_mxfp4_a8w4_small_m_direct_supported`, unless the test hook above or the
+    tuner's `kernel_bench_callable` (which times the two-stage path) is set."""
+    return (
+        not _mxfp4_a8w4_small_m_direct_disabled
+        and kernel_bench_callable is None
+        and _mxfp4_a8w4_small_m_direct_supported(**kwargs)
+    )
+
+
 # Version 2: v1 ended at `deterministic`; v2 adds `w1_global_scale` and
 # `w2_global_scale`, which turn fp4x2 weights from MXFP4 into NVFP4. A v1
 # provider built for 40 arguments cannot bind 42, and a forwarder that binds
@@ -1367,6 +1391,67 @@ def _fused_moe_impl(
             topk_weight,
             topk_ids,
             dtype=dtype,
+            output=output,
+        )
+
+    if _can_use_mxfp4_a8w4_small_m_direct(
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        topk_weight=topk_weight,
+        topk_ids=topk_ids,
+        shape=(E, model_dim, inter_dim, topk),
+        use_g1u1=isG1U1,
+        activation=activation,
+        quant_type=quant_type,
+        q_dtype_a=q_dtype_a,
+        quant_dtype_a2=quant_dtype_a2,
+        dtype=dtype,
+        doweight_stage1=doweight_stage1,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        swiglu_limit=swiglu_limit,
+        gate_mode=gate_mode,
+        block_size_M=block_size_M,
+        moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+        hidden_pad=hidden_pad,
+        intermediate_pad=intermediate_pad,
+        splitk=splitk,
+        must_be_unset=(
+            expert_mask,
+            a1_scale,
+            a2_scale,
+            num_local_tokens,
+            bias1,
+            bias2,
+            beta,
+            linear_beta,
+            stage2_scatter,
+            presorted_aux,
+            herd_topk or None,
+            deterministic or None,
+            w1_global_scale,
+            w2_global_scale,
+            post_gemm2_rms_weight,
+            _q_dtype_a,
+            _metadata_transform,
+            _metadata_config_file,
+            _stage1_extra_args,
+            _stage2_extra_args,
+            _stage2_override,
+            _enforce_metadata_block_size or None,
+            _config_shape,
+        ),
+    ):
+        return _get_mxfp4_a8w4_small_m()(
+            hidden_states,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            topk_weight,
+            topk_ids,
+            swiglu_limit=swiglu_limit,
             output=output,
         )
 

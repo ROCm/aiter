@@ -355,7 +355,8 @@ def _runtime_call(runtime, moe_args, **run_kw):
 def test_claims_test_the_a8w4_claim_at_the_padded_count(monkeypatch):
     seen = []
 
-    def a8w4_claims(op):
+    def a8w4_claims(op, stage2_override=False):
+        assert stage2_override  # the runtime passes `_stage2_override`
         seen.append(tuple(op["topk_ids"].shape))
         return True
 
@@ -419,7 +420,9 @@ class _FakeLocal:
 
 
 def test_the_hook_routes_claimed_calls_to_v2(monkeypatch):
-    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    monkeypatch.setattr(
+        comm_fused.a8w4, "claims", lambda op, stage2_override=False: True
+    )
     fake = _FakeLocal()
     monkeypatch.setattr(comm_fused.a8w4, "LOCAL", fake)
     monkeypatch.setattr(comm_fused, "_ADOPTED", {})
@@ -441,7 +444,9 @@ def test_the_hook_routes_claimed_calls_to_v2(monkeypatch):
 
 
 def test_a_declined_call_runs_on_legacy_before_any_barrier(monkeypatch):
-    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    monkeypatch.setattr(
+        comm_fused.a8w4, "claims", lambda op, stage2_override=False: True
+    )
     monkeypatch.setattr(comm_fused.a8w4, "LOCAL", _FakeLocal(resolves=False))
     runner_kw = {"bucket": 64, "direct": True}
     kw = {"shared_partial": _shared(16)}
@@ -599,7 +604,9 @@ def _template(
 
     resolved = []
     if claimed:
-        monkeypatch.setattr(comm_fused.a8w4, "why_not", lambda op: None)
+        monkeypatch.setattr(
+            comm_fused.a8w4, "why_not", lambda op, stage2_override=False: None
+        )
 
     class _Local:
         def resolve_call(self, op):

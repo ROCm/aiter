@@ -1,0 +1,29 @@
+{
+    "m1_gate_up": {
+        "block_n": 64,
+        "split_k": 512,
+        "num_warps": 1,
+        "waves_per_eu": 0
+    },
+    "m1_activate": {
+        "num_warps": 1
+    },
+    "m1_down": {
+        "block_n": 8,
+        "num_warps": 1
+    },
+    "m2_gate_up": {
+        "block_n": 32,
+        "block_k": 1024,
+        "num_warps": 1,
+        "waves_per_eu": 4
+    },
+    "m2_activate": {
+        "num_warps": 1
+    },
+    "m2_down": {
+        "block_n": 16,
+        "num_warps": 1,
+        "waves_per_eu": 4
+    }
+}

@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 from aiter import ActivationType, QuantType, dtypes, logger, presorted_moe
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import normalize_swiglu_limit
 
 from .. import api, paths
 from ..dispatch import call_cache, overrides, resolver, tuned
@@ -28,7 +29,7 @@ from ..dispatch.ops import Op
 from ..execute import executor
 from ..policy import quant_remap, resolve_activation_dtype
 from ..problem import FrozenMap
-from ..segments import grouped_gfx1250
+from ..segments import gluon_small_m, grouped_gfx1250
 from ..segments.flydsl_fhmoe import _validate_fhmoe_metadata_consistency
 from ..segments.mxmoe import (
     _is_mxfp4_inline_sort,
@@ -216,6 +217,77 @@ def legacy_grouped_gfx1250(call) -> bool:
             and call["topk_ids"].shape[0]
         )
         and grouped_gfx1250.arch_named()
+    )
+
+
+def legacy_mxfp4_a8w4_small_m(call) -> bool:
+    """`_fused_moe_impl` runs the call on its 1- and 2-token Gluon kernels: the check
+    legacy uses (`segments.gluon_small_m`), given the values `_fused_moe_impl` derives
+    from the call's arguments. Legacy's test hook and its `kernel_bench_callable` are not
+    read: with either set, v2 still leaves these calls to legacy."""
+    # An `fhmoe_` call (shared expert): legacy runs it through FHMoE, whose
+    # `_fused_moe_impl` call passes overrides the check declines.
+    if "shared_expert_id" in call:
+        return False
+    M, topk = call["topk_ids"].shape
+    if not 1 <= M <= gluon_small_m._MXFP4_A8W4_SMALL_M_DIRECT_MAX_M:
+        return False
+    # Reject on the weights' dtype and shape before the costlier derivations below:
+    # every 1- and 2-token v2 call evaluates this check (call_cache.STATE).
+    w1, w2, hidden_states = call["w1"], call["w2"], call["hidden_states"]
+    if w1.dtype != dtypes.fp4x2:
+        return False
+    E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    shape = (E, model_dim, inter_dim, topk)
+    if shape != gluon_small_m._MXFP4_A8W4_SMALL_M_DIRECT_SHAPE:
+        return False
+    activation = ActivationType(call["activation"])
+    quant_type = QuantType(call["quant_type"])
+    quant_type = quant_remap.get(quant_type, quant_type)
+    swiglu_limit = call["swiglu_limit"]
+    if activation == ActivationType.Silu and clamps(swiglu_limit):
+        swiglu_limit = normalize_swiglu_limit(swiglu_limit)
+    block_size_M = call["block_size_M"]
+    return gluon_small_m._mxfp4_a8w4_small_m_direct_supported(
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        topk_weight=call["topk_weight"],
+        topk_ids=call["topk_ids"],
+        shape=shape,
+        use_g1u1=inter_dim != w1.shape[1],
+        activation=activation,
+        quant_type=quant_type,
+        q_dtype_a=activation_dtype(call),
+        quant_dtype_a2=call["quant_dtype_a2"],
+        dtype=hidden_states.dtype if call["dtype"] is None else call["dtype"],
+        doweight_stage1=call["doweight_stage1"],
+        w1_scale=call["w1_scale"],
+        w2_scale=call["w2_scale"],
+        swiglu_limit=swiglu_limit,
+        gate_mode=GateMode(call["gate_mode"]),
+        block_size_M=None if block_size_M in (0, -1, None) else block_size_M,
+        moe_sorting_dispatch_policy=call["moe_sorting_dispatch_policy"],
+        hidden_pad=call["hidden_pad"],
+        intermediate_pad=call["intermediate_pad"],
+        splitk=call["splitk"],
+        must_be_unset=(
+            call["expert_mask"],
+            call["a1_scale"],
+            call["a2_scale"],
+            call["num_local_tokens"],
+            call["bias1"],
+            call["bias2"],
+            call["beta"],
+            call["linear_beta"],
+            call["ep_source_token_map"],
+            getattr(presorted_moe._PRESORTED_MOE, "aux", None),
+            call["herd_topk"] or None,
+            call["deterministic"] or None,
+            call["w1_global_scale"],
+            call["w2_global_scale"],
+            call["post_gemm2_rms_weight"],
+        ),
     )
 
 

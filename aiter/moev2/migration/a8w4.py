@@ -19,7 +19,9 @@ shipped row wins a lookup with one), and any other tuned row are declined back t
 legacy code. Interleaved calls that legacy's grouped gfx1250 branch takes (a gfx1250
 device, or AITER_USE_GROUPED_GEMM with gfx1250 named by the build variables or
 AITER_FORCE_GFX1250; both weight scales set, not expert_mask with `doweight_stage1` on
-tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed.
+tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed, nor are the
+1- and 2-token calls that legacy runs on its Gluon kernels (`segments/gluon_small_m.py`;
+they move here after the migration).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -82,8 +84,13 @@ ACTIVATIONS = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2
 GATE_MODES = (GateMode.SEPARATED, GateMode.INTERLEAVE)
 
 
-def why_not(call):
-    """Why this path does not claim the `fused_moe_` call, or None if it does."""
+def why_not(call, stage2_override=False):
+    """Why this path does not claim the `fused_moe_` call, or None if it does.
+
+    `stage2_override`: the call comes with a stage-2 override, as the comm-fused runtime
+    passes `_stage2_override` to `_fused_moe_impl`; legacy then does not take its 1- and
+    2-token Gluon path, so this path claims those calls.
+    """
     reason = local.why_not(
         call,
         (QuantType.per_1x32,),
@@ -99,11 +106,13 @@ def why_not(call):
     )
     if reason is None and local.legacy_grouped_gfx1250(call):
         reason = "interleaved gate/up on legacy's grouped gfx1250 path"
+    if reason is None and not stage2_override and local.legacy_mxfp4_a8w4_small_m(call):
+        reason = "1- and 2-token a8w4 on legacy's Gluon path"
     return reason
 
 
-def claims(call) -> bool:
-    return why_not(call) is None
+def claims(call, stage2_override=False) -> bool:
+    return why_not(call, stage2_override) is None
 
 
 def takes(problem) -> bool:
