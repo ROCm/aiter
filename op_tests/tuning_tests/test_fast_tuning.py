@@ -807,8 +807,13 @@ class TestFmoeFlat1StageInputs(unittest.TestCase):
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
 
         tuner = gemm_moe_tune.FmoeTuner.__new__(gemm_moe_tune.FmoeTuner)
-        # gfx950 has FLAT rows in the bf16-input manifest, gfx942 in the fp8 one.
-        for gfx in ("gfx950", "gfx942"):
+        # gfx950 has FLAT rows in the bf16-input manifest, gfx942 in both: its
+        # a16 no-sort and emsort kernels quantize bf16 activations themselves.
+        flat_modes = {
+            "gfx950": {AsmMoeMode.NO_SORT},
+            "gfx942": {AsmMoeMode.NO_SORT, AsmMoeMode.EMSORT},
+        }
+        for gfx, want_flat in flat_modes.items():
             key = (gfx, 256, 1, 4096, 1024, 289, 9, ActivationType.Silu)
             key += (dtypes.bf16, dtypes.fp8, dtypes.fp8, QuantType.per_1x128, 1, 0)
             with (
@@ -822,10 +827,16 @@ class TestFmoeFlat1StageInputs(unittest.TestCase):
             ):
                 tasks = gemm_moe_tune.FmoeTuner.gen_1stage_asm_task(tuner, key)
                 modes = [AsmMoeMode(task[0][4]) for task in tasks]
-                self.assertIn(AsmMoeMode.NO_SORT, modes)
+                self.assertEqual(set(modes) - {AsmMoeMode.SORTED}, want_flat)
                 for task, mode in zip(tasks, modes):
                     want = {} if mode is AsmMoeMode.SORTED else {"flat": mode}
                     self.assertEqual(task[5], want, task[0][2])
+                    # The stage becomes the tuned row's xbf16, which chooses
+                    # fused_moe's activation: bf16 for every FLAT kernel here.
+                    stage, a1 = task[0][1], task[4][0][1]
+                    self.assertEqual(stage == "asm_1stage_xbf16", a1 == "input")
+                    if mode is not AsmMoeMode.SORTED:
+                        self.assertEqual(a1, "input", task[0][2])
 
         seen = {}
 
