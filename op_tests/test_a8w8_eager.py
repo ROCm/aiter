@@ -276,6 +276,77 @@ def check_argument_logging():
     ]
 
 
+def _first_gemms():
+    """`check_first_gemms`'s child: GEMMs that run no CK kernel open the
+    process (an XQ with no rows, then a CKTile row), then a CK row, three times."""
+    from aiter.jit import core
+
+    def loaded():
+        return "module_gemm_a8w8_bpreshuffle" in core.__mds
+
+    xq, wq, x_scale, w_scale, _ = _inputs(64, 256, 512)
+    tq, twq, tx_scale, tw_scale, _ = _inputs(2112, 2560, 3072)
+    gemms = [
+        ("an XQ with no rows", lambda: _gemm(xq[:0], wq, x_scale[:0], w_scale)),
+        ("a CKTile row", lambda: _gemm(tq, twq, tx_scale, tw_scale)),
+    ]
+    gemms += [
+        (f"a CK row, call {i}", lambda: _gemm(xq, wq, x_scale, w_scale))
+        for i in range(1, 4)
+    ]
+    before = loaded()
+    steps = []
+    rows = {(64, 256, 512): CK, (2112, 2560, 3072): {"libtype": "cktile", "splitK": 0}}
+    with _routed(rows):
+        for case, fn in gemms:
+            y, calls = _custom_op_calls(fn)
+            assert not isinstance(y, Exception), f"{case}: {y}"
+            ck = gop._eager_a8w8_ck
+            entry = "unresolved" if ck is None else "resolved" if ck else "off"
+            steps.append(
+                {
+                    "case": case,
+                    "calls": calls,
+                    "shape": list(y.shape),
+                    "loaded": loaded(),
+                    "entry": entry,
+                }
+            )
+    print(json.dumps({"loaded before": before, "steps": steps}))
+
+
+def check_first_gemms():
+    """A process whose first GEMMs run no CK kernel (an idle data-parallel
+    rank's empty dummy step, a CKTile row) keeps the CK module unloaded and the
+    fast path unresolved, not off: its first CK-row call loads the module
+    through the custom op, and the calls after it take the fast path."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    code = (
+        f"import sys; sys.path.insert(0, {here!r}); "
+        "import test_a8w8_eager as t; t._first_gemms()"
+    )
+    child = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert child.returncode == 0, child.stderr[-4000:]
+    out = json.loads(child.stdout.strip().splitlines()[-1])
+    assert not out["loaded before"], "the CK module was loaded before any GEMM"
+    no_rows, cktile, *ck_calls = out["steps"]
+    assert no_rows["shape"] == [0, 256], no_rows
+    for step in (no_rows, cktile):
+        assert not step["loaded"] and step["entry"] == "unresolved", step
+    for step in ck_calls:
+        assert step["entry"] == "resolved", step
+    return [
+        _row(f"first GEMMs of a process, {step['case']}", step["calls"], i < 3)
+        for i, step in enumerate(out["steps"])
+    ]
+
+
 def check_gemm_declines():
     """GEMM calls the custom op treats differently reach it."""
     m, n, k = 64, 256, 512
@@ -704,6 +775,7 @@ def main():
     paths += check_no_recompile_after_resolution()
     paths += check_cuda_graph()
     paths += check_argument_logging()
+    paths += check_first_gemms()
     summarize("a8w8 eager path checks", paths)
 
 

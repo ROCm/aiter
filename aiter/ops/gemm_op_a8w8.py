@@ -1226,22 +1226,25 @@ _eager_a8w8_ck = None  # pybind entry once resolved; False: off for the run
 
 
 def _resolve_eager_a8w8_ck() -> None:
-    """Look the CK entry up once the op path has run (and so loaded or built
-    the module). Off for the run under per-op argument logging, a forced
-    rebuild, an op running a body other than the one registered here, or a
-    module that cannot be loaded."""
-    global _eager_a8w8_ck
-    from ..jit.core import AITER_LOG_MORE, AITER_REBUILD, get_module
+    """Take the CK entry from the module once the op path has loaded it.
 
-    _eager_a8w8_ck = False
-    if not _eager_a8w8_ops_are_ours or AITER_LOG_MORE >= 2 or AITER_REBUILD:
+    Only a call that runs a CK kernel loads the module (or builds it, on a JIT
+    install), and the first calls of a process may run none: an XQ with no
+    rows, a CKTile or FlyDSL row, INT8, a plugin. Until then the entry stays
+    unresolved and the next op-path call looks again. Looking never loads the
+    module, so it cannot fail, build it or turn the fast path off. Off for the
+    run under per-op argument logging, a forced rebuild, or an op running a
+    body other than the one registered here."""
+    global _eager_a8w8_ck
+    from ..jit import core
+
+    if not _eager_a8w8_ops_are_ours or core.AITER_LOG_MORE >= 2 or core.AITER_REBUILD:
+        _eager_a8w8_ck = False
         return
-    try:
-        _eager_a8w8_ck = get_module(
-            "module_gemm_a8w8_bpreshuffle"
-        ).gemm_a8w8_bpreshuffle
-    except ModuleNotFoundError:
-        pass
+    # get_module's registry of loaded modules.
+    module = core.__mds.get("module_gemm_a8w8_bpreshuffle")
+    if module is not None:
+        _eager_a8w8_ck = module.gemm_a8w8_bpreshuffle
 
 
 def _a8w8_bpreshuffle_eager(
