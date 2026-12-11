@@ -1927,18 +1927,9 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
     assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
 
 
-# Production profiles (aiter.aot.flydsl.mega_moe.production_jobs, keyed (world_size, experts_per_rank, model_dim,
-# inter_dim, topk, quant, combine_wire)) whose routed calls are not all fused yet: the largest max_tokens a rank the
-# fused routes take at any power-of-two capacity (0: none), the calls past it go staged. Pending fills; an entry
-# goes once its profile is fused at every max_tokens.
-_PRODUCTION_STAGED = {
-    # DeepSeek-V4.1-Flash DSpark draft MoE on EP2: not a fused layout.
-    (2, 64, 5120, 2304, 3, "a8w4", "auto"): 0,
-    (2, 64, 5120, 2304, 3, "a4w4", "auto"): 0,
-}
-
-
 def _production_profiles():
+    """aiter.aot.flydsl.mega_moe.production_jobs keyed (world_size, experts_per_rank, model_dim, inter_dim, topk,
+    quant, combine_wire)."""
     from aiter.aot.flydsl import mega_moe as aot
 
     profiles = {}
@@ -1958,14 +1949,11 @@ def _production_profiles():
 
 def test_production_profiles_route_fused():
     """Every production profile, routed as ATOM builds it (aiter.aot.flydsl.mega_moe) at every power-of-two
-    capacity: each call that passes max_tokens takes a fused route, launching a config its kernel has, unless
-    _PRODUCTION_STAGED lists the profile -- then exactly the calls past its fused rows go staged.
+    capacity: each call that passes max_tokens takes a fused route, launching a config its kernel has.
     """
     aot, profiles = _production_profiles()
-    assert set(_PRODUCTION_STAGED) <= set(profiles)
     for key, job in sorted(profiles.items()):
         world, epr, model_dim, inter_dim, topk, quant, wire = key
-        fused_rows = _PRODUCTION_STAGED.get(key, MAX_MTPR_CLASS)
         for log2 in range(MAX_MTPR_CLASS.bit_length()):
             mtpr = 1 << log2
             plan = instance_bundle_plan(
@@ -1986,7 +1974,7 @@ def test_production_profiles_route_fused():
             launched = set()
             for max_tokens in range(1, mtpr + 1):
                 route, capacity = plan.route_for(max_tokens)
-                assert (route != ROUTE_STAGED) == (max_tokens <= fused_rows), (
+                assert route != ROUTE_STAGED, (
                     key,
                     mtpr,
                     max_tokens,

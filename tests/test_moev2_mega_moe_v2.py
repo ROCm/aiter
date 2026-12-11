@@ -623,19 +623,21 @@ def test_template_routes(device, kw, route, dispatch):
 
 
 @pytest.mark.parametrize(
-    "experts, topk, small",
+    "world, experts, topk, small",
     [
-        (128, 3, (256, 512, 1024)),
-        (384, 6, (256, 512)),
+        (8, 128, 3, (256, 512, 1024)),
+        (4, 128, 3, (256, 512, 1024)),
+        (2, 128, 3, (256, 512, 1024)),
+        (8, 384, 6, (256, 512)),
     ],
 )
-def test_template_builds_the_draft_layout_routes(device, experts, topk, small):
-    """The V4.1-Flash draft EP8 layout (16 experts a rank) takes the small-input kernel
-    up to 1024 rows a rank, the target's (48 a rank, same dims) up to 512; both take the
-    large-input kernel above."""
+def test_template_builds_the_draft_layout_routes(device, world, experts, topk, small):
+    """The V4.1-Flash draft EP8 / EP4 / EP2 layouts (16 / 32 / 64 experts a rank) take
+    the small-input kernel up to 1024 rows a rank, the target's (48 a rank, same dims)
+    up to 512; both take the large-input kernel above."""
     template = path.MegaMoEV2Template(
-        _meta_weights(experts // 8, model=5120, inter=2304),
-        world_size=8,
+        _meta_weights(experts // world, model=5120, inter=2304),
+        world_size=world,
         model_dim=5120,
         inter_dim=2304,
         experts=experts,

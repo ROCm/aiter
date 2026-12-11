@@ -112,7 +112,7 @@ K26_QUANTS = ("a8w4",)
 # d5120 / i2304) on the same EP widths: epr 16 (EP8), 32 (EP4), 64 (EP2). ATOM
 # builds the draft layers' instance at its max_num_tokens (the decode-capacity
 # instance is the target layers' only), so only the prefill MTPRs; the plan adds
-# the small-input runtimes the layout has (EP8).
+# the layout's small-input runtimes.
 V41_FLASH_DRAFT_TOPK = 3
 V41_FLASH_DRAFT_EXPERTS = 128
 V41_FLASH_DRAFT_MTPRS = (8192, 16384, 32768)
