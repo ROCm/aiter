@@ -331,9 +331,12 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 // scales). K/V are page pools [physical_pages, 16, 256, 64], contiguous,
 // shared by all batch entries; page_table[b][p] is the physical page of
 // tokens [256p, 256p + 256) of sequence b. Every sequence has the same
-// seqlen_q and seqlen_k, Q holds its last seqlen_q positions, and query i
-// sees key j iff j <= i and, with window_size W > 0, j > i - W. The kernels
-// are built for 128 Q heads and 16 KV heads (GQA 8).
+// seqlen_q; its KV length is seqlens_k[b] when that pointer is set, else
+// base.kv_seq_len for all. Q holds the last seqlen_q positions of each
+// sequence, and query i sees key j iff j <= i and, with window_size W > 0,
+// j > i - W. base.kv_seq_len is always max_seqlen_k, an upper bound of every
+// KV length: it sizes the per-batch stride of the K/V scale buffers. The
+// kernels are built for 128 Q heads and 16 KV heads (GQA 8).
 // ===========================================================================
 #pragma pack(push, 1)
 struct KernelArgsPaged
@@ -343,14 +346,22 @@ struct KernelArgsPaged
     const void* page_table;          // 0x98  int32 [batch, page_table_batch_stride / 4]
     int         page_table_batch_stride; // 0xA0  bytes
     int         window_size;         // 0xA4  0 = full causal
+    const void* reserved_split_o;    // 0xA8  KV-split scratch, unused: must be nullptr
+    const void* reserved_split_lse;  // 0xB0  KV-split scratch, unused: must be nullptr
+    const int*  seqlens_k;           // 0xB8  int32 [batch] KV lengths, or nullptr = kv_seq_len
 };
 #pragma pack(pop)
-static_assert(sizeof(KernelArgsPaged) == 0xA8, "paged kernarg ABI is 168 B");
+static_assert(sizeof(KernelArgsPaged) == 0xC0, "paged kernarg ABI is 192 B");
 static_assert(offsetof(KernelArgsPaged, value_scale) == 0x94, "value_scale ABI offset");
 static_assert(offsetof(KernelArgsPaged, page_table) == 0x98, "page_table ABI offset");
 static_assert(offsetof(KernelArgsPaged, page_table_batch_stride) == 0xA0,
               "page_table_batch_stride ABI offset");
 static_assert(offsetof(KernelArgsPaged, window_size) == 0xA4, "window_size ABI offset");
+static_assert(offsetof(KernelArgsPaged, reserved_split_o) == 0xA8,
+              "reserved_split_o ABI offset");
+static_assert(offsetof(KernelArgsPaged, reserved_split_lse) == 0xB0,
+              "reserved_split_lse ABI offset");
+static_assert(offsetof(KernelArgsPaged, seqlens_k) == 0xB8, "seqlens_k ABI offset");
 
 namespace {
 
@@ -422,27 +433,33 @@ std::string get_heuristic_kernel_fmha_fwd_mxfp8_paged(int tile_q,
 
 // q           : [batch, seqlen_q, 128, 64] fp8, bshd view of contiguous bhsd memory.
 // k, v        : [physical_pages, 16, 256, 64] fp8, contiguous.
-// block_table : [batch, >= ceil(seqlen_k / 256)] int32, contiguous; every
+// block_table : [batch, >= ceil(max_seqlen_k / 256)] int32, contiguous; every
 //               referenced page id must be in [0, physical_pages) (not checked).
+// seqlens_k   : optional [batch] int32, contiguous: the KV length of each
+//               sequence, in [seqlen_q, max_seqlen_k] (device values, not
+//               checked). Null: every sequence has max_seqlen_k keys.
 // unit_scales : 1-D uint8 filled with 0x7f, at least the size checked below.
 // out         : [batch, seqlen_q, 128, 64] bf16, same strides as q.
 // lse         : [batch, 128, seqlen_q] fp32 (natural log), contiguous.
+// max_seqlen_k: the KV length of every sequence, or an upper bound of
+//               seqlens_k.
 AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     fmha_fwd_mxfp8_paged_asm,
     (aiter_tensor_t* q,
      aiter_tensor_t* k,
      aiter_tensor_t* v,
      aiter_tensor_t* block_table,
+     aiter_tensor_t* seqlens_k,
      aiter_tensor_t* unit_scales,
      aiter_tensor_t* out,
      aiter_tensor_t* lse,
-     int64_t         seqlen_k,
+     int64_t         max_seqlen_k,
      float           scalar,
      float           value_scale,
      int64_t         window_size,
      hipStream_t     stream),
-    (q, k, v, block_table, unit_scales, out, lse,
-     seqlen_k, scalar, value_scale, window_size, stream))
+    (q, k, v, block_table, seqlens_k, unit_scales, out, lse,
+     max_seqlen_k, scalar, value_scale, window_size, stream))
 {
     AITER_CHECK(q != nullptr && q->device_id >= 0,
                 "fmha_fwd_mxfp8_paged_asm: q must be a GPU tensor");
@@ -451,12 +468,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     check_paged_tensor(k, device_id, "k");
     check_paged_tensor(v, device_id, "v");
     check_paged_tensor(block_table, device_id, "block_table");
+    if(seqlens_k != nullptr)
+        check_paged_tensor(seqlens_k, device_id, "seqlens_k");
     check_paged_tensor(unit_scales, device_id, "unit_scales");
     check_paged_tensor(out, device_id, "out");
     check_paged_tensor(lse, device_id, "lse");
-    AITER_CHECK(seqlen_k > 0 &&
-                seqlen_k <= std::numeric_limits<int32_t>::max() - (kPagedKvScaleTile - 1),
-                "fmha_fwd_mxfp8_paged_asm: seqlen_k must be in [1, INT32_MAX - 127]");
+    AITER_CHECK(max_seqlen_k > 0 &&
+                max_seqlen_k <= std::numeric_limits<int32_t>::max() - (kPagedKvScaleTile - 1),
+                "fmha_fwd_mxfp8_paged_asm: max_seqlen_k must be in [1, INT32_MAX - 127]");
     AITER_CHECK(window_size >= 0 && window_size <= std::numeric_limits<int32_t>::max(),
                 "fmha_fwd_mxfp8_paged_asm: window_size must be 0 (full causal) or a "
                 "positive int32 window");
@@ -490,10 +509,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     const int64_t q_len   = q->size(1);
     const int64_t q_heads = q->size(2);
     const int64_t kv_heads = q_heads / kPagedGqa;
-    AITER_CHECK(batch > 0 && batch <= kPagedMaxBatch && q_len > 0 && q_len <= seqlen_k &&
+    AITER_CHECK(batch > 0 && batch <= kPagedMaxBatch && q_len > 0 && q_len <= max_seqlen_k &&
                     q_heads == kPagedKvHeads * kPagedGqa && q->size(3) == kPagedHeadDim,
                 "fmha_fwd_mxfp8_paged_asm: q must be [batch, seqlen_q, 128, 64] with "
-                "1 <= batch <= 65535 and 0 < seqlen_q <= seqlen_k");
+                "1 <= batch <= 65535 and 0 < seqlen_q <= max_seqlen_k");
+    AITER_CHECK(seqlens_k == nullptr ||
+                    (seqlens_k->dtype() == AITER_DTYPE_i32 && seqlens_k->dim() == 1 &&
+                     seqlens_k->size(0) == batch && seqlens_k->is_contiguous()),
+                "fmha_fwd_mxfp8_paged_asm: seqlens_k must be a contiguous int32 [batch]");
     const int64_t physical_pages = k->size(0);
     AITER_CHECK(physical_pages > 0 && physical_pages <= std::numeric_limits<int32_t>::max() &&
                     k->size(1) == kv_heads && k->size(2) == kPagedPageSize &&
@@ -526,17 +549,17 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                     v->stride(0) == kv_page_stride && v->stride(1) == kKvHeadStride &&
                     v->stride(2) == kPagedHeadDim,
                 "fmha_fwd_mxfp8_paged_asm: k/v must be contiguous");
-    const int64_t pages_per_seq = 1 + (seqlen_k - 1) / kPagedPageSize;
+    const int64_t pages_per_seq = 1 + (max_seqlen_k - 1) / kPagedPageSize;
     AITER_CHECK(block_table->size(0) == batch && block_table->size(1) >= pages_per_seq &&
                     block_table->is_contiguous(),
                 "fmha_fwd_mxfp8_paged_asm: block_table must be contiguous "
-                "[batch, >= ceil(seqlen_k / 256)]");
+                "[batch, >= ceil(max_seqlen_k / 256)]");
     AITER_CHECK(lse->is_contiguous() && unit_scales->is_contiguous(),
                 "fmha_fwd_mxfp8_paged_asm: lse and unit_scales must be contiguous");
 
     // The e8m0 scale buffers are indexed per batch: Q by
     // [batch, q_heads, align_up(seqlen_q, 256), 2] and K/V by
-    // [batch, kv_heads, align_up(seqlen_k, 128), 2]; 4096 bytes cover the
+    // [batch, kv_heads, align_up(max_seqlen_k, 128), 2]; 4096 bytes cover the
     // over-read of the last tile. 256-row sizing also covers 128-row tiles.
     const uint64_t batch_u   = static_cast<uint64_t>(batch);
     const uint64_t t256      = ceil_div_u64(q_len, 256);
@@ -545,7 +568,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         checked_mul_u64(batch_u, q_heads, "q scale size"), t256 * 256 * 2, "q scale size");
     const uint64_t kv_scale_bytes = checked_mul_u64(
         checked_mul_u64(batch_u, kv_heads, "kv scale size"),
-        ceil_div_u64(seqlen_k, kPagedKvScaleTile) * kPagedKvScaleTile * 2,
+        ceil_div_u64(max_seqlen_k, kPagedKvScaleTile) * kPagedKvScaleTile * 2,
         "kv scale size");
     const uint64_t scale_bytes = checked_add_u64(
         q_scale_bytes > kv_scale_bytes ? q_scale_bytes : kv_scale_bytes, 4096, "scale size");
@@ -605,7 +628,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     a.stride_k_seq     = static_cast<int>(kPagedHeadDim);
     a.stride_k_head    = static_cast<int>(kKvHeadStride);
     a.stride_k_batch   = 0; // all sequences share one page pool
-    a.kv_seq_len       = checked_i32(seqlen_k, "seqlen_k");
+    a.kv_seq_len       = checked_i32(max_seqlen_k, "max_seqlen_k");
     a.q_head_num       = checked_i32(q_heads, "q_heads");
     a.stride_v_seq     = static_cast<int>(kPagedHeadDim);
     a.stride_v_head    = static_cast<int>(kKvHeadStride);
@@ -624,6 +647,9 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     args.page_table    = block_table->data_ptr();
     args.page_table_batch_stride = checked_i32(pt_batch_stride, "block_table batch stride");
     args.window_size   = static_cast<int>(window_size);
+    args.reserved_split_o   = nullptr;
+    args.reserved_split_lse = nullptr;
+    args.seqlens_k     = seqlens_k ? static_cast<const int*>(seqlens_k->data_ptr()) : nullptr;
 
     CFG* cfg_map = &cfg_fmha_fwd_mxfp8;
     static SynchronizedCache<std::string_view, AiterAsmKernel> impl_ptr_map;

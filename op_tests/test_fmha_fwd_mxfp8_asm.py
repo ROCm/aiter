@@ -309,20 +309,38 @@ def test_fmha_fwd_mxfp8(batch, nheads, nheads_k, seqlen, d, causal, init_pattern
 PAGE = 256
 PAGED_HEADS, PAGED_KV_HEADS = 128, 16
 PAGED_Q_SCALE, PAGED_K_SCALE, PAGED_V_SCALE, PAGED_SOFTMAX_SCALE = 0.5, 1.5, 1.25, 0.125
+# varlen_k: sequence b has seqlen_k - b * PAGED_VARLEN_DELTA keys. The delta is
+# not page aligned, so neighbouring sequences sometimes end in the same page
+# and sometimes cross a page boundary.
+PAGED_VARLEN_DELTA = 197
 
 
-def run_torch_paged(q_bhsd, k_pool, v_pool, block_table, seqlen_k, window_left):
-    """fp32 reference: Q at the tail of each KV sequence, causal, optional window."""
+def paged_seqlens_k(batch, seqlen_k, varlen_k):
+    """Per-sequence KV lengths of a paged case."""
+    delta = PAGED_VARLEN_DELTA if varlen_k else 0
+    return [seqlen_k - b * delta for b in range(batch)]
+
+
+def paged_case_ok(batch, seqlen_q, seqlen_k, varlen_k):
+    """Varlen cases need two different lengths, the shortest still >= seqlen_q + 64."""
+    if not varlen_k:
+        return True
+    return batch >= 2 and min(paged_seqlens_k(batch, seqlen_k, True)) >= seqlen_q + 64
+
+
+def run_torch_paged(q_bhsd, k_pool, v_pool, block_table, seqlens_k, window_left):
+    """fp32 reference: Q at the tail of each KV sequence, causal, optional window.
+    seqlens_k[b] is the KV length of sequence b."""
     nheads, seqlen_q = q_bhsd.shape[1], q_bhsd.shape[2]
     nheads_k = k_pool.shape[1]
-    q_pos = torch.arange(seqlen_k - seqlen_q, seqlen_k)
-    k_pos = torch.arange(seqlen_k)
-    valid = k_pos[None, :] <= q_pos[:, None]
-    if window_left >= 0:
-        valid &= k_pos[None, :] >= q_pos[:, None] - window_left
     outs, lses = [], []
-    for b in range(q_bhsd.shape[0]):
-        pages = block_table[b].long()
+    for b, seqlen_k in enumerate(seqlens_k):
+        q_pos = torch.arange(seqlen_k - seqlen_q, seqlen_k)
+        k_pos = torch.arange(seqlen_k)
+        valid = k_pos[None, :] <= q_pos[:, None]
+        if window_left >= 0:
+            valid &= k_pos[None, :] >= q_pos[:, None] - window_left
+        pages = block_table[b, : -(-seqlen_k // PAGE)].long()
         keys = k_pool.float()[pages].permute(1, 0, 2, 3).reshape(nheads_k, -1, 64)
         values = v_pool.float()[pages].permute(1, 0, 2, 3).reshape(nheads_k, -1, 64)
         keys = keys[:, :seqlen_k].repeat_interleave(nheads // nheads_k, dim=0)
@@ -349,11 +367,15 @@ def paged_launch(batch, seqlen_q):
 
 
 @benchmark()
-def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left):
+def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left, varlen_k=False):
+    """varlen_k=False: every sequence has seqlen_k keys (int seqlen_k). True:
+    sequence b has paged_seqlens_k(...)[b] keys, passed as an int32 tensor with
+    max_seqlen_k = seqlen_k."""
     nheads, nheads_k = PAGED_HEADS, PAGED_KV_HEADS
     gen = torch.Generator(device="cuda").manual_seed(20261210)
-    pages = -(-seqlen_k // PAGE)
-    pool = batch * pages
+    seqlens_k = paged_seqlens_k(batch, seqlen_k, varlen_k)
+    pages = [-(-n // PAGE) for n in seqlens_k]
+    pool = sum(pages)
     q_bhsd = (torch.randn((batch, nheads, seqlen_q, 64), generator=gen) * 0.5).to(
         dtypes.fp8
     )
@@ -364,17 +386,19 @@ def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left):
     v_pool = (torch.randn((pool, nheads_k, PAGE, 64), generator=gen) * 0.5).to(
         dtypes.fp8
     )
-    # every sequence gets its own shuffled pages from one shared pool
-    block_table = (
-        torch.randperm(pool, generator=gen, device="cuda")
-        .to(torch.int32)
-        .view(batch, pages)
-    )
+    # every sequence gets its own shuffled pages from one shared pool; entries
+    # past a sequence's last page hold page 0 and are never read
+    perm = torch.randperm(pool, generator=gen, device="cuda").to(torch.int32)
+    block_table = torch.zeros((batch, max(pages)), dtype=torch.int32)
+    for b, row in enumerate(perm.split(pages)):
+        block_table[b, : pages[b]] = row
     ref_out, ref_lse = run_torch_paged(
-        q_bhsd, k_pool, v_pool, block_table, seqlen_k, window_left
+        q_bhsd, k_pool, v_pool, block_table, seqlens_k, window_left
     )
+    kv_len = torch.tensor(seqlens_k, dtype=torch.int32) if varlen_k else seqlen_k
+    max_seqlen_k = seqlen_k if varlen_k else None
 
-    def call(out=None):
+    def call(out=None, kv_len=kv_len, max_seqlen_k=max_seqlen_k):
         return aiter.fmha_fwd_mxfp8_asm(
             q,
             k_pool,
@@ -386,14 +410,15 @@ def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left):
             is_causal=True,
             out=out,
             block_table=block_table,
-            seqlen_k=seqlen_k,
+            seqlen_k=kv_len,
             window_left=window_left,
+            max_seqlen_k=max_seqlen_k,
         )
 
     out, lse = call()
     # Rows that see only a few keys (the first positions of a first prefill)
     # exceed this tolerance because P is rounded to fp8 before PV; the default
-    # shapes keep seqlen_k - seqlen_q >= 64 and windows >= 64.
+    # shapes keep every seqlens_k[b] - seqlen_q >= 64 and windows >= 64.
     err = checkAllclose(
         ref_out, out.float(), rtol=0.03, atol=0.025, tol_err_ratio=0, msg="paged O: "
     )
@@ -402,6 +427,20 @@ def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left):
         ref_lse, lse, rtol=0.005, atol=0.01, tol_err_ratio=0, msg="paged LSE: "
     )
     assert err_lse == 0, f"{err_lse:.2%} of LSE elements outside tolerance"
+
+    if not varlen_k:
+        # The same lengths as a tensor (max_seqlen_k left at its block_table
+        # default) must reproduce the integer path bit for bit.
+        out_t = torch.full_like(out, float("nan"))
+        poison = torch.full_like(lse, float("nan"))
+        del poison
+        _, lse_t = call(
+            out_t,
+            kv_len=torch.full((batch,), seqlen_k, dtype=torch.int32),
+            max_seqlen_k=None,
+        )
+        assert torch.equal(out_t.view(torch.int16), out.view(torch.int16))
+        assert torch.equal(lse_t, lse)
 
     # Untimed relaunches into NaN-poisoned buffers must reproduce the first
     # result bit for bit. The wrapper allocates the LSE, so a freed NaN block
@@ -417,13 +456,15 @@ def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left):
 
     _, us = run_perftest(call, torch.empty_like(out))
 
-    q_pos = torch.arange(seqlen_k - seqlen_q, seqlen_k)
-    first_key = (q_pos - window_left).clamp(min=0) if window_left >= 0 else 0
-    valid_pairs = int((q_pos + 1 - first_key).sum())
-    flops = batch * nheads * valid_pairs * 4 * 64
+    valid_pairs = 0
+    for n in seqlens_k:
+        q_pos = torch.arange(n - seqlen_q, n)
+        first_key = (q_pos - window_left).clamp(min=0) if window_left >= 0 else 0
+        valid_pairs += int((q_pos + 1 - first_key).sum())
+    flops = nheads * valid_pairs * 4 * 64
     nbytes = (
         q.numel()  # fp8 q
-        + 2 * batch * nheads_k * seqlen_k * 64  # fp8 k and v pages read
+        + 2 * nheads_k * sum(seqlens_k) * 64  # fp8 k and v pages read
         + out.numel() * 2  # bf16 out
         + lse.numel() * 4  # fp32 lse
     )
@@ -534,6 +575,16 @@ def main():
         default=[-1, 2047, 299],
         help="paged sweep: window_left values (-1 = full causal; keep >= 64)",
     )
+    parser.add_argument(
+        "-vk",
+        "--varlen_k",
+        type=dtypes.str2bool,
+        nargs="*",
+        default=[False, True],
+        help="paged sweep: per-sequence KV lengths off/on; on, sequence b has\n"
+        f"seqlen_k - {PAGED_VARLEN_DELTA} * b keys (an int32 seqlen_k tensor). Varlen\n"
+        "cases run for batch >= 2 when every length is >= seqlen_q + 64",
+    )
     args = parser.parse_args()
 
     df = []
@@ -561,10 +612,11 @@ def main():
     aiter.logger.info("fmha_fwd_mxfp8 summary:\n%s", df.to_markdown(index=False))
 
     df = [
-        test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left)
-        for batch, (seqlen_q, seqlen_k), window_left in itertools.product(
-            args.paged_batch, args.paged_seqlen, args.window_left
+        test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left, varlen_k)
+        for batch, (seqlen_q, seqlen_k), window_left, varlen_k in itertools.product(
+            args.paged_batch, args.paged_seqlen, args.window_left, args.varlen_k
         )
+        if paged_case_ok(batch, seqlen_q, seqlen_k, varlen_k)
     ]
     df = pd.DataFrame(df)
     aiter.logger.info("fmha_fwd_mxfp8 paged summary:\n%s", df.to_markdown(index=False))
