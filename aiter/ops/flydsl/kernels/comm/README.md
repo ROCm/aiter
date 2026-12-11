@@ -76,8 +76,9 @@ A sequence-parallel caller that also has an exact collective for the same layout
 does not call these modes itself. `aiter/dist/device_communicators/sp_collectives.py`
 chooses, by payload size:
 
-- `create_sp_collectives(quick)` is a collective (every rank calls it, outside
-  graph capture). The ranks compare their windows first. It returns a
+- `aiter.dist.device_communicators.sp_collectives.create_sp_collectives(quick)`
+  is the supported entry point. It is a collective (every rank calls it,
+  outside graph capture). The ranks compare their windows first. It returns a
   `SequenceParallelCollectives`, or `None` if FlyDSL is unavailable, a rank has
   no window in `SP_INT4_WINDOWS`, the windows differ, or `compile_sp` fails, in
   which case every rank gets `None`.
