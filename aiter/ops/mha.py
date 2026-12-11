@@ -1135,6 +1135,10 @@ def fmha_fwd_mxfp8_asm(
     is_causal: bool = False,
     return_lse: bool = False,
     out: Tensor | None = None,
+    *,
+    block_table: Tensor | None = None,
+    seqlen_k: int | None = None,
+    window_left: int = -1,
 ) -> tuple[Tensor, Tensor]:
     """Public wrapper for the gfx1250 MXFP8 ASM FMHA forward.
 
@@ -1148,11 +1152,40 @@ def fmha_fwd_mxfp8_asm(
         return_lse: whether the returned lse contents are meaningful.
         out: optional preallocated bf16 output [batch, seqlen_q, nheads, hdim_v].
 
+    Paged KV cache (keyword-only; ``block_table`` selects it):
+        block_table: int32 [batch, >= ceil(seqlen_k / 256)]; ``block_table[b][p]``
+            is the physical page holding tokens [256p, 256p + 256) of sequence b.
+            Page ids are not range-checked on the device.
+        seqlen_k: the KV length of every sequence (all equal). q then holds the
+            last seqlen_q positions (0 < seqlen_q <= seqlen_k: a prefill, a
+            chunked prefill or a prefill on top of a prefix cache).
+        window_left: -1 for full causal attention, else query i sees only keys
+            i - window_left .. i (as in ``pa_decode_bf16``; 2047 for a
+            2048-token sliding window).
+      In this mode k/v are the page pools ``[num_pages, 16, 256, 64]`` fp8
+      (contiguous, shared by all sequences), q has 128 heads of dim 64 (the
+      paged kernels address pages for exactly 16 KV heads, GQA 8),
+      ``is_causal`` must be True, and q_scale/k_scale/v_scale are per-tensor
+      descales (Python floats or one-element tensors; None = 1; a GPU tensor
+      is read on the host). The logit is softmax_scale * q_scale * k_scale *
+      (q . k) and the output is multiplied by v_scale. The LSE is always
+      computed. Q must be a bshd view of contiguous bhsd memory and ``out``
+      must have its strides.
+
     Returns:
         (out, lse). The kernel always touches the lse buffer; when
         return_lse=False its contents are undefined and should be ignored.
     """
     require_gfx1250_asm("fmha_fwd_mxfp8_asm")
+    if block_table is not None:
+        return _fmha_fwd_mxfp8_paged(
+            q, k, v, q_scale, k_scale, v_scale, softmax_scale, is_causal, out,
+            block_table, seqlen_k, window_left,
+        )  # fmt: skip
+    if seqlen_k is not None or window_left != -1:
+        raise ValueError(
+            "fmha_fwd_mxfp8_asm: seqlen_k and window_left need a block_table"
+        )
     batch, q_seq_len, q_head_num, qk_head_dim = q.shape
     v_head_dim = v.size(3)
 
@@ -1189,90 +1222,97 @@ def fmha_fwd_mxfp8_asm(
 
 
 @compile_ops(
-    "module_muse_mha_fp8_paged_asm",
-    fc_name="muse_mha_fp8_paged_asm",
+    "module_fmha_fwd_mxfp8_asm",
+    fc_name="fmha_fwd_mxfp8_paged_asm",
     ffi_type="ctypes",
 )
-def _muse_mha_fp8_paged_asm(
+def _fmha_fwd_mxfp8_paged_asm(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    page_table: Tensor,
+    block_table: Tensor,
     unit_scales: Tensor,
     out: Tensor,
     lse: Tensor,
-    kv_len: int,
+    seqlen_k: int,
     scalar: float,
     value_scale: float,
     window_size: int,
 ) -> None: ...
 
 
-def _muse_mha_fp8_paged(
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    page_table: Tensor,
-    kv_len: int,
-    q_scale: float,
-    k_scale: float,
-    v_scale: float,
-    softmax_scale: float = 0.125,
-    window_size: int = 0,
-) -> tuple[Tensor, Tensor]:
-    """Private experimental gfx1250 causal paged FP8 prefill.
+# Per-device buffer of e8m0 unit scales (0x7f bytes) for the paged kernels,
+# grown on demand so steady-state calls allocate nothing.
+_FMHA_PAGED_UNIT_SCALES: dict = {}
 
-    Q is a [batch, q_len, 128, 64] FP8 BSHD view of contiguous BHSD storage,
-    with 0 < q_len <= kv_len. Every batch entry has the same q_len and kv_len,
-    and Q occupies the final q_len positions of each KV sequence.
-    K/V are contiguous FP8 [physical_pages, 16, 256, 64] page pools shared by
-    all batch entries. The int32 page table is [batch, pages_per_sequence];
-    the caller must ensure each referenced physical page ID is in range.
-    All scales are positive per-tensor values. window_size is 0 for full
-    causal attention; a positive value W lets each query attend to itself and
-    the preceding W - 1 keys (Muse sliding layers use W = 2048).
-    Returns BF16 BSHD output and FP32 [batch, 128, q_len] natural-log LSE.
-    Allocates an E8M0 unit-scale scratch buffer on each call.
-    This path is not automatically dispatched and is not production validated.
-    """
-    if not is_experimental_enabled():
-        raise RuntimeError("_muse_mha_fp8_paged requires AITER_ENABLE_EXPERIMENTAL=1")
-    require_gfx1250_asm("muse_mha_fp8_paged_asm")
-    if q.ndim != 4 or q.shape[0] < 1 or q.shape[2:] != (128, 64):
-        raise ValueError("q must have shape [batch, q_len, 128, 64]")
-    batch, q_len = q.shape[:2]
-    if type(kv_len) is not int or not 0 < q_len <= kv_len:
-        raise ValueError("require integer kv_len and 0 < q_len <= kv_len")
-    if type(window_size) is not int or not 0 <= window_size < 1 << 31:
-        raise ValueError("window_size must be 0 or a positive int32")
-    scales = (q_scale, k_scale, v_scale, softmax_scale)
-    if not all(math.isfinite(s) and s > 0 for s in scales):
-        raise ValueError("scales must be finite and positive")
-    scalar = q_scale * k_scale * softmax_scale
-    if not math.isfinite(scalar) or scalar <= 0:
-        raise ValueError("combined Q/K attention scale must be finite and positive")
-    q_scale_bytes = batch * 128 * ((q_len + 255) // 256) * 256 * 2
-    kv_scale_bytes = batch * 16 * ((kv_len + 127) // 128) * 128 * 2
-    scale_bytes = max(q_scale_bytes, kv_scale_bytes) + 4096
-    if scale_bytes > (1 << 31) - 1:
-        raise ValueError("sequence lengths exceed experimental kernel address limits")
 
-    unit_scales = torch.full((scale_bytes,), 0x7F, dtype=torch.uint8, device=q.device)
-    out = torch.empty((batch, 128, q_len, 64), dtype=torch.bfloat16, device=q.device)
-    out = out.transpose(1, 2)
-    lse = torch.empty((batch, 128, q_len), dtype=torch.float32, device=q.device)
-    _muse_mha_fp8_paged_asm(
+def _fmha_paged_unit_scales(device: torch.device, nbytes: int) -> Tensor:
+    buf = _FMHA_PAGED_UNIT_SCALES.get(device)
+    if buf is None or buf.numel() < nbytes:
+        buf = torch.full(
+            (max(nbytes, 1 << 20),), 0x7F, dtype=torch.uint8, device=device
+        )
+        _FMHA_PAGED_UNIT_SCALES[device] = buf
+    return buf
+
+
+def _fmha_paged_scale(name: str, x) -> float:
+    if x is None:
+        return 1.0
+    if isinstance(x, Tensor):
+        if x.numel() != 1:
+            raise ValueError(f"fmha_fwd_mxfp8_asm: paged {name} must be one value")
+        x = x.item()
+    x = float(x)
+    if not (math.isfinite(x) and x > 0):
+        raise ValueError(f"fmha_fwd_mxfp8_asm: {name} must be finite and positive")
+    return x
+
+
+def _fmha_fwd_mxfp8_paged(
+    q, k, v, q_scale, k_scale, v_scale, softmax_scale, is_causal, out,
+    block_table, seqlen_k, window_left,
+) -> tuple[Tensor, Tensor]:  # fmt: skip
+    if not is_causal:
+        raise ValueError("fmha_fwd_mxfp8_asm: the paged kernels are causal only")
+    if type(seqlen_k) is not int:
+        raise ValueError("fmha_fwd_mxfp8_asm: paged calls need an integer seqlen_k")
+    if type(window_left) is not int or not -1 <= window_left < (1 << 31) - 1:
+        raise ValueError("fmha_fwd_mxfp8_asm: window_left must be -1 or a window")
+    if q.dim() != 4 or k.dim() != 4:
+        raise ValueError("fmha_fwd_mxfp8_asm: q and the k/v page pools must be 4-D")
+    batch, q_len, q_heads, head_dim = q.shape
+    kv_heads = k.size(1)
+    if softmax_scale is None:
+        softmax_scale = head_dim ** (-0.5)
+    scalar = (
+        _fmha_paged_scale("q_scale", q_scale)
+        * _fmha_paged_scale("k_scale", k_scale)
+        * _fmha_paged_scale("softmax_scale", softmax_scale)
+    )
+    value_scale = _fmha_paged_scale("v_scale", v_scale)
+    q_scale_bytes = batch * q_heads * ((q_len + 255) // 256) * 256 * 2
+    kv_scale_bytes = batch * kv_heads * ((seqlen_k + 127) // 128) * 128 * 2
+    unit_scales = _fmha_paged_unit_scales(
+        q.device, max(q_scale_bytes, kv_scale_bytes) + 4096
+    )
+    if out is None:
+        out = torch.empty(
+            (batch, q_heads, q_len, head_dim), dtype=torch.bfloat16, device=q.device
+        ).transpose(1, 2)
+    lse = torch.empty((batch, q_heads, q_len), dtype=torch.float32, device=q.device)
+    _fmha_fwd_mxfp8_paged_asm(
         q,
         k,
         v,
-        page_table,
+        block_table,
         unit_scales,
         out,
         lse,
-        kv_len,
+        seqlen_k,
         float(scalar),
-        float(v_scale),
-        window_size,
+        float(value_scale),
+        window_left + 1,
     )
     return out, lse
 

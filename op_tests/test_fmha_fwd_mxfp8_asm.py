@@ -2,10 +2,11 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 #
 # Correctness + performance test for the dedicated gfx1250 MXFP8 ASM FMHA
-# forward path (aiter.fmha_fwd_mxfp8_asm).  Follows the aiter op_test standard:
+# forward path (aiter.fmha_fwd_mxfp8_asm), dense and paged (block_table).
+# Follows the aiter op_test standard:
 # a @benchmark sweep fn whose call args are the table columns, candidates timed
 # with run_perftest + checked with checkAllclose against a torch reference, and
-# one markdown summary table emitted from main().
+# one markdown summary table per sweep emitted from main().
 
 import argparse
 import itertools
@@ -16,7 +17,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.test_mha_common import attention_ref
 
@@ -278,7 +279,7 @@ def test_fmha_fwd_mxfp8(batch, nheads, nheads_k, seqlen, d, causal, init_pattern
         + batch * nheads * seqlen * d_v * 2  # out (bf16, 2B)
     )
 
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, fn in candidates.items():
         out, us = run_perftest(fn)
         # fp8 MHA tolerance: the fp8 matmul has an inherent per-element error
@@ -301,9 +302,141 @@ def test_fmha_fwd_mxfp8(batch, nheads, nheads_k, seqlen, d, causal, init_pattern
     return ret
 
 
+# --- paged KV cache (block_table): 128 q heads, 16 kv heads, head dim 64 and
+# 256-token pages, the only configuration the paged kernels are built for.
+# The paged kernels take per-tensor descales; q_scale * k_scale != 1 so that a
+# dropped or misapplied descale changes the scores.
+PAGE = 256
+PAGED_HEADS, PAGED_KV_HEADS = 128, 16
+PAGED_Q_SCALE, PAGED_K_SCALE, PAGED_V_SCALE, PAGED_SOFTMAX_SCALE = 0.5, 1.5, 1.25, 0.125
+
+
+def run_torch_paged(q_bhsd, k_pool, v_pool, block_table, seqlen_k, window_left):
+    """fp32 reference: Q at the tail of each KV sequence, causal, optional window."""
+    nheads, seqlen_q = q_bhsd.shape[1], q_bhsd.shape[2]
+    nheads_k = k_pool.shape[1]
+    q_pos = torch.arange(seqlen_k - seqlen_q, seqlen_k)
+    k_pos = torch.arange(seqlen_k)
+    valid = k_pos[None, :] <= q_pos[:, None]
+    if window_left >= 0:
+        valid &= k_pos[None, :] >= q_pos[:, None] - window_left
+    outs, lses = [], []
+    for b in range(q_bhsd.shape[0]):
+        pages = block_table[b].long()
+        keys = k_pool.float()[pages].permute(1, 0, 2, 3).reshape(nheads_k, -1, 64)
+        values = v_pool.float()[pages].permute(1, 0, 2, 3).reshape(nheads_k, -1, 64)
+        keys = keys[:, :seqlen_k].repeat_interleave(nheads // nheads_k, dim=0)
+        values = values[:, :seqlen_k].repeat_interleave(nheads // nheads_k, dim=0)
+        scores = torch.matmul(q_bhsd[b].float(), keys.transpose(-1, -2))
+        scores = (
+            scores * (PAGED_Q_SCALE * PAGED_K_SCALE * PAGED_SOFTMAX_SCALE)
+        ).masked_fill(~valid, -float("inf"))
+        lses.append(torch.logsumexp(scores, dim=-1))
+        outs.append(torch.matmul(torch.softmax(scores, dim=-1), values) * PAGED_V_SCALE)
+    return torch.stack(outs).transpose(1, 2), torch.stack(lses)
+
+
+def paged_launch(batch, seqlen_q):
+    """(Q tile rows, launch) asm_fmha_fwd_mxfp8.cu picks, for the summary table."""
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    t256, t128 = -(-seqlen_q // 256), -(-seqlen_q // 128)
+    pairs = PAGED_HEADS * batch
+    if -(-t128 * pairs // cus) == -(-t256 * pairs // cus):
+        return 128, "unpaired"
+    if t256 >= 2:
+        return 256, f"persistent S={min(t256, np.lcm(pairs, cus) // pairs)}"
+    return 256, "unpaired"
+
+
+@benchmark()
+def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left):
+    nheads, nheads_k = PAGED_HEADS, PAGED_KV_HEADS
+    gen = torch.Generator(device="cuda").manual_seed(20261210)
+    pages = -(-seqlen_k // PAGE)
+    pool = batch * pages
+    q_bhsd = (torch.randn((batch, nheads, seqlen_q, 64), generator=gen) * 0.5).to(
+        dtypes.fp8
+    )
+    q = q_bhsd.transpose(1, 2)  # bshd view of bhsd memory
+    k_pool = (torch.randn((pool, nheads_k, PAGE, 64), generator=gen) * 0.5).to(
+        dtypes.fp8
+    )
+    v_pool = (torch.randn((pool, nheads_k, PAGE, 64), generator=gen) * 0.5).to(
+        dtypes.fp8
+    )
+    # every sequence gets its own shuffled pages from one shared pool
+    block_table = (
+        torch.randperm(pool, generator=gen, device="cuda")
+        .to(torch.int32)
+        .view(batch, pages)
+    )
+    ref_out, ref_lse = run_torch_paged(
+        q_bhsd, k_pool, v_pool, block_table, seqlen_k, window_left
+    )
+
+    def call(out=None):
+        return aiter.fmha_fwd_mxfp8_asm(
+            q,
+            k_pool,
+            v_pool,
+            PAGED_Q_SCALE,
+            PAGED_K_SCALE,
+            PAGED_V_SCALE,
+            PAGED_SOFTMAX_SCALE,
+            is_causal=True,
+            out=out,
+            block_table=block_table,
+            seqlen_k=seqlen_k,
+            window_left=window_left,
+        )
+
+    out, lse = call()
+    # Rows that see only a few keys (the first positions of a first prefill)
+    # exceed this tolerance because P is rounded to fp8 before PV; the default
+    # shapes keep seqlen_k - seqlen_q >= 64 and windows >= 64.
+    err = checkAllclose(
+        ref_out, out.float(), rtol=0.03, atol=0.025, tol_err_ratio=0, msg="paged O: "
+    )
+    assert err == 0, f"{err:.2%} of O elements outside tolerance"
+    err_lse = checkAllclose(
+        ref_lse, lse, rtol=0.005, atol=0.01, tol_err_ratio=0, msg="paged LSE: "
+    )
+    assert err_lse == 0, f"{err_lse:.2%} of LSE elements outside tolerance"
+
+    # timed launches write a NaN-filled preallocated output; every launch must
+    # reproduce the first result bit for bit
+    out_t = torch.full_like(out, float("nan"))
+    (_, lse_t), us = run_perftest(call, out_t)
+    assert torch.equal(out_t.view(torch.int16), out.view(torch.int16))
+    assert torch.equal(lse_t, lse)
+
+    q_pos = torch.arange(seqlen_k - seqlen_q, seqlen_k)
+    first_key = (q_pos - window_left).clamp(min=0) if window_left >= 0 else 0
+    valid_pairs = int((q_pos + 1 - first_key).sum())
+    flops = batch * nheads * valid_pairs * 4 * 64
+    nbytes = (
+        q.numel()  # fp8 q
+        + 2 * batch * nheads_k * seqlen_k * 64  # fp8 k and v pages read
+        + out.numel() * 2  # bf16 out
+        + lse.numel() * 4  # fp32 lse
+    )
+    tile_q, launch = paged_launch(batch, seqlen_q)
+    return {
+        "gfx": get_gfx_runtime(),
+        "tile_q": tile_q,
+        "launch": launch,
+        "asm us": us,
+        "asm TFLOPS": flops / us / 1e6,
+        "asm TB/s": nbytes / us / 1e6,
+        "asm err": err,
+    }
+
+
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning("fmha_fwd_mxfp8 unsupported on %s; skipping", get_gfx())
+    if get_gfx_runtime() not in SUPPORTED_GFX:
+        aiter.logger.warning(
+            "fmha_fwd_mxfp8 unsupported on %s; skipping", get_gfx_runtime()
+        )
         return
 
     parser = argparse.ArgumentParser(
@@ -362,6 +495,38 @@ def main():
             "(poc method)"
         ),
     )
+    parser.add_argument(
+        "-pb",
+        "--paged_batch",
+        type=int,
+        nargs="*",
+        default=[1, 2, 3],
+        help="paged sweep: batch sizes (with -ps they cover every launch mode)",
+    )
+    parser.add_argument(
+        "-ps",
+        "--paged_seqlen",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=[
+            (2, 129),
+            (200, 2048),
+            (256, 2048),
+            (700, 2800),
+            (1000, 3000),
+            (1300, 5000),
+        ],
+        help="paged sweep: seqlen_q,seqlen_k pairs (q is the tail of kv); keep\n"
+        "seqlen_k - seqlen_q >= 64, see test_fmha_fwd_mxfp8_paged",
+    )
+    parser.add_argument(
+        "-wl",
+        "--window_left",
+        type=int,
+        nargs="*",
+        default=[-1, 2047, 299],
+        help="paged sweep: window_left values (-1 = full causal; keep >= 64)",
+    )
     args = parser.parse_args()
 
     df = []
@@ -387,6 +552,15 @@ def main():
         )
     df = pd.DataFrame(df)
     aiter.logger.info("fmha_fwd_mxfp8 summary:\n%s", df.to_markdown(index=False))
+
+    df = [
+        test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left)
+        for batch, (seqlen_q, seqlen_k), window_left in itertools.product(
+            args.paged_batch, args.paged_seqlen, args.window_left
+        )
+    ]
+    df = pd.DataFrame(df)
+    aiter.logger.info("fmha_fwd_mxfp8 paged summary:\n%s", df.to_markdown(index=False))
 
 
 if __name__ == "__main__":

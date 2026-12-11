@@ -1726,21 +1726,6 @@
             "f'{AITER_META_DIR}/hsa/codegen.py -m fmha_fwd_mxfp8 --output_dir {{}}'"
         ]
     },
-    "module_muse_mha_fp8_paged_asm": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/py_itfs_cu/asm_muse_mha_fp8_paged.cu'"
-        ],
-        "flags_extra_cc": [
-            "'-DENABLE_CK=0'"
-        ],
-        "flags_extra_hip": [],
-        "extra_ldflags": "None",
-        "extra_include": [],
-        "verbose": "False",
-        "torch_exclude": "True",
-        "blob_gen_cmd": "''",
-        "is_experimental": "True"
-    },
     "module_pa_decode_bf16_asm": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/py_itfs_cu/asm_pa_decode_bf16.cu'"
