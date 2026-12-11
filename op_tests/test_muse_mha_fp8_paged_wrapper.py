@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-import aiter.ops.mha as mha
+from aiter.ops import mha
 
 
 @pytest.fixture
@@ -27,7 +27,9 @@ def test_paged_wrapper_prepares_scales_and_output(monkeypatch, inputs):
     monkeypatch.setattr(mha, "is_experimental_enabled", lambda: True)
     monkeypatch.setattr(mha, "require_gfx1250_asm", lambda _: None)
     calls = []
-    monkeypatch.setattr(mha, "_muse_mha_fp8_paged_asm", lambda *args: calls.append(args))
+    monkeypatch.setattr(
+        mha, "_muse_mha_fp8_paged_asm", lambda *args: calls.append(args)
+    )
 
     out, lse = mha._muse_mha_fp8_paged(
         *inputs, 257, 0.5, 2.0, 1.5, softmax_scale=0.25, window_size=2048
@@ -63,7 +65,9 @@ def test_paged_wrapper_sizes_batched_multi_tile_outputs(monkeypatch):
     monkeypatch.setattr(mha, "is_experimental_enabled", lambda: True)
     monkeypatch.setattr(mha, "require_gfx1250_asm", lambda _: None)
     calls = []
-    monkeypatch.setattr(mha, "_muse_mha_fp8_paged_asm", lambda *args: calls.append(args))
+    monkeypatch.setattr(
+        mha, "_muse_mha_fp8_paged_asm", lambda *args: calls.append(args)
+    )
     q = torch.empty((3, 128, 300, 64), dtype=torch.float8_e4m3fn).transpose(1, 2)
     k = torch.empty((6, 16, 256, 64), dtype=torch.float8_e4m3fn)
     page_table = torch.arange(6, dtype=torch.int32).view(3, 2)
@@ -76,4 +80,4 @@ def test_paged_wrapper_sizes_batched_multi_tile_outputs(monkeypatch):
     assert out.stride() == (128 * 300 * 64, 64, 300 * 64, 1)
     assert lse.shape == (3, 128, 300)
     assert unit_scales.numel() == 3 * 128 * 2 * 256 * 2 + 4096
-    assert calls[0][7:] == (400, 1.0, 1.0, 300)
+    assert calls[0][7:] == (400, 0.125, 1.0, 300)

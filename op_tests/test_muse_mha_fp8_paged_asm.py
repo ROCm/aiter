@@ -69,12 +69,12 @@ def test_muse_paged_mha(batch, q_len, kv_len, window_size):
         torch.randn((batch, 128, q_len, 64), device="cuda", generator=generator) * 0.5
     ).to(dtypes.fp8)
     q = q_bhsd.transpose(1, 2)
-    k = (
-        torch.randn((pool, 16, 256, 64), device="cuda", generator=generator) * 0.5
-    ).to(dtypes.fp8)
-    v = (
-        torch.randn((pool, 16, 256, 64), device="cuda", generator=generator) * 0.5
-    ).to(dtypes.fp8)
+    k = (torch.randn((pool, 16, 256, 64), device="cuda", generator=generator) * 0.5).to(
+        dtypes.fp8
+    )
+    v = (torch.randn((pool, 16, 256, 64), device="cuda", generator=generator) * 0.5).to(
+        dtypes.fp8
+    )
     page_table = (
         torch.randperm(pool, device="cuda", generator=generator)
         .to(torch.int32)
