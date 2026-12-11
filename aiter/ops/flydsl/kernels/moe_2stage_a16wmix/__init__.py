@@ -436,13 +436,6 @@ def flydsl_a16w4_gemm2(
     """
     if k_batch != 1:
         raise NotImplementedError(f"a16w4 gemm2 only supports k_batch=1, got {k_batch}")
-    _weighted = sorted_weights is not None
-    if not _weighted and epilog != "reduce":
-        raise NotImplementedError(
-            "a16w4 gemm2 without sorted_weights (unweighted per-route rows) needs "
-            f"epilog='reduce', got {epilog!r}"
-        )
-
     BM = tile_m
     TILE_N = tile_n
     TILE_K = tile_k
@@ -459,6 +452,13 @@ def flydsl_a16w4_gemm2(
     if D_HIDDEN % TILE_N != 0:
         raise NotImplementedError(
             f"a16w4 gemm2 requires D_HIDDEN (model_dim) % {TILE_N} == 0, got H={D_HIDDEN}"
+        )
+
+    _weighted = sorted_weights is not None
+    if not _weighted and epilog != "reduce":
+        raise NotImplementedError(
+            "a16w4 gemm2 without sorted_weights (unweighted per-route rows) needs "
+            f"epilog='reduce', got {epilog!r}"
         )
 
     # W-load cache modifier (0=cached, 2=nt): CSV/registry-driven via b_nt, taken
