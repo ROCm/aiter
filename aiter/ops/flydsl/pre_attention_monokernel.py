@@ -149,7 +149,7 @@ def _source_key():
     """Digest of the code the hooks are built from, so changed hooks get new binaries."""
     from .kernels import pre_attention_monokernel_hooks, pre_attention_monokernel_quant
 
-    digest = hashlib.sha1()
+    digest = hashlib.sha1(usedforsecurity=False)
     for module in (
         pre_attention_monokernel_hooks,
         pre_attention_monokernel_quant,
