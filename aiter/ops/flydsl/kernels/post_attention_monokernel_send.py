@@ -3,19 +3,20 @@
 # Runtime branches nest here and do not merge.
 # ruff: noqa: SIM102
 
-"""The post-attention monokernel's send: one workgroup that puts this rank's quantized
-attention output to every peer on the copy engines, then raises the peer's flag for it.
+"""The post-attention monokernel's send: one workgroup that posts this rank's quantized
+attention output to every peer on the copy engines and returns.
 
-Thread p (p != rank) takes peer p, on the peer's SDMA queue: chunk p's codes and then its
-scales, from this rank's source buffer into slice ``rank`` of peer p's receive buffer of the
-call's parity; a drain of the queue; a release store of the call number into peer p's flag
-word for this rank, which peer p's consumer GEMM waits for
-(``compile_a6w6_host_4w(k_wait=W)``). The puts' own signals are not used: MORI 1.2.5's
-signalled put counts into the sender's pool, not the peer's.
+Thread p (p != rank) posts, on peer p's SDMA queue: chunk p's codes and then its scales,
+from this rank's source buffer of the call's parity into slice ``rank`` of peer p's receive
+buffer of that parity, and then a 4-byte copy of the call number into peer p's flag word for
+this rank, which peer p's consumer GEMM waits for (``compile_a6w6_host_4w(k_wait=W)``). The
+engine runs a queue in order, so the flag lands after the data, as a MORI signal lands after
+its copies (MORI 1.2.5's own signals count into the sender's pool, so they cannot tell the
+peer). Nothing waits for the copies: the stream goes on to the GEMM.
 
 Every buffer is in the session's MORI window (``SdmaWindow``), which is uncached: the
-quantize's stores to the source bypass L2, so the engines read what it wrote without an L2
-writeback.
+quantize's stores to the source and this kernel's to the call number words bypass L2, so the
+engines read what they wrote without an L2 writeback.
 """
 
 import flydsl.compiler as flyc
@@ -30,15 +31,16 @@ THREADS = 64
 
 @per_device_cache
 def compile_post_attention_send(
-    *, rank, world_size, chunk, chunk_scale, recv, parity_bytes, source, flags
+    *, rank, world_size, chunk, chunk_scale, recv, source, parity_bytes, flags, values
 ):
     """Launcher ``(dev_comm, window, call, stream)`` of rank ``rank`` of ``world_size``.
 
-    Byte offsets in every rank's window: ``recv``, the receive buffer of parity 0, and
-    ``source``, each the codes of ``world_size`` chunks of ``chunk`` bytes and then their
-    scales, ``chunk_scale`` bytes each; the receive buffer of parity 1 is ``parity_bytes``
-    further on. ``flags``: ``world_size`` Int32 words, one per sender. ``call``: the call
-    number, Int32 (it may wrap); its parity picks the receive buffer."""
+    Each buffer holds the codes of ``world_size`` chunks of ``chunk`` bytes and then their
+    scales, ``chunk_scale`` bytes each. Byte offsets in every rank's window: ``recv`` and
+    ``source``, the receive and the source buffer of parity 0, parity 1's ``parity_bytes``
+    further on; ``flags``, ``world_size`` Int32 words, one per sender; ``values``, two Int32
+    words, one per parity. ``call``: the call number, Int32 (it may wrap); its parity picks
+    the buffers and the value word."""
     if not 1 < world_size <= THREADS or not 0 <= rank < world_size:
         raise ValueError(f"rank {rank} of world_size {world_size}")
     codes = world_size * chunk
@@ -49,18 +51,30 @@ def compile_post_attention_send(
     )
     def kernel(dc: fx.Int64, w: fx.Int64, call: fx.Int32):
         tid = fx.Int32(fx.thread_idx.x)
+        odd = fx.Int64(call) & 1
+        value = values + odd * 4
+        # The call number the flags copy, for the engines to read once the data is in.
+        if tid == fx.Int32(0):
+            window = cco.Window(w)
+            fx.generic_store(
+                _to_ptr_global(window.lsa_ptr(rank, value), fx.Int32, 4), call
+            )
+            fx.memory_fence(
+                ordering=fx.AtomicOrdering.Release,
+                syncscope=fx.rocdl.SyncScope.OneAs,
+            )
+        fx.barrier()
         if tid < fx.Int32(world_size):
             if tid != fx.Int32(rank):
                 peer = tid
                 sdma = cco.DevComm(dc).sdma()
-                window = cco.Window(w)
-                parity = (fx.Int64(call) & 1) * parity_bytes
+                parity = odd * parity_bytes
                 sdma.put(
                     peer,
                     w,
                     parity + (recv + rank * chunk),
                     w,
-                    fx.Int64(peer) * chunk + source,
+                    parity + fx.Int64(peer) * chunk + source,
                     chunk,
                     0,
                     signal=False,
@@ -70,22 +84,12 @@ def compile_post_attention_send(
                     w,
                     parity + (recv + codes + rank * chunk_scale),
                     w,
-                    fx.Int64(peer) * chunk_scale + (source + codes),
+                    parity + fx.Int64(peer) * chunk_scale + (source + codes),
                     chunk_scale,
                     0,
                     signal=False,
                 )
-                sdma.quiet_queue(peer, 0)
-                fx.memory_fence(
-                    ordering=fx.AtomicOrdering.Release,
-                    syncscope=fx.rocdl.SyncScope.OneAs,
-                )
-                fx.generic_store(
-                    _to_ptr_global(window.lsa_ptr(peer, flags + rank * 4), fx.Int32, 4),
-                    call,
-                    memory_order=fx.AtomicOrdering.Release,
-                    syncscope=fx.rocdl.SyncScope.OneAs,
-                )
+                sdma.put(peer, w, flags + rank * 4, w, value, 4, 0, signal=False)
 
     @flyc.jit
     def launch(dc: fx.Int64, w: fx.Int64, call: fx.Int32, stream: fx.Stream):

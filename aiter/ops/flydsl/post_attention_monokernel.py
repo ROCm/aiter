@@ -20,14 +20,23 @@ rank's input holds rank c's heads, in the output all-to-all's head order (head
 (``host_weight_order``). The GEMM reads this rank's own slice where the quantize wrote it
 (``a_self_delta``).
 
-Protocol: call n (from 1) runs on the caller's stream as the quantize into the source buffer,
-the send (``post_attention_monokernel_send``: it puts every peer its chunk, drains the copies
-and then raises the peer's flag for this rank to n) and the consumer GEMM, whose workgroups
-wait for every peer's flag to reach n. The receive buffers are double-buffered by call
-parity: a peer puts call n + 2's chunk into this rank's buffer of n's parity only after its
-GEMM for n + 1, which waited for this rank's flag n + 1, which this rank raises after its GEMM
-for n. The source needs one buffer, as the send has drained its copies before the GEMM
-starts. The flags carry the call number, so nothing resets them.
+Protocol: call n (from 1) runs on the caller's stream as the quantize into the source buffer
+of n's parity; the send (``post_attention_monokernel_send``), which posts every peer its
+chunk and then a copy of n into the peer's flag for this rank, on the peer's copy queue, and
+returns; and the consumer GEMM, whose workgroups wait for every peer's flag to reach n. The
+flags carry the call number, so nothing resets them.
+
+Every buffer is double-buffered by call parity, and two calls of one parity are far enough
+apart. A peer copies call n + 2's chunk into this rank's receive buffer of n's parity only
+after its GEMM for n + 1, which waited for this rank's flag for n + 1, which this rank posts
+after its GEMM for n. And this rank's quantize for n + 2 overwrites its source buffer of n's
+parity only after its GEMM for n + 1, which waited for every peer's flag for n + 1, which
+each peer posted after its GEMM for n had seen this rank's flag for n, which the engines
+copied after the data of n: by then nothing reads the source of n, nor the call number word
+the flags of n copied.
+
+Memory: every buffer is in the session's MORI window, which is uncached, so the copy engines
+read what the quantize and the send wrote, and the GEMM what the peers' copies wrote.
 """
 
 import warnings
@@ -95,14 +104,14 @@ def post_attention_monokernel_unsupported(
 class PostAttentionMonokernel:
     """The post-attention monokernel on one rank of a Ulysses group, for one shape.
 
-    Owns the MORI CCO communicator and window (``SdmaWindow``: the receive buffers, one per
-    call parity, the source buffer and the flags), the send and the consumer GEMMs. Every
-    rank of ``group`` constructs it with the same arguments and calls it in the same order
-    on one stream; no rank may skip a call, as every peer's GEMM waits for its chunk. The
-    group must be on one node.
+    Owns the MORI CCO communicator and window (``SdmaWindow``: the receive and the source
+    buffers, one of each per call parity, the flags and the call number words), the send and
+    the consumer GEMMs. Every rank of ``group`` constructs it with the same arguments and
+    calls it in the same order on one stream; no rank may skip a call, as every peer's GEMM
+    waits for its chunk. The group must be on one node.
 
-    A call's GEMM spins on the peers' flags, which each peer raises from its send, before its
-    own GEMM on its stream: unlike the pre-attention monokernel, a call needs no residency
+    A call's GEMM spins on the peers' flags, which each peer's send posts before its own
+    GEMM on its stream: unlike the pre-attention monokernel, a call needs no residency
     of its workgroups. A call cannot be captured in a CUDA graph: its number and parity
     advance on the host.
 
@@ -149,11 +158,13 @@ class PostAttentionMonokernel:
         self.chunk_scale = blocks * row_tiles * SCALE_TILE_BYTES
         self.codes = world_size * self.chunk
         scales = world_size * self.chunk_scale
-        # The window: the receive buffers of parities 0 and 1, the source buffer, each the
-        # codes and then the scales; the flags, one Int32 per sender.
+        # The window: the receive buffers of parities 0 and 1, then the source buffers of
+        # parities 0 and 1, each the codes and then the scales; the flags, one Int32 per
+        # sender; the call number words, one per parity.
         parity_bytes = -(-(self.codes + scales) // _ALIGN) * _ALIGN
-        source, flags = 2 * parity_bytes, 3 * parity_bytes
-        window_bytes = flags + -(-4 * world_size // _ALIGN) * _ALIGN
+        source, flags = 2 * parity_bytes, 4 * parity_bytes
+        values = flags + -(-4 * world_size // _ALIGN) * _ALIGN
+        window_bytes = values + _ALIGN
         self.calls = 0
         self.sdma = None
         # A construction that fails from here on releases this rank's communicator
@@ -175,23 +186,27 @@ class PostAttentionMonokernel:
                 )
                 for p in range(2)
             ]
-            self._source = (
-                buffer(source, self.codes),
-                buffer(source + self.codes, scales),
-            )
+            self._source = [
+                (
+                    buffer(source + p * parity_bytes, self.codes),
+                    buffer(source + p * parity_bytes + self.codes, scales),
+                )
+                for p in range(2)
+            ]
             self._flags = buffer(flags, 4 * world_size).view(torch.int32)
-            # a_self_delta: from slice ``rank`` of a receive buffer to the source's, for the
-            # codes and the scales alike.
-            self._self_delta = [source - p * parity_bytes for p in range(2)]
+            # a_self_delta: from slice ``rank`` of a receive buffer to the source's of the
+            # same parity, for the codes and the scales alike.
+            self._self_delta = source
             self._send = compile_post_attention_send(
                 rank=rank,
                 world_size=world_size,
                 chunk=self.chunk,
                 chunk_scale=self.chunk_scale,
                 recv=0,
-                parity_bytes=parity_bytes,
                 source=source,
+                parity_bytes=parity_bytes,
                 flags=flags,
+                values=values,
             )
             consumer = {
                 "K": self.K,
@@ -267,7 +282,7 @@ class PostAttentionMonokernel:
         self.calls += 1
         call, parity = _int32(self.calls), self.calls & 1
         stream = fx.Stream(torch.cuda.current_stream())
-        codes, scales = self._source
+        codes, scales = self._source[parity]
         quant_mxfp6_gemm_hip_out(
             attention.view(self.world_size * rows, width), codes, scales
         )
@@ -293,7 +308,7 @@ class PostAttentionMonokernel:
             call,
             self.rank,
             *epilogue,
-            self._self_delta[parity],
+            self._self_delta,
             rows,
             n,
             stream,
@@ -313,7 +328,9 @@ class PostAttentionMonokernel:
 
     def close(self):
         """Collective: every rank calls it after its last call. The session is unusable
-        after it; a second call does nothing."""
+        after it; a second call does nothing. No copy is in flight by then: each one a send
+        posts lands before a peer's GEMM of that call finishes, and the window is freed
+        only after every rank's last GEMM has."""
         sdma = getattr(self, "sdma", None)
         if sdma is not None:
             sdma.close()
