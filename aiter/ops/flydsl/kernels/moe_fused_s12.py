@@ -36,7 +36,8 @@ stage-1 rows (mixed stage 2) or v2-layout stage-2 rows. The stage-1 launch of a
 fused_moe call is held back and launched together with the stage-2 launch of the
 same call; the reduction kernel after stage 2 is unchanged. Only a stage 1 whose
 stage 2 is a FlyDSL launch hooked here is held (the dispatcher's
-`stage2_is_flydsl`). Calls on one stream only (one workspace per device).
+`stage2_is_flydsl`), and the call drops a held launch when it ends (`drop_held`).
+Calls on one stream only (one workspace per device).
 """
 
 import contextlib
@@ -818,6 +819,14 @@ def _flush():
     if pend is not None:
         _orig_mk_run(*pend)
         _count("unfused")
+
+
+def drop_held():
+    """At the end of a fused_moe call: drop a stage-1 launch still held.
+
+    It is only there if the call raised before its stage-2 launch.
+    """
+    _tls.pend = None
 
 
 def _mk_hook(exe, args, stage2_is_flydsl=False):

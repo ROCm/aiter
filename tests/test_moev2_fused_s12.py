@@ -5,10 +5,11 @@
 The switch holds the FlyDSL stage-1 launch of a fused_moe call and launches it with
 the call's stage-2 launch. It may hold it only where that stage 2 launches through
 the two functions it hooks (`moe_kernels._run_compiled`,
-`mxmoe_dispatcher.run_compiled`). The CPU tests check the dispatch decision on
-legacy and v2 for each kind of stage 2, and the hold itself. The GPU test runs the
-switch on against off with AITER_MOEV2=off and a8w4, on a row with an Opus stage 2
-and on two rows with a FlyDSL stage 2.
+`mxmoe_dispatcher.run_compiled`), and no held launch may outlive its call. The CPU
+tests check the dispatch decision on legacy and v2 for each kind of stage 2, the
+hold itself, and the end of a call that raises. The GPU test runs the switch on
+against off with AITER_MOEV2=off and a8w4, on a row with an Opus stage 2 and on two
+rows with a FlyDSL stage 2.
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
@@ -217,6 +218,58 @@ def test_a_held_stage1_runs_before_a_stage2_it_cannot_fuse(hooks_on_fake_launche
     stage2 = SimpleNamespace(name="stage2")
     mxd.run_compiled(stage2, 1, 2)
     assert launched == [exe, stage2]
+
+
+def test_a_call_that_raises_drops_its_held_stage1(monkeypatch, hooks_on_fake_launches):
+    """The held launch binds raw pointers to the call's buffers: after the call it must
+    not run, at the next launch, into memory that may have been reused."""
+    import aiter.fused_moe as fm
+    from aiter.ops.flydsl import moe_kernels as mk
+
+    launched, exe, args = hooks_on_fake_launches
+
+    def stage1(*a, **kwargs):
+        held = {"stage2_is_flydsl": True} if kwargs.get("stage2_is_flydsl") else {}
+        mk._run_compiled(exe, args, **held)
+        raise _Stop
+
+    monkeypatch.setattr(fm, "_flydsl_stage1_wrapper", stage1)
+    with pytest.raises(_Stop):
+        _legacy_call(stage1, _stage2("flydsl_layout"))
+    later = SimpleNamespace(name="a later launch")
+    mk._run_compiled(later, args)
+    assert launched == [later]
+
+
+def test_a_v2_run_that_raises_drops_its_held_stage1(hooks_on_fake_launches):
+    from aiter.moev2.dispatch.plan import SegmentChoice
+    from aiter.moev2.execute import executor
+    from aiter.moev2.execute.metadata import MOEMetadata
+    from aiter.ops.flydsl import moe_kernels as mk
+
+    launched, exe, args = hooks_on_fake_launches
+
+    class _Holds:
+        name = "holds"
+
+        def check_call(self, run):
+            pass
+
+        def execute(self, run, params):
+            mk._run_compiled(exe, args, stage2_is_flydsl=True)
+            raise _Stop
+
+    class _Call(dict):
+        block_size_M = None
+
+    plan = SimpleNamespace(segments=(SegmentChoice(_Holds()),), boundaries=())
+    metadata = MOEMetadata(None, None, 32, 0)
+    c = _Call(hidden_states=torch.zeros(4, 64, dtype=torch.bfloat16))
+    with pytest.raises(_Stop):
+        executor.run(c, metadata, plan, torch.bfloat16)
+    later = SimpleNamespace(name="a later launch")
+    mk._run_compiled(later, args)
+    assert launched == [later]
 
 
 # Shipped gfx950 rows (256 CUs): (gpu_differential case, kind of the stage 2 the row

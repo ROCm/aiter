@@ -17,6 +17,7 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 import functools
 import math
 import os
+import sys
 from collections.abc import Callable
 
 import torch
@@ -53,6 +54,24 @@ def _stage2_is_flydsl(stage2: Callable, replaced: bool) -> bool:
     stage 2, and a stage 2 the call replaces (comm_fused), launch elsewhere."""
     func = getattr(stage2, "func", stage2)
     return not replaced and func in (_flydsl_stage2_wrapper, _flydsl_v2_stage2_wrapper)
+
+
+def _drops_held_stage1(run_call: Callable) -> Callable:
+    """`run_call` runs a MoE call's stages. When the call ends, also by an exception,
+    drop a stage-1 launch AITER_MOE_FUSED_S12 still holds: it binds raw pointers into
+    the call's buffers."""
+
+    @functools.wraps(run_call)
+    def run(*args, **kwargs):
+        try:
+            return run_call(*args, **kwargs)
+        finally:
+            # Nothing is held unless the switch's module was imported.
+            fused_s12 = sys.modules.get("aiter.ops.flydsl.kernels.moe_fused_s12")
+            if fused_s12 is not None:
+                fused_s12.drop_held()
+
+    return run
 
 
 def _stage2_honors_runtime_reduce_override(stage2: Callable) -> bool:

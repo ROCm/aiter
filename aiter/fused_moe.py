@@ -103,6 +103,7 @@ from aiter.moev2.segments.defaults import (
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
     _can_reroute_mxfp4_to_flydsl,
+    _drops_held_stage1,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_route_output_nbytes,
@@ -5419,6 +5420,7 @@ get_2stage_cfgs.cache_clear = _clear_dispatch_caches
 # stage family's `stage1_args` / `stage2_args`). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
+@_drops_held_stage1
 def fused_moe_2stages(
     hidden_states,
     w1,  # [expert(local_expert:EP), inter_dim*2, dim] N,K
