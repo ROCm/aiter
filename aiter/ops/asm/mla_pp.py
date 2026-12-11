@@ -19,7 +19,7 @@ from aiter.ops.asm.asm_utils import (
 )
 
 _CODE_OBJECT = os.path.join(
-    AITER_ASM_DIR, "gfx950", "sparse_mla_pp8", "mla_hd512_fp8_pp8.co"
+    AITER_ASM_DIR, "gfx950", "sparse_mla_pp", "mla_hd512_fp8_pp.co"
 )
 
 
@@ -71,7 +71,7 @@ def _launch(
             indices.numel(),
         )
         if (args.q | args.kv | args.out) & 15:
-            raise ValueError("PP8 requires 16-byte aligned Q, KV and output")
+            raise ValueError("PP requires 16-byte aligned Q, KV and output")
         # A caller can supply an output view into input storage.
         out_end = args.out + out.numel() * out.element_size()
         for inp in (q, kv, indices, indptr, q_scale, kv_scale):
@@ -82,18 +82,18 @@ def _launch(
                 1 + sum((n - 1) * stride for n, stride in zip(inp.shape, inp.stride()))
             ) * inp.element_size()
             if args.out < start + span and start < out_end:
-                raise ValueError("PP8 output must not overlap an input")
-        symbol = "mla_hd512_fp8_pp8"
+                raise ValueError("PP output must not overlap an input")
+        symbol = "mla_hd512_fp8_pp"
         if (args.kv_rows - 1) * args.kv_stride_bytes + 512 > 1 << 32:
             symbol += "_wide"
         func = get_function(_CODE_OBJECT, symbol, device)
         launch_co(func, (q.shape[0], 1, 1), (512, 1, 1), args)
 
 
-_launch_op = register_asm_custom_op("sparse_mla_pp8_out", _launch, ("out", "lse"))
+_launch_op = register_asm_custom_op("sparse_mla_pp_out", _launch, ("out", "lse"))
 
 
-def try_mla_pp8(q, kv, indptr, indices, q_scale, kv_scale, out, return_lse, scale):
+def try_mla_pp(q, kv, indptr, indices, q_scale, kv_scale, out, return_lse, scale):
     """Return BF16 output and optional FP32 LSE, or None for unsupported inputs."""
     n = q.shape[0]
     if not (

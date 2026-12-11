@@ -847,7 +847,7 @@ def sparse_mla_fwd(
         (out, lse), out is
         [C, H, kv_lora_rank] bf16 (the latent V), lse is None unless return_lse.
 
-    Set AITER_SPARSE_MLA_PP8=1 to enable gfx950 assembly for eligible FP8
+    Set AITER_SPARSE_MLA_PP=1 to enable gfx950 assembly for eligible FP8
     H32/D512 inputs with at least 512 queries. Other inputs use the usual path.
     """
     if q.ndim != 3:
@@ -982,11 +982,11 @@ def sparse_mla_fwd(
         and inv_rope_positions is None
         and inv_rope_cos_sin_cache is None
         and out_mxfp8 is None
-        and os.environ.get("AITER_SPARSE_MLA_PP8") == "1"
+        and os.environ.get("AITER_SPARSE_MLA_PP") == "1"
     ):
-        from aiter.ops.asm.mla_pp8 import try_mla_pp8
+        from aiter.ops.asm.mla_pp import try_mla_pp
 
-        result = try_mla_pp8(
+        result = try_mla_pp(
             q,
             cache,
             kv_indptr,

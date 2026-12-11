@@ -25,20 +25,20 @@ def gfx950():
 
 
 @pytest.fixture
-def pp8(gfx950, monkeypatch):
-    from aiter.ops.asm import mla_pp8
+def pp(gfx950, monkeypatch):
+    from aiter.ops.asm import mla_pp
 
     calls = []
-    launch = mla_pp8._launch_op
+    launch = mla_pp._launch_op
 
     def checked_launch(*args):
         calls.append(True)
         launch(*args)
 
-    monkeypatch.setenv("AITER_SPARSE_MLA_PP8", "1")
-    monkeypatch.setattr(mla_pp8, "_launch_op", checked_launch)
+    monkeypatch.setenv("AITER_SPARSE_MLA_PP", "1")
+    monkeypatch.setattr(mla_pp, "_launch_op", checked_launch)
     yield
-    assert calls, "sparse_mla_fwd did not select PP8"
+    assert calls, "sparse_mla_fwd did not select PP"
 
 
 def random_fp8(shape, gen):
@@ -96,7 +96,7 @@ def assert_reference(q, kv, rows, qs, ks, out, lse, sample=None):
         torch.testing.assert_close(lse[i], logits.logsumexp(-1), rtol=0, atol=0.04)
 
 
-def test_pp8_ragged_refills(pp8):
+def test_pp_ragged_refills(pp):
     gen = torch.Generator(device="cuda").manual_seed(1967)
     counts = [0, 1, 63, 64, 65, 127, 128, 129, 193, 257, 512, 2051, 2176, 2304]
     q = random_fp8((BATCH, 32, 512), gen)
@@ -129,7 +129,7 @@ def test_pp8_ragged_refills(pp8):
     assert torch.equal(lse, again_lse)
 
 
-def test_pp8_rollback_at_tail(pp8):
+def test_pp_rollback_at_tail(pp):
     gen = torch.Generator(device="cuda").manual_seed(1765)
     q = torch.zeros((BATCH, 32, 512), dtype=torch.float32, device="cuda")
     q[:, :16, 0] = 4
@@ -154,7 +154,7 @@ def test_pp8_rollback_at_tail(pp8):
 
 
 @pytest.mark.parametrize("stride,batch", [(512, BATCH), (528, 2049)])
-def test_pp8_5gib_pool(pp8, stride, batch):
+def test_pp_5gib_pool(pp, stride, batch):
     if torch.cuda.mem_get_info()[0] < 6 << 30:
         pytest.skip("5 GiB KV pool does not fit")
     slots = (5 << 30) // stride
@@ -187,7 +187,7 @@ def test_pp8_5gib_pool(pp8, stride, batch):
     assert torch.isneginf(lse[1:-1]).all()
 
 
-def test_pp8_graph_replay(pp8):
+def test_pp_graph_replay(pp):
     q = torch.zeros((BATCH, 32, 512), dtype=torch.float32, device="cuda").to(FP8)
     v = torch.arange(1, 5, dtype=torch.float32, device="cuda").repeat_interleave(128)
     kv = torch.stack((v, 2 * v)).to(FP8)
@@ -219,20 +219,20 @@ def test_pp8_graph_replay(pp8):
     assert torch.count_nonzero(out[1:]) == 0
 
 
-def test_pp8_preserves_one_query_dispatch(gfx950, monkeypatch):
-    from aiter.ops.asm import mla_pp8
+def test_pp_preserves_one_query_dispatch(gfx950, monkeypatch):
+    from aiter.ops.asm import mla_pp
 
     def unexpected_launch(*args):
-        pytest.fail("PP8 must not launch for one query")
+        pytest.fail("PP must not launch for one query")
 
-    monkeypatch.setattr(mla_pp8, "_launch_op", unexpected_launch)
+    monkeypatch.setattr(mla_pp, "_launch_op", unexpected_launch)
     q = torch.zeros((1, 32, 512), device="cuda", dtype=torch.float32).to(FP8)
     kv = torch.full((64, 512), 0x38, device="cuda", dtype=torch.uint8)
     ptr = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
     idx = torch.arange(64, device="cuda", dtype=torch.int32)
     qs, ks = scales()
-    monkeypatch.delenv("AITER_SPARSE_MLA_PP8", raising=False)
+    monkeypatch.delenv("AITER_SPARSE_MLA_PP", raising=False)
     base, _ = run(q, kv, ptr, idx, qs, ks, has_invalid=False)
-    monkeypatch.setenv("AITER_SPARSE_MLA_PP8", "1")
+    monkeypatch.setenv("AITER_SPARSE_MLA_PP", "1")
     actual, _ = run(q, kv, ptr, idx, qs, ks, has_invalid=False)
     torch.testing.assert_close(actual, base, rtol=0, atol=0)

@@ -2,10 +2,10 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 .text
-.globl mla_hd512_fp8_pp8
+.globl mla_hd512_fp8_pp
 .p2align 8
-.type mla_hd512_fp8_pp8,@function
-  mla_hd512_fp8_pp8:
+.type mla_hd512_fp8_pp,@function
+  mla_hd512_fp8_pp:
   s_load_dwordx8 s[64:71], s[0:1], 0x0
   s_load_dwordx8 s[48:55], s[0:1], 0x20
   s_load_dwordx4 s[56:59], s[0:1], 0x40
@@ -83,7 +83,7 @@
   s_lshl_b32 s37, s25, 0x7
   s_add_u32 s37, s26, s37
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_seed_spread_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_seed_spread_done
   s_lshl_b32 s37, s37, 0x2
   s_lshl_b32 s38, s24, 0xa
   s_lshl_b32 s39, s25, 0x8
@@ -91,7 +91,7 @@
   s_add_u32 m0, s38, 0x20000
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_seed_spread_done:
+  .Lmla_hd512_fp8_pp_seed_spread_done:
   s_lshl_b32 s31, s25, 0x7
   s_lshl_b32 s37, s24, 0x10
   s_lshl_b32 s38, s25, 0xa
@@ -195,11 +195,11 @@
   s_mov_b32 s11, 0x20000
   s_or_b32 s62, s20, s21
   s_cmp_eq_u32 s62, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_no_lse_descriptor
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_no_lse_descriptor
   s_lshl_b32 s62, s2, 0x7
   s_add_u32 s20, s20, s62
   s_addc_u32 s21, s21, 0x0
-  .Lmla_hd512_fp8_pp8_no_lse_descriptor:
+  .Lmla_hd512_fp8_pp_no_lse_descriptor:
   s_and_b32 s21, s21, 0xffff
   s_mov_b32 s22, 0x80
   s_mov_b32 s23, 0x20000
@@ -243,12 +243,12 @@
   v_mov_b32 v27, 0xff800000
   s_mov_b32 s34, 0xff800000
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_seed_flags_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_seed_flags_done
   s_and_saveexec_b64 s[42:43], 0x1
   v_mov_b32 v232, 0x0
   ds_write_b32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_seed_flags_done:
+  .Lmla_hd512_fp8_pp_seed_flags_done:
   s_waitcnt vmcnt(0) & lgkmcnt(0)
   v_mov_b32 v232, s57
   v_mul_f32 v232, s32, v232
@@ -257,7 +257,7 @@
   v_readfirstlane_b32 s32, v232
   s_barrier
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_seed_kv_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_seed_kv_done
   s_add_u32 s37, s29, 0x0
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v238, s37, v5
@@ -267,7 +267,7 @@
   ds_read2_b32 v[220:221], v238 offset0:0 offset1:8
   s_waitcnt lgkmcnt(0)
   s_cmp_ge_u32 s36, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_seed_gather_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_seed_gather_full
   s_lshl_b32 s37, s25, 0x4
   v_add_u32 v232, 0x0, v25
   v_add_u32 v232, s37, v232
@@ -277,7 +277,7 @@
   v_add_u32 v232, s37, v232
   v_cmp_gt_u32 vcc, s36, v232
   v_cndmask_b32 v221, -0x1, v221, vcc
-  .Lmla_hd512_fp8_pp8_seed_gather_full:
+  .Lmla_hd512_fp8_pp_seed_gather_full:
   s_lshl_b32 s56, s24, 0x10
   s_lshl_b32 s57, s25, 0xd
   s_add_u32 s56, s56, s57
@@ -327,17 +327,17 @@
   buffer_load_dwordx4 v[30:31], s[16:19], s62 idxen offen lds
   ds_read_b128 v[88:91], v240 offset:11264
   ds_read_b128 v[92:95], v241 offset:11264
-  .Lmla_hd512_fp8_pp8_seed_kv_done:
+  .Lmla_hd512_fp8_pp_seed_kv_done:
   s_cmp_eq_u32 s24, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_seed_qk
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_seed_qk
   s_barrier
-  .Lmla_hd512_fp8_pp8_seed_qk:
+  .Lmla_hd512_fp8_pp_seed_qk:
   s_setprio 1
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_seed_qk_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_seed_qk_done
   s_add_u32 s37, s26, 0x80
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_seed_qk_last
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_seed_qk_last
   s_add_u32 s37, s29, 0x100
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v238, s37, v5
@@ -352,7 +352,7 @@
   ds_read_b128 v[180:183], v9 offset:0
   s_waitcnt lgkmcnt(0)
   s_cmp_ge_u32 s36, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_stripe_seed_refill_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_stripe_seed_refill_full
   s_lshl_b32 s37, s25, 0x4
   v_add_u32 v232, 0x0, v25
   v_add_u32 v232, s37, v232
@@ -362,7 +362,7 @@
   v_add_u32 v232, s37, v232
   v_cmp_gt_u32 vcc, s36, v232
   v_cndmask_b32 v221, -0x1, v221, vcc
-  .Lmla_hd512_fp8_pp8_stripe_seed_refill_full:
+  .Lmla_hd512_fp8_pp_stripe_seed_refill_full:
   v_mfma_f32_16x16x128_f8f6f4 v[200:203], v[176:183], v[32:39], 0x0
   s_add_u32 m0, s35, 0x0
   v_mov_b32 v28, v220
@@ -409,7 +409,7 @@
   buffer_load_dwordx4 v[30:31], s[16:19], s62 idxen offen lds
   s_sub_u32 s37, s27, s26
   s_cmp_ge_u32 s37, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_stripe_seed_mask_fill
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_stripe_seed_mask_fill
   s_lshl_b32 s38, s25, 0x4
   v_add_u32 v232, s38, v4
   v_add_u32 v233, 0x0, v232
@@ -424,12 +424,12 @@
   v_add_u32 v233, 0x3, v232
   v_cmp_gt_u32 vcc, s37, v233
   v_cndmask_b32 v231, -0x1, v231, vcc
-  .Lmla_hd512_fp8_pp8_stripe_seed_mask_fill:
+  .Lmla_hd512_fp8_pp_stripe_seed_mask_fill:
   v_max3_u32 v232, v228, v229, v230
   v_max_u32 v232, v231, v232
   v_cmp_le_u32 vcc, s18, v232
   s_nop 0
-  s_cbranch_vccz .Lmla_hd512_fp8_pp8_stripe_seed_mask_fill_valid
+  s_cbranch_vccz .Lmla_hd512_fp8_pp_stripe_seed_mask_fill_valid
   v_cmp_gt_u32 vcc, s18, v228
   v_cndmask_b32 v200, v27, v200, vcc
   v_cndmask_b32 v204, v27, v204, vcc
@@ -442,9 +442,9 @@
   v_cmp_gt_u32 vcc, s18, v231
   v_cndmask_b32 v203, v27, v203, vcc
   v_cndmask_b32 v207, v27, v207, vcc
-  .Lmla_hd512_fp8_pp8_stripe_seed_mask_fill_valid:
-  s_branch .Lmla_hd512_fp8_pp8_seed_max
-  .Lmla_hd512_fp8_pp8_seed_qk_last:
+  .Lmla_hd512_fp8_pp_stripe_seed_mask_fill_valid:
+  s_branch .Lmla_hd512_fp8_pp_seed_max
+  .Lmla_hd512_fp8_pp_seed_qk_last:
   v_add_u32 v232, s29, v6
   ds_read_b128 v[228:231], v232
   s_waitcnt vmcnt(6)
@@ -473,7 +473,7 @@
   v_mfma_f32_16x16x128_f8f6f4 v[204:207], v[176:183], v[88:95], v[204:207]
   s_sub_u32 s37, s27, s26
   s_cmp_ge_u32 s37, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_stripe_seed_mask_last
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_stripe_seed_mask_last
   s_lshl_b32 s38, s25, 0x4
   v_add_u32 v232, s38, v4
   v_add_u32 v233, 0x0, v232
@@ -488,12 +488,12 @@
   v_add_u32 v233, 0x3, v232
   v_cmp_gt_u32 vcc, s37, v233
   v_cndmask_b32 v231, -0x1, v231, vcc
-  .Lmla_hd512_fp8_pp8_stripe_seed_mask_last:
+  .Lmla_hd512_fp8_pp_stripe_seed_mask_last:
   v_max3_u32 v232, v228, v229, v230
   v_max_u32 v232, v231, v232
   v_cmp_le_u32 vcc, s18, v232
   s_nop 0
-  s_cbranch_vccz .Lmla_hd512_fp8_pp8_stripe_seed_mask_last_valid
+  s_cbranch_vccz .Lmla_hd512_fp8_pp_stripe_seed_mask_last_valid
   v_cmp_gt_u32 vcc, s18, v228
   v_cndmask_b32 v200, v27, v200, vcc
   v_cndmask_b32 v204, v27, v204, vcc
@@ -506,8 +506,8 @@
   v_cmp_gt_u32 vcc, s18, v231
   v_cndmask_b32 v203, v27, v203, vcc
   v_cndmask_b32 v207, v27, v207, vcc
-  .Lmla_hd512_fp8_pp8_stripe_seed_mask_last_valid:
-  .Lmla_hd512_fp8_pp8_seed_max:
+  .Lmla_hd512_fp8_pp_stripe_seed_mask_last_valid:
+  .Lmla_hd512_fp8_pp_seed_max:
   v_max3_f32 v232, v200, v201, v202
   v_max_f32 v232, v203, v232
   v_mov_b32 v233, v232
@@ -531,25 +531,25 @@
   ds_write_b32 v15, v234 offset:256
   s_mov_b64 exec, s[42:43]
   s_waitcnt lgkmcnt(0)
-  .Lmla_hd512_fp8_pp8_seed_qk_done:
+  .Lmla_hd512_fp8_pp_seed_qk_done:
   s_setprio 0
   s_barrier
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_softmax_no_v
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_softmax_no_v
   ds_read_b64_tr_b8 v[160:161], v10 offset:0
   ds_read_b64_tr_b8 v[162:163], v10 offset:4160
   ds_read_b64_tr_b8 v[164:165], v10 offset:8192
   ds_read_b64_tr_b8 v[166:167], v10 offset:12352
   s_add_u32 s37, s26, 0x80
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_seed_next_mask_ready
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_seed_next_mask_ready
   v_xor_b32 v8, 0x8000, v8
   v_xor_b32 v9, 0x8000, v9
   s_add_u32 s37, s29, 0x100
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v232, s37, v6
   ds_read_b128 v[228:231], v232
-  .Lmla_hd512_fp8_pp8_seed_next_mask_ready:
+  .Lmla_hd512_fp8_pp_seed_next_mask_ready:
   ds_read_b64_tr_b8 v[168:169], v11 offset:0
   ds_read_b64_tr_b8 v[170:171], v11 offset:4160
   ds_read_b64_tr_b8 v[172:173], v11 offset:8192
@@ -615,15 +615,15 @@
   v_add_f32 v235, v182, v183
   v_add_f32 v234, v235, v234
   v_add_f32 v209, v234, v209
-  s_branch .Lmla_hd512_fp8_pp8_softmax_done
-  .Lmla_hd512_fp8_pp8_softmax_active:
+  s_branch .Lmla_hd512_fp8_pp_softmax_done
+  .Lmla_hd512_fp8_pp_softmax_active:
   ds_read_b64_tr_b8 v[160:161], v10 offset:0
   ds_read_b64_tr_b8 v[162:163], v10 offset:4160
   ds_read_b64_tr_b8 v[164:165], v10 offset:8192
   ds_read_b64_tr_b8 v[166:167], v10 offset:12352
   s_sub_u32 s37, s27, s26
   s_cmp_ge_u32 s37, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_softmax_mask_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_softmax_mask_full
   s_lshl_b32 s38, s25, 0x4
   v_add_u32 v232, s38, v4
   v_add_u32 v233, 0x0, v232
@@ -638,12 +638,12 @@
   v_add_u32 v233, 0x3, v232
   v_cmp_gt_u32 vcc, s37, v233
   v_cndmask_b32 v231, -0x1, v231, vcc
-  .Lmla_hd512_fp8_pp8_softmax_mask_full:
+  .Lmla_hd512_fp8_pp_softmax_mask_full:
   v_max3_u32 v232, v228, v229, v230
   v_max_u32 v232, v231, v232
   v_cmp_le_u32 vcc, s18, v232
   s_nop 0
-  s_cbranch_vccz .Lmla_hd512_fp8_pp8_softmax_mask_full_valid
+  s_cbranch_vccz .Lmla_hd512_fp8_pp_softmax_mask_full_valid
   v_cmp_gt_u32 vcc, s18, v228
   v_cndmask_b32 v200, v27, v200, vcc
   v_cndmask_b32 v204, v27, v204, vcc
@@ -656,17 +656,17 @@
   v_cmp_gt_u32 vcc, s18, v231
   v_cndmask_b32 v203, v27, v203, vcc
   v_cndmask_b32 v207, v27, v207, vcc
-  .Lmla_hd512_fp8_pp8_softmax_mask_full_valid:
+  .Lmla_hd512_fp8_pp_softmax_mask_full_valid:
   s_add_u32 s37, s26, 0x80
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_next_mask_ready
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_next_mask_ready
   v_xor_b32 v8, 0x8000, v8
   v_xor_b32 v9, 0x8000, v9
   s_add_u32 s37, s29, 0x100
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v232, s37, v6
   ds_read_b128 v[228:231], v232
-  .Lmla_hd512_fp8_pp8_next_mask_ready:
+  .Lmla_hd512_fp8_pp_next_mask_ready:
   v_mov_b64 v[210:211], v[208:209]
   v_fma_f32 v176, v200, s32, v23
   ds_read_b64_tr_b8 v[168:169], v11 offset:0
@@ -690,7 +690,7 @@
   v_max_f32 v232, v183, v232
   v_cmp_lt_f32 vcc, s34, v232
   s_nop 0
-  s_cbranch_vccnz .Lmla_hd512_fp8_pp8_flag_overflow
+  s_cbranch_vccnz .Lmla_hd512_fp8_pp_flag_overflow
   v_exp_f32 v176, v176
   ds_read_b64_tr_b8 v[248:249], v11 offset:64
   v_exp_f32 v177, v177
@@ -717,8 +717,8 @@
   v_add_f32 v235, v182, v183
   v_add_f32 v234, v235, v234
   v_add_f32 v209, v234, v209
-  s_branch .Lmla_hd512_fp8_pp8_softmax_done
-  .Lmla_hd512_fp8_pp8_flag_overflow:
+  s_branch .Lmla_hd512_fp8_pp_softmax_done
+  .Lmla_hd512_fp8_pp_flag_overflow:
   ds_read_b64_tr_b8 v[248:249], v11 offset:64
   ds_read_b64_tr_b8 v[250:251], v11 offset:4096
   ds_read_b64_tr_b8 v[252:253], v11 offset:8256
@@ -727,19 +727,19 @@
   v_mov_b32 v232, 0x1
   ds_or_b32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_softmax_done:
+  .Lmla_hd512_fp8_pp_softmax_done:
   v_xor_b32 v10, 0x8000, v10
   v_xor_b32 v11, 0x8000, v11
   s_waitcnt lgkmcnt(0)
-  s_branch .Lmla_hd512_fp8_pp8_softmax_wait_done
-  .Lmla_hd512_fp8_pp8_softmax_no_v:
+  s_branch .Lmla_hd512_fp8_pp_softmax_wait_done
+  .Lmla_hd512_fp8_pp_softmax_no_v:
   s_waitcnt lgkmcnt(0)
   s_waitcnt vmcnt(0)
-  .Lmla_hd512_fp8_pp8_softmax_wait_done:
+  .Lmla_hd512_fp8_pp_softmax_wait_done:
   s_setprio 1
   s_barrier
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_advance_empty
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_advance_empty
   ds_read_b128 v[192:195], v13
   ds_read_b128 v[196:199], v14
   ds_read_b32 v232, v17
@@ -752,10 +752,10 @@
   s_waitcnt lgkmcnt(0)
   v_readfirstlane_b32 s37, v232
   s_cmp_eq_u32 s37, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_rollback
-  .Lmla_hd512_fp8_pp8_matrix_phase:
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_rollback
+  .Lmla_hd512_fp8_pp_matrix_phase:
   s_cmp_gt_i32 s36, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_matrix_drain
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_matrix_drain
   v_mfma_f32_32x32x64_f8f6f4 v[96:111], v[160:167], v[192:199], v[96:111]
   ds_read2_b32 v[220:221], v238 offset0:0 offset1:8
   v_mfma_f32_32x32x64_f8f6f4 v[112:127], v[168:175], v[192:199], v[112:127]
@@ -766,10 +766,10 @@
   ds_read_b128 v[188:191], v9 offset:1024
   v_mfma_f32_32x32x64_f8f6f4 v[128:143], v[212:219], v[192:199], v[128:143]
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_refill_indices_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_refill_indices_done
   s_add_u32 s37, s26, 0x200
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_refill_indices_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_refill_indices_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x400
   s_and_b32 s38, s38, 0x3ff
@@ -778,7 +778,7 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_refill_indices_done:
+  .Lmla_hd512_fp8_pp_refill_indices_done:
   v_mfma_f32_32x32x64_f8f6f4 v[144:159], v[248:255], v[192:199], v[144:159]
   s_add_u32 s26, s26, 0x80
   s_add_u32 s29, s29, 0x100
@@ -786,7 +786,7 @@
   s_xor_b32 s30, s30, 0x8000
   s_waitcnt lgkmcnt(2)
   s_cmp_ge_u32 s36, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_matrix_refill_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_matrix_refill_full
   s_lshl_b32 s37, s25, 0x4
   v_add_u32 v232, 0x0, v25
   v_add_u32 v232, s37, v232
@@ -796,7 +796,7 @@
   v_add_u32 v232, s37, v232
   v_cmp_gt_u32 vcc, s36, v232
   v_cndmask_b32 v221, -0x1, v221, vcc
-  .Lmla_hd512_fp8_pp8_matrix_refill_full:
+  .Lmla_hd512_fp8_pp_matrix_refill_full:
   v_mfma_f32_16x16x128_f8f6f4 v[200:203], v[176:183], v[32:39], 0x0
   ds_read_b128 v[192:195], v8 offset:2048
   s_add_u32 m0, s35, 0x0
@@ -836,8 +836,8 @@
   s_add_u32 m0, s35, 0x1c00
   s_nop 0
   buffer_load_dwordx4 v[30:31], s[16:19], s62 idxen offen lds
-  s_branch .Lmla_hd512_fp8_pp8_matrix_done
-  .Lmla_hd512_fp8_pp8_matrix_drain:
+  s_branch .Lmla_hd512_fp8_pp_matrix_done
+  .Lmla_hd512_fp8_pp_matrix_drain:
   v_mfma_f32_32x32x64_f8f6f4 v[96:111], v[160:167], v[192:199], v[96:111]
   v_mfma_f32_32x32x64_f8f6f4 v[112:127], v[168:175], v[192:199], v[112:127]
   v_mfma_f32_32x32x64_f8f6f4 v[128:143], v[212:219], v[192:199], v[128:143]
@@ -847,7 +847,7 @@
   s_and_b32 s29, s29, 0x3ff
   s_xor_b32 s30, s30, 0x8000
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_matrix_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_matrix_done
   s_waitcnt vmcnt(0)
   ds_read_b128 v[176:179], v8 offset:0
   ds_read_b128 v[180:183], v9 offset:0
@@ -869,30 +869,30 @@
   s_waitcnt lgkmcnt(0)
   v_mfma_f32_16x16x128_f8f6f4 v[200:203], v[176:183], v[56:63], v[200:203]
   v_mfma_f32_16x16x128_f8f6f4 v[204:207], v[176:183], v[88:95], v[204:207]
-  s_branch .Lmla_hd512_fp8_pp8_matrix_done
-  .Lmla_hd512_fp8_pp8_advance_empty:
+  s_branch .Lmla_hd512_fp8_pp_matrix_done
+  .Lmla_hd512_fp8_pp_advance_empty:
   s_add_u32 s26, s26, 0x80
-  .Lmla_hd512_fp8_pp8_matrix_done:
+  .Lmla_hd512_fp8_pp_matrix_done:
   s_setprio 0
   s_cmp_lt_u32 s26, s28
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_handoff
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_handoff
   s_cmp_eq_u32 s24, 0x1
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_finish
-  .Lmla_hd512_fp8_pp8_handoff:
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_finish
+  .Lmla_hd512_fp8_pp_handoff:
   s_barrier
   ds_read_b32 v232, v18
   s_waitcnt lgkmcnt(0)
   v_readfirstlane_b32 s37, v232
   s_cmp_eq_u32 s37, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_peer_ready
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_peer_ready
   s_barrier
   s_barrier
-  .Lmla_hd512_fp8_pp8_peer_ready:
+  .Lmla_hd512_fp8_pp_peer_ready:
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_softmax_active
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_softmax_active
   s_cmp_lt_u32 s26, s28
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_softmax_no_v
-  .Lmla_hd512_fp8_pp8_finish:
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_softmax_no_v
+  .Lmla_hd512_fp8_pp_finish:
   v_mov_b32 v232, v208
   v_mov_b32 v233, v232
   v_mov_b32 v234, v209
@@ -920,7 +920,7 @@
   s_mov_b32 s37, 0x21c10
   v_lshl_add_u32 v245, v2, 0x3, s37
   s_cmp_eq_u32 s24, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_merge
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_merge
   ds_write_b128 v244, v[96:99] offset:0
   ds_write_b128 v244, v[100:103] offset:1024
   ds_write_b128 v244, v[104:107] offset:2048
@@ -938,17 +938,17 @@
   ds_write_b128 v244, v[152:155] offset:14336
   ds_write_b128 v244, v[156:159] offset:15360
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_merge_publish
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_merge_publish
   v_cmp_gt_u32 vcc, 0x20, v1
   s_nop 0
   s_and_saveexec_b64 s[42:43], vcc
   ds_write_b32 v245, v21
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_merge_publish:
+  .Lmla_hd512_fp8_pp_merge_publish:
   s_waitcnt lgkmcnt(0)
   s_barrier
   s_endpgm
-  .Lmla_hd512_fp8_pp8_merge:
+  .Lmla_hd512_fp8_pp_merge:
   s_waitcnt lgkmcnt(0)
   s_barrier
   ds_read_b32 v232, v245
@@ -986,9 +986,9 @@
   v_mul_f32 v238, v241, v238
   v_mov_b32 v237, v236
   v_mov_b32 v239, v238
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_output
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_output
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_output
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_output
   v_log_f32 v235, v235
   v_lshlrev_b32 v242, 0x2, v2
   v_cmp_gt_u32 vcc, 0x20, v1
@@ -999,7 +999,7 @@
   v_mul_f32 v235, 0x3f317218, v235
   buffer_store_dword v235, v242, s[20:23], 0x0 offen
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_output:
+  .Lmla_hd512_fp8_pp_output:
   ds_read_b128 v[176:179], v244 offset:0
   ds_read_b128 v[180:183], v244 offset:1024
   ds_read_b128 v[184:187], v244 offset:2048
@@ -1178,7 +1178,7 @@
   buffer_store_dwordx4 v[196:199], v240, s[8:11], 0x0 offen offset:224
   s_waitcnt vmcnt(0)
   s_endpgm
-  .Lmla_hd512_fp8_pp8_rollback:
+  .Lmla_hd512_fp8_pp_rollback:
   v_max3_f32 v232, v200, v201, v202
   v_max_f32 v232, v203, v232
   v_mov_b32 v233, v232
@@ -1302,12 +1302,12 @@
   v_add_f32 v209, v234, v209
   s_waitcnt lgkmcnt(0)
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_rollback_flag_cleared
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_rollback_flag_cleared
   s_and_saveexec_b64 s[42:43], 0x1
   v_mov_b32 v232, 0x0
   ds_write_b32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_rollback_flag_cleared:
+  .Lmla_hd512_fp8_pp_rollback_flag_cleared:
   s_waitcnt lgkmcnt(0)
   s_barrier
   ds_read_b128 v[192:195], v13
@@ -1319,12 +1319,12 @@
   s_sub_u32 s36, s27, s36
   s_xor_b32 s35, s30, 0x0
   s_waitcnt lgkmcnt(0)
-  s_branch .Lmla_hd512_fp8_pp8_matrix_phase
+  s_branch .Lmla_hd512_fp8_pp_matrix_phase
   s_endpgm
-.globl mla_hd512_fp8_pp8_wide
+.globl mla_hd512_fp8_pp_wide
 .p2align 8
-.type mla_hd512_fp8_pp8_wide,@function
-  mla_hd512_fp8_pp8_wide:
+.type mla_hd512_fp8_pp_wide,@function
+  mla_hd512_fp8_pp_wide:
   s_load_dwordx8 s[64:71], s[0:1], 0x0
   s_load_dwordx8 s[48:55], s[0:1], 0x20
   s_load_dwordx4 s[56:59], s[0:1], 0x40
@@ -1352,11 +1352,11 @@
   s_mov_b32 s11, 0x20000
   s_or_b32 s62, s20, s21
   s_cmp_eq_u32 s62, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_no_lse_descriptor
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_no_lse_descriptor
   s_lshl_b32 s62, s2, 0x7
   s_add_u32 s20, s20, s62
   s_addc_u32 s21, s21, 0x0
-  .Lmla_hd512_fp8_pp8_wide_no_lse_descriptor:
+  .Lmla_hd512_fp8_pp_wide_no_lse_descriptor:
   s_and_b32 s21, s21, 0xffff
   s_mov_b32 s22, 0x80
   s_mov_b32 s23, 0x20000
@@ -1383,7 +1383,7 @@
   s_nop 0
   v_readfirstlane_b32 s32, v232
   s_cmp_le_u32 s59, 0x480000
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_all_nt
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_all_nt
   v_and_b32 v1, 0x3f, v0
   v_lshrrev_b32 v232, 0x6, v0
   v_and_b32 v2, 0x1f, v1
@@ -1450,8 +1450,8 @@
   v_add_co_u32 v30, vcc, s16, v232
   v_addc_co_u32 v31, vcc, 0x0, v31, vcc
   s_getpc_b64 s[44:45]
-  .Lmla_hd512_fp8_pp8_wide_zero_pc:
-  s_add_u32 s44, s44, .Lpp8_zero - .Lmla_hd512_fp8_pp8_wide_zero_pc
+  .Lmla_hd512_fp8_pp_wide_zero_pc:
+  s_add_u32 s44, s44, .Lpp_zero - .Lmla_hd512_fp8_pp_wide_zero_pc
   s_addc_u32 s45, s45, 0x0
   v_mov_b32 v19, s44
   v_mov_b32 v20, s45
@@ -1504,7 +1504,7 @@
   v_lshl_add_u32 v17, v17, 0x2, s37
   v_xor_b32 v18, 0x4, v17
   s_cmp_lt_u32 s27, 0xc0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_tail_prefetch_done
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_tail_prefetch_done
   s_sub_u32 s41, s27, 0x1
   s_and_b32 s41, s41, -0x40
   s_lshl_b32 s37, s41, 0x2
@@ -1512,12 +1512,12 @@
   v_sub_u32 v247, 0x100, v246
   buffer_load_dword v246, v246, s[12:15], 0x0 offen
   buffer_load_dword v247, v247, s[12:15], 0x0 offen
-  .Lmla_hd512_fp8_pp8_wide_tail_prefetch_done:
+  .Lmla_hd512_fp8_pp_wide_tail_prefetch_done:
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_ids_0_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_ids_0_done
   s_add_u32 s37, s26, 0x0
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_ids_0_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_ids_0_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x0
   s_and_b32 s38, s38, 0x3ff
@@ -1526,12 +1526,12 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_seed_ids_0_done:
+  .Lmla_hd512_fp8_pp_wide_seed_ids_0_done:
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_ids_1_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_ids_1_done
   s_add_u32 s37, s26, 0x80
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_ids_1_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_ids_1_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x100
   s_and_b32 s38, s38, 0x3ff
@@ -1540,12 +1540,12 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_seed_ids_1_done:
+  .Lmla_hd512_fp8_pp_wide_seed_ids_1_done:
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_ids_2_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_ids_2_done
   s_add_u32 s37, s26, 0x100
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_ids_2_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_ids_2_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x200
   s_and_b32 s38, s38, 0x3ff
@@ -1554,12 +1554,12 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_seed_ids_2_done:
+  .Lmla_hd512_fp8_pp_wide_seed_ids_2_done:
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_ids_3_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_ids_3_done
   s_add_u32 s37, s26, 0x180
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_ids_3_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_ids_3_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x300
   s_and_b32 s38, s38, 0x3ff
@@ -1568,7 +1568,7 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_seed_ids_3_done:
+  .Lmla_hd512_fp8_pp_wide_seed_ids_3_done:
   s_lshl_b32 s56, s24, 0x2
   s_or_b32 s56, s56, s25
   s_lshr_b32 s57, s56, 0x1
@@ -1633,36 +1633,36 @@
   v_mov_b32 v27, 0xff800000
   s_mov_b32 s34, 0xff800000
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_flags_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_flags_done
   s_and_saveexec_b64 s[42:43], 0x1
   v_mov_b32 v232, 0x0
   ds_write_b32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_seed_flags_done:
+  .Lmla_hd512_fp8_pp_wide_seed_flags_done:
   s_waitcnt vmcnt(0) & lgkmcnt(0)
   s_cmp_lt_u32 s27, 0xc0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_tail_trim_done
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_tail_trim_done
   s_sub_u32 s37, s27, s41
   v_cmp_gt_u32 vcc, s37, v1
   v_cndmask_b32 v246, -0x1, v246, vcc
   v_cmp_gt_u32 vcc, s18, v246
   s_nop 0
-  s_cbranch_vccnz .Lmla_hd512_fp8_pp8_wide_tail_trim_done
+  s_cbranch_vccnz .Lmla_hd512_fp8_pp_wide_tail_trim_done
   v_cmp_gt_u32 vcc, s18, v247
   s_sub_u32 s37, s41, 0x40
-  s_cbranch_vccnz .Lmla_hd512_fp8_pp8_wide_tail_keep_previous
+  s_cbranch_vccnz .Lmla_hd512_fp8_pp_wide_tail_keep_previous
   s_mov_b32 s27, s37
-  s_branch .Lmla_hd512_fp8_pp8_wide_tail_update_end
-  .Lmla_hd512_fp8_pp8_wide_tail_keep_previous:
+  s_branch .Lmla_hd512_fp8_pp_wide_tail_update_end
+  .Lmla_hd512_fp8_pp_wide_tail_keep_previous:
   s_mov_b32 s27, s41
-  .Lmla_hd512_fp8_pp8_wide_tail_update_end:
+  .Lmla_hd512_fp8_pp_wide_tail_update_end:
   s_add_u32 s28, s27, 0x7f
   s_and_b32 s28, s28, -0x80
   s_add_u32 s28, s28, s26
-  .Lmla_hd512_fp8_pp8_wide_tail_trim_done:
+  .Lmla_hd512_fp8_pp_wide_tail_trim_done:
   s_barrier
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_kv_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_kv_done
   s_add_u32 s37, s29, 0x0
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v238, s37, v5
@@ -1672,7 +1672,7 @@
   ds_read2_b32 v[220:221], v238 offset0:0 offset1:8
   s_waitcnt lgkmcnt(0)
   s_cmp_ge_u32 s36, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_seed_gather_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_seed_gather_full
   s_lshl_b32 s37, s25, 0x4
   v_add_u32 v232, 0x0, v25
   v_add_u32 v232, s37, v232
@@ -1682,7 +1682,7 @@
   v_add_u32 v232, s37, v232
   v_cmp_gt_u32 vcc, s36, v232
   v_cndmask_b32 v221, -0x1, v221, vcc
-  .Lmla_hd512_fp8_pp8_wide_seed_gather_full:
+  .Lmla_hd512_fp8_pp_wide_seed_gather_full:
   s_lshl_b32 s56, s24, 0x10
   s_lshl_b32 s57, s25, 0xd
   s_add_u32 s56, s56, s57
@@ -1735,19 +1735,19 @@
   global_load_lds_dwordx4 v[232:233], off offset:384
   ds_read_b128 v[88:91], v240 offset:11264
   ds_read_b128 v[92:95], v241 offset:11264
-  .Lmla_hd512_fp8_pp8_wide_seed_kv_done:
+  .Lmla_hd512_fp8_pp_wide_seed_kv_done:
   s_waitcnt vmcnt(0) & lgkmcnt(0)
   s_barrier
   s_cmp_eq_u32 s24, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_seed_qk
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_seed_qk
   s_barrier
-  .Lmla_hd512_fp8_pp8_wide_seed_qk:
+  .Lmla_hd512_fp8_pp_wide_seed_qk:
   s_setprio 1
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_qk_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_qk_done
   s_add_u32 s37, s26, 0x80
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_seed_qk_last
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_seed_qk_last
   s_add_u32 s37, s29, 0x100
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v238, s37, v5
@@ -1763,7 +1763,7 @@
   ds_read_b128 v[188:191], v9 offset:1024
   s_waitcnt lgkmcnt(2)
   s_cmp_ge_u32 s36, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_seed_fill_refill_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_seed_fill_refill_full
   s_lshl_b32 s37, s25, 0x4
   v_add_u32 v232, 0x0, v25
   v_add_u32 v232, s37, v232
@@ -1773,7 +1773,7 @@
   v_add_u32 v232, s37, v232
   v_cmp_gt_u32 vcc, s36, v232
   v_cndmask_b32 v221, -0x1, v221, vcc
-  .Lmla_hd512_fp8_pp8_wide_seed_fill_refill_full:
+  .Lmla_hd512_fp8_pp_wide_seed_fill_refill_full:
   v_mfma_f32_16x16x128_f8f6f4 v[200:203], v[176:183], v[32:39], 0x0
   ds_read_b128 v[192:195], v8 offset:2048
   s_add_u32 m0, s35, 0x0
@@ -1821,7 +1821,7 @@
   global_load_lds_dwordx4 v[232:233], off offset:384
   s_sub_u32 s37, s27, s26
   s_cmp_ge_u32 s37, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_seed_fill_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_seed_fill_full
   s_lshl_b32 s38, s25, 0x4
   v_add_u32 v232, s38, v4
   v_add_u32 v233, 0x0, v232
@@ -1836,7 +1836,7 @@
   v_add_u32 v233, 0x3, v232
   v_cmp_gt_u32 vcc, s37, v233
   v_cndmask_b32 v231, -0x1, v231, vcc
-  .Lmla_hd512_fp8_pp8_wide_seed_fill_full:
+  .Lmla_hd512_fp8_pp_wide_seed_fill_full:
   v_cmp_gt_u32 vcc, s18, v228
   v_cndmask_b32 v200, v27, v200, vcc
   v_cndmask_b32 v204, v27, v204, vcc
@@ -1849,8 +1849,8 @@
   v_cmp_gt_u32 vcc, s18, v231
   v_cndmask_b32 v203, v27, v203, vcc
   v_cndmask_b32 v207, v27, v207, vcc
-  s_branch .Lmla_hd512_fp8_pp8_wide_seed_max
-  .Lmla_hd512_fp8_pp8_wide_seed_qk_last:
+  s_branch .Lmla_hd512_fp8_pp_wide_seed_max
+  .Lmla_hd512_fp8_pp_wide_seed_qk_last:
   v_add_u32 v232, s29, v6
   ds_read_b128 v[228:231], v232
   ds_read_b128 v[176:179], v8 offset:0
@@ -1875,7 +1875,7 @@
   v_mfma_f32_16x16x128_f8f6f4 v[204:207], v[176:183], v[88:95], v[204:207]
   s_sub_u32 s37, s27, s26
   s_cmp_ge_u32 s37, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_seed_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_seed_full
   s_lshl_b32 s38, s25, 0x4
   v_add_u32 v232, s38, v4
   v_add_u32 v233, 0x0, v232
@@ -1890,7 +1890,7 @@
   v_add_u32 v233, 0x3, v232
   v_cmp_gt_u32 vcc, s37, v233
   v_cndmask_b32 v231, -0x1, v231, vcc
-  .Lmla_hd512_fp8_pp8_wide_seed_full:
+  .Lmla_hd512_fp8_pp_wide_seed_full:
   v_cmp_gt_u32 vcc, s18, v228
   v_cndmask_b32 v200, v27, v200, vcc
   v_cndmask_b32 v204, v27, v204, vcc
@@ -1903,7 +1903,7 @@
   v_cmp_gt_u32 vcc, s18, v231
   v_cndmask_b32 v203, v27, v203, vcc
   v_cndmask_b32 v207, v27, v207, vcc
-  .Lmla_hd512_fp8_pp8_wide_seed_max:
+  .Lmla_hd512_fp8_pp_wide_seed_max:
   v_max3_f32 v232, v200, v201, v202
   v_max_f32 v232, v203, v232
   v_mov_b32 v233, v232
@@ -1927,19 +1927,19 @@
   ds_write_b32 v15, v234 offset:256
   s_mov_b64 exec, s[42:43]
   s_waitcnt lgkmcnt(0)
-  .Lmla_hd512_fp8_pp8_wide_seed_qk_done:
+  .Lmla_hd512_fp8_pp_wide_seed_qk_done:
   s_setprio 0
   s_barrier
-  .Lmla_hd512_fp8_pp8_wide_softmax_phase:
+  .Lmla_hd512_fp8_pp_wide_softmax_phase:
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_softmax_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_softmax_done
   ds_read_b64_tr_b8 v[160:161], v10 offset:0
   ds_read_b64_tr_b8 v[162:163], v10 offset:4160
   ds_read_b64_tr_b8 v[164:165], v10 offset:8192
   ds_read_b64_tr_b8 v[166:167], v10 offset:12352
   s_sub_u32 s37, s27, s26
   s_cmp_ge_u32 s37, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_softmax_mask_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_softmax_mask_full
   s_lshl_b32 s38, s25, 0x4
   v_add_u32 v232, s38, v4
   v_add_u32 v233, 0x0, v232
@@ -1954,7 +1954,7 @@
   v_add_u32 v233, 0x3, v232
   v_cmp_gt_u32 vcc, s37, v233
   v_cndmask_b32 v231, -0x1, v231, vcc
-  .Lmla_hd512_fp8_pp8_wide_softmax_mask_full:
+  .Lmla_hd512_fp8_pp_wide_softmax_mask_full:
   v_cmp_gt_u32 vcc, s18, v228
   v_cndmask_b32 v200, v27, v200, vcc
   v_cndmask_b32 v204, v27, v204, vcc
@@ -1970,14 +1970,14 @@
   s_add_u32 s37, s26, 0x80
   s_cmp_lt_u32 s37, s27
   s_cselect_b32 s40, 0x1, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_next_mask_ready
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_next_mask_ready
   v_xor_b32 v8, 0x8000, v8
   v_xor_b32 v9, 0x8000, v9
   s_add_u32 s37, s29, 0x100
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v232, s37, v6
   ds_read_b128 v[228:231], v232
-  .Lmla_hd512_fp8_pp8_wide_next_mask_ready:
+  .Lmla_hd512_fp8_pp_wide_next_mask_ready:
   ds_read_b64_tr_b8 v[168:169], v11 offset:0
   ds_read_b64_tr_b8 v[170:171], v11 offset:4160
   ds_read_b64_tr_b8 v[172:173], v11 offset:8192
@@ -1987,7 +1987,7 @@
   ds_read_b64_tr_b8 v[216:217], v10 offset:8256
   ds_read_b64_tr_b8 v[218:219], v10 offset:12288
   s_cmp_lt_u32 s26, 0x80
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_frozen_softmax
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_frozen_softmax
   ds_read_b128 v[232:235], v16 offset:0
   ds_read_b128 v[236:239], v16 offset:256
   s_waitcnt lgkmcnt(0)
@@ -2041,8 +2041,8 @@
   v_add_f32 v235, v182, v183
   v_add_f32 v234, v235, v234
   v_add_f32 v209, v234, v209
-  s_branch .Lmla_hd512_fp8_pp8_wide_softmax_done
-  .Lmla_hd512_fp8_pp8_wide_frozen_softmax:
+  s_branch .Lmla_hd512_fp8_pp_wide_softmax_done
+  .Lmla_hd512_fp8_pp_wide_frozen_softmax:
   v_mov_b64 v[210:211], v[208:209]
   v_fma_f32 v176, v200, s32, v23
   v_fma_f32 v177, v201, s32, v23
@@ -2058,7 +2058,7 @@
   v_max_f32 v232, v183, v232
   v_cmp_lt_f32 vcc, s34, v232
   s_nop 0
-  s_cbranch_vccnz .Lmla_hd512_fp8_pp8_wide_flag_overflow
+  s_cbranch_vccnz .Lmla_hd512_fp8_pp_wide_flag_overflow
   v_exp_f32 v176, v176
   v_exp_f32 v177, v177
   v_exp_f32 v178, v178
@@ -2081,15 +2081,15 @@
   v_add_f32 v235, v182, v183
   v_add_f32 v234, v235, v234
   v_add_f32 v209, v234, v209
-  s_branch .Lmla_hd512_fp8_pp8_wide_softmax_done
-  .Lmla_hd512_fp8_pp8_wide_flag_overflow:
+  s_branch .Lmla_hd512_fp8_pp_wide_softmax_done
+  .Lmla_hd512_fp8_pp_wide_flag_overflow:
   s_and_saveexec_b64 s[42:43], 0x1
   v_mov_b32 v232, 0x1
   ds_or_b32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_softmax_done:
+  .Lmla_hd512_fp8_pp_wide_softmax_done:
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_softmax_no_v
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_softmax_no_v
   ds_read_b64_tr_b8 v[248:249], v11 offset:64
   ds_read_b64_tr_b8 v[250:251], v11 offset:4096
   ds_read_b64_tr_b8 v[252:253], v11 offset:8256
@@ -2097,15 +2097,15 @@
   v_xor_b32 v10, 0x8000, v10
   v_xor_b32 v11, 0x8000, v11
   s_waitcnt lgkmcnt(0)
-  s_branch .Lmla_hd512_fp8_pp8_wide_softmax_wait_done
-  .Lmla_hd512_fp8_pp8_wide_softmax_no_v:
+  s_branch .Lmla_hd512_fp8_pp_wide_softmax_wait_done
+  .Lmla_hd512_fp8_pp_wide_softmax_no_v:
   s_waitcnt lgkmcnt(0)
   s_waitcnt vmcnt(0)
-  .Lmla_hd512_fp8_pp8_wide_softmax_wait_done:
+  .Lmla_hd512_fp8_pp_wide_softmax_wait_done:
   s_setprio 1
   s_barrier
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_advance_empty
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_advance_empty
   ds_read_b128 v[192:195], v13
   ds_read_b128 v[196:199], v14
   ds_read_b32 v232, v17
@@ -2118,10 +2118,10 @@
   s_waitcnt lgkmcnt(0)
   v_readfirstlane_b32 s37, v232
   s_cmp_eq_u32 s37, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_rollback
-  .Lmla_hd512_fp8_pp8_wide_matrix_phase:
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_rollback
+  .Lmla_hd512_fp8_pp_wide_matrix_phase:
   s_cmp_gt_i32 s36, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_matrix_drain
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_matrix_drain
   v_mfma_f32_32x32x64_f8f6f4 v[96:111], v[160:167], v[192:199], v[96:111]
   ds_read2_b32 v[220:221], v238 offset0:0 offset1:8
   v_mfma_f32_32x32x64_f8f6f4 v[112:127], v[168:175], v[192:199], v[112:127]
@@ -2132,10 +2132,10 @@
   ds_read_b128 v[188:191], v9 offset:1024
   v_mfma_f32_32x32x64_f8f6f4 v[128:143], v[212:219], v[192:199], v[128:143]
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_refill_indices_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_refill_indices_done
   s_add_u32 s37, s26, 0x200
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_refill_indices_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_refill_indices_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x400
   s_and_b32 s38, s38, 0x3ff
@@ -2144,7 +2144,7 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_refill_indices_done:
+  .Lmla_hd512_fp8_pp_wide_refill_indices_done:
   v_mfma_f32_32x32x64_f8f6f4 v[144:159], v[248:255], v[192:199], v[144:159]
   s_add_u32 s26, s26, 0x80
   s_add_u32 s29, s29, 0x100
@@ -2152,7 +2152,7 @@
   s_xor_b32 s30, s30, 0x8000
   s_waitcnt lgkmcnt(2)
   s_cmp_ge_u32 s36, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_matrix_refill_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_matrix_refill_full
   s_lshl_b32 s37, s25, 0x4
   v_add_u32 v232, 0x0, v25
   v_add_u32 v232, s37, v232
@@ -2162,7 +2162,7 @@
   v_add_u32 v232, s37, v232
   v_cmp_gt_u32 vcc, s36, v232
   v_cndmask_b32 v221, -0x1, v221, vcc
-  .Lmla_hd512_fp8_pp8_wide_matrix_refill_full:
+  .Lmla_hd512_fp8_pp_wide_matrix_refill_full:
   v_mfma_f32_16x16x128_f8f6f4 v[200:203], v[176:183], v[32:39], 0x0
   ds_read_b128 v[192:195], v8 offset:2048
   s_add_u32 m0, s35, 0x0
@@ -2208,8 +2208,8 @@
   s_add_u32 m0, s35, 0x1a80
   s_nop 0
   global_load_lds_dwordx4 v[232:233], off offset:384
-  s_branch .Lmla_hd512_fp8_pp8_wide_matrix_done
-  .Lmla_hd512_fp8_pp8_wide_matrix_drain:
+  s_branch .Lmla_hd512_fp8_pp_wide_matrix_done
+  .Lmla_hd512_fp8_pp_wide_matrix_drain:
   v_mfma_f32_32x32x64_f8f6f4 v[96:111], v[160:167], v[192:199], v[96:111]
   v_mfma_f32_32x32x64_f8f6f4 v[112:127], v[168:175], v[192:199], v[112:127]
   v_mfma_f32_32x32x64_f8f6f4 v[128:143], v[212:219], v[192:199], v[128:143]
@@ -2219,7 +2219,7 @@
   s_and_b32 s29, s29, 0x3ff
   s_xor_b32 s30, s30, 0x8000
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_matrix_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_matrix_done
   s_waitcnt vmcnt(0)
   ds_read_b128 v[176:179], v8 offset:0
   ds_read_b128 v[180:183], v9 offset:0
@@ -2241,28 +2241,28 @@
   s_waitcnt lgkmcnt(0)
   v_mfma_f32_16x16x128_f8f6f4 v[200:203], v[176:183], v[56:63], v[200:203]
   v_mfma_f32_16x16x128_f8f6f4 v[204:207], v[176:183], v[88:95], v[204:207]
-  s_branch .Lmla_hd512_fp8_pp8_wide_matrix_done
-  .Lmla_hd512_fp8_pp8_wide_advance_empty:
+  s_branch .Lmla_hd512_fp8_pp_wide_matrix_done
+  .Lmla_hd512_fp8_pp_wide_advance_empty:
   s_add_u32 s26, s26, 0x80
-  .Lmla_hd512_fp8_pp8_wide_matrix_done:
+  .Lmla_hd512_fp8_pp_wide_matrix_done:
   s_setprio 0
   s_cmp_lt_u32 s26, s28
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_handoff
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_handoff
   s_cmp_eq_u32 s24, 0x1
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_finish
-  .Lmla_hd512_fp8_pp8_wide_handoff:
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_finish
+  .Lmla_hd512_fp8_pp_wide_handoff:
   s_barrier
   ds_read_b32 v232, v18
   s_waitcnt lgkmcnt(0)
   v_readfirstlane_b32 s37, v232
   s_cmp_eq_u32 s37, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_peer_ready
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_peer_ready
   s_barrier
   s_barrier
-  .Lmla_hd512_fp8_pp8_wide_peer_ready:
+  .Lmla_hd512_fp8_pp_wide_peer_ready:
   s_cmp_lt_u32 s26, s28
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_softmax_phase
-  .Lmla_hd512_fp8_pp8_wide_finish:
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_softmax_phase
+  .Lmla_hd512_fp8_pp_wide_finish:
   v_mov_b32 v232, v208
   v_mov_b32 v233, v232
   v_mov_b32 v234, v209
@@ -2290,7 +2290,7 @@
   s_mov_b32 s37, 0x21c10
   v_lshl_add_u32 v245, v2, 0x3, s37
   s_cmp_eq_u32 s24, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_merge
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_merge
   ds_write_b128 v244, v[96:99] offset:0
   ds_write_b128 v244, v[100:103] offset:1024
   ds_write_b128 v244, v[104:107] offset:2048
@@ -2308,17 +2308,17 @@
   ds_write_b128 v244, v[152:155] offset:14336
   ds_write_b128 v244, v[156:159] offset:15360
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_merge_publish
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_merge_publish
   v_cmp_gt_u32 vcc, 0x20, v1
   s_nop 0
   s_and_saveexec_b64 s[42:43], vcc
   ds_write_b32 v245, v21
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_merge_publish:
+  .Lmla_hd512_fp8_pp_wide_merge_publish:
   s_waitcnt lgkmcnt(0)
   s_barrier
   s_endpgm
-  .Lmla_hd512_fp8_pp8_wide_merge:
+  .Lmla_hd512_fp8_pp_wide_merge:
   s_waitcnt lgkmcnt(0)
   s_barrier
   ds_read_b32 v232, v245
@@ -2356,9 +2356,9 @@
   v_mul_f32 v238, v241, v238
   v_mov_b32 v237, v236
   v_mov_b32 v239, v238
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_output
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_output
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_output
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_output
   v_log_f32 v235, v235
   v_lshlrev_b32 v242, 0x2, v2
   v_cmp_gt_u32 vcc, 0x20, v1
@@ -2369,7 +2369,7 @@
   v_mul_f32 v235, 0x3f317218, v235
   buffer_store_dword v235, v242, s[20:23], 0x0 offen
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_output:
+  .Lmla_hd512_fp8_pp_wide_output:
   ds_read_b128 v[176:179], v244 offset:0
   ds_read_b128 v[180:183], v244 offset:1024
   ds_read_b128 v[184:187], v244 offset:2048
@@ -2548,7 +2548,7 @@
   buffer_store_dwordx4 v[196:199], v240, s[8:11], 0x0 offen offset:224
   s_waitcnt vmcnt(0)
   s_endpgm
-  .Lmla_hd512_fp8_pp8_wide_rollback:
+  .Lmla_hd512_fp8_pp_wide_rollback:
   v_max3_f32 v232, v200, v201, v202
   v_max_f32 v232, v203, v232
   v_mov_b32 v233, v232
@@ -2672,12 +2672,12 @@
   v_add_f32 v209, v234, v209
   s_waitcnt lgkmcnt(0)
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_rollback_flag_cleared
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_rollback_flag_cleared
   s_and_saveexec_b64 s[42:43], 0x1
   v_mov_b32 v232, 0x0
   ds_write_b32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_rollback_flag_cleared:
+  .Lmla_hd512_fp8_pp_wide_rollback_flag_cleared:
   s_waitcnt lgkmcnt(0)
   s_barrier
   ds_read_b128 v[192:195], v13
@@ -2689,8 +2689,8 @@
   s_sub_u32 s36, s27, s36
   s_xor_b32 s35, s30, 0x0
   s_waitcnt lgkmcnt(0)
-  s_branch .Lmla_hd512_fp8_pp8_wide_matrix_phase
-  .Lmla_hd512_fp8_pp8_wide_all_nt:
+  s_branch .Lmla_hd512_fp8_pp_wide_matrix_phase
+  .Lmla_hd512_fp8_pp_wide_all_nt:
   v_and_b32 v1, 0x3f, v0
   v_lshrrev_b32 v232, 0x6, v0
   v_and_b32 v2, 0x1f, v1
@@ -2757,8 +2757,8 @@
   v_add_co_u32 v30, vcc, s16, v232
   v_addc_co_u32 v31, vcc, 0x0, v31, vcc
   s_getpc_b64 s[44:45]
-  .Lmla_hd512_fp8_pp8_wide_stream_zero_pc:
-  s_add_u32 s44, s44, .Lpp8_zero - .Lmla_hd512_fp8_pp8_wide_stream_zero_pc
+  .Lmla_hd512_fp8_pp_wide_stream_zero_pc:
+  s_add_u32 s44, s44, .Lpp_zero - .Lmla_hd512_fp8_pp_wide_stream_zero_pc
   s_addc_u32 s45, s45, 0x0
   v_mov_b32 v19, s44
   v_mov_b32 v20, s45
@@ -2811,7 +2811,7 @@
   v_lshl_add_u32 v17, v17, 0x2, s37
   v_xor_b32 v18, 0x4, v17
   s_cmp_lt_u32 s27, 0xc0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_tail_prefetch_done
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_tail_prefetch_done
   s_sub_u32 s41, s27, 0x1
   s_and_b32 s41, s41, -0x40
   s_lshl_b32 s37, s41, 0x2
@@ -2819,12 +2819,12 @@
   v_sub_u32 v247, 0x100, v246
   buffer_load_dword v246, v246, s[12:15], 0x0 offen
   buffer_load_dword v247, v247, s[12:15], 0x0 offen
-  .Lmla_hd512_fp8_pp8_wide_stream_tail_prefetch_done:
+  .Lmla_hd512_fp8_pp_wide_stream_tail_prefetch_done:
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_0_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_ids_0_done
   s_add_u32 s37, s26, 0x0
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_0_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_ids_0_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x0
   s_and_b32 s38, s38, 0x3ff
@@ -2833,12 +2833,12 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_0_done:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_ids_0_done:
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_1_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_ids_1_done
   s_add_u32 s37, s26, 0x80
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_1_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_ids_1_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x100
   s_and_b32 s38, s38, 0x3ff
@@ -2847,12 +2847,12 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_1_done:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_ids_1_done:
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_2_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_ids_2_done
   s_add_u32 s37, s26, 0x100
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_2_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_ids_2_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x200
   s_and_b32 s38, s38, 0x3ff
@@ -2861,12 +2861,12 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_2_done:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_ids_2_done:
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_3_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_ids_3_done
   s_add_u32 s37, s26, 0x180
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_3_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_ids_3_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x300
   s_and_b32 s38, s38, 0x3ff
@@ -2875,7 +2875,7 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_ids_3_done:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_ids_3_done:
   s_lshl_b32 s56, s24, 0x2
   s_or_b32 s56, s56, s25
   s_lshr_b32 s57, s56, 0x1
@@ -2940,36 +2940,36 @@
   v_mov_b32 v27, 0xff800000
   s_mov_b32 s34, 0xff800000
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_flags_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_flags_done
   s_and_saveexec_b64 s[42:43], 0x1
   v_mov_b32 v232, 0x0
   ds_write_b32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_flags_done:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_flags_done:
   s_waitcnt vmcnt(0) & lgkmcnt(0)
   s_cmp_lt_u32 s27, 0xc0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_tail_trim_done
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_tail_trim_done
   s_sub_u32 s37, s27, s41
   v_cmp_gt_u32 vcc, s37, v1
   v_cndmask_b32 v246, -0x1, v246, vcc
   v_cmp_gt_u32 vcc, s18, v246
   s_nop 0
-  s_cbranch_vccnz .Lmla_hd512_fp8_pp8_wide_stream_tail_trim_done
+  s_cbranch_vccnz .Lmla_hd512_fp8_pp_wide_stream_tail_trim_done
   v_cmp_gt_u32 vcc, s18, v247
   s_sub_u32 s37, s41, 0x40
-  s_cbranch_vccnz .Lmla_hd512_fp8_pp8_wide_stream_tail_keep_previous
+  s_cbranch_vccnz .Lmla_hd512_fp8_pp_wide_stream_tail_keep_previous
   s_mov_b32 s27, s37
-  s_branch .Lmla_hd512_fp8_pp8_wide_stream_tail_update_end
-  .Lmla_hd512_fp8_pp8_wide_stream_tail_keep_previous:
+  s_branch .Lmla_hd512_fp8_pp_wide_stream_tail_update_end
+  .Lmla_hd512_fp8_pp_wide_stream_tail_keep_previous:
   s_mov_b32 s27, s41
-  .Lmla_hd512_fp8_pp8_wide_stream_tail_update_end:
+  .Lmla_hd512_fp8_pp_wide_stream_tail_update_end:
   s_add_u32 s28, s27, 0x7f
   s_and_b32 s28, s28, -0x80
   s_add_u32 s28, s28, s26
-  .Lmla_hd512_fp8_pp8_wide_stream_tail_trim_done:
+  .Lmla_hd512_fp8_pp_wide_stream_tail_trim_done:
   s_barrier
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_kv_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_kv_done
   s_add_u32 s37, s29, 0x0
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v238, s37, v5
@@ -2979,7 +2979,7 @@
   ds_read2_b32 v[220:221], v238 offset0:0 offset1:8
   s_waitcnt lgkmcnt(0)
   s_cmp_ge_u32 s36, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_seed_gather_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_seed_gather_full
   s_lshl_b32 s37, s25, 0x4
   v_add_u32 v232, 0x0, v25
   v_add_u32 v232, s37, v232
@@ -2989,7 +2989,7 @@
   v_add_u32 v232, s37, v232
   v_cmp_gt_u32 vcc, s36, v232
   v_cndmask_b32 v221, -0x1, v221, vcc
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_gather_full:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_gather_full:
   s_lshl_b32 s56, s24, 0x10
   s_lshl_b32 s57, s25, 0xd
   s_add_u32 s56, s56, s57
@@ -3042,19 +3042,19 @@
   global_load_lds_dwordx4 v[232:233], off offset:384 nt
   ds_read_b128 v[88:91], v240 offset:11264
   ds_read_b128 v[92:95], v241 offset:11264
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_kv_done:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_kv_done:
   s_waitcnt vmcnt(0) & lgkmcnt(0)
   s_barrier
   s_cmp_eq_u32 s24, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_seed_qk
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_seed_qk
   s_barrier
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_qk:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_qk:
   s_setprio 1
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_qk_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_qk_done
   s_add_u32 s37, s26, 0x80
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_seed_qk_last
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_seed_qk_last
   s_add_u32 s37, s29, 0x100
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v238, s37, v5
@@ -3070,7 +3070,7 @@
   ds_read_b128 v[188:191], v9 offset:1024
   s_waitcnt lgkmcnt(2)
   s_cmp_ge_u32 s36, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_seed_fill_refill_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_seed_fill_refill_full
   s_lshl_b32 s37, s25, 0x4
   v_add_u32 v232, 0x0, v25
   v_add_u32 v232, s37, v232
@@ -3080,7 +3080,7 @@
   v_add_u32 v232, s37, v232
   v_cmp_gt_u32 vcc, s36, v232
   v_cndmask_b32 v221, -0x1, v221, vcc
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_fill_refill_full:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_fill_refill_full:
   v_mfma_f32_16x16x128_f8f6f4 v[200:203], v[176:183], v[32:39], 0x0
   ds_read_b128 v[192:195], v8 offset:2048
   s_add_u32 m0, s35, 0x0
@@ -3128,7 +3128,7 @@
   global_load_lds_dwordx4 v[232:233], off offset:384 nt
   s_sub_u32 s37, s27, s26
   s_cmp_ge_u32 s37, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_seed_fill_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_seed_fill_full
   s_lshl_b32 s38, s25, 0x4
   v_add_u32 v232, s38, v4
   v_add_u32 v233, 0x0, v232
@@ -3143,7 +3143,7 @@
   v_add_u32 v233, 0x3, v232
   v_cmp_gt_u32 vcc, s37, v233
   v_cndmask_b32 v231, -0x1, v231, vcc
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_fill_full:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_fill_full:
   v_cmp_gt_u32 vcc, s18, v228
   v_cndmask_b32 v200, v27, v200, vcc
   v_cndmask_b32 v204, v27, v204, vcc
@@ -3156,8 +3156,8 @@
   v_cmp_gt_u32 vcc, s18, v231
   v_cndmask_b32 v203, v27, v203, vcc
   v_cndmask_b32 v207, v27, v207, vcc
-  s_branch .Lmla_hd512_fp8_pp8_wide_stream_seed_max
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_qk_last:
+  s_branch .Lmla_hd512_fp8_pp_wide_stream_seed_max
+  .Lmla_hd512_fp8_pp_wide_stream_seed_qk_last:
   v_add_u32 v232, s29, v6
   ds_read_b128 v[228:231], v232
   ds_read_b128 v[176:179], v8 offset:0
@@ -3182,7 +3182,7 @@
   v_mfma_f32_16x16x128_f8f6f4 v[204:207], v[176:183], v[88:95], v[204:207]
   s_sub_u32 s37, s27, s26
   s_cmp_ge_u32 s37, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_seed_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_seed_full
   s_lshl_b32 s38, s25, 0x4
   v_add_u32 v232, s38, v4
   v_add_u32 v233, 0x0, v232
@@ -3197,7 +3197,7 @@
   v_add_u32 v233, 0x3, v232
   v_cmp_gt_u32 vcc, s37, v233
   v_cndmask_b32 v231, -0x1, v231, vcc
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_full:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_full:
   v_cmp_gt_u32 vcc, s18, v228
   v_cndmask_b32 v200, v27, v200, vcc
   v_cndmask_b32 v204, v27, v204, vcc
@@ -3210,7 +3210,7 @@
   v_cmp_gt_u32 vcc, s18, v231
   v_cndmask_b32 v203, v27, v203, vcc
   v_cndmask_b32 v207, v27, v207, vcc
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_max:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_max:
   v_max3_f32 v232, v200, v201, v202
   v_max_f32 v232, v203, v232
   v_mov_b32 v233, v232
@@ -3234,19 +3234,19 @@
   ds_write_b32 v15, v234 offset:256
   s_mov_b64 exec, s[42:43]
   s_waitcnt lgkmcnt(0)
-  .Lmla_hd512_fp8_pp8_wide_stream_seed_qk_done:
+  .Lmla_hd512_fp8_pp_wide_stream_seed_qk_done:
   s_setprio 0
   s_barrier
-  .Lmla_hd512_fp8_pp8_wide_stream_softmax_phase:
+  .Lmla_hd512_fp8_pp_wide_stream_softmax_phase:
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_softmax_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_softmax_done
   ds_read_b64_tr_b8 v[160:161], v10 offset:0
   ds_read_b64_tr_b8 v[162:163], v10 offset:4160
   ds_read_b64_tr_b8 v[164:165], v10 offset:8192
   ds_read_b64_tr_b8 v[166:167], v10 offset:12352
   s_sub_u32 s37, s27, s26
   s_cmp_ge_u32 s37, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_softmax_mask_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_softmax_mask_full
   s_lshl_b32 s38, s25, 0x4
   v_add_u32 v232, s38, v4
   v_add_u32 v233, 0x0, v232
@@ -3261,7 +3261,7 @@
   v_add_u32 v233, 0x3, v232
   v_cmp_gt_u32 vcc, s37, v233
   v_cndmask_b32 v231, -0x1, v231, vcc
-  .Lmla_hd512_fp8_pp8_wide_stream_softmax_mask_full:
+  .Lmla_hd512_fp8_pp_wide_stream_softmax_mask_full:
   v_cmp_gt_u32 vcc, s18, v228
   v_cndmask_b32 v200, v27, v200, vcc
   v_cndmask_b32 v204, v27, v204, vcc
@@ -3277,14 +3277,14 @@
   s_add_u32 s37, s26, 0x80
   s_cmp_lt_u32 s37, s27
   s_cselect_b32 s40, 0x1, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_next_mask_ready
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_next_mask_ready
   v_xor_b32 v8, 0x8000, v8
   v_xor_b32 v9, 0x8000, v9
   s_add_u32 s37, s29, 0x100
   s_and_b32 s37, s37, 0x3ff
   v_add_u32 v232, s37, v6
   ds_read_b128 v[228:231], v232
-  .Lmla_hd512_fp8_pp8_wide_stream_next_mask_ready:
+  .Lmla_hd512_fp8_pp_wide_stream_next_mask_ready:
   ds_read_b64_tr_b8 v[168:169], v11 offset:0
   ds_read_b64_tr_b8 v[170:171], v11 offset:4160
   ds_read_b64_tr_b8 v[172:173], v11 offset:8192
@@ -3294,7 +3294,7 @@
   ds_read_b64_tr_b8 v[216:217], v10 offset:8256
   ds_read_b64_tr_b8 v[218:219], v10 offset:12288
   s_cmp_lt_u32 s26, 0x80
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_frozen_softmax
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_frozen_softmax
   ds_read_b128 v[232:235], v16 offset:0
   ds_read_b128 v[236:239], v16 offset:256
   s_waitcnt lgkmcnt(0)
@@ -3348,8 +3348,8 @@
   v_add_f32 v235, v182, v183
   v_add_f32 v234, v235, v234
   v_add_f32 v209, v234, v209
-  s_branch .Lmla_hd512_fp8_pp8_wide_stream_softmax_done
-  .Lmla_hd512_fp8_pp8_wide_stream_frozen_softmax:
+  s_branch .Lmla_hd512_fp8_pp_wide_stream_softmax_done
+  .Lmla_hd512_fp8_pp_wide_stream_frozen_softmax:
   v_mov_b64 v[210:211], v[208:209]
   v_fma_f32 v176, v200, s32, v23
   v_fma_f32 v177, v201, s32, v23
@@ -3365,7 +3365,7 @@
   v_max_f32 v232, v183, v232
   v_cmp_lt_f32 vcc, s34, v232
   s_nop 0
-  s_cbranch_vccnz .Lmla_hd512_fp8_pp8_wide_stream_flag_overflow
+  s_cbranch_vccnz .Lmla_hd512_fp8_pp_wide_stream_flag_overflow
   v_exp_f32 v176, v176
   v_exp_f32 v177, v177
   v_exp_f32 v178, v178
@@ -3388,15 +3388,15 @@
   v_add_f32 v235, v182, v183
   v_add_f32 v234, v235, v234
   v_add_f32 v209, v234, v209
-  s_branch .Lmla_hd512_fp8_pp8_wide_stream_softmax_done
-  .Lmla_hd512_fp8_pp8_wide_stream_flag_overflow:
+  s_branch .Lmla_hd512_fp8_pp_wide_stream_softmax_done
+  .Lmla_hd512_fp8_pp_wide_stream_flag_overflow:
   s_and_saveexec_b64 s[42:43], 0x1
   v_mov_b32 v232, 0x1
   ds_or_b32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_stream_softmax_done:
+  .Lmla_hd512_fp8_pp_wide_stream_softmax_done:
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_softmax_no_v
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_softmax_no_v
   ds_read_b64_tr_b8 v[248:249], v11 offset:64
   ds_read_b64_tr_b8 v[250:251], v11 offset:4096
   ds_read_b64_tr_b8 v[252:253], v11 offset:8256
@@ -3404,15 +3404,15 @@
   v_xor_b32 v10, 0x8000, v10
   v_xor_b32 v11, 0x8000, v11
   s_waitcnt lgkmcnt(0)
-  s_branch .Lmla_hd512_fp8_pp8_wide_stream_softmax_wait_done
-  .Lmla_hd512_fp8_pp8_wide_stream_softmax_no_v:
+  s_branch .Lmla_hd512_fp8_pp_wide_stream_softmax_wait_done
+  .Lmla_hd512_fp8_pp_wide_stream_softmax_no_v:
   s_waitcnt lgkmcnt(0)
   s_waitcnt vmcnt(0)
-  .Lmla_hd512_fp8_pp8_wide_stream_softmax_wait_done:
+  .Lmla_hd512_fp8_pp_wide_stream_softmax_wait_done:
   s_setprio 1
   s_barrier
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_advance_empty
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_advance_empty
   ds_read_b128 v[192:195], v13
   ds_read_b128 v[196:199], v14
   ds_read_b32 v232, v17
@@ -3425,10 +3425,10 @@
   s_waitcnt lgkmcnt(0)
   v_readfirstlane_b32 s37, v232
   s_cmp_eq_u32 s37, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_rollback
-  .Lmla_hd512_fp8_pp8_wide_stream_matrix_phase:
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_rollback
+  .Lmla_hd512_fp8_pp_wide_stream_matrix_phase:
   s_cmp_gt_i32 s36, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_matrix_drain
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_matrix_drain
   v_mfma_f32_32x32x64_f8f6f4 v[96:111], v[160:167], v[192:199], v[96:111]
   ds_read2_b32 v[220:221], v238 offset0:0 offset1:8
   v_mfma_f32_32x32x64_f8f6f4 v[112:127], v[168:175], v[192:199], v[112:127]
@@ -3439,10 +3439,10 @@
   ds_read_b128 v[188:191], v9 offset:1024
   v_mfma_f32_32x32x64_f8f6f4 v[128:143], v[212:219], v[192:199], v[128:143]
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_refill_indices_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_refill_indices_done
   s_add_u32 s37, s26, 0x200
   s_cmp_lt_u32 s37, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_refill_indices_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_refill_indices_done
   s_lshl_b32 s37, s37, 0x2
   s_add_u32 s38, s29, 0x400
   s_and_b32 s38, s38, 0x3ff
@@ -3451,7 +3451,7 @@
   s_add_u32 m0, s39, s38
   v_lshl_add_u32 v232, v1, 0x2, s37
   buffer_load_dword v232, s[12:15], 0x0 offen lds
-  .Lmla_hd512_fp8_pp8_wide_stream_refill_indices_done:
+  .Lmla_hd512_fp8_pp_wide_stream_refill_indices_done:
   v_mfma_f32_32x32x64_f8f6f4 v[144:159], v[248:255], v[192:199], v[144:159]
   s_add_u32 s26, s26, 0x80
   s_add_u32 s29, s29, 0x100
@@ -3459,7 +3459,7 @@
   s_xor_b32 s30, s30, 0x8000
   s_waitcnt lgkmcnt(2)
   s_cmp_ge_u32 s36, 0x40
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_matrix_refill_full
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_matrix_refill_full
   s_lshl_b32 s37, s25, 0x4
   v_add_u32 v232, 0x0, v25
   v_add_u32 v232, s37, v232
@@ -3469,7 +3469,7 @@
   v_add_u32 v232, s37, v232
   v_cmp_gt_u32 vcc, s36, v232
   v_cndmask_b32 v221, -0x1, v221, vcc
-  .Lmla_hd512_fp8_pp8_wide_stream_matrix_refill_full:
+  .Lmla_hd512_fp8_pp_wide_stream_matrix_refill_full:
   v_mfma_f32_16x16x128_f8f6f4 v[200:203], v[176:183], v[32:39], 0x0
   ds_read_b128 v[192:195], v8 offset:2048
   s_add_u32 m0, s35, 0x0
@@ -3515,8 +3515,8 @@
   s_add_u32 m0, s35, 0x1a80
   s_nop 0
   global_load_lds_dwordx4 v[232:233], off offset:384 nt
-  s_branch .Lmla_hd512_fp8_pp8_wide_stream_matrix_done
-  .Lmla_hd512_fp8_pp8_wide_stream_matrix_drain:
+  s_branch .Lmla_hd512_fp8_pp_wide_stream_matrix_done
+  .Lmla_hd512_fp8_pp_wide_stream_matrix_drain:
   v_mfma_f32_32x32x64_f8f6f4 v[96:111], v[160:167], v[192:199], v[96:111]
   v_mfma_f32_32x32x64_f8f6f4 v[112:127], v[168:175], v[192:199], v[112:127]
   v_mfma_f32_32x32x64_f8f6f4 v[128:143], v[212:219], v[192:199], v[128:143]
@@ -3526,7 +3526,7 @@
   s_and_b32 s29, s29, 0x3ff
   s_xor_b32 s30, s30, 0x8000
   s_cmp_lt_u32 s26, s27
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_matrix_done
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_matrix_done
   s_waitcnt vmcnt(0)
   ds_read_b128 v[176:179], v8 offset:0
   ds_read_b128 v[180:183], v9 offset:0
@@ -3548,28 +3548,28 @@
   s_waitcnt lgkmcnt(0)
   v_mfma_f32_16x16x128_f8f6f4 v[200:203], v[176:183], v[56:63], v[200:203]
   v_mfma_f32_16x16x128_f8f6f4 v[204:207], v[176:183], v[88:95], v[204:207]
-  s_branch .Lmla_hd512_fp8_pp8_wide_stream_matrix_done
-  .Lmla_hd512_fp8_pp8_wide_stream_advance_empty:
+  s_branch .Lmla_hd512_fp8_pp_wide_stream_matrix_done
+  .Lmla_hd512_fp8_pp_wide_stream_advance_empty:
   s_add_u32 s26, s26, 0x80
-  .Lmla_hd512_fp8_pp8_wide_stream_matrix_done:
+  .Lmla_hd512_fp8_pp_wide_stream_matrix_done:
   s_setprio 0
   s_cmp_lt_u32 s26, s28
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_handoff
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_handoff
   s_cmp_eq_u32 s24, 0x1
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_finish
-  .Lmla_hd512_fp8_pp8_wide_stream_handoff:
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_finish
+  .Lmla_hd512_fp8_pp_wide_stream_handoff:
   s_barrier
   ds_read_b32 v232, v18
   s_waitcnt lgkmcnt(0)
   v_readfirstlane_b32 s37, v232
   s_cmp_eq_u32 s37, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_peer_ready
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_peer_ready
   s_barrier
   s_barrier
-  .Lmla_hd512_fp8_pp8_wide_stream_peer_ready:
+  .Lmla_hd512_fp8_pp_wide_stream_peer_ready:
   s_cmp_lt_u32 s26, s28
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_softmax_phase
-  .Lmla_hd512_fp8_pp8_wide_stream_finish:
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_softmax_phase
+  .Lmla_hd512_fp8_pp_wide_stream_finish:
   v_mov_b32 v232, v208
   v_mov_b32 v233, v232
   v_mov_b32 v234, v209
@@ -3597,7 +3597,7 @@
   s_mov_b32 s37, 0x21c10
   v_lshl_add_u32 v245, v2, 0x3, s37
   s_cmp_eq_u32 s24, 0x0
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_merge
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_merge
   ds_write_b128 v244, v[96:99] offset:0
   ds_write_b128 v244, v[100:103] offset:1024
   ds_write_b128 v244, v[104:107] offset:2048
@@ -3615,17 +3615,17 @@
   ds_write_b128 v244, v[152:155] offset:14336
   ds_write_b128 v244, v[156:159] offset:15360
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_merge_publish
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_merge_publish
   v_cmp_gt_u32 vcc, 0x20, v1
   s_nop 0
   s_and_saveexec_b64 s[42:43], vcc
   ds_write_b32 v245, v21
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_stream_merge_publish:
+  .Lmla_hd512_fp8_pp_wide_stream_merge_publish:
   s_waitcnt lgkmcnt(0)
   s_barrier
   s_endpgm
-  .Lmla_hd512_fp8_pp8_wide_stream_merge:
+  .Lmla_hd512_fp8_pp_wide_stream_merge:
   s_waitcnt lgkmcnt(0)
   s_barrier
   ds_read_b32 v232, v245
@@ -3663,9 +3663,9 @@
   v_mul_f32 v238, v241, v238
   v_mov_b32 v237, v236
   v_mov_b32 v239, v238
-  s_cbranch_scc1 .Lmla_hd512_fp8_pp8_wide_stream_output
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_stream_output
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_output
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_output
   v_log_f32 v235, v235
   v_lshlrev_b32 v242, 0x2, v2
   v_cmp_gt_u32 vcc, 0x20, v1
@@ -3676,7 +3676,7 @@
   v_mul_f32 v235, 0x3f317218, v235
   buffer_store_dword v235, v242, s[20:23], 0x0 offen
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_stream_output:
+  .Lmla_hd512_fp8_pp_wide_stream_output:
   ds_read_b128 v[176:179], v244 offset:0
   ds_read_b128 v[180:183], v244 offset:1024
   ds_read_b128 v[184:187], v244 offset:2048
@@ -3855,7 +3855,7 @@
   buffer_store_dwordx4 v[196:199], v240, s[8:11], 0x0 offen offset:224
   s_waitcnt vmcnt(0)
   s_endpgm
-  .Lmla_hd512_fp8_pp8_wide_stream_rollback:
+  .Lmla_hd512_fp8_pp_wide_stream_rollback:
   v_max3_f32 v232, v200, v201, v202
   v_max_f32 v232, v203, v232
   v_mov_b32 v233, v232
@@ -3979,12 +3979,12 @@
   v_add_f32 v209, v234, v209
   s_waitcnt lgkmcnt(0)
   s_cmp_eq_u32 s25, 0x0
-  s_cbranch_scc0 .Lmla_hd512_fp8_pp8_wide_stream_rollback_flag_cleared
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_wide_stream_rollback_flag_cleared
   s_and_saveexec_b64 s[42:43], 0x1
   v_mov_b32 v232, 0x0
   ds_write_b32 v17, v232
   s_mov_b64 exec, s[42:43]
-  .Lmla_hd512_fp8_pp8_wide_stream_rollback_flag_cleared:
+  .Lmla_hd512_fp8_pp_wide_stream_rollback_flag_cleared:
   s_waitcnt lgkmcnt(0)
   s_barrier
   ds_read_b128 v[192:195], v13
@@ -3996,11 +3996,11 @@
   s_sub_u32 s36, s27, s36
   s_xor_b32 s35, s30, 0x0
   s_waitcnt lgkmcnt(0)
-  s_branch .Lmla_hd512_fp8_pp8_wide_stream_matrix_phase
+  s_branch .Lmla_hd512_fp8_pp_wide_stream_matrix_phase
   s_endpgm
 .rodata
 .p2align 6
-.amdhsa_kernel mla_hd512_fp8_pp8
+.amdhsa_kernel mla_hd512_fp8_pp
   .amdhsa_next_free_sgpr 72
   .amdhsa_next_free_vgpr 256
   .amdhsa_accum_offset 256
@@ -4013,7 +4013,7 @@
 .end_amdhsa_kernel
 .rodata
 .p2align 6
-.amdhsa_kernel mla_hd512_fp8_pp8_wide
+.amdhsa_kernel mla_hd512_fp8_pp_wide
   .amdhsa_next_free_sgpr 72
   .amdhsa_next_free_vgpr 256
   .amdhsa_accum_offset 256
@@ -4031,8 +4031,8 @@ amdhsa.version:
 - 1
 - 0
 amdhsa.kernels:
-- .name: 'mla_hd512_fp8_pp8'
-  .symbol: mla_hd512_fp8_pp8.kd
+- .name: 'mla_hd512_fp8_pp'
+  .symbol: mla_hd512_fp8_pp.kd
   .kernarg_segment_size: 80
   .group_segment_fixed_size: 155136
   .private_segment_fixed_size: 0
@@ -4047,8 +4047,8 @@ amdhsa.kernels:
     .size: 80
     .value_kind: by_value
     .offset: 0
-- .name: 'mla_hd512_fp8_pp8_wide'
-  .symbol: mla_hd512_fp8_pp8_wide.kd
+- .name: 'mla_hd512_fp8_pp_wide'
+  .symbol: mla_hd512_fp8_pp_wide.kd
   .kernarg_segment_size: 80
   .group_segment_fixed_size: 138512
   .private_segment_fixed_size: 0
@@ -4067,5 +4067,5 @@ amdhsa.kernels:
 
 .text
 .p2align 4
-.Lpp8_zero:
+.Lpp_zero:
 .zero 512

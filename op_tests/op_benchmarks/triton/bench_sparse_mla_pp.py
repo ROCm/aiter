@@ -117,12 +117,12 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
                 raise ValueError("The masked Gluon fast path requires AITER PR #9239")
             splits = args.gluon_splits
         else:
-            from aiter.ops.asm import mla_pp8
+            from aiter.ops.asm import mla_pp
 
-            name, target = "_launch_op", mla_pp8
+            name, target = "_launch_op", mla_pp
             splits = ["default"]
         for split in splits:
-            arm = f"gluon_{split}" if args.backend == "gluon" else "pp8"
+            arm = f"gluon_{split}" if args.backend == "gluon" else "pp"
             out = torch.empty_like(q, dtype=torch.bfloat16)
             split_count = None if split == "default" else int(split)
 
@@ -148,7 +148,7 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
             def checked(*a, original=original, **kw):
                 nonlocal calls
                 result = original(*a, **kw)
-                calls += args.backend == "pp8" or result is not None
+                calls += args.backend == "pp" or result is not None
                 return result
 
             with patch.object(target, name, checked):
@@ -168,7 +168,7 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--backend", choices=("pp8", "gluon", "hk"), required=True)
+    p.add_argument("--backend", choices=("pp", "gluon", "hk"), required=True)
     p.add_argument(
         "--queries", type=int, nargs="+", default=[1, 512, 2048, 8192, 16384]
     )
@@ -187,7 +187,7 @@ def main():
         p.error("A gfx950 GPU is required")
     if min(args.queries) < 1 or args.rounds < 1:
         p.error("Use positive query counts and rounds")
-    os.environ["AITER_SPARSE_MLA_PP8"] = "1" if args.backend == "pp8" else "0"
+    os.environ["AITER_SPARSE_MLA_PP"] = "1" if args.backend == "pp" else "0"
     torch.set_num_threads(1)
     eviction = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
     results = []
@@ -196,7 +196,7 @@ def main():
         kv = make_pool(slots)
         for mode in args.modes:
             for queries in args.queries:
-                if args.backend == "pp8" and queries < 512:
+                if args.backend == "pp" and queries < 512:
                     continue
                 for seed in args.seeds:
                     masked = mode == "masked"
