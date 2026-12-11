@@ -414,20 +414,26 @@ KV_VEC_ELEMS = 16
 KV_MAX_PAGE_ELEMS = 2**31
 
 
+def paged_kv_span(kv_strides, num_kv_heads, head_dim, block_n):
+    """Elements from a page's base to the end of its last kv head's block_n x head_dim tile."""
+    _, token, head = kv_strides
+    return (num_kv_heads - 1) * head + (block_n - 1) * token + head_dim
+
+
 def paged_kv_strides_error(kv_strides, num_kv_heads, head_dim, block_n):
     """Why linear paged K/V (page, token, head) element strides are not addressable, or None.
 
     The partial-tile bound is page-relative, so the last head's block_n x head_dim tile must end
     inside its page. The builder raises with the reason; the router declines.
     """
-    page, token, head = kv_strides
+    page, token, _ = kv_strides
     if any(s <= 0 or s % KV_VEC_ELEMS for s in kv_strides):
         return (
             f"strides must be positive multiples of the {KV_VEC_ELEMS}-element vector"
         )
     if token < head_dim:
         return f"a token stride below head_dim {head_dim} overlaps tokens"
-    if (num_kv_heads - 1) * head + (block_n - 1) * token + head_dim > page:
+    if paged_kv_span(kv_strides, num_kv_heads, head_dim, block_n) > page:
         return f"the last kv head's {block_n}-token tile ends past the page stride"
     if page >= KV_MAX_PAGE_ELEMS:
         return f"the page stride reaches {KV_MAX_PAGE_ELEMS} elements"

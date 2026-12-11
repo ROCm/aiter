@@ -36,6 +36,7 @@ from .kernels.fmha_gfx950.flash_attn_fp8_gfx950 import (
 from .kernels.fmha_gfx950.pipeline import (
     BN64_BLOCK_M,
     bn64_num_workgroups,
+    paged_kv_span,
     paged_kv_strides_error,
 )
 
@@ -562,9 +563,8 @@ def _page_view(t, kv_strides):
     t = _as_i8(t)
     if kv_strides is None:
         return t.reshape(t.shape[0], -1)
-    page, token, head = kv_strides
-    span = (t.shape[2] - 1) * head + (_PAGE_SIZE - 1) * token + t.shape[3]
-    return t.as_strided((t.shape[0], span), (page, 1))
+    span = paged_kv_span(kv_strides, t.shape[2], t.shape[3], _PAGE_SIZE)
+    return t.as_strided((t.shape[0], span), (kv_strides[0], 1))
 
 
 def _dispatch_mode_ok(window_size, block_table, skip_reduce) -> bool:
