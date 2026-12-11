@@ -1376,6 +1376,104 @@ def test_mha_v4_rejects_unsupported_contracts():
         )
 
 
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 validation")
+@parametrize(
+    ("batch", "kv_splits"),
+    [
+        param(9, 1, id="output_past_4gib"),
+        param(1, 16, id="kv_split_partials_past_4gib"),
+    ],
+)
+def test_mha_v4_rejects_buffers_past_4gib(batch, kv_splits):
+    # 512 MiB of BF16 per batch: the ninth batch, or the ninth slice of one, starts at 4 GiB.
+    q = torch.empty((batch, 16384, 128, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.empty((batch, 16384, 8, 128), device="cuda", dtype=torch.bfloat16)
+    with expect_raises(RuntimeError, match="past the 4 GiB"):
+        mha_v4(q, k, k, *(AttentionFormat.BF16,) * 3, kv_splits=kv_splits)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 F8F6 kernel")
+def test_mha_v4_rejects_packed_v_tile_past_4gib():
+    # Batch 1's one token fits the logical view, but its 12288-byte packed tile ends past 4 GiB.
+    fp8 = native_fp8_format()
+    q = torch.zeros((2, 1, 1, 128), device="cuda", dtype=dtypes.fp8)
+    storage = torch.empty(1 << 32, device="cuda", dtype=torch.uint8)
+    v = storage.as_strided((2, 1, 1, 128), ((1 << 32) - 4096, 96, 12288, 1))
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    v_scale = torch.zeros(
+        2 * 512 + MHA_V4_MXFP6_FP6_P_V_SCALE_SLACK_BYTES,
+        device="cuda",
+        dtype=torch.uint8,
+    )[: 2 * 512].view(2, 1, 512)
+    out = torch.empty((2, 1, 1, 128), device="cuda", dtype=torch.bfloat16)
+    modes = scale_modes_for_formats(fp8, fp8, AttentionFormat.MXFP6)
+    with expect_raises(RuntimeError, match="V spans .* past the 4 GiB"):
+        torch.ops.aiter.mha_v4_fwd_launch(
+            q,
+            q,
+            v,
+            scale,
+            scale,
+            v_scale,
+            out,
+            int(fp8),
+            int(fp8),
+            int(AttentionFormat.MXFP6),
+            int(AttentionPack.V_FOR_FP6_P),
+            *(int(mode) for mode in modes),
+            128**-0.5,
+            None,
+            None,
+        )
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 per-tensor quantization")
+def test_mha_v4_fp8_quantization_indexes_past_2_31_elements():
+    # The maximum sits past element 2^31, where a 32-bit index would wrap onto the start.
+    value = torch.zeros((1 << 31) + 8192, device="cuda", dtype=torch.bfloat16)
+    value[5], value[-1] = -3.0, 100.0
+    expected_scale = value[-1:].float() / torch.finfo(dtypes.fp8).max
+
+    actual, scale = quantize_fp8(value)
+
+    # A wrapped index misses the 100 and gives 3 / max.
+    torch.testing.assert_close(scale, expected_scale, rtol=1e-6, atol=0)
+    codes = actual.view(torch.uint8)
+    assert torch.count_nonzero(codes) == 2
+    for index in (5, -1):
+        expected = (value[index].float() * (1.0 / scale)).to(dtypes.fp8)
+        assert torch.equal(
+            actual[index].view(torch.uint8), expected.view(torch.uint8)[0]
+        )
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP6 V packing")
+def test_mha_v4_mxfp6_v_packing_past_2gib_matches_batches_packed_alone():
+    # 2.25 GiB of packed data: the second batch's tiles start past 2^31 bytes.
+    torch.manual_seed(31)
+    value = torch.empty((2, 98304, 128, 128), device="cuda", dtype=dtypes.fp8)
+    for batch in range(2):
+        value[batch] = torch.randn(
+            value.shape[1:], device="cuda", dtype=torch.bfloat16
+        ).to(dtypes.fp8)
+
+    data, scale = quantize_fp6_v_data_scale_triton(value)
+
+    assert torch.count_nonzero(data[-256:]) == 0
+    for batch in range(2):
+        alone_data, alone_scale = quantize_fp6_v_data_scale_triton(
+            value[batch : batch + 1]
+        )
+        data_bytes = alone_data.numel() - 256
+        assert torch.equal(
+            data[batch * data_bytes : (batch + 1) * data_bytes], alone_data[:-256]
+        )
+        scale_bytes = alone_scale.numel()
+        assert torch.equal(
+            scale[batch * scale_bytes : (batch + 1) * scale_bytes], alone_scale
+        )
+
+
 @skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 LSE")
 @parametrize(
     ("q_format", "v_format", "scale_modes"),
@@ -1570,10 +1668,17 @@ _KV_SPLIT_FORMATS = [
 
 
 def _patched_cu_count(cus):
+    real = torch.cuda.get_device_properties
+
+    class Props:
+        multi_processor_count = cus
+
+        # Inductor reads the rest (the name, the arch) when it compiles under the patch.
+        def __getattr__(self, name):
+            return getattr(real(), name)
+
     return patched_attr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device=None: type("Props", (), {"multi_processor_count": cus})(),
+        torch.cuda, "get_device_properties", lambda device=None: Props()
     )
 
 
@@ -1692,6 +1797,63 @@ def test_mha_v4_kv_splits_auto_shrinks_a_partial_last_round():
         assert mha_v4_kv_splits(1, 21891, 3, 21891, ragged=True) == 5
 
 
+def test_mha_v4_kv_splits_auto_runs_a_lone_tail_tile_apart():
+    """When the whole query tiles cover at least one round, auto runs the tail rows apart over key
+    ranges where the cost model prefers it; where the whole tiles leave room in their last round,
+    or past batch 1, it keeps mha_v4_kv_splits()'s split of the whole grid.
+    """
+
+    def ranges(batch, rows, heads, q_format=AttentionFormat.BF16):
+        return mha_v4_module._lone_tail_kv_splits(
+            batch, rows, heads, rows, None, False, q_format
+        )
+
+    with _patched_cu_count(256):
+        # 3 or 6 heads x 256 whole tiles fill 3 or 6 rounds; the 128-row tail would run another.
+        assert ranges(1, 65664, 3) == 76
+        assert ranges(1, 65664, 6) == 38
+        assert ranges(1, 65664, 3, AttentionFormat.FP8) == 76
+        # 300 whole-tile work-groups leave room in their second round: the grid's split wins.
+        assert ranges(1, 25728, 3) == 1
+        # Fewer whole-tile work-groups than CUs, no tail, a batch.
+        assert ranges(1, 16416, 3) == 1
+        assert ranges(1, 65536, 3) == 1
+        assert ranges(2, 65664, 3) == 1
+
+
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 LSE")
+@parametrize("formats", _KV_SPLIT_FORMATS)
+def test_mha_v4_kv_splits_auto_lone_tail_matches_the_unsplit_call(formats):
+    """On 4 CUs (patched), 4 whole tiles fill a round and the 32-row tail runs apart over 4 key
+    ranges, eager and compiled alike and as accurate as one launch. Asked for the LSE, auto keeps
+    the split of the whole grid.
+    """
+    torch.manual_seed(48)
+    q = torch.randn((1, 1056, 1, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 4096, 1, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    scores = torch.einsum("bshd,bthd->bhst", q.float(), k.float()) * 128**-0.5
+    reference = torch.einsum("bhst,bthd->bshd", torch.softmax(scores, -1), v.float())
+
+    def error(out):
+        return ((out.float() - reference).norm() / reference.norm()).item()
+
+    with _patched_cu_count(4):
+        auto = mha_v4_module._auto_kv_splits(q, k, formats[0], formats[2], False)
+        assert auto == -4, auto
+        assert mha_v4_module._auto_kv_splits(q, k, formats[0], formats[2], True) > 0
+        unsplit = mha_v4(q, k, v, *formats, kv_splits=1)
+        eager = mha_v4(q, k, v, *formats, kv_splits="auto")
+        torch._dynamo.reset()
+        compiled = torch.compile(mha_v4, fullgraph=True)(
+            q, k, v, *formats, kv_splits="auto"
+        )
+        torch.cuda.synchronize()
+
+    assert torch.equal(eager, compiled)
+    assert error(eager) < error(unsplit) * 1.1 + 1e-3, (error(eager), error(unsplit))
+
+
 @parametrize(
     "batch,key_length,splits",
     [(1, 1024, 4), (1, 1001, 3), (2, 1024, 4), (2, 1001, 3)],
@@ -1739,7 +1901,9 @@ def test_mha_v4_kv_splits_follow_the_lse_gate():
         )
 
         assert (
-            mha_v4_module._resolve_kv_splits("auto", recipe, *bf16, q, q, False, False)
+            mha_v4_module._resolve_kv_splits(
+                "auto", recipe, *bf16, q, q, False, False, False
+            )
             == 1
         )
         with expect_raises(NotImplementedError, match="not implemented on gfx000"):
@@ -2678,6 +2842,62 @@ def test_mha_v4_hd256_gqa_matches_repeated_kv(recipe):
     torch.cuda.synchronize()
 
     assert torch.equal(gqa, mha)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
+@parametrize("recipe", ["bf16", "mxfp4", "mxfp6", "mxfp8"])
+def test_mha_v4_hd256_addresses_batches_past_4gib(recipe):
+    # 1 GiB of output (and BF16 Q) per batch: batch 4 starts at 4 GiB. Shared K/V keep the
+    # batch-wide K mean and V scale those of one batch.
+    torch.manual_seed(54)
+    batch = 5
+    q = torch.randn((batch, 16384, 128, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 256, 8, 256), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    if recipe == "bf16":
+        formats, scale_modes = (AttentionFormat.BF16,) * 3, {}
+    else:
+        formats, scale_modes = _mx_recipe_args(recipe)
+
+    out = mha_v4(
+        q, k.repeat(batch, 1, 1, 1), v.repeat(batch, 1, 1, 1), *formats, **scale_modes
+    )
+    assert out.nbytes > 2**32
+    for b in (0, batch - 1):
+        alone = mha_v4(q[b : b + 1], k, v, *formats, **scale_modes).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
+@parametrize(
+    "recipe, sequence_k",
+    [("bf16", 1 << 18), ("mxfp4", 1 << 20), ("mxfp6", 3 << 18), ("mxfp8", 1 << 19)],
+)
+def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k):
+    # At least 1 GiB of packed K and of packed V per batch: batch 4 starts past 4 GiB in both.
+    # Each batch's V holds the same largest value, so MXFP8's per-tensor V scale is that of
+    # one batch; the K mean is per batch already.
+    torch.manual_seed(55)
+    batch, heads = 5, 8
+    q = torch.randn((batch, 256, heads, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(
+        (batch, sequence_k, heads, 256), device="cuda", dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    v[:, 0, 0, 0] = 16.0
+    if recipe == "bf16":
+        formats, scale_modes = (AttentionFormat.BF16,) * 3, {}
+    else:
+        formats, scale_modes = _mx_recipe_args(recipe)
+
+    out = mha_v4(q, k, v, *formats, **scale_modes)
+    for b in (0, batch - 1):
+        alone = mha_v4(
+            q[b : b + 1], k[b : b + 1], v[b : b + 1], *formats, **scale_modes
+        ).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
 
 
 # The hd256 BF16 row's own paths: dense-short (under two KV tiles), a single key, a partial
