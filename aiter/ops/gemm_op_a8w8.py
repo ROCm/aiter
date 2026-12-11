@@ -1062,11 +1062,12 @@ def gemm_a8w8_bpreshuffle(
     return _gemm_a8w8_bpreshuffle_into(XQ, WQ, x_scale, w_scale, Y)
 
 
-def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
-    """The tuned row _gemm_a8w8_bpreshuffle_into dispatches on, or None."""
-    m, n, k, w_k = XQ.shape[0], WQ.shape[0], XQ.shape[-1], WQ.shape[-1]
-    is_int8 = XQ.dtype == dtypes.i8
-    q_dtype = dtypes.i8 if is_int8 else dtypes.fp8
+def _bpreshuffle_config(
+    m: int, n: int, k: int, w_k: int, q_dtype: torch.dtype
+) -> dict | None:
+    """The tuned row a bpreshuffle GEMM of this shape dispatches on, or None:
+    the one lookup behind `_bpreshuffle_kernel` and `_splitk_deferrable`."""
+    is_int8 = q_dtype == dtypes.i8
     # INT8 kernel names encode the physical K specialization, so padded
     # weights must resolve against the effective launch K. Preserve the
     # historical logical-first lookup for FP8.
@@ -1106,32 +1107,11 @@ def _bpreshuffle_kernel(
     ``row`` is the tuned row, or None. The custom op and its eager fast path
     both route through here, so they pick the same kernel.
     """
-    is_int8 = q_dtype == dtypes.i8
-    # INT8 kernel names encode the physical K specialization, so padded
-    # weights must resolve against the effective launch K. Preserve the
-    # historical logical-first lookup for FP8.
-    lookup_k = w_k if is_int8 else k
-    config = get_GEMM_config_with_quant_type(
-        m,
-        n,
-        lookup_k,
-        q_dtype,
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE,
-    )
-    if not is_int8 and config is None and w_k > k:
-        config = get_GEMM_config_with_quant_type(
-            m,
-            n,
-            w_k,
-            q_dtype,
-            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE,
-        )
-    if is_int8 and config is not None and not _int8_row_runs_on_flydsl(config, m, w_k):
-        config = None
+    config = _bpreshuffle_config(m, n, k, w_k, q_dtype)
     if config is not None and config["libtype"] in ("ck", "cktile", "flydsl"):
         return config, None
 
-    if is_int8:
+    if q_dtype == dtypes.i8:
         from .flydsl.gemm_a8w8_bpreshuffle_4wave import (
             default_4wave_kernel_name,
         )
@@ -1380,7 +1360,8 @@ def _splitk_deferrable(XQ: Tensor, WQ: Tensor, dtype, max_m: int):
         or WQ.shape[1] != XQ.shape[1]
     ):
         return None
-    config = _bpreshuffle_config(XQ, WQ)
+    m, k = XQ.shape
+    config = _bpreshuffle_config(m, WQ.shape[0], k, k, dtypes.fp8)
     # _gemm_a8w8_bpreshuffle_into hands a flydsl row to gemm_a8w8_bpreshuffle_flydsl,
     # which runs run_gemm_a8w8_bpreshuffle_gfx1250 on gfx1250.
     if (
