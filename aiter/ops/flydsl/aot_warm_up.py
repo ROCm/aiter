@@ -984,11 +984,14 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
             changed = deps_changed(json.loads(recorded))
         except (ValueError, AttributeError, TypeError):  # no record of ours
             changed = None
-        if changed is not None:
-            # Not a failure of what is there now: run it. (The file stays:
-            # it is another aiter's or environment's while two share the
-            # directory, and the next failure, or stamp, of this one
-            # replaces it.)
+        # Not a failure of what is there now: run it. (The file stays: it is
+        # another aiter's or environment's while two share the directory,
+        # and the next failure, or stamp, of this one replaces it.) Another
+        # environment's failure, though, is run again only while the tries
+        # of the file (both environments') last: two deployments that both
+        # fail would otherwise replay at every process start, each taking
+        # the other's failure for a stale one.
+        if changed is not None and (changed[0] != "env" or _tries(failed) < _MAX_TRIES):
             logger.info(f"FlyDSL AOT warm-up: {failed.name} is stale ({changed[1]})")
             return None
     retry, tries = env_number(_RETRY_ENV, _DEFAULT_RETRY, minimum=0), _tries(failed)

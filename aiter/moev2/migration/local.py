@@ -451,7 +451,11 @@ class LocalDispatch:
         resolution, problem = dispatched
         if stage2 is not None:
             if resolution.metadata.run_1stage:
-                raise RuntimeError("_stage2_override requires a two-stage MoE config")
+                from aiter.utility.unsupported import UnsupportedRuntime
+
+                raise UnsupportedRuntime(
+                    "_stage2_override requires a two-stage MoE config"
+                )
             if c.quant_type != QuantType.per_1x32:
                 raise NotImplementedError("a replaced stage 2 needs per_1x32")
             resolution = replace(resolution, plan=with_stage2(resolution.plan, stage2))

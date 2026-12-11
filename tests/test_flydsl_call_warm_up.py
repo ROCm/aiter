@@ -1481,6 +1481,22 @@ def test_another_environment_s_table_and_failure_are_left_to_it(
     monkeypatch.delenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND")
     assert warm(None, other) == aot_warm_up.WARMED_UP
     assert len(replay_env.commands) == 5
+    # Two environments that both fail: another environment's failure is run
+    # again only while the tries of the file last, not at every start.
+    third = _sig(**_call(4, limit=5.0))
+    replay_env.returncode = 1
+    ran = []
+    for bound in ("16", None, "16", None, "16"):
+        if bound is None:
+            monkeypatch.delenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", raising=False)
+        else:
+            monkeypatch.setenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", bound)
+        before = len(replay_env.commands)
+        assert warm(None, third) == aot_warm_up.FAILED
+        ran.append(len(replay_env.commands) - before)
+    replay_env.returncode = 0
+    monkeypatch.delenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", raising=False)
+    assert ran == [1, 1, 1, 0, 0]
 
 
 def test_what_a_replay_depended_on_is_what_it_imported_and_read(monkeypatch, tmp_path):
