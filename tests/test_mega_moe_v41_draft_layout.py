@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""DeepSeek-V4.1-Flash DSpark draft MoE (128 experts, topk 3): BF16 return on every route, and its EP8 / EP4 / EP2
-layouts (16 / 32 / 64 experts a rank) on the fused routes -- no GPU needed.
+"""DeepSeek-V4.1-Flash DSpark draft MoE (128 experts, topk 3): BF16 return on every route, and its EP8 / EP4 / EP2 /
+EP1 layouts (16 / 32 / 64 / 128 experts a rank) on the fused routes -- no GPU needed.
 
 Calls up to 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR) take the small-input route, larger ones the large-input
 route, whose configs send BF16 rows (large_m_bf16_wire). Every route returns BF16 rows (BF16_RETURN_LAYOUTS): the
 small-input configs are the 48-expert EP8 tune with a BF16 GEMM2 return on every rank, and the staged route's
-p2p_quant "auto" resolves to "none" at every capacity. One rank (128 experts) is not an expert-parallel layout: no
-fused route; its staged route returns BF16 rows the same way. The target-model layouts keep their returns. The multi-GPU check (8
-ranks: the BF16 return of the configs, and the 1024-row small-input runtime on a hot-expert route against the fp32
+p2p_quant "auto" resolves to "none" at every capacity. The target-model layouts keep their returns. The multi-GPU
+check (8 ranks: the BF16 return of the configs, and the 1024-row small-input runtime on a hot-expert route against the fp32
 reference, no rank sending FP8 rows) is op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci.
 """
 
@@ -64,7 +63,7 @@ DRAFT_EP4 = dict(DRAFT, world_size=4)
 DRAFT_EP4_SHAPE = dict(DRAFT_SHAPE, world_size=4, experts_per_rank=32)
 DRAFT_EP2 = dict(DRAFT, world_size=2)
 DRAFT_EP2_SHAPE = dict(DRAFT_SHAPE, world_size=2, experts_per_rank=64)
-# The draft MoE on one rank: staged route only.
+# The draft MoE on one rank (128 experts): the EP4 target tune, as on 4 and 2 ranks.
 DRAFT_EP1 = dict(DRAFT, world_size=1)
 DRAFT_EP1_SHAPE = dict(DRAFT_SHAPE, world_size=1, experts_per_rank=128)
 # The target model (384 experts) on 8, 4 and 2 ranks, V4-Pro, and V4.1-Flash EP8 with EPLB redundant experts.
@@ -109,22 +108,24 @@ def _without_ep8_table():
 
 
 def test_layout_gate():
-    for draft in (DRAFT, DRAFT_EP4, DRAFT_EP2):
+    for draft in (DRAFT, DRAFT_EP4, DRAFT_EP2, DRAFT_EP1):
         assert fused_layout_supported(**draft)
         for field, value in (
             ("experts", 136),
             ("topk", 4),
-            ("world_size", 1),
+            ("world_size", 16),
             ("model_dim", 7168),
         ):
             assert not fused_layout_supported(**{**draft, field: value}), field
 
 
 @pytest.mark.parametrize(
-    "shape", (DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE), ids=("ep4", "ep2")
+    "shape",
+    (DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE, DRAFT_EP1_SHAPE),
+    ids=("ep4", "ep2", "ep1"),
 )
-def test_ep4_ep2_drafts_take_the_ep4_tune(shape):
-    """The EP4 and EP2 draft layouts: the EP4 target tune with BF16 rows, the 1024 bucket the 512 bucket's; the
+def test_ep4_ep2_ep1_drafts_take_the_ep4_tune(shape):
+    """The EP4, EP2 and EP1 draft layouts: the EP4 target tune with BF16 rows, the 1024 bucket the 512 bucket's; the
     large-input capacities past 1024 rows."""
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512, 1024):
@@ -146,7 +147,7 @@ def test_ep4_ep2_drafts_take_the_ep4_tune(shape):
 def test_large_m_capacities_send_bf16_rows():
     """The large-input capacities past the 1024-token small-input one; every config of the layout, large-input ones
     included (large_m_bf16_wire), sends BF16 rows."""
-    for shape in (DRAFT_SHAPE, DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE):
+    for shape in (DRAFT_SHAPE, DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE, DRAFT_EP1_SHAPE):
         for mtpr in LARGE_M_MTPRS:
             large = mtpr > DRAFT_SMALL_MAX
             assert large_m_layout_mtpr(mtpr, **shape) == large
@@ -179,9 +180,10 @@ def test_ep2_draft_orders_rows_from_3072_tokens():
 
 def test_small_m_max_mtpr():
     """The draft layout's small-input route reaches 1024 rows a rank; every other layout keeps SMALL_M_MAX_MTPR."""
-    assert small_m_max_mtpr(**DRAFT_SHAPE) == DRAFT_SMALL_MAX == 1024
-    assert default_small_m_mtprs(**DRAFT_SHAPE) == (256, 512, 1024)
-    for shape in [s for s in TARGET_SHAPES if s] + [DRAFT_EP1_SHAPE]:
+    for shape in (DRAFT_SHAPE, DRAFT_EP1_SHAPE):
+        assert small_m_max_mtpr(**shape) == DRAFT_SMALL_MAX == 1024
+        assert default_small_m_mtprs(**shape) == (256, 512, 1024)
+    for shape in [s for s in TARGET_SHAPES if s]:
         assert small_m_max_mtpr(**shape) == SMALL_M_MAX_MTPR, shape
         assert default_small_m_mtprs(**shape) == (256, 512), shape
     assert small_m_max_mtpr(8, 48, 7168, 3072) == SMALL_M_MAX_MTPR
@@ -204,8 +206,9 @@ def test_instance_small_m_mtprs():
     assert cfg.instance_small_m_mtprs(None, False, **DRAFT_SHAPE) == ()
     assert cfg.instance_small_m_mtprs([256], True, *draft) == (256,)
     assert cfg.instance_small_m_mtprs((), True, *draft) == ()
-    for shape in [s for s in TARGET_SHAPES if s] + [DRAFT_EP1_SHAPE]:
+    for shape in [s for s in TARGET_SHAPES if s]:
         assert cfg.instance_small_m_mtprs(None, True, **shape) == (256, 512), shape
+    assert cfg.instance_small_m_mtprs(None, True, **DRAFT_EP1_SHAPE) == (256, 512, 1024)
 
 
 @pytest.mark.parametrize("mtpr", [b for b in TOKEN_BUCKETS if b >= 16])
@@ -340,15 +343,26 @@ def test_other_layouts_keep_their_returns(mtpr):
             )
 
 
-def test_one_rank_has_no_fused_route():
-    """One rank is not an expert-parallel layout: a routed instance builds no fused route, so a call with max_tokens
-    is refused (MegaMoEV2._route) and max_tokens=None runs staged."""
-    assert not fused_layout_supported(**DRAFT_EP1)
-    for mtpr in (256, 512, 16384):
-        plan = cfg.instance_bundle_plan(mtpr, **DRAFT_EP1)
-        assert plan.small_m_mtprs == () and not plan.large_m
-        assert plan.route_for(min(10, mtpr))[0] == ROUTE_STAGED
-        assert "one EP rank" in cfg.unfused_reason(plan)
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_one_rank_takes_the_fused_routes(quant):
+    """The one-rank draft (128 experts on the rank): a routed instance builds the small-input runtimes up to 1024 rows
+    and the large-input kernel at its larger capacities, so every call with max_tokens takes a fused route.
+    """
+    draft = dict(DRAFT_EP1, quant=quant)
+    assert fused_layout_supported(**draft)
+    for mtpr in (256, 512, 1024, *LARGE_M_MTPRS):
+        plan = cfg.instance_bundle_plan(mtpr, **draft)
+        assert plan.small_m_mtprs == cfg.small_m_mtprs_for(
+            mtpr, (256, 512, 1024), max_mtpr=DRAFT_SMALL_MAX
+        ), mtpr
+        assert plan.large_m == (mtpr > DRAFT_SMALL_MAX), mtpr
+        for max_tokens in sorted({0, 1, 255, 256, 513, 1024, 1025, mtpr}):
+            if max_tokens <= mtpr:
+                route, _ = plan.route_for(max_tokens)
+                expect = (
+                    ROUTE_SMALL_M if max_tokens <= DRAFT_SMALL_MAX else ROUTE_LARGE_M
+                )
+                assert route == expect, (mtpr, max_tokens)
 
 
 @pytest.mark.parametrize(
@@ -393,7 +407,6 @@ def test_direct_fixed_slot(mtpr):
         _use_direct_fixed_slot,
     )
 
-    for world, epr in ((8, 16), (4, 32), (2, 64), (8, 48)):
+    for world, epr in ((8, 16), (4, 32), (2, 64), (1, 128), (8, 48)):
         assert _use_direct_fixed_slot(world, epr, mtpr, world * mtpr, 32), world
     assert not _use_direct_fixed_slot(8, 17, mtpr, 8 * mtpr, 32)
-    assert not _use_direct_fixed_slot(1, 128, mtpr, mtpr, 32)
