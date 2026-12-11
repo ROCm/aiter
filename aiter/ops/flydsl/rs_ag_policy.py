@@ -133,14 +133,18 @@ class RsAgPolicy:
 # ===============
 
 
-def _quantized(world_size: int, level: str, lo: int) -> RsAgPolicy:
+def _quantized(
+    world_size: int, level: str, lo: int, ag_lo: int | None = None
+) -> RsAgPolicy:
+    """Both ops serve from *lo*, the all-gather from *ag_lo* if it differs."""
+    ag_lo = lo if ag_lo is None else ag_lo
     return RsAgPolicy(
         arch="gfx950",
         link="xgmi",
         world_size=world_size,
         level=level,
         rs=Window(lo, None),
-        ag=Window(lo, None),
+        ag=Window(ag_lo, None),
     )
 
 
@@ -160,11 +164,10 @@ RS_AG_POLICIES: tuple[RsAgPolicy, ...] = (
     _quantized(4, "INT8", 2 * MiB),
     _quantized(4, "INT6", 2 * MiB),
     _quantized(4, "INT4", 2 * MiB),
-    # Placeholder until measured.
     _exact(8),
-    _quantized(8, "INT8", 2 * MiB),
-    _quantized(8, "INT6", 2 * MiB),
-    _quantized(8, "INT4", 2 * MiB),
+    _quantized(8, "INT8", 4 * MiB, ag_lo=1 * MiB),
+    _quantized(8, "INT6", 4 * MiB, ag_lo=1 * MiB),
+    _quantized(8, "INT4", 4 * MiB, ag_lo=1 * MiB),
 )
 
 
