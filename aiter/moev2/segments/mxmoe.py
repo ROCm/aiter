@@ -2,7 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """FlyDSL MXFP4 kernels (`flydsl_mxmoe_g{1,2}_*`): the stage wrappers, their
 `MOEMetadata`, and the inline-sort checks; aiter/fused_moe.py imports them from here.
-The segments that run these kernels (`mxmoe.gemm1`, `mxmoe.gemm2`) are in `mxfp4.py`.
+The segments that run these kernels (`mxmoe.gemm1`, `mxmoe.gemm1_raw`, `mxmoe.gemm2`)
+are in `mxfp4.py`.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 This module is shared with the legacy MoE path (re-exported from aiter.fused_moe, run
@@ -214,6 +215,9 @@ def _mxfp4_a4w4_stage1(
     k_wave=1,
     prefetch_hidden=False,
     prequantized=False,
+    topk_weights=None,
+    sorted_weights=None,
+    moe_buf=None,
 ):
     if a_dtype == "fp8" and not inline_quant:
         if a_scale is None:
@@ -299,7 +303,8 @@ def _mxfp4_a4w4_stage1(
 
     from aiter.ops.flydsl.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
 
-    _xcd1 = _parse_mxfp4_g1_kname(kernelName1).get("xcd_swizzle", 0)
+    _p1 = _parse_mxfp4_g1_kname(kernelName1)
+    _xcd1 = _p1.get("xcd_swizzle", 0)
     flydsl_mxfp4_gemm1(
         a_quant=a_quant,
         a_scale_sorted_shuffled=a_scale_sorted_shuffled,
@@ -334,6 +339,11 @@ def _mxfp4_a4w4_stage1(
         bias=bias1,
         num_waves=num_waves,
         k_wave=k_wave,
+        bf16_act_quant=_p1["bf16_act_quant"],
+        topk_weights=topk_weights,
+        sorted_token_ids=sorted_token_ids,
+        sorted_weights=sorted_weights,
+        moe_buf=moe_buf,
     )
     return inter_sorted_quant, inter_sorted_shuffled_scale
 
@@ -365,6 +375,7 @@ def _mxfp4_a4w4_stage2(
     cshuffle=False,
     inter_real=None,  # w2.inter_real (unpadded inter for non-256-aligned shards)
     use_valid_token_count=False,
+    mxfp4_intermediate=None,
 ):
     _xcd2 = _parse_mxfp4_g2_kname(kernelName2).get("xcd_swizzle", 0)
     if atomic:
@@ -374,7 +385,9 @@ def _mxfp4_a4w4_stage2(
             BM == 128 and D_HIDDEN == 7168 and D_INTER == 512 and NE in (257, 385)
         )
 
-        if _mx_shape_ok and _mxfp4_intermediate_enabled():
+        if mxfp4_intermediate is None:
+            mxfp4_intermediate = _mxfp4_intermediate_enabled()
+        if _mx_shape_ok and mxfp4_intermediate:
             flat_out_q = torch.empty(
                 (max_sorted, D_HIDDEN // 2), dtype=torch.uint8, device=device
             )
@@ -502,8 +515,12 @@ def _mxfp4_a4w4_stage1_fw(
     situ_beta=1.0,
     situ_linear_beta=1.0,
     native_scale_layout: bool | None = None,
+    topk_weights=None,
+    sorted_weights_out=None,
     **_kwargs,
 ):
+    """``topk_weights``: the routes are not sorted (see ``unsorted_routes``);
+    GEMM1 fills the sort outputs, the weights into ``sorted_weights_out``."""
     device = hidden_states.device
     p1 = _parse_mxfp4_g1_kname(kernelName1)
     runtime_situ_beta = float(situ_beta)
@@ -585,6 +602,9 @@ def _mxfp4_a4w4_stage1_fw(
         k_wave=p1.get("k_wave", 1),
         prefetch_hidden=p1.get("prefetch_hidden", False),
         prequantized=prequantized,
+        topk_weights=topk_weights,
+        sorted_weights=sorted_weights_out,
+        moe_buf=moe_buf,
     )
     return inter_sorted_quant, inter_sorted_scale
 
@@ -611,10 +631,14 @@ def _mxfp4_a4w4_stage2_fw(
     scatter_intermediate=None,
     expert_mask=None,
     topk_ids=None,
+    stage2_fp8=None,
+    mxfp4_intermediate=None,
     **_kwargs,
 ):
-    """``scatter_intermediate``: see ``_flydsl_v2_stage2_wrapper``. The native
-    MXMOE GEMM2 ignores it and returns the complete ``moe_out``."""
+    """``scatter_intermediate``, ``stage2_fp8``, ``mxfp4_intermediate``: see
+    ``_flydsl_v2_stage2_wrapper``. The native MXMOE GEMM2 ignores
+    ``scatter_intermediate`` and ``stage2_fp8`` and returns the complete
+    ``moe_out``."""
     if scatter_intermediate is not None:
         scatter_intermediate.clear()  # no items of an earlier call
 
@@ -669,6 +693,8 @@ def _mxfp4_a4w4_stage2_fw(
             reverse_sorted=reverse_sorted,
             use_valid_token_count=use_valid_token_count,
             scatter_intermediate=scatter_intermediate,
+            stage2_fp8=stage2_fp8,
+            mxfp4_intermediate=mxfp4_intermediate,
         )
     if bias2 is not None:
         raise ValueError(f"MXMOE GEMM2 {kernelName2!r} does not support bias")
@@ -698,6 +724,7 @@ def _mxfp4_a4w4_stage2_fw(
         cshuffle=cfg["cshuffle"],
         inter_real=inter_real,
         use_valid_token_count=use_valid_token_count,
+        mxfp4_intermediate=mxfp4_intermediate,
     )
 
     if out is not moe_out:
