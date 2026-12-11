@@ -40,8 +40,7 @@ WORLD = 8
 SEED = 123
 
 # name: (instance, tokens (one count, or one per rank), variant, options). Variants:
-# "forward", "prequant" (`forward_prequant` of the instance's own quant), "graph"
-# (captured, poisoned, replayed), "engine" (tokens: the steps' counts), "memory" (an
+# "forward", "graph" (captured, poisoned, replayed), "engine" (tokens: the steps' counts), "memory" (an
 # engine's memory() against what its prepare allocated; options: the template's
 # arguments, "capacity" its max_tokens_per_rank), "disagree" (rank 1's template differs:
 # every rank's prepare() raises PlanDisagreement before any instance is built),
@@ -85,7 +84,6 @@ CASES = {
     "fixed M=33 masked tail": ("fixed", 33, "forward", {"mask": 5}),
     "fixed M=33 full output": ("fixed", 33, "forward", {"full": True}),
     "fixed M=33 side stream": ("fixed", 33, "forward", {"stream": True}),
-    "fixed M=33 prequant": ("fixed", 33, "prequant", {}),
     "fixed M=16 graph": ("fixed", 16, "graph", {}),
     "fixed M=129 too many tokens": ("fixed", 129, "forward", {"error": "tokens"}),
     "fixed M=8 fp32 tokens": ("fixed", 8, "forward", {"error": "dtype"}),
@@ -95,7 +93,6 @@ CASES = {
     "compact uneven, a zero-token rank": ("compact", UNEVEN_COMPACT, "forward", {}),
     "compact M=300 masked tail": ("compact", 300, "forward", {"mask": 7}),
     "compact M=300 side stream": ("compact", 300, "forward", {"stream": True}),
-    "compact M=300 prequant": ("compact", 300, "prequant", {}),
     "compact M=256 graph": ("compact", 256, "graph", {}),
     "shared M=100": ("shared", 100, "forward", {}),
     "routed M=7 staged (no max_tokens)": ("routed", 7, "forward", {}),
@@ -117,13 +114,6 @@ CASES = {
         600,
         "forward",
         {"max": 1024, "full": True, "stream": True},
-    ),
-    "routed M=600 large prequant": ("routed", 600, "prequant", {"max": 600}),
-    "routed M=100 prequant (large for a small max_tokens)": (
-        "routed",
-        100,
-        "prequant",
-        {"max": 100},
     ),
     "routed M=100 small graph": ("routed", 100, "graph", {"max": 128}),
     "routed M=700 large graph": ("routed", 700, "graph", {"max": 1024}),
@@ -263,7 +253,7 @@ class _Recorder:
 
 
 _LAUNCHERS = ("_s1_mega", "_s1_mega_bundle", "_s1_prepare", "_g2_run", "_g2_pair_run")
-_RUNTIME_CALLS = ("forward", "forward_prequant", "shared_in_ready")
+_RUNTIME_CALLS = ("forward", "shared_in_ready")
 
 
 def _instrument(recorder, mega):
@@ -525,17 +515,9 @@ def _hook_case(session, name, instance, tokens, variant, opts):
     side = session.side_stream if opts.get("stream") else None
     if side is not None:
         kwargs["stream"] = side
-    if variant == "prequant":
-        x_q, scales = mega.quantize(x)
-        torch.cuda.synchronize()
 
-        def call():
-            return mega.forward_prequant(x_q, scales, weights, ids, **kwargs)
-
-    else:
-
-        def call():
-            return mega.forward(x, weights, ids, **kwargs)
+    def call():
+        return mega.forward(x, weights, ids, **kwargs)
 
     def fn():
         if side is not None:

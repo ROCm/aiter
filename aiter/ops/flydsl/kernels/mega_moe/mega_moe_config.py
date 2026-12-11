@@ -829,17 +829,15 @@ class MegaMoEBundlePlan:
     # A FUSED_ONLY_LAYOUTS plan with fused routes: route_for never returns the staged route.
     fused_only: bool = False
 
-    def route_for(self, max_tokens: int, *, small_m: bool = True) -> tuple[str, int]:
+    def route_for(self, max_tokens: int) -> tuple[str, int]:
         """(route, capacity) of a call whose largest EP rank has ``max_tokens`` rows.
 
         Every rank passes the same ``max_tokens``, so every rank takes the same
-        route. ``small_m=False`` excludes the small-input route. A fused_only plan
-        raises where no fused route takes the call (``small_m=False`` without the
-        large-input route).
+        route. A fused_only plan raises where no fused route takes the call.
         """
         if not 0 <= max_tokens <= self.mtpr:
             raise ValueError(f"max_tokens={max_tokens} must be in [0, {self.mtpr}]")
-        if small_m and (max_tokens <= self.small_m_max_tokens or not self.large_m):
+        if max_tokens <= self.small_m_max_tokens or not self.large_m:
             for capacity in self.small_m_mtprs:
                 if max_tokens <= capacity:
                     return ROUTE_SMALL_M, capacity
@@ -847,15 +845,13 @@ class MegaMoEBundlePlan:
             return ROUTE_LARGE_M, self.mtpr
         if self.fused_only:
             raise ValueError(
-                f"max_tokens={max_tokens}: no fused route of this plan takes the call (small-input "
-                f"{'route excluded' if not small_m else f'capacities {self.small_m_mtprs}'}, no large-input route), "
-                "and this layout takes no staged route (FUSED_ONLY_LAYOUTS)"
+                f"max_tokens={max_tokens}: no fused route of this plan takes the call (small-input capacities "
+                f"{self.small_m_mtprs}, no large-input route), and this layout takes no staged route "
+                "(FUSED_ONLY_LAYOUTS)"
             )
         return ROUTE_STAGED, self.mtpr
 
-    def route_for_call(
-        self, max_tokens: int | None, *, small_m: bool = True
-    ) -> tuple[str, int]:
+    def route_for_call(self, max_tokens: int | None) -> tuple[str, int]:
         """route_for of a call's ``max_tokens``. Without it (None) a call takes the staged route, except on a
         fused_only plan, which has none: there it is a call of the instance capacity, the bound every rank
         shares. MegaMoEV2._route and the moev2 template both route through this."""
@@ -863,7 +859,7 @@ class MegaMoEBundlePlan:
             if not self.fused_only:
                 return ROUTE_STAGED, self.mtpr
             max_tokens = self.mtpr
-        return self.route_for(max_tokens, small_m=small_m)
+        return self.route_for(max_tokens)
 
     def entry_for_tokens(self, tokens: int) -> MegaMoEBundleEntry:
         if tokens < 0 or tokens > self.mtpr:
@@ -880,17 +876,12 @@ class MegaMoEBundlePlan:
         )
 
 
-def unfused_reason(plan: MegaMoEBundlePlan, *, small_m: bool = True) -> str:
+def unfused_reason(plan: MegaMoEBundlePlan) -> str:
     """Why ``plan`` takes the staged route for a call with max_tokens (route_for), for the refusal's message."""
     if not plan.small_m_mtprs and not plan.large_m:
         return (
             "it builds no fused route: its layout is not one of FUSED_LAYOUTS (layouts without a tune are not "
             "fused), or it was built with routed=False or with small_m_mtprs=() below the LARGE_M_MTPRS capacities"
-        )
-    if not small_m:
-        return (
-            "forward_prequant takes the large-input route only (prequantized input has no small-input route), "
-            "which an instance below the LARGE_M_MTPRS capacities does not build"
         )
     return f"its small-input capacities {plan.small_m_mtprs} end below the call and it has no large-input route"
 
