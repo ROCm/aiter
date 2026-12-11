@@ -503,8 +503,8 @@ def _gemm_a16w16(
             inp_view = A.view(-1, A.size(-1))
             batched = True
         except RuntimeError:
-            if not bpreshuffle:
-                return _into(out, F.linear(A, B, bias))
+            if not bpreshuffle and out is None:
+                return F.linear(A, B, bias)
             inp_view = A.reshape(-1, A.size(-1))
             batched = True
     else:
@@ -564,7 +564,15 @@ def _gemm_a16w16(
     libtype = config["libtype"]
     solution_idx = config["solidx"]
     solfunc = solMap[libtype]
-    out_2d = None if out is None else out.view(-1, n)
+    out_2d = None
+    if out is not None:
+        try:
+            out_2d = out.view(m, n)
+        except RuntimeError:
+            if out.shape != (*A.shape[:-1], n):
+                raise
+            # A gap between batches prevents a flat view. Let the provider
+            # allocate its result and copy only the logical rows below.
     result = solfunc(
         inp_view,
         B,
@@ -587,6 +595,8 @@ def _gemm_a16w16(
         result = result.view(*A.shape[:-1], B.shape[0])
     if otype is not None and result.dtype != otype:
         result = result.to(otype)
+    if out is not None and out_2d is None:
+        result = out.copy_(result)
     save_shapes(
         m,
         n,
@@ -785,7 +795,13 @@ def asm_gemm(
     direct = out if out is None or out.is_contiguous() else None
     result = _result_buffer(direct, inp.shape[0], weights.shape[0], otype, inp.device)
     result = gemm_a16w16_asm(
-        inp, weights, result, bias, splitK, kernelName, bpreshuffle
+        inp,
+        weights,
+        result,
+        bias.contiguous() if bias is not None else None,
+        splitK,
+        kernelName,
+        bpreshuffle,
     )
     return out.copy_(result) if out is not None and direct is None else result
 
@@ -905,7 +921,7 @@ def opus_gemm(
         weights,
         Y,
         kid=int(solidx),
-        bias=bias,
+        bias=bias.contiguous() if bias is not None else None,
         split_k=splitK,
         family="a16w16",
     )

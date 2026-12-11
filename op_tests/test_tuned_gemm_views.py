@@ -96,3 +96,119 @@ def test_mi308x_compressor_strided_views(monkeypatch, provider, m, stride_k):
     for actual in (contiguous, out):
         assert (actual - ref).norm() / ref.norm() < 1e-4
     torch.testing.assert_close(out, contiguous, atol=0.015, rtol=1e-4)
+
+
+@pytest.mark.parametrize("provider", ["asm", "opus"])
+@pytest.mark.parametrize("gapped", [False, True])
+def test_batched_destination_and_stepped_bias(monkeypatch, provider, gapped):
+    n, k = 6, 8
+    x = torch.ones((2, 4, k), dtype=torch.bfloat16)
+    w = torch.ones((n, k), dtype=x.dtype)
+    bias = torch.arange(2 * n, dtype=x.dtype)[::2]
+    storage = torch.full((2, 5 if gapped else 4, n), -17, dtype=x.dtype)
+    out = storage[:, :4]
+    expected = x @ w.T + bias
+
+    def native(a, b, y, *args, **kwargs):
+        passed = args[0] if provider == "asm" else kwargs["bias"]
+        assert passed.is_contiguous()
+        y.copy_(a @ b.T + passed)
+        return y
+
+    monkeypatch.setattr(_arch, "_device_arch_and_cu", lambda device: ("gfx942", 80))
+    monkeypatch.setattr(
+        gemm, "get_GEMM_A16W16_config", lambda **kw: {"libtype": provider, "solidx": 1}
+    )
+    monkeypatch.setattr(gemm, "gemm_a16w16_asm", native)
+    monkeypatch.setattr(gemm, "_opus_launch", native)
+    result = gemm.tgemm.mm(x, w, bias=bias, out=out)
+    assert result is out and torch.equal(result, expected)
+    if gapped:
+        assert torch.all(storage[:, 4] == -17)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_gfx950_asm_minimax_views(monkeypatch, packed):
+    if not torch.cuda.is_available() or _arch._device_arch_and_cu(
+        torch.device("cuda", 0)
+    ) != ("gfx950", 256):
+        pytest.skip("gfx950 ASM configurations")
+    from aiter.ops.shuffle import shuffle_weight
+
+    device = torch.device("cuda", 0)
+    m, n, k = (48, 4096, 1536) if packed else (256, 1280, 5120)
+    generator = torch.Generator(device=device).manual_seed(9588)
+
+    def operand(shape):
+        return torch.randint(
+            -1, 2, shape, device=device, generator=generator
+        ).bfloat16()
+
+    x, w = operand((m, k)), operand((n, k))
+    if packed:
+        raw = shuffle_weight(w, layout=(16, 16))
+        storage = torch.full((n, k * 2), -17, device=device, dtype=w.dtype)
+        weight = storage[:, ::2]
+        weight.copy_(raw)
+        weight.is_shuffled = True
+        bias = None
+    else:
+        weight = w
+        bias = operand((2 * n,))[::2]
+    expected = x.float() @ w.float().T
+    if bias is not None:
+        expected += bias.float()
+    cfg = {
+        "libtype": "asm",
+        "solidx": 0 if packed else 8,
+        "splitK": 1 if packed else 4,
+        "kernelName": (
+            "_ZN5aiter42bf16gemm_fp32bf16_tn_32x64_bshuffle_splitkE"
+            if packed
+            else "_ZN5aiter39bf16gemm_fp32bf16_tn_96x64_splitk_cleanE"
+        ),
+    }
+
+    def select(**kwargs):
+        assert kwargs["bpreshuffle"] == packed
+        return cfg
+
+    monkeypatch.setattr(gemm, "get_GEMM_A16W16_config", select)
+    backing = torch.full((2, m // 2 + 1, n), -768, device=device, dtype=w.dtype)
+    out = backing[:, : m // 2]
+    result = gemm.tgemm.mm(x.view(2, m // 2, k), weight, bias=bias, out=out)
+    assert result is out
+    torch.testing.assert_close(out.reshape(m, n), expected.bfloat16(), rtol=0, atol=0)
+    assert torch.all(backing[:, -1] == -768)
+    if packed:
+        assert torch.all(storage[:, 1::2] == -17)
+
+
+def test_asm_keeps_shuffled_weight_bytes_in_order(monkeypatch):
+    from aiter.ops.shuffle import shuffle_weight
+
+    n, k = 32, 32
+    w = torch.arange(n * k).float().remainder(11).to(torch.bfloat16).view(n, k)
+    packed = shuffle_weight(w, layout=(16, 16))
+    storage = torch.full((n, k * 2), -17, dtype=w.dtype)
+    stepped = storage[:, ::2]
+    stepped.copy_(packed)
+    stepped.is_shuffled = True
+    x = torch.ones(2, k * 2, dtype=w.dtype)[:, ::2]
+    calls = []
+
+    def native(a, b, y, bias, split_k, name, shuffled):
+        assert shuffled and a.is_contiguous() and b.is_contiguous()
+        assert torch.equal(b, packed)
+        calls.append(shuffled)
+        y.copy_(a.float() @ w.float().T)
+        return y
+
+    monkeypatch.setattr(_arch, "_device_arch_and_cu", lambda device: ("gfx950", 256))
+    monkeypatch.setattr(
+        gemm, "get_GEMM_A16W16_config", lambda **kw: {"libtype": "asm", "solidx": 0}
+    )
+    monkeypatch.setattr(gemm, "gemm_a16w16_asm", native)
+    result = gemm.tgemm.mm(x, stepped, otype=torch.float32)
+    assert calls == [True] and torch.equal(result, x.float() @ w.float().T)
+    assert torch.all(storage[:, 1::2] == -17)
