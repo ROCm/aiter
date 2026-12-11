@@ -525,7 +525,13 @@ def test_segment_lifecycle(monkeypatch):
     created = stage2_rs.CommFusedStage2(configs, shape=shape)
     assert created.workspace_bytes() == MemoryNeed(symmetric=4096)
     ctx = engine_mod.EngineContext(SimpleNamespace(cpu_group=1), 0, 2, None, None)
-    made = []
+    made, gathered = [], []
+
+    def gather(out, mine, group):
+        gathered.append((mine, group))
+        out[:] = [mine] * len(out)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(
         host,
         "create_flydsl_comm_fused_runners",
@@ -534,6 +540,7 @@ def test_segment_lifecycle(monkeypatch):
     )
     created.check_context(ctx)
     created.prepare(ctx)
+    assert gathered == [(None, 1)]  # the ranks' plan file rows: none
     assert made == [
         {
             "tp_group": ctx.comm,
@@ -582,6 +589,11 @@ def test_an_aborted_set_is_not_built_again(monkeypatch):
         return SimpleNamespace(configs=configs, tp_group=kw["tp_group"])
 
     monkeypatch.setattr(host, "create_flydsl_comm_fused_runners", create)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda out, mine, group: out.__setitem__(slice(None), [mine] * len(out)),
+    )
     built = stage2_rs.CommFusedStage2(configs, shape=shape)
     built.prepare(ctx)
     not_built = stage2_rs.CommFusedStage2(configs, shape=shape)
@@ -800,3 +812,13 @@ def test_ragged_calls_need_only_a_runner_bucket(monkeypatch):
     eng = engine_mod.MoeEngine.create(uniform, max_tokens=4)
     eng.prepare()
     assert not eng.supports(3)
+
+
+def test_padded_and_tuned_runs_decline_before_the_reuse_wait(monkeypatch):
+    waits = []
+    monkeypatch.setattr(comm_fused.api, "op_call", lambda padded: {})
+    monkeypatch.setattr(comm_fused.a8w4.LOCAL, "resolve_call", lambda op: None)
+    monkeypatch.setattr(stage2_rs, "wait_for_reuse", waits.append)
+    assert comm_fused.run_padded(None, {}, "fused") is comm_fused.paths.DECLINED
+    assert comm_fused.run_tuned(None, {}, "fused", None) is comm_fused.paths.DECLINED
+    assert waits == []
