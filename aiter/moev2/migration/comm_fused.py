@@ -108,6 +108,8 @@ def claims(call) -> bool:
     return op is not None and a8w4.claims(op)
 
 
+# `_adopted`'s segments by `id` of the runner set, kept with the set so that a
+# reused id is not mistaken for it.
 _ADOPTED: dict = {}
 
 
