@@ -666,7 +666,7 @@ def compile_mxfp8_gemm_decsk(
         base), then stream the workgroup's row-major A into an LDS ring of R step slots: one copy
         = 8 whole 128-B rows; LDS position p of row r holds 16-B chunk (p & 4) | ((p ^ (r >> 1)) & 3),
         so a lane's chunks q and q + 4 sit 64 B apart (one read base + an immediate) and 8 rows x
-        one chunk hit distinct banks. Rows past M read row M - 1; their stores are dropped.
+        one chunk hit distinct banks. Rows past M read 0 (the row is in the bounds-checked voffset); their stores are dropped.
       - One s_barrier a K step: loaders pass it once step s has landed, MFMA waves once their
         reads of step s - 1 are issued; after it the loaders refill step s - 1's slot.
     Hand-off, no atomics into outputs: wave w of split kz cuts its RT NIW tiles into KS groups,
@@ -772,13 +772,15 @@ def compile_mxfp8_gemm_decsk(
                 lw_ = wave - NWM
                 p8, r8 = lane % 8, lane // 8
                 # lane: row r8 of an 8-row block, 16-B chunk (p & 4) | ((p ^ (r >> 1)) & 3) to LDS
-                # position p8; the block's row base and the step's K offset ride in soffset
+                # position p8. The row (block base included) rides in the voffset, which the
+                # buffer bounds check covers: rows past M read 0 (their stores are dropped).
+                # Only the step's K offset rides in soffset, which the check skips.
                 a_voff = (mb * BM + r8) * K + ((p8 & 4) | ((p8 ^ (r8 >> 1)) & 3)) * 16
 
                 def issue_step(s, l):
                     for j, (rt, h) in enumerate(A_BLOCKS):
                         if const_expr(j % NL == l):
-                            dma(dma16, a_view, a_voff, (rt * 16 + 8 * h) * K + (kstep0 + s) * 128,
+                            dma(dma16, a_view, a_voff + (rt * 16 + 8 * h) * K, (kstep0 + s) * 128,
                                 ring_i8, (s % R) * SLOT + rt * 2048 + h * 1024)  # fmt: skip
                     fx.rocdl.asyncmark()
 
