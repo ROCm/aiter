@@ -515,6 +515,31 @@ def _expand(launch):
     return dict(expanded)
 
 
+def _without_plan_settings(launch, call):
+    """A stage 2 `launch` without the stage 2 settings v2 passes it from the plan
+    (`mxfp4._flydsl_stage2_args`), which legacy's launch reads itself, and why one
+    differs from that reading, or None. Legacy's launch passes none."""
+    import functools
+
+    from aiter.moev2.shapes import get_inter_dim
+
+    def out_over_4gib():
+        _, model_dim, _ = get_inter_dim(call["w1"].shape, call["w2"].shape)
+        return call["topk_ids"].shape[0] * model_dim * 2 > 0xFFFFFFFF
+
+    legacy_reads = {
+        "force_reduce": lambda: os.environ.get("AITER_FLYDSL_FORCE_REDUCE") == "1",
+        "stage2_fp8": lambda: os.environ.get("AITER_FLYDSL_STAGE2_FP8") == "1",
+        "mxfp4_intermediate": lambda: os.environ.get("AITER_MXFP4_INTERMEDIATE") == "1",
+        "requires_reduce": out_over_4gib,
+    }
+    passed = {k: v for k, v in launch.keywords.items() if k in legacy_reads}
+    differ = {k: v for k, v in passed.items() if v != legacy_reads[k]()}
+    rest = {k: v for k, v in launch.keywords.items() if k not in legacy_reads}
+    why = f"plan settings {differ} differ from legacy's reading" if differ else None
+    return functools.partial(launch.func, *launch.args, **rest), why
+
+
 def _float_gap(x, y, noise, z=None):
     """Why floating-point `x` (legacy) and `y` (v2) are not close, or None.
 
@@ -675,8 +700,8 @@ def _without_v2_marker(launches):
 def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     """`{(stage, argument): problem}` between two `kernel_bench_callable` recordings.
 
-    Same stages, same functions, equal non-tensor arguments, and tensors over what the
-    kernels define. Sorted order is compared independently of the order of the rows
+    Same stages, same functions, the same keywords in the same order, equal non-tensor
+    arguments, and tensors over what the kernels define. Sorted order is compared independently of the order of the rows
     inside an expert (`_sort_view`): the sort layout exactly (`sorted_expert_ids`,
     `num_valid_ids`, the padding positions, the expert of each row), and every buffer in
     sorted order row by row, each run's rows taken in (token, slot) order: the sort
@@ -686,7 +711,9 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     (`_sorted_scale_defined`), and other sorted buffers at the routed rows (stage 1
     skips block padding). `[token, topk, inter]` buffers are compared at the slots in
     the sorted ids (stage 1 writes no others: not the slots of experts that are not
-    local, nor the repeats of an expert in one token's top-k), the fp8 rows and fp32
+    local, nor the repeats of an expert in one token's top-k), and under expert
+    parallelism `[token, ...]` buffers at the tokens with such a slot (stage 1 reads no
+    others, and the activation quant may leave them unwritten), the fp8 rows and fp32
     scales of the ASM 1x128 stage 1 buffer each in its own dtype (`_split_1x128_out`),
     and nothing for the output buffer, for the `out` argument of a stage 1 that writes a buffer of
     its own (`_own_stage1_buffer`), nor for the output of a split-K stage 1 (accumulated
@@ -804,9 +831,18 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         slots[ids & 0xFFFFFF, ids >> 24] = True
 
     def routed(t):
-        """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer."""
+        """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer, and
+        under expert parallelism at the tokens with such a slot if it is a
+        `[token, ...]` one."""
         if t.dim() == 3 and t.shape[:2] == topk_ids.shape and slots is not None:
             return _bits(t)[slots].view(t.dtype)
+        if (
+            expert_mask is not None
+            and slots is not None
+            and t.dim() == 2
+            and t.shape[0] == topk_ids.shape[0]
+        ):
+            return _bits(t)[slots.any(dim=1)].view(t.dtype)
         return t
 
     def spread(x, z):
@@ -860,10 +896,15 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     seconds = [None] * len(legacy) if legacy2 is None else [l for _, l in legacy2]
     for (name, a), (_, b), second_launch in zip(legacy, v2, seconds):
         second = {} if second_launch is None else _expand(second_launch)
+        if name == "stage2":
+            # Stage 2 of either run, which can be v2's (the engine tests compare two).
+            (a, why_a), (b, why_b) = (_without_plan_settings(x, call) for x in (a, b))
+            if why_a or why_b:
+                problems[name, "settings"] = why_a or why_b
         if a.func != b.func:
             problems[name, ""] = f"{name}: {a.func} vs {b.func}"
             continue
-        if len(a.args) != len(b.args) or set(a.keywords) != set(b.keywords):
+        if len(a.args) != len(b.args) or list(a.keywords) != list(b.keywords):
             problems[name, ""] = f"{name}: arguments differ: {a} vs {b}"
             continue
         pairs = [(i, x, y) for i, (x, y) in enumerate(zip(a.args, b.args))]
@@ -978,8 +1019,9 @@ def _split_1x128_out(launch, token_num):
 
 
 def _own_stage1_buffer(launch) -> bool:
-    """The FlyDSL a16w-mix stage 1 (bf16 into fp4 or int4 weights) writes a sorted
-    intermediate it allocates and returns, and leaves its `out` argument unwritten."""
+    """The FlyDSL a16w-mix stage 1 (bf16 into fp4, int4 or bf16 weights) writes a
+    sorted intermediate it allocates and returns, and leaves its `out` argument
+    unwritten."""
     from aiter.moev2.segments.flydsl import _flydsl_stage1_wrapper
     from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
 
@@ -989,7 +1031,7 @@ def _own_stage1_buffer(launch) -> bool:
     return (
         parsed is not None
         and parsed.get("a_dtype") == "bf16"
-        and parsed.get("b_dtype") in ("fp4", "int4")
+        and parsed.get("b_dtype") in ("fp4", "int4", "bf16")
     )
 
 
