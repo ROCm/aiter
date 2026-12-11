@@ -546,13 +546,14 @@ class TunerCommon:
         ## merge config files
         ##example: AITER_CONFIG_GEMM_A4W4="/path1:/path2"
 
-        df_list.append(self._normalize_tuned_identity(_read_csv(path_list[0])))
-        for i, path in enumerate(path_list[1:]):
-            if os.path.exists(path):
-                df = self._normalize_tuned_identity(_read_csv(path))
-                df_list.append(df)
-            else:
-                print(f"path {i+1}: {path} (not exist)")
+        for path in path_list:
+            try:
+                df = _read_csv(path)
+            except (FileNotFoundError, pd.errors.EmptyDataError):
+                continue
+            df_list.append(self._normalize_tuned_identity(df))
+        if not df_list:
+            return path_list[0]
 
         if len(df_list) > 1:
             all_cols = list(df_list[0].columns)

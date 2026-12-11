@@ -469,10 +469,17 @@ def _parse_tuning_type(value):
     return parsed
 
 
+def _gfx942_token_counts(values):
+    tokens = pd.to_numeric(values, errors="raise")
+    if not ((tokens > 0) & (tokens % 1 == 0)).all():
+        raise ValueError("E2E tuning requires positive integral token counts")
+    return tokens.astype("int64")
+
+
 def _gfx942_serving_shapes(shapes):
     from aiter.moev2.shapes import get_padded_M
 
-    return shapes.assign(token=shapes["token"].map(get_padded_M))
+    return shapes.assign(token=_gfx942_token_counts(shapes["token"]).map(get_padded_M))
 
 
 def _read_e2e_output(path, keys):
@@ -1169,6 +1176,10 @@ class FmoeTuner(TunerCommon):
             self.parser.error("--ep-size must be >= 0")
         if args.ep_seed and not args.ep_size:
             self.parser.error("--ep-seed requires --ep-size")
+        if args.e2e_tune and self.policy_for(args).measures_power:
+            self.parser.error(
+                "--e2e_tune measures latency only and cannot use --select power"
+            )
         if args.ep_size and (args.grouped_gemm or args.e2e_tune):
             self.parser.error(
                 "--ep-size applies to the default fmoe tuner and --mxfp4-flydsl "
@@ -7212,9 +7223,24 @@ class FmoeTuner(TunerCommon):
             .isin(self.tunedf[dedup_cols].apply(tuple, axis=1))
         )
 
-    def _gfx942_e2e_baselines(self, args, shapes, output_file):
+    def _gfx942_e2e_baselines(self, args, shapes, config_files):
+        from aiter.moev2.dispatch import tuned
+
+        paths = [
+            p
+            for p in os.fspath(config_files).split(os.pathsep)
+            if os.path.isfile(p) and os.path.getsize(p)
+        ]
+        # A new output can be empty while another configured table supplies
+        # the serving selection. Only set the override to readable sources.
+        config_file = (
+            os.pathsep.join(paths)
+            if paths
+            else self.get_out_file(os.fspath(config_files))
+        )
+
         def measure(frame):
-            results = self._run_config_for_shapes(args, frame, config_file=output_file)
+            results = self._run_config_for_shapes(args, frame, config_file=config_file)
             return dict(zip(frame.index, results, strict=True))
 
         def valid(result):
@@ -7223,7 +7249,7 @@ class FmoeTuner(TunerCommon):
 
         timings = measure(shapes)
         failed = [i for i, result in timings.items() if not valid(result)]
-        if not failed or not os.path.isfile(output_file):
+        if not failed or not paths:
             return timings
 
         # A duplicate anywhere can invalidate the whole first read, including
@@ -7242,17 +7268,14 @@ class FmoeTuner(TunerCommon):
         ]
         timings.update(retry)
         if unresolved:
-            existing = self._normalize_tuned_identity(
-                _read_e2e_output(output_file, self.keys)
-            )
-            from aiter.moev2.dispatch.tuned import default_tuned_rows
-
-            existing = default_tuned_rows(existing)
-            # Serving indexes the literal dtype spelling in a tuned CSV.
-            stored = set(existing[self.keys].itertuples(index=False, name=None))
+            tables = [tuned.read_table(path, self.keys, False) for path in paths]
             serving_keys = _gfx942_serving_shapes(shapes[self.keys])
             for i in unresolved:
-                if tuple(serving_keys.loc[i]) in stored:
+                key = tuple(serving_keys.loc[i])
+                if any(
+                    tuned.lookup_table_key(key, table)[0] is not None
+                    for table in tables
+                ):
                     print(
                         f"Keeping existing MoE row after failed baseline retry: {shapes.loc[i, self.keys].to_dict()}"
                     )
@@ -7266,6 +7289,7 @@ class FmoeTuner(TunerCommon):
         """
         from functools import partial
 
+        from aiter.moev2.dispatch.tuned import default_tuned_rows
         from aiter.ops.flydsl.fused_moe_gfx942 import (
             Config,
             _Problem,
@@ -7273,10 +7297,33 @@ class FmoeTuner(TunerCommon):
             run_flydsl_moe_gfx942,
         )
 
-        # Retuning a result CSV can leave repeated keys after timings are stripped.
-        # A CSV winner serves the whole bucket. Measure its representative
-        # width as well as all physical widths supplied by the user.
-        shapes = pd.concat([self.untunedf, _gfx942_serving_shapes(self.untunedf)])
+        if self.policy_for(args).measures_power:
+            raise ValueError(
+                "--e2e_tune measures latency only and cannot use --select power"
+            )
+        physical = self.untunedf.assign(
+            token=_gfx942_token_counts(self.untunedf["token"])
+        )
+        # Additional CSVs are read-only. Inserting a key owned by one of
+        # them into the first file would break the runtime duplicate check.
+        additional = os.fspath(args.tune_file).split(os.pathsep)[1:]
+        if additional:
+            tables = [
+                default_tuned_rows(
+                    self._normalize_tuned_identity(_read_e2e_output(path, self.keys))
+                )
+                for path in additional
+                if os.path.realpath(path)
+                != os.path.realpath(self.get_out_file(args.tune_file))
+            ]
+            if tables:
+                owned = pd.MultiIndex.from_frame(pd.concat(tables)[self.keys])
+                keys = pd.MultiIndex.from_frame(
+                    _gfx942_serving_shapes(physical[self.keys])
+                )
+                physical = physical.loc[~keys.isin(owned)]
+        # A winner serves its whole bucket. Measure its representative and each requested width.
+        shapes = pd.concat([physical, _gfx942_serving_shapes(physical)])
         shapes = shapes.drop_duplicates(subset=self.keys).reset_index(drop=True)
         serving_keys = _gfx942_serving_shapes(shapes[self.keys])
         bucket_members = serving_keys.groupby(self.keys, sort=False).groups
@@ -7300,7 +7347,7 @@ class FmoeTuner(TunerCommon):
 
         output_file = self.get_out_file(args.tune_file)
         results_base = self._gfx942_e2e_baselines(
-            args, shapes.loc[list(problems)], output_file
+            args, shapes.loc[list(problems)], args.tune_file
         )
         problems = {i: problems[i] for i in results_base}
         better_kernels = {}

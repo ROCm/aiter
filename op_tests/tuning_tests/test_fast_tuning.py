@@ -15,6 +15,31 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 
+def _ptpc_shapes(tokens, index=None):
+    import pandas as pd
+
+    from aiter.moev2.dispatch.tuned import index_columns
+
+    row = (
+        "gfx942",
+        80,
+        0,
+        5120,
+        576,
+        385,
+        7,
+        "ActivationType.Silu",
+        "torch.bfloat16",
+        "torch.float8_e4m3fnuz",
+        "torch.float8_e4m3fnuz",
+        "QuantType.per_Token",
+        True,
+        False,
+    )
+    keys = index_columns(False)
+    return pd.DataFrame([dict(zip(keys, row), token=t) for t in tokens], index=index)
+
+
 class TestFastScanCliSafety(unittest.TestCase):
     def test_generic_fmoe_rejects_fast_scan_before_dispatch(self):
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
@@ -314,7 +339,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             # with both an unusable legacy table and an empty existing file.
             for empty in (False, True):
                 with self.subTest(empty=empty):
-                    raw = dict(valid, token=384)
+                    raw = dict(valid, token=384.0)
                     if empty:
                         output.write_text("")
                     else:
@@ -410,6 +435,85 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                     tuner.e2e_tune(args)
                     self.assertEqual(output.read_text(), "")
 
+    def test_e2e_tuning_preserves_secondary_file_and_uses_tier_fallback(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.moev2.dispatch import tuned
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([384.0, 131072.0])
+        tuner.keys = shapes.columns.tolist()
+        tuner.columns = tuner.keys + ["kernelName1", "us"]
+        tuner.name = "fmoe_test_overlay"
+        tuner.swiglu_limit_tag = ""
+        failed = {"status": "error:launch", "e2e_us": -1}
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = (Path(directory) / n for n in ("output.csv", "overlay.csv"))
+            _ptpc_shapes([]).reindex(columns=tuner.columns).to_csv(first, index=False)
+            _ptpc_shapes([512, 32768]).assign(kernelName1="stored", us=5).to_csv(
+                second, index=False
+            )
+            config = os.pathsep.join(map(str, (first, second)))
+            source = first.with_name("shapes.csv")
+            shapes.to_csv(source, index=False)
+            args = SimpleNamespace(
+                tune_file=config,
+                untune_file=str(source),
+                e2e_tune=True,
+                all=True,
+                last=False,
+                verbose=False,
+            )
+
+            def preprocess():
+                with (
+                    mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                    mock.patch.object(tuner, "get_cu_num", return_value=80),
+                ):
+                    tuner.pre_process(args)
+
+            preprocess()
+            before = [p.read_bytes() for p in (first, second)]
+            merged = AITER_CONFIGS.update_config_files(
+                config, "tuned_fmoe", "AITER_CONFIG_FMOE"
+            )
+            tables = tuned.read_table(merged, tuner.keys, False)
+            for (_, row), tier in zip(
+                moe._gfx942_serving_shapes(shapes).iterrows(), (512, 32768), strict=True
+            ):
+                winner, selected_tier = tuned.lookup_table_key(tuple(row), tables)
+                self.assertEqual(
+                    (winner["kernelName1"], selected_tier), ("stored", tier)
+                )
+            with (
+                mock.patch.object(
+                    tuner, "_run_config_for_shapes", return_value=[failed]
+                ) as measure,
+                mock.patch.object(tuner, "run_config") as candidate,
+            ):
+                tuner.e2e_tune(args)
+            for call_args, kwargs in measure.call_args_list:
+                self.assertEqual(call_args[1]["token"].tolist(), [131072])
+                self.assertEqual(kwargs["config_file"], config)
+            self.assertEqual(measure.call_count, 2)
+            candidate.assert_not_called()
+            self.assertEqual([p.read_bytes() for p in (first, second)], before)
+            with self.assertRaisesRegex(ValueError, "latency only"):
+                tuner.e2e_tune(SimpleNamespace(tune_file=config, select="power"))
+
+            first.write_text("")
+            preprocess()
+            with mock.patch.object(
+                tuner, "_run_config_for_shapes", return_value=[failed]
+            ) as measure:
+                tuner.e2e_tune(args)
+            self.assertEqual(measure.call_count, 2)
+            self.assertEqual(measure.call_args.kwargs["config_file"], str(second))
+            self.assertEqual(first.read_bytes(), b"")
+            self.assertEqual(second.read_bytes(), before[1])
+
     def test_invalid_moe_reference_is_inconclusive(self):
         import torch
 
@@ -453,18 +557,16 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
     def test_failed_baseline_retry_keeps_existing_selection(self):
         import tempfile
 
-        import pandas as pd
-
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
 
         tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
-        tuner.keys = ["token"]
-        shapes = pd.DataFrame({"token": [32, 64, 128, 256]}, index=[2, 4, 6, 8])
+        shapes = _ptpc_shapes([32, 64, 128, 256], index=[2, 4, 6, 8])
+        tuner.keys = shapes.columns.tolist()
         failed = {"status": "error", "e2e_us": -1}
         good = {"status": "ok", "e2e_us": 90.0}
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "tuned.csv"
-            pd.DataFrame({"token": [32, 64]}).to_csv(output, index=False)
+            shapes.iloc[:2].to_csv(output, index=False)
             with mock.patch.object(
                 tuner,
                 "_run_config_for_shapes",
@@ -479,13 +581,11 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
     def test_failed_baselines_retry_mismatches_and_fallback_only_rows(self):
         import tempfile
 
-        import pandas as pd
-
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
 
         tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
-        tuner.keys = ["token"]
-        shapes = pd.DataFrame({"token": [32, 64, 128, 256, 512, 1024]})
+        shapes = _ptpc_shapes([32, 64, 128, 256, 512, 1024])
+        tuner.keys = shapes.columns.tolist()
         mismatch = {"status": "mismatch:catastrophic err_ratio=1", "e2e_us": 37.0}
         error = {"status": "error:launch", "e2e_us": -1}
         bad_reference = {"status": "error:nonfinite reference", "e2e_us": 37.0}

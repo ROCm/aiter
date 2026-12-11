@@ -302,13 +302,20 @@ def lookup_with_tier(problem, tables=None):
     c2s = table_for(problem) if tables is None else tables
     if not c2s:
         return None, None
-    keys, keys_disabled = lookup_keys(problem)
-    dedicated = problem.extras.get("tuned_table") is not None
-    token = problem.shape.m
-    primary, fallback = c2s
-    lookup_keys_ = keys[:7] + (str(problem.activation.activation),) + keys[8:]
+    keys = problem.log_keys()
+    key = keys[:7] + (str(problem.activation.activation),) + keys[8:]
+    return lookup_table_key(
+        key, c2s, dedicated=problem.extras.get("tuned_table") is not None
+    )
+
+
+def lookup_table_key(key, tables, *, dedicated=False):
+    """Look up a literal serving key, including activation and token-tier fallbacks."""
+    token = key[2]
+    keys_disabled = key[:7] + (_ACT_TYPE_DISABLED_KEY,) + key[8:]
+    primary, fallback = tables
     tier = token
-    result = primary.get(lookup_keys_, None)
+    result = primary.get(key, None)
     if result is None and not dedicated:
         result = fallback.get(keys_disabled, None)
     # Tier fallback: if current tier not found, try smaller tiers in descending order
@@ -317,7 +324,7 @@ def lookup_with_tier(problem, tables=None):
         for fallback_tier in reversed(_PADDED_M_TIERS[:tier_idx]):
             tier = fallback_tier
             # keys layout: (gfx, cu_num, token, ...); replace token (idx 2).
-            keys_fb = lookup_keys_[:2] + (fallback_tier,) + lookup_keys_[3:]
+            keys_fb = key[:2] + (fallback_tier,) + key[3:]
             keys_fb_disabled = keys_disabled[:2] + (fallback_tier,) + keys_disabled[3:]
             result = primary.get(keys_fb, None)
             if result is None:
