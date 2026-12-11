@@ -6,6 +6,7 @@ Use --scenario tune [--csv-path input.csv]; tuned parameters are optional.
 Use --tune-from-scratch to build the starting config from CLI workload options.
 SUPPORTED_PARAMS defines the candidates and search order. Change one parameter
 group at a time, optimizing GEMM1+GEMM2 latency for uniform random inputs.
+Each GEMM searches tile M and the supported N/K pairs jointly.
 Tuning uses only uniform random data with auto scales for correctness and timing.
 Each trial reuses the benchmark in a fresh subprocess, bounded by --tune-timeout.
 Results: best.csv, summary.json, per-trial logs and failures.json. Failed
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import datetime
+import itertools
 import json
 import math
 import os
@@ -33,8 +35,7 @@ from unittest import mock
 
 # Stage 1 / stage 2 CSV columns. These pairs are not separate search axes.
 STAGE_AXES = {
-    "tile_m": (("tile_m",), ("tile_m2",)),
-    "tile_nk": (("tile_n", "tile_k"), ("tile_n2", "tile_k2")),
+    "tile": (("tile_m", "tile_n", "tile_k"), ("tile_m2", "tile_n2", "tile_k2")),
     "wave_grid": (("m_warp", "n_warp"), ("m_warp2", "n_warp2")),
     "num_buffers": (("num_buffers",), ("num_buffer_stage2",)),
     "cluster": (("cluster_m", "cluster_n"), ("cluster_m2", "cluster_n2")),
@@ -43,8 +44,13 @@ STAGE_AXES = {
 }
 # Curated from existing grouped-MoE CSV settings; edit this table to tune.
 SUPPORTED_PARAMS = {
-    "tile_m": (16, 32, 64, 128, 256),
-    "tile_nk": ((128, 128), (128, 256), (256, 128), (256, 256), (384, 128), (512, 128)),
+    "tile": tuple(
+        (tile_m, *tile_nk)
+        for tile_m, tile_nk in itertools.product(
+            (16, 32, 64, 128, 256),
+            ((128, 128), (128, 256), (256, 128), (256, 256), (384, 128), (512, 128)),
+        )
+    ),
     "wave_grid": ((1, 4), (2, 2)),
     "num_buffers": (2, 3, 4),
     "cluster": ((1, 1), (1, 4), (2, 4), (4, 2), (4, 4)),
@@ -84,8 +90,7 @@ def is_valid(row: dict, model_dim: int, inter_dim: int) -> tuple[bool, str | Non
         def values(axis, stage=stage):
             return tuple(int(row[field]) for field in STAGE_AXES[axis][stage])
 
-        (tile_m,) = values("tile_m")
-        tile_n, tile_k = values("tile_nk")
+        tile_m, tile_n, tile_k = values("tile")
         wave_m, wave_n = values("wave_grid")
         (buffers,) = values("num_buffers")
         (split_k,) = values("split_k")
