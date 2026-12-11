@@ -120,9 +120,16 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
             from aiter.ops.asm import mla_pp
 
             name, target = "_launch_op", mla_pp
-            splits = ["default"]
+            splits = args.pp_splits
         for split in splits:
-            arm = f"gluon_{split}" if args.backend == "gluon" else "pp"
+            if args.backend == "pp":
+                if (queries < 512 and split == "default") or (
+                    queries > 512 and split not in ("default", "1")
+                ):
+                    continue
+                arm = "pp" if split == "default" else f"pp_{split}"
+            else:
+                arm = f"gluon_{split}"
             out = torch.empty_like(q, dtype=torch.bfloat16)
             split_count = None if split == "default" else int(split)
 
@@ -177,6 +184,12 @@ def main():
         "--modes", nargs="+", choices=("valid", "masked"), default=["valid", "masked"]
     )
     p.add_argument("--gluon-splits", nargs="+", default=["default", "1", "16", "32"])
+    p.add_argument(
+        "--pp-splits",
+        nargs="+",
+        choices=("default", "1", "2", "4", "8", "16", "32"),
+        default=["default"],
+    )
     p.add_argument("--rounds", type=int, default=21)
     p.add_argument("--seeds", type=int, nargs="+", default=[1501, 2501, 3501])
     p.add_argument("--output", type=Path, required=True)
@@ -196,12 +209,18 @@ def main():
         kv = make_pool(slots)
         for mode in args.modes:
             for queries in args.queries:
-                if args.backend == "pp" and queries < 512:
+                if (
+                    args.backend == "pp"
+                    and queries < 512
+                    and args.pp_splits == ["default"]
+                ):
                     continue
                 for seed in args.seeds:
                     masked = mode == "masked"
                     q, ids = make_inputs(kv, queries, keys, masked, seed)
                     arms = bench_case(args, kv, q, ids, masked, eviction, seed)
+                    if not arms:
+                        continue
                     results.append(
                         {
                             "pool": pool,

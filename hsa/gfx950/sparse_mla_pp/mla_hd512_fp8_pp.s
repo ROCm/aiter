@@ -203,6 +203,7 @@
   s_and_b32 s21, s21, 0xffff
   s_mov_b32 s22, 0x80
   s_mov_b32 s23, 0x20000
+  .Lmla_hd512_fp8_pp_shared_body:
   v_mov_b64 v[96:97], 0x0
   v_mov_b64 v[98:99], 0x0
   v_mov_b64 v[100:101], 0x0
@@ -1382,6 +1383,7 @@
   v_mul_f32 v232, s33, v232
   s_nop 0
   v_readfirstlane_b32 s32, v232
+  .Lmla_hd512_fp8_pp_wide_shared_body:
   s_cmp_le_u32 s59, 0x480000
   s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_all_nt
   v_and_b32 v1, 0x3f, v0
@@ -3998,6 +4000,309 @@
   s_waitcnt lgkmcnt(0)
   s_branch .Lmla_hd512_fp8_pp_wide_stream_matrix_phase
   s_endpgm
+
+.text
+.p2align 4
+.Lpp_zero:
+.zero 512
+.globl mla_hd512_fp8_pp_split
+.p2align 8
+.type mla_hd512_fp8_pp_split,@function
+  mla_hd512_fp8_pp_split:
+  s_load_dwordx8 s[64:71], s[0:1], 0x0
+  s_load_dwordx8 s[48:55], s[0:1], 0x20
+  s_load_dwordx4 s[56:59], s[0:1], 0x40
+  s_load_dword s3, s[0:1], 0x50
+  v_and_b32 v1, 0x3f, v0
+  v_lshrrev_b32 v232, 0x6, v0
+  v_and_b32 v2, 0x1f, v1
+  v_and_b32 v3, 0xf, v1
+  v_readfirstlane_b32 s25, v232
+  s_lshr_b32 s24, s25, 0x2
+  s_and_b32 s25, s25, 0x3
+  s_lshl_b32 s26, s24, 0x6
+  s_mov_b32 s29, 0x0
+  v_lshrrev_b32 v25, 0x3, v1
+  s_lshl_b32 s37, s24, 0x2
+  s_or_b32 s37, s37, s25
+  s_lshr_b32 s38, s37, 0x1
+  s_lshl_b32 s39, s38, 0xc
+  s_and_b32 s38, s38, 0x1
+  s_lshl_b32 s38, s38, 0x6
+  s_and_b32 s37, s37, 0x1
+  s_lshl_b32 s40, s37, 0xb
+  s_add_u32 s40, s40, s39
+  s_add_u32 s40, s40, 0x21e00
+  s_lshl_b32 s37, s37, 0x8
+  s_add_u32 s39, s39, s37
+  v_and_b32 v232, 0x7, v1
+  v_bfe_u32 v233, v1, 0x4, 0x2
+  v_xor_b32 v232, v233, v232
+  v_lshlrev_b32 v232, 0x4, v232
+  v_xor_b32 v232, s38, v232
+  v_lshl_add_u32 v232, v25, 0x9, v232
+  s_waitcnt lgkmcnt(0)
+  s_lshr_b32 s63, s2, s3
+  s_lshl_b32 s60, s63, 0x2
+  s_load_dwordx2 s[60:61], s[70:71], s60
+  s_mov_b64 s[4:5], s[64:65]
+  s_lshl_b32 s62, s63, 0xe
+  s_add_u32 s4, s4, s62
+  s_addc_u32 s5, s5, 0x0
+  s_and_b32 s5, s5, 0xffff
+  s_mov_b32 s6, 0x4000
+  s_mov_b32 s7, 0x20000
+  s_mov_b32 m0, s40
+  v_add_u32 v232, s39, v232
+  buffer_load_dwordx4 v232, s[4:7], 0x0 offen lds
+  s_add_u32 m0, s40, 0x400
+  v_add_u32 v232, 0x80, v232
+  buffer_load_dwordx4 v232, s[4:7], 0x0 offen lds
+  s_mov_b64 s[16:17], s[66:67]
+  s_mov_b64 s[12:13], s[68:69]
+  s_and_b32 s17, s17, 0xffff
+  s_mov_b32 s18, s56
+  s_mov_b32 s19, 0x20000
+  s_lshl_b32 s62, s58, 0x10
+  s_or_b32 s17, s17, s62
+  s_waitcnt lgkmcnt(0)
+  s_max_i32 s60, s60, 0x0
+  s_max_i32 s61, s61, 0x0
+  s_min_u32 s60, s60, s59
+  s_min_u32 s61, s61, s59
+  s_sub_u32 s27, s61, s60
+  s_max_i32 s27, s27, 0x0
+  s_add_u32 s37, s27, 0x3f
+  s_lshr_b32 s37, s37, 0x6
+  s_lshl_b32 s38, s63, s3
+  s_sub_u32 s38, s2, s38
+  s_mul_i32 s39, s38, s37
+  s_add_u32 s38, s39, s37
+  s_lshr_b32 s39, s39, s3
+  s_lshl_b32 s39, s39, 0x6
+  s_min_u32 s39, s39, s27
+  s_lshr_b32 s38, s38, s3
+  s_lshl_b32 s38, s38, 0x6
+  s_min_u32 s38, s38, s27
+  s_add_u32 s60, s60, s39
+  s_sub_u32 s27, s38, s39
+  s_mov_b32 s61, 0x0
+  s_lshl_b64 s[60:61], s[60:61], 0x2
+  s_add_u32 s12, s12, s60
+  s_addc_u32 s13, s13, s61
+  s_lshl_b32 s62, s27, 0x2
+  s_and_b32 s13, s13, 0xffff
+  s_mov_b32 s14, s62
+  s_mov_b32 s15, 0x20000
+  s_add_u32 s28, s27, 0x7f
+  s_and_b32 s28, s28, -0x80
+  s_add_u32 s28, s28, s26
+  s_load_dword s32, s[52:53], 0x0
+  s_load_dword s33, s[54:55], 0x0
+  s_lshl_b32 s37, s25, 0x7
+  s_add_u32 s37, s26, s37
+  s_cmp_lt_u32 s37, s27
+  s_cbranch_scc0 .Lmla_hd512_fp8_pp_split_seed_spread_done
+  s_lshl_b32 s37, s37, 0x2
+  s_lshl_b32 s38, s24, 0xa
+  s_lshl_b32 s39, s25, 0x8
+  s_add_u32 s38, s38, s39
+  s_add_u32 m0, s38, 0x20000
+  v_lshl_add_u32 v232, v1, 0x2, s37
+  buffer_load_dword v232, s[12:15], 0x0 offen lds
+  .Lmla_hd512_fp8_pp_split_seed_spread_done:
+  s_lshl_b32 s31, s25, 0x7
+  s_lshl_b32 s37, s24, 0x10
+  s_lshl_b32 s38, s25, 0xa
+  s_add_u32 s30, s37, s38
+  v_lshrrev_b32 v4, 0x4, v1
+  v_lshlrev_b32 v4, 0x2, v4
+  v_lshrrev_b32 v26, 0x5, v1
+  v_and_b32 v232, 0x7, v3
+  v_lshrrev_b32 v233, 0x1, v232
+  v_lshlrev_b32 v234, 0x7, v232
+  v_and_b32 v235, 0x8, v3
+  v_lshlrev_b32 v236, 0x9, v235
+  v_lshrrev_b32 v235, 0x1, v235
+  v_or_b32 v233, v235, v233
+  v_add_u32 v234, v236, v234
+  s_lshl_b32 s38, s25, 0xd
+  s_add_u32 s38, s38, s37
+  v_add_u32 v234, s38, v234
+  v_lshrrev_b32 v235, 0x1, v4
+  v_or_b32 v8, 0x0, v235
+  v_xor_b32 v8, v233, v8
+  v_lshl_add_u32 v8, v8, 0x4, v234
+  v_or_b32 v9, 0x1, v235
+  v_xor_b32 v9, v233, v9
+  v_lshl_add_u32 v9, v9, 0x4, v234
+  v_and_b32 v232, 0xe, v3
+  v_lshlrev_b32 v232, 0x6, v232
+  v_and_b32 v233, 0x1, v1
+  v_lshl_add_u32 v232, v233, 0x3, v232
+  v_lshl_add_u32 v232, v26, 0xe, v232
+  v_add_u32 v232, s30, v232
+  v_bfe_u32 v233, v3, 0x2, 0x2
+  v_bfe_u32 v234, v1, 0x4, 0x1
+  v_xor_b32 v233, v234, v233
+  v_xor_b32 v10, 0x0, v233
+  v_lshl_add_u32 v10, v10, 0x4, v232
+  v_xor_b32 v11, 0x2, v233
+  v_lshl_add_u32 v11, v11, 0x4, v232
+  s_mov_b32 s30, s38
+  v_lshrrev_b32 v25, 0x3, v1
+  v_and_b32 v232, 0x7, v1
+  v_bfe_u32 v233, v1, 0x4, 0x2
+  v_xor_b32 v232, v233, v232
+  v_lshlrev_b32 v29, 0x4, v232
+  v_xor_b32 v31, 0x40, v29
+  s_lshl_b32 s37, s24, 0xa
+  s_add_u32 s37, s37, 0x20000
+  s_lshl_b32 s38, s25, 0x6
+  s_add_u32 s38, s38, s37
+  v_lshl_add_u32 v6, v4, 0x2, s38
+  v_lshl_add_u32 v5, v25, 0x2, s38
+  s_lshl_b32 s37, s24, 0xb
+  s_add_u32 s37, s37, 0x20800
+  v_mov_b32 v234, s25
+  v_bfe_u32 v232, v3, 0x2, 0x1
+  v_xor_b32 v232, v3, v232
+  v_and_b32 v233, 0x3, v3
+  v_bfe_u32 v235, v3, 0x3, 0x1
+  v_xor_b32 v233, v235, v233
+  v_xor_b32 v233, v234, v233
+  v_lshl_add_u32 v12, v232, 0x2, v233
+  v_lshlrev_b32 v12, 0x4, v12
+  v_add_u32 v12, s37, v12
+  v_add_u32 v12, v4, v12
+  v_lshl_add_u32 v234, v26, 0x1, 0x0
+  v_bfe_u32 v232, v2, 0x2, 0x1
+  v_xor_b32 v232, v2, v232
+  v_and_b32 v233, 0x3, v2
+  v_bfe_u32 v235, v2, 0x3, 0x1
+  v_xor_b32 v233, v235, v233
+  v_xor_b32 v233, v234, v233
+  v_lshl_add_u32 v13, v232, 0x2, v233
+  v_lshlrev_b32 v13, 0x4, v13
+  v_add_u32 v13, s37, v13
+  v_lshl_add_u32 v234, v26, 0x1, 0x1
+  v_bfe_u32 v232, v2, 0x2, 0x1
+  v_xor_b32 v232, v2, v232
+  v_and_b32 v233, 0x3, v2
+  v_bfe_u32 v235, v2, 0x3, 0x1
+  v_xor_b32 v233, v235, v233
+  v_xor_b32 v233, v234, v233
+  v_lshl_add_u32 v14, v232, 0x2, v233
+  v_lshlrev_b32 v14, 0x4, v14
+  v_add_u32 v14, s37, v14
+  s_lshl_b32 s37, s24, 0x9
+  s_add_u32 s37, s37, 0x21800
+  v_lshl_add_u32 v16, v3, 0x4, s37
+  s_lshl_b32 s37, s25, 0x2
+  v_add_u32 v15, s37, v16
+  s_mov_b32 s37, 0x21c00
+  v_mov_b32 v17, s24
+  v_lshl_add_u32 v17, v17, 0x2, s37
+  v_xor_b32 v18, 0x4, v17
+  s_mov_b64 s[8:9], s[48:49]
+  s_mov_b64 s[20:21], s[50:51]
+  s_lshl_b32 s62, s2, 0xf
+  s_add_u32 s8, s8, s62
+  s_addc_u32 s9, s9, 0x0
+  s_and_b32 s9, s9, 0xffff
+  s_mov_b32 s10, 0x8000
+  s_mov_b32 s11, 0x20000
+  s_or_b32 s62, s20, s21
+  s_cmp_eq_u32 s62, 0x0
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_split_no_lse_descriptor
+  s_lshl_b32 s62, s2, 0x7
+  s_add_u32 s20, s20, s62
+  s_addc_u32 s21, s21, 0x0
+  .Lmla_hd512_fp8_pp_split_no_lse_descriptor:
+  s_and_b32 s21, s21, 0xffff
+  s_mov_b32 s22, 0x80
+  s_mov_b32 s23, 0x20000
+  s_branch .Lmla_hd512_fp8_pp_shared_body
+  s_endpgm
+.globl mla_hd512_fp8_pp_wide_split
+.p2align 8
+.type mla_hd512_fp8_pp_wide_split,@function
+  mla_hd512_fp8_pp_wide_split:
+  s_load_dwordx8 s[64:71], s[0:1], 0x0
+  s_load_dwordx8 s[48:55], s[0:1], 0x20
+  s_load_dwordx4 s[56:59], s[0:1], 0x40
+  s_load_dword s3, s[0:1], 0x50
+  s_waitcnt lgkmcnt(0)
+  s_lshr_b32 s63, s2, s3
+  s_lshl_b32 s60, s63, 0x2
+  s_load_dwordx2 s[60:61], s[70:71], s60
+  s_load_dword s32, s[52:53], 0x0
+  s_load_dword s33, s[54:55], 0x0
+  s_mov_b64 s[4:5], s[64:65]
+  s_mov_b64 s[8:9], s[48:49]
+  s_mov_b64 s[20:21], s[50:51]
+  s_mov_b64 s[16:17], s[66:67]
+  s_mov_b64 s[12:13], s[68:69]
+  s_lshl_b32 s62, s63, 0xe
+  s_add_u32 s4, s4, s62
+  s_addc_u32 s5, s5, 0x0
+  s_and_b32 s5, s5, 0xffff
+  s_mov_b32 s6, 0x4000
+  s_mov_b32 s7, 0x20000
+  s_lshl_b32 s62, s2, 0xf
+  s_add_u32 s8, s8, s62
+  s_addc_u32 s9, s9, 0x0
+  s_and_b32 s9, s9, 0xffff
+  s_mov_b32 s10, 0x8000
+  s_mov_b32 s11, 0x20000
+  s_or_b32 s62, s20, s21
+  s_cmp_eq_u32 s62, 0x0
+  s_cbranch_scc1 .Lmla_hd512_fp8_pp_wide_split_no_lse_descriptor
+  s_lshl_b32 s62, s2, 0x7
+  s_add_u32 s20, s20, s62
+  s_addc_u32 s21, s21, 0x0
+  .Lmla_hd512_fp8_pp_wide_split_no_lse_descriptor:
+  s_and_b32 s21, s21, 0xffff
+  s_mov_b32 s22, 0x80
+  s_mov_b32 s23, 0x20000
+  s_mov_b32 s18, s56
+  s_mov_b32 s19, s58
+  s_waitcnt lgkmcnt(0)
+  s_max_i32 s60, s60, 0x0
+  s_max_i32 s61, s61, 0x0
+  s_min_u32 s60, s60, s59
+  s_min_u32 s61, s61, s59
+  s_sub_u32 s27, s61, s60
+  s_max_i32 s27, s27, 0x0
+  s_add_u32 s37, s27, 0x3f
+  s_lshr_b32 s37, s37, 0x6
+  s_lshl_b32 s38, s63, s3
+  s_sub_u32 s38, s2, s38
+  s_mul_i32 s39, s38, s37
+  s_add_u32 s38, s39, s37
+  s_lshr_b32 s39, s39, s3
+  s_lshl_b32 s39, s39, 0x6
+  s_min_u32 s39, s39, s27
+  s_lshr_b32 s38, s38, s3
+  s_lshl_b32 s38, s38, 0x6
+  s_min_u32 s38, s38, s27
+  s_add_u32 s60, s60, s39
+  s_sub_u32 s27, s38, s39
+  s_mov_b32 s61, 0x0
+  s_lshl_b64 s[60:61], s[60:61], 0x2
+  s_add_u32 s12, s12, s60
+  s_addc_u32 s13, s13, s61
+  s_lshl_b32 s62, s27, 0x2
+  s_and_b32 s13, s13, 0xffff
+  s_mov_b32 s14, s62
+  s_mov_b32 s15, 0x20000
+  v_mov_b32 v232, s57
+  v_mul_f32 v232, s32, v232
+  v_mul_f32 v232, s33, v232
+  s_nop 0
+  v_readfirstlane_b32 s32, v232
+  s_branch .Lmla_hd512_fp8_pp_wide_shared_body
+  s_endpgm
 .rodata
 .p2align 6
 .amdhsa_kernel mla_hd512_fp8_pp
@@ -4014,6 +4319,32 @@
 .rodata
 .p2align 6
 .amdhsa_kernel mla_hd512_fp8_pp_wide
+  .amdhsa_next_free_sgpr 72
+  .amdhsa_next_free_vgpr 256
+  .amdhsa_accum_offset 256
+  .amdhsa_group_segment_fixed_size 138512
+  .amdhsa_user_sgpr_kernarg_segment_ptr 1
+  .amdhsa_system_sgpr_workgroup_id_x 1
+  .amdhsa_system_sgpr_workgroup_id_y 0
+  .amdhsa_system_sgpr_workgroup_id_z 0
+  .amdhsa_system_vgpr_workitem_id 0
+.end_amdhsa_kernel
+.rodata
+.p2align 6
+.amdhsa_kernel mla_hd512_fp8_pp_split
+  .amdhsa_next_free_sgpr 72
+  .amdhsa_next_free_vgpr 256
+  .amdhsa_accum_offset 256
+  .amdhsa_group_segment_fixed_size 155136
+  .amdhsa_user_sgpr_kernarg_segment_ptr 1
+  .amdhsa_system_sgpr_workgroup_id_x 1
+  .amdhsa_system_sgpr_workgroup_id_y 0
+  .amdhsa_system_sgpr_workgroup_id_z 0
+  .amdhsa_system_vgpr_workitem_id 0
+.end_amdhsa_kernel
+.rodata
+.p2align 6
+.amdhsa_kernel mla_hd512_fp8_pp_wide_split
   .amdhsa_next_free_sgpr 72
   .amdhsa_next_free_vgpr 256
   .amdhsa_accum_offset 256
@@ -4063,9 +4394,52 @@ amdhsa.kernels:
     .size: 80
     .value_kind: by_value
     .offset: 0
+- .name: 'mla_hd512_fp8_pp_split'
+  .symbol: mla_hd512_fp8_pp_split.kd
+  .kernarg_segment_size: 88
+  .group_segment_fixed_size: 155136
+  .private_segment_fixed_size: 0
+  .kernarg_segment_align: 4
+  .wavefront_size: 64
+  .sgpr_count: 72
+  .vgpr_count: 256
+  .agpr_count: 0
+  .max_flat_workgroup_size: 512
+  .args:
+  - .name: '_kernarg_raw'
+    .size: 80
+    .value_kind: by_value
+    .offset: 0
+  - .name: 'split_log2'
+    .size: 4
+    .value_kind: by_value
+    .offset: 80
+  - .name: '_split_log2_pad'
+    .size: 4
+    .value_kind: by_value
+    .offset: 84
+- .name: 'mla_hd512_fp8_pp_wide_split'
+  .symbol: mla_hd512_fp8_pp_wide_split.kd
+  .kernarg_segment_size: 88
+  .group_segment_fixed_size: 138512
+  .private_segment_fixed_size: 0
+  .kernarg_segment_align: 4
+  .wavefront_size: 64
+  .sgpr_count: 72
+  .vgpr_count: 256
+  .agpr_count: 0
+  .max_flat_workgroup_size: 512
+  .args:
+  - .name: '_kernarg_raw'
+    .size: 80
+    .value_kind: by_value
+    .offset: 0
+  - .name: 'split_log2'
+    .size: 4
+    .value_kind: by_value
+    .offset: 80
+  - .name: '_split_log2_pad'
+    .size: 4
+    .value_kind: by_value
+    .offset: 84
 .end_amdgpu_metadata
-
-.text
-.p2align 4
-.Lpp_zero:
-.zero 512

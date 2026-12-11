@@ -60,7 +60,19 @@ def scales(q=1.0, kv=1.0):
     return tuple(torch.tensor([s], device="cuda", dtype=torch.float32) for s in (q, kv))
 
 
-def run(q, kv, ptr, idx, qs, ks, *, out=None, return_lse=True, has_invalid=True):
+def run(
+    q,
+    kv,
+    ptr,
+    idx,
+    qs,
+    ks,
+    *,
+    out=None,
+    return_lse=True,
+    has_invalid=True,
+    kv_splits=None,
+):
     return sparse_mla_fwd(
         q,
         kv,
@@ -73,6 +85,7 @@ def run(q, kv, ptr, idx, qs, ks, *, out=None, return_lse=True, has_invalid=True)
         qk_rope_head_dim=0,
         dot_precision="fp8",
         has_invalid=has_invalid,
+        kv_splits=kv_splits,
         out=out,
         return_lse=return_lse,
     )
@@ -153,8 +166,45 @@ def test_pp_rollback_at_tail(pp):
     assert_reference(q, kv, rows, qs, ks, out, lse)
 
 
-@pytest.mark.parametrize("stride,batch", [(512, BATCH), (528, 2049)])
-def test_pp_5gib_pool(pp, stride, batch):
+@pytest.mark.parametrize("kv_splits", [2, 4, 8, 16, 32])
+def test_pp_split_ragged(pp, kv_splits):
+    gen = torch.Generator(device="cuda").manual_seed(1967)
+    counts = [0, 1, 63, 64, 65, 191, 257, 2051]
+    q = random_fp8((len(counts), 32, 512), gen)
+    kv = random_fp8((4096, 528), gen)[:, :512]
+    rows = []
+    for n in counts:
+        ids = torch.randint(
+            len(kv), (n,), device="cuda", dtype=torch.int32, generator=gen
+        )
+        ids[1::7] = -1
+        ids[2::19] = len(kv)
+        if n == 64:
+            ids.fill_(-1)
+        rows.append(ids)
+    ptr, idx = csr(rows, len(rows))
+    qs, ks = scales(0.75, 1.25)
+    out = torch.full_like(q, float("nan"), dtype=torch.bfloat16)
+    actual, lse = run(q, kv, ptr, idx, qs, ks, out=out, kv_splits=kv_splits)
+    assert actual is out
+    assert_reference(q, kv, rows, qs, ks, out, lse)
+
+
+def test_pp_split_empty_list(pp):
+    q = torch.zeros((1, 32, 512), device="cuda", dtype=torch.float32).to(FP8)
+    kv = torch.full((64, 512), 0x38, device="cuda", dtype=torch.uint8)
+    ptr = torch.zeros(2, device="cuda", dtype=torch.int32)
+    ids = torch.empty(0, device="cuda", dtype=torch.int32)
+    qs, ks = scales()
+    out, lse = run(q, kv, ptr, ids, qs, ks, kv_splits=32)
+    assert torch.count_nonzero(out) == 0
+    assert torch.isneginf(lse).all()
+
+
+@pytest.mark.parametrize(
+    "stride,batch,kv_splits", [(512, BATCH, None), (528, 2049, None), (528, 5, 8)]
+)
+def test_pp_5gib_pool(pp, stride, batch, kv_splits):
     if torch.cuda.mem_get_info()[0] < 6 << 30:
         pytest.skip("5 GiB KV pool does not fit")
     slots = (5 << 30) // stride
@@ -181,28 +231,32 @@ def test_pp_5gib_pool(pp, stride, batch):
     ids[0, -128:] = -1
     ptr = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * ids.shape[1]
     qs, ks = scales()
-    out, lse = run(q, kv, ptr, ids.flatten(), qs, ks)
+    out, lse = run(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
     assert_reference(q, kv, ids, qs, ks, out, lse, sample=(0, batch - 1))
     assert torch.count_nonzero(out[1:-1]) == 0
     assert torch.isneginf(lse[1:-1]).all()
 
 
-def test_pp_graph_replay(pp):
-    q = torch.zeros((BATCH, 32, 512), dtype=torch.float32, device="cuda").to(FP8)
+@pytest.mark.parametrize("kv_splits", [None, 8])
+def test_pp_graph_replay(pp, kv_splits):
+    batch = BATCH if kv_splits is None else 1
+    q = torch.zeros((batch, 32, 512), dtype=torch.float32, device="cuda").to(FP8)
     v = torch.arange(1, 5, dtype=torch.float32, device="cuda").repeat_interleave(128)
     kv = torch.stack((v, 2 * v)).to(FP8)
-    ptr = torch.full((BATCH + 1,), 192, device="cuda", dtype=torch.int32)
+    ptr = torch.full((batch + 1,), 192, device="cuda", dtype=torch.int32)
     ptr[0] = 0
     ids = torch.full((321,), -1, device="cuda", dtype=torch.int32)
     ids[0] = 0
     qs, ks = scales()
     out = torch.empty_like(q, dtype=torch.bfloat16)
 
-    run(q, kv, ptr, ids, qs, ks, out=out, return_lse=False)
+    run(q, kv, ptr, ids, qs, ks, out=out, return_lse=False, kv_splits=kv_splits)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        result, lse = run(q, kv, ptr, ids, qs, ks, out=out, return_lse=False)
+        result, lse = run(
+            q, kv, ptr, ids, qs, ks, out=out, return_lse=False, kv_splits=kv_splits
+        )
     assert result is out and lse is None
     graph.replay()
     expected = v.to(out.dtype).expand_as(out[0])
@@ -219,7 +273,8 @@ def test_pp_graph_replay(pp):
     assert torch.count_nonzero(out[1:]) == 0
 
 
-def test_pp_preserves_one_query_dispatch(gfx950, monkeypatch):
+@pytest.mark.parametrize("kv_splits", [None, 3])
+def test_pp_preserves_one_query_dispatch(gfx950, monkeypatch, kv_splits):
     from aiter.ops.asm import mla_pp
 
     def unexpected_launch(*args):
@@ -232,7 +287,7 @@ def test_pp_preserves_one_query_dispatch(gfx950, monkeypatch):
     idx = torch.arange(64, device="cuda", dtype=torch.int32)
     qs, ks = scales()
     monkeypatch.delenv("AITER_SPARSE_MLA_PP", raising=False)
-    base, _ = run(q, kv, ptr, idx, qs, ks, has_invalid=False)
+    base, _ = run(q, kv, ptr, idx, qs, ks, has_invalid=False, kv_splits=kv_splits)
     monkeypatch.setenv("AITER_SPARSE_MLA_PP", "1")
-    actual, _ = run(q, kv, ptr, idx, qs, ks, has_invalid=False)
+    actual, _ = run(q, kv, ptr, idx, qs, ks, has_invalid=False, kv_splits=kv_splits)
     torch.testing.assert_close(actual, base, rtol=0, atol=0)

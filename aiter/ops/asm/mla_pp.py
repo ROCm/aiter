@@ -43,6 +43,16 @@ class _Kernarg(ctypes.Structure):
 assert ctypes.sizeof(_Kernarg) == 80
 
 
+class _SplitKernarg(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("base", _Kernarg),
+        ("split_log2", ctypes.c_uint32),
+    ]
+
+
+assert ctypes.sizeof(_SplitKernarg) == 88
+
+
 def _launch(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -53,6 +63,7 @@ def _launch(
     out: torch.Tensor,
     lse: torch.Tensor | None,
     softmax_scale: float,
+    num_splits: int = 1,
 ) -> None:
     device = q.device.index
     with device_guard(device):
@@ -86,18 +97,29 @@ def _launch(
         symbol = "mla_hd512_fp8_pp"
         if (args.kv_rows - 1) * args.kv_stride_bytes + 512 > 1 << 32:
             symbol += "_wide"
+        if num_splits > 1:
+            symbol += "_split"
+            args = _SplitKernarg(args, num_splits.bit_length() - 1)
         func = get_function(_CODE_OBJECT, symbol, device)
-        launch_co(func, (q.shape[0], 1, 1), (512, 1, 1), args)
+        launch_co(func, (q.shape[0] * num_splits, 1, 1), (512, 1, 1), args)
 
 
 _launch_op = register_asm_custom_op("sparse_mla_pp_out", _launch, ("out", "lse"))
 
 
-def try_mla_pp(q, kv, indptr, indices, q_scale, kv_scale, out, return_lse, scale):
+def try_mla_pp(
+    q, kv, indptr, indices, q_scale, kv_scale, out, return_lse, scale, kv_splits=None
+):
     """Return BF16 output and optional FP32 LSE, or None for unsupported inputs."""
     n = q.shape[0]
+    if n >= 512 and kv_splits in (None, 1):
+        num_splits = 1
+    elif 1 <= n <= 512 and kv_splits in (1, 2, 4, 8, 16, 32):
+        num_splits = int(kv_splits)
+    else:
+        return None
     if not (
-        512 <= n <= 1 << 17
+        n <= 1 << 17
         and q.is_cuda
         and q.is_contiguous()
         and q.storage_offset() % 16 == 0
@@ -133,5 +155,35 @@ def try_mla_pp(q, kv, indptr, indices, q_scale, kv_scale, out, return_lse, scale
         if return_lse
         else None
     )
-    _launch_op(q, kv, indptr, indices, q_scale, kv_scale, out, lse, float(scale))
+    if num_splits == 1:
+        _launch_op(q, kv, indptr, indices, q_scale, kv_scale, out, lse, float(scale))
+        return out, lse
+
+    from aiter.ops.triton.attention.utils import lse_merge
+
+    partial_out = torch.empty(
+        (n * num_splits, *q.shape[1:]), dtype=out.dtype, device=q.device
+    )
+    partial_lse = torch.empty(
+        (n * num_splits, q.shape[1]), dtype=torch.float32, device=q.device
+    )
+    _launch_op(
+        q,
+        kv,
+        indptr,
+        indices,
+        q_scale,
+        kv_scale,
+        partial_out,
+        partial_lse,
+        float(scale),
+        num_splits,
+    )
+    with torch.cuda.device(q.device):
+        lse_merge(
+            partial_out.unsqueeze(1),
+            partial_lse.unsqueeze(-1),
+            out.unsqueeze(1),
+            lse.unsqueeze(-1) if lse is not None else None,
+        )
     return out, lse
