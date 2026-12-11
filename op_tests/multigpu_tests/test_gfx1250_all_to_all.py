@@ -3,9 +3,6 @@
 
 """gfx1250 all-to-all for the DP lm_head logits exchange: CU vs SDMA vs RCCL.
 
-Background, cases and earlier measurements: gfx1250_logits_all_to_all.md (next to
-this file).
-
 The exchange (ATOM ``ParallelLMHead._dp_sharded_logits``, pure-DP decode, DP4):
 every rank holds ``logits_shard`` [W * R, V / W] bf16 -- all ranks' rows on its
 vocab slice -- and needs [R, V], its own rows on the whole vocab. R is the rows
@@ -37,6 +34,12 @@ Usage (4 gfx1250 GPUs):
     pytest op_tests/multigpu_tests/test_gfx1250_all_to_all.py
     python op_tests/multigpu_tests/test_gfx1250_all_to_all.py --perf --graph
     python op_tests/multigpu_tests/test_gfx1250_all_to_all.py --perf --rows 6 96 768
+
+The GPUs must be idle (no other process under /sys/class/kfd/kfd/proc/; other
+tenants skew the timings by 10-15%). The sdma* methods need MORI built with
+BUILD_CCO_SDMA=ON and HSA_ENABLE_SDMA not 0, sdma2d* also MORI's
+cco_sdma_put2d_ptr__thread (ROCm/mori#1202); without them the test warns and
+skips those methods.
 """
 
 import argparse
@@ -57,7 +60,8 @@ VOCAB = 129280  # DeepSeek-V4.1-Flash
 ROWS_PER_REQUEST = 6  # DSpark verify: the decoded token + 5 drafts
 # R = 6 x the decode bucket of the busiest rank: 1 and 2 requests (ramp / tail),
 # then the steady state of C32, C64, C128, C256, C512 and C1024 (8 .. 256
-# requests a rank). See gfx1250_logits_all_to_all.md.
+# requests a rank). A rank sends 3 blocks of R x 64,640 B: 1.1 MiB at R=6,
+# 142 MiB at R=768, so all but the smallest R are bandwidth-bound.
 PERF_ROWS = (6, 12, 48, 96, 192, 384, 768, 1536)
 CHECK_ROWS = (6, 96, 768)
 RACE_ROWS = 96

@@ -21,6 +21,32 @@ the calls can be captured in a CUDA/HIP graph -- which RCCL's all_to_all_single
 cannot be on gfx1250 (the reason ATOM's DP lm_head gathers the full logits
 instead of exchanging them).
 
+``layout="rows"`` is the DP lm_head logits exchange: every rank holds
+[world * R, C] (all ranks' rows on its vocab slice), split by rows, and needs
+[R, world * C], the blocks concatenated by columns. A block is contiguous on the
+sender but strided on the receiver, so a linear copy needs a permute afterwards
+that costs as much as the transfer (R=768, C=32320 bf16: 118 us + 108 us). One
+2D SDMA copy per peer writes it in place instead: R rows of C * 2 bytes, source
+pitch C * 2, destination pitch world * C * 2, in 16-byte elements so both
+pitches fit the gfx1250 rect packet's 16-bit fields. MORI exposes the 2D copy
+on raw pointers, with a remote signal, only as ``cco_sdma_put2d_ptr__thread``
+(ROCm/mori#1202); the constructor checks MORI's device bitcode for it. One
+queue a peer: more add a 2D submission each and no bandwidth (R=768: 118.8 us
+with 1, 124.8 with 4, 153 with 8).
+
+Measured on 4x MI455X, zero-copy, us a call (R=768 sends 142 MiB a rank; the
+fabric's ceiling, ~1.49 TB/s sent a rank, is ~100 us there):
+
+    R       RCCL a2a+permute  CU a2a_gfx1250  stacked+permute  rows (2D)
+    6             43                35              31            21
+    24           144                35              35            24
+    768          279               156             227           117
+    1536         482               291             420           211
+
+At R <= 12 the custom Lamport all-gather (~15 us) beats every all-to-all here:
+the post, own-copy and wait kernels plus the READY round trip floor "rows" at
+~19 us.
+
 Contract (as MORI's SdmaAllGatherOp): construction is collective; every rank
 makes the same calls in the same order with the same chunk size; when a rank
 calls again it is done reading its previous output. The post kernel stores
@@ -338,12 +364,14 @@ class SdmaAllToAll:
     ``send_view`` / ``recv_view`` are views of the fixed regions: a producer can
     write its input straight into ``send_view`` (no copy-in), and the output of
     a call stays in ``recv_view`` until the next call. ``all_to_all(inp)`` copies
-    ``inp`` in first when it is not already the send view.
+    ``inp`` in first when it is not already the send view, which costs a third
+    more at large R (R=768, "rows": 173 us vs 117 us).
 
     ``layout="rows"``: the input is a [world * R, C] matrix and the output is
     [R, world * C] (chunk i at columns i * C ..), the gather of the lm_head
     logits, written in place by 2D SDMA copies instead of a permute afterwards.
-    Needs MORI's ``cco_sdma_put2d_ptr__thread`` and R >= num_queues."""
+    Needs MORI's ``cco_sdma_put2d_ptr__thread`` (ROCm/mori#1202) and
+    R >= num_queues."""
 
     def __init__(
         self,
