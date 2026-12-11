@@ -1700,6 +1700,44 @@ def test_gdn_fused_rejects_undersized_or_misplaced_buffers():
     with pytest.raises(ValueError, match="out is on cpu"):
         verify(T, torch.empty(B * T, HV, D, dtype=dtypes.bf16, device="cpu"))
 
+    def verify_caches(inter, win):
+        fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+            torch.empty(B * T, C + HV * D, dtype=dtypes.bf16),
+            torch.empty(B * T, 2 * HV, dtype=dtypes.bf16),
+            conv_states,
+            conv_weights,
+            A_log,
+            dt_bias,
+            D**-0.5,
+            state,
+            torch.empty(B * T, HV, D, dtype=dtypes.bf16),
+            idx,
+            inter,
+            idx,
+            win,
+            H,
+            T,
+            torch.empty(B * T, HV, D, dtype=dtypes.bf16),
+            qkvz_layout="flat",
+        )
+
+    # intermediate caches whose writes would collide: state steps or rows expanded
+    # from one, window channels or rows expanded from one, and windows whose steps
+    # overlap without sliding (step stride != tap stride)
+    inter = torch.zeros(B, T, HV, D, D, dtype=dtypes.fp32)
+    win = torch.zeros(B, T, C, 3, dtype=dtypes.bf16)
+    phys = torch.zeros(B, C, 2 * T + 3, dtype=dtypes.bf16)
+    st = phys.stride()
+    for bad_inter, bad_win in (
+        (inter[:, :1].expand(B, T, HV, D, D), win),
+        (inter[:1].expand(B, T, HV, D, D), win),
+        (inter, win[:, :, :1].expand(B, T, C, 3)),
+        (inter, win[:1].expand(B, T, C, 3)),
+        (inter, phys.as_strided((B, T, C, 3), (st[0], 2 * st[2], st[1], st[2]))),
+    ):
+        with pytest.raises(ValueError, match="overlap"):
+            verify_caches(bad_inter, bad_win)
+
 
 def main():
     if get_gfx() not in SUPPORTED_GFX:

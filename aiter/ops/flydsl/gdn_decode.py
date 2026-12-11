@@ -119,6 +119,34 @@ def _span_bytes(t: torch.Tensor, dims) -> int:
     return (sum((t.shape[d] - 1) * t.stride(d) for d in dims) + 1) * t.element_size()
 
 
+def _extent(dims, inner: int = 1) -> int | None:
+    """Elements spanned by ``dims`` ((size, stride) pairs) over a dense block of
+    ``inner`` elements, or None when two indices reach the same element: taken by
+    increasing stride, each stride must clear what the smaller ones span."""
+    extent = inner
+    for size, stride in sorted(((n, s) for n, s in dims if n > 1), key=lambda d: d[1]):
+        if stride < extent:
+            return None
+        extent += (size - 1) * stride
+    return extent
+
+
+def _conv_window_row_extent(window: torch.Tensor, T: int) -> int | None:
+    """Elements one row of the [rows, step, C, 3] conv window spans over T steps,
+    or None when two writes of the row collide. Step t holds the taps t..t+2 of
+    each channel: either each step has its own storage, or the steps slide over
+    one T + 2 tap history per channel (step stride == tap stride), as SGLang's
+    MambaPool allocates it."""
+    _, s_step, s_ch, s_tap = window.stride()
+    C, W = window.shape[2], window.shape[3]
+    own = _extent(((T, s_step), (C, s_ch), (W, s_tap)))
+    if own is not None:
+        return own
+    if s_step == s_tap:
+        return _extent(((C, s_ch), (T + W - 1, s_tap)))
+    return None
+
+
 def _conv_slots_disjoint(conv_states: torch.Tensor) -> bool:
     """Every (slot, channel, tap) of a [slots, C, 3] conv pool is its own element:
     the kernels write each channel's history back, and each request its slot."""
@@ -563,6 +591,26 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
         )
     if _span_bytes(intermediate_conv_window[:, :T], range(1, 4)) >= 2**31:
         raise ValueError(f"{name}: the T steps of a conv window row span 2 GiB")
+    # each (row, step) gets its own state snapshot, and each row its own windows
+    if (
+        _extent(
+            (
+                (intermediate_states.shape[0], intermediate_states.stride(0)),
+                (T, intermediate_states.stride(1)),
+            ),
+            HV * V * K,
+        )
+        is None
+    ):
+        raise ValueError(f"{name}: intermediate_states rows or steps overlap")
+    row = _conv_window_row_extent(intermediate_conv_window, T)
+    if row is None or (
+        intermediate_conv_window.shape[0] > 1
+        and intermediate_conv_window.stride(0) < row
+    ):
+        raise ValueError(
+            f"{name}: intermediate_conv_window rows, channels or steps overlap"
+        )
     _check_index(ssm_state_indices, "ssm_state_indices")
     _check_index(intermediate_state_indices, "intermediate_state_indices")
     _check(
