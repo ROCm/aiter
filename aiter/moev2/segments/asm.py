@@ -272,11 +272,12 @@ def fused_moe_1stage(
 
         E, model_dim, _inter_dim = get_inter_dim(w1.shape, w2.shape)
         if quant_type == QuantType.per_1x32:
-            # FLAT per_1x32 kernels are always xbf16: X stays bf16 and is
-            # dynamic-quantized to MXFP4 inside the kernel, so there is no host
-            # activation e8m0 scale to pack. Only the (not-yet-enabled) non-flat
-            # pre-quantized fp4 path and pre-quantized fp8 x for the gfx942 asm
-            # kernel carry a host scale that needs sorting.
+            # FLAT per_1x32 kernels work only with xbf16 on, non-flat ones only
+            # with xbf16 off. FLAT: X stays bf16 and is dynamic-quantized to MXFP4
+            # inside the kernel, so there is no host activation e8m0 scale to pack.
+            # Non-flat: the kernel reads fp4 X, with a host scale that needs
+            # sorting, as does pre-quantized fp8 X for the gfx942 asm kernel. The
+            # other pairing faults or gives NaN (todo 5.65).
             if not xbf16 and not mxfp8_sorted:
                 a1_scale = mxfp4_moe_sort_fwd(
                     a1_scale,
@@ -694,11 +695,13 @@ class AsmFmoe1Stage(Segment):
 
     def param_space(self, p):
         """Legacy's `gen_1stage_asm_task`: the kernels of the 1-stage tables (`xbf16`:
-        the gfx950 `blockscaleBf16` table for 1x128 fp8), `block_m` their `subGU_m`,
-        `flat` from the table. A kernel whose `subGU_n` does not divide `inter_dim`, or
-        with `smf`, is left out. Post-reduce kernels are listed only for MXFP4 x MXFP4
-        into bf16 with `inter_dim` equal to their `subGU_n`; they are per-1x32's only
-        candidates."""
+        the `blockscaleBf16` table for 1x128 fp8, which legacy reads on gfx950 only),
+        `block_m` their `subGU_m`, `flat` from the table. A kernel whose `subGU_n` does
+        not divide `inter_dim`, or with `smf`, is left out. Per-1x32 reads the
+        `pertokenMXfp4` table: legacy times its post-reduce kernels, for MXFP4 x MXFP4
+        into bf16 with `inter_dim` equal to their `subGU_n`; v2 adds the others, which
+        legacy's tuner does not time: a FLAT kernel with `xbf16` unless the input is
+        fp4 already, a non-flat one without it and for fp4 X only."""
         if not (
             self.accepts(p)
             and tunable(p)
@@ -706,45 +709,73 @@ class AsmFmoe1Stage(Segment):
             and p.w1.dtype != torch.int4
         ):
             return ()
+        if p.quant_type == QuantType.per_1x32:
+            # A FLAT kernel works only with `xbf16` on, a non-flat one only with it
+            # off: a FLAT kernel quantizes bf16 X itself, a non-flat one reads fp4 X
+            # and its sorted host scales. The launcher takes either X for any kernel
+            # of the table, and the other pairing faults (non-flat, `xbf16` on) or
+            # gives NaN (FLAT, `xbf16` off) (todo 5.65). It raises unless `model_dim`
+            # is a positive multiple of 512.
+            if p.shape.model_dim < 512 or p.shape.model_dim % 512:
+                return ()
+            # Dispatch discards a SiTUv2 row on preshuffled weights
+            # (`resolver._situv2_asm_row`).
+            if p.activation.activation == ActivationType.Situv2 and p.any_shuffled:
+                return ()
+            fp4_x = p.act_in.dtype == dtypes.fp4x2
+            bf16_x = p.in_dtype != dtypes.fp4x2
+            post_reduce_fits = (
+                fp4_x and p.w1.dtype == dtypes.fp4x2 and p.out_dtype == dtypes.bf16
+            )
+            out = []
+            for name, tile_m, tile_n, flat in _fmoe_1stage_fits(p, "pertokenMXfp4"):
+                if flat == AsmMoeMode.POST_REDUCE:
+                    fits = post_reduce_fits and p.shape.inter_dim == tile_n
+                else:
+                    fits = bf16_x if flat else fp4_x
+                if fits:
+                    xbf16 = bool(flat) and flat != AsmMoeMode.POST_REDUCE
+                    out.append(
+                        Params(kernel=name, block_m=tile_m, xbf16=xbf16, flat=flat)
+                    )
+            return tuple(out)
         quant = {dtypes.i8: "Int8", dtypes.fp8: "Fp8"}.get(p.act_in.dtype, "")
         blockscale = p.quant_type == QuantType.per_1x128
-        if p.quant_type == QuantType.per_1x32:
-            tables = [("pertokenMXfp4", False)]
-        else:
-            tables = [(("blockscale" if blockscale else "pertoken") + quant, False)]
-        if blockscale and p.act_in.dtype == dtypes.fp8 and p.arch == "gfx950":
+        tables = [(("blockscale" if blockscale else "pertoken") + quant, False)]
+        if blockscale and p.act_in.dtype == dtypes.fp8:
             tables.append(("blockscaleBf16", True))
-        post_reduce_fits = (
-            p.quant_type == QuantType.per_1x32
-            and p.act_in.dtype == dtypes.fp4x2
-            and p.w1.dtype == dtypes.fp4x2
-            and p.out_dtype == dtypes.bf16
-        )
         return tuple(
             Params(kernel=name, block_m=tile_m, xbf16=xbf16, flat=flat)
             for quant_name, xbf16 in tables
-            for name, tile_m, tile_n, smf, flat in _fmoe_1stage_kernels(
-                _fmoe_1stage_table(p, quant_name)
-            )
-            if smf == 0
-            and p.shape.inter_dim % tile_n == 0
-            and (
-                (post_reduce_fits and not xbf16 and p.shape.inter_dim == tile_n)
-                if flat == AsmMoeMode.POST_REDUCE
-                else p.quant_type != QuantType.per_1x32
-            )
+            for name, tile_m, _, flat in _fmoe_1stage_fits(p, quant_name)
         )
+
+
+def _fmoe_1stage_fits(p, quant):
+    """`(knl_name, subGU_m, subGU_n, flat)` of the table with quant part `quant` whose
+    `subGU_n` divides `inter_dim`, without `smf`."""
+    return tuple(
+        (name, tile_m, tile_n, flat)
+        for name, tile_m, tile_n, smf, flat in _fmoe_1stage_kernels(
+            _fmoe_1stage_table(p, quant)
+        )
+        if smf == 0 and p.shape.inter_dim % tile_n == 0
+    )
 
 
 def _fmoe_1stage_table(p, quant) -> str:
     """The path of the 1-stage kernel table with quant part `quant` (`pertokenFp8`, ...)
-    that legacy's `gen_1stage_asm_task` reads for `p`, by output dtype as `asm_fmoe.cu`
-    picks it."""
+    for `p`, named as legacy's `gen_1stage_asm_task` names it, by output dtype as
+    `asm_fmoe.cu` picks it. Situv2 and Swiglu (`swiglu_oai`), which legacy's tuner
+    maps to no directory, have their per-1x32 tables."""
     from aiter.jit.core import AITER_ASM_DIR
 
-    act = {ActivationType.Silu: "silu", ActivationType.Gelu: "gelu"}.get(
-        p.activation.activation, ""
-    )
+    act = {
+        ActivationType.Silu: "silu",
+        ActivationType.Gelu: "gelu",
+        ActivationType.Situv2: "situv2",
+        ActivationType.Swiglu: "swiglu_oai",
+    }.get(p.activation.activation, "")
     up = 1 if p.is_g1u1 else 0
     tkw1 = "_tkw1" if "doweight_stage1" in p.features else ""
     out = "fp16" if p.out_dtype == dtypes.fp16 else "bf16"
