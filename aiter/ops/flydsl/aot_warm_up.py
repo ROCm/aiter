@@ -323,7 +323,10 @@ def _stamp_env() -> list:
 # and removed; one whose variables or sources are others is another
 # environment's (a rank with a variable of its own, a second deployment or
 # another aiter on the same directory) and stays beside this one's, up to
-# ``_MAX_DEP_STAMPS`` of them. Nothing is listed by hand: an edit to a file
+# ``_MAX_DEP_STAMPS`` of them. A table is recorded with the value of the
+# variable that names it (``AITER_CONFIG_*``, no variable of ``env``): a
+# process that points it at another table is another environment, which
+# leaves the stamp to the one that read it. Nothing is listed by hand: an edit to a file
 # the replay never imported leaves the stamp, and a table an op starts to
 # read is in the next stamp. Not seen: a variable read through a name that
 # is no literal in the sources (``COMMON_ENV`` and the AOT caches' declared
@@ -391,15 +394,23 @@ def replay_deps(sources, reads: dict, named=()) -> dict:
         for found in _READ_ENV.findall(source):
             names.update(name.decode() for name in found if name)
     env = {n: os.environ.get(n) for n in sorted(names) if "(" not in n and _host_env(n)}
-    tables = [
-        {"config": list(config), "sha": _file_digest(path)}
-        for config, path in sorted(reads.items())
-    ]
+    tables = [_table_dep(config, path) for config, path in sorted(reads.items())]
     tables += [
         {"path": os.path.abspath(path), "sha": _file_digest(path)}
         for path in sorted(set(named))
     ]
     return {"sources": hashes, "env": env, "tables": tables}
+
+
+def _table_dep(config, path: str) -> dict:
+    """A tuned table a replay read (``AITER_CONFIGS.get_config_file(*config)``
+    answered ``path``), for its stamp: the table's hash, and the value of
+    the variable that names it (``config[0]``)."""
+    return {
+        "config": list(config),
+        "sha": _file_digest(path),
+        "set_to": os.environ.get(config[0]),
+    }
 
 
 @functools.cache
@@ -422,7 +433,11 @@ def deps_changed(deps: dict) -> tuple | None:
     for table in deps.get("tables", ()):
         if "config" in table:
             config = tuple(table["config"])
-            path = _config_file(config, os.environ.get(config[0]))
+            set_to = os.environ.get(config[0])
+            if "set_to" in table and set_to != table["set_to"]:
+                # Another table named: another environment's stamp.
+                return "env", f"{config[0]} is {set_to!r}, was {table['set_to']!r}"
+            path = _config_file(config, set_to)
         else:
             path = table["path"]
         if _file_digest(path) != table["sha"]:
@@ -948,7 +963,8 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
     a process started ``AITER_FLYDSL_AOT_WARM_UP_RETRY`` seconds later
     (default 3600), ``_MAX_TRIES`` times in all: after that only when its
     ``.failed`` file is removed, or the table, the sources or the toolchain
-    change. (This process does not try again: a warm-up is settled once.)
+    change (a call replay's: or it ran under another environment's
+    variables). (This process does not try again: a warm-up is settled once.)
     ``since`` is when a rank began to wait for the lock: a failure after that
     is another rank's try, whatever the delay."""
     if stamp.exists() or valid_stamp(stamp) is not None:
@@ -961,15 +977,18 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
         return None
     if recorded:
         # A call replay's failure, with what it depended on: one of a source
-        # or a table that changed since is no failure of what is there now.
+        # or a table that changed since, or of another environment's
+        # variables (another value of a variable its sources name, another
+        # table named), is no failure of what is there now.
         try:
             changed = deps_changed(json.loads(recorded))
         except (ValueError, AttributeError, TypeError):  # no record of ours
             changed = None
-        if changed is not None and changed[0] != "env":
+        if changed is not None:
             # Not a failure of what is there now: run it. (The file stays:
-            # it is another aiter's while two share the directory, and the
-            # next failure, or stamp, of this one replaces it.)
+            # it is another aiter's or environment's while two share the
+            # directory, and the next failure, or stamp, of this one
+            # replaces it.)
             logger.info(f"FlyDSL AOT warm-up: {failed.name} is stale ({changed[1]})")
             return None
     retry, tries = env_number(_RETRY_ENV, _DEFAULT_RETRY, minimum=0), _tries(failed)

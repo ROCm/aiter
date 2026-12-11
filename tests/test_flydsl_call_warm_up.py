@@ -1267,7 +1267,14 @@ def replay_env(tmp_path, monkeypatch, entry):
     table = tmp_path / "tuned.csv"
     table.write_text("a,b\n1,2\n")
     state = SimpleNamespace(
-        commands=[], returncode=0, fail=(), delay=0.0, running=0, most=0, table=table
+        commands=[],
+        returncode=0,
+        fail=(),
+        delay=0.0,
+        running=0,
+        most=0,
+        table=table,
+        tables=[],  # more tables a replay reads: (config, path) callables
     )
     guard = threading.Lock()
 
@@ -1280,7 +1287,10 @@ def replay_env(tmp_path, monkeypatch, entry):
                 )
             },
             "tables": [
-                {"path": str(table), "sha": aot_warm_up._file_digest(str(table))}
+                {"path": str(table), "sha": aot_warm_up._file_digest(str(table))},
+                *aot_warm_up.replay_deps([], dict(read() for read in state.tables))[
+                    "tables"
+                ],
             ],
         }
 
@@ -1404,6 +1414,60 @@ def test_a_stamp_holds_while_what_its_replay_depended_on_does(
         replay_env.source_digest = f"edit {n}"
         assert again() == aot_warm_up.WARMED_UP
     assert len(stamps()) == aot_warm_up._MAX_DEP_STAMPS
+
+
+def test_another_environment_s_table_and_failure_are_left_to_it(
+    replay_env, monkeypatch, tmp_path
+):
+    """A tuned table a variable names (``AITER_CONFIG_*``, which is no
+    variable of a stamp's ``env``) that another process points elsewhere
+    is another environment's, not a table that changed: each keeps its own
+    stamp. A replay that failed under another environment's variables does
+    not hold this one's back."""
+    from aiter.ops.flydsl import aot_warm_up
+
+    name = "AITER_CONFIG_TEST_FMOE"
+    tables = {None: tmp_path / "a.csv", "b": tmp_path / "b.csv"}
+    tables[None].write_text("token\n1\n")
+    tables["b"].write_text("token\n2\n")
+    config = (name, str(tables[None]), "tuned_test_fmoe")
+
+    def config_file(config, set_to):
+        return str(tables[set_to])
+
+    monkeypatch.setattr(aot_warm_up, "_config_file", config_file)
+    replay_env.tables.append(
+        lambda: (config, config_file(config, os.environ.get(name)))
+    )
+    signature = _sig(**_call(4, limit=7.0))
+
+    def warm(set_to, signature=signature):
+        replay_env.new_process()
+        if set_to is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, set_to)
+        return cw.warm_up_call(signature)
+
+    assert warm(None) == aot_warm_up.WARMED_UP
+    assert warm("b") == aot_warm_up.WARMED_UP
+    assert warm(None) == aot_warm_up.ALREADY_WARMED_UP
+    assert warm("b") == aot_warm_up.ALREADY_WARMED_UP
+    assert len(replay_env.commands) == 2
+    # The table itself changed: stale, as before.
+    tables[None].write_text("token\n3\n")
+    assert warm(None) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 3
+    # A failure under another value of a variable the sources name.
+    other = _sig(**_call(4, limit=3.0))
+    monkeypatch.setenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "16")
+    replay_env.returncode = 1
+    assert warm(None, other) == aot_warm_up.FAILED
+    replay_env.returncode = 0
+    assert warm(None, other) == aot_warm_up.FAILED  # its own: not at once
+    monkeypatch.delenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND")
+    assert warm(None, other) == aot_warm_up.WARMED_UP
+    assert len(replay_env.commands) == 5
 
 
 def test_what_a_replay_depended_on_is_what_it_imported_and_read(monkeypatch, tmp_path):
