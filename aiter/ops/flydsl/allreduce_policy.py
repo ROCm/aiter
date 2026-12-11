@@ -35,6 +35,10 @@ The one-shot window may overlap the mesh and the ring windows:
 ``QuickAllReduce`` runs before ``CustomAllreduce``, and with quantization on,
 the mesh and the ring take their payloads first.
 
+``SP_INT4_WINDOWS`` is the same kind of decision for the INT4 sequence-parallel
+reduce-scatter / all-gather: one ``Window`` per ``(arch, link, world_size)``, and
+no row means those collectives do not run INT4 there.
+
 ``resolve_family_policy`` gives the policy for a given rank: the table row for the
 host's arch and link, with the ``AITER_FLY_AR_<ALG>_{MIN,MAX}_BYTES``
 overrides applied.
@@ -147,6 +151,19 @@ class AllReduceAlgorithm(enum.Enum):
     TwoShotRing = "ring"
 
 
+def check_platform(arch: str, link: str, world_size: int) -> None:
+    """Raise ``ValueError`` unless *(arch, link, world_size)* is a platform the
+    kernels support: the check of every policy key."""
+    if arch not in SUPPORTED_ARCHS:
+        raise ValueError(f"arch must be one of {SUPPORTED_ARCHS}, got {arch!r}")
+    if link not in LINKS:
+        raise ValueError(f"link must be one of {LINKS}, got {link!r}")
+    if world_size not in SUPPORTED_WORLDS:
+        raise ValueError(
+            f"world_size must be one of {SUPPORTED_WORLDS}, got {world_size}"
+        )
+
+
 @dataclass(frozen=True)
 class Window:
     """A range of payload sizes in bytes: ``min`` inclusive, ``max`` exclusive.
@@ -221,16 +238,7 @@ class FamilyPolicy:
     ring: Window | None
 
     def __post_init__(self):
-        if self.arch not in SUPPORTED_ARCHS:
-            raise ValueError(
-                f"arch must be one of {SUPPORTED_ARCHS}, got {self.arch!r}"
-            )
-        if self.link not in LINKS:
-            raise ValueError(f"link must be one of {LINKS}, got {self.link!r}")
-        if self.world_size not in SUPPORTED_WORLDS:
-            raise ValueError(
-                f"world_size must be one of {SUPPORTED_WORLDS}, got {self.world_size}"
-            )
+        check_platform(self.arch, self.link, self.world_size)
         mesh, ring = self.mesh, self.ring
         if mesh is None or mesh.is_empty or ring is None or ring.is_empty:
             return
@@ -396,6 +404,39 @@ def _index(rows):
 
 
 _POLICY_BY_KEY = _index(FAMILY_POLICIES)
+
+
+# Level 1b: sequence-parallel windows
+# ===================================
+#
+# The payload sizes at which the INT4 sequence-parallel reduce-scatter and
+# all-gather (``aiter.dist.device_communicators.sp_collectives``) replace the
+# caller's exact collective, keyed ``(arch, link, world_size)``. The payload is
+# the full ``[world_size * rows, H]`` tensor (the reduce-scatter input, the
+# all-gather output), without the padding to whole tiles; ``min`` is inclusive
+# and ``max`` exclusive, as above. A missing row disables them. There is no
+# environment override.
+#
+#   gfx950 / xGMI / TP2  [8 MiB, inf) -- the lower bound the INT4 path was
+#       checked against end to end (GSM8K) on MI355X TP2. Below it the INT4
+#       crossover has not been swept and the accuracy has not been signed off.
+#       Unlike the mesh all-reduce floor (512 KiB), it is the single-phase
+#       modes' only floor: the engine's ``min_bytes`` does not apply to them.
+#       A gate of about 1 MiB, run with the INT4 all-reduces' gate lowered
+#       too, lost about half a GSM8K point in #7444.
+SP_INT4_WINDOWS: dict[tuple[str, str, int], Window] = {
+    ("gfx950", "xgmi", 2): Window(8 * MiB, None),
+}
+# A mistyped key would silently disable the INT4 path; fail at import instead.
+for _key in SP_INT4_WINDOWS:
+    check_platform(*_key)
+del _key
+
+
+def sp_int4_window(*, arch: str | None, link: str, world_size: int) -> Window | None:
+    """The INT4 sequence-parallel window of *(arch, link, world_size)*, or None
+    when this platform has none."""
+    return SP_INT4_WINDOWS.get((arch, link, int(world_size)))
 
 
 # Level 2: configuration ladders
