@@ -1,6 +1,6 @@
 name: FFM Triton Tests
 
-run-name: "FFM attn_res and barrier | PR 7789 @ 951585e4b | ${{ inputs.runner }}"
+run-name: "FFM attn_res and barrier | PR 7789 @ 951585e4b | CDNA5 Triton | ${{ inputs.runner }}"
 
 on:
   workflow_dispatch:
@@ -20,6 +20,8 @@ permissions:
 env:
   FFM_IMAGE: rocm/ffm-dev:latest
   FFM_TRITON_COMMIT: 6cf030fe7bffce12a5712e20fb507a51d5123f10
+  TRITON_CDNA5_BACKPORT: 3684055ab7c35e86b12f5b07ca68ebb13d2a9aab
+  TRITON_CDNA5_PATCH_SHA256: a14215dd5b2abe1c74cb055dfe41fac04ad41b332e643dbd31add365efe62894
   AITER_TEST_SHA: 951585e4bb02d228d940b2acc2f66ce4de49efa8
 
 jobs:
@@ -40,6 +42,15 @@ jobs:
 
       - name: Verify source revision
         run: test "$(git rev-parse HEAD)" = "${AITER_TEST_SHA}"
+
+      - name: Fetch and verify the upstream Triton CDNA5 alias patch
+        run: |
+          set -euo pipefail
+          patch_file="${RUNNER_TEMP}/triton-cdna5.patch"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/ROCm/triton/commit/${TRITON_CDNA5_BACKPORT}.patch" \
+            --output "${patch_file}"
+          printf '%s  %s\n' "${TRITON_CDNA5_PATCH_SHA256}" "${patch_file}" | sha256sum --check
 
       - name: Docker login
         env:
@@ -96,7 +107,9 @@ jobs:
             --security-opt seccomp=unconfined \
             --shm-size=16gb \
             -e FFM_TRITON_COMMIT="${FFM_TRITON_COMMIT}" \
+            -e TRITON_CDNA5_BACKPORT="${TRITON_CDNA5_BACKPORT}" \
             -v "${GITHUB_WORKSPACE}:/workspace" \
+            -v "${RUNNER_TEMP}/triton-cdna5.patch:/tmp/triton-cdna5.patch:ro" \
             -w /workspace \
             "${FFM_IMAGE}" \
             bash -l -s <<'FFM_DOCKER_SCRIPT'
@@ -136,9 +149,27 @@ jobs:
               fi
               export LLVM_SYSPATH="${FFM_LLVM_DIRS[0]}"
               git -C "${TRITON_SOURCE_DIR}" checkout --detach "${FFM_TRITON_COMMIT}"
+              # Backport the Python alias while retaining the FFM LLVM and lowering.
+              git -C "${TRITON_SOURCE_DIR}" apply --index \
+                --include='python/triton/experimental/gluon/*' /tmp/triton-cdna5.patch
+              echo "FFM Triton base: ${FFM_TRITON_COMMIT}, CDNA5 alias: ${TRITON_CDNA5_BACKPORT}"
+              echo "FFM Triton source tree: $(git -C "${TRITON_SOURCE_DIR}" write-tree)"
               MAX_JOBS=32 python3 -m pip install \
                 --break-system-packages --no-build-isolation -e "${TRITON_SOURCE_DIR}"
-              python3 -c 'import inspect; import triton; from triton.experimental.gluon.language.amd.gfx1250 import tdm; update_params = inspect.signature(tdm.update_tensor_descriptor).parameters; gather_params = inspect.signature(tdm.async_gather).parameters; assert "clamp_bounds" in update_params; assert list(gather_params)[:3] == ["desc", "src_row_indices", "dst"]; print(f"FFM Triton: {triton.__version__} ({triton.__file__})")'
+              python3 - <<'PY'
+          import inspect
+
+          import triton
+          from triton.experimental.gluon.language import amd
+
+          assert amd.cdna5.buffer_load is amd.gfx1250.buffer_load
+          assert amd.cdna5.buffer_store is amd.gfx1250.buffer_store
+          tdm = amd.cdna5.tdm
+          assert tdm is amd.gfx1250.tdm
+          assert "clamp_bounds" in inspect.signature(tdm.update_tensor_descriptor).parameters
+          assert list(inspect.signature(tdm.async_gather).parameters)[:3] == ["desc", "src_row_indices", "dst"]
+          print(f"FFM Triton with gl.amd.cdna5: {triton.__version__} ({triton.__file__})")
+          PY
 
               echo "==== Python packages before reinstall ===="
               python3 -m pip show torch triton amd-triton triton-kernels amd-aiter aiter || true
