@@ -42,6 +42,7 @@ from .mxfp4 import (
     mxfp4_row_rejection,
     swiglu_bias,
     unquantized_layout_input,
+    with_doweight,
 )
 from .stage import Stage1, Stage2
 
@@ -225,7 +226,7 @@ class OpusGemm2(Stage2):
 
     @property
     def capabilities(self):
-        return a8w4_caps()
+        return with_doweight(a8w4_caps())
 
     def owns(self, kernel) -> bool:
         return (
