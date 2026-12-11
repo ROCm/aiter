@@ -2,6 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """CPU-only tests for the experimental wrapper; the native launch is mocked."""
 
+import sys
+
 import pytest
 import torch
 
@@ -32,7 +34,7 @@ def test_paged_wrapper_prepares_scales_and_output(monkeypatch, inputs):
     )
 
     out, lse = mha._muse_mha_fp8_paged(
-        *inputs, 257, 0.5, 2.0, 1.5, softmax_scale=0.25, window_size=2048
+        *inputs, 257, 0.5, 3.0, 1.5, softmax_scale=0.25, window_size=2048
     )
     assert len(calls) == 1
     q, k, v, page_table, unit_scales, native_out, native_lse, *scalars = calls[0]
@@ -43,7 +45,8 @@ def test_paged_wrapper_prepares_scales_and_output(monkeypatch, inputs):
     assert out.shape == (1, 2, 128, 64) and out.dtype == torch.bfloat16
     assert out.stride() == (16384, 64, 128, 1)
     assert lse.shape == (1, 128, 2) and lse.dtype == torch.float32
-    assert scalars == [257, 0.25, 1.5, 2048]
+    # The native scalar folds q_scale * k_scale * softmax_scale = 0.5 * 3 * 0.25.
+    assert scalars == [257, 0.375, 1.5, 2048]
 
 
 @pytest.mark.parametrize(
@@ -81,3 +84,7 @@ def test_paged_wrapper_sizes_batched_multi_tile_outputs(monkeypatch):
     assert lse.shape == (3, 128, 300)
     assert unit_scales.numel() == 3 * 128 * 2 * 256 * 2 + 4096
     assert calls[0][7:] == (400, 0.125, 1.0, 300)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))
