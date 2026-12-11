@@ -14,14 +14,19 @@ Usage:
     python op_tests/op_benchmarks/triton/bench_qsa.py --op logits \
         --index-dtype fp4 --stacked-decode
     python op_tests/op_benchmarks/triton/bench_qsa.py --op gqa --kv-dtype fp8
+    python op_tests/op_benchmarks/triton/bench_qsa.py --qwen4 --tp-size 2 \
+        --rot-bufs-min-pool-len 16 --graph-kernels-per-graph 128
 """
 
 import functools
+import json
 import math
+from pathlib import Path
 
 import torch
 import triton
 
+from aiter import logger
 from aiter.ops.qsa import (
     qsa_cache_row_layout,
     qsa_paged_mqa_logits,
@@ -519,6 +524,73 @@ def bench_gqa(args):
     _run.run(save_path="." if args.o else None, print_data=True, show_plots=False)
 
 
+# -- Qwen4 BF16 sparse paged GQA ------------------------------------------
+
+
+def make_qwen4_gqa_pool(args, batch, query_tokens):
+    """Build rotating selections into one large BF16 KV pool."""
+    from op_tests.triton_tests.attention.test_qsa import _make_bf16_gqa_metadata
+
+    heads, kv_heads = 16 // args.tp_size, max(1, 2 // args.tp_size)
+    page_bytes = 2 * args.page_size * kv_heads * 256 * 2
+    pages = int(args.kv_pool_gib * 1024**3) // page_bytes
+    if pages < batch * triton.cdiv(args.context_length, args.page_size):
+        raise ValueError("KV pool cannot hold the requested contexts")
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
+    metadata = functools.partial(
+        _make_bf16_gqa_metadata,
+        batch,
+        query_tokens,
+        heads,
+        args.page_size,
+        args.context_length,
+        pages,
+    )
+
+    def fixed():
+        k = torch.randn(
+            pages, args.page_size, kv_heads, 256, dtype=torch.bfloat16, device="cuda"
+        )
+        return k, torch.randn_like(k)
+
+    bencher.build_pool(
+        [metadata],
+        [["q", "logical_indices", "block_table", "token_to_request"]],
+        inp_gen_fixed_fns=[fixed],
+        inp_fixed_keys=[["k_cache", "v_cache"]],
+    )
+    return bencher
+
+
+def bench_qwen4_gqa(args):
+    """Measure decode and four-query verify at the selected TP layout."""
+    results = []
+    for query_tokens in args.query_tokens:
+        for batch in args.batch_sizes:
+            torch.manual_seed(321)
+            bencher = make_qwen4_gqa_pool(args, batch, query_tokens)
+            us = bencher.bench(qsa_sparse_paged_gqa) * 1000
+            result = {
+                "tp_size": args.tp_size,
+                "batch": batch,
+                "query_tokens": query_tokens,
+                "query_rows": batch * query_tokens,
+                "context": args.context_length,
+                "page_size": args.page_size,
+                "kv_pool_gib": args.kv_pool_gib,
+                "rotations": len(bencher.rot_bufs),
+                "latency_us": us,
+            }
+            results.append(result)
+            logger.info("Qwen4 GQA: %s", result)
+            del bencher
+    if args.json_output is not None:
+        args.json_output.parent.mkdir(parents=True, exist_ok=True)
+        args.json_output.write_text(json.dumps(results, indent=2) + "\n")
+
+
 # -- main -----------------------------------------------------------------
 
 
@@ -551,13 +623,38 @@ def parse_args():
         default=False,
         help="Score decode-sized calls with the stacked-head MFMA scorer",
     )
+    parser.add_argument("--qwen4", action="store_true", help="Benchmark BF16 Qwen4 GQA")
+    parser.add_argument("--tp-size", type=int, choices=(1, 2, 4), default=2)
+    parser.add_argument(
+        "--batch-sizes", type=int, nargs="+", default=[1, 2, 4, 8, 16, 32]
+    )
+    parser.add_argument(
+        "--query-tokens", type=int, nargs="+", choices=(1, 4), default=[1, 4]
+    )
+    parser.add_argument("--page-size", type=int, choices=(1, 16, 64), default=1)
+    parser.add_argument("--context-length", type=int, default=8000)
+    parser.add_argument("--kv-pool-gib", type=float, default=8.0)
+    parser.add_argument("--json-output", type=Path)
     parser.add_argument("-o", action="store_true", default=False)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.qwen4 and (
+        min(args.batch_sizes) < 1
+        or args.context_length < BUDGET
+        or args.kv_pool_gib <= 0
+        or args.kv_dtype != "bf16"
+    ):
+        parser.error(
+            "Qwen4 needs positive batch/pool sizes, context >= 2048 and BF16 KV"
+        )
+    return args
 
 
 def main():
     args = parse_args()
     torch.manual_seed(0)
+    if args.qwen4:
+        bench_qwen4_gqa(args)
+        return
 
     if args.op in ("select", "logits", "all"):
         bench_select(args)
