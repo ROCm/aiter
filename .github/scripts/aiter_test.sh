@@ -34,6 +34,15 @@ if [[ -z "${GPU_ARCHS:-}" ]]; then
     fi
 fi
 
+# The multi-GPU ops map their peers' buffers with hipIpc (e.g. MegaMoeTP's
+# SymmetricArena), which in a container on the host network needs the legacy IPC
+# mode. Without it the peer mappings are not reliable: MegaMoE TP reads wrong data
+# (ar big-M) or faults on a write to a read-only page.
+if [[ "$MULTIGPU" == "TRUE" ]]; then
+    export HSA_ENABLE_IPC_MODE_LEGACY="${HSA_ENABLE_IPC_MODE_LEGACY:-1}"
+    echo "Using HSA_ENABLE_IPC_MODE_LEGACY=${HSA_ENABLE_IPC_MODE_LEGACY}" | tee -a latest_test.log
+fi
+
 files=()
 failedFiles=()
 

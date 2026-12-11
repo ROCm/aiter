@@ -296,6 +296,18 @@ def _check_timeout(rank, device, tp, failures):
     ref = _reference(
         _combine(inter, rev, sw, tokens, topk, experts, hidden), tokens, group
     )
+    # The last rank skips the first launch below, so its launch after reset would be
+    # its first of this kernel (RMAX differs from the other checks): the kernel load
+    # can keep it past the 0.05 s limit of the other ranks. A launch on a comm with
+    # the default limit loads the kernel on every rank first.
+    warm = MoeCombineReduceScatter(tp.cpu_group, tokens, hidden, topk)
+    try:
+        torch.cuda.synchronize()
+        dist.barrier(group=tp.cpu_group)
+        if _bad(_run(inter, rev, sw, tokens, warm), ref):
+            failures.append(f"rank {rank}: launch before the time-out is wrong")
+    finally:
+        warm.close()
     comm = MoeCombineReduceScatter(tp.cpu_group, tokens, hidden, topk, timeout_s=0.05)
     try:
         torch.cuda.synchronize()
