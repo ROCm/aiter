@@ -252,16 +252,27 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
 
             # A slower but correct candidate may replace a repeatably incorrect
             # winner, or introduce a default when only a fallback tag exists.
-            for tag, status in (
-                ("", "mismatch:err_ratio=1"),
-                ("", "error:output is all zeros (kernel produced no output); details"),
-                ("flydsl_fallback", "error:launch"),
+            for source_row, tag, status in (
+                (native, "", "mismatch:err_ratio=1"),
+                (
+                    native,
+                    "",
+                    "error:output is all zeros (kernel produced no output); details",
+                ),
+                (native, "", "mismatch:nonfinite output; details"),
+                (native, "flydsl_fallback", "error:launch"),
+                (legacy, "", "error:launch"),
+                (bare, "", "error:launch"),
             ):
-                with self.subTest(tag=tag):
+                with self.subTest(
+                    tag=tag, dtype=source_row["q_dtype_a"], status=status
+                ):
                     pd.DataFrame(
-                        [dict(native, _tag=tag)], columns=tuner.columns + ["_tag"]
+                        [dict(source_row, _tag=tag)], columns=tuner.columns + ["_tag"]
                     ).to_csv(output, index=False)
-                    if tag == "flydsl_fallback":
+                    if tag == "flydsl_fallback" or source_row is not native:
+                        original = tuned.read_table(str(output), tuner.keys, False)
+                        self.assertIsNone(tuned.lookup(problem, original))
                         shape_file = output.with_name("untuned.csv")
                         pd.DataFrame([valid]).to_csv(shape_file, index=False)
                         args = SimpleNamespace(
@@ -296,6 +307,33 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                         tuned.lookup(problem, tables)["kernelName1"],
                         f"impl__flydsl_gfx942__{config}",
                     )
+
+    def test_invalid_moe_reference_is_inconclusive(self):
+        import torch
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        finite = torch.tensor([1.0])
+        for value in (float("inf"), float("-inf"), float("nan")):
+            invalid = torch.tensor([value])
+            with self.subTest(value=value):
+                self.assertEqual(
+                    moe._invalid_output_status(invalid, finite),
+                    "mismatch:nonfinite output",
+                )
+                self.assertEqual(
+                    moe._invalid_output_status(finite, invalid),
+                    "error:nonfinite reference",
+                )
+                self.assertEqual(
+                    moe._invalid_output_status(invalid, invalid),
+                    "error:nonfinite reference",
+                )
+        self.assertIsNone(moe._invalid_output_status(finite, finite))
+        self.assertEqual(
+            moe._invalid_output_status(torch.zeros_like(finite), finite),
+            moe._ZERO_OUTPUT_ERROR,
+        )
 
     def test_numeric_arch_placeholders_in_tuner_and_serving(self):
         import pandas as pd
@@ -345,20 +383,22 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
 
         tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
         tuner.keys = ["token"]
-        shapes = pd.DataFrame({"token": [32, 64, 128, 256]})
+        shapes = pd.DataFrame({"token": [32, 64, 128, 256, 512, 1024]})
         mismatch = {"status": "mismatch:catastrophic err_ratio=1", "e2e_us": 37.0}
         error = {"status": "error:launch", "e2e_us": -1}
+        bad_reference = {"status": "error:nonfinite reference", "e2e_us": 37.0}
+        bad_output = {"status": "mismatch:nonfinite output", "e2e_us": 37.0}
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "tuned.csv"
-            shapes.assign(_tag=["", "flydsl_fallback", "", "0"]).to_csv(
+            shapes.assign(_tag=["", "flydsl_fallback", "", "0", "", ""]).to_csv(
                 output, index=False
             )
             with mock.patch.object(
                 tuner,
                 "_run_config_for_shapes",
                 side_effect=[
-                    [mismatch, error, error, mismatch],
-                    [mismatch, error, mismatch, error],
+                    [mismatch, error, error, mismatch, bad_reference, bad_output],
+                    [mismatch, error, mismatch, error, bad_reference, bad_reference],
                 ],
             ):
                 result = tuner._gfx942_e2e_baselines(None, shapes, output)

@@ -878,6 +878,16 @@ def sorted_stage1_cosine_diff_compare(ref, res, msg="", printLog=True):
 _ZERO_OUTPUT_ERROR = "error:output is all zeros (kernel produced no output)"
 
 
+def _invalid_output_status(out, ref):
+    if not _all_finite(ref):
+        return "error:nonfinite reference"
+    if not _all_finite(out):
+        return "mismatch:nonfinite output"
+    if out.count_nonzero() == 0 and ref.count_nonzero() > 0:
+        return _ZERO_OUTPUT_ERROR
+    return None
+
+
 def tensor_compare_diagnostics(
     ref, res, rtol=1e-2, atol=1e-2, max_items=3, sample_elements=4096
 ):
@@ -5871,13 +5881,10 @@ class FmoeTuner(TunerCommon):
                     doweight_stage1=doweight_stage1,
                     swiglu_limit=swiglu_limit,
                 )
-                if not _all_finite(out) or not _all_finite(ref):
+                invalid_status = _invalid_output_status(out, ref)
+                if invalid_status:
                     diag = tensor_compare_diagnostics(ref, out)
-                    status = f"error:nonfinite output or reference; {diag}"
-                    err_ratio = 1.0
-                elif out.count_nonzero() == 0 and ref.count_nonzero() > 0:
-                    diag = tensor_compare_diagnostics(ref, out)
-                    status = f"{_ZERO_OUTPUT_ERROR}; {diag}"
+                    status = f"{invalid_status}; {diag}"
                     err_ratio = 1.0
                 else:
                     err_ratio = checkAllclose(out, ref, msg=f"run_config {shape_str}")
@@ -7220,8 +7227,8 @@ class FmoeTuner(TunerCommon):
             from aiter.moev2.dispatch.tuned import default_tuned_rows
 
             existing = default_tuned_rows(existing)
-            keys = self._normalize_fp8_columns(existing[self.keys].copy())
-            stored = set(keys.itertuples(index=False, name=None))
+            # Serving indexes the literal dtype spelling in a tuned CSV.
+            stored = set(existing[self.keys].itertuples(index=False, name=None))
             for i in unresolved:
                 if tuple(shapes.loc[i, self.keys]) in stored:
                     print(
