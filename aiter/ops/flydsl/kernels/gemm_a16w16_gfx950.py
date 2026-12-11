@@ -13,7 +13,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.runtime.device import get_rocm_arch
 
 from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-from aiter.ops.flydsl.aot_launch import bind_aot
+from aiter.ops.flydsl.aot_launch import aot_factory, bind_aot
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_gfx950_utils import (
@@ -39,6 +39,17 @@ from .tensor_shim import (
 GEMM_A16W16_DTYPE_FP32 = 1
 GEMM_A16W16_DTYPE_BF16 = 2
 GEMM_A16W16_DTYPE_FP16 = 3
+SPLIT_K_WORKSPACE_MAX_ELEMS = 7 * 386 * 6288
+
+
+def split_k_workspace_supported(m, n, split_k, out_dtype_id, has_bias):
+    """Whether a split-K launch may reduce BF16 partials through the workspace."""
+    return (
+        out_dtype_id == GEMM_A16W16_DTYPE_BF16
+        and split_k > 1
+        and not has_bias
+        and split_k * m * n <= SPLIT_K_WORKSPACE_MAX_ELEMS
+    )
 
 
 @fx.struct
@@ -58,6 +69,7 @@ class GemmA16W16Gfx950Param:
     b_non_temporal: fx.Constexpr[bool]
     bpreshuffle: fx.Constexpr[bool]
     use_half_tile_interleaved: fx.Constexpr[bool]
+    use_split_k_workspace: fx.Constexpr[bool]
     a_is_transposed: fx.Constexpr[bool]
     b_is_transposed: fx.Constexpr[bool]
     has_bias: fx.Constexpr[bool]
@@ -115,6 +127,7 @@ def make_gemm_a16w16_gfx950_param(
     k_waves: int = 1,
     group_m: int = 0,
     use_half_tile_interleaved: bool = False,
+    use_split_k_workspace: bool = False,
     a_is_transposed: bool = False,
     b_is_transposed: bool = True,
     has_bias: bool = False,
@@ -216,8 +229,9 @@ def make_gemm_a16w16_gfx950_param(
             f"ldg_y_threads={ldg_y_threads}, ldg_x_threads={ldg_x_threads}, "
             f"block_threads={block_threads}"
         )
-    ldg_a_iters = (block_m * block_k) // (block_threads * async_load_vec_size)
-    ldg_b_iters = (block_n * block_k) // (block_threads * async_load_vec_size)
+    load_elems_per_iter = block_threads * async_load_vec_size
+    ldg_a_iters = (block_m * block_k + load_elems_per_iter - 1) // load_elems_per_iter
+    ldg_b_iters = (block_n * block_k + load_elems_per_iter - 1) // load_elems_per_iter
     if use_half_tile_interleaved:
         half_ldg_a_iters = ((block_m // 2) * block_k) // (
             block_threads * async_load_vec_size
@@ -245,22 +259,22 @@ def make_gemm_a16w16_gfx950_param(
                 f"block_threads={block_threads}, async_load_vec_size={async_load_vec_size}, "
                 f"half_ldg_b_iters={half_ldg_b_iters}"
             )
-    if ldg_a_iters * block_threads * async_load_vec_size != block_m * block_k:
+    if ldg_a_iters * load_elems_per_iter < block_m * block_k:
         raise ValueError(
-            "A async load tile must be exactly covered by whole-thread vector loads: "
+            "A async load tile is not covered by whole-thread vector loads: "
             f"block_m={block_m}, block_k={block_k}, "
             f"block_threads={block_threads}, async_load_vec_size={async_load_vec_size}, "
             f"ldg_a_iters={ldg_a_iters}, "
-            f"covered={ldg_a_iters * block_threads * async_load_vec_size}, "
+            f"covered={ldg_a_iters * load_elems_per_iter}, "
             f"required={block_m * block_k}"
         )
-    if ldg_b_iters * block_threads * async_load_vec_size != block_n * block_k:
+    if ldg_b_iters * load_elems_per_iter < block_n * block_k:
         raise ValueError(
-            "B async load tile must be exactly covered by whole-thread vector loads: "
+            "B async load tile is not covered by whole-thread vector loads: "
             f"block_n={block_n}, block_k={block_k}, "
             f"block_threads={block_threads}, async_load_vec_size={async_load_vec_size}, "
             f"ldg_b_iters={ldg_b_iters}, "
-            f"covered={ldg_b_iters * block_threads * async_load_vec_size}, "
+            f"covered={ldg_b_iters * load_elems_per_iter}, "
             f"required={block_n * block_k}"
         )
     assert (stages - 2) * (ldg_a_iters + ldg_b_iters) < 63
@@ -302,6 +316,7 @@ def make_gemm_a16w16_gfx950_param(
         b_non_temporal=b_non_temporal,
         bpreshuffle=bpreshuffle,
         use_half_tile_interleaved=use_half_tile_interleaved,
+        use_split_k_workspace=use_split_k_workspace,
         a_is_transposed=a_is_transposed,
         b_is_transposed=b_is_transposed,
         has_bias=has_bias,
@@ -329,6 +344,7 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
         name += "_kst4" if param.use_half_tile_interleaved else "_kst5"
     else:
         name += "_ks1"
+    name += "_skws" if param.use_split_k_workspace else ""
     name += f"_w{param.m_waves}x{param.n_waves}x{param.k_waves}"
     name += f"_gm{param.group_m}"
     name += f"_stg{param.k_stagger}" if param.k_stagger else ""
@@ -338,7 +354,8 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     a_layout = "t" if param.a_is_transposed else "n"
     b_layout = "t" if param.b_is_transposed else "n"
     name += f"_l{a_layout}{b_layout}"
-    name += "_phti" if param.use_half_tile_interleaved else "_pft"
+    # The suffix invalidates native FlyDSL artifacts of an older HTI body.
+    name += "_phti_lds3" if param.use_half_tile_interleaved else "_pft"
     return name
 
 
@@ -406,6 +423,7 @@ def make_gemm_ab_load_context(
     )
 
 
+@flyc.jit
 def async_load_to_lds(
     tile: AsyncLoadTile,
     context: GemmABLoadContext,
@@ -421,8 +439,34 @@ def async_load_to_lds(
     elem_bytes = tile.src_base.dtype.width // 8
     lds_ptr = tile.lds_base + fx.Int32(context.wave_offset) // elem_bytes
     g2s_copy_layout = fx.make_layout(async_load_vec_size, 1)
+    tile_elems = tile.outer_tile_size * block_k
+
+    def emit_load(lds_ptr, global_offset):
+        src = fx.make_view(tile.src_base + global_offset, g2s_copy_layout)
+        dst = fx.make_view(lds_ptr, g2s_copy_layout)
+        rocdl.sched_barrier(0)
+        if const_expr(tile.non_temporal):
+            # The async copy atom has no cache-policy operand. Keep the raw
+            # load async too, so the existing asyncmark/wait_asyncmark groups
+            # still track its completion. src_base is the buffer origin;
+            # lds_ptr is wave-uniform and hardware adds the lane offset.
+            rocdl.raw_ptr_buffer_load_async_lds(
+                fx.rocdl.get_buffer_rsrc(tile.src_base),
+                fx.to_llvm_ptr(lds_ptr),
+                fx.Int32(GFX950_DMA_BYTES).ir_value(),
+                fx.Int32(global_offset * elem_bytes).ir_value(),
+                fx.Int32(0).ir_value(),
+                fx.Int32(0).ir_value(),
+                aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2),
+            )
+        else:
+            fx.copy_atom_call(context.async_g2s_copy_atom, src, dst)
+        rocdl.sched_barrier(0)
+
     for i in range_constexpr(load_iters):
         global_tid = block_threads * i + tid
+        # Only an iteration that reaches past the tile needs the per-thread check.
+        all_threads_load = block_threads * (i + 1) * async_load_vec_size <= tile_elems
         if const_expr(tile.bpreshuffle):
             outer_local_idx = global_tid % 16 + global_tid // (block_k * 2) * 16
             k_local_idx = (
@@ -469,26 +513,10 @@ def async_load_to_lds(
                 + row % 16 * 8
                 + col % 8
             )
-        src = fx.make_view(tile.src_base + global_offset, g2s_copy_layout)
-        dst = fx.make_view(lds_ptr, g2s_copy_layout)
-        rocdl.sched_barrier(0)
-        if const_expr(tile.non_temporal):
-            # The async copy atom has no cache-policy operand. Keep the raw
-            # load async too, so the existing asyncmark/wait_asyncmark groups
-            # still track its completion. src_base is the buffer origin;
-            # lds_ptr is wave-uniform and hardware adds the lane offset.
-            rocdl.raw_ptr_buffer_load_async_lds(
-                fx.rocdl.get_buffer_rsrc(tile.src_base),
-                fx.to_llvm_ptr(lds_ptr),
-                fx.Int32(GFX950_DMA_BYTES).ir_value(),
-                fx.Int32(global_offset * elem_bytes).ir_value(),
-                fx.Int32(0).ir_value(),
-                fx.Int32(0).ir_value(),
-                aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2),
-            )
-        else:
-            fx.copy_atom_call(context.async_g2s_copy_atom, src, dst)
-        rocdl.sched_barrier(0)
+        if const_expr(all_threads_load):  # noqa: SIM114
+            emit_load(lds_ptr, global_offset)
+        elif global_tid * async_load_vec_size < tile_elems:
+            emit_load(lds_ptr, global_offset)
         if i < load_iters - 1:
             lds_ptr = lds_ptr + block_threads * async_load_vec_size
 
@@ -569,6 +597,7 @@ def gemm_a16w16_gfx950_kernel(
     param: GemmA16W16Gfx950Param,
 ):
     is_split_k = param.is_split_k
+    atomic_split_k = is_split_k and not param.use_split_k_workspace
     is_slice_k = param.k_waves > 1
     block_m = param.block_m
     block_n = param.block_n
@@ -590,7 +619,7 @@ def gemm_a16w16_gfx950_kernel(
         if const_expr(param.out_dtype_id == GEMM_A16W16_DTYPE_FP32)
         else elem_dtype
     )
-    if const_expr(is_split_k):
+    if const_expr(atomic_split_k):
         splitk_protocol = SplitKProtocol(
             block_m,
             block_n,
@@ -607,7 +636,10 @@ def gemm_a16w16_gfx950_kernel(
     num_pid_m = (m + block_m - 1) // block_m
     num_pid_n = (n + block_n - 1) // block_n
     block_swizzle = BlockSwizzle(
-        NUM_XCDS=8, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
+        NUM_XCDS=8,
+        NUM_PIDS_THRESHOLD=256,
+        GROUP_M=param.group_m,
+        GROUP_M_ON_ALL_GRIDS=True,
     )
     bid_m, bid_n = block_swizzle.swizzle(num_pid_m, num_pid_n, fx.block_idx.x)
     ks_idx = fx.block_idx.y
@@ -649,12 +681,15 @@ def gemm_a16w16_gfx950_kernel(
     a_buf = fx.rocdl.make_buffer_tensor(a, max_size=True)
     b_buf = fx.rocdl.make_buffer_tensor(b, max_size=True)
     out_buf = fx.rocdl.make_buffer_tensor(out, max_size=True)
+    if const_expr(param.use_split_k_workspace):
+        # A workspace launch has no bias: its bias slot is the workspace.
+        workspace_buf = fx.rocdl.make_buffer_tensor(bias, max_size=True)
     if const_expr(param.has_bias):
         bias_buf = fx.rocdl.make_buffer_tensor(bias, max_size=True)
     else:
         bias_buf = None
 
-    if const_expr(is_split_k):
+    if const_expr(atomic_split_k):
         splitk_protocol.init(
             semaphore,
             signal,
@@ -797,20 +832,74 @@ def gemm_a16w16_gfx950_kernel(
                 thr_sA_s2r[None, None, block_k_iter],
                 frag_A_retile[None, None, block_k_iter],
             )
-            fx.gemm(
-                tiled_mma,
-                frag_C,
-                frag_A_chunk,
-                frag_B[None, None, block_k_iter],
-                frag_C,
-                traversal_order=fx.GemmTraversalOrder.KNM,
-            )
+            if const_expr(
+                (block_m, block_n) in ((224, 192), (192, 224)) and not param.is_split_k
+            ):
+                fx.gemm(
+                    tiled_mma,
+                    frag_C,
+                    frag_A_chunk,
+                    frag_B[None, None, block_k_iter],
+                    frag_C,
+                    traversal_order=fx.GemmTraversalOrder.NMK,
+                )
+            elif const_expr((block_m, block_n) == (160, 192) and not param.is_split_k):
+                fx.gemm(
+                    tiled_mma,
+                    frag_C,
+                    frag_A_chunk,
+                    frag_B[None, None, block_k_iter],
+                    frag_C,
+                    traversal_order=fx.GemmTraversalOrder.NKM,
+                )
+            elif const_expr(
+                (block_n == 192 or block_n == 224) and not param.is_split_k
+            ):
+                fx.gemm(
+                    tiled_mma,
+                    frag_C,
+                    frag_A_chunk,
+                    frag_B[None, None, block_k_iter],
+                    frag_C,
+                    traversal_order=fx.GemmTraversalOrder.MKN,
+                )
+            else:
+                fx.gemm(
+                    tiled_mma,
+                    frag_C,
+                    frag_A_chunk,
+                    frag_B[None, None, block_k_iter],
+                    frag_C,
+                    traversal_order=fx.GemmTraversalOrder.KNM,
+                )
 
         for k_slice in range_constexpr(k_waves):
             if k_wave_idx == k_slice:
                 for block_k_iter in range_constexpr(k_mma_iters_per_wave):
                     k_iter = k_slice * k_mma_iters_per_wave + block_k_iter
                     compute_k_chunk(k_iter)
+        # A 256-wide tile with two stages keeps the default schedule: these
+        # hints change its time by -8% to +8%, by shape.
+        if const_expr(
+            (block_n in (192, 224, 320) or (block_n == 256 and stages >= 3))
+            and block_k == 64
+            and k_waves == 1
+            and not is_split_k
+        ):
+            mma_m_repeat = block_m // param.m_waves // param.mma_m
+            mma_n_repeat = block_n // param.n_waves // param.mma_n
+            ds_reads_per_k = mma_m_repeat + mma_n_repeat
+            mfmas_per_k = mma_m_repeat * mma_n_repeat
+            mfmas_per_read = mfmas_per_k // ds_reads_per_k
+            mfma_remainder = mfmas_per_k - mfmas_per_read * ds_reads_per_k
+            rocdl.sched_dsrd(ds_reads_per_k)
+            if const_expr(mfma_remainder > 0):
+                rocdl.sched_mfma(mfma_remainder)
+            for _ in range_constexpr(ds_reads_per_k):
+                rocdl.sched_dsrd(1)
+                rocdl.sched_mfma(mfmas_per_read)
+            rocdl.sched_mfma(mfmas_per_k)
+            rocdl.sched_barrier(0)
 
     # Prime the staged LDS pipeline: preload the first `stages - 1` K tiles
     # before entering the main loop that overlaps async loads with compute.
@@ -818,7 +907,7 @@ def gemm_a16w16_gfx950_kernel(
         async_load_b_to_lds(stage, stage)
         async_load_a_to_lds(stage, stage)
         rocdl.asyncmark()
-    if const_expr(is_split_k):
+    if const_expr(atomic_split_k):
         splitk_protocol.zero_c()
         expected_signal = splitk_protocol.take_ticket(split_k)
         splitk_protocol.publish(expected_signal)
@@ -852,7 +941,7 @@ def gemm_a16w16_gfx950_kernel(
         col = fx.get_scalar(thr_mma_cCol[i])
         sC_write[row, col] = frag_C_out[i]
 
-    if const_expr(is_split_k):
+    if const_expr(atomic_split_k):
         splitk_protocol.wait_until_initialized(expected_signal)
     else:
         gpu.barrier()
@@ -860,7 +949,7 @@ def gemm_a16w16_gfx950_kernel(
     cshuffle_r2g_x_threads = block_n // cshuffle_r2g_vec_size
     cshuffle_vectors = block_m * block_n // cshuffle_r2g_vec_size
     cshuffle_iters = (cshuffle_vectors + block_threads - 1) // block_threads
-    lane_contig_atomics = is_split_k
+    lane_contig_atomics = atomic_split_k
     if const_expr(lane_contig_atomics):
         # Split-K: lanes walk consecutive output elements (one fp32, or one bf16/fp16
         # pair for the packed atomics), so each wave-level atomic covers whole 64 B
@@ -931,14 +1020,21 @@ def gemm_a16w16_gfx950_kernel(
                     c_vec = c_vec + peer_c_vec
                 # A contiguous output can exceed 2^31 elements.
                 global_offset = fx.Int64(global_row) * n + global_col
-                write_cshuffle_vec_to_global(
-                    out,
-                    out_buf,
-                    global_offset,
-                    c_vec,
-                    is_split_k,
-                    param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
-                )
+                if const_expr(param.use_split_k_workspace):
+                    partial_offset = fx.Int64(ks_idx) * m * n + global_offset
+                    fx.ptr_store(
+                        c_vec,
+                        fx.get_iter(workspace_buf) + partial_offset,
+                    )
+                else:
+                    write_cshuffle_vec_to_global(
+                        out,
+                        out_buf,
+                        global_offset,
+                        c_vec,
+                        is_split_k,
+                        param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
+                    )
 
 
 @flyc.kernel
@@ -960,6 +1056,7 @@ def gemm_a16w16_hti_gfx950_kernel(
     param: GemmA16W16Gfx950Param,
 ):
     is_split_k = param.is_split_k
+    atomic_split_k = is_split_k and not param.use_split_k_workspace
     block_m = param.block_m
     block_n = param.block_n
     block_k = param.block_k
@@ -971,6 +1068,12 @@ def gemm_a16w16_hti_gfx950_kernel(
     half_ldg_a_iters = param.ldg_a_iters // 2
     half_ldg_b_iters = param.ldg_b_iters // 2
     cshuffle_r2g_vec_size = param.cshuffle_r2g_vec_size
+    # One C vector for each thread in an M step of the MMA: each wave group stores
+    # only the C rows that it wrote to LDS.
+    c_store_is_group_local = (
+        param.m_waves * param.mma_m * half_block_n
+        == block_threads * cshuffle_r2g_vec_size
+    )
     elem_dtype = (
         fx.Float16
         if const_expr(param.in_dtype_id == GEMM_A16W16_DTYPE_FP16)
@@ -981,7 +1084,7 @@ def gemm_a16w16_hti_gfx950_kernel(
         if const_expr(param.out_dtype_id == GEMM_A16W16_DTYPE_FP32)
         else elem_dtype
     )
-    if const_expr(is_split_k):
+    if const_expr(atomic_split_k):
         splitk_protocol = SplitKProtocol(
             block_m,
             block_n,
@@ -996,7 +1099,10 @@ def gemm_a16w16_hti_gfx950_kernel(
     num_pid_m = (m + block_m - 1) // block_m
     num_pid_n = (n + block_n - 1) // block_n
     block_swizzle = BlockSwizzle(
-        NUM_XCDS=8, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
+        NUM_XCDS=8,
+        NUM_PIDS_THRESHOLD=256,
+        GROUP_M=param.group_m,
+        GROUP_M_ON_ALL_GRIDS=True,
     )
     bid_m, bid_n = block_swizzle.swizzle(num_pid_m, num_pid_n, fx.block_idx.x)
     ks_idx = fx.block_idx.y
@@ -1029,12 +1135,15 @@ def gemm_a16w16_hti_gfx950_kernel(
     a_buf = fx.rocdl.make_buffer_tensor(a, max_size=True)
     b_buf = fx.rocdl.make_buffer_tensor(b, max_size=True)
     out_buf = fx.rocdl.make_buffer_tensor(out, max_size=True)
+    if const_expr(param.use_split_k_workspace):
+        # A workspace launch has no bias: its bias slot is the workspace.
+        workspace_buf = fx.rocdl.make_buffer_tensor(bias, max_size=True)
     if const_expr(param.has_bias):
         bias_buf = fx.rocdl.make_buffer_tensor(bias, max_size=True)
     else:
         bias_buf = None
 
-    if const_expr(is_split_k):
+    if const_expr(atomic_split_k):
         splitk_protocol.init(
             semaphore,
             signal,
@@ -1213,14 +1322,21 @@ def gemm_a16w16_hti_gfx950_kernel(
                         ),
                     )
                     global_offset = fx.Int64(global_row) * n + global_col
-                    write_cshuffle_vec_to_global(
-                        out,
-                        out_buf,
-                        global_offset,
-                        c_vec,
-                        is_split_k,
-                        param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
-                    )
+                    if const_expr(param.use_split_k_workspace):
+                        partial_offset = fx.Int64(ks_idx) * m * n + global_offset
+                        fx.ptr_store(
+                            c_vec,
+                            fx.get_iter(workspace_buf) + partial_offset,
+                        )
+                    else:
+                        write_cshuffle_vec_to_global(
+                            out,
+                            out_buf,
+                            global_offset,
+                            c_vec,
+                            is_split_k,
+                            param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
+                        )
 
     c00 = make_c_fragment(0, 0)
     c01 = make_c_fragment(0, 1)
@@ -1255,7 +1371,7 @@ def gemm_a16w16_hti_gfx950_kernel(
     async_load_a_to_lds(0, 0, 0)
     async_load_b_to_lds(1, 0, 0)
     async_load_a_to_lds(1, 0, 0)
-    if const_expr(is_split_k):
+    if const_expr(atomic_split_k):
         splitk_protocol.zero_c()
         expected_signal = splitk_protocol.take_ticket(split_k)
         splitk_protocol.publish(expected_signal)
@@ -1281,6 +1397,8 @@ def gemm_a16w16_hti_gfx950_kernel(
         b0 = load_b_fragment(0, 0)
         a0 = load_a_fragment(0, 0)
         async_load_a_to_lds(1, k_tile + 1, 1)
+        # The other wave group can refill B after this barrier.
+        rocdl.s_waitcnt(lgkmcnt=0)
         rocdl.s_barrier()
         consume(c00, a0, b0, True)
         rocdl.s_barrier()
@@ -1298,6 +1416,7 @@ def gemm_a16w16_hti_gfx950_kernel(
         async_load_b_to_lds(1, next_k_tile, 0)
         wait_vmcnt_and_barrier(2 * half_ldg_b_iters + half_ldg_a_iters)
         consume(c11, a1, b1, True)
+        rocdl.s_waitcnt(lgkmcnt=0)
         rocdl.s_barrier()
         # 1
         a0 = load_a_fragment(0, 1)
@@ -1356,6 +1475,8 @@ def gemm_a16w16_hti_gfx950_kernel(
     consume(c01, a0, b1, True)
     rocdl.s_barrier()
     a1 = load_a_fragment(1, 1)
+    # Complete the A read before C reuses this LDS region.
+    rocdl.s_waitcnt(lgkmcnt=0)
     rocdl.s_barrier()
     rocdl.sched_barrier(0)
     store_half_tile_to_lds(0, 0, c00)
@@ -1372,18 +1493,29 @@ def gemm_a16w16_hti_gfx950_kernel(
         rocdl.s_barrier()
         store_half_tile_to_lds(1, 0, c10)
         store_half_tile_to_lds(1, 1, c11)
-        splitk_protocol.wait_until_initialized(expected_signal)
+        if const_expr(atomic_split_k):
+            splitk_protocol.wait_until_initialized(expected_signal)
+        else:
+            # The signal wait holds the barrier that orders these LDS reads.
+            rocdl.sched_barrier(0)
+            gpu.barrier()
         store_half_tile_to_global(0, 0)
         store_half_tile_to_global(0, 1)
         store_half_tile_to_global(1, 0)
         store_half_tile_to_global(1, 1)
     else:
+        if const_expr(not c_store_is_group_local):  # noqa: SIM102
+            # A group also stores C rows of the other group: align the two groups.
+            if wid // n_waves == 0:
+                rocdl.s_barrier()
+        rocdl.s_waitcnt(lgkmcnt=0)
         wait_vmcnt_and_barrier(0)
         store_half_tile_to_global(0, 0)
         store_half_tile_to_global(0, 1)
         wait_vmcnt_and_barrier(0)
         store_half_tile_to_lds(1, 0, c10)
         store_half_tile_to_lds(1, 1, c11)
+        rocdl.s_waitcnt(lgkmcnt=0)
         wait_vmcnt_and_barrier(0)
         store_half_tile_to_global(1, 0)
         store_half_tile_to_global(1, 1)
@@ -1446,7 +1578,7 @@ def gemm_a16w16_gfx950(
     )
     gemm_a16w16_kernel_impl._known_block_size = [param.block_threads, 1, 1]
     gemm_a16w16_kernel_impl._func.__name__ = make_gemm_a16w16_gfx950_kernel_name(param)
-    gemm_a16w16_kernel_impl(
+    kernel_call = gemm_a16w16_kernel_impl(
         out,
         a,
         b,
@@ -1462,11 +1594,35 @@ def gemm_a16w16_gfx950(
         b_leading_stride,
         tiled_mma,
         param,
-    ).launch(
-        grid=(num_pid_m * num_pid_n, split_k, 1),
-        block=(param.block_threads, 1, 1),
-        stream=stream,
     )
+    if const_expr(param.block_n in (192, 224, 320) and not param.is_split_k):
+        waves_per_eu = (
+            1
+            if const_expr(param.block_m >= 288)
+            else (
+                2
+                if const_expr(param.block_n == 320)
+                else (
+                    4
+                    if const_expr(
+                        (param.block_m, param.block_n) in ((192, 192), (224, 192))
+                    )
+                    else 3
+                )
+            )
+        )
+        kernel_call.launch(
+            grid=(num_pid_m * num_pid_n, split_k, 1),
+            block=(param.block_threads, 1, 1),
+            stream=stream,
+            value_attrs={"rocdl.waves_per_eu": waves_per_eu},
+        )
+    else:
+        kernel_call.launch(
+            grid=(num_pid_m * num_pid_n, split_k, 1),
+            block=(param.block_threads, 1, 1),
+            stream=stream,
+        )
 
 
 gemm_a16w16_gfx950.compile_hints = {
@@ -1508,6 +1664,10 @@ def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
     split_k = kwargs.get("split_k", 1)
     if result.bpreshuffle and (n % 16 or k % 32):
         return None
+    if kwargs.get("use_split_k_workspace") and not split_k_workspace_supported(
+        m, n, split_k, kwargs.get("out_dtype_id"), kwargs.get("has_bias", False)
+    ):
+        return None
     try:
         assert_no_k_tail(k, kwargs)
     except AssertionError:
@@ -1531,6 +1691,42 @@ def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
             or result.block_m * result.block_n % c_elements_per_iteration != 0
         ):
             return None
+    return result
+
+
+def validate_gemm_a16w16_candidate(m, n, k, kwargs):
+    """Return a launchable and catalog-safe gfx950 A16W16 configuration."""
+    result = make_gemm_a16w16_param_and_validate(m, n, k, kwargs)
+    if result is None:
+        return None
+
+    # HTI packed atomics lose partial updates on large grids. Workspace
+    # reduction has no atomics: it stores BF16 partials and adds them in FP32.
+    if (
+        result.use_half_tile_interleaved
+        and result.is_split_k
+        and not result.use_split_k_workspace
+    ):
+        return None
+
+    # The small-M HTI load layout does not mask a ragged second N half.
+    if result.use_half_tile_interleaved and result.block_m < 128 and n % result.block_n:
+        return None
+
+    # HTI BN256 needs four N waves to cover both halves safely.
+    if (
+        result.use_half_tile_interleaved
+        and result.block_n == 256
+        and result.n_waves < 4
+    ):
+        return None
+
+    # Larger per-wave accumulator grids spill heavily and include configurations
+    # that fail LLVM machine verification before launch.
+    mma_m_steps = result.block_m // (result.m_waves * result.mma_m)
+    mma_n_steps = result.block_n // (result.n_waves * result.mma_n)
+    if mma_m_steps * mma_n_steps > 64:
+        return None
     return result
 
 
@@ -1597,6 +1793,30 @@ def get_split_k_buffers(stream, device, split_k):
             (SPLIT_K_SEMAPHORE_MAX_LEN,), dtype=torch.int32, device=device
         )
     return semaphore, signal
+
+
+@functools.cache
+def get_split_k_workspace(stream, device):
+    with persistent_alloc(torch.device(device)):
+        return torch.empty(
+            SPLIT_K_WORKSPACE_MAX_ELEMS,
+            dtype=torch.bfloat16,
+            device=device,
+        )
+
+
+@aot_factory("gemm_a16w16_splitk_reduce_gfx950")
+@functools.cache
+def _split_k_reduce_launcher(split_k: int):
+    """The launcher that adds the BF16 partials of a workspace launch."""
+    from .gemm_a8w8_splitk_reduce_gfx1250 import compile_gemm_a8w8_splitk_reduce
+
+    return compile_gemm_a8w8_splitk_reduce(
+        split_k=split_k,
+        out_dtype_str="bf16",
+        partial_dtype_str="bf16",
+        unroll=1,
+    )
 
 
 def _dynamic_tensor_arg(tensor, leading_dim):
@@ -1740,6 +1960,15 @@ def gemm_a16w16(
     )
     kwargs["has_bias"] = bias is not None
     split_k = kwargs["split_k"]
+    use_split_k_workspace = bool(kwargs.get("use_split_k_workspace", False))
+    if use_split_k_workspace and not split_k_workspace_supported(
+        m, n, split_k, kwargs["out_dtype_id"], bias is not None
+    ):
+        raise ValueError(
+            "split-K workspace needs BF16 output, no bias, split_k > 1 and "
+            f"split_k * M * N <= {SPLIT_K_WORKSPACE_MAX_ELEMS}"
+        )
+    kwargs["use_split_k_workspace"] = use_split_k_workspace
     assert_no_k_tail(k, kwargs)
 
     if bias is not None:
@@ -1752,7 +1981,12 @@ def gemm_a16w16(
     a_arg = _dynamic_tensor_arg(a, 0 if a_is_transposed else 1)
     b_arg = _dynamic_tensor_arg(b, 0 if b_is_transposed else 1)
     out_arg = _dynamic_tensor_arg(out, 1)
-    bias_arg = a_arg if bias is None else _dynamic_tensor_arg(bias, 0)
+    if use_split_k_workspace:
+        # No bias with a workspace: the bias slot passes the workspace.
+        workspace = get_split_k_workspace(stream, device)
+        bias_arg = _dynamic_tensor_arg(workspace, 0)
+    else:
+        bias_arg = a_arg if bias is None else _dynamic_tensor_arg(bias, 0)
     _run_compiled(
         gemm_a16w16_gfx950,
         out_arg,
@@ -1766,4 +2000,19 @@ def gemm_a16w16(
         stream,
         specialization_key=(_PARAM_ITEMS[id(param)], device),
     )
+    if use_split_k_workspace:
+        from .tensor_shim import ptr_arg
+
+        # The device in the key: a JIT handle launches only on its device.
+        _run_compiled(
+            _split_k_reduce_launcher.lazy(split_k),
+            ptr_arg(workspace),
+            ptr_arg(out),
+            m * n,
+            1,
+            n,
+            m * n * 2,
+            fx.Stream(stream),
+            specialization_key=(device,),
+        )
     return out
