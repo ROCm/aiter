@@ -9,7 +9,7 @@ import torch
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import assertAllclose, benchmark, checkAllclose, run_perftest
 
 # The kernel uses 64-lane __shfl_xor reductions. These are the wave64 targets
 # supported in-tree; gfx1250 is wave32 and cannot execute those reductions.
@@ -384,6 +384,68 @@ def test_split_gdr_update_decode(
 test_split_gdr_update_decode.__test__ = False
 
 
+def test_split_gdr_update_bk256_unit_stride() -> None:
+    """Regression: head_dim 129..256 (BK = 256) with unit-stride K/Q
+    (stride_x_dim == 1, e.g. T = 1) loaded only K/Q elements 0..127 into LDS.
+    Here only elements 128..255 are nonzero, so skipping them cannot pass."""
+    batch_size, num_heads_qk, num_heads_v, head_dim = 4, 2, 4, 256
+    for seqlen, l2norm in itertools.product((1, 2), (True, False)):
+        seed_everything(42)
+        inputs = create_inputs(
+            batch_size=batch_size,
+            seqlen=seqlen,
+            num_heads_qk=num_heads_qk,
+            num_heads_v=num_heads_v,
+            head_dim=head_dim,
+            dtype=dtypes.bf16,
+            extra_state_slots=2,
+        )
+        key_dim = int(inputs["key_dim"])
+        # [B, T, dim] storage viewed as [B, dim, T]: unit stride along dim for any T.
+        x = inputs["mixed_qkv"].transpose(1, 2).contiguous()
+        qk = x[:, :, : 2 * key_dim].unflatten(-1, (2 * num_heads_qk, head_dim))
+        qk[..., :128] = 0
+        mixed_qkv = x.transpose(1, 2)
+        assert mixed_qkv.stride(1) == 1
+
+        common = {
+            "A_log": inputs["A_log"],
+            "a": inputs["a"],
+            "dt_bias": inputs["dt_bias"],
+            "initial_state_indices": inputs["ssm_state_indices"],
+            "key_dim": key_dim,
+            "value_dim": int(inputs["value_dim"]),
+            "num_heads_qk": num_heads_qk,
+            "num_heads_v": num_heads_v,
+            "head_dim": head_dim,
+            "scale": head_dim**-0.5,
+            "use_qk_l2norm_in_kernel": l2norm,
+        }
+        state_ref = inputs["ssm_state"].clone()
+        out_ref = split_gdr_reference(
+            mixed_qkv, b=inputs["b"], initial_state_source=state_ref, **common
+        )
+        state = to_swizzled_layout(inputs["ssm_state"].clone())
+        out = aiter.fused_split_gdr_update(
+            mixed_qkv, b_gate=inputs["b"], initial_state_source=state, **common
+        )
+
+        msg = f"BK=256 unit-stride T={seqlen} l2norm={l2norm}"
+        assertAllclose(
+            out_ref.float(), out.float(), rtol=1e-2, atol=5e-2, msg=f"{msg} output"
+        )
+        assertAllclose(
+            state_ref,
+            from_swizzled_layout(state),
+            rtol=1e-2,
+            atol=5e-2,
+            msg=f"{msg} state",
+        )
+
+
+test_split_gdr_update_bk256_unit_stride.__test__ = False
+
+
 def _str2bool(value: str) -> bool:
     value = value.lower()
     if value not in ("true", "false"):
@@ -461,6 +523,8 @@ def main():
         help="Q/K L2-normalization modes to sweep: true false.",
     )
     args = parser.parse_args()
+
+    test_split_gdr_update_bk256_unit_stride()
 
     rows = []
     for (
