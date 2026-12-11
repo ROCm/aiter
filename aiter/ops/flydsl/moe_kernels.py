@@ -1681,8 +1681,7 @@ def _get_compiled_silu_fused(
     act: str = "silu",
     enable_bias: bool = False,
 ):
-    """The fused gate activation + quant + scale-sort kernel, as the handle
-    of its AOT cache entry: a hit never builds the kernel."""
+    """Compile and cache the fused gate activation + quant + scale-sort kernel."""
     from aiter.ops.flydsl.kernels.silu_and_mul_fq import build_silu_and_mul_fq_module
 
     return build_silu_and_mul_fq_module.lazy(
@@ -1697,8 +1696,7 @@ def _get_compiled_silu_fused(
 
 @functools.cache
 def _get_compiled_swiglu(inter_dim: int):
-    """The fused swiglu_and_mul kernel (interleaved input), as the handle of
-    its AOT cache entry."""
+    """Compile and cache the fused swiglu_and_mul kernel (interleaved input)."""
     from aiter.ops.flydsl.kernels.swiglu_and_mul import build_swiglu_and_mul_module
 
     return build_swiglu_and_mul_module.lazy(int(inter_dim))

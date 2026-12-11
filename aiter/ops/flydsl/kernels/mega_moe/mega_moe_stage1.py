@@ -888,11 +888,8 @@ def _variant_fields(variants: tuple) -> tuple:
 
 
 def _stage1_bundle_lazy(compile_kw: dict, variant_id: int):
-    """The launch handle of the Stage1 variant ``variant_id`` of
-    ``compile_kw["variants"]``: a bundle of that variant alone, launched as
-    its variant 0. Each variant is an AOT entry of its own, so a warm-up
-    builds a profile's variants side by side, not as one module whose
-    compile takes as long as all of them (its kernels are the same)."""
+    """The launch handle of a bundle of Stage1 variant ``variant_id`` alone
+    (launched as variant 0): one AOT entry per variant, built side by side."""
     variants = _variant_fields(tuple(compile_kw["variants"]))
     return _stage1_bundle_launcher.lazy(
         **{**compile_kw, "variants": (variants[variant_id],)}
@@ -1009,8 +1006,7 @@ def preload_mega_moe_stage1_bundle(
     rank,
     **compile_kw,
 ):
-    """Compile and load every Stage1 variant without dispatching it; returns
-    what loading the last one did."""
+    """Compile and load every Stage1 variant without dispatching it."""
     loaded = None
     for index in range(len(compile_kw["variants"])):
         loaded = _preload_compiled(

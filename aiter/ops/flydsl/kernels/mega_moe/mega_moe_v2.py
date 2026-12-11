@@ -11,7 +11,6 @@ import torch
 from aiter import logger
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.moev2 import paths as moev2_paths
-from aiter.aot.flydsl.env import WARM_UP
 from aiter.ops.flydsl.call_warm_up import replayed_instance
 from aiter.utility import dtypes
 
@@ -53,15 +52,13 @@ from .weights import (
 __all__ = ["MegaMoEV2"]
 
 
-# The first instance of a call signature (every constructor argument; the
-# rank and device index aside, the kernels take them at launch) builds every
-# kernel such an instance may launch, its workers side by side, before the
-# instance is made (aiter/ops/flydsl/call_warm_up.py).
+# The first instance of a constructor signature builds every kernel it may
+# launch (aiter/ops/flydsl/call_warm_up.py).
 @replayed_instance(
     "mega_moe_v2",
     normalize=(("rank", 0), ("device", None)),
     archs=("gfx950",),
-    switch=WARM_UP,
+    switch="AITER_FLYDSL_AOT_WARM_UP",
     context="aiter.aot.flydsl.call_replay:mega_moe_context",
     load="aiter.aot.flydsl.call_replay:load_mega_moe",
 )

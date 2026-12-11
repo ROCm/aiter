@@ -55,7 +55,9 @@ def _has_tuned_rows(
     """Whether a replay of the shape has a FlyDSL kernel to build for the
     device: a FlyDSL row of the shape, of the device's arch family and CU
     count, as the replay's ``--arch``, ``--cu-num`` and ``--only`` select
-    them."""
+    them. A shape tuned for another device, or one whose rows here are all of
+    other backends, would only make the lookup wait for a replay that builds
+    nothing."""
     from aiter.aot.flydsl import gemm
     from aiter.aot.flydsl.replay import cell_matches
     from aiter.jit.utils.build_targets import base_gfx_arch
@@ -96,28 +98,17 @@ def has_device_rows(tuned_file: str, gfx: str, cu_num: int) -> bool:
 
 
 def replayed_entry(name: str, **declared):
-    """``call_warm_up.replayed_entry`` for a GEMM entry (``declared``: its
-    token parameters, ...: ``call_warm_up.Entry``): the first launch of a
-    process that finds no entry, inside a call with a call signature, builds
-    the FlyDSL kernels that call can launch at any M before it launches
-    (``aiter/ops/flydsl/call_warm_up.py``;
-    ``AITER_FLYDSL_AOT_WARM_UP=0`` or ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``
-    turn it off). A GEMM picks its kernels by M's tile counts
-    (``tiles``), and its replay stands in for the host queries of the live
-    device. Without FlyDSL (it is optional on some installs) there is no
-    kernel to warm up, and the entry is left as it is."""
+    """``call_warm_up.replayed_entry`` for a GEMM entry (its kernels follow
+    M's tile counts); a no-op without FlyDSL."""
     global _wrap
     if _wrap is None:
         try:
             from .flydsl.call_warm_up import replayed_entry as _wrap
         except ImportError as error:  # no FlyDSL
             logger.debug(f"FlyDSL AOT warm-up of GEMM calls is off: {error}")
-            _wrap = False  # asked once: a failed import is not cached
+            _wrap = False
         except Exception as error:  # noqa: BLE001  a FlyDSL that does not import
-            logger.warning(
-                f"FlyDSL AOT warm-up of GEMM calls is off: "
-                f"{type(error).__name__}: {error}"
-            )
+            logger.warning(f"FlyDSL AOT warm-up of GEMM calls is off: {error}")
             _wrap = False
     if not _wrap:
         return lambda fn: fn
@@ -126,8 +117,7 @@ def replayed_entry(name: str, **declared):
     return _wrap(name, **declared)
 
 
-# ``call_warm_up.replayed_entry``; False without FlyDSL; None until asked.
-_wrap = None
+_wrap = None  # call_warm_up.replayed_entry; False without FlyDSL
 
 
 @compile_ops("module_gemm_common", fc_name="getPaddedM", ffi_type="ctypes")

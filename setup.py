@@ -420,13 +420,9 @@ if PREBUILD_KERNELS != 0:
         )
 
         # --- FlyDSL AOT pre-compilation (opt-in, before CK) ---
-        # Nothing is replayed here by default: the runtime builds the FlyDSL
-        # kernels of a GEMM or fused-MoE call on the device by replaying the
-        # call (before serving where the server asks, else at its first
-        # launch that misses), and those of a MegaMoE profile at its first
-        # MegaMoEV2 instance (aiter/ops/flydsl/call_warm_up.py).
-        # AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1 / AITER_FLYDSL_AOT_PREBUILD_MOE=1
-        # / AITER_FLYDSL_AOT_PREBUILD_GEMM=1 replay them here.
+        # By default the runtime replays GEMM / MoE / MegaMoE calls on first
+        # use (aiter/ops/flydsl/call_warm_up.py); AITER_FLYDSL_AOT_PREBUILD_
+        # {MEGA_MOE,MOE,GEMM}=1 replay them here.
         if not IS_WINDOWS:
             _prev_aot_import = os.environ.get("AITER_AOT_IMPORT")
             os.environ["AITER_AOT_IMPORT"] = "1"

@@ -48,11 +48,6 @@ Usage:
     # Verify a cache instead: fail on any kernel the replay would compile
     python -m aiter.aot.flydsl.moe --check
 
-    # Only the rows of one shape, for a device of that arch and CU count (the
-    # runtime warms a call up by replaying the call itself: call_replay.py)
-    GPU_ARCHS=gfx950 python -m aiter.aot.flydsl.moe --csv /path/to/config.csv \
-        --cu-num 256 --only model_dim=7168 inter_dim=512 expert=384 topk=6
-
 Environment variables:
     FLYDSL_RUNTIME_CACHE_DIR  Cache directory (default: ~/.flydsl/cache)
     GPU_ARCHS                 Archs to replay (default: every arch the tables have)
@@ -61,7 +56,6 @@ Environment variables:
 import argparse
 import csv
 import functools
-import itertools
 import os
 import subprocess
 import sys
@@ -72,7 +66,6 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from unittest import mock
 
-from aiter.aot.flydsl import cells
 from aiter.aot.flydsl.common import (
     aot_target_archs,
     assert_targets_covered,
@@ -96,8 +89,7 @@ from aiter_worker_limits import adopt_legacy_max_jobs
 
 
 def default_csvs() -> list[str]:
-    """The tables a replay without ``--csv`` reads (``DEFAULT_CSVS``). Keep
-    the default AOT coverage aligned with runtime config resolution."""
+    """Keep the default AOT coverage aligned with runtime config resolution."""
     csvs = [
         AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
         # Rows tuned with a swiglu_limit (_tag swiglu_limit=N), looked up when
@@ -116,9 +108,8 @@ def default_csvs() -> list[str]:
 
 
 def __getattr__(name: str):
-    # Naming a table's runtime file merges its per-model files, so the
-    # defaults are named when a replay without ``--csv`` asks for them, not
-    # at import: the runtime imports this module to warm one shape up.
+    # Named lazily: naming a table merges its per-model files, and a call
+    # replay imports this module without reading them.
     if name == "DEFAULT_CSVS":
         return default_csvs()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -163,9 +154,13 @@ _FP8 = ("float8_e4m3fn", "float8_e4m3fnuz")
 _FP4 = "float4_e2m1fn_x2"
 
 
-# A cell of a tuned table, read as every replay reads one (cells.py).
-_int = cells.as_int
-_flag = cells.as_flag
+def _int(value, default=0) -> int:
+    value = str(value or "").strip()
+    return int(float(value)) if value else default
+
+
+def _flag(value) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes")
 
 
 def _name(value) -> str:
@@ -296,20 +291,6 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
             # row of the swiglu_limit table is `swiglu_limit=N;flydsl_fallback`).
             if tag == "flydsl_fallback" or tag.endswith(";flydsl_fallback"):
                 continue
-            if _no_cell(row.get("cu_num")):
-                # As the grouped lookup reads the ``nan`` of a rewritten frame.
-                row["cu_num"] = ""
-            try:
-                for field in ("cu_num", "token", "topk"):
-                    _int(row.get(field))
-            except (ValueError, OverflowError):
-                # No lookup finds the row.
-                print(
-                    f"[aiter] FlyDSL MoE replay: {csv_path}: skipping a row "
-                    f"whose {field} is {row.get(field)!r}, no number",
-                    flush=True,
-                )
-                continue
             if not _reaches_flydsl(row):
                 continue
             # A row tuned with a swiglu_limit serves only callers that pass it.
@@ -343,101 +324,6 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
                         }
                     )
     return dedupe_jobs(jobs)
-
-
-# The cells of a tuned row that name the shape a runtime lookup asks for
-# (``--only``), and how each compares: as the lookups do, which key on the
-# number, on the name a table writes (``torch.bfloat16``) or on the flag.
-# ``act_type`` and ``q_dtype_a`` are no part of it: the runtime also serves a
-# shape with rows of any activation (get_2stage_cfgs' fallback table), and it
-# derives the activation dtype from M, so the rows of one shape differ in both.
-_SHAPE_CELLS = {
-    "model_dim": _int,
-    "inter_dim": _int,
-    "expert": _int,
-    "topk": _int,
-    "dtype": _name,
-    "q_dtype_w": _name,
-    "q_type": _name,
-    "use_g1u1": _flag,
-    "doweight_stage1": _flag,
-}
-
-
-_no_cell = cells.is_unset
-
-
-def shape_cells(only: list[str]) -> dict[str, str]:
-    """``--only``'s ``KEY=VALUE`` items by key."""
-    cells = dict(item.split("=", 1) if "=" in item else (item, None) for item in only)
-    known = tuple(_SHAPE_CELLS)
-    unknown = sorted(
-        key for key, value in cells.items() if key not in known or value is None
-    )
-    if unknown:
-        raise ValueError(
-            f"--only takes KEY=VALUE with KEY one of {', '.join(known)}; "
-            f"got {', '.join(unknown)}"
-        )
-    return cells
-
-
-def _grouped_lookup() -> tuple:
-    """What a grouped lookup finds its rows by, besides the device (the
-    runtime's own list: ``grouped_moe_gfx1250.GROUPED_CONFIG_KEYS``): a
-    device borrows a row of another CU count where it has none of these
-    itself."""
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import GROUPED_CONFIG_KEYS
-
-    return tuple(k for k in GROUPED_CONFIG_KEYS if k not in ("gfx", "cu_num"))
-
-
-def arch_jobs(
-    jobs, arch: str, cu_num: int | None = None, cells: dict | None = None
-) -> list[dict]:
-    """The jobs a replay for ``arch`` runs: those of rows of its kernel
-    family, retargeted to it so that they compile for that arch (strict ->
-    0xeb); with ``cells``, of rows of that shape (``_SHAPE_CELLS``; a grouped
-    row with a blank shape cell serves every value of it, as its lookup does,
-    while a two-stage lookup keys on the cells exactly); with ``cu_num``, those of a device of
-    that CU count.
-
-    A two-stage lookup keys its rows on the CU count. The grouped lookup
-    (``_find_grouped_config``) also takes a row without one, and, where the
-    device has no row for a token count, a row tuned for another CU count:
-    those rows are replayed as that device, under whose CU count its entries
-    are filed, and the replay's own lookup picks among them as the runtime
-    does."""
-    cells = dict(cells or {})
-    unknown = sorted(set(cells) - set(_SHAPE_CELLS))
-    if unknown:
-        raise ValueError(f"no shape cell of a MoE row: {', '.join(unknown)}")
-    kept, borrowed = [], []
-    for job in jobs:
-        if resolve_target_arch(job_arch(job), {arch}) != arch:
-            continue
-        # gfx1250-strict disables F4 WMMA (A0 errata): mxfp4 rows hollow.
-        if is_strict_identity(arch) and _FP4 in str(job.get("q_dtype_a") or ""):
-            continue
-        wildcard = _is_grouped(job)
-        if any(
-            not (wildcard and _no_cell(job.get(key)))
-            and _SHAPE_CELLS[key](job.get(key)) != _SHAPE_CELLS[key](value)
-            for key, value in cells.items()
-        ):
-            continue
-        if job_arch(job) != arch:
-            job = {**job, "gfx": arch}
-        unset = _no_cell(job["cu_num"])
-        if cu_num is None or (not unset and _int(job["cu_num"]) == cu_num):
-            kept.append(job)
-        elif _is_grouped(job):
-            # A row without a CU count is the device's own.
-            (kept if unset else borrowed).append({**job, "cu_num": str(cu_num)})
-    lookup = _grouped_lookup() if borrowed else ()
-    own = {tuple(job[key] for key in lookup) for job in kept}
-    kept += [job for job in borrowed if tuple(job[key] for key in lookup) not in own]
-    return dedupe_jobs(kept)
 
 
 def _dtype(name: str):
@@ -634,13 +520,12 @@ def _replay(job: dict) -> None:
 
     # Pin the row's activation dtype: the runtime derives it from M and from
     # opt-in env modes, and every tuned row must stay reachable.
-    pinned = _dtype(job["q_dtype_a"])
     _fused_moe_impl(
         **common,
         beta=job["beta"],
         linear_beta=job["linear_beta"],
         swiglu_limit=job.get("swiglu_limit"),
-        quant_dtype_a=pinned,
+        quant_dtype_a=_dtype(job["q_dtype_a"]),
     )
     if _is_grouped(job):
         # Replay above skips the post-GEMM2 RMSNorm
@@ -701,8 +586,6 @@ def _describe(job: dict) -> str:
         variant.append(f"beta={job['beta']:g}/{job['linear_beta']:g}")
     if job["local_tokens"]:
         variant.append("num_local_tokens")
-    if _int(job["hidden_pad"]) or _int(job["intermediate_pad"]):
-        variant.append(f"pads={job['hidden_pad']}/{job['intermediate_pad']}")
     if not job["clamp_shared"]:
         variant.append("clamp_shared=False")
     if job.get("swiglu_limit") is not None:
@@ -740,8 +623,10 @@ def compile_one_config(**job) -> dict:
         result["compile_time"] = 0.0
         result["unsupported"] = str(error)
     except Exception as error:  # noqa: BLE001
-        result["error"] = f"{type(error).__name__}: {error}"
-        print(f"  [FAIL] {description}  arch={arch}: {result['error']}", flush=True)
+        print(
+            f"  [FAIL] {description}  arch={arch}: {type(error).__name__}: {error}",
+            flush=True,
+        )
     return result
 
 
@@ -755,42 +640,10 @@ def _load_host_helpers(arch: str, cu_num: int) -> None:
         _mxfp4_moe_sort_internal_is_supported(256, 8, 7168, 32, True)
 
 
-# The AOT entries the jobs of this worker have replayed for (``--entries-only``).
-_REPLAYED_ENTRIES: set = set()
-
-
 def _replay_recorded(job: dict) -> tuple[dict, frozenset | None]:
-    """Replay ``job``; returns its outcome and what tells its kernels from
-    those of another M (None for a job that failed).
-
-    A replay that only fills the AOT cache (``--entries-only``) first names
-    the entries the job requests (``aot_cache.requested_entries``: no trace,
-    nothing built), and replays it only if an earlier job of this worker did
-    not request them all: that replay builds the entries missing on disk and
-    loads the others untraced. A FlyDSL launch that goes through no AOT cache
-    is traced and compiled by the naming pass itself, and its kernel is told
-    apart as in a build."""
-    from aiter.ops.flydsl.aot_cache import ENTRIES_ONLY_ENV, requested_entries
-
-    if os.environ.get(ENTRIES_ONLY_ENV) != "1":
-        with requested_kernels() as kernels:
-            result = compile_one_config(**job)
-        if result["compile_time"] is None:
-            return result, None
-        return result, frozenset(kernels)
-    with requested_kernels() as kernels, requested_entries() as entries:
+    with requested_kernels() as kernels:
         result = compile_one_config(**job)
-    if result["compile_time"] is None:
-        return result, None
-    if "unsupported" not in result and not entries <= _REPLAYED_ENTRIES:
-        result = compile_one_config(**job)
-        if result["compile_time"] is None:
-            # The runtime took the call when its entries were named: what
-            # failed is their build.
-            return {**result, "build_failed": True}, None
-        if "unsupported" not in result:
-            _REPLAYED_ENTRIES.update(entries)
-    return result, frozenset(kernels) | frozenset(entries)
+    return result, (None if result["compile_time"] is None else frozenset(kernels))
 
 
 def _bisect(job: dict, kernels: dict, low: int, high: int) -> list[dict]:
@@ -834,30 +687,23 @@ def _judge_default_caller(outcomes: list[dict]) -> bool:
     return served
 
 
-def _variant(job: dict) -> tuple:
-    """What a job is but its M: the jobs of a variant are bisected together."""
-    return tuple(sorted((k, v) for k, v in job.items() if k != "m"))
-
-
 def _replay_batch(jobs: list[dict], kernel_name: str) -> dict:
-    """Replay the jobs, then bisect each variant's bucket where two of its
-    token counts request different kernels: a row can switch kernels more
-    than once inside its bucket."""
+    """Replay the jobs, then bisect each variant's bucket where its two token
+    counts request different kernels: a row can switch kernels more than once
+    inside its bucket."""
     results, probes, variants = [], [], {}
     for job in jobs:
         result, kernels = _replay_recorded(job)
         results.append(result)
-        _, by_m, outcomes = variants.setdefault(_variant(job), (job, {}, []))
+        variant = tuple(sorted((k, v) for k, v in job.items() if k != "m"))
+        _, by_m, outcomes = variants.setdefault(variant, (job, {}, []))
         by_m[job["m"]] = kernels
         outcomes.append(result)
     for job, kernels, outcomes in variants.values():
         if job["primary"] and not _judge_default_caller(outcomes):
             continue
-        # Between each two served neighbours: a default caller's largest M
-        # may be one the runtime refuses.
-        served = sorted(m for m, requested in kernels.items() if requested is not None)
-        for low, high in itertools.pairwise(served):
-            probes += _bisect(job, kernels, low, high)
+        if len(kernels) == 2 and None not in kernels.values():
+            probes += _bisect(job, kernels, *sorted(kernels))
     return {
         "kernel_name": kernel_name,
         "compile_time": 0.0,
@@ -866,47 +712,30 @@ def _replay_batch(jobs: list[dict], kernel_name: str) -> dict:
     }
 
 
-def _batches(jobs: list[dict], spread: bool = False) -> list[list[dict]]:
+def _batches(jobs: list[dict]) -> list[list[dict]]:
     """Each row's jobs in runs of at most ``_JOBS_PER_WORKER``, largest first.
-    A run keeps the token counts of a variant together. Equal-sized runs are
+    A run keeps both token counts of a variant together. Equal-sized runs are
     shuffled (stably) so that neighbouring rows of one model, which share
-    kernels and would wait on each other's compiles, do not start together.
-
-    With ``spread`` (the replay of one shape, which a lookup waits for), the
-    runs are as short as the worker budget has workers for, down to one
-    variant each: a worker traces its jobs in turn, and the rows of one shape
-    are too few to give each of a build's workers a run of that length."""
-    per_worker = _JOBS_PER_WORKER
-    if spread:
-        variants = -(-len(jobs) // 2)
-        per_worker = min(per_worker, 2 * -(-variants // get_max_workers(variants)))
+    kernels and would wait on each other's compiles, do not start together."""
     rows: dict[tuple, list[dict]] = {}
     for job in jobs:
         rows.setdefault(tuple(job[f] for f in _ROW_KEY), []).append(job)
-    batches = []
-    for row, row_jobs in rows.items():
-        points: dict[tuple, list[dict]] = {}
-        for job in row_jobs:
-            points.setdefault(_variant(job), []).append(job)
-        run: list[dict] = []
-        for of_variant in points.values():
-            if run and len(run) + len(of_variant) > per_worker:
-                batches.append((row, run))
-                run = []
-            run += of_variant
-        batches.append((row, run))
+    batches = [
+        (row, row_jobs[start : start + _JOBS_PER_WORKER])
+        for row, row_jobs in rows.items()
+        for start in range(0, len(row_jobs), _JOBS_PER_WORKER)
+    ]
     batches.sort(key=lambda b: (-len(b[1]), zlib.crc32(repr(b[0]).encode())))
     return [batch for _, batch in batches]
 
 
-def _replay_arch(jobs: list[dict], arch: str, spread: bool = False) -> int:
-    """Replay ``jobs`` in this process, which ``run`` started for ``arch``.
-    ``spread`` is :func:`_batches`'s."""
+def _replay_arch(jobs: list[dict], arch: str) -> int:
+    """Replay ``jobs`` in this process, which ``run`` started for ``arch``."""
     check_replay_process(arch)
     # Only the two-stage path queries it; the gfx1250 grouped path never does.
     if not all(_is_grouped(job) for job in jobs):
         _load_host_helpers(arch, _int(jobs[0]["cu_num"]))
-    batches = _batches(jobs, spread)
+    batches = _batches(jobs)
     outcomes = run_jobs_parallel(
         _replay_batch,
         [{"jobs": batch, "kernel_name": batch[0]["kernel_name"]} for batch in batches],
@@ -920,10 +749,9 @@ def _replay_arch(jobs: list[dict], arch: str, spread: bool = False) -> int:
     rejected = Counter(r["unsupported"] for r in results if r.get("unsupported"))
     unsupported = sum(rejected.values())
     refused = [r for r in results if r.get("refused")]
-    served = len(results) - failed - unsupported - len(refused)
     summary = (
         f"[aiter] FlyDSL MoE replay {arch}: "
-        f"{served} ok, {failed} failed, "
+        f"{len(results) - failed - unsupported - len(refused)} ok, {failed} failed, "
         f"{unsupported} unsupported caller-side variants"
     )
     if refused:
@@ -949,25 +777,12 @@ def run(
     edges: bool = True,
     check: bool = False,
     prepared: Callable[[], None] | None = None,
-    cu_num: int | None = None,
-    only: tuple = (),
 ) -> int:
     """Replay every FlyDSL row of ``csv_paths`` whose arch ``GPU_ARCHS`` names
     (every row when it names none), one process per arch. Returns the number of
     archs whose replay failed. ``prepared`` is called once the C++ modules the
-    replays import are built, before the first replay starts. ``cu_num`` and
-    ``only`` keep the rows of a device and of a shape (:func:`arch_jobs`)."""
+    replays import are built, before the first replay starts."""
     jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
-    cells = shape_cells(list(only))
-    if cu_num is not None or cells:
-        by_arch: dict[str, list[dict]] = {}
-        for job in jobs:
-            by_arch.setdefault(job_arch(job), []).append(job)
-        jobs = [
-            job
-            for arch, of_arch in by_arch.items()
-            for job in arch_jobs(of_arch, arch, cu_num, cells)
-        ]
     targets = aot_target_archs()
     available = [job_arch(job) for job in jobs]
     # Keep rows whose tuned arch shares a requested target's kernel family,
@@ -1017,12 +832,10 @@ def run(
         arch = (two_stage or jobs_per_arch).most_common(1)[0][0]
         prepare = "import aiter"
         if two_stage:
-            helper_cu = next(
-                _int(job["cu_num"]) for job in jobs if job_arch(job) == arch
-            )
+            cu_num = next(_int(job["cu_num"]) for job in jobs if job_arch(job) == arch)
             prepare = (
                 "from aiter.aot.flydsl.moe import _load_host_helpers; "
-                f"_load_host_helpers({arch!r}, {helper_cu})"
+                f"_load_host_helpers({arch!r}, {cu_num})"
             )
         command = [sys.executable, "-c", prepare]
         subprocess.run(command, env=replay_env(arch), check=True)
@@ -1042,10 +855,6 @@ def run(
                     command.append("--row-tokens-only")
                 if check:
                     command.append("--check")
-                if cu_num is not None:
-                    command += ["--cu-num", str(cu_num)]
-                if only:
-                    command += ["--only", *only]
                 replays.append(subprocess.Popen(command, env=replay_env(arch, share)))
             failed += sum(replay.wait() != 0 for replay in replays)
     return failed
@@ -1072,33 +881,8 @@ def main():
         action="store_true",
         help="compile nothing; fail on any kernel missing from the cache",
     )
-    parser.add_argument(
-        "--only",
-        nargs="+",
-        default=[],
-        metavar="KEY=VALUE",
-        help="replay only the rows of this shape: "
-        + ", ".join(_SHAPE_CELLS)
-        + " (a build of one shape)",
-    )
-    parser.add_argument(
-        "--cu-num",
-        type=int,
-        help="replay only the rows tuned for a device of this CU count",
-    )
-    parser.add_argument(
-        "--entries-only",
-        action="store_true",
-        help="only fill the AOT cache (the runtime's warm-up): a job whose "
-        "entries are there is not traced, and FlyDSL's own cache is not filled "
-        "for them",
-    )
     parser.add_argument("--arch", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    try:
-        cells = shape_cells(args.only)
-    except ValueError as error:
-        parser.error(str(error))
 
     tables = default_csvs() if args.csv is None else args.csv
     csv_paths = [os.path.abspath(p) for p in tables]
@@ -1108,25 +892,26 @@ def main():
             sys.exit(1)
     if args.check:
         os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
-    if args.entries_only:
-        from aiter.ops.flydsl.aot_cache import ENTRIES_ONLY_ENV
-
-        # Read by the replays' launches; the arch's process inherits it.
-        os.environ[ENTRIES_ONLY_ENV] = "1"
     edges = not args.row_tokens_only
 
     if args.arch:
         jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
-        # args.arch is the exact requested target.
-        jobs = arch_jobs(jobs, args.arch, args.cu_num, cells)
-        if not jobs and (args.only or args.cu_num is not None):
-            print(
-                f"[aiter] FlyDSL MoE replay {args.arch}: no job has "
-                f"{' '.join(args.only)} cu_num={args.cu_num}",
-                flush=True,
-            )
-        spread = bool(args.only)
-        sys.exit(1 if jobs and _replay_arch(jobs, args.arch, spread) else 0)
+        # args.arch is the exact requested target; keep family-matching rows
+        # and retarget them so they compile for that arch (strict -> 0xeb).
+        kept = []
+        for job in jobs:
+            if resolve_target_arch(job_arch(job), {args.arch}) != args.arch:
+                continue
+            # gfx1250-strict disables F4 WMMA (A0 errata): mxfp4 rows hollow.
+            if is_strict_identity(args.arch) and _FP4 in str(
+                job.get("q_dtype_a") or ""
+            ):
+                continue
+            if job_arch(job) != args.arch:
+                job = {**job, "gfx": args.arch}
+            kept.append(job)
+        jobs = kept
+        sys.exit(1 if jobs and _replay_arch(jobs, args.arch) else 0)
 
     cache_dir = os.path.expanduser(
         os.environ.get("FLYDSL_RUNTIME_CACHE_DIR", "~/.flydsl/cache")
@@ -1144,13 +929,7 @@ def main():
 
     total_t0 = time.time()
     with fail_build_on_missing_target_feature():
-        failed_archs = run(
-            csv_paths,
-            edges=edges,
-            check=args.check,
-            cu_num=args.cu_num,
-            only=tuple(args.only),
-        )
+        failed_archs = run(csv_paths, edges=edges, check=args.check)
     print(f"\n  Total time:   {time.time() - total_t0:.1f}s")
     if failed_archs:
         print("Some replays failed. Check output above for details.")

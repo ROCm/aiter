@@ -328,9 +328,6 @@ def get_topk_valid_mask(
     return expert_mask[topk_ids]
 
 
-# The first launch of a call signature (every argument but the token count)
-# that finds no entry builds the FlyDSL kernels of that call at every token
-# count before it launches (aiter/ops/flydsl/call_warm_up.py).
 @replayed_entry(
     "fused_moe",
     tokens=("hidden_states", "topk_weight", "topk_ids"),
@@ -1055,9 +1052,7 @@ def fused_moe_(
     maybe_tokens=("output", "a1_scale", "a2_scale"),
     opaque_when_set=("stage2_scatter",),
     stand_ins=(("_stage2_override", ORDINARY_STAGE2),),
-    # fused_moe_prepare_stage2(config_shape=(topk * M, 1)): the config of
-    # the repeated input, which follows M.
-    scaled=(("_config_shape", 0),),
+    scaled=(("_config_shape", 0),),  # (topk * M, 1)
     **MOE_REPLAY,
 )
 def _fused_moe_impl(

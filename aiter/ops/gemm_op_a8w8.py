@@ -2897,8 +2897,7 @@ def _reduce_mxfp8_partials(partials: Tensor, out: Tensor | None = None) -> Tenso
     if out is None:
         out = torch.empty((M, N), dtype=partials.dtype, device=partials.device)
     _run_compiled(
-        # Through the AOT cache, as the reduce of the FlyDSL GEMMs is: a
-        # process loads the entry instead of tracing the kernel again.
+        # Through the AOT cache, as the FlyDSL GEMMs' own reduce is.
         splitk_reduce_launcher.lazy(splitk, "bf16", "bf16"),
         ptr_arg(partials),
         ptr_arg(out),

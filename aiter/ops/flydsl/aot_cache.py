@@ -118,8 +118,6 @@ from flydsl.expr.typing import Constexpr
 from flydsl.utils import env as fly_env
 
 from aiter import logger
-from aiter.aot.flydsl import env as aot_env
-from aiter.aot.flydsl.env import env_flag
 from aiter.aot.flydsl.sources import AOT_CACHES
 from aiter.aot.flydsl.sources import COMMON_ENV as _COMMON_ENV
 from aiter.aot.flydsl.sources import COMMON_SOURCES as _COMMON_SOURCES
@@ -178,7 +176,7 @@ _ENV_IGNORED = frozenset(
 
 # Set by a replay that only fills this cache (``replay.py --entries-only``): a
 # prebuild then leaves an entry it finds on disk as it is (``_prebuild``).
-ENTRIES_ONLY_ENV = aot_env.ENTRIES_ONLY
+ENTRIES_ONLY_ENV = "AITER_FLYDSL_AOT_ENTRIES_ONLY"
 
 
 # While a replay asks which entries a call requests (``requested_entries``):
@@ -188,9 +186,7 @@ _requested: set | None = None
 
 
 class _Requested(set):
-    """The entries a naming pass requested; ``absent``: those of them with
-    no object on disk that serves the request's arguments (its constexpr
-    values: one digest may have several objects)."""
+    """Requested entries; ``absent``: those with no object on disk."""
 
     def __init__(self):
         super().__init__()
@@ -214,34 +210,26 @@ def requested_entries():
         _requested = None
 
 
-# The entries a prebuild of this process failed to export, which it then
-# compiled on the JIT path (``take_export_failures``).
+# Exports a prebuild of this process failed (it then took the JIT path).
 _export_failures: list = []
 
 
 def take_export_failures() -> list:
-    """The exports that failed in this process since the last call."""
     failures = list(_export_failures)
     _export_failures.clear()
     return failures
 
 
-# While a replay worker builds its share of a job's entries (``build_share``):
-# (index, count, the distinct entries its prebuilds requested, in order).
+# Under ``build_share``: (index, count, {entry: order}); ``build_only``:
+# ("only", entries).
 _share: tuple | None = None
 
 
 @contextlib.contextmanager
 def build_share(index: int, count: int):
-    """Build only a share of the entries the prebuilds under it request: the
-    ``index``-th of every ``count`` distinct entries, in the order the host
-    code requests them; the others are only named, as under
-    ``requested_entries``. ``count`` workers that replay the same job, each
-    under its own ``index``, so build its entries once between them, side by
-    side: a job whose host code requests tens of kernels (an instance of an op
-    that builds every variant it may launch) takes as long as the host code
-    and its slowest share, not the sum of its builds. The host code requests
-    its entries in the same order in every worker: they run the same job."""
+    """Build only the ``index``-th of every ``count`` distinct entries the
+    prebuilds under it request (in request order); only name the others.
+    ``count`` workers replaying one job so build each entry once."""
     global _share
     if not 0 <= index < count:
         raise ValueError(f"share {index} of {count}")
@@ -256,10 +244,8 @@ def build_share(index: int, count: int):
 
 @contextlib.contextmanager
 def build_only(entries):
-    """Build only the entries of ``entries`` ((cache name, digest) pairs)
-    the prebuilds under it request; the others are only named, as under
-    ``requested_entries``. A replay that gives each entry to one worker
-    (``call_replay``) builds each once, side by side."""
+    """Build only ``entries`` ((cache name, digest) pairs); only name the
+    others."""
     global _share
     if _share is not None:
         raise RuntimeError("build_only() does not nest")
@@ -1225,10 +1211,8 @@ class FlyDSLAotCache:
         kernel(*args)
 
     def _load(self, key, make_exe, args):
-        """The kernel of ``key`` for this process: loaded from disk, built
-        first where it is missing and this process may build. A warm-up the
-        miss asks for runs first, outside this cache's lock: it may take as
-        long as a replay, and the cache's other keys launch meanwhile."""
+        """The kernel of ``key``, after any warm-up a miss asks for (run
+        outside this cache's lock)."""
         self._warm_up_miss(key, args)
         with self._lock:
             kernel = self._mem.get(key)
@@ -1239,13 +1223,8 @@ class FlyDSLAotCache:
         return kernel
 
     def _warm_up_miss(self, key, args) -> None:
-        """If ``key`` has no entry on disk, run the warm-ups that may build
-        it: this cache's replay module (``_warm_up``), and the entry call
-        this launch is part of (a GEMM, a fused MoE:
-        ``call_warm_up.replayed_entry``), whose replay builds the entries
-        of that call at every token count. Called outside ``self._lock``;
-        ``_resolve`` then looks again under it. Nothing raises: what goes
-        wrong here goes wrong there too, where it is handled."""
+        """On a disk miss, run this cache's module warm-up and the warm-up
+        of the entry call the launch is inside of. Nothing raises."""
         if _MODE == "0" or _load_module is None or self._jit_only or _prebuilding():
             return
         try:
@@ -1300,8 +1279,6 @@ class FlyDSLAotCache:
                 entry, filed = repr(key), False
             if _requested is not None:
                 _requested.add((self.name, entry))
-                # A key the cache cannot file takes the JIT path at a launch
-                # too (a trace in every process): absent, whatever is built.
                 found = None
                 if filed:
                     try:
@@ -1386,9 +1363,7 @@ class FlyDSLAotCache:
                 f"[FlyDSL AOT] {self.name}: no exported entry for {key!r} ({e}); "
                 f"using the JIT path for it"
             )
-            if _prebuilding():
-                # A replay that fills the cache must not pass for one that
-                # built this entry (common._run_one_to_file fails its job).
+            if _prebuilding():  # the job fails (common._run_one_to_file)
                 _export_failures.append(f"{self.name} {key!r}: {e}")
             return _JitKernel(make_exe(), key)
 
@@ -1411,12 +1386,8 @@ class FlyDSLAotCache:
             if prebuild:
                 found = self._find_or_build(make_exe, args, out_dir, sym, digest)
             else:
-                # The warm-ups this miss asks for ran before the lock was
-                # taken (``_warm_up_miss``): still a miss is a kernel they
-                # did not build. Inside a warmed-up entry call that is one
-                # its replay missed: a WARNING names it, and
-                # AITER_FLYDSL_AOT_STRICT=1 raises. (Only read here: no
-                # replay runs under this cache's lock.)
+                # Still a miss after ``_warm_up_miss``: warn, or raise under
+                # AITER_FLYDSL_AOT_STRICT=1, inside a warmed-up call.
                 from .call_warm_up import check_launch
 
                 check_launch(
@@ -1511,8 +1482,6 @@ class FlyDSLAotCache:
                 why = self._miss_reason(out_dir)
                 from .call_warm_up import unwarmed_note
 
-                # Where the launch stands to the warm-up of entry calls: a
-                # launch under no entry is one no warm-up builds.
                 note = unwarmed_note()
             found = self._build(make_exe, args, out_dir, sym, digest)
         if why is not None:
@@ -1680,7 +1649,7 @@ class FlyDSLAotCache:
         trace, which imports more.
         """
         # Read at each miss: a tuner sets it after aiter is imported.
-        if not env_flag(aot_env.RUNTIME_BUILD, True):
+        if os.environ.get("AITER_FLYDSL_AOT_RUNTIME_BUILD", "1").strip() == "0":
             return "AITER_FLYDSL_AOT_RUNTIME_BUILD=0"
         return self._imported_unlike()
 

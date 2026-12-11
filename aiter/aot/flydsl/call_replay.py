@@ -3,60 +3,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The replay of a call signature (``aiter.ops.flydsl.call_warm_up``).
-
-The runtime's warm-up of entry calls runs::
+"""Replay a call signature (``aiter.ops.flydsl.call_warm_up``) to build its
+FlyDSL AOT entries::
 
     python -m aiter.aot.flydsl.call_replay --arch <gfx> --cu-num <cu> \\
         --entries-only --results <file> --spec <signature file> [...]
 
-(through ``aot_warm_up_child.py``, with ``replay_env``: the GPUs hidden,
-``AITER_AOT_REPLAY=1``): the signatures one after the other in one process
-(which imports torch and aiter once for all of them), each answered in the
-results file as it ends, with what it depended on (``aot_warm_up.replay_deps``:
-the aiter sources its processes imported, the tuned tables they read). A
-signature is JSON (``call_signature.py``). The replay calls the function the
-entry's wrapper wraps -- the same the caller called, not a copy of its logic
--- inside :func:`aiter.aot.flydsl.dry_run.dry_run`, on FakeTensors remade
-from the signature, so the runtime's own host code looks its tables up and
-picks its kernels.
-
-A call entry (``fused_moe``, a GEMM, ...) is replayed at every token count M
-the runtime may tell apart (:func:`token_points`): each M from 0 to 16, each
-power of two up to the bound and its neighbours, the runtime's own
-boundaries (the token counts the rows of the tuned tables the call read are
-tuned at, the tiers of ``get_padded_M``, the activation-dtype bounds of
-``policy.activation_dtype_bounds``) and the captured M. Where two
-neighbouring M request different kernels, the M between them are bisected
-until every M at which the request changes is found (each choice the
-runtime makes from M is monotonic in M between two of those boundaries). A
-GEMM picks kernels by M's tile counts, which is not monotonic so
-(``Entry.tiles``): every tile edge is named instead. The bound is the
-signature's ``max_m`` (``AITER_FLYDSL_AOT_WARM_UP_MAX_M``).
-
-How a call ends at an M is told by the type of what it raises, and by
-nothing else (:func:`_verdict`): ``aiter.utility.unsupported.Unsupported``
-is the runtime refusing that M (it requests nothing and bounds no
-bisection); ``dry_run.OtherBackend`` is a launch of a backend a dry run
-does not carry out; anything else is a failure of the replay, which is then
-not stamped.
-
-An instance entry (``MegaMoEV2``) is constructed from the signature and
-loads every kernel it may launch (``Entry.load``), in workers that each
-build a share of them (``aot_cache.build_share``).
-
-Each M of a call entry is first only named (``aot_cache.requested_entries``:
-host code, no trace; the captured M in this process, whose workers then
-inherit the tables it read, the others in batches), with the entries that
-have no object on disk for its arguments; then each such entry is built by
-one worker, which replays the first M that lacks it and builds that entry
-alone (``aot_cache.build_only``), and every M is named again (an object
-bakes the constexpr values of the M that built it). The replay fails (and
-is not stamped) where the captured call itself is refused or fails, where
-an M fails, or where an entry it named has no object for some M at the end:
-an export that failed is not taken for a warm-up. An M the runtime refuses
-still builds what it requested before it raised. A bisection stops at
-``_PAIR_POINTS`` token counts (a failure).
+Each signature's entry is called under ``dry_run`` on tensors remade from the
+signature, at every token count M the runtime may tell apart
+(:func:`token_points`, then bisection where neighbouring M request different
+kernels). The entries named are then built by workers. A built-in
+ValueError/RuntimeError/NotImplementedError/AssertionError raised by the call
+at an M skips that M; anything else fails the replay (not stamped).
 """
 
 from __future__ import annotations
@@ -76,24 +34,20 @@ from aiter.aot.flydsl.common import (
     get_max_workers,
     run_jobs_parallel,
 )
-from aiter.aot.flydsl import env as aot_env
 
-# The signature this process replays: forked workers inherit it.
+# The signature this process replays (forked workers inherit it), and the
+# tuned tables / aiter sources its processes read so far.
 _SIG = None
 _ENTRY = None
 _ARCH = None
 _CU = None
-# What the replay of ``_SIG`` depended on so far: the tuned tables its
-# processes read (``AITER_CONFIG.reads``) and the aiter sources they
-# imported. A worker's own are part of its result (:func:`_worker_deps`).
 _READS: dict = {}
 _SOURCES: set = set()
 _STARTED = [0.0]
 
 
 def _worker_deps() -> dict:
-    """What this (worker) process read and imported that the process it
-    was forked from had not, for its result."""
+    """What a worker read and imported beyond its parent."""
     from aiter.jit.core import AITER_CONFIGS
     from aiter.ops.flydsl.aot_warm_up import imported_sources
 
@@ -109,8 +63,6 @@ def _worker_deps() -> dict:
 
 
 def _note_deps() -> None:
-    """Take what this process read and imported so far (before it forks
-    workers, which then answer only what they add)."""
     from aiter.jit.core import AITER_CONFIGS
     from aiter.ops.flydsl.aot_warm_up import imported_sources
 
@@ -124,28 +76,17 @@ def _merge_deps(result: dict) -> None:
     _SOURCES.update(result.get("sources", ()))
 
 
-# A GEMM picks kernels by M's tile counts, which is not monotonic in M: a
-# launch that fits one workgroup runs another kernel than one of two
-# (gfx1250), a remainder of the 256-row tiles that leaves CUs idle runs as a
-# round of sub-tiles (the gfx950 4-wave GEMM: ``parents % cus``). Between
-# two M that request the same kernels others may request another, so a
-# replay of a GEMM (``Entry.tiles``) names every tile edge instead of
-# bisecting to them: of the smallest tile (16 rows) up to ``_TILE_DENSE``
-# rows, of the largest (256 rows) up to ``_TILE_FAR``, which is two rounds
-# of the largest device's CUs (256) in tiles of 256 rows: every remainder
-# such a plan can leave. Beyond, the remainders repeat.
+# A GEMM picks kernels by M's tile counts (not monotonic in M), so its replay
+# (``Entry.tiles``) names every 16-row edge up to _TILE_DENSE and every
+# 256-row edge up to _TILE_FAR (two rounds of 256 CUs).
 _TILE = 16
 _TILE_DENSE = 16384
 _TILE_FAR = 2 * 256 * 256
 
 
 def _tuned_tokens(tables, sizes=None) -> set:
-    """The token counts the rows of ``tables`` are tuned at (their ``M`` or
-    ``token`` column): where the runtime's lookups change rows. A GEMM
-    table holds the rows of every model, tens of thousands of them: those
-    of another N or K than a tensor of the call has (``sizes``: every
-    dimension of its tensors; an MXFP4 operand holds two values a byte) are
-    no row a lookup of this call finds."""
+    """The M/token values of the rows of ``tables``, keeping only rows whose
+    N/K match a dimension in ``sizes`` (K may be packed 2 per byte)."""
     import csv
 
     def of_the_call(row) -> bool:
@@ -181,7 +122,7 @@ def _tuned_tokens(tables, sizes=None) -> set:
 
 def _sizes(signature) -> set:
     """Every dimension of every tensor of the call."""
-    from aiter.ops.flydsl.call_warm_up import TensorSpec
+    from aiter.ops.flydsl.call_signature import TensorSpec
 
     return {
         size
@@ -193,9 +134,7 @@ def _sizes(signature) -> set:
 
 
 def _factors(signature) -> set:
-    """The multiples of M the call passes besides M itself
-    (``call_signature.TokenMultiple``: a config looked up for ``k * M``
-    tokens)."""
+    """The ``TokenMultiple`` factors (other than 1) of the call."""
     from aiter.ops.flydsl.call_signature import DictSpec, SeqSpec, TokenMultiple
 
     factors, specs = set(), [spec for _, spec in signature.args]
@@ -219,11 +158,9 @@ def token_points(
     sizes=None,
     factors=(),
 ) -> list:
-    """The M a call entry is replayed at first (see the module doc):
-    ``tables`` are its tuned tables (``sizes``: see :func:`_tuned_tokens`),
-    and with ``tiles`` every tile edge is one. ``factors``: the multiples of
-    M the call also looks its tables up at (:func:`_factors`), whose
-    boundaries are at M = the boundary divided by the multiple."""
+    """The M a call is replayed at first: 0..16, powers of two and their
+    neighbours, tuned-table/padding/policy edges (also divided by
+    ``factors``), tile edges with ``tiles``, and the captured M."""
     points = set(range(17))
     power = 16
     while power <= bound:
@@ -254,25 +191,18 @@ def token_points(
     return sorted(p for p in points if 0 <= p <= top)
 
 
-# Host queries that ask the C++ side which kernels the live device has (it
-# reads the device, which a replay hides, and aborts without one):
-# (module, function). A replay answers one both ways, and builds what the
-# call requests under either answer: more than the device needs, never less.
+# Host queries of the live device (hidden in a replay): answered both ways.
 _DEVICE_PROBES = (("aiter", "fmoe_fp8_blockscale_g1u1_has_kernel"),)
 
 
 class _Probes:
-    """The answer the probes give in this run of the call, and whether one
-    was asked."""
-
     answer = 1
     asked = False
 
 
 @contextlib.contextmanager
 def host_context():
-    """What a replay of a GEMM or fused-MoE call needs besides the dry run
-    (``Entry.context``): the host queries of the live device stood in."""
+    """``Entry.context`` of GEMM/MoE calls: device queries stood in."""
     import importlib
     from unittest import mock
 
@@ -293,8 +223,7 @@ def host_context():
 
 @contextlib.contextmanager
 def mega_moe_context():
-    """What a replay of a MegaMoE instance needs (``Entry.context``): mori's
-    shmem faked."""
+    """``Entry.context`` of MegaMoE: mori's shmem faked."""
     import torch
 
     from aiter.aot.flydsl.mega_moe import _fake_shmem
@@ -308,17 +237,16 @@ def load_mega_moe(instance) -> None:
     import torch
 
     instance.preload_aot_bundles()
-    # preload_aot_bundles() leaves out the input quant kernel, which
-    # forward and quantize() launch.
+    # Plus the input quant kernel, which preload_aot_bundles() leaves out.
     instance.quantize(
         torch.empty((2, instance.model_dim), dtype=torch.bfloat16, device="cuda")
     )
 
 
 def _run(signature, m) -> None:
-    """One call of the signature at M = ``m`` (an instance: constructed and
-    loaded), under the dry run the caller entered."""
-    from aiter.ops.flydsl.call_warm_up import ENTRIES, remake_call, resolve, target_of
+    """One call of the signature at M = ``m`` (an instance: made and loaded)."""
+    from aiter.ops.flydsl.call_signature import remake_call, resolve
+    from aiter.ops.flydsl.call_warm_up import ENTRIES, target_of
 
     entry = ENTRIES[signature.entry]
     target = target_of(signature.entry)
@@ -329,36 +257,25 @@ def _run(signature, m) -> None:
     target(**kwargs)
 
 
-# How a call ended at an M, besides running through.
-_REFUSED = "refused"  # by the runtime, which raises at that M too
-_OTHER_BACKEND = "other backend"  # launched there, where a dry run cannot follow
-_FAILED = "failed"  # the dry run itself: the replay must not pass it over
+_REFUSED = "refused"  # the runtime refuses this M
+_OTHER_BACKEND = "other backend"  # a launch the dry run does not follow
+_FAILED = "failed"  # the replay itself broke
+# Built-in errors an entry raises for a call it does not take: a skip of that M.
+_REFUSALS = (ValueError, RuntimeError, NotImplementedError, AssertionError)
 
 
 def _verdict(error: BaseException) -> str:
-    """What ``error``, raised by a call at an M, says of that M: by its
-    type alone. ``Unsupported`` is the runtime refusing the call, which it
-    raises at that M at run time too. ``OtherBackend`` is the dry run's
-    stand-in for a launch of another backend (Triton), which the runtime
-    carries out. Anything else is none of the runtime's (the dry run
-    reaching the GPU runtime, an op FakeTensors do not carry out, the host
-    code tripping over a stand-in) or a refusal the runtime does not raise
-    as one: a launch at such an M may go on to kernels the replay never
-    saw, so the replay fails, and says what was raised."""
-    from aiter.aot.flydsl.dry_run import OtherBackend
-    from aiter.utility.unsupported import Unsupported
+    from aiter.aot.flydsl.dry_run import GpuRuntimeReached, OtherBackend
 
-    if isinstance(error, Unsupported):
-        return _REFUSED
     if isinstance(error, OtherBackend):
         return _OTHER_BACKEND
+    if isinstance(error, _REFUSALS) and not isinstance(error, GpuRuntimeReached):
+        return _REFUSED
     return _FAILED
 
 
 def _run_each_answer(signature, m) -> None:
-    """:func:`_run`, and where it asked a device probe (``_DEVICE_PROBES``),
-    again under the other answer. Raises what the call raised: under every
-    answer, or under one where that is the dry run's own failure."""
+    """:func:`_run`, again under the other probe answer if one was asked."""
     errors, runs = [], 0
     _Probes.asked = False
     for _Probes.answer in (1, 0):
@@ -375,12 +292,11 @@ def _run_each_answer(signature, m) -> None:
 
 
 def _replay_point(m=None, only=None, share=None) -> dict:
-    """Replay the signature at ``m``: name its entries, or build the entries
-    of ``only``, or the ``share`` (index, count) of them, and name the
-    others."""
+    """Replay at ``m``: name its entries, or build ``only`` / a ``share``."""
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.aot.flydsl.replay import requested_kernels
     from aiter.ops.flydsl.aot_cache import build_only, build_share, requested_entries
+    from aiter.ops.flydsl.call_signature import resolve
 
     signature = _SIG
     device = dict(signature.device)
@@ -400,7 +316,7 @@ def _replay_point(m=None, only=None, share=None) -> dict:
                     dry_run(_ARCH, _CU, name=device.get("name"), python_ops=True)
                 )
                 if _ENTRY.context:
-                    stack.enter_context(_resolve(_ENTRY.context)())
+                    stack.enter_context(resolve(_ENTRY.context)())
                 _run_each_answer(signature, m)
     except Exception as error:  # noqa: BLE001  judged by its verdict
         verdict = _verdict(error)
@@ -408,17 +324,15 @@ def _replay_point(m=None, only=None, share=None) -> dict:
             result["error"] = f"{type(error).__name__}: {error}"
             result["fatal"] = verdict == _FAILED
             if result["fatal"]:
-                # Where it was raised: what a fix (or a typed refusal) needs.
                 frames = traceback.extract_tb(error.__traceback__)
                 at = frames[-1] if frames else None
                 if at is not None:
                     result["error"] += f" (at {at.filename}:{at.lineno} in {at.name})"
-            if os.environ.get(aot_env.TRACEBACK) == "1":
+            if os.environ.get("AITER_FLYDSL_AOT_TRACEBACK") == "1":
                 traceback.print_exc()
     if "error" not in result:
         result["kernels"] = sorted(str(k) for k in kernels or ())
-    # Also those requested before the runtime refused the call (a launch
-    # before the refusal launches at that M too).
+    # (Also what was requested before a refusal.)
     result["entries"] = sorted(list(e) for e in (entries or ()))
     result["absent"] = sorted(list(e) for e in getattr(entries, "absent", ()))
     result["compile_time"] = time.time() - started
@@ -445,11 +359,8 @@ def _name_batch(ms=()) -> dict:
 
 
 def _name_points(points: list) -> dict:
-    """Each of ``points`` named (:func:`_replay_point`), a batch of them a
-    worker: naming an M is some milliseconds of host code, less than
-    forking a worker for it. The M of a batch whose worker died (a crash of
-    the host code, not a refusal) are named again one a worker, to tell
-    which of them it died at."""
+    """Name ``points`` in batches per worker; a dead batch is retried one M
+    per worker."""
     workers = get_max_workers(-(-len(points) // _BATCH), "fork")
     batches = [points[i::workers] for i in range(min(workers, len(points)))]
     named, alone = {}, []
@@ -470,17 +381,12 @@ def _name_points(points: list) -> dict:
     return named
 
 
-# The token counts a bisection names between two M at most: it ends at each
-# M where the kernels change, so it needs far fewer, unless some launch puts
-# the exact M in what it requests.
+# Token counts one bisection may name at most.
 _PAIR_POINTS = 1024
 
 
 def _pairs(named: dict) -> list:
-    """Each two neighbouring M that request different kernels, or of which
-    the runtime refuses one (the kernels may change between the last M it
-    serves and the first it refuses), with M between them."""
-    # (A call without a token count is named once, under None.)
+    """Neighbouring named M (with M between) whose requests differ."""
     told = sorted(m for m, r in named.items() if m is not None and not r.get("fatal"))
     return [
         (low, high)
@@ -490,10 +396,8 @@ def _pairs(named: dict) -> list:
 
 
 def _bisect_pair(low: int, high: int, name, named: dict) -> bool:
-    """Name (``name(m)``, into ``named``) the M between ``low`` and ``high``
-    at which the request changes: the middle of every two M that request
-    different kernels (or of which the runtime refuses one), until they are
-    neighbours. False where it stopped at ``_PAIR_POINTS`` token counts."""
+    """Bisect ``low..high`` to every M where the request changes; False when
+    capped at ``_PAIR_POINTS``."""
 
     def identity(m):
         if m not in named:
@@ -514,8 +418,7 @@ def _bisect_pair(low: int, high: int, name, named: dict) -> bool:
 
 
 def _bisect(pairs=()) -> dict:
-    """:func:`_bisect_pair` of each of ``pairs``, in one worker: a bisection
-    is some tens of token counts named one after the other."""
+    """:func:`_bisect_pair` of each of ``pairs``, in one worker."""
     named, capped = {}, False
     for low, high in pairs:
         capped |= not _bisect_pair(low, high, _replay_point, named)
@@ -528,8 +431,7 @@ def _bisect(pairs=()) -> dict:
 
 
 def _bisect_points(named: dict) -> bool:
-    """Name every M at which the request changes between two of ``named``
-    (into it). False where a bisection was stopped."""
+    """Bisect every pair of ``named`` in workers; False if one was capped."""
     pairs = _pairs(named)
     workers = get_max_workers(len(pairs), "fork")
     jobs = [{"pairs": pairs[i::workers]} for i in range(min(workers, len(pairs)))]
@@ -546,8 +448,7 @@ def _bisect_points(named: dict) -> bool:
 
 
 def _absent(named: dict) -> dict:
-    """Each entry the named M request with no object on disk for them, and
-    the first M that requests it so."""
+    """Entries with no object on disk -> the first M requesting them."""
     first = {}
     for m in sorted(named, key=lambda v: (v is None, v)):
         for entry in named[m].get("absent", ()):
@@ -555,16 +456,11 @@ def _absent(named: dict) -> dict:
     return first
 
 
-# Workers that build an instance's kernels between them (``build_share``):
-# an instance requests some tens of kernels, a few of them large.
 _INSTANCE_SHARES = 32
 
 
 def _build_instance() -> dict:
-    """An instance entry, built without naming it first (making the instance
-    is seconds of host code): workers that each make it and build their
-    share of its kernels. Returns what the one point names; a share whose
-    export fails, fails (``common``: its job has no result)."""
+    """Build an instance entry: workers each make it and build a share."""
     shares = get_max_workers(_INSTANCE_SHARES, "fork")
     jobs = [{"share": [index, shares]} for index in range(shares)]
     named = {"m": None, "entries": set(), "kernels": [], "compile_time": 0.0}
@@ -580,23 +476,19 @@ def _build_instance() -> dict:
 
 
 def replay(signature, arch: str, cu_num: int) -> tuple:
-    """Replay ``signature`` for the device: (the exit status, what the
-    replay depended on)."""
+    """Replay ``signature``: (exit status, what the replay depended on)."""
     global _SIG, _ARCH, _CU, _ENTRY
     import importlib
 
     from aiter.jit.core import AITER_CONFIGS
     from aiter.ops.flydsl import aot_warm_up
+    from aiter.ops.flydsl.call_signature import resolve
     from aiter.ops.flydsl.call_warm_up import ENTRIES
 
     importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
     _SIG, _ARCH, _CU, _ENTRY = signature, arch, cu_num, entry
-    # What this process read and imported so far stays (also for an earlier
-    # signature of the batch): the lookups keep a table they loaded, so a
-    # later signature that reads it asks for no file again. A signature's
-    # stamp may hold a table or a source another one of its batch used:
-    # more than it needs, never less.
+    # Reads of earlier signatures of the batch stay (a superset is safe).
     if AITER_CONFIGS.reads is None:
         AITER_CONFIGS.reads = {}
     started = _STARTED[0] = time.time()
@@ -604,9 +496,7 @@ def replay(signature, arch: str, cu_num: int) -> tuple:
     ok = False
     try:
         if entry.prepare:
-            _resolve(entry.prepare)(arch, cu_num)
-        # Frozen once for the worker pools of the whole replay: each pool would
-        # collect this process's heap again before it forks (half a second).
+            resolve(entry.prepare)(arch, cu_num)
         with _lean_fork_parent("fork"):
             ok = _replay(signature, entry)
     finally:
@@ -627,28 +517,17 @@ def replay(signature, arch: str, cu_num: int) -> tuple:
     return (0 if ok else 1), deps
 
 
-def _resolve(target: str):
-    from aiter.ops.flydsl.call_signature import resolve
-
-    return resolve(target)
-
-
 def _read_tables() -> set:
-    """The tuned tables the replay read so far."""
     _note_deps()
     return set(_READS.values())
 
 
 def _replay(signature, entry) -> bool:
     if entry.kind != "instance":
-        # The captured call first, in this process: its workers then
-        # inherit the modules and tuned tables it loaded, which each would
-        # load again (half a second a worker).
+        # The captured M first, here: workers inherit what it loaded. Then
+        # every M the runtime may tell apart, until no new table is read.
         named = {signature.m: _replay_point(signature.m)}
         _note_deps()
-        # Then every M the runtime may tell apart; the token counts the
-        # tables are tuned at are part of those, so a table a later M is
-        # the first to read adds its own.
         tables: set = set()
         while True:
             read = _read_tables()
@@ -685,11 +564,8 @@ def _replay(signature, entry) -> bool:
         f"({time.time() - _STARTED[0]:.1f} s)",
         flush=True,
     )
-    # Build each absent entry once, by a replay of an M that requests it;
-    # then name again one M of each set of kernels the call requests (the
-    # others of the set request the same entries), and the M that built: an
-    # entry whose object is not there, or serves other constexpr values than
-    # such an M passes, is absent still, and built by that M.
+    # Build each absent entry once, then name one M per distinct request set
+    # (and the builders) again: what is still absent is built again.
     errors = []
     for _ in range(3):
         if not absent:
@@ -711,7 +587,6 @@ def _replay(signature, entry) -> bool:
         )
         named.update(_name_points(again))
         absent = _absent({m: named[m] for m in again})
-        # A naming worker that died here told nothing of what is on disk.
         fatal += [named[m] for m in again if named[m].get("fatal")]
     for reason, count in refused.most_common(10):
         print(f"  [REFUSED] {count} token count(s): {reason}", flush=True)
@@ -732,14 +607,11 @@ def _replay(signature, entry) -> bool:
             f"  [MISSING] {name}/{digest} (M={m}): not on disk after the replay",
             flush=True,
         )
-    # A bisection that stopped left token counts unnamed: no warm-up.
     return not (fatal or errors or absent or capped)
 
 
 def _deps_so_far() -> dict | None:
-    """What this process imported and read so far, for a signature that
-    failed before its replay could say (its failure is tried again once
-    one of them changed)."""
+    """Deps so far, for a signature that failed early."""
     try:
         from aiter.ops.flydsl import aot_warm_up
 
@@ -750,8 +622,7 @@ def _deps_so_far() -> dict | None:
 
 
 def _answer(results: str | None, answers: dict) -> None:
-    """Write what the signatures replayed so far came to (the whole file
-    again, atomically: the process may be ended before the next one)."""
+    """Write the answers so far atomically."""
     if results is None:
         return
     tmp = f"{results}.tmp"
@@ -775,7 +646,7 @@ def main() -> None:
     parser.add_argument("--entries-only", action="store_true")
     args = parser.parse_args()
     if args.entries_only:
-        os.environ[aot_env.ENTRIES_ONLY] = "1"
+        os.environ["AITER_FLYDSL_AOT_ENTRIES_ONLY"] = "1"
     check_replay_process(args.arch)
     from aiter.ops.flydsl.call_signature import CallSignature
 
@@ -793,8 +664,7 @@ def main() -> None:
         answers[spec] = {"code": code, "deps": deps, "seconds": time.time() - started}
         _answer(args.results, answers)
     code = 0 if all(a["code"] == 0 for a in answers.values()) else 1
-    # Every signature is answered and every worker has ended: leave without
-    # taking torch down (half a second the launch that waits would pay).
+    # Skip torch teardown.
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)

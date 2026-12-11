@@ -329,8 +329,6 @@ NO_PATH = (
 )
 
 
-# (The entry outermost, as on aiter.fused_moe.fused_moe: a replay calls what
-# the caller calls.)
 @replayed_entry(
     "moev2_fused_moe",
     tokens=("hidden_states", "topk_weight", "topk_ids"),
