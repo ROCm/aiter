@@ -1045,7 +1045,11 @@ def compile_flydsl_moe_stage1(
             xcd_swizzle=xcd_swizzle,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
-            **({"fp8_scale_rule": fp8_scale_rule} if fp8_scale_rule != "nearest" else {}),
+            **(
+                {"fp8_scale_rule": fp8_scale_rule}
+                if fp8_scale_rule != "nearest"
+                else {}
+            ),
         )
     else:
         raise ValueError(
