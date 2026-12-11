@@ -461,6 +461,7 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
         outs = [torch.full((m, n), float("nan"), dtype=dtypes.bf16) for _ in range(2)]
         stream = torch.cuda.Stream()
         if warm:
+            stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, outs[0], name, "32x32")
             torch.cuda.synchronize()
@@ -475,6 +476,7 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
                 # held (its zeroing only runs on replay), so an eager call must get a
                 # set of its own; on a non-epoch value it would wait forever.
                 eager = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+                stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(stream):
                     run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, eager, name, "32x32")
                 torch.cuda.synchronize()
@@ -510,6 +512,7 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
             assert all(same(o) for o in outs), (name, "replay overlapping eager")
             assert all(same(e) for e in eagers), (name, "eager overlapping replay")
         outs[0].fill_(float("nan"))
+        stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, outs[0], name, "32x32")
         torch.cuda.synchronize()
