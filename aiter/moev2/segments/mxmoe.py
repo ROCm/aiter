@@ -2,7 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """FlyDSL MXFP4 kernels (`flydsl_mxmoe_g{1,2}_*`): the stage wrappers, their
 `MOEMetadata`, and the inline-sort checks; aiter/fused_moe.py imports them from here.
-The segments that run these kernels (`mxmoe.gemm1`, `mxmoe.gemm2`) are in `mxfp4.py`.
+The segments that run these kernels (`mxmoe.gemm1`, `mxmoe.gemm1_raw`, `mxmoe.gemm2`)
+are in `mxfp4.py`.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 This module is shared with the legacy MoE path (re-exported from aiter.fused_moe, run
@@ -383,6 +384,7 @@ def _mxfp4_a4w4_stage2(
     cshuffle=False,
     inter_real=None,  # w2.inter_real (unpadded inter for non-256-aligned shards)
     use_valid_token_count=False,
+    mxfp4_intermediate=None,
 ):
     _xcd2 = _parse_mxfp4_g2_kname(kernelName2).get("xcd_swizzle", 0)
     if atomic:
@@ -392,7 +394,9 @@ def _mxfp4_a4w4_stage2(
             BM == 128 and D_HIDDEN == 7168 and D_INTER == 512 and NE in (257, 385)
         )
 
-        if _mx_shape_ok and _mxfp4_intermediate_enabled():
+        if mxfp4_intermediate is None:
+            mxfp4_intermediate = _mxfp4_intermediate_enabled()
+        if _mx_shape_ok and mxfp4_intermediate:
             flat_out_q = torch.empty(
                 (max_sorted, D_HIDDEN // 2), dtype=torch.uint8, device=device
             )
@@ -638,13 +642,16 @@ def _mxfp4_a4w4_stage2_fw(
     topk_ids=None,
     per_slot_out=None,
     inter_dim=None,
+    stage2_fp8=None,
+    mxfp4_intermediate=None,
     **_kwargs,
 ):
-    """``scatter_intermediate`` and ``per_slot_out``: see
-    ``_flydsl_v2_stage2_wrapper``. The native MXMOE GEMM2 ignores
-    ``scatter_intermediate`` and returns the complete ``moe_out``; it has no
-    ``per_slot_out``. ``inter_dim``: the intermediate width of
-    ``inter_states`` where it is not w1's (a replaced stage-2 ``a2``)."""
+    """``scatter_intermediate``, ``per_slot_out``, ``stage2_fp8``,
+    ``mxfp4_intermediate``: see ``_flydsl_v2_stage2_wrapper``. The native MXMOE
+    GEMM2 ignores ``scatter_intermediate`` and ``stage2_fp8`` and returns the
+    complete ``moe_out``; it has no ``per_slot_out``. ``inter_dim``: the
+    intermediate width of ``inter_states`` where it is not w1's (a replaced
+    stage-2 ``a2``)."""
     if scatter_intermediate is not None:
         scatter_intermediate.clear()  # no items of an earlier call
 
@@ -700,6 +707,8 @@ def _mxfp4_a4w4_stage2_fw(
             use_valid_token_count=use_valid_token_count,
             per_slot_out=per_slot_out,
             scatter_intermediate=scatter_intermediate,
+            stage2_fp8=stage2_fp8,
+            mxfp4_intermediate=mxfp4_intermediate,
         )
     if per_slot_out is not None:
         raise NotImplementedError(f"MXMOE GEMM2 {kernelName2!r} has no per-slot output")
@@ -731,6 +740,7 @@ def _mxfp4_a4w4_stage2_fw(
         cshuffle=cfg["cshuffle"],
         inter_real=inter_real,
         use_valid_token_count=use_valid_token_count,
+        mxfp4_intermediate=mxfp4_intermediate,
     )
 
     if out is not moe_out:
