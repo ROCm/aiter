@@ -594,11 +594,30 @@ def test_template_refuses_a_device_off_gfx950(device, monkeypatch):
 
 
 def test_template_refuses_routed_without_a_fused_route(device):
-    """routed=True passes max_tokens, which only fused routes take: 49 experts a rank (the shared expert fused into
-    the routed ones) build none, and the bucket is refused rather than run staged."""
-    template = _v4_template(8192, True, routed=True)
+    """routed=True passes max_tokens, which only fused routes take: GLM-5.2 on 4 ranks (64 experts a rank) builds
+    none, and the bucket is refused rather than run staged."""
+    template = path.MegaMoEV2Template(
+        _meta_weights(64, model=6144, inter=2048),
+        world_size=4,
+        model_dim=6144,
+        inter_dim=2048,
+        experts=256,
+        topk=8,
+        max_tokens_per_rank=8192,
+        routed=True,
+    )
     with pytest.raises(NotImplementedError, match="no fused route takes max_tokens=1"):
         template.resolve(1, False)
+
+
+def test_template_fuses_the_shared_expert_routes(device):
+    """With fuse_shared_expert the instance has 49 experts a rank and top-7 (392 experts over 8 ranks): the EP8
+    V4-Pro tune's fused routes take every bucket."""
+    template = _v4_template(8192, True, routed=True)
+    plan = template.bundle_plan()
+    assert plan.small_m_mtprs == (256, 512) and plan.large_m
+    assert "route=small_m:256" in template.resolve(1, False).description
+    assert "route=large_m:8192" in template.resolve(8192, False).description
 
 
 @pytest.mark.parametrize(

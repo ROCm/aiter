@@ -974,6 +974,102 @@ def test_kimi_k26_large_m_capacities():
             assert config == tuned, (mtpr, bucket)
 
 
+# EP8 GLM-5.2 (256 experts, top-8, SiLU without a clamp) on the EP8 Kimi-K2.6 tune, and EP8
+# V4-Pro with its shared expert fused (392 experts, top-7) on the EP8 V4-Pro tune: (network, the tune's shape).
+_BORROWED_TUNES = {
+    "glm52": (dict(KIMI_K26, experts=256, model_dim=6144), KIMI_K26_SHAPE),
+    "v4_pro_shared": (
+        dict(V4_PRO, experts=392, topk=7),
+        dict(KIMI_K26_SHAPE, inter_dim=3072),
+    ),
+}
+
+
+def _shape_of(net):
+    return {
+        "world_size": net["world_size"],
+        "experts_per_rank": net["experts"] // net["world_size"],
+        "model_dim": net["model_dim"],
+        "inter_dim": net["inter_dim"],
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_BORROWED_TUNES))
+def test_borrowed_tune_layouts(name):
+    """Fused with both quants and their own SwiGLU clamp only; every config is the borrowed tune's. GLM-5.2 (and
+    the others) on 4 ranks is not fused."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        FUSED_QUANTS,
+        fused_base_layout,
+    )
+
+    net, base = _BORROWED_TUNES[name]
+    shape = _shape_of(net)
+    for quant in FUSED_QUANTS:
+        assert fused_layout_supported(**{**net, "quant": quant})
+    other_clamp = 10.0 if net["swiglu_limit"] == 0.0 else 0.0
+    assert not fused_layout_supported(**{**net, "swiglu_limit": other_clamp})
+    assert not fused_layout_supported(**{**net, "world_size": 4})
+    assert not fused_layout_supported(**{**net, "topk": net["topk"] - 1})
+    assert fused_base_layout(*shape.values()) == tuple(base.values())
+    for mtpr in (256, 512, *LARGE_M_MTPRS):
+        large = mtpr in LARGE_M_MTPRS
+        assert large_m_layout_mtpr(mtpr, **shape) == large
+        buckets = large_m_buckets(mtpr) if large else _small_buckets(mtpr)
+        for bucket in buckets:
+            for quant in FUSED_QUANTS:
+                assert select_fused_config(
+                    bucket, mtpr, quant=quant, **shape
+                ) == select_fused_config(bucket, mtpr, quant=quant, **base), (
+                    mtpr,
+                    bucket,
+                    quant,
+                )
+
+
+def _small_buckets(mtpr):
+    return [b for b in FUSED_TOKEN_BUCKETS if b <= mtpr]
+
+
+@pytest.mark.parametrize("mtpr", (512, 1024, 32768))
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+@pytest.mark.parametrize("name", sorted(_BORROWED_TUNES))
+def test_borrowed_tune_routed_instances(name, quant, mtpr):
+    """A routed instance of each layout (built offline, as the AOT replay does) builds its small-input runtimes and,
+    at a large-input capacity, the large-input one: every call with max_tokens takes a fused route.
+    """
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    net, _ = _BORROWED_TUNES[name]
+    shape = _shape_of(net)
+    job = {k: shape[k] for k in ("experts_per_rank", "model_dim", "inter_dim")}
+    device = torch.device("cuda", 0)
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+        moe = MegaMoEV2(
+            rank=0,
+            world_size=net["world_size"],
+            model_dim=net["model_dim"],
+            inter_dim=net["inter_dim"],
+            experts=net["experts"],
+            topk=net["topk"],
+            quant=quant,
+            max_tok_per_rank=mtpr,
+            swiglu_limit=net["swiglu_limit"],
+            routed=True,
+            **aot._weights(job, device),
+        )
+    assert moe._bundle_plan.small_m_mtprs == small_m_mtprs_for(mtpr)
+    assert (moe._large_m is not None) == (mtpr in LARGE_M_MTPRS)
+    for max_tokens in (0, 1, 256, 257, 512, 513, mtpr):
+        if max_tokens <= mtpr:
+            assert moe._route(min(max_tokens, 1), max_tokens)[0] != ROUTE_STAGED
+
+
 # Fused knobs added after the digests below were pinned (stream_w with the EP2 V4.1-Flash tune; the large-input
 # launch-protocol knobs free_launch / early_counts / early_presend / source_plan, exact_chunks and wave_tasks;
 # bf16_rows_always and en_order with the V4.1-Flash draft layout and per-bucket tables; the decode knobs): they enter

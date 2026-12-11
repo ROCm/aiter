@@ -18,8 +18,9 @@ launched, and paired timing against the staged route.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an 8-XCD gfx950, run on its rank
 count: DeepSeek-V4-Pro (--network v4_pro: 8, 4 or 2 ranks; 8 also with --redundant 32 / 64), DeepSeek-V4.1-Flash
 (--network v41_flash: 8, 4 or 2 ranks, with any --redundant of V41_FLASH_FUSED_REDUNDANT) and its draft MoE
-(--network v41_flash_draft: 8, 4 or 2 ranks), Kimi-K2.6 (--network kimi_k26) and Kimi-K3 (--network kimi_k3_route)
-on 8 ranks, MiniMax-M3.1 (--network m31: 4 or 8 ranks).
+(--network v41_flash_draft: 8, 4 or 2 ranks), DeepSeek-V4-Pro with its shared expert fused (--network
+v4_pro_shared), Kimi-K2.6 (--network kimi_k26), Kimi-K3 (--network kimi_k3_route) and GLM-5.2
+(--network glm52) on 8 ranks, MiniMax-M3.1 (--network m31: 4 or 8 ranks).
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
 staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
 
@@ -126,6 +127,15 @@ NETWORKS = {
         "inter_dim": 2304,
         "experts": 384,
         "topk": 6,
+        "swiglu_limit": 10.0,
+    },
+    # DeepSeek-V4-Pro with its shared expert fused (MegaMoEV2Template's fuse_shared_expert): one more local expert a
+    # rank and one more route a token, here routed at random like the others.
+    "v4_pro_shared": {
+        "model_dim": 7168,
+        "inter_dim": 3072,
+        "experts": 392,
+        "topk": 7,
         "swiglu_limit": 10.0,
     },
     # The V4.1-Flash DSpark draft MoE (its shared expert computed apart).
