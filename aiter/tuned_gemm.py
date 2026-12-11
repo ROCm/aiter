@@ -57,10 +57,11 @@ def _gfx1250_gluon_a16w16_has_config(N, K):
 def _gfx1250_flydsl_default_kernel(M, N, K, bias, dtype, otype):
     """The FlyDSL kernel for a gfx1250 BF16 GEMM without a tuned row, or None.
 
-    Against Triton's gluon DEFAULT.json, these two FlyDSL configs took 0.81 of Triton's time in geomean (0.50 to
-    1.11) for M from 512 to 1024 or above 4096, N >= 4096 and K >= 512 (the shapes of the untuned BF16 CSVs), and 1.01
-    (0.79 to 1.84) for 1024 < M <= 4096, the M_LEQ_2048 and M_LEQ_4096 buckets of that file, which that range leaves to
-    Triton. With fewer tiles Triton was faster, and K < 512 is too short for the 4-stage pipeline.
+    The limits come from timing these two FlyDSL configs against Triton's gluon DEFAULT.json on a 256-CU gfx1250 B0,
+    over the untuned BF16 CSV shapes with N >= 4096 and K >= 512 (FlyDSL 0.4.0; the limits again with 0.5.5). FlyDSL
+    was faster for M from 512 to 1024 and above 4096, and not for 1024 < M <= 4096, the M_LEQ_2048 and M_LEQ_4096
+    buckets of that file. With fewer tiles Triton was faster, and K < 512 is too short for the 4-stage pipeline.
+    op_tests/op_benchmarks/flydsl/bench_gfx1250_bf16_default.py repeats the measurement.
     """
     if dtype != dtypes.bf16 or otype not in (dtypes.bf16, dtypes.fp32):
         return None
@@ -69,7 +70,7 @@ def _gfx1250_flydsl_default_kernel(M, N, K, bias, dtype, otype):
         return None
     if M < 512 or N < 4096 or K < 512:
         return None
-    # Tied to the gfx1250 gluon DEFAULT.json buckets; measure again when that file changes.
+    # Tied to the gfx1250 gluon DEFAULT.json buckets, which TestGfx1250DefaultDispatch pins; measure again when they change.
     if 1024 < M <= 4096:
         return None
     big = M > 768
@@ -411,11 +412,14 @@ def get_GEMM_A16W16_config(
                 and not scaleAB
                 and eval(dtype) in (dtypes.bf16, dtypes.fp16)
             ):
-                # An (N, K) with its own Triton config can beat FlyDSL, so FlyDSL
-                # only replaces Triton's default config.
-                has_config = _gfx1250_gluon_a16w16_has_config(N, K)
+                # An (N, K) with its own Triton config can beat FlyDSL, so FlyDSL only replaces
+                # Triton's default config, and only on the 256-CU gfx1250 where its limits were measured.
                 kernel_name = None
-                if not has_config:
+                if (
+                    gfx == "gfx1250"
+                    and cu_num == 256
+                    and not _gfx1250_gluon_a16w16_has_config(N, K)
+                ):
                     kernel_name = _gfx1250_flydsl_default_kernel(
                         M, N, K, bias, eval(dtype), eval(otype)
                     )

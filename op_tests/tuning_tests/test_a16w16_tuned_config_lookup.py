@@ -11,6 +11,7 @@ Run:
 """
 
 import csv
+import json
 import types
 import unittest
 from pathlib import Path
@@ -354,15 +355,17 @@ class TestGfx1250DefaultDispatch(unittest.TestCase):
     Triton's default config and can write C, else Triton's default config.
     """
 
-    def _default(self, m, n, k, dtype=BF16, otype=BF16, bias=False):
+    def _default(
+        self, m, n, k, dtype=BF16, otype=BF16, bias=False, gfx="gfx1250", cu_num=256
+    ):
         from aiter.ops.triton.utils._triton import arch_info
 
         patches = [
             mock.patch.object(tuned, "get_GEMM_A16W16_config_", dict),
-            mock.patch.object(tuned, "get_gfx_runtime", lambda: "gfx1250"),
-            mock.patch.object(tuned, "get_cu_num", lambda: 256),
+            mock.patch.object(tuned, "get_gfx_runtime", lambda: gfx),
+            mock.patch.object(tuned, "get_cu_num", lambda: cu_num),
             mock.patch.object(tuned, "get_padded_m", lambda m_, _n, _k, _gl: m_),
-            mock.patch.object(arch_info, "get_arch", lambda: "gfx1250"),
+            mock.patch.object(arch_info, "get_arch", lambda: gfx),
         ]
         for p in patches:
             p.start()
@@ -384,6 +387,45 @@ class TestGfx1250DefaultDispatch(unittest.TestCase):
                 config["kernelName"]
             )
             self.assertIsNotNone(params, config["kernelName"])
+
+    def test_only_the_measured_device_takes_flydsl(self):
+        # The limits were measured on a 256-CU gfx1250 B0; gfx1250-strict and other CU counts keep Triton.
+        self.assertEqual(self._default(8192, 4096, 4096)["libtype"], "flydsl")
+        self.assertEqual(
+            self._default(8192, 4096, 4096, gfx="gfx1250-strict")["libtype"], "triton"
+        )
+        self.assertEqual(
+            self._default(8192, 4096, 4096, cu_num=96)["libtype"], "triton"
+        )
+
+    def test_triton_default_buckets_are_the_measured_ones(self):
+        # The M limits of the FlyDSL default were measured against these buckets. When a retune changes them, run
+        # op_tests/op_benchmarks/flydsl/bench_gfx1250_bf16_default.py again and update the limits and this table.
+        def bucket(block_m, block_n, block_k, buffers, waves_per_eu):
+            return {
+                "BLOCK_M": block_m,
+                "BLOCK_N": block_n,
+                "BLOCK_K": block_k,
+                "NUM_BUFFERS": buffers,
+                "num_warps": 4,
+                "kernel_type": "bandwidth_bound",
+                "waves_per_eu": waves_per_eu,
+                "REGISTER_STORE": 0,
+            }
+
+        measured = {
+            "M_LEQ_512": bucket(64, 64, 128, 4, 0),
+            "M_LEQ_1024": bucket(64, 64, 256, 4, 0),
+            "M_LEQ_2048": bucket(128, 128, 128, 4, 0),
+            "M_LEQ_4096": bucket(128, 128, 64, 6, 1),
+            "M_LEQ_8192": bucket(128, 128, 64, 4, 4),
+            "any": bucket(128, 128, 64, 4, 4),
+        }
+        path = Path(tuned.__file__).parent / (
+            "ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/DEFAULT.json"
+        )
+        buckets = json.loads(path.read_text())
+        self.assertEqual({key: buckets.get(key) for key in measured}, measured)
 
     def test_other_shapes_stay_on_triton(self):
         fp16 = str(torch.float16)
