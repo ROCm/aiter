@@ -23,7 +23,11 @@ from aiter.ops.flydsl.qsa_paged import (
     qsa_indexer_block_ids,
     span_bytes,
 )
-from aiter.ops.qsa import qsa_expand_block_indices
+from aiter.ops.qsa import (
+    qsa_expand_block_indices,
+    qsa_select_paged_tokens,
+    qsa_sparse_paged_gqa,
+)
 from aiter.test_common import (
     benchmark,
     checkAllclose,
@@ -685,6 +689,58 @@ def _indexer_select(
         token_topk,
     )
     return indices, block_ids
+
+
+def _live_amd_indexer_supported(n_heads, m):
+    """Whether the live AMD indexer can run this shape.
+
+    The live Triton scorer has ``tl.static_assert(NUM_HEADS <= 4)`` on its
+    ``M <= 256`` path, so 8 indexer heads only run live for ``M > 256``.
+    """
+    return n_heads <= 4 or m > 256
+
+
+def _live_amd_select(
+    q,
+    k_cache,
+    page_table,
+    token_to_req,
+    query_positions,
+    sequence_lengths,
+    token_topk,
+    compress_ratio,
+):
+    """Token ids from the live AMD path: logits scorer, top-k, and expand."""
+    return qsa_select_paged_tokens(
+        q,
+        k_cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        sequence_lengths,
+        token_topk,
+        compress_ratio,
+    )
+
+
+def _token_id_mismatch_ratio(ref, got):
+    """Fraction of rows whose selected token ids differ, ignoring order.
+
+    ``-1`` padding sorts last, and the two widths can differ when the
+    table is narrower than the block budget, so only the common prefix of
+    each sorted row is compared.
+    """
+    w = min(ref.shape[1], got.shape[1])
+    a = ref.sort(dim=1, descending=True).values[:, :w]
+    b = got.sort(dim=1, descending=True).values[:, :w]
+    return float((a != b).any(dim=1).float().mean())
+
+
+def _raise_if_live_amd_mismatch(err, what, m, seq_len):
+    if err != 0:
+        raise AssertionError(
+            f"live AMD {what} differs from the oracle at M={m} L={seq_len} (err={err})"
+        )
 
 
 def _pad_index_table(index_table, pad_pages):
@@ -1627,6 +1683,24 @@ def bench_qsa_flash_next_indexer(
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
         ret[f"{name} err"] = err
+    # Live AMD: the path the model runs today. It returns token ids, so it is
+    # graded against the oracle's block ids expanded the same way.
+    if _live_amd_indexer_supported(idx.n_heads, m):
+        ref_tokens = qsa_expand_block_indices(
+            ref_ids, qpos, slen, token_to_req, idx.compress_ratio, idx.token_budget
+        )
+        live_ids, us = run_perftest(
+            _live_amd_select,
+            *_WideRotation.wrap(rotate, *select_args),
+            num_rotate_args=rotate,
+            num_iters=_WideRotation.iters,
+        )
+        err = _token_id_mismatch_ratio(ref_tokens, live_ids)
+        _raise_if_live_amd_mismatch(err, "indexer", m, seq_len)
+        ret["live_amd_indexer us"] = us
+        ret["live_amd_indexer TFLOPS"] = flops / us / 1e6
+        ret["live_amd_indexer TB/s"] = nbytes / us / 1e6
+        ret["live_amd_indexer err"] = err
     # Padded decode uses the row-bounded radix on the full width, eager
     # and captured. The graph column times replay of that same selector.
     n_columns = int(index_table.shape[1]) * int(page_size)
@@ -1755,6 +1829,25 @@ def bench_qsa_flash_next_paged_gqa(
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
         ret[f"{name} err"] = err
+    # Live AMD: the Triton kernel behind ``qsa_sparse_paged_gqa``'s default.
+    live, us = run_perftest(
+        qsa_sparse_paged_gqa,
+        *_WideRotation.wrap(rotate, *gqa_args),
+        num_rotate_args=rotate,
+        num_iters=_WideRotation.iters,
+    )
+    err = checkAllclose(
+        ref.output,
+        live.to(dtypes.fp32),
+        rtol=1e-2,
+        atol=1e-2,
+        msg="live AMD paged GQA vs oracle GQA",
+    )
+    _raise_if_live_amd_mismatch(err, "paged GQA", m, seq_len)
+    ret["live_amd_paged_gqa us"] = us
+    ret["live_amd_paged_gqa TFLOPS"] = flops / us / 1e6
+    ret["live_amd_paged_gqa TB/s"] = nbytes / us / 1e6
+    ret["live_amd_paged_gqa err"] = err
     _assert_gqa_caller_workspace(
         q_gqa, k_cache, v_cache, indices, kv_table, token_to_req, out
     )
@@ -1822,6 +1915,24 @@ def bench_qsa_gluon_parity_indexer(
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
         ret[f"{name} err"] = err
+    if _live_amd_indexer_supported(idx.n_heads, m):
+        ref_tokens = qsa_expand_block_indices(
+            ref_ids, qpos, slen, token_to_req, idx.compress_ratio, idx.token_budget
+        )
+        live_ids, us = run_perftest(
+            _live_amd_select,
+            *_WideRotation.wrap(
+                rotate, *select_args, idx.token_budget, idx.compress_ratio
+            ),
+            num_rotate_args=rotate,
+            num_iters=_WideRotation.iters,
+        )
+        err = _token_id_mismatch_ratio(ref_tokens, live_ids)
+        _raise_if_live_amd_mismatch(err, "indexer", m, seq_len)
+        ret["live_amd_indexer us"] = us
+        ret["live_amd_indexer TFLOPS"] = flops / us / 1e6
+        ret["live_amd_indexer TB/s"] = nbytes / us / 1e6
+        ret["live_amd_indexer err"] = err
     return ret
 
 
@@ -2053,6 +2164,76 @@ def _time_layer(case, idx, rotate):
     return timed, us
 
 
+def _public_layer(
+    q_indexer,
+    index_cache,
+    index_table,
+    q_gqa,
+    k_cache,
+    v_cache,
+    kv_table,
+    token_to_req,
+    qpos,
+    slen,
+    *,
+    token_topk,
+    compress_ratio,
+    allow_flydsl,
+):
+    """The two public ``aiter.ops.qsa`` calls, which allocate their outputs."""
+    indices = qsa_select_paged_tokens(
+        q_indexer,
+        index_cache,
+        index_table,
+        token_to_req,
+        qpos,
+        slen,
+        token_topk,
+        compress_ratio,
+        allow_flydsl=allow_flydsl,
+    )
+    return qsa_sparse_paged_gqa(
+        q_gqa,
+        k_cache,
+        v_cache,
+        indices,
+        kv_table,
+        token_to_req,
+        allow_flydsl=allow_flydsl,
+    )
+
+
+def _public_layer_cells(case, idx, rotate, flops, nbytes):
+    """``allow_flydsl`` on and off through the public calls, graded by the oracle.
+
+    The off column is the live AMD path. It is left out where the live
+    indexer cannot run (see ``_live_amd_indexer_supported``).
+    """
+    m = case["q_gqa"].shape[0]
+    cells = {}
+    for name, allow_flydsl in (("flydsl_dispatch_e2e", True), ("live_amd_e2e", False)):
+        if not allow_flydsl and not _live_amd_indexer_supported(idx.n_heads, m):
+            continue
+        out, us = run_perftest(
+            _public_layer,
+            *_WideRotation.wrap(rotate, *_layer_args(case)),
+            num_rotate_args=rotate,
+            num_iters=_WideRotation.iters,
+            token_topk=idx.token_budget,
+            compress_ratio=idx.compress_ratio,
+            allow_flydsl=allow_flydsl,
+        )
+        err = checkAllclose(
+            case["ref"].output,
+            out.to(dtypes.fp32),
+            rtol=1e-2,
+            atol=1e-2,
+            msg=f"{name} vs oracle",
+        )
+        cells.update(_e2e_cells(name, us, err, flops, nbytes))
+    return cells
+
+
 @benchmark()
 def bench_qsa_flash_next_e2e(
     m,
@@ -2082,6 +2263,7 @@ def bench_qsa_flash_next_e2e(
         ref, out.to(dtypes.fp32), rtol=1e-2, atol=1e-2, msg="e2e vs oracle"
     )
     ret.update(_e2e_cells("flydsl_e2e", us, err, flops, nbytes))
+    ret.update(_public_layer_cells(case, idx, rotate, flops, nbytes))
     _raise_if_row_mismatch(ret, m, seq_len)
     return ret
 
@@ -2109,6 +2291,7 @@ def bench_qsa_gluon_parity_e2e(
         ref, out.to(dtypes.fp32), rtol=1e-2, atol=1e-2, msg="Gluon-parity e2e"
     )
     ret.update(_e2e_cells("flydsl_e2e", us, err, flops, nbytes))
+    ret.update(_public_layer_cells(case, idx, rotate, flops, nbytes))
     _raise_if_row_mismatch(ret, m, seq_len)
     return ret
 
