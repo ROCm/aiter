@@ -472,6 +472,30 @@ if torch.cuda.get_device_properties(0).multi_processor_count == 256:
 """
 
 
+def _aot_expected_labels(num_cu):
+    """The child's labels, in the order it prints them.
+
+    The optimized route is the only part of it that needs the whole machine,
+    so a smaller gfx950 configuration prints the rest and nothing more. This
+    restates the child's cases rather than deriving them, so that adding one
+    there has to be stated here too; a count would accept the wrong set.
+    """
+    labels = []
+    for kv in ("bf16", "fp8"):
+        labels += [f"ok {kv} {w} q{q}" for w in (0, 127) for q in (1, 2)]
+        labels += [f"ok {kv} paired", f"ok direct {kv}"]
+    if num_cu == 256:
+        labels += [
+            f"ok optimized {kv} {int(native)}"
+            for kv, native in (("bf16", False), ("fp8", False), ("fp8", True))
+        ]
+    return labels
+
+
+def _aot_labels(completed):
+    return [line for line in completed.stdout.splitlines() if line.startswith("ok ")]
+
+
 def _aot_child(home, run_only):
     """The child above in its own process, with ``home`` as its FlyDSL cache."""
     import subprocess
@@ -521,12 +545,28 @@ def test_aot_cache_is_reused_by_a_fresh_process(tmp_path):
     assert reused.returncode == 0, reused.stderr[-3000:]
     # The same launches as the populating run, not a subset: a kernel the
     # second process skipped would never be asked for from the cache.
-    assert reused.stdout == built.stdout and built.stdout.count("ok ") >= 15
+    expected = _aot_expected_labels(
+        torch.cuda.get_device_properties(0).multi_processor_count
+    )
+    assert _aot_labels(built) == expected
+    assert _aot_labels(reused) == expected
 
     # The same run against a cache that was never populated has to fail, or
     # the assertion above would hold for a process that compiled everything.
     cold = _aot_child(tmp_path / "cold", run_only=True)
     assert cold.returncode != 0 and "no usable AOT cache" in cold.stderr
+
+
+def test_aot_child_transcript_is_gated_only_on_the_optimized_route():
+    """A smaller gfx950 part runs every case but the optimized ones, and that
+    is a successful run, not a short one. The module gates on the architecture
+    rather than the CU count, so both configurations reach these tests, and a
+    minimum label count would read a correct 128-CU transcript as a failure."""
+    small, full = _aot_expected_labels(128), _aot_expected_labels(256)
+    assert full[: len(small)] == small
+    assert not any("optimized" in label for label in small)
+    assert all("optimized" in label for label in full[len(small) :])
+    assert len(set(full)) == len(full)
 
 
 def test_aot_exported_objects_alone_serve_a_fresh_process(tmp_path):
@@ -547,7 +587,9 @@ def test_aot_exported_objects_alone_serve_a_fresh_process(tmp_path):
     shutil.copytree(exported, shipped / "runtime" / "aot")
     reused = _aot_child(shipped, run_only=True)
     assert reused.returncode == 0, reused.stderr[-3000:]
-    assert reused.stdout == built.stdout
+    assert _aot_labels(reused) == _aot_expected_labels(
+        torch.cuda.get_device_properties(0).multi_processor_count
+    )
 
 
 def test_release_frees_workspaces_and_kernels(route_spy):
@@ -1676,7 +1718,7 @@ def test_aot_every_batch_size_is_reachable_under_a_narrow_token_budget(
     jobs = aot.jobs_for_shape(128, 1, window, None, D**-0.5, max_tokens, cu_num=256)
     varlen = [job for job in jobs if job["route"] == "varlen"]
     points = [point for job in varlen for point in aot._job_points(job)]
-    assert {p[0] for p in points} >= set(aot._batches(1, dense=False, cu_num=256))
+    assert {p[0] for p in points} == set(aot._batches(1, dense=False, cu_num=256))
     # Rows beyond the budget are empty, which still leaves one query each.
     assert all(1 <= p[2] <= p[1] for p in points)
 
