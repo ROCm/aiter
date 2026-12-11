@@ -142,8 +142,9 @@ def _pa_prefill_sparse(
         r = gl.num_programs(0) - 1 - gl.program_id(0)
     else:
         r, hg = _row_and_group(HEAD_GROUPS, NUM_XCDS)
-        q_ptr += hg * H * stride_qh
-        o_ptr += hg * H * stride_oh
+        # 64-bit: a head-major view's head stride times H reaches 2^31 elements.
+        q_ptr += hg.to(gl.int64) * H * stride_qh
+        o_ptr += hg.to(gl.int64) * H * stride_oh
         if HAS_SINK:
             sink_ptr += hg * H
     beg = gl.load(indptr_ptr + r)
