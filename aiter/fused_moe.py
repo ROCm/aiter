@@ -346,6 +346,7 @@ def fused_moe(
     dtype=None,
     # following for cktile support
     hidden_pad=0,
+    # Deprecated: new code should not pass a non-zero intermediate_pad.
     intermediate_pad=0,
     bias1=None,
     bias2=None,
