@@ -1294,15 +1294,15 @@ def test_grouped_swiglu_m3_tp_decode(tokens):
     )
 
 
-def _count_a8w8_gemms(monkeypatch) -> list:
-    """Record the tile of each a8w8 GEMM launch of the grouped pipeline."""
+def _count_a8w8_gemms(monkeypatch, fields=("tile_m", "m_warp", "n_warp")) -> list:
+    """Record ``fields`` of each a8w8 GEMM launch of the grouped pipeline."""
     from aiter.ops.flydsl import grouped_gemm_a8w8_gfx1250 as a8w8
 
     original = a8w8.flydsl_grouped_gemm_a8w8_masked
     calls = []
 
     def counted(*args, **kwargs):
-        calls.append((kwargs["tile_m"], kwargs["m_warp"], kwargs["n_warp"]))
+        calls.append(tuple(kwargs[name] for name in fields))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(a8w8, "flydsl_grouped_gemm_a8w8_masked", counted)
@@ -1345,6 +1345,15 @@ def test_grouped_a8w8_compute_bound_tile(monkeypatch):
         monkeypatch.setenv(f"AITER_TDM_{name}", str(value))
     run_moe("a8w8", experts=16, tokens=2048, topk=4)
     assert calls == [(128, 2, 2)] * 2
+
+
+def test_grouped_a8w8_gptoss_row_selects_persistent_workers(monkeypatch):
+    """The tuned GPT-OSS decode row launches both a8w8 GEMMs with 96 programs."""
+    calls = _count_a8w8_gemms(
+        monkeypatch, ("tile_m", "tile_n", "num_buffers", "persistent_workers")
+    )
+    run_moe("a8w8", experts=64, tokens=77, topk=4, model_dim=3072, inter_dim=3072)
+    assert calls == [(32, 512, 4, 96)] * 2
 
 
 @pytest.mark.parametrize("activation", [ActivationType.Silu, ActivationType.Swiglu])
