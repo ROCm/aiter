@@ -19,9 +19,8 @@ The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an 8-XCD
 count: DeepSeek-V4-Pro (--network v4_pro: 8, 4 or 2 ranks; 8 also with --redundant 32 / 64), DeepSeek-V4.1-Flash
 (--network v41_flash: 8, 4 or 2 ranks, with any --redundant of V41_FLASH_FUSED_REDUNDANT) and its draft MoE
 (--network v41_flash_draft: 8, 4 or 2 ranks), DeepSeek-V4-Pro with its shared expert fused (--network
-v4_pro_shared), Kimi-K2.6 (--network kimi_k26), Kimi-K3 (--network kimi_k3_route), GLM-5.2
-(--network glm52) and DeepSeek-R1 / V3 (--network r1_v3: R1 a4w4, V3 a8w4) on 8 ranks, MiniMax-M3.1 (--network
-m31: 4 or 8 ranks).
+v4_pro_shared), Kimi-K2.6 (--network kimi_k26), Kimi-K3 (--network kimi_k3_route) and DeepSeek-R1 / V3 (--network
+r1_v3: R1 a4w4, V3 a8w4) on 8 ranks, GLM-5.2 (--network glm52) and MiniMax-M3.1 (--network m31) on 8 or 4 ranks.
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
 staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
 

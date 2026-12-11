@@ -593,11 +593,11 @@ def test_template_refuses_a_device_off_gfx950(device, monkeypatch):
 
 
 def test_template_refuses_routed_without_a_fused_route(device):
-    """routed=True passes max_tokens, which only fused routes take: GLM-5.2 on 4 ranks (64 experts a rank) builds
+    """routed=True passes max_tokens, which only fused routes take: GLM-5.2 on 2 ranks (128 experts a rank) builds
     none, and the bucket is refused rather than run staged."""
     template = path.MegaMoEV2Template(
-        _meta_weights(64, model=6144, inter=2048),
-        world_size=4,
+        _meta_weights(128, model=6144, inter=2048),
+        world_size=2,
         model_dim=6144,
         inter_dim=2048,
         experts=256,

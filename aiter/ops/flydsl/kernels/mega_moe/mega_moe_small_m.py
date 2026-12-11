@@ -977,9 +977,9 @@ def _use_direct_fixed_slot(npes, experts_per_rank, max_tokens_per_rank, cap, til
     required_cap = ((npes * max_tokens_per_rank + tile_m - 1) // tile_m) * tile_m
     # 384 + R (0 <= R <= 64) experts over EP8 / EP4 / EP2, plus the EP8 / 16-expert layouts (V4.1-Flash draft,
     # MiniMax-M3.1), the EP4 / 32-expert ones, the EP2 / 64-expert V4.1-Flash draft, the EP8 / 32-expert GLM-5.2 /
-    # DeepSeek-R1 / V3 and EP8 / 112-expert Kimi-K3.
+    # DeepSeek-R1 / V3, the EP4 / 64-expert GLM-5.2 and EP8 / 112-expert Kimi-K3.
     family = npes in (8, 4, 2) and 0 <= npes * experts_per_rank - 384 <= 64
-    others = ((8, 16), (4, 32), (2, 64), (8, 32), (8, 112))
+    others = ((8, 16), (4, 32), (2, 64), (8, 32), (4, 64), (8, 112))
     return (family or (npes, experts_per_rank) in others) and cap == required_cap
 
 
@@ -1063,7 +1063,7 @@ def compile_mega_moe_stage1(
     if not _use_direct_fixed_slot(fz_npes, fz_epr, fz_mtpr, fz_cap, fz_tile_m):
         raise ValueError(
             "small-input stage1 needs an EP8 / EP4 / EP2 fixed-slot layout of 384 + R experts, the EP8 / 16-expert, "
-            "EP4 / 32-expert, EP2 / 64-expert, EP8 / 32-expert or EP8 / 112-expert one"
+            "EP4 / 32-expert, EP2 / 64-expert, EP8 / 32-expert, EP4 / 64-expert or EP8 / 112-expert one"
         )
     fz_total_experts = fz_npes * fz_epr
     # local_counts: see emit_direct_fixed_slot_payload's send_cnt. An expert's slots are then grouped by source rank.

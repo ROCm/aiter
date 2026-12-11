@@ -993,10 +993,14 @@ def test_kimi_k26_large_m_capacities():
             assert config == tuned, (mtpr, bucket)
 
 
-# EP8 GLM-5.2 (256 experts, top-8, SiLU without a clamp) on the EP8 Kimi-K2.6 tune, and EP8
+# EP8 / EP4 GLM-5.2 (256 experts, top-8, SiLU without a clamp) on the EP8 Kimi-K2.6 tune, and EP8
 # V4-Pro with its shared expert fused (392 experts, top-7) on the EP8 V4-Pro tune: (network, the tune's shape).
 _BORROWED_TUNES = {
     "glm52": (dict(KIMI_K26, experts=256, model_dim=6144), KIMI_K26_SHAPE),
+    "glm52_ep4": (
+        dict(KIMI_K26, experts=256, model_dim=6144, world_size=4),
+        KIMI_K26_SHAPE,
+    ),
     "v4_pro_shared": (
         dict(V4_PRO, experts=392, topk=7),
         dict(KIMI_K26_SHAPE, inter_dim=3072),
@@ -1015,8 +1019,9 @@ def _shape_of(net):
 
 @pytest.mark.parametrize("name", sorted(_BORROWED_TUNES))
 def test_borrowed_tune_layouts(name):
-    """Fused with both quants and their own SwiGLU clamp only; every config is the borrowed tune's. GLM-5.2 (and
-    the others) on 4 ranks is not fused."""
+    """Fused with both quants and their own SwiGLU clamp only; every config is the borrowed tune's. Each on 2 ranks
+    is not fused."""
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
         fused_base_layout,
@@ -1028,7 +1033,7 @@ def test_borrowed_tune_layouts(name):
         assert fused_layout_supported(**{**net, "quant": quant})
     other_clamp = 10.0 if net["swiglu_limit"] == 0.0 else 0.0
     assert not fused_layout_supported(**{**net, "swiglu_limit": other_clamp})
-    assert not fused_layout_supported(**{**net, "world_size": 4})
+    assert not fused_layout_supported(**{**net, "world_size": 2})
     assert not fused_layout_supported(**{**net, "topk": net["topk"] - 1})
     assert fused_base_layout(*shape.values()) == tuple(base.values())
     for mtpr in (256, 512, *LARGE_M_MTPRS):
@@ -1037,13 +1042,18 @@ def test_borrowed_tune_layouts(name):
         buckets = large_m_buckets(mtpr) if large else _small_buckets(mtpr)
         for bucket in buckets:
             for quant in FUSED_QUANTS:
-                assert select_fused_config(
-                    bucket, mtpr, quant=quant, **shape
-                ) == select_fused_config(bucket, mtpr, quant=quant, **base), (
-                    mtpr,
-                    bucket,
-                    quant,
-                )
+                expected = select_fused_config(bucket, mtpr, quant=quant, **base)
+                if not large:
+                    # The small-input m-tile follows the EP group's rows (_small_m_block_m).
+                    block_m = cfg._small_m_block_m(bucket, shape["world_size"])
+                    expected = replace(
+                        expected,
+                        stage1=replace(expected.stage1, sort_block_m=block_m),
+                        stage2=replace(expected.stage2, block_m=block_m),
+                    )
+                assert (
+                    select_fused_config(bucket, mtpr, quant=quant, **shape) == expected
+                ), (mtpr, bucket, quant)
 
 
 def _small_buckets(mtpr):

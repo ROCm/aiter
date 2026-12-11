@@ -108,13 +108,16 @@ K3_FUSED_LAYOUT = (8, 3584, 3072, 8 * KIMI_K3_EXPERTS_PER_RANK, 16)
 # EP8 Kimi-K2.6 tune (fused_base_layout).
 GLM52_EP8_LAYOUT = (8, 32, 6144, 2048)
 GLM52_FUSED_LAYOUT = (8, 6144, 2048, 8 * 32, 8)
+# Its EP4 layout, 64 experts a rank (one GEMM1 expert wave), with the same tune.
+GLM52_EP4_LAYOUT = (4, 64, 6144, 2048)
+GLM52_EP4_FUSED_LAYOUT = (4, 6144, 2048, 4 * 64, 8)
 # EP8 DeepSeek-V4-Pro with its shared expert as one more local expert a rank (MegaMoEV2Template's
 # fuse_shared_expert): 392 experts, top-7, the EP8 V4-Pro tune (fused_base_layout).
 V4_PRO_SHARED_FUSED_LAYOUT = (8, V4_MODEL_DIM, V4_INTER_DIM, 384 + 8, 7)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
 # serve: EP8 (with V4_PRO_FUSED_REDUNDANT) / EP4 / EP2 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with
 # V41_FLASH_FUSED_REDUNDANT) and its EP8 / EP4 / EP2 draft MoE, EP8 V4-Pro with its shared expert fused, EP8 Kimi-K2.6,
-# EP8 Kimi-K3, EP4 / EP8 MiniMax-M3.1, EP8 GLM-5.2 and EP8 DeepSeek-R1 / V3.
+# EP8 Kimi-K3, EP4 / EP8 MiniMax-M3.1, EP8 / EP4 GLM-5.2 and EP8 DeepSeek-R1 / V3.
 FUSED_LAYOUTS = frozenset(
     {
         *(
@@ -138,6 +141,7 @@ FUSED_LAYOUTS = frozenset(
         M31_FUSED_LAYOUT,
         M31_EP8_FUSED_LAYOUT,
         GLM52_FUSED_LAYOUT,
+        GLM52_EP4_FUSED_LAYOUT,
         V4_PRO_SHARED_FUSED_LAYOUT,
     }
 )
@@ -230,6 +234,7 @@ LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 _FUSED_SWIGLU_LIMITS = {
     K26_FUSED_LAYOUT: 0.0,
     GLM52_FUSED_LAYOUT: 0.0,
+    GLM52_EP4_FUSED_LAYOUT: 0.0,
     K3_FUSED_LAYOUT: 0.0,
     R1_FUSED_LAYOUT: 0.0,
     M31_FUSED_LAYOUT: 7.0,
@@ -851,9 +856,9 @@ def unfused_reason(plan: MegaMoEBundlePlan, *, small_m: bool = True) -> str:
     """Why ``plan`` takes the staged route for a call with max_tokens (route_for), for the refusal's message."""
     if not plan.small_m_mtprs and not plan.large_m:
         return (
-            "it builds no fused route: its layout is not one of FUSED_LAYOUTS (one EP rank, GLM-5.2 on 4 ranks and "
-            "layouts without a tune are not fused), or it was built with routed=False or with small_m_mtprs=() "
-            "below the LARGE_M_MTPRS capacities"
+            "it builds no fused route: its layout is not one of FUSED_LAYOUTS (one EP rank and layouts without a "
+            "tune are not fused), or it was built with routed=False or with small_m_mtprs=() below the LARGE_M_MTPRS "
+            "capacities"
         )
     if not small_m:
         return (
@@ -878,14 +883,14 @@ def fused_base_layout(
 ) -> tuple[int, int, int, int]:
     """The layout whose fused tune a layout takes: the R=0 layout of a V4.1-Flash or EP8 V4-Pro layout with 384 + R
     experts (0 <= R <= 64; the replicas, or V4-Pro's fused shared expert, are more local experts), the EP8 Kimi-K2.6
-    layout for EP8 GLM-5.2 (top-8 SiLU without a clamp, 2048 intermediate columns, 32 experts a rank: one GEMM1
-    expert wave as K2.6's 48), else the layout itself.
+    layout for EP8 / EP4 GLM-5.2 (top-8 SiLU without a clamp, 2048 intermediate columns, 32 / 64 experts a rank: one
+    GEMM1 expert wave as K2.6's 48), else the layout itself.
     """
     layout = (world_size, experts_per_rank, model_dim, inter_dim)
     base = v41_flash_base_layout(*layout)
     if base is not None:
         return base
-    if layout == GLM52_EP8_LAYOUT:
+    if layout in (GLM52_EP8_LAYOUT, GLM52_EP4_LAYOUT):
         return K26_EP8_LAYOUT
     if (world_size, model_dim, inter_dim) == (
         8,
