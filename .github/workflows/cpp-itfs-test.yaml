@@ -45,15 +45,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: linux-aiter-mi35x-1
-            label: MI35X
+          - runner: linux-aiter-do-mi350x-dpx-1
+            label: MI350X-DPX
           - runner: linux-aiter-oci-mi300x-1
             label: MI300X
     runs-on: ${{ matrix.runner }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           submodules: recursive
@@ -129,7 +129,7 @@ jobs:
             ./csrc/cpp_itfs/run_cpp_tests.sh 2>&1 | tee cpp_itfs_test.log"
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: cpp-itfs-test-log-${{ matrix.runner }}

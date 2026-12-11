@@ -455,7 +455,11 @@ __global__ void radix_topk_one_block_kernel(
     }
     const IdxT row_len = rowEnd - rowStart;
 
-    const IdxT k_actual = (top_k_arr != nullptr) ? top_k_arr[batch_id] : k;
+    const IdxT requested_k = (top_k_arr != nullptr) ? top_k_arr[batch_id] : k;
+    // Sampling uses -1/0 to disable top-k. Normalize on-device for per-row k,
+    // without changing the behavior of the generic top-k selection API.
+    const IdxT k_actual = (renorm_pivot != nullptr && requested_k <= 0)
+                             ? row_len : requested_k;
 
     if (threadIdx.x == 0) {
         counter.k = k_actual;
@@ -469,16 +473,26 @@ __global__ void radix_topk_one_block_kernel(
     }
     __syncthreads();
 
-    in += batch_id * len;
+    // Point in/in_idx at the row window. Indices stay row-local until
+    // add_row_start() shifts them back before each exit.
+    in += batch_id * len + rowStart;
     if (out) out += batch_id * k;
     if (out_idx) out_idx += batch_id * k;
-    if (in_idx) in_idx += batch_id * len;
+    if (in_idx) in_idx += batch_id * len + rowStart;
+
+    auto add_row_start = [&]() {
+        if (rowStart != 0 && out_idx) {
+            __syncthreads();
+            for (IdxT i = threadIdx.x; i < k_actual; i += BlockSize)
+                out_idx[i] += rowStart;
+        }
+    };
 
     if (row_len <= k_actual) {
         if (out_idx) {
             for (int i = threadIdx.x; i < k_actual; i += BlockSize) {
                 out_idx[i] = i < row_len ? i + rowStart : -1;
-                if (WRITE_TOPK_VALUES && out) out[i] = i < row_len ? in[i + rowStart] : 0;
+                if (WRITE_TOPK_VALUES && out) out[i] = i < row_len ? in[i] : 0;
             }
         }
         if (renorm_pivot) {
@@ -532,6 +546,7 @@ __global__ void radix_topk_one_block_kernel(
                     renorm_normalizer[batch_id] = __frcp_rn(fmaxf(total_sum, 1e-8f));
                 }
             }
+            add_row_start();
             return;
         }
     }
@@ -599,6 +614,7 @@ __global__ void radix_topk_one_block_kernel(
                     renorm_normalizer[batch_id] = __frcp_rn(fmaxf(total_sum, 1e-8f));
                 }
             }
+            add_row_start();
             return;
         }
     }
@@ -667,6 +683,7 @@ __global__ void radix_topk_one_block_kernel(
             break;
         }
     }
+    add_row_start();
 }
 
 inline size_t calc_aligned_size(std::vector<size_t> const& sizes) {
@@ -1195,7 +1212,11 @@ __global__ void TopKTopPSamplingFromProbKernel(DType* probs,
     hiprandStatePhilox4_32_10_t state;
     hiprand_init(philox_seed, bx, philox_offset, &state);
     const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
-    const uint32_t k       = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+    const IdType raw_k     = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+    // k <= 0 disables top-k, matching top_k_renorm_probs. UINT32_MAX keeps the
+    // `count < k` acceptance test always true; -1 already wrapped to it, but 0
+    // used to reject every pivot.
+    const uint32_t k       = raw_k <= 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(raw_k);
     const float p          = top_p_arr == nullptr ? top_p_val : top_p_arr[row_idx];
 
     extern __shared__ __align__(
@@ -1412,7 +1433,8 @@ static void topk_renorm_from_probs(
     hipStream_t stream)
 {
     int max_k = top_k_val;
-    if (max_k <= 0) max_k = 50;
+    // Match the per-row disabled-top-k semantics for the scalar overload.
+    if (max_k <= 0) max_k = vocab_size;
     if (max_k > vocab_size) max_k = vocab_size;
 
     size_t radix_buf_size = 0;
