@@ -3,6 +3,7 @@
 
 import functools
 import importlib.util
+import math
 import os
 from typing import Any
 
@@ -1183,6 +1184,95 @@ def fmha_fwd_mxfp8_asm(
         float(softmax_scale),
         bool(is_causal),
         bool(return_lse),
+    )
+    return out, lse
+
+
+@compile_ops(
+    "module_muse_mha_fp8_paged_asm",
+    fc_name="muse_mha_fp8_paged_asm",
+    ffi_type="ctypes",
+)
+def _muse_mha_fp8_paged_asm(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    page_table: Tensor,
+    unit_scales: Tensor,
+    out: Tensor,
+    lse: Tensor,
+    kv_len: int,
+    scalar: float,
+    value_scale: float,
+    window_size: int,
+) -> None: ...
+
+
+def _muse_mha_fp8_paged(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    page_table: Tensor,
+    kv_len: int,
+    q_scale: float,
+    k_scale: float,
+    v_scale: float,
+    softmax_scale: float = 0.125,
+    window_size: int = 0,
+) -> tuple[Tensor, Tensor]:
+    """Private experimental gfx1250 causal paged FP8 prefill.
+
+    Q is a [batch, q_len, 128, 64] FP8 BSHD view of contiguous BHSD storage,
+    with 0 < q_len <= kv_len. Every batch entry has the same q_len and kv_len,
+    and Q occupies the final q_len positions of each KV sequence.
+    K/V are contiguous FP8 [physical_pages, 16, 256, 64] page pools shared by
+    all batch entries. The int32 page table is [batch, pages_per_sequence];
+    the caller must ensure each referenced physical page ID is in range.
+    All scales are positive per-tensor values. window_size is 0 for full
+    causal attention; a positive value W lets each query attend to itself and
+    the preceding W - 1 keys (Muse sliding layers use W = 2048).
+    Returns BF16 BSHD output and FP32 [batch, 128, q_len] natural-log LSE.
+    Allocates an E8M0 unit-scale scratch buffer on each call.
+    This path is not automatically dispatched and is not production validated.
+    """
+    if not is_experimental_enabled():
+        raise RuntimeError("_muse_mha_fp8_paged requires AITER_ENABLE_EXPERIMENTAL=1")
+    require_gfx1250_asm("muse_mha_fp8_paged_asm")
+    if q.ndim != 4 or q.shape[0] < 1 or q.shape[2:] != (128, 64):
+        raise ValueError("q must have shape [batch, q_len, 128, 64]")
+    batch, q_len = q.shape[:2]
+    if type(kv_len) is not int or not 0 < q_len <= kv_len:
+        raise ValueError("require integer kv_len and 0 < q_len <= kv_len")
+    if type(window_size) is not int or not 0 <= window_size < 1 << 31:
+        raise ValueError("window_size must be 0 or a positive int32")
+    scales = (q_scale, k_scale, v_scale, softmax_scale)
+    if not all(math.isfinite(s) and s > 0 for s in scales):
+        raise ValueError("scales must be finite and positive")
+    scalar = q_scale * k_scale * softmax_scale
+    if not math.isfinite(scalar) or scalar <= 0:
+        raise ValueError("combined Q/K attention scale must be finite and positive")
+    q_scale_bytes = batch * 128 * ((q_len + 255) // 256) * 256 * 2
+    kv_scale_bytes = batch * 16 * ((kv_len + 127) // 128) * 128 * 2
+    scale_bytes = max(q_scale_bytes, kv_scale_bytes) + 4096
+    if scale_bytes > (1 << 31) - 1:
+        raise ValueError("sequence lengths exceed experimental kernel address limits")
+
+    unit_scales = torch.full((scale_bytes,), 0x7F, dtype=torch.uint8, device=q.device)
+    out = torch.empty((batch, 128, q_len, 64), dtype=torch.bfloat16, device=q.device)
+    out = out.transpose(1, 2)
+    lse = torch.empty((batch, 128, q_len), dtype=torch.float32, device=q.device)
+    _muse_mha_fp8_paged_asm(
+        q,
+        k,
+        v,
+        page_table,
+        unit_scales,
+        out,
+        lse,
+        kv_len,
+        float(scalar),
+        float(v_scale),
+        window_size,
     )
     return out, lse
 
