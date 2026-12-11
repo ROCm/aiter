@@ -58,6 +58,13 @@ pushes ``r + 2`` passes it only once every wave has finished round ``r + 1``'s
 poll. Across launches, the kernel boundary orders a launch's last round
 before the next launch's first.
 
+**Tuning knobs** (``knobs``, the mesh's ``MeshKnobs``): ``stripe``, ``fanout``,
+``poll_sleep`` and ``prio`` mean what they mean on the mesh. They reorder the
+stores of a fanout among the same addresses, or pace the poll, so every value
+is bit-identical to the defaults and shares the inbox with them. ``recv_order``
+and ``lds_bufs`` are not built here and must stay at their defaults
+(``RS_AG_KNOBS``).
+
 Persistent: every block polls the same block of every peer, so the host sizes
 the grid to be resident (``clamp_grid_cap``, ``FlyQuickRsAg._load_checked``).
 """
@@ -66,10 +73,10 @@ import dataclasses
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from ...allreduce_policy import SUPPORTED_WORLDS
+from ...allreduce_policy import DEFAULT_MESH_KNOBS, SUPPORTED_WORLDS, MeshKnobs
 from .shared_codec import (
     _K_HALF2_1152,
     GROUP,
@@ -138,6 +145,21 @@ UNBOUNDED = 2**31 - 1
 # Threads that share one escape word of the ``raw`` codec, 4 bits each: the
 # word's top half stays zero, so it is never the sentinel.
 RAW_SHARE = 4
+# The ``MeshKnobs`` fields these kernels build; the others must be defaults.
+RS_AG_KNOBS = ("stripe", "fanout", "poll_sleep", "prio")
+
+
+def check_knobs(knobs) -> MeshKnobs:
+    """*knobs* (a ``MeshKnobs`` or its string form) as a ``MeshKnobs``, or
+    raise if it sets a knob these kernels do not build."""
+    knobs = MeshKnobs.parse(knobs)
+    for f in dataclasses.fields(knobs):
+        if f.name not in RS_AG_KNOBS and getattr(knobs, f.name) != f.default:
+            raise ValueError(
+                f"quick RS/AG knobs: {f.name} is not built (takes {RS_AG_KNOBS}), "
+                f"got {knobs}"
+            )
+    return knobs
 
 
 def rs_ag_codec(name: str, block: int):
@@ -242,6 +264,7 @@ def make_quick_rs_ag_kernel(
     block: int = 256,
     own_via_codec: bool = False,
     stacked: bool = False,
+    knobs: MeshKnobs | str = DEFAULT_MESH_KNOBS,
 ):
     """Build the reduce-scatter (``op="rs"``) or all-gather (``op="ag"``)
     kernel of *rank*, and return its spec (``launch`` and geometry).
@@ -289,9 +312,17 @@ def make_quick_rs_ag_kernel(
     policy = _INBOX_POLICY[INBOX_MEMORY]
     payload_policy = policy["payload"]
     release_scope = policy["release"]
-    sector_fastest = policy["fanout"] != "peer"
+    knobs = check_knobs(knobs)
+    # ``fanout`` knob: force the axis that runs fastest across quads.
+    fanout_axis = policy["fanout"] if knobs.fanout == "policy" else knobs.fanout
+    sector_fastest = fanout_axis != "peer"
     rearm_cm = lamport_rearm_modifier(INBOX_MEMORY)
-    stripes = fanout_stripes(c.n_sectors, min(8, quads_per_block // n_push))
+    # ``stripe=full`` lifts the cap of 8 sectors per stripe: every (peer,
+    # sector) of a stripe still gets its own quad.
+    stripe_width = quads_per_block // n_push
+    if knobs.stripe == "cap8":
+        stripe_width = min(8, stripe_width)
+    stripes = fanout_stripes(c.n_sectors, stripe_width)
     slot = slot_i32(world_size, block)
     pack_rows = n_push * rank_atoms
     PackStorage = make_pack_storage(pack_rows * c.rank_tile_i32)
@@ -300,6 +331,7 @@ def make_quick_rs_ag_kernel(
         f"{op}_{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_g{grid}_{codec}_b{block}"
         + ("_ownq" if own_via_codec else "")
         + ("_stacked" if stacked else "")
+        + knobs.tag()
     )
 
     @flyc.kernel(known_block_size=[block, 1, 1], name=f"quick_rs_ag_{tag}")
@@ -468,9 +500,20 @@ def make_quick_rs_ag_kernel(
                 if is_leader:
                     fx.memref_store(scale, pack, (fx.Int32(row), esc_i32))
 
+        def _prio(level):
+            """``prio`` knob: raise (or reset, at 0) this wave's issue
+            priority, from the fanout until the poll after it has re-armed.
+            ``s_setprio`` only reorders which ready wave issues; it orders no
+            memory operation. FlyDSL has no typed wave-priority API, hence the
+            raw call (as the mesh's ``_prio``); emitted only when the knob is
+            set."""
+            if const_expr(knobs.prio != 0):
+                rocdl.s_setprio(level)
+
         def _fanout(buf):
             """Push the staged slices to every peer's slot for this rank in
             region *buf*. No drain and no flag: the words are the flag."""
+            _prio(knobs.prio)
 
             def _lds_ptr(j, k, vec_idx):
                 coord = ((fx.Int32(k), j), vec_idx)
@@ -507,8 +550,9 @@ def make_quick_rs_ag_kernel(
                 # are in one wave and leave the spin together.
                 offs.append(base + esc_i32)
                 rearm.append((base + esc_i32, esc_leader))
-            got = lamport_poll(inbox, self_inbox, offs)
+            got = lamport_poll(inbox, self_inbox, offs, knobs.poll_sleep)
             lamport_rearm_dwords(inbox, rearm, rearm_cm)
+            _prio(0)
             polled = {}
             for i, key in enumerate(keys):
                 mask = got[5 * i + 4].shrui(esc_lane * fx.Int32(4))
@@ -534,8 +578,9 @@ def make_quick_rs_ag_kernel(
                 scale_slot,
                 (_wire_i32(buf, src, k) for src, k in keys),
             )
-            got = lamport_poll(inbox, self_inbox, offs)
+            got = lamport_poll(inbox, self_inbox, offs, knobs.poll_sleep)
             lamport_rearm_dwords(inbox, rearm, rearm_cm)
+            _prio(0)
             return {
                 key: (words, _scale_from_word(c, word, pair_in_slot))
                 for key, (words, word) in zip(keys, lamport_packets(c, got, len(keys)))
@@ -691,6 +736,7 @@ def make_quick_rs_ag_kernel(
         "codec": codec,
         "own_via_codec": own_via_codec,
         "stacked": bool(stacked),
+        "knobs": knobs,
         "world_size": world_size,
         "rank": self_rank,
         "grid": grid,

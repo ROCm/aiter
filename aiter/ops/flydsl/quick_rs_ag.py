@@ -18,8 +18,17 @@ Levels: ``FP`` is exact (bf16 on the wire, an fp32 sum in rank order).
 of 16 with an E5M2 scale. ``RAW`` is an all-gather level only: it moves the
 shard's bytes unchanged, whatever its dtype.
 
-Calls need not alternate: one inbox and one colour per block serve every kernel, 
+Calls need not alternate: one inbox and one colour per block serve every kernel,
 in any order.
+
+Configuration: each call runs on a rung of its (op, level) ladder
+(``rs_ag_policy.rs_ag_ladder``), picked by its payload: a workgroup size
+(``block``), a launched grid and the kernel knobs (``MeshKnobs``: ``stripe``,
+``fanout``, ``poll_sleep``, ``prio``). None of them changes a result bit. The
+tile depends on the block, so each distinct block of the ladders gets its own
+inbox and colour array (a *lane*). Passing *block*, *knobs* or *launch_grid*
+(or ``AITER_FLY_RS_AG_KNOBS``) instead runs every call on that one
+configuration, which ``configure`` can change between calls.
 
 Every rank must make the same calls in the same order, as with any collective,
 and one object's calls must run one after another: on one stream, or ordered
@@ -30,6 +39,9 @@ must not be an NCCL group.
 """
 
 from __future__ import annotations
+
+import dataclasses
+import os
 
 import flydsl.expr as fx
 import torch
@@ -52,6 +64,7 @@ from .comm_collectives_host_shared import (
 from .kernels.comm.quick_rs_ag_mesh import (
     INBOX_MEMORY,
     check_block,
+    check_knobs,
     chunk_bytes,
     grain_bytes,
     lds_bytes,
@@ -59,7 +72,14 @@ from .kernels.comm.quick_rs_ag_mesh import (
 )
 from .kernels.comm.transport import WORLD
 from .kernels.tensor_shim import _run_compiled
-from .rs_ag_policy import SUPPORTED_ARCHS, SUPPORTED_LINKS
+from .rs_ag_policy import (
+    LADDER_LEVELS,
+    SUPPORTED_ARCHS,
+    SUPPORTED_LINKS,
+    RsAgRung,
+    ladder_rung,
+    rs_ag_ladder,
+)
 
 FP, INT8, INT6, INT4, RAW = 0, 1, 2, 3, 4
 LEVEL_NAMES = {FP: "FP", INT8: "INT8", INT6: "INT6", INT4: "INT4", RAW: "RAW"}
@@ -68,6 +88,9 @@ LEVEL_CODECS = {FP: "bf16", INT8: "int8", INT6: "int6", INT4: "int4", RAW: "raw"
 # Threads per workgroup.
 DEFAULT_BLOCK = 256
 _OWNER = "FlyQuickRsAg"
+# The tuning knobs of every kernel (``quick_rs_ag_mesh.RS_AG_KNOBS``), in
+# ``MeshKnobs`` string form, when the constructor gets none.
+KNOBS_ENV = "AITER_FLY_RS_AG_KNOBS"
 # The residency tables of ``clamp_grid_cap`` name the wire formats of the
 # all-reduce; the exact codec has the fp16 passthrough's geometry.
 # INT8 and the byte gather take the widest of them, fp16's.
@@ -84,6 +107,23 @@ def _codec_of(level: int) -> str:
     if level not in LEVEL_NAMES:
         raise ValueError(f"level must be one of {sorted(LEVEL_NAMES)}, got {level!r}")
     return LEVEL_CODECS[level]
+
+
+def _ladder_key(op: str, level: int) -> tuple[str, str]:
+    """The ``(level name, op)`` a call's ladder is keyed by."""
+    return LEVEL_NAMES[level], op
+
+
+@dataclasses.dataclass
+class _Lane:
+    """The inbox, colour array and kernels of one workgroup size."""
+
+    block: int
+    grid: int
+    chunk_bytes: int
+    engine: _StEngine | None = None
+    specs: dict = dataclasses.field(default_factory=dict)
+    hints: dict = dataclasses.field(default_factory=dict)
 
 
 class FlyQuickRsAg:
@@ -117,9 +157,11 @@ class FlyQuickRsAg:
         *,
         device=None,
         grid_cap: int | None = None,
-        block: int = DEFAULT_BLOCK,
+        block: int | None = None,
+        knobs=None,
+        launch_grid: int | None = None,
     ):
-        self._engine = None
+        self._lanes: dict[int, _Lane] = {}
         self._has_launched = False
         rank = dist.get_rank(group=group)
         world_size = dist.get_world_size(group=group)
@@ -128,18 +170,24 @@ class FlyQuickRsAg:
         _validate_ipc_process_group(
             group, rank=rank, world_size=world_size, owner=_OWNER
         )
+        if knobs is None:
+            knobs = os.environ.get(KNOBS_ENV) or None
         # Every rank shares its verdict first and they all raise together.
+        ladders = None
         try:
-            arch, link, codec = self._check_args(max_bytes, level, block)
+            arch, link, codec = self._check_args(max_bytes, level)
+            ladders = self._make_ladders(
+                arch, link, int(world_size), block, knobs, launch_grid
+            )
             if device is None:
                 device = torch.device("cuda", torch.cuda.current_device())
             device = torch.device(device)
             error = None
         except (ValueError, RuntimeError, TypeError) as e:
             error = e
-        # Every rank must also agree on what shapes the inbox and on what a
+        # Every rank must also agree on what shapes the inboxes and on what a
         # call accepts; a mismatch would hang the first call.
-        mine = (max_bytes, level, block, grid_cap)
+        mine = (max_bytes, level, grid_cap, repr(ladders))
         theirs = [None] * world_size
         dist.all_gather_object(
             theirs, (mine, None if error is None else repr(error)), group=group
@@ -151,7 +199,7 @@ class FlyQuickRsAg:
             raise RuntimeError(f"{_OWNER}: construction failed on peer ranks: {failed}")
         if any(t != mine for t, _ in theirs):
             raise ValueError(
-                f"{_OWNER}: (max_bytes, level, block, grid_cap) differ across "
+                f"{_OWNER}: (max_bytes, level, grid_cap, ladders) differ across "
                 f"ranks: {[t for t, _ in theirs]}"
             )
         self._device_index = (
@@ -163,7 +211,10 @@ class FlyQuickRsAg:
         self.world_size = int(world_size)
         self.max_bytes = int(max_bytes)
         self.level = int(level)
-        self.block = int(block)
+        self._ladders = ladders
+        # One configuration for every call (``configure``), or the ladders.
+        self._fixed = block is not None or knobs is not None or launch_grid is not None
+        blocks = sorted({r.block for ladder in ladders.values() for r in ladder})
 
         with torch.cuda.device(self._device_index):
             cu_count = self._cu_count = int(
@@ -173,41 +224,48 @@ class FlyQuickRsAg:
             )
             lds_capacity = get_lds_capacity_bytes(arch)
             requested = int(grid_cap) if grid_cap is not None else 4 * cu_count
-            grid = requested
-            for c in LEVEL_CODECS.values():
-                grid = clamp_grid_cap(
-                    grid,
-                    arch=arch,
-                    world_size=world_size,
-                    super_tile=1,
-                    cu_count=cu_count,
-                    block=self.block,
-                    handshake="lamport",
-                    codec=_RESIDENCY_CODEC[c],
-                )
-                wg_lds = lds_bytes(world_size, self.block, c)
-                grid = min(grid, max(1, lds_capacity // wg_lds) * cu_count)
-            shared = torch.tensor(grid, dtype=torch.int64)
+            grids = []
+            for b in blocks:
+                grid = requested
+                for c in LEVEL_CODECS.values():
+                    grid = clamp_grid_cap(
+                        grid,
+                        arch=arch,
+                        world_size=world_size,
+                        super_tile=1,
+                        cu_count=cu_count,
+                        block=b,
+                        handshake="lamport",
+                        codec=_RESIDENCY_CODEC[c],
+                    )
+                    wg_lds = lds_bytes(world_size, b, c)
+                    grid = min(grid, max(1, lds_capacity // wg_lds) * cu_count)
+                grids.append(grid)
+            shared = torch.tensor(grids, dtype=torch.int64)
             dist.all_reduce(shared, op=dist.ReduceOp.MIN, group=group)
-            self.grid = int(shared.item())
+            for b, grid in zip(blocks, shared.tolist()):
+                self._lanes[b] = _Lane(
+                    block=b, grid=int(grid), chunk_bytes=chunk_bytes(world_size, b)
+                )
+            if self._fixed:
+                (rung,) = ladders[_ladder_key("rs", FP)]
+                self._check_launch_grid(rung.block, rung.grid)
             inbox_flags, _ = resolve_inbox_flags(INBOX_MEMORY, world_size, link)
-            self._specs = {}
-            first = self._spec("rs", codec, False)
-            # The one inbox and colour array every kernel shares.
-            self._engine = _StEngine(
-                spec=first,
-                group=group,
-                rank=self.rank,
-                world_size=self.world_size,
-                inbox_flags=inbox_flags,
-            )
-        self._hints = {}
-        self.chunk_bytes = chunk_bytes(world_size, self.block)
+            for lane in self._lanes.values():
+                first = self._spec(lane, "rs", codec, False)
+                # The inbox and colour array every kernel of this block shares.
+                lane.engine = _StEngine(
+                    spec=first,
+                    group=group,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    inbox_flags=inbox_flags,
+                )
 
     @staticmethod
-    def _check_args(max_bytes, level, block) -> tuple[str, str, str]:
+    def _check_args(max_bytes, level) -> tuple[str, str, str]:
         """``(arch, link, codec)`` of this process, or raise if it cannot
-        build the engine *max_bytes*, *level* and *block* ask for."""
+        build the engine *max_bytes* and *level* ask for."""
         arch = require_arch(owner=_OWNER)
         if arch not in SUPPORTED_ARCHS:
             raise RuntimeError(f"{_OWNER} supports {SUPPORTED_ARCHS}, got {arch}")
@@ -223,75 +281,198 @@ class FlyQuickRsAg:
                 "RAW is an all-gather level only; pass it to all_gather(level=RAW)"
             )
         codec = _codec_of(level)
-        check_block(block)
         return arch, link, codec
+
+    @staticmethod
+    def _make_ladders(arch, link, world_size, block, knobs, launch_grid) -> dict:
+        """``{(level name, op): ladder}`` of every call this object can take:
+        the policy's, or one rung of *block*, *launch_grid* and *knobs* for
+        all of them when any is given."""
+        keys = [(lv, "rs") for lv in LADDER_LEVELS if lv != "RAW"]
+        keys += [(lv, "ag") for lv in LADDER_LEVELS]
+        if block is None and knobs is None and launch_grid is None:
+            ladders = {
+                k: rs_ag_ladder(
+                    arch=arch, link=link, world_size=world_size, level=k[0], op=k[1]
+                )
+                for k in keys
+            }
+        else:
+            rung = RsAgRung(
+                0,
+                DEFAULT_BLOCK if block is None else int(block),
+                0 if launch_grid is None else int(launch_grid),
+                check_knobs("" if knobs is None else knobs),
+            )
+            ladders = {k: (rung,) for k in keys}
+        for ladder in ladders.values():
+            for rung in ladder:
+                check_block(rung.block)
+                check_knobs(rung.knobs)
+        return ladders
+
+    # ---- configuration -----------------------------------------------------
+
+    @property
+    def grid(self) -> int:
+        """The largest inbox grid of the lanes (the only one, when fixed)."""
+        return max(lane.grid for lane in self._lanes.values())
+
+    @property
+    def ladders(self) -> dict:
+        """``{(level name, op): (RsAgRung, ...)}`` of every call."""
+        return dict(self._ladders)
+
+    def _rung(self, op: str, level: int, nbytes: int) -> RsAgRung:
+        """The rung that runs *op* at *level* on a payload of *nbytes*."""
+        return ladder_rung(self._ladders[_ladder_key(op, level)], nbytes)
+
+    def _check_launch_grid(self, block: int, launch_grid: int) -> int:
+        """Raise unless *launch_grid* is 0 (the whole grid) or in
+        ``[1, grid]`` of *block*'s lane."""
+        grid = self._lanes[block].grid
+        if not 0 <= int(launch_grid) <= grid:
+            raise ValueError(f"launch_grid must be in [0, {grid}], got {launch_grid}")
+        return int(launch_grid)
+
+    def configure(self, *, knobs=None, launch_grid=None) -> None:
+        """Change the knobs and the launched grid of later calls, on an object
+        built with one configuration (*block*, *knobs* or *launch_grid*).
+
+        A collective over the construction group, like the constructor: every
+        rank passes the same values, after its last call that should run
+        under the old ones has been issued. Neither changes a result bit nor
+        an inbox, so calls before and after share it. ``None`` keeps a value
+        (``launch_grid=0`` is the whole grid).
+        """
+        error = None
+        (old,) = self._ladders[_ladder_key("rs", FP)]
+        new = old
+        try:
+            if not self._fixed:
+                raise RuntimeError(
+                    f"{_OWNER}.configure needs an object built with block, knobs "
+                    "or launch_grid; this one runs the policy's ladders"
+                )
+            new = dataclasses.replace(
+                old,
+                knobs=old.knobs if knobs is None else check_knobs(knobs),
+                grid=(
+                    old.grid
+                    if launch_grid is None
+                    else self._check_launch_grid(old.block, launch_grid)
+                ),
+            )
+        except (ValueError, TypeError, RuntimeError) as e:
+            error = e
+        mine = repr(new)
+        theirs = [None] * self.world_size
+        dist.all_gather_object(
+            theirs, (mine, None if error is None else repr(error)), group=self.group
+        )
+        if error is not None:
+            raise error
+        failed = {r: e for r, (_, e) in enumerate(theirs) if e is not None}
+        if failed:
+            raise RuntimeError(f"{_OWNER}: configure failed on peer ranks: {failed}")
+        if any(t != mine for t, _ in theirs):
+            raise ValueError(
+                f"{_OWNER}: configure differs across ranks: "
+                f"{[t for t, _ in theirs]}"
+            )
+        self._ladders = {k: (new,) for k in self._ladders}
 
     # ---- kernels -----------------------------------------------------------
 
     def _spec(
-        self, op: str, codec: str, own_via_codec: bool, stacked: bool = False
+        self,
+        lane: _Lane,
+        op: str,
+        codec: str,
+        own_via_codec: bool,
+        stacked: bool = False,
+        knobs=None,
     ) -> dict:
-        key = (op, codec, own_via_codec, stacked)
-        spec = self._specs.get(key)
+        knobs = check_knobs("" if knobs is None else knobs)
+        key = (op, codec, own_via_codec, stacked, knobs)
+        spec = lane.specs.get(key)
         if spec is None:
             spec = make_quick_rs_ag_kernel(
                 op=op,
                 world_size=self.world_size,
                 rank=self.rank,
-                grid=self.grid,
+                grid=lane.grid,
                 codec=codec,
-                block=self.block,
+                block=lane.block,
                 own_via_codec=own_via_codec,
                 stacked=stacked,
+                knobs=knobs,
             )
-            self._specs[key] = spec
+            lane.specs[key] = spec
         return spec
 
-    def _load_checked(self, spec, args) -> dict:
+    def _load_checked(self, lane: _Lane, spec, args) -> dict:
         """Compile and load *spec*'s kernel without launching it, with its
         whole grid resident, and return the compile hints of that binary.
         See ``FlyQuickAllReduce._load_checked``."""
         launch = spec["launch"]
-        hints = self._hints.get(spec["tag"])
+        hints = lane.hints.get(spec["tag"])
         if hints is not None:
             return hints
         check_launch_outside_capture(launch, owner=_OWNER)
         hints = load_resident(
             launch,
             args,
-            grid=self.grid,
-            block=self.block,
+            grid=lane.grid,
+            block=lane.block,
             cu_count=self._cu_count,
             owner=_OWNER,
         )
-        self._hints[spec["tag"]] = hints
+        lane.hints[spec["tag"]] = hints
         return hints
 
-    def _launch(self, spec, inp, out, *, block_bytes, aux_bytes, length):
-        """Launch *spec*'s kernel on the current stream. *length* is the bytes
-        each rank's slice of the call spans (the reduce-scatter's block plus
-        halo, the all-gather's block), which sets the tile count."""
-        if self._engine is None:
-            raise RuntimeError(f"{_OWNER} is closed")
-        num_tiles = max(1, -(-length // self.chunk_bytes))
-        # The kernel's HBM views take 32-bit byte offsets, up to the end of
-        # the last (partial) tile.
-        if num_tiles * self.chunk_bytes > 1 << 32:
-            raise ValueError(
-                f"{length} B per rank, in whole tiles of {self.chunk_bytes} B, "
-                "is over 4 GiB"
-            )
-        stream = fx.Stream(torch.cuda.current_stream(self._device_index))
-        args = (
+    def _args(self, lane, *, block_bytes, aux_bytes, num_tiles, inp, out, grid_x):
+        eng = lane.engine
+        return (
             fx.Int64(block_bytes),
             fx.Int64(aux_bytes),
             fx.Int32(num_tiles),
-            fx.Int64(int(inp.data_ptr())),
-            fx.Int64(int(out.data_ptr())),
-            *(fx.Int64(p) for p in self._engine.peer_args(WORLD)),
-            fx.Int64(self._engine.colors_ptr()),
-            fx.Int32(min(num_tiles, self.grid)),
-            stream,
+            fx.Int64(inp),
+            fx.Int64(out),
+            *(fx.Int64(p) for p in eng.peer_args(WORLD)),
+            fx.Int64(eng.colors_ptr()),
+            fx.Int32(grid_x),
+            fx.Stream(torch.cuda.current_stream(self._device_index)),
+        )
+
+    def _launch(self, rung, op, codec, own_q, stacked, inp, out, **sizes):
+        """Launch the kernel of *rung* on the current stream.
+
+        *sizes* are ``block_bytes``, ``aux_bytes`` and ``length``, the bytes
+        each rank's slice of the call spans (the reduce-scatter's block plus
+        halo, the all-gather's block), which sets the tile count."""
+        if not self._lanes or any(ln.engine is None for ln in self._lanes.values()):
+            raise RuntimeError(f"{_OWNER} is closed")
+        lane = self._lanes[rung.block]
+        spec = self._spec(lane, op, codec, own_q, stacked, rung.knobs)
+        length = sizes["length"]
+        num_tiles = max(1, -(-length // lane.chunk_bytes))
+        # The kernel's HBM views take 32-bit byte offsets, up to the end of
+        # the last (partial) tile.
+        if num_tiles * lane.chunk_bytes > 1 << 32:
+            raise ValueError(
+                f"{length} B per rank, in whole tiles of {lane.chunk_bytes} B, "
+                "is over 4 GiB"
+            )
+        grid = min(rung.grid or lane.grid, lane.grid)
+        args = self._args(
+            lane,
+            block_bytes=sizes["block_bytes"],
+            aux_bytes=sizes["aux_bytes"],
+            num_tiles=num_tiles,
+            inp=int(inp.data_ptr()),
+            out=int(out.data_ptr()),
+            grid_x=min(num_tiles, grid),
         )
         launch = spec["launch"]
         self._has_launched = True
@@ -300,44 +481,43 @@ class FlyQuickRsAg:
                 # Loaded and checked already, under its hints.
                 _run_compiled(launch, *args)
                 return
-            hints = self._load_checked(spec, args)
+            hints = self._load_checked(lane, spec, args)
             with CompilationContext.compile_hints(hints):
                 _run_compiled(launch, *args)
 
     def compile(
         self, levels=None, *, halo: bool = False, stacked: bool = False
     ) -> None:
-        """Compile and load the kernels of *levels* (default: this object's)
-        on this rank, so that a later call can be captured in a graph. With
-        *halo*, the reduce-scatter's halo variant too; with *stacked*, the
-        segment-major all-gather. RAW has the all-gathers only. Launches
-        nothing."""
+        """Compile and load the kernels of *levels* (default: this object's),
+        on every rung of their ladders, on this rank, so that a later call can
+        be captured in a graph. With *halo*, the reduce-scatter's halo
+        variant too; with *stacked*, the segment-major all-gather. RAW has the
+        all-gathers only. Launches nothing."""
         levels = (self.level,) if levels is None else tuple(levels)
-        stream = fx.Stream(torch.cuda.current_stream(self._device_index))
         for level in levels:
             codec = _codec_of(level)
-            variants = [("ag", codec, False, False)]
+            variants = [("ag", False, False)]
             if level != RAW:
-                variants.append(("rs", codec, False, False))
+                variants.append(("rs", False, False))
                 if halo and codec != "bf16":
-                    variants.append(("rs", codec, True, False))
+                    variants.append(("rs", True, False))
             if stacked:
-                variants.append(("ag", codec, False, True))
-            for op, c, own_q, stk in variants:
-                spec = self._spec(op, c, own_q, stk)
-                args = (
-                    fx.Int64(0),
-                    fx.Int64(0),
-                    fx.Int32(1),
-                    fx.Int64(0),
-                    fx.Int64(0),
-                    *(fx.Int64(p) for p in self._engine.peer_args(WORLD)),
-                    fx.Int64(self._engine.colors_ptr()),
-                    fx.Int32(1),
-                    stream,
-                )
-                with torch.cuda.device(self._device_index):
-                    self._load_checked(spec, args)
+                variants.append(("ag", False, True))
+            for op, own_q, stk in variants:
+                for rung in self._ladders[_ladder_key(op, level)]:
+                    lane = self._lanes[rung.block]
+                    spec = self._spec(lane, op, codec, own_q, stk, rung.knobs)
+                    args = self._args(
+                        lane,
+                        block_bytes=0,
+                        aux_bytes=0,
+                        num_tiles=1,
+                        inp=0,
+                        out=0,
+                        grid_x=1,
+                    )
+                    with torch.cuda.device(self._device_index):
+                        self._load_checked(lane, spec, args)
 
     # ---- checks ------------------------------------------------------------
 
@@ -422,9 +602,13 @@ class FlyQuickRsAg:
                 f"out must be {(s + halo_rows, hidden)}, got {tuple(out.shape)}"
             )
         dst = self._output_of(full, out)
-        spec = self._spec("rs", codec, halo_rows > 0 and codec != "bf16")
+        rung = self._rung("rs", self.level, rows * row_bytes)
         self._launch(
-            spec,
+            rung,
+            "rs",
+            codec,
+            halo_rows > 0 and codec != "bf16",
+            False,
             full,
             dst,
             block_bytes=block_bytes,
@@ -481,9 +665,13 @@ class FlyQuickRsAg:
         dst = self._output_of(shard, out)
         # One segment is the plain gather.
         stacked = stacked and n > 1
-        spec = self._spec("ag", codec, False, stacked)
+        rung = self._rung("ag", level, w * block_bytes)
         self._launch(
-            spec,
+            rung,
+            "ag",
+            codec,
+            False,
+            stacked,
             shard,
             dst,
             block_bytes=block_bytes,
@@ -498,20 +686,26 @@ class FlyQuickRsAg:
 
     @property
     def inbox_bytes(self) -> int:
-        return 0 if self._engine is None else int(self._engine.buf_bytes)
+        """The bytes of every lane's inbox."""
+        return sum(
+            int(lane.engine.buf_bytes)
+            for lane in getattr(self, "_lanes", {}).values()
+            if lane.engine is not None
+        )
 
     def close(self) -> None:
-        """Free the inbox. Every rank must close after its last call has
+        """Free the inboxes. Every rank must close after its last call has
         completed on every rank."""
-        eng = getattr(self, "_engine", None)
-        if eng is None:
+        lanes = [ln for ln in getattr(self, "_lanes", {}).values() if ln.engine]
+        if not lanes:
             return
         with torch.cuda.device(self._device_index):
             if self._has_launched:
                 torch.cuda.synchronize(self._device_index)
                 self._has_launched = False
-            eng.close()
-        self._engine = None
+            for lane in lanes:
+                lane.engine.close()
+                lane.engine = None
 
     def __enter__(self):
         return self

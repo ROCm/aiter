@@ -39,6 +39,17 @@ the opt-in: unset, the communicators build nothing.
 A caller that names its level and its largest call itself
 (``FlyDSLQuickRsAg(level=..., max_bytes=...)``) takes ``direct_policy``
 instead: no table row and no environment variable.
+
+**Which configuration**
+
+``RS_AG_LADDERS`` has one ladder of ``RsAgRung`` per ``(arch, link,
+world_size, level, op)``, ``op`` ``"rs"`` or ``"ag"`` and ``level`` one of
+``LEVELS`` or ``"RAW"`` (the byte gather). A payload runs on the last rung
+whose ``min_bytes`` is at most its size (``select_rung``). A rung names the
+workgroup size (``block``: one inbox per distinct block), the launched grid
+and the kernel knobs; none of them changes a result bit. ``rs_ag_ladder``
+gives the ladder of a call, the untuned ``DEFAULT_RUNG`` where the table has
+none or ``AITER_FLY_RS_AG_LADDERS=0``.
 """
 
 from __future__ import annotations
@@ -49,8 +60,10 @@ import logging
 import os
 from dataclasses import dataclass
 
+from .allreduce_policy import DEFAULT_MESH_KNOBS, MeshKnobs, select_rung
 from .collectives_shared_policy import (
     SUPPORTED_WORLDS,
+    KiB,
     MiB,
     NoPolicyError,
     Window,
@@ -184,11 +197,156 @@ def _index(rows):
 _POLICY_BY_KEY = _index(RS_AG_POLICIES)
 
 
+# Configuration ladders
+# =====================
+
+# Ops and levels a ladder is keyed by. ``RAW`` is the byte gather.
+LADDER_OPS = ("rs", "ag")
+LADDER_LEVELS = LEVELS + ("RAW",)
+# Workgroup sizes a rung may name (``quick_rs_ag_mesh.check_block``).
+RUNG_BLOCKS = (128, 256, 512)
+
+
+@dataclass(frozen=True)
+class RsAgRung:
+    """The configuration of payloads of at least ``min_bytes``.
+
+    ``block`` is the workgroup size: it sets the tile, so each distinct block
+    of an engine's ladders has its own inbox. ``grid`` is the most workgroups
+    a call launches, 0 for the inbox's whole grid (a larger value is clamped
+    to it). ``knobs`` are the kernels' ``MeshKnobs``
+    (``quick_rs_ag_mesh.RS_AG_KNOBS``).
+    """
+
+    min_bytes: int
+    block: int = 256
+    grid: int = 0
+    knobs: MeshKnobs = DEFAULT_MESH_KNOBS
+
+    def __post_init__(self):
+        if self.block not in RUNG_BLOCKS:
+            raise ValueError(f"block must be one of {RUNG_BLOCKS}, got {self.block}")
+        if self.grid < 0 or self.min_bytes < 0:
+            raise ValueError("min_bytes and grid must not be negative")
+
+
+# The untuned configuration: what every call ran before the ladders.
+DEFAULT_RUNG = RsAgRung(0)
+
+
+def _rung(min_bytes: int, block: int, grid: int, knobs: str = "") -> RsAgRung:
+    return RsAgRung(min_bytes, block, grid, MeshKnobs.parse(knobs))
+
+
+# Ladders: MI355X (gfx950, xGMI), searched and fitted by
+# ``tune_rs_ag.py`` / ``fit_ladders.py`` (op_tests/dump_data/docs/
+# quick_rs_ag_tuning_plan.md, Parts 6-7): a search over block, launched grid
+# and knobs at 7 sizes, a dense sweep of the winners at 19 shapes (0.56-144
+# MiB, hidden 4608 and 2560), and a DP fit with a 3% charge per rung and no
+# shape more than 1% slower than ``DEFAULT_RUNG``. Geomean gain over it 1-5%
+# per (op, level), up to 12% at a shape. TP2 has none.
+RS_AG_LADDERS: dict[tuple[str, str, int, str, str], tuple[RsAgRung, ...]] = {
+    # --- gfx950 (MI355X) / xGMI, TP4 ---
+    ("gfx950", "xgmi", 4, "FP", "rs"): (_rung(0, 128, 192, "fanout=peer;prio=2"),),
+    ("gfx950", "xgmi", 4, "FP", "ag"): (_rung(0, 128, 192, "fanout=peer;prio=1"),),
+    ("gfx950", "xgmi", 4, "RAW", "ag"): (
+        _rung(0, 128, 384, "stripe=full;fanout=sector;prio=1"),
+        _rung(13696 * KiB, 128, 128, "stripe=full;fanout=peer"),
+    ),
+    ("gfx950", "xgmi", 4, "INT8", "rs"): (
+        _rung(0, 128, 512, "stripe=full;fanout=sector;prio=2"),
+        _rung(6464 * KiB, 256, 384, "fanout=peer;poll_sleep=1;prio=1"),
+    ),
+    ("gfx950", "xgmi", 4, "INT8", "ag"): (
+        _rung(0, 128, 384, "stripe=full;prio=1"),
+        _rung(6464 * KiB, 128, 384, "fanout=peer"),
+        _rung(47552 * KiB, 256, 384, "fanout=peer;poll_sleep=2"),
+    ),
+    ("gfx950", "xgmi", 4, "INT6", "rs"): (_rung(0, 256, 384, "fanout=peer;prio=1"),),
+    ("gfx950", "xgmi", 4, "INT6", "ag"): (
+        _rung(0, 128, 384, "prio=1"),
+        _rung(31872 * KiB, 256, 384, "fanout=peer;poll_sleep=1"),
+    ),
+    ("gfx950", "xgmi", 4, "INT4", "rs"): (
+        _rung(0, 128, 512, "stripe=full;fanout=peer"),
+        _rung(6464 * KiB, 256, 512, "fanout=peer;poll_sleep=1;prio=2"),
+    ),
+    ("gfx950", "xgmi", 4, "INT4", "ag"): (
+        _rung(0, 128, 512, "stripe=full;fanout=peer"),
+        _rung(6464 * KiB, 256, 512, "stripe=full;prio=1"),
+        _rung(8640 * KiB, 128, 384, "stripe=full;fanout=peer"),
+        _rung(47552 * KiB, 256, 256, "stripe=full;fanout=peer;poll_sleep=1"),
+    ),
+    # --- gfx950 (MI355X) / xGMI, TP8 ---
+    ("gfx950", "xgmi", 8, "FP", "rs"): (
+        _rung(0, 128, 256, "stripe=full;fanout=peer;prio=1"),
+        _rung(1600 * KiB, 256, 0),
+        _rung(2368 * KiB, 128, 384, "fanout=peer;prio=2"),
+    ),
+    ("gfx950", "xgmi", 8, "FP", "ag"): (
+        _rung(0, 128, 192, "fanout=peer;prio=1"),
+        _rung(1600 * KiB, 256, 192, "fanout=peer;poll_sleep=1;prio=1"),
+        _rung(9664 * KiB, 128, 384, "stripe=full;fanout=peer;poll_sleep=2;prio=2"),
+    ),
+    ("gfx950", "xgmi", 8, "RAW", "ag"): (
+        _rung(0, 128, 384, "stripe=full;fanout=sector;prio=1"),
+        _rung(768 * KiB, 256, 0),
+        _rung(2368 * KiB, 128, 384, "stripe=full;fanout=peer;poll_sleep=1"),
+    ),
+    ("gfx950", "xgmi", 8, "INT8", "rs"): (
+        _rung(0, 128, 512, "stripe=full;fanout=peer;prio=1"),
+        _rung(6464 * KiB, 256, 384, "fanout=peer;prio=2"),
+    ),
+    ("gfx950", "xgmi", 8, "INT8", "ag"): (
+        _rung(0, 128, 512, "fanout=peer"),
+        _rung(1600 * KiB, 256, 384, "fanout=peer"),
+    ),
+    ("gfx950", "xgmi", 8, "INT6", "rs"): (
+        _rung(0, 128, 512, "fanout=peer;prio=1"),
+        _rung(6464 * KiB, 256, 384, "fanout=peer;prio=1"),
+        _rung(23744 * KiB, 256, 512, "fanout=peer;prio=2"),
+        _rung(47552 * KiB, 256, 384, "fanout=peer"),
+    ),
+    ("gfx950", "xgmi", 8, "INT6", "ag"): (
+        _rung(0, 128, 384, "stripe=full;fanout=peer"),
+        _rung(13696 * KiB, 256, 384, "fanout=peer"),
+    ),
+    ("gfx950", "xgmi", 8, "INT4", "rs"): (
+        _rung(0, 128, 384, "fanout=peer;prio=1"),
+        _rung(6464 * KiB, 256, 384, "fanout=peer;prio=2"),
+        _rung(23744 * KiB, 256, 512, "fanout=peer;prio=2"),
+        _rung(31872 * KiB, 256, 384, "stripe=full;fanout=sector;poll_sleep=1;prio=2"),
+        _rung(77696 * KiB, 256, 256, "fanout=peer"),
+    ),
+    ("gfx950", "xgmi", 8, "INT4", "ag"): (
+        _rung(0, 128, 512, "fanout=peer;prio=2"),
+        _rung(3392 * KiB, 256, 384, "fanout=peer"),
+    ),
+}
+
+
+def _check_ladders(table):
+    for key, ladder in table.items():
+        _arch, _link, world, level, op = key
+        if world not in SUPPORTED_WORLDS or level not in LADDER_LEVELS:
+            raise ValueError(f"bad ladder key {key}")
+        if op not in LADDER_OPS or (level == "RAW" and op != "ag"):
+            raise ValueError(f"bad ladder key {key}")
+        mins = [r.min_bytes for r in ladder]
+        if not ladder or mins[0] != 0 or mins != sorted(set(mins)):
+            raise ValueError(f"ladder {key}: min_bytes must start at 0 and rise")
+
+
+_check_ladders(RS_AG_LADDERS)
+
+
 # Host and environment
 # ====================
 
 # The opt-in, and the level of bf16 calls.
 LEVEL_ENV = "AITER_FLY_RS_AG"
+# ``0`` runs every call on ``DEFAULT_RUNG`` instead of the ladders.
+LADDERS_ENV = "AITER_FLY_RS_AG_LADDERS"
 
 # The environment variables that override each window, as their infix. The
 # all-gather's also move the RAW gather's window.
@@ -306,3 +464,26 @@ def direct_policy(
         ag=window,
         raw=window,
     )
+
+
+def ladders_enabled() -> bool:
+    """Whether ``AITER_FLY_RS_AG_LADDERS`` leaves the ladders on (the
+    default)."""
+    return os.environ.get(LADDERS_ENV, "1").strip() not in ("0", "false", "False")
+
+
+def rs_ag_ladder(
+    *, arch: str, link: str, world_size: int, level: str, op: str
+) -> tuple[RsAgRung, ...]:
+    """The ladder of *op* (``"rs"`` / ``"ag"``) at *level* (``LEVELS`` or
+    ``"RAW"``): the table's, else ``(DEFAULT_RUNG,)``."""
+    if op not in LADDER_OPS or level not in LADDER_LEVELS:
+        raise ValueError(f"no ladder for op={op!r} level={level!r}")
+    if not ladders_enabled():
+        return (DEFAULT_RUNG,)
+    return RS_AG_LADDERS.get((arch, link, int(world_size), level, op), (DEFAULT_RUNG,))
+
+
+def ladder_rung(ladder, nbytes: int) -> RsAgRung:
+    """The rung of *ladder* that runs a payload of *nbytes*."""
+    return select_rung(ladder, nbytes)
