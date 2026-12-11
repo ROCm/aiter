@@ -113,6 +113,7 @@ def torch_dynamic_per_token_quant_fp8_i8(x, dtype_quant):
     )
     scale_out = x_max.to(torch.float32) / dtype_max
 
+    scale_out = torch.where(scale_out == 0, 1.0, scale_out)
     scale_recip = 1 / scale_out[:, None]
     out = x * scale_recip
     out = out.to(dtype_quant)
@@ -170,3 +171,17 @@ def test_dynamic_per_token_quant(M: int, N: int, dtype_in, dtype_quant):
         atol=1e-01,
         rtol=1e-01,
     )
+
+
+@pytest.mark.parametrize("width", [32, 257, 6152])
+@pytest.mark.parametrize("dtype_quant", [torch.int8, get_fp8_e4m3_dtype()])
+def test_dynamic_per_token_zero_rows(width, dtype_quant):
+    x = torch.zeros((4, width), device="cuda", dtype=torch.bfloat16)
+    x[1, ::2] = 1
+    x[2, -1] = -1
+    expected, expected_scale = torch_dynamic_per_token_quant_fp8_i8(x, dtype_quant)
+    out = torch.empty_like(x, dtype=dtype_quant)
+    scale = torch.empty(x.shape[0], device=x.device, dtype=torch.float32)
+    dynamic_per_token_quant_fp8_i8(out, x, scale)
+    assert torch.equal(scale, expected_scale)
+    assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
