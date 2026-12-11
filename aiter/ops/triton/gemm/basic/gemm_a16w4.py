@@ -59,9 +59,9 @@ def gemm_a16w4(
 
     Limits: K must be a multiple of 8 and of group_size. group_size must be K
     (per-channel) or a power of two, 16 or more. Tuned configs exist for
-    gfx942 and gfx1100 only. The helpers gptq_to_gemm_a16w4 and
-    awq_to_gemm_a16w4 in aiter.ops.triton.utils.shuffle make these inputs from
-    GPTQ and AWQ checkpoint tensors.
+    gfx942, gfx950, gfx1100 and gfx1151 only. The helpers gptq_to_gemm_a16w4
+    and awq_to_gemm_a16w4 in aiter.ops.triton.utils.shuffle make these inputs
+    from GPTQ and AWQ checkpoint tensors.
     """
     _LOGGER.info(
         "GEMM_A16W4: x=%s w=%s w_scales=%s w_zeros=%s x_perm=%s",
