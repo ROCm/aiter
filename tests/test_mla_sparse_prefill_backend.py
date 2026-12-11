@@ -3,10 +3,10 @@
 """The triton backend of ``mla_sparse_prefill`` on gfx950: its output, and when
 ``backend=None`` takes it.
 
-Lives in ``tests/`` because CI runs ``python3 -m pytest -q tests`` on pull requests
-to main, while ``op_tests/test_mla_sparse_prefill.py`` runs there only as its
-default sweep, which never calls these tests. The inputs, the reference and the
-arch query are the op test's.
+Runs in CI from the explicit list in ``.github/scripts/split_tests.sh``
+(``aiter_test.sh`` runs ``tests/test_*.py`` through pytest), because
+``op_tests/test_mla_sparse_prefill.py``'s default sweep never reaches these
+cases. The inputs, the reference and the arch query are the op test's.
 """
 
 import math
@@ -90,7 +90,7 @@ def test_default_backend_gfx950(case, h):
 
 def test_triton_backend_rejects():
     """backend="triton" raises for a call the single-pass kernel cannot serve:
-    q with inner stride 2, or a unified_kv that is not 2-D."""
+    q with inner stride 2, a unified_kv that is not 2-D, or a negative scale."""
     _require_triton_backend()
     inputs = _triton_inputs()
     q = inputs["q"]
@@ -99,14 +99,16 @@ def test_triton_backend_rejects():
     )[..., ::2]
     strided_q.copy_(q)
     calls = {
-        "unit inner strides": dict(inputs, q=strided_q),
-        r"\[total_pages, 512\] unified_kv": dict(
-            inputs, unified_kv=inputs["unified_kv"].unsqueeze(1)
+        "unit inner strides": (dict(inputs, q=strided_q), _SCALE),
+        r"\[total_pages, 512\] unified_kv": (
+            dict(inputs, unified_kv=inputs["unified_kv"].unsqueeze(1)),
+            _SCALE,
         ),
+        "softmax_scale >= 0": (inputs, -_SCALE),
     }
-    for match, call in calls.items():
+    for match, (call, scale) in calls.items():
         with pytest.raises(RuntimeError, match=match):
-            mla_sparse_prefill(**call, softmax_scale=_SCALE, backend="triton")
+            mla_sparse_prefill(**call, softmax_scale=scale, backend="triton")
 
 
 def test_default_backend_without_gluon(monkeypatch):
