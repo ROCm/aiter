@@ -62,7 +62,10 @@ import sys
 import threading
 from pathlib import Path
 
-from torch.compiler import is_compiling as _compiling
+try:  # dynamo folds it as is_compiling(), without its torch.jit check
+    from torch.compiler import is_dynamo_compiling as _compiling
+except ImportError:  # an older torch
+    from torch.compiler import is_compiling as _compiling
 
 from aiter.aot.flydsl import env as aot_env
 from aiter.aot.flydsl.env import env_flag
@@ -1241,9 +1244,9 @@ def _settle_call(site: tuple, args: tuple, kwargs: dict):
 
 def _slow_call(site, fn, args, kwargs):
     """An entry call where the wrapper's fast path is not open: the
-    process's first entry call, a process that notes no calls, a call
-    under torch.compile, or while some thread gathers calls
-    (:func:`warm_up`)."""
+    process's first entry call, a process that notes no calls, or while
+    some thread gathers calls (:func:`warm_up`). (A call torch.compile
+    traces does not get here: the wrapper calls straight through.)"""
     local = _local
     if local.collecting is not None and local.call is None:
         local.collecting.append((site, args, kwargs))
@@ -1356,8 +1359,10 @@ def replayed_instance(name: str, **declared):
         def make(method):
             @functools.wraps(method)
             def call(self, *args, **kwargs):
+                if _compiling():  # before the getattr: no guard on it
+                    return method(self, *args, **kwargs)
                 signature = getattr(self, "_flydsl_call_signature", None)
-                if signature is None or _compiling():
+                if signature is None:
                     return method(self, *args, **kwargs)
                 local = _local
                 outer = local.call

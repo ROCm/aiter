@@ -784,7 +784,9 @@ def test_a_process_first_entry_call_under_torch_compile_fullgraph(warm_up):
     compiled before any eager call): one graph, also with ``fullgraph=True``,
     with the warm-up on or off. Its own process: the switches are read at a
     process's first entry call."""
-    env = dict(os.environ, AITER_FLYDSL_AOT_WARM_UP=warm_up)
+    env = dict(
+        os.environ, AITER_FLYDSL_AOT_WARM_UP=warm_up, AITER_FLYDSL_AOT_STRICT="0"
+    )
     done = subprocess.run(
         [sys.executable, "-c", _FIRST_CALL_COMPILED],
         env=env,
