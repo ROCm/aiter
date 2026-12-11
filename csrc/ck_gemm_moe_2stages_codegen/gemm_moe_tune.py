@@ -469,6 +469,19 @@ def _parse_tuning_type(value):
     return parsed
 
 
+def _gfx942_serving_shapes(shapes):
+    from aiter.moev2.shapes import get_padded_M
+
+    return shapes.assign(token=shapes["token"].map(get_padded_M))
+
+
+def _read_e2e_output(path, keys):
+    try:
+        return _read_csv(path)
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        return pd.DataFrame(columns=keys)
+
+
 def _gfx942_flydsl_tuning_quant_type(row):
     """Quantization for the shape probe, or None for unsupported PTPC dtypes."""
     if row["q_type"] == str(QuantType.No):
@@ -7183,7 +7196,13 @@ class FmoeTuner(TunerCommon):
                     if col in self.untunedf.columns and col in self.tunedf.columns
                 ]
                 if len(dedup_cols) == len(self.keys):
-                    mask = self._already_tuned_mask(dedup_cols)
+                    if getattr(args, "e2e_tune", False):
+                        keys = _gfx942_serving_shapes(self.untunedf[dedup_cols])
+                        mask = pd.MultiIndex.from_frame(keys).isin(
+                            pd.MultiIndex.from_frame(self.tunedf[dedup_cols])
+                        )
+                    else:
+                        mask = self._already_tuned_mask(dedup_cols)
                     self.untunedf = self.untunedf[~mask]
 
     def _already_tuned_mask(self, dedup_cols: "list[str]") -> "pd.Series":
@@ -7223,14 +7242,17 @@ class FmoeTuner(TunerCommon):
         ]
         timings.update(retry)
         if unresolved:
-            existing = self._normalize_tuned_identity(_read_csv(output_file))
+            existing = self._normalize_tuned_identity(
+                _read_e2e_output(output_file, self.keys)
+            )
             from aiter.moev2.dispatch.tuned import default_tuned_rows
 
             existing = default_tuned_rows(existing)
             # Serving indexes the literal dtype spelling in a tuned CSV.
             stored = set(existing[self.keys].itertuples(index=False, name=None))
+            serving_keys = _gfx942_serving_shapes(shapes[self.keys])
             for i in unresolved:
-                if tuple(shapes.loc[i, self.keys]) in stored:
+                if tuple(serving_keys.loc[i]) in stored:
                     print(
                         f"Keeping existing MoE row after failed baseline retry: {shapes.loc[i, self.keys].to_dict()}"
                     )
@@ -7252,7 +7274,12 @@ class FmoeTuner(TunerCommon):
         )
 
         # Retuning a result CSV can leave repeated keys after timings are stripped.
-        shapes = self.untunedf.drop_duplicates(subset=self.keys).reset_index(drop=True)
+        # A CSV winner serves the whole bucket. Measure its representative
+        # width as well as all physical widths supplied by the user.
+        shapes = pd.concat([self.untunedf, _gfx942_serving_shapes(self.untunedf)])
+        shapes = shapes.drop_duplicates(subset=self.keys).reset_index(drop=True)
+        serving_keys = _gfx942_serving_shapes(shapes[self.keys])
+        bucket_members = serving_keys.groupby(self.keys, sort=False).groups
         problems = {}
         for position, (_, row) in enumerate(shapes.iterrows()):
             quant = _gfx942_flydsl_tuning_quant_type(row)
@@ -7290,6 +7317,7 @@ class FmoeTuner(TunerCommon):
                 "name": keyname,
                 "row": row,
                 "kernel_name": None,
+                "baseline_us": e2e_us if baseline_valid else float("inf"),
                 "e2e_us": e2e_us if baseline_valid else float("inf"),
                 "err_ratio": err_ratio,
                 "e2e_us_base": e2e_us,
@@ -7378,6 +7406,13 @@ class FmoeTuner(TunerCommon):
             )
             kernelName2 = ""
             xbf16 = 0
+            faster = {
+                i
+                for i, result in zip(eligible_indices, results_cur, strict=True)
+                if result["status"] == "ok"
+                and math.isfinite(result["e2e_us"])
+                and 0 < result["e2e_us"] < better_kernels[i]["baseline_us"]
+            }
             for result_index, i in enumerate(eligible_indices):
                 k = better_kernels[i]
                 e2e_us = results_cur[result_index]["e2e_us"]
@@ -7392,6 +7427,12 @@ class FmoeTuner(TunerCommon):
                 print(
                     f"{k['name']} {YELLOW} {float(k['e2e_us_base']):.3f}us -> {float(e2e_us):.3f}us (err: {err_ratio*100:.0f}%) {END} {kernelName1}"
                 )
+                if shapes.at[i, "token"] != serving_keys.at[i, "token"]:
+                    continue
+                # Only install a config if every requested width in its bucket
+                # improved. A skipped or inconclusive stored baseline vetoes it.
+                if not faster.issuperset(bucket_members[tuple(serving_keys.loc[i])]):
+                    continue
                 if e2e_us < k["e2e_us"]:
                     k["e2e_us"] = e2e_us
                     k["err_ratio"] = err_ratio
@@ -7439,8 +7480,8 @@ class FmoeTuner(TunerCommon):
             # being updated, so repeated runs don't lose entries for shapes
             # where the new kernel doesn't beat the baseline.
             key_cols = []
-            if os.path.exists(output_file):
-                existing_df = _read_csv(output_file)
+            existing_df = _read_e2e_output(output_file, self.keys)
+            if not existing_df.empty:
                 identity = self._normalize_tuned_identity(existing_df)
                 # Build key for dedup: use the untuned input columns
                 key_cols = [

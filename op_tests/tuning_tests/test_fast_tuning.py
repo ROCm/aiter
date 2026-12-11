@@ -110,6 +110,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                     )
 
     def test_e2e_tune_skips_unknown_weight_and_writes_native_fp8_key(self):
+        import importlib
         import tempfile
 
         import pandas as pd
@@ -307,6 +308,107 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                         tuned.lookup(problem, tables)["kernelName1"],
                         f"impl__flydsl_gfx942__{config}",
                     )
+
+            # A legacy literal M=384 row cannot serve a 384-token call: public
+            # dispatch keys that call at 512. Exercise preprocessing and install
+            # with both an unusable legacy table and an empty existing file.
+            for empty in (False, True):
+                with self.subTest(empty=empty):
+                    raw = dict(valid, token=384)
+                    if empty:
+                        output.write_text("")
+                    else:
+                        pd.DataFrame([dict(native, token=384)]).to_csv(
+                            output, index=False
+                        )
+                    shape_file = output.with_name("untuned.csv")
+                    pd.DataFrame([raw]).to_csv(shape_file, index=False)
+                    args = SimpleNamespace(
+                        all=False,
+                        last=False,
+                        e2e_tune=True,
+                        untune_file=str(shape_file),
+                        tune_file=str(output),
+                    )
+                    tuner.name = "tuned_fmoe"
+                    tuner.swiglu_limit_tag = ""
+                    with (
+                        mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                        mock.patch.object(tuner, "get_cu_num", return_value=80),
+                    ):
+                        tuner.pre_process(args)
+                    self.assertEqual(tuner.untunedf.to_dict("records"), [raw])
+                    seen = []
+
+                    def between_tiers(args, seen=seen, **kwargs):
+                        seen.extend(tuner.untunedf["token"])
+                        return [
+                            {"status": "ok", "e2e_us": float(t)}
+                            for t in tuner.untunedf["token"]
+                        ]
+
+                    candidate.side_effect = between_tiers
+                    baseline.side_effect = lambda args, frame, config_file: [
+                        {"status": "error:launch", "e2e_us": -1} for _ in frame.index
+                    ]
+                    tuner.e2e_tune(args)
+                    self.assertEqual(sorted(seen), [384, 512])
+                    from aiter.moev2.shapes import get_padded_M
+
+                    self.assertEqual(problem.shape.m, get_padded_M(384))
+                    winner = tuned.lookup(
+                        problem, tuned.read_table(str(output), tuner.keys, False)
+                    )
+                    self.assertEqual(
+                        winner["kernelName1"], f"impl__flydsl_gfx942__{config}"
+                    )
+                    self.assertEqual(winner["us"], 512.0)
+                    runtime = importlib.import_module("aiter.fused_moe")
+                    tables = tuned.read_table(str(output), tuner.keys, False)
+                    with (
+                        mock.patch.object(runtime, "cfg_2stages", tables),
+                        mock.patch.object(
+                            runtime, "get_gfx_runtime", return_value="gfx942"
+                        ),
+                        mock.patch.object(runtime, "get_cu_num", return_value=80),
+                    ):
+                        runtime.get_2stage_cfgs.cache_clear()
+                        self.addCleanup(runtime.get_2stage_cfgs.cache_clear)
+                        selected = runtime.get_2stage_cfgs(
+                            get_padded_M(384),
+                            5120,
+                            576,
+                            385,
+                            7,
+                            torch.bfloat16,
+                            dtype,
+                            dtype,
+                            moe.QuantType.per_Token,
+                            True,
+                            moe.ActivationType.Silu,
+                            False,
+                            0,
+                            0,
+                            swiglu_limit=10.0,
+                            opus_weights_shuffled=True,
+                            input_dtype=torch.bfloat16,
+                        )
+                        self.assertEqual(
+                            selected.full_impl.config.split(":")[0], config
+                        )
+                    # A failing larger width prevents installing the same config
+                    # for this bucket, even if the requested width improves.
+                    output.write_text("")
+                    tuner.untunedf = pd.DataFrame([raw, valid])
+                    candidate.side_effect = lambda *a, **kw: [
+                        {
+                            "status": "ok" if t == 384 else "error:launch",
+                            "e2e_us": 100.0,
+                        }
+                        for t in tuner.untunedf["token"]
+                    ]
+                    tuner.e2e_tune(args)
+                    self.assertEqual(output.read_text(), "")
 
     def test_invalid_moe_reference_is_inconclusive(self):
         import torch
