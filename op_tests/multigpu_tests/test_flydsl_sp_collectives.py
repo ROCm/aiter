@@ -100,8 +100,9 @@ _GRAPH_CASE = (1640, 2560)
 _GRAPH_REPLAYS = 3
 # A pool ends after this many seconds, a hang included (ranks that disagree on
 # a call leave their peers polling); FLYDSL_QR_TIMEOUT can lower it further.
-# It covers the first JIT build, so it is not tight.
-_POOL_TIMEOUT_S = 600.0
+# It covers a cold JIT build of the kernels on every rank (an empty CI cache),
+# so it is not tight.
+_POOL_TIMEOUT_S = 1800.0
 
 
 def _poison(elements: int, device) -> None:
@@ -306,6 +307,9 @@ def _run_rank(rank: int, tp: int, init_method: str, factory: bool) -> dict:
 
 def _failures(ranks, *, tp: int, factory: bool) -> list[str]:
     fails = []
+    counts = [len(res["rows"]) for res in ranks]
+    if len(set(counts)) > 1:
+        fails.append(f"tp={tp}: the ranks checked different numbers of shapes {counts}")
     for rank, res in enumerate(ranks):
         where = f"tp={tp} rank {rank}"
         if res["tile_bytes"][0] != res["tile_bytes"][1]:
@@ -363,6 +367,8 @@ def _failures(ranks, *, tp: int, factory: bool) -> list[str]:
 def _case_lines(ranks, tp: int) -> list[str]:
     """One line per checked shape and mode: the worst NMSE and mismatch fraction
     over the ranks, and whether every rank was served and equal to the engine."""
+    if len({len(r["rows"]) for r in ranks}) > 1:
+        return []  # _failures reports it; the rows cannot be paired
     lines = []
     for i, row in enumerate(ranks[0]["rows"]):
         each = [r["rows"][i] for r in ranks]
