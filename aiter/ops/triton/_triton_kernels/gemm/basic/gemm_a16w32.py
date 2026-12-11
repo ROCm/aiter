@@ -36,6 +36,7 @@ _gemm_a16w32_bf16x3_repr = make_kernel_repr(
         "NUM_KSPLIT",
         "SPLITK_BLOCK_SIZE",
         "FUSED_SPLITS",
+        "ANY_XCD",
         "cache_modifier",
         "EVEN_K",
     ],
