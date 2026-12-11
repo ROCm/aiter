@@ -66,7 +66,11 @@ def _shape_key_strings(frame, keys):
     for key in keys:
         column = frame[key]
         numeric = pd.to_numeric(column, errors="coerce")
-        if numeric.notna().all() and (numeric == numeric.round()).all():
+        if (
+            key != "_tag"
+            and numeric.notna().all()
+            and (numeric == numeric.round()).all()
+        ):
             normalized[key] = numeric.astype("int64").astype(str)
         else:
             normalized[key] = column.astype(str)
@@ -112,12 +116,12 @@ def _overlay_power_tables(config, latency_file, power_files, merge_name, env_nam
 
     import pandas as pd
 
-    from aiter.jit.core import mp_lock
+    from aiter.jit.core import fmoe_shape_keys, mp_lock
     from aiter.utility.tune_result import SELECT_COLUMN, row_select_mode
 
     pairs = []
     for path in power_files:
-        df = pd.read_csv(path)
+        df = pd.read_csv(path, dtype={"_tag": str})
         if not df.empty:
             pairs.append((str(path), df))
     if not pairs:
@@ -126,8 +130,7 @@ def _overlay_power_tables(config, latency_file, power_files, merge_name, env_nam
     # Same-condition duplicates inside power_configs/ auto-resolve like any
     # other merge; different conditions raise.
     config._raise_on_duplicate_shapes(power_df, pairs, merge_name, env_name)
-    keys = config._shape_dedup_keys(power_df, merge_name)
-    if not keys or not os.path.exists(latency_file):
+    if not os.path.exists(latency_file):
         return latency_file
     # Only rows a power tune measured and stamped may replace a shipped row.
     # A file without ``select`` (older or hand-copied) contributes nothing.
@@ -143,8 +146,16 @@ def _overlay_power_tables(config, latency_file, power_files, merge_name, env_nam
         power_df = power_df[is_power]
     if power_df.empty:
         return latency_file
-    latency_df = pd.read_csv(latency_file)
-    if not all(k in latency_df.columns for k in keys):
+    latency_df = pd.read_csv(latency_file, dtype={"_tag": str})
+    if "_tag" in latency_df or "_tag" in power_df:
+        for frame in (latency_df, power_df):
+            frame["_tag"] = frame.get("_tag", pd.Series("", index=frame.index)).fillna(
+                ""
+            )
+    power_keys = fmoe_shape_keys(power_df, merge_name)
+    latency_keys = fmoe_shape_keys(latency_df, merge_name)
+    keys = config._shape_dedup_keys(power_keys, merge_name)
+    if not keys or not all(k in latency_keys for k in keys):
         return latency_file
     columns = list(latency_df.columns) + [
         c for c in power_df.columns if c not in latency_df.columns
@@ -159,8 +170,8 @@ def _overlay_power_tables(config, latency_file, power_files, merge_name, env_nam
                 frame[column] = fill.get(column, 0)
     latency_df = latency_df[columns]
     power_df = power_df[columns]
-    covered = set(_shape_key_strings(power_df, keys))
-    keep = ~_shape_key_strings(latency_df, keys).isin(covered)
+    covered = set(_shape_key_strings(power_keys, keys))
+    keep = ~_shape_key_strings(latency_keys, keys).isin(covered)
     merged = pd.concat([latency_df[keep], power_df], ignore_index=True)
 
     config_path = Path(tempfile.gettempdir()) / "aiter_configs"

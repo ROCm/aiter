@@ -144,11 +144,146 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                     self.assertEqual((hit["kernelName1"], tier), (name, key[2]))
             other.assign(token=32).to_csv(overlay, index=False)
             before = (base.read_bytes(), overlay.read_bytes())
-            with self.assertRaisesRegex(
-                RuntimeError, "Equivalent boolean and numeric MoE flags"
-            ):
+            with self.assertRaisesRegex(RuntimeError, "Equivalent MoE shape keys"):
                 merge()
             self.assertEqual((base.read_bytes(), overlay.read_bytes()), before)
+
+    def test_literal_numeric_tags_survive_merge_and_tagged_lookup(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.moev2.dispatch import tuned
+
+        shape = _ptpc_shapes([32])
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / name for name in ("first.csv", "second.csv")]
+            for file, tag in zip(files, ("01", "1")):
+                shape.assign(_tag=tag, kernelName1=f"kernel-{tag}", us=15).to_csv(
+                    file, index=False
+                )
+            original = [p.read_bytes() for p in files]
+            merged = AITER_CONFIGS.update_config_files(
+                os.pathsep.join(map(str, files)), "tuned_fmoe", output_dir=directory
+            )
+            for tag in ("01", "1"):
+                primary, _ = tuned.read_table(merged, list(shape.columns), False, tag)
+                self.assertEqual(
+                    [row["kernelName1"] for row in primary.values()], [f"kernel-{tag}"]
+                )
+            self.assertEqual([p.read_bytes() for p in files], original)
+
+    def test_gfx_placeholder_collision_keeps_both_source_files(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / name for name in ("legacy.csv", "current.csv")]
+            for file, gfx in zip(files, ("0.0", "gfx942")):
+                _ptpc_shapes([32]).assign(gfx=gfx, kernelName1=gfx, us=12).to_csv(
+                    file, index=False
+                )
+            original = [p.read_bytes() for p in files]
+            for order in (files, files[::-1]):
+                with self.assertRaisesRegex(RuntimeError, "Equivalent MoE shape keys"):
+                    AITER_CONFIGS.update_config_files(
+                        os.pathsep.join(map(str, order)),
+                        "tuned_fmoe",
+                        output_dir=directory,
+                    )
+                self.assertEqual([p.read_bytes() for p in files], original)
+
+    def test_aot_replayed_weight_shape_uses_integral_float_flag(self):
+        import torch
+
+        from aiter.aot.flydsl import moe
+
+        row = _ptpc_shapes([32]).iloc[0].to_dict()
+        job = dict(
+            row,
+            m=32,
+            expert=2,
+            inter_dim=64,
+            model_dim=128,
+            use_g1u1="1.0",
+            local_tokens=False,
+            bias="stage1",
+            shared_expert_id=-1,
+        )
+        # Inspect allocation and reshape metadata without running a GPU kernel.
+        empty = torch.empty
+
+        def cpu_empty(*shape, device=None, **kwargs):
+            return empty(*shape, device="cpu", **kwargs)
+
+        with mock.patch.object(torch, "empty", side_effect=cpu_empty):
+            inputs = moe._caller_inputs(job)
+        self.assertEqual(list(inputs["w1"].shape), [2, 128, 128])
+        self.assertEqual(list(inputs["bias1"].shape), [2, 128])
+
+    def test_explicit_grouped_paths_reject_new_aliases(self):
+        import tempfile
+
+        from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / name for name in ("a.csv", "b.csv")]
+            row = _ptpc_shapes([32])
+            row.assign(us=12).to_csv(files[0], index=False)
+            row.assign(use_g1u1=1, doweight_stage1=0, us=10).to_csv(
+                files[1], index=False
+            )
+            original = [p.read_bytes() for p in files]
+            for order in (files, files[::-1]):
+                path = os.pathsep.join(map(str, order))
+                with (
+                    mock.patch.dict(os.environ, AITER_CONFIG_GROUPED_FMOE=path),
+                    self.assertRaisesRegex(RuntimeError, "Equivalent MoE shape keys"),
+                ):
+                    grouped._load_grouped_config_rows()
+                self.assertNotIn(path, grouped._GROUPED_CONFIG_CACHE)
+                self.assertEqual([p.read_bytes() for p in files], original)
+
+    def test_power_overlay_matches_mixed_flags_and_preserves_literal_tags(self):
+        import tempfile
+
+        import pandas as pd
+
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.utility.power_configs import _overlay_power_tables
+
+        with tempfile.TemporaryDirectory() as directory:
+            base, overlay = (Path(directory) / n for n in ("base.csv", "power.csv"))
+            rows = _ptpc_shapes([32, 32]).assign(
+                _tag=["01", "1"], use_g1u1=["True", "1"], kernelName1=["old", "other"]
+            )
+            rows.to_csv(base, index=False)
+            rows.iloc[:1].assign(
+                gfx="0.0", use_g1u1=1, select="power", kernelName1="new"
+            ).to_csv(overlay, index=False)
+            with mock.patch.object(tempfile, "gettempdir", return_value=directory):
+                result = _overlay_power_tables(
+                    AITER_CONFIGS, base, [overlay], "tuned_fmoe", "AITER_CONFIG_FMOE"
+                )
+            actual = pd.read_csv(result, dtype={"_tag": str})
+            self.assertEqual(
+                sorted(zip(actual._tag, actual.kernelName1)),
+                [("01", "new"), ("1", "other")],
+            )
+
+            # A legacy power table without tags or gfx owns only the untagged key.
+            rows.iloc[:1].drop(columns=["_tag", "gfx"]).assign(
+                use_g1u1=1, select="power", kernelName1="untagged"
+            ).to_csv(overlay, index=False)
+            with mock.patch.object(tempfile, "gettempdir", return_value=directory):
+                result = _overlay_power_tables(
+                    AITER_CONFIGS, base, [overlay], "tuned_fmoe", "AITER_CONFIG_FMOE"
+                )
+            actual = pd.read_csv(result, dtype={"_tag": str}).fillna({"_tag": ""})
+            self.assertEqual(
+                sorted(zip(actual._tag, actual.kernelName1)),
+                [("", "untagged"), ("01", "old"), ("1", "other")],
+            )
 
     def test_dedicated_serving_tables_reject_boolean_aliases_in_both_orders(self):
         import tempfile
@@ -167,7 +302,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 for order in ((first, second), (second, first)):
                     with self.subTest(table=table, first=order[0].name):
                         with self.assertRaisesRegex(
-                            RuntimeError, "Equivalent boolean and numeric MoE flags"
+                            RuntimeError, "Equivalent MoE shape keys"
                         ):
                             AITER_CONFIGS.update_config_files(
                                 os.pathsep.join(map(str, order)),

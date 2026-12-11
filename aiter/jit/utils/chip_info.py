@@ -281,6 +281,31 @@ def gfx_from_cu_num(cu_num) -> str:
         return "gfx942"
 
 
+def ensure_gfx_column(df, *, legacy_gfx=None):
+    """Guarantee a usable `gfx` column, migrating legacy cu_num-only CSVs."""
+    if "gfx" not in df.columns:
+        df = df.copy()
+        df["gfx"] = (
+            legacy_gfx if legacy_gfx is not None else df["cu_num"].map(gfx_from_cu_num)
+        )
+        return df
+    # Backfill placeholder/missing gfx (e.g. 0 filled when merging a config
+    # that lacks the column against ones that have it).
+    gfx = df["gfx"]
+    bad = gfx.isna() | gfx.astype(str).str.strip().isin(["0", "0.0", "", "nan", "None"])
+    if bad.any():
+        df = df.copy()
+        df["gfx"] = gfx.astype(object).where(
+            ~bad,
+            (
+                legacy_gfx
+                if legacy_gfx is not None
+                else df.loc[bad, "cu_num"].map(gfx_from_cu_num)
+            ),
+        )
+    return df
+
+
 @functools.lru_cache(maxsize=1)
 def get_gfx_list() -> list[str]:
 

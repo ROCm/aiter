@@ -203,6 +203,20 @@ def _load_grouped_config_rows():
             continue
         with open(path, newline="") as f:
             rows.extend(csv.DictReader(f))
+    if rows and os.environ.get("AITER_CONFIG_GROUPED_FMOE"):
+        # An explicit path list preserves file order and supports wildcard
+        # fields. Reject ambiguous flag aliases without rewriting those CSVs.
+        import pandas as pd
+
+        from aiter.jit.core import AITER_CONFIGS
+
+        AITER_CONFIGS._raise_on_duplicate_shapes(
+            pd.DataFrame(rows).fillna(""),
+            [],
+            "tuned_grouped_fmoe",
+            "AITER_CONFIG_GROUPED_FMOE",
+            aliases_only=True,
+        )
     _GROUPED_CONFIG_CACHE[cfg_path] = rows
     return rows
 

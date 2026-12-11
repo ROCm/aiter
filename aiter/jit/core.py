@@ -22,7 +22,13 @@ from packaging.version import Version, parse
 this_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, f"{this_dir}/utils/")
 from build_targets import base_gfx_arch
-from chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
+from chip_info import (
+    _detect_native,
+    ensure_gfx_column,
+    get_gfx,
+    get_gfx_list,
+    get_gfx_runtime,
+)
 from cpp_extension import _jit_compile, executable_path, get_hip_version
 from file_baton import FileBaton
 from jit_cache import (
@@ -327,6 +333,22 @@ def normalize_fmoe_flags(frame):
     return frame.assign(**columns) if columns else frame
 
 
+_FMOE_TABLES = {
+    "tuned_fmoe",
+    "tuned_grouped_fmoe",
+    "tuned_swiglu_limit_fmoe",
+    "tuned_stage2_fp8_fmoe",
+}
+
+
+def fmoe_shape_keys(frame, family):
+    if family not in _FMOE_TABLES:
+        return frame
+    if family != "tuned_grouped_fmoe" and "cu_num" in frame:
+        frame = ensure_gfx_column(frame)
+    return normalize_fmoe_flags(frame)
+
+
 def _runtime_power_selection() -> bool:
     """True when a running ``import aiter`` asked for power tables (AITER_SELECT).
 
@@ -608,7 +630,13 @@ class AITER_CONFIG:
         )
 
     def _raise_on_duplicate_shapes(
-        self, merge_df, source_pairs, merge_name: str, env_name: str | None = None
+        self,
+        merge_df,
+        source_pairs,
+        merge_name: str,
+        env_name: str | None = None,
+        *,
+        aliases_only=False,
     ):
         """Reject duplicate shapes in `merge_df`, keyed on the columns of the
         family's *untuned* CSV. On collision, rewrite each source file keeping
@@ -632,19 +660,16 @@ class AITER_CONFIG:
             return
 
         def as_numbers(column):
+            if column.name == "_tag":
+                return column
             values = pd.to_numeric(column, errors="coerce")
             written = column.astype(str).str.strip() != ""
             return values if values[written].notna().all() else column
 
         # Numeric columns compare as numbers, so 256 and 256.0 are one shape.
         numeric_keys = merge_df.apply(as_numbers)
-        moe_table = merge_name in (
-            "tuned_fmoe",
-            "tuned_grouped_fmoe",
-            "tuned_swiglu_limit_fmoe",
-            "tuned_stage2_fp8_fmoe",
-        )
-        comparable = normalize_fmoe_flags(numeric_keys) if moe_table else numeric_keys
+        moe_table = merge_name in _FMOE_TABLES
+        comparable = fmoe_shape_keys(numeric_keys, merge_name)
         duplicated_mask = comparable.duplicated(subset=dedup_keys, keep=False)
         if not duplicated_mask.any():
             return
@@ -669,10 +694,13 @@ class AITER_CONFIG:
             if comparable.loc[previous_keys.index].duplicated(subset=dedup_keys).any():
                 raise RuntimeError(
                     dup_header
-                    + "Equivalent boolean and numeric MoE flags collide. Resolve the source rows manually.\n"
+                    + "Equivalent MoE shape keys collide (flag or architecture aliases). Resolve the source rows manually.\n"
                     + env_hint
                     + f"Duplicate rows:\n{dup_rows.to_string(index=False)}"
                 )
+        if aliases_only:
+            return
+
         # A latency table has no ``select`` column, and power_merge_conflict
         # would return None. Skip the import in that case. setup.py loads this
         # module as ``jit.core`` before the aiter package exists; importing
