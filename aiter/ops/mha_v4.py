@@ -1092,9 +1092,9 @@ def _mha_v4_fwd_launch(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1111,9 +1111,9 @@ def _mha_v4_fwd_launch(
         q,
         k,
         v,
-        q_descale,
-        k_descale,
-        v_descale,
+        q if q_descale is None else q_descale,
+        k if k_descale is None else k_descale,
+        v if v_descale is None else v_descale,
         out,
         q_format,
         k_format,
@@ -1133,9 +1133,9 @@ def _mha_v4_fwd_launch_fake(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1219,9 +1219,9 @@ def _mha_v4_fwd_sparse_launch(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1242,9 +1242,9 @@ def _mha_v4_fwd_sparse_launch(
         q,
         k,
         v,
-        q_descale,
-        k_descale,
-        v_descale,
+        q if q_descale is None else q_descale,
+        k if k_descale is None else k_descale,
+        v if v_descale is None else v_descale,
         out,
         q_format,
         k_format,
@@ -1268,9 +1268,9 @@ def _mha_v4_fwd_sparse_launch_fake(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1476,9 +1476,9 @@ def _mha_v4_fwd_sol_launch(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1511,9 +1511,9 @@ def _mha_v4_fwd_sol_launch(
         q,
         k,
         v,
-        q_descale,
-        k_descale,
-        v_descale,
+        q if q_descale is None else q_descale,
+        k if k_descale is None else k_descale,
+        v if v_descale is None else v_descale,
         out,
         q_format,
         k_format,
@@ -1549,9 +1549,9 @@ def _mha_v4_fwd_sol_launch_fake(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_descale: Tensor,
-    k_descale: Tensor,
-    v_descale: Tensor,
+    q_descale: Optional[Tensor],  # noqa: UP045
+    k_descale: Optional[Tensor],  # noqa: UP045
+    v_descale: Optional[Tensor],  # noqa: UP045
     out: Tensor,
     q_format: int,
     k_format: int,
@@ -1645,7 +1645,7 @@ def _check_lse_capable(q_format: AttentionFormat, v_format: AttentionFormat) -> 
 # carries the load, but only these objects were rebuilt with it; the rest would silently attend
 # over the full padded key length, so they are rejected rather than left to return a wrong answer.
 # (FP8, FP8) covers both the fp8 and mxfp8 objects, which differ only by scale mode.
-_VARLEN_CAPABLE_QV = frozenset(
+_KEY_LENGTHS_CAPABLE_QV = frozenset(
     {
         (AttentionFormat.BF16, AttentionFormat.BF16),
         (AttentionFormat.BF16, AttentionFormat.FP8_E4M3),
@@ -1661,25 +1661,27 @@ _VARLEN_CAPABLE_QV = frozenset(
 )
 
 
-def _varlen_capable(q_format: AttentionFormat, v_format: AttentionFormat) -> bool:
+def _key_lengths_capable(q_format: AttentionFormat, v_format: AttentionFormat) -> bool:
     """Whether the dense row for these operands takes per-batch key lengths.
 
     Asks the live GPU, as the launcher dispatches on it, not get_gfx(), which follows GPU_ARCHS.
     """
     return (
         arch_info.get_arch() in ("gfx942", "gfx950")
-        and (q_format, v_format) in _VARLEN_CAPABLE_QV
+        and (q_format, v_format) in _KEY_LENGTHS_CAPABLE_QV
     )
 
 
-def _check_varlen_capable(q_format: AttentionFormat, v_format: AttentionFormat) -> None:
+def _check_key_lengths_capable(
+    q_format: AttentionFormat, v_format: AttentionFormat
+) -> None:
     """Reject per-batch key lengths on rows whose code object ignores them."""
     arch = get_gfx()
     if arch not in ("gfx942", "gfx950"):
         raise NotImplementedError(
             f"MHA v4 per-batch key lengths are not implemented on {arch} yet"
         )
-    if not _varlen_capable(q_format, v_format):
+    if not _key_lengths_capable(q_format, v_format):
         raise NotImplementedError(
             f"MHA v4 per-batch key lengths are not implemented for "
             f"Q={q_format.name} V={v_format.name} yet"
@@ -1970,7 +1972,7 @@ def mha_v4_packed(
             raise NotImplementedError(
                 "sorted-sparse MHA v4 does not accept per-batch key lengths yet"
             )
-        _check_varlen_capable(q_format, v_format)
+        _check_key_lengths_capable(q_format, v_format)
         if seqlens_k.dtype != torch.int32 or seqlens_k.device != q.device:
             raise ValueError(
                 "seqlens_k must be an int32 tensor on the same device as Q"
@@ -1993,13 +1995,15 @@ def mha_v4_packed(
     if lse is None or not return_lse:
         lse = _empty_lse(q, return_lse)
 
+    # A BF16 operand is its own (unread) descale. Passed twice, a compiled caller's fused
+    # producer of that operand would be materialised once per argument.
     launch_args = (
         q,
         k,
         v,
-        q_descale,
-        k_descale,
-        v_descale,
+        None if q_descale is q else q_descale,
+        None if k_descale is k else k_descale,
+        None if v_descale is v else v_descale,
         out,
         int(q_format),
         int(k_format),
@@ -2332,24 +2336,13 @@ def mha_v4_kv_splits(
         most = min(
             _MHA_V4_MAX_AUTO_KV_SPLITS, key_length // _MHA_V4_MIN_KV_SPLIT_TOKENS
         )
-        merge = _MHA_V4_MERGE_KEYS_PER_ROW * batch * query_length * query_heads
-        if q_format in _MHA_V4_MERGE_8BIT_QK_FORMATS:
-            merge *= _MHA_V4_MERGE_SCALE_8BIT_QK
-        if batch > 1:
-            merge *= _MHA_V4_MERGE_SCALE_BATCHED
+        merge = _kv_split_merge(batch, query_length, query_heads, q_format)
         best, best_cost = 1, None
         # A plain loop: Dynamo cannot trace min() with a key function under fullgraph.
         for n in range(1, max(most, 1) + 1):
             if key_length % n and not (ragged and batch == 1):
                 continue
-            rounds, tail = divmod(work_groups * n, cus)
-            if tail:
-                rounds += (
-                    _MHA_V4_PARTIAL_ROUND_FLOOR
-                    + (1 - _MHA_V4_PARTIAL_ROUND_FLOOR) * tail / cus
-                )
-            longest = key_length - (n - 1) * (key_length // n)
-            cost = rounds * longest + (merge * n if n > 1 else 0.0)
+            cost = _kv_split_cost(work_groups, n, key_length, cus, merge)
             if best_cost is None or cost < best_cost:
                 best, best_cost = n, cost
         return best
@@ -2367,6 +2360,99 @@ def mha_v4_kv_splits(
     return 1
 
 
+def _kv_split_merge(
+    batch: int, query_length: int, query_heads: int, q_format: AttentionFormat
+) -> float:
+    """The merge of one split, in keys of a work-group's KV loop."""
+    merge = _MHA_V4_MERGE_KEYS_PER_ROW * batch * query_length * query_heads
+    if q_format in _MHA_V4_MERGE_8BIT_QK_FORMATS:
+        merge *= _MHA_V4_MERGE_SCALE_8BIT_QK
+    if batch > 1:
+        merge *= _MHA_V4_MERGE_SCALE_BATCHED
+    return merge
+
+
+def _kv_split_cost(
+    work_groups: int, splits: int, key_length: int, cus: int, merge: float
+) -> float:
+    """Modelled time of a grid whose keys are split into `splits` ranges: rounds (the last one at
+    _MHA_V4_PARTIAL_ROUND_FLOOR plus its fill) times the keys of the longest range, plus the merge.
+    """
+    rounds, tail = divmod(work_groups * splits, cus)
+    if tail:
+        rounds += (
+            _MHA_V4_PARTIAL_ROUND_FLOOR + (1 - _MHA_V4_PARTIAL_ROUND_FLOOR) * tail / cus
+        )
+    longest = key_length - (splits - 1) * (key_length // splits)
+    return rounds * longest + (merge * splits if splits > 1 else 0.0)
+
+
+def _lone_tail_kv_splits(
+    batch: int,
+    query_length: int,
+    query_heads: int,
+    key_length: int,
+    device: Optional[torch.device],  # noqa: UP045
+    ragged: bool,
+    q_format: AttentionFormat,
+) -> int:
+    """Key ranges for a last, partial query tile run apart under kv_splits="auto", or 1.
+
+    When the whole 256-row tiles cover at least one round of the CUs, the partial tile adds a round of
+    its own: a few work-groups walk every key while the rest of the GPU idles ([1, 65664, 3] on
+    256 CUs: 768 work-groups, then 3). Splitting every tile shrinks that round only in
+    proportion. Running the whole tiles in one launch and the tail rows in a second, their keys
+    in ranges that fill the GPU, removes it. Taken where the model gives that less time than
+    mha_v4_kv_splits() for the whole grid; batch 1 only, where the tail rows are a view.
+    """
+    tail_rows = query_length % _MHA_V4_Q_TILE
+    whole = query_heads * (query_length // _MHA_V4_Q_TILE)
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    if batch != 1 or not tail_rows or whole < cus:
+        return 1
+    kwargs = {"ragged": ragged, "q_format": q_format}
+    ranges = mha_v4_kv_splits(1, tail_rows, query_heads, key_length, device, **kwargs)
+    if ranges == 1:
+        return 1
+    splits = mha_v4_kv_splits(
+        1, query_length, query_heads, key_length, device, **kwargs
+    )
+    split_cost = _kv_split_cost(
+        whole + query_heads,
+        splits,
+        key_length,
+        cus,
+        _kv_split_merge(1, query_length, query_heads, q_format),
+    )
+    tail_cost = _kv_split_cost(whole, 1, key_length, cus, 0.0) + _kv_split_cost(
+        query_heads,
+        ranges,
+        key_length,
+        cus,
+        _kv_split_merge(1, tail_rows, query_heads, q_format),
+    )
+    return ranges if tail_cost < split_cost else 1
+
+
+def _auto_kv_splits(
+    q: Tensor,
+    k: Tensor,
+    q_format: AttentionFormat,
+    v_format: AttentionFormat,
+    return_lse: bool,
+) -> int:
+    """The count kv_splits="auto" takes: mha_v4_kv_splits()'s, or -n to run a lone tail tile
+    apart over n key ranges (not with an LSE, whose rows a second launch cannot write in place).
+    """
+    shape = (q.shape[0], q.shape[1], q.shape[2], k.shape[1], q.device)
+    ragged = _key_lengths_capable(q_format, v_format)
+    if not return_lse:
+        ranges = _lone_tail_kv_splits(*shape, ragged, q_format)
+        if ranges > 1:
+            return -ranges
+    return mha_v4_kv_splits(*shape, ragged=ragged, q_format=q_format)
+
+
 def _resolve_kv_splits(
     kv_splits: Union[int, str],  # noqa: UP007
     recipe: _RawRecipePlan,
@@ -2376,7 +2462,8 @@ def _resolve_kv_splits(
     q: Tensor,
     k: Tensor,
     sparse: bool,
-    varlen: bool,
+    key_lengths: bool,
+    return_lse: bool,
 ) -> int:
     capable = recipe.kind in _KV_SPLIT_RECIPES and (
         recipe.kind != _RawRecipeKind.FP8 or _is_fp8_format(v_format)
@@ -2387,21 +2474,13 @@ def _resolve_kv_splits(
         if (
             not capable
             or sparse
-            or varlen
+            or key_lengths
             or _lse_unsupported(q_format, v_format) is not None
         ):
             return 1
         if torch.compiler.is_compiling():
             return _KV_SPLITS_AT_LAUNCH
-        return mha_v4_kv_splits(
-            q.shape[0],
-            q.shape[1],
-            q.shape[2],
-            k.shape[1],
-            q.device,
-            ragged=_varlen_capable(q_format, v_format),
-            q_format=q_format,
-        )
+        return _auto_kv_splits(q, k, q_format, v_format, return_lse)
     if isinstance(kv_splits, bool) or not isinstance(kv_splits, int) or kv_splits < 1:
         raise ValueError(
             f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
@@ -2410,7 +2489,7 @@ def _resolve_kv_splits(
         return 1
     if sparse:
         raise NotImplementedError("kv_splits does not combine with block_mask yet")
-    if varlen:
+    if key_lengths:
         raise NotImplementedError("kv_splits does not combine with seqlens_k yet")
     if not capable:
         raise NotImplementedError(
@@ -2438,7 +2517,7 @@ def _resolve_kv_splits(
             f"kv_splits={kv_splits} must leave every key range at least one {kv_tile}-key "
             f"tile: at most {most} for key length {k.shape[1]}"
         )
-    if not _varlen_capable(q_format, v_format) and k.shape[1] % kv_splits:
+    if not _key_lengths_capable(q_format, v_format) and k.shape[1] % kv_splits:
         raise ValueError(
             f"kv_splits={kv_splits} must divide the key length {k.shape[1]} for "
             f"Q={q_format.name} V={v_format.name}, whose dense row takes no per-batch key "
@@ -2509,17 +2588,33 @@ def _split_kv_launch(
     """Attention over `splits` key ranges run as extra batches of one launch, merged by their LSE.
 
     A None descale is a BF16 operand, which is its own (unread) descale and follows the fold.
+    A negative count -n runs the whole query tiles unsplit and the tail rows over n ranges.
     """
     if splits == _KV_SPLITS_AT_LAUNCH:
-        splits = mha_v4_kv_splits(
-            q.shape[0],
-            q.shape[1],
-            q.shape[2],
-            k.shape[1],
-            q.device,
-            ragged=_varlen_capable(q_format, v_format),
-            q_format=q_format,
-        )
+        splits = _auto_kv_splits(q, k, q_format, v_format, lse is not None)
+    if splits < 0:
+        whole = q.shape[1] // _MHA_V4_Q_TILE * _MHA_V4_Q_TILE
+        for rows, count in ((slice(None, whole), 1), (slice(whole, None), -splits)):
+            _split_kv_launch(
+                q[:, rows],
+                k,
+                v,
+                q_descale,
+                k_descale,
+                v_descale,
+                q_format,
+                k_format,
+                v_format,
+                q_scale_mode,
+                k_scale_mode,
+                v_scale_mode,
+                softmax_scale,
+                v_pack,
+                count,
+                out[:, rows],
+                None,
+            )
+        return
     if splits == 1:
         mha_v4_packed(
             q,
@@ -2905,7 +3000,10 @@ def mha_v4(
     ``kv_splits`` splits the keys into that many ranges, run as extra batches of one launch
     and merged by their LSE, for grids too small to fill the GPU: a short sequence with few
     heads. ``"auto"`` picks the count with mha_v4_kv_splits() and falls back to 1 wherever
-    splitting is unsupported. Operands are quantized once, before the split, so per-tensor
+    splitting is unsupported. At batch 1 without ``return_lse``, where the whole 256-row query
+    tiles cover at least one round of the CUs and a last partial tile would run a round alone, it may
+    instead, where the cost model prefers it, run the whole tiles unsplit and only the tail rows
+    over key ranges, in a second launch. Operands are quantized once, before the split, so per-tensor
     scales stay global. For BF16, BF16/FP8, INT8/FP8 and FP8/FP8 operands whose dense row
     exports the LSE (every row on gfx942 and gfx950), without ``block_mask`` or ``seqlens_k``.
     The ranges are
@@ -2973,7 +3071,7 @@ def mha_v4(
             raise NotImplementedError(
                 "sorted-sparse MHA v4 does not accept per-batch key lengths yet"
             )
-        _check_varlen_capable(q_format, v_format)
+        _check_key_lengths_capable(q_format, v_format)
     out_given = out is not None
     out = _validate_mha_v4_raw_inputs(q, k, v, out, "mha_v4")
     sparse = block_mask is not None
@@ -3005,6 +3103,7 @@ def mha_v4(
         k,
         sparse,
         seqlens_k is not None,
+        return_lse,
     )
 
     # Every quantized K path fuses the subtraction into its rotation kernel, except INT8, whose
