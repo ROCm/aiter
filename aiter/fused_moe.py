@@ -4066,7 +4066,13 @@ def get_2stage_cfgs(
                 )
             if gate_mode != GateMode.SEPARATED or gate_up_interleave is True:
                 raise ValueError("SiTUv2 MXFP4 requires separated preshuffled weights")
-        if is_shuffled and "pertokenMXfp4Fp8_g1u1_novs_situv2" not in kn1:
+        # The Inkling EMSORT stack kernel reads the separated a16w4 preshuffle
+        # (shuffle_weight_a16w4 / shuffle_scale_a16w4 with gate_up=False).
+        if (
+            is_shuffled
+            and "pertokenMXfp4Fp8_g1u1_novs_situv2" not in kn1
+            and "emsort_vs_situv2_16x256_stk" not in kn1
+        ):
             cfg = None
             logger.warning(
                 "[fused_moe] discarding 1-stage SiTUv2 ASM config for preshuffled "

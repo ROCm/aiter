@@ -442,18 +442,26 @@ def test_fmoe(
 
     # # ######################## stage 1 start ###########
     stage1_ref_dtype = dtype
-    # a16w4 Swiglu tuned onto an asm FLAT 1-stage kernel (SwiGLU OAI, gfx950):
-    # the kernel quantizes X and the fp32 SwiGLU output to MXFP4 in-kernel, so
-    # the reference must quantize both too.
+    # a16w4 Swiglu or SiTUv2 tuned onto an asm FLAT/EMSORT 1-stage kernel
+    # (gfx950): the kernel quantizes X and the fp32 activation output to MXFP4
+    # in-kernel, so the reference must quantize both too.
     asm_flat_mxfp4 = False
     if (
-        actType == aiter.ActivationType.Swiglu
-        and (qType, AQDType, WQDType) == _PER1X32_BF16_FP4
+        (qType, AQDType, WQDType) == _PER1X32_BF16_FP4
         and GateMode(gateMode) == GateMode.SEPARATED
-        and _runtime_swiglu_mxfp4_q_dtype_a(
-            token, actType, gateMode, qType, AQDType, WQDType
+        and (
+            (
+                actType == aiter.ActivationType.Swiglu
+                and _runtime_swiglu_mxfp4_q_dtype_a(
+                    token, actType, gateMode, qType, AQDType, WQDType
+                )
+                == dtypes.bf16
+            )
+            or (
+                actType == aiter.ActivationType.Situv2
+                and _runtime_situv2_mxfp4_q_dtype_a(qType, WQDType) == dtypes.bf16
+            )
         )
-        == dtypes.bf16
     ):
         metadata = get_2stage_cfgs(
             get_padded_M(token),
@@ -479,6 +487,11 @@ def test_fmoe(
             opus_weights_shuffled=getattr(w1_qt_aiter, "is_shuffled", False)
             and getattr(w2_qt_aiter, "is_shuffled", False),
             gate_up_interleave=getattr(w1_qt_aiter, "gate_up_interleave", None),
+            **(
+                {"situ_beta": beta, "situ_linear_beta": linear_beta}
+                if actType == aiter.ActivationType.Situv2
+                else {}
+            ),
         )
         asm_flat_mxfp4 = bool(metadata.run_1stage and metadata.flat)
         if asm_flat_mxfp4:
@@ -1547,7 +1560,12 @@ def _iter_legacy_cases():
             bf16_fp4_acts = [
                 act_type
                 for act_type in args.act
-                if act_type in (aiter.ActivationType.Swiglu, aiter.ActivationType.Relu2)
+                if act_type
+                in (
+                    aiter.ActivationType.Swiglu,
+                    aiter.ActivationType.Relu2,
+                    aiter.ActivationType.Situv2,
+                )
             ] or [aiter.ActivationType.Swiglu]
             for hidden_pad, intermediate_pad in args.hidden_intermediate_pad or [
                 (192, 128)
@@ -1569,6 +1587,7 @@ def _iter_legacy_cases():
                             intermediate_pad=intermediate_pad,
                             disable_stage1_bias=not stage1_bias,
                             disable_stage2_bias=not stage2_bias,
+                            **_situv2_beta_kwargs(act_type),
                         ), extras
         elif triple == _PER1X32_FP8_FP4:
             for hidden_pad, intermediate_pad in args.hidden_intermediate_pad or [
