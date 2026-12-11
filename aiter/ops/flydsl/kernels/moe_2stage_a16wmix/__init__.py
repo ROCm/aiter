@@ -180,8 +180,13 @@ def flydsl_a16w4_gemm1(
     shared_tile_k=None,
     shared_k_wave=None,
     fused_shared_w1_scale=None,
+    gate_only=False,
 ):
     """a16w4/a16wi4/a16w16 fused stage1: gate+up GEMM + SiLU -> bf16 intermediate.
+
+    ``gate_only=True`` with ``act="relu2"``: W1 is ``[E, D_INTER, D_HIDDEN]`` (no up
+    projection, same N-major preshuffle: ``shuffle_weight_a16w4(w1, 16, False)`` /
+    ``shuffle_scale_a16w4(s, E, False)``) and the epilogue is ``relu(gate)^2``.
 
     ``w_dtype="fp4"`` (default): W1 mxfp4, ``w1_scale_u8`` = shuffled e8m0. ``"int4"``:
     W1 packed signed int4 (``pack_int8_to_packed_int4(shuffle_weight(w, (16,16)))``),
@@ -218,9 +223,16 @@ def flydsl_a16w4_gemm1(
     """
     if k_batch != 1:
         raise NotImplementedError(f"a16w4 gemm1 only supports k_batch=1, got {k_batch}")
-    if gate_mode != "separated":
+    if gate_mode not in ("separated", "gate_only"):
         raise NotImplementedError(
-            f"a16w4 gemm1 only supports gate_mode='separated', got {gate_mode!r}"
+            "a16w4 gemm1 only supports gate_mode='separated' or 'gate_only', "
+            f"got {gate_mode!r}"
+        )
+    gate_only = bool(gate_only) or gate_mode == "gate_only"
+    if gate_only != (act == "relu2"):
+        raise ValueError(
+            "the gate-only a16w4 gemm1 is act='relu2' (and relu2 is gate-only); "
+            f"got gate_only={gate_only}, act={act!r}"
         )
     if act == "silu_clamped" and not float(swiglu_limit) > 0.0:
         raise ValueError("silu_clamped requires swiglu_limit > 0")
@@ -239,9 +251,11 @@ def flydsl_a16w4_gemm1(
         raise NotImplementedError(
             f"a16w4 gemm1 requires D_HIDDEN (K) % {TILE_K} == 0, got H={D_HIDDEN}"
         )
-    if (2 * D_INTER) % 256 != 0:
+    _w1_rows = D_INTER if gate_only else 2 * D_INTER
+    if _w1_rows % 256 != 0:
         raise NotImplementedError(
-            f"a16w4 gemm1 requires 2*D_INTER % 256 == 0, got D_INTER={D_INTER}"
+            f"a16w4 gemm1 requires the W1 rows ({_w1_rows}) % 256 == 0, "
+            f"got D_INTER={D_INTER}, gate_only={gate_only}"
         )
     if D_INTER % TILE_N != 0:
         raise NotImplementedError(
@@ -257,6 +271,8 @@ def flydsl_a16w4_gemm1(
             raise ValueError(
                 "fused_shared_w1 and shared_inter_bf16 must be given together"
             )
+        if gate_only:
+            raise NotImplementedError("the gate-only stage 1 has no shared expert")
         w_entries, sh_wd = _shared_weight_args(
             "fused_shared_w1",
             fused_shared_w1,
@@ -300,6 +316,9 @@ def flydsl_a16w4_gemm1(
             shared_k_wave=shared_k_wave,
             shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
         ),
+        # Only passed when set: keeps the functools.cache key of the gated
+        # kernels unchanged.
+        **({"gate_only": True} if gate_only else {}),
     )
     max_m_blocks = int(sorted_expert_ids.numel())
     grid = gemm1_a16w4_grid(
@@ -390,6 +409,9 @@ def flydsl_a16w4_gemm2(
     """a16w4/a16wi4/a16w16 fused stage2 (down-proj). Consumes the bf16 [sorted_size,
     D_INTER] intermediate; scatters routing-weighted bf16 into ``flat_out``.
 
+    ``sorted_weights=None`` (``epilog="reduce"`` only) writes the unweighted
+    per-route rows ``flat_out[token * topk + slot]``; the sort's weights are not read.
+
     Tile config: ``tile_m/n/k`` -> BM/TILE_N/TILE_K, ``waves_per_eu`` ->
     rocdl.waves_per_eu, ``b_nt`` -> W-load cache modifier, ``xcd_swizzle`` -> XCD/HBM
     grid remap. ``k_batch`` for parity (must be 1). ``b_nt`` is the W-load cache
@@ -408,6 +430,12 @@ def flydsl_a16w4_gemm2(
     """
     if k_batch != 1:
         raise NotImplementedError(f"a16w4 gemm2 only supports k_batch=1, got {k_batch}")
+    _weighted = sorted_weights is not None
+    if not _weighted and epilog != "reduce":
+        raise NotImplementedError(
+            "a16w4 gemm2 without sorted_weights (unweighted per-route rows) needs "
+            f"epilog='reduce', got {epilog!r}"
+        )
 
     BM = tile_m
     TILE_N = tile_n
@@ -481,6 +509,8 @@ def flydsl_a16w4_gemm2(
             shared_tile_k=shared_tile_k,
             shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
         ),
+        # Only passed when unweighted: keeps the weighted kernels' cache key.
+        **({} if _weighted else {"reduce_weighted": False}),
     )
     grid = gemm2_a16w4_grid(
         BM,
@@ -508,7 +538,8 @@ def flydsl_a16w4_gemm2(
         sorted_expert_ids.data_ptr(),
         cumsum_tensor.data_ptr(),
         sorted_token_ids.data_ptr(),
-        sorted_weights.data_ptr(),
+        # Unweighted reduce never reads the weights; any valid pointer stands in.
+        (sorted_weights if _weighted else sorted_token_ids).data_ptr(),
         int(M_logical),
         int(max_m_blocks),
         int(grid),

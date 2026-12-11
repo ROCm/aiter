@@ -1860,7 +1860,19 @@ def _flydsl_moe_stage1_impl(
 
     token_num = a.shape[0]
     E = w1.shape[0]
-    inter_dim = w1.shape[1] // 2
+    # Gate-only (relu2, GateMode.GATE_ONLY): W1 is [E, inter_dim, model_dim], no up half.
+    _gate_only = gate_mode == "gate_only"
+    if _gate_only != (act == "relu2"):
+        raise ValueError(
+            "gate_mode='gate_only' is the relu2 stage 1 (and relu2 is gate-only): "
+            f"got gate_mode={gate_mode!r}, act={act!r}"
+        )
+    if _gate_only and not (a_dtype == "bf16" and b_dtype == "fp4"):
+        raise NotImplementedError(
+            "the gate-only relu2 stage 1 runs on the a16w4 (bf16 x mxfp4) kernel only, "
+            f"got a_dtype={a_dtype} b_dtype={b_dtype}"
+        )
+    inter_dim = w1.shape[1] if _gate_only else w1.shape[1] // 2
     model_dim = a.shape[1]
 
     if a_dtype == "fp4":
@@ -1946,6 +1958,7 @@ def _flydsl_moe_stage1_impl(
             fused_shared_w1=fused_shared_w1,
             fused_shared_w1_scale=fused_shared_w1_scale,
             shared_inter_bf16=shared_inter_bf16,
+            gate_only=_gate_only,
             **_a16w4_shared_tile(shared_tile, 1),
         )
         return inter_sorted
@@ -2525,7 +2538,18 @@ def _flydsl_moe_stage2_impl(
         model_dim = w2.shape[1]
         inter_dim = inter_states.shape[1]
         assert out is not None, "a16w4 stage2 requires a caller-provided output buffer"
-        M_logical = int(out.shape[0])
+        if return_per_slot:
+            # `out` holds the per-route rows, [token_num, topk, model_dim] or
+            # [token_num * topk, model_dim]; row token * topk + slot.
+            if out.numel() % (int(topk) * model_dim):
+                raise ValueError(
+                    "return_per_slot needs an out of token_num * topk * model_dim "
+                    f"elements, got {tuple(out.shape)} for topk={topk}, "
+                    f"model_dim={model_dim}"
+                )
+            M_logical = out.numel() // (int(topk) * model_dim)
+        else:
+            M_logical = int(out.shape[0])
         max_sorted = int(inter_states.shape[0])
 
         g2_tile_n = tile_n
@@ -2535,18 +2559,28 @@ def _flydsl_moe_stage2_impl(
         if inter_dim % g2_tile_k != 0:
             g2_tile_k = 128 if inter_dim % 128 == 0 else 64
 
-        _sw = (
-            sorted_weights
-            if sorted_weights is not None
-            else torch.empty(
-                sorted_token_ids.shape,
-                dtype=torch.float32,
-                device=inter_states.device,
-            )
-        )
         _epilog = "atomic"
         gemm2_out = out
-        if mode == "reduce" and b_dtype != "bf16":
+        if return_per_slot:
+            # Per-route rows straight from the reduce epilogue (no moe_reduce);
+            # sorted_weights=None leaves them unweighted (the kernel reads no weight).
+            if b_dtype == "bf16":
+                raise NotImplementedError("a16w16 stage 2 has no reduce epilogue")
+            if _shared:
+                raise NotImplementedError("return_per_slot has no shared expert")
+            _epilog = "reduce"
+            _sw = sorted_weights
+        else:
+            _sw = (
+                sorted_weights
+                if sorted_weights is not None
+                else torch.empty(
+                    sorted_token_ids.shape,
+                    dtype=torch.float32,
+                    device=inter_states.device,
+                )
+            )
+        if not return_per_slot and mode == "reduce" and b_dtype != "bf16":
             _epilog = "reduce"
             gemm2_out = torch.empty(
                 (M_logical * int(topk), model_dim),
@@ -2588,7 +2622,7 @@ def _flydsl_moe_stage2_impl(
             fused_shared_w2_scale=fused_shared_w2_scale,
             **_a16w4_shared_tile(shared_tile, 2),
         )
-        if _epilog == "reduce":
+        if _epilog == "reduce" and not return_per_slot:
             _run_moe_reduction(
                 gemm2_out,
                 out,

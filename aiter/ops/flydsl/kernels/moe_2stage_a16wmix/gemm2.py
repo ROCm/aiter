@@ -167,6 +167,7 @@ def _reduce_bf16_epilog(
     N_OUT,
     BN,
     TOPK,
+    weighted=True,
 ):
     """Unique-row store into [token*topk+slot, N] for a follow-up moe_reduce.
 
@@ -175,6 +176,10 @@ def _reduce_bf16_epilog(
     (MLane=8, NLane=32), and buffer-stores — no atomics. Invalid/padded rows
     are skipped; every valid (token, slot) is unique so a later topk sum is
     race-free.
+
+    ``weighted=False`` stores the raw per-route GEMM rows (no routing weight; the
+    sorted weights are not read), for a consumer that applies its own per-route
+    scaling (e.g. a per-expert norm before the weighted sum).
     """
     _kMChunks = BM // 16
     M_REPS = BM // 8
@@ -215,17 +220,29 @@ def _reduce_bf16_epilog(
 
     for i in range_constexpr(_kMChunks):
         row_base = fx.Int32(i * 16) + lane_div_16 * fx.Int32(4)
-        w0 = load_scalar(load_f32, sweights, m_row + row_base, fx.Float32)
-        w1 = load_scalar(load_f32, sweights, m_row + row_base + fx.Int32(1), fx.Float32)
-        w2 = load_scalar(load_f32, sweights, m_row + row_base + fx.Int32(2), fx.Float32)
-        w3 = load_scalar(load_f32, sweights, m_row + row_base + fx.Int32(3), fx.Float32)
+        if const_expr(weighted):
+            w0 = load_scalar(load_f32, sweights, m_row + row_base, fx.Float32)
+            w1 = load_scalar(
+                load_f32, sweights, m_row + row_base + fx.Int32(1), fx.Float32
+            )
+            w2 = load_scalar(
+                load_f32, sweights, m_row + row_base + fx.Int32(2), fx.Float32
+            )
+            w3 = load_scalar(
+                load_f32, sweights, m_row + row_base + fx.Int32(3), fx.Float32
+            )
         for J in range_constexpr(num_acc_n):
             col = wave * fx.Int32(_n_per_wave) + fx.Int32(J * 16) + lane_mod_16
             vec = Vec(accm[i][J])
-            bf4 = Vec.from_elements(
-                [vec[0] * w0, vec[1] * w1, vec[2] * w2, vec[3] * w3],
-                fx.Float32,
-            ).to(fx.BFloat16)
+            if const_expr(weighted):
+                bf4 = Vec.from_elements(
+                    [vec[0] * w0, vec[1] * w1, vec[2] * w2, vec[3] * w3],
+                    fx.Float32,
+                ).to(fx.BFloat16)
+            else:
+                bf4 = Vec.from_elements(
+                    [fx.Float32(vec[v]) for v in range_constexpr(4)], fx.Float32
+                ).to(fx.BFloat16)
             for v in range_constexpr(4):
                 idx = (row_base + fx.Int32(v)) * fx.Int32(BN) + col
                 lds_bf16[idx] = bf4[v]
@@ -286,6 +303,7 @@ def _gemm2_body_a16w4(
     topk=1,
     dense=False,
     a_rows=None,
+    reduce_weighted=True,
 ):
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
@@ -433,6 +451,7 @@ def _gemm2_body_a16w4(
             N_OUT,
             TILE_N,
             topk,
+            reduce_weighted,
         )
     else:
         _atomic_bf16_epilog(
@@ -492,12 +511,15 @@ def compile_gemm2_a16w4_port(
     shared_tile_m=None,
     shared_tile_k=None,
     shared_w_dtype="bf16",
+    reduce_weighted=True,
 ):
     """a16w4/a16wi4/a16w16 (bf16 intermediate A x mxfp4/int4/bf16 W2) stage2 builder.
 
     N_OUT = model_dim (down-proj output). D_INTER = inter_dim (contraction).
     ``epilog="atomic"``: routing-weighted scatter into [tokens, model_dim].
     ``epilog="reduce"``: unique [token*topk+slot, N] rows (caller runs moe_reduce).
+    ``reduce_weighted=False`` (reduce only): the rows are the raw per-route GEMM
+    output, no routing weight applied and the sorted weights are not read.
     ``use_valid_token_count`` (atomic only): bound scatter rows by
     min(cumsum[1], M) -- a LocalToken sort pads with token id = real count, which
     is still < M when M is a padded (cudagraph) row count.
@@ -547,6 +569,8 @@ def compile_gemm2_a16w4_port(
             "LDS reuse is validated only for gfx942 fp4 atomic stage2"
         )
     _use_reduce = epilog == "reduce"
+    if not reduce_weighted and not _use_reduce:
+        raise ValueError("reduce_weighted=False needs epilog='reduce'")
     use_valid_token_count = bool(use_valid_token_count and not _use_reduce)
     _topk = int(topk) if _use_reduce else 1
     if _use_reduce and _topk < 1:
@@ -630,6 +654,8 @@ def compile_gemm2_a16w4_port(
         _name += "_persist"
     if _use_reduce:
         _name += f"_reduce_tk{_topk}"
+        if not reduce_weighted:
+            _name += "_unw"
     if use_valid_token_count:
         _name += "_valid_tokens"
 
@@ -718,6 +744,7 @@ def compile_gemm2_a16w4_port(
                 rocm_arch=rocm_arch,
                 use_reduce=_use_reduce,
                 topk=_topk,
+                reduce_weighted=reduce_weighted,
             )
 
         if const_expr(persist):
