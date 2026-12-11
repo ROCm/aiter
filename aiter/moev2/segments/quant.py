@@ -31,7 +31,7 @@ from aiter.ops.flydsl.moe_common import GateMode
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import scale_spec
-from .base import Cap, Segment
+from .base import Cap, Params, Segment
 from .flydsl import _flydsl_stage1_wrapper
 from .mxmoe import _mxfp4_a4w4_stage1_fw
 
@@ -62,6 +62,9 @@ class QuantA1(Segment):
 
     def produces(self, p, params):
         return Buf("tokens", p.act_in, scales=self.scales)
+
+    def default_params(self, p):
+        return Params() if self.reach == "ranked" else None
 
     def run(self, quant_type, hidden_states, a1_scale, q_dtype_a, num_local_tokens):
         """`(a1, a1_scale)`: quantize unless the activations already are `q_dtype_a`
@@ -330,6 +333,9 @@ class QuantInter(Segment):
 
     def produces(self, p, params):
         return Buf("inter", p.act_in)
+
+    def default_params(self, p):
+        return Params()
 
     def run(
         self,
