@@ -264,6 +264,7 @@ struct MlaAsmDecodeCfg
     int gqa;
     int qseqlen;
     int ps;
+    int prefill; // 1: decode runs a prefill kernel from the CSV
     int causal;
     int lse;
     int cprr;
@@ -308,8 +309,21 @@ static MlaAsmDecodeCfg mla_asm_decode_remap(const std::string& arch_id,
     if(gqa_ratio == 128){
         config_max_seqlen_q = 0;
         sub_Q = 128;
-        if (q_type == "bf16" && kv_type == "bf16" && arch_id == "gfx942"){
-            ps = 0; // not use ps
+        if (q_type == "bf16" && kv_type == "bf16"){
+            if(arch_id == "gfx942")
+                ps = 0; // not use ps
+            // The decode kernel has no causal mask. Causal qlen > 1 runs the
+            // masked prefill build instead; it takes the same arguments.
+            if(!ps && causal && max_seqlen_q > 1){
+                c.prefill     = 1;
+                config_causal = 0;
+            }
+        }
+        // MI350 runtime-GQA SP3 consumes the head count at 0x80. MTP query
+        // tokens are tiled by grid.x.
+        if (q_type == "bf16" && kv_type == "bf16" &&
+            arch_id == "gfx950" && !persistent){
+            s_MQA = gqa_ratio;
         }
     }
     else if(gqa_ratio == 16){
@@ -354,7 +368,11 @@ static MlaAsmDecodeCfg mla_asm_decode_remap(const std::string& arch_id,
     } else if (gqa_ratio == 32){
         if (q_type == "bf16" && kv_type == "bf16"){
             if(!persistent){
-                config_max_seqlen_q = 0;
+                // qSeqLen 1: the one-token kernel (every request has at most one query
+                // token); 0: the causal kernel for any qlen. Both: 2 tokens x 32 heads
+                // per workgroup (sub_Q 64), the same grid and kernargs. Only gfx942 has
+                // the qSeqLen 1 kernel.
+                config_max_seqlen_q = (max_seqlen_q == 1 && arch_id == "gfx942") ? 1 : 0;
                 sub_Q = 64;
             }
         }else if (q_type == "fp8" && kv_type == "fp8"){
@@ -606,7 +624,7 @@ MlaAsmDecodeCfg mla_asm_decode_config(const std::string& arch_id,
                                             kv_type,
                                             c.gqa,
                                             c.ps,
-                                            0,
+                                            c.prefill,
                                             c.causal,
                                             c.qseqlen,
                                             arch_id,
@@ -1949,13 +1967,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                 " max_seqlen_q=", max_seqlen_q, " causal=", causal_flag, " lse=", lse_flag,
                 " cprr=", cprr);
 
-    // Compiler output, not shipped hand-written asm: the gfx1250 B0-only gate
-    // does not apply.
+    // These exported code objects target gfx1250 B0. The Python dispatcher
+    // sends A0 to FlyDSL JIT; keep the loader gated as a hard stop for direct
+    // calls so ROCr does not translate and run the B0 image on A0 (#7781).
     static SynchronizedCache<std::string_view, AiterAsmKernel> impl_ptr_map;
     const char* name    = cfg->knl_name.c_str();
     const char* co_name = cfg->co_name.c_str();
     AiterAsmKernel* impl_ptr = &impl_ptr_map.get_or_create(name, [&]() {
-        return AiterAsmKernel(name, co_name, AiterAsmKernel::SkipGfx1250Gate{});
+        return AiterAsmKernel(name, co_name);
     });
 
     MlaPs1Fp8KernelArgs args{};
