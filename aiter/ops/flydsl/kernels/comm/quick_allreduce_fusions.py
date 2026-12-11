@@ -62,9 +62,7 @@ from .transport import (
 #: Epilogues a kernel factory may be asked to build. ``"none"`` is the plain
 #: all-reduce, and is not a special case anywhere except in the factories'
 #: argument validation.
-#: ``"attn_res"`` is mesh-only and prototype-stage; see
-#: ``quick_allreduce_attn_res``.
-FUSIONS = ("none", "rmsnorm", "attn_res")
+FUSIONS = ("none", "rmsnorm")
 
 #: bf16 values in one 16 B atom, per thread.
 ATOM_ELEMS = 8
