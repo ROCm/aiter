@@ -573,12 +573,14 @@ def test_unified_attn_decode_kv_head_isolation(query_dtype, poison_head, monkeyp
     device = "cuda"
     batch_size, seq_len, page_size = 48, 4097, 64
     num_pages = triton.cdiv(seq_len, page_size)
-    keys = torch.zeros((num_pages, page_size, 2, 64), device=device)
-    values = torch.ones_like(keys, dtype=e4m3_dtype)
+    keys = torch.zeros(
+        (num_pages, page_size, 2, 64), dtype=torch.float32, device=device
+    )
+    values = torch.ones_like(keys).to(e4m3_dtype)
     keys[0, 0, poison_head, 0] = float("nan")
     query = torch.ones((batch_size, 16, 64), dtype=torch.bfloat16, device=device)
     out = torch.empty_like(query)
-    scale = torch.ones(1, device=device)
+    scale = torch.ones(1, dtype=torch.float32, device=device)
     unified_attention(
         q=query.to(query_dtype),
         k=keys.to(e4m3_dtype),
