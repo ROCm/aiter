@@ -84,11 +84,6 @@ def resolve_fused_oneshot_max_bytes(
     return 0 if window is None else window.inclusive_range()[1]
 
 
-#: The AttnRes-only kernel arguments (bank, cw, bank rows per token, score eps)
-#: as every build that does not read them passes them.
-_NO_ATTN_RES_ARGS = (Int64(0), Int64(0), Int32(0), Float32(0.0), Int64(0), Int64(0))
-
-
 class OneShotAllReduce:
     """IPC inbox + launch wrapper for ``one_shot_allreduce``.
 
@@ -244,8 +239,6 @@ class OneShotAllReduce:
             Int64(0),
             Float32(0.0),
             Int64(0),
-            # The AttnRes build's bank, cw, bank rows per token and score eps.
-            *_NO_ATTN_RES_ARGS,
             stream,
         )
 
@@ -719,7 +712,6 @@ class OneShotAllReduceRMSNorm:
             Int64(w_ptr),
             Float32(float(eps)),
             Int64(int(eng._xchg)),
-            *_NO_ATTN_RES_ARGS,
             stream,
         )
 

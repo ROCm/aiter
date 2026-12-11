@@ -57,7 +57,6 @@ ATOM_ELEMS = 8
 ATOM_I32 = ATOM_ELEMS // 2
 WAVE = 64
 KARG_PRELOAD = 7
-POLL_L2_MAX = 2000
 NREC = 0x7FFF0000  # descriptor bound: an offset past it loads 0
 BIG_ATOM = 0x07FFF800  # x16 B = 0x7FFF8000 > NREC; x32 B still < 2^32
 
@@ -103,29 +102,6 @@ def _load_tagged(ptr):
 
 def _load_all(ptrs):
     return fx.Vector.from_elements([_load_tagged(p) for p in ptrs], fx.Int64)
-
-
-def _load_tagged_l2(ptr):
-    return fx.Int64(
-        fx.generic_load(
-            ptr,
-            volatile=False,
-            memory_order=fx.AtomicOrdering.Monotonic,
-            syncscope=fx.rocdl.SyncScope.WorkgroupOneAs,
-        )
-    )
-
-
-def _load_all_l2(ptrs):
-    return fx.Vector.from_elements([_load_tagged(p) for p in ptrs], fx.Int64)
-
-
-def _count_missing(v, n, epoch):
-    vi = v.bitcast(fx.Int32)
-    miss = fx.Int32(0)
-    for k in range(n):
-        miss = miss + (vi[2 * k + 1] == epoch).select(fx.Int32(0), fx.Int32(1))
-    return miss
 
 
 def _any_missing(v, n, epoch):
@@ -213,33 +189,6 @@ def _finish_idx(lane, N_CAND, NG, HALFD, PERM):
         _pin_i32(v)
         for v in (gk * fx.Int32(4), gi_l * fx.Int32(4), gj_l * fx.Int32(4), cf)
     ]
-
-
-def _code_prefetch(lane, nlines):
-    """one vector load per lane from this kernel's own code, 128 B apart: the code lines come into L2 now, so the
-    instruction fetch misses later in the straight-line code hit L2 instead of HBM after the cache flush.
-    """
-    from flydsl._mlir.dialects import llvm
-
-    pc = llvm.inline_asm(T.i64, [], "s_getpc_b64 $0", "=s", has_side_effects=True)
-    off = (lane < fx.Int32(nlines)).select(lane * fx.Int32(128), fx.Int32(0))
-    return fx.Int32(
-        llvm.inline_asm(
-            T.i32,
-            [fx.Int32(off).ir_value(), pc],
-            "global_load_dword $0, $1, $2",
-            "=&v,v,s",
-            has_side_effects=True,
-        )
-    )
-
-
-def _consume(v):
-    from flydsl._mlir.dialects import llvm
-
-    llvm.inline_asm(
-        None, [fx.Int32(v).ir_value()], "; keep $0", "v", has_side_effects=True
-    )
 
 
 def _pin_i4(v):
@@ -536,7 +485,6 @@ def build(
             g = fx.Int32(bidx) - t * fx.Int32(NWG)
         wave = tid // fx.Int32(WAVE)
         lane = tid % fx.Int32(WAVE)
-        # pf = _code_prefetch(lane, 32 if nvb >= 8 else (29 if nvb >= 5 else 24))   # inside each build's code
 
         extra = (g < fx.Int32(rem)).select(fx.Int32(1), fx.Int32(0))
         cnt = fx.Int32(base) + extra

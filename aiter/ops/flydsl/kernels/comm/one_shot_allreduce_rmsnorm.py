@@ -319,10 +319,8 @@ class OneShotRMSNormEpilogue:
         eps,
         xchg_ptr,
         wrap,
-        **_unused,
     ):
-        """*wrap* is the schedule's colour rotation, ``color mod n_colors``.
-        Arguments of other fused builds (``**_unused``) are ignored."""
+        """*wrap* is the schedule's colour rotation, ``color mod n_colors``."""
         return _BoundOneShotRMSNorm(
             self,
             wrap=wrap,
