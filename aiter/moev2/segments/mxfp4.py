@@ -15,6 +15,7 @@ aiter/moev2/README.md.
 """
 
 import functools
+from dataclasses import replace
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
@@ -24,18 +25,21 @@ from aiter.ops.flydsl.mxfp4_kname import (
     _parse_mxfp4_g1_kname,
     native_scale_layout_for,
     parse_flydsl_v2_gemm2_kernel,
+    parse_g2_kname_any,
 )
 
 from ..dispatch import kernel_names, overrides
-from ..dispatch.buf import Buf
+from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
-from ..problem import ScaleSpec, scale_spec
-from .base import Cap, DefaultKernels, RowRejection, Segment, UntunedFallback
+from ..problem import FrozenMap, ScaleSpec, scale_spec
+from .base import Cap, DefaultKernels, RowRejection, UntunedFallback
+from .ck import a16w16_caps
 from .defaults import BLOCK_SIZE_M
 from .flydsl import (
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_wrapper,
+    _needs_swiglu_bias_support,
 )
 from .mxmoe import (
     _is_inline_sort_cfg,
@@ -45,7 +49,8 @@ from .mxmoe import (
     _mxfp4_a4w4_stage2_fw,
     _mxmoe_gemm2_sort_block_m,
 )
-from .sort import AUX_SORT_OPUS
+from .sort import AUX_SORT_OPUS, Sorted, _sorted, unsorted_routes
+from .stage import Stage1, Stage2
 
 
 def mxfp4():
@@ -186,6 +191,21 @@ def _row_names(row):
     return (
         str(row.get("kernelName1", "") or "").strip(),
         str(row.get("kernelName2", "") or "").strip(),
+    )
+
+
+def unquantized_layout_input(row) -> str | None:
+    """Why a stage 1 writing a layout GEMM2's input declines `row` (the GEMM2 reads
+    unquantized activations, which such a stage 1 leaves to another launch), or None."""
+    try:
+        parsed = parse_flydsl_v2_gemm2_kernel(_row_names(row)[1])
+    except ValueError:  # the stage 2 checks report it
+        return None
+    a_dtype = None if parsed is None else parsed["a_dtype"]
+    if a_dtype in (None, "fp4", "fp8"):
+        return None
+    return (
+        f"layout GEMM2 reads {a_dtype} activations, which this stage 1 does not write"
     )
 
 
@@ -403,7 +423,60 @@ def _stage1_fused_quant(kernel_name) -> str:
     return "fp8" if "_fp8" in options else ("fp4" if "_fp4" in options else "")
 
 
-class _FlydslStage1(Segment):
+def _flydsl_stage2_settings(facts):
+    """The classic FlyDSL stage 2's variables as the plan read them: they decided whether
+    the sort zeroed the output (`route_reduce`)."""
+    return {
+        "force_reduce": facts.force_reduce,
+        "stage2_fp8": facts.stage2_fp8,
+        "requires_reduce": facts.out_over_4gib,
+    }
+
+
+def _flydsl_stage2_args(run):
+    """`Stage2.stage2_args` of the FlyDSL and MXMOE stage 2 kernels."""
+    stage2_func = run.stage2_func
+    if stage2_func not in (
+        _flydsl_stage2_wrapper,
+        _flydsl_v2_stage2_wrapper,
+        _mxfp4_a4w4_stage2_fw,
+    ):
+        return {}
+    c, facts = run.c, run.facts
+    # The stage 2 variables as the plan read them: they decided whether the sort
+    # zeroed the output (`route_reduce`).
+    if stage2_func is _flydsl_stage2_wrapper:
+        args = _flydsl_stage2_settings(facts)
+    else:
+        args = {
+            "stage2_fp8": facts.stage2_fp8,
+            "mxfp4_intermediate": facts.mxfp4_intermediate,
+        }
+    if c["expert_mask"] is not None:
+        args["expert_mask"] = c["expert_mask"]
+        args["topk_ids"] = run.values["sorted"].topk_ids
+    stage2_keywords = getattr(run.metadata.stage2, "keywords", None) or {}
+    if stage2_keywords.get("skip_dropped_routes"):
+        # The reduction reads topk_ids to leave out dropped routes.
+        args["topk_ids"] = run.values["sorted"].topk_ids
+    args["use_valid_token_count"] = c["num_local_tokens"] is not None
+    uses_flydsl_v2_stage2 = stage2_func is _flydsl_v2_stage2_wrapper or (
+        stage2_func is _mxfp4_a4w4_stage2_fw
+        and str(stage2_keywords.get("kernelName2", "")).startswith(
+            "flydsl_moe2_layout_"
+        )
+    )
+    if (
+        uses_flydsl_v2_stage2
+        and not c["doweight_stage1"]
+        and (facts.stage2_fp8 or facts.mxfp4_intermediate)
+    ):
+        # FP8/FP4 route-output reduction applies the route weights after GEMM2.
+        args["topk_weights"] = c["topk_weight"]
+    return args
+
+
+class _FlydslStage1(Stage1):
     prefixes = (kernel_names.FLYDSL,)
 
     @property
@@ -437,9 +510,25 @@ class _FlydslStage1(Segment):
     def metadata_fields(self, p, params):
         return {"has_bias": swiglu_bias(p, tuned=params.get("tuned", False))}
 
+    def stage1_args(self, run, activation):
+        if run.stage1_func is not _flydsl_stage1_wrapper:
+            return {}
+        c, metadata = run.c, run.metadata
+        args = {}
+        if _needs_swiglu_bias_support(run.dtype, c.quant_type) and metadata.has_bias:
+            args["topk_ids"] = run.values["sorted"].topk_ids
+        # It clamps silu whenever a finite limit is configured: the caller's limit.
+        args["swiglu_limit"] = c["swiglu_limit"]
+        if metadata.skip_inter_quant:
+            args["v2_output_layout"] = True
+        args["situ_beta"] = activation.situ_beta
+        args["situ_linear_beta"] = activation.situ_linear_beta
+        return args
+
 
 class FlydslGemm1(_FlydslStage1):
-    """A FlyDSL stage 1 writing the unquantized intermediate."""
+    """A FlyDSL stage 1 writing the unquantized intermediate (for bf16 weights, in
+    stage 2's layout)."""
 
     name = "flydsl.gemm1"
     covers = (Op.GEMM1, Op.ACT)
@@ -452,6 +541,7 @@ class FlydslGemm1(_FlydslStage1):
             + mxfp8_caps(pads=True)
             + a16w4_caps()
             + a16wi4_caps()
+            + a16w16_caps()
         )
 
     def owns(self, kernel) -> bool:
@@ -522,6 +612,9 @@ class FlydslGemm1Layout(_FlydslStage1):
             Buf("tokens", p.act_in),
         )
 
+    def declines_row(self, p, row):
+        return unquantized_layout_input(row)
+
     def produces(self, p, params):
         # fp4 or fp8, as the GEMM2 name says.
         return Buf("inter", None, "v2_sorted")
@@ -542,7 +635,7 @@ class FlydslGemm1Layout(_FlydslStage1):
         return parse_flydsl_v2_gemm2_kernel(params.kernel2)["a_dtype"]
 
 
-class FlydslGemm2(Segment):
+class FlydslGemm2(Stage2):
     name = "flydsl.gemm2"
     prefixes = (kernel_names.FLYDSL,)
     covers = (Op.GEMM2, Op.REDUCE)
@@ -555,6 +648,7 @@ class FlydslGemm2(Segment):
             + mxfp8_caps(pads=True)
             + a16w4_caps()
             + a16wi4_caps()
+            + a16w16_caps()
         )
 
     def owns(self, kernel) -> bool:
@@ -587,8 +681,11 @@ class FlydslGemm2(Segment):
     def metadata_fields(self, p, params):
         return {"stage2_has_bias": swiglu_bias(p, tuned=params.get("tuned", False))}
 
+    def stage2_args(self, run, params):
+        return _flydsl_stage2_args(run)
 
-class FlydslLayoutGemm2(Segment):
+
+class FlydslLayoutGemm2(Stage2):
     """A FlyDSL v2 GEMM2 (`flydsl_moe2_layout_*`) with the atomic or reduce epilog."""
 
     name = "flydsl_layout.gemm2"
@@ -651,6 +748,9 @@ class FlydslLayoutGemm2(Segment):
             "stage2_has_bias": swiglu_bias(p),
         }
 
+    def stage2_args(self, run, params):
+        return _flydsl_stage2_args(run)
+
 
 class FlydslLayoutGemm2Scatter(FlydslLayoutGemm2):
     """A FlyDSL v2 GEMM2 with the scatter epilog: it reads the auxiliary sort."""
@@ -662,9 +762,23 @@ class FlydslLayoutGemm2Scatter(FlydslLayoutGemm2):
         return (Buf("sorted", None, "aux_sorted"), Buf("inter", None, "v2_sorted"))
 
 
-class MxmoeGemm1(Segment):
-    """MXMOE stage 1 (`flydsl_mxmoe_g1_*`): quantizes its input unless handed fp4,
-    and writes its own sorted, quantized intermediate."""
+def _mxmoe_input_quantized(kernel_name1) -> bool:
+    """Whether MXMOE stage 1 `kernel_name1` reads activations `quant.a1` quantized: fp8
+    ones unless it quantizes inline, fp4 ones unless block_m is 16. A name the MXMOE
+    parser rejects counts as quantized, so `mxmoe.gemm1`'s `check_row` discards or
+    raises on it as legacy does."""
+    try:
+        p1 = _parse_mxfp4_g1_kname(kernel_name1)
+    except (KeyError, ValueError):
+        return True
+    if p1["a_dtype"] == "fp8":
+        return not p1["inline_quant"]
+    return p1["BM"] != 16
+
+
+class MxmoeGemm1(Stage1):
+    """MXMOE stage 1 (`flydsl_mxmoe_g1_*`) on activations `quant.a1` quantized; writes
+    its own sorted, quantized intermediate."""
 
     name = "mxmoe.gemm1"
     prefixes = (kernel_names.MXMOE,)
@@ -679,6 +793,7 @@ class MxmoeGemm1(Segment):
             kernel is not None
             and kernel.family == kernel_names.MXMOE
             and kernel.stage == 1
+            and _mxmoe_input_quantized(kernel.format())
         )
 
     def reads(self, p):
@@ -726,8 +841,115 @@ class MxmoeGemm1(Segment):
             "has_bias": "bias1" in p.features,
         }
 
+    def stage1_args(self, run, activation):
+        if run.stage1_func is not _mxfp4_a4w4_stage1_fw:
+            return {}
+        # Its activation comes from its name and the betas enter its compile key.
+        return {
+            "swiglu_limit": activation.swiglu_limit,
+            "situ_beta": activation.situ_beta,
+            "situ_linear_beta": activation.situ_linear_beta,
+        }
 
-class MxmoeGemm2(Segment):
+
+class MxmoeGemm1Raw(MxmoeGemm1):
+    """MXMOE stage 1 on the caller's activations, which it quantizes inline."""
+
+    name = "mxmoe.gemm1_raw"
+    reach = "tuned"
+    covers = (Op.QUANT_A1, Op.QUANT_INTER)
+
+    def owns(self, kernel) -> bool:
+        return (
+            kernel is not None
+            and kernel.family == kernel_names.MXMOE
+            and kernel.stage == 1
+            and not _mxmoe_input_quantized(kernel.format())
+        )
+
+    def reads(self, p):
+        return (Buf("sorted", None, "aux_sorted"), CALL_INPUT)
+
+    def default_kernels(self, p):
+        return None
+
+
+class MxmoeGemm1Unsorted(MxmoeGemm1Raw):
+    """MXMOE stage 1 that also routes the call: a `_unsorted` kernel takes the topk ids
+    and weights unsorted, a sorting block per route, and writes the sort's outputs
+    with its intermediate, so no sort launches. It hands on that routing
+    ("route_blocks") as a side output for GEMM2.
+
+    The call's routing tensors must allow it (`CallFacts.unsorted_routes`), and the
+    row's GEMM2 must accumulate atomically into the zeroed output (`fits_row`); where
+    either fails, `mxmoe.gemm1_raw` runs the row after `sort.aux`. No expert
+    parallelism: both GEMM grids are sized for the routes of all experts. Why the
+    routing condition is a call fact: `problem.MoeProblem`, whose example this is."""
+
+    name = "mxmoe.gemm1_unsorted"
+    reach = "tuned"
+    covers = (Op.SORT, Op.QUANT_INTER)
+
+    @property
+    def capabilities(self):
+        return tuple(
+            replace(
+                cap,
+                features=cap.features - {"ep_mask"},
+                facts=FrozenMap({"unsorted_routes": True}),
+            )
+            for cap in super().capabilities
+        )
+
+    def owns(self, kernel) -> bool:
+        if not super().owns(kernel):
+            return False
+        try:
+            return _parse_mxfp4_g1_kname(kernel.format())["unsorted"]
+        except (KeyError, ValueError):
+            return False
+
+    def fits_row(self, p, row) -> bool:
+        try:
+            return parse_g2_kname_any(row.get("kernelName2", ""))["atomic"]
+        except (KeyError, ValueError):
+            return False
+
+    def reads(self, p):
+        return (CALL_INPUT,)
+
+    def side_outputs(self, p, params):
+        return (Buf("sorted", None, "route_blocks", block_m=params.get("block_m")),)
+
+    def routing_args(self, run):
+        return {
+            "topk_weights": run.c["topk_weight"],
+            "sorted_weights_out": run.values["sorted"].weights,
+        }
+
+    def execute(self, run, params):
+        c = run.c
+        ids, weights, expert_ids, num_valid, moe_buf = unsorted_routes(
+            c["topk_ids"], c.model_dim, c.dtype, c["output"]
+        )
+        # `m_indices` is not read; set, it hands GEMM1 `moe_buf` to zero.
+        _sorted(
+            run,
+            Sorted(
+                ids,
+                weights,
+                expert_ids,
+                num_valid,
+                c["topk_ids"],
+                moe_buf,
+                m_indices=ids,
+            ),
+        )
+        if not run.done:
+            super().execute(run, params)
+
+
+class MxmoeGemm2(Stage2):
     """MXMOE stage 2: a native `flydsl_mxmoe_g2_*` kernel or a layout GEMM2."""
 
     name = "mxmoe.gemm2"
@@ -749,7 +971,10 @@ class MxmoeGemm2(Segment):
         )
 
     def reads(self, p):
-        return (Buf("sorted", None, "aux_sorted"), Buf("inter", None, "mxmoe_sorted"))
+        return (
+            Buf("sorted", None, frozenset({"aux_sorted", "route_blocks"})),
+            Buf("inter", None, "mxmoe_sorted"),
+        )
 
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
@@ -763,3 +988,6 @@ class MxmoeGemm2(Segment):
     def metadata_fields(self, p, params):
         is_layout_gemm2 = parse_flydsl_v2_gemm2_kernel(params.kernel) is not None
         return {"stage2_has_bias": "bias2" in p.features and is_layout_gemm2}
+
+    def stage2_args(self, run, params):
+        return _flydsl_stage2_args(run)
