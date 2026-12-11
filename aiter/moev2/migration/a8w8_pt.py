@@ -2,15 +2,15 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Path `a8w8_pt`: 8-bit activations and weights, per-tensor scales.
 
-Claims `fused_moe_` calls with g1u1 per-tensor fp8 (the arch's fp8) or int8 weights (int8
-without doweight_stage1, which no ASM stage 1 runs) on gfx942/gfx950, Silu or Gelu,
-separated gate/up, no bias, clamping swiglu_limit (None, 0 and inf do not clamp), beta
-or linear_beta, padding, scatter, caller-chosen activation dtypes, HERD routing,
-deterministic mode or registered presort, outside AITER_ONLINE_TUNE. Today fp8 resolves
-to CK 2-stage (default and most tuned rows), ASM stage 1 + CK stage 2, or the FlyDSL
-gfx942 whole graph; int8 to ASM stage 1 + CK stage 2 (default and tuned) or CK 2-stage
-(tuned). Any other tuned row is declined back to the legacy code, and so is a call whose
-second lookup after the sort raises or is declined.
+Claims `fused_moe_` calls with g1u1 per-tensor fp8 (the arch's fp8) or int8 weights
+(int8 without doweight_stage1, which no ASM stage 1 runs) on gfx942/gfx950, Silu, Gelu,
+Swiglu or GeluTanh, separated gate/up, no bias, clamping swiglu_limit (None, 0 and inf
+do not clamp), beta or linear_beta, padding, scatter, caller-chosen activation dtypes,
+HERD routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE. Today
+fp8 resolves to CK 2-stage (default and most tuned rows), ASM stage 1 + CK stage 2, or
+the FlyDSL gfx942 whole graph; int8 to ASM stage 1 + CK stage 2 (default and tuned) or
+CK 2-stage (tuned). Any other tuned row is declined back to the legacy code, and so is a
+call whose second lookup after the sort raises or is declined.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -55,6 +55,7 @@ def takes(problem) -> bool:
         local.key_args_supported(problem, ARCHS)
         and problem.quant_type == QuantType.per_Tensor
         and problem.w1 in (per_tensor_fp8(), per_tensor_int8())
+        and problem.act_in == problem.w1
     )
 
 
