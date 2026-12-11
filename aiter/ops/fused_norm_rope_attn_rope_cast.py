@@ -3,6 +3,7 @@
 """Fused optional Q RMSNorm, RoPE, sparse attention, inverse RoPE and MXFP8 on gfx950."""
 
 import math
+from functools import lru_cache
 
 import torch
 
@@ -14,10 +15,16 @@ from ..jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_for_device
 MD_NAME = "module_fused_norm_rope_attn_rope_cast"
 
 __all__ = [
+    "FusedAttentionTailPlan",
     "fused_norm_rope_attn_rope_cast",
     "fused_norm_rope_attn_rope_cast_bf16",
     "is_fused_norm_rope_attn_rope_cast_supported",
 ]
+
+
+@lru_cache(maxsize=64)
+def _gfx_runtime_for_index(index):
+    return get_gfx_runtime_for_device(index)
 
 
 def is_fused_norm_rope_attn_rope_cast_supported(
@@ -59,7 +66,16 @@ def is_fused_norm_rope_attn_rope_cast_supported(
     if arch is None:
         if torch.version.hip is None or not torch.cuda.is_available():
             return False
-        arch = get_gfx_runtime_for_device(device)
+        # A tensor's indexed GPU has a fixed architecture. An implicit device
+        # follows the caller's current GPU on each query.
+        if (
+            isinstance(device, torch.device)
+            and device.type == "cuda"
+            and device.index is not None
+        ):
+            arch = _gfx_runtime_for_index(device.index)
+        else:
+            arch = get_gfx_runtime_for_device(device)
     return arch == "gfx950"
 
 
@@ -201,7 +217,18 @@ def fused_norm_rope_attn_rope_cast_bf16(
     return out, out_scale, lse
 
 
-@compile_ops(MD_NAME, ffi_type="ctypes")
+# KV planes, CSR and prepared work records are read-only during forward.
+_FP8_FORWARD_WRITES = [
+    "out",
+    "out_scale",
+    "max_logits",
+    "lse",
+    "workspace",
+    "split_flags",
+]
+
+
+@compile_ops(MD_NAME, ffi_type="ctypes", mutates_args=_FP8_FORWARD_WRITES)
 def _fused_norm_rope_attn_rope_cast_fwd(
     q: torch.Tensor,
     unified_kv: torch.Tensor,
@@ -229,6 +256,216 @@ def _fused_norm_rope_attn_rope_cast_fwd(
     split_flags: torch.Tensor | None = None,
 ) -> None:
     """Write outputs for the two-source FP8 interface, optionally with split-KV."""
+
+
+@compile_ops(MD_NAME, ffi_type="ctypes", mutates_args=_FP8_FORWARD_WRITES)
+def _fused_norm_rope_attn_rope_cast_planned_fwd(
+    q: torch.Tensor,
+    unified_kv: torch.Tensor,
+    unified_kv_scale: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv: torch.Tensor | None,
+    kv_scale: torch.Tensor | None,
+    kv_indices_extend: torch.Tensor | None,
+    kv_indptr_extend: torch.Tensor | None,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    positions: torch.Tensor,
+    out: torch.Tensor,
+    out_scale: torch.Tensor,
+    max_logits: torch.Tensor | None,
+    lse: torch.Tensor | None,
+    q_is_rotated: bool,
+    q_norm: bool,
+    norm_eps: float,
+    num_splits: int = 1,
+    workspace: torch.Tensor | None = None,
+    split_flags: torch.Tensor | None = None,
+    plan: torch.Tensor | None = None,
+) -> None:
+    """Write outputs for the two-source FP8 interface, optionally with split-KV."""
+
+
+@compile_ops(MD_NAME, ffi_type="ctypes", mutates_args=["plan"])
+def _prepare_h64_tail_plan(
+    prefix: torch.Tensor, extend: torch.Tensor, plan: torch.Tensor
+) -> None:
+    """Fill preallocated work offsets and records from the two live CSR ranges."""
+
+
+@compile_ops(MD_NAME, ffi_type="ctypes")
+def _h64_tail_plan_field(tokens: int, field: int) -> int:
+    """Read the native route's split count, metadata words or partial rows."""
+
+
+# The route depends only on the captured token count. Resolve it on the host
+# during tracing and specialize each graph to that count.
+@lru_cache(maxsize=768)
+@torch.compiler.assume_constant_result
+def _h64_tail_plan_layout(tokens):
+    return tuple(_h64_tail_plan_field(tokens, field) for field in range(3))
+
+
+@lru_cache(maxsize=768)
+@torch.compiler.assume_constant_result
+@compile_ops(MD_NAME, ffi_type="ctypes")
+def _wide_decode_geometry(
+    heads: int,
+    tokens: int,
+    prefix: int,
+    extend: int,
+    rows: int,
+    pv: int,
+    ps: int,
+    ev: int,
+    es: int,
+) -> int:
+    """Native wide-cache decode policy on host-visible sizes and row strides."""
+
+
+@lru_cache(maxsize=128)
+@torch.compiler.assume_constant_result
+@compile_ops(MD_NAME, ffi_type="ctypes")
+def _wide_decode_min_rows(pv: int, ps: int, ev: int, es: int) -> int:
+    """Minimum wide pool height for these row strides, or zero if unsupported."""
+
+
+def _supports_wide_decode(q, pool, ring, prefix, extend):
+    for planes in (pool, ring):
+        if not isinstance(planes, tuple) or len(planes) != 2:
+            return False
+        values, scales = planes
+        if not isinstance(values, torch.Tensor) or not isinstance(scales, torch.Tensor):
+            return False
+        if (
+            values.ndim != 2
+            or values.shape[1] != 512
+            or values.shape[0] > 0x7FFFFFFF
+            or scales.shape != (values.shape[0], 16)
+            or values.stride(1) != 1
+            or scales.stride(1) != 1
+            or values.device != q.device
+            or scales.device != q.device
+            or values.dtype != torch.float8_e4m3fn
+            or scales.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+        ):
+            return False
+        if not torch.compiler.is_compiling() and (
+            values.storage_offset() % 4 or scales.storage_offset() % 4
+        ):
+            return False
+    for indices in (prefix, extend):
+        if (
+            indices is None
+            or indices.ndim != 1
+            or indices.dtype != torch.int32
+            or indices.device != q.device
+            or not indices.is_contiguous()
+        ):
+            return False
+    return bool(
+        _matches_wide_geometry(q.size(0), prefix.numel(), extend.numel(), *pool, *ring)
+    )
+
+
+def _h32_whole_tile_size(tokens):
+    # Cheap symbolic prefilter for the native h32_whole_tile_size policy.
+    return 65 <= tokens <= 128
+
+
+def _matches_wide_geometry(t, prefix, extend, pv, ps, ev, es):
+    if prefix != t * 512 or extend != t * 128:
+        return False
+    if torch.compiler.is_compiling():
+        from torch._dynamo.comptime import comptime
+
+        # The native threshold depends only on row strides. Pool height, T
+        # and both CSR capacities can vary in the same compiled graph.
+        for plane in (pv, ps, ev, es):
+            comptime.force_static(plane.stride(0))
+    min_rows = _wide_decode_min_rows(
+        pv.stride()[0], ps.stride()[0], ev.stride()[0], es.stride()[0]
+    )
+    return min_rows > 0 and pv.shape[0] >= min_rows
+
+
+@lru_cache(maxsize=64)
+def _h64_query_supported(device, dtype):
+    # The caller passes the query tensor's concrete device, including its index.
+    return is_fused_norm_rope_attn_rope_cast_supported(
+        64, 512, q_dtype=dtype, device=device
+    )
+
+
+class FusedAttentionTailPlan:
+    """Prepare GPU work records for H64 decode.
+
+    Supports the H64, 512+128 capacity, two-source gfx950 layout
+    at T=257..264 and 513..768. The constructor prepares the initial plan. Update after CSR changes
+    on the consumer stream. Layers with identical CSR boundaries can share read-only records. At T=521..640
+    a worker completes a whole query before taking its planned tail task. Split plans
+    also own mutable partials and require exclusive or serialized execution.
+    """
+
+    @staticmethod
+    def is_supported(q, pool, ring, prefix, extend):
+        """Should a raw fused H64 decode with these MXFP8 sources use a plan?
+
+        The caller owns the ordinary fused-attention contract (raw Q, sink,
+        RoPE, two CSR sources, no auxiliary outputs). Supply the same typed views as forward:
+        FP8 E4M3FN values and E8M0 or uint8 scales.
+
+        Both fused forward paths require 4-byte-aligned KV plane addresses.
+        Eager queries also check the plane offsets. During tracing, this
+        predicate assumes alignment. Forward validates the actual addresses.
+        """
+        if q.ndim != 3 or not q.is_cuda:
+            return False
+        if torch.compiler.is_compiling():
+            torch._dynamo.mark_static(q, 0)
+        if q.size(1) != 64 or q.size(2) != 512:
+            return False
+        if not _h64_query_supported(q.device, q.dtype):
+            return False
+        if not _h64_tail_plan_layout(q.size(0))[1]:
+            return False
+        return _supports_wide_decode(q, pool, ring, prefix, extend)
+
+    def __init__(self, kv_indptr_prefix, kv_indptr_extend, *, workspace=None):
+        if torch.compiler.is_compiling():
+            torch._dynamo.mark_static(kv_indptr_prefix, 0)
+        t = self.tokens = kv_indptr_prefix.numel() - 1
+        self.splits, words, n = _h64_tail_plan_layout(t)
+        if not self.splits:
+            raise ValueError("unsupported H64 tail plan size")
+        device = self.device = kv_indptr_prefix.device
+        self.workspace = None
+        self.metadata = torch.empty(words, dtype=torch.int32, device=device)
+        if self.splits > 1:
+            shape = (n, self.splits, 64, 516)
+            if workspace is not None:
+                if (
+                    workspace.shape != shape
+                    or workspace.dtype != torch.float32
+                    or workspace.device != device
+                    or not workspace.is_contiguous()
+                ):
+                    raise ValueError("incompatible shared partial workspace")
+                self.workspace = workspace
+            else:
+                self.workspace = torch.empty(shape, dtype=torch.float32, device=device)
+        self.update(kv_indptr_prefix, kv_indptr_extend)
+
+    def update(self, kv_indptr_prefix, kv_indptr_extend):
+        if (
+            kv_indptr_prefix.numel() != self.tokens + 1
+            or kv_indptr_extend.numel() != self.tokens + 1
+        ):
+            raise ValueError("work plan and CSR batch sizes must match")
+        _prepare_h64_tail_plan(kv_indptr_prefix, kv_indptr_extend, self.metadata)
 
 
 # An H64 two-way split whose CTA pairs reduce in-kernel synchronizes each pair
@@ -283,6 +520,7 @@ def fused_norm_rope_attn_rope_cast(
     num_splits: int = 0,
     workspace: torch.Tensor | None = None,
     split_flags: torch.Tensor | None = None,
+    tail_plan: FusedAttentionTailPlan | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Fuse Q preparation, two-source FP8 attention and output RoPE/quantization.
 
@@ -362,6 +600,15 @@ def fused_norm_rope_attn_rope_cast(
     order. Pass distinct flags for concurrent replay. Both reductions produce
     bitwise identical results.
 
+    Pass a FusedAttentionTailPlan for planned H64 decode on
+    gfx950, with separate wide H64 KV planes and T=257..264 or 513..768. The plan stores
+    work derived from the two CSR boundaries. Call plan.update after writing
+    those boundaries on the consumer stream and before their first consumer.
+    Layers reading identical boundaries on that stream can reuse one update.
+    Unsplit queries write the final result directly; the reduction handles
+    only partial outputs. A plan with partial workspace requires serialized
+    use. Omit tail_plan to retain the default dispatch.
+
     All tensors must be on q.device. Output buffers must be contiguous and
     disjoint from inputs and each other. Warm up before graph capture.
     """
@@ -393,12 +640,28 @@ def fused_norm_rope_attn_rope_cast(
         )
     if type(num_splits) is not int or not 0 <= num_splits <= 32:
         raise ValueError("num_splits must be an integer in [0,32]")
+    if tail_plan is not None:
+        if tail_plan.tokens != t:
+            raise ValueError("work plan and query batch sizes must match")
+        if (
+            h != 64
+            or tail_plan.device != q.device
+            or num_splits not in (0, tail_plan.splits)
+        ):
+            raise ValueError("incompatible H64 work plan")
+        num_splits = tail_plan.splits
+        if workspace is None:
+            workspace = tail_plan.workspace
+        if split_flags is not None:
+            raise ValueError("a tail plan cannot be combined with split_flags")
     if num_splits == 0:
         num_splits = 1
         if t:
-            capacity = kv_indices_prefix.numel()
-            if kv_indices_extend is not None:
-                capacity += kv_indices_extend.numel()
+            prefix_capacity = kv_indices_prefix.numel()
+            extend_capacity = (
+                kv_indices_extend.numel() if kv_indices_extend is not None else 0
+            )
+            capacity = prefix_capacity + extend_capacity
             grid = t * ((h + 63) // 64)
             min_rows_per_split = 128 if h == 16 else 256
             work_splits = max(1, capacity // (t * min_rows_per_split))
@@ -433,6 +696,29 @@ def fused_norm_rope_attn_rope_cast(
                 and kv_indices_extend.numel() > 0
             ):
                 limit = 1
+            # Two head tiles per query cover these wide-cache decode graphs in one launch.
+            if (
+                h == 32
+                and workspace is None
+                and split_flags is None
+                and lse is None
+                and not q_norm
+                and not q_is_rotated
+                and _h32_whole_tile_size(t)
+                and kv is not None
+                and kv_scale is not None
+                and kv_indices_extend is not None
+                and _matches_wide_geometry(
+                    t,
+                    prefix_capacity,
+                    extend_capacity,
+                    unified_kv,
+                    unified_kv_scale,
+                    kv,
+                    kv_scale,
+                )
+            ):
+                limit = 1
             if h == 32 and grid <= 32:
                 limit = min(limit, max(1, 128 // grid))
             if h in (16, 32):
@@ -457,7 +743,8 @@ def fused_norm_rope_attn_rope_cast(
     if num_splits == 1 and workspace is not None:
         raise ValueError("workspace requires num_splits > 1")
     if (
-        split_flags is None
+        tail_plan is None
+        and split_flags is None
         and num_splits == 2
         and h == 64
         and t > 48
@@ -471,7 +758,20 @@ def fused_norm_rope_attn_rope_cast(
         out_scale = torch.empty(
             (t, h // 8, 128), device=q.device, dtype=torch.float8_e8m0fnu
         )
-    _fused_norm_rope_attn_rope_cast_fwd(
+    elif out_scale.dtype != torch.float8_e8m0fnu:
+        raise RuntimeError("out_scale: wrong dtype")
+
+    # Pass encoded E8M0 scales through the native ABI as aliasing byte views.
+    if unified_kv_scale.dtype == torch.float8_e8m0fnu:
+        unified_kv_scale = unified_kv_scale.view(torch.uint8)
+    if kv_scale is not None and kv_scale.dtype == torch.float8_e8m0fnu:
+        kv_scale = kv_scale.view(torch.uint8)
+    op = (
+        _fused_norm_rope_attn_rope_cast_fwd
+        if tail_plan is None
+        else _fused_norm_rope_attn_rope_cast_planned_fwd
+    )
+    op(
         q,
         unified_kv,
         unified_kv_scale,
@@ -487,7 +787,7 @@ def fused_norm_rope_attn_rope_cast(
         sin,
         positions,
         out,
-        out_scale,
+        out_scale.view(torch.uint8),
         None,
         lse,
         q_is_rotated,
@@ -496,6 +796,7 @@ def fused_norm_rope_attn_rope_cast(
         num_splits,
         workspace,
         split_flags,
+        *((tail_plan.metadata,) if tail_plan is not None else ()),
     )
     return out, out_scale, lse
 

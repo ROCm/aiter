@@ -115,6 +115,10 @@ NONE_WRAPPED_OP = [
     "fused_allreduce_rmsnorm",
     "fused_allreduce_rmsnorm_quant",
     "fused_qknorm_allreduce",
+    # Host-only route queries also return their real layout under fake dispatch.
+    "_h64_tail_plan_field",
+    "_wide_decode_geometry",
+    "_wide_decode_min_rows",
     "get_mla_decode_head_plan_v1",
     "mla_metadata_cluster_multiplier_v1",
     "mla_reduce_v1_supports",
@@ -280,7 +284,7 @@ def torch_compile_guard(
             aiter_lib = Library("aiter", "FRAGMENT") if aiter_lib is None else aiter_lib
             schema = ""
             if calling_func.__name__ in MANUAL_SCHEMA_OPS:
-                schema = generate_schema(calling_func)
+                schema = generate_schema(calling_func, mutates_args)
             else:
                 sig = inspect.signature(calling_func)
                 if hasattr(torch.library, "infer_schema"):
@@ -298,6 +302,8 @@ def torch_compile_guard(
                         for param_name, param in sig.parameters.items():
                             if param.annotation == torch.Tensor:
                                 mutates_args_custom.append(param_name)
+                    else:
+                        mutates_args_custom = mutates_args
 
                     schema = torch._custom_op.impl.infer_schema(
                         calling_func, mutates_args_custom
