@@ -112,13 +112,26 @@ inline bool topk_gating_vwave_arch()
     return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx1250"; });
 }
 
-// The wave64 single-wave path is measured on gfx950 only.
-inline bool topk_gating_gfx950_vwave_arch()
+// gfx950 uses the shift kernel for topk <= 8. MI308X uses it for the
+// measured BF16, six-routed-expert DeepSeek-V4.1 shape.
+inline bool topk_gating_wave64_vwave_arch(bool mi308x_shape)
 {
-    static SynchronizedCache<int, bool> cache;
+    enum class Target { Other, Gfx950, Mi308x };
+    static SynchronizedCache<int, Target> cache;
     int device = -1;
     HIP_CALL(hipGetDevice(&device));
-    return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx950"; });
+    const Target target = cache.get_or_create(device, [device]() {
+        const auto arch = get_gpu_arch();
+        if(arch == "gfx950") return Target::Gfx950;
+        if(arch == "gfx942")
+        {
+            int cus = 0;
+            HIP_CALL(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device));
+            if(cus == 80) return Target::Mi308x;
+        }
+        return Target::Other;
+    });
+    return target == Target::Gfx950 || (mi308x_shape && target == Target::Mi308x);
 }
 
 // E=512 prefill_n is measured on gfx942 and gfx950. Other archs (gfx1201,
@@ -1989,11 +2002,14 @@ void topk_gating_launch(const topk_gating_params& p)
             _DISPATCH_WAVE32_VWAVE_KERNEL(128, 1)
             _DISPATCH_WAVE32_VWAVE_KERNEL(256, 1)
 #undef _DISPATCH_WAVE32_VWAVE_KERNEL
-            // gfx950: shift the six-entry lane lists instead of indexing them
+            // Shift the six-entry lane lists instead of indexing them
             // with a runtime cursor. Same register layout and tie order.
             if constexpr(SF == SCORE_SQRTSOFTPLUS)
             {
-                if(num_experts == 384 && topk <= 8 && topk_gating_gfx950_vwave_arch())
+                const bool mi308x_shape = std::is_same_v<scalar_t, hip_bfloat16> &&
+                                          std::is_same_v<bias_scalar_t, float> && need_renorm &&
+                                          topk == 6 && p.num_shared_experts == 0 && num_tokens <= 4096;
+                if(num_experts == 384 && topk <= 8 && topk_gating_wave64_vwave_arch(mi308x_shape))
                 {
                     if(need_renorm) { LAUNCH_TOPK_KERNEL_VWAVE(384, 1, true, SF, false) }
                     else            { LAUNCH_TOPK_KERNEL_VWAVE(384, 1, false, SF, false) }
