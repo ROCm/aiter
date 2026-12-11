@@ -145,10 +145,10 @@ def _ce_fused_loss_grad_kernel(
         m_new = tl.load(ptr)
         d_new = tl.load(ptr + m_d_Xy_stride)
         Xy_new = tl.load(ptr + 2 * m_d_Xy_stride)
-        d = d * tl.exp(m - tl.maximum(m, m_new)) + d_new * tl.exp(
-            m_new - tl.maximum(m, m_new)
-        )
-        m = tl.maximum(m, m_new)
+        m_merged = tl.maximum(m, m_new)
+        m_safe = tl.where(m_merged == -float("inf"), 0.0, m_merged)
+        d = d * tl.exp(m - m_safe) + d_new * tl.exp(m_new - m_safe)
+        m = m_merged
         # Recover the target logit by max across ranks: only the owning rank
         # loaded the real X_y; every other rank wrote -inf (see the stats
         # kernel), so the max picks the true value. A genuinely -inf target
