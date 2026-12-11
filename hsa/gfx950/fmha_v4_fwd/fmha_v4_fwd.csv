@@ -25,8 +25,8 @@
 # Sol-Attn's pooled operands keep the whole-buffer bound: there it relaxes only the exact pass.
 q_format,k_format,v_format,v_pack,o_format,q_scale_mode,k_scale_mode,v_scale_mode,o_scale_mode,hdim_q,hdim_v,mask,mode,ts_qo,ts_kv,lut_max,lse,kv_range,jensen,sorted,ragged_kv,pair_split,offsets64,knl_name,co_name
 # Dense
-2,2,2,0,2,0,0,0,0,128,128,0,0,256,64,0,1,0,0,0,0,0,0,_ZN5aiter19fmha_fwd_hd128_bf16E,fwd_hd128_bf16.co
-2,2,3,0,2,0,0,1,0,128,128,0,0,256,64,0,1,0,0,0,0,0,0,_ZN5aiter22fmha_fwd_hd128_bf16fp8E,fwd_hd128_bf16fp8.co
+2,2,2,0,2,0,0,0,0,128,128,0,0,256,64,0,1,0,0,0,0,0,1,_ZN5aiter19fmha_fwd_hd128_bf16E,fwd_hd128_bf16.co
+2,2,3,0,2,0,0,1,0,128,128,0,0,256,64,0,1,0,0,0,0,0,1,_ZN5aiter22fmha_fwd_hd128_bf16fp8E,fwd_hd128_bf16fp8.co
 10,10,3,0,2,1,1,1,0,128,128,0,0,256,128,0,1,0,0,0,0,0,1,_ZN5aiter28fmha_fwd_hd128_i8fp8_gfx950E,fwd_hd128_i8fp8.co
 3,3,3,0,2,5,5,1,0,128,128,0,0,256,128,0,1,0,0,0,0,0,1,_ZN5aiter28fmha_fwd_hd128_mxfp8_gfx950E,fwd_hd128_mxfp8.co
 3,3,3,0,2,1,1,1,0,128,128,0,0,256,128,0,1,0,0,0,0,0,1,_ZN5aiter24fmha_fwd_hd128_fp8_gfx950E,fwd_hd128_fp8.co
