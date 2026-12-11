@@ -279,6 +279,10 @@ def _attn_fwd_inner(
     sd_mask,
     stride_sz,
     stride_sh,
+    stride_dropoutb,
+    stride_dropouth,
+    stride_dropoutm,
+    stride_dropoutn,
     off_z,
     off_h_q,
     offs_m,
@@ -425,11 +429,15 @@ def _attn_fwd_inner(
         l_ij = tl.sum(p, 1)
         if ENABLE_DROPOUT:
             # Compute pointers for this block
-            philox_base = philox_offset_base + off_z * stride_sz + off_h_q * stride_sh
+            # The random numbers are indexed by the logical position, not by the score
+            # tensor's layout, so the backward draws the same ones.
+            philox_base = (
+                philox_offset_base + off_z * stride_dropoutb + off_h_q * stride_dropouth
+            )
             philox_ptrs = (
                 philox_base
-                + offs_m[:, None] * stride_sm
-                + kv_offs_n[None, :] * stride_sn
+                + offs_m[:, None] * stride_dropoutm
+                + kv_offs_n[None, :] * stride_dropoutn
             )
 
             # compute dropout mask
@@ -831,6 +839,10 @@ def attn_fwd(
     stride_sh,
     stride_sm,
     stride_sn,
+    stride_dropoutb,
+    stride_dropouth,
+    stride_dropoutm,
+    stride_dropoutn,
     stride_lse_z,
     stride_lse_h,
     stride_lse_m,
@@ -895,6 +907,37 @@ def attn_fwd(
     offs_n = tl.arange(0, BLOCK_N)
     offs_d_qk = tl.arange(0, BLOCK_DMODEL_QK)
     offs_d_v = tl.arange(0, BLOCK_DMODEL_V)
+
+    # Cast strides to int64 to prevent int32 overflow for large sequences (>2^31 elements).
+    # Keeps function signature unchanged to retain 32-bit vectorized load specialization.
+    # See fwd_decode.py and _triton_kernels/attention/mha.py for the same pattern.
+    stride_qm = tl.cast(stride_qm, tl.int64)
+    stride_kn = tl.cast(stride_kn, tl.int64)
+    stride_vk = tl.cast(stride_vk, tl.int64)
+    stride_om = tl.cast(stride_om, tl.int64)
+    stride_qz = tl.cast(stride_qz, tl.int64)
+    stride_kz = tl.cast(stride_kz, tl.int64)
+    stride_vz = tl.cast(stride_vz, tl.int64)
+    stride_oz = tl.cast(stride_oz, tl.int64)
+    stride_qh = tl.cast(stride_qh, tl.int64)
+    stride_kh = tl.cast(stride_kh, tl.int64)
+    stride_vh = tl.cast(stride_vh, tl.int64)
+    stride_oh = tl.cast(stride_oh, tl.int64)
+
+    # Bias strides
+    stride_bm = tl.cast(stride_bm, tl.int64)
+    stride_bn = tl.cast(stride_bn, tl.int64)
+    stride_bh = tl.cast(stride_bh, tl.int64)
+    stride_bz = tl.cast(stride_bz, tl.int64)
+
+    # LSE strides (softmax statistics writeback)
+    stride_lse_m = tl.cast(stride_lse_m, tl.int64)
+    stride_lse_h = tl.cast(stride_lse_h, tl.int64)
+    stride_lse_z = tl.cast(stride_lse_z, tl.int64)
+
+    # Alibi strides
+    stride_az = tl.cast(stride_az, tl.int64)
+    stride_ah = tl.cast(stride_ah, tl.int64)
 
     # handle seqlen
     if IS_VARLEN:
@@ -1101,6 +1144,10 @@ def attn_fwd(
             SD_MASK,
             stride_sz,
             stride_sh,
+            stride_dropoutb,
+            stride_dropouth,
+            stride_dropoutm,
+            stride_dropoutn,
             off_z,
             off_h_q,
             offs_m,
@@ -1168,6 +1215,10 @@ def attn_fwd(
             SD_MASK,
             stride_sz,
             stride_sh,
+            stride_dropoutb,
+            stride_dropouth,
+            stride_dropoutm,
+            stride_dropoutn,
             off_z,
             off_h_q,
             offs_m,
@@ -1240,6 +1291,10 @@ def attn_fwd(
             SD_MASK,
             stride_sz,
             stride_sh,
+            stride_dropoutb,
+            stride_dropouth,
+            stride_dropoutm,
+            stride_dropoutn,
             off_z,
             off_h_q,
             offs_m,
@@ -1714,6 +1769,14 @@ def attention_forward_prefill_triton_impl(
     else:
         stride_sz, stride_sh, stride_sm, stride_sn = (0, 0, 0, 0)
 
+    # The dropout random numbers are indexed as in a contiguous
+    # (batch, nheads_q, max_seqlens_q, max_seqlens_k) tensor, as the backward indexes them,
+    # whatever the layout of the score tensor.
+    stride_dropoutn = 1
+    stride_dropoutm = max_seqlens_k
+    stride_dropouth = max_seqlens_q * max_seqlens_k
+    stride_dropoutb = nheads_q * stride_dropouth
+
     if bias is not None:
         stride_bz, stride_bh, stride_bm, stride_bn = (
             bias.stride(0),
@@ -1784,6 +1847,10 @@ def attention_forward_prefill_triton_impl(
         stride_sh,
         stride_sm,
         stride_sn,
+        stride_dropoutb,
+        stride_dropouth,
+        stride_dropoutm,
+        stride_dropoutn,
         stride_lse_z,
         stride_lse_h,
         stride_lse_m,

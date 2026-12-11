@@ -14,6 +14,30 @@ from aiter.ops.triton.normalization.fused_reduce_add_rmsnorm import (
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 
+def generate_inputs(M, N, num_ksplit=0, K=None, dtype=torch.bfloat16):
+    """Build inputs for fused_reduce_add_rmsnorm.
+
+    With K=None, returns (x, residual, weight), where x is a reduced [M, N] GEMM
+    output in dtype when num_ksplit == 0, else fp32 split-K partials of shape
+    [num_ksplit, M, N].
+
+    With K set, returns (a, b, residual, weight): GEMM operands a [M, K] and
+    b [N, K] whose split-K partials feed the kernel; num_ksplit is ignored.
+    """
+    if K is not None:
+        a = torch.randn((M, K), dtype=dtype, device="cuda") / K**0.5
+        b = torch.randn((N, K), dtype=dtype, device="cuda")
+    elif num_ksplit == 0:
+        x = torch.randn((M, N), dtype=dtype, device="cuda")
+    else:
+        x = torch.randn((num_ksplit, M, N), dtype=torch.float32, device="cuda")
+    residual = torch.randn((M, N), dtype=dtype, device="cuda")
+    weight = torch.randn((N,), dtype=dtype, device="cuda")
+    if K is not None:
+        return a, b, residual, weight
+    return x, residual, weight
+
+
 def run_torch(x, residual, weight, eps, gemma_norm):
     h = (x.float().sum(dim=0) if x.dim() == 3 else x.float()) + residual.float()
     w = weight.float() + 1.0 if gemma_norm else weight.float()
@@ -29,12 +53,7 @@ def run_torch(x, residual, weight, eps, gemma_norm):
 def test_fused_reduce_add_rmsnorm(M, N, num_ksplit, gemma_norm, dtype):
     # num_ksplit == 0: a reduced [M, N] GEMM output in dtype instead of fp32 partials.
     torch.manual_seed(0)
-    if num_ksplit == 0:
-        x = torch.randn((M, N), dtype=dtype, device="cuda")
-    else:
-        x = torch.randn((num_ksplit, M, N), dtype=torch.float32, device="cuda")
-    residual = torch.randn((M, N), dtype=dtype, device="cuda")
-    weight = torch.randn((N,), dtype=dtype, device="cuda")
+    x, residual, weight = generate_inputs(M, N, num_ksplit, dtype=dtype)
 
     out, residual_out = fused_reduce_add_rmsnorm(
         x, residual, weight, 1e-6, gemma_norm=gemma_norm
@@ -51,10 +70,7 @@ def test_fused_reduce_add_rmsnorm(M, N, num_ksplit, gemma_norm, dtype):
 def test_fused_reduce_add_rmsnorm_gemm_partials(M, N, K, gemma_norm):
     torch.manual_seed(0)
     dtype = torch.bfloat16
-    x = torch.randn((M, K), dtype=dtype, device="cuda") / K**0.5
-    w = torch.randn((N, K), dtype=dtype, device="cuda")
-    residual = torch.randn((M, N), dtype=dtype, device="cuda")
-    weight = torch.randn((N,), dtype=dtype, device="cuda")
+    x, w, residual, weight = generate_inputs(M, N, K=K, dtype=dtype)
 
     config, _ = _get_gemm_config(M, N, K)
     if config["NUM_KSPLIT"] == 1:
