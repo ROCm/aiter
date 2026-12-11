@@ -4,7 +4,7 @@
 search over fake measurements, the plan file's TP rows and `CommFusedTemplate`
 reading them.
 
-The GPU gate (tests/moe_dispatch/tuning_comm_checks.py) measures on a TP8 group.
+On GPUs, `python -m aiter.moev2.tuning --comm-fused` measures on a TP group.
 """
 
 import csv
