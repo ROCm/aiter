@@ -1620,6 +1620,9 @@ class CustomAllreduce:
         self._init_fly_rms()
         self._fly_pull = None
         self._init_fly_pull()
+        # AllReduceAttnRes per hidden size, built at the first call
+        # (fused_allreduce_attn_res); building it is local, not a collective.
+        self._fly_attn_res = {}
 
         # Rows a source the gfx1250 DCP merge takes, 0 where it does not run
         # (see custom_dcp_merge).
@@ -3899,6 +3902,49 @@ class CustomAllreduce:
                 return out, res_out, scale_out, bf16_out
             return out, res_out, scale_out
 
+    def fused_allreduce_attn_res(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        bank: torch.Tensor,
+        nvb: int,
+        cw: torch.Tensor,
+        ow: torch.Tensor,
+        score_eps: float = 1e-6,
+        out_eps: float = 1e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The decode all-reduce of ``inp`` and the AttnRes read of the new
+        residual in one FlyDSL kernel (``AllReduceAttnRes``), or None when that
+        kernel does not take the shapes; the caller then runs its own
+        all-reduce and read.
+
+        Returns ``(out, prefix)``: the normed read and ``residual +
+        all_reduce(inp)``. See ``AllReduceAttnRes`` for the arguments. The
+        choice depends only on the shapes, ``nvb``, the GPU arch and this
+        group, so every rank makes the same one. The first fused call at a new
+        token count sets up an IPC inbox with every peer: all ranks make it,
+        outside graph capture (the warm-up run before capture does)."""
+        if self.disabled or inp.dim() != 2:
+            return None
+        hidden = int(inp.shape[1])
+        op = self._fly_attn_res.get(hidden)
+        if op is None:
+            try:
+                from aiter.ops.flydsl.fused_ar_attn_res import AllReduceAttnRes
+            except ImportError:  # FlyDSL is optional; the same on every rank
+                return None
+            op = self._fly_attn_res[hidden] = AllReduceAttnRes(
+                group=self.group,
+                device=self.device,
+                rank=self.rank,
+                world_size=self.world_size,
+                hidden=hidden,
+                all_reduce=self.custom_all_reduce,
+            )
+        if not op.fuses(int(inp.shape[0]), int(nvb)):
+            return None
+        return op(inp, residual, bank, nvb, cw, ow, score_eps, out_eps)
+
     def should_fly_allreduce_rmsnorm(
         self,
         inp: torch.Tensor,
@@ -4581,6 +4627,9 @@ class CustomAllreduce:
         self._fly_rms = None
         _close_quietly(getattr(self, "_fly_pull", None))
         self._fly_pull = None
+        for op in getattr(self, "_fly_attn_res", {}).values():
+            _close_quietly(op)
+        self._fly_attn_res = {}
         if getattr(self, "_ptr", 0):
             try:
                 self._ops_dispose(self._ptr)

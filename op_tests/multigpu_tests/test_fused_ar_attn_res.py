@@ -7,6 +7,8 @@ CUDA-graph replays. The reference reduces in fp32 over the ranks, rounds the sum
 the op does, and runs the read in fp64. Fused calls: the prefix bit for bit, the read within 0.03 of the
 reference. Calls above FUSED_MAX_TOKENS: bit for bit what custom_all_reduce + attn_res_gate give when called
 directly; their own distance to the fp64 reference (up to about 0.04 here) is printed, not judged.
+The public entry point CustomAllreduce.fused_allreduce_attn_res is checked too: the fused result where the
+kernel takes the shapes, None where it does not.
 
     python op_tests/multigpu_tests/test_fused_ar_attn_res.py --tp 8
 """
@@ -23,6 +25,7 @@ TOL = 3e-2
 CASES_M = (1, 3, 8, 9, 28, 32)
 CASES_NVB = (1, 5, 8)
 GRAPH_M = (8, 32)
+FACADE_M = (1, 8, 9)
 
 
 def _reference(parts_sum, residual, bank, nvb, cw, ow, eps=1e-6):
@@ -114,6 +117,24 @@ def _worker(rank, world, init_method):
                         nvb,
                     )
                 )
+    # The public entry point: CustomAllreduce.fused_allreduce_attn_res runs the fused kernel where it takes the
+    # shapes and returns None elsewhere, so the caller keeps its own all-reduce + read.
+    for m in FACADE_M:
+        nvb = 8
+        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+        residual = torch.empty_like(inp)
+        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+        s = fresh(m, inp, residual, bank)
+        got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+        torch.cuda.synchronize()
+        tag = f"M={m} nvb={nvb} CustomAllreduce.fused_allreduce_attn_res"
+        if not op.fuses(m, nvb):
+            rows.append((tag + " returns None", 0.0, True, got is None))
+            continue
+        if got is None:
+            rows.append((tag + " returned None", float("nan"), False, False))
+            continue
+        rows.append(check(tag, got, s, inp, residual, bank, nvb))
     for m in GRAPH_M:
         nvb = 8
         inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
@@ -150,6 +171,7 @@ def _worker(rank, world, init_method):
             )
     dist.barrier(group=group)
     op.close()
+    ca.close()
     return (rows, FUSED_MAX_TOKENS) if rank == 0 else None
 
 

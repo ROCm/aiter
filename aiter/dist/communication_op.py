@@ -77,6 +77,24 @@ def tensor_model_parallel_all_reduce_add(
     )
 
 
+def tensor_model_parallel_fused_allreduce_attn_res(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    bank: torch.Tensor,
+    nvb: int,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    score_eps: float = 1e-6,
+    out_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """All-reduce + AttnRes read in one kernel over the TP group, or None when
+    no fused kernel takes the inputs (see GroupCoordinator.fused_allreduce_attn_res)."""
+    _assert_no_custom_group("tensor_model_parallel_fused_allreduce_attn_res")
+    return get_tp_group().fused_allreduce_attn_res(
+        input_, residual, bank, nvb, cw, ow, score_eps, out_eps
+    )
+
+
 def tensor_model_parallel_fused_allreduce_rmsnorm(
     input_: torch.Tensor,
     residual_inp_: torch.Tensor,
