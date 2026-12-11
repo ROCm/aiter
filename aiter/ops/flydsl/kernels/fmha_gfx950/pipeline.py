@@ -1229,7 +1229,7 @@ class DualwaveFp8KernelContext:
             # Tile 0's page rides this lookup's round trip; init_tile_bounds zeroes it for an empty segment.
             self.page0_raw = fx.rocdl.s_buffer_load(self.bt_buf, self.bt_row_i32)
         else:
-            # The row's last page entry, -1 for an empty row: page_ids reads no entry past it.
+            # The row's last page entry, -1 for an empty row: page_ids replaces every entry past it.
             self.last_page_i32 = fx.Int32(
                 fx.arith.shrui(
                     self.seqlen_kv_i32 + fx.Int32(traits.KV_PAGE_SIZE - 1),
@@ -1252,36 +1252,30 @@ class DualwaveFp8KernelContext:
         """Pages of KV tile ``tile``, one SGPR each: [page_id_smem] at full pages, else its KV_SUBPAGES pages.
 
         Every id is a valid page of the row, whatever the table holds past it (padding may be -1 or out of
-        range): the tile is clamped as in page_id_smem, each sub-page entry to the row's last page, as Triton
-        clamps its table index, and an empty row reads page 0. Drop the lower clamp only where tile >= 0 is
-        known, which inside the KV loop also means the row has pages.
+        range): the tile is clamped as in page_id_smem, a sub-page entry past the row's last page takes the
+        tile's first page (its tokens are masked), and an empty row reads page 0. The full-page id needs no
+        empty-row case: only a tile below t_end dereferences it, and init_tile_bounds zeroes tile 0's. Drop the
+        lower clamp only where tile >= 0 is known, which inside the KV loop also means the row has pages.
         """
         traits = self.traits
         if const_expr(traits.KV_SUBPAGES == 1):
-            page = fx.Int32(self.page_id_smem(tile, lower_clamp))
-            if const_expr(lower_clamp):
-                page = (fx.Int32(self.split_t_end) > fx.Int32(0)).select(
-                    page, fx.Int32(0)
-                )
-            return [page]
+            return [fx.Int32(self.page_id_smem(tile, lower_clamp))]
         tile = fx.Int32(tile)
         last = fx.Int32(self.split_t_end) - fx.Int32(1)
         clamped = (tile < last).select(tile, last)
         if const_expr(lower_clamp):
             clamped = (clamped > fx.Int32(0)).select(clamped, fx.Int32(0))
         first = clamped * fx.Int32(traits.KV_SUBPAGES)
-        last_page = self.last_page_i32
-        if const_expr(lower_clamp):
-            last_page = (last_page > fx.Int32(0)).select(last_page, fx.Int32(0))
+        # One s_buffer_load_dwordx4 of the tile's entries, unclamped: an entry past the row (padding, another
+        # row's, or past the table, which reads 0) is loaded but replaced below.
+        words = fx.rocdl.s_buffer_load(self.bt_buf, self.bt_row_i32 + first, count=4)
+        raw = [fx.Int32(words[i]) for i in range_constexpr(traits.KV_SUBPAGES)]
         pages = []
         for i in range_constexpr(traits.KV_SUBPAGES):
-            entry = first + fx.Int32(i)
+            page = raw[i]
             if const_expr(i > 0):
                 # Entry 0 of a tile below t_end is a page of the row; later ones may pass its end.
-                entry = (entry < last_page).select(entry, last_page)
-            page = fx.Int32(
-                fx.rocdl.s_buffer_load(self.bt_buf, self.bt_row_i32 + entry)
-            )
+                page = (first + fx.Int32(i) <= self.last_page_i32).select(page, raw[0])
             if const_expr(lower_clamp):
                 page = (self.last_page_i32 < fx.Int32(0)).select(fx.Int32(0), page)
             pages.append(page)
