@@ -38,8 +38,12 @@ trap _on_signal TERM INT
 # retries against a deadline that sits inside it instead. Anchored here, at the start: the fetch,
 # the prompt check and the health probe all spend the same wall clock the agents do, and a budget
 # that starts counting after them can still overrun the job cap.
-: "${AITER_RUN_BUDGET:=6000}"      # 100 min, under the job's timeout-minutes of 120
-: "${AITER_AGENT_TIMEOUT:=2400}"   # 40 min per agent attempt; one default, read everywhere below
+# 40 min per agent was enough when one review ran alone; the 4-lane pool serves four at once
+# through the same GLM endpoint, and under that load workers measured 25-40+ min -- 2400s timed
+# out live on #8983/#8541 (2026-12-04) while the backend answered normally. 55 min x2 agents +
+# fetch fits in 115 min, still under the job's timeout-minutes of 120.
+: "${AITER_RUN_BUDGET:=6900}"      # 115 min, under the job's timeout-minutes of 120
+: "${AITER_AGENT_TIMEOUT:=3300}"   # 55 min per agent attempt; one default, read everywhere below
 # The two knobs are coupled, and the coupling has no other enforcement. A review runs TWO
 # agents in series -- the worker and the independent refuter -- and the budget gate below
 # refuses to START one that cannot finish inside the deadline. So if a raised
@@ -124,7 +128,11 @@ set -e
 # nothing, exits 1, and pipefail makes the whole substitution fail -- a fatal assignment that
 # killed run_one here, BEFORE any of the classification below could run. Every improvement to
 # that classification was unreachable in production while this line stayed unguarded.
-W="$(grep -oE 'WORK=[^[:space:]]+/review-pr-[A-Za-z0-9]+' "$FL" | tail -1 | cut -d= -f2 || true)"
+# `-a` is load-bearing too: a PR with binary artifacts (OPUS .co blobs) puts NUL bytes in
+# this tee'd log, and a grep without -a answers "binary file matches" instead of the match --
+# so a fetch that SUCCEEDED printed WORK= and was still reported as "fetch produced no WORK
+# dir" (#8283/#7979/#7983, 2026-12-04, failing identically on every retry).
+W="$(grep -aoE 'WORK=[^[:space:]]+/review-pr-[A-Za-z0-9]+' "$FL" | tail -1 | cut -d= -f2 || true)"
 if [ -z "$W" ] || [ ! -d "$W" ]; then
   # Name the cause the runner can act on. "check gh auth/token, network, git and disk" sends
   # someone hunting a broken credential when the credential is fine and a quota is empty --
@@ -171,7 +179,7 @@ fi
 say "WORK=$W"
 
 # The GLM backend can be slow or time out on a shared box. Give each agent AITER_AGENT_TIMEOUT
-# (default 2400s / 40min). A *timeout* is never retried -- a slow generation is slow on retry too;
+# (default 3300s / 55min). A *timeout* is never retried -- a slow generation is slow on retry too;
 # only a transient failure (dropped connection / 5xx) is retried, up to AITER_REVIEW_RETRIES
 # (default 2) attempts, requiring a non-empty output file to count the attempt as success.
 run_agent() {  # <label> <prompt-file> <out-file> <cmd...>
