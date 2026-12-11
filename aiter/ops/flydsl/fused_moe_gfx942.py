@@ -309,6 +309,9 @@ class Config:
                 return "block-scaled batch-1 Down exceeds the 64 KiB LDS capacity"
             if self.batch1_splitk_down and problem.inter_dim % 256:
                 return "the split-K batch-1 Down requires inter_dim divisible by 256"
+            if not self.batch1_splitk_down and problem.topk > 16:
+                # One 64-lane wave per route in a workgroup of at most 1024.
+                return "the block-scaled batch-1 Down runs at most 16 routes"
         if self.down_path == "atomic" and problem.quant_type != "per_1x128":
             return "the atomic-output Down is tuned for per_1x128 only"
         if not self.default_down:
@@ -436,6 +439,24 @@ def runs_clamped_silu(kernel_name: str, quant_type: QuantType) -> bool:
         row_config(kernel_name)
         return True
     return False
+
+
+def config_runs(
+    config_string, batch, model_dim, inter_dim, experts, topk, quant_type
+) -> bool:
+    """Whether ``config_string`` runs a call of this shape (no exception)."""
+    try:
+        _plan(
+            config_string,
+            batch,
+            (experts, 2 * inter_dim, model_dim),
+            (experts, model_dim, inter_dim),
+            topk,
+            quant_type,
+        )
+    except (RuntimeError, ValueError, KeyError, AssertionError):
+        return False
+    return True
 
 
 @lru_cache(maxsize=1024)
@@ -719,7 +740,11 @@ _ACTIVATION_STR = {
 
 @cache
 def _ones(size, device):
-    return torch.ones(size, dtype=torch.float32, device=device)
+    ones = torch.ones(size, dtype=torch.float32, device=device)
+    # Kept for every stream: wait for the fill once, so another stream (two
+    # micro-batches on two streams) never reads it before it lands.
+    torch.cuda.current_stream(device).synchronize()
+    return ones
 
 
 def _unit_weights(weights: torch.Tensor):
@@ -761,7 +786,7 @@ def _device_sort_workspace_bytes(batch, experts, topk, device_index):
     )
 
 
-_kept_sort_workspace_bytes = cache(_device_sort_workspace_bytes)
+_kept_sort_workspace_bytes = lru_cache(maxsize=4096)(_device_sort_workspace_bytes)
 
 
 def _sort_workspace_bytes(batch, experts, topk, device_index):
@@ -1364,6 +1389,27 @@ def _run_decode(
     return cur_out
 
 
+def _kernel_swiglu_limit(activation_str: str, swiglu_limit):
+    """The swiglu_limit compile key: one value per kernel the call runs.
+
+    SiLU clamps only at a finite positive bound, so 0 (vLLM's "no limit"), inf
+    and None all run the unclamped kernel, the one AOT prebuilds (None).
+    SwiGLU clamps at 7 for None and 0, and only inf turns its clamp off, so
+    only 0 folds into None there. SwigluStep requires a finite positive limit.
+    GELU takes no limit. Values come back as floats so equal limits share a
+    key; a negative or NaN SiLU limit raises.
+    """
+    if activation_str == "swiglustep":
+        return require_swiglustep_limit(swiglu_limit)
+    if activation_str == "gelu" or swiglu_limit is None:
+        return None
+    if activation_str == "swiglu":
+        return float(swiglu_limit) if swiglu_limit else None
+    from aiter.ops.moe_limits import normalize_swiglu_limit
+
+    return normalize_swiglu_limit(swiglu_limit)
+
+
 def run_flydsl_moe_gfx942(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1460,9 +1506,7 @@ def run_flydsl_moe_gfx942(
         topk_ids = topk_ids.to(torch.int32)
     if topk_weight.dtype != torch.float32:
         topk_weight = topk_weight.float()
-    if activation_str == "gelu":
-        # The clamp is a SiLU/SwiGLU option.
-        swiglu_limit = None
+    swiglu_limit = _kernel_swiglu_limit(activation_str, swiglu_limit)
     if activation_str == "swiglustep":
         if quant_type != QuantType.per_1x128:
             raise ValueError("SwigluStep requires block-scaled FP8 weights")
@@ -1495,7 +1539,6 @@ def run_flydsl_moe_gfx942(
             num_local_tokens = num_local_tokens.clamp(0, hidden_states.shape[0]).to(
                 torch.int32
             )
-        swiglu_limit = require_swiglustep_limit(swiglu_limit)
         config, problem = _step_plan(
             config_string,
             hidden_states.shape,
