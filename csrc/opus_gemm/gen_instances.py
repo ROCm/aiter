@@ -31,6 +31,7 @@ from opus_gemm_common import (
     a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list,
     a8w8_kernels_list,
     a8w8_scale_kernels_list,
+    a16w16_co_kernels_list,
     a16w16_flatmm_kernels_list,
     a16w16_flatmm_splitk_kernels_list,
     a16w16_kernels_list,
@@ -45,6 +46,10 @@ from opus_gemm_common import (
     gfx1250_clusterlaunch_kernels_list,
     gfx1250_kernels_list,
     gfx1250_splitk_fuse_kernels_list,
+)
+from opus_gemm_grouped_common import (
+    A4W4_GROUPED_CO_DIR,
+    a4w4_k_grouped_kids,
 )
 
 
@@ -324,6 +329,8 @@ SPLITK_TAGS = {
     "a16w16_clusterlaunch_tdm_splitk_ws",
     "a16w16_clusterlaunch_tdm_splitk_fuse",
     "a16w16_em3en4_lds1_pgr2_sk",
+    # gfx950 4-wave: pre-built fp32 split-K image + the shared gfx950 reduce.
+    "a16w16_4wave_ws",
     *_SPLITK,
 }
 
@@ -807,6 +814,27 @@ class opus_gemm_codegen:
                 _emit_non_workspace_map(f, arch, "bf16_t")
                 _emit_non_workspace_map(f, arch, "fp32_t")
                 _emit_workspace_map(f, arch)
+
+    def gen_a4w4_grouped_kid_table(self):
+        """Emit the gfx950 MXFP4 K-grouped kid table {kid, B_M, B_N, image name stem} of the kids whose images
+        are present (opus_gemm_grouped_common.py), for opus_gemm_grouped.cu.
+        """
+        rows = [
+            f'    {{ {kid}, {k.B_M}, {k.B_N}, "{k.name}" }},'
+            for kid, k in sorted(a4w4_k_grouped_kids.items())
+        ]
+        header = "opus_gemm_a4w4_grouped_kid_table.h"
+        with open_if_changed(os.path.join(self.working_path, header)) as f:
+            f.write(
+                "#pragma once\n"
+                "// SPDX-License-Identifier: MIT\n"
+                "// Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.\n"
+                "//\n"
+                "// Auto-generated. Do not edit. See gen_instances.py:gen_a4w4_grouped_kid_table.\n"
+                "// gfx950 MXFP4 K-grouped kids (images <name>_tn_f32.co) present: { kid, B_M, B_N, name }.\n"
+                f'#define OPUS_A4W4_GROUPED_CO_DIR "{A4W4_GROUPED_CO_DIR}"\n'
+                "#define OPUS_A4W4_K_GROUPED_KID_TABLE \\\n" + " \\\n".join(rows) + "\n"
+            )
 
     def gen_a8w8_kid_dispatch(self, kernels_dict):
         """Emit sorted A8W8 launcher tables for each interface."""
@@ -1324,6 +1352,7 @@ void
 
         self.gen_manifest_head(by_symbol)
         self.gen_a16w16_kid_dispatch(kernels_dict)
+        self.gen_a4w4_grouped_kid_table()
         self.gen_a8w8_kid_dispatch(kernels_dict)
         self.gen_bmm_mxscale_kid_dispatch(kernels_dict)
 
@@ -1434,6 +1463,16 @@ if __name__ == "__main__":
         "a16w16_cluster_tdm_splitk_ws": gfx1250_kernels_list,
         "a16w16_clusterlaunch_tdm_splitk_ws": gfx1250_clusterlaunch_kernels_list,
         "a16w16_clusterlaunch_tdm_splitk_fuse": gfx1250_splitk_fuse_kernels_list,
+        "a16w16_4wave": {
+            kid: instance
+            for kid, instance in a16w16_co_kernels_list.items()
+            if instance.kernel_tag == "a16w16_4wave"
+        },
+        "a16w16_4wave_ws": {
+            kid: instance
+            for kid, instance in a16w16_co_kernels_list.items()
+            if instance.kernel_tag == "a16w16_4wave_ws"
+        },
         "a16w16_4wave_co": {
             kid: instance
             for kid, instance in gfx1250_4wave_co_kernels_list.items()
