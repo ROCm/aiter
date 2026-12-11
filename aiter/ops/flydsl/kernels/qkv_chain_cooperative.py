@@ -1067,6 +1067,10 @@ def compile_qkv_cooperative(n_tokens: int, lookahead: tuple[int, int] | None = N
             i64_idx_st,
             i32_iq_st,
             i32_eps,
+            value_attrs={
+                # The inline-asm MFMAs keep their NI * RT accumulators in AGPRs.
+                "llvm.passthrough": [["amdgpu-agpr-alloc", str(4 * NI * RT)]],
+            },
         ).launch(grid=(KS * NB, 1, 1), block=(64 * NWG, 1, 1), stream=stream)
 
     launch_qkv_cooperative_satomic.kernel_name = name

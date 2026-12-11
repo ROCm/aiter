@@ -929,7 +929,8 @@ def gemm_a16w16_gfx950_kernel(
                         ),
                     )
                     c_vec = c_vec + peer_c_vec
-                global_offset = global_row * n + global_col
+                # A contiguous output can exceed 2^31 elements.
+                global_offset = fx.Int64(global_row) * n + global_col
                 write_cshuffle_vec_to_global(
                     out,
                     out_buf,
@@ -1211,7 +1212,7 @@ def gemm_a16w16_hti_gfx950_kernel(
                             cshuffle_r2g_vec_size, global_output_dtype
                         ),
                     )
-                    global_offset = global_row * n + global_col
+                    global_offset = fx.Int64(global_row) * n + global_col
                     write_cshuffle_vec_to_global(
                         out,
                         out_buf,

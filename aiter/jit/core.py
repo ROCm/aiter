@@ -295,6 +295,13 @@ AITER_CONFIG_MEGA_MOE_TP_BIGM = os.getenv(
     f"{AITER_ROOT_DIR}/aiter/configs/mega_moe_tp_bigm_tuned.csv",
 )
 
+# the chain of launches for decode-size steps (MegaMoeTP.forward_small): expert tiles and
+# router launch per padded row count
+AITER_CONFIG_MEGA_MOE_TP_CHAIN = os.getenv(
+    "AITER_CONFIG_MEGA_MOE_TP_CHAIN",
+    f"{AITER_ROOT_DIR}/aiter/configs/mega_moe_tp_chain_tuned.csv",
+)
+
 AITER_CONFIG_PAGED_MQA_LOGITS = os.getenv(
     "AITER_CONFIG_PAGED_MQA_LOGITS",
     f"{AITER_ROOT_DIR}/aiter/configs/paged_mqa_logits_tuned.csv",
@@ -545,6 +552,14 @@ class AITER_CONFIG:
             "AITER_CONFIG_MEGA_MOE_TP_BIGM",
             AITER_CONFIG_MEGA_MOE_TP_BIGM,
             "mega_moe_tp_bigm_tuned",
+        )
+
+    @property
+    def AITER_CONFIG_MEGA_MOE_TP_CHAIN_FILE(self):
+        return self.get_config_file(
+            "AITER_CONFIG_MEGA_MOE_TP_CHAIN",
+            AITER_CONFIG_MEGA_MOE_TP_CHAIN,
+            "mega_moe_tp_chain_tuned",
         )
 
     @property
@@ -823,6 +838,10 @@ class AITER_CONFIG:
 
                         cu_num = pd.to_numeric(df["cu_num"], errors="coerce")
                         df[c] = cu_num.map(gfx_from_cu_num)
+                    elif merge_name == "tuned_grouped_fmoe":
+                        # Grouped-MoE readers treat a blank cell as "use the
+                        # default"; "0" would override defaults that are not 0.
+                        df[c] = ""
                     else:
                         df[c] = str(_FILL_DEFAULTS.get(c, 0))
             source_pairs[i] = (path, df[all_cols])
@@ -1018,6 +1037,8 @@ def validate_and_update_archs():
         "gfx1151",
         "gfx1152",
         "gfx1153",
+        "gfx1170",
+        "gfx1171",
         "gfx1200",
         "gfx1201",
         "gfx1250",

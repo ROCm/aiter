@@ -596,8 +596,8 @@ class TestFmoeTunerTokenBucketIntegration(unittest.TestCase):
             if isinstance(n, ast.FunctionDef) and n.name == "MainFunc"
         )
         self.assertIn(
-            "--last --token-bucket-contract dp_shared",
-            ast.get_source_segment(source, main),
+            '"--last", "--token-bucket-contract", "dp_shared"',
+            " ".join(ast.get_source_segment(source, main).split()),
         )
 
 

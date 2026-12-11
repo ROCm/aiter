@@ -9,6 +9,7 @@
 #include "aiter_opus_plus.h"
 #include "aiter_stream.h"
 #include "mega_mhc.h"
+#include "mxfp8_group32_store.h"
 #include "opus/opus.hpp"
 #include <cstdlib>
 #include <limits>
@@ -142,64 +143,8 @@ struct MegaMHCQuantOutput
     template <int LANE_STRIDE = 1>
     __device__ __forceinline__ void store(opus::vector_t<opus::bf16_t, 8> norm, int i)
     {
-#if defined(__gfx950__)
         if constexpr(MXFP8)
-        {
-            // Quantize the rounded BF16 norm, matching FlyDSL ue8m0_quant.
-            // Reinterpret its bits so the compiler cannot bypass that rounding.
-            using u32x4      = opus::vector_t<unsigned, 4>;
-            const auto words = __builtin_bit_cast(u32x4, norm);
-            float amax       = 1e-10f;
-#pragma unroll
-            for(int k = 0; k < 4; ++k)
-            {
-                amax = fmaxf(amax, __uint_as_float((words[k] & 0x7fff) << 16));
-                amax = fmaxf(amax, __uint_as_float(words[k] & 0x7fff0000));
-            }
-            if constexpr(LANE_STRIDE == 16)
-            {
-                amax = fmaxf(amax, __shfl_xor(amax, 16, 64));
-                amax = fmaxf(amax, __shfl_xor(amax, 32, 64));
-            }
-            else
-            {
-                amax = fmaxf(amax,
-                             __int_as_float(__builtin_amdgcn_mov_dpp(
-                                 __float_as_int(amax), 0xb1, 15, 15, false)));
-                amax = fmaxf(amax,
-                             __int_as_float(__builtin_amdgcn_mov_dpp(
-                                 __float_as_int(amax), 0x4e, 15, 15, false)));
-            }
-            const unsigned bits = __float_as_uint(amax * (1.0f / 448.0f));
-            const int exponent  = min(max(static_cast<int>((bits + 0x7fffff) >> 23), 1), 254);
-            const float scale   = __uint_as_float(exponent << 23);
-            using bf16x2        = __bf16 __attribute__((ext_vector_type(2)));
-            using i16x2         = short __attribute__((ext_vector_type(2)));
-            opus::vector_t<unsigned, 2> packed;
-#pragma unroll
-            for(int d = 0; d < 2; ++d)
-            {
-                i16x2 pair{};
-                // Materialize scalars: HIP Clang can miscompile bit_cast directly
-                // on an ext_vector subscript by using the first element instead.
-                const unsigned lo = words[2 * d], hi = words[2 * d + 1];
-                pair = __builtin_amdgcn_cvt_scalef32_pk_fp8_bf16(
-                    pair, __builtin_bit_cast(bf16x2, lo), scale, false);
-                pair = __builtin_amdgcn_cvt_scalef32_pk_fp8_bf16(
-                    pair, __builtin_bit_cast(bf16x2, hi), scale, true);
-                packed[d] = __builtin_bit_cast(unsigned, pair);
-            }
-            const auto bytes = __builtin_bit_cast(opus::vector_t<uint8_t, 8>, packed);
-            // Temporal stores keep q/scale available to the following GEMM.
-            store_vector_nbytes<uint8_t, uint8_t, 8, 8>(codes, bytes, i);
-            opus::vector_t<uint8_t, 1> e;
-            e[0] = exponent;
-            // Only the lane owning the start of group32 writes its exponent. Buffer bounds
-            // discard the other lanes and any padded rows without divergent EXEC.
-            store_vector_nbytes<uint8_t, uint8_t, 1, 1>(
-                scales, e, i % 32 == 0 ? i / 32 : elements / 32);
-        }
-#endif
+            store_mxfp8_group32<LANE_STRIDE>(codes, scales, norm, i, elements);
     }
 };
 
