@@ -46,6 +46,15 @@ def _is_flydsl_stage2(stage2: Callable) -> bool:
     return func is _flydsl_stage2_wrapper or getattr(func, "_is_flydsl_stage2", False)
 
 
+def _stage2_is_flydsl(stage2: Callable, replaced: bool) -> bool:
+    """`stage2_is_flydsl` of the FlyDSL stage 1: the call's stage 2 launches through
+    `moe_kernels._run_compiled` or `mxmoe_dispatcher.run_compiled`, where
+    AITER_MOE_FUSED_S12 may fuse a held stage-1 launch into it. Opus, CK and CK-Tile
+    stage 2, and a stage 2 the call replaces (comm_fused), launch elsewhere."""
+    func = getattr(stage2, "func", stage2)
+    return not replaced and func in (_flydsl_stage2_wrapper, _flydsl_v2_stage2_wrapper)
+
+
 def _stage2_honors_runtime_reduce_override(stage2: Callable) -> bool:
     """Return whether stage2 reaches common runtime reduce resolution."""
     if not _is_flydsl_stage2(stage2):
@@ -228,6 +237,7 @@ def _flydsl_stage1_wrapper(
     fused_shared_w1_scale=None,
     shared_inter_bf16=None,
     stage2_skips_inter_pad: bool = False,
+    stage2_is_flydsl: bool = False,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -291,6 +301,7 @@ def _flydsl_stage1_wrapper(
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=moe_kernels.a16w4_shared_tile_from_params(parsed),
         stage2_skips_inter_pad=stage2_skips_inter_pad,
+        stage2_is_flydsl=stage2_is_flydsl,
     )
 
 

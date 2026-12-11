@@ -1345,8 +1345,13 @@ def _s2_args_std(
     )
 
 
-def _run_compiled(exe, args):
-    """Tuple-argument adapter for the existing MoE and AOT launch callers."""
+def _run_compiled(exe, args, stage2_is_flydsl=False):
+    """Tuple-argument adapter for the existing MoE and AOT launch callers.
+
+    stage2_is_flydsl: a stage-1 launch whose stage 2 in the same fused_moe call
+    launches here or through mxmoe_dispatcher.run_compiled, so AITER_MOE_FUSED_S12
+    may hold it until then (moe_fused_s12.py).
+    """
     return _dispatch_compiled(exe, *args)
 
 
@@ -1823,6 +1828,7 @@ def _flydsl_moe_stage1_impl(
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
     stage2_skips_inter_pad: bool = False,
+    stage2_is_flydsl: bool = False,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -2209,7 +2215,7 @@ def _flydsl_moe_stage1_impl(
         if stage2_skips_inter_pad and inter_dim_pad > 0:
             compile_kwargs["stage2_skips_inter_pad"] = True
     exe = _compile_kernel(**compile_kwargs)
-    _run_compiled(exe, args)
+    _run_compiled(exe, args, stage2_is_flydsl=stage2_is_flydsl)
 
     num_sorted_rows = sorted_token_ids.shape[0]
     use_splitk_bias = _is_splitk and bias is not None
@@ -2397,6 +2403,7 @@ def flydsl_moe_stage1(
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
     stage2_skips_inter_pad: bool = False,
+    stage2_is_flydsl: bool = False,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -2417,6 +2424,9 @@ def flydsl_moe_stage1(
     stage2_skips_inter_pad (v2_output_layout only): the consuming v2 stage2
     skips the inter_dim padding, so output columns past the unpadded width
     rounded up to 32 may be left unwritten.
+
+    stage2_is_flydsl: the stage 2 of the same fused_moe call is a FlyDSL launch
+    that AITER_MOE_FUSED_S12 sees, so it may hold this launch for that one.
 
     Returns:
         Basic:                      out
@@ -2466,6 +2476,7 @@ def flydsl_moe_stage1(
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
         stage2_skips_inter_pad=stage2_skips_inter_pad,
+        stage2_is_flydsl=stage2_is_flydsl,
     )
 
 

@@ -40,6 +40,7 @@ from .flydsl import (
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_wrapper,
     _needs_swiglu_bias_support,
+    _stage2_is_flydsl,
 )
 from .mxmoe import (
     _is_inline_sort_cfg,
@@ -521,6 +522,12 @@ class _FlydslStage1(Stage1):
         args["swiglu_limit"] = c["swiglu_limit"]
         if metadata.skip_inter_quant:
             args["v2_output_layout"] = True
+        # A stage 2 that wraps the plan's own one replaces it, as legacy's
+        # `_stage2_override` does (comm_fused).
+        if _stage2_is_flydsl(
+            metadata.stage2, "wraps" in run.plan.starting(Op.GEMM2).params
+        ):
+            args["stage2_is_flydsl"] = True
         args["situ_beta"] = activation.situ_beta
         args["situ_linear_beta"] = activation.situ_linear_beta
         return args

@@ -34,8 +34,9 @@ Use: `with moe_fused_s12.enabled(): aiter.fused_moe(...)` (op tests), or
 `install()` for a whole process (serving, env AITER_MOE_FUSED_S12=1), with `_fp8`
 stage-1 rows (mixed stage 2) or v2-layout stage-2 rows. The stage-1 launch of a
 fused_moe call is held back and launched together with the stage-2 launch of the
-same call; the reduction kernel after stage 2 is unchanged. Calls on one stream
-only (one workspace per device).
+same call; the reduction kernel after stage 2 is unchanged. Only a stage 1 whose
+stage 2 is a FlyDSL launch hooked here is held (the dispatcher's
+`stage2_is_flydsl`). Calls on one stream only (one workspace per device).
 """
 
 import contextlib
@@ -819,15 +820,17 @@ def _flush():
         _count("unfused")
 
 
-def _mk_hook(exe, args):
-    """moe_kernels._run_compiled: hold a stage-1 launch.
+def _mk_hook(exe, args, stage2_is_flydsl=False):
+    """moe_kernels._run_compiled: hold a stage-1 launch whose stage 2 is a FlyDSL
+    launch of the same call (`stage2_is_flydsl`, set by the dispatcher).
 
-    Fuse it with the next mixed stage-2 launch.
+    Fuse it with that launch, or launch it first if the pair does not fuse.
     """
     pend = getattr(_tls, "pend", None)
     # args[11]: tokens
     if (
-        pend is None
+        stage2_is_flydsl
+        and pend is None
         and _s1_candidate(C._FUSED_S12_BUILT.get(id(exe)))
         and args[11] <= MAX_ROWS
     ):
