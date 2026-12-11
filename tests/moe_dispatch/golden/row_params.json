@@ -5,14 +5,11 @@
   "a16w4 | flydsl.gemm2 | no candidates": 32,
   "a16wi4 | flydsl.gemm1 | no candidates": 48,
   "a16wi4 | flydsl.gemm2 | no candidates": 48,
-  "a8w8_blockscale | asm.fmoe_1stage | differs: xbf16": 5,
-  "a8w8_blockscale | asm.fmoe_1stage | not a candidate": 4,
   "a8w8_blockscale | impl.whole_graph | not a candidate": 4
  },
  "gfx942_cu80": {
   "a16w4 | flydsl.gemm1 | no candidates": 32,
   "a16w4 | flydsl.gemm2 | no candidates": 32,
-  "a8w8_blockscale | asm.fmoe_1stage | differs: xbf16": 4,
   "a8w8_blockscale | impl.whole_graph | differs: block_m": 3,
   "a8w8_blockscale | impl.whole_graph | no candidates": 96,
   "a8w8_blockscale | impl.whole_graph | not a candidate": 52
@@ -20,13 +17,10 @@
  "gfx950": {
   "a16w16 | ck.gemm1 | differs: nt": 13,
   "a16w16 | ck.gemm2 | differs: nt": 13,
-  "a16w4 | asm.fmoe_1stage | no candidates": 4,
   "a16w4 | cktile.gemm1 | no candidates": 24,
   "a16w4 | cktile.gemm2 | no candidates": 24,
   "a16w4 | flydsl.gemm1 | not a candidate": 15,
   "a16w4 | flydsl.gemm2 | not a candidate": 35,
-  "a4w4 | asm.fmoe_1stage | no candidates": 47,
-  "a4w4 | asm.fmoe_1stage | not a candidate": 18,
   "a4w4 | mxmoe.gemm1 | not a candidate": 7,
   "a4w4 | mxmoe.gemm1_raw | not a candidate": 9,
   "a4w4 | mxmoe.gemm2 | not a candidate": 8,
