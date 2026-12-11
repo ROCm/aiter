@@ -1039,6 +1039,17 @@ def test_an_instance_is_warmed_up_when_it_is_made(entry, monkeypatch):
     # without making an instance.
     [signature] = cw.signatures_of([(Model, (), dict(width=4, rank=5))])
     assert signature.key() == one._flydsl_call_signature.key()
+    # So does a function that makes one (a model's builder): it is run as
+    # far as the constructor, which is neither run nor warmed up there.
+    made.clear()
+    before = len(entry)
+
+    def build(width):
+        made.append(Model(width=width, rank=2))
+
+    [signature] = cw.signatures_of([(build, (4,))])
+    assert signature.key() == one._flydsl_call_signature.key()
+    assert not made and len(entry) == before and cw._local.collecting is None
 
 
 # --- Strict mode, and what a launch that builds is told ------------------------

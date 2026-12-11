@@ -1321,6 +1321,12 @@ def replayed_instance(name: str, **declared):
         def __init__(self, *args, **kwargs):
             if _compiling():
                 return init(self, *args, **kwargs)
+            local = _local
+            if local.collecting is not None and local.call is None:
+                # Made by a function :func:`warm_up` runs: its constructor's
+                # arguments are the call, and nothing is made.
+                local.collecting.append((site, args, kwargs))
+                raise _Collected
             active = _ACTIVE
             if active is None:
                 active = _activate()
