@@ -3224,8 +3224,8 @@ def launch_gemm_a8w4_tdm(
     selects which prepared spec to use. Supply all five
     ``arg_shared_*`` buffers: BF16 output, row-major FP8 input, 16x16
     preshuffled FP8 weights, row-major 1x32 input scales and raw 32x32 weight
-    scales (both E8M0 byte pointers). This initial path requires non-persistent
-    GEMM2 with k_waves=1 and split-K=1 for shared.
+    scales (both E8M0 byte pointers). Both regular and persistent grids support
+    shared down with k_waves=1 and split-K=1 for shared.
     The shared expert count must be >= 1. All
     five buffers then have a contiguous leading expert dimension; each expert
     receives its own FP8 activation from its gate/up stage, without dispatch.
@@ -3260,8 +3260,8 @@ def launch_gemm_a8w4_tdm(
     if const_expr(bool(shared_down)):
         if stage1_act or stage1_quant_out or has_bias or out_is_f16:
             raise ValueError("shared_down requires an unbiased BF16 GEMM2")
-        if persistent_workers or k_waves != 1:
-            raise ValueError("shared_down currently requires non-persistent k_waves=1")
+        if k_waves != 1:
+            raise ValueError("shared_down requires k_waves=1")
 
     gemm_task, block, _kname, cluster_m, layout = build_gemm_a8w4_tdm_task(
         K=K,
@@ -3433,6 +3433,27 @@ def launch_gemm_a8w4_tdm(
                     tdm_ops.tensor_wait(0)
             if const_expr(layout["defer_c_wait"]):
                 tdm_ops.tensor_wait(0)
+            if const_expr(shared_down):
+                # Routed output may outlive its task when waits are deferred.
+                # The waits above drain it; every wave must rendezvous before
+                # the FP8 task reuses the same arena with a different layout.
+                workgroup_barrier()
+                shared_tasks = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
+                for shared_task_id in range(
+                    fx.block_idx.x, shared_tasks, persistent_workers
+                ):
+                    shared_task(
+                        arg_shared_out,
+                        arg_shared_a,
+                        arg_shared_b,
+                        arg_shared_sa,
+                        arg_shared_sb,
+                        arg_shared_out,
+                        shared_m,
+                        shared_n,
+                        shared_k,
+                        shared_task_id,
+                    )
         elif const_expr(shared_down):
             # Place shared work after populated routed tiles, so padding CTAs
             # do not delay it past the last routed scatters. Keep i32_m as the
@@ -3509,9 +3530,10 @@ def launch_gemm_a8w4_tdm(
     )
     if const_expr(bool(shared_down)):
         shared_rows = shared_rows if sm == 0 else fx.Int32(sm)
-        shared_tiles = ceildiv(shared_rows, shared_spec[3]) * shared_n_tiles
-        shared_clusters = ceildiv(shared_tiles, cluster_m * cluster_n)
-        grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
+        if const_expr(not persistent_workers):
+            shared_tiles = ceildiv(shared_rows, shared_spec[3]) * shared_n_tiles
+            shared_clusters = ceildiv(shared_tiles, cluster_m * cluster_n)
+            grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
     launch_kernel = kernel if persistent_workers or shared_down else gemm_task
     launch_args = (
         kargs

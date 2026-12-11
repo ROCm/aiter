@@ -367,8 +367,10 @@ class MegaMoEGfx1250:
         down alongside GEMM2, then adds each shared output in combine.
         It requires fused scatter; pass neither shared_add nor
         shared_ready. Its input/scales describe the local hidden_states in
-        original token order and bypass dispatch. Fused shared down uses the
-        non-persistent, k_waves=1 GEMM2 path. Shared experts use the same S1F
+        original token order and bypass dispatch. Fused shared down supports
+        regular and persistent GEMM2 grids with k_waves=1. Persistent workers
+        finish their routed tiles, retire pending stores, then process local
+        shared tiles using the same LDS arena. Shared experts use the same S1F
         eligibility as routed-only execution, without a separate token limit.
         Shared tiles follow the routed configuration selected by that common
         receive bound; local shared input M only determines the local work size.

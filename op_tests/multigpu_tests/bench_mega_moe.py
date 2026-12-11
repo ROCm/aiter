@@ -81,6 +81,7 @@ Local FP8 shared experts (DSV4.1 Flash EP4, one layer):
       --acc_verify 1 --profile_table 0
     # Use --fp8_shared_experts 2 to check multiple shared FFNs, and -tpr 65
     # to cover a partial M tile. Set the count to 0 for the routed baseline.
+    # Set AITER_FLYDSL_PERSISTENT_WORKERS2=256 for persistent routed/shared down.
     # Set AITER_MEGA_S1F=0 to verify the internal standalone A8W8 fallback.
 
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
@@ -1473,7 +1474,7 @@ def main():
             )
             print(
                 "# local FP8 shared experts bypass dispatch; "
-                f"{quant_scope}; GEMM2 persistent workers=0",
+                f"{quant_scope}; GEMM2 workers follow the CSV/env configuration",
                 flush=True,
             )
         if skipped_unfused_compact:
@@ -1947,13 +1948,6 @@ def _parse_args():
             or args.dispatch_wire not in ("auto", "fp4")
         ):
             p.error("local FP8 shared experts require fused scatter and FP4 dispatch")
-        workers = os.environ.get(
-            "AITER_FLYDSL_PERSISTENT_WORKERS2",
-            os.environ.get("AITER_FLYDSL_PERSISTENT_WORKERS", "0"),
-        )
-        if int(workers):
-            p.error("local FP8 shared down requires AITER_FLYDSL_PERSISTENT_WORKERS2=0")
-        os.environ.setdefault("AITER_FLYDSL_PERSISTENT_WORKERS2", "0")
     if args.shared_experts is not None:
         p.error(
             "--shared_experts (a dense shared FFN added after the MoE) is gone; "
