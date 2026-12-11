@@ -50,7 +50,8 @@ try:
     )
     from aiter.ops.flydsl.kernels.comm.allreduce_shared import TILE_BYTES
 except Exception as exc:  # noqa: BLE001
-    # flydsl is absent or too old: nothing is served.
+    # flydsl is absent or too old, or a module of aiter moved: nothing is
+    # served, and create_sp_collectives logs the exception, which names it.
     fly_policy = None
     _flydsl_error = exc
 
@@ -177,7 +178,7 @@ def create_sp_collectives(quick) -> SequenceParallelCollectives | None:
     vote = None
     try:
         if fly_policy is None:
-            vote = f"FlyDSL cannot be imported: {_flydsl_error}"
+            vote = f"an import failed: {_flydsl_error!r}"
             logger.warning("INT4 sequence-parallel collectives declined: %s", vote)
         else:
             window = fly_policy.sp_int4_window(

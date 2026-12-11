@@ -333,11 +333,18 @@ def test_factory_returns_none_when_the_kernels_cannot_run(gfx950, monkeypatch):
 
 
 def test_factory_returns_none_without_flydsl_after_the_vote(monkeypatch, peers):
+    # The log names the import that failed, which need not be FlyDSL itself.
+    warnings = []
+    monkeypatch.setattr(sp.logger, "warning", lambda *a: warnings.append(a))
     monkeypatch.setattr(sp, "fly_policy", None)
+    monkeypatch.setattr(
+        sp, "_flydsl_error", ImportError("cannot import name 'TILE_BYTES' from 'x'")
+    )
     quick = FakeQuick()
     assert sp.create_sp_collectives(quick) is None
     assert quick.compiled == []
     assert peers.calls == [quick.group]
+    assert len(warnings) == 1 and "TILE_BYTES" in warnings[0][1]
 
 
 @pytest.mark.parametrize("fails", ["detect_arch", "allocation", "link"])
