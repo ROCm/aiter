@@ -3,10 +3,12 @@
 
 """Multi-rank correctness and timing for the pre-attention monokernel.
 
-One row per (world_size, profile, rows, heads, K, prep, gemm). Every row checks, on every
-rank and for four consecutive calls (both receive-buffer parities twice; with --wrap, the
-first two take a set of counters across their 32-bit wrap; the last two run on new
-activations whose amax differs, so that a scale left from the call before fails):
+One row per (world_size, profile, rows, heads, K, prep, gemm, hadamard), hadamard being the
+Q/K Hadamard of the prep: the profile's, or on for a profile without one (int8-e4m3). Every
+row checks, on every rank and for four consecutive calls (both receive-buffer parities
+twice; with --wrap, the first two take a set of counters across their 32-bit wrap; the last
+two run on new activations whose amax differs, so that a scale left from the call before
+fails):
   - the fused projections against the host GEMM's standalone prep and maxima GEMMs, bit for
     bit;
   - Q's and K's row factors (the prep's row-factor op) against PyTorch;
@@ -15,9 +17,10 @@ activations whose amax differs, so that a scale left from the call before fails)
 then times one call. A call on another device's stream, and one after close(), must be
 refused without moving the session on. Each world first checks that a setup failure, and a
 first-call compile failure, on one rank raise on every rank. Configurations the monokernel
-refuses are skipped. Before the worlds run, MORI_ENABLE_SDMA off and a cached MORI window
-(CCO_UNCACHED_WINDOW=0, or a HIP runtime before 7.14) must be refused, a MORI that only
-AITER_MORI_PATH reaches accepted, and shapes past the host GEMM's 32-bit offsets refused.
+refuses are skipped. Before the worlds run, MORI_ENABLE_SDMA off, a cached MORI window
+(CCO_UNCACHED_WINDOW=0, or a HIP runtime before 7.14) and a prep without the Hadamard of a
+profile that has one must be refused, a MORI that only AITER_MORI_PATH reaches accepted,
+and shapes past the host GEMM's 32-bit offsets refused.
 
 A world reruns, up to three times, when no rank reports an error and every rank that died
 by a signal was bootstrapping MORI (its shmem or a session's communicator), as in MORI's
@@ -54,15 +57,15 @@ ATTEMPTS = 3
 _CTX = SimpleNamespace()
 
 
-def _prep(name, profile):
+def _prep(name, hadamard):
     from aiter.ops.flydsl.pre_attention_monokernel import PrepSpec
 
     if name == "wan":
-        return PrepSpec("rms_across_heads", "interleaved", True, profile.hadamard, EPS)
+        return PrepSpec("rms_across_heads", "interleaved", True, hadamard, EPS)
     if name == "per_head":
-        return PrepSpec("rms_per_head", "rotate_half", True, profile.hadamard, EPS)
+        return PrepSpec("rms_per_head", "rotate_half", True, hadamard, EPS)
     if name == "flux3":
-        return PrepSpec("rms_per_head", "interleaved", False, profile.hadamard, EPS)
+        return PrepSpec("rms_per_head", "interleaved", False, hadamard, EPS)
     raise ValueError(f"unknown prep {name!r}")
 
 
@@ -91,7 +94,7 @@ def _exact(actual, expected, label):
         raise AssertionError(f"{label}: mismatch")
 
 
-def _build(profile_name, rows, heads, K, prep_name, gemm):
+def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
     """The monokernel, its reference and a timed call for one case on this rank."""
     import flydsl.expr as fx
 
@@ -108,7 +111,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm):
 
     rank, world, device = _CTX.rank, _CTX.world_size, _CTX.device
     profile = attention_a2a_profile(profile_name)
-    prep = _prep(prep_name, profile)
+    prep = _prep(prep_name, hadamard)
     R = heads * HEAD_DIM
     seq_full = rows * world
     valid_kv_len = seq_full - KV_TRIM if profile.direct_kv_output else None
@@ -336,7 +339,7 @@ def _check_one_rank_failures():
     from aiter.ops.flydsl.kernels import pre_attention_monokernel_hooks as hooks
 
     rank, last = _CTX.rank, _CTX.world_size - 1
-    case = ("e4m3-e4m3", 1024, 16, 2048, "wan", "int8")
+    case = ("e4m3-e4m3", 1024, 16, 2048, "wan", "int8", True)
 
     def inject(owner, name, what):
         if rank != last:
@@ -418,14 +421,19 @@ STEPS = (
 
 
 @benchmark()
-def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, wrap):
-    label = f"{profile} rows={rows} heads={heads} K={K} {prep} {gemm} wrap={wrap}"
+def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, hadamard, wrap):
+    label = (
+        f"{profile} rows={rows} heads={heads} K={K} {prep} {gemm} "
+        f"hadamard={hadamard} wrap={wrap}"
+    )
     mono = None
     for step, new_inputs in STEPS:
         failure = None
         try:
             if mono is None:
-                mono, call, check, draw = _build(profile, rows, heads, K, prep, gemm)
+                mono, call, check, draw = _build(
+                    profile, rows, heads, K, prep, gemm, hadamard
+                )
                 if wrap is not None:
                     _before_wrap(mono, wrap)
             if step == "call 3":
@@ -656,6 +664,14 @@ def _check_extents():
         assert reason is None, (gemm, reason)
 
 
+def _check_hadamard_refusal():
+    """A prep may add the Q/K Hadamard to a profile without one, not drop a profile's."""
+    added = _unsupported(profile="int8-e4m3", prep=_prep("wan", True))
+    assert added is None, added
+    dropped = _unsupported(profile="e4m3-e4m3", prep=_prep("wan", False))
+    assert dropped is not None and "Hadamard" in dropped, dropped
+
+
 def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -715,6 +731,15 @@ def main():
         help="host GEMM: int8 (INT8 4-wave) or a6w6 (MXFP6 A6W6 4-wave)",
     )
     parser.add_argument(
+        "--hadamards",
+        type=str,
+        nargs="*",
+        choices=("profile", "on"),
+        default=["profile", "on"],
+        help="Q/K Hadamard of the prep: the profile's (profile) or on (on), which "
+        "differ on a profile without one (int8-e4m3)",
+    )
+    parser.add_argument(
         "--wrap",
         choices=("blocks", "workgroups"),
         default=None,
@@ -730,6 +755,12 @@ def main():
         pre_attention_monokernel_unsupported,
     )
 
+    hadamards = {
+        name: sorted(
+            {attention_a2a_profile(name).hadamard or h == "on" for h in args.hadamards}
+        )
+        for name in args.profiles
+    }
     shapes = [tuple(int(v) for v in shape.split(",")) for shape in args.shapes]
     worlds = []
     for world_size in args.world_sizes:
@@ -737,31 +768,33 @@ def main():
         for (m, heads, k), profile, prep, gemm in itertools.product(
             shapes, args.profiles, args.preps, args.gemms
         ):
-            case = (profile, m, heads, k, prep, gemm, args.wrap)
             spec = attention_a2a_profile(profile)
-            reason = pre_attention_monokernel_unsupported(
-                world_size=world_size,
-                rows=m,
-                K=k,
-                heads=heads,
-                profile=spec,
-                gemm=gemm,
-                prep=_prep(prep, spec),
-                valid_kv_len=(
-                    m * world_size - KV_TRIM if spec.direct_kv_output else None
-                ),
-            )
-            if reason is None:
-                cases.append(case)
-            else:
-                aiter.logger.warning(
-                    "skipping world %d, case %s: %s", world_size, case, reason
+            for hadamard in hadamards[profile]:
+                case = (profile, m, heads, k, prep, gemm, hadamard, args.wrap)
+                reason = pre_attention_monokernel_unsupported(
+                    world_size=world_size,
+                    rows=m,
+                    K=k,
+                    heads=heads,
+                    profile=spec,
+                    gemm=gemm,
+                    prep=_prep(prep, hadamard),
+                    valid_kv_len=(
+                        m * world_size - KV_TRIM if spec.direct_kv_output else None
+                    ),
                 )
+                if reason is None:
+                    cases.append(case)
+                else:
+                    aiter.logger.warning(
+                        "skipping world %d, case %s: %s", world_size, case, reason
+                    )
         if cases:
             worlds.append((world_size, cases))
     if not worlds:
         return 0
     _check_env_refusals()
+    _check_hadamard_refusal()
     _check_mori_path()
     _check_extents()
     rows = []
