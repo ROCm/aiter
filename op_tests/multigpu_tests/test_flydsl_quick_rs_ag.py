@@ -71,6 +71,11 @@ inputs (``--operation``):
 Candidates:
 
 * ``rccl``: ``dist.reduce_scatter_tensor`` / ``all_gather_into_tensor``.
+* ``car``: aiter's HIP ``CustomAllreduce`` reduce-scatter and all-gather
+  (``custom_reduce_scatter`` / ``custom_all_gather``), the kernels production
+  dispatch picks over RCCL where its size gates accept the payload. It is
+  captured under ``graph_capture()``, as production captures it. Absent from a
+  row where a gate declines the payload, and with ``--no-car``.
 * ``fly_<level>``: ``FlyQuickRsAg`` at each level of ``--level``. ``RAW``
   is an all-gather level only: it gathers the bf16 shard's bytes.
 * ``fly_ar_<codec>`` (``rs_ag`` only): ``FlyQuickAllReduce`` mesh, Lamport.
@@ -103,6 +108,14 @@ import torch  # noqa: E402
 
 import aiter  # noqa: E402
 from aiter import dtypes  # noqa: E402
+from aiter.dist.parallel_state import (  # noqa: E402
+    destroy_distributed_environment,
+    destroy_model_parallel,
+    ensure_model_parallel_initialized,
+    get_tp_group,
+    init_distributed_environment,
+    set_custom_all_reduce,
+)
 from aiter.dist.utils import (  # noqa: E402
     get_distributed_init_method,
     get_ip,
@@ -644,8 +657,31 @@ def _time_eager(thunks, group, *, rounds, calls=EAGER_CALLS):
     return {n: statistics.median(v) for n, v in samples.items()}
 
 
+def _car_ag(ca, shard, last):
+    """``CustomAllreduce``'s all-gather of *shard*, as production calls it. Its
+    result is a new tensor each call; ``last["car"]["out"]`` is the latest."""
+    holder = last["car"] = {}
+
+    def thunk():
+        holder["out"] = ca.custom_all_gather(shard)
+
+    return thunk
+
+
+def _car_pair(ca, full, mid, last):
+    """``CustomAllreduce``'s reduce-scatter of *full* into *mid*, then its
+    all-gather of *mid*, as ``_car_ag``."""
+    holder = last["car"] = {}
+
+    def thunk():
+        ca.custom_reduce_scatter(full, mid, 0)
+        holder["out"] = ca.custom_all_gather(mid)
+
+    return thunk
+
+
 def _bench_worker(
-    *, rank, tp, init_method, shapes, operations, levels, reps, rounds, eager
+    *, rank, tp, init_method, shapes, operations, levels, reps, rounds, eager, car
 ):
     import torch.distributed as dist
 
@@ -654,14 +690,22 @@ def _bench_worker(
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    dist.init_process_group(
-        backend="nccl",
-        init_method=init_method,
-        world_size=tp,
-        rank=rank,
-        device_id=device,
+    # Join a TP group as production does, with ``CustomAllreduce`` built for
+    # the ``car`` candidate. This test builds its own FlyDSL engines, so the
+    # dispatcher must not build more.
+    os.environ["AITER_FLY_AR"] = "0"
+    os.environ["AITER_QUICK_REDUCE_QUANTIZATION"] = "NONE"
+    os.environ.pop("AITER_FLY_RS_AG", None)
+    set_custom_all_reduce(car)
+    init_distributed_environment(
+        world_size=tp, rank=rank, distributed_init_method=init_method
     )
-    gloo = dist.new_group(backend="gloo")
+    ensure_model_parallel_initialized(tp, 1)
+    tp_group = get_tp_group()
+    gloo = tp_group.cpu_group
+    ca = tp_group.device_communicator.ca_comm if car else None
+    if ca is not None and ca.disabled:
+        ca = None
     level_of = {"FP": m.FP, "INT8": m.INT8, "INT6": m.INT6, "INT4": m.INT4}
     max_bytes = max(t * h for t, h in shapes) * 2
     rsag = {
@@ -713,11 +757,15 @@ def _bench_worker(
         else:
             ref = total
 
-        thunks, outs = {}, {}
+        thunks, outs, last = {}, {}, {}
         if op == "rs":
             o = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
             thunks["rccl"] = lambda o=o: dist.reduce_scatter_tensor(o, full)
             outs["rccl"] = o
+            if ca is not None and ca.should_custom_rs(full, 0):
+                o = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
+                thunks["car"] = lambda o=o: ca.custom_reduce_scatter(full, o, 0)
+                outs["car"] = o
             for lv, eng in rsag.items():
                 o = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
                 thunks[f"fly_{lv}"] = lambda o=o, eng=eng: eng.reduce_scatter(full, o)
@@ -726,6 +774,10 @@ def _bench_worker(
             o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
             thunks["rccl"] = lambda o=o: dist.all_gather_into_tensor(o, shard)
             outs["rccl"] = o
+            if ca is not None and ca.should_custom_ag(shard):
+                # custom_all_gather returns a new tensor each call; keep the
+                # last one, which is where the graph's replay writes.
+                thunks["car"] = _car_ag(ca, shard, last)
             for lv, eng in rsag.items():
                 o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
                 thunks[f"fly_{lv}"] = lambda o=o, eng=eng: eng.all_gather(shard, o)
@@ -744,6 +796,12 @@ def _bench_worker(
 
             thunks["rccl"] = _rccl_pair
             outs["rccl"] = o
+            if (
+                ca is not None
+                and ca.should_custom_rs(full, 0)
+                and ca.should_custom_ag(mid)
+            ):
+                thunks["car"] = _car_pair(ca, full, mid, last)
             for lv, eng in rsag.items():
                 mid = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
                 o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
@@ -759,7 +817,11 @@ def _bench_worker(
                 thunks[f"fly_ar_{codec}"] = lambda o=o, eng=eng: eng.allreduce(full, o)
                 outs[f"fly_ar_{codec}"] = o
 
-        graphs = {n: fab.capture(fn, plain=True) for n, fn in thunks.items()}
+        # ``graph_capture()`` is a collective when CustomAllreduce is built, so
+        # every rank captures the same candidates in the same order.
+        graphs = {n: fab.capture(fn) for n, fn in thunks.items()}
+        for name, holder in last.items():
+            outs[name] = holder["out"]
         us = fab.time_graphs(graphs, gloo, reps=reps, rounds=rounds)
         for name, gr in graphs.items():
             fab.graded_replay(gr, outs[name], gloo)
@@ -775,9 +837,12 @@ def _bench_worker(
     engines = list(rsag.values()) + list(ar.values())
     if raw_eng is not None and raw_eng not in engines:
         engines.append(raw_eng)
+    torch.cuda.synchronize()
+    dist.barrier(group=gloo)
     for eng in engines:
         eng.close()
-    dist.destroy_process_group()
+    destroy_model_parallel()
+    destroy_distributed_environment()
     return rows
 
 
@@ -796,7 +861,7 @@ def _bench_rows(per_rank, tp, gfx):
             "hidden": row["hidden"],
             "KiB": full_bytes / 1024,
         }
-        base = None
+        base = car_us = None
         for name in row["res"]:
             got = fab.collapse([r[i]["res"][name] for r in per_rank])
             del got["variant"]
@@ -809,6 +874,10 @@ def _bench_rows(per_rank, tp, gfx):
                 base = got["us"]
             else:
                 out[f"{name} vs rccl"] = fab.speedup(base, got["us"])
+            if name == "car":
+                car_us = got["us"]
+            elif car_us is not None and name != "rccl":
+                out[f"{name} vs car"] = fab.speedup(car_us, got["us"])
         rows.append(out)
     return rows
 
@@ -835,6 +904,7 @@ def _bench(args, tps, link):
             reps=args.reps,
             rounds=args.rounds,
             eager=args.eager,
+            car=not args.no_car,
         )
         rows += _bench_rows(per_rank, tp, get_gfx())
     tables = []
@@ -849,7 +919,8 @@ def _bench(args, tps, link):
             op_rows,
             candidates=names,
             title=f"FlyQuickRsAg {op}",
-            geomean=[f"{n} vs rccl" for n in names if n != "rccl"],
+            geomean=[f"{n} vs rccl" for n in names if n != "rccl"]
+            + [f"{n} vs car" for n in names if "car" in names and n not in ("rccl", "car")],
         )
     for title, df in tables:
         aiter.logger.info("%s (markdown):\n%s", title, fab.to_markdown(df))
@@ -859,7 +930,11 @@ def _bench(args, tps, link):
         [
             "- rccl: `reduce_scatter_tensor` / `all_gather_into_tensor`; rs_ag "
             "adds `fly_ar_<codec>`, the Lamport mesh all-reduce, as the lower bound",
-            "- `X vs rccl` is `rccl us / X us`: above 1.0 the candidate is faster",
+            "- car: aiter `CustomAllreduce` `custom_reduce_scatter` / "
+            "`custom_all_gather`, as production dispatch calls them; absent "
+            "where its size gates decline the payload",
+            "- `X vs rccl` is `rccl us / X us` (`X vs car` likewise): above 1.0 "
+            "the candidate is faster",
         ],
     )
     fab.write_outputs(args, "FlyQuickRsAg bench", header, tables, rows)
@@ -956,6 +1031,12 @@ def main():
         "--eager", action="store_true", help="bench: also time eager calls"
     )
     ap.add_argument(
+        "--no-car",
+        action="store_true",
+        help="bench: leave out the CustomAllreduce reduce-scatter and all-gather\n"
+        "(and the IPC pools it allocates).",
+    )
+    ap.add_argument(
         "--extended",
         action="store_true",
         help="verify: add the stress and large cases to the run",
@@ -977,7 +1058,12 @@ def main():
     fab.check_bench_args(ap, args)
     bench = args.scenario == "bench"
     only = (
-        (("-s/--mnk", args.mnk), ("--operation", args.operation), ("--eager", args.eager))
+        (
+            ("-s/--mnk", args.mnk),
+            ("--operation", args.operation),
+            ("--eager", args.eager),
+            ("--no-car", args.no_car),
+        )
         if not bench
         else (
             ("--extended", args.extended),

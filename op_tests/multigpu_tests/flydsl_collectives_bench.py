@@ -12,9 +12,8 @@ method. It also reads the candidate files (``load_candidates``) through which
 the tuning suite pins FlyDSL configurations.
 
 ``test_flydsl_quick_rs_ag.py`` (reduce-scatter and all-gather) uses the same
-timing, grading and reporting functions, with plain-stream graph capture
-(``capture(..., plain=True)``) and without the all-reduce-only options of
-``add_bench_args``.
+timing, grading and reporting functions, without the all-reduce-only options
+of ``add_bench_args``.
 
 The comparison is meant to be unbiased between the candidates. Every rule
 below removes a difference that is in the harness, not in the kernel:
@@ -136,33 +135,22 @@ def cdr_variant(
     return "2stage"
 
 
-def capture(
-    thunk, inner: int = GRAPH_INNER, *, plain: bool = False
-) -> torch.cuda.CUDAGraph:
+def capture(thunk, inner: int = GRAPH_INNER) -> torch.cuda.CUDAGraph:
     """A CUDA graph of *inner* back-to-back calls of *thunk*.
 
     *thunk* runs once before the capture, so no JIT compile or first-call
     allocation is captured. ``graph_capture()`` is a collective when
     ``CustomAllreduce`` is built, so every rank must capture the same
     candidates in the same order.
-
-    *plain* captures on a new side stream with ``torch.cuda.graph`` alone, for
-    candidates that need no IPC registration of their buffers and run without
-    aiter's parallel state (the reduce-scatter and all-gather engines).
     """
+    from aiter.dist.parallel_state import graph_capture
+
     thunk()
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
-    if plain:
-        with torch.cuda.graph(g, stream=torch.cuda.Stream()):
-            for _ in range(inner):
-                thunk()
-    else:
-        from aiter.dist.parallel_state import graph_capture
-
-        with graph_capture() as gc, torch.cuda.graph(g, stream=gc.stream):
-            for _ in range(inner):
-                thunk()
+    with graph_capture() as gc, torch.cuda.graph(g, stream=gc.stream):
+        for _ in range(inner):
+            thunk()
     torch.cuda.synchronize()
     return g
 
