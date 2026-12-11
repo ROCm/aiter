@@ -529,7 +529,8 @@ def _varctx_num_ctas(
 ) -> int:
     if min(batch_size, next_n, cu_count, waves_per_eu) <= 0:
         raise ValueError(
-            "VarCtx batch, query count, CU count and waves must be positive"
+            f"VarCtx batch ({batch_size}), query count ({next_n}), "
+            f"CU count ({cu_count}) and waves ({waves_per_eu}) must be positive"
         )
     # Each query needs a workgroup, even if the batch needs more than one wave.
     return max(cu_count * waves_per_eu, batch_size * next_n)
