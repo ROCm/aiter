@@ -2007,7 +2007,8 @@ void topk_gating_launch(const topk_gating_params& p)
             if constexpr(SF == SCORE_SQRTSOFTPLUS)
             {
                 const bool mi308x_shape = std::is_same_v<scalar_t, hip_bfloat16> &&
-                                          std::is_same_v<bias_scalar_t, float> && need_renorm &&
+                                          std::is_same_v<bias_scalar_t, float> && p.bias != nullptr &&
+                                          need_renorm &&
                                           topk == 6 && p.num_shared_experts == 0 && num_tokens <= 4096;
                 if(num_experts == 384 && topk <= 8 && topk_gating_wave64_vwave_arch(mi308x_shape))
                 {
