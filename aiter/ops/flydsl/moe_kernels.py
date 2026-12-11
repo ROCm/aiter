@@ -2513,6 +2513,8 @@ def _flydsl_moe_stage2_impl(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    k_wave: int = 1,
+    prefetch: int = 0,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
@@ -2523,6 +2525,11 @@ def _flydsl_moe_stage2_impl(
         raise NotImplementedError(
             "the shared expert runs only on the a16w-mix (bf16 activation) "
             f"stage-2 kernels, not a_dtype={a_dtype} b_dtype={b_dtype}"
+        )
+    if (k_wave != 1 or prefetch) and not (a_dtype == "bf16" and b_dtype == "fp4"):
+        raise NotImplementedError(
+            "stage-2 k_wave and prefetch run only on the a16w4 (bf16 x mxfp4) "
+            f"kernel, not a_dtype={a_dtype} b_dtype={b_dtype}"
         )
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         # a16w-mix down-proj (a16w4 mxfp4 / a16wi4 int4 / a16w16 bf16). Default
@@ -2620,6 +2627,8 @@ def _flydsl_moe_stage2_impl(
             shared_inter_bf16=shared_inter_bf16,
             fused_shared_w2=fused_shared_w2,
             fused_shared_w2_scale=fused_shared_w2_scale,
+            k_wave=k_wave,
+            prefetch=prefetch,
             **_a16w4_shared_tile(shared_tile, 2),
         )
         if _epilog == "reduce" and not return_per_slot:
@@ -2885,6 +2894,8 @@ def flydsl_moe_stage2(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    k_wave: int = 1,
+    prefetch: int = 0,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
@@ -2916,6 +2927,9 @@ def flydsl_moe_stage2(
         takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8
         here. A caller whose sort zeroed `out` (or not) by an earlier reading passes
         that reading, so that the mode here agrees with it.
+
+    k_wave, prefetch: a16w4 (bf16 x mxfp4) only; split K across the waves and
+        pipeline the K loop `prefetch` tiles deep (`flydsl_a16w4_gemm2`).
     """
     return _flydsl_moe_stage2_impl(
         inter_states=inter_states,
@@ -2957,6 +2971,8 @@ def flydsl_moe_stage2(
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
         requires_reduce=requires_reduce,
+        k_wave=k_wave,
+        prefetch=prefetch,
     )
 
 

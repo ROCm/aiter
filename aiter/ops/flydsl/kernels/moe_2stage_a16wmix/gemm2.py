@@ -755,7 +755,9 @@ def compile_gemm2_a16w4_port(
     _a_bytes = k_wave * _a_stages * BM * KH_TILE_BYTES
     # k_wave reduce-scatter scratch: 4 waves x 64 lanes x (num_acc_n*m_repeat) vec4 f32.
     _kw_scratch = (
-        4 * 64 * ((TILE_N // (4 // k_wave)) // 16) * (BM // 16) * 16 if k_wave > 1 else 0
+        4 * 64 * ((TILE_N // (4 // k_wave)) // 16) * (BM // 16) * 16
+        if k_wave > 1
+        else 0
     )
     _a_bytes = max(_a_bytes, _kw_scratch)
     _reuse_bytes = max(_a_bytes, BM * TILE_N * 4)
