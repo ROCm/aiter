@@ -135,9 +135,15 @@ SUM_LOG2 = 8
 SUM_CHAINS = 2
 SUM_CHAINS_FP8 = 4
 SUM_LIMIT = float(2**SUM_LOG2)
-# Finite, so a QK accumulator started at it keeps the score to 2**-11: any score
-# above -3968 (log2 units) overflows exp2 and sets the reference.
+# Marks a row that has not seen a visible key. Finite, because the two-term FP8
+# QK seeds its accumulator with the reference and recovers the raw maximum by
+# subtracting it, which infinity or NaN would destroy. Being finite it is also a
+# value a real reference could take, so rescale steps a reference landing on it
+# to NREF_SET, one ULP up. That is the resolution the QK accumulator already
+# works at here, so the step costs nothing and keeps "unset" a state no row
+# reaches by accident.
 NREF_UNSET = float(2.0**12)
+NREF_SET = NREF_UNSET + 2.0**-11  # one float32 ULP at 2**12
 
 
 def shared_ptr(elem_ty):
@@ -153,8 +159,23 @@ def fp8_words(vf32):
     The low pair occupies the word's low bytes. The MFMA reads those bytes by
     position, so the order is part of the contract and not an implementation
     detail.
+
+    The packed ROCDL op does the conversion rather than the typed
+    ``Vector.to(Float8E4M3FN)``. On the FlyDSL this package pins, the typed
+    form traces but does not reach machine code: the ``arith.truncf`` it emits
+    for ``vector<8xf32>`` to ``vector<8xf8E4M3FN>`` has no LLVM translation,
+    so every optimized FP8 kernel fails to build. Tracing alone does not show
+    this; it appears when a kernel is exported. Revisit only against a FlyDSL
+    that lowers that vector truncation.
     """
-    return vf32.to(fx.Float8E4M3FN).bitcast(fx.Int32)
+    words = []
+    for i in range_constexpr(vf32.shape[0] // 4):
+        b = i * 4
+        # The first conversion writes only the low half; the second overwrites
+        # the high half, so the seed value is dead and any constant will do.
+        lo = fx.rocdl.cvt_pk_fp8_f32(T.i32, vf32[b], vf32[b + 1], fx.Int32(0), False)
+        words.append(fx.rocdl.cvt_pk_fp8_f32(T.i32, vf32[b + 2], vf32[b + 3], lo, True))
+    return fx.Vector.from_elements(words, dtype=fx.Int32)
 
 
 # --- tile kernel ----------------------------------------------------------------
@@ -836,7 +857,14 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                 # from it can overflow exp2, so that row drops its l and O rather
                 # than scaling them.
                 alpha = take.select(zero, alpha)
+                # A reference of exactly -NREF_UNSET would store the marker and
+                # leave the row looking unset, so the next tile would discard
+                # what this one accumulated and the epilogue would call the row
+                # empty. Step off the marker instead; see NREF_SET.
                 m_new = -ms_new
+                m_new = (m_new == fx.Float32(NREF_UNSET)).select(
+                    fx.Float32(NREF_SET), m_new
+                )
                 out_m.append(m_new)
                 out_l.append(st[M + m] * alpha)
                 alpha_b = fx.full(4, alpha, fx.Float32)
@@ -927,13 +955,27 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
         def widen(words):
             """The FP8 bytes of i32 ``words``, in order, as BF16.
 
-            E4M3 is a subset of BF16's range and precision, so this is exact.
+            E4M3 is a subset of BF16's range and precision, so this is exact,
+            and a unit scale keeps the scaled instruction exact too.
+
+            The packed ROCDL op does this rather than a typed bitcast to
+            ``Float8E4M3FN`` followed by ``Vector.to(BFloat16)``. On the
+            FlyDSL this package pins, that bitcast leaves a
+            ``builtin.unrealized_conversion_cast`` from ``vector<16xi8>``
+            which has no LLVM translation, so the kernel fails to export.
+            Revisit only against a FlyDSL that resolves that cast.
             """
-            return (
-                fx.Vector.from_elements(list(words), dtype=fx.Int32)
-                .bitcast(fx.Float8E4M3FN)
-                .to(fx.BFloat16)
-            )
+            one = fx.Float32(1.0).ir_value()
+            elems = []
+            for w in words:
+                for hi in (False, True):
+                    pair = fx.Vector(
+                        fx.rocdl.cvt_scalef32_pk_bf16_fp8(
+                            T.vec(2, T.bf16), fx.Int32(w).ir_value(), one, hi
+                        )
+                    )
+                    elems += [pair[0], pair[1]]
+            return fx.Vector.from_elements(elems, dtype=fx.BFloat16)
 
         def widen_share(stage, slot, raw=None):
             """The shared slot: this lane's 16 FP8 bytes of stage's V tile, widened into 32

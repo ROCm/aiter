@@ -75,6 +75,7 @@ def _call(
     options = {
         "causal": True,
         "window_size": (-1, -1),
+        "softmax_scale": D**-0.5,
         "softcap": 0,
         "q_descale": None,
         "k_descale": None,
@@ -90,7 +91,7 @@ def _call(
         qlen,
         seqused_k,
         int(seqused_k.max().item()) if max_k is None else max_k,
-        D**-0.5,
+        options.pop("softmax_scale"),
         options.pop("causal"),
         options.pop("window_size"),
         table,
@@ -1131,47 +1132,124 @@ def test_varlen_optimized_dispatch_at_the_capacity_boundary(kv, monkeypatch):
         assert calls == [expected], f"{blocks} blocks took {calls}"
 
 
-@pytest.mark.parametrize("kv", ["bf16", "fp8"])
-def test_varlen_optimized_logits_below_the_softmax_sentinel(kv, route_spy):
-    """Softmax is shift invariant, so a row whose logits all sit far below the
-    NREF_UNSET marker still attends. Those scores underflow exp2 instead of
-    overflowing it, which is the one case the tile-sum test cannot see."""
-    num_cu = torch.cuda.get_device_properties(0).multi_processor_count
-    if num_cu != 256:
-        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
-    tokens, ctx, page = 4096, 8192, 128
-    pages = ctx // page
+_LOG2E = 1.4426950408889634
+# Every value the sentinel fixtures store is exact in E4M3 once divided by
+# this descale, so their FP8 arms test the softmax and not the cast.
+_SENTINEL_DESCALE = 0.5
+
+
+def _sentinel_inputs(kv, tokens, ctx, head_keys, page=128):
+    """A prefill whose logits come from a single Q/K channel.
+
+    That channel is 1 in Q, and in K it is -1 over the first ``head_keys``
+    cached keys and -1.5 after, so every row's maximum comes from the head
+    region and the scale alone decides where that maximum lands. V is 1 in the
+    head region and 0 after, so every row averages to 1 and a row that loses
+    the head region reads 0.
+    """
     dev = "cuda"
-    # q . k is -49152 over the 192 dims, or -5118 in log2 units once scaled:
-    # past the sentinel, and well inside bf16's range.
-    q = torch.full((tokens, HQ * HKV, D), 2.0, device=dev, dtype=torch.bfloat16)
-    k = torch.full((pages + 1, page, HKV, D), -128.0, device=dev)
-    v = torch.ones(pages + 1, page, HKV, DV, device=dev)
+    pages = ctx // page
+    q = torch.zeros(tokens, HQ * HKV, D, device=dev, dtype=torch.bfloat16)
+    q[:, :, 0] = 1.0
+    k = torch.zeros(pages + 1, page, HKV, D, device=dev)
+    v = torch.zeros(pages + 1, page, HKV, DV, device=dev)
+    k[..., 0] = -1.5
+    # The table starts at page 1, so logical key 0 is physical row ``page``.
+    k.view(-1, HKV, D)[page : page + head_keys, :, 0] = -1.0
+    v.view(-1, HKV, DV)[page : page + head_keys] = 1.0
     descale = None
-    if kv == "fp8":
-        descale = torch.full((1, 1), 0.25, device=dev)
-        k, v = (t.div(0.25).to(torch.float8_e4m3fn) for t in (k, v))
-    else:
+    if kv == "bf16":
         k, v = k.bfloat16(), v.bfloat16()
+    else:
+        descale = torch.full((1, 1), _SENTINEL_DESCALE, device=dev)
+        k, v = (t.div(_SENTINEL_DESCALE).to(torch.float8_e4m3fn) for t in (k, v))
     out = torch.full((tokens, HQ * HKV, DV), float("nan"), device=dev).bfloat16()
     table = torch.arange(1, pages + 1, dtype=torch.int32, device=dev).view(1, pages)
     cu = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
+    used = torch.tensor([ctx], dtype=torch.int32, device=dev)
+    return q, k, v, out, cu, used, table, descale
+
+
+@pytest.mark.parametrize("kv", ["bf16", "fp8", "fp8_mfma"])
+@pytest.mark.parametrize(
+    "log2_max",
+    [
+        pytest.param(unified_attention_varlen.NREF_UNSET, id="on-the-marker"),
+        pytest.param(5120.0, id="below-the-marker"),
+    ],
+)
+def test_varlen_optimized_logits_at_the_softmax_sentinel(
+    log2_max, kv, monkeypatch, route_spy
+):
+    """Softmax is shift invariant, so a row attends the same way wherever its
+    maximum sits against the NREF_UNSET marker. On the marker the reference the
+    row stores is the marker itself; below it the scores underflow exp2 instead
+    of overflowing it. Neither case reaches the tile-sum test."""
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    tokens, ctx = 4096, 8192
+    q, k, v, out, cu, used, table, descale = _sentinel_inputs(kv, tokens, ctx, ctx)
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", str(int(kv == "fp8_mfma")))
+    release_flydsl_resources()
+    # q . k is -1, so the row maximum is -log2_max in log2 units.
     _call(
         q,
         k,
         v,
         out,
         cu,
-        torch.tensor([ctx], dtype=torch.int32, device=dev),
+        used,
         table,
         qlen=tokens,
         max_k=ctx,
         backend="flydsl",
+        softmax_scale=log2_max / _LOG2E,
         k_descale=descale,
         v_descale=descale,
     )
     assert route_spy == ["optimized"]
-    # Every key is visible and every value is 1, so every row averages to 1.
+    _check(out, torch.ones_like(out, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("kv", ["bf16", "fp8", "fp8_mfma"])
+def test_varlen_optimized_split_partition_on_the_softmax_sentinel(
+    kv, monkeypatch, route_spy
+):
+    """One partition of a split block holds the row maximum, on the NREF_UNSET
+    marker, while the rest sit 2048 log2 units under it. The reducer has to
+    take that partition; reading it as empty loses the whole row."""
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    # The shortest blocks of this prefill split several ways, over at least
+    # 8192 keys each, so the head region falls wholly in their first partition.
+    tokens, ctx, head = 8192, 16384, 1024
+    q, k, v, out, cu, used, table, descale = _sentinel_inputs(kv, tokens, ctx, head)
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", str(int(kv == "fp8_mfma")))
+    release_flydsl_resources()
+    _call(
+        q,
+        k,
+        v,
+        out,
+        cu,
+        used,
+        table,
+        qlen=tokens,
+        max_k=ctx,
+        backend="flydsl",
+        softmax_scale=unified_attention_varlen.NREF_UNSET / _LOG2E,
+        k_descale=descale,
+        v_descale=descale,
+    )
+    assert route_spy == ["optimized"]
+    (workspace,) = [
+        state["current"]
+        for key, state in flydsl_ua._WORKSPACES.items()
+        if key[2] == "varlen_optimized"
+    ]
+    blocks = tokens // unified_attention_varlen._QUERY_BLOCK
+    counts = workspace["reduce_info"][: 2 * blocks].view(blocks, 2)[:, 1].tolist()
+    assert max(counts) > 1, f"nothing split, so nothing is reduced: {set(counts)}"
     _check(out, torch.ones_like(out, dtype=torch.float32))
 
 
