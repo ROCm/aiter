@@ -654,11 +654,14 @@ def _build_a8w4_task(
         else ceildiv(AS_SUPERS * AS_INNER * 4, 16) * 16
     )
     STAGE_SB = ceildiv(SB_SUPERS * SC_INNER * 4, 16) * 16
+    PRELOADED_B = fused is not None and getattr(fused, "preloaded_b_off", None) is not None
     # Scale prologue: a preloaded scale takes no stage space.
     STAGE_SA = 0 if SP_SA else STAGE_SA
     STAGE_SB = 0 if SP_SB else STAGE_SB
+    STAGE_B_EFF = 0 if PRELOADED_B else STAGE_B
+    STAGE_SB_EFF = 0 if PRELOADED_B else STAGE_SB
     # 512-align so per-buffer ptr offset preserves LDS alignment for TDM/ds_b128
-    PITCH = ceildiv(STAGE_A + STAGE_B + STAGE_SA + STAGE_SB, 512) * 512
+    PITCH = ceildiv(STAGE_A + STAGE_B_EFF + STAGE_SA + STAGE_SB_EFF, 512) * 512
 
     # Match the standalone gfx1250 A4W4 kernel when enabled: keep each
     # operand's stages contiguous and start B on a 64-KiB boundary.  Ternaries
@@ -668,16 +671,16 @@ def _build_a8w4_task(
     PLANAR_SB_OFF = PLANAR_A_OFF + num_buffers * STAGE_A
     PLANAR_B_OFF = ((PLANAR_SB_OFF + num_buffers * STAGE_SB + 65535) // 65536) * 65536
     PLANAR_END = PLANAR_B_OFF + num_buffers * STAGE_B
-    A_LDS_OFF = PLANAR_A_OFF if planar_lds_on else 0
-    B_LDS_OFF = PLANAR_B_OFF if planar_lds_on else STAGE_A
+    A_LDS_OFF = 0 if PRELOADED_B else (PLANAR_A_OFF if planar_lds_on else 0)
+    B_LDS_OFF = fused.preloaded_b_off if PRELOADED_B else (PLANAR_B_OFF if planar_lds_on else STAGE_A)
     B_LDS_OFF_RT = B_LDS_OFF
-    SA_LDS_OFF = PLANAR_SA_OFF if planar_lds_on else STAGE_A + STAGE_B
-    SB_LDS_OFF = PLANAR_SB_OFF if planar_lds_on else STAGE_A + STAGE_B + STAGE_SA
-    A_LDS_STAGE = STAGE_A if planar_lds_on else PITCH
-    B_LDS_STAGE = STAGE_B if planar_lds_on else PITCH
-    SA_LDS_STAGE = STAGE_SA if planar_lds_on else PITCH
-    SB_LDS_STAGE = STAGE_SB if planar_lds_on else PITCH
-    INPUT_LDS_B = PLANAR_END if planar_lds_on else num_buffers * PITCH
+    SA_LDS_OFF = STAGE_A if PRELOADED_B else (PLANAR_SA_OFF if planar_lds_on else STAGE_A + STAGE_B)
+    SB_LDS_OFF = fused.preloaded_sb_off if PRELOADED_B else (PLANAR_SB_OFF if planar_lds_on else STAGE_A + STAGE_B + STAGE_SA)
+    A_LDS_STAGE = PITCH if PRELOADED_B else (STAGE_A if planar_lds_on else PITCH)
+    B_LDS_STAGE = 0 if PRELOADED_B else (STAGE_B if planar_lds_on else PITCH)
+    SA_LDS_STAGE = PITCH if PRELOADED_B else (STAGE_SA if planar_lds_on else PITCH)
+    SB_LDS_STAGE = 0 if PRELOADED_B else (STAGE_SB if planar_lds_on else PITCH)
+    INPUT_LDS_B = (num_buffers * PITCH) if PRELOADED_B else (PLANAR_END if planar_lds_on else num_buffers * PITCH)
 
     out_elem = T.f16 if out_is_f16 else T.bf16
 
@@ -1118,6 +1121,8 @@ def _build_a8w4_task(
                 fx.ptr_store(fx.Int16(data), fx.inttoptr(i16_lds_ptr_ty, addr))
 
             STORE_CM = 16 if (fused is not None and fused.post is not None and stage1_act) else 0
+            LOAD_A_CM = getattr(fused, "load_a_cm", 0) if fused is not None else 0
+            SA_MCAST = bool(getattr(fused, "sa_mcast", False)) if fused is not None else False
 
             def make_tdm_store(gt, outer, stride):
                 if const_expr(STORE_CM):
@@ -1191,6 +1196,14 @@ def _build_a8w4_task(
                 # is split across all four waves along its K-scale dimension.
                 waves = [(2,), (0, 1), (0, 1, 2, 3), (3,)]
                 TDM_PER = 1
+            elif const_expr(PRELOADED_B):
+                if const_expr(num_waves == 4 and num_waves_per_tensor_tdm == 2):
+                    waves = [(0, 1), (), (2, 3), ()]
+                    TDM_PER = 1
+                else:
+                    w_all = tuple(range(num_waves_per_tensor_tdm))
+                    waves = [w_all, (), w_all, ()]
+                    TDM_PER = 2
             else:
                 wave_groups = [
                     tuple(range(i, i + num_waves_per_tensor_tdm))
@@ -1337,23 +1350,25 @@ def _build_a8w4_task(
                     wv=waves[0],
                     pad=(A_ROW_B, LDS_PAD_A),
                     wg_mask=a_mcast_mask,
+                    cache_modifier=LOAD_A_CM,
                 )
-            add_tdm_loads(
-                gB_base,
-                b_off0,
-                K * 16 if SHB else Kp16,
-                None,
-                B_LDS_ROW_SH if SHB else PACK_TK * 16,
-                tile_n // 16,
-                on_i32=False,
-                lds_off=B_LDS_OFF,
-                lds_stage=B_LDS_STAGE,
-                lds_row=B_LDS_ROW_SH if SHB else B_LDS_ROW,
-                k_adv=B_LDS_ROW_SH if SHB else PACK_TK * 16,
-                wv=waves[1],
-                wg_mask=b_mcast_mask,
-                cache_modifier=tdm_b_th,
-            )
+            if not const_expr(PRELOADED_B):
+                add_tdm_loads(
+                    gB_base,
+                    b_off0,
+                    K * 16 if SHB else Kp16,
+                    None,
+                    B_LDS_ROW_SH if SHB else PACK_TK * 16,
+                    tile_n // 16,
+                    on_i32=False,
+                    lds_off=B_LDS_OFF,
+                    lds_stage=B_LDS_STAGE,
+                    lds_row=B_LDS_ROW_SH if SHB else B_LDS_ROW,
+                    k_adv=B_LDS_ROW_SH if SHB else PACK_TK * 16,
+                    wv=waves[1],
+                    wg_mask=b_mcast_mask,
+                    cache_modifier=tdm_b_th,
+                )
             if const_expr(SP_SA):
                 # Scale prologue: the tile's A-scale rows over all of K, once.
                 add_tdm_loads(
@@ -1445,6 +1460,8 @@ def _build_a8w4_task(
                     k_adv=AS_INNER * 4,
                     wv=waves[2],
                     split_inner=AS_SUPERS < len(waves[2]),
+                    wg_mask=(a_mcast_mask if SA_MCAST else None),
+                    cache_modifier=LOAD_A_CM,
                 )
             if const_expr(SP_SB):
                 # Scale prologue: the tile's B-scale super rows over all of K.
@@ -1464,7 +1481,7 @@ def _build_a8w4_task(
                     split_inner=SB_SUPERS < len(waves[3]),
                     target_jobs=sp_jobs,
                 )
-            else:
+            elif not const_expr(PRELOADED_B):
                 add_tdm_loads(
                     gSB_base,
                     sb_off0,
@@ -1512,22 +1529,22 @@ def _build_a8w4_task(
             # every wave, as always; otherwise each group waits on its own count.
             GROUP_CNT = [sum(_job_tdm(jobs[i]) for i in ix) for _, ix in exec_groups]
             UNIFORM = len(set(GROUP_CNT)) == 1
-            TDM_PER = max(GROUP_CNT) if gather_a else TDM_PER
+            TDM_PER = max(GROUP_CNT) if (gather_a or PRELOADED_B) else TDM_PER
 
-            def tdm_wait_stages(x, my_jobs=None):
+            def tdm_wait_stages(x, my_jobs=None, extra_tdm=0):
                 """Wait until at most ``x`` stages of this wave's loads are out."""
                 if const_expr(my_jobs is not None):
-                    tdm_ops.tensor_wait(sum(_job_tdm(j) for j in my_jobs) * x)
+                    tdm_ops.tensor_wait(sum(_job_tdm(j) for j in my_jobs) * x + extra_tdm)
                 elif const_expr(UNIFORM):
-                    tdm_ops.tensor_wait(TDM_PER * x)
+                    tdm_ops.tensor_wait(TDM_PER * x + extra_tdm)
                 else:
                     for g in range_constexpr(len(exec_groups)):
                         if owns(exec_groups[g][0]):
-                            tdm_ops.tensor_wait(GROUP_CNT[g] * x)
+                            tdm_ops.tensor_wait(GROUP_CNT[g] * x + extra_tdm)
 
-            def fence_stages(x, my_jobs=None):
+            def fence_stages(x, my_jobs=None, extra_tdm=0):
                 """pipeline_fence(outstanding=<x stages of this wave's loads>)."""
-                tdm_wait_stages(x, my_jobs)
+                tdm_wait_stages(x, my_jobs, extra_tdm)
                 workgroup_barrier()
 
             def issue(s, kt, my_jobs=None):
@@ -2393,12 +2410,16 @@ def _build_a8w4_task(
                                             cluster_sync()
 
                         dispatch_wave_job(steady_post)
+                        _extra_drain = getattr(fused, "extra_drain_tdm", 0) if fused is not None else 0
+                        if const_expr(fused is not None and getattr(fused, "post_steady", None) is not None):
+                            fused.post_steady(m_tile, expert, blk_n, base_ptr, wave)
                         for j in range_constexpr(num_buffers):
                             kt = n_steady + j
                             buf = kt % num_buffers
                             has_next = next_stage_on and j + 1 < num_buffers
                             fence_stages(
-                                max(0, num_buffers - 1 - j - (1 if has_next else 0))
+                                max(0, num_buffers - 1 - j - (1 if has_next else 0)),
+                                extra_tdm=_extra_drain,
                             )
                             next_stage_buf = (
                                 (kt + 1) % num_buffers if const_expr(has_next) else None
@@ -2556,7 +2577,10 @@ def _build_a8w4_task(
                         )
                 # The epilogue restages C in this arena. Draining our own tensorcnt
                 # suffices: peer multicast loads are pairwise matched with ours.
-                pipeline_fence(outstanding=0)
+                _extra_epi = getattr(fused, "extra_drain_tdm", 0) if fused is not None else 0
+                pipeline_fence(outstanding=_extra_epi)
+                if const_expr(fused is not None and getattr(fused, "pre_epi", None) is not None):
+                    fused.pre_epi(m_tile, expert, blk_n, base_ptr, wave)
                 is_fp4_quant = bool(stage1_quant_out and a_is_fp4)
                 STORE_N = tile_n // (4 if is_fp4_quant else 2) if stage1_act else tile_n
                 # Unpadded, a row is STORE_N/2 dwords (a multiple of 32), so the 16
@@ -3263,6 +3287,13 @@ class _Fused12Hooks:
         self.pre = None
         self.post = None
         self.cnt = None
+        self.load_a_cm = 0
+        self.sa_mcast = False
+        self.preloaded_b_off = None
+        self.preloaded_sb_off = None
+        self.post_steady = None
+        self.pre_epi = None
+        self.extra_drain_tdm = 0
 
 
 @flyc.jit

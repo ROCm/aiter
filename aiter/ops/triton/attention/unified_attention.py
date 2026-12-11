@@ -104,6 +104,7 @@ _GFX12_3D_XCD_ROTATE = os.environ.get("AITER_UA3D_XCD_ROTATE", "0") == "1"
 # non-temporal policy costs less energy per byte: -4% a call at c384, -1.5% at c1024. Bitwise: only the cache
 # policy changes. Default "": the default policy.
 _GFX12_3D_KV_CACHE_MOD = os.environ.get("AITER_UA3D_KV_CACHE_MOD", "")
+_GFX12_3D_EARLY_PREFETCH = os.environ.get("AITER_UA3D_EARLY_PREFETCH", "0") == "1"
 # gfx1250 3D kernel, a prefill chunk that the attn_3d entry routes to the 3D split: the
 # entry's PREFILL_SPLIT_* keys size its workgroups and KV split (_gfx12_prefill_split)
 # in place of the decode token split. Off: AITER_UA3D_PREFILL_SPLIT=0.
@@ -1837,6 +1838,8 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
         total_query_blocks = min(NUM_SEQS, params.num_tokens // SEQLEN_Q) * triton.cdiv(
             SEQLEN_Q, BLOCK_Q
         )
+    elif NUM_SEQS == 1 and os.environ.get("AITER_UA_EXACT_SINGLE_SEQ_BLOCKS", "0") == "1":
+        total_query_blocks = triton.cdiv(params.num_tokens, BLOCK_Q)
     else:
         total_query_blocks = params.num_tokens // BLOCK_Q + NUM_SEQS
 
@@ -2137,6 +2140,7 @@ def _unified_attention_3d_gfx1250(
         XCD_REMAP=xcd_remap,
         XCD_ROTATE=_GFX12_3D_XCD_ROTATE,
         KV_CACHE_MOD=_GFX12_3D_KV_CACHE_MOD,
+        EARLY_PREFETCH=_GFX12_3D_EARLY_PREFETCH,
         USE_STORE_TDM=True,
         # experiment knob: NVFP4 KV + BF16 PV processed in 2 head-dim halves
         HEAD_SIZE_SPLIT=(

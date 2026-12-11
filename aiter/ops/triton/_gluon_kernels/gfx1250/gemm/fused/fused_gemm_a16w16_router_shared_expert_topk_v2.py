@@ -417,6 +417,7 @@ def _gemm_a16w16_router_shared_expert_topk_v2_kernel(
     LATE_WAIT: gl.constexpr = 0, XCD_RANKS: gl.constexpr = 0, CNT_SPLIT: gl.constexpr = 1,
     EARLY_RSTD: gl.constexpr = 0,
     FP8: gl.constexpr = 0,
+    SCHED: gl.constexpr = 0,
 ):
     # EARLY_RSTD (AITER_ROUTER_SHARED_V2_EARLY_RSTD, with PRENORM): the post-norm rstd's loads go out after the units'
     # weight loads, not after their GEMM. Bitwise.
@@ -455,7 +456,7 @@ def _gemm_a16w16_router_shared_expert_topk_v2_kernel(
     b2_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
         base=wd_ptr + dd * BLOCK_N2 * KD, shape=(ND - dd * BLOCK_N2, KD), strides=(KD, 1),
         block_shape=(BLOCK_N2, BKT2), layout=SHARED_B2)
-    if is_down:
+    if is_down and (SCHED != 4):
         for k in gl.static_range(NKT2):
             gl.amd.gfx1250.tdm.async_load(b2_desc, [0, k * BKT2], b2_buf.index(k))
 
@@ -476,10 +477,17 @@ def _gemm_a16w16_router_shared_expert_topk_v2_kernel(
         _store_tile(acc, lsc_ptr, M, pid * ROWS_R + ROWS_R, LSC_STRIDE, zi, pid * ROWS_R, WMMA1, ".cg")
         _store_tile(acc, logits_ptr, M, gl.minimum(pid * ROWS_R + ROWS_R, NR), stride_lm, zi, pid * ROWS_R,
                     WMMA1, "")
-    if pid < NQ:
-        _route_tile_v2(pid, x_ptr, logits_ptr, nvr_ptr, tw_ptr, tid_ptr, rows_ptr, mm_ptr, psum_ptr, pay_ptr,
-                       scale_ptr, fws_ptr, ws_ptr, lsc_ptr, M, stride_xm, LSC_STRIDE, ALIGN_M, WMMA_REP, HAS_NVR,
-                       NUM_WARPS, RPT, ssq_ptr, nw_ptr, stride_sm, eps, NSSQ, PRENORM, LATE_WAIT, FP8)
+    if SCHED == 0:
+        if pid < NQ:
+            _route_tile_v2(pid, x_ptr, logits_ptr, nvr_ptr, tw_ptr, tid_ptr, rows_ptr, mm_ptr, psum_ptr, pay_ptr,
+                           scale_ptr, fws_ptr, ws_ptr, lsc_ptr, M, stride_xm, LSC_STRIDE, ALIGN_M, WMMA_REP, HAS_NVR,
+                           NUM_WARPS, RPT, ssq_ptr, nw_ptr, stride_sm, eps, NSSQ, PRENORM, LATE_WAIT, FP8)
+    else:
+        u_rt = pid - N_R
+        if (u_rt >= 0) & (u_rt < NQ):
+            _route_tile_v2(u_rt, x_ptr, logits_ptr, nvr_ptr, tw_ptr, tid_ptr, rows_ptr, mm_ptr, psum_ptr, pay_ptr,
+                           scale_ptr, fws_ptr, ws_ptr, lsc_ptr, M, stride_xm, LSC_STRIDE, ALIGN_M, WMMA_REP, HAS_NVR,
+                           NUM_WARPS, RPT, ssq_ptr, nw_ptr, stride_sm, eps, NSSQ, PRENORM, LATE_WAIT, FP8)
     # gate/up unit: h[:, g*HG : g*HG+HG] = silu(gate) * up (gate, up rounded to bf16 first, as
     # gemm_a16w16_gated), device-scope stores, then one arrival a wave
     g = pid - PQ0
@@ -507,6 +515,9 @@ def _gemm_a16w16_router_shared_expert_topk_v2_kernel(
             _wave_arrive(cnt_ptr, NUM_WARPS)
     # down tile: wait for every gate/up unit, h -> LDS, WMMA over K = I in order, store
     if is_down:
+        if SCHED == 4:
+            for k in gl.static_range(NKT2):
+                gl.amd.gfx1250.tdm.async_load(b2_desc, [0, k * BKT2], b2_buf.index(k))
         if CNT_SPLIT > 1:
             _split_poll(cnt_ptr, N_GU * NUM_WARPS, ws_ptr, CNT_SPLIT, NUM_WARPS)
         else:
