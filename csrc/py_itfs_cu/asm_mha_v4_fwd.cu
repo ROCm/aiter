@@ -632,16 +632,18 @@ uint32_t byte_stride(const at::Tensor& tensor, int64_t dim, const char* name)
 
 // The dense, block-sparse and Sol-Attn objects add a work-group's batch, head and tile offsets
 // in 32-bit arithmetic before the 64-bit base, so past 4 GiB of one buffer they wrap onto its
-// start without faulting. Each stride fitting 32 bits does not bound their sum. Packed K and V
-// keep a token's bytes anywhere in its tile, so their sequence (dim 1) counts in whole tiles.
-// extra_bytes is read past the span, such as Sol-Attn's tilt planes.
+// start without faulting. Each stride fitting 32 bits does not bound their sum. A row with
+// offsets64 adds the batch and head offsets in 64 bits, so only one batch (dim 0) must fit.
+// Packed K and V keep a token's bytes anywhere in its tile, so their sequence (dim 1) counts in
+// whole tiles. extra_bytes is read past the span, such as Sol-Attn's tilt planes.
 void check_offsets_fit(const at::Tensor& tensor,
                        const char* name,
+                       bool offsets64,
                        int64_t seq_tile    = 1,
                        int64_t extra_bytes = 0)
 {
     int64_t last = 0;
-    for(int64_t dim = 0; dim < tensor.dim(); ++dim)
+    for(int64_t dim = offsets64 ? 1 : 0; dim < tensor.dim(); ++dim)
     {
         const int64_t tile = dim == 1 ? seq_tile : 1;
         last += ((tensor.size(dim) + tile - 1) / tile * tile - 1) * tensor.stride(dim);
@@ -651,10 +653,11 @@ void check_offsets_fit(const at::Tensor& tensor,
     TORCH_CHECK(span <= (int64_t{1} << 32),
                 "MHA v4 ",
                 name,
-                " spans ",
+                offsets64 ? " batch spans " : " spans ",
                 span,
-                " bytes, past the 4 GiB its kernel can address; launch fewer batches (or "
-                "kv_splits) at a time");
+                " bytes, past the 4 GiB its kernel can address; launch ",
+                offsets64 ? "shorter sequences or fewer heads" : "fewer batches (or kv_splits)",
+                " at a time");
 }
 
 // Load the row's code object once per process and launch it on the current stream. One cache
@@ -1099,13 +1102,14 @@ void populate_dense_kernarg(FmhaV4Kernarg& args,
 
     // Packed MX operands come in 128-token tiles (64 for hd256 K), whatever the row's KV tile.
     const int64_t kv_tile = std::lcm<int64_t>(cfg.ts_kv, 128);
-    check_offsets_fit(q, "Q");
-    check_offsets_fit(k, "K", kv_tile);
-    check_offsets_fit(v, "V", kv_tile);
-    check_offsets_fit(q_descale, "Q descale");
-    check_offsets_fit(k_descale, "K descale");
-    check_offsets_fit(v_descale, "V descale");
-    check_offsets_fit(out, "output");
+    const bool offsets64  = cfg.offsets64 != 0;
+    check_offsets_fit(q, "Q", offsets64);
+    check_offsets_fit(k, "K", offsets64, kv_tile);
+    check_offsets_fit(v, "V", offsets64, kv_tile);
+    check_offsets_fit(q_descale, "Q descale", offsets64);
+    check_offsets_fit(k_descale, "K descale", offsets64);
+    check_offsets_fit(v_descale, "V descale", offsets64);
+    check_offsets_fit(out, "output", offsets64);
     args.ptr_o.value         = out.data_ptr();
     args.ptr_q.value         = q.data_ptr();
     args.ptr_k.value         = k.data_ptr();
@@ -2230,27 +2234,28 @@ void fmha_v4_fwd_sol(const at::Tensor& q,
         std::memcpy(&args.s_mean_v_scale_Bs, &shift_ptr, sizeof(shift_ptr));
     }
 
-    // The approximate pass adds its pooled offsets in 32 bits as the exact pass does for K and V.
+    // The approximate pass adds its pooled offsets in 32 bits as the exact pass does for K and V,
+    // on every row: no Sol-Attn object has 64-bit offsets.
     const int64_t pooled_tile = std::lcm<int64_t>(cfg.ts_kv, 128);
     const int64_t tilt_bytes  = tilt_rank * tilt_plane_stride;
-    check_offsets_fit(mean_k, "pooled K", pooled_tile, tilt_bytes);
-    check_offsets_fit(mean_v, "pooled V", pooled_tile, tilt_bytes);
-    check_offsets_fit(block_bitmap, "block bitmap");
+    check_offsets_fit(mean_k, "pooled K", false, pooled_tile, tilt_bytes);
+    check_offsets_fit(mean_v, "pooled V", false, pooled_tile, tilt_bytes);
+    check_offsets_fit(block_bitmap, "block bitmap", false);
     if(k_needs_pooled_scale)
     {
-        check_offsets_fit(mean_k_scale.value(), "pooled K scale", pooled_tile);
+        check_offsets_fit(mean_k_scale.value(), "pooled K scale", false, pooled_tile);
     }
     if(mean_v_scale.has_value())
     {
-        check_offsets_fit(mean_v_scale.value(), "pooled V scale");
+        check_offsets_fit(mean_v_scale.value(), "pooled V scale", false);
     }
     if(mean_k_var.has_value())
     {
-        check_offsets_fit(mean_k_var.value(), "K variance", pooled_tile);
+        check_offsets_fit(mean_k_var.value(), "K variance", false, pooled_tile);
     }
     if(mean_k_var_scale.has_value() && k_needs_pooled_scale)
     {
-        check_offsets_fit(mean_k_var_scale.value(), "K variance scale", pooled_tile);
+        check_offsets_fit(mean_k_var_scale.value(), "K variance scale", false, pooled_tile);
     }
 
     launch_row(arch,
