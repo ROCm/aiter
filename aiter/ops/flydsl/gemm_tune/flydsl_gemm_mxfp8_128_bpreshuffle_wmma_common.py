@@ -8,16 +8,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from aiter.jit.utils.chip_info import get_gfx, get_lds_capacity_bytes
+from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import compute_kernel_k_pair
 from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
     COMPUTE_WMMA_NAME_PREFIX as COMPUTE_NAME_PREFIX,
 )
 from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
     WMMA_NAME_PREFIX as NAME_PREFIX,
 )
-from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
-    cluster_m_grid_ok,
-    compute_kernel_k_pair,
-)
+from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import cluster_m_grid_ok
 
 WMMA = 16  # WMMA M/N tile granularity
 LDS_BYTES = get_lds_capacity_bytes(get_gfx())
@@ -43,16 +41,35 @@ _WARP_OPTS = ((1, 4), (2, 2), (4, 1))
 _CLUSTER_OPTS = ((1, 1),)
 _SPLIT_K = (1, 2, 4, 8)
 
-_COMPUTE_PROFILES = (
+_FALLBACK_COMPUTE_PROFILES = (
     (256, 256, 128, 2, 2, 4),
     (256, 256, 128, 2, 2, 2),
     (128, 128, 128, 2, 2, 4),
     (128, 256, 128, 2, 2, 4),
     (128, 256, 128, 2, 2, 3),
 )
+_COMPUTE_PROFILES = (
+    *_FALLBACK_COMPUTE_PROFILES,
+    (256, 128, 128, 2, 2, 4),
+)
 # (4,1)/(2,1): let 256x256 serve N that are multiples of 256 but not of
 # 512/1024 (e.g. gemm-request N=1792), instead of falling back to 128x128.
-_COMPUTE_CLUSTERS = ((2, 2), (4, 2), (2, 4), (4, 4), (1, 4), (4, 1), (2, 1))
+_FALLBACK_COMPUTE_CLUSTERS = (
+    (2, 2),
+    (4, 2),
+    (2, 4),
+    (4, 4),
+    (1, 4),
+    (4, 1),
+    (2, 1),
+)
+# (4,3)/(2,7) and 256x128 stay in the tuner search space only; the untuned
+# fallback ranks by cluster area and regresses on irregular clusters / narrow N.
+_COMPUTE_CLUSTERS = (
+    *_FALLBACK_COMPUTE_CLUSTERS,
+    (4, 3),
+    (2, 7),
+)
 _COMPUTE_MIN_K_PER_SPLIT = 512
 # Higher / irregular ps lets gemm-request N approach ASM's fixed ~256-TG
 # occupancy (N=32768→ps32; N=25600→ps25; N=5120→ps5).
@@ -257,7 +274,7 @@ def kernel_fits_shape(ki: WmmaKernelInstance, M: int, N: int, K: int) -> bool:
         if K % ki.split_k != 0:
             return False
         k_per_split = K // ki.split_k
-        k_pair = compute_kernel_k_pair(ki.num_buffers, ki.tile_n)
+        k_pair = compute_kernel_k_pair(ki.num_buffers, ki.tile_n, ki.tile_m)
         return (
             k_per_split >= _COMPUTE_MIN_K_PER_SPLIT
             and k_per_split % (ki.tile_k * k_pair) == 0
@@ -308,3 +325,18 @@ def compute_grid_ctas(ki: WmmaKernelInstance, M: int, N: int) -> int:
 def is_compute_kernel(kernel: WmmaKernelInstance) -> bool:
     """Return whether a tuning instance targets the compute-bound kernel."""
     return kernel.name_prefix == COMPUTE_NAME_PREFIX
+
+
+def is_fallback_compute_candidate(kernel: WmmaKernelInstance) -> bool:
+    """Return whether ``kernel`` belongs to the untuned fallback compute pool."""
+    return (
+        kernel.tile_m,
+        kernel.tile_n,
+        kernel.tile_k,
+        kernel.m_warp,
+        kernel.n_warp,
+        kernel.num_buffers,
+    ) in _FALLBACK_COMPUTE_PROFILES and (
+        kernel.cluster_m,
+        kernel.cluster_n,
+    ) in _FALLBACK_COMPUTE_CLUSTERS

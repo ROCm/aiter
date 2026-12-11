@@ -20,6 +20,7 @@ import torch
 from torch import Tensor
 
 from .aot_launch import aot_factory
+from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
 
 _run_compiled = None
 _ptr_arg = None
@@ -418,7 +419,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             f"K-tiles per split-k chunk, got {num_k_tiles}"
         )
     if compute_bound:
-        k_pair = compute_kernel_k_pair(nb, tile_n)
+        k_pair = compute_kernel_k_pair(nb, tile_n, tile_m)
         if K // split_k < 512 or num_k_tiles % k_pair != 0:
             raise RuntimeError(
                 f"[FlyDSL gfx1250 mxfp8 compute] each split needs at least "
@@ -702,11 +703,6 @@ def parse_mxfp8_32_wmma_kernel_name(name: str):
         _MX32_COMPUTE_KERNEL_NAME_RE.fullmatch(name)
         or _MX32_KERNEL_NAME_RE.fullmatch(name)
     )
-
-
-def compute_kernel_k_pair(num_buffers: int, tile_n: int) -> int:
-    """K-tiles the compute-bound kernel stages per TDM super."""
-    return 1 if num_buffers == 4 and tile_n == 256 else 2
 
 
 def compute_kernel_k_tiles_class(num_k_tiles: int) -> int:

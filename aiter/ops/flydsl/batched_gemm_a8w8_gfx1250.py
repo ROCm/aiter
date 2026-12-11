@@ -36,10 +36,10 @@ from torch import Tensor
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_lds_capacity_bytes
 
+from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
     MX32_COMPUTE_WMMA_NAME_PREFIX,
-    compute_kernel_k_pair,
     gemm_a8w8_launcher,
     is_compute_wmma_kernel_name,
     parse_mxfp8_32_wmma_kernel_name,
@@ -370,16 +370,28 @@ pick_bmm_mx32_kernel_name.cache_clear = _pick_bmm_mx32_cache_clear
 
 # Untuned prefill-sized M runs the compute-bound 256x256 kernel: it fills the
 # GPU with 256-row tiles, while decode-sized M keeps the generic batched kernel
-# and its tuned rows. cluster_m 1 fits every M-tile count; no persistent tiles,
-# so the fused-quant epilogue can run on it too.
+# and its tuned rows. N%1024==0 keeps the nb2 cm1_cn4 default; narrower N only
+# switches to the compute kernel when K > 2048 and the grid fills at least two
+# waves or an exact single wave (ctas >= 2*num_cu or ctas % num_cu == 0).
 _BMM_MX32_COMPUTE_MIN_M = 1024  # exclusive
+_BMM_MX32_COMPUTE_TILE_M = 256
 _BMM_MX32_COMPUTE_TILE_N, _BMM_MX32_COMPUTE_TILE_K = 256, 128
 _BMM_MX32_COMPUTE_NB, _BMM_MX32_COMPUTE_CN = 2, 4
+_BMM_MX32_COMPUTE_CM = 4
+_BMM_MX32_COMPUTE_EXTRA_MIN_K = 2048  # exclusive
 _BMM_MX32_COMPUTE_NAME = (
-    f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t256x{_BMM_MX32_COMPUTE_TILE_N}"
-    f"x{_BMM_MX32_COMPUTE_TILE_K}_mw2_nw2_nb{_BMM_MX32_COMPUTE_NB}_sk1"
-    f"_cm1_cn{_BMM_MX32_COMPUTE_CN}"
+    f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
+    f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
+    f"_mw2_nw2_nb{_BMM_MX32_COMPUTE_NB}_sk1_cm1_cn{_BMM_MX32_COMPUTE_CN}"
 )
+
+
+def _bmm_mx32_compute_name(nb: int, cn: int) -> str:
+    return (
+        f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
+        f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
+        f"_mw2_nw2_nb{nb}_sk1_cm{_BMM_MX32_COMPUTE_CM}_cn{cn}"
+    )
 
 
 @functools.lru_cache(maxsize=1024)
@@ -389,21 +401,62 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
     kernel cannot take keep the generic batched kernel."""
     if b < 1 or m <= _BMM_MX32_COMPUTE_MIN_M:
         return None
-    tn, tk, nb = (
+    tm, tn, tk = (
+        _BMM_MX32_COMPUTE_TILE_M,
         _BMM_MX32_COMPUTE_TILE_N,
         _BMM_MX32_COMPUTE_TILE_K,
-        _BMM_MX32_COMPUTE_NB,
     )
-    k_tiles = k // tk
-    if (
-        n % (tn * _BMM_MX32_COMPUTE_CN)
-        or k % tk
-        or k < 512
-        or k_tiles < nb
-        or k_tiles % compute_kernel_k_pair(nb, tn)
-    ):
+    if n % tn or k % tk or k < 512:
         return None
-    return _BMM_MX32_COMPUTE_NAME
+    k_tiles = k // tk
+    if n % (tn * _BMM_MX32_COMPUTE_CN) == 0:
+        nb = _BMM_MX32_COMPUTE_NB
+        if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
+            return None
+        return _BMM_MX32_COMPUTE_NAME
+    if k <= _BMM_MX32_COMPUTE_EXTRA_MIN_K:
+        return None
+    num_cu = get_cu_num() or 256
+    ctas = b * -(-m // tm) * (n // tn)
+    if ctas < num_cu or (ctas < 2 * num_cu and ctas % num_cu != 0):
+        return None
+    nb = 4
+    if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
+        return None
+    cn = next((c for c in (4, 2, 1) if n % (tn * c) == 0), 0)
+    return _bmm_mx32_compute_name(nb, cn) if cn else None
+
+
+def gfx1250_fused_quant_accepts_row(
+    name: str, b: int, m: int, n: int, cu_num: int
+) -> bool:
+    """Whether a gfx1250 bf16-tuned BMM row should also serve fused-quant.
+
+    Small decode tiles (tile_m <= 64) and full-wave exact-tile generic rows
+    keep the row; larger ragged-M or sub-wave generic rows and 256x256 nb2
+    compute rows with cn < 4 fall back to the runner's heuristic.
+    """
+    bcfg = parse_bmm_mx32_kernel_name(name)
+    if bcfg is not None:
+        tm, tn = bcfg["tile_m"], bcfg["tile_n"]
+        if tm <= 64:
+            return True
+        return m % tm == 0 and b * (m // tm) * (n // tn) >= cu_num
+    if is_compute_wmma_kernel_name(name):
+        ccfg = parse_mxfp8_32_wmma_kernel_name(name)
+        return (
+            ccfg is not None
+            and ccfg["split_k"] == 1
+            and ccfg["persistent_n_tiles"] == 1
+            and not ccfg["a_preshuffle"]
+            and not ccfg["a_scale_preshuffled"]
+            and (
+                ccfg["tile_m"] < 256
+                or ccfg["num_buffers"] > 2
+                or ccfg["cluster_n"] >= 4
+            )
+        )
+    return False
 
 
 def _check_bmm_operands(

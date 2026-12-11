@@ -16,6 +16,7 @@ from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    compute_kernel_k_pair,
     make_lds_copy_ops,
     pipeline_fence,
     pipeline_fence_signal,
@@ -193,6 +194,7 @@ def launch_gemm_a8w8_256x256(
     assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
         (256, 256, 128, 2, 2, 4),
         (256, 256, 128, 2, 2, 2),
+        (256, 128, 128, 2, 2, 4),
         (128, 128, 128, 2, 2, 4),
         (128, 256, 128, 2, 2, 4),
         (128, 256, 128, 2, 2, 3),
@@ -258,7 +260,7 @@ def launch_gemm_a8w8_256x256(
     n_acc = wmma_m_rep * wmma_n_rep
     num_waves = m_warp * n_warp
     block = num_waves * WAVE
-    KPAIR = 1 if num_buffers == 4 and tile_n == 256 else 2
+    KPAIR = compute_kernel_k_pair(num_buffers, tile_n, tile_m)
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
     # Pins pay off for mx32 and the 128x128 mx128 tile; larger mx128 tiles gain nothing or lose.
@@ -968,7 +970,9 @@ def launch_gemm_a8w8_256x256(
         # Mid/long-K mx32: ASM-style DS/WMMA sched hints (paired with VGPR pins).
         # Short-K mx32, mid-K 128-row mx32 tiles, and unpinned mx128 keep plain `_quad`.
         ASM_PIPE_ACTIVE = const_expr(
-            mx32 and k_tiles_class > 0 and not (tile_m == 128 and k_tiles_class == 1)
+            mx32
+            and k_tiles_class > 0
+            and not ((tile_m == 128 or tile_n == 128) and k_tiles_class == 1)
         )
         # Mid-K: consecutive DS parking + 1×b128 producers (best on 25600×6144).
         # One b128 per thunk needs the 16 MMA slots of a 4x4 quadrant.
@@ -1104,14 +1108,32 @@ def launch_gemm_a8w8_256x256(
 
         N_SA = half_m // 2 * 2
         N_SB = half_n // 2 * 2 if const_expr(mx32) else 1
+        # 128-row or 128-col mx32 tiles have >=256 spare VGPRs per SIMD (1 wave/SIMD);
+        # ping-ponging the seed banks across even/odd K-steps removes Q2/Q3
+        # WAR hazards with a0/b0/scales so tail seeds can issue at Q3 slot 0.
+        SEED_BANKS = 2 if const_expr(mx32 and (tile_m == 128 or tile_n == 128)) else 1
 
-        seed_a = [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(half_m)]
-        seed_b = [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(half_n)]
-        seed_sa = [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SA)]
-        seed_sb = [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SB)]
+        seed_a_b = [
+            [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(half_m)]
+            for _ in range_constexpr(SEED_BANKS)
+        ]
+        seed_b_b = [
+            [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(half_n)]
+            for _ in range_constexpr(SEED_BANKS)
+        ]
+        seed_sa_b = [
+            [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SA)]
+            for _ in range_constexpr(SEED_BANKS)
+        ]
+        seed_sb_b = [
+            [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SB)]
+            for _ in range_constexpr(SEED_BANKS)
+        ]
 
         def _scale_seed_loads(stage, sa_pos):
             """Thunks that read the A then B scale words of a K-step into the seeds."""
+            bank = stage % SEED_BANKS
+            ssa, ssb = seed_sa_b[bank], seed_sb_b[bank]
 
             def _go(seed, load, idx, pin_slot):
                 def go():
@@ -1124,23 +1146,24 @@ def launch_gemm_a8w8_256x256(
                 return go
 
             return [
-                _go(seed_sa[sm], _stage_load_sa_raw, sm, sm)
-                for sm in range_constexpr(N_SA)
+                _go(ssa[sm], _stage_load_sa_raw, sm, sm) for sm in range_constexpr(N_SA)
             ] + [
-                _go(seed_sb[sn], _stage_load_sb_raw, sn, N_SA + sn)
+                _go(ssb[sn], _stage_load_sb_raw, sn, N_SA + sn)
                 for sn in range_constexpr(N_SB)
             ]
 
         def _frag_seed_loads(kind, stage, per=DS_PER_FRAG):
-            seeds = seed_a if kind == "a" else seed_b
+            bank = stage % SEED_BANKS
+            seeds = seed_a_b[bank] if kind == "a" else seed_b_b[bank]
             return [
                 t
                 for i in range_constexpr(len(seeds))
                 for t in _frag_loads(kind, stage, i, seeds[i].store, per)
             ]
 
-        def _broadcast_seed_scales():
-            for seeds, bcast in ((seed_sa, _sa_of), (seed_sb, _sb_of)):
+        def _broadcast_seed_scales(stage=0):
+            bank = stage % SEED_BANKS
+            for seeds, bcast in ((seed_sa_b[bank], _sa_of), (seed_sb_b[bank], _sb_of)):
                 for seed in seeds:
                     seed.store(Vec.from_elements([bcast(seed.load()[0])], fx.Int32))
 
@@ -1155,7 +1178,9 @@ def launch_gemm_a8w8_256x256(
                 else (b_thunks, a_thunks)
             )
             n_slots = half_m * half_n
-            if const_expr(
+            if const_expr(SEED_BANKS == 2):
+                head = [lambda h=head: [fn() for fn in h]]
+            elif const_expr(
                 mx32
                 and N_SA == N_SB
                 and len(head) + len(early) - (n_slots - n_slots // 4)
@@ -1184,6 +1209,11 @@ def launch_gemm_a8w8_256x256(
         ):
             """One K-tile as four quadrants (each a half_m x half_n block of WMMAs), at most three
             fragment groups live."""
+            cur_bank = stage % SEED_BANKS
+            seed_a = seed_a_b[cur_bank]
+            seed_b = seed_b_b[cur_bank]
+            seed_sa = seed_sa_b[cur_bank]
+            seed_sb = seed_sb_b[cur_bank]
             if const_expr(WAR_SCHED):
                 # The previous K-step already broadcast the scale bytes.
                 sa_k = [seed_sa[sm].load()[0] for sm in range_constexpr(N_SA)]
@@ -1257,6 +1287,11 @@ def launch_gemm_a8w8_256x256(
                     if const_expr(pos == last):
                         if const_expr(ASM_PIPE_ACTIVE):
                             _asm_sched_hint(max(0, n_lead - 1))
+                        elif const_expr(SEED_BANKS == 2):
+                            for _ in range_constexpr(n_lead):
+                                rocdl.sched_mfma(1)
+                                rocdl.sched_dsrd(DS_PER_FRAG)
+                            rocdl.sched_barrier(0)
                         else:
                             for _ in range_constexpr(2 * n_lead):
                                 rocdl.sched_mfma(1)
@@ -1283,7 +1318,9 @@ def launch_gemm_a8w8_256x256(
                     1
                     if DENSE_MIDK
                     else (
-                        DS_PER_FRAG if mx32 or tile_m != 256 or ASM_PIPE_ACTIVE else 1
+                        DS_PER_FRAG
+                        if mx32 or not (half_m == 4 and half_n == 4) or ASM_PIPE_ACTIVE
+                        else 1
                     )
                 )
                 return [
@@ -1395,7 +1432,7 @@ def launch_gemm_a8w8_256x256(
                             rocdl.sched_barrier(0)
 
                 l3_at = (
-                    {WAR_PERM_AT: _broadcast_seed_scales}
+                    {WAR_PERM_AT: lambda: _broadcast_seed_scales(next_stage)}
                     if const_expr(has_next)
                     else None
                 )
@@ -1451,7 +1488,8 @@ def launch_gemm_a8w8_256x256(
             q2 = {SLACK - 1: _wait_refill}
             q2.update({SLACK + i: t for i, t in enumerate(early[:n_q2])})
             q3 = {i: t for i, t in enumerate(early[n_q2:])}
-            tail_at = [n_slots - len(tail) + i for i in range_constexpr(len(tail))]
+            tail_base = len(q3) if const_expr(SEED_BANKS == 2) else n_slots - len(tail)
+            tail_at = [tail_base + i for i in range_constexpr(len(tail))]
             assert not (
                 set(tail_at) & set(q3)
             ), "tail seeds collide with the Q3 early seeds"
@@ -1467,7 +1505,9 @@ def launch_gemm_a8w8_256x256(
             # Mid-K: dense from slot 0. Else WAR gap (start=4) on 256/half=4.
             q0_start = (
                 4
-                if const_expr(ASM_PIPE_ACTIVE and half_m == 4 and not DENSE_MIDK)
+                if const_expr(
+                    ASM_PIPE_ACTIVE and half_m == 4 and half_n == 4 and not DENSE_MIDK
+                )
                 else 0
             )
             q1_fast = const_expr(parity == 0 if mx32 else parity == 1)

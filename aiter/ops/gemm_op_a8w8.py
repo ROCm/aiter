@@ -1963,6 +1963,7 @@ def _flydsl_mxfp8_fallback_kernel(
     from ..ops.flydsl.gemm_tune.flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common import (
         compute_grid_ctas,
         is_compute_kernel,
+        is_fallback_compute_candidate,
         kernel_fits_shape,
         kernels_list,
     )
@@ -1974,6 +1975,7 @@ def _flydsl_mxfp8_fallback_kernel(
         ki
         for ki in kernels_list.values()
         if kernel_fits_shape(ki, m, n, k)
+        and (not is_compute_kernel(ki) or is_fallback_compute_candidate(ki))
         and not (mx32 and (ki.a_preshuffle or ki.tile_n % 32))
     ]
     if not fits:

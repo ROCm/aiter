@@ -597,7 +597,10 @@ def launch_gemm_a8w8(
             w = byte.to(fx.Int32)
             return fx.Int32(rocdl.perm_b32(w, w, 0))
 
-        def load_sa(buf, sbuf, wm, ks):
+        def _scale_ready(w):
+            return w if const_expr(mx32) else fx.Int32(rocdl.perm_b32(w, w, 0))
+
+        def load_sa_raw(buf, sbuf, wm, ks):
             row = wmb + wm * 16 + lane16
             if const_expr(not mx32):
                 off = (
@@ -605,8 +608,7 @@ def launch_gemm_a8w8(
                     if const_expr(sa_m_major)
                     else (SA_OFF + ks * tile_m + row)
                 )
-                byte = fx.Uint8(fx.ptr_load(sbuf + off))
-                return _bcast_byte(byte)
+                return fx.Uint8(fx.ptr_load(sbuf + off)).to(fx.Int32)
             if const_expr(sa_opsel):
                 # One i32 per lane holds four K scales. The two 16-row WMMA
                 # blocks occupy the low/high lane halves of the same VGPR.
@@ -619,7 +621,10 @@ def launch_gemm_a8w8(
                 word = row * (tile_k // 128) + ks
             return lds_load_b32(buf, SA_OFF + word * 4)[0]
 
-        def load_sb(buf, sbuf, wn, ks):
+        def load_sa(buf, sbuf, wm, ks):
+            return _scale_ready(load_sa_raw(buf, sbuf, wm, ks))
+
+        def load_sb_raw(buf, sbuf, wn, ks):
             if const_expr(mx32):
                 col = wnb + wn * 16 + lane16
                 if const_expr(b_scale_32x32):
@@ -635,10 +640,12 @@ def launch_gemm_a8w8(
                 n_block = (
                     blk_n + wnb + wn * 16
                 ) // 128 - blk_n // 128  # needs tile's runtime base
-            byte = fx.Uint8(
+            return fx.Uint8(
                 fx.ptr_load(sbuf + (SB_LDS_OFF + n_block * SB_LDS_ROW + ks))
-            )
-            return _bcast_byte(byte)
+            ).to(fx.Int32)
+
+        def load_sb(buf, sbuf, wn, ks):
+            return _scale_ready(load_sb_raw(buf, sbuf, wn, ks))
 
         wmma_atom = None
         wmma_atoms = None
@@ -822,6 +829,119 @@ def launch_gemm_a8w8(
                 )
             return None, None
 
+        # Non-quadrant two-bank cross-substep / cross-ktile LDS seed pipeline
+        # (even K_WS returns the seed ring to bank 0 each k-tile). mx128 and
+        # ptpc split byte scale loads from perm_b32 and gain across n_acc <= 12;
+        # mx32 packs opsel words directly so small tiles (n_acc < 6 or
+        # wmma_m_rep < 2) lose to the inter-ktile fence before _BACK.
+        ROW_SEED_PIPE = (
+            (not use_quadrant)
+            and (K_WS % 2 == 0)
+            and ((wmma_m_rep >= 2 and 6 <= n_acc <= 12) if mx32 else (n_acc <= 12))
+        )
+        row_seed_a = (
+            [
+                [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(front_wm)]
+                for _ in range_constexpr(2)
+            ]
+            if const_expr(ROW_SEED_PIPE)
+            else None
+        )
+        row_seed_b = (
+            [
+                [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(wmma_n_rep)]
+                for _ in range_constexpr(2)
+            ]
+            if const_expr(ROW_SEED_PIPE)
+            else None
+        )
+        row_seed_sb = (
+            [
+                [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(sb_loads)]
+                for _ in range_constexpr(2)
+            ]
+            if const_expr(ROW_SEED_PIPE and is_mxscale)
+            else None
+        )
+        row_seed_sa = (
+            [
+                [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(sa_loads)]
+                for _ in range_constexpr(2)
+            ]
+            if const_expr(ROW_SEED_PIPE and is_mxscale)
+            else None
+        )
+
+        def _seed_row(buf, sbuf, ks, bank):
+            for wn in range_constexpr(wmma_n_rep):
+                row_seed_b[bank][wn].store(load_b(buf, wn, ks))
+            if const_expr(is_mxscale):
+                for wn in range_constexpr(sb_loads):
+                    row_seed_sb[bank][wn].store(
+                        Vec.from_elements([load_sb_raw(buf, sbuf, wn, ks)], fx.Int32)
+                    )
+                for wm in range_constexpr(sa_loads):
+                    row_seed_sa[bank][wm].store(
+                        Vec.from_elements([load_sa_raw(buf, sbuf, wm, ks)], fx.Int32)
+                    )
+            for wm in range_constexpr(front_wm):
+                row_seed_a[bank][wm].store(load_a(buf, wm, ks))
+
+        def compute_ktile_row_piped(
+            buf,
+            sbuf,
+            prefetch_kt,
+            nxt_buf=None,
+            nxt_sbuf=None,
+            nxt_fence_out=0,
+            nxt_cluster_sync=False,
+        ):
+            for ks in range_constexpr(K_WS):
+                b_in = ks % 2
+                b_out = (ks + 1) % 2
+                has_intra = const_expr(ks + 1 < K_WS)
+                has_inter = const_expr(not has_intra and nxt_buf is not None)
+                pk = prefetch_kt if const_expr(ks == 0) else None
+                act_b = (
+                    [_rmem(16, load_a(buf, wm, ks)) for wm in _BACK]
+                    if const_expr(len(_BACK) > 0)
+                    else None
+                )
+                rocdl.s_wait_dscnt(len(_BACK) * DS_A)
+                if const_expr(is_mxscale):
+                    sb_k = [
+                        _scale_ready(row_seed_sb[b_in][wn].load()[0])
+                        for wn in range_constexpr(sb_loads)
+                    ]
+                    sa_k = [
+                        _scale_ready(row_seed_sa[b_in][wm].load()[0])
+                        for wm in range_constexpr(sa_loads)
+                    ]
+                else:
+                    sb_k, sa_k = None, None
+                rocdl.sched_barrier(0)
+                _mma_rows(_FRONT, row_seed_a[b_in], row_seed_b[b_in], sa_k, sb_k)
+                if const_expr(pk is not None):
+                    rocdl.sched_barrier(0)
+                    issue(pk % num_buffers, pk)
+                    rocdl.sched_barrier(0)
+                if const_expr(len(_BACK) > 0):
+                    rocdl.s_wait_dscnt(0)
+                if const_expr(has_intra):
+                    _seed_row(buf, sbuf, ks + 1, b_out)
+                elif const_expr(has_inter):
+                    rocdl.sched_barrier(0)
+                    if const_expr(use_cluster):  # noqa: SIM102
+                        if nxt_cluster_sync:
+                            cluster.cluster_barrier()
+                    pipeline_fence(outstanding=nxt_fence_out, use_cluster=False)
+                    rocdl.sched_barrier(0)
+                    _seed_row(nxt_buf, nxt_sbuf, 0, b_out)
+                rocdl.sched_barrier(0)
+                if const_expr(len(_BACK) > 0):
+                    _mma_rows(_BACK, act_b, row_seed_b[b_in], sa_k, sb_k)
+                    rocdl.sched_barrier(0)
+
         QUAD_PREFETCH_EARLY = (not is_mxscale) and K_WS >= 2
 
         def compute_ktile_quad(buf, sbuf, prefetch_kt):
@@ -941,24 +1061,61 @@ def launch_gemm_a8w8(
         for i in range_constexpr(num_buffers - 1):
             issue(i, i)
         n_steady = K_TILES - (num_buffers - 1)
-        for kt in range(n_steady):
-            s = kt % num_buffers
-            pbuf = _buf_ptr(s)
-            buf = _bidx(pbuf)
-            pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
-            compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
-            if const_expr(use_cluster) and kt % num_buffers == num_buffers - 1:
-                cluster.cluster_barrier()
         scale_regs = None
-        for j in range_constexpr(num_buffers - 1):
-            kt = n_steady + j
-            s = kt % num_buffers
-            pbuf = _buf_ptr(s)
-            buf = _bidx(pbuf)
-            pipeline_fence(outstanding=(num_buffers - 2 - j), use_cluster=False)
-            if const_expr(not is_mxscale and j == num_buffers - 2):
-                scale_regs = issue_ptpc_scale_loads()
-            compute_ktile(buf, _scale_buf(pbuf, kt), None)
+        if const_expr(ROW_SEED_PIPE):
+            pbuf0 = _buf_ptr(0)
+            pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
+            _seed_row(_bidx(pbuf0), _scale_buf(pbuf0, fx.Int32(0)), 0, 0)
+            for kt in range(n_steady):
+                s = kt % num_buffers
+                pbuf = _buf_ptr(s)
+                nxt_kt = kt + 1
+                nxt_pbuf = _buf_ptr(nxt_kt % num_buffers)
+                compute_ktile_row_piped(
+                    _bidx(pbuf),
+                    _scale_buf(pbuf, kt),
+                    kt + (num_buffers - 1),
+                    nxt_buf=_bidx(nxt_pbuf),
+                    nxt_sbuf=_scale_buf(nxt_pbuf, nxt_kt),
+                    nxt_fence_out=num_buffers - 2,
+                    nxt_cluster_sync=(kt % num_buffers) == (num_buffers - 1),
+                )
+            for j in range_constexpr(num_buffers - 1):
+                kt = n_steady + j
+                s = kt % num_buffers
+                pbuf = _buf_ptr(s)
+                has_more = const_expr(j + 1 < num_buffers - 1)
+                nxt_kt = kt + 1
+                nxt_pbuf = _buf_ptr(nxt_kt % num_buffers) if has_more else None
+                if const_expr(not is_mxscale and not has_more):
+                    scale_regs = issue_ptpc_scale_loads()
+                compute_ktile_row_piped(
+                    _bidx(pbuf),
+                    _scale_buf(pbuf, kt),
+                    None,
+                    nxt_buf=_bidx(nxt_pbuf) if has_more else None,
+                    nxt_sbuf=_scale_buf(nxt_pbuf, nxt_kt) if has_more else None,
+                    nxt_fence_out=(num_buffers - 3 - j) if has_more else 0,
+                    nxt_cluster_sync=False,
+                )
+        else:
+            for kt in range(n_steady):
+                s = kt % num_buffers
+                pbuf = _buf_ptr(s)
+                buf = _bidx(pbuf)
+                pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
+                compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
+                if const_expr(use_cluster) and kt % num_buffers == num_buffers - 1:
+                    cluster.cluster_barrier()
+            for j in range_constexpr(num_buffers - 1):
+                kt = n_steady + j
+                s = kt % num_buffers
+                pbuf = _buf_ptr(s)
+                buf = _bidx(pbuf)
+                pipeline_fence(outstanding=(num_buffers - 2 - j), use_cluster=False)
+                if const_expr(not is_mxscale and j == num_buffers - 2):
+                    scale_regs = issue_ptpc_scale_loads()
+                compute_ktile(buf, _scale_buf(pbuf, kt), None)
 
         accs = None
         if const_expr(is_mxscale):
