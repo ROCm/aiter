@@ -304,6 +304,8 @@ def _gemm2_body_a16w4(
     dense=False,
     a_rows=None,
     reduce_weighted=True,
+    k_wave=1,
+    prefetch=0,
 ):
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
@@ -313,20 +315,47 @@ def _gemm2_body_a16w4(
     ``dense=True`` is the shared-expert prologue. A is the shared bf16
     ``[a_rows, inter_dim]`` intermediate by token (a row past ``a_rows`` reads 0).
     ``arg_bq`` is the W2 of that expert. Each row adds into its token at weight 1.0.
+
+    ``k_wave`` (1, 2 or 4; reduce epilog only): the 4 waves are (4/k_wave) N-waves x
+    k_wave K-waves as in gemm1 (each K-wave owns a K/k_wave slice and its own A-LDS
+    region). After the K loop the partials are reduce-scattered through LDS so that
+    wave w holds the full sum of the w-th quarter of TILE_N, which is the layout the
+    epilogues expect. ``prefetch=P>=1``: gemm1's VGPR-staged deep pipeline (A and raw
+    B/B-scale dwords of tiles kt+1..kt+P in flight, A-LDS double-buffered, e8m0 decoded
+    at consumption); ``prefetch=0`` is the original load/barrier/compute loop. Both keep
+    the per-element arithmetic (same MFMA chain per K-slice; k_wave>1 sums the K-slice
+    partials in f32 in a fixed order).
     """
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
     elem_bytes = 2
     KH_TILE_BYTES = TILE_K * elem_bytes
     LDS_STRIDE = TILE_K
     K = INTER
-    K_TILES_TOTAL = K // TILE_K
     m_repeat = BM // 16
     k_unroll = KH_TILE_BYTES // 64
-    # 4 waves split the TILE_N tile (matches the atomic-epilog wave-split).
-    _n_per_wave = TILE_N // 4
+    # Wave partition (4/k_wave) N-waves x k_wave K-waves; k_wave=1: 4 waves split
+    # TILE_N (TILE_N/4 each, matches the epilogs' wave-split).
+    num_n_waves = 4 // k_wave
+    if const_expr(k_wave > 1):
+        wave_n_id = wave % fx.Int32(num_n_waves)
+        wave_k_id = rocdl.readfirstlane(T.i32, wave // fx.Int32(num_n_waves))
+    else:
+        wave_n_id = wave
+        wave_k_id = fx.Int32(0)
+    _n_per_wave = TILE_N // num_n_waves
     num_acc_n = _n_per_wave // 16
+    # Epilog view: wave w owns TILE_N/4 columns = num_acc_n // k_wave acc tiles.
+    _epi_acc_n = (TILE_N // 4) // 16
+    klen = K // k_wave
+    K_TILES_TOTAL = klen // TILE_K
     k_blocks16 = KH_TILE_BYTES // 16
     _num_n_blocks = N_OUT // TILE_N
+    _PIPE = prefetch >= 1 and K_TILES_TOTAL > 1
+    _depth = min(prefetch, K_TILES_TOTAL) if _PIPE else 0
+    A_LDS_STAGES = 2 if _PIPE else 1
+    A_SLOT_BYTES = BM * KH_TILE_BYTES
+    _A_GRP_BYTES = A_LDS_STAGES * A_SLOT_BYTES
+    a_load_threads = num_n_waves * 64
 
     lane_div_16 = lane // fx.Int32(16)
     lane_mod_16 = lane % fx.Int32(16)
@@ -366,9 +395,14 @@ def _gemm2_body_a16w4(
     # BM x TILE_K tile. stage2 has a single unslotted A region and XOR-swizzles it to
     # kill LDS bank conflicts.
     c_k_div4 = (K * elem_bytes) // 4
+    # k_wave>1 / pipelined: per-K-group region of A_LDS_STAGES slots (gemm1 layout).
+    if const_expr(k_wave > 1 or _PIPE):
+        k_grp_base_bytes = wave_k_id * fx.Int32(_A_GRP_BYTES)
+    else:
+        k_grp_base_bytes = None
     a_loader = make_a_loader(
         lds_raw_ptr,
-        num_i32=BM * LDS_STRIDE // 2,
+        num_i32=k_wave * A_LDS_STAGES * BM * LDS_STRIDE // 2,
         BM=BM,
         TILE_K=TILE_K,
         KH_TILE_BYTES=KH_TILE_BYTES,
@@ -382,14 +416,17 @@ def _gemm2_body_a16w4(
             if const_expr(dense)
             else fx.Int64(0xFFFFFFFF)
         ),
-        a_load_threads=256,
+        a_load_threads=a_load_threads,
         row_base_dwords=lambda row_local: (m_row + row_local) * fx.Int32(c_k_div4),
         dma_cache_mod=b_cache_mod,
-        dma_via_vgpr=_is_gfx942,
+        # The pipeline stages A through VGPRs (per-register vmcnt tracking; see gemm1).
+        dma_via_vgpr=_is_gfx942 or _PIPE,
+        k_grp_base_bytes=k_grp_base_bytes,
+        A_SLOT_BYTES=A_SLOT_BYTES,
     )
 
     # ---- N-column addressing (W2 cols of model_dim; wave owns _n_per_wave) ------
-    n_tile_base = wave * fx.Int32(_n_per_wave)
+    n_tile_base = wave_n_id * fx.Int32(_n_per_wave)
     cols = [
         b_loader.col(by_n, n_tile_base, fx.Int32(ni * 16))
         for ni in range_constexpr(num_acc_n)
@@ -415,26 +452,124 @@ def _gemm2_body_a16w4(
 
     _mma = functools.partial(_mma_bf16, mma_atom, _is_gfx942)
 
-    for kt in range_constexpr(K_TILES_TOTAL):
-        base_k = fx.Int32(kt * TILE_K)
-        a_loader.store_tile(base_k)
-        b_raw = [b_loader.load_raw(base_k, c) for c in cols]
-        b_sc = [b_loader.load_scale(base_k, c) for c in cols]
-        gpu.barrier()
-        for ni in range_constexpr(num_acc_n):
-            for ku in range_constexpr(k_unroll):
-                bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
-                for mi in range_constexpr(m_repeat):
-                    a8 = a_loader.load(mi, ku)
-                    _mma(accm[mi][ni], a8, bb)
-        gpu.barrier()
+    if const_expr(k_wave > 1):
+        k_base = wave_k_id * fx.Int32(klen)
+    else:
+        k_base = fx.Int32(0)
+
+    if const_expr(not _PIPE):
+        for kt in range_constexpr(K_TILES_TOTAL):
+            base_k = k_base + fx.Int32(kt * TILE_K)
+            a_loader.store_tile(base_k, slot=0)
+            b_raw = [b_loader.load_raw(base_k, c) for c in cols]
+            b_sc = [b_loader.load_scale(base_k, c) for c in cols]
+            gpu.barrier()
+            for ni in range_constexpr(num_acc_n):
+                for ku in range_constexpr(k_unroll):
+                    bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        a8 = a_loader.load(mi, ku, slot=0)
+                        _mma(accm[mi][ni], a8, bb)
+            gpu.barrier()
+    else:
+        # gemm1's deep pipeline (prefetch=P): A tiles kt+1..kt+P as gmem->VGPR loads
+        # (committed to the free LDS slot after this tile's MFMAs), raw B/B-scale
+        # dwords of the same tiles in flight; e8m0 decoded when consumed.
+        def issue_b_tile(base_k):
+            sc = [b_loader.load_scale_raw(base_k, c) for c in cols]
+            raw = [b_loader.load_raw(base_k, c) for c in cols]
+            return base_k, raw, sc
+
+        def compute_tile(tile, slot):
+            base_k, raw, sc = tile
+            scales = [b_loader.convert_scale(base_k, c, r) for c, r in zip(cols, sc)]
+            a_frags = [
+                [a_loader.load(mi, ku, slot=slot) for ku in range_constexpr(k_unroll)]
+                for mi in range_constexpr(m_repeat)
+            ]
+            for ni in range_constexpr(num_acc_n):
+                for ku in range_constexpr(k_unroll):
+                    bb = b_loader.upconvert(raw[ni], ku, scales[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        _mma(accm[mi][ni], a_frags[mi][ku], bb)
+
+        a_loader.store_tile(k_base, slot=0)
+        a_inflight = {}
+        b_inflight = {}
+        for pk in range_constexpr(1, _depth):
+            a_inflight[pk] = a_loader.issue_tile(k_base + fx.Int32(pk * TILE_K))
+        for pk in range_constexpr(_depth):
+            b_inflight[pk] = issue_b_tile(k_base + fx.Int32(pk * TILE_K))
+        for kt in range_constexpr(K_TILES_TOTAL):
+            cur_slot = kt % A_LDS_STAGES
+            rocdl.s_waitcnt(lgkmcnt=0)
+            gpu.barrier()  # A(kt) committed by every wave before ds_read
+            nxt = kt + _depth
+            if const_expr(nxt < K_TILES_TOTAL):
+                a_inflight[nxt] = a_loader.issue_tile(k_base + fx.Int32(nxt * TILE_K))
+                b_inflight[nxt] = issue_b_tile(k_base + fx.Int32(nxt * TILE_K))
+            compute_tile(b_inflight.pop(kt), cur_slot)
+            if const_expr(kt + 1 < K_TILES_TOTAL):
+                # Slot (kt+1)%2 was last read in iteration kt-1, before this barrier.
+                a_loader.commit_tile(
+                    a_inflight.pop(kt + 1), slot=(kt + 1) % A_LDS_STAGES
+                )
 
     gpu.barrier()
     lds_acc_base_i32 = fx.Int32(fx.ptrtoint(lds_raw_ptr))
-    accm_v = [
-        [accm[i][J].load().ir_value() for J in range(num_acc_n)]
-        for i in range(m_repeat)
-    ]
+    if const_expr(k_wave > 1):
+        # Reduce-scatter of the K-slice partials (gemm1's flat per-wave layout: wave p
+        # stores acc slot ai = mi*num_acc_n + ni as vec4 f32 at
+        # p*grp_stride + ai*256 + lane*4). Wave w then owns epilog columns
+        # [w*TILE_N/4, (w+1)*TILE_N/4): those are N-wave w // k_wave's local acc tiles
+        # (w % k_wave)*_epi_acc_n + J, summed over the k_wave K-waves
+        # g*num_n_waves + w // k_wave in fixed order g = 0..k_wave-1.
+        nm = num_acc_n * m_repeat
+        grp_stride = 64 * nm * 4
+        lds_scr = lds_typed_ptr(lds_acc_base_i32, T.f32)
+        my_base = wave * fx.Int32(grp_stride) + lane * fx.Int32(4)
+        for ai in range_constexpr(nm):
+            v = Vec(fx.memref_load_vec(accm[ai // num_acc_n][ai % num_acc_n]))
+            sidx = my_base + fx.Int32(ai * 64 * 4)
+            for vv in range_constexpr(4):
+                lds_scr[sidx + fx.Int32(vv)] = fx.Float32(v[vv])
+        gpu.barrier()
+        src_n_wave = wave // fx.Int32(k_wave)
+        ni_base = (wave % fx.Int32(k_wave)) * fx.Int32(_epi_acc_n)
+        accm_v = []
+        for mi in range_constexpr(m_repeat):
+            row = []
+            for J in range_constexpr(_epi_acc_n):
+                ai = fx.Int32(mi * num_acc_n) + ni_base + fx.Int32(J)
+                ai_off = ai * fx.Int32(64 * 4) + lane * fx.Int32(4)
+                acc_sum = None
+                for g in range_constexpr(k_wave):
+                    peer = fx.Int32(g * num_n_waves) + src_n_wave
+                    pidx = peer * fx.Int32(grp_stride) + ai_off
+                    pv = Vec(
+                        lds_vec_load(
+                            lds_acc_base_i32,
+                            pidx * fx.Int32(4),
+                            Vec.make_type(4, fx.Float32),
+                            fx.Float32,
+                            align=16,
+                        )
+                    )
+                    if acc_sum is None:
+                        acc_sum = pv
+                    else:
+                        acc_sum = Vec.from_elements(
+                            [acc_sum[vv] + pv[vv] for vv in range_constexpr(4)],
+                            fx.Float32,
+                        )
+                row.append(acc_sum.ir_value())
+            accm_v.append(row)
+        gpu.barrier()  # scratch reads done before the epilog reuses the LDS
+    else:
+        accm_v = [
+            [accm[i][J].load().ir_value() for J in range(num_acc_n)]
+            for i in range(m_repeat)
+        ]
     if const_expr(use_reduce):
         _reduce_bf16_epilog(
             lds_acc_base_i32,
@@ -512,6 +647,8 @@ def compile_gemm2_a16w4_port(
     shared_tile_k=None,
     shared_w_dtype="bf16",
     reduce_weighted=True,
+    k_wave=1,
+    prefetch=0,
 ):
     """a16w4/a16wi4/a16w16 (bf16 intermediate A x mxfp4/int4/bf16 W2) stage2 builder.
 
@@ -520,6 +657,9 @@ def compile_gemm2_a16w4_port(
     ``epilog="reduce"``: unique [token*topk+slot, N] rows (caller runs moe_reduce).
     ``reduce_weighted=False`` (reduce only): the rows are the raw per-route GEMM
     output, no routing weight applied and the sorted weights are not read.
+    ``k_wave`` (1, 2, 4; mxfp4 reduce epilog, no shared expert) splits K across the
+    waves with an LDS reduce-scatter before the epilog; ``prefetch=P>=1`` (mxfp4)
+    pipelines the K loop P tiles deep (see ``_gemm2_body_a16w4``; 0 = unpipelined).
     ``use_valid_token_count`` (atomic only): bound scatter rows by
     min(cumsum[1], M) -- a LocalToken sort pads with token id = real count, which
     is still < M when M is a padded (cudagraph) row count.
@@ -571,6 +711,21 @@ def compile_gemm2_a16w4_port(
     _use_reduce = epilog == "reduce"
     if not reduce_weighted and not _use_reduce:
         raise ValueError("reduce_weighted=False needs epilog='reduce'")
+    assert k_wave in (1, 2, 4), f"k_wave must be 1, 2 or 4, got {k_wave}"
+    assert 0 <= prefetch <= 4, f"prefetch must be in 0..4, got {prefetch}"
+    if (k_wave > 1 or prefetch) and (
+        w_dtype != "fp4" or shared_tile_n is not None or reuse_lds
+    ):
+        raise NotImplementedError(
+            "k_wave>1 / prefetch are mxfp4 only, without the shared expert or LDS reuse"
+        )
+    if k_wave > 1 and not _use_reduce:
+        raise NotImplementedError("k_wave>1 needs epilog='reduce'")
+    if k_wave > 1 and D_INTER % (k_wave * TILE_K):
+        raise ValueError(
+            f"D_INTER must be a multiple of k_wave*TILE_K, got {D_INTER}, "
+            f"k_wave={k_wave}, TILE_K={TILE_K}"
+        )
     use_valid_token_count = bool(use_valid_token_count and not _use_reduce)
     _topk = int(topk) if _use_reduce else 1
     if _use_reduce and _topk < 1:
@@ -595,7 +750,14 @@ def compile_gemm2_a16w4_port(
     _num_n_blocks = N_OUT // TILE_N
     KH_TILE_BYTES = TILE_K * 2
 
-    _a_bytes = BM * KH_TILE_BYTES
+    _klen_tiles = (D_INTER // k_wave) // TILE_K
+    _a_stages = 2 if (prefetch >= 1 and _klen_tiles > 1) else 1
+    _a_bytes = k_wave * _a_stages * BM * KH_TILE_BYTES
+    # k_wave reduce-scatter scratch: 4 waves x 64 lanes x (num_acc_n*m_repeat) vec4 f32.
+    _kw_scratch = (
+        4 * 64 * ((TILE_N // (4 // k_wave)) // 16) * (BM // 16) * 16 if k_wave > 1 else 0
+    )
+    _a_bytes = max(_a_bytes, _kw_scratch)
     _reuse_bytes = max(_a_bytes, BM * TILE_N * 4)
     if reuse_lds or (reuse_lds is None and _reuse_qualified and shared_tile_n is None):
         from aiter.jit.utils.chip_info import get_lds_capacity_bytes
@@ -658,6 +820,10 @@ def compile_gemm2_a16w4_port(
             _name += "_unw"
     if use_valid_token_count:
         _name += "_valid_tokens"
+    if k_wave > 1:
+        _name += f"_kw{k_wave}"
+    if prefetch:
+        _name += f"_pf{prefetch}"
 
     @fx.struct
     class SharedStorage:
@@ -745,6 +911,8 @@ def compile_gemm2_a16w4_port(
                 use_reduce=_use_reduce,
                 topk=_topk,
                 reduce_weighted=reduce_weighted,
+                k_wave=k_wave,
+                prefetch=prefetch,
             )
 
         if const_expr(persist):

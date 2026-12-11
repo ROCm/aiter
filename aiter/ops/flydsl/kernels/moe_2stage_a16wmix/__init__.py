@@ -405,9 +405,15 @@ def flydsl_a16w4_gemm2(
     shared_tile_m=None,
     shared_tile_k=None,
     fused_shared_w2_scale=None,
+    k_wave=1,
+    prefetch=0,
 ):
     """a16w4/a16wi4/a16w16 fused stage2 (down-proj). Consumes the bf16 [sorted_size,
     D_INTER] intermediate; scatters routing-weighted bf16 into ``flat_out``.
+
+    ``k_wave`` (1, 2, 4; mxfp4 reduce epilog) splits K across the 4 waves;
+    ``prefetch=P>=1`` (mxfp4) pipelines the K loop P tiles deep
+    (``compile_gemm2_a16w4_port``; 0 = the original unpipelined loop).
 
     ``sorted_weights=None`` (``epilog="reduce"`` only) writes the unweighted
     per-route rows ``flat_out[token * topk + slot]``; the sort's weights are not read.
@@ -511,6 +517,8 @@ def flydsl_a16w4_gemm2(
         ),
         # Only passed when unweighted: keeps the weighted kernels' cache key.
         **({} if _weighted else {"reduce_weighted": False}),
+        **({"k_wave": int(k_wave)} if int(k_wave) > 1 else {}),
+        **({"prefetch": int(prefetch)} if int(prefetch) else {}),
     )
     grid = gemm2_a16w4_grid(
         BM,
