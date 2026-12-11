@@ -286,9 +286,9 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                     "error:output is all zeros (kernel produced no output); details",
                 ),
                 (native, "", "mismatch:nonfinite output; details"),
-                (native, "flydsl_fallback", "error:launch"),
-                (legacy, "", "error:launch"),
-                (bare, "", "error:launch"),
+                (native, "flydsl_fallback", "ok"),
+                (legacy, "", "ok"),
+                (bare, "", "ok"),
             ):
                 with self.subTest(
                     tag=tag, dtype=source_row["q_dtype_a"], status=status
@@ -319,7 +319,9 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                     else:
                         tuner.untunedf = pd.DataFrame([valid])
                     baseline.side_effect = None
-                    baseline.return_value = [{"status": status, "e2e_us": 30.0}]
+                    baseline.return_value = [
+                        {"status": status, "e2e_us": 120.0 if status == "ok" else 30.0}
+                    ]
                     tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
                     tables = tuned.read_table(str(output), tuner.keys, False)
                     if tag:
@@ -373,9 +375,13 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                         ]
 
                     candidate.side_effect = between_tiers
-                    baseline.side_effect = lambda args, frame, config_file: [
-                        {"status": "error:launch", "e2e_us": -1} for _ in frame.index
-                    ]
+
+                    def measure_heuristic(args, frame, config_file):
+                        primary, _ = tuned.read_table(config_file, tuner.keys, False)
+                        self.assertNotIn(tuple(valid[k] for k in tuner.keys), primary)
+                        return [{"status": "ok", "e2e_us": 600.0} for _ in frame.index]
+
+                    baseline.side_effect = measure_heuristic
                     tuner.e2e_tune(args)
                     self.assertEqual(sorted(seen), [384, 512])
                     from aiter.moev2.shapes import get_padded_M
@@ -433,7 +439,15 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                         for t in tuner.untunedf["token"]
                     ]
                     tuner.e2e_tune(args)
-                    self.assertEqual(output.read_text(), "")
+                    self.assertTrue(pd.read_csv(output).empty)
+
+                    # The default serving heuristic took 600 us with the
+                    # readable header. A 700 us candidate must leave it active.
+                    candidate.side_effect = lambda *a, **kw: [
+                        {"status": "ok", "e2e_us": 700.0} for _ in tuner.untunedf.index
+                    ]
+                    tuner.e2e_tune(args)
+                    self.assertTrue(pd.read_csv(output).empty)
 
     def test_e2e_tuning_preserves_secondary_file_and_uses_tier_fallback(self):
         import tempfile
@@ -496,7 +510,8 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 tuner.e2e_tune(args)
             for call_args, kwargs in measure.call_args_list:
                 self.assertEqual(call_args[1]["token"].tolist(), [131072])
-                self.assertEqual(kwargs["config_file"], config)
+                self.assertEqual(len(kwargs["config_file"].split(os.pathsep)), 2)
+                self.assertNotEqual(kwargs["config_file"], config)
             self.assertEqual(measure.call_count, 2)
             candidate.assert_not_called()
             self.assertEqual([p.read_bytes() for p in (first, second)], before)
@@ -510,9 +525,54 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             ) as measure:
                 tuner.e2e_tune(args)
             self.assertEqual(measure.call_count, 2)
-            self.assertEqual(measure.call_args.kwargs["config_file"], str(second))
-            self.assertEqual(first.read_bytes(), b"")
+            self.assertEqual(first.read_bytes(), before[0])
+            served = AITER_CONFIGS.update_config_files(
+                config, "tuned_fmoe", "AITER_CONFIG_FMOE"
+            )
+            tables = tuned.read_table(served, tuner.keys, False)
+            for _, row in moe._gfx942_serving_shapes(shapes).iterrows():
+                winner, _ = tuned.lookup_table_key(tuple(row), tables)
+                self.assertEqual(winner["kernelName1"], "stored")
             self.assertEqual(second.read_bytes(), before[1])
+
+    def test_e2e_baseline_duplicate_repair_only_touches_private_sources(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.moev2.dispatch import tuned
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([384])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = shapes.columns.tolist()
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "output.csv"
+            second = Path(directory) / "overlay.csv"
+            shapes.iloc[:0].to_csv(first, index=False)
+            _ptpc_shapes([32, 32]).assign(us=[90, 80]).to_csv(second, index=False)
+            before = second.read_bytes()
+
+            def measure(args, frame, config_file):
+                try:
+                    merged = AITER_CONFIGS.update_config_files(
+                        config_file, "tuned_fmoe", "AITER_CONFIG_FMOE"
+                    )
+                except RuntimeError as error:
+                    self.assertIn("duplicate shape", str(error))
+                    return [{"status": "error:duplicate", "e2e_us": -1}]
+                primary, _ = tuned.read_table(merged, tuner.keys, False)
+                self.assertEqual(len(primary), 1)
+                return [{"status": "ok", "e2e_us": 80.0}]
+
+            with mock.patch.object(
+                tuner, "_run_config_for_shapes", side_effect=measure
+            ) as run:
+                result = tuner._gfx942_e2e_baselines(
+                    None, shapes, os.pathsep.join(map(str, (first, second)))
+                )
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(result[0]["e2e_us"], 80.0)
+            self.assertEqual(second.read_bytes(), before)
 
     def test_invalid_moe_reference_is_inconclusive(self):
         import torch
@@ -573,7 +633,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 side_effect=[[good, failed, failed, failed], [failed, good, failed]],
             ) as measure:
                 result = tuner._gfx942_e2e_baselines(None, shapes, output)
-            self.assertEqual(result, {2: good, 6: good, 8: failed})
+            self.assertEqual(result, {2: good, 6: good})
             self.assertEqual(
                 measure.call_args.args[1]["token"].tolist(), [64, 128, 256]
             )
@@ -604,7 +664,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 ],
             ):
                 result = tuner._gfx942_e2e_baselines(None, shapes, output)
-            self.assertEqual(result, {0: mismatch, 1: error})
+            self.assertEqual(result, {0: mismatch})
 
     def test_grouped_retune_cu_only_shapes_use_current_arch(self):
         import tempfile

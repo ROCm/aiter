@@ -7,6 +7,7 @@ import hashlib
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 from argparse import ArgumentTypeError
@@ -7224,62 +7225,42 @@ class FmoeTuner(TunerCommon):
         )
 
     def _gfx942_e2e_baselines(self, args, shapes, config_files):
-        from aiter.moev2.dispatch import tuned
-
-        paths = [
-            p
-            for p in os.fspath(config_files).split(os.pathsep)
-            if os.path.isfile(p) and os.path.getsize(p)
-        ]
-        # A new output can be empty while another configured table supplies
-        # the serving selection. Only set the override to readable sources.
-        config_file = (
-            os.pathsep.join(paths)
-            if paths
-            else self.get_out_file(os.fspath(config_files))
-        )
-
-        def measure(frame):
-            results = self._run_config_for_shapes(args, frame, config_file=config_file)
-            return dict(zip(frame.index, results, strict=True))
-
         def valid(result):
             us = result["e2e_us"]
             return result["status"] == "ok" and math.isfinite(us) and us > 0
 
-        timings = measure(shapes)
-        failed = [i for i, result in timings.items() if not valid(result)]
-        if not failed or not paths:
-            return timings
+        def incorrect(result):
+            return result["status"].startswith(("mismatch:", _ZERO_OUTPUT_ERROR))
 
-        # A duplicate anywhere can invalidate the whole first read, including
-        # fallback dispatch for shapes that have no explicit tuning row.
-        retry = measure(shapes.loc[failed])
-        # A repeatable numerical mismatch establishes that the current selection
-        # is incorrect. A runner failure leaves its correctness and latency unknown.
-        unresolved = [
-            i
-            for i, result in retry.items()
-            if not valid(result)
-            and not (
-                result["status"].startswith(("mismatch:", _ZERO_OUTPUT_ERROR))
-                and timings[i]["status"].startswith(("mismatch:", _ZERO_OUTPUT_ERROR))
-            )
-        ]
-        timings.update(retry)
-        if unresolved:
-            tables = [tuned.read_table(path, self.keys, False) for path in paths]
-            serving_keys = _gfx942_serving_shapes(shapes[self.keys])
-            for i in unresolved:
-                key = tuple(serving_keys.loc[i])
-                if any(
-                    tuned.lookup_table_key(key, table)[0] is not None
-                    for table in tables
-                ):
-                    print(
-                        f"Keeping existing MoE row after failed baseline retry: {shapes.loc[i, self.keys].to_dict()}"
-                    )
-                    del timings[i]
+        # The serving merger can repair duplicate rows in its inputs and then
+        # ask the caller to retry. Keep both passes on the same private copies.
+        with tempfile.TemporaryDirectory() as directory:
+            sources = []
+            for i, source in enumerate(os.fspath(config_files).split(os.pathsep)):
+                if os.path.isfile(source):
+                    copy = Path(directory) / f"{i}.csv"
+                    shutil.copyfile(source, copy)
+                    sources.append(str(copy))
+            if not sources:
+                header = Path(directory) / "empty.csv"
+                pd.DataFrame(columns=self.columns).to_csv(header, index=False)
+                sources.append(str(header))
+            config = os.pathsep.join(sources)
+
+            def measure(frame):
+                results = self._run_config_for_shapes(args, frame, config_file=config)
+                return dict(zip(frame.index, results, strict=True))
+
+            timings = measure(shapes)
+            failed = [i for i, result in timings.items() if not valid(result)]
+            if failed:
+                for i, result in measure(shapes.loc[failed]).items():
+                    if valid(result) or (incorrect(timings[i]) and incorrect(result)):
+                        timings[i] = result
+                    else:
+                        # An unsuccessful launch does not establish that the
+                        # candidate improves the serving table or its heuristic.
+                        del timings[i]
         return timings
 
     def e2e_tune(self, args):
@@ -7300,6 +7281,13 @@ class FmoeTuner(TunerCommon):
         if self.policy_for(args).measures_power:
             raise ValueError(
                 "--e2e_tune measures latency only and cannot use --select power"
+            )
+        output_file = self.get_out_file(args.tune_file)
+        if os.path.isfile(output_file) and os.path.getsize(output_file) == 0:
+            # Serving reads every existing file, including an empty output
+            # when all requested buckets are already owned by an overlay.
+            _write_csv_atomic(
+                pd.DataFrame(columns=self.columns), output_file, index=False
             )
         physical = self.untunedf.assign(
             token=_gfx942_token_counts(self.untunedf["token"])
@@ -7345,7 +7333,6 @@ class FmoeTuner(TunerCommon):
         if not problems:
             return
 
-        output_file = self.get_out_file(args.tune_file)
         results_base = self._gfx942_e2e_baselines(
             args, shapes.loc[list(problems)], args.tune_file
         )
