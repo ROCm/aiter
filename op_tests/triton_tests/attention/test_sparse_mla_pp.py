@@ -209,6 +209,33 @@ def test_pp_repeated_band_rollback(pp, kv_splits):
     assert_reference(q, kv, ids, qs, ks, out, lse)
 
 
+@pytest.mark.parametrize("kv_splits", [1, 2])
+def test_pp_masked_rollback_v_columns(pp, kv_splits):
+    # One band contains both an invalid ID and a new maximum. The V columns
+    # are identical within each key, but differ between keys and tiles.
+    n, tiles = 8, 32
+    rows = torch.arange(n, device="cuda")
+    keys = torch.arange(16, dtype=torch.float32, device="cuda")
+    kv = (keys - 7).unsqueeze(1).expand(-1, 512).clone()
+    kv[:, 0] = 16 * keys
+    q = torch.zeros((n, 32, 512), device="cuda")
+    q[rows, 3 * rows, 0] = 4
+    q, kv = q.to(FP8), kv.to(FP8)
+    ids = torch.zeros((n, tiles, 64), device="cuda", dtype=torch.int32)
+    for tile in range(2, tiles):
+        epoch, band = divmod(tile, 2)
+        owner = (rows + epoch + band) % 4
+        offset = 16 * owner + (rows + epoch) % 16
+        ids[rows, tile, offset] = epoch
+        ids[rows, tile, offset ^ 1] = -1 if band else len(kv)
+    ids = ids.flatten(1)
+    ptr = torch.arange(n + 1, device="cuda", dtype=torch.int32) * ids.shape[1]
+    qs, ks = scales()
+    out, lse = run(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
+    assert torch.equal(out[:, :, 1:], out[:, :, 1:2].expand_as(out[:, :, 1:]))
+    assert_reference(q, kv, ids, qs, ks, out, lse)
+
+
 @pytest.mark.parametrize("kv_splits", [2, 4, 8, 16, 32])
 def test_pp_split_ragged(pp, kv_splits):
     gen = torch.Generator(device="cuda").manual_seed(1967)
