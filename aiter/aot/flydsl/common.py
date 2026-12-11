@@ -837,7 +837,7 @@ def _build_host_modules() -> None:
     )
 
 
-def run_aot(cache_dir: str, keep: bool = False) -> None:
+def run_aot(cache_dir: str) -> None:
     """Build the FlyDSL AOT cache a build ships, as ``setup.py`` does: by
     default nothing. The MegaMoE profiles only with
     ``AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1``, the tuned MoE tables only with
@@ -856,18 +856,11 @@ def run_aot(cache_dir: str, keep: bool = False) -> None:
 
     The stage threads only start replay processes and wait for them. All that
     imports (collecting the jobs) runs on this thread: threads importing flydsl
-    at once deadlock on its import cycle.
-
-    ``keep``: leave an earlier build's ``cache_dir`` (an editable install,
-    where the package is the runtime's own tree and ``cache_dir``, once it
-    exists, the runtime's cache: the entries, objects and stamps its
-    launches and warm-ups made, each keyed on the sources it was built
-    from). A wheel's build removes it, so that it ships only what it
-    prebuilt."""
+    at once deadlock on its import cycle."""
     prebuild_moe = prebuild_asked(PREBUILD_MOE_ENV)
     prebuild_mega_moe = prebuild_asked(PREBUILD_MEGA_MOE_ENV)
     stage_count = prebuild_moe + prebuild_mega_moe + len(AOT_MODULES)
-    if os.path.isdir(cache_dir) and not keep:
+    if os.path.isdir(cache_dir):
         # An earlier build's (a reinstall in place): aiter takes the directory
         # for FlyDSL's cache whenever it exists, so what this build does not
         # prebuild must not be left there, built from other sources.
