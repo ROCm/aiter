@@ -144,6 +144,7 @@ def _a8w8_bpreshuffle(job: dict) -> None:
         _empty(n, k, dtype=q_dtype),
         _empty(m, 1, dtype=dtypes.fp32),
         _empty(n, 1, dtype=dtypes.fp32),
+        _empty(n, dtype=dtypes.fp32) if job.get("bias") else None,
         dtype=_out_dtype(job["kernel_name"]),
     )
 
@@ -323,6 +324,26 @@ def _a4w4_blockscale(job: dict) -> None:
     )
 
 
+def _a6w6(job: dict) -> None:
+    """MXFP6 codes and scales as quant_mxfp6_gemm packs them: flat uint8
+    buffers of 256-row tiles."""
+    from aiter.ops.gemm_op_a6w6 import gemm_a6w6, mxfp6_gemm_pack_size
+    from aiter.utility import dtypes
+
+    m, n, k = job["m"], job["n"], job["k"]
+    a, a_scale = mxfp6_gemm_pack_size(m, k)
+    b, b_scale = mxfp6_gemm_pack_size(n, k)
+    gemm_a6w6(
+        _empty(a, dtype=dtypes.u8),
+        _empty(b, dtype=dtypes.u8),
+        _empty(a_scale, dtype=dtypes.u8),
+        _empty(b_scale, dtype=dtypes.u8),
+        m,
+        n,
+        k,
+    )
+
+
 @dataclass(frozen=True)
 class Table:
     """One tuned GEMM table: the runtime's name for it (``tuned_file_name``,
@@ -404,6 +425,13 @@ TABLES = (
         ("gfx", "cu_num", "N", "K"),
         _a4w4_mxscale_bpreshuffle,
         all_rows=True,
+    ),
+    Table(
+        "a6w6_blockscale_tuned_gemm",
+        "AITER_CONFIG_GEMM_A6W6",
+        ("gfx", "cu_num", "N", "K"),
+        _a6w6,
+        kernel_prefix="flydsl_a6w6_",
     ),
 )
 _TABLES = {table.name: table for table in TABLES}
@@ -538,18 +566,21 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     blockscale GEMM, which pairs with the weight's (1x128 blockscale with
     128x128 blocks, 1x32 group32 with 32x32 and 1x32 ones), the output
     dtype of an FP32-scale blockscale GEMM, whose rows serve bf16 and fp16
-    alike and whose FlyDSL kernels specialize on it, and the fused output
-    quant of a batched GEMM. That entry runs FlyDSL at every row, ``flydsl``
-    (one the table's own entry runs with FlyDSL) or not; any other row has
-    no variant. A 1x32 row of gfx950's unsplit 8-wave kernel also takes both
-    scales pre-shuffled (``scales_preshuffled``), another kernel of the row.
-    A small-M BF16 row of M > 1 also takes an A whose row stride is not K
-    (``strided_a``), such as a column slice, which its kernels read in another
-    kernel of the row."""
+    alike and whose FlyDSL kernels specialize on it, the fused output
+    quant of a batched GEMM, and the fused bias of an INT8 bpreshuffle GEMM,
+    which its 4-wave kernel compiles as a variant of its own. The fused quant
+    runs FlyDSL at every row, ``flydsl`` (one the table's own entry runs with
+    FlyDSL) or not; any other row has no variant. A 1x32 row of gfx950's
+    unsplit 8-wave kernel also takes both scales pre-shuffled
+    (``scales_preshuffled``), another kernel of the row. A small-M BF16 row
+    of M > 1 also takes an A whose row stride is not K (``strided_a``), such
+    as a column slice, which its kernels read in another kernel of the row."""
     if table.caller is _batched_a8w8_mxscale_bpreshuffle:
         return ([{}] if flydsl else []) + [{"fused_quant": True}]
     if not flydsl:
         return []
+    if table.caller is _a8w8_bpreshuffle and job["q_dtype_w"] == "torch.int8":
+        return [{}, {"bias": True}]
     if table.caller is _a8w8_blockscale_mxscale_bpreshuffle:
         rows, cols = _blocks(job["w_scale_block"], "128x128")
         variants = [{"x_block": 128 if cols == 128 else 32}]
