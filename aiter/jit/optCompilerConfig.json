@@ -65,6 +65,22 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_fused_indexed_gated_residual": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/fused_indexed_gated_residual_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/fused_indexed_gated_residual.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-ffp-contract=off'",
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_attention": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/py_itfs_ck/attention_kernels.cu'",
@@ -1239,7 +1255,10 @@
             "f'{AITER_CSRC_DIR}/kernels/binary_operator.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": [],
+        "flags_extra_hip": [
+            "('-fno-gpu-flush-denormals-to-zero' if all(arch in ('gfx942', 'gfx950') for arch in _build_archs_from_env(get_gfx)) else '')",
+            "('-DAITER_BINARY_KEEP_DENORMALS' if all(arch in ('gfx942', 'gfx950') for arch in _build_archs_from_env(get_gfx)) else '')"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -1309,6 +1328,24 @@
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_markov_argmax_chain": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/markov_argmax_chain.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "flags_extra_hip_per_source": {
+            "*markov_argmax_chain.cu": [
+                "-fno-gpu-flush-denormals-to-zero",
+                "-mllvm -enable-post-misched=1"
+            ]
+        },
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -2467,6 +2504,19 @@
             "'-fno-slp-vectorize'",
             "'-mllvm -disable-machine-sink'"
         ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_fused_moe_router": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/fused_moe_router_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/fused_moe_router.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",

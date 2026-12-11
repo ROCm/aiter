@@ -122,7 +122,9 @@ def _rows_to_frag(a, s, tiles, bm):
 
 def run_tile(which, ksplit, tile, tensors, rows):
     """One standalone shared GEMM (v41_shared_expert.compile_v41_shared_test): ``which`` 1 GEMM1, 2 GEMM2."""
-    bm, g1_cols, g2_cols = tile
+    bm, g1_cols, g2_cols = tile[:3]
+    nw = tile[3] if len(tile) > 3 else 4
+    ring = tuple(tile[4:8]) if len(tile) > 4 else None
     key = (which, ksplit, tile)
     if key not in _launchers:
         _launchers[key] = v41.compile_v41_shared_test(
@@ -134,6 +136,8 @@ def run_tile(which, ksplit, tile, tensors, rows):
             bm=bm,
             g1_cols=g1_cols,
             g2_cols=g2_cols,
+            nw=nw,
+            ring=ring,
         )
     exe, n_units = _launchers[key]
     tiles = (rows + bm - 1) // bm
@@ -228,7 +232,9 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=list(v41.SHARED_TILES),
-        help="tiles (m-tile rows, GEMM1 unit columns, GEMM2 unit columns), e.g. -t 32,64,128",
+        help="tiles (m-tile rows, GEMM1 unit columns, GEMM2 unit columns[, waves[, GEMM1 weight lookahead,\n"
+        "GEMM1 ring stages, GEMM2 weight lookahead, GEMM2 ring stages]]), e.g. -t 32,64,128; the large-input\n"
+        "kernel's 8-wave tile is -t 64,256,512,8",
     )
     args = parser.parse_args()
     df = [

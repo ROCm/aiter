@@ -494,8 +494,15 @@ def gemm_a6w4(
         raise ValueError(f"gemm_a6w4 only supports torch.bfloat16, got {dtype}")
     if float(alpha) != 1.0:
         raise ValueError("gemm_a6w4 currently supports only alpha=1.0")
-    if M <= 0 or N <= 0 or K <= 0:
-        raise ValueError(f"gemm_a6w4 requires positive dimensions, got {(M, N, K)}")
+    if M < 0 or N <= 0 or K <= 0:
+        raise ValueError(
+            f"gemm_a6w4 requires positive N, K and non-negative M, got {(M, N, K)}"
+        )
+    if M == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup: tuned rows never cover M=0 and a backend may reject it.
+        return torch.empty((0, N), dtype=dtype, device=A.device)
     if K > _MAX_KERNEL_K:
         raise ValueError(f"gemm_a6w4 K is outside the int32 kernel ABI: {K}")
     padK = _ceil(K, _K_TILE)

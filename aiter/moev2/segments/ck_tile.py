@@ -34,14 +34,16 @@ from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
 from ..shapes import get_inter_dim
-from .base import Cap, DefaultKernels, RowRejection, Segment
+from .base import Cap, DefaultKernels, RowRejection
 from .defaults import default_ksplit
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
     _flydsl_mxfp4_layout_is_compatible,
+    _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
 )
 from .mxfp4 import A16W4_ARCHS, a16w4, mxfp4, mxfp8, swiglu_bias
+from .stage import Stage1, Stage2
 
 
 @functools.lru_cache(maxsize=256)
@@ -357,17 +359,31 @@ def swiglu_mxfp4_bf16_cktile(p) -> bool:
     )
 
 
-def cktile_relu2(p) -> bool:
-    """The legacy CK-Tile branch for gate-only Relu2 (bf16 activations, MXFP4 weights)."""
+def cktile_relu2_instance_exists(p) -> bool:
+    """Whether a CK-Tile gate-only Relu2 kernel instance covers `p`, regardless of
+    arch: the condition legacy's per_1x32 Relu2 branch checks
+    (`aiter/fused_moe.py`'s `_unsupported_reasons` list) before it ever reaches this
+    module. There is no split-K instance for gate-only Relu2, so a caller whose
+    weights are not both preshuffled, or whose activation/output dtype is not bf16,
+    must decline here rather than fall through to `cktile_split_k` (which does not
+    exclude Relu2) and be handed a plan that does not exist. The a16w4 migration
+    path's `why_not`/`takes` reuse this so the two checks cannot drift (#9129)."""
     return (
-        p.activation.activation == ActivationType.Relu2
-        and not p.layout.g1u1
+        not p.layout.g1u1
         and p.quant_type == QuantType.per_1x32
         and p.w1.dtype == dtypes.fp4x2
         and p.act_in.dtype == dtypes.bf16
         and p.out_dtype == dtypes.bf16
         and not {"scatter", "act_scales"} & p.features
         and p.fully_shuffled
+    )
+
+
+def cktile_relu2(p) -> bool:
+    """The legacy CK-Tile branch for gate-only Relu2 (bf16 activations, MXFP4 weights)."""
+    return (
+        p.activation.activation == ActivationType.Relu2
+        and cktile_relu2_instance_exists(p)
         and p.arch == "gfx950"
     )
 
@@ -415,7 +431,16 @@ def flydsl_mxfp4(p) -> bool:
 
 def cktile_split_k(p, ksplit=None) -> bool:
     """The legacy CK-Tile split-K branch: preshuffled MXFP4 weights, not fp4 Swiglu, with
-    a split-K (`ksplit`, else the default) above 1 or `swiglu_mxfp4_bf16_cktile`."""
+    a split-K (`ksplit`, else the default) above 1 or `swiglu_mxfp4_bf16_cktile`.
+
+    No gate-only Relu2 split-K instance exists for a configuration
+    `cktile_relu2_instance_exists` does not cover (wrong output dtype, wrong
+    activation/weight dtype, not fully preshuffled, or scatter/activation-scales):
+    legacy raises for exactly those. This excludes Relu2 from this function only in
+    that case -- not whenever `cktile_relu2` itself says no, since `cktile_relu2`
+    also requires `arch == "gfx950"` and legacy's own per_1x32 Relu2 guard does not
+    gate on arch at all; a fully-supported Relu2 call on another arch still reaches
+    legacy's real split-K path and must still get one here (#9129)."""
     s = p.shape
     if ksplit is None:
         ksplit = default_ksplit(
@@ -426,6 +451,10 @@ def cktile_split_k(p, ksplit=None) -> bool:
         and p.quant_type == QuantType.per_1x32
         and p.w1.dtype == dtypes.fp4x2
         and p.any_shuffled
+        and not (
+            p.activation.activation == ActivationType.Relu2
+            and not cktile_relu2_instance_exists(p)
+        )
         and not (
             p.activation.activation == ActivationType.Swiglu
             and p.act_in.dtype == dtypes.fp4x2
@@ -529,7 +558,7 @@ def cktile_caps():
     )
 
 
-class CktileGemm1(Segment):
+class CktileGemm1(Stage1):
     """CK-Tile stage 1: a legacy default branch, also for an alias tuned row."""
 
     name = "cktile.gemm1"
@@ -539,6 +568,22 @@ class CktileGemm1(Segment):
     @property
     def capabilities(self):
         return cktile_caps()
+
+    def stage1_args(self, run, activation):
+        if run.stage1_func is not cktile_moe_stage1:
+            return {}
+        args = {}
+        if (
+            _needs_swiglu_bias_support(run.dtype, run.c.quant_type)
+            and run.metadata.has_bias
+        ):
+            args["topk_ids"] = run.values["sorted"].topk_ids
+        if activation.silu_limit is not None:
+            raise NotImplementedError(
+                f"CK-Tile MoE stage1 cannot apply swiglu_limit={run.c['swiglu_limit']!r}; "
+                "the selected kernel has no clamp."
+            )
+        return args
 
     def owns(self, kernel) -> bool:
         return (
@@ -603,7 +648,7 @@ class CktileGemm1(Segment):
         return fields
 
 
-class CktileGemm2(Segment):
+class CktileGemm2(Stage2):
     """CK-Tile stage 2, after a CK-Tile stage 1 or as a tuned row's `cktile_*` stage 2."""
 
     name = "cktile.gemm2"
@@ -613,6 +658,21 @@ class CktileGemm2(Segment):
     @property
     def capabilities(self):
         return cktile_caps()
+
+    def check_call(self, run):
+        c = run.c
+        if (
+            c.quant_type == QuantType.per_1x32
+            and c["w1"].dtype == dtypes.fp4x2
+            and c.inter_dim % 256 != 0
+            and run.stage2_func is cktile_moe_stage2
+        ):
+            raise NotImplementedError(
+                "No safe MXFP4 MoE backend for this shape and layout: CK-Tile "
+                f"stage2 mis-indexes scales at inter_dim={c.inter_dim}, and the "
+                "FlyDSL fallback cannot accept this invocation."
+            )
+        super().check_call(run)
 
     def owns(self, kernel) -> bool:
         return kernel is not None and kernel.family == kernel_names.CKTILE
