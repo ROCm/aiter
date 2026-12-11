@@ -146,7 +146,7 @@ def _int(value, default=0) -> int:
 
 
 def _flag(value) -> bool:
-    return str(value or "").strip().lower() in ("1", "true", "yes")
+    return str(value or "").strip().lower() in ("1", "1.0", "true", "yes")
 
 
 def _name(value) -> str:
