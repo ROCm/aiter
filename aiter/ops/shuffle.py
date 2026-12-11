@@ -174,7 +174,11 @@ def shuffle_weight(
     is_guinterleave=False,
     gate_up: bool = False,
     pad_k_to: int = 0,
+    allow_unaligned_k: bool = False,
 ) -> torch.Tensor:
+    # With allow_unaligned_k, the CK 2-stage FP8 MoE kernels can use a weight whose K is
+    # not a multiple of BK. Other kernels may not support these layouts, so by default
+    # the weight's K must still be a multiple of BK.
     x_type = x.dtype
     is_packed_fp4 = (
         hasattr(torch, "float4_e2m1fn_x2") and x_type == torch.float4_e2m1fn_x2
@@ -226,12 +230,13 @@ def shuffle_weight(
     BK = IK if is_packed_fp4 else IK * 2
     K = 16 // x.element_size() if not use_int4 else 32
     BN = IN
-    if x.shape[-1] % BK != 0 and x.shape[-1] % K == 0:
+    if allow_unaligned_k and x.shape[-1] % BK != 0 and x.shape[-1] % K == 0:
         # BK does not change the layout, so a K that is a multiple of the K vector can use
         # one vector as BK.
         BK = K
     elif (
-        x.shape[-1] % K != 0
+        allow_unaligned_k
+        and x.shape[-1] % K != 0
         and x.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
         and x.shape[-1] % (K // 2) == 0
     ):

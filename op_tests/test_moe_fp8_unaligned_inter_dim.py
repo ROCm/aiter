@@ -116,8 +116,8 @@ def pad_inter_dim_in_hbm(inputs, multiple):
 
 def make_fused_moe(inputs, block_m):
     # Shuffle outside the timed call, as a model loader does once at load time.
-    w1 = shuffle_weight(inputs["w1_q"], layout=(16, 16))
-    w2 = shuffle_weight(inputs["w2_q"], layout=(16, 16))
+    w1 = shuffle_weight(inputs["w1_q"], layout=(16, 16), allow_unaligned_k=True)
+    w2 = shuffle_weight(inputs["w2_q"], layout=(16, 16), allow_unaligned_k=True)
     return lambda: fused_moe(
         inputs["x"],
         w1,
@@ -209,6 +209,16 @@ def test_per_tensor_fp8_unaligned_inter_dim(
     tokens, model_dim, inter_dim, experts, topk, block_m
 ):
     check_case(tokens, model_dim, inter_dim, experts, topk, block_m)
+
+
+@pytest.mark.parametrize("k", [80, 88, 176])
+def test_shuffle_weight_keeps_k_check_without_opt_in(k):
+    # Preshuffled GEMMs such as CKTile gemm_a8w8_bpreshuffle can miscompute these K,
+    # so shuffle_weight still refuses them unless an MoE caller opts in.
+    w = torch.zeros(256, k, device="cuda", dtype=dtypes.fp8)
+    with pytest.raises(AssertionError):
+        shuffle_weight(w, layout=(16, 16))
+    shuffle_weight(w, layout=(16, 16), allow_unaligned_k=True)
 
 
 def main():
