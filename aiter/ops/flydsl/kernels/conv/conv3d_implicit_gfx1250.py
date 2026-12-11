@@ -30,6 +30,9 @@ from flydsl.expr import const_expr, gpu, idx2crd, range_constexpr, rocdl, tdm_op
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+from aiter.ops.flydsl.aot_launch import lazy_launcher
+from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep, _run_compiled
 
 from .conv3d_gfx1250_utils import (
     BF16_BYTES,
@@ -280,8 +283,48 @@ def _assert_shape_agnostic_gfx1250(param, cfg, kernel_grid, unit):
     )
 
 
+_CONV3D_GFX1250_AOT_CACHE = FlyDSLAotCache("conv3d_implicit_gfx1250")
+
+
+def _aot_key(param):
+    """``param``'s fields as plain values (the AOT cache cannot key a
+    NamedTuple). ``param`` determines the launcher, D/H/W included, so a
+    variable-resolution kernel gets one entry per resolution."""
+    return tuple(
+        (name, getattr(param, name)) for name in Conv3dImplicitParam1250._fields
+    )
+
+
+def _host_adapter(launch, extra_args):
+    """``adapter(y, x, weight, bias, stream=None)`` launches ``launch``;
+    ``adapter.compile`` takes the same arguments, launches it and returns the
+    function to call from then on, with ``adapter.extra_args`` after the
+    tensors (the AOT entry, or the JIT's when there is none; None under
+    COMPILE_ONLY)."""
+
+    def _launch(y, x, weight, bias, stream=None):
+        with CompilationContext.compile_hints(CONV_COMPILE_HINTS):
+            _run_compiled(launch, y, x, weight, bias, *extra_args, _as_stream(stream))
+
+    def _compile(y, x, weight, bias, stream=None):
+        with CompilationContext.compile_hints(CONV_COMPILE_HINTS):
+            return _compile_and_keep(
+                launch, y, x, weight, bias, *extra_args, _as_stream(stream)
+            )
+
+    _launch.compile = _compile
+    _launch.extra_args = extra_args
+    return _launch
+
+
 @functools.lru_cache(maxsize=512)
 def compile_conv3d_implicit_gfx1250(param: Conv3dImplicitParam1250):
+    """``param``'s host adapter (``_host_adapter``). Its launcher goes through
+    the AOT cache, and a cache hit does not define the kernel."""
+    return _conv3d_implicit_gfx1250(param, trace=False)
+
+
+def _conv3d_implicit_gfx1250(param: Conv3dImplicitParam1250, *, trace: bool):
     gpu_arch = str(get_hip_arch())
     assert gpu_arch.startswith("gfx1250"), f"Expected gfx1250, got {gpu_arch}"
 
@@ -404,6 +447,14 @@ def compile_conv3d_implicit_gfx1250(param: Conv3dImplicitParam1250):
         extra_args = ()
         dyn_unit = None
         kernel_grid = grid
+
+    if not trace:
+        launch = lazy_launcher(
+            _CONV3D_GFX1250_AOT_CACHE,
+            _aot_key(param),
+            lambda: _conv3d_implicit_gfx1250(param, trace=True),
+        )
+        return _host_adapter(launch, extra_args)
 
     def _make_store_accs(
         y,
@@ -1277,22 +1328,4 @@ def compile_conv3d_implicit_gfx1250(param: Conv3dImplicitParam1250):
         # later reload then reads stale scratch (bad bias offsets -> fault).
         launch.compile_hints["llvm_options"]["disable-post-ra"] = True
 
-    def _launch(y, x, weight, bias, stream=None):
-        with CompilationContext.compile_hints(CONV_COMPILE_HINTS):
-            if const_expr(param.dyn_hw):
-                return launch(
-                    y, x, weight, bias, *extra_args, stream=_as_stream(stream)
-                )
-            return launch(y, x, weight, bias, stream=_as_stream(stream))
-
-    def _compile(y, x, weight, bias, stream=None):
-        with CompilationContext.compile_hints(CONV_COMPILE_HINTS):
-            if const_expr(param.dyn_hw):
-                return flyc.compile(
-                    launch, y, x, weight, bias, *extra_args, _as_stream(stream)
-                )
-            return flyc.compile(launch, y, x, weight, bias, _as_stream(stream))
-
-    _launch.compile = _compile
-    _launch.extra_args = extra_args
-    return _launch
+    return launch

@@ -13,8 +13,10 @@ from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
-from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    flush_lds_store,
+    get_flush_lds_size,
     make_lds_copy_ops,
     pipeline_fence,
     workgroup_barrier,
@@ -29,6 +31,11 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 # Largest TDM pad interval the gfx1250 descriptor can encode for 1-byte
 # elements: log2(interval/4) - 1 must fit 3 bits, so interval <= 1024 B.
 _TDM_MAX_PAD_INTERVAL_BYTES = 1024
+# Callers that do not fuse the output quant omit arg_scale_out. A None default
+# is not a JitArgument, so AOT cannot derive a cache signature for those
+# kernels. This null pointer is only a signature placeholder; the bf16 path
+# launches with arg_c and never loads it.
+_NULL_SCALE_PTR = flyc.from_c_void_p(fx.Uint8, 0)
 
 
 @flyc.jit
@@ -64,7 +71,20 @@ def launch_gemm_a8w8(
     a_scale_preshuffled: Constexpr[bool] = False,
     b_scale_32x32: Constexpr[bool] = False,
     k_tail: Constexpr[bool] = False,
+    arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
+    fuse_quant_out: Constexpr[bool] = False,
 ):
+    # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
+    # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
+    # output and arg_scale_out the row-major [M, (B*N)//32] e8m0 scale -- the
+    # (x, x_scale) pair a downstream native-quant GEMM reads, so the standalone
+    # quantize_fp8 after this GEMM is removed. Batched mxfp8_32 only.
+    if fuse_quant_out and not (
+        is_mxscale and block_size == 32 and batched and split_k == 1
+    ):
+        raise ValueError(
+            "[FlyDSL gfx1250] fuse_quant_out needs batched mxfp8_32, split_k==1"
+        )
     mx32 = is_mxscale and block_size == 32
     mx128 = is_mxscale and block_size == 128
     if a_scale_preshuffled and not mx32:
@@ -175,7 +195,9 @@ def launch_gemm_a8w8(
     SB_SHAPE = (
         ((tile_n // 32, tile_k // 32) if b_scale_32x32 else (tile_n // 32, tile_k))
         if mx32
-        else (N_BLOCKS, K_WS)
+        # A one-element TDM tile has no contiguous run to describe, so a lone N
+        # block at tile_k == 128 also loads the row past it, which nothing reads.
+        else (max(N_BLOCKS, 2 // K_WS), K_WS)
     )
     STAGE_SA = ((SA_SHAPE[0] * SA_SHAPE[1] + 15) // 16) * 16
     STAGE_SB = ((SB_SHAPE[0] * SB_SHAPE[1] + 15) // 16) * 16
@@ -196,7 +218,13 @@ def launch_gemm_a8w8(
     C_PAD = 8 if tile_n >= 128 else 0
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
-    ARENA_B = max(PANEL_OFF + PANEL_A + PANEL_B, C_STORE_B)
+    # After the input fence, stage C at the tail and reuse the head for flush.
+    FLUSH_BYTES = get_flush_lds_size(num_waves) if not fuse_quant_out else 0
+    ARENA_B = (
+        (max(PANEL_OFF + PANEL_A + PANEL_B, FLUSH_BYTES + C_STORE_B) + 127) // 128 * 128
+    )
+    C_OFF = ARENA_B - C_STORE_B if not fuse_quant_out else 0
+    assert C_OFF >= FLUSH_BYTES
     # The compile target, not the host: AOT cross-compiles these gfx1250
     # kernels under FLYDSL_GPU_ARCH, which get_rocm_arch() honours.
     arch = get_rocm_arch().split(":", 1)[0]
@@ -234,6 +262,7 @@ def launch_gemm_a8w8(
         i32_stride_ascale_k: fx.Int32,
         i32_lda: fx.Int32,
         i32_ldc: fx.Int32,
+        arg_scale_out_k: fx.Pointer,
     ):
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
@@ -937,6 +966,7 @@ def launch_gemm_a8w8(
         pipeline_fence(outstanding=0, use_cluster=use_cluster)
         if const_expr(not is_mxscale):
             accs = epilogue_apply_ptpc_scale(scale_regs)
+        c_base_ptr = base_ptr + C_OFF
         for wm in range_constexpr(wmma_m_rep):
             row_rel = wmb + wm * 16 + lane16
             for wn in range_constexpr(wmma_n_rep):
@@ -944,34 +974,109 @@ def launch_gemm_a8w8(
                 h = accs[wm * wmma_n_rep + wn].to(out_cls)
                 fx.ptr_store(
                     h.bitcast(fx.Int8),
-                    base_ptr + (row_rel * C_LDS_ROW + col_rel) * c_bytes,
+                    c_base_ptr + (row_rel * C_LDS_ROW + col_rel) * c_bytes,
                 )
+        if const_expr(not fuse_quant_out):
+            # Fused quant reads LDS via DS loads; only this path hands it to TDM.
+            flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
         workgroup_barrier(use_cluster=False)
-        c_off_rt = blk_m64 * ldc64 + blk_n64
-        if const_expr(batched):
-            c_off_rt = c_off_rt + bz64 * fx.Int64(i32_n)
-        if const_expr(split_k > 1):
-            c_off_rt = c_off_rt + fx.Int64(bid_z) * fx.Int64(i32_m) * ldc64
-        C_TILE = (tile_m, C_LDS_ROW)
-        gtC = _gv(gC_base, c_off_rt, (mn_oob, tile_n), (ldc64, 1))
-        atomC, coordC = fx.rocdl.cdna5.make_tiled_tdm_atom(
-            fx.rocdl.TensorStore(),
-            gtC,
-            fx.make_layout(C_TILE, (C_LDS_ROW, 1)),
-            C_TILE,
-            num_warps=num_waves,
-        )
-        blkC = fx.zipped_divide(coordC, C_TILE)[None, (0, None)]
-        sC = _lv(
-            fx.recast_iter(out_cls, base_ptr),
-            (C_TILE, 1),
-            ((C_LDS_ROW, 1), tile_m * C_LDS_ROW),
-        )
-        tCs, tCg = fx.rocdl.cdna5.tdm_partition(
-            atomC, wave, fx.make_layout(num_waves, 1), sC, blkC
-        )
-        fx.copy(atomC, tCs[None, 0], tCg[None, 0])
-        rocdl.s_wait_tensorcnt(0)
+        if const_expr(not fuse_quant_out):
+            c_off_rt = blk_m64 * ldc64 + blk_n64
+            if const_expr(batched):
+                c_off_rt = c_off_rt + bz64 * fx.Int64(i32_n)
+            if const_expr(split_k > 1):
+                c_off_rt = c_off_rt + fx.Int64(bid_z) * fx.Int64(i32_m) * ldc64
+            C_TILE = (tile_m, C_LDS_ROW)
+            gtC = _gv(gC_base, c_off_rt, (mn_oob, tile_n), (ldc64, 1))
+            atomC, coordC = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                fx.rocdl.TensorStore(),
+                gtC,
+                fx.make_layout(C_TILE, (C_LDS_ROW, 1)),
+                C_TILE,
+                num_warps=num_waves,
+            )
+            blkC = fx.zipped_divide(coordC, C_TILE)[None, (0, None)]
+            sC = _lv(
+                fx.recast_iter(out_cls, c_base_ptr),
+                (C_TILE, 1),
+                ((C_LDS_ROW, 1), tile_m * C_LDS_ROW),
+            )
+            tCs, tCg = fx.rocdl.cdna5.tdm_partition(
+                atomC, wave, fx.make_layout(num_waves, 1), sC, blkC
+            )
+            fx.copy(atomC, tCs[None, 0], tCg[None, 0])
+            rocdl.s_wait_tensorcnt(0)
+        else:
+            # Group-32 MXFP8 quant epilogue. The whole [tile_m, tile_n] C tile
+            # is already staged in LDS as bf16 (out_cls); re-read 32 contiguous
+            # columns per group in one thread -- no cross-lane reduction, since
+            # tile_n % 32 == 0 keeps each group inside this tile -- then emit
+            # e4m3 + the e8m0 ceil scale, bit-matching ATOM `quantize_fp8`
+            # (amax floored at 1e-10, ceil_pow2(amax/448)).
+            from aiter.ops.flydsl.kernels.quant_utils import (
+                emit_cvt_scalef32_pk8_fp8_f32,
+                emit_mx_e8m0_scale,
+            )
+            from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
+
+            lds_bf = fx.recast_iter(out_cls, base_ptr)
+            c8 = fx.recast_iter(fx.Int8, arg_c)
+            s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
+            v2i32_ty = T.vec(2, T.i32)
+            GN = tile_n // 32  # quant groups per row (constexpr)
+            TOT = tile_m * GN
+            GPT = (TOT + block - 1) // block
+            n32_64 = fx.Int64(i32_n) // 32
+            srow = ldc64 // 32  # scale row stride = (B*N)//32
+            sbase_blk = (
+                bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
+            ) + blk_n64 // 32
+            cbase_blk = (
+                bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
+            ) + blk_n64
+            for gi in range_constexpr(GPT):
+                gidx = fx.Int32(tid) + gi * block
+                r = gidx // GN
+                j = gidx % GN
+                in_tile = (gidx < TOT) if const_expr(TOT % block != 0) else True
+                if (r < mn_oob) and in_tile:
+                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32
+                    vals = [
+                        fx.Float32(fx.ptr_load(fx.add_offset(lds_bf, lrow + e)))
+                        for e in range_constexpr(32)
+                    ]
+                    amax = abs(vals[0])
+                    for e in range_constexpr(1, 32):
+                        amax = fx.maxnumf(amax, abs(vals[e]))
+                    amax = fx.maxnumf(amax, fx.Float32(1e-10))
+                    e8 = emit_mx_e8m0_scale(
+                        amax,
+                        mode=MxScaleRoundModeInt.RoundUp,
+                        dtype=MxDtypeInt.FP8_E4M3,
+                    )
+                    scale_f32 = (fx.Int32(e8) << 23).bitcast(fx.Float32)
+                    row64 = blk_m64 + fx.Int64(r)
+                    c_off = row64 * ldc64 + cbase_blk + fx.Int64(j) * 32
+                    for q in range_constexpr(4):
+                        src8 = Vec.from_elements(
+                            [vals[q * 8 + t] for t in range_constexpr(8)],
+                            fx.Float32,
+                        )
+                        packed = emit_cvt_scalef32_pk8_fp8_f32(
+                            src8.ir_value(),
+                            scale_f32,
+                            v2i32_ty=v2i32_ty,
+                            rocdl=rocdl,
+                        )
+                        fx.ptr_store(
+                            fx.Vector(packed).bitcast(fx.Int8),
+                            fx.add_offset(c8, c_off + q * 8),
+                        )
+                    s_off = row64 * srow + sbase_blk + fx.Int64(j)
+                    fx.ptr_store(
+                        Vec.from_elements([fx.Uint8(e8)], fx.Int8),
+                        fx.add_offset(s8, s_off),
+                    )
 
     gx = (i32_m + (tile_m - 1)) // tile_m
     gy = (N + (tile_n - 1)) // tile_n
@@ -990,6 +1095,7 @@ def launch_gemm_a8w8(
         stride_ascale_k,
         i32_lda,
         i32_ldc,
+        arg_scale_out if fuse_quant_out else arg_c,
         value_attrs={
             "rocdl.cluster_dims": f"{cluster_m},{cluster_n},1" if use_cluster else None
         },
