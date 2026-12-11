@@ -983,14 +983,14 @@ def fused_moe_(
     # _fused_moe_impl; DECLINED hands it back.
     if moev2_paths.any_active("op"):
         call = dict(locals())
-        v2_path = moev2_paths.route_to_v2(call, "op")
-        if v2_path is not None:
-            with moev2_hooks.legacy_globals(
-                kernel_bench_callable, _fused_decode_sort_quant_disabled
-            ):
-                out = v2_path.run(call)
-            if out is not moev2_paths.DECLINED:
-                return out
+        # The call-cache key reads the legacy globals too.
+        with moev2_hooks.legacy_globals(
+            kernel_bench_callable, _fused_decode_sort_quant_disabled
+        ):
+            v2_path = moev2_paths.route_to_v2(call, "op")
+            out = moev2_paths.DECLINED if v2_path is None else v2_path.run(call)
+        if out is not moev2_paths.DECLINED:
+            return out
     stage2_scatter = None
     if ep_source_token_map is not None:
         stage2_scatter = Stage2ScatterContext(
@@ -1046,10 +1046,11 @@ def fused_moe_(
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
-# validation and derived values, the get_2stage_cfgs key and the launches, in
-# aiter/moev2/execute/executor.py (prologue, run_two_stage, run_whole_graph) and
-# aiter/moev2/api.py (dispatch_key). Mirror changes there or coordinate with the moev2
-# owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
+# validation and derived values and the get_2stage_cfgs key in
+# aiter/moev2/execute/executor.py (prologue) and aiter/moev2/api.py (dispatch_key), the
+# rest in its segments (`execute`, `check_call`). Mirror changes there or coordinate
+# with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
+# aiter/moev2/README.md.
 @replayed_entry(
     "fused_moe_impl",
     tokens=("hidden_states", "topk_weight", "topk_ids"),
@@ -1454,8 +1455,8 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
-    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
-        metadata = (resolve or get_2stage_cfgs)(
+    def _lookup_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        return (resolve or get_2stage_cfgs)(
             get_padded_M(config_M),
             model_dim,
             inter_dim,
@@ -1493,6 +1494,9 @@ def _fused_moe_impl(
             has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
             block_size_M=block_size_M,
         )
+
+    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        metadata = _lookup_metadata(disable_inline_sort, exclude_mxmoe, resolve)
         if (
             _stage2_override is not None
             and metadata.full_impl is not None
@@ -1500,7 +1504,7 @@ def _fused_moe_impl(
         ):
             # A staged call cannot run a whole-MoE row: ask for the two-stage
             # config such a row gives it, if it has one.
-            return _resolve_metadata(
+            metadata = _lookup_metadata(
                 disable_inline_sort, exclude_mxmoe, _staged_2stage_cfgs
             )
         return (
@@ -1646,6 +1650,14 @@ def _fused_moe_impl(
         presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     asm_mode = AsmMoeMode(metadata.flat)
     if metadata.full_impl is not None:
+        if M == 0:
+            # No tokens (an idle data-parallel rank's dummy step): the lookup
+            # rounds 0 up to the 1-token row, whose whole-graph kernels plan
+            # for at least one token, so answer here as fused_moe_2stages does.
+            return _return_output(
+                torch.empty((0, model_dim), dtype=dtype, device=hidden_states.device),
+                output,
+            )
         request = FusedMoeRequest(
             hidden_states=hidden_states,
             w1=w1,
@@ -4304,6 +4316,7 @@ def get_2stage_cfgs(
     if blockscale_impl_row:
         from aiter.ops.flydsl.fused_moe_gfx942 import (
             BLOCK_SCALE_SORTED_CONFIG,
+            config_runs,
             row_config,
         )
 
@@ -4319,6 +4332,17 @@ def get_2stage_cfgs(
             and blockscale_ck_cfg is not None
             and row_config(cfg_name1).BLOCK_M > blockscale_ck_cfg["block_m"] == 16
             and model_dim % 512 == 0
+            # The 16-row pipeline has its own shape limits (e.g. inter_dim
+            # divisible by 256): keep the row where it cannot run the call.
+            and config_runs(
+                BLOCK_SCALE_SORTED_CONFIG,
+                token,
+                model_dim,
+                inter_dim,
+                expert,
+                topk,
+                QuantType.per_1x128,
+            )
         ):
             # The row's tile was tuned for its token count, but the count of
             # live rows is a device value the host cannot read: with few of
@@ -5471,7 +5495,8 @@ def _per_token(a2, token_num: int, topk: int):
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic in
-# aiter/moev2/execute/executor.py (run_two_stage). Mirror changes there or coordinate
+# its segments (`execute`: aiter/moev2/segments/stage.py, sort.py, quant.py and each
+# stage family's `stage1_args` / `stage2_args`). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
 def fused_moe_2stages(

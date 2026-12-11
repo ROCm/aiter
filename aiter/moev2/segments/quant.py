@@ -14,6 +14,7 @@ aiter/moev2/README.md.
 
 import functools
 import os
+from dataclasses import replace
 
 import torch
 
@@ -27,10 +28,15 @@ from aiter import (
 )
 from aiter import get_hip_quant as get_quant
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname
+from aiter.utility.unsupported import UnsupportedRuntime
 
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from .base import Cap, Segment
+from .flydsl import _flydsl_stage1_wrapper
+from .mxmoe import _mxfp4_a4w4_stage1_fw
+from .sort import AUX_SORT_OPUS
 
 _FEATURES = frozenset(
     {
@@ -83,6 +89,52 @@ class QuantA1(Segment):
             a1_scale is not None or quant_type == QuantType.No
         ), "a1_scale must be provided for quantized input for fused_moe"
         return hidden_states, a1_scale
+
+    def execute(self, run, params):
+        c = run.c
+        if c.quant_type != QuantType.per_1x32:
+            gemm1 = run.plan.covering(Op.GEMM1).segment
+            run.values["tokens"] = self.run(
+                c.quant_type,
+                c["hidden_states"],
+                c["a1_scale"],
+                run.q_dtype_a,
+                c["num_local_tokens"],
+                transpose_scale=getattr(gemm1, "transpose_a1_scale", False),
+            )
+            return
+        metadata = run.metadata
+        if (
+            run.stage1_func is _mxfp4_a4w4_stage1_fw
+            and metadata.output_aux == AUX_SORT_OPUS
+            # block_m 16 is the only inline-quant a4w4 GEMM1: it reads raw bf16.
+            and int(metadata.block_m) != 16
+            and _parse_mxfp4_g1_kname(metadata.stage1.keywords["kernelName1"])[
+                "a_dtype"
+            ]
+            == "fp4"
+        ):
+            run.metadata = metadata = replace(metadata, prequant=True)
+        routing = run.values["sorted"]
+        run.values["tokens"] = quant_a1_mxfp4(
+            metadata,
+            c["hidden_states"],
+            c["a1_scale"],
+            run.q_dtype_a,
+            run.dtype,
+            c["w1"].dtype,
+            c.activation,
+            c.gate_mode,
+            run.is_shuffled,
+            routing.ids,
+            routing.num_valid,
+            c.model_dim,
+            c.topk,
+            run.block_size_M,
+            c["num_local_tokens"],
+            routing.weights,
+            c.global_E,
+        )
 
 
 def _keeps_bf16(dtype, w1_dtype, q_dtype_a, activation, ksplit, is_shuffled):
@@ -247,7 +299,7 @@ def quant_inter_mxfp4(
             sorted_weights=sorted_weights,
             num_experts_upper_bound=routing_num_experts,
         )
-        return a2.view(token_num, topk, -1), a2_scale
+        return _per_token(a2, token_num, topk), a2_scale
     if w1_dtype == dtypes.i4x2:
         # a16wi4: the stage 1 output is bf16, not quantized.
         return a2, None
@@ -262,7 +314,7 @@ def quant_inter_mxfp4(
         sorted_weights=sorted_weights,
         num_experts_upper_bound=routing_num_experts,
     )
-    return a2.view(token_num, topk, -1), a2_scale
+    return _per_token(a2, token_num, topk), a2_scale
 
 
 class QuantInter(Segment):
@@ -272,7 +324,11 @@ class QuantInter(Segment):
 
     def reads(self, p):
         # Any unquantized intermediate: `asm.stage1` writes bf16 even for fp16 outputs.
-        return (Buf("inter", None),)
+        return (
+            Buf("inter", None),
+            Buf("sorted", None, layout=None),
+            Buf("tokens", None, layout=None),
+        )
 
     def produces(self, p, params):
         return Buf("inter", p.act_in)
@@ -296,3 +352,90 @@ class QuantInter(Segment):
             num_rows_factor=topk,
         )
         return a2.view(token_num, topk, inter_dim), a2_scale
+
+    def execute(self, run, params):
+        c = run.c
+        if c.quant_type == QuantType.per_1x32:
+            inter_from_stage1(run, run.values["tokens"][1])
+            return
+        a2, _ = run.values["inter"]
+        if (
+            c.quant_type == QuantType.No
+            and run.stage1_func is _flydsl_stage1_wrapper
+            and c["w1"].dtype == dtypes.bf16
+        ):
+            # a16w16: GEMM2 reads stage 1's bf16 rows as they are, in its layout.
+            run.values["inter"] = (a2, None)
+            return
+        run.values["inter"] = self.run(
+            c.quant_type,
+            a2,
+            c["a2_scale"],
+            run.q_dtype_a,
+            c["num_local_tokens"],
+            run.token_num,
+            c.topk,
+            c.inter_dim,
+        )
+
+
+def _per_token(a2, token_num: int, topk: int):
+    """``a2`` as ``[token_num, topk, -1]``. A call of 0 tokens has no such
+    view (a dimension of no elements cannot be inferred): refused as the
+    runtime's own refusal of the call, by its type, which a FlyDSL call
+    replay tells from a failure (``aiter/utility/unsupported.py``)."""
+    if token_num == 0:
+        raise UnsupportedRuntime(
+            "fused_moe: the 2-stage path takes no call of 0 tokens"
+        )
+    return a2.view(token_num, topk, -1)
+
+
+def inter_from_stage1(run, a1_scale):
+    """For `per_1x32`: GEMM2's input from stage 1's output, by legacy's branches,
+    whichever segment covers the intermediate quantization (`a1_scale`: GEMM1's
+    activation scale)."""
+    c = run.c
+    metadata = run.metadata
+    token_num, topk, inter_dim = run.token_num, c.topk, c.inter_dim
+    routing = run.values["sorted"]
+    a2, a2_scale = run.values["inter"]
+    if isinstance(a2, tuple) and (
+        run.stage1_func is _mxfp4_a4w4_stage1_fw
+        or metadata.skip_inter_quant
+        or routing.m_indices is not None
+    ):
+        a2, a2_scale = a2[0], a2[1]
+    elif metadata.fuse_quant == "fp4" and isinstance(a2, tuple):
+        a2_raw, a2_scale = a2[0], a2[1]
+        _fp4_bytes = token_num * topk * (inter_dim // 2)
+        a2 = _per_token(
+            a2_raw.view(-1).view(torch.uint8)[:_fp4_bytes].view(dtypes.fp4x2),
+            token_num,
+            topk,
+        )
+    elif metadata.fuse_quant == "fp8" and isinstance(a2, tuple):
+        a2, a2_scale = a2[0], a2[1]
+        a2 = _per_token(a2, token_num, topk)
+    else:
+        a2, a2_scale = quant_inter_mxfp4(
+            a2,
+            a2_scale,
+            a1_scale,
+            metadata,
+            run.q_dtype_a,
+            run.dtype,
+            c["w1"].dtype,
+            c.activation,
+            run.is_shuffled,
+            routing.ids,
+            routing.num_valid,
+            token_num,
+            topk,
+            inter_dim,
+            run.block_size_M,
+            c["num_local_tokens"],
+            routing.weights,
+            c.global_E,
+        )
+    run.values["inter"] = (a2, a2_scale)
