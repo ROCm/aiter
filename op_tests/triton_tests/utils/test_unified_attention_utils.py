@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""CPU-side dispatch checks for the packaged gfx950 attention configs."""
+"""CPU-side config and split checks for the packaged gfx950 attention tables."""
 
 from types import SimpleNamespace
 
@@ -221,3 +221,58 @@ def test_non_prefill_configs_skip_prefill_metadata(monkeypatch, op, backend):
     assert "matched:" in config_utils.explain(
         op, params, backend=backend, arch="gfx950"
     )
+
+
+# KV-split decision on gfx950 Gluon FP8 prefill (SPLIT_MIN_FILL)
+
+_FP8 = config_utils.e4m3_dtype
+
+
+def _split_params(prgms, dtype=_FP8, head_size=128):
+    return SimpleNamespace(
+        head_size=head_size,
+        head_size_v=head_size,
+        max_seqlen_q=8192,
+        max_seqlen_k=65536,
+        sliding_window=0,
+        shuffled_kv_cache=False,
+        q_dtype=dtype,
+        kv_cache_dtype=dtype,
+        block_size=64,
+        num_seqs=1,
+        num_queries_per_kv=8,
+        num_2d_prgms=prgms,
+        num_sms=256,
+    )
+
+
+def _segments(params):
+    return config_utils.get_unified_attention_config(
+        "kv_split", params, backend="gluon", arch="gfx950"
+    )["NUM_SEGMENTS"]
+
+
+# 256 CUs x 4 segments: a 1024-program budget. Splitting pays at 641
+# programs (5120 tokens) and loses from 673 (5376 tokens) on MI355X.
+@pytest.mark.parametrize(
+    "prgms,segments",
+    [(521, 2), (641, 2), (673, 1), (769, 1), (1021, 1), (1025, 1)],
+)
+def test_fp8_prefill_split_needs_fill(prgms, segments):
+    assert _segments(_split_params(prgms)) == segments
+
+
+def test_other_rows_keep_rounded_share():
+    # bf16 head 128: 256 CUs x 2, one program short of the budget still splits
+    assert _segments(_split_params(511, dtype=torch.bfloat16)) == 2
+    # fp8 head 64 has its own row without the floor
+    assert _segments(_split_params(1021, head_size=64)) == 2
+
+
+def test_min_fill_defaults_off():
+    table, _, _ = config_utils._load("kv_split", "gluon", "gfx950")
+    row = dict(table["D_LEQ_128.Q_GEQ_64.DT_fp8_fp8"])
+    params = _split_params(1021)
+    assert config_utils.compute_segment_params(dict(row), params)["NUM_SEGMENTS"] == 1
+    del row["SPLIT_MIN_FILL"]
+    assert config_utils.compute_segment_params(dict(row), params)["NUM_SEGMENTS"] == 2
