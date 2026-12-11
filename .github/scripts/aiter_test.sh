@@ -278,7 +278,13 @@ for file in "${sharded_files[@]}"; do
             {
                 echo "Running MegaMoE V2 CI suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4 and draft, Muse Spark EP8 A4W4) on 8 GPUs when supported"
             } | tee -a latest_test.log
-            # --suite ci: one process, all production instances. Full runs (routes, size, norm) are by hand.
+            # One process (--suite ci): DEP8 decode steps of each production
+            # instance against the fp32 reference, uniform and skewed routing
+            # (V4-Pro concurrency 128 / 4096, V4.1-Flash 128 / 1024: the small-
+            # and large-input routes), layer rebinding and CUDA graph replay on
+            # V4-Pro, and the draft MoE's BF16 return. --suite routes / size are
+            # the full runs (staged route, shared_in, edges), by hand.
+            # Needs an 8-XCD gfx950 and mori.
             test_cmd=(
                 timeout 60m
                 bash -c '
