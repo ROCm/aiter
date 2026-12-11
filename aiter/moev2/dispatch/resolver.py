@@ -652,12 +652,15 @@ def _default_params(problem, structure) -> dict:
     return defaults
 
 
-def resolve(problem, segments, emit_on_raise=True, *, row=None) -> Resolution:
+def resolve(
+    problem, segments, emit_on_raise=True, *, row=None, cells=None
+) -> Resolution:
     """The plan for `problem`, with the legacy log lines to emit.
 
     Where legacy raises, this emits the lines legacy logged before raising (unless
     `emit_on_raise` is False) and raises the same error. `row`: the tuned row to read
-    in place of the tuned tables, with no env override of tuned rows applied.
+    in place of the tuned tables, with no env override of tuned rows applied. `cells`:
+    a legacy comm_fused row's cells, read as the key's tuned row.
     """
     explain = [] if overrides.explain() else None
 
@@ -684,7 +687,12 @@ def resolve(problem, segments, emit_on_raise=True, *, row=None) -> Resolution:
     if not plans:
         return declined("no feasible plan")
     keys = problem.log_keys()
-    found = None if row is not None else tuned_table.lookup(problem)
+    if row is not None:
+        found = None
+    elif cells is None:
+        found = tuned_table.lookup(problem)
+    else:
+        found = tuned_table.Found(cells=dict(cells), tier=problem.shape.m, exact=True)
     chosen = () if found is None or overrides.bypass_tuned() else found.tuner
     for names, candidates in chosen:
         structure = next((s for s in plans if _names(s) == names), None)

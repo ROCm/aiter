@@ -1600,7 +1600,7 @@ def test_the_relookup_logs_a_1stage_choice(monkeypatch, caplog):
     # caplog listens on the root logger; aiter's logger does not propagate.
     monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
     with caplog.at_level(logging.INFO, logger="aiter"):
-        res = a8w8_ptok.LOCAL.relookup(p, 64)
+        res = a8w8_ptok.LOCAL.relookup(p, 64, None)
     assert res.plan.structure()[0] == ("sort", "asm.fmoe_1stage")
     assert "[fused_moe] using 1stage default for" in caplog.text
 
@@ -1677,7 +1677,7 @@ def test_v2_does_not_read_the_legacy_table_and_resets_with_it(monkeypatch):
     monkeypatch.setattr(legacy, "cfg_2stages", ({tuned.exact_key(p): row}, {}))
     tuned.clear_cache()
     assert tuned_table.lookup(p) == before
-    a8w8_pt.LOCAL.resolve(p, False)
+    a8w8_pt.LOCAL.resolve(p, False, None)
     assert a8w8_pt.LOCAL.resolve.cache_info().currsize == 1
     legacy.get_2stage_cfgs.cache_clear()
     assert a8w8_pt.LOCAL.resolve.cache_info().currsize == 0
@@ -3866,7 +3866,8 @@ class _FallbackCall(dict):
 def _stub_peeks(monkeypatch, local, peeks):
     """`_peek_key` answers from `peeks`, keyed on the fallback flag the kwargs set."""
 
-    def peek_key(self, args, kwargs, arch, cu_num, token):
+    def peek_key(self, args, kwargs, arch, cu_num, token, cells=None):
+        assert cells is None
         flag = next(
             (k for k in ("_exclude_mxmoe", "_disable_inline_sort") if kwargs.get(k)),
             None,
@@ -3978,10 +3979,11 @@ def test_a4w4_run_warns_then_dispatches_the_fallback_key(monkeypatch, caplog):
     monkeypatch.setattr(
         a4w4.LOCAL,
         "mxfp4_fallbacks",
-        lambda *key: checked.append(key[-1]) or fallbacks,
+        lambda *key: checked.append(key[-2]) or fallbacks,
     )
 
-    def dispatch(args, kwargs, arch, cu_num, token, emit=True):
+    def dispatch(args, kwargs, arch, cu_num, token, emit=True, cells=None):
+        assert cells is None
         kwargs = {k: v for k, v in kwargs if v}
         if emit:
             local.logger.warning(f"lookup {kwargs}")
@@ -4089,9 +4091,11 @@ def test_the_relookup_ignores_disable_inline_sort(monkeypatch):
     from aiter.moev2.migration import a4w4
 
     seen = []
-    monkeypatch.setattr(a4w4.LOCAL, "resolve", lambda p, relookup: seen.append(p))
+    monkeypatch.setattr(
+        a4w4.LOCAL, "resolve", lambda p, relookup, cells: seen.append(p)
+    )
     p = _a4w4_problem(_disable_inline_sort=True, config_file="/tmp/t.csv")
-    a4w4.LOCAL._relookup(p, 128)
+    a4w4.LOCAL._relookup(p, 128, None)
     assert dict(seen[0].extras) == {"tuned_table": "/tmp/t.csv"}
 
 
