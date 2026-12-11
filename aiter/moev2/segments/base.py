@@ -7,13 +7,15 @@ It declares what it can run as `Cap`s; anything a problem has that no `Cap` decl
 (a feature, a shared expert, a tail, padding, an extra) rejects the segment, so a new
 input never reaches a kernel that would silently ignore it.
 
+A `Cap` matches each kind of problem field (key fields, features, extras, call facts)
+as `problem.MoeProblem` defines it.
+
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
 aiter/moev2/README.md.
 """
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, MoeProblem
@@ -53,7 +55,12 @@ LAUNCH_EXTRAS = frozenset({"block_size_M"})
 class Cap:
     """One combination a segment supports. `None` means "any"; sets mean membership.
 
-    `features` follows the subset rule: every feature the problem uses must be listed.
+    How each kind of field matches (closed for features and extras, open for facts):
+    `MoeProblem`. `features`: every feature the problem uses. `extras`: every extra it
+    sets. `facts`: `CallFacts` field -> the value the call must have. A segment whose
+    `Cap`s name a fact usually has a fallback structure for the same tuned row: with
+    the fact, the row runs the fewer segments (`resolver.match_row`); without it, the
+    fallback.
     """
 
     arch: frozenset | None = None
@@ -71,6 +78,7 @@ class Cap:
     shared: bool = False
     parallel: bool = False
     tail: bool = False
+    facts: FrozenMap = field(default_factory=FrozenMap)
 
     def reject_reason(self, p: MoeProblem) -> str | None:
         """Why this capability does not cover `p`, or None if it does."""
@@ -104,6 +112,9 @@ class Cap:
         ):
             if value is not None and not allowed:
                 return f"{what} not supported"
+        for fact, required in self.facts.items():
+            if getattr(p.call, fact) != required:
+                return f"call fact {fact} is not {required}"
         return None
 
 
@@ -114,6 +125,7 @@ class RowRejection:
     warning: str | None
 
 
+# No extra stage 1 parameters (`DefaultKernels.options`).
 NO_OPTIONS = FrozenMap()
 
 
@@ -172,6 +184,7 @@ class MemoryNeed:
         return self.device + self.symmetric
 
 
+# The values of `Segment.reach`, described there.
 REACHES = ("ranked", "tuned", "hibernating")
 
 
@@ -184,16 +197,18 @@ class Segment:
     executor):
 
     - `name`: unique; plans, logs, `AITER_MOE_EXPLAIN`, the ranking table and
-      `hibernating.py` name the segment by it, and the executor finds `sort` and
-      `quant.*` by it. Convention: `<family>.<stage>[_variant]`, e.g. `ck.gemm1`
+      `hibernating.py` name the segment by it. Convention: `<family>.<stage>[_variant]`, e.g. `ck.gemm1`
       (`sort` and `quant.*` excepted).
     - `prefixes`: the kernel-name families (`kernel_names.FAMILIES`) whose tuned rows
       the segment runs (`owns`). Empty for segments no tuned row names (sort, quant).
     - `covers`: `(first, last)` ops of the chain (`dispatch.ops.Op`) it implements; the
       next segment of a plan starts at the op after `last`. A stage 1 covers
       `(GEMM1, ACT)`, or `(GEMM1, QUANT_INTER)` when it writes GEMM2's input format
-      itself; a stage 2 `(GEMM2, REDUCE)`; the 1-stage ASM kernels `(QUANT_A1, REDUCE)`;
-      a whole-graph implementation `(SORT, REDUCE)`.
+      itself, starting at `QUANT_A1` when it also quantizes the caller's activations; a
+      stage 2 `(GEMM2, REDUCE)`; the 1-stage ASM kernels `(QUANT_A1, REDUCE)`; a
+      whole-graph implementation `(SORT, REDUCE)`. A segment launches kernels for the
+      ops it covers and no others: where a kernel would leave an op to an extra launch,
+      the plan has a segment for that op, or the segment declines the row.
     - `capabilities`: the `Cap`s it supports. A problem no `Cap` covers rejects the
       segment (`reject_reason`); no `Cap` at all accepts nothing.
     - `reach` (`REACHES`, checked by `coverage.segment_errors`): how dispatch gets to
@@ -238,26 +253,38 @@ class Segment:
       `comm_precision="kernel_default"`).
 
     Methods. Every segment implements `reads` and `produces` and declares `name`,
-    `covers` and `capabilities`; stages implement `build`, sort and quant segments
-    `run`, which the executor calls. The rest have defaults:
+    `covers` and `capabilities`; stages implement `build` (and subclass `stage.Stage1`
+    or `stage.Stage2`), sort and quant segments `run`. The rest have defaults:
 
-    - Feasibility: `reject_reason` (from the `Cap`s), which the resolver calls;
-      `accepts` is `reject_reason(p) is None`. A segment that overrides either cannot
-      be in the last structure of a ranking region (`ranking._shape_free`).
-    - Boundaries: `reads(p)`, the `Buf`s it reads, and `produces(p, params)`, the `Buf`
-      it hands on. The resolver chains segments whose formats match.
-    - Tuned rows: `owns` (from `prefixes`), `check_row` (the row is discarded, as legacy
-      discards it, with an optional warning), `declines_row` (migration only: the row
-      goes back to the legacy code), `row_params` (what the row sets besides the kernel
-      names).
+    - Execution: `execute(run, params)`, which `executor.run` calls on each segment of
+      the plan in order: it runs the segment's ops, reading and writing `run.values` by
+      `Buf` kind. No default: every segment of a plan `executor.run` runs implements it
+      (the stateful, collective and grouped segments run through their own paths).
+      `check_call(run)`, which `executor.run` calls on each segment first, raises where
+      legacy raises on the call before it sorts.
+    - Feasibility: `reject_reason` (from the `Cap`s, call facts included), which the
+      resolver calls; `accepts` is `reject_reason(p) is None`. A segment that overrides
+      either, or whose `Cap`s require call facts, cannot be in the last structure of a
+      ranking region (`ranking._shape_free`).
+    - Boundaries, which the op chain's dependencies fix (defined in `dispatch.ops`):
+      `reads(p)`, `produces(p, params)` (the primary output), `side_outputs(p,
+      params)`. The resolver chains segments whose formats match; the coverage
+      gate checks the boundaries against the dependencies (`ops.span_errors`), and
+      `executor.run` in the call cache's check mode that `execute` writes exactly the
+      declared kinds.
+    - Tuned rows: `owns` (from `prefixes`), `fits_row` (the plan structure cannot run
+      the owned row, another may: a fused segment for a row its unfused fallback runs
+      too), `check_row` (the row is discarded, as legacy discards it, with an optional
+      warning), `declines_row` (migration only: the row goes back to the legacy code),
+      `row_params` (what the row sets besides the kernel names).
     - Without a tuned row: `default_kernels` (a stage 1 naming both stages' kernels),
       `default_params` (not called yet).
-    - Stage 2 only: `stage2_kernel` (a rename of the tuned name, e.g. fp4 to fp8);
-      `stage2_launch(c)`, None, or what the executor calls instead of the plan's stage 2
-      kernel: `launch(ordinary_stage2=, stage2_args=, stage2_kwargs=)` returning the
-      output (`comm_fused.stage2_rs`, whose runner reads the per-call `c["comm_fused"]`).
+    - Stage 2 only: `stage2_kernel` (a rename of the tuned name, e.g. fp4 to fp8).
     - Launch: `build(p, params)` binds the kernel wrapper, `metadata_fields` the
-      `MOEMetadata` fields it sets, `call_args(c)` the arguments taken from the call.
+      `MOEMetadata` fields it sets, `call_args(c)` the arguments taken from the call;
+      `stage.Stage1.stage1_args` and `stage.Stage2.stage2_args` the arguments of a
+      family's kernel, `stage.Stage2.launch` the launch (`comm_fused.stage2_rs` runs
+      the plan's stage 2 kernel through its runner).
     - Lifecycle, for stateful segments (`MoeEngine` calls them on the segments a plan
       lists in `BucketPlan.stateful`, each instance once): `workspace_bytes()` is the
       `MemoryNeed` that `prepare` will allocate, known before it does (the engine sums
@@ -267,10 +294,10 @@ class Segment:
       healthy group (collective); `abort()` frees this rank's state without
       communicating.
 
-    Read off specific segments, not declared here: `flat` (`sort.flat`; the executor's
-    ASM mode), `default_xbf16` (`asm.fmoe_1stage`; the resolver), and
-    `transpose_a1_scale`, `out_buffer` and `split_out` (stage 1s that write GEMM2's
-    input; the executor).
+    Read off specific segments, not declared here: `flat` (`sort.flat`),
+    `default_xbf16` (`asm.fmoe_1stage`; the resolver), `transpose_a1_scale` (stage 1s
+    whose activation scales `quant.a1` transposes), and `out_buffer` and `split_out`
+    (stage 1s that write GEMM2's input; `stage.Stage1`).
     """
 
     name: str = ""
@@ -316,8 +343,17 @@ class Segment:
         raise NotImplementedError(self.name)
 
     def produces(self, p: MoeProblem, params: Params):
-        """The `Buf` this segment hands to the next one."""
+        """The `Buf` its last op writes: what it hands to the next segment."""
         raise NotImplementedError(self.name)
+
+    def side_outputs(self, p: MoeProblem, params: Params) -> tuple:
+        """The `Buf`s its earlier ops write that a later segment reads."""
+        return ()
+
+    def fits_row(self, p: MoeProblem, row) -> bool:
+        """Whether a plan with this segment can run tuned `row`, which some segment of
+        the plan owns; False leaves the row to another structure."""
+        return True
 
     def check_row(self, p: MoeProblem, row, kernel_name1="") -> RowRejection | None:
         """Whether this segment can run tuned `row` for `p` (None: it can)."""
@@ -348,14 +384,19 @@ class Segment:
         raise NotImplementedError(self.name)
 
     def call_args(self, c) -> dict:
-        """For a stage: arguments from the call (`executor.Call`) its launch adds to the
-        ones `build` binds, before the executor adds its own (`run_mxfp4`)."""
+        """For a stage of a `per_1x32` plan: arguments from the call (`executor.Call`)
+        its launch adds to the ones `build` binds (`stage.Stage1`)."""
         return {}
 
-    def stage2_launch(self, c) -> Callable | None:
-        """For a stage 2 that replaces the kernel launch: the callable the executor
-        runs in its place (see the class docstring); None launches the kernel."""
-        return None
+    def check_call(self, run) -> None:
+        """Raise where legacy raises on the call before it sorts (`run`:
+        `executor.Run`)."""
+
+    def execute(self, run, params: Params) -> None:
+        """Run this segment's ops on `run` (`executor.Run`), in plan order: read the
+        boundary values it reads from `run.values`, store the ones it produces and its
+        side outputs, and no others."""
+        raise NotImplementedError(f"{self.name}: no execute")
 
     def workspace_bytes(self) -> MemoryNeed:
         """For a stateful segment: what `prepare` allocates, per rank."""
