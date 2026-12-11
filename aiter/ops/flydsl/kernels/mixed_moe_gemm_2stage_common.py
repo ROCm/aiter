@@ -149,8 +149,24 @@ def compile_mixed_moe_gemm1_common(
     shared_expert_id: int | None = None,
     clamp_shared: bool = True,
     v2_output_layout: bool = False,
+    fp8_scale_rule: str = "nearest",
 ):
-    """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim]."""
+    """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
+
+    ``gate_mode=GateMode.GATE_ONLY`` with ``act="relu2"``: W1 is ``[E, inter_dim,
+    model_dim]`` (no up projection, same preshuffle), one B stream over
+    ``[0, inter_dim)`` and the epilogue is ``relu(gate)^2`` (Ergo-style experts).
+
+    ``fp8_scale_rule`` selects the e8m0 block scale of the fused fp8 output quant:
+    ``"nearest"`` (default) rounds the block amax to the nearest power of two and
+    takes 8 exponent steps of headroom; ``"ceil448"`` is the OCP / vLLM
+    ``kMxfp8Dynamic`` rule ``2^ceil(log2(amax / 448))`` (the two differ when the amax
+    mantissa is in (1.5, 1.75]). Only the fp8 output quant reads it.
+    """
+    if fp8_scale_rule not in ("nearest", "ceil448"):
+        raise ValueError(
+            f"fp8_scale_rule must be 'nearest' or 'ceil448', got {fp8_scale_rule!r}"
+        )
     heterogeneous_b = shared_expert_id is not None
     if heterogeneous_b and shared_expert_id != experts - 1:
         raise ValueError(
@@ -225,6 +241,19 @@ def compile_mixed_moe_gemm1_common(
     is_splitk = k_batch > 1
     if mock_gate_only and not is_splitk:
         raise ValueError("mock_gate_only requires k_batch > 1 (split-K)")
+    if gate_only != (act == "relu2"):
+        raise ValueError(
+            "GateMode.GATE_ONLY is the relu2 (gate-only) stage 1 and relu2 is "
+            f"gate-only: got gate_mode={gate_mode!r}, act={act!r}"
+        )
+    if gate_only and (is_splitk or enable_bias or heterogeneous_b):
+        raise NotImplementedError(
+            "the gate-only stage 1 has no split-K, bias or shared expert"
+        )
+    # One B stream (no up operand): the two single-stream modes and true gate-only.
+    single_b_mode = mock_gate_only or gate_up_interleave or gate_only
+    # W1 rows per expert: gate-only W1 has no up half.
+    n_out_expert = inter_dim if gate_only else 2 * inter_dim
     if is_splitk:
         k_per_batch = model_dim // k_batch
         assert (
@@ -271,7 +300,8 @@ def compile_mixed_moe_gemm1_common(
     async_tag = "_async" if use_async_copy else ""
     sk_tag = f"_sk{k_batch}" if is_splitk else ""
     kw_tag = f"_kw{k_wave}" if k_wave > 1 else ""
-    go_tag = "_go" if mock_gate_only else ""
+    go_tag = "_go" if mock_gate_only else ("_gonly" if gate_only else "")
+    sc_tag = "_sc448" if fp8_scale_rule == "ceil448" else ""
     gui_tag = "_gui" if gate_up_interleave else ""
     as1_tag = "_as1" if a_scale_one else ""
     xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
@@ -291,7 +321,7 @@ def compile_mixed_moe_gemm1_common(
     )
     module_name = (
         f"mfma_moe1_silu_mul_a{a_dtype}_w{b_dtype}_{out_s}"
-        f"_t{tile_m}x{tile_n}x{tile_k}_pm{persist_m}{fp4q_tag}{fp8q_tag}{sort_tag}{async_tag}{sk_tag}{kw_tag}{go_tag}{gui_tag}{as1_tag}{xcd_tag}{act_tag}{v2out_tag}{heterogeneous_tag}{shared_clamp_tag}_v{kernel_version}"
+        f"_t{tile_m}x{tile_n}x{tile_k}_pm{persist_m}{fp4q_tag}{fp8q_tag}{sort_tag}{async_tag}{sk_tag}{kw_tag}{go_tag}{gui_tag}{as1_tag}{xcd_tag}{act_tag}{v2out_tag}{sc_tag}{heterogeneous_tag}{shared_clamp_tag}_v{kernel_version}"
     ).replace("-", "_")
 
     cshuffle_elem_bytes = 4 if need_quant else (4 if out_is_f32 else 2)
@@ -333,7 +363,7 @@ def compile_mixed_moe_gemm1_common(
             # alone is too small for small tile_m/tile_k configs.
             kw_partials_bytes = k_wave * 4 * int(tile_m) * int(tile_n)
             pong_buffer_bytes = max(pong_buffer_bytes, kw_partials_bytes)
-            if not (mock_gate_only or gate_up_interleave):
+            if not single_b_mode:
                 ping_buffer_bytes = max(ping_buffer_bytes, kw_partials_bytes)
 
     def x_lds_elem():
@@ -367,9 +397,9 @@ def compile_mixed_moe_gemm1_common(
     out_elem_bytes = 4 if out_is_f32 else 2
     w_elem_bytes = 1
     w_elem_pack = 2 if is_f4_b else 1
-    w_nbytes = (experts * (2 * inter_dim) * model_dim * w_elem_bytes) // w_elem_pack
+    w_nbytes = (experts * n_out_expert * model_dim * w_elem_bytes) // w_elem_pack
     shared_w_nbytes = (2 * inter_dim) * model_dim
-    bias_nbytes = experts * (2 * inter_dim) * 4
+    bias_nbytes = experts * n_out_expert * 4
 
     e_vec_s1 = min(tile_n // 32, 8)
     if need_quant:
@@ -402,7 +432,7 @@ def compile_mixed_moe_gemm1_common(
     for ku in range(pipe_k_unroll):
         for ni in range(pipe_num_acc_n):
             pipe_b_loads.append(("gate", ku, ni))
-            if not mock_gate_only and not gate_up_interleave:
+            if not single_b_mode:
                 pipe_b_loads.append(("up", ku, ni))
 
     pipe_num_acc_n_packed = pipe_num_acc_n // pack_N
@@ -503,7 +533,7 @@ def compile_mixed_moe_gemm1_common(
 
             acc_init = fx.full(4, 0.0, fx.Float32).ir_value()
 
-            c_n_total = experts * (2 * inter_dim)
+            c_n_total = experts * n_out_expert
             b_layout = make_preshuffle_b_layout(
                 c_n=c_n_total,
                 c_k=k_in // b_byte_div,
@@ -542,8 +572,8 @@ def compile_mixed_moe_gemm1_common(
                 num_xcds = 8
                 one = 1
                 tile_n_idx = tile_n
-                inter_pad_idx = 2 * inter_dim_pad
-                if const_expr(mock_gate_only or gate_up_interleave):
+                inter_pad_idx = inter_dim_pad if gate_only else 2 * inter_dim_pad
+                if const_expr(single_b_mode):
                     grid_x = (n_in - inter_pad_idx + tile_n_idx - one) // tile_n_idx
                 else:
                     two = 2
@@ -643,7 +673,7 @@ def compile_mixed_moe_gemm1_common(
 
             c32 = 32
             kblk_w = k_in // c32
-            mn_w = experts * (2 * inter_dim)
+            mn_w = experts * n_out_expert
             sw_nbytes_idx = mn_w * kblk_w
             sw_nbytes_i32 = fx.Int32(sw_nbytes_idx)
             sw_rsrc = ptr_rsrc(arg_scale_w, sw_nbytes_i32)
@@ -694,7 +724,7 @@ def compile_mixed_moe_gemm1_common(
                 # may place them among the A loads, so counting them in vmcnt can
                 # leave an A load in flight.
                 body_vmcnt_before_barrier = tile_n // 32 * gui_ratio * body_b_load_mult
-                expert_off_idx = expert_idx * (2 * inter_dim)
+                expert_off_idx = expert_idx * n_out_expert
                 if const_expr(shared_b):
                     weight_expert_off_idx = fx.Index(0)
                     weight_scale_rsrc = shared_sw_rsrc
@@ -833,7 +863,7 @@ def compile_mixed_moe_gemm1_common(
                 up_n_intra_list = []
                 up_n_blk_list = []
                 col_g_list = []
-                c_n0_static = experts * (2 * inter_dim) // 16
+                c_n0_static = experts * n_out_expert // 16
                 layout_n_blk_intra = fx.make_layout((c_n0_static, 16), stride=(16, 1))
                 inter_idx = inter_dim
 
@@ -849,7 +879,7 @@ def compile_mixed_moe_gemm1_common(
                     gate_coord = idx2crd(fx.Int32(gate_row_w), layout_n_blk_intra)
                     gate_n_blk_list.append(gate_coord[0])
                     gate_n_intra_list.append(gate_coord[1])
-                    if const_expr(not mock_gate_only and not gate_up_interleave):
+                    if const_expr(not single_b_mode):
                         up_row_w = gate_row_w + inter_idx
                         up_coord = idx2crd(fx.Int32(up_row_w), layout_n_blk_intra)
                         up_n_blk_list.append(up_coord[0])
@@ -952,9 +982,7 @@ def compile_mixed_moe_gemm1_common(
                     """Load B tiles -> (gate_b_tile, up_b_tile); up is None for
                     interleave/mock. Tile entry (packs0..3); packs2/3 fp8-B only."""
                     gate_b_tile = []
-                    up_b_tile = (
-                        [] if (not mock_gate_only and not gate_up_interleave) else None
-                    )
+                    up_b_tile = [] if not single_b_mode else None
                     for ku in range_constexpr(ku_limit):
                         g_packs0, g_packs1, g_packs2, g_packs3 = [], [], [], []
                         u_packs0, u_packs1, u_packs2, u_packs3 = [], [], [], []
@@ -967,9 +995,7 @@ def compile_mixed_moe_gemm1_common(
                             if const_expr(body_b_has_full_operand):
                                 g_packs2.append(gb[2])
                                 g_packs3.append(gb[3])
-                            if const_expr(
-                                not mock_gate_only and not gate_up_interleave
-                            ):
+                            if const_expr(not single_b_mode):
                                 ub = load_b_packs_k64(
                                     base_k, ku, up_n_blk_list[ni], up_n_intra_list[ni]
                                 )
@@ -979,7 +1005,7 @@ def compile_mixed_moe_gemm1_common(
                                     u_packs2.append(ub[2])
                                     u_packs3.append(ub[3])
                         gate_b_tile.append((g_packs0, g_packs1, g_packs2, g_packs3))
-                        if const_expr(not mock_gate_only and not gate_up_interleave):
+                        if const_expr(not single_b_mode):
                             up_b_tile.append((u_packs0, u_packs1, u_packs2, u_packs3))
                     return gate_b_tile, up_b_tile
 
@@ -995,7 +1021,7 @@ def compile_mixed_moe_gemm1_common(
                     gate_scale_bases.append(
                         gate_mni * layout_b_scale.stride_n0 + scale_lane_elem
                     )
-                    if const_expr(not mock_gate_only and not gate_up_interleave):
+                    if const_expr(not single_b_mode):
                         up_mni = (weight_expert_off_idx + inter_idx + col_base) // 32
                         up_scale_bases.append(
                             up_mni * layout_b_scale.stride_n0 + scale_lane_elem
@@ -1058,9 +1084,7 @@ def compile_mixed_moe_gemm1_common(
                 def prefetch_ab_scale_tile(base_k, ku_packed_limit=k_unroll_packed):
                     a_scale_tile = []
                     gate_b_scale = []
-                    up_b_scale = (
-                        [] if (not mock_gate_only and not gate_up_interleave) else None
-                    )
+                    up_b_scale = [] if not single_b_mode else None
                     for ku in range_constexpr(ku_packed_limit):
                         k_off = (ku + base_k) * layout_b_scale.stride_k0
                         for mi in range_constexpr(m_repeat_packed):
@@ -1086,9 +1110,7 @@ def compile_mixed_moe_gemm1_common(
                             )
                             gs = rearrange_b_scale(gs)
                             gate_b_scale.append(fx.Vector.from_elements([gs], i32_t))
-                            if const_expr(
-                                not mock_gate_only and not gate_up_interleave
-                            ):
+                            if const_expr(not single_b_mode):
                                 us = buffer_ops.buffer_load(
                                     weight_scale_rsrc,
                                     up_scale_bases[ni] + k_off,
@@ -1230,7 +1252,7 @@ def compile_mixed_moe_gemm1_common(
                     ku_count=k_unroll,
                 ):
                     gate_list = list(acc_gate_in)
-                    single_b = mock_gate_only or gate_up_interleave
+                    single_b = single_b_mode
                     up_list = None if single_b else list(acc_up_in)
                     epilogue_pf = None
                     bias_pf = None
@@ -1252,7 +1274,7 @@ def compile_mixed_moe_gemm1_common(
                             else:
                                 gate_bias_pf = []
                                 up_bias_pf = (
-                                    [] if const_expr(not mock_gate_only) else None
+                                    [] if const_expr(not single_b_mode) else None
                                 )
                                 for ni in range_constexpr(num_acc_n):
                                     global_n = (
@@ -1263,7 +1285,7 @@ def compile_mixed_moe_gemm1_common(
                                             bias_rsrc, expert_off_idx + global_n
                                         )
                                     )
-                                    if const_expr(not mock_gate_only):
+                                    if const_expr(not single_b_mode):
                                         up_bias_pf.append(
                                             load_bias_scalar(
                                                 bias_rsrc,
@@ -1398,7 +1420,7 @@ def compile_mixed_moe_gemm1_common(
                     else:
                         return (a0, a1)
 
-                single_b_pipe = mock_gate_only or gate_up_interleave
+                single_b_pipe = single_b_mode
                 # Must equal the VMEM loads interleaved_half issues after its async
                 # A copy (A and B scales, then one load per B cell): a larger count
                 # lets its barrier pass with the copy still in flight.
@@ -1922,6 +1944,7 @@ def compile_mixed_moe_gemm1_common(
                 if const_expr(epilogue_pf is not None):
                     _, _, bias_pf = epilogue_pf
 
+                c0_f32_act = fx.Float32(0.0)
                 activation_params = SituParams(
                     f32_situ_beta,
                     f32_situ_beta_rcp,
@@ -1931,6 +1954,11 @@ def compile_mixed_moe_gemm1_common(
                 )
 
                 def activate_pair(g, u):
+                    if const_expr(act == "relu2"):
+                        # Gate-only ReLU^2 (no up operand): relu(g)^2 in f32, as the
+                        # CK-Tile MoeRelu2 epilogue and the a16w4 port compute it.
+                        r = fx.maximumf(g, c0_f32_act)
+                        return r * r
                     if const_expr(act == "silu"):
                         # Some models leave the dense shared expert unclamped.
                         # ``shared_b`` specializes the whole tile, so
@@ -1945,13 +1973,18 @@ def compile_mixed_moe_gemm1_common(
                     return gate_up_act(act, [g], [u], activation_params)[0]
 
                 def act_vec4(gate_v4, up_v4):
-                    """Dispatch activation based on `act` parameter."""
+                    """Dispatch activation based on `act` parameter (up_v4 is None
+                    for the gate-only relu2 stage)."""
                     if const_expr(shared_b and need_fp8):
                         gate_v4 = gate_v4.to(fx.BFloat16).to(fx.Float32)
-                        up_v4 = up_v4.to(fx.BFloat16).to(fx.Float32)
+                        if up_v4 is not None:
+                            up_v4 = up_v4.to(fx.BFloat16).to(fx.Float32)
                     result = fx.Vector.from_elements(
                         [
-                            activate_pair(fx.Vector(gate_v4)[i], fx.Vector(up_v4)[i])
+                            activate_pair(
+                                fx.Vector(gate_v4)[i],
+                                None if up_v4 is None else fx.Vector(up_v4)[i],
+                            )
                             for i in range_constexpr(4)
                         ],
                         f32_t,
@@ -1977,6 +2010,7 @@ def compile_mixed_moe_gemm1_common(
                     and not enable_bias
                     and not is_splitk
                     and not gate_up_interleave
+                    and not gate_only
                     and need_quant
                 )
 
@@ -2050,7 +2084,7 @@ def compile_mixed_moe_gemm1_common(
                                 bn = by_n + n_tile_base + (ni * 16) + lane_mod_16
                                 bias_off = expert_off_idx + bn
                             bias_gate_vals.append(load_bias_scalar(bias_rsrc, bias_off))
-                        if const_expr(not (mock_gate_only or gate_up_interleave)):
+                        if const_expr(not single_b_mode):
                             bias_up_vals = []
                             for ni in range_constexpr(num_acc_n):
                                 bn = by_n + n_tile_base + (ni * 16) + lane_mod_16
@@ -2067,7 +2101,7 @@ def compile_mixed_moe_gemm1_common(
                             )
                             acc_gate[aidx] = acc_gate[aidx] + bsplat
 
-                    if const_expr(not (mock_gate_only or gate_up_interleave)):
+                    if const_expr(not single_b_mode):
                         for mi in range_constexpr(m_repeat):
                             for ni in range_constexpr(num_acc_n):
                                 aidx = mi * num_acc_n + ni
@@ -2090,7 +2124,10 @@ def compile_mixed_moe_gemm1_common(
                     for mi in range_constexpr(m_repeat):
                         for ni in range_constexpr(num_acc_n):
                             aidx = mi * num_acc_n + ni
-                            acc[aidx] = act_vec4(acc_gate[aidx], acc_up[aidx])
+                            acc[aidx] = act_vec4(
+                                acc_gate[aidx],
+                                None if acc_up is None else acc_up[aidx],
+                            )
 
                 tw_pf = None
                 bias_pf = None
@@ -2201,6 +2238,7 @@ def compile_mixed_moe_gemm1_common(
                 c256_i32 = fx.Int32(256)
                 c0xFF800000_i32 = fx.Int32(0xFF800000)
                 c0x400000_i32 = fx.Int32(0x400000)
+                c0x1FFFFF_i32 = fx.Int32(0x1FFFFF)
                 c0x7FFFFFFF_i32 = fx.Int32(0x7FFFFFFF)
                 c0x80000000_i32 = fx.Int32(0x80000000)
                 c0x3F800000_i32 = fx.Int32(0x3F800000)
@@ -2259,9 +2297,17 @@ def compile_mixed_moe_gemm1_common(
                             local_max = fx.maximumf(local_max, peer)
 
                         max_i32 = local_max.bitcast(fx.Uint32)
-                        max_rounded = (max_i32 + c0x400000_i32) & fx.Uint32(
-                            c0xFF800000_i32
-                        )
+                        if const_expr(need_fp8 and fp8_scale_rule == "ceil448"):
+                            # 2^ceil(log2(amax/448)): the exponent of amax, +1 when
+                            # its mantissa exceeds 1.75 (448 = 1.75 * 2^8), then the
+                            # 8 steps of headroom below.
+                            max_rounded = (max_i32 + c0x1FFFFF_i32) & fx.Uint32(
+                                c0xFF800000_i32
+                            )
+                        else:
+                            max_rounded = (max_i32 + c0x400000_i32) & fx.Uint32(
+                                c0xFF800000_i32
+                            )
                         exp_field = max_rounded >> c23_i32
                         e8m0_biased = fx.max(
                             fx.Int32(exp_field) - c_headroom_i32, c0_i32
@@ -2832,7 +2878,7 @@ def compile_mixed_moe_gemm1_common(
         # manual finalize is needed.
         ctx = CompilationContext.get_current()
 
-        inter_dim_pad_total = 2 * inter_dim_pad
+        inter_dim_pad_total = inter_dim_pad if gate_only else 2 * inter_dim_pad
         tile2_pad = 0
         if const_expr(not gate_only):
             tile_k_stage2 = tile_k // 2
@@ -2842,7 +2888,7 @@ def compile_mixed_moe_gemm1_common(
 
         inter_in = fx.Int64(i32_inter_in)
         tile_n_index = tile_n
-        if const_expr(mock_gate_only or gate_up_interleave):
+        if const_expr(single_b_mode):
             gx = (
                 inter_in - inter_dim_pad_total + tile2_pad + tile_n_index - 1
             ) // tile_n_index

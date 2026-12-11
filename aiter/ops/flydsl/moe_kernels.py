@@ -973,8 +973,14 @@ def compile_flydsl_moe_stage1(
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
+    fp8_scale_rule: str = "nearest",
 ):
-    """Compile stage1 kernel (cached via underlying lru_cache)."""
+    """Compile stage1 kernel (cached via underlying lru_cache).
+
+    ``fp8_scale_rule`` ("nearest" | "ceil448"): e8m0 rule of the mixed kernel's fused
+    fp8 output quant (see ``compile_mixed_moe_gemm1_common``); only passed on when
+    it is not the default, which keeps the existing kernels' cache keys.
+    """
     if activation_bf16 and act != "silu_clamped":
         raise ValueError("activation_bf16 requires silu_clamped")
     if act == "silu_clamped" and not (a_dtype == "bf16" and b_dtype in ("fp4", "int4")):
@@ -1039,6 +1045,7 @@ def compile_flydsl_moe_stage1(
             xcd_swizzle=xcd_swizzle,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
+            **({"fp8_scale_rule": fp8_scale_rule} if fp8_scale_rule != "nearest" else {}),
         )
     else:
         raise ValueError(
@@ -1821,6 +1828,7 @@ def _flydsl_moe_stage1_impl(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    fp8_scale_rule: str = "nearest",
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -1867,10 +1875,10 @@ def _flydsl_moe_stage1_impl(
             "gate_mode='gate_only' is the relu2 stage 1 (and relu2 is gate-only): "
             f"got gate_mode={gate_mode!r}, act={act!r}"
         )
-    if _gate_only and not (a_dtype == "bf16" and b_dtype == "fp4"):
+    if _gate_only and not (a_dtype in ("bf16", "fp8") and b_dtype == "fp4"):
         raise NotImplementedError(
-            "the gate-only relu2 stage 1 runs on the a16w4 (bf16 x mxfp4) kernel only, "
-            f"got a_dtype={a_dtype} b_dtype={b_dtype}"
+            "the gate-only relu2 stage 1 runs on the a16w4 (bf16 x mxfp4) and the "
+            f"a8w4 (mxfp8 x mxfp4) kernels only, got a_dtype={a_dtype} b_dtype={b_dtype}"
         )
     inter_dim = w1.shape[1] if _gate_only else w1.shape[1] // 2
     model_dim = a.shape[1]
@@ -2134,7 +2142,8 @@ def _flydsl_moe_stage1_impl(
     kernel_bias = None if _is_splitk else bias
     # fp4 and fp8 weights both use the MX gemm kernel (bias/out_scale arg builder).
     use_mx_gemm = b_dtype in ("fp4", "fp8")
-    _n_in = inter_dim * 2 if use_mx_gemm else inter_dim
+    # Gate-only W1 has inter_dim rows per expert (no up half).
+    _n_in = (inter_dim if _gate_only else inter_dim * 2) if use_mx_gemm else inter_dim
     _k_in = model_dim
     _swiglu_limit_val = runtime_swiglu_limit(swiglu_limit, act)
     _situ_beta_val = float(situ_beta)
@@ -2217,6 +2226,8 @@ def _flydsl_moe_stage1_impl(
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
+    if fp8_scale_rule != "nearest":
+        compile_kwargs["fp8_scale_rule"] = fp8_scale_rule
     exe = _compile_kernel(**compile_kwargs)
     _run_compiled(exe, args)
 
@@ -2405,10 +2416,14 @@ def flydsl_moe_stage1(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    fp8_scale_rule: str = "nearest",
 ):
     """Fused gate+up GEMM (MOE stage1).
 
-    a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
+    a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled
+    (``gate_mode="gate_only"`` with ``act="relu2"``: (E, inter_dim, model_dim)).
+    ``fp8_scale_rule`` ("nearest" | "ceil448"): e8m0 rule of the fused fp8 output
+    quant of the mixed (fp8/fp4 activation) kernels.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
     For fp4 stage1, `w1`/`w1_scale` must use the same preshuffle layout as
@@ -2469,6 +2484,7 @@ def flydsl_moe_stage1(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        fp8_scale_rule=fp8_scale_rule,
     )
 
 
