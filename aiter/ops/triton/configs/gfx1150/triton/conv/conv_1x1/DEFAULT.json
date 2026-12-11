@@ -236,11 +236,11 @@
             "num_warps": 2
         },
         "N=1,C=128,H=28,W=28,K=512,R=1,S=1,sh=1,sw=1,ph=0,pw=0,dh=1,dw=1": {
-            "BLOCK_K": 32,
+            "BLOCK_K": 64,
             "BLOCK_M": 64,
             "BLOCK_N": 64,
             "GROUP_SIZE_M": 4,
-            "num_stages": 2,
+            "num_stages": 1,
             "num_warps": 4
         },
         "N=1,C=2048,H=7,W=7,K=512,R=1,S=1,sh=1,sw=1,ph=0,pw=0,dh=1,dw=1": {
