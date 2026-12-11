@@ -562,6 +562,50 @@ def test_unified_attn_decode_two_heads_long_context(q_fp8, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("query_dtype", [torch.bfloat16, e4m3_dtype])
+@pytest.mark.parametrize("poison_head", [0, 1])
+@torch.inference_mode()
+def test_unified_attn_decode_kv_head_isolation(query_dtype, poison_head, monkeypatch):
+    """A live K NaN in an earlier tile affects only its KV head."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    _steer_decode(monkeypatch, two_heads=True)
+    device = "cuda"
+    batch_size, seq_len, page_size = 48, 4097, 64
+    num_pages = triton.cdiv(seq_len, page_size)
+    keys = torch.zeros((num_pages, page_size, 2, 64), device=device)
+    values = torch.ones_like(keys, dtype=e4m3_dtype)
+    keys[0, 0, poison_head, 0] = float("nan")
+    query = torch.ones((batch_size, 16, 64), dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(query)
+    scale = torch.ones(1, device=device)
+    unified_attention(
+        q=query.to(query_dtype),
+        k=keys.to(e4m3_dtype),
+        v=values,
+        out=out,
+        cu_seqlens_q=torch.arange(batch_size + 1, dtype=torch.int32, device=device),
+        max_seqlen_q=1,
+        seqused_k=torch.full((batch_size,), seq_len, dtype=torch.int32, device=device),
+        max_seqlen_k=seq_len,
+        softmax_scale=0.125,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=torch.arange(num_pages, dtype=torch.int32, device=device).repeat(
+            batch_size, 1
+        ),
+        softcap=0,
+        q_descale=scale if query_dtype == e4m3_dtype else None,
+        k_descale=scale,
+        v_descale=scale,
+        backend="triton",
+    )
+    head_a, head_b = out.split(8, dim=1)
+    poisoned, healthy = (head_a, head_b) if poison_head == 0 else (head_b, head_a)
+    torch.testing.assert_close(healthy, torch.ones_like(healthy), rtol=0, atol=0)
+    assert torch.isnan(poisoned).all()
+
+
 @pytest.mark.parametrize(
     "seq_lens",
     [
