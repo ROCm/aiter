@@ -916,6 +916,15 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             self.assertEqual(output.read_bytes(), before)
             fixed = pd.read_csv(output, dtype={"_tag": str})
             fixed.loc[fixed.us != duplicate["us"]].to_csv(output, index=False)
+            before = output.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Equivalent MoE shape keys"):
+                tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+            baseline.assert_not_called()
+            candidate.assert_not_called()
+            self.assertEqual(output.read_bytes(), before)
+            fixed.loc[
+                (fixed.us != duplicate["us"]) & (fixed.kernelName1 != "legacy-arch")
+            ].to_csv(output, index=False)
             tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
             baseline.assert_called_once()
             candidate.assert_called_once()
