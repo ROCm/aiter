@@ -1,0 +1,284 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Native gfx1250 Split-K sparse MLA decode for the fp8_ds_mla cache."""
+
+import ctypes
+import functools
+import itertools
+import math
+
+import torch
+
+from aiter.jit.utils.chip_info import get_gfx_runtime
+
+from .kernels.kernels_common import LOG2E
+from .kernels.sparse_mla_decode_fp8ds_gfx1250 import (
+    BLOCK_N,
+    HEAD_COUNTS,
+    KV_LORA_RANK,
+    QK_ROPE_HEAD_DIM,
+    RECORD_BYTES,
+    build_sparse_mla_decode_fp8ds_module,
+    build_sparse_mla_decode_reduce_module,
+)
+from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+_ARCHS = ("gfx1250", "gfx1250-strict")
+_INDEX_DTYPES = (torch.int32, torch.int64)
+_D_QK = KV_LORA_RANK + QK_ROPE_HEAD_DIM
+
+
+@functools.cache
+def _device_arch(device_index: int) -> str:
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime_device
+        return get_gfx_runtime_device(device_index)
+    except ImportError:
+        return get_gfx_runtime()
+
+
+@functools.cache
+def _get_launcher(arch, device, heads, mode, has_invalid, split_k, return_lse):
+    del device  # A compiled launcher belongs to the device that compiled it.
+    return build_sparse_mla_decode_fp8ds_module(
+        heads, mode, has_invalid, split_k, return_lse, strict=arch == "gfx1250-strict"
+    )
+
+
+@functools.cache
+def _get_reduce(arch, device, return_lse):
+    return build_sparse_mla_decode_reduce_module(return_lse)
+
+
+def _workspace(q, splits):
+    needed = q.shape[0] * splits * q.shape[1]
+    return (
+        torch.empty((needed, KV_LORA_RANK), dtype=torch.float32, device=q.device),
+        torch.empty(needed, dtype=torch.float32, device=q.device),
+    )
+
+
+def _is_cache(kv, device):
+    if not torch.is_tensor(kv) or kv.device != device or kv.element_size() != 1:
+        return False
+    if kv.ndim not in (2, 3, 4) or kv.shape[-1] != RECORD_BYTES:
+        return False
+    if kv.stride(-1) != 1 or kv.data_ptr() % 16:
+        return False
+    pitch = RECORD_BYTES
+    for dim in range(kv.ndim - 2, -1, -1):
+        if kv.size(dim) > 1 and kv.stride(dim) != pitch:
+            return False
+        pitch *= kv.size(dim)
+    return True
+
+
+def _is_index(x, device, ndim):
+    return (
+        torch.is_tensor(x) and x.device == device and x.ndim == ndim
+        and x.dtype in _INDEX_DTYPES
+    )
+
+
+def _is_head_view(x):
+    return x.stride(2) == 1 and not (x.stride(0) % 2 or x.stride(1) % 2 or x.data_ptr() % 4)
+
+
+def _is_nonoverlapping_out_view(x, tokens, heads):
+    if not _is_head_view(x):
+        return False
+    if heads > 1 and x.stride(1) < KV_LORA_RANK:
+        return False
+    if tokens > 1 and x.stride(0) < max(KV_LORA_RANK, x.stride(1) * heads):
+        return False
+    return True
+
+
+def flydsl_sparse_mla_decode_fp8ds_supported(
+    q: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    kv_indptr: torch.Tensor | None = None,
+    kv_indices: torch.Tensor | None = None,
+    softmax_scale: float = _D_QK ** -0.5,
+    *,
+    indices: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None,
+    expected_topk: int | None = None,
+    num_splits: int | None = None,
+    has_invalid: bool = True,
+    out: torch.Tensor | None = None,
+    return_lse: bool = False,
+) -> bool:
+    """Check architecture, shapes and layouts without reading device contents.
+
+    Q and out must be bf16 and 4-byte aligned, with unit inner and even
+    token/head strides. KV is a flat view of contiguous 656-byte records with
+    a 16-byte-aligned base. Index tensors are int32 or int64 on Q's device.
+    See the decode entrypoint for the CSR and dense index-value contracts.
+    """
+    del has_invalid, return_lse, expected_topk
+    if not (torch.is_tensor(q) and q.is_cuda and q.dtype == torch.bfloat16 and q.ndim == 3):
+        return False
+    tokens, heads, dim = q.shape
+    threads = 128 if heads <= 16 else (heads // 16) * 32
+    max_tokens = (1 << 32) // max(128, threads)
+    if heads not in HEAD_COUNTS or dim != _D_QK or tokens >= max_tokens or not _is_head_view(q):
+        return False
+    if _device_arch(q.get_device()) not in _ARCHS or not _is_cache(kv_buffer, q.device):
+        return False
+    if not isinstance(softmax_scale, (int, float)) or not math.isfinite(
+        ctypes.c_float(float(softmax_scale) * LOG2E).value
+    ):
+        return False
+    if num_splits is not None and (type(num_splits) is not int or not 1 <= num_splits <= 65535):
+        return False
+    if out is not None and not (
+        torch.is_tensor(out) and out.dtype == q.dtype and out.device == q.device
+        and out.ndim == 3 and out.shape[:2] == q.shape[:2]
+        and out.shape[2] >= KV_LORA_RANK and _is_nonoverlapping_out_view(out, tokens, heads)
+    ):
+        return False
+    if indices is None:
+        return (
+            topk_length is None
+            and _is_index(kv_indptr, q.device, 1) and kv_indptr.numel() == tokens + 1
+            and _is_index(kv_indices, q.device, 1)
+        )
+    return (
+        kv_indptr is None and kv_indices is None
+        and _is_index(indices, q.device, 2) and indices.shape[0] == tokens
+        and (topk_length is None or (
+            _is_index(topk_length, q.device, 1) and topk_length.numel() >= tokens
+        ))
+    )
+
+
+@functools.cache
+def _device_cu_num(device_index: int) -> int:
+    try:
+        from aiter.jit.utils.chip_info import get_cu_num_device
+        return get_cu_num_device(device_index)
+    except ImportError:
+        return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def auto_num_splits(num_tokens: int, topk: int, cu_num: int) -> int:
+    """Aim for one CTA per CU, without splitting a 64-key tile."""
+    if num_tokens == 0:
+        return 1
+    return max(1, min(32, (topk + BLOCK_N - 1) // BLOCK_N, (cu_num + num_tokens - 1) // num_tokens))
+
+
+def flydsl_sparse_mla_decode_fp8ds(
+    q: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    kv_indptr: torch.Tensor | None = None,
+    kv_indices: torch.Tensor | None = None,
+    softmax_scale: float = _D_QK ** -0.5,
+    *,
+    indices: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None,
+    expected_topk: int | None = None,
+    num_splits: int | None = None,
+    has_invalid: bool = True,
+    out: torch.Tensor | None = None,
+    return_lse: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Decode bf16 [T, H, 576] queries over 656 B fp8_ds_mla KV records.
+
+    Provide CSR offsets [T+1] and flat slots, or keyword ``indices`` [T, K]
+    and optional ``topk_length`` [T] (only the specified prefix of each row is
+    used). CSR offsets must be nondecreasing and in bounds. Slot IDs are
+    signed-int32-range global record indices, with -1 holes allowed when
+    ``has_invalid`` is true. KV holds 512 OCP E4M3 bytes, four f32 power-of-two
+    scales and 64 bf16 RoPE values per record.
+
+    Returns (out, lse); out is bf16 [T, H, 512] (or the supplied non-overlapping
+    destination, in which only the first 512 columns are written). LSE is
+    optional fp32 [T, H], in natural log units. Empty rows give zero and -inf.
+    Warm the requested specialization before CUDA graph capture.
+    """
+    if not flydsl_sparse_mla_decode_fp8ds_supported(
+        q, kv_buffer, kv_indptr, kv_indices, softmax_scale, indices=indices,
+        topk_length=topk_length, num_splits=num_splits, out=out,
+    ):
+        raise ValueError("unsupported flydsl_sparse_mla_decode_fp8ds call")
+    tokens, heads, _ = q.shape
+    if out is None:
+        out = torch.empty((tokens, heads, KV_LORA_RANK), dtype=q.dtype, device=q.device)
+    lse = torch.empty((tokens, heads), dtype=torch.float32, device=q.device) if return_lse else None
+    if tokens == 0:
+        return out, lse
+
+    if indices is None:
+        mode, indices, meta = "csr", kv_indices, kv_indptr
+        topk = (indices.numel() + tokens - 1) // tokens
+        stride_idx = 0
+    else:
+        mode = "dense" if topk_length is None else "dense_len"
+        meta = indices if topk_length is None else topk_length
+        topk = indices.shape[1]
+        stride_idx = indices.stride(0)
+    device = q.get_device()
+    arch = _device_arch(device)
+    if num_splits is None:
+        split_topk = topk if expected_topk is None else max(1, min(topk, int(expected_topk)))
+        num_splits = auto_num_splits(tokens, split_topk, _device_cu_num(device))
+    split_k = num_splits > 1
+    launcher = _get_launcher(arch, device, heads, mode, bool(has_invalid), split_k, bool(return_lse))
+    with torch.cuda.device(q.device):
+        stream = torch.cuda.current_stream(q.device)
+        if split_k:
+            po, pl = _workspace(q, num_splits)
+        else:
+            po, pl = out, lse if return_lse else out
+        widths = (indices.element_size(), meta.element_size())
+        _run_compiled(
+            launcher, ptr_arg(q), ptr_arg(kv_buffer), ptr_arg(indices), ptr_arg(meta),
+            ptr_arg(po), ptr_arg(pl), tokens, num_splits, q.stride(0), q.stride(1),
+            out.stride(0), out.stride(1), stride_idx, indices.stride(-1), meta.stride(0),
+            topk, float(softmax_scale * LOG2E), *widths, stream, specialization_key=widths,
+        )
+        if split_k:
+            _run_compiled(
+                _get_reduce(arch, device, bool(return_lse)), ptr_arg(po), ptr_arg(pl),
+                ptr_arg(out), ptr_arg(lse if return_lse else out), tokens, heads,
+                num_splits, out.stride(0), out.stride(1), stream,
+            )
+    return out, lse
+
+
+def flydsl_sparse_mla_decode_fp8ds_warmup(
+    device: torch.device | str | int | None = None,
+    heads: tuple[int, ...] = HEAD_COUNTS,
+    index_modes: tuple[str, ...] = ("csr", "dense", "dense_len"),
+    has_invalid: tuple[bool, ...] = (False, True),
+    num_splits: tuple[int, ...] = (1, 2),
+    return_lse: tuple[bool, ...] = (False, True),
+    index_dtypes: tuple[tuple[torch.dtype, torch.dtype], ...] = ((torch.int32, torch.int32),),
+) -> None:
+    """Compile the requested variants on ``device`` before graph capture.
+
+    Each dtype pair describes (slots, offsets/lengths); dense without lengths
+    uses the slots dtype for both. Split counts >1 share a specialization.
+    """
+    dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    if any(mode not in ("csr", "dense", "dense_len") for mode in index_modes):
+        raise ValueError(f"unsupported sparse MLA decode index modes: {index_modes}")
+    kv = torch.zeros((1, RECORD_BYTES), dtype=torch.uint8, device=dev)
+    for h, mode, invalid, splits, lse, (idx_type, meta_type) in itertools.product(
+        heads, index_modes, has_invalid, num_splits, return_lse, index_dtypes
+    ):
+        q = torch.zeros((1, h, _D_QK), dtype=torch.bfloat16, device=dev)
+        slot = torch.zeros((1, 1), dtype=idx_type, device=dev)
+        if mode == "csr":
+            iptr = torch.tensor([0, 1], dtype=meta_type, device=dev)
+            kwargs = {"kv_indptr": iptr, "kv_indices": slot.view(-1)}
+        else:
+            lengths = torch.ones(1, dtype=meta_type, device=dev) if mode == "dense_len" else None
+            kwargs = {"indices": slot, "topk_length": lengths}
+        flydsl_sparse_mla_decode_fp8ds(
+            q, kv, **kwargs, has_invalid=invalid, num_splits=splits, return_lse=lse
+        )
+    torch.cuda.synchronize(dev)
