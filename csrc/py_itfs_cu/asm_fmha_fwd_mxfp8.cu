@@ -605,6 +605,12 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     // rounds. Otherwise several 256-row tiles use the persistent launch: S
     // workgroups per (head, batch) loop over the tiles, heaviest first, with S
     // chosen so that S * q_heads * batch is a multiple of the CU count.
+    // With per-batch KV lengths the host cannot see the lengths (no device
+    // sync) and that static schedule is up to ~40% slower when they are
+    // unbalanced, so those calls let the hardware balance the work: one
+    // workgroup per tile, or per causal-mirror tile pair when the tile count is
+    // even and the pairs still fill at least three workgroup rounds (measured
+    // worst case ~9% above the best of the three launches).
     const uint64_t cus   = get_num_cu_func();
     const uint64_t pairs = checked_mul_u64(q_heads, batch_u, "workgroups");
     auto rounds          = [&](uint64_t tiles) { return ceil_div_u64(tiles * pairs, cus); };
@@ -615,9 +621,20 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     int32_t opt            = kOptUnpaired;
     if(!small_tiles && tiles >= 2)
     {
-        const uint64_t lcm = std::lcm(pairs, cus);
-        gdx = std::min<uint64_t>(tiles, lcm / pairs);
-        opt |= static_cast<int32_t>(gdx << kOptPersistentShift);
+        if(seqlens_k != nullptr)
+        {
+            if(tiles % 2 == 0 && checked_mul_u64(tiles / 2, pairs, "workgroups") >= 3 * cus)
+            {
+                gdx = tiles / 2;
+                opt = 0; // paired: tile x and its causal mirror tiles - 1 - x
+            }
+        }
+        else
+        {
+            const uint64_t lcm = std::lcm(pairs, cus);
+            gdx = std::min<uint64_t>(tiles, lcm / pairs);
+            opt |= static_cast<int32_t>(gdx << kOptPersistentShift);
+        }
     }
 
     KernelArgsPaged args;

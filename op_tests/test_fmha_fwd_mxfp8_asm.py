@@ -355,13 +355,16 @@ def run_torch_paged(q_bhsd, k_pool, v_pool, block_table, seqlens_k, window_left)
     return torch.stack(outs).transpose(1, 2), torch.stack(lses)
 
 
-def paged_launch(batch, seqlen_q, nheads=PAGED_HEADS):
+def paged_launch(batch, seqlen_q, nheads=PAGED_HEADS, varlen_k=False):
     """(Q tile rows, launch) asm_fmha_fwd_mxfp8.cu picks, for the summary table."""
     cus = torch.cuda.get_device_properties(0).multi_processor_count
     t256, t128 = -(-seqlen_q // 256), -(-seqlen_q // 128)
     pairs = nheads * batch
     if -(-t128 * pairs // cus) == -(-t256 * pairs // cus):
         return 128, "unpaired"
+    if t256 >= 2 and varlen_k:
+        paired = t256 % 2 == 0 and t256 // 2 * pairs >= 3 * cus
+        return 256, "paired" if paired else "unpaired"
     if t256 >= 2:
         return 256, f"persistent S={min(t256, np.lcm(pairs, cus) // pairs)}"
     return 256, "unpaired"
@@ -476,7 +479,7 @@ def test_fmha_fwd_mxfp8_paged(
         + out.numel() * 2  # bf16 out
         + lse.numel() * 4  # fp32 lse
     )
-    tile_q, launch = paged_launch(batch, seqlen_q, nheads)
+    tile_q, launch = paged_launch(batch, seqlen_q, nheads, varlen_k)
     return {
         "gfx": get_gfx_runtime(),
         "tile_q": tile_q,
