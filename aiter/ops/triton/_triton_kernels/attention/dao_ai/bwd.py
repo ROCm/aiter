@@ -774,19 +774,16 @@ preprocess_autotune_configs = autotune_configs(
     "FLASH_ATTN",
     _bwd_preprocess_cfgs,
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    default="1",
 )
 causal_autotune_configs = autotune_configs(
     "FLASH_ATTN",
     _bwd_causal_cfgs,
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    default="1",
 )
 noncausal_autotune_configs = autotune_configs(
     "FLASH_ATTN",
     _bwd_noncausal_cfgs,
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    default="1",
 )
 
 

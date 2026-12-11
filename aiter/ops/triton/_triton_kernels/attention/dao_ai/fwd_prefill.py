@@ -252,7 +252,6 @@ fwd_prefill_autotune_configs = autotune_configs(
     "FLASH_ATTN",
     get_fwd_prefill_configs(AUTOTUNE),
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    default="1",
 )
 
 
