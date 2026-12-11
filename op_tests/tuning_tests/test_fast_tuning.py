@@ -925,11 +925,13 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             ) as run:
                 config = os.pathsep.join(map(str, (first, second)))
                 output_before = first.read_bytes()
-                with self.assertRaisesRegex(
-                    ValueError, "Cannot load serving config"
-                ) as caught:
-                    with tuner._e2e_serving_snapshot(config, set()):
-                        self.fail("invalid snapshot")
+                with (
+                    self.assertRaisesRegex(
+                        ValueError, "Cannot load serving config"
+                    ) as caught,
+                    tuner._e2e_serving_snapshot(config, set()),
+                ):
+                    self.fail("invalid snapshot")
                 self.assertIn(str(second), str(caught.exception))
                 run.assert_not_called()
                 self.assertEqual(first.read_bytes(), output_before)
