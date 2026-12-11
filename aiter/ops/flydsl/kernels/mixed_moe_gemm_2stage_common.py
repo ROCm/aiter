@@ -325,6 +325,16 @@ def compile_mixed_moe_gemm1_common(
     else:
         pong_buffer_bytes = max(x_region_bytes, lds_out_bytes)
         ping_buffer_bytes = x_region_bytes
+        if k_wave > 1:
+            # Both k_wave reduce paths (fused slabs and the non-fused
+            # per-wave scratch) park k_wave f32 tile_m x tile_n partials in
+            # the pong arena (gate) and, when there is an up projection, in
+            # the ping arena (up).  Size the arenas for them; the X region
+            # alone is too small for small tile_m/tile_k configs.
+            kw_partials_bytes = k_wave * 4 * int(tile_m) * int(tile_n)
+            pong_buffer_bytes = max(pong_buffer_bytes, kw_partials_bytes)
+            if not (mock_gate_only or gate_up_interleave):
+                ping_buffer_bytes = max(ping_buffer_bytes, kw_partials_bytes)
 
     def x_lds_elem():
         return default_f8_type()
@@ -340,6 +350,12 @@ def compile_mixed_moe_gemm1_common(
     # bytes (and thus waves/EU) are unchanged after the fly-smem migration.
     pong_field_bytes = _al(pong_arena_bytes, 128)
     ping_field_bytes = _al(ping_arena_bytes, 128)
+    if lds_limit and pong_field_bytes + ping_field_bytes > lds_limit:
+        raise ValueError(
+            f"tile {tile_m}x{tile_n}x{tile_k} with k_wave={k_wave} needs "
+            f"{pong_field_bytes + ping_field_bytes} bytes of LDS, more than the "
+            f"{lds_limit} of {gpu_arch}"
+        )
     if waves_per_eu is not None and waves_per_eu >= 1:
         total_cu_lds = 160 * 1024
         min_lds = total_cu_lds // (waves_per_eu + 1) + 1
