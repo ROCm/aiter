@@ -2543,7 +2543,9 @@ def _quant_blockscale_weight(w):
 
 
 @benchmark()
-def test_blockscale_swiglu_limit(token, swiglu_limit, model_dim=256):
+def test_blockscale_swiglu_limit(
+    token, swiglu_limit, model_dim=256, doweight_stage1=False
+):
     inter_dim, experts, topk = 256, 8, 2
     torch.manual_seed(token)
     x = torch.randn(token, model_dim, dtype=dtypes.bf16)
@@ -2557,21 +2559,26 @@ def test_blockscale_swiglu_limit(token, swiglu_limit, model_dim=256):
     weights, ids = fused_topk(x, router, topk, True)
     xq, xs = aiter.pertoken_quant(x.view(token, -1, 128), quant_dtype=dtypes.fp8)
     xq = xq.view_as(x)
-    stage1 = torch_moe_stage1(
-        xq,
-        w1,
-        w2,
-        weights,
-        ids,
-        dtype=dtypes.bf16,
-        activation=aiter.ActivationType.Silu,
-        quant_type=aiter.QuantType.per_1x128,
-        a1_scale=xs.squeeze(-1),
-        w1_scale=s1,
-        swiglu_limit=swiglu_limit,
-    )
 
-    def stage2_reference(y):
+    def stage1_reference(doweight):
+        # doweight scales gate|up by the routed weight before the clamp, as the
+        # CK stage-1 epilogue and its split-K partials do.
+        return torch_moe_stage1(
+            xq,
+            w1,
+            w2,
+            weights,
+            ids,
+            dtype=dtypes.bf16,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_1x128,
+            a1_scale=xs.squeeze(-1),
+            w1_scale=s1,
+            doweight=doweight,
+            swiglu_limit=swiglu_limit,
+        )
+
+    def stage2_reference(y, doweight=not doweight_stage1):
         yq, ys = aiter.pertoken_quant(y.view(token, -1, 128), quant_dtype=dtypes.fp8)
         return torch_moe_stage2(
             yq.view(token, topk, inter_dim),
@@ -2583,14 +2590,21 @@ def test_blockscale_swiglu_limit(token, swiglu_limit, model_dim=256):
             quant_type=aiter.QuantType.per_1x128,
             w2_scale=s2,
             a2_scale=ys.view(token, topk, -1),
-            doweight=True,
+            doweight=doweight,
         )
 
     def logits_difference(a, b):
         a, b = a.double(), b.double()
         return float(1 - 2 * (a * b).sum() / (a.square() + b.square()).sum())
 
-    ref = stage2_reference(stage1)
+    ref = stage2_reference(stage1_reference(doweight_stage1))
+    weight_diff = None
+    if doweight_stage1:
+        # The routed weight must reach gate|up before the clamp, not the output.
+        weight_diff = logits_difference(
+            ref, stage2_reference(stage1_reference(False), doweight=True)
+        )
+        assert weight_diff > 0.01, "test inputs must distinguish the weight order"
     swapped_diff = None
     if swiglu_limit == 1.0:
         # Independently pin clamp-before-SiLU, not clamp(SiLU(gate)).
@@ -2598,6 +2612,8 @@ def test_blockscale_swiglu_limit(token, swiglu_limit, model_dim=256):
         wd = w1.float() * s1.repeat_interleave(128, 1).repeat_interleave(128, 2)
         gu = torch.einsum("md,end->men", xd, wd)
         gu = gu[torch.arange(token)[:, None], ids.long()]
+        if doweight_stage1:
+            gu = gu * weights.float()[..., None]
         gate, up = gu.chunk(2, dim=-1)
         swapped = torch.nn.functional.silu(gate).clamp(max=1.0) * up.clamp(-1.0, 1.0)
         swapped_ref = stage2_reference(swapped.to(dtypes.bf16))
@@ -2614,7 +2630,10 @@ def test_blockscale_swiglu_limit(token, swiglu_limit, model_dim=256):
     def spy_stage1_fwd(*args, **kwargs):
         bound = stage1_sig.bind(*args, **kwargs)
         bound.apply_defaults()
-        launches.append((bound.arguments["splitk"], bound.arguments["swiglu_limit"]))
+        arg = bound.arguments
+        launches.append(
+            (arg["splitk"], arg["swiglu_limit"], arg["sorted_weights"] is not None)
+        )
         return stage1_fwd(*args, **kwargs)
 
     def spy_silu_and_mul(dst, src, limit=0.0):
@@ -2633,6 +2652,7 @@ def test_blockscale_swiglu_limit(token, swiglu_limit, model_dim=256):
             w2_scale=s2,
             quant_type=aiter.QuantType.per_128x128,
             activation=aiter.ActivationType.Silu,
+            doweight_stage1=doweight_stage1,
             swiglu_limit=swiglu_limit,
             output=out,
         )
@@ -2644,7 +2664,9 @@ def test_blockscale_swiglu_limit(token, swiglu_limit, model_dim=256):
         assert len(launches) == 1 and launches[0][0] > 1, launches
         assert launches[0][1] is None, launches
         assert act_limits == [swiglu_limit], act_limits
-    msg = f"blockscale limit={swiglu_limit}"
+    if doweight_stage1:
+        assert launches and all(w for _, _, w in launches), launches
+    msg = f"blockscale limit={swiglu_limit} doweight_stage1={doweight_stage1}"
     err = checkAllclose(ref.float(), actual.float(), rtol=0.05, atol=0.05, msg=msg)
     logits_diff = logits_difference(ref, actual)
     assert err < 0.05 and logits_diff < 1e-3, (err, logits_diff)
@@ -2653,6 +2675,7 @@ def test_blockscale_swiglu_limit(token, swiglu_limit, model_dim=256):
         "ck logits_diff": logits_diff,
         "ck err": err,
         "swapped logits_diff": swapped_diff,
+        "weight logits_diff": weight_diff,
     }
 
 
@@ -2698,8 +2721,8 @@ def run_blockscale_limit_cases():
         # which picks a flat kernel for sorted inputs at model_dim 256 on gfx942.
         if limit is not None or token <= 32
     ] + [
-        test_blockscale_swiglu_limit(1, limit, model_dim=1024)
-        for limit in (1.0, 7.0, None)
+        test_blockscale_swiglu_limit(1, limit, model_dim=1024, doweight_stage1=dw)
+        for dw, limit in itertools.product((False, True), (1.0, 7.0, None))
     ]
     aiter.logger.info(
         "blockscale SiLU limit summary (markdown):\n%s",
