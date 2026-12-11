@@ -309,15 +309,17 @@ if _HAVE_TRITON:
         SEPARATE_OUTPUT: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         blk = pid * BLOCK_N + tl.arange(0, BLOCK_N)  # [BN]
         m = blk < n_blocks
         # decode block id: blk = ((bh*nT + t)*128 + d_row)*4 + kvblk
         kvblk = blk % 4
         physical_d = (blk // 4) % 128
         d_row = physical_d
-        t = (blk // 512) % nT
-        bh = blk // (512 * nT)
+        # Divide twice: 512 * nT is int32 and wraps once nT reaches 2^22.
+        tile_row = blk // 512
+        t = tile_row % nT
+        bh = tile_row // nT
         bb = bh // h_kv
         hh = bh % h_kv
         n = physical_d // 32
@@ -370,7 +372,7 @@ if _HAVE_TRITON:
             tl.store(scale_ptr + scale_off, sb, mask=m)
             if pid == 0:
                 tail = tl.arange(0, 256)
-                tl.store(out_ptr + n_blocks * 24 + tail, 0)
+                tl.store(out_ptr + n_blocks.to(tl.int64) * 24 + tail, 0)
         else:
             scale_off = base + 12288 + physical_d * 4 + kvblk
             tl.store(out_ptr + scale_off, sb, mask=m)
