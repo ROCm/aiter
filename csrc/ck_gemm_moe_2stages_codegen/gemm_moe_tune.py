@@ -875,6 +875,9 @@ def sorted_stage1_cosine_diff_compare(ref, res, msg="", printLog=True):
     return cosine_diff_compare(ref[valid], res[valid], msg=msg, printLog=printLog)
 
 
+_ZERO_OUTPUT_ERROR = "error:output is all zeros (kernel produced no output)"
+
+
 def tensor_compare_diagnostics(
     ref, res, rtol=1e-2, atol=1e-2, max_items=3, sample_elements=4096
 ):
@@ -5874,10 +5877,7 @@ class FmoeTuner(TunerCommon):
                     err_ratio = 1.0
                 elif out.count_nonzero() == 0 and ref.count_nonzero() > 0:
                     diag = tensor_compare_diagnostics(ref, out)
-                    status = (
-                        "error:output is all zeros (kernel produced no output); "
-                        f"{diag}"
-                    )
+                    status = f"{_ZERO_OUTPUT_ERROR}; {diag}"
                     err_ratio = 1.0
                 else:
                     err_ratio = checkAllclose(out, ref, msg=f"run_config {shape_str}")
@@ -7117,11 +7117,13 @@ class FmoeTuner(TunerCommon):
         else:
             return pd.DataFrame()
 
+    _legacy_table_gfx = None
+
     def _normalize_tuned_identity(self, frame):
         from aiter.moev2.dispatch.tuned import ensure_gfx_column
 
         if "gfx" in self.keys and "cu_num" in frame:
-            return ensure_gfx_column(frame)
+            return ensure_gfx_column(frame, legacy_gfx=self._legacy_table_gfx)
         return super()._normalize_tuned_identity(frame)
 
     def _get_stored_retune_shapes(self, path):
@@ -7160,6 +7162,10 @@ class FmoeTuner(TunerCommon):
                     else pd.Series("", index=self.tunedf.index)
                 )
                 self.tunedf = self.tunedf[tags == self.swiglu_limit_tag]
+            elif self.tunedf is not None and getattr(args, "e2e_tune", False):
+                from aiter.moev2.dispatch.tuned import default_tuned_rows
+
+                self.tunedf = default_tuned_rows(self.tunedf)
             if args.last:
                 self.untunedf = self.untunedf.iloc[-1:]
 
@@ -7204,15 +7210,16 @@ class FmoeTuner(TunerCommon):
             for i, result in retry.items()
             if not valid(result)
             and not (
-                result["status"].startswith("mismatch:")
-                and timings[i]["status"].startswith("mismatch:")
+                result["status"].startswith(("mismatch:", _ZERO_OUTPUT_ERROR))
+                and timings[i]["status"].startswith(("mismatch:", _ZERO_OUTPUT_ERROR))
             )
         ]
         timings.update(retry)
         if unresolved:
             existing = self._normalize_tuned_identity(_read_csv(output_file))
-            if "_tag" in existing:
-                existing = existing[existing["_tag"].fillna("") != "flydsl_fallback"]
+            from aiter.moev2.dispatch.tuned import default_tuned_rows
+
+            existing = default_tuned_rows(existing)
             keys = self._normalize_fp8_columns(existing[self.keys].copy())
             stored = set(keys.itertuples(index=False, name=None))
             for i in unresolved:
@@ -7470,6 +7477,8 @@ class FmoeTuner(TunerCommon):
 
 
 class GroupedFmoeTuner(FmoeTuner):
+    # Grouped tuning tables belong to the gfx1250-only backend.
+    _legacy_table_gfx = "gfx1250"
     WARP_TILE_N = 64
     TILE_K = 256
     TILE_M_CANDIDATES = (16, 32, 64, 128)

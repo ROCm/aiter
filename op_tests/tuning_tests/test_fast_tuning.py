@@ -254,13 +254,33 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             # winner, or introduce a default when only a fallback tag exists.
             for tag, status in (
                 ("", "mismatch:err_ratio=1"),
+                ("", "error:output is all zeros (kernel produced no output); details"),
                 ("flydsl_fallback", "error:launch"),
             ):
                 with self.subTest(tag=tag):
                     pd.DataFrame(
                         [dict(native, _tag=tag)], columns=tuner.columns + ["_tag"]
                     ).to_csv(output, index=False)
-                    tuner.untunedf = pd.DataFrame([valid])
+                    if tag == "flydsl_fallback":
+                        shape_file = output.with_name("untuned.csv")
+                        pd.DataFrame([valid]).to_csv(shape_file, index=False)
+                        args = SimpleNamespace(
+                            all=False,
+                            last=False,
+                            e2e_tune=True,
+                            untune_file=str(shape_file),
+                            tune_file=str(output),
+                        )
+                        tuner.name = "tuned_fmoe"
+                        tuner.swiglu_limit_tag = ""
+                        with (
+                            mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                            mock.patch.object(tuner, "get_cu_num", return_value=80),
+                        ):
+                            tuner.pre_process(args)
+                        self.assertEqual(tuner.untunedf.to_dict("records"), [valid])
+                    else:
+                        tuner.untunedf = pd.DataFrame([valid])
                     baseline.side_effect = None
                     baseline.return_value = [{"status": status, "e2e_us": 30.0}]
                     tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
@@ -344,7 +364,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 result = tuner._gfx942_e2e_baselines(None, shapes, output)
             self.assertEqual(result, {0: mismatch, 1: error})
 
-    def test_grouped_retune_separate_cu_only_shapes_use_current_arch(self):
+    def test_grouped_retune_cu_only_shapes_use_current_arch(self):
         import tempfile
 
         import pandas as pd
@@ -371,11 +391,23 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                     return_value=pd.DataFrame(columns=tuner.keys),
                 ),
             ):
+                for table in (source, output):
+                    args.tune_file = str(table)
+                    with self.subTest(table=table.name):
+                        tuner.pre_process(args)
+                        self.assertEqual(
+                            tuner.untunedf.to_dict("records"),
+                            [{"gfx": "gfx1250", "cu_num": 256, "token": 32}],
+                        )
+
+                stored = pd.DataFrame(
+                    {"gfx": ["0", "gfx950"], "cu_num": [256, 256], "token": [32, 64]}
+                )
+                stored.to_csv(source, index=False)
+                args.tune_file = str(source)
                 tuner.pre_process(args)
-            self.assertEqual(
-                tuner.untunedf.to_dict("records"),
-                [{"gfx": "gfx1250", "cu_num": 256, "token": 32}],
-            )
+                self.assertEqual(tuner.untunedf["token"].tolist(), [32])
+                self.assertEqual(tuner.tunedf["gfx"].tolist(), ["gfx950"])
 
 
 class TestMxfp4ActivationPrecision(unittest.TestCase):

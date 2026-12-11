@@ -88,11 +88,13 @@ def index_columns(dedicated: bool) -> list:
     return list(INDEX_COLUMNS + (DEDICATED_INDEX_COLUMNS if dedicated else ()))
 
 
-def ensure_gfx_column(df):
+def ensure_gfx_column(df, *, legacy_gfx=None):
     """Guarantee a usable `gfx` column, migrating legacy cu_num-only CSVs."""
     if "gfx" not in df.columns:
         df = df.copy()
-        df["gfx"] = df["cu_num"].map(gfx_from_cu_num)
+        df["gfx"] = (
+            legacy_gfx if legacy_gfx is not None else df["cu_num"].map(gfx_from_cu_num)
+        )
         return df
     # Backfill placeholder/missing gfx (e.g. 0 filled when merging a config
     # that lacks the column against ones that have it).
@@ -101,8 +103,20 @@ def ensure_gfx_column(df):
     if bad.any():
         df = df.copy()
         df["gfx"] = gfx.astype(object).where(
-            ~bad, df.loc[bad, "cu_num"].map(gfx_from_cu_num)
+            ~bad,
+            (
+                legacy_gfx
+                if legacy_gfx is not None
+                else df.loc[bad, "cu_num"].map(gfx_from_cu_num)
+            ),
         )
+    return df
+
+
+def default_tuned_rows(df):
+    """Rows available to the ordinary untagged serving lookup."""
+    if "_tag" in df:
+        return df[df["_tag"].fillna("") != "flydsl_fallback"]
     return df
 
 
@@ -125,8 +139,8 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
     if tag is not None:
         tags = df["_tag"] if "_tag" in df.columns else pd.Series("", index=df.index)
         df = df[tags.fillna("").astype(str) == tag]
-    elif "_tag" in df.columns:
-        df = df[df["_tag"].fillna("") != "flydsl_fallback"]
+    else:
+        df = default_tuned_rows(df)
 
     # Primary dict: keep original act_type for exact-match lookup.
     df_primary = df.copy()
