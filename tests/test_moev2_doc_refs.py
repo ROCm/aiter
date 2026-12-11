@@ -40,11 +40,9 @@ NOT_YET = {
     TUTORIAL: {
         # Phase 5: the tuner, the profile tier and the tuned-table conversion.
         "resolver.pick",
-        "resolver.default_plan",
         "ranking.requires_tuned",
         "overrides.lookup",
         "aiter.moev2.paths.outcomes",
-        "aiter/moev2/tuning/refit_ranking.py",
         "tests/moe_dispatch/cross_checkout.py",
         # The tutorial's hypothetical Acme kernel.
         "aiter/moev2/segments/acme.py",

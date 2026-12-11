@@ -662,6 +662,21 @@ def resolve(
     in place of the tuned tables, with no env override of tuned rows applied. `cells`:
     a legacy comm_fused row's cells, read as the key's tuned row.
     """
+    return _resolve(problem, segments, emit_on_raise, row, cells, None)
+
+
+def default_plan(problem, segments, structure) -> Resolution:
+    """What `resolve` runs for `problem` without a tuned row if the default ranking
+    picked `structure` (segment names, one of `feasible_plans`): its default params.
+    Declined where `resolve` declines without a tuned row whatever the ranking (a
+    dedicated table, FHMoE: no default ranking), where it is not feasible, or where a
+    segment has no default params."""
+    return _resolve(problem, segments, True, None, None, tuple(structure))
+
+
+def _resolve(
+    problem, segments, emit_on_raise, row, cells, default_structure
+) -> Resolution:
     explain = [] if overrides.explain() else None
 
     def note(line):
@@ -687,7 +702,7 @@ def resolve(
     if not plans:
         return declined("no feasible plan")
     keys = problem.log_keys()
-    if row is not None:
+    if row is not None or default_structure is not None:
         found = None
     elif cells is None:
         found = tuned_table.lookup(problem)
@@ -716,7 +731,12 @@ def resolve(
     for _, message in file_logs:
         note(message)
     logs = list(file_logs)
-    cfg = select_row(problem, logs, found) if row is None else dict(row)
+    if default_structure is not None:
+        cfg = None
+    elif row is None:
+        cfg = select_row(problem, logs, found)
+    else:
+        cfg = dict(row)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None
@@ -896,15 +916,27 @@ def resolve(
     s = problem.shape
     q_type = problem.quant_type
     if cfg is None or bypass_tuned_config:
-        best = ranking.best(problem, ranking.rankable(plans), tuned_row=cfg is not None)
-        if best is None:
-            return declined("no default ranking entry applies")
-        region, structure, legacy = best
-        if legacy is not None:
-            return declined(f"ranking {region}: {legacy} is not ported")
-        if structure is None:
-            return declined(f"ranking {region}: no listed structure is feasible")
-        defaults = _default_params(problem, structure)
+        if default_structure is not None:
+            region = "requested"
+            structure = next((s for s in plans if _names(s) == default_structure), None)
+            if structure is None:
+                return declined("the structure is not feasible here")
+            try:
+                defaults = _default_params(problem, structure)
+            except ValueError as error:
+                return declined(str(error))
+        else:
+            best = ranking.best(
+                problem, ranking.rankable(plans), tuned_row=cfg is not None
+            )
+            if best is None:
+                return declined("no default ranking entry applies")
+            region, structure, legacy = best
+            if legacy is not None:
+                return declined(f"ranking {region}: {legacy} is not ported")
+            if structure is None:
+                return declined(f"ranking {region}: no listed structure is feasible")
+            defaults = _default_params(problem, structure)
         kernelName2 = ""
         one_stage = _one_stage(structure)
         run_1stage = one_stage is not None
