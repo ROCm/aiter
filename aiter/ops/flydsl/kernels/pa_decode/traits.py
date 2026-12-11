@@ -13,6 +13,8 @@ import flydsl.expr as fx
 import torch
 from flydsl.runtime.device import get_rocm_arch
 
+from aiter.utility import dtypes
+
 from ..tensor_shim import fx_to_torch_dtype, torch_to_fx_dtype
 
 MFMA_MNK = 16  # M=N=16; query rows are padded to M-tiles.
@@ -48,6 +50,15 @@ _NHD_V_BUF_BYTES = 4 * 64 * 256
 # bytes are MXFP4 too.
 FP8_KV_DTYPES = (fx.Float8E4M3FN, fx.Float8E4M3FNUZ)
 MXFP4_KV_DTYPE = fx.Float4E2M1FNx2
+# NVFP4 K/V (gfx1250, see ``nvfp4_kv``): the same packed e2m1 bytes with one E4M3
+# scale per 16 values. Per (page, kv head) the caches are token-major:
+# [128, D // 2] payload bytes and [128, D // 16] scale bytes. The
+# wave pipeline keeps NVFP4_RING pages in flight per wave, NVFP4_SLOT_BYTES each
+# (K and V payload [32, 64], K and V scales [32, 8] padded to 256 B). Rings of
+# 2/3/4 pages measured 75.3/74.9/74.3 us at 512 rows; 4 costs 18 KB more LDS
+# and over 256 VGPRs.
+NVFP4_RING = 3
+NVFP4_SLOT_BYTES = 4608
 PA_KV_DTYPES = (*FP8_KV_DTYPES, fx.BFloat16, MXFP4_KV_DTYPE)
 PA_QUERY_DTYPES = (fx.Float16, fx.BFloat16, fx.Float8E4M3FN)
 
@@ -76,6 +87,19 @@ def pa_fx_dtypes(kv_dtype, query_dtype):
     else:
         kv_fx = _pa_fx_dtype("KV", kv_dtype, PA_KV_DTYPES)
     return kv_fx, _pa_fx_dtype("query", query_dtype, PA_QUERY_DTYPES)
+
+
+def nvfp4_kv(kv_dtype, kv_scale_dtype):
+    """Whether K/V of ``kv_dtype`` with block scales of ``kv_scale_dtype`` are NVFP4.
+
+    NVFP4 and MXFP4 store the same packed e2m1 bytes (``dtypes.fp4x2``, or uint8);
+    NVFP4 scales each 16 values by an E4M3, MXFP4 each 32 by an E8M0, so the scale
+    dtype tells them apart.
+    """
+    return (
+        kv_dtype in (torch.uint8, dtypes.fp4x2)
+        and kv_scale_dtype == torch.float8_e4m3fn
+    )
 
 
 def d256_pipe(
@@ -312,11 +336,16 @@ class PaDecodeSchedule:
             )
         if kv_dtype == MXFP4_KV_DTYPE:
             if arch != "gfx950":
-                raise ValueError(f"MXFP4 PA decode requires gfx950; got {arch}")
+                # gfx1250 MXFP4 tiles come from gfx1250_tile_traits instead.
+                raise ValueError(
+                    "the gfx942/gfx950 PA decode schedule takes MXFP4 KV only "
+                    f"on gfx950 (gfx1250 selects gfx1250_tile_traits); got {arch}"
+                )
             if query_dtype not in (fx.BFloat16, fx.Float8E4M3FN):
                 raise ValueError("MXFP4 KV requires a BF16 or FP8 query")
-            if per_token_kv:
-                raise ValueError("MXFP4 KV scales are in the cache, not per token")
+            # MXFP4 KV is per-token KV: each cache row carries its own e8m0
+            # scales, so every MXFP4 schedule is a per-token one.
+            per_token_kv = True
         elif kv_dtype == fx.BFloat16:
             if arch not in BF16_KV_SUPPORTED_ARCHS:
                 raise ValueError(
@@ -836,7 +865,10 @@ class PaDecodeTraits:
         _num_partitions = cache_key.num_partitions
         softmax_scale = cache_key.softmax_scale
         query_dtype = cache_key.query_dtype
-        per_token_kv = cache_key.per_token_kv
+        # The flag below drives the f32 per-token scale tensors and their LDS
+        # buffers. MXFP4's per-token scales are the e8m0 bytes it loads with
+        # its rows, so its kernel keeps that machinery off.
+        per_token_kv = cache_key.per_token_kv and cache_key.kv_dtype != MXFP4_KV_DTYPE
         query_length = cache_key.query_length
         trans_v = cache_key.trans_v
         wide_kv_addressing = cache_key.wide_kv_addressing
@@ -1495,15 +1527,47 @@ class Gfx1250Traits:
     # Page128 cluster CTAs take fixed runs of tiles sized by the host, with
     # partials at slot sequence * cluster_merge + part.
     cluster_runs: bool = False
-    # Emit OCP FP8 plus one FP32 descale per logical query token.
-    quant_output: bool = False
-    # With quant_output, False drops the BF16/FP16 store of the final output.
+    # Quantized final output: "fp8" emits OCP FP8 with one FP32 descale per
+    # logical query token, "mxfp8" with one E8M0 scale per 32 elements
+    # (group-local, no LDS).
+    quant_dtype: str | None = None
+    # With quant_dtype, False drops the BF16/FP16 store of the final output.
     store_output: bool = True
+    # MXFP4 without a plan: ``work`` holds context lengths, CTA s runs sequence
+    # s whole and stores its final rows.
+    plan_free: bool = False
+    # MXFP4 partials: plan slots a CTA may run (2: adjacent tiles fuse).
+    fuse_tasks: int = 1
+    # MXFP4 cluster merges: each wave stores its own partial (slot NWARP p +
+    # wave of CTA p) for the cluster merge, instead of the CTA merging its
+    # waves through LDS first.
+    wave_partials: bool = False
+    # MXFP4 64-row CTAs: wave 2 g + p owns M-tiles 2 g, 2 g + 1 and the 64
+    # tokens [64 p, +64) of each page; partners (0, p) and (1, p) dequantize
+    # half the dims each and swap them through LDS.
+    wave_pairs: bool = False
+    # MXFP4 decode CTAs of one M-tile: wave w scores its own 64 tokens but
+    # dequantizes dim block w of all 256 and runs its PV against every wave's
+    # P, exchanged through LDS each tile; no merge of the waves' outputs.
+    wave_dims: bool = False
+    # With fuse_tasks 2, CTAs of this size resident at once
+    # (mxfp4_gfx1250_resident_ctas): a CTA runs two slots only when the
+    # plan's live tasks need more CTAs than this.
+    resident_ctas: int = 0
 
     WAVE = 32
     NWARP = 4
     BLOCK_THREADS = NWARP * WAVE
     FP8_MAX = 448.0
+    # MXFP4 merge scratch: per wave and M-tile a [16 rows][MXFP4_O_STRIDE] f32
+    # output tile (the row pad keeps the lane-per-row b128 stores bank-conflict
+    # free), then per-wave row maxima and sums.
+    MXFP4_O_STRIDE = 132
+    MXFP4_O_BYTES = 16 * MXFP4_O_STRIDE * 4
+
+    @property
+    def mxfp4(self):
+        return self.compute_dtype == "mxfp4"
 
     @property
     def merged_output(self):
@@ -1651,6 +1715,18 @@ class Gfx1250Traits:
         )
 
     @property
+    def quant_output(self):
+        return self.quant_dtype is not None
+
+    @property
+    def quant_mx(self):
+        return self.quant_dtype == "mxfp8"
+
+    @property
+    def nvfp4(self):
+        return self.compute_dtype == "nvfp4"
+
+    @property
     def bf16(self):
         return self.compute_dtype == "bf16"
 
@@ -1672,7 +1748,8 @@ class Gfx1250Traits:
 
     @property
     def m_tiles(self):
-        return (self.rows + 15) // 16
+        # Wave pairs own two M-tiles a pair: four, the last padded if needed.
+        return 4 if self.wave_pairs else (self.rows + 15) // 16
 
     @property
     def q_stride(self):
@@ -1697,7 +1774,7 @@ class Gfx1250Traits:
         # page16 and windowed attention retain 64-token chunks.
         # A one-token window does not amortize resident operand setup.
         return (
-            not self.bf16
+            self.compute_dtype == "fp8"
             and self.head_dim in (128, 256)
             and self.block_size >= 16
             and self.sliding_window != 1
@@ -1714,7 +1791,7 @@ class Gfx1250Traits:
         # Multiple query tiles reuse packed chunks and K128 WMMA without
         # fetching K/V again for each query tile.
         return (
-            not self.bf16
+            self.compute_dtype == "fp8"
             and self.head_dim in (128, 256)
             and self.block_size >= 16
             and (self.m_tiles == 1 or self.fp8_multi_tile)
@@ -1804,6 +1881,9 @@ class Gfx1250Traits:
 
     @property
     def stats_offset(self):
+        if self.nvfp4:
+            # Past the wave rings; only the merge's arrival flag lives here.
+            return NVFP4_RING * self.NWARP * NVFP4_SLOT_BYTES
         return self.p_offset + self.p_bytes
 
     @property
@@ -1811,7 +1891,30 @@ class Gfx1250Traits:
         # Per-wave maxima of the FP8 output epilogue's gcd(GQA, 16)-row units.
         # No loop stage uses them, so a wave can publish its maxima while
         # others still read P.
+        if self.nvfp4:
+            # Past the merge's arrival flag: the post-loop wave merge aliases
+            # the rings, which other waves may still read.
+            return self.stats_offset + 16
         return self.stats_offset + 576
+
+    # Wave dims LDS: 2 buffers x waves x M-tiles of the P operand (32 lanes x 32
+    # B), then of the rows' alpha (16 x 4 B), then the rows' final (max, sum).
+    def dims_p_offset(self, buf, wave, m):
+        return ((buf * self.NWARP + wave) * self.m_tiles + m) * 1024
+
+    def dims_alpha_offset(self, buf, wave, m):
+        return (
+            2 * self.NWARP * self.m_tiles * 1024
+            + ((buf * self.NWARP + wave) * self.m_tiles + m) * 64
+        )
+
+    @property
+    def dims_stats_offset(self):
+        return 2 * self.NWARP * self.m_tiles * (1024 + 64)
+
+    @property
+    def mxfp4_stats_offset(self):
+        return self.NWARP * self.m_tiles * self.MXFP4_O_BYTES
 
     @property
     def quant_unit(self):
@@ -1822,8 +1925,25 @@ class Gfx1250Traits:
 
     @property
     def total_bytes(self):
+        if self.mxfp4:
+            # Only the wave merge after the tile loop uses LDS: per wave and
+            # M-tile the outputs, row maxima and sums, then each wave's four
+            # block scales S_b.
+            merge = (
+                self.mxfp4_stats_offset
+                + 2 * self.NWARP * self.m_tiles * 16 * 4
+                + self.NWARP * 16
+            )
+            if self.wave_pairs:
+                # Swap area: 2 buffers x 2 halves x 8 dim tiles x 32 lanes x 32 B.
+                return max(merge, 2 * 2 * 8 * 32 * 32)
+            if self.wave_dims:
+                return self.dims_stats_offset + self.NWARP * self.m_tiles * 16 * 8
+            return merge
         units = self.m_tiles * 16 // self.quant_unit
-        return self.quant_offset + (units * self.NWARP * 4 if self.quant_output else 0)
+        # MXFP8 groups are lane-local: no maxima in LDS.
+        per_token = self.quant_output and not self.quant_mx
+        return self.quant_offset + (units * self.NWARP * 4 if per_token else 0)
 
     @property
     def use_tdm(self):
@@ -1843,4 +1963,5 @@ class Gfx1250Traits:
 
     @property
     def q_dtype(self):
-        return fx.BFloat16 if self.query_dtype == "bf16" else fx.Float16
+        # The output's element type: MXFP4 writes bf16 for e4m3 queries too.
+        return fx.BFloat16 if self.query_dtype == "bf16" or self.mxfp4 else fx.Float16
