@@ -98,8 +98,8 @@ def _silu_mul(g, u):
 
 
 @flyc.jit
-def _wait_flag(addr, want, *, max_iters=0):
-    """Poll a flag another rank stores until it is >= want, sleeping between
+def _wait_flag(addr, want, *, sleep=1, max_iters=0):
+    """Poll a flag another rank stores until it is >= want, s_sleep(sleep) between
     polls: many tiles may wait at once while the producers share the CUs.
     max_iters > 0 (debug): trap after that many polls instead of hanging."""
     cur = fx.Int64(comm_ops.load_i64_acquire(addr))
@@ -109,11 +109,11 @@ def _wait_flag(addr, want, *, max_iters=0):
             polls = polls + fx.Int32(1)
             if polls >= fx.Int32(max_iters):
                 comm_ops._device_trap()
-            rocdl.s_sleep(1)
+            rocdl.s_sleep(sleep)
             cur = fx.Int64(comm_ops.load_i64_acquire(addr))
     else:
         while cur < want:
-            rocdl.s_sleep(1)
+            rocdl.s_sleep(sleep)
             cur = fx.Int64(comm_ops.load_i64_acquire(addr))
 
 
@@ -121,7 +121,7 @@ def _wait_flag(addr, want, *, max_iters=0):
 def build_naive_grouped_gemm(
     *, N, K, n_experts, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, a_is_fp4,
     silu_mxfp4=False, scatter_stride=None, wait_world=0, producer=None, last_first=False,
-    wait_max_iters=0,
+    wait_max_iters=0, group_m=16, wait_sleep=1, b_first=False,
 ):  # fmt: skip
     """Return the ``@flyc.jit`` launcher for one compile-time configuration.
 
@@ -133,8 +133,8 @@ def build_naive_grouped_gemm(
     the flags of its source ranks (naive MegaMoE step 4, see the wrapper's wait).
     ``producer`` (naive_moe_plan.Producer): its fn runs in the first
     producer.blocks workgroups (naive MegaMoE step 4.4, see the wrapper's produce).
-    ``last_first``: see the wrapper. ``wait_max_iters`` > 0 (debug): a flag
-    wait traps after that many polls.
+    ``last_first``, ``group_m``, ``wait_sleep``, ``b_first``: see the wrapper.
+    ``wait_max_iters`` > 0 (debug): a flag wait traps after that many polls.
     """
     assert tile_k % WMMA_K == 0, f"tile_k={tile_k} must be a multiple of {WMMA_K}"
     assert K % tile_k == 0, f"K={K} must be padded to a multiple of tile_k={tile_k}"
@@ -233,7 +233,11 @@ def build_naive_grouped_gemm(
     epi += f"_wait{wait_world}" if wait_world else ""
     epi += f"_prod{P_BLOCKS}x{PROD_WAVES}" if producer else ""
     epi += "_lastfirst" if last_first else ""
+    epi += f"_gm{group_m}" if group_m != 16 else ""
+    epi += f"_sl{wait_sleep}" if wait_world and wait_sleep != 1 else ""
+    epi += "_bfirst" if b_first else ""
     assert not last_first or n_experts >= 2
+    assert not b_first or wait_world, "b_first: W before the flag wait"
     name = (
         f"naive_grouped_gemm_tdm_{fmt}_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
         f"_b{NB}_N{N}_K{K}_E{n_experts}{epi}"
@@ -242,7 +246,7 @@ def build_naive_grouped_gemm(
     # M tiles for one N tile, then the same M tiles for the next one. The N_TILES
     # workgroups that read one A tile get ids j, j + GROUP_M, ...: the same id % 8,
     # i.e. the same XCD and L2 (workgroup w runs on XCD w % 8), and close in time.
-    GROUP_M = 16
+    GROUP_M = group_m
     N_TILES = N // tile_n
 
     @flyc.kernel(name=name, known_block_size=[BLOCK, 1, 1])
@@ -430,6 +434,15 @@ def build_naive_grouped_gemm(
             for tdm_load in tdm_loads:
                 tdm_load(kt, stage)
 
+        def issue_first():
+            """K tile 0; with b_first its W and W scale went before the flag wait
+            (still 4 copies in a row, so every s_wait_tensorcnt count holds)."""
+            if const_expr(b_first):
+                tdm_loads[0](0, 0)
+                tdm_loads[2](0, 0)
+            else:
+                issue(0, 0)
+
         def wait_oldest(newer_tiles):
             """The oldest K tile in flight has landed; `newer_tiles` may still fly."""
             fx.rocdl.s_wait_tensorcnt(COPIES * newer_tiles)  # this wave's copies
@@ -506,6 +519,9 @@ def build_naive_grouped_gemm(
                     row = wm_base + wm * A_ROWS + row16
                     ok = row < valid_rows
                     w_rows.append(ok.select(rm_f[(blk_m + ok.select(row, 0)) * 2 + 1], fx.Float32(0.0)))
+            if const_expr(b_first):  # the weights need no flag (production S1F's B prologue)
+                tdm_loads[1](0, 0)
+                tdm_loads[3](0, 0)
             if const_expr(wait_world):
                 # Rows of this tile come from the ranks in src_mask[m_tile]: lane s
                 # of wave 0 waits for rank s's flag (stored after its rows landed),
@@ -515,12 +531,14 @@ def build_naive_grouped_gemm(
                     if (lane < wait_world) & (need != 0):
                         _wait_flag(
                             fx.Int64(fx.ptrtoint(flags)) + fx.Int64(m_tile * wait_world + lane) * 8,
-                            ptr_buf_tensor(phase, fx.Int64)[0], max_iters=wait_max_iters,
+                            ptr_buf_tensor(phase, fx.Int64)[0], sleep=wait_sleep,
+                            max_iters=wait_max_iters,
                         )  # fmt: skip
                 fx.barrier()
             if const_expr(REFILL_AFTER_READ):
                 # ---- 4. main loop: all NB stages in flight, refilled once read --
-                for t in range_constexpr(NB):  # prologue: fill every stage
+                issue_first()  # prologue: fill every stage
+                for t in range_constexpr(1, NB):
                     issue(t, t)
                 wait_oldest(NB - 1)
                 load_step(slots[0], 0, 0)
@@ -530,7 +548,8 @@ def build_naive_grouped_gemm(
                     compute(K_TILES - NB + j, False, NB - 2 - j if j < NB - 1 else None)
             else:
                 # ---- 4. main loop: TDM runs NB-1 K tiles ahead of the WMMAs (NB >= 3)
-                for t in range_constexpr(NB - 1):  # prologue
+                issue_first()  # prologue
+                for t in range_constexpr(1, NB - 1):
                     issue(t, t)
                 wait_oldest(NB - 2)
                 load_step(slots[0], 0, 0)
@@ -736,6 +755,9 @@ def naive_grouped_gemm_mxfp4(
     produce=None,
     last_first=False,
     wait_max_iters=0,
+    group_m=16,
+    wait_sleep=1,
+    b_first=False,
 ):
     """Grouped MXFP4 GEMM on the contiguous-M routed layout.
 
@@ -773,6 +795,10 @@ def naive_grouped_gemm_mxfp4(
              expert, whose rows are all this rank's, first; production S1F's
              shared-first order). Same output.
     wait_max_iters  > 0 (debug): a flag wait traps after that many polls.
+    group_m  M tiles per sweep of the workgroup swizzle (production: 16, S1F 8).
+    wait_sleep  with wait: s_sleep between flag polls (S1F: 64).
+    b_first  with wait: K tile 0's W and W scale are loaded before the flag wait
+             (S1F: the B waves do not wait).
 
     Returns ``out``, ``(out, out_scale)`` with silu_mxfp4, nothing with scatter.
     """
@@ -841,6 +867,9 @@ def naive_grouped_gemm_mxfp4(
         wait_world=wait_world,
         producer=producer,
         last_first=bool(last_first),
+        group_m=group_m,
+        wait_sleep=wait_sleep if wait is not None else 1,
+        b_first=bool(b_first) and wait is not None,
         wait_max_iters=wait_max_iters if wait is not None else 0,
     )
     if scatter is None:

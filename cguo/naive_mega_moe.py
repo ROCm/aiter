@@ -239,15 +239,25 @@ class SendCfg:
     NAIVE_INTERLEAVE     1 (default): pieces in (position, receiver) order, the
                          order the receivers' GEMM1s start their tiles in
     NAIVE_WAIT_TRAP      > 0 (debug): a GEMM1 flag wait traps after that many polls
+    NAIVE_G1_BUFFERS     > 0: GEMM1's num_buffers instead of the CSV's (S1F: 4)
+    NAIVE_G1_GROUP_M     GEMM1's M tiles per swizzle sweep (default 8, S1F's; GEMM2 16)
+    NAIVE_WAIT_SLEEP     s_sleep between GEMM1's flag polls (default 1, S1F 64)
+    NAIVE_B_FIRST        1 (default): GEMM1 loads K tile 0's weights before the flag
+                         wait (S1F: the B waves do not wait)
     """
 
     producers: int = 64
     shared_first: bool = True
     interleave: bool = True
     wait_max_iters: int = 0
+    g1_buffers: int = 0
+    group_m: int = 8
+    wait_sleep: int = 1
+    b_first: bool = True
 
     def __post_init__(self):
         assert self.producers >= 0 and self.producers % 8 == 0, f"producers={self.producers}"
+        assert self.group_m > 0 and self.group_m % 8 == 0, f"group_m={self.group_m}: keep id % 8"
 
     @classmethod
     def from_env(cls):
@@ -257,11 +267,19 @@ class SendCfg:
             shared_first=env("NAIVE_SHARED_FIRST", "1") != "0",
             interleave=env("NAIVE_INTERLEAVE", "1") != "0",
             wait_max_iters=int(env("NAIVE_WAIT_TRAP", "0")),
+            g1_buffers=int(env("NAIVE_G1_BUFFERS", "0")),
+            group_m=int(env("NAIVE_G1_GROUP_M", "8")),
+            wait_sleep=int(env("NAIVE_WAIT_SLEEP", "1")),
+            b_first=env("NAIVE_B_FIRST", "1") != "0",
         )
 
     def __str__(self):
         how = f"producers {self.producers}" if self.producers else "send kernel"
-        return f"{how}, shared first {int(self.shared_first)}, interleave {int(self.interleave)}"
+        return (
+            f"{how}, shared first {int(self.shared_first)}, interleave {int(self.interleave)}, "
+            f"GEMM1 buffers {self.g1_buffers or 'CSV'} group_m {self.group_m} "
+            f"wait sleep {self.wait_sleep} B first {int(self.b_first)}"
+        )
 
 
 def _expert_rows(geometry):
@@ -395,10 +413,14 @@ class NaiveMegaMoE(MegaMoEGfx1250):
                 self.peers, self._phase, self._x, self._x_scale, topk_weights, self._plan,
                 self.comb, rank=rank,
             ))  # fmt: skip
+        k1 = t1.kwargs()
+        if cfg.g1_buffers:
+            k1["num_buffers"] = cfg.g1_buffers
         a2, a2_scale = naive_grouped_gemm_mxfp4(
-            self._a, self._a_scale, w1, w1_scale, self._plan.psum, **t1.kwargs(),
+            self._a, self._a_scale, w1, w1_scale, self._plan.psum, **k1,
             silu_mxfp4=True, wait=(self._flags, self._plan.src_mask, self._phase),
             produce=produce, last_first=cfg.shared_first, wait_max_iters=cfg.wait_max_iters,
+            group_m=cfg.group_m, wait_sleep=cfg.wait_sleep, b_first=cfg.b_first,
         )  # fmt: skip
         naive_grouped_gemm_mxfp4(
             a2, a2_scale, w2, w2_scale, self._plan.psum, **t2.kwargs(),
