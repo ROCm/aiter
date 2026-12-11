@@ -3211,16 +3211,22 @@ class Gfx1250Pipeline:
                     for d in range_constexpr(t.TOKENS // pv_k)
                 ]
                 for vh in range_constexpr(vh_count):
-                    # Packed outputs remain normalized by the previous V
-                    # factor. Rescale before WMMA to fuse its accumulation.
-                    out = (
-                        state[m * state_stride + 2 + vh]
-                        * fx.Vector.from_elements(
-                            [corr * state[-1] * vnorm], dtype=fx.Float32
-                        ).broadcast_to(8)
-                        if t.packed_lds
-                        else fx.Vector.filled(8, 0.0, fx.Float32)
-                    )
+                    if const_expr(t.bf16_seeded_pv):
+                        # BF16 V has no factor: accumulate onto the rescaled
+                        # history so only one output copy stays live.
+                        decay = fx.Vector.from_elements([corr], dtype=fx.Float32)
+                        out = state[m * state_stride + 2 + vh] * decay.broadcast_to(8)
+                    else:
+                        # Packed outputs remain normalized by the previous V
+                        # factor. Rescale before WMMA to fuse its accumulation.
+                        out = (
+                            state[m * state_stride + 2 + vh]
+                            * fx.Vector.from_elements(
+                                [corr * state[-1] * vnorm], dtype=fx.Float32
+                            ).broadcast_to(8)
+                            if t.packed_lds
+                            else fx.Vector.filled(8, 0.0, fx.Float32)
+                        )
                     if const_expr(split):
                         chunks = t.TOKENS // 2 // pv_k
                         for h in range_constexpr(2):
@@ -3241,7 +3247,7 @@ class Gfx1250Pipeline:
                             out = Gfx1250Gemm.mma(
                                 v_operands[vh][d], p_operands[d], out, pv_k, t.bf16
                             )
-                    if const_expr(t.packed_lds):
+                    if const_expr(t.packed_lds or t.bf16_seeded_pv):
                         next_state.append(out)
                     else:
                         next_state.append(

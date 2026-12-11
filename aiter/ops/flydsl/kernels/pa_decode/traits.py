@@ -1788,6 +1788,19 @@ class Gfx1250Traits:
         return 4 if self.wave_pairs else (self.rows + 15) // 16
 
     @property
+    def bf16_seeded_pv(self):
+        # Each lane carries m_tiles * head_dim / 8 FP32 output registers. From
+        # 384 (D1024 with three or four query tiles), the previous and the
+        # updated output plus the step's V operands exceed the register file,
+        # so PV accumulates onto the rescaled history instead of adding it.
+        return (
+            self.bf16
+            and not self.bf16_packed
+            and not self.per_token_kv
+            and self.m_tiles * self.head_dim >= 3072
+        )
+
+    @property
     def q_stride(self):
         return self.head_dim * self.elem_bytes + 16
 
