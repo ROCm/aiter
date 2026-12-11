@@ -120,12 +120,12 @@ fastest quantized and the fastest exact stock path that clear their accuracy
 floors, and a geomean table sums that up per TP and route. Its default shapes
 are ``FUSED_BENCH_SHAPES``.
 
-``flydsl_allreduce_bench.py`` describes how the comparison is kept unbiased.
+``flydsl_collectives_bench.py`` describes how the comparison is kept unbiased.
 The default payloads are the verify sweep's shipping payloads of both
 schedules; ``-s`` or ``--shape-csv`` replace them, ``-a`` picks the schedules,
 and ``--grid-cap`` and ``--block`` pin their geometry. ``--candidates`` adds
 the pinned configurations of a candidate file
-(``flydsl_allreduce_bench.load_candidates``) as more columns of the same
+(``flydsl_collectives_bench.load_candidates``) as more columns of the same
 spawn, and ``--candidate-set`` selects its rows. ``--list-candidates`` prints
 every configuration the ``-a`` schedules can pin as such a file.
 ``--baselines reference`` times, of the stock paths, only the HIP quick
@@ -163,13 +163,13 @@ from multiprocessing import Pool, freeze_support, get_context, set_start_method
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
-# The repo root for ``aiter``, this directory for ``flydsl_allreduce_bench``.
+# The repo root for ``aiter``, this directory for ``flydsl_collectives_bench``.
 # The ranks are spawned, so they re-import this file and need the same paths.
 for _path in (_REPO_ROOT, _HERE):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import flydsl_allreduce_bench as fab
+import flydsl_collectives_bench as fab
 import pandas as pd
 import torch
 
@@ -1374,7 +1374,7 @@ def _bench_rank(
     reps, rounds = timing
 
     # The input and every candidate's output, for the whole spawn. Refer to
-    # flydsl_allreduce_bench for why the addresses must not change.
+    # flydsl_collectives_bench for why the addresses must not change.
     names = (*engines, "hip")
     max_bytes = max(m * hidden * 2 for m, hidden in cases)
     bufs = {
@@ -5114,7 +5114,7 @@ def _bench_fused_rank(
     eps = fab.RMS_EPS
 
     # The inputs and every candidate's outputs, for the whole spawn. Refer to
-    # flydsl_allreduce_bench for why the addresses must not change.
+    # flydsl_collectives_bench for why the addresses must not change.
     names = (
         *engines,
         "oneshot",
@@ -5531,7 +5531,7 @@ def _route(policy, nbytes: int) -> str:
 def _list_candidates(args) -> list:
     """``--list-candidates``: every configuration of the ``-a`` schedules that a
     candidate row can pin for ``--operation``, as
-    ``flydsl_allreduce_bench.Candidate`` rows.
+    ``flydsl_collectives_bench.Candidate`` rows.
 
     The plain schedules build every ``block`` x ``super_tile`` on a flat
     payload; the engine clamps a grid cap to the resident workgroups. A fused

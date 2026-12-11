@@ -98,7 +98,7 @@ all-reduce followed by ``rmsnorm2d_fwd_with_add``. ``prod`` is what
 and ``route``/``route exact`` the family the fused policy picks with
 quantization on and off. Its default shapes are ``FUSED_BENCH_SHAPES``.
 
-``flydsl_allreduce_bench.py`` describes how the comparison is kept unbiased.
+``flydsl_collectives_bench.py`` describes how the comparison is kept unbiased.
 The default payloads are the verify sweep's plus the DeepSeek-V4 decode
 shapes; ``-s`` or ``--shape-csv`` replace them.
 ``--list-candidates`` prints every configuration the one-shot can pin as such
@@ -135,13 +135,13 @@ from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
-# The repo root for ``aiter``, this directory for ``flydsl_allreduce_bench``.
+# The repo root for ``aiter``, this directory for ``flydsl_collectives_bench``.
 # The ranks are spawned, so they re-import this file and need the same paths.
 for _path in (_REPO_ROOT, _HERE):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import flydsl_allreduce_bench as fab
+import flydsl_collectives_bench as fab
 import pandas as pd
 import torch
 
@@ -717,7 +717,7 @@ def _bench_rank(
     reps, rounds = timing
 
     # The input and every candidate's output, for the whole spawn. Refer to
-    # flydsl_allreduce_bench for why the addresses must not change.
+    # flydsl_collectives_bench for why the addresses must not change.
     max_bytes = max(m * hidden * 2 for m, hidden in cases)
     bufs = {
         name: torch.empty(max_bytes, dtype=torch.uint8, device=device)
@@ -3254,7 +3254,7 @@ def _verify_fused(tps, extended: bool) -> None:
 def _list_candidates(args) -> list:
     """``--list-candidates``: every configuration of the one-shot that a
     candidate row can pin for ``--operation``, as
-    ``flydsl_allreduce_bench.Candidate`` rows.
+    ``flydsl_collectives_bench.Candidate`` rows.
 
     The plain one-shot builds every ``block`` x ``atoms`` x ``fanout`` on a flat
     payload. A fused build sizes its workgroup to the token row, so its rows
@@ -3449,7 +3449,7 @@ def _bench_fused_rank(
     eps = fab.RMS_EPS
 
     # The inputs and every candidate's outputs, for the whole spawn. Refer to
-    # flydsl_allreduce_bench for why the addresses must not change.
+    # flydsl_collectives_bench for why the addresses must not change.
     names = (*fly, *FUSED_STOCK)
     max_bytes = max(m * hidden * 2 for m, hidden in cases)
     bufs = {
@@ -3540,7 +3540,7 @@ def _fused_thunks(
     """The ``ar_rmsnorm`` bench thunks, by candidate name, for one case.
 
     Every thunk writes into its preallocated ``outs[name]``; the stock ones
-    are the *stock* thunks of ``flydsl_allreduce_bench.exact_fused_thunks``.
+    are the *stock* thunks of ``flydsl_collectives_bench.exact_fused_thunks``.
     """
     thunks = {}
     for name, e in fly.items():

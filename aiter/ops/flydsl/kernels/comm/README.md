@@ -650,7 +650,7 @@ kernel is faster.
 All candidates are timed with the same method, on the same input, in the same
 process. Each candidate is a CUDA graph of 10 back-to-back calls. The test
 times the replays in rounds and rotates the order of the candidates in each
-round. `op_tests/multigpu_tests/flydsl_allreduce_bench.py` describes the method
+round. `op_tests/multigpu_tests/flydsl_collectives_bench.py` describes the method
 and how it prevents bias in the comparison.
 
 ## Notes

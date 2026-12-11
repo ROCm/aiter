@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Correctness of ``FlyQuickRsAg``: the Lamport row-block reduce-scatter and
-all-gather (``aiter/ops/flydsl/quick_rs_ag.py``).
+"""Correctness and timing of ``FlyQuickRsAg``: the Lamport row-block
+reduce-scatter and all-gather (``aiter/ops/flydsl/quick_rs_ag.py``).
+
+``--scenario`` selects what a run does: ``verify`` (the default) checks the
+kernels, and ``bench`` times them against the stock collectives.
+
+**verify**
 
 Every case runs on every rank of a spawn, and each rank grades its own output:
 
@@ -53,15 +58,56 @@ A plain run runs every case but the extended ones. ``--extended`` adds them;
 
 Shapes: an odd number of rows per rank, so the last tile is partial, at
 hiddens of whole and partial scale groups, and a prefill shape.
+
+**bench** times ``FlyQuickRsAg`` against the stock collectives on the same
+inputs (``--operation``):
+
+* ``rs``: reduce-scatter of a ``[T, H]`` bf16 partial into ``[T/W, H]``.
+* ``ag``: all-gather of a ``[T/W, H]`` block into ``[T, H]``.
+* ``rs_ag``: a reduce-scatter and then an all-gather of its result, the pair
+  a sequence-parallel layer runs. Its reference is the all-reduce of the same
+  ``[T, H]``, the lower bound for the pair.
+
+Candidates:
+
+* ``rccl``: ``dist.reduce_scatter_tensor`` / ``all_gather_into_tensor``.
+* ``fly_<level>``: ``FlyQuickRsAg`` at each level of ``--level``. ``RAW``
+  is an all-gather level only: it gathers the bf16 shard's bytes.
+* ``fly_ar_<codec>`` (``rs_ag`` only): ``FlyQuickAllReduce`` mesh, Lamport.
+
+With ``--eager``, each candidate is also timed as eager calls, the way an
+eager sequence-parallel layer calls it: per round, an aligning call and then
+``EAGER_CALLS`` back-to-back calls between two HIP events, host overhead
+included. Reported as ``<name> eager us``, same median and maximum.
+
+Busbw (the ``GB/s`` columns) is ``(W-1)/W * S / t`` for ``rs`` and ``ag``,
+where ``S`` is the full tensor's bytes; the pair moves twice that.
 """
 
 import argparse
+import itertools
 import os
+import statistics
+import sys
 from multiprocessing import get_context
 
-import torch
+# The repo root for ``aiter``, this directory for ``flydsl_collectives_bench``.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
+for _path in (_REPO_ROOT, _HERE):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
-from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
+import flydsl_collectives_bench as fab  # noqa: E402
+import torch  # noqa: E402
+
+import aiter  # noqa: E402
+from aiter import dtypes  # noqa: E402
+from aiter.dist.utils import (  # noqa: E402
+    get_distributed_init_method,
+    get_ip,
+    get_open_port,
+)
 
 # Relative L2 bounds of sglang's QuickRsAg tests, per level.
 TOLERANCE = {"FP": 0.0, "INT8": 0.03, "INT6": 0.08, "INT4": 0.3}
@@ -87,6 +133,26 @@ STRESS_SHAPES = ((37, 2048), (512, 4608))
 # large: segments per rank, and the bytes past whole tiles of a rank's block.
 LARGE_N = 2
 LARGE_TAIL = 32
+
+OPERATIONS = ("rs", "ag", "rs_ag")
+VERIFY_TPS = [2, 4, 8]
+BENCH_TPS = [8]
+AR_CODEC = {"FP": "fp16", "INT6": "int6", "INT4": "int4"}
+# bench (tokens, hidden)
+BENCH_SHAPES = (
+    (64, 4608),
+    (512, 4608),
+    (2048, 4608),
+    (4096, 4608),
+    (8192, 4608),
+    (16384, 4608),
+    (1640, 2560),
+    (4096, 2560),
+    (16384, 2560),
+)
+BENCH_SPAWN_TIMEOUT_S = 3600
+# Back-to-back eager calls per timed sample (``--eager``).
+EAGER_CALLS = 100
 
 
 def _inputs(tp, rows, hidden, seed, device, integer=False):
@@ -280,7 +346,7 @@ def _stress(eng, m, *, rank, tp, iters, rows, hidden, device, seed, log):
     return int(errs)
 
 
-def _worker(*, rank, tp, init_method, cases):
+def _verify_worker(*, rank, tp, init_method, cases):
     import torch.distributed as dist
 
     from aiter.ops.flydsl import quick_rs_ag as m
@@ -552,52 +618,278 @@ def _worker(*, rank, tp, init_method, cases):
     return rows_out
 
 
-def _spawn(tp, cases):
+def _time_eager(thunks, group, *, rounds, calls=EAGER_CALLS):
+    """Microseconds per eager call of each thunk on this rank: per round, in
+    rotated order, a barrier, one aligning call, then *calls* calls between
+    two events; the median of the rounds."""
+    import torch.distributed as dist
+
+    names = list(thunks)
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    samples = {n: [] for n in names}
+    for r in range(rounds):
+        k = r % len(names)
+        for name in names[k:] + names[:k]:
+            fn = thunks[name]
+            torch.cuda.synchronize()
+            dist.barrier(group=group)
+            fn()
+            start.record()
+            for _ in range(calls):
+                fn()
+            end.record()
+            end.synchronize()
+            samples[name].append(start.elapsed_time(end) * 1e3 / calls)
+    return {n: statistics.median(v) for n, v in samples.items()}
+
+
+def _bench_worker(
+    *, rank, tp, init_method, shapes, operations, levels, reps, rounds, eager
+):
+    import torch.distributed as dist
+
+    from aiter.ops.flydsl import quick_rs_ag as m
+    from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
+
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=init_method,
+        world_size=tp,
+        rank=rank,
+        device_id=device,
+    )
+    gloo = dist.new_group(backend="gloo")
+    level_of = {"FP": m.FP, "INT8": m.INT8, "INT6": m.INT6, "INT4": m.INT4}
+    max_bytes = max(t * h for t, h in shapes) * 2
+    rsag = {
+        lv: m.FlyQuickRsAg(gloo, max_bytes, level=level_of[lv], device=device)
+        for lv in levels
+        if lv != "RAW"
+    }
+    # RAW is a per-call all-gather level: it runs on the first engine (or one
+    # of its own when it is the only level).
+    raw_eng = None
+    if "RAW" in levels:
+        raw_eng = next(iter(rsag.values()), None) or m.FlyQuickRsAg(
+            gloo, max_bytes, level=m.FP, device=device
+        )
+    ar = {}
+    if "rs_ag" in operations:
+        for lv in levels:
+            codec = AR_CODEC.get(lv)
+            if codec is None or codec in ar:
+                continue
+            ar[codec] = FlyQuickAllReduce(
+                group=gloo,
+                device=device,
+                rank=rank,
+                world_size=tp,
+                algorithm="mesh",
+                rs_codec=codec,
+                ag_codec=codec,
+                handshake="lamport",
+                min_bytes=0,
+            )
+
+    rows = []
+    for op, (tokens, hidden) in itertools.product(operations, shapes):
+        if tokens % tp:
+            continue
+        s = tokens // tp
+        g = torch.Generator(device="cpu").manual_seed(tokens * 7 + hidden + rank)
+        full = torch.randn((tokens, hidden), generator=g).to(torch.bfloat16).to(device)
+        # The fp32 sum of every rank's partial, for grading.
+        total = full.float().clone()
+        dist.all_reduce(total)
+        shard = full[rank * s : (rank + 1) * s].contiguous()
+        if op == "ag":
+            ref = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+            dist.all_gather_into_tensor(ref, shard)
+        elif op == "rs":
+            ref = total[rank * s : (rank + 1) * s]
+        else:
+            ref = total
+
+        thunks, outs = {}, {}
+        if op == "rs":
+            o = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
+            thunks["rccl"] = lambda o=o: dist.reduce_scatter_tensor(o, full)
+            outs["rccl"] = o
+            for lv, eng in rsag.items():
+                o = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
+                thunks[f"fly_{lv}"] = lambda o=o, eng=eng: eng.reduce_scatter(full, o)
+                outs[f"fly_{lv}"] = o
+        elif op == "ag":
+            o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+            thunks["rccl"] = lambda o=o: dist.all_gather_into_tensor(o, shard)
+            outs["rccl"] = o
+            for lv, eng in rsag.items():
+                o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+                thunks[f"fly_{lv}"] = lambda o=o, eng=eng: eng.all_gather(shard, o)
+                outs[f"fly_{lv}"] = o
+            if raw_eng is not None:
+                o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+                thunks["fly_RAW"] = lambda o=o: raw_eng.all_gather(shard, o, level=m.RAW)
+                outs["fly_RAW"] = o
+        else:
+            mid = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
+            o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+
+            def _rccl_pair(o=o, mid=mid):
+                dist.reduce_scatter_tensor(mid, full)
+                dist.all_gather_into_tensor(o, mid)
+
+            thunks["rccl"] = _rccl_pair
+            outs["rccl"] = o
+            for lv, eng in rsag.items():
+                mid = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
+                o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+
+                def _fly_pair(o=o, mid=mid, eng=eng):
+                    eng.reduce_scatter(full, mid)
+                    eng.all_gather(mid, o)
+
+                thunks[f"fly_{lv}"] = _fly_pair
+                outs[f"fly_{lv}"] = o
+            for codec, eng in ar.items():
+                o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+                thunks[f"fly_ar_{codec}"] = lambda o=o, eng=eng: eng.allreduce(full, o)
+                outs[f"fly_ar_{codec}"] = o
+
+        graphs = {n: fab.capture(fn, plain=True) for n, fn in thunks.items()}
+        us = fab.time_graphs(graphs, gloo, reps=reps, rounds=rounds)
+        for name, gr in graphs.items():
+            fab.graded_replay(gr, outs[name], gloo)
+        res = {
+            name: {"us": us[name], "sqnr_db": fab.sqnr_db(outs[name], ref)}
+            for name in graphs
+        }
+        if eager:
+            for name, e_us in _time_eager(thunks, gloo, rounds=rounds).items():
+                res[name]["eager_us"] = e_us
+        rows.append(dict(op=op, tokens=tokens, hidden=hidden, res=res))
+        del graphs
+    engines = list(rsag.values()) + list(ar.values())
+    if raw_eng is not None and raw_eng not in engines:
+        engines.append(raw_eng)
+    for eng in engines:
+        eng.close()
+    dist.destroy_process_group()
+    return rows
+
+
+def _bench_rows(per_rank, tp, gfx):
+    """The bench rows of every rank's results: the slowest rank's time and the
+    worst SQNR of each candidate, its busbw, and its speed-up over RCCL."""
+    rows = []
+    for i, row in enumerate(per_rank[0]):
+        full_bytes = row["tokens"] * row["hidden"] * 2
+        moved = (tp - 1) / tp * full_bytes * (2 if row["op"] == "rs_ag" else 1)
+        out = {
+            "operation": row["op"],
+            "gfx": gfx,
+            "tp": tp,
+            "tokens": row["tokens"],
+            "hidden": row["hidden"],
+            "KiB": full_bytes / 1024,
+        }
+        base = None
+        for name in row["res"]:
+            got = fab.collapse([r[i]["res"][name] for r in per_rank])
+            del got["variant"]
+            for field, v in got.items():
+                out[f"{name} {field}"] = v
+            out[f"{name} GB/s"] = moved / got["us"] / 1e3
+            if "eager_us" in row["res"][name]:
+                out[f"{name} eager us"] = max(r[i]["res"][name]["eager_us"] for r in per_rank)
+            if name == "rccl":
+                base = got["us"]
+            else:
+                out[f"{name} vs rccl"] = fab.speedup(base, got["us"])
+        rows.append(out)
+    return rows
+
+
+def _bench(args, tps, link):
+    from aiter.jit.utils.chip_info import get_gfx
+
+    from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
+
+    operations = args.operation or list(OPERATIONS)
+    shapes = BENCH_SHAPES if args.mnk is None else tuple(tuple(x) for x in args.mnk)
+    rows = []
+    for tp in tps:
+        if not FlyQuickRsAg.supported(tp):
+            print(f"skip tp={tp}: quick RS/AG needs gfx950 over xGMI")
+            continue
+        per_rank = _spawn(
+            tp,
+            _bench_worker,
+            BENCH_SPAWN_TIMEOUT_S,
+            shapes=shapes,
+            operations=operations,
+            levels=args.level,
+            reps=args.reps,
+            rounds=args.rounds,
+            eager=args.eager,
+        )
+        rows += _bench_rows(per_rank, tp, get_gfx())
+    tables = []
+    for op in operations:
+        op_rows = [r for r in rows if r["operation"] == op]
+        names = [
+            c[: -len(" us")]
+            for c in (op_rows[0] if op_rows else ())
+            if c.endswith(" us") and not c.endswith((" spread us", " eager us"))
+        ]
+        tables += fab.bench_tables(
+            op_rows,
+            candidates=names,
+            title=f"FlyQuickRsAg {op}",
+            geomean=[f"{n} vs rccl" for n in names if n != "rccl"],
+        )
+    for title, df in tables:
+        aiter.logger.info("%s (markdown):\n%s", title, fab.to_markdown(df))
+    header = fab.provenance(
+        args,
+        link,
+        [
+            "- rccl: `reduce_scatter_tensor` / `all_gather_into_tensor`; rs_ag "
+            "adds `fly_ar_<codec>`, the Lamport mesh all-reduce, as the lower bound",
+            "- `X vs rccl` is `rccl us / X us`: above 1.0 the candidate is faster",
+        ],
+    )
+    fab.write_outputs(args, "FlyQuickRsAg bench", header, tables, rows)
+
+
+def _spawn(tp, worker, timeout_s, **kw):
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     pool = get_context("spawn").Pool(processes=tp)
     try:
         futs = [
             pool.apply_async(
-                _worker, kwds=dict(rank=r, tp=tp, init_method=init_method, cases=cases)
+                worker, kwds=dict(rank=r, tp=tp, init_method=init_method, **kw)
             )
             for r in range(tp)
         ]
-        return [f.get(timeout=SPAWN_TIMEOUT_S) for f in futs]
+        return [f.get(timeout=timeout_s) for f in futs]
     finally:
         pool.terminate()
         pool.join()
 
 
-def main():
+def _verify(args, tps):
     from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
 
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--tp", type=int, nargs="+", default=[2, 4, 8])
-    ap.add_argument("--level", nargs="+", default=list(LEVELS), choices=LEVELS)
-    ap.add_argument(
-        "--extended", action="store_true", help="add the stress and large cases to the run"
-    )
-    ap.add_argument("--stress", action="store_true", help="run the stress case only")
-    ap.add_argument(
-        "--large", action="store_true", help="run the ~4 GiB stacked gather only (TP4, TP8)"
-    )
-    ap.add_argument(
-        "--stress-iters",
-        type=int,
-        default=STRESS_ITERS,
-        help="calls per level and shape of the stress case",
-    )
-    args = ap.parse_args()
     # --stress and --large pick their cases alone; --extended adds both.
     regular = not (args.stress or args.large)
     stress = args.stress or args.extended
     large = args.large or args.extended
-    ngpu = torch.cuda.device_count()
     failed = 0
-    for tp in args.tp:
-        if tp > ngpu:
-            print(f"skip tp={tp}: {ngpu} GPUs")
-            continue
+    for tp in tps:
         if not FlyQuickRsAg.supported(tp):
             print(f"skip tp={tp}: quick RS/AG needs gfx950 over xGMI")
             continue
@@ -606,11 +898,13 @@ def main():
             continue
         per_rank = _spawn(
             tp,
-            dict(
+            _verify_worker,
+            SPAWN_TIMEOUT_S,
+            cases=dict(
                 levels=args.level,
                 shapes=SHAPES,
                 regular=regular,
-                stress=args.stress_iters if stress else 0,
+                stress=(args.stress_iters or STRESS_ITERS) if stress else 0,
                 large=large,
             ),
         )
@@ -625,6 +919,87 @@ def main():
             print(f"| {row['case']} | {row['level']} | {shape} | {err:.4g} | {'yes' if ok else '**NO**'} |")
     print(f"\n{failed} failed")
     raise SystemExit(1 if failed else 0)
+
+
+def main():
+    from aiter.ops.flydsl.collectives_shared_policy import detect_link
+    from aiter.ops.flydsl.comm_collectives_host_shared import SUPPORTED_WORLDS
+
+    ap = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter, description=__doc__
+    )
+    ap.add_argument(
+        "--tp",
+        type=int,
+        nargs="+",
+        default=None,
+        help=f"World sizes. Default {VERIFY_TPS} for verify, {BENCH_TPS} for bench.",
+    )
+    ap.add_argument("--level", nargs="+", default=list(LEVELS), choices=LEVELS)
+    ap.add_argument(
+        "-s",
+        "--mnk",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=None,
+        help="bench: (tokens, hidden) pairs. Default: BENCH_SHAPES.\n"
+        "    e.g.: -s 4096,4608 2048,2560",
+    )
+    ap.add_argument(
+        "--operation",
+        nargs="+",
+        default=None,
+        choices=OPERATIONS,
+        help="bench: the operations to time. Default every one.",
+    )
+    ap.add_argument(
+        "--eager", action="store_true", help="bench: also time eager calls"
+    )
+    ap.add_argument(
+        "--extended",
+        action="store_true",
+        help="verify: add the stress and large cases to the run",
+    )
+    ap.add_argument("--stress", action="store_true", help="verify: run the stress case only")
+    ap.add_argument(
+        "--large",
+        action="store_true",
+        help="verify: run the ~4 GiB stacked gather only (TP4, TP8)",
+    )
+    ap.add_argument(
+        "--stress-iters",
+        type=int,
+        default=None,
+        help=f"verify: calls per level and shape of the stress case. Default {STRESS_ITERS}.",
+    )
+    fab.add_bench_args(ap, candidates=False, baselines=False)
+    args = ap.parse_args()
+    fab.check_bench_args(ap, args)
+    bench = args.scenario == "bench"
+    only = (
+        (("-s/--mnk", args.mnk), ("--operation", args.operation), ("--eager", args.eager))
+        if not bench
+        else (
+            ("--extended", args.extended),
+            ("--stress", args.stress),
+            ("--large", args.large),
+            ("--stress-iters", args.stress_iters),
+        )
+    )
+    for flag, val in only:
+        if val not in (None, False):
+            ap.error(f"{flag} is not an option of --scenario {args.scenario}")
+
+    tps = fab.select_world_sizes(
+        args.tp or (BENCH_TPS if bench else VERIFY_TPS),
+        explicit=bool(args.tp),
+        n_gpu=fab.gpu_count(),
+        supported=SUPPORTED_WORLDS,
+    )
+    if bench:
+        _bench(args, tps, detect_link())
+    else:
+        _verify(args, tps)
 
 
 if __name__ == "__main__":
