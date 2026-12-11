@@ -211,6 +211,25 @@ def test_unsafe_tuned_cktile_stage2_is_discarded(monkeypatch, kernel_name2):
     assert _stage_backend(meta.stage2) == "flydsl"
 
 
+# Tuned FlyDSL a16w4 rows: the a16w4 port ignores per-expert bias and reads W1 in the
+# standard gate/up layout, and neither is part of the row key.
+A16W4_INTER = 1536
+A16W4_ROW = {
+    "block_m": 16,
+    "ksplit": 0,
+    "kernelName1": "flydsl_moe1_abf16_wfp4_bf16_t16x64x256_w2_xcd1_kw2",
+    "kernelName2": "flydsl_moe2_abf16_wfp4_bf16_t16x256x256_atomic_bnt2",
+    "run_1stage": False,
+}
+A4W4_ROW = {
+    "block_m": 32,
+    "ksplit": 0,
+    "kernelName1": "flydsl_moe1_afp4_wfp4_bf16_t32x32x256_bnt0_xcd4_kw4_fp4",
+    "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_sbm32",
+    "run_1stage": False,
+}
+
+
 _FP4_STAGE1 = "flydsl_moe1_afp4_wfp4_bf16_t32x32x256_kw2_fp4"
 _FP8_STAGE1 = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w4_gui_fp8"
 
@@ -282,14 +301,17 @@ _FP8_STAGE1 = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w4_gui_fp8"
             384,
             256,
         ),
-        # The Opus stage 2 reads only the unpadded width.
-        (
+        # The Opus stage 2 reads only the unpadded width; it runs on gfx950 only.
+        pytest.param(
             dtypes.fp8,
             INTER_DIM,
             _FP8_STAGE1,
             "opus_moe2_afp8_wfp4_atomic_t32x128x256_sbm32_occ1_cache_b2_ws2",
             64,
             64,
+            marks=pytest.mark.skipif(
+                get_gfx() != "gfx950", reason="the Opus stage 2 runs only on gfx950"
+            ),
         ),
     ],
 )
@@ -332,23 +354,38 @@ def test_padded_stage1_writes_the_columns_stage2_reads(
     assert meta.stage1.keywords["inter_dim_pad"] == stage1_pad
 
 
-# Tuned FlyDSL a16w4 rows: the a16w4 port ignores per-expert bias and reads W1 in the
-# standard gate/up layout, and neither is part of the row key.
-A16W4_INTER = 1536
-A16W4_ROW = {
-    "block_m": 16,
-    "ksplit": 0,
-    "kernelName1": "flydsl_moe1_abf16_wfp4_bf16_t16x64x256_w2_xcd1_kw2",
-    "kernelName2": "flydsl_moe2_abf16_wfp4_bf16_t16x256x256_atomic_bnt2",
-    "run_1stage": False,
-}
-A4W4_ROW = {
-    "block_m": 32,
-    "ksplit": 0,
-    "kernelName1": "flydsl_moe1_afp4_wfp4_bf16_t32x32x256_bnt0_xcd4_kw4_fp4",
-    "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_sbm32",
-    "run_1stage": False,
-}
+@_SKIP
+def test_padded_a16w4_stage1_gets_no_pad(monkeypatch):
+    """The bf16-activation v1 FlyDSL stage 2 (a16w-mix) reads every column, so a
+    padded call gives its stage 1 no pad to leave unwritten."""
+    monkeypatch.setattr(
+        fused_moe_module, "cfg_2stages", ({_tuned_key(A16W4_INTER): A16W4_ROW}, {})
+    )
+    get_2stage_cfgs.cache_clear()
+    try:
+        meta = get_2stage_cfgs(
+            TOKEN,
+            MODEL_DIM,
+            A16W4_INTER,
+            E,
+            TOPK,
+            dtypes.bf16,
+            dtypes.bf16,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+            True,
+            ActivationType.Swiglu,
+            False,
+            0,
+            256,
+            is_shuffled=True,
+            opus_weights_shuffled=True,
+        )
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+    assert meta.stage1.keywords["kernelName"] == A16W4_ROW["kernelName1"]
+    assert meta.stage1.keywords["inter_dim_pad"] == 0
 
 
 def _collect_warnings(monkeypatch):
