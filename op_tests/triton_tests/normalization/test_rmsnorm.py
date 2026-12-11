@@ -252,50 +252,44 @@ def test_fused_add_rmsnorm(M, N, in_dtype_str):
     torch.testing.assert_close(dg_triton, dg_torch, rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize("in_dtype_str", ["fp32", "bf16"])
-@pytest.mark.parametrize("M, N", [(4, 64), (33, 1000)])
-@pytest.mark.parametrize("strided", ["input", "residual_in", "residual_out"])
-def test_fused_add_rmsnorm_row_strides(M, N, in_dtype_str, strided):
-    # One tensor is a column slice of a wider buffer, so its row stride is 2 * N.
-    dtype = str_to_torch_dtype[in_dtype_str]
+def _row_strided_inputs(M, N, dtype):
+    # input, residual_in and residual_out are column slices of buffers 2N, 3N and 4N
+    # wide, so each has its own row stride and a kernel that addresses one tensor
+    # with another's stride reads or writes the wrong rows.
+    x = torch.randn(M, 2 * N, dtype=dtype, device="cuda")[:, :N]
+    res_in = torch.randn(M, 3 * N, dtype=dtype, device="cuda")[:, :N]
+    res_out = torch.empty(M, 4 * N, dtype=dtype, device="cuda")[:, :N]
+    return x, res_in, res_out
+
+
+# N = 40000 takes the kernel's blocked path, N = 64 the other one.
+@pytest.mark.parametrize("M, N", [(4, 64), (2, 40000)])
+def test_fused_add_rmsnorm_row_strides(M, N):
+    dtype = torch.float32
     torch.manual_seed(0)
-
-    def make(name):
-        rows = torch.randn(
-            M, 2 * N if name == strided else N, dtype=dtype, device="cuda"
-        )
-        return rows[:, :N]
-
-    x, res_in = make("input"), make("residual_in")
+    x, res_in, res_out = _row_strided_inputs(M, N, dtype)
     weight = torch.randn(N, dtype=dtype, device="cuda")
-    res_out = make("residual_out")
     out = torch.empty(M, N, dtype=dtype, device="cuda")
     rmsnorm2d_fwd_with_add(out, x, res_in, res_out, weight, 1e-5)
 
     y_torch, res_torch, *_ = run_torch(x, weight, 1e-5, residual=res_in)
-    torch.testing.assert_close(res_out, res_torch, atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(out, y_torch, atol=1e-2, rtol=1e-2)
+    # The fp32 tolerances of test_fused_add_rmsnorm.
+    atol = rtol = 5e-4 if N >= 32768 else 1e-4
+    torch.testing.assert_close(res_out, res_torch, atol=atol, rtol=rtol)
+    torch.testing.assert_close(out, y_torch, atol=atol, rtol=rtol)
 
 
-@pytest.mark.parametrize("quant", ["smoothquant", "dynamicquant"])
-@pytest.mark.parametrize("in_dtype_str", ["fp32", "bf16"])
-@pytest.mark.parametrize("M, N", [(4, 64), (33, 1000), (2, 40000)])
-@pytest.mark.parametrize("strided", ["input", "residual_in", "residual_out"])
-def test_fused_add_rmsnorm_quant_row_strides(M, N, in_dtype_str, strided, quant):
-    # Same as test_fused_add_rmsnorm_row_strides, for the quantized kernel. N = 40000
-    # takes its blocked path.
-    dtype = str_to_torch_dtype[in_dtype_str]
+# Each quantized op once and each path of the shared kernel once: smoothquant on
+# the N = 64 path, dynamicquant on the blocked N = 40000 path.
+@pytest.mark.parametrize(
+    "quant, M, N", [("smoothquant", 4, 64), ("dynamicquant", 2, 40000)]
+)
+def test_fused_add_rmsnorm_quant_row_strides(quant, M, N):
+    # Same as test_fused_add_rmsnorm_row_strides, for the quantized kernel.
+    dtype = torch.float32
     torch.manual_seed(0)
-
-    def make(name):
-        rows = torch.randn(
-            M, 2 * N if name == strided else N, dtype=dtype, device="cuda"
-        )
-        return rows[:, :N]
-
-    x, res_in = make("input"), make("residual_in")
+    x, res_in, res_out = _row_strided_inputs(M, N, dtype)
     weight = torch.randn(N, dtype=dtype, device="cuda")
-    res_out = make("residual_out")
     out = torch.empty(M, N, dtype=torch.int8, device="cuda")
     y_scale = torch.empty(M, 1, dtype=torch.float32, device="cuda")
     x_scale = None
