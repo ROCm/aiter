@@ -1420,6 +1420,84 @@ def test_gdn_fused_decode_conv_state_layouts_do_not_share_a_handle():
             assert torch.equal(a, b), "a conv state layout reused another's handle"
 
 
+@_gdn_fused_only
+def test_gdn_fused_ssm_state_layouts_do_not_share_a_handle(monkeypatch):
+    """A one-slot SSM pool may have any slot stride, including 1, which moves its
+    first unit-stride axis: decode and verify key their compiled handle on it, and
+    interleaved calls give the same results."""
+    H, HV, D, T = 8, 24, GDN_HEAD_K_DIM, 2
+    C = 2 * H * D + HV * D
+    torch.manual_seed(11)
+    qkvz = torch.randn(T, C + HV * D, dtype=dtypes.fp32).to(dtypes.bf16)
+    ba = torch.randn(T, 2 * HV, dtype=dtypes.fp32).to(dtypes.bf16)
+    conv_w = (torch.randn(C, 4, dtype=dtypes.fp32) * 0.5).to(dtypes.bf16)
+    conv0 = torch.randn(1, C, 3, dtype=dtypes.fp32).to(dtypes.bf16)
+    state0 = torch.randn(1, HV, D, D, dtype=dtypes.fp32) * 0.1
+    A_log = torch.rand(HV, dtype=dtypes.fp32) * 2 - 1
+    dt_bias = torch.rand(HV, dtype=dtypes.fp32).to(dtypes.bf16)
+    idx = torch.zeros(1, dtype=torch.int32)
+    keys = []
+    run_compiled = gdn_decode._run_compiled
+
+    def record(*args, specialization_key):
+        keys.append(specialization_key)
+        return run_compiled(*args, specialization_key=specialization_key)
+
+    monkeypatch.setattr(gdn_decode, "_run_compiled", record)
+
+    def run(slot_stride, verify):
+        state = state0.clone().as_strided(state0.shape, (slot_stride, D * D, D, 1))
+        conv = conv0.clone()
+        if not verify:
+            out = torch.empty(1, 1, HV, D, dtype=dtypes.bf16)
+            fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
+                qkvz[:1],
+                ba[:1],
+                conv,
+                conv_w,
+                A_log,
+                dt_bias,
+                D**-0.5,
+                state,
+                out,
+                idx,
+                H,
+                qkvz_layout="flat",
+            )
+            return out, conv, state
+        out = torch.empty(T, HV, D, dtype=dtypes.bf16)
+        inter = torch.zeros(1, T, HV, D, D, dtype=dtypes.fp32)
+        win = torch.zeros(1, T, C, 3, dtype=dtypes.bf16)
+        fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+            qkvz,
+            ba,
+            conv,
+            conv_w,
+            A_log,
+            dt_bias,
+            D**-0.5,
+            state,
+            out,
+            idx,
+            inter,
+            idx,
+            win,
+            H,
+            T,
+            torch.empty(T, HV, D, dtype=dtypes.bf16),
+            qkvz_layout="flat",
+        )
+        return out, conv, inter, win
+
+    for verify in (False, True):
+        keys.clear()
+        results = [run(HV * D * D, verify), run(1, verify), run(HV * D * D, verify)]
+        assert keys[0] != keys[1] and keys[0] == keys[2]
+        for got in results[1:]:
+            for a, b in zip(results[0], got):
+                assert torch.equal(a, b), "an SSM state layout reused another's handle"
+
+
 def test_gdn_fused_arrival_counter_is_per_stream():
     """Counters come from aiter's capture-scoped cache: one zeroed buffer per
     (device, stream, power-of-two size), so launches on two streams never share

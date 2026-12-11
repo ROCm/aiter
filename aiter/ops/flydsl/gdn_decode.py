@@ -99,7 +99,7 @@ def _launcher(factory, device_index: int, config: tuple, kwargs: tuple):
 
 def _layout_key(*tensors) -> tuple:
     """Unit-stride axes of the tensor arguments whose layout the probe leaves free
-    (in_proj views, conv state and conv window). FlyDSL compiles a tensor argument
+    (in_proj views, conv state, SSM state pool and conv window). FlyDSL compiles a tensor argument
     for its layout, so each layout gets its own compiled handle."""
     return tuple(tuple(st == 1 for st in t.stride()) for t in tensors)
 
@@ -404,7 +404,7 @@ def fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
             ("write_z", write_z),
         ),
         device,
-        _layout_key(projected_qkvz, projected_ba, conv_states),
+        _layout_key(projected_qkvz, projected_ba, conv_states, initial_state),
         projected_qkvz,
         projected_ba,
         conv_weights,
@@ -590,7 +590,11 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
         ),
         device,
         _layout_key(
-            projected_qkvz, projected_ba, conv_states, intermediate_conv_window
+            projected_qkvz,
+            projected_ba,
+            conv_states,
+            initial_state,
+            intermediate_conv_window,
         ),
         projected_qkvz,
         projected_ba,
