@@ -1363,7 +1363,12 @@ def kernel_unified_attention_decode_2h(
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
 ):
-    """Write split partials for two adjacent GQA-8 KV heads."""
+    """Write split partials for two adjacent GQA-8 KV heads.
+
+    The first pass uses block-diagonal QK. A NaN in the online exp-sum triggers
+    head-local replay of the segment before its partials are stored. The trigger
+    relies on NaN-preserving floating-point math.
+    """
     HD: tl.constexpr = 64
     TILE: tl.constexpr = 64
     # split KV only: the reduce normalises (the wrapper routes NUM_SEGMENTS > 1 here)

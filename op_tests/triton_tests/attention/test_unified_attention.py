@@ -562,50 +562,34 @@ def test_unified_attn_decode_two_heads_long_context(q_fp8, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("query_dtype", [torch.bfloat16, e4m3_dtype])
-@pytest.mark.parametrize("poison_head", [0, 1])
+@pytest.mark.parametrize("token", [0, 64 * 5 + 3, 65536], ids=["first", "mid", "last"])
+@pytest.mark.parametrize("kv_head", [0, 1, 3])
+@pytest.mark.parametrize("q_fp8", [False, True])
 @torch.inference_mode()
-def test_unified_attn_decode_kv_head_isolation(query_dtype, poison_head, monkeypatch):
-    """A live K NaN in an earlier tile affects only its KV head."""
+def test_unified_attn_decode_kv_head_isolation(q_fp8, kv_head, token, monkeypatch):
+    """Paired replay matches generic decode with a live K NaN on random data."""
     if DEVICE_ARCH != "gfx1250":
         pytest.skip("gfx1250 Triton decode")
-    _steer_decode(monkeypatch, two_heads=True)
-    device = "cuda"
-    batch_size, seq_len, page_size = 48, 4097, 64
-    num_pages = triton.cdiv(seq_len, page_size)
-    keys = torch.zeros(
-        (num_pages, page_size, 2, 64), dtype=torch.float32, device=device
+    torch.manual_seed(0)
+    case = paged_decode_case(generate_data, (32, 4), 8, 65537, q_fp8, use_sinks=True)
+    assert token < int(case.kv_lens[0])
+    page = int(case.kwargs["block_table"][0, token // 64])
+    lane = (page, token % 64, kv_head, 5)
+    keys = case.kwargs["k"]
+    keys.view(torch.uint8)[lane] = 0x7F  # e4m3fn NaN
+    assert torch.isnan(keys[lane].float())
+
+    generic = assert_steered_parity(
+        case,
+        unified_attention,
+        functools.partial(_steer_decode, monkeypatch),
+        reference={"two_heads": False},
+        candidate={"two_heads": True},
+        equal_nan=True,
     )
-    values = torch.ones_like(keys).to(e4m3_dtype)
-    keys[0, 0, poison_head, 0] = float("nan")
-    query = torch.ones((batch_size, 16, 64), dtype=torch.bfloat16, device=device)
-    out = torch.empty_like(query)
-    scale = torch.ones(1, dtype=torch.float32, device=device)
-    unified_attention(
-        q=query.to(query_dtype),
-        k=keys.to(e4m3_dtype),
-        v=values,
-        out=out,
-        cu_seqlens_q=torch.arange(batch_size + 1, dtype=torch.int32, device=device),
-        max_seqlen_q=1,
-        seqused_k=torch.full((batch_size,), seq_len, dtype=torch.int32, device=device),
-        max_seqlen_k=seq_len,
-        softmax_scale=0.125,
-        causal=True,
-        window_size=(-1, -1),
-        block_table=torch.arange(num_pages, dtype=torch.int32, device=device).repeat(
-            batch_size, 1
-        ),
-        softcap=0,
-        q_descale=scale if query_dtype == e4m3_dtype else None,
-        k_descale=scale,
-        v_descale=scale,
-        backend="triton",
-    )
-    head_a, head_b = out.split(8, dim=1)
-    poisoned, healthy = (head_a, head_b) if poison_head == 0 else (head_b, head_a)
-    torch.testing.assert_close(healthy, torch.ones_like(healthy), rtol=0, atol=0)
-    assert torch.isnan(poisoned).all()
+    heads = generic[0].unflatten(0, (4, 8))
+    assert torch.isnan(heads[kv_head]).any()
+    assert torch.isfinite(heads[kv_head ^ 1]).all()
 
 
 @pytest.mark.parametrize(
