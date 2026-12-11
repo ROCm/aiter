@@ -109,6 +109,303 @@ class TestFastScanCliSafety(unittest.TestCase):
 
 
 class TestGfx942FlydslTuningFilter(unittest.TestCase):
+    def test_per_token_requires_native_fp8_activations_and_weights(self):
+        import torch
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        with mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz):
+            for act, weight, expected in (
+                ("torch.float8_e4m3fnuz", "torch.float8_e4m3fnuz", "ptpc"),
+                ("torch.float8_e4m3fn", "torch.float8_e4m3fn", "ptpc"),
+                ("dtypes.fp8", "dtypes.fp8", "ptpc"),
+                ("dtypes.fp8", "dtypes.i4x2", None),
+                ("dtypes.fp8", "unknown.weight_type", None),
+                ("torch.float8_e4m3fnuz", "torch.int4", None),
+                ("torch.int8", "torch.float8_e4m3fnuz", None),
+            ):
+                with self.subTest(act=act, weight=weight):
+                    row = {
+                        "dtype": "torch.bfloat16",
+                        "act_type": "ActivationType.Silu",
+                        "q_type": str(moe.QuantType.per_Token),
+                        "q_dtype_a": act,
+                        "q_dtype_w": weight,
+                    }
+                    self.assertEqual(
+                        moe._gfx942_flydsl_tuning_quant_type(row), expected
+                    )
+
+    def test_e2e_m32_k576_candidates_preserve_quantization(self):
+        import tempfile
+
+        import torch
+
+        from aiter.ops.flydsl.fused_moe_gfx942 import Config
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([384, 384])
+        shapes.loc[1, "q_type"] = str(moe.QuantType.per_Tensor)
+        tuner.untunedf = shapes
+        tuner.keys = tuner.columns = list(shapes.columns)
+        timing = {"status": "ok", "e2e_us": 100.0}
+        measured = {}
+
+        def measure(args, config_string, **kwargs):
+            rows = tuner.untunedf
+            measured[config_string] = set(zip(rows.token, rows.q_type))
+            return [timing] * len(rows)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz),
+            mock.patch.object(
+                tuner,
+                "_gfx942_e2e_baselines",
+                side_effect=lambda args, rows, config: dict.fromkeys(
+                    rows.index, timing
+                ),
+            ),
+            mock.patch.object(tuner, "run_config", side_effect=measure),
+        ):
+            tuner.e2e_tune(SimpleNamespace(tune_file=str(Path(directory) / "out.csv")))
+
+        per_token = {(m, str(moe.QuantType.per_Token)) for m in (384, 512)}
+        per_tensor = {(m, str(moe.QuantType.per_Tensor)) for m in (384, 512)}
+        self.assertEqual(measured[Config(32, 128, 128, True).to_string()], per_token)
+        self.assertEqual(
+            measured[Config(16, 128, 64, False).to_string()], per_token | per_tensor
+        )
+
+    def test_e2e_captured_routes_require_every_physical_width(self):
+        import tempfile
+
+        import torch
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([384, 512])
+        data = {}
+        for m in (384, 512):
+            ids = torch.arange(7, dtype=torch.int32).expand(m, 7)
+            weights = torch.rand(m, 7, dtype=torch.float32)
+            data[m, 385, 7] = (ids, weights)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "routes.pt"
+            torch.save(data, path)
+            routes = moe._load_e2e_routes(path, shapes)
+            for key, (ids, weights) in data.items():
+                torch.testing.assert_close(routes[key][0], ids, rtol=0, atol=0)
+                torch.testing.assert_close(routes[key][1], weights, rtol=0, atol=0)
+                self.assertTrue(routes[key][0].is_contiguous())
+            key = (512, 385, 7)
+            ids, weights = data.pop(key)
+            torch.save(data, path)
+            with self.assertRaisesRegex(ValueError, "Missing captured E2E routes"):
+                moe._load_e2e_routes(path, shapes)
+            for invalid in (
+                (ids.long(), weights),
+                (ids + 385, weights),
+                (ids, weights * float("nan")),
+            ):
+                with self.subTest():
+                    torch.save({**data, key: invalid}, path)
+                    with self.assertRaises(ValueError):
+                        moe._load_e2e_routes(path, shapes)
+
+    def test_e2e_baseline_and_candidate_share_one_capture_for_all_widths(self):
+        import tempfile
+
+        import torch
+
+        from aiter.ops.flydsl import fused_moe_gfx942 as fly
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = _ptpc_shapes([384, 192])
+        tuner.untunedf.loc[1, ["expert", "q_type", "q_dtype_w"]] = [
+            129,
+            "QuantType.per_1x32",
+            "dtypes.fp4x2",
+        ]
+        tuner.keys = tuner.columns = list(tuner.untunedf.columns)
+        captures = {
+            (m, 385, 7): (
+                torch.arange(7, dtype=torch.int32).repeat(m, 1),
+                torch.rand(m, 7),
+            )
+            for m in (384, 512)
+        }
+        timings = [{"e2e_us": 100, "status": "ok"}] * 2
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "routes.pt"
+            torch.save(captures, path)
+            args = SimpleNamespace(
+                tune_file=str(Path(directory) / "out.csv"), e2e_routes=path
+            )
+            observed = []
+
+            def baseline(measure_args, shapes, config):
+                observed.append(measure_args._captured_e2e_routes)
+                self.assertEqual(list(shapes.token), [384, 512])
+                path.unlink()
+                return dict(zip(shapes.index, timings, strict=True))
+
+            def candidate(measure_args, **kwargs):
+                self.assertIs(observed[0], measure_args._captured_e2e_routes)
+                self.assertEqual(list(tuner.untunedf.token), [384, 512])
+                for key, (ids, weights, live) in observed[0].items():
+                    self.assertIsNone(live)
+                    self.assertTrue(torch.equal(ids, captures[key][0]))
+                    self.assertTrue(torch.equal(weights, captures[key][1]))
+                return timings
+
+            with (
+                mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz),
+                mock.patch.object(
+                    fly, "get_tune_space", return_value=["32_128_128_True"]
+                ),
+                mock.patch.object(tuner, "_gfx942_e2e_baselines", side_effect=baseline),
+                mock.patch.object(
+                    tuner, "run_config", side_effect=candidate
+                ) as measure,
+            ):
+                tuner.e2e_tune(args)
+                measure.assert_called_once()
+            self.assertFalse(hasattr(args, "_captured_e2e_routes"))
+
+    def test_e2e_run_config_forwards_live_count_and_compares_only_live_rows(self):
+        import tempfile
+
+        import torch
+
+        import aiter.fused_moe as serving
+        from aiter import test_common
+        from aiter.ops.flydsl import fused_moe_gfx942 as fly
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = _ptpc_shapes([4]).assign(
+            model_dim=128,
+            inter_dim=128,
+            expert=2,
+            topk=1,
+            q_type="QuantType.No",
+            q_dtype_a="torch.bfloat16",
+            q_dtype_w="torch.bfloat16",
+        )
+        tuner.keys = tuner.columns = list(tuner.untunedf.columns)
+        ids = torch.tensor([[1], [0], [-1], [-1]], dtype=torch.int32, device="cpu")
+        weights = (ids != -1).float()
+        randn = torch.randn
+
+        def cpu_randn(*args, **kwargs):
+            return randn(*args, **dict(kwargs, device="cpu"))
+
+        def output(hidden, actual_weights, actual_ids, live):
+            torch.testing.assert_close(actual_ids, ids)
+            torch.testing.assert_close(actual_weights, weights)
+            torch.testing.assert_close(live, ids.new_tensor([2]))
+            self.assertEqual(hidden[2:].count_nonzero().item(), 0)
+            result = torch.ones_like(hidden)
+            result[2:] = float("nan")
+            return result
+
+        def timed(fn, *args, num_warmup, num_iters, **kwargs):
+            return fn(*args, **kwargs), 100.0
+
+        def check_live(out, ref, **kwargs):
+            self.assertEqual(tuple(out.shape), (2, 128))
+            torch.testing.assert_close(out, ref)
+            return 0.0
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "routes.pt"
+            torch.save({(4, 2, 1): (ids, weights, 2)}, capture)
+            args = SimpleNamespace(
+                tune_file=str(Path(directory) / "out.csv"),
+                e2e_routes=capture,
+                warmup=1,
+                iters=1,
+            )
+            with (
+                mock.patch.object(torch, "randn", cpu_randn),
+                mock.patch.object(
+                    fly, "get_tune_space", return_value=["16_16_16_False"]
+                ),
+                mock.patch.object(
+                    serving,
+                    "fused_moe",
+                    side_effect=lambda h, w1, w2, w, i, **kw: output(
+                        h, w, i, kw["num_local_tokens"]
+                    ),
+                ) as baseline,
+                mock.patch.object(
+                    fly,
+                    "run_flydsl_moe_gfx942",
+                    side_effect=lambda h, w1, w2, w, i, act, quant, s1, s2, mask, live, policy, **kw: output(
+                        h, w, i, live
+                    ),
+                ) as candidate,
+                mock.patch.object(test_common, "run_perftest", timed),
+                mock.patch.object(
+                    tuner,
+                    "torch_moe_2stages",
+                    side_effect=lambda hidden, *a, **kw: torch.ones_like(hidden),
+                ),
+                mock.patch.object(
+                    test_common, "checkAllclose", side_effect=check_live
+                ) as compare,
+            ):
+                tuner.e2e_tune(args)
+            baseline.assert_called_once()
+            candidate.assert_called_once()
+            self.assertEqual(compare.call_count, 2)
+
+    def test_captured_padding_and_live_token_count(self):
+        import tempfile
+
+        import torch
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        key = (32, 385, 7)
+        ids = torch.arange(7, dtype=torch.int32).expand(32, 7).clone()
+        weights = torch.ones_like(ids, dtype=torch.float32)
+        ids[1:3, -2:] = -1
+        weights[1:3, -2:] = 0
+        shapes = _ptpc_shapes([32])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "routes.pt"
+            for value, expected in (
+                (4, 4),
+                (torch.tensor([4], dtype=torch.int32), 4),
+                (0, 0),
+                (32, 32),
+            ):
+                torch.save({key: (ids, weights, value)}, path)
+                i, w, live = moe._load_e2e_routes(path, shapes)[key]
+                self.assertEqual(live, expected)
+                self.assertTrue(torch.equal(ids, i) and torch.equal(weights, w))
+            for invalid in (-1, 33, 1.5, True, torch.tensor([1.0, 2.0])):
+                with self.subTest(invalid=invalid):
+                    torch.save({key: (ids, weights, invalid)}, path)
+                    with self.assertRaisesRegex(ValueError, "live token count"):
+                        moe._load_e2e_routes(path, shapes)
+            weights[1, -1] = 1
+            torch.save({key: (ids, weights, 4)}, path)
+            with self.assertRaisesRegex(ValueError, "Invalid expert ID"):
+                moe._load_e2e_routes(path, shapes)
+
+    def test_fp16_hidden_is_ineligible_for_ptpc(self):
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        row = _ptpc_shapes([32]).iloc[0].copy()
+        row["dtype"] = "torch.float16"
+        self.assertIsNone(moe._gfx942_flydsl_tuning_quant_type(row))
+
     def test_mixed_boolean_keys_survive_serving_merge(self):
         import tempfile
 
@@ -312,6 +609,1229 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                         self.assertEqual(
                             (first.read_bytes(), second.read_bytes()), original
                         )
+
+    def test_cli_skipped_exact_row_removed_during_search(self):
+        import tempfile
+
+        import pandas as pd
+
+        from aiter.ops.flydsl import fused_moe_gfx942
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([32768, 131072])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = list(shapes.columns)
+        tuner.columns = (
+            pd.read_csv(
+                REPO_ROOT
+                / "aiter/configs/model_configs/dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv",
+                nrows=0,
+            )
+            .columns.drop("_tag", errors="ignore")
+            .tolist()
+        )
+        tuner.name = "tuned_fmoe"
+        tuner.swiglu_limit_tag = ""
+        for remove in (True, False):
+            with (
+                self.subTest(remove=remove),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                source, output = (
+                    Path(directory) / n for n in ("input.csv", "tuned.csv")
+                )
+                shapes.to_csv(source, index=False)
+                stored = shapes.iloc[1:].assign(kernelName1="incumbent", us=100)
+                stored.to_csv(output, index=False)
+                args = SimpleNamespace(
+                    tune_file=str(output),
+                    untune_file=str(source),
+                    e2e_tune=True,
+                    all=False,
+                    last=False,
+                    verbose=False,
+                    select="latency",
+                )
+
+                def measure(
+                    *args, remove=remove, stored=stored, output=output, **kwargs
+                ):
+                    if remove:
+                        stored.iloc[:0].to_csv(output, index=False)
+                    return [{"status": "ok", "e2e_us": 60}]
+
+                with (
+                    mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                    mock.patch.object(tuner, "get_cu_num", return_value=80),
+                    mock.patch.object(
+                        fused_moe_gfx942,
+                        "get_tune_space",
+                        return_value=["32_128_128_True"],
+                    ),
+                    mock.patch.object(
+                        tuner,
+                        "_run_config_for_shapes",
+                        return_value=[{"status": "ok", "e2e_us": 100}],
+                    ),
+                    mock.patch.object(tuner, "run_config", side_effect=measure),
+                ):
+                    tuner.pre_process(args)
+                    self.assertEqual(tuner.untunedf.token.tolist(), [32768])
+                    tuner.e2e_tune(args)
+                self.assertEqual(
+                    sorted(pd.read_csv(output).token.tolist()),
+                    [] if remove else [32768, 131072],
+                )
+
+    def test_concurrent_e2e_writers_keep_disjoint_and_first_overlapping_winners(self):
+        import fcntl
+        import multiprocessing
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([32, 256, 512])
+        tuner.keys = shapes.columns.tolist()
+        context = multiprocessing.get_context("fork")
+        first_writing, second_locking = context.Event(), context.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tuned.csv"
+            alias = Path(directory) / "alias.csv"
+            alias.symlink_to(output)
+            shapes.iloc[:1].assign(kernelName1="old").to_csv(output, index=False)
+            wanted = set(shapes.itertuples(index=False, name=None))
+            with tuner._e2e_serving_snapshot(output, wanted) as (_, snapshot, _):
+                pass
+
+            def first():
+                atomic = moe._write_csv_atomic
+
+                def wait_before_replace(*args, **kwargs):
+                    first_writing.set()
+                    assert second_locking.wait(10)
+                    atomic(*args, **kwargs)
+
+                with mock.patch.object(moe, "_write_csv_atomic", wait_before_replace):
+                    tuner._save_e2e_winners(
+                        output,
+                        output,
+                        shapes.iloc[:2].assign(kernelName1="first"),
+                        snapshot,
+                    )
+
+            def second():
+                assert first_writing.wait(10)
+                acquire = fcntl.flock
+
+                def signal_then_lock(*args):
+                    second_locking.set()
+                    return acquire(*args)
+
+                with mock.patch.object(fcntl, "flock", signal_then_lock):
+                    tuner._save_e2e_winners(
+                        alias, alias, shapes.assign(kernelName1="second"), snapshot
+                    )
+
+            workers = [context.Process(target=fn) for fn in (first, second)]
+            try:
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(20)
+                    self.assertEqual(worker.exitcode, 0)
+            finally:
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join()
+            self.assertTrue(alias.is_symlink())
+            rows = moe._read_e2e_output(output, tuner.keys).set_index("token")
+            self.assertEqual(
+                rows["kernelName1"].to_dict(),
+                {32: "first", 256: "first", 512: "second"},
+            )
+
+    def test_concurrent_writers_with_reversed_config_files(self):
+        import fcntl
+        import multiprocessing
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([256])
+        tuner.keys = tuner.columns = list(shapes.columns)
+        wanted = set(shapes.itertuples(index=False, name=None))
+        context = multiprocessing.get_context("fork")
+        writing, release = context.Event(), context.Event()
+
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / name / "tuned.csv" for name in ("a", "b")]
+            for path in files:
+                path.parent.mkdir()
+                shapes.iloc[:0].to_csv(path, index=False)
+            configs = [
+                os.pathsep.join(map(str, order)) for order in (files, files[::-1])
+            ]
+            snapshots = []
+            for config in configs:
+                with tuner._e2e_serving_snapshot(config, wanted) as (_, snapshot, _):
+                    snapshots.append(snapshot)
+
+            def write(index):
+                tuner._save_e2e_winners(
+                    files[index],
+                    configs[index],
+                    shapes.assign(kernelName1=str(index)),
+                    snapshots[index],
+                )
+
+            def first():
+                replace = moe._write_csv_atomic
+
+                def wait_and_write(*args, **kwargs):
+                    writing.set()
+                    assert release.wait(10)
+                    replace(*args, **kwargs)
+
+                with mock.patch.object(moe, "_write_csv_atomic", wait_and_write):
+                    write(0)
+
+            def second():
+                assert writing.wait(10)
+                flock = fcntl.flock
+
+                def signal_contention(file, mode):
+                    try:
+                        flock(file, mode | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        release.set()
+                        flock(file, mode)
+
+                try:
+                    with mock.patch.object(fcntl, "flock", signal_contention):
+                        write(1)
+                finally:
+                    release.set()
+
+            workers = [context.Process(target=fn) for fn in (first, second)]
+            try:
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(20)
+                    self.assertEqual(worker.exitcode, 0)
+            finally:
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join()
+            self.assertEqual(
+                [len(moe._read_e2e_output(p, tuner.keys)) for p in files], [1, 0]
+            )
+
+    def test_concurrent_serving_fallback_and_overlay_changes(self):
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([131072, 32, 256])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = shapes.columns.tolist()
+        wanted = set(shapes.itertuples(index=False, name=None))
+        for fallback_file in ("output.csv", "overlay.csv"):
+            with (
+                self.subTest(fallback_file=fallback_file),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                output = Path(directory) / "output.csv"
+                overlay = Path(directory) / "overlay.csv"
+                config = os.pathsep.join(map(str, (output, overlay)))
+                fallback = Path(directory) / fallback_file
+                for source in (output, overlay):
+                    shapes.iloc[:0].assign(kernelName1="").to_csv(source, index=False)
+                row = _ptpc_shapes([32768]).assign(kernelName1="old")
+                row.to_csv(fallback, index=False)
+                with tuner._e2e_serving_snapshot(config, wanted) as (_, snapshot, _):
+                    self.assertEqual(
+                        snapshot[tuple(shapes.iloc[0])].incumbent[:2],
+                        (32768, {"kernelName1": "old"}),
+                    )
+                row.assign(kernelName1="new").to_csv(fallback, index=False)
+                # A second concurrent change introduces an exact, read-only key.
+                with overlay.open("a") as stream:
+                    shapes.iloc[[1]].assign(kernelName1="external").to_csv(
+                        stream, index=False, header=False
+                    )
+                tuner._save_e2e_winners(
+                    output, config, shapes.assign(kernelName1="winner"), snapshot
+                )
+                saved = moe._read_e2e_output(output, tuner.keys)
+                self.assertEqual(
+                    saved.loc[saved.kernelName1 == "winner", "token"].tolist(), [256]
+                )
+                self.assertEqual(
+                    moe._read_e2e_output(fallback, tuner.keys)
+                    .set_index("token")
+                    .at[32768, "kernelName1"],
+                    "new",
+                )
+
+    def test_new_default_model_file_claims_key_after_baseline(self):
+        import tempfile
+
+        import pandas as pd
+
+        from aiter.jit import core
+        from aiter.ops.flydsl import fused_moe_gfx942
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([32, 256])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = shapes
+        tuner.keys = list(shapes.columns)
+        schema = (
+            REPO_ROOT
+            / "aiter/configs/model_configs/dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv"
+        )
+        tuner.columns = pd.read_csv(schema, nrows=0).columns.drop("_tag").tolist()
+        with tempfile.TemporaryDirectory() as directory:
+            configs = Path(directory) / "aiter/configs"
+            output = configs / "tuned_fmoe.csv"
+            overlay = configs / "model_configs/new_model_tuned_fmoe.csv"
+            overlay.parent.mkdir(parents=True)
+            shapes.iloc[:0].assign(kernelName1="").to_csv(output, index=False)
+
+            def add_model_file(*args, **kwargs):
+                shapes.iloc[:1].assign(kernelName1="model").to_csv(overlay, index=False)
+                return [{"status": "ok", "e2e_us": 70}] * 2
+
+            with (
+                mock.patch.object(moe, "AITER_CONFIG_FMOE", str(output)),
+                mock.patch.object(core, "AITER_ROOT_DIR", directory),
+                mock.patch.dict(os.environ, AITER_CONFIG_FMOE=""),
+                mock.patch.object(
+                    fused_moe_gfx942, "get_tune_space", return_value=["32_128_128_True"]
+                ),
+                mock.patch.object(
+                    tuner,
+                    "_run_config_for_shapes",
+                    return_value=[{"status": "ok", "e2e_us": 100}] * 2,
+                ),
+                mock.patch.object(tuner, "run_config", side_effect=add_model_file),
+            ):
+                tuner.e2e_tune(SimpleNamespace(tune_file=str(output), select="latency"))
+            self.assertEqual(moe._read_csv(output)["token"].tolist(), [256])
+            self.assertEqual(moe._read_csv(overlay)["kernelName1"].tolist(), ["model"])
+
+    def test_removing_exact_larger_row_during_search_vetoes_smaller_winner(self):
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([32768, 131072, 256])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = list(shapes.columns)
+        wanted = set(shapes.itertuples(index=False, name=None))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tuned.csv"
+            rows = shapes.assign(kernelName1="original")
+            rows.to_csv(output, index=False)
+            with tuner._e2e_serving_snapshot(output, wanted) as (_, snapshot, _):
+                pass
+            smaller = rows.loc[rows.token != 131072]
+            smaller.to_csv(output, index=False)
+            tuner._save_e2e_winners(
+                output, output, smaller.assign(kernelName1="winner"), snapshot
+            )
+            saved = moe._read_csv(output).set_index("token").kernelName1.to_dict()
+            self.assertEqual(saved, {32768: "original", 256: "winner"})
+
+    def test_changed_smaller_tier_keeps_winner_measured_against_exact_row(self):
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([32768, 131072])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = shapes.columns.tolist()
+        key = tuple(shapes.iloc[1])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output.csv"
+            rows = shapes.assign(kernelName1=["smaller", "exact"])
+            rows.to_csv(output, index=False)
+            with tuner._e2e_serving_snapshot(output, {key}) as (_, snapshot, _):
+                self.assertEqual(
+                    snapshot[key].incumbent[:2], (131072, {"kernelName1": "exact"})
+                )
+            rows.loc[0, "kernelName1"] = "new-smaller"
+            rows.to_csv(output, index=False)
+            tuner._save_e2e_winners(
+                output, output, shapes.iloc[[1]].assign(kernelName1="winner"), snapshot
+            )
+            result = moe._read_e2e_output(output, tuner.keys).set_index("token")
+            self.assertEqual(
+                result.kernelName1.to_dict(), {32768: "new-smaller", 131072: "winner"}
+            )
+
+    def test_e2e_tune_skips_unknown_weight_and_writes_native_fp8_key(self):
+        import importlib
+        import tempfile
+
+        import pandas as pd
+        import torch
+
+        from aiter.moev2.dispatch import tuned
+        from aiter.moev2.problem import MoeProblem
+        from aiter.ops.flydsl import fused_moe_gfx942
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        dtype = torch.float8_e4m3fnuz
+        problem = MoeProblem.from_legacy_key(
+            512,
+            5120,
+            576,
+            385,
+            7,
+            torch.bfloat16,
+            dtype,
+            dtype,
+            moe.QuantType.per_Token,
+            True,
+            moe.ActivationType.Silu,
+            False,
+            0,
+            0,
+            arch="gfx942",
+            cu_num=80,
+        )
+        valid = dict(zip(tuned.index_columns(False), problem.log_keys(), strict=True))
+        valid["act_type"] = str(moe.ActivationType.Silu)
+        alias = dict(valid, q_dtype_w="dtypes.fp8", q_dtype_a="dtypes.fp8")
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = tuned.index_columns(False)
+        table = (
+            REPO_ROOT
+            / "aiter/configs/model_configs/dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv"
+        )
+        tuner.columns = pd.read_csv(table, nrows=0).columns.drop("_tag").tolist()
+        config = "32_128_128_True"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(moe.dtypes, "fp8", torch.float8_e4m3fnuz),
+            mock.patch.object(
+                tuner,
+                "_run_config_for_shapes",
+                return_value=[{"status": "ok", "e2e_us": 120.0}],
+            ) as baseline,
+            mock.patch.object(
+                fused_moe_gfx942, "get_tune_space", return_value=[config]
+            ),
+            mock.patch.object(tuner, "run_config") as candidate,
+        ):
+            output = Path(directory) / "tuned.csv"
+            legacy = dict(alias, _tag="", kernelName1="legacy", us=122.0)
+            bare = dict(legacy, q_dtype_a="fp8", q_dtype_w="fp8", us=121.0)
+            native = dict(valid, _tag="", kernelName1="old-native", us=120.0)
+            tagged = dict(native, gfx="0", _tag="0", kernelName1="tagged")
+            old_arch = dict(native, gfx="0", kernelName1="legacy-arch")
+            duplicate = dict(native, us=180.0)
+            other = dict(legacy, gfx="gfx950", kernelName1="other-arch")
+            unknown = dict(legacy, q_dtype_w="unknown.weight_type")
+            single = dict(native, use_g1u1=False)
+            pd.DataFrame(
+                [
+                    unknown,
+                    single,
+                    legacy,
+                    bare,
+                    native,
+                    duplicate,
+                    old_arch,
+                    tagged,
+                    other,
+                ],
+                columns=tuner.columns + ["_tag"],
+            ).to_csv(output, index=False)
+            args = SimpleNamespace(
+                all=True, untune_file=str(output), tune_file=str(output)
+            )
+            with (
+                mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                mock.patch.object(tuner, "get_cu_num", return_value=80),
+            ):
+                tuner.pre_process(args)
+            rows = tuner.untunedf
+            self.assertTrue(rows[tuner.keys].duplicated().any())
+            self.assertFalse(rows["q_dtype_a"].isin(["fp8", "dtypes.fp8"]).any())
+
+            def measure(*args, **kwargs):
+                self.assertEqual(tuner.untunedf.to_dict("records"), [valid])
+                return [{"status": "ok", "e2e_us": 100.0}]
+
+            def time_baseline(args, frame, config_file):
+                self.assertEqual(frame.to_dict("records"), [valid])
+                source = moe._read_csv(config_file)
+                kept = source.loc[
+                    (source["kernelName1"] == "old-native") & source["use_g1u1"], "us"
+                ]
+                self.assertEqual(kept.tolist(), [120.0])
+                return [{"status": "ok", "e2e_us": 120.0}]
+
+            baseline.side_effect = time_baseline
+            candidate.side_effect = measure
+            before = output.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Cannot load serving config"):
+                tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+            baseline.assert_not_called()
+            candidate.assert_not_called()
+            self.assertEqual(output.read_bytes(), before)
+            fixed = pd.read_csv(output, dtype={"_tag": str})
+            fixed.loc[fixed.us != duplicate["us"]].to_csv(output, index=False)
+            before = output.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Equivalent MoE shape keys"):
+                tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+            baseline.assert_not_called()
+            candidate.assert_not_called()
+            self.assertEqual(output.read_bytes(), before)
+            fixed.loc[
+                (fixed.us != duplicate["us"]) & (fixed.kernelName1 != "legacy-arch")
+            ].to_csv(output, index=False)
+            tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+            baseline.assert_called_once()
+            candidate.assert_called_once()
+            self.assertIs(tuner.untunedf, rows)
+            tables = tuned.read_table(str(output), tuner.keys, False)
+            written = pd.read_csv(output, dtype={"_tag": str})
+            self.assertEqual(len(written), 5)
+            preserved = written[written["kernelName1"].isin(["tagged", "other-arch"])]
+            self.assertEqual(set(preserved["kernelName1"]), {"tagged", "other-arch"})
+            tagged_table = tuned.read_table(str(output), tuner.keys, False, tag="0")
+            self.assertEqual(
+                tuned.lookup(problem, tagged_table)["kernelName1"], "tagged"
+            )
+            self.assertEqual(
+                preserved.set_index("kernelName1").loc["other-arch", "q_dtype_a"],
+                "dtypes.fp8",
+            )
+            canonical = written[
+                written["_tag"].isna() & written["kernelName1"].str.startswith("impl__")
+            ]
+            self.assertEqual(len(canonical), 1)
+            self.assertEqual(canonical.iloc[0]["q_dtype_a"], str(dtype))
+            tuner.untunedf = pd.DataFrame([valid])
+            tuner.tunedf = written[written["_tag"].isna()]
+            self.assertEqual(tuner._already_tuned_mask(tuner.keys).tolist(), [True])
+            winner = tuned.lookup(problem, tables)
+            self.assertEqual(winner["kernelName1"], f"impl__flydsl_gfx942__{config}")
+
+            # A slower but correct candidate may replace a repeatably incorrect
+            # winner, or introduce a default when only a fallback tag exists.
+            for source_row, tag, status in (
+                (native, "", "mismatch:err_ratio=1"),
+                (
+                    native,
+                    "",
+                    "error:output is all zeros (kernel produced no output); details",
+                ),
+                (native, "", "mismatch:nonfinite output; details"),
+                (native, "flydsl_fallback", "ok"),
+                (legacy, "", "ok"),
+                (bare, "", "ok"),
+            ):
+                with self.subTest(
+                    tag=tag, dtype=source_row["q_dtype_a"], status=status
+                ):
+                    pd.DataFrame(
+                        [dict(source_row, _tag=tag)], columns=tuner.columns + ["_tag"]
+                    ).to_csv(output, index=False)
+                    if tag == "flydsl_fallback" or source_row is not native:
+                        original = tuned.read_table(str(output), tuner.keys, False)
+                        self.assertIsNone(tuned.lookup(problem, original))
+                        shape_file = output.with_name("untuned.csv")
+                        pd.DataFrame([valid]).to_csv(shape_file, index=False)
+                        args = SimpleNamespace(
+                            all=False,
+                            last=False,
+                            e2e_tune=True,
+                            untune_file=str(shape_file),
+                            tune_file=str(output),
+                        )
+                        tuner.name = "tuned_fmoe"
+                        tuner.swiglu_limit_tag = ""
+                        with (
+                            mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                            mock.patch.object(tuner, "get_cu_num", return_value=80),
+                        ):
+                            tuner.pre_process(args)
+                        self.assertEqual(tuner.untunedf.to_dict("records"), [valid])
+                    else:
+                        tuner.untunedf = pd.DataFrame([valid])
+                    baseline.side_effect = None
+                    baseline.return_value = [
+                        {"status": status, "e2e_us": 120.0 if status == "ok" else 30.0}
+                    ]
+                    tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+                    tables = tuned.read_table(str(output), tuner.keys, False)
+                    if tag:
+                        tagged = tuned.read_table(
+                            str(output), tuner.keys, False, tag=tag
+                        )
+                        self.assertEqual(
+                            tuned.lookup(problem, tagged)["kernelName1"], "old-native"
+                        )
+                    self.assertEqual(
+                        tuned.lookup(problem, tables)["kernelName1"],
+                        f"impl__flydsl_gfx942__{config}",
+                    )
+
+            # A legacy literal M=384 row cannot serve a 384-token call: public
+            # dispatch keys that call at 512. Exercise preprocessing and install
+            # with both an unusable legacy table and an empty existing file.
+            for empty in (False, True):
+                with self.subTest(empty=empty):
+                    raw = dict(valid, token=384.0, dtype="dtypes.bf16")
+                    if empty:
+                        output.write_text("")
+                    else:
+                        pd.DataFrame([dict(native, token=384)]).to_csv(
+                            output, index=False
+                        )
+                    shape_file = output.with_name("untuned.csv")
+                    pd.DataFrame([raw]).to_csv(shape_file, index=False)
+                    args = SimpleNamespace(
+                        all=False,
+                        last=False,
+                        e2e_tune=True,
+                        untune_file=str(shape_file),
+                        tune_file=str(output),
+                    )
+                    tuner.name = "tuned_fmoe"
+                    tuner.swiglu_limit_tag = ""
+                    with (
+                        mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                        mock.patch.object(tuner, "get_cu_num", return_value=80),
+                    ):
+                        tuner.pre_process(args)
+                    self.assertEqual(tuner.untunedf.to_dict("records"), [raw])
+                    seen = []
+
+                    def between_tiers(args, seen=seen, **kwargs):
+                        seen.extend(tuner.untunedf["token"])
+                        return [
+                            {"status": "ok", "e2e_us": float(t)}
+                            for t in tuner.untunedf["token"]
+                        ]
+
+                    candidate.side_effect = between_tiers
+
+                    def measure_heuristic(args, frame, config_file):
+                        primary, _ = tuned.read_table(config_file, tuner.keys, False)
+                        self.assertNotIn(tuple(valid[k] for k in tuner.keys), primary)
+                        return [{"status": "ok", "e2e_us": 600.0} for _ in frame.index]
+
+                    baseline.side_effect = measure_heuristic
+                    tuner.e2e_tune(args)
+                    self.assertEqual(sorted(seen), [384, 512])
+                    from aiter.moev2.shapes import get_padded_M
+
+                    self.assertEqual(problem.shape.m, get_padded_M(384))
+                    winner = tuned.lookup(
+                        problem, tuned.read_table(str(output), tuner.keys, False)
+                    )
+                    self.assertEqual(
+                        winner["kernelName1"], f"impl__flydsl_gfx942__{config}"
+                    )
+                    self.assertEqual(winner["us"], 512.0)
+                    runtime = importlib.import_module("aiter.fused_moe")
+                    tables = tuned.read_table(str(output), tuner.keys, False)
+                    with (
+                        mock.patch.object(runtime, "cfg_2stages", tables),
+                        mock.patch.object(
+                            runtime, "get_gfx_runtime", return_value="gfx942"
+                        ),
+                        mock.patch.object(runtime, "get_cu_num", return_value=80),
+                    ):
+                        runtime.get_2stage_cfgs.cache_clear()
+                        self.addCleanup(runtime.get_2stage_cfgs.cache_clear)
+                        selected = runtime.get_2stage_cfgs(
+                            get_padded_M(384),
+                            5120,
+                            576,
+                            385,
+                            7,
+                            torch.bfloat16,
+                            dtype,
+                            dtype,
+                            moe.QuantType.per_Token,
+                            True,
+                            moe.ActivationType.Silu,
+                            False,
+                            0,
+                            0,
+                            swiglu_limit=10.0,
+                            opus_weights_shuffled=True,
+                            input_dtype=torch.bfloat16,
+                        )
+                        self.assertEqual(
+                            selected.full_impl.config.split(":")[0], config
+                        )
+                    # A failing larger width prevents installing the same config
+                    # for this bucket, even if the requested width improves.
+                    output.write_text("")
+                    tuner.untunedf = pd.DataFrame([raw, valid])
+                    candidate.side_effect = lambda *a, **kw: [
+                        {
+                            "status": "ok" if t == 384 else "error:launch",
+                            "e2e_us": 100.0,
+                        }
+                        for t in tuner.untunedf["token"]
+                    ]
+                    tuner.e2e_tune(args)
+                    self.assertTrue(pd.read_csv(output).empty)
+
+                    # The default serving heuristic took 600 us with the
+                    # readable header. A 700 us candidate must leave it active.
+                    candidate.side_effect = lambda *a, **kw: [
+                        {"status": "ok", "e2e_us": 700.0} for _ in tuner.untunedf.index
+                    ]
+                    tuner.e2e_tune(args)
+                    self.assertTrue(pd.read_csv(output).empty)
+
+    def test_e2e_tuning_preserves_secondary_file_and_uses_tier_fallback(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.moev2.dispatch import tuned
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([384.0, 131072.0])
+        tuner.keys = shapes.columns.tolist()
+        tuner.columns = tuner.keys + ["kernelName1", "us"]
+        tuner.name = "fmoe_test_overlay"
+        tuner.swiglu_limit_tag = ""
+        failed = {"status": "error:launch", "e2e_us": -1}
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = (Path(directory) / n for n in ("output.csv", "overlay.csv"))
+            _ptpc_shapes([]).reindex(columns=tuner.columns).to_csv(first, index=False)
+            _ptpc_shapes([512, 32768]).assign(kernelName1="stored", us=5).to_csv(
+                second, index=False
+            )
+            config = os.pathsep.join(map(str, (first, second)))
+            source = first.with_name("shapes.csv")
+            shapes.to_csv(source, index=False)
+            args = SimpleNamespace(
+                tune_file=config,
+                untune_file=str(source),
+                e2e_tune=True,
+                all=True,
+                last=False,
+                verbose=False,
+            )
+
+            def preprocess():
+                with (
+                    mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                    mock.patch.object(tuner, "get_cu_num", return_value=80),
+                ):
+                    tuner.pre_process(args)
+
+            preprocess()
+            before = [p.read_bytes() for p in (first, second)]
+            merged = AITER_CONFIGS.update_config_files(
+                config, "tuned_fmoe", "AITER_CONFIG_FMOE"
+            )
+            tables = tuned.read_table(merged, tuner.keys, False)
+            for (_, row), tier in zip(
+                moe._gfx942_serving_shapes(shapes).iterrows(), (512, 32768), strict=True
+            ):
+                winner, selected_tier = tuned.lookup_table_key(tuple(row), tables)
+                self.assertEqual(
+                    (winner["kernelName1"], selected_tier), ("stored", tier)
+                )
+            with (
+                mock.patch.object(
+                    tuner, "_run_config_for_shapes", return_value=[failed]
+                ) as measure,
+                mock.patch.object(tuner, "run_config") as candidate,
+            ):
+                with mock.patch("builtins.print") as report:
+                    tuner.e2e_tune(args)
+                messages = "\n".join(str(c.args[0]) for c in report.call_args_list)
+                self.assertIn("Skipping serving bucket 131072, token 131072", messages)
+                self.assertIn("error:launch", messages)
+                self.assertIn("No candidate timings collected", messages)
+                self.assertNotIn("No improvements found", messages)
+            for call_args, kwargs in measure.call_args_list:
+                self.assertEqual(call_args[1]["token"].tolist(), [131072])
+                self.assertEqual(len(kwargs["config_file"].split(os.pathsep)), 1)
+                self.assertNotEqual(kwargs["config_file"], config)
+            self.assertEqual(measure.call_count, 2)
+            candidate.assert_not_called()
+            self.assertEqual([p.read_bytes() for p in (first, second)], before)
+            with self.assertRaisesRegex(ValueError, "latency only"):
+                tuner.e2e_tune(SimpleNamespace(tune_file=config, select="power"))
+
+            first.write_text("")
+            preprocess()
+            with mock.patch.object(
+                tuner, "_run_config_for_shapes", return_value=[failed]
+            ) as measure:
+                tuner.e2e_tune(args)
+            self.assertEqual(measure.call_count, 2)
+            self.assertEqual(first.read_bytes(), before[0])
+            served = AITER_CONFIGS.update_config_files(
+                config, "tuned_fmoe", "AITER_CONFIG_FMOE"
+            )
+            tables = tuned.read_table(served, tuner.keys, False)
+            for _, row in moe._gfx942_serving_shapes(shapes).iterrows():
+                winner, _ = tuned.lookup_table_key(tuple(row), tables)
+                self.assertEqual(winner["kernelName1"], "stored")
+            self.assertEqual(second.read_bytes(), before[1])
+
+    def test_smaller_winner_must_improve_larger_requested_fallback(self):
+        import tempfile
+
+        import pandas as pd
+
+        from aiter.moev2.dispatch import tuned
+        from aiter.ops.flydsl import fused_moe_gfx942
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([32768, 131072])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = shapes
+        tuner.keys = list(shapes.columns)
+        schema = (
+            REPO_ROOT
+            / "aiter/configs/model_configs/dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv"
+        )
+        tuner.columns = pd.read_csv(schema, nrows=0).columns.drop("_tag").tolist()
+        config = "32_128_128_True"
+        for larger_exact, larger_us, smaller_wins in (
+            (False, 140, False),
+            (True, 140, True),
+            (False, 80, True),
+        ):
+            with (
+                self.subTest(exact=larger_exact, larger_us=larger_us),
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch.object(
+                    fused_moe_gfx942, "get_tune_space", return_value=[config]
+                ),
+                mock.patch.object(
+                    tuner,
+                    "_run_config_for_shapes",
+                    return_value=[{"status": "ok", "e2e_us": 100}] * 2,
+                ),
+                mock.patch.object(
+                    tuner,
+                    "run_config",
+                    return_value=[
+                        {"status": "ok", "e2e_us": 70},
+                        {"status": "ok", "e2e_us": larger_us},
+                    ],
+                ),
+            ):
+                output = Path(directory) / "tuned.csv"
+                existing = shapes if larger_exact else shapes.iloc[:1]
+                existing.assign(kernelName1="incumbent", us=100).to_csv(
+                    output, index=False
+                )
+                before = output.read_bytes()
+                tuner.e2e_tune(SimpleNamespace(tune_file=str(output), select="latency"))
+                tables = tuned.read_table(str(output), tuner.keys, False, share=False)
+                winners = [
+                    tuned.lookup_table_key(key, tables)[0]["kernelName1"]
+                    for key in shapes.itertuples(index=False, name=None)
+                ]
+                new = f"impl__flydsl_gfx942__{config}"
+                self.assertEqual(
+                    winners,
+                    [
+                        new if smaller_wins else "incumbent",
+                        new if larger_us < 100 else "incumbent",
+                    ],
+                )
+                if not smaller_wins:
+                    self.assertEqual(output.read_bytes(), before)
+
+    def test_default_e2e_tune_preserves_shipped_ptpc_bucket(self):
+        import tempfile
+
+        from aiter.jit.core import model_config_files
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shipped = "dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv"
+        self.assertIn(shipped, [Path(p).name for p in model_config_files("tuned_fmoe")])
+        shapes = _ptpc_shapes([32])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = shapes
+        tuner.keys = tuner.columns = shapes.columns.tolist()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "aiter/configs/tuned_fmoe.csv"
+            output.parent.mkdir(parents=True)
+            shapes.iloc[:0].to_csv(output, index=False)
+            before = output.read_bytes()
+            args = SimpleNamespace(tune_file=str(output), select="latency")
+            with (
+                mock.patch.object(moe, "AITER_CONFIG_FMOE", str(output)),
+                mock.patch.dict(os.environ, AITER_CONFIG_FMOE=""),
+                mock.patch.object(tuner, "_run_config_for_shapes") as baseline,
+                mock.patch.object(tuner, "run_config") as candidate,
+            ):
+                tuner.e2e_tune(args)
+            baseline.assert_not_called()
+            candidate.assert_not_called()
+            self.assertEqual(output.read_bytes(), before)
+
+    def test_e2e_baseline_duplicate_repair_only_touches_private_sources(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.moev2.dispatch import tuned
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([384])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = shapes.columns.tolist()
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "output.csv"
+            second = Path(directory) / "overlay.csv"
+            shapes.iloc[:0].to_csv(first, index=False)
+            _ptpc_shapes([32, 32]).assign(us=[90, 80]).to_csv(second, index=False)
+            before = second.read_bytes()
+
+            def measure(args, frame, config_file):
+                merged = Path(config_file)
+                self.assertNotIn(merged, (first, second))
+                self.assertNotEqual(merged.parent.name, "aiter_configs")
+                primary, _ = tuned.read_table(str(merged), tuner.keys, False)
+                self.assertEqual(len(primary), 1)
+                # Interleave a different real serving merge before reading the
+                # measured table again, as another tuner on the node could.
+                other = first.with_name("competing.csv")
+                _ptpc_shapes([256]).assign(us=12).to_csv(other, index=False)
+                competing = AITER_CONFIGS.update_config_files(
+                    os.pathsep.join(map(str, (first, other))),
+                    "tuned_fmoe",
+                    "AITER_CONFIG_FMOE",
+                )
+                self.assertNotEqual(str(merged), competing)
+                self.assertEqual(moe._read_csv(merged)["token"].tolist(), [32])
+                return [{"status": "ok", "e2e_us": 80.0}]
+
+            with mock.patch.object(
+                tuner, "_run_config_for_shapes", side_effect=measure
+            ) as run:
+                config = os.pathsep.join(map(str, (first, second)))
+                output_before = first.read_bytes()
+                with (
+                    self.assertRaisesRegex(
+                        ValueError, "Cannot load serving config"
+                    ) as caught,
+                    tuner._e2e_serving_snapshot(config, set()),
+                ):
+                    self.fail("invalid snapshot")
+                self.assertIn(str(second), str(caught.exception))
+                run.assert_not_called()
+                self.assertEqual(first.read_bytes(), output_before)
+                self.assertEqual(second.read_bytes(), before)
+                _ptpc_shapes([32]).assign(us=80).to_csv(second, index=False)
+                before = second.read_bytes()
+                with tuner._e2e_serving_snapshot(config, set()) as (merged, _, _):
+                    result = tuner._gfx942_e2e_baselines(None, shapes, merged)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(result[0]["e2e_us"], 80.0)
+            self.assertEqual(second.read_bytes(), before)
+
+    def test_e2e_baseline_measures_active_stage2_fallback_and_preserves_ownership(self):
+        import tempfile
+
+        import pandas as pd
+        import torch
+
+        import aiter.fused_moe as fmoe
+        from aiter.moev2.dispatch.resolver import select_row
+        from aiter.moev2.problem import MoeProblem
+        from aiter.ops.flydsl import fused_moe_gfx942 as fly
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([32768, 131072])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = shapes
+        tuner.keys = list(shapes.columns)
+        schema = (
+            REPO_ROOT
+            / "aiter/configs/model_configs/dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv"
+        )
+        tuner.columns = pd.read_csv(schema, nrows=0).columns.drop("_tag").tolist()
+        problem = MoeProblem.from_legacy_key(
+            131072,
+            5120,
+            576,
+            385,
+            7,
+            torch.bfloat16,
+            torch.float8_e4m3fnuz,
+            torch.float8_e4m3fnuz,
+            moe.QuantType.per_Token,
+            True,
+            moe.ActivationType.Silu,
+            False,
+            0,
+            0,
+            arch="gfx942",
+            cu_num=80,
+        )
+        for candidate_us, change_override, saved in [
+            (80, False, False),
+            (40, False, True),
+            (40, True, False),
+        ]:
+            with (
+                self.subTest(us=candidate_us, changed=change_override),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                output, override = (
+                    Path(directory) / n for n in ("main.csv", "stage2.csv")
+                )
+                first = shapes.iloc[:1]
+                first.assign(kernelName1="default", us=100).to_csv(output, index=False)
+                first.assign(kernelName1="override", us=60).to_csv(
+                    override, index=False
+                )
+                before = output.read_bytes()
+                measured = []
+
+                def measure(
+                    args,
+                    target_fused_moe=None,
+                    *,
+                    measured=measured,
+                    change_override=change_override,
+                    first=first,
+                    override=override,
+                    candidate_us=candidate_us,
+                    **kwargs,
+                ):
+                    measured.append(tuner.untunedf.token.tolist())
+                    if target_fused_moe is None:
+                        row = select_row(problem, [])
+                        latency = row["us"]
+                    else:
+                        if change_override:
+                            first.assign(kernelName1="new", us=20).to_csv(
+                                override, index=False
+                            )
+                        latency = candidate_us
+                    return [{"status": "ok", "e2e_us": latency}] * len(tuner.untunedf)
+
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        AITER_FLYDSL_STAGE2_FP8="1",
+                        AITER_CONFIG_FMOE_STAGE2_FP8=str(override),
+                        AITER_MXFP4_TUNE_SWIGLU_LIMIT="",
+                    ),
+                    mock.patch.object(
+                        fly, "get_tune_space", return_value=["32_128_128_True"]
+                    ),
+                    mock.patch.object(tuner, "run_config", side_effect=measure),
+                ):
+                    tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+                    self.assertIsNone(fmoe.cfg_2stages_stage2_fp8)
+                self.assertEqual(measured, [[131072], [131072]])
+                if saved:
+                    self.assertEqual(
+                        pd.read_csv(output).token.tolist(), [32768, 131072]
+                    )
+                else:
+                    self.assertEqual(output.read_bytes(), before)
+
+    def test_e2e_restores_active_serving_table_after_timing(self):
+        import tempfile
+
+        import aiter.fused_moe as fmoe
+        from aiter.jit.core import AITER_CONFIGS
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([384])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = shapes
+        tuner.keys = tuner.columns = shapes.columns.tolist()
+        with tempfile.TemporaryDirectory() as directory:
+            active, target = (
+                Path(directory) / n for n in ("serving.csv", "output.csv")
+            )
+            shapes.to_csv(active, index=False)
+            shapes.iloc[:0].to_csv(target, index=False)
+
+            def measure(args):
+                snapshot = Path(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE)
+                self.assertTrue(snapshot.exists())
+                self.assertNotIn(snapshot, (target, active))
+                self.assertEqual(fmoe.cfg_2stages_stage2_fp8, ({}, {}))
+                return [{"status": "ok", "e2e_us": 10}]
+
+            with (
+                mock.patch.dict(os.environ, AITER_CONFIG_FMOE=str(active)),
+                mock.patch.object(tuner, "run_config", side_effect=measure),
+            ):
+                AITER_CONFIGS.get_config_file.cache_clear()
+                try:
+                    with tuner._e2e_serving_snapshot(target, set()) as (merged, _, _):
+                        tuner._gfx942_e2e_baselines(
+                            SimpleNamespace(tune_file=str(target)), shapes, merged
+                        )
+                    self.assertEqual(Path(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE), active)
+                    self.assertIsNone(fmoe.cfg_2stages_stage2_fp8)
+                finally:
+                    AITER_CONFIGS.get_config_file.cache_clear()
+
+    def test_invalid_moe_reference_is_inconclusive(self):
+        import torch
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        finite = torch.tensor([1.0])
+        for value in (float("inf"), float("-inf"), float("nan")):
+            invalid = torch.tensor([value])
+            with self.subTest(value=value):
+                self.assertEqual(
+                    moe._invalid_output_status(invalid, finite),
+                    "mismatch:nonfinite output",
+                )
+                self.assertEqual(
+                    moe._invalid_output_status(finite, invalid),
+                    "error:nonfinite reference",
+                )
+                self.assertEqual(
+                    moe._invalid_output_status(invalid, invalid),
+                    "error:nonfinite reference",
+                )
+        for empty in (torch.zeros_like(finite), finite[:0]):
+            self.assertEqual(
+                moe._invalid_output_status(empty, empty),
+                "error:reference is all zeros or empty",
+            )
+        self.assertIsNone(moe._invalid_output_status(finite, finite))
+        self.assertEqual(
+            moe._invalid_output_status(torch.zeros_like(finite), finite),
+            moe._ZERO_OUTPUT_ERROR,
+        )
+
+    def test_numeric_arch_placeholders_in_tuner_and_serving(self):
+        import pandas as pd
+
+        from aiter.moev2.dispatch.tuned import ensure_gfx_column
+        from csrc.ck_gemm_moe_2stages_codegen.gemm_moe_tune import FmoeTuner
+
+        tuner = FmoeTuner.__new__(FmoeTuner)
+        tuner.keys = ["gfx", "cu_num"]
+        numeric = pd.DataFrame({"gfx": [0, None], "cu_num": [80, 304]})
+        for normalize in (ensure_gfx_column, tuner._normalize_tuned_identity):
+            self.assertEqual(normalize(numeric)["gfx"].tolist(), ["gfx942", "gfx942"])
+        self.assertEqual(numeric["gfx"].iloc[0], 0)
+
+    def test_failed_baseline_retry_keeps_existing_selection(self):
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([32, 64, 128, 256], index=[2, 4, 6, 8])
+        tuner.keys = shapes.columns.tolist()
+        failed = {"status": "error", "e2e_us": -1}
+        good = {"status": "ok", "e2e_us": 90.0}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tuned.csv"
+            shapes.iloc[:2].to_csv(output, index=False)
+            with mock.patch.object(
+                tuner,
+                "_run_config_for_shapes",
+                side_effect=[[good, failed, failed, failed], [failed, good, failed]],
+            ) as measure:
+                result = tuner._gfx942_e2e_baselines(None, shapes, output)
+            self.assertEqual(result, {2: good, 6: good})
+            self.assertEqual(
+                measure.call_args.args[1]["token"].tolist(), [64, 128, 256]
+            )
+
+    def test_failed_baselines_retry_mismatches_and_fallback_only_rows(self):
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([32, 64, 128, 256, 512, 1024])
+        tuner.keys = shapes.columns.tolist()
+        mismatch = {"status": "mismatch:catastrophic err_ratio=1", "e2e_us": 37.0}
+        error = {"status": "error:launch", "e2e_us": -1}
+        bad_reference = {"status": "error:nonfinite reference", "e2e_us": 37.0}
+        bad_output = {"status": "mismatch:nonfinite output", "e2e_us": 37.0}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tuned.csv"
+            shapes.assign(_tag=["", "flydsl_fallback", "", "0", "", ""]).to_csv(
+                output, index=False
+            )
+            with mock.patch.object(
+                tuner,
+                "_run_config_for_shapes",
+                side_effect=[
+                    [mismatch, error, error, mismatch, bad_reference, bad_output],
+                    [mismatch, error, mismatch, error, bad_reference, bad_reference],
+                ],
+            ):
+                result = tuner._gfx942_e2e_baselines(None, shapes, output)
+            self.assertEqual(result, {0: mismatch})
+
+    def test_grouped_retune_cu_only_shapes_use_current_arch(self):
+        import tempfile
+
+        import pandas as pd
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.GroupedFmoeTuner.__new__(moe.GroupedFmoeTuner)
+        tuner.keys = ["gfx", "cu_num", "token"]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "untuned.csv"
+            output = Path(directory) / "tuned.csv"
+            pd.DataFrame({"cu_num": [256, 80], "token": [32, 64]}).to_csv(
+                source, index=False
+            )
+            args = SimpleNamespace(
+                all=True, untune_file=str(source), tune_file=str(output), verbose=False
+            )
+            with (
+                mock.patch.object(tuner, "get_gfx", return_value="gfx1250"),
+                mock.patch.object(tuner, "get_cu_num", return_value=256),
+                mock.patch.object(
+                    tuner,
+                    "get_tuned_gemm_list",
+                    return_value=pd.DataFrame(columns=tuner.keys),
+                ),
+            ):
+                for table in (source, output):
+                    args.tune_file = str(table)
+                    with self.subTest(table=table.name):
+                        tuner.pre_process(args)
+                        self.assertEqual(
+                            tuner.untunedf.to_dict("records"),
+                            [{"gfx": "gfx1250", "cu_num": 256, "token": 32}],
+                        )
+
+                stored = pd.DataFrame(
+                    {"gfx": ["0", "gfx950"], "cu_num": [256, 256], "token": [32, 64]}
+                )
+                stored.to_csv(source, index=False)
+                args.tune_file = str(source)
+                tuner.pre_process(args)
+                self.assertEqual(tuner.untunedf["token"].tolist(), [32])
+                self.assertEqual(tuner.tunedf["gfx"].tolist(), ["gfx950"])
 
 
 class TestMxfp4ActivationPrecision(unittest.TestCase):

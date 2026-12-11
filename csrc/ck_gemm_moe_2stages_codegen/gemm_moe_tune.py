@@ -7,11 +7,13 @@ import hashlib
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 from argparse import ArgumentTypeError
+from collections import ChainMap, defaultdict
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from multiprocessing.connection import wait as wait_for_connections
@@ -68,6 +70,7 @@ from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
+    _flydsl_stage2_fp8_enabled,
     get_flydsl_activation_name,
     resolve_swiglu_limit,
 )
@@ -114,7 +117,7 @@ from aiter.ops.shuffle import (
     shuffle_weight_a16w4,
 )
 from aiter.utility import fp4_utils
-from aiter.utility.base_tuner import TunerCommon
+from aiter.utility.base_tuner import TunerCommon, _read_csv, _write_csv_atomic
 from aiter.utility.dtypes import str2ActivationType, str2Dtype
 from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent, moe_mxfp4_sort
 from aiter.utility.mp_tuner import (
@@ -453,6 +456,8 @@ def _parse_tuning_type(value):
     try:
         if namespace == "torch" and separator:
             parsed = getattr(torch, name)
+        elif namespace == "dtypes" and separator:
+            parsed = getattr(dtypes, name)
         elif namespace == "ActivationType" and separator:
             parsed = str2ActivationType(name)
         elif (namespace == "QuantType" and separator) or not separator:
@@ -465,6 +470,191 @@ def _parse_tuning_type(value):
     if not isinstance(parsed, (torch.dtype, ActivationType, QuantType)):
         raise ValueError(f"unsupported tuning type: {value!r}")  # noqa: TRY004
     return parsed
+
+
+@dataclass
+class _E2EServingBucket:
+    incumbent: tuple
+    dependents: frozenset
+
+
+def _e2e_candidate_dependents(tables, requested):
+    """Requested keys that could dispatch to a newly written untagged FlyDSL row."""
+    from aiter.moev2.dispatch.tuned import activation_disabled_key, lookup_table_key
+
+    families = defaultdict(list)
+    for key in requested:
+        # Matching exact or fallback rows can only vary the token tier and activation.
+        families[key[:2] + key[3:7] + key[8:]].append(key)
+    marker = object()
+    affected = {}
+    for family in families.values():
+        for key in family:
+            # A default FlyDSL row can also supply the activation-agnostic lookup.
+            # Give it precedence there in case it sorts before another activation.
+            trial = (
+                ChainMap({key: marker}, tables[0]),
+                ChainMap({activation_disabled_key(key): marker}, tables[1]),
+            )
+            affected[key] = frozenset(
+                other for other in family if lookup_table_key(other, trial)[0] is marker
+            )
+    return affected
+
+
+def _e2e_config_files(tune_file):
+    """Resolve explicit sources or discover the model overlays serving uses now."""
+    config_files = os.fspath(tune_file)
+    if os.path.realpath(config_files) == os.path.realpath(AITER_CONFIG_FMOE) and not (
+        os.getenv("AITER_CONFIG_FMOE", "").strip()
+    ):
+        from aiter.jit.core import model_config_files
+
+        return os.pathsep.join([config_files, *model_config_files("tuned_fmoe")])
+    return config_files
+
+
+def _e2e_stage2_files():
+    from aiter.jit.core import AITER_CONFIG_FMOE_STAGE2_FP8, model_config_files
+
+    if not _flydsl_stage2_fp8_enabled():
+        return ""
+    explicit = os.environ.get("AITER_CONFIG_FMOE_STAGE2_FP8", "").strip()
+    return explicit or os.pathsep.join(
+        [AITER_CONFIG_FMOE_STAGE2_FP8, *model_config_files("tuned_stage2_fp8_fmoe")]
+    )
+
+
+def _gfx942_hidden_dtype(value):
+    try:
+        dtype = _parse_tuning_type(value)
+    except ValueError:
+        return value
+    return str(dtype) if isinstance(dtype, torch.dtype) else value
+
+
+def _gfx942_token_counts(values):
+    tokens = pd.to_numeric(values, errors="raise")
+    if not ((tokens > 0) & (tokens % 1 == 0)).all():
+        raise ValueError("E2E tuning requires positive integral token counts")
+    return tokens.astype("int64")
+
+
+def _gfx942_serving_shapes(shapes):
+    from aiter.moev2.shapes import get_padded_M
+
+    return shapes.assign(
+        token=_gfx942_token_counts(shapes["token"]).map(get_padded_M),
+        dtype=shapes["dtype"].map(_gfx942_hidden_dtype),
+    )
+
+
+def _read_e2e_output(path, keys):
+    try:
+        return _read_csv(path)
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        return pd.DataFrame(columns=keys)
+
+
+def _load_e2e_routes(path, shapes):
+    """Validate one recorded (ids, weights) pair for each physical routing shape."""
+    captures = torch.load(path, map_location="cpu", weights_only=True)
+    routes = {}
+    for key in shapes[["token", "expert", "topk"]].itertuples(index=False, name=None):
+        if key in routes:
+            continue
+        if not isinstance(captures, dict) or key not in captures:
+            raise ValueError(
+                f"Missing captured E2E routes for (token, expert, topk)={key}"
+            )
+        capture = captures[key]
+        if not isinstance(capture, (tuple, list)) or len(capture) not in (2, 3):
+            raise ValueError(f"Expected (IDs, weights[, live token count]) for {key}")
+        ids, weights = capture[:2]
+        live = capture[2] if len(capture) == 3 else None
+        token, expert, topk = key
+        if not (
+            isinstance(ids, torch.Tensor)
+            and ids.dtype == torch.int32
+            and ids.shape == (token, topk)
+            and isinstance(weights, torch.Tensor)
+            and weights.dtype == torch.float32
+            and weights.shape == ids.shape
+        ):
+            raise ValueError(
+                f"Expected int32 IDs and float32 weights of shape {(token, topk)} for {key}"
+            )
+        if isinstance(live, torch.Tensor):
+            if live.numel() != 1 or live.dtype not in (torch.int32, torch.int64):
+                raise ValueError(f"Expected one integer live token count for {key}")
+            live = live.item()
+        if live is not None and (type(live) is not int or not 0 <= live <= token):
+            raise ValueError(f"Invalid live token count for {key}: {live!r}")
+        if (
+            (ids < -1).any()
+            or ((ids == -1) & (weights != 0)).any()
+            or (ids >= expert).any()
+            or not torch.isfinite(weights).all()
+        ):
+            raise ValueError(f"Invalid expert ID or nonfinite route weight for {key}")
+        routes[key] = (ids.contiguous(), weights.contiguous(), live)
+    return routes
+
+
+@contextmanager
+def _e2e_output_lock(path):
+    import fcntl
+
+    # Atomic replacement changes the CSV inode. Keep a stable lock alongside
+    # the target, including when the CLI was passed a symlink to that target.
+    with open(os.path.realpath(path) + ".e2e.lock", "a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def _e2e_table_locks(config_files):
+    import fcntl
+
+    # Opposite-order CLI invocations may write different files in the same
+    # serving configuration. Directory locks survive CSV replacement and do
+    # not require creating sidecars next to read-only model overlays.
+    directories = {
+        os.path.dirname(os.path.realpath(path))
+        for path in os.fspath(config_files).split(os.pathsep)
+        if path
+    }
+    with ExitStack() as stack:
+        for directory in sorted(directories):
+            if os.path.isdir(directory):
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
+def _gfx942_flydsl_tuning_quant_type(row):
+    """Match the shape probe to the operands accepted by the gfx942 backend."""
+    from aiter.ops.flydsl.fused_moe_gfx942 import _ACTIVATION_STR, _QUANT_TYPE_STR
+
+    try:
+        activation = _parse_tuning_type(row["act_type"])
+        hidden_dtype = _parse_tuning_type(row["dtype"])
+        quant = _parse_tuning_type(row["q_type"])
+        operands = [
+            dtypes.normalize_fp8_dtype(_parse_tuning_type(row[column]))
+            for column in ("q_dtype_a", "q_dtype_w")
+        ]
+    except ValueError:
+        return None
+    if hidden_dtype != torch.bfloat16 or activation not in _ACTIVATION_STR:
+        return None
+    if quant == QuantType.per_128x128:
+        quant = QuantType.per_1x128  # run_config uses the canonical block-scale type.
+    expected = torch.bfloat16 if quant == QuantType.No else torch.float8_e4m3fnuz
+    if any(dtype != expected for dtype in operands):
+        return None
+    return _QUANT_TYPE_STR.get(quant)
 
 
 def _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w) -> bool:
@@ -857,6 +1047,21 @@ def sorted_stage1_cosine_diff_compare(ref, res, msg="", printLog=True):
     return cosine_diff_compare(ref[valid], res[valid], msg=msg, printLog=printLog)
 
 
+_ZERO_OUTPUT_ERROR = "error:output is all zeros (kernel produced no output)"
+
+
+def _invalid_output_status(out, ref):
+    if not _all_finite(ref):
+        return "error:nonfinite reference"
+    if ref.count_nonzero() == 0:
+        return "error:reference is all zeros or empty"
+    if not _all_finite(out):
+        return "mismatch:nonfinite output"
+    if out.count_nonzero() == 0:
+        return _ZERO_OUTPUT_ERROR
+    return None
+
+
 def tensor_compare_diagnostics(
     ref, res, rtol=1e-2, atol=1e-2, max_items=3, sample_elements=4096
 ):
@@ -1016,7 +1221,9 @@ class FmoeTuner(TunerCommon):
         "config_env_name": "AITER_CONFIG_FMOE",
     }
 
-    def _clear_op_caches(self):
+    _e2e_baseline_stage2 = ({}, {})
+
+    def _clear_op_caches(self, *, benchmarking=True):
         import aiter.fused_moe as fmoe_module
 
         if hasattr(fmoe_module, "cfg_2stages"):
@@ -1024,9 +1231,21 @@ class FmoeTuner(TunerCommon):
         # --run_config times the rows of the given table, also with
         # AITER_FLYDSL_STAGE2_FP8=1: no row of the stage2 FP8 table replaces them.
         if hasattr(fmoe_module, "cfg_2stages_stage2_fp8"):
-            fmoe_module.cfg_2stages_stage2_fp8 = ({}, {})
+            fmoe_module.cfg_2stages_stage2_fp8 = (
+                self._e2e_baseline_stage2 if benchmarking else None
+            )
         if hasattr(fmoe_module, "get_2stage_cfgs"):
             fmoe_module.get_2stage_cfgs.cache_clear()
+
+    def _restore_config_env(self, env_name, old_val, old_rebuild=0):
+        super()._restore_config_env(env_name, old_val, old_rebuild)
+        if env_name:
+            from aiter.jit.core import AITER_CONFIGS
+
+            # The benchmark may have cached a private CSV that is about to
+            # disappear. Resolve the restored environment on the next call.
+            AITER_CONFIGS.get_config_file.cache_clear()
+            self._clear_op_caches(benchmarking=False)
 
     def _setup_specific_arguments(self):
 
@@ -1084,6 +1303,15 @@ class FmoeTuner(TunerCommon):
             "with atomic/reduce layout GEMM2. 0 (default) keeps the dense data.",
         )
         self.parser.add_argument(
+            "--e2e-routes",
+            metavar="FILE.pt",
+            help="Use captured routes for --e2e_tune. Save a torch dictionary keyed by "
+            "(token, expert, topk), with each value a pair of [token, topk] tensors "
+            "(int32 expert IDs, float32 weights) or a triple adding the live token count. "
+            "Use ID -1 with zero weight for unused slots. Include every requested "
+            "physical width and its padded serving tier.",
+        )
+        self.parser.add_argument(
             "--ep-seed",
             type=int,
             default=0,
@@ -1094,6 +1322,8 @@ class FmoeTuner(TunerCommon):
 
     def parse_args(self) -> argparse.Namespace:
         args = super().parse_args()
+        if args.e2e_routes and not args.e2e_tune:
+            self.parser.error("--e2e-routes requires --e2e_tune")
         try:
             self.swiglu_limit = normalize_swiglu_limit(args.swiglu_limit)
         except ValueError as exc:
@@ -1125,6 +1355,10 @@ class FmoeTuner(TunerCommon):
             self.parser.error("--ep-size must be >= 0")
         if args.ep_seed and not args.ep_size:
             self.parser.error("--ep-seed requires --ep-size")
+        if args.e2e_tune and self.policy_for(args).measures_power:
+            self.parser.error(
+                "--e2e_tune measures latency only and cannot use --select power"
+            )
         if args.ep_size and (args.grouped_gemm or args.e2e_tune):
             self.parser.error(
                 "--ep-size applies to the default fmoe tuner and --mxfp4-flydsl "
@@ -5760,8 +5994,22 @@ class FmoeTuner(TunerCommon):
                 w1_qt_fmoe.is_shuffled = True
                 w2_qt_fmoe.is_shuffled = True
 
-                score = torch.randn((token, expert), dtype=dtype, device="cuda")
-                topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
+                routes = getattr(args, "_captured_e2e_routes", None)
+                live = None
+                routing_args = {}
+                if routes is None:
+                    score = torch.randn((token, expert), dtype=dtype, device="cuda")
+                    topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
+                else:
+                    ids, weights, live = routes[(token, expert, topk)]
+                    topk_ids = ids.to(hidden.device)
+                    topk_weights = weights.to(hidden.device)
+                    if live is not None:
+                        routing_args["num_local_tokens"] = torch.tensor(
+                            [live], dtype=torch.int32, device=hidden.device
+                        )
+                        # Padding must not determine the reference activation scale.
+                        hidden[live:].zero_()
                 if q_type == QuantType.per_1x128:
                     a1_qt, a1_scale = aiter.pertoken_quant(
                         hidden.view(token, -1, 128), quant_dtype=q_dtype_a
@@ -5826,6 +6074,7 @@ class FmoeTuner(TunerCommon):
                     dtype=dtype,
                     num_warmup=args.warmup,
                     num_iters=args.iters,
+                    **routing_args,
                 )
                 # a16wi4: per_1x32_i4_quant stores int4 in an int8 container.
                 # The torch reference detects int4 weights by the i4x2 dtype, so
@@ -5850,16 +6099,13 @@ class FmoeTuner(TunerCommon):
                     doweight_stage1=doweight_stage1,
                     swiglu_limit=swiglu_limit,
                 )
-                if not _all_finite(out) or not _all_finite(ref):
+                if live is not None:
+                    # The serving kernel leaves inactive output rows unspecified.
+                    out, ref = out[:live], ref[:live]
+                invalid_status = _invalid_output_status(out, ref)
+                if invalid_status:
                     diag = tensor_compare_diagnostics(ref, out)
-                    status = f"error:nonfinite output or reference; {diag}"
-                    err_ratio = 1.0
-                elif out.count_nonzero() == 0 and ref.count_nonzero() > 0:
-                    diag = tensor_compare_diagnostics(ref, out)
-                    status = (
-                        "error:output is all zeros (kernel produced no output); "
-                        f"{diag}"
-                    )
+                    status = f"{invalid_status}; {diag}"
                     err_ratio = 1.0
                 else:
                     err_ratio = checkAllclose(out, ref, msg=f"run_config {shape_str}")
@@ -7099,7 +7345,26 @@ class FmoeTuner(TunerCommon):
         else:
             return pd.DataFrame()
 
+    _legacy_table_gfx = None
+    _e2e_skipped_keys = frozenset()
+
+    def _normalize_tuned_identity(self, frame):
+        from aiter.jit.core import normalize_fmoe_flags
+        from aiter.moev2.dispatch.tuned import ensure_gfx_column
+
+        frame = normalize_fmoe_flags(frame)
+        if "gfx" in self.keys and "cu_num" in frame:
+            return ensure_gfx_column(frame, legacy_gfx=self._legacy_table_gfx)
+        return super()._normalize_tuned_identity(frame)
+
+    def _get_stored_retune_shapes(self, path):
+        frame = super()._get_stored_retune_shapes(path)
+        if "cu_num" in frame:
+            return self._normalize_tuned_identity(frame)
+        return frame
+
     def pre_process(self, args):
+        self._e2e_skipped_keys = frozenset()
         if args.all:
             self.get_retune_gemm_list(args)
         else:
@@ -7129,6 +7394,10 @@ class FmoeTuner(TunerCommon):
                     else pd.Series("", index=self.tunedf.index)
                 )
                 self.tunedf = self.tunedf[tags == self.swiglu_limit_tag]
+            elif self.tunedf is not None and getattr(args, "e2e_tune", False):
+                from aiter.moev2.dispatch.tuned import default_tuned_rows
+
+                self.tunedf = default_tuned_rows(self.tunedf)
             if args.last:
                 self.untunedf = self.untunedf.iloc[-1:]
 
@@ -7139,7 +7408,20 @@ class FmoeTuner(TunerCommon):
                     if col in self.untunedf.columns and col in self.tunedf.columns
                 ]
                 if len(dedup_cols) == len(self.keys):
-                    mask = self._already_tuned_mask(dedup_cols)
+                    if getattr(args, "e2e_tune", False):
+                        keys = _gfx942_serving_shapes(
+                            self._normalize_tuned_identity(self.untunedf[dedup_cols])
+                        )
+                        mask = keys.apply(tuple, axis=1).isin(
+                            self.tunedf[dedup_cols].apply(tuple, axis=1)
+                        )
+                        # Skip timing exact incumbents, but keep their requested
+                        # buckets in the snapshot in case the incumbent disappears.
+                        self._e2e_skipped_keys = frozenset(
+                            keys[mask].itertuples(index=False, name=None)
+                        )
+                    else:
+                        mask = self._already_tuned_mask(dedup_cols)
                     self.untunedf = self.untunedf[~mask]
 
     def _already_tuned_mask(self, dedup_cols: "list[str]") -> "pd.Series":
@@ -7149,6 +7431,208 @@ class FmoeTuner(TunerCommon):
             .isin(self.tunedf[dedup_cols].apply(tuple, axis=1))
         )
 
+    def _e2e_private_config(self, directory, files, name, env):
+        from aiter.jit.core import AITER_CONFIGS
+
+        # The serving merge can repair CSVs. Only give it private copies.
+        originals = {}
+        for i, source in enumerate(os.fspath(files).split(os.pathsep)):
+            if os.path.isfile(source):
+                copy = str(Path(directory) / f"{name}-{i}.csv")
+                shutil.copyfile(source, copy)
+                originals[copy] = source
+        if not originals:
+            if env != "AITER_CONFIG_FMOE":
+                raise FileNotFoundError(f"No existing serving config in {files}")
+            # A new primary output starts with the serving heuristic.
+            empty = str(Path(directory) / f"{name}-empty.csv")
+            pd.DataFrame(columns=self.columns).to_csv(empty, index=False)
+        try:
+            merged = AITER_CONFIGS.update_config_files(
+                os.pathsep.join(originals) if originals else empty,
+                name,
+                env,
+                output_dir=directory,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            message = str(error)
+            for private, original in originals.items():
+                message = message.replace(private, original)
+            raise ValueError(
+                f"Cannot load serving config {files}: {message}"
+            ) from error
+        return merged, originals
+
+    @contextmanager
+    def _e2e_serving_snapshot(self, config_files, wanted):
+        from aiter.moev2.dispatch.tuned import (
+            default_tuned_rows,
+            lookup_table_key,
+            read_table,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            merged, copies = self._e2e_private_config(
+                directory, config_files, "tuned_fmoe", "AITER_CONFIG_FMOE"
+            )
+            primary = pd.DataFrame(columns=self.keys)
+            overlay_keys = set()
+            first = os.fspath(config_files).split(os.pathsep)[0]
+            for copy, original in copies.items():
+                rows = _read_e2e_output(copy, self.keys)
+                if original == first:
+                    primary = rows
+                else:
+                    rows = default_tuned_rows(self._normalize_tuned_identity(rows))
+                    overlay_keys.update(
+                        rows[self.keys].itertuples(index=False, name=None)
+                    )
+
+            tables = read_table(merged, self.keys, False, share=False)
+            stage2 = ({}, {})
+            stage2_files = _e2e_stage2_files()
+            if stage2_files:
+                override, _ = self._e2e_private_config(
+                    directory,
+                    stage2_files,
+                    "tuned_stage2_fp8_fmoe",
+                    "AITER_CONFIG_FMOE_STAGE2_FP8",
+                )
+                stage2 = (read_table(override, self.keys, False, share=False)[0], {})
+                applicable = stage2[0]
+                if normalize_swiglu_limit(
+                    os.environ.get("AITER_MXFP4_TUNE_SWIGLU_LIMIT") or None
+                ):
+                    # Serving skips stage2 overrides when choosing a tagged SiLU row.
+                    quant_types = {str(q) for q in RUNTIME_SILU_LIMIT_QUANT_TYPES}
+                    applicable = {
+                        k: r
+                        for k, r in applicable.items()
+                        if k[7] != str(ActivationType.Silu) or k[11] not in quant_types
+                    }
+                # Exact activation only. Within a token tier the override has
+                # priority; a larger default tier continues to beat a smaller override.
+                tables = (ChainMap(applicable, tables[0]), tables[1])
+                overlay_keys.update(applicable)
+            exact = self._e2e_bucket_rows(primary, wanted)
+            dependents = _e2e_candidate_dependents(tables, wanted)
+            selection = {}
+            for key in wanted:
+                hit, tier = lookup_table_key(key, tables)
+                # CSV rewrites can add empty columns to otherwise identical rows.
+                serving = (
+                    None
+                    if hit is None
+                    else {k: v for k, v in hit.items() if pd.notna(v)}
+                )
+                selection[key] = _E2EServingBucket(
+                    (tier, serving, exact.get(key)), dependents[key]
+                )
+            previous = self._e2e_baseline_stage2
+            self._e2e_baseline_stage2 = stage2
+            try:
+                yield merged, selection, overlay_keys
+            finally:
+                self._e2e_baseline_stage2 = previous
+
+    def _gfx942_e2e_baselines(self, args, shapes, merged):
+        def valid(result):
+            us = result["e2e_us"]
+            return result["status"] == "ok" and math.isfinite(us) and us > 0
+
+        def incorrect(result):
+            return result["status"].startswith(("mismatch:", _ZERO_OUTPUT_ERROR))
+
+        def measure(frame):
+            results = self._run_config_for_shapes(args, frame, config_file=merged)
+            return dict(zip(frame.index, results, strict=True))
+
+        timings = measure(shapes)
+        failed = [i for i, result in timings.items() if not valid(result)]
+        if failed:
+            for i, result in measure(shapes.loc[failed]).items():
+                if valid(result) or (incorrect(timings[i]) and incorrect(result)):
+                    timings[i] = result
+                else:
+                    # An unsuccessful launch does not establish that the
+                    # candidate improves the serving table or its heuristic.
+                    token = int(shapes.at[i, "token"])
+                    bucket = int(
+                        _gfx942_serving_shapes(shapes.loc[[i]])["token"].iloc[0]
+                    )
+                    print(
+                        f"Skipping serving bucket {bucket}, token {token}: "
+                        f"baseline inconclusive ({timings[i]['status']}, "
+                        f"{timings[i]['e2e_us']} us; retry {result['status']}, "
+                        f"{result['e2e_us']} us)."
+                    )
+                    del timings[i]
+        return timings
+
+    def _e2e_bucket_rows(self, frame, wanted):
+        """Capture the incumbents of just the buckets this run could replace."""
+        if frame.empty:
+            return {}
+        identity = self._normalize_fp8_columns(
+            self._normalize_tuned_identity(frame).copy()
+        )
+        keys = identity[self.keys].apply(tuple, axis=1)
+        subset = identity.loc[keys.isin(wanted)]
+        rows = {}
+        for index, row in subset.iterrows():
+            # Rewriting another bucket may add a column empty for older rows.
+            rows.setdefault(keys.at[index], []).append(row.dropna().to_dict())
+        return rows
+
+    def _save_e2e_winners(self, output_file, config_files, winners, snapshot):
+        winners = winners.assign(_tag="")
+        sources = _e2e_config_files(config_files)
+        with _e2e_table_locks(
+            os.pathsep.join([sources, _e2e_stage2_files()])
+        ), _e2e_output_lock(output_file):
+            new_keys = winners[self.keys].apply(tuple, axis=1)
+            with self._e2e_serving_snapshot(
+                _e2e_config_files(config_files), set(snapshot)
+            ) as (
+                _,
+                current,
+                owned,
+            ):
+                fresh = new_keys.map(
+                    lambda key: (
+                        key not in owned
+                        and snapshot[key].dependents == current[key].dependents
+                        and all(
+                            snapshot[k].incumbent == current[k].incumbent
+                            for k in current[key].dependents
+                        )
+                    )
+                )
+            if not fresh.all():
+                print(
+                    f"Concurrent update: retune {int((~fresh).sum())} changed bucket(s)."
+                )
+                winners = winners.loc[fresh]
+                new_keys = new_keys.loc[fresh]
+            if winners.empty:
+                return
+            existing = _read_e2e_output(output_file, self.keys)
+            if existing.empty:
+                merged = winners
+            else:
+                identity = self._normalize_tuned_identity(existing)
+                keys = self._normalize_fp8_columns(identity[self.keys].copy())
+                keep = ~keys.apply(tuple, axis=1).isin(new_keys)
+                if "_tag" in existing:
+                    keep |= existing["_tag"].fillna("").ne("")
+                merged = pd.concat([winners, existing[keep]], ignore_index=True)
+                # Keep new untagged rows first for serving when tags share a key.
+                identity = self._normalize_tuned_identity(merged)
+                keys = self._normalize_fp8_columns(identity[self.keys].copy())
+                merged = merged.loc[keys.sort_values(self.keys, kind="stable").index]
+            _write_csv_atomic(merged, output_file, index=False)
+        print(f"{output_file} has been updated with {len(winners)} entries!")
+
     def e2e_tune(self, args):
         """
         Choosing best kernels based on (stage1_us + stage2_us) or (single_stage_us)
@@ -7156,6 +7640,7 @@ class FmoeTuner(TunerCommon):
         """
         from functools import partial
 
+        from aiter.moev2.dispatch.tuned import default_tuned_rows
         from aiter.ops.flydsl.fused_moe_gfx942 import (
             Config,
             _Problem,
@@ -7163,25 +7648,135 @@ class FmoeTuner(TunerCommon):
             run_flydsl_moe_gfx942,
         )
 
-        results_base = self._run_config_for_shapes(
-            args,
-            self.untunedf,
-            config_file=self.get_out_file(args.tune_file),
+        if self.policy_for(args).measures_power:
+            raise ValueError(
+                "--e2e_tune measures latency only and cannot use --select power"
+            )
+        output_file = self.get_out_file(args.tune_file)
+        if os.path.isfile(output_file) and os.path.getsize(output_file) == 0:
+            # Serving reads every existing file, including an empty output
+            # when all requested buckets are already owned by an overlay.
+            with _e2e_output_lock(output_file):
+                if os.path.getsize(output_file) == 0:
+                    _write_csv_atomic(
+                        pd.DataFrame(columns=self.columns), output_file, index=False
+                    )
+        physical = self._normalize_tuned_identity(self.untunedf).assign(
+            dtype=self.untunedf["dtype"].map(_gfx942_hidden_dtype),
+            token=_gfx942_token_counts(self.untunedf["token"]),
         )
+        # Additional CSVs are read-only. Inserting a key owned by one of
+        # them into the first file would break the runtime duplicate check.
+        config_files = _e2e_config_files(args.tune_file)
+        requested = set(
+            _gfx942_serving_shapes(physical[self.keys]).itertuples(
+                index=False, name=None
+            )
+        )
+        requested.update(self._e2e_skipped_keys)
+        additional = config_files.split(os.pathsep)[1:]
+        if additional:
+            tables = [
+                default_tuned_rows(
+                    self._normalize_tuned_identity(_read_e2e_output(path, self.keys))
+                )
+                for path in additional
+                if os.path.realpath(path)
+                != os.path.realpath(self.get_out_file(args.tune_file))
+            ]
+            if tables:
+                # Model CSVs mix boolean flags with integer 0/1. Tuple keys
+                # preserve the serving dictionary's equality across both types.
+                owned = set(
+                    pd.concat(tables)[self.keys].itertuples(index=False, name=None)
+                )
+                keys = _gfx942_serving_shapes(physical[self.keys])
+                physical = physical.loc[
+                    [
+                        key not in owned
+                        for key in keys.itertuples(index=False, name=None)
+                    ]
+                ]
+        # A winner serves its whole bucket. Measure its representative and each requested width.
+        shapes = pd.concat([physical, _gfx942_serving_shapes(physical)])
+        shapes = shapes.drop_duplicates(subset=self.keys).reset_index(drop=True)
+        serving_keys = _gfx942_serving_shapes(shapes[self.keys])
+        bucket_members = serving_keys.groupby(self.keys, sort=False).groups
+        problems = {}
+        for position, (_, row) in enumerate(shapes.iterrows()):
+            quant = _gfx942_flydsl_tuning_quant_type(row)
+            if (row["use_g1u1"], row["doweight_stage1"]) != (
+                True,
+                False,
+            ) or quant is None:
+                continue
+            problems[position] = _Problem(
+                batch=int(row["token"]),
+                experts=int(row["expert"]),
+                gateup_dim=int(row["inter_dim"]) * 2,
+                hidden_dim=int(row["model_dim"]),
+                model_dim=int(row["model_dim"]),
+                inter_dim=int(row["inter_dim"]),
+                topk=int(row["topk"]),
+                quant_type=quant,
+            )
+        configs = [(name, Config.from_string(name)) for name in get_tune_space()]
+        eligible = {
+            name: [
+                i for i, p in problems.items() if config.unsupported_reason(p) is None
+            ]
+            for name, config in configs
+        }
+        positions = sorted({i for indices in eligible.values() for i in indices})
+        if not positions:
+            print("No eligible gfx942 FlyDSL shapes to tune.")
+            return
+
+        with self._e2e_serving_snapshot(config_files, requested) as (
+            merged,
+            snapshot,
+            owned,
+        ):
+            positions = [
+                i for i in positions if tuple(serving_keys.loc[i]) not in owned
+            ]
+            if not positions:
+                print("Eligible buckets are already owned by a serving overlay.")
+                return
+            route_path = getattr(args, "e2e_routes", None)
+            if route_path:
+                # Keep an immutable input selection across the baseline, retry and
+                # candidate calls even if the capture file changes during tuning.
+                args = argparse.Namespace(**vars(args))
+                args._captured_e2e_routes = _load_e2e_routes(
+                    route_path, shapes.loc[positions]
+                )
+                print(
+                    f"Using captured E2E routing from {route_path} for {len(args._captured_e2e_routes)} physical shape(s)."
+                )
+            results_base = self._gfx942_e2e_baselines(
+                args, shapes.loc[positions], merged
+            )
+        if not results_base:
+            print(
+                "No candidate timings collected: all eligible baselines were inconclusive."
+            )
+            return
         better_kernels = {}
 
-        for i in range(len(self.untunedf)):
-            e2e_us = results_base[i]["e2e_us"]
-            err_ratio = results_base[i].get("err_ratio", 0)
-            status = results_base[i].get("status", "")
-            row = self.untunedf.iloc[i]
+        for i, result in results_base.items():
+            e2e_us = result["e2e_us"]
+            err_ratio = result.get("err_ratio", 0)
+            status = result.get("status", "")
+            row = shapes.iloc[i]
             row_key = tuple(row[col] for col in self.keys)
             keyname = " ".join(map(str, row_key))
-            baseline_valid = status == "ok" and e2e_us > 0
+            baseline_valid = status == "ok" and math.isfinite(e2e_us) and e2e_us > 0
             better_kernels[i] = {
                 "name": keyname,
                 "row": row,
                 "kernel_name": None,
+                "baseline_us": e2e_us if baseline_valid else float("inf"),
                 "e2e_us": e2e_us if baseline_valid else float("inf"),
                 "err_ratio": err_ratio,
                 "e2e_us_base": e2e_us,
@@ -7236,30 +7831,15 @@ class FmoeTuner(TunerCommon):
         YELLOW = "\033[1;33m"
         RED = "\033[0;31m"
         END = "\033[0m"
-        for config_string in get_tune_space():
-            config = Config.from_string(config_string)
-            eligible_indices = [
-                position
-                for position, (_, row) in enumerate(self.untunedf.iterrows())
-                if not bool(row["doweight_stage1"])
-                and config.unsupported_reason(
-                    _Problem(
-                        batch=int(row["token"]),
-                        experts=int(row["expert"]),
-                        gateup_dim=int(row["inter_dim"]) * 2,
-                        hidden_dim=int(row["model_dim"]),
-                        model_dim=int(row["model_dim"]),
-                        inter_dim=int(row["inter_dim"]),
-                        topk=int(row["topk"]),
-                        quant_type=("no" if row["q_type"] == str(QuantType.No) else ""),
-                    )
-                )
-                is None
-            ]
+        attempted = 0
+        valid_timings = 0
+        for config_string, config in configs:
+            eligible_indices = [i for i in eligible[config_string] if i in results_base]
             if not eligible_indices:
                 continue
+            attempted += len(eligible_indices)
             all_untunedf = self.untunedf
-            self.untunedf = all_untunedf.iloc[eligible_indices].reset_index(drop=True)
+            self.untunedf = shapes.iloc[eligible_indices].reset_index(drop=True)
             try:
                 results_cur = self.run_config(
                     args,
@@ -7283,25 +7863,44 @@ class FmoeTuner(TunerCommon):
             )
             kernelName2 = ""
             xbf16 = 0
+            faster = {
+                i
+                for i, result in zip(eligible_indices, results_cur, strict=True)
+                if result["status"] == "ok"
+                and math.isfinite(result["e2e_us"])
+                and 0 < result["e2e_us"] < better_kernels[i]["baseline_us"]
+            }
             for result_index, i in enumerate(eligible_indices):
                 k = better_kernels[i]
                 e2e_us = results_cur[result_index]["e2e_us"]
                 status = results_cur[result_index]["status"]
                 err_ratio = results_cur[result_index].get("err_ratio", 0)
                 # skip invalid kernel
-                if e2e_us < 0 or status != "ok":
+                if status != "ok" or not math.isfinite(e2e_us) or e2e_us <= 0:
                     print(
                         f"{k['name']} {RED} {e2e_us=:.3f} {status=} {END} {kernelName1}"
                     )
                     continue
+                valid_timings += 1
                 print(
                     f"{k['name']} {YELLOW} {float(k['e2e_us_base']):.3f}us -> {float(e2e_us):.3f}us (err: {err_ratio*100:.0f}%) {END} {kernelName1}"
                 )
+                if shapes.at[i, "token"] != serving_keys.at[i, "token"]:
+                    continue
+                # Only install a config if every requested width in its bucket
+                # improved. A skipped or inconclusive stored baseline vetoes it.
+                dependents = snapshot[tuple(serving_keys.loc[i])].dependents
+                if any(
+                    key not in bucket_members
+                    or not faster.issuperset(bucket_members[key])
+                    for key in dependents
+                ):
+                    continue
                 if e2e_us < k["e2e_us"]:
                     k["e2e_us"] = e2e_us
                     k["err_ratio"] = err_ratio
                     k["kernel_name"] = kernelName1
-                    row = self.untunedf.iloc[i]
+                    row = shapes.iloc[i]
                     try:
                         key = tuple(row[self.keys].values)
                         tflops, bw = self.calculate(
@@ -7338,47 +7937,23 @@ class FmoeTuner(TunerCommon):
             )
 
         if tune_results:
-            new_tunedf = pd.DataFrame(tune_results, columns=self.columns)
-            new_tunedf["_tag"] = ""
-            output_file = self.get_out_file(args.tune_file)
-            # Merge with existing tuned file: keep existing rows that are not
-            # being updated, so repeated runs don't lose entries for shapes
-            # where the new kernel doesn't beat the baseline.
-            key_cols = []
-            if os.path.exists(output_file):
-                existing_df = pd.read_csv(output_file)
-                # Build key for dedup: use the untuned input columns
-                key_cols = [
-                    c
-                    for c in self.keys
-                    if c in new_tunedf.columns and c in existing_df.columns
-                ]
-                if key_cols:
-                    # Remove from existing any rows that will be replaced by new results
-                    new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
-                    keep_mask = (
-                        ~existing_df[key_cols].apply(tuple, axis=1).isin(new_keys)
-                    )
-                    merged_df = pd.concat(
-                        [existing_df[keep_mask], new_tunedf], ignore_index=True
-                    )
-                else:
-                    merged_df = new_tunedf
-            else:
-                merged_df = new_tunedf
-            # Sort by key columns before writing
-            sort_cols = (
-                [c for c in key_cols if c in merged_df.columns] if key_cols else []
+            self._save_e2e_winners(
+                output_file,
+                args.tune_file,
+                pd.DataFrame(tune_results, columns=self.columns),
+                snapshot,
             )
-            if sort_cols:
-                merged_df = merged_df.sort_values(sort_cols, ignore_index=True)
-            merged_df.to_csv(output_file, index=False)
-            print(f"{output_file} has been updated with {len(tune_results)} entries!")
+        elif not attempted:
+            print("No eligible gfx942 FlyDSL configs for the requested shapes.")
+        elif not valid_timings:
+            print(f"No valid candidate timings in {attempted} attempted comparisons.")
         else:
             print("No improvements found during e2e tuning.")
 
 
 class GroupedFmoeTuner(FmoeTuner):
+    # Grouped tuning tables belong to the gfx1250-only backend.
+    _legacy_table_gfx = "gfx1250"
     WARP_TILE_N = 64
     TILE_K = 256
     TILE_M_CANDIDATES = (16, 32, 64, 128)

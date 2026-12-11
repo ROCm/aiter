@@ -546,13 +546,14 @@ class TunerCommon:
         ## merge config files
         ##example: AITER_CONFIG_GEMM_A4W4="/path1:/path2"
 
-        df_list.append(self._normalize_tuned_identity(_read_csv(path_list[0])))
-        for i, path in enumerate(path_list[1:]):
-            if os.path.exists(path):
-                df = self._normalize_tuned_identity(_read_csv(path))
-                df_list.append(df)
-            else:
-                print(f"path {i+1}: {path} (not exist)")
+        for path in path_list:
+            try:
+                df = _read_csv(path)
+            except (FileNotFoundError, pd.errors.EmptyDataError):
+                continue
+            df_list.append(self._normalize_tuned_identity(df))
+        if not df_list:
+            return path_list[0]
 
         if len(df_list) > 1:
             all_cols = list(df_list[0].columns)
@@ -605,6 +606,8 @@ class TunerCommon:
         if not isinstance(value, str):
             return value
         name = value.strip()
+        if name in ("fp8", "dtypes.fp8") and dtypes.fp8 != torch.uint8:
+            return str(dtypes.fp8)
         if not name.startswith("torch.float8_e4m3"):
             return value
         dtype = getattr(torch, name[len("torch.") :], None)
@@ -683,13 +686,16 @@ class TunerCommon:
                     tunedf.loc[missing, "gfx"] = self.get_gfx()
         return tunedf
 
+    def _get_stored_retune_shapes(self, path):
+        return self.get_untuned_gemm_list(path)
+
     def get_retune_gemm_list(self, args):
         """get retune gemm list from tune_file and untune_file"""
         if args.untune_file is None:
             raise ValueError("untune_file must be specified for retuning")
         if self.get_out_file(args.tune_file) == args.untune_file:
             # retune all shapes in tune_file
-            self.untunedf = self.get_untuned_gemm_list(args.untune_file)
+            self.untunedf = self._get_stored_retune_shapes(args.untune_file)
             gfx = self.get_gfx()
             cu_num = self.get_cu_num()
             if "gfx" not in self.untunedf.columns:
