@@ -276,6 +276,94 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 measure.assert_called_once()
             self.assertFalse(hasattr(args, "_captured_e2e_routes"))
 
+    def test_e2e_run_config_forwards_live_count_and_compares_only_live_rows(self):
+        import tempfile
+
+        import torch
+
+        import aiter.fused_moe as serving
+        from aiter import test_common
+        from aiter.ops.flydsl import fused_moe_gfx942 as fly
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.untunedf = _ptpc_shapes([4]).assign(
+            model_dim=128,
+            inter_dim=128,
+            expert=2,
+            topk=1,
+            q_type="QuantType.No",
+            q_dtype_a="torch.bfloat16",
+            q_dtype_w="torch.bfloat16",
+        )
+        tuner.keys = tuner.columns = list(tuner.untunedf.columns)
+        ids = torch.tensor([[1], [0], [-1], [-1]], dtype=torch.int32, device="cpu")
+        weights = (ids != -1).float()
+        randn = torch.randn
+
+        def cpu_randn(*args, **kwargs):
+            return randn(*args, **dict(kwargs, device="cpu"))
+
+        def output(hidden, actual_weights, actual_ids, live):
+            torch.testing.assert_close(actual_ids, ids)
+            torch.testing.assert_close(actual_weights, weights)
+            torch.testing.assert_close(live, ids.new_tensor([2]))
+            self.assertEqual(hidden[2:].count_nonzero().item(), 0)
+            result = torch.ones_like(hidden)
+            result[2:] = float("nan")
+            return result
+
+        def timed(fn, *args, num_warmup, num_iters, **kwargs):
+            return fn(*args, **kwargs), 100.0
+
+        def check_live(out, ref, **kwargs):
+            self.assertEqual(tuple(out.shape), (2, 128))
+            torch.testing.assert_close(out, ref)
+            return 0.0
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "routes.pt"
+            torch.save({(4, 2, 1): (ids, weights, 2)}, capture)
+            args = SimpleNamespace(
+                tune_file=str(Path(directory) / "out.csv"),
+                e2e_routes=capture,
+                warmup=1,
+                iters=1,
+            )
+            with (
+                mock.patch.object(torch, "randn", cpu_randn),
+                mock.patch.object(
+                    fly, "get_tune_space", return_value=["16_16_16_False"]
+                ),
+                mock.patch.object(
+                    serving,
+                    "fused_moe",
+                    side_effect=lambda h, w1, w2, w, i, **kw: output(
+                        h, w, i, kw["num_local_tokens"]
+                    ),
+                ) as baseline,
+                mock.patch.object(
+                    fly,
+                    "run_flydsl_moe_gfx942",
+                    side_effect=lambda h, w1, w2, w, i, act, quant, s1, s2, mask, live, policy, **kw: output(
+                        h, w, i, live
+                    ),
+                ) as candidate,
+                mock.patch.object(test_common, "run_perftest", timed),
+                mock.patch.object(
+                    tuner,
+                    "torch_moe_2stages",
+                    side_effect=lambda hidden, *a, **kw: torch.ones_like(hidden),
+                ),
+                mock.patch.object(
+                    test_common, "checkAllclose", side_effect=check_live
+                ) as compare,
+            ):
+                tuner.e2e_tune(args)
+            baseline.assert_called_once()
+            candidate.assert_called_once()
+            self.assertEqual(compare.call_count, 2)
+
     def test_captured_padding_and_live_token_count(self):
         import tempfile
 
@@ -662,6 +750,85 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             self.assertEqual(
                 rows["kernelName1"].to_dict(),
                 {32: "first", 256: "first", 512: "second"},
+            )
+
+    def test_concurrent_writers_with_reversed_config_files(self):
+        import fcntl
+        import multiprocessing
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([256])
+        tuner.keys = tuner.columns = list(shapes.columns)
+        wanted = set(shapes.itertuples(index=False, name=None))
+        context = multiprocessing.get_context("fork")
+        writing, release = context.Event(), context.Event()
+
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / name / "tuned.csv" for name in ("a", "b")]
+            for path in files:
+                path.parent.mkdir()
+                shapes.iloc[:0].to_csv(path, index=False)
+            configs = [
+                os.pathsep.join(map(str, order)) for order in (files, files[::-1])
+            ]
+            snapshots = []
+            for config in configs:
+                with tuner._e2e_serving_snapshot(config, wanted) as (_, snapshot, _):
+                    snapshots.append(snapshot)
+
+            def write(index):
+                tuner._save_e2e_winners(
+                    files[index],
+                    configs[index],
+                    shapes.assign(kernelName1=str(index)),
+                    snapshots[index],
+                )
+
+            def first():
+                replace = moe._write_csv_atomic
+
+                def wait_and_write(*args, **kwargs):
+                    writing.set()
+                    assert release.wait(10)
+                    replace(*args, **kwargs)
+
+                with mock.patch.object(moe, "_write_csv_atomic", wait_and_write):
+                    write(0)
+
+            def second():
+                assert writing.wait(10)
+                flock = fcntl.flock
+
+                def signal_contention(file, mode):
+                    try:
+                        flock(file, mode | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        release.set()
+                        flock(file, mode)
+
+                try:
+                    with mock.patch.object(fcntl, "flock", signal_contention):
+                        write(1)
+                finally:
+                    release.set()
+
+            workers = [context.Process(target=fn) for fn in (first, second)]
+            try:
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(20)
+                    self.assertEqual(worker.exitcode, 0)
+            finally:
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join()
+            self.assertEqual(
+                [len(moe._read_e2e_output(p, tuner.keys)) for p in files], [1, 0]
             )
 
     def test_concurrent_serving_fallback_and_overlay_changes(self):

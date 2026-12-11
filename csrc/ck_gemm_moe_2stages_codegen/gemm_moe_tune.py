@@ -13,7 +13,7 @@ import tempfile
 from argparse import ArgumentTypeError
 from collections import ChainMap, defaultdict
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from multiprocessing.connection import wait as wait_for_connections
@@ -597,6 +597,27 @@ def _e2e_output_lock(path):
     # the target, including when the CLI was passed a symlink to that target.
     with open(os.path.realpath(path) + ".e2e.lock", "a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def _e2e_table_locks(config_files):
+    import fcntl
+
+    # Opposite-order CLI invocations may write different files in the same
+    # serving configuration. Directory locks survive CSV replacement and do
+    # not require creating sidecars next to read-only model overlays.
+    directories = {
+        os.path.dirname(os.path.realpath(path))
+        for path in os.fspath(config_files).split(os.pathsep)
+        if path
+    }
+    with ExitStack() as stack:
+        for directory in sorted(directories):
+            if os.path.isdir(directory):
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX)
         yield
 
 
@@ -7510,7 +7531,9 @@ class FmoeTuner(TunerCommon):
 
     def _save_e2e_winners(self, output_file, config_files, winners, snapshot):
         winners = winners.assign(_tag="")
-        with _e2e_output_lock(output_file):
+        with _e2e_table_locks(_e2e_config_files(config_files)), _e2e_output_lock(
+            output_file
+        ):
             new_keys = winners[self.keys].apply(tuple, axis=1)
             with self._e2e_serving_snapshot(
                 _e2e_config_files(config_files), set(snapshot)
