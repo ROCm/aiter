@@ -786,13 +786,27 @@ def _triton_unsupported(
     )
 
 
-def _use_triton(
-    q, unified_kv, kv_indices_extend, attn_sink, softmax_scale, out, num_kv_splits
-):
-    """backend=None takes triton for a call it serves with H in
-    _TRITON_DEFAULT_HEADS, without a sink and with at least _TRITON_MIN_ROWS
-    query rows."""
-    return (
+def get_mla_sparse_prefill_backend(
+    q: torch.Tensor,
+    unified_kv: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    *,
+    out: torch.Tensor | None = None,
+    num_kv_splits: int | None = None,
+) -> str:
+    """The native backend :func:`mla_sparse_prefill` runs with ``backend=None``
+    for these arguments: ``"triton"`` or ``"opus"``.
+
+    The arguments are the call's. ``"triton"`` for a call the triton backend
+    serves with H = 32, without a sink and with at least 512 query rows, else
+    ``"opus"``; ``backend="opus"`` keeps opus for any call. It reads the
+    device, shapes, dtypes and strides only; nothing is launched or read back.
+    Enabled plugin providers, which are tried before the native backend
+    without ``out``, are not covered.
+    """
+    if (
         attn_sink is None
         and q.size(1) in _TRITON_DEFAULT_HEADS
         and q.size(0) >= _TRITON_MIN_ROWS
@@ -800,7 +814,9 @@ def _use_triton(
             q, unified_kv, kv_indices_extend, softmax_scale, out, num_kv_splits
         )
         is None
-    )
+    ):
+        return "triton"
+    return "opus"
 
 
 @functools.cache
@@ -1080,8 +1096,9 @@ def mla_sparse_prefill(
         contiguous; other calls raise RuntimeError.
         ``None`` takes it for such calls with H = 32, without a sink and with at
         least 512 query rows, else opus, which it also takes where
-        ``pa_prefill_sparse`` cannot be imported. Without ``out``, enabled
-        plugins are tried first and do not receive this native pin.
+        ``pa_prefill_sparse`` cannot be imported;
+        :func:`get_mla_sparse_prefill_backend` tells which. Without ``out``,
+        enabled plugins are tried first and do not receive this native pin.
 
     Returns:
       ``out``.
@@ -1103,15 +1120,16 @@ def mla_sparse_prefill(
     ):
         if backend == "triton" or (
             backend is None
-            and _use_triton(
+            and get_mla_sparse_prefill_backend(
                 q_,
                 unified_kv_,
                 kv_indices_extend_,
                 attn_sink_,
                 softmax_scale_,
-                out_,
-                num_kv_splits_,
+                out=out_,
+                num_kv_splits=num_kv_splits_,
             )
+            == "triton"
         ):
             return _triton_sparse_prefill(
                 q_,
@@ -1720,6 +1738,7 @@ def mla_sparse_prefill_v41(
 
 __all__ = [
     "_asm_sparse_prefill_v41",
+    "get_mla_sparse_prefill_backend",
     "get_mla_sparse_prefill_v41_backend",
     "mla_sparse_prefill",
     "mla_sparse_prefill_fp8_asm",

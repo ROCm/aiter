@@ -15,6 +15,7 @@ import sys
 import pytest
 import torch
 
+import aiter
 import aiter.ops.mla_sparse_prefill as msp
 from aiter.ops.mla_sparse_prefill import mla_sparse_prefill
 from op_tests.test_mla_sparse_prefill import (
@@ -71,21 +72,30 @@ def test_triton_backend(n, h, total_pages, topk):
     assert "triton err" in row, row
 
 
+def _named_backend(inputs):
+    return aiter.get_mla_sparse_prefill_backend(
+        inputs["q"],
+        inputs["unified_kv"],
+        inputs["kv_indices_extend"],
+        inputs["attn_sink"],
+        _SCALE,
+    )
+
+
 @pytest.mark.parametrize("h", [32, 64])
 @pytest.mark.parametrize("case", ["no-sink", "sink", "short"])
 def test_default_backend_gfx950(case, h):
     """backend=None runs triton for a sink-free H=32 call with one source and at
     least _TRITON_MIN_ROWS query rows, else opus: with a sink, with one row fewer
-    ("short") or at H=64."""
+    ("short") or at H=64. get_mla_sparse_prefill_backend names the same one."""
     _require_triton_backend()
     inputs = _triton_inputs(h, _MIN_ROWS - 1 if case == "short" else _MIN_ROWS)
     if case != "sink":
         inputs["attn_sink"] = None
-    triton = case == "no-sink" and h == 32
-    expected = mla_sparse_prefill(
-        **inputs, softmax_scale=_SCALE, backend="triton" if triton else "opus"
-    )
+    backend = "triton" if case == "no-sink" and h == 32 else "opus"
+    expected = mla_sparse_prefill(**inputs, softmax_scale=_SCALE, backend=backend)
     assert torch.equal(mla_sparse_prefill(**inputs, softmax_scale=_SCALE), expected)
+    assert _named_backend(inputs) == backend
 
 
 def test_triton_backend_rejects():
@@ -112,7 +122,8 @@ def test_triton_backend_rejects():
 
 
 def test_default_backend_without_gluon(monkeypatch):
-    """backend=None runs opus where pa_prefill_sparse cannot be imported."""
+    """backend=None runs opus where pa_prefill_sparse cannot be imported, and
+    get_mla_sparse_prefill_backend says so."""
     if _get_gpu_arch() != "gfx950":
         pytest.skip("the triton backend serves gfx950 only")
     inputs = _triton_inputs()
@@ -125,5 +136,6 @@ def test_default_backend_without_gluon(monkeypatch):
     msp._pa_prefill_sparse_module.cache_clear()
     try:
         assert torch.equal(mla_sparse_prefill(**inputs, softmax_scale=_SCALE), expected)
+        assert _named_backend(inputs) == "opus"
     finally:
         msp._pa_prefill_sparse_module.cache_clear()
