@@ -55,19 +55,9 @@ def test_other_rows_keep_rounded_share():
 
 
 def test_min_fill_defaults_off():
-    config = {
-        "SEGMENTS_PER_CU": 4,
-        "SPLIT_MIN_TILES": 63,
-        "SPLIT_MIN_SHARE": 2,
-        "SEGMENT_TILE_MIN": 64,
-        "SEGMENT_TILE_MAX": 64,
-        "MAX_SEGMENTS": 128,
-    }
+    table, _, _ = config_utils._load("kv_split", "gluon", "gfx950")
+    row = dict(table["D_LEQ_128.Q_GEQ_64.DT_fp8_fp8"])
     params = _params(1021)
-    assert (
-        config_utils.compute_segment_params(dict(config), params)["NUM_SEGMENTS"] == 2
-    )
-    config["SPLIT_MIN_FILL"] = 1.55
-    assert (
-        config_utils.compute_segment_params(dict(config), params)["NUM_SEGMENTS"] == 1
-    )
+    assert config_utils.compute_segment_params(dict(row), params)["NUM_SEGMENTS"] == 1
+    del row["SPLIT_MIN_FILL"]
+    assert config_utils.compute_segment_params(dict(row), params)["NUM_SEGMENTS"] == 2
