@@ -1317,6 +1317,54 @@ def test_gdn_fused_tensor_placement_and_empty_batch():
         qkvz_layout="flat",
     )
     assert not state.any() and not conv_states.any()
+    # an empty shard may come with zero-slot pools and caches: nothing is read
+    no_conv = torch.zeros(0, C, 3, dtype=dtypes.bf16)
+    no_state = torch.zeros(0, HV, D, D, dtype=dtypes.fp32)
+    qkvz, ba = args(0)[:2]
+    assert gdn_fused_decode_supported(
+        qkvz,
+        ba,
+        no_conv,
+        conv_weights,
+        A_log,
+        dt_bias,
+        no_state,
+        H,
+        qkvz_layout="flat",
+    )
+    fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
+        qkvz,
+        ba,
+        no_conv,
+        conv_weights,
+        A_log,
+        dt_bias,
+        D**-0.5,
+        no_state,
+        out,
+        idx,
+        H,
+        qkvz_layout="flat",
+    )
+    fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+        qkvz,
+        ba,
+        no_conv,
+        conv_weights,
+        A_log,
+        dt_bias,
+        D**-0.5,
+        no_state,
+        torch.empty(0, HV, D, dtype=dtypes.bf16),
+        idx,
+        torch.zeros(0, T, HV, D, D, dtype=dtypes.fp32),
+        idx,
+        torch.zeros(0, T, C, 3, dtype=dtypes.bf16),
+        H,
+        T,
+        torch.empty(0, HV, D, dtype=dtypes.bf16),
+        qkvz_layout="flat",
+    )
 
 
 @_gdn_fused_only

@@ -269,10 +269,12 @@ def _unsupported_reason(
             lambda: conv_states.dim() == 3 and conv_states.shape[-1] == _CONV_WIDTH - 1,
             f"conv_states must be [slots, >= {C}, {_CONV_WIDTH - 1}]",
         ),
-        # the kernels read a slot of each pool for every request
+        # the kernels read a slot of each pool for every request; with no rows
+        # nothing is read, so an empty shard may come with empty pools
         (
-            lambda: conv_states.shape[0] > 0 and ssm_states.shape[0] > 0,
-            "non-empty conv and SSM state pools",
+            lambda: projected_qkvz.shape[0] == 0
+            or (conv_states.shape[0] > 0 and ssm_states.shape[0] > 0),
+            "non-empty conv and SSM state pools when there are rows",
         ),
         (lambda: conv_states.shape[1] >= C, f"conv_states.shape[1] >= {C}"),
         # FlyDSL compiles a tensor argument for its unit-stride axis
