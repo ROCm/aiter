@@ -238,14 +238,17 @@ def paged_decode_case(
     )
 
 
-def assert_steered_parity(case, launch, steer, reference, candidate):
+def assert_steered_parity(
+    case, launch, steer, reference, candidate, *, equal_nan=False
+):
     """The candidate launch stores the reference launch's bits, eagerly and inside a
     CUDA graph captured with the candidate and replayed with new Q and lengths that move
     rows 1 and 2 between a full and a partial last tile (64 <-> 65).
 
     case comes from paged_decode_case. launch(out=..., **case.kwargs) runs the attention
     (unified_attention). steer(**choices) makes the next launch take a choice;
-    reference and candidate are those choices.
+    reference and candidate are those choices. With equal_nan, matching NaNs
+    are accepted. Returns the live reference output from the final replay.
     """
 
     def run(choices, out):
@@ -255,8 +258,11 @@ def assert_steered_parity(case, launch, steer, reference, candidate):
     def check(out, ref, step=None):
         torch.cuda.synchronize()
         live = case.live
-        assert torch.isfinite(out[:live]).all(), step
-        torch.testing.assert_close(out[:live], ref[:live], rtol=0, atol=0)
+        if not equal_nan:
+            assert torch.isfinite(out[:live]).all(), step
+        torch.testing.assert_close(
+            out[:live], ref[:live], rtol=0, atol=0, equal_nan=equal_nan
+        )
 
     reference_out = torch.full_like(case.output, float("nan"))
     candidate_out = torch.full_like(case.output, float("nan"))
@@ -280,3 +286,4 @@ def assert_steered_parity(case, launch, steer, reference, candidate):
         g.replay()
         run(reference, reference_out)
         check(graph_out, reference_out, step)
+    return reference_out[: case.live]
