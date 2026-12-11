@@ -4458,11 +4458,20 @@ def get_2stage_cfgs(
             )
         if unsupported is not None:
             cfg = None
+        elif _staged_lookup.get():
+            # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
+            # stage 2, which this whole-MoE backend does not have: the call
+            # takes the CK block-scale pair, as on the gfx942 FlyDSL rows above.
+            unsupported = "a staged call (separate stage 2)"
+            cfg = _replaced_ck_row() or _gfx942_blockscale_ck_cfg(
+                cfg, model_dim, inter_dim, activation, doweight_stage1
+            )
+        if unsupported is not None:
             full_impl = None
             flydsl_blockscale_row = False
             logger.warning(
                 f"[fused_moe] discarding FlyDSL FP8 block-scale config for {keys}: "
-                f"unsupported {unsupported}; using default heuristics"
+                f"unsupported {unsupported}; using " + _blockscale_fallback_name(cfg)
             )
     elif full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
         # The gfx942 backend also runs num_local_tokens and doweight_stage1, and

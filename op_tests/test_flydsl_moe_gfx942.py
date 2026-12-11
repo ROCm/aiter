@@ -26,6 +26,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
+    _FLYDSL_BLOCKSCALE_KERNEL_PREFIX,
     AUX_SORT_OPUS,
     _staged_2stage_cfgs,
     flydsl_fallback_tag,
@@ -40,7 +41,7 @@ from aiter.fused_moe_registry import (
     make_fused_moe_impl_kernel_name,
     resolve_fused_moe_impl,
 )
-from aiter.jit.core import AITER_CONFIGS
+from aiter.jit.core import AITER_CONFIGS, model_config_files
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
 from aiter.moev2.dispatch import tuned
 from aiter.moev2.problem import MoeProblem
@@ -756,6 +757,48 @@ def test_replaced_row_dispatch_304():
         ):
             got = resolve(**options)
             assert got == ck, (token, shape, limit, options, got)
+
+
+def test_fp8_blockscale_row_staged_dispatch():
+    """The FP8 block-scale backend (impl__flydsl_gfx942_fp8_blockscale__ rows)
+    has no separate stage 2 either: on every shipped row of it, a staged call
+    (fused_moe_prepare_stage2), with or without EP, takes the CK block-scale
+    pair, as on the flydsl_gfx942 rows (no table keeps a CK row these rows
+    replaced), and the plain call keeps the row."""
+    tables = [Path(aiter.__file__).parent / "configs/tuned_fmoe.csv"]
+    tables += model_config_files("tuned_fmoe")
+    rows = pd.concat(
+        table[table["kernelName1"].str.startswith(_FLYDSL_BLOCKSCALE_KERNEL_PREFIX)]
+        for table in (
+            pd.read_csv(path, dtype=str, keep_default_na=False) for path in tables
+        )
+        if "kernelName1" in table
+    )
+    assert len(rows), "no shipped FP8 block-scale rows"
+    for cu_num, group in rows.groupby("cu_num"):
+        with tuned_dispatch(int(cu_num), AITER_CONFIG_FMOE=None):
+            for _, row in group.iterrows():
+                token, model_dim, inter_dim, expert, topk = (
+                    int(row[c])
+                    for c in ("token", "model_dim", "inter_dim", "expert", "topk")
+                )
+                args = (
+                    token, model_dim, inter_dim, expert, topk, dtypes.bf16,
+                    dtypes.fp8, dtypes.fp8, QuantType.per_1x128, True,
+                    ActivationType.Silu, False, 0, 0,
+                )  # fmt: skip
+                config = row["kernelName1"].rpartition("__")[2]
+                ck = ck_block_scale_pair(
+                    16 if model_dim % 256 == inter_dim % 256 == 0 else 64,
+                    "silu",
+                    False,
+                )
+                for is_ep in (False, True):
+                    where = (cu_num, args[:5], is_ep)
+                    got = resolved(get_2stage_cfgs(*args, is_ep=is_ep))
+                    assert got == config, (where, got)
+                    got = resolved(_staged_2stage_cfgs(*args, is_ep=is_ep))
+                    assert got == ck, (where, got)
 
 
 def limit_table_dispatch(token, limit, rows):
