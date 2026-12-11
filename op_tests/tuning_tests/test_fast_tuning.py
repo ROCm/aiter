@@ -311,6 +311,107 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 merge()
             self.assertEqual((base.read_bytes(), overlay.read_bytes()), before)
 
+    def test_dedicated_serving_tables_reject_boolean_aliases_in_both_orders(self):
+        import tempfile
+
+        from aiter.jit.core import AITER_CONFIGS
+
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = (Path(directory) / n for n in ("a.csv", "b.csv"))
+            row = _ptpc_shapes([512])
+            row.assign(kernelName1="first", us=1).to_csv(first, index=False)
+            row.assign(
+                use_g1u1="1", doweight_stage1="0", kernelName1="second", us=2
+            ).to_csv(second, index=False)
+            original = (first.read_bytes(), second.read_bytes())
+            for table in ("tuned_swiglu_limit_fmoe", "tuned_stage2_fp8_fmoe"):
+                for order in ((first, second), (second, first)):
+                    with self.subTest(table=table, first=order[0].name):
+                        with self.assertRaisesRegex(
+                            RuntimeError, "Equivalent boolean and numeric MoE flags"
+                        ):
+                            AITER_CONFIGS.update_config_files(
+                                os.pathsep.join(map(str, order)),
+                                table,
+                                output_dir=directory,
+                            )
+                        self.assertEqual(
+                            (first.read_bytes(), second.read_bytes()), original
+                        )
+
+    def test_cli_skipped_exact_row_removed_during_search(self):
+        import tempfile
+
+        import pandas as pd
+
+        from aiter.ops.flydsl import fused_moe_gfx942
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([32768, 131072])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = list(shapes.columns)
+        tuner.columns = (
+            pd.read_csv(
+                REPO_ROOT
+                / "aiter/configs/model_configs/dsv41_flash_mi308x_tp4_ptpc_tuned_fmoe.csv",
+                nrows=0,
+            )
+            .columns.drop("_tag", errors="ignore")
+            .tolist()
+        )
+        tuner.name = "tuned_fmoe"
+        tuner.swiglu_limit_tag = ""
+        for remove in (True, False):
+            with (
+                self.subTest(remove=remove),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                source, output = (
+                    Path(directory) / n for n in ("input.csv", "tuned.csv")
+                )
+                shapes.to_csv(source, index=False)
+                stored = shapes.iloc[1:].assign(kernelName1="incumbent", us=100)
+                stored.to_csv(output, index=False)
+                args = SimpleNamespace(
+                    tune_file=str(output),
+                    untune_file=str(source),
+                    e2e_tune=True,
+                    all=False,
+                    last=False,
+                    verbose=False,
+                    select="latency",
+                )
+
+                def measure(
+                    *args, remove=remove, stored=stored, output=output, **kwargs
+                ):
+                    if remove:
+                        stored.iloc[:0].to_csv(output, index=False)
+                    return [{"status": "ok", "e2e_us": 60}]
+
+                with (
+                    mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                    mock.patch.object(tuner, "get_cu_num", return_value=80),
+                    mock.patch.object(
+                        fused_moe_gfx942,
+                        "get_tune_space",
+                        return_value=["32_128_128_True"],
+                    ),
+                    mock.patch.object(
+                        tuner,
+                        "_run_config_for_shapes",
+                        return_value=[{"status": "ok", "e2e_us": 100}],
+                    ),
+                    mock.patch.object(tuner, "run_config", side_effect=measure),
+                ):
+                    tuner.pre_process(args)
+                    self.assertEqual(tuner.untunedf.token.tolist(), [32768])
+                    tuner.e2e_tune(args)
+                self.assertEqual(
+                    sorted(pd.read_csv(output).token.tolist()),
+                    [] if remove else [32768, 131072],
+                )
+
     def test_concurrent_e2e_writers_keep_disjoint_and_first_overlapping_winners(self):
         import fcntl
         import multiprocessing

@@ -7307,6 +7307,7 @@ class FmoeTuner(TunerCommon):
             return pd.DataFrame()
 
     _legacy_table_gfx = None
+    _e2e_skipped_keys = frozenset()
 
     def _normalize_tuned_identity(self, frame):
         from aiter.jit.core import normalize_fmoe_flags
@@ -7324,6 +7325,7 @@ class FmoeTuner(TunerCommon):
         return frame
 
     def pre_process(self, args):
+        self._e2e_skipped_keys = frozenset()
         if args.all:
             self.get_retune_gemm_list(args)
         else:
@@ -7373,6 +7375,11 @@ class FmoeTuner(TunerCommon):
                         )
                         mask = keys.apply(tuple, axis=1).isin(
                             self.tunedf[dedup_cols].apply(tuple, axis=1)
+                        )
+                        # Skip timing exact incumbents, but keep their requested
+                        # buckets in the snapshot in case the incumbent disappears.
+                        self._e2e_skipped_keys = frozenset(
+                            keys[mask].itertuples(index=False, name=None)
                         )
                     else:
                         mask = self._already_tuned_mask(dedup_cols)
@@ -7585,6 +7592,7 @@ class FmoeTuner(TunerCommon):
                 index=False, name=None
             )
         )
+        requested.update(self._e2e_skipped_keys)
         additional = config_files.split(os.pathsep)[1:]
         if additional:
             tables = [

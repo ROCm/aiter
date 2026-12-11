@@ -638,7 +638,12 @@ class AITER_CONFIG:
 
         # Numeric columns compare as numbers, so 256 and 256.0 are one shape.
         numeric_keys = merge_df.apply(as_numbers)
-        moe_table = merge_name in ("tuned_fmoe", "tuned_grouped_fmoe")
+        moe_table = merge_name in (
+            "tuned_fmoe",
+            "tuned_grouped_fmoe",
+            "tuned_swiglu_limit_fmoe",
+            "tuned_stage2_fp8_fmoe",
+        )
         comparable = normalize_fmoe_flags(numeric_keys) if moe_table else numeric_keys
         duplicated_mask = comparable.duplicated(subset=dedup_keys, keep=False)
         if not duplicated_mask.any():
