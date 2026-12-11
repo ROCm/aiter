@@ -886,7 +886,12 @@ kernel 表（`PROF=1`，每次调用 us，4 个 rank 平均）：
 单卡 plan 测试只测 4.4 的顺序；生产者在测试里单独成一个 kernel（`send`，512 个单 wave 的 WG），
 因为一块 GPU 上放不下 4 个互相等对方行的 GEMM1。
 
-验证（12-11，c3-2，不用 GPU：`HIP_VISIBLE_DEVICES=-1 COMPILE_ONLY=1`，`/home/cguo/mega_bench/compile_step44_min.py`，
-tpr 256 EP4）：plan、GEMM1（含生产者）、GEMM2 三个 kernel 的 ISA 和精简前（`17196c4654`，开关取默认值）
-除了 kernel 名逐行相同（1144 / 1632 / 924 行），所以 4 卡输出和计时不变。测试里的 send kernel 也只编译过；
-单卡测试和 4 卡 MEGA-CHECK 还没跑（GPU 1 上有别人的任务）。
+验证（12-11，c3-2，`cguo_dsv41`）：
+
+- 不用 GPU（`HIP_VISIBLE_DEVICES=-1 COMPILE_ONLY=1`，`/home/cguo/mega_bench/compile_step44_min.py`，tpr 256 EP4）：
+  plan、GEMM1（含生产者）、GEMM2 三个 kernel 的 ISA 和精简前（`17196c4654`，开关取默认值）除了 kernel 名逐行相同
+  （1144 / 1632 / 924 行），所以 4 卡输出和计时不变。
+- GPU（10:38–10:41，`series_step44_min.sh`；开跑前连续 3 次检查没有别人的进程，跑的过程中也没有）：
+  - 单卡：plan + 生产者 4/4（生产者是测试里新的 send kernel），GEMM 25/25，p2p 4/4。
+  - 4 卡 tpr 256 2 层 MEGA-CHECK：精简后、精简前（`17196c4654` 的快照 `naive_step44_head/`，开关都取默认值）都 PASS（0.042257）；
+    两边 4 个 rank 的输出逐位相同（`MEGA_OUT_DUMP`，`cmp_pull_dumps.py`）。
