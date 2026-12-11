@@ -197,7 +197,7 @@ CASES = {
     "engine plan disagreement": ("routed", None, "disagree", {}),
     "engine output lifetime": ("routed", 100, "lifetime", {}),
     "memory routed 1024": ("routed", None, "memory", {"routed": True}),
-    "memory staged 1024": ("routed", None, "memory", {}),
+    "memory staged 1024": ("routed", None, "memory", {"routed": False}),
     "memory fixed-slot 128": (
         "routed",
         None,

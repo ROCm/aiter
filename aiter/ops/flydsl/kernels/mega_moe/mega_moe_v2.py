@@ -70,9 +70,8 @@ class MegaMoEV2:
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", stage2_p2p_quant: str = "auto",
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
-        combine_wire: str = "auto", device: int | None = None, post_gemm2_rmsnorm: bool = False,
-        post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved"):
+        large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = True,
+        combine_wire: str = "auto", device: int | None = None):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
         output ``y_k`` scaled by the bf16 ``post_gemm2_rms_weight`` the call passes (by ``1 + weight`` with
@@ -141,14 +140,13 @@ class MegaMoEV2:
         # device: the CUDA device index of the launches and buffers; None: rank (one process per GPU, in rank
         # order). Construct the instance with it current: the symmetric buffers go to the current device.
         self.dev = torch.device("cuda", rank if device is None else device)
-        # routed=True: the caller passes forward(max_tokens=...), so the fused routes this layout supports are
-        # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
-        # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
-        # small-input capacities either way.
+        # The fused routes this layout supports are built, and a call with max_tokens takes the one the plan picks
+        # (see MegaMoEBundlePlan.route_for); max_tokens=None runs the staged route. routed=False holds the staged
+        # route only, the memory of a caller that never passes max_tokens. small_m_mtprs pins the small-input
+        # capacities either way. fanout_masks seed the staged route's dispatch workspace only.
         self._bundle_plan = instance_bundle_plan(
             self.mtpr,
             arch=get_gfx_runtime(),
-            num_cu=torch.cuda.get_device_properties(self.dev).multi_processor_count,
             world_size=self.world_size,
             model_dim=self.model_dim,
             inter_dim=self.inter_dim,
@@ -157,7 +155,6 @@ class MegaMoEV2:
             quant=quant,
             swiglu_limit=self.swiglu_limit,
             act=self.act,
-            fanout_masks=self._initial_fanout_masks,
             small_m_mtprs=small_m_mtprs,
             routed=routed,
             stage2_p2p_quant=stage2_p2p_quant,
@@ -1425,11 +1422,12 @@ class MegaMoEV2:
         """forward() on input quantized by quantize().
 
         The small-input route takes bf16 input only, so this entry plans among the
-        staged and large-input routes: for a max_tokens the small-input route would
-        serve, forward() and forward_prequant() take different routes (and every
-        rank must use the same entry for a call). On a FUSED_ONLY_LAYOUTS instance
-        (no staged route) every call takes the large-input route; without it (a
-        capacity of at most the layout's small-input one) it raises.
+        staged and large-input routes: max_tokens=None runs the staged route (the
+        large-input route on a FUSED_ONLY_LAYOUTS instance, which has none), a
+        max_tokens the large-input route, which an instance below the LARGE_M_MTPRS
+        capacities does not build (the call is refused there). For a max_tokens the
+        small-input route would serve, forward() and forward_prequant() take
+        different routes (and every rank must use the same entry for a call).
         """
         post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
         out = self._moev2(
