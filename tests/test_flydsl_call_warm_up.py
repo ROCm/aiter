@@ -704,6 +704,60 @@ def test_torch_compile_traces_through_an_entry_without_a_graph_break(entry):
     assert cw._local.call is None and not entry
 
 
+
+_FIRST_CALL_COMPILED = r"""
+import sys, torch
+import torch._dynamo as dynamo
+import aiter.ops.flydsl.call_warm_up as cw
+
+assert cw._ACTIVE is None, cw._ACTIVE  # no entry call yet in this process
+
+def body(x, w, ids):
+    return (x @ w.t()) * 2 + ids.sum()
+
+wrapped = cw.replayed_entry("first_call_compiled", tokens=("x", "ids"))(body)
+
+def model(x, w, ids):
+    return wrapped(x, w, ids) + 1
+
+x, w = torch.randn(4, 8), torch.randn(3, 8)
+ids = torch.ones(4, 2, dtype=torch.int32)
+explained = dynamo.explain(model)(x, w, ids)
+assert explained.graph_break_count == 0, explained.break_reasons
+dynamo.reset()
+compiled = torch.compile(model, backend="eager", fullgraph=True)
+out = compiled(x, w, ids)
+assert torch.equal(out, (x @ w.t()) * 2 + ids.sum() + 1)
+assert cw._ACTIVE is None, cw._ACTIVE  # the trace did not activate it
+# An eager call after it activates it as usual; the compiled model is not
+# recompiled for it (it guards on none of the module's state).
+model(x, w, ids)
+counters = dynamo.utils.counters["stats"]["unique_graphs"]
+compiled(x, w, ids)
+assert dynamo.utils.counters["stats"]["unique_graphs"] == counters
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("warm_up", ["1", "0"])
+def test_a_process_first_entry_call_under_torch_compile_fullgraph(warm_up):
+    """A process whose first entry call is one torch.compile traces (a model
+    compiled before any eager call): one graph, also with ``fullgraph=True``,
+    with the warm-up on or off. Its own process: the switches are read at a
+    process's first entry call."""
+    env = dict(os.environ, AITER_FLYDSL_AOT_WARM_UP=warm_up)
+    done = subprocess.run(
+        [sys.executable, "-c", _FIRST_CALL_COMPILED],
+        env=env,
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode == 0 and done.stdout.strip().endswith("ok"), (
+        done.stdout[-2000:] + done.stderr[-4000:]
+    )
+
 # --- Frames: where a call is warmed up ---------------------------------------
 
 

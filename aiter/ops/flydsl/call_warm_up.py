@@ -62,6 +62,8 @@ import sys
 import threading
 from pathlib import Path
 
+from torch.compiler import is_compiling as _compiling
+
 from aiter.aot.flydsl import env as aot_env
 from aiter.aot.flydsl.env import env_flag
 
@@ -1263,6 +1265,13 @@ def replayed_entry(name: str, **declared):
 
         @functools.wraps(fn)
         def call(*args, **kwargs):
+            # Under torch.compile the wrapper is not there: dynamo traces
+            # ``fn`` alone, and reads none of this module's state (no lock to
+            # enter at a process's first entry call, no guard on ``_FAST``
+            # to recompile at when it flips). Nothing is warmed up for a
+            # trace anyway (``_settle_call``).
+            if _compiling():
+                return fn(*args, **kwargs)
             # All a call pays: its frame, set and taken down.
             if _FAST:
                 local = _local
@@ -1302,6 +1311,8 @@ def replayed_instance(name: str, **declared):
 
         @functools.wraps(init)
         def __init__(self, *args, **kwargs):
+            if _compiling():
+                return init(self, *args, **kwargs)
             active = _ACTIVE
             if active is None:
                 active = _activate()
@@ -1332,7 +1343,7 @@ def replayed_instance(name: str, **declared):
             @functools.wraps(method)
             def call(self, *args, **kwargs):
                 signature = getattr(self, "_flydsl_call_signature", None)
-                if signature is None:
+                if signature is None or _compiling():
                     return method(self, *args, **kwargs)
                 local = _local
                 outer = local.call
