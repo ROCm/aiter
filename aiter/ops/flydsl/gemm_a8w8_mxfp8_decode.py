@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""K-wave decode backend for the FlyDSL mxfp8 (1x32 / 32x32 e8m0) bpreshuffle GEMM on gfx950.
+"""Decode backends for the FlyDSL mxfp8 (1x32 / 32x32 e8m0) bpreshuffle GEMM on gfx950, with
+their kernels in ``kernels/mxfp8_gemm_decode.py``:
 
-The kernel (``kernels/mxfp8_gemm_kwave_decode.py``) splits K over the waves of a workgroup
-and adds their partial sums in LDS: a decode-size GEMM gets the parallelism of a split-K
-without the fp32 workspace and the reduce launch. Same operands as the mxpsh / 8-wave /
-4-wave backends: row-major fp8 A and row-major e8m0 x_scale (read as is), WQ in
-``shuffle_weight(.., (16, 16))``, w_scale row-major 32x32 [N / 32, K / 32] (read as is) or
-1x32 [N, K / 32] (brought into ``shuffle_scale_a16w4`` order once per scale tensor, the
-4-wave backend's cache).
+- K-wave (``flydsl_mxfp8_kw_*``): K split over the waves of a workgroup, partial sums added
+  in LDS: a decode-size GEMM gets the parallelism of a split-K without the fp32 workspace
+  and the reduce launch.
+- decsk (``flydsl_mxfp8_decsk_*``, below): K split over workgroups (MFMA + loader waves),
+  summed in a fixed order in one launch.
+
+Same operands as the mxpsh / 8-wave / 4-wave backends: row-major fp8 A and row-major e8m0
+x_scale (read as is), WQ in ``shuffle_weight(.., (16, 16))``, w_scale row-major 32x32
+[N / 32, K / 32] (read as is) or 1x32 [N, K / 32] (brought into ``shuffle_scale_a16w4``
+order once per scale tensor, the 4-wave backend's cache).
 """
 
 from __future__ import annotations
@@ -62,7 +66,7 @@ def fits_shape(M: int, N: int, K: int, cfg: dict) -> bool:
     and whole 32-column scale groups, K whole 256-K blocks per K-wave with the LDS budget
     met, 32-bit offsets (byte offsets of A, its scales and the bf16 output); tiles of
     whole 16x16 MFMA tiles."""
-    from .kernels.mxfp8_gemm_kwave_decode import config_ok
+    from .kernels.mxfp8_gemm_decode import config_ok
 
     if not _tile_ok(cfg["block_m"], cfg["block_n"]):
         return False
@@ -79,7 +83,7 @@ def fits_shape(M: int, N: int, K: int, cfg: dict) -> bool:
 def compile_mxfp8_kwave_gemm(
     *, N: int, K: int, block_m: int, block_n: int, k_waves: int, depth: int, w32: bool
 ):
-    from .kernels.mxfp8_gemm_kwave_decode import compile_mxfp8_gemm_kwave
+    from .kernels.mxfp8_gemm_decode import compile_mxfp8_gemm_kwave
     from .kernels.tensor_shim import set_kernarg_preload
 
     return set_kernarg_preload(
@@ -229,6 +233,198 @@ def run_gemm_a8w8_mxfp8_kwave(
         else torch.empty_like(Out, memory_format=torch.contiguous_format)
     )
     _launch(XQ, WQ, x_scale, w_scale, out_c, plan, w_scale_block == "32x32")
+    if out_c is not Out:
+        Out.copy_(out_c)
+    return Out
+
+
+# ---------------------------------------------------------------------------
+# decsk: the decode split-K GEMM (``kernels.mxfp8_gemm_decode.compile_mxfp8_gemm_decsk``),
+# named as the bmm rows: flydsl_mxfp8_decsk_t{BM}x{BN}x128_w1x{MFMA waves}_sk{K splits}_bd{W lookahead}.
+# A workgroup is 8 waves: the w1x<n> MFMA waves split the BN columns, the other 8 - n load A.
+# ---------------------------------------------------------------------------
+DECSK_PREFIX = "flydsl_mxfp8_decsk"
+DECSK_WAVES = 8
+_DECSK_NAME_RE = re.compile(
+    rf"^{DECSK_PREFIX}_t(?P<bm>\d+)x(?P<bn>\d+)x128_w1x(?P<nwm>[1-7])_sk(?P<ks>\d+)_bd(?P<lw>\d+)$"
+)
+# Epoch counters: one zeroed set per (device, stream). Calls on one stream never overlap, so they
+# share a set; a graph uses its capture stream's set and must not replay concurrently with another
+# graph captured on that stream. A call waits for its counters to advance one epoch past the value
+# it found (rounded down to an epoch), so a set may be re-zeroed between calls.
+_DECSK_COUNTERS: dict = {}
+
+
+def make_mxfp8_decsk_kernel_name(
+    block_m: int, block_n: int, split_k: int, mfma_waves: int, lookahead: int
+) -> str:
+    return f"{DECSK_PREFIX}_t{block_m}x{block_n}x128_w1x{mfma_waves}_sk{split_k}_bd{lookahead}"
+
+
+def parse_mxfp8_decsk_kernel_name(name: str) -> dict | None:
+    """Parse a ``flydsl_mxfp8_decsk_`` kernelName into its config dict, or None."""
+    m = _DECSK_NAME_RE.fullmatch(name)
+    if m is None:
+        return None
+    bm, bn, nwm = int(m["bm"]), int(m["bn"]), int(m["nwm"])
+    if bm == 0 or bm % 16 or bn % (16 * nwm):
+        return None
+    return {
+        "block_m": bm,
+        "block_n": bn,
+        "split_k": int(m["ks"]),
+        "mfma_waves": nwm,
+        "lookahead": int(m["lw"]),
+    }
+
+
+def _decsk_args(cfg: dict) -> dict:
+    return {
+        "RT": cfg["block_m"] // 16,
+        "NIW": cfg["block_n"] // (16 * cfg["mfma_waves"]),
+        "NWM": cfg["mfma_waves"],
+        "NL": DECSK_WAVES - cfg["mfma_waves"],
+        "KS": cfg["split_k"],
+        "LW": cfg["lookahead"],
+    }
+
+
+def fits_shape_decsk(M: int, N: int, K: int, cfg: dict) -> bool:
+    """The decsk kernel's contract: its static constraints, every workgroup resident
+    (grid <= ``DECSK_GRID_MAX``: the splits of a tile wait for each other) and 32-bit offsets.
+    """
+    from .kernels.mxfp8_gemm_decode import (
+        DECSK_GRID_MAX,
+        decsk_config_ok,
+        decsk_geometry,
+    )
+
+    a = _decsk_args(cfg)
+    if M <= 0 or not decsk_config_ok(N, K, **a):
+        return False
+    grid = decsk_geometry(N, M, a["RT"], a["NIW"], a["NWM"], a["KS"])[0]
+    return (
+        grid <= DECSK_GRID_MAX
+        and M * K < _I32_MAX
+        and M * N * 2 < _I32_MAX
+        and N * K < _I32_MAX
+    )
+
+
+def decsk_plan(
+    kernel_name: str,
+    w_scale_block: str,
+    a_shape: tuple,
+    b_shape: tuple,
+    w_scale_shape: tuple,
+) -> dict | None:
+    """The config a decsk kernelName runs A [M, K] x B [N, K] with, or None where it does not
+    (not a decsk name, a w_scale block other than 1x32 / 32x32 or of another shape, a shape
+    outside ``fits_shape_decsk``: a padded-M lookup can hand a row to an M it does not take).
+    """
+    cfg = parse_mxfp8_decsk_kernel_name(kernel_name)
+    if cfg is None or w_scale_block not in ("1x32", "32x32"):
+        return None
+    if len(a_shape) != 2 or len(b_shape) != 2 or a_shape[1] != b_shape[1]:
+        return None
+    (M, K), N = a_shape, b_shape[0]
+    w_rows = N // SCALE_GROUP if w_scale_block == "32x32" else N
+    if tuple(w_scale_shape) != (w_rows, K // SCALE_GROUP):
+        return None
+    return cfg if fits_shape_decsk(M, N, K, cfg) else None
+
+
+@aot_factory("gemm_a8w8_mxfp8_decsk")
+@functools.lru_cache(maxsize=256)
+def compile_mxfp8_decsk_gemm(
+    *, N: int, K: int, RT: int, NIW: int, NWM: int, NL: int, KS: int, LW: int, w32: bool
+):
+    from .kernels.mxfp8_gemm_decode import compile_mxfp8_gemm_decsk
+    from .kernels.tensor_shim import set_kernarg_preload
+
+    return set_kernarg_preload(
+        compile_mxfp8_gemm_decsk(
+            N=N, K=K, RT=RT, NIW=NIW, NWM=NWM, NL=NL, KS=KS, LW=LW, w32=bool(w32)
+        ),
+        16,
+    )
+
+
+def _decsk_counters(device: torch.device) -> Tensor:
+    from .kernels.mxfp8_gemm_decode import DECSK_CNT_STRIDE, DECSK_GRID_MAX
+
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    cnt = _DECSK_COUNTERS.get(key)
+    if cnt is None:
+        # >= 2 splits, <= 8 waves a workgroup. Inside a CUDA-graph capture the set comes from
+        # the graph's pool and its zeroing is captured too: every replay re-zeroes it before
+        # its first decsk call (no call in flight then), which the relative epoch wait allows.
+        cnt = torch.zeros(
+            DECSK_GRID_MAX // 2 * 8 * DECSK_CNT_STRIDE, dtype=torch.int32, device=device
+        )
+        _DECSK_COUNTERS[key] = cnt
+    return cnt
+
+
+def run_gemm_a8w8_mxfp8_decsk(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    cfg: dict,
+    w_scale_block: str,
+) -> Tensor:
+    """Run the decsk GEMM into the bf16 ``Out`` [M, N] with the :func:`decsk_plan` the
+    dispatcher looked up: XQ (M, K) fp8 row-major, WQ (N, K) ``shuffle_weight(.., (16, 16))``,
+    x_scale [M, K/32] row-major e8m0, w_scale 32x32 [N/32, K/32] row-major or 1x32 [N, K/32]
+    (shuffled once per tensor, the 4-wave backend's cache). One launch, its own fixed-order
+    split-K sum (deterministic); the first call on a stream creates its counters (inside a
+    CUDA-graph capture too: the graph then re-zeroes them on every replay)."""
+    from .gemm_a8w8_mxfp8_4wave import _w_scale_shuffled
+    from .kernels.mxfp8_gemm_decode import decsk_geometry
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg
+
+    dev = XQ.device
+    if (
+        WQ.device != dev
+        or x_scale.device != dev
+        or w_scale.device != dev
+        or Out.device != dev
+    ):
+        raise ValueError("[FlyDSL mxfp8 decsk] every operand must be on A's device")
+    if not x_scale.is_contiguous() or not w_scale.is_contiguous():
+        raise ValueError("[FlyDSL mxfp8 decsk] x_scale / w_scale must be contiguous")
+    M, K = int(XQ.shape[0]), int(XQ.shape[1])
+    N = int(WQ.shape[0])
+    a = _decsk_args(cfg)
+    grid, n_mb, _, slab_bytes = decsk_geometry(
+        N, M, a["RT"], a["NIW"], a["NWM"], a["KS"]
+    )
+    w32 = w_scale_block == "32x32"
+    out_c = (
+        Out
+        if Out.is_contiguous()
+        else torch.empty_like(Out, memory_format=torch.contiguous_format)
+    )
+    with torch.cuda.device(dev):
+        ws = w_scale.view(torch.uint8).view(-1) if w32 else _w_scale_shuffled(w_scale)
+        slab = torch.empty(slab_bytes, dtype=torch.uint8, device=dev)
+        _run_compiled(
+            compile_mxfp8_decsk_gemm.lazy(N=N, K=K, w32=w32, **a),
+            XQ.contiguous().view(torch.int8).view(-1),
+            WQ.contiguous().view(torch.int8).view(-1),
+            out_c.view(-1),
+            x_scale.view(torch.uint8).view(-1),
+            ws,
+            slab,
+            _decsk_counters(dev),
+            M,
+            n_mb,
+            grid,
+            current_stream_arg(dev),
+            specialization_key=dev,
+        )
     if out_c is not Out:
         Out.copy_(out_c)
     return Out

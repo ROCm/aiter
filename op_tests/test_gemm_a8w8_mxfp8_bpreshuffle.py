@@ -135,6 +135,20 @@ KWAVE_TILES_GFX950 = [
 ]
 KWAVE_W_SCALE_BLOCKS = ["32x32", "1x32"]
 
+# gfx950 decsk (decode split-K) rows (M, N, K, tile): MFMA + loader waves, K split over
+# workgroups with an in-kernel fixed-order sum. An odd 16-row tile count (RT 13, a 590-row
+# M over 3 m-blocks), odd 16-column tiles a MFMA wave (NIW 1 and 3: the W-scale half shift),
+# K split 3 and 4 ways, an A-scale row of 40 bytes (4-byte panel chunks, rotated), M not a
+# multiple of the tile.
+DECSK_CASES_GFX950 = [
+    (250, 5120, 8192, "t96x128x128_w1x4_sk2_bd2"),
+    (590, 5120, 8192, "t208x128x128_w1x4_sk2_bd1"),
+    (500, 4608, 5120, "t176x128x128_w1x4_sk2_bd1"),
+    (720, 4608, 5120, "t144x192x128_w1x4_sk2_bd1"),
+    (288, 1792, 5120, "t144x64x128_w1x4_sk4_bd2"),
+    (288, 5120, 2304, "t144x128x128_w1x4_sk3_bd2"),
+]
+
 # gfx950 mxpsh ``_sp`` (M, N, K, tile): DSv4.1 decode rows (dsv41 mxscale table), then
 # deep prefetch (PF 7-8) with a partial last M tile. K tiles past the scale ring
 # (SC_NB chunks of 4) wrap it at PF 3 (M=288/384, split-K included) and PF 7-8.
@@ -311,7 +325,10 @@ def test_gemm_gfx950(m, n, k, kernel, w_scale_block):
     - mxpsh ``_pf_sp``: the same kernel without ``_sp``, whose bits ``_sp`` must match
       (same MFMAs, same K order) over repeated runs, where a scale read racing its
       DMA would show as a flaky mismatch."""
-    from aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave import parse_mxfp8_kwave_kernel_name
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
+        parse_mxfp8_decsk_kernel_name,
+        parse_mxfp8_kwave_kernel_name,
+    )
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
         parse_kernel_name,
     )
@@ -323,7 +340,8 @@ def test_gemm_gfx950(m, n, k, kernel, w_scale_block):
         assert parse_kernel_name(kernel)["scale_prefetch"], kernel
         assert not parse_kernel_name(baseline)["scale_prefetch"], baseline
     else:
-        assert parse_mxfp8_kwave_kernel_name(kernel) is not None, kernel
+        decsk = parse_mxfp8_decsk_kernel_name(kernel) is not None
+        assert decsk or parse_mxfp8_kwave_kernel_name(kernel) is not None, kernel
 
     g = torch.Generator(device="cuda").manual_seed(0)
     x = (torch.randn(m, k, generator=g) * 2).to(dtypes.fp8)
@@ -346,23 +364,28 @@ def test_gemm_gfx950(m, n, k, kernel, w_scale_block):
     nbytes = m * k + n * k + m * n * 2
     ret = {"gfx": get_gfx()}
     outs = {}
-    from aiter.ops.flydsl import gemm_a8w8_mxfp8_kwave as kwave_mod
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_decode as decode_mod
 
     for cname, kname in {"kernel": kernel, "baseline": baseline}.items():
         out = outs[cname] = nan_out.clone()
         # the dispatcher falls back to the mxpsh heuristic when a K-wave row does not
-        # run the shape: the K-wave entry must actually have run (and only for it)
+        # run the shape: the K-wave (or decsk) entry must actually have run (and only
+        # for it)
         with mock.patch.object(
-            kwave_mod,
+            decode_mod,
             "run_gemm_a8w8_mxfp8_kwave",
-            wraps=kwave_mod.run_gemm_a8w8_mxfp8_kwave,
-        ) as kwave_spy:
+            wraps=decode_mod.run_gemm_a8w8_mxfp8_kwave,
+        ) as kwave_spy, mock.patch.object(
+            decode_mod,
+            "run_gemm_a8w8_mxfp8_decsk",
+            wraps=decode_mod.run_gemm_a8w8_mxfp8_decsk,
+        ) as decsk_spy:
             _, us = run_perftest(
                 run_gemm_a8w8_mxfp8_gfx950,
                 x, wsh, xs, ws, out, kname, w_scale_block,
                 num_iters=20, num_warmup=3,
             )  # fmt: skip
-        ran_kwave = kwave_spy.call_count > 0
+        ran_kwave = kwave_spy.call_count + decsk_spy.call_count > 0
         assert ran_kwave == (cname == "kernel" and not sp), (kname, ran_kwave)
         assert not torch.isnan(out).any(), f"{kname}: unwritten output elements"
         err = checkAllclose(
@@ -375,12 +398,18 @@ def test_gemm_gfx950(m, n, k, kernel, w_scale_block):
         ret[f"{cname} err"] = err
 
     same = []
+    if not sp and decsk:
+        # the split-K sum runs in split order whichever workgroup arrives last
+        for _ in range(3):
+            got = nan_out.clone()
+            run_gemm_a8w8_mxfp8_gfx950(x, wsh, xs, ws, got, kernel, w_scale_block)
+            same.append((got, outs["kernel"]))
     if sp:
         for _ in range(5):
             got = nan_out.clone()
             run_gemm_a8w8_mxfp8_gfx950(x, wsh, xs, ws, got, kernel, w_scale_block)
             same.append((got, outs["baseline"]))
-    elif w_scale_block == "1x32":
+    if not sp and w_scale_block == "1x32":
         # the 1x32 form of the 32x32 scale goes through the shuffled-scale path: same sums
         ws32_as_1x32 = ws32.view(torch.uint8).repeat_interleave(32, 0)
         out1, out32 = nan_out.clone(), nan_out.clone()
@@ -392,6 +421,58 @@ def test_gemm_gfx950(m, n, k, kernel, w_scale_block):
     for a, b in same:
         assert torch.equal(a.view(torch.int16), b.view(torch.int16)), kernel
     return ret
+
+
+def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_bd1"):
+    """A decsk row captured in a CUDA graph twice (its epoch counters advance on every
+    launch), replayed three times, then run eagerly on the capture stream: every output
+    bitwise equal to the eager call. Twice: with the counters created by an eager call on
+    the capture stream first (warm), and created inside the capture (cold: the graph
+    re-zeroes them on every replay)."""
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+
+    name = f"flydsl_mxfp8_decsk_{tile}"
+    g = torch.Generator(device="cuda").manual_seed(1)
+    x = (torch.randn(m, k, generator=g) * 2).to(dtypes.fp8)
+    w = shuffle_weight(
+        (torch.randn(n, k, generator=g) * 2).to(dtypes.fp8), layout=(16, 16)
+    )
+    xs, ws = (
+        torch.randint(122, 133, shape, dtype=torch.uint8, generator=g).view(
+            dtypes.fp8_e8m0
+        )
+        for shape in ((m, k // 32), (n // 32, k // 32))
+    )
+    ref = torch.empty(m, n, dtype=dtypes.bf16)
+    run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, ref, name, "32x32")
+    torch.cuda.synchronize()
+
+    def same(o):
+        return torch.equal(o.view(torch.int16), ref.view(torch.int16))
+
+    for warm in (True, False):
+        outs = [torch.full((m, n), float("nan"), dtype=dtypes.bf16) for _ in range(2)]
+        stream = torch.cuda.Stream()
+        if warm:
+            with torch.cuda.stream(stream):
+                run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, outs[0], name, "32x32")
+            torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            for o in outs:
+                run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, o, name, "32x32")
+        for _ in range(3):
+            for o in outs:
+                o.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            assert all(same(o) for o in outs), (name, warm)
+        outs[0].fill_(float("nan"))
+        with torch.cuda.stream(stream):
+            run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, outs[0], name, "32x32")
+        torch.cuda.synchronize()
+        assert same(outs[0]), (name, warm, "eager after replays")
+    aiter.logger.info("decsk CUDA-graph replay (warm and cold capture): OK")
 
 
 def test_bad_out_raises(m=17, n=5120, k=8192):
@@ -473,16 +554,18 @@ def test_npl_runs_without_preload():
 
 
 def kwave_table_cases():
-    """One case per K-wave tile the DSv4.1 mxscale table names, at its smallest-M row
+    """One case per K-wave / decsk tile the DSv4.1 mxscale table names, at its smallest-M row
     (M, N, K, w_scale_block): every tile a row can run, at a shape it runs."""
     path = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE
     table = pd.read_csv(path)
     table = table[
         (table["gfx"] == "gfx950")
-        & table["kernelName"].str.startswith("flydsl_mxfp8_kw_", na=False)
+        & table["kernelName"].str.startswith(
+            ("flydsl_mxfp8_kw_", "flydsl_mxfp8_decsk_"), na=False
+        )
     ].sort_values("M")
     rows = table.drop_duplicates("kernelName")
-    assert len(rows), f"no K-wave row in {path}"
+    assert len(rows), f"no K-wave / decsk row in {path}"
     return [
         (int(r.M), int(r.N), int(r.K), r.kernelName, r.w_scale_block)
         for r in rows.itertuples()
@@ -543,12 +626,13 @@ if __name__ == "__main__":
             shapes = shapes + RAGGED_K_MNK_GFX950
         summarize("gemm_a8w8_mxfp8_bpreshuffle", [test_gemm(*mnk) for mnk in shapes])
     if get_gfx() == "gfx950":
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave import (
+        from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
             fits_shape,
             make_mxfp8_kwave_kernel_name,
         )
 
         test_bad_out_raises()
+        test_decsk_graph_replay()
         test_npl_runs_without_preload()
 
         cases = [
@@ -563,6 +647,12 @@ if __name__ == "__main__":
         ]
         assert cases, "no K-wave (shape, tile) pair fits"
         cases += kwave_table_cases()
+        cases += [
+            (m, n, k, f"flydsl_mxfp8_decsk_{tile}", wsb)
+            for wsb, (m, n, k, tile) in itertools.product(
+                KWAVE_W_SCALE_BLOCKS, DECSK_CASES_GFX950
+            )
+        ]
         cases += [
             (m, n, k, f"flydsl_mxpsh_{tile}_pf_sp", wsb)
             for wsb, (m, n, k, tile) in itertools.product(

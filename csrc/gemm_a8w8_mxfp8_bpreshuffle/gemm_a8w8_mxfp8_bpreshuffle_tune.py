@@ -2,9 +2,10 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Tune gemm_a8w8_mxfp8_bpreshuffle (FP8 GEMM, e8m0 microscales) on gfx950.
 
-gfx950 runs two FlyDSL pipelines on unshuffled row-major scales (x_scale
-[M, K/32], w_scale [N, K/32]): the mxpsh kernel and the 8-wave 256x256 one
-(ids from 1_000_000). Every candidate of both that fits the shape is timed,
+gfx950 runs the FlyDSL pipelines of MXFP8_ROW_PIPELINES on unshuffled row-major
+scales (x_scale [M, K/32], w_scale [N, K/32]): mxpsh, the 8-wave 256x256 kernel
+(ids from 1_000_000), the 4-wave one (6_000_000) and the decode backend (K-wave
+from 8_000_000, decsk from 9_000_000). Every candidate that fits the shape is timed,
 and so is the batched GEMM at B = 1 (bmm, on the same scales). Its candidates
 are the tuned bmm kernels of the shape's N and K at M/2..2M in this table and
 in gemm_a8w8_blockscale_bpreshuffle's e8m0 table (any block), else that
