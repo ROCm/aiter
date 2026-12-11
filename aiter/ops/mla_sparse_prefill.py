@@ -614,7 +614,9 @@ def get_mla_sparse_prefill_v41_backend(
     "opus" retains FP8 Q plus Q scales and returns BF16 attention output.
     q_scale_dtype applies only to OPUS; the ASM entry has no Q scale input.
     rope_dim, cos_dtype and sin_dtype apply only to the fused ASM entry and
-    default to its RoPE table contract.
+    default to its RoPE table contract. ``rope_dim`` is the rotary head width.
+    The fused entry expects half-width cos/sin tables ``[P, rope_dim // 2]``
+    and int64 positions ``[N]``.
 
     Returns ``"asm"``, ``"opus"`` or ``None`` when the intended configuration
     is unsupported. ``q_shape`` is the concrete host shape ``(N, H, D)``;
@@ -1558,6 +1560,7 @@ def mla_sparse_prefill_v41(
 
 
 __all__ = [
+    # Deprecated spelling of mla_sparse_prefill_v41_fused, kept for compatibility.
     "_asm_sparse_prefill_v41",
     "get_mla_sparse_prefill_v41_backend",
     "mla_sparse_prefill",
