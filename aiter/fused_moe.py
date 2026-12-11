@@ -1056,6 +1056,9 @@ def fused_moe_(
     maybe_tokens=("output", "a1_scale", "a2_scale"),
     opaque_when_set=("stage2_scatter",),
     stand_ins=(("_stage2_override", ORDINARY_STAGE2),),
+    # fused_moe_prepare_stage2(config_shape=(topk * M, 1)): the config of
+    # the repeated input, which follows M.
+    scaled=(("_config_shape", 0),),
     **MOE_REPLAY,
 )
 def _fused_moe_impl(

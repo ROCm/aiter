@@ -73,6 +73,7 @@ from .call_signature import (  # noqa: F401  (re-exported: the replay, tests)
     Opaque,
     StandIn,
     TensorSpec,
+    TokenMultiple,
     Unreplayable,
     capture,
     covers,
@@ -149,6 +150,11 @@ class Entry:
     (``call_signature.token_dim``), which a single call may leave open.
     ``normalize``: (parameter, value) pairs the signature holds that value
     for (a MegaMoE instance's rank: the kernels take the rank at launch).
+    ``scaled``: (parameter, index) pairs: an item of a tuple parameter that
+    a caller sets to a whole multiple of the token count (``_config_shape``:
+    the config of ``topk * M`` tokens at top-1), which the signature holds
+    as that multiple (``call_signature.TokenMultiple``), so that one
+    signature serves every M and a replay at M passes the multiple of it.
     ``stand_ins``: (parameter, ``module:function``) pairs: a hook of the
     caller's (a closure no replay can remake) that the replay passes that
     function for, where the call sets it. ``opaque_when_set``: parameters
@@ -180,6 +186,7 @@ class Entry:
     maybe_tokens: tuple = ()
     pads: tuple = ()
     normalize: tuple = ()
+    scaled: tuple = ()
     stand_ins: tuple = ()
     opaque_when_set: tuple = ()
     tiles: bool = False
@@ -197,6 +204,7 @@ class Entry:
             *self.maybe_tokens,
             *(k for k, _ in self.pads),
             *(k for k, _ in self.normalize),
+            *(k for k, _ in self.scaled),
             *(k for k, _ in self.stand_ins),
             *self.opaque_when_set,
         )

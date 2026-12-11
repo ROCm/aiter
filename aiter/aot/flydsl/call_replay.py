@@ -192,16 +192,38 @@ def _sizes(signature) -> set:
     }
 
 
+def _factors(signature) -> set:
+    """The multiples of M the call passes besides M itself
+    (``call_signature.TokenMultiple``: a config looked up for ``k * M``
+    tokens)."""
+    from aiter.ops.flydsl.call_signature import DictSpec, SeqSpec, TokenMultiple
+
+    factors, specs = set(), [spec for _, spec in signature.args]
+    while specs:
+        spec = specs.pop()
+        if isinstance(spec, TokenMultiple):
+            factors.add(spec.factor)
+        elif isinstance(spec, SeqSpec):
+            specs += spec.items
+        elif isinstance(spec, DictSpec):
+            specs += [v for _, v in spec.items]
+    factors.discard(1)
+    return factors
+
+
 def token_points(
     captured: int | None,
     bound: int,
     tables=(),
     tiles: bool = False,
     sizes=None,
+    factors=(),
 ) -> list:
     """The M a call entry is replayed at first (see the module doc):
     ``tables`` are its tuned tables (``sizes``: see :func:`_tuned_tokens`),
-    and with ``tiles`` every tile edge is one."""
+    and with ``tiles`` every tile edge is one. ``factors``: the multiples of
+    M the call also looks its tables up at (:func:`_factors`), whose
+    boundaries are at M = the boundary divided by the multiple."""
     points = set(range(17))
     power = 16
     while power <= bound:
@@ -220,6 +242,7 @@ def token_points(
         edges += [int(b) for b in activation_dtype_bounds()]
     except (ImportError, TypeError, ValueError):
         pass
+    edges += [edge // factor for edge in edges for factor in factors]
     if tiles:
         edges += range(_TILE, min(bound, _TILE_DENSE) + 1, _TILE)
         edges += range(_TILE_DENSE, min(bound, _TILE_FAR) + 1, 256)
@@ -638,6 +661,7 @@ def _replay(signature, entry) -> bool:
                 tables=sorted(tables),
                 tiles=entry.tiles,
                 sizes=_sizes(signature),
+                factors=_factors(signature),
             )
             named.update(_name_points([m for m in points if m not in named]))
         absent = None

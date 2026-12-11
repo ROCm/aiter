@@ -29,6 +29,8 @@ tensor              ``TensorSpec``: shape (the token dimension blanked
                     ``data_ptr() % 16`` and ``% 4``), and the attributes
                     of ``TENSOR_ATTRS`` it carries
 a caller's hook     ``StandIn``: what the entry declares in its place
+k * M               ``TokenMultiple``: an item the entry declares a whole
+                    multiple of the token count (``Entry.scaled``)
 anything else       ``Opaque``: the call is not replayed
 ==================  =====================================================
 
@@ -151,6 +153,17 @@ class StandIn:
     passes ``target`` (``module:function``) for it."""
 
     target: str
+
+
+@dataclasses.dataclass(frozen=True)
+class TokenMultiple:
+    """An int that is ``factor`` times the token count M (``Entry.scaled``):
+    a replay at M passes ``factor * M``."""
+
+    factor: int
+
+    def __repr__(self) -> str:
+        return f"{self.factor}*M"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -357,6 +370,8 @@ def to_json(spec):
         return {"opaque": spec.type_name}
     if isinstance(spec, StandIn):
         return {"stand_in": spec.target}
+    if isinstance(spec, TokenMultiple):
+        return {"token_multiple": spec.factor}
     if isinstance(spec, TensorSpec):
         data = dataclasses.asdict(spec)
         data["attrs"] = {k: to_json(v) for k, v in spec.attrs}
@@ -390,6 +405,8 @@ def from_json(data):
         return Opaque(data["opaque"])
     if "stand_in" in data:
         return StandIn(data["stand_in"])
+    if "token_multiple" in data:
+        return TokenMultiple(int(data["token_multiple"]))
     if "tensor" in data:
         t = dict(data["tensor"])
         return TensorSpec(
@@ -507,6 +524,24 @@ def _is_set(value) -> bool:
     return not (type(value) is int and value == 0)
 
 
+def _scaled_spec(value, items, m: int | None):
+    """The spec of a tuple or list ``value`` whose ``items`` (indices) the
+    entry declares multiples of the token count (``Entry.scaled``): each
+    such item that is a whole multiple of ``m`` is a ``TokenMultiple``. One
+    that is not (a fixed value a caller passes, or a call of no tokens,
+    which tells no factor) stays as it is: a value of the signature."""
+    spec = spec_of(value)
+    if not isinstance(spec, SeqSpec) or not m:
+        return spec
+    specs = list(spec.items)
+    for index in items:
+        if -len(specs) <= index < len(specs):
+            item = value[index]
+            if type(item) is int and item > 0 and item % m == 0:
+                specs[index] = TokenMultiple(item // m)
+    return SeqSpec(spec.kind, tuple(specs))
+
+
 def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSignature:
     """The signature of a call of ``entry`` (``call_warm_up.Entry``, named
     ``name``) with arguments ``bound``."""
@@ -524,6 +559,9 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
             break
     stand_ins, normalize = dict(entry.stand_ins), dict(entry.normalize)
     declared_pads = dict(entry.pads)
+    scaled: dict = {}
+    for arg, index in entry.scaled:
+        scaled.setdefault(arg, []).append(index)
     args = []
     for arg, value in bound.items():
         if arg in entry.opaque_when_set and _is_set(value):
@@ -534,6 +572,9 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
             continue
         if arg in normalize:
             value = normalize[arg]
+        if arg in scaled and isinstance(value, (tuple, list)):
+            args.append((arg, _scaled_spec(value, scaled[arg], m)))
+            continue
         token = None
         if (
             m is not None
@@ -675,6 +716,10 @@ def remake(spec, m: int | None = None):
         return {k: remake(v, m) for k, v in spec.items}
     if isinstance(spec, StandIn):
         return resolve(spec.target)
+    if isinstance(spec, TokenMultiple):
+        if m is None:
+            raise ValueError(f"{spec!r} in a call of no token count")
+        return spec.factor * m
     if isinstance(spec, Opaque):
         raise Unreplayable(spec.type_name)
     raise ValueError(f"no value for {spec!r}")

@@ -160,6 +160,10 @@ def scenario(name, m):
         # fused_moe_prepare_stage2 on a tuned top-1 MXFP4 shape whose rows
         # below 128 tokens are 1-stage: the runtime refuses a staged call there.
         return staged_moe, moe_call(m, 4096, 512, 256, 1, FP4)
+    if name == "staged_repeated":
+        # ... and as a caller of per-slot outputs makes it: top-4 routes with
+        # the config of the repeated input at top-1 (config_shape follows M).
+        return staged_moe, moe_call(m, 4096, 512, 256, 4, FP4, config_shape=(4 * m, 1))
     if name.startswith("mega_"):
         return "mega", MEGA[name]
     if name.startswith("gemm_"):

@@ -425,6 +425,44 @@ def test_a_caller_s_hook_is_stood_in_for(entry):
     assert cs.remake_call(_sig(**base, hook=None), 3)["hook"] is None
 
 
+def test_a_multiple_of_the_token_count_follows_it(entry, tmp_path):
+    """An item a caller sets to a multiple of M (``_config_shape=(topk * M,
+    1)``, the config of the repeated input) is that multiple in the
+    signature: one signature serves every M, and a replay at M passes the
+    multiple of it. A value that is no multiple of M is the signature's."""
+    from aiter.aot.flydsl import call_replay
+
+    def scaled(x, w, ids, shape=None):
+        return x
+
+    _declare(scaled, scaled=(("shape", 0),))
+
+    def call(m, shape):
+        return {
+            "x": torch.empty(m, 8),
+            "w": torch.empty(8, 8),
+            "ids": torch.empty(m, 2),
+            "shape": shape,
+        }
+
+    one = _sig(**call(4, (16, 1)))
+    assert one.key() == _sig(**call(7, (28, 1))).key()
+    assert cs.covers(one, _sig(**call(7, (28, 1))))
+    assert cs.remake_call(_round_trip(one), 9)["shape"] == (36, 1)
+    assert call_replay._factors(_round_trip(one)) == {4}
+    table = tmp_path / "tuned.csv"
+    table.write_text("token,kernelName1\n1000,k\n")
+    # A row tuned at 1000 tokens of 4 * M changes rows at M = 250.
+    assert 250 not in call_replay.token_points(None, 1 << 16, tables=[table])
+    points = call_replay.token_points(None, 1 << 16, tables=[table], factors={4})
+    assert {249, 250, 251} <= set(points)
+    fixed = _sig(**call(5, (16, 1)))
+    assert cs.remake_call(fixed, 9)["shape"] == (16, 1)
+    assert not cs.covers(one, fixed)
+    assert cs.remake_call(_sig(**call(0, (0, 1))), 3)["shape"] == (0, 1)
+    assert cs.remake_call(_sig(**call(4, None)), 3)["shape"] is None
+
+
 # --- The declarations ----------------------------------------------------------
 
 
@@ -443,6 +481,8 @@ def test_a_declaration_names_only_parameters_the_entry_has(entry):
             _declare(_plain, **{field: ("gone",)})
     with pytest.raises(TypeError, match="gone"):
         _declare(_plain, stand_ins=(("gone", "m:f"),))
+    with pytest.raises(TypeError, match="gone"):
+        _declare(_plain, scaled=(("gone", 0),))
     with pytest.raises(TypeError, match="no token parameter"):
         _declare(_plain, tokens=())
     # A name is one function's.
@@ -2182,10 +2222,12 @@ def _run(command, env, cwd):
         # (7) activations preshuffled in row pairs (an odd M padded by a
         # row), captured at an even M, which does not show the padding.
         ("gemm_abpreshuffle_6144_7168", 512, "gfx1250"),
-        # (8) a staged call (fused_moe_prepare_stage2) of a top-1 MXFP4
-        # shape whose tuned rows are 1-stage below 128 tokens, where the
-        # runtime refuses a staged call.
+        # (8) staged calls (fused_moe_prepare_stage2): a top-1 MXFP4 shape
+        # whose tuned rows are 1-stage below 128 tokens, where the runtime
+        # refuses a staged call; and a caller that takes the config of the
+        # repeated input (config_shape=(topk * M, 1)), which follows M.
         ("staged_topk1", 256, "gfx950"),
+        ("staged_repeated", 64, "gfx950"),
     ],
 )
 def test_a_warmed_up_call_builds_nothing_at_any_token_count(tmp_path, case, m0, arch):

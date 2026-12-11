@@ -322,12 +322,17 @@ mask or wire are the call's own.
   its dimensions but the last (`[..., K]` activations a GEMM flattens). A
   hook of the caller's is replaced by what the entry declares for it
   (`stand_ins`: `_stage2_override`, for which the replay launches the
-  ordinary stage 2). MegaMoE's `rank` and `device` are `normalize`d to 0
+  ordinary stage 2). An item a caller sets to a whole multiple of M is
+  that multiple (`scaled`: `fused_moe_prepare_stage2(config_shape=(topk *
+  M, 1))`, the config of the repeated input), so that one signature serves
+  every M and the replay looks the config up for the multiple of each M;
+  one that is no multiple of the captured M is a value of the signature.
+  MegaMoE's `rank` and `device` are `normalize`d to 0
   and None: its kernels take the rank at launch, so one replay serves every
   rank.
 - **A declaration is checked where it is made.** Every parameter name an
   entry declares (`tokens`, `flat`, `maybe_tokens`, `normalize`,
-  `stand_ins`, `opaque_when_set`) must be a parameter of the decorated
+  `scaled`, `stand_ins`, `opaque_when_set`) must be a parameter of the decorated
   function, or the module does not import: a rename cannot leave M unread
   (and the call replayed at one token count). `MegaMoEV2`'s methods are not
   listed: every public method of the class, each alias of one, and
