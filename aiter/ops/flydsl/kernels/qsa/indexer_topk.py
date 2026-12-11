@@ -549,10 +549,12 @@ def _exchange(row, values):
     for slot, value in enumerate(values):
         _store(row.red + row.wave * 16 + slot * 4, value)
     _cta_sync()
-    return [
+    result = [
         [_load(row.red + w * 16 + slot * 4) for w in range(row.waves)]
         for slot in range(len(values))
     ]
+    _cta_sync()
+    return result
 
 
 def _below_wave(values, wave):
