@@ -839,6 +839,16 @@ class TunerCommon:
         tunedf = self._drop_superseded_rows(tunedf, dedup_keys)
         _write_csv_atomic(tunedf, tune_file, index=False)
 
+    def _sort_output(self, args, output_file):
+        """Sort ``output_file``, unless the run cannot have changed it. A
+        ``--compare`` run without ``--update_improved`` writes its results to a
+        candidate file, so the shipped table stays as it is."""
+        if getattr(args, "compare", False) and not getattr(
+            args, "update_improved", False
+        ):
+            return
+        self.sortResults(output_file, args.sort, self.sort_keys)
+
     def _drop_superseded_rows(
         self, tunedf: "pd.DataFrame", dedup_keys: "list[str]"
     ) -> "pd.DataFrame":
@@ -2206,7 +2216,7 @@ class TunerCommon:
 
         if len(self.untunedf) == 0:
             # self.update_tflops_bw(args.tune_file)
-            self.sortResults(output_file, args.sort, self.sort_keys)
+            self._sort_output(args, output_file)
             logger.info(
                 f"no shapes to be tuned, skip tuning, tuned file is {args.tune_file}"
             )
@@ -2296,7 +2306,7 @@ class TunerCommon:
                         f"tune result is none or all shape is tuned in {args.tune_file}!"
                     )
             if os.path.exists(output_file):
-                self.sortResults(output_file, args.sort, self.sort_keys)
+                self._sort_output(args, output_file)
         except KeyboardInterrupt:
             tuning_status = "Interrupted"
             logger.error(
