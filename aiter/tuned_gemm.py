@@ -638,7 +638,14 @@ def skinny_gemm(
     assert not bpreshuffle, "bpreshuffle is not supported in skinny_gemm!"
     # The skinny kernels write the input dtype, so a caller's buffer of another
     # dtype takes the result by copy rather than as the kernels' output.
-    direct = out if out is not None and out.dtype == inp.dtype else None
+    # All three skinny bindings take pointers and dimensions without strides.
+    inp = inp.contiguous()
+    weights = weights.contiguous()
+    direct = (
+        out
+        if out is not None and out.dtype == inp.dtype and out.is_contiguous()
+        else None
+    )
     result = _result_buffer(
         direct, inp.shape[0], weights.shape[0], inp.dtype, inp.device
     )
@@ -776,14 +783,16 @@ def asm_gemm(
     kernelName = config.get("kernelName") if config else None
     splitK = config.get("splitK") if config else None
     k = inp.shape[1]
-    if not (_gemm_reads_rows(inp, k) and _gemm_reads_rows(weights, k)):
-        if not bpreshuffle:
-            return torch_gemm(
-                inp, weights, solidx, bias, otype, scale_a, scale_b, scale_c, out=out
-            )
-        # Shuffled weights are opaque to Torch. Pack their logical bytes for ASM.
-        inp = inp.contiguous()
+    if bpreshuffle:
+        # The physical 16x16 tiles must form a dense byte stream. A gap
+        # between logical rows can fall inside a packed tile.
         weights = weights.contiguous()
+        if not _gemm_reads_rows(inp, k):
+            inp = inp.contiguous()
+    elif not (_gemm_reads_rows(inp, k) and _gemm_reads_rows(weights, k)):
+        return torch_gemm(
+            inp, weights, solidx, bias, otype, scale_a, scale_b, scale_c, out=out
+        )
     direct = out if out is None or out.is_contiguous() else None
     result = _result_buffer(direct, inp.shape[0], weights.shape[0], otype, inp.device)
     result = gemm_a16w16_asm(

@@ -127,8 +127,9 @@ def test_batched_destination_and_stepped_bias(monkeypatch, provider, gapped):
         assert torch.all(storage[:, 4] == -17)
 
 
-@pytest.mark.parametrize("packed", [False, True])
-def test_gfx950_asm_minimax_views(monkeypatch, packed):
+@pytest.mark.parametrize("layout", ["dense", "packed_stepped", "packed_row_padding"])
+def test_gfx950_asm_minimax_views(monkeypatch, layout):
+    packed = layout != "dense"
     if not torch.cuda.is_available() or _arch._device_arch_and_cu(
         torch.device("cuda", 0)
     ) != ("gfx950", 256):
@@ -147,8 +148,11 @@ def test_gfx950_asm_minimax_views(monkeypatch, packed):
     x, w = operand((m, k)), operand((n, k))
     if packed:
         raw = shuffle_weight(w, layout=(16, 16))
-        storage = torch.full((n, k * 2), -17, device=device, dtype=w.dtype)
-        weight = storage[:, ::2]
+        row_padding = layout == "packed_row_padding"
+        storage = torch.full(
+            (n, k + 16 if row_padding else k * 2), -17, device=device, dtype=w.dtype
+        )
+        weight = storage[:, :k] if row_padding else storage[:, ::2]
         weight.copy_(raw)
         weight.is_shuffled = True
         bias = None
@@ -181,20 +185,21 @@ def test_gfx950_asm_minimax_views(monkeypatch, packed):
     torch.testing.assert_close(out.reshape(m, n), expected.bfloat16(), rtol=0, atol=0)
     assert torch.all(backing[:, -1] == -768)
     if packed:
-        assert torch.all(storage[:, 1::2] == -17)
+        assert torch.all((storage[:, k:] if row_padding else storage[:, 1::2]) == -17)
 
 
-def test_asm_keeps_shuffled_weight_bytes_in_order(monkeypatch):
+@pytest.mark.parametrize("row_padding", [False, True])
+def test_asm_keeps_shuffled_weight_bytes_in_order(monkeypatch, row_padding):
     from aiter.ops.shuffle import shuffle_weight
 
     n, k = 32, 32
     w = torch.arange(n * k).float().remainder(11).to(torch.bfloat16).view(n, k)
     packed = shuffle_weight(w, layout=(16, 16))
-    storage = torch.full((n, k * 2), -17, dtype=w.dtype)
-    stepped = storage[:, ::2]
+    storage = torch.full((n, k + 16 if row_padding else k * 2), -17, dtype=w.dtype)
+    stepped = storage[:, :k] if row_padding else storage[:, ::2]
     stepped.copy_(packed)
     stepped.is_shuffled = True
-    x = torch.ones(2, k * 2, dtype=w.dtype)[:, ::2]
+    x = torch.ones(2, k, dtype=w.dtype)
     calls = []
 
     def native(a, b, y, bias, split_k, name, shuffled):
@@ -211,7 +216,7 @@ def test_asm_keeps_shuffled_weight_bytes_in_order(monkeypatch):
     monkeypatch.setattr(gemm, "gemm_a16w16_asm", native)
     result = gemm.tgemm.mm(x, stepped, otype=torch.float32)
     assert calls == [True] and torch.equal(result, x.float() @ w.float().T)
-    assert torch.all(storage[:, 1::2] == -17)
+    assert torch.all((storage[:, k:] if row_padding else storage[:, 1::2]) == -17)
 
 
 @pytest.mark.parametrize("use_out", [False, True])
@@ -224,3 +229,29 @@ def test_gapped_activation_preserves_fp32_accumulator(use_out):
     out = torch.empty_like(expected) if use_out else None
     actual = gemm.tgemm.mm(x, w, otype=torch.float32, out=out)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_skinny_honors_padded_destination_and_weight(monkeypatch):
+    import aiter
+
+    m, n, k = 4, 64, 128
+    x = torch.arange(2 * 3 * k).remainder(7).bfloat16().view(2, 3, k)[:, :2]
+    w = torch.arange(n * (k + 8)).view(n, k + 8).remainder(5).bfloat16()[:, :k]
+    storage = torch.full((m, n + 1), -17, dtype=x.dtype)
+    out = storage[:, :n]
+    monkeypatch.setattr(_arch, "_device_arch_and_cu", lambda device: ("gfx942", 80))
+    monkeypatch.setattr(gemm, "get_cu_num", lambda: 80)
+    monkeypatch.setattr(
+        gemm, "get_GEMM_A16W16_config", lambda **kw: {"libtype": "skinny", "solidx": 2}
+    )
+
+    def native(weights, inp, dest, rows, cu):
+        # The native binding forwards only data pointers and dimensions.
+        weights = weights.as_strided((n, k), (k, 1))
+        dest.as_strided((m, n), (n, 1)).copy_(inp @ weights.T)
+
+    monkeypatch.setattr(aiter, "wv_splitk_small_fp16_bf16", native)
+    actual = gemm.tgemm.mm(x, w, out=out)
+    assert actual is out
+    torch.testing.assert_close(out, x.reshape(m, k) @ w.T, rtol=0, atol=0)
+    assert torch.all(storage[:, n] == -17)
