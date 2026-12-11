@@ -35,8 +35,10 @@ each peer posted after its GEMM for n had seen this rank's flag for n, which the
 copied after the data of n: by then nothing reads the source of n, nor the call number word
 the flags of n copied.
 
-Memory: every buffer is in the session's MORI window, which is uncached, so the copy engines
-read what the quantize and the send wrote, and the GEMM what the peers' copies wrote.
+Memory: every buffer is in the session's MORI window, which may be cached (see
+``post_attention_monokernel_send``). The copy engines read memory, so a kernel writes every
+XCD's L2 back between the quantize and the send; the peers' copies land in memory behind
+this rank's L2s, and the GEMM reads them only after its system-scope acquire of their flags.
 """
 
 import warnings
@@ -45,7 +47,7 @@ import flydsl.expr as fx
 import torch
 import torch.distributed as dist
 
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cdna4_num_xcds, get_cu_num, get_gfx_runtime
 
 from .kernels.gemm_a6w6_4wave import (
     BLOCK_M,
@@ -123,6 +125,7 @@ class PostAttentionMonokernel:
         from ..communication import SdmaWindow
         from .kernels.gemm_a6w6_4wave_host import compile_a6w6_host_4w
         from .kernels.post_attention_monokernel_send import (
+            compile_l2_writeback,
             compile_post_attention_send,
         )
 
@@ -143,8 +146,8 @@ class PostAttentionMonokernel:
         self.heads_local, self.out_features = heads_local, out_features
         self.K = world_size * heads_local * HEAD_DIM
         self.device = torch.device("cuda", torch.cuda.current_device())
-        workgroups = get_cu_num()
-        config = (rows, heads_local, out_features, workgroups)
+        workgroups, xcds = get_cu_num(), get_cdna4_num_xcds()
+        config = (rows, heads_local, out_features, workgroups, xcds)
         configs = [None] * world_size
         dist.all_gather_object(configs, config, group=group)
         if any(c != configs[0] for c in configs):
@@ -166,6 +169,7 @@ class PostAttentionMonokernel:
         values = flags + -(-4 * world_size // _ALIGN) * _ALIGN
         window_bytes = values + _ALIGN
         self.calls = 0
+        self._stream = None
         self.sdma = None
         # A construction that fails from here on releases this rank's communicator
         # alone: the other ranks may be waiting in the barrier at the end.
@@ -197,6 +201,7 @@ class PostAttentionMonokernel:
             # a_self_delta: from slice ``rank`` of a receive buffer to the source's of the
             # same parity, for the codes and the scales alike.
             self._self_delta = source
+            self._writeback = compile_l2_writeback(xcds=xcds)
             self._send = compile_post_attention_send(
                 rank=rank,
                 world_size=world_size,
@@ -249,6 +254,12 @@ class PostAttentionMonokernel:
                 "post-attention monokernel: a call cannot be captured in a CUDA graph, as "
                 "its number and receive parity advance on the host"
             )
+        current = torch.cuda.current_stream()
+        if self._stream is not None and current.cuda_stream != self._stream:
+            raise RuntimeError(
+                "post-attention monokernel: every call must be on the stream of the first, "
+                "which orders a call's buffers against the calls two before and after it"
+            )
         from aiter.ops.gemm_op_a6w6 import (
             mxfp6_gemm_pack_size,
             quant_mxfp6_gemm_hip_out,
@@ -279,13 +290,15 @@ class PostAttentionMonokernel:
                     f"{name} must be a contiguous {dtype} tensor of {numel} elements on "
                     f"{self.device}"
                 )
+        self._stream = current.cuda_stream
         self.calls += 1
         call, parity = _int32(self.calls), self.calls & 1
-        stream = fx.Stream(torch.cuda.current_stream())
+        stream = fx.Stream(current)
         codes, scales = self._source[parity]
         quant_mxfp6_gemm_hip_out(
             attention.view(self.world_size * rows, width), codes, scales
         )
+        _run_compiled(self._writeback, stream)
         _run_compiled(
             self._send, self.sdma.dev_comm.ptr, self.sdma.win.handle, call, stream
         )

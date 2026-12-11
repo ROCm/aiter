@@ -14,9 +14,12 @@ engine runs a queue in order, so the flag lands after the data, as a MORI signal
 its copies (MORI 1.2.5's own signals count into the sender's pool, so they cannot tell the
 peer). Nothing waits for the copies: the stream goes on to the GEMM.
 
-Every buffer is in the session's MORI window (``SdmaWindow``), which is uncached: the
-quantize's stores to the source and this kernel's to the call number words bypass L2, so the
-engines read what they wrote without an L2 writeback.
+Every buffer is in the session's MORI window (``SdmaWindow``). The copy engines read memory,
+not the L2s, and the window may be cached: with ``CCO_UNCACHED_WINDOW=0``, and on ROCm 7.2.x,
+whose VMM path gives MORI's uncached windows coarse-grained memory. So before the send,
+``compile_l2_writeback``'s kernel writes every XCD's L2 back, as the pre-attention monokernel
+does before its puts, and the send releases its call number word at system scope before it
+posts the copy that reads it.
 """
 
 import flydsl.compiler as flyc
@@ -94,5 +97,30 @@ def compile_post_attention_send(
     @flyc.jit
     def launch(dc: fx.Int64, w: fx.Int64, call: fx.Int32, stream: fx.Stream):
         kernel(dc, w, call).launch(grid=(1, 1, 1), block=(THREADS, 1, 1), stream=stream)
+
+    return launch
+
+
+@per_device_cache
+def compile_l2_writeback(*, xcds):
+    """Launcher ``(stream)`` of one system-scope release per workgroup, one workgroup per XCD
+    (the dispatcher deals a kernel's workgroups to the XCDs round robin). buffer_wbl2 acts on
+    the whole L2 of the issuing XCD, whichever kernel dirtied its lines, so this writes back
+    what the kernels before it left in the L2s, for the copy engines, which read memory. The
+    Attention A2A path flushes its payloads the same way (``make_attention_a2a_flush_kernel``).
+    """
+
+    @flyc.kernel(
+        name=f"post_attention_l2_writeback_x{xcds}", known_block_size=[THREADS, 1, 1]
+    )
+    def kernel():
+        fx.memory_fence(
+            ordering=fx.AtomicOrdering.Release,
+            syncscope=fx.rocdl.SyncScope.OneAs,
+        )
+
+    @flyc.jit
+    def launch(stream: fx.Stream):
+        kernel().launch(grid=(xcds, 1, 1), block=(THREADS, 1, 1), stream=stream)
 
     return launch
