@@ -19,6 +19,8 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention import (
 from aiter.ops.triton._triton_kernels.attention.unified_attention_2d_gfx942 import (
     kernel_unified_attention_2d_gfx942,
     kernel_unified_attention_2d_gfx942_combine,
+    kernel_unified_attention_2d_gfx942_k_int8,
+    kernel_unified_attention_2d_gfx942_k_stats,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
@@ -813,7 +815,89 @@ def _gfx942_2d_segments(
     return min(s for s in cands if eff(s) >= best - 0.02)
 
 
-def _unified_attention_2d_gfx942(params: _UAParams, num_segments: int | None = None):
+def _gfx942_2d_quantize_k(params: _UAParams, tile_size: int):
+    # qk_int8: the call's K in INT8 for the gfx942 2D kernel. Per KV head and
+    # sequence the mean K and a per-channel scale sqrt(amax |k - mean|), then
+    # (k - mean) / scale with one scale per KV tile of the kernel's TILE_SIZE
+    num_tiles = triton.cdiv(params.max_seqlen_k, tile_size)
+    grid = (num_tiles, params.num_seqs, params.num_kv_heads)
+    k_sum = torch.empty(
+        params.num_kv_heads,
+        params.num_seqs,
+        num_tiles,
+        params.head_size,
+        dtype=torch.float32,
+        device=params.q.device,
+    )
+    k_max = torch.empty_like(k_sum)
+    k_min = torch.empty_like(k_sum)
+    kernel_unified_attention_2d_gfx942_k_stats[grid](
+        k_sum_ptr=k_sum,
+        k_max_ptr=k_max,
+        k_min_ptr=k_min,
+        key_cache_ptr=params.k,
+        block_tables_ptr=params.block_table,
+        seq_lens_ptr=params.seqused_k,
+        block_table_stride=params.block_table.stride(0),
+        stride_k_cache_0=params.k.stride(0),
+        stride_k_cache_1=params.k.stride(1),
+        stride_k_cache_2=params.k.stride(2),
+        HEAD_SIZE=params.head_size,
+        BLOCK_SIZE=params.block_size,
+        TILE_SIZE=tile_size,
+        num_warps=4,
+    )
+    seq_lens = params.seqused_k.clamp(min=1).to(torch.float32)
+    k_mean = k_sum.sum(2) / seq_lens[None, :, None]
+    k_chan_scale = (
+        torch.maximum(k_max.amax(2) - k_mean, k_mean - k_min.amin(2))
+        .clamp(min=1e-6)
+        .sqrt()
+    )
+    k_int8 = torch.empty(
+        params.num_kv_heads,
+        params.num_seqs,
+        num_tiles * tile_size,
+        params.head_size,
+        dtype=torch.int8,
+        device=params.q.device,
+    )
+    k_tile_scale = torch.empty(
+        params.num_kv_heads,
+        params.num_seqs,
+        num_tiles,
+        dtype=torch.float32,
+        device=params.q.device,
+    )
+    kernel_unified_attention_2d_gfx942_k_int8[grid](
+        k_int8_ptr=k_int8,
+        k_tile_scale_ptr=k_tile_scale,
+        key_cache_ptr=params.k,
+        block_tables_ptr=params.block_table,
+        seq_lens_ptr=params.seqused_k,
+        k_mean_ptr=k_mean,
+        k_chan_scale_ptr=k_chan_scale,
+        block_table_stride=params.block_table.stride(0),
+        stride_k_cache_0=params.k.stride(0),
+        stride_k_cache_1=params.k.stride(1),
+        stride_k_cache_2=params.k.stride(2),
+        stride_k_int8_0=k_int8.stride(0),
+        stride_k_int8_1=k_int8.stride(1),
+        stride_k_tile_scale_0=k_tile_scale.stride(0),
+        stride_k_tile_scale_1=k_tile_scale.stride(1),
+        stride_k_stat_0=k_mean.stride(0),
+        stride_k_stat_1=k_mean.stride(1),
+        HEAD_SIZE=params.head_size,
+        BLOCK_SIZE=params.block_size,
+        TILE_SIZE=tile_size,
+        num_warps=4,
+    )
+    return k_int8, k_tile_scale, k_mean, k_chan_scale
+
+
+def _unified_attention_2d_gfx942(
+    params: _UAParams, num_segments: int | None = None, qk_int8: bool = False
+):
     config = _gfx942_2d_launch_config(params)
     block_m = max(
         config.pop("BLOCK_M"), triton.next_power_of_2(params.num_queries_per_kv)
@@ -845,6 +929,31 @@ def _unified_attention_2d_gfx942(params: _UAParams, num_segments: int | None = N
         segm_ref_sum = torch.empty(
             num_prgms * 2 * block_m, dtype=torch.float32, device=params.q.device
         )
+    int8_args = {}
+    if qk_int8 and bf16:
+        k_int8, k_tile_scale, k_mean, k_chan_scale = _gfx942_2d_quantize_k(
+            params, config["TILE_SIZE"]
+        )
+        int8_args = {
+            "k_int8_ptr": k_int8,
+            "k_tile_scale_ptr": k_tile_scale,
+            "k_mean_ptr": k_mean,
+            "k_chan_scale_ptr": k_chan_scale,
+            "stride_k_int8_0": k_int8.stride(0),
+            "stride_k_int8_1": k_int8.stride(1),
+            "stride_k_tile_scale_0": k_tile_scale.stride(0),
+            "stride_k_tile_scale_1": k_tile_scale.stride(1),
+            "stride_k_stat_0": k_mean.stride(0),
+            "stride_k_stat_1": k_mean.stride(1),
+            "QK_INT8": True,
+        }
+        if num_segments > 1 and params.sinks is not None:
+            # the sink's shift for the combine, one per row of a program
+            int8_args["segm_sink_shift_ptr"] = torch.empty(
+                num_q_blocks * params.num_kv_heads * block_m,
+                dtype=torch.float32,
+                device=params.q.device,
+            )
     kernel_unified_attention_2d_gfx942[
         (params.num_kv_heads, num_q_blocks, num_segments)
     ](
@@ -885,6 +994,7 @@ def _unified_attention_2d_gfx942(params: _UAParams, num_segments: int | None = N
         P_LOG2=p_log2,
         OVF_LOG2=_GFX942_2D_OVF_LOG2,
         SPLIT=num_segments > 1,
+        **int8_args,
         **config,
     )
     if num_segments > 1:
@@ -905,6 +1015,7 @@ def _unified_attention_2d_gfx942(params: _UAParams, num_segments: int | None = N
             HEAD_SIZE=params.head_size,
             USE_SINKS=(params.sinks is not None),
             P_LOG2=p_log2,
+            segm_sink_shift_ptr=int8_args.get("segm_sink_shift_ptr"),
             num_warps=4,
         )
 
@@ -944,6 +1055,13 @@ def unified_attention(
     # NVFP4 (uint8 e2m1) KV cache only: run PV as an FP8 WMMA, with P and the upcast,
     # scaled V in e4m3, instead of a BF16 WMMA. Same for A8W4 and A4W4; ignored otherwise.
     force_fp8_pv_on_fp4_kv_cache: bool = False,
+    # gfx942, BF16 query and KV, the prefill calls of its 2D kernel only: Q.K^T on the
+    # INT8 MFMA with the sequence's mean K taken out and per-channel and per-tile K
+    # scales (kernel_unified_attention_2d_gfx942); P.V stays BF16. 1.08-1.28x on
+    # MI300X prefill chunks at a numerics cost (relative rms distance to an fp32
+    # reference 0.013 against 0.0023), so the caller chooses it, e.g. per layer.
+    # Ignored by every other path.
+    qk_int8: bool = False,
     # backend
     backend: str | None = None,  # "triton" | "gluon"
     # Epilogue of the Qwen3-Next / Qwen3.5 attention: out * sigmoid(output_gate),
@@ -1159,7 +1277,7 @@ def unified_attention(
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
         elif use_2d_gfx942_kernel(params, backend):
-            _unified_attention_2d_gfx942(params)
+            _unified_attention_2d_gfx942(params, qk_int8=qk_int8)
         else:
             _unified_attention_2d_triton(params)
         if epilogue and not fused_2d_gate:

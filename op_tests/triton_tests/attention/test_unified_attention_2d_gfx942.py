@@ -5,7 +5,9 @@
 # mixed batches with decode and verify rows; the BF16 KV split (segment counts, sinks
 # on and off, ragged batches), the fixed reference's online rerun, the single
 # short BF16 chunk taken from the 3D kernel, and both BF16 P converts (rounded, and
-# truncated with AITER_UA2D_GFX942_BF16_P_TRUNC) on 100-120k-token contexts.
+# truncated with AITER_UA2D_GFX942_BF16_P_TRUNC) on 100-120k-token contexts; the
+# INT8 Q.K^T of qk_int8 against the fp32 reference (sinks on and off, a per-channel K
+# offset, the KV split) and its gate.
 import pytest
 import torch
 
@@ -88,7 +90,7 @@ def _scales(fp8, qs=1.0, ks=1.0, vs=1.0):
     return {"q_descale": t(qs) if fp8 else None, "k_descale": t(ks), "v_descale": t(vs)}
 
 
-def _unified_attention(b, sinks, scales):
+def _unified_attention(b, sinks, scales, **kw):
     out = torch.full(b["q"].shape, 7.0, device="cuda", dtype=torch.bfloat16)
     ua.unified_attention(
         q=b["q"],
@@ -106,6 +108,7 @@ def _unified_attention(b, sinks, scales):
         softcap=0,
         sinks=sinks,
         **scales,
+        **kw,
     )
     return out
 
@@ -202,7 +205,9 @@ def _against_2d(rows, dtype, sinks, scales, monkeypatch, seed=0):
     calls = []
     run = ua._unified_attention_2d_gfx942
     monkeypatch.setattr(
-        ua, "_unified_attention_2d_gfx942", lambda p: calls.append(1) or run(p)
+        ua,
+        "_unified_attention_2d_gfx942",
+        lambda p, **kw: calls.append(1) or run(p, **kw),
     )
     out = _unified_attention(b, sinks, scales)
     assert calls, "the call did not take the gfx942 2D path"
@@ -344,7 +349,7 @@ def test_dispatch(monkeypatch):
     chunks and decode stay with the 3D kernel."""
     calls = []
     monkeypatch.setattr(
-        ua, "_unified_attention_2d_gfx942", lambda p: calls.append(p.num_tokens)
+        ua, "_unified_attention_2d_gfx942", lambda p, **kw: calls.append(p.num_tokens)
     )
     sinks, scales = _sinks(), _scales(False)
     _unified_attention(_batch([(2048, 4000)]), sinks, scales)
@@ -399,10 +404,10 @@ def test_segments():
     assert segs(369, 2000) == 1  # under 16 tiles per segment
 
 
-def _run_gfx942(b, sinks, scales, num_segments):
+def _run_gfx942(b, sinks, scales, num_segments, **kw):
     out = torch.full(b["q"].shape, 7.0, device="cuda", dtype=torch.bfloat16)
     p = _params(None, b=b, out=out, sinks=sinks, num_sms=get_num_sms(), **scales)
-    ua._unified_attention_2d_gfx942(p, num_segments)
+    ua._unified_attention_2d_gfx942(p, num_segments, **kw)
     return out
 
 
@@ -501,7 +506,9 @@ def test_short_chunk_matches_3d_and_reference(rows, monkeypatch):
     calls = []
     run = ua._unified_attention_2d_gfx942
     monkeypatch.setattr(
-        ua, "_unified_attention_2d_gfx942", lambda p: calls.append(1) or run(p)
+        ua,
+        "_unified_attention_2d_gfx942",
+        lambda p, **kw: calls.append(1) or run(p, **kw),
     )
     out = _unified_attention(b, sinks, scales)
     assert calls, "the chunk did not take the gfx942 2D path"
@@ -532,7 +539,9 @@ def test_bf16_p_convert_long_context(rows, p_trunc, monkeypatch):
     calls = []
     run = ua._unified_attention_2d_gfx942
     monkeypatch.setattr(
-        ua, "_unified_attention_2d_gfx942", lambda p: calls.append(1) or run(p)
+        ua,
+        "_unified_attention_2d_gfx942",
+        lambda p, **kw: calls.append(1) or run(p, **kw),
     )
     out = _unified_attention(b, sinks, scales)
     assert calls, "the call did not take the gfx942 2D path"
@@ -547,3 +556,74 @@ def test_bf16_p_convert_long_context(rows, p_trunc, monkeypatch):
     o, r = out.float()[rsel], tref[rsel]
     bias = (((o - r) * r).sum(-1) / r.pow(2).sum(-1)).mean().item()
     assert abs(bias) <= 1e-4, f"mean row scale error {bias:+.2e}"
+
+
+QK_INT8_CASES = {
+    "16k chunk on 41k": [(16300, 24988)],
+    "fresh 16k prompt": [(16273, 0)],
+    "5.9k chunk on 71k": [(5886, 65020)],
+    "624 chunk on 71k": [(624, 70528)],
+    "single 300 chunk on 97k": [(300, 97000)],
+    "page and tile edges": [(1000, c) for c in (63, 64, 65, 127, 128, 129)],
+    "mixed with decode and verify rows": [
+        (4000, 20000),
+        (310, 5000),
+        (2, 47000),
+        (1, 3000),
+    ],
+}
+# relative rms distance to the fp32 reference on random data (MI300X: 0.013, BF16
+# Q.K^T 0.0023)
+QK_INT8_RMS = 0.025
+
+
+@pytest.mark.parametrize("k_offset", [0.0, 3.0], ids=["k", "k + channel offset"])
+@pytest.mark.parametrize("use_sinks", [True, False], ids=["sinks", "no sinks"])
+@pytest.mark.parametrize("name", list(QK_INT8_CASES))
+def test_qk_int8(name, use_sinks, k_offset):
+    """qk_int8: Q.K^T on the INT8 MFMA, through unified_attention and at 1 and 3 KV
+    segments, within QK_INT8_RMS of the fp32 reference; also with a per-channel K
+    offset (a K projection with a bias), which the mean K taken out absorbs. The
+    split's segments agree with the whole launch."""
+    rows = QK_INT8_CASES[name]
+    b = _batch(rows, seed=13)
+    if k_offset:
+        g = torch.Generator(device="cuda").manual_seed(17)
+        off = k_offset * torch.randn(
+            NUM_KV_HEADS, HEAD_SIZE, device="cuda", generator=g
+        )
+        b["k"] += off.to(torch.bfloat16)[None, None]
+    sinks = _sinks() if use_sinks else None
+    scales = _scales(False)
+    tref = _torch_ref_rows(rows, b, sinks, scales)
+    sel = ~tref.isnan()
+    ref_rms = _rms(tref[sel])
+    bf16_rel = (
+        _rms((_unified_attention(b, sinks, scales).float() - tref)[sel]) / ref_rms
+    )
+    outs = {"dispatch": _unified_attention(b, sinks, scales, qk_int8=True)}
+    for segs in (1, 3):
+        outs[segs] = _run_gfx942(b, sinks, scales, segs, qk_int8=True)
+    torch.cuda.synchronize()
+    for key, out in outs.items():
+        rel = _rms((out.float() - tref)[sel]) / ref_rms
+        assert not out.isnan().any(), key
+        assert rel <= QK_INT8_RMS, f"{key}: rel rms {rel:.4f} (BF16 {bf16_rel:.4f})"
+    split_rel = _rms((outs[3].float() - outs[1].float())[sel]) / ref_rms
+    assert split_rel <= 0.25 * QK_INT8_RMS, split_rel
+
+
+def test_qk_int8_bf16_only():
+    """qk_int8 changes nothing on an FP8 call (the INT8 path is BF16's), and
+    unified_attention defaults to BF16 Q.K^T."""
+    rows = [(2048, 4000)]
+    b = _batch(rows, e4m3_dtype)
+    sinks = _sinks()
+    scales = _scales(True)
+    fp8 = _unified_attention(b, sinks, scales)
+    assert torch.equal(fp8, _unified_attention(b, sinks, scales, qk_int8=True))
+    b = _batch(rows)
+    scales = _scales(False)
+    assert torch.equal(
+        _unified_attention(b, sinks, scales), _run_gfx942(b, sinks, scales, None)
+    )
