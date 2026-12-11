@@ -1,6 +1,5 @@
 gfx,cu_num,M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle,libtype,solidx,splitK,us,kernelName,err_ratio,tflops,bw
 gfx950,256,16,1024,8192,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2198,1,11.2509,flydsl_hgemm_abf16_wbf16_bf16_t16x16x128x2_ks1_w1x1x8_bias0_ktail0_gm0_psk_gfx950,0.0,23.86,1517.4
-gfx950,256,2048,1024,8192,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,402,1,53.9865,flydsl_hgemm_abf16_wbf16_bf16_t128x64x64x4_ks1_w4x2x1_bias0_ktail0_gm4_pft_gfx950,0.0,636.45,1009.99
 gfx950,256,8,1280,8192,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,5013,1,9.2363,flydsl_hgemm_abf16_wbf16_bf16_t8x16x64x2_ks1_w1x1x8_bias0_ktail0_gm0_psk_gfx950,0.0,18.16,2286.96
 gfx950,256,8,8192,1024,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2085,1,4.7228,flydsl_hgemm_abf16_wbf16_bf16_t8x32x128x4_ks1_w1x1x2_bias0_ktail0_gm0_psk_gfx950,0.0,28.42,3583.61
 gfx950,256,48,8192,1024,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2252,1,6.0478,flydsl_hgemm_abf16_wbf16_bf16_t48x32x128x4_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950,0.0,133.16,2920.39
