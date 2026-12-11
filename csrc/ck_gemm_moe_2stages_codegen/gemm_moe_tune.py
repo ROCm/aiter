@@ -7341,31 +7341,36 @@ class FmoeTuner(TunerCommon):
         def incorrect(result):
             return result["status"].startswith(("mismatch:", _ZERO_OUTPUT_ERROR))
 
-        # The serving merger can repair duplicate rows in its inputs and then
-        # ask the caller to retry. Keep both passes on the same private copies.
+        # Serving may repair duplicate rows before it raises. Preserve the
+        # source files and only measure a configuration serving can load as-is.
         with tempfile.TemporaryDirectory() as directory:
             sources = []
+            originals = {}
             for i, source in enumerate(os.fspath(config_files).split(os.pathsep)):
                 if os.path.isfile(source):
                     copy = Path(directory) / f"{i}.csv"
                     shutil.copyfile(source, copy)
                     sources.append(str(copy))
+                    originals[str(copy)] = source
             if not sources:
                 header = Path(directory) / "empty.csv"
                 pd.DataFrame(columns=self.columns).to_csv(header, index=False)
                 sources.append(str(header))
             config = os.pathsep.join(sources)
 
+            try:
+                merged = AITER_CONFIGS.update_config_files(
+                    config, "tuned_fmoe", "AITER_CONFIG_FMOE", output_dir=directory
+                )
+            except (OSError, ValueError, RuntimeError) as error:
+                message = str(error)
+                for private, original in originals.items():
+                    message = message.replace(private, original)
+                raise ValueError(
+                    f"Cannot load serving config {config_files}: {message}"
+                ) from error
+
             def measure(frame):
-                try:
-                    merged = AITER_CONFIGS.update_config_files(
-                        config, "tuned_fmoe", "AITER_CONFIG_FMOE", output_dir=directory
-                    )
-                except (OSError, ValueError, RuntimeError) as error:
-                    return {
-                        i: {"status": f"error:{error}", "e2e_us": -1}
-                        for i in frame.index
-                    }
                 results = self._run_config_for_shapes(args, frame, config_file=merged)
                 return dict(zip(frame.index, results, strict=True))
 

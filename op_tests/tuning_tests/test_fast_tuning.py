@@ -477,6 +477,14 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
 
             baseline.side_effect = time_baseline
             candidate.side_effect = measure
+            before = output.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Cannot load serving config"):
+                tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
+            baseline.assert_not_called()
+            candidate.assert_not_called()
+            self.assertEqual(output.read_bytes(), before)
+            fixed = pd.read_csv(output, dtype={"_tag": str})
+            fixed.loc[fixed.us != duplicate["us"]].to_csv(output, index=False)
             tuner.e2e_tune(SimpleNamespace(tune_file=str(output)))
             baseline.assert_called_once()
             candidate.assert_called_once()
@@ -838,6 +846,18 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             with mock.patch.object(
                 tuner, "_run_config_for_shapes", side_effect=measure
             ) as run:
+                config = os.pathsep.join(map(str, (first, second)))
+                output_before = first.read_bytes()
+                with self.assertRaisesRegex(
+                    ValueError, "Cannot load serving config"
+                ) as caught:
+                    tuner._gfx942_e2e_baselines(None, shapes, config)
+                self.assertIn(str(second), str(caught.exception))
+                run.assert_not_called()
+                self.assertEqual(first.read_bytes(), output_before)
+                self.assertEqual(second.read_bytes(), before)
+                _ptpc_shapes([32]).assign(us=80).to_csv(second, index=False)
+                before = second.read_bytes()
                 result = tuner._gfx942_e2e_baselines(
                     None, shapes, os.pathsep.join(map(str, (first, second)))
                 )
