@@ -794,7 +794,7 @@ class AttentionProgram:
 
         # update constants
         L = L * alpha + l_j
-        # L is 0 until the row sees a key or has a sink: keep the true max, -inf
+        # Preserve -inf for rows with no accumulated softmax weight.
         M = tl.where(L > 0.0, m_j, float("-inf"))
         return P, M, L, acc
 
