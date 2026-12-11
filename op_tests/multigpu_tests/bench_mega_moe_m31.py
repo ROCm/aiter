@@ -6,7 +6,7 @@ Each point gives the decode requests per rank; a request is 8 DSpark verify rows
 Every rank takes distinct captured requests of the layer (MoE input hidden states,
 topk ids and weights as the server routed them), so the cross-rank routing is real.
 The instance is the one ATOM builds: a8w4 (--quant a4w4: MXFP4 activations), --mtpr 512,
-swiglu_limit 7, staged route unless --routed (fused small-input route). Weights are random MXFP4: the op streams
+swiglu_limit 7, staged route unless --routed (fused small-input route), --combine-wire. Weights are random MXFP4: the op streams
 them, its time does not depend on their values. Per point it reports the graph-replay
 time of one call (median of --trials replays of a --calls-call graph, max over ranks),
 the relL2 against an emulation of the op's own activation quantization (the error
@@ -100,6 +100,12 @@ def main():
     p.add_argument(
         "--routed", action="store_true", help="build routed=True, pass max_tokens"
     )
+    p.add_argument(
+        "--combine-wire",
+        choices=("auto", "bf16"),
+        default="auto",
+        help="MegaMoEV2(combine_wire=...)",
+    )
     p.add_argument("--calls", type=int, default=50)
     p.add_argument("--trials", type=int, default=15)
     p.add_argument("--seed", type=int, default=0)
@@ -130,6 +136,8 @@ def main():
         w2_scale=w2s,
         max_tok_per_rank=args.mtpr,
         routed=args.routed,
+        # auto is the default; leaving it out also runs on kernels without the option.
+        **({"combine_wire": args.combine_wire} if args.combine_wire != "auto" else {}),
         **{**NET, "act": args.act},
     )
     results = []
