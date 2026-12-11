@@ -10,7 +10,9 @@ its disk cache hits. This module skips that trace. A prebuild (a launch under
 specialization once with CPU placeholders and exports it with
 ``CompiledFunction.export_to_c``. A process that launches kernels loads the
 object with ``flyc.load_module``, so a hit never traces. A launch with no
-entry on disk builds it, so the next process loads it, unless a declared
+entry on disk builds it, so the next process loads it (a cache no build
+prebuilds first runs its replay, which builds the entries of its job list:
+``aot_warm_up``), unless a declared
 source or variable it imported is not what the entry would be filed under
 (``source_snapshot``), the cache directory cannot be written, or
 ``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``: it then traces on the JIT path, and the
@@ -120,6 +122,7 @@ from aiter.aot.flydsl.sources import AOT_CACHES
 from aiter.aot.flydsl.sources import COMMON_ENV as _COMMON_ENV
 from aiter.aot.flydsl.sources import COMMON_SOURCES as _COMMON_SOURCES
 from aiter.aot.flydsl.sources import ENV_NOT_CODE as _ENV_NOT_CODE
+from aiter.aot.flydsl.sources import WARM_UP_MODULES as _WARM_UP_MODULES
 from aiter.ops.flydsl import source_snapshot
 
 __all__ = ["FlyDSLAotCache", "aot_cache_mode", "cache_root", "fingerprint"]
@@ -169,6 +172,34 @@ _ENV_IGNORED = frozenset(
         "FLYDSL_GPU_ARCH",
     }
 )
+
+
+# Set by a replay that only fills this cache (``replay.py --entries-only``): a
+# prebuild then leaves an entry it finds on disk as it is (``_prebuild``).
+ENTRIES_ONLY_ENV = "AITER_FLYDSL_AOT_ENTRIES_ONLY"
+
+
+# While a replay asks which entries a call requests (``requested_entries``):
+# the (cache name, entry digest) pairs, which a prebuild then records instead
+# of building, loading or launching anything.
+_requested: set | None = None
+
+
+@contextlib.contextmanager
+def requested_entries():
+    """Collect the entries the prebuilds under it request, as (cache name,
+    digest) pairs, building nothing: an entry's digest is made from the
+    launcher's key, its argument signature and its declared sources, so
+    naming it needs no trace. A replay asks this at the sizes between two
+    tuned rows, to find those at which the runtime switches kernels."""
+    global _requested
+    if _requested is not None:
+        raise RuntimeError("requested_entries() does not nest")
+    _requested = found = set()
+    try:
+        yield found
+    finally:
+        _requested = None
 
 
 def aot_cache_mode() -> str:
@@ -915,6 +946,13 @@ class _StaleEntryError(RuntimeError):
     """``verify`` found a cached object that no longer matches its sources."""
 
 
+# Cache name -> the replay module that builds its entries at first use.
+_WARM_UP_OF_CACHE = {
+    cache: module
+    for module, spec in _WARM_UP_MODULES.items()
+    for cache in spec["caches"]
+}
+
 # Cache name -> the file that created its cache, and the caches by name. Two
 # caches of one name would share a directory and load each other's entries.
 _NAMES = {}
@@ -963,6 +1001,10 @@ class FlyDSLAotCache:
                 f"aiter/aot/flydsl/sources.py (AOT_CACHES): add what it is "
                 f"built from there"
             )
+        # The replay module that builds this cache's entries at the first
+        # launch that misses one (_warm_up), and whether it was asked to.
+        self._warm_up_module = _WARM_UP_OF_CACHE.get(name)
+        self._warmed_up = False
         sources = () if sources is None else sources
         env = () if env is None else env
         if isinstance(sources, (str, os.PathLike)):
@@ -1145,13 +1187,30 @@ class FlyDSLAotCache:
         kernel the call requests, which an entry already on disk would
         otherwise hide, and it fills FlyDSL's cache for mode ``0`` and the
         fallback. The export's compile does both for a new entry.
+
+        A replay that only fills this cache (``ENTRIES_ONLY_ENV``, the
+        runtime's warm-up of an op) skips that launch for an entry already
+        on disk: most rows of a tuned table request a kernel another row
+        built, and the launch would trace it again. Under
+        ``requested_entries`` the entry is only named.
         """
+        if _requested is not None:
+            try:
+                entry = self._disk_key(key, args)
+            except (TypeError, ValueError):  # a key the cache cannot file
+                entry = repr(key)
+            _requested.add((self.name, entry))
+            return
         with self._lock:
             # The export first: its compile is also the compile-only launch.
             if _MODE != "0" and _load_module is not None and not self._jit_only:
                 builds = self._builds
-                self._kernel(key, make_exe, args)
+                kernel = self._kernel(key, make_exe, args)
                 if self._builds != builds:
+                    return
+                if os.environ.get(ENTRIES_ONLY_ENV) == "1" and not isinstance(
+                    kernel, _JitKernel
+                ):
                     return
             jit = self._jit.get(key)
             if jit is None:
@@ -1226,6 +1285,8 @@ class FlyDSLAotCache:
         found = self._find(out_dir, digest, args)
         if found is not None and prebuild and not _is_object(found.with_suffix(".o")):
             found = None  # truncated or foreign: built again below
+        if found is None and not prebuild and self._warm_up():
+            found = self._find(out_dir, digest, args)
         if found is None:
             if prebuild:
                 found = self._find_or_build(make_exe, args, out_dir, sym, digest)
@@ -1250,6 +1311,22 @@ class FlyDSLAotCache:
         if baked or meta.get("constexpr"):
             return _BakedKernel(kernel, self.name, key, args, sorted(map(int, baked)))
         return kernel
+
+    def _warm_up(self) -> bool:
+        """At the first launch of this process that finds no entry on disk,
+        run the replay that builds this cache's entries, if it has one
+        (``WARM_UP_MODULES`` in ``sources.py``: a cache no build prebuilds) and
+        this process may build (``aot_warm_up``). Returns whether a warm-up
+        was asked for, after which the entry may be there."""
+        if self._warm_up_module is None or self._warmed_up:
+            return False
+        if self._runtime_build_refused():
+            return False
+        from . import aot_warm_up
+
+        outcome = aot_warm_up.warm_up_module(self._warm_up_module)
+        self._warmed_up = outcome is not None  # None: COMPILE_ONLY, ask again
+        return True
 
     def _launch_build(self, make_exe, args, out_dir, sym, digest):
         """Build the missing entry at a launch, for this process and the

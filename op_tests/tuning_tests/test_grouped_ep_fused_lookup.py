@@ -109,6 +109,8 @@ class GroupedEpFusedLookupTest(unittest.TestCase):
             dispatch_wire="fp4",
             max_recv=32768,
             hidden_dim=7168,
+            world_size=4,
+            topk=9,
             experts_per_rank=65,
             geometry=SimpleNamespace(inter_dim=2048),
             recipe=SimpleNamespace(
@@ -121,6 +123,7 @@ class GroupedEpFusedLookupTest(unittest.TestCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("AITER_TDM_TILE_M", None)
             os.environ.pop("AITER_TDM_TILE_M2", None)
+            os.environ.pop("AITER_MEGA_S1F_PREFILL_RECV", None)
             for token, expected in ((32768, 256), (512, 16)):
                 with self.subTest(token=token):
                     self.assertEqual(

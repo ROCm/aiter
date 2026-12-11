@@ -156,6 +156,21 @@ __device__ inline void global_load_lds(const D* src, const S* lds_base)
         0);
 }
 
+// Kernel-invariant, wave-uniform reads (CSR indptr, positions) go through the constant
+// address space so they become scalar loads (lgkmcnt). As vector loads they would sit in the
+// in-order vmcnt queue and make later waits also wait for the large Q / row-index loads.
+template <class V>
+__device__ __forceinline__ V load_uniform(const void* p, int64_t i)
+{
+    return ((const __attribute__((address_space(4))) V*)p)[i];
+}
+
+__device__ __forceinline__ int64_t load_position(const FusedNormRopeAttnRopeCastParams& a, int t)
+{
+    return a.positions64 ? load_uniform<int64_t>(a.positions_ptr, t)
+                         : int64_t(load_uniform<int>(a.positions_ptr, t));
+}
+
 template <int Heads>
 __device__ __forceinline__ void specialize_heads(FusedNormRopeAttnRopeCastParams& a)
 {
@@ -1337,8 +1352,7 @@ __device__ __forceinline__ int
 prepare_q(const FusedNormRopeAttnRopeCastParams& a, char* smem, int warp, int lane, int t, int hs)
 {
     using namespace opus;
-    const int64_t pos = a.positions64 ? reinterpret_cast<const int64_t*>(a.positions_ptr)[t]
-                                      : reinterpret_cast<const int*>(a.positions_ptr)[t];
+    const int64_t pos = load_position(a, t);
     const auto* cs    = reinterpret_cast<const bf16_t*>(a.cos_ptr) + pos * 32;
     const auto* sn    = reinterpret_cast<const bf16_t*>(a.sin_ptr) + pos * 32;
     auto* qdst        = smem + k_slot_base<T, Q_SLOT>;
@@ -1403,10 +1417,31 @@ __device__ __forceinline__ int prepare_q_direct(
     const auto* qsrc =
         reinterpret_cast<const bf16_t*>(a.raw_q_ptr) + (int64_t(t) * a.H + head) * 512;
     const float q_inv   = fused_q_norm::inv_rms<4, 16>(qsrc, group, a.q_norm, a.norm_eps);
-    const int64_t pos   = a.positions64 ? reinterpret_cast<const int64_t*>(a.positions_ptr)[t]
-                                        : reinterpret_cast<const int*>(a.positions_ptr)[t];
+    const int64_t pos   = load_position(a, t);
     const auto* cs      = reinterpret_cast<const bf16_t*>(a.cos_ptr) + pos * 32;
     const auto* sn      = reinterpret_cast<const bf16_t*>(a.sin_ptr) + pos * 32;
+    // RoPE coefficients of the two rotated fragments (steps 2 and 3 of part 1). Every lane
+    // loads them; lanes of groups 0/1 read their partner group's values and discard them, so
+    // neither the loads nor the RoPE arithmetic sit under a lane-divergent branch.
+    vector_t<bf16_t, 8> rope_cos[2], rope_sin[2];
+    if(!a.q_is_rotated)
+    {
+        const bool aligned =
+            ((reinterpret_cast<uintptr_t>(cs) | reinterpret_cast<uintptr_t>(sn)) & 15) == 0;
+        static_for<2>([&](auto i2) {
+            const int ri = i2.value * 16 + (group % 2) * 8;
+            if(aligned)
+            {
+                rope_cos[i2.value] = *reinterpret_cast<const vector_t<bf16_t, 8>*>(cs + ri);
+                rope_sin[i2.value] = *reinterpret_cast<const vector_t<bf16_t, 8>*>(sn + ri);
+            }
+            else
+                static_for<8>([&](auto i) {
+                    rope_cos[i2.value][i.value] = cs[ri + i.value];
+                    rope_sin[i2.value][i.value] = sn[ri + i.value];
+                });
+        });
+    }
     unsigned step_codes = 0;
     static_for<4>([&](auto step) {
         unsigned codes[2];
@@ -1419,16 +1454,21 @@ __device__ __forceinline__ int prepare_q_direct(
                 fused_q_norm::apply(x, q_inv);
             if constexpr(step.value >= 2 && part.value == 1)
             {
-                if(!a.q_is_rotated && group >= 2)
+                if(!a.q_is_rotated)
+                {
+                    const bool rope_lane = group >= 2;
                     static_for<8>([&](auto i) {
                         constexpr int j = i.value * 2;
-                        const int ri    = (d + j - 448) / 2;
                         const float x0 = bf32(x[j]), x1 = bf32(x[j + 1]);
-                        const float co = bf32(cs[ri]), si = bf32(sn[ri]);
+                        const float co = bf32(rope_cos[step.value - 2][i.value]);
+                        const float si = bf32(rope_sin[step.value - 2][i.value]);
                         const auto rotated = rope_pair<false>(x0, x1, co, si);
-                        x[j]               = static_cast<bf16_t>(rotated[0]);
-                        x[j + 1]           = static_cast<bf16_t>(rotated[1]);
+                        const bf16_t y0    = static_cast<bf16_t>(rotated[0]);
+                        const bf16_t y1    = static_cast<bf16_t>(rotated[1]);
+                        x[j]               = rope_lane ? y0 : x[j];
+                        x[j + 1]           = rope_lane ? y1 : x[j + 1];
                     });
+                }
             }
             vector_t<float, 16> f;
             float am = 1e-30f;
@@ -1499,8 +1539,7 @@ __device__ __forceinline__ void fused_epilogue(const FusedNormRopeAttnRopeCastPa
     constexpr int NC  = O_ELEMS<T> / VEC / PV_GROUPS<T>;
     static_assert(NC == 4 && (PV_GROUPS<T> == 2 || PV_GROUPS<T> == 4) && T::W_M == 16);
     vector_t<uint32_t, PV_GROUPS<T>> scale_words{};
-    const int64_t pos = a.positions64 ? reinterpret_cast<const int64_t*>(a.positions_ptr)[token]
-                                      : reinterpret_cast<const int*>(a.positions_ptr)[token];
+    const int64_t pos = load_position(a, token);
     auto cs           = reinterpret_cast<const bf16_t*>(a.cos_ptr) + pos * 32;
     auto sn           = reinterpret_cast<const bf16_t*>(a.sin_ptr) + pos * 32;
     auto offsets      = layout_to_offsets<VEC>(make_layout_o_packed<T>(warp, lane, 512));
@@ -1716,8 +1755,8 @@ __device__ __forceinline__ CsrRange csr_range(const FusedNormRopeAttnRopeCastPar
         const int cap  = e ? a.extend_capacity : a.prefix_capacity;
         if(!ptr)
             return CsrRange{0, 0};
-        const int begin = min(cap, max(0, ptr[token]));
-        return CsrRange{begin, max(begin, min(cap, ptr[token + 1]))};
+        const int begin = min(cap, max(0, load_uniform<int>(ptr, token)));
+        return CsrRange{begin, max(begin, min(cap, load_uniform<int>(ptr, token + 1)))};
     };
     if constexpr(!Split)
         return read(extend);

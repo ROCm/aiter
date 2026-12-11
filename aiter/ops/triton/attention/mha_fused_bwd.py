@@ -197,6 +197,7 @@ def flash_attn_fused_backward(
         BLOCK_D_MODEL_POW2=BLOCK_D_MODEL_POW2,
         IS_VARLEN=IS_VARLEN,
         IS_FP8=IS_FP8,
+        USE_INT64_STRIDES=USE_INT64_STRIDES,
         enable_fp_fusion=True,
     )
     # dropout_mask

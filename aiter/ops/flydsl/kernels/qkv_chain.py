@@ -4,19 +4,20 @@
 """Host side of the one-launch MiniMax-M3.1 QKV front chain (``qkv_chain_cooperative``).
 
 ``qkv_chain_cooperative_insert`` runs QKV MXFP8 GEMM + q / k / index norm + partial RoPE + NVFP4 K / V / index-K
-inserts for 1-64 decode rows in one launch. Epoch counters (each call adds 16 to every counter it uses, so a set
-stays a multiple of 16 between calls and needs no re-arm) belong to a device and an eager stream, or to the HIP
-capture ID plus stream: separate graphs captured on one stream and replayed concurrently use different storage.
+inserts for 1-64 decode rows in one launch. Its workgroups count completions in epoch counters: each call adds 16 to
+every head counter, so a zeroed set stays a multiple of 16 between calls and needs no re-arm. The set is a scratch
+buffer of the stream, as the generic split-K GEMM's semaphore (``gemm_kernels._get_preshuffle_split_semaphore``): one
+per (device, stream), built once and shared by eager launches and graph captures on that stream (``graph_alloc``'s
+``capture_scoped_cache`` + ``persistent_alloc``), so recapturing graphs allocates nothing new. Launches sharing a
+stream's set must run in that stream's order; graphs captured on one stream must not be replayed concurrently.
 """
 
-import ctypes
-import functools
 import struct
-import threading
 
 import torch
 
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from . import mxfp8_gemm_decode_splitk as _splitk
 from .qkv_chain_cooperative import CNT_STRIDE, HEADS, KS, compile_qkv_cooperative
@@ -25,12 +26,6 @@ from .qkv_reduce_insert import compile_qkv_reduce_insert
 N, K = 2560, 6144
 ROT = 64
 COOP_ROWS = (1, 64)
-
-_COUNTER_SETS = 512  # eager streams and retained graph captures per device
-_COUNTER_WORDS = HEADS * CNT_STRIDE
-_LOCK = threading.Lock()
-_POOL: dict = {}
-_COUNTERS: dict = {}
 
 
 SPLIT_ROWS = _splitk.ROWS  # (65, 128): split-3 GEMM launch + reduce-insert launch
@@ -49,62 +44,12 @@ def chain_supported(m: int) -> bool:
     return supported(m) or supported_split(m)
 
 
-@functools.cache
-def _capture_info_api():
-    lib = ctypes.CDLL("libamdhip64.so")
-    fn = lib.hipStreamGetCaptureInfo
-    fn.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_ulonglong),
-    ]
-    fn.restype = ctypes.c_int
-    return lib, fn
-
-
-def _counter_key(device):
-    stream = torch.cuda.current_stream(device).cuda_stream
-    if not torch.cuda.is_current_stream_capturing():
-        return device, ("stream", stream)
-    _, fn = _capture_info_api()
-    status, capture_id = ctypes.c_int(), ctypes.c_ulonglong()
-    rc = fn(ctypes.c_void_p(stream), ctypes.byref(status), ctypes.byref(capture_id))
-    if rc or status.value != 1:
-        raise RuntimeError(
-            f"hipStreamGetCaptureInfo failed: rc={rc}, status={status.value}"
-        )
-    return device, ("capture", capture_id.value, stream)
-
-
-def _counters(device: torch.device) -> torch.Tensor:
-    key = _counter_key(device)
-    cnt = _COUNTERS.get(key)
-    if cnt is not None:
-        return cnt
-    with _LOCK:
-        cnt = _COUNTERS.get(key)
-        if cnt is not None:
-            return cnt
-        pool = _POOL.get(device)
-        if pool is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "qkv_chain_cooperative_insert: first call inside CUDA graph capture; call it once eagerly first"
-                )
-            pool = torch.zeros(
-                _COUNTER_SETS * _COUNTER_WORDS, dtype=torch.int32, device=device
-            )
-            ready = torch.cuda.Event()
-            ready.record(torch.cuda.current_stream(device))
-            ready.synchronize()
-            _POOL[device] = pool
-        used = sum(1 for d, _ in _COUNTERS if d == device)
-        if used >= _COUNTER_SETS:
-            raise RuntimeError(
-                f"qkv_chain_cooperative_insert: more than {_COUNTER_SETS} counter sets on {device}"
-            )
-        cnt = _COUNTERS[key] = pool[used * _COUNTER_WORDS : (used + 1) * _COUNTER_WORDS]
-        return cnt
+@capture_scoped_cache
+def _counters(device: torch.device, stream: torch.cuda.Stream) -> torch.Tensor:
+    # Safe to reuse: launches on a stream are ordered and each one leaves every
+    # counter a multiple of 16 (the epoch it waits for).
+    with persistent_alloc(device):
+        return torch.zeros(HEADS * CNT_STRIDE, dtype=torch.int32, device=device)
 
 
 def _validate(
@@ -297,7 +242,7 @@ def _launch(
         activation_scale.data_ptr(),
         weight_scale.data_ptr(),
         slab.data_ptr(),
-        _counters(dev).data_ptr(),
+        _counters(dev, torch.cuda.current_stream(dev)).data_ptr(),
         q_out.data_ptr(),
         index_q_out.data_ptr(),
         q_norm_weight.data_ptr(),

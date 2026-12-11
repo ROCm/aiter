@@ -17,6 +17,11 @@ Three kernels cover the decode row counts, each with one workgroup of 12 waves p
 * ``make_pull_kernel``: rows 12-287, one row per workgroup, the two-stage reduce / pull exchange.
 * ``make_stream_pull_kernel``: rows 288-640, R rows per workgroup, batched handshakes, optional weight hoist.
 
+Each kernel also has an MXFP8 variant (``mxfp8=True``): instead of the bf16 normed row it writes the E4M3 codes
+``[rows, H]`` and the row-major E8M0 scales ``[rows, H / 32]`` of its group-32 MXFP8 quant, the bytes of
+``per_1x32_mx_quant_hip`` of the bf16 row (``quant_utils.emit_mxfp8_quant_bf16_words``; the four lanes of a quad hold
+a group). The residual output is the same. Every kernel takes the scale address (``arg_s``; unused in bf16 mode).
+
 The algorithm, the flag protocols, the thresholds and the arithmetic come from amd-kernels
 (``amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm``: ``ar_add_rmsnorm_oneshot_pull_ack``,
 ``ar_add_rmsnorm_pull``, ``ar_add_rmsnorm_stream_pull``, ``common`` and ``add_rmsnorm/common``), re-expressed on
@@ -40,6 +45,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .. import buffer_ops
+from ..dpp_utils import update_dpp_i32
+from ..quant_utils import emit_mxfp8_quant_bf16_words
 
 WORLD = 4
 H = 6144
@@ -400,6 +407,57 @@ def _row_loader(off):
     return row
 
 
+def _quad_amax(amax):
+    """The max over the 4 lanes of a quad (a 32-column group: 8 columns a lane).
+
+    Raw DPP (``update_dpp_i32``), as the gfx950 4-wave GEMM's MXFP8 epilogue
+    does (``mxfp8_gemm_4wave._quant_store``): FlyDSL has no typed quad
+    shuffle, and two ``quad_perm`` moves are two VALU ops where a
+    ``ds_swizzle`` / ``ds_bpermute`` would go through LDS."""
+    for ctrl in (0xB1, 0x4E):  # quad_perm [1,0,3,2], [2,3,0,1]
+        a32 = amax.bitcast(fx.Int32)
+        sw = fx.Int32(update_dpp_i32(a32, a32, ctrl, 0xF, 0xF, True))
+        amax = fx.maxnumf(amax, sw.bitcast(fx.Float32))
+    return amax
+
+
+def _store_normed(out, arg_out, arg_s, rw, tx, mask, mxfp8):
+    """Row ``rw``'s normed columns 8 tx .. 8 tx + 7 (``out``: four dwords of bf16 pairs): the bf16 row, or with
+    ``mxfp8`` its E4M3 codes (row stride H bytes) and, from the first lane of each quad, the group's E8M0 scale.
+    Legacy ``buffer_ops`` stores, as every other load and store of these kernels (raw IPC / caller addresses, not
+    tensors)."""
+    if const_expr(mxfp8):
+        codes, e8 = emit_mxfp8_quant_bf16_words(out, reduce_amax=_quad_amax)
+        qr = buffer_ops.create_buffer_resource_from_addr(
+            arg_out + fx.Int64(rw) * H, num_records_bytes=H
+        )
+        buffer_ops.buffer_store(
+            Vec.from_elements(codes, fx.Int32),
+            qr,
+            tx * 8,
+            mask=mask,
+            offset_is_bytes=True,
+        )
+        sr = buffer_ops.create_buffer_resource_from_addr(
+            arg_s + fx.Int64(rw) * (H // 32), num_records_bytes=H // 32
+        )
+        first = (tx % 4) == 0
+        buffer_ops.buffer_store(
+            fx.Int8(e8),
+            sr,
+            tx // 4,
+            mask=first if mask is None else first & mask,
+            offset_is_bytes=True,
+        )
+    else:
+        outr = buffer_ops.create_buffer_resource_from_addr(
+            arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB
+        )
+        buffer_ops.buffer_store(
+            Vec.from_elements(out, fx.Int32), outr, tx * 4, mask=mask
+        )
+
+
 @fx.struct
 class _Shared:
     part: fx.Array[fx.Float32, 16]
@@ -407,7 +465,7 @@ class _Shared:
 
 def _make_launch(kernel, name, grid):
     """The ``@flyc.jit`` launcher shared by the three kernels: one workgroup of ``NT`` threads per grid slot,
-    ``grid(rows, q)`` slots, every kernel taking the same 15 operands."""
+    ``grid(rows, q)`` slots, every kernel taking the same 16 operands."""
 
     @flyc.jit
     def launch(
@@ -426,11 +484,12 @@ def _make_launch(kernel, name, grid):
         arg_res: fx.Int64,
         arg_cnt: fx.Int64,
         i32_eps: fx.Int32,
+        arg_s: fx.Int64,
         stream: fx.Stream,
     ):
         kernel(
             i32_rows, i32_q, i32_me, i32_sr, arg_x, arg_b0, arg_b1, arg_b2, arg_b3,
-            arg_r, arg_w, arg_out, arg_res, arg_cnt, i32_eps,
+            arg_r, arg_w, arg_out, arg_res, arg_cnt, i32_eps, arg_s,
         ).launch(
             grid=(fx.Int64(grid(i32_rows, i32_q)), 1, 1), block=(NT, 1, 1), stream=stream
         )  # fmt: skip
@@ -440,14 +499,16 @@ def _make_launch(kernel, name, grid):
     return launch
 
 
-def make_oneshot_ack_kernel():
+def make_oneshot_ack_kernel(mxfp8=False):
     """Rows 1-11 on registered inputs: every rank reads the four inputs in the row owner's order, with read acks.
 
     Each wave announces its input ready, loads the 4 registered inputs in the row owner's order and acknowledges the
     reads before the norm; it waits for all readers before it ends, so the producer can reuse its input. Both phases
     share one generation word: 2e = ready, 2e + 1 = reads done. Hardware FP32 FTZ around the rank sum only.
     """
-    name = "allreduce_oneshot_pull_ack_ranks4_gemma_add_rmsnorm_h6144"
+    name = "allreduce_oneshot_pull_ack_ranks4_gemma_add_rmsnorm_h6144" + (
+        "_mxfp8" if mxfp8 else ""
+    )
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -462,10 +523,11 @@ def make_oneshot_ack_kernel():
         arg_b3: fx.Int64,
         arg_r: fx.Int64,  # residual [rows, H] bf16
         arg_w: fx.Int64,  # norm weight [H] bf16
-        arg_out: fx.Int64,  # [rows, H] bf16
+        arg_out: fx.Int64,  # [rows, H] bf16 (mxfp8: E4M3)
         arg_res: fx.Int64,  # residual out [rows, H] bf16
         arg_cnt: fx.Int64,  # int32[MAX_ROWS] call counts
         i32_eps: fx.Int32,  # fp32 bits
+        arg_s: fx.Int64,  # mxfp8: the E8M0 scales [rows, H / 32]; unused in bf16 mode
     ):
         tx, rw = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
@@ -526,10 +588,7 @@ def make_oneshot_ack_kernel():
         )
         y = [(s[n] * rstd) * (wvf[n] + fx.Float32(1.0)) for n in range_constexpr(8)]
         out = [_pk_bf16(y[2 * n], y[2 * n + 1]) for n in range_constexpr(4)]
-        outr = buffer_ops.create_buffer_resource_from_addr(
-            arg_out + rowoff, num_records_bytes=ROWB
-        )
-        buffer_ops.buffer_store(Vec.from_elements(out, fx.Int32), outr, off)
+        _store_normed(out, arg_out, arg_s, rw, tx, None, mxfp8)
         # the producer may reuse its input only after all readers acknowledged
         if lane < WORLD - 1:
             _spin(mine + wflag + fx.Int64(pl * 4), e * 2 + 1)
@@ -538,7 +597,7 @@ def make_oneshot_ack_kernel():
     return _make_launch(kernel, name, lambda i32_rows, i32_q: i32_rows)
 
 
-def make_pull_kernel(wave_handoffs=False):
+def make_pull_kernel(wave_handoffs=False, mxfp8=False):
     """Rows 12-287: two-stage on registered inputs, one row per workgroup.
 
     Workgroups 0 .. q - 1 (dispatched first) reduce chunk ``me`` (the reducer reads the peers' registered inputs
@@ -549,6 +608,7 @@ def make_pull_kernel(wave_handoffs=False):
         "allreduce_pull_ranks4_gemma_add_rmsnorm_h6144"
         + ("_wave" if wave_handoffs else "_block")
         + "_ftz"
+        + ("_mxfp8" if mxfp8 else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
@@ -564,10 +624,11 @@ def make_pull_kernel(wave_handoffs=False):
         arg_b3: fx.Int64,
         arg_r: fx.Int64,  # residual [rows, H] bf16
         arg_w: fx.Int64,  # norm weight [H] bf16
-        arg_out: fx.Int64,  # [rows, H] bf16
+        arg_out: fx.Int64,  # [rows, H] bf16 (mxfp8: E4M3)
         arg_res: fx.Int64,  # residual out [rows, H] bf16
         arg_cnt: fx.Int64,  # int32[MAX_ROWS] call counts
         i32_eps: fx.Int32,  # fp32 bits
+        arg_s: fx.Int64,  # mxfp8: the E8M0 scales [rows, H / 32]; unused in bf16 mode
     ):
         tx, b = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
@@ -679,10 +740,7 @@ def make_pull_kernel(wave_handoffs=False):
             )
             y = [(s[n] * rstd) * (wv[n] + fx.Float32(1.0)) for n in range_constexpr(8)]
             out = [_pk_bf16(y[2 * n], y[2 * n + 1]) for n in range_constexpr(4)]
-            outr = buffer_ops.create_buffer_resource_from_addr(
-                arg_out + rowoff, num_records_bytes=ROWB
-            )
-            buffer_ops.buffer_store(Vec.from_elements(out, fx.Int32), outr, off)
+            _store_normed(out, arg_out, arg_s, rw, tx, None, mxfp8)
             buffer_ops.buffer_store(e, cr, rw, mask=tx == 0)
 
     return _make_launch(kernel, name, lambda i32_rows, i32_q: i32_q * WORLD)
@@ -693,7 +751,7 @@ def _sub_rows(rpw):
     return 2 if rpw <= 16 else 4
 
 
-def make_stream_pull_kernel(rpw=2, hoist_weight=False):
+def make_stream_pull_kernel(rpw=2, hoist_weight=False, mxfp8=False):
     """Rows 288-640: R rows per workgroup of a chunk, batched handshakes, registered inputs read in place.
 
     Grid: 4 groups of workgroups of R consecutive rows of a chunk (chunk c = rows [c q, (c + 1) q)). Group 0
@@ -706,7 +764,7 @@ def make_stream_pull_kernel(rpw=2, hoist_weight=False):
     S = _sub_rows(R)
     name = (
         f"allreduce_stream_pull{'_hoist_weight' if hoist_weight else ''}"
-        f"_ranks4_gemma_add_rmsnorm_h6144_r{R}"
+        f"_ranks4_gemma_add_rmsnorm_h6144_r{R}{'_mxfp8' if mxfp8 else ''}"
     )
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
@@ -722,10 +780,11 @@ def make_stream_pull_kernel(rpw=2, hoist_weight=False):
         arg_b3: fx.Int64,
         arg_r: fx.Int64,  # residual [rows, H] bf16
         arg_w: fx.Int64,  # norm weight [H] bf16
-        arg_out: fx.Int64,  # [rows, H] bf16
+        arg_out: fx.Int64,  # [rows, H] bf16 (mxfp8: E4M3)
         arg_res: fx.Int64,  # residual out [rows, H] bf16
         arg_cnt: fx.Int64,  # int32[MAX_ROWS] call counts
         i32_eps: fx.Int32,  # fp32 bits
+        arg_s: fx.Int64,  # mxfp8: the E8M0 scales [rows, H / 32]; unused in bf16 mode
     ):
         tx, b = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
@@ -865,12 +924,7 @@ def make_stream_pull_kernel(rpw=2, hoist_weight=False):
                         for n in range_constexpr(8)
                     ]
                     out = [_pk_bf16(y[2 * n], y[2 * n + 1]) for n in range_constexpr(4)]
-                    store_row(
-                        Vec.from_elements(out, fx.Int32),
-                        arg_out + fx.Int64(rw) * ROWB,
-                        ok,
-                        0,
-                    )
+                    _store_normed(out, arg_out, arg_s, rw, tx, ok, mxfp8)
                     fx.gpu.barrier()
             for j in range(fx.Int32(0), n_sub, fx.Int32(1)):
                 buffer_ops.buffer_store(
