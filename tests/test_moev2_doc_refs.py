@@ -46,7 +46,6 @@ NOT_YET = {
         "aiter.moev2.paths.outcomes",
         "aiter/moev2/tuning/refit_ranking.py",
         "tests/moe_dispatch/cross_checkout.py",
-        "convert_tables.py",
         # The tutorial's hypothetical Acme kernel.
         "aiter/moev2/segments/acme.py",
         "aiter/ops/acme_moe.py",
