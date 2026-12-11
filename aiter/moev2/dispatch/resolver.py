@@ -621,11 +621,12 @@ def _default_params(problem, structure) -> dict:
     return defaults
 
 
-def resolve(problem, segments, emit_on_raise=True) -> Resolution:
+def resolve(problem, segments, emit_on_raise=True, *, row=None) -> Resolution:
     """The plan for `problem`, with the legacy log lines to emit.
 
     Where legacy raises, this emits the lines legacy logged before raising (unless
-    `emit_on_raise` is False) and raises the same error.
+    `emit_on_raise` is False) and raises the same error. `row`: the tuned row to read
+    in place of the tuned tables, with no env override of tuned rows applied.
     """
     explain = [] if overrides.explain() else None
 
@@ -649,7 +650,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
         return declined("no feasible plan")
     keys = problem.log_keys()
     logs = []
-    cfg = select_row(problem, logs)
+    cfg = select_row(problem, logs) if row is None else dict(row)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None
@@ -755,7 +756,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             matched = match_row(problem, plans, cfg)
             if isinstance(matched, str):
                 return declined(matched)
-    bypass_tuned_config = overrides.bypass_tuned()
+    bypass_tuned_config = row is None and overrides.bypass_tuned()
     blockscale_pair = None
     if cfg is not None and not bypass_tuned_config:
         cfg, blockscale_pair = gfx942_blockscale(problem, cfg, logs)
@@ -876,7 +877,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             _require_shuffled_ck_fp8(problem, logs, explain, emit_on_raise)
         use_non_temporal_load = False
         block_m = cfg["block_m"]
-        nt_override = overrides.nt_override()
+        nt_override = overrides.nt_override() if row is None else -1
         if nt_override != -1:
             use_non_temporal_load = bool(nt_override)
         elif "nt" in cfg:
@@ -885,7 +886,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             except (TypeError, ValueError):
                 # blank or malformed column: keep the pre-column behaviour
                 use_non_temporal_load = False
-        ksplit = 0 if overrides.ksplit_disabled() else cfg["ksplit"]
+        ksplit = 0 if row is None and overrides.ksplit_disabled() else cfg["ksplit"]
         kernelName1 = cfg["kernelName1"]
         kernelName2 = cfg["kernelName2"]
         run_1stage = cfg.get("run_1stage", False)
@@ -1057,3 +1058,86 @@ def for_call(problem, resolution):
     segments = (SegmentChoice(SORT_QUANT_A1, Params()), *plan.segments[2:])
     boundaries, sides = _handed_on(problem, segments, plan.params)
     return replace(plan, segments=segments, boundaries=boundaries, side_outputs=sides)
+
+
+# The `param_space` fields a candidate may set; each is a tuned-row column.
+_CANDIDATE_FIELDS = frozenset({"kernel", "block_m", "ksplit", "nt", "xbf16", "flat"})
+
+
+def tunable(segment) -> bool:
+    """Whether `segment` runs a named kernel, chosen from its `param_space`."""
+    return bool(segment.prefixes)
+
+
+def candidate_row(structure, candidates) -> dict:
+    """The tuned row naming `candidates`, `{segment name: Params}` with one
+    `param_space` entry per tunable segment of `structure`: the columns dispatch reads.
+    Raises where the candidates disagree on a shared column or set a field no column
+    holds."""
+    chosen = {s.name: candidates.get(s.name) for s in structure if tunable(s)}
+    missing = sorted(name for name, c in chosen.items() if c is None)
+    extra = sorted(candidates.keys() - chosen.keys())
+    if missing or extra:
+        raise ValueError(f"candidates missing for {missing}, not tunable: {extra}")
+    unknown = sorted({f for c in chosen.values() for f in c} - _CANDIDATE_FIELDS)
+    if unknown:
+        raise ValueError(f"candidate fields with no tuned-row column: {unknown}")
+
+    def shared(field, default):
+        values = {c[field] for c in chosen.values() if field in c}
+        if len(values) > 1:
+            raise ValueError(f"the candidates disagree on {field}: {sorted(values)}")
+        return next(iter(values), default)
+
+    one_stage = len(structure) == 1 or _one_stage(structure) is not None
+    if one_stage:
+        (only,) = chosen.values()
+        kernel1, kernel2 = only.kernel, ""
+    else:
+        kernel1 = chosen[next(s for s in structure if _stage1(s)).name].kernel
+        gemm2 = next(s for s in structure if s.covers[0] == Op.GEMM2)
+        kernel2 = chosen[gemm2.name].kernel
+    return {
+        "kernelName1": kernel1,
+        "kernelName2": kernel2,
+        "block_m": int(shared("block_m", BLOCK_SIZE_M)),
+        "ksplit": int(shared("ksplit", 0)),
+        "nt": int(bool(shared("nt", False))),
+        "run_1stage": int(_one_stage(structure) is not None),
+        "xbf16": int(bool(shared("xbf16", False))),
+        "flat": int(shared("flat", 0)),
+    }
+
+
+def build(problem, structure, candidates) -> Resolution:
+    """What dispatch runs for the tuned row naming `candidates` (`candidate_row`) on
+    `structure`, one of `feasible_plans(problem, ...)`: `resolve` reading that row,
+    with no env override of tuned rows applied, on `structure`'s segments only.
+    Declined with the reason where dispatch would not run the row as tuned there: it
+    declines, discards or raises on the row, no segment of `structure` runs a named
+    kernel (a 1-stage kernel on the sort of the other `flat`), or its tunable segments
+    do not run their candidate."""
+    row = candidate_row(structure, candidates)
+
+    def declined(reason):
+        return Resolution(None, declined=reason)
+
+    try:
+        res = resolve(problem, structure, emit_on_raise=False, row=row)
+    except RuntimeError as error:
+        return declined(f"legacy raises: {error}")
+    except ValueError as error:
+        return declined(f"dispatch raises: {error}")
+    if res.plan is None:
+        return declined(res.declined)
+    if res.plan.source != "tuned":
+        warnings = [line for level, line in res.logs if level == WARNING]
+        return declined(f"discarded: {warnings[0] if warnings else res.plan.source}")
+    for choice in res.plan.segments:
+        if not tunable(choice.segment):
+            continue
+        params = Params(res.plan.params, **choice.params)
+        reason = choice.segment.params_reason(problem, params)
+        if reason is not None:
+            return declined(f"{choice.segment.name} runs no candidate: {reason}")
+    return Resolution(res.plan, res.metadata)
