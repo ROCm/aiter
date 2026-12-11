@@ -302,8 +302,9 @@ def test_fmha_fwd_mxfp8(batch, nheads, nheads_k, seqlen, d, causal, init_pattern
     return ret
 
 
-# --- paged KV cache (block_table): 128 q heads, 16 kv heads, head dim 64 and
-# 256-token pages, the only configuration the paged kernels are built for.
+# --- paged KV cache (block_table): head dim 64 and 256-token pages; the
+# kernels take any power-of-two kv heads and q heads / kv heads. The default
+# sweep uses 128 q / 16 kv heads, the TP sweep (-pth) the tensor-parallel splits.
 # The paged kernels take per-tensor descales; q_scale * k_scale != 1 so that a
 # dropped or misapplied descale changes the scores.
 PAGE = 256
@@ -354,11 +355,11 @@ def run_torch_paged(q_bhsd, k_pool, v_pool, block_table, seqlens_k, window_left)
     return torch.stack(outs).transpose(1, 2), torch.stack(lses)
 
 
-def paged_launch(batch, seqlen_q):
+def paged_launch(batch, seqlen_q, nheads=PAGED_HEADS):
     """(Q tile rows, launch) asm_fmha_fwd_mxfp8.cu picks, for the summary table."""
     cus = torch.cuda.get_device_properties(0).multi_processor_count
     t256, t128 = -(-seqlen_q // 256), -(-seqlen_q // 128)
-    pairs = PAGED_HEADS * batch
+    pairs = nheads * batch
     if -(-t128 * pairs // cus) == -(-t256 * pairs // cus):
         return 128, "unpaired"
     if t256 >= 2:
@@ -367,11 +368,18 @@ def paged_launch(batch, seqlen_q):
 
 
 @benchmark()
-def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left, varlen_k=False):
+def test_fmha_fwd_mxfp8_paged(
+    batch,
+    seqlen_q,
+    seqlen_k,
+    window_left,
+    varlen_k=False,
+    nheads=PAGED_HEADS,
+    nheads_k=PAGED_KV_HEADS,
+):
     """varlen_k=False: every sequence has seqlen_k keys (int seqlen_k). True:
     sequence b has paged_seqlens_k(...)[b] keys, passed as an int32 tensor with
-    max_seqlen_k = seqlen_k."""
-    nheads, nheads_k = PAGED_HEADS, PAGED_KV_HEADS
+    max_seqlen_k = seqlen_k. nheads / nheads_k: q / kv heads (powers of two)."""
     gen = torch.Generator(device="cuda").manual_seed(20261210)
     seqlens_k = paged_seqlens_k(batch, seqlen_k, varlen_k)
     pages = [-(-n // PAGE) for n in seqlens_k]
@@ -468,7 +476,7 @@ def test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left, varlen_k=F
         + out.numel() * 2  # bf16 out
         + lse.numel() * 4  # fp32 lse
     )
-    tile_q, launch = paged_launch(batch, seqlen_q)
+    tile_q, launch = paged_launch(batch, seqlen_q, nheads)
     return {
         "gfx": get_gfx_runtime(),
         "tile_q": tile_q,
@@ -585,6 +593,39 @@ def main():
         f"seqlen_k - {PAGED_VARLEN_DELTA} * b keys (an int32 seqlen_k tensor). Varlen\n"
         "cases run for batch >= 2 when every length is >= seqlen_q + 64",
     )
+    parser.add_argument(
+        "-pth",
+        "--paged_tp_heads",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=[(64, 8), (32, 4), (16, 2), (8, 1), (32, 8), (16, 1)],
+        help="paged TP sweep: q_heads,kv_heads pairs (powers of two), run over\n"
+        "-ptb x -pts x -ptw x -vk",
+    )
+    parser.add_argument(
+        "-ptb",
+        "--paged_tp_batch",
+        type=int,
+        nargs="*",
+        default=[1, 3],
+        help="paged TP sweep: batch sizes",
+    )
+    parser.add_argument(
+        "-pts",
+        "--paged_tp_seqlen",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=[(256, 2048), (1300, 5000)],
+        help="paged TP sweep: seqlen_q,seqlen_k pairs",
+    )
+    parser.add_argument(
+        "-ptw",
+        "--paged_tp_window_left",
+        type=int,
+        nargs="*",
+        default=[-1, 299],
+        help="paged TP sweep: window_left values",
+    )
     args = parser.parse_args()
 
     df = []
@@ -615,6 +656,22 @@ def main():
         test_fmha_fwd_mxfp8_paged(batch, seqlen_q, seqlen_k, window_left, varlen_k)
         for batch, (seqlen_q, seqlen_k), window_left, varlen_k in itertools.product(
             args.paged_batch, args.paged_seqlen, args.window_left, args.varlen_k
+        )
+        if paged_case_ok(batch, seqlen_q, seqlen_k, varlen_k)
+    ]
+    df += [
+        test_fmha_fwd_mxfp8_paged(
+            batch, seqlen_q, seqlen_k, window_left, varlen_k, nheads, nheads_k
+        )
+        for (nheads, nheads_k), batch, (
+            seqlen_q,
+            seqlen_k,
+        ), window_left, varlen_k in itertools.product(
+            args.paged_tp_heads,
+            args.paged_tp_batch,
+            args.paged_tp_seqlen,
+            args.paged_tp_window_left,
+            args.varlen_k,
         )
         if paged_case_ok(batch, seqlen_q, seqlen_k, varlen_k)
     ]

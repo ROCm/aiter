@@ -1173,9 +1173,10 @@ def fmha_fwd_mxfp8_asm(
         window_left: -1 for full causal attention, else query i sees only keys
             i - window_left .. i (as in ``pa_decode_bf16``; 2047 for a
             2048-token sliding window).
-      In this mode k/v are the page pools ``[num_pages, 16, 256, 64]`` fp8
-      (contiguous, shared by all sequences), q has 128 heads of dim 64 (the
-      paged kernels address pages for exactly 16 KV heads, GQA 8),
+      In this mode k/v are the page pools ``[num_pages, nheads_k, 256, 64]``
+      fp8 (contiguous, shared by all sequences), q has heads of dim 64, the
+      number of kv heads and nheads / nheads_k must be powers of two (e.g. the
+      tensor-parallel splits 128/16 .. 8/1),
       ``is_causal`` must be True, and q_scale/k_scale/v_scale are per-tensor
       descales (Python floats or one-element tensors; None = 1; a GPU tensor
       is read on the host). The logit is softmax_scale * q_scale * k_scale *

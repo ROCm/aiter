@@ -328,7 +328,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 // page table and a window. Q/K/V are FP8 with per-tensor descales folded into
 // `scalar` (q_scale * k_scale * softmax_scale) and `value_scale`; the e8m0
 // scale pointers must point at a caller-provided buffer of 0x7f bytes (unit
-// scales). K/V are page pools [physical_pages, 16, 256, 64], contiguous,
+// scales). K/V are page pools [physical_pages, kv_heads, 256, 64], contiguous,
 // shared by all batch entries; page_table[b][p] is the physical page of
 // tokens [256p, 256p + 256) of sequence b. Every sequence has the same
 // seqlen_q; its KV length is seqlens_k[b] when that pointer is set, else
@@ -336,7 +336,8 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 // sequence, and query i sees key j iff j <= i and, with window_size W > 0,
 // j > i - W. base.kv_seq_len is always max_seqlen_k, an upper bound of every
 // KV length: it sizes the per-batch stride of the K/V scale buffers. The
-// kernels are built for 128 Q heads and 16 KV heads (GQA 8).
+// kernels take any power-of-two kv_heads and gqa = q_heads / kv_heads (from
+// the tensor-parallel splits 128/16 .. 8/1 of the 128/16-head model up).
 // ===========================================================================
 #pragma pack(push, 1)
 struct KernelArgsPaged
@@ -367,10 +368,6 @@ namespace {
 
 constexpr int64_t kPagedHeadDim = 64;
 constexpr int64_t kPagedPageSize = 256;
-constexpr int64_t kPagedGqa = 8;
-// The kernels address physical page p at p * (16 * 256 * 64) bytes, so the
-// page pool must hold exactly 16 KV heads (128 Q heads).
-constexpr int64_t kPagedKvHeads = 16;
 constexpr int64_t kPagedKvScaleTile = 128;
 constexpr int64_t kPagedMaxBatch = 65535;
 // opt kernarg: bit 0 = one workgroup per Q tile (no causal-mirror pairing),
@@ -431,15 +428,16 @@ std::string get_heuristic_kernel_fmha_fwd_mxfp8_paged(int tile_q,
 
 } // namespace
 
-// q           : [batch, seqlen_q, 128, 64] fp8, bshd view of contiguous bhsd memory.
-// k, v        : [physical_pages, 16, 256, 64] fp8, contiguous.
+// q           : [batch, seqlen_q, q_heads, 64] fp8, bshd view of contiguous bhsd memory.
+// k, v        : [physical_pages, kv_heads, 256, 64] fp8, contiguous; kv_heads and
+//               q_heads / kv_heads are powers of two.
 // block_table : [batch, >= ceil(max_seqlen_k / 256)] int32, contiguous; every
 //               referenced page id must be in [0, physical_pages) (not checked).
 // seqlens_k   : optional [batch] int32, contiguous: the KV length of each
 //               sequence, in [seqlen_q, max_seqlen_k] (device values, not
 //               checked). Null: every sequence has max_seqlen_k keys.
 // unit_scales : 1-D uint8 filled with 0x7f, at least the size checked below.
-// out         : [batch, seqlen_q, 128, 64] bf16, same strides as q.
+// out         : [batch, seqlen_q, q_heads, 64] bf16, same strides as q.
 // lse         : [batch, 128, seqlen_q] fp32 (natural log), contiguous.
 // max_seqlen_k: the KV length of every sequence, or an upper bound of
 //               seqlens_k.
@@ -508,10 +506,17 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     const int64_t batch   = q->size(0);
     const int64_t q_len   = q->size(1);
     const int64_t q_heads = q->size(2);
-    const int64_t kv_heads = q_heads / kPagedGqa;
+    const int64_t kv_heads = k->size(1);
+    // The kernels derive kv_heads = q_heads >> log2(gqa) and the page byte
+    // stride kv_heads * 256 * 64 with shifts, so both must be powers of two.
+    auto is_pow2 = [](int64_t x) { return x > 0 && (x & (x - 1)) == 0; };
+    AITER_CHECK(is_pow2(kv_heads) && q_heads % kv_heads == 0 && is_pow2(q_heads / kv_heads) &&
+                    q_heads <= 65535,
+                "fmha_fwd_mxfp8_paged_asm: kv heads and q_heads / kv_heads must be powers "
+                "of two (q_heads <= 65535)");
     AITER_CHECK(batch > 0 && batch <= kPagedMaxBatch && q_len > 0 && q_len <= max_seqlen_k &&
-                    q_heads == kPagedKvHeads * kPagedGqa && q->size(3) == kPagedHeadDim,
-                "fmha_fwd_mxfp8_paged_asm: q must be [batch, seqlen_q, 128, 64] with "
+                    q->size(3) == kPagedHeadDim,
+                "fmha_fwd_mxfp8_paged_asm: q must be [batch, seqlen_q, q_heads, 64] with "
                 "1 <= batch <= 65535 and 0 < seqlen_q <= max_seqlen_k");
     AITER_CHECK(seqlens_k == nullptr ||
                     (seqlens_k->dtype() == AITER_DTYPE_i32 && seqlens_k->dim() == 1 &&
@@ -521,7 +526,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     AITER_CHECK(physical_pages > 0 && physical_pages <= std::numeric_limits<int32_t>::max() &&
                     k->size(1) == kv_heads && k->size(2) == kPagedPageSize &&
                     k->size(3) == kPagedHeadDim,
-                "fmha_fwd_mxfp8_paged_asm: k must be [physical_pages, 16, 256, 64]");
+                "fmha_fwd_mxfp8_paged_asm: k must be [physical_pages, kv_heads, 256, 64]");
     AITER_CHECK(v->size(0) == physical_pages && v->size(1) == kv_heads &&
                     v->size(2) == kPagedPageSize && v->size(3) == kPagedHeadDim,
                 "fmha_fwd_mxfp8_paged_asm: v must match k's shape");
@@ -531,23 +536,27 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     AITER_CHECK(lse->size(0) == batch && lse->size(1) == q_heads && lse->size(2) == q_len,
                 "fmha_fwd_mxfp8_paged_asm: lse must be [batch, q_heads, seqlen_q]");
 
-    // Q/O: bshd views of contiguous bhsd memory.
+    // Q/O: bshd views of contiguous bhsd memory. The batch stride of a single
+    // sequence (and the page stride of a one-page pool) is never used, so it
+    // is not checked: torch reports such slices as contiguous.
     const uint64_t q_seq_stride   = kPagedHeadDim;
     const uint64_t q_head_stride  = checked_mul_u64(q_len, kPagedHeadDim, "q head stride");
     const uint64_t q_batch_stride = checked_mul_u64(q_heads, q_head_stride, "q batch stride");
-    AITER_CHECK(q->stride(0) == static_cast<int64_t>(q_batch_stride) &&
+    AITER_CHECK((batch == 1 || q->stride(0) == static_cast<int64_t>(q_batch_stride)) &&
                     q->stride(1) == static_cast<int64_t>(q_seq_stride) &&
                     q->stride(2) == static_cast<int64_t>(q_head_stride) && q->stride(3) == 1,
                 "fmha_fwd_mxfp8_paged_asm: q must be a bshd view of contiguous bhsd memory");
-    AITER_CHECK(out->stride(0) == q->stride(0) && out->stride(1) == q->stride(1) &&
-                    out->stride(2) == q->stride(2) && out->stride(3) == 1,
+    AITER_CHECK((batch == 1 || out->stride(0) == q->stride(0)) &&
+                    out->stride(1) == q->stride(1) && out->stride(2) == q->stride(2) &&
+                    out->stride(3) == 1,
                 "fmha_fwd_mxfp8_paged_asm: out must have q's strides");
     constexpr int64_t kKvHeadStride = kPagedPageSize * kPagedHeadDim;
     const int64_t kv_page_stride    = kv_heads * kKvHeadStride;
-    AITER_CHECK(k->is_contiguous() && v->is_contiguous() && k->stride(0) == kv_page_stride &&
+    AITER_CHECK(k->is_contiguous() && v->is_contiguous() &&
+                    (physical_pages == 1 ||
+                     (k->stride(0) == kv_page_stride && v->stride(0) == kv_page_stride)) &&
                     k->stride(1) == kKvHeadStride && k->stride(2) == kPagedHeadDim &&
-                    v->stride(0) == kv_page_stride && v->stride(1) == kKvHeadStride &&
-                    v->stride(2) == kPagedHeadDim,
+                    v->stride(1) == kKvHeadStride && v->stride(2) == kPagedHeadDim,
                 "fmha_fwd_mxfp8_paged_asm: k/v must be contiguous");
     const int64_t pages_per_seq = 1 + (max_seqlen_k - 1) / kPagedPageSize;
     AITER_CHECK(block_table->size(0) == batch && block_table->size(1) >= pages_per_seq &&
@@ -624,7 +633,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     a.stride_q_seq     = static_cast<int>(q_seq_stride);
     a.stride_q_head    = checked_i32(q_head_stride, "q head stride");
     a.stride_q_batch   = checked_i32(q_batch_stride, "q batch stride");
-    a.gqa              = static_cast<int>(kPagedGqa);
+    a.gqa              = checked_i32(q_heads / kv_heads, "gqa");
     a.stride_k_seq     = static_cast<int>(kPagedHeadDim);
     a.stride_k_head    = static_cast<int>(kKvHeadStride);
     a.stride_k_batch   = 0; // all sequences share one page pool
