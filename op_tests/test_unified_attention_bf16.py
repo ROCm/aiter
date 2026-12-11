@@ -196,6 +196,17 @@ def _check(out, ref, atol=1e-2, rtol=1e-2, seqused_k=None, cu_seqlens_q=None):
     torch.testing.assert_close(out[long].float(), ref[long], atol=2e-3, rtol=rtol)
 
 
+@pytest.fixture(autouse=True)
+def _native_fp8_off_by_default(monkeypatch):
+    """Native FP8 PV is experimental and off in serving, so it is off here too.
+
+    Several tests read a default-FP8 answer and would quietly measure the
+    native one instead if whoever ran them had the flag set. Tests that want
+    it set it themselves, after this.
+    """
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", "0")
+
+
 @pytest.fixture
 def route_spy(monkeypatch):
     """Record which FlyDSL route or the Triton op ran; ``uniform_varlen`` is a
@@ -339,7 +350,7 @@ def optimized(kv, native):
     dt = torch.float8_e4m3fn if kv == "fp8" else torch.bfloat16
     descale = torch.ones(1, dtype=torch.float32, device=dev) if kv == "fp8" else None
     os.environ["AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA"] = "1" if native else "0"
-    fly.unified_attention_flydsl(
+    return fly.unified_attention_flydsl(
         torch.randn(qlen, GQA, D, device=dev, dtype=torch.bfloat16),
         torch.zeros(opages + 1, page, 1, D, device=dev, dtype=dt),
         torch.zeros(opages + 1, page, 1, DV, device=dev, dtype=dt),
@@ -360,39 +371,78 @@ def optimized(kv, native):
     )
 
 
-for kv in ("bf16", "fp8"):
+def packed(kv, window, qlen):
+    # A decode (qlen 1) or paired-decode (qlen 2) batch. Both sit under the
+    # auto threshold, so they are asked for explicitly: left to the heuristic
+    # they would be declined and nothing would be launched or cached.
     dt = torch.float8_e4m3fn if kv == "fp8" else torch.bfloat16
     descale = torch.ones(1, dtype=torch.float32, device=dev) if kv == "fp8" else None
+    tokens = seqs * qlen
+    return fly.unified_attention_flydsl(
+        torch.randn(tokens, GQA, D, device=dev, dtype=torch.bfloat16),
+        torch.zeros(seqs * pages + 1, page, 1, D, device=dev, dtype=dt),
+        torch.zeros(seqs * pages + 1, page, 1, DV, device=dev, dtype=dt),
+        torch.empty(tokens, GQA, DV, device=dev, dtype=torch.bfloat16),
+        torch.arange(seqs + 1, dtype=torch.int32, device=dev) * qlen,
+        qlen,
+        torch.full((seqs,), ctx, dtype=torch.int32, device=dev),
+        ctx,
+        D**-0.5,
+        True,
+        (window, 0) if window else (-1, -1),
+        torch.arange(seqs * pages, dtype=torch.int32, device=dev).reshape(seqs, pages)
+        + 1,
+        0,
+        None,
+        descale,
+        descale,
+        sinks=None,
+        explicit=True,
+    )
+
+
+def direct(kv):
+    # Page 64 never takes the optimized route, so this is the varlen kernel
+    # writing its output straight out, without the tail reducer.
+    dt = torch.float8_e4m3fn if kv == "fp8" else torch.bfloat16
+    descale = torch.ones(1, dtype=torch.float32, device=dev) if kv == "fp8" else None
+    qlen, dpage = 8192, 64
+    dpages = -(-qlen // dpage)
+    return fly.unified_attention_flydsl(
+        torch.randn(qlen, GQA, D, device=dev, dtype=torch.bfloat16),
+        torch.zeros(dpages + 1, dpage, 1, D, device=dev, dtype=dt),
+        torch.zeros(dpages + 1, dpage, 1, DV, device=dev, dtype=dt),
+        torch.empty(qlen, GQA, DV, device=dev, dtype=torch.bfloat16),
+        torch.tensor([0, qlen], dtype=torch.int32, device=dev),
+        qlen,
+        torch.full((1,), qlen, dtype=torch.int32, device=dev),
+        qlen,
+        D**-0.5,
+        True,
+        (-1, -1),
+        torch.arange(dpages, dtype=torch.int32, device=dev).reshape(1, dpages) + 1,
+        0,
+        None,
+        descale,
+        descale,
+        sinks=None,
+        explicit=True,
+    )
+
+
+for kv in ("bf16", "fp8"):
     for window in (0, 127):
-        fly.unified_attention_flydsl(
-            torch.randn(seqs, GQA, D, device=dev, dtype=torch.bfloat16),
-            torch.zeros(seqs * pages + 1, page, 1, D, device=dev, dtype=dt),
-            torch.zeros(seqs * pages + 1, page, 1, DV, device=dev, dtype=dt),
-            torch.empty(seqs, GQA, DV, device=dev, dtype=torch.bfloat16),
-            torch.arange(seqs + 1, dtype=torch.int32, device=dev),
-            1,
-            torch.full((seqs,), ctx, dtype=torch.int32, device=dev),
-            ctx,
-            D**-0.5,
-            True,
-            (window, 0) if window else (-1, -1),
-            torch.arange(seqs * pages, dtype=torch.int32, device=dev).reshape(
-                seqs, pages
-            )
-            + 1,
-            0,
-            None,
-            descale,
-            descale,
-            sinks=None,
-        )
-        print(f"ok {kv} {window}", flush=True)
+        for qlen in (1, 2):
+            assert packed(kv, window, qlen) is not None, f"declined {kv} {window}"
+            print(f"ok {kv} {window} q{qlen}", flush=True)
+    assert direct(kv) is not None, f"declined direct {kv}"
+    print(f"ok direct {kv}", flush=True)
 
 # The optimized route needs the whole machine, so it only runs where the file's
 # other optimized tests do.
 if torch.cuda.get_device_properties(0).multi_processor_count == 256:
     for kv, native in (("bf16", False), ("fp8", False), ("fp8", True)):
-        optimized(kv, native)
+        assert optimized(kv, native) is not None, f"declined optimized {kv} {native}"
         print(f"ok optimized {kv} {int(native)}", flush=True)
 """
 
@@ -402,7 +452,14 @@ def _aot_child(home, run_only):
     import subprocess
     import sys
 
-    env = dict(os.environ, HOME=str(home))
+    # Both roots, not just HOME: the package points the runtime cache at a
+    # copy bundled in the checkout when there is one, and that copy would
+    # answer for the cache this is meant to be testing.
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        FLYDSL_RUNTIME_CACHE_DIR=str(home / "runtime"),
+    )
     if run_only:
         # Refuse to compile, so finishing is proof that nothing had to be.
         env["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
@@ -435,12 +492,33 @@ def test_aot_cache_is_reused_by_a_fresh_process(tmp_path):
     assert reused.returncode == 0, reused.stderr[-3000:]
     # The same launches as the populating run, not a subset: a kernel the
     # second process skipped would never be asked for from the cache.
-    assert reused.stdout == built.stdout and built.stdout.count("ok ") >= 4
+    assert reused.stdout == built.stdout and built.stdout.count("ok ") >= 10
 
     # The same run against a cache that was never populated has to fail, or
     # the assertion above would hold for a process that compiled everything.
     cold = _aot_child(tmp_path / "cold", run_only=True)
     assert cold.returncode != 0 and "no usable AOT cache" in cold.stderr
+
+
+def test_aot_exported_objects_alone_serve_a_fresh_process(tmp_path):
+    """What a deployment ships is the exported package, so that is what has to
+    answer. The test above leaves a whole populated cache in place, and a JIT
+    artifact sitting beside the exported objects would serve the second process
+    just as well. Here everything but the exported objects is thrown away
+    before the run-only process starts."""
+    import shutil
+
+    built = _aot_child(tmp_path / "warm", run_only=False)
+    assert built.returncode == 0, built.stderr[-3000:]
+    exported = tmp_path / "warm" / "runtime" / "aot"
+    assert list(exported.rglob("*.o")), "the populating run exported nothing"
+
+    shipped = tmp_path / "shipped"
+    (shipped / "runtime").mkdir(parents=True)
+    shutil.copytree(exported, shipped / "runtime" / "aot")
+    reused = _aot_child(shipped, run_only=True)
+    assert reused.returncode == 0, reused.stderr[-3000:]
+    assert reused.stdout == built.stdout
 
 
 def test_release_frees_workspaces_and_kernels(route_spy):
@@ -1157,6 +1235,12 @@ def _sentinel_inputs(kv, tokens, ctx, head_keys, page=128):
     # The table starts at page 1, so logical key 0 is physical row ``page``.
     k.view(-1, HKV, D)[page : page + head_keys, :, 0] = -1.0
     v.view(-1, HKV, DV)[page : page + head_keys] = 1.0
+    return _sentinel_pack(kv, q, k, v, tokens, ctx, page)
+
+
+def _sentinel_pack(kv, q, k, v, tokens, ctx, page):
+    """Cast a float32 K/V pair for ``kv`` and build the rest of one prefill."""
+    dev = q.device
     descale = None
     if kv == "bf16":
         k, v = k.bfloat16(), v.bfloat16()
@@ -1164,10 +1248,50 @@ def _sentinel_inputs(kv, tokens, ctx, head_keys, page=128):
         descale = torch.full((1, 1), _SENTINEL_DESCALE, device=dev)
         k, v = (t.div(_SENTINEL_DESCALE).to(torch.float8_e4m3fn) for t in (k, v))
     out = torch.full((tokens, HQ * HKV, DV), float("nan"), device=dev).bfloat16()
-    table = torch.arange(1, pages + 1, dtype=torch.int32, device=dev).view(1, pages)
+    table = torch.arange(1, ctx // page + 1, dtype=torch.int32, device=dev).view(1, -1)
     cu = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
     used = torch.tensor([ctx], dtype=torch.int32, device=dev)
     return q, k, v, out, cu, used, table, descale
+
+
+# Keys per step of the climbing row's logit in the paired fixture, and the
+# raw logit it gains per step.
+_SENTINEL_TILE = 64
+_SENTINEL_STEP = 16.0
+
+
+def _paired_sentinel_inputs(kv, tokens, ctx, page=128):
+    """A prefill pairing a row of constant logits with a row of climbing ones.
+
+    Even rows weigh channel 0 alone, where Q is 64 against a K of -64: a raw
+    logit of -4096 for every key, so their reference never has to move. Odd
+    rows weigh the channels after it, which hold the bits of a key's tile
+    index against Q place values, so their raw logit is 16 per tile and rises
+    on every one. A wave rescales all of its rows whenever any of them needs
+    it, so the pairing puts the constant row through a rescale per tile.
+
+    V is 1 over the first half of the cache and 0 over the second, so a
+    constant row's answer is a ratio of counts. A factor applied once per
+    rescale cancels out of a constant-V fixture but not out of this one.
+
+    K and V hold only 0, 1 and -64, which the FP8 arms store exactly.
+    """
+    dev = "cuda"
+    bits = (ctx // _SENTINEL_TILE - 1).bit_length()
+    assert 1 + bits <= D, f"{bits} tile bits do not fit beside channel 0"
+    q = torch.zeros(tokens, HQ * HKV, D, device=dev, dtype=torch.bfloat16)
+    q[0::2, :, 0] = 64.0
+    k = torch.zeros(ctx // page + 1, page, HKV, D, device=dev)
+    k[..., 0] = -64.0
+    # The table starts at page 1, so logical key 0 is physical row ``page``.
+    keys = k.view(-1, HKV, D)[page:]
+    tile = torch.arange(ctx, device=dev) // _SENTINEL_TILE
+    for b in range(bits):
+        q[1::2, :, 1 + b] = _SENTINEL_STEP * (1 << b)
+        keys[:, :, 1 + b] = ((tile >> b) & 1).float()[:, None]
+    v = torch.zeros(ctx // page + 1, page, HKV, DV, device=dev)
+    v.view(-1, HKV, DV)[page : page + ctx // 2] = 1.0
+    return _sentinel_pack(kv, q, k, v, tokens, ctx, page)
 
 
 @pytest.mark.parametrize("kv", ["bf16", "fp8", "fp8_mfma"])
@@ -1212,12 +1336,25 @@ def test_varlen_optimized_logits_at_the_softmax_sentinel(
 
 
 @pytest.mark.parametrize("kv", ["bf16", "fp8", "fp8_mfma"])
+@pytest.mark.parametrize(
+    "log2_max",
+    [
+        pytest.param(unified_attention_varlen.NREF_UNSET, id="on-the-marker"),
+        pytest.param(5120.0, id="below-the-marker"),
+    ],
+)
 def test_varlen_optimized_split_partition_on_the_softmax_sentinel(
-    kv, monkeypatch, route_spy
+    log2_max, kv, monkeypatch, route_spy
 ):
-    """One partition of a split block holds the row maximum, on the NREF_UNSET
-    marker, while the rest sit 2048 log2 units under it. The reducer has to
-    take that partition; reading it as empty loses the whole row."""
+    """One partition of a split block holds the row maximum while the rest sit
+    2048 log2 units under it. The reducer has to take that partition; reading
+    it as empty loses the whole row.
+
+    A split block's last partition also lies past the causal limit of the
+    block's earliest rows, so those rows meet a wholly masked partition and
+    have to come out of it still carrying no reference. One that came out
+    carrying a real-looking reference would win the reducer's maximum on the
+    strength of having seen nothing."""
     if torch.cuda.get_device_properties(0).multi_processor_count != 256:
         pytest.skip("the optimized varlen kernel runs on 256-CU parts")
     # The shortest blocks of this prefill split several ways, over at least
@@ -1237,7 +1374,7 @@ def test_varlen_optimized_split_partition_on_the_softmax_sentinel(
         qlen=tokens,
         max_k=ctx,
         backend="flydsl",
-        softmax_scale=unified_attention_varlen.NREF_UNSET / _LOG2E,
+        softmax_scale=log2_max / _LOG2E,
         k_descale=descale,
         v_descale=descale,
     )
@@ -1251,6 +1388,55 @@ def test_varlen_optimized_split_partition_on_the_softmax_sentinel(
     counts = workspace["reduce_info"][: 2 * blocks].view(blocks, 2)[:, 1].tolist()
     assert max(counts) > 1, f"nothing split, so nothing is reduced: {set(counts)}"
     _check(out, torch.ones_like(out, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("kv", ["bf16", "fp8", "fp8_mfma"])
+@pytest.mark.parametrize(
+    "log2_max",
+    [
+        pytest.param(unified_attention_varlen.NREF_UNSET, id="on-the-marker"),
+        pytest.param(unified_attention_varlen.NREF_UNSET + 1.0, id="beside-the-marker"),
+    ],
+)
+def test_varlen_optimized_rescaling_a_row_whose_reference_stays(
+    log2_max, kv, monkeypatch, route_spy
+):
+    """A row rescaled over and over while its own maximum never moves must come
+    out of every rescale with l and O weighted exactly as they went in. A row
+    sitting on the marker is the case where the stored reference can repeat,
+    and weighting the accumulators against the unresolved maximum instead would
+    shrink them a little on each of hundreds of tiles."""
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    tokens, ctx = 4096, 32768
+    q, k, v, out, cu, used, table, descale = _paired_sentinel_inputs(kv, tokens, ctx)
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", str(int(kv == "fp8_mfma")))
+    release_flydsl_resources()
+    # The constant rows' raw logit is -4096, so this puts them at -log2_max.
+    _call(
+        q,
+        k,
+        v,
+        out,
+        cu,
+        used,
+        table,
+        qlen=tokens,
+        max_k=ctx,
+        backend="flydsl",
+        softmax_scale=(log2_max / 4096.0) / _LOG2E,
+        k_descale=descale,
+        v_descale=descale,
+    )
+    assert route_spy == ["optimized"]
+    # A constant row attends uniformly, so it averages the V it can see. Every
+    # one of them sees the whole V=1 half, and causal masking decides the rest.
+    seen = ctx - (tokens - 1 - torch.arange(0, tokens, 2, device=out.device))
+    want = (ctx // 2) / seen.float()
+    got = out[0::2].float()
+    err = (got - want[:, None, None]).abs() / want[:, None, None]
+    # Loose enough for bf16 to round the answer, far under one lost rescale.
+    assert err.max() < 1e-2, f"relative error {err.max():.3%}"
 
 
 @pytest.mark.parametrize(
@@ -1440,6 +1626,22 @@ def test_aot_jobs_keep_cu_specific_route_inputs():
         parser.parse_args(["--cu-num", "0"])
 
 
+@pytest.mark.parametrize("max_tokens", [32, 2048, 32768])
+def test_aot_every_batch_size_is_reachable_under_a_narrow_token_budget(max_tokens):
+    """A serving engine hands over its whole metadata buffer even when it has
+    fewer query tokens than rows; the surplus rows are empty. The query-block
+    map is compiled per row count, so a batch size that produced no point at
+    all would leave that kernel missing from the cache for every batch of that
+    size, whatever the deployment's token budget."""
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    batches = aot._batches(1, dense=True, cu_num=256)
+    points = aot._points("varlen", 127, 1, batches, None, max_tokens, 256)
+    assert {p[0] for p in points} == set(batches)
+    # Rows beyond the budget are empty, which still means one query each.
+    assert all(1 <= p[2] <= p[1] for p in points)
+
+
 def test_aot_fp8_kv_shapes_get_their_own_jobs():
     from aiter.aot.flydsl import unified_attention_bf16 as aot
 
@@ -1513,6 +1715,21 @@ def test_aot_shape_declines_surplus_fields_and_unreachable_modes():
     assert aot.parse_shape("64:1:0:none:fp8")[4] == "fp8"
 
 
+def test_aot_native_fp8_shape_needs_a_cu_count_that_takes_the_route():
+    """The geometry is only half of what selects the route: a CU count it is
+    not taken on would build the ordinary kernel under the opt-in name, and the
+    build would report success having shipped no native executable."""
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    native = aot.parse_shape("128:1:0:none:fp8_mfma")
+    default = aot.parse_shape("128:1:0:none:fp8")
+    with pytest.raises(ValueError, match="only on 256 CUs"):
+        aot._check_native_cu_nums([native], (128,))
+    aot._check_native_cu_nums([native], (128, 256))
+    # Nothing to refuse when no shape asks for the mode.
+    aot._check_native_cu_nums([default], (128,))
+
+
 @pytest.mark.parametrize("ambient", [None, "0", "1"])
 def test_aot_pins_the_fp8_mfma_flag_to_each_job(monkeypatch, ambient):
     """A replay runs at its job's precision whatever the process inherited, and
@@ -1530,34 +1747,74 @@ def test_aot_pins_the_fp8_mfma_flag_to_each_job(monkeypatch, ambient):
     assert os.environ.get(aot._FP8_MFMA_ENV) == ambient
 
 
-def test_aot_fp8_job_builds_the_default_kernel_under_an_exported_flag(monkeypatch):
+# Compares a varlen FP8 job's launch identities with and without the native
+# flag exported. Run as a child: a dry run leaves a simulated CU count and
+# fake-tensor workspaces behind, which the rest of this file would then read.
+_AOT_IDENTITY_CHILD = """
+import os
+from aiter.aot.flydsl import unified_attention_bf16 as aot
+from aiter.aot.flydsl.dry_run import dry_run
+from aiter.aot.flydsl.replay import identified_kernels
+
+D = 192
+
+
+def varlen_job(kv):
+    jobs = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, 8192, cu_num=256, kv=kv)
+    jobs = [job for job in jobs if job["kernel_name"].endswith("_varlen")]
+    # The largest token count, the one that reaches the specialization.
+    return max(jobs, key=lambda job: aot._job_points(job)[job["m"]][1])
+
+
+def identities(job, ambient):
+    os.environ.pop(aot._FP8_MFMA_ENV, None)
+    if ambient is not None:
+        os.environ[aot._FP8_MFMA_ENV] = ambient
+    with dry_run("gfx950", 256, python_ops=True), identified_kernels() as seen:
+        aot.replay(job)
+    return frozenset(seen)
+
+
+fp8 = varlen_job("fp8")
+default, inherited = identities(fp8, None), identities(fp8, "1")
+opt_in = identities(varlen_job("fp8_mfma"), None)
+print("built", bool(default), flush=True)
+print("native_differs", default != opt_in, flush=True)
+print("ambient_ignored", inherited == default, flush=True)
+"""
+
+
+def test_aot_fp8_job_builds_the_default_kernel_under_an_exported_flag(tmp_path):
     """The varlen job's launch identities are the job's own. With the flag
     exported they would otherwise be the E4M3-MFMA ones, and a prebuild would
     ship no default optimized executable for a worker that runs without it."""
-    from aiter.aot.flydsl import unified_attention_bf16 as aot
-    from aiter.aot.flydsl.dry_run import dry_run
-    from aiter.aot.flydsl.replay import identified_kernels
+    import subprocess
+    import sys
 
-    def varlen_job(kv):
-        jobs = aot.jobs_for_shape(128, 1, 0, None, D**-0.5, 8192, cu_num=256, kv=kv)
-        jobs = [job for job in jobs if job["kernel_name"].endswith("_varlen")]
-        # The largest token count, the one that reaches the specialization.
-        return max(jobs, key=lambda job: aot._job_points(job)[job["m"]][1])
-
-    def identities(job, ambient):
-        if ambient is None:
-            monkeypatch.delenv(aot._FP8_MFMA_ENV, raising=False)
-        else:
-            monkeypatch.setenv(aot._FP8_MFMA_ENV, ambient)
-        with dry_run("gfx950", 256, python_ops=True), identified_kernels() as seen:
-            aot.replay(job)
-        return frozenset(seen)
-
-    fp8 = varlen_job("fp8")
-    default, inherited = identities(fp8, None), identities(fp8, "1")
-    opt_in = identities(varlen_job("fp8_mfma"), None)
-    assert default and default != opt_in
-    assert inherited == default
+    done = subprocess.run(
+        [sys.executable, "-c", _AOT_IDENTITY_CHILD],
+        capture_output=True,
+        text=True,
+        env=dict(
+            os.environ,
+            HOME=str(tmp_path),
+            FLYDSL_RUNTIME_CACHE_DIR=str(tmp_path / "runtime"),
+            # A prebuild runs on hosts without one, and so does this.
+            HIP_VISIBLE_DEVICES="",
+            CUDA_VISIBLE_DEVICES="",
+        ),
+        timeout=900,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    verdicts = dict(
+        line.split() for line in done.stdout.splitlines() if line.count(" ") == 1
+    )
+    assert verdicts == {
+        "built": "True",
+        "native_differs": "True",
+        "ambient_ignored": "True",
+    }, done.stdout
 
 
 def test_fp8_mfma_flag_is_confined_to_the_optimized_route(monkeypatch, route_spy):
@@ -2090,6 +2347,9 @@ def test_fp8_kv_graph_replay_follows_new_descales(route_spy):
             v_descale=v_descale,
         )
 
+    # The inputs were filled on the current stream; the warmup has to wait for
+    # them or it can capture a launch over buffers that are not written yet.
+    stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         call()  # Uncaptured warmup, as the other replay tests do.
     stream.synchronize()

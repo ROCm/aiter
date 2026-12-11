@@ -83,6 +83,8 @@ _DEFAULT_KV_SPELLINGS = ("bf16", "fp8")
 # a shape that cannot select that route cannot express it (see parse_shape).
 _NATIVE_FP8_PAGE = 128
 _NATIVE_FP8_KV_HEADS = 1
+# The route is tuned for, and taken only on, a part with this many CUs.
+_NATIVE_FP8_CU_NUM = 256
 _FP8_MFMA_ENV = "AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA"
 # Geometries to pre-compile, per model: (page size, KV heads per rank, left
 # window or 0 for full attention, sink dtype or None, KV cache dtype).
@@ -176,11 +178,20 @@ def _points(
             for c in _contexts(window, query_length, cu_num):
                 points.append((s, s * query_length, query_length, c))
             continue
-        for t in _varlen_tokens(s, max_tokens):
+        counts = _varlen_tokens(s, max_tokens)
+        if not counts:
+            # The token budget cannot give every row of this batch a query. A
+            # serving engine still hands over its whole metadata buffer, with
+            # the surplus rows empty, and the query-block map is compiled per
+            # row count, so dropping these batches leaves that kernel missing
+            # for every row count above the budget.
+            counts = [max_tokens]
+        for t in counts:
             if tokens is not None and t != tokens:
                 continue
-            # One long sequence, the rest a token each.
-            q = t - s + 1
+            # One long sequence, the rest a token each, or all of them one
+            # token and the surplus rows empty.
+            q = max(1, t - s + 1)
             for c in _contexts(window, q, cu_num):
                 points.append((s, t, q, c))
     return tuple(points)
@@ -412,10 +423,28 @@ def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list
         return shape_jobs(scale=scale, max_tokens=max_tokens, cu_nums=cu_nums)
     try:
         shapes = {"cli": [parse_shape(spec) for spec in args.shape]}
+        _check_native_cu_nums(shapes["cli"], cu_nums)
     except ValueError as error:
         print(f"Error: {error}")
         sys.exit(1)
     return shape_jobs(shapes, scale, max_tokens, cu_nums)
+
+
+def _check_native_cu_nums(shapes: list[tuple], cu_nums: tuple[int, ...]) -> None:
+    """Refuse a native FP8 shape no requested CU count can reach.
+
+    parse_shape checks the geometry, but the route is also taken only on one
+    CU count, and the jobs of a shape that cannot take it build the ordinary
+    kernel under an opt-in name. The build would then report success having
+    shipped no native executable at all.
+    """
+    native = [s for s in shapes if _KV_MODES[s[4]][1]]
+    if native and _NATIVE_FP8_CU_NUM not in cu_nums:
+        raise ValueError(
+            f"{native[0][4]!r} needs the optimized varlen route, which runs "
+            f"only on {_NATIVE_FP8_CU_NUM} CUs; asked to build for "
+            f"{', '.join(str(c) for c in cu_nums)}"
+        )
 
 
 def _positive_int(text: str) -> int:

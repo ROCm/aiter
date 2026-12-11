@@ -139,9 +139,11 @@ SUM_LIMIT = float(2**SUM_LOG2)
 # QK seeds its accumulator with the reference and recovers the raw maximum by
 # subtracting it, which infinity or NaN would destroy. Being finite it is also a
 # value a real reference could take, so rescale steps a reference landing on it
-# to NREF_SET, one ULP up. That is the resolution the QK accumulator already
-# works at here, so the step costs nothing and keeps "unset" a state no row
-# reaches by accident.
+# to NREF_SET, one ULP up, which keeps "unset" a state no row reaches by
+# accident. The step is part of the reference, not a correction applied after
+# it: every rescale normalizes the running l and O against the value it is
+# about to store, so a tile's terms and the terms already accumulated always
+# share one reference.
 NREF_UNSET = float(2.0**12)
 NREF_SET = NREF_UNSET + 2.0**-11  # one float32 ULP at 2**12
 
@@ -832,8 +834,14 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
         limit = [context - valid + queries[m] for m in range_constexpr(M)]
 
         def rescale(st, lmax):
-            """Move each row's reference m to its max over the row's lanes; scale l
-            and O by alpha = exp2(old - new)."""
+            """Move each row's reference m to its max over the row's lanes, and
+            scale l and O onto that reference.
+
+            l and O always hold their terms against the reference this returns,
+            so alpha is taken against the value actually stored, after the
+            marker collision is resolved. Deriving it from the unresolved
+            maximum instead would shrink l and O on a rescale that leaves the
+            reference where it was, once per tile and compounding."""
             out_m = []
             out_l = []
             out_o = []
@@ -848,23 +856,26 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", fp8_mfma=Fal
                 # NREF_UNSET is finite, so a row still carrying it has to take the
                 # candidate outright rather than max against it: a max would pin
                 # the reference above every logit of a row whose scores all sit
-                # below -NREF_UNSET. A fully masked tile leaves the row unset.
+                # below -NREF_UNSET.
                 unset = st[m] == fx.Float32(NREF_UNSET)
-                take = unset & (cand > neg_inf)
+                visible = cand > neg_inf
+                take = unset & visible
                 ms_new = take.select(cand, fx.maxnumf(ms_old, cand))
-                alpha = fx.Float32(fx.exp2(ms_old - ms_new, fastmath="fast"))
-                # Nothing is accumulated against the sentinel, and the step down
-                # from it can overflow exp2, so that row drops its l and O rather
-                # than scaling them.
-                alpha = take.select(zero, alpha)
                 # A reference of exactly -NREF_UNSET would store the marker and
-                # leave the row looking unset, so the next tile would discard
-                # what this one accumulated and the epilogue would call the row
-                # empty. Step off the marker instead; see NREF_SET.
+                # read as unset on the next tile, which would discard what this
+                # one accumulated and leave the epilogue calling the row empty.
+                # Step off the marker instead; see NREF_SET. A row whose tile
+                # held no visible key keeps the marker, which is what it means.
                 m_new = -ms_new
                 m_new = (m_new == fx.Float32(NREF_UNSET)).select(
                     fx.Float32(NREF_SET), m_new
                 )
+                m_new = (unset & ~visible).select(fx.Float32(NREF_UNSET), m_new)
+                alpha = fx.Float32(fx.exp2(ms_old + m_new, fastmath="fast"))
+                # Nothing is accumulated against the marker, and the step down
+                # from it can overflow exp2, so that row drops its l and O rather
+                # than scaling them.
+                alpha = take.select(zero, alpha)
                 out_m.append(m_new)
                 out_l.append(st[M + m] * alpha)
                 alpha_b = fx.full(4, alpha, fx.Float32)
