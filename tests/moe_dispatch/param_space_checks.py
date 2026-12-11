@@ -7,10 +7,20 @@ arch, and per kernel family, the set of `(stage, kernel, block_m, nt)` the legac
 `FmoeTuner` generator lists equals the set v2's segments list, except for the known
 differences below, each with its reason; a known difference holds only where v2 lists
 nothing and no segment of the family accepts the problem, unless legacy raises (where
-v2's guard is the fix, todo 5.46). No candidate may be listed twice. A tuner key is the 14 fields the legacy tuner tunes
+v2's guard is the fix, todo 5.46) or the reason says v2 declines on purpose. No
+candidate may be listed twice. A tuner key is the 14 fields the legacy tuner tunes
 on, per-128x128 tuned as per-1x128; legacy `tune()` skips g1u0 keys, and per-1x32 keys
 off gfx950 but gfx942 a8w4 (FlyDSL only), so v2 must list nothing there. On gfx950 a
 few synthetic keys add what the snapshot lacks.
+
+CK-Tile (`cktile`) is checked per snapshot call, since the call's weight layout picks
+the branch: no legacy branch reads the tuner's `cktile_a8w4_bm*` stage 1 names, so each
+goes through legacy dispatch itself (a one-row tuned table swapped into `fused_moe`,
+`get_2stage_cfgs` read back). Where CK-Tile runs, it stands for the alias at the
+`block_m` legacy ran (the alias row must run the same); where something else runs, it
+is a known difference v2 declines on purpose. Opus stage 1 candidates are listed once
+per legacy task: token-major output in `opus` (with stage 2), sorted output in
+`opus_sorted`.
 
     python tests/moe_dispatch/param_space_checks.py --check [--arch gfx950]
 """
@@ -18,6 +28,7 @@ few synthetic keys add what the snapshot lacks.
 import argparse
 import collections
 import contextlib
+import functools
 import pathlib
 import sys
 
@@ -86,6 +97,7 @@ def _legacy_pinned(gfx, cu_num):
 
 
 def tuner_keys(gfx, cu_num):
+    """`{tuner key: [snapshot keys]}`; a synthetic key has none."""
     from aiter import QuantType
     from moe_dispatch import snapshot
 
@@ -99,15 +111,15 @@ def tuner_keys(gfx, cu_num):
             q_type = QuantType.per_1x128
         info = (gfx, cu_num, token, model_dim, inter_dim, expert, topk, activation)
         info += (dtype, q_a, q_w, q_type, g1u1, doweight)
-        out.setdefault(info, None)
+        out.setdefault(info, []).append(key)
     for info in synthetic_keys(gfx, cu_num):
-        out.setdefault(info, None)
-    return list(out)
+        out.setdefault(info, [])
+    return out
 
 
 def synthetic_keys(gfx, cu_num):
     """gfx950 per-1x32 keys the snapshot lacks: fp16 output, a4w4 Gelu, the gpt-oss
-    model_dim 2880."""
+    model_dim 2880, a8w4 Swiglu at every CK-Tile token tier."""
     if gfx != "gfx950":
         return []
     from aiter import ActivationType, QuantType, dtypes
@@ -120,12 +132,34 @@ def synthetic_keys(gfx, cu_num):
         (dtypes.bf16, fp8, ActivationType.Swiglu, 2880, 2880),
         (dtypes.bf16, dtypes.bf16, ActivationType.Situv2, 2880, 384),
     )
+    tokens = [(shape, token) for token in (16, 512) for shape in shapes]
+    tokens += [
+        ((dtype, fp8, ActivationType.Swiglu, 7168, 256), token)
+        for dtype in (dtypes.bf16, dtypes.fp16)
+        for token in (4096, 20000)
+    ]
     return [
         (gfx, cu_num, token, model_dim, inter_dim, 128, 4, activation)
         + (dtype, q_a, fp4, QuantType.per_1x32, True, doweight)
-        for token in (16, 512)
-        for dtype, q_a, activation, model_dim, inter_dim in shapes
+        for (dtype, q_a, activation, model_dim, inter_dim), token in tokens
         for doweight in (False, True)
+    ]
+
+
+def _synthetic_calls(info, gfx, cu_num):
+    """The calls of a key without snapshot calls (synthetic, or only FHMoE calls with a
+    `config_file`): the default layout, and the gate/up interleaved and standard MXFP4
+    layouts (which pick the CK-Tile branch)."""
+    from aiter.moev2.problem import MoeProblem
+    from moe_dispatch.keys import _variant_kwargs
+
+    args = (*info[2:7], *info[8:13], info[7], info[13], 0, 0)
+    variants = [{}] + [_variant_kwargs(v, info[7]) for v in ("interleave", "standard")]
+    return [
+        MoeProblem.from_legacy_key(
+            *args, **kwargs, arch=gfx, cu_num=cu_num
+        ).legacy_key()
+        for kwargs in variants
     ]
 
 
@@ -158,19 +192,111 @@ def _is_a8w4(info):
     )
 
 
-def _legacy_asm(tuner, info):
+def _legacy_asm(tuner, info, call):
     return {
         ("stage1", tag[2], tag[3], False)
         for (tag, *_rest) in tuner.gen_2stages_asm1_task(info, _BLOCK_MS)
     }
 
 
-def _legacy_ck(tuner, info):
+def _legacy_ck(tuner, info, call):
     if _is_a8w4(info):
-        return set()  # the CK-Tile generator (5.1c)
-    return {
+        return set()  # the CK-Tile generator: family `cktile`
+    legacy = {
         (tag[1], tag[2], tag[3], bool(tag[6]))
         for (tag, *_rest) in tuner.gen_2stages_task(info, _BLOCK_MS)
+    }
+    splitk = {c for c in legacy if "Splitk" in c[1]}
+    return legacy - splitk, {_CK_SPLITK} if splitk else set()
+
+
+class _EveryKey(dict):
+    """A tuned table whose every lookup finds `row`."""
+
+    def __init__(self, row):
+        super().__init__()
+        self.row = row
+
+    def get(self, key, default=None):
+        return self.row
+
+
+def _legacy_runs(call, kernel1, kernel2, block_m, ksplit=0):
+    """`(stage 1 function name, block_m, ksplit, stage 1 options)` legacy dispatch runs
+    for `call` with a one-row tuned table naming `kernel1` and `kernel2`."""
+    import aiter.fused_moe as fm
+
+    row = {"block_m": block_m, "ksplit": ksplit, "kernelName1": kernel1}
+    row |= {"kernelName2": kernel2, "run_1stage": 0, "xbf16": 0, "flat": 0}
+    args, kwargs = call
+    saved = fm.cfg_2stages
+    fm.cfg_2stages = (_EveryKey(row), {})
+    try:
+        metadata = fm.get_2stage_cfgs.__wrapped__(*args, **kwargs)
+    finally:
+        fm.cfg_2stages = saved
+    stage1 = metadata.stage1
+    func = getattr(stage1, "func", stage1)
+    options = tuple(sorted(getattr(stage1, "keywords", {}).items(), key=str))
+    return func.__name__, metadata.block_m, metadata.ksplit, repr(options)
+
+
+_LEGACY_STAGE1_RUNS = {
+    "_flydsl_stage1_wrapper": "a tuned CK-Tile stage-1 row runs FlyDSL's default",
+    "asm_stage1": "a tuned CK-Tile stage-1 row runs ASM stage 1 (todo 5.17)",
+}
+
+
+class RunsDifferently(Exception):
+    """A legacy CK-Tile name runs no stage 1 the harness knows, or v2's explicit
+    candidate does not run what the legacy name runs."""
+
+
+def _legacy_cktile(tuner, info, call):
+    """The legacy CK-Tile candidates as legacy dispatch runs them for `call`:
+    `(candidates, dropped reasons)`. Stage 1 goes through a one-row table naming the
+    candidate in both stages; where CK-Tile runs, the candidate becomes the alias at
+    the `block_m` legacy runs, and the alias row with the split-K of v2's candidate at
+    that `block_m` must run the same."""
+    from aiter.moev2 import api
+    from aiter.moev2.dispatch.kernel_names import CKTILE_ALIAS
+    from aiter.moev2.segments.ck_tile import CktileGemm1
+
+    if not _is_a8w4(info):
+        return set()
+    candidates, dropped = set(), set()
+    for tag, *_rest in tuner.gen_2stages_task(info, _BLOCK_MS):
+        stage, name, block_m = tag[1], tag[2], tag[3]
+        if stage == "stage2" or info[4] % 256:
+            # Stage 2 runs as named; at `inter_dim % 256` dispatch discards the row.
+            candidates.add((stage, name, block_m, False))
+            continue
+        ran = _legacy_runs(call, name, name, block_m)
+        if ran[0] in _LEGACY_STAGE1_RUNS:
+            dropped.add(_LEGACY_STAGE1_RUNS[ran[0]])
+            continue
+        if ran[0] != "cktile_moe_stage1":
+            raise RunsDifferently(f"{name} runs {ran}")
+        v2_ksplit = {
+            params["block_m"]: params["ksplit"]
+            for params in CktileGemm1().param_space(api.problem_from_key(*call))
+        }
+        ksplit = v2_ksplit.get(ran[1], 0)
+        alias = _legacy_runs(call, CKTILE_ALIAS, CKTILE_ALIAS, ran[1], ksplit)
+        if alias != ran:
+            raise RunsDifferently(f"{name} runs {ran}, the alias {alias}")
+        candidates.add((stage, CKTILE_ALIAS, ran[1], False))
+    return candidates, dropped
+
+
+def _legacy_opus(tuner, info, call, sorted_out):
+    """`gen_opus_2stages_task`: stage 1 with token-major (`sorted_out` False) or sorted
+    output, or every stage 2 (`sorted_out` False)."""
+    return {
+        (tag[1], tag[2], tag[3], False)
+        for (tag, *_rest) in tuner.gen_opus_2stages_task(info, _BLOCK_MS)
+        if (tag[1] == "stage1" and (len(tag) > 4) == sorted_out)
+        or (tag[1] == "stage2" and not sorted_out)
     }
 
 
@@ -178,18 +304,24 @@ def _tags(tasks):
     return {(tag[1], tag[2], tag[3], False) for (tag, *_rest) in tasks}
 
 
-def _legacy_flydsl(tuner, info):
+def _legacy_flydsl(tuner, info, call):
     return _tags(tuner.gen_flydsl_2stages_task(info, _BLOCK_MS)) | _tags(
         tuner.gen_flydsl_i4_2stages_task(info, _BLOCK_MS)
     )
 
 
-def _legacy_flydsl_layout(tuner, info):
+def _legacy_flydsl_layout(tuner, info, call):
     return _tags(tuner.gen_flydsl_v2_2stages_task(info, _BLOCK_MS))
 
 
+Family = collections.namedtuple("Family", "legacy segments per_call", defaults=(False,))
+"""`legacy(tuner, info, call)`: the legacy candidates, or `(candidates, dropped
+reasons)`; `per_call`: checked for each snapshot call of the key (the call's layout
+matters), else once for the key."""
+
+
 def _families():
-    from aiter.moev2.segments import asm, ck, flydsl_fhmoe, mxfp4
+    from aiter.moev2.segments import asm, ck, ck_tile, flydsl_fhmoe, mxfp4, opus
 
     fhmoe = (
         flydsl_fhmoe.FlydslFhmoeGemm1(),
@@ -197,20 +329,36 @@ def _families():
         flydsl_fhmoe.FlydslFhmoeGemm2(),
     )
     return {
-        "asm": (_legacy_asm, (asm.AsmStage1(), asm.AsmStage1Blockscale())),
-        "ck": (_legacy_ck, (ck.CkGemm1(), ck.CkGemm2())),
-        "flydsl": (
+        "asm": Family(
+            _legacy_asm,
+            (asm.AsmStage1(), asm.AsmStage1Blockscale()),
+        ),
+        "ck": Family(_legacy_ck, (ck.CkGemm1(), ck.CkGemm2())),
+        "cktile": Family(
+            _legacy_cktile,
+            (ck_tile.CktileGemm1(), ck_tile.CktileGemm2()),
+            per_call=True,
+        ),
+        "flydsl": Family(
             _legacy_flydsl,
             (mxfp4.FlydslGemm1(), mxfp4.FlydslGemm1Quant(), mxfp4.FlydslGemm2())
             + fhmoe,
         ),
-        "flydslv2": (
+        "flydslv2": Family(
             _legacy_flydsl_layout,
             (
                 mxfp4.FlydslGemm1Layout(),
                 mxfp4.FlydslLayoutGemm2(),
                 mxfp4.FlydslLayoutGemm2Scatter(),
             ),
+        ),
+        "opus": Family(
+            functools.partial(_legacy_opus, sorted_out=False),
+            (opus.OpusGemm1(), opus.OpusGemm2()),
+        ),
+        "opus_sorted": Family(
+            functools.partial(_legacy_opus, sorted_out=True),
+            (opus.OpusGemm1Layout(),),
         ),
     }
 
@@ -244,7 +392,9 @@ def _ck_activation_unmapped(info):
     return _activation(info) not in ACT_OP_MAP
 
 
-Known = collections.namedtuple("Known", "reason")
+Known = collections.namedtuple("Known", "reason declined", defaults=(False,))
+"""A known difference; `declined`: v2's segments accept the problem and list nothing
+on purpose."""
 
 
 def known_difference(family, info, raised):
@@ -276,6 +426,20 @@ def known_difference(family, info, raised):
         return Known(
             "per-1x32 doweight: the FlyDSL capabilities leave it out (todo 1e.7)"
         )
+    if family == "cktile" and info[4] % 256:
+        return Known(
+            "CK-Tile MXFP4 at inter_dim % 256: dispatch discards the stage 2 row",
+            declined=True,
+        )
+    if family == "cktile" and _activation(info) == "gelu":
+        return Known("CK-Tile a8w4 Gelu: the CK-Tile capabilities leave it out")
+    if family == "opus" and _activation(info) not in ("silu", "swiglu", "situv2"):
+        return Known(f"Opus stage 2 for {_activation(info)}: no a8w4 stage 1 runs it")
+    if family == "opus" and info[13]:
+        return Known(
+            "Opus stage 2 doweight: `opus.gemm2` leaves it out; its only legacy "
+            "partner is FlyDSL stage 1 (todo 1e.7)"
+        )
     if family == "asm":
         if q_type == QuantType.per_1x32 and q_a in fp8 and q_w in fp8:
             return Known(
@@ -301,6 +465,7 @@ def check_arch(arch, tuner):
     first example and the number of keys that show it."""
     import io
 
+    from aiter.moev2 import api
     from aiter.moev2.problem import MoeProblem
     from moe_dispatch import arch_sim
     from moe_dispatch.differential import captured_logs
@@ -315,53 +480,82 @@ def check_arch(arch, tuner):
         first, n = problems.get(kind, (f"{info[2:7]} {example}", 0))
         problems[kind] = (first, n + 1)
 
+    def compare(name, family, info, problem, call, key_problem=None):
+        raised, dropped = None, ()
+        try:
+            # The legacy generators print when a kernel table is missing.
+            with contextlib.redirect_stdout(io.StringIO()):
+                legacy = (
+                    family.legacy(tuner, info, call)
+                    if legacy_tunes(info, name)
+                    else set()
+                )
+        except RunsDifferently as exc:
+            problem_at(name, info, "runs differently", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            raised, legacy = exc, set()
+        if isinstance(legacy, tuple):
+            legacy, dropped = legacy
+        known.update(dropped)
+        v2, twice = v2_candidates(family.segments, problem)
+        counts[f"{name} legacy"] += len(legacy)
+        counts[f"{name} v2"] += len(v2)
+        if twice:
+            problem_at(name, info, "listed twice", sorted(twice)[:2])
+        if v2 - legacy:
+            problem_at(name, info, "v2-only", sorted(v2 - legacy)[:2])
+        if not (legacy - v2 or raised is not None):
+            return
+        extra = sorted(problem.features - key_problem.features) if call else ()
+        if (
+            extra
+            and not v2
+            and raised is None
+            and not any(s.accepts(problem) for s in family.segments)
+        ):
+            # The tuner lists per key; dispatch declines the call (CPU differential).
+            known[f"{name}: no segment takes a call with {', '.join(extra)}"] += 1
+            return
+        k = known_difference(name, info, raised)
+        if k is None and raised is not None:
+            problem_at(name, info, "legacy raises", repr(raised))
+        elif k is None:
+            problem_at(name, info, "legacy-only", sorted(legacy - v2)[:2])
+        elif v2:
+            problem_at(name, info, f"partly known ({k.reason})", "")
+        elif (
+            raised is None
+            and not k.declined
+            and (accepting := [s.name for s in family.segments if s.accepts(problem)])
+        ):
+            problem_at(name, info, f"known ({k.reason}) but accepted", accepting)
+        else:
+            known[k.reason] += 1
+
     with contextlib.ExitStack() as stack:
         gfx, cu_num = stack.enter_context(arch_sim.simulated_arch(arch))
         stack.enter_context(captured_logs())
         stack.enter_context(_legacy_pinned(gfx, cu_num))
-        for info in tuner_keys(gfx, cu_num):
+        for info, keys in tuner_keys(gfx, cu_num).items():
             counts["keys"] += 1
             problem = MoeProblem.from_legacy_key(
                 *info[2:7], *info[8:13], info[7], info[13], 0, 0,
                 arch=gfx, cu_num=cu_num,
             )  # fmt: skip
-            for family, (legacy_fn, segments) in families.items():
-                raised = None
-                try:
-                    # The legacy generators print when a kernel table is missing.
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        tuned = legacy_tunes(info, family)
-                        legacy = legacy_fn(tuner, info) if tuned else set()
-                except Exception as exc:  # noqa: BLE001
-                    raised, legacy = exc, set()
-                v2, twice = v2_candidates(segments, problem)
-                splitk = {c for c in legacy if family == "ck" and "Splitk" in c[1]}
-                if splitk:
-                    legacy -= splitk
-                    known[_CK_SPLITK] += 1
-                counts[f"{family} legacy"] += len(legacy)
-                counts[f"{family} v2"] += len(v2)
-                if twice:
-                    problem_at(family, info, "listed twice", sorted(twice)[:2])
-                if v2 - legacy:
-                    problem_at(family, info, "v2-only", sorted(v2 - legacy)[:2])
-                if not (legacy - v2 or raised is not None):
+            calls = [
+                (key.args, key.call_kwargs())
+                for key in keys
+                if not key.call_kwargs().get("config_file")
+            ] or _synthetic_calls(info, gfx, cu_num)
+            for name, family in families.items():
+                if not family.per_call:
+                    compare(name, family, info, problem, None)
                     continue
-                k = known_difference(family, info, raised)
-                if k is None and raised is not None:
-                    problem_at(family, info, "legacy raises", repr(raised))
-                elif k is None:
-                    problem_at(family, info, "legacy-only", sorted(legacy - v2)[:2])
-                elif v2:
-                    problem_at(family, info, f"partly known ({k.reason})", "")
-                elif raised is None and (
-                    accepting := [s.name for s in segments if s.accepts(problem)]
-                ):
-                    problem_at(
-                        family, info, f"known ({k.reason}) but accepted", accepting
-                    )
-                else:
-                    known[k.reason] += 1
+                for call in calls:
+                    counts[f"{name} calls"] += 1
+                    call_problem = api.problem_from_key(*call)
+                    compare(name, family, info, call_problem, call, problem)
     return counts, known, problems
 
 
@@ -390,9 +584,9 @@ def main(argv=None):
             + f"; {len(problems)} problems"
         )
         for reason, n in sorted(known.items()):
-            print(f"  known ({n} keys): {reason}")
+            print(f"  known ({n} keys or calls): {reason}")
         for kind, (first, n) in sorted(problems.items()):
-            print(f"  {kind} ({n} keys)\n    first: {first}")
+            print(f"  {kind} ({n} keys or calls)\n    first: {first}")
         failed |= bool(problems)
     return 1 if failed else 0
 
