@@ -87,14 +87,13 @@ from .comm_collectives_host_shared import (
     check_resident_grid,
     check_world_size,
     clamp_grid_cap,
-    grid_is_resident,
     inbox_bytes_of,
     kernel_symbol,
     load_launcher,
+    load_resident,
     payload_probes,
     probe_peer_topology,
     require_arch,
-    resident_waves_per_eu,
     resolve_inbox_flags,
 )
 from .kernels.comm.quick_allreduce_fusions import (
@@ -915,45 +914,21 @@ class FlyQuickAllReduce:
 
     def _load_checked(self, eng, args) -> dict:
         """Compile and load *eng* for *args* without launching it, so that its
-        whole persistent grid is resident, and return the compile hints of
-        that binary.
-
-        ``clamp_grid_cap`` sizes the grid from tables measured on the mesh. A
-        binary that does not fit it would hang. It is compiled again under the
-        waves-per-EU floor of its grid (``resident_waves_per_eu``) instead,
-        which makes the compiler cap its registers. Raises if even the floor does
-        not fit. FlyDSL keys its JIT cache on the hints, so every compile of the
-        engine has to run under the hints returned here.
+        whole persistent grid is resident (``load_resident``), and return the
+        compile hints of that binary. They are kept on *eng*: the occupancy
+        query loads a module, which HIP graph capture forbids, so it runs once
+        per engine, at ``preload`` or on the first call.
         """
         if eng.compile_hints is not None:
             return eng.compile_hints
-        compiled = load_launcher(eng.launch, *args)
-        hints = {}
-        if not grid_is_resident(compiled, grid=eng.grid, cu_count=self._cu_count):
-            hints = {
-                "waves_per_eu": resident_waves_per_eu(
-                    grid=eng.grid, block=eng.block, cu_count=self._cu_count
-                )
-            }
-            # The handle is the binary this compile resolved to, so the check
-            # holds even when the hinted compile is served from a cache.
-            with CompilationContext.compile_hints(hints):
-                compiled = load_launcher(eng.launch, *args)
-            check_resident_grid(
-                eng.launch,
-                compiled,
-                grid=eng.grid,
-                cu_count=self._cu_count,
-                owner="FlyQuickAllReduce",
-            )
-            logger.info(
-                "FlyQuickAllReduce: %s does not fit %d persistent workgroups on "
-                "%d CUs; compiled under waves_per_eu=%d instead",
-                kernel_symbol(eng.launch),
-                eng.grid,
-                self._cu_count,
-                hints["waves_per_eu"],
-            )
+        hints = load_resident(
+            eng.launch,
+            args,
+            grid=eng.grid,
+            block=eng.block,
+            cu_count=self._cu_count,
+            owner="FlyQuickAllReduce",
+        )
         eng.compile_hints = hints
         return hints
 

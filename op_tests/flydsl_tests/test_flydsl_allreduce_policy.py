@@ -1768,7 +1768,7 @@ def test_quick_allreduce_loads_a_binary_whose_grid_is_resident(
     # The shipped PCIe TP8 hier rung: 256 b512 workgroups on 128 CUs.
     eng = SimpleNamespace(launch=object(), grid=256, block=512, compile_hints=None)
     host = SimpleNamespace(_cu_count=128)
-    with mock.patch.object(QA, "load_launcher", side_effect=load) as loads:
+    with mock.patch.object(H, "load_launcher", side_effect=load) as loads:
         if want is None:
             with pytest.raises(RuntimeError, match="would hang"):
                 QA.FlyQuickAllReduce._load_checked(host, eng, ())

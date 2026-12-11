@@ -428,17 +428,15 @@ def _color_io(colors_ptr, bid):
     return load, store
 
 
-def _payload_io(
-    inp_ptr, out_ptr, nbytes, num_tiles, atoms, block, tid, decode=None, encode=None
-):
-    """``(load, store)`` for this thread's 16 B of one payload atom.
+def _atom_io(num_tiles, atoms, block, tid):
+    """``bind(addr, nbytes) -> (load, store)``: this thread's 16 B of one
+    payload atom of the i32 tensor at *addr*.
 
-    The payload is ``(num_tiles, atoms, block * 4)`` i32 and thread *tid*
-    owns i32 ``[4 * tid, 4 * tid + 4)`` of every atom row. ``load(tile,
-    atom)`` reads it from *inp_ptr* as i32x4, passed through *decode* if
-    given; ``store(tile, atom, vec)`` writes ``encode(vec)`` to *out_ptr*.
-    Both tensors are bounded by *nbytes*, the live payload, so a partial last
-    tile reads 0 and its stores are dropped rather than faulting.
+    The tensor is ``(num_tiles, atoms, block * 4)`` and thread *tid* owns i32
+    ``[4 * tid, 4 * tid + 4)`` of every atom row. ``load(tile, atom)`` reads
+    it as i32x4 and ``store(tile, atom, vec)`` writes it. The tensor is
+    bounded by *nbytes*, the live payload, so a partial last tile reads 0 and
+    its stores are dropped rather than faulting.
     """
     row_i32 = block * 4
     layout = fx.make_layout((num_tiles, atoms, row_i32), (atoms * row_i32, row_i32, 1))
@@ -450,27 +448,57 @@ def _payload_io(
         fx.make_layout((1, 4), (1, 1)),
     ).get_slice(tid)
 
-    def _tensor(addr):
+    def bind(addr, nbytes):
         view = fx.make_view(_global_ptr(addr, T.i32, 16), layout)
-        return rocdl.make_buffer_tensor(view, max_size=False, num_records_bytes=nbytes)
+        buf = rocdl.make_buffer_tensor(view, max_size=False, num_records_bytes=nbytes)
 
-    inp, out = _tensor(inp_ptr), _tensor(out_ptr)
+        def _row(tile, atom):
+            return fx.make_view(
+                fx.get_iter(fx.slice(buf, (tile, atom, None))), row_layout
+            )
 
-    def _row(buf, tile, atom):
-        return fx.make_view(fx.get_iter(fx.slice(buf, (tile, atom, None))), row_layout)
+        def load(tile, atom):
+            src = thr_copy.partition_S(_row(tile, atom))
+            frag = fx.make_fragment_like(src)
+            fx.copy(copy_atom, src, frag)
+            return fx.Vector(frag.load())
+
+        def store(tile, atom, vec):
+            dst = thr_copy.partition_D(_row(tile, atom))
+            frag = fx.make_fragment_like(dst)
+            frag.store(vec)
+            fx.copy(copy_atom, frag, dst)
+
+        return load, store
+
+    return bind
+
+
+def _atom_view(addr, nbytes, num_tiles, atoms, block, tid):
+    """``(load, store)`` of the one tensor at *addr* (``_atom_io``)."""
+    return _atom_io(num_tiles, atoms, block, tid)(addr, nbytes)
+
+
+def _payload_io(
+    inp_ptr, out_ptr, nbytes, num_tiles, atoms, block, tid, decode=None, encode=None
+):
+    """``(load, store)`` for this thread's 16 B of one payload atom.
+
+    As ``_atom_io``, with ``load(tile, atom)`` reading from *inp_ptr* and
+    passing the vector through *decode* if given, and ``store(tile, atom,
+    vec)`` writing ``encode(vec)`` to *out_ptr*. Both tensors are bounded by
+    *nbytes*.
+    """
+    bind = _atom_io(num_tiles, atoms, block, tid)
+    read, _ = bind(inp_ptr, nbytes)
+    _, write = bind(out_ptr, nbytes)
 
     def load(tile, atom):
-        src = thr_copy.partition_S(_row(inp, tile, atom))
-        frag = fx.make_fragment_like(src)
-        fx.copy(copy_atom, src, frag)
-        vec = fx.Vector(frag.load())
+        vec = read(tile, atom)
         return vec if decode is None else decode(vec)
 
     def store(tile, atom, vec):
-        dst = thr_copy.partition_D(_row(out, tile, atom))
-        frag = fx.make_fragment_like(dst)
-        frag.store(vec if encode is None else encode(vec))
-        fx.copy(copy_atom, frag, dst)
+        write(tile, atom, vec if encode is None else encode(vec))
 
     return load, store
 

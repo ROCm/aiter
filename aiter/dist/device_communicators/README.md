@@ -221,6 +221,20 @@ reduce-scatters and all-gathers through the FlyDSL Lamport kernels
   maximum of 0 turns the op off.
 - Every rank must set the same values. If ranks disagree, no rank builds.
 
+A caller that owns its row layout, such as SGLang's sequence-parallel prefill,
+builds the same communicator without the environment:
+`FlyDSLQuickRsAg(group, device, level="INT4", max_bytes=...)`
+(`aiter.dist.device_communicators.flydsl_backends`).
+
+- `level` is `FP`, `INT8`, `INT6` or `INT4`, and `max_bytes` (at most 1 GiB) is
+  the largest tensor of any call. No environment variable and no window apply.
+- `reduce_scatter(full, out=None, *, halo_rows=0)`, `all_gather(shard, out=None,
+  *, level=None)` (plain, stacked `(n, S, H)`, or `level="RAW"` for any dtype)
+  and `all_gather_parts(*parts)` raise on a call they cannot serve.
+- The constructor compiles every kernel a call can take, so any call may be the
+  first one in a graph capture. If any rank cannot build, or the ranks disagree
+  on the level or `max_bytes`, every rank raises.
+
 ### Mutual Exclusion with Standard Interfaces
 
 Custom groups and standard parallel group interfaces are **mutually exclusive**:

@@ -12,6 +12,7 @@ from pathlib import Path
 import flydsl.compiler as flyc
 import torch
 import torch.distributed as dist
+from flydsl.compiler.kernel_function import CompilationContext
 
 from .collectives_shared_policy import (
     INBOX_MEMORY_MODES,
@@ -809,6 +810,47 @@ def check_resident_grid(
             f"{cu_count} CUs) fit at once, so the launch would hang; lower "
             "the rung's grid_cap or block"
         )
+
+
+def load_resident(
+    launch, args, *, grid: int, block: int, cu_count: int, owner: str
+) -> dict:
+    """Compile and load *launch* for *args* without launching it, so that its
+    whole persistent grid is resident, and return the compile hints of that
+    binary.
+
+    ``clamp_grid_cap`` sizes the grid from tables measured on the mesh. A
+    binary that does not fit it would hang. It is compiled again under the
+    waves-per-EU floor of its grid (``resident_waves_per_eu``) instead, which
+    makes the compiler cap its registers. Raises if even the floor does not
+    fit. FlyDSL keys its JIT cache on the hints, so every compile of the
+    kernel has to run under the hints returned here. The caller keeps them.
+
+    The occupancy query loads a module, which HIP graph capture forbids.
+    """
+    compiled = load_launcher(launch, *args)
+    hints = {}
+    if not grid_is_resident(compiled, grid=grid, cu_count=cu_count):
+        hints = {
+            "waves_per_eu": resident_waves_per_eu(
+                grid=grid, block=block, cu_count=cu_count
+            )
+        }
+        # The handle is the binary this compile resolved to, so the check
+        # holds even when the hinted compile is served from a cache.
+        with CompilationContext.compile_hints(hints):
+            compiled = load_launcher(launch, *args)
+        check_resident_grid(launch, compiled, grid=grid, cu_count=cu_count, owner=owner)
+        logger.info(
+            "%s: %s does not fit %d persistent workgroups on %d CUs; compiled "
+            "under waves_per_eu=%d instead",
+            owner,
+            kernel_symbol(launch),
+            grid,
+            cu_count,
+            hints["waves_per_eu"],
+        )
+    return hints
 
 
 def check_build_outside_capture(*, owner: str, hidden: int) -> None:

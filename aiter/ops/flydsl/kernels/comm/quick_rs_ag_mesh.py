@@ -66,7 +66,7 @@ import dataclasses
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from ...allreduce_policy import SUPPORTED_WORLDS
@@ -104,10 +104,10 @@ from .transport import (
     LAMPORT_SENTINEL,
     QUAD_LANES,
     WAVE,
+    _atom_view,
     _buffer_ptr,
     _buffer_store,
     _color_io,
-    _global_ptr,
     _lds_free,
     atom_bf16_to_f32,
     fanout_striped,
@@ -215,40 +215,6 @@ def lds_bytes(world_size: int, block: int, codec: str) -> int:
 
 def grain_bytes(codec: str) -> int:
     return EXACT_GRAIN if codec in ("bf16", "raw") else GROUP_GRAIN
-
-
-def _atom_view(addr, nbytes, num_tiles, atoms, block, tid):
-    """``(load, store)`` for this thread's 16 B of atom ``k`` of tile ``t`` in
-    the ``(num_tiles, atoms, block * 4)`` i32 tensor at *addr*, bounded by
-    *nbytes*: past it a load reads 0 and a store is dropped."""
-    row_i32 = block * 4
-    layout = fx.make_layout((num_tiles, atoms, row_i32), (atoms * row_i32, row_i32, 1))
-    row_layout = fx.make_layout((1, row_i32), (row_i32, 1))
-    copy_atom = fx.make_copy_atom(rocdl.BufferCopy128b(), fx.Int32)
-    thr_copy = fx.make_tiled_copy_tv(
-        copy_atom,
-        fx.make_layout((1, block), (1, 1)),
-        fx.make_layout((1, 4), (1, 1)),
-    ).get_slice(tid)
-    view = fx.make_view(_global_ptr(addr, T.i32, 16), layout)
-    buf = rocdl.make_buffer_tensor(view, max_size=False, num_records_bytes=nbytes)
-
-    def _row(tile, k):
-        return fx.make_view(fx.get_iter(fx.slice(buf, (tile, k, None))), row_layout)
-
-    def load(tile, k):
-        src = thr_copy.partition_S(_row(tile, k))
-        frag = fx.make_fragment_like(src)
-        fx.copy(copy_atom, src, frag)
-        return fx.Vector(frag.load())
-
-    def store(tile, k, vec):
-        dst = thr_copy.partition_D(_row(tile, k))
-        frag = fx.make_fragment_like(dst)
-        frag.store(vec)
-        fx.copy(copy_atom, frag, dst)
-
-    return load, store
 
 
 def _canonical_nan_bf16(acc_f32):

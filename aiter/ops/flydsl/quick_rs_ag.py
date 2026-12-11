@@ -4,9 +4,6 @@
 """``FlyQuickRsAg``: row-block reduce-scatter and all-gather on the Lamport
 handshake (``kernels/comm/quick_rs_ag.py``).
 
-The API follows SGLang's ``QuickRsAg`` (sgl-project/sglang#55911), so a caller
-can swap one for the other:
-
 * ``reduce_scatter(full, out=None, halo_rows=0)``: ``full`` is this rank's
   bf16 ``[T, H]`` partial. ``out`` is this rank's rows of the sum,
   ``[r*T/W, (r+1)*T/W)``, plus ``halo_rows`` rows before them, or after them
@@ -21,8 +18,8 @@ Levels: ``FP`` is exact (bf16 on the wire, an fp32 sum in rank order).
 of 16 with an E5M2 scale. ``RAW`` is an all-gather level only: it moves the
 shard's bytes unchanged, whatever its dtype.
 
-Unlike ``QuickRsAg``, calls need not alternate: one inbox and one colour per
-block serve every kernel, in any order.
+Calls need not alternate: one inbox and one colour per block serve every kernel, 
+in any order.
 
 Every rank must make the same calls in the same order, as with any collective,
 and one object's calls must run one after another: on one stream, or ordered
@@ -33,8 +30,6 @@ must not be an NCCL group.
 """
 
 from __future__ import annotations
-
-import logging
 
 import flydsl.expr as fx
 import torch
@@ -48,14 +43,10 @@ from .comm_collectives_host_shared import (
     _StEngine,
     _validate_ipc_process_group,
     check_launch_outside_capture,
-    check_resident_grid,
     check_world_size,
     clamp_grid_cap,
-    grid_is_resident,
-    kernel_symbol,
-    load_launcher,
+    load_resident,
     require_arch,
-    resident_waves_per_eu,
     resolve_inbox_flags,
 )
 from .kernels.comm.quick_rs_ag_mesh import (
@@ -70,9 +61,6 @@ from .kernels.comm.transport import WORLD
 from .kernels.tensor_shim import _run_compiled
 from .rs_ag_policy import SUPPORTED_ARCHS, SUPPORTED_LINKS
 
-logger = logging.getLogger("aiter")
-
-# The level constants of sglang's QuickRsAg.
 FP, INT8, INT6, INT4, RAW = 0, 1, 2, 3, 4
 LEVEL_NAMES = {FP: "FP", INT8: "INT8", INT6: "INT6", INT4: "INT4", RAW: "RAW"}
 # The wire codec of each level.
@@ -103,9 +91,7 @@ class FlyQuickRsAg:
 
     *max_bytes* bounds the full tensor of any call (the reduce-scatter's
     input, the all-gather's output). The inbox does not depend on it: the
-    kernels are persistent, so the inbox is sized by the grid. It is kept as
-    QuickRsAg's argument and checked on every call. *level* is the default
-    level of both ops.
+    kernels are persistent, so the inbox is sized by the grid.
     """
 
     @staticmethod
@@ -270,27 +256,14 @@ class FlyQuickRsAg:
         if hints is not None:
             return hints
         check_launch_outside_capture(launch, owner=_OWNER)
-        compiled = load_launcher(launch, *args)
-        hints = {}
-        if not grid_is_resident(compiled, grid=self.grid, cu_count=self._cu_count):
-            hints = {
-                "waves_per_eu": resident_waves_per_eu(
-                    grid=self.grid, block=self.block, cu_count=self._cu_count
-                )
-            }
-            with CompilationContext.compile_hints(hints):
-                compiled = load_launcher(launch, *args)
-            check_resident_grid(
-                launch, compiled, grid=self.grid, cu_count=self._cu_count, owner=_OWNER
-            )
-            logger.info(
-                "%s: %s compiled under waves_per_eu=%d to keep %d workgroups "
-                "resident",
-                _OWNER,
-                kernel_symbol(launch),
-                hints["waves_per_eu"],
-                self.grid,
-            )
+        hints = load_resident(
+            launch,
+            args,
+            grid=self.grid,
+            block=self.block,
+            cu_count=self._cu_count,
+            owner=_OWNER,
+        )
         self._hints[spec["tag"]] = hints
         return hints
 
