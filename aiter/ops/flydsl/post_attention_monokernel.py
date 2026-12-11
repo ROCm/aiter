@@ -5,9 +5,10 @@
 
 After attention each rank holds the output of its local heads for every rank's tokens. One
 call quantizes it to MXFP6 for the output projection, sends every peer its tokens' rows on
-the copy engines and runs the projection as one persistent A6W6 GEMM that consumes its input
-as it lands (``compile_a6w6_host_4w(k_wait=W)``): the output all-to-all and the projection's
-own quantize are gone. It returns the projection of this rank's tokens, bias included,
+the copy engines and runs the projection as one persistent A6W6 GEMM, launched behind the
+send, whose workgroups wait on the device for every peer's rows and start once they have all
+landed (``compile_a6w6_host_4w(k_wait=W, k_wait_all=True)``): the output all-to-all and the
+projection's own quantize are gone. It returns the projection of this rank's tokens, bias included,
 ``[rows, out_features]`` BF16, or with a residual and a gate ``bf16(residual + gate *
 projection)`` from the GEMM's epilogue.
 
