@@ -38,7 +38,8 @@ DOCS = ("aiter/moev2/GLOSSARY.md", "aiter/moev2/README.md", TUTORIAL)
 # Names that do not exist on purpose, by the file naming them.
 NOT_YET = {
     TUTORIAL: {
-        # Phase 5: the tuner, the profile tier and the tuned-table conversion.
+        # Not in this PR yet: AITER_MOE_FORCE, the fail-closed resolve, the outcome
+        # counter, cross-checkout.
         "resolver.pick",
         "ranking.requires_tuned",
         "overrides.lookup",
