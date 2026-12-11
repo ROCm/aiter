@@ -1143,3 +1143,184 @@ def test_flydsl_e2e_a8w4_situv2(inter_dim, seed, gate_mode):
     _check_close(
         d["ref_stage2"].float(), out.float(), f"situv2_{gate_mode}_e2e_i{inter_dim}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Regression: with k_wave > 1 the stage-1 reduce parks k_wave f32
+# tile_m x tile_n partial sums in the LDS arenas, which were sized for the X
+# tiles only; with tile_n > tile_k / 4 the partials overran them.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "tile_m,tile_n,k_wave", [(16, 128, 2), (16, 256, 2), (32, 128, 2), (32, 256, 2)]
+)
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_a8w4_stage1_k_wave_matches_k_wave_1(tile_m, tile_n, k_wave):
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1
+
+    torch.set_default_device("cuda")
+    d = _generate_a8w4_situv2_vec4_data(33, 1024, 512, 8, 4, tile_m, seed=1)
+    outs = [
+        flydsl_moe_stage1(
+            a=d["a_q"],
+            w1=d["w1_q_shuf"],
+            sorted_token_ids=d["sorted_ids"],
+            sorted_expert_ids=d["sorted_expert_ids"],
+            num_valid_ids=d["num_valid_ids"],
+            topk=d["topk"],
+            tile_m=tile_m,
+            tile_n=tile_n,
+            tile_k=256,
+            a_dtype="fp8",
+            b_dtype="fp4",
+            out_dtype="bf16",
+            act="silu",
+            w1_scale=d["w1_scale_shuf"],
+            a1_scale=d["a_scale_sort"],
+            k_wave=kw,
+        )
+        for kw in (1, k_wave)
+    ]
+    torch.cuda.synchronize()
+    assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+
+
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_a8w4_stage1_k_wave_over_lds_raises():
+    from aiter.ops.flydsl.moe_kernels import compile_flydsl_moe_stage1
+
+    with pytest.raises(ValueError, match="bytes of LDS"):
+        compile_flydsl_moe_stage1(
+            model_dim=1024,
+            inter_dim=512,
+            experts=8,
+            topk=4,
+            tile_m=32,
+            tile_n=256,
+            tile_k=256,
+            doweight_stage1=False,
+            a_dtype="fp8",
+            b_dtype="fp4",
+            out_dtype="bf16",
+            act="silu",
+            k_wave=4,
+        )
+
+
+# ---------------------------------------------------------------------------
+# a8w4 gate-only ReLU^2 (GateMode.GATE_ONLY): W1 is [E, inter, model] with no
+# up half, in the a16w4 preshuffle (the layout gate-only ReLU^2 models load for
+# the a16w4 kernels); stage 2 writes one unweighted row per route.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "token,tile_m,tile_n1,k_wave1,tile_n2",
+    [
+        (4, 16, 64, 2, 128),
+        (33, 32, 64, 2, 128),
+        (130, 32, 128, 1, 128),
+        (600, 64, 128, 1, 128),
+    ],
+)
+@_SKIP_GFX950_FLYDSL
+def test_flydsl_a8w4_gate_only_relu2_per_route(
+    token, tile_m, tile_n1, k_wave1, tile_n2
+):
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+    from aiter.ops.quant import fused_dynamic_mx_quant_moe_sort
+
+    torch.set_default_device("cuda")
+    model_dim, inter_dim, E, topk = 1024, 512, 8, 4
+    torch.manual_seed(token)
+    inp = torch.randn((token, model_dim), dtype=torch.bfloat16)
+    w1 = torch.randn((E, inter_dim, model_dim), dtype=torch.bfloat16) / 16
+    w2 = torch.randn((E, model_dim, inter_dim), dtype=torch.bfloat16) / 16
+    topk_ids = torch.randn((token, E)).topk(topk).indices.to(torch.int32)
+    topk_weights = torch.rand((token, topk))
+    w1_q, w1_scale = per_1x32_f4_quant(w1, quant_dtype=dtypes.fp4x2)
+    w1_q = w1_q.view(E, inter_dim, model_dim // 2)
+    w2_q, w2_scale = per_1x32_f4_quant(w2, quant_dtype=dtypes.fp4x2)
+    w2_q = w2_q.view(E, model_dim, inter_dim // 2)
+
+    a_q, a_scale = per_1x32_f8_scale_f8_quant(
+        inp, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+    )
+    ref_inter = torch_moe_stage1(
+        a_q,
+        w1_q,
+        w2_q,
+        topk_weights,
+        topk_ids,
+        dtype=torch.bfloat16,
+        activation=ActivationType.Relu2,
+        quant_type=Q_TYPE,
+        a1_scale=a_scale,
+        w1_scale=w1_scale,
+    )
+    # One top-1 row per route: torch_moe_stage2 then leaves each route's row.
+    ref = torch_moe_stage2(
+        ref_inter.view(token * topk, 1, inter_dim),
+        w1_q,
+        w2_q,
+        torch.ones((token * topk, 1)),
+        topk_ids.view(-1, 1),
+        dtype=torch.float32,
+        quant_type=Q_TYPE,
+        w2_scale=w2_scale,
+        doweight=False,
+    )
+
+    sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+        topk_ids, topk_weights, E, model_dim, torch.bfloat16, tile_m, accumulate=False
+    )
+    a_fp8, a_scale_sorted = fused_dynamic_mx_quant_moe_sort(
+        inp,
+        sorted_ids,
+        num_valid_ids,
+        token,
+        topk,
+        block_size=tile_m,
+        quant_dtype=dtypes.fp8,
+    )
+    inter_fp8, inter_scale = flydsl_moe_stage1(
+        a_fp8,
+        shuffle_weight_a16w4(w1_q, 16, False),
+        sorted_ids,
+        sorted_expert_ids,
+        num_valid_ids,
+        topk=topk,
+        tile_m=tile_m,
+        tile_n=tile_n1,
+        tile_k=256,
+        a_dtype="fp8",
+        b_dtype="fp4",
+        out_dtype="fp8",
+        act="relu2",
+        gate_mode="gate_only",
+        w1_scale=shuffle_scale_a16w4(w1_scale.view(E * inter_dim, -1), E, False),
+        a1_scale=a_scale_sorted,
+        k_wave=k_wave1,
+        fp8_scale_rule="ceil448",
+    )
+    routes = flydsl_moe_stage2(
+        inter_fp8,
+        shuffle_weight_a16w4(w2_q, 16, False),
+        sorted_ids,
+        sorted_expert_ids,
+        num_valid_ids,
+        topk=topk,
+        tile_m=tile_m,
+        tile_n=tile_n2,
+        tile_k=256,
+        a_dtype="fp8",
+        b_dtype="fp4",
+        out_dtype="bf16",
+        mode="reduce",
+        w2_scale=shuffle_scale_a16w4(w2_scale.view(E * model_dim, -1), E, False),
+        a2_scale=inter_scale,
+        return_per_slot=True,
+    )
+    torch.cuda.synchronize()
+    out = routes.view(token * topk, model_dim).float()
+    assert out.isfinite().all()
+    # The kernel also quantizes the intermediate to MXFP8, the reference does not.
+    sqnr = 10 * torch.log10(ref.square().sum() / (out - ref).square().sum()).item()
+    assert sqnr > 25.0, f"a8w4 gate-only relu2 t{token}: SQNR {sqnr:.1f} dB"
