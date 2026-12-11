@@ -61,6 +61,8 @@
   tpr 256 上这一侧比完整版多 8.5 us（拉之前是 18.6）。建议先于第 4 步做，计划见 `NAIVE_ALIGN_PLAN.md`。
 - [ ] naive 在 decode 档（tpr 8 / 64，tile 16）还没测：第 0 步的扫描只覆盖了 97 专家表的 tpr 256–8192。
 - [ ] 「后续复现计划」的第 2–5 项（#7921、#7960、#8728、#8667）。
+- [ ] naive 补上 LDS → TDM 的 flush（#8880 / #8737）：plan 的 hist 行、GEMM1 / GEMM2 的 epilogue。见「各 PR 对 naive 版本的适用性」。
+- [ ] naive 试 GEMM2（和 GEMM1）的 `tdm_b_th=1` 和 `prefetch_kernel_code`，combine 读 slot 用 nontemporal。
 
 ## 线上测试方式
 
@@ -656,7 +658,7 @@ A 不走 TDM，改成每个 lane 同步 load 再写 LDS；combine 也是源 rank
 | [#8728](https://github.com/ROCm/aiter/pull/8728) | draft | MoE 权重按 IOD 本地放置（`AITER_MOE_LOC`），DSv4.1 EP4 调优行重调，S1F 调优（tile_m 96 变体、每个 IOD 一个 GEMM1 队列） | 端到端 DEP4：c128 吞吐 +3.1%，c512 +7.0%；bench 只验证了精度 | 切到 PR 分支，bench_mega_moe 对比 `AITER_MOE_LOC=0/1` |
 | [#8667](https://github.com/ROCm/aiter/pull/8667) | open | compact plan 拆成 arrive / sync / finish 三个 kernel，跨卡等待单独放进 sync | 作者说不需要等待时总延迟多约 6 us；4 卡 bench 没测 | 4 卡对比 main 和这个分支 |
 | [#8889](https://github.com/ROCm/aiter/pull/8889) | open | S1F 的 packed A 只在 store 数装得下 storecnt 时启用（修 V4-Pro） | V4.1 Flash 行为不变 | 回归检查 |
-| [#8880](https://github.com/ROCm/aiter/pull/8880) | open | compact plan 在 TDM store 前重新写好 hist 行头（正确性修正） | — | 回归检查 |
+| [#8880](https://github.com/ROCm/aiter/pull/8880) | open | compact plan 每次 TDM store hist 行之前，每个 wave 先 `flush_lds_store`（#8737 的 workaround；早一版是重新写行头，已去掉）（正确性修正） | — | 回归检查 |
 | [#8054](https://github.com/ROCm/aiter/pull/8054)、[#8053](https://github.com/ROCm/aiter/pull/8053) | open | e96 中间档调优行（接收 4097–5376）和 e32 draft 行；同一个 2 次幂档位内允许多行调优 | — | 对应档位单测 |
 
 4 卡机器上不复现：#8731、#8189、#8186（EP8 / EP16 / DEP8），#8092（DSR1 的 shape）。
@@ -672,5 +674,87 @@ A 不走 TDM，改成每个 lane 同步 load 再写 LDS；combine 也是源 rank
 1. #5899 的其余点：97 专家表已完成，EP4 96 专家已完成，其余见「复现：#5899 的其余数据」。
 2. #7921：96 专家 tpr 512（214.7），prefill tpr 16384 / 32768（1654 / 3111）。
 3. #7960：`test_moe_ep.py` 单测 GEMM，和它的表对照。
-4. #8728：端到端收益最大的未合入 PR，做 `AITER_MOE_LOC` A/B。
+4. #8728：端到端收益最大的未合入 PR，做 `AITER_MOE_LOC` A/B。要用 96 专家（`--fused_shared_experts 0`）：
+   97 专家的权重放置不了，LOC=0/1 没有差别，见下一节。
 5. #8667：补上作者没做的 4 卡测量。
+
+### 各 PR 对 naive 版本的适用性（12-11）
+
+逐个读了上面各 PR 的 diff（合入的看 commit，未合入的看 `refs/pr/N`），看哪些能用于 naive 继续优化或扩展。
+naive 现在的结构见 `README.md` 4.4 节：plan 融合量化、hist 行用带 tag 的 TDM 整行写；GEMM1 非 persistent，
+前 64 个 WG 是 producer，b2、gm8、b_first，tile 按 flag 等待；GEMM2 scatter；一个 combine kernel；只有 bf16 combine。
+
+#### 1. 必须修：LDS → TDM 读到旧数据（#8880，依赖 #8737）
+
+- 现象（#8880）：DSV4.1 Flash EP4 serving 间歇 hang。一张卡停在 compact plan 等对端的 hist 行：行的第一个 32-dword
+  块没有 tag（原始计数），其余块是当前 tag。发送方在 TDM store 之前已经打了 tag、`s_wait_dscnt 0`、barrier。
+- 原因：gfx1250 上 DS store 之后用 TDM 读 LDS，可能读到旧数据，根因不明。#8737 的 workaround 是 `flush_lds_store`：
+  每个 wave 在 barrier 前对自己的一个 scratch dword 做 5 次故意 bank 冲突的 ds_store 再 ds_load 一次。
+  #8737 同时修了 GEMM epilogue 里同样原因的数据损坏。
+- naive 有同样的写法：
+  - `naive_moe_plan.py:264-275`：4 个 wave 写 `row[tid] = tag | count`，`gpu.barrier()`，再 TDM store 整行。
+    对端 `max_iters=0` 会一直等，其余卡也会卡在后面的等待上。
+  - `naive_grouped_gemm_mxfp4.py:607`：GEMM1 的 silu_mxfp4 epilogue 和 GEMM2 的 scatter epilogue 都是
+    DS 写 C tile、barrier、TDM store / gather-store。出错时不会 hang，而是悄悄写错行。
+  - 不受影响：producer（TDM load 直接 TDM store，中间没有 DS store）；combine（不用 TDM）。
+- 本分支基于 11-30 11:35 的 main，#8737 在同一天 17:23 合入，所以 naive 和这次对比的线上 full 都没有 flush。
+  到目前为止多次输出 bitwise 一致；#8880 说它只在 serving 并发 replay 下偶尔出现。
+- 改法：拿到 `flush_lds_store` / `get_flush_lds_size`（rebase 或只搬这两个函数），在上面三处 barrier 之前让每个 wave
+  都调一次（flush 只对调用它的 wave 自己写的数据有效）。代价：每个 wave 6 条 DS 指令，LDS 多约 1 KiB scratch。
+
+#### 2. 小改动，可以直接试
+
+| 来源 | 线上有、naive 没有 | 判断 |
+|---|---|---|
+| #7921 `prefetch_kernel_code` | 一次 launch 只把 kernel 前约 32 KiB 预载进指令 cache，被别的大 kernel 挤掉后尾部要冷读。线上 GEMM2、S1F 的 kernel 名都带 `_ipf`；helper 已在 `gemm_common_gfx1250.py:128` | 先 dump naive 的 ISA 看代码大小，超过 32 KiB 才有用。GEMM1 带 producer，最可能超 |
+| tpr 256 调优行的 `tdm_b_th=1` | 线上 GEMM2 是 `t32x512x128_..._bth1_epscatter_..._ipf`，B 的 TDM load 带 cache hint 1；naive 用默认 `TensorLoad()`（`naive_grouped_gemm_mxfp4.py:350`）。#8728 提到新 main 的 S1F GEMM1 在 tile_m 32 档也开了 bth1 | 一个参数。GEMM2 53.9 对 53.5 us，bth1 和 ipf 是两边 kernel 名里仅剩的差别 |
+| #7664 | naive combine 的结构已经一样（每 lane b128 直读、topk 个 load 先发完、fp32 累加、grid = tokens），只差线上读 slot 用 `nontemporal=True` | combine 11.9 对 11.7 us |
+
+#### 3. 潜力最大、工作量也大：#8728 IOD 本地权重
+
+- 机制：16 KiB 块在哪个 IOD 由 `a14^a17^a20` 加每 2 MiB 页的 phase 决定（phase 运行时探测一次）；workgroup b 在
+  IOD `((b+c)&7)>=4`，c 从 HW_ID2 读（`launch_rotation`）。权重按 256n×128k 的块重排，每块只在一个 IOD 上；
+  GEMM 查表（`unit_offsets`）得到 B / B-scale 的地址，按 IOD 分任务（`domain_tile`）。
+- 数据：端到端 DEP4 c128 +3.1%、c512 +7.0%；已放置的权重上，S1F claim 改固定步长 tpr 192 196.5 → 183.1 us/层，
+  每 XCC 一个队列 184.9 → 179.4。没有 tpr 256 的 LOC=0/1 直接对比。
+- **97 专家不生效**：`place()` 要 `E × (N/256) × (K/128)` 被 32 整除（scale 填满整数个 granule pair）。
+
+  | 专家数 | W1（N 4608，K 5120） | W2（N 5120，K 2304） |
+  |---|---|---|
+  | 96 | 69120，整除 | 34560，整除 |
+  | 97 | 69840，余 16 | 34920，余 8 |
+
+  97 专家时两份权重都打 "stays unplaced"，保持原布局。
+- naive 要用：tile 都在 `readable()` 范围内（GEMM1 1 列 × 2 个 k 块，GEMM2 2 列 × 1 个 k 块）。要改三处：
+  用 `place()` 重排权重；B / B-scale 的 TDM 地址改查表；workgroup → IOD 的调度和 gm8 swizzle、shared 优先、
+  按 tile 的 flag 一起重新设计。naive 自己控制重排，可以给 scale 补空块绕过 97 不整除。前提 SPX + NPS1。
+  先在 96 专家上跑线上 A/B，看 tpr 256 能拿多少再决定。
+
+#### 4. 扩展到别的 tpr / 配置时用得上
+
+- #7921 `defer_c_wait`：只在 GEMM2 persistent、tile_m > 32、buffer > 2 时生效，tpr 256 线上也没开。naive GEMM2
+  非 persistent，没有下一个 tile 可以藏这次等待。tpr ≥ 512 时先把 GEMM2 改成 persistent 再加（tpr 512 GEMM2 57.6 → 55.2）。
+- prefill（#7921 / #7726，接收 ≥ 65536）：producer 写 M16 打包 A，GEMM1 256³、2×2 wave。现成的坑：
+  #8889（storecnt 6 位，V4-Pro 打包 A 一次 61 个 store 溢出）、#8540（1x4 的 256 tile 放不进固定 VGPR 分区）、
+  #7973（M256 的 wave 布局）。
+- #7315：线上默认接收 > 4096 不走 S1F。naive 扩到大 tpr 时保留 4.3 的分离路径，按接收量切换。
+- #7661 `shared_add`：shared expert 不融合时（96 专家）在 combine 累加里加上 shared 的输出，结果和事后再加 bitwise
+  一致；`shared_ready` event 让 shared 在旁路 stream 上并行。naive combine 每 lane 多一个 b128 load，改动小。
+- #7501：线上 fp4 / fp8 combine 把 scale 放在每 256 个特征后的一条 128 B line 里，因为跨卡写半条 line 很贵。
+  naive 只有 bf16 combine，线上 tpr 256 也是 bf16，优先级低。同样的问题在 naive producer 上也有：a_scale 是单独
+  数组，每行 160 B，跨卡写时每行写出半条 line；线上是 payload 和 scale 在一起的 2816 B 整行。GEMM1 只差 0.2 us，空间不大。
+- #8670 / #8724：MI450 A0（gfx1250-strict）没有 fp4 WMMA，a4w4 kernel 输出 NaN，naive 的 a4w4 GEMM 也一样。
+  要上 A0 就让 plan 量化成 fp8，走 naive 已有的 a8w4，并用 `get_gfx_runtime()` 判断架构。
+
+#### 5. 不适用，或已经继承
+
+- #8667：动机是 plan 在旁路 stream 上和上一层 GEMM 重叠时，等待别占着 wave 和 LDS。naive 的 plan 在主 stream，
+  下一层路由依赖这一层输出；作者说不需要等时总延迟多约 6 us，tpr 256 只会更慢。
+- #7960：超出范围回退到最大档位已在 HEAD，naive 用同一个 `_find_grouped_config`，自动继承。
+- #8053 / #8054：档位中间的调优行（还没有 CSV 用）和 32 专家 draft 的行（naive 不跑 draft）。
+- #8157：线上非 S1F 的 A-preshuffle 路径，naive 没有。
+- #8600 / #8678：AOT 缓存，只影响首次编译和 eager 的 host 开销，graph 计时不变。
+- #8091：mori 相关，naive 不用 mori。
+- #6430 / #6564：naive 4.4 本身就在复现它们。
+
+建议顺序：第 1 部分 → 第 2 部分（三个参数，一次 4 卡 kernel 表看效果）→ 第 3 部分先跑 96 专家的线上 LOC A/B。
