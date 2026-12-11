@@ -7181,8 +7181,10 @@ class FmoeTuner(TunerCommon):
             run_flydsl_moe_gfx942,
         )
 
+        # Retuning a result CSV can leave repeated keys after timings are stripped.
+        shapes = self.untunedf.drop_duplicates(subset=self.keys)
         problems = {}
-        for position, (_, row) in enumerate(self.untunedf.iterrows()):
+        for position, (_, row) in enumerate(shapes.iterrows()):
             quant = _gfx942_flydsl_tuning_quant_type(row)
             if not row["use_g1u1"] or row["doweight_stage1"] or quant is None:
                 continue
@@ -7201,7 +7203,7 @@ class FmoeTuner(TunerCommon):
 
         results_base = self._run_config_for_shapes(
             args,
-            self.untunedf.iloc[list(problems)],
+            shapes.iloc[list(problems)],
             config_file=self.get_out_file(args.tune_file),
         )
         better_kernels = {}
@@ -7210,7 +7212,7 @@ class FmoeTuner(TunerCommon):
             e2e_us = results_base[result_index]["e2e_us"]
             err_ratio = results_base[result_index].get("err_ratio", 0)
             status = results_base[result_index].get("status", "")
-            row = self.untunedf.iloc[i]
+            row = shapes.iloc[i]
             row_key = tuple(row[col] for col in self.keys)
             keyname = " ".join(map(str, row_key))
             baseline_valid = status == "ok" and e2e_us > 0
@@ -7282,7 +7284,7 @@ class FmoeTuner(TunerCommon):
             if not eligible_indices:
                 continue
             all_untunedf = self.untunedf
-            self.untunedf = all_untunedf.iloc[eligible_indices].reset_index(drop=True)
+            self.untunedf = shapes.iloc[eligible_indices].reset_index(drop=True)
             try:
                 results_cur = self.run_config(
                     args,
@@ -7324,7 +7326,7 @@ class FmoeTuner(TunerCommon):
                     k["e2e_us"] = e2e_us
                     k["err_ratio"] = err_ratio
                     k["kernel_name"] = kernelName1
-                    row = self.untunedf.iloc[i]
+                    row = shapes.iloc[i]
                     try:
                         key = tuple(row[self.keys].values)
                         tflops, bw = self.calculate(
@@ -7387,7 +7389,7 @@ class FmoeTuner(TunerCommon):
                     if "_tag" in existing_df:
                         keep_mask |= existing_df["_tag"].fillna("").ne("")
                     merged_df = pd.concat(
-                        [existing_df[keep_mask], new_tunedf], ignore_index=True
+                        [new_tunedf, existing_df[keep_mask]], ignore_index=True
                     )
                 else:
                     merged_df = new_tunedf
@@ -7398,7 +7400,11 @@ class FmoeTuner(TunerCommon):
                 [c for c in key_cols if c in merged_df.columns] if key_cols else []
             )
             if sort_cols:
-                merged_df = merged_df.sort_values(sort_cols, ignore_index=True)
+                # The default reader keeps the first row when tagged variants
+                # share a winner's key. Keep new untagged winners first.
+                merged_df = merged_df.sort_values(
+                    sort_cols, kind="stable", ignore_index=True
+                )
             merged_df.to_csv(output_file, index=False)
             print(f"{output_file} has been updated with {len(tune_results)} entries!")
         else:

@@ -605,7 +605,7 @@ class TunerCommon:
         if not isinstance(value, str):
             return value
         name = value.strip()
-        if name == "dtypes.fp8" and dtypes.fp8 != torch.uint8:
+        if name in ("fp8", "dtypes.fp8") and dtypes.fp8 != torch.uint8:
             return str(dtypes.fp8)
         if not name.startswith("torch.float8_e4m3"):
             return value

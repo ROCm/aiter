@@ -163,26 +163,29 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             ),
             mock.patch.object(tuner, "run_config") as candidate,
         ):
-            shapes, output = (
-                Path(directory) / name for name in ("shapes.csv", "tuned.csv")
-            )
-            pd.DataFrame(
-                [
-                    dict(alias, q_dtype_w="unknown.weight_type"),
-                    dict(valid, use_g1u1=False),
-                    alias,
-                    valid,
-                ]
-            ).to_csv(shapes, index=False)
-            rows = tuner.get_untuned_gemm_list(shapes)
-            self.assertEqual(len(rows), 3)
-            legacy = dict(alias, _tag="", kernelName1="legacy")
-            tagged = dict(legacy, _tag="other", kernelName1="tagged")
+            output = Path(directory) / "tuned.csv"
+            legacy = dict(alias, _tag="", kernelName1="legacy", us=122.0)
+            bare = dict(legacy, q_dtype_a="fp8", q_dtype_w="fp8", us=121.0)
+            native = dict(valid, _tag="", kernelName1="old-native", us=120.0)
+            tagged = dict(native, _tag="other", kernelName1="tagged")
             other = dict(legacy, gfx="gfx950", kernelName1="other-arch")
+            unknown = dict(legacy, q_dtype_w="unknown.weight_type")
+            single = dict(native, use_g1u1=False)
             pd.DataFrame(
-                [legacy, tagged, other], columns=tuner.columns + ["_tag"]
+                [unknown, single, legacy, bare, native, tagged, other],
+                columns=tuner.columns + ["_tag"],
             ).to_csv(output, index=False)
-            tuner.untunedf = rows
+            args = SimpleNamespace(
+                all=True, untune_file=str(output), tune_file=str(output)
+            )
+            with (
+                mock.patch.object(tuner, "get_gfx", return_value="gfx942"),
+                mock.patch.object(tuner, "get_cu_num", return_value=80),
+            ):
+                tuner.pre_process(args)
+            rows = tuner.untunedf
+            self.assertTrue(rows[tuner.keys].duplicated().any())
+            self.assertFalse(rows["q_dtype_a"].isin(["fp8", "dtypes.fp8"]).any())
 
             def measure(*args, **kwargs):
                 self.assertEqual(tuner.untunedf.to_dict("records"), [valid])
@@ -195,14 +198,25 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             self.assertIs(tuner.untunedf, rows)
             tables = tuned.read_table(str(output), tuner.keys, False)
             written = pd.read_csv(output)
-            self.assertEqual(len(written), 3)
+            self.assertEqual(len(written), 5)
             preserved = written[written["kernelName1"].isin(["tagged", "other-arch"])]
             self.assertEqual(set(preserved["kernelName1"]), {"tagged", "other-arch"})
-            self.assertTrue(preserved["q_dtype_a"].eq("dtypes.fp8").all())
-            tuner.tunedf = written
+            tagged_table = tuned.read_table(str(output), tuner.keys, False, tag="other")
             self.assertEqual(
-                tuner._already_tuned_mask(tuner.keys).tolist(), [False, False, True]
+                tuned.lookup(problem, tagged_table)["kernelName1"], "tagged"
             )
+            self.assertEqual(
+                preserved.set_index("kernelName1").loc["other-arch", "q_dtype_a"],
+                "dtypes.fp8",
+            )
+            canonical = written[
+                written["_tag"].isna() & written["kernelName1"].str.startswith("impl__")
+            ]
+            self.assertEqual(len(canonical), 1)
+            self.assertEqual(canonical.iloc[0]["q_dtype_a"], str(dtype))
+            tuner.untunedf = pd.DataFrame([valid])
+            tuner.tunedf = written[written["_tag"].isna()]
+            self.assertEqual(tuner._already_tuned_mask(tuner.keys).tolist(), [True])
             winner = tuned.lookup(problem, tables)
             self.assertEqual(winner["kernelName1"], f"impl__flydsl_gfx942__{config}")
 
