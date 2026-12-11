@@ -179,6 +179,70 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "duplicate shape"):
                 merge()
 
+    def test_concurrent_e2e_writers_keep_disjoint_and_first_overlapping_winners(self):
+        import fcntl
+        import multiprocessing
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        shapes = _ptpc_shapes([32, 256, 512])
+        tuner.keys = shapes.columns.tolist()
+        context = multiprocessing.get_context("fork")
+        first_writing, second_locking = context.Event(), context.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tuned.csv"
+            alias = Path(directory) / "alias.csv"
+            alias.symlink_to(output)
+            shapes.iloc[:1].assign(kernelName1="old").to_csv(output, index=False)
+            snapshot = moe._read_e2e_output(output, tuner.keys)
+
+            def first():
+                atomic = moe._write_csv_atomic
+
+                def wait_before_replace(*args, **kwargs):
+                    first_writing.set()
+                    assert second_locking.wait(10)
+                    atomic(*args, **kwargs)
+
+                with mock.patch.object(moe, "_write_csv_atomic", wait_before_replace):
+                    tuner._save_e2e_winners(
+                        output, shapes.iloc[:2].assign(kernelName1="first"), snapshot
+                    )
+
+            def second():
+                assert first_writing.wait(10)
+                acquire = fcntl.flock
+
+                def signal_then_lock(*args):
+                    second_locking.set()
+                    return acquire(*args)
+
+                with mock.patch.object(fcntl, "flock", signal_then_lock):
+                    tuner._save_e2e_winners(
+                        alias, shapes.assign(kernelName1="second"), snapshot
+                    )
+
+            workers = [context.Process(target=fn) for fn in (first, second)]
+            try:
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(20)
+                    self.assertEqual(worker.exitcode, 0)
+            finally:
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join()
+            self.assertTrue(alias.is_symlink())
+            rows = moe._read_e2e_output(output, tuner.keys).set_index("token")
+            self.assertEqual(
+                rows["kernelName1"].to_dict(),
+                {32: "first", 256: "first", 512: "second"},
+            )
+
     def test_e2e_tune_skips_unknown_weight_and_writes_native_fp8_key(self):
         import importlib
         import tempfile

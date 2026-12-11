@@ -490,6 +490,17 @@ def _read_e2e_output(path, keys):
         return pd.DataFrame(columns=keys)
 
 
+@contextmanager
+def _e2e_output_lock(path):
+    import fcntl
+
+    # Atomic replacement changes the CSV inode. Keep a stable lock alongside
+    # the target, including when the CLI was passed a symlink to that target.
+    with open(os.path.realpath(path) + ".e2e.lock", "a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def _gfx942_flydsl_tuning_quant_type(row):
     """Quantization for the shape probe, or None for unsupported PTPC dtypes."""
     try:
@@ -7304,6 +7315,54 @@ class FmoeTuner(TunerCommon):
                         del timings[i]
         return timings
 
+    def _e2e_bucket_rows(self, frame, wanted):
+        """Capture the incumbents of just the buckets this run could replace."""
+        if frame.empty:
+            return {}
+        identity = self._normalize_fp8_columns(
+            self._normalize_tuned_identity(frame).copy()
+        )
+        keys = identity[self.keys].apply(tuple, axis=1)
+        subset = identity.loc[keys.isin(wanted)]
+        rows = {}
+        for index, row in subset.iterrows():
+            # Rewriting another bucket may add a column empty for older rows.
+            rows.setdefault(keys.at[index], []).append(row.dropna().to_dict())
+        return rows
+
+    def _save_e2e_winners(self, output_file, winners, snapshot):
+        winners = winners.assign(_tag="")
+        with _e2e_output_lock(output_file):
+            existing = _read_e2e_output(output_file, self.keys)
+            new_keys = winners[self.keys].apply(tuple, axis=1)
+            if not existing.equals(snapshot):
+                before = self._e2e_bucket_rows(snapshot, set(new_keys))
+                current = self._e2e_bucket_rows(existing, set(new_keys))
+                fresh = new_keys.map(lambda key: before.get(key) == current.get(key))
+                if not fresh.all():
+                    print(
+                        f"Concurrent update: retune {int((~fresh).sum())} changed bucket(s)."
+                    )
+                    winners = winners.loc[fresh]
+                    new_keys = new_keys.loc[fresh]
+                if winners.empty:
+                    return
+            if existing.empty:
+                merged = winners
+            else:
+                identity = self._normalize_tuned_identity(existing)
+                keys = self._normalize_fp8_columns(identity[self.keys].copy())
+                keep = ~keys.apply(tuple, axis=1).isin(new_keys)
+                if "_tag" in existing:
+                    keep |= existing["_tag"].fillna("").ne("")
+                merged = pd.concat([winners, existing[keep]], ignore_index=True)
+                # Keep new untagged rows first for serving when tags share a key.
+                identity = self._normalize_tuned_identity(merged)
+                keys = self._normalize_fp8_columns(identity[self.keys].copy())
+                merged = merged.loc[keys.sort_values(self.keys, kind="stable").index]
+            _write_csv_atomic(merged, output_file, index=False)
+        print(f"{output_file} has been updated with {len(winners)} entries!")
+
     def e2e_tune(self, args):
         """
         Choosing best kernels based on (stage1_us + stage2_us) or (single_stage_us)
@@ -7327,9 +7386,11 @@ class FmoeTuner(TunerCommon):
         if os.path.isfile(output_file) and os.path.getsize(output_file) == 0:
             # Serving reads every existing file, including an empty output
             # when all requested buckets are already owned by an overlay.
-            _write_csv_atomic(
-                pd.DataFrame(columns=self.columns), output_file, index=False
-            )
+            with _e2e_output_lock(output_file):
+                if os.path.getsize(output_file) == 0:
+                    _write_csv_atomic(
+                        pd.DataFrame(columns=self.columns), output_file, index=False
+                    )
         physical = self._normalize_tuned_identity(self.untunedf).assign(
             token=_gfx942_token_counts(self.untunedf["token"])
         )
@@ -7395,6 +7456,7 @@ class FmoeTuner(TunerCommon):
             print("No eligible gfx942 FlyDSL shapes to tune.")
             return
 
+        snapshot = _read_e2e_output(output_file, self.keys)
         results_base = self._gfx942_e2e_baselines(
             args, shapes.loc[list(problems)], config_files
         )
@@ -7579,52 +7641,9 @@ class FmoeTuner(TunerCommon):
             )
 
         if tune_results:
-            new_tunedf = pd.DataFrame(tune_results, columns=self.columns)
-            new_tunedf["_tag"] = ""
-            # Merge with existing tuned file: keep existing rows that are not
-            # being updated, so repeated runs don't lose entries for shapes
-            # where the new kernel doesn't beat the baseline.
-            key_cols = []
-            existing_df = _read_e2e_output(output_file, self.keys)
-            if not existing_df.empty:
-                identity = self._normalize_tuned_identity(existing_df)
-                # Build key for dedup: use the untuned input columns
-                key_cols = [
-                    c
-                    for c in self.keys
-                    if c in new_tunedf.columns and c in identity.columns
-                ]
-                if key_cols:
-                    # Remove from existing any rows that will be replaced by new results
-                    new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
-                    # Compare legacy fp8 spellings without rewriting unrelated rows.
-                    existing_keys = self._normalize_fp8_columns(
-                        identity[key_cols].copy()
-                    )
-                    keep_mask = ~existing_keys.apply(tuple, axis=1).isin(new_keys)
-                    if "_tag" in existing_df:
-                        keep_mask |= existing_df["_tag"].fillna("").ne("")
-                    merged_df = pd.concat(
-                        [new_tunedf, existing_df[keep_mask]], ignore_index=True
-                    )
-                else:
-                    merged_df = new_tunedf
-            else:
-                merged_df = new_tunedf
-            # Sort by key columns before writing
-            sort_cols = (
-                [c for c in key_cols if c in merged_df.columns] if key_cols else []
+            self._save_e2e_winners(
+                output_file, pd.DataFrame(tune_results, columns=self.columns), snapshot
             )
-            if sort_cols:
-                # The default reader keeps the first row when tagged variants
-                # share a winner's key. Keep new untagged winners first.
-                identity = self._normalize_tuned_identity(merged_df)
-                keys = self._normalize_fp8_columns(identity[sort_cols].copy())
-                merged_df = merged_df.loc[
-                    keys.sort_values(sort_cols, kind="stable").index
-                ]
-            _write_csv_atomic(merged_df, output_file, index=False)
-            print(f"{output_file} has been updated with {len(tune_results)} entries!")
         elif not attempted:
             print("No eligible gfx942 FlyDSL configs for the requested shapes.")
         elif not valid_timings:
