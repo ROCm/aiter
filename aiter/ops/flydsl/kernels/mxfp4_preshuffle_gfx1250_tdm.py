@@ -264,6 +264,7 @@ def build_gemm_a8w4_tdm_task(
     mma_prio=0,
     out_preshuffled=None,
     inline_task=False,
+    ep_store_cache_policy=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -3037,7 +3038,7 @@ def build_gemm_a8w4_tdm_task(
                         ),
                         global_byte_offset=_gboff,
                     )
-                    tensor_store_gather(desc)
+                    tensor_store_gather(desc, cache_policy=ep_store_cache_policy)
 
                 # Let every wave issue its own groups directly. This avoids
                 # cloning every descriptor behind a wave-selection branch.
@@ -3215,6 +3216,9 @@ def launch_gemm_a8w4_tdm(
     arg_shared_sa: fx.Pointer = _NULL_SHARED_PTR,
     arg_shared_sb: fx.Pointer = _NULL_SHARED_PTR,
     shared_rows: fx.Int32 = 0,
+    gemm2_combine_sync: Constexpr[tuple] = (),
+    arg_sync_state: fx.Pointer = _NULL_SHARED_PTR,
+    arg_sync_phase: fx.Pointer = _NULL_SHARED_PTR,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3303,6 +3307,7 @@ def launch_gemm_a8w4_tdm(
         k_waves=k_waves,
         lds_base=shared_lds,
         inline_task=bool(shared_down),
+        ep_store_cache_policy=(3 << 3) if gemm2_combine_sync else 0,
         expert_tile_m=expert_tile_m,
         direct_expert_map=direct_expert_map,
         packed_expert_map=packed_expert_map,
@@ -3341,6 +3346,15 @@ def launch_gemm_a8w4_tdm(
         assert block == shared_block
         _kname += f"_{shared_name}"
 
+    if const_expr(gemm2_combine_sync):
+        from .mega_moe_gfx1250 import combine as combine_ops
+
+        if not enable_ep_scatter or not persistent_workers or cluster_m != 1:
+            raise ValueError(
+                "gemm2_combine_sync requires persistent EP scatter, cluster_m=1"
+            )
+        _kname += "_combine_sync"
+
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     def kernel(
         arg_c: fx.Pointer,
@@ -3367,6 +3381,8 @@ def launch_gemm_a8w4_tdm(
         shared_m: fx.Int32,
         shared_n: fx.Int32,
         shared_k: fx.Int32,
+        arg_sync_state: fx.Pointer,
+        arg_sync_phase: fx.Pointer,
     ):
         if const_expr(shared_down):
             arena = fx.SharedAllocator(static=False)
@@ -3433,20 +3449,40 @@ def launch_gemm_a8w4_tdm(
                     tdm_ops.tensor_wait(0)
             if const_expr(layout["defer_c_wait"]):
                 tdm_ops.tensor_wait(0)
+            if const_expr(gemm2_combine_sync):
+                combine_ops.combine_sync(
+                    fx.Int64(fx.ptrtoint(arg_sync_state)),
+                    persistent_workers,
+                    fx.Int64(ep_arena_handle),
+                    fx.Int64(fx.ptrtoint(arg_sync_phase)),
+                    gemm2_combine_sync[0],
+                    ep_world_size,
+                    gemm2_combine_sync[1],
+                    tasks % persistent_workers,
+                    block,
+                )
             if const_expr(shared_down):
                 # Routed output may outlive its task when waits are deferred.
                 # The waits above drain it; every wave must rendezvous before
                 # the FP8 task reuses the same arena with a different layout.
-                workgroup_barrier()
                 shared_tasks = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                 # Start shared work at the first worker with fewer routed tiles.
                 shared_offset = tasks % persistent_workers
                 shared_worker = (
                     fx.block_idx.x + persistent_workers - shared_offset
                 ) % persistent_workers
-                for shared_task_id in range(
-                    shared_worker, shared_tasks, persistent_workers
-                ):
+                shared_stride = persistent_workers
+                if const_expr(gemm2_combine_sync and persistent_workers > 1):
+                    # One light worker joins routed arrivals and handles peers.
+                    # Other workers start local FP8 work as soon as their own
+                    # routed stores finish. Kernel completion joins both paths.
+                    shared_worker = (shared_worker == 0).select(
+                        shared_tasks, shared_worker - 1
+                    )
+                    shared_stride = persistent_workers - 1
+                elif const_expr(not gemm2_combine_sync):
+                    workgroup_barrier()
+                for shared_task_id in range(shared_worker, shared_tasks, shared_stride):
                     shared_task(
                         arg_shared_out,
                         arg_shared_a,
@@ -3552,6 +3588,8 @@ def launch_gemm_a8w4_tdm(
             shared_rows if shared_down else fx.Int32(0),
             fx.Int32(sn if shared_down else 0),
             fx.Int32(sk if shared_down else 0),
+            arg_sync_state if gemm2_combine_sync else arg_c,
+            arg_sync_phase if gemm2_combine_sync else arg_c,
         )
         if persistent_workers or shared_down
         else kargs + (0, 0, 0) + ((expert_map_ptr,) if direct_expert_map else (0,))

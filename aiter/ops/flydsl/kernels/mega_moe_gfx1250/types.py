@@ -69,6 +69,17 @@ def _from_gpu_ptr(pointer: int, shape, dtype: torch.dtype) -> torch.Tensor:
     return torch.as_tensor(view, device=f"cuda:{device}")
 
 
+@dataclass(slots=True)
+class Stage2SyncContext:
+    """Local grid arrivals and the existing cross-rank combine generation."""
+
+    rank: int
+    barrier_offset: int
+    arrivals: torch.Tensor
+    phase: torch.Tensor
+    consumed: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class Stage2ScatterContext:
     """Resources used by the GEMM2 P2P scatter epilogue.
@@ -116,6 +127,7 @@ class Stage2ScatterContext:
     stage1_gemm1: object = None
     # Prepared local FP8 shared FFNs: gate/up in S1F, down beside GEMM2.
     shared_experts: object = None
+    gemm2_combine_sync: Stage2SyncContext | None = None
 
     def __post_init__(self):
         if self.combine_quant_bits not in (0, 8, 4):

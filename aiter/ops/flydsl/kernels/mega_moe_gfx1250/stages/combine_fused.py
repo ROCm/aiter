@@ -11,6 +11,7 @@ from ..combine import (
     CHUNK_ELEMS as _COMBINE_CHUNK_ELEMS,
 )
 from ..combine import (
+    COMBINE_ARRIVAL_WORDS,
     COMBINE_LDS_BUDGET,
     _make_combine_direct_reduce,
     _make_combine_fused_reduce,
@@ -20,7 +21,7 @@ from ..combine import (
 )
 from ..config import _WAVE_SIZE
 from ..recipe import _COMBINE_WIRE_QUANT, MegaMoEConfig
-from ..types import Stage2ScatterContext, _from_gpu_ptr
+from ..types import Stage2ScatterContext, Stage2SyncContext, _from_gpu_ptr
 from .base import (
     BatchLayout,
     Routing,
@@ -139,8 +140,13 @@ class _FusedScatterCombine:
     def build(self, res: _EpResources) -> None:
         self.res = res
         config = self.config
-        self._cross_device_flag = torch.ones(
-            1, dtype=torch.int64, device=res.total_recv.device
+        self._gemm2_sync = Stage2SyncContext(
+            rank=config.rank,
+            barrier_offset=res.arena.offset("cross_device_barrier"),
+            arrivals=torch.zeros(
+                COMBINE_ARRIVAL_WORDS, dtype=torch.int32, device=res.total_recv.device
+            ),
+            phase=torch.ones(1, dtype=torch.int64, device=res.total_recv.device),
         )
         self._reduces = {}
         if self._post_norm:
@@ -188,6 +194,7 @@ class _FusedScatterCombine:
 
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         config, arena = self.config, self.res.arena
+        self._gemm2_sync.consumed = False
         grouped = batch.layout is BatchLayout.EXPERT_GROUPED
         scatter = Stage2ScatterContext(
             arena_handle=arena.handle,
@@ -199,6 +206,7 @@ class _FusedScatterCombine:
             **(batch.grouping.scatter_fields() if grouped else {}),
             combine_quant_bits=quant_bits,
             post_norm_combine=self._post_norm,
+            gemm2_combine_sync=self._gemm2_sync,
         )
         return _ComputeTarget(
             scatter=scatter, dispatch_context=scatter if grouped else None
@@ -251,15 +259,16 @@ class _FusedScatterCombine:
                     f"{tuple(shared_add.shape)} {shared_add.dtype}"
                 )
         stream = fx.Stream(torch.cuda.current_stream())
-        # 1-block cross-device barrier, then the barrier-free reduce on the
-        # same stream; the kernel boundary gives the reduce its visibility.
-        _run_compiled(
-            self._sync,
-            res.arena.handle,
-            self._cross_device_flag.data_ptr(),
-            self.config.rank,
-            stream,
-        )
+        # Persistent GEMM2 synchronizes peers itself. Other compute paths need
+        # the separate sync kernel; either boundary orders the following reduce.
+        if not self._gemm2_sync.consumed:
+            _run_compiled(
+                self._sync,
+                res.arena.handle,
+                self._gemm2_sync.phase.data_ptr(),
+                self.config.rank,
+                stream,
+            )
         shared_ptr = 0 if shared_add is None else shared_add.data_ptr()
         if post_norm is not None:
             self._normalize_slots(routing.token_count, quant_bits, post_norm)
