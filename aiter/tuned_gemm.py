@@ -498,18 +498,10 @@ def _gemm_a16w16(
     bpreshuffle = False
     if hasattr(B, "is_shuffled") and B.is_shuffled is True:
         bpreshuffle = True
-    if A.dim() >= 3:
-        try:
-            inp_view = A.view(-1, A.size(-1))
-            batched = True
-        except RuntimeError:
-            if not bpreshuffle and out is None:
-                return F.linear(A, B, bias)
-            inp_view = A.reshape(-1, A.size(-1))
-            batched = True
-    else:
-        inp_view = A
-        batched = False
+    batched = A.dim() >= 3
+    # flatten shares storage when the batch strides allow it. A batch gap
+    # needs a packed input but still uses the requested accumulator dtype.
+    inp_view = A.flatten(0, -2) if batched else A
     m, k = inp_view.shape
     n = B.shape[0]
     use_bias = bias is not None

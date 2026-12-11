@@ -212,3 +212,15 @@ def test_asm_keeps_shuffled_weight_bytes_in_order(monkeypatch):
     result = gemm.tgemm.mm(x, stepped, otype=torch.float32)
     assert calls == [True] and torch.equal(result, x.float() @ w.float().T)
     assert torch.all(storage[:, 1::2] == -17)
+
+
+@pytest.mark.parametrize("use_out", [False, True])
+def test_gapped_activation_preserves_fp32_accumulator(use_out):
+    # 257 is exact in FP32. Rounding the GEMM to BF16 first gives 256.
+    storage = torch.ones((2, 3, 2), dtype=torch.bfloat16)
+    x = storage[:, :2]
+    w = torch.tensor([[256, 1]], dtype=x.dtype)
+    expected = torch.full((2, 2, 1), 257.0)
+    out = torch.empty_like(expected) if use_out else None
+    actual = gemm.tgemm.mm(x, w, otype=torch.float32, out=out)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
