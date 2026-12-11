@@ -3,19 +3,16 @@
 
 """gfx1250 grouped (MoE) mxfp8_32 GEMM: FP8 activations x FP8 weights.
 
-===========  ===========================  ================================
-operand      shape                        notes
-===========  ===========================  ================================
-``XQ``       ``[M, K]`` fp8               rows of an expert are contiguous
-``WQ``       ``[E, N, K]`` fp8            16x16 preshuffled for each expert
-``x_scale``  ``[M, K//32]`` e8m0          row-major, or the M16K4 layout
-                                          ``[M//16, K//128, 16, 4]`` of the
-                                          MoE quant kernels
-``w_scale``  ``[E, N, K//32]`` e8m0       n32k4 shuffled for each expert, or
-             ``[E, N//32, K//32]``        row-major 32x32 blocks
-``Out``      ``[M, N]`` bf16/fp16         or fp8 with a row-major
-                                          ``[M, N//32]`` e8m0 scale
-===========  ===========================  ================================
+Operands:
+
+- ``XQ``: ``[M, K]`` fp8. The rows of an expert are contiguous.
+- ``WQ``: ``[E, N, K]`` fp8, 16x16 preshuffled for each expert.
+- ``x_scale``: ``[M, K//32]`` e8m0, row-major, or the M16K4 layout
+  ``[M//16, K//128, 16, 4]`` of the MoE quant kernels.
+- ``w_scale``: ``[E, N, K//32]`` e8m0, n32k4 shuffled for each expert, or
+  ``[E, N//32, K//32]`` row-major 32x32 blocks.
+- ``Out``: ``[M, N]`` bf16/fp16, or fp8 with a row-major ``[M, N//32]`` e8m0
+  scale.
 """
 
 from __future__ import annotations
