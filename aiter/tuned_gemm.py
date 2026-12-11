@@ -291,38 +291,83 @@ def get_GEMM_A16W16_tuned_config(
     return None
 
 
-# FlyDSL HGEMM kernels that read a preshuffled B on gfx950, by the largest M each
-# serves (None: any M), tried in order. The skinny (psk) kernels only run
-# M <= block_m and are the fastest there; the full-tile (pft) kernel runs any M.
-# Served for N % 64 == 0 and K % 64 == 0. Only the fallback for a missing asm
-# kernel uses these.
+# FlyDSL HGEMM kernels that read a preshuffled B on gfx950, in order of
+# preference; the first one whose own validator accepts (M, N, K) is used.
+# The skinny (psk) kernels run M <= block_m and K % 256 == 0 and are the fastest
+# there. The full-tile (pft) kernels run any M but need stages - 1 K tiles: the
+# 4-stage one K >= 192, the 2-stage one K >= 64, so together they serve every
+# K % 64 == 0. Only the fallback for a missing asm kernel uses these.
 _FLYDSL_BPRESHUFFLE_FALLBACK = (
-    (
-        8,
-        "flydsl_hgemm_abf16_wbf16_bf16_t8x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
-    ),
-    (
-        16,
-        "flydsl_hgemm_abf16_wbf16_bf16_t16x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
-    ),
-    (
-        32,
-        "flydsl_hgemm_abf16_wbf16_bf16_t32x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
-    ),
-    (
-        None,
-        "flydsl_hgemm_abf16_wbf16_bf16_t128x128x64x4_ks1_w4x4x1_bias0_ktail0_gm0_pft_gfx950",
-    ),
+    "flydsl_hgemm_abf16_wbf16_bf16_t8x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
+    "flydsl_hgemm_abf16_wbf16_bf16_t16x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
+    "flydsl_hgemm_abf16_wbf16_bf16_t32x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
+    "flydsl_hgemm_abf16_wbf16_bf16_t128x128x64x4_ks1_w4x4x1_bias0_ktail0_gm0_pft_gfx950",
+    "flydsl_hgemm_abf16_wbf16_bf16_t128x128x64x2_ks1_w4x4x1_bias0_ktail0_gm0_pft_gfx950",
 )
 
 
+def _flydsl_bpreshuffle_kernel_fits(
+    kernels, params: dict, M: int, N: int, K: int, bias: bool
+) -> bool:
+    """Whether a parsed preshuffled-B FlyDSL kernel runs (M, N, K), asked of the
+    same validator its launch asserts with."""
+    if params["policy"] == kernels.SKINNY_POLICY:
+        from aiter.ops.flydsl.kernels.gemm_a16w16_skinny_gfx950 import (
+            skinny_config_error,
+        )
+
+        return (
+            1 <= M <= params["block_m"]
+            and skinny_config_error(
+                N,
+                K,
+                params["block_m"],
+                params["block_n"],
+                params["block_k"],
+                params["stages"],
+                params["k_waves"],
+            )
+            is None
+        )
+    from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import (
+        GEMM_A16W16_DTYPE_BF16,
+        make_gemm_a16w16_param_and_validate,
+    )
+
+    validation_config = {
+        name: params[name]
+        for name in (
+            "block_m",
+            "block_n",
+            "block_k",
+            "stages",
+            "split_k",
+            "m_waves",
+            "n_waves",
+            "k_waves",
+            "group_m",
+            "use_half_tile_interleaved",
+        )
+    }
+    validation_config.update(
+        in_dtype_id=GEMM_A16W16_DTYPE_BF16,
+        out_dtype_id=GEMM_A16W16_DTYPE_BF16,
+        a_is_transposed=False,
+        b_is_transposed=True,
+        has_bias=bool(bias),
+        bpreshuffle=True,
+    )
+    return make_gemm_a16w16_param_and_validate(M, N, K, validation_config) is not None
+
+
 def _flydsl_bpreshuffle_fallback_kernel(
-    M: int, N: int, K: int, gfx: str, dtype: str, otype: str
+    M: int, N: int, K: int, gfx: str, dtype: str, otype: str, bias: bool
 ) -> str | None:
     """A FlyDSL kernel for a bf16 GEMM with a preshuffled B, or None.
 
     Serves gfx950 bf16 -> bf16 with N % 64 == 0 and K % 64 == 0 (the kernels'
-    block_k, no K tail). None as well when FlyDSL is not importable.
+    block_k, no K tail): the first `_FLYDSL_BPRESHUFFLE_FALLBACK` entry whose
+    validator accepts the shape. None when none does or FlyDSL is not importable.
     """
     if gfx != "gfx950" or N % 64 != 0 or K % 64 != 0:
         return None
@@ -330,13 +375,14 @@ def _flydsl_bpreshuffle_fallback_kernel(
         return None
     try:
         kernels = _get_flydsl_gemm_kernels()
+        for name in _FLYDSL_BPRESHUFFLE_FALLBACK:
+            params = kernels.get_flydsl_hgemm_kernel_params(name)
+            if params is not None and _flydsl_bpreshuffle_kernel_fits(
+                kernels, params, M, N, K, bias
+            ):
+                return name
     except ImportError:
         return None
-    for max_m, name in _FLYDSL_BPRESHUFFLE_FALLBACK:
-        if (max_m is None or M <= max_m) and kernels.get_flydsl_hgemm_kernel_params(
-            name
-        ) is not None:
-            return name
     return None
 
 
@@ -395,7 +441,7 @@ def get_GEMM_A16W16_config(
                     # raise -- under CUDA-graph capture that takes the server down.
                     # A preshuffled B cannot go to torch, so fall back to FlyDSL.
                     fly_name = _flydsl_bpreshuffle_fallback_kernel(
-                        M, N, K, gfx, dtype, otype
+                        M, N, K, gfx, dtype, otype, bias
                     )
                     assert fly_name is not None, (
                         f"no solution for {M=} {N=} {K=} {dtype=} {otype=} {bias=}, "

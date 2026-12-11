@@ -82,7 +82,19 @@ class TestBpreshuffleAsmMissFallsBackToFlydsl(unittest.TestCase):
 
     N, K = 2048, 1536
 
-    def _config(self, M, has_kernel, gfx="gfx950", otype=BF16, bias=False):
+    def setUp(self):
+        # The fallback asks each FlyDSL kernel's own validator; the full-tile one
+        # reads the device arch for its LDS capacity, so pin it to gfx950 here.
+        try:
+            from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950
+        except ImportError:
+            self.skipTest("FlyDSL is not importable")
+        p = mock.patch.object(gemm_a16w16_gfx950, "get_rocm_arch", lambda: "gfx950")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _config(self, M, has_kernel, gfx="gfx950", otype=BF16, bias=False, K=None):
+        K = self.K if K is None else K
         calls = []
 
         def fake_has_kernel(n, bpreshuffle, add_bias):
@@ -99,10 +111,15 @@ class TestBpreshuffleAsmMissFallsBackToFlydsl(unittest.TestCase):
         tuned.get_GEMM_A16W16_config.cache_clear()
         self.addCleanup(tuned.get_GEMM_A16W16_config.cache_clear)
         config = tuned.get_GEMM_A16W16_config(
-            M, self.N, self.K, bias, BF16, otype, False, True, gfx, 256
+            M, self.N, K, bias, BF16, otype, False, True, gfx, 256
         )
         self.assertEqual(calls, [(self.N, True, bias)])
         return config
+
+    def _assert_flydsl(self, config, tile, policy):
+        self.assertEqual(config["libtype"], "flydsl")
+        self.assertIn(f"_{tile}_", config["kernelName"])
+        self.assertIn(f"_{policy}_", config["kernelName"])
 
     def test_asm_kernel_present_keeps_asm(self):
         config = self._config(32, has_kernel=1)
@@ -122,15 +139,31 @@ class TestBpreshuffleAsmMissFallsBackToFlydsl(unittest.TestCase):
         for M, tile in tiles.items():
             with self.subTest(M=M):
                 config = self._config(M, has_kernel=0)
-                self.assertEqual(config["libtype"], "flydsl")
-                self.assertIn(f"_{tile}_", config["kernelName"])
-                self.assertIn("_psk_" if M <= 32 else "_pft_", config["kernelName"])
-                # every fallback name parses in the FlyDSL catalog
-                self.assertIsNotNone(
-                    tuned._get_flydsl_gemm_kernels().get_flydsl_hgemm_kernel_params(
-                        config["kernelName"]
-                    )
-                )
+                self._assert_flydsl(config, tile, "psk" if M <= 32 else "pft")
+
+    def test_every_fallback_name_parses(self):
+        kernels = tuned._get_flydsl_gemm_kernels()
+        for name in tuned._FLYDSL_BPRESHUFFLE_FALLBACK:
+            with self.subTest(name=name):
+                self.assertIsNotNone(kernels.get_flydsl_hgemm_kernel_params(name))
+
+    def test_asm_miss_checks_k_against_each_kernel(self):
+        # psk needs K % 256 == 0; the 4-stage pft needs K >= 3 * 64 and the
+        # 2-stage pft K >= 64, so every K % 64 == 0 still finds a kernel.
+        cases = {
+            (8, 320): ("t128x128x64x4", "pft"),
+            (32, 320): ("t128x128x64x4", "pft"),
+            (8, 512): ("t8x16x64x3", "psk"),
+            (8, 128): ("t128x128x64x2", "pft"),
+            (33, 128): ("t128x128x64x2", "pft"),
+            (256, 64): ("t128x128x64x2", "pft"),
+            (33, 192): ("t128x128x64x4", "pft"),
+        }
+        for (M, K), (tile, policy) in cases.items():
+            for bias in (False, True):
+                with self.subTest(M=M, K=K, bias=bias):
+                    config = self._config(M, has_kernel=0, K=K, bias=bias)
+                    self._assert_flydsl(config, tile, policy)
 
     def test_asm_miss_without_flydsl_route_raises(self):
         # fp32 output, another arch, or no FlyDSL: nothing can take a
