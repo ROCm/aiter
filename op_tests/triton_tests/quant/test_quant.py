@@ -170,3 +170,15 @@ def test_dynamic_per_token_quant(M: int, N: int, dtype_in, dtype_quant):
         atol=1e-01,
         rtol=1e-01,
     )
+
+
+@pytest.mark.parametrize("dtype_quant", [torch.int8, get_fp8_e4m3_dtype()])
+def test_dynamic_per_tensor_first_row_tail_max(dtype_quant):
+    x = torch.zeros((3, 257), dtype=torch.bfloat16, device="cuda")
+    x[0, -1] = 1
+    out = torch.empty_like(x, dtype=dtype_quant)
+    scale = torch.zeros(1, device=x.device, dtype=torch.float32)
+    dynamic_per_tensor_quant_fp8_i8(out, x, scale)
+    expected, expected_scale = torch_dynamic_per_tensor_quant_fp8_i8(x, dtype_quant)
+    assert torch.equal(scale, expected_scale)
+    assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
