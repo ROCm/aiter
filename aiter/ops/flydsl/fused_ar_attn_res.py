@@ -13,7 +13,7 @@
 # Each token row is split over NWG workgroups. The epilogue comes from attlas runs on a one-GPU proxy of this op:
 # the candidates' Gram matrix on the matrix core in the first pass (mean(mix^2) = w^T G w, no second pass), the
 # partials of a row exchanged as epoch-tagged words instead of through a grid barrier, workgroups placed by XCD.
-# AllReduceAttnRes runs it up to FUSED_MAX_TOKENS tokens and the all-reduce + attn_res_gate above that.
+# AllReduceAttnRes runs it up to FUSED_MAX_TOKENS tokens and returns None above that.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -52,7 +52,6 @@ from aiter.ops.flydsl.kernels.comm.transport import (
     atom_f32_to_bf16,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64
-from aiter.ops.triton.fusions.attn_res import attn_res_gate
 
 ATOM_ELEMS = 8
 ATOM_I32 = ATOM_ELEMS // 2
@@ -1086,14 +1085,15 @@ class AllReduceAttnRes:
     """The decode all-reduce of a TP group followed by the attention-residual read, as one call.
 
     ``__call__(inp, residual, bank, nvb, cw, ow)`` takes this rank's partial ``inp`` [M, H] bf16, the running
-    residual [M, H] bf16, the blocks ``bank`` [M, NB, H] bf16 (rows ``0..nvb`` valid; pass exactly the nvb
-    valid rows, packed, to keep the unfused path fast), and the fp32 [H] score
+    residual [M, H] bf16, the blocks ``bank`` [M, NB, H] bf16 (rows ``0..nvb`` valid), and the fp32 [H] score
     weight ``cw`` (score projection times score-norm weight) and output-norm weight ``ow``. It returns
     ``(out, prefix)``: the normed read and the new residual ``residual + all_reduce(inp)``.
 
-    Up to ``FUSED_MAX_TOKENS`` tokens (and H % 512 == 0, 1 <= nvb <= 8) it runs the fused kernel, which keeps the
-    sum in registers; above that, ``all_reduce(inp)`` and ``attn_res_gate``. The first fused call at a new M sets up
-    that M's IPC inbox, a collective: every rank must make it, outside graph capture (a warm-up pass does).
+    It runs the fused kernel, which keeps the sum in registers, up to ``FUSED_MAX_TOKENS`` tokens (and
+    H % 512 == 0, 1 <= nvb <= 8, gfx950); elsewhere it returns None and the caller runs its own all-reduce and
+    read, which is faster there than any all-reduce + read this class could run. ``fuses()`` gives the same answer
+    without a call. The first fused call at a new M sets up that M's IPC inbox, a collective: every rank must make
+    it, outside graph capture (a warm-up pass does).
     """
 
     def __init__(
@@ -1104,7 +1104,6 @@ class AllReduceAttnRes:
         rank,
         world_size,
         hidden,
-        all_reduce,
         inbox_memory="uncached",
         link=None,
         max_fused_tokens=FUSED_MAX_TOKENS,
@@ -1115,7 +1114,7 @@ class AllReduceAttnRes:
             int(rank),
             int(world_size),
         )
-        self.hidden, self.all_reduce = int(hidden), all_reduce
+        self.hidden = int(hidden)
         self.inbox_memory, self.link = inbox_memory, link
         if not 0 <= int(max_fused_tokens) <= FUSED_MAX_TOKENS:
             # a row's workgroups wait on each other, so the grid (8 per token) must stay small enough to be resident
@@ -1139,18 +1138,9 @@ class AllReduceAttnRes:
     def __call__(self, inp, residual, bank, nvb, cw, ow, score_eps=1e-6, out_eps=1e-6):
         m = inp.shape[0]
         if not self.fuses(m, nvb):
-            # attn_res_gate reads packed candidate rows: a strided [:, :nvb] view of a larger buffer costs it about
-            # 5 us at M = 32 (H 7168), so the caller's nvb valid blocks are passed as they are when they fit
-            blocks = bank if bank.shape[1] == nvb else bank[:, :nvb]
-            return attn_res_gate(
-                residual,
-                blocks,
-                cw,
-                score_eps,
-                add_hidden=self.all_reduce(inp),
-                output_rms_weight=ow,
-                output_rms_eps=out_eps,
-            )
+            # all-reduce + attn_res_gate here measured 2.7-6.6 us slower than SGLang's custom all-reduce +
+            # attn_res_hip at M 9-64 (PR #7157 review), so the caller keeps its own path
+            return None
         self._check(inp, residual, bank, nvb, cw, ow)
         if (rows := self._rows.get(m)) is None:
             if torch.cuda.is_current_stream_capturing():

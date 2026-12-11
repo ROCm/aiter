@@ -3939,10 +3939,7 @@ class CustomAllreduce:
                 rank=self.rank,
                 world_size=self.world_size,
                 hidden=hidden,
-                all_reduce=self.custom_all_reduce,
             )
-        if not op.fuses(int(inp.shape[0]), int(nvb)):
-            return None
         return op(inp, residual, bank, nvb, cw, ow, score_eps, out_eps)
 
     def should_fly_allreduce_rmsnorm(

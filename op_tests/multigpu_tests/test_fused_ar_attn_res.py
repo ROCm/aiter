@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: MIT
 """Correctness of AllReduceAttnRes (aiter/ops/flydsl/fused_ar_attn_res.py) on one node.
 
-Both branches: the fused kernel (M <= FUSED_MAX_TOKENS) and the all-reduce + attn_res_gate above it. Every
-call gets new inputs, so a kernel that reads a peer's data from an earlier call fails; the same holds for
-CUDA-graph replays. The reference reduces in fp32 over the ranks, rounds the sum and the prefix to bf16 as
-the op does, and runs the read in fp64. Fused calls: the prefix bit for bit, the read within 0.03 of the
-reference. Calls above FUSED_MAX_TOKENS: bit for bit what custom_all_reduce + attn_res_gate give when called
-directly; their own distance to the fp64 reference (up to about 0.04 here) is printed, not judged.
-The public entry point CustomAllreduce.fused_allreduce_attn_res is checked too: the fused result where the
-kernel takes the shapes, None where it does not.
+The fused kernel runs up to FUSED_MAX_TOKENS tokens; above that the op returns None and the caller keeps its own
+all-reduce + read, which the test checks too. Every call gets new inputs, so a kernel that reads a peer's data
+from an earlier call fails; the same holds for CUDA-graph replays. The reference reduces in fp32 over the ranks,
+rounds the sum and the prefix to bf16 as the op does, and runs the read in fp64. Fused calls: the prefix bit for
+bit, the read within 0.03 of the reference. The public entry point CustomAllreduce.fused_allreduce_attn_res is
+checked the same way.
 
     python op_tests/multigpu_tests/test_fused_ar_attn_res.py --tp 8
 """
@@ -24,7 +22,7 @@ NB = 9
 TOL = 3e-2
 CASES_M = (1, 3, 8, 9, 28, 32)
 CASES_NVB = (1, 5, 8)
-GRAPH_M = (8, 32)
+GRAPH_M = (8,)
 FACADE_M = (1, 8, 9)
 
 
@@ -56,7 +54,6 @@ def _worker(rank, world, init_method):
         rank=rank,
         world_size=world,
         hidden=H,
-        all_reduce=ca.custom_all_reduce,
     )
     gen = torch.Generator().manual_seed(1000 + rank)
 
@@ -74,26 +71,15 @@ def _worker(rank, world, init_method):
         dist.all_reduce(parts, op=dist.ReduceOp.SUM, group=group)
         return parts.to(dev)
 
-    from aiter.ops.triton.fusions.attn_res import attn_res_gate
-
     def check(tag, got, parts_sum, inp, residual, bank, nvb):
+        if not op.fuses(inp.shape[0], nvb):
+            return (tag + " returns None", 0.0, True, got is None)
+        if got is None:
+            return (tag + " returned None", float("nan"), False, False)
         ref_out, ref_prefix = _reference(parts_sum, residual, bank, nvb, cw, ow)
         e_out = (got[0].double() - ref_out).abs().max().item()
         exact = torch.equal(got[1], ref_prefix)
-        if op.fuses(inp.shape[0], nvb):
-            return (tag, e_out, exact, e_out <= TOL and exact)
-        direct = attn_res_gate(
-            residual,
-            bank[:, :nvb],
-            cw,
-            1e-6,
-            add_hidden=ca.custom_all_reduce(inp),
-            output_rms_weight=ow,
-            output_rms_eps=1e-6,
-        )
-        same = torch.equal(got[0], direct[0]) and torch.equal(got[1], direct[1])
-        tag += " (vs direct call: " + ("bit-exact" if same else "DIFFERS") + ")"
-        return (tag, e_out, exact, same and exact)
+        return (tag, e_out, exact, e_out <= TOL and exact)
 
     rows = []
     for m in CASES_M:
@@ -101,7 +87,7 @@ def _worker(rank, world, init_method):
             inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
             residual = torch.empty_like(inp)
             bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
-            branch = "fused" if op.fuses(m, nvb) else "ar+gate"
+            branch = "fused" if op.fuses(m, nvb) else "not fused"
             for call in range(3):
                 s = fresh(m, inp, residual, bank)
                 got = op(inp, residual, bank, nvb, cw, ow)
@@ -128,12 +114,6 @@ def _worker(rank, world, init_method):
         got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
         torch.cuda.synchronize()
         tag = f"M={m} nvb={nvb} CustomAllreduce.fused_allreduce_attn_res"
-        if not op.fuses(m, nvb):
-            rows.append((tag + " returns None", 0.0, True, got is None))
-            continue
-        if got is None:
-            rows.append((tag + " returned None", float("nan"), False, False))
-            continue
         rows.append(check(tag, got, s, inp, residual, bank, nvb))
     for m in GRAPH_M:
         nvb = 8
@@ -150,7 +130,7 @@ def _worker(rank, world, init_method):
         with ca.capture(), torch.cuda.graph(graph, stream=stream):
             got = op(inp, residual, bank, nvb, cw, ow)
         torch.cuda.current_stream().wait_stream(stream)
-        branch = "fused" if op.fuses(m, nvb) else "ar+gate"
+        branch = "fused"
         for replay in range(3):
             s = fresh(m, inp, residual, bank)
             got[0].fill_(float("nan"))
