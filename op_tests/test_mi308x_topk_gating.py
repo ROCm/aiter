@@ -62,3 +62,9 @@ def test_mi308x_e384_top_six_dispatch(rows, with_bias):
     expected = scores.gather(1, choice)
     expected = 1.5 * expected / expected.sum(1, keepdim=True)
     torch.testing.assert_close(weights, expected, rtol=2e-5, atol=1e-6)
+
+
+if __name__ == "__main__":
+    import sys
+
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
