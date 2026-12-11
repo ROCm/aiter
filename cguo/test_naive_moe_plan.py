@@ -1,4 +1,4 @@
-"""Correctness of the naive MegaMoE dispatch plan (with its quant) and send
+"""Correctness of the naive MegaMoE dispatch plan (with its quant) and producer
 (naive_moe_plan) on one GPU.
 
     HIP_VISIBLE_DEVICES=0 python cguo/test_naive_moe_plan.py
@@ -8,22 +8,23 @@ the shared expert fused: 97 experts per rank, top-7) and the four plans run at
 once on four streams, each waiting for the others' counts (a missing one traps
 after max_iters polls instead of hanging). Against a torch reference of the
 layout in the module docstring, every rank's starts / psum, src_mask of its
-GEMM1 tiles, and its pieces: in (receiver, expert) order (or in step 4.4's:
-the shared expert first, (expert, receiver) interleaved), each inside one tile,
-and together every live route exactly once, at its rows. Every rank's x / x_scale
-must equal dynamic_per_group_scaled_quant's bit for bit (some groups all zero,
-some tiny, some huge). Every config runs with both orders. Three calls with
+GEMM1 tiles, and its pieces: the shared expert first, then (expert, receiver)
+interleaved, each inside one tile, and together every live route exactly once,
+at its rows. Every rank's x / x_scale must equal dynamic_per_group_scaled_quant's
+bit for bit (some groups all zero, some tiny, some huge). Three calls with
 different token counts (and some -1 ids) run back to back, so a count left in
 hist by the call before (either parity) would show.
 
-Send (after the plan of each call, from the plan's x / x_scale; with step 4.4's
-order one run of a piece at a time, as GEMM1's producer): on every rank, each
-row a source sent to it must hold the source token's fp4 / e8m0 row, and its
-row_map entry the route's comb TDM row on the source and its weight; every
-piece's tile flag for its source must hold the phase.
+The producer (after the plan of each call, from the plan's x / x_scale) runs as
+a kernel of its own here (send): four GEMM1s that wait for each other's rows do
+not fit on one GPU at once. On every rank, each row a source sent to it must
+hold the source token's fp4 / e8m0 row, and its row_map entry the route's comb
+TDM row on the source and its weight; every piece's tile flag for its source
+must hold the phase.
 """
 
 import argparse
+import functools
 import os
 import sys
 
@@ -32,17 +33,87 @@ import sys
 # queue run one after the other.
 os.environ.setdefault("GPU_MAX_HW_QUEUES", "8")
 
+import flydsl.compiler as flyc  # noqa: E402
+import flydsl.expr as fx  # noqa: E402
 import torch  # noqa: E402
 from aiter import dtypes  # noqa: E402
+from aiter.ops.flydsl.kernels.tensor_shim import (  # noqa: E402
+    _run_compiled,
+    current_stream_arg,
+    ptr_arg,
+)
 from aiter.ops.quant import dynamic_per_group_scaled_quant  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from naive_moe_p2p import arena_layout, comb_scatter, region  # noqa: E402
-from naive_moe_plan import hist_lanes, plan, plan_buffers, send  # noqa: E402
+from naive_moe_p2p import WAVE, arena_layout, comb_scatter, region  # noqa: E402
+from naive_moe_plan import (  # noqa: E402
+    hist_lanes,
+    plan,
+    plan_buffers,
+    producer,
+    producer_args,
+)
 
 HIDDEN, EPR, TOPK, WORLD = 5120, 97, 7, 4
 EXPERTS = WORLD * EPR
 MAX_ITERS = 1 << 22  # polls before a missing count traps
+SEND_WAVES = 512  # send's workgroups, a producer wave each: about a piece each at tpr 256
+
+
+@functools.cache
+def build_send(prod, name):
+    """GEMM1's producer (naive_moe_plan.Producer) alone: prod.blocks one-wave
+    workgroups, each one worker with a run of LDS, as in GEMM1."""
+
+    @flyc.kernel(name=name, known_block_size=[WAVE, 1, 1])
+    def kernel(
+        phase: fx.Pointer,
+        peers: fx.Pointer,
+        x: fx.Pointer,
+        x_scale: fx.Pointer,
+        topk_weights: fx.Pointer,
+        comb_row0: fx.Pointer,
+        send_list: fx.Pointer,
+        pieces: fx.Pointer,
+        n_pieces: fx.Pointer,
+        rank: fx.Int32,
+    ):
+        lds = fx.SharedAllocator(static=True).allocate(prod.wave_bytes)._ptr
+        prod.fn(lds, fx.Int32(0), fx.Int32(fx.block_idx.x), phase, peers, x, x_scale, topk_weights,
+                comb_row0, send_list, pieces, n_pieces, rank, workers=prod.blocks)  # fmt: skip
+
+    @flyc.jit
+    def launch(
+        phase: fx.Pointer,
+        peers: fx.Pointer,
+        x: fx.Pointer,
+        x_scale: fx.Pointer,
+        topk_weights: fx.Pointer,
+        comb_row0: fx.Pointer,
+        send_list: fx.Pointer,
+        pieces: fx.Pointer,
+        n_pieces: fx.Pointer,
+        rank: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        kernel(
+            phase, peers, x, x_scale, topk_weights, comb_row0, send_list, pieces, n_pieces, rank,
+        ).launch(grid=(prod.blocks, 1, 1), block=(WAVE, 1, 1), stream=stream)  # fmt: skip
+
+    return launch
+
+
+def send(peers, lay, phase, x, x_scale, topk_weights, out, cs, *, rank, max_tokens, tile_m):
+    """Rank `rank`'s producer over its plan `out`, as a kernel of its own."""
+    prod = producer(lay, cs, world=WORLD, max_tokens=max_tokens, hidden=HIDDEN, topk=TOPK,
+                    experts_per_rank=EPR, tile_m=tile_m, blocks=SEND_WAVES)  # fmt: skip
+    m_rows = dict(lay.regions)["row_map"] // 8
+    name = f"test_naive_moe_send_t{max_tokens}_m{tile_m}_r{m_rows}"
+    _run_compiled(
+        build_send(prod, name), ptr_arg(phase),
+        *producer_args(peers, phase, x, x_scale, topk_weights, out, cs, rank=rank),
+        current_stream_arg(),
+    )  # fmt: skip
 
 
 def reference(ids, align):
@@ -60,15 +131,14 @@ def reference(ids, align):
     return counts, start, total, padded
 
 
-def piece_key(g, s, shared_first, interleave):
-    """The order rank s's pieces on global experts g come in (build_plan's)."""
-    p, q = g // EPR, g % EPR
-    if shared_first:
-        q = (q + 1) % EPR
-    return q * WORLD + (p - s) % WORLD if interleave else p * EPR + q
+def piece_key(g, s):
+    """The order rank s's pieces on global experts g come in (build_plan's): the
+    last expert first, then (expert, receiver from s on)."""
+    p, q = g // EPR, (g % EPR + 1) % EPR
+    return q * WORLD + (p - s) % WORLD
 
 
-def check(s, out, ids, counts, start, total, padded, tile_m, shared_first, interleave, errors):
+def check(s, out, ids, counts, start, total, padded, tile_m, errors):
     e_flat = ids.flatten().cpu().long()
     before = counts[:s].sum(0)
     first = start + before
@@ -95,7 +165,7 @@ def check(s, out, ids, counts, start, total, padded, tile_m, shared_first, inter
     pcs = out.pieces[:n].cpu().long()
     send = out.send_list.cpu().long()
     live = int((e_flat >= 0).sum())
-    key = piece_key(pcs[:, 0], s, shared_first, interleave)
+    key = piece_key(pcs[:, 0], s)
     key = key * (1 << 32) + pcs[:, 1]  # an expert's pieces: by first row
     if n and not bool((key[1:] > key[:-1]).all()):
         errors.append(f"rank {s}: pieces out of order")
@@ -173,7 +243,7 @@ def check_quant(s, h, x, xs, errors):
         errors.append(f"rank {s}: x, {int((x[:n] != want).sum())} bytes differ")
 
 
-def run_case(max_tokens, tile_m, align, live, shared_first, interleave, seed, iters):
+def run_case(max_tokens, tile_m, align, live, seed, iters):
     torch.manual_seed(seed)
     dev = torch.device("cuda")
     m_rows = (WORLD * max_tokens * TOPK + EPR * align + align - 1) // align * align
@@ -189,7 +259,7 @@ def run_case(max_tokens, tile_m, align, live, shared_first, interleave, seed, it
                          tile_m=tile_m, m_rows=m_rows, device=dev) for _ in range(WORLD)]  # fmt: skip
     streams = [torch.cuda.Stream() for _ in range(WORLD)]
     kw = dict(max_tokens=max_tokens, experts_per_rank=EPR, align=align, tile_m=tile_m,
-              shared_first=shared_first, interleave=interleave, max_iters=MAX_ITERS)
+              max_iters=MAX_ITERS)
     xq = [(torch.empty(max_tokens, HIDDEN // 2, dtype=torch.uint8, device=dev),
            torch.empty(max_tokens, HIDDEN // 32, dtype=torch.uint8, device=dev))
           for _ in range(WORLD)]  # fmt: skip
@@ -224,8 +294,7 @@ def run_case(max_tokens, tile_m, align, live, shared_first, interleave, seed, it
         counts, start, total, padded = reference(ids, align)
         placed = []
         for s in range(WORLD):
-            placed.append(check(s, outs[s], ids[s], counts, start, total, padded, tile_m,
-                                shared_first, interleave, errors))  # fmt: skip
+            placed.append(check(s, outs[s], ids[s], counts, start, total, padded, tile_m, errors))
             check_quant(s, hs[s], *xq[s], errors)
         if errors:
             break
@@ -234,9 +303,8 @@ def run_case(max_tokens, tile_m, align, live, shared_first, interleave, seed, it
         for s in range(WORLD):
             streams[s].wait_stream(main)
             with torch.cuda.stream(streams[s]):
-                # step 4.4's order: one run in flight, as GEMM1's producer sends
                 send(peers, lay, phases[s], *xs[s], outs[s], cs, rank=s, max_tokens=max_tokens,
-                     experts_per_rank=EPR, tile_m=tile_m, slots=1 if shared_first else None)  # fmt: skip
+                     tile_m=tile_m)  # fmt: skip
         for s in range(WORLD):
             main.wait_stream(streams[s])
         torch.cuda.synchronize()
@@ -283,13 +351,10 @@ def main():
         (64, 16, 16, 1.0),
         (1024, 64, 64, 0.8),
     ]
-    # (shared_first, interleave): step 4.3's order, step 4.4's (shared expert first,
-    # pieces in the receivers' tile order)
-    cases = [c + o for c in cases for o in ((False, False), (True, True))]
     failed = 0
-    for i, (mt, tm, al, live, sf, il) in enumerate(cases):
-        errors, us = run_case(mt, tm, al, live, sf, il, seed=i, iters=args.iters)
-        tag = f"max_tokens={mt} tile_m={tm} align={al} live={live} shared_first={int(sf)} interleave={int(il)}"
+    for i, (mt, tm, al, live) in enumerate(cases):
+        errors, us = run_case(mt, tm, al, live, seed=i, iters=args.iters)
+        tag = f"max_tokens={mt} tile_m={tm} align={al} live={live}"
         if errors:
             failed += 1
             print(f"FAIL {tag}")

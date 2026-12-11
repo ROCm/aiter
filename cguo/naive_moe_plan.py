@@ -21,9 +21,9 @@ so a source knows where its rows land without asking. Outputs (this rank's):
     pieces         [n_pieces, 4] int32 (global expert, first row on its rank,
                    rows, offset in send_list): this rank's rows on each expert,
                    split at tile_m boundaries of the receiver's rows, so one piece
-                   feeds one GEMM1 tile; in (receiver, expert) order, or with
-                   interleave in (expert, receiver from this rank on) order; with
-                   shared_first a rank's last expert, the fused shared one, first
+                   feeds one GEMM1 tile; in the order the receivers' GEMM1s start
+                   their tiles: a rank's last expert, the fused shared one, first,
+                   then (expert, receiver from this rank on)
     src_mask       this rank's GEMM1 tiles (up to the last expert's padded end):
                    bit s set when source s has rows in the tile
     x / x_scale    the quantized tokens the producer sends
@@ -40,15 +40,13 @@ the previous layer, so the plan is also the layer barrier the dispatch barrier
 was.
 
 The producer (build_producer) then ships every piece, a wave per piece: TDM
-gather-loads of its rows of x and x_scale (8 token rows per load, the runs
-`slots` at a time), TDM gather-stores of them to its rows of the receiver's a /
-a_scale and a row_map entry per row (the route's comb TDM row here, its weight),
-all written through to system scope; once they are done, the phase into the
-receiver's flags[tile][this rank], relaxed (production's S1F producer, without
-its pipeline). GEMM1 waits on those flags per M tile. Step 4.4 runs it in
-GEMM1's first workgroups (producer: their waves that fit the tile's LDS, one
-run each); send runs it as a kernel of its own (step 4.3: every run of a piece
-in flight at once, the single-GPU test's).
+gather-loads of its rows of x and x_scale (8 token rows per load, one run at a
+time), TDM gather-stores of them to its rows of the receiver's a / a_scale and a
+row_map entry per row (the route's comb TDM row here, its weight), all written
+through to system scope; once they are done, the phase into the receiver's
+flags[tile][this rank], relaxed (production's S1F producer, without its
+pipeline). GEMM1 runs it in its first workgroups (producer: their waves that fit
+the tile's LDS) and waits on those flags per M tile.
 """
 
 import functools
@@ -96,7 +94,6 @@ TAG_MASK = -(1 << 16)  # a hist entry: phase tag << 16 | count
 QUANT_BLOCKS = 128  # the plan kernel's quant workgroups, at most (production's q128)
 MX_FP4 = MxDtypeInt.FP4_E2M1
 AMAX_FLOOR = 1e-10  # csrc/include/quant_amax_floor.h's kAmaxFloor: every group's amax seed
-SEND_WAVES = 512  # send workgroups (one wave each): about one piece each at tpr 256
 
 
 def store_relaxed_system(addr, val):
@@ -153,14 +150,13 @@ def _spin_tag(addr, tag, *, max_iters=0):
 
 
 @functools.cache
-def build_plan(world, max_tokens, topk, experts_per_rank, align, tile_m, hidden,
-               shared_first=False, interleave=False, max_iters=0):  # fmt: skip
+def build_plan(world, max_tokens, topk, experts_per_rank, align, tile_m, hidden, max_iters=0):
     """The plan kernel (module docstring): block 0 plans, blocks 1.. quantize.
-    shared_first: a rank's pieces on its last expert, the fused shared one, first
-    (its rows are all from this rank; GEMM1's last_first starts its tiles there).
-    interleave: pieces in (expert, receiver p - rank mod world) order, the order
-    every receiver's GEMM1 starts its tiles in, instead of (receiver, expert).
-    max_iters > 0 (tests): a poll traps after that many tries instead of hanging."""
+    Pieces: a rank's last expert, the fused shared one, first (its rows are all
+    from this rank; GEMM1's last_first starts its tiles there), then in (expert,
+    receiver p - rank mod world) order, the order every receiver's GEMM1 starts
+    its tiles in. max_iters > 0 (tests): a poll traps after that many tries
+    instead of hanging."""
     EPR, EXPERTS, ROUTES = experts_per_rank, world * experts_per_rank, max_tokens * topk
     LANES = hist_lanes(world, EPR)
     WAVES = LANES // WAVE
@@ -179,8 +175,7 @@ def build_plan(world, max_tokens, topk, experts_per_rank, align, tile_m, hidden,
         w2: fx.Array[fx.Int32, WAVES, 16]
 
     @flyc.kernel(
-        name=f"naive_moe_plan_w{world}_t{max_tokens}_k{topk}_e{EPR}_a{align}_m{tile_m}_q{QBLOCKS}"
-        + ("_sf" if shared_first else "") + ("_il" if interleave else ""),
+        name=f"naive_moe_plan_w{world}_t{max_tokens}_k{topk}_e{EPR}_a{align}_m{tile_m}_q{QBLOCKS}",
         known_block_size=[LANES, 1, 1],
     )
     def kernel(
@@ -323,33 +318,23 @@ def build_plan(world, max_tokens, topk, experts_per_rank, align, tile_m, hidden,
                     ptr_buf_tensor(src_mask)[j] = mask
 
             # 7. Pieces: this rank's rows [first, first + count) on g, split at
-            # tile_m; numbered in (receiver, expert) order, or in the order of
-            # shared_first / interleave: the counts go to LDS at that index, are
-            # scanned there and come back.
+            # tile_m; numbered in (shared expert first, expert, receiver) order:
+            # the counts go to LDS at that index, are scanned there and come back.
             n = (count > 0).select((first + count - 1) // tile_m - first // tile_m + 1, fx.Int32(0))
-            if const_expr(shared_first or interleave):
-                order = lds.order.ptr
-                p = g // EPR
-                q = g - p * EPR
-                if const_expr(shared_first):  # the last expert first
-                    q = q + 1
-                    q = (q == EPR).select(fx.Int32(0), q)
-                if const_expr(interleave):
-                    pr = p - rank
-                    pr = (pr < 0).select(pr + world, pr)
-                    key = q * world + pr
-                else:
-                    key = p * EPR + q
-                at_order = (tid < EXPERTS).select(key, tid)
-                order[at_order] = n
-                gpu.barrier()
-                n_at = order[tid]
-                pre, n_total = block_scan(n_at, lds.w2.ptr, lane, wave, waves=WAVES)
-                order[tid] = pre  # every lane read its count before block_scan's barrier
-                gpu.barrier()
-                piece0 = order[at_order]
-            else:
-                piece0, n_total = block_scan(n, lds.w2.ptr, lane, wave, waves=WAVES)
+            order = lds.order.ptr
+            p = g // EPR
+            q = g - p * EPR + 1  # the last expert first
+            q = (q == EPR).select(fx.Int32(0), q)
+            pr = p - rank
+            pr = (pr < 0).select(pr + world, pr)
+            at_order = (tid < EXPERTS).select(q * world + pr, tid)
+            order[at_order] = n
+            gpu.barrier()
+            n_at = order[tid]
+            pre, n_total = block_scan(n_at, lds.w2.ptr, lane, wave, waves=WAVES)
+            order[tid] = pre  # every lane read its count before block_scan's barrier
+            gpu.barrier()
+            piece0 = order[at_order]
             if tid == 0:
                 ptr_buf_tensor(n_pieces)[0] = n_total
             pcs = ptr_buf_tensor(pieces)
@@ -420,17 +405,15 @@ class Producer(NamedTuple):
 
 @functools.cache
 def build_producer(world, max_tokens, hidden, topk, experts_per_rank, tile_m, offsets,
-                   row_units, m_rows, slots):  # fmt: skip
+                   row_units, m_rows):  # fmt: skip
     """The producer, one wave: pieces worker, worker + workers, ... of the plan
-    to their rows on their experts' ranks, through `slots` runs of LDS (a run:
-    8 rows of x and x_scale, slot_bytes). offsets: the "a", "a_scale",
-    "row_map", "flags" regions. Returns (produce, slot_bytes)."""
+    to their rows on their experts' ranks, a run at a time through LDS (a run: 8
+    rows of x and x_scale, slot_bytes). offsets: the "a", "a_scale", "row_map",
+    "flags" regions. Returns (produce, slot_bytes)."""
     EPR = experts_per_rank
     ROW_DW, SC_DW = hidden // 8, hidden // 128  # dwords of one fp4 row, one e8m0 row
     assert hidden % 128 == 0 and tile_m % RUN == 0
     RUNS, H = tile_m // RUN, ceildiv(tile_m, WAVE)  # runs of a piece (<= tile_m rows), rows per lane
-    SLOTS = min(slots, RUNS)
-    BATCHES = ceildiv(RUNS, SLOTS)
     SLOT = RUN * (ROW_DW + SC_DW) * 4  # LDS bytes of one run: fp4 rows, then e8m0 rows
     off_a, off_a_scale, off_row_map, off_flags = offsets
 
@@ -447,8 +430,8 @@ def build_producer(world, max_tokens, hidden, topk, experts_per_rank, tile_m, of
         pcs, sl = ptr_buf_tensor(pieces), ptr_buf_tensor(send_list)
         my_row0 = ptr_buf_tensor(comb_row0)[rank]
 
-        def gather(global_ptr, idx, row_dw, bound, stride, slot, scale):
-            at = lds_off + slot * SLOT + (RUN * ROW_DW * 4 if scale else 0)
+        def gather(global_ptr, idx, row_dw, bound, stride, scale):
+            at = lds_off + (RUN * ROW_DW * 4 if scale else 0)
             return make_tensor_gather_descriptor(
                 global_ptr, l_rows, idx, row_width=row_dw, tensor_dim0=row_dw,
                 tensor_dim1=bound, stride=stride, elem_bytes=4, lds_byte_offset=at,
@@ -469,27 +452,22 @@ def build_producer(world, max_tokens, hidden, topk, experts_per_rank, tile_m, of
                 return [(fx.Int32(j * RUN + r) < n).select(value(j * RUN + r), fx.Int32(-1))
                         for r in range(RUN)]  # fmt: skip
 
-            # The runs, SLOTS at a time (all in flight): rows of x and x_scale
-            # (token rows past max_tokens: none) into the slots, then to their rows
-            # there (past m_rows: none).
-            for b in range_constexpr(BATCHES):
-                if fx.Int32(b * SLOTS * RUN) < n:
-                    j0, j1 = b * SLOTS, min(RUNS, (b + 1) * SLOTS)
-                    for j in range_constexpr(j0, j1):
-                        if fx.Int32(j * RUN) < n:
-                            src = rows(j, lambda q: lane_value(routes[q // WAVE] // topk, q % WAVE))
-                            src = [(t >= 0).select(t, max_tokens) for t in src]
-                            tdm_ops.tensor_load_gather(gather(g_x, src, ROW_DW, max_tokens, ROW_DW, j - j0, False))
-                            tdm_ops.tensor_load_gather(gather(g_xs, src, SC_DW, max_tokens, SC_DW, j - j0, True))
+            # The runs, one at a time: rows of x and x_scale (token rows past
+            # max_tokens: none) into LDS, then to their rows there (past m_rows:
+            # none).
+            for j in range_constexpr(RUNS):
+                if fx.Int32(j * RUN) < n:
+                    src = rows(j, lambda q: lane_value(routes[q // WAVE] // topk, q % WAVE))
+                    src = [(t >= 0).select(t, max_tokens) for t in src]
+                    tdm_ops.tensor_load_gather(gather(g_x, src, ROW_DW, max_tokens, ROW_DW, False))
+                    tdm_ops.tensor_load_gather(gather(g_xs, src, SC_DW, max_tokens, SC_DW, True))
                     fx.rocdl.s_wait_tensorcnt(0)
-                    for j in range_constexpr(j0, j1):
-                        if fx.Int32(j * RUN) < n:
-                            dst_rows = rows(j, lambda q: row0 + q)
-                            dst_rows = [(r >= 0).select(r, m_rows) for r in dst_rows]
-                            tensor_store_gather(gather(g_a, dst_rows, ROW_DW, m_rows, ROW_DW, j - j0, False), SCOPE_SYS)
-                            tensor_store_gather(gather(g_as, dst_rows, SC_DW, m_rows, SC_DW, j - j0, True), SCOPE_SYS)
-                    if const_expr(b + 1 < BATCHES):
-                        fx.rocdl.s_wait_tensorcnt(0)  # the next batch reuses the slots
+                    dst_rows = rows(j, lambda q: row0 + q)
+                    dst_rows = [(r >= 0).select(r, m_rows) for r in dst_rows]
+                    tensor_store_gather(gather(g_a, dst_rows, ROW_DW, m_rows, ROW_DW, False), SCOPE_SYS)
+                    tensor_store_gather(gather(g_as, dst_rows, SC_DW, m_rows, SC_DW, True), SCOPE_SYS)
+                    if const_expr(j + 1 < RUNS):
+                        fx.rocdl.s_wait_tensorcnt(0)  # the next run reuses the LDS
             # ... and GEMM2's row map: the route's comb slot (t * topk + k = route)
             # on this rank, and its weight.
             for h in range_constexpr(H):
@@ -509,16 +487,15 @@ def build_producer(world, max_tokens, hidden, topk, experts_per_rank, tile_m, of
     return produce, SLOT
 
 
-def producer(layout, comb, *, world, max_tokens, hidden, topk, experts_per_rank, tile_m,
-             blocks, slots=1):  # fmt: skip
-    """GEMM1's Producer (step 4.4): `blocks` workgroups, `slots` runs of LDS per
-    wave (GEMM1 runs it in the waves that fit its LDS)."""
+def producer(layout, comb, *, world, max_tokens, hidden, topk, experts_per_rank, tile_m, blocks):
+    """GEMM1's Producer: `blocks` workgroups, a run of LDS per wave (GEMM1 runs
+    it in the waves that fit its LDS)."""
     off = layout.offsets
     m_rows = dict(layout.regions)["row_map"] // 8
     fn, slot = build_producer(world, max_tokens, hidden, topk, experts_per_rank, tile_m,
                               (off["a"], off["a_scale"], off["row_map"], off["flags"]),
-                              comb.row_units, m_rows, slots)  # fmt: skip
-    return Producer(blocks, fn, min(slots, tile_m // RUN) * slot)
+                              comb.row_units, m_rows)  # fmt: skip
+    return Producer(blocks, fn, slot)
 
 
 def producer_args(peers, phase, x, x_scale, topk_weights, out, comb, *, rank):
@@ -526,58 +503,6 @@ def producer_args(peers, phase, x, x_scale, topk_weights, out, comb, *, rank):
     return (ptr_arg(peers), ptr_arg(x), ptr_arg(x_scale), ptr_arg(topk_weights.contiguous()),
             ptr_arg(comb.row0), ptr_arg(out.send_list), ptr_arg(out.pieces),
             ptr_arg(out.n_pieces), rank)  # fmt: skip
-
-
-@functools.cache
-def build_send(world, max_tokens, hidden, topk, experts_per_rank, tile_m, offsets, row_units, m_rows,
-               slots):  # fmt: skip
-    """The producer as a kernel of its own (step 4.3): SEND_WAVES one-wave
-    workgroups, `slots` runs of a piece in flight at once (4.3: all of them;
-    1: GEMM1's producer, for the single-GPU test)."""
-    slots = min(slots, tile_m // RUN)
-    produce, slot = build_producer(world, max_tokens, hidden, topk, experts_per_rank, tile_m,
-                                   offsets, row_units, m_rows, slots)  # fmt: skip
-
-    @flyc.kernel(
-        name=f"naive_moe_send_w{world}_t{max_tokens}_h{hidden}_k{topk}_e{experts_per_rank}_m{tile_m}"
-        + ("" if slots == tile_m // RUN else f"_s{slots}"),
-        known_block_size=[WAVE, 1, 1],
-    )
-    def kernel(
-        phase: fx.Pointer,  # [1] int64, after this layer's plan
-        peers: fx.Pointer,  # [world] int64 arena bases
-        x: fx.Pointer,  # [>= tokens, hidden/2] fp4
-        x_scale: fx.Pointer,  # [>= tokens, hidden/32] e8m0
-        topk_weights: fx.Pointer,  # [tokens, topk] fp32
-        comb_row0: fx.Pointer,  # [world] int32: rank s's first comb TDM row
-        send_list: fx.Pointer,  # the plan's
-        pieces: fx.Pointer,
-        n_pieces: fx.Pointer,
-        rank: fx.Int32,
-    ):
-        lds = fx.SharedAllocator(static=True).allocate(slots * slot)._ptr
-        produce(lds, fx.Int32(0), fx.Int32(fx.block_idx.x), phase, peers, x, x_scale,
-                topk_weights, comb_row0, send_list, pieces, n_pieces, rank, workers=SEND_WAVES)  # fmt: skip
-
-    @flyc.jit
-    def launch(
-        phase: fx.Pointer,
-        peers: fx.Pointer,
-        x: fx.Pointer,
-        x_scale: fx.Pointer,
-        topk_weights: fx.Pointer,
-        comb_row0: fx.Pointer,
-        send_list: fx.Pointer,
-        pieces: fx.Pointer,
-        n_pieces: fx.Pointer,
-        rank: fx.Int32,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
-    ):
-        kernel(
-            phase, peers, x, x_scale, topk_weights, comb_row0, send_list, pieces, n_pieces, rank,
-        ).launch(grid=(SEND_WAVES, 1, 1), block=(WAVE, 1, 1), stream=stream)  # fmt: skip
-
-    return launch
 
 
 class Plan(NamedTuple):
@@ -603,12 +528,11 @@ def plan_buffers(*, world, max_tokens, topk, experts_per_rank, tile_m, m_rows, d
 
 
 def plan(peers, layout, phase, hidden_states, x, x_scale, topk_ids, out, *, rank, max_tokens,
-         experts_per_rank, align, tile_m, shared_first=False, interleave=False, max_iters=0):  # fmt: skip
+         experts_per_rank, align, tile_m, max_iters=0):  # fmt: skip
     """Fill `out` (plan_buffers) for this rank's topk_ids [tokens, topk] (global
     ids, -1: none), quantize hidden_states [tokens, hidden] bf16 into x [>= tokens,
     hidden/2] fp4 and x_scale [>= tokens, hidden/32] e8m0 (row-major, bit for bit
-    dynamic_per_group_scaled_quant's), and advance phase [1] int64; every rank
-    must run it with the same shared_first / interleave (build_plan)."""
+    dynamic_per_group_scaled_quant's), and advance phase [1] int64."""
     tokens, topk = topk_ids.shape
     hidden = hidden_states.shape[1]
     assert hidden_states.dtype == torch.bfloat16 and hidden_states.is_contiguous()
@@ -616,30 +540,10 @@ def plan(peers, layout, phase, hidden_states, x, x_scale, topk_ids, out, *, rank
     assert x.is_contiguous() and x_scale.is_contiguous()
     assert 2 * x.shape[1] == hidden == 32 * x_scale.shape[1]
     _run_compiled(
-        build_plan(peers.numel(), max_tokens, topk, experts_per_rank, align, tile_m, hidden,
-                   shared_first, interleave, max_iters),
+        build_plan(peers.numel(), max_tokens, topk, experts_per_rank, align, tile_m, hidden, max_iters),
         ptr_arg(peers), layout.offsets["hist"], ptr_arg(phase), ptr_arg(hidden_states),
         ptr_arg(x), ptr_arg(x_scale), ptr_arg(topk_ids.contiguous()),
         *(ptr_arg(t) for t in out), rank, tokens, current_stream_arg(),
     )  # fmt: skip
     return out
 
-
-def send(peers, layout, phase, x, x_scale, topk_weights, out, comb, *, rank, max_tokens,
-         experts_per_rank, tile_m, slots=None):  # fmt: skip
-    """Every route of this rank's plan `out` to its row on its expert's rank:
-    x [>= tokens, hidden/2] fp4 and x_scale [>= tokens, hidden/32] e8m0 rows
-    (contiguous) into its a / a_scale, the route's comb slot here (comb_scatter's
-    geometry) and weight into its row_map, then one flag per piece. slots: runs
-    of a piece in flight at once (None: all, step 4.3's; 1: GEMM1's producer)."""
-    hidden = 2 * x.shape[1]
-    assert x.is_contiguous() and x_scale.is_contiguous() and x_scale.shape[1] == hidden // 32
-    off = layout.offsets
-    m_rows = dict(layout.regions)["row_map"] // 8
-    offsets = (off["a"], off["a_scale"], off["row_map"], off["flags"])
-    _run_compiled(
-        build_send(peers.numel(), max_tokens, hidden, topk_weights.shape[1], experts_per_rank,
-                   tile_m, offsets, comb.row_units, m_rows, slots or tile_m // RUN),
-        ptr_arg(phase), *producer_args(peers, phase, x, x_scale, topk_weights, out, comb, rank=rank),
-        current_stream_arg(),
-    )  # fmt: skip

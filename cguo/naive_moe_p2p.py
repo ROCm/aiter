@@ -78,7 +78,7 @@ def arena_regions(*, world, max_tokens, hidden, topk, experts_per_rank, m_rows, 
         # [phase parity][source rank][global expert, rounded up to whole waves]
         # int32 phase tag << 16 | route count (naive_moe_plan)
         ("hist", 2 * world * ceildiv(world * experts_per_rank, WAVE) * WAVE * 4),
-        # GEMM1's A, written by the source ranks (naive_moe_plan.send): fp4 rows
+        # GEMM1's A, written by the source ranks (naive_moe_plan's producer): fp4 rows
         # grouped by expert, their e8m0 rows, GEMM2's row map (TDM row of the
         # route's comb slot, fp32 weight bits), and [GEMM1 tile][source rank]
         # int64: the phase the source's rows of that tile were sent at

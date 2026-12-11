@@ -7,7 +7,7 @@ No mori: NaiveMegaMoE moves the tokens over its own cco arena, and one layer is
     plan (naive_moe_plan: every rank's route counts, so this rank knows the row
     of each of its routes on its expert's rank; also the layer barrier; its
     other workgroups quantize the tokens, production's sender quant) -> GEMM1,
-    one kernel: its first SendCfg.producers workgroups send (each route's fp4 /
+    one kernel: its first PRODUCERS workgroups send (each route's fp4 /
     e8m0 row straight into that row of GEMM1's A there, its row-map entry, one
     flag per piece; pieces in the order the receivers start their tiles), its
     tiles each wait for the flags of their source ranks (the fused shared
@@ -78,7 +78,7 @@ from naive_moe_p2p import (
     peer_table,
     region,
 )
-from naive_moe_plan import plan, plan_buffers, producer, producer_args, send
+from naive_moe_plan import plan, plan_buffers, producer, producer_args
 from naive_moe_route import naive_route_gather
 
 
@@ -225,61 +225,11 @@ def naive_expert_weights(w1_qt, w1_scale, w2_qt, w2_scale):
     return w1, w2, w1s, w2s
 
 
-@dataclasses.dataclass(frozen=True)
-class SendCfg:
-    """How the rows get to GEMM1 (step 4.4), from the environment for A/B runs:
-
-    NAIVE_PRODUCERS      GEMM1's producer workgroups (default 64, production's
-                         S1F_PRODUCERS; a multiple of 8, so every tile keeps
-                         its id % 8, its XCD); 0: step 4.3's send kernel before GEMM1
-    NAIVE_SHARED_FIRST   1 (default): the pieces of every rank's last expert,
-                         the fused shared one, go first and GEMM1 starts at its
-                         tiles (they only need this rank's rows); the layout
-                         stays (production S1F's shared-first order)
-    NAIVE_INTERLEAVE     1 (default): pieces in (position, receiver) order, the
-                         order the receivers' GEMM1s start their tiles in
-    NAIVE_WAIT_TRAP      > 0 (debug): a GEMM1 flag wait traps after that many polls
-    NAIVE_G1_BUFFERS     > 0: GEMM1's num_buffers instead of the CSV's (S1F: 4)
-    NAIVE_G1_GROUP_M     GEMM1's M tiles per swizzle sweep (default 8, S1F's; GEMM2 16)
-    NAIVE_WAIT_SLEEP     s_sleep between GEMM1's flag polls (default 1, S1F 64)
-    NAIVE_B_FIRST        1 (default): GEMM1 loads K tile 0's weights before the flag
-                         wait (S1F: the B waves do not wait)
-    """
-
-    producers: int = 64
-    shared_first: bool = True
-    interleave: bool = True
-    wait_max_iters: int = 0
-    g1_buffers: int = 0
-    group_m: int = 8
-    wait_sleep: int = 1
-    b_first: bool = True
-
-    def __post_init__(self):
-        assert self.producers >= 0 and self.producers % 8 == 0, f"producers={self.producers}"
-        assert self.group_m > 0 and self.group_m % 8 == 0, f"group_m={self.group_m}: keep id % 8"
-
-    @classmethod
-    def from_env(cls):
-        env = os.environ.get
-        return cls(
-            producers=int(env("NAIVE_PRODUCERS", "64")),
-            shared_first=env("NAIVE_SHARED_FIRST", "1") != "0",
-            interleave=env("NAIVE_INTERLEAVE", "1") != "0",
-            wait_max_iters=int(env("NAIVE_WAIT_TRAP", "0")),
-            g1_buffers=int(env("NAIVE_G1_BUFFERS", "0")),
-            group_m=int(env("NAIVE_G1_GROUP_M", "8")),
-            wait_sleep=int(env("NAIVE_WAIT_SLEEP", "1")),
-            b_first=env("NAIVE_B_FIRST", "1") != "0",
-        )
-
-    def __str__(self):
-        how = f"producers {self.producers}" if self.producers else "send kernel"
-        return (
-            f"{how}, shared first {int(self.shared_first)}, interleave {int(self.interleave)}, "
-            f"GEMM1 buffers {self.g1_buffers or 'CSV'} group_m {self.group_m} "
-            f"wait sleep {self.wait_sleep} B first {int(self.b_first)}"
-        )
+# GEMM1's producer workgroups (production's S1F_PRODUCERS): a multiple of 8, so
+# every tile keeps its id % 8, its XCD.
+PRODUCERS = 64
+# GEMM1's M tiles per swizzle sweep (production S1F's; GEMM2 keeps 16).
+GEMM1_GROUP_M = 8
 
 
 def _expert_rows(geometry):
@@ -344,13 +294,10 @@ class NaiveMegaMoE(MegaMoEGfx1250):
             self._x_scale = torch.empty(tokens, hidden // 32, dtype=torch.uint8, device=dev)
             self._out = torch.empty(tokens, hidden, dtype=torch.bfloat16, device=dev)
             self._phase = torch.ones(1, dtype=torch.int64, device=dev)
-            self.send_cfg = cfg = SendCfg.from_env()
-            self._producer = None
-            if cfg.producers:
-                self._producer = producer(
-                    lay, self.comb, world=world, max_tokens=tokens, hidden=hidden, topk=topk,
-                    experts_per_rank=g.experts_per_rank, tile_m=tile_m, blocks=cfg.producers,
-                )  # fmt: skip
+            self._producer = producer(
+                lay, self.comb, world=world, max_tokens=tokens, hidden=hidden, topk=topk,
+                experts_per_rank=g.experts_per_rank, tile_m=tile_m, blocks=PRODUCERS,
+            )  # fmt: skip
             torch.cuda.synchronize()
         except BaseException:
             self._symm.close()
@@ -400,27 +347,16 @@ class NaiveMegaMoE(MegaMoEGfx1250):
         exp = dict(max_tokens=g.max_tokens_per_rank, experts_per_rank=g.experts_per_rank)
 
         t1, t2 = self.tiles
-        cfg = self.send_cfg
         plan(self.peers, self.layout, self._phase, hidden_states, self._x, self._x_scale,
-             topk_ids, self._plan, rank=rank, align=self.align, tile_m=t1.tile_m,
-             shared_first=cfg.shared_first, interleave=cfg.interleave, **exp)  # fmt: skip
-        produce = None
-        if self._producer is None:
-            send(self.peers, self.layout, self._phase, self._x, self._x_scale, topk_weights,
-                 self._plan, self.comb, rank=rank, tile_m=t1.tile_m, **exp)  # fmt: skip
-        else:
-            produce = (self._producer, producer_args(
-                self.peers, self._phase, self._x, self._x_scale, topk_weights, self._plan,
-                self.comb, rank=rank,
-            ))  # fmt: skip
-        k1 = t1.kwargs()
-        if cfg.g1_buffers:
-            k1["num_buffers"] = cfg.g1_buffers
+             topk_ids, self._plan, rank=rank, align=self.align, tile_m=t1.tile_m, **exp)  # fmt: skip
+        produce = (self._producer, producer_args(
+            self.peers, self._phase, self._x, self._x_scale, topk_weights, self._plan,
+            self.comb, rank=rank,
+        ))  # fmt: skip
         a2, a2_scale = naive_grouped_gemm_mxfp4(
-            self._a, self._a_scale, w1, w1_scale, self._plan.psum, **k1,
+            self._a, self._a_scale, w1, w1_scale, self._plan.psum, **t1.kwargs(),
             silu_mxfp4=True, wait=(self._flags, self._plan.src_mask, self._phase),
-            produce=produce, last_first=cfg.shared_first, wait_max_iters=cfg.wait_max_iters,
-            group_m=cfg.group_m, wait_sleep=cfg.wait_sleep, b_first=cfg.b_first,
+            produce=produce, last_first=True, group_m=GEMM1_GROUP_M,
         )  # fmt: skip
         naive_grouped_gemm_mxfp4(
             a2, a2_scale, w2, w2_scale, self._plan.psum, **t2.kwargs(),

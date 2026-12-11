@@ -7,13 +7,13 @@
 
 | 文件 | 作用 |
 |---|---|
-| `naive_grouped_gemm_mxfp4.py` | naive kernel：`build_naive_grouped_gemm`（编译期配置）、`preshuffle_weights`（权重转线上布局）、`interleave_gate_up`（w1 的 gate / up 按 16 行配对）、`naive_grouped_gemm_mxfp4`（host 入口；A 和 A scale 都按行排（`[M, K/32]`，第 4 步起）；`silu_mxfp4` 时 epilogue 做 SiLU·mul + MXFP4，见 `MEGAMOE_GFX1250.md`「第 2 步」；`scatter` 时 epilogue 乘路由权重，用 TDM gather-store 把每行直接写进源 rank 的 `comb` 槽，见 `NAIVE_ALIGN_PLAN.md`「5a / 5b」；第 4 步的 `wait`（每个 M tile 先等 flag）、`produce`（前几个 WG 跑生产者）、`last_first`（M tile 从最后一个专家的第一个 tile 开始），见下面「naive MegaMoE 第 4 步」） |
+| `naive_grouped_gemm_mxfp4.py` | naive kernel：`build_naive_grouped_gemm`（编译期配置）、`preshuffle_weights`（权重转线上布局）、`interleave_gate_up`（w1 的 gate / up 按 16 行配对）、`naive_grouped_gemm_mxfp4`（host 入口；A 和 A scale 都按行排（`[M, K/32]`，第 4 步起）；`silu_mxfp4` 时 epilogue 做 SiLU·mul + MXFP4，见 `MEGAMOE_GFX1250.md`「第 2 步」；`scatter` 时 epilogue 乘路由权重，用 TDM gather-store 把每行直接写进源 rank 的 `comb` 槽，见 `NAIVE_ALIGN_PLAN.md`「5a / 5b」；第 4 步的 `wait`（先发 K tile 0 的 W，每个 M tile 再等 flag）、`produce`（前几个 WG 跑生产者）、`last_first`（M tile 从最后一个专家的第一个 tile 开始）、`group_m`（swizzle 每组几个 M tile），见下面「naive MegaMoE 第 4 步」） |
 | `test_naive_grouped_gemm.py` | 正确性：和 torch fp32 参考对比，并检查专家之间的 padding 行没有被写 |
 | `bench_vs_prod.py` | 和线上 kernel 对比速度：dsv41 Flash TP4 a4w4，按 `dsv41_flash_tuned_grouped_fmoe.csv` 的 tile / wave / num_buffers 配置 |
 | `naive_mega_moe.py`、`bench_naive_mega_moe.py`、`test_naive_mega_moe.py` | 在这个 kernel 上搭的 MegaMoE（EP4 端到端），见 `MEGAMOE_GFX1250.md`「naive MegaMoE」 |
 | `naive_moe_route.py`、`test_naive_moe_route.py` | naive MegaMoE 第 1 步：路由映射 + A 搬运的 3 个 kernel（gather 顺带写 GEMM2 的 row map：每行的目标 TDM 行和权重）和它们的单卡测试 |
 | `naive_moe_p2p.py`、`test_naive_moe_p2p.py` | naive MegaMoE 第 3 / 5 步：替换 mori 的推的 dispatch、barrier、对端地址表，`comb` 的 TDM 行几何（`comb_scatter`），一个 kernel 的 combine（发 ready、只等去过的 rank、本地 7 行按 k 求和），和单卡测试。拉式 combine（`NAIVE_COMBINE_PLAN.md`）已被第 5 步替换 |
-| `naive_moe_plan.py`、`test_naive_moe_plan.py` | naive MegaMoE 第 4 步：plan kernel（4.2，交换各 rank 每个专家的路由数，发送端算出每条路由在接收端的行；4.4 起计数整行 TDM 写、其余 WG 做发送端量化，shared expert 的片段最先发、片段按接收端派发 tile 的顺序排）、生产者（`build_producer`：按片段用 TDM 把行直接写进接收端的 GEMM1 A，再置 flag；4.3 是单独的 send kernel，4.4 放进 GEMM1 的前几个 WG），和单卡测试（4 块显存冒充 4 个 rank，4 个 stream 同时跑）；见下面「naive MegaMoE 第 4 步」 |
+| `naive_moe_plan.py`、`test_naive_moe_plan.py` | naive MegaMoE 第 4 步：plan kernel（4.2，交换各 rank 每个专家的路由数，发送端算出每条路由在接收端的行；4.4 起计数整行 TDM 写、其余 WG 做发送端量化，shared expert 的片段最先发、片段按接收端派发 tile 的顺序排）、生产者（`build_producer`：按片段用 TDM 把行直接写进接收端的 GEMM1 A，再置 flag；在 GEMM1 的前几个 WG 里跑，4.3 的单独 send kernel 已删），和单卡测试（4 块显存冒充 4 个 rank，4 个 stream 同时跑；生产者在测试里单独成一个 kernel）；见下面「naive MegaMoE 第 4 步」 |
 
 运行（容器内，在仓库根目录；不要在 `/tmp` 下运行，`/tmp/aiter` 会遮住 aiter 包）：
 
@@ -858,3 +858,35 @@ kernel 表（`PROF=1`，每次调用 us，4 个 rank 平均）：
 - GEMM1 追平 S1F。各 kernel 都和线上差 0.4 以内，剩下的 0.9 us/层在单个 kernel 上看不出来。
 - S1F 还有这些没做：常驻 kernel + 原子队列、wire 行（每个 run 一个 TDM）、生产者的 4 wave 流水和动态认领、
   在上一个 tile 的 epilogue 里预查 flag。tpr 256 上不做也已持平；其他 tpr 还没测（第 6 步）。
+
+#### 精简：只留 plan + GEMM1 里的生产者这一条路
+
+目标是相对 4.1（`90007ef961`）改动最少：4.4 三版里有收益的改动都留下、写死，没收益的开关和退路都删掉。
+前向只剩一条路：plan（含发送端量化）→ GEMM1（前 64 个 WG 是生产者）→ GEMM2 → combine。
+
+| 留下（写死） | 收益（见上面三版） |
+|---|---|
+| 生产者放进 GEMM1，64 个 WG | 和 send kernel 比 1.7（第一版，221.4 / 223.1） |
+| 片段按接收端派发 tile 的顺序排 | GEMM1 快 5.1（第一版） |
+| plan 并入发送端量化、计数整行 TDM 写 | 9.4（第二版，217.3 → 207.9） |
+| shared expert 优先（plan 先发它的片段，GEMM1 `last_first`） | 1.2（第二版） |
+| GEMM1 `group_m` 8、K tile 0 的 W 在等 flag 之前发 | 2.3（第三版，206.8 → 204.5） |
+
+删掉的：
+
+- `SendCfg` 和它的环境变量（`NAIVE_PRODUCERS`、`NAIVE_SHARED_FIRST`、`NAIVE_INTERLEAVE`、`NAIVE_WAIT_TRAP`、
+  `NAIVE_G1_BUFFERS`、`NAIVE_G1_GROUP_M`、`NAIVE_WAIT_SLEEP`、`NAIVE_B_FIRST`）。生产者数和 GEMM1 的 `group_m`
+  是 `naive_mega_moe` 的常量 `PRODUCERS = 64`、`GEMM1_GROUP_M = 8`；4 个 buffer（多 0.2，噪声以内）、sleep 8 / 64 不再能选。
+- 4.3 的 send kernel（`build_send` / `send`，`NAIVE_PRODUCERS=0` 的退路），生产者的 `slots`（GEMM1 里一直是 1）。
+- plan 的 `shared_first` / `interleave`：只剩 4.4 的顺序。
+- GEMM 的 `b_first`（并进 `wait`：有 `wait` 就先发 W）、`wait_sleep`（写死 `s_sleep(1)`）、`wait_max_iters`（调试 trap）。
+- kernel 名随之去掉 `_sf_il`（plan）、`_bfirst`（GEMM1）。
+
+没动：第 3 / 5 步的代码（`naive_moe_experts`、dispatch、barrier、route / psum / gather、arena 的 `recv_*`），留给 4.6 删。
+单卡 plan 测试只测 4.4 的顺序；生产者在测试里单独成一个 kernel（`send`，512 个单 wave 的 WG），
+因为一块 GPU 上放不下 4 个互相等对方行的 GEMM1。
+
+验证（12-11，c3-2，不用 GPU：`HIP_VISIBLE_DEVICES=-1 COMPILE_ONLY=1`，`/home/cguo/mega_bench/compile_step44_min.py`，
+tpr 256 EP4）：plan、GEMM1（含生产者）、GEMM2 三个 kernel 的 ISA 和精简前（`17196c4654`，开关取默认值）
+除了 kernel 名逐行相同（1144 / 1632 / 924 行），所以 4 卡输出和计时不变。测试里的 send kernel 也只编译过；
+单卡测试和 4 卡 MEGA-CHECK 还没跑（GPU 1 上有别人的任务）。
