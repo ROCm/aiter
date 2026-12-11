@@ -1718,7 +1718,8 @@ namespace py = pybind11;
           py::arg("prefill_parts"),                      \
           py::arg("grid"),                               \
           py::arg("device"),                             \
-          py::arg("stream"));
+          py::arg("stream"),                             \
+          py::arg("kv_block_bytes") = 0);
 
 #define MQA_TOPK_BF16_PYBIND                             \
     m.def("mqa_topk_bf16_instances",                     \
