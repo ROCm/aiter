@@ -1347,12 +1347,16 @@ def _relu2_routes_reference(hidden, weight1, weight2, routing_ids, local_ids):
         # Decode tiles: both stages split K over the waves.
         (
             16,
-            dict(tile_n=64, tile_k=256, k_wave=4),
-            dict(tile_n=64, tile_k=256, k_wave=2),
+            {"tile_n": 64, "tile_k": 256, "k_wave": 4},
+            {"tile_n": 64, "tile_k": 256, "k_wave": 2},
         ),
         # Prefill tiles, with and without the pipelined stage-2 K loop.
-        (32, dict(tile_n=256, tile_k=128), dict(tile_n=256, tile_k=128, prefetch=2)),
-        (32, dict(tile_n=256, tile_k=128), dict(tile_n=256, tile_k=128)),
+        (
+            32,
+            {"tile_n": 256, "tile_k": 128},
+            {"tile_n": 256, "tile_k": 128, "prefetch": 2},
+        ),
+        (32, {"tile_n": 256, "tile_k": 128}, {"tile_n": 256, "tile_k": 128}),
     ],
 )
 def test_moe_gate_only_relu2_per_route(
@@ -1450,7 +1454,7 @@ def test_stage2_k_wave_and_prefetch_are_a16w4_only():
     from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
 
     empty = torch.empty(0, device="cuda")
-    for kwargs in (dict(k_wave=2), dict(prefetch=2)):
+    for kwargs in ({"k_wave": 2}, {"prefetch": 2}):
         with pytest.raises(NotImplementedError, match="a16w4"):
             flydsl_moe_stage2(
                 empty, empty, empty, empty, empty, a_dtype="fp8", **kwargs
