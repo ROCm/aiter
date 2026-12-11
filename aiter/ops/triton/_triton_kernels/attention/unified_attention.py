@@ -777,8 +777,7 @@ class AttentionProgram:
         # m_j : (BLOCK_M,)
         m_j = tl.maximum(M, tl.max(S, axis=1))
 
-        # For sliding window there's a chance the max is -inf due to masking of
-        # the entire row. In this case we need to set m_j 0 to avoid NaN
+        # A row with no visible key yet has a max of -inf. Shift it by 0 to avoid NaN.
         m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
 
         # P : (BLOCK_M, TILE_SIZE)
@@ -795,7 +794,8 @@ class AttentionProgram:
 
         # update constants
         L = L * alpha + l_j
-        M = m_j
+        # L is 0 until the row sees a key or has a sink: keep the true max, -inf
+        M = tl.where(L > 0.0, m_j, float("-inf"))
         return P, M, L, acc
 
     @triton.jit
