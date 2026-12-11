@@ -86,11 +86,35 @@ SLOTS_TILE_M64_TOKENS = {
     (6144, 3072): 192,  # MiniMax-M3.1
     None: 256,
 }
+#: The same switch by rows an expert at the receive cap (tokens per rank x
+#: world x topk / experts), for shapes whose experts are sparser (Kimi-K3: 448
+#: experts, top-16): the 32-row tile runs a second m-tile for any expert past
+#: 32 rows, whatever the world size. 0 = by SLOTS_TILE_M64_TOKENS alone.
+#: Kimi-K3 (rows an expert at the cap, tokens per rank): EP8 simulated on 4 GPUs
+#: (-e 224, MoE alone, us a layer), 32 -> 64 rows: 64 (18) 96.7 -> 99.2, 96 (27)
+#: 110.8 -> 102.5, 128 (37) 137.2 -> 106.4 (two-stage 126.0), 192 (55) 156.9 ->
+#: 121.5. EP4 (-e 448): 192 (27) 181 -> 170; 160 (23) and 128 (18) unchanged,
+#: so the 64-row tile pays from about 26 rows.
+SLOTS_TILE_M64_ROWS = {
+    (3584, 3072): 26,  # Kimi-K3
+    None: 0,
+}
+#: The 16-row tile's switch by rows an expert, likewise: an expert's rows must
+#: leave it room (its second m-tile is mostly empty past 16). Kimi-K3, EP8
+#: simulated, tokens per rank (rows an expert), us a layer, 16 -> 32 rows: 32
+#: (9) 89.6 -> 90.7, 48 (14) 102.8 -> 92.8, 64 (18) 123.1 -> 96.7.
+SLOTS_TILE_M32_ROWS = {
+    (3584, 3072): 12,  # Kimi-K3
+    None: 0,
+}
 #: The 64-row tile's GEMM2 by (hidden, inter). MiniMax-M3.1, EP4, 256 tokens
 #: per rank, us a layer: 512 x 128 b3 99.6 -> 512 x 256 b2 98.0 (with
 #: SLOTS_WEIGHT_TDM_TOKENS); 512 tokens per rank 130.0 -> 128.9.
 SLOTS_TILE_M64 = {
     (6144, 3072): dict(tile_k2=256, num_buffers2=2),  # noqa: C408
+    # Kimi-K3, EP8 simulated (max_tpr 2t): 192 tokens per rank 124.3 -> 120.8
+    # (512 x 128 b4 -> 512 x 256 b2); flat within noise at 256 and 512.
+    (3584, 3072): dict(tile_k2=256, num_buffers2=2),  # noqa: C408
     None: {},
 }
 #: Tokens per rank up to which slots streams its weight TDM loads (WEIGHT_TDM_TH
@@ -114,12 +138,22 @@ def slots_tile(config) -> dict:
     max_tokens_per_rank = slots_tokens(config)
     shape = (config.hidden_dim, config.geometry.inter_dim)
     tile = dict(SLOTS_TILE)
+    rows_m64 = SLOTS_TILE_M64_ROWS.get(shape, SLOTS_TILE_M64_ROWS[None])
+    rows_m32 = SLOTS_TILE_M32_ROWS.get(shape, SLOTS_TILE_M32_ROWS[None])
     if max_tokens_per_rank > SLOTS_TILE_M64_TOKENS.get(
         shape, SLOTS_TILE_M64_TOKENS[None]
+    ) or (
+        rows_m64
+        and max_tokens_per_rank * config.world_size * config.topk
+        > rows_m64 * config.geometry.experts
     ):
         tile["tile_m"] = 64
         tile.update(SLOTS_TILE_M64.get(shape, SLOTS_TILE_M64[None]))
-    elif max_tokens_per_rank > SLOTS_TILE_M32_TOKENS:
+    elif max_tokens_per_rank > SLOTS_TILE_M32_TOKENS or (
+        rows_m32
+        and max_tokens_per_rank * config.world_size * config.topk
+        > rows_m32 * config.geometry.experts
+    ):
         tile["tile_m"] = 32
     else:
         tile.update(SLOTS_TILE_M16)
