@@ -12,6 +12,7 @@ for both MI308X and MI300X CU counts, and checks the padded sorted reduction.
 import argparse
 import dataclasses
 import functools
+import inspect
 import itertools
 import os
 import re
@@ -28,6 +29,7 @@ from aiter.fused_moe import (
     AUX_SORT_OPUS,
     _staged_2stage_cfgs,
     flydsl_fallback_tag,
+    fused_moe,
     fused_topk,
     get_2stage_cfgs,
     moe_sorting,
@@ -2186,6 +2188,96 @@ def test_doweight_first_use_in_graph_capture():
         check_output(reference, impl(request), f"{config} eager after replay")
 
 
+def test_zero_tokens():
+    """A call with no tokens (an idle data-parallel rank's dummy step) on a
+    shape whose 1-token row is a FlyDSL row returns an empty output: the lookup
+    rounds 0 up to that row, whose kernels need at least one token."""
+    # The GLM-5.3 per_1x128 rows (a batch-1 row at 1 token) on 304 CUs.
+    request, _, _ = make_case(
+        1, 6144, 256, 257, 9, "per_1x128", "silu", "random", False
+    )
+    names = inspect.signature(inspect.unwrap(fused_moe)).parameters
+    kwargs = {
+        f.name: getattr(request, f.name)
+        for f in dataclasses.fields(request)
+        if f.name in names and getattr(request, f.name) is not None
+    }
+    for name in ("hidden_states", "topk_weight", "topk_ids"):
+        kwargs[name] = kwargs[name][:0]
+    assert isinstance(
+        block_scale_dispatch(
+            1, (6144, 256, 257, 9), ActivationType.Silu, False, cu_num=304
+        ),
+        str,
+    )
+    import aiter.fused_moe as fused_moe_module
+
+    resolved = []
+    real_resolve = fused_moe_module.resolve_fused_moe_impl
+
+    def resolve(name):
+        resolved.append(name)
+        return real_resolve(name)
+
+    # The shipped tables only, as block_scale_dispatch reads them.
+    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
+    with patch.dict(os.environ, env, clear=True), patch(
+        "aiter.fused_moe.cfg_2stages", None
+    ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
+        "aiter.fused_moe.get_cu_num", return_value=304
+    ), patch(
+        "aiter.fused_moe.resolve_fused_moe_impl", resolve
+    ):
+        AITER_CONFIGS.get_config_file.cache_clear()
+        get_2stage_cfgs.cache_clear()
+        try:
+            out = fused_moe(**kwargs)
+        finally:
+            AITER_CONFIGS.get_config_file.cache_clear()
+            get_2stage_cfgs.cache_clear()
+    assert out.shape == (0, 6144), out.shape
+    assert any(IMPL in name for name in resolved), resolved
+
+
+def test_no_limit_values_share_a_kernel():
+    """SiLU swiglu_limit 0 (vLLM's "no limit"), inf and None run the same
+    kernels: only a finite positive bound clamps, and AOT prebuilds the
+    unclamped ones. SwiGLU keeps inf (its only way to turn the clamp off)."""
+    config = "16_256_256_True:atomic:0:nt"
+    request, reference, _ = make_case(
+        64, 6144, 256, 257, 9, "per_1x128", "silu", "random", True
+    )
+    impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+    impl(request)
+    compiled = fused_moe_gfx942._get_compiled_kernel.cache_info().currsize
+    for limit in (0.0, float("inf")):
+        output = impl(dataclasses.replace(request, swiglu_limit=limit))
+        check_output(reference, output, f"{config} swiglu_limit={limit}")
+    assert fused_moe_gfx942._get_compiled_kernel.cache_info().currsize == compiled
+    # SwiGLU clamps at 7 unless the limit is inf: only 0 folds into None.
+    key = fused_moe_gfx942._kernel_swiglu_limit
+    assert key("swiglu", float("inf")) == float("inf")
+    assert key("swiglu", 0.0) is None and key("swiglu", 5.0) == 5.0
+    assert key("silu", float("inf")) is None and key("silu", 5.0) == 5.0
+    assert key("gelu", 5.0) is None
+
+
+def test_block_scale_shape_limits():
+    """The block-scaled batch-1 Down runs one wave per route (at most 16), and
+    the 16-row pipeline needs inter_dim divisible by 256: config_runs says no
+    instead of a launch failure or a plan error at call time."""
+    from aiter.ops.flydsl.fused_moe_gfx942 import BLOCK_SCALE_SORTED_CONFIG, config_runs
+
+    per_1x128 = QuantType.per_1x128
+    batch1 = "16_16_16_False:default:0"
+    assert config_runs(batch1, 1, 4096, 128, 64, 16, per_1x128)
+    assert not config_runs(batch1, 1, 4096, 128, 64, 17, per_1x128)
+    assert config_runs(BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 256, 256, 8, per_1x128)
+    assert not config_runs(
+        BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 384, 256, 8, per_1x128
+    )
+
+
 def main():
     if get_gfx() != "gfx942":
         aiter.logger.warning(
@@ -2217,6 +2309,9 @@ def main():
     test_block_scale_tiny_groups()
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
+    test_zero_tokens()
+    test_no_limit_values_share_a_kernel()
+    test_block_scale_shape_limits()
     summarize(
         "Compact task table",
         [
