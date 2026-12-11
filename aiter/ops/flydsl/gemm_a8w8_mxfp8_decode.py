@@ -24,6 +24,8 @@ import re
 import torch
 from torch import Tensor
 
+from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
+
 from .aot_launch import aot_factory
 
 NAME_PREFIX = "flydsl_mxfp8_kw"
@@ -248,11 +250,6 @@ DECSK_WAVES = 8
 _DECSK_NAME_RE = re.compile(
     rf"^{DECSK_PREFIX}_t(?P<bm>\d+)x(?P<bn>\d+)x128_w1x(?P<nwm>[1-7])_sk(?P<ks>\d+)_bd(?P<lw>\d+)$"
 )
-# Epoch counters: one zeroed set per (device, stream). Calls on one stream never overlap, so they
-# share a set; a graph uses its capture stream's set and must not replay concurrently with another
-# graph captured on that stream. A call waits for its counters to advance one epoch past the value
-# it found (rounded down to an epoch), so a set may be re-zeroed between calls.
-_DECSK_COUNTERS: dict = {}
 
 
 def make_mxfp8_decsk_kernel_name(
@@ -291,8 +288,12 @@ def _decsk_args(cfg: dict) -> dict:
 
 def fits_shape_decsk(M: int, N: int, K: int, cfg: dict) -> bool:
     """The decsk kernel's contract: its static constraints, every workgroup resident
-    (grid <= ``DECSK_GRID_MAX``: the splits of a tile wait for each other) and 32-bit offsets.
+    and 32-bit offsets. The splits of a tile wait for each other, so the grid must fit
+    at once: <= ``DECSK_GRID_MAX`` and <= the CU count (one workgroup a CU is all its
+    LDS / registers guarantee; a CU-partitioned device has fewer CUs).
     """
+    from aiter.jit.utils.chip_info import get_cu_num
+
     from .kernels.mxfp8_gemm_decode import (
         DECSK_GRID_MAX,
         decsk_config_ok,
@@ -304,7 +305,7 @@ def fits_shape_decsk(M: int, N: int, K: int, cfg: dict) -> bool:
         return False
     grid = decsk_geometry(N, M, a["RT"], a["NIW"], a["NWM"], a["KS"])[0]
     return (
-        grid <= DECSK_GRID_MAX
+        grid <= min(DECSK_GRID_MAX, get_cu_num())
         and M * K < _I32_MAX
         and M * N * 2 < _I32_MAX
         and N * K < _I32_MAX
@@ -316,11 +317,15 @@ def decsk_plan(
     w_scale_block: str,
     a_shape: tuple,
     b_shape: tuple,
+    x_scale_shape: tuple,
     w_scale_shape: tuple,
+    dtypes: tuple,
 ) -> dict | None:
     """The config a decsk kernelName runs A [M, K] x B [N, K] with, or None where it does not
     (not a decsk name, a w_scale block other than 1x32 / 32x32 or of another shape, a shape
     outside ``fits_shape_decsk``: a padded-M lookup can hand a row to an M it does not take).
+    Raises ValueError, as ``kwave_plan``, for operands the kernel would read wrong: storage
+    other than 1 byte (``dtypes`` of A, B, x_scale, w_scale) or an x_scale not [M, K/32].
     """
     cfg = parse_mxfp8_decsk_kernel_name(kernel_name)
     if cfg is None or w_scale_block not in ("1x32", "32x32"):
@@ -331,6 +336,15 @@ def decsk_plan(
     w_rows = N // SCALE_GROUP if w_scale_block == "32x32" else N
     if tuple(w_scale_shape) != (w_rows, K // SCALE_GROUP):
         return None
+    if any(dt.itemsize != 1 for dt in dtypes):
+        raise ValueError(
+            f"[FlyDSL mxfp8 decsk] A, B, x_scale, w_scale need 1-byte storage: {dtypes}"
+        )
+    if tuple(x_scale_shape) != (M, K // SCALE_GROUP):
+        raise ValueError(
+            f"[FlyDSL mxfp8 decsk] x_scale {tuple(x_scale_shape)}: expected "
+            f"{(M, K // SCALE_GROUP)}"
+        )
     return cfg if fits_shape_decsk(M, N, K, cfg) else None
 
 
@@ -350,20 +364,22 @@ def compile_mxfp8_decsk_gemm(
     )
 
 
-def _decsk_counters(device: torch.device) -> Tensor:
+@capture_scoped_cache
+def _decsk_counters(device: int, stream: int) -> Tensor:
+    """Epoch counters of one (device, stream): calls on a stream never overlap, so they share
+    a set. A call waits for its counters to advance one epoch past the value it found, which
+    needs every counter at a multiple of ``DECSK_EPOCH`` when a call starts: a set is zeroed
+    when built and only whole calls add to it. A set first built inside a CUDA-graph capture
+    is zeroed by that graph's replays only, so ``capture_scoped_cache`` keeps it to that
+    capture (eager calls and other captures never see it before a replay zeroes it). Graphs
+    captured on one stream must not replay concurrently."""
     from .kernels.mxfp8_gemm_decode import DECSK_CNT_STRIDE, DECSK_GRID_MAX
 
-    key = (device, torch.cuda.current_stream(device).cuda_stream)
-    cnt = _DECSK_COUNTERS.get(key)
-    if cnt is None:
-        # >= 2 splits, <= 8 waves a workgroup. Inside a CUDA-graph capture the set comes from
-        # the graph's pool and its zeroing is captured too: every replay re-zeroes it before
-        # its first decsk call (no call in flight then), which the relative epoch wait allows.
-        cnt = torch.zeros(
+    # >= 2 splits, <= 8 waves a workgroup
+    with persistent_alloc(torch.device("cuda", device)):
+        return torch.zeros(
             DECSK_GRID_MAX // 2 * 8 * DECSK_CNT_STRIDE, dtype=torch.int32, device=device
         )
-        _DECSK_COUNTERS[key] = cnt
-    return cnt
 
 
 def run_gemm_a8w8_mxfp8_decsk(
@@ -380,7 +396,7 @@ def run_gemm_a8w8_mxfp8_decsk(
     x_scale [M, K/32] row-major e8m0, w_scale 32x32 [N/32, K/32] row-major or 1x32 [N, K/32]
     (shuffled once per tensor, the 4-wave backend's cache). One launch, its own fixed-order
     split-K sum (deterministic); the first call on a stream creates its counters (inside a
-    CUDA-graph capture too: the graph then re-zeroes them on every replay)."""
+    CUDA-graph capture too: that graph's own set, zeroed on every replay)."""
     from .gemm_a8w8_mxfp8_4wave import _w_scale_shuffled
     from .kernels.mxfp8_gemm_decode import decsk_geometry
     from .kernels.tensor_shim import _run_compiled, current_stream_arg
@@ -418,7 +434,7 @@ def run_gemm_a8w8_mxfp8_decsk(
             x_scale.view(torch.uint8).view(-1),
             ws,
             slab,
-            _decsk_counters(dev),
+            _decsk_counters(dev.index, torch.cuda.current_stream(dev).cuda_stream),
             M,
             n_mb,
             grid,

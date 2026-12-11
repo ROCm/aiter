@@ -625,7 +625,15 @@ def run_gemm_a8w8_mxfp8_gfx950(
 
         # The decode split-K kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M
         # lookup can hand its row to an M it does not take: that call runs the heuristic tile.
-        cfg = decsk_plan(kernel_name, w_scale_block, XQ.shape, WQ.shape, w_scale.shape)
+        cfg = decsk_plan(
+            kernel_name,
+            w_scale_block,
+            XQ.shape,
+            WQ.shape,
+            x_scale.shape,
+            w_scale.shape,
+            (XQ.dtype, WQ.dtype, x_scale.dtype, w_scale.dtype),
+        )
         if cfg is not None and Out.dtype == torch.bfloat16:
             return run_gemm_a8w8_mxfp8_decsk(
                 XQ, WQ, x_scale, w_scale, Out, cfg, w_scale_block

@@ -135,18 +135,13 @@ KWAVE_TILES_GFX950 = [
 ]
 KWAVE_W_SCALE_BLOCKS = ["32x32", "1x32"]
 
-# gfx950 decsk (decode split-K) rows (M, N, K, tile): MFMA + loader waves, K split over
-# workgroups with an in-kernel fixed-order sum. An odd 16-row tile count (RT 13, a 590-row
-# M over 3 m-blocks), odd 16-column tiles a MFMA wave (NIW 1 and 3: the W-scale half shift),
-# K split 3 and 4 ways, an A-scale row of 40 bytes (4-byte panel chunks, rotated), M not a
-# multiple of the tile.
-DECSK_CASES_GFX950 = [
-    (250, 5120, 8192, "t96x128x128_w1x4_sk2_bd2"),
-    (590, 5120, 8192, "t208x128x128_w1x4_sk2_bd1"),
-    (500, 4608, 5120, "t176x128x128_w1x4_sk2_bd1"),
-    (720, 4608, 5120, "t144x192x128_w1x4_sk2_bd1"),
+# gfx950 decsk (decode split-K) rows (M, N, K, tile) on a 1x32 w_scale, which no table row
+# uses (the table cases cover the 32x32 tiles): 1, 2 and 3 16-column tiles a MFMA wave
+# (the shuffled W-scale half shift), M not a multiple of the tile.
+DECSK_1X32_CASES_GFX950 = [
     (288, 1792, 5120, "t144x64x128_w1x4_sk4_bd2"),
-    (288, 5120, 2304, "t144x128x128_w1x4_sk3_bd2"),
+    (250, 5120, 8192, "t96x128x128_w1x4_sk2_bd2"),
+    (720, 4608, 5120, "t144x192x128_w1x4_sk2_bd1"),
 ]
 
 # gfx950 mxpsh ``_sp`` (M, N, K, tile): DSv4.1 decode rows (dsv41 mxscale table), then
@@ -427,8 +422,10 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
     """A decsk row captured in a CUDA graph twice (its epoch counters advance on every
     launch), replayed three times, then run eagerly on the capture stream: every output
     bitwise equal to the eager call. Twice: with the counters created by an eager call on
-    the capture stream first (warm), and created inside the capture (cold: the graph
-    re-zeroes them on every replay)."""
+    the capture stream first (warm), and created inside the capture (cold: that graph's own
+    set, zeroed on every replay; an eager call between the capture and the first replay
+    runs on a set of its own)."""
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_decode as decode_mod
     from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
 
     name = f"flydsl_mxfp8_decsk_{tile}"
@@ -450,6 +447,14 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
     def same(o):
         return torch.equal(o.view(torch.int16), ref.view(torch.int16))
 
+    sets = []  # data_ptr of every counter set a decsk call ran with
+    real = decode_mod._decsk_counters
+
+    def spy(*args):
+        cnt = real(*args)
+        sets.append(cnt.data_ptr())
+        return cnt
+
     for warm in (True, False):
         outs = [torch.full((m, n), float("nan"), dtype=dtypes.bf16) for _ in range(2)]
         stream = torch.cuda.Stream()
@@ -458,9 +463,21 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
                 run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, outs[0], name, "32x32")
             torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            for o in outs:
-                run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, o, name, "32x32")
+        sets.clear()
+        with mock.patch.object(decode_mod, "_decsk_counters", spy):
+            with torch.cuda.graph(graph, stream=stream):
+                for o in outs:
+                    run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, o, name, "32x32")
+            if not warm:
+                # Before the first replay the captured set holds whatever the memory
+                # held (its zeroing only runs on replay), so an eager call must get a
+                # set of its own; on a non-epoch value it would wait forever.
+                eager = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+                with torch.cuda.stream(stream):
+                    run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, eager, name, "32x32")
+                torch.cuda.synchronize()
+                assert sets[-1] not in sets[:-1], "eager call used the captured set"
+                assert same(eager), (name, "eager before the first replay")
         for _ in range(3):
             for o in outs:
                 o.fill_(float("nan"))
@@ -648,10 +665,8 @@ if __name__ == "__main__":
         assert cases, "no K-wave (shape, tile) pair fits"
         cases += kwave_table_cases()
         cases += [
-            (m, n, k, f"flydsl_mxfp8_decsk_{tile}", wsb)
-            for wsb, (m, n, k, tile) in itertools.product(
-                KWAVE_W_SCALE_BLOCKS, DECSK_CASES_GFX950
-            )
+            (m, n, k, f"flydsl_mxfp8_decsk_{tile}", "1x32")
+            for m, n, k, tile in DECSK_1X32_CASES_GFX950
         ]
         cases += [
             (m, n, k, f"flydsl_mxpsh_{tile}_pf_sp", wsb)
