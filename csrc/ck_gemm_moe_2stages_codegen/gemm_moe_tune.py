@@ -7331,20 +7331,21 @@ class FmoeTuner(TunerCommon):
             .isin(self.tunedf[dedup_cols].apply(tuple, axis=1))
         )
 
-    def _gfx942_e2e_baselines(self, args, shapes, config_files):
+    @contextmanager
+    def _e2e_serving_snapshot(self, config_files, wanted):
         from aiter.jit.core import AITER_CONFIGS
-
-        def valid(result):
-            us = result["e2e_us"]
-            return result["status"] == "ok" and math.isfinite(us) and us > 0
-
-        def incorrect(result):
-            return result["status"].startswith(("mismatch:", _ZERO_OUTPUT_ERROR))
+        from aiter.moev2.dispatch.tuned import (
+            default_tuned_rows,
+            lookup_table_key,
+            read_table,
+        )
 
         # Serving may repair duplicate rows before it raises. Preserve the
         # source files and only measure a configuration serving can load as-is.
         with tempfile.TemporaryDirectory() as directory:
             sources = []
+            overlay_keys = set()
+            primary = pd.DataFrame(columns=self.keys)
             originals = {}
             for i, source in enumerate(os.fspath(config_files).split(os.pathsep)):
                 if os.path.isfile(source):
@@ -7352,6 +7353,14 @@ class FmoeTuner(TunerCommon):
                     shutil.copyfile(source, copy)
                     sources.append(str(copy))
                     originals[str(copy)] = source
+                    rows = _read_e2e_output(copy, self.keys)
+                    if i == 0:
+                        primary = rows
+                    else:
+                        rows = default_tuned_rows(self._normalize_tuned_identity(rows))
+                        overlay_keys.update(
+                            rows[self.keys].itertuples(index=False, name=None)
+                        )
             if not sources:
                 header = Path(directory) / "empty.csv"
                 pd.DataFrame(columns=self.columns).to_csv(header, index=False)
@@ -7370,30 +7379,52 @@ class FmoeTuner(TunerCommon):
                     f"Cannot load serving config {config_files}: {message}"
                 ) from error
 
-            def measure(frame):
-                results = self._run_config_for_shapes(args, frame, config_file=merged)
-                return dict(zip(frame.index, results, strict=True))
+            tables = read_table(merged, self.keys, False, share=False)
+            exact = self._e2e_bucket_rows(primary, wanted)
+            selection = {}
+            for key in wanted:
+                hit, tier = lookup_table_key(key, tables)
+                # CSV rewrites can add empty columns to otherwise identical rows.
+                serving = (
+                    None
+                    if hit is None
+                    else {k: v for k, v in hit.items() if pd.notna(v)}
+                )
+                selection[key] = (tier, serving, exact.get(key))
+            yield merged, selection, overlay_keys
 
-            timings = measure(shapes)
-            failed = [i for i, result in timings.items() if not valid(result)]
-            if failed:
-                for i, result in measure(shapes.loc[failed]).items():
-                    if valid(result) or (incorrect(timings[i]) and incorrect(result)):
-                        timings[i] = result
-                    else:
-                        # An unsuccessful launch does not establish that the
-                        # candidate improves the serving table or its heuristic.
-                        token = int(shapes.at[i, "token"])
-                        bucket = int(
-                            _gfx942_serving_shapes(shapes.loc[[i]])["token"].iloc[0]
-                        )
-                        print(
-                            f"Skipping serving bucket {bucket}, token {token}: "
-                            f"baseline inconclusive ({timings[i]['status']}, "
-                            f"{timings[i]['e2e_us']} us; retry {result['status']}, "
-                            f"{result['e2e_us']} us)."
-                        )
-                        del timings[i]
+    def _gfx942_e2e_baselines(self, args, shapes, merged):
+        def valid(result):
+            us = result["e2e_us"]
+            return result["status"] == "ok" and math.isfinite(us) and us > 0
+
+        def incorrect(result):
+            return result["status"].startswith(("mismatch:", _ZERO_OUTPUT_ERROR))
+
+        def measure(frame):
+            results = self._run_config_for_shapes(args, frame, config_file=merged)
+            return dict(zip(frame.index, results, strict=True))
+
+        timings = measure(shapes)
+        failed = [i for i, result in timings.items() if not valid(result)]
+        if failed:
+            for i, result in measure(shapes.loc[failed]).items():
+                if valid(result) or (incorrect(timings[i]) and incorrect(result)):
+                    timings[i] = result
+                else:
+                    # An unsuccessful launch does not establish that the
+                    # candidate improves the serving table or its heuristic.
+                    token = int(shapes.at[i, "token"])
+                    bucket = int(
+                        _gfx942_serving_shapes(shapes.loc[[i]])["token"].iloc[0]
+                    )
+                    print(
+                        f"Skipping serving bucket {bucket}, token {token}: "
+                        f"baseline inconclusive ({timings[i]['status']}, "
+                        f"{timings[i]['e2e_us']} us; retry {result['status']}, "
+                        f"{result['e2e_us']} us)."
+                    )
+                    del timings[i]
         return timings
 
     def _e2e_bucket_rows(self, frame, wanted):
@@ -7411,23 +7442,27 @@ class FmoeTuner(TunerCommon):
             rows.setdefault(keys.at[index], []).append(row.dropna().to_dict())
         return rows
 
-    def _save_e2e_winners(self, output_file, winners, snapshot):
+    def _save_e2e_winners(self, output_file, config_files, winners, snapshot):
         winners = winners.assign(_tag="")
         with _e2e_output_lock(output_file):
-            existing = _read_e2e_output(output_file, self.keys)
             new_keys = winners[self.keys].apply(tuple, axis=1)
-            if not existing.equals(snapshot):
-                before = self._e2e_bucket_rows(snapshot, set(new_keys))
-                current = self._e2e_bucket_rows(existing, set(new_keys))
-                fresh = new_keys.map(lambda key: before.get(key) == current.get(key))
-                if not fresh.all():
-                    print(
-                        f"Concurrent update: retune {int((~fresh).sum())} changed bucket(s)."
-                    )
-                    winners = winners.loc[fresh]
-                    new_keys = new_keys.loc[fresh]
-                if winners.empty:
-                    return
+            with self._e2e_serving_snapshot(config_files, set(new_keys)) as (
+                _,
+                current,
+                owned,
+            ):
+                fresh = new_keys.map(
+                    lambda key: key not in owned and snapshot[key] == current[key]
+                )
+            if not fresh.all():
+                print(
+                    f"Concurrent update: retune {int((~fresh).sum())} changed bucket(s)."
+                )
+                winners = winners.loc[fresh]
+                new_keys = new_keys.loc[fresh]
+            if winners.empty:
+                return
+            existing = _read_e2e_output(output_file, self.keys)
             if existing.empty:
                 merged = winners
             else:
@@ -7548,10 +7583,13 @@ class FmoeTuner(TunerCommon):
             print(
                 f"Using captured E2E routing from {route_path} for {len(args._captured_e2e_routes)} physical shape(s)."
             )
-        snapshot = _read_e2e_output(output_file, self.keys)
-        results_base = self._gfx942_e2e_baselines(
-            args, shapes.loc[list(problems)], config_files
+        wanted = set(
+            serving_keys.loc[list(problems)].itertuples(index=False, name=None)
         )
+        with self._e2e_serving_snapshot(config_files, wanted) as (merged, snapshot, _):
+            results_base = self._gfx942_e2e_baselines(
+                args, shapes.loc[list(problems)], merged
+            )
         if not results_base:
             print(
                 "No candidate timings collected: all eligible baselines were inconclusive."
@@ -7734,7 +7772,10 @@ class FmoeTuner(TunerCommon):
 
         if tune_results:
             self._save_e2e_winners(
-                output_file, pd.DataFrame(tune_results, columns=self.columns), snapshot
+                output_file,
+                config_files,
+                pd.DataFrame(tune_results, columns=self.columns),
+                snapshot,
             )
         elif not attempted:
             print("No eligible gfx942 FlyDSL configs for the requested shapes.")

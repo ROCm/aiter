@@ -324,7 +324,9 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             alias = Path(directory) / "alias.csv"
             alias.symlink_to(output)
             shapes.iloc[:1].assign(kernelName1="old").to_csv(output, index=False)
-            snapshot = moe._read_e2e_output(output, tuner.keys)
+            wanted = set(shapes.itertuples(index=False, name=None))
+            with tuner._e2e_serving_snapshot(output, wanted) as (_, snapshot, _):
+                pass
 
             def first():
                 atomic = moe._write_csv_atomic
@@ -336,7 +338,10 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
 
                 with mock.patch.object(moe, "_write_csv_atomic", wait_before_replace):
                     tuner._save_e2e_winners(
-                        output, shapes.iloc[:2].assign(kernelName1="first"), snapshot
+                        output,
+                        output,
+                        shapes.iloc[:2].assign(kernelName1="first"),
+                        snapshot,
                     )
 
             def second():
@@ -349,7 +354,7 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
 
                 with mock.patch.object(fcntl, "flock", signal_then_lock):
                     tuner._save_e2e_winners(
-                        alias, shapes.assign(kernelName1="second"), snapshot
+                        alias, alias, shapes.assign(kernelName1="second"), snapshot
                     )
 
             workers = [context.Process(target=fn) for fn in (first, second)]
@@ -369,6 +374,78 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             self.assertEqual(
                 rows["kernelName1"].to_dict(),
                 {32: "first", 256: "first", 512: "second"},
+            )
+
+    def test_concurrent_serving_fallback_and_overlay_changes(self):
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([131072, 32, 256])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = shapes.columns.tolist()
+        wanted = set(shapes.itertuples(index=False, name=None))
+        for fallback_file in ("output.csv", "overlay.csv"):
+            with (
+                self.subTest(fallback_file=fallback_file),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                output = Path(directory) / "output.csv"
+                overlay = Path(directory) / "overlay.csv"
+                config = os.pathsep.join(map(str, (output, overlay)))
+                fallback = Path(directory) / fallback_file
+                for source in (output, overlay):
+                    shapes.iloc[:0].assign(kernelName1="").to_csv(source, index=False)
+                row = _ptpc_shapes([32768]).assign(kernelName1="old")
+                row.to_csv(fallback, index=False)
+                with tuner._e2e_serving_snapshot(config, wanted) as (_, snapshot, _):
+                    self.assertEqual(
+                        snapshot[tuple(shapes.iloc[0])][:2],
+                        (32768, {"kernelName1": "old"}),
+                    )
+                row.assign(kernelName1="new").to_csv(fallback, index=False)
+                # A second concurrent change introduces an exact, read-only key.
+                with overlay.open("a") as stream:
+                    shapes.iloc[[1]].assign(kernelName1="external").to_csv(
+                        stream, index=False, header=False
+                    )
+                tuner._save_e2e_winners(
+                    output, config, shapes.assign(kernelName1="winner"), snapshot
+                )
+                saved = moe._read_e2e_output(output, tuner.keys)
+                self.assertEqual(
+                    saved.loc[saved.kernelName1 == "winner", "token"].tolist(), [256]
+                )
+                self.assertEqual(
+                    moe._read_e2e_output(fallback, tuner.keys)
+                    .set_index("token")
+                    .at[32768, "kernelName1"],
+                    "new",
+                )
+
+    def test_changed_smaller_tier_keeps_winner_measured_against_exact_row(self):
+        import tempfile
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune as moe
+
+        shapes = _ptpc_shapes([32768, 131072])
+        tuner = moe.FmoeTuner.__new__(moe.FmoeTuner)
+        tuner.keys = shapes.columns.tolist()
+        key = tuple(shapes.iloc[1])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output.csv"
+            rows = shapes.assign(kernelName1=["smaller", "exact"])
+            rows.to_csv(output, index=False)
+            with tuner._e2e_serving_snapshot(output, {key}) as (_, snapshot, _):
+                self.assertEqual(snapshot[key][:2], (131072, {"kernelName1": "exact"}))
+            rows.loc[0, "kernelName1"] = "new-smaller"
+            rows.to_csv(output, index=False)
+            tuner._save_e2e_winners(
+                output, output, shapes.iloc[[1]].assign(kernelName1="winner"), snapshot
+            )
+            result = moe._read_e2e_output(output, tuner.keys).set_index("token")
+            self.assertEqual(
+                result.kernelName1.to_dict(), {32768: "new-smaller", 131072: "winner"}
             )
 
     def test_e2e_tune_skips_unknown_weight_and_writes_native_fp8_key(self):
@@ -851,16 +928,16 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 with self.assertRaisesRegex(
                     ValueError, "Cannot load serving config"
                 ) as caught:
-                    tuner._gfx942_e2e_baselines(None, shapes, config)
+                    with tuner._e2e_serving_snapshot(config, set()):
+                        self.fail("invalid snapshot")
                 self.assertIn(str(second), str(caught.exception))
                 run.assert_not_called()
                 self.assertEqual(first.read_bytes(), output_before)
                 self.assertEqual(second.read_bytes(), before)
                 _ptpc_shapes([32]).assign(us=80).to_csv(second, index=False)
                 before = second.read_bytes()
-                result = tuner._gfx942_e2e_baselines(
-                    None, shapes, os.pathsep.join(map(str, (first, second)))
-                )
+                with tuner._e2e_serving_snapshot(config, set()) as (merged, _, _):
+                    result = tuner._gfx942_e2e_baselines(None, shapes, merged)
             self.assertEqual(run.call_count, 1)
             self.assertEqual(result[0]["e2e_us"], 80.0)
             self.assertEqual(second.read_bytes(), before)
@@ -896,9 +973,10 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             ):
                 AITER_CONFIGS.get_config_file.cache_clear()
                 try:
-                    tuner._gfx942_e2e_baselines(
-                        SimpleNamespace(tune_file=str(target)), shapes, target
-                    )
+                    with tuner._e2e_serving_snapshot(target, set()) as (merged, _, _):
+                        tuner._gfx942_e2e_baselines(
+                            SimpleNamespace(tune_file=str(target)), shapes, merged
+                        )
                     self.assertEqual(Path(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE), active)
                     self.assertIsNone(fmoe.cfg_2stages_stage2_fp8)
                 finally:

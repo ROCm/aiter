@@ -128,12 +128,12 @@ def default_tuned_rows(df):
 _LAST_READ: dict = {}
 
 
-def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
+def read_table(tune_file, _INDEX_COLS, dedicated, tag=None, *, share=True):
     """Read one tuned CSV into `(primary, fallback)` dicts keyed on `_INDEX_COLS`.
 
     `fallback` ignores `act_type` and is empty for a dedicated table. A `tag` keeps
     only the rows with that `_tag` (rows tuned with a swiglu_limit); such a read is
-    not shared through `_LAST_READ`.
+    not shared through `_LAST_READ`. Pass `share=False` for a temporary snapshot.
     """
     import pandas as pd
 
@@ -162,7 +162,7 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
 
     if dedicated:
         result = (primary, {})
-        if tag is None:
+        if tag is None and share:
             _LAST_READ[(tune_file, dedicated)] = result
         return result
 
@@ -192,7 +192,7 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
     fallback = df_fallback.set_index(_INDEX_COLS).to_dict("index")
 
     result = (primary, fallback)
-    if tag is None:
+    if tag is None and share:
         _LAST_READ[(tune_file, dedicated)] = result
     return result
 
