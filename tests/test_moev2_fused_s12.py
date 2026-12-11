@@ -272,36 +272,143 @@ def test_a_v2_run_that_raises_drops_its_held_stage1(hooks_on_fake_launches):
     assert launched == [later]
 
 
-# Shipped gfx950 rows (256 CUs): (gpu_differential case, kind of the stage 2 the row
-# runs).
+# Shipped gfx950 rows (256 CUs): (gpu_differential case, family of the stage-2 kernel the
+# row runs, launches the switch makes per call, output bitwise equal to the switch off).
 _GPU_CASES = [
     # dsv4_fp8fp4_tuned_fmoe.csv: FlyDSL `_fp8` stage 1, Opus stage 2 (the review's
     # repro). The switch must leave it alone.
     pytest.param(
         (64, 7168, 384, 384, 6, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
         "opus",
+        {},
+        False,
         id="opus_stage2",
     ),
-    # dsv4_fp8fp4_tuned_fmoe.csv: FlyDSL `_fp8` stage 1, FlyDSL v2-layout reduce
-    # stage 2: one `fused_v2` launch per call.
+    # dsv4_fp8fp4_tuned_fmoe.csv: FlyDSL v2-layout reduce stage 2, but a tile_n 64 stage
+    # 1 (128 threads): not held.
     pytest.param(
         (8, 7168, 384, 384, 6, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
-        "flydsl_layout",
-        id="flydsl_layout_stage2",
-    ),
-    # dsv41_fp8_tuned_fmoe.csv: FlyDSL `_fp8` stage 1, mixed FlyDSL atomic stage 2:
-    # held, then launched before (or with) the stage 2.
-    pytest.param(
-        (16, 5120, 1152, 384, 6, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
         "flydsl",
-        id="flydsl_stage2",
+        {},
+        True,
+        id="stage1_128_threads",
+    ),
+    # dsv41_fp8_tuned_fmoe.csv: FlyDSL v2-layout reduce stage 2: one `fused_v2` launch.
+    pytest.param(
+        (8, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
+        "flydsl",
+        {"fused_v2": 1},
+        True,
+        id="fused_v2",
+    ),
+    # dsv4_fp8fp4_tuned_fmoe.csv: mixed FlyDSL reduce stage 2: one `fused` launch.
+    pytest.param(
+        (64, 7168, 3072, 24, 6, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
+        "flydsl",
+        {"fused": 1},
+        True,
+        id="fused",
+    ),
+    # dsv41_fp8fp4_tuned_fmoe.csv: mixed FlyDSL atomic stage 2, which does not fuse:
+    # stage 1 is held, then launched before it.
+    pytest.param(
+        (64, 5120, 2304, 16, 3, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
+        "flydsl",
+        {"unfused": 1},
+        False,
+        id="held_then_launched_first",
     ),
 ]
 
 
+def _switch_launches_on_cpu(monkeypatch, case):
+    """Legacy `fused_moe_2stages` for `case` on a simulated gfx950 with 256 CUs (the
+    shipped tables) and CPU tensors, with the switch installed: the real dispatch, stage
+    wrappers, kernel builders and hooks, but every launch recorded instead of run.
+    Returns (the switch's launches, the stage-2 kernel name)."""
+    import dataclasses
+
+    from moe_dispatch import arch_sim
+
+    import aiter.fused_moe as fm
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.ops.flydsl import moe_kernels as mk
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+    from aiter.ops.flydsl.kernels import mxmoe_dispatcher as mxd
+
+    tok, md, inter, E, topk = case[:5]
+    # restored after the test
+    monkeypatch.setattr(mk, "_run_compiled", mk._run_compiled)
+    monkeypatch.setattr(mxd, "run_compiled", mxd.run_compiled)
+    monkeypatch.setattr(s12, "_orig_mk_run", lambda exe, args: None)
+    monkeypatch.setattr(s12, "_orig_mxd_run", lambda launch, *args, **kw: None)
+    monkeypatch.setattr(s12, "_dispatch", lambda launch, *args: None)
+    monkeypatch.setattr(s12, "_build", lambda *a: "fused kernel")
+    monkeypatch.setattr(s12, "_build_v2", lambda *a: "fused_v2 kernel")
+    monkeypatch.setattr(
+        s12, "_ready_workspace", lambda: torch.zeros(s12.WS_INTS, dtype=torch.int32)
+    )
+    monkeypatch.setattr(s12._tls, "pend", None, raising=False)
+    # what the launch arguments and the v2 scratch buffers ask of a GPU
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda *a, **k: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    s12.install()
+    with arch_sim.simulated_arch("gfx950"):
+        metadata = fm.get_2stage_cfgs(
+            tok, md, inter, E, topk, dtypes.bf16, dtypes.fp8, dtypes.fp4x2,
+            QuantType.per_1x32, True, ActivationType.Silu, False, 0, 0, True,
+            opus_weights_shuffled=True, input_dtype=dtypes.bf16,
+        )  # fmt: skip
+        stage2 = metadata.stage2
+        if not fm._stage2_is_flydsl(stage2, False):
+            # a HIP stage 2 cannot run on CPU tensors; the switch does not see it either
+            metadata = dataclasses.replace(
+                metadata,
+                stage2=functools.partial(lambda *a, **k: None, **stage2.keywords),
+            )
+        rows = (tok * topk + E * 32 + 31) // 32 * 32
+        x8 = torch.zeros(tok, md, dtype=dtypes.fp8)
+        w1 = torch.zeros(E, 2 * inter, md // 2, dtype=torch.uint8).view(dtypes.fp4x2)
+        w2 = torch.zeros(E, md, inter // 2, dtype=torch.uint8).view(dtypes.fp4x2)
+        ids = torch.zeros(rows, dtype=torch.int32)
+        before = s12.stats()
+        fm.fused_moe_2stages(
+            x8, w1, w2, topk, ids, torch.zeros(rows), torch.zeros(rows // 32,
+            dtype=torch.int32), torch.tensor([tok * topk, tok], dtype=torch.int32),
+            torch.empty(tok, md, dtype=dtypes.bf16), True, 32,
+            quant_type=QuantType.per_1x32, q_dtype_a=dtypes.fp8, q_dtype_w=dtypes.fp4x2,
+            w1_scale=torch.zeros(E * 2 * inter, md // 32, dtype=torch.uint8),
+            w2_scale=torch.zeros(E * md, inter // 32, dtype=torch.uint8),
+            _metadata=metadata, prequantized_a1=x8,
+            prequantized_a1_scale=torch.zeros(rows, md // 32, dtype=torch.uint8).view(
+                dtypes.fp8_e8m0
+            ),
+        )  # fmt: skip
+        after = s12.stats()
+    ran = {k: after[k] - before[k] for k in after if after[k] != before[k]}
+    return ran, stage2.keywords["kernelName"]
+
+
+@pytest.mark.parametrize("case,family,launches,exact", _GPU_CASES)
+def test_the_gpu_rows_make_the_launches_the_gpu_test_expects(
+    monkeypatch, case, family, launches, exact
+):
+    """On CPU, before a GPU slot: each GPU row picks the stage 2 it is there for, and the
+    switch holds, fuses or launches first exactly as the GPU test counts. A stage 1 of
+    fewer than 256 threads (tile_n 64 with one K wave) is never held: the fused kernel
+    runs 256."""
+    ran, kernel2 = _switch_launches_on_cpu(monkeypatch, case)
+    assert kernel2.split("_")[0] == family
+    assert ran == launches
+
+
 @pytest.mark.parametrize("mode", ["off", "a8w4"])
-@pytest.mark.parametrize("case,kind", _GPU_CASES)
-def test_switch_on_gives_the_switch_off_output(monkeypatch, mode, case, kind):
+@pytest.mark.parametrize("case,family,launches,exact", _GPU_CASES)
+def test_switch_on_gives_the_switch_off_output(
+    monkeypatch, mode, case, family, launches, exact
+):
     """Three calls each way, as in the review's repro: holding the Opus row's stage 1
     made calls 1 and 3 read an intermediate stage 1 had not written yet (relative L2
     error about 1.0 against the switch off)."""
@@ -322,8 +429,8 @@ def test_switch_on_gives_the_switch_off_output(monkeypatch, mode, case, kind):
 
     call = gpu_differential._make_call("a8w4", case)
     gpu_differential._clear_dispatch_caches()
-    launches = []
-    monkeypatch.setattr(fm, "kernel_bench_callable", launches)
+    bench = []
+    monkeypatch.setattr(fm, "kernel_bench_callable", bench)
     with moev2_mode(mode):
         off = [fm.fused_moe(**call).clone() for _ in range(3)]
         before = moe_fused_s12.stats()
@@ -331,20 +438,13 @@ def test_switch_on_gives_the_switch_off_output(monkeypatch, mode, case, kind):
             on = [fm.fused_moe(**call).clone() for _ in range(3)]
         torch.cuda.synchronize()
         after = moe_fused_s12.stats()
-    stage2 = [launch for name, launch in launches if name == "stage2"]
-    assert {s.keywords["kernelName"].split("_")[0] for s in stage2} == {
-        "opus" if kind == "opus" else "flydsl"
-    }
+    stage2 = [launch for name, launch in bench if name == "stage2"]
+    assert {s.keywords["kernelName"].split("_")[0] for s in stage2} == {family}
     for got, want in zip(on, off):
-        if kind == "flydsl_layout":
-            # the reduce epilog does not depend on the order of the GEMM2 atomics
+        if exact:
+            # no atomics in GEMM2: the fused output is the two-launch output
             assert torch.equal(got, want)
         else:
             torch.testing.assert_close(got, want, atol=1e-2, rtol=1.6e-2)
     ran = {k: after[k] - before[k] for k in after}
-    if kind == "opus":
-        assert ran == {"fused": 0, "fused_v2": 0, "unfused": 0}
-    elif kind == "flydsl_layout":
-        assert ran == {"fused": 0, "fused_v2": 3, "unfused": 0}
-    else:
-        assert ran["fused"] + ran["unfused"] == 3 and ran["fused_v2"] == 0
+    assert ran == {k: 3 * launches.get(k, 0) for k in ran}
