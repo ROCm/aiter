@@ -65,6 +65,22 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_fused_indexed_gated_residual": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/fused_indexed_gated_residual_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/fused_indexed_gated_residual.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-ffp-contract=off'",
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_attention": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/py_itfs_ck/attention_kernels.cu'",
@@ -140,6 +156,23 @@
         "flags_extra_hip": ["'-DENABLE_CK=0'", "'-ffp-contract=off'"],
         "extra_ldflags": "None",
         "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_mla_nvfp4_decode_prep": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/mla_nvfp4_decode_prep_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/mla/nvfp4/decode_prep.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-ffp-contract=off'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/include/opus'"
+        ],
         "verbose": "False",
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
@@ -586,6 +619,18 @@
         "verbose": "False",
         "torch_exclude": "True",
         "blob_gen_cmd": "f'{AITER_META_DIR}/hsa/codegen.py -m f4gemm --output_dir {{}}'"
+    },
+    "module_mega_mhc_asm": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/py_itfs_cu/asm_mega_mhc.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "f'{AITER_META_DIR}/hsa/codegen.py -m mega_mhc --output_dir {{}}'"
     },
     "module_mxfp8fp4gemm_asm": {
         "srcs": [
@@ -1210,7 +1255,10 @@
             "f'{AITER_CSRC_DIR}/kernels/binary_operator.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": [],
+        "flags_extra_hip": [
+            "('-fno-gpu-flush-denormals-to-zero' if all(arch in ('gfx942', 'gfx950') for arch in _build_archs_from_env(get_gfx)) else '')",
+            "('-DAITER_BINARY_KEEP_DENORMALS' if all(arch in ('gfx942', 'gfx950') for arch in _build_archs_from_env(get_gfx)) else '')"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -1280,6 +1328,24 @@
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_markov_argmax_chain": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/markov_argmax_chain.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "flags_extra_hip_per_source": {
+            "*markov_argmax_chain.cu": [
+                "-fno-gpu-flush-denormals-to-zero",
+                "-mllvm -enable-post-misched=1"
+            ]
+        },
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -1772,6 +1838,26 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
+    "module_mqa_topk_bf16_opus": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/opus_mqa_logits/mqa_topk_bf16/mqa_topk_bf16.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/opus_mqa_logits/mqa_topk_bf16/mqa_topk_bf16_gfx950.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/opus_mqa_logits/mqa_topk_bf16/mqa_topk_bf16_pybind.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-fno-honor-nans'"
+        ],
+        "flags_extra_hip_per_source": {
+            "*mqa_topk_bf16_gfx950.cu": [
+                "-mllvm -enable-post-misched=1"
+            ]
+        },
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
     "module_mha_fwd": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/kernels/mha_common.cu'",
@@ -2195,7 +2281,8 @@
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [
-            "'-DAITER_FUSED_AR_MHC_MODULE'"
+            "'-DAITER_FUSED_AR_MHC_MODULE'",
+            "f'-DOPUS_FP32_to_BF16_DEFAULT={int(os.environ.get(\"OPUS_FP32_to_BF16_DEFAULT\", 5))}'"
         ],
         "extra_ldflags": "None",
         "extra_include": [],
@@ -2261,10 +2348,13 @@
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/mhc_pybind.cu'",
             "f'{AITER_CSRC_DIR}/kernels/mhc_kernels.cu'",
-            "f'{AITER_CSRC_DIR}/kernels/mhc_post_pre_gram.cu'"
+            "f'{AITER_CSRC_DIR}/kernels/mhc_post_pre_gram.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/mhc_post_pre_gfx950.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": [],
+        "flags_extra_hip": [
+            "f'-DOPUS_FP32_to_BF16_DEFAULT={int(os.environ.get(\"OPUS_FP32_to_BF16_DEFAULT\", 5))}'"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -2385,6 +2475,7 @@
     "module_mla_decode_opus": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/kernels/mla/opus_mla_decode_fwd.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/mla/opus/mla_decode_a8w8_flat_32mx4_64nx1.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_decode_mxfp8_16mx8_32nx1.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_decode_a8w8_16mx1_32nx4.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_global_load.hpp'",
@@ -2393,7 +2484,8 @@
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [
-            "'-ffast-math'"
+            "'-ffast-math'",
+            "'-mllvm --amdgpu-mfma-vgpr-form'"
         ],
         "extra_ldflags": "None",
         "extra_include": [],
@@ -2412,6 +2504,19 @@
             "'-fno-slp-vectorize'",
             "'-mllvm -disable-machine-sink'"
         ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_fused_moe_router": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/fused_moe_router_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/fused_moe_router.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",

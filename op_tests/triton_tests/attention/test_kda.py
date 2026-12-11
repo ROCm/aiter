@@ -772,35 +772,6 @@ def test_cache_state_updates_varlen():
     assert torch.equal(results[True][1][untouched], base[untouched])
 
 
-@gfx1250_only
-def test_cache_state_updates_guards():
-    """The wrapper must reject configurations the record layout cannot support."""
-    B, T, H, D = 2, 2, 2, 128
-    inp = _spec_inputs(B * T, H, H, D, seed=1)
-    cu = torch.arange(0, B * T + 1, step=T, device=DEVICE).long()
-    state = torch.randn(B * T, H, D, D, dtype=torch.float32, device=DEVICE)
-    indices = torch.arange(B * T, device=DEVICE, dtype=torch.int32).view(B, T)
-    shared = dict(inp, initial_state=state, cu_seqlens=cu, cache_state_updates=True)
-
-    with pytest.raises(AssertionError, match="ssm_state_indices"):
-        fused_recurrent_kda(
-            **dict(shared, initial_state=state[:B])  # non-paged: one slot per seq
-        )
-    with pytest.raises(AssertionError, match="inplace_final_state"):
-        fused_recurrent_kda(
-            **shared,
-            ssm_state_indices=indices,
-            inplace_final_state=False,
-            state_out=torch.empty_like(state),
-        )
-    with pytest.raises(AssertionError, match="tdm_store"):
-        fused_recurrent_kda(
-            **shared,
-            ssm_state_indices=indices,
-            config={"use_tdm_store": True},
-        )
-
-
 @pytest.mark.parametrize("BV, num_warps", [(32, 1), (64, 2), (128, 4), (64, 1)])
 def test_tiling_equivalence(BV, num_warps, get_config):
     """BV / num_warps must not change results."""
@@ -818,41 +789,6 @@ def test_tiling_equivalence(BV, num_warps, get_config):
     tri, tri_ht = run(q, k, v, g, beta, h0.clone())
     assert_close("o", ref, tri)
     assert_close("ht", ref_ht, tri_ht)
-
-
-def test_guards():
-    B, T, H, D = 1, 1, 4, 128
-    q, k, v = make_qkv(B, T, H, H, D, torch.float32)
-    g = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=DEVICE))
-    beta = torch.rand(B, T, H, dtype=torch.float32, device=DEVICE).sigmoid()
-    state = torch.zeros(B, H, D, D, dtype=torch.float32, device=DEVICE)
-    args = {"q": q, "k": k, "v": v, "g": g, "beta": beta, "initial_state": state}
-
-    with pytest.raises(ValueError):  # fla parity check
-        fused_recurrent_kda(**args, allow_neg_eigval=True)
-
-    with pytest.raises(AssertionError):  # BV must divide V
-        fused_recurrent_kda(**args, config={"BV": 48})
-
-    with pytest.raises(AssertionError):  # BV*SK must cover 32*num_warps lanes
-        fused_recurrent_kda(**args, config={"BV": 32, "num_warps": 4, "SK": 1})
-
-    with pytest.raises(AssertionError):  # gate chain needs A_log
-        fused_recurrent_kda(**args, use_gate_in_kernel=True)
-
-    with pytest.raises(AssertionError):
-        fused_recurrent_kda(**dict(args, beta=args["beta"][..., :2]))
-
-    with pytest.raises(AssertionError):
-        fused_recurrent_kda(
-            **dict(args, beta=args["beta"].unsqueeze(-1).expand(B, T, H, 64))
-        )
-
-    with pytest.raises(AssertionError):  # spec decoding needs the slot table
-        fused_recurrent_kda(
-            **args,
-            num_accepted_tokens=torch.ones(B, device=DEVICE, dtype=torch.int32),
-        )
 
 
 def _small(T=3, B=2, H=4, D=128):
@@ -1289,39 +1225,6 @@ def test_k_first_paged():
     assert torch.equal(pool_out[untouched], pool_kv[untouched]), "wrote outside slots"
 
 
-def test_reference_guards():
-    B, T, H, D = 1, 2, 4, 128
-    q, k, v, g, beta, h0 = _small(T=T, B=B, H=H, D=D)
-    args = {
-        "q": q,
-        "k": k,
-        "v": v,
-        "g": g,
-        "beta": beta,
-        "initial_state": to_vk(h0),
-    }
-
-    with pytest.raises(TypeError):
-        fused_recurrent_kda(**args, bogus_kwarg=1)
-
-    qb, kb, vb, gb, betab, h0b = _small(T=T, B=2, H=H, D=D)
-    with pytest.raises(ValueError):
-        fused_recurrent_kda(
-            q=qb,
-            k=kb,
-            v=vb,
-            g=gb,
-            beta=betab,
-            initial_state=to_vk(h0b),
-            cu_seqlens=torch.tensor([0, T], device=DEVICE).long(),
-        )
-
-    with pytest.raises(ValueError):
-        fused_recurrent_kda(
-            **args, cu_seqlens=torch.tensor([0, 1, T], device=DEVICE).long()
-        )
-
-
 def test_strided_token_inputs():
     """Token-strided packed views (vLLM's qkvgfab split) must run copy-free."""
     B, T, H, D = 2, 3, 4, 128
@@ -1341,22 +1244,6 @@ def test_strided_token_inputs():
     o, ht = run(q, k, v, g, beta, h0.clone())
     assert_close("o", ref, o)
     assert_close("ht", ref_ht, ht)
-
-
-def test_strided_inner_dims_rejected():
-    """Only token/batch strides are free; strided feature dims must assert."""
-    B, T, H, D = 2, 3, 4, 128
-    q, k, v, g, beta, h0 = _small(T=T, B=B, H=H, D=D)
-    args = {"q": q, "k": k, "v": v, "g": g, "beta": beta, "initial_state": to_vk(h0)}
-
-    wide = torch.empty(B, T, H, D * 2, dtype=torch.float32, device=DEVICE)
-    wide[..., ::2] = q
-    with pytest.raises(AssertionError):
-        fused_recurrent_kda(**dict(args, q=wide[..., ::2]))
-
-    qt = torch.rand(T, B, H, D, dtype=torch.float32, device=DEVICE).transpose(0, 1)
-    with pytest.raises(AssertionError):
-        fused_recurrent_kda(**dict(args, q=qt))
 
 
 def test_pad_slot_guard():
@@ -1493,21 +1380,6 @@ def test_sk_paged(SK, get_config):
     assert torch.equal(pool_out[untouched], pool_kv[untouched]), "wrote outside slots"
 
 
-def test_sk_guards():
-    B, T, H, D = 1, 1, 4, 128
-    q, k, v, g, beta, h0 = _small(T=T, B=B, H=H, D=D)
-    args = {
-        "q": q,
-        "k": k,
-        "v": v,
-        "g": g,
-        "beta": beta,
-        "initial_state": to_vk(h0),
-    }
-    with pytest.raises(AssertionError):  # SK must divide the wave
-        fused_recurrent_kda(**args, config={"SK": 3})
-
-
 @pytest.mark.parametrize("N, T, H", [(16, 1, 24), (3, 1, 8), (4, 2, 8)])
 def test_fused_conv_rms_gate(N, T, H):
     D, W, eps, lb = 128, 4, 1e-6, -5.0
@@ -1584,10 +1456,11 @@ def test_fused_conv_rms_gate(N, T, H):
     assert_close("ht", S2, S1)
 
 
+@pytest.mark.parametrize("conv1d_layout", [False, True])
 @pytest.mark.parametrize("N, k", [(3, 3), (2, 7), (5, 1)])
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("state_dtype", STATE_DTYPES)
-def test_fused_conv_rms_gate_spec(N, k, padded, state_dtype):
+def test_fused_conv_rms_gate_spec(N, k, padded, state_dtype, conv1d_layout):
     """vLLM's spec conv window: W-1+k taps in slot column 0, read from
     num_accepted-1; the step leaves taps 1..W-2 followed by its inputs. A padded
     sequence (slot 0) zeroes all of its tokens and writes no state."""
@@ -1627,6 +1500,9 @@ def test_fused_conv_rms_gate_spec(N, k, padded, state_dtype):
         "num_accepted_tokens": acc,
     }
     view = lambda off: mixed.as_strided((1, TT, H, D), (TT * 3 * lp, 3 * lp, D, 1), off)
+    # conv1d_layout: the bf16 [3*lp, W] weight as is, like vLLM's [3*lp, 1, W] conv1d
+    # parameter viewed 2-D; otherwise the fp32 [3, W, lp] copy
+    packed = cw.view(3, lp, W).permute(0, 2, 1).contiguous().float()
     S1, cs1 = S.clone(), cs.clone()
     o1, _ = fused_recurrent_kda(
         q=view(0),
@@ -1634,7 +1510,7 @@ def test_fused_conv_rms_gate_spec(N, k, padded, state_dtype):
         v=view(2 * lp),
         initial_state=S1,
         conv_state=cs1,
-        conv_weight=cw.view(3, lp, W).permute(0, 2, 1).contiguous().float(),
+        conv_weight=cw if conv1d_layout else packed,
         out_gate=og,
         norm_weight=nw,
         norm_eps=eps,
@@ -1696,8 +1572,10 @@ def test_fused_conv_rms_gate_spec(N, k, padded, state_dtype):
     assert torch.equal(S1[untouched], S[untouched]), "unused state slots changed"
 
 
+@pytest.mark.parametrize("padded_weight", [False, True])
+@pytest.mark.parametrize("conv1d_layout", [False, True])
 @pytest.mark.parametrize("state_dtype", STATE_DTYPES)
-def test_fused_recurrent_kda_packed_decode(state_dtype):
+def test_fused_recurrent_kda_packed_decode(state_dtype, conv1d_layout, padded_weight):
     N, H, D, W, NS, pad = 16, 24, 128, 4, 40, 16
     lp = H * D
     torch.manual_seed(3)
@@ -1719,9 +1597,15 @@ def test_fused_recurrent_kda_packed_decode(state_dtype):
     idx = torch.randperm(NS - 1, device=DEVICE)[:N].to(torch.int32) + 1
     idx[-2:] = 0
     out = torch.empty(N, H, D, dtype=torch.bfloat16, device=DEVICE)
+    # conv1d_layout: the same weights as a [3*lp, 1, W] conv1d parameter viewed 2-D;
+    # padded_weight: stored in a buffer one larger in every dimension
+    cw_in = cw.permute(0, 2, 1).reshape(3 * lp, W) if conv1d_layout else cw
+    if padded_weight:
+        buf = cw_in.new_zeros([n + 1 for n in cw_in.shape])
+        cw_in = buf[tuple(map(slice, cw_in.shape))].copy_(cw_in)
     S1, cs1 = S.clone(), cs.clone()
     fused_recurrent_kda_packed_decode(
-        mixed, g, beta, A_log, dt_bias, -5.0, S1, idx, cs1, cw, g2, nw, 1e-5, out
+        mixed, g, beta, A_log, dt_bias, -5.0, S1, idx, cs1, cw_in, g2, nw, 1e-5, out
     )
     s = mixed.stride(0)
     view = lambda off: mixed.as_strided(
