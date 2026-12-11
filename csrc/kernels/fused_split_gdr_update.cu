@@ -175,16 +175,21 @@ __global__ __launch_bounds__(BV) void fused_split_gdr_update_kernel(
 
         if(use_vec2)
         {
-            const int base = 2 * lane;
             if constexpr(SMEM_PAD)
             {
+                const int base = 2 * lane;
                 load_bf16x2_padded_fast<BK_QTR>(smem_k, x_t + k_dim_off, base);
                 load_bf16x2_padded_fast<BK_QTR>(smem_q, x_t + q_dim_off, base);
             }
             else
             {
-                load_bf16x2(smem_k, x_t + k_dim_off, base, K, BK);
-                load_bf16x2(smem_q, x_t + q_dim_off, base, K, BK);
+                // One pass covers 2 * BV elements; BK = 256 needs two passes.
+#pragma unroll
+                for(int base = 2 * lane; base < BK; base += 2 * BV)
+                {
+                    load_bf16x2(smem_k, x_t + k_dim_off, base, K, BK);
+                    load_bf16x2(smem_q, x_t + q_dim_off, base, K, BK);
+                }
             }
         }
         else
