@@ -270,6 +270,12 @@ def _own_stage2_fp8_table():
     return table[0], {}
 
 
+def exact_key(problem):
+    """The key of `problem`'s exact row, the first `lookup` tries."""
+    keys = problem.log_keys()
+    return keys[:7] + (str(problem.activation.activation),) + keys[8:]
+
+
 def lookup(problem, tables=None):
     """The tuned row for `problem` (the legacy `_lookup_cfg`), or None."""
     return lookup_with_tier(problem, tables)[0]
@@ -285,11 +291,11 @@ def lookup_with_tier(problem, tables=None):
     c2s = table_for(problem) if tables is None else tables
     if not c2s:
         return None, None
-    keys, keys_disabled = lookup_keys(problem)
+    _, keys_disabled = lookup_keys(problem)
     dedicated = problem.extras.get("tuned_table") is not None
     token = problem.shape.m
     primary, fallback = c2s
-    lookup_keys_ = keys[:7] + (str(problem.activation.activation),) + keys[8:]
+    lookup_keys_ = exact_key(problem)
     tier = token
     result = primary.get(lookup_keys_, None)
     if result is None and not dedicated:

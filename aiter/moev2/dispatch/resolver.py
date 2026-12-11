@@ -491,6 +491,29 @@ def match_row(problem, plans, row):
     return f"no segments run kernelName1={k1}, kernelName2={k2}"
 
 
+def _row_values(row, kernel_name1=None):
+    """`(nt, run_1stage, xbf16, flat)` of tuned `row`, read as legacy reads them;
+    `kernel_name1`: the 1-stage kernel run in place of the row's (retargeted)."""
+    nt = False
+    if "nt" in row:
+        try:
+            nt = bool(int(float(row["nt"])))
+        except (TypeError, ValueError):
+            pass  # blank or malformed column: keep the pre-column behaviour
+    run_1stage = row.get("run_1stage", False)
+    if kernel_name1 is None:
+        kernel_name1 = row["kernelName1"]
+    if "xbf16" in row:
+        xbf16 = run_1stage and bool(int(row["xbf16"]))
+    else:
+        xbf16 = run_1stage and "blockscaleBf16" in str(kernel_name1)
+    if "flat" in row and run_1stage:
+        flat = AsmMoeMode(int(row["flat"]))
+    else:
+        flat = AsmMoeMode.SORTED
+    return nt, run_1stage, xbf16, flat
+
+
 def _stage1(segment):
     """Whether `segment` is a stage 1: it covers GEMM1 but not GEMM2."""
     first, last = segment.covers
@@ -914,17 +937,8 @@ def resolve(problem, segments, emit_on_raise=True, *, row=None) -> Resolution:
             "moe_ck2stages" in name for name in tuned_names
         ):
             _require_shuffled_ck_fp8(problem, logs, explain, emit_on_raise)
-        use_non_temporal_load = False
         block_m = cfg["block_m"]
         nt_override = overrides.nt_override() if row is None else -1
-        if nt_override != -1:
-            use_non_temporal_load = bool(nt_override)
-        elif "nt" in cfg:
-            try:
-                use_non_temporal_load = bool(int(float(cfg["nt"])))
-            except (TypeError, ValueError):
-                # blank or malformed column: keep the pre-column behaviour
-                use_non_temporal_load = False
         ksplit = 0 if row is None and overrides.ksplit_disabled() else cfg["ksplit"]
         kernelName1 = cfg["kernelName1"]
         kernelName2 = cfg["kernelName2"]
@@ -939,14 +953,8 @@ def resolve(problem, segments, emit_on_raise=True, *, row=None) -> Resolution:
                 )
                 logs.append((INFO, message))
                 kernelName1 = retargeted
-        if "xbf16" in cfg:
-            run_1stage_xbf16 = run_1stage and bool(int(cfg["xbf16"]))
-        else:
-            run_1stage_xbf16 = run_1stage and "blockscaleBf16" in str(kernelName1)
-        if "flat" in cfg:
-            flat = AsmMoeMode(int(cfg["flat"])) if run_1stage else AsmMoeMode.SORTED
-        else:
-            flat = AsmMoeMode.SORTED
+        row_nt, _, run_1stage_xbf16, flat = _row_values(cfg, kernelName1)
+        use_non_temporal_load = bool(nt_override) if nt_override != -1 else row_nt
         if not problem.any_shuffled and not run_1stage:
             message = (
                 f"[fused_moe] tuned config found for {keys} but is_shuffled=False. "
