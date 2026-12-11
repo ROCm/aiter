@@ -3822,3 +3822,128 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+# A captured launch keeps its kernel, grid and scalar arguments, `num_seqs`
+# among them; replays only see new data in the captured buffers. The replay
+# must match an eager call on that data, for every `num_seqs` class (== 1,
+# divisible by 16, other) and for context lengths other than the captured ones.
+@pytest.mark.parametrize("num_seqs", [1, 13, 16, 56])
+@pytest.mark.parametrize("query_len", [1, 9])
+@pytest.mark.parametrize("sliding_window", [None, 512])
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, e4m3_dtype])
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+@torch.inference_mode()
+def test_triton_unified_attn_graph_replay(
+    num_seqs: int,
+    query_len: int,
+    sliding_window: int | None,
+    kv_dtype: torch.dtype,
+    backend: str,
+) -> None:
+    if backend == "gluon" and not _is_gluon_available():
+        pytest.skip(f"skip gluon backend, not available on {DEVICE_ARCH}")
+    max_kv_len = 4096
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        _sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        _max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _maybe_quant_query,
+        _query_scales,
+        q_descale,
+        k_descale,
+        v_descale,
+        _output_scale,
+    ) = generate_data(
+        seq_lens=[(query_len, max_kv_len)] * num_seqs,
+        num_blocks=4096,
+        block_size=64,
+        head_size=128,
+        num_heads=(8, 1),
+        sliding_window=sliding_window,
+        kv_dtype=kv_dtype,
+        device="cuda",
+    )
+
+    def run(out: torch.Tensor) -> None:
+        unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=out,
+            cu_seqlens_q=cu_query_lens,
+            seqused_k=kv_lens,
+            max_seqlen_q=max_query_len,
+            max_seqlen_k=max_kv_len,
+            softmax_scale=scale,
+            causal=True,
+            window_size=window_size,
+            block_table=block_tables,
+            softcap=0,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            backend=backend,
+        )
+
+    run(output)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(output)
+
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    is_fp8 = kv_dtype.itemsize == 1
+    atol, rtol = (1.5e-1, 1.5e-1) if is_fp8 else (1.5e-2, 1e-2)
+    for _ in range(4):
+        new_kv_lens = torch.randint(
+            query_len,
+            max_kv_len + 1,
+            (num_seqs,),
+            generator=gen,
+            dtype=torch.int32,
+            device="cuda",
+        )
+        kv_lens.copy_(new_kv_lens)
+        perm = torch.randperm(block_tables.shape[1], generator=gen, device="cuda")
+        block_tables.copy_(block_tables[:, perm])
+        query.copy_(
+            torch.randn(
+                query.shape, generator=gen, dtype=torch.float32, device="cuda"
+            ).to(query.dtype)
+        )
+        graph.replay()
+        expected = torch.empty_like(output)
+        run(expected)
+        assert torch.equal(output, expected)
+        ref_output = ref_paged_attn(
+            query=query,
+            key_cache=key_cache_orig,
+            value_cache=value_cache_orig,
+            query_lens=[query_len] * num_seqs,
+            kv_lens=new_kv_lens.tolist(),
+            block_tables=block_tables,
+            scale=scale,
+            out_dtype=output.dtype,
+            sliding_window=sliding_window,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+        torch.testing.assert_close(
+            output.to(torch.float32),
+            ref_output.to(torch.float32),
+            atol=atol,
+            rtol=rtol,
+        )
