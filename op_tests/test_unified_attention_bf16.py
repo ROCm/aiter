@@ -338,8 +338,25 @@ from aiter.ops.flydsl import unified_attention_bf16 as fly
 
 D, DV, GQA = 192, 128, 16
 seqs, ctx, page = 8, 1024, 128
-pages = -(-ctx // page)
 dev = "cuda"
+
+# Whether a uniform decode launch fused task pairs into one CTA. The two are
+# separate executables, chosen on the live task count, so a cache built from
+# short contexts alone holds only one of them. The varlen launches share this
+# compiler but not the choice.
+from aiter.ops.flydsl.kernels.pa_decode_pingpong import compile_pa_decode_pingpong
+
+paired = []
+_lazy = compile_pa_decode_pingpong.lazy
+
+
+def _spy(**kw):
+    if "pair_ctas" in kw:
+        paired.append(kw["pair_ctas"])
+    return _lazy(**kw)
+
+
+compile_pa_decode_pingpong.lazy = _spy
 
 
 def optimized(kv, native):
@@ -371,13 +388,14 @@ def optimized(kv, native):
     )
 
 
-def packed(kv, window, qlen):
-    # A decode (qlen 1) or paired-decode (qlen 2) batch. Both sit under the
-    # auto threshold, so they are asked for explicitly: left to the heuristic
-    # they would be declined and nothing would be launched or cached.
+def packed(kv, window, qlen, length=ctx):
+    # A decode (qlen 1) or two-query (qlen 2) batch. Both sit under the auto
+    # threshold, so they are asked for explicitly: left to the heuristic they
+    # would be declined and nothing would be launched or cached.
     dt = torch.float8_e4m3fn if kv == "fp8" else torch.bfloat16
     descale = torch.ones(1, dtype=torch.float32, device=dev) if kv == "fp8" else None
-    tokens = seqs * qlen
+    tokens, pages = seqs * qlen, -(-length // page)
+    paired.clear()
     return fly.unified_attention_flydsl(
         torch.randn(tokens, GQA, D, device=dev, dtype=torch.bfloat16),
         torch.zeros(seqs * pages + 1, page, 1, D, device=dev, dtype=dt),
@@ -385,8 +403,8 @@ def packed(kv, window, qlen):
         torch.empty(tokens, GQA, DV, device=dev, dtype=torch.bfloat16),
         torch.arange(seqs + 1, dtype=torch.int32, device=dev) * qlen,
         qlen,
-        torch.full((seqs,), ctx, dtype=torch.int32, device=dev),
-        ctx,
+        torch.full((seqs,), length, dtype=torch.int32, device=dev),
+        length,
         D**-0.5,
         True,
         (window, 0) if window else (-1, -1),
@@ -434,7 +452,14 @@ for kv in ("bf16", "fp8"):
     for window in (0, 127):
         for qlen in (1, 2):
             assert packed(kv, window, qlen) is not None, f"declined {kv} {window}"
+            assert not any(paired), f"{kv} {window} q{qlen} fused pairs"
             print(f"ok {kv} {window} q{qlen}", flush=True)
+    # Live tasks per KV head grow with the context, so this is the same batch
+    # over a long enough cache to cross the one-CTA-per-CU threshold and
+    # compile the fused variant instead.
+    assert packed(kv, 0, 1, length=16384) is not None, f"declined long {kv}"
+    assert all(paired) and paired, f"{kv} did not fuse pairs: {paired}"
+    print(f"ok {kv} paired", flush=True)
     assert direct(kv) is not None, f"declined direct {kv}"
     print(f"ok direct {kv}", flush=True)
 
@@ -452,13 +477,17 @@ def _aot_child(home, run_only):
     import subprocess
     import sys
 
-    # Both roots, not just HOME: the package points the runtime cache at a
-    # copy bundled in the checkout when there is one, and that copy would
-    # answer for the cache this is meant to be testing.
+    # Every root, not just HOME. The package points the runtime cache at a copy
+    # bundled in the checkout when there is one, and the AOT root and mode are
+    # read from the environment at each call: an inherited root would answer
+    # for the cache this is meant to be testing, and an inherited mode of 0
+    # would mean there was no such cache to begin with.
     env = dict(
         os.environ,
         HOME=str(home),
         FLYDSL_RUNTIME_CACHE_DIR=str(home / "runtime"),
+        AITER_FLYDSL_AOT_CACHE_DIR=str(home / "runtime" / "aot"),
+        AITER_FLYDSL_AOT_CACHE="1",
     )
     if run_only:
         # Refuse to compile, so finishing is proof that nothing had to be.
@@ -492,7 +521,7 @@ def test_aot_cache_is_reused_by_a_fresh_process(tmp_path):
     assert reused.returncode == 0, reused.stderr[-3000:]
     # The same launches as the populating run, not a subset: a kernel the
     # second process skipped would never be asked for from the cache.
-    assert reused.stdout == built.stdout and built.stdout.count("ok ") >= 10
+    assert reused.stdout == built.stdout and built.stdout.count("ok ") >= 15
 
     # The same run against a cache that was never populated has to fail, or
     # the assertion above would hold for a process that compiled everything.
@@ -1306,8 +1335,9 @@ def test_varlen_optimized_logits_at_the_softmax_sentinel(
     log2_max, kv, monkeypatch, route_spy
 ):
     """Softmax is shift invariant, so a row attends the same way wherever its
-    maximum sits against the NREF_UNSET marker. On the marker the reference the
-    row stores is the marker itself; below it the scores underflow exp2 instead
+    maximum sits against the NREF_UNSET marker. On the marker is where the
+    reference a row derives from its own scores collides with the marker and
+    has to be moved off it; below the marker the scores underflow exp2 instead
     of overflowing it. Neither case reaches the tile-sum test."""
     if torch.cuda.get_device_properties(0).multi_processor_count != 256:
         pytest.skip("the optimized varlen kernel runs on 256-CU parts")
@@ -1350,11 +1380,9 @@ def test_varlen_optimized_split_partition_on_the_softmax_sentinel(
     2048 log2 units under it. The reducer has to take that partition; reading
     it as empty loses the whole row.
 
-    A split block's last partition also lies past the causal limit of the
-    block's earliest rows, so those rows meet a wholly masked partition and
-    have to come out of it still carrying no reference. One that came out
-    carrying a real-looking reference would win the reducer's maximum on the
-    strength of having seen nothing."""
+    Each partition starts with no reference, so this is also where a reference
+    derived in one partition has to survive the reducer's comparison with the
+    others."""
     if torch.cuda.get_device_properties(0).multi_processor_count != 256:
         pytest.skip("the optimized varlen kernel runs on 256-CU parts")
     # The shortest blocks of this prefill split several ways, over at least
@@ -1435,7 +1463,9 @@ def test_varlen_optimized_rescaling_a_row_whose_reference_stays(
     want = (ctx // 2) / seen.float()
     got = out[0::2].float()
     err = (got - want[:, None, None]).abs() / want[:, None, None]
-    # Loose enough for bf16 to round the answer, far under one lost rescale.
+    # Wide enough for bf16 to round the answer. A single mis-weighted rescale
+    # falls under this bound; what it catches is their accumulation over the
+    # cache's tiles, which is the only way the error becomes visible.
     assert err.max() < 1e-2, f"relative error {err.max():.3%}"
 
 
@@ -1627,18 +1657,27 @@ def test_aot_jobs_keep_cu_specific_route_inputs():
 
 
 @pytest.mark.parametrize("max_tokens", [32, 2048, 32768])
-def test_aot_every_batch_size_is_reachable_under_a_narrow_token_budget(max_tokens):
+@pytest.mark.parametrize("window", [0, 127], ids=["full", "window"])
+def test_aot_every_batch_size_is_reachable_under_a_narrow_token_budget(
+    window, max_tokens
+):
     """A serving engine hands over its whole metadata buffer even when it has
     fewer query tokens than rows; the surplus rows are empty. The query-block
     map is compiled per row count, so a batch size that produced no point at
     all would leave that kernel missing from the cache for every batch of that
-    size, whatever the deployment's token budget."""
+    size, whatever the deployment's token budget.
+
+    Full attention and sliding window build their varlen job lists by
+    different routes, so this reads the jobs each one publishes rather than
+    the point generator they share.
+    """
     from aiter.aot.flydsl import unified_attention_bf16 as aot
 
-    batches = aot._batches(1, dense=True, cu_num=256)
-    points = aot._points("varlen", 127, 1, batches, None, max_tokens, 256)
-    assert {p[0] for p in points} == set(batches)
-    # Rows beyond the budget are empty, which still means one query each.
+    jobs = aot.jobs_for_shape(128, 1, window, None, D**-0.5, max_tokens, cu_num=256)
+    varlen = [job for job in jobs if job["route"] == "varlen"]
+    points = [point for job in varlen for point in aot._job_points(job)]
+    assert {p[0] for p in points} >= set(aot._batches(1, dense=False, cu_num=256))
+    # Rows beyond the budget are empty, which still leaves one query each.
     assert all(1 <= p[2] <= p[1] for p in points)
 
 
@@ -1710,6 +1749,10 @@ def test_aot_shape_declines_surplus_fields_and_unreachable_modes():
         aot.parse_shape("128:2:0:none:fp8_mfma")
     with pytest.raises(ValueError, match="optimized varlen route"):
         aot.parse_shape("128:1:127:f32:fp8_mfma")
+    # Full attention with a sink builds no varlen jobs at all, so it cannot
+    # reach the route either, geometry notwithstanding.
+    with pytest.raises(ValueError, match="optimized varlen route"):
+        aot.parse_shape("128:1:0:f32:fp8_mfma")
     # The reachable one still parses, and page 64 is fine without the mode.
     assert aot.parse_shape("128:1:0:none:fp8_mfma")[4] == "fp8_mfma"
     assert aot.parse_shape("64:1:0:none:fp8")[4] == "fp8"

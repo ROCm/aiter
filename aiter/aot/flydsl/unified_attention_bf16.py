@@ -149,6 +149,19 @@ def _varlen_tokens(num_seqs: int, max_tokens: int) -> list[int]:
     )
 
 
+def _varlen_token_counts(num_seqs: int, max_tokens: int) -> list[int]:
+    """``_varlen_tokens``, or one padded count when the budget is the smaller.
+
+    A serving engine hands over its whole metadata buffer even when it has
+    fewer query tokens than rows; the surplus rows are empty. The query-block
+    map is compiled per row count, so a batch size left with no count at all
+    would leave that kernel missing for every batch of that size. Both the
+    full-attention and the sliding-window job lists go through here, because
+    an engine pads either one.
+    """
+    return _varlen_tokens(num_seqs, max_tokens) or [max_tokens]
+
+
 def _contexts(window: int, min_context: int, cu_num: int) -> tuple[int, ...]:
     if window:
         # A window launch is independent of the KV length.
@@ -178,15 +191,7 @@ def _points(
             for c in _contexts(window, query_length, cu_num):
                 points.append((s, s * query_length, query_length, c))
             continue
-        counts = _varlen_tokens(s, max_tokens)
-        if not counts:
-            # The token budget cannot give every row of this batch a query. A
-            # serving engine still hands over its whole metadata buffer, with
-            # the surplus rows empty, and the query-block map is compiled per
-            # row count, so dropping these batches leaves that kernel missing
-            # for every row count above the budget.
-            counts = [max_tokens]
-        for t in counts:
+        for t in _varlen_token_counts(s, max_tokens):
             if tokens is not None and t != tokens:
                 continue
             # One long sequence, the rest a token each, or all of them one
@@ -254,16 +259,23 @@ def parse_shape(spec: str) -> tuple[int, int, int, str | None, str]:
     if kv not in _KV_MODES:
         raise ValueError(f"KV mode must be one of {_KV_SPELLINGS}, got {kv!r}")
     if _KV_MODES[kv][1] and (
-        page != _NATIVE_FP8_PAGE or kv_heads != _NATIVE_FP8_KV_HEADS or window
+        page != _NATIVE_FP8_PAGE
+        or kv_heads != _NATIVE_FP8_KV_HEADS
+        or window
+        or sink is not None
     ):
         # The flag would be set for a replay that cannot reach the optimized
         # route, so the job would build the ordinary kernel under an opt-in name
-        # and ship nothing extra. Refusing says so instead of pretending.
+        # and ship nothing extra. Refusing says so instead of pretending. Full
+        # attention with a sink is in the list because it builds no varlen jobs
+        # at all, which is where the route lives.
         raise ValueError(
             f"{kv!r} needs the optimized varlen route: page "
-            f"{_NATIVE_FP8_PAGE}, {_NATIVE_FP8_KV_HEADS} KV head and full "
-            f"attention, got page {page}, {kv_heads} KV heads and "
-            f"{f'window {window}' if window else 'full attention'}"
+            f"{_NATIVE_FP8_PAGE}, {_NATIVE_FP8_KV_HEADS} KV head, full "
+            f"attention and no sink, got page {page}, {kv_heads} KV "
+            f"head{'' if kv_heads == 1 else 's'}, "
+            f"{f'window {window}' if window else 'full attention'} and "
+            f"{f'a {sink} sink' if sink else 'no sink'}"
         )
     return page, kv_heads, window, sink, kv
 
@@ -318,7 +330,7 @@ def jobs_for_shape(
             slices += [
                 ("varlen", 0, (s,), t)
                 for s in sparse
-                for t in _varlen_tokens(s, max_tokens)
+                for t in _varlen_token_counts(s, max_tokens)
             ]
     jobs = []
     for route, q, batches, tokens in slices:
