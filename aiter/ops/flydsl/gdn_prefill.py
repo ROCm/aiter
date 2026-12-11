@@ -186,13 +186,22 @@ def flydsl_gdn_prefill_front(
     metadata: CausalConvPrefillMetadata | None = None,
     *,
     qkvz_layout: str,
+    cache_indices_in: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Conv + SiLU + split + q/k L2 norm of a varlen prefill batch.
 
     ``qkvz`` [T, >= 2HD + HVD] holds the packed sequences given by ``query_start_loc``
-    [N + 1]; ``cache_indices`` [N] picks each sequence's conv state slot (-1 = pad, no
-    output, no state update); ``has_initial_state`` [N] says whether the slot holds
-    the state of earlier tokens. ``metadata`` is the batch's
+    [N + 1]; ``cache_indices`` [N] picks each sequence's destination conv state slot.
+    ``cache_indices_in`` [N] optionally picks separate source slots, defaulting to
+    ``cache_indices``. A negative source slot denotes padding: no output or state
+    update. A negative destination with a valid source computes the output and
+    writes no state. ``has_initial_state`` [N] says whether the source holds earlier
+    tokens. Every non-negative slot in either table must be below the number of
+    slots, and live destinations must be unique within the batch. A destination
+    must not be another sequence's source: shared read-only checkpoints are
+    allowed, but another sequence must not overwrite them during this launch.
+    In-place read/write for the same sequence remains supported.
+    ``metadata`` is the batch's
     ``build_causal_conv_prefill_metadata`` built from this ``query_start_loc``, with
     ``CHUNK_TOKENS`` (128) in its ``block_sizes``: the grid has one row per 128-token
     chunk of each sequence (no empty rows for a ragged batch). Without it, the op
@@ -200,7 +209,8 @@ def flydsl_gdn_prefill_front(
     it builds that grid from the metadata's host lengths (a host-to-device copy).
 
     Returns q, k (L2-normalised) ``[1, T, H, 128]`` and v ``[1, T, HV, 128]``, bf16,
-    contiguous. The conv state of each live slot is updated in place.
+    contiguous. Each live destination is updated in the same conv state pool;
+    separate source slots are not modified.
     """
     D, H, HV = _HEAD_DIM, num_k_heads, num_v_heads
     _require(
@@ -223,9 +233,15 @@ def flydsl_gdn_prefill_front(
         return t.to(torch.int32).contiguous()
 
     cache_indices = _index(cache_indices, "cache_indices")
+    cache_indices_in = (
+        cache_indices
+        if cache_indices_in is None
+        else _index(cache_indices_in, "cache_indices_in")
+    )
     qsl_in = query_start_loc
     query_start_loc = _index(query_start_loc, "query_start_loc")
     N = cache_indices.numel()
+    _require(cache_indices_in.numel() == N, "cache_indices_in must have N entries")
     _require(
         query_start_loc.numel() == N + 1, "query_start_loc must have N + 1 entries"
     )
@@ -273,6 +289,7 @@ def flydsl_gdn_prefill_front(
             conv_weight,
             conv_state,
             cache_indices,
+            cache_indices_in,
             has_init,
             query_start_loc,
             grid.sequence_ids,

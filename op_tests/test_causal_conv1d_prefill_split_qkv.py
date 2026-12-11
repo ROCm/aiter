@@ -743,6 +743,65 @@ def test_gdn_prefill_front_pad_slot(with_is):
 
 
 @_gdn_front_only
+@pytest.mark.parametrize("with_is", [False, True])
+def test_gdn_prefill_front_separate_source_slots(with_is):
+    """cache_indices_in picks the slot each state is read from; it is not written.
+
+    Sequences 0 and 1 read the shared slot 6 and sequence 2 updates slot 3 in place.
+    Sequence 3 (source -1) is padding: no output, and slot 0 keeps its state.
+    Sequence 4 (destination -1) reads slot 4 and writes no state.
+    """
+    from aiter.ops.flydsl.gdn_prefill import flydsl_gdn_prefill_front
+
+    cu = [0, 2, 100, 164, 300, 340]
+    qkvz, w, cs, _, hi, qsl = make_gdn_front_inputs(cu, 8, 24, with_is)
+    dst = torch.tensor([1, 2, 3, 0, -1], dtype=torch.int32, device="cuda")
+    src = torch.tensor([6, 6, 3, -1, 4], dtype=torch.int32, device="cuda")
+    writes = (src >= 0) & (dst >= 0)
+    # Reading from src and writing to dst equals copying src to dst, then in place.
+    # Sequence 4 runs in place on its source, and that write is then dropped.
+    ref_pool = cs.clone()
+    ref_pool[dst[writes].long()] = cs[src[writes].long()]
+    q_ref, k_ref, v_ref, cs_ref = gdn_front_reference(
+        qkvz, w, ref_pool, qsl, torch.where(writes, dst, src), hi, 8, 24
+    )
+    cs_ref = cs_ref.to(cs.dtype)
+    cs_ref[4] = cs[4]
+    # A guard slot before the pool catches a store through a negative slot.
+    backing = torch.cat([torch.zeros_like(cs[:1]), cs])
+    cs_work = backing[1:]
+    q, k, v = flydsl_gdn_prefill_front(
+        qkvz, w, cs_work, dst, hi, qsl, 8, 24, qkvz_layout="flat", cache_indices_in=src
+    )
+    rows = torch.ones(cu[-1], dtype=torch.bool, device="cuda")
+    rows[cu[3] : cu[4]] = False
+    for name, got, want in (("q", q, q_ref), ("k", k, k_ref), ("v", v, v_ref)):
+        err = checkAllclose(
+            want[0, rows].to(dtypes.fp32),
+            got[0, rows].to(dtypes.fp32),
+            rtol=1e-2,
+            atol=1e-3,
+            msg=f"gdn front {name} with separate source slots",
+        )
+        assert err == 0, f"gdn front {name} with source slots: mismatch ratio {err}"
+    assert torch.equal(cs_work, cs_ref), "source slots: pool mismatch"
+    assert not backing[0].any(), "a state was stored through a negative slot"
+    with pytest.raises(ValueError, match="cache_indices_in must have N entries"):
+        flydsl_gdn_prefill_front(
+            qkvz,
+            w,
+            cs.clone(),
+            dst,
+            hi,
+            qsl,
+            8,
+            24,
+            qkvz_layout="flat",
+            cache_indices_in=src[:3],
+        )
+
+
+@_gdn_front_only
 def test_gdn_prefill_front_flag_dtypes(monkeypatch):
     """has_initial_state as bool or uint8 is read as bytes (no conversion launch);
     int32 and int64 give the same result, and so does a byte view at an odd address.

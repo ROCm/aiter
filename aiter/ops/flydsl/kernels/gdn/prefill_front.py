@@ -18,7 +18,8 @@ so the per-token L2 norm is a DPP all-reduce without LDS.
 Numerics follow the HIP conv split kernel this replaces: fp32 multiply-add over the 4
 taps, SiLU, rounded to bf16, then y / sqrt(sum(y^2) + eps) for q and k. The
 chunk-0 workgroup of a sequence reads the initial conv state (when has_initial_state)
-and writes the final conv state (the raw inputs of the last 3 tokens).
+and writes the final conv state (the raw inputs of the last 3 tokens). Read and
+write slots may differ so a prefix checkpoint can remain shared and read-only.
 """
 
 import functools
@@ -97,7 +98,8 @@ def create_gdn_prefill_front_kernel(
         x_mem: fx.Tensor,  # qkvz [T, >= QK_DIM + HV*D] bf16, rows 16-byte aligned
         conv_w_mem: fx.Tensor,  # [conv_dim, 4] bf16, contiguous
         conv_state_mem: fx.Tensor,  # [slots, conv_dim, 3] bf16, slot rows contiguous
-        cache_idx_mem: fx.Tensor,  # int32 [N]
+        cache_idx_mem: fx.Tensor,  # int32 [N]: destination slots
+        cache_idx_in_mem: fx.Tensor,  # int32 [N]: source slots (-1 = padding)
         has_init_mem: fx.Tensor,  # int32 [N], or bool/uint8 [N] with flag_bytes
         cu_mem: fx.Tensor,  # int32 [N + 1]
         seq_ids_mem: fx.Tensor,  # int32 [total_chunks]: sequence of each chunk
@@ -121,7 +123,8 @@ def create_gdn_prefill_front_kernel(
         chunk = _sload_i32(chunk_ids_mem, fx.block_idx.y)
         start = _sload_i32(cu_mem, seq)
         seqlen = _sload_i32(cu_mem, seq + fx.Int32(1)) - start
-        slot = _sload_i32(cache_idx_mem, seq)
+        slot_out = _sload_i32(cache_idx_mem, seq)
+        slot_in = _sload_i32(cache_idx_in_mem, seq)
         if fx.const_expr(flag_bytes):
             flags = ptr_buf_tensor(has_init_mem, fx.Uint8)
             has_init = fx.Uint8(flags[seq]).to(fx.Int32) != fx.Int32(0)
@@ -141,7 +144,7 @@ def create_gdn_prefill_front_kernel(
         )
         ch_u = ch0 // fx.Int32(_OCT) + oct_  # my 8 channels, in 16-byte units
 
-        active = (chunk * fx.Int32(CHUNK_TOKENS) < seqlen) & (slot >= fx.Int32(0))
+        active = (chunk * fx.Int32(CHUNK_TOKENS) < seqlen) & (slot_in >= fx.Int32(0))
         if active:
             # conv taps of my 8 channels: w[c*4 + j], 32 values in 4 units
             wv = []
@@ -149,7 +152,7 @@ def create_gdn_prefill_front_kernel(
                 wv += _load8(conv_w, ch_u * fx.Int32(4) + fx.Int32(i))
             # initial conv state of my 8 channels: s[c*3 + k], 24 values in 3 units
             cs = ptr_buf_tensor(
-                buf_base_i64(conv_state_mem) + fx.Int64(slot) * conv_slot_bytes,
+                buf_base_i64(conv_state_mem) + fx.Int64(slot_in) * conv_slot_bytes,
                 fx.BFloat16,
                 unit_elems=_OCT,
             )
@@ -223,7 +226,11 @@ def create_gdn_prefill_front_kernel(
 
             # Final conv state, by the chunk-0 / token-group-0 threads. They read the
             # initial state above, so the in-place update needs no barrier.
-            if (chunk == fx.Int32(0)) & (tgi == fx.Int32(0)):
+            if (
+                (chunk == fx.Int32(0))
+                & (tgi == fx.Int32(0))
+                & (slot_out >= fx.Int32(0))
+            ):
                 news = []
                 tail = []
                 for k3 in range_constexpr(3):
@@ -237,7 +244,7 @@ def create_gdn_prefill_front_kernel(
                             (ri < fx.Int32(0)).select(init_value(c, ri), vals[c])
                         )
                 cs_out = ptr_buf_tensor(
-                    buf_base_i64(conv_state_mem) + fx.Int64(slot) * conv_slot_bytes,
+                    buf_base_i64(conv_state_mem) + fx.Int64(slot_out) * conv_slot_bytes,
                     fx.Int32,
                     unit_elems=4,
                 )
@@ -256,6 +263,7 @@ def create_gdn_prefill_front_kernel(
         conv_w_mem: fx.Tensor,
         conv_state_mem: fx.Tensor,
         cache_idx_mem: fx.Tensor,
+        cache_idx_in_mem: fx.Tensor,
         has_init_mem: fx.Tensor,
         cu_mem: fx.Tensor,
         seq_ids_mem: fx.Tensor,
@@ -273,6 +281,7 @@ def create_gdn_prefill_front_kernel(
             conv_w_mem,
             conv_state_mem,
             cache_idx_mem,
+            cache_idx_in_mem,
             has_init_mem,
             cu_mem,
             seq_ids_mem,
