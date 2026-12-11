@@ -42,6 +42,12 @@ ARCHS = {
 CALL_ONLY_ARCHS = {
     "gfx1250": ("gfx1250", 256),
 }
+# Archs only shipped tuned rows name (MI300A, gfx950 with 128 CUs): `convert_tables.py`
+# converts their rows, and the dispatch snapshot does not cover them.
+TABLE_ONLY_ARCHS = {
+    "gfx942_cu228": ("gfx942", 228),
+    "gfx950_cu128": ("gfx950", 128),
+}
 
 _KEEP_ENV = {
     "AITER_ROOT_DIR",
@@ -157,7 +163,7 @@ def simulated_arch(name):
     # Built-in paths bind chip-info helpers at import time. Load them before the module
     # scan so every alias is patched for this context and restored when it exits.
     paths.registered()
-    gfx, cu_num = {**ARCHS, **CALL_ONLY_ARCHS}[name]
+    gfx, cu_num = {**ARCHS, **CALL_ONLY_ARCHS, **TABLE_ONLY_ARCHS}[name]
     fakes = {
         "get_gfx": lambda: gfx,
         "get_gfx_runtime": lambda: gfx,
