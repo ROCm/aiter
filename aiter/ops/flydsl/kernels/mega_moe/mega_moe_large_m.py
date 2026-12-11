@@ -7028,12 +7028,6 @@ class LargeMRuntime:
             shared.down_scale.view(e8).view(self.model_dim // 32, self.inter_dim // 32),
             dtype=torch.bfloat16, isBpreshuffled=True)
 
-    def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None):
-        run_tokens = int(x_q.shape[0])
-        if run_tokens > self.mtpr:
-            raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
-        return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens)
-
     __call__ = forward
 
     def _build_stage2_invariants(self):

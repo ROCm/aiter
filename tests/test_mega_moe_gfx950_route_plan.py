@@ -384,8 +384,6 @@ def test_route_exclusions():
     plan = _plan(8192)
     assert plan.route_for(100) == (ROUTE_SMALL_M, 256)
     # A call the small-input route cannot take goes to the large-input route, whatever its rows.
-    assert plan.route_for(100, small_m=False) == (ROUTE_LARGE_M, 8192)
-    assert plan.route_for(0, small_m=False) == (ROUTE_LARGE_M, 8192)
     assert _plan(8192, small=(256,)).route_for(300) == (ROUTE_LARGE_M, 8192)
     assert _plan(8192, small=()).route_for(1) == (ROUTE_LARGE_M, 8192)
     assert plan.route_for(4096) == (ROUTE_LARGE_M, 8192)
@@ -827,7 +825,6 @@ def test_no_hint_takes_staged(mtpr):
     moe.mtpr, moe._bundle_plan = mtpr, _plan(mtpr)
     for rows in sorted({0, 1, min(128, mtpr), mtpr}):
         assert moe._route(rows, None) == (ROUTE_STAGED, mtpr)
-        assert moe._route(rows, None, small_m=False) == (ROUTE_STAGED, mtpr)
 
 
 def test_max_tokens_is_the_route_switch():
@@ -837,9 +834,7 @@ def test_max_tokens_is_the_route_switch():
     moe = object.__new__(MegaMoEV2)
     moe.mtpr, moe._bundle_plan = 8192, _plan(8192)
     assert moe._route(7, None) == (ROUTE_STAGED, 8192)
-    assert moe._route(7, None, small_m=False) == (ROUTE_STAGED, 8192)
     assert moe._route(7, 300) == (ROUTE_SMALL_M, 512)
-    assert moe._route(7, 300, small_m=False) == (ROUTE_LARGE_M, 8192)
     assert moe._route(4096, 4096) == (ROUTE_LARGE_M, 8192)
 
 
@@ -1743,11 +1738,6 @@ def test_routed_instance_routes(layout, quant, mtpr):
                 max_tokens,
                 rows,
             )
-        if large:
-            assert moe._route(min(max_tokens, 1), max_tokens, small_m=False) == (
-                ROUTE_LARGE_M,
-                mtpr,
-            )
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
@@ -1755,8 +1745,8 @@ def test_routed_instance_routes(layout, quant, mtpr):
 def test_routed_calls_never_stage(layout, quant):
     """On a fused layout every call of a routed instance (both fused routes built) at a power-of-two capacity up to
     32768 that passes max_tokens takes a fused route: the small-input route up to 512 rows a rank, the large-input
-    route for the rest, launching a config its runtime builds. Without the small-input route (prequantized input, or
-    small_m_mtprs=()) the large-input route takes every call from capacity 1024; below it no fused route does.
+    route for the rest, launching a config its runtime builds. Without the small-input route (small_m_mtprs=()) the
+    large-input route takes every call from capacity 1024; below it no fused route does.
     """
     shape = _ROUTED_LAYOUTS[layout]
     for log2 in range(16):
@@ -1783,15 +1773,9 @@ def test_routed_calls_never_stage(layout, quant):
                     max(max_tokens, LARGE_M_MIN_TOKENS), FUSED_TOKEN_BUCKETS
                 )
                 assert bucket in built, (mtpr, max_tokens)
-            for other in (
-                plan.route_for(max_tokens, small_m=False),
-                no_small.route_for(max_tokens),
-            ):
-                assert other == (
-                    (ROUTE_LARGE_M, mtpr)
-                    if mtpr in LARGE_M_MTPRS
-                    else (ROUTE_STAGED, mtpr)
-                ), (mtpr, max_tokens)
+            assert no_small.route_for(max_tokens) == (
+                (ROUTE_LARGE_M, mtpr) if mtpr in LARGE_M_MTPRS else (ROUTE_STAGED, mtpr)
+            ), (mtpr, max_tokens)
 
 
 @pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)

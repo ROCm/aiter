@@ -1005,16 +1005,12 @@ def _check_large_m_edges(
         raise AssertionError(f"bs={tokens} the null stream changed the output")
     # Stage1 reads scales as E8M0 bytes: another 1-byte dtype is refused before any launch.
     x_q, x_scale = moe.quantize(x)
-    for label, stage1 in (
-        ("main", lambda s: moe._run_fused_stage1(x_q, weights, s, ids)),
-        ("large", lambda s: moe._large_m.forward_prequant(x_q, s, weights, ids)),
-    ):
-        try:
-            stage1(x_scale.view(torch.float8_e4m3fn))
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"{label} Stage1 accepted float8_e4m3fn scales")
+    try:
+        moe._run_fused_stage1(x_q, weights, x_scale.view(torch.float8_e4m3fn), ids)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Stage1 accepted float8_e4m3fn scales")
 
     # The instance's own layout (one of FUSED_LAYOUTS: EP8 DeepSeek-V4-Pro, EP8 / EP4 / EP2 DeepSeek-V4.1-Flash).
     layout = {

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Path `mega_moe_v2` against legacy `MegaMoEV2.forward` and `forward_prequant`, on CPU.
+"""Path `mega_moe_v2` against legacy `MegaMoEV2.forward`, on CPU.
 
 A `MegaMoEV2` without its constructor stands in for an instance: its bundle plan is real
 (so legacy's own `_route` picks the route), its small- and large-input runtimes are
@@ -115,23 +115,6 @@ class _Large:
              max_tokens, _value(shared_in))
         )  # fmt: skip
         return _out(self.log, x_bf16.shape[0])
-
-    def forward_prequant(
-        self,
-        x_q,
-        scales,
-        wts,
-        topk_ids,
-        *,
-        stream=None,
-        slice_output=True,
-        max_tokens=None,
-    ):
-        self.log.append(
-            ("large_m.prequant", _value((x_q, scales, wts, topk_ids)), _value(stream),
-             slice_output, max_tokens)
-        )  # fmt: skip
-        return _out(self.log, x_q.shape[0])
 
     def shared_in_ready(self, tokens, shared):
         self.log.append(("large_m.shared_in_ready", tokens))
@@ -380,42 +363,6 @@ def test_forward_matches_legacy(streams, monkeypatch, name):
         assert ref_log, name
 
 
-# name: (instance, rows, forward_prequant arguments)
-PREQUANT = {
-    "fixed": ("fixed", 6, {}),
-    "fixed, mask, full output": (
-        "fixed",
-        6,
-        {"mask_invalid_slots": True, "slice_output": False},
-    ),
-    "fixed, caller stream": ("fixed", 6, {"stream": CALLER}),
-    "compact": ("compact", 6, {}),
-    "routed, no max_tokens": ("routed", 6, {}),
-    "routed, small-input max_tokens: large": ("routed", 6, {"max_tokens": 100}),
-    "routed, large, caller stream": (
-        "routed",
-        6,
-        {"max_tokens": 700, "stream": CALLER},
-    ),
-    "staged only, max_tokens": ("compact", 6, {"max_tokens": 100}),
-    "too many tokens": ("fixed", 129, {}),
-    "max_tokens below the rows": ("routed", 6, {"max_tokens": 5}),
-}
-
-
-@pytest.mark.parametrize("name", list(PREQUANT))
-def test_forward_prequant_matches_legacy(streams, name):
-    instance, tokens, kwargs = PREQUANT[name]
-    x, wts, ids = _inputs(tokens)
-    x_q, scales = x.float() * 3, x.float()[:, :2]
-    (ref, ref_log), (out, v2_log) = _both(
-        streams,
-        INSTANCES[instance],
-        lambda m: m.forward_prequant(x_q, scales, wts, ids, **kwargs),
-    )
-    assert out == ref and v2_log == ref_log
-
-
 @pytest.mark.parametrize(
     "bad",
     [
@@ -462,7 +409,6 @@ def test_off_gfx950_stays_legacy(streams, monkeypatch):
 
 def test_hook_passes_every_argument(streams):
     x, wts, ids = _inputs(3)
-    scales = torch.ones(3, 2)
     shared = object()
     seen = []
     fake_path = types.SimpleNamespace(run=lambda call: seen.append(call) or "out")
@@ -475,35 +421,19 @@ def test_hook_passes_every_argument(streams):
             shared_in=shared,
         )  # fmt: skip
         assert out == "out"
-        assert (
-            mega.forward_prequant(x, scales, wts, ids, mask_invalid_slots=True) == "out"
-        )
         assert mega.forward_small_m(x, wts, ids, max_tokens=4) == "out"
-    assert [c.args[1] for c in route.call_args_list] == ["mega_v2"] * 3
+    assert [c.args[1] for c in route.call_args_list] == ["mega_v2"] * 2
     common = {"mega": mega, "wts": wts, "topk_ids": ids}
     assert seen[0] == {
         **common,
-        "prequant": False,
         "x": x,
-        "scales": None,
         "stream": CALLER,
         "slice_output": False,
         "mask_invalid_slots": None,
         "max_tokens": 8,
         "shared_in": shared,
     }
-    assert seen[1] == {
-        **common,
-        "prequant": True,
-        "x": x,
-        "scales": scales,
-        "stream": None,
-        "slice_output": True,
-        "mask_invalid_slots": True,
-        "max_tokens": None,
-        "shared_in": None,
-    }
-    assert seen[2]["mask_invalid_slots"] is True and seen[2]["max_tokens"] == 4
+    assert seen[1]["max_tokens"] == 4
     assert mega.log == []
 
 

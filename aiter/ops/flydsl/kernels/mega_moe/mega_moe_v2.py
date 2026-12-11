@@ -269,7 +269,7 @@ class MegaMoEV2:
         """Whether this instance built the large-input route."""
         return self._large_m is not None
 
-    def _route(self, run_tokens, max_tokens, *, small_m=True):
+    def _route(self, run_tokens, max_tokens):
         """(route, capacity) of this call; see MegaMoEBundlePlan.route_for.
 
         ``max_tokens`` is the call's row count on its largest EP rank (counting
@@ -284,12 +284,12 @@ class MegaMoEV2:
             raise ValueError(
                 f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
             )
-        route = self._bundle_plan.route_for(max_tokens, small_m=small_m)
+        route = self._bundle_plan.route_for(max_tokens)
         if route[0] == ROUTE_STAGED:
             # max_tokens is the fused routes' switch: a call none of them takes is refused, never run staged.
             raise ValueError(
                 f"max_tokens={max_tokens}: no fused route of this instance takes the call "
-                f"({unfused_reason(self._bundle_plan, small_m=small_m)}); max_tokens=None runs it staged"
+                f"({unfused_reason(self._bundle_plan)}); max_tokens=None runs it staged"
             )
         return route
 
@@ -303,7 +303,7 @@ class MegaMoEV2:
 
         The route and its config are selected as forward() selects them: the large-input route by
         ``max_tokens`` (the same on every rank), the small-input and staged routes by this rank's rows;
-        ``max_tokens=None`` keeps forward()'s staged route. Describes forward() only, not forward_prequant().
+        ``max_tokens=None`` keeps forward()'s staged route.
         """
         max_tokens = None if max_tokens is None else int(max_tokens)
         if run_tokens is None:
@@ -1177,8 +1177,7 @@ class MegaMoEV2:
         takes the dense path everywhere.
         """
         out = self._moev2(
-            False, x_bf16, None, wts, topk_ids, stream, slice_output,
-            mask_invalid_slots, max_tokens, shared_in,
+            x_bf16, wts, topk_ids, stream, slice_output, mask_invalid_slots, max_tokens, shared_in,
         )
         if out is not None:
             return out
@@ -1302,62 +1301,13 @@ class MegaMoEV2:
             mask_invalid_slots=mask_invalid_slots,
         )
 
-    def forward_prequant(
-        self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
-        max_tokens=None,
-    ):
-        """forward() on input quantized by quantize().
-
-        The small-input route takes bf16 input only, so this entry plans among the
-        staged and large-input routes: max_tokens=None runs the staged route, a
-        max_tokens the large-input route, which an instance below the LARGE_M_MTPRS
-        capacities does not build (the call is refused there). For a max_tokens the
-        small-input route would serve, forward() and forward_prequant() take
-        different routes (and every rank must use the same entry for a call).
-        """
-        out = self._moev2(
-            True, x_q, scales, wts, topk_ids, stream, slice_output,
-            mask_invalid_slots, max_tokens, None,
-        )
-        if out is not None:
-            return out
-        run_tokens = int(x_q.shape[0])
-        if run_tokens > self.mtpr:
-            raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
-        route, _ = self._route(run_tokens, max_tokens, small_m=False)
-        if route == ROUTE_LARGE_M:
-            return self._large_m.forward_prequant(
-                x_q,
-                scales,
-                wts,
-                topk_ids,
-                stream=stream,
-                slice_output=slice_output,
-                max_tokens=max_tokens,
-            )
-        launch_stream = torch_stream(stream)
-        if stream is None:
-            return self._run_joint(
-                x_q, scales, wts, topk_ids, run_tokens, launch_stream, slice_output,
-                mask_invalid_slots=mask_invalid_slots,
-            )
-        with torch.cuda.stream(launch_stream):
-            return self._run_joint(
-                x_q, scales, wts, topk_ids, run_tokens, launch_stream, slice_output,
-                mask_invalid_slots=mask_invalid_slots,
-            )
-
-    def _moev2(
-        self, prequant, x, scales, wts, topk_ids, stream, slice_output, mask_invalid_slots, max_tokens, shared_in,
-    ):
+    def _moev2(self, x, wts, topk_ids, stream, slice_output, mask_invalid_slots, max_tokens, shared_in):
         """The output of the moev2 path that claims this call, or None to run here."""
         if not moev2_paths.any_active("mega_v2"):
             return None
         call = {
             "mega": self,
-            "prequant": prequant,
             "x": x,
-            "scales": scales,
             "wts": wts,
             "topk_ids": topk_ids,
             "stream": stream,

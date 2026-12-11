@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Path `mega_moe_v2`: `MegaMoEV2.forward` and `forward_prequant` (gfx950, EP).
+"""Path `mega_moe_v2`: `MegaMoEV2.forward` (gfx950, EP).
 
 The plan is one segment, `mega_moe_v2`, over the instance: `forward` runs its steps in
 legacy's order (the call's route, the shared expert's handling, the launch stream,
@@ -50,10 +50,8 @@ def _torch_stream(stream):
 
 
 def forward(segment: MegaMoEV2Segment, call):
-    """`MegaMoEV2.forward` (or `forward_prequant`) over the segment, in its order
-    (`call`: the hook's arguments by name)."""
-    if call["prequant"]:
-        return _forward_prequant(segment, call)
+    """`MegaMoEV2.forward` over the segment, in its order (`call`: the hook's arguments
+    by name)."""
     route = segment.route(int(call["x"].shape[0]), call["max_tokens"])
     if call["shared_in"] is not None:
         return _forward_shared(segment, route, call)
@@ -140,29 +138,6 @@ def _joint(segment, call, x, scales, run_tokens, stream, config=None, prepared=F
         config,
         ids if call["mask_invalid_slots"] else None,
     )
-
-
-def _forward_prequant(segment, call):
-    """`forward_prequant`: the staged or large-input route (no small-input one)."""
-    x_q, stream = call["x"], call["stream"]
-    run_tokens = int(x_q.shape[0])
-    segment.check_prequant(run_tokens)
-    kind, _ = segment.route(run_tokens, call["max_tokens"], small_m=False)
-    if kind == _config().ROUTE_LARGE_M:
-        return segment.large_m().forward_prequant(
-            x_q,
-            call["scales"],
-            call["wts"],
-            call["topk_ids"],
-            stream=stream,
-            slice_output=call["slice_output"],
-            max_tokens=call["max_tokens"],
-        )
-    launch_stream = _torch_stream(stream)
-    if stream is None:
-        return _joint(segment, call, x_q, call["scales"], run_tokens, launch_stream)
-    with torch.cuda.stream(launch_stream):
-        return _joint(segment, call, x_q, call["scales"], run_tokens, launch_stream)
 
 
 def run(call):
@@ -407,9 +382,7 @@ class MegaMoEV2Template(PlanSource):
         segment.bind(weights)
         call = {
             "mega": segment.mega,
-            "prequant": False,
             "x": x.contiguous(),
-            "scales": None,
             "wts": topk_weights,
             "topk_ids": topk_ids,
             "stream": None,

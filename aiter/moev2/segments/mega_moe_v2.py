@@ -16,8 +16,8 @@ the template adds `route`, the bucket's route. The staged route's bundle entry (
 stage 1 and stage 2 tiles) is picked per call from this rank's own tokens
 (`rank_local_params`): the wire does not depend on it.
 
-The methods are `MegaMoEV2.forward` and `forward_prequant` step for step, called in
-their order by path `mega_moe_v2` (`migration.mega_moe_v2.forward`).
+The methods are `MegaMoEV2.forward` step for step, called in its order by path
+`mega_moe_v2` (`migration.mega_moe_v2.forward`).
 """
 
 from contextlib import contextmanager
@@ -381,16 +381,11 @@ class MegaMoEV2Segment(Segment):
             weights.w1, weights.w1_scale, weights.w2, weights.w2_scale
         )
 
-    # `MegaMoEV2.forward` and `forward_prequant`, in their order.
+    # `MegaMoEV2.forward`, in its order.
 
-    def route(self, run_tokens: int, max_tokens, small_m: bool = True) -> tuple:
+    def route(self, run_tokens: int, max_tokens) -> tuple:
         """`(route, capacity)` of the call (`_route`; None: the staged route)."""
-        return self.mega._route(run_tokens, max_tokens, small_m=small_m)
-
-    def check_prequant(self, run_tokens: int) -> None:
-        mtpr = self.mega.mtpr
-        if run_tokens > mtpr:
-            raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={mtpr}")
+        return self.mega._route(run_tokens, max_tokens)
 
     def small_m(self, capacity: int):
         """The small-input runtime of `capacity`."""
