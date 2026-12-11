@@ -151,6 +151,19 @@ class AllReduceAlgorithm(enum.Enum):
     TwoShotRing = "ring"
 
 
+def check_platform(arch: str, link: str, world_size: int) -> None:
+    """Raise ``ValueError`` unless *(arch, link, world_size)* is a platform the
+    kernels support: the check of every policy key."""
+    if arch not in SUPPORTED_ARCHS:
+        raise ValueError(f"arch must be one of {SUPPORTED_ARCHS}, got {arch!r}")
+    if link not in LINKS:
+        raise ValueError(f"link must be one of {LINKS}, got {link!r}")
+    if world_size not in SUPPORTED_WORLDS:
+        raise ValueError(
+            f"world_size must be one of {SUPPORTED_WORLDS}, got {world_size}"
+        )
+
+
 @dataclass(frozen=True)
 class Window:
     """A range of payload sizes in bytes: ``min`` inclusive, ``max`` exclusive.
@@ -225,16 +238,7 @@ class FamilyPolicy:
     ring: Window | None
 
     def __post_init__(self):
-        if self.arch not in SUPPORTED_ARCHS:
-            raise ValueError(
-                f"arch must be one of {SUPPORTED_ARCHS}, got {self.arch!r}"
-            )
-        if self.link not in LINKS:
-            raise ValueError(f"link must be one of {LINKS}, got {self.link!r}")
-        if self.world_size not in SUPPORTED_WORLDS:
-            raise ValueError(
-                f"world_size must be one of {SUPPORTED_WORLDS}, got {self.world_size}"
-            )
+        check_platform(self.arch, self.link, self.world_size)
         mesh, ring = self.mesh, self.ring
         if mesh is None or mesh.is_empty or ring is None or ring.is_empty:
             return
@@ -423,6 +427,10 @@ _POLICY_BY_KEY = _index(FAMILY_POLICIES)
 SP_INT4_WINDOWS: dict[tuple[str, str, int], Window] = {
     ("gfx950", "xgmi", 2): Window(8 * MiB, None),
 }
+# A mistyped key would silently disable the INT4 path; fail at import instead.
+for _key in SP_INT4_WINDOWS:
+    check_platform(*_key)
+del _key
 
 
 def sp_int4_window(*, arch: str | None, link: str, world_size: int) -> Window | None:

@@ -34,7 +34,7 @@ class FakeQuick:
     def __init__(self, world_size=2, rank=0, link="xgmi", fail=None):
         self.world_size, self.rank, self.link = world_size, rank, link
         self.device = torch.device("cpu")
-        self.group = object()
+        self.group = SimpleNamespace(size=world_size)
         self.fail = fail
         self.compiled = []
         self.launched = []
@@ -107,7 +107,9 @@ def peers(monkeypatch):
         out[:] = [obj] + [other] * (len(out) - 1)
 
     monkeypatch.setattr(flydsl_utils.dist, "all_gather_object", all_gather_object)
-    monkeypatch.setattr(flydsl_utils.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(
+        flydsl_utils.dist, "get_world_size", lambda group=None: group.size
+    )
     return state
 
 
@@ -229,7 +231,7 @@ def test_other_dtypes_and_ranks_are_not_served(op, x):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("rows", [5, 16, 17])  # padded, whole unit, padded again
+@pytest.mark.parametrize("rows", [9, 16, 17])  # padded, whole unit, padded again
 def test_reduce_scatter_returns_this_ranks_unpadded_block(rank, rows):
     router, quick = _router(rank=rank)
     quick.real_rows = rows
@@ -239,13 +241,13 @@ def test_reduce_scatter_returns_this_ranks_unpadded_block(rank, rows):
     assert torch.equal(out, x[rank * rows : (rank + 1) * rows])
 
 
-@pytest.mark.parametrize("rows", [5, 16, 17])
+@pytest.mark.parametrize("rows", [5, 16, 17])  # padded, whole unit, padded again
 def test_all_gather_returns_every_ranks_unpadded_block_in_order(rows):
     router, quick = _router(world_size=4, rank=1)
     quick.real_rows = rows
-    x = torch.arange(rows * 2568).reshape(rows, 2568).to(BF16) % 100
+    x = torch.arange(rows * 2560).reshape(rows, 2560).to(BF16) % 100
     out = router.all_gather(x)
-    assert out.shape == (4 * rows, 2568) and out.is_contiguous()
+    assert out.shape == (4 * rows, 2560) and out.is_contiguous()
     assert torch.equal(out, torch.cat([x + r for r in range(4)]))
 
 
@@ -336,3 +338,64 @@ def test_factory_returns_none_without_flydsl_after_the_vote(monkeypatch, peers):
     assert sp.create_sp_collectives(quick) is None
     assert quick.compiled == []
     assert peers.calls == [quick.group]
+
+
+@pytest.mark.parametrize("fails", ["detect_arch", "allocation", "link"])
+def test_a_setup_error_still_votes_once_and_logs_why(monkeypatch, peers, fails):
+    # A rank whose setup raises before the vote must still vote: its peers wait
+    # in the vote for it. It declines, logs the reason and compiles nothing.
+    warnings = []
+    monkeypatch.setattr(sp.logger, "warning", lambda *a: warnings.append(a))
+    monkeypatch.setattr(policy, "detect_arch", lambda: "gfx950")
+    quick = FakeQuick()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(f"{fails} broke")
+
+    if fails == "detect_arch":
+        monkeypatch.setattr(policy, "detect_arch", boom)
+    elif fails == "allocation":
+        monkeypatch.setattr(sp.torch, "empty", boom)
+    else:
+        monkeypatch.setattr(FakeQuick, "link", property(boom), raising=False)
+    assert sp.create_sp_collectives(quick) is None
+    assert peers.calls == [quick.group]
+    assert quick.compiled == []
+    assert len(warnings) == 1 and f"{fails} broke" in warnings[0][1]
+
+
+@pytest.mark.parametrize("op", ["reduce_scatter", "all_gather"])
+@pytest.mark.parametrize(
+    ("hidden", "served"),
+    [(2560, True), (2880, True), (2561, False)],  # padded 1.015x, 1.053x, 10x
+)
+def test_padding_past_the_ratio_is_not_served(op, hidden, served):
+    # At the 8 MiB floor of gfx950 TP2: the window prices the bytes sent, so a
+    # shape whose padding moves many times more is left to the exact path.
+    router, quick = _router(window=policy.Window(8 << 20, None))
+    rows = -(-(8 << 20) // (2 * hidden * 2))
+    x = _meta(2 * rows if op == "reduce_scatter" else rows, hidden)
+    assert _served(router, quick, op, x) == served
+
+
+@pytest.mark.parametrize(
+    "key",
+    [("gfx940", "xgmi", 2), ("gfx950", "nvlink", 2), ("gfx950", "xgmi", 3)],
+)
+def test_check_platform_refuses_an_unsupported_key(key):
+    with pytest.raises(ValueError):
+        policy.check_platform(*key)
+
+
+@pytest.mark.parametrize("key", sorted(policy.SP_INT4_WINDOWS))
+def test_each_window_has_the_engine_the_single_phase_modes_need(key):
+    # FlyQuickAllReduce._sp_engine runs them on a super_tile=1 engine at the
+    # default block, on an uncached inbox; a window for a platform without
+    # them would only fail when compile_sp runs on that platform.
+    from aiter.ops.flydsl.allreduce_host_shared import _resolve_inbox_flags
+    from aiter.ops.flydsl.kernels.comm.allreduce_shared import BLOCK
+
+    _, link, world_size = key
+    rungs = policy.MESH_ST_LADDER[key]
+    assert any(r.super_tile == 1 and r.block == BLOCK for r in rungs)
+    assert _resolve_inbox_flags("auto", world_size, link)[1] == "uncached"

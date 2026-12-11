@@ -83,16 +83,19 @@ chooses, by payload size:
   which case every rank gets `None`.
 - `reduce_scatter(inp)` and `all_gather(inp)` return a tensor when the bytes of
   the full tensor (the reduce-scatter input, the all-gather output) are inside
-  the window, and `None` otherwise, for another dtype, for a tensor that is
-  not a 2-D tensor, for a padded tensor of 4 GiB or more, or (reduce-scatter)
-  when `T` does not divide by the group size. `None` means the caller continues
-  with its exact collective. The decision depends on the shape, dtype, window
-  and platform only, so every rank decides alike.
+  the window, and `None` otherwise. They also return `None` for another dtype,
+  a tensor that is not 2-D, or (reduce-scatter) a `T` that does not divide by
+  the group size. So does a padded tensor of 4 GiB or more, or of more than
+  twice the full tensor's bytes (`MAX_PADDING_RATIO`).
+- `None` means the caller continues with its exact collective. The decision
+  depends on the shape, dtype, window and platform only, so every rank decides
+  alike.
 - The router pads each rank's block with zero rows to a whole number of 32 KiB
   tiles (for hidden 2560: a multiple of 16, 8 or 4 rows at TP 2, 4 or 8),
   copies a misaligned or non-contiguous input, and returns the unpadded
-  result. The window does not count the padding, so a block of a few rows is
-  never served because its padding fills whole tiles.
+  result. It zeroes only the padding rows. The window does not count the
+  padding, so a block of a few rows is never served because its padding fills
+  whole tiles.
 
 `SP_INT4_WINDOWS` has one row: gfx950, xGMI, TP2, from 8 MiB up. There is no
 environment override.

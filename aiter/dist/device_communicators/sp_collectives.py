@@ -11,7 +11,8 @@ payload is inside the window of ``allreduce_policy.SP_INT4_WINDOWS`` for this
 platform, and returns ``None`` everywhere else, which means "not served here:
 continue with the exact collective". The window counts the bytes of the full
 tensor (the reduce-scatter input, the all-gather output), not the padding. A
-padded tensor of 4 GiB or more, the limit of the kernels, is not served either.
+padded tensor of 4 GiB or more, the limit of the kernels, is not served either,
+nor one that padding makes more than ``MAX_PADDING_RATIO`` times larger.
 The router owns what the kernels need of the shape: each rank's block is padded
 with zero rows to a whole number of tiles, and the result is returned unpadded.
 
@@ -55,6 +56,11 @@ except Exception as exc:  # noqa: BLE001
 
 ELEMENT_BYTES = torch.bfloat16.itemsize
 
+# The window prices the bytes a call sends, so a served call may move at most
+# this many times more once padded. The measured shapes pad by 1.5 % (H=2560)
+# and 5.3 % (H=2880); an odd hidden size such as 2561 pads to 10x at the floor.
+MAX_PADDING_RATIO = 2
+
 
 def block_row_unit(world_size: int, hidden: int) -> int:
     """Rows a rank's block must be a multiple of for the full tensor to be a
@@ -85,13 +91,17 @@ class SequenceParallelCollectives:
         """The rows of a rank's block after padding, or None when the call is not
         served: the bytes of the full tensor are outside the window (padding does
         not count, or a block of a few rows would be served because its padding
-        fills whole tiles), or the padded tensor is 4 GiB or more, the limit of
-        the kernels."""
+        fills whole tiles), the padded tensor is more than ``MAX_PADDING_RATIO``
+        times those bytes, or it is 4 GiB or more, the limit of the kernels."""
         unit = block_row_unit(self.world_size, hidden)
         padded = -(-rows // unit) * unit
         sent = self.world_size * rows * hidden * ELEMENT_BYTES
         moved = self.world_size * padded * hidden * ELEMENT_BYTES
-        if self._window.contains(sent) and moved <= MAX_PAYLOAD_BYTES:
+        if (
+            self._window.contains(sent)
+            and moved <= MAX_PADDING_RATIO * sent
+            and moved <= MAX_PAYLOAD_BYTES
+        ):
             return padded
         return None
 
@@ -100,8 +110,9 @@ class SequenceParallelCollectives:
         ``[T / world_size, H]``, from this rank's bf16 ``[T, H]`` partial; the
         rows ``[rank * T/W, (rank + 1) * T/W)`` of the sum. ``None`` when not
         served: another dtype, not a 2-D tensor, ``T`` not divisible by the
-        group size, a payload outside the window, or a padded tensor of 4 GiB
-        or more."""
+        group size, a payload outside the window, more than
+        ``MAX_PADDING_RATIO`` times the payload once padded, or a padded tensor
+        of 4 GiB or more."""
         w = self.world_size
         if inp.dtype != torch.bfloat16 or inp.dim() != 2 or inp.shape[0] % w:
             return None
@@ -112,8 +123,9 @@ class SequenceParallelCollectives:
         if padded == rows:
             src = _aligned(inp)
         else:
-            src = inp.new_zeros((w, padded, hidden))
+            src = inp.new_empty((w, padded, hidden))
             src[:, :rows] = inp.reshape(w, rows, hidden)
+            src[:, rows:].zero_()
         out = inp.new_empty((padded, hidden))
         self._quick.reduce_scatter(src.view(w * padded, hidden), out)
         return out[:rows]
@@ -121,8 +133,9 @@ class SequenceParallelCollectives:
     def all_gather(self, inp: torch.Tensor) -> torch.Tensor | None:
         """The ``[world_size * rows, H]`` concatenation, in rank order, of every
         rank's bf16 ``[rows, H]`` block. ``None`` when not served: another
-        dtype, not a 2-D tensor, a payload outside the window, or a padded
-        tensor of 4 GiB or more."""
+        dtype, not a 2-D tensor, a payload outside the window, more than
+        ``MAX_PADDING_RATIO`` times the payload once padded, or a padded tensor
+        of 4 GiB or more."""
         w = self.world_size
         if inp.dtype != torch.bfloat16 or inp.dim() != 2:
             return None
@@ -133,8 +146,9 @@ class SequenceParallelCollectives:
         if padded == rows:
             src = _aligned(inp)
         else:
-            src = inp.new_zeros((padded, hidden))
+            src = inp.new_empty((padded, hidden))
             src[:rows] = inp
+            src[rows:].zero_()
         full = inp.new_empty((w * padded, hidden))
         self._quick.all_gather(src, full)
         if padded == rows:
@@ -190,7 +204,10 @@ def create_sp_collectives(quick) -> SequenceParallelCollectives | None:
         vote, quick.group, owner="INT4 sequence-parallel collectives"
     ):
         return None
-    # compile_sp raises on every rank when any rank cannot run the kernels.
+    # compile_sp raises on every rank together: _sp_preflight catches each local
+    # failure (engine and codec rules, tensors, builds, residency) and every rank
+    # reaches its all_gather_object vote before any raises. Its one check before
+    # that vote refuses CUDA graph capture, which this factory's contract excludes.
     try:
         quick.compile_sp(full, shard)
     except Exception as exc:  # noqa: BLE001
