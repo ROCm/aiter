@@ -51,7 +51,7 @@ def _q(tokens, heads, gen, gain=1.0):
     ).bfloat16()
 
 
-def run_torch(q, kv, indices, lengths=None):
+def run_torch(q, kv, indices, lengths=None, softmax_scale=_SCALE):
     raw = kv.reshape(-1, _RECORD_BYTES)
     latent = (
         raw[:, :512]
@@ -69,7 +69,7 @@ def run_torch(q, kv, indices, lengths=None):
     if lengths is not None:
         valid &= torch.arange(indices.shape[1], device=q.device) < lengths[:, None]
     ids = torch.where(valid, indices.long(), 0)
-    scores = (q.double() @ key[ids].transpose(1, 2)) * _SCALE
+    scores = (q.double() @ key[ids].transpose(1, 2)) * softmax_scale
     scores = scores.masked_fill(~valid[:, None, :], float("-inf"))
     lse = scores.logsumexp(dim=-1)
     weights = (scores - lse[..., None]).exp().nan_to_num(nan=0.0)
@@ -134,6 +134,23 @@ def _accuracy(heads, gen):
         via_padded_csr = decode(q, kv, full_iptr, padded.flatten(), **opts)
         _check(via_dense, ref, f"H={heads}, splits={splits}, dense", return_lse)
         _equal(via_dense, via_padded_csr)
+
+
+def _high_scale_splitk():
+    q = torch.zeros((1, 12, 576), dtype=torch.bfloat16, device="cuda")
+    q[..., 512] = 1
+    kv = torch.zeros((2, _RECORD_BYTES), dtype=torch.uint8, device=q.device)
+    kv[1, :512] = 0x38  # OCP E4M3 encodes 1.0.
+    kv[:, 512:528].view(torch.float32).fill_(1.0)
+    kv[:, 528:].view(torch.bfloat16)[:, 0] = 1
+    indices = torch.zeros((1, 65), dtype=torch.int32, device=q.device)
+    indices[0, -1] = 1
+    # Equal large scores across a 64-key split and a 1-key split.
+    opts = {"softmax_scale": 1e9}
+    ref = run_torch(q, kv, indices, **opts)
+    torch.testing.assert_close(ref[0], torch.full_like(ref[0], 1 / 65))
+    got = decode(q, kv, indices=indices, num_splits=2, return_lse=True, **opts)
+    _check(got, ref, "high-scale split-K (1/65, not 1/2)")
 
 
 def _empty(gen):
@@ -231,6 +248,10 @@ def _negative_predicate(gen):
     assert out.shape == (3, 32, 514) and out.stride() == (518, 1554, 1)
     assert supported(_q(3, 32, gen), kv, indices=idx[:1].expand(3, -1), out=out)
 
+    buf = torch.empty((4, 12, 576), dtype=q.dtype, device=q.device)
+    assert supported(buf[::2], kv, indices=idx, out=buf[1::2, :, :512])
+    buf = torch.empty((2, 12, 1088), dtype=q.dtype, device=q.device)
+    assert supported(buf[:, :, :576], kv, indices=idx, out=buf[:, :, 576:])
     buf = torch.empty((3, 12, 576), dtype=q.dtype, device=q.device)
     assert not supported(buf[:-1], kv, indices=idx, out=buf[1:, :, :512])
     out = torch.empty((2, 12, 512), dtype=q.dtype, device=q.device)
@@ -285,12 +306,24 @@ def _negative_predicate(gen):
     with patch.object(sparse_mla_decode, "_device_arch", return_value="gfx950"):
         assert not supported(q, kv, indices=idx)
     with (
-        patch.object(sparse_mla_decode, "_device_arch", return_value="gfx1250"),
-        patch.object(sparse_mla_decode, "get_rocm_arch", return_value="gfx1250-strict"),
+        patch.object(sparse_mla_decode, "_device_arch", return_value="gfx1250-strict"),
+        patch.object(
+            sparse_mla_decode,
+            "get_rocm_arch",
+            side_effect=("gfx1250", "gfx1250-strict", "gfx1250"),
+        ),
+        patch.object(sparse_mla_decode, "_run_compiled") as run,
     ):
-        assert sparse_mla_decode._is_strict_target(
-            sparse_mla_decode._device_arch(q.get_device())
-        )
+        for _ in range(3):
+            decode(q, kv, indices=idx, num_splits=2)
+    assert sparse_mla_decode._is_strict_target("gfx1250", "gfx1250-strict:xnack-")
+    assert sparse_mla_decode._is_strict_target("gfx1250-strict", "gfx1250")
+    assert not sparse_mla_decode._is_strict_target("gfx1250", "gfx1250")
+    launch, reduce, strict_launch, strict_reduce, launch_again, reduce_again = (
+        call.args[0] for call in run.call_args_list
+    )
+    assert launch is launch_again and launch is not strict_launch
+    assert reduce is reduce_again and reduce is not strict_reduce
 
 
 @benchmark()
@@ -345,6 +378,7 @@ def main():
     gen = torch.Generator(device="cuda").manual_seed(42)
     for heads in args.heads:
         _accuracy(heads, gen)
+    _high_scale_splitk()
     _empty(gen)
     _strided_and_graph(gen)
     _past_4gib(gen)

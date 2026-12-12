@@ -40,25 +40,22 @@ def _device_arch(device_index: int) -> str:
         return get_gfx_runtime()
 
 
-def _is_strict_target(arch: str) -> bool:
-    return (
-        arch == "gfx1250-strict" or get_rocm_arch().split(":", 1)[0] == "gfx1250-strict"
-    )
+def _is_strict_target(arch: str, target: str) -> bool:
+    return arch == "gfx1250-strict" or target.split(":", 1)[0] == "gfx1250-strict"
 
 
 @functools.cache
-def _get_launcher(arch, strict, device, heads, mode, has_invalid, split_k, return_lse):
-    del (
-        arch,
-        device,
-    )  # A compiled launcher belongs to the target and device that compiled it.
+def _get_launcher(
+    target, strict, device, heads, mode, has_invalid, split_k, return_lse
+):
+    # A compiled launcher belongs to the compiler target and device that compiled it.
     return build_sparse_mla_decode_fp8ds_module(
         heads, mode, has_invalid, split_k, return_lse, strict=strict
     )
 
 
 @functools.cache
-def _get_reduce(arch, device, return_lse):
+def _get_reduce(target, device, return_lse):
     return build_sparse_mla_decode_reduce_module(return_lse)
 
 
@@ -66,7 +63,7 @@ def _workspace(q, splits):
     needed = q.shape[0] * splits * q.shape[1]
     return (
         torch.empty((needed, KV_LORA_RANK), dtype=torch.float32, device=q.device),
-        torch.empty(needed, dtype=torch.float32, device=q.device),
+        torch.empty((needed, 2), dtype=torch.float32, device=q.device),
     )
 
 
@@ -131,14 +128,16 @@ def _is_nonoverlapping_out_view(x, tokens, heads):
     return True
 
 
-def _byte_span(t, shape=None):
-    shape = t.shape if shape is None else shape
+def _byte_span(t, shape, period=None):
     if 0 in shape:
         return None
     lo = hi = t.data_ptr()
     elem_size = t.element_size()
     for size, stride in zip(shape, t.stride()):
-        offset = (size - 1) * stride * elem_size
+        byte_stride = stride * elem_size
+        if size <= 1 or (period is not None and byte_stride % period == 0):
+            continue
+        offset = (size - 1) * byte_stride
         lo += min(0, offset)
         hi += max(0, offset)
     return lo, hi + elem_size
@@ -147,13 +146,33 @@ def _byte_span(t, shape=None):
 def _overlaps(a, b, a_shape=None, b_shape=None):
     if a.device != b.device:
         return False
+    a_shape = a.shape if a_shape is None else a_shape
+    b_shape = b.shape if b_shape is None else b_shape
     a_span, b_span = _byte_span(a, a_shape), _byte_span(b, b_shape)
-    return (
-        a_span is not None
-        and b_span is not None
-        and a_span[0] < b_span[1]
-        and b_span[0] < a_span[1]
-    )
+    if (
+        a_span is None
+        or b_span is None
+        or a_span[0] >= b_span[1]
+        or b_span[0] >= a_span[1]
+    ):
+        return False
+    periods = {
+        stride * t.element_size()
+        for t, shape in ((a, a_shape), (b, b_shape))
+        for size, stride in zip(shape, t.stride())
+        if size > 1 and stride > 0
+    }
+    for period in periods:
+        # Strides divisible by the common period vanish in residue space.
+        a_lo, a_hi = _byte_span(a, a_shape, period)
+        b_lo, b_hi = _byte_span(b, b_shape, period)
+        w_a, w_b = a_hi - a_lo, b_hi - b_lo
+        if w_a + w_b > period:
+            continue
+        d = (b_lo - a_lo) % period
+        if w_a <= d and d + w_b <= period:
+            return False
+    return True
 
 
 def flydsl_sparse_mla_decode_fp8ds_supported(
@@ -310,8 +329,8 @@ def flydsl_sparse_mla_decode_fp8ds(
     signed-int32-range global record indices, with -1 holes allowed when
     ``has_invalid`` is true. KV holds 512 OCP E4M3 bytes, four f32 power-of-two
     scales and 64 bf16 RoPE values per record. Each 128-element Q latent block
-    uses dual OCP E4M3 quantization (hi + lo / 32), with ~12-bit intra-block
-    dynamic range relative to the block amax. Require |softmax_scale| <= 1e16.
+    uses dual OCP E4M3 quantization (hi + lo / 32) scaled to the block amax.
+    Require |softmax_scale| <= 1e16.
 
     Returns (out, lse); out is bf16 [T, H, 512] (or the supplied non-overlapping
     destination, which must not overlap inputs; only the first 512 columns
@@ -366,9 +385,17 @@ def flydsl_sparse_mla_decode_fp8ds(
             ctas_per_cu=ctas_per_cu,
         )
     split_k = num_splits > 1
-    strict = _is_strict_target(arch)
+    target = get_rocm_arch()
+    strict = _is_strict_target(arch, target)
     launcher = _get_launcher(
-        arch, strict, device, heads, mode, bool(has_invalid), split_k, bool(return_lse)
+        target,
+        strict,
+        device,
+        heads,
+        mode,
+        bool(has_invalid),
+        split_k,
+        bool(return_lse),
     )
     with torch.cuda.device(q.device):
         stream = torch.cuda.current_stream(q.device)
@@ -402,7 +429,7 @@ def flydsl_sparse_mla_decode_fp8ds(
         )
         if split_k:
             _run_compiled(
-                _get_reduce(arch, device, bool(return_lse)),
+                _get_reduce(target, device, bool(return_lse)),
                 ptr_arg(po),
                 ptr_arg(pl),
                 ptr_arg(out),

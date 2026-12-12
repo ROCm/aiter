@@ -69,7 +69,8 @@ def _pair(a, b, n):
 
 
 def _wmma(op, a, b, c):
-    # Preserve the proven gfx1250 register-fragment order without atom repartitioning.
+    # Raw WMMA keeps the gfx1250 register fragments in their existing lane order;
+    # the FlyDSL 0.5.5 fx.gemm atom path uses its own fragment layouts.
     return Vec(
         op(
             T.vec(8, T.f32), _raw(a), _raw(b), _raw(c), reuseA=False, reuseB=False
@@ -87,7 +88,7 @@ def _bf16_dot(a, b, c):
 
 
 def _pack(x):
-    # Block-eight unit-scale conversion, including on A0.
+    # FlyDSL 0.5.5 has no typed block-eight FP8 pack for this unit-scale conversion.
     return Vec(
         rocdl.cvt_scalef32_pk8_fp8_f32(T.vec(2, T.i32), _raw(x), _raw(fx.Float32(1)))
     )
@@ -112,7 +113,7 @@ def _unpack(x, strict):
         return Vec.from_elements(
             [_decode_e4m3(x.bitcast(fx.Uint8)[i]) for i in range(8)], fx.Float32
         )
-    # FlyDSL has no typed block-eight E4M3 decode; B0 can use the native conversion.
+    # FlyDSL 0.5.5 has no typed block-eight E4M3 decode; use the native B0 op.
     return Vec(
         rocdl.cvt_scale_pk8_f32_fp8(T.vec(8, T.f32), _raw(x), _raw(fx.Int32(127)), 0)
     )
@@ -123,7 +124,7 @@ def _fmax(a, b):
 
 
 def _uniform(x):
-    # No typed readfirstlane: this puts wave-uniform tile coordinates in SGPRs.
+    # FlyDSL 0.5.5 has no typed readfirstlane to put these coordinates in SGPRs.
     return fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(x))))
 
 
@@ -135,7 +136,7 @@ def _load_index(base, elem, width):
 
 
 def _permute(lane, value):
-    # ds_bpermute is the gfx1250 arbitrary-lane Wave32 register gather.
+    # FlyDSL 0.5.5 has no typed ds_bpermute for an arbitrary-lane Wave32 gather.
     return fx.Int32(rocdl.ds_bpermute(T.i32, _raw(lane * 4), _raw(value)))
 
 
@@ -238,7 +239,8 @@ def _qk_mode_b(
             accs[k] = accs[k] + (hi + lo * Vec.filled(8, 1.0 / 32.0, fx.Float32)) * (
                 qsb * s
             )
-        # No typed scheduler barrier: keep each block's Q fragments from spanning blocks.
+        # Use the ROCDL scheduler barrier, not a workgroup barrier, to keep Q
+        # fragment lifetimes within each scale block.
         rocdl.sched_barrier(0)
     scores = []
     tile_max = neg_inf
@@ -257,7 +259,7 @@ def _qk_mode_b(
 
 
 def _v_fragment(addr, strict):
-    # The transposed b64 load produces PV's K-major register fragment.
+    # FlyDSL 0.5.5 lds_transpose_load emits tr16_b128; PV needs tr8_b64.
     parts = [
         _unpack(
             Vec(
@@ -483,7 +485,7 @@ def build_sparse_mla_decode_fp8ds_module(
                 ],
                 fx.Float32,
             )
-        # No typed gfx1250 DS counter wait: retire Q writes before LDS reads.
+        # FlyDSL 0.5.5 has no typed gfx1250 DS counter wait; retire Q writes before LDS reads.
         rocdl.s_wait_dscnt(0)
         qrope = [
             _pair(
@@ -546,7 +548,8 @@ def build_sparse_mla_decode_fp8ds_module(
                         T.f32,
                         4,
                     )
-            # No typed counter waits: retire async KV copies and LDS scale writes before the barrier.
+            # Separate ROCDL counters retire async KV copies and DS scale writes
+            # before the workgroup barrier.
             rocdl.s_wait_asynccnt(0)
             rocdl.s_wait_dscnt(0)
             gpu.barrier()
@@ -594,7 +597,7 @@ def build_sparse_mla_decode_fp8ds_module(
                 mx_rd = lds + h * 16
                 if g == 0:
                     _write(mx_wr, Vec.from_elements([tile_max], fx.Float32), T.f32, 4)
-                # No typed DS wait: retire partial maxima before cross-wave reads.
+                # Raw DS wait retires partial maxima before cross-wave reads.
                 rocdl.s_wait_dscnt(0)
                 gpu.barrier()
                 mx = _read(mx_rd, 4, T.f32)
@@ -614,7 +617,7 @@ def build_sparse_mla_decode_fp8ds_module(
                     addr = p_wr + b * 16 * _ROPE_ROW
                     _write(addr, hi)
                     _write(addr + _P_HALF, lo)
-                # No typed DS wait: retire probability writes before PV reads.
+                # Raw DS wait retires probability writes before PV reads.
                 rocdl.s_wait_dscnt(0)
                 gpu.barrier()
                 p_rd = lds + p_off + (w * 16 + h) * _ROPE_ROW + g * 16
@@ -689,7 +692,7 @@ def build_sparse_mla_decode_fp8ds_module(
                     T.f32,
                     4,
                 )
-            # No typed DS wait: retire partial sums before cross-wave reads.
+            # Raw DS wait retires partial sums before cross-wave reads.
             rocdl.s_wait_dscnt(0)
             gpu.barrier()
             sums = _read(lds + h * 16, 4, T.f32)
@@ -720,13 +723,23 @@ def build_sparse_mla_decode_fp8ds_module(
                     fx.generic_store(_global(ob + d * 32, T.i32, 4), v)
         if const_expr(split_k or return_lse):  # noqa: SIM102
             if h_ok & (g == 0) & ((w == 0) if key_split else (g == 0)):
-                lse = m + fx.Float32(fx.log2(live.select(den, fx.Float32(1.0))))
-                if const_expr(not split_k):
-                    lse = lse * _LN2
-                fx.generic_store(
-                    _global(buf_base_i64(LSE) + lse_idx * 4, T.f32, 4),
-                    live.select(lse, neg_inf),
-                )
+                if const_expr(split_k):
+                    # Adding log2(den) to a large m can round away the split weight.
+                    stats = Vec.from_elements(
+                        [live.select(m, neg_inf), live.select(den, fx.Float32(0.0))],
+                        fx.Float32,
+                    )
+                    fx.generic_store(
+                        _global(buf_base_i64(LSE) + lse_idx * 8, T.f32, 8), stats
+                    )
+                else:
+                    lse = (
+                        m + fx.Float32(fx.log2(live.select(den, fx.Float32(1.0))))
+                    ) * _LN2
+                    fx.generic_store(
+                        _global(buf_base_i64(LSE) + lse_idx * 4, T.f32, 4),
+                        live.select(lse, neg_inf),
+                    )
 
     @flyc.jit
     def launch(
@@ -808,12 +821,15 @@ def build_sparse_mla_decode_reduce_module(return_lse):
         acc = Vec.filled(4, 0.0, fx.Float32)
         for sp in range(splits):
             p = ph + fx.Int64(sp) * ps
-            x = fx.Float32(
-                fx.generic_load(_global(pl + p * 4, T.f32, 4), dtype=fx.Float32)
+            stats = Vec(
+                fx.generic_load(
+                    _global(pl + p * 8, T.f32, 8), dtype=fx.Vector[fx.Float32, 2]
+                )
             )
-            if x != neg_inf:
-                m, anchor, alpha = _merge_anchor(m, x, neg_inf)
-                beta = (x - anchor).exp2(fastmath="afn")
+            ms, ds = fx.Float32(stats[0]), fx.Float32(stats[1])
+            if ds > 0.0:
+                m, anchor, alpha = _merge_anchor(m, ms, neg_inf)
+                beta = (ms - anchor).exp2(fastmath="afn") * ds
                 v = Vec(
                     fx.generic_load(
                         _global(po + (p * KV_LORA_RANK + dv) * 4, T.f32),
