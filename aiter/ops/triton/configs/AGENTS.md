@@ -309,6 +309,25 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
 
+## MXFP8 MHA (Gluon)
+
+`get_mha_fwd_config()` in `attention/mha_mxfp8.py` reads
+`<arch>/gluon/attention/mha/mxfp8.json` via `resolve_config_dir()` and
+`load_config_json()`.
+
+- **Mode defaults**: Selects `"default"` (noncausal), `"causal_unequal_seqs"`
+  (`causal` and `seqlen_q < seqlen_k`), or `"causal"` (`causal` and
+  `seqlen_q >= seqlen_k`), and copies that entry.
+- **General dispatch rules**: Evaluates the optional `"dispatch"` list in order
+  and merges the first matching rule's `"config"` over the mode default
+  (matching `mode`, `head_dim`, `min_seqlen_k`, `max_seqlen_k`,
+  `unaligned_seqlen_k_mod`, and `min_programs`). If no rule matches, the mode
+  default is used unchanged.
+- **N-first WMMA schedule**: When `_HAS_SCHED_BARRIER` is true,
+  `seqlen_k % BLOCK_N == 0`, and `"USE_N_FIRST_SCHEDULE"` is unset, looks up
+  `<mode>-M=<BLOCK_M>-N=<BLOCK_N>-BUF=<NUM_BUFFERS>-W=<num_warps>` under
+  `"n_first_schedule"` and applies `min_kv_tiles` / `max_mean_visible_kv_tiles`.
+
 ## Autotune
 
 - Give every `@triton.autotune` its list through

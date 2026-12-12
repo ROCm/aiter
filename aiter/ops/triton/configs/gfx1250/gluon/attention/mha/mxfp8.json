@@ -1,14 +1,88 @@
 {
     "default": {
+        "USE_SHORT_SEQ_WARP_STAGES": true,
         "BLOCK_M": 256,
-        "BLOCK_N": 128, 
+        "BLOCK_N": 128,
         "NUM_BUFFERS": 2,
         "num_warps": 4
     },
     "causal_unequal_seqs": {
+        "USE_SHORT_SEQ_WARP_STAGES": true,
         "BLOCK_M": 128,
-        "BLOCK_N": 256, 
+        "BLOCK_N": 256,
         "NUM_BUFFERS": 2,
         "num_warps": 4
+    },
+    "causal": {
+        "USE_SHORT_SEQ_WARP_STAGES": true,
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "NUM_BUFFERS": 2,
+        "num_warps": 4
+    },
+    "dispatch": [
+        {
+            "mode": "causal",
+            "head_dim": 128,
+            "min_seqlen_k": 1024,
+            "min_programs": 384,
+            "config": {
+                "BLOCK_M": 256,
+                "BLOCK_N": 128,
+                "NUM_BUFFERS": 3,
+                "num_warps": 4
+            }
+        },
+        {
+            "mode": "default",
+            "head_dim": 64,
+            "min_seqlen_k": 128,
+            "max_seqlen_k": 256,
+            "min_programs": 256,
+            "config": {
+                "USE_SHORT_SEQ_WARP_STAGES": false
+            }
+        },
+        {
+            "mode": "default",
+            "head_dim": 128,
+            "max_seqlen_k": 256,
+            "unaligned_seqlen_k_mod": 16,
+            "min_programs": 256,
+            "config": {
+                "USE_SHORT_SEQ_WARP_STAGES": false
+            }
+        },
+        {
+            "mode": "causal",
+            "head_dim": 64,
+            "min_seqlen_k": 129,
+            "max_seqlen_k": 256,
+            "min_programs": 256,
+            "config": {
+                "USE_SHORT_SEQ_WARP_STAGES": false
+            }
+        },
+        {
+            "mode": "causal",
+            "head_dim": 128,
+            "max_seqlen_k": 256,
+            "min_programs": 256,
+            "config": {
+                "USE_SHORT_SEQ_WARP_STAGES": false
+            }
+        }
+    ],
+    "n_first_schedule": {
+        "default-M=256-N=128-BUF=2-W=4": {
+            "min_kv_tiles": {"96": 16, "128": 8}
+        },
+        "causal-M=256-N=128-BUF=3-W=4": {
+            "min_kv_tiles": {"128": 8}
+        },
+        "causal_unequal_seqs-M=128-N=256-BUF=2-W=4": {
+            "min_kv_tiles": {"128": 3},
+            "max_mean_visible_kv_tiles": 48
+        }
     }
 }
