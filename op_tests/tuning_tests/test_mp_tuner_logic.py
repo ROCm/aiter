@@ -8,7 +8,7 @@ Simulates async_result behavior without GPU/multiprocessing to verify:
 2. half-GPU threshold triggers break at the right time
 3. PID mapping errors are deferred until other tasks expose the root failure
 
-Run: python3 -m unittest op_tests.test_mp_tuner_logic -v
+Run: python3 -m unittest op_tests.tuning_tests.test_mp_tuner_logic -v
 """
 
 import importlib
@@ -25,7 +25,9 @@ from unittest.mock import patch
 
 
 def _wait_for_release(release, value):
-    release.wait(timeout=5)
+    # Stay blocked beyond the parent's 60-second observation window, so a
+    # timestamp incorrectly recorded at task completion cannot pass the test.
+    release.wait(timeout=120)
     return value
 
 
@@ -363,6 +365,59 @@ class TestAcceleratorError(unittest.TestCase):
 
 class TestTaskExecutionTiming(unittest.TestCase):
 
+    def test_builds_pause_the_budget_without_forgiving_previous_execution(self):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        core = importlib.import_module("aiter.jit.core")
+        slots = [0.0]
+        now = [100.0]
+
+        def task():
+            now[0] = 103.0
+            self.assertEqual(tuner._elapsed_since_task_start(slots, 0), 3.0)
+            with core._jit_build_scope():
+                now[0] = 150.0
+                self.assertIsNone(tuner._elapsed_since_task_start(slots, 0))
+                with core._jit_build_scope():
+                    now[0] = 180.0
+                self.assertLess(slots[0], 0, "nested builds must not resume timing")
+                now[0] = 203.0
+            now[0] = 205.0
+            self.assertEqual(tuner._elapsed_since_task_start(slots, 0), 5.0)
+            with core._jit_build_scope():
+                now[0] = 225.0
+            now[0] = 229.0
+            return tuner._elapsed_since_task_start(slots, 0)
+
+        with (
+            patch.object(tuner, "_TASK_START_TIMES", slots),
+            patch.object(tuner, "_TASK_PIDS", None),
+            patch.object(tuner.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            self.assertEqual(tuner._run_with_start_tracking(0, task, ()), 9.0)
+
+    def test_failed_build_resumes_timing_and_does_not_leak_the_observer(self):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        core = importlib.import_module("aiter.jit.core")
+        slots = [0.0]
+        now = [50.0]
+
+        def task():
+            now[0] = 52.0
+            with core._jit_build_scope():
+                now[0] = 65.0
+                raise RuntimeError("compiler failed")
+
+        with (
+            patch.object(tuner, "_TASK_START_TIMES", slots),
+            patch.object(tuner, "_TASK_PIDS", None),
+            patch.object(tuner.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "compiler failed"):
+                tuner._run_with_start_tracking(0, task, ())
+            self.assertEqual(tuner._elapsed_since_task_start(slots, 0), 2.0)
+            with core._jit_build_scope():
+                self.assertGreater(slots[0], 0, "observer must be task-local")
+
     def test_queued_task_has_no_elapsed_execution_time(self):
         tuner = importlib.import_module("aiter.utility.mp_tuner")
         elapsed_since_start = getattr(tuner, "_elapsed_since_task_start", None)
@@ -373,6 +428,14 @@ class TestTaskExecutionTiming(unittest.TestCase):
         )
         self.assertIsNone(elapsed_since_start([0.0], 0, now=100.0))
         self.assertEqual(elapsed_since_start([55.0], 0, now=100.0), 45.0)
+
+    def test_build_time_is_measured_only_while_building(self):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        for slot, expected in ((0.0, None), (55.0, None), (-40.0, 60.0)):
+            with self.subTest(slot=slot):
+                self.assertEqual(
+                    tuner._elapsed_since_build_start([slot], 0, now=100.0), expected
+                )
 
     def test_worker_records_start_only_when_task_leaves_queue(self):
         tuner = importlib.import_module("aiter.utility.mp_tuner")
@@ -388,6 +451,11 @@ class TestTaskExecutionTiming(unittest.TestCase):
         release = manager.Event()
         pool = ctx.Pool(1, initializer=init_start_times, initargs=(start_times,))
         try:
+            # Complete spawn/import startup before observing the tracked tasks.
+            warm_up = pool.apply_async(tuner._elapsed_since_task_start, ([0.0], 0))
+            self.assertIsNone(warm_up.get(timeout=60))
+            self.assertEqual(list(start_times), [0.0, 0.0])
+
             first = pool.apply_async(
                 run_with_tracking, (0, _wait_for_release, (release, "first"))
             )
@@ -395,11 +463,12 @@ class TestTaskExecutionTiming(unittest.TestCase):
                 run_with_tracking, (1, _wait_for_release, (release, "second"))
             )
 
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 60
             while start_times[0] == 0 and time.monotonic() < deadline:
                 time.sleep(0.01)
 
             self.assertGreater(start_times[0], 0)
+            self.assertFalse(first.ready(), "The first task must still be blocked")
             self.assertEqual(
                 start_times[1],
                 0,
@@ -738,6 +807,7 @@ class _FakePool:
 
     def __init__(self, submissions):
         self.submissions = submissions
+        self._pool = []
 
     def apply_async(self, func, args=()):
         if func.__name__ == "_run_with_start_tracking":
@@ -748,6 +818,47 @@ class _FakePool:
         pass
 
     terminate = join = close
+
+
+_BUILDER_PID = 4242
+
+
+class _BuildingAsync:
+    """A task sitting in a JIT build that started ``age`` seconds ago. It
+    finishes after ``polls`` polls (never, if None), then runs as _FakeAsync."""
+
+    def __init__(self, func, args, age, polls):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        k = args[0]
+        tuner._TASK_START_TIMES[k] = -(time.monotonic() - age)
+        assert tuner._TASK_START_TIMES[k] < 0, "fake clock must exceed build age"
+        tuner._TASK_PIDS[k] = _BUILDER_PID
+        self.func, self.args, self.polls = func, args, polls
+
+    def ready(self):
+        return False
+
+    def get(self, timeout=None):
+        if self.polls is None or self.polls > 0:
+            if self.polls is not None:
+                self.polls -= 1
+            raise MPTimeoutError("building")
+        return _FakeAsync(self.func, self.args).get()
+
+
+class _BuildingPool(_FakePool):
+    """_FakePool whose next task submissions build first: ``builds`` holds an
+    (age, polls) pair for each, consumed across pool restarts."""
+
+    def __init__(self, submissions, builds):
+        super().__init__(submissions)
+        self.builds = builds
+
+    def apply_async(self, func, args=()):
+        if func.__name__ == "_run_with_start_tracking" and self.builds:
+            self.submissions.append(args[2][4])
+            return _BuildingAsync(func, args, *self.builds.pop(0))
+        return super().apply_async(func, args)
 
 
 def _faulting_work_group(
@@ -777,7 +888,12 @@ class TestMpTunerResubmission(unittest.TestCase):
     """mp_tuner's parent loop with an in-process pool."""
 
     def run_tuner(
-        self, names, work_group=_faulting_work_group, in_datas=None, **kwargs
+        self,
+        names,
+        work_group=_faulting_work_group,
+        in_datas=None,
+        pool_cls=_FakePool,
+        **kwargs,
     ):
         """``names`` are candidate names of one shape, or (shape, name) pairs."""
         import queue as queue_module
@@ -789,7 +905,7 @@ class TestMpTunerResubmission(unittest.TestCase):
 
         def new_pool(parallel_num, start_times, pids):
             tuner._TASK_START_TIMES, tuner._TASK_PIDS = start_times, pids
-            return _FakePool(submissions)
+            return pool_cls(submissions)
 
         tasks = [
             (name if isinstance(name, tuple) else ("shape", name),) for name in names
@@ -883,6 +999,44 @@ class TestMpTunerResubmission(unittest.TestCase):
                 )
                 self.assertEqual([info for info, *_ in results], names)
                 self.assertEqual(seen, [("s1", "s1 data"), ("s3", "s3 data")])
+
+    def run_building(self, names, builds, **kwargs):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        with (
+            patch.object(tuner, "_task_worker_exited", return_value=False),
+            patch.object(tuner, "_terminate_pool") as terminate,
+            patch.object(time, "monotonic", return_value=2e6),
+        ):
+            out = self.run_tuner(
+                names,
+                pool_cls=lambda submissions: _BuildingPool(submissions, builds),
+                return_status=True,
+                **kwargs,
+            )
+        return out, terminate
+
+    def test_a_build_past_its_limit_fails_its_candidate_and_restarts_the_pool(self):
+        ((_, statuses), submissions), terminate = self.run_building(
+            ["stuck", "b", "c"], [(100.0, None)], timeout=1, build_timeout=50
+        )
+        self.assertEqual([status for status, _ in statuses], ["timeout", "ok", "ok"])
+        self.assertIn("JIT build exceeded 50s", statuses[0][1])
+        self.assertEqual(submissions, [["stuck", "b", "c"], ["b", "c"]])
+        self.assertEqual(terminate.call_count, 2)  # restart and final cleanup
+
+    def test_a_build_within_its_limit_has_no_execution_timeout(self):
+        # An old build with the limit disabled, or a young one under it.
+        for build_timeout, age in ((50, 10.0), (0, 1e6), (None, 1e6)):
+            with self.subTest(build_timeout=build_timeout):
+                ((_, statuses), submissions), terminate = self.run_building(
+                    ["building", "b"],
+                    [(age, 3)],
+                    timeout=1,
+                    build_timeout=build_timeout,
+                )
+                self.assertEqual([status for status, _ in statuses], ["ok", "ok"])
+                self.assertEqual(submissions, [["building", "b"]])
+                self.assertEqual(terminate.call_count, 1)  # final cleanup only
 
 
 if __name__ == "__main__":
