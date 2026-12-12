@@ -1,10 +1,14 @@
 ---
 name: review-pr
-description: Advisory AI code review for aiter and FlyDSL PRs. Catches perf regressions, silent correctness bugs, dispatch gate holes, and AI-generated code patterns, but never acts as a merge gate. Invoke with a PR number (optionally owner/repo#N) and, when one exists, a validation report path. Step 1 triages whether the PR changes runtime surface at all and, when it does and the PR ships a single test target, runs validate-kernel-pr itself; a PR with no runtime surface is reported N/A rather than unvalidated. That run also times the target on base and head back to back on one locked GPU, so a kernel PR's latency is measured rather than assumed. The review line stays advisory; deterministic correctness and perf results are judged only from a head-matched report.
+description: Manually review AITER and FlyDSL PRs for correctness, dispatch, test coverage and performance evidence. Invoke with a PR number (optionally owner/repo#N) and an optional head-matched validation report.
 argument-hint: <PR number> [owner/repo] [validation-report]
 ---
 
 # aiter PR Review — advisory tier
+
+Read [AITER's review guide](../../../REVIEW.md) before starting. Run this skill from a review
+session and share the completed card after reading it. Use the separate
+[validate-kernel-pr](../validate-kernel-pr/SKILL.md) skill when GPU evidence is needed.
 
 This skill supplies hints to a human reviewer. Its judgement is stochastic and never blocks a
 merge. Only a reproducible blocker from an explicitly supplied, head-matched
@@ -33,6 +37,9 @@ so what follows is the map, not the manual.**
 
 | file | what it answers | the trap it exists for |
 |---|---|---|
+| `validation_requirement.json` | whether the changes need runtime evidence and which test and benchmark apply | a source-only review cannot supply GPU evidence |
+| `validation_report.json` | the supplied validation evidence after verifying the head, base and patch | a report for a different revision gives the wrong verdict |
+| `validation_outcome.txt` | why required validation evidence is missing, when recorded | a rejected report is unusable for this head |
 | `rules_expanded.txt` | the full text of exactly the rules this diff derives | reading all 51 means attending to none |
 | `applies.txt` | whether the diff still applies to the merge target | a stale PR's CI result describes a tree that moved |
 | `merge_target.txt` | where the base tree is checked out — **read base files from there** | grepping the local worktree answers about the wrong branch |
@@ -444,7 +451,8 @@ carries a split.
 
 Write the card to `$WORK/card.md` before running the gate — a missing file is a hard
 failure, because not writing it was the cheapest way past this check. Whether a finding is
-*correct* is not checked, and is what a human reads the card for.
+*correct* is not checked, and is what a human reads the card for. Before sharing the card,
+run `python3 "$SKILLS_ROOT/review-pr/check_citations.py" "$WORK"` and inspect any flagged citations.
 
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.
@@ -454,10 +462,10 @@ failure, because not writing it was the cheapest way past this check. Whether a 
 - **At most 5 findings, ordered most-severe first.** Rank by (severity, then blast radius), keep the top 5, and drop the rest — do not append them as a tail. This is a readability limit, not a measured recall claim; no committed replay corpus currently establishes recall@5.
 - **State the validation evidence** on the line under the verdict, using the state Step 1's triage
   actually reached. The three no-report states are different facts and must not be merged:
-  - with an accepted exact-head report: `Validation (deterministic): <verdict>` plus selected target/runner, runtime arch, and failed/skipped stages. Say when the report came from the auto-run, because its ceiling is lower: with no route supplied the receipt and grid stages skip, so `INCONCLUSIVE` there describes what a diff can tell you and is not a finding against the PR.
+  - with an accepted exact-head report: `Validation (deterministic): <verdict>` plus selected target/runner, runtime arch, and failed/skipped stages. Explain any limits recorded in the report, including a skipped execution receipt or shape grid.
   - triage said not required: `Validation (deterministic): N/A — no runtime surface changed`. Do not write `NOT RUN`; there is no gap to report, and a docs or tooling PR carrying an alarming evidence line is what makes the line ignorable.
   - required, but no target existed to run: `Validation (deterministic): NOT RUN — <triage reason>`. A runtime change shipping no test target is a finding in its own right **only when the changed path is executed at run time**. Triage calls anything under `aiter/` a runtime surface, and a tuner input CSV, a tuned-config table or a codegen list is not: nothing loads it in the serving path, so there is nothing a test target could have covered. Say which of the two it is on that line; do not report the absence as a defect on a data-only diff.
-  - required and a target existed, but the run could not happen (no idle GPU, validator missing, `REVIEW_AUTO_VALIDATE=0`): `Validation (deterministic): NOT RUN — <reason>`. This is an environment gap, not a PR defect.
+  - required and a target existed, but no usable report was supplied: `Validation (deterministic): NOT RUN — <reason>`. Describe the gap in the evidence.
   - In every `NOT RUN` and `N/A` state, no finding may assert runtime behaviour (perf, accuracy, launch failure) as fact; such findings are `[inferred]` and phrased as questions.
 - **State the perf evidence on its own line, always.** A `Validation` verdict covers correctness
   only, so a card that carries just that line reads as clearance for a kernel whose latency

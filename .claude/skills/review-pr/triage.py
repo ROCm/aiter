@@ -2114,7 +2114,7 @@ TIER2 = tuple(p for p in TIER if p not in TIER1)
 WORK_ARTIFACT = re.compile(r"(?:\$WORK/|\b)(?:rules_expanded|evidence|symbols|twins|"
                            r"test_quality|ci_coverage|perf_claims|struct_abi|comment_only|"
                            r"guards|siblings|kernel_tests|applies|pr_meta|rules|"
-                           r"validation_requirement|auto_validation_outcome)\.(?:txt|json)\b")
+                           r"validation_requirement|validation_outcome)\.(?:txt|json)\b")
 
 CORE_LINE = re.compile(
     # `=` belongs here: gfx950-GEMM-A16W16-N=384-K=7168.json could not be written into

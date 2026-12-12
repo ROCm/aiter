@@ -60,16 +60,15 @@ confirm the trigger condition is actually reachable.
 - A proposed bound that rejects a legal call (empty shard, zero-length row, the caller's real transposed layout) is wrong.
 - Strides other than the unit-stride axis are runtime values; a padded-row view through a cached handle is correct.
 
-**Measure it for real when you can** — the box has MI300X (gfx942) GPUs. Running once beats reading ten times.
+Use the supplied validation report or CI records for runtime evidence.
 
 ---
 
 # Operational requirements (SKILL.md does not cover these)
 
 - **Never run `git checkout` / `switch` / `reset` / `stash` in the project root `{{PROJ}}`** — it detaches the checkout's HEAD and can wipe working files (hit for real). To test `git apply` against a base, use the `merge-target/` worktree or a fresh git repo under `/tmp`; never touch the main tree's HEAD.
-- `merge-target/` and `head/` are **read-only**: do not write into them or create symlinks pointing at them;
-  to build an experiment sandbox, make a new directory under `/tmp`.
-- **Do not touch `.artifact_hashes`** — it is the tamper-evidence ledger, maintained by the orchestration layer.
+- Read source files from `merge-target/` and `head/`. Write your review to `independent.txt`.
+- **Do not touch `.artifact_hashes`** — it is the tamper-evidence ledger, written by the triage checks.
 - Use the Bash tool to actually write `independent.txt` and confirm it is non-empty with `wc -l`. This file is short; write it in one shot.
 
-Finally report: how many SURVIVED / how many KILLED, and for each one what you actually opened and what you measured. Report in English.
+Finally report: how many SURVIVED / how many KILLED, and for each one which evidence you checked. Report in English.

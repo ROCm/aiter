@@ -10,8 +10,7 @@ in both was sound. That rate has not been measured on aiter's own cards, and it 
 differ; what carries over is that a reviewer who clicks the line and finds different code
 stops trusting the whole card, so a wrong citation costs more than the finding earns.
 
-That is also why this does not gate: see main() for the reasoning, and _publish.py for
-the one thing the verdicts do decide -- whether a finding may be posted inline.
+Use this advisory check to verify the card before sharing it.
 
 Existence alone does not catch this: in the real case the file existed and the line was
 in range. So each citation is also checked for proximity -- an identifier the finding
@@ -20,7 +19,7 @@ is deliberately loose enough for the line drift that review of a moving branch p
 and tight enough for the ten-line miss that actually happened.
 
 Usage:  check_citations.py <WORK_DIR> [TREE]
-        TREE defaults to <WORK_DIR>/merge-target, falling back to <WORK_DIR>/head.
+        By default, look at <WORK_DIR>/head and then <WORK_DIR>/merge-target.
 Exit 0 = every citation checks out (or the card cites nothing). Exit 1 = at least one
 does not; the offending lines are printed.
 """
@@ -49,11 +48,8 @@ def trees_for(work: pathlib.Path, explicit: str | None):
     exists only in the first; a finding citing untouched context exists only in the
     second. One tree for everything gets one of those two wrong.
 
-    It used to take merge-target for everything, and the reviewer found that on
-    aiter#7303 itself: citations into files that PR grew reported `_publish.py:221 --
-    file has 171 lines`, 171 being the length on base. Every citation was flagged, every
-    anchor vetoed, and the review published with zero inline comments while all seven
-    gates read green.
+    On aiter#7303, a head citation to line 221 looked invalid against the 171-line
+    base version. Try the head first so a citation into new code can resolve.
     """
     if explicit:
         p = pathlib.Path(explicit)

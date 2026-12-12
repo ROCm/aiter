@@ -1,0 +1,46 @@
+name: review-pr selftest
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.claude/skills/review-pr/**'
+      - '.claude/skills/validate-kernel-pr/**'
+      - '.github/workflows/review-pr-selftest.yml'
+      - 'REVIEW.md'
+  push:
+    branches: [main]
+    paths:
+      - '.claude/skills/review-pr/**'
+      - '.claude/skills/validate-kernel-pr/**'
+      - '.github/workflows/review-pr-selftest.yml'
+      - 'REVIEW.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install test dependencies
+        run: python3 -m pip install jsonschema ruff==0.16.0
+
+      - name: Check shell syntax
+        run: |
+          for f in .claude/skills/review-pr/*.sh; do bash -n "$f"; done
+
+      - name: Check prompts against SKILL.md
+        run: python3 .claude/skills/review-pr/check_prompts.py
+
+      - name: Run static review selftests
+        run: bash .claude/skills/review-pr/selftest.sh
+
+      - name: Lint the skill
+        run: ruff check --no-cache --no-force-exclude --select F,E9 .claude/skills/review-pr/
