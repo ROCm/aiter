@@ -17,17 +17,29 @@ fp32 global scale given as k_scale / v_scale, 1.0 for the index key):
   KV page 2 * nkv * 9216 B : [K data | K scale | V data | V scale], each side nkv heads of
     8192 B data + 1024 B scale; K data token-major, K scale in MFMA lane order, V data in
     32-bit words (8 tokens x 4 bit per word), V scale [group][token].
+
+Row layout (kv_cache_dtype "nvfp4" with byte k_scale / v_scale planes; gfx950 and gfx1250):
+per (page, kv head) an e2m1 payload [128 tok x 64 B] and an E4M3 scale plane [128 tok x 8 B],
+no global scale; with index_cache_dtype "nvfp4" and index_scale the index key too, per page.
+test_nvfp4_rows checks it byte for byte against "auto" + ref_rows, on strided fields of one
+pre-filled pool, also with odd payload bases and odd page and head strides, with every plane
+on its own strides, and in the call shape of the page layout's prefill variant.
 """
 
 import argparse
 import itertools
+import math
 import subprocess
 import sys
+from unittest import mock
 
 import pandas as pd
 import torch
 
 import aiter
+import aiter.ops.fused_qknorm_idxrqknorm as op
+from aiter import dtypes
+from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -187,7 +199,8 @@ def stress_qkv(qkv, nq, nkv, niq):
     ):
         v[12, :, h, 0] = amax
         v[12, :, h, 1:] = -amax * torch.rand(15)
-    v[13, :, 0] = 3e38  # the largest bf16 magnitudes: scale 448, codes saturate
+    # the largest magnitudes of the dtype: scale 448, codes saturate
+    v[13, :, 0] = min(3e38, torch.finfo(v.dtype).max)
     v[13, :, 1] = -3e38 * torch.rand(16)
     # whatever bit patterns come: NaN, infinity, subnormal, both zeros, every exponent
     g = torch.Generator().manual_seed(5)
@@ -292,11 +305,6 @@ def test_nvfp4_write(
         ref_pages(want_kv, rows.cuda(), cs.cuda(), side, num_kv_heads, sc)
     if not skip:
         ref_index_pages(want_idx, i_rows.cuda(), cs.cuda())
-
-    def exact(a, b, msg):
-        return checkAllclose(
-            a.view(torch.uint8).float(), b.view(torch.uint8).float(), 0, 0, msg=msg
-        )
 
     ret = {
         "kv err": exact(kv_full, want_kv, "kv pages: "),
@@ -434,13 +442,23 @@ REJECT = {  # name -> (kwargs of the op call, message of the refusal); a failed 
     "aliased pages": ({"alias": True}, "page stride must be at least the page size"),
     # a 4 B aligned stride would put the V 16 B loads / 64-bit atomics on misaligned addresses
     "page stride 4 B aligned": ({"pad_stride": 4}, "(16 B aligned)"),
+    # index_scale is the row layout's; in the raw front's call shape (16 q heads, q_out and
+    # e4m3 index_q_out) the wrapper must still take the call to the checks
+    "index_scale, raw front shape": (
+        {"nq": 16, "index_scale": torch.zeros(2, PAGE, 8, dtype=torch.uint8)},
+        "index_scale (the NVFP4 index row layout) requires",
+    ),
 }
 
 
 def run_reject(name):
     """One op call of a valid nvfp4 configuration with the changes of REJECT[name]."""
+    if name in ROWS_REJECT:
+        run_rows_reject(name)
+        return
     nkv, n = 1, 4
-    qkv = torch.randn(n, (4 + 2 * nkv + 2) * HEAD_DIM, dtype=torch.bfloat16)
+    nq = REJECT[name][0].get("nq", 4)
+    qkv = torch.randn(n, (nq + 2 * nkv + 2) * HEAD_DIM, dtype=torch.bfloat16)
     w = torch.zeros(HEAD_DIM, dtype=torch.bfloat16)
     cs = torch.zeros(8, 64, dtype=torch.bfloat16)
     pos = torch.zeros(n, dtype=torch.int64)
@@ -454,6 +472,10 @@ def run_reject(name):
     }
     kw.update(REJECT[name][0])
     block = kw.pop("block", PAGE)
+    q_out = iq_out = None
+    if kw.pop("nq", 4) == 16:
+        q_out = torch.empty(n, nq * HEAD_DIM, dtype=torch.bfloat16)
+        iq_out = torch.empty(n, HEAD_DIM, dtype=torch.float8_e4m3fn)
     idx = torch.zeros(kw.pop("idx_bytes", 2 * HEAD_SIDE), dtype=torch.uint8)
     pad = kw.pop("pad_stride", 0)
     if pad:
@@ -463,8 +485,8 @@ def run_reject(name):
     if kw.pop("alias", False):
         kv = kv[:1].expand(2, -1)  # page stride 0: both pages are the same bytes
     aiter.fused_qknorm_idxrqknorm(
-        qkv, w, w, cs, pos, 4, nkv, 64, 1e-6, w, w, 1, slots, kv, kv, idx, block,
-        None, None, slots, **kw,
+        qkv, w, w, cs, pos, nq, nkv, 64, 1e-6, w, w, 1, slots, kv, kv, idx, block,
+        q_out, iq_out, slots, **kw,
     )  # fmt: skip
     torch.cuda.synchronize()
 
@@ -538,6 +560,331 @@ def test_compile_fullgraph():
     return "ok"
 
 
+# ---- row layout ----------------------------------------------------------------------------
+ROWS_GFX = ("gfx950", "gfx1250")
+ROW_PAYLOAD = HEAD_DIM // 2  # 64 B of e2m1 per token row
+ROW_SCALES = HEAD_DIM // 16  # 8 E4M3 scale bytes per token row
+
+
+def ref_rows(x: torch.Tensor):
+    """Model-dtype rows [..., 128] -> (payload uint8 [..., 64], scale bytes uint8 [..., 8]):
+    scale = e4m3(amax / 6) (RNE, at most 448), codes = e2m1(x * (1 / scale)) half to even,
+    its sign included (a negative element of a zero-scale block codes as +0, as -0.0 does).
+    On the CPU, in IEEE arithmetic: x * (1 / scale) may be an fp32 denormal. A NaN does not
+    count in the amax and codes as +0; an infinity gives scale 448 and the largest code.
+    """
+    blocks = x.float().cpu().unflatten(-1, (-1, 16))
+    amax = torch.where(blocks.isnan(), 0.0, blocks.abs()).amax(-1)
+    scale = (amax / 6.0).clamp(max=448.0).to(torch.float8_e4m3fn)
+    s = scale.float()
+    inv = torch.where(s > 0, 1.0 / s, torch.zeros_like(s))
+    y = blocks * inv[..., None]
+    a = y.abs()
+    mag = sum((a > t).int() for t in (0.25, 1.25, 2.5, 5.0)) + sum(
+        (a >= t).int() for t in (0.75, 1.75, 3.5)
+    )
+    codes = (mag | torch.where(y < 0, 8, 0)).flatten(-2).unflatten(-1, (-1, 2))
+    payload = (codes[..., 0] | (codes[..., 1] << 4)).to(torch.uint8)
+    return payload.cuda(), scale.view(torch.uint8).cuda()
+
+
+def pool_fields(pages: int, *shapes, seed: int = 5, odd: bool = False):
+    """Fields of one entry-major uint8 pool of random bytes (one entry a page, 64 B of pad at
+    its end), the strided views a KV pool hands out: (pool, [field [pages, *shape], ...]).
+    odd: one more byte before the fields and after each (page, head)'s rows, so that every
+    field has an odd page stride, an odd head stride where it has more than one head, and
+    every payload an odd base.
+    """
+    rows = [math.prod(s[-2:]) + odd for s in shapes]  # bytes a (page, head) takes
+    sizes = [math.prod(s[:-2]) * r for s, r in zip(shapes, rows)]
+    gen = torch.Generator().manual_seed(seed)
+    pool = torch.randint(
+        0,
+        256,
+        (pages, odd + sum(sizes) + 64),
+        dtype=torch.uint8,
+        generator=gen,
+        device="cpu",
+    ).cuda()
+    offs = list(itertools.accumulate(sizes, initial=int(odd)))
+    return pool, [
+        pool[:, o : o + n]
+        .unflatten(1, (*s[:-2], r))[..., : r - odd]
+        .unflatten(-1, s[-2:])
+        for o, n, s, r in zip(offs, sizes, shapes, rows)
+    ]
+
+
+def rows_layer(num_tokens: int, nkv: int, dtype):
+    """Op operands of an M3-shaped sparse layer (16 q heads and one index head per kv head)
+    whose rows spread over E4M3's range, with the V edge rows of stress_qkv (ties, clamps,
+    subnormal scales, signed zeros, NaN, infinities, random bit patterns from 16 tokens), V
+    blocks of either sign that quantize to a zero scale, V
+    elements whose x / scale is an fp32 denormal, and every 5th index key near zero (zero-
+    and subnormal-scale blocks)."""
+    torch.manual_seed(num_tokens + nkv)
+    nq, niq, rotary_dim = 16 * nkv, 1, 64
+    heads = nq + 2 * nkv + niq + 1
+    mags = torch.exp2(torch.randint(-8, 6, (num_tokens, heads, 1)).float())
+    qkv = (torch.randn(num_tokens, heads, HEAD_DIM) * mags).to(dtype)
+    qkv[2::5, -1] *= 1e-4  # the index key
+    qkv = qkv.view(num_tokens, heads * HEAD_DIM)
+    stress_qkv(qkv, nq, nkv, niq)
+    v0 = (nq + nkv) * HEAD_DIM
+    qkv[0, v0 : v0 + HEAD_DIM] = 0  # an all-zero V row
+    v = qkv[:, v0 : v0 + HEAD_DIM].view(num_tokens, 8, 16)
+    v[8::7, 5] = (torch.randn(16) * 1e-4).to(dtype)  # scale 0: every code is +0
+    v[9::7, 6] = -torch.finfo(dtype).tiny  # x / scale underflows, the code is -0
+    v[9::7, 6, 0] = 2000.0
+    w = [(torch.randn(HEAD_DIM) * 0.5 + 1).to(dtype) for _ in range(4)]
+    cos_sin = torch.randn(4096, rotary_dim).to(dtype)
+    pos = torch.randint(0, 4096, (num_tokens,), dtype=torch.int64)
+    return {"qkv": qkv, "w": w, "cos_sin": cos_sin, "pos": pos, "nq": nq, "nkv": nkv,
+            "niq": niq, "rot": rotary_dim}  # fmt: skip
+
+
+def rows_args(layer, slots, k, v, index, q_out, iq_out, qkv=None):
+    """Positional operands of one op call; qkv (normed in place) defaults to a fresh copy."""
+    w = layer["w"]
+    qkv = layer["qkv"].clone() if qkv is None else qkv
+    return [
+        qkv, w[0], w[1], layer["cos_sin"], layer["pos"], layer["nq"], layer["nkv"],
+        layer["rot"], 1e-6, w[2], w[3], layer["niq"], slots, k, v, index, PAGE, q_out,
+        iq_out, slots,
+    ]  # fmt: skip
+
+
+def rows_call(*args, qkv=None, **kw):
+    aiter.fused_qknorm_idxrqknorm(*rows_args(*args, qkv=qkv), asm_layout=False, **kw)
+
+
+def exact(a, b, msg):
+    return checkAllclose(
+        a.view(torch.uint8).float(), b.view(torch.uint8).float(), 0, 0, msg=msg
+    )
+
+
+@benchmark()
+def test_nvfp4_rows(
+    num_tokens,
+    num_kv_heads,
+    dtype,
+    index_dtype,
+    scale_dtype,
+    skip,
+    layout="pool",
+    iq_fp8=False,
+):
+    """The row-layout K/V write against "auto" + ref_rows, byte for byte. index_dtype is the
+    index cache: "fp8" / "auto" (unused with skip, skip_index_branch), or "nvfp4", the index
+    rows (index_scale) against "auto" + ref_rows. scale_dtype is the view the scale planes
+    are passed as: "uint8", "e4m3" (float8_e4m3fn) or "mixed" (uint8 K, e4m3 V). All row
+    fields are strided views of one pool of random bytes, compared whole (bytes no live token
+    owns must stay). layout "odd" gives the payloads odd bases and every field odd strides
+    (pool_fields), which the 16-bit payload stores must take too; "split" gives each plane its
+    own page stride and, with more than one kv head, its own head stride (every m-th pool
+    entry and head: m = 1 / 2 / 3 / 4 for K payload, K scales, V payload, V scales, 2 / 3 for
+    the index payload and scales). iq_fp8: an
+    e4m3 index_q_out; with one kv head, bf16 and the NVFP4 index rows that is the call the
+    page layout's prefill variant and raw entry take (MiniMax-M3 TP4), which the row layout
+    must run on the generic kernel. Slots are scattered, every 17th token a pad (-1) that
+    must write nothing."""
+    nkv, idx_rows = num_kv_heads, index_dtype == "nvfp4"
+    layer = rows_layer(num_tokens, nkv, dtype)
+    nq, niq = layer["nq"], layer["niq"]
+    pages = -(-num_tokens // PAGE) + 3
+    slots = torch.randperm(pages * PAGE)[:num_tokens].to(torch.int64)
+    slots[1::17] = -1
+    idx_t = dtypes.fp8 if index_dtype == "fp8" else dtype
+    skip_kw = {"skip_index_branch": skip}
+
+    # The unfused reference: "auto" K/V (and index rows) into page-128 caches.
+    ref_k = torch.zeros(pages, PAGE, nkv, HEAD_DIM, dtype=dtype)
+    ref_v = torch.zeros_like(ref_k)
+    ref_index = torch.zeros(pages * PAGE, HEAD_DIM, dtype=idx_t)
+    ref_q = torch.ones(num_tokens, nq * HEAD_DIM, dtype=dtype)
+    iq_t = torch.float8_e4m3fn if iq_fp8 else dtype
+    ref_iq = torch.empty(num_tokens, niq * HEAD_DIM, dtype=iq_t).fill_(1.0)
+    rows_call(layer, slots, ref_k, ref_v, ref_index, ref_q, ref_iq, kv_cache_dtype="auto",
+              index_cache_dtype="auto" if idx_rows else index_dtype, **skip_kw)  # fmt: skip
+
+    # every m-th pool entry (and head) of a field: m is 1 unless the layout is "split"
+    steps = (1, 2, 3, 4, 2, 3) if layout == "split" else (1,) * 6
+    kv = [(nkv * m, PAGE, w) for m, w in zip(steps, (ROW_PAYLOAD, ROW_SCALES) * 2)]
+    ix = [(PAGE, ROW_PAYLOAD), (PAGE, ROW_SCALES)] if idx_rows else []
+    pool, fields = pool_fields(pages * max(steps), *kv, *ix, odd=layout == "odd")
+    kp, ks, vp, vs, *ifields = (
+        f[::m, ::m][:pages] if f.dim() == 4 else f[::m][:pages]
+        for f, m in zip(fields, steps)
+    )
+    before = pool.clone()
+    kdt, vdt = {
+        "uint8": (torch.uint8, torch.uint8),
+        "e4m3": (torch.float8_e4m3fn, torch.float8_e4m3fn),
+        "mixed": (torch.uint8, torch.float8_e4m3fn),
+    }[scale_dtype]
+    kw = {"kv_cache_dtype": "nvfp4", "k_scale": ks.view(kdt), "v_scale": vs.view(vdt),
+          "index_cache_dtype": index_dtype, **skip_kw}  # fmt: skip
+    if idx_rows:
+        index, kw["index_scale"] = ifields[0], ifields[1].view(kdt)
+    else:
+        index = torch.zeros_like(ref_index)
+    q_out = torch.zeros_like(ref_q)
+    iq_out = ref_iq.clone().fill_(1.0)
+    rows_call(layer, slots, kp, vp, index, q_out, iq_out, **kw)
+
+    want = before.clone()
+
+    def want_of(t):
+        return want.as_strided(t.shape, t.stride(), t.storage_offset())
+
+    live = slots >= 0
+    page, pos = slots[live] // PAGE, slots[live] % PAGE
+    for cache, payload, scales in ((ref_k, kp, ks), (ref_v, vp, vs)):
+        want_p, want_s = ref_rows(cache[page, pos])  # [live tokens, nkv, ...]
+        want_of(payload)[page, :, pos] = want_p
+        want_of(scales)[page, :, pos] = want_s
+    if idx_rows:
+        want_p, want_s = ref_rows(ref_index[slots[live]])
+        want_of(ifields[0])[page, pos] = want_p
+        want_of(ifields[1])[page, pos] = want_s
+        idx_err = max(exact(f, want_of(f), "index rows: ") for f in ifields)
+    else:
+        idx_err = exact(index, ref_index, "index cache: ")
+    ret = {
+        "gfx": get_gfx_runtime(),
+        # the whole pool: payload and scale rows, and every byte no live token owns
+        "kv err": exact(pool, want, "row-layout pool: "),
+        "idx err": idx_err,
+        "q err": max(exact(q_out, ref_q, "q_out: "), exact(iq_out, ref_iq, "iq_out: ")),
+    }
+    # timed on one qkv buffer (no copy in the loop); the checks above are done
+    _, us = run_perftest(
+        rows_call, layer, slots, kp, vp, index, q_out, iq_out, qkv=layer["qkv"], **kw,
+        num_iters=50, num_warmup=20,
+    )  # fmt: skip
+    idx_row = ROW_PAYLOAD + ROW_SCALES if idx_rows else HEAD_DIM * index.element_size()
+    nbytes = (
+        layer["qkv"].nbytes
+        + q_out.nbytes
+        + (0 if skip else iq_out.nbytes + num_tokens * idx_row)
+        + num_tokens * 2 * nkv * (ROW_PAYLOAD + ROW_SCALES)
+    )
+    ret["us"], ret["TB/s"] = us, nbytes / us / 1e6
+    return ret
+
+
+def rows_reject_operands(index_rows: bool = False):
+    """args, kwargs of a valid row-layout call (fp8 index, two pages, one kv head), or with the
+    NVFP4 index rows."""
+    layer = rows_layer(4, 1, torch.bfloat16)
+    slots = torch.arange(4, dtype=torch.int64)
+    kv = [(1, PAGE, w) for w in (ROW_PAYLOAD, ROW_SCALES)] * 2
+    ix = [(PAGE, ROW_PAYLOAD), (PAGE, ROW_SCALES)]
+    _, (kp, ks, vp, vs, ip, isc) = pool_fields(2, *kv, *ix, seed=1)
+    index = ip if index_rows else torch.zeros(2 * PAGE, HEAD_DIM, dtype=dtypes.fp8)
+    q_out = torch.empty(4, layer["nq"] * HEAD_DIM, dtype=torch.bfloat16)
+    iq_out = torch.empty(4, HEAD_DIM, dtype=torch.bfloat16)
+    args = rows_args(layer, slots, kp, vp, index, q_out, iq_out)
+    kw = {"kv_cache_dtype": "nvfp4", "index_cache_dtype": "fp8", "k_scale": ks,
+          "v_scale": vs, "asm_layout": False}  # fmt: skip
+    if index_rows:
+        kw.update(index_cache_dtype="nvfp4", index_scale=isc)
+    return args, kw
+
+
+# name -> (edit of the valid call's (args, kwargs), message of the refusal); the "good" ones
+# show the harness is sound; "index rows" cases start from the call with NVFP4 index rows.
+# args[13] is kv_cache_k, args[16] block_size. The four tokens write
+# page 0 only, so the aliased views (pages expanded from one) would take in-bounds stores.
+ROWS_REJECT = {
+    "rows good": (lambda a, kw: None, None),
+    "rows v_scale fp32": (  # a plane of the right shape, not of a byte dtype
+        lambda a, kw: kw.update(v_scale=torch.zeros(2, 1, PAGE, ROW_SCALES)),
+        "byte [num_pages, num_kv_heads, 128, 8] planes",
+    ),
+    "rows block 64": (lambda a, kw: a.__setitem__(16, 64), "must be 128"),
+    "rows payload 72 B": (
+        lambda a, kw: a.__setitem__(13, torch.zeros(2, 1, PAGE, 72, dtype=torch.uint8)),
+        "[num_pages, num_kv_heads, 128, 64]",
+    ),
+    "rows payload aliased": (
+        lambda a, kw: a.__setitem__(13, a[13][:1].expand(2, -1, -1, -1)),
+        "non-overlapping",
+    ),
+    "rows fp4 index": (
+        lambda a, kw: kw.update(index_cache_dtype="nvfp4"),
+        "row-layout nvfp4 (index_scale) index cache",
+    ),
+    "rows index_scale fp8 index": (
+        lambda a, kw: kw.update(index_scale=kw["k_scale"][:, 0]),
+        "requires index_cache_dtype='nvfp4'",
+    ),
+    "index rows good": (lambda a, kw: None, None),
+    "index rows skip_index_branch": (
+        lambda a, kw: kw.update(skip_index_branch=True),
+        "requires index_cache_dtype='nvfp4'",
+    ),
+    "index rows scale 4 B": (
+        lambda a, kw: kw.update(index_scale=kw["index_scale"][:, :, :4]),
+        "byte [num_pages, 128, 8] planes",
+    ),
+    "index rows scales aliased": (
+        lambda a, kw: kw.update(index_scale=kw["index_scale"][:1].expand(2, -1, -1)),
+        "non-overlapping",
+    ),
+}
+
+
+def run_rows_reject(name):
+    args, kw = rows_reject_operands(index_rows=name.startswith("index rows"))
+    ROWS_REJECT[name][0](args, kw)
+    aiter.fused_qknorm_idxrqknorm(*args, **kw)
+    torch.cuda.synchronize()
+
+
+def test_rows_reject():
+    """Contract violations of the row layout are refused (each in a child: a failed host
+    check ends the process), and the wrapper's arch gate tells the layouts apart by the
+    scale dtype: byte planes run on gfx950 and the gfx1250 family, fp32 globals on gfx950
+    only. A parked QKV front (gemm_a8w8_qkv_front) serves the page layout only: given
+    index_scale, it must raise before its chain kernel runs."""
+    for name, (_, msg) in ROWS_REJECT.items():
+        r = subprocess.run(
+            [sys.executable, __file__, "--reject", name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if msg is None:
+            assert r.returncode == 0, r.stderr[-500:]
+        else:
+            assert r.returncode != 0 and msg in r.stderr, f"{name}: {r.stderr[-500:]}"
+    args, kw = rows_reject_operands()
+    page_kw = {**kw, "k_scale": torch.ones(1), "v_scale": torch.ones(1)}
+    parked = list(args)
+    parked[14] = parked[13]  # the page layout's one K + V tensor
+    parked_kw = {
+        **page_kw,
+        "index_cache_dtype": "nvfp4",
+        "index_scale": kw["k_scale"][:, 0],
+    }
+    for attr, value, call_args, call_kw, msg in (
+        ("get_gfx_runtime", "gfx942", args, kw, "requires gfx950 or gfx1250"),
+        ("get_gfx_runtime", "gfx1250", args, page_kw, "require gfx950"),
+        ("get_gfx_runtime", "gfx1250-strict", args, kw, None),
+        ("_take_deferred_front", object(), parked, parked_kw, "no index_scale"),
+    ):
+        with mock.patch.object(op, attr, return_value=value):
+            try:
+                aiter.fused_qknorm_idxrqknorm(*call_args, **call_kw)
+            except RuntimeError as e:
+                assert msg is not None and msg in str(e), e
+            else:
+                assert msg is None, f"accepted with {attr} = {value}"
+    return "ok"
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="fused_qknorm_idxrqknorm nvfp4 pages vs the torch reference, byte for byte",
@@ -569,8 +916,65 @@ parser.add_argument(
     help="token counts of the nvfp4 vs mxfp4 / fp8 write timing table",
 )
 parser.add_argument(
+    "--rows_tokens",
+    type=int,
+    nargs="*",
+    default=[1, 37, 3000],
+    help="token counts of the row-layout sweep (with --nkv, --dtype, --index)",
+)
+parser.add_argument(
+    "-d", "--dtype", type=str, nargs="*", default=["bf16", "fp16"], help="row layout"
+)
+parser.add_argument(
+    "--index",
+    type=str,
+    nargs="*",
+    default=["fp8", "auto", "nvfp4"],
+    help="index cache dtypes of the row-layout sweep (nvfp4: the index rows)",
+)
+parser.add_argument(
     "--reject", type=str, default=None, help="(child) run one refusal case"
 )
+
+
+def run_rows(args):
+    """The row layout (byte scale planes), on gfx950 and gfx1250."""
+    aiter.logger.info("row-layout reject: %s", test_rows_reject())
+    scale = {"fp8": "e4m3"}  # the other index dtypes pass uint8 scale planes
+    cases = [
+        (t, n, d, i, scale.get(i, "uint8"), False)
+        for t, n, d, i in itertools.product(
+            args.rows_tokens, args.nkv, args.dtype, args.index
+        )
+    ]
+    # the index-less (skip_index_branch) call
+    cases += [
+        (t, n, "bf16", "auto", "uint8", True)
+        for t in args.rows_tokens
+        for n in args.nkv
+    ]
+    # K/V and index rows in fields with odd bases and odd page and head strides; every plane
+    # on its own strides, the two K/V scale planes passed as different byte dtypes
+    cases += [
+        (t, n, "bf16", "nvfp4", s, False, layout)
+        for layout, s in (("odd", "uint8"), ("split", "mixed"))
+        for t in args.rows_tokens
+        for n in args.nkv
+    ]
+    # the call shape of the page layout's prefill variant and raw entry (16 q / 1 kv / 1 index
+    # heads, bf16, e4m3 index_q_out), in the row layout
+    cases += [
+        (t, 1, "bf16", "nvfp4", "uint8", False, "pool", True) for t in args.rows_tokens
+    ]
+    df = pd.DataFrame(
+        [test_nvfp4_rows(t, n, dtypes.d_dtypes[d], *c) for t, n, d, *c in cases]
+    )
+    aiter.logger.info(
+        "nvfp4 row-layout write vs torch reference (markdown):\n%s",
+        df.round(4).to_markdown(index=False),
+    )
+    bad = df[["kv err", "idx err", "q err"]].to_numpy().sum()
+    assert bad == 0, "nvfp4 row-layout K/V, index rows or q differ from the reference"
 
 
 def main():
@@ -578,11 +982,15 @@ def main():
     if args.reject:
         run_reject(args.reject)
         return
-    # the live GPU, not GPU_ARCHS; the mxfp4 / fp8 timing arms and the e4m3 index q need gfx950
-    if get_gfx_runtime() != "gfx950":
+    # the live GPU, not GPU_ARCHS
+    gfx = get_gfx_runtime()
+    if base_gfx_arch(gfx) in ROWS_GFX:
+        run_rows(args)
+    # the page layout and the mxfp4 / fp8 timing arms need gfx950
+    if gfx != "gfx950":
         aiter.logger.warning(
-            "fused_qknorm_idxrqknorm nvfp4 is tested on gfx950 only, not %s: skipping",
-            get_gfx_runtime(),
+            "fused_qknorm_idxrqknorm nvfp4 pages are tested on gfx950 only, not %s: skipping",
+            gfx,
         )
         return
     aiter.logger.info("reject: %s", test_reject())
