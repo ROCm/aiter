@@ -65,6 +65,13 @@ ENV_NOT_CODE = frozenset(
         "AITER_GPU_ARCHS",
         "CU_NUM",
         "AITER_AOT_REPLAY",
+        # Which GPU chip_info describes; its arch and CU count are hashed.
+        "HIP_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        # Which tuned rows a compute partition may use: what a row sets
+        # reaches a kernel as a factory argument, which is its key.
+        "AITER_TUNED_CU_FALLBACK",
         # Read by dispatch helpers of moe_common.py (which kernels import
         # for GateMode): what they choose reaches a kernel as a factory
         # argument (the output dtype, the SwiGLU limit), which is its key.
