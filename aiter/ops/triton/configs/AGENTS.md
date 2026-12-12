@@ -111,7 +111,12 @@ Attention and GMM kernels read their `DEFAULT.json` with
 `resolve_config_dir()` and `load_config_json()` directly. A GMM variant can
 have a `"dispatch"` list of rules
 (`{"config", "min_K", "min_N", "min_avg_rows_per_group"}`). The first rule
-that matches selects the config.
+that matches selects the config. The gated delta rule `chunk_fwd_kernel_o_opt_vk`
+entry has exact-shape rules (`{"H", "Hg", "K", "V", "BT", "config"}`). With
+autotuning off, a launch whose shape equals a rule uses its `config` (`BK`, `BV`,
+`num_warps`, `num_stages`) and skips the autotuner; other shapes keep the
+autotuned kernel. With `GATED_DELTA_RULE_TRITON_AUTOTUNE=1` the rule configs are
+only extra autotune candidates.
 
 - `resolve_config_dir(op, config_name, backend="triton", arch=None, cu_num=DEVICE_CU_NUM)`
   builds the folder path: the `<cu_num>cu/` tree of the device's CU count
