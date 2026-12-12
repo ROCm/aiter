@@ -1610,6 +1610,48 @@ def test_triton_unified_attn_sw_verify_split(
         torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("num_segments", [2, 16])
+@torch.inference_mode()
+def test_triton_unified_attn_split_masked_row(num_segments, monkeypatch):
+    """Key 64 is seen only by query 1; all logits are -128, so the output is all 1."""
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(module, "use_2d_kernel", lambda params, backend="triton": False)
+    monkeypatch.setattr(
+        module, "_split_launch_config", lambda config: (num_segments, 64)
+    )
+    head_size, block_size, query_len, seq_len = 64, 16, 2, 65
+    num_blocks = triton.cdiv(seq_len, block_size)
+    dtype = torch.bfloat16
+    query = torch.ones(query_len, 1, head_size, dtype=dtype, device="cuda")
+    key_cache = torch.full(
+        (num_blocks, block_size, 1, head_size), -16.0, dtype=dtype, device="cuda"
+    )
+    value_cache = torch.ones_like(key_cache)
+    output = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=torch.tensor([0, query_len], dtype=torch.int32, device="cuda"),
+        seqused_k=torch.tensor([seq_len], dtype=torch.int32, device="cuda"),
+        max_seqlen_q=query_len,
+        max_seqlen_k=seq_len,
+        softmax_scale=head_size**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=torch.arange(num_blocks, dtype=torch.int32, device="cuda")[None],
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="triton",
+    )
+    torch.testing.assert_close(
+        output.float(), torch.ones_like(output, dtype=torch.float)
+    )
+
+
 @pytest.mark.parametrize(
     "seq_lens, num_heads, block_size",
     [
