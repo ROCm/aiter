@@ -40,8 +40,10 @@ def device(monkeypatch):
         (1, 1, 1, 0, 1, None, 1),
         (6, 7, 160, 257, 4, None, 8),
         (63, 7, 160, 0, 1, None, 64),
+        (64, None, 130, 0, 1, None, 64),
         (65, 7, 512, 1, 4, None, 128),
         (257, None, 4096, 8193, 4, None, 512),
+        (2048, None, 8192, 4097, 4, None, 2048),
         (4096, None, 8192, 0, 1, None, 4096),
         (1, 1, 1, 0, 1, 1, 1),
         (65, None, None, 0, 1, 100, 128),
@@ -98,11 +100,10 @@ def test_pa_decode_plan(
         ]
         total_tiles = max(sum(last - first for first, last in ranges), 1)
         remaining = plan.capacity - sum(last > first for first, last in ranges)
-        # gfx942/gfx950 single-block plans bound every task by the smallest
-        # tile count T whose tasks fit the capacity; others split
-        # proportionally.
+        # gfx942/gfx950 plans bound every task by the smallest tile count T
+        # whose tasks fit the capacity; others split proportionally.
         args = calls[-1][0]
-        balanced = len(args) > 3 and args[3] and args[0] <= args[1]
+        balanced = len(args) > 3 and args[3]
         if balanced:
 
             def tasks(tiles, bound):
@@ -166,9 +167,14 @@ def test_pa_decode_plan(
             context, 2, sliding_window=window, query_length=query_length, plan=plan
         )
     assert refreshed is plan
-    # All-empty replay must erase old active records, then mixed lengths must
-    # rebuild them using the same buffers without stale padding or readback.
-    for values in ([0] * batch, list(reversed(lengths))):
+    # All-empty replay must erase old active records; uniform, padded-uniform,
+    # and reversed mixed lengths must rebuild them in place without readback.
+    for values in (
+        [0] * batch,
+        [2560] * batch,
+        [2560 if i % 2 == 0 else 0 for i in range(batch)],
+        list(reversed(lengths)),
+    ):
         context.copy_(torch.tensor(values, dtype=torch.int32, device=device))
         graph.replay()
         check(plan, values)
