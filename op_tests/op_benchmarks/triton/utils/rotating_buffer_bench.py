@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 
+from aiter import logger
 from aiter.ops.triton.utils._triton import arch_info
 
 _DEFAULT_TARGET_ROT_POOL_SZ_MB_BY_ARCH = {
@@ -88,6 +89,9 @@ class RotatingBufferBench:
         self.warmup_iters = 3
         self.warmup_replays = 3
         self.kernels_per_graph = 1000
+        # Target time (ms) of one graph replay, as in triton do_bench_cudagraph.
+        # If set, kernels_per_graph is overridden by rep / estimated fn time.
+        self.rep: float | None = None
         self.num_replays = 10
         # Set by build_pool(), consumed by bench()/bench_synced()
         self.rot_bufs: list[dict[str, torch.Tensor]] | None = None
@@ -265,15 +269,77 @@ class RotatingBufferBench:
             pool.append(entry)
 
         if self.print_info:
-            print(
-                f"Rotating Buffers, fixed_sz(MB):{round(fixed_mb, 2)}"
-                + f" rot_per_set_sz(MB):{round(rot_per_set_bytes / (1024 * 1024), 2)}"
-                + f" target_sz(MB):{round(self.target_rot_pool_sz_mb, 2)}"
-                + f" total_pool_sz(GB):{round(self.total_pool_sz_gb, 3)} pool_len:{pool_len}"
+            logger.info(
+                "Rotating Buffers, fixed_sz(MB):%.2f rot_per_set_sz(MB):%.2f"
+                " target_sz(MB):%.2f total_pool_sz(GB):%.3f pool_len:%d",
+                fixed_mb,
+                rot_per_set_bytes / (1024 * 1024),
+                self.target_rot_pool_sz_mb,
+                self.total_pool_sz_gb,
+                pool_len,
             )
 
         self.rot_bufs = pool
         return pool
+
+    def _apply_timing_overrides(
+        self, warmup_iters, warmup_replays, kernels_per_graph, num_replays, rep
+    ) -> None:
+        if warmup_iters is not None:
+            self.warmup_iters = warmup_iters
+        if warmup_replays is not None:
+            self.warmup_replays = warmup_replays
+        if kernels_per_graph is not None:
+            self.kernels_per_graph = kernels_per_graph
+        if num_replays is not None:
+            self.num_replays = num_replays
+        if rep is not None:
+            self.rep = rep
+
+    def _estimate_kernels_per_graph(
+        self, fn: Callable, rot_bufs: list[dict[str, Any]], n_est: int = 5
+    ) -> int:
+        """Number of ``fn`` calls per graph so that one replay takes about
+        ``self.rep`` ms, as in triton ``do_bench_cudagraph``. If
+        ``self.rep`` is not set, return ``self.kernels_per_graph`` and do
+        not estimate.
+
+        The estimate times ``n_est`` eager calls that rotate through the
+        pool, so the cache behavior is the same as in the graph replay.
+        """
+        if self.rep is None:
+            return self.kernels_per_graph
+
+        # This is similar to the mechanism of triton.testing.do_bench_cudagraph:
+        # estimate the time of one fn call, then set the number of calls per
+        # graph to rep / estimate. See
+        # https://github.com/triton-lang/triton/blob/main/python/triton/testing.py
+        est_fns = _rotating_buffers_fns(fn, rot_bufs, n_est)
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+        torch.cuda.synchronize()
+        start_event.record()
+        for f in est_fns:
+            f()
+        end_event.record()
+        torch.cuda.synchronize()
+        estimate_ms = start_event.elapsed_time(end_event) / n_est
+
+        # Prevent a division by 0 for very fast kernels, as triton does.
+        if estimate_ms == 0:
+            n = 1000
+        else:
+            n = max(1, int(self.rep / estimate_ms))
+
+        if self.print_info:
+            logger.info(
+                "RotatingBufferBench: estimated fn time(ms):%.4f"
+                " rep(ms):%s kernels_per_graph:%s",
+                estimate_ms,
+                self.rep,
+                n,
+            )
+        return n
 
     def bench(
         self,
@@ -282,6 +348,7 @@ class RotatingBufferBench:
         warmup_replays: int | None = None,
         kernels_per_graph: int | None = None,
         num_replays: int | None = None,
+        rep: float | None = None,
     ) -> float:
         """Rotating-buffer CUDA graph benchmark, single process.
 
@@ -292,19 +359,19 @@ class RotatingBufferBench:
         otherwise leave entries unused. Returns the mean per-kernel latency
         in ms.
 
-        Any of warmup_iters/warmup_replays/kernels_per_graph/num_replays
+        If ``rep`` is set, it overrides ``kernels_per_graph``: the time of
+        one ``fn`` call is estimated, and the count is set so that one
+        replay takes about ``rep`` ms. If ``rep`` is None (the default),
+        ``kernels_per_graph`` is used as given.
+
+        Any of warmup_iters/warmup_replays/kernels_per_graph/num_replays/rep
         given here overrides (persists onto) this instance's value.
         """
         if self.rot_bufs is None:
             raise RuntimeError("call build_pool() before bench()")
-        if warmup_iters is not None:
-            self.warmup_iters = warmup_iters
-        if warmup_replays is not None:
-            self.warmup_replays = warmup_replays
-        if kernels_per_graph is not None:
-            self.kernels_per_graph = kernels_per_graph
-        if num_replays is not None:
-            self.num_replays = num_replays
+        self._apply_timing_overrides(
+            warmup_iters, warmup_replays, kernels_per_graph, num_replays, rep
+        )
 
         rot_bufs = self.rot_bufs
 
@@ -314,7 +381,9 @@ class RotatingBufferBench:
         torch.cuda.synchronize()
 
         pool_len = len(rot_bufs)
-        actual_kernels_per_graph = max(self.kernels_per_graph, pool_len)
+        actual_kernels_per_graph = max(
+            self._estimate_kernels_per_graph(fn, rot_bufs), pool_len
+        )
         fns = _rotating_buffers_fns(fn, rot_bufs, actual_kernels_per_graph)
 
         # capture graph
@@ -361,6 +430,7 @@ class RotatingBufferBench:
         warmup_replays: int | None = None,
         kernels_per_graph: int | None = None,
         num_replays: int | None = None,
+        rep: float | None = None,
     ) -> float:
         """Rotating-buffer CUDA graph benchmark, synced across ranks.
 
@@ -368,17 +438,16 @@ class RotatingBufferBench:
         cross-rank communication (e.g. a combine/all-to-all step), so every
         rank's capture and replay phases line up. ``dist_group`` is a
         ``torch.distributed`` process group; it is only a barrier at each
-        phase boundary (warmup, capture, replay) -- unlike the old
-        ``do_bench_cudagraph_synced``, no cross-rank latency estimate needs
-        to be agreed on, because ``kernels_per_graph`` is a fixed constant
-        and is therefore already identical on every rank.
+        phase boundary (warmup, capture, replay).
 
-        Ranks may still generate differently sized rotating buffer pools
-        (e.g. differing local shapes), so growing the per-graph call count
-        from the local pool size alone would desync ranks on replay. This
+        If ``rep`` is set, each rank derives ``kernels_per_graph`` from
+        ``rep`` and its own estimate of the ``fn`` time (see
+        :meth:`bench`), so the count can differ across ranks. Ranks may
+        also generate differently sized rotating buffer pools (e.g.
+        differing local shapes). Either would desync ranks on replay. This
         method agrees the call count across ranks itself with one extra
-        all-reduce before capture; callers do not need to pre-align pool
-        sizes.
+        all-reduce (MAX) before capture; callers do not need to pre-align
+        pool sizes.
 
         The returned latency is the local rank's own measurement; callers
         that want one number across ranks must reduce it themselves (e.g.
@@ -386,21 +455,16 @@ class RotatingBufferBench:
 
         dist_group stays a required, explicit, per-call argument (it names
         which process group this call targets, not a tunable default). Any
-        of warmup_iters/warmup_replays/kernels_per_graph/num_replays given
-        here overrides (persists onto) this instance's value.
+        of warmup_iters/warmup_replays/kernels_per_graph/num_replays/rep
+        given here overrides (persists onto) this instance's value.
         """
         import torch.distributed as dist
 
         if self.rot_bufs is None:
             raise RuntimeError("call build_pool() before bench_synced()")
-        if warmup_iters is not None:
-            self.warmup_iters = warmup_iters
-        if warmup_replays is not None:
-            self.warmup_replays = warmup_replays
-        if kernels_per_graph is not None:
-            self.kernels_per_graph = kernels_per_graph
-        if num_replays is not None:
-            self.num_replays = num_replays
+        self._apply_timing_overrides(
+            warmup_iters, warmup_replays, kernels_per_graph, num_replays, rep
+        )
 
         rot_bufs = self.rot_bufs
 
@@ -413,12 +477,14 @@ class RotatingBufferBench:
             fn(**(rot_bufs[0]))
         torch.cuda.synchronize()
 
+        # Every rank runs the estimate, so collectives inside fn stay matched.
         pool_len = len(rot_bufs)
-        actual_kernels_per_graph = max(self.kernels_per_graph, pool_len)
+        actual_kernels_per_graph = max(
+            self._estimate_kernels_per_graph(fn, rot_bufs), pool_len
+        )
 
-        # Ranks can have differently sized pools; agree on one call count so
-        # every rank captures/replays the same number of fn() calls, or
-        # collectives inside fn would desync ranks whose pools differ.
+        # Ranks can have different pool sizes and time estimates; agree on one
+        # call count, or collectives inside fn would desync the ranks.
         # Keep on the CPU: the all-reduce uses the gloo (CPU) group.
         agreed = torch.tensor(
             [actual_kernels_per_graph], dtype=torch.int64, device="cpu"

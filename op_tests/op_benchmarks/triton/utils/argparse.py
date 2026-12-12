@@ -25,6 +25,17 @@ def positive_int(value: str) -> int:
     return int_value
 
 
+def positive_float(value: str) -> float:
+    error = argparse.ArgumentTypeError(f"'{value}' is not a positive number")
+    try:
+        float_value = float(value)
+    except ValueError:
+        raise error
+    if not 0 < float_value < float("inf"):
+        raise error
+    return float_value
+
+
 def pow2_int(value: str) -> int:
     int_value = positive_int(value)
     if int_value & (int_value - 1):
@@ -113,7 +124,16 @@ def get_parser(kernel_name: str) -> argparse.ArgumentParser:
         "--graph-kernels-per-graph",
         type=positive_int,
         default=1000,
-        help="RotatingBufferBench: kernel calls captured per CUDA graph",
+        help="RotatingBufferBench: kernel calls captured per CUDA graph. "
+        "--graph-rep overrides it",
+    )
+    parser.add_argument(
+        "--graph-rep",
+        type=positive_float,
+        default=None,
+        help="RotatingBufferBench: target time in ms of one CUDA graph replay. "
+        "If set, kernel calls per graph = graph-rep / estimated kernel time, "
+        "as in triton do_bench_cudagraph. Overrides --graph-kernels-per-graph",
     )
     parser.add_argument(
         "--graph-num-replays",
@@ -159,6 +179,7 @@ def get_do_bench_graph_kwargs(args: argparse.Namespace) -> dict:
         "warmup_replays": args.graph_warmup_replays,
         "kernels_per_graph": args.graph_kernels_per_graph,
         "num_replays": args.graph_num_replays,
+        "rep": args.graph_rep,
     }
 
 
