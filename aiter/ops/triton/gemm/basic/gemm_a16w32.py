@@ -13,6 +13,7 @@ from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w32 import (
     _gemm_a16w32_fma_kernel,
     _get_config,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.common_utils import deserialize_str, serialize_dict
 from aiter.ops.triton.utils.device_info import get_num_xcds
 from aiter.ops.triton.utils.fused_splitk import fused_splitk_workspace
@@ -105,7 +106,9 @@ def _gemm_bf16x3(x, b, y, config):
     tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
     workspace = None
     if splits > 1:
-        workspace = fused_splitk_workspace(y, tiles, splits, block_m, block_n)
+        workspace = fused_splitk_workspace(
+            y, tiles, splits, block_m, block_n, any_xcd=True
+        )
     if workspace is None:
         # Unfused: each split writes its partial, then the reduce kernel adds them.
         out = y
@@ -134,6 +137,7 @@ def _gemm_bf16x3(x, b, y, config):
         out.stride(-1),
         **config,
         FUSED_SPLITS=fused_splits,
+        ANY_XCD=get_arch() != "gfx950",
         NUM_XCDS=get_num_xcds(),
     )
     if out is not y:
@@ -179,8 +183,8 @@ def gemm_a16w32_(
       value). Without it, the kernel splits each W tile into the same terms
       (4 bytes for each value, but more ALU work). Each K step loads the X tile
       one time and adds the three dots into one fp32 accumulator. On gfx950
-      split-K is in the kernel: the last split of a tile adds the partials in
-      split order. Else a reduce kernel adds them.
+      and gfx1250 split-K is in the kernel: the last split of a tile adds the
+      partials in split order. Else a reduce kernel adds them.
 
     Both kernels match an fp32 GEMM of X and W up to fp32 rounding. The result
     does not depend on the order in which workgroups finish, and it is the
@@ -201,7 +205,7 @@ def gemm_a16w32_(
     Returns:
         y (torch.Tensor): FP32 output with shape (M, N).
 
-    Limits: configs exist for gfx950 only. Split-K launches use counters of the
+    Limits: configs exist for gfx950 and gfx1250 only. Split-K launches use counters of the
     current stream, and graphs captured on a stream can share its counters. So
     do not run one graph on two streams at the same time, or two graphs captured
     on one stream at the same time on different streams. With torch < 2.10, a
