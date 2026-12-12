@@ -108,7 +108,7 @@ class PRSelfReviewSelftest(unittest.TestCase):
     def test_ci_requires_success_and_degrades_when_unavailable(self) -> None:
         checks = RequestAPI(
             {
-                "commits/head/check-runs?filter=latest&per_page=100": {
+                "commits/head/check-runs?filter=latest&per_page=100&page=1": {
                     "check_runs": [
                         {
                             "name": "Black",
@@ -147,7 +147,7 @@ class PRSelfReviewSelftest(unittest.TestCase):
                         }
                     }
                 },
-                "commits/head/check-runs?filter=latest&per_page=100": gate.APIError(
+                "commits/head/check-runs?filter=latest&per_page=100&page=1": gate.APIError(
                     "checks unavailable"
                 ),
             }
@@ -156,6 +156,25 @@ class PRSelfReviewSelftest(unittest.TestCase):
         self.assertTrue(result.ci_unavailable)
         self.assertTrue(result.ci_pending)
         self.assertEqual(set(result.ci.values()), {"unavailable"})
+
+    def test_ci_reads_check_runs_past_the_first_page(self) -> None:
+        filler = [
+            {"name": f"other {i}", "status": "completed", "conclusion": "success"}
+            for i in range(100)
+        ]
+        checks = RequestAPI(
+            {
+                "commits/head/check-runs?filter=latest&per_page=100&page=1": {
+                    "check_runs": filler
+                },
+                "commits/head/check-runs?filter=latest&per_page=100&page=2": {
+                    "check_runs": [
+                        {"name": "Ruff", "status": "completed", "conclusion": "success"}
+                    ]
+                },
+            }
+        )
+        self.assertEqual(gate.inspect_ci(checks, "head")["Ruff"], "passed")
 
     def test_gpu_gate_not_required_for_ci_only_changes(self) -> None:
         ci_only = gate.required_checks(
@@ -192,7 +211,7 @@ class PRSelfReviewSelftest(unittest.TestCase):
                         }
                     }
                 },
-                "commits/head0000000/check-runs?filter=latest&per_page=100": {
+                "commits/head0000000/check-runs?filter=latest&per_page=100&page=1": {
                     "check_runs": [
                         {
                             "name": "Black",
@@ -240,7 +259,7 @@ class PRSelfReviewSelftest(unittest.TestCase):
                         }
                     }
                 },
-                "commits/head0000000/check-runs?filter=latest&per_page=100": {
+                "commits/head0000000/check-runs?filter=latest&per_page=100&page=1": {
                     "check_runs": [
                         {
                             "name": "Black",

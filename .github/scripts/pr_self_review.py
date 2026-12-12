@@ -460,11 +460,18 @@ def inspect_ci(
         required = REQUIRED_CHECKS
     if not head_sha:
         return {name: "missing" for name in required}
-    result = api.request(f"commits/{head_sha}/check-runs?filter=latest&per_page=100")
-    runs = result.get("check_runs") if isinstance(result, dict) else []
+    runs: list[Any] = []
+    for page in range(1, MAX_PAGES + 1):
+        result = api.request(
+            f"commits/{head_sha}/check-runs?filter=latest&per_page=100&page={page}"
+        )
+        batch = result.get("check_runs") if isinstance(result, dict) else None
+        runs.extend(batch or [])
+        if not batch or len(batch) < 100:
+            break
     states: dict[str, str] = {}
     for label, aliases in required.items():
-        matches = [run for run in runs or [] if run.get("name") in aliases]
+        matches = [run for run in runs if run.get("name") in aliases]
         if not matches:
             states[label] = "missing"
             continue
