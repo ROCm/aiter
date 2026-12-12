@@ -5,7 +5,8 @@
 
 ``--arch gfx1250`` (default) builds the gfx1250 4-wave CO families described
 below. With ``--arch gfx950``, ``--family`` selects ``a8w8_blockscale_bpreshuffle``
-(default), ``a16w16``, or ``a4w4_grouped``. The a16w16 4-wave family
+(default), ``a8w8_blockscale_mxfp8``, ``a16w16``, or ``a4w4_grouped``. The a16w16
+4-wave family
 (``gen_co/co_kernels_gfx950_a16w16.json``, kernel tags ``a16w16_4wave`` and
 ``a16w16_4wave_ws``) builds an image for each kid and layout (NT/NN/TT/TN).
 See ``_build_a16w16_gfx950``.
@@ -38,10 +39,15 @@ identical without any sidecar::
     .co filename == extern "C" symbol inside the .co == host launcher symbol
 
 gfx950 uses short image/launcher names while retaining each verified ELF symbol.
-Its manifest is
-``gen_co/co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json``. Its images and
-build metadata live in ``gen_co/gfx950/a8w8_blockscale_bpreshuffle/``; the
-a16w16 4-wave images live in ``gen_co/gfx950/a16w16/``.
+Its preshuffled-B manifest is
+``gen_co/co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json``; its images and
+build metadata live in ``gen_co/gfx950/a8w8_blockscale_bpreshuffle/``. The
+plain-B MXFP8 NT / NN / TT / TN kernels (the a8w8_blockscale_mxfp8 family, its
+own kid space; select it with --family) are declared in
+``gen_co/co_kernels_gfx950_a8w8_blockscale.json`` and live in
+``gen_co/gfx950/a8w8_blockscale_mxfp8/``. Without --out-dir, a build goes to the
+family's directory.
+The a16w16 4-wave images live in ``gen_co/gfx950/a16w16/``.
 The gfx950 MXFP4 K-grouped family uses ``co_kernels_gfx950_a4w4_grouped.json``
 and writes its images to ``gen_co/gfx950/a4w4_grouped/``.
 The gfx1250 manifest is ``gen_co/co_kernels_gfx1250.json``.
@@ -110,7 +116,9 @@ from opus_gemm_common import (
     a16w16_4wave_co_images,
     a16w16_co_kernels_declared,
     gfx950_co_kernels_declared,
+    gfx950_mxfp8_co_kernels_declared,
     gfx1250_4wave_co_kernels_declared,
+    mxfp8_direction,
 )
 from opus_gemm_grouped_common import a4w4_grouped_kids_declared
 
@@ -374,18 +382,46 @@ def _check_gfx950_pin(
             path,
         ]
     ).stdout
-    reads = {int(x) for x in re.findall(r"ds_read_b128\s+a\[(\d+):", asm)}
-    bm, bn, bk = entry["tile"]
-    wm, wn = entry["wave_layout"]
-    a_regs = bm // (wm * 16) * (bk // 128) * 8
-    if entry["pipeline"] == "pingpong_lds":
-        a_regs = min(bm // (wm * 16), 3) * 8
-    b_regs = bn // (wn * 16) * 8
-    for bit, first, size in ((1, 0, a_regs), (2, 64, b_regs)):
-        if mask & bit and not set(range(first, first + size, 4)).issubset(reads):
-            raise ValueError(
-                f"pin mask {mask}: LDS reads did not reach AGPR range {first}:{first + size}"
-            )
+    if mxfp8_direction(entry):
+        # NT / NN / TT / TN pin A / B anywhere in the AGPRs, loaded by plain or TR8 reads:
+        # every MFMA A / B operand must be an AGPR range that an LDS read filled.
+        reads = {
+            reg
+            for first, last in re.findall(r"\bds_read\w*\s+a\[(\d+):(\d+)\]", asm)
+            for reg in range(int(first), int(last) + 1)
+        }
+        mmas = [
+            re.split(r",\s*", line.split("//", 1)[0].strip().split(None, 1)[1])
+            for line in asm.splitlines()
+            if "v_mfma_scale_" in line
+        ]
+        if not mmas:
+            raise ValueError("pin A/B: no MFMA instructions")
+        for bit, index, operand in ((1, 1, "A"), (2, 2, "B")):
+            if not mask & bit:
+                continue
+            for op in mmas:
+                match = re.fullmatch(r"a\[(\d+):(\d+)\]", op[index])
+                if match is None:
+                    raise ValueError(f"pin {operand}: MFMA operand is not in AGPRs")
+                first, last = map(int, match.groups())
+                if not set(range(first, last + 1)).issubset(reads):
+                    raise ValueError(
+                        f"pin {operand}: MFMA AGPRs were not loaded from LDS"
+                    )
+    else:
+        reads = {int(x) for x in re.findall(r"ds_read_b128\s+a\[(\d+):", asm)}
+        bm, bn, bk = entry["tile"]
+        wm, wn = entry["wave_layout"]
+        a_regs = bm // (wm * 16) * (bk // 128) * 8
+        if entry["pipeline"] == "pingpong_lds":
+            a_regs = min(bm // (wm * 16), 3) * 8
+        b_regs = bn // (wn * 16) * 8
+        for bit, first, size in ((1, 0, a_regs), (2, 64, b_regs)):
+            if mask & bit and not set(range(first, first + size, 4)).issubset(reads):
+                raise ValueError(
+                    f"pin mask {mask}: LDS reads did not reach AGPR range {first}:{first + size}"
+                )
     if mask & 4:
         mmas = [
             line.split("//", 1)[0].strip().split(None, 1)[1].split(", ")
@@ -849,6 +885,13 @@ def build_one(k, args, llvm_bin, workdir):
     return info
 
 
+# gfx950 CO families: their declared manifests (separate kid spaces) and image dirs.
+_GFX950_CO_FAMILIES = {
+    "a8w8_blockscale_bpreshuffle": gfx950_co_kernels_declared,
+    "a8w8_blockscale_mxfp8": gfx950_mxfp8_co_kernels_declared,
+}
+
+
 # ---------------------------------------------------------------------------
 # gfx950 grouped GEMM families (--family): one image per kid and layout,
 # <name>_<layout>.co, each with its plan kernel <symbol>_plan.
@@ -1274,9 +1317,11 @@ def main():
     )
     p.add_argument(
         "--family",
+        choices=sorted([*_GFX950_CO_FAMILIES, "a16w16", *GROUPED_FAMILIES]),
         default="a8w8_blockscale_bpreshuffle",
-        choices=("a8w8_blockscale_bpreshuffle", "a16w16", *GROUPED_FAMILIES),
-        help="gfx950 kernel family to build from co_kernels_gfx950_<family>.json",
+        help="gfx950 CO family (manifest) the --kids refer to; each has its own kid "
+        "space and image directory. a16w16 builds the 4-wave family of "
+        "co_kernels_gfx950_a16w16.json",
     )
     p.add_argument(
         "--offload-arch",
@@ -1354,7 +1399,7 @@ def main():
         table = grouped.kids_declared
     else:
         table = (
-            gfx950_co_kernels_declared
+            _GFX950_CO_FAMILIES[args.family]
             if args.arch == "gfx950"
             else gfx1250_4wave_co_kernels_declared
         )

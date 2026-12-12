@@ -100,6 +100,7 @@ is retained as historical context in [NAMED_REG_VALIDATION.md](NAMED_REG_VALIDAT
 gen_co/
 ├── co_kernels_gfx1250.json # gfx1250 source of truth (see below)
 ├── co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json
+├── co_kernels_gfx950_a8w8_blockscale.json   # gfx950 MXFP8 plain-B NT / NN / TT / TN
 ├── co_kernels_gfx950_a16w16.json
 ├── build_co.py            # the producer
 ├── gfx950/
@@ -107,6 +108,7 @@ gen_co/
 │   │   ├── <launcher_name>.co
 │   │   ├── build_info.json
 │   │   └── asm/           # debug listings, .gitignored
+│   ├── a8w8_blockscale_mxfp8/   # same layout
 │   └── a16w16/
 │       ├── <kid_name>_<nt|nn|tt|tn>.co
 │       ├── <kid_name>_tn_f32_acc.co   # direct kids: TN, fp32 C +=
@@ -129,6 +131,14 @@ The default output of `build_co.py --arch gfx950` uses this layout.
 host launcher append
 `gfx950/a8w8_blockscale_bpreshuffle/<launcher_name>.co`.
 The small-shape `direct_b` and `staged_b` families are generated through the JIT.
+
+gfx950 has a second CO family, `a8w8_blockscale_mxfp8`: the MXFP8 1x128 blockscale
+GEMM on plain (not shuffled) A and B in the NT / NN / TT / TN layouts. It has its own
+manifest (`gen_co/co_kernels_gfx950_a8w8_blockscale.json`), its own kid space (0-31:
+NT 0-7, NN 8-15, TT 16-23, TN 24-31) and its own image directory
+(`gfx950/a8w8_blockscale_mxfp8/`). `build_co.py --arch gfx950 --family` selects the family
+the build and its `--kids` refer to: `a8w8_blockscale_bpreshuffle` (the default) or
+`a8w8_blockscale_mxfp8`. See [Rebuilding](#rebuilding) for the exact command.
 
 The gfx950 a16w16 4-wave manifest is `gen_co/co_kernels_gfx950_a16w16.json`: one
 image per (kid, layout NT/NN/TT/TN) in `gfx950/a16w16/`, built with
@@ -252,6 +262,36 @@ The reference for the 1024-VGPR entry is **`va_vdst0` = 21 and `wmma_dst_hi` =
 768 of 768**; an unpinned build of the same kernel gives 160 and 0 of 768. There
 is deliberately no threshold on VGPR count any more — with several budgets in
 the table there is no single number that means "the pin worked".
+
+### gfx950 `a8w8_blockscale_mxfp8`
+
+The 32 images and `build_info.json` in `gfx950/a8w8_blockscale_mxfp8/` are what this
+command writes, from the repository root:
+
+```sh
+python3 csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a8w8_blockscale_mxfp8 \
+    --llvm-bin /path/to/llvm/build/bin \
+    --out-dir csrc/opus_gemm/gen_co/gfx950/a8w8_blockscale_mxfp8 --fail-on-spill
+```
+
+`--llvm-bin` is a build of
+[`yuyzhang512/llvm-project`](https://github.com/yuyzhang512/llvm-project) with the
+AGPR pin attributes; the commit that built the tracked images is recorded as
+`device_clang` in `build_info.json`. Add `--kids 0,9` to rebuild a subset (into
+another `--out-dir`: a subset build writes a `build_info.json` of that subset only).
+
+The build is reproducible bit for bit: the manifest gives every entry
+`-fuse-cuid=none`, without which clang derives the compilation-unit id from the
+path of the generated source, a temporary directory. The same compiler therefore
+reproduces each `co_sha256` of `build_info.json`, from any checkout path, and
+`op_tests/test_opus_co_integration.py::test_gfx950_mxfp8_shipped_co_images_match_build_info`
+checks the tracked images against those hashes. `--fail-on-spill` keeps the family at
+zero VGPR / SGPR spills and no scratch, which the same test asserts; the builder also
+checks that every MFMA A / B operand is an AGPR range filled by an LDS read (the
+entries' `pin_mask`).
+
+To try rebuilt images without replacing the tracked ones, build into
+`<root>/gfx950/a8w8_blockscale_mxfp8/` and run with `OPUS_GEN_CO_DIR=<root>`.
 
 ## Regular and A0 strict roots
 
