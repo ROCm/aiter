@@ -411,8 +411,14 @@ fused_norm_rope_attn_rope_cast_h16_body(FusedNormRopeAttnRopeCastParams a)
     namespace fused = fused_norm_rope_attn_rope_cast_fwd;
     namespace small = fused_mla_h16;
     fused::specialize_heads<Heads>(a);
-    const int token = blockIdx.x, lane = threadIdx.x % 64, warp = threadIdx.x / 64;
-    const int head_start = Heads == 16 ? 0 : blockIdx.y * 16;
+    constexpr bool whole_h32 = Heads == 32 && !Split;
+    // Interleave both head tiles within a group of eight queries.
+    const int token = whole_h32 ? (blockIdx.x / 16) * 8 + blockIdx.x % 8 : blockIdx.x;
+    if(whole_h32 && token >= a.N)
+        return;
+    const int lane = threadIdx.x % 64, warp = threadIdx.x / 64;
+    const int head_group = whole_h32 ? blockIdx.x / 8 % 2 : blockIdx.y;
+    const int head_start = Heads == 16 ? 0 : head_group * 16;
     // Q preparation reuses this scratch; OPUS's separate Q staging is not needed.
     constexpr int smem_bytes = T::KV_TILE_SIZE * T::SMEM_KV_ROW * sizeof(bf16_t) +
                                T::T_N * T::W_M * (sizeof(float) + T::W_N * sizeof(bf16_t)) + 256;
@@ -423,7 +429,7 @@ fused_norm_rope_attn_rope_cast_h16_body(FusedNormRopeAttnRopeCastParams a)
     char* sum_smem = p_smem + 2048;
     vector_t<::fp8_t, 128> q;
     int scale_q;
-    scale_q = small::prepare_q<Heads == 16>(a, q, token, lane, head_start, warp, kv_smem);
+    scale_q = small::prepare_q<Heads == 16 || whole_h32>(a, q, token, lane, head_start, warp, kv_smem);
     vector_t<float, 32> output{};
     float m = -__FLT_MAX__, l = 0.0f, true_max = -__builtin_inff();
     constexpr float LOG2_E = 1.44269504089f, LN_2 = 0.69314718056f;
@@ -551,7 +557,15 @@ hipError_t
 run_fused_norm_rope_attn_rope_cast_h32_tile16_attention(const FusedNormRopeAttnRopeCastParams& args,
                                                         hipStream_t stream)
 {
-    const dim3 grid(args.N, 2, args.num_splits);
-    fused_norm_rope_attn_rope_cast_h16_kernel<32, true><<<grid, 256, 0, stream>>>(args);
+    if(args.num_splits == 1)
+    {
+        const int blocks = ((args.N + 7) / 8) * 16;
+        fused_norm_rope_attn_rope_cast_h16_kernel<32, false><<<blocks, 256, 0, stream>>>(args);
+    }
+    else
+    {
+        const dim3 grid(args.N, 2, args.num_splits);
+        fused_norm_rope_attn_rope_cast_h16_kernel<32, true><<<grid, 256, 0, stream>>>(args);
+    }
     return hipGetLastError();
 }
