@@ -170,8 +170,8 @@ configs/<arch>/<backend>/<op>/<d_type>/DEFAULT.json
 configs/<arch>/<backend>/<op>/<d_type>/<CONFIG_NAME>-<suffix>.json
 ```
 
-`<op>` is `gemm`, `moe`, `conv`, `mhc`, `attention`, `gmm`, `fusions`, `quant`
-or `normalization`.
+`<op>` is `gemm`, `moe`, `conv`, `mhc`, `attention`, `gmm`, `fusions`, `quant`,
+`normalization` or `rope`.
 
 The plain `<arch>/` folder holds the configs of the CU count the arch was
 tuned on. A family tuned on another CU count has its own tree,
