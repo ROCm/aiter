@@ -701,6 +701,50 @@ def _should_use_vmm(is_gfx1250: bool) -> bool:
 # IPC/VMM. Only a request: the probe can still turn it down.
 _USE_SYMM_MEM_ENV = "AITER_CUSTOM_AR_USE_SYMM_MEM"
 
+# AITER_CUSTOM_AR_RECAPTURE=1: the engine captures CUDA graphs more than once
+# with the same communicator, so capture must leave nothing behind.
+#
+# Why
+#   On the registered capture path (the IPC transport's default), each
+#   capture's flush (flush_graph_buffers) exports this rank's captured buffers
+#   with hipIpcGetMemHandle, maps every peer's with hipIpcOpenMemHandle and
+#   writes one rank_data slot per captured collective. All of it lives as long
+#   as the communicator, which suits engines that capture once. An engine that
+#   re-captures with the same communicator (e.g. an online tuning loop that
+#   swaps in new kernels and captures again instead of restarting) leaks on
+#   every round:
+#     * GPU memory. The peers' mappings keep each round's freed segments
+#       resident, and the next round's new segments are mapped again
+#       (~0.33 GiB per peer per round measured on TP4). On ROCm 7.1.1 to 7.2.x
+#       the exporting process also keeps every allocation it exported resident
+#       until it exits: ROCr's IPC export imports its own dmabuf and never frees
+#       that handle (fixed in rocm-systems develop). Unmapping on the peers
+#       cannot return that memory, so no release API can fix it there.
+#     * rank_data slots, until "Rank data buffer is overflowed".
+# How
+#   Set AITER_CUSTOM_AR_RECAPTURE=1 on every rank before the communicators are
+#   created (it is read in CustomAllreduce.__init__). Captured collectives then
+#   take the copy-in path: each input is copied into the input pool exchanged
+#   at init, the path expandable_segments and ATOM's PIECEWISE graphs already
+#   use. A capture records no buffer, so its flush exports nothing, maps
+#   nothing and takes no slot, and any number of rounds leaves no state behind
+#   on every ROCm version. Old graphs are freed as usual (destroy them, then
+#   torch.cuda.empty_cache()).
+# Cost
+#   One device-to-device copy of each captured collective's input into the
+#   pool. The FlyDSL pull all-reduce + RMSNorm (AITER_FLY_AR_PULL), which reads
+#   registered inputs in place, declines those calls and the next backend
+#   serves them.
+# Safety
+#   * Off by default: without the variable nothing changes.
+#   * It is one more vote in _agree_capture_path, like a host opt-out, so every
+#     rank still takes part in the vote. If only some ranks set it, every rank
+#     captures on the copy-in path (with a warning) rather than splitting.
+#   * A host cannot turn it off with enable_register_for_capturing = True.
+#   * Eager collectives are not affected; they always use the input pool or
+#     registered eager buffers.
+_RECAPTURE_ENV = "AITER_CUSTOM_AR_RECAPTURE"
+
 _is_gfx1250 = _detect_gfx1250()
 _use_vmm = _should_use_vmm(_is_gfx1250)
 # gfx1250 only. symm_mem gives out raw peer pointers, and init_custom_ar_gfx1250
@@ -1404,6 +1448,8 @@ class CustomAllreduce:
         self._register_for_capturing_init = False
         self._register_for_capturing_requested = False
         self._register_for_capturing_opt_out = False
+        # AITER_CUSTOM_AR_RECAPTURE (see _RECAPTURE_ENV): capture on copy-in.
+        self._recapture = env_flag(_RECAPTURE_ENV)
         self._is_gfx1250 = _is_gfx1250  # kernel dimension (arch)
         # Lamport fused AR + RMSNorm size cap and plain all-reduce's; 0 until
         # their inbox is set up.
@@ -1552,6 +1598,18 @@ class CustomAllreduce:
                     "expandable-segment pointers cannot be IPC-exported "
                     "(issue #4174). Re-checked when capture() is entered."
                 )
+            enable_register_for_capturing = False
+        # Re-capturing engines (_RECAPTURE_ENV) capture on copy-in. Applied
+        # after _register_for_capturing_requested on purpose: every rank still
+        # takes part in _agree_capture_path's vote, which is where the variable
+        # is enforced, so a rank without it does not wait on the others there.
+        if self._recapture and enable_register_for_capturing:
+            logger.info(
+                "%s is set: custom allreduce captures CUDA graphs on the "
+                "copy-in path, so re-capturing leaks no IPC mappings or "
+                "rank_data slots.",
+                _RECAPTURE_ENV,
+            )
             enable_register_for_capturing = False
         self._register_for_capturing = enable_register_for_capturing
         self._register_for_capturing_init = enable_register_for_capturing
@@ -2466,17 +2524,21 @@ class CustomAllreduce:
         # that differ on it fall back to copy-in instead of hanging.
         if not self._register_for_capturing_requested:
             return False
+        # _RECAPTURE_ENV is a vote here rather than an __init__ decision, so a
+        # host's enable_register_for_capturing = True cannot override it.
         decisions = self._pool.all_gather_object(
             not self._register_for_capturing_opt_out
+            and not self._recapture
             and not _expandable_segments_enabled()
         )
         agreed = all(decisions)
         if len(set(decisions)) > 1:
             logger.warning(
                 "Ranks disagree on the custom-allreduce capture path "
-                "(registered per rank: %s; expandable_segments off and "
-                "no host opt-out). Using copy-in on every rank.",
+                "(registered per rank: %s; expandable_segments off, no host "
+                "opt-out and no %s). Using copy-in on every rank.",
                 decisions,
+                _RECAPTURE_ENV,
             )
         elif agreed and not self.enable_register_for_capturing:
             logger.info(
