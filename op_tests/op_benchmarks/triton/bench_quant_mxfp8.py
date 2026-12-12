@@ -2,9 +2,10 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Benchmark for MXFP8 convert kernels.
 
-``to`` exercises ``_convert_to_mxfp8_kernel``; ``from`` exercises
+``to`` exercises ``_convert_to_mxfp8_kernel`` (default torchao scales),
+``to_te`` the same kernel with ``scale_mode="te"``; ``from`` exercises
 ``_convert_from_mxfp8_kernel``. use_asm is left at the wrapper default
-(auto-selected: ASM on gfx950, portable path elsewhere).
+(auto-selected: ASM on gfx950, portable path elsewhere; ``to_te`` is portable).
 """
 
 import functools
@@ -50,9 +51,9 @@ def benchmark(args):
         x_names=["M", "N"],
         x_vals=x_vals,
         line_arg="provider",
-        line_vals=["to", "from"],
-        line_names=[f"to ({unit})", f"from ({unit})"],
-        styles=[("green", "-"), ("blue", "-")],
+        line_vals=["to", "to_te", "from"],
+        line_names=[f"to ({unit})", f"to_te ({unit})", f"from ({unit})"],
+        styles=[("green", "-"), ("red", "-"), ("blue", "-")],
         ylabel=unit,
         plot_name=get_caller_name_no_ext(),
         args={},
@@ -60,12 +61,15 @@ def benchmark(args):
 
     @triton.testing.perf_report([config])
     def _run(M, N, provider):
-        if provider == "to":
+        if provider in ("to", "to_te"):
             _p_gen = functools.partial(_generate_mxfp8_to_pool_inputs, M, N, in_dtype)
             _out_val_keys = ["x"]
+            scale_mode = "te" if provider == "to_te" else "torchao"
 
             def kernel_fn(x):
-                convert_to_mxfp8(x, fp8_dtype, quant_block_size=32)
+                convert_to_mxfp8(
+                    x, fp8_dtype, quant_block_size=32, scale_mode=scale_mode
+                )
 
         else:
             _p_gen = functools.partial(
