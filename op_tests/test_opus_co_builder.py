@@ -75,7 +75,7 @@ class NamedRegisterEvidenceTests(unittest.TestCase):
             {"kid": 1, "status": "ready", "symbol": "b"},
             {"kid": 1, "status": "ready", "symbol": "a"},
         ]
-        built.sort(key=builder._record_order)
+        built.sort(key=builder._built_sort_key)
         self.assertEqual(
             [(b["kid"], b.get("symbol")) for b in built],
             [(1, "a"), (1, "b"), (2, None)],

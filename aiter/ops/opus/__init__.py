@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from .dispatch import _opus_dispatch
+from .gemm_op_a4w4_grouped import k_grouped_mxfp4_gemm_tn_contiguous
 from .gemm_op_a16w16_grouped import (
     get_mk_alignment_for_contiguous_layout,
     k_grouped_bf16_gemm_tn_contiguous,
@@ -131,6 +132,7 @@ __all__ = [
     "gemm_a16w16_opus",
     "get_mk_alignment_for_contiguous_layout",
     "k_grouped_bf16_gemm_tn_contiguous",
+    "k_grouped_mxfp4_gemm_tn_contiguous",
     "m_grouped_bf16_gemm_nn_contiguous",
     "m_grouped_bf16_gemm_nt_contiguous",
     "m_grouped_bf16_gemm_nt_masked",
