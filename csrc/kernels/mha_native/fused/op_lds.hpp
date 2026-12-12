@@ -336,21 +336,28 @@ __device__ __forceinline__ void store_v_to_lds(
     unsigned out2 = __builtin_amdgcn_perm(in0_hi, in1_hi, kPermSel0);
     unsigned out3 = __builtin_amdgcn_perm(in0_hi, in1_hi, kPermSel1);
 
-    // ds_write2_b32 offset0:128 adds 128*4=512 bytes to lds_addr.
-    // Subtract 512 so effective write address starts at buf_base_bytes(buf_idx).
-    int lds_buf_offset = buf_base_bytes(buf_idx) - 128 * 4;
-    int v86 = ((lane_id >> 3) & 7) * 144
-            + ((lane_id >> 2) & 1) * 64
-            + (lane_id & 3) * 4;
-    int lds_addr = warp_id * 1152 + v86 + lds_buf_offset;
+    // Involutive Gray-code F2 XOR-swizzled V layout matching v_lds_elem_offset() in op_gemm.hpp:
+    //   swz32 = ((d_grp ^ (d_grp >> 1)) & 1) << 5   (0 or 32 bytes; bit 5 of buf_base_bytes is 0)
+    //   addr_A = buf_base_bytes(buf_idx) + warp_id * 1024 + d_grp * 128 + d_half * 64 + swz32 + k_sub_dw * 4
+    //   addr_B = addr_A ^ 32
+    // Preserves 2x ds_write2_b32 (zero extra DS ops), eliminates V ds_read_b128 conflicts
+    // on CDNA3/CDNA4 and write conflicts on CDNA3, and removes the 12B scratch spill.
+    const int d_grp    = (lane_id >> 3) & 7;
+    const int d_half   = (lane_id >> 2) & 1;
+    const int k_sub_dw = lane_id & 3;
+    const int swz32    = ((d_grp ^ (d_grp >> 1)) & 1) << 5;
+    const int addr_a   = buf_base_bytes(buf_idx)
+                       + (warp_id << 10)
+                       + (d_grp << 7)
+                       + (d_half << 6)
+                       + swz32
+                       + (k_sub_dw << 2);
+    const int addr_b   = addr_a ^ 32;
 
-    // Two ds_write2_b32: each stores 2 dwords (offset0/1 are DW offsets, *4
-    // bytes). Combined with the -512 base above, the 4 dwords land at the
-    // intended buf_base_bytes(buf_idx)+v86 region of the padded V buffer.
-    asm volatile("ds_write2_b32 %0, %1, %2 offset0:128 offset1:132"
-                 : : "v"(lds_addr), "v"(out0), "v"(out1) : "memory");
-    asm volatile("ds_write2_b32 %0, %1, %2 offset0:136 offset1:140"
-                 : : "v"(lds_addr), "v"(out2), "v"(out3) : "memory");
+    asm volatile("ds_write2_b32 %0, %1, %2 offset0:0 offset1:4"
+                 : : "v"(addr_a), "v"(out0), "v"(out1) : "memory");
+    asm volatile("ds_write2_b32 %0, %1, %2 offset0:0 offset1:4"
+                 : : "v"(addr_b), "v"(out2), "v"(out3) : "memory");
 }
 
 // ================================================================
