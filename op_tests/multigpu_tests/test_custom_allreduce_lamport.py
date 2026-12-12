@@ -29,6 +29,18 @@ which must not hang and must come out as NaN.
 Each case logs one PASS / FAIL line, judged on the worst rank, and the run
 fails if any case does. The ranks log only warnings and errors unless
 AITER_LOG_LEVEL is set.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE tp size, the largest of
+{2, 4, 8} that fits (8 on an 8-GPU gfx9 machine), and bf16: the lamport on /
+off pair of process groups at that size. ``--full`` runs every tp size of
+{2, 4, 8} that fits, in bf16 and fp16. ``-t`` / ``-d`` name tp sizes / dtypes
+instead.
+
+    python3 test_custom_allreduce_lamport.py              # TP8, bf16
+    python3 test_custom_allreduce_lamport.py --full       # TP 2, 4, 8 x bf16, fp16
+    python3 test_custom_allreduce_lamport.py -t 2 -d fp16 -n 7168
 """
 
 import argparse
@@ -53,7 +65,12 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    resolve_multigpu_args,
+)
 
 SUPPORTED_GFX = ["gfx942", "gfx950"]
 DISABLE_LAMPORT_ENV = "AITER_CUSTOM_AR_DISABLE_LAMPORT"
@@ -398,24 +415,10 @@ def main():
 
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="lamport path of custom all-reduce: correctness and tuning numbers",
+        description=__doc__,
     )
-    parser.add_argument(
-        "-d",
-        "--dtype",
-        type=dtypes.str2Dtype,
-        nargs="*",
-        default="bf16,",
-        help="data type, e.g. -d bf16",
-    )
-    parser.add_argument(
-        "-t",
-        "--tp",
-        type=int,
-        nargs="*",
-        default=[2, 4, 8],
-        help="tensor parallel sizes (2/4/8), e.g. -t 8",
-    )
+    # -t/--tp, -d/--dtype and --full; read with resolve_multigpu_args.
+    add_multigpu_args(parser, tp_choices=(2, 4, 8), dtypes=("bf16", "fp16"))
     parser.add_argument(
         "-n",
         type=int,
@@ -445,12 +448,16 @@ def main():
         help="seconds per process group before declaring a hang",
     )
     args = parser.parse_args()
+    tps, dts = resolve_multigpu_args(args)
+    if not tps:
+        aiter.logger.warning("lamport all-reduce needs at least 2 GPUs; skipping")
+        return
 
     keys = ["tp", "m", "n", "dtype", "path"]
     failed = []
-    for dtype in args.dtype:
+    for dtype in dts:
         df = []
-        for tp in args.tp:
+        for tp in tps:
             if args.mn is not None:
                 shapes = args.mn
             else:

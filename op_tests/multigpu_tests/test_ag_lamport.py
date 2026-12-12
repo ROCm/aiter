@@ -25,6 +25,14 @@ all-ones element; ints are token-id like with -1 padding.
          AR + RMSNorm on the one shared inbox: all -1 packs followed rounds
          later by none on the same packs (a stale escape would show), an input
          aliasing its own output slice or another one, graph replays.
+
+Arguments:
+  default  one TP, the largest of 2/4 that fits (TP4 with 4 or more GPUs), every
+           --shape x --dtype x --dim plus the edge cases and the mixed sequence,
+           inside the one process group (what CI runs). gfx1250 only.
+  --full   TP2 and TP4 (those that fit), one process group each.
+  -t given explicitly overrides the above.
+  Example: python3 op_tests/multigpu_tests/test_ag_lamport.py -t 2 4
 """
 
 import argparse
@@ -53,6 +61,7 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 SUPPORTED_GFX = ["gfx1250"]
 REPLAYS = 3
@@ -349,9 +358,9 @@ def main():
         return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="Correctness of the Lamport all-gather on the production path",
+        description=__doc__,
     )
-    parser.add_argument("-t", "--tp", type=int, nargs="*", default=[2, 4])
+    add_multigpu_args(parser, tp_choices=(2, 4), dtypes=None)
     parser.add_argument(
         "-s",
         "--shape",
@@ -372,6 +381,7 @@ def main():
     parser.add_argument("--dim", type=int, nargs="*", default=[0, -1])
     args = parser.parse_args()
     ngpus = torch.cuda.device_count()
+    tps, _ = resolve_multigpu_args(args)
 
     cases = [
         (shape, dtype, dim, False, True)
@@ -379,7 +389,7 @@ def main():
     ] + EDGE_CASES
     set_start_method("spawn", force=True)
     rows, mixed = [], []
-    for tp in args.tp:
+    for tp in tps:
         if tp > ngpus:
             aiter.logger.warning("tp%d needs %d GPUs, have %d", tp, tp, ngpus)
             continue

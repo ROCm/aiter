@@ -1,6 +1,34 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+"""Custom all-reduce (``CustomAllreduce`` through ``tensor_model_parallel_all_reduce``)
+and ``all_gather_lastdim_add``: correctness regressions, then a timed size sweep.
+
+Per world size and dtype, the regressions are the tail shapes (eager and graph),
+and with bf16 the LL128 mixed sizes (TP2 and TP4 only; TP8 has no LL128 range),
+the gfx1250 LL / two-shot mixed sizes, LL in place and the two-shot sentinel
+payload (gfx1250 only; they return at once elsewhere), and the plain all-reduce
+cutoff. The sweep then times the all-reduce over ``gen_sizes`` and
+``all_gather_lastdim_add`` (bf16/fp16, TP2/4/8) on the Kimi-K3 shards.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 6, 8} that fits (TP8 on an 8-GPU gfx9 machine, TP4 on gfx1250), and
+bf16: the regressions and the sweep at that world size.
+``--full`` runs every world size of {2, 4, 6, 8} that fits, and bf16, fp16 and
+fp32. That includes the LL128 regressions at TP2 and TP4 and the 6-rank pass:
+at TP6 (no gather / scatter kernels, NCCL fallback, and a one-stage all-reduce
+whose 512 threads do not split evenly) --full runs the regressions only, as CI
+did with ``-t 6 --regression``. ``-t`` / ``-d`` name world sizes / dtypes
+instead; a TP6 named with ``-t`` also runs the all-reduce sweep.
+``--regression`` skips the sweep.
+
+    python3 test_custom_allreduce.py                  # TP8, bf16
+    python3 test_custom_allreduce.py --full           # TP 2, 4, 6, 8 x bf16, fp16, fp32
+    python3 test_custom_allreduce.py -t 6 --regression
+"""
+
 import argparse
 import ctypes
 import logging
@@ -26,7 +54,12 @@ from aiter.dist.parallel_state import (
     set_custom_all_reduce,
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
-from aiter.test_common import checkAllclose, perftest
+from aiter.test_common import (
+    add_multigpu_args,
+    checkAllclose,
+    perftest,
+    resolve_multigpu_args,
+)
 
 logger = logging.getLogger("aiter")
 
@@ -847,23 +880,18 @@ def gen_sizes(dtype) -> list[int]:
 
 
 l_dtype = ["bf16", "fp16", "fp32"]
+l_tp = [2, 4, 6, 8]
 
-parser = argparse.ArgumentParser(description="config input of test")
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=str,
-    choices=l_dtype,
-    default="bf16",
-    help="data type (default: bf16)",
+parser = argparse.ArgumentParser(
+    formatter_class=argparse.RawDescriptionHelpFormatter, description=__doc__
 )
-parser.add_argument(
-    "-t",
-    "--tp-size",
-    type=int,
-    choices=[2, 4, 6, 8],
-    default=8,
-    help="number of GPUs / tensor-parallel size (default: 8)",
+# -t/--tp-size, -d/--dtype and --full; read with resolve_multigpu_args.
+add_multigpu_args(
+    parser,
+    tp_choices=l_tp,
+    dtypes=l_dtype,
+    tp_flags=("-t", "--tp-size"),
+    dtype_flags=("-d", "--dtype"),
 )
 parser.add_argument(
     "-m",
@@ -914,34 +942,27 @@ parser.add_argument(
 )
 
 
-if __name__ == "__main__":
-    freeze_support()
-    args = parser.parse_args()
-    if args.iterations < 1:
-        parser.error("--iterations must be positive")
-    if args.transport == "symm":
-        # Read at import time, so it must be set before the workers spawn.
-        os.environ["AITER_CUSTOM_AR_USE_SYMM_MEM"] = "1"
-    dtype = dtypes.d_dtypes[args.dtype]
+def run_tp_dtype(args, tp_size, dtype):
+    """The regressions, then (unless --regression) the sweep, at one world size
+    and dtype. Returns the sweep's summary rows."""
     if args.regression or args.shape is None:
         test_allreduce_tail_regression(
-            args.tp_size,
+            tp_size,
             dtype,
             args.iterations,
             shapes=[args.shape] if args.shape is not None else None,
         )
         if dtype == torch.bfloat16:
-            # CI runs this file at the default TP8, which has no LL128 range.
-            for tp in _LL128_MIXED_SIZES:
-                if tp <= args.tp_size:
-                    test_allreduce_ll128_mixed_size_regression(tp)
-            test_allreduce_ll_gfx1250_mixed_size_regression(args.tp_size)
-            test_allreduce_2s_gfx1250_mixed_size_regression(args.tp_size)
-            test_allreduce_ll_gfx1250_inplace_regression(args.tp_size)
-            test_allreduce_2s_gfx1250_sentinel_payload(args.tp_size)
-            test_allreduce_plain_cutoff(args.tp_size)
-    if args.regression:
-        raise SystemExit(0)
+            # Returns at once off TP2/TP4: TP8 has no LL128 range.
+            test_allreduce_ll128_mixed_size_regression(tp_size)
+            test_allreduce_ll_gfx1250_mixed_size_regression(tp_size)
+            test_allreduce_2s_gfx1250_mixed_size_regression(tp_size)
+            test_allreduce_ll_gfx1250_inplace_regression(tp_size)
+            test_allreduce_2s_gfx1250_sentinel_payload(tp_size)
+            test_allreduce_plain_cutoff(tp_size)
+    # --full runs only the regressions at TP6, as CI's 6-rank pass did.
+    if args.regression or (tp_size == 6 and not args.tp):
+        return []
     with_graph = args.mode == "graph"
     if args.shape is not None:
         l_shape = [args.shape]
@@ -949,19 +970,21 @@ if __name__ == "__main__":
         l_shape = gen_sizes(dtype)
     rows = []
     if "all_reduce" in args.op:
-        rows += test_allreduce_custom(
-            args.tp_size, 1, l_shape, dtype, withGraph=with_graph
-        )
-    if "all_gather_lastdim_add" in args.op and dtype in (dtypes.bf16, dtypes.fp16):
+        rows += test_allreduce_custom(tp_size, 1, l_shape, dtype, withGraph=with_graph)
+    if (
+        "all_gather_lastdim_add" in args.op
+        and dtype in (dtypes.bf16, dtypes.fp16)
+        and tp_size in (2, 4, 8)
+    ):
         # [rows, n] per-rank shards; Kimi-K3 TP8 uses n=896 (up-proj) and the
-        # vocab shard for logits.
+        # vocab shard for logits. No 6-rank kernel (should_custom_ag_lastdim_add).
         ag_shapes = (
             [args.shape]
             if args.shape is not None and len(args.shape) == 2
             else [(1, 896), (8, 896), (64, 896), (256, 896), (8, 20480)]
         )
         for row in test_allreduce_custom(
-            args.tp_size,
+            tp_size,
             1,
             ag_shapes,
             dtype,
@@ -970,6 +993,30 @@ if __name__ == "__main__":
         ):
             row["op"] = "all_gather_lastdim_add"
             rows.append(row)
+    return rows
+
+
+if __name__ == "__main__":
+    freeze_support()
+    args = parser.parse_args()
+    if args.iterations < 1:
+        parser.error("--iterations must be positive")
+    bad = [tp for tp in args.tp or () if tp not in l_tp]
+    if bad:
+        parser.error(f"-t/--tp-size must be in {l_tp}, got {bad}")
+    if args.transport == "symm":
+        # Read at import time, so it must be set before the workers spawn.
+        os.environ["AITER_CUSTOM_AR_USE_SYMM_MEM"] = "1"
+    tps, dts = resolve_multigpu_args(args)
+    if not tps:
+        logger.warning("custom allreduce needs at least 2 GPUs; skipping")
+        raise SystemExit(0)
+    rows = []
+    for tp_size in tps:
+        for dtype in dts:
+            rows += run_tp_dtype(args, tp_size, dtype)
+    if not rows:
+        raise SystemExit(0)
     df = pd.DataFrame(rows)
     show_cols = [
         "op",

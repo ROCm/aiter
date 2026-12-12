@@ -1,6 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+"""Quick all-reduce (``QuickAllReduce`` through ``tensor_model_parallel_all_reduce``):
+INT4 at each world size (graph and eager), INT3 at TP2 (its only world size),
+and a back-to-back variable-input run that once hung QuickReduce at TP4 / TP8.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 8} that fits (TP8 on an 8-GPU gfx9 machine), and bf16: the INT4 cases
+at that size, plus INT3 if it is TP2 and the variable-input run if it is TP4 or
+TP8. ``--full`` runs every world size of {2, 4, 8} that fits, in fp16 and bf16:
+INT4 at each, INT3 at TP2 and the variable-input run at TP4 and TP8.
+``-t`` / ``-d`` name world sizes / dtypes instead.
+
+    python3 test_quick_all_reduce.py              # TP8, bf16
+    python3 test_quick_all_reduce.py --full       # TP 2, 4, 8 x fp16, bf16
+    python3 test_quick_all_reduce.py -t 2 -d fp16 -s 128,8192
+"""
+
 import argparse
 import logging
 import multiprocessing
@@ -25,7 +43,12 @@ from aiter.dist.parallel_state import (
     set_custom_all_reduce,
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
-from aiter.test_common import checkAllclose, perftest
+from aiter.test_common import (
+    add_multigpu_args,
+    checkAllclose,
+    perftest,
+    resolve_multigpu_args,
+)
 
 logger = logging.getLogger("aiter")
 
@@ -259,17 +282,11 @@ def test_custom_quick_allreduce_variable_input(tp_size, pipeline_parallel_size=1
 l_dtype = ["fp16", "bf16"]
 l_shape = [(1024, 8192)]
 
-parser = argparse.ArgumentParser(description="config input of test")
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=str,
-    choices=l_dtype,
-    nargs="?",
-    const=None,
-    default=None,
-    help="data type",
+parser = argparse.ArgumentParser(
+    formatter_class=argparse.RawDescriptionHelpFormatter, description=__doc__
 )
+# -t/--tp, -d/--dtype and --full; read with resolve_multigpu_args.
+add_multigpu_args(parser, tp_choices=(2, 4, 8), dtypes=l_dtype, default_dtype="bf16")
 parser.add_argument(
     "-s",
     "--shape",
@@ -284,37 +301,41 @@ parser.add_argument(
 if __name__ == "__main__":
     freeze_support()
     args = parser.parse_args()
-    if args.dtype is None:
-        l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
-    else:
-        l_dtype = [dtypes.d_dtypes[args.dtype]]
+    tps, l_dtype = resolve_multigpu_args(args)
+    if not tps:
+        logger.warning("quick allreduce needs at least 2 GPUs; skipping")
+        raise SystemExit(0)
     if args.shape is not None:
         l_shape = [args.shape]
-    rows = test_allreduce_quick(
-        8,
-        1,
-        [
-            {"shape": shape, "dtype": dtype, "withGraph": withGraph}
-            for dtype in l_dtype
-            for shape in l_shape
-            for withGraph in (True, False)
-        ],
-    )
-
-    # INT3 quantization is only supported on TP2 (world_size == 2).
-    rows += test_allreduce_quick(
-        2,
-        1,
-        [
-            {"shape": shape, "dtype": dtype, "withGraph": False}
-            for dtype in l_dtype
-            for shape in l_shape
-        ],
-        quantization="INT3",
-    )
+    rows = []
+    for tp_size in tps:
+        rows += test_allreduce_quick(
+            tp_size,
+            1,
+            [
+                {"shape": shape, "dtype": dtype, "withGraph": withGraph}
+                for dtype in l_dtype
+                for shape in l_shape
+                for withGraph in (True, False)
+            ],
+        )
+        # INT3 quantization is only supported on TP2 (world_size == 2).
+        if tp_size == 2:
+            rows += test_allreduce_quick(
+                2,
+                1,
+                [
+                    {"shape": shape, "dtype": dtype, "withGraph": False}
+                    for dtype in l_dtype
+                    for shape in l_shape
+                ],
+                quantization="INT3",
+            )
     df = pd.DataFrame(rows)
     logger.info("quick allreduce summary (markdown):\n%s", df.to_markdown(index=False))
 
-    # check variable input for qr
-    test_custom_quick_allreduce_variable_input(tp_size=4)
+    # check variable input for qr: the hang showed at TP4 and TP8
+    for tp_size in tps:
+        if tp_size in (4, 8):
+            test_custom_quick_allreduce_variable_input(tp_size=tp_size)
     print("done")

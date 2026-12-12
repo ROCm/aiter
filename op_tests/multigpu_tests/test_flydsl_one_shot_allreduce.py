@@ -11,7 +11,7 @@ kernel, and ``bench`` compares it with the stock kernels production runs today.
 **verify** runs four sweeps, each ending in a markdown table. A default run
 drives the engine as production does -- no tuning knob pinned, so it walks
 ``ONESHOT_LADDER`` and picks a rung by payload size -- on payloads derived from
-``allreduce_policy``: at every world size, both ends of each rung's slice of
+``allreduce_policy``: at each world size run, both ends of each rung's slice of
 the window the policy routes to the one-shot. ``--atoms``, ``--grid-cap``,
 ``--fanout`` or ``--block`` pin a configuration instead.
 
@@ -45,7 +45,7 @@ slots are re-armed rather than flagged, so the run also feeds the kernel the
 NaN pattern it uses as a sentinel.
 
 ``--extended`` adds what production does not run: spot checks of pinned
-configurations no shipped rung uses, at every world size, and the spot-check
+configurations no shipped rung uses, at each world size run, and the spot-check
 shapes on the production engine too. For the fused one-shot it adds the pinned
 split builds and a large ``eps``.
 
@@ -109,8 +109,20 @@ and ``cdr_fused_2stage`` (``FUSED_REFERENCE``).
 
 Every rank is a ``multiprocessing`` spawn worker; one spawn per engine
 configuration and world size runs every sweep. OneShotAllReduce runs on
-gfx942/gfx950 at TP in {2, 4, 8}; other archs skip, and ``main()`` skips a
-world size when fewer GPUs are visible than TP.
+gfx942/gfx950 at TP in {2, 4, 8}; other archs skip.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 8} that fits (8 on an 8-GPU gfx9 machine), and bf16, the only dtype:
+every verify sweep above, plain and fused, at that world size.
+``--full`` runs every world size in {2, 4, 8} that fits on the visible GPUs.
+``--tp`` names world sizes instead; one that is named but cannot run is an
+error. ``--extended`` is separate and adds to either run.
+
+    python3 test_flydsl_one_shot_allreduce.py              # TP8, bf16
+    python3 test_flydsl_one_shot_allreduce.py --full       # TP 2, 4, 8
+    python3 test_flydsl_one_shot_allreduce.py --tp 2 --operation ar
 """
 
 from __future__ import annotations
@@ -157,7 +169,12 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    resolve_multigpu_args,
+)
 
 set_start_method("spawn", force=True)
 
@@ -3680,22 +3697,14 @@ def main():
         formatter_class=argparse.RawTextHelpFormatter,
         description=__doc__,
     )
-    parser.add_argument(
-        "-d",
-        "--dtype",
-        type=dtypes.str2Dtype,
-        nargs="*",
-        default=[dtypes.d_dtypes["bf16"]],
-        help="Payload dtype (bf16 only).\n    e.g.: -d bf16",
-    )
-    parser.add_argument(
-        "--tp",
-        type=int,
-        nargs="*",
-        default=None,
-        help="World sizes to sweep (2, 4, 8). Default all, skipping sizes with\n"
-        "fewer visible GPUs. A size that is named but cannot run is an error.\n"
-        "    e.g.: --tp 2",
+    # --tp, -d/--dtype (bf16 only) and --full. A world size that is named but
+    # cannot run is an error.
+    add_multigpu_args(
+        parser,
+        tp_choices=SUPPORTED_WORLDS,
+        dtypes=("bf16",),
+        tp_flags=("--tp",),
+        dtype_flags=("-d", "--dtype"),
     )
     parser.add_argument(
         "-s",
@@ -3726,7 +3735,7 @@ def main():
         "--extended",
         action="store_true",
         help="verify: also run what production does not: the spot-check\n"
-        "configurations at every world size, and the spot-check shapes on the\n"
+        "configurations at each world size run, and the spot-check shapes on the\n"
         "shipped ladder.",
     )
     parser.add_argument(
@@ -3749,15 +3758,15 @@ def main():
     _TIMING = (args.reps, args.rounds)
     _BASELINES = args.baselines
 
+    # The default run takes one world size (the largest that fits), --full every
+    # supported one that fits, and --tp the ones named.
+    tps, dts = resolve_multigpu_args(args, n_gpu=n_gpu)
     tps = fab.select_world_sizes(
-        args.tp or list(SUPPORTED_WORLDS),
+        args.tp or tps,
         explicit=bool(args.tp),
         n_gpu=n_gpu,
         supported=SUPPORTED_WORLDS,
     )
-    dts = [d for d in args.dtype if d == dtypes.bf16]
-    if len(dts) != len(args.dtype):
-        aiter.logger.warning("OneShotAllReduce payload is bf16; skipping others")
 
     # Pinned knobs per configuration; unset (None) knobs are left to the engine,
     # which walks ONESHOT_LADDER when none of atoms/grid_cap/fanout/block is set.

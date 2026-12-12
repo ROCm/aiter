@@ -14,6 +14,18 @@ reproduce bit for bit. Every case is checked eager and on one CUDA graph replay;
 table reports the eager time. Repeated graph replays are not timed: the
 reduce-scatter + local RMSNorm path (m > 80) can hang under them, as
 test_fused_ar_rms.py -t 8 -s 128,7168 -g 1 does on main.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE TP size, the largest of
+{2, 4, 6, 8} that fits (TP8 on an 8-GPU gfx9 machine), and bf16: every case
+above at that size. ``--full`` runs every TP size of {2, 4, 6, 8} that fits;
+TP6 takes the naive residual kernel and has no fused AR+RMSNorm kernel, so it
+runs the all_reduce_residual cases only. ``-t`` names TP sizes instead.
+
+    python3 test_custom_allreduce_residual.py              # TP8, bf16
+    python3 test_custom_allreduce_residual.py --full       # TP 2, 4, 6, 8
+    python3 test_custom_allreduce_residual.py -t 6 -s 1,7168
 """
 
 import argparse
@@ -30,10 +42,18 @@ import aiter
 from aiter import dtypes
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    resolve_multigpu_args,
+    run_perftest,
+)
 
 # gfx1250 has no residual all-reduce kernel (custom_all_reduce_residual -> None).
 SUPPORTED_GFX = ["gfx942", "gfx950"]
+# TP6 takes the naive residual kernel and has no fused AR+RMSNorm kernel.
+TP_SIZES = (2, 4, 6, 8)
 EPS = 1e-6
 # Set by sweep() on each rank: the communicator ("ca") and the list keeping every
 # captured graph alive ("graphs"). Kept out of the @benchmark args, which are
@@ -609,25 +629,10 @@ def main():
 
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="custom all-reduce residual fusion and fused AR+RMSNorm row options",
+        description=__doc__,
     )
-    parser.add_argument(
-        "-t",
-        "--tp",
-        type=int,
-        nargs="*",
-        choices=[2, 4, 6, 8],
-        default=[8, 6],
-        help="TP sizes; TP6 takes the naive residual kernel (default: 8 6)",
-    )
-    parser.add_argument(
-        "-d",
-        "--dtype",
-        type=dtypes.str2Dtype,
-        nargs="*",
-        default=[dtypes.bf16],
-        help="data types (default: bf16)",
-    )
+    # -t/--tp, -d/--dtype (bf16 only) and --full; read with resolve_multigpu_args.
+    add_multigpu_args(parser, tp_choices=TP_SIZES, dtypes=("bf16",))
     parser.add_argument(
         "-s",
         "--mn",
@@ -670,19 +675,24 @@ def main():
         default=[True, False],
     )
     args = parser.parse_args()
+    bad = [tp for tp in args.tp or () if tp not in TP_SIZES]
+    if bad:
+        parser.error(f"-t/--tp must be in {list(TP_SIZES)}, got {bad}")
 
-    tps = [tp for tp in args.tp if tp <= torch.cuda.device_count()]
-    if tps != args.tp:
+    tps, dts = resolve_multigpu_args(args)
+    fits = [tp for tp in tps if tp <= torch.cuda.device_count()]
+    if fits != tps:
         aiter.logger.warning(
             "skipping TP %s: only %d GPUs",
-            sorted(set(args.tp) - set(tps)),
+            sorted(set(tps) - set(fits)),
             torch.cuda.device_count(),
         )
+    tps = fits
     rms_cases = list(itertools.product(args.rms_mn, args.norm_div, args.skip_residual))
     rms_cases = [(m, n, div, skip) for (m, n), div, skip in rms_cases]
 
     ar_df, rms_df, quant_df = [], [], []
-    for tp, dtype in itertools.product(tps, args.dtype):
+    for tp, dtype in itertools.product(tps, dts):
         # fused allreduce rmsnorm has no TP6 kernel
         ar_rows, rms_rows, quant_rows = run_tp(
             tp,

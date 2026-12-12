@@ -36,6 +36,18 @@ what they give.
 
 Timing: a CUDA graph of CALLS calls is replayed REPLAYS times; median per rank,
 slowest rank reported. TB/s counts the input bytes.
+
+Arguments
+---------
+gfx1250 only; other devices skip. The default run (what CI runs: no arguments)
+takes ONE TP size, the largest of {2, 4} that fits (TP4 on 4+ GPUs), and bf16:
+every -m x -n case and the mixed sequence at that size. ``--full`` runs both TP
+sizes of {2, 4} that fit, in bf16, fp16 and fp32. ``-t`` / ``-d`` name TP sizes
+/ dtypes instead.
+
+    python3 test_gfx1250_lamport_allreduce.py              # TP4, bf16
+    python3 test_gfx1250_lamport_allreduce.py --full       # TP 2, 4 x bf16, fp16, fp32
+    python3 test_gfx1250_lamport_allreduce.py -t 2 -d fp32 --size 1m 8m
 """
 
 import argparse
@@ -52,7 +64,6 @@ import torch
 import torch.distributed as dist
 
 import aiter
-from aiter import dtypes
 from aiter.dist.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -70,6 +81,7 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_ag_lamport import make_inputs as ag_inputs
@@ -432,9 +444,10 @@ def main():
         return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="gfx1250 Lamport all-reduce, one-shot and two-shot (PoC)",
+        description=__doc__,
     )
-    parser.add_argument("-t", "--tp", type=int, nargs="*", default=[2, 4])
+    # -t/--tp, -d/--dtype and --full; read with resolve_multigpu_args.
+    add_multigpu_args(parser, tp_choices=(2, 4), dtypes=("bf16", "fp16", "fp32"))
     parser.add_argument(
         "-m",
         type=int,
@@ -442,9 +455,6 @@ def main():
         default=[1, 4, 16, 32, 64, 128, 256, 384, 512, 768, 1024],
     )
     parser.add_argument("-n", type=int, nargs="*", default=[7168])
-    parser.add_argument(
-        "-d", "--dtype", type=dtypes.str2Dtype, nargs="*", default=[dtypes.bf16]
-    )
     parser.add_argument(
         "--size",
         type=parse_size,
@@ -455,17 +465,18 @@ def main():
     )
     args = parser.parse_args()
     ngpus = torch.cuda.device_count()
+    tps, dts = resolve_multigpu_args(args)
 
     if args.size:
         cases = [
             (1, size // dtype.itemsize, dtype)
-            for dtype, size in itertools.product(args.dtype, args.size)
+            for dtype, size in itertools.product(dts, args.size)
         ]
     else:
-        cases = list(itertools.product(args.m, args.n, args.dtype))
+        cases = list(itertools.product(args.m, args.n, dts))
     set_start_method("spawn", force=True)
     rows, mixed = [], []
-    for tp in args.tp:
+    for tp in tps:
         if tp > ngpus:
             aiter.logger.warning("tp%d needs %d GPUs, have %d", tp, tp, ngpus)
             continue

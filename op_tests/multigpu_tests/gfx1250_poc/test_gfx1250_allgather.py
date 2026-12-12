@@ -30,6 +30,14 @@ edge cases of op_tests/multigpu_tests/test_ag_lamport.py.
 
 Timing: a CUDA graph of CALLS calls is replayed REPLAYS times; median per rank,
 slowest rank reported. TB/s counts the gathered output bytes.
+
+Arguments:
+  default  one TP, the largest of 2/4 that fits (TP4 with 4 or more GPUs), every
+           --shape x --dtype x --dim plus the edge cases, swept inside the one
+           process group (what CI runs). gfx1250 only.
+  --full   TP2 and TP4 (those that fit), one process group each.
+  -t given explicitly overrides the above.
+  Example: python3 op_tests/multigpu_tests/gfx1250_poc/test_gfx1250_allgather.py -t 2 4
 """
 
 import argparse
@@ -59,6 +67,7 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_ag_lamport import (
@@ -337,9 +346,9 @@ def main():
         return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="gfx1250 all-gather: production route vs each kernel and RCCL",
+        description=__doc__,
     )
-    parser.add_argument("-t", "--tp", type=int, nargs="*", default=[2, 4])
+    add_multigpu_args(parser, tp_choices=(2, 4), dtypes=None)
     parser.add_argument(
         "-s",
         "--shape",
@@ -361,6 +370,7 @@ def main():
     parser.add_argument("--dim", type=int, nargs="*", default=[0, -1])
     args = parser.parse_args()
     ngpus = torch.cuda.device_count()
+    tps, _ = resolve_multigpu_args(args)
 
     cases = [
         (shape, dtype, dim, False)
@@ -368,7 +378,7 @@ def main():
     ] + [c[:4] for c in EDGE_CASES]
     set_start_method("spawn", force=True)
     rows = []
-    for tp in args.tp:
+    for tp in tps:
         if tp > ngpus:
             aiter.logger.warning("tp%d needs %d GPUs, have %d", tp, tp, ngpus)
             continue

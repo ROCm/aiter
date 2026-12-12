@@ -5,6 +5,18 @@
 
 One row per (world_size, recipe, sequence, heads). Every row checks the transport
 against a torch/packer reference and then times the exchange with run_perftest.
+
+Arguments:
+  default  one world size, the largest of 2/4/8 that fits (8 on gfx9 with 8 GPUs),
+           heads 8, every recipe and the default sequences, --inbox-memory auto:
+           one process group (what CI runs).
+  --full   world sizes 2, 4 and 8 (those that fit) with heads 8 and 40, then, with
+           --inbox-memory auto, a second pass that forces the fine-grained IPC
+           buffers "auto" picks on PCIe hosts (first sequence and head count only,
+           1184 / 8 by default), so an xGMI host covers that path too. One process
+           group per world size and pass.
+  -w, --heads, -s, --inbox-memory given explicitly override the above.
+  Example: python3 op_tests/multigpu_tests/test_attention_a2a.py -w 4 --heads 8 40
 """
 
 from __future__ import annotations
@@ -30,7 +42,13 @@ import aiter
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.comm_collectives_host_shared import INBOX_MEMORY_MODES
 from aiter.ops.mha_v4 import AttentionPack
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    resolve_multigpu_args,
+    run_perftest,
+)
 from aiter.utility.fp4_utils import _f32_to_floatx_unpacked, e8m0_to_f32
 
 SUPPORTED_GFX = ["gfx942", "gfx950"]
@@ -1636,16 +1654,10 @@ def _run_world(world_size, recipes, sequences, heads_list, valid_kv_len, inbox_m
 def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="Attention intranode A2A correctness and timing",
+        description=__doc__,
     )
-    parser.add_argument(
-        "-w",
-        "--world-sizes",
-        type=int,
-        nargs="*",
-        choices=(2, 4, 8),
-        default=[2],
-        help="ranks per run",
+    add_multigpu_args(
+        parser, tp_choices=(2, 4, 8), dtypes=None, tp_flags=("-w", "--world-sizes")
     )
     parser.add_argument(
         "-r",
@@ -1668,8 +1680,8 @@ def main():
         "--heads",
         type=int,
         nargs="*",
-        default=[8],
-        help="total head counts (Wan2.2 deploys 40)",
+        default=None,
+        help="total head counts (Wan2.2 deploys 40). Default: 8; with --full, 8 and 40",
     )
     parser.add_argument(
         "--valid-kv-len",
@@ -1692,18 +1704,34 @@ def main():
     if not torch.cuda.is_available() or get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("attention A2A needs gfx942 or gfx950; skipping")
         return 0
+    tps, _ = resolve_multigpu_args(args)
+    heads = args.heads or ([8, 40] if args.full else [8])
     rows, checks = [], 0
-    for world_size in args.world_sizes:
+    for world_size in tps:
         world_rows, world_checks = _run_world(
             world_size,
             args.recipes,
             args.sequences,
-            args.heads,
+            heads,
             args.valid_kv_len,
             args.inbox_memory,
         )
         rows += world_rows
         checks += world_checks
+    if args.full and args.inbox_memory == "auto":
+        # Force the fine-grained IPC buffers that "auto" picks on PCIe hosts, so an
+        # xGMI host covers that path too; one sequence and head count is enough.
+        for world_size in tps:
+            world_rows, world_checks = _run_world(
+                world_size,
+                args.recipes,
+                args.sequences[:1],
+                heads[:1],
+                args.valid_kv_len,
+                "finegrained",
+            )
+            rows += world_rows
+            checks += world_checks
     df = pd.DataFrame(rows)
     aiter.logger.info(
         "attention A2A summary (markdown):\n%s", df.to_markdown(index=False)

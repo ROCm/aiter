@@ -474,9 +474,10 @@ what a test does:
 | `op_tests/multigpu_tests/test_flydsl_quick_allreduce.py` | Mesh and ring | `hip`, the HIP `QuickAllReduce` kernel at the INT4 regime |
 
 A test fails if the arch is not supported, or if a world size that you name
-with `--tp` needs more GPUs than the node has. The default sweep skips the world
-sizes that do not fit, and fails if none of them does; name a size that fits with
-`--tp` instead.
+with `--tp` needs more GPUs than the node has. By default a test runs one world
+size, the largest that fits (8 on gfx9, 4 on gfx1250), and bf16: that is the run
+CI makes. `--full` sweeps every supported world size instead, skips the ones that
+do not fit, and fails if none of them does.
 
 `--operation ar_rmsnorm` selects the fused kernels. Without it, `verify`
 runs the plain and the fused kernels, and `bench` runs the plain ones.
