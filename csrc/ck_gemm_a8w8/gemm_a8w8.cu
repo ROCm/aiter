@@ -158,6 +158,13 @@ torch::Tensor gemm_a8w8(
   int K = XQ.size(1);
   int KBatch = std::pow(2, splitK);
 
+  // Each K split runs the CK epilogue, so a fused bias would be added KBatch times.
+  if (bias != std::nullopt && KBatch > 1)
+  {
+    gemm_a8w8(XQ, WQ, x_scale, w_scale, Y, std::nullopt, splitK);
+    return Y.add_(bias.value());
+  }
+
   if (XQ.dtype() == at::ScalarType::Char)
   {
     if (x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::Half)
