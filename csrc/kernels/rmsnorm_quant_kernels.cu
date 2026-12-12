@@ -376,14 +376,127 @@ __global__ void add_rmsnorm_quant_kernel(
         ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, true); \
     }
 
-// A grouped quant needs `group_size % thread_data_size == 0`: the group is
-// reduced across whole threads. So a width whose widest shape is 24 elements
-// per thread has no grouped kernel at all -- neither 32 nor 128 divides 24 --
-// and the `4096 < n <= 6144` bucket used to fail the check rather than pick
-// another shape. It now falls back to the same pair the 8192 bucket already
-// uses for grouped quant, whose 16 and 8 divide every group this op supports.
-// Both instantiations already exist, so this adds no compile time.
-#define ADD_RMSNORM_QUANT_KERNEL_DISPATCH(DTYPE_O, ADD_RESIDUAL, FUSE_QUANT) \
+    enum class RmsnormLaunch
+    {
+        Default,
+        Threads64Vec16,
+        Threads128Vec16,
+        Threads128Vec24,
+        Threads128Vec32,
+        Threads512Vec16,
+    };
+
+    static int get_gfx1250_rmsnorm_cus(int device)
+    {
+        // This runs under HipDeviceGuard. Cache the last device per calling thread.
+        static thread_local int cached_device = -1;
+        static thread_local int cached_cus = 0;
+        if(device != cached_device)
+        {
+            int cus = 0;
+            if(get_gpu_arch() == "gfx1250")
+                HIP_CALL(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device));
+            cached_cus = cus;
+            cached_device = device;
+        }
+        return cached_cus;
+    }
+
+    static RmsnormLaunch select_gfx1250_rmsnorm_launch(int device,
+                                                      int m,
+                                                      int n,
+                                                      int group_size,
+                                                      bool add_residual,
+                                                      bool fuse_quant,
+                                                      bool shuffle_scale,
+                                                      bool scale_m32k4 = false)
+    {
+        using Launch = RmsnormLaunch;
+        if(m <= 0 || n <= 512 || n > 8192 || n % 8 != 0)
+            return Launch::Default;
+
+        const bool grouped = group_size != 0;
+        // The tuned grouped geometries reduce whole, power-of-two groups of lanes.
+        // Complete groups also keep the last quantized vector within the output row.
+        if(grouped && (group_size < 16 || group_size > 512 ||
+                       (group_size & (group_size - 1)) != 0 || n % group_size != 0))
+            return Launch::Default;
+
+        const int cus = get_gfx1250_rmsnorm_cus(device);
+        if(cus == 0)
+            return Launch::Default;
+
+        // One block writes one row. Use blocks per CU to distinguish enough rows
+        // to benefit from fewer waves per block from latency-sensitive launches.
+        const int blocks_per_cu = m / cus;
+        const bool use_wide_group = !add_residual || blocks_per_cu < 2 || blocks_per_cu >= 4;
+        if(scale_m32k4)
+            return n > 4096 && n <= 6144 && use_wide_group ? Launch::Threads512Vec16 : Launch::Default;
+
+        if(n <= 1024)
+        {
+            const int min_blocks_per_cu = grouped && add_residual ? 0 : 2;
+            if(!fuse_quant || (blocks_per_cu >= min_blocks_per_cu &&
+                               (!add_residual || blocks_per_cu < 16)))
+                return Launch::Threads64Vec16;
+        }
+        else if(n <= 2048)
+        {
+            // The fused MLA q kernel matches the plain RMSNorm reduction tree at
+            // these q widths. Keep 256x8 for that contract.
+            if(!fuse_quant && !add_residual && n <= 1536)
+                return Launch::Default;
+            if(grouped && !add_residual && n < 1536 && blocks_per_cu < 4)
+                return Launch::Default;
+            if(!grouped || !add_residual || n <= 1536 || blocks_per_cu < 4)
+                return Launch::Threads128Vec16;
+        }
+        else if(!grouped)
+        {
+            if(n <= 3072)
+                return Launch::Threads128Vec24;
+            if(n <= 4096 && blocks_per_cu >= 4 && (fuse_quant || !add_residual))
+                return Launch::Threads128Vec32;
+        }
+        else if(n <= 4096)
+        {
+            if(!add_residual && !shuffle_scale && group_size >= 32 && blocks_per_cu >= 16)
+                return Launch::Threads128Vec32;
+        }
+        else if(n <= 6144 || add_residual)
+        {
+            // Prefer eight more values per lane over doubling the workgroup.
+            // 16 values still keep grouped quant's reduction within a wave.
+            if(use_wide_group)
+                return Launch::Threads512Vec16;
+        }
+        return Launch::Default;
+    }
+
+#define RMSNORM_GFX1250_DISPATCH(DTYPE_O, ADD_RESIDUAL, FUSE_QUANT) \
+    switch(select_gfx1250_rmsnorm_launch(input.device_id, m, n, group_size, ADD_RESIDUAL, FUSE_QUANT, shuffle_scale)) { \
+        case RmsnormLaunch::Threads64Vec16: \
+            ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 64, 16, ADD_RESIDUAL, FUSE_QUANT); \
+            return; \
+        case RmsnormLaunch::Threads128Vec16: \
+            ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 128, 16, ADD_RESIDUAL, FUSE_QUANT); \
+            return; \
+        case RmsnormLaunch::Threads128Vec24: \
+            ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 128, 24, ADD_RESIDUAL, FUSE_QUANT); \
+            return; \
+        case RmsnormLaunch::Threads128Vec32: \
+            ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 128, 32, ADD_RESIDUAL, FUSE_QUANT); \
+            return; \
+        case RmsnormLaunch::Threads512Vec16: \
+            ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 512, 16, ADD_RESIDUAL, FUSE_QUANT); \
+            return; \
+        case RmsnormLaunch::Default: break; \
+    }
+
+// The legacy grouped dispatch uses 16 or 8 elements per thread when 24 does
+// not divide the quantization group.
+#define RMSNORM_KERNEL_DISPATCH(DTYPE_O, ADD_RESIDUAL, FUSE_QUANT) \
+    RMSNORM_GFX1250_DISPATCH(DTYPE_O, ADD_RESIDUAL, FUSE_QUANT); \
     if (n <= 512) { \
         ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 64, 8, ADD_RESIDUAL, FUSE_QUANT); \
     } else if (n <= 1024) { \
@@ -395,16 +508,16 @@ __global__ void add_rmsnorm_quant_kernel(
     } else if (n <= 6144){ \
         if (group_size == 0 || group_size % 24 == 0) { \
             ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 24, ADD_RESIDUAL, FUSE_QUANT); \
-        } else if (cu_num < 160) { \
+        } else if (get_num_cu_func() < 160) { \
             ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 512, 16, ADD_RESIDUAL, FUSE_QUANT); \
         } else { \
             ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 1024, 8, ADD_RESIDUAL, FUSE_QUANT); \
         } \
     } else if (n <= 8192){ \
-        if (group_size == 0) { \
+        if (!ADD_RESIDUAL || group_size == 0) { \
             ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 32, ADD_RESIDUAL, FUSE_QUANT); \
         } else { \
-            if (cu_num < 160) { \
+            if (get_num_cu_func() < 160) { \
                 ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 512, 16, ADD_RESIDUAL, FUSE_QUANT); \
             } else { \
                 ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 1024, 8, ADD_RESIDUAL, FUSE_QUANT); \
@@ -420,6 +533,11 @@ __global__ void add_rmsnorm_quant_kernel(
     ADD_RMSNORM_QUANT_KERNEL_IMPL_M(opus::fp8_t, BlockSize, thread_data_size, ADD_RESIDUAL, true, (thread_data_size <= 8), true)
 
 #define RMSNORM_QUANT_M32K4_DISPATCH(ADD_RESIDUAL) \
+    if (select_gfx1250_rmsnorm_launch(input.device_id, m, n, group_size, ADD_RESIDUAL, true, shuffle_scale, true) == \
+        RmsnormLaunch::Threads512Vec16) { \
+        RMSNORM_QUANT_M32K4_IMPL(512, 16, ADD_RESIDUAL); \
+        return; \
+    } \
     if (n <= 512) { \
         RMSNORM_QUANT_M32K4_IMPL(64, 8, ADD_RESIDUAL); \
     } else if (n <= 1024) { \
@@ -429,7 +547,7 @@ __global__ void add_rmsnorm_quant_kernel(
     } else if (n <= 4096) { \
         RMSNORM_QUANT_M32K4_IMPL(256, 16, ADD_RESIDUAL); \
     } else if (n <= 6144) { \
-        if (cu_num < 160) { \
+        if (get_num_cu_func() < 160) { \
             RMSNORM_QUANT_M32K4_IMPL(512, 16, ADD_RESIDUAL); \
         } else { \
             RMSNORM_QUANT_M32K4_IMPL(1024, 8, ADD_RESIDUAL); \
@@ -522,8 +640,6 @@ __global__ void add_rmsnorm_quant_kernel(
 
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        const int cu_num = get_num_cu_func();
-
         const bool emit_e8m0_scale = scale.element_size() == 1;
         AITER_CHECK(!emit_e8m0_scale || group_size != 0, __func__,
                     " e8m0 byte scale requires group_size != 0");
@@ -536,49 +652,24 @@ __global__ void add_rmsnorm_quant_kernel(
 
         if(out.dtype() == AITER_DTYPE_fp8)
         {
-            ADD_RMSNORM_QUANT_KERNEL_DISPATCH(opus::fp8_t, true, true);
+            RMSNORM_KERNEL_DISPATCH(opus::fp8_t, true, true);
         }
         else if(out.dtype() == AITER_DTYPE_i8)
         {
             AITER_CHECK(!emit_e8m0_scale, __func__, " i8 output does not support e8m0 scale");
-            ADD_RMSNORM_QUANT_KERNEL_DISPATCH(opus::i8_t, true, true);
+            RMSNORM_KERNEL_DISPATCH(opus::i8_t, true, true);
         }
 #if defined(__Float4_e2m1fn_x2)
         else if(out.dtype() == AITER_DTYPE_fp4x2)
         {
             AITER_CHECK(group_size != 0, __func__, " fused quant fp4x2 not support per token quant");
-            ADD_RMSNORM_QUANT_KERNEL_DISPATCH(opus::fp4_t, true, true);
+            RMSNORM_KERNEL_DISPATCH(opus::fp4_t, true, true);
         }
 #endif
         else
         {
             AITER_CHECK(false, __func__, " not support output type: ", AiterDtype_to_str(out.dtype()));
         }
-    }
-
-// Same grouped-quant fallback as the residual dispatch above, and for the same
-// reason: 24 elements per thread cannot carry a 32- or 128-wide group.
-#define RMSNORM_QUANT_KERNEL_DISPATCH(DTYPE_O, ADD_RESIDUAL, FUSE_QUANT) \
-    if (n <= 512) { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 64, 8, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 1024) { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 128, 8, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 2048) { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 8, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 4096){ \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 16, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 6144){ \
-        if (group_size == 0 || group_size % 24 == 0) { \
-            ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 24, ADD_RESIDUAL, FUSE_QUANT); \
-        } else if (cu_num < 160) { \
-            ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 512, 16, ADD_RESIDUAL, FUSE_QUANT); \
-        } else { \
-            ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 1024, 8, ADD_RESIDUAL, FUSE_QUANT); \
-        } \
-    } else if (n <= 8192){ \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 32, ADD_RESIDUAL, FUSE_QUANT); \
-    } else { \
-        AITER_CHECK(false, __func__, " not support n: ", n); \
     }
 
     void rmsnorm_quant(
@@ -609,8 +700,6 @@ __global__ void add_rmsnorm_quant_kernel(
 
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        const int cu_num = get_num_cu_func();
-
         const bool emit_e8m0_scale = scale.element_size() == 1;
         AITER_CHECK(!emit_e8m0_scale || group_size != 0, __func__,
                     " e8m0 byte scale requires group_size != 0");
@@ -623,18 +712,18 @@ __global__ void add_rmsnorm_quant_kernel(
 
         if(out.dtype() == AITER_DTYPE_fp8)
         {
-            RMSNORM_QUANT_KERNEL_DISPATCH(opus::fp8_t, false, true);
+            RMSNORM_KERNEL_DISPATCH(opus::fp8_t, false, true);
         }
         else if(out.dtype() == AITER_DTYPE_i8)
         {
             AITER_CHECK(!emit_e8m0_scale, __func__, " i8 output does not support e8m0 scale");
-            RMSNORM_QUANT_KERNEL_DISPATCH(opus::i8_t, false, true);
+            RMSNORM_KERNEL_DISPATCH(opus::i8_t, false, true);
         }
 #if defined(__Float4_e2m1fn_x2)
         else if(out.dtype() == AITER_DTYPE_fp4x2)
         {
             AITER_CHECK(group_size != 0, __func__, " fused quant fp4x2 not support per token quant");
-            RMSNORM_QUANT_KERNEL_DISPATCH(opus::fp4_t, false, true);
+            RMSNORM_KERNEL_DISPATCH(opus::fp4_t, false, true);
         }
 #endif
         else
@@ -644,23 +733,6 @@ __global__ void add_rmsnorm_quant_kernel(
     }
 
     
-#define ADD_RMSNORM_KERNEL_DISPATCH(DTYPE_O, ADD_RESIDUAL, FUSE_QUANT) \
-    if (n <= 512) { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 64, 8, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 1024) { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 128, 8, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 2048) { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 8, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 4096){ \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 16, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 6144){ \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 24, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 8192){ \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 32, ADD_RESIDUAL, FUSE_QUANT); \
-    } else { \
-        AITER_CHECK(false, __func__, " not support n: ", n); \
-    }
-
     void add_rmsnorm(
         aiter_tensor_t& out,
         aiter_tensor_t& input,
@@ -689,39 +761,19 @@ __global__ void add_rmsnorm_quant_kernel(
 
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        const int cu_num = get_num_cu_func();
-
         if(out.dtype() == AITER_DTYPE_bf16)
         {
-            ADD_RMSNORM_KERNEL_DISPATCH(opus::bf16_t, true, false);
+            RMSNORM_KERNEL_DISPATCH(opus::bf16_t, true, false);
         }
         else if(out.dtype() == AITER_DTYPE_fp16)
         {
-            ADD_RMSNORM_KERNEL_DISPATCH(opus::fp16_t, true, false);
+            RMSNORM_KERNEL_DISPATCH(opus::fp16_t, true, false);
         }
         else
         {
             AITER_CHECK(false, __func__, " not support output type: ", AiterDtype_to_str(out.dtype()));
         }
     }
-
-#define RMSNORM_KERNEL_DISPATCH(DTYPE_O, ADD_RESIDUAL, FUSE_QUANT) \
-    if (n <= 512) { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 64, 8, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 1024) { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 128, 8, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 2048) { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 8, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 4096){ \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 16, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 6144){ \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 24, ADD_RESIDUAL, FUSE_QUANT); \
-    } else if (n <= 8192){ \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, 256, 32, ADD_RESIDUAL, FUSE_QUANT); \
-    } else { \
-        AITER_CHECK(false, __func__, " not support n: ", n); \
-    }
-
     void rmsnorm(
         aiter_tensor_t& out,
         aiter_tensor_t& input,
@@ -750,7 +802,6 @@ __global__ void add_rmsnorm_quant_kernel(
 
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        const int cu_num = get_num_cu_func();
 
         if(out.dtype() == AITER_DTYPE_bf16)
         {
