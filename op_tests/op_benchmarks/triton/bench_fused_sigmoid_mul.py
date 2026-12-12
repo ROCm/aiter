@@ -11,6 +11,7 @@ import sys
 import torch
 import triton
 
+from aiter import rms_norm
 from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
@@ -36,7 +37,7 @@ arg_to_torch_dtype = {
 }
 
 _PROVIDERS = ("fused", "eager")
-_ARRAYS = {"fused": 3, "eager": 5}
+_ARRAYS = {"fused": 3, "eager": 5, "two_launch": 5}
 _GATE_WIDTH = 4096
 # Kimi-K3 at TP8: the gate is a 1536-wide slice of the 3648-wide merged q_a|kv_a|gate row.
 _STRIDED_WIDTH, _STRIDED_ROW = 1536, 3648
@@ -83,10 +84,26 @@ def bench_fused_sigmoid_mul_fn(N, D, provider, metric, args):
     elem_size = sample["x"].element_size()
     mem = _ARRAYS[provider] * N * D * elem_size
 
-    if provider == "fused":
+    if provider == "two_launch":
+        unit_weight = torch.ones(
+            args.rms_group_size, dtype=dtype, device=sample["x"].device
+        )
 
         def _run(x, gate, out):
-            fused_sigmoid_mul(x, gate, out)
+            norm = rms_norm(x.view(-1, args.rms_group_size), unit_weight, 1e-6)
+            fused_sigmoid_mul(norm.view_as(x), gate, round_sigmoid=True)
+
+    elif provider == "fused":
+
+        def _run(x, gate, out):
+            fused_sigmoid_mul(
+                x,
+                gate,
+                out,
+                rms_group_size=args.rms_group_size,
+                rms_eps=1e-6 if args.rms_group_size else 0.0,
+                round_sigmoid=bool(args.rms_group_size),
+            )
 
     else:
 
@@ -102,7 +119,8 @@ def bench_fused_sigmoid_mul_fn(N, D, provider, metric, args):
 
 
 def run_benchmark(args):
-    providers = _PROVIDERS if args.provider == "all" else (args.provider,)
+    available = ("fused", "two_launch") if args.rms_group_size else _PROVIDERS
+    providers = available if args.provider == "all" else (args.provider,)
     metrics = ("time", "bandwidth") if args.metric == "all" else (args.metric,)
     line_vals = [f"{p}_{m}" for m in metrics for p in providers]
 
@@ -143,8 +161,14 @@ def parse_args():
         "--provider",
         type=str,
         default="all",
-        choices=[*_PROVIDERS, "all"],
-        help="fused kernel, eager two-pass baseline, or both",
+        choices=[*_PROVIDERS, "two_launch", "all"],
+        help="Compare fused against eager, or against two AITER launches with RMSNorm",
+    )
+    parser.add_argument(
+        "--rms-group-size",
+        type=int,
+        default=0,
+        help="Enable per-group RMSNorm before the gate, e.g. 64 for Muse Spark",
     )
     parser.add_argument(
         "--layout",
@@ -181,7 +205,15 @@ def parse_args():
     parser.add_argument(
         "-o", action="store_true", default=False, help="Write results to a CSV file"
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.rms_group_size:
+        if args.provider == "eager":
+            parser.error("use two_launch for the RMSNorm baseline")
+        if args.x_row_stride and args.provider != "fused":
+            parser.error("the two_launch baseline needs contiguous x")
+    elif args.provider == "two_launch":
+        parser.error("two_launch requires --rms-group-size")
+    return args
 
 
 def main():
