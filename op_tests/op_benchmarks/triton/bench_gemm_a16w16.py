@@ -260,7 +260,7 @@ def parse_args(args: list[str] | None = None):
     parser.add_argument(
         "--kernel-type",
         type=str,
-        choices=["bandwidth_bound", "compute_bound"],
+        choices=["bandwidth_bound", "compute_bound", "cluster_splitk"],
         default="bandwidth_bound",
         help="Kernel variant to use (gluon only). Default: bandwidth_bound.",
     )
