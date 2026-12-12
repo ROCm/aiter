@@ -24,7 +24,7 @@ sys.path.insert(0, f"{this_dir}/utils/")
 from build_targets import base_gfx_arch
 from chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
 from cpp_extension import _jit_compile, executable_path, get_hip_version
-from file_baton import FileBaton
+from file_baton import BatonDirNotWritableError, FileBaton
 from jit_cache import (
     atomic_copy,
     publish_blob_sources,
@@ -1513,6 +1513,24 @@ def _cluster_launch_target(detect_gfx) -> bool:
     return _targets_gfx1250(detect_gfx)
 
 
+def _jit_dir_label() -> str:
+    jit_dir = get_user_jit_dir()
+    if "AITER_JIT_DIR" in os.environ:
+        return f"AITER_JIT_DIR={jit_dir}"
+    return f"the JIT dir {jit_dir}"
+
+
+def _jit_dir_not_writable(md_name, error) -> PermissionError:
+    return PermissionError(
+        error.errno,
+        f"cannot build module {md_name}: {error.filename or bd_dir} is not writable "
+        f"({error.strerror}; {_jit_dir_label()}). Prebuild {md_name} into the JIT dir "
+        f"or point AITER_JIT_DIR at a writable directory; set "
+        f"AITER_JIT_PREBUILT_ONLY=1 to fail with a missing-module error instead "
+        f"of trying to build",
+    )
+
+
 def build_module(
     md_name,
     srcs,
@@ -1530,7 +1548,24 @@ def build_module(
     flags_extra_hip_per_source=None,
     build_after_wait=False,
 ):
-    os.makedirs(bd_dir, exist_ok=True)
+    if env_flag_atoi("AITER_JIT_PREBUILT_ONLY"):
+        # Before any directory or lock is touched: a read-only or shared JIT dir
+        # stays untouched, and the caller learns which module is missing.
+        so_path = os.path.join(get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
+        if os.path.exists(so_path):
+            detail = (
+                f"module {md_name} in {_jit_dir_label()} was not built for the "
+                f"running GPU arch"
+            )
+        else:
+            detail = f"module {md_name} is not prebuilt in {_jit_dir_label()}"
+        raise ModuleNotFoundError(
+            f"{detail}; AITER_JIT_PREBUILT_ONLY=1 forbids building it", name=md_name
+        )
+    try:
+        os.makedirs(bd_dir, exist_ok=True)
+    except OSError as e:
+        raise _jit_dir_not_writable(md_name, e) from e
     lock_path = f"{bd_dir}/lock_{md_name}"
     startTS = time.perf_counter()
     target_name = f"{md_name}{JIT_LIB_EXT}" if not is_standalone else md_name
@@ -1834,12 +1869,15 @@ def build_module(
             f"\033[32mfinish build [{md_name}], cost {time.perf_counter() - startTS:.1f}s \033[0m"
         )
 
-    mp_lock(
-        lockPath=lock_path,
-        MainFunc=MainFunc,
-        FinalFunc=FinalFunc,
-        build_after_wait=build_after_wait,
-    )
+    try:
+        mp_lock(
+            lockPath=lock_path,
+            MainFunc=MainFunc,
+            FinalFunc=FinalFunc,
+            build_after_wait=build_after_wait,
+        )
+    except BatonDirNotWritableError as e:
+        raise _jit_dir_not_writable(md_name, e) from e
 
 
 def _get_ck_exclude_modules():

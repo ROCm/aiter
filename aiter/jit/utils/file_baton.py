@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 # mypy: allow-untyped-defs
+import errno
 import logging
 import multiprocessing
 import os
@@ -10,6 +11,20 @@ import sys
 import time
 
 logger = logging.getLogger("aiter")
+
+
+class BatonDirNotWritableError(PermissionError):
+    """The lock file cannot be created: read-only file system or no permission.
+
+    A ``PermissionError`` (hence an ``OSError``), so existing handlers still
+    match; callers that know which module the lock was for can re-raise a more
+    specific message.
+    """
+
+
+# errno values that mean "this directory will not take a new file", as opposed to
+# a transient failure such as ENOSPC.
+_NOT_WRITABLE_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
 
 
 class FileBaton:
@@ -47,11 +62,21 @@ class FileBaton:
 
         Returns:
             True if the file could be created, else False.
+
+        Raises:
+            BatonDirNotWritableError: the directory is read-only or not
+                writable by this user (EROFS, EACCES, EPERM).
         """
         try:
             self.fd = os.open(self.lock_file_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             return False
+        except OSError as e:
+            if e.errno in _NOT_WRITABLE_ERRNOS:
+                raise BatonDirNotWritableError(
+                    e.errno, e.strerror, self.lock_file_path
+                ) from e
+            raise
         try:
             os.write(self.fd, f"{os.getpid()}\n{socket.gethostname()}\n".encode())
             os.fsync(self.fd)
