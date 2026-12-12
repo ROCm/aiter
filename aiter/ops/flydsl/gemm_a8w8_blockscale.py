@@ -1,22 +1,39 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Aiter adapter for the rebased half-M, raw-DMA FP8 blockscale kernel."""
+"""Aiter adapter for the FlyDSL FP8 blockscale kernels (kernels/blockscale_8wave):
+plans each launch, compiles one launcher per plan, and owns split-K's
+workspace and tickets."""
 
+import dataclasses
 import functools
 
 import torch
 from torch import Tensor
 
+from ...jit.utils.build_targets import torch_processor_count_to_cu
+from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .aot_launch import aot_factory
 from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
-    TILE_K,
-    TILE_M,
-    TILE_N,
     kernel_fits_shape,
     kernelInstance,
     kernels_by_name,
 )
+from .kernels.blockscale_8wave.plan import (
+    TICKET_HALF,
+    Plan,
+    SkinnyPlan,
+    plan_fits,
+    plan_gemm,
+    split_ws_bytes,
+)
+
+
+@functools.cache
+def _device_target(device: torch.device) -> tuple[str, int]:
+    props = torch.cuda.get_device_properties(device)
+    gfx = props.gcnArchName.split(":", 1)[0]
+    return gfx, torch_processor_count_to_cu(gfx, props.multi_processor_count)
 
 
 def is_supported(XQ: Tensor, WQ: Tensor, Out: Tensor, preshuffle_b: bool) -> bool:
@@ -34,8 +51,10 @@ def is_supported(XQ: Tensor, WQ: Tensor, Out: Tensor, preshuffle_b: bool) -> boo
         return False
     if Out.dtype not in (torch.bfloat16, torch.float16):
         return False
-    gfx = torch.cuda.get_device_properties(XQ.device).gcnArchName.split(":", 1)[0]
-    return kernel_fits_shape(kernelInstance(preshuffle_b), M, N, K, gfx)
+    gfx, cu_num = _device_target(XQ.device)
+    # An empty batch (M = 0, e.g. an idle data-parallel rank) launches nothing,
+    # so it is supported wherever (N, K) is.
+    return kernel_fits_shape(kernelInstance(preshuffle_b), max(M, 1), N, K, gfx, cu_num)
 
 
 def _prepare_scales(
@@ -54,20 +73,15 @@ def _prepare_scales(
         raise ValueError("w_scale must have shape (ceil(N / 128), K / 128)")
     if x_scale.nelement() != M * KB:
         raise ValueError("x_scale tensor must have the correct number of elements")
-    # X scale must be [KB, M] layout, M is the innner-most dimension not matter preshuffle_b is True or False.
-    # The gemm op A8w8 blockscale  has implicit rule:
-    # x_scale =  orignal_scale.tranposed(0,1).contineous() if preshuffle_b else orignal_scale
-    # here let us assume x_scale already transposed when preshuffle_b and plain when not preshuffle_b
+    # The kernel reads x_scale as [K/128, M] memory. Plain B passes (M, K/128)
+    # row-major, transposed here. Preshuffled B passes it already transposed:
+    # as contiguous memory (any view), or as SGLang's (M, K/128) view with
+    # stride (1, M). A contiguous row-major (M, K/128) x_scale with preshuffled
+    # B cannot be told apart and gives wrong results.
     if not preshuffle_b:
         x_scale = x_scale.view(M, KB)
         x_scale = x_scale.transpose(0, 1).contiguous()
     elif x_scale.shape == (M, KB) and x_scale.stride() == (1, M):
-        # when preshuffled in sglang, x_scale already tranposed in buffer but view as [M, KB]: [1, M]
-        # q_scale = aiter_per1x128_quant(x, transpose_scale=True) ## [KB, M]:[M, 1]
-        # q_scale = q_scale.view(M, BK) [M, KB]:[KB, 1] ##buffer tranposed but view as plain buffer.
-        # x_scale = torch.as_strided(q_scale, (M, KB), (1, M)) ##[M, KB]: [1, M]
-
-        # [M, KB]: [1, M] not continguous, here just need to do transpose on sglang scale tensor
         x_scale = x_scale.T.contiguous()
     elif not x_scale.is_contiguous():
         raise ValueError(
@@ -78,6 +92,43 @@ def _prepare_scales(
     return sa, w_scale.contiguous().view(-1)
 
 
+class _Tickets:
+    """Split-K tickets of one stream and the half its next launch counts on.
+
+    Every launch leaves the half it counted on zero (the last arrival resets
+    each ticket) and zeroes the other, so a launch interrupted mid-way leaves
+    stale counts only in the half the next launch zeroes.
+    """
+
+    def __init__(self, device: torch.device):
+        self.buf = torch.zeros(2 * TICKET_HALF, dtype=torch.int32, device=device)
+        self.par = 0
+
+    def next_half(self) -> int:
+        par, self.par = self.par, self.par ^ 1
+        return par
+
+
+@capture_scoped_cache
+def _split_tickets(device: torch.device, stream: torch.cuda.Stream) -> _Tickets:
+    # Per stream: launches on one stream are ordered, so they share tickets.
+    # A captured graph keeps its capture stream's tickets and half, but
+    # replays on the caller's stream: replaying it concurrently with split-K
+    # launches on its capture stream (eager or another replay) races on them.
+    # Never evicted: a captured graph may point at them.
+    with persistent_alloc(device):
+        return _Tickets(device)
+
+
+_PLAN_TYPES = {cls.__name__: cls for cls in (Plan, SkinnyPlan)}
+
+
+def _plan_key(plan: Plan | SkinnyPlan) -> tuple:
+    # The AOT cache keys its disk entries by the factory's arguments, which
+    # must be plain values: a dataclass would keep the launch on the JIT path.
+    return (type(plan).__name__, *dataclasses.astuple(plan))
+
+
 @aot_factory("gemm_a8w8_blockscale")
 @functools.lru_cache(maxsize=1024)
 def _compile_gemm(
@@ -85,25 +136,26 @@ def _compile_gemm(
     K: int,
     kernel_name: str,
     device: torch.device,
-    out_dtype: torch.dtype = torch.bfloat16,
+    out_dtype: torch.dtype,
+    plan_key: tuple,
 ):
-    from .kernels.gemm_a8w8_blockscale_8wave import compile_gemm_fp8_8wave
+    from .kernels.blockscale_8wave.skinny import compile_gemm_fp8_skinny
+    from .kernels.blockscale_8wave.tile import compile_gemm_fp8_8wave
 
-    if out_dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError("FlyDSL blockscale requires BF16 or FP16 output")
-    # The output tensor specializes the epilogue. Keep separate launchers since
-    # each caches the first typed CompiledFunction it compiles.
+    # The output tensor specializes the epilogue and the plan the kernel. Keep
+    # separate launchers since each caches the first typed CompiledFunction it
+    # compiles.
+    kind, *fields = plan_key
+    plan = _PLAN_TYPES[kind](*fields)
     ki = kernels_by_name[kernel_name]
-    launch = compile_gemm_fp8_8wave(
-        TILE_M,
-        TILE_N,
-        TILE_K,
-        N,
-        K,
-        preshuffle_b=ki.preshuffle_b,
-    )
-    # Match the prototype's flyc.compile[{"opt_level": 2}] without a global knob.
+    if isinstance(plan, SkinnyPlan):
+        launch = compile_gemm_fp8_skinny(N, K, ki.preshuffle_b, plan)
+    else:
+        launch = compile_gemm_fp8_8wave(N, K, preshuffle_b=ki.preshuffle_b, plan=plan)
+    # The kernels' schedules were tuned at opt_level 2.
     launch.compile_hints["opt_level"] = 2
+    # LLVM's loop strength reduction slows this kernel's K loop by ~1% on MI355X.
+    launch.compile_hints["llvm_options"]["disable-lsr"] = True
     return launch
 
 
@@ -115,12 +167,14 @@ def run_gemm_a8w8_blockscale(
     Out: Tensor,
     kernel_name: str,
     preshuffle_b: bool = False,
+    plan: Plan | SkinnyPlan | None = None,
 ) -> Tensor:
     """Run the named candidate into ``Out``; never silently benchmark a fallback.
 
     Plain B: XQ[M,K], WQ[N,K], row-major x_scale[M,K/128].
     Preshuffled B: shuffle_weight(WQ, (16,16)) and column-major x_scale.
     Both use w_scale[ceil(N/128),K/128] and BF16/FP16 output on gfx950.
+    plan (tests and benchmarks): run this plan instead of the planner's.
     """
     ki = kernels_by_name.get(kernel_name)
     if ki is None:
@@ -132,29 +186,59 @@ def run_gemm_a8w8_blockscale(
     if x_scale.device != XQ.device or w_scale.device != XQ.device:
         raise ValueError("FlyDSL blockscale scales must be on the input device")
 
-    from .kernels.tensor_shim import _run_compiled, current_stream_arg
-
     M, K = XQ.shape
     N = WQ.shape[0]
+    if M == 0:
+        return Out
+    if plan is None:
+        plan = plan_gemm(M, N, K, preshuffle_b)
+    elif not plan_fits(plan, M, N, K, preshuffle_b):
+        raise ValueError(f"FlyDSL blockscale {plan} does not fit {(M, N, K)}")
+
+    import flydsl.expr as fx
+
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
     with torch.cuda.device(XQ.device):
         sa, sb = _prepare_scales(x_scale, w_scale, M, N, K, preshuffle_b)
         out_contiguous = Out.contiguous()
-        # Every tensor is contiguous and only Out's dtype varies, so the
+        out_type = fx.BFloat16 if Out.dtype == torch.bfloat16 else fx.Float16
+        # Only Out's dtype and the plan vary the launch arguments, so the
         # compile arguments determine the launcher's argument signature. The
         # device keeps one launcher per device on the JIT path; on disk the
         # entry is shared by every device.
+        launch = _compile_gemm.lazy(
+            N, K, kernel_name, XQ.device, Out.dtype, _plan_key(plan)
+        )
         # Keep matrix dimensions separate in the launch ABI: flattening a
         # >2**31-element matrix overflows a dynamic i32 FlyDSL extent.
-        _run_compiled(
-            _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype),
-            XQ.contiguous().view(torch.int8),
-            WQ.contiguous().view(torch.int8),
-            out_contiguous,
-            sa,
-            sb,
+        args = [
+            ptr_arg(XQ.contiguous()),
+            ptr_arg(WQ.contiguous()),
+            ptr_arg(out_contiguous, out_type),
+            ptr_arg(sa, fx.Float32),
+            ptr_arg(sb, fx.Float32),
             M,
-            current_stream_arg(XQ.device),
-        )
+        ]
+        if isinstance(plan, Plan) and plan.splits > 1:
+            # Fully written before it is read: per launch from the caching
+            # allocator (a graph's private pool under capture).
+            ws = torch.empty(
+                split_ws_bytes(plan, M, N) // 4,
+                dtype=torch.float32,
+                device=XQ.device,
+            )
+            stream = torch.cuda.current_stream(XQ.device)
+            tickets = _split_tickets(XQ.device, stream)
+            args += [
+                ptr_arg(ws, fx.Float32),
+                ptr_arg(tickets.buf, fx.Int32),
+                tickets.next_half(),
+            ]
+            args.append(fx.Stream(stream))
+        else:
+            args.append(current_stream_arg(XQ.device))
+        _run_compiled(launch, *args)
         if out_contiguous is not Out:
             Out.copy_(out_contiguous)
     return Out

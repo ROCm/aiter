@@ -696,6 +696,27 @@ def replay(job: dict) -> None:
     _TABLES[job["table"]].caller(job)
 
 
+def probe_sizes(job: dict, low: int) -> list[int]:
+    """The smallest M in (low, job's M) of each blockscale plan its ends do not
+    request: the FlyDSL blockscale kernel varies with M (plan.plan_gemm)
+    and can change and change back inside a row's range."""
+    name = job["kernel_name"]
+    if not name.startswith("flydsl_blockscale_8w_"):
+        return []
+    from aiter.ops.flydsl.kernels.blockscale_8wave.plan import plan_gemm
+
+    ps = name.endswith("_ps1")
+    n, k, high = job["n"], job["k"], job["m"]
+    seen = {plan_gemm(low, n, k, ps), plan_gemm(high, n, k, ps)}
+    sizes = []
+    for m in range(low + 1, high):
+        plan = plan_gemm(m, n, k, ps)
+        if plan not in seen:
+            seen.add(plan)
+            sizes.append(m)
+    return sizes
+
+
 def describe(job: dict) -> str:
     shape = f"M={job['m']} N={job['n']} K={job['k']}"
     if "b" in job:
