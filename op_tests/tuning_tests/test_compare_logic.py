@@ -6,6 +6,7 @@ Level 1: Unit tests for compare / update_improved logic (no GPU required).
 Covers: _build_compare_update_plan, _merge_compare_filtered_results.
 """
 
+import io
 import os
 import tempfile
 import unittest
@@ -548,6 +549,92 @@ class TestStaleRows(unittest.TestCase):
                     ):
                         tuner.pre_process(args)
                     self.assertEqual(tuner.untunedf["M"].tolist(), left)
+
+
+class TestCompareTableFile(unittest.TestCase):
+    """A --compare run without --update_improved must not write the table.
+    The table here is unsorted and has long float text, so any rewrite shows."""
+
+    TABLE = (
+        "gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName,tflops,bw,errRatio\n"
+        f"{TEST_GFX},{TEST_CU},4096,1024,512,7,1,10.50,k7,1.50,2.50,0.0\n"
+        f"{TEST_GFX},{TEST_CU},16,1024,512,3,1,9.50,k3,1.50,2.50,0.0\n"
+    )
+    NEW_SHAPE = (1, 1024, 512)
+
+    def make_tuner(self):
+        from aiter.utility.base_tuner import GemmCommonTuner
+
+        new_shape = self.NEW_SHAPE
+        calls = []
+
+        class Stub(GemmCommonTuner):
+            def _setup_specific_arguments(self):
+                pass
+
+            def pre_process(self, args):
+                self.untunedf = _make_shapes_df([new_shape])
+                self.tunedf = self.get_tuned_gemm_list(args.tune_file)
+
+            def tune(self, *a, **kw):
+                calls.append(1)
+                return [object()]
+
+            def post_process(self, rets, args, topk=-1, fast_mode=False):
+                row = [TEST_GFX, TEST_CU, *new_shape, 5, 1, 4.0, "k5", 1.0, 1.0, 0.0]
+                return pd.DataFrame([row], columns=self.columns)
+
+            def getKernelName(self, kid):
+                return f"k{kid}"
+
+        return Stub("stub"), calls
+
+    def run_compare(self, table, *extra):
+        from unittest import mock
+
+        tuner, calls = self.make_tuner()
+        args = tuner.parser.parse_args(
+            ["--compare", "-i", "unused.csv", "-o", table, "--mp", "1", *extra]
+        )
+        shape = str(self.NEW_SHAPE).replace(" ", "")
+
+        def benchmark(args, batch, header, label, **kwargs):
+            us = 4.0 if label == "Post-tune" else 8.0
+            return [_make_bench_result(shape, "ok", us)]
+
+        with (
+            mock.patch.object(tuner, "_run_compare_benchmark", benchmark),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            tuner.run(args)
+        self.assertEqual(len(calls), 1, "the tune step did not run")
+
+    def write_table(self, tmp):
+        table = os.path.join(tmp, "tuned.csv")
+        with open(table, "w") as f:
+            f.write(self.TABLE)
+        return table
+
+    def test_compare_leaves_the_table_as_it_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            table = self.write_table(tmp)
+            with open(table, "rb") as f:
+                before = f.read()
+            self.run_compare(table)
+            with open(table, "rb") as f:
+                self.assertEqual(f.read(), before)
+
+    def test_update_improved_writes_the_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            table = self.write_table(tmp)
+            with open(table, "rb") as f:
+                before = f.read()
+            self.run_compare(table, "--update_improved")
+            with open(table, "rb") as f:
+                self.assertNotEqual(f.read(), before)
+            rows = pd.read_csv(table)
+            self.assertEqual(len(rows), 3)
+            self.assertIn(self.NEW_SHAPE[0], rows["M"].tolist())
 
 
 if __name__ == "__main__":

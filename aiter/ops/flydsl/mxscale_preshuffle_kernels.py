@@ -589,6 +589,16 @@ def _heuristic_tile(a_dtype, b_dtype, M, N, K, scales):
     )
 
 
+# The tuning probe sets this to learn which kernel a call launches. Serving
+# leaves it None.
+launch_observer = None
+
+
+def _observe_launch(kernel_name):
+    if launch_observer is not None:
+        launch_observer(kernel_name)
+
+
 def run_gemm_a8w8_mxfp8_gfx950(
     XQ, WQ, x_scale, w_scale, Out, kernel_name=None, w_scale_block=None
 ):
@@ -651,6 +661,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
         ):
             from .gemm_a8w8_mxfp8_4wave import run_gemm_a8w8_mxfp8_4wave
 
+            _observe_launch(kernel_name)
             return run_gemm_a8w8_mxfp8_4wave(
                 XQ, WQ, x_scale, w_scale, Out, kernel_name, w_scale_block
             )
@@ -662,6 +673,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
         if Out.dtype == torch.bfloat16:
             from .gemm_a8w8_mxfp8_8wave import run_gemm_a8w8_mxfp8_8wave
 
+            _observe_launch(kernel_name)
             return run_gemm_a8w8_mxfp8_8wave(
                 XQ, WQ, x_scale, w_scale, Out, kernel_name, w_scale_block
             )
@@ -696,6 +708,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
             f"[FlyDSL gfx950 mxfp8] {kernel_name!r} is not an a8w8 mxpsh kernel"
         )
     # flydsl_mxscale_preshuffle_gemm checks the row scale shapes.
+    _observe_launch(kernel_name)
     return flydsl_mxscale_preshuffle_gemm(
         XQ,
         WQ,
