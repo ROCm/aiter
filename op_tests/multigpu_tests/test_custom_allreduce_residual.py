@@ -234,6 +234,57 @@ def test_fused_ar_rms_quant_2stage(tp, m, n, dtype):
     return ret
 
 
+def check_residual_rounding(ca):
+    """Exercise all four legacy residual stores against an independent RNE ref.
+
+    Only rank zero contributes; the reduced inputs are exactly representable,
+    isolating residual-add rounding from the reduction's own rounding policy.
+    Small inputs select two-stage kernels; >512 KiB selects the split kernels.
+    Run with OPUS_FP32_to_BF16_DEFAULT=2 to expose reliance on that default.
+    """
+    n = 2816
+    device = torch.device(f"cuda:{dist.get_rank()}")
+    # Halfway-even, halfway-odd and above-halfway, with both signs.
+    values = torch.tensor(
+        [1.0, 1.0078125, -1.0, -1.0078125, 1.0, -1.0, 2.0, -2.0],
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    residuals = torch.tensor(
+        [1 / 256, 1 / 256, -1 / 256, -1 / 256, 3 / 512, -3 / 512, 3 / 256, -3 / 256],
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    for name, m in (
+        ("two-stage mxfp4", 16),
+        ("two-stage per-group", 16),
+        ("split per-token", 128),
+        ("split per-group", 128),
+    ):
+        reduced = values.repeat(m, n // values.numel())
+        inp = reduced.clone() if dist.get_rank() == 0 else torch.zeros_like(reduced)
+        residual = residuals.repeat(m, n // residuals.numel())
+        weight = torch.ones(n, dtype=torch.bfloat16, device=device)
+        expected = (reduced.float() + residual.float()).to(torch.bfloat16)
+        kwargs = {"w": weight, "eps": EPS, "use_1stage": False}
+        if "mxfp4" in name:
+            result = ca.fused_ar_rms_mxfp4_quant(inp, residual, **kwargs)
+        elif "per-group" in name:
+            result = ca.fused_ar_rms_per_group_quant(
+                inp, residual, group_size=128, **kwargs
+            )
+        else:
+            result = ca.fused_ar_rms(inp, residual, post_per_token_quant=True, **kwargs)
+        torch.testing.assert_close(
+            result[1].view(torch.int16),
+            expected.view(torch.int16),
+            rtol=0,
+            atol=0,
+            msg=f"{name}: residual addition must use RNE independently of build default",
+        )
+    torch.cuda.synchronize()
+
+
 def expect_error(exc, what, fn):
     try:
         fn()
@@ -540,6 +591,8 @@ def sweep(rank, tp, ar_cases, rms_cases, quant_cases, dtype, init_method, result
         assert not ca.disabled, "requires custom allreduce"
         _RANK_STATE.update(ca=ca, graphs=graphs)
         check_rejections(ca)
+        if dtype == dtypes.bf16:
+            check_residual_rounding(ca)
         ar_rows = [test_all_reduce_residual(tp, m, n, dtype) for m, n in ar_cases]
         rms_rows = [test_fused_ar_rms_rows(tp, *case, dtype) for case in rms_cases]
         quant_rows = [

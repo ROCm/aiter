@@ -249,7 +249,11 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
 #pragma unroll
         for(int i = 0; i < numElemsPerThread; i++)
         {
+#if __clang_major__ < 20
+            sumOfSquares += opus::scalar_to_fp32(elements[i]) * opus::scalar_to_fp32(elements[i]);
+#else
             sumOfSquares += static_cast<float>(elements[i]) * static_cast<float>(elements[i]);
+#endif
         }
         auto sum_func = [](float a, float b) { return a + b; };
         sumOfSquares  = warpReduceSum(sum_func, sumOfSquares);
@@ -260,8 +264,15 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
         for(int i = 0; i < numElemsPerThread; i++)
         {
             int dim      = laneId * numElemsPerThread + i;
+#if __clang_major__ < 20
+            float weight =
+                isQ ? opus::scalar_to_fp32(q_weight[dim]) : opus::scalar_to_fp32(k_weight[dim]);
+            elements[i] = opus::scalar_from_fp32<scalar_t>(opus::scalar_to_fp32(elements[i]) *
+                                                           rms_rcp * weight);
+#else
             float weight = isQ ? float(q_weight[dim]) : float(k_weight[dim]);
             elements[i]  = static_cast<scalar_t>(elements[i] * rms_rcp * weight);
+#endif
         }
 
         // Apply RoPE to normalized elements
@@ -284,14 +295,31 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
 
                 if(dim0 + 1 < rotary_dim)
                 {
+#if __clang_major__ < 20
+                    float const val0 = opus::scalar_to_fp32(elements[idx0]);
+                    float const val1 = opus::scalar_to_fp32(elements[idx1]);
+#else
                     float const val0  = elements[idx0];
                     float const val1  = elements[idx1];
+#endif
                     int const half_dim = dim0 / 2;
+#if __clang_major__ < 20
+                    float cos_val = opus::scalar_to_fp32(cos_ptr[half_dim]);
+                    float sin_val = opus::scalar_to_fp32(sin_ptr[half_dim]);
+#else
                     float cos_val     = static_cast<float>(cos_ptr[half_dim]);
                     float sin_val     = static_cast<float>(sin_ptr[half_dim]);
+#endif
 
+#if __clang_major__ < 20
+                    elements[idx0] =
+                        opus::scalar_from_fp32<scalar_t>(val0 * cos_val - val1 * sin_val);
+                    elements[idx1] =
+                        opus::scalar_from_fp32<scalar_t>(val0 * sin_val + val1 * cos_val);
+#else
                     elements[idx0] = static_cast<scalar_t>(val0 * cos_val - val1 * sin_val);
                     elements[idx1] = static_cast<scalar_t>(val0 * sin_val + val1 * cos_val);
+#endif
                 }
             }
         }
@@ -313,19 +341,40 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
                 int const dim_idx = laneId * numElemsPerThread + i;
                 if(dim_idx < rotary_dim)
                 {
+#if __clang_major__ < 20
+                    elements2[i] = opus::scalar_from_fp32<scalar_t>(
+                        __shfl(opus::scalar_to_fp32(elements[i]), partner_lane, 32));
+#else
                     elements2[i] = static_cast<scalar_t>(
                         __shfl(float(elements[i]), partner_lane, 32));
+#endif
                     if(dim_idx < embed_dim)
                     {
+#if __clang_major__ < 20
+                        elements2[i] =
+                            opus::scalar_from_fp32<scalar_t>(-opus::scalar_to_fp32(elements2[i]));
+#else
                         elements2[i] = -elements2[i];
+#endif
                     }
 
                     int const half_dim = dim_idx % embed_dim;
+#if __clang_major__ < 20
+                    float cos_val = opus::scalar_to_fp32(cos_ptr[half_dim]);
+                    float sin_val = opus::scalar_to_fp32(sin_ptr[half_dim]);
+#else
                     float cos_val      = static_cast<float>(cos_ptr[half_dim]);
                     float sin_val      = static_cast<float>(sin_ptr[half_dim]);
+#endif
 
+#if __clang_major__ < 20
+                    elements[i] = opus::scalar_from_fp32<scalar_t>(
+                        opus::scalar_to_fp32(elements[i]) * cos_val +
+                        opus::scalar_to_fp32(elements2[i]) * sin_val);
+#else
                     elements[i] = static_cast<scalar_t>(
                         elements[i] * cos_val + elements2[i] * sin_val);
+#endif
                 }
             }
             __syncwarp();
@@ -374,7 +423,11 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
     int64_t block_offset = slot_id % page_size;
     __shared__ float shared_max[num_kv_heads];
     float dtype_max = static_cast<float>(opus::finfo<kv_cache_scalar_t>::max());
+#if __clang_major__ < 20
+    float warp_max = opus::scalar_to_fp32(elements[0]);
+#else
     float warp_max  = elements[0];
+#endif
 
     // If quantization is required, compute the max abs value across the head_dim * num_heads
     if constexpr(kv_dt != vllm::Fp8KVCacheDataType::kAuto)
@@ -385,7 +438,11 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
 #pragma unroll
         for(int i = 1; i < numElemsPerThread; i++)
         {
+#if __clang_major__ < 20
+            warp_max = f_absmax_f32(warp_max, opus::scalar_to_fp32(elements[i]));
+#else
             warp_max = f_absmax_f32(warp_max, elements[i]);
+#endif
         }
         warp_max = warpReduceSum(f_absmax_f32, warp_max);
     }
@@ -414,7 +471,11 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
             else
             {
                 k_cache[offset] =
+#if __clang_major__ < 20
+                    opus::cast<kv_cache_scalar_t>(opus::scalar_to_fp32(elements[i]) / k_scale_val);
+#else
                     opus::cast<kv_cache_scalar_t>(float(elements[i]) / k_scale_val);
+#endif
             }
         }
     }
@@ -444,7 +505,11 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
             else
             {
                 v_cache[offset] =
+#if __clang_major__ < 20
+                    opus::cast<kv_cache_scalar_t>(opus::scalar_to_fp32(elements[i]) / v_scale_val);
+#else
                     opus::cast<kv_cache_scalar_t>(float(elements[i]) / v_scale_val);
+#endif
             }
         }
     }
@@ -637,7 +702,11 @@ __global__ void fusedQKNormRopeBlockQuantCacheShuffleKernel(
 #pragma unroll
             for(int j = 0; j < vec_size; j++)
             {
+#if __clang_major__ < 20
+                block_max = f_absmax_f32(block_max, opus::scalar_to_fp32(elements[j]));
+#else
                 block_max = f_absmax_f32(block_max, static_cast<float>(elements[j]));
+#endif
             }
         }
     }
@@ -665,7 +734,11 @@ __global__ void fusedQKNormRopeBlockQuantCacheShuffleKernel(
 #pragma unroll
                 for(int j = 0; j < vec_size; j++)
                     partial_sum +=
+#if __clang_major__ < 20
+                        opus::scalar_to_fp32(elements[j]) * opus::scalar_to_fp32(elements[j]);
+#else
                         static_cast<float>(elements[j]) * static_cast<float>(elements[j]);
+#endif
                 float sumOfSquares =
                     wave_reduce<float, decltype(sum_op), head_thread, true>(partial_sum, sum_op);
                 float rms_rcp  = rsqrtf(sumOfSquares / static_cast<float>(head_dim) + eps);
@@ -685,9 +758,25 @@ __global__ void fusedQKNormRopeBlockQuantCacheShuffleKernel(
                 {
                     int const local0   = base_idx + k;
                     int const local1   = base_idx + k + 1;
+#if __clang_major__ < 20
+                    float weight0 = opus::scalar_to_fp32(weights[k]);
+                    float weight1 = opus::scalar_to_fp32(weights[k + 1]);
+#else
                     float weight0      = static_cast<float>(weights[k]);
                     float weight1      = static_cast<float>(weights[k + 1]);
+#endif
                     int const half_dim = local0 / 2;
+#if __clang_major__ < 20
+                    float cos_val    = opus::scalar_to_fp32(cos[k / 2]);
+                    float sin_val    = opus::scalar_to_fp32(sin[k / 2]);
+                    float const val0 = opus::scalar_to_fp32(elements[k]) * rms_rcp * weight0;
+                    float const val1 = opus::scalar_to_fp32(elements[k + 1]) * rms_rcp * weight1;
+                    elements[k] = opus::scalar_from_fp32<scalar_t>(val0 * cos_val - val1 * sin_val);
+                    elements[k + 1] =
+                        opus::scalar_from_fp32<scalar_t>(val0 * sin_val + val1 * cos_val);
+                    block_max = f_absmax_f32(block_max, opus::scalar_to_fp32(elements[k]));
+                    block_max = f_absmax_f32(block_max, opus::scalar_to_fp32(elements[k + 1]));
+#else
                     float cos_val      = static_cast<float>(cos[k / 2]);
                     float sin_val      = static_cast<float>(sin[k / 2]);
                     float const val0   = static_cast<float>(elements[k]) * rms_rcp * weight0;
@@ -696,6 +785,7 @@ __global__ void fusedQKNormRopeBlockQuantCacheShuffleKernel(
                     elements[k + 1]    = static_cast<scalar_t>(val0 * sin_val + val1 * cos_val);
                     block_max          = f_absmax_f32(block_max, elements[k]);
                     block_max          = f_absmax_f32(block_max, elements[k + 1]);
+#endif
                 }
                 reinterpret_cast<ltype*>(qkv_void)[offsetWarp + vec_slot] = elements;
             }
@@ -729,8 +819,14 @@ __global__ void fusedQKNormRopeBlockQuantCacheShuffleKernel(
 #pragma unroll
                 for(int j = 0; j < vec_size; j++)
                     partial_sum +=
+#if __clang_major__ < 20
+                        opus::scalar_to_fp32(elements[j]) * opus::scalar_to_fp32(elements[j]) +
+                        opus::scalar_to_fp32(next_elements[j]) *
+                            opus::scalar_to_fp32(next_elements[j]);
+#else
                         static_cast<float>(elements[j]) * static_cast<float>(elements[j]) +
                         static_cast<float>(next_elements[j]) * static_cast<float>(next_elements[j]);
+#endif
                 float sumOfSquares = wave_reduce<float, decltype(sum_op), head_thread_half, true>(
                     partial_sum, sum_op);
                 float rms_rcp       = rsqrtf(sumOfSquares / static_cast<float>(head_dim) + eps);
@@ -744,18 +840,32 @@ __global__ void fusedQKNormRopeBlockQuantCacheShuffleKernel(
                 {
                     int const idx0   = vec_slot * vec_size + j;
                     int const idx1   = pair_slot * vec_size + j;
+#if __clang_major__ < 20
+                    float weight0    = opus::scalar_to_fp32(weights0[j]);
+                    float weight1    = opus::scalar_to_fp32(weights1[j]);
+                    float cos_val    = opus::scalar_to_fp32(cos[j]);
+                    float sin_val    = opus::scalar_to_fp32(sin[j]);
+                    float const val0 = opus::scalar_to_fp32(elements[j]) * rms_rcp * weight0;
+                    float const val1 = opus::scalar_to_fp32(next_elements[j]) * rms_rcp * weight1;
+#else
                     float weight0    = static_cast<float>(weights0[j]);
                     float weight1    = static_cast<float>(weights1[j]);
                     float cos_val    = static_cast<float>(cos[j]);
                     float sin_val    = static_cast<float>(sin[j]);
                     float const val0 = static_cast<float>(elements[j]) * rms_rcp * weight0;
                     float const val1 = static_cast<float>(next_elements[j]) * rms_rcp * weight1;
+#endif
                     float out0       = val0 * cos_val - val1 * sin_val;
                     float out1       = val1 * cos_val + val0 * sin_val;
                     block_max        = f_absmax_f32(block_max, out0);
                     block_max        = f_absmax_f32(block_max, out1);
+#if __clang_major__ < 20
+                    elements[j]      = opus::scalar_from_fp32<scalar_t>(out0);
+                    next_elements[j] = opus::scalar_from_fp32<scalar_t>(out1);
+#else
                     elements[j]      = static_cast<scalar_t>(out0);
                     next_elements[j] = static_cast<scalar_t>(out1);
+#endif
                 }
                 reinterpret_cast<ltype*>(qkv_void)[offsetWarp + vec_slot]  = elements;
                 reinterpret_cast<ltype*>(qkv_void)[offsetWarp + pair_slot] = next_elements;
@@ -854,7 +964,12 @@ __global__ void fusedQKNormRopeBlockQuantCacheShuffleKernel(
                 kv_cache_ltype out_vec;
                 for(int j = 0; j < vec_size; j++)
                 {
+#if __clang_major__ < 20
+                    out_vec[j] = opus::cast<kv_cache_scalar_t>(opus::scalar_to_fp32(elements[j]) *
+                                                               inv_scale_val);
+#else
                     out_vec[j] = opus::cast<kv_cache_scalar_t>(float(elements[j]) * inv_scale_val);
+#endif
                 }
                 *reinterpret_cast<kv_cache_ltype*>(k_cache + vec_offset) = out_vec;
             }
@@ -965,7 +1080,12 @@ __global__ void fusedQKNormRopeBlockQuantCacheShuffleKernel(
                 else
                 {
                     v_cache[offset] =
+#if __clang_major__ < 20
+                        opus::cast<kv_cache_scalar_t>(opus::scalar_to_fp32(elements[j]) *
+                                                      inv_scale_val);
+#else
                         opus::cast<kv_cache_scalar_t>(float(elements[j]) * inv_scale_val);
+#endif
                 }
             }
         }
@@ -4551,8 +4671,13 @@ namespace aiter {
       const vecN vs = *reinterpret_cast<const vecN*>(sin_ptr + base);
       #pragma unroll
       for (int i = 0; i < N; ++i) {
-        c[i] = static_cast<float>(vc[i]);
-        s[i] = static_cast<float>(vs[i]);
+#if __clang_major__ < 20
+          c[i] = opus::scalar_to_fp32(vc[i]);
+          s[i] = opus::scalar_to_fp32(vs[i]);
+#else
+          c[i] = static_cast<float>(vc[i]);
+          s[i] = static_cast<float>(vs[i]);
+#endif
       }
     }
 
@@ -4716,8 +4841,13 @@ namespace aiter {
           const rope_vec_i sin_v = *reinterpret_cast<const rope_vec_i*>(sin_ptr + cos_base);
           #pragma unroll
           for (int i = 0; i < vec_size_i; i++) {
-            pe_cos[i] = static_cast<float>(cos_v[i]);
-            pe_sin[i] = static_cast<float>(sin_v[i]);
+#if __clang_major__ < 20
+              pe_cos[i] = opus::scalar_to_fp32(cos_v[i]);
+              pe_sin[i] = opus::scalar_to_fp32(sin_v[i]);
+#else
+              pe_cos[i] = static_cast<float>(cos_v[i]);
+              pe_sin[i] = static_cast<float>(sin_v[i]);
+#endif
           }
         } else {
           // GPT-J: lane reads cos/sin[pe_local_tid*(vec_size_i/2) .. +vec_size_i/2),
@@ -4729,8 +4859,13 @@ namespace aiter {
           const opus_vec_half sin_v = *reinterpret_cast<const opus_vec_half*>(sin_ptr + cos_base);
           #pragma unroll
           for (int j = 0; j < half_vec; j++) {
-            pe_cos[j] = static_cast<float>(cos_v[j]);
-            pe_sin[j] = static_cast<float>(sin_v[j]);
+#if __clang_major__ < 20
+              pe_cos[j] = opus::scalar_to_fp32(cos_v[j]);
+              pe_sin[j] = opus::scalar_to_fp32(sin_v[j]);
+#else
+              pe_cos[j] = static_cast<float>(cos_v[j]);
+              pe_sin[j] = static_cast<float>(sin_v[j]);
+#endif
           }
         }
       }
@@ -4739,8 +4874,12 @@ namespace aiter {
       float sum_sq = 0.0f;
       #pragma unroll
       for (int i = 0; i < vec_size_i; ++i) {
-        float val = static_cast<float>(vec_kv[i]);
-        sum_sq += val * val;
+#if __clang_major__ < 20
+          float val = opus::scalar_to_fp32(vec_kv[i]);
+#else
+          float val = static_cast<float>(vec_kv[i]);
+#endif
+          sum_sq += val * val;
       }
       auto sum_func = [](float a, float b) { return a + b; };
       float total_sum_sq =
@@ -4751,8 +4890,13 @@ namespace aiter {
       float k_normed[vec_size_i];
       #pragma unroll
       for (int i = 0; i < vec_size_i; i++) {
-        k_normed[i] = static_cast<float>(vec_kv[i]) * rms_scale
-                    * static_cast<float>(vec_k_weight[i]);
+#if __clang_major__ < 20
+          k_normed[i] =
+              opus::scalar_to_fp32(vec_kv[i]) * rms_scale * opus::scalar_to_fp32(vec_k_weight[i]);
+#else
+          k_normed[i] =
+              static_cast<float>(vec_kv[i]) * rms_scale * static_cast<float>(vec_k_weight[i]);
+#endif
       }
 
       // ---- Step 3 (nope threads only): group-amax -> e8m0 -> fp8 + cache write ----
@@ -4825,7 +4969,11 @@ namespace aiter {
           opus_vec_o vec_out_k;
           #pragma unroll
           for (int i = 0; i < vec_size_i; i++) {
-            vec_out_k[i] = static_cast<cache_t>(k_normed[i]);
+#if __clang_major__ < 20
+              vec_out_k[i] = opus::scalar_from_fp32<cache_t>(k_normed[i]);
+#else
+              vec_out_k[i] = static_cast<cache_t>(k_normed[i]);
+#endif
           }
           store_vector<cache_t, cache_t, vec_size_o>(buffer_o, vec_out_k, nope_out_offset);
           if constexpr (HAS_SWA) {
@@ -4862,7 +5010,11 @@ namespace aiter {
             const float pv = pair_val * pe_sin[i];
             float rot = is_x_half ? __builtin_fmaf(my_val, pe_cos[i], -pv)
                                   : __builtin_fmaf(my_val, pe_cos[i], pv);
+#if __clang_major__ < 20
+            const rope_t rot_s = opus::scalar_from_fp32<rope_t>(rot);
+#else
             const rope_t rot_s = static_cast<rope_t>(rot);
+#endif
             k_out_rope[pe_local_tid * vec_size_i + i] = rot_s;
             if constexpr (HAS_SWA) {
               if (write_swa) swa_out_rope[pe_local_tid * vec_size_i + i] = rot_s;
@@ -4891,8 +5043,13 @@ namespace aiter {
             float rot0 = __builtin_fmaf(fkx, f32_cos, -(fky * f32_sin));
             float rot1 = __builtin_fmaf(fky, f32_cos, fkx * f32_sin);
             asm("" : "+v"(rot0), "+v"(rot1));
+#if __clang_major__ < 20
+            const rope_t r0 = opus::scalar_from_fp32<rope_t>(rot0);
+            const rope_t r1 = opus::scalar_from_fp32<rope_t>(rot1);
+#else
             const rope_t r0 = static_cast<rope_t>(rot0);
             const rope_t r1 = static_cast<rope_t>(rot1);
+#endif
             k_out_rope[pe_local_tid * vec_size_i + i]     = r0;
             k_out_rope[pe_local_tid * vec_size_i + i + 1] = r1;
             if constexpr (HAS_SWA) {
@@ -5237,15 +5394,25 @@ namespace aiter {
           for (int i = 0; i < vec_size_i; i++) {
             const int32_t cos_i = is_x_half ? (pe_local_tid * vec_size_i + i)
                                             : ((pe_local_tid - half_pe_threads) * vec_size_i + i);
+#if __clang_major__ < 20
+            pe_cos[i] = opus::scalar_to_fp32(cos_ptr[cos_i]);
+            pe_sin[i] = opus::scalar_to_fp32(sin_ptr[cos_i]);
+#else
             pe_cos[i] = static_cast<float>(cos_ptr[cos_i]);
             pe_sin[i] = static_cast<float>(sin_ptr[cos_i]);
+#endif
           }
         } else {
           #pragma unroll
           for (int i = 0; i < vec_size_i; i += 2) {
             const int32_t cos_i = (pe_local_tid * vec_size_i + i) >> 1;
+#if __clang_major__ < 20
+            pe_cos[i] = opus::scalar_to_fp32(cos_ptr[cos_i]);
+            pe_sin[i] = opus::scalar_to_fp32(sin_ptr[cos_i]);
+#else
             pe_cos[i] = static_cast<float>(cos_ptr[cos_i]);
             pe_sin[i] = static_cast<float>(sin_ptr[cos_i]);
+#endif
           }
         }
       }
@@ -5330,21 +5497,31 @@ namespace aiter {
         f32x2_t amax2 = {0.0f, 0.0f};
         #pragma unroll
         for (int i = 0; i < vec_size_i; i += 2) {
-          const f32x2_t v = {static_cast<float>(vec_q[i]),
-                             static_cast<float>(vec_q[i + 1])};
-          acc2 += v * v;
-          if constexpr (q_dt != vllm::Fp8KVCacheDataType::kAuto) {
-            // amax of the RAW input, not of the normalized vector. rstd > 0 and
-            // round-to-nearest multiply is monotonic, so max|x*rstd| == (max|x|)*rstd
-            // bit-for-bit -- and taken here the amax does not wait on the normalize
-            // pass, or even on the RMS reduction.
-            f32x2_t a = v;
-            if constexpr (HAS_Q_WEIGHT) {
-              a *= f32x2_t{static_cast<float>(vec_q_weight[i]),
-                           static_cast<float>(vec_q_weight[i + 1])};
+#if __clang_major__ < 20
+            const f32x2_t v = {opus::scalar_to_fp32(vec_q[i]), opus::scalar_to_fp32(vec_q[i + 1])};
+#else
+            const f32x2_t v = {static_cast<float>(vec_q[i]), static_cast<float>(vec_q[i + 1])};
+#endif
+            acc2 += v * v;
+            if constexpr(q_dt != vllm::Fp8KVCacheDataType::kAuto)
+            {
+                // amax of the RAW input, not of the normalized vector. rstd > 0 and
+                // round-to-nearest multiply is monotonic, so max|x*rstd| == (max|x|)*rstd
+                // bit-for-bit -- and taken here the amax does not wait on the normalize
+                // pass, or even on the RMS reduction.
+                f32x2_t a = v;
+                if constexpr(HAS_Q_WEIGHT)
+                {
+#if __clang_major__ < 20
+                    a *= f32x2_t{opus::scalar_to_fp32(vec_q_weight[i]),
+                                 opus::scalar_to_fp32(vec_q_weight[i + 1])};
+#else
+                    a *= f32x2_t{static_cast<float>(vec_q_weight[i]),
+                                 static_cast<float>(vec_q_weight[i + 1])};
+#endif
+                }
+                amax2 = __builtin_elementwise_max(amax2, __builtin_elementwise_abs(a));
             }
-            amax2 = __builtin_elementwise_max(amax2, __builtin_elementwise_abs(a));
-          }
         }
         const float sum_sq = acc2.x + acc2.y;
         const float amax_raw = fmaxf(amax2.x, amax2.y);
@@ -5458,9 +5635,16 @@ namespace aiter {
           opus::vector_t<float, vec_size_i> work;
           #pragma unroll
           for (int i = 0; i < vec_size_i; i++) {
-            float v = static_cast<float>(vec_q[i]) * factor;
-            if constexpr (HAS_Q_WEIGHT) v *= static_cast<float>(vec_q_weight[i]);
-            work[i] = v;
+#if __clang_major__ < 20
+              float v = opus::scalar_to_fp32(vec_q[i]) * factor;
+              if constexpr(HAS_Q_WEIGHT)
+                  v *= opus::scalar_to_fp32(vec_q_weight[i]);
+#else
+              float v = static_cast<float>(vec_q[i]) * factor;
+              if constexpr(HAS_Q_WEIGHT)
+                  v *= static_cast<float>(vec_q_weight[i]);
+#endif
+              work[i] = v;
           }
           query_t* q_out_head = q_out + q_out_off;
           const uint16_t scale_pair =
@@ -5553,7 +5737,12 @@ namespace aiter {
             scalar_t* q_rope_head = q_rope_out + q_rope_off;
             opus_vec_i vrope;
             #pragma unroll
+#if __clang_major__ < 20
+            for(int i = 0; i < vec_size_i; i++)
+                vrope[i] = opus::scalar_from_fp32<scalar_t>(roped[i]);
+#else
             for (int i = 0; i < vec_size_i; i++) vrope[i] = static_cast<scalar_t>(roped[i]);
+#endif
             *reinterpret_cast<opus_vec_i*>(&q_rope_head[pe_store_off]) = vrope;
           }
           (void)q_scale_raw;  // legacy separate-scale param unused on the inline path
@@ -5562,14 +5751,26 @@ namespace aiter {
           opus::vector_t<float, vec_size_i> work;
           #pragma unroll
           for (int i = 0; i < vec_size_i; i++) {
-            float v = static_cast<float>(vec_q[i]) * q_rms_scale;
-            if constexpr (HAS_Q_WEIGHT) v *= static_cast<float>(vec_q_weight[i]);
-            work[i] = v;
+#if __clang_major__ < 20
+              float v = opus::scalar_to_fp32(vec_q[i]) * q_rms_scale;
+              if constexpr(HAS_Q_WEIGHT)
+                  v *= opus::scalar_to_fp32(vec_q_weight[i]);
+#else
+              float v = static_cast<float>(vec_q[i]) * q_rms_scale;
+              if constexpr(HAS_Q_WEIGHT)
+                  v *= static_cast<float>(vec_q_weight[i]);
+#endif
+              work[i] = v;
           }
           if (is_pe_thread) apply_rope(work, work);
           opus_vec_i vec_out;
           #pragma unroll
+#if __clang_major__ < 20
+          for(int i = 0; i < vec_size_i; i++)
+              vec_out[i] = opus::scalar_from_fp32<scalar_t>(work[i]);
+#else
           for (int i = 0; i < vec_size_i; i++) vec_out[i] = static_cast<scalar_t>(work[i]);
+#endif
           scalar_t* q_out_head = reinterpret_cast<scalar_t*>(q_out) + q_out_off;
           auto q_out_buf = opus::make_gmem<scalar_t>(q_out_head, q_oob_o * sizeof(scalar_t));
           q_out_buf.template store<vec_size_o>(vec_out, tid * vec_size_i);
@@ -5593,8 +5794,13 @@ namespace aiter {
       float normed[vec_size_i];
       #pragma unroll
       for (int i = 0; i < vec_size_i; i++) {
-        float w = has_weight ? static_cast<float>(vec_w[i]) : 1.0f;
-        normed[i] = static_cast<float>(vec_q[i]) * rms_scale * w;
+#if __clang_major__ < 20
+          float w   = has_weight ? opus::scalar_to_fp32(vec_w[i]) : 1.0f;
+          normed[i] = opus::scalar_to_fp32(vec_q[i]) * rms_scale * w;
+#else
+          float w   = has_weight ? static_cast<float>(vec_w[i]) : 1.0f;
+          normed[i] = static_cast<float>(vec_q[i]) * rms_scale * w;
+#endif
       }
       const int pe_local_tid = tid - pe_tid_start;
       if constexpr (is_neox) {
@@ -5802,11 +6008,22 @@ namespace aiter {
         float amax_raw = 0.0f;
         #pragma unroll
         for (int i = 0; i < vec_size_i; ++i) {
-          float val = static_cast<float>(vec_kv[i]);
-          sum_sq += val * val;
-          if constexpr (K_QUANT) {
-            if (is_nope_thread) amax_raw = fmaxf(amax_raw, fabsf(val * static_cast<float>(vec_k_weight[i])));
-          }
+#if __clang_major__ < 20
+            float val = opus::scalar_to_fp32(vec_kv[i]);
+#else
+            float val = static_cast<float>(vec_kv[i]);
+#endif
+            sum_sq += val * val;
+            if constexpr(K_QUANT)
+            {
+#if __clang_major__ < 20
+                if(is_nope_thread)
+                    amax_raw = fmaxf(amax_raw, fabsf(val * opus::scalar_to_fp32(vec_k_weight[i])));
+#else
+                if(is_nope_thread)
+                    amax_raw = fmaxf(amax_raw, fabsf(val * static_cast<float>(vec_k_weight[i])));
+#endif
+            }
         }
         // Fused butterfly: row-sum over all lanes; group-amax only over the
         // last log2(reduce_thread_size) steps (offset < group width) so the two
@@ -5863,8 +6080,13 @@ namespace aiter {
             opus_vec_o vec_out;
             #pragma unroll
             for (int i = 0; i < vec_size_i; i++)
-              vec_out[i] = opus::cast<cache_t>(static_cast<float>(vec_kv[i])
-                              * static_cast<float>(vec_k_weight[i]) * factor);
+#if __clang_major__ < 20
+                vec_out[i] = opus::cast<cache_t>(opus::scalar_to_fp32(vec_kv[i]) *
+                                                 opus::scalar_to_fp32(vec_k_weight[i]) * factor);
+#else
+                vec_out[i] = opus::cast<cache_t>(static_cast<float>(vec_kv[i]) *
+                                                 static_cast<float>(vec_k_weight[i]) * factor);
+#endif
             buffer_o.template store<vec_size_o>(vec_out, tid * vec_size_i);
             if (write_swa) buffer_swa_o.template store<vec_size_o>(vec_out, tid * vec_size_i);
           }
@@ -5872,8 +6094,14 @@ namespace aiter {
           opus_vec_i vec_out_k;
           #pragma unroll
           for (int i = 0; i < vec_size_i; i++)
-            vec_out_k[i] = static_cast<scalar_t>(static_cast<float>(vec_kv[i]) * rms_scale
-                              * static_cast<float>(vec_k_weight[i]));
+#if __clang_major__ < 20
+              vec_out_k[i] =
+                  opus::scalar_from_fp32<scalar_t>(opus::scalar_to_fp32(vec_kv[i]) * rms_scale *
+                                                   opus::scalar_to_fp32(vec_k_weight[i]));
+#else
+              vec_out_k[i] = static_cast<scalar_t>(static_cast<float>(vec_kv[i]) * rms_scale *
+                                                   static_cast<float>(vec_k_weight[i]));
+#endif
           buffer_o.template store<vec_size_o>(vec_out_k, tid * vec_size_i);
           if (write_swa) buffer_swa_o.template store<vec_size_o>(vec_out_k, tid * vec_size_i);
         }
@@ -5884,7 +6112,13 @@ namespace aiter {
           float k_normed[vec_size_i];
           #pragma unroll
           for (int i = 0; i < vec_size_i; i++)
-            k_normed[i] = static_cast<float>(vec_kv[i]) * rms_scale * static_cast<float>(vec_k_weight[i]);
+#if __clang_major__ < 20
+              k_normed[i] = opus::scalar_to_fp32(vec_kv[i]) * rms_scale *
+                            opus::scalar_to_fp32(vec_k_weight[i]);
+#else
+              k_normed[i] =
+                  static_cast<float>(vec_kv[i]) * rms_scale * static_cast<float>(vec_k_weight[i]);
+#endif
           const int32_t pe_local_tid = tid - pe_tid_start;
           if constexpr (is_neox) {
             constexpr int32_t half_pe_threads = pe_dim / vec_size_i / 2;
@@ -5905,7 +6139,11 @@ namespace aiter {
               const float pv = pair_val * ks[i];
               float rot = is_x_half ? __builtin_fmaf(my_val, kc[i], -pv)
                                     : __builtin_fmaf(my_val, kc[i], pv);
+#if __clang_major__ < 20
+              vrot[i] = opus::scalar_from_fp32<scalar_t>(rot);
+#else
               vrot[i] = static_cast<scalar_t>(rot);
+#endif
             }
             *reinterpret_cast<opus_vec_i*>(&k_out_rope[pe_local_tid * vec_size_i]) = vrot;
             // k_out_rope is safe to vectorise: its row stride is the kernel's own
@@ -5931,9 +6169,17 @@ namespace aiter {
               // Explicit fma: vrot feeds two stores under SWA, and a
               // rematerialised copy is free to contract the other product.
               vrot[i] =
+#if __clang_major__ < 20
+                  opus::scalar_from_fp32<scalar_t>(__builtin_fmaf(fkx, f32_cos, -(fky * f32_sin)));
+#else
                   static_cast<scalar_t>(__builtin_fmaf(fkx, f32_cos, -(fky * f32_sin)));
+#endif
               vrot[i + 1] =
+#if __clang_major__ < 20
+                  opus::scalar_from_fp32<scalar_t>(__builtin_fmaf(fky, f32_cos, fkx * f32_sin));
+#else
                   static_cast<scalar_t>(__builtin_fmaf(fky, f32_cos, fkx * f32_sin));
+#endif
             }
             *reinterpret_cast<opus_vec_i*>(&k_out_rope[pe_local_tid * vec_size_i]) = vrot;
             // k_out_rope is safe to vectorise: its row stride is the kernel's own
@@ -5984,14 +6230,24 @@ namespace aiter {
       float amax_raw = 0.0f;
       #pragma unroll
       for (int i = 0; i < vec_size_i; i++) {
-        float val = static_cast<float>(vec_q[i]);
-        sum_sq += val * val;
-        if constexpr (Q_QUANT) {
-          if (is_nope_thr) {
-            float w = HAS_Q_WEIGHT ? static_cast<float>(vec_q_weight[i]) : 1.0f;
-            amax_raw = fmaxf(amax_raw, fabsf(val * w));
+#if __clang_major__ < 20
+          float val = opus::scalar_to_fp32(vec_q[i]);
+#else
+          float val = static_cast<float>(vec_q[i]);
+#endif
+          sum_sq += val * val;
+          if constexpr(Q_QUANT)
+          {
+              if(is_nope_thr)
+              {
+#if __clang_major__ < 20
+                  float w = HAS_Q_WEIGHT ? opus::scalar_to_fp32(vec_q_weight[i]) : 1.0f;
+#else
+                  float w = HAS_Q_WEIGHT ? static_cast<float>(vec_q_weight[i]) : 1.0f;
+#endif
+                  amax_raw = fmaxf(amax_raw, fabsf(val * w));
+              }
           }
-        }
       }
       #pragma unroll
       for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
@@ -6037,8 +6293,13 @@ namespace aiter {
           opus::vector_t<float, vec_size_i> vec_f32;
           #pragma unroll
           for (int i = 0; i < vec_size_i; i++) {
-            float w = HAS_Q_WEIGHT ? static_cast<float>(vec_q_weight[i]) : 1.0f;
-            vec_f32[i] = static_cast<float>(vec_q[i]) * w * factor;
+#if __clang_major__ < 20
+              float w    = HAS_Q_WEIGHT ? opus::scalar_to_fp32(vec_q_weight[i]) : 1.0f;
+              vec_f32[i] = opus::scalar_to_fp32(vec_q[i]) * w * factor;
+#else
+              float w    = HAS_Q_WEIGHT ? static_cast<float>(vec_q_weight[i]) : 1.0f;
+              vec_f32[i] = static_cast<float>(vec_q[i]) * w * factor;
+#endif
           }
           opus_vec_q vec_out = opus::cast<query_t>(vec_f32);
           auto q_out_buf = opus::make_gmem<query_t>(q_out_head, q_oob_o * sizeof(query_t));
@@ -6056,7 +6317,12 @@ namespace aiter {
               + q_head_idx * params.q_rope_out_stride_1;
           opus_vec_i vrope;
           #pragma unroll
+#if __clang_major__ < 20
+          for(int i = 0; i < vec_size_i; i++)
+              vrope[i] = opus::scalar_from_fp32<scalar_t>(rotated[i]);
+#else
           for (int i = 0; i < vec_size_i; i++) vrope[i] = static_cast<scalar_t>(rotated[i]);
+#endif
           *reinterpret_cast<opus_vec_i*>(&q_rope_head[pe_local_tid * vec_size_i]) = vrope;
         }
         (void)q_scale_raw;
@@ -6069,13 +6335,23 @@ namespace aiter {
         } else {
           #pragma unroll
           for (int i = 0; i < vec_size_i; i++) {
-            float w = HAS_Q_WEIGHT ? static_cast<float>(vec_q_weight[i]) : 1.0f;
-            out_f[i] = static_cast<float>(vec_q[i]) * q_rms_scale * w;
+#if __clang_major__ < 20
+              float w  = HAS_Q_WEIGHT ? opus::scalar_to_fp32(vec_q_weight[i]) : 1.0f;
+              out_f[i] = opus::scalar_to_fp32(vec_q[i]) * q_rms_scale * w;
+#else
+              float w  = HAS_Q_WEIGHT ? static_cast<float>(vec_q_weight[i]) : 1.0f;
+              out_f[i] = static_cast<float>(vec_q[i]) * q_rms_scale * w;
+#endif
           }
         }
         opus_vec_i vec_out;
         #pragma unroll
+#if __clang_major__ < 20
+        for(int i = 0; i < vec_size_i; i++)
+            vec_out[i] = opus::scalar_from_fp32<scalar_t>(out_f[i]);
+#else
         for (int i = 0; i < vec_size_i; i++) vec_out[i] = static_cast<scalar_t>(out_f[i]);
+#endif
         scalar_t* q_out_head =
             reinterpret_cast<scalar_t*>(q_out) + token_qout_base + q_head_idx * params.q_out_stride_1;
         auto q_out_buf = opus::make_gmem<scalar_t>(q_out_head, q_oob_o * sizeof(scalar_t));

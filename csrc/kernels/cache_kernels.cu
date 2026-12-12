@@ -277,10 +277,17 @@ reshape_and_cache_kernel(const scalar_t* __restrict__ key,   // [num_tokens, num
         }
         else
         {
+#if __clang_major__ < 20
+            key_cache[tgt_key_idx] =
+                opus::cast<cache_t>(opus::scalar_to_fp32(tgt_key) * inverted_kscale);
+            value_cache[tgt_value_idx] =
+                opus::cast<cache_t>(opus::scalar_to_fp32(tgt_value) * inverted_vscale);
+#else
             key_cache[tgt_key_idx] = opus::cast<cache_t>(
                 static_cast<float>(tgt_key) * inverted_kscale);
             value_cache[tgt_value_idx] = opus::cast<cache_t>(
                 static_cast<float>(tgt_value) * inverted_vscale);
+#endif
         }
     }
 }
@@ -334,10 +341,17 @@ __global__ void reshape_and_cache_flash_kernel(
         }
         else
         {
+#if __clang_major__ < 20
+            key_cache[tgt_key_value_idx] =
+                opus::cast<cache_t>(opus::scalar_to_fp32(tgt_key) * inverted_kscale);
+            value_cache[tgt_key_value_idx] =
+                opus::cast<cache_t>(opus::scalar_to_fp32(tgt_value) * inverted_vscale);
+#else
             key_cache[tgt_key_value_idx] = opus::cast<cache_t>(
                 static_cast<float>(tgt_key) * inverted_kscale);
             value_cache[tgt_key_value_idx] = opus::cast<cache_t>(
                 static_cast<float>(tgt_value) * inverted_vscale);
+#endif
         }
     }
 }
@@ -418,8 +432,13 @@ __global__ void reshape_and_cache_with_per_token_quant_kernel(
         const int64_t src_v_idx = token_idx * value_stride + head_idx * head_size + current_d;
         if(current_d < head_size)
         {
+#if __clang_major__ < 20
+            k_local_dim[i_d] = opus::scalar_to_fp32(key[src_k_idx]);
+            v_local_dim[i_d] = opus::scalar_to_fp32(value[src_v_idx]);
+#else
             k_local_dim[i_d] = static_cast<float>(key[src_k_idx]);
             v_local_dim[i_d] = static_cast<float>(value[src_v_idx]);
+#endif
         }
     }
 
@@ -618,8 +637,13 @@ __global__ void reshape_and_cache_with_block_quant_kernel(
             const int64_t src_k_idx = token_idx * key_stride + head_idx * head_size + current_d;
             const int64_t src_v_idx = token_idx * value_stride + head_idx * head_size + current_d;
 
+#if __clang_major__ < 20
+            k_max_val = f_absmax_f32(k_max_val, opus::scalar_to_fp32(key[src_k_idx]));
+            v_max_val = f_absmax_f32(v_max_val, opus::scalar_to_fp32(value[src_v_idx]));
+#else
             k_max_val = f_absmax_f32(k_max_val, static_cast<float>(key[src_k_idx]));
             v_max_val = f_absmax_f32(v_max_val, static_cast<float>(value[src_v_idx]));
+#endif
         }
     }
 
@@ -729,8 +753,13 @@ __global__ void reshape_and_cache_with_block_quant_kernel(
 
             const int64_t src_k_idx = token_idx * key_stride + head_idx * head_size + current_d;
             const int64_t src_v_idx = token_idx * value_stride + head_idx * head_size + current_d;
+#if __clang_major__ < 20
+            float tmp_k = opus::scalar_to_fp32(key[src_k_idx]) * k_block_scale;
+            float tmp_v = opus::scalar_to_fp32(value[src_v_idx]) * v_block_scale;
+#else
             float tmp_k             = static_cast<float>(key[src_k_idx]) * k_block_scale;
             float tmp_v = static_cast<float>(value[src_v_idx]) * v_block_scale;
+#endif
 
             const int x_idx    = current_d / x;
             const int x_offset = current_d % x;
@@ -869,8 +898,13 @@ __global__ void reshape_and_cache_with_block_quant_kernel_for_asmpa(
             const int64_t src_k_idx = token_idx * key_stride + head_idx * head_size + current_d;
             const int64_t src_v_idx = token_idx * value_stride + head_idx * head_size + current_d;
 
+#if __clang_major__ < 20
+            k_max_val = f_absmax_f32(k_max_val, opus::scalar_to_fp32(key[src_k_idx]));
+            v_max_val = f_absmax_f32(v_max_val, opus::scalar_to_fp32(value[src_v_idx]));
+#else
             k_max_val = f_absmax_f32(k_max_val, static_cast<float>(key[src_k_idx]));
             v_max_val = f_absmax_f32(v_max_val, static_cast<float>(value[src_v_idx]));
+#endif
         }
     }
 
@@ -990,8 +1024,13 @@ __global__ void reshape_and_cache_with_block_quant_kernel_for_asmpa(
 
             const int64_t src_k_idx = token_idx * key_stride + head_idx * head_size + current_d;
             const int64_t src_v_idx = token_idx * value_stride + head_idx * head_size + current_d;
+#if __clang_major__ < 20
+            float tmp_k = opus::scalar_to_fp32(key[src_k_idx]) * k_block_scale;
+            float tmp_v = opus::scalar_to_fp32(value[src_v_idx]) * v_block_scale;
+#else
             float tmp_k             = static_cast<float>(key[src_k_idx]) * k_block_scale;
             float tmp_v = static_cast<float>(value[src_v_idx]) * v_block_scale;
+#endif
 
             const int x_idx    = current_d / x;
             const int x_offset = current_d % x;
@@ -1066,8 +1105,13 @@ __global__ void concat_and_cache_mla_kernel(
             }
             else
             {
+#if __clang_major__ < 20
+                dst[dst_idx] =
+                    opus::cast<cache_t>(opus::scalar_to_fp32(src[src_idx]) * inverted_kscale);
+#else
                 dst[dst_idx] = opus::cast<cache_t>(
                     static_cast<float>(src[src_idx]) * inverted_kscale);
+#endif
             }
         }
     };
@@ -1238,7 +1282,11 @@ __global__ void concat_and_cache_mla_seg_kernel(
             else
             {
                 kv_cache[dst_base + i] =
+#if __clang_major__ < 20
+                    opus::cast<cache_t>(opus::scalar_to_fp32(v) * inverted_kscale);
+#else
                     opus::cast<cache_t>(static_cast<float>(v) * inverted_kscale);
+#endif
             }
         }
     };
@@ -1453,15 +1501,24 @@ __global__ void indexer_k_quant_and_cache_kernel(
             asm volatile("v_max3_f32 %0, %1, %2, %3\n"
                          : "=v"(amax)
                          : "v"(amax),
+#if __clang_major__ < 20
+                           "v"(fabsf(opus::scalar_to_fp32(k_val[i]))),
+                           "v"(fabsf(opus::scalar_to_fp32(k_val[i + 1]))));
+#else
                            "v"(fabsf(static_cast<float>(k_val[i]))),
                            "v"(fabsf(static_cast<float>(k_val[i + 1]))));
+#endif
         }
     }
     else
     {
         for(int i = 0; i < VEC_SIZE; i++)
         {
+#if __clang_major__ < 20
+            amax = fmaxf(amax, fabsf(opus::scalar_to_fp32(k_val[i])));
+#else
             amax = fmaxf(amax, fabsf(static_cast<float>(k_val[i])));
+#endif
         }
     }
 
@@ -1792,7 +1849,11 @@ __global__ void indexer_qk_rope_quant_and_cache_kernel(
 #pragma unroll
         for(int j = 0; j < VEC; ++j)
         {
+#if __clang_major__ < 20
+            q_val[j] = opus::scalar_to_fp32(qv.v[j]);
+#else
             q_val[j] = static_cast<float>(qv.v[j]);
+#endif
         }
 
         if constexpr(ROPE_DIM > 0)
@@ -1833,12 +1894,24 @@ __global__ void indexer_qk_rope_quant_and_cache_kernel(
                     const int dim     = dim0 + j;
                     const bool lead   = is_neox ? (dim < HALF) : (dim % 2 == 0);
                     const int cos_idx = is_neox ? (dim < HALF ? dim : dim - HALF) : dim / 2;
+#if __clang_major__ < 20
+                    const float cos_v = opus::scalar_to_fp32(cos_ptr[cos_idx]);
+#else
                     const float cos_v = static_cast<float>(cos_ptr[cos_idx]);
+#endif
+#if __clang_major__ < 20
+                    const float sin_v = opus::scalar_to_fp32(sin_ptr[cos_idx]);
+#else
                     const float sin_v = static_cast<float>(sin_ptr[cos_idx]);
+#endif
                     q_val[j] = lead ? (q_val[j] * cos_v - pair[j] * sin_v)
                                     : (q_val[j] * cos_v + pair[j] * sin_v);
                     // Match the separate RoPE path, which materializes q_pe before FP8 quant.
+#if __clang_major__ < 20
+                    q_val[j] = opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(q_val[j]));
+#else
                     q_val[j] = static_cast<float>(static_cast<scalar_t>(q_val[j]));
+#endif
                 }
             }
         }
@@ -1906,7 +1979,11 @@ __global__ void indexer_qk_rope_quant_and_cache_kernel(
             }
             if(vec_id == 0)
             {
+#if __clang_major__ < 20
+                const float w = opus::scalar_to_fp32(
+#else
                 const float w = static_cast<float>(
+#endif
                     weights[token_idx * weights_stride_t + head_idx * weights_stride_h]);
                 weights_out[token_idx * weights_out_stride_t +
                             head_idx * weights_out_stride_h] =
@@ -1926,7 +2003,11 @@ __global__ void indexer_qk_rope_quant_and_cache_kernel(
 #pragma unroll
     for(int e = 0; e < ELEMS; ++e)
     {
+#if __clang_major__ < 20
+        x[e] = opus::scalar_to_fp32(k_row[(lane + e * THREADS) * k_stride_d]);
+#else
         x[e] = static_cast<float>(k_row[(lane + e * THREADS) * k_stride_d]);
+#endif
     }
     auto sum_func = [](float a, float b) { return a + b; };
     float k_val[ELEMS];
@@ -1956,14 +2037,28 @@ __global__ void indexer_qk_rope_quant_and_cache_kernel(
             {
                 // The no-RoPE DSA path materializes BF16 LN parameters and
                 // separate multiply/add operations before the BF16 output.
+#if __clang_major__ < 20
+                const float gamma =
+                    opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(norm_weight[dim]));
+#else
                 const float gamma = static_cast<float>(static_cast<scalar_t>(norm_weight[dim]));
+#endif
+#if __clang_major__ < 20
+                const float beta =
+                    opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(norm_bias[dim]));
+#else
                 const float beta = static_cast<float>(static_cast<scalar_t>(norm_bias[dim]));
+#endif
                 const float scaled = __fmul_rn(__fmul_rn(centered[e], inv_std), gamma);
                 k_val[e] = __fadd_rn(scaled, beta);
             }
             else
                 k_val[e] = centered[e] * inv_std * norm_weight[dim] + norm_bias[dim];
+#if __clang_major__ < 20
+            k_val[e] = opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(k_val[e]));
+#else
             k_val[e]      = static_cast<float>(static_cast<scalar_t>(k_val[e]));
+#endif
         }
     }
     if constexpr(ROPE_DIM > 0)
@@ -2010,11 +2105,23 @@ __global__ void indexer_qk_rope_quant_and_cache_kernel(
             {
                 const bool lead   = is_neox ? (dim < K_HALF) : (dim % 2 == 0);
                 const int cos_idx = is_neox ? (dim < K_HALF ? dim : dim - K_HALF) : dim / 2;
+#if __clang_major__ < 20
+                const float cos_v = opus::scalar_to_fp32(cos_ptr[cos_idx]);
+#else
                 const float cos_v = static_cast<float>(cos_ptr[cos_idx]);
+#endif
+#if __clang_major__ < 20
+                const float sin_v = opus::scalar_to_fp32(sin_ptr[cos_idx]);
+#else
                 const float sin_v = static_cast<float>(sin_ptr[cos_idx]);
+#endif
                 k_val[e] = lead ? (k_val[e] * cos_v - k_pair[e] * sin_v)
                                 : (k_val[e] * cos_v + k_pair[e] * sin_v);
+#if __clang_major__ < 20
+                k_val[e] = opus::scalar_to_fp32(opus::scalar_from_fp32<scalar_t>(k_val[e]));
+#else
                 k_val[e] = static_cast<float>(static_cast<scalar_t>(k_val[e]));
+#endif
             }
         }
     }
@@ -2227,10 +2334,17 @@ template <typename scalar_t, typename cache_t, bool IS_NEOX>
     const scalar_t x = arr_in[x_index];
     const scalar_t y = arr_in[y_index];
 
+#if __clang_major__ < 20
+    float f32_x   = opus::scalar_to_fp32(x);
+    float f32_y   = opus::scalar_to_fp32(y);
+    float f32_cos = opus::scalar_to_fp32(cos);
+    float f32_sin = opus::scalar_to_fp32(sin);
+#else
     float f32_x = static_cast<float>(x);
     float f32_y = static_cast<float>(y);
     float f32_cos = static_cast<float>(cos);
     float f32_sin = static_cast<float>(sin);
+#endif
     if constexpr (std::is_same_v<cache_t, opus::fp8_t>) {
         arr_out[x_index] = opus::cast<cache_t>(
                 (f32_x * f32_cos - f32_y * f32_sin) * inv_scale);
@@ -2412,8 +2526,13 @@ inline __device__ void fuse_qk_rope_concat_and_cache_mla_per_head_kernel_impl(
     opus_vec_q vec_converted = aiter::scaled_cast<query_t>(vec_cur, inv_qscale);
     buffer_o.template store<vec_size_o, opus_vec_q>(vec_converted, vec_idx * vec_size_o);
   }
+#if __clang_major__ < 20
+  float fp32_cos = opus::scalar_to_fp32(cos);
+  float fp32_sin = opus::scalar_to_fp32(sin);
+#else
   float fp32_cos = static_cast<float>(cos);
   float fp32_sin = static_cast<float>(sin);
+#endif
   if (head_idx == 0 && slot_idx >= 0) {
     auto const* ptr_i               = reinterpret_cast<scalar_t const*>(kv_c + token_idx * kv_c_stride);
 
@@ -2447,8 +2566,13 @@ inline __device__ void fuse_qk_rope_concat_and_cache_mla_per_head_kernel_impl(
         kv_buffer_o.template store<vec_size_o, opus_vec_o>(vec_converted, vec_idx * vec_size_o);
     }
 
+#if __clang_major__ < 20
+    float fp32_k_x = opus::scalar_to_fp32(k_x);
+    float fp32_k_y = opus::scalar_to_fp32(k_y);
+#else
     float fp32_k_x = static_cast<float>(k_x);
     float fp32_k_y = static_cast<float>(k_y);
+#endif
 
     if (threadIdx.x < 32)
     {
@@ -2461,8 +2585,17 @@ inline __device__ void fuse_qk_rope_concat_and_cache_mla_per_head_kernel_impl(
           kv_cache_rot[y_index] = opus::cast<opus::fp8_t>(
                (fp32_k_y * fp32_cos + fp32_k_x * fp32_sin) * inv_kscale);
         } else {
-          kv_cache_rot[x_index] = static_cast<cache_t>((fp32_k_x * fp32_cos - fp32_k_y * fp32_sin));
-          kv_cache_rot[y_index] = static_cast<cache_t>((fp32_k_y * fp32_cos + fp32_k_x * fp32_sin));
+#if __clang_major__ < 20
+            kv_cache_rot[x_index] =
+                opus::scalar_from_fp32<cache_t>((fp32_k_x * fp32_cos - fp32_k_y * fp32_sin));
+            kv_cache_rot[y_index] =
+                opus::scalar_from_fp32<cache_t>((fp32_k_y * fp32_cos + fp32_k_x * fp32_sin));
+#else
+            kv_cache_rot[x_index] =
+                static_cast<cache_t>((fp32_k_x * fp32_cos - fp32_k_y * fp32_sin));
+            kv_cache_rot[y_index] =
+                static_cast<cache_t>((fp32_k_y * fp32_cos + fp32_k_x * fp32_sin));
+#endif
         }
     }
   }
@@ -2470,14 +2603,24 @@ inline __device__ void fuse_qk_rope_concat_and_cache_mla_per_head_kernel_impl(
   {
     const int64_t token_head = token_idx * q_out_stride_0 + head_idx * q_out_stride_1;
     query_t * q_out_rot = q_out + token_head;
+#if __clang_major__ < 20
+    float f32_x = opus::scalar_to_fp32(x);
+    float f32_y = opus::scalar_to_fp32(y);
+#else
     float f32_x = static_cast<float>(x);
     float f32_y = static_cast<float>(y);
+#endif
     if constexpr (std::is_same_v<query_t, opus::fp8_t>) {
         q_out_rot[x_index] = opus::cast<opus::fp8_t>((f32_x * fp32_cos - f32_y * fp32_sin) * inv_qscale);
         q_out_rot[y_index] = opus::cast<opus::fp8_t>((f32_y * fp32_cos + f32_x * fp32_sin) * inv_qscale);
     } else {
+#if __clang_major__ < 20
+        q_out_rot[x_index] = opus::scalar_from_fp32<query_t>((f32_x * fp32_cos - f32_y * fp32_sin));
+        q_out_rot[y_index] = opus::scalar_from_fp32<query_t>((f32_y * fp32_cos + f32_x * fp32_sin));
+#else
         q_out_rot[x_index] = static_cast<query_t>((f32_x * fp32_cos - f32_y * fp32_sin));
         q_out_rot[y_index] = static_cast<query_t>((f32_y * fp32_cos + f32_x * fp32_sin));
+#endif
     }
   }
 
@@ -2846,7 +2989,11 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
             if constexpr(std::is_same_v<o_t, opus::fp8_t>)
                 return opus::cast<o_t>(r * s);
             else
+#if __clang_major__ < 20
+                return opus::scalar_from_fp32<o_t>(r);
+#else
                 return static_cast<o_t>(r);
+#endif
         };
         const int d0 = chunk * VEC;
         o_vec_t vout;
@@ -2854,7 +3001,11 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
         {
 #pragma unroll
             for(int i = 0; i < VEC; ++i)
+#if __clang_major__ < 20
+                vout[i] = cvt(opus::scalar_to_fp32(o.x[i]), inv_scale);
+#else
                 vout[i] = cvt(static_cast<float>(o.x[i]), inv_scale);
+#endif
         }
         else if constexpr(IS_NEOX)
         {
@@ -2883,10 +3034,17 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
 #pragma unroll
             for(int i = 0; i < VEC; ++i)
             {
+#if __clang_major__ < 20
+                const float xv = opus::scalar_to_fp32(o.x[i]);
+                const float yv = opus::scalar_to_fp32(y[i]);
+                const float cv = opus::scalar_to_fp32(o.c[i]);
+                const float sv = opus::scalar_to_fp32(o.s[i]);
+#else
                 const float xv = static_cast<float>(o.x[i]);
                 const float yv = static_cast<float>(y[i]);
                 const float cv = static_cast<float>(o.c[i]);
                 const float sv = static_cast<float>(o.s[i]);
+#endif
                 const float r  = low ? (xv * cv - yv * sv) : (xv * cv + yv * sv);
                 vout[i]        = cvt(r, inv_scale);
             }
@@ -2896,10 +3054,17 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
 #pragma unroll
             for(int k = 0; k < VEC / 2; ++k)
             {
+#if __clang_major__ < 20
+                const float a  = opus::scalar_to_fp32(o.x[2 * k]);
+                const float b  = opus::scalar_to_fp32(o.x[2 * k + 1]);
+                const float cv = opus::scalar_to_fp32(o.c[k]);
+                const float sv = opus::scalar_to_fp32(o.s[k]);
+#else
                 const float a  = static_cast<float>(o.x[2 * k]);
                 const float b  = static_cast<float>(o.x[2 * k + 1]);
                 const float cv = static_cast<float>(o.c[k]);
                 const float sv = static_cast<float>(o.s[k]);
+#endif
                 vout[2 * k]     = cvt(a * cv - b * sv, inv_scale);
                 vout[2 * k + 1] = cvt(b * cv + a * sv, inv_scale);
             }
@@ -3490,18 +3655,32 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           vec_cur = vec_nxt;
           const int64_t token_head = token_idx * q_out_stride_0 + r_head_idx * q_out_stride_1;
           query_t* q_out_rope = q_out + token_head;
+#if __clang_major__ < 20
+          float f32_x   = opus::scalar_to_fp32(x);
+          float f32_y   = opus::scalar_to_fp32(y);
+          float f32_cos = opus::scalar_to_fp32(cos);
+          float f32_sin = opus::scalar_to_fp32(sin);
+#else
           float f32_x = static_cast<float>(x);
           float f32_y = static_cast<float>(y);
           float f32_cos = static_cast<float>(cos);
           float f32_sin = static_cast<float>(sin);
+#endif
           if constexpr (std::is_same_v<query_t, opus::fp8_t>) {
               q_out_rope[x_index] = opus::cast<opus::fp8_t>(
                       (f32_x * f32_cos - f32_y * f32_sin) * inverted_qscale);
               q_out_rope[y_index] = opus::cast<opus::fp8_t>(
                       (f32_y * f32_cos + f32_x * f32_sin) * inverted_qscale);
           } else {
+#if __clang_major__ < 20
+              q_out_rope[x_index] =
+                  opus::scalar_from_fp32<query_t>(f32_x * f32_cos - f32_y * f32_sin);
+              q_out_rope[y_index] =
+                  opus::scalar_from_fp32<query_t>(f32_y * f32_cos + f32_x * f32_sin);
+#else
               q_out_rope[x_index] = static_cast<query_t>(f32_x * f32_cos - f32_y * f32_sin);
               q_out_rope[y_index] = static_cast<query_t>(f32_y * f32_cos + f32_x * f32_sin);
+#endif
           }
       }
 
@@ -3820,21 +3999,37 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           if constexpr (is_neox) {
             x_idx = rot_off;
             y_idx = embed_dim + rot_off;
+#if __clang_major__ < 20
+            f32_cos = opus::scalar_to_fp32(*(cos_ptr + x_idx));
+            f32_sin = opus::scalar_to_fp32(*(sin_ptr + x_idx));
+#else
             f32_cos = static_cast<float>(*(cos_ptr + x_idx));
             f32_sin = static_cast<float>(*(sin_ptr + x_idx));
+#endif
           } else {
             x_idx = rot_off << 1;  // *2
             y_idx = x_idx + 1;
+#if __clang_major__ < 20
+            f32_cos = opus::scalar_to_fp32(*(cos_ptr + (x_idx >> 1)));
+            f32_sin = opus::scalar_to_fp32(*(sin_ptr + (x_idx >> 1)));
+#else
             f32_cos = static_cast<float>(*(cos_ptr + (x_idx >> 1)));
             f32_sin = static_cast<float>(*(sin_ptr + (x_idx >> 1)));
+#endif
           }
           
           // K RoPE: load, compute, store
           const scalar_t* k_in = k_pe + token_k_base + rope_head * k_pe_stride_1;
           cache_t* k_out = kv_cache + kv_cache_offset + rope_head * kv_cache_stride_h;
-          
+#if __clang_major__ < 20
+
+          float kx = opus::scalar_to_fp32(k_in[x_idx]);
+          float ky = opus::scalar_to_fp32(k_in[y_idx]);
+#else
+
           float kx = static_cast<float>(k_in[x_idx]);
           float ky = static_cast<float>(k_in[y_idx]);
+#endif
           float k_rot_x = kx * f32_cos - ky * f32_sin;
           float k_rot_y = ky * f32_cos + kx * f32_sin;
           
@@ -3842,16 +4037,27 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
             k_out[x_idx] = opus::cast<opus::fp8_t>(k_rot_x * inverted_kscale);
             k_out[y_idx] = opus::cast<opus::fp8_t>(k_rot_y * inverted_kscale);
           } else {
-            k_out[x_idx] = static_cast<cache_t>(k_rot_x);
-            k_out[y_idx] = static_cast<cache_t>(k_rot_y);
+#if __clang_major__ < 20
+              k_out[x_idx] = opus::scalar_from_fp32<cache_t>(k_rot_x);
+              k_out[y_idx] = opus::scalar_from_fp32<cache_t>(k_rot_y);
+#else
+              k_out[x_idx] = static_cast<cache_t>(k_rot_x);
+              k_out[y_idx] = static_cast<cache_t>(k_rot_y);
+#endif
           }
           
           // Q RoPE: load, compute, store (same head index in this range)
           const scalar_t* q_in = q_pe + token_q_base + rope_head * q_pe_stride_1;
           query_t* q_out_ptr = q_out + token_q_out_base + rope_head * q_out_stride_1;
-          
+#if __clang_major__ < 20
+
+          float qx = opus::scalar_to_fp32(q_in[x_idx]);
+          float qy = opus::scalar_to_fp32(q_in[y_idx]);
+#else
+
           float qx = static_cast<float>(q_in[x_idx]);
           float qy = static_cast<float>(q_in[y_idx]);
+#endif
           float q_rot_x = qx * f32_cos - qy * f32_sin;
           float q_rot_y = qy * f32_cos + qx * f32_sin;
           
@@ -3859,8 +4065,13 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
             q_out_ptr[x_idx] = opus::cast<opus::fp8_t>(q_rot_x * inverted_qscale);
             q_out_ptr[y_idx] = opus::cast<opus::fp8_t>(q_rot_y * inverted_qscale);
           } else {
-            q_out_ptr[x_idx] = static_cast<query_t>(q_rot_x);
-            q_out_ptr[y_idx] = static_cast<query_t>(q_rot_y);
+#if __clang_major__ < 20
+              q_out_ptr[x_idx] = opus::scalar_from_fp32<query_t>(q_rot_x);
+              q_out_ptr[y_idx] = opus::scalar_from_fp32<query_t>(q_rot_y);
+#else
+              q_out_ptr[x_idx] = static_cast<query_t>(q_rot_x);
+              q_out_ptr[y_idx] = static_cast<query_t>(q_rot_y);
+#endif
           }
       }
       
@@ -3876,28 +4087,50 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           if constexpr (is_neox) {
             x_idx = rot_off;
             y_idx = embed_dim + rot_off;
+#if __clang_major__ < 20
+            f32_cos = opus::scalar_to_fp32(*(cos_ptr + x_idx));
+            f32_sin = opus::scalar_to_fp32(*(sin_ptr + x_idx));
+#else
             f32_cos = static_cast<float>(*(cos_ptr + x_idx));
             f32_sin = static_cast<float>(*(sin_ptr + x_idx));
+#endif
           } else {
             x_idx = rot_off << 1;
             y_idx = x_idx + 1;
+#if __clang_major__ < 20
+            f32_cos = opus::scalar_to_fp32(*(cos_ptr + (x_idx >> 1)));
+            f32_sin = opus::scalar_to_fp32(*(sin_ptr + (x_idx >> 1)));
+#else
             f32_cos = static_cast<float>(*(cos_ptr + (x_idx >> 1)));
             f32_sin = static_cast<float>(*(sin_ptr + (x_idx >> 1)));
+#endif
           }
           
           // Q RoPE: load, compute, store
           const scalar_t* q_in = q_pe + token_q_base + rope_head * q_pe_stride_1;
           query_t* q_out_ptr = q_out + token_q_out_base + rope_head * q_out_stride_1;
-          
+#if __clang_major__ < 20
+
+          float qx = opus::scalar_to_fp32(q_in[x_idx]);
+          float qy = opus::scalar_to_fp32(q_in[y_idx]);
+
+#else
+
           float qx = static_cast<float>(q_in[x_idx]);
           float qy = static_cast<float>(q_in[y_idx]);
-          
+
+#endif
           if constexpr (std::is_same_v<query_t, opus::fp8_t>) {
             q_out_ptr[x_idx] = opus::cast<opus::fp8_t>((qx * f32_cos - qy * f32_sin) * inverted_qscale);
             q_out_ptr[y_idx] = opus::cast<opus::fp8_t>((qy * f32_cos + qx * f32_sin) * inverted_qscale);
           } else {
-            q_out_ptr[x_idx] = static_cast<query_t>(qx * f32_cos - qy * f32_sin);
-            q_out_ptr[y_idx] = static_cast<query_t>(qy * f32_cos + qx * f32_sin);
+#if __clang_major__ < 20
+              q_out_ptr[x_idx] = opus::scalar_from_fp32<query_t>(qx * f32_cos - qy * f32_sin);
+              q_out_ptr[y_idx] = opus::scalar_from_fp32<query_t>(qy * f32_cos + qx * f32_sin);
+#else
+              q_out_ptr[x_idx] = static_cast<query_t>(qx * f32_cos - qy * f32_sin);
+              q_out_ptr[y_idx] = static_cast<query_t>(qy * f32_cos + qx * f32_sin);
+#endif
           }
       }
     }
@@ -4127,21 +4360,37 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           if constexpr (is_neox) {
             x_idx = rot_off;
             y_idx = embed_dim + rot_off;
+#if __clang_major__ < 20
+            f32_cos = opus::scalar_to_fp32(*(cos_ptr + x_idx));
+            f32_sin = opus::scalar_to_fp32(*(sin_ptr + x_idx));
+#else
             f32_cos = static_cast<float>(*(cos_ptr + x_idx));
             f32_sin = static_cast<float>(*(sin_ptr + x_idx));
+#endif
           } else {
             x_idx = rot_off << 1;
             y_idx = x_idx + 1;
+#if __clang_major__ < 20
+            f32_cos = opus::scalar_to_fp32(*(cos_ptr + (x_idx >> 1)));
+            f32_sin = opus::scalar_to_fp32(*(sin_ptr + (x_idx >> 1)));
+#else
             f32_cos = static_cast<float>(*(cos_ptr + (x_idx >> 1)));
             f32_sin = static_cast<float>(*(sin_ptr + (x_idx >> 1)));
+#endif
           }
           
           // K RoPE
           const scalar_t* k_in = k_pe + token_k_base + rope_head * k_pe_stride_1;
           cache_t* k_out = kv_cache + kv_cache_offset + rope_head * kv_cache_stride_h;
-          
+#if __clang_major__ < 20
+
+          float kx = opus::scalar_to_fp32(k_in[x_idx]);
+          float ky = opus::scalar_to_fp32(k_in[y_idx]);
+#else
+
           float kx = static_cast<float>(k_in[x_idx]);
           float ky = static_cast<float>(k_in[y_idx]);
+#endif
           float k_rot_x = kx * f32_cos - ky * f32_sin;
           float k_rot_y = ky * f32_cos + kx * f32_sin;
           
@@ -4149,16 +4398,27 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
             k_out[x_idx] = opus::cast<opus::fp8_t>(k_rot_x * inverted_kscale);
             k_out[y_idx] = opus::cast<opus::fp8_t>(k_rot_y * inverted_kscale);
           } else {
-            k_out[x_idx] = static_cast<cache_t>(k_rot_x);
-            k_out[y_idx] = static_cast<cache_t>(k_rot_y);
+#if __clang_major__ < 20
+              k_out[x_idx] = opus::scalar_from_fp32<cache_t>(k_rot_x);
+              k_out[y_idx] = opus::scalar_from_fp32<cache_t>(k_rot_y);
+#else
+              k_out[x_idx] = static_cast<cache_t>(k_rot_x);
+              k_out[y_idx] = static_cast<cache_t>(k_rot_y);
+#endif
           }
           
           // Q RoPE
           const scalar_t* q_in = q_pe + token_q_base + rope_head * q_pe_stride_1;
           query_t* q_out_ptr = q_out + token_q_out_base + rope_head * q_out_stride_1;
-          
+#if __clang_major__ < 20
+
+          float qx = opus::scalar_to_fp32(q_in[x_idx]);
+          float qy = opus::scalar_to_fp32(q_in[y_idx]);
+#else
+
           float qx = static_cast<float>(q_in[x_idx]);
           float qy = static_cast<float>(q_in[y_idx]);
+#endif
           float q_rot_x = qx * f32_cos - qy * f32_sin;
           float q_rot_y = qy * f32_cos + qx * f32_sin;
           
@@ -4166,8 +4426,13 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
             q_out_ptr[x_idx] = opus::cast<opus::fp8_t>(q_rot_x * inverted_qscale);
             q_out_ptr[y_idx] = opus::cast<opus::fp8_t>(q_rot_y * inverted_qscale);
           } else {
-            q_out_ptr[x_idx] = static_cast<query_t>(q_rot_x);
-            q_out_ptr[y_idx] = static_cast<query_t>(q_rot_y);
+#if __clang_major__ < 20
+              q_out_ptr[x_idx] = opus::scalar_from_fp32<query_t>(q_rot_x);
+              q_out_ptr[y_idx] = opus::scalar_from_fp32<query_t>(q_rot_y);
+#else
+              q_out_ptr[x_idx] = static_cast<query_t>(q_rot_x);
+              q_out_ptr[y_idx] = static_cast<query_t>(q_rot_y);
+#endif
           }
       }
       
@@ -4183,28 +4448,50 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           if constexpr (is_neox) {
             x_idx = rot_off;
             y_idx = embed_dim + rot_off;
+#if __clang_major__ < 20
+            f32_cos = opus::scalar_to_fp32(*(cos_ptr + x_idx));
+            f32_sin = opus::scalar_to_fp32(*(sin_ptr + x_idx));
+#else
             f32_cos = static_cast<float>(*(cos_ptr + x_idx));
             f32_sin = static_cast<float>(*(sin_ptr + x_idx));
+#endif
           } else {
             x_idx = rot_off << 1;
             y_idx = x_idx + 1;
+#if __clang_major__ < 20
+            f32_cos = opus::scalar_to_fp32(*(cos_ptr + (x_idx >> 1)));
+            f32_sin = opus::scalar_to_fp32(*(sin_ptr + (x_idx >> 1)));
+#else
             f32_cos = static_cast<float>(*(cos_ptr + (x_idx >> 1)));
             f32_sin = static_cast<float>(*(sin_ptr + (x_idx >> 1)));
+#endif
           }
           
           // Q RoPE
           const scalar_t* q_in = q_pe + token_q_base + rope_head * q_pe_stride_1;
           query_t* q_out_ptr = q_out + token_q_out_base + rope_head * q_out_stride_1;
-          
+#if __clang_major__ < 20
+
+          float qx = opus::scalar_to_fp32(q_in[x_idx]);
+          float qy = opus::scalar_to_fp32(q_in[y_idx]);
+
+#else
+
           float qx = static_cast<float>(q_in[x_idx]);
           float qy = static_cast<float>(q_in[y_idx]);
-          
+
+#endif
           if constexpr (std::is_same_v<query_t, opus::fp8_t>) {
             q_out_ptr[x_idx] = opus::cast<opus::fp8_t>((qx * f32_cos - qy * f32_sin) * inverted_qscale);
             q_out_ptr[y_idx] = opus::cast<opus::fp8_t>((qy * f32_cos + qx * f32_sin) * inverted_qscale);
           } else {
-            q_out_ptr[x_idx] = static_cast<query_t>(qx * f32_cos - qy * f32_sin);
-            q_out_ptr[y_idx] = static_cast<query_t>(qy * f32_cos + qx * f32_sin);
+#if __clang_major__ < 20
+              q_out_ptr[x_idx] = opus::scalar_from_fp32<query_t>(qx * f32_cos - qy * f32_sin);
+              q_out_ptr[y_idx] = opus::scalar_from_fp32<query_t>(qy * f32_cos + qx * f32_sin);
+#else
+              q_out_ptr[x_idx] = static_cast<query_t>(qx * f32_cos - qy * f32_sin);
+              q_out_ptr[y_idx] = static_cast<query_t>(qy * f32_cos + qx * f32_sin);
+#endif
           }
       }
     }
