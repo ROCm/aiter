@@ -5,7 +5,10 @@
 
 import torch
 
+from aiter.ops.flydsl.mega_moe_native_stream import CompactMega
+
 from .arena import SymmetricArena, _ArenaLayout
+from .megakernel.config import compact_reason, compact_regions
 from .mori_caps import _mori_capabilities, _MoriCapabilities
 from .recipe import MegaMoEConfig, MegaMoERecipe, _stage_classes
 from .stages.base import (
@@ -31,7 +34,9 @@ def _arena_layout(config: MegaMoEConfig, caps) -> _ArenaLayout:
     ``required_vmm_bytes`` reports."""
     dispatch, combine = _stage_classes(config.recipe)
     return _ArenaLayout.merge(
-        dispatch.regions(config, caps), combine.regions(config, caps)
+        dispatch.regions(config, caps),
+        combine.regions(config, caps),
+        compact_regions(config),
     )
 
 
@@ -64,10 +69,13 @@ class _EpDispatcher:
             )
         self.layout = _arena_layout(config, caps)
         self.res = _EpResources(SymmetricArena(communicator, self.layout))
+        self.compact = None
         try:
             self.res.allocate(config, self.device)
             self._dispatch.build(self.res)
             self._combine.build(self.res)
+            if compact_reason(config) is None:
+                self.compact = CompactMega(config, self.res, self.device)
         except BaseException:
             self.close()
             raise
@@ -128,6 +136,19 @@ class _EpDispatcher:
     def prefetch(self, topk_ids, recv_token_bound=None) -> None:
         self._dispatch.prefetch(topk_ids, recv_token_bound)
 
+    def megakernel_for(self, recv_token_bound):
+        """The native kernel for this bound, or None for staged execution."""
+        if self.compact is not None and self.compact.serves(recv_token_bound):
+            return self.compact
+        return None
+
+    def drop_pending_plan(self) -> None:
+        """Retire a compact plan started for a step another path runs: nothing
+        reads it, and the next staged step plans its own routing. The plan ran
+        in stream order, so that step's plan may reuse its slot."""
+        if getattr(self._dispatch, "_plan_pending", False):
+            self._dispatch._plan_pending = False
+
     def warmup(self, recv_token_bound=None, token_count=None) -> None:
         self._dispatch.warmup(recv_token_bound, token_count)
 
@@ -142,4 +163,5 @@ class _EpDispatcher:
         finally:
             # The plans hold the window and their kernels dereference it, so
             # they go before the arena does.
+            self.compact = None
             _close_all((self._combine, self._dispatch, self.res))
