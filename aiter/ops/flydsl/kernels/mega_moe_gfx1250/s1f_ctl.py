@@ -226,6 +226,60 @@ def _wire_row(config) -> int:
     return _align_up(config.dispatch_token_nbytes + config.dispatch_scale_nbytes, 128)
 
 
+def iod_placement_reason() -> str | None:
+    """Why the stage-1 kernel and the megakernels cannot read this run's MoE
+    weights, or None.
+
+    IOD placement (``AITER_MOE_LOC``, aiter.ops.flydsl.iod_locality) re-lays
+    the weights at load time in a layout only the grouped GEMM reads. The env
+    decides, not whether a rank's weights were placed: a placement can fail on
+    one rank only, and every rank has to take the same path.
+    """
+    try:
+        from aiter.ops.flydsl import iod_locality
+    except ImportError:
+        return None
+    if not iod_locality.mode():
+        return None
+    why = "AITER_MOE_LOC lays the MoE weights out for the grouped GEMM only"
+    global _iod_warned
+    if not _iod_warned:
+        _iod_warned = True
+        _log.warning("MegaMoE: what cannot read placed weights stays off: %s", why)
+    return why
+
+
+_iod_warned = False
+#: aiter.ops.flydsl.iod_locality.lookup, False without that module, None
+#: before the first look. Resolved once: a failed import is not cached by
+#: Python, and _w1_placement runs on every stage-1 launch.
+_iod_lookup_fn = None
+
+
+def _iod_lookup():
+    global _iod_lookup_fn
+    if _iod_lookup_fn is None:
+        try:
+            from aiter.ops.flydsl.iod_locality import lookup
+        except ImportError:
+            lookup = False
+        _iod_lookup_fn = lookup
+    return _iod_lookup_fn
+
+
+def _s1f_reads_placed() -> bool:
+    """Whether the stage-1 GEMM1 reads an IOD-placed W1: its 256 x 256 n/k
+    tiles serve the placed layout when the builder reads placed weights."""
+    from aiter.ops.flydsl import iod_locality
+
+    from .s1f_stage1 import BUILDER_LOC
+
+    return bool(
+        BUILDER_LOC
+        and iod_locality.placed_ratio(iod_locality.W13_TILE, _S1F_TILE_N, _S1F_TILE_K)
+    )
+
+
 def blocking_reasons(config) -> list:
     """Why this compact config cannot build the stage-1 kernel.
 
@@ -234,6 +288,9 @@ def blocking_reasons(config) -> list:
     what the instance allocates) and by ``_Stage1Fusion.arm``.
     """
     reasons = []
+    iod = iod_placement_reason()
+    if iod and not _s1f_reads_placed():
+        reasons.append(iod)
     if config.dispatch_wire != "fp4":
         reasons.append(f"needs the fp4 dispatch wire, got {config.dispatch_wire}")
     if config.world_size > 16:
@@ -294,7 +351,7 @@ class _Stage1Fusion:
         self.cu = 0
         self.tiles: set[int] = set()
         self.tile_cap = 0
-        # (align_m, quant_wmma_rep, tdm_b_th) of every step bound that runs the kernel.
+        # (align_m, quant_wmma_rep, tdm_b_th) for each fused step bound.
         self.launch_keys: set = set()
         self.step = None
         self.wire = None
@@ -554,6 +611,9 @@ class _Stage1Fusion:
         quant_wmma_rep,
         block_runs,
         tdm_b_th,
+        placed=(0, 1),
+        shared_up=(),
+        shared_swiglu_limit=0.0,
     ):
         from .s1f_stage1 import make_s1f_stage1
 
@@ -565,6 +625,9 @@ class _Stage1Fusion:
             quant_wmma_rep,
             block_runs,
             tdm_b_th,
+            placed,
+            shared_up,
+            shared_swiglu_limit,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -600,6 +663,10 @@ class _Stage1Fusion:
                 tdm_b_th=tdm_b_th,
                 m_warp=m_warp,
                 n_warp=n_warp,
+                b_placed=placed[0],
+                loc_group=placed[1],
+                shared_up=shared_up,
+                shared_swiglu_limit=shared_swiglu_limit,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -628,8 +695,26 @@ class _Stage1Fusion:
         spec = tuple((a.dtype, a.dim()) for a in args if isinstance(a, torch.Tensor))
         _run_compiled(launch, *args, specialization_key=spec)
 
+    @staticmethod
+    def _w1_placement(w, w_scales, N, K):
+        """W1's IOD phase table and (b_placed, loc_group); (None, (0, 1))
+        when it stayed unplaced."""
+        lookup = _iod_lookup()
+        if not lookup:
+            return None, (0, 1)
+        table, bp, group = lookup(w, w_scales, int(N), int(K), _S1F_TILE_N, _S1F_TILE_K)
+        return (None, (0, 1)) if table is None else (table, (bp, group or 1))
+
     def _precompile(
-        self, launch_args, *, tile_m, group_m, stage1_act, quant_wmma_rep, tdm_b_th
+        self,
+        launch_args,
+        *,
+        tile_m,
+        group_m,
+        stage1_act,
+        quant_wmma_rep,
+        tdm_b_th,
+        placed,
     ):
         from .compact_plan import compact_run_buffer_dwords
 
@@ -661,6 +746,7 @@ class _Stage1Fusion:
                 quant_wmma_rep=quant_wmma_rep,
                 block_runs=block_runs,
                 tdm_b_th=tdm_b_th,
+                placed=placed,
             )
             if id(launch) not in seen:
                 seen.add(id(launch))
@@ -710,6 +796,8 @@ class _Stage1Fusion:
         situ_linear_beta=1.0,
         persistent_workers=0,
         rolled_drain=0,
+        shared_experts=None,
+        shared_swiglu_limit=0.0,
         **_unused,
     ):
         """GEMM1 launch stand-in: runs this layer's dispatch and GEMM1."""
@@ -772,6 +860,8 @@ class _Stage1Fusion:
         if stream is None:
             stream = torch.cuda.current_stream()
 
+        loc_table, placed = self._w1_placement(w, w_scales, N, K)
+
         def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
             return (
@@ -782,6 +872,7 @@ class _Stage1Fusion:
                 w_scales.view(torch.int32),
                 quant_scale.view(torch.uint8),
                 ptr_arg(psum_t),
+                ptr_arg(self.ctl if loc_table is None else loc_table),
                 self.d.res.arena.handle,
                 step["payload_ptr"],
                 step["scale_ptr"],
@@ -793,6 +884,14 @@ class _Stage1Fusion:
                 int(contiguous_m),
                 n_tok,
                 float(swiglu_limit),
+                *(
+                    ptr_arg(t)
+                    for t in (
+                        shared_experts.buffers(1)
+                        if shared_experts is not None
+                        else (out,) * 6
+                    )
+                ),
                 fx.Stream(stream),
             )
 
@@ -800,13 +899,13 @@ class _Stage1Fusion:
         # can run the kernel, so a bucket first seen in a graph capture does
         # not JIT-compile there. The precompile launches are collective.
         b_th = int(self.d._step.g1_tdm_b_th)
-        keys = {(t, int(stage1_act), q, b) for t, q, b in self.launch_keys}
-        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th))
+        keys = {(t, int(stage1_act), q, b, placed) for t, q, b in self.launch_keys}
+        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, placed))
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
         ):
-            for t, act, q, b in sorted(keys - self.precompiled):
-                self.precompiled.add((t, act, q, b))
+            for t, act, q, b, pl in sorted(keys - self.precompiled):
+                self.precompiled.add((t, act, q, b, pl))
                 self._precompile(
                     launch_args,
                     tile_m=t,
@@ -814,6 +913,7 @@ class _Stage1Fusion:
                     stage1_act=act,
                     quant_wmma_rep=q,
                     tdm_b_th=b,
+                    placed=pl,
                 )
         launch = self._launcher(
             tile_m=align_m,
@@ -823,6 +923,15 @@ class _Stage1Fusion:
             quant_wmma_rep=int(quant_wmma_rep),
             block_runs=block_runs,
             tdm_b_th=b_th,
+            placed=placed,
+            shared_up=(
+                shared_experts.spec(1, _S1F_VARIANTS[align_m][1])
+                if shared_experts is not None
+                else ()
+            ),
+            shared_swiglu_limit=(
+                float(shared_swiglu_limit) if shared_experts is not None else 0.0
+            ),
         )
         self._run(
             launch,

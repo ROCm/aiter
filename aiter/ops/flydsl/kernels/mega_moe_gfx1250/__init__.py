@@ -12,6 +12,7 @@ __all__ = [
     "MegaMoEGeometry",
     "MegaMoEGfx1250",
     "MegaMoERecipe",
+    "SharedExperts",
     "read_dispatch_wire_env",
 ]
 

@@ -367,6 +367,16 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
+    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
+    # GEMM2 knows its routed LDS budget only while building the kernel.
+    shared_spec = (
+        tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
+        if shared is not None
+        else ()
+    )
+    shared_args = tuple(
+        ptr_arg(t) for t in (shared.buffers(2)[:5] if shared else (out,) * 5)
+    )
     _run_compiled(
         launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
         ptr_arg(out, out_dtype),
@@ -392,6 +402,9 @@ def flydsl_grouped_gemm_a8w4_masked(
         *layout_spec,
         expert_tile_map_ptr,
         *moe_spec,
+        shared_spec,
+        *shared_args,
+        fx.Int32(shared.x.shape[0] if shared is not None else 0),
         specialization_key=(
             gemm_spec,
             route_spec,
@@ -400,6 +413,7 @@ def flydsl_grouped_gemm_a8w4_masked(
             ep_spec,
             layout_spec,
             moe_spec,
+            shared_spec,
         ),
     )
     return out

@@ -146,7 +146,8 @@ def _make_combine_direct_reduce(
     The same per-token topk sum as ``_make_combine_fused_reduce`` on the bf16
     wire (and, with ``add_shared``, the same shared-expert add), element for
     element in the same order: an f32 zero, plus each slot k = 0..topk-1 in
-    turn, rounded to bf16, then ``bf16(f32(that) + f32(shared))``. So the two
+    turn, rounded to bf16, then ``bf16(f32(that) + f32(shared[e]))``
+    for each of the ``add_shared`` local experts. So the two
     are bit-identical.
 
     Each lane owns 8 consecutive elements of one token: it loads them from all
@@ -201,19 +202,28 @@ def _make_combine_direct_reduce(
                 for k in range_constexpr(topk)
             ]
             if const_expr(add_shared):
-                sh = fx.Vector(
-                    fx.generic_load(
-                        fx.add_offset(sh_iter, row_off), count=8, nontemporal=True
+                sh = [
+                    fx.Vector(
+                        fx.generic_load(
+                            fx.add_offset(
+                                sh_iter,
+                                row_off + e * fx.Int64(cur_rank_num_token) * hidden_dim,
+                            ),
+                            count=8,
+                            nontemporal=True,
+                        )
                     )
-                )
+                    for e in range_constexpr(int(add_shared))
+                ]
             acc = fx.full(8, 0.0, fx.Float32)
             for k in range_constexpr(topk):
                 acc = acc + raws[k].bitcast(fx.BFloat16).to(fx.Float32)
             res = acc.to(fx.BFloat16)
             if const_expr(add_shared):
-                res = (res.to(fx.Float32) + sh.bitcast(fx.BFloat16).to(fx.Float32)).to(
-                    fx.BFloat16
-                )
+                for e in range_constexpr(int(add_shared)):
+                    res = (
+                        res.to(fx.Float32) + sh[e].bitcast(fx.BFloat16).to(fx.Float32)
+                    ).to(fx.BFloat16)
             fx.ptr_store(
                 res.bitcast(fx.Int16).ir_value(), fx.add_offset(out_iter, row_off)
             )
@@ -280,7 +290,7 @@ def _make_combine_fused_reduce(
 ):
     """Stage B of the GEMM2-fused scatter combine: the per-token topk sum.
 
-    ``add_shared``: the kernel also adds a bf16 ``[tokens, hidden]`` tensor
+    ``add_shared`` counts the bf16 ``[tokens, hidden]`` shared tensors to add
     (the shared expert's output) to each token's sum, as ``bf16(bf16(sum) +
     shared)`` -- the same bits as the reduce followed by a separate bf16 add --
     so the caller's add launch and its round trip through memory go away.
@@ -582,12 +592,18 @@ def _make_combine_fused_reduce(
                     sh_vals = [
                         fx.Vector(
                             fx.ptr_load(
-                                fx.add_offset(sh_iter, sh_off + j * 8),
+                                fx.add_offset(
+                                    sh_iter,
+                                    sh_off
+                                    + j * 8
+                                    + e * fx.Int64(cur_rank_num_token) * hidden_dim,
+                                ),
                                 result_type=T.vec(8, T.i16),
                             )
                         )
                         .bitcast(fx.BFloat16)
                         .to(fx.Float32)
+                        for e in range_constexpr(int(add_shared))
                         for j in range_constexpr(2)
                     ]
                 t_off = lane_tok[r] * (topk * P_ROW_BYTES)
@@ -667,7 +683,10 @@ def _make_combine_fused_reduce(
                 for j in range_constexpr(2):
                     res = accs[j].to(fx.BFloat16)
                     if const_expr(add_shared):
-                        res = (res.to(fx.Float32) + sh_vals[j]).to(fx.BFloat16)
+                        for e in range_constexpr(int(add_shared)):
+                            res = (res.to(fx.Float32) + sh_vals[e * 2 + j]).to(
+                                fx.BFloat16
+                            )
                     lds_store_b128(
                         out_idx,
                         out_b + j * 16,

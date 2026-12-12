@@ -382,12 +382,14 @@ def fused_situv2_elem(g, u, *, consts):
 
 
 def batched_situv2(pairs, *, consts, range_constexpr):
-    """Batched SiTUv2 with pipelined exp2/rcp for better TRANS utilisation.
+    """Batched SiTUv2 on v_tanh_f32: 3 TRANS ops an element.
 
-    Same staging idea as batched_silu_swiglu, over the three transcendental
-    pairs SiTUv2 needs per element: sigmoid(gate), tanh(gate/beta) and
-    tanh(up/linear_beta). Grouping all exp2s, then all rcps, keeps the TRANS
-    unit busy instead of stalling on each dependent pair in turn.
+        sigmoid(g) = 0.5 * (1 + tanh(g / 2))
+        beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta)
+
+    The 1 / beta multipliers come from situv2_consts() (its tanh multipliers
+    are -2 log2(e) / beta). All tanh arguments first, then all tanh, then the
+    products, so the TRANS unit runs back to back.
 
     Args:
         pairs: list of (gate, up) f32 value pairs.
@@ -398,39 +400,27 @@ def batched_situv2(pairs, *, consts, range_constexpr):
         list of activated f32 values, same length as *pairs*.
     """
     _one = fx.Float32(1.0)
-    _two = fx.Float32(2.0)
-    nlog2e = fx.Float32(-LOG2E)
+    _half = fx.Float32(0.5)
+    to_inv = fx.Float32(-1.0 / (2.0 * LOG2E))
+    inv_beta = consts.gate_tanh_mul * to_inv
+    inv_lin = consts.up_tanh_mul * to_inv
     N = len(pairs)
-    # Stage 1: all exp2 arguments, then all exp2.
     args = []
     for i in range_constexpr(N):
         g, u = pairs[i]
-        args.append(g * nlog2e)  # sigmoid(gate)
-        args.append(g * consts.gate_tanh_mul)  # tanh(gate/beta)
-        args.append(u * consts.up_tanh_mul)  # tanh(up/linear_beta)
+        args.append(g * _half)  # sigmoid(gate)
+        args.append(g * inv_beta)  # tanh(gate / beta)
+        args.append(u * inv_lin)  # tanh(up / linear_beta)
     rocdl.sched_barrier(0)
-    exp_vals = []
+    th = []
     for i in range_constexpr(3 * N):
-        exp_vals.append(fx.Float32(rocdl.exp2(T.f32, as_ir_value(args[i]))))
-    # Stage 2a: 1 + exp
-    rocdl.sched_barrier(0)
-    sum_vals = []
-    for i in range_constexpr(3 * N):
-        sum_vals.append(_one + exp_vals[i])
-    # Stage 2b: rcp
-    rocdl.sched_barrier(0)
-    rcp_vals = []
-    for i in range_constexpr(3 * N):
-        rcp_vals.append(fx.Float32(rocdl.rcp(T.f32, sum_vals[i])))
-    # Stage 3: sigmoid / tanh assembly and the final product.
+        th.append(fx.Float32(rocdl.tanh(T.f32, as_ir_value(args[i]))))
     rocdl.sched_barrier(0)
     results = []
     for i in range_constexpr(N):
-        sig = rcp_vals[3 * i]
-        gate_tanh = _two * rcp_vals[3 * i + 1] - _one
-        up_tanh = _two * rcp_vals[3 * i + 2] - _one
-        gate_act = consts.beta * gate_tanh * sig
-        results.append(gate_act * (consts.linear_beta * up_tanh))
+        sig = _half * (_one + th[3 * i])
+        gate_act = consts.beta * th[3 * i + 1] * sig
+        results.append(gate_act * (consts.linear_beta * th[3 * i + 2]))
     return results
 
 
