@@ -538,8 +538,19 @@ __device__ __forceinline__ void opus_gemm_bpreshuffle_pingpong_lds_body(
             const int k_group = panel_k_begin + local_k_group;
             sfa_panel_raw[pass] = {};
             if (lane_k < T::SFA_K_COLUMNS_PER_WAVE && k_group < T::SCALE_PANEL
-                && (bounded_scale_panel || k_group < scale_k_groups) && m_repeat < T::E_M && row + local_row < kargs.m)
-                sfa_panel_raw[pass] = load<T::VEC_SCALE_A>(g_sfa, sfa_gmem_offsets[pass] + gsfa_offset(panel_k_begin));
+                && (bounded_scale_panel || k_group < scale_k_groups) && m_repeat < T::E_M && row + local_row < kargs.m) {
+                const int offset = sfa_gmem_offsets[pass] + gsfa_offset(panel_k_begin);
+                if (kargs.m % T::VEC_SCALE_A == 0)
+                    sfa_panel_raw[pass] = load<T::VEC_SCALE_A>(g_sfa, offset);
+                else {
+                    // The tail load needs the tensor's bound whatever the panel's.
+                    auto g_sfa_tensor = make_gmem(
+                        reinterpret_cast<const D_SF*>(kargs.ptr_sfa) + batch_id * kargs.stride_sfa_batch + row,
+                        static_cast<unsigned>(scale_k_groups * kargs.stride_sfa - row));
+                    sfa_panel_raw[pass] = load_x_scale_tail<T::VEC_SCALE_A>(
+                        g_sfa_tensor, offset, kargs.m - row - local_row, 0x7fffffff);
+                }
+            }
         });
     };
 

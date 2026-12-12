@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-11-05T22:31:13.579585+00:00",
+  "updated_utc": "2026-12-04T15:05:56.177995+00:00",
   "arch": "gfx950",
   "offload_arch": "gfx950",
   "inspection_llvm_bin": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
@@ -8,13 +8,13 @@
   "kernels": [
     {
       "kid": 0,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp16_u2_gm0_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp16_u2_gm0_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp16_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp16_u2_gm0_wide1_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp16_u2_gm0_wide1_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp16_u2_gm0_wide1_sl0_sched0_vf1",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "a3c46eee6d093c5b1eae04ea309cf2dda55e65966aefe629c1ef4804848f91d9",
+      "co_sha256": "b6ddd36f6643fd9fac0725cfd7837118f5b8cd51effc08f92f6829285c73ee03",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -32,7 +32,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -44,26 +46,30 @@
       "vgpr_count": 468,
       "sgpr_count": 106,
       "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
+      "sgpr_spill_count": 2,
       "group_segment_fixed_size": 139392,
       "kernarg_segment_size": 96,
       "agpr_count": 212,
       "private_segment_fixed_size": 0,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
       "kid": 1,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp16_u2_gm0_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp16_u2_gm0_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp16_u2_gm0_wide0_sn0_sl0_sched0_vf1",
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp16_u2_gm0_wide0_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp16_u2_gm0_wide0_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp16_u2_gm0_wide0_sl0_sched0_vf1",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "52f8c7ce596eda9e5eb46bdb41c992972584354ffe38ee8550b0cb009b000887",
+      "co_sha256": "eaeaa7ff313c73eb3495f9fb1ef098d0a6d0fda1cc4dd68cdb31c0743a773f13",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -81,7 +87,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -93,26 +101,30 @@
       "vgpr_count": 468,
       "sgpr_count": 106,
       "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
+      "sgpr_spill_count": 2,
       "group_segment_fixed_size": 139392,
       "kernarg_segment_size": 96,
       "agpr_count": 212,
       "private_segment_fixed_size": 0,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
       "kid": 2,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm0_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm0_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm0_wide1_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm0_wide1_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm0_wide1_sl0_sched0_vf1",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "f023650595439efce0efecf0563479e317d9791bfd6f7a1af1eb7039e95f9cec",
+      "co_sha256": "f031199cf87700be8e71b623e9bfd19afd1e55d6cba2c4359145518226556850",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -130,7 +142,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": false,
@@ -147,22 +161,26 @@
       "kernarg_segment_size": 96,
       "agpr_count": 212,
       "private_segment_fixed_size": 0,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm0_wide1_sn0_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 3, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm0_wide1_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 1, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
       "kid": 3,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm0_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm0_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm0_wide0_sn0_sl0_sched0_vf1",
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm0_wide0_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm0_wide0_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm0_wide0_sl0_sched0_vf1",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "fd9e0875590a97160c3384a2f4fab9f6da654ec589fc2d807c05980a36e6f48d",
+      "co_sha256": "5b33c666c390feb4dcc7a6918044fb8bd9786efd48ba01f8ab56c0f1cee3bee5",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -180,7 +198,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": false,
@@ -197,22 +217,26 @@
       "kernarg_segment_size": 96,
       "agpr_count": 212,
       "private_segment_fixed_size": 0,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm0_wide0_sn0_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 3, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm0_wide0_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 1, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
       "kid": 4,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm0_wide1_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm0_wide1_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm0_wide1_sl0_sched0_vf1",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "1a6b35165ed7c3729fb93faf0a6f93c2a560b19343d49900c044788578cfee84",
+      "co_sha256": "8b40b0b37ddcd2acedfa10059c57babb263feec1a0995934968ef2bd2f365be0",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -230,7 +254,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": false,
@@ -242,27 +268,31 @@
       "vgpr_count": 468,
       "sgpr_count": 106,
       "vgpr_spill_count": 0,
-      "sgpr_spill_count": 4,
+      "sgpr_spill_count": 7,
       "group_segment_fixed_size": 152064,
       "kernarg_segment_size": 96,
       "agpr_count": 212,
       "private_segment_fixed_size": 0,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide1_sn0_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 4, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm0_wide1_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 5, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
       "kid": 5,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sn0_sl0_sched0_vf1",
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm0_wide0_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm0_wide0_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm0_wide0_sl0_sched0_vf1",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "aeb1694a9b43ed947145b382573cba668581abb05f9096e18239332268ce6cc6",
+      "co_sha256": "8948e23cd42e3c90bbadac831a6ce0f5211105d9d436dee2d2b3a0a06d45e72c",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -280,7 +310,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": false,
@@ -292,27 +324,31 @@
       "vgpr_count": 468,
       "sgpr_count": 106,
       "vgpr_spill_count": 0,
-      "sgpr_spill_count": 4,
+      "sgpr_spill_count": 7,
       "group_segment_fixed_size": 152064,
       "kernarg_segment_size": 96,
       "agpr_count": 212,
       "private_segment_fixed_size": 0,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sn0_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 4, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm0_wide0_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 5, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
       "kid": 6,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp16_u2_gm0_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp16_u2_gm0_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp16_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide1_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide1_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide1_sl0_sched0_vf1",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "7d51d14c831a3837761f15564d00ed438a4c12073693ba56d38cfefbc55d5c3b",
+      "co_sha256": "6f8de5d154552f3ccb2cd20c0e2b057aa5671a22ab4f25887e25446962294d1f",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -330,38 +366,45 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": true,
+      "strict_zero_spill_scratch": false,
       "offload_arch": "gfx950",
       "elf_machine": 224,
       "elf_flags": 1359,
       "elf_processor_id": 79,
       "undefined_symbols": [],
-      "vgpr_count": 460,
-      "sgpr_count": 99,
+      "vgpr_count": 468,
+      "sgpr_count": 106,
       "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 139392,
+      "sgpr_spill_count": 7,
+      "group_segment_fixed_size": 152064,
       "kernarg_segment_size": 96,
-      "agpr_count": 216,
+      "agpr_count": 212,
       "private_segment_fixed_size": 0,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "padded M (pm1) with the x_scale tail; any M",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
+      },
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide1_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 5, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}"
     },
     {
       "kid": 7,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp16_u2_gm0_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp16_u2_gm0_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp16_u2_gm0_wide0_sn0_sl0_sched0_vf1",
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide0_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide0_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide0_sl0_sched0_vf1",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "c8da24c37384aea6e8851fce8164383d24c41ad396d38582aea3ee92007c99a1",
+      "co_sha256": "9f3c5d0a07ae106888cf388549bb749c38ba7f02e3aaf193361f36d4a50666f0",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -379,38 +422,45 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": true,
+      "strict_zero_spill_scratch": false,
       "offload_arch": "gfx950",
       "elf_machine": 224,
       "elf_flags": 1359,
       "elf_processor_id": 79,
       "undefined_symbols": [],
-      "vgpr_count": 460,
-      "sgpr_count": 98,
+      "vgpr_count": 468,
+      "sgpr_count": 106,
       "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 139392,
+      "sgpr_spill_count": 7,
+      "group_segment_fixed_size": 152064,
       "kernarg_segment_size": 96,
-      "agpr_count": 216,
+      "agpr_count": 212,
       "private_segment_fixed_size": 0,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "padded M (pm1) with the x_scale tail; any M",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
+      },
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide0_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 5, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}"
     },
     {
       "kid": 8,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm0_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm0_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm0_wide1_sn0_sl0_sched0_vf1",
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide0_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide0_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide0_sl0_sched0_vf1",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "5f0a209a0f9fbe7ce1a26dad7683b1ed9d69a9154981f94858abcd49b15a3e21",
+      "co_sha256": "59e9b56030f68afc8837c15cc182494ba1f30ee5359f63cab3511303da380238",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -428,481 +478,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": true,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 456,
-      "sgpr_count": 103,
-      "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 143616,
-      "kernarg_segment_size": 96,
-      "agpr_count": 212,
-      "private_segment_fixed_size": 0,
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 9,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm0_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm0_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm0_wide0_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "35db5bfa2645fca496fe6684f96d7f8155f168fa8985b116ffbd145cabdb1635",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": true,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 456,
-      "sgpr_count": 102,
-      "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 143616,
-      "kernarg_segment_size": 96,
-      "agpr_count": 212,
-      "private_segment_fixed_size": 0,
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 10,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide1_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "f062a3803adb662e34f5fb08aa751c279e6ec350c88d1bbd9579d3e601b79fa9",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": true,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 456,
-      "sgpr_count": 104,
-      "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 212,
-      "private_segment_fixed_size": 0,
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 11,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide0_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "c3875fd9de6ab8e463f56d012f204fb4c98c0818e0451e93ae4004b2c021f121",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": true,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 456,
-      "sgpr_count": 102,
-      "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 212,
-      "private_segment_fixed_size": 0,
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 12,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide1_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "1a5ecb267c9cc33143e446bc4ae348b43e9a5d0075a03f05b75bd09edea11fd4",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": true,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 456,
-      "sgpr_count": 104,
-      "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 212,
-      "private_segment_fixed_size": 0,
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 13,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide0_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "1f38d4e77e2c4039cc6657e841442f5e888a2ebade8c72c27e536fe3966667c9",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": true,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 456,
-      "sgpr_count": 102,
-      "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 212,
-      "private_segment_fixed_size": 0,
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 14,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "1e4875087b72d945520035d7df2745798984412a597d638b61f91c8df229196b",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": false,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 504,
-      "sgpr_count": 106,
-      "vgpr_spill_count": 8,
-      "sgpr_spill_count": 2,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 248,
-      "private_segment_fixed_size": 36,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn0_sl0_sched0_vf1: {'vgpr_count': 504, 'sgpr_count': 106, 'vgpr_spill_count': 8, 'sgpr_spill_count': 2, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 248, 'private_segment_fixed_size': 36}",
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 15,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide0_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide0_vf1.co",
-      "archived_co_sha256": "7724bb361c38af8b37704ced6e7b56d18ace9e568af317cc18f5064ac90be342"
-    },
-    {
-      "kid": 16,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm16_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm16_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm16_wide1_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "eafbdfef5c7f05a1fd390db0f4007722c2669c7cac39a5b1e8bca1586c33794c",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": false,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 504,
-      "sgpr_count": 106,
-      "vgpr_spill_count": 8,
-      "sgpr_spill_count": 2,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 248,
-      "private_segment_fixed_size": 36,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm16_wide1_sn0_sl0_sched0_vf1: {'vgpr_count': 504, 'sgpr_count': 106, 'vgpr_spill_count': 8, 'sgpr_spill_count': 2, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 248, 'private_segment_fixed_size': 36}",
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 17,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm16_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm16_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm16_wide0_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "cf189a8e1310e39d7d17041a4c494bde2203d5f1ec03d8f5fb65fdf008d9c5ce",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": false,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 504,
-      "sgpr_count": 106,
-      "vgpr_spill_count": 8,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 248,
-      "private_segment_fixed_size": 36,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm16_wide0_sn0_sl0_sched0_vf1: {'vgpr_count': 504, 'sgpr_count': 106, 'vgpr_spill_count': 8, 'sgpr_spill_count': 0, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 248, 'private_segment_fixed_size': 36}",
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 18,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm4_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm4_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm4_wide0_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "86053d28cba0c923f713e42fed0e2bf1f799275bc9ca3db311af3967ca53fece",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": false,
@@ -919,52 +497,26 @@
       "kernarg_segment_size": 96,
       "agpr_count": 212,
       "private_segment_fixed_size": 0,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp32_u2_gm4_wide0_sn0_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 3, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide0_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 1, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 19,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u4_gm4_wide0_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u4_gm4_wide0_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u4_gm4_wide0_sn0_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u4_gm4_wide0_vf1.co",
-      "archived_co_sha256": "af2cb566099a23ed029e3f0ba39c6effd39f52db745ee226ff3bb1e306962fdd"
-    },
-    {
-      "kid": 20,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn1536_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn1536_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn1536_sl0_sched0_vf1",
+      "kid": 9,
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide1_vf0",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide1_vf0.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide1_sl0_sched0_vf0",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "d7c4c452520accd6ddae333b5caa94e6abe92dba04da89701f4736c320783da0",
+      "co_sha256": "e25cef600198ab221d6a2b02424b9c617cdf29ea1ee53eba254873c142c681b4",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -974,15 +526,15 @@
         "-mllvm",
         "--amdgpu-kernarg-preload-count=32",
         "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
         "--lsr-drop-solution=1",
         "-mllvm",
         "-amdgpu-early-inline-all=true",
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": false,
@@ -991,247 +543,34 @@
       "elf_flags": 1359,
       "elf_processor_id": 79,
       "undefined_symbols": [],
-      "vgpr_count": 504,
+      "vgpr_count": 468,
       "sgpr_count": 106,
-      "vgpr_spill_count": 8,
-      "sgpr_spill_count": 0,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 248,
-      "private_segment_fixed_size": 36,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn1536_sl0_sched0_vf1: {'vgpr_count': 504, 'sgpr_count': 106, 'vgpr_spill_count': 8, 'sgpr_spill_count': 0, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 248, 'private_segment_fixed_size': 36}",
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 21,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn2048_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn2048_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn2048_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide1_sn2048_vf1.co",
-      "archived_co_sha256": "41df1d009e767e52f67313dac5a910cc8c2e6fe2d225992fbec9dcc4321e4b9e"
-    },
-    {
-      "kid": 22,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide0_sn1536_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide0_sn1536_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide0_sn1536_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u4_gm4_wide0_sn1536_vf1.co",
-      "archived_co_sha256": "97f3ef32f639c80854523c52c6bd82869cd389b2347af45d221b9bee1f1bee7e"
-    },
-    {
-      "kid": 23,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide0_sn7168_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide0_sn7168_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide0_sn7168_sl0_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm0_wide0_sn7168_vf1.co",
-      "archived_co_sha256": "e913a76e38b7dfa8b91f68219d601ec8771006fa5f1ceed69d73bfe45403ed24"
-    },
-    {
-      "kid": 24,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide1_vf0",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide1_vf0.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide1_sn0_sl0_sched0_vf0",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "ce25c79cd539f84b5777aaed53bdee4ac1d2663a3308903935e2c525c01beb15",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": true,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 456,
-      "sgpr_count": 104,
       "vgpr_spill_count": 0,
-      "sgpr_spill_count": 0,
+      "sgpr_spill_count": 7,
       "group_segment_fixed_size": 152064,
       "kernarg_segment_size": 96,
       "agpr_count": 212,
       "private_segment_fixed_size": 0,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "padded M (pm1) with the x_scale tail; any M",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
+      },
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp64_u2_gm16_wide1_sl0_sched0_vf0: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 5, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}"
     },
     {
-      "kid": 25,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sched2_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sched2_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sn0_sl0_sched2_vf1",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sched2_vf1.co",
-      "archived_co_sha256": "494e3f75b321f2bc6e0299c4738b343e3b4d5a642649055cc7133922af15a652"
-    },
-    {
-      "kid": 26,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sn0_sl0_sched0_vf1",
+      "kid": 10,
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u8_gm16_wide1_sl1_vf0",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u8_gm16_wide1_sl1_vf0.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u8_gm16_wide1_sl1_sched0_vf0",
       "pipeline": "pin_agpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "2d23521834f66c6e842e7c0b3e15c4b9701d612f8f538209dfacbee8d7a2075a",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": false,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 508,
-      "sgpr_count": 106,
-      "vgpr_spill_count": 0,
-      "sgpr_spill_count": 1,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 252,
-      "private_segment_fixed_size": 0,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sn0_sl0_sched0_vf1: {'vgpr_count': 508, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 1, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 252, 'private_segment_fixed_size': 0}",
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 27,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_vf0",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_vf0.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sn0_sl0_sched0_vf0",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "99865ee014e71bc66614957e8bef7e12cab166b3380910b9a004e0959974caf0",
+      "co_sha256": "70ac6cfb76be86cb1faeb2e2c62966d0f7453f2ad7be594d25d401266c906687",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1247,55 +586,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "strict_pin_placement_checked": true,
-      "strict_zero_spill_scratch": false,
-      "offload_arch": "gfx950",
-      "elf_machine": 224,
-      "elf_flags": 1359,
-      "elf_processor_id": 79,
-      "undefined_symbols": [],
-      "vgpr_count": 508,
-      "sgpr_count": 106,
-      "vgpr_spill_count": 0,
-      "sgpr_spill_count": 1,
-      "group_segment_fixed_size": 152064,
-      "kernarg_segment_size": 96,
-      "agpr_count": 252,
-      "private_segment_fixed_size": 0,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sn0_sl0_sched0_vf0: {'vgpr_count': 508, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 1, 'group_segment_fixed_size': 152064, 'kernarg_segment_size': 96, 'agpr_count': 252, 'private_segment_fixed_size': 0}",
-      "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
-    },
-    {
-      "kid": 28,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u8_gm16_wide1_sl1_vf0",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u8_gm16_wide1_sl1_vf0.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u8_gm16_wide1_sn0_sl1_sched0_vf0",
-      "pipeline": "pin_agpr",
-      "status": "ready",
-      "artifact_present": true,
-      "co_sha256": "474970f0cccf8e946dd78d0194c1f09950b0bc38726de2908744d33ae33ecc6b",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": false,
@@ -1307,171 +600,31 @@
       "vgpr_count": 512,
       "sgpr_count": 106,
       "vgpr_spill_count": 0,
-      "sgpr_spill_count": 1,
+      "sgpr_spill_count": 4,
       "group_segment_fixed_size": 143616,
       "kernarg_segment_size": 96,
       "agpr_count": 256,
       "private_segment_fixed_size": 0,
-      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u8_gm16_wide1_sn0_sl1_sched0_vf0: {'vgpr_count': 512, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 1, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 256, 'private_segment_fixed_size': 0}",
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/interleave_retirement/before/csrc/opus_gemm/gen_co/gfx950/build_info.json",
-        "llvm_bin": "/root/toolchains/yuyzhang512-amdgpu-pin-op-dst-build/bin",
-        "kind": "unchanged previously built artifact"
-      }
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "padded M (pm1) with the x_scale tail; any M",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
+      },
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u8_gm16_wide1_sl1_sched0_vf0: {'vgpr_count': 510, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 3, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 254, 'private_segment_fixed_size': 0}"
     },
     {
-      "kid": 29,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u8_gm16_wide1_sl2_vf0",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u8_gm16_wide1_sl2_vf0.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u8_gm16_wide1_sn0_sl2_sched0_vf0",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u8_gm16_wide1_sl2_vf0.co",
-      "archived_co_sha256": "debd487518ad2e957b34e2c93ca07b866109ea2f2f6771c66e4dfac0ca4add18"
-    },
-    {
-      "kid": 30,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sl2_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sl2_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sn0_sl2_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sl2_vf1.co",
-      "archived_co_sha256": "368fb5f6ca4c8342e9260f78dd78e8a2c1a0421e4f306e1b64ea80e6e165c2f0"
-    },
-    {
-      "kid": 31,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sl2_vf0",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sl2_vf0.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sn0_sl2_sched0_vf0",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u8_gm16_wide1_sl2_vf0.co",
-      "archived_co_sha256": "cc5725dcd820472588858189bc6c81f0fb69c03e9e5bb35e47a4986d214dcdad"
-    },
-    {
-      "kid": 32,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sl2_vf1",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sl2_vf1.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sn0_sl2_sched0_vf1",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--amdgpu-mfma-vgpr-form",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm1_sp64_u2_gm0_wide0_sl2_vf1.co",
-      "archived_co_sha256": "a825ed52ef5fefffdbd423b504990a3246abe6fcbde81aca9c4b86d2d77b6b25"
-    },
-    {
-      "kid": 33,
-      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm16_wide1_sl2_vf0",
-      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm16_wide1_sl2_vf0.co",
-      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm16_wide1_sn0_sl2_sched0_vf0",
-      "pipeline": "pin_agpr",
-      "device_flags": [
-        "-fgpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-fno-gpu-rdc",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-mllvm",
-        "--amdgpu-kernarg-preload-count=32",
-        "-mllvm",
-        "--lsr-drop-solution=1",
-        "-mllvm",
-        "-amdgpu-early-inline-all=true",
-        "-mllvm",
-        "-amdgpu-function-calls=false",
-        "-mllvm",
-        "-enable-post-misched=0"
-      ],
-      "status": "not_built",
-      "artifact_present": false,
-      "archived_artifact": "reports/opus_runtime_recovery_20261105/co_renumber56/archived_unused_co/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp32_u2_gm16_wide1_sl2_vf0.co",
-      "archived_co_sha256": "390b46fc29a0c6b337791168ededc349d042c7c5c53b88ea4047a866802bd70b"
-    },
-    {
-      "kid": 34,
+      "kid": 11,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "f5a43a6c59500e265d6d954140097d6020b4e13023074a60fa2aa77d8c2c6ff1",
+      "co_sha256": "e0e07bc4d183c9de3bd582f1f10d05ae1286a4969506bcf956d694cc38c650c4",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1489,7 +642,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1498,8 +653,8 @@
       "elf_flags": 1359,
       "elf_processor_id": 79,
       "undefined_symbols": [],
-      "vgpr_count": 280,
-      "sgpr_count": 86,
+      "vgpr_count": 268,
+      "sgpr_count": 88,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 74752,
@@ -1508,7 +663,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 184,
-        "sgpr_count": 47,
+        "sgpr_count": 48,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 70656,
@@ -1519,20 +674,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 35,
+      "kid": 12,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x64x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x64x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x64x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "ee1d173b91868b7fbe6398a1771686f8dc26e8ff4a2fdb8b735524696ef9cced",
+      "co_sha256": "18284a11f4f906ad034cc281fae0ed3c07c321dd38dbda0a8d5bbc7253284d22",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1550,7 +709,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1560,7 +721,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 148,
-      "sgpr_count": 68,
+      "sgpr_count": 74,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 37888,
@@ -1569,7 +730,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 108,
-        "sgpr_count": 44,
+        "sgpr_count": 43,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 37888,
@@ -1580,20 +741,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_co_256x64x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 36,
+      "kid": 13,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "82f8f76370d26b8179a352dd5fd60ad6d9a484b9948f0e93c9b8ef786b3e908e",
+      "co_sha256": "e384e68af671f7bb7b063a84a6b7a2c17c08f5ba219cec7414b29d65c38a9dcd",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1623,7 +788,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 240,
-      "sgpr_count": 84,
+      "sgpr_count": 88,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 58368,
@@ -1643,17 +808,17 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_continue_20261105/final_flags_probe_local/final_co20/36.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "runtime pipeline optimization; validated normal and short entries",
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7fcf473766981ea28831a94051727823718f4737e77b67667243822a7420d3d0",
-          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a"
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     },
     {
-      "kid": 37,
+      "kid": 14,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
@@ -1683,14 +848,14 @@
       "archived_co_sha256": "f2f8bcc3a480607d51267eaac760194810b3ad3f2523be8d02e70af5e71c4ea2"
     },
     {
-      "kid": 38,
+      "kid": 15,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "7fc256953dff5a4f0c6b2ef6cba47923b25ed482cc94d6f85550d4a82aa54a65",
+      "co_sha256": "56a9cf46ea80aa13d8c1d8c126be25a5dfb6fdf7bb7cd38c72d16f16d937a4dc",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1720,7 +885,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 272,
-      "sgpr_count": 88,
+      "sgpr_count": 90,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 74752,
@@ -1740,24 +905,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_continue_20261105/final_flags_probe_local/final_co20/38.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "runtime pipeline optimization; validated normal and short entries",
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7fcf473766981ea28831a94051727823718f4737e77b67667243822a7420d3d0",
-          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a"
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     },
     {
-      "kid": 39,
+      "kid": 16,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "d63d79e10436899bfc298d567a36eea76acc13f07889ab9b21a734dc3f4e9682",
+      "co_sha256": "3554fa6953888cb763fda73abcdee1305ff41e756922b2f59742b2699199f065",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1787,7 +952,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 308,
-      "sgpr_count": 66,
+      "sgpr_count": 78,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 74752,
@@ -1796,7 +961,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 308,
-        "sgpr_count": 45,
+        "sgpr_count": 43,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 70656,
@@ -1807,24 +972,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_continue_20261105/final_flags_probe_local/final_co20/39.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "runtime pipeline optimization; validated normal and short entries",
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7fcf473766981ea28831a94051727823718f4737e77b67667243822a7420d3d0",
-          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a"
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     },
     {
-      "kid": 40,
+      "kid": 17,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "3875050e54b05d1dd1b279f889006e6b7bdaffbd37170e7ae1921fa82dee73a7",
+      "co_sha256": "967b5c41b486e7e675524846f037091684456113fa22faf8c3c7e929d60db425",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1842,7 +1007,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1852,7 +1019,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 436,
-      "sgpr_count": 66,
+      "sgpr_count": 78,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 74752,
@@ -1861,7 +1028,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 436,
-        "sgpr_count": 45,
+        "sgpr_count": 43,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 70656,
@@ -1872,20 +1039,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 41,
+      "kid": 18,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x96x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x96x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x96x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "ef76ebca6d1bb51000cb644d3abe66185fe947ab935ae34a19c2de790b1e88ec",
+      "co_sha256": "86de1758c3e476a77bae1376dcc58bd6ea44a459348e8454ce20aaafd988de9f",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1903,7 +1074,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1913,7 +1086,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 200,
-      "sgpr_count": 86,
+      "sgpr_count": 90,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 58368,
@@ -1933,20 +1106,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_co_256x96x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 42,
+      "kid": 19,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x96x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x96x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x96x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "8f8ef64d26d75ef25f600214b022461d702cbf4e0837a0715a4186dc0a4d3d99",
+      "co_sha256": "2572f80b031e381cb224728be7a14a5ee3b91b75307e700c3fd763db886de3de",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -1964,7 +1141,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -1974,7 +1153,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 268,
-      "sgpr_count": 82,
+      "sgpr_count": 86,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 58368,
@@ -1994,20 +1173,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_co_256x96x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 43,
+      "kid": 20,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "069a77e487c61c784c7e6494b55385b0c74501b4a02d4e4f1b0816267fe92de3",
+      "co_sha256": "51b77926069e3b46e6ca0bac88d69969cc706cd96c987f88d6baf583267c5614",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2025,7 +1208,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -2035,7 +1220,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 236,
-      "sgpr_count": 96,
+      "sgpr_count": 98,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 74752,
@@ -2055,13 +1240,17 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 44,
+      "kid": 21,
       "name": "opus_gemm_gfx950_b_vgpr_co_256x96x128x256_1x4_16x16x128_1x128x128_p2_bd1_pinA0C0_xcd1_contig0_ca17cb1_wg1_pub0_sa1_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_co_256x96x128x256_1x4_16x16x128_1x128x128_p2_bd1_pinA0C0_xcd1_contig0_ca17cb1_wg1_pub0_sa1_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_co_256x96x128x256_1x4_16x16x128_1x128x128_p2_bd1_pinA0C0_xcd1_contig0_ca17cb1_wg1_pub0_sa1_sb0_compact0_aheadauto_out0",
@@ -2091,14 +1280,14 @@
       "archived_co_sha256": "e2397bea1fc990f878559e12993c947f1e3e74b61ec61a53ab259f50c2dd03d5"
     },
     {
-      "kid": 45,
+      "kid": 22,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd2_pinA0C1_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd2_pinA0C1_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd2_pinA0C1_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "dbb2cc0b0d85b962cd4318c4eb8599372952395cdadbb1af83b1b9b8a33829cf",
+      "co_sha256": "084e6ef0a3557b49aebcb5d9c7758b80eef608bb71b8189cd81ce53f9797a7f5",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2128,7 +1317,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 244,
-      "sgpr_count": 78,
+      "sgpr_count": 82,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 58368,
@@ -2137,7 +1326,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 232,
-        "sgpr_count": 44,
+        "sgpr_count": 42,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 54272,
@@ -2148,24 +1337,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd2_pinA0C1_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_continue_20261105/final_flags_probe_local/final_co20/45.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "runtime pipeline optimization; validated normal and short entries",
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7fcf473766981ea28831a94051727823718f4737e77b67667243822a7420d3d0",
-          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a"
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     },
     {
-      "kid": 46,
+      "kid": 23,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "db72cf3a33f74f91f32aa4225a699637a6e2ecb9d6d07b58078658dbb39472a7",
+      "co_sha256": "8fee8548cb993f274b4edcd334ed0e9bfa7ee7494a7e873312f6b0e5015f4869",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2183,7 +1372,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -2192,8 +1383,8 @@
       "elf_flags": 1359,
       "elf_processor_id": 79,
       "undefined_symbols": [],
-      "vgpr_count": 284,
-      "sgpr_count": 86,
+      "vgpr_count": 268,
+      "sgpr_count": 88,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 74752,
@@ -2213,20 +1404,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x128x128_1x4_16x16x128_1x128x128_p4_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 47,
+      "kid": 24,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_256x64x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_256x64x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x64x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "91b7af1bd59737dfe0faad549b0160480d2dc695ebb69a6cbac108d06557d45c",
+      "co_sha256": "ef2104490a940bc3ef4598880aa2899cc56c0bf59b809d1ed89f0eb47ebdfc6d",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2244,7 +1439,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -2254,7 +1451,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 148,
-      "sgpr_count": 68,
+      "sgpr_count": 74,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 37888,
@@ -2263,7 +1460,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 108,
-        "sgpr_count": 44,
+        "sgpr_count": 43,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 37888,
@@ -2274,20 +1471,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x64x128x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 48,
+      "kid": 25,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "11913f1c50d17cd92ef0aaaa4c8884c07213ee1f55160fd345fe78e63accafa2",
+      "co_sha256": "02df6a202519aa932e8cd839336293f55cd9bd75c5a34d44406410a182c0b10d",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2317,7 +1518,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 240,
-      "sgpr_count": 84,
+      "sgpr_count": 88,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 58368,
@@ -2337,24 +1538,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_continue_20261105/final_flags_probe_local/final_co20/48.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "runtime pipeline optimization; validated normal and short entries",
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7fcf473766981ea28831a94051727823718f4737e77b67667243822a7420d3d0",
-          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a"
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     },
     {
-      "kid": 49,
+      "kid": 26,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "0dfe2322993f2382008d959eca398b68a7690d762fadd7d1e9c53cb0bf942b75",
+      "co_sha256": "4a9ade1fbe8b807b19322ab72d44f3df996eaf46fa32b724395bf693a1811daf",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2384,7 +1585,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 244,
-      "sgpr_count": 76,
+      "sgpr_count": 82,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 58368,
@@ -2404,24 +1605,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x96x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_continue_20261105/final_flags_probe_local/final_co20/49.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "runtime pipeline optimization; validated normal and short entries",
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7fcf473766981ea28831a94051727823718f4737e77b67667243822a7420d3d0",
-          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a"
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     },
     {
-      "kid": 50,
+      "kid": 27,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "e37622904d0628f6ad6aa49475aea133e38ef0c663a5039c5f6d6f5ddd4a824b",
+      "co_sha256": "0234bd1c0caafde2fc0ab3fa73c5e2a0cc2716bf2937940edf357386f67656a4",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2439,7 +1640,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -2449,7 +1652,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 272,
-      "sgpr_count": 88,
+      "sgpr_count": 90,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 74752,
@@ -2469,22 +1672,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C0_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "kind": "runtime scale-cache optimization; rebuilt from current source",
-        "llvm_bin": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_final_20261105/final_co/50.json",
-        "pipeline_sha256": "bfb7d2ba2af8e88920f9541d3a82f7625983ada5d0ff57c400cd444234552d14",
-        "traits_sha256": "7bff786e5868998e2a1a8d3bfdea1e64d9ee9bf1d27a5ce9a4a27af5670ee8b0"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 51,
+      "kid": 28,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "a9be6223229b0458c078632e98a72b2e11c4ac2dc64445a5d29a11433756e7c7",
+      "co_sha256": "7d22e2fedcf4b27ab77b8e4efa9f85c6354e23844fd39455ede58d8ca0908df5",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2514,7 +1719,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 308,
-      "sgpr_count": 66,
+      "sgpr_count": 78,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 74752,
@@ -2523,7 +1728,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 308,
-        "sgpr_count": 45,
+        "sgpr_count": 43,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 70656,
@@ -2534,24 +1739,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA0C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_continue_20261105/final_flags_probe_local/final_co20/51.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "runtime pipeline optimization; validated normal and short entries",
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7fcf473766981ea28831a94051727823718f4737e77b67667243822a7420d3d0",
-          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a"
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     },
     {
-      "kid": 52,
+      "kid": 29,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "d9027c822b6c1a5d4b57f9d6fe6d274da06a44f440c99a9552732fbc8a533cb8",
+      "co_sha256": "3aae0db1d51927c97b0c1e9b3e045af14dfe1e168ed9b8ed88b185b356b44fde",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2569,7 +1774,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -2579,7 +1786,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 436,
-      "sgpr_count": 66,
+      "sgpr_count": 78,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 74752,
@@ -2588,7 +1795,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 436,
-        "sgpr_count": 45,
+        "sgpr_count": 43,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 70656,
@@ -2599,20 +1806,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x256x128_1x4_16x16x128_1x128x128_p4_bd1_pinA1C1_xcd0_contig0_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 53,
+      "kid": 30,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x128x128_1x4_16x16x128_1x128x128_p3_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x128x128_1x4_16x16x128_1x128x128_p3_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x128x128_1x4_16x16x128_1x128x128_p3_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "14f926c77aa3698bb0f97d6ac17a24c3e0b2bdf63884db3b6ca9264e20c87ef2",
+      "co_sha256": "28b2894f617a93c5ad2c1b9a66a19252c47147cd2acfaf52bee45d6272173560",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2630,7 +1841,9 @@
         "-mllvm",
         "-amdgpu-function-calls=false",
         "-mllvm",
-        "-enable-post-misched=0"
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
       ],
       "strict_pin_placement_checked": true,
       "strict_zero_spill_scratch": true,
@@ -2639,7 +1852,7 @@
       "elf_flags": 1359,
       "elf_processor_id": 79,
       "undefined_symbols": [],
-      "vgpr_count": 256,
+      "vgpr_count": 268,
       "sgpr_count": 90,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
@@ -2660,20 +1873,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_256x128x128x128_1x4_16x16x128_1x128x128_p3_bd2_pinA1C0_xcd1_contig1_ca0cb0_wg1_pub0_sa0_sb0_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/b_parameter_cleanup/final_codegen_summary.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "verified new-name B cleanup build"
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
       }
     },
     {
-      "kid": 54,
+      "kid": 31,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_128x64x128x256_1x2_16x16x128_1x128x128_p4_bd2_pinA0C0_xcd1_contig0_ca1cb17_wg2_pub1_sa0_sb1",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_128x64x128x256_1x2_16x16x128_1x128x128_p4_bd2_pinA0C0_xcd1_contig0_ca1cb17_wg2_pub1_sa0_sb1.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_128x64x128x256_1x2_16x16x128_1x128x128_p4_bd2_pinA0C0_xcd1_contig0_ca1cb17_wg2_pub1_sa0_sb1_compact0_aheadauto_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "7dc630b441c13365d50897a96250eaec6094f7634ca6ed5d6803e4efb07638d7",
+      "co_sha256": "57bd1e18b51117f75d835f398e8ab9b0c85ee7cc579002cab7e8397cce700f69",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2703,7 +1920,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 256,
-      "sgpr_count": 96,
+      "sgpr_count": 102,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 70144,
@@ -2712,7 +1929,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 224,
-        "sgpr_count": 56,
+        "sgpr_count": 58,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 68096,
@@ -2723,24 +1940,24 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_128x64x128x256_1x2_16x16x128_1x128x128_p4_bd2_pinA0C0_xcd1_contig0_ca1cb17_wg2_pub1_sa0_sb1_compact0_aheadauto_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_continue_20261105/final_flags_probe_local/final_co20/54.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "runtime pipeline optimization; validated normal and short entries",
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7fcf473766981ea28831a94051727823718f4737e77b67667243822a7420d3d0",
-          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a"
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     },
     {
-      "kid": 55,
+      "kid": 32,
       "name": "opus_gemm_gfx950_b_vgpr_overlap_co_128x64x64x256_1x2_16x16x128_1x128x128_p4_bd2_pinA0C0_xcd1_contig0_ca17cb1_wg1_pub2_sa1_sb1_compact1_ahead7",
       "image": "opus_gemm_gfx950_b_vgpr_overlap_co_128x64x64x256_1x2_16x16x128_1x128x128_p4_bd2_pinA0C0_xcd1_contig0_ca17cb1_wg1_pub2_sa1_sb1_compact1_ahead7.co",
       "symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_128x64x64x256_1x2_16x16x128_1x128x128_p4_bd2_pinA0C0_xcd1_contig0_ca17cb1_wg1_pub2_sa1_sb1_compact1_ahead7_out0",
       "pipeline": "prefetch_b_vgpr_overlap",
       "status": "ready",
       "artifact_present": true,
-      "co_sha256": "f098a2815c2203125f5468e1010db52408e9cf06b640b02d5032841fb13350c6",
+      "co_sha256": "39ef2a29473576a845c53d0d9d86c72cb46c43a5eb45a276ec1046d00bdc181b",
       "device_flags": [
         "-fgpu-flush-denormals-to-zero",
         "-fno-offload-uniform-block",
@@ -2770,7 +1987,7 @@
       "elf_processor_id": 79,
       "undefined_symbols": [],
       "vgpr_count": 242,
-      "sgpr_count": 100,
+      "sgpr_count": 106,
       "vgpr_spill_count": 0,
       "sgpr_spill_count": 0,
       "group_segment_fixed_size": 70144,
@@ -2779,7 +1996,7 @@
       "private_segment_fixed_size": 0,
       "short_kernel": {
         "vgpr_count": 162,
-        "sgpr_count": 52,
+        "sgpr_count": 53,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
         "group_segment_fixed_size": 68096,
@@ -2790,34 +2007,90 @@
       "short_symbol": "opus_gemm_gfx950_b_vgpr_overlap_co_128x64x64x256_1x2_16x16x128_1x128x128_p4_bd2_pinA0C0_xcd1_contig0_ca17cb1_wg1_pub2_sa1_sb1_compact1_ahead7_out0__short",
       "short_max_k": 2048,
       "build_provenance": {
-        "record": "reports/opus_runtime_recovery_20261105/runtime_parity_continue_20261105/final_flags_probe_local/final_co20/55.json",
-        "hip_clang_path": "/root/workspace/opus-pin-toolchain-49c41889-restore-20261028/build/bin",
-        "kind": "runtime pipeline optimization; validated normal and short entries",
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
         "source_hashes": {
-          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "7fcf473766981ea28831a94051727823718f4737e77b67667243822a7420d3d0",
-          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a"
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "451d13796842f8fb58627e413f362e1be1099f3f3d4b46c3af61457ae94e98b5",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh": "3fce5ca892cb5654bddaaa27f2f2dc4a66640d0a03c80eb9d7a93ecd29355a5a",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
+        }
+      }
+    },
+    {
+      "kid": 33,
+      "name": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide1_vf1",
+      "image": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide1_vf1.co",
+      "symbol": "opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide1_sl0_sched0_vf1",
+      "pipeline": "pin_agpr",
+      "status": "ready",
+      "artifact_present": true,
+      "co_sha256": "10b97833746bb22f36b4249b442d14dc7bb4418cd93b17e3ea2295b9006b453e",
+      "device_flags": [
+        "-fgpu-flush-denormals-to-zero",
+        "-fno-offload-uniform-block",
+        "-fno-gpu-rdc",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-mllvm",
+        "--amdgpu-kernarg-preload-count=32",
+        "-mllvm",
+        "--amdgpu-mfma-vgpr-form",
+        "-mllvm",
+        "--lsr-drop-solution=1",
+        "-mllvm",
+        "-amdgpu-early-inline-all=true",
+        "-mllvm",
+        "-amdgpu-function-calls=false",
+        "-mllvm",
+        "-enable-post-misched=0",
+        "-Werror=unknown-attributes",
+        "-Werror=ignored-attributes"
+      ],
+      "strict_pin_placement_checked": true,
+      "strict_zero_spill_scratch": false,
+      "offload_arch": "gfx950",
+      "elf_machine": 224,
+      "elf_flags": 1359,
+      "elf_processor_id": 79,
+      "undefined_symbols": [],
+      "vgpr_count": 468,
+      "sgpr_count": 106,
+      "vgpr_spill_count": 0,
+      "sgpr_spill_count": 3,
+      "group_segment_fixed_size": 143616,
+      "kernarg_segment_size": 96,
+      "agpr_count": 212,
+      "private_segment_fixed_size": 0,
+      "preexisting_spill_metadata_diagnostic": "[build_co] warning: register spill/scratch for opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_sp32_u2_gm4_wide1_sl0_sched0_vf1: {'vgpr_count': 468, 'sgpr_count': 106, 'vgpr_spill_count': 0, 'sgpr_spill_count': 3, 'group_segment_fixed_size': 143616, 'kernarg_segment_size': 96, 'agpr_count': 212, 'private_segment_fixed_size': 0}",
+      "build_provenance": {
+        "hip_clang_path": "amdgpu-pin-op-dst clang 24 (49c41889)",
+        "kind": "x_scale tail for an M that is not a multiple of four; m_align 1",
+        "source_hashes": {
+          "opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "8e343c06ea39a35d3b4a54a2f44b983acc30c1644fb263d0c940a36f3054089e",
+          "opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh": "c7869ca2d1b751cb3da93d4de962430e2b9c1d2bb94735f8da248f760de5072d",
+          "opus_gemm_utils.cuh": "9fa8d8ccd9cab17c1fb453612bfbae7957181e3d377126bcfa361952eeed0b0c"
         }
       }
     }
   ],
   "summary": {
-    "declared_entities": 56,
-    "ready": 43,
-    "not_built": 13,
-    "strict_zero_spill_scratch_images": 31,
+    "declared_entities": 34,
+    "ready": 32,
+    "not_built": 2,
+    "strict_zero_spill_scratch_images": 22,
     "preexisting_pin_spill_metadata_ids": [
+      0,
+      1,
       2,
       3,
       4,
       5,
-      14,
-      16,
-      17,
-      18,
-      20,
-      26,
-      27,
-      28
+      6,
+      7,
+      8,
+      9,
+      10,
+      33
     ]
   },
   "renumber_provenance": {
