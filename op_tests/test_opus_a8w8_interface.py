@@ -198,9 +198,13 @@ def test_bpreshuffle_uses_opus_for_tuned_row(monkeypatch):
         return Y
 
     from aiter.ops import opus
-    from aiter.ops.opus import _arch
+    from aiter.ops.opus import _arch, compiled_kids
 
     monkeypatch.setattr(_arch, "_device_arch_and_cu", lambda _: ("gfx942", 304))
+    # This checks dispatch against a fake backend, not against the loaded
+    # module, whose real manifest does not list this gfx942 kid on a gfx950
+    # runner. test_opus_compiled_kid_fallback.py covers the compiled-kid gate.
+    monkeypatch.setattr(compiled_kids, "compiled_opus_kids", lambda: None)
     monkeypatch.setattr(general_a8w8, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(general_a8w8, "_hip_blockscale_supported", lambda: True)
     monkeypatch.setattr(
