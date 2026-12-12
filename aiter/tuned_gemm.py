@@ -838,6 +838,8 @@ def flydsl_gemm(
         policy=policy,
         out_dtype=None if skinny else otype,
         bpreshuffle=bpreshuffle,
+        # only a ktail1 row passes it, so every other call is unchanged
+        **({"k_tail": True} if flydsl_config.get("k_tail") else {}),
     )
 
     if bias is not None and fused_bias is None:

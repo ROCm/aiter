@@ -699,6 +699,7 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
                 args = launch.call_args.kwargs
                 self.assertEqual(args["k_stagger"], 0)
                 self.assertFalse(args["b_non_temporal"])
+                self.assertNotIn("k_tail", args)
                 self.assertNotEqual(args["policy"], "bs")
                 for field in (
                     "block_m",
@@ -999,6 +1000,132 @@ class TestHgemmInterleavePreshuffleRouting(unittest.TestCase):
                     stream=self.stream,
                     policy="tdmi",
                     bpreshuffle=True,
+                )
+            launch.assert_not_called()
+
+
+class TestHgemmKTailRouting(unittest.TestCase):
+    """ktail1 names reach the gfx950 full-tile kernel and nothing else."""
+
+    def setUp(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        import aiter.ops.flydsl.gemm_kernels as kernels
+
+        self.kernels = kernels
+        self.a = torch.empty((32, 300), dtype=torch.bfloat16)
+        self.b = torch.empty((128, 300), dtype=self.a.dtype)
+        self.out = torch.empty((32, 128), dtype=self.a.dtype)
+        self.stream = SimpleNamespace(device=self.a.device)
+        self.config = {
+            "block_m": 128,
+            "block_n": 128,
+            "block_k": 64,
+            "stages": 2,
+            "split_k": 1,
+            "m_waves": 2,
+            "n_waves": 2,
+            "k_waves": 1,
+            "group_m": 0,
+            "policy": "ft",
+        }
+        patcher = mock.patch.object(
+            torch.cuda, "stream", side_effect=lambda _: nullcontext()
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _name(self, gfx="gfx950", **override):
+        config = self.config | override
+        config["use_half_tile_interleaved"] = config["policy"] == "ht"
+        return self.kernels.flydsl_hgemm_kernel_name(
+            dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            config=config,
+            has_bias=False,
+            target_gfx=gfx,
+        )
+
+    def test_names_round_trip_and_stay_on_ft(self):
+        legacy = self._name()
+        self.assertEqual(self._name(k_tail=False), legacy)
+        tail = self._name(k_tail=True)
+        self.assertEqual(tail, legacy.replace("_ktail0_", "_ktail1_"))
+        self.assertIs(self.kernels.get_flydsl_hgemm_kernel_params(tail)["k_tail"], True)
+        self.assertIs(
+            self.kernels.get_flydsl_hgemm_kernel_params(legacy)["k_tail"], False
+        )
+        for gfx, override in (
+            ("gfx950", {"policy": "ht"}),
+            ("gfx950", {"policy": "sk"}),
+            ("gfx1250", {}),
+        ):
+            with (
+                self.subTest(gfx=gfx, **override),
+                self.assertRaisesRegex(ValueError, "k_tail"),
+            ):
+                self._name(gfx, k_tail=True, **override)
+        for name in (
+            tail.replace("_pft_", "_phti_"),
+            tail.replace("_pft_", "_pht_"),
+            tail.replace("_gfx950", "_gfx1250"),
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(self.kernels.get_flydsl_hgemm_kernel_params(name))
+
+    def test_tuned_row_forwards_k_tail_to_the_full_tile_kernel(self):
+        name = self._name(k_tail=True)
+        with (
+            mock.patch.object(self.kernels, "get_gfx_runtime", return_value="gfx950"),
+            mock.patch.object(torch.cuda, "current_stream", return_value=self.stream),
+            mock.patch.object(
+                self.kernels, "gemm_a16w16", return_value=self.out
+            ) as launch,
+        ):
+            actual = tuned.flydsl_gemm(
+                self.a,
+                self.b,
+                0,
+                otype=torch.bfloat16,
+                config={"kernelName": name},
+                out=self.out,
+            )
+        self.assertIs(actual, self.out)
+        self.assertIs(launch.call_args.kwargs["user_kwargs"]["k_tail"], True)
+
+    def test_default_launch_keeps_its_config_items(self):
+        with (
+            mock.patch.object(self.kernels, "get_gfx_runtime", return_value="gfx950"),
+            mock.patch.object(
+                self.kernels, "gemm_a16w16", return_value=self.out
+            ) as launch,
+        ):
+            self.kernels.flydsl_hgemm(
+                self.a, self.b, out=self.out, stream=self.stream, **self.config
+            )
+        self.assertNotIn("k_tail", launch.call_args.kwargs["user_kwargs"])
+
+    def test_k_tail_rejects_other_paths(self):
+        for gfx, override in (
+            ("gfx950", {"policy": "ht"}),
+            ("gfx950", {"policy": "sk"}),
+            ("gfx950", {"bpreshuffle": True}),
+            ("gfx1250", {}),
+        ):
+            with (
+                self.subTest(gfx=gfx, **override),
+                mock.patch.object(self.kernels, "get_gfx_runtime", return_value=gfx),
+                mock.patch.object(self.kernels, "gemm_a16w16") as launch,
+                self.assertRaisesRegex(ValueError, "k_tail"),
+            ):
+                self.kernels.flydsl_hgemm(
+                    self.a,
+                    self.b,
+                    out=self.out,
+                    stream=self.stream,
+                    k_tail=True,
+                    **(self.config | override),
                 )
             launch.assert_not_called()
 
