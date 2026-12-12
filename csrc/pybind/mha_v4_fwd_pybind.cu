@@ -29,8 +29,10 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("k_scale_mode"),
           py::arg("v_scale_mode"),
           py::arg("softmax_scale"),
-          py::arg("seqlens_k") = std::nullopt,
-          py::arg("lse")       = std::nullopt);
+          py::arg("seqlens_k")    = std::nullopt,
+          py::arg("lse")          = std::nullopt,
+          py::arg("causal_block") = 0,
+          py::arg("kv_splits")    = 1);
     m.def("fmha_v4_fwd_thd",
           &aiter::torch_itfs::fmha_v4_fwd_thd,
           py::arg("q"),
