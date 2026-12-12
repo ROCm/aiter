@@ -400,8 +400,8 @@
       "TILE_SIZE_MAX": 128
     },
     "D_GEQ_256.G_EQ_8.DT_fp8_nvfp4_fp4pt": {
-      "BLOCK_M": 64,
-      "num_warps": 2,
+      "BLOCK_M": 128,
+      "num_warps": 4,
       "waves_per_eu": 1,
       "LOOP_VARIANT": 2,
       "NUM_BUFFERS": 2,

@@ -863,6 +863,60 @@ class TDMKVLoader:
             )
 
     @gluon.jit
+    def load_k_half_from_shared(
+        self,
+        h: gl.constexpr,
+        wait_count,
+        buffer_id=0,
+        skip_wait: gl.constexpr = False,
+        later: gl.constexpr = None,
+    ):
+        # NVFP4 K: keys [h * TILE_SIZE / 2, (h + 1) * TILE_SIZE / 2) of the tile, packed e2m1 [HEAD_SIZE // 2,
+        # TILE_SIZE // 2] in the layout split_subtile gives a half (attention_loop_tensor_subtile_split_kv_half)
+        gl.static_assert(self.cfg.KV_NVFP4, "half-tile K reads: NVFP4 K only")
+        if not skip_wait:
+            gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(self.cfg, wait_count, later))
+        SUB: gl.constexpr = self.cfg.TILE_SIZE // 2
+        return (
+            _nvfp4_k_view(self.cfg, self.k_shared.index(buffer_id))
+            .slice(h * SUB, SUB, dim=1)
+            .load(layout=self.cfg.k_layout)
+        )
+
+    @gluon.jit
+    def load_v_half_from_shared(
+        self,
+        h: gl.constexpr,
+        wait_count,
+        buffer_id=0,
+        skip_wait: gl.constexpr = False,
+        later: gl.constexpr = None,
+    ):
+        # fp4pt V: head dims [h * HEAD_SIZE / 2, (h + 1) * HEAD_SIZE / 2) of the tile (bytes [h * HEAD_SIZE / 4,
+        # (h + 1) * HEAD_SIZE / 4) of its packed rows), repacked as split_subtile gives a half
+        gl.static_assert(self.cfg.V_FP4PT, "half-tile V reads: fp4pt V only")
+        if not skip_wait:
+            gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(self.cfg, wait_count, later))
+        HALF_BYTES: gl.constexpr = self.cfg.HEAD_SIZE // 4
+        return gl.amd.gfx1250.load_shared_fp4_repacked(
+            self.lds_unshuffle_v(buffer_id).slice(h * HALF_BYTES, HALF_BYTES, dim=1),
+            layout=self.cfg.v_packed_layout,
+        )
+
+    @gluon.jit
+    def load_k_scales_half_from_shared(self, h: gl.constexpr, buffer_id=0):
+        # NVFP4 K: the scales of key rows [h * TILE_SIZE / 2, (h + 1) * TILE_SIZE / 2), as split_k_scales gives a
+        # half (the caller waited for the load's ops)
+        gl.static_assert(self.cfg.KV_NVFP4, "half-tile K scale reads: NVFP4 K only")
+        SUB: gl.constexpr = self.cfg.TILE_SIZE // 2
+        return (
+            _nvfp4_scales_view(self.cfg, self.k_scales_shared.index(buffer_id))
+            .slice(h * SUB, SUB, dim=0)
+            .load(layout=self.cfg.k_scales_sub_layout)
+            .to(gl.float8e4nv, bitcast=True)
+        )
+
+    @gluon.jit
     def load_k_scales_from_shared(self, wait_count=0, buffer_id=0):
         # NVFP4 K: the page's scales (load_k_from_shared waited for both of the page's ops)
         if self.cfg.KV_NVFP4:
@@ -1332,6 +1386,60 @@ class TDMGatherKVLoader:
             ).to(target_dtype)
 
     @gluon.jit
+    def load_k_half_from_shared(
+        self,
+        h: gl.constexpr,
+        wait_count,
+        buffer_id=0,
+        skip_wait: gl.constexpr = False,
+        later: gl.constexpr = None,
+    ):
+        # NVFP4 K: keys [h * TILE_SIZE / 2, (h + 1) * TILE_SIZE / 2) of the tile, packed e2m1 [HEAD_SIZE // 2,
+        # TILE_SIZE // 2] in the layout split_subtile gives a half (attention_loop_tensor_subtile_split_kv_half)
+        gl.static_assert(self.cfg.KV_NVFP4, "half-tile K reads: NVFP4 K only")
+        if not skip_wait:
+            gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(self.cfg, wait_count, later))
+        SUB: gl.constexpr = self.cfg.TILE_SIZE // 2
+        return (
+            _nvfp4_k_view(self.cfg, self.k_shared.index(buffer_id))
+            .slice(h * SUB, SUB, dim=1)
+            .load(layout=self.cfg.k_layout)
+        )
+
+    @gluon.jit
+    def load_v_half_from_shared(
+        self,
+        h: gl.constexpr,
+        wait_count,
+        buffer_id=0,
+        skip_wait: gl.constexpr = False,
+        later: gl.constexpr = None,
+    ):
+        # fp4pt V: head dims [h * HEAD_SIZE / 2, (h + 1) * HEAD_SIZE / 2) of the tile (bytes [h * HEAD_SIZE / 4,
+        # (h + 1) * HEAD_SIZE / 4) of its packed rows), repacked as split_subtile gives a half
+        gl.static_assert(self.cfg.V_FP4PT, "half-tile V reads: fp4pt V only")
+        if not skip_wait:
+            gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(self.cfg, wait_count, later))
+        HALF_BYTES: gl.constexpr = self.cfg.HEAD_SIZE // 4
+        return gl.amd.gfx1250.load_shared_fp4_repacked(
+            self.lds_unshuffle_v(buffer_id).slice(h * HALF_BYTES, HALF_BYTES, dim=1),
+            layout=self.cfg.v_packed_layout,
+        )
+
+    @gluon.jit
+    def load_k_scales_half_from_shared(self, h: gl.constexpr, buffer_id=0):
+        # NVFP4 K: the scales of key rows [h * TILE_SIZE / 2, (h + 1) * TILE_SIZE / 2), as split_k_scales gives a
+        # half (the caller waited for the load's ops)
+        gl.static_assert(self.cfg.KV_NVFP4, "half-tile K scale reads: NVFP4 K only")
+        SUB: gl.constexpr = self.cfg.TILE_SIZE // 2
+        return (
+            _nvfp4_scales_view(self.cfg, self.k_scales_shared.index(buffer_id))
+            .slice(h * SUB, SUB, dim=0)
+            .load(layout=self.cfg.k_scales_sub_layout)
+            .to(gl.float8e4nv, bitcast=True)
+        )
+
+    @gluon.jit
     def load_k_scales_from_shared(self, wait_count=0, buffer_id=0):
         # NVFP4 K: the tile's scales (load_k_from_shared waited for both of the load's ops)
         if self.cfg.KV_NVFP4:
@@ -1605,7 +1713,7 @@ class AttentionProgram:
         if self.cfg.KV_NVFP4:
             return gl.amd.gfx1250.wmma_scaled(
                 self.q,
-                self.q_scales,
+                self.q_scales if self.cfg.Q_NVFP4 else 0,
                 "e2m1" if self.cfg.Q_NVFP4 else "e4m3",
                 k,
                 k_scales,
@@ -2050,7 +2158,7 @@ class AttentionProgram:
             # NVFP4 K: the scaled WMMA of compute_qk on one key half
             return gl.amd.gfx1250.wmma_scaled(
                 self.q,
-                self.q_scales,
+                self.q_scales if self.cfg.Q_NVFP4 else 0,
                 "e2m1" if self.cfg.Q_NVFP4 else "e4m3",
                 k,
                 k_scales,
@@ -2142,7 +2250,7 @@ def _v_pt_scales(pgm, kv_loader, v, buffer_id, j, MASK: gl.constexpr):
         s_c = kv_loader.load_v_pt_scales(buffer_id, cfg.v_pt_scales_max_layout)
         if MASK:
             s_c = pgm.mask_v_pt_scales(s_c, j, cfg.v_pt_scales_max_layout)
-        return s, pgm.v_pt_exponent(gl.max(s_c, axis=0))
+        return s, pgm.v_pt_exponent(reduce_max_prop_nan(s_c, 0))
     else:
         return v, v
 
@@ -2828,6 +2936,309 @@ def attention_loop_tensor_subtile_split(
 
 
 @gluon.jit
+def _subtile_max_update(pgm, qk0, qk1, M, M_SCALED: gl.constexpr):
+    """The running max over the tile's two QK halves (relabelled to pv_layout). M_SCALED: M in the exp2 domain
+    (times QK_scale), one row multiply a tile; else M in unscaled QK units, as attention_loop_tensor_subtile_split,
+    sinks and store_partial take it. Returns (qk0, qk1, M, m_ij_scaled, alpha)."""
+    QK_scale = pgm.QK_scale
+    qk0 = gl.convert_layout(qk0, pgm.cfg.pv_layout, assert_trivial=True)
+    qk1 = gl.convert_layout(qk1, pgm.cfg.pv_layout, assert_trivial=True)
+    qk = pgm.concat_subtile(qk0, qk1)
+    if M_SCALED:
+        m = reduce_max_prop_nan(qk, -1) * QK_scale
+        m_ij_scaled = elementwise_max_prop_nan(M, m)
+        m_diff_scaled = M - m_ij_scaled
+        M_new = m_ij_scaled
+    else:
+        m = reduce_max_prop_nan(qk, -1)
+        m_ij = elementwise_max_prop_nan(M, m)
+        m_ij_scaled = m_ij * QK_scale
+        m_diff_scaled = M * QK_scale - m_ij_scaled
+        M_new = m_ij
+    alpha = gl.exp2(m_diff_scaled)
+    return qk0, qk1, M_new, m_ij_scaled, alpha
+
+
+@gluon.jit
+def attention_loop_tensor_subtile_split_kv_half(
+    pgm,
+    kv_loader,
+    q,
+    M,
+    L,
+    acc0,
+    acc1,
+    M_SCALED: gl.constexpr = False,
+):
+    """A8K4V4PT variation of attention_loop_tensor_subtile_split: the K and V halves are read from LDS one stage
+    before their WMMA, as in mha_mxfp8 (NVFP4 K + fp4pt V, two LDS buffers). Each K half
+    is read with the scales of its keys, the V scales with V half 0. Per iter j:
+        S1: QK-0 of tile j+1 + read K-1 of j+1   (+ SM1-A of j)
+        S2: QK-1 of j+1     + read V-0, V-1 of j (+ SM1-B of j)
+        S3: PV-0 of j                           (+ SM0 of j+1)
+        S4: PV-1 of j       + read K-0 of j+2   (+ SM0-B of j+1)
+    TDM loads: K of tiles 0, 1 and V of tile 0, then K of tile 2, before the loop; V of j+1 in S1 and K of j+3 in
+    S3 of iter j. A TDM load refills a buffer only after both of its halves are read.
+    M_SCALED: the running max in the exp2 domain, one row multiply a tile fewer; the returned M is then scaled.
+    Only without sinks (M starts at -inf) and without split-KV (nothing reads M after the loop).
+    """
+    cfg: gl.constexpr = pgm.cfg
+    gl.static_assert(cfg.KV_NVFP4 and cfg.V_FP4PT, "kv_half loop: NVFP4 K and fp4pt V")
+    gl.static_assert(cfg.NUM_BUFFERS == 2, "kv_half loop: two LDS buffers")
+    QK_scale = pgm.QK_scale
+
+    # Buffer rotation (2 buffers): tile m in slot m % 2; buf_tile_next2 (tile j+2) aliases buf_tile_cur (tile j)
+    physical_block_idx = kv_loader.load_block_ids(pgm.tile_start)
+    next_physical_block_idx = kv_loader.load_block_ids(pgm.tile_start + 1)
+    next2_physical_block_idx = kv_loader.load_block_ids(pgm.tile_start + 2)
+    next3_physical_block_idx = kv_loader.load_block_ids(pgm.tile_start + 3)
+    buf_tile_cur: gl.int32 = 0
+    buf_tile_next: gl.int32 = 1
+    buf_tile_next2: gl.int32 = 0
+
+    # ---- Prologue: K of tiles 0, 1 and V of tile 0 in flight, then K of tile 2; QK of tile 0; K-0 of tile 1 read ----
+    kv_loader.load_k_to_shared(physical_block_idx, buffer_id=buf_tile_cur)
+    kv_loader.load_k_to_shared(next_physical_block_idx, buffer_id=buf_tile_next)
+    kv_loader.load_v_to_shared(physical_block_idx, buffer_id=buf_tile_cur)
+
+    # K_0; in flight after it: K_1, V_0
+    gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(cfg, 2, "KV"))
+    k0 = kv_loader.load_k_half_from_shared(
+        0, wait_count=0, buffer_id=buf_tile_cur, skip_wait=True
+    )
+    ks0 = kv_loader.load_k_scales_half_from_shared(0, buffer_id=buf_tile_cur)
+    k1 = kv_loader.load_k_half_from_shared(
+        1, wait_count=0, buffer_id=buf_tile_cur, skip_wait=True
+    )
+    ks1 = kv_loader.load_k_scales_half_from_shared(1, buffer_id=buf_tile_cur)
+    # tile 0's K is in registers: its buffer takes tile 2
+    kv_loader.load_k_to_shared(next2_physical_block_idx, buffer_id=buf_tile_next2)
+
+    qk0 = pgm.compute_qk_subtile(k0, ks0)
+    qk1 = pgm.compute_qk_subtile(k1, ks1)
+    if cfg.CAUSAL and pgm.tile_start >= pgm.safe_tile_end:
+        qk0 = pgm.apply_mask_qk_subtile(qk0, pgm.tile_start, 0)
+        qk1 = pgm.apply_mask_qk_subtile(qk1, pgm.tile_start, 1)
+    qk0, qk1, M, m_ij_scaled, alpha = _subtile_max_update(pgm, qk0, qk1, M, M_SCALED)
+
+    # K-0 of tile 1 (and its half-0 scales); in flight after it: V_0, K_2
+    gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(cfg, 2, "VK"))
+    k0 = kv_loader.load_k_half_from_shared(
+        0, wait_count=0, buffer_id=buf_tile_next, skip_wait=True
+    )
+    ks0 = kv_loader.load_k_scales_half_from_shared(0, buffer_id=buf_tile_next)
+    qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
+    qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
+    p0 = gl.exp2(qk0_shifted)
+
+    # ---- Steady-state loop ----
+    # Carry: k0, ks0 (tile j+1), p0, qk1_shifted, alpha, M. In flight at iter j entry: V_j, K_{j+2}.
+    tile_end = gl.maximum(3, pgm.tile_end)
+    for j in range(pgm.tile_start, tile_end - 3):
+        next4_physical_block_idx = kv_loader.load_block_ids(j + 4)
+
+        # --- S1: QK sub 0 of j+1 + K-1 of j+1 + SM1-A of j ---
+        qk0 = pgm.compute_qk_subtile(k0, ks0)
+        k1 = kv_loader.load_k_half_from_shared(
+            1, wait_count=0, buffer_id=buf_tile_next, skip_wait=True
+        )
+        ks1 = kv_loader.load_k_scales_half_from_shared(1, buffer_id=buf_tile_next)
+        p1 = gl.exp2(qk1_shifted)
+        acc0 = acc0 * alpha[:, None]
+        acc1 = acc1 * alpha[:, None]
+        # tile j-1's V was read in iter j-1: its buffer takes tile j+1
+        kv_loader.load_v_to_shared(next_physical_block_idx, buffer_id=buf_tile_next)
+
+        gl.amd.hint.sched_barrier()
+
+        # --- S2: QK sub 1 of j+1 + V of j (and its scales) + SM1-B of j ---
+        # V_j; in flight after it: K_{j+2}, V_{j+1}
+        gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(cfg, 2, "KV"))
+        qk1 = pgm.compute_qk_subtile(k1, ks1)
+        vs, ve = _v_pt_scales(pgm, kv_loader, None, buf_tile_cur, j, False)
+        v0 = kv_loader.load_v_half_from_shared(
+            0, wait_count=0, buffer_id=buf_tile_cur, skip_wait=True
+        )
+        p = pgm.concat_subtile(p0, p1)
+        l_ij = gl.sum(p, 1)
+        L = L * alpha + l_ij
+
+        gl.amd.hint.sched_barrier()
+
+        v1 = kv_loader.load_v_half_from_shared(
+            1, wait_count=0, buffer_id=buf_tile_cur, skip_wait=True
+        )
+        p, p_scales = _p_for_pv(pgm, p, vs, ve, q.dtype)
+
+        gl.amd.hint.sched_barrier()
+
+        # --- S3: PV sub 0 of j + SM0 of j+1 ---
+        acc0 = _pv_half(pgm, p, v0, acc0, p_scales)
+        qk0, qk1, M, m_ij_scaled, alpha = _subtile_max_update(
+            pgm, qk0, qk1, M, M_SCALED
+        )
+        # tile j+1's K is in registers (S1): its buffer takes tile j+3
+        kv_loader.load_k_to_shared(next3_physical_block_idx, buffer_id=buf_tile_next)
+
+        gl.amd.hint.sched_barrier()
+
+        # --- S4: PV sub 1 of j + K-0 of j+2 (and its half-0 scales) + SM0-B of j+1 ---
+        # K_{j+2}; in flight after it: V_{j+1}, K_{j+3}
+        gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(cfg, 2, "VK"))
+        acc1 = _pv_half(pgm, p, v1, acc1, p_scales)
+        k0 = kv_loader.load_k_half_from_shared(
+            0, wait_count=0, buffer_id=buf_tile_next2, skip_wait=True
+        )
+        ks0 = kv_loader.load_k_scales_half_from_shared(0, buffer_id=buf_tile_next2)
+        qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
+        qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
+        p0 = gl.exp2(qk0_shifted)
+
+        next_physical_block_idx, next2_physical_block_idx, next3_physical_block_idx = (
+            next2_physical_block_idx,
+            next3_physical_block_idx,
+            next4_physical_block_idx,
+        )
+        buf_tile_cur, buf_tile_next, buf_tile_next2 = (
+            buf_tile_next,
+            buf_tile_cur,
+            buf_tile_next,
+        )
+
+    # ---- Epilogue (3 remaining tiles: L=tile_end-3, L+1, L+2); in flight: V_L, K_{L+2} ----
+    # the epilogue's tiles may lie past kv_end (tile_end is at least 3): fp4pt masks their scales
+    epilogue_t_2 = tile_end - 2
+    epilogue_t_3 = tile_end - 1
+
+    # --- S1: QK sub 0 of L+1 + K-1 of L+1 + SM1-A of L ---
+    qk0 = pgm.compute_qk_subtile(k0, ks0)
+    k1 = kv_loader.load_k_half_from_shared(
+        1, wait_count=0, buffer_id=buf_tile_next, skip_wait=True
+    )
+    ks1 = kv_loader.load_k_scales_half_from_shared(1, buffer_id=buf_tile_next)
+    p1 = gl.exp2(qk1_shifted)
+    acc0 = acc0 * alpha[:, None]
+    acc1 = acc1 * alpha[:, None]
+    if cfg.CAUSAL and epilogue_t_2 >= pgm.safe_tile_end:
+        qk0 = pgm.apply_mask_qk_subtile(qk0, epilogue_t_2, 0)
+    # tile L-1's V was read: its buffer takes tile L+1
+    kv_loader.load_v_to_shared(next_physical_block_idx, buffer_id=buf_tile_next)
+
+    gl.amd.hint.sched_barrier()
+
+    # --- S2: QK sub 1 of L+1 + V-0 of L + SM1-B of L ---
+    # V_L; in flight after it: K_{L+2}, V_{L+1}
+    gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(cfg, 2, "KV"))
+    qk1 = pgm.compute_qk_subtile(k1, ks1)
+    if cfg.CAUSAL and epilogue_t_2 >= pgm.safe_tile_end:
+        qk1 = pgm.apply_mask_qk_subtile(qk1, epilogue_t_2, 1)
+    vs, ve = _v_pt_scales(pgm, kv_loader, None, buf_tile_cur, tile_end - 3, True)
+    v0 = kv_loader.load_v_half_from_shared(
+        0, wait_count=0, buffer_id=buf_tile_cur, skip_wait=True
+    )
+    p = pgm.concat_subtile(p0, p1)
+    l_ij = gl.sum(p, 1)
+    L = L * alpha + l_ij
+    p, p_scales = _p_for_pv(pgm, p, vs, ve, q.dtype)
+
+    gl.amd.hint.sched_barrier()
+
+    # --- S3: PV sub 0 of L + V-1 of L + SM0 of L+1 ---
+    acc0 = _pv_half(pgm, p, v0, acc0, p_scales)
+    v1 = kv_loader.load_v_half_from_shared(
+        1, wait_count=0, buffer_id=buf_tile_cur, skip_wait=True
+    )
+    qk0, qk1, M, m_ij_scaled, alpha = _subtile_max_update(pgm, qk0, qk1, M, M_SCALED)
+
+    gl.amd.hint.sched_barrier()
+
+    # --- S4: PV sub 1 of L + K-0 of L+2 + SM0-B of L+1 ---
+    # K_{L+2}; in flight after it: V_{L+1}
+    gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(cfg, 1, "V"))
+    acc1 = _pv_half(pgm, p, v1, acc1, p_scales)
+    k0 = kv_loader.load_k_half_from_shared(
+        0, wait_count=0, buffer_id=buf_tile_next2, skip_wait=True
+    )
+    ks0 = kv_loader.load_k_scales_half_from_shared(0, buffer_id=buf_tile_next2)
+    # tile L's V is in registers (S3): its buffer takes tile L+2
+    kv_loader.load_v_to_shared(next2_physical_block_idx, buffer_id=buf_tile_next2)
+    qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
+    qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
+    p0_next = gl.exp2(qk0_shifted)
+
+    gl.amd.hint.sched_barrier()
+
+    # --- S1: QK sub 0 of L+2 + K-1 of L+2 + SM1-A of L+1 ---
+    qk0 = pgm.compute_qk_subtile(k0, ks0)
+    k1 = kv_loader.load_k_half_from_shared(
+        1, wait_count=0, buffer_id=buf_tile_next2, skip_wait=True
+    )
+    ks1 = kv_loader.load_k_scales_half_from_shared(1, buffer_id=buf_tile_next2)
+    acc0 = acc0 * alpha[:, None]
+    acc1 = acc1 * alpha[:, None]
+    p1_next = gl.exp2(qk1_shifted)
+    p = pgm.concat_subtile(p0_next, p1_next)
+    qk0 = pgm.apply_mask_qk_subtile(qk0, epilogue_t_3, 0)
+
+    gl.amd.hint.sched_barrier()
+
+    # --- S2: QK sub 1 of L+2 + V-0 of L+1 + SM1-B of L+1 ---
+    qk1 = pgm.compute_qk_subtile(k1, ks1)
+    qk1 = pgm.apply_mask_qk_subtile(qk1, epilogue_t_3, 1)
+    # V_{L+1}; in flight after it: V_{L+2}
+    gl.amd.gfx1250.tdm.async_wait(_tdm_ops_after(cfg, 1, "V"))
+    v0 = kv_loader.load_v_half_from_shared(
+        0, wait_count=0, buffer_id=buf_tile_next, skip_wait=True
+    )
+    vs, ve = _v_pt_scales(pgm, kv_loader, None, buf_tile_next, epilogue_t_2, True)
+    l_ij = gl.sum(p, 1)
+    L = L * alpha + l_ij
+    p, p_scales = _p_for_pv(pgm, p, vs, ve, q.dtype)
+
+    gl.amd.hint.sched_barrier()
+
+    # --- S3: PV sub 0 of L+1 + V-1 of L+1 + SM0 of L+2 ---
+    acc0 = _pv_half(pgm, p, v0, acc0, p_scales)
+    v1 = kv_loader.load_v_half_from_shared(
+        1, wait_count=0, buffer_id=buf_tile_next, skip_wait=True
+    )
+    qk0, qk1, M, m_ij_scaled, alpha = _subtile_max_update(pgm, qk0, qk1, M, M_SCALED)
+
+    gl.amd.hint.sched_barrier()
+
+    # --- S4: PV sub 1 of L+1 + V-0 of L+2 + SM0-B of L+2 ---
+    # V_{L+2}, the last load
+    gl.amd.gfx1250.tdm.async_wait(0)
+    acc1 = _pv_half(pgm, p, v1, acc1, p_scales)
+    vs, ve = _v_pt_scales(pgm, kv_loader, None, buf_tile_next2, epilogue_t_3, True)
+    v0 = kv_loader.load_v_half_from_shared(
+        0, wait_count=0, buffer_id=buf_tile_next2, skip_wait=True
+    )
+    qk0_shifted = qk0 * QK_scale - m_ij_scaled[:, None]
+    qk1_shifted = qk1 * QK_scale - m_ij_scaled[:, None]
+    p0_next = gl.exp2(qk0_shifted)
+    p1_next = gl.exp2(qk1_shifted)
+    p = pgm.concat_subtile(p0_next, p1_next)
+
+    gl.amd.hint.sched_barrier()
+
+    # ---- Final SM1 + PV for L+2 ----
+    acc0 = acc0 * alpha[:, None]
+    l_ij = gl.sum(p, 1)
+    L = L * alpha + l_ij
+    p, p_scales = _p_for_pv(pgm, p, vs, ve, q.dtype)
+    acc0 = _pv_half(pgm, p, v0, acc0, p_scales)
+    v1 = kv_loader.load_v_half_from_shared(
+        1, wait_count=0, buffer_id=buf_tile_next2, skip_wait=True
+    )
+    acc1 = acc1 * alpha[:, None]
+    acc1 = _pv_half(pgm, p, v1, acc1, p_scales)
+    acc = pgm.concat_subtile(acc0, acc1)
+
+    return M, L, acc
+
+
+@gluon.jit
 def load_q(
     cfg,
     query_ptr,
@@ -3327,15 +3738,28 @@ def _unified_attention_gluon_kernel_2d(
         acc1 = gl.zeros(
             [BLOCK_M, HEAD_SIZE // 2], dtype=gl.float32, layout=cfg.pv_layout
         )
-        M, L, acc = attention_loop_tensor_subtile_split(
-            pgm,
-            kv_loader,
-            q,
-            M,
-            L,
-            acc0,
-            acc1,
-        )
+        if V_FP4PT:
+            # A8K4V4PT: the K / V halves read from LDS one stage before their WMMA
+            M, L, acc = attention_loop_tensor_subtile_split_kv_half(
+                pgm,
+                kv_loader,
+                q,
+                M,
+                L,
+                acc0,
+                acc1,
+                M_SCALED=not USE_SINKS and NUM_SPLITS == 1,
+            )
+        else:
+            M, L, acc = attention_loop_tensor_subtile_split(
+                pgm,
+                kv_loader,
+                q,
+                M,
+                L,
+                acc0,
+                acc1,
+            )
 
     if NUM_SPLITS > 1:
         # Split-KV: emit un-reduced partials; the reduction happens separately.
