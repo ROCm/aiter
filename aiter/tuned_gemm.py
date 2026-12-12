@@ -44,6 +44,63 @@ def _get_flydsl_gemm_kernels():
     return gemm_kernels
 
 
+def _gfx1250_gluon_a16w16_has_config(N, K):
+    """Whether Triton (gluon) has a gfx1250 A16W16 config made for this (N, K)."""
+    from aiter.ops.triton.utils.config_utils import resolve_config_dir
+
+    # The file's "any" entry covers the M buckets it does not list, so a file for (N, K), not
+    # get_gemm_config's is_tuned for this M, tells whether Triton runs a config made for this shape.
+    cfg_dir = resolve_config_dir("gemm", "GEMM-A16W16", backend="gluon")
+    return os.path.isfile(f"{cfg_dir}/GEMM-A16W16-N={N}-K={K}.json")
+
+
+def _gfx1250_flydsl_default_kernel(M, N, K, bias, dtype, otype):
+    """The FlyDSL kernel for a gfx1250 BF16 GEMM without a tuned row, or None.
+
+    The limits come from timing these two FlyDSL configs against Triton's gluon DEFAULT.json on a 256-CU gfx1250 B0,
+    over the untuned BF16 CSV shapes with N >= 4096 and K >= 512 (FlyDSL 0.4.0; the limits again with 0.5.5). FlyDSL
+    was faster for M from 512 to 1024 and above 4096, and not for 1024 < M <= 4096, the M_LEQ_2048 and M_LEQ_4096
+    buckets of that file. With fewer tiles Triton was faster, and K < 512 is too short for the 4-stage pipeline.
+    op_tests/op_benchmarks/flydsl/bench_gfx1250_bf16_default.py repeats the measurement.
+    """
+    if dtype != dtypes.bf16 or otype not in (dtypes.bf16, dtypes.fp32):
+        return None
+    # flydsl_gemm adds a bias it cannot fuse in the bias dtype, so a BF16 bias would round an FP32 output.
+    if bias and otype == dtypes.fp32:
+        return None
+    if M < 512 or N < 4096 or K < 512:
+        return None
+    # Tied to the gfx1250 gluon DEFAULT.json buckets, which TestGfx1250DefaultDispatch pins; measure again when they change.
+    if 1024 < M <= 4096:
+        return None
+    big = M > 768
+    config = {
+        "block_m": 256 if big else 128,
+        "block_n": 128,
+        "block_k": 64,
+        "stages": 4,
+        "split_k": 1,
+        "m_waves": 4 if big else 2,
+        "n_waves": 2,
+        "k_waves": 1,
+        "group_m": 0,
+        "use_half_tile_interleaved": False,
+    }
+    return _get_flydsl_gemm_kernels().flydsl_hgemm_kernel_name(
+        dtype=dtype, out_dtype=otype, config=config, has_bias=bias, target_gfx="gfx1250"
+    )
+
+
+def _gfx1250_flydsl_c_fits(M, N, kernel_name):
+    """Whether the gfx1250 FlyDSL kernel can write all of a contiguous M x N output C."""
+    params = _get_flydsl_gemm_kernels().get_flydsl_hgemm_kernel_params(kernel_name)
+    block_m = params["block_m"]
+    out_bytes = 4 if params["out_dtype"] == "fp32" else 2
+    # C takes 32-bit byte offsets and a 32-bit record count, which alone drops the last tile's rows past M;
+    # those rows wrap onto the first rows of C once they reach 2^32.
+    return -(-M // block_m) * block_m * N * out_bytes < 1 << 32
+
+
 this_dir = os.path.dirname(os.path.abspath(__file__))
 
 extensions_created = False
@@ -355,8 +412,27 @@ def get_GEMM_A16W16_config(
                 and not scaleAB
                 and eval(dtype) in (dtypes.bf16, dtypes.fp16)
             ):
-                default_config["libtype"] = "triton"
-                default_config["solidx"] = 0
+                # An (N, K) with its own Triton config can beat FlyDSL, so FlyDSL only replaces
+                # Triton's default config, and only on the 256-CU gfx1250 where its limits were measured.
+                kernel_name = None
+                if (
+                    gfx == "gfx1250"
+                    and cu_num == 256
+                    and not _gfx1250_gluon_a16w16_has_config(N, K)
+                ):
+                    kernel_name = _gfx1250_flydsl_default_kernel(
+                        M, N, K, bias, eval(dtype), eval(otype)
+                    )
+                if kernel_name is not None and _gfx1250_flydsl_c_fits(
+                    M, N, kernel_name
+                ):
+                    default_config["libtype"] = "flydsl"
+                    default_config["solidx"] = 0
+                    default_config["splitK"] = 1
+                    default_config["kernelName"] = kernel_name
+                else:
+                    default_config["libtype"] = "triton"
+                    default_config["solidx"] = 0
             else:
                 default_config["libtype"] = "torch"
                 default_config["solidx"] = 0

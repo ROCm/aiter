@@ -11,6 +11,7 @@ Run:
 """
 
 import csv
+import json
 import types
 import unittest
 from pathlib import Path
@@ -347,6 +348,144 @@ class TestGfx1250FlydslCandidates(unittest.TestCase):
                     self.assertIn(
                         f"{prefix}t16x16x128x6_ks8{suffix}ptdm_gfx1250", names(configs)
                     )
+
+
+class TestGfx1250DefaultDispatch(unittest.TestCase):
+    """gfx1250 shapes without a tuned row: Triton where the (N, K) has its own config, else FlyDSL where it beats
+    Triton's default config and can write C, else Triton's default config.
+    """
+
+    def _default(
+        self, m, n, k, dtype=BF16, otype=BF16, bias=False, gfx="gfx1250", cu_num=256
+    ):
+        from aiter.ops.triton.utils._triton import arch_info
+
+        patches = [
+            mock.patch.object(tuned, "get_GEMM_A16W16_config_", dict),
+            mock.patch.object(tuned, "get_gfx_runtime", lambda: gfx),
+            mock.patch.object(tuned, "get_cu_num", lambda: cu_num),
+            mock.patch.object(tuned, "get_padded_m", lambda m_, _n, _k, _gl: m_),
+            mock.patch.object(arch_info, "get_arch", lambda: gfx),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        tuned.get_GEMM_A16W16_config.cache_clear()
+        self.addCleanup(tuned.get_GEMM_A16W16_config.cache_clear)
+        return tuned.get_GEMM_A16W16_config(m, n, k, bias, dtype, otype)
+
+    def test_large_shapes_take_flydsl(self):
+        for m, tile in (
+            (512, "_t128x128x64x4_"),
+            (1024, "_t256x128x64x4_"),
+            (4097, "_t256x128x64x4_"),
+        ):
+            config = self._default(m, 4096, 4096)
+            self.assertEqual(config["libtype"], "flydsl")
+            self.assertIn(tile, config["kernelName"])
+            params = tuned._get_flydsl_gemm_kernels().get_flydsl_hgemm_kernel_params(
+                config["kernelName"]
+            )
+            self.assertIsNotNone(params, config["kernelName"])
+
+    def test_only_the_measured_device_takes_flydsl(self):
+        # The limits were measured on a 256-CU gfx1250 B0; gfx1250-strict and other CU counts keep Triton.
+        self.assertEqual(self._default(8192, 4096, 4096)["libtype"], "flydsl")
+        self.assertEqual(
+            self._default(8192, 4096, 4096, gfx="gfx1250-strict")["libtype"], "triton"
+        )
+        self.assertEqual(
+            self._default(8192, 4096, 4096, cu_num=96)["libtype"], "triton"
+        )
+
+    def test_triton_default_buckets_are_the_measured_ones(self):
+        # The M limits of the FlyDSL default were measured against these buckets. When a retune changes them, run
+        # op_tests/op_benchmarks/flydsl/bench_gfx1250_bf16_default.py again and update the limits and this table.
+        def bucket(block_m, block_n, block_k, buffers, waves_per_eu):
+            return {
+                "BLOCK_M": block_m,
+                "BLOCK_N": block_n,
+                "BLOCK_K": block_k,
+                "NUM_BUFFERS": buffers,
+                "num_warps": 4,
+                "kernel_type": "bandwidth_bound",
+                "waves_per_eu": waves_per_eu,
+                "REGISTER_STORE": 0,
+            }
+
+        measured = {
+            "M_LEQ_512": bucket(64, 64, 128, 4, 0),
+            "M_LEQ_1024": bucket(64, 64, 256, 4, 0),
+            "M_LEQ_2048": bucket(128, 128, 128, 4, 0),
+            "M_LEQ_4096": bucket(128, 128, 64, 6, 1),
+            "M_LEQ_8192": bucket(128, 128, 64, 4, 4),
+            "any": bucket(128, 128, 64, 4, 4),
+        }
+        path = Path(tuned.__file__).parent / (
+            "ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/DEFAULT.json"
+        )
+        buckets = json.loads(path.read_text())
+        self.assertEqual({key: buckets.get(key) for key in measured}, measured)
+
+    def test_other_shapes_stay_on_triton(self):
+        fp16 = str(torch.float16)
+        cases = [
+            (256, 4096, 4096, BF16),  # M below 512
+            (1025, 4096, 4096, BF16),  # 1024 < M <= 4096
+            (4096, 4096, 4096, BF16),
+            (8192, 2048, 4096, BF16),  # N below 4096
+            (8192, 4096, 256, BF16),  # K below 512
+            (8192, 5120, 5120, BF16),  # Triton has a gfx1250 config for this (N, K)
+            (8192, 4096, 4096, fp16),
+        ]
+        for m, n, k, dtype in cases:
+            config = self._default(m, n, k, dtype, dtype)
+            self.assertEqual(config["libtype"], "triton", (m, n, k, dtype))
+
+    def test_outputs_past_the_flydsl_offsets_stay_on_triton(self):
+        fp32 = str(torch.float32)
+        # The last 256-row tile of C must end below byte 2^32: 14081 rows of 151936 pad to 14336.
+        cases = [
+            (14080, 151936, 4096, BF16, "flydsl"),
+            (14081, 151936, 4096, BF16, "triton"),
+            (14134, 151936, 4096, BF16, "triton"),  # C itself is below 2^32
+            (16384, 151936, 4096, BF16, "triton"),
+            (21248, 50016, 6144, fp32, "flydsl"),
+            (21249, 50016, 6144, fp32, "triton"),
+        ]
+        for m, n, k, otype, libtype in cases:
+            config = self._default(m, n, k, otype=otype)
+            self.assertEqual(config["libtype"], libtype, (m, n, k, otype))
+
+    def test_outputs_past_byte_2_31_keep_the_backend(self):
+        fp16, fp32 = str(torch.float16), str(torch.float32)
+        # C passes byte 2^31 at 7068 rows of 151936 x 2 bytes and at 3534 rows x 4 bytes; the backend does not change there.
+        cases = [
+            (7067, 151936, 4096, fp16, fp16, False, "triton"),
+            (7068, 151936, 4096, fp16, fp16, False, "triton"),
+            (7068, 151936, 4096, BF16, fp16, False, "triton"),
+            (7068, 151936, 256, BF16, BF16, False, "triton"),  # K below 512
+            (3533, 151936, 4096, BF16, fp32, False, "triton"),  # 1024 < M <= 4096
+            (3534, 151936, 4096, BF16, fp32, False, "triton"),
+            (7067, 151936, 4096, BF16, BF16, False, "flydsl"),
+            (7068, 151936, 4096, BF16, BF16, False, "flydsl"),
+            (8192, 151936, 4096, BF16, fp32, True, "triton"),  # bias with FP32 output
+        ]
+        for m, n, k, dtype, otype, bias, libtype in cases:
+            config = self._default(m, n, k, dtype, otype, bias)
+            self.assertEqual(config["libtype"], libtype, (m, n, k, dtype, otype, bias))
+
+    def test_bias_with_fp32_output_stays_on_triton(self):
+        fp32 = str(torch.float32)
+        self.assertEqual(
+            self._default(8192, 4096, 4096, otype=fp32, bias=True)["libtype"], "triton"
+        )
+        self.assertEqual(
+            self._default(8192, 4096, 4096, otype=fp32)["libtype"], "flydsl"
+        )
+        self.assertEqual(
+            self._default(8192, 4096, 4096, bias=True)["libtype"], "flydsl"
+        )
 
 
 class TestTdmPolicyContract(unittest.TestCase):
