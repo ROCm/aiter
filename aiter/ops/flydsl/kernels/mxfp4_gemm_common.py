@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 
+import math
+
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl.expr import math as fmath
@@ -11,6 +13,7 @@ from aiter.ops.flydsl.kernels import buffer_ops
 from . import dpp_utils
 from .act import sigmoid_batch, sigmoid_f32, tanh_f32
 from .act import silu_mul_batch as _silu_mul_batch
+from .kernels_common import LOG2E
 from .layout_utils import crd2idx
 
 kStages = 2
@@ -274,19 +277,58 @@ def _swiglu_mul_batch(gate_values, up_values, limit, alpha_first=False):
 
 
 def _situ_mul_batch(gate_values, up_values, beta=1.0, linear_beta=1.0):
-    # This variant is unclamped, with host-computed reciprocals and left-associated products.
-    beta_f32 = fx.Float32(float(beta))
-    beta_rcp = fx.Float32(1.0 / float(beta))
-    linear_beta_f32 = fx.Float32(float(linear_beta))
-    linear_beta_rcp = fx.Float32(1.0 / float(linear_beta))
-    return [
-        beta_f32
-        * tanh_f32(gate * beta_rcp)
-        * sigmoid_f32(gate)
-        * linear_beta_f32
-        * tanh_f32(up * linear_beta_rcp)
-        for gate, up in zip(gate_values, up_values)
+    # Unclamped SiTUv2: fuse tanh(g/beta)*sigmoid(g)*tanh(u/lbeta) into 1 rcp
+    # for well-conditioned positive betas; keep the original 3-rcp path otherwise.
+    beta_val = float(beta)
+    lbeta_val = float(linear_beta)
+    if not (
+        math.isfinite(beta_val)
+        and math.isfinite(lbeta_val)
+        and 1e-3 <= beta_val <= 1e3
+        and 1e-3 <= lbeta_val <= 1e3
+    ):
+        beta_f32 = fx.Float32(beta_val)
+        beta_rcp = fx.Float32(1.0 / beta_val)
+        lbeta_f32 = fx.Float32(lbeta_val)
+        lbeta_rcp = fx.Float32(1.0 / lbeta_val)
+        return [
+            beta_f32
+            * tanh_f32(gate * beta_rcp)
+            * sigmoid_f32(gate)
+            * lbeta_f32
+            * tanh_f32(up * lbeta_rcp)
+            for gate, up in zip(gate_values, up_values, strict=True)
+        ]
+
+    scale_f32 = fx.Float32(beta_val * lbeta_val)
+    neg_two_log2e_beta = fx.Float32(-2.0 * LOG2E / beta_val)
+    neg_two_log2e_lbeta = fx.Float32(-2.0 * LOG2E / lbeta_val)
+    neg_log2e = fx.Float32(-LOG2E)
+    zero = fx.Float32(0.0)
+    one = fx.Float32(1.0)
+    sign_mask = fx.Int32(-0x80000000)
+
+    # Use exp2(-|g|*LOG2E) in [0, 1] so denom stays in [1, 8] and never flushes
+    # normal negative-gate outputs (e.g. gate=-87) to zero before scaling.
+    abs_gates = [_fabs_f32(gate) for gate in gate_values]
+    t_gates = [fx.exp2(ag * neg_two_log2e_beta, fastmath="afn") for ag in abs_gates]
+    t_ups = [
+        fx.exp2(_fabs_f32(up) * neg_two_log2e_lbeta, fastmath="afn") for up in up_values
     ]
+    e_gates = [fx.exp2(ag * neg_log2e, fastmath="afn") for ag in abs_gates]
+    rcps = [
+        fx.Float32(fx.rocdl.rcp(T.f32, _raw((one + tg) * (one + tu) * (one + eg))))
+        for tg, tu, eg in zip(t_gates, t_ups, e_gates, strict=True)
+    ]
+    out = []
+    for gate, up, tg, tu, eg, rcp_val in zip(
+        gate_values, up_values, t_gates, t_ups, e_gates, rcps, strict=True
+    ):
+        sig_num = (gate >= zero).select(one, eg)
+        mag = (scale_f32 * sig_num) * (one - tg) * (one - tu) * rcp_val
+        sign_xor = (gate.bitcast(fx.Int32) ^ up.bitcast(fx.Int32)) & sign_mask
+        out.append((mag.bitcast(fx.Int32) ^ sign_xor).bitcast(fx.Float32))
+    return out
 
 
 def _activation_mul_batch(
