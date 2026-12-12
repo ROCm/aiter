@@ -3,6 +3,7 @@
 
 import functools
 import importlib.util
+import math
 import os
 from typing import Any
 
@@ -1134,6 +1135,11 @@ def fmha_fwd_mxfp8_asm(
     is_causal: bool = False,
     return_lse: bool = False,
     out: Tensor | None = None,
+    *,
+    block_table: Tensor | None = None,
+    seqlen_k: int | Tensor | None = None,
+    window_left: int = -1,
+    max_seqlen_k: int | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Public wrapper for the gfx1250 MXFP8 ASM FMHA forward.
 
@@ -1147,11 +1153,53 @@ def fmha_fwd_mxfp8_asm(
         return_lse: whether the returned lse contents are meaningful.
         out: optional preallocated bf16 output [batch, seqlen_q, nheads, hdim_v].
 
+    Paged KV cache (keyword-only; ``block_table`` selects it):
+        block_table: int32 [batch, >= ceil(max_seqlen_k / 256)];
+            ``block_table[b][p]`` is the physical page holding tokens
+            [256p, 256p + 256) of sequence b. Row b only needs valid page ids
+            in its first ceil(seqlen_k[b] / 256) entries. Page ids are not
+            range-checked on the device.
+        seqlen_k: the KV length of the sequences: an int when all are equal,
+            else a contiguous int32 [batch] tensor on q's device (one length
+            per sequence, like flash-attn ``seqused_k``). q holds the last
+            seqlen_q positions of every sequence (0 < seqlen_q <= seqlen_k[b]:
+            a prefill, a chunked prefill or a prefill on top of a prefix
+            cache). Tensor lengths are not checked on the host (no device
+            sync, so the call can be graph-captured): each must lie in
+            [seqlen_q, max_seqlen_k].
+        max_seqlen_k: with a tensor seqlen_k, an upper bound of its values;
+            defaults to ``block_table.size(1) * 256``. With an int seqlen_k it
+            may be omitted or must equal it.
+        window_left: -1 for full causal attention, else query i sees only keys
+            i - window_left .. i (as in ``pa_decode_bf16``; 2047 for a
+            2048-token sliding window).
+      In this mode k/v are the page pools ``[num_pages, nheads_k, 256, 64]``
+      fp8 (contiguous, shared by all sequences), q has heads of dim 64, the
+      number of kv heads and nheads / nheads_k must be powers of two (e.g. the
+      tensor-parallel splits 128/16 .. 8/1),
+      ``is_causal`` must be True, and q_scale/k_scale/v_scale are per-tensor
+      descales (Python floats or one-element tensors; None = 1; a GPU tensor
+      is read on the host). The logit is softmax_scale * q_scale * k_scale *
+      (q . k) and the output is multiplied by v_scale. The LSE is always
+      computed. Q must be a bshd view of contiguous bhsd memory and ``out``
+      must have its strides. Run one eager paged call with the largest shape
+      before capturing a HIP graph that contains paged calls.
+
     Returns:
         (out, lse). The kernel always touches the lse buffer; when
         return_lse=False its contents are undefined and should be ignored.
     """
     require_gfx1250_asm("fmha_fwd_mxfp8_asm")
+    if block_table is not None:
+        return _fmha_fwd_mxfp8_paged(
+            q, k, v, q_scale, k_scale, v_scale, softmax_scale, is_causal, out,
+            block_table, seqlen_k, window_left, max_seqlen_k,
+        )  # fmt: skip
+    if seqlen_k is not None or window_left != -1 or max_seqlen_k is not None:
+        raise ValueError(
+            "fmha_fwd_mxfp8_asm: seqlen_k, max_seqlen_k and window_left need a "
+            "block_table"
+        )
     batch, q_seq_len, q_head_num, qk_head_dim = q.shape
     v_head_dim = v.size(3)
 
@@ -1183,6 +1231,130 @@ def fmha_fwd_mxfp8_asm(
         float(softmax_scale),
         bool(is_causal),
         bool(return_lse),
+    )
+    return out, lse
+
+
+@compile_ops(
+    "module_fmha_fwd_mxfp8_asm",
+    fc_name="fmha_fwd_mxfp8_paged_asm",
+    ffi_type="ctypes",
+)
+def _fmha_fwd_mxfp8_paged_asm(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    block_table: Tensor,
+    seqlens_k: Tensor | None,
+    unit_scales: Tensor,
+    out: Tensor,
+    lse: Tensor,
+    max_seqlen_k: int,
+    scalar: float,
+    value_scale: float,
+    window_size: int,
+) -> None: ...
+
+
+# Per-device buffer of e8m0 unit scales (0x7f bytes) for the paged kernels,
+# grown on demand so steady-state calls allocate nothing. A fill issued during
+# graph capture would only be recorded, so the buffer must be created eagerly.
+_FMHA_PAGED_UNIT_SCALES: dict = {}
+
+
+def _fmha_paged_unit_scales(device: torch.device, nbytes: int) -> Tensor:
+    buf = _FMHA_PAGED_UNIT_SCALES.get(device)
+    if buf is None or buf.numel() < nbytes:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "fmha_fwd_mxfp8_asm: run the paged path eagerly with the largest "
+                "shape before graph capture (its scale buffer cannot be created "
+                "during capture)"
+            )
+        buf = torch.full(
+            (max(nbytes, 1 << 20),), 0x7F, dtype=torch.uint8, device=device
+        )
+        _FMHA_PAGED_UNIT_SCALES[device] = buf
+    return buf
+
+
+def _fmha_paged_scale(name: str, x) -> float:
+    if x is None:
+        return 1.0
+    if isinstance(x, Tensor):
+        if x.numel() != 1:
+            raise ValueError(f"fmha_fwd_mxfp8_asm: paged {name} must be one value")
+        x = x.item()
+    x = float(x)
+    if not (math.isfinite(x) and x > 0):
+        raise ValueError(f"fmha_fwd_mxfp8_asm: {name} must be finite and positive")
+    return x
+
+
+def _fmha_fwd_mxfp8_paged(
+    q, k, v, q_scale, k_scale, v_scale, softmax_scale, is_causal, out,
+    block_table, seqlen_k, window_left, max_seqlen_k,
+) -> tuple[Tensor, Tensor]:  # fmt: skip
+    if not is_causal:
+        raise ValueError("fmha_fwd_mxfp8_asm: the paged kernels are causal only")
+    seqlens_k = None
+    if isinstance(seqlen_k, Tensor):
+        # Per-sequence lengths stay on the device; the C++ entry checks the
+        # tensor's dtype, shape and placement, not its values.
+        seqlens_k = seqlen_k
+        if max_seqlen_k is None:
+            if block_table.dim() != 2:
+                raise ValueError("fmha_fwd_mxfp8_asm: block_table must be 2-D")
+            max_seqlen_k = block_table.size(1) * 256
+    elif type(seqlen_k) is int:
+        if max_seqlen_k is not None and max_seqlen_k != seqlen_k:
+            raise ValueError(
+                "fmha_fwd_mxfp8_asm: max_seqlen_k must equal an integer seqlen_k"
+            )
+        max_seqlen_k = seqlen_k
+    else:
+        raise ValueError(
+            "fmha_fwd_mxfp8_asm: paged calls need an integer or int32 tensor seqlen_k"
+        )
+    if type(max_seqlen_k) is not int:
+        raise ValueError("fmha_fwd_mxfp8_asm: max_seqlen_k must be an integer")
+    if type(window_left) is not int or not -1 <= window_left < (1 << 31) - 1:
+        raise ValueError("fmha_fwd_mxfp8_asm: window_left must be -1 or a window")
+    if q.dim() != 4 or k.dim() != 4:
+        raise ValueError("fmha_fwd_mxfp8_asm: q and the k/v page pools must be 4-D")
+    batch, q_len, q_heads, head_dim = q.shape
+    kv_heads = k.size(1)
+    if softmax_scale is None:
+        softmax_scale = head_dim ** (-0.5)
+    scalar = (
+        _fmha_paged_scale("q_scale", q_scale)
+        * _fmha_paged_scale("k_scale", k_scale)
+        * _fmha_paged_scale("softmax_scale", softmax_scale)
+    )
+    value_scale = _fmha_paged_scale("v_scale", v_scale)
+    q_scale_bytes = batch * q_heads * ((q_len + 255) // 256) * 256 * 2
+    kv_scale_bytes = batch * kv_heads * ((max_seqlen_k + 127) // 128) * 128 * 2
+    unit_scales = _fmha_paged_unit_scales(
+        q.device, max(q_scale_bytes, kv_scale_bytes) + 4096
+    )
+    if out is None:
+        out = torch.empty(
+            (batch, q_heads, q_len, head_dim), dtype=torch.bfloat16, device=q.device
+        ).transpose(1, 2)
+    lse = torch.empty((batch, q_heads, q_len), dtype=torch.float32, device=q.device)
+    _fmha_fwd_mxfp8_paged_asm(
+        q,
+        k,
+        v,
+        block_table,
+        seqlens_k,
+        unit_scales,
+        out,
+        lse,
+        max_seqlen_k,
+        float(scalar),
+        float(value_scale),
+        window_left + 1,
     )
     return out, lse
 

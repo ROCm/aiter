@@ -1,3 +1,5 @@
-dtype,hdim_q,hdim_v,mask,knl_name,co_name
-mxfp8bf16,128,128,0,MXFP8_FMHA_FWD_D128_1TG_4W_64mx4_128nx1_KERNEL_FUNC,fmha_fwd_mxfp8_d128.co
-mxfp8bf16,128,128,1,MXFP8_FMHA_FWD_D128_1TG_4W_64mx4_128nx1_CAUSAL_KERNEL_FUNC,fmha_fwd_mxfp8_d128_causal.co
+dtype,hdim_q,hdim_v,mask,page_size,tile_q,knl_name,co_name
+mxfp8bf16,128,128,0,0,256,MXFP8_FMHA_FWD_D128_1TG_4W_64mx4_128nx1_KERNEL_FUNC,fmha_fwd_mxfp8_d128.co
+mxfp8bf16,128,128,1,0,256,MXFP8_FMHA_FWD_D128_1TG_4W_64mx4_128nx1_CAUSAL_KERNEL_FUNC,fmha_fwd_mxfp8_d128_causal.co
+fp8bf16,64,64,1,256,256,fmha_fwd_fp8_d64_page256_causal,fmha_fwd_fp8_d64_page256_causal.co
+fp8bf16,64,64,1,256,128,fmha_fwd_fp8_d64_page256_causal_tq128,fmha_fwd_fp8_d64_page256_causal_tq128.co
