@@ -330,9 +330,9 @@ def route_to_v2(call: dict, entry: str = "api"):
     """The active path at `entry` that claims this call, or None for the legacy code.
 
     Cached per call signature (`call_cache`), which it leaves in `call` for the path's
-    `run`. While legacy's tuned-table variables are set (`envs.legacy_tuned_tables`),
-    which v2 does not read, a claimed call goes to the legacy code (warned once); with
-    `AITER_MOEV2_TUNED_TABLE` set too, raises."""
+    `run`. While a legacy tuned-table variable the legacy code reads for the call is set
+    (`envs.legacy_tuned_tables`), which v2 does not read, a claimed call goes to the
+    legacy code (warned once); with `AITER_MOEV2_TUNED_TABLE` set too, raises."""
     if entry not in _entries(active()):
         return None
     mode = call_cache.mode()
@@ -365,33 +365,80 @@ def _route(call, entry):
         gate = path.graduated_claims
         if by_default and gate is not None and not gate(call):
             continue
-        return _unless_legacy_tables(path)
+        return _unless_handed_back(path, call)
     if overrides.explain():
         _explain_unclaimed(call, entry, by_default)
     return None
 
 
-_warned_legacy_tables = False
+_warned_legacy_tables = set()
+_warned_stale = set()
 
 
-def _unless_legacy_tables(path):
-    global _warned_legacy_tables
-    legacy = envs.legacy_tuned_tables()
-    if not legacy:
-        return path
-    if envs.tuned_table()[0]:
-        raise ValueError(
-            f"{', '.join(legacy)} and {envs.AITER_MOEV2_TUNED_TABLE} are both set; "
-            f"v2 reads only {envs.AITER_MOEV2_TUNED_TABLE} and legacy only "
-            f"{', '.join(legacy)}: unset one"
+def _reads_limit_table(path, call) -> bool:
+    """The legacy code reads its swiglu_limit table for the call
+    (`tuned_table.limit_tag_of`): only `fused_moe_` calls, without a dedicated table."""
+    if call is None or path.entry != "op":
+        return False
+    from aiter import ActivationType, QuantType
+
+    from .dispatch import tuned_table
+    from .policy import quant_remap
+
+    quant_type = QuantType(call["quant_type"])
+    try:
+        return bool(
+            tuned_table.limit_tag_of(
+                quant_remap.get(quant_type, quant_type),
+                ActivationType(call["activation"]),
+                call.get("swiglu_limit"),
+            )
         )
-    if not _warned_legacy_tables:
-        _warned_legacy_tables = True
+    except ValueError:
+        return False
+
+
+def _unless_handed_back(path, call=None):
+    """`path`, or None where the legacy code takes the call back: a legacy tuned-table
+    variable it reads for the call is set (`envs.legacy_tuned_tables`; v2 does not read
+    it), or a converted tuned table v2 would read is stale; for a call that reads the
+    swiglu_limit table (`_reads_limit_table`), also its variable and its tables. Warns
+    once for each."""
+    legacy = envs.legacy_tuned_tables(fhmoe=path.entry == "fhmoe")
+    limited = _reads_limit_table(path, call)
+    if limited and os.environ.get(envs.LEGACY_SWIGLU_LIMIT_TABLE, "").strip():
+        legacy += (envs.LEGACY_SWIGLU_LIMIT_TABLE,)
+    if legacy:
+        if envs.tuned_table_files():
+            raise ValueError(
+                f"{', '.join(legacy)} and {envs.AITER_MOEV2_TUNED_TABLE} are both set; "
+                f"v2 reads only {envs.AITER_MOEV2_TUNED_TABLE} and legacy only "
+                f"{', '.join(legacy)}: unset one"
+            )
+        with _lock:
+            warn = legacy not in _warned_legacy_tables
+            _warned_legacy_tables.add(legacy)
+        if warn:
+            logger.warning(
+                "[fused_moe] %s set: the calls aiter.moev2 takes run on the legacy "
+                "code, which reads it (v2 reads its tuned tables from %s)",
+                ", ".join(legacy),
+                envs.AITER_MOEV2_TUNED_TABLE,
+            )
+        return None
+    from .dispatch import tuned_table
+
+    stale = tuned_table.stale(swiglu_limit=limited)
+    if not stale:
+        return path
+    with _lock:
+        warn = stale not in _warned_stale
+        _warned_stale.add(stale)
+    if warn:
         logger.warning(
-            "[fused_moe] %s set: the calls aiter.moev2 takes run on the legacy code, "
-            "which reads it (v2 reads its tuned tables from %s)",
-            ", ".join(legacy),
-            envs.AITER_MOEV2_TUNED_TABLE,
+            "[fused_moe] the calls aiter.moev2 takes run on the legacy code until its "
+            "converted tuned tables are regenerated: %s",
+            tuned_table._stale_message(stale),
         )
     return None
 
@@ -429,12 +476,13 @@ def _explain_unclaimed(call, entry, by_default=False):
 
 
 def reload():
-    global _active, _active_entries, _generation, _announced, _warned_legacy_tables
+    global _active, _active_entries, _generation, _announced
     with _lock:
         _active = None
         _active_entries = None
         _generation += 1
         _announced = None
-        _warned_legacy_tables = False
+        _warned_legacy_tables.clear()
+        _warned_stale.clear()
         _explained.clear()
         call_cache.clear()

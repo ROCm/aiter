@@ -100,19 +100,30 @@ def apply_power_overlay(config, config_file, tuned_file_name, env_name):
     )
 
 
-def _overlay_power_tables(config, latency_file, power_files, merge_name, env_name):
-    """Latency table with each power-tuned shape replaced by its power row.
+# The fill of a column one side of the overlay lacks, as the model_configs/ merge
+# fills it: a blank cell turns an int column into floats, which the AOT parser rejects.
+_FILL = {"xbf16": 0, "run_1stage": 0, "ksplit": 0}
 
-    Shapes without a power row keep their latency row, so AITER_SELECT=power
-    never leaves a shape untuned. No source file is rewritten for a
-    power/latency overlap.
-    """
-    import tempfile
-    from pathlib import Path
 
+def aligned(frame, columns):
+    """``frame`` over ``columns``: the ones it lacks filled as the overlay fills them."""
+    from aiter.utility.tune_result import SELECT_COLUMN
+
+    fill = {**_FILL, SELECT_COLUMN: "latency"}
+    frame = frame.copy()
+    for column in columns:
+        if column not in frame.columns:
+            frame[column] = fill.get(column, 0)
+    return frame[list(columns)]
+
+
+def power_rows(config, power_files, merge_name, env_name):
+    """``(rows, keys, sources)``: the rows of ``power_files`` that may replace a
+    shipped row (stamped ``select=power``; duplicate shapes resolved as any merge
+    resolves them, or raising), the shape key columns a power row replaces the rows
+    of, and the files read; or None when there is no such row or no shape key."""
     import pandas as pd
 
-    from aiter.jit.core import mp_lock
     from aiter.utility.tune_result import SELECT_COLUMN, row_select_mode
 
     pairs = []
@@ -121,14 +132,14 @@ def _overlay_power_tables(config, latency_file, power_files, merge_name, env_nam
         if not df.empty:
             pairs.append((str(path), df))
     if not pairs:
-        return latency_file
+        return None
     power_df = pd.concat([df for _, df in pairs], ignore_index=True)
     # Same-condition duplicates inside power_configs/ auto-resolve like any
     # other merge; different conditions raise.
     config._raise_on_duplicate_shapes(power_df, pairs, merge_name, env_name)
     keys = config._shape_dedup_keys(power_df, merge_name)
-    if not keys or not os.path.exists(latency_file):
-        return latency_file
+    if not keys:
+        return None
     # Only rows a power tune measured and stamped may replace a shipped row.
     # A file without ``select`` (older or hand-copied) contributes nothing.
     if SELECT_COLUMN in power_df.columns:
@@ -142,23 +153,42 @@ def _overlay_power_tables(config, latency_file, power_files, merge_name, env_nam
         )
         power_df = power_df[is_power]
     if power_df.empty:
+        return None
+    return power_df, keys, [p for p, _ in pairs]
+
+
+def _overlay_power_tables(config, latency_file, power_files, merge_name, env_name):
+    """Latency table with each power-tuned shape replaced by its power row.
+
+    Shapes without a power row keep their latency row, so AITER_SELECT=power
+    never leaves a shape untuned. No source file is rewritten for a
+    power/latency overlap.
+    """
+    import tempfile
+    from pathlib import Path
+
+    import pandas as pd
+
+    from aiter.jit.core import mp_lock
+    from aiter.utility.tune_result import row_tag
+
+    found = power_rows(config, power_files, merge_name, env_name)
+    if found is None or not os.path.exists(latency_file):
         return latency_file
+    power_df, keys, sources = found
     latency_df = pd.read_csv(latency_file)
     if not all(k in latency_df.columns for k in keys):
         return latency_file
     columns = list(latency_df.columns) + [
         c for c in power_df.columns if c not in latency_df.columns
     ]
-    # Fill a column one side lacks the way the model_configs/ merge does:
-    # a blank cell turns an int column into floats, which the AOT parser
-    # rejects.
-    fill = {"xbf16": 0, "run_1stage": 0, "ksplit": 0, SELECT_COLUMN: "latency"}
-    for frame in (latency_df, power_df):
-        for column in columns:
-            if column not in frame.columns:
-                frame[column] = fill.get(column, 0)
-    latency_df = latency_df[columns]
-    power_df = power_df[columns]
+    latency_df = aligned(latency_df, columns)
+    power_df = aligned(power_df, columns)
+    # A blank _tag reads back as NaN, which equals nothing, and the model_configs/
+    # merge fills 0 into the rows of a file without the column: both mean no tag.
+    if "_tag" in columns:
+        for frame in (latency_df, power_df):
+            frame["_tag"] = frame["_tag"].map(row_tag)
     covered = set(_shape_key_strings(power_df, keys))
     keep = ~_shape_key_strings(latency_df, keys).isin(covered)
     merged = pd.concat([latency_df[keep], power_df], ignore_index=True)
@@ -176,6 +206,6 @@ def _overlay_power_tables(config, latency_file, power_files, merge_name, env_nam
     mp_lock(lock_path, write_config)
     logger.info(
         f"AITER_SELECT=power: {int((~keep).sum())} shapes of '{merge_name}' "
-        f"use power rows from {[p for p, _ in pairs]}"
+        f"use power rows from {sources}"
     )
     return new_file_path

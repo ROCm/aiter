@@ -65,7 +65,11 @@ def default_plan_problems(problems, paths):
     from aiter.moev2.tuning.search import _runs
 
     checked, errors = 0, []
-    with mock.patch.object(tuned_table, "lookup", lambda p: tuned_table.Found()):
+    no_row = mock.patch.object(tuned_table, "lookup", lambda p: tuned_table.Found())
+    no_limit_row = mock.patch.object(
+        tuned_table, "limit_lookup", lambda p: tuned_table.Found()
+    )
+    with no_row, no_limit_row:
         for label, p in problems:
             for path in paths:
                 if not path.takes(p):
@@ -76,8 +80,18 @@ def default_plan_problems(problems, paths):
                     resolved, raised = None, str(error)
                 if resolved is not None and resolved.plan is None:
                     continue
+                if resolved is not None and resolved.metadata.full_impl is not None:
+                    # The FlyDSL whole graph of a clamped SiLU: picked before the
+                    # ranking, which has no entry for it.
+                    continue
                 plans = ranking.rankable(resolver.feasible_plans(p, path.segments)[0])
                 _, structure, _ = ranking.best(p, plans)
+                if structure is None:
+                    # Only where `resolve` raises before the ranking (legacy's raise
+                    # for a clamped SiLU its kernels cannot clamp).
+                    if raised is None:
+                        errors.append(f"{label} {path.name}: no ranked structure")
+                    continue
                 names = tuple(s.name for s in structure)
                 checked += 1
                 try:

@@ -839,7 +839,7 @@ def test_the_search_retries_bases_and_finalists_that_fail():
 
 
 def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
-    from aiter.moev2.tuning import search
+    from aiter.moev2.tuning import cli, search
     from aiter.moev2.tuning.measure import Result, Timing
     from aiter.moev2.tuning.task import Rivals
 
@@ -873,20 +873,34 @@ def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
     assert {s for s, _ in rivals.plans} == {spread[0].structure}
     assert all("timed again" not in o.notes for o in spread[1:])
 
-    crashed = _FakeMeasure(e2e=even, rivals=lambda task: Result("worker died"))
-    again = search.tune(problem, "a8w8_ptok", crashed, every)
-    assert [o.structure for o in again] == [o.structure for o in outcomes]
-    ranked = [o for o in again if o.rank is not None]
-    assert len(ranked) == 3
-    assert all("timing again in turn failed: worker died" in o.notes for o in ranked)
-    for answer, note in (
+    # Timing again failing for all of them ranks them by their level-2 times, and says
+    # so: a warning in the log, a note on each, and the CLI's summary line.
+    def each_fails(task):
+        return [Result(f"mismatch: {i % 2}") for i in range(len(task.plans))]
+
+    for answer, why in (
+        (lambda task: Result("worker died"), "worker died"),
         (lambda task: [Result("no copies")] * len(task.plans), "no copies"),
         (lambda task: [], "0 results for"),
+        (each_fails, "mismatch: 0; mismatch: 1"),
     ):
-        again = search.tune(problem, "a8w8_ptok", _FakeMeasure(e2e=even, rivals=answer))
+        lines = []
+        again = search.tune(
+            problem,
+            "a8w8_ptok",
+            _FakeMeasure(e2e=even, rivals=answer),
+            every,
+            log=lines.append,
+        )
+        assert [o.structure for o in again] == [o.structure for o in outcomes]
         ranked = [o for o in again if o.rank is not None]
         assert len(ranked) == 3
-        assert all(f"timing again in turn failed: {note}" in o.notes for o in ranked)
+        note = f"{search.UNCONFIRMED_NOTE}: timing again in turn failed for all"
+        assert all(note in o.notes and why in o.notes for o in ranked), why
+        (warning,) = [line for line in lines if line.startswith("WARNING")]
+        assert why in warning and "rank by their level-2 times" in warning
+        assert cli._summary(again).endswith(f"({search.UNCONFIRMED_NOTE}: see above)")
+    assert search.UNCONFIRMED_NOTE not in cli._summary(outcomes)
 
     def first_fails(task):
         timing = Timing(100.0, 0.01, 10, "graph")

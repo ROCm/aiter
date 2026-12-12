@@ -30,7 +30,8 @@ in turn (`task.Rivals`) and rank by that, ahead of the others (which keep their
 level-2 times); among those still within the margin of the fastest, fewer segments,
 then lower CoV, go first. A run failing that is left out (noted on its structure's
 result), and a structure left with no run is dropped with the reason; when the run
-fails for all of them, they keep their level-2 times, with a note. A structure's
+fails for all of them, they rank by their level-2 times as above, with a warning in the
+log and `UNCONFIRMED_NOTE` on each of them (`unconfirmed`). A structure's
 first run in this order is its result, and the structures rank by it. A structure
 without level 1 whose only run is the current plan says so.
 
@@ -171,6 +172,36 @@ def _failed(reasons, what) -> str:
 DEFAULTS = Settings()
 
 CURRENT_NOTE = "the current plan"
+# On each near-tied plan when timing them again in turn failed for all of them: they
+# rank by their level-2 times, which do not settle a near-tie.
+UNCONFIRMED_NOTE = "near-tie unconfirmed"
+
+
+def retime_failed(results, count) -> str | None:
+    """Why timing `count` near-tied plans again in turn failed for all of them
+    (`results`: the rivals task's result, a list of `measure.Result` or one for the
+    whole task), or None when one passed."""
+    if not isinstance(results, list):
+        return results.reason
+    if len(results) != count:
+        return f"{len(results)} results for {count} plans"
+    if any(r.ok for r in results):
+        return None
+    return "; ".join(dict.fromkeys(r.reason for r in results))
+
+
+def unconfirmed(count, whole, log) -> str:
+    """Warn in `log` that the near-tie of `count` plans stays unconfirmed (`whole`:
+    `retime_failed`), and give the note for each of them."""
+    log(
+        f"WARNING: timing the {count} near-tied plans again in turn failed for all of "
+        f"them ({whole}); they rank by their level-2 times, which are within the noise "
+        "margin of each other, so the winner is not confirmed: rerun this key"
+    )
+    return (
+        f"{UNCONFIRMED_NOTE}: timing again in turn failed for all {count} near-tied "
+        f"plans ({whole}); ranked by the level-2 time"
+    )
 
 
 def current(problem, path, found):
@@ -489,18 +520,11 @@ def tune(problem, path, evaluate, settings=DEFAULTS, filters=NO_FILTERS, log=Non
             (results,) = evaluate([rivals])
             chosen = {id(r) for r in tied}
             rest = [r for r in runs if id(r) not in chosen]
-            if not isinstance(results, list):
-                whole = results.reason
-            elif len(results) != len(tied):
-                whole = f"{len(results)} results for {len(tied)} plans"
-            elif not any(r.ok for r in results):
-                whole = results[0].reason
-            else:
-                whole = None
+            whole = retime_failed(results, len(tied))
             if whole is not None:
-                log(f"timing the near-tie again failed: {whole}")
+                note = unconfirmed(len(tied), whole, log)
                 for i in {r[0] for r in tied}:
-                    notes[i].append(f"timing again in turn failed: {whole}")
+                    notes[i].append(note)
                 kept = list(tied)
             else:
                 kept = []

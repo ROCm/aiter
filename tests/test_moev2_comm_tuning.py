@@ -30,8 +30,12 @@ _TABLE = _REPO / "aiter/configs/model_configs/dsv4_fp8fp4_tuned_fmoe.csv"
 def _gfx950():
     from moe_dispatch import arch_sim
 
+    from aiter.moev2.dispatch import tuned
+
     with arch_sim.simulated_arch("gfx950"):
         yield
+    # Tests that point AITER_MOEV2_TUNED_TABLE at a table leave it cached.
+    tuned.clear_cache()
 
 
 def _rows():
@@ -783,6 +787,24 @@ def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again():
     again = _GroupFake(best[0] + 0.2, _direct_us, rivals=faster_runner)
     outcomes = _tune(problem, again)
     assert comm_search.RUNNER in outcomes[0].candidates
+
+    # Timing again failing for all of them ranks them by their level-2 times (the
+    # ordinary call first within the margin) and warns.
+    from aiter.moev2.tuning import search
+    from aiter.moev2.tuning.measure import Result
+
+    def all_fail(fake, task):
+        return [Result("mismatch: again")] * len(task.plans)
+
+    lines = []
+    failed = _GroupFake(best[0] + 0.2, _direct_us, rivals=all_fail)
+    outcomes = comm_search.tune(problem, "a8w4", _LocalFake(), failed, log=lines.append)
+    assert comm_search.RUNNER not in outcomes[0].candidates
+    assert (
+        f"{search.UNCONFIRMED_NOTE}: timing again in turn failed" in outcomes[0].notes
+    )
+    (warning,) = [line for line in lines if line.startswith("WARNING")]
+    assert "mismatch: again" in warning
 
 
 def test_a_near_tie_times_at_most_the_kept_runner_sets_again():

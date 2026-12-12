@@ -5,7 +5,8 @@
 Converts the legacy tables (`convert.shipped_sources`: the default table's files, read
 as their merge by `convert.merged_tables`, with the rows FlyDSL rows replaced, and the
 FHMoE table; `convert.stage2_fp8_sources`, the AITER_FLYDSL_STAGE2_FP8=1 table's files,
-read as their merge) on every simulated arch (`arch_sim.ARCHS` and
+read as their merge; `convert.swiglu_limit_sources`, the swiglu_limit table's files,
+read as their merge one limit at a time) on every simulated arch (`arch_sim.ARCHS` and
 `arch_sim.TABLE_ONLY_ARCHS`)
 into v2 plan-file rows (`convert.convert_table`): one file per legacy file at the same
 path under `aiter/configs/moev2/`, each arch's rows in table order, the archs in the
@@ -44,35 +45,58 @@ def _csv(columns, rows) -> str:
     return out.getvalue()
 
 
-def convert(main, fhmoe, base, fp8=()):
+def _limit_tags(files) -> list:
+    """The limits the swiglu_limit tables `files` have rows of (their rows' `_tag`s,
+    without `;flydsl_fallback`), sorted."""
+    import pandas as pd
+
+    from aiter.moev2.dispatch import tuned_table
+
+    tags = set()
+    for name in files:
+        frame = pd.read_csv(name, dtype=str, keep_default_na=False)
+        tags.update(map(tuned_table.base_tag, frame.get("_tag", [])))
+    return sorted(tags)
+
+
+def convert(main, fhmoe, base, fp8=(), limit=()):
     """`(files, skipped)`: `{path under base: text}` of the converted tables of the
     legacy files `main` (read as their merge, with the rows FlyDSL rows replaced as
-    `tuned_plans.REPLACED_MODE` rows), `fhmoe` and `fp8` (the AITER_FLYDSL_STAGE2_FP8=1
-    files, read as their merge; paths under `base`), and
+    `tuned_plans.REPLACED_MODE` rows), `fhmoe`, `fp8` (the AITER_FLYDSL_STAGE2_FP8=1
+    files, read as their merge) and `limit` (the swiglu_limit files, read as their merge
+    one limit tag at a time, each with its replaced rows; paths under `base`), and
     `{legacy file: [(key, reason)]}`."""
     from aiter.moev2.dispatch import convert, tuned, tuned_plans
     from moe_dispatch import arch_sim
 
-    tables = {
-        pathlib.Path(n): (t, None) for n, t in convert.merged_tables(main).items()
-    }
-    replaced = {
-        pathlib.Path(n): t
-        for n, t in convert.merged_tables(main, tuned.FLYDSL_FALLBACK_TAG).items()
-    }
-    tables[pathlib.Path(fhmoe)] = (
-        tuned.read_table(str(fhmoe), tuned.index_columns(True), True),
-        fhmoe,
-    )
+    # source -> [(primary table, its replaced rows' table or None, FHMoE table)]
+    tables = {}
+
+    def add(merged, replaced=None, dedicated=None):
+        for name, table in merged.items():
+            held = None if replaced is None else replaced[name]
+            tables.setdefault(pathlib.Path(name), []).append((table, held, dedicated))
+
+    fallback = tuned.FLYDSL_FALLBACK_TAG
+    add(convert.merged_tables(main), convert.merged_tables(main, fallback))
+    fhmoe_rows = tuned.read_table(str(fhmoe), tuned.index_columns(True), True)
+    add({str(fhmoe): fhmoe_rows}, dedicated=fhmoe)
     if fp8:
-        tables.update(
-            (pathlib.Path(n), (t, None)) for n, t in convert.merged_tables(fp8).items()
+        add(convert.merged_tables(fp8))
+    for tag in _limit_tags(limit) if limit else ():
+        add(
+            convert.merged_tables(limit, tag, by_tag=True),
+            convert.merged_tables(limit, f"{tag};{fallback}", by_tag=True),
         )
     simulated = {**arch_sim.ARCHS, **arch_sim.TABLE_ONLY_ARCHS}
     archs = {v: k for k, v in simulated.items()}
     order = {}
-    for source, ((primary, _), _) in tables.items():
-        held = (*primary, *replaced.get(source, ({}, {}))[0])
+    for source, parts in tables.items():
+        held = [
+            k
+            for table, replaced, _ in parts
+            for k in (*table[0], *(replaced or ({}, {}))[0])
+        ]
         combos = dict.fromkeys((k[0], int(k[1])) for k in held)
         unknown = [c for c in combos if c not in archs]
         if unknown:
@@ -82,23 +106,30 @@ def convert(main, fhmoe, base, fp8=()):
     for arch in simulated:
         with arch_sim.simulated_arch(arch) as (gfx, cu_num):
             tuned.clear_cache()
-            for source, (table, dedicated) in tables.items():
+            for source, parts in tables.items():
                 if (gfx, cu_num) not in order[source]:
                     continue
-                fhmoe_table = None if dedicated is None else str(dedicated)
-                rows, missed = convert.convert_table(table, gfx, cu_num, fhmoe_table)
-                if source in replaced:
-                    more, also = convert.convert_table(
-                        replaced[source],
-                        gfx,
-                        cu_num,
-                        mode=tuned_plans.REPLACED_MODE,
+                rows = []
+                for table, replaced, dedicated in parts:
+                    fhmoe_table = None if dedicated is None else str(dedicated)
+                    more, missed = convert.convert_table(
+                        table, gfx, cu_num, fhmoe_table
                     )
                     rows += more
-                    missed += [(k, f"{r} (a replaced row)") for k, r in also]
+                    skipped[source] += missed
+                    if replaced is not None:
+                        more, also = convert.convert_table(
+                            replaced,
+                            gfx,
+                            cu_num,
+                            mode=tuned_plans.REPLACED_MODE,
+                        )
+                        rows += more
+                        skipped[source] += [
+                            (k, f"{r} (a replaced row)") for k, r in also
+                        ]
                 converted[(source, (gfx, cu_num))] = rows
-                skipped[source] += missed
-    columns = tuned_plans.COLUMNS + convert.INFO_COLUMNS + (tuned_plans.CELLS,)
+    columns = convert.CONVERTED_COLUMNS
     files = {}
     for source in tables:
         name = source.relative_to(base).as_posix()
@@ -114,12 +145,13 @@ def convert_all():
 
     main, fhmoe = v2_convert.shipped_sources()
     fp8 = v2_convert.stage2_fp8_sources()
-    files, skipped = convert(main, fhmoe, v2_convert.CONFIGS, fp8)
+    limit = v2_convert.swiglu_limit_sources()
+    files, skipped = convert(main, fhmoe, v2_convert.CONFIGS, fp8, limit)
     sources = [
         {"source": name, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
         for name, source in (
             (p.relative_to(v2_convert.CONFIGS).as_posix(), p)
-            for p in (*main, fhmoe, *fp8)
+            for p in (*main, fhmoe, *fp8, *limit)
         )
     ]
     files[v2_convert.SOURCES] = _csv(("source", "sha256"), sources)
@@ -226,12 +258,31 @@ def main(argv=None):
         print(problem)
     print(f"{len(problems)} problems")
     if problems:
-        print(
-            "if the change is intended, run python tests/moe_dispatch/convert_tables.py "
-            "--update and commit aiter/configs/moev2/, "
-            f"{SKIPPED.relative_to(_HERE.parents[1])} and the frozen converted inputs"
-        )
+        print(_HOW_TO_FIX)
     return 1 if problems else 0
+
+
+_HOW_TO_FIX = """
+Why this fails: aiter.moev2 does not read the legacy tuned CSVs under aiter/configs/;
+it reads the copy converted from them under aiter/configs/moev2/, and that copy no
+longer equals a fresh conversion. Either a legacy tuned table was changed, added or
+removed (at runtime v2 would then hand the calls it takes back to the legacy code, with
+a warning, so the changed rows would never reach v2 users), or the conversion itself
+changed (aiter/moev2 code), so v2 would read rows other than the ones it converts.
+
+To fix it, from the aiter checkout (CPU only, about 20 seconds):
+
+    python tests/moe_dispatch/convert_tables.py --update
+
+then commit what it rewrites along with the legacy table change:
+
+    git add aiter/configs/moev2/ tests/moe_dispatch/golden/
+
+Each "no plan" line above counts legacy rows v2 gives no plan, by reason: v2 never
+reads the row (its key is never looked up, or no v2 path takes it, so legacy keeps
+serving it), or "(cells kept)", the row held as the cells legacy reads. If the update
+adds a line or raises a count, say why in the PR (-v lists the rows).
+"""
 
 
 if __name__ == "__main__":

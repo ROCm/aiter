@@ -427,16 +427,14 @@ def test_the_hook_hands_calls_back_while_legacys_variables_are_set(monkeypatch, 
 
     from aiter.moev2 import envs, paths
 
-    def reread():
-        envs.tuned_table.cache_clear()
-        envs.legacy_tuned_tables.cache_clear()
+    reread = envs.reload
 
     # caplog listens on the root logger; aiter's logger does not propagate.
     monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
     monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
     asked = _comm_rows_match(monkeypatch)
     monkeypatch.setattr(paths, "active", lambda: (comm_fused.PATH,))
-    monkeypatch.setattr(paths, "_warned_legacy_tables", False)
+    monkeypatch.setattr(paths, "_warned_legacy_tables", set())
     monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE, raising=False)
     monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, raising=False)
     call = _runtime_call(CommFusedMoeRuntime(runners=_runners([])), _moe_args(3))

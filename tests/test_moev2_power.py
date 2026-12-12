@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""AITER_SELECT=power: v2 lays the converted power tables over the shipped tables as
+legacy lays the power tables over its own (`power_configs._overlay_power_tables`)."""
+
+import csv
+import pathlib
+import sys
+from unittest import mock
+
+import pytest
+
+from aiter.moev2.dispatch import convert, power, tuned, tuned_table
+from aiter.utility.tune_result import row_tag
+
+_HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+_ARCH = ("gfx950", 256)
+_COLUMNS = tuned.index_columns(False)
+
+
+@pytest.fixture(autouse=True)
+def _gfx950(monkeypatch, tmp_path):
+    from moe_dispatch import arch_sim
+
+    monkeypatch.delenv("AITER_SELECT", raising=False)
+    monkeypatch.setattr(power, "POWER", tmp_path / "power_configs")
+    monkeypatch.setattr(power, "CONVERTED", tmp_path / "power_configs" / "moev2")
+    power.POWER.mkdir()
+    with (
+        arch_sim.simulated_arch("gfx950"),
+        mock.patch("tempfile.gettempdir", return_value=str(tmp_path)),
+    ):
+        tuned.clear_cache()
+        yield
+    tuned.clear_cache()
+
+
+def _latency():
+    from aiter.jit.core import AITER_CONFIGS
+
+    return AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+
+
+def _text(rows) -> dict:
+    return {tuned_table.legacy_key(_COLUMNS, k): convert.cells(v) for k, v in rows}
+
+
+def _legacy(files):
+    """`(cells, fallback, replaced)` legacy reads under the power tables `files`."""
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.utility.power_configs import _overlay_power_tables
+
+    merged = _overlay_power_tables(AITER_CONFIGS, _latency(), files, "tuned_fmoe", None)
+    primary, fallback = tuned.read_table(merged, _COLUMNS, False)
+    replaced, _ = tuned.read_table(merged, _COLUMNS, False, tuned.FLYDSL_FALLBACK_TAG)
+    return _text(primary.items()), _text(fallback.items()), _text(replaced.items())
+
+
+def _rows():
+    """Shipped gfx950 rows by kind: `{kind: (text key, legacy row with its key)}`."""
+    primary, _ = tuned.read_table(_latency(), _COLUMNS, False)
+    shipped = tuned_table._shipped()[0]
+    found = {}
+    for key, row in primary.items():
+        text = tuned_table.legacy_key(_COLUMNS, key)
+        if text[:2] != (_ARCH[0], str(_ARCH[1])) or text not in shipped.cells:
+            continue
+        raw = row.get("_tag")
+        if text in shipped.replaced:
+            kind = "replaced"
+        elif row_tag(raw):
+            kind = "label"
+        else:
+            kind = "zero" if str(raw).strip() == "0" else "blank"
+        found.setdefault(kind, (text, {**dict(zip(_COLUMNS, key)), **row}))
+    assert found.keys() == {"blank", "zero", "label", "replaced"}
+    return found
+
+
+def _power_row(row, **changes):
+    block_m = 64 if int(row["block_m"]) != 64 else 32
+    out = {**row, "block_m": block_m, "us": 1.0, "select": "power", **changes}
+    out.pop("_tag", None)
+    return out
+
+
+def _write(path, rows, tag=None):
+    columns = list(dict.fromkeys(c for r in rows for c in r))
+    if tag is not None:
+        columns.append("_tag")
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, columns, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({**row, "_tag": tag} if tag is not None else row)
+    return path
+
+
+def _v2(monkeypatch):
+    power.convert(*_ARCH)
+    monkeypatch.setenv("AITER_SELECT", "power")
+    tuned.clear_cache()
+    return tuned_table._default()
+
+
+def _same_as_legacy(table, legacy):
+    """The main table's rows as legacy's (its FHMoE rows are the shipped ones)."""
+    cells, fallback, replaced = legacy
+    main = len(_COLUMNS)
+    fhmoe = {k: v for k, v in table.cells.items() if any(k[main:])}
+    shipped = tuned_table._shipped()[0]
+    assert fhmoe == {k: v for k, v in shipped.cells.items() if any(k[main:])}
+    held = {k: v for k, v in table.cells.items() if k not in fhmoe}
+    assert held.keys() <= cells.keys()
+    skipped = cells.keys() - held.keys()
+    assert {k: convert.cells(v) for k, v in held.items()} == {
+        k: v for k, v in cells.items() if k not in skipped
+    }
+    dropped = {tuned_table._disabled(k) for k in skipped}
+    assert {k: convert.cells(v) for k, v in table.fallback.items()} == {
+        k: v for k, v in fallback.items() if k not in dropped
+    }
+    assert {k: convert.cells(v) for k, v in table.replaced.items()} == {
+        k: v for k, v in replaced.items() if k not in skipped
+    }
+
+
+@pytest.mark.parametrize("tag", [None, ""], ids=["tuner_file", "tag_column"])
+def test_v2_lays_the_power_rows_over_the_shipped_tables_as_legacy_does(
+    monkeypatch, tag
+):
+    rows = _rows()
+    blank_key, blank = rows["blank"]
+    new_token = blank["token"] + 7919
+    new = _power_row(blank, token=new_token)
+    laid = [_power_row(row) for _, row in rows.values()] + [new]
+    files = [_write(power.POWER / "m_tuned_fmoe.csv", laid, tag)]
+    legacy = _legacy(files)
+    table = _v2(monkeypatch)
+    _same_as_legacy(table, legacy)
+    shipped = tuned_table._shipped()[0]
+    power_won = {
+        kind: table.cells[key] != shipped.cells[key] for kind, (key, _) in rows.items()
+    }
+    new_key = blank_key[:2] + (str(new_token),) + blank_key[3:]
+    assert new_key in table.cells and new_key not in shipped.cells
+    replaced_key = rows["replaced"][0]
+    if tag is None:
+        # A power file without _tag replaces every shipped row of its shapes.
+        assert power_won == dict.fromkeys(rows, True)
+        assert replaced_key not in table.replaced
+    else:
+        # With the column, only the rows of its tag: no tag (blank or the merge's 0).
+        assert power_won == {**dict.fromkeys(rows, True), "label": False}
+        assert table.replaced[replaced_key] == shipped.replaced[replaced_key]
+
+
+def test_a_stale_power_copy_hands_the_calls_back(monkeypatch):
+    rows = _rows()
+    legacy_file = _write(
+        power.POWER / "m_tuned_fmoe.csv", [_power_row(rows["blank"][1])]
+    )
+    assert tuned_table.stale() == ()
+    monkeypatch.setenv("AITER_SELECT", "power")
+    tuned.clear_cache()
+    assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (no v2 copy)",)
+    with pytest.raises(ValueError, match="no current v2 copy.*aiter.moev2.dispatch"):
+        tuned_table._default()
+    plain = tuned_table._shipped()[0]
+    monkeypatch.delenv("AITER_SELECT")
+    tuned.clear_cache()
+    latency_digest = tuned_table.digest()
+    _v2(monkeypatch)
+    assert tuned_table.stale() == ()
+    assert tuned_table.digest() != latency_digest
+    assert tuned_table._default() != plain
+    legacy_file.write_text(legacy_file.read_text() + "\n")
+    tuned.clear_cache()
+    assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (changed)",)
+    # Replace mode reads no shipped main table, so no power table over it either.
+    user = _write(
+        power.POWER.parent / "user.csv",
+        [{**rows["blank"][1], "_tag": ""}],
+    )
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE", str(user))
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE_MODE", "replace")
+    tuned.clear_cache()
+    assert tuned_table.stale() == ()
+    monkeypatch.delenv("AITER_MOEV2_TUNED_TABLE")
+    monkeypatch.delenv("AITER_MOEV2_TUNED_TABLE_MODE")
+    (power.POWER / "m_tuned_fmoe.csv").unlink()
+    tuned.clear_cache()
+    assert tuned_table.stale() == ()
+
+
+def test_v2_lays_the_fhmoe_power_rows_over_the_fhmoe_table_as_legacy_does(
+    monkeypatch,
+):
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.utility.power_configs import _overlay_power_tables
+
+    columns = tuned.index_columns(True)
+    latency = AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE
+    shipped = tuned_table._shipped()[0]
+    rows = {
+        tuned_table.legacy_key(columns, k): {**dict(zip(columns, k)), **r}
+        for k, r in tuned.read_table(latency, columns, True)[0].items()
+    }
+    ours = [k for k in rows if k[:2] == ("gfx950", "256") and k in shipped.cells]
+    key = ours[0]
+    other = next(k for k in ours if shipped.cells[k] != shipped.cells[key])
+    cells = ("block_m", "ksplit", "kernelName1", "kernelName2")
+    laid = {**rows[key], **{c: rows[other][c] for c in cells}, "select": "power"}
+    files = [_write(power.POWER / "m_tuned_fhmoe.csv", [laid])]
+    merged = _overlay_power_tables(AITER_CONFIGS, latency, files, "tuned_fhmoe", None)
+    legacy = {
+        tuned_table.legacy_key(columns, k): convert.cells(v)
+        for k, v in tuned.read_table(merged, columns, True)[0].items()
+    }
+    table = _v2(monkeypatch)
+    main = len(_COLUMNS)
+    fhmoe = {k: convert.cells(v) for k, v in table.cells.items() if any(k[main:])}
+    assert fhmoe == {k: v for k, v in legacy.items() if k in shipped.cells}
+    assert table.cells[key] == shipped.cells[other] != shipped.cells[key]
+    assert {k: v for k, v in table.cells.items() if not any(k[main:])} == {
+        k: v for k, v in shipped.cells.items() if not any(k[main:])
+    }
+
+
+@pytest.mark.parametrize("tagged", [True, False], ids=["tag_column", "no_tag_column"])
+def test_v2_lays_the_swiglu_limit_power_rows_over_their_tables_as_legacy_does(
+    monkeypatch, tagged
+):
+    """Legacy lays a power table over its merged swiglu_limit table, the rows of every
+    limit together, then reads one limit's rows; v2's table of each limit is the one
+    legacy reads. Without a `_tag` column, a power row takes its key's rows of every
+    limit away (and legacy reads it under none)."""
+    from moe_dispatch import arch_sim
+
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.utility.power_configs import _overlay_power_tables
+
+    tags = ("swiglu_limit=5", "swiglu_limit=7")
+
+    def read(path):
+        out = {}
+        for tag in tags:
+            primary, fallback = tuned.read_table(path, _COLUMNS, False, tag)
+            fallback_tag = f"{tag};{tuned.FLYDSL_FALLBACK_TAG}"
+            replaced, _ = tuned.read_table(path, _COLUMNS, False, fallback_tag)
+            out[tag] = tuple(_text(r.items()) for r in (primary, fallback, replaced))
+        return out
+
+    def held(table):
+        parts = (table.cells, table.fallback, table.replaced)
+        return tuple({k: convert.cells(v) for k, v in p.items()} for p in parts)
+
+    with arch_sim.simulated_arch("gfx942"):
+        latency = AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE
+        with open(latency, newline="") as f:
+            rows = list(csv.DictReader(f))
+        seven = next(
+            r
+            for r in rows
+            if r["_tag"] == tags[1] and (r["q_type"] == "QuantType.per_1x128") != tagged
+        )
+        laid = [_power_row(seven), _power_row(seven, token=int(seven["token"]) + 7919)]
+        name = power.POWER / "m_tuned_swiglu_limit_fmoe.csv"
+        files = [_write(name, laid, tags[1] if tagged else None)]
+        merged = _overlay_power_tables(
+            AITER_CONFIGS, latency, files, power.SWIGLU_LIMIT, None
+        )
+        legacy = read(merged)
+        shipped = {t: held(v) for t, v in tuned_table._shipped_limit()[0].items()}
+        power.convert("gfx942", 304)
+        monkeypatch.setenv("AITER_SELECT", "power")
+        tuned.clear_cache()
+        tables = tuned_table._default_limit()
+    assert {tag: held(tables[tag]) for tag in tags} == legacy
+    text = tuple(seven[c] for c in _COLUMNS[:12])
+    (key,) = (k for k in shipped[tags[1]][0] if k[:12] == text)
+    if not tagged:
+        assert all(key in shipped[t][0] and key not in legacy[t][0] for t in tags)
+        return
+    # The power rows replace the rows of their limit only.
+    assert legacy[tags[0]] == shipped[tags[0]]
+    assert tables[tags[1]].cells[key]["block_m"] == laid[0]["block_m"]
+    new = key[:2] + (str(int(text[2]) + 7919),) + key[3:]
+    assert tables[tags[1]].cells.keys() == shipped[tags[1]][0].keys() | {new}
