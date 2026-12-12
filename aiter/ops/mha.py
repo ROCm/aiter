@@ -910,6 +910,49 @@ def fmha_fwd_fp8_varlen_asm(
         softmax_scale = q.size(-1) ** (-0.5)
     cu_seqlens_q = cu_seqlens_q.to(torch.int32).contiguous()
     cu_seqlens_k = cu_seqlens_k.to(torch.int32).contiguous()
+    # A non-causal call whose grid would leave most CUs idle runs as S contiguous key parts
+    # of one varlen batch, merged by LSE (aiter/ops/fmha_fp8_split_kv.py); same (out, lse).
+    if not is_causal:
+        from aiter.ops.fmha_fp8_split_kv import (
+            can_split,
+            fmha_fwd_fp8_varlen_asm_split,
+            split_factor,
+        )
+
+        parts = split_factor(
+            cu_seqlens_q.numel() - 1,
+            q.shape[1],
+            max_seqlen_q,
+            max_seqlen_k,
+            False,
+            q.device,
+        )
+        # The raw kernel validates the caller's output; split instead passes its
+        # internal o2, so keep unsupported outputs on the raw validation path.
+        split_out_ok = out is None or (
+            out.dtype == torch.bfloat16
+            and out.shape == (q.shape[0], q.shape[1], v.shape[2])
+            and _can_impl_fmha_varlen_asm_d192_strides(q, k, v, out)
+        )
+        # Program 0 of the prep kernel writes the split cu_seqlens; an empty q
+        # launches no program, so it stays on the raw kernel.
+        if parts > 1 and q.shape[0] > 0 and can_split(q) and split_out_ok:
+            return fmha_fwd_fp8_varlen_asm_split(
+                _fmha_fwd_fp8_varlen_asm,
+                q,
+                k,
+                v,
+                q_descale,
+                k_descale,
+                v_descale,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                parts,
+                out=out,
+            )
 
     total_q, q_head_num, _qk_head_dim = q.shape
     v_head_dim = v.size(2)
