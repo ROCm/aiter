@@ -97,6 +97,10 @@ def mla_sparse_prefill_fp8_asm_fwd(
     attn_sink: torch.Tensor,
     out: torch.Tensor,
     softmax_scale: float,
+    out_scale: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    cos_cache: torch.Tensor | None = None,
+    sin_cache: torch.Tensor | None = None,
 ) -> None: ...
 
 
@@ -114,6 +118,10 @@ def _asm_sparse_prefill_v4(
     attn_sink,
     softmax_scale,
     out,
+    out_scale=None,
+    positions=None,
+    cos_cache=None,
+    sin_cache=None,
 ):
     gfx = get_gfx_runtime()
     if gfx != "gfx1250":
@@ -134,7 +142,10 @@ def _asm_sparse_prefill_v4(
     if h != _ASM_HEADS:
         # Hard constraint, not a dispatch miss.
         raise RuntimeError(f"mla_sparse_prefill_fp8_asm requires H == 128, got {h}")
-    out = _out_bf16(t, h, q_nope.device, out)
+    if out_scale is None:
+        out = _out_bf16(t, h, q_nope.device, out)
+    elif out is None or out.dtype != dtypes.fp8:
+        raise RuntimeError("mla_sparse_prefill_fp8_asm: out_scale needs an fp8 out")
 
     mla_sparse_prefill_fp8_asm_fwd(
         q_nope,
@@ -150,6 +161,10 @@ def _asm_sparse_prefill_v4(
         attn_sink,
         out,
         float(softmax_scale),
+        out_scale,
+        positions,
+        cos_cache,
+        sin_cache,
     )
     return out
 
@@ -168,6 +183,10 @@ def _mla_sparse_prefill_fp8_asm_fake(
     attn_sink: torch.Tensor,
     softmax_scale: float,
     out: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    cos_cache: torch.Tensor | None = None,
+    sin_cache: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if out is not None:
         return out
@@ -175,7 +194,9 @@ def _mla_sparse_prefill_fp8_asm_fake(
     return torch.empty((t, h, 512), dtype=torch.bfloat16, device=q_nope.device)
 
 
-@torch_compile_guard(mutates_args=["out"], gen_fake=_mla_sparse_prefill_fp8_asm_fake)
+@torch_compile_guard(
+    mutates_args=["out", "out_scale"], gen_fake=_mla_sparse_prefill_fp8_asm_fake
+)
 def mla_sparse_prefill_fp8_asm(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
@@ -190,6 +211,10 @@ def mla_sparse_prefill_fp8_asm(
     attn_sink: torch.Tensor,
     softmax_scale: float,
     out: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    cos_cache: torch.Tensor | None = None,
+    sin_cache: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sparse prefill attention with split fp8 NoPE and bf16 RoPE inputs (asm).
 
@@ -211,11 +236,25 @@ def mla_sparse_prefill_fp8_asm(
       kv_indptr_extend:  ``[T+1]`` int32 CSR row pointers.
       attn_sink:         ``[H]`` fp32 per-head softmax-denom bias.
       softmax_scale:     float scalar applied to the combined QK^T scores.
-      out:               Optional ``[T, H, 512]`` bf16 output buffer; allocated
-        if ``None``.
+      out:               Output buffer, ``[T, H, 512]``. Its dtype selects the kernel:
+
+        * ``None`` or bf16: the plain kernel writes the bf16 attention output.
+          For ``None``, the op allocates the buffer.
+        * fp8, with ``out_scale``, ``positions``, ``cos_cache`` and ``sin_cache``:
+          the fused kernel applies the inverse RoPE and the MXFP8 quant (one e8m0
+          scale for each 128 values) before it writes. ``out`` and ``out_scale``
+          then hold the same bytes as
+          :func:`aiter.ops.inverse_rope_group_quant.inverse_rope_group_quant`
+          (``quant_group_size=128``, ``scale_layout="row"``) gives for the bf16
+          output. This is DeepSeek-V4's wo_a input.
+      out_scale:         uint8 e8m0 scales of the fp8 ``out``: ``T * H * 4`` values
+        in row order, for example ``[T, H * 4]``. Only the element count is checked.
+      positions:         ``[>= T]`` int64 positions for the inverse RoPE.
+      cos_cache / sin_cache: ``[max_pos, 32]`` bf16 rotary tables.
 
     Returns:
-      ``out`` (``[T, H, 512]`` bf16).
+      ``out``: bf16, or fp8 when ``out_scale`` is given. The kernel writes the scales
+      into ``out_scale``.
     """
     return _asm_sparse_prefill_v4(
         q_nope,
@@ -231,6 +270,10 @@ def mla_sparse_prefill_fp8_asm(
         attn_sink,
         softmax_scale,
         out,
+        out_scale,
+        positions,
+        cos_cache,
+        sin_cache,
     )
 
 
