@@ -9,7 +9,8 @@ rename or tune a config file.
 
 1. Put tuning values in JSON. Do not put them in Python: no `setdefault`, no
    inline dicts, no arch-specific constants and no fallback configs. Do not
-   put them in CSV files. If a value is missing, fix the JSON.
+   put them in CSV files. If a value is missing, fix the JSON. The one
+   exception is a whole QSA kernel or case entry (see [QSA](#qsa)).
 2. Read configs only through a loader in `utils/`. The loaders use
    `resolve_config_dir()` and `load_config_json()`. Do not use
    `json.load(open(...))`, function-attribute caches or paths built by hand
@@ -308,6 +309,15 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
   `DT_fp8_nvfp4` entry.
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
+
+## QSA
+
+`attention/qsa/DEFAULT.json` has the kernel entries `stacked_decode` (cases
+`bf16`, `fp8`, `fp4`) and `gqa_fp8` (cases `decode`, `prefill`). A kernel or
+case entry may be omitted: `_tuned_tile()` in `attention/qsa.py` then returns
+`None` and the kernel keeps its heuristic (other scorer kernels without a
+`stacked_decode` tile, `_kernel_config()` without a `gqa_fp8` tile). An entry
+that is present must have all its keys.
 
 ## Autotune
 

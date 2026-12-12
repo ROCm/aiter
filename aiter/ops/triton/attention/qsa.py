@@ -254,11 +254,12 @@ _SCORING_COLUMN_PROGRAMS = 64
 @functools.lru_cache(maxsize=1024)
 def _tuned_tile(kernel: str, case: str) -> dict | None:
     """`kernel[case]` of `configs/<arch>/triton/attention/qsa/DEFAULT.json`,
-    None on an arch without that file. Cached because `resolve_config_dir` is
+    None on an arch without that file or without that entry (the caller then
+    keeps its heuristic). Cached because `resolve_config_dir` is
     not; `load_config_json` already caches the file read."""
     cfg_dir = resolve_config_dir("attention", "QSA", backend="triton")
     table = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
-    return None if table is None else table[kernel][case]
+    return None if table is None else table.get(kernel, {}).get(case)
 
 
 def _check_vector(name: str, tensor: torch.Tensor, length: int | None = None) -> None:
