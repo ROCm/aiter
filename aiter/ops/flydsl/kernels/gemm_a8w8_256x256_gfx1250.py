@@ -16,6 +16,8 @@ from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    flush_lds_store,
+    get_flush_lds_size,
     make_lds_copy_ops,
     pipeline_fence,
     pipeline_fence_signal,
@@ -196,8 +198,15 @@ def launch_gemm_a8w8_256x256(
     assert not fuse_quant_out or (
         wmma_n_rep % 2 == 0 and tile_n % 32 == 0
     ), "fuse_quant_out needs an even wmma_n_rep"
+    # The e4m3 tile goes out through a TDM store, so after the input fence the
+    # staged bytes sit at the arena tail and the head holds the per-wave flush
+    # scratch: the layout gemm_a8w8_gfx1250.py uses for its staged C.
+    Q8_STORE_B = (tile_m * C8_ROW + tile_m * (tile_n // 32) + 127) // 128 * 128
+    FLUSH_BYTES = get_flush_lds_size(num_waves) if fuse_quant_out else 0
     if fuse_quant_out:
-        ARENA_B = max(ARENA_B, tile_m * C8_ROW + tile_m * (tile_n // 32))
+        ARENA_B = (max(ARENA_B, FLUSH_BYTES + Q8_STORE_B) + 127) // 128 * 128
+    Q8_OFF = ARENA_B - Q8_STORE_B if fuse_quant_out else 0
+    assert Q8_OFF >= FLUSH_BYTES
     # The compile target, not the host: AOT cross-compiles these gfx1250
     # kernels under FLYDSL_GPU_ARCH, which get_rocm_arch() honours.
     arch = get_rocm_arch().split(":", 1)[0]
@@ -1656,7 +1665,7 @@ def launch_gemm_a8w8_256x256(
             from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
             s8 = fx.recast_iter(fx.Int8, arg_out)
-            lds8 = fx.recast_iter(fx.Int8, base_ptr)
+            lds8 = fx.recast_iter(fx.Int8, base_ptr + Q8_OFF)
             gC8_base = fx.recast_iter(
                 fx.PointerType.get(fx.Int8.ir_type, arg_c.address_space), arg_c
             )
@@ -1712,6 +1721,9 @@ def launch_gemm_a8w8_256x256(
                                 fx.Int64(S8_OFF + row_rel * GN) + gcol // 32,
                             ),
                         )
+            # The staged bytes go out with a TDM store; flush the DS stores
+            # first, as gemm_a8w8_gfx1250.py does before its TDM stores.
+            flush_lds_store(fx.Int32(fx.ptrtoint(base_ptr)) + fx.Int32(wave) * 4)
             workgroup_barrier(use_cluster=False)
             # One row's GN scale bytes per thread: contiguous in the row-major
             # scale, so each row is a single small store.

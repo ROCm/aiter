@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""``bmm_a8w8_mxfp8_fused_quant_supported`` must follow ``_runner``'s arch map.
+"""Fused-quant arch mapping and tuned generic/compute eligibility.
 
 The runner folds gfx1250-strict through ``base_gfx_arch`` before the
 ``_RUNNERS`` lookup. The supported() check has to do the same, or a strict
 part misses the gfx1250 mxfp8_32 row and a caller logs the miss as an
 unsupported shape. gfx950's bmm runner fuses too, for a row-major x_scale.
+Tuned compute rows may pass only when their configuration supports the
+fused epilogue; incompatible rows must keep the fallback.
 """
 
 import unittest
@@ -40,6 +42,76 @@ class TestFusedQuantSupportedArch(unittest.TestCase):
         self.assertEqual(
             self._answers("gfx942"),
             {"1x32": False, "32x32": False, "128x128": False},
+        )
+
+
+class TestFusedQuantTunedKernel(unittest.TestCase):
+    _COMPUTE_512 = (
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+        "_t128x128x128_mw2_nw2_nb4_sk1_cm2_cn4"
+    )
+    _COMPUTE_1024 = (
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+        "_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2"
+    )
+    _GENERIC = "flydsl_bmm_mxfp8_32_wmma_t128x128x512_mw2_nw2_nb2_sk1_cm1_cn1"
+
+    def _select(self, config, m=512, block="32x32"):
+        from aiter.ops import batched_gemm_op_a8w8 as ops
+
+        ops._fused_quant_tuned_kernel.cache_clear()
+        try:
+            with patch.object(ops, "lookup_mxscale_bmm_config", return_value=config):
+                return ops._fused_quant_tuned_kernel(
+                    8, m, 1024, 4096, block, "gfx1250", 256
+                )
+        finally:
+            ops._fused_quant_tuned_kernel.cache_clear()
+
+    def test_compute_tuned_rows_reach_fused_entry(self):
+        for m, name in ((512, self._COMPUTE_512), (1024, self._COMPUTE_1024)):
+            for block in ("1x32", "32x32"):
+                with self.subTest(m=m, block=block):
+                    self.assertEqual(
+                        self._select(
+                            {"libtype": "flydsl", "kernelName": name}, m, block
+                        ),
+                        name,
+                    )
+
+    def test_incompatible_compute_rows_fall_back(self):
+        base = self._COMPUTE_1024
+        names = [
+            base + "_ps2",
+            base.replace("_sk1_", "_sk2_"),
+            base + "_apre",
+            base + "_aspre",
+            base.replace("mxfp8_32", "mxfp8_128"),
+            base.replace("_compute_wmma", "_wmma"),
+            base + "_unknown",
+        ]
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIsNone(
+                    self._select({"libtype": "flydsl", "kernelName": name})
+                )
+
+    def test_fused_splitk_flag_at_one_split_is_accepted(self):
+        # Fused split-K needs split_k > 1, so at sk1 the flag has no effect and
+        # the runner and kernel run the row like the plain one.
+        name = self._COMPUTE_1024 + "_fsk"
+        self.assertEqual(self._select({"libtype": "flydsl", "kernelName": name}), name)
+
+    def test_generic_row_is_preserved(self):
+        self.assertEqual(
+            self._select({"libtype": "flydsl", "kernelName": self._GENERIC}),
+            self._GENERIC,
+        )
+
+    def test_missing_or_other_backend_row_falls_back(self):
+        self.assertIsNone(self._select(None))
+        self.assertIsNone(
+            self._select({"libtype": "opus", "kernelName": self._COMPUTE_512})
         )
 
 
