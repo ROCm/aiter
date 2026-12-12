@@ -24,10 +24,11 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
     override_parser_action,
 )
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
-    do_bench_aiter_triton,
-    generate_rotating_buffers_pool,
     get_caller_name_no_ext,
     print_vgpr,
+)
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
 )
 from op_tests.triton_tests.fusions.test_fused_qk_norm_rope_across_heads import (
     generate_qk_norm_rope_inputs,
@@ -61,11 +62,9 @@ def get_benchmark_shapes(args):
     return _WAN_SHAPES
 
 
-def bench_fn_impl(S_q, S_k, heads, rope, provider, metric, args):
+def bench_fn_impl(S_q, S_k, heads, rope, provider, metric, args, bencher):
     dtype = arg_to_torch_dtype[args.dtype]
     hd = args.head_dim
-    kwargs_do_bench_graph = get_do_bench_graph_kwargs(args)
-    kwargs_rot_bufs = get_rot_bufs_kwargs(args)
     _p_gen = functools.partial(
         generate_qk_norm_rope_inputs,
         1,
@@ -78,9 +77,7 @@ def bench_fn_impl(S_q, S_k, heads, rope, provider, metric, args):
         False,
         interleaved=True,
     )
-    rot_bufs = generate_rotating_buffers_pool(
-        [_p_gen], [["q", "k", "wq", "wk", "cos", "sin"]], **kwargs_rot_bufs
-    )
+    rot_bufs = bencher.build_pool([_p_gen], [["q", "k", "wq", "wk", "cos", "sin"]])
     q = rot_bufs[0]["q"]
     N = heads * hd
     # q and k are read once and written once.
@@ -107,7 +104,7 @@ def bench_fn_impl(S_q, S_k, heads, rope, provider, metric, args):
                 rope_cached_fwd(qn.view(S_q, 1, heads, hd), cs, sn, gptj, False, False)
                 rope_cached_fwd(kn.view(S_k, 1, heads, hd), cs, sn, gptj, False, False)
 
-    ms = do_bench_aiter_triton(_run, rot_bufs, **kwargs_do_bench_graph)
+    ms = bencher.bench(_run)
     if metric == "time":
         return ms * 1000  # us
     if metric == "bandwidth":
@@ -132,11 +129,14 @@ def run_benchmark(args):
         plot_name=get_caller_name_no_ext() + f"_{args.dtype}",
         args={},
     )
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
 
     @triton.testing.perf_report([benchmark])
     def bench_fn(S_q, S_k, heads, rope, provider):
         name, metric = provider.rsplit("_", 1)
-        return bench_fn_impl(S_q, S_k, heads, rope, name, metric, args)
+        return bench_fn_impl(S_q, S_k, heads, rope, name, metric, args, bencher)
 
     bench_fn.run(save_path="." if args.o else None, print_data=True)
 
