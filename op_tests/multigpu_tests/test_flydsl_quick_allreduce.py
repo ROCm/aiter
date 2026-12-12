@@ -759,6 +759,7 @@ def _init_dist(rank: int, tp: int, init_method: str, hip: bool, custom=False):
     only if *custom* is: their IPC buffers are large, and only the bench
     scenario runs their kernels (the latter only for ``ar_rmsnorm``).
     """
+    _check_shared_tp_flags(hip=hip, custom=custom)
     # This test builds its own FlyDSL engines. The dispatcher must not build
     # more into ``QuickAllReduce``, which would then send the HIP kernel's
     # payloads to FlyDSL.
@@ -835,6 +836,9 @@ def _teardown(engines, gloo) -> None:
     dist.barrier(group=gloo)
     for fly in engines:
         fly.close()
+    if _PERSISTENT:
+        # A shared worker keeps its groups for the next job.
+        return
     destroy_model_parallel()
     destroy_distributed_environment()
 
@@ -1296,10 +1300,99 @@ def _capture_first_rank(rank: int, tp: int, init_method: str) -> dict:
     return res
 
 
+# ---------------------------------------------------------------------------
+# Shared rank workers (see ``flydsl_allreduce_bench``)
+# ---------------------------------------------------------------------------
+# The spawns that only need an engine (``_SHARED_TARGETS``) run as jobs on one
+# long-lived process per rank and world size. True inside such a worker: the
+# groups are then joined once, by ``_shared_setup``, and kept.
+_PERSISTENT = False
+_SHARED_GLOO = None
+
+# The ``_init_dist`` flags of the first job in a shared worker. That job builds
+# the TP group and later jobs reuse it as built, so one that asked for other
+# flags would silently run without what they build.
+_SHARED_TP_FLAGS = None
+
+
+def _check_shared_tp_flags(**flags) -> None:
+    """In a shared worker, raise if *flags* differ from those its TP group was
+    built with. A fresh spawn builds its own group, so any flags go there."""
+    global _SHARED_TP_FLAGS
+    if not _PERSISTENT:
+        return
+    if _SHARED_TP_FLAGS is None:
+        _SHARED_TP_FLAGS = flags
+    elif flags != _SHARED_TP_FLAGS:
+        raise RuntimeError(
+            f"this shared worker's TP group was built with {_SHARED_TP_FLAGS}, "
+            f"not {flags}: run the job in a fresh spawn"
+        )
+
+
+def _shared_setup(rank: int, tp: int, init_method: str) -> None:
+    """Join the world the way the engine-only workers do: NCCL as the default
+    group, and a gloo group for the engines' host exchanges."""
+    import torch.distributed as dist
+
+    global _PERSISTENT, _SHARED_GLOO
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=init_method,
+        world_size=tp,
+        rank=rank,
+        device_id=device,
+    )
+    _SHARED_GLOO = dist.new_group(backend="gloo")
+    _PERSISTENT = True
+
+
+def _shared_teardown(rank: int, tp: int) -> None:
+    destroy_model_parallel()
+    destroy_distributed_environment()
+
+
+def _join_world(rank: int, tp: int, init_method: str, device):
+    """The gloo group of an engine-only worker, after joining the world."""
+    import torch.distributed as dist
+
+    if _PERSISTENT:
+        return _SHARED_GLOO
+    dist.init_process_group(
+        backend="nccl",
+        init_method=init_method,
+        world_size=tp,
+        rank=rank,
+        device_id=device,
+    )
+    return dist.new_group(backend="gloo")
+
+
+def _leave_world() -> None:
+    import torch.distributed as dist
+
+    if not _PERSISTENT:
+        dist.destroy_process_group()
+
+
+def _shared(world_size: int, fn, kwds: dict, timeout: float) -> list:
+    return fab.rank_server(
+        world_size,
+        _shared_setup,
+        _shared_teardown,
+        lambda: get_distributed_init_method(get_ip(), get_open_port()),
+    ).run(fn, kwds, timeout)
+
+
 def _spawn(target, world_size: int, **kwds) -> list:
     """*target* on every rank of a new spawn, with *kwds* and the rendezvous."""
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(f"unsupported world_size={world_size}")
+    if target in _SHARED_TARGETS:
+        timeout = float(os.environ.get("FLYDSL_QR_TIMEOUT", str(SPAWN_TIMEOUT_S)))
+        return _shared(world_size, target, kwds, timeout)
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     pool = Pool(processes=world_size)
     try:
@@ -1994,14 +2087,7 @@ def _run_rank_fused(
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    dist.init_process_group(
-        backend="nccl",
-        init_method=init_method,
-        world_size=tp,
-        rank=rank,
-        device_id=device,
-    )
-    gloo = dist.new_group(backend="gloo")
+    gloo = _join_world(rank, tp, init_method, device)
     rs_codec, ag_codec = codecs
 
     engines = []
@@ -2216,15 +2302,17 @@ def _run_rank_fused(
     finally:
         for e in engines:
             e.close()
-        dist.destroy_process_group()
+        _leave_world()
     return rows
 
 
 def _spawn_ranks(worker, world_size: int, *, timeout: float | None = None, **kwds):
     """*worker* once per rank in a spawn pool, with ``rank``, ``tp`` and
     ``init_method`` added to *kwds*. Returns each rank's result."""
-    init_method = get_distributed_init_method(get_ip(), get_open_port())
     timeout = float(os.environ.get("FLYDSL_QR_TIMEOUT", str(timeout or 3600)))
+    if worker in _SHARED_TARGETS:
+        return _shared(world_size, worker, kwds, timeout)
+    init_method = get_distributed_init_method(get_ip(), get_open_port())
     pool = get_context("spawn").Pool(processes=world_size)
     try:
         futs = [
@@ -2803,20 +2891,12 @@ def _run_rank_fused_run_ahead(
     a HIP graph, the outputs are poisoned, and every replay must reproduce them
     again.
     """
-    import torch.distributed as dist
 
     from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduceRMSNorm
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    dist.init_process_group(
-        backend="nccl",
-        init_method=init_method,
-        world_size=tp,
-        rank=rank,
-        device_id=device,
-    )
-    gloo = dist.new_group(backend="gloo")
+    gloo = _join_world(rank, tp, init_method, device)
     eng = FlyQuickAllReduceRMSNorm(
         group=gloo,
         device=device,
@@ -2872,7 +2952,7 @@ def _run_rank_fused_run_ahead(
                 fails.append(f"graph replay {replay} differs from call 0")
     finally:
         eng.close()
-        dist.destroy_process_group()
+        _leave_world()
     return {"rank": rank, "fails": fails}
 
 
@@ -3613,7 +3693,6 @@ def _run_rank_zero_bytes(
     A call before the empty one and another after must give the same bits, so
     the empty call cannot have left the engine in a different state on one rank.
     """
-    import torch.distributed as dist
 
     from aiter.ops.flydsl.quick_allreduce import (
         FlyQuickAllReduce,
@@ -3622,14 +3701,7 @@ def _run_rank_zero_bytes(
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    dist.init_process_group(
-        backend="nccl",
-        init_method=init_method,
-        world_size=tp,
-        rank=rank,
-        device_id=device,
-    )
-    gloo = dist.new_group(backend="gloo")
+    gloo = _join_world(rank, tp, init_method, device)
     fused = operation == "ar_rmsnorm"
     engine = FlyQuickAllReduceRMSNorm if fused else FlyQuickAllReduce
     eng = engine(
@@ -3680,8 +3752,19 @@ def _run_rank_zero_bytes(
             )
     finally:
         eng.close()
-        dist.destroy_process_group()
+        _leave_world()
     return {"rows": rows}
+
+
+# The spawn targets that only need an engine, and so may run on shared workers.
+# The production-stack and cold-start checks (dispatch, skewed rank, first call
+# in capture) are not here: they need a clean process.
+_SHARED_TARGETS = (
+    _run_rank,
+    _run_rank_fused,
+    _run_rank_fused_run_ahead,
+    _run_rank_zero_bytes,
+)
 
 
 @benchmark()
@@ -4928,6 +5011,7 @@ def main():
             _verify(args, tps, algos, dts, link)
         if args.operation in (None, "ar_rmsnorm"):
             _verify_fused(tps, algos, args.extended)
+    _FAILURES.extend(fab.close_rank_servers())
 
     if _FAILURES:
         raise SystemExit(
