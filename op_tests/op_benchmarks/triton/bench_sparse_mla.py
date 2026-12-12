@@ -82,13 +82,15 @@ def device_time_ms(func, warmup=25, rep=100, flush=True):
     return total / rep / 1e3
 
 
-def bytes_moved(num_tokens, num_heads, nnz, kv_elem_bytes, q_elem_bytes, d_qk=D_QK):
-    """Bytes the launch actually moves, counting rows as gathered.
+def bytes_moved(
+    num_tokens, num_heads, nnz, kv_elem_bytes, q_elem_bytes, d_qk=D_QK, valid_nnz=None
+):
+    """Useful KV bytes plus the full index, query and output streams.
 
-    Split-K partials are left out: the split count is the kernel's own decision,
-    so when it does split, that traffic lands in the time but not here.
+    Duplicate gathers for masked ids and split-K partials are left out.
     """
-    kv = nnz * d_qk * kv_elem_bytes  # the gather, and the bulk of it
+    kv_nnz = nnz if valid_nnz is None else valid_nnz
+    kv = kv_nnz * d_qk * kv_elem_bytes
     idx = nnz * 4  # int32 index stream, read once
     q = num_tokens * num_heads * d_qk * q_elem_bytes
     out = num_tokens * num_heads * KV_LORA_RANK * 2
@@ -154,7 +156,7 @@ def run_benchmark(args):
     elif args.metric == "throughput":
         ylabel = "TFLOPs"
     else:
-        ylabel = "GB/s"
+        ylabel = "Useful bandwidth (GB/s)"
 
     x_vals_list = [
         [
@@ -205,6 +207,8 @@ def run_benchmark(args):
         q, kv, kv_fp8, kv_scale, indices, indptr = build_case(
             num_seqs, num_tokens, num_heads, context, topk, d_qk=d_qk
         )
+        if args.has_invalid:
+            indices[::7] = -1
         sm_scale = d_qk**-0.5
         out = torch.empty(
             q.shape[0],
@@ -240,6 +244,7 @@ def run_benchmark(args):
                 q_scale=q_scale,
                 dot_precision=precision,
                 out=out,
+                has_invalid=args.has_invalid,
             )
 
         time_ms = device_time_ms(func, flush=not args.no_flush_l2)
@@ -255,6 +260,7 @@ def run_benchmark(args):
             cache.element_size(),
             q.element_size(),
             d_qk=d_qk,
+            valid_nnz=int((indices >= 0).sum().item()),
         )
 
         if metric == "time":
@@ -286,6 +292,11 @@ def main():
     parser.add_argument("--num_heads", type=int, default=16, help="q heads (TP4=16)")
     parser.add_argument("--context", type=int, default=8192, help="context length")
     parser.add_argument("--topk", type=int, default=2048, help="indexer top-k")
+    parser.add_argument(
+        "--has_invalid",
+        action="store_true",
+        help="mask every seventh selected key",
+    )
     parser.add_argument(
         "--qk_rope_head_dim",
         type=int,
