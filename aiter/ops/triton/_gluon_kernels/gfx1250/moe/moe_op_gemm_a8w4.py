@@ -7,11 +7,11 @@ from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental import gluon
 from triton.experimental.gluon.language.amd.gfx1250 import async_copy
 
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a4w4 import _swiglu_gfx1250
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     pid_grid,
     remap_xcd,
 )
-from aiter.ops.triton._triton_kernels.moe.activations import _swiglu
 from aiter.ops.triton._triton_kernels.moe.quant_moe import _compute_static_fp8_quant
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp8_quant_op
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
@@ -780,7 +780,7 @@ def _moe_gemm_a8w4_decode_persistent(
             acc = acc + bias[None, :]
 
         if APPLY_SWIGLU:
-            out = _swiglu(acc, alpha, limit, ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL)
+            out = _swiglu_gfx1250(acc, alpha, limit, ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL)
             tl.static_assert(
                 out.shape[1] == OUT_BLOCK_N,
                 f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
@@ -1615,7 +1615,7 @@ def _moe_gemm_a8w4_decode(
         acc = acc + bias[None, :]
 
     if APPLY_SWIGLU:
-        out = _swiglu(acc, alpha, limit, ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL)
+        out = _swiglu_gfx1250(acc, alpha, limit, ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL)
         tl.static_assert(
             out.shape[1] == OUT_BLOCK_N,
             f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
@@ -2560,7 +2560,7 @@ def _moe_gemm_a8w4_prefill(
         acc = acc + bias[None, :]
 
     if APPLY_SWIGLU:
-        out = _swiglu(acc, alpha, limit, ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL)
+        out = _swiglu_gfx1250(acc, alpha, limit, ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL)
         tl.static_assert(
             out.shape[1] == OUT_BLOCK_N,
             f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
