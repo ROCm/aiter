@@ -3,24 +3,29 @@
 """Path `comm_fused`: `CommFusedMoeRuntime.run` (`aiter.ops.comm_fused_moe_runtime`).
 
 Claims the runtime calls whose `fused_moe` arguments, padded to the runner's token
-bucket, the a8w4 path claims. Runs them as the runtime does, without `_fused_moe_impl`
-or `_stage2_override`: the padded call goes through the a8w4 plan of its key with the
-stage 2 replaced by `comm_fused.stage2_rs` over the runtime's runner set. A padded call
-the a8w4 path declines goes back to the legacy runtime, before any collective.
+bucket, the a8w4 path claims and whose bucket has a legacy comm_fused row in v2's tuned
+table with the runtime's runner (`tuned_table.comm_lookup`). Runs them as the runtime
+does, without `_fused_moe_impl` or `_stage2_override`: the padded call goes through the
+a8w4 plan of that row's cells with the stage 2 replaced by `comm_fused.stage2_rs` over
+the runtime's runner set. Any other call, and a padded call the a8w4 path declines, goes
+back to the legacy runtime, before any collective.
 
-`CommFusedTemplate` serves the same plans to `MoeEngine`, whose segment then owns the
-runner set (`prepare` creates it on the engine's `GroupCoordinator`).
+`CommFusedTemplate` serves the tuned table's comm_fused rows to `MoeEngine`, whose
+segment then owns the runner set (`prepare` creates it on the engine's
+`GroupCoordinator`).
 """
 
 import functools
 import inspect
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, replace
 
 import torch
 
 from aiter import ActivationType, QuantType
 
-from .. import api, paths
+from .. import api, envs, paths
+from ..dispatch import resolver, tuned_plans, tuned_table
 from ..dispatch.plan import SegmentChoice
 from ..engine import (
     LOCAL_SIDE_INPUTS,
@@ -30,12 +35,15 @@ from ..engine import (
     _fused_moe_defaults,
     bucket_range,
 )
+from ..execute import executor
+from ..policy import quant_remap
 from ..segments import comm_fused as stage2_rs
 from ..segments.base import Params
 from . import a8w4
-from .local import with_stage2
+from .local import call_facts, with_stage2
 
 NAME = "comm_fused"
+logger = logging.getLogger("aiter")
 
 # `CommFusedMoeRuntime.run` keyword arguments besides the `fused_moe` ones.
 RUN_ARGS = (
@@ -105,7 +113,40 @@ def claims(call) -> bool:
         (bucket, topk_ids.shape[1]), dtype=topk_ids.dtype, device="meta"
     )
     op = api.op_call(fused_moe_call)
-    return op is not None and a8w4.claims(op)
+    if op is None or not a8w4.claims(op):
+        return False
+    if envs.legacy_tuned_tables() or tuned_table.stale():
+        return True  # `paths.route_to_v2` hands it back without reading v2's table
+    return _runtime_cells(call["runtime"].runners, bucket, op) is not None
+
+
+def _local_problem(op):
+    """The a8w4 key of the `fused_moe` call `op`."""
+    c = executor.prologue(op, quant_remap)
+    args, kwargs, _ = api.dispatch_key(c, None, None)
+    return api.problem_from_key(args, kwargs)
+
+
+def _runtime_cells(runners, bucket, op):
+    """The cells of v2's legacy comm_fused row of the call `op` padded to `bucket`
+    when the row's runner is the runtime's at `bucket`, else None (the runtime pairs
+    its runner with its own table's row)."""
+    from aiter.ops.flydsl.comm_fused_moe_host import get_gpu_model
+
+    shape = getattr(runners, "shape", None)
+    if shape is None:
+        return None
+    problem = _local_problem(op)
+    if problem.shape.m != bucket:
+        return None
+    gpu_model = shape.gpu_model.lower() if shape.gpu_model else get_gpu_model() or ""
+    row = tuned_table.comm_lookup(
+        problem, shape.tp, shape.comm, shape.add_shared, gpu_model
+    )
+    if not isinstance(row, tuned_table.CommCells):
+        return None
+    config = stage2_rs.runner_config(row.runner, shape, bucket)
+    return row.cells if config == runners.configs.get(bucket) else None
 
 
 # `_adopted`'s segments by `id` of the runner set, kept with the set so that a
@@ -124,20 +165,41 @@ def _adopted(runners):
     return entry[1]
 
 
-def run_padded(segment, padded, fused):
-    """Run a call `prepare_call` padded through the a8w4 plan with `segment` as its
-    stage 2, or DECLINED (before the reuse wait) when the a8w4 path declines it."""
+def run_padded(segment, padded, fused, cells):
+    """Run a call `prepare_call` padded through the a8w4 plan of `cells` (a legacy
+    comm_fused row's) with `segment` as its stage 2, or DECLINED (before the reuse
+    wait) when the a8w4 path declines it."""
     op = api.op_call(padded)
-    if a8w4.LOCAL.resolve_call(op) is None:
+    if a8w4.LOCAL.resolve_call(op, cells=cells) is None:
         return paths.DECLINED
     stage2_rs.wait_for_reuse(fused)
     op["comm_fused"] = fused
     choice = SegmentChoice(
         segment, Params(runner=stage2_rs.runner_label(fused.runner.config))
     )
-    out = a8w4.LOCAL.run(op, stage2=choice)
+    out = a8w4.LOCAL.run(op, stage2=choice, cells=cells)
     if out is paths.DECLINED:
         raise RuntimeError(f"{NAME}: the a8w4 path resolved this call, then declined")
+    return stage2_rs.finish(fused, out)
+
+
+def run_tuned(segment, padded, fused, resolution):
+    """Run a call `prepare_call` padded through `resolution` (an a8w4 plan of its key)
+    with `segment` as its stage 2, or DECLINED where `run_padded` declines it."""
+    op = api.op_call(padded)
+    if a8w4.LOCAL.resolve_call(op) is None:
+        return paths.DECLINED
+    stage2_rs.wait_for_reuse(fused)
+    op["comm_fused"] = fused
+    c = executor.prologue(op, quant_remap)
+    args, kwargs, q_dtype_a = api.dispatch_key(c, None, None)
+    facts = call_facts(c)
+    problem = replace(api.problem_from_key(args, kwargs), call=facts)
+    choice = SegmentChoice(
+        segment, Params(runner=stage2_rs.runner_label(fused.runner.config))
+    )
+    plan = with_stage2(resolver.for_call(problem, resolution), choice)
+    out = executor.run(c, resolution.metadata, plan, q_dtype_a, facts=facts)
     return stage2_rs.finish(fused, out)
 
 
@@ -146,7 +208,10 @@ def run(call):
     padded, fused = stage2_rs.prepare_call(
         runners, _api_call(call["moe_args"]), **{k: call[k] for k in RUN_ARGS}
     )
-    return run_padded(_adopted(runners), padded, fused)
+    cells = _runtime_cells(runners, fused.bucket, api.op_call(padded))
+    if cells is None:
+        return paths.DECLINED
+    return run_padded(_adopted(runners), padded, fused, cells)
 
 
 # AITER_MOEV2=comm_fused until the TP8 differential passes.
@@ -158,8 +223,8 @@ paths.register(PATH)
 class CommFusedTemplate(LocalTemplate):
     """`CommFusedMoeRuntime` for `MoeEngine` (gfx950, TP; `comm=` the TP
     `GroupCoordinator`): `LocalTemplate`'s fields for the a8w4 call, plus `tp_size`
-    (the group's ranks), `comm` ("ar" or "rs") and `add_shared`, which pick the runner
-    set as `create_flydsl_comm_fused_runners` does, and `stage2_stream` (the runtime's
+    (the group's ranks), `comm` ("ar" or "rs") and `add_shared`, which with the GPU
+    model key the comm_fused rows, and `stage2_stream` (the runtime's
     argument). `side_inputs`: of `LOCAL_SIDE_INPUTS` and the `run` arguments
     (`COMM_FUSED_SIDE_INPUTS`: the shared partial or its producers, ragged sizes, the
     reuse and missing-route flags).
@@ -177,6 +242,20 @@ class CommFusedTemplate(LocalTemplate):
     The runner comes from the rank's own rows, and runners of different buckets use
     different peer-visible workspace, so unequal counts would pair incompatible
     collectives.
+
+    The runner buckets are the tuned table's comm_fused rows of this geometry and GPU
+    model (`tuned_table.comm_lookup`, the key of the call padded to the row's token
+    count; none: KeyError, as legacy's winner table): a legacy row (the shipped ones,
+    converted from `comm_fused_configs`) gives its bucket its runner with the a8w4 plan
+    of its cells; a tuner row its runner with the row's a8w4 plan, built; an ordinary
+    tuner row leaves its bucket unserved. A row is not used (logged) at a token count
+    calls do not key at; a tuner row is not used, its bucket not served, when its
+    runner or plan does not build or the runner's `sort_block_m` is not the plan's
+    `block_m`, and none is when the runner set would not fit the flat-VA stride. The
+    runner set is built over the rows' configs (the Window MXFP8 fallback applied).
+    Each rank reads the table on its own; the engine's `prepare` fails on every rank
+    unless all read the same table (its digest is in the agreement), and the segments'
+    `prepare` unless all use the same rows.
     """
 
     tp_size: int = 1
@@ -190,6 +269,62 @@ class CommFusedTemplate(LocalTemplate):
     def __post_init__(self):
         super().__post_init__()
         self._segment = None
+        self._tuned = {}  # runner bucket -> the tuner row's a8w4 Resolution
+        self._cells = {}  # runner bucket -> the legacy row's cells
+
+    def _local_problem(self, bucket):
+        """The a8w4 key of a call padded to `bucket` tokens."""
+        return _local_problem(api.op_call(self._meta_call(bucket)))
+
+    def _file_rows(self, shape) -> dict:
+        """`{token count: comm_fused row}` (`tuned_table.comm_lookup`'s): the tuned
+        table's rows of this geometry, each the row of the call padded to it (rows at a
+        count calls do not key at are not used, logged)."""
+        from aiter.ops.flydsl.comm_fused_moe_host import get_gpu_model
+
+        key = (self.tp_size, self.comm, self.add_shared, get_gpu_model() or "")
+        rows = {}
+        for m in tuned_table.comm_tokens(self._local_problem(1), *key):
+            problem = self._local_problem(m)
+            if problem.shape.m != m:
+                logger.warning(
+                    f"[fused_moe] moev2 tuned comm_fused row for M={m} not used: "
+                    f"calls of {m} tokens key as M={problem.shape.m}"
+                )
+                continue
+            row = tuned_table.comm_lookup(problem, *key)
+            if row is not None:
+                rows[m] = row
+        return rows
+
+    def _tuned_resolution(self, m, names, candidates):
+        """The row's a8w4 plan for the call padded to `m`; raises ValueError when it
+        does not build."""
+        problem = self._local_problem(m)
+        local = {k: v for k, v in candidates.items() if k != tuned_plans.RUNNER}
+        plans, _ = resolver.feasible_plans(problem, a8w4.SEGMENTS)
+        structure = next(
+            (s for s in plans if tuple(x.name for x in s) == tuple(names)), None
+        )
+        if structure is None:
+            raise ValueError("its plan's structure is not feasible")
+        built = resolver.build(problem, structure, local)
+        if built.plan is None:
+            raise ValueError(f"its plan does not build: {built.declined}")
+        return built
+
+    def _tuned_runner(self, shape, m, names, candidates):
+        """`(runner config, a8w4 Resolution)` of the tuned table's runner row at `m`;
+        raises with the reason it cannot be used."""
+        config = stage2_rs.runner_config(candidates[tuned_plans.RUNNER], shape, m)
+        resolution = self._tuned_resolution(m, names, candidates)
+        sort_block_m = getattr(config, "sort_block_m", None)
+        if sort_block_m is not None and sort_block_m != resolution.metadata.block_m:
+            raise ValueError(
+                f"the runner's sort_block_m={sort_block_m} is not its plan's "
+                f"block_m={resolution.metadata.block_m}"
+            )
+        return config, resolution
 
     def _stage2(self):
         if self._segment is None:
@@ -209,8 +344,66 @@ class CommFusedTemplate(LocalTemplate):
                 comm=self.comm,
                 add_shared=self.add_shared,
             )
-            self._segment = stage2_rs.CommFusedStage2.for_shape(shape)
+            rows = self._file_rows(shape)
+            configs = self._configs(shape, rows)
+            if not configs:
+                raise KeyError(f"unsupported comm_fused shape {shape}")
+            self._segment = stage2_rs.CommFusedStage2(
+                configs,
+                shape=shape,
+                rows=tuple(
+                    (m, tuned_table.comm_row_text(row))
+                    for m, row in sorted(rows.items())
+                ),
+            )
         return self._segment
+
+    def _configs(self, shape, rows):
+        """The runner config per bucket of the tuned table's `rows`, their plans into
+        `_cells` (a legacy row's cells) and `_tuned` (a tuner row's plan, built)."""
+        from aiter.ops.flydsl.comm_fused_moe_host import (
+            FLAT_VA_RANK_STRIDE,
+            runner_arena_bytes,
+        )
+
+        configs = {}
+        for m, row in rows.items():
+            if isinstance(row, tuned_table.CommCells):
+                op = self._claimed_op(m)
+                if a8w4.LOCAL.resolve_call(op, cells=row.cells) is None:
+                    logger.warning(
+                        f"[fused_moe] moev2 comm_fused row for M={m} not used, its "
+                        "bucket not served: the a8w4 path declines its cells"
+                    )
+                    continue
+                configs[m] = stage2_rs.runner_config(row.runner, shape, m)
+                self._cells[m] = row.cells
+                continue
+            names, candidates = row
+            if tuned_plans.RUNNER not in candidates:
+                continue
+            try:
+                config, resolution = self._tuned_runner(shape, m, names, candidates)
+            except Exception as error:  # noqa: BLE001 - the row is not used
+                logger.warning(
+                    f"[fused_moe] moev2 tuned comm_fused row for M={m} not used, its "
+                    f"bucket not served: {type(error).__name__}: {error}"
+                )
+                continue
+            configs[m] = config
+            self._tuned[m] = resolution
+        if self._tuned:
+            arena = runner_arena_bytes(configs)
+            if arena > FLAT_VA_RANK_STRIDE:
+                logger.warning(
+                    "[fused_moe] moev2 tuned comm_fused rows not used, their buckets "
+                    f"not served: the runner set needs {arena} bytes per rank, over "
+                    f"the flat-VA stride {FLAT_VA_RANK_STRIDE}"
+                )
+                for m in self._tuned:
+                    del configs[m]
+                self._tuned.clear()
+        return configs
 
     def resolve(self, bucket: int, graph_capture: bool) -> BucketPlan:
         segment = self._stage2()
@@ -262,18 +455,26 @@ class CommFusedTemplate(LocalTemplate):
             equal_tokens=True,
         )
 
+    def _claimed_op(self, bucket):
+        """The `fused_moe` call padded to `bucket`; NotImplementedError where the a8w4
+        path does not claim it."""
+        op = api.op_call(self._meta_call(bucket))
+        reason = "not a fused_moe_ call" if op is None else a8w4.why_not(op)
+        if reason is not None:
+            raise NotImplementedError(
+                f"{NAME}: the a8w4 path does not claim the {bucket}-token call: "
+                f"{reason}"
+            )
+        return op
+
     def _describe(self, segment, runner_bucket) -> tuple:
         """`(description, identity)` of the plan of a runner bucket."""
         if runner_bucket is None:
             return "not served (no comm_fused runner)", "not served"
-        op = api.op_call(self._meta_call(runner_bucket))
-        reason = "not a fused_moe_ call" if op is None else a8w4.why_not(op)
-        if reason is not None:
-            raise NotImplementedError(
-                f"{NAME}: the a8w4 path does not claim the {runner_bucket}-token "
-                f"call: {reason}"
-            )
-        resolution = a8w4.LOCAL.resolve_call(op)
+        op = self._claimed_op(runner_bucket)
+        resolution = self._tuned.get(runner_bucket) or a8w4.LOCAL.resolve_call(
+            op, cells=self._cells[runner_bucket]
+        )
         if resolution is None or resolution.plan is None:
             raise NotImplementedError(
                 f"{NAME}: the a8w4 path declines the {runner_bucket}-token call"
@@ -296,7 +497,11 @@ class CommFusedTemplate(LocalTemplate):
             stage2_stream=self.stage2_stream,
             **run_args,
         )
-        result = run_padded(segment, padded, fused)
+        tuned = self._tuned.get(fused.bucket)
+        if tuned is not None:
+            result = run_tuned(segment, padded, fused, tuned)
+        else:
+            result = run_padded(segment, padded, fused, self._cells[fused.bucket])
         if result is paths.DECLINED:
             raise RuntimeError(f"{NAME}: the a8w4 path declined a prepared bucket")
         return result

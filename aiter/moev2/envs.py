@@ -41,9 +41,79 @@ def moev2_selection():
     return names or "default"
 
 
+AITER_MOEV2_TUNED_TABLE = "AITER_MOEV2_TUNED_TABLE"
+AITER_MOEV2_TUNED_TABLE_MODE = "AITER_MOEV2_TUNED_TABLE_MODE"
+TUNED_TABLE_MODES = ("replace", "override", "extend")
+# Legacy's own tuned-table variables; v2 does not read them (`legacy_tuned_tables`).
+LEGACY_TUNED_TABLES = (
+    "AITER_CONFIG_FMOE",
+    "AITER_CONFIG_FHMOE",
+    "AITER_CONFIG_FMOE_STAGE2_FP8",
+)
+# Legacy's swiglu_limit table, which only the calls with a `tuned_table.limit_tag` read.
+LEGACY_SWIGLU_LIMIT_TABLE = "AITER_CONFIG_FMOE_SWIGLU_LIMIT"
+
+
+@functools.cache
+def tuned_table() -> tuple:
+    """`(files, mode)`: `AITER_MOEV2_TUNED_TABLE`, the user's tuned tables v2 dispatch
+    reads (`dispatch.tuned_table`; `os.pathsep`-separated, each a v2 plan file or a legacy
+    tuned CSV), and `AITER_MOEV2_TUNED_TABLE_MODE`, how they combine with the shipped
+    tables: `replace` (the shipped tables are not read), `override` (one table in which
+    the user's row of a key wins: each step of the legacy lookup, exact key, then the
+    activation-agnostic row, then smaller token tiers, asks the user's tables first)
+    or `extend` (one table; a key in both raises). `((), None)` with no file named.
+    Raises for a mode not one of these, for files without a mode and for a mode
+    without files."""
+    files = tuned_table_files()
+    mode = os.environ.get(AITER_MOEV2_TUNED_TABLE_MODE, "").strip().lower()
+    if not files:
+        if mode:
+            raise ValueError(
+                f"{AITER_MOEV2_TUNED_TABLE_MODE}={mode} is set without "
+                f"{AITER_MOEV2_TUNED_TABLE}"
+            )
+        return (), None
+    if mode not in TUNED_TABLE_MODES:
+        raise ValueError(
+            f"{AITER_MOEV2_TUNED_TABLE} is set; {AITER_MOEV2_TUNED_TABLE_MODE} must be "
+            f"one of {', '.join(TUNED_TABLE_MODES)}, not {mode!r}"
+        )
+    return files, mode
+
+
+@functools.cache
+def tuned_table_files() -> tuple:
+    """The files `AITER_MOEV2_TUNED_TABLE` names, its mode unchecked (`tuned_table`)."""
+    raw = os.environ.get(AITER_MOEV2_TUNED_TABLE, "")
+    return tuple(f.strip() for f in raw.split(os.pathsep) if f.strip())
+
+
+@functools.cache
+def _legacy_tuned_tables_set() -> tuple:
+    return tuple(n for n in LEGACY_TUNED_TABLES if os.environ.get(n, "").strip())
+
+
+def legacy_tuned_tables(fhmoe=False) -> tuple:
+    """The names in `LEGACY_TUNED_TABLES` that are set (non-empty) and that the legacy
+    code reads for a call: `AITER_CONFIG_FMOE` always, `AITER_CONFIG_FMOE_STAGE2_FP8`
+    while AITER_FLYDSL_STAGE2_FP8=1, `AITER_CONFIG_FHMOE` for an FHMoE call (`fhmoe`).
+    """
+    reads = {
+        "AITER_CONFIG_FMOE": True,
+        "AITER_CONFIG_FHMOE": fhmoe,
+        "AITER_CONFIG_FMOE_STAGE2_FP8": os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0")
+        == "1",
+    }
+    return tuple(n for n in _legacy_tuned_tables_set() if reads[n])
+
+
 def reload():
     """Forget cached values so the next accessor call re-reads the environment."""
     moev2_selection.cache_clear()
+    tuned_table.cache_clear()
+    tuned_table_files.cache_clear()
+    _legacy_tuned_tables_set.cache_clear()
     from . import paths
 
     paths.reload()

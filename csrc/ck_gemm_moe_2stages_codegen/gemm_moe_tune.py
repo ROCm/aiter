@@ -6212,6 +6212,11 @@ class FmoeTuner(TunerCommon):
         # Legacy tuned files may carry an obsolete _tag column (and tagged
         # rows). Drop the tagged rows and the column so the rewrite matches the
         # current schema.
+        # A row without a tag is untagged wherever tags are compared: blank, NaN
+        # and the 0 the model_configs/ merge fills into a file without the column
+        # all mean no tag (tune_result.row_tag). So a power tune written without
+        # the column replaces every shipped row of its shapes under
+        # AITER_SELECT=power, and one with it the shipped rows of its own tag.
         if "_tag" in old_tunedf.columns and not self.swiglu_limit_tag:
             old_tunedf = old_tunedf[old_tunedf["_tag"].fillna("") == ""].drop(
                 columns=["_tag"]
@@ -6245,6 +6250,27 @@ class FmoeTuner(TunerCommon):
         ordered_cols += [c for c in resultdf.columns if c not in ordered_cols]
         resultdf = resultdf[ordered_cols]
         resultdf.to_csv(file, index=False)
+        self._write_v2_power_copy(file)
+
+    def _write_v2_power_copy(self, file):
+        """After a power tune into aiter/configs/power_configs/, convert the power
+        tables there for aiter.moev2, which reads that copy under AITER_SELECT=power."""
+        from aiter import logger
+        from aiter.moev2.dispatch import power
+
+        if not self.policy.measures_power:
+            return
+        if Path(file).resolve().parent != power.POWER:
+            return
+        try:
+            power.convert()
+        except (ValueError, RuntimeError, OSError) as error:
+            # The legacy table is written; without the copy, v2 hands its calls back.
+            logger.warning(
+                f"select=power: the aiter.moev2 copy of {power.POWER} was not written "
+                f"({error}); until {power.COMMAND} succeeds, the calls aiter.moev2 "
+                "takes run on the legacy code under AITER_SELECT=power"
+            )
 
     @staticmethod
     def _pair_nt_agnostic(profileDF, kernel_col):

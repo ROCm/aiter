@@ -8,8 +8,9 @@ row (logged as today), then the tuned or the default parameters. A tuned row nam
 family no given segment owns is not resolved here: the result is a decline, with nothing
 logged, and the caller hands the call back to the legacy code.
 
-Log lines are collected, not emitted, so a declined resolution prints nothing; the caller
-emits them (`Resolution.emit`) once per problem, where the legacy cache would have logged.
+Log lines are collected, not emitted; the caller emits them (`Resolution.emit`) once per
+problem, where the legacy cache would have logged. A declined resolution holds only the
+warnings for the tuned plans it did not use.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -21,15 +22,17 @@ import math
 from dataclasses import dataclass, replace
 
 from aiter import ActivationType, QuantType, dtypes, logger
+from aiter.fused_moe_registry import make_fused_moe_impl_kernel_name
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
     _flydsl_stage2_fp8_enabled,
 )
-from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_limits import normalize_swiglu_limit
 
 from ..execute.metadata import AsmMoeMode, MOEMetadata
+from ..problem import GROUP_1X32
 from ..segments.asm import _retarget_asm_activation, stage2_block_m
 from ..segments.base import NO_OPTIONS, Params, UntunedFallback
 from ..segments.ck import _require_shuffled_gfx950_fp8
@@ -45,16 +48,19 @@ from ..segments.flydsl import (
     _needs_swiglu_bias_support,
     _stage2_runtime_uses_route_reduce,
 )
-from ..segments.sort import SORT_QUANT_A1, fused_decode_config
+from ..segments.mxfp4 import mx_token
+from ..segments.sort import AUX_SORT_OPUS, SORT_QUANT_A1, fused_decode_config
 from ..segments.whole_graph import (
     FusedMoeImplResolutionError,
     gfx942_blockscale,
     resolve_fused_moe_impl,
 )
-from . import kernel_names, overrides, profile, ranking, tuned
+from . import kernel_names, overrides, ranking, tuned_table
 from .buf import CALL_INPUT
 from .ops import Op, chain
 from .plan import MoePlan, SegmentChoice
+from .ranking_table import CK_2STAGE
+from .tuned_plans import STRUCTURE_SEPARATOR
 
 INFO = logging.INFO
 WARNING = logging.WARNING
@@ -92,10 +98,12 @@ def feasible_plans(problem, segments):
     """`(plans, rejected)`: segment tuples covering the op chain, and `{name: reason}`.
 
     In a plan, every `Buf` a segment reads matches the newest one of that kind handed
-    on before it, a primary or a side output. A segment that fits the chain but in no
-    plan, because of its boundaries, is in `rejected` with the first mismatch found.
-    A segment whose `Cap`s require call facts is feasible only for a problem whose
-    `call` has them.
+    on before it, a primary or a side output. No kernel is chosen yet: a format the
+    kernel fixes is None (any) here, and `plan_mismatch` checks it once the kernels are
+    chosen. A segment that fits the chain but in no plan, because of its boundaries, is
+    in `rejected` with the first mismatch found. A segment whose `Cap`s require call
+    facts is feasible only for a problem whose `call` has them. Raises if a usable
+    segment hands on a `Buf` that is not `Buf.concrete`.
     """
     ops = chain(problem)
     rejected = {}
@@ -111,6 +119,10 @@ def feasible_plans(problem, segments):
         s.name: (s.produces(problem, Params()), *s.side_outputs(problem, Params()))
         for s in usable
     }
+    for name, outs in produced.items():
+        for out in outs:
+            if not out.concrete:
+                raise ValueError(f"{name} produces {out}: one value per field")
     mismatches = {}
     placed = set()
 
@@ -144,7 +156,96 @@ def feasible_plans(problem, segments):
 
 
 def _plan_name(structure):
-    return " | ".join(s.name for s in structure)
+    return STRUCTURE_SEPARATOR.join(_names(structure))
+
+
+def _names(structure) -> tuple:
+    return tuple(s.name for s in structure)
+
+
+def _structure_value(name, value):
+    # A tuned table's block_m may be a numpy or float scalar (legacy int()s it).
+    return int(value) if name == "block_m" and value is not None else value
+
+
+def _boundary_params(shared, choice):
+    """The params a chosen segment's boundaries depend on: its own, plus the shared
+    value of each structure parameter it declares and does not set."""
+    filled = {
+        k: shared[k]
+        for k in choice.segment.structure_params
+        if k in shared and k not in choice.params
+    }
+    return choice.params.replace(**filled)
+
+
+def _handed_on(problem, choices, params):
+    """`(boundaries, side_outputs)` of a plan of `choices` with plan parameters
+    `params` (`MoePlan`), each with its segment's boundary params."""
+    shared = {k: _structure_value(k, v) for k, v in params.items()}
+    filled = [(c.segment, _boundary_params(shared, c)) for c in choices[:-1]]
+    boundaries = tuple(segment.produces(problem, f) for segment, f in filled)
+    sides = tuple(segment.side_outputs(problem, f) for segment, f in filled)
+    return boundaries, sides if any(sides) else ()
+
+
+def _plan(problem, choices, source, params):
+    return MoePlan(choices, source, params, *_handed_on(problem, choices, params))
+
+
+def plan_mismatch(problem, plan) -> str | None:
+    """Why the chosen kernels of `plan` disagree, or None: a structure parameter a
+    segment sets to another value than the plan (or, when the plan has none, the first
+    segment setting it), or a `Buf` it reads with its kernel (`reads_with`) that the
+    newest one of that kind handed on before it (`produces` or `side_outputs` with the
+    chosen params) does not match. Only the plan's `block_m` is checked: a caller's `block_size_M` overrides
+    it at run time, as in legacy."""
+    shared = {k: _structure_value(k, v) for k, v in plan.params.items()}
+    owners = dict.fromkeys(shared, "the plan")
+    for c in plan.segments:
+        for k in sorted(c.segment.structure_params & c.params.keys()):
+            value = _structure_value(k, c.params[k])
+            if k not in shared:
+                shared[k], owners[k] = value, c.segment.name
+            elif value != shared[k]:
+                return f"{c.segment.name} has {k}={value!r}, {owners[k]} {shared[k]!r}"
+    last = {CALL_INPUT.kind: CALL_INPUT}
+    for c in plan.segments:
+        params = _boundary_params(shared, c)
+        for buf in c.segment.reads_with(problem, params):
+            reason = buf.mismatch(last.get(buf.kind))
+            if reason is not None:
+                return f"{c.segment.name} {reason}"
+        for out in (
+            c.segment.produces(problem, params),
+            *c.segment.side_outputs(problem, params),
+        ):
+            last[out.kind] = out
+    return None
+
+
+def boundary_flags(plan) -> dict:
+    """The legacy `MOEMetadata` flags that keep a 2-stage plan's stages consistent,
+    from the `Buf`s it hands on: `output_aux` the sort's auxiliary outputs (rows
+    `aux_sorted`, or `route_blocks` from a stage 1 that sorts), `fuse_quant` the per-1x32 dtype ("fp4", "fp8") of an intermediate
+    stage 1 writes quantized itself, `skip_inter_quant` GEMM2 reading the v2 layout."""
+    flags = {}
+    for i, choice in enumerate(plan.segments[: len(plan.boundaries)]):
+        for buf in plan.handed_on(i):
+            if buf.kind == "sorted" and buf.rows in ("aux_sorted", "route_blocks"):
+                flags["output_aux"] = AUX_SORT_OPUS
+            if buf.kind != "inter":
+                continue
+            flags["skip_inter_quant"] = buf.scales == "v2"
+            first, last = choice.segment.covers
+            if (
+                first <= Op.GEMM1
+                and last == Op.QUANT_INTER
+                and buf.fmt is not None
+                and buf.fmt.group == GROUP_1X32
+            ):
+                flags["fuse_quant"] = mx_token(buf.fmt.dtype)
+    return flags
 
 
 def _owned_kernel(raw):
@@ -159,59 +260,83 @@ def _owned_kernel(raw):
     return kernel
 
 
-def select_row(problem, logs):
+def _no_stage2(raw) -> bool:
+    """A 1-stage row's kernelName2: empty, the literal "Null", or a blank cell (NaN)."""
+    return raw in ("", "Null") or (isinstance(raw, float) and math.isnan(raw))
+
+
+def select_row(problem, logs, found=None):
     """The row legacy `get_2stage_cfgs` checks: `_lookup_cfg`, then the
     AITER_FLYDSL_STAGE2_FP8=1 row, then, for a padded MXFP4 call without one, the
     FLAT/EMSORT 1-stage row tuned at the logical width. Appends the lines legacy logs.
+    `found`: the key's `tuned_table.lookup`, if already looked up.
     """
-    cfg = tuned.lookup(problem)
+    return _selected(problem, logs, found).cells
+
+
+def _selected(problem, logs, found=None):
+    """`select_row`'s row as the `tuned_table.Found` of the table it comes from."""
+    if found is None:
+        found = tuned_table.lookup(problem)
     if problem.extras.get("tuned_table") is not None:
-        return cfg
+        return found
+    selected = found
     keys = problem.log_keys()
     activation = problem.activation.activation
-    limit_tag = (
-        problem.quant_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
-        and activation == ActivationType.Silu
-        and normalize_swiglu_limit(problem.activation.swiglu_limit)
-    )
+    limit_tag = tuned_table.limit_tag(problem)
+    if limit_tag:
+        limited = tuned_table.limit_lookup(problem)
+        if limited.cells is not None:
+            if not _limit_row_clamps_silu(problem, limited.cells):
+                raise ValueError(
+                    "Incompatible runtime SiLU limit tuning row "
+                    f"{limited.cells.get('kernelName1')!r}: its kernels do not apply "
+                    "swiglu_limit; retune with non-split CK SiLU instances or a "
+                    "gfx942 FlyDSL config whose pipeline clamps"
+                )
+            selected = limited
+        else:
+            line = (
+                f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
+            )
+            logs.append((INFO, line))
     if not limit_tag and _flydsl_stage2_fp8_enabled():
-        fp8_cfg, fp8_tier = tuned.lookup_with_tier(problem, tuned.stage2_fp8_table())
+        fp8_cfg, fp8_tier = tuned_table.stage2_fp8(problem)
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (
-            cfg is None or fp8_tier >= tuned.lookup_with_tier(problem)[1]
+            selected.cells is None or fp8_tier >= selected.tier
         ):
             line = (
                 f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for "
                 f"{keys}"
             )
             logs.append((INFO, line))
-            cfg = fp8_cfg
+            selected = tuned_table.Found(cells=fp8_cfg, tier=fp8_tier, exact=True)
     pad = problem.layout.intermediate_pad
-    table = tuned.table_for(problem)
     if (
-        cfg is None
+        selected.cells is None
         and pad
-        and table
         and problem.quant_type == QuantType.per_1x32
         and problem.w1.dtype == dtypes.fp4x2
         and activation in (ActivationType.Silu, ActivationType.Gelu)
     ):
         logical = keys[4] - pad
-        logical_keys = keys[:4] + (logical,) + keys[5:7] + (str(activation),) + keys[8:]
-        logical_cfg = table[0].get(logical_keys)
+        logical_cfg = tuned_table.exact_cells(problem, inter_dim=logical)
         if (
             logical_cfg is not None
             and logical_cfg.get("run_1stage") == 1
             and AsmMoeMode(int(logical_cfg.get("flat", 0)))
             in (AsmMoeMode.NO_SORT, AsmMoeMode.EMSORT)
         ):
-            cfg = logical_cfg
+            selected = tuned_table.Found(
+                cells=logical_cfg, tier=problem.shape.m, exact=True
+            )
             line = (
                 f"[fused_moe] using the FLAT/EMSORT row tuned at inter_dim={logical} "
                 f"for {keys} with intermediate_pad={pad}"
             )
             logs.append((INFO, line))
-    return cfg
+    return selected
 
 
 # The gfx942 MXFP8 x MXFP4 SiTUv2 1-stage ASM kernel, which reads preshuffled weights.
@@ -323,6 +448,103 @@ def _discards_post_reduction(problem, row) -> bool:
     )
 
 
+def _limit_row_clamps_silu(problem, row) -> bool:
+    """Legacy `_limit_row_clamps_silu`: the kernels a swiglu_limit table `row` names
+    apply the runtime SiLU clamp: CK's non-split 2-stage SiLU stage 1, or a gfx942
+    FlyDSL whole-graph row whose pipeline clamps (`runs_clamped_silu`)."""
+    name1 = str(row.get("kernelName1", ""))
+    if name1.startswith("impl__flydsl_gfx942__"):
+        if problem.arch != "gfx942" or problem.w1.dtype != dtypes.fp8:
+            return False
+        from aiter.ops.flydsl.fused_moe_gfx942 import runs_clamped_silu
+
+        return runs_clamped_silu(name1, problem.quant_type)
+    return not (
+        row.get("run_1stage", False)
+        or int(row.get("ksplit", 0) or 0) > 1
+        or "_silu_" not in name1
+        or "Splitk" in name1
+    )
+
+
+def _cannot_clamp(problem, row) -> bool:
+    """Legacy `get_2stage_cfgs` discards tuned `row` of a `ranking.clamps_silu` call:
+    it is not a non-split CK SiLU 2-stage row, nor a gfx942 FlyDSL per-token or
+    block-scale row (whose pipelines all clamp a SiLU)."""
+    name1 = str(row.get("kernelName1", ""))
+    if (
+        problem.arch == "gfx942"
+        and problem.w1.dtype == dtypes.fp8
+        and name1.startswith("impl__flydsl_gfx942__")
+        and problem.quant_type in (QuantType.per_Token, QuantType.per_1x128)
+    ):
+        return False
+    return bool(
+        row.get("run_1stage", False)
+        or "ck2stages" not in name1
+        or int(row.get("ksplit", 0) or 0) > 1
+        or "_silu_" not in name1
+    )
+
+
+def _flydsl_clamps_by_default(problem) -> bool:
+    """Legacy `get_2stage_cfgs` runs a gfx942 per-token FP8 call with a clamping SiLU
+    limit that CK's clamping stage 1 cannot take (`inter_dim` not a multiple of 128, or
+    activations other than FP8) on the default FlyDSL whole graph, which clamps."""
+    limit = problem.activation.swiglu_limit
+    try:
+        active = limit is not None and math.isfinite(float(limit)) and float(limit) > 0
+    except (TypeError, ValueError):
+        active = False
+    ck_can_clamp = (
+        problem.shape.inter_dim % 128 == 0 and problem.act_in.dtype == dtypes.fp8
+    )
+    return (
+        problem.arch == "gfx942"
+        and active
+        and problem.activation.activation == ActivationType.Silu
+        and not ck_can_clamp
+        and problem.quant_type == QuantType.per_Token
+        and problem.w1.dtype == dtypes.fp8
+        and problem.is_g1u1
+        and problem.fully_shuffled
+        and problem.gate_mode is GateMode.SEPARATED
+        and problem.in_dtype in (None, dtypes.bf16)
+        and not problem.features
+        & {"doweight_stage1", "bias1", "bias2", "act_scales", "scatter"}
+        and not (problem.layout.hidden_pad or problem.layout.intermediate_pad)
+        and not problem.is_ep
+    )
+
+
+def _require_ck_clamp(problem, logs, explain, emit):
+    """Raise as legacy does where no FlyDSL whole graph took a `ranking.clamps_silu`
+    call of a quant type other than per_1x128 and CK's clamping stage 1 cannot run it,
+    after the lines it has logged by then."""
+    if not ranking.clamps_silu(problem) or problem.quant_type == QuantType.per_1x128:
+        return
+    limit = normalize_swiglu_limit(problem.activation.swiglu_limit)
+    q_type, w, a = problem.quant_type, problem.w1.dtype, problem.act_in.dtype
+    message = None
+    if w != dtypes.fp8 or a != dtypes.fp8:
+        message = (
+            f"fused_moe cannot apply swiglu_limit={limit!r} for {q_type} SiLU with "
+            f"weight dtype {w} / activation dtype {a}; the runtime-limit CK instances "
+            "are FP8 only."
+        )
+    elif problem.shape.inter_dim % 128 != 0:
+        message = (
+            f"fused_moe cannot apply swiglu_limit={limit!r} for {q_type} SiLU at "
+            f"inter_dim={problem.shape.inter_dim}; the runtime-limit CK stage1 needs a "
+            "multiple of 128."
+        )
+    if message is None:
+        return
+    if emit:
+        Resolution(None, logs=tuple(logs), explain=tuple(explain or ())).emit()
+    raise NotImplementedError(message)
+
+
 def _silu_limit_1stage(problem) -> bool:
     """Legacy `_fused_moe_impl` raises for a 1-stage plan with a finite SiLU limit."""
     limit = problem.activation.swiglu_limit
@@ -392,6 +614,29 @@ def match_row(problem, plans, row):
     return f"no segments run kernelName1={k1}, kernelName2={k2}"
 
 
+def _row_values(row, kernel_name1=None):
+    """`(nt, run_1stage, xbf16, flat)` of tuned `row`, read as legacy reads them;
+    `kernel_name1`: the 1-stage kernel run in place of the row's (retargeted)."""
+    nt = False
+    if "nt" in row:
+        try:
+            nt = bool(int(float(row["nt"])))
+        except (TypeError, ValueError):
+            pass  # blank or malformed column: keep the pre-column behaviour
+    run_1stage = row.get("run_1stage", False)
+    if kernel_name1 is None:
+        kernel_name1 = row["kernelName1"]
+    if "xbf16" in row:
+        xbf16 = run_1stage and bool(int(row["xbf16"]))
+    else:
+        xbf16 = run_1stage and "blockscaleBf16" in str(kernel_name1)
+    if "flat" in row and run_1stage:
+        flat = AsmMoeMode(int(row["flat"]))
+    else:
+        flat = AsmMoeMode.SORTED
+    return nt, run_1stage, xbf16, flat
+
+
 def _stage1(segment):
     """Whether `segment` is a stage 1: it covers GEMM1 but not GEMM2."""
     first, last = segment.covers
@@ -408,13 +653,6 @@ def _one_stage(structure):
     )
 
 
-def _handed_on(problem, choices):
-    """`(boundaries, side_outputs)` of a plan of `choices` (`MoePlan`)."""
-    boundaries = tuple(c.segment.produces(problem, c.params) for c in choices[:-1])
-    sides = tuple(c.segment.side_outputs(problem, c.params) for c in choices[:-1])
-    return boundaries, sides if any(sides) else ()
-
-
 def _one_stage_plan(
     problem,
     structure,
@@ -426,7 +664,8 @@ def _one_stage_plan(
     run_1stage=True,
     flat=AsmMoeMode.SORTED,
 ):
-    """The plan and the legacy `fused_moe_1stage` metadata of a 1-stage structure.
+    """The plan and the legacy `fused_moe_1stage` metadata of a 1-stage structure,
+    or the reason (str) its chosen kernels disagree (`plan_mismatch`).
     `run_1stage`: the tuned row's value as legacy passes it on."""
     one_stage = _one_stage(structure)
     params = Params(kernel=kernelName1, xbf16=xbf16, flat=flat)
@@ -434,12 +673,10 @@ def _one_stage_plan(
         SegmentChoice(segment, params if segment is one_stage else Params())
         for segment in structure
     )
-    plan = MoePlan(
-        choices,
-        source,
-        Params(block_m=block_m, ksplit=ksplit),
-        *_handed_on(problem, choices),
-    )
+    plan = _plan(problem, choices, source, Params(block_m=block_m, ksplit=ksplit))
+    reason = plan_mismatch(problem, plan)
+    if reason is not None:
+        return reason
     metadata = MOEMetadata(
         one_stage.build(problem, params),
         None,
@@ -464,7 +701,8 @@ def _two_stage_plan(
     options,
     row,
 ):
-    """`row`: the tuned row the plan runs, None for a default."""
+    """The plan and its metadata, or the reason (str) its chosen kernels disagree
+    (`plan_mismatch`). `row`: the tuned row the plan runs, None for a default."""
     gemm1 = next(s for s in structure if _stage1(s))
     is_asm = kernel_names.ASM in gemm1.prefixes
     if is_asm:
@@ -487,12 +725,15 @@ def _two_stage_plan(
         fields.update(choice.segment.metadata_fields(problem, choice.params))
     block_m = fields.pop("block_m", block_m)
     ksplit = fields.pop("ksplit", ksplit)
-    plan = MoePlan(
-        tuple(choices),
-        source,
-        Params(block_m=block_m, ksplit=ksplit),
-        *_handed_on(problem, choices),
+    plan = _plan(
+        problem, tuple(choices), source, Params(block_m=block_m, ksplit=ksplit)
     )
+    reason = plan_mismatch(problem, plan)
+    if reason is not None:
+        return reason
+    derived = fields.keys() & {"fuse_quant", "skip_inter_quant", "output_aux"}
+    assert not derived, f"metadata_fields sets {sorted(derived)}, which boundaries set"
+    fields.update(boundary_flags(plan))
     stage1 = plan.covering(Op.GEMM1)
     stage2 = plan.starting(Op.GEMM2)
     metadata = MOEMetadata(
@@ -518,12 +759,45 @@ def _require_shuffled_ck_fp8(problem, logs, explain, emit):
         raise
 
 
-def resolve(problem, segments, emit_on_raise=True) -> Resolution:
+# The keys of a stage 1's default params the resolver places itself; the rest are the
+# stage 1's options.
+_PLAN_DEFAULTS = frozenset({"kernel", "block_m", "ksplit", "nt"})
+
+
+def _default_params(problem, structure) -> dict:
+    """`{segment: default_params}` of a ranked structure; raises where one has none."""
+    defaults = {segment: segment.default_params(problem) for segment in structure}
+    missing = [segment.name for segment, params in defaults.items() if params is None]
+    if missing:
+        raise ValueError(f"{', '.join(missing)}: no default params for {problem}")
+    return defaults
+
+
+def resolve(
+    problem, segments, emit_on_raise=True, *, row=None, cells=None
+) -> Resolution:
     """The plan for `problem`, with the legacy log lines to emit.
 
     Where legacy raises, this emits the lines legacy logged before raising (unless
-    `emit_on_raise` is False) and raises the same error.
+    `emit_on_raise` is False) and raises the same error. `row`: the tuned row to read
+    in place of the tuned tables, with no env override of tuned rows applied. `cells`:
+    a legacy comm_fused row's cells, read as the key's tuned row.
     """
+    return _resolve(problem, segments, emit_on_raise, row, cells, None)
+
+
+def default_plan(problem, segments, structure) -> Resolution:
+    """What `resolve` runs for `problem` without a tuned row if the default ranking
+    picked `structure` (segment names, one of `feasible_plans`): its default params.
+    Declined where `resolve` declines without a tuned row whatever the ranking (a
+    dedicated table, FHMoE: no default ranking), where it is not feasible, or where a
+    segment has no default params."""
+    return _resolve(problem, segments, True, None, None, tuple(structure))
+
+
+def _resolve(
+    problem, segments, emit_on_raise, row, cells, default_structure
+) -> Resolution:
     explain = [] if overrides.explain() else None
 
     def note(line):
@@ -538,15 +812,60 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
     if rejected:
         note("rejected: " + "; ".join(f"{k} ({v})" for k, v in rejected.items()))
 
+    file_logs = []
+
     def declined(reason):
         note(f"declined: {reason}; the legacy code runs this call")
-        return Resolution(None, declined=reason, explain=tuple(explain or ()))
+        return Resolution(
+            None, logs=tuple(file_logs), declined=reason, explain=tuple(explain or ())
+        )
 
     if not plans:
         return declined("no feasible plan")
     keys = problem.log_keys()
-    logs = []
-    cfg = select_row(problem, logs)
+    if row is not None or default_structure is not None:
+        found = None
+    elif cells is None:
+        found = tuned_table.lookup(problem)
+    else:
+        found = tuned_table.Found(cells=dict(cells), tier=problem.shape.m, exact=True)
+    # The tuner tunes no clamped call: its rows of the key are for the unclamped one.
+    chosen = (
+        ()
+        if found is None or overrides.bypass_tuned() or tuned_table.limit_tag(problem)
+        else found.tuner
+    )
+    for names, candidates in chosen:
+        structure = next((s for s in plans if _names(s) == names), None)
+        built = (
+            build(problem, structure, candidates)
+            if structure is not None
+            else Resolution(None, declined="the structure is not feasible here")
+        )
+        if built.plan is not None:
+            note(f"tuned plan: selected {built.plan.describe()}")
+            message = f"[fused_moe] moev2 tuned plan {_plan_name(structure)} for {keys}"
+            return Resolution(
+                built.plan,
+                built.metadata,
+                (*file_logs, (INFO, message)),
+                explain=tuple(explain or ()),
+            )
+        name = STRUCTURE_SEPARATOR.join(names)
+        message = f"[fused_moe] moev2 tuned plan {name} for {keys} not used"
+        file_logs.append((WARNING, f"{message}: {built.declined}"))
+    for _, message in file_logs:
+        note(message)
+    logs = list(file_logs)
+    if default_structure is not None:
+        cfg = selected = None
+    elif row is None:
+        selected = _selected(problem, logs, found)
+        cfg = selected.cells
+    else:
+        # A tuner's row is keyed on the call's activation.
+        cfg = dict(row)
+        selected = tuned_table.Found(cells=cfg, tier=problem.shape.m, exact=True)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None
@@ -652,13 +971,23 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             matched = match_row(problem, plans, cfg)
             if isinstance(matched, str):
                 return declined(matched)
-    bypass_tuned_config = overrides.bypass_tuned()
+    bypass_tuned_config = row is None and overrides.bypass_tuned()
     blockscale_pair = None
     if cfg is not None and not bypass_tuned_config:
-        cfg, blockscale_pair = gfx942_blockscale(problem, cfg, logs)
+        cfg, blockscale_pair = gfx942_blockscale(problem, cfg, logs, selected)
         if cfg is None:
             note(f"tuned row discarded: {logs[-1][1]}")
             matched = None
+    if cfg is not None and ranking.clamps_silu(problem) and _cannot_clamp(problem, cfg):
+        limit = normalize_swiglu_limit(problem.activation.swiglu_limit)
+        warning = (
+            f"[fused_moe] discarding tuned config {cfg.get('kernelName1')!r} for "
+            f"{keys}: it cannot apply swiglu_limit={limit!r}; using default heuristics"
+        )
+        logs.append((WARNING, warning))
+        note(f"tuned row discarded: {warning}")
+        cfg = None
+        matched = None
     if matched is not None and len(matched) > 1:
         reason = next(
             filter(None, (s.declines_row(problem, cfg) for s in matched)), None
@@ -686,7 +1015,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
         full_impl = None
     if full_impl is not None:
         rejection = matched[0].check_row(
-            problem, cfg, kernel_name1, fallback=blockscale_pair
+            problem, cfg, kernel_name1, fallback=blockscale_pair, exact=selected.exact
         )
         if rejection is not None:
             if rejection.warning is not None:
@@ -705,6 +1034,22 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
                 )
                 if reason is not None:
                     return declined(reason)
+    whole_source = "tuned"
+    if (
+        full_impl is None
+        and (cfg is None or bypass_tuned_config or cfg.get("run_1stage", False))
+        and _flydsl_clamps_by_default(problem)
+    ):
+        from aiter.ops.flydsl.fused_moe_gfx942 import default_config
+
+        whole_source = "default"
+        config = default_config(problem.shape.m)
+        kernel_name1 = make_fused_moe_impl_kernel_name("flydsl_gfx942", config)
+        full_impl = resolve_fused_moe_impl(kernel_name1)
+        cfg = {"block_m": int(config.split("_", 1)[0]), "ksplit": 0}
+        matched = match_row(problem, plans, {"kernelName1": kernel_name1})
+        if isinstance(matched, str):
+            return declined(matched)
     if full_impl is not None:
         block_m = int(cfg.get("block_m", BLOCK_SIZE_M))
         ksplit = int(cfg.get("ksplit", 0))
@@ -712,15 +1057,13 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
         whole = matched[0]
         plan = MoePlan(
             (SegmentChoice(whole, Params(kernel=kernel_name1, impl=full_impl)),),
-            "tuned",
+            whole_source,
             Params(block_m=block_m, ksplit=ksplit),
         )
         note(f"selected {plan.describe()}")
         metadata = MOEMetadata(None, None, block_m, ksplit, full_impl=full_impl)
         return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
-    for _row in profile.exact(problem):
-        pass  # no profile files are read yet
-
+    _require_ck_clamp(problem, logs, explain, emit_on_raise)
     if problem.extras.get("tuned_table") is not None and (
         cfg is None or bypass_tuned_config
     ):
@@ -729,23 +1072,41 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
     s = problem.shape
     q_type = problem.quant_type
     if cfg is None or bypass_tuned_config:
-        best = ranking.best(problem, ranking.rankable(plans), tuned_row=cfg is not None)
-        if best is None:
-            return declined("no default ranking entry applies")
-        region, structure, legacy = best
-        if legacy is not None:
-            return declined(f"ranking {region}: {legacy} is not ported")
-        if structure is None:
-            return declined(f"ranking {region}: no listed structure is feasible")
-        kernelName1 = ""
+        if default_structure is not None:
+            region = "requested"
+            structure = next((s for s in plans if _names(s) == default_structure), None)
+            if structure is None:
+                return declined("the structure is not feasible here")
+            try:
+                defaults = _default_params(problem, structure)
+            except ValueError as error:
+                return declined(str(error))
+        else:
+            best = ranking.best(
+                problem, ranking.rankable(plans), tuned_row=cfg is not None
+            )
+            if best is None:
+                return declined("no default ranking entry applies")
+            region, structure, legacy = best
+            if legacy is not None:
+                return declined(f"ranking {region}: {legacy} is not ported")
+            if structure is None:
+                return declined(f"ranking {region}: no listed structure is feasible")
+            defaults = _default_params(problem, structure)
         kernelName2 = ""
         one_stage = _one_stage(structure)
         run_1stage = one_stage is not None
-        run_1stage_xbf16 = run_1stage and one_stage.default_xbf16(problem)
-        flat = AsmMoeMode.SORTED
-        dims = (q_type, s.m, s.topk, s.experts, s.inter_dim, s.model_dim)
-        block_m = BLOCK_SIZE_M if run_1stage else default_block_m(*dims)
-        ksplit = 0 if run_1stage else default_ksplit(*dims)
+        if run_1stage:
+            first = defaults[one_stage]
+            kernelName1, block_m, ksplit = first.kernel, first.block_m, first.ksplit
+            run_1stage_xbf16, flat = first.xbf16, first.flat
+        else:
+            # Legacy logs its generic 2-stage heuristic whatever branch runs; the
+            # stages' `default_params` replace it below.
+            kernelName1 = ""
+            run_1stage_xbf16, flat = False, AsmMoeMode.SORTED
+            dims = (q_type, s.m, s.topk, s.experts, s.inter_dim, s.model_dim)
+            block_m, ksplit = default_block_m(*dims), default_ksplit(*dims)
         use_non_temporal_load = use_nt(s.m, s.topk, s.experts)
         logs.append(
             (
@@ -753,6 +1114,15 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
                 f"run_1stage = {run_1stage}, xbf16 = {run_1stage_xbf16}, ksplit = {ksplit} q_type = {q_type} block_m = {block_m} use_nt = {use_non_temporal_load}, estimated_m_per_expert = {s.m * s.topk // s.experts}",
             )
         )
+        clamped_block_m = None
+        if run_1stage and ranking.clamps_silu(problem):
+            # Legacy overrides run_1stage after picking the 1-stage block_m, so the CK
+            # branch runs with it.
+            structure = next((p for p in plans if _plan_name(p) == CK_2STAGE), None)
+            if structure is None:
+                return declined("clamped SiLU: the CK 2-stage plan is not feasible")
+            defaults = _default_params(problem, structure)
+            clamped_block_m, run_1stage = block_m, False
         source = "override" if cfg is not None else "default"
         note(f"ranking: {_plan_name(structure)} ({region})")
     else:
@@ -765,18 +1135,11 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             "moe_ck2stages" in name for name in tuned_names
         ):
             _require_shuffled_ck_fp8(problem, logs, explain, emit_on_raise)
-        use_non_temporal_load = False
         block_m = cfg["block_m"]
-        nt_override = overrides.nt_override()
-        if nt_override != -1:
-            use_non_temporal_load = bool(nt_override)
-        elif "nt" in cfg:
-            try:
-                use_non_temporal_load = bool(int(float(cfg["nt"])))
-            except (TypeError, ValueError):
-                # blank or malformed column: keep the pre-column behaviour
-                use_non_temporal_load = False
-        ksplit = 0 if overrides.ksplit_disabled() else cfg["ksplit"]
+        nt_override = overrides.nt_override() if row is None else -1
+        ksplit = 0 if row is None and overrides.ksplit_disabled() else cfg["ksplit"]
+        if ranking.clamps_silu(problem):
+            ksplit = 0
         kernelName1 = cfg["kernelName1"]
         kernelName2 = cfg["kernelName2"]
         run_1stage = cfg.get("run_1stage", False)
@@ -790,14 +1153,8 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
                 )
                 logs.append((INFO, message))
                 kernelName1 = retargeted
-        if "xbf16" in cfg:
-            run_1stage_xbf16 = run_1stage and bool(int(cfg["xbf16"]))
-        else:
-            run_1stage_xbf16 = run_1stage and "blockscaleBf16" in str(kernelName1)
-        if "flat" in cfg:
-            flat = AsmMoeMode(int(cfg["flat"])) if run_1stage else AsmMoeMode.SORTED
-        else:
-            flat = AsmMoeMode.SORTED
+        row_nt, _, run_1stage_xbf16, flat = _row_values(cfg, kernelName1)
+        use_non_temporal_load = bool(nt_override) if nt_override != -1 else row_nt
         if not problem.any_shuffled and not run_1stage:
             message = (
                 f"[fused_moe] tuned config found for {keys} but is_shuffled=False. "
@@ -817,7 +1174,7 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
                 f"[fused_moe] using 1stage{xbf16} {'default' if cfg is None else tag} for {keys} ",
             )
         )
-        plan, metadata = _one_stage_plan(
+        built = _one_stage_plan(
             problem,
             structure,
             source,
@@ -828,6 +1185,9 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             run_1stage,
             flat,
         )
+        if isinstance(built, str):
+            return declined(f"the chosen kernels disagree: {built}")
+        plan, metadata = built
         note(f"selected {plan.describe()}")
         return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
     gemm1 = next(s for s in structure if _stage1(s))
@@ -843,15 +1203,19 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
     names = [s.name for s in structure]
     if "ck.gemm1" in names and "ck.gemm2" in names:
         _require_shuffled_ck_fp8(problem, logs, explain, emit_on_raise)
-    default = gemm1.default_kernels(problem) if source != "tuned" else None
     options = NO_OPTIONS
-    if default is not None:
-        kernelName1, kernelName2 = default.kernel1, default.kernel2
-        block_m, ksplit = default.block_m, default.ksplit
-        options = default.options
-        if default.warning is not None:
-            logs.append((WARNING, default.warning))
-    plan, metadata = _two_stage_plan(
+    if source != "tuned":
+        first, second = defaults[gemm1], defaults[gemm2]
+        kernelName1, kernelName2 = first.kernel, second.kernel
+        block_m, ksplit, use_non_temporal_load = first.block_m, first.ksplit, first.nt
+        if ranking.clamps_silu(problem):
+            ksplit = 0
+            block_m = block_m if clamped_block_m is None else clamped_block_m
+        options = Params({k: v for k, v in first.items() if k not in _PLAN_DEFAULTS})
+        warning = gemm1.default_warning(problem)
+        if warning is not None:
+            logs.append((WARNING, warning))
+    built = _two_stage_plan(
         problem,
         structure,
         source,
@@ -864,6 +1228,9 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
         options,
         cfg if source == "tuned" else None,
     )
+    if isinstance(built, str):
+        return declined(f"the chosen kernels disagree: {built}")
+    plan, metadata = built
     note(f"selected {plan.describe()}")
     return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
 
@@ -939,5 +1306,88 @@ def for_call(problem, resolution):
     if names != ("sort", "quant.a1"):
         raise AssertionError(f"the fused decode sort replaces {names}")
     segments = (SegmentChoice(SORT_QUANT_A1, Params()), *plan.segments[2:])
-    boundaries, sides = _handed_on(problem, segments)
+    boundaries, sides = _handed_on(problem, segments, plan.params)
     return replace(plan, segments=segments, boundaries=boundaries, side_outputs=sides)
+
+
+# The `param_space` fields a candidate may set; each is a tuned-row column.
+_CANDIDATE_FIELDS = frozenset({"kernel", "block_m", "ksplit", "nt", "xbf16", "flat"})
+
+
+def tunable(segment) -> bool:
+    """Whether `segment` runs a named kernel, chosen from its `param_space`."""
+    return bool(segment.prefixes)
+
+
+def candidate_row(structure, candidates) -> dict:
+    """The tuned row naming `candidates`, `{segment name: Params}` with one
+    `param_space` entry per tunable segment of `structure`: the columns dispatch reads.
+    Raises where the candidates disagree on a shared column or set a field no column
+    holds."""
+    chosen = {s.name: candidates.get(s.name) for s in structure if tunable(s)}
+    missing = sorted(name for name, c in chosen.items() if c is None)
+    extra = sorted(candidates.keys() - chosen.keys())
+    if missing or extra:
+        raise ValueError(f"candidates missing for {missing}, not tunable: {extra}")
+    unknown = sorted({f for c in chosen.values() for f in c} - _CANDIDATE_FIELDS)
+    if unknown:
+        raise ValueError(f"candidate fields with no tuned-row column: {unknown}")
+
+    def shared(field, default):
+        values = {c[field] for c in chosen.values() if field in c}
+        if len(values) > 1:
+            raise ValueError(f"the candidates disagree on {field}: {sorted(values)}")
+        return next(iter(values), default)
+
+    one_stage = len(structure) == 1 or _one_stage(structure) is not None
+    if one_stage:
+        (only,) = chosen.values()
+        kernel1, kernel2 = only.kernel, ""
+    else:
+        kernel1 = chosen[next(s for s in structure if _stage1(s)).name].kernel
+        gemm2 = next(s for s in structure if s.covers[0] == Op.GEMM2)
+        kernel2 = chosen[gemm2.name].kernel
+    return {
+        "kernelName1": kernel1,
+        "kernelName2": kernel2,
+        "block_m": int(shared("block_m", BLOCK_SIZE_M)),
+        "ksplit": int(shared("ksplit", 0)),
+        "nt": int(bool(shared("nt", False))),
+        "run_1stage": int(_one_stage(structure) is not None),
+        "xbf16": int(bool(shared("xbf16", False))),
+        "flat": int(shared("flat", 0)),
+    }
+
+
+def build(problem, structure, candidates) -> Resolution:
+    """What dispatch runs for the tuned row naming `candidates` (`candidate_row`) on
+    `structure`, one of `feasible_plans(problem, ...)`: `resolve` reading that row,
+    with no env override of tuned rows applied, on `structure`'s segments only.
+    Declined with the reason where dispatch would not run the row as tuned there: it
+    declines, discards or raises on the row, no segment of `structure` runs a named
+    kernel (a 1-stage kernel on the sort of the other `flat`), or its tunable segments
+    do not run their candidate."""
+    row = candidate_row(structure, candidates)
+
+    def declined(reason):
+        return Resolution(None, declined=reason)
+
+    try:
+        res = resolve(problem, structure, emit_on_raise=False, row=row)
+    except RuntimeError as error:
+        return declined(f"legacy raises: {error}")
+    except ValueError as error:
+        return declined(f"dispatch raises: {error}")
+    if res.plan is None:
+        return declined(res.declined)
+    if res.plan.source != "tuned":
+        warnings = [line for level, line in res.logs if level == WARNING]
+        return declined(f"discarded: {warnings[0] if warnings else res.plan.source}")
+    for choice in res.plan.segments:
+        if not tunable(choice.segment):
+            continue
+        params = Params(res.plan.params, **choice.params)
+        reason = choice.segment.params_reason(problem, params)
+        if reason is not None:
+            return declined(f"{choice.segment.name} runs no candidate: {reason}")
+    return Resolution(res.plan, res.metadata)

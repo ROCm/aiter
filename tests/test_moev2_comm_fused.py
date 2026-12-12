@@ -352,6 +352,22 @@ def _runtime_call(runtime, moe_args, **run_kw):
     return call
 
 
+_CELLS = {"kernelName1": "the comm_fused row's"}
+
+
+def _comm_rows_match(monkeypatch, cells=_CELLS):
+    """v2's comm_fused row at each claimed bucket: `cells` (None: no row with the
+    runtime's runner); the `(bucket, padded rows)` asked about."""
+    asked = []
+
+    def runtime_cells(runners, bucket, op):
+        asked.append((bucket, op["topk_ids"].shape[0]))
+        return cells
+
+    monkeypatch.setattr(comm_fused, "_runtime_cells", runtime_cells)
+    return asked
+
+
 def test_claims_test_the_a8w4_claim_at_the_padded_count(monkeypatch):
     seen = []
 
@@ -360,6 +376,7 @@ def test_claims_test_the_a8w4_claim_at_the_padded_count(monkeypatch):
         return True
 
     monkeypatch.setattr(comm_fused.a8w4, "claims", a8w4_claims)
+    asked = _comm_rows_match(monkeypatch)
     runtime = CommFusedMoeRuntime(runners=_runners([]))
     assert comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
     assert seen == [(4, TOPK)]
@@ -379,6 +396,102 @@ def test_claims_test_the_a8w4_claim_at_the_padded_count(monkeypatch):
     for extra in ({"block_size_M": 0}, {"block_size_M": -1}, {"splitk": 2}):
         assert comm_fused.claims(_runtime_call(runtime, _moe_args(4, **extra)))
     assert len(seen) == 5
+    assert asked == [(4, 4), (128, 128), (4, 4), (4, 4), (4, 4)]
+
+
+def test_claims_need_a_comm_fused_row_with_the_runtime_s_runner(monkeypatch):
+    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    asked = _comm_rows_match(monkeypatch, cells=None)
+    runtime = CommFusedMoeRuntime(runners=_runners([]))
+    assert not comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
+    assert asked == [(4, 4)]
+    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: False)
+    assert not comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
+    assert asked == [(4, 4)]  # the a8w4 claim first
+
+
+def test_a_call_without_its_comm_fused_row_runs_on_legacy(monkeypatch):
+    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    fake = _FakeLocal()
+    monkeypatch.setattr(comm_fused.a8w4, "LOCAL", fake)
+    _comm_rows_match(monkeypatch, cells=None)
+    kw = {"shared_partial": _shared(4)}
+    _, expected = _legacy(monkeypatch, _runners([]), _moe_args(3), **kw)
+    with moev2_mode("comm_fused"):
+        _, out = _legacy(monkeypatch, _runners([]), _moe_args(3), **kw)
+    assert torch.equal(out, expected) and fake.ran == []
+
+
+def test_the_hook_hands_calls_back_while_legacys_variables_are_set(monkeypatch, caplog):
+    import logging
+
+    from aiter.moev2 import envs, paths
+
+    reread = envs.reload
+
+    # caplog listens on the root logger; aiter's logger does not propagate.
+    monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
+    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    asked = _comm_rows_match(monkeypatch)
+    monkeypatch.setattr(paths, "active", lambda: (comm_fused.PATH,))
+    monkeypatch.setattr(paths, "_warned_legacy_tables", set())
+    monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE, raising=False)
+    monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, raising=False)
+    call = _runtime_call(CommFusedMoeRuntime(runners=_runners([])), _moe_args(3))
+    try:
+        monkeypatch.setenv("AITER_CONFIG_FMOE", "/t.csv")
+        reread()
+        with caplog.at_level(logging.WARNING, logger="aiter"):
+            assert paths.route_to_v2(call, "comm_fused") is None
+        assert "AITER_CONFIG_FMOE set" in caplog.text and asked == []
+        monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, "/v2.csv")
+        monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "override")
+        reread()
+        with pytest.raises(ValueError, match="are both set"):
+            paths.route_to_v2(call, "comm_fused")
+        monkeypatch.delenv("AITER_CONFIG_FMOE")
+        # A stale converted table: handed back before the row is looked up (reading
+        # the table would raise); raises with a user's table set.
+        stale = comm_fused.tuned_table.stale
+        monkeypatch.setattr(paths, "_warned_stale", set())
+        monkeypatch.setattr(
+            comm_fused.tuned_table, "stale", lambda **_: ("tuned_fmoe.csv (changed)",)
+        )
+        reread()
+        with pytest.raises(ValueError, match=r"\(changed\).*TABLE is set"):
+            paths.route_to_v2(call, "comm_fused")
+        monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE)
+        monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE_MODE)
+        reread()
+        with caplog.at_level(logging.WARNING, logger="aiter"):
+            assert paths.route_to_v2(call, "comm_fused") is None
+        assert "tuned_fmoe.csv (changed)" in caplog.text and asked == []
+        monkeypatch.setattr(comm_fused.tuned_table, "stale", stale)
+        reread()
+        assert paths.route_to_v2(call, "comm_fused") is comm_fused.PATH
+        assert asked == [(4, 4)]
+    finally:
+        monkeypatch.undo()
+        reread()
+
+
+def test_a_runner_set_without_a_shape_is_not_claimed(monkeypatch):
+    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    monkeypatch.setattr(
+        comm_fused, "_local_problem", lambda op: pytest.fail("not looked up")
+    )
+    runtime = CommFusedMoeRuntime(runners=_runners([]))
+    assert not hasattr(runtime.runners, "shape")
+    assert not comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
+
+
+def test_run_declines_a_call_without_its_comm_fused_row(monkeypatch):
+    _comm_rows_match(monkeypatch, cells=None)
+    log = []
+    call = _runtime_call(CommFusedMoeRuntime(runners=_runners(log)), _moe_args(3))
+    call["shared_partial"] = _shared(4)
+    assert comm_fused.run(call) is comm_fused.paths.DECLINED
+    assert not [entry for entry in log if entry[0] in ("runner", "reuse_wait")]
 
 
 def test_not_impl_args_are_the_signature_difference():
@@ -413,13 +526,14 @@ class _FakeLocal:
 
     def __init__(self, resolves=True):
         self.resolves = resolves
-        self.ran = []
+        self.ran, self.resolved = [], []
 
-    def resolve_call(self, op):
+    def resolve_call(self, op, cells=None):
+        self.resolved.append(cells)
         return object() if self.resolves else None
 
-    def run(self, op, stage2=None):
-        self.ran.append((tuple(op["topk_ids"].shape), str(stage2)))
+    def run(self, op, stage2=None, cells=None):
+        self.ran.append((tuple(op["topk_ids"].shape), str(stage2), cells))
         run = _Run(op)
         return stage2.segment.launch(run, stage2.params, _STAGE2_ARGS, _STAGE2_KWARGS)
 
@@ -429,6 +543,7 @@ def test_the_hook_routes_claimed_calls_to_v2(monkeypatch):
     fake = _FakeLocal()
     monkeypatch.setattr(comm_fused.a8w4, "LOCAL", fake)
     monkeypatch.setattr(comm_fused, "_ADOPTED", {})
+    _comm_rows_match(monkeypatch)
     log = []
     runtime = CommFusedMoeRuntime(runners=_runners(log))
 
@@ -440,8 +555,10 @@ def test_the_hook_routes_claimed_calls_to_v2(monkeypatch):
         out = runtime.run(shared_partial=_shared(4), **_moe_args(3))
         runtime.run(shared_partial=_shared(4), **_moe_args(4))
     assert out.shape == (3, MODEL_DIM)
-    assert [shape for shape, _ in fake.ran] == [(4, TOPK), (4, TOPK)]
+    assert [shape for shape, *_ in fake.ran] == [(4, TOPK), (4, TOPK)]
     assert fake.ran[0][1].startswith("comm_fused.stage2_rs(runner=_Config(m=4,")
+    assert [cells for *_, cells in fake.ran] == [_CELLS] * 2
+    assert fake.resolved == [_CELLS] * 2
     assert [entry[0] for entry in log] == ["shared", "runner"] * 2
     assert len(comm_fused._ADOPTED) == 1  # one segment per runner set
 
@@ -449,6 +566,7 @@ def test_the_hook_routes_claimed_calls_to_v2(monkeypatch):
 def test_a_declined_call_runs_on_legacy_before_any_barrier(monkeypatch):
     monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
     monkeypatch.setattr(comm_fused.a8w4, "LOCAL", _FakeLocal(resolves=False))
+    _comm_rows_match(monkeypatch)
     runner_kw = {"bucket": 64, "direct": True}
     kw = {"shared_partial": _shared(16)}
     _, expected = _legacy(monkeypatch, _runners([], **runner_kw), _moe_args(64), **kw)
@@ -509,6 +627,17 @@ def test_the_comm_fused_stage_2_takes_the_arguments_of_the_one_it_wraps():
     assert segment.stage2_args(run, params) == {}
 
 
+@dataclasses.dataclass(frozen=True)
+class _Geometry:
+    tp: int
+    model_dim: int
+    inter_dim: int
+    experts: int
+    topk: int
+    comm: str
+    add_shared: bool
+
+
 def test_segment_lifecycle(monkeypatch):
     from aiter.ops.flydsl import comm_fused_moe_host as host
 
@@ -519,36 +648,36 @@ def test_segment_lifecycle(monkeypatch):
     adopted.prepare(None)  # allocated by its creator
 
     monkeypatch.setattr(host, "runner_arena_bytes", lambda c: 4096 * len(c))
-    shape = SimpleNamespace(
+    monkeypatch.setattr(stage2_rs, "_RUNNERS", {})
+    shape = _Geometry(
         tp=2, model_dim=8, inter_dim=4, experts=8, topk=2, comm="ar", add_shared=True
     )
     created = stage2_rs.CommFusedStage2(configs, shape=shape)
     assert created.workspace_bytes() == MemoryNeed(symmetric=4096)
     ctx = engine_mod.EngineContext(SimpleNamespace(cpu_group=1), 0, 2, None, None)
-    made = []
+    made, gathered = [], []
+
+    def gather(out, mine, group):
+        gathered.append((mine, group))
+        out[:] = [mine] * len(out)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(
         host,
-        "create_flydsl_comm_fused_runners",
-        lambda **kw: made.append(kw)
-        or SimpleNamespace(configs=configs, tp_group=kw["tp_group"]),
+        "_LazyRunners",
+        lambda *args: made.append(args)
+        or SimpleNamespace(configs=configs, tp_group=args[0]),
     )
     created.check_context(ctx)
     created.prepare(ctx)
-    assert made == [
-        {
-            "tp_group": ctx.comm,
-            "model_dim": 8,
-            "inter_dim": 4,
-            "experts": 8,
-            "topk": 2,
-            "comm": "ar",
-            "add_shared": True,
-        }
-    ]
+    assert gathered == [(None, 1)]  # the ranks' plan file rows: none
+    assert made == [(ctx.comm, shape, configs)]
     assert created.workspace_bytes() == MemoryNeed()
     created.check_context(ctx)
-    created.prepare(ctx)  # a second engine on the group shares the set
-    assert len(made) == 1
+    created.prepare(ctx)
+    again = stage2_rs.CommFusedStage2(dict(configs), shape=shape)
+    again.prepare(ctx)  # a second engine on the group shares the set
+    assert again.runners is created.runners and len(made) == 1
     other = engine_mod.EngineContext(SimpleNamespace(cpu_group=2), 0, 2, None, None)
     with pytest.raises(ValueError, match="another TP group"):
         created.check_context(other)
@@ -568,22 +697,29 @@ def test_an_aborted_set_is_not_built_again(monkeypatch):
     from aiter.ops.flydsl import comm_fused_moe_host as host
 
     monkeypatch.setattr(stage2_rs, "_ABORTED", [])
+    monkeypatch.setattr(stage2_rs, "_RUNNERS", {})
     configs = {1: _Config(1, 1)}
-    shape = SimpleNamespace(
+    shape = _Geometry(
         tp=2, model_dim=8, inter_dim=4, experts=8, topk=2, comm="rs", add_shared=False
     )
     ctx = engine_mod.EngineContext(SimpleNamespace(cpu_group=1), 0, 2, None, None)
     made, fail = [], []
 
-    def create(**kw):
-        made.append(kw)
+    def create(tp_group, shape, configs):
+        made.append(tp_group)
         if fail:
             raise RuntimeError("register_communicator failed")
-        return SimpleNamespace(configs=configs, tp_group=kw["tp_group"])
+        return SimpleNamespace(configs=configs, tp_group=tp_group)
 
-    monkeypatch.setattr(host, "create_flydsl_comm_fused_runners", create)
+    monkeypatch.setattr(host, "_LazyRunners", create)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda out, mine, group: out.__setitem__(slice(None), [mine] * len(out)),
+    )
     built = stage2_rs.CommFusedStage2(configs, shape=shape)
     built.prepare(ctx)
+    stage2_rs._RUNNERS.clear()  # a rank that has not built it
     not_built = stage2_rs.CommFusedStage2(configs, shape=shape)
     fail.append(True)
     with pytest.raises(RuntimeError, match="register_communicator"):
@@ -613,6 +749,8 @@ def test_an_aborted_set_is_not_built_again(monkeypatch):
 
 # The engine template.
 
+_STAGE2 = stage2_rs.CommFusedStage2
+
 
 def _template(
     monkeypatch,
@@ -626,23 +764,28 @@ def _template(
     `claimed`: the a8w4 claim passes (else it is the real one, which these meta
     weights fail)."""
     from aiter import dtypes
+    from aiter.moev2.dispatch import tuned_table
 
     resolved = []
     if claimed:
         monkeypatch.setattr(comm_fused.a8w4, "why_not", lambda op: None)
 
     class _Local:
-        def resolve_call(self, op):
+        def resolve_call(self, op, cells=None):
             m = op["topk_ids"].shape[0]
+            assert cells == {"row": m}
             resolved.append(m)
             return SimpleNamespace(metadata={"m": m}, plan=_local_plan())
 
     monkeypatch.setattr(comm_fused.a8w4, "LOCAL", _Local())
     if segment is None:
-        segment = stage2_rs.CommFusedStage2.adopt(_Runners(configs, []))
+        segment = _STAGE2.adopt(_Runners(configs, []))
+    monkeypatch.setattr(stage2_rs, "CommFusedStage2", lambda configs, **kw: segment)
+    rows = {m: tuned_table.CommCells(Params(m=m), {"row": m}) for m in configs}
     monkeypatch.setattr(
-        stage2_rs.CommFusedStage2, "for_shape", classmethod(lambda cls, s: segment)
+        comm_fused.CommFusedTemplate, "_file_rows", lambda self, shape: rows
     )
+    monkeypatch.setattr(stage2_rs, "runner_config", lambda p, s, m: configs[p["m"]])
     monkeypatch.setattr(
         "aiter.ops.flydsl.comm_fused_moe_host.comm_fused_shape", lambda **kw: None
     )
@@ -678,7 +821,7 @@ def test_template_plans_name_each_runner_bucket(monkeypatch):
     # The runner is picked from the rank's rows: every rank must pass StepInfo's.
     assert one.equal_tokens and top.equal_tokens
     assert one.output_lifetime == top.output_lifetime == "until_next_forward"
-    assert resolved == [1, 32768]
+    assert resolved == [1, 2, 32768, 1, 32768]  # each row's cells, then the plans
 
 
 def test_template_plans_split_the_top_tier_at_each_runner(monkeypatch):
@@ -737,9 +880,7 @@ def test_engine_refuses_a_raw_group_before_building(monkeypatch):
     from aiter.ops.flydsl import comm_fused_moe_host as host
 
     made, sized = [], []
-    monkeypatch.setattr(
-        host, "create_flydsl_comm_fused_runners", lambda **kw: made.append(kw)
-    )
+    monkeypatch.setattr(host, "_LazyRunners", lambda *args: made.append(args))
     monkeypatch.setattr(host, "runner_arena_bytes", lambda c: sized.append(c) or 0)
     configs = {1: _Config(1, 1)}
     shape = SimpleNamespace(
@@ -800,3 +941,15 @@ def test_ragged_calls_need_only_a_runner_bucket(monkeypatch):
     eng = engine_mod.MoeEngine.create(uniform, max_tokens=4)
     eng.prepare()
     assert not eng.supports(3)
+
+
+def test_padded_and_tuned_runs_decline_before_the_reuse_wait(monkeypatch):
+    waits = []
+    monkeypatch.setattr(comm_fused.api, "op_call", lambda padded: {})
+    monkeypatch.setattr(
+        comm_fused.a8w4.LOCAL, "resolve_call", lambda op, cells=None: None
+    )
+    monkeypatch.setattr(stage2_rs, "wait_for_reuse", waits.append)
+    assert comm_fused.run_padded(None, {}, "fused", {}) is comm_fused.paths.DECLINED
+    assert comm_fused.run_tuned(None, {}, "fused", None) is comm_fused.paths.DECLINED
+    assert waits == []

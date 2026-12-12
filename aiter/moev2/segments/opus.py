@@ -6,10 +6,11 @@
 back.
 
 Segments, for tuned rows only (legacy has no Opus default): `opus.gemm1` writes the
-mxfp8 intermediate itself, for a stage 2 that reads it (Opus, FlyDSL, CK-Tile);
-`opus.gemm1_layout` writes the sorted input of a FlyDSL layout GEMM2; `opus.gemm2` runs
-an Opus stage 2 (`opus_moe2_*`, `opus_moe2_layout_*`) after any stage 1. The kernels take
-the row's `block_m` (stage 1) and sort `block_m` (stage 2).
+mxfp8 intermediate itself, for a stage 2 that reads it (Opus, FlyDSL, CK-Tile; the v2
+layout for `opus_moe2_layout_*`); `opus.gemm1_layout` writes the sorted input of a
+FlyDSL layout GEMM2; `opus.gemm2` runs an Opus stage 2 (`opus_moe2_*`,
+`opus_moe2_layout_*`; a layout name after a FlyDSL stage 1 needs one quantizing its
+output). The kernels take the row's `block_m` (stage 1) and sort `block_m` (stage 2).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 This module is shared with the legacy MoE path (re-exported from aiter.fused_moe, run
@@ -21,6 +22,7 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 import functools
 import os
 
+from aiter import ActivationType, dtypes
 from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 from aiter.ops.opus.moe_stage1_a8w4 import (
@@ -31,13 +33,16 @@ from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
-from .base import RowRejection
-from .defaults import BLOCK_SIZE_M, default_block_m
+from .base import Params, RowRejection
+from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_block_m, tunable
 from .mxfp4 import (
     a8w4_caps,
+    fused_inter,
+    layout_gemm2_inter,
     mxfp4_row_rejection,
     swiglu_bias,
     unquantized_layout_input,
+    with_doweight,
 )
 from .stage import Stage1, Stage2
 
@@ -50,8 +55,70 @@ def _row_block_m(row):
     return int(row.get("block_m", BLOCK_SIZE_M))
 
 
+@functools.lru_cache(maxsize=2048)
+def _opus_candidates(model_dim, inter_dim, token, stage1) -> tuple:
+    """`(stage, kernel, block_m)` of the legacy tuner's `gen_opus_2stages_task` for a
+    tuned a8w4 key (`stage1`: its stage 1 filters pass); each stage 1 entry stands for
+    both of legacy's tasks (token-major and sorted output)."""
+    from csrc.opus_moe.opus_moe_common import (
+        OPUS_A8W4_GFX950_DECODE_KERNEL_CONTRACT as contract,
+    )
+    from csrc.opus_moe.opus_moe_common import (
+        get_opus_a8w4_stage2_kernels,
+        opus_a8w4_stage1_instances_for_shape,
+    )
+
+    if inter_dim % (contract.bk_logical // contract.fp4_values_per_byte):
+        return ()
+    insts = opus_a8w4_stage1_instances_for_shape(
+        model_dim=model_dim, logical_inter_dim=inter_dim, inter_dim_pad=0
+    )
+    stage2 = get_opus_a8w4_stage2_kernels(token=token)
+    out = []
+    for block_m in TUNE_BLOCK_MS:
+        if stage1:
+            out += [
+                (1, inst.profile_name, block_m)
+                for inst in insts
+                if int(inst.block_m) == block_m
+            ]
+        for name, k in stage2.items():
+            block_n = int(k.get("kernel_block_n"))
+            if k["sort_block_m"] != block_m or block_n <= 0 or model_dim % block_n:
+                continue
+            layout = name.replace("opus_moe2_", "opus_moe2_layout_", 1)
+            out += [(2, name, block_m), (2, layout, block_m)]
+    return tuple(out)
+
+
+def opus_param_space(segment, p) -> tuple:
+    """The Opus candidates `segment` runs: its stage. Legacy's stage 1 filters: bf16
+    output, Silu/Swiglu/SiTUv2, no `doweight_stage1`."""
+    if not (
+        segment.accepts(p)
+        and tunable(p)
+        and p.act_in.dtype == dtypes.fp8
+        and p.w1.dtype == dtypes.fp4x2
+    ):
+        return ()
+    stage = 1 if Op.GEMM1 in segment.covers else 2
+    stage1 = (
+        p.out_dtype == dtypes.bf16
+        and p.activation.activation
+        in (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
+        and "doweight_stage1" not in p.features
+    )
+    s = p.shape
+    return tuple(
+        Params(kernel=name, block_m=block_m)
+        for st, name, block_m in _opus_candidates(s.model_dim, s.inter_dim, s.m, stage1)
+        if st == stage and segment.owns(kernel_names.parse(name))
+    )
+
+
 class _OpusStage1(Stage1):
     prefixes = (kernel_names.OPUS,)
+    structure_params = frozenset({"block_m"})
 
     @property
     def capabilities(self):
@@ -83,7 +150,7 @@ class _OpusStage1(Stage1):
         )
 
     def metadata_fields(self, p, params):
-        return {"has_bias": swiglu_bias(p), "fuse_quant": "fp8"}
+        return {"has_bias": swiglu_bias(p)}
 
     def stage1_args(self, run, activation):
         if run.stage1_func is not _opus_a8w4_stage1_wrapper:
@@ -98,16 +165,20 @@ class _OpusStage1(Stage1):
         args["situ_linear_beta"] = 25.0 if linear_beta is None else float(linear_beta)
         return args
 
+    def param_space(self, p):
+        return opus_param_space(self, p)
+
 
 class OpusGemm1(_OpusStage1):
-    """An Opus stage 1 writing the mxfp8 intermediate."""
+    """An Opus stage 1 writing the mxfp8 intermediate (in the v2 layout for an Opus
+    layout GEMM2)."""
 
     name = "opus.gemm1"
     reach = "tuned"
     covers = (Op.GEMM1, Op.QUANT_INTER)
 
     def produces(self, p, params):
-        return Buf("inter", p.act_in)
+        return fused_inter(p.act_in, params.get("kernel2"))
 
 
 class OpusGemm1Layout(_OpusStage1):
@@ -119,7 +190,7 @@ class OpusGemm1Layout(_OpusStage1):
 
     def reads(self, p):
         return (
-            Buf("sorted", None, frozenset({"default", "aux_sorted"})),
+            Buf("sorted", None, rows=frozenset({"expert_sorted", "aux_sorted"})),
             Buf("tokens", p.act_in),
         )
 
@@ -127,18 +198,17 @@ class OpusGemm1Layout(_OpusStage1):
         return unquantized_layout_input(row)
 
     def produces(self, p, params):
-        return Buf("inter", None, "v2_sorted")
+        return Buf(
+            "inter",
+            layout_gemm2_inter(params.get("kernel2")),
+            rows="expert_sorted",
+            scales="v2",
+        )
 
     def build(self, p, params):
         stage1 = super().build(p, params)
         stage1.keywords["out_dtype"] = self._a_dtype(params)
         return stage1
-
-    def metadata_fields(self, p, params):
-        return {
-            **super().metadata_fields(p, params),
-            "fuse_quant": self._a_dtype(params),
-        }
 
     @staticmethod
     def _a_dtype(params):
@@ -146,7 +216,8 @@ class OpusGemm1Layout(_OpusStage1):
 
 
 class OpusGemm2(Stage2):
-    """An Opus stage 2, after a FlyDSL, Opus, CK or CK-Tile stage 1."""
+    """An Opus stage 2, after a FlyDSL, Opus, CK or CK-Tile stage 1 (a layout name
+    after a FlyDSL one: `flydsl.gemm1_q`)."""
 
     name = "opus.gemm2"
     reach = "tuned"
@@ -155,7 +226,7 @@ class OpusGemm2(Stage2):
 
     @property
     def capabilities(self):
-        return a8w4_caps()
+        return with_doweight(a8w4_caps())
 
     def owns(self, kernel) -> bool:
         return (
@@ -167,6 +238,15 @@ class OpusGemm2(Stage2):
 
     def reads(self, p):
         return (Buf("sorted", None), Buf("inter", p.act_in))
+
+    def reads_with(self, p, params):
+        """A layout name after a FlyDSL or Opus stage 1 reads the v2 layout (legacy
+        `skip_inter_quant`); after another stage 1 legacy quantizes the intermediate
+        as for any other name."""
+        sort, inter = self.reads(p)
+        if params.get("kernel1", "").startswith(("flydsl_", "opus_moe1_")):
+            return (sort, fused_inter(inter.fmt, params.get("kernel")))
+        return (sort, inter)
 
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
@@ -223,13 +303,12 @@ class OpusGemm2(Stage2):
         )
 
     def metadata_fields(self, p, params):
-        fields = dict(params.route)
-        if params.kernel1.startswith(("flydsl_", "opus_moe1_")):
-            # The tuned FlyDSL/Opus branch.
-            fields["skip_inter_quant"] = "_moe2_layout_" in params.kernel
-        return fields
+        return dict(params.route)
 
     def stage2_args(self, run, params):
         if run.stage2_func is not _opus_a8w4.opus_a8w4_stage2_wrapper:
             return {}
         return {"stage2_fp8_enabled": run.facts.opus_stage2_fp8}
+
+    def param_space(self, p):
+        return opus_param_space(self, p)

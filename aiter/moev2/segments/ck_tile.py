@@ -10,9 +10,17 @@ Segments: `cktile.gemm1` runs legacy's four CK-Tile branches (gate/up interleave
 Relu2, split-K, Swiglu without a kernelName1), which differ in the stage 1 split-K, the
 activation layout and the `block_m`/`ksplit` of the metadata (`cktile_branch`): as a
 default, or for a tuned row named `swiglu_mxfp4_bf16_cktile`, which legacy treats as a
-tuned row without kernels (the branches with its split-K). No segment owns another
-tuned `cktile_*` kernelName1 (legacy runs ASM stage 1 under that name, todo 5.17).
-`cktile.gemm2` also runs the `cktile_*` stage 2 of tuned rows.
+tuned row without kernels (the branches with its split-K). A tuned `cktile_*`
+kernelName1 that neither those branches nor FlyDSL's default take goes to legacy's ASM
+stage 1 and stays unowned (todo 5.17). `cktile.gemm2` also runs the `cktile_*` stage 2
+of tuned rows.
+
+Tuner candidates: for a8w4, for the legacy tuner's `cktile_a8w4_bm*` stage 1 names,
+`cktile.gemm1` lists what the CK-Tile branch that takes them runs (the interleaved Swiglu
+branch, `CKTILE_A8W4_STAGE1`; the split-K branch, `cktile_a8w4_split_k_stage1`), and
+`cktile.gemm2` lists the legacy tuner's stage 2 names; `aiter/moev2/kernel_name_map.csv`
+shows the mapping. For a16w4 Swiglu, which no legacy tuner times on CK-Tile, both list
+the alias row (`cktile_a16w4_stage1`).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 This module is shared with the legacy MoE path (re-exported from aiter.fused_moe, run
@@ -34,8 +42,8 @@ from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
 from ..shapes import get_inter_dim
-from .base import Cap, DefaultKernels, RowRejection
-from .defaults import default_ksplit
+from .base import Cap, DefaultKernels, Params, RowRejection
+from .defaults import default_ksplit, default_nt, tunable
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
     _flydsl_mxfp4_layout_is_compatible,
@@ -478,13 +486,22 @@ def cktile_default_kernels(p) -> DefaultKernels:
     return cktile_branch(p, ksplit, tuned_row=False)
 
 
+# Legacy `get_block_m()` by token count: `block_m` below each bound, else the last.
+CKTILE_TIER_BLOCK_MS = ((2048, 16), (16384, 32), (None, 64))
+
+
+def cktile_tier_block_m(token) -> int:
+    return next(
+        b for bound, b in CKTILE_TIER_BLOCK_MS if bound is None or token < bound
+    )
+
+
 def cktile_branch(p, ksplit, tuned_row) -> DefaultKernels | None:
     """The CK-Tile branch legacy takes for `p` with the split-K `ksplit` (the default,
     or a tuned row's), in its order: `block_m`, the metadata split-K, the stage 1
     options and the warning; None when legacy takes none of them. `tuned_row`: a
     non-empty kernelName1 rules out the last branch (Swiglu without one)."""
-    token = p.shape.m
-    tier_block_m = 16 if token < 2048 else 32 if token < 16384 else 64
+    tier_block_m = cktile_tier_block_m(p.shape.m)
     if cktile_interleaved_swiglu(p):
         # `get_block_m()`; the metadata keeps the default split-K, stage 1 does not split.
         block_m = 32 if p.act_in.dtype == dtypes.fp8 else tier_block_m
@@ -558,6 +575,67 @@ def cktile_caps():
     )
 
 
+# The block_m values the legacy tuner tries for CK-Tile (`cktile_a8w4_bm<block_m>`).
+CKTILE_A8W4_BLOCK_MS = (32, 64)
+
+# What legacy's interleaved Swiglu branch runs for those stage 1 names: `get_block_m()`
+# (32 for fp8 activations), the row's split-K (the tuner writes 0), stage 1 unsplit.
+CKTILE_A8W4_STAGE1 = Params(kernel=kernel_names.CKTILE_ALIAS, block_m=32, ksplit=0)
+
+
+def cktile_a8w4_split_k_stage1(token) -> Params:
+    """What legacy's split-K branch runs for those stage 1 names (gate and up not
+    interleaved in the weights): the token tier's `block_m`, the row's split-K 0
+    (stage 1 splits in 2)."""
+    return Params(
+        kernel=kernel_names.CKTILE_ALIAS, block_m=cktile_tier_block_m(token), ksplit=0
+    )
+
+
+def _tuned_a8w4(p) -> bool:
+    """The keys the legacy tuner lists CK-Tile candidates for: fp8 x MXFP4, per-1x32."""
+    return (
+        p.quant_type == QuantType.per_1x32
+        and p.act_in.dtype == dtypes.fp8
+        and p.w1.dtype == dtypes.fp4x2
+    )
+
+
+def _a16w4_swiglu(p) -> bool:
+    """bf16 activations into MXFP4 weights with Swiglu, where the alias row is a
+    candidate (`cktile_a16w4_stage1`)."""
+    return (
+        p.quant_type == QuantType.per_1x32
+        and p.act_in.dtype == dtypes.bf16
+        and p.w1.dtype == dtypes.fp4x2
+        and p.activation.activation == ActivationType.Swiglu
+    )
+
+
+def cktile_a16w4_stage1(p) -> Params | None:
+    """The alias row for an a16w4 Swiglu problem as legacy's CK-Tile branch runs it:
+    the branch's `block_m`, the row's split-K 0; None where no CK-Tile branch takes
+    the row, or dispatch declines or discards it."""
+    branch = cktile_branch(p, 0, tuned_row=True)
+    if branch is None:
+        return None
+    params = Params(kernel=kernel_names.CKTILE_ALIAS, block_m=branch.block_m, ksplit=0)
+    return params if _alias_row_runs(p, params) else None
+
+
+def _alias_row_runs(p, params) -> bool:
+    """Whether a tuned row naming `params`' kernel in both stages runs as CK-Tile."""
+    row = {
+        "kernelName1": params.kernel,
+        "kernelName2": params.kernel,
+        "ksplit": params.ksplit,
+    }
+    return (
+        CktileGemm1().declines_row(p, row) is None
+        and CktileGemm2().check_row(p, row) is None
+    )
+
+
 class CktileGemm1(Stage1):
     """CK-Tile stage 1: a legacy default branch, also for an alias tuned row."""
 
@@ -610,10 +688,12 @@ class CktileGemm1(Stage1):
         return None
 
     @staticmethod
-    def _branch(p, params):
+    def _options(p, params):
+        """The stage 1 options: in `params` at `default_params`, else the CK-Tile branch
+        legacy takes for the tuned row."""
         if not params.kernel:
-            return cktile_default_kernels(p)
-        return cktile_branch(p, int(params.ksplit), tuned_row=True)
+            return params
+        return cktile_branch(p, int(params.ksplit), tuned_row=True).options
 
     def reads(self, p):
         return (Buf("sorted", None), Buf("tokens", p.act_in))
@@ -621,12 +701,27 @@ class CktileGemm1(Stage1):
     def produces(self, p, params):
         return Buf("inter", ScaleSpec(p.out_dtype))
 
-    def default_kernels(self, p):
-        return cktile_default_kernels(p)
+    def default_params(self, p):
+        """Legacy's CK-Tile default branch for `p` (None outside them): `block_m`, the
+        metadata split-K and the stage 1 options, by the branch."""
+        branch = cktile_default_kernels(p)
+        if branch is None:
+            return None
+        return Params(
+            branch.options,
+            kernel=branch.kernel1,
+            block_m=branch.block_m,
+            ksplit=branch.ksplit,
+            nt=default_nt(p),
+        )
+
+    def default_warning(self, p):
+        branch = cktile_default_kernels(p)
+        return None if branch is None else branch.warning
 
     def build(self, p, params):
         layout = p.layout
-        options = self._branch(p, params).options
+        options = self._options(p, params)
         kwargs = {}
         if "post_activation_layout" in options:
             kwargs["post_activation_layout"] = options["post_activation_layout"]
@@ -643,9 +738,32 @@ class CktileGemm1(Stage1):
     def metadata_fields(self, p, params):
         fields = {"has_bias": "bias1" in p.features}
         if params.kernel:
-            branch = self._branch(p, params)
+            branch = cktile_branch(p, int(params.ksplit), tuned_row=True)
             fields.update(block_m=branch.block_m, ksplit=branch.ksplit)
         return fields
+
+    def param_space(self, p):
+        """The CK-Tile stage 1 legacy runs for the legacy tuner's `cktile_a8w4_bm*`
+        candidates (no branch reads them by name): `CKTILE_A8W4_STAGE1` where the
+        interleaved Swiglu branch takes that row, `cktile_a8w4_split_k_stage1` where
+        the split-K branch does (`gate_up_interleave` False, where FlyDSL's default
+        does not take it); none where FlyDSL's default or ASM stage 1 (todo 5.17)
+        runs it, or dispatch discards the row. For a16w4 Swiglu, which no legacy tuner
+        times here, the alias row (`cktile_a16w4_stage1`)."""
+        if not (self.accepts(p) and tunable(p)):
+            return ()
+        if _a16w4_swiglu(p):
+            params = cktile_a16w4_stage1(p)
+            return () if params is None else (params,)
+        if not _tuned_a8w4(p):
+            return ()
+        if cktile_interleaved_swiglu(p):
+            params = CKTILE_A8W4_STAGE1
+        elif cktile_split_k(p, 0):
+            params = cktile_a8w4_split_k_stage1(p.shape.m)
+        else:
+            return ()
+        return (params,) if _alias_row_runs(p, params) else ()
 
 
 class CktileGemm2(Stage2):
@@ -693,6 +811,9 @@ class CktileGemm2(Stage2):
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
 
+    def default_params(self, p):
+        return Params(kernel="")
+
     def check_row(self, p, row, kernel_name1=""):
         kn2 = str(row.get("kernelName2", "") or "").strip()
         if cktile_mxfp4_unsafe(p) and _is_cktile_mxfp4_stage2_name(kn2):
@@ -701,6 +822,31 @@ class CktileGemm2(Stage2):
                 f"for inter_dim={p.shape.inter_dim}; using default heuristics"
             )
         return None
+
+    def param_space(self, p):
+        """The legacy tuner's `cktile_a8w4_bm<block_m>` stage 2, except where dispatch
+        discards it. Legacy runs it at the row's `block_m` after a FlyDSL, Opus or ASM
+        stage 1, and at its CK-Tile branch's `block_m` after that branch's stage 1;
+        which stage 1 it follows is the structure's (5.2). For a16w4 Swiglu, the alias
+        at its stage 1's `block_m` (`cktile_a16w4_stage1`): dispatch declines it after
+        another stage 1."""
+        if not (self.accepts(p) and tunable(p)):
+            return ()
+        if _a16w4_swiglu(p):
+            stage1 = cktile_a16w4_stage1(p)
+            if stage1 is None:
+                return ()
+            return (Params(kernel=kernel_names.CKTILE_ALIAS, block_m=stage1.block_m),)
+        if not _tuned_a8w4(p):
+            return ()
+        names = (
+            (f"cktile_a8w4_bm{block_m}", block_m) for block_m in CKTILE_A8W4_BLOCK_MS
+        )
+        return tuple(
+            Params(kernel=name, block_m=block_m)
+            for name, block_m in names
+            if self.check_row(p, {"kernelName2": name}) is None
+        )
 
     def build(self, p, params):
         layout = p.layout

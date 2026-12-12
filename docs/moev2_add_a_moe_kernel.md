@@ -12,13 +12,16 @@ dispatch (`aiter/moev2`). It covers the three kinds of change, from smallest to 
 Read "The transition rule" first: it decides where your kernel has to land. Section 3
 follows one `fused_moe` call through dispatch and execution, step by step.
 
-This tutorial follows the code of this PR. Some parts describe what phase 5 adds, and
-each is marked **not in this PR yet (phase 5)**: the v2 tuner and its plan files,
-`AITER_MOE_FORCE`, users' v2 tuned tables (`AITER_MOEV2_TUNED_TABLE`), the converted
-tables under `aiter/configs/moev2/`, `param_space` and `default_params`, `reads_with`,
-the checks and flags derived from the boundaries once the kernels are chosen
-(`plan_mismatch`, `boundary_flags`), the structured `Buf` fields, and four of the CPU
-gates. Read those parts as where the design goes; the rest is what this PR runs.
+This tutorial follows the code of this PR, which includes phase 5: the v2 tuner and its
+plan files, users' v2 tuned tables (`AITER_MOEV2_TUNED_TABLE`), the converted tables
+under `aiter/configs/moev2/`, `param_space` and `default_params`, `reads_with`, the
+checks and flags derived from the boundaries once the kernels are chosen
+(`plan_mismatch`, `boundary_flags`), the structured `Buf` fields, the ranking refit
+report and the phase-5 CPU gates. A few parts describe what comes later, and each is
+marked **not in this PR yet**: `AITER_MOE_FORCE`, the outcome counter
+(`aiter.moev2.paths.outcomes`), the cross-checkout runner, the GPU differential's
+shipped-row cases (`--model-table`), and the fail-closed and online-tuning steps of
+resolve (3.6). Read those parts as where the design goes; the rest is what this PR runs.
 
 ---
 
@@ -38,11 +41,13 @@ new kernel:
   as `segments/opus.py` does for `_opus_stage2_fp8_enabled`). There must be one copy.
 - **Shipped tuned rows are read by both sides.** The shipped tables
   (`aiter/configs/tuned_fmoe.csv`, `aiter/configs/model_configs/*tuned_fmoe*.csv`,
-  `tuned_fhmoe.csv`) are legacy's, and v2 reads the same files (`dispatch/tuned.py`).
-  You cannot ship a row only to v2. **Not in this PR yet (phase 5):** v2 reads a
-  converted copy under `aiter/configs/moev2/`, which must equal a fresh conversion
-  (`tests/moe_dispatch/convert_tables.py --check`; v2 raises at runtime on a stale
-  copy). No CI workflow regenerates it: run `convert_tables.py --update` yourself.
+  `tuned_fhmoe.csv`) are legacy's, and v2 reads a converted copy of them under
+  `aiter/configs/moev2/`, which must equal a fresh conversion
+  (`tests/moe_dispatch/convert_tables.py --check`; on a stale copy the legacy code
+  takes back the calls v2 would serve, with a warning naming the files, or the call
+  raises while `AITER_MOEV2_TUNED_TABLE` is set). No CI
+  workflow regenerates it: run `convert_tables.py --update` yourself. You
+  cannot ship a row only to v2.
 - **A row naming a family legacy does not know is a bug for default users.** Legacy
   classifies kernel names with its own `startswith` checks. An unknown stage-1 name goes
   to its ASM branch (`asm_stage1`). An unknown stage-2 name goes to
@@ -54,9 +59,9 @@ new kernel:
     `get_2stage_cfgs` in `aiter/fused_moe.py`, calling the shared wrapper), ship the
     rows, and keep both sides equal. The CPU and GPU differentials fail when they
     diverge.
-  - **New family, v2 only:** ship no row naming it. **Not in this PR yet (phase 5):**
-    users opt in with the path switch plus their own v2 tuned table, written by the v2
-    tuner; until then such a segment is reached only by its tests:
+  - **New family, v2 only:** ship no row naming it. Users opt in with the path switch
+    plus their own v2 tuned table, written by the v2 tuner; otherwise such a segment is
+    reached only by its tests:
 
     ```bash
     AITER_MOEV2=a16w16 \
@@ -121,20 +126,18 @@ example `a16w16`: bf16/fp16, unquantized) and lists the segments it may combine
    `Cap`s accept the problem and whose boundaries match (`feasible_plans`);
 2. if a tuned table has a row for the key, runs it. A shipped row (the converted legacy
    tables) runs the structure whose segments own its kernel names (`owns`, `check_row`,
-   `row_params`), falling back to a smaller token tier as legacy does. **Not in this PR
-   yet (phase 5):** a row of a v2 plan file (the tuner's output, section 7) names its
-   structure and each segment's candidate; it matches its exact key only, is built by
-   `resolver.build`, and is refused unless each candidate is in that segment's
-   `param_space(p)`;
+   `row_params`), falling back to a smaller token tier as legacy does. A row of a v2
+   plan file (the tuner's output, section 7) names its structure and each segment's
+   candidate; it matches its exact key only, is built by `resolver.build`, and is
+   refused unless each candidate is in that segment's `param_space(p)`;
 3. otherwise consults the default ranking (`aiter/moev2/dispatch/ranking_table.py`) and
-   runs the first feasible structure it lists, at legacy's default block size,
-   split-K and non-temporal loads, with the kernels the stage 1's `default_kernels`
-   names where its family's default branch names them (phase 5: at each segment's
-   `default_params`).
+   runs the first feasible structure it lists, each segment at its `default_params`:
+   the kernels legacy's default branch names, at its default block size, split-K and
+   non-temporal loads.
 
-**Not in this PR yet (phase 5):** the tuner (`python -m aiter.moev2.tuning`) enumerates
-the same structures and, per segment, the candidates of `param_space(p)`, and measures
-them end to end. A new segment with a `param_space` is tuned with no tuner change.
+The tuner (`python -m aiter.moev2.tuning`, section 7) enumerates the same structures
+and, per segment, the candidates of `param_space(p)`, and measures them end to end. A
+new segment with a `param_space` is tuned with no tuner change.
 
 To see all of this, set `AITER_MOE_EXPLAIN=1`: for each new problem (resolutions are
 cached, so a repeated problem logs once), the log lists the problem, the feasible
@@ -279,9 +282,8 @@ def resolve(p):
 ```
 
 `NoImplementation`, `NotTuned`, `ranking.requires_tuned` and `online` do not exist yet
-(3.9 says what happens instead today). Nor, in this PR, do the debug override
-`AITER_MOE_FORCE` (b), the tuner's plans (c), `build` and the second boundary check (f):
-they come with phase 5.
+(3.9 says what happens instead today). Nor, in this PR, does the debug override
+`AITER_MOE_FORCE` (b).
 
 #### a. Feasible structures
 
@@ -299,8 +301,7 @@ and why each other segment cannot:
    as a side output), not from the segment just before. A segment that fits the chain
    but sits in no plan because of a boundary is reported with the first mismatch.
 3. No kernel is chosen yet, so a format that depends on the kernel reads as "any" here.
-   **Not in this PR yet (phase 5):** step f checks the boundaries again once the kernels
-   are chosen.
+   Step f checks the boundaries again once the kernels are chosen.
 
 There are few segments per span, so there are dozens of structures at most. For a bf16
 call on gfx942:
@@ -322,7 +323,7 @@ fails. `S2` is feasible but never picked by the ranking: whole-graph structures 
 Two variables, both read in `dispatch/overrides.py`, change the choice for every call.
 They are for debugging and comparisons, not for deployment:
 
-- **`AITER_MOE_FORCE`** (not in this PR yet, phase 5) forces a plan, or part of one. It
+- **`AITER_MOE_FORCE`** (not in this PR yet) forces a plan, or part of one. It
   is a comma-separated list. A segment name (`flydsl.gemm2`) requires the structure to
   contain that segment; `<segment>.<param>=<value>` (`ck.gemm1.block_m=32`,
   `ck.gemm1.kernel=<name>`) also fixes one of its params. Values are ints,
@@ -362,37 +363,54 @@ They are for debugging and comparisons, not for deployment:
 Under either, the plan's source is `"override"`. Nothing is specific to a kernel: a new
 segment can be forced as soon as it is in a path, and a backend choice worth forcing is
 a segment of its own, so it has a name. To pin a plan for one key only, use a tuned row
-in your own plan file instead (step c, `AITER_MOEV2_TUNED_TABLE_MODE=override`; phase 5).
-Legacy's
-one-off variables are read only during the migration (section 3.9).
+in your own plan file instead (step c, `AITER_MOEV2_TUNED_TABLE_MODE=override`).
+Legacy's one-off variables are read only during the migration (section 3.9).
 
 #### c. Tuned table
 
 `tuned_table.lookup(problem)` reads one table assembled from:
 
-- **the shipped tables**: legacy's tuned CSVs, the files legacy reads. **Not in this PR
-  yet (phase 5):** they are converted to v2 plan files under `aiter/configs/moev2/`
-  (`convert_tables.py --update`); `sources.csv` there records each source file's sha256,
-  and v2 raises when a converted copy is stale, so the two can never silently disagree;
-- **the user's tables** (not in this PR yet, phase 5): `AITER_MOEV2_TUNED_TABLE` (one or
-  more files, plan files or
+- **the shipped tables**: legacy's tuned CSVs, the files legacy reads, converted to v2
+  plan files under `aiter/configs/moev2/` (`convert_tables.py --update`), one per legacy
+  file; `sources.csv` there records each source file's sha256, and while a converted
+  copy v2 would read is stale (`tuned_table.stale`: a legacy file changed, added or
+  removed) the legacy entry points run the calls on the legacy code, warning once with
+  the files, so the two can never silently disagree (with `AITER_MOEV2_TUNED_TABLE`
+  set, which legacy does not read, the call raises instead); the main and FHMoE tables are
+  checked unless the mode is `replace`, the AITER_FLYDSL_STAGE2_FP8=1 tables only while
+  that is set, the swiglu_limit tables only for a call that reads them;
+- **the swiglu_limit tables**, for a clamped SiLU call (`ranking.clamps_silu`): legacy's
+  rows tuned at one limit (`_tag` `swiglu_limit=<limit>`), one table per limit, read
+  before the main table by `tuned_table.limit_lookup` whatever the user's tables are,
+  as legacy reads them apart; a row whose kernels cannot clamp raises. The MoE tuner
+  writes them under `--swiglu_limit`;
+- **the power tables**, under AITER_SELECT=power: legacy's power tables
+  (`aiter/configs/power_configs/`) converted for this machine to
+  `power_configs/moev2/` (`python -m aiter.moev2.dispatch.power`, which the MoE tuner
+  runs after a `--select power` tune), laid over the shipped tables as legacy lays them:
+  a power row replaces the shipped rows of its shape, and of its `_tag` when the power
+  file has that column (blank, `0` and `0.0` all mean no tag). A missing or stale copy
+  hands the calls back to legacy, as a stale shipped copy does;
+- **the user's tables**: `AITER_MOEV2_TUNED_TABLE` (one or more files, plan files or
   legacy CSVs) with the required `AITER_MOEV2_TUNED_TABLE_MODE`: `replace` (the shipped
-  tables are not read), `override` (the user's first; the shipped tables for a key the
-  user's miss, fallbacks included) or `extend` (one table; a key in both raises).
+  tables are not read), `override` (one table in which the user's row of a key wins:
+  each step of the lookup, exact key, then the activation-agnostic row, then smaller
+  token tiers, asks the user's tables first, so a shipped exact row still beats a user's
+  fallback) or `extend` (one table; a key in both raises).
 
 The key columns are `cu_num`, `token` (the bucket), `model_dim`, `inter_dim`, `expert`,
 `topk`, `act_type`, `dtype`, `q_dtype_a`, `q_dtype_w`, `q_type`, `use_g1u1` and
 `doweight_stage1`; a dedicated table (FHMoE) adds `shared_expert_id`, `hidden_pad`,
-`intermediate_pad` and `gate_mode`, and (phase 5) a TP row tuned with its collective
+`intermediate_pad` and `gate_mode`, and a TP row tuned with its collective
 adds `tp`, `comm`, `add_shared` and `gpu_model`. A key has two kinds of row, tried in
 this order:
 
-1. **The tuner's plans** (not in this PR yet, phase 5; section 7): a structure (segment
-   names) and each tunable segment's candidate (`kernel`, `block_m`, `ksplit`, `nt`,
-   `xbf16`, `flat`). They match the exact key only. `resolver.build` uses one when the
-   structure is feasible for this problem and each candidate is in its segment's
-   `param_space(p)`; otherwise it logs `[fused_moe] moev2 tuned plan <structure> for
-   <key> not used: <reason>` and tries the next.
+1. **The tuner's plans** (section 7): a structure (segment names) and each tunable
+   segment's candidate (`kernel`, `block_m`, `ksplit`, `nt`, `xbf16`, `flat`). They
+   match the exact key only. `resolver.build` uses one when the structure is feasible
+   for this problem and each candidate is in its segment's `param_space(p)`; otherwise
+   it logs `[fused_moe] moev2 tuned plan <structure> for <key> not used: <reason>` and
+   tries the next.
 2. **A legacy-format row** (`kernelName1`, `kernelName2`, `block_m`, `ksplit`,
    `run_1stage`, `nt`, `xbf16`, `flat`), with legacy's fallbacks: the exact key, then
    the activation-agnostic row (rows of other families than CK 2-stage and MXFP4), then,
@@ -458,11 +476,9 @@ and checks in `dispatch/ranking.py`) picks the structure:
 3. **The first feasible structure** of the region's `prefer` list, which is the only
    ordered list. The last structure of every list is feasible for every problem of the
    class, so a new shape outside the tested grid cannot run out of choices.
-4. **The defaults**: legacy's `get_block_size_M`, `get_ksplit` and `use_nt`, and where
-   the family's default branch names kernels, the stage 1's `default_kernels(p)` (both
-   stages' kernels, with `block_m`, `ksplit` and the warning legacy logs). **Not in this
-   PR yet (phase 5):** each segment's `default_params(p)` gives the kernel, `block_m`,
-   `ksplit` and `nt` instead.
+4. **The defaults**: each segment's `default_params(p)`, which gives the kernel,
+   `block_m`, `ksplit` and `nt` that legacy's default branch runs (its
+   `get_block_size_M`, `get_ksplit` and `use_nt`, and the kernels the branch names).
 
 For example, the per-token fp8 entry, a 1:1 translation of legacy's branch:
 
@@ -510,23 +526,22 @@ two objects:
   runners run unchanged, and everything in it is derived from the plan.
 
 `_two_stage_plan` lowers a 2-stage structure and `_one_stage_plan` a 1-stage one; a
-whole-graph structure needs neither (below). **Not in this PR yet (phase 5):** the tuner's
-`resolver.build(p, structure, candidates)` goes through the same functions, so a
-candidate is timed as exactly what dispatch would run.
+whole-graph structure needs neither (below). The tuner's `resolver.build(p, structure,
+candidates)` goes through the same functions, so a candidate is timed as exactly what
+dispatch would run.
 
 **The inputs.** Five plan-level values: `kernelName1`, `kernelName2`, `block_m`,
 `ksplit` and `nt` (plus `xbf16` and `flat` for a 1-stage plan). They come from:
 
 - **a tuned row** (step c): its columns, read as legacy reads them (`_row_values`: a
   blank `nt` is False, a missing `xbf16` column is read from `blockscaleBf16` in the
-  name). (Phase 5: a tuner row, a structure plus a candidate per tunable segment, is
-  first turned into those columns by `candidate_row`, which refuses candidates that
-  disagree on a shared column such as `block_m`.)
-- **the defaults** (step e): legacy's heuristics, and the stage 1's `default_kernels`
-  where it names kernels; its `options` are extra stage 1 parameters, passed through
-  unchanged. (Phase 5: each segment's `default_params(p)`. The stage 1's holds the
-  plan's `kernel`, `block_m`, `ksplit` and `nt`, the stage 2's its `kernel`, and a ranked
-  structure with a segment that has no `default_params` is an error.)
+  name). A tuner row, a structure plus a candidate per tunable segment, is first turned
+  into those columns by `candidate_row`, which refuses candidates that disagree on a
+  shared column such as `block_m`.
+- **the defaults** (step e): each segment's `default_params(p)`. The stage 1's holds the
+  plan's `kernel`, `block_m`, `ksplit` and `nt`, and its other keys are extra stage 1
+  parameters (`options`), passed through unchanged; the stage 2's holds its `kernel`. A
+  ranked structure with a segment that has no `default_params` is an error.
 
 **The steps** (`_two_stage_plan`):
 
@@ -546,15 +561,14 @@ candidate is timed as exactly what dispatch would run.
    `MOEMetadata` fields that follow the caller's inputs or the chosen kernel:
    `has_bias`, `stage2_has_bias`, `prequant`. A segment whose kernel fixes the tile
    returns `block_m` (and `ksplit`), which replace the plan's: an MXMOE stage 1 reads
-   `BM` from its kernel name, and a CK-Tile stage 1 takes its branch's. In this PR a
-   segment also returns `fuse_quant`, `skip_inter_quant` and `output_aux` where its
-   kernel sets them. **Not in this PR yet (phase 5):** those come from the boundaries
-   (item 6), and the resolver asserts that no segment returns them.
+   `BM` from its kernel name, and a CK-Tile stage 1 takes its branch's. `fuse_quant`,
+   `skip_inter_quant` and `output_aux` come from the boundaries (item 6), and the
+   resolver asserts that no segment returns them.
 4. **The `MoePlan`.** The boundaries are each segment's `produces(p, params)` and
-   `side_outputs(p, params)`, now with the kernels chosen. **Not in this PR yet (phase
-   5):** every `Buf` between two segments is then concrete (its rows, scales and pad
-   fixed), and `MoePlan` refuses a boundary with an open field.
-5. **`plan_mismatch(p, plan)`** (not in this PR yet, phase 5) checks that the chosen
+   `side_outputs(p, params)`, now with the kernels chosen. Every `Buf` between two
+   segments is then concrete (its rows, scales and pad fixed), and `MoePlan` refuses a
+   boundary with an open field.
+5. **`plan_mismatch(p, plan)`** checks that the chosen
    kernels can run together. First, every segment that sets one of its
    `structure_params` (`block_m`, ...) must agree with the plan's value, or, where the
    plan has none, with the first segment setting it. Then the chain is walked again, as
@@ -565,7 +579,7 @@ candidate is timed as exactly what dispatch would run.
    block_m=32, the plan 64` or `<segment> reads <buf>, gets <buf>` (during the
    migration, the call is declined: section 3.9). Only the plan's `block_m` is checked:
    a caller's `block_size_M` replaces it at run time, as in legacy.
-6. **`boundary_flags(plan)`** (not in this PR yet, phase 5) derives the flags that keep
+6. **`boundary_flags(plan)`** derives the flags that keep
    the two stages consistent from the boundaries. A segment never sets them:
    - `output_aux="opus"` when the sort writes rows `aux_sorted`;
    - `skip_inter_quant` when the `inter` buffer has scales `v2` (GEMM2 reads the v2
@@ -640,8 +654,9 @@ two-stage plan runs, in order:
    raises where legacy raises. v2 does the same from the sort's `execute`
    (`run.after_sort`, `LocalDispatch.relookup`), so the logs and errors match.
 3. **Quant A1**: the plan's `quant.a1` quantizes `hidden_states` into the GEMM1 input
-   format (a no-op for bf16, or when the caller passed quantized tokens), with the scale
-   transposed for a stage 1 that sets `transpose_a1_scale`.
+   format (a no-op for bf16, or when the caller passed quantized tokens);
+   `quant.a1_transposed` writes the scales transposed, for the stage 1 that reads
+   tokens with scales `transposed`.
 4. **Stage 1** (`Stage1.execute`): `metadata.stage1(a1, w1, w2, sorted_ids,
    sorted_expert_ids, num_valid_ids, a2, topk, block_m=..., a1_scale=..., w1_scale=...,
    sorted_weights=...)` writes the intermediate `a2`; the routing weights are applied
@@ -699,29 +714,30 @@ above is reached through them:
   call is declined when there is no feasible plan, a tuned row names a family no segment
   of the path owns, a segment `declines_row` (migration parity only), a ranking region
   is `legacy=` (a legacy branch not ported yet), a dedicated table has no exact row, the
-  chosen kernels disagree (phase 5), or the lookup after the sort would raise or be
+  chosen kernels disagree, or the lookup after the sort would raise or be
   declined. The
   explain output ends with `declined: <reason>; the legacy code runs this call`; v2
   logs none of the legacy-format dispatch lines for a declined call, so legacy logs
   them once, as it always did.
-- **What stays on legacy.** `AITER_ONLINE_TUNE=1` calls. In this PR v2 reads the tables
-  legacy reads, legacy's table variables included. **Not in this PR yet (phase 5):** v2
-  stops reading legacy's own table variables (`AITER_CONFIG_FMOE`,
-  `AITER_CONFIG_FHMOE`); a call made while they are set goes back to legacy (warned
-  once), and with `AITER_MOEV2_TUNED_TABLE` set as well, it raises.
-- **Legacy's debug variables.** Next to `AITER_MOE_FORCE` (phase 5), which only v2 reads
-  (the legacy code ignores it, so it has no legacy counterpart to match), v2 reads each
-  of legacy's one-off variables where the matching choice is made, with legacy's
-  meaning, so that the same environment picks the same plan on both sides. Some of them:
-  `AITER_USE_NT=0|1` forces non-temporal loads on or off; `AITER_KSPLIT` sets the
-  default split-K, and `-1` runs tuned rows without split-K; `AITER_FLYDSL_FORCE`
-  (default 1) defaults MXFP4 to FlyDSL for every activation, not only SwiGLU and SiTUv2;
-  `AITER_MOE_SORT_BACKEND=opus|ck` turns off the fused auxiliary sort. They are read in
-  `dispatch/overrides.py`, `segments/defaults.py`, `policy.py`, the segment modules
-  (`sort.py`, `quant.py`, `flydsl.py`, `opus.py`, `grouped_gfx1250.py`) and
-  `migration/fhmoe.py`. When the legacy code goes, each one still wanted becomes an
-  `AITER_MOE_FORCE` list; the rest are dropped.
-- **Counting** (not in this PR yet, phase 5). `aiter.moev2.paths.outcomes()` counts
+- **What stays on legacy.** `AITER_ONLINE_TUNE=1` calls. v2 does not read legacy's own
+  table variables (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`,
+  `AITER_CONFIG_FMOE_STAGE2_FP8`): a call made while one legacy would read for it is set
+  (the FHMoE one for an FHMoE call, the stage-2 FP8 one under AITER_FLYDSL_STAGE2_FP8=1)
+  goes back to legacy (warned once), and with `AITER_MOEV2_TUNED_TABLE` set as well, it
+  raises, whatever `AITER_MOEV2_TUNED_TABLE_MODE` is.
+- **Legacy's debug variables.** Next to `AITER_MOE_FORCE` (not in this PR yet), which
+  only v2 will read (the legacy code ignores it, so it has no legacy counterpart to
+  match), v2 reads each of legacy's one-off variables where the matching choice is made,
+  with legacy's meaning, so that the same environment picks the same plan on both sides.
+  Some of them: `AITER_USE_NT=0|1` forces non-temporal loads on or off; `AITER_KSPLIT`
+  sets the default split-K, and `-1` runs tuned rows without split-K;
+  `AITER_FLYDSL_FORCE` (default 1) defaults MXFP4 to FlyDSL for every activation, not
+  only SwiGLU and SiTUv2; `AITER_MOE_SORT_BACKEND=opus|ck` turns off the fused auxiliary
+  sort. They are read in `dispatch/overrides.py`, `segments/defaults.py`, `policy.py`,
+  the segment modules (`sort.py`, `quant.py`, `flydsl.py`, `opus.py`,
+  `grouped_gfx1250.py`) and `migration/fhmoe.py`. When the legacy code goes, each one
+  still wanted becomes an `AITER_MOE_FORCE` list; the rest are dropped.
+- **Counting** (not in this PR yet). `aiter.moev2.paths.outcomes()` counts
   served, declined and unclaimed calls per path; `AITER_MOEV2_TRACE=<file>` writes one
   JSON line per distinct outcome and call shape.
 - **`aiter.moev2.api.fused_moe`** always runs on v2, whatever `AITER_MOEV2` says: it tries
@@ -816,9 +832,9 @@ TRACE problem: gfx950 M=512(bucket 512) H=6144 I=512 E=192 k=8
   `ck.gemm1` at `G1` and `ck.gemm2` at `G2`, both with `block_m` 64. The row has no `nt`
   value, so `nt` is False. Steps d and e do not run.
 - f. Lowering. No segment sets a field: no bias, and with plain bf16 kernels no
-  `fuse_quant`, `skip_inter_quant` or `output_aux`. (Phase 5: `plan_mismatch` passes,
-  since the two candidates agree on `block_m`, and the boundaries set none of the
-  flags: the sort writes plain rows and the intermediate is plain bf16.) The metadata:
+  `fuse_quant`, `skip_inter_quant` or `output_aux`. `plan_mismatch` passes, since the
+  two candidates agree on `block_m`, and the boundaries set none of the flags: the sort
+  writes plain rows and the intermediate is plain bf16. The metadata:
 
 ```text
 TRACE   -> metadata: block_m=64, ksplit=0, run_1stage=0, has_bias=False, fuse_quant='',
@@ -879,8 +895,8 @@ TRACE call 2: resolver.resolve ran 0 times; out (300, 6144) bfloat16
 **The result.** Against `aiter.moev2.reference.torch_moe` (fp32 on the unshuffled
 weights), the largest absolute error is 0.0039 for an output peak of 0.62. With
 `AITER_MOEV2=off`, the legacy code picks the same two kernels and gives the same
-error. (Phase 5: `aiter.moev2.paths.outcomes()` counts both calls, `{('op', 'a16w16',
-'served'): 2}`.)
+error. (Not in this PR yet: `aiter.moev2.paths.outcomes()` counts both calls,
+`{('op', 'a16w16', 'served'): 2}`.)
 
 ---
 
@@ -895,7 +911,7 @@ Examples: `ck_param_space` reads the CK instance dicts
 So for a new instance:
 
 1. Add it to the family's list (and build it, for compiled families).
-2. **Not in this PR yet (phase 5):** check that both tuners see it:
+2. Check that both tuners see it:
 
    ```bash
    python tests/moe_dispatch/param_space_checks.py --check
@@ -905,7 +921,7 @@ So for a new instance:
    legacy tuner's generators, for the families listed in its `_families()`. Adding the
    instance to the shared list keeps them equal.
 3. Tune the shapes it is meant for (section 7) and ship the rows in the legacy tables as
-   today. (Phase 5: then regenerate v2's copy.)
+   today, then regenerate v2's copy:
 
    ```bash
    python tests/moe_dispatch/convert_tables.py --update
@@ -913,7 +929,7 @@ So for a new instance:
 
 4. Run the CPU gates of section 8.
 
-Every CPU gate (phase 5: except `convert_tables.py`) reads a frozen copy of the tables
+Every CPU gate except `convert_tables.py` reads a frozen copy of the tables
 (`tests/moe_dispatch/golden/inputs/`), so that tuning PRs do not change them. Your new
 rows are invisible to them until the copy is refrozen, in a PR of its own: refresh the
 copy, update the two golden files, then run all the gates of section 8, since the
@@ -922,7 +938,7 @@ coverage and the known declines can change too:
 ```bash
 python tests/moe_dispatch/snapshot.py --refresh-inputs
 python tests/moe_dispatch/snapshot.py --update
-python tests/moe_dispatch/row_params_checks.py --update   # phase 5
+python tests/moe_dispatch/row_params_checks.py --update
 ```
 
 If the instance's name does not follow its family's grammar, `kernel_names.parse` raises
@@ -1081,7 +1097,7 @@ from ..dispatch.ops import Op
 from ..problem import ScaleSpec
 from .base import Params, RowRejection
 from .ck import a16w16_caps
-from .defaults import TUNE_BLOCK_MS, tunable  # phase 5
+from .defaults import TUNE_BLOCK_MS, tunable
 from .stage import Stage2
 
 
@@ -1127,7 +1143,7 @@ class AcmeGemm2(Stage2):  # Stage2.execute launches what `build` returns
     def build(self, p, params):
         return functools.partial(acme_moe_stage2, kernelName=params.kernel)
 
-    # Tuning (phase 5): one Params per candidate.
+    # Tuning: one Params per candidate.
     def param_space(self, p):
         if not (self.accepts(p) and tunable(p)) or p.shape.model_dim % 256:
             return ()
@@ -1149,10 +1165,11 @@ What each part is for:
   segment reads; `reads` what its ops read from before it. `coverage_checks.py`
   reports a segment whose declarations break those rules. The resolver chains segments
   whose formats match. A field of a `Buf` in `reads` left `None` accepts any value.
-  `produces` returns one concrete value per field (a `layout` must be one of `LAYOUTS`
-  in `dispatch/buf.py`; add a new one there, with its meaning). If your kernel fixes a format only once its kernel is chosen,
-  narrow it in `produces(p, params)` from `params` (phase 5: also in
-  `reads_with(p, params)`, as `OpusGemm2` does). If your stage 1 also quantizes its
+  `produces` returns one concrete value per field (`rows` one of its kind's `ROWS`,
+  `scales` one of `SCALES` in `dispatch/buf.py`; add a new one there, with its
+  meaning). If your kernel fixes a format only once its kernel is chosen,
+  narrow it in `produces(p, params)` from `params`, and in `reads_with(p, params)`, as
+  `OpusGemm2` does. If your stage 1 also quantizes its
   output for stage 2, its `covers` ends at `Op.QUANT_INTER` and it produces stage 2's
   input format. Without `per_1x32` (`Stage1.execute`) it must then provide `out_buffer`
   (the buffer it writes) and `split_out` (the values and scales from it), as
@@ -1180,24 +1197,20 @@ What each part is for:
   tuner measures each value as a separate structure. For example the Opus stage 1
   declares `block_m`, which its kernel fixes. A segment that runs at the plan's
   `block_m`, as `CkGemm2` and the Acme sample do, declares nothing.
-- **`param_space`** (not in this PR yet, phase 5): the candidates the tuner may try for
-  `p`. Return `()` for a problem
+- **`param_space`**: the candidates the tuner may try for `p`. Return `()` for a problem
   the segment does not accept, one that is not tuned (`defaults.tunable`), or one whose
   row dispatch would discard. Each `Params` holds `kernel` and the structure values the
   other segments must share (`block_m`, `nt`, `ksplit`). Only the fields a tuned row has
   a column for are allowed: `kernel`, `block_m`, `ksplit`, `nt`, `xbf16` and `flat`
   (`resolver.candidate_row` raises on any other). Encode any other option in the kernel
   name.
-- **`default_kernels`**: for a stage 1 the default ranking lists whose family's default
-  branch names kernels: both stages' kernels, with `block_m`, `ksplit` and the warning
-  legacy logs (None keeps legacy's heuristics). **Not in this PR yet (phase 5):**
-  `default_params`, only for a segment the default ranking lists (`reach = "ranked"`):
-  the parameters it runs at without a tuned row; `None` otherwise.
+- **`default_params`**, only for a segment the default ranking lists (`reach =
+  "ranked"`): the parameters it runs at without a tuned row (for a stage 1 also the
+  warning legacy logs then, `default_warning`); `None` otherwise.
 - **`metadata_fields`**: `MOEMetadata` fields the segment sets
-  (`aiter/moev2/execute/metadata.py`), for example `has_bias`, and in this PR also
-  `fuse_quant`, `skip_inter_quant` and `output_aux` where its kernel sets them. **Not in
-  this PR yet (phase 5):** the resolver derives those three from the boundaries and
-  asserts if a segment sets them.
+  (`aiter/moev2/execute/metadata.py`), for example `has_bias`. The resolver derives
+  `fuse_quant`, `skip_inter_quant` and `output_aux` from the boundaries and asserts if a
+  segment sets them.
 - **Stateful kernels** (symmetric memory, compiled bundles, workspaces) also declare
   `stateful = True` and implement `workspace_bytes`, `prepare`, `health`, `reset`,
   `release` and `abort`. Those run under `MoeEngine`; read `segments/mega_moe_v2.py`.
@@ -1209,7 +1222,8 @@ What each part is for:
   `"tokens"`, `"inter"`), launches, records each launch with
   `hooks.record_kernel("stage1" | "stage2", partial)` and stores what it produces
   (`run.values["out"]` for the last one), its side outputs included. A fused kernel or
-  a kernel of several launches with a new `layout` between them (added to `LAYOUTS`) is
+  a kernel of several launches with new rows or scales between them (added to `ROWS`
+  or `SCALES`) is
   written this way: `mxmoe.gemm1_unsorted` (`segments/mxfp4.py`) sorts and runs GEMM1
   in one launch, covers `(Op.SORT, Op.QUANT_INTER)`, reads only `CALL_INPUT` and hands
   the routing on as a side output for GEMM2.
@@ -1219,8 +1233,8 @@ What each part is for:
   whole-graph implementation picks its own algorithm and launches out of v2's sight
   (one segment from the sort to the reduction), so the plan, the ranking and the tuner
   cannot see its parts. Write a kernel of several launches as a chain of segments,
-  each covering its ops and declaring its boundary `Buf`s (a new layout is a new
-  `LAYOUTS` entry; phase 5: new `rows` or `scales` values), each with its `execute`
+  each covering its ops and declaring its boundary `Buf`s (a new arrangement is a new
+  `ROWS` or `SCALES` value), each with its `execute`
   (above).
 
 ### 6.4 Add it to a path
@@ -1269,9 +1283,9 @@ Then register the path's name where the code and the tests list paths:
   `call = {...}` dict; a missing path is a `KeyError`) and the `owners` list;
 - `tests/moe_dispatch/gpu_suites.py`: `PATHS` (`--path` accepts only these);
 - `tests/moe_dispatch/gpu_differential.py`: `_CASES`, the inputs of the path's format
-  in `_make_call`, and for `--synth-table` the path's quant type in `_ROWS` (phase 5:
-  `--model-table`, with `row_path` and `_row_case`);
-- (phase 5) `tests/moe_dispatch/cross_checkout.py`: `PATHS`;
+  in `_make_call`, and for `--synth-table` the path's quant type in `_ROWS` (not in
+  this PR yet: `--model-table`, with `row_path` and `_row_case`);
+- (not in this PR yet) `tests/moe_dispatch/cross_checkout.py`: `PATHS`;
 - ranking entries for the keys it takes, or `tests/moe_dispatch/known_declines.py`
   entries; otherwise `coverage_checks.py` reports each key legacy runs as a gap.
 
@@ -1283,7 +1297,7 @@ Then register the path's name where the code and the tests list paths:
 | `reach` | Meaning | Checked |
 |---|---|---|
 | `"tuned"` | Only tuned rows run it, as in legacy | It is in no ranking entry, and some shipped row runs it |
-| `"hibernating"` | Nothing ships that runs it; only a user table (`AITER_CONFIG_FMOE`; phase 5: `AITER_MOEV2_TUNED_TABLE`) or a test | It is in no ranking entry, no shipped row runs it, and it has a GPU test in `tests/moe_dispatch/hibernating.py` |
+| `"hibernating"` | Nothing ships that runs it; only a user's v2 tuned table (`AITER_MOEV2_TUNED_TABLE`) or a test | It is in no ranking entry, no shipped row runs it, and it has a GPU test in `tests/moe_dispatch/hibernating.py` |
 | `"ranked"` | Some default-ranking structure lists it | It is in a ranking entry |
 
 A v2-only family with no shipped rows starts as `"hibernating"`. Register its GPU test:
@@ -1304,9 +1318,11 @@ ranking table only translates legacy: rule R10 (in the docstring of `ranking_tab
 requires each entry to port one legacy `get_2stage_cfgs` branch 1:1, and rule R8
 requires every region to be reached by some key of the grid. A region for keys legacy
 does not serve breaks the CPU differential instead: there v2 would plan a key on which
-legacy raises. A provider may propose where a new structure should rank; (phase 5) the
-refit report (`aiter/moev2/tuning/refit_ranking.py`, GPU) measures how good a position is
-against the tuner's best plans.
+legacy raises. A provider may propose where a new structure should rank; the refit
+report (`aiter/moev2/tuning/refit_ranking.py`, GPU;
+`tests/moe_dispatch/ranking_report.py` runs it over a committed key sample) measures how
+far each structure's default plan is from the tuner's best plan, and prints hints for
+the ranking table. It changes nothing.
 
 ### 6.6 Tests
 
@@ -1320,17 +1336,15 @@ against the tuner's best plans.
 - the chain: the plans of `resolver.feasible_plans(p, SEGMENTS)` (it returns
   `(plans, rejected)`) contain your structure for a supported problem, and not for an
   unsupported one;
-- tuned rows (phase 5 for the plan file and `resolver.build`): with a one-row v2 plan
-  file naming your structure and an Acme candidate
+- tuned rows: with a one-row v2 plan file naming your structure and an Acme candidate
   (`AITER_MOEV2_TUNED_TABLE`; `tests/test_moev2_tuning.py` writes such a row with
   `cli._plan_row` and `tuned_plans.COLUMNS`), the call at that exact key resolves to
-  your structure, and a candidate outside
-  `param_space(p)` is refused with its warning. `resolver.build(p, structure,
-  candidates)` builds a plan from chosen candidates directly. Once legacy-format rows
-  name the family (a legacy branch exists), test also that `check_row` refuses what it
-  should and that `row_params` reads the row;
-- `param_space` (phase 5): lists the instances the kernel supports, and nothing for
-  problems it refuses (`tunable`, `accepts`);
+  your structure, and a candidate outside `param_space(p)` is refused with its warning.
+  `resolver.build(p, structure, candidates)` builds a plan from chosen candidates
+  directly. Once legacy-format rows name the family (a legacy branch exists), test also
+  that `check_row` refuses what it should and that `row_params` reads the row;
+- `param_space`: lists the instances the kernel supports, and nothing for problems it
+  refuses (`tunable`, `accepts`);
 - `build`: binds the kernel name.
 
 Make each test fail if you break the line it is about (delete a `Cap` field, return the
@@ -1345,18 +1359,18 @@ the CPU tests, so it must skip when no GPU is visible (`if not
 torch.cuda.is_available(): pytest.skip("needs a GPU")`).
 
 **GPU differential**, when legacy runs the family too: add cases to the path's tuple in
-`tests/moe_dispatch/gpu_differential.py` (`_CASES`), or (phase 5) tuned rows to a
-shipped table, which `--model-table` picks up. It compares, per case, legacy and v2: the
-dispatch log lines (of a call after a warm-up, with the cached dispatch decisions
-cleared), the errors, every kernel launch (function, scalar arguments, tensor dtypes,
-shapes and values; not the output buffers, nor the values of a split-K stage 1's output,
-made from partials it accumulates with atomics, and of stage 2's activation and scale
-made from it) and the outputs:
+`tests/moe_dispatch/gpu_differential.py` (`_CASES`), or (not in this PR yet) tuned rows
+to a shipped table, which `--model-table` picks up. It compares, per case, legacy and
+v2: the dispatch log lines (of a call after a warm-up, with the cached dispatch
+decisions cleared), the errors, every kernel launch (function, scalar arguments, tensor
+dtypes, shapes and values; not the output buffers, nor the values of a split-K stage 1's
+output, made from partials it accumulates with atomics, and of stage 2's activation and
+scale made from it) and the outputs:
 
 ```bash
 python tests/moe_dispatch/gpu_differential.py --path a16w16
 python tests/moe_dispatch/gpu_differential.py --path a16w16 --synth-table
-python tests/moe_dispatch/gpu_differential.py --path a16w16 --model-table all   # phase 5
+python tests/moe_dispatch/gpu_differential.py --path a16w16 --model-table all   # not in this PR yet
 ```
 
 Each case ends `ok`, `FAIL`, `KNOWN` (v2 declines it as `known_declines.py` lists it) or
@@ -1374,10 +1388,10 @@ legacy alone). A `FAIL` stands; rerunning it only helps to diagnose it.
 
 ### 6.7 The kernel-name map
 
-**Not in this PR yet (phase 5):** `aiter/moev2/kernel_name_map.csv` lists every legacy
-kernel-name pattern with its v2 segment, v2 name, parameters and status. No code reads
-it, but reviewers do. A v2-only family has no legacy name and needs no row. When you add
-the legacy branch, add a row for the family:
+`aiter/moev2/kernel_name_map.csv` lists every legacy kernel-name pattern with its v2
+segment, v2 name, parameters and status. No code reads it, but reviewers do. A v2-only
+family has no legacy name and needs no row. When you add the legacy branch, add a row
+for the family:
 
 ```text
 acme_moe2_*,2,,acme.gemm2,(same),block_m=the row's,mapped: an Acme bf16 stage 2 instance
@@ -1387,9 +1401,8 @@ acme_moe2_*,2,,acme.gemm2,(same),block_m=the row's,mapped: an Acme bf16 stage 2 
 
 ## 7. Tune it
 
-In this PR, tune with the legacy tuner and ship the rows in the legacy tables (v2 reads
-them). **Not in this PR yet (phase 5):** the rest of this section, the v2 tuner and its
-plan files. The v2 tuner needs no change for a new segment: it reads `param_space`.
+The v2 tuner writes v2 plan files, which v2 dispatch reads through
+`AITER_MOEV2_TUNED_TABLE`. It needs no change for a new segment: it reads `param_space`.
 
 ```bash
 python -m aiter.moev2.tuning my_keys.csv -o my_plans.csv --paths a16w16 --devices 0,1,2,3
@@ -1402,6 +1415,9 @@ python -m aiter.moev2.tuning my_keys.csv -o my_plans.csv --paths a16w16 --device
   (segment names) and each tunable segment's candidate. `<output>.log.csv` holds every
   structure measured, its time, and why the others failed.
 - Use the plan file directly with `AITER_MOEV2_TUNED_TABLE` (section 1).
+- `--comm-fused` (with `--tp`, default 8, and optionally `--comm`) tunes each key's TP
+  call with its collective (path `comm_fused`) on a group of `--tp` devices, into TP rows
+  of the same plan file.
 - The legacy `TUNE_ONLY` filter keeps working; a new family's segments are left out of
   it unless you add them to `TUNE_ONLY_SEGMENTS` in `aiter/moev2/tuning/candidates.py`.
 
@@ -1422,16 +1438,17 @@ generator to compare with, and the check does not cover it.
 ## 8. Checks before you send the PR
 
 CPU, no GPU needed: the unit tests and the gates (each must pass; outputs of the gates
-must not change for keys your change does not mean to touch). In this PR the gates are
-`differential`, `coverage_checks`, `key_checks`, `ranking_checks` and `snapshot`;
-`build_checks`, `param_space_checks`, `row_params_checks` and `convert_tables` come with
-phase 5. The gates hide the GPUs themselves. pytest runs the GPU tests too when a GPU is
+must not change for keys your change does not mean to touch). The gates are
+`differential`, `coverage_checks`, `key_checks`, `ranking_checks`, `snapshot`,
+`build_checks`, `param_space_checks`, `row_params_checks` and `convert_tables`. The
+gates hide the GPUs themselves. pytest runs the GPU tests too when a GPU is
 visible; an empty `HIP_VISIBLE_DEVICES` hides them, so that only the CPU tests run and
 the GPU tests skip:
 
 ```bash
 HIP_VISIBLE_DEVICES= python -m pytest -q tests/test_moev2_*.py
-for gate in differential coverage_checks key_checks ranking_checks snapshot; do
+for gate in differential coverage_checks key_checks ranking_checks snapshot \
+    build_checks param_space_checks row_params_checks convert_tables; do
     python tests/moe_dispatch/$gate.py --check || echo "FAILED: $gate"
 done
 black aiter/moev2 tests/moe_dispatch tests/test_moev2_*.py
@@ -1446,18 +1463,18 @@ What each gate guards:
 | `snapshot.py` | legacy's dispatch decisions changed |
 | `coverage_checks.py` | a key legacy runs has no v2 plan (unless in `known_declines.py`), a segment's `reach` is wrong, or its boundaries break the op chain's dependencies (`coverage.boundary_errors`) |
 | `key_checks.py` | a key's problem does not round-trip to the legacy key, or v2's tuned-table lookup gives other cells than legacy's |
-| `ranking_checks.py` | the ranking table breaks a rule (phase 5: or `default_plan` of the pick differs from `resolve`) |
-| `build_checks.py` (phase 5) | building a shipped row's chosen candidates (`resolver.build`) differs from what `resolve` runs for the row |
-| `convert_tables.py` (phase 5) | the converted tables under `aiter/configs/moev2/` differ from a fresh conversion of the legacy tables |
-| `param_space_checks.py` (phase 5) | v2's candidates differ from the legacy tuner's (beyond the known differences) |
-| `row_params_checks.py` (phase 5) | the counts of shipped rows whose choice is not one of the segment's candidates differ, in either direction, from `golden/row_params.json` |
+| `ranking_checks.py` | the ranking table breaks a rule, or `default_plan` of the pick differs from `resolve` |
+| `build_checks.py` | building a shipped row's chosen candidates (`resolver.build`) differs from what `resolve` runs for the row |
+| `convert_tables.py` | the converted tables under `aiter/configs/moev2/` differ from a fresh conversion of the legacy tables |
+| `param_space_checks.py` | v2's candidates differ from the legacy tuner's (beyond the known differences) |
+| `row_params_checks.py` | the counts of shipped rows whose choice is not one of the segment's candidates differ, in either direction, from `golden/row_params.json` |
 
 GPU, on each arch the path claims:
 
 ```bash
 python tests/moe_dispatch/gpu_differential.py --path <path>             # built-in cases
 python tests/moe_dispatch/gpu_differential.py --path <path> --synth-table   # gfx942 CK rows
-python tests/moe_dispatch/gpu_differential.py --path <path> --model-table all   # phase 5
+python tests/moe_dispatch/gpu_differential.py --path <path> --model-table all   # not in this PR yet
 python tests/moe_dispatch/gpu_suites.py --path <path> --compare --log-dir /tmp/suites
 ```
 
@@ -1472,8 +1489,9 @@ and fails where v2 fails and legacy passes.
   rejected segment with its reason (the first `Cap` field that rejects, or the boundary
   that does not match: `reads <buf>, gets <buf>`, or `reads <buf>, which no earlier
   segment produces`), and the choice.
-- **Trying another plan** (phase 5): `AITER_MOE_FORCE` forces segments and params for
-  every call (section 3.6b); a row in your own plan file pins the plan for one key.
+- **Trying another plan**: a row in your own plan file pins the plan for one key
+  (`AITER_MOEV2_TUNED_TABLE_MODE=override`). (Not in this PR yet: `AITER_MOE_FORCE`
+  forces segments and params for every call, section 3.6b.)
 - **"<segment> wrote [...]; its plan hands on [...]"** (under
   `AITER_MOEV2_CALL_CACHE=check`): the segment's `execute` stored other `run.values`
   kinds than its `produces` and `side_outputs` declare.
@@ -1482,18 +1500,18 @@ and fails where v2 fails and legacy passes.
   before it produces.
 - **A shipped tuned row does not run**: `coverage_checks.py --check -v` lists each
   shipped row (of the frozen copy, section 4) that does not run, with why: discarded by
-  a `check_row`, or declined. For a row of your own plan file (phase 5), the warning
+  a `check_row`, or declined. For a row of your own plan file, the warning
   "moev2 tuned plan ... not used" gives the reason (logged with or without
   `AITER_MOE_EXPLAIN`).
-- **"metadata_fields sets [...], which boundaries set"** (phase 5): your segment sets
+- **"metadata_fields sets [...], which boundaries set"**: your segment sets
   `fuse_quant`, `skip_inter_quant` or `output_aux`; derive them from `reads`/`produces`
   instead.
-- **The resolver says the chosen kernels disagree** (`plan_mismatch`, phase 5): two
+- **The resolver says the chosen kernels disagree** (`plan_mismatch`): two
   segments disagree on a `structure_params` value, such as `block_m`, or a `Buf` a
   segment reads with its chosen kernel (`reads_with`) does not match what the segment
   before it produces.
 - **v2 declined the call** (it ran on legacy): `AITER_MOE_EXPLAIN=1` gives the
-  reason. (Phase 5: `aiter.moev2.paths.outcomes()` counts
+  reason. (Not in this PR yet: `aiter.moev2.paths.outcomes()` counts
   served / declined / unclaimed calls per path, and `AITER_MOEV2_TRACE=<file>` writes one
   JSON line per distinct outcome and call shape, from every process.)
 
@@ -1510,11 +1528,11 @@ and fails where v2 fails and legacy passes.
       `produces`, `build`; `side_outputs`, `check_row`, `fits_row`, `row_params`,
       `param_space` as needed; `Cap.facts` only with a fallback structure;
       `structure_params` if it fixes `block_m` or another boundary value;
-      `default_kernels` only if ranked and its default branch names kernels.
+      `default_params` only if ranked.
 - [ ] Added to the path's `SEGMENTS` (or a new path with `claims` / `takes` / `ARCHS`).
 - [ ] `reach` holds: `hibernating.py` entry for a hibernating segment.
 - [ ] Dispatch unchanged for keys legacy serves (the CPU differential clean).
-- [ ] `kernel_name_map.csv` row (phase 5).
+- [ ] `kernel_name_map.csv` row, once a legacy branch names the family.
 - [ ] CPU unit tests that fail when the code they cover is broken; GPU test against the
       torch reference; GPU differential cases where legacy runs it too.
 - [ ] CPU suite, the gates (section 8), black and ruff; GPU differential and suites on

@@ -14,7 +14,6 @@ aiter/moev2/README.md.
 
 import functools
 import os
-from dataclasses import replace
 
 import torch
 
@@ -28,14 +27,13 @@ from aiter import (
 )
 from aiter import get_hip_quant as get_quant
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname
 
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
-from .base import Cap, Segment
+from ..problem import scale_spec
+from .base import Cap, Params, Segment
 from .flydsl import _flydsl_stage1_wrapper
 from .mxmoe import _mxfp4_a4w4_stage1_fw
-from .sort import AUX_SORT_OPUS
 
 _FEATURES = frozenset(
     {
@@ -57,26 +55,23 @@ class QuantA1(Segment):
     name = "quant.a1"
     covers = (Op.QUANT_A1, Op.QUANT_A1)
     capabilities = (Cap(features=_FEATURES, pads=True, extras=_EXTRAS, shared=True),)
+    scales = "plain"
 
     def reads(self, p):
         return (CALL_INPUT,)
 
     def produces(self, p, params):
-        return Buf("tokens", p.act_in)
+        return Buf("tokens", p.act_in, scales=self.scales)
 
-    def run(
-        self,
-        quant_type,
-        hidden_states,
-        a1_scale,
-        q_dtype_a,
-        num_local_tokens,
-        transpose_scale=False,
-    ):
-        """`(a1, a1_scale)`: quantize unless the activations already are `q_dtype_a`."""
+    def default_params(self, p):
+        return Params() if self.reach == "ranked" else None
+
+    def run(self, quant_type, hidden_states, a1_scale, q_dtype_a, num_local_tokens):
+        """`(a1, a1_scale)`: quantize unless the activations already are `q_dtype_a`
+        (then they and their scales pass unchanged, whatever `scales` says)."""
         if hidden_states.dtype != q_dtype_a:
             quant_func = get_quant(quant_type)
-            if transpose_scale:
+            if self.scales == "transposed":
                 quant_func = functools.partial(quant_func, transpose_scale=True)
             return quant_func(
                 hidden_states,
@@ -92,31 +87,17 @@ class QuantA1(Segment):
     def execute(self, run, params):
         c = run.c
         if c.quant_type != QuantType.per_1x32:
-            gemm1 = run.plan.covering(Op.GEMM1).segment
             run.values["tokens"] = self.run(
                 c.quant_type,
                 c["hidden_states"],
                 c["a1_scale"],
                 run.q_dtype_a,
                 c["num_local_tokens"],
-                transpose_scale=getattr(gemm1, "transpose_a1_scale", False),
             )
             return
-        metadata = run.metadata
-        if (
-            run.stage1_func is _mxfp4_a4w4_stage1_fw
-            and metadata.output_aux == AUX_SORT_OPUS
-            # block_m 16 is the only inline-quant a4w4 GEMM1: it reads raw bf16.
-            and int(metadata.block_m) != 16
-            and _parse_mxfp4_g1_kname(metadata.stage1.keywords["kernelName1"])[
-                "a_dtype"
-            ]
-            == "fp4"
-        ):
-            run.metadata = metadata = replace(metadata, prequant=True)
         routing = run.values["sorted"]
         run.values["tokens"] = quant_a1_mxfp4(
-            metadata,
+            run.metadata,
             c["hidden_states"],
             c["a1_scale"],
             run.q_dtype_a,
@@ -133,6 +114,26 @@ class QuantA1(Segment):
             c["num_local_tokens"],
             routing.weights,
             c.global_E,
+        )
+
+
+class QuantA1Transposed(QuantA1):
+    """`quant.a1` writing the 1x128 scales transposed, for `asm.stage1_1x128`."""
+
+    name = "quant.a1_transposed"
+    reach = "hibernating"
+    scales = "transposed"
+
+    @property
+    def capabilities(self):
+        return (
+            Cap(
+                act_in=frozenset({scale_spec(QuantType.per_1x128, dtypes.fp8)}),
+                features=_FEATURES,
+                pads=True,
+                extras=_EXTRAS,
+                shared=True,
+            ),
         )
 
 
@@ -172,10 +173,11 @@ def quant_a1_mxfp4(
     routing_num_experts,
 ):
     """`(a1, a1_scale)` for `per_1x32`: the legacy `fused_moe_2stages` branches, which
-    quantize into (or sort the scales of) the sorted layout of the stage 1 kernel."""
+    quantize into (or sort the scales of) the sorted layout of the stage 1 kernel. Only
+    for a stage 1 that reads quantized activations (legacy `prequant` after its MXMOE
+    override): one that quantizes them itself covers `QUANT_A1`, so no `quant.a1` runs.
+    """
     token_num = hidden_states.shape[0]
-    if not metadata.prequant:
-        return hidden_states, None
     if (
         dtype in [dtypes.bf16, dtypes.fp16]
         and w1_dtype == dtypes.fp4x2
@@ -325,12 +327,15 @@ class QuantInter(Segment):
         # Any unquantized intermediate: `asm.stage1` writes bf16 even for fp16 outputs.
         return (
             Buf("inter", None),
-            Buf("sorted", None, layout=None),
-            Buf("tokens", None, layout=None),
+            Buf("sorted", None, rows=None),
+            Buf("tokens", None, rows=None),
         )
 
     def produces(self, p, params):
         return Buf("inter", p.act_in)
+
+    def default_params(self, p):
+        return Params()
 
     def run(
         self,

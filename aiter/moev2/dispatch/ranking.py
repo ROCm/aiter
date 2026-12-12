@@ -29,6 +29,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
 from ..problem import FrozenMap
 from ..segments.base import Segment
@@ -183,6 +184,16 @@ def _mxmoe_fallback(p) -> bool:
     )
 
 
+def clamps_silu(p) -> bool:
+    """Legacy `clamp_silu_limit`: a SiLU call of a quant type whose CK stage 1 clamps at
+    a runtime limit, with a clamping limit. Legacy runs it 2-stage without split-K."""
+    return bool(
+        p.quant_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
+        and p.activation.activation == ActivationType.Silu
+        and normalize_swiglu_limit(p.activation.swiglu_limit)
+    )
+
+
 def _padded(p) -> bool:
     """The hidden or intermediate dimension carries padding."""
     return bool(p.layout.hidden_pad or p.layout.intermediate_pad)
@@ -199,6 +210,7 @@ PREDICATES = {
     "cktile_interleaved_swiglu": cktile_interleaved_swiglu,
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
+    "clamps_silu": clamps_silu,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}

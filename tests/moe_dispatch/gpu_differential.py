@@ -40,15 +40,21 @@ cannot be validated there.
 
 Shipped tables have per-tensor rows for gfx942 only (and bf16 rows for gfx942 and a few
 gfx950 shapes). `--synth-table` adds the path's gfx942 CK rows, copied to the running
-arch, to the arch's own rows in a temporary AITER_CONFIG_FMOE, so the tuned CK branch
-runs on a gfx950 too. ASM and FlyDSL rows are not copied: their gfx942 configs give
-garbage on gfx950 (legacy and v2 alike). For a8w8_blockscale, whose shipped ASM stage-1
-rows are gfx942 only, the arch's own CK rows are also added with stage 1 swapped for the
-arch's ASM kernel of the same tile M (when it ships one), so that branch runs too, but
-not on gfx950, where legacy's ASM 1x128 stage 1 does not repeat itself (todo 5.128); for
-a8w8_pt, the gfx942 int8 rows whose ASM kernel the arch ships are copied as well. Copied
-rows the path does not claim (a format it does not take yet, e.g. per-token Swiglu
-before step 5.1l) are dropped, and listed, before the cases are counted.
+arch, to the arch's own rows in a temporary table, which legacy reads instead of the
+default table (`arch_sim.use_legacy_tables`) and v2 instead of its shipped tables (with
+the FHMoE table, `AITER_MOEV2_TUNED_TABLE` mode replace), so the tuned CK branch runs
+on a gfx950 too. ASM and FlyDSL rows are not copied: their gfx942 configs give garbage on
+gfx950 (legacy and v2 alike). For a8w8_blockscale, whose shipped ASM stage-1 rows are
+gfx942 only, the arch's own CK rows are also added with stage 1 swapped for the arch's
+ASM kernel of the same tile M (when it ships one), so that branch runs too, but not on
+gfx950, where legacy's ASM 1x128 stage 1 does not repeat itself (todo 5.128); for
+a8w8_pt, the gfx942 int8 rows whose ASM kernel the arch ships are copied as well; for
+a8w8_ptok, 1-stage rows are added for the formats only a tuned row runs on the arch
+(`asm.FMOE_1STAGE_TUNED_KEYS`); for the per-1x32 paths but a16w4 and a16wi4, the arch's
+own rows with a token-major FlyDSL stage 1 and a token-major FlyDSL, Opus or CK stage 2
+are copied with `doweight_stage1` (no shipped row has it). Copied rows the path does not
+claim (a format it does not take yet, e.g. per-token Swiglu before step 5.1l) are
+dropped, and listed, before the cases are counted.
 
 A case that does not fit in the free GPU memory is reported as skipped and fails the run
 (it was not compared).
@@ -91,6 +97,7 @@ _SWIGLU_0 = {"variant": "swiglu_limit_0"}
 # Gate-only Relu2, which the path does not run (#9185: legacy runs the fp8 calls with
 # `ck_moe_stage1` on gfx950 and raises for int8 or on another arch).
 _RELU2_LEGACY = {"g1u0": True, "legacy": "activation"}
+_SWIGLU_GELUTANH = ("Swiglu", "GeluTanh")
 _A8W8_PT_DEFAULT = (
     *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False) for m in (1, 16, 64, 256, 1024, 4096)),
     *((m, 4096, 384, 128, 8, "Gelu", False, "bf16", False) for m in (1, 32, 512)),
@@ -114,6 +121,10 @@ _A8W8_PT_DEFAULT = (
     *((m, 2048, 256, 64, 6, "Silu", False, "fp16", False, "i8") for m in (5, 200)),
     *((m, 7168, 256, 64, 8, "Silu", False, "bf16", True, "i8") for m in (512,)),
     *((m, 6144, 4096, 8, 2, "Silu", False, "bf16", False, "i8") for m in (512,)),
+    # Swiglu and GeluTanh: CK stage 1 (ASM for int8), the CK module of the activation.
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 1024)),
+    *((m, 2048, 256, 64, 6, "Swiglu", True, "fp16", False) for m in (200,)),
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False, "i8") for a in _SWIGLU_GELUTANH for m in (16, 512)),
     # NemotronH-120B-A12B-FP8's shape, fewer experts.
     *((m, 1024, 2688, 64, 22, "Relu2", False, "bf16", False, "fp8", _RELU2_LEGACY)
       for m in (1, 64, 512)),
@@ -137,6 +148,9 @@ _A16W16_DEFAULT = (
     # Shapes with shipped gfx950 cu256 rows (tuned CK there, default elsewhere).
     *((m, 6144, 512, 192, 8, "Silu", False, "bf16", False) for m in (1, 512, 2048)),
     *((m, 4096, 384, 128, 8, "Silu", False, "bf16", False) for m in (64, 1024)),
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 1024)),
+    *((m, 2048, 256, 64, 6, a, False, "fp16", False) for a in _SWIGLU_GELUTANH for m in (5, 200)),
+    *((m, 7168, 256, 64, 8, "Swiglu", True, "bf16", True) for m in (16,)),
 )  # fmt: skip
 
 # Variants that do not depend on the quant format (no static per-tensor scales).
@@ -190,6 +204,14 @@ _A8W8_PTOK_DEFAULT = (
     *((16, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"variant": v})
       for v in _GENERIC_VARIANTS),
     (300, 4096, 512, 64, 4, "Gelu", True, "bf16", False, "fp8", _SWIGLU_0),
+    # Swiglu and GeluTanh: no 1-stage kernel, so CK stage 1 (ASM for int8) at every
+    # token count; and the shape of the gfx942 cu80 MiniMax-M3 rows.
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 512)),
+    *((m, 6144, 384, 128, 4, "Swiglu", False, "bf16", False) for m in (16, 256)),
+    *((m, 4096, 512, 64, 4, "Swiglu", True, "bf16", False) for m in (8, 300)),
+    *((m, 7168, 256, 64, 8, "GeluTanh", False, "bf16", True) for m in (16,)),
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False, "i8") for a in _SWIGLU_GELUTANH for m in (16, 64)),
+    *((m, 4096, 384, 128, 8, a, False, "bf16", False, "i4") for a in _SWIGLU_GELUTANH for m in (8, 512)),
 )  # fmt: skip
 
 # gfx950's default 1-stage ASM region is `token > 32` (bf16 output, no doweight_stage1,
@@ -241,6 +263,11 @@ _A8W8_BLOCKSCALE_DEFAULT = (
     # the FLAT kernels ignore (todo 5.25).
     *((m, 4096, 1024, 288, 8, "Silu", False, "bf16", False) for m in (4,)),
     *((m, 2048, 512, 512, 10, "Silu", False, "bf16", False) for m in (1,)),
+    # Swiglu and GeluTanh: no 1-stage kernel; the Swiglu module fails to build. At 1
+    # token CK split-K (ksplit 14), whose post-activation takes neither (both raise);
+    # at 16 the tiles fill the CUs (ksplit 0).
+    *((m, 7168, 256, 256, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 16, 512)),
+    *((m, 4096, 384, 128, 8, "Swiglu", True, "bf16", False) for m in (64,)),
 )  # fmt: skip
 
 # gfx950: shapes of each shipped cu256 row family, untuned shapes (the FlyDSL heuristic on
@@ -375,6 +402,8 @@ _A16WI4 = (
     *((m, 2048, 768, 128, 8, "Silu", False, "fp16", False, "wi4") for m in (40,)),
     *((m, 2048, 768, 128, 8, "Silu", False, "bf16", True, "wi4") for m in (64,)),
     *((m, 2048, 768, 128, 8, "Silu", False, "bf16", False, "wi4", _BIAS) for m in (64,)),
+    # Routed weights in stage 1: the untuned fallback takes them.
+    *((m, 2048, 768, 128, 8, a, True, "bf16", False, "wi4") for a in ("Silu", "Situv2") for m in (64,)),
 )  # fmt: skip
 
 _FP8_A = {"q_a": "fp8"}
@@ -878,16 +907,23 @@ def _synth_rows(path_name, table_file, gfx, cu_num, limit):
         extra = _asm_blockscale_rows(df, gfx, cu_num)
     elif path_name == "a8w8_pt":
         extra = _asm_int8_rows(df, gfx, cu_num)
+    elif path_name == "a8w8_ptok":
+        extra = _asm_1stage_rows(df, gfx, cu_num)
+    elif path_name in _FLYDSL_DOWEIGHT and path_name not in _A16W_MIX:
+        extra = _flydsl_doweight_rows(own, path_name)
     sample = pd.concat([extra, sample])
     table = pd.concat([extra, own, src]).drop_duplicates(_KEY_COLUMNS)
     cases = []
     for r in sample.itertuples():
         act = str(r.act_type).split(".")[-1]
         out = "bf16" if "bfloat16" in str(r.dtype) else "fp16"
-        cases.append(
-            (int(r.token), int(r.model_dim), int(r.inter_dim), int(r.expert),
-             int(r.topk), act, bool(r.doweight_stage1), out, False, _weights(r))
+        case = (
+            int(r.token), int(r.model_dim), int(r.inter_dim), int(r.expert),
+            int(r.topk), act, bool(r.doweight_stage1), out, False, _weights(r),
         )  # fmt: skip
+        if path_name in _FLYDSL_DOWEIGHT and str(r.kernelName1).startswith("flydsl_"):
+            case = (*case[:9], *_FLYDSL_DOWEIGHT[path_name][2:])
+        cases.append(case)
     return table, cases
 
 
@@ -895,6 +931,53 @@ def _weights(row):
     """The case weight format of a tuned row."""
     w = str(row.q_dtype_w)
     return "i8" if "int8" in w else "i4" if "uint32" in w or "int4" in w else "fp8"
+
+
+# Per path: the rows' q_dtype_a and q_dtype_w, and the case's weight format and options.
+_FLYDSL_DOWEIGHT = {
+    "a4w4": ("float4", "float4", "fp4", {"q_a": "fp4"}),
+    "a16w4": ("bfloat16", "float4", "fp4", {"q_a": "bf16"}),
+    "a16wi4": ("bfloat16", "int4", "wi4", {}),
+    "a8w4": ("float8", "float4", "fp4", {"q_a": "fp8"}),
+    "mxfp8": ("float8", "float8", "mxfp8", {}),
+}
+
+
+# The a16w-mix stages give garbage with doweight on legacy (todo 5.70): copies of their
+# rows do not repeat (a16wi4) or fault the device (a16w4), on legacy and v2 alike.
+_A16W_MIX = ("a16w4", "a16wi4")
+
+
+def _flydsl_doweight_rows(own, path_name):
+    """`own`'s 2-stage rows of the path with a token-major FlyDSL stage 1 (fused quant or
+    not) and a token-major FlyDSL, an Opus or a CK stage 2, copied with
+    `doweight_stage1`: per activation, stage 1 kind and stage 2 family, the rows at the
+    fewest and the median tokens. v2 declines the layout FlyDSL stage 2s with it, and
+    CK-Tile stage 2 faults when stage 1 applies the weights (todo 5.5)."""
+    q_a, q_w = _FLYDSL_DOWEIGHT[path_name][:2]
+    rows = own[
+        (own["q_type"] == "QuantType.per_1x32")
+        & own["q_dtype_a"].str.contains(q_a)
+        & own["q_dtype_w"].str.contains(q_w)
+        & (own["run_1stage"] == 0)
+        & (own["use_g1u1"] == 1)
+        & (own["doweight_stage1"] == 0)
+        & own["kernelName1"].str.startswith("flydsl_moe1_")
+        & own["kernelName2"].str.startswith(
+            ("flydsl_moe2_", "opus_moe2", "moe_ck2stages_gemm2_")
+        )
+        & ~own["kernelName2"].str.startswith("flydsl_moe2_layout_")
+    ].copy()
+    rows["doweight_stage1"] = 1
+    fused = rows["kernelName1"].str.split("_t").str[-1].str.extract(r"(_fp[48])")[0]
+    family = rows["kernelName2"].str.extract(
+        r"^(moe_ck2stages|[a-z]+_moe2(?:_layout)?)"
+    )[0]
+    picked = []
+    for _, group in rows.groupby([rows["act_type"], fused.fillna(""), family]):
+        group = group.sort_values("token")
+        picked += sorted({group.index[0], group.index[len(group) // 2]})
+    return rows.loc[picked]
 
 
 _KEY_COLUMNS = [
@@ -963,6 +1046,54 @@ def _asm_int8_rows(df, gfx, cu_num):
 def case_variant(case):
     """The `_VARIANTS` name a case applies, or None."""
     return case[10].get("variant") if len(case) > 10 else None
+
+
+_1STAGE_SHAPES = ((32, 4096, 512, 64, 8), (256, 7168, 256, 256, 8))
+
+
+def _asm_1stage_rows(df, gfx, cu_num):
+    """Per-token 1-stage rows for the formats only a tuned row runs on the arch
+    (`asm.FMOE_1STAGE_TUNED_KEYS`; no shipped table has them): a persistent kernel of
+    the format's table at each of `_1STAGE_SHAPES`, the smallest `subGU_n` at the first,
+    the largest at the second (the non-persistent 32x128 fp8 kernels give wrong results,
+    todo 5.54)."""
+    import pandas as pd
+    import torch
+
+    from aiter import QuantType
+    from aiter.moev2.segments import asm
+
+    fp8 = "torch.float8_e4m3fn" if gfx == "gfx950" else "torch.float8_e4m3fnuz"
+    rows = []
+    for key in sorted(asm.FMOE_1STAGE_TUNED_KEYS.get(gfx, ()), key=str):
+        act, q_type, _out, q_a, _q_w, _g1u1, doweight = key
+        if q_type != QuantType.per_Token:
+            continue
+        int8 = q_a == torch.int8
+        name = act.name.lower()
+        table = (
+            _REPO / "hsa" / gfx / "fmoe" / name
+            / f"fmoe_bf16_pertoken{'Int8' if int8 else 'Fp8'}_g1u1_{name}"
+            f"{'_tkw1' if doweight else ''}.csv"
+        )  # fmt: skip
+        kernels = pd.read_csv(table)
+        kernels = kernels[(kernels["ps"] == 1) & (kernels["smf"] == 0)]
+        for i, (token, model_dim, inter_dim, expert, topk) in enumerate(_1STAGE_SHAPES):
+            fits = kernels[inter_dim % kernels["subGU_n"] == 0].sort_values("subGU_n")
+            row = dict.fromkeys(df.columns)
+            row.update(
+                gfx=gfx, cu_num=cu_num, token=token, model_dim=model_dim,
+                inter_dim=inter_dim, expert=expert, topk=topk,
+                act_type=f"ActivationType.{act.name}", dtype="torch.bfloat16",
+                q_dtype_a="torch.int8" if int8 else fp8,
+                q_dtype_w="torch.int8" if int8 else fp8,
+                q_type="QuantType.per_Token", use_g1u1=1,
+                doweight_stage1=int(doweight), block_m=32, ksplit=0,
+                kernelName1=fits["knl_name"].iloc[0 if i == 0 else -1], kernelName2="Null",
+                run_1stage=1, xbf16=0, flat=0, nt=0,
+            )  # fmt: skip
+            rows.append({k: v for k, v in row.items() if k in df.columns})
+    return pd.DataFrame(rows, columns=df.columns)
 
 
 def cases(path_name, synth_cases=(), gfx=None, cu_num=None):
@@ -1095,7 +1226,12 @@ def _run_case(path_name, case):
     import torch
 
     import aiter.fused_moe as fm
-    from moe_dispatch.differential import captured_logs, moev2_mode, run_differential
+    from moe_dispatch.differential import (
+        _as_v2_logs,
+        captured_logs,
+        moev2_mode,
+        run_differential,
+    )
 
     call = _make_call(path_name, case)
     _clear_dispatch_caches()
@@ -1108,7 +1244,9 @@ def _run_case(path_name, case):
     _clear_dispatch_caches()
     with moev2_mode(path_name), captured_logs() as v2_logs:
         v2_error = _raised(lambda: fm.fused_moe(**call))
-    if _without_build_output(legacy_logs) != _without_build_output(v2_logs):
+    if _without_build_output(_as_v2_logs(legacy_logs)) != _without_build_output(
+        v2_logs
+    ):
         return f"{case}: log lines differ\n    legacy: {legacy_logs}\n    v2:     {v2_logs}"
     left = case[10].get("legacy") if len(case) > 10 else None
     if left is not None:
@@ -1161,17 +1299,26 @@ def _child(args):
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
     from moe_dispatch.differential import may_be_legacy_noise
 
+    synth_table = os.environ.get("_MOEV2_SYNTH_TABLE")
+    if synth_table:
+        from aiter.jit.core import AITER_CONFIGS
+        from moe_dispatch import arch_sim
+
+        fhmoe = AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE
+        arch_sim.use_legacy_tables({"fmoe": synth_table})
+        os.environ["AITER_MOEV2_TUNED_TABLE"] = os.pathsep.join((synth_table, fhmoe))
+        os.environ["AITER_MOEV2_TUNED_TABLE_MODE"] = "replace"
     synth_cases = [
         tuple(c) for c in json.loads(os.environ.get("_MOEV2_SYNTH_CASES", "[]"))
     ]
     gfx, cu_num = get_gfx_runtime(), get_cu_num()
-    unclaimed = {case: _why_not(args.path, case) for case in synth_cases}
-    unclaimed = {case: why for case, why in unclaimed.items() if why}
+    whys = [_why_not(args.path, case) for case in synth_cases]
+    unclaimed = [(case, why) for case, why in zip(synth_cases, whys) if why]
     if unclaimed:
         print(f"dropped {len(unclaimed)} synthesized cases {args.path} does not claim:")
-        for case, why in unclaimed.items():
+        for case, why in unclaimed:
             print(f"  {case}: {why}")
-    synth_cases = [case for case in synth_cases if case not in unclaimed]
+    synth_cases = [case for case, why in zip(synth_cases, whys) if not why]
     todo = cases(args.path, synth_cases, gfx=gfx, cu_num=cu_num)
     print(f"{gfx} cu{cu_num} torch {torch.__version__}: {len(todo)} cases")
     problems, skipped, flaky = [], [], []
@@ -1285,7 +1432,7 @@ def main(argv=None):
     rows.to_csv(table, index=False)
     print(f"synthesized {len(rows)} {args.path} rows for {gfx} cu{cu_num} in {table}")
     env = dict(
-        os.environ, AITER_CONFIG_FMOE=str(table), _MOEV2_SYNTH_CASES=json.dumps(synth)
+        os.environ, _MOEV2_SYNTH_TABLE=str(table), _MOEV2_SYNTH_CASES=json.dumps(synth)
     )
     cmd = [sys.executable, __file__, "--path", args.path, "--child"]
     return subprocess.run(cmd, env=env, cwd=_REPO, check=False).returncode

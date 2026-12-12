@@ -34,6 +34,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import re
 import sys
 from collections import Counter
 
@@ -92,6 +93,68 @@ def forget_untuned_reports():
     base._untuned_reported.clear()
 
 
+# v2 holds a 1-stage row without its kernelName2 (`convert.cells`), which legacy logs as
+# the table reads it: "Null", a blank cell (nan) or empty.
+_ONE_STAGE_KERNEL2 = re.compile(
+    r"(using 1stage(?: xbf16)? \(kernelName1='[^']*', kernelName2=)(?:'Null'|nan|'')\)"
+)
+
+
+def legacy_stage1_as_v2(kernel_name1, kernel_name2) -> str:
+    """The stage 1 name v2 runs where legacy runs `kernel_name1` before the GEMM2
+    `kernel_name2` it launches: `convert.v2_kernel1` of the tuned names (an fp8 GEMM2
+    input renames an fp4 layout GEMM2 after an fp4 stage 1, `stage2_kernel`)."""
+    from aiter.moev2.dispatch.convert import v2_kernel1
+
+    if kernel_name1.startswith("flydsl_moe1_afp4_"):
+        kernel_name2 = kernel_name2.replace(
+            "flydsl_moe2_layout_afp8_", "flydsl_moe2_layout_afp4_", 1
+        )
+    return v2_kernel1(kernel_name1, kernel_name2)
+
+
+# A 2-stage row's names as both log them.
+_TWO_STAGE_KERNELS = re.compile(
+    r"(using 2stage \(kernelName1=')([^']*)(', kernelName2=')([^']*)('\))"
+)
+
+
+def _two_stage_as_v2(match):
+    head, kernel1, middle, kernel2, tail = match.groups()
+    return head + legacy_stage1_as_v2(kernel1, kernel2) + middle + kernel2 + tail
+
+
+def _as_v2_logs(logs):
+    """Legacy's log lines `logs` with a 1-stage row's kernelName2 and a 2-stage
+    row's kernelName1 (`legacy_stage1_as_v2`) as v2 logs them."""
+    return [
+        (
+            level,
+            _TWO_STAGE_KERNELS.sub(
+                _two_stage_as_v2, _ONE_STAGE_KERNEL2.sub(r"\1'')", line)
+            ),
+        )
+        for level, line in logs
+    ]
+
+
+def as_v2_record(record):
+    """Legacy's dispatch record with its stage 1 name as v2 runs it
+    (`legacy_stage1_as_v2`)."""
+    stage1, stage2 = record.get("stage1"), record.get("stage2")
+    if not (isinstance(stage1, dict) and isinstance(stage2, dict)):
+        return record
+    kernel1 = stage1.get("kw", {}).get("kernelName")
+    kernel2 = stage2.get("kw", {}).get("kernelName")
+    if not (isinstance(kernel1, str) and isinstance(kernel2, str)):
+        return record
+    renamed = legacy_stage1_as_v2(kernel1, kernel2)
+    if renamed == kernel1:
+        return record
+    kw = {**stage1["kw"], "kernelName": renamed}
+    return {**record, "stage1": {**stage1, "kw": kw}}
+
+
 def _legacy_logs(key):
     import aiter.fused_moe as fm
 
@@ -100,7 +163,7 @@ def _legacy_logs(key):
             fm.get_2stage_cfgs.__wrapped__(*key.args, **key.call_kwargs())
         except Exception:  # noqa: BLE001, S110
             pass
-    return logs
+    return _as_v2_logs(logs)
 
 
 # The stage-1 functions of the legacy 2-stage branches a ranking region hands back.
@@ -201,10 +264,10 @@ def legacy_fhmoe(key):
     with captured_logs() as logs:
         try:
             metadata = fm.get_2stage_cfgs.__wrapped__(*key.args, **key.call_kwargs())
-            got = record.normalize(_use_fhmoe_wrappers(metadata))
+            got = as_v2_record(record.normalize(_use_fhmoe_wrappers(metadata)))
         except Exception as exc:  # noqa: BLE001
             got = record.error_record(exc)
-    return got, logs
+    return got, _as_v2_logs(logs)
 
 
 def compare_fhmoe(path, key, check_logs=True):
@@ -271,7 +334,6 @@ def compare(arch, check_logs=True, live=False):
     `known_declines.py`.
     """
     from aiter.moev2 import paths
-    from aiter.moev2.dispatch import tuned
     from moe_dispatch import arch_sim, known_declines, record, snapshot
 
     if live:
@@ -315,11 +377,11 @@ def compare(arch, check_logs=True, live=False):
 
     with arch_sim.simulated_arch(arch) as (gfx, cu_num):
         keys = snapshot.dispatch_keys(gfx, cu_num)
-        # Load the tuned table once up front so no key's logs include the load warnings.
+        # Load legacy's tuned tables once up front so no key's logs include their load
+        # lines: one key per variant, as the swiglu_limit table loads for a limit only.
         with captured_logs():
-            if keys:
-                _legacy_logs(keys[0])
-            tuned._default_table()
+            for key in {key.variant: key for key in reversed(keys)}.values():
+                _legacy_logs(key)
         for key in keys:
             label = key.label()
             if label in seen:  # a row repeated in the tuned table
@@ -383,7 +445,7 @@ def compare(arch, check_logs=True, live=False):
                     continue
                 claimed[label] = path.name
                 got = plan if isinstance(plan, dict) else record.normalize(plan)
-                expected = snapshot.resolve_same_as_base(golden, label)
+                expected = as_v2_record(snapshot.resolve_same_as_base(golden, label))
                 if got != expected:
                     problems.append(
                         f"{label} [{path.name}]\n"
@@ -428,11 +490,7 @@ def main(argv=None):
     sys.path[:] = front + [p for p in sys.path if p not in front]
     from moe_dispatch import snapshot
 
-    snapshot._setup()
-    # After _setup, which drops the dispatch-affecting variables of the caller.
-    for item in args.env:
-        name, _, value = item.partition("=")
-        os.environ[name] = value
+    snapshot._setup(env=args.env)
     from moe_dispatch import arch_sim, known_declines
 
     failed = False
@@ -887,6 +945,18 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
             continue
         pairs = [(i, x, y) for i, (x, y) in enumerate(zip(a.args, b.args))]
         pairs += [(k, a.keywords[k], b.keywords[k]) for k in a.keywords]
+        if name == "stage1" and isinstance(a.keywords.get("kernelName"), str):
+            kernel2 = dict(legacy).get("stage2")
+            kernel2 = getattr(kernel2, "keywords", {}).get("kernelName")
+            if isinstance(kernel2, str):
+                pairs = [
+                    (
+                        (k, legacy_stage1_as_v2(x, kernel2), y)
+                        if k == "kernelName"
+                        else (k, x, y)
+                    )
+                    for k, x, y in pairs
+                ]
         if name == "stage1" and _own_stage1_buffer(a):
             pairs = [pair for pair in pairs if pair[0] != 6]
         split = name == "stage1" and _split_1x128_out(a, topk_ids.shape[0])

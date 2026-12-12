@@ -13,11 +13,14 @@ Golden snapshots: after an intended change to legacy MoE dispatch, run
 the PR.
 """
 
+import collections
 import dataclasses
 import functools
 import importlib
 import inspect
+import itertools
 import logging
+import math
 import pathlib
 import subprocess
 import sys
@@ -38,6 +41,7 @@ from aiter.moev2.dispatch import (
     plan,
     resolver,
     tuned,
+    tuned_table,
 )
 from aiter.moev2.problem import (
     FEATURES,
@@ -51,6 +55,7 @@ from aiter.moev2.problem import (
     scale_spec,
 )
 from aiter.moev2.segments.base import Cap, Params, Segment, UntunedFallback
+from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
 from aiter.presorted_moe import register_presorted_moe
 
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -281,22 +286,71 @@ def test_op_chain_and_buffers():
         buf.Buf("bogus", ScaleSpec(dtypes.fp8))
 
 
-def test_buf_refuses_an_unknown_layout():
-    """A misspelled layout would leave a segment in no plan, silently."""
+def test_buf_fields_come_from_declared_sets():
+    import numpy as np
+
+    Buf, CALL_INPUT = buf.Buf, buf.CALL_INPUT
+    assert Buf("sorted", None).rows == "expert_sorted"
+    assert Buf("inter", None).rows == "token_major"
+    for bad in (
+        {"rows": "v2_sorted"},
+        {"rows": "flat"},  # a sort's row order, not an intermediate's
+        {"rows": frozenset({"token_major", "typo"})},
+        {"rows": frozenset()},
+        {"rows": ["token_major"]},
+        {"scales": "shuffled"},
+        {"pad": -1},
+        {"pad": True},
+    ):
+        with pytest.raises(ValueError):
+            Buf("inter", None, **bad)
+    v2 = Buf("inter", None, rows="expert_sorted", scales="v2")
+    mxmoe = dataclasses.replace(v2, scales="mxmoe")
+    assert v2.concrete and not Buf("sorted", None, rows=None).concrete
+    assert str(v2) == "inter:expert_sorted:scales=v2"
+    assert v2.mismatch(mxmoe) == (
+        "reads inter:expert_sorted:scales=v2, gets inter:expert_sorted:scales=mxmoe"
+    )
+    assert Buf("inter", None, rows="expert_sorted", scales=None).mismatch(mxmoe) is None
+    assert Buf("inter", None).mismatch(v2) is not None
+    assert (
+        Buf("inter", None, pad=None).mismatch(dataclasses.replace(v2, pad=64))
+        is not None
+    )
+    assert Buf("inter", None, pad=None).mismatch(Buf("inter", None, pad=64)) is None
+    assert Buf("inter", None).mismatch(Buf("inter", None, pad=64)) is not None
+    assert Buf("inter", None, pad=np.int64(8)).pad == 8
+    either = Buf("inter", None, rows="expert_sorted", scales=frozenset({"v2", "mxmoe"}))
+    assert either.mismatch(mxmoe) is None and either.mismatch(v2) is None
+    # A dispatch's received tokens are not the caller's.
+    assert CALL_INPUT.mismatch(Buf("tokens", None, rows="received")) is not None
+    with pytest.raises(ValueError, match="open field"):
+        plan.MoePlan((), "default", boundaries=(Buf("sorted", None, rows=None),))
+
+    from aiter.moev2.migration import a8w8_pt
+    from aiter.moev2.segments.sort import Sort
+
+    class AnyRowsSort(Sort):
+        name = "sort.any"
+
+        def produces(self, p, params):
+            return Buf("sorted", None, rows=None)
+
+    with pytest.raises(ValueError, match="sort.any produces sorted:any rows"):
+        resolver.feasible_plans(_problem(), a8w8_pt.SEGMENTS + (AnyRowsSort(),))
+
     from mori_stand_in import install_mori_stand_in
 
-    from aiter.moev2.segments.grouped_gfx1250 import STAGED, TOKEN_LAYOUTS
-
     install_mori_stand_in()
+    from aiter.moev2.segments.grouped_gfx1250 import STAGED, TOKEN_ROWS
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
 
-    assert buf.Buf("sorted", None, frozenset({"default", "aux_sorted"})).layout
-    assert buf.Buf("tokens", None, None).layout is None
-    for layout in ("aux_sortd", frozenset({"default", "aux_sortd"}), frozenset()):
-        with pytest.raises(ValueError, match="unknown Buf layout"):
-            buf.Buf("sorted", None, layout)
-    named = {*TOKEN_LAYOUTS, STAGED, *(b.value for b in BatchLayout)}
-    assert named <= set(buf.LAYOUTS)
+    # The gfx1250 dispatch's rows, per `BatchLayout`, are the ones its GEMM reads.
+    received = {
+        "received" if b.value == "token_major" else b.value for b in BatchLayout
+    }
+    assert received == TOKEN_ROWS and TOKEN_ROWS <= set(buf.ROWS["tokens"])
+    assert STAGED in buf.ROWS["routed_out"]
 
 
 def test_params_and_frozen_map():
@@ -366,7 +420,7 @@ def test_a_segment_reads_the_last_buffer_of_each_kind_before_it():
     from aiter.moev2.segments.ck import CkGemm1, CkGemm2
     from aiter.moev2.segments.sort import Sort
 
-    aux = Buf("sorted", None, layout="aux_sorted")
+    aux = Buf("sorted", None, rows="aux_sorted")
 
     class AuxSort(Sort):
         name = "sort.aux"
@@ -462,10 +516,57 @@ def test_overrides_read_the_environment_at_call_time(monkeypatch):
     assert overrides.nt_override() == -1 and not overrides.online_tune()
 
 
+def _patch_lookup(monkeypatch, lookup):
+    """Make the tuned table give `lookup(problem)` as a problem's row (None: none)."""
+    from aiter.moev2.dispatch import tuned_table
+
+    def found(p):
+        cells = lookup(p)
+        if cells is None:
+            return tuned_table.Found()
+        return tuned_table.Found(cells=cells, tier=p.shape.m, exact=True)
+
+    monkeypatch.setattr(tuned_table, "lookup", found)
+
+
+def _v2_reads(monkeypatch, main=None, fp8=None, raw=False):
+    """Make v2's tuned table hold the legacy rows `main` and its
+    AITER_FLYDSL_STAGE2_FP8=1 table the rows `fp8` (`(primary, fallback)` as legacy's
+    reader gives them), as their cells, or as they are with `raw`."""
+    from aiter.moev2.dispatch import tuned_table
+
+    columns = tuned.index_columns(False)
+
+    def table(pair):
+        held = tuned_table.Table()
+        for part, rows in zip((held.cells, held.fallback), pair):
+            for key, row in rows.items():
+                cells = row if raw else tuned_table.legacy_cells(row, str(key))
+                part[tuned_table.legacy_key(columns, key)] = cells
+        return held
+
+    if main is not None:
+        monkeypatch.setattr(tuned_table, "_active", lambda: (table(main),))
+    if fp8 is not None:
+        monkeypatch.setattr(tuned_table, "_shipped_fp8", lambda: (table(fp8), ""))
+        monkeypatch.setattr(tuned_table, "_default_fp8", lambda: table(fp8))
+
+
+def _both_read(monkeypatch, main=None, fp8=None):
+    """Give legacy's default table `main` and its AITER_FLYDSL_STAGE2_FP8=1 table `fp8`
+    (`(primary, fallback)` as legacy's reader gives them), and v2's tuned table the
+    same rows."""
+    if main is not None:
+        monkeypatch.setattr(legacy, "cfg_2stages", main)
+    if fp8 is not None:
+        monkeypatch.setattr(legacy, "cfg_2stages_stage2_fp8", fp8)
+    _v2_reads(monkeypatch, main, fp8)
+
+
 def _resolve_with_row(monkeypatch, row):
     from aiter.moev2.migration import a8w8_pt
 
-    monkeypatch.setattr(tuned, "lookup", lambda problem: row)
+    _patch_lookup(monkeypatch, lambda problem: row)
     return resolver.resolve(_problem(), a8w8_pt.SEGMENTS)
 
 
@@ -528,7 +629,7 @@ def test_explain_lists_problem_structures_and_choice(monkeypatch, caplog):
     # caplog listens on the root logger; aiter's logger does not propagate.
     monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
     monkeypatch.setenv("AITER_MOE_EXPLAIN", "1")
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
     res = resolver.resolve(_problem(), a8w8_pt.SEGMENTS)
     text = "\n".join(res.explain)
     assert "problem: gfx950 M=64" in text and "feasible structures (3)" in text
@@ -544,7 +645,7 @@ def test_explain_lists_problem_structures_and_choice(monkeypatch, caplog):
 def test_default_resolution_logs_like_legacy(monkeypatch):
     from aiter.moev2.migration import a8w8_pt
 
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
     res = resolver.resolve(_problem(), a8w8_pt.SEGMENTS)
     (_, first), (_, second) = res.logs
     assert first.startswith("run_1stage = False, xbf16 = False, ksplit = 0 q_type = ")
@@ -638,12 +739,22 @@ def test_claims_only_per_tensor_fp8(monkeypatch):
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     call = _per_tensor_op_call()
     assert a8w8_pt.claims(call) and a8w8_pt.why_not(call) is None
-    for limit in (0, 0.0, float("inf")):
+    for limit in (0, 0.0, float("inf"), 7.0):
         assert a8w8_pt.claims({**call, "swiglu_limit": limit}), limit
-    assert a8w8_pt.why_not({**call, "swiglu_limit": 7.0}) == "swiglu_limit=7.0 clamps"
+    # A runtime limit clamps a SiLU only.
+    gelu = {**call, "activation": ActivationType.Gelu.value, "swiglu_limit": 7.0}
+    assert a8w8_pt.why_not(gelu) == "swiglu_limit=7.0 clamps"
+    for activation in (
+        ActivationType.Gelu,
+        ActivationType.Swiglu,
+        ActivationType.GeluTanh,
+    ):
+        assert a8w8_pt.claims({**call, "activation": activation.value}), activation
     for change in (
         {"quant_type": QuantType.per_Token.value},
-        {"activation": ActivationType.Swiglu.value},
+        {"activation": ActivationType.Situv2.value},
+        {"activation": ActivationType.Relu2.value},
+        {"activation": ActivationType.Gelu.value, "swiglu_limit": 7.0},
         {"bias1": torch.empty(1)},
         {"hidden_pad": 64},
         {"quant_dtype_a2": dtypes.fp8},
@@ -734,10 +845,12 @@ def test_claims_only_unquantized_16_bit(monkeypatch):
         assert a16w16.claims(call) and not a8w8_pt.claims(call)
     assert not a16w16.claims(_per_tensor_op_call())
     call = _a16w16_op_call()
+    for activation in (ActivationType.Swiglu, ActivationType.GeluTanh):
+        assert a16w16.claims({**call, "activation": activation.value}), activation
     for change in (
         {"quant_type": QuantType.per_Token.value},
         {"quant_type_a": QuantType.per_Tensor.value},
-        {"activation": ActivationType.Swiglu.value},
+        {"activation": ActivationType.Situv2.value},
         {"bias2": torch.empty(1)},
         {"w2": torch.empty(4, 64, 16, dtype=dtypes.fp8)},
         {"dtype": torch.float32},
@@ -823,9 +936,9 @@ def _a16wi4_op_call():
     }
 
 
-def _a16wi4_problem(activation=ActivationType.Silu, token=64, **kwargs):
+def _a16wi4_problem(activation=ActivationType.Silu, token=64, doweight=False, **kwargs):
     args = (token, 7168, 256, 384, 8, dtypes.bf16, dtypes.bf16, dtypes.i4x2)
-    args += (QuantType.per_1x32, True, activation, False, 0, 0)
+    args += (QuantType.per_1x32, True, activation, doweight, 0, 0)
     kwargs.setdefault("is_shuffled", True)
     return MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx950", cu_num=256)
 
@@ -847,7 +960,7 @@ def _mxfp8_problem(activation=ActivationType.Silu, token=64, **kwargs):
 def _a16w4_resolve(monkeypatch, problem, row=None):
     from aiter.moev2.migration import a16w4
 
-    monkeypatch.setattr(tuned, "lookup", lambda p: row)
+    _patch_lookup(monkeypatch, lambda p: row)
     return resolver.resolve(problem, a16w4.SEGMENTS)
 
 
@@ -957,18 +1070,21 @@ def test_claims_per_token_and_blockscale_fp8(monkeypatch):
     ):
         call = _fp8_op_call(quant)
         assert [m.NAME for m in modules if m.claims(call)] == [owner.NAME], quant
+        for activation in (ActivationType.Swiglu, ActivationType.GeluTanh):
+            changed = {**call, "activation": activation.value}
+            assert [m.NAME for m in modules if m.claims(changed)] == [owner.NAME]
         for change in (
             {"w1": torch.empty(4, 32, 64, dtype=torch.int8)},
             {"w1": torch.empty(4, 16, 64, dtype=dtypes.fp8)},  # g1u0
-            {"activation": ActivationType.Swiglu.value},
+            {"activation": ActivationType.Situv2.value},
             {"quant_type_a": QuantType.per_Tensor.value},
             {"bias1": torch.empty(1)},
         ):
             assert not owner.claims({**call, **change}), (quant, change)
-        for limit in (0, 0.0, float("inf")):
+        for limit in (0, 0.0, float("inf"), 7.0):
             assert owner.claims({**call, "swiglu_limit": limit}), (quant, limit)
-        clamped = {**call, "swiglu_limit": 7.0}
-        assert owner.why_not(clamped) == "swiglu_limit=7.0 clamps", quant
+        gelu = {**call, "activation": ActivationType.Gelu.value, "swiglu_limit": 7.0}
+        assert owner.why_not(gelu) == "swiglu_limit=7.0 clamps", quant
 
 
 @pytest.mark.parametrize(
@@ -996,6 +1112,8 @@ def test_claims_and_takes_agree_on_key_fields(monkeypatch, base):
         {"activation": ActivationType.Situv2.value, "quant_dtype_a": w1.dtype},
         {"activation": ActivationType.Swiglu.value, "quant_dtype_a": dtypes.bf16},
         {"activation": ActivationType.Swiglu.value, "quant_dtype_a": dtypes.fp8},
+        {"activation": ActivationType.GeluTanh.value},
+        {"quant_dtype_a": dtypes.bf16},
         {"activation": ActivationType.Relu2.value},
         {
             "activation": ActivationType.Relu2.value,
@@ -1008,14 +1126,24 @@ def test_claims_and_takes_agree_on_key_fields(monkeypatch, base):
     ):
         changed = {**call, **change}
         problem = api.build_problem(changed, arch="gfx950", cu_num=256)
+        # A `quant_dtype_a` equal to the policy's choice leaves the key as without it;
+        # paths that refuse the argument then decline a key they take.
+        default = {**changed, "quant_dtype_a": None}
+        invisible = changed["quant_dtype_a"] is not None and problem == (
+            api.build_problem(default, arch="gfx950", cu_num=256)
+        )
         for path in _local_path_modules():
-            assert path.claims(changed) == path.takes(problem), (path.NAME, change)
+            if invisible:
+                assert path.claims(default) == path.takes(problem), (path.NAME, change)
+                assert path.takes(problem) or not path.claims(changed), path.NAME
+            else:
+                assert path.claims(changed) == path.takes(problem), (path.NAME, change)
 
 
 def _default_resolve(monkeypatch, token, quant, inter_dim=256, arch="gfx950", **kw):
     from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok
 
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
     p = _problem(token=token, quant=quant, arch=arch, **kw)
     p = dataclasses.replace(p, shape=dataclasses.replace(p.shape, inter_dim=inter_dim))
     path = {QuantType.per_1x128: a8w8_blockscale, QuantType.per_Tensor: a8w8_pt}
@@ -1041,6 +1169,42 @@ def test_int8_defaults_run_asm_stage1_and_int4_runs_ck(monkeypatch):
     res = _default_resolve(monkeypatch, 64, QuantType.per_Token, w=torch.uint32)
     assert res.plan.structure()[0][2] == "ck.gemm1"
     assert res.metadata.stage1.func.__name__ == "ck_moe_stage1"
+
+
+def test_swiglu_and_gelutanh_defaults_run_two_stages_with_the_activation(
+    monkeypatch,
+):
+    from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok, a16w16
+
+    _patch_lookup(monkeypatch, lambda problem: None)
+    i8, fp8, bf16 = dtypes.i8, dtypes.fp8, dtypes.bf16
+    # Legacy's heuristic: CK stage 1, ASM for int8 weights; no 1-stage kernel.
+    cases = (
+        (a8w8_pt, QuantType.per_Tensor, fp8, fp8, "ck_moe_stage1"),
+        (a8w8_pt, QuantType.per_Tensor, i8, i8, "asm_stage1"),
+        (a8w8_ptok, QuantType.per_Token, fp8, fp8, "ck_moe_stage1"),
+        (a8w8_ptok, QuantType.per_Token, i8, i8, "asm_stage1"),
+        (a8w8_ptok, QuantType.per_Token, fp8, torch.uint32, "ck_moe_stage1"),
+        (a8w8_blockscale, QuantType.per_1x128, fp8, fp8, "ck_moe_stage1"),
+        (a16w16, QuantType.No, bf16, bf16, "ck_moe_stage1"),
+    )
+    # 1x128 takes legacy's split-K at 1 token (14 at 7168/256, 256 experts, top-8).
+    for activation in (ActivationType.Swiglu, ActivationType.GeluTanh):
+        for path, quant, a, w, stage1 in cases:
+            for token in (1, 16, 512):
+                args = (token, 7168, 256, 256, 8, bf16, a, w, quant, True, activation)
+                args += (False, 0, 0)
+                p = MoeProblem.from_legacy_key(*args, arch="gfx950", cu_num=256)
+                assert path.takes(p), (path.NAME, activation)
+                metadata = resolver.resolve(p, path.SEGMENTS).metadata
+                case = (path.NAME, activation, token)
+                assert not metadata.run_1stage, case
+                assert metadata.stage1.func.__name__ == stage1, case
+                assert metadata.stage2.func.__name__ == "ck_moe_stage2_fwd", case
+                ksplit = 14 if quant == QuantType.per_1x128 and token == 1 else 0
+                assert metadata.ksplit == ksplit, case
+                assert metadata.stage1.keywords["activation"] == activation
+                assert metadata.stage2.keywords["activation"] == activation
 
 
 def test_asm_int8_has_no_doweight_stage1_kernel():
@@ -1090,7 +1254,7 @@ _NO_G1U0_PLAN = (
 def test_g1u0_keys_run_1stage_fmoe_where_legacy_does(monkeypatch):
     from aiter.moev2.migration import a8w8_ptok, a16w16
 
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
 
     def g1u0(token, arch="gfx942", **kw):
         p = _problem(token=token, arch=arch, **kw)
@@ -1142,6 +1306,68 @@ def test_blockscale_defaults_take_the_legacy_block_m_and_ksplit(monkeypatch):
     assert (res.metadata.block_m, res.metadata.ksplit) == (64, 0)
 
 
+def test_only_ranked_segments_have_default_params():
+    from aiter.moev2.migration import fhmoe
+    from aiter.moev2.segments import ck_tile
+
+    problems = (
+        _problem(),
+        _problem(quant=QuantType.per_1x128),
+        _problem(fp8=dtypes.i8),
+        _a4w4_problem(is_shuffled=True),
+        _a4w4_problem(activation=ActivationType.Situv2, is_shuffled=True),
+        _mx_problem(dtypes.fp8, dtypes.fp4x2, ActivationType.Swiglu),
+        api.fhmoe_problem(_mxfp8_problem()),
+    )
+    modules = _local_path_modules() + [fhmoe]
+    segments = {s.name: s for m in modules for s in m.SEGMENTS}
+    tried = collections.Counter()
+    for segment in segments.values():
+        for p in problems:
+            if not segment.accepts(p):
+                continue
+            params = segment.default_params(p)
+            tried[segment.reach, params is None] += 1
+            if segment.reach != "ranked":
+                assert params is None, (segment.name, p)
+            elif segment.name == "cktile.gemm1":
+                branch = ck_tile.cktile_default_kernels(p)
+                assert (params is None) == (branch is None), p
+            else:
+                assert params is not None, (segment.name, p)
+    assert {"flydsl_fhmoe.gemm1", "flydsl_fhmoe.gemm2", "cktile.gemm1"} <= set(segments)
+    assert tried["ranked", False] and tried["tuned", True]
+
+
+def test_a_default_plan_runs_its_stages_default_params(monkeypatch):
+    p = _a4w4_problem(is_shuffled=True)
+    res = _a4w4_resolve(monkeypatch, p)
+    stage1 = res.plan.covering(ops.Op.GEMM1)
+    stage2 = res.plan.starting(ops.Op.GEMM2)
+    first = stage1.segment.default_params(p)
+    assert first == Params(
+        kernel="flydsl_moe1_afp4_wfp4_bf16_t32x128x256_w2",
+        block_m=32,
+        ksplit=-1,
+        nt=True,
+    )
+    assert stage1.params.kernel == first.kernel
+    assert stage2.segment.default_params(p).kernel == stage2.params.kernel
+    assert stage2.params.kernel.startswith("flydsl_moe2_afp4_wfp4_bf16_t32x")
+    assert (res.plan.params.block_m, res.plan.params.ksplit) == (32, -1)
+    assert stage1.params.nt is stage2.params.nt is True
+    assert res.logs[-1] == (logging.WARNING, stage1.segment.default_warning(p))
+    assert "using heuristic FlyDSL fallback" in res.logs[-1][1]
+
+
+def test_a_ranked_structure_without_default_params_raises(monkeypatch):
+    from aiter.moev2.segments import ck
+
+    monkeypatch.setattr(ck.CkGemm2, "default_params", lambda self, p: None)
+    with pytest.raises(ValueError, match="ck.gemm2: no default params"):
+        _default_resolve(monkeypatch, 64, QuantType.per_Tensor)
+
+
 _ROW_1STAGE = {
     "block_m": 64,
     "ksplit": 0,
@@ -1156,7 +1382,7 @@ _ROW_1STAGE = {
 def _tuned_1stage(monkeypatch, row, **kw):
     from aiter.moev2.migration import a8w8_blockscale
 
-    monkeypatch.setattr(tuned, "lookup", lambda problem: row)
+    _patch_lookup(monkeypatch, lambda problem: row)
     p = _problem(quant=QuantType.per_1x128, **kw)
     return resolver.resolve(p, a8w8_blockscale.SEGMENTS)
 
@@ -1237,7 +1463,7 @@ def test_1stage_rows_legacy_cannot_run_as_v2_does_go_back_to_legacy(monkeypatch)
 def test_a_1stage_row_of_the_twin_activation_is_retargeted(monkeypatch):
     from aiter.moev2.migration import a8w8_blockscale
 
-    monkeypatch.setattr(tuned, "lookup", lambda problem: _ROW_1STAGE)
+    _patch_lookup(monkeypatch, lambda problem: _ROW_1STAGE)
     args, kw = _key(quant=QuantType.per_1x128)
     args = args[:10] + (ActivationType.Gelu,) + args[11:]
     p = MoeProblem.from_legacy_key(*args, **kw, arch="gfx950", cu_num=256)
@@ -1280,9 +1506,8 @@ def test_a_1stage_plan_skips_the_lookup_after_the_sort(monkeypatch):
     }
     p = _problem(token=64, quant=QuantType.per_1x128)
     for first, declined in ((_ROW_1STAGE, False), (two_stage, True)):
-        monkeypatch.setattr(
-            tuned,
-            "lookup",
+        _patch_lookup(
+            monkeypatch,
             lambda q, first=first: first if q.shape.m == 64 else {"kernelName1": 1},
         )
         tuned.clear_cache()
@@ -1339,7 +1564,7 @@ def test_a_1stage_plan_runs_on_a_contiguous_input_and_sorts_in_the_row_mode(
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
     monkeypatch.setattr(asm, "get_gfx", lambda: "gfx950")
-    monkeypatch.setattr(tuned, "lookup", lambda problem: row)
+    _patch_lookup(monkeypatch, lambda problem: row)
     monkeypatch.setattr(hooks, "record_kernel", record_kernel)
     modes, inputs = [], []
     call = _a4w4_op_call()
@@ -1373,13 +1598,13 @@ def test_the_bypass_ranks_a_problem_with_a_1stage_row(monkeypatch):
 def test_the_relookup_logs_a_1stage_choice(monkeypatch, caplog):
     from aiter.moev2.migration import a8w8_ptok
 
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
     tuned.clear_cache()
     p = _problem(token=16, quant=QuantType.per_Token)
     # caplog listens on the root logger; aiter's logger does not propagate.
     monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
     with caplog.at_level(logging.INFO, logger="aiter"):
-        res = a8w8_ptok.LOCAL.relookup(p, 64)
+        res = a8w8_ptok.LOCAL.relookup(p, 64, None)
     assert res.plan.structure()[0] == ("sort", "asm.fmoe_1stage")
     assert "[fused_moe] using 1stage default for" in caplog.text
 
@@ -1394,13 +1619,14 @@ def test_a_tuned_asm_blockscale_row_runs_the_packed_stage1(monkeypatch):
         "kernelName1": "_ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_2tg_pf3E",
         "kernelName2": "moe_ck2stages_gemm2_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16",
     }
-    monkeypatch.setattr(tuned, "lookup", lambda problem: row)
+    _patch_lookup(monkeypatch, lambda problem: row)
     res = resolver.resolve(
         _problem(quant=QuantType.per_1x128), a8w8_blockscale.SEGMENTS
     )
     assert res.plan.structure()[0] == (
-        "sort", "quant.a1", "asm.stage1_1x128", "ck.gemm2"
+        "sort", "quant.a1_transposed", "asm.stage1_1x128", "ck.gemm2"
     )  # fmt: skip
+    assert res.plan.boundaries[1].scales == "transposed"
     assert res.metadata.stage1.func.__name__ == "asm_stage1"
 
 
@@ -1445,16 +1671,17 @@ def test_tuned_cache_clear_also_resets_path_caches():
         assert all(cache in tuned._CACHES for cache in caches)
 
 
-def test_v2_reads_and_resets_with_the_legacy_table(monkeypatch):
+def test_v2_does_not_read_the_legacy_table_and_resets_with_it(monkeypatch):
+    from aiter.moev2.dispatch import tuned_table
     from aiter.moev2.migration import a8w8_pt
 
     p = _problem()
-    keys, _ = tuned.lookup_keys(p)
-    key = keys[:7] + (str(p.activation.activation),) + keys[8:]
-    row = {"kernelName1": "", "kernelName2": "", "block_m": 64, "ksplit": 0}
-    monkeypatch.setattr(legacy, "cfg_2stages", ({key: row}, {}))
-    assert tuned.lookup(p) is row
-    a8w8_pt.LOCAL.resolve(p, False)
+    before = tuned_table.lookup(p)
+    row = {"kernelName1": "x", "kernelName2": "y", "block_m": 64, "ksplit": 0}
+    monkeypatch.setattr(legacy, "cfg_2stages", ({tuned.exact_key(p): row}, {}))
+    tuned.clear_cache()
+    assert tuned_table.lookup(p) == before
+    a8w8_pt.LOCAL.resolve(p, False, None)
     assert a8w8_pt.LOCAL.resolve.cache_info().currsize == 1
     legacy.get_2stage_cfgs.cache_clear()
     assert a8w8_pt.LOCAL.resolve.cache_info().currsize == 0
@@ -1501,6 +1728,64 @@ def test_a_gfx942_blockscale_flydsl_row_runs_or_falls_back_as_legacy(kwargs, pla
             assert "the CK block-scale pair (block_m=16)" in str(res.logs)
 
 
+@pytest.mark.parametrize("runs", [True, False], ids=["16-row", "kept"])
+def test_a_gfx942_blockscale_prefill_row_takes_the_16_row_pipeline_as_legacy(
+    monkeypatch, runs
+):
+    """With a row count (`num_local_tokens`), a 32/64-row prefill row runs the 16-row
+    pipeline where `config_runs` says that pipeline runs the call, and keeps its own
+    config elsewhere (#9553)."""
+    from moe_dispatch import arch_sim
+
+    import aiter.ops.flydsl.fused_moe_gfx942 as gfx942
+    from aiter.moev2.migration import a8w8_blockscale
+
+    config = next(
+        c
+        for c in gfx942.get_tune_space()
+        if gfx942.row_config(f"impl__flydsl_gfx942__{c}").use_prefill
+        and gfx942.row_config(f"impl__flydsl_gfx942__{c}").BLOCK_M > 16
+    )
+    asked = []
+
+    def config_runs(*args):
+        asked.append(args)
+        return runs
+
+    monkeypatch.setattr(gfx942, "config_runs", config_runs)
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        args, kw = _blockscale_gfx942_key(256, has_num_local_tokens=True)
+        p = MoeProblem.from_legacy_key(*args, **kw, arch=gfx, cu_num=cu_num)
+        name = f"impl__flydsl_gfx942__{config}"
+        block_m = gfx942.row_config(name).BLOCK_M
+        row = {"kernelName1": name, "kernelName2": "", "block_m": block_m}
+        row |= {"ksplit": 0, "run_1stage": 0}
+        _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+        legacy.get_2stage_cfgs.cache_clear()
+        ref = legacy.get_2stage_cfgs(*args, **kw)
+        legacy_asked, asked[:] = list(asked), []
+        res = resolver.resolve(p, a8w8_blockscale.SEGMENTS)
+    assert res.plan.structure()[0] == ("impl.whole_graph",)
+    assert (
+        asked
+        == legacy_asked
+        == [
+            (
+                gfx942.BLOCK_SCALE_SORTED_CONFIG,
+                256,
+                6144,
+                768,
+                128,
+                4,
+                QuantType.per_1x128,
+            )
+        ]
+    )
+    expected = gfx942.BLOCK_SCALE_SORTED_CONFIG if runs else config
+    assert res.plan.segments[0].params["kernel"] == f"impl__flydsl_gfx942__{expected}"
+    assert res.metadata.block_m == ref.block_m == (16 if runs else block_m)
+
+
 def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
     from moe_dispatch import arch_sim
 
@@ -1543,9 +1828,7 @@ def test_an_empty_kernel_name1_on_int8_weights_is_declined(monkeypatch, quant):
             monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", bypass)
             args, kwargs = _key(quant=quant, fp8=w, w=w)
             p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
-            keys, _ = tuned.lookup_keys(p)
-            key = keys[:7] + (str(p.activation.activation),) + keys[8:]
-            monkeypatch.setattr(legacy, "cfg_2stages", ({key: row}, {}))
+            _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
             legacy.get_2stage_cfgs.cache_clear()
             ref = legacy.get_2stage_cfgs(*args)
             assert legacy_stage1 in (None, ref.stage1.func.__name__)
@@ -1577,7 +1860,7 @@ def test_the_log_only_relookup_runs_after_the_sort(monkeypatch, caplog):
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
     monkeypatch.setattr(QuantA1, "run", stop)
     # caplog listens on the root logger; aiter's logger does not propagate.
     monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
@@ -1613,7 +1896,7 @@ def test_the_relookup_buckets_the_hidden_states_rows(monkeypatch):
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
-    monkeypatch.setattr(tuned, "lookup", lookup)
+    _patch_lookup(monkeypatch, lookup)
     monkeypatch.setattr(QuantA1, "run", stop)
     call = _per_tensor_op_call()
     call["hidden_states"] = torch.empty(3, 64, dtype=dtypes.bf16)
@@ -1642,7 +1925,7 @@ def _relookup_test_call(monkeypatch, row):
     def lookup(problem):
         return None if "act_scales" in problem.features else row
 
-    monkeypatch.setattr(tuned, "lookup", lookup)
+    _patch_lookup(monkeypatch, lookup)
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
     call = _per_tensor_op_call()
@@ -1694,7 +1977,7 @@ def test_a_call_whose_relookup_raises_is_declined(monkeypatch):
         if problem.shape.m == 4:
             raise RuntimeError("the second lookup raises")
 
-    monkeypatch.setattr(tuned, "lookup", lookup)
+    _patch_lookup(monkeypatch, lookup)
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
     call = _per_tensor_op_call()
@@ -1717,7 +2000,7 @@ def test_unshuffled_fp8_on_gfx950_raises_like_legacy(shuffle):
     # Load both tables first so their load messages are not in the compared logs.
     with captured_logs():
         legacy.get_2stage_cfgs.__wrapped__(*_key()[0])
-        tuned._default_table()
+        tuned_table.digest()
     with captured_logs() as legacy_logs, pytest.raises(RuntimeError) as legacy_error:
         legacy.get_2stage_cfgs.__wrapped__(*args, **kwargs)
     with captured_logs() as v2_logs, pytest.raises(RuntimeError) as v2_error:
@@ -1738,7 +2021,7 @@ def test_a_tuned_ck_row_on_unshuffled_gfx950_fp8_raises_before_logging(
         "block_m": 32,
         "ksplit": 0,
     }
-    monkeypatch.setattr(tuned, "lookup", lambda problem: row)
+    _patch_lookup(monkeypatch, lambda problem: row)
     # caplog listens on the root logger; aiter's logger does not propagate.
     monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
     with (
@@ -1928,7 +2211,7 @@ def test_two_stage_inputs_contiguous_and_a2_zeroed_like_legacy(
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
     monkeypatch.setattr(QuantA1, "run", quant_a1)
     monkeypatch.setattr(hooks, "record_kernel", record_kernel)
     monkeypatch.setattr(torch, "zeros", spy_zeros)
@@ -1976,7 +2259,7 @@ def test_stage_one_output_lives_until_the_run_returns(monkeypatch):
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
     monkeypatch.setattr(local.executor, "run", run)
     monkeypatch.setattr(QuantA1, "run", lambda self, qt, x, *a, **k: (x, None))
     monkeypatch.setattr(
@@ -2011,7 +2294,7 @@ def test_a_strided_input_is_copied_before_the_output_overlap_check(monkeypatch):
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
     monkeypatch.setattr(QuantA1, "run", stop)
     call = _per_tensor_op_call()
     buf = torch.empty(256, dtype=dtypes.bf16)
@@ -2037,7 +2320,7 @@ def _a4w4_problem(
 def _a4w4_resolve(monkeypatch, problem, row=None):
     from aiter.moev2.migration import a4w4
 
-    monkeypatch.setattr(tuned, "lookup", lambda p: row)
+    _patch_lookup(monkeypatch, lambda p: row)
     return resolver.resolve(problem, a4w4.SEGMENTS)
 
 
@@ -2364,7 +2647,7 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
     from aiter.ops.flydsl.moe_common import GateMode
 
     def resolve(problem, row=None):
-        monkeypatch.setattr(tuned, "lookup", lambda p: row)
+        _patch_lookup(monkeypatch, lambda p: row)
         return resolver.resolve(problem, a8w4.SEGMENTS)
 
     # Gate and up interleaved: the FlyDSL heuristic with fp8 names (Silu, SiTUv2) and
@@ -2461,12 +2744,77 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
         assert any(reason in m for _, m in res.logs), row
 
 
+def test_consistency_flags_come_from_the_boundaries(monkeypatch):
+    """`fuse_quant`, `skip_inter_quant` and `output_aux` are read off the plan's
+    boundaries (`resolver.boundary_flags`): an Opus layout GEMM2 reads the v2 layout,
+    which only a stage 1 quantizing the intermediate itself writes."""
+    from aiter.moev2.migration import a8w4
+
+    def resolve(problem, row):
+        _patch_lookup(monkeypatch, lambda p: row)
+        return resolver.resolve(problem, a8w4.SEGMENTS)
+
+    opus = {
+        "kernelName1": "opus_moe1_afp8_wfp4_bf16_t64x384_gs_qgb3_aff32_p2_fp8",
+        "kernelName2": "opus_moe2_layout_afp8_wfp4_fp8_t64x256x256_sbm64_rbn3584",
+        "block_m": 64,
+        "ksplit": 0,
+    }
+    flydsl = {
+        **opus,
+        "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w2_gui_fp8",
+    }
+    for row, gemm1 in ((opus, "opus.gemm1"), (flydsl, "flydsl.gemm1_q")):
+        res = resolve(_a8w4_problem(), row)
+        assert res.plan.structure()[0][2:] == (gemm1, "opus.gemm2")
+        inter = res.plan.boundaries[2]
+        assert (inter.rows, inter.scales) == ("expert_sorted", "v2")
+        m = res.metadata
+        assert m.skip_inter_quant and m.fuse_quant == "fp8" and m.output_aux is False
+        not_layout = {**row, "kernelName2": opus["kernelName2"].replace("_layout", "")}
+        m = resolve(_a8w4_problem(), not_layout).metadata
+        assert not m.skip_inter_quant and m.fuse_quant == "fp8"
+    plain = {**flydsl, "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w2_gui"}
+    assert "the chosen kernels disagree" in resolve(_a8w4_problem(), plain).declined
+    # The scatter epilog reads the auxiliary sort.
+    scatter = {
+        "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t128x256x256_bnt0_gui_fp8",
+        "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t128x256x256_scatter_sbm128",
+        "block_m": 128,
+        "ksplit": 0,
+    }
+    res = resolve(_a8w4_problem(), scatter)
+    assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2_scatter"
+    m = res.metadata
+    assert m.output_aux == "opus" and m.skip_inter_quant and m.fuse_quant == "fp8"
+
+
+def test_quant_a1_variants_write_their_scales(monkeypatch):
+    from aiter.moev2.segments import quant
+
+    seen = []
+
+    def get_quant(quant_type):
+        def run(x, scale=None, quant_dtype=None, num_rows=None, transpose_scale=False):
+            seen.append(transpose_scale)
+            return x, scale
+
+        return run
+
+    monkeypatch.setattr(quant, "get_quant", get_quant)
+    x = torch.zeros(2, 128, dtype=torch.bfloat16)
+    for segment in (quant.QuantA1(), quant.QuantA1Transposed()):
+        segment.run(QuantType.per_1x128, x, None, dtypes.fp8, None)
+        segment.run(QuantType.per_1x128, x.to(dtypes.fp8), x[:, :1], dtypes.fp8, None)
+    assert seen == [False, True]
+
+
 def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
     from aiter.moev2.migration import mxfp8
     from aiter.ops.flydsl.moe_common import GateMode
 
     def resolve(problem, row=None):
-        monkeypatch.setattr(tuned, "lookup", lambda p: row)
+        _patch_lookup(monkeypatch, lambda p: row)
         return resolver.resolve(problem, mxfp8.SEGMENTS)
 
     # The FlyDSL heuristic (gate/up interleaved, or w1 tagged as not interleaved) adds
@@ -2513,7 +2861,7 @@ def test_a16wi4_fallback_and_tuned_rows(monkeypatch):
     from aiter.moev2.migration import a16wi4
 
     def resolve(problem, row=None):
-        monkeypatch.setattr(tuned, "lookup", lambda p: row)
+        _patch_lookup(monkeypatch, lambda p: row)
         return resolver.resolve(problem, a16wi4.SEGMENTS)
 
     # The untuned fallback: one tile per token tier, no split-K, a warning.
@@ -2543,6 +2891,106 @@ def test_mxmoe_bias_flags_follow_the_kernel_names(monkeypatch):
     res = _a4w4_resolve(monkeypatch, p, _MXMOE_ROW)
     assert res.plan.structure()[0][1] == "mxmoe.gemm1_raw"
     assert res.metadata.stage2_has_bias and not res.metadata.has_bias
+
+
+def test_chosen_kernels_must_agree_on_boundaries(monkeypatch):
+    from aiter.moev2.dispatch.buf import Buf
+    from aiter.moev2.migration import a8w4
+
+    sorted16 = Buf("sorted", None, block_m=16)
+    assert Buf("sorted", None).mismatch(sorted16) is None
+    assert "bm=32" in Buf("sorted", None, block_m=32).mismatch(sorted16)
+
+    def boundary(plan, kind):
+        return next(b for b in plan.boundaries if b.kind == kind)
+
+    # MXMOE: the stage 1 name fixes the intermediate (fp4 unless FP8OUT), a layout
+    # GEMM2 name the intermediate it reads and the sort block (sbm).
+    p = _a4w4_problem(token=8, shape=_MXMOE_SHAPE, is_shuffled=True)
+    res = _a4w4_resolve(monkeypatch, p, _MXMOE_ROW)
+    assert resolver.plan_mismatch(p, res.plan) is None
+    assert boundary(res.plan, "sorted").block_m == 16
+    assert boundary(res.plan, "inter").fmt.dtype == dtypes.fp4x2
+    fp8_in = _MXMOE_ROW["kernelName2"].replace("_afp4_", "_afp8_")
+    declined = _a4w4_resolve(monkeypatch, p, {**_MXMOE_ROW, "kernelName2": fp8_in})
+    assert declined.plan is None
+    assert declined.declined.startswith("the chosen kernels disagree: mxmoe.gemm2")
+    assert f"reads inter:{str(dtypes.fp8).removeprefix('torch.')}/" in declined.declined
+    sbm32 = _MXMOE_ROW["kernelName2"].replace("_sbm16", "_sbm32")
+    # Legacy discards both rows before the check: the inline-sort one, and a plain
+    # stage 1 whose sort block is not the GEMM2's sbm.
+    res = _a4w4_resolve(monkeypatch, p, {**_MXMOE_ROW, "kernelName2": sbm32})
+    assert res.plan.source == "default"
+    assert any("inline-sort" in m for _, m in res.logs)
+    plain = "flydsl_mxmoe_g1_a4w4_16x128x256_hpf_nt_xcd4"
+    row = {**_MXMOE_ROW, "kernelName1": plain, "kernelName2": sbm32}
+    res = _a4w4_resolve(monkeypatch, p, row)
+    assert res.plan.source == "default"
+    assert any("sort block_m=16 and GEMM2" in m for _, m in res.logs)
+
+    # A FlyDSL layout GEMM2 with another sbm than the sort's block_m, declined before
+    # any segment builds; an fp8 GEMM2 input renames the GEMM2 for both stages.
+    from aiter.moev2.segments import mxfp4
+
+    layout = {
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": "flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w4_fp4",
+        "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32",
+    }
+    sbm64 = {**layout, "kernelName2": layout["kernelName2"].replace("_sbm32", "_sbm64")}
+
+    def no_build(self, p, params):
+        raise AssertionError("built")
+
+    with monkeypatch.context() as m:
+        m.setattr(mxfp4.FlydslGemm1Layout, "build", no_build)
+        m.setattr(mxfp4.FlydslLayoutGemm2, "build", no_build)
+        declined = _a4w4_resolve(m, _a4w4_problem(is_shuffled=True), sbm64)
+    assert declined.declined == (
+        "the chosen kernels disagree: flydsl_layout.gemm2 reads sorted:bm=64, "
+        "gets sorted:bm=32"
+    )
+    p = _a4w4_problem(is_shuffled=True, q_dtype_a2=dtypes.fp8)
+    res = _a4w4_resolve(monkeypatch, p, layout)
+    assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2"
+    assert res.metadata.stage1.keywords["out_dtype"] == "fp8"
+    assert boundary(res.plan, "inter").fmt.dtype == dtypes.fp8
+
+    # A FlyDSL stage 1 writes what its layout GEMM2 reads.
+    _patch_lookup(
+        monkeypatch,
+        lambda p: {
+            "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w4_gui_fp8",
+            "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t32x128x256_reduce_nt_sbm32",
+            "block_m": 32,
+            "ksplit": 0,
+        },
+    )
+    res = resolver.resolve(_a8w4_problem(), a8w4.SEGMENTS)
+    assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2"
+    assert boundary(res.plan, "inter").fmt.dtype == dtypes.fp8
+
+    # Opus stage 1 runs its own block_m, which must be the plan's and the sort's.
+    _patch_lookup(
+        monkeypatch,
+        lambda p: {
+            "kernelName1": "opus_moe1_afp8_wfp4_bf16_t64x384_gs_qgb3_aff32_p2_fp8",
+            "kernelName2": "opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm64_rbn3584",
+            "block_m": 64,
+            "ksplit": 0,
+        },
+    )
+    p = _a8w4_problem()
+    plan = resolver.resolve(p, a8w4.SEGMENTS).plan
+    assert resolver.plan_mismatch(p, plan) is None
+    other = dataclasses.replace(plan, params=plan.params.replace(block_m=32))
+    assert resolver.plan_mismatch(p, other) == "opus.gemm1 has block_m=64, the plan 32"
+    sort, *rest = plan.segments
+    sort = dataclasses.replace(sort, params=Params(block_m=32))
+    other = dataclasses.replace(plan, segments=(sort, *rest), params=Params())
+    assert resolver.plan_mismatch(p, other) == "opus.gemm1 has block_m=64, sort 32"
 
 
 def test_claims_split_mxfp4_weights_by_activation_format(monkeypatch):
@@ -2652,6 +3100,10 @@ def test_why_not_names_the_per_path_refusals(monkeypatch):
 
 
 def test_a4w4_tuned_rows_pick_the_mxmoe_and_layout_v2_segments(monkeypatch):
+    def legacy_prequant(m):
+        # fused_moe_2stages: MXMOE stage 1 with the Opus aux sort, block_m not 16.
+        return m.prequant or (m.output_aux == "opus" and m.block_m != 16)
+
     p = _a4w4_problem(token=8, shape=_MXMOE_SHAPE, is_shuffled=True)
     res = _a4w4_resolve(monkeypatch, p, _MXMOE_ROW)
     # The inline-quant stage 1 quantizes the activations itself: no quant.a1 segment.
@@ -2667,6 +3119,27 @@ def test_a4w4_tuned_rows_pick_the_mxmoe_and_layout_v2_segments(monkeypatch):
         "fp4",
         False,
     )
+    # A1 is quantized before stage 1 (quant.a1) where legacy's prequant says so.
+    assert ("quant.a1" in res.plan.structure()[0]) is legacy_prequant(m) is False
+    # Another block_m: quant.a1 runs, as legacy's override of the recorded False.
+    row = dict(
+        _MXMOE_ROW,
+        block_m=128,
+        kernelName1="flydsl_mxmoe_g1_a4w4_128x256x256_xcd4",
+        kernelName2="flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x128_reduce_sbm128",
+    )
+    res = _a4w4_resolve(monkeypatch, p, row)
+    assert res.plan.structure()[0] == (
+        "sort.aux", "quant.a1", "mxmoe.gemm1", "mxmoe.gemm2"
+    )  # fmt: skip
+    m = res.metadata
+    assert (m.block_m, m.output_aux, m.fuse_quant, m.prequant) == (
+        128,
+        "opus",
+        "fp4",
+        False,
+    )
+    assert ("quant.a1" in res.plan.structure()[0]) is legacy_prequant(m) is True
     row = {
         "block_m": 32,
         "ksplit": 0,
@@ -2792,8 +3265,9 @@ def test_the_call_plan_fixes_what_legacy_decides_on_every_call(monkeypatch):
         *names[2:],
     )
     assert fused.boundaries == res.plan.boundaries[1:]
-    # GEMM1 reads its sorted routing: a side output.
-    assert fused.side_outputs == ((buf.Buf("sorted", None),), ())
+    # GEMM1 reads its sorted routing: a side output, at the plan's block_m.
+    sorted_buf = buf.Buf("sorted", None, block_m=int(fused.params.block_m))
+    assert fused.side_outputs == ((sorted_buf,), ())
     assert fused.segments[0].segment.produces(p, fused.segments[0].params).kind == (
         "tokens"
     )
@@ -2825,7 +3299,7 @@ def test_the_call_plan_fixes_what_legacy_decides_on_every_call(monkeypatch):
     # Only `per_1x32` plans depend on the call.
     from aiter.moev2.migration import a8w8_pt
 
-    monkeypatch.setattr(tuned, "lookup", lambda problem: None)
+    _patch_lookup(monkeypatch, lambda problem: None)
     ck = resolver.resolve(_problem(), a8w8_pt.SEGMENTS)
     facts = CallFacts(force_reduce=True, decode_inputs=True)
     assert resolver.for_call(dataclasses.replace(_problem(), call=facts), ck) is ck.plan
@@ -2840,7 +3314,7 @@ _UNSORTED_ROW = {
 def test_an_unsorted_stage_1_row_runs_without_a_sort_where_the_call_allows(
     monkeypatch,
 ):
-    from aiter.moev2.segments.mxfp4 import MxmoeGemm1Raw, MxmoeGemm1Unsorted
+    from aiter.moev2.segments.mxfp4 import MxmoeGemm1Raw, MxmoeGemm1Unsorted, mx_inter
 
     p = _a4w4_problem(token=2, shape=_MXMOE_SHAPE, is_shuffled=True)
     allowed = dataclasses.replace(p, call=CallFacts(unsorted_routes=True))
@@ -2855,8 +3329,12 @@ def test_an_unsorted_stage_1_row_runs_without_a_sort_where_the_call_allows(
     res, base = resolve(allowed), resolve(p)
     assert (res.plan.structure()[0], base.plan.structure()[0]) == (fused, raw)
     assert res.logs == base.logs
-    assert res.plan.boundaries == (buf.Buf("inter", None, "mxmoe_sorted"),)
-    assert res.plan.side_outputs == ((buf.Buf("sorted", None, "route_blocks"),),)
+    assert res.plan.boundaries == (
+        buf.Buf("inter", mx_inter("fp4"), rows="expert_sorted", scales="mxmoe"),
+    )
+    assert res.plan.side_outputs == (
+        (buf.Buf("sorted", None, rows="route_blocks", block_m=16),),
+    )
     assert "call fact unsorted_routes is not True" in (
         MxmoeGemm1Unsorted().reject_reason(p)
     )
@@ -3097,7 +3575,7 @@ def test_situv2_asm_rows_discarded_on_preshuffled_weights(monkeypatch):
         "kernelName1": "_ZN5aiter46fmoe_bf16_pertokenMXfp4_g1u1_flat_situv2_16x32E",
         "kernelName2": "",
     }
-    monkeypatch.setattr(tuned, "lookup", lambda p: row)
+    _patch_lookup(monkeypatch, lambda p: row)
 
     def resolve(**kwargs):
         kwargs = {"situ_beta": 4.0, "situ_linear_beta": 25.0, **kwargs}
@@ -3138,7 +3616,7 @@ def test_swiglu_asm_rows_discarded_for_calls_they_cannot_run(monkeypatch):
     }
 
     def resolve(row, **kwargs):
-        monkeypatch.setattr(tuned, "lookup", lambda p: row)
+        _patch_lookup(monkeypatch, lambda p: row)
         p = _a16w4_problem(
             ActivationType.Swiglu, token=1, shape=(6144, 768, 129, 5), **kwargs
         )
@@ -3185,7 +3663,7 @@ def test_gfx942_mxfp8_asm_rows_as_legacy(monkeypatch):
         "kernelName2": "",
     }
     monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
-    monkeypatch.setattr(tuned, "lookup", lambda p: row)
+    _patch_lookup(monkeypatch, lambda p: row)
 
     def resolve(activation=ActivationType.Situv2, **kwargs):
         kwargs = {"situ_beta": 4.0, "situ_linear_beta": 25.0, **kwargs}
@@ -3210,9 +3688,7 @@ def test_gfx942_mxfp8_asm_rows_as_legacy(monkeypatch):
     assert res.plan.source == "default"
     # Legacy checks a row that also names a stage 2 with its CK-Tile / Opus discards
     # first; v2 declines it.
-    monkeypatch.setattr(
-        tuned, "lookup", lambda p: {**row, "kernelName2": "cktile_a8w4_bm32"}
-    )
+    _patch_lookup(monkeypatch, lambda p: {**row, "kernelName2": "cktile_a8w4_bm32"})
     _, res, warnings = resolve(has_stage1_bias=True)
     assert warnings == [] and res.plan is None
     shape = (7168, 512, 896, 16)
@@ -3238,8 +3714,7 @@ def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch):
 
     def select(primary, fp8_primary, env="1", problem=p):
         monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", env)
-        monkeypatch.setattr(tuned, "table_for", lambda problem: (primary, {}))
-        monkeypatch.setattr(tuned, "stage2_fp8_table", lambda: (fp8_primary, {}))
+        _v2_reads(monkeypatch, (primary, {}), (fp8_primary, {}), raw=True)
         logs = []
         return resolver.select_row(problem, logs), logs
 
@@ -3250,12 +3725,12 @@ def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch):
     )
     # A row of a smaller token tier does not replace a row of this tier.
     assert select({at(131072): main}, {at(32768): fp8}) == (main, [])
-    assert select({at(32768): main}, {at(32768): fp8})[0] is fp8
-    assert select({}, {at(32768): fp8})[0] is fp8
+    assert select({at(32768): main}, {at(32768): fp8})[0] == fp8
+    assert select({}, {at(32768): fp8})[0] == fp8
     assert select({at(131072): main}, {at(131072): fp8}, env="0") == (main, [])
     # Not with a runtime SiLU limit tag (the limit table's row stands).
     limited = _problem(token=131072, swiglu_limit=7.0)
-    assert select({at(131072): main}, {at(131072): fp8}, problem=limited)[0] is main
+    assert select({at(131072): main}, {at(131072): fp8}, problem=limited)[0] == main
 
 
 def test_padded_mxfp4_calls_reuse_the_flat_row_of_the_logical_width(monkeypatch):
@@ -3272,7 +3747,7 @@ def test_padded_mxfp4_calls_reuse_the_flat_row_of_the_logical_width(monkeypatch)
         keys = p.log_keys()
         logical = keys[:4] + (512,) + keys[5:7] + (str(p.activation.activation),)
         primary = {logical + keys[8:]: row}
-        monkeypatch.setattr(tuned, "table_for", lambda problem: (primary, {}))
+        _v2_reads(monkeypatch, (primary, {}), raw=True)
         logs = []
         return resolver.select_row(p, logs), logs
 
@@ -3284,7 +3759,7 @@ def test_padded_mxfp4_calls_reuse_the_flat_row_of_the_logical_width(monkeypatch)
             f"{p.log_keys()} with intermediate_pad=128"
         )
         assert select(p, row) == (row, [(logging.INFO, line)])
-        assert select(problem(ActivationType.Gelu), row)[0] is row
+        assert select(problem(ActivationType.Gelu), row)[0] == row
     flat = {"run_1stage": 1, "flat": int(AsmMoeMode.NO_SORT)}
     for p, row in (
         (problem(), {"run_1stage": 1, "flat": int(AsmMoeMode.SORTED)}),
@@ -3309,6 +3784,196 @@ def _legacy_and_v2(path, args, kwargs):
         v2 = path.LOCAL.dispatch_record(args, kwargs)
     v2 = None if v2 is None else record.normalize(v2)
     return (record.normalize(ref), legacy_logs), (v2, v2_logs)
+
+
+_CK_BLOCKSCALE = (
+    (
+        "moe_ck2stages_gemm1_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_"
+        "Nswizzle0_Quant4_MulRoutedWeight0_silu_F8_F8_B16"
+    ),
+    (
+        "moe_ck2stages_gemm2_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_"
+        "Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16"
+    ),
+)
+_ASM_BLOCKSCALE = "_ZN5aiter47fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_32x128E"
+
+
+def _both_read_limit(monkeypatch, tag, rows):
+    """Give legacy's swiglu_limit table and v2's the rows `rows` (`{legacy key: row}`)
+    under `tag`, and no others."""
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.dispatch import tuned_table
+
+    columns = tuned.index_columns(False)
+    # Merged here, so legacy logs no merge while the caller captures its lines.
+    assert AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+    limit_file = AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE
+    monkeypatch.setattr(legacy, "cfg_2stages_by_limit_tag", {})
+    legacy.cfg_2stages_by_limit_tag[limit_file, tag] = (rows, {})
+    held = tuned_table.Table()
+    for key, row in rows.items():
+        cells = tuned_table.legacy_cells(row, str(key))
+        held.cells[tuned_table.legacy_key(columns, key)] = cells
+    monkeypatch.setattr(tuned_table, "_default_limit", lambda: {tag: held})
+
+
+def _outcome(run, *args, **kwargs):
+    """`(record, log lines)` of `run(*args, **kwargs)`, the error's record where it
+    raises as dispatch does."""
+    from moe_dispatch import record
+    from moe_dispatch.differential import captured_logs
+
+    with captured_logs() as logs:
+        try:
+            out = record.normalize(run(*args, **kwargs))
+        except (ValueError, NotImplementedError) as error:
+            out = record.error_record(error)
+    return out, logs
+
+
+def _clamped_case(case):
+    """`(path, arch, args, kwargs, limit row, main row, env)` of a clamped SiLU call."""
+    from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok
+
+    ck = {"kernelName1": _CK_BLOCKSCALE[0], "kernelName2": _CK_BLOCKSCALE[1]}
+    ck |= {"block_m": 16, "ksplit": 0, "run_1stage": 0}
+    asm = {"kernelName1": _ASM_BLOCKSCALE, "kernelName2": "", "block_m": 32}
+    asm |= {"ksplit": 0, "run_1stage": 1}
+    shape = (2048, 768, 128, 8)
+    path, arch, quant, limit, main, env = (
+        a8w8_blockscale,
+        "gfx942",
+        "per_1x128",
+        ck,
+        asm,
+        {},
+    )
+    kwargs = {"swiglu_limit": 7.0, "is_shuffled": True}
+    token = 1
+    if case == "split_limit_row":
+        limit = {**ck, "ksplit": 2}
+    elif case == "limit_row_ksplit_1":
+        limit = {**ck, "ksplit": 1}
+    elif case == "no_limit_row":
+        limit = None
+    elif case == "ksplit_env":
+        limit, main, env = None, None, {"AITER_KSPLIT": "4"}
+    elif case == "blockscale_heuristic":
+        limit, main, token = None, None, 64
+    elif case in ("flydsl_default", "flydsl_default_ep"):
+        path, quant, limit, main, token = a8w8_ptok, "per_Token", None, None, 64
+        shape = (2048, 192, 128, 8)
+        kwargs |= {"is_ep": case == "flydsl_default_ep"}
+    elif case == "one_stage_heuristic":
+        path, arch, quant, limit, main, token = (
+            a8w8_ptok,
+            "gfx950",
+            "per_Token",
+            None,
+            None,
+            64,
+        )
+    elif case == "per_tensor":
+        path, arch, quant, limit, main, token = (
+            a8w8_pt,
+            "gfx950",
+            "per_Tensor",
+            None,
+            None,
+            64,
+        )
+    args = (token, *shape, dtypes.bf16, "fp8", "fp8", getattr(QuantType, quant), True)
+    args += (ActivationType.Silu, False, 0, 0)
+    return path, arch, args, kwargs, limit, main, env
+
+
+@pytest.mark.parametrize(
+    "case, outcome",
+    [
+        ("limit_row", "the limit row"),
+        ("split_limit_row", "ValueError: Incompatible runtime SiLU limit tuning row"),
+        ("limit_row_ksplit_1", "the limit row"),
+        ("no_limit_row", "discarding tuned config"),
+        ("ksplit_env", "run_1stage = False, xbf16 = False, ksplit = 4"),
+        ("blockscale_heuristic", "run_1stage = False"),
+        ("flydsl_default", "impl__flydsl_gfx942__"),
+        ("flydsl_default_ep", "NotImplementedError: fused_moe cannot apply"),
+        ("one_stage_heuristic", "run_1stage = True"),
+        ("per_tensor", "using 2stage default"),
+    ],
+)
+def test_clamped_silu_calls_run_as_legacy_runs_them(monkeypatch, case, outcome):
+    """A positive finite swiglu_limit on a SiLU call of the a8w8 paths: its
+    swiglu_limit table row (raising for one whose kernels do not clamp), else the main
+    row unless its kernels cannot clamp, the gfx942 FlyDSL whole graph where CK cannot
+    clamp, and otherwise 2-stage without split-K, against legacy."""
+    from moe_dispatch import arch_sim
+
+    path, arch, args, kwargs, limit, main, env = _clamped_case(case)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with arch_sim.simulated_arch(arch) as (gfx, cu_num):
+        args = tuple(dtypes.fp8 if a == "fp8" else a for a in args)
+        p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+        key = tuned.exact_key(p)
+        _both_read(monkeypatch, ({key: main} if main else {}, {}))
+        _both_read_limit(monkeypatch, "swiglu_limit=7", {key: limit} if limit else {})
+        legacy.get_2stage_cfgs.cache_clear()
+        want = _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
+        got = _outcome(path.LOCAL.dispatch_record, args, kwargs)
+    assert got == want
+    out, text = want[0], str(want)
+    assert outcome in text or (
+        outcome == "the limit row" and limit["kernelName1"] in text
+    )
+    if "error" not in out:
+        assert out["ksplit"] == 0 and not out.get("run_1stage")
+
+
+def test_the_shipped_swiglu_limit_rows_run_as_legacy_runs_them():
+    """Every row of the shipped swiglu_limit tables under its limit, in the tuned-key
+    variants and with a row count: v2 dispatches it as legacy does (the plan, the log
+    lines, or the error)."""
+    import pandas as pd
+    from moe_dispatch import arch_sim, keys
+    from moe_dispatch.differential import as_v2_record
+
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.migration import a8w8_blockscale, a8w8_ptok
+
+    owners = {QuantType.per_Token: a8w8_ptok, QuantType.per_1x128: a8w8_blockscale}
+    checked = collections.Counter()
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        frame = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE)
+        frame = frame[~frame["_tag"].str.endswith(tuned.FLYDSL_FALLBACK_TAG)]
+        assert set(zip(frame["gfx"], frame["cu_num"])) == {(gfx, cu_num)}
+        for _, row in frame.iterrows():
+            limit = float(row["_tag"].removeprefix("swiglu_limit="))
+            combo = keys._row_combo(row, dtypes.fp8)
+            for variant, extra in itertools.product(
+                keys.TUNED_VARIANTS, ({}, {"has_num_local_tokens": True})
+            ):
+                extra = {"swiglu_limit": limit, **extra}
+                key = keys._make_key(
+                    "tuned", variant, keys._row_shape(row), combo, extra
+                )
+                args, kwargs = key.args, key.call_kwargs()
+                legacy.get_2stage_cfgs.cache_clear()
+                if not checked:
+                    # Legacy logs its first read of the table.
+                    _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
+                want, want_logs = _outcome(
+                    legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs
+                )
+                path = owners[combo[4]].LOCAL
+                out, logs = _outcome(path.dispatch_record, args, kwargs)
+                assert (out, logs) == (as_v2_record(want), want_logs), key.label()
+                checked[str(combo[4]), "error" in out] += 1
+    assert checked == {
+        ("QuantType.per_1x128", False): 96,
+        ("QuantType.per_Token", False): 90,
+    }
 
 
 def test_main_legacy_rows_against_legacy(monkeypatch):
@@ -3337,7 +4002,7 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
             tuned.index_columns(False),
             False,
         )
-        monkeypatch.setattr(legacy, "cfg_2stages_stage2_fp8", (fp8_table[0], {}))
+        _both_read(monkeypatch, fp8=(fp8_table[0], {}))
         monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
         for token in (8192, 16384, 32768, 65536, 131072):
             args = (token, 8192, 256, 513, 11, *fp4, ActivationType.Silu, False, 0, 0)
@@ -3346,7 +4011,7 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
             assert (v2, v2_logs) == (ref, logs), token
         key = next(k for k in fp8_table[0] if k[2] == 32768)
         main_table = ({key[:2] + (131072,) + key[3:]: fp8_table[0][key]}, {})
-        monkeypatch.setattr(legacy, "cfg_2stages", main_table)
+        _both_read(monkeypatch, main_table)
         (ref, logs), (v2, v2_logs) = _legacy_and_v2(a4w4, args, {})
         assert not any("using the stage2 FP8 row" in m for _, m in logs)
         assert (v2, v2_logs) == (ref, logs)
@@ -3361,7 +4026,6 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
             situ_linear_beta=25.0,
         ).legacy_key()
         p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
-        keys, _ = tuned.lookup_keys(p)
         row = {
             "block_m": 32,
             "ksplit": 0,
@@ -3371,8 +4035,7 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
             "kernelName1": "_ZN5aiter50fmoe_bf16_pertokenMXfp4Fp8_g1u1_novs_situv2_32x256E",
             "kernelName2": "",
         }
-        key = keys[:7] + (str(p.activation.activation),) + keys[8:]
-        monkeypatch.setattr(legacy, "cfg_2stages", ({key: row}, {}))
+        _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
         (ref, logs), (v2, v2_logs) = _legacy_and_v2(a16w4, args, kwargs)
         assert any("discarding gfx942 MXFP8" in m for _, m in logs)
         assert (v2, v2_logs) == (ref, logs)
@@ -3455,7 +4118,8 @@ class _FallbackCall(dict):
 def _stub_peeks(monkeypatch, local, peeks):
     """`_peek_key` answers from `peeks`, keyed on the fallback flag the kwargs set."""
 
-    def peek_key(self, args, kwargs, arch, cu_num, token):
+    def peek_key(self, args, kwargs, arch, cu_num, token, cells=None):
+        assert cells is None
         flag = next(
             (k for k in ("_exclude_mxmoe", "_disable_inline_sort") if kwargs.get(k)),
             None,
@@ -3567,10 +4231,11 @@ def test_a4w4_run_warns_then_dispatches_the_fallback_key(monkeypatch, caplog):
     monkeypatch.setattr(
         a4w4.LOCAL,
         "mxfp4_fallbacks",
-        lambda *key: checked.append(key[-1]) or fallbacks,
+        lambda *key: checked.append(key[-2]) or fallbacks,
     )
 
-    def dispatch(args, kwargs, arch, cu_num, token, emit=True):
+    def dispatch(args, kwargs, arch, cu_num, token, emit=True, cells=None):
+        assert cells is None
         kwargs = {k: v for k, v in kwargs if v}
         if emit:
             local.logger.warning(f"lookup {kwargs}")
@@ -3625,7 +4290,7 @@ def test_a4w4_run_warns_then_dispatches_the_fallback_key(monkeypatch, caplog):
 def test_a4w4_mxmoe_fallback_key_resolves_without_the_row(monkeypatch):
     from aiter.moev2.migration import a4w4, local
 
-    monkeypatch.setattr(tuned, "lookup", lambda p: _MXMOE_BM128_ROW)
+    _patch_lookup(monkeypatch, lambda p: _MXMOE_BM128_ROW)
     monkeypatch.setattr(
         local.api,
         "problem_from_key",
@@ -3678,9 +4343,11 @@ def test_the_relookup_ignores_disable_inline_sort(monkeypatch):
     from aiter.moev2.migration import a4w4
 
     seen = []
-    monkeypatch.setattr(a4w4.LOCAL, "resolve", lambda p, relookup: seen.append(p))
+    monkeypatch.setattr(
+        a4w4.LOCAL, "resolve", lambda p, relookup, cells: seen.append(p)
+    )
     p = _a4w4_problem(_disable_inline_sort=True, config_file="/tmp/t.csv")
-    a4w4.LOCAL._relookup(p, 128)
+    a4w4.LOCAL._relookup(p, 128, None)
     assert dict(seen[0].extras) == {"tuned_table": "/tmp/t.csv"}
 
 
@@ -3758,7 +4425,7 @@ def test_fhmoe_stages_run_the_flydsl_kernels_through_the_fhmoe_wrappers(monkeypa
     from aiter.moev2.segments import flydsl_fhmoe
     from aiter.ops.flydsl.moe_common import GateMode
 
-    monkeypatch.setattr(tuned, "lookup", lambda p: None)
+    _patch_lookup(monkeypatch, lambda p: None)
     p = _mxfp8_problem(gate_mode=GateMode.INTERLEAVE, gate_up_interleave=True)
     plain = resolver.resolve(p, mxfp8.SEGMENTS)
     res = resolver.resolve(api.fhmoe_problem(p), fhmoe.SEGMENTS)
@@ -3953,7 +4620,7 @@ def test_fhmoe_dispatches_a_full_fhmoe_call(monkeypatch):
     from aiter.moev2.shapes import get_padded_M
     from aiter.ops.flydsl.moe_common import GateMode
 
-    monkeypatch.setattr(tuned, "lookup", lambda p: None)
+    _patch_lookup(monkeypatch, lambda p: None)
     experts, model_dim, inter_dim, topk, token = 9, 256, 128, 3, 4
     params = inspect.signature(fhmoe_).parameters
     call = {
@@ -4033,3 +4700,1510 @@ def test_shape_is_frozen():
         s.m = 3
     assert ActSpec("silu").activation == ActivationType.Silu
     assert WeightLayout("16x16", "separated").g1u1
+
+
+# 5.1 tuning candidates
+
+
+def test_param_space_matches_the_legacy_tuner_for_every_key():
+    _subprocess_check("param_space_checks.py")
+
+
+def _tuning_problem(
+    activation=ActivationType.Silu,
+    quant=QuantType.per_Token,
+    g1u1=True,
+    dtype=dtypes.bf16,
+    **kw,
+):
+    fp8 = dtypes.fp8
+    args = (64, 7168, 256, 256, 8, dtype, fp8, fp8, quant, g1u1, activation)
+    args += (kw.pop("doweight", False), 0, 0)
+    return MoeProblem.from_legacy_key(*args, **kw, arch="gfx950", cu_num=256)
+
+
+def test_segments_list_no_candidates_by_default():
+    assert Segment().param_space(_tuning_problem()) == ()
+
+
+def test_ck_param_space_lists_the_codegen_instances():
+    from aiter.moev2.segments import ck
+    from aiter.moev2.segments.defaults import TUNE_BLOCK_MS
+
+    for segment, stage in ((ck.CkGemm1(), 1), (ck.CkGemm2(), 2)):
+        space = segment.param_space(_tuning_problem())
+        assert space
+        for params in space:
+            assert params["kernel"].startswith(f"moe_ck2stages_gemm{stage}_")
+            assert params["block_m"] in TUNE_BLOCK_MS and params["nt"] is False
+        blockscale = segment.param_space(_tuning_problem(quant=QuantType.per_1x128))
+        plain = [p for p in blockscale if "Splitk" not in p["kernel"]]
+        kernels = collections.Counter(p["kernel"] for p in plain)
+        assert kernels and set(kernels.values()) == {2}
+        assert {p["nt"] for p in blockscale} == {False, True}
+        assert {p.get("ksplit") for p in plain} == ({0} if stage == 1 else {None})
+        assert {p.get("ksplit") for p in space} == {None}
+
+
+def test_ck_param_space_lists_the_1x128_split_k_codegen_list(monkeypatch):
+    from aiter.moev2.dispatch import coverage
+    from aiter.moev2.migration import a8w8_blockscale as path
+    from aiter.moev2.segments import ck
+
+    def split_k(problem, suffix="_B16"):
+        act, doweight = problem.activation.kind, "doweight_stage1" in problem.features
+        space = ck.CkGemm1().param_space(problem)
+        assert all(f"_{act}_" in p["kernel"] for p in space)
+        assert all(f"MulRoutedWeight{int(doweight)}" in p["kernel"] for p in space)
+        assert all(("Splitk" in p["kernel"]) == bool(p.get("ksplit")) for p in space)
+        out = collections.defaultdict(set)
+        for p in space:
+            if p.get("ksplit"):
+                assert p["kernel"].endswith(suffix), p["kernel"]
+                parts = p["kernel"].split("_")
+                out[parts[3], parts[6]].add((p["ksplit"], p["block_m"], p["nt"]))
+        return out
+
+    blockscale = functools.partial(_tuning_problem, quant=QuantType.per_1x128)
+    space = split_k(blockscale())
+    # 7168: split-K 2, 4, 7 and 8 leave multiples of 128.
+    every = {(k, nt) for k in (2, 4, 7, 8) for nt in (False, True)}
+    assert space == {
+        ("128x16x128x128", "v1"): {(k, 16, nt) for k, nt in every},
+        ("256x16x128x256", "v1"): {(k, 16, nt) for k, nt in every},
+        ("256x32x128x128", "v1"): {(k, 32, nt) for k, nt in every},
+        ("256x64x128x128", "v1"): {(k, 64, nt) for k, nt in every},
+        ("256x64x128x128", "v3"): {(k, 64, nt) for k, nt in every},
+    }
+    assert split_k(blockscale(dtype=dtypes.fp16), "_F16") == space
+    assert split_k(blockscale(ActivationType.Gelu)) == space
+    assert split_k(blockscale(doweight=True)) == space
+    # The split-K post-activation does Silu and Gelu only, without the clamp.
+    assert not split_k(blockscale(ActivationType.GeluTanh))
+    assert not split_k(blockscale(swiglu_limit=7.0))
+    # 0 and inf are no clamp, as in legacy.
+    assert split_k(blockscale(swiglu_limit=0.0)) == space
+    assert split_k(blockscale(swiglu_limit=math.inf)) == space
+    assert not split_k(_tuning_problem())
+    assert not any(
+        "Splitk" in p["kernel"] for p in ck.CkGemm2().param_space(blockscale())
+    )
+
+    # A shipped row (qwen3_235b, 2 tokens): its kernel, `block_m` and split-K.
+    fp8 = dtypes.fp8
+    args = (2, 4096, 384, 128, 8, dtypes.bf16, fp8, fp8, QuantType.per_1x128, True)
+    p = MoeProblem.from_legacy_key(
+        *args, ActivationType.Silu, False, 0, 0, arch="gfx950", cu_num=256
+    )
+    stage1 = (
+        "moe_ck2stages_gemm1_256x32x128x128_1x4_MulABScaleExpertWeightA8W8blkscale"
+        "Splitk_v1_Nswizzle0_Quant4_MulRoutedWeight0_silu_F8_F8_B16"
+    )
+    stage2 = (
+        "moe_ck2stages_gemm2_256x32x128x128_1x4_MulABScaleExpertWeightA8W8blkscale"
+        "_v1_Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16"
+    )
+    assert Params(kernel=stage1, block_m=32, nt=False, ksplit=4) in (
+        ck.CkGemm1().param_space(p)
+    )
+    at_3072 = dataclasses.replace(p, shape=dataclasses.replace(p.shape, model_dim=3072))
+    ksplits = {k for k, _, _ in split_k(at_3072)[("256x32x128x128", "v1")]}
+    assert ksplits == {2, 3, 4, 6, 8}
+    plain = stage1.replace("Splitk", "")
+    assert Params(kernel=plain, block_m=32, nt=False, ksplit=0) in (
+        ck.CkGemm1().param_space(p)
+    )
+    for kernel, ksplit in ((stage1, 4), (plain, 0)):
+        row = {"block_m": 32, "ksplit": ksplit, "run_1stage": 0, "nt": 0}
+        row |= {"kernelName1": kernel, "kernelName2": stage2}
+        _patch_lookup(monkeypatch, lambda _, row=row: row)
+        res = resolver.resolve(p, path.SEGMENTS)
+        assert res.plan.source == "tuned", res.declined
+        assert res.metadata.ksplit == ksplit
+        keywords = res.metadata.stage1.keywords
+        assert (keywords["kernelName"], keywords["splitk"]) == (kernel, ksplit)
+        reasons = coverage.param_reasons(p, res.plan)
+        assert [s.name for s, _ in reasons] == ["ck.gemm1", "ck.gemm2"]
+        assert all(reason is None for _, reason in reasons), reasons
+
+
+def test_ck_param_space_lists_the_activations_the_codegen_builds():
+    from aiter.moev2.segments import ck
+
+    for activation in (ActivationType.Swiglu, ActivationType.GeluTanh):
+        space = ck.CkGemm1().param_space(_tuning_problem(activation))
+        assert space, activation
+        assert all(f"_{activation.name.lower()}_" in p["kernel"] for p in space)
+    # Legacy's CK codegen maps no SiTUv2 (`ACT_OP_MAP`): its tuner raises there.
+    assert ck.CkGemm1().param_space(_tuning_problem(ActivationType.Situv2)) == ()
+
+
+def test_param_space_lists_no_1x128_swiglu_ck_module_kernel():
+    from aiter.moev2.segments import asm, ck
+
+    segments = (ck.CkGemm1(), ck.CkGemm2(), asm.AsmStage1Blockscale())
+    blockscale = functools.partial(_tuning_problem, quant=QuantType.per_1x128)
+    for segment in segments:
+        assert segment.param_space(blockscale(ActivationType.GeluTanh)), segment.name
+        assert segment.param_space(blockscale(ActivationType.Swiglu)) == ()
+    # Only 1x128: the per-token Swiglu module builds.
+    assert ck.CkGemm2().param_space(_tuning_problem(ActivationType.Swiglu))
+
+
+def test_asm_stage1_param_space_reads_the_arch_kernel_table(monkeypatch, tmp_path):
+    import aiter.jit.core
+    from aiter.moev2.segments import asm
+
+    space = asm.AsmStage1().param_space(_tuning_problem())
+    assert space and all("pertokenFp8_g1u1" in p["kernel"] for p in space)
+    doweight = asm.AsmStage1().param_space(_tuning_problem(doweight=True))
+    assert doweight and all("_doweight_" in p["kernel"] for p in doweight)
+    blockscale = asm.AsmStage1Blockscale().param_space(
+        _tuning_problem(quant=QuantType.per_1x128)
+    )
+    assert blockscale and all("_blockscale_" in p["kernel"] for p in blockscale)
+    assert asm.AsmStage1().param_space(_tuning_problem(quant=QuantType.per_1x128)) == ()
+    monkeypatch.setattr(aiter.jit.core, "AITER_ASM_DIR", str(tmp_path))
+    assert asm.AsmStage1().param_space(_tuning_problem()) == ()
+
+
+def test_tuning_candidates_skip_problems_legacy_does_not_tune():
+    from aiter.moev2.segments import asm, ck
+
+    g1u0 = _tuning_problem(quant=QuantType.per_1x128, g1u1=False)
+    assert asm.AsmStage1Blockscale().accepts(g1u0) and ck.CkGemm2().accepts(g1u0)
+    assert asm.AsmStage1Blockscale().param_space(g1u0) == ()
+    assert ck.CkGemm2().param_space(g1u0) == ()
+    fp4 = dtypes.fp4x2
+    args = (64, 7168, 256, 256, 8, dtypes.bf16, fp4, fp4, QuantType.per_1x32, True)
+    args += (ActivationType.Swiglu, False, 0, 0)
+    a4w4_swiglu = MoeProblem.from_legacy_key(*args, arch="gfx950", cu_num=256)
+    assert ck.CkGemm1().accepts(a4w4_swiglu)
+    assert ck.CkGemm1().param_space(a4w4_swiglu) == ()
+
+
+def _mx_problem(
+    q_a,
+    q_w,
+    activation=ActivationType.Silu,
+    arch="gfx950",
+    out=None,
+    inter_dim=256,
+    doweight=False,
+    **kwargs,
+):
+    out = out or dtypes.bf16
+    args = (64, 7168, inter_dim, 256, 8, out, q_a, q_w, QuantType.per_1x32, True)
+    args += (activation, doweight, 0, 0)
+    return MoeProblem.from_legacy_key(*args, **kwargs, arch=arch, cu_num=256)
+
+
+def test_flydsl_param_space_splits_the_legacy_candidates_by_segment():
+    from aiter.moev2.segments import flydsl_fhmoe, mxfp4
+
+    a4w4 = _mx_problem(dtypes.fp4x2, dtypes.fp4x2)
+    gemm1 = mxfp4.FlydslGemm1().param_space(a4w4)
+    fused = mxfp4.FlydslGemm1Quant().param_space(a4w4)
+    layout1 = mxfp4.FlydslGemm1Layout().param_space(a4w4)
+    assert gemm1 and fused and layout1
+    assert not any(p["kernel"].endswith("_fp4") for p in gemm1)
+    assert all(p["kernel"].endswith("_fp4") for p in fused + layout1)
+    assert {p["block_m"] for p in layout1} == {32, 64, 128}
+    gemm2 = mxfp4.FlydslGemm2().param_space(a4w4)
+    assert gemm2 and all(p["kernel"].startswith("flydsl_moe2_a") for p in gemm2)
+    layout2 = mxfp4.FlydslLayoutGemm2().param_space(a4w4)
+    scatter = mxfp4.FlydslLayoutGemm2Scatter().param_space(a4w4)
+    assert layout2 and scatter
+    assert all("_scatter" in p["kernel"] for p in scatter)
+    assert not any("_scatter" in p["kernel"] for p in layout2)
+    for fhmoe in (
+        flydsl_fhmoe.FlydslFhmoeGemm1(),
+        flydsl_fhmoe.FlydslFhmoeGemm1Quant(),
+        flydsl_fhmoe.FlydslFhmoeGemm2(),
+    ):
+        assert fhmoe.param_space(a4w4) == ()
+
+    a16wi4 = _mx_problem(dtypes.bf16, dtypes.i4x2)
+    gemm2 = [p["kernel"] for p in mxfp4.FlydslGemm2().param_space(a16wi4)]
+    assert any("_atomic" in n for n in gemm2) and any("_reduce" in n for n in gemm2)
+    assert not any("_persist" in n for n in gemm2)
+    assert mxfp4.FlydslGemm1Layout().param_space(a16wi4) == ()
+
+    # a16w4's stage 2 always scatters atomically: its reduce and persist names are
+    # the same kernel, so only the atomic one is listed.
+    a16w4 = _mx_problem(dtypes.bf16, dtypes.fp4x2, ActivationType.Situv2)
+    gemm2 = [p["kernel"] for p in mxfp4.FlydslGemm2().param_space(a16w4)]
+    assert gemm2 and not any("_reduce" in n or "_persist" in n for n in gemm2)
+
+
+def test_flydsl_param_space_lists_the_int4_atomic_and_reduce_stage2():
+    from aiter.moev2.segments import mxfp4
+    from aiter.ops.flydsl import moe_kernels
+
+    for arch, out, token in (
+        ("gfx950", dtypes.bf16, "bf16"),
+        ("gfx942", dtypes.fp16, "f16"),
+    ):
+        a16wi4 = _mx_problem(dtypes.bf16, dtypes.i4x2, arch=arch, out=out)
+        s2 = moe_kernels.get_flydsl_stage2_kernels_int4_bf16(token)
+        space = mxfp4.FlydslGemm2().param_space(a16wi4)
+        assert {(p["kernel"], p["block_m"]) for p in space} == {
+            (name, k["tile_m"]) for name, k in s2.items()
+        }
+        assert {s2[p["kernel"]]["mode"] for p in space} == {"atomic", "reduce"}
+
+
+def test_flydsl_param_space_follows_the_legacy_name_rules():
+    from aiter.moev2.segments import mxfp4
+    from aiter.ops.flydsl import moe_kernels
+
+    a4w4 = _mx_problem(dtypes.fp4x2, dtypes.fp4x2)
+    s1 = moe_kernels.get_flydsl_stage1_kernels("fp4", "fp4", "bf16")
+    unfused = mxfp4.FlydslGemm1().param_space(a4w4)
+    fused = {p["kernel"] for p in mxfp4.FlydslGemm1Quant().param_space(a4w4)}
+    assert unfused and all(s1[p["kernel"]].get("k_batch", 1) == 1 for p in unfused)
+    split_k = {n + "_fp4" for n, k in s1.items() if k.get("k_batch", 1) > 1}
+    assert split_k & fused
+
+    s2 = moe_kernels.get_flydsl_stage2_kernels("fp4", "fp4", "bf16")
+    sbm = [p for p in mxfp4.FlydslGemm2().param_space(a4w4) if "_sbm" in p["kernel"]]
+    assert sbm
+    for p in sbm:
+        name, block_m = p["kernel"].rsplit("_sbm", 1)
+        assert int(block_m) == p["block_m"] == 2 * s2[name]["tile_m"]
+
+    f16 = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, out=dtypes.fp16)
+    names = [p["kernel"] for p in mxfp4.FlydslGemm2().param_space(f16)]
+    assert names and all("_wfp4_f16_" in n for n in names)
+
+
+def test_flydsl_param_space_lists_none_where_dispatch_discards_the_row():
+    from aiter.moev2.segments import mxfp4
+
+    gelu = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, ActivationType.Gelu)
+    segments = (mxfp4.FlydslGemm1(), mxfp4.FlydslGemm2(), mxfp4.FlydslGemm1Layout())
+    for segment in segments:
+        assert segment.accepts(gelu)
+        assert segment.param_space(gelu) == ()
+
+
+def test_flydsl_param_space_lists_a16w4_and_a16wi4_on_gfx942(monkeypatch):
+    from aiter.moev2.dispatch import coverage
+    from aiter.moev2.migration import a16wi4 as path
+    from aiter.moev2.segments import mxfp4
+
+    segments = (mxfp4.FlydslGemm1(), mxfp4.FlydslGemm1Quant(), mxfp4.FlydslGemm2())
+
+    def space(*args, **kwargs):
+        p = _mx_problem(*args, **kwargs)
+        assert any(s.accepts(p) for s in segments), p
+        return [(s.name, c) for s in segments for c in s.param_space(p)]
+
+    situv2 = ActivationType.Situv2
+    for q_w in (dtypes.fp4x2, dtypes.i4x2):
+        for out in (dtypes.bf16, dtypes.fp16):
+            on_gfx942 = space(dtypes.bf16, q_w, situv2, "gfx942", out=out)
+            assert on_gfx942 == space(dtypes.bf16, q_w, situv2, "gfx950", out=out)
+            assert on_gfx942
+    # No FlyDSL segment accepts these on gfx942; a later capability must not list them.
+    for q_a, q_w in ((dtypes.fp4x2, dtypes.fp4x2), (dtypes.fp8, dtypes.fp4x2)):
+        assert not mxfp4._gfx942_a16w(_mx_problem(q_a, q_w, situv2, "gfx942"))
+
+    # A shipped gfx942 row (3584/3072 E112 top15, 16 tokens).
+    args = (16, 3584, 3072, 112, 15, dtypes.bf16, dtypes.bf16, dtypes.i4x2)
+    p = MoeProblem.from_legacy_key(
+        *args, QuantType.per_1x32, True, situv2, False, 0, 0, arch="gfx942", cu_num=304
+    )
+    row = {"block_m": 16, "ksplit": 0, "run_1stage": 0, "nt": 0}
+    row |= {
+        "kernelName1": "flydsl_moe1_abf16_wint4_bf16_t16x64x128",
+        "kernelName2": "flydsl_moe2_abf16_wint4_bf16_t16x128x256_reduce",
+    }
+    _patch_lookup(monkeypatch, lambda _: row)
+    res = resolver.resolve(p, path.SEGMENTS)
+    assert res.plan.source == "tuned", res.declined
+    reasons = coverage.param_reasons(p, res.plan)
+    assert [s.name for s, _ in reasons] == ["flydsl.gemm1", "flydsl.gemm2"]
+    assert all(reason is None for _, reason in reasons), reasons
+
+
+def test_flydsl_param_space_lists_bf16_candidates_where_legacy_tunes_them():
+    from aiter.moev2.segments import mxfp4
+
+    def bf16(arch="gfx950", activation=ActivationType.Silu, doweight=False):
+        args = (64, 7168, 256, 256, 8, dtypes.bf16, dtypes.bf16, dtypes.bf16)
+        args += (QuantType.No, True, activation, doweight, 0, 0)
+        return MoeProblem.from_legacy_key(*args, arch=arch, cu_num=256)
+
+    for arch in ("gfx942", "gfx950"):
+        gemm1 = mxfp4.FlydslGemm1().param_space(bf16(arch))
+        gemm2 = mxfp4.FlydslGemm2().param_space(bf16(arch))
+        assert gemm1 and all("_abf16_wbf16_bf16_" in p["kernel"] for p in gemm1)
+        assert gemm2 and all("_abf16_wbf16_bf16_" in p["kernel"] for p in gemm2)
+    assert mxfp4.FlydslGemm1Quant().param_space(bf16()) == ()
+    for declined in (
+        bf16("gfx1201"),
+        bf16(activation=ActivationType.Gelu),
+        bf16(doweight=True),
+    ):
+        assert mxfp4.FlydslGemm1().param_space(declined) == ()
+
+
+def _mxmoe_segments():
+    from aiter.moev2.segments import mxfp4
+
+    return (mxfp4.MxmoeGemm1(), mxfp4.MxmoeGemm1Raw(), mxfp4.MxmoeGemm2())
+
+
+def test_doweight_on_the_token_major_flydsl_stages_and_opus_stage2():
+    from aiter.moev2.segments import flydsl_fhmoe, mxfp4, opus
+
+    takes = (
+        mxfp4.FlydslGemm1(),
+        mxfp4.FlydslGemm1Quant(),
+        mxfp4.FlydslGemm2(),
+        opus.OpusGemm2(),
+    )
+    leaves = (
+        mxfp4.FlydslGemm1Layout(),
+        mxfp4.FlydslLayoutGemm2(),
+        mxfp4.FlydslLayoutGemm2Scatter(),
+        *_mxmoe_segments(),
+        opus.OpusGemm1(),
+        opus.OpusGemm1Layout(),
+        flydsl_fhmoe.FlydslFhmoeGemm1(),
+        flydsl_fhmoe.FlydslFhmoeGemm1Quant(),
+        flydsl_fhmoe.FlydslFhmoeGemm2(),
+    )
+    accepted = set()
+    for q_a, q_w in (
+        (dtypes.fp4x2, dtypes.fp4x2),
+        (dtypes.fp8, dtypes.fp4x2),
+        (dtypes.fp8, dtypes.fp8),
+        (dtypes.bf16, dtypes.fp4x2),
+        (dtypes.bf16, dtypes.i4x2),
+    ):
+        act = ActivationType.Situv2 if q_a == dtypes.bf16 else ActivationType.Silu
+        plain = _mx_problem(q_a, q_w, act)
+        doweight = _mx_problem(q_a, q_w, act, doweight=True)
+        for segment in takes + leaves:
+            if not segment.accepts(plain):
+                continue
+            accepted.add(segment.name)
+            key = (segment.name, q_a, q_w)
+            assert segment.accepts(doweight) == (segment in takes), key
+            space = segment.param_space(doweight)
+            assert space == (segment.param_space(plain) if segment in takes else ())
+            assert space or segment not in takes, key
+    assert accepted == {s.name for s in takes + leaves}
+
+
+def test_doweight_resolves_tuned_flydsl_and_opus_rows(monkeypatch):
+    from aiter.moev2.dispatch import coverage
+    from aiter.moev2.migration import a4w4, a8w4, a16wi4
+
+    def resolve(path, p, row=None):
+        _patch_lookup(monkeypatch, lambda _: row)
+        return resolver.resolve(p, path.SEGMENTS)
+
+    def row(block_m, kn1, kn2):
+        return {"block_m": block_m, "ksplit": 0, "run_1stage": 0, "nt": 0} | {
+            "kernelName1": kn1,
+            "kernelName2": kn2,
+        }
+
+    fp4 = "flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w4"
+    fp8 = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w2_gui"
+    opus2 = "opus_moe2_afp8_wfp4_atomic_t32x128x256_sbm32_occ1_cache_b3_ws2"
+    ck1 = (
+        "moe_ck2stages_gemm1_256x32x128x128_1x4_MulABScaleShuffled_v3_Nswizzle0_"
+        "Quant3_MulRoutedWeight1_silu_FP4X2_FP4X2_B16"
+    )
+    ck2 = (
+        "moe_ck2stages_gemm2_64x32x32x128_1x1_MulABScaleExpertWeightShuffled_v1_"
+        "Nswizzle0_Quant3_MulRoutedWeight1_FP4X2_FP4X2_B16"
+    )
+    a4w4_p = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, doweight=True, is_shuffled=True)
+    a8w4_p = _a8w4(ActivationType.Silu, doweight=True, is_shuffled=True)
+    cases = (
+        (a4w4, a4w4_p, row(32, fp4, "flydsl_moe2_afp4_wfp4_bf16_t32x256x256_atomic")),
+        (a4w4, a4w4_p, row(32, fp4 + "_fp4", "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_bnt2")),
+        (a8w4, a8w4_p, row(32, fp8, opus2)),
+        (a8w4, a8w4_p, row(32, fp8 + "_fp8", opus2.replace("_moe2_", "_moe2_layout_"))),
+        # Faults on legacy and v2 alike (todo 5.5).
+        (a8w4, a8w4_p, row(32, fp8 + "_fp8", "cktile_a8w4_bm32")),
+    )  # fmt: skip
+    for path, p, tuned_row in cases:
+        res = resolve(path, p, tuned_row)
+        assert res.plan.source == "tuned", (tuned_row, res.declined)
+        reasons = coverage.param_reasons(p, res.plan)
+        assert all(reason is None for _, reason in reasons), (tuned_row, reasons)
+        assert res.metadata.stage1.keywords["kernelName"] == tuned_row["kernelName1"]
+        kernels = {c.params.get("kernel") for c in res.plan.segments}
+        assert tuned_row["kernelName2"] in kernels, (tuned_row, kernels)
+    # The named instance applies the weights: neither side finds it in the CK module
+    # built for stage 1 weights, and both run its heuristic instance.
+    res = resolve(a4w4, a4w4_p, row(32, fp4 + "_fp4", ck2))
+    assert res.plan.source == "tuned", res.declined
+    reasons = coverage.param_reasons(a4w4_p, res.plan)
+    assert [(s.name, r) for s, r in reasons] == [
+        ("flydsl.gemm1_q", None),
+        ("ck.gemm2", "not a candidate"),
+    ]
+    # Wrong output on legacy and v2 alike (todo 5.72).
+    fly2 = "flydsl_moe2_afp4_wfp4_bf16_t32x256x256_atomic"
+    res = resolve(a4w4, a4w4_p, row(32, ck1, fly2))
+    assert res.plan.source == "tuned", res.declined
+    assert [c.segment.name for c in res.plan.segments][-1] == "flydsl.gemm2"
+    assert {ck1, fly2} <= {c.params.get("kernel") for c in res.plan.segments}
+    # The layout GEMM2s leave doweight out: legacy runs the row.
+    layout2 = "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x128_atomic_sbm32"
+    plain = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, is_shuffled=True)
+    assert resolve(a4w4, plain, row(32, fp4 + "_fp4", layout2)).plan.source == "tuned"
+    res = resolve(a4w4, a4w4_p, row(32, fp4 + "_fp4", layout2))
+    assert res.declined
+    # Untuned, the MXFP4 FlyDSL default stays without doweight, as legacy's.
+    for doweight, family in ((False, "flydsl"), (True, "cktile")):
+        p = _mx_problem(
+            dtypes.fp4x2,
+            dtypes.fp4x2,
+            ActivationType.Swiglu,
+            doweight=doweight,
+            is_shuffled=True,
+        )
+        names = [c.segment.name for c in resolve(a4w4, p).plan.segments]
+        assert names[2:] == [f"{family}.gemm1", "quant.inter", f"{family}.gemm2"]
+    # The untuned a16wi4 fallback takes doweight (legacy's has no doweight check).
+    res = resolve(a16wi4, _a16wi4_problem(doweight=True))
+    assert res.plan.structure()[0][2:] == (
+        "flydsl.gemm1",
+        "quant.inter",
+        "flydsl.gemm2",
+    )
+    assert any("untuned a16wi4 fallback" in m for _, m in res.logs)
+
+
+def test_mxmoe_param_space_pairs_the_legacy_stages_by_block_m():
+    from aiter.moev2.segments import mxfp4
+    from aiter.ops.flydsl.mxfp4_gemm1_kernels import _assert_supported
+    from aiter.ops.flydsl.mxfp4_kname import (
+        _parse_mxfp4_g1_kname,
+        parse_flydsl_v2_gemm2_kernel,
+    )
+
+    a4w4 = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, ActivationType.Swiglu)
+    gemm1, quant, gemm2 = (s.param_space(a4w4) for s in _mxmoe_segments())
+    assert {p["block_m"] for p in gemm1} == {32, 64, 128}
+    assert {p["block_m"] for p in quant} == {16}
+    for p in gemm1 + quant:
+        g1 = _parse_mxfp4_g1_kname(p["kernel"])
+        assert g1["BM"] == p["block_m"] and g1["act"] == "swiglu"
+        assert g1["inline_quant"] is (p["block_m"] == 16)
+        fields = (g1["BM"], g1["BN"], g1["use_nt"], g1["inline_quant"])
+        fields += (g1["prefetch_hidden"], g1["act"], g1["k_wave"], g1["xcd_swizzle"])
+        assert mxfp4._mxmoe_g1_name("fp4", *fields, g1["num_waves"]) == p["kernel"]
+    assert {_parse_mxfp4_g1_kname(p["kernel"])["xcd_swizzle"] for p in gemm1} == {
+        0,
+        2,
+        4,
+    }
+    assert {p["block_m"] for p in gemm2} == {16, 32, 64, 128}
+    for p in gemm2:
+        assert parse_flydsl_v2_gemm2_kernel(p["kernel"])["tile_m"] == p["block_m"]
+
+    # A stage 1 variant runs at inter_dim 192, no layout GEMM2 does: legacy pairs none.
+    no_stage2 = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, inter_dim=192)
+    _assert_supported(
+        D_HIDDEN=7168, D_INTER=192, BM=128, BN=128, BK=256, use_nt=False,
+        inline_quant=False, prefetch_hidden=False, act="silu", situ_beta=4.0,
+        situ_linear_beta=25.0, num_waves=4, k_wave=1, native_scale_layout=False,
+    )  # fmt: skip
+    for segment in _mxmoe_segments():
+        assert segment.accepts(no_stage2) and segment.param_space(no_stage2) == ()
+
+
+def test_mxmoe_param_space_lists_a8w4_without_block_m_16():
+    from aiter.moev2.segments import mxfp4
+    from aiter.ops.flydsl.mxfp4_kname import (
+        _parse_mxfp4_g1_kname,
+        parse_flydsl_v2_gemm2_kernel,
+    )
+
+    a8w4 = _mx_problem(dtypes.fp8, dtypes.fp4x2, ActivationType.Swiglu)
+    gemm1, raw, gemm2 = (s.param_space(a8w4) for s in _mxmoe_segments())
+    assert gemm1 and gemm2 and 16 not in {p["block_m"] for p in gemm1 + raw + gemm2}
+    for p in gemm1 + raw:
+        g1 = _parse_mxfp4_g1_kname(p["kernel"])
+        assert g1["a_dtype"] == "fp8" and g1["out_dtype"] == "fp8"
+    for p in gemm2:
+        assert parse_flydsl_v2_gemm2_kernel(p["kernel"])["a_dtype"] == "fp8"
+    assert mxfp4.MxmoeGemm1Unsorted().param_space(a8w4) == ()
+
+
+def test_mxmoe_param_space_lists_none_where_no_tuned_row_runs_as_timed():
+    from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_shape_supported
+
+    cases = {
+        "fp16 output": _mx_problem(dtypes.fp4x2, dtypes.fp4x2, out=dtypes.fp16),
+        "no kernel": _mx_problem(dtypes.fp4x2, dtypes.fp4x2, ActivationType.Gelu),
+        "aux shape": _a4w4_problem(token=64, shape=(4096, 1024, 100, 3)),
+    }
+    assert not is_mxfp4_moe_shape_supported(100, 4096, 1024, 3)
+    doweight = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, doweight=True)
+    for segment in _mxmoe_segments():
+        for name, problem in cases.items():
+            assert segment.accepts(problem), name
+            assert segment.param_space(problem) == (), name
+        assert not segment.accepts(doweight)
+        assert segment.param_space(doweight) == ()
+
+
+def test_mxmoe_candidates_resolve_to_their_segments(monkeypatch):
+    gemm1, quant, gemm2 = (
+        s.param_space(_a4w4_problem(token=64, is_shuffled=True))
+        for s in _mxmoe_segments()
+    )
+    stage2 = {p["block_m"]: p["kernel"] for p in gemm2}
+    for stage1, owner in ((gemm1, "mxmoe.gemm1"), (quant, "mxmoe.gemm1_raw")):
+        for block_m in sorted({p["block_m"] for p in stage1}):
+            kernel1 = next(p["kernel"] for p in stage1 if p["block_m"] == block_m)
+            row = {"block_m": block_m, "ksplit": 0, "run_1stage": 0}
+            row |= {"kernelName1": kernel1, "kernelName2": stage2[block_m]}
+            p = _a4w4_problem(token=64, is_shuffled=True)
+            res = _a4w4_resolve(monkeypatch, p, row)
+            assert res.plan.source == "tuned", (block_m, res.declined)
+            names = res.plan.structure()[0]
+            assert owner in names and "mxmoe.gemm2" in names
+            assert res.metadata.block_m == block_m
+
+
+def test_mxmoe_param_space_lists_the_hand_picked_pairs_for_their_keys(monkeypatch):
+    from aiter.moev2.dispatch import coverage
+    from aiter.moev2.segments import mxfp4
+
+    gemm1, _, gemm2 = _mxmoe_segments()
+    assert len(mxfp4.MXMOE_LISTED) == 8
+    for key, (block_m, kernel1, kernel2) in mxfp4.MXMOE_LISTED.items():
+        arch, cu_num, token, *shape, activation = key
+        problem = functools.partial(
+            _a4w4_problem, shape=tuple(shape), activation=activation, is_shuffled=True
+        )
+        p = problem(token)
+        assert (p.arch, p.cu_num) == (arch, cu_num)
+        stage1, stage2 = gemm1.param_space(p), gemm2.param_space(p)
+        assert Params(kernel=kernel1, block_m=block_m) in stage1, key
+        assert Params(kernel=kernel2, block_m=block_m) in stage2, key
+        for space in (stage1, stage2):
+            assert len({(c["kernel"], c["block_m"]) for c in space}) == len(space)
+        later = problem(token + 1)
+        assert Params(kernel=kernel2, block_m=block_m) not in gemm2.param_space(later)
+        if kernel1.endswith(("_xcd1", "_xcd5", "_xcd6")):
+            assert Params(kernel=kernel1, block_m=block_m) not in (
+                gemm1.param_space(later)
+            )
+        row = {"block_m": block_m, "ksplit": 0, "run_1stage": 0}
+        row |= {"kernelName1": kernel1, "kernelName2": kernel2}
+        res = _a4w4_resolve(monkeypatch, p, row)
+        assert res.plan.source == "tuned", (key, res.declined)
+        reasons = coverage.param_reasons(p, res.plan)
+        assert [s.name for s, _ in reasons] == ["mxmoe.gemm1", "mxmoe.gemm2"]
+        assert all(reason is None for _, reason in reasons), (key, reasons)
+
+
+def _fhmoe_segments():
+    from aiter.moev2.segments import flydsl_fhmoe
+
+    return (
+        flydsl_fhmoe.FlydslFhmoeGemm1(),
+        flydsl_fhmoe.FlydslFhmoeGemm1Quant(),
+        flydsl_fhmoe.FlydslFhmoeGemm2(),
+    )
+
+
+_HY4 = ((6144, 256, 257, 9), dtypes.fp8)
+_DSV4 = ((7168, 384, 385, 7), dtypes.fp4x2)
+
+
+def _fhmoe_key(contract, out=dtypes.bf16, doweight=False, pads=(0, 0), **kwargs):
+    shape, q_w = contract
+    args = (64, *shape, out, dtypes.fp8, q_w, QuantType.per_1x32, True)
+    args += (ActivationType.Silu, doweight, *pads)
+    kwargs = {**_interleaved(), "is_shuffled": True, **kwargs}
+    return MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx950", cu_num=256)
+
+
+def _fhmoe_space(problem):
+    """`{(stage, block_m): kernel names}` of the FHMoE segments."""
+    out = collections.defaultdict(set)
+    for segment in _fhmoe_segments():
+        stage = 2 if ops.Op.GEMM2 in segment.covers else 1
+        for p in segment.param_space(problem):
+            out[stage, p["block_m"]].add(p["kernel"])
+    return out
+
+
+def test_fhmoe_param_space_contains_the_legacy_tuner_candidates():
+    from moe_dispatch.param_space_checks import _tune_fhmoe
+
+    tf = _tune_fhmoe()
+    space = _fhmoe_space(api.fhmoe_problem(_fhmoe_key(_HY4)))
+    assert {block_m for _, block_m in space} == {32, 64, 128}
+    for block_m in (32, 64, 128):
+        assert set(tf.stage1_candidates(block_m)) <= space[1, block_m]
+        assert set(tf.stage2_candidates(block_m)) <= space[2, block_m]
+    # Widened: unfused stage 1, stage 2 at any tile_n.
+    assert any(not n.endswith("_fp8") for n in space[1, 32])
+    assert set(tf.stage2_candidates(32)) < space[2, 32]
+
+
+def test_fhmoe_param_space_lists_every_shipped_row():
+    import csv
+
+    from aiter.jit.core import AITER_CONFIGS
+
+    with open(AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE, newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    spaces = {
+        contract[0]: _fhmoe_space(api.fhmoe_problem(_fhmoe_key(contract)))
+        for contract in (_HY4, _DSV4)
+    }
+    assert {r["q_dtype_w"] for r in rows} == {
+        "torch.float8_e4m3fn",
+        "torch.float4_e2m1fn_x2",
+    }
+    for r in rows:
+        shape = tuple(int(r[f]) for f in ("model_dim", "inter_dim", "expert", "topk"))
+        space, block_m = spaces[shape], int(r["block_m"])
+        assert r["kernelName1"] in space[1, block_m], r
+        assert r["kernelName2"] in space[2, block_m], r
+
+
+def test_fhmoe_param_space_keeps_the_stage_1_geometry_the_table_checks():
+    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+
+    def k_waves(model_dim):
+        p = api.fhmoe_problem(_fhmoe_key(((model_dim, 256, 257, 9), dtypes.fp8)))
+        stage1 = (
+            n
+            for (stage, _), names in _fhmoe_space(p).items()
+            if stage == 1
+            for n in names
+        )
+        return {int(get_flydsl_kernel_params(n).get("k_wave", 1)) for n in stage1}
+
+    assert k_waves(6144) == {1, 2, 4}
+    assert k_waves(2304) == {1}  # 2304 / k_wave is no multiple of tile_k 256
+
+
+def test_fhmoe_param_space_keeps_the_tiles_dividing_inter_dim():
+    from aiter.ops.flydsl import moe_kernels
+
+    space = _fhmoe_space(api.fhmoe_problem(_fhmoe_key(_DSV4)))
+    tiles = {1: "tile_n", 2: "tile_k"}
+    for stage, tile in tiles.items():
+        registry = getattr(moe_kernels, f"get_flydsl_stage{stage}_kernels")
+        assert any(384 % int(k[tile]) for k in registry("fp8", "fp4", "bf16").values())
+        names = set().union(*(v for (s, _), v in space.items() if s == stage))
+        params = map(moe_kernels.get_flydsl_kernel_params, names)
+        assert names and not any(384 % int(k[tile]) for k in params), stage
+
+
+def test_fhmoe_param_space_lists_none_outside_the_dedicated_table_contracts():
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    separated = {"gate_mode": GateMode.SEPARATED.value, "gate_up_interleave": False}
+    cases = {
+        "fp16 output": _fhmoe_key(_HY4, out=dtypes.fp16),
+        "intermediate pad": _fhmoe_key(_DSV4, pads=(0, 128)),
+        "hidden pad": _fhmoe_key(_HY4, pads=(128, 0)),
+        "MXFP4 at another shape": _fhmoe_key(((7168, 256, 257, 9), dtypes.fp4x2)),
+        "separated fp8 x MXFP4": _fhmoe_key(_DSV4, **separated),
+        "separated MXFP4": _a4w4_problem(shape=(7168, 384, 385, 7), **separated),
+        "doweight": _fhmoe_key(_HY4, doweight=True),
+    }
+    for segment in _fhmoe_segments():
+        for name, problem in cases.items():
+            assert segment.param_space(api.fhmoe_problem(problem)) == (), name
+        assert segment.param_space(_fhmoe_key(_HY4)) == ()  # no shared expert
+
+
+def test_fhmoe_candidates_resolve_to_their_segments(monkeypatch):
+    """One pair per `block_m` and stage 1 kind resolved; every pair of that kind
+    passes the dedicated table's checks with the resolved metadata."""
+    from aiter.moev2.migration import fhmoe
+    from aiter.moev2.segments import flydsl_fhmoe
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    def table_checks(contract, metadata):
+        flydsl_fhmoe._validate_fhmoe_metadata_consistency(metadata)
+        if contract == _DSV4:
+            return flydsl_fhmoe._is_dsv4_i384_metadata(metadata)
+        return flydsl_fhmoe._is_fhmoe_metadata_compatible(
+            metadata,
+            model_dim=6144,
+            dtype=dtypes.bf16,
+            q_dtype_a=dtypes.fp8,
+            q_dtype_w=dtypes.fp8,
+            gate_mode=GateMode.INTERLEAVE,
+        )
+
+    for contract in (_HY4, _DSV4):
+        p = api.fhmoe_problem(_fhmoe_key(contract))
+        space = _fhmoe_space(p)
+        for stage, block_m in sorted(space):
+            if stage == 2:
+                continue
+            kernel2 = min(space[2, block_m])
+            for fused in (False, True):
+                kernel1 = min(
+                    n for n in space[1, block_m] if n.endswith("_fp8") is fused
+                )
+                row = {"block_m": block_m, "ksplit": 0}
+                row |= {"kernelName1": kernel1, "kernelName2": kernel2}
+                _patch_lookup(monkeypatch, lambda _, row=row: row)
+                res = resolver.resolve(p, fhmoe.SEGMENTS)
+                assert res.plan.source == "tuned", (row, res.declined)
+                names = res.plan.structure()[0]
+                if fused:
+                    assert names[2:] == ("flydsl_fhmoe.gemm1_q", "flydsl_fhmoe.gemm2")
+                else:
+                    assert names[2:] == (
+                        "flydsl_fhmoe.gemm1",
+                        "quant.inter",
+                        "flydsl_fhmoe.gemm2",
+                    )
+                assert res.metadata.block_m == block_m
+                assert table_checks(contract, res.metadata)
+                for n1 in space[1, block_m]:
+                    if n1.endswith("_fp8") is not fused:
+                        continue
+                    for n2 in space[2, block_m]:
+                        metadata = types.SimpleNamespace(
+                            block_m=block_m,
+                            fuse_quant=res.metadata.fuse_quant,
+                            stage1=types.SimpleNamespace(keywords={"kernelName": n1}),
+                            stage2=types.SimpleNamespace(keywords={"kernelName": n2}),
+                        )
+                        assert table_checks(contract, metadata), (n1, n2)
+
+
+def _whole_graph_key(token=64, quant=QuantType.per_Token, arch="gfx942", **kwargs):
+    """A key of the shipped whole-graph rows' shape (Qwen3-Next), with 80 CUs."""
+    w = torch.bfloat16 if quant == QuantType.No else torch.float8_e4m3fnuz
+    kwargs.setdefault("is_shuffled", True)
+    activation = kwargs.pop("activation", ActivationType.Silu)
+    out = kwargs.pop("out", dtypes.bf16)
+    doweight, g1u1 = kwargs.pop("doweight", False), kwargs.pop("g1u1", True)
+    w = kwargs.pop("w", w)
+    args = (token, 2048, 512, 512, 10, out, w, w, quant, g1u1, activation, doweight)
+    return MoeProblem.from_legacy_key(*args, 0, 0, **kwargs, arch=arch, cu_num=80)
+
+
+def _whole_graph_configs(p):
+    """`{(config, block_m)}` of `impl.whole_graph` for `p`, on its arch."""
+    from moe_dispatch.arch_sim import simulated_arch
+
+    from aiter.moev2.segments import whole_graph
+
+    with simulated_arch("gfx942_cu80" if p.arch == "gfx942" else p.arch):
+        return {
+            (c["kernel"].split("__", 2)[2], c["block_m"])
+            for c in whole_graph.WholeGraph().param_space(p)
+        }
+
+
+def test_whole_graph_param_space_lists_the_e2e_tune_configs():
+    from aiter.ops.flydsl.fused_moe_gfx942 import Config, get_tune_space
+
+    space = set(get_tune_space())
+    direct, decode = "16_16_16_False_True:default:0", "16_16_16_False:default:0"
+    fp8 = _whole_graph_configs(_whole_graph_key(token=4))
+    assert {c for c, _ in fp8} == space  # every config runs this shape
+    assert all(block_m == Config.from_string(c).BLOCK_M for c, block_m in fp8)
+    per_tensor = _whole_graph_configs(_whole_graph_key(4, QuantType.per_Tensor))
+    assert per_tensor == fp8
+    # Direct decoding takes 2 to 8 tokens; the decode configs raise over 256 tokens.
+    assert {c for c, _ in _whole_graph_configs(_whole_graph_key())} == space - {direct}
+    assert {c for c, _ in _whole_graph_configs(_whole_graph_key(token=512))} == (
+        space - {direct, decode, "16_128_64_False:default:0"}
+    )
+    # bf16 prefill takes BLOCK_K 64 or 128 and no specialized Down path.
+    bf16 = {c for c, _ in _whole_graph_configs(_whole_graph_key(quant=QuantType.No))}
+    assert bf16 == {
+        decode,
+        "16_128_64_False:default:0",
+        "32_128_128_True:default:0",
+        "64_256_128_True:default:0",
+        "64_128_128_True:default:0",
+    }
+    # The shape probe: compact Down needs inter_dim in {192, 256, 384, 512, 640}.
+    wide = _whole_graph_key()
+    wide = dataclasses.replace(
+        wide, shape=dataclasses.replace(wide.shape, inter_dim=768)
+    )
+    assert not any("8x1_compact" in c for c, _ in _whole_graph_configs(wide))
+    assert any("1x4_64x256" in c for c, _ in _whole_graph_configs(wide))
+    # The probe charges per-token scales to per-tensor too: at inter_dim 896 the
+    # specialized Down paths exceed its LDS budget, though they would run.
+    narrow = _whole_graph_key(quant=QuantType.per_Tensor)
+    narrow = dataclasses.replace(
+        narrow, shape=dataclasses.replace(narrow.shape, inter_dim=896)
+    )
+    assert not any(":default:" not in c for c, _ in _whole_graph_configs(narrow))
+    assert _whole_graph_configs(narrow)
+
+
+def test_whole_graph_param_space_keeps_the_decode_config_where_it_runs():
+    decode = "16_16_16_False:default:0"
+
+    def lists_decode(token=64, model_dim=2048, inter_dim=512):
+        p = _whole_graph_key(token=token)
+        shape = dataclasses.replace(p.shape, model_dim=model_dim, inter_dim=inter_dim)
+        return decode in {
+            c for c, _ in _whole_graph_configs(dataclasses.replace(p, shape=shape))
+        }
+
+    assert lists_decode(token=1) and lists_decode(token=256)
+    assert not lists_decode(token=257)
+    # Its split-K kernels assert model_dim % 256 (gate/up) and inter_dim % 64 (Down).
+    assert lists_decode(model_dim=2304) and lists_decode(inter_dim=448)
+    assert not lists_decode(model_dim=2880)
+    assert not lists_decode(inter_dim=96)
+
+
+def test_whole_graph_param_space_lists_block_scale_and_gelu_where_the_backend_runs():
+    prefill = {
+        ("32_128_128_True:default:0", 32),
+        ("64_128_128_True:default:0", 64),
+        ("64_256_128_True:default:0", 64),
+    }
+    block_scale = functools.partial(_whole_graph_key, quant=QuantType.per_1x128)
+    # Block scales fold on the prefill Gate/Up with BLOCK_K 128 and the default
+    # Down, or in the batch-1 kernels.
+    assert _whole_graph_configs(block_scale()) == prefill
+    assert _whole_graph_configs(block_scale(token=1)) == prefill | {
+        ("16_16_16_False:default:0", 16)
+    }
+    assert _whole_graph_configs(block_scale(token=4)) == prefill | {
+        ("16_16_16_False_True:default:0", 16)
+    }
+    # The block-scaled batch-1 kernels have no SwiGLU.
+    swiglu = ActivationType.Swiglu
+    assert _whole_graph_configs(block_scale(token=4, activation=swiglu)) == prefill
+    # A tuned GELU row is keyed on GELU, which dispatch runs on the gfx942 backend.
+    gelu = ActivationType.Gelu
+    assert _whole_graph_configs(block_scale(token=4, activation=gelu)) == (
+        _whole_graph_configs(block_scale(token=4))
+    )
+    assert _whole_graph_configs(_whole_graph_key(activation=gelu)) == (
+        _whole_graph_configs(_whole_graph_key())
+    )
+
+
+def test_whole_graph_param_space_lists_every_shipped_row():
+    import csv
+
+    from aiter.jit.utils.chip_info import gfx_from_cu_num
+    from aiter.ops.flydsl.fused_moe_gfx942 import Config, get_tune_space
+
+    space = set(get_tune_space())
+    names = {"torch": torch, "ActivationType": ActivationType, "QuantType": QuantType}
+    rows = []
+    for path in sorted((_REPO / "aiter" / "configs").rglob("*fmoe*.csv")):
+        with open(path, newline="") as stream:
+            rows += [
+                r
+                for r in csv.DictReader(stream)
+                if r.get("kernelName1", "").startswith("impl__")
+            ]
+    assert rows
+    for r in rows:
+        fields = ("token", "model_dim", "inter_dim", "expert", "topk")
+        args = tuple(int(r[f]) for f in fields)
+        args += tuple(eval(r[f], names) for f in ("dtype", "q_dtype_a", "q_dtype_w"))
+        args += (eval(r["q_type"], names), bool(int(r["use_g1u1"])))
+        args += (eval(r["act_type"], names), bool(int(r["doweight_stage1"])), 0, 0)
+        cu_num = int(r["cu_num"])
+        gfx = r.get("gfx") or gfx_from_cu_num(cu_num)
+        p = MoeProblem.from_legacy_key(*args, is_shuffled=True, arch=gfx, cu_num=cu_num)
+        config = r["kernelName1"].split("__", 2)[2]
+        # Rows e2e_tune does not write (doweight, block-scale options outside its
+        # space, a block_m other than the config's) are row_params_checks' to count.
+        tuner_row = (
+            "doweight_stage1" not in p.features
+            and config in space
+            and int(r["block_m"]) == Config.from_string(config).BLOCK_M
+        )
+        if tuner_row:
+            assert (config, int(r["block_m"])) in _whole_graph_configs(p), r
+
+
+def test_whole_graph_param_space_lists_none_where_no_row_runs():
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    cases = {
+        "gfx1201": _whole_graph_key(arch="gfx1201", quant=QuantType.No),
+        "OCP fp8 on gfx950": _whole_graph_key(arch="gfx950", w=dtypes.fp8),
+        "int8": _whole_graph_key(w=dtypes.i8),
+        "fp16 output": _whole_graph_key(out=dtypes.fp16),
+        "GeluTanh": _whole_graph_key(activation=ActivationType.GeluTanh),
+        "g1u0": _whole_graph_key(g1u1=False),
+        "doweight": _whole_graph_key(doweight=True),
+        "EP": _whole_graph_key(is_ep=True),
+        "unshuffled": _whole_graph_key(is_shuffled=False),
+        "interleaved": _whole_graph_key(gate_mode=GateMode.INTERLEAVE),
+    }
+    for name, p in cases.items():
+        assert _whole_graph_configs(p) == set(), name
+    assert {
+        c
+        for c, _ in _whole_graph_configs(
+            _whole_graph_key(arch="gfx950", quant=QuantType.No)
+        )
+    }
+
+
+def test_whole_graph_candidates_resolve_to_the_implementation(monkeypatch):
+    from moe_dispatch.arch_sim import simulated_arch
+
+    from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok, a16w16
+
+    cases = (
+        ("gfx942_cu80", _whole_graph_key(), a8w8_ptok),
+        ("gfx942_cu80", _whole_graph_key(quant=QuantType.per_Tensor), a8w8_pt),
+        ("gfx942_cu80", _whole_graph_key(4, QuantType.per_1x128), a8w8_blockscale),
+        ("gfx950", _whole_graph_key(arch="gfx950", quant=QuantType.No), a16w16),
+    )
+    for arch, p, path in cases:
+        configs = _whole_graph_configs(p)
+        assert configs, arch
+        with simulated_arch(arch):
+            for config, block_m in sorted(configs):
+                name = f"impl__flydsl_gfx942__{config}"
+                row = {"block_m": block_m, "ksplit": 0, "run_1stage": 0}
+                row |= {"kernelName1": name, "kernelName2": ""}
+                _patch_lookup(monkeypatch, lambda _, row=row: row)
+                res = resolver.resolve(p, path.SEGMENTS)
+                assert res.plan.source == "tuned", (arch, config, res.declined)
+                assert res.plan.structure()[0] == ("impl.whole_graph",)
+                assert res.plan.segments[0].params["kernel"] == name
+                assert (res.metadata.block_m, res.metadata.ksplit) == (block_m, 0)
+                assert res.metadata.full_impl is not None
+
+
+def test_a_gelu_whole_graph_row_runs_where_it_is_keyed_on_gelu(monkeypatch):
+    """A gfx942 whole-graph row runs a GELU call only when keyed on GELU: a tuner's
+    candidate or plan-file row, or a table row at the call's activation; one found
+    through the activation-agnostic table is discarded, as legacy discards it."""
+    from moe_dispatch.arch_sim import simulated_arch
+
+    from aiter.moev2.dispatch import tuned_table
+    from aiter.moev2.migration import a8w8_ptok
+    from aiter.moev2.tuning import candidates as tc
+
+    p = _whole_graph_key(activation=ActivationType.Gelu)
+    with simulated_arch("gfx942_cu80"):
+        found, _ = tc.structures(p, a8w8_ptok.SEGMENTS)
+        (s,) = [s for s in found if s.name == "impl.whole_graph"]
+        combo = next(s.combinations())
+        built = resolver.build(p, s.structure, combo)
+        assert built.plan is not None, built.declined
+        row = resolver.candidate_row(s.structure, combo)
+        for exact in (True, False):
+            monkeypatch.setattr(
+                tuned_table,
+                "lookup",
+                lambda q, exact=exact: tuned_table.Found(
+                    cells=dict(row), tier=q.shape.m, exact=exact
+                ),
+            )
+            res = resolver.resolve(p, a8w8_ptok.SEGMENTS)
+            assert (res.plan.structure()[0] == ("impl.whole_graph",)) is exact, exact
+        tuner = ((tuple(x.name for x in s.structure), combo),)
+        monkeypatch.setattr(
+            tuned_table, "lookup", lambda q: tuned_table.Found(tuner=tuner)
+        )
+        res = resolver.resolve(p, a8w8_ptok.SEGMENTS)
+        assert res.plan.structure()[0] == ("impl.whole_graph",)
+        assert res.plan.segments[0].params["kernel"] == row["kernelName1"]
+
+
+def test_a_zero_token_call_on_a_whole_graph_row_returns_an_empty_output(monkeypatch):
+    """The dummy step of an idle data-parallel rank: the lookup rounds 0 tokens up to
+    the 1-token row, whose whole-graph kernels plan for at least one token, so the
+    segment answers without launching them, as legacy `_fused_moe_impl` does (#9553)."""
+    from aiter.moev2 import hooks as v2_hooks
+    from aiter.moev2.segments import whole_graph
+
+    class Call(dict):
+        model_dim, activation, quant_type = 6144, ActivationType.Silu, QuantType.No
+        dtype, gate_mode = dtypes.bf16, None
+
+        def __missing__(self, name):
+            return None
+
+    launched = []
+    monkeypatch.setattr(v2_hooks, "record_kernel", lambda *a: launched.append(a))
+    run = types.SimpleNamespace(
+        c=Call(w1=torch.empty(0, dtype=dtypes.bf16)),
+        metadata=types.SimpleNamespace(
+            full_impl=lambda request: launched.append(1), ksplit=0
+        ),
+        block_size_M=None,
+        q_dtype_a=dtypes.bf16,
+        token_num=0,
+        dtype=dtypes.bf16,
+        device=torch.device("cpu"),
+        values={},
+    )
+    whole_graph.WholeGraph().execute(run, Params(kernel="impl__x__y"))
+    assert launched == []
+    out = run.values["out"]
+    assert (out.shape, out.dtype, out.device) == ((0, 6144), dtypes.bf16, run.device)
+
+
+def _a8w4(activation=ActivationType.Swiglu, **kwargs):
+    return _mx_problem(dtypes.fp8, dtypes.fp4x2, activation, **kwargs)
+
+
+def _interleaved():
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    return {"gate_mode": GateMode.INTERLEAVE.value, "gate_up_interleave": True}
+
+
+def test_cktile_param_space_lists_what_legacy_runs():
+    from aiter.moev2.segments import ck_tile
+
+    gemm1, gemm2 = ck_tile.CktileGemm1(), ck_tile.CktileGemm2()
+    stage2 = {("cktile_a8w4_bm32", 32), ("cktile_a8w4_bm64", 64)}
+    interleaved = _a8w4(**_interleaved())
+    params = ck_tile.CKTILE_A8W4_STAGE1
+    assert gemm1.param_space(interleaved) == (params,)
+    assert gemm1.owns(kernel_names.parse(params["kernel"]))
+    branch = ck_tile.cktile_branch(interleaved, params["ksplit"], tuned_row=True)
+    assert (branch.block_m, branch.ksplit) == (params["block_m"], params["ksplit"])
+    assert branch.options["split_k"] == 1
+    assert {(p["kernel"], p["block_m"]) for p in gemm2.param_space(interleaved)} == (
+        stage2
+    )
+    for p in (_a8w4(), _a8w4(ActivationType.Silu, **_interleaved())):
+        assert gemm1.param_space(p) == ()
+        assert {(q["kernel"], q["block_m"]) for q in gemm2.param_space(p)} == stage2
+
+
+def test_cktile_param_space_lists_the_split_k_branch_without_gate_up_interleave():
+    from moe_dispatch.keys import _variant_kwargs
+
+    from aiter.moev2.segments import ck_tile
+
+    gemm1 = ck_tile.CktileGemm1()
+    standard = _variant_kwargs("standard", ActivationType.Swiglu)
+    assert gemm1.param_space(_a8w4(**standard)) == ()  # FlyDSL's default takes it
+    interleave_gate = {**_interleaved(), "gate_up_interleave": False}
+    tiers = ((64, 16), (2047, 16), (2048, 32), (16383, 32), (16384, 64), (20000, 64))
+    for token, block_m in tiers:
+        for p in (_a8w4(doweight=True, **standard), _a8w4(**interleave_gate)):
+            p = dataclasses.replace(p, shape=dataclasses.replace(p.shape, m=token))
+            (params,) = gemm1.param_space(p)
+            assert params == ck_tile.cktile_a8w4_split_k_stage1(token)
+            assert params["kernel"] == kernel_names.CKTILE_ALIAS
+            assert params["block_m"] == block_m
+            branch = ck_tile.cktile_branch(p, params["ksplit"], tuned_row=True)
+            assert branch.block_m == block_m and branch.options["split_k"] == 2
+
+
+def test_cktile_param_space_lists_none_where_dispatch_discards_the_row():
+    from aiter.moev2.segments import ck_tile
+
+    unsafe = _a8w4(inter_dim=384, **_interleaved())
+    for segment in (ck_tile.CktileGemm1(), ck_tile.CktileGemm2()):
+        assert segment.accepts(unsafe)
+        assert segment.param_space(unsafe) == ()
+
+
+def test_cktile_param_space_lists_the_alias_row_for_a16w4_swiglu(monkeypatch):
+    from aiter.moev2.dispatch import coverage
+    from aiter.moev2.migration import a16w4 as path
+    from aiter.moev2.segments import ck_tile
+
+    gemm1, gemm2 = ck_tile.CktileGemm1(), ck_tile.CktileGemm2()
+    alias = kernel_names.CKTILE_ALIAS
+    row = {"block_m": 16, "ksplit": 0, "run_1stage": 0}
+    row |= {"kernelName1": alias, "kernelName2": alias}
+    _patch_lookup(monkeypatch, lambda _: row)
+    interleave_gate = {**_interleaved(), "gate_up_interleave": False}
+    layouts = (({}, 2), (_interleaved(), 1), (interleave_gate, 2))
+    for (kwargs, split_k), (token, block_m) in itertools.product(
+        layouts, ((64, 16), (2048, 32), (16384, 64))
+    ):
+        p = _mx_problem(dtypes.bf16, dtypes.fp4x2, ActivationType.Swiglu, **kwargs)
+        p = dataclasses.replace(p, shape=dataclasses.replace(p.shape, m=token))
+        (stage1,) = gemm1.param_space(p)
+        assert stage1 == Params(kernel=alias, block_m=block_m, ksplit=0)
+        assert gemm2.param_space(p) == (Params(kernel=alias, block_m=block_m),)
+        res = resolver.resolve(p, path.SEGMENTS)
+        assert res.plan.source == "tuned", res.declined
+        names = [c.segment.name for c in res.plan.segments]
+        assert {"cktile.gemm1", "cktile.gemm2"} <= set(names)
+        assert res.metadata.block_m == block_m
+        assert res.metadata.stage1.keywords["split_k"] == split_k
+        reasons = coverage.param_reasons(p, res.plan)
+        assert [s.name for s, _ in reasons] == ["cktile.gemm1", "cktile.gemm2"]
+        assert all(reason is None for _, reason in reasons), reasons
+    for p in (
+        _mx_problem(dtypes.bf16, dtypes.fp4x2, ActivationType.Situv2),
+        _mx_problem(dtypes.bf16, dtypes.fp4x2, ActivationType.Swiglu, inter_dim=384),
+        _mx_problem(
+            dtypes.bf16,
+            dtypes.fp4x2,
+            ActivationType.Swiglu,
+            inter_dim=384,
+            doweight=True,
+        ),
+        _mx_problem(
+            dtypes.bf16, dtypes.fp4x2, ActivationType.Swiglu, gate_up_interleave=True
+        ),
+    ):
+        for segment in (gemm1, gemm2):
+            assert segment.accepts(p)
+            assert segment.param_space(p) == ()
+
+
+def test_opus_param_space_follows_the_legacy_filters():
+    from aiter.moev2.segments import opus
+
+    gemm1, layout1, gemm2 = opus.OpusGemm1(), opus.OpusGemm1Layout(), opus.OpusGemm2()
+    p = _a8w4()
+    stage1 = gemm1.param_space(p)
+    assert stage1 and layout1.param_space(p) == stage1
+    assert all(q["block_m"] in (16, 32, 64, 128) for q in stage1)
+    names = {q["kernel"] for q in gemm2.param_space(p)}
+    plain = {n for n in names if not n.startswith("opus_moe2_layout_")}
+    assert plain and names == plain | {
+        n.replace("opus_moe2_", "opus_moe2_layout_", 1) for n in plain
+    }
+    for no_stage1 in (_a8w4(out=dtypes.fp16), _a8w4(doweight=True)):
+        assert gemm1.param_space(no_stage1) == ()
+        assert layout1.param_space(no_stage1) == ()
+    assert gemm2.param_space(_a8w4(out=dtypes.fp16))
+    assert gemm2.param_space(_a8w4(doweight=True)) == gemm2.param_space(p)
+
+
+def _fmoe_problem(
+    activation=ActivationType.Silu,
+    q=None,
+    quant=QuantType.per_Token,
+    doweight=False,
+    arch="gfx950",
+    out=dtypes.bf16,
+    g1u1=True,
+):
+    q = dtypes.fp8 if q is None else q
+    args = (64, 7168, 256, 256, 8, out, q, q, quant, g1u1, activation, doweight, 0, 0)
+    cu_num = 256 if arch == "gfx950" else 304
+    return MoeProblem.from_legacy_key(*args, arch=arch, cu_num=cu_num)
+
+
+def test_asm_1stage_param_space_reads_the_1stage_tables(monkeypatch, tmp_path):
+    import aiter.jit.core
+    from aiter.moev2.segments import asm
+
+    one_stage = asm.AsmFmoe1Stage()
+    space = one_stage.param_space(_fmoe_problem())
+    assert space and {p["block_m"] for p in space} == {32}
+    for p in space:
+        assert (
+            p["kernel"]
+            .split("aiter", 1)[1][2:]
+            .startswith("fmoe_bf16_pertokenFp8_g1u1_")
+        )
+        assert "tkw1" not in p["kernel"] and "multix" not in p["kernel"]
+        assert 256 % int(p["kernel"].rsplit("x", 1)[1][:-1]) == 0
+        assert p["xbf16"] is False and p["flat"] == 0
+    tkw1 = one_stage.param_space(_fmoe_problem(doweight=True))
+    assert tkw1 and all("_tkw1_" in p["kernel"] for p in tkw1)
+    blockscale = one_stage.param_space(_fmoe_problem(quant=QuantType.per_1x128))
+    assert {p["xbf16"] for p in blockscale} == {False, True}
+    for p in blockscale:
+        table = "blockscaleBf16" if p["xbf16"] else "blockscaleFp8"
+        assert f"fmoe_bf16_{table}_g1u1_" in p["kernel"]
+    assert {p["flat"] for p in blockscale} > {0}
+    monkeypatch.setattr(aiter.jit.core, "AITER_ASM_DIR", str(tmp_path))
+    assert one_stage.param_space(_fmoe_problem()) == ()
+
+
+def test_asm_1stage_runs_the_formats_only_a_tuned_row_reaches(monkeypatch):
+    from aiter.moev2.dispatch import ranking
+    from aiter.moev2.migration import a8w8_blockscale, a8w8_ptok
+    from aiter.moev2.segments import asm
+
+    one_stage, default_1stage = asm.AsmFmoe1Stage(), ranking.PREDICATES["fmoe_1stage"]
+    for arch, keys in asm.FMOE_1STAGE_TUNED_KEYS.items():
+        for activation, quant, out, q, _q_w, g1u1, doweight in keys:
+            q = dtypes.fp8 if q == "fp8" else q
+            p = _fmoe_problem(activation, q, quant, doweight, arch, out, g1u1)
+            segments = (
+                a8w8_blockscale if quant == QuantType.per_1x128 else a8w8_ptok
+            ).SEGMENTS
+            assert one_stage.accepts(p) and not default_1stage(p), (arch, p)
+            _patch_lookup(monkeypatch, lambda problem: None)
+            res = resolver.resolve(p, segments)
+            assert "asm.fmoe_1stage" not in res.plan.structure()[0], (arch, p)
+            params = one_stage.param_space(p)[0]
+            row = {
+                **_ROW_1STAGE,
+                "block_m": params["block_m"],
+                "kernelName1": params["kernel"],
+                "xbf16": int(params.get("xbf16", False)),
+                "flat": float(params.get("flat", 0)),
+            }
+            _patch_lookup(monkeypatch, lambda problem, row=row: row)
+            res = resolver.resolve(p, segments)
+            assert res.plan.structure()[0][-1] == "asm.fmoe_1stage", (arch, p)
+            assert res.metadata.stage1.keywords["kernelName"] == params["kernel"]
+    assert default_1stage(_fmoe_problem(doweight=True))
+
+
+def test_asm_1stage_param_space_lists_none_where_no_tuned_row_runs():
+    from aiter.moev2.segments import asm
+
+    one_stage = asm.AsmFmoe1Stage()
+    for p in (
+        _fmoe_problem(q=dtypes.i8, doweight=True),
+        _fmoe_problem(out=dtypes.fp16),
+        _fmoe_problem(g1u1=False),
+        _fmoe_problem(quant=QuantType.per_Tensor),
+        _fmoe_problem(ActivationType.Gelu, quant=QuantType.per_1x128, arch="gfx1201"),
+        _mx_problem(dtypes.fp4x2, dtypes.fp4x2, arch="gfx942"),
+        _mx_problem(dtypes.fp4x2, dtypes.fp4x2, ActivationType.Gelu),
+        _mx_problem(dtypes.fp8, dtypes.fp4x2),
+    ):
+        assert one_stage.param_space(p) == ()
+
+
+def test_asm_1stage_param_space_lists_post_reduce_for_mxfp4_at_its_tile():
+    from aiter.moev2.execute.metadata import AsmMoeMode
+    from aiter.moev2.segments import asm
+
+    one_stage = asm.AsmFmoe1Stage()
+    space = one_stage.param_space(_mx_problem(dtypes.fp4x2, dtypes.fp4x2))
+    space = [p for p in space if p["flat"] == AsmMoeMode.POST_REDUCE]
+    assert len(space) == 2
+    wide = one_stage.param_space(_mx_problem(dtypes.fp4x2, dtypes.fp4x2, inter_dim=512))
+    assert all(p["flat"] != AsmMoeMode.POST_REDUCE for p in wide)
+    for p in space:
+        assert p["block_m"] == 256
+        assert p["kernel"].startswith("fmoe_bf16_pertokenMXfp4_g1u1_silu_prefill")
+        assert p["xbf16"] is False
+
+
+# A SiTUv2 call as legacy runs its 1-stage rows: unshuffled weights, default betas.
+_SITUV2_UNSHUFFLED = {
+    "is_shuffled": False,
+    "situ_beta": DEFAULT_SITUV2_BETA,
+    "situ_linear_beta": DEFAULT_SITUV2_LINEAR_BETA,
+}
+
+
+def test_asm_1stage_param_space_lists_the_tables_legacy_does_not_time(monkeypatch):
+    from aiter.moev2.execute.metadata import AsmMoeMode
+    from aiter.moev2.segments import asm
+
+    one_stage = asm.AsmFmoe1Stage()
+    post_reduce = AsmMoeMode.POST_REDUCE
+    fp4 = one_stage.param_space(_mx_problem(dtypes.fp4x2, dtypes.fp4x2))
+    assert {(p["flat"], p["xbf16"]) for p in fp4} == {
+        (0, False),
+        (1, True),
+        (2, True),
+        (post_reduce, False),
+    }
+    for p in (p for p in fp4 if p["flat"] != post_reduce):
+        assert "_pertokenMXfp4_g1u1_" in p["kernel"] and "_silu_" in p["kernel"]
+        assert p["block_m"] == (16 if p["flat"] else 32)
+        if p["flat"] != AsmMoeMode.EMSORT:  # its tile is `16xstk`
+            assert 256 % int(p["kernel"].rsplit("x", 1)[1][:-1]) == 0
+    situ_problem = _mx_problem(
+        dtypes.bf16, dtypes.fp4x2, ActivationType.Situv2, inter_dim=384
+    )
+    # Dispatch discards a SiTUv2 row on preshuffled weights.
+    assert one_stage.param_space(situ_problem) == ()
+    situ = one_stage.param_space(
+        _mx_problem(
+            dtypes.bf16,
+            dtypes.fp4x2,
+            ActivationType.Situv2,
+            inter_dim=384,
+            **_SITUV2_UNSHUFFLED,
+        )
+    )
+    assert {p["flat"] for p in situ} == {1, 2}
+    swiglu = one_stage.param_space(
+        _mx_problem(dtypes.bf16, dtypes.fp4x2, ActivationType.Swiglu)
+    )
+    assert {(p["flat"], p["xbf16"]) for p in swiglu} == {(1, True)}
+    assert all("_swiglu_oai_" in p["kernel"] for p in swiglu)
+    assert all(p["xbf16"] for p in situ)
+    assert all("_situv2_" in p["kernel"] for p in situ)
+    gfx942 = one_stage.param_space(
+        _fmoe_problem(quant=QuantType.per_1x128, arch="gfx942")
+    )
+    a16 = "_ZN5aiter60fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_16x128_flat_pf3E"
+    bf16_only = "_ZN5aiter55fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_16x128_pf3E"
+    listed = {(p["kernel"], p["block_m"], p["xbf16"], p["flat"]) for p in gfx942}
+    assert {(a16, 1, False, 1), (a16, 1, True, 1), (bf16_only, 16, True, 0)} <= listed
+    assert (bf16_only, 16, False, 0) not in listed
+    fp4_in = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, input_dtype=dtypes.fp4x2)
+    assert {p["flat"] for p in one_stage.param_space(fp4_in)} == {0, post_reduce}
+    for model_dim in (256, 2880):
+        problem = _mx_problem(dtypes.fp4x2, dtypes.fp4x2)
+        problem = dataclasses.replace(
+            problem, shape=dataclasses.replace(problem.shape, model_dim=model_dim)
+        )
+        assert one_stage.param_space(problem) == ()
+    monkeypatch.setattr(
+        asm,
+        "_fmoe_1stage_fits",
+        lambda p, quant: (("a", 32, 256, 0), ("b", 16, 256, 1)),
+    )
+    for problem, expected in (
+        (
+            _mx_problem(
+                dtypes.bf16, dtypes.fp4x2, ActivationType.Situv2, **_SITUV2_UNSHUFFLED
+            ),
+            {"b"},
+        ),
+        (_mx_problem(dtypes.fp4x2, dtypes.fp4x2), {"a", "b"}),
+    ):
+        assert {p["kernel"] for p in one_stage.param_space(problem)} == expected
+
+
+def test_asm_1stage_per_1x32_candidates_run_as_tuned_rows(monkeypatch):
+    from aiter.moev2.execute.metadata import AsmMoeMode
+    from aiter.moev2.migration import a4w4, a16w4
+    from aiter.moev2.segments import asm
+
+    one_stage = asm.AsmFmoe1Stage()
+    problems = (
+        (_mx_problem(dtypes.fp4x2, dtypes.fp4x2), a4w4),
+        (
+            _mx_problem(
+                dtypes.bf16,
+                dtypes.fp4x2,
+                ActivationType.Situv2,
+                inter_dim=384,
+                **_SITUV2_UNSHUFFLED,
+            ),
+            a16w4,
+        ),
+    )
+    for p, path in problems:
+        space = one_stage.param_space(p)
+        assert space
+        # A post-reduce row is declined to legacy, which runs it.
+        for params in (c for c in space if c["flat"] != AsmMoeMode.POST_REDUCE):
+            row = {
+                **_ROW_1STAGE,
+                "block_m": params["block_m"],
+                "kernelName1": params["kernel"],
+                "xbf16": int(params["xbf16"]),
+                "flat": float(params["flat"]),
+            }
+            _patch_lookup(monkeypatch, lambda problem, row=row: row)
+            res = resolver.resolve(p, path.SEGMENTS)
+            assert res.plan.structure()[0][-1] == "asm.fmoe_1stage", params
+            kw = res.metadata.stage1.keywords
+            assert kw["kernelName"] == params["kernel"], params
+            assert (kw["xbf16"], kw["flat"]) == (params["xbf16"], params["flat"])
+
+
+def test_opus_param_space_lists_a8w4_on_gfx950_only():
+    from aiter.moev2.segments import opus
+
+    segments = (opus.OpusGemm1(), opus.OpusGemm1Layout(), opus.OpusGemm2())
+    for p in (_a8w4(arch="gfx942"), _mx_problem(dtypes.fp4x2, dtypes.fp4x2)):
+        assert all(s.param_space(p) == () for s in segments)
+
+
+class _Listed(Segment):
+    name = "test.listed"
+    prefixes = (kernel_names.CK2STAGES,)
+
+    def param_space(self, p):
+        return (
+            Params(kernel="a", block_m=32, nt=False),
+            Params(kernel="a", block_m=64, nt=True),
+            Params(kernel="b", block_m=32, nt=False),
+        )
+
+
+def test_params_reason_compares_the_candidate_fields():
+    p = _tuning_problem()
+    assert Segment().params_reason(p, Params(kernel="a")) == "no candidates"
+    s = _Listed()
+    for params, reason in (
+        (Params(kernel="a", block_m=64, nt=True), None),
+        (Params(kernel="b", block_m=32, nt=False, ksplit=0, kernel2="x"), None),
+        (Params(kernel="c", block_m=32, nt=False), "not a candidate"),
+        (Params(kernel="a", block_m=16, nt=True), "differs: block_m"),
+        (Params(kernel="a", block_m=32, nt=True), "differs: block_m"),
+        (Params(kernel="b", block_m=64, nt=True), "differs: block_m, nt"),
+        (Params(kernel="b", block_m=32), "differs: nt"),
+    ):
+        assert s.params_reason(p, params) == reason, params
+        assert s.params_valid(p, params) is (reason is None)
+
+
+def test_param_reasons_reads_each_kernel_choice_over_the_plan_params():
+    from aiter.moev2.dispatch import coverage
+
+    class Unnamed(Segment):
+        name = "test.unnamed"
+
+    listed = _Listed()
+    tuned_plan = plan.MoePlan(
+        (
+            plan.SegmentChoice(Unnamed(), Params(kernel="a")),
+            plan.SegmentChoice(listed, Params(kernel="a", nt=False)),
+            plan.SegmentChoice(listed, Params(kernel="b", block_m=64, nt=False)),
+            plan.SegmentChoice(listed, Params()),
+        ),
+        "tuned",
+        params=Params(block_m=32, ksplit=2),
+    )
+    assert coverage.param_reasons(_tuning_problem(), tuned_plan) == [
+        (listed, None),
+        (listed, "differs: block_m"),
+    ]
+
+
+def test_params_reason_compares_the_flydsl_layout_stage1_as_it_runs():
+    from aiter.moev2.segments import mxfp4
+
+    a4w4 = _mx_problem(dtypes.fp4x2, dtypes.fp4x2)
+    layout1 = mxfp4.FlydslGemm1Layout()
+    candidate = layout1.param_space(a4w4)[0]
+    kernel2 = next(
+        c["kernel"]
+        for c in mxfp4.FlydslLayoutGemm2().param_space(a4w4)
+        if c["block_m"] == candidate["block_m"]
+    )
+    plain = candidate.replace(kernel=candidate["kernel"].removesuffix("_fp4"))
+    assert plain["kernel"] != candidate["kernel"]
+    assert layout1.params_valid(a4w4, plain.replace(kernel2=kernel2))
+    assert layout1.params_reason(a4w4, plain) == "not a candidate"
+    other_m = 64 if candidate["block_m"] != 64 else 32
+    wrong_m = plain.replace(kernel2=kernel2, block_m=other_m)
+    assert layout1.params_reason(a4w4, wrong_m) == "differs: block_m"
+    fp8_kernel2 = kernel2.replace("_afp4_", "_afp8_")
+    assert fp8_kernel2 != kernel2
+    assert layout1.params_reason(a4w4, candidate.replace(kernel2=fp8_kernel2)) == (
+        "not a candidate"
+    )
+    unknown = candidate.replace(kernel="flydsl_moe1_unknown", kernel2=kernel2)
+    assert layout1.params_reason(a4w4, unknown) == "not a candidate"
+
+
+def test_shipped_tuned_rows_match_the_recorded_tuner_coverage():
+    _subprocess_check("row_params_checks.py")
