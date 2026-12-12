@@ -983,9 +983,11 @@ def pa_decode(
     the low nibble of byte j) and ``key_scale``/``value_scale`` are
     ``torch.float8_e4m3fn`` views [blocks, kv_heads, 128, head_dim // 16], one E4M3
     scale per 16 consecutive elements of a token's head row, no other scale. The
-    scale dtype is what selects NVFP4 over MXFP4. The caches are contiguous; the
-    scales share block and head strides and are contiguous within a (block, KV
-    head); all four have 16-byte aligned bases, the scales block and head
+    scale dtype is what selects NVFP4 over MXFP4. The scales share block and head
+    strides and are contiguous within a (block, KV head). The caches are
+    contiguous, or they are views with the block and head strides of the scales
+    and contiguous within a (block, KV head): the four planes are then fields
+    of one pool. All four have 16-byte aligned bases, the scales block and head
     strides of multiples of 16 bytes. K and V share one view dtype, which
     ``compute_type`` names if given. Supported: head_dim 128, block size 128,
     f16/bf16 query and output, at most 16 query rows a CTA (longer queries
@@ -1463,7 +1465,8 @@ def pa_decode(
         ("block_tables", block_tables),
         ("context_lengths", context_lengths),
     ):
-        if nhd_layout and name in ("key_cache", "value_cache"):
+        # The NVFP4 strides are checked with the scales.
+        if (nhd_layout or nvfp4) and name in ("key_cache", "value_cache"):
             continue
         if not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous")
@@ -1579,6 +1582,19 @@ def pa_decode(
                 "scales block and head strides that are multiples of 16 below "
                 f"2**31, got bases {[hex(plane.data_ptr()) for plane in planes]} "
                 f"and scale strides {key_scale.stride()}"
+            )
+        # Payloads that are not contiguous arrays are fields of one pool.
+        strided_kv = not (key_cache.is_contiguous() and value_cache.is_contiguous())
+        if strided_kv and not (
+            _nhd_strides(key_cache)[:2]
+            == _nhd_strides(value_cache)[:2]
+            == _nhd_strides(key_scale)[:2]
+            and key_cache.stride()[2:] == value_cache.stride()[2:] == (head_dim // 2, 1)
+        ):
+            raise ValueError(
+                "NVFP4 caches must be contiguous, or views with the block and "
+                f"head strides of the scales {key_scale.stride()}, got "
+                f"{key_cache.stride()} and {value_cache.stride()}"
             )
 
     schedule_context_length = int(max_blocks_per_seq) * int(block_size)
@@ -1737,6 +1753,7 @@ def pa_decode(
     }
     if nvfp4:
         tile_options["kv_scale_dtype"] = key_scale.dtype
+        tile_options["strided_kv"] = strided_kv
     # The runs and preloaded page ids assume the tile's 128-token steps. Tiles
     # that select 64-token steps (two query tiles, plain BF16 V, wider grids)
     # keep plan-derived clusters.
