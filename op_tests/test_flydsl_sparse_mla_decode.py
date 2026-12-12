@@ -5,6 +5,7 @@
 
 import argparse
 import itertools
+import math
 from unittest.mock import patch
 
 import pandas as pd
@@ -166,6 +167,25 @@ def _high_scale_splitk():
     got = decode(q, kv, indices=indices, num_splits=2, return_lse=True)
     assert torch.equal(got[0], torch.full_like(got[0], 2.0**121))
     _check(got, run_torch(q, kv, indices), "split-K numerator overflow")
+
+    q[..., 512] = 1
+    kv = torch.zeros((2, _RECORD_BYTES), dtype=torch.uint8, device=q.device)
+    kv[0, :512] = 0x38  # OCP E4M3 encodes 1.0.
+    kv[0, 512:528].view(torch.float32).fill_(2.0**30)
+    kv[1, 512:528].view(torch.float32).fill_(1.0)
+    kv[1, 528:].view(torch.bfloat16)[0] = 30
+    scale = math.log(2.0)
+    for a, b in ((0, 1), (1, 0)):
+        idx = torch.tensor([[a] * 64 + [b] * 64], dtype=torch.int32, device=q.device)
+        got = decode(
+            q, kv, indices=idx, num_splits=2, return_lse=True, softmax_scale=scale
+        )
+        assert torch.equal(got[0], torch.ones_like(got[0])), (a, b)
+        _check(
+            got,
+            run_torch(q, kv, idx, softmax_scale=scale),
+            f"split-K small weight ({a}, {b})",
+        )
 
 
 def _empty(gen):
