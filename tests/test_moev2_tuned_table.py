@@ -17,7 +17,7 @@ import types
 import pytest
 
 from aiter.moev2 import envs, paths
-from aiter.moev2.dispatch import convert, tuned, tuned_plans, tuned_table
+from aiter.moev2.dispatch import convert, resolver, tuned, tuned_plans, tuned_table
 from aiter.utility.tune_result import row_tag
 
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -410,8 +410,15 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         assert paths._unless_handed_back(path) is None
         warned = [r for r in caplog.records if "converted tuned tables" in r.message]
         assert len(warned) == 1 and "tuned_fmoe.csv (changed)" in warned[0].message
-        # Replace mode reads no shipped main table.
+        # With a user's table set, which legacy does not read, raises instead.
         user = _csv(tmp_path, "user.csv", [_row()])
+        for mode in ("override", "extend"):
+            _use(monkeypatch, [user], mode)
+            with pytest.raises(
+                ValueError, match=r"tuned_fmoe.csv \(changed\).*TABLE is set"
+            ):
+                paths._unless_handed_back(path)
+        # Replace mode reads no shipped main table.
         _use(monkeypatch, [user], "replace")
         assert tuned_table.stale() == () and paths._unless_handed_back(path) is path
         # The AITER_FLYDSL_STAGE2_FP8=1 tables count only while it is set.
@@ -437,6 +444,12 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
             "tuned_swiglu_limit_fmoe.csv (changed)",
         )
         assert paths._unless_handed_back(op, call) is None
+        _use(monkeypatch, [user], "replace")
+        with pytest.raises(
+            ValueError, match=r"limit_fmoe.csv \(changed\).*TABLE is set"
+        ):
+            paths._unless_handed_back(op, call)
+        _use(monkeypatch)
         with pytest.raises(ValueError, match="tuned_swiglu_limit_fmoe.csv .changed."):
             tuned_table._shipped_limit()
         (configs / "tuned_swiglu_limit_fmoe.csv").write_text(f"{_HEADER},_tag\n")
@@ -600,13 +613,13 @@ def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch):
         assert found.cells["kernelName1"].startswith("impl__flydsl_gfx942__")
         # The CK row the FlyDSL row replaced comes with it.
         assert found.replaced[0]["kernelName1"].startswith("moe_ck2stages_gemm1_")
-        assert tuned_table.row_found(_limit_problem(5.0)).cells == found.cells
+        assert resolver._selected(_limit_problem(5.0), []) == found
         seven = tuned_table.limit_lookup(_limit_problem(7.0)).cells
         assert seven is not None and seven != found.cells
         # A limit without rows reads none, and the main table's row is the one found.
         assert tuned_table.limit_lookup(_limit_problem(9.0)) == tuned_table.Found()
         unclamped = tuned_table.lookup(_limit_problem(None))
-        assert tuned_table.row_found(_limit_problem(9.0)) == unclamped
+        assert resolver._selected(_limit_problem(9.0), []) == unclamped
         # No clamp, or no SiLU: no swiglu_limit table.
         for p in (
             _limit_problem(None),

@@ -123,12 +123,12 @@ def main(argv=None):
         collect(args.arch, args.collect)
         return 0
 
-    from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
     from aiter.moev2 import api
     from aiter.moev2.tuning import task as tuning_task
     from aiter.moev2.tuning.pool import Pool
 
-    arch, cu_num = get_gfx(), get_cu_num()
+    arch, cu_num = get_gfx_runtime(), get_cu_num()
     with tempfile.TemporaryDirectory() as tmp:
         out = pathlib.Path(tmp) / "keys.pkl"
         subprocess.run(

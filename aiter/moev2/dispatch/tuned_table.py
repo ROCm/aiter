@@ -659,10 +659,16 @@ def _group(group) -> tuple:
 
 
 def _stale_message(stale) -> str:
+    power_copies = any(s.startswith(f"{power.POWER_CONFIG_DIRNAME}/") for s in stale)
     return (
-        f"the converted tuned tables in {CONVERTED} do not match the legacy tables "
-        f"they come from: {', '.join(stale)}; regenerate them in an aiter checkout "
-        "with python tests/moe_dispatch/convert_tables.py --update"
+        f"the converted tuned tables v2 reads do not match the legacy tables they come "
+        f"from: {', '.join(stale)}; regenerate them in an aiter checkout with python "
+        "tests/moe_dispatch/convert_tables.py --update"
+        + (
+            " (power tables: python -m aiter.moev2.dispatch.power)"
+            if power_copies
+            else ""
+        )
     )
 
 
@@ -1083,13 +1089,6 @@ def limit_lookup(problem) -> Found | None:
     row, at, _ = _cells(table.replaced, _fallback(table.replaced), problem, key)
     replaced = (None, None) if row is None else (dict(row), at)
     return Found((), dict(cells), tier, exact, replaced)
-
-
-def row_found(problem) -> Found:
-    """The lookup of the table `problem`'s row comes from: its swiglu_limit table's
-    where that has a row (`limit_lookup`), else `lookup`."""
-    found = limit_lookup(problem)
-    return found if found is not None and found.cells is not None else lookup(problem)
 
 
 def exact_cells(problem, **values):

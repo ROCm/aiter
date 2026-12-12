@@ -115,7 +115,7 @@ def claims(call) -> bool:
     op = api.op_call(fused_moe_call)
     if op is None or not a8w4.claims(op):
         return False
-    if envs.legacy_tuned_tables():
+    if envs.legacy_tuned_tables() or tuned_table.stale():
         return True  # `paths.route_to_v2` hands it back without reading v2's table
     return _runtime_cells(call["runtime"].runners, bucket, op) is not None
 

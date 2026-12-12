@@ -331,8 +331,9 @@ def route_to_v2(call: dict, entry: str = "api"):
 
     Cached per call signature (`call_cache`), which it leaves in `call` for the path's
     `run`. While a legacy tuned-table variable the legacy code reads for the call is set
-    (`envs.legacy_tuned_tables`), which v2 does not read, a claimed call goes to the
-    legacy code (warned once); with `AITER_MOEV2_TUNED_TABLE` set too, raises."""
+    (`envs.legacy_tuned_tables`), which v2 does not read, or a converted table v2 would
+    read is stale, a claimed call goes to the legacy code (warned once); with
+    `AITER_MOEV2_TUNED_TABLE` set too, raises (`_unless_handed_back`)."""
     if entry not in _entries(active()):
         return None
     mode = call_cache.mode()
@@ -403,7 +404,8 @@ def _unless_handed_back(path, call=None):
     variable it reads for the call is set (`envs.legacy_tuned_tables`; v2 does not read
     it), or a converted tuned table v2 would read is stale; for a call that reads the
     swiglu_limit table (`_reads_limit_table`), also its variable and its tables. Warns
-    once for each."""
+    once for each. Raises instead while `AITER_MOEV2_TUNED_TABLE` is set, which the
+    legacy code does not read."""
     legacy = envs.legacy_tuned_tables(fhmoe=path.entry == "fhmoe")
     limited = _reads_limit_table(path, call)
     if limited and os.environ.get(envs.LEGACY_SWIGLU_LIMIT_TABLE, "").strip():
@@ -431,6 +433,12 @@ def _unless_handed_back(path, call=None):
     stale = tuned_table.stale(swiglu_limit=limited)
     if not stale:
         return path
+    if envs.tuned_table_files():
+        raise ValueError(
+            f"{tuned_table._stale_message(stale)}. {envs.AITER_MOEV2_TUNED_TABLE} is "
+            "set, which the legacy code that takes these calls back does not read: "
+            "regenerate the tables or unset it"
+        )
     with _lock:
         warn = stale not in _warned_stale
         _warned_stale.add(stale)

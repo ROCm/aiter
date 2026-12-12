@@ -30,7 +30,7 @@ from aiter.fused_moe_registry import (
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import hooks
-from ..dispatch import kernel_names, tuned_table
+from ..dispatch import kernel_names
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
@@ -74,13 +74,6 @@ def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_st
     )
 
 
-def _tuned_for_its_activation(p) -> bool:
-    """Whether the call's tuned row is keyed on the call's activation, at the token tier
-    it was found at, rather than found through the activation-agnostic table (of the
-    table the row comes from: `tuned_table.row_found`)."""
-    return tuned_table.row_found(p).exact
-
-
 # The quant type names of `run_flydsl_moe_gfx942`'s FP8 configs.
 _FP8_QUANT_NAMES = {
     QuantType.per_Token: "ptpc",
@@ -119,12 +112,14 @@ def _flydsl_unsupported(p, gfx942_impl, gelu_row):
     return None
 
 
-def gfx942_blockscale(p, row, logs):
+def gfx942_blockscale(p, row, logs, found):
     """For a gfx942 per_1x128 call whose tuned row names a FlyDSL whole graph, as in
     legacy `get_2stage_cfgs`: `(row, pair)`, the row to run (None: the default
     heuristics, with the line legacy logs appended to `logs`) and the CK block-scale
     pair it falls back to where its kernels cannot run the call (None: the default
-    heuristics). Other calls keep `(row, None)`."""
+    heuristics). Other calls keep `(row, None)`. `found`: the `tuned_table.Found` the
+    row was selected from (whether it is keyed on the call's activation, and the CK row
+    it replaced)."""
     if not (
         p.arch == "gfx942"
         and p.quant_type == QuantType.per_1x128
@@ -133,7 +128,7 @@ def gfx942_blockscale(p, row, logs):
     ):
         return row, None
     activation = p.activation.activation
-    if not _tuned_for_its_activation(p):
+    if not found.exact:
         # The CK rows these rows replaced name their activation, so they were never in
         # the activation-agnostic table: such a call had no tuned row.
         line = (
@@ -149,7 +144,6 @@ def gfx942_blockscale(p, row, logs):
     )
 
     config = row_config(row["kernelName1"])
-    found = tuned_table.row_found(p)
     replaced, replaced_tier = found.replaced
     if (
         replaced is not None
@@ -215,9 +209,10 @@ class WholeGraph(Segment):
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
 
-    def check_row(self, p, row, kernel_name1="", fallback=None):
+    def check_row(self, p, row, kernel_name1="", fallback=None, exact=False):
         """As `Segment.check_row`; `fallback` is the CK pair a rejected gfx942
-        block-scale row runs instead (`gfx942_blockscale`), for the warning."""
+        block-scale row runs instead (`gfx942_blockscale`), for the warning; `exact`:
+        the row is keyed on the call's activation (a GELU row runs only then)."""
         if kernel_name1.startswith("impl__flydsl_"):
             gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
             unsupported = _flydsl_unsupported(
@@ -225,7 +220,7 @@ class WholeGraph(Segment):
                 gfx942_impl,
                 gelu_row=gfx942_impl
                 and p.activation.activation == ActivationType.Gelu
-                and _tuned_for_its_activation(p),
+                and exact,
             )
             if unsupported is not None:
                 using = (

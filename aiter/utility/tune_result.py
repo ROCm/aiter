@@ -82,11 +82,16 @@ def row_select_mode(value) -> str:
 
 def row_tag(value) -> str:
     """A tuned row's ``_tag``, "" for none: blank, NaN, or the 0 a merge fills into a
-    file without the column all mean no tag."""
+    file without the column (0.0 where the column reads as floats) all mean no tag."""
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return ""
     text = str(value).strip()
-    return "" if text in ("", "0", "nan", "None") else text
+    if text in ("", "nan", "None"):
+        return ""
+    try:
+        return "" if float(text) == 0 else text
+    except ValueError:
+        return text
 
 
 def efficiency_cost(us, watts) -> float:

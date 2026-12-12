@@ -5667,10 +5667,7 @@ def test_whole_graph_candidates_resolve_to_the_implementation(monkeypatch):
     from moe_dispatch.arch_sim import simulated_arch
 
     from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok, a16w16
-    from aiter.moev2.segments import whole_graph
 
-    # A row the tuner writes is keyed on the call's activation.
-    monkeypatch.setattr(whole_graph, "_tuned_for_its_activation", lambda p: True)
     cases = (
         ("gfx942_cu80", _whole_graph_key(), a8w8_ptok),
         ("gfx942_cu80", _whole_graph_key(quant=QuantType.per_Tensor), a8w8_pt),
@@ -5692,6 +5689,43 @@ def test_whole_graph_candidates_resolve_to_the_implementation(monkeypatch):
                 assert res.plan.segments[0].params["kernel"] == name
                 assert (res.metadata.block_m, res.metadata.ksplit) == (block_m, 0)
                 assert res.metadata.full_impl is not None
+
+
+def test_a_gelu_whole_graph_row_runs_where_it_is_keyed_on_gelu(monkeypatch):
+    """A gfx942 whole-graph row runs a GELU call only when keyed on GELU: a tuner's
+    candidate or plan-file row, or a table row at the call's activation; one found
+    through the activation-agnostic table is discarded, as legacy discards it."""
+    from moe_dispatch.arch_sim import simulated_arch
+
+    from aiter.moev2.dispatch import tuned_table
+    from aiter.moev2.migration import a8w8_ptok
+    from aiter.moev2.tuning import candidates as tc
+
+    p = _whole_graph_key(activation=ActivationType.Gelu)
+    with simulated_arch("gfx942_cu80"):
+        found, _ = tc.structures(p, a8w8_ptok.SEGMENTS)
+        (s,) = [s for s in found if s.name == "impl.whole_graph"]
+        combo = next(s.combinations())
+        built = resolver.build(p, s.structure, combo)
+        assert built.plan is not None, built.declined
+        row = resolver.candidate_row(s.structure, combo)
+        for exact in (True, False):
+            monkeypatch.setattr(
+                tuned_table,
+                "lookup",
+                lambda q, exact=exact: tuned_table.Found(
+                    cells=dict(row), tier=q.shape.m, exact=exact
+                ),
+            )
+            res = resolver.resolve(p, a8w8_ptok.SEGMENTS)
+            assert (res.plan.structure()[0] == ("impl.whole_graph",)) is exact, exact
+        tuner = ((tuple(x.name for x in s.structure), combo),)
+        monkeypatch.setattr(
+            tuned_table, "lookup", lambda q: tuned_table.Found(tuner=tuner)
+        )
+        res = resolver.resolve(p, a8w8_ptok.SEGMENTS)
+        assert res.plan.structure()[0] == ("impl.whole_graph",)
+        assert res.plan.segments[0].params["kernel"] == row["kernelName1"]
 
 
 def test_a_zero_token_call_on_a_whole_graph_row_returns_an_empty_output(monkeypatch):

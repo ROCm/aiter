@@ -130,14 +130,14 @@ def main(argv=None):
     os.environ.pop("AITER_MOEV2_TUNED_TABLE_MODE", None)
     settings = Settings(**{f: getattr(args, f) for f in vars(defaults)})
 
-    from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
     from aiter.moev2 import api
     from aiter.moev2.tuning import task as tuning_task
     from aiter.moev2.tuning.candidates import Filters
     from aiter.moev2.tuning.pool import Pool
     from aiter.moev2.tuning.search import tune
 
-    arch, cu_num = get_gfx(), get_cu_num()
+    arch, cu_num = get_gfx_runtime(), get_cu_num()
     with tempfile.TemporaryDirectory() as tmp:
         out = pathlib.Path(tmp) / "keys.pkl"
         subprocess.run(

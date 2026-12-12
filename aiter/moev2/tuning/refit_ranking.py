@@ -586,7 +586,7 @@ def main(argv=None):
     if not (args.inputs or args.keys_from or args.fhmoe_keys):
         parser.error("no keys: give input CSVs, --keys-from or --fhmoe-keys")
 
-    from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
     from ..dispatch.convert import paths_taking
     from ..migration import fhmoe
@@ -598,7 +598,7 @@ def main(argv=None):
     def log(line):
         print(f"[moev2 refit] {line}", file=sys.stderr, flush=True)
 
-    arch, cu_num = get_gfx(), get_cu_num()
+    arch, cu_num = get_gfx_runtime(), get_cu_num()
     keys = read_keys(args.inputs + args.keys_from, arch, cu_num, None, log)
     if args.fhmoe_keys:
         table = args.fhmoe_table or fhmoe._fhmoe_config_file()

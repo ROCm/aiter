@@ -416,7 +416,9 @@ def test_the_cli_reports_every_key_on_its_own_device(tmp_path, monkeypatch, caps
         for m in (4, 32)
     ]
     rows.write_text("\n".join(lines) + "\n")
-    monkeypatch.setattr("aiter.jit.utils.chip_info.get_gfx", lambda: "gfx950")
+    # A multi-target build (GPU_ARCHS) names another arch than the GPU's.
+    monkeypatch.setattr("aiter.jit.utils.chip_info.get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr("aiter.jit.utils.chip_info.get_gfx", lambda: "gfx942")
     monkeypatch.setattr("aiter.jit.utils.chip_info.get_cu_num", lambda: 256)
     opened = []
 
@@ -438,7 +440,10 @@ def test_the_cli_reports_every_key_on_its_own_device(tmp_path, monkeypatch, caps
     # took a device per batch would see both.
     first_done, other_done = threading.Event(), threading.Event()
 
+    arches = set()
+
     def measure(label, problem, path, evaluate, settings, filters, log):
+        arches.add(problem.arch)
         ordered = not other_done.is_set()
         if ordered and problem.shape.m == 32:
             assert first_done.wait(10)
@@ -458,7 +463,7 @@ def test_the_cli_reports_every_key_on_its_own_device(tmp_path, monkeypatch, caps
     out_csv, times = tmp_path / "out.csv", tmp_path / "times.jsonl"
     argv = [str(rows), "--devices", "3,4", "--paths", "a8w8_ptok"]
     code = rr.main(argv + ["--csv", str(out_csv), "--times", str(times)])
-    assert code == 0
+    assert code == 0 and arches == {"gfx950"}
     assert [p.devices for p in opened] == [["3"], ["4"]]
     assert all(p.closed for p in opened)
     assert sorted(map(len, devices_used.values())) == [1, 1]
@@ -490,7 +495,9 @@ def test_a_key_measured_while_the_run_stops_is_not_saved(tmp_path, monkeypatch):
         f"32,7168,256,256,8,ActivationType.Silu,torch.bfloat16,{fp8},{fp8},"
         "QuantType.per_Token,1,0\n"
     )
-    monkeypatch.setattr("aiter.jit.utils.chip_info.get_gfx", lambda: "gfx950")
+    # A multi-target build (GPU_ARCHS) names another arch than the GPU's.
+    monkeypatch.setattr("aiter.jit.utils.chip_info.get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr("aiter.jit.utils.chip_info.get_gfx", lambda: "gfx942")
     monkeypatch.setattr("aiter.jit.utils.chip_info.get_cu_num", lambda: 256)
 
     class FakePool:

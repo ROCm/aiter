@@ -408,7 +408,9 @@ def test_the_cli_tunes_each_tp_key_once_into_the_plan_file(tmp_path, monkeypatch
     monkeypatch.setattr(cli, "Group", FakeGroup)
     monkeypatch.setattr(cli.comm_search, "tune", tune)
     monkeypatch.setattr(host, "get_gpu_model", lambda: "mi350x")
-    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx950")
+    # A multi-target build (GPU_ARCHS) names another arch than the GPU's.
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
     with open(_TABLE, newline="") as f:
         reader = csv.DictReader(f)
