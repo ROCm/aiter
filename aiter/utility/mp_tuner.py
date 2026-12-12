@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import functools
 import gc
 import math
 import multiprocessing as mp
@@ -116,6 +117,20 @@ def _reset_task_start_times(task_start_times, task_indices, task_pids=None):
         task_start_times[k] = 0
         if task_pids is not None:
             task_pids[k] = 0
+
+
+def compares_whole_output(compare_fn):
+    """Mark a compare_fn that the worker calls once with the whole (ref, res)
+    tuples instead of once per output tensor."""
+    compare_fn.compares_whole_output = True
+    return compare_fn
+
+
+def _compares_whole_output(compare_fn):
+    # functools.partial does not carry the wrapped function's attributes.
+    while isinstance(compare_fn, functools.partial):
+        compare_fn = compare_fn.func
+    return getattr(compare_fn, "compares_whole_output", False)
 
 
 def _merge_error_ratio(current, observed):
@@ -250,8 +265,14 @@ def worker(
                         # warmup runs with this initial state.  If the kernel
                         # does not fully write the output, NaN values survive
                         # through warmup/iters and will be caught by
-                        # checkAllclose.
-                        args[idx].fill_(float("nan"))
+                        # checkAllclose.  Integer buffers have no NaN; their
+                        # largest value stands in.
+                        out = args[idx]
+                        out.fill_(
+                            float("nan")
+                            if out.is_floating_point()
+                            else torch.iinfo(out.dtype).max
+                        )
         torch.cuda.synchronize()
         res = None
         us = float("inf")
@@ -298,36 +319,44 @@ def worker(
                 )
                 for el in ref
             ]
-            for i in range(len(ref)):
-                if isinstance(ref[i], torch.Tensor):
-                    # Skip generic reshape when a custom compare_fn is given: it
-                    # handles shape/dtype itself (e.g. v2 stage1 compares fp4-packed
-                    # uint8 res against unpacked bf16 ref -- different numel by design).
-                    if compare_fn is None and res[i].shape != ref[i].shape:
-                        res[i] = res[i].view(-1)[: ref[i].numel()].view(ref[i].shape)
-                    if compare_fn is not None:
-                        err_ratio = compare_fn(
-                            ref[i],
-                            res[i],
-                            msg=f"info:{info} res[{i}] ",
-                            printLog=printLog,
-                        )
-                    else:
-                        if ref[i].dtype.itemsize == 1:
-                            ref[i] = ref[i].view(torch.uint8).to(dtypes.fp32)
-                            res[i] = res[i].view(torch.uint8).to(dtypes.fp32)
-                        err_ratio = checkAllclose(
-                            ref[i],
-                            res[i],
-                            atol=atol,
-                            rtol=rtol,
-                            tol_err_ratio=tol_err_ratio,
-                            printLog=printLog,
-                            msg=f"info:{info} res[{i}] ",
-                            max_abs_delta=max_abs_delta,
-                            catastrophic_check=catastrophic_check,
-                        )
-                    max_err_ratio = _merge_error_ratio(max_err_ratio, err_ratio)
+            if _compares_whole_output(compare_fn):
+                err_ratio = compare_fn(
+                    ref, res, msg=f"info:{info} res ", printLog=printLog
+                )
+                max_err_ratio = _merge_error_ratio(max_err_ratio, err_ratio)
+            else:
+                for i in range(len(ref)):
+                    if isinstance(ref[i], torch.Tensor):
+                        # Skip generic reshape when a custom compare_fn is given: it
+                        # handles shape/dtype itself (e.g. v2 stage1 compares fp4-packed
+                        # uint8 res against unpacked bf16 ref -- different numel by design).
+                        if compare_fn is None and res[i].shape != ref[i].shape:
+                            res[i] = (
+                                res[i].view(-1)[: ref[i].numel()].view(ref[i].shape)
+                            )
+                        if compare_fn is not None:
+                            err_ratio = compare_fn(
+                                ref[i],
+                                res[i],
+                                msg=f"info:{info} res[{i}] ",
+                                printLog=printLog,
+                            )
+                        else:
+                            if ref[i].dtype.itemsize == 1:
+                                ref[i] = ref[i].view(torch.uint8).to(dtypes.fp32)
+                                res[i] = res[i].view(torch.uint8).to(dtypes.fp32)
+                            err_ratio = checkAllclose(
+                                ref[i],
+                                res[i],
+                                atol=atol,
+                                rtol=rtol,
+                                tol_err_ratio=tol_err_ratio,
+                                printLog=printLog,
+                                msg=f"info:{info} res[{i}] ",
+                                max_abs_delta=max_abs_delta,
+                                catastrophic_check=catastrophic_check,
+                            )
+                        max_err_ratio = _merge_error_ratio(max_err_ratio, err_ratio)
             if max_err_ratio > tol_err_ratio:
                 status = "mismatch"
     except RuntimeError as e:
@@ -486,12 +515,8 @@ def work_group(
                     ref = ref_noused
                 else:
                     ref = cached_ref
-                    _cur_key = (id(ref_func), ref_args, data_key)
-                    if (
-                        ref is None
-                        and not fast_mode
-                        or (ref_func is not None and fast_mode)
-                    ) and _cur_key != cached_ref_key:
+                    _cur_key = (id(ref_func), ref_args, ref_kwargs, data_key)
+                    if ref_func is not None and _cur_key != cached_ref_key:
                         ref_data_keys_i, *rest_i = ref_args
                         updated = tuple(data[k] for k in ref_data_keys_i) + tuple(
                             rest_i
