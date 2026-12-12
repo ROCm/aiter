@@ -465,6 +465,8 @@ def get_2stage_cfgs(
                 "-o2",
                 profile_file,
                 "--last",
+                "--token-bucket-contract",
+                "dp_shared",
             ],
             check=False,
         )
