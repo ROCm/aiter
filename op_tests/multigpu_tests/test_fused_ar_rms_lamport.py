@@ -291,10 +291,21 @@ def check_mixed_sequence(ca, tp, rank, dtype):
     graph_in = [
         make_inputs(tp, rank, 7000 + n, m, n, dtype) for (n, m), _ in graph_cases
     ]
-    want = [
-        car_fused(ca, x, res, w, quant)
-        for (x, _, res, w), (_, quant) in zip(graph_in, graph_cases)
-    ]
+    want = []
+    for (x, _, res, w), (_, quant) in zip(graph_in, graph_cases):
+        if quant:
+            x[0].zero_()
+            res[0].zero_()
+        reference = car_fused(ca, x, res, w, quant)
+        if quant:
+            y, residual_out = car_fused(ca, x, res, w)
+            q, _, scale = per_token_quant(y[:1], residual_out[:1])
+            assert scale.item() == 1.0
+            worst = max(worst, bit_mismatch(reference[0][:1], q))
+            worst = max(
+                worst, bit_mismatch(reference[2][:1], scale.view_as(reference[2][:1]))
+            )
+        want.append(reference)
     if rank % 2:  # unaligned operands inside the graph as well
         x, xs, res, w = graph_in[0]
         graph_in[0] = (offset_view(x), xs, offset_view(res), offset_view(w))

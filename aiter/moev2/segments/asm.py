@@ -201,7 +201,9 @@ def fused_moe_1stage(
 
         a8 = torch.empty((M, model_dim), dtype=a8_type, device=device)
         a8_scale = torch.empty(M, dtype=dtypes.fp32, device=device)
-        aiter.dynamic_per_token_scaled_quant(a8, hidden_states, a8_scale)
+        aiter.dynamic_per_token_scaled_quant(
+            a8, hidden_states, a8_scale, per_token_scale=True
+        )
 
         aiter.fmoe_g1u1_tkw1(
             moe_buf,

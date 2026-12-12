@@ -1852,7 +1852,8 @@ namespace py = pybind11;
           py::arg("scale_ub")        = std::nullopt,                     \
           py::arg("shuffle_scale")   = false,                            \
           py::arg("num_rows")        = std::nullopt,                     \
-          py::arg("num_rows_factor") = 1);                               \
+          py::arg("num_rows_factor") = 1,                                \
+          py::arg("per_token_scale") = false);                               \
     m.def("dynamic_per_group_scaled_quant",                              \
           &aiter::dynamic_per_group_scaled_quant,                        \
           py::arg("out"),                                                \

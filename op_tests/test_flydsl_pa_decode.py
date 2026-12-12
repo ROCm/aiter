@@ -773,6 +773,8 @@ def _make_inputs(
         query.zero_()
         key.zero_()
         value.fill_(0.5)
+    elif pattern == "zero_value":
+        value.zero_()
     elif pattern == "small_query":
         # Tiny Q values must survive FP8 normalization or native BF16 loads.
         query.fill_(2**-12)
@@ -2713,7 +2715,26 @@ def test_pa_decode(case, device, monkeypatch):
     _run_pa_decode_case(case, device, monkeypatch)
 
 
-def test_pa_decode_quant_empty_long_query(device, monkeypatch):
+def test_pa_decode_quant_empty_short_fallback(device, monkeypatch):
+    """Two KV heads force standalone per-token quantization of 128-wide rows."""
+    if get_gfx_runtime() != "gfx1250":
+        pytest.skip("quantized PA output requires gfx1250")
+    _run_pa_decode_case(
+        {
+            "kv_heads": 2,
+            "group_size": 1,
+            "head_dim": 64,
+            "lengths": (0, 64),
+            "quant": "fallback",
+            "capture": True,
+        },
+        device,
+        monkeypatch,
+    )
+
+
+@pytest.mark.parametrize("pattern", ["random", "zero_value"])
+def test_pa_decode_quant_empty_long_query(device, monkeypatch, pattern):
     """An empty sequence writes every descale of a query longer than a CTA."""
     if get_gfx_runtime() != "gfx1250":
         pytest.skip("the fused FP8 output runs on gfx1250")
@@ -2724,7 +2745,9 @@ def test_pa_decode_quant_empty_long_query(device, monkeypatch):
             "head_dim": 256,
             "block_size": 16,
             "lengths": (129, 0),
+            "pattern": pattern,
             "quant": "fused",
+            "capture": True,
         },
         device,
         monkeypatch,
@@ -3320,8 +3343,13 @@ def _check_quant_output(launch, query, output, compile_kwargs, case, pad=3):
                 scale[:rows]
             )
             dynamic_per_token_scaled_quant(
-                ref_fp8.view(rows, -1), output.view(rows, -1), ref_scale
+                ref_fp8.view(rows, -1),
+                output.view(rows, -1),
+                ref_scale,
+                per_token_scale=True,
             )
+            zero_rows = (output.view(rows, -1) == 0).all(dim=1)
+            assert (scale[:rows][zero_rows] == 1).all()
         assert torch.equal(stored, output) if store_output else stored.isnan().all()
         assert torch.equal(fp8[:rows].view(torch.uint8), ref_fp8.view(torch.uint8))
         assert torch.equal(scale[:rows].view(torch.uint8), ref_scale.view(torch.uint8))

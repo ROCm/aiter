@@ -413,6 +413,7 @@ def run_torch_per_token_quant(x, fp8_dtype):
     not, which is why it spells this one out (see ``QUANT_FP8`` in the kernel).
     """
     scale = x.float().abs().amax(-1, keepdim=True) * (1.0 / torch.finfo(fp8_dtype).max)
+    scale = torch.where(scale == 0, 1.0, scale)
     return (x.float() * (1.0 / scale)).to(fp8_dtype), scale
 
 
@@ -540,13 +541,9 @@ def test_attn_res_gate_out_quant_matches_unfused_quant(N):
 @pytest.mark.parametrize("N", [8, 512])
 @pytest.mark.parametrize("close_block", [False, True])
 def test_attn_res_gate_out_quant_all_zero_row(N, close_block):
-    """An all-zero row gets scale 0 (the HIP convention) and quantizes to zeros.
+    """Fused and separate quantization return unit scales for padding rows."""
+    from aiter import QuantType, get_hip_quant
 
-    The reciprocal of that scale is forced to 0 in the kernel; left as inf it
-    would store NaN, and a nonzero placeholder scale would disagree with every
-    other per-token quant in the tree on a row that occurs in real prefill
-    padding.
-    """
     D, B = 256, 3
     dtype, fp8_dtype = torch.bfloat16, get_fp8_e4m3_dtype()
     prefix = torch.zeros(N, D, dtype=dtype, device="cuda")
@@ -565,7 +562,20 @@ def test_attn_res_gate_out_quant_all_zero_row(N, close_block):
     )
     y_fp8, y_scale = out[0]
 
-    assert torch.equal(y_scale, torch.zeros_like(y_scale))
+    unquantized = attn_res_gate(
+        prefix,
+        block_residual,
+        score_weight,
+        1e-6,
+        output_rms_weight=output_rms_weight,
+        close_block=close_block,
+    )[0]
+    ref_y, ref_scale = get_hip_quant(QuantType.per_Token)(
+        unquantized, quant_dtype=fp8_dtype
+    )
+    assert torch.equal(y_scale, torch.ones_like(y_scale))
+    assert torch.equal(y_scale, ref_scale)
+    assert torch.equal(y_fp8.view(torch.uint8), ref_y.view(torch.uint8))
     assert torch.equal(y_fp8.float(), torch.zeros_like(y_fp8, dtype=torch.float32))
 
 

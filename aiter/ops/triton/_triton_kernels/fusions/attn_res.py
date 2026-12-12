@@ -130,7 +130,7 @@ def attnres_fwd_kernel(
     read the attention input) that quant runs once here rather than once per
     consumer. The scale derivation is bit-exact against the HIP per-token quant
     (``get_hip_quant(QuantType.per_Token)``), which is what a consumer runs when
-    this fold is off -- including the zero scale on an all-zero row. ``block_out``
+    this fold is off -- including the unit scale on an all-zero row. ``block_out``
     is deliberately left unquantized: those rows come back as scoring candidates
     on a later call, where the per-candidate RMSNorm needs the full-precision
     values.
@@ -341,10 +341,8 @@ def attnres_fwd_kernel(
         # on roughly half of all rows. Consumers use the two interchangeably for
         # the same activation, so the scales have to agree bit for bit.
         b_oscale = b_amax * (1.0 / FP8_MAX)
+        b_oscale = tl.where(b_oscale == 0.0, 1.0, b_oscale)
         tl.store(o_scale + i_n, b_oscale.to(o_scale.dtype.element_ty))
-        # An all-zero row therefore gets scale 0, matching the HIP path. Its
-        # reciprocal is forced to 0 rather than left as inf: the row dequantizes
-        # to zero under either convention, but inf would store NaN.
         b_o = b_o * tl.where(b_oscale > 0.0, 1.0 / b_oscale, 0.0)
     tl.store(o + i_n * D + o_d, b_o.to(o.dtype.element_ty), mask=m_d)
 
