@@ -83,6 +83,10 @@ archs_supported = [
 ]
 
 
+# Columns of a module's config struct that its launcher reads, with the value of a
+# manifest that does not list them. f4gemm: asm_gemm_a4w4.cu get_heuristic_kernel.
+DEFAULT_COLUMNS = {"f4gemm": {"full_n_tile": 0}}
+
 content = """// SPDX-License-Identifier: MIT
 // Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
 #pragma once
@@ -152,6 +156,11 @@ if __name__ == "__main__":
             combine_df = (
                 pd.concat(dfs, ignore_index=True).fillna(0).infer_objects(copy=False)
             )
+            # A launcher reads these fields, so they exist in the generated struct (as
+            # 0) even when no manifest of the module has the column.
+            for col, default in DEFAULT_COLUMNS.get(args.module, {}).items():
+                if col not in combine_df.columns:
+                    combine_df[col] = default
             cfg_entries.append((cfgname, relpath, combine_df))
 
     if cfg_entries:
