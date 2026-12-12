@@ -687,14 +687,34 @@ def test_fork_pool_workers_inherit_a_frozen_heap_and_the_parent_gets_it_back():
 
     from aiter.aot.flydsl import common
 
-    assert gc.get_freeze_count() == 0
+    # What a full collection leaves frozen with nothing frozen by a caller: not
+    # 0 on CPython 3.12, which moves the immortal objects it tracks there.
+    own = int(
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                "import gc; gc.collect(); print(gc.get_freeze_count())",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    gc.collect()
+    if gc.get_freeze_count() > own:
+        pytest.skip("this process froze objects of its own")
     with mock.patch.object(common, "get_max_workers", return_value=2):
         results = common.run_jobs_parallel(
             _collects_and_reports, [{"kernel_name": "k"}] * 3
         )
     assert [r["compile_time"] for r in results] == [0.0] * 3
-    assert all(r["frozen"] > 0 for r in results)
-    assert gc.get_freeze_count() == 0
+    assert all(r["frozen"] > own for r in results)
+    gc.collect()
+    assert gc.get_freeze_count() == own
+    assert common._frozen_by_the_interpreter() == own
 
 
 def test_fork_pool_leaves_a_caller_s_frozen_heap_frozen():
@@ -720,8 +740,9 @@ def test_only_a_fork_pool_freezes_or_takes_the_fork_budget():
 
     from aiter.aot.flydsl import common
 
+    frozen = gc.get_freeze_count()
     with common._lean_fork_parent("forkserver"):
-        assert gc.get_freeze_count() == 0
+        assert gc.get_freeze_count() == frozen
     with (
         mock.patch.object(common, "get_fork_worker_count_for", return_value=9),
         mock.patch.object(common, "get_worker_count_for", return_value=4),

@@ -61,4 +61,11 @@ version below.
   gates, `get_gfx()` for build-time codegen and AOT.
 - **Tests.** Follow `.claude/skills/aiter-op-test/SKILL.md`; extend the existing
   `op_tests/test_<op>.py`.
+- **MegaMoE CI budget.** The MegaMoE steps of `.github/scripts/aiter_test.sh`
+  (`op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci` and
+  `test_mega_moe_tp.py`) must stay under 5 minutes cold on MI355X together. Do
+  not add a CI instance, case or shape for a new model, layout or route; cover
+  it with a row of an existing instance or replace a row, and keep shapes
+  small. A PR that changes either step states both steps' cold time before and
+  after.
 - **Review checks.** `.github/instructions/aiter-ops-flydsl.instructions.md`.

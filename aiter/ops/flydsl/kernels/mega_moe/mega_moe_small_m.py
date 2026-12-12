@@ -959,10 +959,10 @@ def _use_direct_fixed_slot(npes, experts_per_rank, max_tokens_per_rank, cap, til
     if tile_m <= 0 or max_tokens_per_rank <= 0:
         return False
     required_cap = ((npes * max_tokens_per_rank + tile_m - 1) // tile_m) * tile_m
-    # 384 + R (0 <= R <= 64) experts over EP8 / EP4 / EP2, plus the EP8 / 16-expert draft layout and the
-    # EP4 / 32-expert MiniMax-M3.1 layout.
+    # 384 + R (0 <= R <= 64) experts over EP8 / EP4 / EP2, plus the EP8 / 16-expert draft layout, the
+    # EP4 / 32-expert MiniMax-M3.1 layout and the EP8 / 32-expert DeepSeek-R1 / V3 layout.
     family = npes in (8, 4, 2) and 0 <= npes * experts_per_rank - 384 <= 64
-    return (family or (npes, experts_per_rank) in ((8, 16), (4, 32))) and cap == required_cap
+    return (family or (npes, experts_per_rank) in ((8, 16), (4, 32), (8, 32))) and cap == required_cap
 
 
 # fmt: off
@@ -1043,8 +1043,8 @@ def compile_mega_moe_stage1(
     assert fz_cap % fz_tile_m == 0, f"fuse_cap({fz_cap}) % tile_m({fz_tile_m}) != 0"
     if not _use_direct_fixed_slot(fz_npes, fz_epr, fz_mtpr, fz_cap, fz_tile_m):
         raise ValueError(
-            "small-input stage1 needs an EP8 / EP4 / EP2 fixed-slot layout of 384 + R experts, the EP8 / 16-expert "
-            "or the EP4 / 32-expert one"
+            "small-input stage1 needs an EP8 / EP4 / EP2 fixed-slot layout of 384 + R experts, the EP8 / 16-expert, "
+            "the EP4 / 32-expert or the EP8 / 32-expert one"
         )
     fz_total_experts = fz_npes * fz_epr
     # local_counts: see emit_direct_fixed_slot_payload's send_cnt. An expert's slots are then grouped by source rank.
@@ -1172,6 +1172,8 @@ def compile_mega_moe_stage1(
     # take sh_slice_w / 64 of a producer XCD's slice of the routed units.
     SH_SLICE_W = int(sh_slice_w) if SH_PROD_XCD else 0
     assert 0 <= SH_SLICE_W <= 64
+    # g2_steal finds another XCD's GEMM2 slice by the equal split, which sh_slice_w's weighted slices break.
+    assert not (G2_STEAL and SH_SLICE_W), "g2_steal needs equal XCD slices (sh_slice_w 0)"
     assert not G1_PAIR or (N_MAJOR and G2_EARLY_K > 0 and sort_block_m == 64)
     assert G2_EARLY_K == 0 or (G2_EARLY_K >= 2 and 0 < G2_EARLY_P < 16)
     # en_order (FusedStage1Knobs.en_order): bit 1 runs the GEMM1 units, bit 2 the GEMM2 units, of the run of one
@@ -1205,7 +1207,7 @@ def compile_mega_moe_stage1(
         f"{f'_ek{G2_EARLY_K}p{G2_EARLY_P}' if G2_EARLY_K else ''}"
         f"{'_stw' if stream_w else ''}"
         f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_gpf' if g1_pair_first else ''}{f'_sw{sh_slice_w}' if sh_slice_w else ''}{'_gcf' if g1_cache_follow else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
-        f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}{'_gs' if g2_steal else ''}"
+        f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}{'_gst' if g2_steal else ''}"
         f"{'_afp4' if a_fp4 else ''}"
         f"{'_px' if sh_prod_xcd else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
         f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
