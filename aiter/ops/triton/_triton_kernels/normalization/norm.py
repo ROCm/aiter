@@ -297,6 +297,7 @@ def _quant_layernorm_kernel(
     x_row_stride,
     y_row_stride,
     aux_row_stride,
+    y_scale_row_stride,
     # Matrix dimensions
     n_rows,
     n_cols,
@@ -429,7 +430,9 @@ def _quant_layernorm_kernel(
     y_block, y_scale = _per_token_quant(aux_block, row_max, DTYPE_MAX)
 
     # Store scale
-    tl.store(y_scale_ptr + row, y_scale.to(y_scale_ptr.type.element_ty))
+    tl.store(
+        y_scale_ptr + row * y_scale_row_stride, y_scale.to(y_scale_ptr.type.element_ty)
+    )
 
     tl.store(y_ptr_start + col_offsets, y_block.to(y_ptr.type.element_ty), mask=mask)
 
@@ -463,6 +466,7 @@ def _quant_fused_add_layernorm_kernel(
     x_row_stride,
     y_row_stride,
     aux_row_stride,
+    y_scale_row_stride,
     # Matrix dimensions
     n_rows,
     n_cols,
@@ -611,7 +615,9 @@ def _quant_fused_add_layernorm_kernel(
     y_block, y_scale = _per_token_quant(aux_block, row_max, DTYPE_MAX)
 
     # Store scale
-    tl.store(y_scale_ptr + row, y_scale.to(y_scale_ptr.type.element_ty))
+    tl.store(
+        y_scale_ptr + row * y_scale_row_stride, y_scale.to(y_scale_ptr.type.element_ty)
+    )
 
     tl.store(y_ptr_start + col_offsets, y_block.to(y_ptr.type.element_ty), mask=mask)
 
