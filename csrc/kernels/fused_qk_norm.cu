@@ -170,6 +170,10 @@ using namespace row_utils;
 
 constexpr int kWave  = 64;
 constexpr int kMaxCQ = 8;
+// gfx942 only: by q's chunks per lane (1..kMaxCQ), the smallest row count from which the kernel measured at most
+// 2 % slower than fused_qk_rmsnorm_kernel at every larger M: MI325X (304 CUs), HIP graph, cold, q = 512..4096,
+// k = 64..512, M = 1..16383. MI300X, MI300A and MI308 were not measured.
+constexpr int kMinRowsGfx942[kMaxCQ] = {1, 1, 1280, 1280, 1280, 1280, 1536, 1792};
 
 // One row of at most C * WARP_SIZE chunks held by the calling wave, chunk i * WARP_SIZE + lane in lane `lane`:
 // load_row issues the x loads, then the weight loads; norm_row writes out = x * rsqrt(mean(x^2) + eps) * w.
@@ -297,13 +301,16 @@ struct device_info
 {
     bool enabled;
     int warp_size;
+    bool min_rows; // gfx942: the kernel runs only from kMinRowsGfx942 rows on
 };
 
 inline const device_info& device(int device_id)
 {
     static SynchronizedCache<int, device_info> cache;
-    return cache.get_or_create(
-        device_id, []() { return device_info{get_gpu_arch() == "gfx950", (int)get_warp_size_func()}; });
+    return cache.get_or_create(device_id, []() {
+        const std::string arch = get_gpu_arch();
+        return device_info{arch == "gfx950" || arch == "gfx942", (int)get_warp_size_func(), arch == "gfx942"};
+    });
 }
 
 // bf16 rows of whole 16-byte chunks, 16-byte aligned, every buffer offset below 2 GiB, k at most one wave of kWave
@@ -434,7 +441,8 @@ void fused_qk_rmsnorm(aiter_tensor_t& q,
     if(qk_row_rmsnorm::eligible(q, k, q_weight, k_weight, q_out, k_out))
     {
         const qk_row_rmsnorm::device_info& dev = qk_row_rmsnorm::device(q.device_id);
-        if(dev.enabled && q_n <= (int64_t)qk_row_rmsnorm::kMaxCQ * dev.warp_size * 8)
+        if(dev.enabled && q_n <= (int64_t)qk_row_rmsnorm::kMaxCQ * dev.warp_size * 8 &&
+           (!dev.min_rows || m >= qk_row_rmsnorm::kMinRowsGfx942[(q_n - 1) / (dev.warp_size * 8)]))
         {
             qk_row_rmsnorm::launch(q, k, q_weight, k_weight, q_out, k_out, (float)q_eps, (float)k_eps,
                                    dev.warp_size, stream);

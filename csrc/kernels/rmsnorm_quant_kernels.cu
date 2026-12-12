@@ -131,16 +131,6 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
     }
 }
 
-// Enabled where it was tuned and validated (gfx950). Cached per device, read from hipGetDevice under the caller's
-// device guard: one process may drive GPUs of different archs.
-inline bool arch_enabled()
-{
-    static SynchronizedCache<int, bool> cache;
-    int device = -1;
-    HIP_CALL(hipGetDevice(&device));
-    return cache.get_or_create(device, []() { return get_gpu_arch() == "gfx950"; });
-}
-
 // bf16 rows of n elements, 16-byte aligned, every buffer offset below 2 GiB
 inline bool eligible(int64_t m, int64_t n, int64_t x_stride, int64_t out_stride, const void* x, const void* w,
                      const void* out)
@@ -241,22 +231,41 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
 }
 
 // Rows per workgroup of row_rmsnorm_rows_kernel, and the m / cu_num from which one-wave rows use it: on MI355X it
-// overtook one row per workgroup at about 7 * cu_num (HIP graph, cold, hidden 8..512, M = 1024..4096).
-constexpr int kRowsPerWG       = 4;
-constexpr int kRowsMinRowsPerCU = 8;
+// overtook one row per workgroup at about 7 * cu_num (HIP graph, cold, hidden 8..512, M = 1024..4096). On gfx942 it
+// does so earlier: on MI325X (304 CUs) at about 3 * cu_num (hidden 64..512, M = 512..2432), and from
+// there it is also faster than add_rmsnorm_quant_kernel at every hidden size, which one row per workgroup is not
+// from about 4 * cu_num. MI300X, MI300A and MI308 were not measured.
+constexpr int kRowsPerWG              = 4;
+constexpr int kRowsMinRowsPerCU       = 8;
+constexpr int kRowsMinRowsPerCUGfx942 = 3;
 
-// One-wave rows (at most kWave chunks) go kRowsPerWG to a workgroup once m >= kRowsMinRowsPerCU * cu_num. Otherwise
+// Where the row kernels run (gfx950, where they were tuned and validated, and gfx942): the m / cu_num from which
+// one-wave rows go kRowsPerWG to a workgroup there, 0 elsewhere. Cached per device, read from hipGetDevice under the
+// caller's device guard: one process may drive GPUs of different archs.
+inline int arch_rows_min_rows_per_cu()
+{
+    static SynchronizedCache<int, int> cache;
+    int device = -1;
+    HIP_CALL(hipGetDevice(&device));
+    return cache.get_or_create(device, []() {
+        const std::string arch = get_gpu_arch();
+        return arch == "gfx950" ? kRowsMinRowsPerCU : arch == "gfx942" ? kRowsMinRowsPerCUGfx942 : 0;
+    });
+}
+
+// One-wave rows (at most kWave chunks) go kRowsPerWG to a workgroup once m >= rows_min_rows_per_cu * cu_num (the
+// device's value from arch_rows_min_rows_per_cu()). Otherwise
 // one row per workgroup: one 16-byte chunk per thread while the rows fit one per CU (m <= cu_num); above that, two
 // chunks per thread where that takes fewer waves. The thread count is the row's chunks per thread rounded up to
 // whole waves. Measured on MI355X against add_rmsnorm_quant_kernel (HIP graph, cold, hidden 8..8192,
 // M = 1..65536).
 inline void launch(void* out, const void* x, const void* w, float eps, int64_t m, int64_t n, int64_t x_stride,
-                   int64_t out_stride, int cu_num, hipStream_t stream)
+                   int64_t out_stride, int cu_num, int rows_min_rows_per_cu, hipStream_t stream)
 {
     const int chunks = (int)(n / 8);
     const int waves1 = (chunks + kWave - 1) / kWave;
     const int waves2 = (chunks + 2 * kWave - 1) / (2 * kWave);
-    if(waves1 == 1 && m >= kRowsMinRowsPerCU * (int64_t)cu_num)
+    if(waves1 == 1 && m >= rows_min_rows_per_cu * (int64_t)cu_num)
     {
         const int64_t rows_per_wg = kRowsPerWG * kWave / (int)get_warp_size_func();
         row_rmsnorm_rows_kernel<kRowsPerWG>
@@ -1009,19 +1018,21 @@ __global__ void add_rmsnorm_quant_kernel(
         const int cu_num = get_num_cu_func();
         // Rows that are not whole 128-byte lines measured slower than add_rmsnorm_quant_kernel on MI355X once the
         // input outgrows the L2, so those stay on it.
-        const bool row_kernel = !gemma_norm && n <= 8192 && input.dtype() == AITER_DTYPE_bf16 &&
-                                weight.dtype() == AITER_DTYPE_bf16 && out.dtype() == AITER_DTYPE_bf16 &&
-                                ((input_stride % 64 == 0 && out_stride % 64 == 0) ||
-                                 (int64_t)m * n * 2 < (int64_t)cu_num * row_rmsnorm::kL2BytesPerCU) &&
-                                row_rmsnorm::eligible(m, n, input_stride, out_stride, input.data_ptr(),
-                                                      weight.data_ptr(), out.data_ptr()) &&
-                                row_rmsnorm::arch_enabled();
+        const bool row_shape = !gemma_norm && n <= 8192 && input.dtype() == AITER_DTYPE_bf16 &&
+                               weight.dtype() == AITER_DTYPE_bf16 && out.dtype() == AITER_DTYPE_bf16 &&
+                               ((input_stride % 64 == 0 && out_stride % 64 == 0) ||
+                                (int64_t)m * n * 2 < (int64_t)cu_num * row_rmsnorm::kL2BytesPerCU) &&
+                               row_rmsnorm::eligible(m, n, input_stride, out_stride, input.data_ptr(),
+                                                     weight.data_ptr(), out.data_ptr());
+        // 0 where the row kernels are not enabled; the lookup comes last, as the arch test did
+        const int rows_min_rows_per_cu = row_shape ? row_rmsnorm::arch_rows_min_rows_per_cu() : 0;
+        const bool row_kernel          = rows_min_rows_per_cu > 0;
 
         // row_kernel: bf16 rows the whole-row kernel serves on this device (see row_rmsnorm above)
         if(row_kernel)
         {
             row_rmsnorm::launch(out.data_ptr(), input.data_ptr(), weight.data_ptr(), (float)epsilon, m, n,
-                                input_stride, out_stride, cu_num, stream);
+                                input_stride, out_stride, cu_num, rows_min_rows_per_cu, stream);
         }
         else if(out.dtype() == AITER_DTYPE_bf16)
         {
