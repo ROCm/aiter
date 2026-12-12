@@ -3,8 +3,7 @@
 
 """Regression tests for the gfx942 FlyDSL whole-MoE backend.
 
-Its tuned rows use cu_num=80 (MI308X), so test_moe_2stage.py skips them on
-runners with another CU count. This test runs every shipped config through the
+This test runs every shipped config through the
 registered backend on any gfx942 device, checks the compact Down task table
 for both MI308X and MI300X CU counts, and checks the padded sorted reduction.
 """
@@ -14,6 +13,7 @@ import dataclasses
 import functools
 import inspect
 import itertools
+import math
 import os
 import re
 import tempfile
@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
+import pytest
 import torch
 
 import aiter
@@ -76,6 +77,7 @@ QUANTS = {
 ACTIVATIONS = {
     "silu": ActivationType.Silu,
     "swiglu": ActivationType.Swiglu,
+    "swiglustep": ActivationType.SwigluStep,
     "gelu": ActivationType.Gelu,
 }
 # MI300X then MI308X, the order in which a cached launcher meets a smaller device.
@@ -1102,6 +1104,268 @@ def stale_fused_gateup_output(hidden_states, problem):
     return _fused_gateup_output(hidden_states, problem).fill_(float("nan"))
 
 
+def step_case(
+    token, model, inter, experts, topk, routing, prefill, limit, rank=None, block=None
+):
+    """Slice the reference *after* dequantization; slice checkpoint scales as vLLM does."""
+    if block is None:
+        block = math.gcd(128, inter) if rank is not None else 128
+    full_inter = inter if rank is None else 2 * inter
+
+    def weight(n, k, axis):
+        q = torch.randn((experts, n, k), dtype=dtypes.bf16).to(dtypes.fp8)
+        s = 0.25 + torch.rand((experts, (n + 127) // 128, (k + 127) // 128))
+        exact = (
+            q.float() * s.repeat_interleave(128, 1).repeat_interleave(128, 2)[:, :n, :k]
+        )
+        if rank is not None:
+            q = q.narrow(axis, rank * inter, inter).contiguous()
+            exact = exact.narrow(axis, rank * inter, inter)
+            s = s.repeat_interleave(128 // block, 1).repeat_interleave(128 // block, 2)
+            s = s.narrow(axis, rank * inter // block, inter // block).contiguous()
+        return q, s, exact
+
+    gate, up = (weight(full_inter, model, 1) for _ in range(2))
+    w1, s1, exact1 = (torch.cat(pair, dim=1) for pair in zip(gate, up))
+    w2, s2, exact2 = weight(model, full_inter, 2)
+    hidden = torch.randn((token, model), dtype=dtypes.bf16)
+    weights, ids = route(hidden, experts, topk, routing)
+
+    def activation(x, group):
+        if not prefill:
+            return x
+        xq, scale = aiter.pertoken_quant(x.reshape(-1, group), quant_dtype=dtypes.fp8)
+        return (xq.float() * scale).reshape_as(x)
+
+    act = ActivationType.SwigluStep
+    mid = torch_moe_stage1(
+        activation(hidden, block),
+        exact1,
+        exact2,
+        weights,
+        ids,
+        dtype=dtypes.bf16,
+        activation=act,
+        swiglu_limit=limit,
+    )
+    expected = torch_moe_stage2(
+        activation(mid, math.gcd(inter, block)),
+        exact1,
+        exact2,
+        weights,
+        ids,
+        dtype=dtypes.bf16,
+    )
+    request = FusedMoeRequest(
+        hidden_states=hidden,
+        w1=shuffle_weight(w1, layout=(16, 16)),
+        w2=shuffle_weight(w2, layout=(16, 16)),
+        topk_weight=weights,
+        topk_ids=ids,
+        activation=act,
+        quant_type=QuantType.per_1x128,
+        w1_scale=s1,
+        w2_scale=s2,
+        swiglu_limit=limit,
+    )
+    return request, expected, {}
+
+
+def test_step_checkpoint():
+    torch.manual_seed(0)
+    for token, config in (
+        (1, "16_16_16_False"),
+        (4, "16_16_16_False_True"),
+        (32, "16_128_64_False"),
+        (256, "64_128_128_True:1x4_64x256:128"),
+    ):
+        impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+        for inter, rank, block in (
+            (192, None, None),
+            (192, 0, None),
+            (192, 1, None),
+            (384, 1, 128),
+            (384, 1, 64),
+        ):
+            req, ref, _ = step_case(
+                token,
+                512,
+                inter,
+                8,
+                2,
+                "random",
+                Config.from_string(config).use_prefill,
+                1.0,
+                rank,
+                block,
+            )
+            result = impl(req)
+            check_output(ref, result, (config, inter, rank))
+            original = req.w2_scale.clone()
+            req.w2_scale.mul_(2)
+            check_output(ref * 2, impl(req), "in-place Down scale update")
+            req.w2_scale.data.copy_(original)
+            check_output(ref, impl(req), "Down scale reload")
+            req.w1_scale.data.zero_()
+            assert torch.count_nonzero(impl(req)) == 0
+            if inter == 192 and rank is None:
+                straddled = req.w1_scale[:, :3].contiguous()
+                with pytest.raises(ValueError, match="w1_scale"):
+                    impl(dataclasses.replace(req, w1_scale=straddled))
+        for limit in (None, 0.0, -1.0, math.inf, math.nan):
+            with pytest.raises(ValueError, match="limit"):
+                impl(dataclasses.replace(req, swiglu_limit=limit))
+        with pytest.raises(ValueError, match="scale"):
+            impl(dataclasses.replace(req, w1_scale=req.w1_scale.flatten()))
+
+
+def test_step_clamps_after_silu():
+    # gate=up=2: with limit=1 the answer is 1, not silu(1).
+    hidden = torch.zeros((1, 512), dtype=dtypes.bf16)
+    hidden[:, 0] = 2
+    w1 = torch.zeros((1, 384, 512), dtype=dtypes.bf16)
+    w1[:, (0, 192), 0] = 1
+    w2 = torch.zeros((1, 512, 192), dtype=dtypes.bf16)
+    w2[:, :, 0] = 1
+    req = FusedMoeRequest(
+        hidden_states=hidden,
+        w1=shuffle_weight(w1.to(dtypes.fp8), layout=(16, 16)),
+        w2=shuffle_weight(w2.to(dtypes.fp8), layout=(16, 16)),
+        topk_weight=torch.ones(1, 1),
+        topk_ids=torch.zeros(1, 1, dtype=torch.int32),
+        activation=ActivationType.SwigluStep,
+        quant_type=QuantType.per_1x128,
+        w1_scale=torch.ones(1, 4, 4),
+        w2_scale=torch.ones(1, 4, 2),
+        swiglu_limit=1.0,
+    )
+    impl = resolve_fused_moe_impl(
+        make_fused_moe_impl_kernel_name(IMPL, "16_16_16_False")
+    )
+    assert torch.equal(impl(req), torch.ones_like(hidden))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = impl(req)
+    req.w2_scale.mul_(3)
+    graph.replay()
+    assert torch.equal(output, torch.full_like(hidden, 3))
+
+
+def test_step_sorted_padding():
+    for token, config in (
+        (32, "16_128_64_False"),
+        (256, "64_128_128_True:1x4_64x256:128"),
+    ):
+        ids = torch.tensor(
+            [[0, 1, 2, 3], [0, 0, 0, 3], [-1, -1, -1, 3], [0, 0, 0, 0]],
+            dtype=torch.int32,
+        ).repeat(token // 4, 1)
+        weights = torch.tensor(
+            [[0.125, 0.25, 0.125, 0.5], [0, 0, 0, 0.25], [0, 0, 0, 1], [0, 0, 0, 0]]
+        ).repeat(token // 4, 1)
+        parsed = Config.from_string(config)
+        with patch(f"{__name__}.route", return_value=(weights, ids)):
+            req, ref, _ = step_case(
+                token, 512, 192, 4, 4, "padding", parsed.use_prefill, 1.0
+            )
+        impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+        check_output(ref, impl(req), config)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = impl(req)
+        weights[::4] *= 0.5
+        ref[::4] *= 0.5
+        graph.replay()
+        check_output(ref, output, config)
+
+
+def test_step_launch_contract():
+    prefill = Config.from_string("64_128_128_True:1x4_64x256:128")
+    p = _Problem(2, 128, 384, 512, 512, 192, 128, "per_1x128", 64, 64)
+    assert "slot" in Config.from_string("16_16_16_False").unsupported_reason(p)
+    assert Config.from_string("16_16_16_False_True").unsupported_reason(p) is None
+    wide = dataclasses.replace(p, batch=524289, topk=8, inter_dim=512, gateup_dim=1024)
+    assert "byte-offset" in prefill.unsupported_reason(wide)
+
+    req, ref, _ = step_case(16, 512, 192, 8, 2, "random", True, 7.0)
+    impl = resolve_fused_moe_impl(
+        make_fused_moe_impl_kernel_name(IMPL, prefill.to_string())
+    )
+    for name in ("w1", "w2"):
+        weight = getattr(req, name)
+        bad = shuffle_weight(torch.empty_like(weight), layout=(32, 16))
+        with pytest.raises(ValueError, match="preshuffl"):
+            impl(dataclasses.replace(req, **{name: bad}))
+    with pytest.raises(ValueError, match="same GPU"):
+        impl(
+            dataclasses.replace(
+                req, w2_scale=torch.empty_like(req.w2_scale, device="cpu")
+            )
+        )
+    for bad in (torch.empty(0, dtype=torch.int32), torch.ones(1, dtype=torch.float32)):
+        with pytest.raises(ValueError, match="num_local_tokens"):
+            impl(dataclasses.replace(req, num_local_tokens=bad))
+
+    count = torch.tensor([3], dtype=torch.int64)
+    req = dataclasses.replace(req, num_local_tokens=count)
+    check_output(ref[:3], impl(req)[:3], "int64 live rows")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = impl(req)
+    count.fill_(2**32)
+    graph.replay()
+    check_output(ref, output, "bounded live rows")
+
+
+def test_step_dispatch():
+    rows = [r for r in shipped_rows() if r[6] == "swiglustep"]
+    assert len(rows) == 32
+    for token, model, inter, experts, topk, _, _, config, doweight in rows:
+        got = block_scale_dispatch(
+            token,
+            (model, inter, experts, topk),
+            ActivationType.SwigluStep,
+            doweight,
+            cu_num=304,
+            swiglu_limit=7.0,
+        )
+        assert got == config
+    for options in ({"is_ep": True}, {"staged": True}, {"is_shuffled": False}):
+        with pytest.raises(NotImplementedError, match="SwigluStep"):
+            block_scale_dispatch(
+                1,
+                (4096, 192, 352, 8),
+                ActivationType.SwigluStep,
+                False,
+                cu_num=304,
+                swiglu_limit=7.0,
+                **options,
+            )
+    for cu, shape in ((80, (4096, 192, 352, 8)), (304, (1024, 192, 7, 3))):
+        with pytest.raises(NotImplementedError, match="SwigluStep"):
+            block_scale_dispatch(
+                1, shape, ActivationType.SwigluStep, False, cu_num=cu, swiglu_limit=7.0
+            )
+    if get_cu_num() == 304:
+        for inter in (192, 384):
+            req, ref, _ = step_case(
+                4, 4096, inter, 352, 8, "random", False, 7.0, rank=1
+            )
+            got = fused_moe(
+                req.hidden_states,
+                req.w1,
+                req.w2,
+                req.topk_weight,
+                req.topk_ids,
+                activation=req.activation,
+                quant_type=QuantType.per_128x128,
+                w1_scale=req.w1_scale,
+                w2_scale=req.w2_scale,
+                swiglu_limit=7.0,
+            )
+            check_output(ref, got, f"public fused_moe inter={inter}")
+
+
 @functools.lru_cache(maxsize=1)
 def make_case(
     token,
@@ -1118,6 +1382,17 @@ def make_case(
 ):
     """Inputs and torch reference as test_moe_2stage.py builds them."""
     torch.manual_seed(0)
+    if activation == "swiglustep":
+        return step_case(
+            token,
+            model_dim,
+            inter_dim,
+            experts,
+            topk,
+            routing,
+            quantize_activations,
+            7.0 if swiglu_limit is None else swiglu_limit,
+        )
     q_type, act_type = QUANTS[quant], ACTIVATIONS[activation]
     q_dtype = None if q_type == QuantType.No else dtypes.fp8
     torch_quant = aiter.get_torch_quant(q_type)
@@ -2299,6 +2574,11 @@ def main():
     args = parser.parse_args()
 
     test_config_strings()
+    test_step_dispatch()
+    test_step_checkpoint()
+    test_step_clamps_after_silu()
+    test_step_launch_contract()
+    test_step_sorted_padding()
     test_num_local_tokens_dispatch()
     test_gelu_doweight_dispatch()
     test_block_scale_dispatch()

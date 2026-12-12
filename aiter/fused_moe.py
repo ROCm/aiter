@@ -183,7 +183,11 @@ from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
     parse_flydsl_v2_gemm2_kernel,
     parse_g2_kname_any,
 )
-from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_limits import (
+    RUNTIME_SILU_LIMIT_QUANT_TYPES,
+    normalize_swiglu_limit,
+    require_swiglustep_limit,
+)
 from aiter.ops.moe_mxfp4_aux import (  # noqa: F401
     _MissingMxfp4MoeAuxInstances,
     is_mxfp4_moe_scatter_supported,
@@ -404,6 +408,10 @@ def fused_moe(
     cache identities, so deployments changing this setting must rebuild their
     FlyDSL AOT cache.
 
+    ``SwigluStep`` requires a positive finite ``swiglu_limit`` and applies it
+    after SiLU(gate), not before. Its tuned row sets the activation precision
+    of both GEMMs (BF16 decode, FP8 prefill); explicit overrides must match.
+
     ``w1_global_scale`` / ``w2_global_scale`` with fp4x2 weights select the
     gfx950 NVFP4 MoE (:mod:`aiter.ops.moe_nvfp4`): w1 / w2 in the
     ``shuffle_weight(w, (16, 32))`` layout, E4M3 ``w1_scale`` / ``w2_scale`` in
@@ -416,6 +424,8 @@ def fused_moe(
     ``w + 1`` is applied.
 
     """
+    if activation == ActivationType.SwigluStep:
+        require_swiglustep_limit(swiglu_limit)
     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
         raise ValueError("herd_topk does not support NVFP4 global scales")
     # NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
@@ -927,20 +937,23 @@ def fused_moe_(
       the returned tensor is an uninitialised placeholder that does not hold
       the result. ``output`` is refused with it. A provider that does not do
       that write must decline these calls.
-    * The activation dtype is not in the signature. AITER chooses it from the
-      weights, ``activation``, ``gate_mode`` and the token count M, and the
+    * By default AITER chooses the activation dtype from the weights,
+      ``activation``, ``gate_mode`` and the token count M, and the
       environment moves it: ``AITER_SITUV2_A8W4`` / ``AITER_SITUV2_A4W4``
       (fp8 / fp4 SiTUv2 activations, bf16 otherwise),
       ``AITER_BF16_FP8_MOE_BOUND`` (bf16 below that many tokens, fp8 from it)
       and ``GPTOSS_SWIGLU_MXFP4_BF16_BOUND`` (bf16 below, fp4 from it).
-      ``resolve_activation_dtype`` answers it as this op does, and
-      ``quant_dtype_a`` overrides it.
+      ``quant_dtype_a`` overrides the dtype from ``resolve_activation_dtype``.
+      For SwigluStep that resolved dtype is the FP8 table key. The tuned row
+      uses BF16 for decode or FP8 for prefill, for both GEMMs; an explicit
+      ``quant_dtype_a`` or ``quant_dtype_a2`` must match that row.
     * ``splitk`` is the caller's split-K request; 0 and 1 are no split. AITER
       reads it here only to keep its gfx1201 small-M kernel off split calls,
       and it moves no more than the order of the K sums, so a provider may
       ignore it.
     * ``swiglu_limit`` of None, 0 (vLLM's spelling) or inf is no clamp for
-      SiLU.
+      SiLU. SwigluStep requires a positive finite limit applied *after*
+      SiLU(gate); providers without that epilogue must decline it.
     * ``deterministic=True`` asks for a result bitwise independent of the
       batch and of the run (see the public ``fused_moe``). A provider whose
       reduction order is not fixed must decline it.
@@ -1102,7 +1115,7 @@ def _fused_moe_impl(
     # We do such convert since custom_op schema restriction on block_size_M, and Enum type
     activation = ActivationType(activation)
     quant_type = QuantType(quant_type)
-    if silu_limit:
+    if silu_limit or activation == ActivationType.SwigluStep:
         quant_type, quant_type_a, swiglu_limit = _normalize_moe_dispatch_contract(
             quant_type, activation, swiglu_limit, quant_type_a
         )
@@ -1218,7 +1231,15 @@ def _fused_moe_impl(
     )
     _validate_output_buffer_no_overlap(output, hidden_states)
     if quant_dtype_a is not None:
-        q_dtype_a = quant_dtype_a
+        if activation == ActivationType.SwigluStep:
+            # Keep the FP8 table/plugin key. Both GEMMs use the row's precision.
+            if quant_dtype_a2 not in (None, quant_dtype_a):
+                raise NotImplementedError(
+                    "SwigluStep requires matching quant_dtype_a and quant_dtype_a2"
+                )
+            quant_dtype_a2 = quant_dtype_a
+        else:
+            q_dtype_a = quant_dtype_a
     elif _q_dtype_a is not None:
         q_dtype_a = _q_dtype_a
 
@@ -2975,6 +2996,8 @@ def _normalize_moe_dispatch_contract(
         quant_type_a = quant_remap.get(QuantType(quant_type_a), QuantType(quant_type_a))
     if activation == ActivationType.Silu:
         swiglu_limit = normalize_swiglu_limit(swiglu_limit)
+    elif activation == ActivationType.SwigluStep:
+        swiglu_limit = require_swiglustep_limit(swiglu_limit)
     return quant_type, quant_type_a, swiglu_limit
 
 
@@ -3563,6 +3586,21 @@ def get_2stage_cfgs(
     block_size_M=None,
 ):
     gate_mode = GateMode(gate_mode)
+    step = activation == ActivationType.SwigluStep
+    if step:
+        require_swiglustep_limit(swiglu_limit)
+        if not (
+            q_type == QuantType.per_1x128
+            and q_dtype_a == q_dtype_w == dtypes.fp8
+            and dtype == dtypes.bf16
+            and use_g1u1
+            and not doweight_stage1
+            and not gate_up_interleave
+        ):
+            raise NotImplementedError(
+                "SwigluStep requires gfx942 FP8 blockscale, separated g1u1 weights "
+                "and BF16 output with route weights applied in stage 2"
+            )
     if q_dtype_w == dtypes.fp4x2 and has_global_scale:
         from aiter.ops.moe_nvfp4 import _fused_moe_nvfp4
 
@@ -3784,7 +3822,7 @@ def get_2stage_cfgs(
         lookup_keys = keys[:7] + (str(activation),) + keys[8:]
         tier = token
         result = primary.get(lookup_keys, None)
-        if result is None and config_file is None:
+        if result is None and config_file is None and not step:
             result = fallback.get(keys_disabled, None)
         # Tier fallback: if current tier not found, try smaller tiers in descending order
         if result is None and config_file is None and token > _PADDED_M_TIERS[0]:
@@ -3797,7 +3835,7 @@ def get_2stage_cfgs(
                     keys_disabled[:2] + (fallback_tier,) + keys_disabled[3:]
                 )
                 result = primary.get(keys_fb, None)
-                if result is None:
+                if result is None and not step:
                     result = fallback.get(keys_fb_disabled, None)
                 if result is not None:
                     break
@@ -3875,6 +3913,7 @@ def get_2stage_cfgs(
     if (
         cfg is None
         and config_file is None
+        and not step  # Online tuning generates CK stage tasks, not whole graphs.
         and os.environ.get("AITER_ONLINE_TUNE", "0") == "1"
     ):
         lock_name = re.sub(r"[^\w.\-]", "_", str(keys))
@@ -4272,9 +4311,10 @@ def get_2stage_cfgs(
         blockscale_prefill_row = row_config(cfg_name1).use_prefill
         # The CK row this row replaced when its table keeps it (the cu_num=304
         # rows), else the CK pair these shapes were tuned to (the 80-CU rows).
-        blockscale_ck_cfg = _replaced_ck_row() or _gfx942_blockscale_ck_cfg(
-            cfg, model_dim, inter_dim, activation, doweight_stage1
-        )
+        if not step:
+            blockscale_ck_cfg = _replaced_ck_row() or _gfx942_blockscale_ck_cfg(
+                cfg, model_dim, inter_dim, activation, doweight_stage1
+            )
         if (
             has_num_local_tokens
             and blockscale_prefill_row
@@ -4305,6 +4345,13 @@ def get_2stage_cfgs(
             cfg_name1 = kn1
         # What only these rows cannot run; the whole-graph checks below send
         # every other unsupported call to the same pair.
+        if step and q_dtype_a2 is not None:
+            row_dtype = dtypes.fp8 if blockscale_prefill_row else dtypes.bf16
+            if q_dtype_a2 != row_dtype:
+                raise NotImplementedError(
+                    f"SwigluStep row {cfg_name1!r} uses {row_dtype} activations "
+                    f"for both GEMMs, not the requested {q_dtype_a2}"
+                )
         row_unsupported = None
         if activation == ActivationType.Swiglu and not blockscale_prefill_row:
             row_unsupported = "SwiGLU (the batch-1 kernels have no SwiGLU)"
@@ -4336,6 +4383,8 @@ def get_2stage_cfgs(
         and cfg_name1.startswith("impl__flydsl_gfx942__")
         and q_type in (QuantType.per_Token, QuantType.per_1x128)
     )
+    if step and not blockscale_impl_row:
+        cfg = None
     if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)
         if (
@@ -4402,6 +4451,7 @@ def get_2stage_cfgs(
         elif (
             activation not in (ActivationType.Silu, ActivationType.Swiglu)
             and not gfx942_gelu_row
+            and not (step and blockscale_impl_row)
         ):
             unsupported = f"activation {activation}"
         if unsupported is not None:
@@ -4461,6 +4511,11 @@ def get_2stage_cfgs(
             block_m,
             ksplit,
             full_impl=full_impl,
+        )
+    if step:
+        raise NotImplementedError(
+            "SwigluStep requires a usable gfx942 FlyDSL blockscale tuned row "
+            f"for {keys}; there is no CK fallback"
         )
     # No FlyDSL backend took the clamp, so CK stage 1 must.
     if clamp_silu_limit and q_type != QuantType.per_1x128:

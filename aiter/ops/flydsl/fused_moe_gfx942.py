@@ -2,6 +2,7 @@
 # Copyright (c) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
+from math import gcd
 from typing import Any
 
 import torch
@@ -12,6 +13,7 @@ from aiter import ActivationType, QuantType
 from aiter.fused_moe import AUX_SORT_OPUS, moe_sorting
 from aiter.fused_moe_registry import FusedMoeRequest
 from aiter.jit.utils.chip_info import get_cu_num
+from aiter.moev2.shapes import fp8_checkpoint_block
 from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
     absmax_workgroups,
@@ -24,6 +26,7 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
     launch_compiled,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
+from aiter.ops.moe_limits import require_swiglustep_limit
 
 
 def _decimal(text: str) -> bool:
@@ -212,7 +215,53 @@ class Config:
         tile = (self.BLOCK_M, self.BLOCK_N, self.BLOCK_K)
         if not self.use_prefill and problem.batch == 1 and tile != (16, 16, 16):
             return "batch 1 uses the 16_16_16 config"
-        if problem.quant_type == "per_1x128" and self.use_prefill:
+        checkpoint = problem.w1_block is not None
+        if checkpoint:
+            sorted_routes = self.use_prefill or (
+                problem.batch > 1 and not self.use_batch1_algorithm
+            )
+            if sorted_routes and (problem.topk >= 128 or problem.batch >= 1 << 24):
+                return "Step sorted route IDs need a 24-bit token and a nonnegative signed slot byte"
+            # Include the sort's padding sentinel when bounding 32-bit buffer offsets.
+            m = problem.batch + 1 if sorted_routes else 1
+            route_rows = m * problem.topk + int(sorted_routes)
+            if (
+                max(
+                    problem.gateup_dim * problem.hidden_dim,
+                    problem.model_dim * problem.inter_dim,
+                    m * problem.hidden_dim * (1 if self.use_prefill else 2),
+                    route_rows * problem.inter_dim * 2,
+                    (
+                        (
+                            self.BLOCK_M
+                            * (2 * problem.model_dim + self.down_output_padding_bytes)
+                        )
+                        if self.use_prefill
+                        else 0
+                    ),
+                )
+                >= 1 << 32
+            ):
+                return "Step operand exceeds the gfx942 buffer byte-offset range"
+            if self.weight_nt or self.down_split or self.batch1_splitk_down:
+                return "nt, s<n> and sk are not Step-5 checkpoint options"
+            if self.use_prefill:
+                if self.down_path != "1x4_64x256":
+                    return "Step-5 prefill requires the 1x4_64x256 Down path"
+                if self.BLOCK_K not in (128, 256) or self.BLOCK_N not in (128, 256):
+                    return "Step-5 prefill requires BLOCK_K and BLOCK_N of 128 or 256"
+                if self.BLOCK_K % gcd(problem.hidden_dim, problem.w1_block):
+                    return "Step-5 Gate/Up scale group must divide BLOCK_K"
+            else:
+                if problem.batch > 256:
+                    return "Step-5 sorted decode supports at most 256 tokens"
+                if problem.hidden_dim % 256 or problem.inter_dim % 64:
+                    return "Step-5 decode needs whole 256-wide Gate/Up and 64-wide Down K tiles"
+                if self.BLOCK_M != 16 or self.BLOCK_N not in (16, 64, 128):
+                    return "Step-5 decode requires M16 and 64- or 128-wide Down tiles"
+                if problem.model_dim % max(64, self.BLOCK_N):
+                    return "Step-5 decode needs whole Down output tiles"
+        elif problem.quant_type == "per_1x128" and self.use_prefill:
             # Block scales are folded once per 128 of K: of the sorted pipelines
             # only the prefill Gate/Up with BLOCK_K=128 (256 on the 16-row tile,
             # whose stage spans two scale blocks) and the default Down do.
@@ -239,7 +288,11 @@ class Config:
         ) and problem.quant_type != "per_1x128":
             # Measured and tested with block scales only.
             return "nt, s<n> and sk are per_1x128 options"
-        if problem.quant_type == "per_1x128" and not self.use_prefill:
+        if (
+            not checkpoint
+            and problem.quant_type == "per_1x128"
+            and not self.use_prefill
+        ):
             # Without the prefill pipeline only the batch-1 kernels fold them.
             if problem.batch != 1 and not self.use_batch1_algorithm:
                 return (
@@ -266,7 +319,7 @@ class Config:
                 return "specialized Down paths require unchanged M64 Gate/Up metadata"
             # The native tuner's empty quant_type is a shape-only probe. The
             # runtime wrapper checks actual FP8 weight and activation support.
-            if problem.quant_type not in ("", "ptpc", "per_tensor"):
+            if not checkpoint and problem.quant_type not in ("", "ptpc", "per_tensor"):
                 return "specialized Down paths require FP8 weights"
             if self.down_path == "8x1_compact":
                 if problem.inter_dim not in (192, 256, 384, 512, 640):
@@ -275,7 +328,9 @@ class Config:
                     return "compact Down requires model_dim >= 512"
                 if not 0 < problem.experts <= 2048:
                     return "compact Down requires 1 to 2048 experts"
-            scale_bytes = 0 if problem.quant_type == "per_tensor" else 256 * 4
+            scale_bytes = (
+                0 if checkpoint or problem.quant_type == "per_tensor" else 256 * 4
+            )
             if 64 * problem.inter_dim + scale_bytes + 4 * 16 * 64 * 2 > 64 * 1024:
                 return "specialized M64 Down exceeds the 64 KiB LDS capacity"
         if self.use_prefill and self.BLOCK_M == 16:
@@ -342,6 +397,9 @@ class _Problem:
     inter_dim: int
     topk: int
     quant_type: str
+    # None selects the aligned per_1x128 pipeline.
+    w1_block: int | None = None
+    w2_block: int | None = None
 
 
 _QUANT_TYPE_STR = {
@@ -350,6 +408,7 @@ _QUANT_TYPE_STR = {
     QuantType.per_Tensor: "per_tensor",
     QuantType.per_1x128: "per_1x128",
 }
+_BLOCK_QUANT_TYPES = (QuantType.per_1x128, QuantType.per_128x128)
 
 
 # Config strings come from tuned rows, so a few hundred cover a process.
@@ -375,7 +434,7 @@ def runs_clamped_silu(kernel_name: str, quant_type: QuantType) -> bool:
     gate)."""
     if quant_type == QuantType.per_Token:
         return True
-    if quant_type == QuantType.per_1x128:
+    if quant_type in _BLOCK_QUANT_TYPES:
         # Parsing checks the name is a config string.
         row_config(kernel_name)
         return True
@@ -401,7 +460,16 @@ def config_runs(
 
 
 @lru_cache(maxsize=1024)
-def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
+def _plan(
+    config_string,
+    batch,
+    w1_shape,
+    w2_shape,
+    topk,
+    quant_type,
+    w1_block=None,
+    w2_block=None,
+):
     """The config and the problem of a call, parsed and checked once per shape."""
     experts, gateup_dim, hidden_dim = w1_shape
     model_dim, inter_dim = w2_shape[1], w2_shape[2]
@@ -416,6 +484,8 @@ def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
         inter_dim=inter_dim,
         topk=topk,
         quant_type=_QUANT_TYPE_STR[quant_type],
+        w1_block=w1_block,
+        w2_block=w2_block,
     )
     unsupported_reason = config.unsupported_reason(problem)
     if unsupported_reason is not None:
@@ -424,6 +494,61 @@ def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
             f"{unsupported_reason}"
         )
     return config, problem
+
+
+def _checkpoint_scale_block(name, shape, scale_shape, scale_dtype, parts):
+    _, n, k = shape
+    if k % 64 or n % parts or (n // parts) % 64:
+        raise ValueError(f"Step-5 {name} requires dimensions divisible by 64 per part")
+    block = fp8_checkpoint_block(shape, scale_shape, parts)
+    if scale_dtype == torch.float32 and block is not None:
+        return block
+    raise ValueError(
+        f"Step-5 {name}_scale must be FP32 checkpoint block scales for {tuple(shape)}, "
+        f"with {parts} separately blocked part(s) and square 128x128 or 64x64 blocks; "
+        f"got {tuple(scale_shape)} {scale_dtype}"
+    )
+
+
+@lru_cache(maxsize=1024)
+def _step_plan(
+    config_string,
+    hidden_shape,
+    w1_shape,
+    w2_shape,
+    ids_shape,
+    weights_shape,
+    s1_shape,
+    s1_dtype,
+    s2_shape,
+    s2_dtype,
+):
+    """Validate checkpoint metadata once; the launches always use the caller's scales."""
+    if (
+        len(w1_shape) != 3
+        or len(w2_shape) != 3
+        or len(hidden_shape) != 2
+        or w1_shape[0] != w2_shape[0]
+        or w1_shape[1] != 2 * w2_shape[2]
+        or hidden_shape[1] != w1_shape[2]
+        or len(ids_shape) != 2
+        or ids_shape != weights_shape
+        or ids_shape[0] != hidden_shape[0]
+        or min(*w1_shape, *w2_shape, *ids_shape) <= 0
+    ):
+        raise ValueError(
+            "Incompatible SwigluStep hidden, expert weight or routing shapes"
+        )
+    return _plan(
+        config_string,
+        hidden_shape[0],
+        w1_shape,
+        w2_shape,
+        ids_shape[1],
+        QuantType.per_1x128,
+        _checkpoint_scale_block("w1", w1_shape, s1_shape, s1_dtype, 2),
+        _checkpoint_scale_block("w2", w2_shape, s2_shape, s2_dtype, 1),
+    )
 
 
 @lru_cache(maxsize=256)
@@ -462,10 +587,11 @@ def default_config(token: int) -> str:
 
 
 def get_tune_space():
-    """Configs gemm_moe_tune.py times for gfx942 FlyDSL rows (bf16, per-token
-    and per-tensor shapes). The per_1x128 options (atomic Down, nt, s<n>, sk,
-    al) are not in it: the tuner times no block-scale row, and those options
-    are rejected on the other quant types (unsupported_reason)."""
+    """Whole-MoE tuning candidates, filtered by Config.unsupported_reason.
+
+    The aligned per_1x128 options (atomic Down, nt, s<n>, sk, al) are not
+    searched here; Step checkpoint prefill uses the 1x4 Down.
+    """
     prefill = [(256, 128), (128, 256), (128, 128)]
     configs = [
         Config(16, 16, 16, False),
@@ -567,6 +693,7 @@ def _get_compiled_kernel(
     weight_nt=False,
     batch1_splitk_down=False,
     wide_output_offsets=False,
+    checkpoint_block=None,
 ):
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
 
@@ -598,6 +725,7 @@ def _get_compiled_kernel(
         weight_nt=weight_nt,
         batch1_splitk_down=batch1_splitk_down,
         wide_output_offsets=wide_output_offsets,
+        checkpoint_block=checkpoint_block,
     )
 
 
@@ -606,6 +734,7 @@ _ACTIVATION_STR = {
     ActivationType.Silu: "silu",
     ActivationType.Swiglu: "swiglu",
     ActivationType.Gelu: "gelu",
+    ActivationType.SwigluStep: "swiglustep",
 }
 
 
@@ -722,25 +851,25 @@ def _sort_block_scale(
 
 
 def _quant_block_scale(
-    x, scale=None, quant_dtype=None, num_rows=None, num_rows_factor=1
+    x, scale=None, quant_dtype=None, num_rows=None, num_rows_factor=1, group_size=128
 ):
     """``get_hip_quant(QuantType.per_1x128)(x, quant_dtype=...)``: the same
-    quant kernel, one fp32 scale per 128 elements of a row, launched without
+    quant kernel, one fp32 scale per K group (normally 128), launched without
     the routed ``per_group_quant`` entry around it. With ``num_rows`` (a
     device Int32 count) only the first ``num_rows * num_rows_factor`` rows of
     ``x`` are read and written; the others keep what the allocation held."""
     assert scale is None
     xq = torch.empty(x.shape, dtype=quant_dtype, device=x.device)
     scale = torch.empty(
-        (*x.shape[:-1], x.shape[-1] // 128), dtype=torch.float32, device=x.device
+        (*x.shape[:-1], x.shape[-1] // group_size), dtype=torch.float32, device=x.device
     )
     if num_rows is None:
-        aiter.dynamic_per_token_scaled_quant(xq, x.view(-1, 128), scale)
+        aiter.dynamic_per_token_scaled_quant(xq, x.view(-1, group_size), scale)
     else:
-        # The kernel counts rows of ``xq``, not of the 128-wide view.
+        # The kernel counts rows of ``xq``, not of the group-wide view.
         aiter.dynamic_per_token_scaled_quant(
             xq,
-            x.view(-1, 128),
+            x.view(-1, group_size),
             scale,
             num_rows=num_rows,
             num_rows_factor=num_rows_factor,
@@ -866,6 +995,15 @@ def _run_prefill(
     else:
         quant_func = partial(_quant_per_tensor, stream=stream)
 
+    down_quant = quant_func
+    if problem.w1_block is not None:
+        quant_func = partial(
+            _quant_block_scale, group_size=gcd(problem.hidden_dim, problem.w1_block)
+        )
+        down_quant = partial(
+            _quant_block_scale, group_size=gcd(problem.inter_dim, problem.w2_block)
+        )
+
     if weight_dtype_str == "fp8":
         gateup_in, a_scale = quant_func(
             hidden_states,
@@ -911,6 +1049,7 @@ def _run_prefill(
         mul_routed_weight=doweight_stage1,
         fuse_quant=fuse_quant,
         weight_nt=config.weight_nt,
+        checkpoint_block=problem.w1_block,
     )
     task_num = int(sorted_expert_ids.shape[0])
     launch_compiled(
@@ -935,14 +1074,14 @@ def _run_prefill(
         down_in_scale = gemm1_out[quant_bytes // 4 :]
     elif block_count is not None:
         # Gate/Up wrote the routes of the rows below the count only.
-        down_in, down_in_scale = quant_func(
+        down_in, down_in_scale = down_quant(
             gemm1_out.view(problem.batch * problem.topk, -1),
             quant_dtype=w2.dtype,
             num_rows=block_count,
             num_rows_factor=problem.topk,
         )
     elif weight_dtype_str == "fp8":
-        down_in, down_in_scale = quant_func(
+        down_in, down_in_scale = down_quant(
             gemm1_out.view(problem.batch * problem.topk, -1),
             scale=None,
             quant_dtype=w2.dtype,
@@ -992,6 +1131,7 @@ def _run_prefill(
         # the atomic Down registers (and ~1-3% time on the tuned rows).
         wide_output_offsets=atomic_output
         and problem.batch * problem.model_dim >= _WIDE_OUTPUT_ELEMENTS,
+        checkpoint_block=problem.w2_block,
     )
     down_args = (
         down_in,
@@ -1071,8 +1211,10 @@ def _run_batch1(
     allocate_output = torch.empty if fused_down_clear else torch.zeros
     # sk: the block-scaled Down adds the routes into the output with atomics.
     splitk_down = config.batch1_splitk_down
-    if problem.quant_type == "per_1x128" and not splitk_down:
-        # The block-scaled Down stores every output row; it adds to nothing.
+    checkpoint = problem.w1_block is not None
+    if problem.quant_type == "per_1x128" and not checkpoint and not splitk_down:
+        # The aligned block-scaled Down stores every output row. The Step-5
+        # BF16 decode Down, like the other batch-1 kernels, adds into it.
         fused_down_clear = False
         allocate_output = torch.empty
     cur_out = allocate_output(
@@ -1102,6 +1244,7 @@ def _run_batch1(
         has_num_local_tokens=has_num_local_tokens,
         mul_routed_weight=doweight_stage1,
         weight_nt=config.weight_nt,
+        checkpoint_block=problem.w1_block,
     )
     stream = current_stream_arg()
     launch_compiled(
@@ -1132,6 +1275,7 @@ def _run_batch1(
         batch1_splitk_down=splitk_down,
         # The one-wave-per-route Down keeps the default policy.
         weight_nt=config.weight_nt and splitk_down,
+        checkpoint_block=problem.w2_block,
     )
     launch_compiled(
         down_kernel,
@@ -1197,6 +1341,7 @@ def _run_decode(
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
         mul_routed_weight=doweight_stage1,
+        checkpoint_block=problem.w1_block,
     )
     stream = current_stream_arg()
     launch_compiled(
@@ -1225,6 +1370,7 @@ def _run_decode(
         stage="down",
         alg="splitk",
         E=problem.experts,
+        checkpoint_block=problem.w2_block,
     )
     launch_compiled(
         down_kernel,
@@ -1249,9 +1395,12 @@ def _kernel_swiglu_limit(activation_str: str, swiglu_limit):
     SiLU clamps only at a finite positive bound, so 0 (vLLM's "no limit"), inf
     and None all run the unclamped kernel, the one AOT prebuilds (None).
     SwiGLU clamps at 7 for None and 0, and only inf turns its clamp off, so
-    only 0 folds into None there. GELU takes no limit. Values come back as
-    floats so equal limits share a key; a negative or NaN SiLU limit raises.
+    only 0 folds into None there. SwigluStep requires a finite positive limit.
+    GELU takes no limit. Values come back as floats so equal limits share a
+    key; a negative or NaN SiLU limit raises.
     """
+    if activation_str == "swiglustep":
+        return require_swiglustep_limit(swiglu_limit)
     if activation_str == "gelu" or swiglu_limit is None:
         return None
     if activation_str == "swiglu":
@@ -1278,6 +1427,15 @@ def run_flydsl_moe_gfx942(
     swiglu_limit: float | None = None,
     doweight_stage1: bool = False,
 ) -> torch.Tensor:
+    """Run the two-stage MoE with preshuffled weights.
+
+    SwigluStep reads FP32 checkpoint scales in place. For a block width b
+    (128, or 64 for a refined TP shard), w1 has two separately blocked halves:
+    [E, 2 * ceil(inter_dim / b), ceil(hidden_dim / b)]. Down scales are
+    [E, ceil(model_dim / b), ceil(inter_dim / b)]. Only prefill quantizes the
+    activations; Step-5 batch-1/direct and sorted split-K read BF16.
+    Top-k expert IDs for live routes of a token must be distinct.
+    """
     # doweight_stage1: Gate/Up scales each route's gate and up by its routing
     # weight before the activation, as the CK stage 1 does, and Down applies none.
     # num_local_tokens: rows at and past it (CUDA-graph padding) run no route
@@ -1314,6 +1472,8 @@ def run_flydsl_moe_gfx942(
         raise NotImplementedError(
             f"gfx942 FlyDSL whole-graph backend requires contiguous {name}"
         )
+    if quant_type == QuantType.per_128x128:
+        quant_type = QuantType.per_1x128
     is_bf16 = (
         w1.dtype == torch.bfloat16
         and w2.dtype == torch.bfloat16
@@ -1347,15 +1507,60 @@ def run_flydsl_moe_gfx942(
     if topk_weight.dtype != torch.float32:
         topk_weight = topk_weight.float()
     swiglu_limit = _kernel_swiglu_limit(activation_str, swiglu_limit)
-    config, problem = _plan(
-        config_string,
-        hidden_states.shape[0],
-        w1.shape,
-        w2.shape,
-        topk_ids.shape[1],
-        quant_type,
-    )
-    if quant_type == QuantType.per_1x128:
+    if activation_str == "swiglustep":
+        if quant_type != QuantType.per_1x128:
+            raise ValueError("SwigluStep requires block-scaled FP8 weights")
+        if doweight_stage1:
+            raise NotImplementedError("SwigluStep applies routing weights in Down")
+        device = hidden_states.device
+        if device.type != "cuda" or any(
+            t.device != device
+            for t in (w1, w2, w1_scale, w2_scale, topk_ids, topk_weight)
+        ):
+            raise ValueError("SwigluStep inputs and scales must all be on the same GPU")
+        if any(
+            getattr(w, "aiter_shuffle_layout", None) not in (None, (16, 16))
+            or getattr(w, "aiter_shuffle_is_guinterleave", False)
+            or getattr(w, "gate_up_interleave", False)
+            for w in (w1, w2)
+        ):
+            raise ValueError(
+                "SwigluStep requires separated (16, 16) preshuffled weights"
+            )
+        if num_local_tokens is not None:
+            if (
+                num_local_tokens.device != device
+                or num_local_tokens.numel() != 1
+                or num_local_tokens.dtype not in (torch.int32, torch.int64)
+            ):
+                raise ValueError(
+                    "num_local_tokens must be one int32 or int64 value on the input GPU"
+                )
+            num_local_tokens = num_local_tokens.clamp(0, hidden_states.shape[0]).to(
+                torch.int32
+            )
+        config, problem = _step_plan(
+            config_string,
+            hidden_states.shape,
+            w1.shape,
+            w2.shape,
+            topk_ids.shape,
+            topk_weight.shape,
+            w1_scale.shape,
+            w1_scale.dtype,
+            w2_scale.shape,
+            w2_scale.dtype,
+        )
+    else:
+        config, problem = _plan(
+            config_string,
+            hidden_states.shape[0],
+            w1.shape,
+            w2.shape,
+            topk_ids.shape[1],
+            quant_type,
+        )
+    if quant_type == QuantType.per_1x128 and problem.w1_block is None:
         _check_block_scales(
             w1.shape,
             w1_scale.shape,
@@ -1460,7 +1665,7 @@ def run_flydsl_moe_gfx942_impl(
     # sorted pipeline sizes its own sort, both kernels and the routing sum from
     # the config and reads no caller buffer laid out by it. A caller's
     # block_size_M (the block_m such a row had on CK) therefore changes nothing.
-    internal_row_block = request.quant_type == QuantType.per_1x128
+    internal_row_block = request.quant_type in _BLOCK_QUANT_TYPES
     if request.block_size_m not in (None, config.BLOCK_M) and not internal_row_block:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support overriding block_size_m"

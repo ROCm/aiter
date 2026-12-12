@@ -3,6 +3,8 @@
 
 """Baseline Gate/Up kernels for split-K, batch1, and prefill."""
 
+from math import gcd
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
@@ -10,6 +12,8 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
+
+from aiter.ops.flydsl.kernels.act import sigmoid_f32
 
 from . import common as fxh
 from .common import (
@@ -39,6 +43,7 @@ def compile_moe_gemm1(
     mul_routed_weight=False,
     fuse_quant=False,
     weight_nt=False,
+    checkpoint_block=None,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -49,7 +54,18 @@ def compile_moe_gemm1(
         alg,
         activation,
         swiglu_limit,
+        checkpoint_block=checkpoint_block,
     )
+    checkpoint = checkpoint_block is not None
+    aligned_blocks = weight_quant_type == "per_1x128" and not checkpoint
+    if checkpoint:
+        scale_k = gcd(K, checkpoint_block)
+        assert K % 64 == 0 and N % BLOCK_TILE_SIZE_N == 0
+        assert (
+            not fuse_quant
+        ), "checkpoint Gate/Up writes BF16 for the separate Down quant"
+        gate_blocks = fxh.div_up(N // 2, checkpoint_block)
+        k_blocks_w = fxh.div_up(K, checkpoint_block)
     if alg == "batch1":
         assert K % 256 == 0, "batch1 Gate/Up requires K divisible by 256"
     if fused_down_clear:
@@ -83,7 +99,7 @@ def compile_moe_gemm1(
             sorted_lds: fx.Array[fx.Int32, 256, 16]
             c_reduce_lds: fx.Array[fx.Float32, c_reduce_lds_size, 16]
 
-    elif alg == "batch1" and weight_quant_type == "per_1x128":
+    elif alg == "batch1" and aligned_blocks:
         c_reduce_lds_size = 16 * 64 * 4
         assert N % 256 == 0, "block-scaled Gate/Up requires inter_dim divisible by 128"
         a_scale_lds_size, a_lds_size = fxh.block_scale_lds_sizes(K, 256)
@@ -149,7 +165,9 @@ def compile_moe_gemm1(
             f"32-multiple), or 16 with fp8 weights, TILE_K=256 and BLOCK_TILE_SIZE_N=256. "
             f"got BM={BLOCK_TILE_SIZE_M}"
         )
-        if weight_quant_type == "per_1x128":
+        if checkpoint:
+            assert TILE_K % scale_k == 0
+        if aligned_blocks:
             # One pipeline stage is one 128-wide scale block of K (two with
             # the 16-row tile's TILE_K=256), and each wave's gate (or up) rows
             # lie in one 128-row scale block of N.
@@ -176,7 +194,7 @@ def compile_moe_gemm1(
         bs_a_elems = (bs_rows + 1) * BLOCK_TILE_SIZE_M
         bs_elems = bs_a_elems + 2 * (bs_rows + 1)
 
-        if weight_quant_type == "per_1x128":
+        if aligned_blocks:
 
             @fx.struct
             class GemmBuffers:
@@ -220,6 +238,40 @@ def compile_moe_gemm1(
         K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK
     )
 
+    def _checkpoint_scale_row(p_w_scale, expert_id, column):
+        # Gate and up each start a new scale row, even when inter_dim ends mid-block.
+        return (
+            fxh._as_ptr(p_w_scale)
+            + (expert_id * (2 * gate_blocks) + column // checkpoint_block) * k_blocks_w
+        )
+
+    def _splitk_scale(tid, p_w_scale, expert_id, blk_n, contiguous_n):
+        if const_expr(not checkpoint):
+            return None
+        # Each contiguous_n slice (<= 64 channels) lies in one checkpoint block.
+        pairs = BLOCK_TILE_SIZE_N // (2 * contiguous_n)
+        rows = [
+            _checkpoint_scale_row(
+                p_w_scale, expert_id, (blk_n * pairs + i) * contiguous_n
+            )
+            for i in range_constexpr(pairs)
+        ]
+        wave = tid // 64
+
+        def issue(k_idx):
+            k_block = (k_idx * 4 + wave) * TILE_K // checkpoint_block
+            scales = [
+                fxh.load_f32(row + half * (gate_blocks * k_blocks_w) + k_block)
+                for row in rows
+                for half in range_constexpr(2)
+            ]
+            return [
+                scales[m * 16 // contiguous_n]
+                for m in range_constexpr(BLOCK_TILE_SIZE_N // 16)
+            ]
+
+        return issue
+
     def _clamp_gateup(gate, up):
         neg_limit = fx.Float32(-swiglu_limit)
         gate = -((-gate).maximumf(neg_limit))
@@ -231,6 +283,10 @@ def compile_moe_gemm1(
         neg_alpha_log2e = -1.702 * 1.4426950408889634
         tmp = rocdl.exp2(T.f32, _raw(gate * neg_alpha_log2e))
         return (gate * rocdl.rcp(T.f32, 1.0 + tmp)) * (up + 1.0)
+
+    def _swiglu_step(gate, up):
+        gate, up = _clamp_gateup(gate * sigmoid_f32(gate), up)
+        return gate * up
 
     def _gelu(gate):
         # gate * Phi(gate) with Phi from erfc(|gate| / sqrt(2)), so the negative
@@ -338,6 +394,9 @@ def compile_moe_gemm1(
             if const_expr(activation == "swiglu"):
                 for j in range_constexpr(gate.numel):
                     acc.append(_swiglu_oai(gate[j], up[j]))
+            elif const_expr(activation == "swiglustep"):
+                for j in range_constexpr(gate.numel):
+                    acc.append(_swiglu_step(gate[j], up[j]))
             elif const_expr(activation == "gelu"):
                 for j in range_constexpr(gate.numel):
                     acc.append(_gelu(gate[j]) * up[j])
@@ -382,6 +441,8 @@ def compile_moe_gemm1(
                         u = u * a_sc
                     if const_expr(activation == "swiglu"):
                         acc.append(_swiglu_oai(g, u))
+                    elif const_expr(activation == "swiglustep"):
+                        acc.append(_swiglu_step(g, u))
                     elif const_expr(activation == "gelu"):
                         acc.append(_gelu(g) * u)
                     else:
@@ -484,6 +545,7 @@ def compile_moe_gemm1(
         lds,
         block_scales=None,
         weights=None,
+        k_scale=None,
     ):
         tid = gpu.thread_idx.x
         contiguous_n = TILE_N // 2
@@ -621,6 +683,13 @@ def compile_moe_gemm1(
         k_iters = TILE_K // (2 * k_per_mma)
         lds_a_cnt = a_frag.load().numel * weight_dtype.width // 8 // 16
 
+        if const_expr(k_scale is not None):
+            acc_gate = tiled_mma.make_fragment_C(c_fake)
+            acc_up = tiled_mma.make_fragment_C(c_fake)
+            ki_per_group = scale_k // (2 * k_per_mma)
+        else:
+            acc_gate, acc_up = c_gate, c_up
+
         if const_expr(block_scales is not None):
             # per_1x128: every 128-wide K block has its own scale per token
             # (activations) and per 128 rows (weights). The accumulators hold the
@@ -715,8 +784,18 @@ def compile_moe_gemm1(
             if const_expr(mfma_cnt - used > 0):
                 rocdl.sched_mfma(mfma_cnt - used)
 
+        def fold_group(total, partial, w_scales, token_scales):
+            fxh.scaled_accumulate(
+                total, partial, lambda v, m, n: w_scales[m] * token_scales[n]
+            )
+
         def pipeline_stage(read_i, k_next, do_prefetch):
             write_i = read_i ^ 1
+            if const_expr(k_scale is not None):
+                k_cur = (
+                    k_next - 1 if const_expr(do_prefetch) else fx.Int32(num_tiles - 1)
+                )
+                tile_scales = k_scale(k_cur)
             if const_expr(block_scales is not None):
                 scale_accumulators(read_i)
             if const_expr(do_prefetch):
@@ -741,23 +820,30 @@ def compile_moe_gemm1(
                     a_lds_r[read_i][None, None, ki],
                     a_frag_retile[None, None, ki],
                 )
+                if const_expr(k_scale is not None and ki % ki_per_group == 0):
+                    acc_gate.fill(0)
+                    acc_up.fill(0)
                 for n in range_constexpr(_n_reps):
                     for m in range_constexpr(_m_reps):
                         for k in range_constexpr(2):
                             fx.mma_atom_call(
                                 mma_atom,
-                                c_gate[None, m, n],
+                                acc_gate[None, m, n],
                                 bl_frag_st[read_i][None, m, (k, ki)],
                                 a_frag[None, n, (k, ki)],
-                                c_gate[None, m, n],
+                                acc_gate[None, m, n],
                             )
                             fx.mma_atom_call(
                                 mma_atom,
-                                c_up[None, m, n],
+                                acc_up[None, m, n],
                                 br_frag_st[read_i][None, m, (k, ki)],
                                 a_frag[None, n, (k, ki)],
-                                c_up[None, m, n],
+                                acc_up[None, m, n],
                             )
+                if const_expr(k_scale is not None and (ki + 1) % ki_per_group == 0):
+                    gate_sc, up_sc, tok_sc = tile_scales[ki // ki_per_group]
+                    fold_group(c_gate, acc_gate, gate_sc, tok_sc)
+                    fold_group(c_up, acc_up, up_sc, tok_sc)
             if const_expr(do_prefetch):
                 fx.copy(uni_cp_atom, a_cp_frag_retile, a_lds_w[write_i])
                 hot_loop_scheduler()
@@ -986,6 +1072,7 @@ def compile_moe_gemm1(
                 arg_p_weight,
                 lds,
                 splitk_waves=4,
+                k_scale=_splitk_scale(tid, p_w_scale, expert_id, blk_n, contiguous_n),
             )
 
             route_weight = None
@@ -1032,7 +1119,7 @@ def compile_moe_gemm1(
         if const_expr(E is not None):
             # An id at or past the expert count is no route, as sorting drops it.
             expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
-        if const_expr(weight_quant_type == "per_1x128"):
+        if const_expr(aligned_blocks):
             lds = fx.SharedAllocator().allocate(SharedStorage)
             lds.c_reduce_lds = lds.c_reduce_lds.peek()
             lds.a = lds.a.peek()
@@ -1045,7 +1132,7 @@ def compile_moe_gemm1(
             arg_p_weight = _make_gateup_weight_view(p_weight, expert_id, contiguous_n)
 
             block_scale = None
-            if const_expr(weight_quant_type == "per_1x128"):
+            if const_expr(aligned_blocks):
                 # a1 takes its per-1x128 e4m3 rounding here, not in a quant launch.
                 fxh.block_quant_to_lds(
                     arg_p_input, K, lds.a.a_scale_lds.ptr, lds.a.a_lds.ptr, tid, 256
@@ -1077,6 +1164,7 @@ def compile_moe_gemm1(
                 a_with_index=False,
                 block_scale=block_scale,
                 weight_nt=weight_nt,
+                k_scale=_splitk_scale(tid, p_w_scale, expert_id, blk_n, contiguous_n),
             )
 
             route_weight = None
@@ -1280,7 +1368,9 @@ def compile_moe_gemm1(
             )
 
             asc_idx = None
-            if const_expr(weight_dtype != fx.BFloat16 and act_quant_type == "ptpc"):
+            if const_expr(
+                weight_dtype != fx.BFloat16 and (act_quant_type == "ptpc" or checkpoint)
+            ):
                 asc_index_copy = fx.make_tiled_copy(
                     fx.make_copy_atom(fx.UniversalCopy32b(), fx.Int32),
                     fx.make_layout(((16, 4, 4), 1), ((1, 0, 0), 0)),
@@ -1295,7 +1385,42 @@ def compile_moe_gemm1(
                 fx.copy(cp_atom_idx, asc_thr, asc_idx)
 
             block_scales = None
-            if const_expr(weight_quant_type == "per_1x128"):
+            k_scale = None
+            if const_expr(checkpoint):
+                k_groups = K // scale_k
+                groups_per_tile = TILE_K // scale_k
+                a_scales = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(
+                        fxh._as_ptr(p_a_scale, fx.Float32),
+                        fx.make_layout(M * k_groups, 1),
+                    ),
+                    max_size=False,
+                )
+                tokens = [
+                    (asc_idx[0, n] & 0xFFFFFF) * k_groups
+                    for n in range_constexpr(BLOCK_TILE_SIZE_M // 16)
+                ]
+                rows = [
+                    _checkpoint_scale_row(
+                        p_w_scale, expert_id, blk_n * contiguous_n + m * 64
+                    )
+                    for m in range_constexpr(contiguous_n // 64)
+                ]
+
+                def k_scale(k_tile):
+                    scales = []
+                    for j in range_constexpr(groups_per_tile):
+                        group = k_tile * groups_per_tile + j
+                        k_block = group * scale_k // checkpoint_block
+                        gate = [fxh.load_f32(row + k_block) for row in rows]
+                        up = [
+                            fxh.load_f32(row + gate_blocks * k_blocks_w + k_block)
+                            for row in rows
+                        ]
+                        scales.append((gate, up, [a_scales[t + group] for t in tokens]))
+                    return scales
+
+            if const_expr(aligned_blocks):
                 # Activation scales are [M, K/128]; weight scales are
                 # [E, N/128, K/128] over the unshuffled gate-then-up rows.
                 k_blocks = K // 128
@@ -1383,6 +1508,7 @@ def compile_moe_gemm1(
                 lds,
                 block_scales=block_scales,
                 weights=weights,
+                k_scale=k_scale,
             )
 
             if const_expr(weight_dtype != fx.BFloat16):

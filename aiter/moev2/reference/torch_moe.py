@@ -13,11 +13,15 @@ import torch
 
 import aiter
 from aiter import ActivationType, QuantType
-from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_limits import (
+    RUNTIME_SILU_LIMIT_QUANT_TYPES,
+    normalize_swiglu_limit,
+    require_swiglustep_limit,
+)
 from aiter.utility import dtypes
 
 from ..policy import quant_remap
-from ..shapes import get_inter_dim
+from ..shapes import fp8_checkpoint_block, get_inter_dim
 
 
 def _mxfp4_per_1x32_weight_expert_to_f32(weight, scale, expert_id, rows, cols):
@@ -38,14 +42,18 @@ def _int4_per_1x32_weight_expert_to_f32(weight, scale, expert_id, rows, cols):
     ).reshape(rows, cols)
 
 
-def torch_moe_act(act_input, torch_act, inter_dim, activation=None):
-    # OAI SwiGLU is a gated (g1u1) activation with its own formula; it has no
-    # single-input torch_act, so it must never reach torch_act below.
-    if activation == ActivationType.Swiglu:
+def torch_moe_act(act_input, torch_act, inter_dim, activation=None, swiglu_limit=None):
+    # Neither gated SwiGLU variant has a single-input torch_act.
+    if activation in (ActivationType.Swiglu, ActivationType.SwigluStep):
         if act_input.shape[-1] != 2 * inter_dim:
-            raise NotImplementedError("ActivationType.Swiglu requires g1u1 weights")
+            raise NotImplementedError(f"{activation} requires g1u1 weights")
         gate, up = act_input.split([inter_dim, inter_dim], dim=-1)
-        return swiglu(gate, up)
+        if activation == ActivationType.SwigluStep:
+            limit = require_swiglustep_limit(swiglu_limit)
+            return torch.nn.functional.silu(gate).clamp(max=limit) * up.clamp(
+                min=-limit, max=limit
+            )
+        return swiglu(gate, up, limit=swiglu_limit)
     if act_input.shape[-1] == inter_dim:
         return torch_act(act_input)
     else:
@@ -66,7 +74,12 @@ def torch_moe(
     fc2_smooth_scale=None,  # [expert(local_expert:EP), 1, inter_dim]
     expert_mask=None,
     activation=ActivationType.Silu,
+    swiglu_limit=None,
 ):
+    if activation == ActivationType.SwigluStep:
+        require_swiglustep_limit(swiglu_limit)
+        if w1.shape[1] != 2 * w2.shape[2]:
+            raise NotImplementedError(f"{activation} requires g1u1 weights")
     computeType = dtypes.fp32
     dtype = hidden_states.dtype
     torch_act = aiter.get_torch_act(activation)
@@ -110,7 +123,7 @@ def torch_moe(
 
             act_input = sub_tokens @ (w1[E_id].transpose(0, 1))
             act_out = torch_moe_act(
-                act_input, torch_act, inter_dim, activation=activation
+                act_input, torch_act, inter_dim, activation, swiglu_limit
             )
             if fc2_smooth_scale is not None:
                 act_out = act_out * (fc2_smooth_scale[E_id])
@@ -140,6 +153,60 @@ def situv2(
     situ_gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
     up_scaled = linear_beta * torch.tanh(up / linear_beta)
     return situ_gate * up_scaled
+
+
+def step_checkpoint_block(w, scale, parts=1):
+    if scale is not None and scale.dtype == dtypes.fp32:
+        block = fp8_checkpoint_block(w.shape, scale.shape, parts)
+        if block is not None:
+            return block
+    name = "w1_scale" if parts == 2 else "w2_scale"
+    got = None if scale is None else (tuple(scale.shape), scale.dtype)
+    raise ValueError(
+        f"Step {name} must be an FP32 checkpoint grid for {tuple(w.shape)}, got {got}"
+    )
+
+
+def _dequant_block_weights(w, scale, parts=1, *, strict_checkpoint=False):
+    """Apply FP32 checkpoint scales; gate and up each start a new row block."""
+    e, n, k = w.shape
+    rows = n // parts
+    if strict_checkpoint:
+        block = step_checkpoint_block(w, scale, parts)
+    else:
+        # Legacy callers may flatten the 128x128 grid.
+        block = fp8_checkpoint_block(w.shape, scale.shape, parts) or 128
+    nb, kb = -(-rows // block), -(-k // block)
+    scale = scale.reshape(e, parts, nb, kb)
+    if rows % block == 0 and k % block == 0:
+        return (
+            w.reshape(e, parts, nb, block, kb, block) * scale[:, :, :, None, :, None]
+        ).reshape_as(w)
+    row_blocks = torch.arange(rows, device=w.device) // block
+    col_blocks = torch.arange(k, device=w.device) // block
+    return w * scale[:, :, row_blocks[:, None], col_blocks].reshape_as(w)
+
+
+def _dequant_block_activations(x, scales):
+    if scales is None:
+        # Step decode reads BF16 directly; only FP8 input needs dequantization.
+        if x.dtype not in (dtypes.bf16, dtypes.fp16, dtypes.fp32):
+            raise ValueError(f"{x.dtype} blockscale activations require FP32 scales")
+        return x.float()
+    x = x.float()
+    scales = scales.reshape(*x.shape[:-1], -1)
+    k, groups = x.shape[-1], scales.shape[-1]
+    if groups == (k + 127) // 128:
+        group = 128
+    elif groups and k % groups == 0:
+        group = k // groups
+    else:
+        raise ValueError(
+            f"Invalid block scales {scales.shape} for activations {x.shape}"
+        )
+    if x.shape[-1] % group == 0:
+        return (x.reshape(*scales.shape, group) * scales.unsqueeze(-1)).reshape_as(x)
+    return x * scales.repeat_interleave(group, dim=-1)[..., : x.shape[-1]]
 
 
 def torch_moe_stage1(
@@ -195,7 +262,8 @@ def torch_moe_stage1(
         else:  # a16w4 / mxfp8 (bf16 reference activation)
             hidden_states = hidden_states.to(ctype)
     else:
-        hidden_states = hidden_states.to(ctype)
+        if quant_type != QuantType.per_1x128:
+            hidden_states = hidden_states.to(ctype)
         w1 = w1.to(ctype)
 
     if quant_type in [QuantType.per_Token, QuantType.per_Tensor]:
@@ -203,19 +271,11 @@ def torch_moe_stage1(
         hidden_states = hidden_states * a1_scale
     # per_128x128
     elif quant_type in [QuantType.per_128x128, QuantType.per_1x128]:
-        w1_shape = w1.shape
-        w1 = w1.view(
-            w1.shape[0], w1.shape[1] // 128, 128, w1.shape[2] // 128, 128
-        ) * w1_scale.view(
-            w1_scale.shape[0], w1.shape[1] // 128, 1, w1.shape[2] // 128, 1
+        step = activation == ActivationType.SwigluStep
+        w1 = _dequant_block_weights(
+            w1, w1_scale, parts=2 if step else 1, strict_checkpoint=step
         )
-        w1 = w1.view(w1_shape)
-
-        a1_scale = a1_scale.view(hidden_states.shape[0], -1, 1)
-        a1_scale = a1_scale.repeat(
-            1, 1, hidden_states.shape[-1] // a1_scale.shape[1]
-        ).view(hidden_states.shape[0], -1)
-        hidden_states = hidden_states * a1_scale
+        hidden_states = _dequant_block_activations(hidden_states, a1_scale)
     elif quant_type == QuantType.No:
         pass
     elif (
@@ -283,7 +343,9 @@ def torch_moe_stage1(
     use_swiglu = activation == aiter.ActivationType.Swiglu
     use_situv2 = activation == aiter.ActivationType.Situv2
     torch_act = aiter.get_torch_act(activation)
-    if use_g1u1:
+    if activation == ActivationType.SwigluStep:
+        out = torch_moe_act(out, torch_act, inter_dim, activation, swiglu_limit)
+    elif use_g1u1:
         gate, up = out.split([inter_dim, inter_dim], dim=-1)
         if use_swiglu:
             out = swiglu(gate, up, limit=swiglu_limit)
@@ -318,6 +380,8 @@ def torch_moe_stage2(
     post_gemm2_rms_weight=None,
     post_gemm2_rms_eps=1e-6,
     post_gemm2_rms_zero_centered=False,
+    *,
+    strict_checkpoint=False,
 ):
     ctype = dtypes.fp32  # compute type
     E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
@@ -345,7 +409,8 @@ def torch_moe_stage2(
         else:  # a16w4 / mxfp8 (bf16 reference activation)
             hidden_states = hidden_states.to(ctype)
     else:
-        hidden_states = hidden_states.to(ctype)
+        if quant_type not in (QuantType.per_1x128, QuantType.per_128x128):
+            hidden_states = hidden_states.to(ctype)
         w2 = w2.to(ctype)
 
     token_num, topk = topk_ids.shape
@@ -355,17 +420,8 @@ def torch_moe_stage2(
         hidden_states = hidden_states * a2_scale.view(a2_scale.shape[0], -1, 1)
         w2 = w2 * w2_scale.view(w2_scale.shape[0], -1, 1)
     elif quant_type in [QuantType.per_128x128, QuantType.per_1x128]:
-        a2_scale = a2_scale.view(hidden_states.shape[0], topk, -1, 1)
-        a2_scale = a2_scale.repeat(1, 1, 1, 128).view(hidden_states.shape[0], topk, -1)
-        hidden_states = hidden_states * a2_scale
-
-        w2_shape = w2.shape
-        w2 = w2.view(
-            w2.shape[0], w2.shape[1] // 128, 128, w2.shape[2] // 128, 128
-        ) * w2_scale.view(
-            w2_scale.shape[0], w2.shape[1] // 128, 1, w2.shape[2] // 128, 1
-        )
-        w2 = w2.view(w2_shape)
+        hidden_states = _dequant_block_activations(hidden_states, a2_scale)
+        w2 = _dequant_block_weights(w2, w2_scale, strict_checkpoint=strict_checkpoint)
     elif (
         quant_type == QuantType.per_1x32
         and w2_scale is not None

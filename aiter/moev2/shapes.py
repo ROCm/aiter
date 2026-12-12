@@ -24,6 +24,21 @@ def get_inter_dim(w1_shape, w2_shape):
     return E, model_dim, inter_dim
 
 
+def fp8_checkpoint_block(weight_shape, scale_shape, parts=1):
+    """Edge of a square checkpoint block; gate and up start separate grids."""
+    experts, n, k = weight_shape
+    rows, remainder = divmod(n, parts)
+    if not remainder:
+        for b in (128, 64):
+            if scale_shape == (
+                experts,
+                parts * ((rows + b - 1) // b),
+                (k + b - 1) // b,
+            ):
+                return b
+    return None
+
+
 def _is_row_major_2d(tensor):
     return (
         tensor.ndim == 2

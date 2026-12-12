@@ -601,6 +601,72 @@ def test_an_entries_only_prebuild_leaves_an_entry_on_disk_alone(monkeypatch, tmp
     assert len(list(tmp_path.glob("*.o"))) == 2 and len(launched) == 1
 
 
+@pytest.mark.skipif(not hasattr(flyc, "load_module"), reason="no exported cache")
+@pytest.mark.parametrize("missing", [None, ".o", ".json", ".pkl"])
+def test_moe_check_requires_existing_artifacts(monkeypatch, tmp_path, missing):
+    import flydsl.expr as fx
+    import torch
+
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.aot.flydsl.replay import requested_kernels
+    from aiter.ops.flydsl import aot_cache
+
+    monkeypatch.setattr(aot_cache, "_MODE", "1")
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "1")
+    monkeypatch.delenv("AITER_FLYDSL_AOT_CACHE_DIR", raising=False)
+    monkeypatch.delenv("FLYDSL_RUNTIME_RUN_ONLY", raising=False)
+    monkeypatch.delenv(aot_cache.CHECK_ONLY_ENV, raising=False)
+
+    def factory():
+        @flyc.jit
+        def launch(x: fx.Tensor):
+            pass
+
+        return launch
+
+    def replay():
+        # Fresh launchers must hit disk, not a previous launch's memory cache.
+        cache = aot_cache.FlyDSLAotCache("test_check_exports")
+        with dry_run("gfx942", 304), requested_kernels() as kernels:
+            cache.launch(("k",), factory, torch.empty(8, device="cuda"))
+        return kernels
+
+    built = replay()
+    assert len(built) == 1
+    (jit,) = tmp_path.rglob("*.pkl")
+    (obj,) = tmp_path.rglob("*.o")
+    sidecar = obj.with_suffix(".json")
+    assert sidecar.is_file()
+    if missing:
+        {".o": obj, ".json": sidecar, ".pkl": jit}[missing].unlink()
+
+    def snapshot():
+        return {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
+
+    before = snapshot()
+    monkeypatch.setenv("FLYDSL_RUNTIME_RUN_ONLY", "1")
+    monkeypatch.setenv(aot_cache.CHECK_ONLY_ENV, "1")
+    if missing in (".o", ".json"):
+        with pytest.raises(aot_cache._MissingExport, match="test_check_exports"):
+            replay()
+        # A platform without export support still checks its JIT artifact alone.
+        with monkeypatch.context() as patch:
+            patch.setattr(aot_cache, "_load_module", None)
+            assert replay() == built
+    elif missing == ".pkl":
+        with pytest.raises(RuntimeError, match="no usable AOT cache"):
+            replay()
+    else:
+        assert replay() == built
+    assert snapshot() == before
+    if missing == ".o":
+        # JIT run-only by itself still permits a normal prebuild to export a hit.
+        monkeypatch.delenv(aot_cache.CHECK_ONLY_ENV)
+        assert replay() == built
+        assert obj.is_file()
+
+
 def test_source_snapshot_records_what_an_import_read(monkeypatch, tmp_path):
     import importlib
     import importlib.machinery

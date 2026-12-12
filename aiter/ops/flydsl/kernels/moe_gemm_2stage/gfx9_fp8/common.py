@@ -23,6 +23,7 @@ from flydsl.utils import env
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep
+from aiter.ops.moe_limits import require_swiglustep_limit
 
 # RTA can be enabled if accuracy is acceptable. Simplified RTA may reverse NaNs although it should not
 #  occur in practice, so use with caution.
@@ -175,9 +176,14 @@ def validate_gemm_options(
     alg,
     activation,
     swiglu_limit,
+    *,
+    checkpoint_block=None,
 ):
+    checkpoint = checkpoint_block is not None
     if act_quant_type is None:
-        act_quant_type = weight_quant_type
+        act_quant_type = (
+            "no" if checkpoint and alg != "prefill_1x4" else weight_quant_type
+        )
     assert (
         BLOCK_TILE_SIZE_M <= 256
     ), "BLOCK_SIZE_M must be less than or equal to 256 due to LDS size limit for sorted ids."
@@ -196,12 +202,18 @@ def validate_gemm_options(
         "ptpc",
         "per_tensor",
         "per_1x128",
-    ], "act_quant_type must be 'no', 'ptpc', 'per_tensor' or 'per_1x128'"
+    ], f"unsupported act_quant_type={act_quant_type!r}"
     if weight_dtype == "bf16" and (weight_quant_type != "no" or act_quant_type != "no"):
         raise ValueError(
             "BF16 kernels require weight_quant_type='no' and act_quant_type='no'"
         )
-    if "per_1x128" in (weight_quant_type, act_quant_type):
+    if checkpoint:
+        if checkpoint_block not in (64, 128):
+            raise ValueError(f"Invalid Step weight scale block: {checkpoint_block}")
+        assert weight_dtype == "fp8" and weight_quant_type == "per_1x128"
+        assert alg in ("prefill_1x4", "batch1", "splitk")
+        assert act_quant_type == ("per_1x128" if alg == "prefill_1x4" else "no")
+    if not checkpoint and "per_1x128" in (weight_quant_type, act_quant_type):
         # Block scales (128x128 weight blocks, 1x128 activation groups) exist in
         # the FP8 prefill pipeline and the batch-1 kernels, on both operands.
         assert (
@@ -217,10 +229,15 @@ def validate_gemm_options(
         "silu",
         "swiglu",
         "gelu",
-    ], "activation must be 'silu', 'swiglu' or 'gelu'"
+        "swiglustep",
+    ], f"unsupported activation={activation!r}"
     assert not (activation == "gelu" and swiglu_limit), "gelu takes no swiglu_limit"
     if activation == "swiglu":
         swiglu_limit = float(swiglu_limit) if swiglu_limit else 7.0
+    elif activation == "swiglustep":
+        if not checkpoint:
+            raise ValueError("SwigluStep requires checkpoint block scales")
+        swiglu_limit = require_swiglustep_limit(swiglu_limit)
     if weight_dtype == "fp8" and alg == "prefill_1x4":
         assert (
             (weight_quant_type == "ptpc" and act_quant_type == "ptpc")
@@ -462,6 +479,18 @@ def _as_ptr(p, dtype=None):
     if dtype is not None and ptr.dtype != dtype:
         ptr = fx.recast_iter(dtype, ptr)
     return ptr
+
+
+def load_f32(ptr):
+    return fx.make_view(ptr, fx.make_layout(1, 1))[0]
+
+
+def scaled_accumulate(acc, part, scale_at):
+    """Fold a checkpoint scale group's MFMA partial into the FP32 sum."""
+    for m in range_constexpr(fx.size(fx.get_shape(part)[1]).to_py_value()):
+        for n in range_constexpr(fx.size(fx.get_shape(part)[2]).to_py_value()):
+            for v in range_constexpr(4):
+                acc[v, m, n] = acc[v, m, n] + part[v, m, n] * scale_at(v, m, n)
 
 
 def atomic_add_bf16(ptr_base, reg_vec):
@@ -1115,7 +1144,9 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         block_scale=None,
         tid=None,
         weight_nt=False,
+        k_scale=None,
     ):
+        """k_scale(k_idx) supplies one checkpoint weight scale per 16 output channels."""
         if const_expr(tid is None):
             tid = gpu.thread_idx.x
 
@@ -1235,6 +1266,9 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
 
         acc_init = c_frag.load()
 
+        if const_expr(k_scale is not None):
+            assert block_scale is None
+            part_frag = tiled_mma.make_fragment_C(c_fake_tensor)
         if const_expr(block_scale is not None):
             # Each wave's 64-K step lies inside one 128-K scale block.
             assert TILE_K * 2 == BLOCK_SCALE_K and weight_dtype != fx.BFloat16
@@ -1265,10 +1299,14 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
                     fx.make_layout(1, 1),
                 )[0]
 
-        def _mma_step(buf):
+        def _mma_step(buf, scales=None):
             if const_expr(weight_dtype != fx.BFloat16):
                 _cvt_fp8_bf16(b_frag_retile[buf], b_frag[buf])
-            if const_expr(block_scale is None):
+            if const_expr(k_scale is not None):
+                part_frag.fill(0)
+                fx.gemm(tiled_mma, part_frag, b_frag[buf], a_frag[buf], part_frag)
+                scaled_accumulate(c_frag, part_frag, lambda v, m, n: scales[m])
+            elif const_expr(block_scale is None):
                 fx.gemm(tiled_mma, c_frag, b_frag[buf], a_frag[buf], c_frag)
             else:
                 # e4m3 activations x FP8 weights, summed from zero and folded
@@ -1304,6 +1342,7 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         for k2, state in range(0, num_k_iters // 2, 1, init=[acc_init]):
             c_frag.store(state[0])
             k_base = fx.Int32(k2 * 2)
+            scales = k_scale(k_base) if const_expr(k_scale is not None) else None
             _prefetch_a(k_base + 1, 1)
             fx.copy(
                 b_cp_atom_r,
@@ -1314,8 +1353,9 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
                 _prefetch_scale(k_base + 1, 1)
             rocdl.s_waitcnt(vmcnt=vmcnt_per_prefetch)
             rocdl.sched_barrier(0)
-            _mma_step(0)
+            _mma_step(0, scales)
             rocdl.sched_barrier(0)
+            scales = k_scale(k_base + 1) if const_expr(k_scale is not None) else None
             _prefetch_a(k_base + 2, 0)
             fx.copy(
                 b_cp_atom_r,
@@ -1326,14 +1366,19 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
                 _prefetch_scale(k_base + 2, 0)
             rocdl.s_waitcnt(vmcnt=vmcnt_per_prefetch)
             rocdl.sched_barrier(0)
-            _mma_step(1)
+            _mma_step(1, scales)
             rocdl.sched_barrier(0)
 
             results = yield [c_frag.load()]
         c_frag.store(results)
 
         if const_expr(num_k_iters % 2 == 1):
-            _mma_step(0)
+            scales = (
+                k_scale(fx.Int32(num_k_iters - 1))
+                if const_expr(k_scale is not None)
+                else None
+            )
+            _mma_step(0, scales)
 
         c_frag = _select(c_frag, [0, 2, 1])
 

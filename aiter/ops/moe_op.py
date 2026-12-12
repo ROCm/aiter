@@ -642,6 +642,8 @@ def get_moe_stage_module(
 ):
     if isinstance(activation, int):
         activation = ActivationType(activation)
+    if activation == ActivationType.SwigluStep:
+        raise NotImplementedError("CK MoE stages do not implement SwigluStep")
     if isinstance(quant_type, int):
         quant_type = QuantType(quant_type)
 

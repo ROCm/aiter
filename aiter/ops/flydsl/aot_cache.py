@@ -177,6 +177,8 @@ _ENV_IGNORED = frozenset(
 # Set by a replay that only fills this cache (``replay.py --entries-only``): a
 # prebuild then leaves an entry it finds on disk as it is (``_prebuild``).
 ENTRIES_ONLY_ENV = "AITER_FLYDSL_AOT_ENTRIES_ONLY"
+# A checking replay requires existing exports as well as FlyDSL's JIT artifacts.
+CHECK_ONLY_ENV = "AITER_FLYDSL_AOT_CHECK_ONLY"
 
 
 # While a replay asks which entries a call requests (``requested_entries``):
@@ -942,6 +944,10 @@ class _NoExport(RuntimeError):
     """A hook stopped the compile, so there is nothing to export: not a failure."""
 
 
+class _MissingExport(RuntimeError):
+    """A checking replay found no usable object and sidecar for a bound key."""
+
+
 class _StaleEntryError(RuntimeError):
     """``verify`` found a cached object that no longer matches its sources."""
 
@@ -1255,13 +1261,11 @@ class FlyDSLAotCache:
                     f"logged at INFO."
                 )
             return _JitKernel(make_exe(), key)
+        except (_MissingExport, _StaleEntryError, _UsageError, _UndeclaredSourceError):
+            raise
         except (TypeError, ValueError, NotImplementedError, RuntimeError, OSError) as e:
-            if (
-                _MODE == "verify"
-                or isinstance(
-                    e, (_StaleEntryError, _UsageError, _UndeclaredSourceError)
-                )
-                or (isinstance(e, _SourceListError) and _prebuilding())
+            if _MODE == "verify" or (
+                isinstance(e, _SourceListError) and _prebuilding()
             ):
                 raise
             logger.error(
@@ -1289,6 +1293,11 @@ class FlyDSLAotCache:
             found = self._find(out_dir, digest, args)
         if found is None:
             if prebuild:
+                if os.environ.get(CHECK_ONLY_ENV) == "1":
+                    raise _MissingExport(
+                        f"[FlyDSL AOT] no matching exported .o and .json in "
+                        f"{out_dir} for {digest} ({key!r})"
+                    )
                 found = self._find_or_build(make_exe, args, out_dir, sym, digest)
             else:
                 found = self._launch_build(make_exe, args, out_dir, sym, digest)

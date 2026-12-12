@@ -44,6 +44,7 @@ def compile_moe_gemm2(
     weight_nt=False,
     batch1_splitk_down=False,
     wide_output_offsets=False,
+    checkpoint_block=None,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -54,7 +55,19 @@ def compile_moe_gemm2(
         alg,
         activation,
         swiglu_limit,
+        checkpoint_block=checkpoint_block,
     )
+    checkpoint = checkpoint_block is not None
+    aligned_blocks = weight_quant_type == "per_1x128" and not checkpoint
+    if checkpoint:
+        # A TP shard may end halfway through a 128-wide weight scale block.
+        n_blocks = fxh.div_up(N, checkpoint_block)
+        k_blocks = fxh.div_up(K, checkpoint_block)
+        assert K % 64 == 0, f"checkpoint Down requires K divisible by 64, got {K}"
+        if alg == "prefill_1x4":
+            assert down_path == "1x4_64x256", "checkpoint prefill uses the N256 Down"
+        else:
+            assert down_path == "default" and N % BLOCK_TILE_SIZE_N == 0
     if alg == "batch1":
         assert K % TILE_K == 0, "batch1 Down requires K divisible by 64"
     # The sorted algorithms bound the rows in moe_sorting.
@@ -80,7 +93,7 @@ def compile_moe_gemm2(
     assert (
         not wide_output_offsets or atomic_output
     ), "wide_output_offsets is an atomic-output option"
-    if weight_quant_type == "per_1x128":
+    if aligned_blocks:
         assert down_path == "default", "per_1x128 uses the default Down path"
         assert K % 128 == 0, f"per_1x128 Down requires K divisible by 128, got K={K}"
     if down_path != "default":
@@ -97,7 +110,9 @@ def compile_moe_gemm2(
         if down_path == "1x4_64x256":
             from .gemm2_1x4 import _build_moe_gemm2_1x4_n256
 
-            return _build_moe_gemm2_1x4_n256(**options)
+            return _build_moe_gemm2_1x4_n256(
+                **options, checkpoint_block=checkpoint_block
+            )
         if down_path == "8x1_compact":
             from .gemm2_8x1_compact import _build_moe_gemm2_8x1_compact
 
@@ -123,7 +138,7 @@ def compile_moe_gemm2(
         class SharedStorage:
             sorted_lds: fx.Array[fx.Int32, 256, 16]
 
-    if alg == "batch1" and weight_quant_type == "per_1x128":
+    if alg == "batch1" and aligned_blocks:
         assert N % 128 == 0, "block-scaled Down requires model_dim divisible by 128"
         assert BLOCK_TILE_SIZE_N == 64 and N % BLOCK_TILE_SIZE_N == 0
         # One wave per route of a token: each keeps its a2 row in LDS.
@@ -156,8 +171,8 @@ def compile_moe_gemm2(
             a: SplitKBuffers
 
     assert not batch1_splitk_down or (
-        alg == "batch1" and weight_quant_type == "per_1x128" and K % 256 == 0
-    ), "the split-K batch1 Down is a per_1x128 option and needs K divisible by 256"
+        alg == "batch1" and aligned_blocks and K % 256 == 0
+    ), "the split-K batch1 Down needs aligned per_1x128 and K divisible by 256"
 
     if weight_dtype == "bf16":
         weight_dtype = fx.BFloat16
@@ -181,6 +196,26 @@ def compile_moe_gemm2(
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
         K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK
     )
+
+    def _splitk_weight_scales(p_w_scale, expert_id, blk_n):
+        if const_expr(not checkpoint):
+            return None
+        # Each M16 repeat of this wave's weight operand lies in a single N
+        # block. Each 64-wide K step uses that row's checkpoint scale.
+        expert_scales = fxh._as_ptr(p_w_scale, fx.Float32) + expert_id * (
+            n_blocks * k_blocks
+        )
+        rows = [
+            expert_scales
+            + ((blk_n * BLOCK_TILE_SIZE_N + m * 16) // checkpoint_block) * k_blocks
+            for m in range_constexpr(BLOCK_TILE_SIZE_N // 16)
+        ]
+
+        def issue(k_idx):
+            k_block = k_idx * TILE_K // checkpoint_block
+            return [fxh.load_f32(row + k_block) for row in rows]
+
+        return issue
 
     def _apply_down_scale(c_frag, tid, expert_id, blk_n, p_w_scale):
         if const_expr(weight_dtype != fx.BFloat16):
@@ -314,6 +349,7 @@ def compile_moe_gemm2(
                 arg_p_weight,
                 lds,
                 splitk_waves=1,
+                k_scale=_splitk_weight_scales(p_w_scale, expert_id, blk_n),
             )
 
             _apply_down_scale(c_frag, tid, expert_id, blk_n, p_w_scale)
@@ -417,6 +453,7 @@ def compile_moe_gemm2(
                 None,
                 splitk_waves=1,
                 a_with_index=False,
+                k_scale=_splitk_weight_scales(p_w_scale, expert_id, blk_n),
             )
 
             _apply_down_scale(c_frag, tid, expert_id, blk_n, p_w_scale)
@@ -1490,7 +1527,7 @@ def compile_moe_gemm2(
                 stream=stream,
             )
             return
-        if const_expr(weight_quant_type == "per_1x128"):
+        if const_expr(aligned_blocks):
             moe_2stage_down_batch1_blockscale(
                 p_input,
                 p_weight,

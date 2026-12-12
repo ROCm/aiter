@@ -56,6 +56,7 @@ Environment variables:
 import argparse
 import csv
 import functools
+import math
 import os
 import subprocess
 import sys
@@ -248,6 +249,10 @@ def _variants(row: dict) -> list[dict]:
         # Unset betas launch with the model defaults; plain SiTU (1.0) must be
         # passed explicitly.
         betas += [(1.0, 1.0), (DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA)]
+    weight_scale_blocks = (128,)
+    if _name(row["act_type"]) == "SwigluStep" and _name(row["q_type"]) == "per_1x128":
+        refined = math.gcd(128, _int(row["inter_dim"]), _int(row["model_dim"])) == 64
+        weight_scale_blocks = (64, 128) if refined else (128, 64)
     # Callers behind an EP dispatch pass the received token count.
     return [
         {
@@ -257,17 +262,21 @@ def _variants(row: dict) -> list[dict]:
             "linear_beta": linear_beta,
             "local_tokens": local_tokens,
             "clamp_shared": clamp_shared,
+            "weight_scale_block": weight_scale_block,
         }
         for local_tokens in (False, True)
         for gate_mode in gate_modes
         for bias in biases
         for beta, linear_beta in betas
         for clamp_shared in clamps
+        for weight_scale_block in weight_scale_blocks
     ]
 
 
-def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
+def parse_csv(csv_path: str, edges: bool = True, step_limit: float = 7.0) -> list[dict]:
     """One job per (row, replayed token count, caller-side variant)."""
+    if not math.isfinite(step_limit) or step_limit <= 0:
+        raise ValueError("Step replay needs a positive finite activation limit")
     csv_path = os.path.abspath(csv_path)
     jobs = []
     with open(csv_path, newline="") as f:
@@ -295,6 +304,8 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
             if _int(row.get("topk")) < 0 or _flag(row.get("ep_fused")):
                 continue
             shape = {field: (row.get(field) or "").strip() for field in _ROW_FIELDS}
+            if _name(shape["act_type"]) == "SwigluStep":
+                shape["step_limit"] = step_limit
             label = f"{shape['kernelName1'] or '-'} | {shape['kernelName2'] or '-'}"
             for index, variant in enumerate(_variants(shape)):
                 for m in _token_points(_int(shape["token"]), edges):
@@ -419,11 +430,14 @@ def _caller_inputs(job: dict) -> dict:
         w2 = packed_int4(model_dim, inter_dim)
         w2_scale = group_scale(inter_dim, model_dim)
     elif q_type == QuantType.per_1x128 and q_dtype_w == dtypes.fp8:
-        # One scale per 128x128 weight block (the gfx942 whole-graph rows).
+        block = job.get("weight_scale_block", 128)
+        i_blocks = -(-inter_dim // block)
+        h_blocks = -(-model_dim // block)
+        parts = 2 if _flag(job["use_g1u1"]) else 1
         w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
         w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
-        w1_scale = empty(experts, w1_rows // 128, model_dim // 128, dtype=dtypes.fp32)
-        w2_scale = empty(experts, model_dim // 128, inter_dim // 128, dtype=dtypes.fp32)
+        w1_scale = empty(experts, parts * i_blocks, h_blocks, dtype=dtypes.fp32)
+        w2_scale = empty(experts, h_blocks, i_blocks, dtype=dtypes.fp32)
     elif q_type in (QuantType.per_Token, QuantType.per_Tensor):
         w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
         w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
@@ -479,6 +493,15 @@ def _caller_inputs(job: dict) -> dict:
     return inputs
 
 
+def _caller_swiglu_limit(job: dict):
+    # Step-5 callers pass the model limit even though its rows live in the
+    # ordinary, untagged MoE table. Keep the tag used by _runtime_reads intact.
+    limit = job.get("swiglu_limit")
+    if limit is None and _name(job["act_type"]) == "SwigluStep":
+        return job["step_limit"]
+    return limit
+
+
 def _replay(job: dict) -> None:
     from aiter import ActivationType, QuantType
 
@@ -504,14 +527,14 @@ def _replay(job: dict) -> None:
 
     from aiter.fused_moe import _fused_moe_impl
 
-    # Pin the row's activation dtype: the runtime derives it from M and from
-    # opt-in env modes, and every tuned row must stay reachable.
+    # Step's row dtype is a dispatch key, not a caller override of BF16 decode.
+    if _name(job["act_type"]) != "SwigluStep":
+        common["quant_dtype_a"] = _dtype(job["q_dtype_a"])
     _fused_moe_impl(
         **common,
         beta=job["beta"],
         linear_beta=job["linear_beta"],
-        swiglu_limit=job.get("swiglu_limit"),
-        quant_dtype_a=_dtype(job["q_dtype_a"]),
+        swiglu_limit=_caller_swiglu_limit(job),
     )
     if _is_grouped(job):
         # Replay above skips the post-GEMM2 RMSNorm
@@ -574,8 +597,10 @@ def _describe(job: dict) -> str:
         variant.append("num_local_tokens")
     if not job["clamp_shared"]:
         variant.append("clamp_shared=False")
-    if job.get("swiglu_limit") is not None:
-        variant.append(f"swiglu_limit={job['swiglu_limit']:g}")
+    if (limit := _caller_swiglu_limit(job)) is not None:
+        variant.append(f"swiglu_limit={limit:g}")
+    if _name(job["q_type"]) == "per_1x128":
+        variant.append(f"weight_scale_block={job.get('weight_scale_block', 128)}")
     return (
         f"{job['kernel_name']}  token={job['token']} m={job['m']} "
         f"dims=({job['model_dim']},{job['inter_dim']}) E={job['expert']} "
@@ -762,13 +787,16 @@ def run(
     *,
     edges: bool = True,
     check: bool = False,
+    step_limit: float = 7.0,
     prepared: Callable[[], None] | None = None,
 ) -> int:
     """Replay every FlyDSL row of ``csv_paths`` whose arch ``GPU_ARCHS`` names
     (every row when it names none), one process per arch. Returns the number of
     archs whose replay failed. ``prepared`` is called once the C++ modules the
     replays import are built, before the first replay starts."""
-    jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
+    jobs = collect_aot_jobs(
+        csv_paths, functools.partial(parse_csv, edges=edges, step_limit=step_limit)
+    )
     targets = aot_target_archs()
     available = [job_arch(job) for job in jobs]
     # Keep rows whose tuned arch shares a requested target's kernel family,
@@ -839,6 +867,8 @@ def run(
                 command += csv_paths
                 if not edges:
                     command.append("--row-tokens-only")
+                if step_limit != 7.0:
+                    command.extend(("--step-limit", str(step_limit)))
                 if check:
                     command.append("--check")
                 replays.append(subprocess.Popen(command, env=replay_env(arch, share)))
@@ -869,7 +899,15 @@ def main():
         help="compile nothing; fail on any kernel missing from the cache",
     )
     parser.add_argument("--arch", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--step-limit",
+        type=float,
+        default=7.0,
+        help="Caller clamp for untagged SwigluStep rows (default: 7).",
+    )
     args = parser.parse_args()
+    if not math.isfinite(args.step_limit) or args.step_limit <= 0:
+        parser.error("--step-limit must be positive and finite")
 
     csv_paths = [os.path.abspath(p) for p in args.csv]
     for csv_path in csv_paths:
@@ -877,11 +915,17 @@ def main():
             print(f"Error: CSV file not found: {csv_path}")
             sys.exit(1)
     if args.check:
+        from aiter.ops.flydsl.aot_cache import CHECK_ONLY_ENV
+
         os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
+        os.environ[CHECK_ONLY_ENV] = "1"
     edges = not args.row_tokens_only
 
     if args.arch:
-        jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
+        jobs = collect_aot_jobs(
+            csv_paths,
+            functools.partial(parse_csv, edges=edges, step_limit=args.step_limit),
+        )
         # args.arch is the exact requested target; keep family-matching rows
         # and retarget them so they compile for that arch (strict -> 0xeb).
         kept = []
@@ -915,7 +959,9 @@ def main():
 
     total_t0 = time.time()
     with fail_build_on_missing_target_feature():
-        failed_archs = run(csv_paths, edges=edges, check=args.check)
+        failed_archs = run(
+            csv_paths, edges=edges, check=args.check, step_limit=args.step_limit
+        )
     print(f"\n  Total time:   {time.time() - total_t0:.1f}s")
     if failed_archs:
         print("Some replays failed. Check output above for details.")

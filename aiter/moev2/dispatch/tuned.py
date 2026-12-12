@@ -147,8 +147,7 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
             _LAST_READ[(tune_file, dedicated)] = result
         return result
 
-    # Fallback dict: disable act_type so any activation can match.
-    df_fallback = df.copy()
+    df_fallback = df
     if "kernelName1" in df_fallback.columns:
         is_ck2stages = (
             df_fallback["kernelName1"]
@@ -162,7 +161,10 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
             is_mxfp4 = df_fallback[column].map(_is_mxfp4_kname)
             df_fallback = df_fallback.loc[~is_mxfp4]
     if "act_type" in df_fallback.columns:
-        df_fallback["act_type"] = _ACT_TYPE_DISABLED_KEY
+        # A Step row is not a fallback for other activations.
+        df_fallback = df_fallback.loc[
+            df_fallback["act_type"] != "ActivationType.SwigluStep"
+        ].assign(act_type=_ACT_TYPE_DISABLED_KEY)
     dup_mask = df_fallback.duplicated(subset=_INDEX_COLS, keep="first")
     if dup_mask.any():
         logger.warning(
@@ -289,6 +291,8 @@ def lookup_with_tier(problem, tables=None):
     dedicated = problem.extras.get("tuned_table") is not None
     token = problem.shape.m
     primary, fallback = c2s
+    if problem.activation.kind == "swiglustep":
+        fallback = {}
     lookup_keys_ = keys[:7] + (str(problem.activation.activation),) + keys[8:]
     tier = token
     result = primary.get(lookup_keys_, None)

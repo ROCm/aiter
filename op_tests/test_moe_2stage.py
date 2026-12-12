@@ -1137,6 +1137,10 @@ def _iter_csv_cases():
                 e,
             )
             continue
+        # The Step checkpoint layouts and BF16 decode are exercised by
+        # test_flydsl_moe_gfx942.py, not this aligned 1x128 reference.
+        if kwargs["actType"] == aiter.ActivationType.SwigluStep:
+            continue
         if kwargs["actType"] == aiter.ActivationType.Situv2:
             kwargs["beta"] = 4.0 if args.beta is None else float(args.beta)
             kwargs["linear_beta"] = (

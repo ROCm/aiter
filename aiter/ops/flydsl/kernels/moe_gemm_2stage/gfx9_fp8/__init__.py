@@ -51,6 +51,8 @@ def compile_gemm(
     weight_nt=False,
     batch1_splitk_down=False,
     wide_output_offsets=False,
+    *,
+    checkpoint_block=None,
 ):
     if stage == "gateup":
         if down_path != "default" or down_output_padding_bytes != 0 or atomic_output:
@@ -74,6 +76,7 @@ def compile_gemm(
             mul_routed_weight=mul_routed_weight,
             fuse_quant=fuse_quant,
             weight_nt=weight_nt,
+            checkpoint_block=checkpoint_block,
         )
     if batch1_splitk_down and stage != "down":
         raise ValueError("batch1_splitk_down is a Down option")
@@ -103,4 +106,5 @@ def compile_gemm(
         weight_nt=weight_nt,
         batch1_splitk_down=batch1_splitk_down,
         wide_output_offsets=wide_output_offsets,
+        checkpoint_block=checkpoint_block,
     )

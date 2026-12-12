@@ -93,7 +93,7 @@ _A16WMIX_MOE = (
     "kernels/layout_utils.py",
     "kernels/mxfp4_gemm_common.py",
 )
-_GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8",)
+_GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8", "kernels/act.py")
 _MXSCALE_GEMM = (
     "gemm_a8w8_mxfp8_8wave.py",
     "gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py",

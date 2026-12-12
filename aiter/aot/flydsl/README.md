@@ -51,6 +51,8 @@ need no AOT change.
   runtime compiles into stage 1 (MXFP4 rows keep the shared expert clamped).
   Combinations the runtime rejects (`NotImplementedError`) are reported as
   `[SKIP]`.
+- Step-5 replay covers native 128×128 and refined 64×64 scales at TP4 and TP8.
+  Its default clamp is 7.0; use `--step-limit L` to build or check entries for another caller limit.
 - The default caller of a row must be served. If the runtime refuses it at
   only some of the row's token counts, an M-dependent runtime limit applies
   (e.g. the FlyDSL route-reduce workspace beyond 32-bit addressing, which
