@@ -684,8 +684,11 @@ def moe_sorting(
     output_aux=False,
     output=None,
     unordered=False,
+    impl=None,
 ):
     """Sort ``topk_ids`` into the padded per-expert layout the MoE GEMMs consume.
+
+    ``impl``: called in place of this module's ``_moe_sorting_impl`` (None: that one).
 
     ``unordered=True`` (with ``accumulate=False``, no EP mask, E == 128, M <= 512, gfx950) lets the sort use the
     one-workgroup kernel; the order of the pairs inside an expert is then unspecified and may vary from run to
@@ -745,7 +748,7 @@ def moe_sorting(
             num_local_tokens,
         )
     try:
-        return _moe_sorting_impl(
+        return (_moe_sorting_impl if impl is None else impl)(
             topk_ids,
             topk_weights,
             num_experts,
