@@ -451,6 +451,7 @@ def get_2stage_cfgs(
                 f"\n{token},{model_dim},{inter_dim},{expert},{topk},{activation},{dtype},{q_dtype_a},{q_dtype_ws},{q_type},{int(use_g1u1)},{int(doweight_stage1)}"
             )
         logger.info("\033[34m Start tuning fmoe")
+        # By path, not with -m: -m puts the caller's cwd first on sys.path.
         # No shell: the command has no shell features, and the list form keeps
         # the required security scan's B605 (start_process_with_a_shell) gate
         # green for every PR that touches this file.
