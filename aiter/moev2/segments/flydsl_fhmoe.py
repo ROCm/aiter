@@ -33,6 +33,7 @@ from .mxfp4 import (
     FlydslGemm1,
     FlydslGemm1Quant,
     FlydslGemm2,
+    _flydsl_stage2_settings,
     a4w4_caps,
     a8w4_caps,
     mxfp8_caps,
@@ -302,6 +303,9 @@ def _flydsl_fhmoe_stage2_wrapper(
     shared_w2=None,
     shared_w2_scale=None,
     shared_expert_id: int = -1,
+    force_reduce=None,
+    stage2_fp8=None,
+    requires_reduce=None,
     **_kwargs,
 ):
     from aiter.ops.flydsl import moe_kernels
@@ -343,6 +347,9 @@ def _flydsl_fhmoe_stage2_wrapper(
         expert_mask=expert_mask,
         topk_ids=topk_ids,
         shared_expert_id=shared_expert_id,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
 
 
@@ -608,3 +615,8 @@ class FlydslFhmoeGemm2(FlydslGemm2):
             "shared_w2_scale": c["shared_w2_scale"],
             "shared_expert_id": c["shared_expert_id"],
         }
+
+    def stage2_args(self, run, params):
+        # Only the settings: legacy passes the FHMoE stage 2 none of the call
+        # arguments `_flydsl_stage2_args` adds for the plain FlyDSL one.
+        return _flydsl_stage2_settings(run.facts)
