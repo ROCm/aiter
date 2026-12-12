@@ -1,0 +1,374 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Single-dispatch FlyDSL implementation of the Muse Spark norm/gate/norm path."""
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import scf
+from flydsl.expr import math as fmath
+
+from .dpp_utils import update_dpp_i32
+from .tensor_shim import buf_copy_store, ptr_buf_tensor
+
+_WAVE_SIZE = 32
+_VECTOR_WIDTH = 4
+_TDM_BLOCK_SIZE = 128
+_TDM_SMALL_BLOCK_SIZE = 512
+_VMEM_BLOCK_SIZE = 256
+_VMEM_BLOCK_SIZE_GFX950 = 512
+_VMEM_ROWS_PER_BLOCK_GFX950 = 2
+_VMEM_WAVES_PER_ROW_GFX950 = 4
+_VMEM_WAVE_SIZE_GFX950 = 64
+_GFX950_BUFFER_NONTEMPORAL = 2
+
+
+def _dpp_f32(value, old, ctrl, row_mask=0xF):
+    return fx.Int32(
+        update_dpp_i32(
+            old.bitcast(fx.Int32),
+            value.bitcast(fx.Int32),
+            ctrl,
+            row_mask,
+            0xF,
+            True,
+        )
+    ).bitcast(fx.Float32)
+
+
+def _gfx950_row_sum(value, scratch, tid):
+    # Lane 63 holds the wave sum after the intra-row shifts and row broadcasts.
+    zero = fx.Float32(0.0)
+    for shift in (8, 4, 2, 1):
+        value = value + _dpp_f32(value, zero, 0x110 + shift)
+    value = value + _dpp_f32(value, value, 0x142, row_mask=0xA)
+    value = value + _dpp_f32(value, zero, 0x143)
+
+    waves = _VMEM_WAVES_PER_ROW_GFX950
+    row_wave = fx.thread_idx.x // (_VMEM_WAVE_SIZE_GFX950 * waves) * waves
+    wave = tid // _VMEM_WAVE_SIZE_GFX950
+    lane = tid % _VMEM_WAVE_SIZE_GFX950
+    # FlyDSL 0.5.5 has no predicated typed store in this helper. Keep the
+    # lane-leader write conditional while every wave reaches the barrier.
+    leader = scf.IfOp(fx.as_ir_value(lane == _VMEM_WAVE_SIZE_GFX950 - 1), [])
+    with ir.InsertionPoint(leader.then_block):
+        fx.ptr_store(value.ir_value(), scratch + row_wave + wave)
+        scf.YieldOp([])
+    fx.barrier()
+    sums = fx.ptr_load(scratch + row_wave, fx.Vector.make_type(waves, fx.Float32))
+    return sums.reduce(fx.ReductionOp.ADD)
+
+
+def _load_vector(ptr, dtype, streaming):
+    if fx.const_expr(streaming):
+        return fx.generic_load(ptr, count=_VECTOR_WIDTH, nontemporal=True)
+    return fx.ptr_load(ptr, fx.Vector.make_type(_VECTOR_WIDTH, dtype))
+
+
+def _store_vector(ptr, value, streaming):
+    if fx.const_expr(streaming):
+        fx.generic_store(ptr, value, nontemporal=True)
+    else:
+        fx.ptr_store(value.ir_value(), ptr)
+
+
+def _fuse_row(
+    stream,
+    branch,
+    alpha,
+    beta,
+    pre_weight,
+    post_weight,
+    residual,
+    normalized,
+    allocator,
+    hidden,
+    block_size,
+    post_eps,
+    pre_eps,
+    weighted_post,
+    streaming,
+    gfx950_tiled=False,
+):
+    tid = fx.thread_idx.x
+    if fx.const_expr(gfx950_tiled):
+        n_waves = _VMEM_ROWS_PER_BLOCK_GFX950 * _VMEM_WAVES_PER_ROW_GFX950
+
+        @fx.struct
+        class WaveSums:
+            post: fx.Array[fx.Float32, n_waves, 16]
+            pre: fx.Array[fx.Float32, n_waves, 16]
+
+        scratch = allocator.allocate(WaveSums).peek()
+        tid %= block_size
+        residual_buf = ptr_buf_tensor(
+            residual, fx.Float32, n=hidden // _VECTOR_WIDTH, unit_elems=_VECTOR_WIDTH
+        )
+        normalized_buf = ptr_buf_tensor(
+            normalized, fx.BFloat16, n=hidden // _VECTOR_WIDTH, unit_elems=_VECTOR_WIDTH
+        )
+        stream_values = []
+    else:
+        reducer = fx.coop.BlockReduce[fx.Float32, block_size]
+        post_scratch = allocator.allocate(reducer.SharedStorage).peek()
+        pre_scratch = allocator.allocate(reducer.SharedStorage).peek()
+    vectors_per_thread = hidden // (block_size * _VECTOR_WIDTH)
+    branch_values = []
+    branch_square = fx.Float32(0.0)
+
+    for chunk in range(vectors_per_thread):
+        col = (tid + chunk * block_size) * _VECTOR_WIDTH
+        y = _load_vector(branch + col, fx.BFloat16, streaming).to(fx.Float32)
+        if fx.const_expr(weighted_post):
+            weight = _load_vector(post_weight + col, fx.BFloat16, False)
+            y = (y * weight.to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+        branch_values.append(y)
+        if fx.const_expr(gfx950_tiled):
+            stream_values.append(_load_vector(stream + col, fx.Float32, streaming))
+        branch_square = branch_square + (y * y).reduce(fx.ReductionOp.ADD)
+
+    if fx.const_expr(gfx950_tiled):
+        post_sum = _gfx950_row_sum(branch_square, scratch.post.ptr, tid)
+    else:
+        post_sum = reducer(branch_square, fx.ReductionOp.ADD, storage=post_scratch)
+    post_inv = fmath.rsqrt(post_sum * (1.0 / hidden) + post_eps)
+    residual_values = []
+    residual_square = fx.Float32(0.0)
+
+    for chunk in range(vectors_per_thread):
+        col = (tid + chunk * block_size) * _VECTOR_WIDTH
+        if fx.const_expr(gfx950_tiled):
+            x = stream_values[chunk]
+        else:
+            x = _load_vector(stream + col, fx.Float32, streaming)
+        a = _load_vector(alpha + col, fx.Float32, False)
+        b = _load_vector(beta + col, fx.Float32, False)
+        y = (branch_values[chunk] * post_inv).to(fx.BFloat16).to(fx.Float32)
+        mixed = a * x + b * y
+        residual_values.append(mixed)
+        residual_square = residual_square + (mixed * mixed).reduce(fx.ReductionOp.ADD)
+        if fx.const_expr(gfx950_tiled):
+            buf_copy_store(
+                residual_buf,
+                col // _VECTOR_WIDTH,
+                mixed,
+                fx.Float32,
+                _VECTOR_WIDTH,
+                cache_modifier=_GFX950_BUFFER_NONTEMPORAL,
+            )
+        else:
+            _store_vector(residual + col, mixed, streaming)
+
+    if fx.const_expr(gfx950_tiled):
+        pre_sum = _gfx950_row_sum(residual_square, scratch.pre.ptr, tid)
+    else:
+        pre_sum = reducer(residual_square, fx.ReductionOp.ADD, storage=pre_scratch)
+    pre_inv = fmath.rsqrt(pre_sum * (1.0 / hidden) + pre_eps)
+    for chunk in range(vectors_per_thread):
+        col = (tid + chunk * block_size) * _VECTOR_WIDTH
+        weight = _load_vector(pre_weight + col, fx.BFloat16, False).to(fx.Float32)
+        output = (residual_values[chunk] * pre_inv * weight).to(fx.BFloat16)
+        if fx.const_expr(gfx950_tiled):
+            buf_copy_store(
+                normalized_buf, col // _VECTOR_WIDTH, output, fx.BFloat16, _VECTOR_WIDTH
+            )
+        else:
+            _store_vector(normalized + col, output, streaming)
+
+
+@flyc.kernel
+def _muse_norm_gate_vmem(
+    stream: fx.Pointer,
+    branch: fx.Pointer,
+    alpha: fx.Pointer,
+    beta: fx.Pointer,
+    pre_weight: fx.Pointer,
+    post_weight: fx.Pointer,
+    residual: fx.Pointer,
+    normalized: fx.Pointer,
+    hidden: fx.Constexpr[int],
+    block_size: fx.Constexpr[int],
+    post_eps: fx.Constexpr[float],
+    pre_eps: fx.Constexpr[float],
+    weighted_post: fx.Constexpr[bool],
+    streaming: fx.Constexpr[bool],
+    gfx950_tiled: fx.Constexpr[bool],
+):
+    row = fx.block_idx.x
+    if fx.const_expr(gfx950_tiled):
+        row = row * _VMEM_ROWS_PER_BLOCK_GFX950 + fx.thread_idx.x // block_size
+    offset = fx.Int64(row) * hidden
+    _fuse_row(
+        stream + offset,
+        branch + offset,
+        alpha,
+        beta,
+        pre_weight,
+        post_weight,
+        residual + offset,
+        normalized + offset,
+        fx.SharedAllocator(),
+        hidden,
+        block_size,
+        post_eps,
+        pre_eps,
+        weighted_post,
+        streaming,
+        gfx950_tiled,
+    )
+
+
+def _tdm_move_row(tensor, shared, row, hidden, waves, store):
+    tile = (1, hidden)
+    box = fx.make_layout(tile, (hidden, 1))
+    shared_box = fx.make_view(shared, fx.make_layout((tile, 1), ((hidden, 1), hidden)))
+    transfer = fx.rocdl.TensorStore() if store else fx.rocdl.TensorLoad()
+    atom, coords = fx.rocdl.cdna5.make_tiled_tdm_atom(
+        transfer, tensor, box, tile, num_warps=waves
+    )
+    rows = fx.zipped_divide(coords, tile)[None, (None, 0)]
+    wave = fx.thread_idx.x // _WAVE_SIZE
+    local, global_ = fx.rocdl.cdna5.tdm_partition(
+        atom, wave, fx.make_layout(waves, 1), shared_box, rows
+    )
+    if fx.const_expr(store):
+        fx.copy(atom, local[None, 0], global_[None, row])
+    else:
+        fx.copy(atom, global_[None, row], local[None, 0])
+
+
+@flyc.kernel
+def _muse_norm_gate_tdm(
+    stream: fx.Tensor,
+    branch: fx.Tensor,
+    alpha: fx.Pointer,
+    beta: fx.Pointer,
+    pre_weight: fx.Pointer,
+    post_weight: fx.Pointer,
+    residual: fx.Tensor,
+    normalized: fx.Tensor,
+    hidden: fx.Constexpr[int],
+    block_size: fx.Constexpr[int],
+    post_eps: fx.Constexpr[float],
+    pre_eps: fx.Constexpr[float],
+    weighted_post: fx.Constexpr[bool],
+):
+    @fx.struct
+    class TileStorage:
+        fp32: fx.Array[fx.Float32, hidden, 16]
+        bf16: fx.Array[fx.BFloat16, hidden, 16]
+
+    allocator = fx.SharedAllocator()
+    storage = allocator.allocate(TileStorage).peek()
+    x, y = storage.fp32.ptr, storage.bf16.ptr
+    row = fx.block_idx.x
+    waves = block_size // _WAVE_SIZE
+
+    _tdm_move_row(stream, x, row, hidden, waves, False)
+    _tdm_move_row(branch, y, row, hidden, waves, False)
+    # The TDM box becomes visible to the LDS consumers after tensor completion.
+    fx.rocdl.s_wait_tensorcnt(0)
+    fx.barrier()
+
+    _fuse_row(
+        x,
+        y,
+        alpha,
+        beta,
+        pre_weight,
+        post_weight,
+        x,
+        y,
+        allocator,
+        hidden,
+        block_size,
+        post_eps,
+        pre_eps,
+        weighted_post,
+        False,
+    )
+    fx.barrier()
+    _tdm_move_row(residual, x, row, hidden, waves, True)
+    _tdm_move_row(normalized, y, row, hidden, waves, True)
+    # Keep the LDS tiles live until both TDM stores have consumed them.
+    fx.rocdl.s_wait_tensorcnt(0)
+
+
+@flyc.jit
+def _launch_vmem(
+    stream: fx.Pointer,
+    branch: fx.Pointer,
+    alpha: fx.Pointer,
+    beta: fx.Pointer,
+    pre_weight: fx.Pointer,
+    post_weight: fx.Pointer,
+    residual: fx.Pointer,
+    normalized: fx.Pointer,
+    n_rows: fx.Int32,
+    hidden: fx.Constexpr[int],
+    block_size: fx.Constexpr[int],
+    post_eps: fx.Constexpr[float],
+    pre_eps: fx.Constexpr[float],
+    weighted_post: fx.Constexpr[bool],
+    streaming: fx.Constexpr[bool],
+    gpu_stream: fx.Stream,
+    gfx950_tiled: fx.Constexpr[bool] = False,
+):
+    rows_per_block = _VMEM_ROWS_PER_BLOCK_GFX950 if gfx950_tiled else 1
+    _muse_norm_gate_vmem(
+        stream,
+        branch,
+        alpha,
+        beta,
+        pre_weight,
+        post_weight,
+        residual,
+        normalized,
+        hidden,
+        block_size,
+        post_eps,
+        pre_eps,
+        weighted_post,
+        streaming,
+        gfx950_tiled,
+    ).launch(
+        grid=(n_rows // rows_per_block, 1, 1),
+        block=(block_size * rows_per_block, 1, 1),
+        stream=gpu_stream,
+    )
+
+
+@flyc.jit
+def _launch_tdm(
+    stream: fx.Tensor,
+    branch: fx.Tensor,
+    alpha: fx.Pointer,
+    beta: fx.Pointer,
+    pre_weight: fx.Pointer,
+    post_weight: fx.Pointer,
+    residual: fx.Tensor,
+    normalized: fx.Tensor,
+    n_rows: fx.Int32,
+    hidden: fx.Constexpr[int],
+    block_size: fx.Constexpr[int],
+    post_eps: fx.Constexpr[float],
+    pre_eps: fx.Constexpr[float],
+    weighted_post: fx.Constexpr[bool],
+    gpu_stream: fx.Stream,
+):
+    _muse_norm_gate_tdm(
+        stream,
+        branch,
+        alpha,
+        beta,
+        pre_weight,
+        post_weight,
+        residual,
+        normalized,
+        hidden,
+        block_size,
+        post_eps,
+        pre_eps,
+        weighted_post,
+    ).launch(grid=(n_rows, 1, 1), block=(block_size, 1, 1), stream=gpu_stream)
