@@ -2148,9 +2148,9 @@ def mha_v4_packed(
             )
         elif kv_splits > max(k.shape[1] // kv_tile, 1):
             raise ValueError(
-                f"kv_splits={kv_splits} must leave every slice of the longest key walk at "
-                f"least one {kv_tile}-key tile: at most {max(k.shape[1] // kv_tile, 1)} for "
-                f"key length {k.shape[1]}"
+                f"kv_splits={kv_splits} must leave every slice of K's key length at least "
+                f"one {kv_tile}-key tile: at most {max(k.shape[1] // kv_tile, 1)} for key "
+                f"length {k.shape[1]}"
             )
         else:
             slices = kv_splits
@@ -3345,7 +3345,8 @@ def mha_v4(
     A query before the first key sees nothing: its output is 0 and its LSE -inf. For MXFP4,
     MXFP6 and MXFP8 operands at head dimension 256 on gfx950, without ``block_mask``.
     ``kv_splits`` here cuts each work-group's key walk into slices inside the one launch, as in
-    THD, and a slice keeps at least one KV tile of the longest walk.
+    THD. A count is at most K's key length over the KV tile, so a slice spans at least one tile
+    of K, though shorter ``seqlens_k`` may leave it fewer keys to walk.
     """
     if cu_seqlens is not None:
         if block_mask is not None or seqlens_k is not None:
