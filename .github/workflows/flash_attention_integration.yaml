@@ -24,7 +24,7 @@ on:
       - '.github/workflows/ci-config.yaml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main]
+    branches: [main, ci/run-ci-gate-test-base]
     paths:
       - 'aiter/ops/triton/_triton_kernels/flash_attn_triton_amd/**'
       - 'aiter/ops/triton/_triton_kernels/attention/dao_ai/**'

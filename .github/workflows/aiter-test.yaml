@@ -6,7 +6,7 @@ on:
   pull_request:
     # labeled: re-run when adding ci:mi300x for MI300X standard tests or ci:multi-gpu for 8-GPU tests
     types: [opened, synchronize, reopened, ready_for_review, labeled]
-    branches: [main]  # Triggers on PRs targeting `main`
+    branches: [main, ci/run-ci-gate-test-base]  # Triggers on PRs targeting `main`
   pull_request_review:
     types: [submitted]
 

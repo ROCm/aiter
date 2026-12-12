@@ -2,7 +2,7 @@ name: Aiter Run CI Approval
 
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers]
-    branches: [main]
+    branches: [main, ci/run-ci-gate-test-base]
     types: [labeled, synchronize]
 
 permissions:

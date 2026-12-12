@@ -24,7 +24,7 @@ on:
   pull_request:
     # Selection skips unrelated changes; the result check is reported for every PR.
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
-    branches: [main]
+    branches: [main, ci/run-ci-gate-test-base]
   pull_request_review:
     types: [submitted]
   workflow_dispatch:
