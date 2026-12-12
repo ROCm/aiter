@@ -105,6 +105,14 @@ def mx_e8m0_scale(amax, EXP_OFFSET: gl.constexpr):
 
 
 @gluon.jit
+def mx_e8m0_ceil(x):
+    """Biased e8m0 exponent of ceil_pow2(|x|), at most 255 (NaN and inf give 255).
+    This is the RoundUp scale of per_1x32_f4_quant_hip with x = amax / 6."""
+    u = x.to(gl.uint32, bitcast=True)
+    return gl.minimum(((u & 0x7FFFFFFF) + 0x7FFFFF) >> 23, 0xFF)
+
+
+@gluon.jit
 def load_interleaved_cos_sin(
     cos_ptr,
     sin_ptr,
