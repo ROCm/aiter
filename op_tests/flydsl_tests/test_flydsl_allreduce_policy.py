@@ -9,6 +9,7 @@ Run with ``pytest op_tests/flydsl_tests/test_flydsl_allreduce_policy.py``.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -32,7 +33,6 @@ from aiter.ops.flydsl import allreduce_policy as P
 from aiter.ops.flydsl import comm_collectives_host_shared as H
 from aiter.ops.flydsl.allreduce_policy import (
     RING_SUPER_TILES,
-    SUPER_TILES,
     SUPPORTED_ATOMS,
     SUPPORTED_BLOCKS,
     SUPPORTED_SPLITS,
@@ -65,6 +65,7 @@ CELLS = [
 ONESHOT = AllReduceAlgorithm.OneShot
 MESH = AllReduceAlgorithm.TwoShotMesh
 RING = AllReduceAlgorithm.TwoShotRing
+HIER = AllReduceAlgorithm.TwoShotHierarchical
 
 
 def _row(link, ws, arch):
@@ -176,7 +177,13 @@ def test_ladders_match_the_windows(alg):
     windowed = sorted(
         (arch, link, ws)
         for link, ws, arch in CELLS
-        if _row(link, ws, arch).window(alg, quantized=True) is not None
+        if any(
+            row.window(alg, quantized=True) is not None
+            for row in (
+                _row(link, ws, arch),
+                _row(link, ws, arch).with_topology(hierarchical=True),
+            )
+        )
     )
     assert sorted(P.LADDERS[alg]) == windowed
 
@@ -191,18 +198,30 @@ def test_ladders_are_well_formed(cell):
     """
     link, ws, arch = cell
     kw = {"world_size": ws, "link": link, "arch": arch}
-    two_shot = [("mesh", mesh_st_ladder(**kw), SUPER_TILES)]
+    # The mesh's legal super-tiles depend on the rung's handshake.
+    two_shot = [("mesh", mesh_st_ladder(**kw), None)]
     if _row(*cell).window(RING, quantized=True) is not None:
         two_shot.append(("ring", ring_st_ladder(**kw), RING_SUPER_TILES))
+    if _row(*cell).hier is not None:
+        hier = P.hier_st_ladder(**kw)
+        assert all(isinstance(r, P.HierRung) for r in hier)
+        two_shot.append(("hier", hier, P.HIER_SUPER_TILES))
     for name, rungs, valid_st in two_shot:
         assert rungs, name
         assert rungs[0].min_bytes == 0, name
         floors = [r.min_bytes for r in rungs]
         assert floors == sorted(floors), name
         for r in rungs:
-            assert r.super_tile in valid_st, (name, r)
+            legal = P.mesh_super_tiles(r.handshake) if valid_st is None else valid_st
+            assert r.super_tile in legal, (name, r)
             assert r.grid_cap >= 1, (name, r)
             assert r.block in SUPPORTED_BLOCKS, (name, r)
+            # Only a Lamport mesh rung builds with non-default knobs.
+            if r.knobs != P.DEFAULT_MESH_KNOBS:
+                assert name == "mesh" and r.handshake == "lamport", (name, r)
+            assert r.handshake in P.HANDSHAKES, (name, r)
+        # One FlyQuickAllReduce runs one handshake.
+        assert len({r.handshake for r in rungs}) == 1, name
 
     one = oneshot_ladder(**kw)
     assert one and one[0].min_bytes == 0
@@ -344,10 +363,6 @@ def test_window_overrides():
         p = _resolve()
         assert p.window(MESH, quantized=True).max is None
         assert p.window(RING, quantized=True) is None
-    # gfx950/PCIe TP8 has a ring: an unbounded mesh would overlap it.
-    with _env(AITER_FLY_AR_MESH_MAX_BYTES="None", AITER_FLY_AR_RING_MAX_BYTES="0"):
-        p = _resolve(ws=8)
-        assert p.window(MESH, quantized=True).max is None
 
 
 def test_link_variable_backs_up_an_unreadable_probe():
@@ -411,6 +426,50 @@ def test_override_cannot_enable_an_algorithm_without_a_ladder(cell):
     assert warning.call_args.args[1] == "RING"
 
 
+def test_mesh_is_the_fallback_of_a_host_that_does_not_split():
+    """PCIe TP8 runs the mesh up to the ring unless the host splits into two
+    groups, where it runs up to ``hier``. The mesh variables move the mesh
+    window on either kind of host, and a mesh floor at or above ``hier``'s
+    leaves a split host no mesh."""
+    var = "AITER_FLY_AR_MESH_MIN_BYTES"
+    flat = _resolve(ws=8)
+    assert flat.window(MESH, quantized=True) == Window(96 << 10, 256 << 20)
+    assert (
+        flat.with_topology(hierarchical=False).select(1 << 20, quantized=True) == MESH
+    )
+    split = flat.with_topology(hierarchical=True)
+    assert split.window(MESH, quantized=True) == Window(96 << 10, 28 << 20)
+    assert split.select(27 << 20, quantized=True) == MESH
+    assert split.select(28 << 20, quantized=True) == HIER
+    with _env(**{var: str(256 << 10)}):
+        flat = _resolve(ws=8)
+        assert flat.window(MESH, quantized=True) == Window(256 << 10, 256 << 20)
+        split = flat.with_topology(hierarchical=True)
+        assert split.window(MESH, quantized=True) == Window(256 << 10, 28 << 20)
+    with _env(**{var: str(32 << 20)}):
+        split = _resolve(ws=8).with_topology(hierarchical=True)
+        assert split.window(MESH, quantized=True) is None
+
+
+def test_split_host_runs_hier_over_the_ring_window():
+    """On a split PCIe TP8 host ``hier`` takes the quantized payloads from its
+    floor up and the ring does not run, and below it the mesh runs. A bounded
+    ``hier`` hands the rest to the ring."""
+    flat = _resolve(ws=8)
+    split = flat.with_topology(hierarchical=True)
+    assert split.window(HIER, quantized=True) == Window(28 << 20, None)
+    assert split.window(RING, quantized=True) is None
+    assert split.select(1 << 31, quantized=True) == HIER
+    assert flat.with_topology(hierarchical=False).window(RING, quantized=True) == (
+        Window(256 << 20, None)
+    )
+    with _env(AITER_FLY_AR_HIER_MAX_BYTES=str(512 << 20)):
+        split = _resolve(ws=8).with_topology(hierarchical=True)
+        assert split.window(RING, quantized=True) == Window(512 << 20, None)
+        assert split.select(512 << 20, quantized=True) == RING
+        assert split.select(511 << 20, quantized=True) == HIER
+
+
 def test_equal_bounds_disable():
     with _env(
         AITER_FLY_AR_RING_MIN_BYTES=str(1 << 30),
@@ -432,7 +491,7 @@ def test_ignored_overrides():
 def test_overlapping_overrides_raise():
     # Raising the mesh ceiling without moving the ring floor.
     with (
-        _env(AITER_FLY_AR_MESH_MAX_BYTES=str(64 << 20)),
+        _env(AITER_FLY_AR_MESH_MAX_BYTES=str(512 << 20)),
         pytest.raises(ValueError, match="overlaps"),
     ):
         _resolve()
@@ -466,6 +525,49 @@ def test_default_codecs(ws):
     ):
         got_rs, got_ag = P.default_codecs(algorithm, ws)
         assert got_rs in rs_codecs and got_ag in ag_codecs
+
+
+def test_hier_rungs_name_their_local_schedules():
+    """A ``HierRung`` runs the mesh on both local laps unless it names the
+    ring, and its schedules are part of the engine key, so two rungs that
+    differ only there build two engines."""
+    rung = P.HierRung(min_bytes=0, super_tile=8, grid_cap=128, block=512)
+    assert (rung.local_rs, rung.local_ag) == ("mesh", "mesh")
+    assert rung.engine_key == (8, 512, "mesh", "mesh", None, None, None)
+    ring = dataclasses.replace(rung, local_rs="ring", local_ag="ring", x_codec="int5")
+    assert ring.engine_key == (8, 512, "ring", "ring", None, "int5", None)
+    assert P.TwoShotRung(0, 8, 128, 512).engine_key == (8, 512, P.DEFAULT_MESH_KNOBS)
+    # A tuned mesh rung never shares an engine with a default one.
+    on = P.MeshKnobs(stripe="full")
+    tuned = P.TwoShotRung(0, 8, 128, 512, handshake="lamport", knobs=on)
+    assert tuned.engine_key == (8, 512, on)
+    with pytest.raises(ValueError, match="local_rs"):
+        P.HierRung(0, 8, 128, 512, local_rs="tree")
+    with pytest.raises(ValueError, match="local_ag"):
+        P.HierRung(0, 8, 128, 512, local_ag="tree")
+    with pytest.raises(ValueError, match="rs_codec"):
+        P.HierRung(0, 8, 128, 512, rs_codec="int3")
+
+
+def test_hier_lds_follows_the_local_schedules():
+    """A mesh lap stages ``G - 1`` destinations, a ring hop and the exchange
+    one. Block 512, G = 4: two rank-tiles per destination, INT4 576 i32,
+    INT6 832 i32."""
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_hier import (
+        hier_fanout_quads,
+        hier_lds_bytes,
+    )
+
+    assert hier_lds_bytes(512, 4, "int4", "int6", "int4") == 4 * 3 * 2 * 576
+    assert hier_lds_bytes(512, 4, "int6", "int6", "int4", "ring", "ring") == (
+        4 * 2 * 832
+    )
+    assert hier_lds_bytes(512, 4, "int6", "int6", "int4", "ring", "mesh") == (
+        4 * 3 * 2 * 576
+    )
+    # Only a mesh lap needs a quad per (destination, sector) of a stripe.
+    assert hier_fanout_quads(512, 4, ()) == (128, 0)
+    assert hier_fanout_quads(512, 4, ("int4",)) == (128, 3 * 8)
 
 
 def test_default_inbox_memory():
@@ -664,6 +766,20 @@ def _widths(link, ws, arch):
 
 
 @pytest.mark.parametrize("cell", CELLS)
+def test_fused_rungs_sharing_an_engine_state_the_cap_that_runs(cell):
+    """Rungs with one engine key share one engine, built at the first such
+    rung's ``grid_cap``; a later rung must state that cap, not another."""
+    link, ws, arch = cell
+    for ladder in (fused_mesh_st_ladder, fused_ring_st_ladder):
+        for hidden in _widths(link, ws, arch):
+            caps = {}
+            for rung in ladder(world_size=ws, link=link, arch=arch, hidden=hidden):
+                key = (rung.super_tile, rung.low_latency, rung.knobs)
+                first = caps.setdefault(key, rung.grid_cap)
+                assert rung.grid_cap == first, (ladder.__name__, hidden, rung)
+
+
+@pytest.mark.parametrize("cell", CELLS)
 def test_fused_disabled_ring_is_reachable_by_env_override(cell):
     """A fused family whose default window is empty keeps its ladder because
     the window variables can enable it: the ring is off by default on xGMI and
@@ -722,15 +838,21 @@ def test_fused_ladders_are_well_formed(cell):
     for hidden in _widths(*cell):
         kw = {"world_size": ws, "link": link, "arch": arch, "hidden": hidden}
         for name, rungs, valid_st in (
-            ("mesh", fused_mesh_st_ladder(**kw), SUPER_TILES),
+            ("mesh", fused_mesh_st_ladder(**kw), None),
             ("ring", fused_ring_st_ladder(**kw), RING_SUPER_TILES),
         ):
             assert rungs and rungs[0].min_bytes == 0, (name, hidden)
             floors = [r.min_bytes for r in rungs]
             assert floors == sorted(floors), (name, hidden)
             for r in rungs:
-                assert r.super_tile in valid_st, (name, hidden, r)
+                legal = (
+                    P.mesh_super_tiles(r.handshake) if valid_st is None else valid_st
+                )
+                assert r.super_tile in legal, (name, hidden, r)
                 assert r.grid_cap >= 1, (name, hidden, r)
+                assert r.handshake in P.HANDSHAKES, (name, hidden, r)
+            # One engine set per width runs one handshake.
+            assert len({r.handshake for r in rungs}) == 1, (name, hidden)
 
         one = fused_oneshot_ladder(**kw)
         assert one and one[0].min_bytes == 0, hidden
@@ -956,6 +1078,7 @@ _MESH = ("mesh", "default")
         (_set(("ring", "default", "rungs", 0, "block"), 256), "unknown"),
         (_set(("ring", "default", "rungs", 0, "grid_cap"), _DROP), "missing"),
         (_set(("ring", "default", "rungs", 0, "grid_cap"), 0), "grid_cap"),
+        (_set(("ring", "default", "rungs", 0, "handshake"), "ll"), "handshake"),
         (_set(("oneshot", "hidden", "7168", "rungs", 0, "split"), 3), "split"),
         (_set((*_D1, "atoms"), 3), "atoms"),
         (_set((*_D1, "fanout"), "ring"), "fanout"),
@@ -976,6 +1099,21 @@ def test_fused_ladder_file_rejects(tmp_path, edit, match):
     doc = _ladder_doc()
     edit(doc["platforms"][0])
     with pytest.raises(ValueError, match=match):
+        P.load_fused_ladders(_write_ladders(tmp_path, doc))
+
+
+def test_fused_ladder_file_rejects_a_mixed_handshake_ladder(tmp_path):
+    """One engine set serves a width's ladder, so its rungs name one handshake;
+    the loader says so up front, not at the first launch."""
+    doc = _ladder_doc()
+    plat = doc["platforms"][0]
+    for edit in (
+        _set((*_MESH, "rungs", 0, "super_tile"), 1),
+        _set((*_MESH, "rungs", 1, "super_tile"), 1),
+        _set((*_MESH, "rungs", 1, "handshake"), "lamport"),
+    ):
+        edit(plat)
+    with pytest.raises(ValueError, match="one handshake"):
         P.load_fused_ladders(_write_ladders(tmp_path, doc))
 
 
@@ -1307,6 +1445,719 @@ def test_old_ipc_module_name_still_imports():
     from aiter.ops.flydsl.quick_allreduce_int4_ipc import UncachedIpcHeap as Old
 
     assert Old is UncachedIpcHeap
+
+
+# --- Lamport mesh tuning knobs ------------------------------------------------
+
+# One non-default spelling per knob value, then two combinations.
+_KNOB_TEXTS = (
+    "stripe=full",
+    "fanout=sector",
+    "fanout=peer",
+    "poll_sleep=1",
+    "poll_sleep=2",
+    "recv_order=per_source",
+    "lds_bufs=2",
+    "prio=1",
+    "prio=2",
+    "stripe=full;lds_bufs=2",
+    "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;lds_bufs=2;prio=2",
+)
+
+
+def test_mesh_knobs_round_trip_through_their_string_and_tag():
+    """``str`` and ``parse`` are inverses, the string form is canonical (field
+    order), and every setting has its own symbol-name tag; the defaults have
+    the empty string and tag, so a default rung keeps its symbol name."""
+    k = P.DEFAULT_MESH_KNOBS
+    assert k == P.MeshKnobs() and k.is_default()
+    assert k.tag() == "" and str(k) == ""
+    assert P.MeshKnobs.parse("") == k and P.MeshKnobs.parse(None) == k
+
+    tags = set()
+    for text in _KNOB_TEXTS:
+        k = P.MeshKnobs.parse(text)
+        assert not k.is_default() and str(k) == text, text
+        assert P.MeshKnobs.parse(str(k)) == k and P.MeshKnobs.parse(k) is k, text
+        assert k.tag().startswith("_k"), text
+        tags.add(k.tag())
+    assert len(tags) == len(_KNOB_TEXTS)
+    # Any order parses; the string and the tag come out in field order.
+    k = P.MeshKnobs.parse("lds_bufs=2;stripe=full")
+    assert (str(k), k.tag()) == ("stripe=full;lds_bufs=2", "_kstripefull_klds2")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "nosuch=1",
+        "stripe=wide",
+        "fanout=atom",
+        "poll_sleep=3",
+        "poll_sleep=x",
+        "recv_order=random",
+        "lds_bufs=3",
+        "prio=-1",
+        "stripe",
+        "stripe=full;stripe=cap8",
+        # Constructor arguments: a bool is not an int here.
+        {"lds_bufs": True},
+        {"prio": 7},
+        {"stripe": "x"},
+    ],
+)
+def test_mesh_knobs_reject_unknown_keys_and_values(bad):
+    with pytest.raises(ValueError):
+        if isinstance(bad, dict):
+            P.MeshKnobs(**bad)
+        else:
+            P.MeshKnobs.parse(bad)
+
+
+def test_lamport_super_tiles_2_and_4_flag_does_not():
+    assert P.mesh_super_tiles("lamport") == (1, 2, 4, 8)
+    assert P.mesh_super_tiles("flag") == P.SUPER_TILES == (1, 8)
+    assert set(P.RING_SUPER_TILES) >= {1, 8}
+    kernel = pytest.importorskip("aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh")
+    # The kernel's own build check is handshake-aware too.
+    for st in (2, 4):
+        with pytest.raises(ValueError, match="super_tile"):
+            kernel.make_quick_allreduce_mesh_kernel(
+                world_size=8,
+                super_tile=st,
+                grid=8,
+                inbox_memory="uncached",
+                codec="int4",
+                block=256,
+                rank=0,
+                handshake="flag",
+            )
+
+
+def test_mesh_lds_bytes_counts_the_buffers():
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh import mesh_lds_bytes
+
+    one = mesh_lds_bytes(256, 8, "int4")
+    assert mesh_lds_bytes(256, 8, "int4", lds_bufs=2) == 2 * one
+    assert mesh_lds_bytes(256, 8, "int4", 16, 2) == 2 * one + 64
+
+
+# --- Knob and handshake rules of the rungs and of the fused ladder file -------
+
+_TUNED = P.MeshKnobs(stripe="full", fanout="peer")
+
+
+def _shipped_fused_doc():
+    with open(P.fused_ladders_path()) as f:
+        return json.load(f)
+
+
+def _fused_rung(doc, schedule):
+    """``(platform, first default rung)`` of *schedule* on the first platform
+    of the fused ladder document whose mesh ships on the Lamport handshake."""
+    for plat in doc["platforms"]:
+        if plat["mesh"]["default"]["rungs"][0].get("handshake") == "lamport":
+            return plat, plat[schedule]["default"]["rungs"][0]
+    raise AssertionError("no Lamport mesh rung in the shipped file")
+
+
+@pytest.mark.parametrize(
+    "rung",
+    [
+        # Defaults are legal on either handshake.
+        P.TwoShotRung(0, 8, 64, 256, handshake="flag"),
+        P.TwoShotRung(0, 8, 64, 256, handshake="lamport"),
+        P.TwoShotRung(0, 1, 64, 256, handshake="lamport", knobs=_TUNED),
+        P.TwoShotRung(0, 8, 64, 256, handshake="lamport", knobs=_TUNED),
+        P.FusedTwoShotRung(0, 1, 8, handshake="lamport", knobs=_TUNED),
+        # Low latency composes with the knobs.
+        P.FusedTwoShotRung(
+            0, 1, 8, low_latency=True, handshake="lamport", knobs=_TUNED
+        ),
+    ],
+    ids=str,
+)
+def test_tuned_rungs_need_the_lamport_handshake(rung):
+    """Any non-default mesh knob needs the Lamport handshake, on a plain and
+    on a fused rung; ``dataclasses.replace`` re-validates, as the host does
+    when a caller pins the handshake."""
+    if rung.knobs.is_default():
+        assert dataclasses.replace(rung, handshake="flag").handshake == "flag"
+    else:
+        with pytest.raises(ValueError, match="lamport"):
+            dataclasses.replace(rung, handshake="flag")
+
+
+def test_fused_ladder_file_takes_lamport_knobs_and_super_tiles(tmp_path):
+    """A Lamport mesh rung of the ladder file takes a ``"knobs"`` string and
+    the super-tiles 2 and 4, and the shipped file uses knobs only there."""
+    doc = _shipped_fused_doc()
+    plat, rung = _fused_rung(doc, "mesh")
+    rung.update(knobs=str(_TUNED), super_tile=2)
+    got = P.load_fused_ladders(_write_ladders(tmp_path, doc))
+    cell = (plat["arch"], plat["link"], plat["world_size"], None)
+    assert (got.mesh[cell][0].knobs, got.mesh[cell][0].super_tile) == (_TUNED, 2)
+
+    shipped = P.load_fused_ladders(P.fused_ladders_path())
+    assert all(r.knobs.is_default() for rungs in shipped.ring.values() for r in rungs)
+    assert all(
+        r.knobs.is_default() or r.handshake == "lamport"
+        for rungs in shipped.mesh.values()
+        for r in rungs
+    )
+
+
+@pytest.mark.parametrize(
+    "schedule, change, match",
+    [
+        ("mesh", {"knobs": "nosuch=1"}, "knobs"),
+        ("mesh", {"knobs": "stripe=wide"}, "knobs"),
+        ("mesh", {"knobs": 7}, "string"),
+        # Knobs and the super-tiles 2 and 4 are Lamport only.
+        ("mesh", {"knobs": "stripe=full", "handshake": "flag"}, "lamport"),
+        ("mesh", {"super_tile": 2, "handshake": "flag"}, "super_tile"),
+        # The ring takes no knobs, Lamport or not.
+        ("ring", {"knobs": "stripe=full", "handshake": "lamport"}, "mesh rung"),
+    ],
+)
+def test_fused_ladder_file_rejects_bad_knobs(tmp_path, schedule, change, match):
+    doc = _shipped_fused_doc()
+    _plat, rung = _fused_rung(doc, schedule)
+    rung.update(change)
+    with pytest.raises(ValueError, match=match):
+        P.load_fused_ladders(_write_ladders(tmp_path, doc))
+
+
+# The hierarchical schedule
+# =========================
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_flat_host_never_selects_hier(cell):
+    """A table row is the policy of a host that does not split: the
+    hierarchical window stays off until ``with_topology`` turns it on."""
+    for row in (_row(*cell), _row(*cell).with_topology(hierarchical=False)):
+        assert row.window(HIER, quantized=True) is None
+        assert HIER not in row.algorithms(quantized=True)
+        for k in range(4, 33):
+            assert row.select(1 << k, quantized=True) != HIER
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_hier_takes_its_window_first_on_a_split_host(cell):
+    """On a split host every payload of the hier window runs hier and the rest
+    runs what the flat host runs, so the mesh window lies inside the hier one."""
+    flat = _row(*cell)
+    split = flat.with_topology(hierarchical=True)
+    hier = flat.hier
+    if hier is None:
+        assert split == dataclasses.replace(flat, hierarchical=False)
+        return
+    assert split.mesh is None or split.mesh.max <= hier.min
+    for k in range(4, 33):
+        n = 1 << k
+        if hier.contains(n):
+            assert split.select(n, quantized=True) == HIER
+        else:
+            assert split.select(n, quantized=True) == flat.select(n, quantized=True)
+
+
+def _weights(n, group_of, near=40, far=72):
+    return [
+        [
+            0 if i == j else (near if group_of(i) == group_of(j) else far)
+            for j in range(n)
+        ]
+        for i in range(n)
+    ]
+
+
+@pytest.mark.parametrize(
+    "weights, want",
+    [
+        # The MI350P host: two sockets of four.
+        (_weights(8, lambda r: r // 4), ((0, 1, 2, 3), (4, 5, 6, 7))),
+        # Interleaved rank order.
+        (_weights(8, lambda r: r % 2), ((0, 2, 4, 6), (1, 3, 5, 7))),
+        # TP4 across the sockets (GPUs 0, 1, 4, 5).
+        (_weights(4, lambda r: r // 2), ((0, 1), (2, 3))),
+        # A uniform xGMI mesh is flat.
+        (_weights(8, lambda r: 0, near=15), ((0, 1, 2, 3, 4, 5, 6, 7),)),
+        # Unequal groups are flat.
+        (_weights(8, lambda r: r < 5), ((0, 1, 2, 3, 4, 5, 6, 7),)),
+        # Singleton groups are flat.
+        (_weights(4, lambda r: r), ((0, 1, 2, 3),)),
+    ],
+)
+def test_socket_groups(weights, want):
+    assert H.socket_groups(weights) == want
+
+
+def test_socket_groups_needs_one_far_weight():
+    """Two different cross-group weights are not a uniform split."""
+    w = _weights(8, lambda r: r // 4)
+    w[0][4] = w[4][0] = 80
+    assert H.socket_groups(w) == (tuple(range(8)),)
+
+
+def test_peer_topology_partner():
+    topo = H.PeerTopology(groups=((0, 2, 4, 6), (1, 3, 5, 7)))
+    assert topo.is_hierarchical
+    assert [topo.partner(r) for r in range(8)] == [1, 0, 3, 2, 5, 4, 7, 6]
+    assert topo.local_index(5) == 2
+    assert not H.PeerTopology(groups=(tuple(range(8)),)).is_hierarchical
+
+
+@pytest.mark.parametrize(
+    "grid, block, cu_count, want",
+    [
+        # One workgroup per CU of 4 waves: one wave per SIMD.
+        (128, 256, 128, 1),
+        # A lone 8-wave workgroup still takes two waves on each SIMD.
+        (64, 512, 128, 2),
+        # The shipped PCIe TP8 hier rung: two b512 workgroups per CU.
+        (256, 512, 128, 4),
+        # Three 2-wave workgroups per CU spread over the 4 SIMDs.
+        (384, 128, 128, 2),
+        # One workgroup past a whole number per CU rounds up.
+        (129, 256, 128, 2),
+    ],
+)
+def test_resident_waves_per_eu(grid, block, cu_count, want):
+    assert H.resident_waves_per_eu(grid=grid, block=block, cu_count=cu_count) == want
+
+
+def test_check_resident_grid_raises_on_a_grid_that_cannot_be_resident():
+    """A persistent grid larger than the compiled kernel's occupancy would
+    hang; the check raises before the first launch instead."""
+    compiled = SimpleNamespace(max_blocks_per_cu=lambda: 2)
+    H.check_resident_grid(object(), compiled, grid=256, cu_count=128, owner="t")
+    with pytest.raises(RuntimeError, match="would hang"):
+        H.check_resident_grid(object(), compiled, grid=257, cu_count=128, owner="t")
+
+
+@pytest.mark.parametrize(
+    "plain_per_cu, hinted_per_cu, want",
+    [
+        # Fits as compiled: no hint, one compile, the code it had.
+        (2, 2, {}),
+        # Does not fit: compiled again under the grid's waves-per-EU floor.
+        (1, 2, {"waves_per_eu": 4}),
+        # Not even the floor fits: raise instead of hanging. This is also what
+        # a hinted compile served by the unhinted binary's cache entry returns.
+        (1, 1, None),
+    ],
+)
+def test_quick_allreduce_loads_a_binary_whose_grid_is_resident(
+    plain_per_cu, hinted_per_cu, want
+):
+    """``FlyQuickAllReduce`` keeps a binary that fits its persistent grid, and
+    recompiles one that does not under the ``waves_per_eu`` floor of the grid
+    (``resident_waves_per_eu``). Each decision is taken on the handle that
+    compile returned."""
+    from flydsl.compiler.kernel_function import CompilationContext
+
+    from aiter.ops.flydsl import quick_allreduce as QA
+
+    def load(launch, *args):
+        hinted = CompilationContext.get_compile_hints().get("waves_per_eu")
+        per_cu = hinted_per_cu if hinted else plain_per_cu
+        return SimpleNamespace(max_blocks_per_cu=lambda: per_cu)
+
+    # The shipped PCIe TP8 hier rung: 256 b512 workgroups on 128 CUs.
+    eng = SimpleNamespace(launch=object(), grid=256, block=512, compile_hints=None)
+    host = SimpleNamespace(_cu_count=128)
+    with mock.patch.object(QA, "load_launcher", side_effect=load) as loads:
+        if want is None:
+            with pytest.raises(RuntimeError, match="would hang"):
+                QA.FlyQuickAllReduce._load_checked(host, eng, ())
+            return
+        assert QA.FlyQuickAllReduce._load_checked(host, eng, ()) == want
+        assert loads.call_count == (1 if not want else 2)
+        # A second load, e.g. a first call inside a HIP graph capture after
+        # ``preload``, reuses the decision: no compile, no module load and no
+        # occupancy query, which capture forbids.
+        assert QA.FlyQuickAllReduce._load_checked(host, eng, ()) == want
+        assert loads.call_count == (1 if not want else 2)
+
+
+class _StubEngine:
+    """The size-bearing part of an ``_StEngine``, without the IPC heap."""
+
+    def __init__(self, *, spec, **_):
+        self.spec, self.grid = spec, spec["grid"]
+        self.buf_bytes = spec["flags_bytes"] + spec["data_bytes"]
+        self.block, self.super_tile = spec["block"], spec["super_tile"]
+        self.lds_bytes = self.tile_bytes = self.tile_fp16 = None
+        self.rank_tile_bytes = self.wire_tile_bytes = None
+
+    def close(self):
+        pass
+
+
+@contextlib.contextmanager
+def _stubbed_ipc(cu_count):
+    """The IPC setup and the device of ``quick_allreduce`` stubbed out, so a
+    host class builds its engines with the real ladders, grid clamps and
+    kernel specs, and so the real inbox sizes."""
+    import torch
+
+    from aiter.ops.flydsl import quick_allreduce as QA
+
+    props = SimpleNamespace(multi_processor_count=cu_count)
+    with contextlib.ExitStack() as stack:
+        for name, stub in (
+            ("_StEngine", _StubEngine),
+            ("_validate_ipc_process_group", lambda *a, **k: None),
+            ("require_arch", lambda **k: "gfx950"),
+            ("_cuda_index", lambda *a, **k: 0),
+            ("_check_inbox_agrees", lambda *a: None),
+        ):
+            stack.enter_context(mock.patch.object(QA, name, stub))
+        stack.enter_context(mock.patch.object(QA.dist, "all_reduce"))
+        stack.enter_context(
+            mock.patch.object(torch.cuda, "get_device_properties", lambda i: props)
+        )
+        stack.enter_context(
+            mock.patch.object(torch.cuda, "device", lambda i: contextlib.nullcontext())
+        )
+        yield
+
+
+def _build_plain_engines(
+    link, world_size, *, cu_count, split, windowed, only=None, **engine_kw
+):
+    """``{algorithm: FlyQuickAllReduce}`` as ``FlyDSLQuickAllReduce`` builds
+    them on gfx950."""
+    from aiter.ops.flydsl import quick_allreduce as QA
+
+    half = world_size // 2
+    groups = (tuple(range(half)), tuple(range(half, world_size)))
+    policy = P.family_policy(
+        arch="gfx950", link=link, world_size=world_size
+    ).with_topology(hierarchical=split)
+    engines = {}
+    with _stubbed_ipc(cu_count):
+        for alg in policy.algorithms(quantized=True):
+            if alg == P.AllReduceAlgorithm.OneShot or only not in (None, alg):
+                continue
+            kw = {}
+            if windowed:
+                kw["payload_range"] = policy.window(
+                    alg, quantized=True
+                ).inclusive_range()
+            if alg == P.AllReduceAlgorithm.TwoShotHierarchical:
+                kw["groups"] = groups
+            engines[alg] = QA.FlyQuickAllReduce(
+                group=None,
+                device=None,
+                rank=0,
+                world_size=world_size,
+                algorithm=alg.value,
+                min_bytes=0,
+                link=link,
+                **kw,
+                **engine_kw,
+            )
+    return policy, engines
+
+
+def test_quick_allreduce_builds_only_the_engines_its_window_selects():
+    """On a split gfx950/PCIe TP8 host ``hier`` starts at 28 MiB, far above a
+    super-tile of tiles, so its ST=1 fallbacks can never run, and the mesh
+    ends there, below its top rung. With the policy window as its
+    ``payload_range`` an engine holds no inbox for either."""
+    Hier, Mesh = (
+        P.AllReduceAlgorithm.TwoShotHierarchical,
+        P.AllReduceAlgorithm.TwoShotMesh,
+    )
+    _, full = _build_plain_engines("pcie", 8, cu_count=128, split=True, windowed=False)
+    policy, cut = _build_plain_engines(
+        "pcie", 8, cu_count=128, split=True, windowed=True
+    )
+
+    assert {key[0] for key in full[Hier]._by_cfg} == {1, 8, 16}
+    assert {key[0] for key in cut[Hier]._by_cfg} == {8, 16}
+    assert len(cut[Mesh]._by_cfg) < len(full[Mesh]._by_cfg)
+    for alg, eng in cut.items():
+        assert set(eng._by_cfg) < set(full[alg]._by_cfg), alg
+        assert eng.inbox_bytes < full[alg].inbox_bytes, alg
+        # Every payload of the window finds its engine, and those are all of
+        # them: nothing is built that the window cannot select.
+        lo, hi = policy.window(alg, quantized=True).inclusive_range()
+        assert eng.cfgs_for(lo, hi) == list(eng._by_cfg), alg
+        # A wider request is cut to the window rather than failing.
+        assert eng.cfgs_for(0, P.MAX_PAYLOAD_BYTES) == list(eng._by_cfg), alg
+        for e in (eng, full[alg]):
+            e._by_cfg = {}
+
+
+@pytest.mark.parametrize(
+    "link,world_size,cu_count",
+    [
+        (link, ws, 256 if link == "xgmi" else 128)
+        for link in ("xgmi", "pcie")
+        for ws in WORLDS
+    ],
+)
+def test_plain_ladders_build_no_engine_the_window_never_selects(
+    link, world_size, cu_count
+):
+    """Without publish batching a rung's super-tile only runs once the tiles
+    outnumber its grid. A rung that no payload of its window gets there still
+    builds the ST>1 engine, and its inbox, for nothing: it must say ST=1."""
+    for split in (False, True) if (link, world_size) == ("pcie", 8) else (False,):
+        policy, engines = _build_plain_engines(
+            link, world_size, cu_count=cu_count, split=split, windowed=True
+        )
+        for alg, eng in engines.items():
+            lo, hi = policy.window(alg, quantized=True).inclusive_range()
+            assert eng.cfgs_for(lo, hi) == list(eng._by_cfg), (alg, split)
+            eng._by_cfg = {}
+
+
+@pytest.mark.parametrize("algorithm", ("mesh", "ring"))
+@pytest.mark.parametrize("world_size", WORLDS)
+@pytest.mark.parametrize("link", ("xgmi", "pcie"))
+def test_fused_ladders_build_no_super_tile_the_window_never_selects(
+    link, world_size, algorithm
+):
+    """The fused counterpart: the fused engine builds every rung of a
+    width's ladder, and a rung's ST>1 engine runs only past its grid. Over
+    the window above the fused floor, every ST>1 engine it builds is one a
+    payload selects."""
+    from aiter.ops.flydsl import quick_allreduce as QA
+
+    with _stubbed_ipc(256 if link == "xgmi" else 128):
+        eng = QA.FlyQuickAllReduceRMSNorm(
+            group=None,
+            device=None,
+            rank=0,
+            world_size=world_size,
+            algorithm=algorithm,
+            link=link,
+            min_bytes=None,
+        )
+        for hidden in (4096, 6144, 7168, 8192):
+            eng._build_hidden(hidden)
+            picked = set(eng.cfgs_for(hidden, eng.min_bytes, P.MAX_PAYLOAD_BYTES))
+            idle = [
+                key[1:]
+                for key in eng._by_cfg
+                if key[0] == hidden and key not in picked and key[1] > 1
+            ]
+            assert not idle, (hidden, idle)
+        eng._by_cfg = {}
+
+
+def test_hier_engine_resolves_its_laps_and_codecs():
+    """A hierarchical engine takes its local schedules and codecs from the
+    caller, else from the rung, else from the defaults: the mesh on both
+    laps, ``HIER_X_CODEC`` on the exchange and, on a local lap, the codec of a
+    TP``G`` schedule like its own (INT6 on a ring reduce-scatter from G=4)."""
+    Hier = P.AllReduceAlgorithm.TwoShotHierarchical
+    x = P.HIER_X_CODEC
+
+    def resolved(**engine_kw):
+        _, engines = _build_plain_engines(
+            "pcie", 8, cu_count=128, split=True, windowed=False, only=Hier, **engine_kw
+        )
+        eng = engines[Hier]
+        eng._by_cfg = {}
+        return (eng.local_rs, eng.local_ag, eng.rs_codec, eng.x_codec, eng.ag_codec)
+
+    # The shipped first rung names its laps and codecs.
+    assert resolved() == ("mesh", "ring", "int4", "int5", "int5")
+    # A plain rung names nothing.
+    plain = {"ladder": (P.TwoShotRung(0, 8, 128, 512),), "handshake": "lamport"}
+    assert resolved(**plain) == ("mesh", "mesh", "int4", x, "int4")
+    ring = {"local_rs": "ring", "local_ag": "ring"}
+    assert resolved(**plain, **ring) == ("ring", "ring", "int6", x, "int4")
+    # A rung's own choices hold until the caller pins something else.
+    rung = P.HierRung(0, 8, 128, 512, local_rs="ring", rs_codec="int5")
+    assert resolved(ladder=(rung,)) == ("ring", "mesh", "int5", x, "int4")
+    assert resolved(
+        ladder=(rung,), local_rs="mesh", rs_codec="fp16", x_codec="fp16"
+    ) == (
+        "mesh",
+        "mesh",
+        "fp16",
+        "fp16",
+        "int4",
+    )
+
+
+def test_pinning_the_flag_handshake_drops_the_mesh_knobs():
+    """The mesh knobs need the Lamport handshake, so an engine that a caller
+    pins to the flag handshake builds its tuned rungs at the default knobs."""
+    Mesh = P.AllReduceAlgorithm.TwoShotMesh
+    build = {"cu_count": 128, "split": False, "windowed": False}
+    _, shipped = _build_plain_engines("pcie", 8, **build)
+    _, pinned = _build_plain_engines("pcie", 8, **build, handshake="flag")
+    assert shipped[Mesh].handshake == "lamport"
+    assert any(not key[2].is_default() for key in shipped[Mesh]._by_cfg)
+    assert pinned[Mesh].handshake == "flag"
+    assert all(key[2].is_default() for key in pinned[Mesh]._by_cfg)
+    for engines in (shipped, pinned):
+        for eng in engines.values():
+            eng._by_cfg = {}
+
+
+@pytest.mark.parametrize("link", ["xgmi", "pcie"])
+@pytest.mark.parametrize("world_size", WORLDS)
+def test_quick_allreduce_window_keeps_every_engine_a_payload_can_select(
+    link, world_size
+):
+    """The window never drops an engine one of its payloads selects: on every
+    gfx950 platform the windowed build holds every key the full build picks
+    over the window, the ST=1 fallbacks of small payloads included."""
+    cu_count = 256 if link == "xgmi" else 128
+    _, full = _build_plain_engines(
+        link, world_size, cu_count=cu_count, split=False, windowed=False
+    )
+    policy, cut = _build_plain_engines(
+        link, world_size, cu_count=cu_count, split=False, windowed=True
+    )
+    for alg, eng in cut.items():
+        lo, hi = policy.window(alg, quantized=True).inclusive_range()
+        assert set(full[alg].cfgs_for(lo, hi)) <= set(eng._by_cfg), alg
+        assert eng.cfgs_for(lo, hi) == full[alg].cfgs_for(lo, hi), alg
+        for e in (eng, full[alg]):
+            e._by_cfg = {}
+
+
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        ("0,1,2,3;4,5,6,7", ((0, 1, 2, 3), (4, 5, 6, 7))),
+        (" 2,3 ; 0,1 ", ((0, 1), (2, 3))),
+    ],
+)
+def test_parse_groups_env(text, want):
+    assert H.parse_groups_env(text, len([r for g in want for r in g])) == want
+
+
+@pytest.mark.parametrize("text", ["0,1;2", "0,1;1,2,3", "a,b;c,d"])
+def test_parse_groups_env_rejects(text):
+    with pytest.raises(ValueError):
+        H.parse_groups_env(text, 4)
+
+
+def test_kfd_link_weights_from_a_fake_tree(tmp_path):
+    """Weights come from ``io_links`` and ``p2p_links`` alike."""
+    for node, links in {
+        2: [("io_links", 0, 20), ("p2p_links", 3, 40), ("p2p_links", 4, 72)],
+        3: [("p2p_links", 2, 40), ("p2p_links", 4, 72)],
+        4: [("io_links", 2, 72), ("p2p_links", 3, 72)],
+    }.items():
+        for k, (sub, to, weight) in enumerate(links):
+            d = tmp_path / str(node) / sub / str(k)
+            d.mkdir(parents=True)
+            (d / "properties").write_text(
+                f"type 2\nnode_from {node}\nnode_to {to}\nweight {weight}\n"
+            )
+    assert H.kfd_link_weights([2, 3, 4], root=tmp_path) == [
+        [0, 40, 72],
+        [40, 0, 72],
+        [72, 72, 0],
+    ]
+    # A pair with no link at all: unknown.
+    assert H.kfd_link_weights([2, 3, 5], root=tmp_path) is None
+
+
+def test_hier_rung_is_lamport_only_and_takes_no_knobs():
+    base = {"min_bytes": 0, "super_tile": 1, "grid_cap": 64, "block": 256}
+    assert P.HierRung(**base).handshake == "lamport"
+    with pytest.raises(ValueError, match="Lamport handshake only"):
+        P.HierRung(**base, handshake="flag")
+    with pytest.raises(ValueError, match="knobs"):
+        P.HierRung(**base, handshake="lamport", knobs=P.MeshKnobs(stripe="full"))
+
+
+def test_lamport_finegrained_inbox_holds_the_late_rearm_buffers():
+    """On a fine-grained inbox the Lamport mesh and ring re-arm a round late,
+    which takes four buffers on the mesh (three uncached) and three on the
+    ring (two uncached); the flag handshake is the same on both."""
+    mesh = pytest.importorskip("aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh")
+    ring = pytest.importorskip("aiter.ops.flydsl.kernels.comm.quick_allreduce_ring")
+
+    def data_bytes(build, memory, **kw):
+        return build(inbox_memory=memory, rank=0, grid=64, **kw)["data_bytes"]
+
+    for build, kw, ratio in (
+        (
+            mesh.make_quick_allreduce_mesh_kernel,
+            {"world_size": 8, "super_tile": 1, "codec": "int4", "block": 256},
+            (4, 3),
+        ),
+        (
+            ring.make_quick_allreduce_ring_kernel,
+            {
+                "world_size": 8,
+                "super_tile": 8,
+                "rs_codec": "int6",
+                "ag_codec": "int4",
+                "block": 256,
+            },
+            (3, 2),
+        ),
+    ):
+        fine = data_bytes(build, "finegrained", handshake="lamport", **kw)
+        uncached = data_bytes(build, "uncached", handshake="lamport", **kw)
+        assert fine * ratio[1] == uncached * ratio[0]
+        assert data_bytes(build, "finegrained", handshake="flag", **kw) == data_bytes(
+            build, "uncached", handshake="flag", **kw
+        )
+
+
+@pytest.mark.parametrize(
+    "text", ("0,1,2;3,4,5,6,7", "0,1,2,3,4,5,6,7", "0,1;2,3;4,5;6,7", "0;1,2,3,4,5,6,7")
+)
+def test_groups_override_the_hier_kernel_cannot_build_on_is_rejected(text):
+    """``parse_groups_env`` accepts any partition of the ranks; the backend runs
+    ``check_groups`` on the probed groups and falls back to the flat schedules
+    when it raises, instead of failing in the engine build."""
+    from aiter.ops.flydsl.comm_collectives_host_shared import parse_groups_env
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_hier import check_groups
+
+    groups = parse_groups_env(text, 8)
+    with pytest.raises(ValueError):
+        check_groups(groups, 8)
+    assert check_groups(parse_groups_env("0,1,2,3;4,5,6,7", 8), 8)
+
+
+def test_check_groups_order_is_canonical():
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_hier import check_groups
+
+    a = check_groups(((4, 5, 6, 7), (0, 1, 2, 3)), 8)
+    assert (
+        a
+        == check_groups(((3, 2, 1, 0), (7, 6, 5, 4)), 8)
+        == ((0, 1, 2, 3), (4, 5, 6, 7))
+    )
+
+
+def test_lamport_grid_clamp_never_grows_with_the_codec():
+    """A wider codec keeps more registers live in the Lamport mesh, so the
+    residency estimate may only go down from INT4 to FP16, and it is never
+    above the flag mesh's or below one workgroup per CU."""
+    from aiter.ops.flydsl.comm_collectives_host_shared import clamp_grid_cap
+
+    def cap(handshake, codec="int4"):
+        return clamp_grid_cap(
+            10_000,
+            arch="gfx950",
+            world_size=8,
+            super_tile=1,
+            cu_count=256,
+            handshake=handshake,
+            codec=codec,
+        )
+
+    caps = [cap("lamport", c) for c in ("int4", "int5", "int6", "fp16")]
+    assert caps == sorted(caps, reverse=True)
+    assert cap("flag") >= caps[0] and caps[-1] >= 256
+    assert all(c % 256 == 0 for c in caps)
 
 
 # The pull schedule: exact bf16 Gemma all-reduce + RMSNorm on registered
