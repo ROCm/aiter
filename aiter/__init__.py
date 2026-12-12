@@ -58,9 +58,8 @@ def getLogger():
 
 logger = getLogger()
 AITER_AOT_IMPORT = os.getenv("AITER_AOT_IMPORT", "0") == "1"
-# Triton-only: expose only the Triton ops, skipping the C++/CK/HIP ops and their
-# JIT build. Opt in via the env var, e.g. Triton-backend users with no C++
-# toolchain or CK.
+# Skip the C++/CK/HIP ops and their JIT build. Python GPU backends such as
+# Triton and FlyDSL are still available when their dependencies are installed.
 AITER_TRITON_ONLY = os.getenv("AITER_TRITON_ONLY", "0") == "1"
 
 
@@ -97,7 +96,11 @@ if os.path.isdir(_flydsl_cache) and "FLYDSL_RUNTIME_CACHE_DIR" not in os.environ
     os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = _flydsl_cache
 
 if AITER_TRITON_ONLY:
-    logger.info("Triton ops only: CK and HIP ops (and their JIT build) are skipped.")
+    # The native JIT normally adds this directory for the device helpers.
+    utils_dir = os.path.join(os.path.dirname(__file__), "jit", "utils")
+    if utils_dir not in sys.path:
+        sys.path.append(utils_dir)
+    logger.info("CK and HIP ops (and their JIT build) are skipped.")
 elif AITER_AOT_IMPORT:
     from .jit import core as core
 else:
