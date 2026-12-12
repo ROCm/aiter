@@ -10,11 +10,21 @@ from pathlib import Path
 from typing import Any
 
 SCRIPT = Path(__file__).with_name("aiter_heavy_ci_status.py")
+sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location("aiter_heavy_ci_status", SCRIPT)
 assert SPEC and SPEC.loader
 status = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = status
 SPEC.loader.exec_module(status)
+
+GATE_SCRIPT = Path(__file__).with_name("run_ci_label_gate.py")
+GATE_SPEC = importlib.util.spec_from_file_location(
+    "run_ci_label_gate_selftest", GATE_SCRIPT
+)
+assert GATE_SPEC and GATE_SPEC.loader
+run_ci_gate = importlib.util.module_from_spec(GATE_SPEC)
+sys.modules[GATE_SPEC.name] = run_ci_gate
+GATE_SPEC.loader.exec_module(run_ci_gate)
 
 
 class RequestAPI:
@@ -48,6 +58,37 @@ def pull(head: str = "head0000000", **extra: Any) -> dict[str, Any]:
     return value
 
 
+def run_ci_auth(
+    pr_number: int, actor: str = "bob", head: str = "head0000000"
+) -> dict[str, Any]:
+    return {
+        f"issues/{pr_number}/timeline": [
+            {
+                "id": 1,
+                "event": "head_ref_force_pushed",
+                "commit_id": head,
+                "created_at": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": 2,
+                "event": "labeled",
+                "label": {"name": "run-ci"},
+                "actor": {"login": actor},
+                "created_at": "2026-01-01T00:00:01Z",
+            },
+        ],
+        f"commits/{head}/statuses": [
+            {
+                "id": 3,
+                "context": "ci/aiter-run-ci-approved",
+                "state": "success",
+                "creator": {"login": "aiter-ci[bot]"},
+                "created_at": "2026-01-01T00:00:02Z",
+            }
+        ],
+    }
+
+
 class AiterHeavyCiStatusSelftest(unittest.TestCase):
     def test_success_when_not_required(self) -> None:
         api = RequestAPI(
@@ -60,41 +101,138 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
         self.assertEqual(state, "success")
         self.assertIn("not required", description)
 
-    def test_pending_until_non_author_approval(self) -> None:
+    def test_pending_until_authorized_run_ci_label(self) -> None:
         api = RequestAPI(
             {
                 "pulls/2": pull(),
                 "pulls/2/files": [{"filename": "aiter/ops/matmul.py"}],
-                "pulls/2/reviews": [],
+                "issues/2/timeline": [],
             }
         )
         state, description, _, _ = status.evaluate_status(api, 2)
         self.assertEqual(state, "pending")
-        self.assertIn("approval", description)
+        self.assertIn("run-ci", description)
 
-    def test_self_approval_does_not_authorize(self) -> None:
+    def test_run_ci_label_without_app_approval_does_not_authorize(self) -> None:
         api = RequestAPI(
             {
                 "pulls/3": pull(),
                 "pulls/3/files": [{"filename": "aiter/ops/matmul.py"}],
-                "pulls/3/reviews": [
+                "issues/3/timeline": [
                     {
-                        "commit_id": "head0000000",
-                        "state": "APPROVED",
-                        "user": {"login": "alice"},
+                        "id": 1,
+                        "event": "labeled",
+                        "label": {"name": "run-ci"},
+                        "actor": {"login": "alice"},
+                        "created_at": "2026-01-01T00:00:01Z",
                     }
                 ],
             }
         )
         state, description, _, _ = status.evaluate_status(api, 3)
         self.assertEqual(state, "pending")
-        self.assertIn("approval", description)
+        self.assertIn("missing-run-ci-approval-status", description)
+
+    def test_old_app_approval_does_not_authorize_readded_run_ci_label(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/33": pull(),
+                "pulls/33/files": [{"filename": "aiter/ops/matmul.py"}],
+                "issues/33/timeline": [
+                    {
+                        "id": 1,
+                        "event": "labeled",
+                        "label": {"name": "run-ci"},
+                        "actor": {"login": "bob"},
+                        "created_at": "2026-01-01T00:00:01Z",
+                    }
+                ],
+                "commits/head0000000/statuses": [
+                    {
+                        "id": 2,
+                        "context": "ci/aiter-run-ci-approved",
+                        "state": "success",
+                        "creator": {"login": "aiter-ci[bot]"},
+                        "created_at": "2026-01-01T00:00:00Z",
+                    }
+                ],
+            }
+        )
+        state, description, _, _ = status.evaluate_status(api, 33)
+        self.assertEqual(state, "pending")
+        self.assertIn("run-ci-approval-before-label", description)
+
+    def test_app_approval_from_wrong_creator_does_not_authorize(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/35": pull(),
+                "pulls/35/files": [{"filename": "aiter/ops/matmul.py"}],
+                "issues/35/timeline": [
+                    {
+                        "id": 1,
+                        "event": "labeled",
+                        "label": {"name": "run-ci"},
+                        "actor": {"login": "bob"},
+                        "created_at": "2026-01-01T00:00:01Z",
+                    }
+                ],
+                "commits/head0000000/statuses": [
+                    {
+                        "id": 2,
+                        "context": "ci/aiter-run-ci-approved",
+                        "state": "success",
+                        "creator": {"login": "github-actions[bot]"},
+                        "created_at": "2026-01-01T00:00:02Z",
+                    }
+                ],
+            }
+        )
+        state, description, _, _ = status.evaluate_status(api, 35)
+        self.assertEqual(state, "pending")
+        self.assertIn("run-ci-approval-status-wrong-creator", description)
+
+    def test_persistent_run_ci_label_allows_current_head_approval(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/34": pull(),
+                "pulls/34/files": [{"filename": "aiter/ops/matmul.py"}],
+                "issues/34/timeline": [
+                    {
+                        "id": 1,
+                        "event": "labeled",
+                        "label": {"name": "run-ci"},
+                        "actor": {"login": "bob"},
+                        "created_at": "2026-01-01T00:00:00Z",
+                    },
+                    {
+                        "id": 2,
+                        "event": "head_ref_force_pushed",
+                        "commit_id": "head0000000",
+                        "created_at": "2026-01-01T00:00:01Z",
+                    },
+                ],
+                "commits/head0000000/statuses": [
+                    {
+                        "id": 3,
+                        "context": "ci/aiter-run-ci-approved",
+                        "state": "success",
+                        "creator": {"login": "aiter-ci[bot]"},
+                        "created_at": "2026-01-01T00:00:02Z",
+                    }
+                ],
+                "actions/runs?head_sha=head0000000&per_page=100": {"workflow_runs": []},
+            }
+        )
+        state, description, _, _ = status.evaluate_status(api, 34)
+        self.assertEqual(state, "pending")
+        self.assertEqual(description, "Waiting for Aiter heavy CI run")
 
     def test_pending_while_aiter_test_run_is_active(self) -> None:
         api = RequestAPI(
             {
                 "pulls/4": pull(),
                 "pulls/4/files": [{"filename": "aiter/ops/matmul.py"}],
+                **run_ci_auth(4),
                 "pulls/4/reviews": [
                     {
                         "commit_id": "head0000000",
@@ -127,6 +265,7 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
             {
                 "pulls/6": pull(),
                 "pulls/6/files": [{"filename": "aiter/ops/matmul.py"}],
+                **run_ci_auth(6),
                 "pulls/6/reviews": [
                     {
                         "commit_id": "head0000000",
@@ -176,6 +315,7 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
             {
                 "pulls/7": pull(),
                 "pulls/7/files": [{"filename": "aiter/ops/matmul.py"}],
+                **run_ci_auth(7),
                 "pulls/7/reviews": [
                     {
                         "commit_id": "head0000000",
@@ -238,6 +378,7 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
             {
                 "pulls/8": pull(),
                 "pulls/8/files": [{"filename": "aiter/ops/matmul.py"}],
+                **run_ci_auth(8),
                 "pulls/8/reviews": [
                     {
                         "commit_id": "head0000000",
@@ -278,6 +419,7 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
             {
                 "pulls/9": pull(),
                 "pulls/9/files": [{"filename": "aiter/ops/matmul.py"}],
+                **run_ci_auth(9),
                 "pulls/9/reviews": [
                     {
                         "commit_id": "head0000000",
@@ -328,6 +470,7 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
             {
                 "pulls/10": pull(),
                 "pulls/10/files": [{"filename": "aiter/ops/matmul.py"}],
+                **run_ci_auth(10),
                 "pulls/10/reviews": [
                     {
                         "commit_id": "head0000000",
@@ -389,6 +532,7 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
         base = {
             "pulls/5": pull(),
             "pulls/5/files": [{"filename": "aiter/ops/matmul.py"}],
+            **run_ci_auth(5),
             "pulls/5/reviews": [
                 {
                     "commit_id": "head0000000",
@@ -453,7 +597,7 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
                     {
                         "context": status.CONTEXT,
                         "state": "pending",
-                        "description": "Waiting for non-author approval",
+                        "description": "Waiting for authorized run-ci label",
                         "target_url": "https://example/pr",
                     }
                 ]
@@ -463,7 +607,7 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
             api,
             "head",
             "pending",
-            "Waiting for non-author approval",
+            "Waiting for authorized run-ci label",
             "https://example/pr",
         )
         self.assertEqual(len(api.requests), 1)
@@ -481,6 +625,100 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
             {"WORKFLOW_HEAD_SHA": "abc1230000000000000000000000000000000000"},
         )
         self.assertEqual(number, 42)
+
+
+class RunCiLabelGateSelftest(unittest.TestCase):
+    def api(
+        self,
+        timeline: list[dict[str, Any]] | None = None,
+        statuses: list[dict[str, Any]] | None = None,
+    ) -> RequestAPI:
+        return RequestAPI(
+            {
+                "issues/1/timeline": timeline or [],
+                "commits/head/statuses": statuses or [],
+            }
+        )
+
+    def label_event(self, created_at: str = "2026-01-01T00:00:01Z") -> dict[str, Any]:
+        return {
+            "id": 2,
+            "event": "labeled",
+            "label": {"name": "run-ci"},
+            "actor": {"login": "bob"},
+            "created_at": created_at,
+        }
+
+    def approval_status(
+        self,
+        *,
+        state: str = "success",
+        creator: str = "aiter-ci[bot]",
+        created_at: str = "2026-01-01T00:00:02Z",
+        status_id: int = 1,
+    ) -> dict[str, Any]:
+        return {
+            "id": status_id,
+            "context": "ci/aiter-run-ci-approved",
+            "state": state,
+            "creator": {"login": creator},
+            "created_at": created_at,
+        }
+
+    def test_missing_label_does_not_authorize(self) -> None:
+        result = run_ci_gate.evaluate_run_ci_label(self.api(), 1, "head")
+
+        self.assertFalse(result.authorized)
+        self.assertEqual(result.reason, "missing-run-ci-label")
+
+    def test_wrong_status_creator_does_not_authorize(self) -> None:
+        result = run_ci_gate.evaluate_run_ci_label(
+            self.api(
+                [self.label_event()],
+                [self.approval_status(creator="github-actions[bot]")],
+            ),
+            1,
+            "head",
+        )
+
+        self.assertFalse(result.authorized)
+        self.assertEqual(result.reason, "run-ci-approval-status-wrong-creator")
+
+    def test_non_success_status_does_not_authorize(self) -> None:
+        result = run_ci_gate.evaluate_run_ci_label(
+            self.api([self.label_event()], [self.approval_status(state="failure")]),
+            1,
+            "head",
+        )
+
+        self.assertFalse(result.authorized)
+        self.assertEqual(result.reason, "run-ci-approval-status-not-success")
+
+    def test_status_older_than_label_does_not_authorize(self) -> None:
+        result = run_ci_gate.evaluate_run_ci_label(
+            self.api(
+                [self.label_event("2026-01-01T00:00:02Z")],
+                [self.approval_status(created_at="2026-01-01T00:00:01Z")],
+            ),
+            1,
+            "head",
+        )
+
+        self.assertFalse(result.authorized)
+        self.assertEqual(result.reason, "run-ci-approval-before-label")
+
+    def test_same_second_status_authorizes_without_cross_id_comparison(self) -> None:
+        result = run_ci_gate.evaluate_run_ci_label(
+            self.api(
+                [self.label_event("2026-01-01T00:00:01Z")],
+                [self.approval_status(created_at="2026-01-01T00:00:01Z")],
+            ),
+            1,
+            "head",
+        )
+
+        self.assertTrue(result.authorized)
+        self.assertEqual(result.reason, "authorized-run-ci-label")
 
 
 if __name__ == "__main__":

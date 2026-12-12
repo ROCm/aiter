@@ -20,9 +20,12 @@ on:
       reason:
         description: Gate decision reason.
         value: ${{ jobs.ci-gate.outputs.reason }}
+      gate_decision:
+        description: CI label authorization decision computed by the gate.
+        value: ${{ jobs.ci-gate.outputs.gate_decision }}
       review_decision:
-        description: Current-head review decision computed by the gate.
-        value: ${{ jobs.ci-gate.outputs.review_decision }}
+        description: Deprecated alias for gate_decision.
+        value: ${{ jobs.ci-gate.outputs.gate_decision }}
 
 jobs:
   ci-gate:
@@ -34,13 +37,16 @@ jobs:
     outputs:
       should_run: ${{ steps.gate.outputs.should_run }}
       reason: ${{ steps.gate.outputs.reason }}
-      review_decision: ${{ steps.gate.outputs.review_decision }}
+      gate_decision: ${{ steps.gate.outputs.gate_decision }}
+      review_decision: ${{ steps.gate.outputs.gate_decision }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Checkout trusted gate script
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
         with:
           repository: ${{ github.repository }}
@@ -48,13 +54,16 @@ jobs:
           path: trusted-gate
           sparse-checkout: |
             .github/scripts/check_heavy_ci_gate.sh
+            .github/scripts/run_ci_label_gate.py
           sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Check approval gate
         id: gate
         env:
           CI_GATE_PATHS_IGNORE: ${{ inputs.paths-ignore }}
           CI_GATE_DUPLICATE_JOB_PATTERNS: ${{ inputs.duplicate-job-patterns }}
+          CI_GATE_APPROVAL_CREATOR: aiter-ci[bot]
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
