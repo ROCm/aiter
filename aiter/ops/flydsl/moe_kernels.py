@@ -973,8 +973,14 @@ def compile_flydsl_moe_stage1(
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
+    fp8_scale_rule: str = "nearest",
 ):
-    """Compile stage1 kernel (cached via underlying lru_cache)."""
+    """Compile stage1 kernel (cached via underlying lru_cache).
+
+    ``fp8_scale_rule`` ("nearest" | "ceil448"): e8m0 rule of the mixed kernel's fused
+    fp8 output quant (see ``compile_mixed_moe_gemm1_common``); only passed on when
+    it is not the default, which keeps the existing kernels' cache keys.
+    """
     if activation_bf16 and act != "silu_clamped":
         raise ValueError("activation_bf16 requires silu_clamped")
     if act == "silu_clamped" and not (a_dtype == "bf16" and b_dtype in ("fp4", "int4")):
@@ -1039,6 +1045,11 @@ def compile_flydsl_moe_stage1(
             xcd_swizzle=xcd_swizzle,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
+            **(
+                {"fp8_scale_rule": fp8_scale_rule}
+                if fp8_scale_rule != "nearest"
+                else {}
+            ),
         )
     else:
         raise ValueError(
@@ -1821,6 +1832,7 @@ def _flydsl_moe_stage1_impl(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    fp8_scale_rule: str = "nearest",
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -1860,7 +1872,19 @@ def _flydsl_moe_stage1_impl(
 
     token_num = a.shape[0]
     E = w1.shape[0]
-    inter_dim = w1.shape[1] // 2
+    # Gate-only (relu2, GateMode.GATE_ONLY): W1 is [E, inter_dim, model_dim], no up half.
+    _gate_only = gate_mode == "gate_only"
+    if _gate_only != (act == "relu2"):
+        raise ValueError(
+            "gate_mode='gate_only' is the relu2 stage 1 (and relu2 is gate-only): "
+            f"got gate_mode={gate_mode!r}, act={act!r}"
+        )
+    if _gate_only and not (a_dtype in ("bf16", "fp8") and b_dtype == "fp4"):
+        raise NotImplementedError(
+            "the gate-only relu2 stage 1 runs on the a16w4 (bf16 x mxfp4) and the "
+            f"a8w4 (mxfp8 x mxfp4) kernels only, got a_dtype={a_dtype} b_dtype={b_dtype}"
+        )
+    inter_dim = w1.shape[1] if _gate_only else w1.shape[1] // 2
     model_dim = a.shape[1]
 
     if a_dtype == "fp4":
@@ -1946,6 +1970,7 @@ def _flydsl_moe_stage1_impl(
             fused_shared_w1=fused_shared_w1,
             fused_shared_w1_scale=fused_shared_w1_scale,
             shared_inter_bf16=shared_inter_bf16,
+            gate_only=_gate_only,
             **_a16w4_shared_tile(shared_tile, 1),
         )
         return inter_sorted
@@ -2121,7 +2146,8 @@ def _flydsl_moe_stage1_impl(
     kernel_bias = None if _is_splitk else bias
     # fp4 and fp8 weights both use the MX gemm kernel (bias/out_scale arg builder).
     use_mx_gemm = b_dtype in ("fp4", "fp8")
-    _n_in = inter_dim * 2 if use_mx_gemm else inter_dim
+    # Gate-only W1 has inter_dim rows per expert (no up half).
+    _n_in = (inter_dim if _gate_only else inter_dim * 2) if use_mx_gemm else inter_dim
     _k_in = model_dim
     _swiglu_limit_val = runtime_swiglu_limit(swiglu_limit, act)
     _situ_beta_val = float(situ_beta)
@@ -2204,6 +2230,8 @@ def _flydsl_moe_stage1_impl(
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
+    if fp8_scale_rule != "nearest":
+        compile_kwargs["fp8_scale_rule"] = fp8_scale_rule
     exe = _compile_kernel(**compile_kwargs)
     _run_compiled(exe, args)
 
@@ -2392,10 +2420,14 @@ def flydsl_moe_stage1(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    fp8_scale_rule: str = "nearest",
 ):
     """Fused gate+up GEMM (MOE stage1).
 
-    a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
+    a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled
+    (``gate_mode="gate_only"`` with ``act="relu2"``: (E, inter_dim, model_dim)).
+    ``fp8_scale_rule`` ("nearest" | "ceil448"): e8m0 rule of the fused fp8 output
+    quant of the mixed (fp8/fp4 activation) kernels.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
     For fp4 stage1, `w1`/`w1_scale` must use the same preshuffle layout as
@@ -2456,6 +2488,7 @@ def flydsl_moe_stage1(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        fp8_scale_rule=fp8_scale_rule,
     )
 
 
@@ -2500,6 +2533,8 @@ def _flydsl_moe_stage2_impl(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    k_wave: int = 1,
+    prefetch: int = 0,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
@@ -2510,6 +2545,11 @@ def _flydsl_moe_stage2_impl(
         raise NotImplementedError(
             "the shared expert runs only on the a16w-mix (bf16 activation) "
             f"stage-2 kernels, not a_dtype={a_dtype} b_dtype={b_dtype}"
+        )
+    if (k_wave != 1 or prefetch) and not (a_dtype == "bf16" and b_dtype == "fp4"):
+        raise NotImplementedError(
+            "stage-2 k_wave and prefetch run only on the a16w4 (bf16 x mxfp4) "
+            f"kernel, not a_dtype={a_dtype} b_dtype={b_dtype}"
         )
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         # a16w-mix down-proj (a16w4 mxfp4 / a16wi4 int4 / a16w16 bf16). Default
@@ -2525,7 +2565,18 @@ def _flydsl_moe_stage2_impl(
         model_dim = w2.shape[1]
         inter_dim = inter_states.shape[1]
         assert out is not None, "a16w4 stage2 requires a caller-provided output buffer"
-        M_logical = int(out.shape[0])
+        if return_per_slot:
+            # `out` holds the per-route rows, [token_num, topk, model_dim] or
+            # [token_num * topk, model_dim]; row token * topk + slot.
+            if out.numel() % (int(topk) * model_dim):
+                raise ValueError(
+                    "return_per_slot needs an out of token_num * topk * model_dim "
+                    f"elements, got {tuple(out.shape)} for topk={topk}, "
+                    f"model_dim={model_dim}"
+                )
+            M_logical = out.numel() // (int(topk) * model_dim)
+        else:
+            M_logical = int(out.shape[0])
         max_sorted = int(inter_states.shape[0])
 
         g2_tile_n = tile_n
@@ -2535,18 +2586,28 @@ def _flydsl_moe_stage2_impl(
         if inter_dim % g2_tile_k != 0:
             g2_tile_k = 128 if inter_dim % 128 == 0 else 64
 
-        _sw = (
-            sorted_weights
-            if sorted_weights is not None
-            else torch.empty(
-                sorted_token_ids.shape,
-                dtype=torch.float32,
-                device=inter_states.device,
-            )
-        )
         _epilog = "atomic"
         gemm2_out = out
-        if mode == "reduce" and b_dtype != "bf16":
+        if return_per_slot:
+            # Per-route rows straight from the reduce epilogue (no moe_reduce);
+            # sorted_weights=None leaves them unweighted (the kernel reads no weight).
+            if b_dtype == "bf16":
+                raise NotImplementedError("a16w16 stage 2 has no reduce epilogue")
+            if _shared:
+                raise NotImplementedError("return_per_slot has no shared expert")
+            _epilog = "reduce"
+            _sw = sorted_weights
+        else:
+            _sw = (
+                sorted_weights
+                if sorted_weights is not None
+                else torch.empty(
+                    sorted_token_ids.shape,
+                    dtype=torch.float32,
+                    device=inter_states.device,
+                )
+            )
+        if not return_per_slot and mode == "reduce" and b_dtype != "bf16":
             _epilog = "reduce"
             gemm2_out = torch.empty(
                 (M_logical * int(topk), model_dim),
@@ -2586,9 +2647,11 @@ def _flydsl_moe_stage2_impl(
             shared_inter_bf16=shared_inter_bf16,
             fused_shared_w2=fused_shared_w2,
             fused_shared_w2_scale=fused_shared_w2_scale,
+            k_wave=k_wave,
+            prefetch=prefetch,
             **_a16w4_shared_tile(shared_tile, 2),
         )
-        if _epilog == "reduce":
+        if _epilog == "reduce" and not return_per_slot:
             _run_moe_reduction(
                 gemm2_out,
                 out,
@@ -2851,6 +2914,8 @@ def flydsl_moe_stage2(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    k_wave: int = 1,
+    prefetch: int = 0,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
@@ -2882,6 +2947,9 @@ def flydsl_moe_stage2(
         takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8
         here. A caller whose sort zeroed `out` (or not) by an earlier reading passes
         that reading, so that the mode here agrees with it.
+
+    k_wave, prefetch: a16w4 (bf16 x mxfp4) only; split K across the waves and
+        pipeline the K loop `prefetch` tiles deep (`flydsl_a16w4_gemm2`).
     """
     return _flydsl_moe_stage2_impl(
         inter_states=inter_states,
@@ -2923,6 +2991,8 @@ def flydsl_moe_stage2(
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
         requires_reduce=requires_reduce,
+        k_wave=k_wave,
+        prefetch=prefetch,
     )
 
 

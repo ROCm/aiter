@@ -67,6 +67,7 @@ def _gemm1_body_a16w4(
     rocm_arch="",
     prefetch=1,
     dense=False,
+    gate_only=False,
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W) fused stage1 gemm1 body.
 
@@ -78,9 +79,13 @@ def _gemm1_body_a16w4(
     and the output row are the token (rows 0 .. i32_ntok - 1). ``arg_bq`` is the W1 of
     that expert and ``arg_out`` is its bf16 ``[i32_ntok, inter_dim]`` intermediate. The
     body does not read ``arg_eids``, ``arg_mind`` or ``arg_cumsum``.
+
+    ``gate_only=True`` (``act="relu2"``): W1 is ``[E, inter_dim, K]`` with no up
+    projection; one B stream over ``[0, inter_dim)`` and the epilogue is
+    ``relu(gate)^2``. Half the weight bytes and MFMAs of the gated body.
     """
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
-    N_OUT = 2 * INTER
+    N_OUT = INTER if gate_only else 2 * INTER
     elem_bytes = 2  # bf16
     a_elem_bytes = 2
     KH_TILE_BYTES = TILE_K * a_elem_bytes  # A-LDS bytes per row per K-tile
@@ -213,7 +218,10 @@ def _gemm1_body_a16w4(
         _ni16 = fx.Int32(ni * 16)
         col_blk = by_n + n_tile_base + _ni16
         col_g_list.append(col_blk + lane_mod_16)
-        if const_expr(_guint):
+        if const_expr(gate_only):
+            # Gate-only: W1 rows are [0, inter_dim); no up column to pair with.
+            cols_gate.append(b_loader.col(by_n, n_tile_base, _ni16))
+        elif const_expr(_guint):
             # GUGU (aiter guinterleave, shuffle_weight/shuffle_scale is_guinterleave=True):
             # gate/up rows are interleaved. The weight 16-row block index within an expert
             # is n0*2 (gate) / n0*2+1 (up); the scale packs gate/up into the N_Pack byte of
@@ -247,15 +255,20 @@ def _gemm1_body_a16w4(
         [fx.make_rmem_tensor(acc_layout, fx.Float32) for _ in range(num_acc_n)]
         for _ in range(m_repeat)
     ]
+    # No up accumulators when gate-only (acc_up is only indexed under `not gate_only`).
     acc_up = [
-        [fx.make_rmem_tensor(acc_layout, fx.Float32) for _ in range(num_acc_n)]
+        [
+            fx.make_rmem_tensor(acc_layout, fx.Float32)
+            for _ in range(0 if gate_only else num_acc_n)
+        ]
         for _ in range(m_repeat)
     ]
     zero4 = fx.full(4, 0.0, fx.Float32)
     for mi in range_constexpr(m_repeat):
         for ni in range_constexpr(num_acc_n):
             acc_gate[mi][ni].store(zero4)
-            acc_up[mi][ni].store(zero4)
+            if const_expr(not gate_only):
+                acc_up[mi][ni].store(zero4)
 
     # Arch-gate: gfx950 K=32 (one MFMA/K-step); gfx942 has no 16x16x32 -> split
     # each v8bf16 K-step into two v4bf16 halves -> TWO 16x16x16 MFMAs into the same acc.
@@ -270,6 +283,8 @@ def _gemm1_body_a16w4(
     # One K tile of BOTH operands as a single value: the software pipeline below keeps
     # tile kt+1 in flight while kt runs its MFMAs, so it has to carry them together.
     def load_b_tile(base_k):
+        # cols_up is empty when gate-only, so the up lists stay empty and the
+        # gate stream is the only one the pipeline carries.
         g_sc = [b_loader.load_scale(base_k, c) for c in cols_gate]
         u_sc = [b_loader.load_scale(base_k, c) for c in cols_up]
         g_raw = [b_loader.load_raw(base_k, c) for c in cols_gate]
@@ -291,11 +306,15 @@ def _gemm1_body_a16w4(
         for ni in range_constexpr(num_acc_n):
             for ku in range_constexpr(k_unroll):
                 gb = b_loader.upconvert(g_raw[ni], ku, g_sc[ni][ku])
-                ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
-                for mi in range_constexpr(m_repeat):
-                    a8 = a_frags[mi][ku]
-                    _mma(acc_gate[mi][ni], a8, gb)
-                    _mma(acc_up[mi][ni], a8, ub)
+                if const_expr(gate_only):
+                    for mi in range_constexpr(m_repeat):
+                        _mma(acc_gate[mi][ni], a_frags[mi][ku], gb)
+                else:
+                    ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        a8 = a_frags[mi][ku]
+                        _mma(acc_gate[mi][ni], a8, gb)
+                        _mma(acc_up[mi][ni], a8, ub)
 
     # ---- main K loop (ISA-aligned software pipeline) --------------------------
     # k-group global K base = wave_k_id * klen (0 at k_wave=1). Loop runs K_TILES_TOTAL.
@@ -420,9 +439,11 @@ def _gemm1_body_a16w4(
                 acc.store(s)
 
         _reduce_round(acc_gate)
-        _reduce_round(acc_up)
+        if const_expr(not gate_only):
+            _reduce_round(acc_up)
 
     # ---- epilogue: act(gate)*up -> bf16 intermediate [sorted_size, inter] -----
+    # (gate-only: relu(gate)^2, no up operand.)
     # Stored by SORTED POSITION (row = bx_m + row_in_tile). Padding rows (token >=
     # tokens) masked out; for k_wave>1 only the primary k-group (wave_k_id==0) writes.
     if const_expr(k_wave > 1):
@@ -441,17 +462,23 @@ def _gemm1_body_a16w4(
                 valid = valid & _is_primary
             for ni in range_constexpr(num_acc_n):
                 g = fx.Float32(fx.Vector(fx.memref_load_vec(acc_gate[mi][ni]))[ii])
-                u = fx.Float32(fx.Vector(fx.memref_load_vec(acc_up[mi][ni]))[ii])
-                if const_expr(activation_bf16):
-                    g = g.to(fx.BFloat16).to(fx.Float32)
-                    u = u.to(fx.BFloat16).to(fx.Float32)
-                # mixed_moe clamps SiLU before the shared unclamped helper.
-                # Do not clamp inside silu_mul_batch (that helper is shared).
-                if const_expr(act == "silu"):
-                    g, u = clamp_gate_up(g, u, situ.neg_clamp_limit)
-                    y = silu_mul_batch([g], [u])[0]
+                if const_expr(gate_only):
+                    # relu(g)^2 in f32 (the CK-Tile MoeRelu2 epilogue squares the
+                    # f32 accumulator too), then one bf16 rounding.
+                    r = fx.max(g, fx.Float32(0.0))
+                    y = r * r
                 else:
-                    y = gate_up_act(act, [g], [u], situ)[0]
+                    u = fx.Float32(fx.Vector(fx.memref_load_vec(acc_up[mi][ni]))[ii])
+                    if const_expr(activation_bf16):
+                        g = g.to(fx.BFloat16).to(fx.Float32)
+                        u = u.to(fx.BFloat16).to(fx.Float32)
+                    # mixed_moe clamps SiLU before the shared unclamped helper.
+                    # Do not clamp inside silu_mul_batch (that helper is shared).
+                    if const_expr(act == "silu"):
+                        g, u = clamp_gate_up(g, u, situ.neg_clamp_limit)
+                        y = silu_mul_batch([g], [u])[0]
+                    else:
+                        y = gate_up_act(act, [g], [u], situ)[0]
                 yb = y.to(fx.BFloat16)
                 out_idx = sorted_row * inter_i32 + col_g_list[ni]
                 buffer_ops.buffer_store(yb, _raw(out_rsrc), _raw(out_idx), mask=valid)
@@ -516,8 +543,13 @@ def compile_gemm1_a16w4_port(
     shared_tile_k=None,
     shared_k_wave=None,
     shared_w_dtype="bf16",
+    gate_only=False,
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W1) fused stage1 builder.
+
+    ``gate_only=True`` with ``act="relu2"`` (Ergo-style gate-only ReLU^2 experts): W1 is
+    ``[E, D_INTER, D_HIDDEN]`` (no up half) in the same N-major preshuffle, one B stream
+    over ``[0, D_INTER)``, epilogue ``relu(gate)^2``; the output layout is unchanged.
 
     ``w_dtype="fp4"`` (default): in-kernel mxfp4->bf16 upconvert, per-1x32 e8m0 scale.
     ``"int4"`` (a16wi4): packed signed int4 (SAME preshuffle byte layout as mxfp4) +
@@ -579,14 +611,24 @@ def compile_gemm1_a16w4_port(
     assert 4 % k_wave == 0, f"4 must be divisible by k_wave, got {k_wave}"
     _K = D_HIDDEN
     _INTER = D_INTER
-    _N_OUT = 2 * _INTER
+    _N_OUT = _INTER if gate_only else 2 * _INTER
+    if gate_only != (act == "relu2"):
+        raise ValueError(
+            f"gate_only is the relu2 (gate-only) stage 1: got gate_only={gate_only}, "
+            f"act={act!r}"
+        )
+    if gate_only and (w_layout != "standard" or shared_tile_n is not None):
+        raise NotImplementedError(
+            "the gate-only stage 1 takes the standard N-major preshuffle and no "
+            "shared expert"
+        )
     assert _K % TILE_K == 0, f"D_HIDDEN (K) must be a multiple of {TILE_K}, got {_K}"
     assert (
         _K % (k_wave * TILE_K) == 0
     ), f"D_HIDDEN (K) must be a multiple of k_wave*TILE_K, got {_K}, k_wave={k_wave}"
     assert (
         _N_OUT % 256 == 0
-    ), f"2*D_INTER (N_OUT) must be a multiple of 256, got {_N_OUT}"
+    ), f"W1 rows (N_OUT, 2*D_INTER or D_INTER gate-only) must be a multiple of 256, got {_N_OUT}"
     assert (
         _INTER % TILE_N == 0
     ), f"D_INTER must be a multiple of TILE_N={TILE_N}, got {_INTER}"
@@ -624,9 +666,11 @@ def compile_gemm1_a16w4_port(
         "silu_clamped",
         "swiglu",
         "situv2",
+        "relu2",
     ), f"unsupported a16w4 gemm1 activation: {act!r}"
     if activation_bf16 and act != "silu_clamped":
         raise ValueError("activation_bf16 requires act='silu_clamped'")
+    # relu2 implies gate_only (checked above), so the act tag names the variant.
     _act_tag = "" if act == "silu" else f"_{act}"
     if activation_bf16:
         _act_tag += "_abf16"
@@ -752,6 +796,7 @@ def compile_gemm1_a16w4_port(
                 activation_bf16=activation_bf16,
                 rocm_arch=rocm_arch,
                 prefetch=prefetch,
+                gate_only=gate_only,
             )
 
     @flyc.jit
