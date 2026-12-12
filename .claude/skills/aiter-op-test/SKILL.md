@@ -204,6 +204,36 @@ compute-bound (TFLOPS approaches peak).
   `tol_err_ratio=` for the fraction of allowed element mismatches (fp8/bf16
   rounding), and `rtol=0, atol=0` for values that must match to the bit (scales).
 
+## Strict check for a sum-of-products op (GEMM)
+
+`checkAllclose` returns a fraction of elements, and a tuner accepts a fraction
+up to `--errRatio` (0.05). At the tuner's bf16 tolerance (5e-2) that accepts a
+scaled N block, one wrong element and often a zeroed row. For a GEMM, judge
+every element with `aiter.utility.acceptance.accept`. It has no tolerated
+fraction. One element outside the bound rejects the candidate.
+
+```python
+from aiter.utility.acceptance import U_OUT, accept
+
+ref = (a.double() @ b.double().T).float()      # not rounded to the output dtype
+scale = (a.double().abs() @ b.double().abs().T).max().float()
+v = accept(out, ref, scale, u_out=U_OUT[out.dtype], depth=k)
+assert v.passed, v.to_dict()                    # reason, worst_index, terms
+```
+
+- Use `bf16_roundings=0` for every kernel that keeps fp32 partials. Only a
+  kernel that rounds partial sums to bf16 uses a larger count. It declares the
+  count next to its kernel (`aiter/ops/flydsl/acceptance_terms.py`). A kernel
+  with no declaration raises `UnmeasuredAcceptanceTerms`. Do not catch it and
+  skip the candidate. Declare the kernel.
+- A tuner that needs one number uses `v.err_ratio` (0.0 or 1.0).
+- Check the rule on a kernel with
+  `python -m aiter.utility.acceptance_check flydsl NAME M N K`. It prints one
+  JSON line per case and exits 0 only if the kernel passes and every fault is
+  rejected.
+- Keep `checkAllclose` for ops that tolerate a fraction of elements, such as
+  quantized outputs.
+
 ## Skip a candidate in configs it does not support
 
 Some kernels are only correct for some layouts/dtypes. Running them anyway pollutes
