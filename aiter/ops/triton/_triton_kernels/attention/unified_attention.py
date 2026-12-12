@@ -54,6 +54,76 @@ def find_seq_idx(
     return left - 1
 
 
+# LENGTH_AWARE_SPLIT: a sequence gets seq_len // cdiv(sum(seq_len), split_budget)
+# segments, clamped to [1, NUM_SEGMENTS_PER_SEQ] and read on the GPU (CUDA-graph safe).
+# When ITEM_RUN is a multiple of the XCD count, all KV heads of an item share one L2.
+
+
+@triton.jit
+def batch_segment_tokens(lens, seq_lens_ptr, num_seqs, split_budget, SEQ_BLOCK):
+    """segment_tokens for the batch; lens holds the first SEQ_BLOCK lengths.
+
+    int32 is enough: the launcher keeps num_seqs * max_seqlen_k + split_budget
+    below 2**31.
+    """
+    total = tl.sum(lens)
+    for s0 in range(SEQ_BLOCK, num_seqs, SEQ_BLOCK):
+        total += tl.sum(load_seq_lens(seq_lens_ptr, num_seqs, s0, SEQ_BLOCK))
+    return tl.maximum(cdiv_fn(total, split_budget), 1)
+
+
+@triton.jit
+def seq_num_segments(seq_len, segment_tokens, NUM_SEGMENTS_PER_SEQ):
+    return tl.minimum(tl.maximum(seq_len // segment_tokens, 1), NUM_SEGMENTS_PER_SEQ)
+
+
+@triton.jit
+def load_seq_lens(seq_lens_ptr, num_seqs, s0, SEQ_BLOCK: tl.constexpr):
+    offs = s0 + tl.arange(0, SEQ_BLOCK)
+    # callers pass int32 or int64 lengths; the split math runs in int32
+    return tl.load(seq_lens_ptr + offs, mask=offs < num_seqs, other=0).to(tl.int32)
+
+
+@triton.jit
+def find_work_item(
+    item,
+    seq_lens_ptr,
+    num_seqs,
+    split_budget,
+    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
+    SEQ_BLOCK: tl.constexpr,
+):
+    """Map a flat work item to (sequence, segment, its KV length, segment_tokens).
+
+    The sequence index is num_seqs for an item past the batch's last segment.
+    """
+    lens = load_seq_lens(seq_lens_ptr, num_seqs, 0, SEQ_BLOCK)
+    segment_tokens = batch_segment_tokens(
+        lens, seq_lens_ptr, num_seqs, split_budget, SEQ_BLOCK
+    )
+    # one reduction per chunk: [sequences before | items before] in the high
+    # word (both below 2**16 for the batches the launcher admits), the owning
+    # sequence's KV length in the low word
+    found = tl.zeros([], dtype=tl.int64)
+    items = 0
+    for s0 in range(0, num_seqs, SEQ_BLOCK):
+        if s0 > 0:
+            lens = load_seq_lens(seq_lens_ptr, num_seqs, s0, SEQ_BLOCK)
+        valid = s0 + tl.arange(0, SEQ_BLOCK) < num_seqs
+        segs = seq_num_segments(lens, segment_tokens, NUM_SEGMENTS_PER_SEQ)
+        segs = tl.where(valid, segs, 0)
+        end = items + tl.cumsum(segs, 0)
+        # an empty lane past num_seqs is not a sequence before the item
+        before = (end <= item) & valid
+        owner = (end > item) & (end - segs <= item) & valid
+        word = tl.where(before, (segs + 65536).to(tl.int64) << 32, 0)
+        found += tl.sum(word + tl.where(owner, lens, 0).to(tl.int64))
+        if s0 + SEQ_BLOCK < num_seqs:
+            items += tl.sum(segs)
+    high = (found >> 32).to(tl.int32)
+    return high >> 16, item - (high & 65535), found.to(tl.int32), segment_tokens
+
+
 @triton.jit
 def split_window_tiles(seq_len, query_len, TILE_SIZE, SLIDING_WINDOW: tl.constexpr):
     """First tile and tile count a sliding-window split carves for one sequence.
@@ -109,6 +179,9 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "LENGTH_AWARE_SPLIT",
+        "SEQ_BLOCK",
+        "ITEM_RUN",
     ],
 )
 
@@ -851,23 +924,41 @@ class AttentionProgram:
         segm_max_ptr,
         segm_expsum_ptr,
         segm_idx,
+        LENGTH_AWARE_SPLIT: tl.constexpr = False,
+        num_tokens=1,
     ):
         """Split-KV partials for reduce_segments, which also applies out_scale:
         segm_output: [num_tokens, num_query_heads, NUM_SEGMENTS_PER_SEQ, V_HEAD_SIZE_PADDED]
         segm_max / segm_expsum: [num_tokens, num_query_heads, NUM_SEGMENTS_PER_SEQ]
+        With LENGTH_AWARE_SPLIT the same buffers are slot-major,
+        [NUM_SEGMENTS_PER_SEQ, num_tokens, num_query_heads(, V_HEAD_SIZE_PADDED)].
         """
         cfg = self.cfg
         if self.v_descale is not None:
             acc = acc * self.v_descale
 
-        segm_output_offset = (
-            self.query_offset_0[:, None].to(tl.int64)
-            * (cfg.NUM_QUERY_HEADS * cfg.NUM_SEGMENTS_PER_SEQ * cfg.V_HEAD_SIZE_PADDED)
-            + self.query_offset_1[:, None]
-            * (cfg.NUM_SEGMENTS_PER_SEQ * cfg.V_HEAD_SIZE_PADDED)
-            + segm_idx * cfg.V_HEAD_SIZE_PADDED
-            + self.offs_vd[None, :]
-        )
+        if LENGTH_AWARE_SPLIT:
+            # slot-major partials [segment, token, head]: the slots a batch uses fill
+            # one dense region instead of the head of every token's slot block
+            segm_offset = (
+                segm_idx.to(tl.int64) * num_tokens + self.query_offset_0
+            ) * cfg.NUM_QUERY_HEADS + self.query_offset_1
+            segm_output_offset = (
+                segm_offset[:, None] * cfg.V_HEAD_SIZE_PADDED + self.offs_vd[None, :]
+            )
+        else:
+            segm_output_offset = (
+                self.query_offset_0[:, None].to(tl.int64)
+                * (
+                    cfg.NUM_QUERY_HEADS
+                    * cfg.NUM_SEGMENTS_PER_SEQ
+                    * cfg.V_HEAD_SIZE_PADDED
+                )
+                + self.query_offset_1[:, None]
+                * (cfg.NUM_SEGMENTS_PER_SEQ * cfg.V_HEAD_SIZE_PADDED)
+                + segm_idx * cfg.V_HEAD_SIZE_PADDED
+                + self.offs_vd[None, :]
+            )
         tl.store(
             segm_output_ptr + segm_output_offset,
             acc,
@@ -875,12 +966,13 @@ class AttentionProgram:
             & self.query_mask_0[:, None]
             & self.query_mask_1[:, None],
         )
-        segm_offset = (
-            self.query_offset_0.to(tl.int64)
-            * (cfg.NUM_QUERY_HEADS * cfg.NUM_SEGMENTS_PER_SEQ)
-            + self.query_offset_1 * cfg.NUM_SEGMENTS_PER_SEQ
-            + segm_idx
-        )
+        if not LENGTH_AWARE_SPLIT:
+            segm_offset = (
+                self.query_offset_0.to(tl.int64)
+                * (cfg.NUM_QUERY_HEADS * cfg.NUM_SEGMENTS_PER_SEQ)
+                + self.query_offset_1 * cfg.NUM_SEGMENTS_PER_SEQ
+                + segm_idx
+            )
         row_mask = self.query_mask_0 & self.query_mask_1
         tl.store(segm_max_ptr + segm_offset, M, mask=row_mask)
         tl.store(segm_expsum_ptr + segm_offset, L, mask=row_mask)
@@ -996,6 +1088,12 @@ def kernel_unified_attention(
     num_stages: tl.constexpr = 2,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    # Length-aware split-KV (3d grid only)
+    split_budget=1,  # int, segments per KV head the batch shares (LENGTH_AWARE_SPLIT)
+    LENGTH_AWARE_SPLIT: tl.constexpr = False,  # bool, grid axis 0 = work items x heads
+    SEQ_BLOCK: tl.constexpr = 0,  # int, seq_lens read per step (LENGTH_AWARE_SPLIT)
+    ITEM_RUN: tl.constexpr = 1,  # int, work items per KV head in a row (LENGTH_AWARE_SPLIT)
+    num_tokens=1,  # int, query tokens: the partials' slot stride (LENGTH_AWARE_SPLIT)
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
@@ -1015,6 +1113,10 @@ def kernel_unified_attention(
     tl.static_assert(
         GRID_3D or NUM_SEGMENTS_PER_SEQ == 1,
         "NUM_SEGMENTS_PER_SEQ > 1 needs the 3d grid",
+    )
+    tl.static_assert(
+        not LENGTH_AWARE_SPLIT or (GRID_3D and NUM_SEGMENTS_PER_SEQ > 1),
+        "LENGTH_AWARE_SPLIT needs the 3d grid and more than one segment",
     )
     tl.static_assert(
         not SHUFFLED_KV_CACHE
@@ -1054,7 +1156,33 @@ def kernel_unified_attention(
         stride_v_cache_3,
     )
 
-    if ALL_DECODE:
+    if LENGTH_AWARE_SPLIT:
+        # one q block per sequence; axis 0 enumerates (work item, KV head) pairs
+        NUM_KV_HEADS: tl.constexpr = num_query_heads // num_queries_per_kv
+        kv_head_idx = (q_block_global_idx // ITEM_RUN) % NUM_KV_HEADS
+        item = (q_block_global_idx // (ITEM_RUN * NUM_KV_HEADS)) * ITEM_RUN + (
+            q_block_global_idx % ITEM_RUN
+        )
+        seq_idx, segm_idx, seq_len, segment_tokens = find_work_item(
+            item, seq_lens_ptr, num_seqs, split_budget, NUM_SEGMENTS_PER_SEQ, SEQ_BLOCK
+        )
+        if seq_idx >= num_seqs:
+            return
+        q_block_local_idx: tl.int32 = 0
+        if ALL_DECODE:
+            cur_batch_query_len: tl.int32 = 1
+            cur_batch_in_all_start_index = seq_idx
+        else:
+            cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx).to(
+                tl.int32
+            )
+            cur_batch_query_len = (
+                tl.load(query_start_len_ptr + seq_idx + 1).to(tl.int32)
+                - cur_batch_in_all_start_index
+            )
+            if cur_batch_query_len == 0:
+                return
+    elif ALL_DECODE:
         seq_idx = q_block_global_idx
         q_block_local_idx: tl.int32 = 0
         cur_batch_query_len: tl.int32 = 1
@@ -1086,16 +1214,24 @@ def kernel_unified_attention(
     segm_tile_start = 0
     tiles_per_segment = 0
     if GRID_3D:
-        # sequence len for this particular sequence
-        seq_len = tl.load(seq_lens_ptr + seq_idx).to(tl.int32)
+        # number of segments for this particular sequence
+        if LENGTH_AWARE_SPLIT:
+            # find_work_item already read this sequence's length
+            num_segments = seq_num_segments(
+                seq_len, segment_tokens, NUM_SEGMENTS_PER_SEQ
+            )
+        else:
+            # sequence len for this particular sequence
+            seq_len = tl.load(seq_lens_ptr + seq_idx).to(tl.int32)
+            num_segments = NUM_SEGMENTS_PER_SEQ
         if SLIDING_WINDOW > 0:
             tile_lo, window_tiles = split_window_tiles(
                 seq_len, cur_batch_query_len, TILE_SIZE, SLIDING_WINDOW
             )
-            tiles_per_segment = cdiv_fn(window_tiles, NUM_SEGMENTS_PER_SEQ)
+            tiles_per_segment = cdiv_fn(window_tiles, num_segments)
             segm_tile_start = tile_lo + segm_idx * tiles_per_segment
         else:
-            tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
+            tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
             segm_tile_start = segm_idx * tiles_per_segment
         # This segment owns no tiles
         if segm_tile_start * TILE_SIZE >= seq_len:
@@ -1217,7 +1353,15 @@ def kernel_unified_attention(
     # epilogue
     if NUM_SEGMENTS_PER_SEQ > 1:
         pgm.store_partial(
-            acc, M, L, segm_output_ptr, segm_max_ptr, segm_expsum_ptr, segm_idx
+            acc,
+            M,
+            L,
+            segm_output_ptr,
+            segm_max_ptr,
+            segm_expsum_ptr,
+            segm_idx,
+            LENGTH_AWARE_SPLIT,
+            num_tokens,
         )
     else:
         pgm.store_output(
@@ -1242,6 +1386,9 @@ _reduce_segments_repr = make_kernel_repr(
         "NUM_SEGMENTS_PER_SEQ",
         "SEGMENT_BLOCK",
         "BLOCK_D",
+        "LENGTH_AWARE_SPLIT",
+        "SEQ_BLOCK",
+        "LENGTH_AWARE_SEGMENT_BLOCK",
     ],
 )
 
@@ -1273,6 +1420,11 @@ def reduce_segments(
     FP8_MAX: tl.constexpr = float8_info.max,
     SEGMENT_BLOCK: tl.constexpr = 0,  # segments per merge step, 0 = all at once
     BLOCK_D: tl.constexpr = 0,  # head-dim slice per program (grid axis 2), 0 = all
+    split_budget=1,  # int, as passed to the 3d kernel_unified_attention launch
+    LENGTH_AWARE_SPLIT: tl.constexpr = False,  # bool, see seq_num_segments
+    SEQ_BLOCK: tl.constexpr = 0,  # int, seq_lens read per step (LENGTH_AWARE_SPLIT)
+    LENGTH_AWARE_SEGMENT_BLOCK: tl.constexpr = 0,  # int, used slots merged per step
+    num_tokens=1,  # int, as passed to the 3d kernel_unified_attention launch
     SLIDING_WINDOW: tl.constexpr = 0,  # int, the producer's; carves its window
     # Epilogue (Qwen3-Next / Qwen3.5 attention output gate): out * sigmoid(gate),
     # gate [num_tokens, num_query_heads * V_HEAD_SIZE], rounded as the unfused ops.
@@ -1293,6 +1445,16 @@ def reduce_segments(
     if out_scale_ptr is not None:
         out_scale = 1 / tl.load(out_scale_ptr)
 
+    if LENGTH_AWARE_SPLIT:
+        # independent of this program's sequence: issue it first
+        segment_tokens = batch_segment_tokens(
+            load_seq_lens(seq_lens_ptr, num_seqs, 0, SEQ_BLOCK),
+            seq_lens_ptr,
+            num_seqs,
+            split_budget,
+            SEQ_BLOCK,
+        )
+
     seq_idx = find_seq_idx(
         query_start_len_ptr, query_token_idx, num_seqs, BLOCK_Q, False
     )
@@ -1301,7 +1463,10 @@ def reduce_segments(
     seq_len = tl.load(seq_lens_ptr + seq_idx)
 
     # number of segments for this particular sequence
-    num_segments = NUM_SEGMENTS_PER_SEQ
+    if LENGTH_AWARE_SPLIT:
+        num_segments = seq_num_segments(seq_len, segment_tokens, NUM_SEGMENTS_PER_SEQ)
+    else:
+        num_segments = NUM_SEGMENTS_PER_SEQ
     if segm_tiles_ptr is not None:
         # gfx1250 split rebalance: every segment covers the same number of tiles
         tiles_per_segment = tl.load(segm_tiles_ptr)
@@ -1318,13 +1483,14 @@ def reduce_segments(
         # create masks for subsequent loads
         act_num_segments = cdiv_fn(window_tiles, tiles_per_segment)
     else:
-        tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+        # at least 1: a zero-length sequence has no tiles, and then merges no segment
+        tiles_per_segment = tl.maximum(cdiv_fn(seq_len, num_segments * TILE_SIZE), 1)
         # create masks for subsequent loads
         act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
     single_tile: tl.constexpr = (
         SEGMENT_BLOCK == 0 or SEGMENT_BLOCK >= NUM_SEGMENTS_PER_SEQ
     )
-    if single_tile:
+    if single_tile and not LENGTH_AWARE_SPLIT:
         segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
             [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
         )
@@ -1353,7 +1519,41 @@ def reduce_segments(
             other=0.0,
         )
 
-    if single_tile:
+    if LENGTH_AWARE_SPLIT:
+        # slot-major partials (see AttentionProgram.store_partial), merged a block of
+        # used slots at a time, so the cost follows the split, not the slot count
+        segm_row = query_token_idx.to(tl.int64) * num_query_heads + query_head_idx
+        offs_s = tl.arange(0, LENGTH_AWARE_SEGMENT_BLOCK)
+        # the 3D kernel writes at most NUM_SEGMENTS_PER_SEQ slots
+        act_num_segments = tl.minimum(act_num_segments, NUM_SEGMENTS_PER_SEQ)
+        overall_max = float("-inf")
+        overall_expsum = 0.0
+        acc_sum = tl.zeros([D_TILE], dtype=tl.float32)
+        for s0 in range(0, act_num_segments, LENGTH_AWARE_SEGMENT_BLOCK):
+            segs = s0 + offs_s
+            segm_mask = segs < act_num_segments
+            segm_offset = segs.to(tl.int64) * num_tokens * num_query_heads + segm_row
+            segm_max = tl.load(
+                segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf")
+            )
+            segm_expsum = tl.load(
+                segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0
+            )
+            segm_output = tl.load(
+                segm_output_ptr
+                + segm_offset[:, None] * V_HEAD_SIZE_PADDED
+                + offs_vd[None, :],
+                mask=segm_mask[:, None] & v_dim_mask[None, :],
+                other=0.0,
+            )
+            block_max = tl.maximum(overall_max, tl.max(segm_max))
+            block_max = tl.where(block_max > float("-inf"), block_max, 0.0)
+            rescale = tl.math.exp2(overall_max - block_max)
+            weight = tl.math.exp2(segm_max - block_max)
+            overall_expsum = overall_expsum * rescale + tl.sum(segm_expsum * weight)
+            acc_sum = acc_sum * rescale + tl.sum(segm_output * weight[:, None], axis=0)
+            overall_max = block_max
+    elif single_tile:
         # load segment maxima
         segm_offset = (
             query_token_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
