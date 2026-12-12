@@ -163,11 +163,35 @@ def _device_cu_num(device_index: int) -> int:
         return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def auto_num_splits(num_tokens: int, topk: int, cu_num: int) -> int:
-    """Aim for one CTA per CU, without splitting a 64-key tile."""
-    if num_tokens == 0:
+def auto_num_splits(
+    num_tokens: int,
+    topk: int,
+    cu_num: int,
+    *,
+    waves_per_cta: int = 4,
+    ctas_per_cu: int = 1,
+) -> int:
+    """Choose splits to minimize wave-quantized tile time plus reduce overhead."""
+    if num_tokens <= 0 or topk <= BLOCK_N:
         return 1
-    return max(1, min(32, (topk + BLOCK_N - 1) // BLOCK_N, (cu_num + num_tokens - 1) // num_tokens))
+    nt = (topk + BLOCK_N - 1) // BLOCK_N
+    cap = max(1, cu_num * ctas_per_cu)
+    max_s = min(32, nt, max(1, (2 * cap) // num_tokens))
+    best_s, best_cost = 1, float("inf")
+    w_full = (ctas_per_cu * waves_per_cta + 3) // 4
+    for s in range(1, max_s + 1):
+        ctas = num_tokens * s
+        full_waves, rem = divmod(ctas, cap)
+        waves_total = full_waves * w_full
+        if rem:
+            rem_per_cu = (rem + cu_num - 1) // cu_num
+            waves_total += (rem_per_cu * waves_per_cta + 3) // 4
+        tiles = (nt + s - 1) // s
+        reduce_pen = 1.5 + 0.25 * (ctas / max(1, cu_num)) if s > 1 else 0.0
+        cost = waves_total * (tiles + 0.5) + reduce_pen
+        if cost < best_cost:
+            best_cost, best_s = cost, s
+    return best_s
 
 
 def flydsl_sparse_mla_decode_fp8ds(
@@ -224,7 +248,12 @@ def flydsl_sparse_mla_decode_fp8ds(
     arch = _device_arch(device)
     if num_splits is None:
         split_topk = topk if expected_topk is None else max(1, min(topk, int(expected_topk)))
-        num_splits = auto_num_splits(tokens, split_topk, _device_cu_num(device))
+        waves_per_cta = 4 if heads <= 16 else heads // 16
+        ctas_per_cu = 3 if heads <= 16 else (2 if heads <= 64 else 1)
+        num_splits = auto_num_splits(
+            tokens, split_topk, _device_cu_num(device),
+            waves_per_cta=waves_per_cta, ctas_per_cu=ctas_per_cu,
+        )
     split_k = num_splits > 1
     launcher = _get_launcher(arch, device, heads, mode, bool(has_invalid), split_k, bool(return_lse))
     with torch.cuda.device(q.device):

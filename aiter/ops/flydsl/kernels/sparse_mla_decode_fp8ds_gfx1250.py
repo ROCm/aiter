@@ -189,6 +189,47 @@ def _qk(kaddr, qaddr, rope, qrope, qs, scale_rd, pitch, c_log2, zero, neg_inf):
     ]
 
 
+def _qk_mode_b(kstage, rstage, qaddr, qrope, qs, scale_stage, pitch, h, g, c_log2, zero, neg_inf):
+    # Outer loop over scale blocks b keeps only one block's Q fragments (32 VGPRs)
+    # live across k=0..3 instead of all four blocks (128 VGPRs).
+    accs = []
+    for k in range(4):
+        kr = rstage + (k * 16 + h) * _ROPE_ROW + g * 16
+        r0 = _pair(_read(kr, 4), _read(kr + 32, 4), 4)
+        r1 = _pair(_read(kr + 64, 4), _read(kr + 96, 4), 4)
+        accs.append(_bf16_dot(r1, qrope[1], _bf16_dot(r0, qrope[0], zero)))
+    for b in range(4):
+        off0, off1 = b * 128, b * 128 + 64
+        qhi0 = _pair(_read(qaddr + off0, 4), _read(qaddr + off0 + 32, 4), 4)
+        qlo0 = _pair(_read(qaddr + _Q_HALF + off0, 4), _read(qaddr + _Q_HALF + off0 + 32, 4), 4)
+        qhi1 = _pair(_read(qaddr + off1, 4), _read(qaddr + off1 + 32, 4), 4)
+        qlo1 = _pair(_read(qaddr + _Q_HALF + off1, 4), _read(qaddr + _Q_HALF + off1 + 32, 4), 4)
+        qsb = Vec.filled(8, fx.Float32(qs[b]), fx.Float32)
+        for k in range(4):
+            kaddr = kstage + (k * 16 + h) * _ROW + g * 16
+            k0 = _pair(_read(kaddr + off0, 4), _read(kaddr + off0 + 32, 4), 4)
+            k1 = _pair(_read(kaddr + off1, 4), _read(kaddr + off1 + 32, 4), 4)
+            hi = _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k1, qhi1,
+                       _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k0, qhi0, zero))
+            lo = _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k1, qlo1,
+                       _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k0, qlo0, zero))
+            s = _read(scale_stage + b * pitch + (k * 16 + g * 8) * 4, 8, T.f32)
+            accs[k] = accs[k] + (hi + lo * Vec.filled(8, 1.0 / 32.0, fx.Float32)) * (qsb * s)
+        rocdl.sched_barrier(0)
+    scores = []
+    tile_max = neg_inf
+    for k in range(4):
+        valid = _read(scale_stage + (k * 16 + g * 8) * 4, 8, T.f32)
+        frag = [
+            (fx.Float32(valid[i]) >= 0.0).select(fx.Float32(accs[k][i]) * c_log2, neg_inf)
+            for i in range(8)
+        ]
+        for x in frag:
+            tile_max = _fmax(tile_max, x)
+        scores.append(frag)
+    return scores, tile_max
+
+
 def _v_fragment(addr, strict):
     # The transposed b64 load produces PV's K-major register fragment.
     parts = [
@@ -475,17 +516,10 @@ def build_sparse_mla_decode_fp8ds_module(
                 out = updated
             else:
                 rstage = lds + rope_off + stage * _ROPE_STAGE
-                scores = []
-                tile_max = neg_inf
-                for k in range_constexpr(4):
-                    kr = rstage + (k * 16 + h) * _ROPE_ROW + g * 16
-                    rope = [_pair(_read(kr + j * 64, 4), _read(kr + j * 64 + 32, 4), 4) for j in range_constexpr(2)]
-                    frag = _qk(kstage + (k * 16 + h) * _ROW + g * 16, qaddr, rope, qrope, qs,
-                               scale_stage + (k * 16 + g * 8) * 4, scale_pitch,
-                               c_log2, zero, neg_inf)
-                    for x in frag:
-                        tile_max = _fmax(tile_max, x)
-                    scores.append(frag)
+                scores, tile_max = _qk_mode_b(
+                    kstage, rstage, qaddr, qrope, qs, scale_stage, scale_pitch,
+                    h, g, c_log2, zero, neg_inf,
+                )
                 tile_max = _fmax(tile_max, _xor16_f32(tile_max))
                 m, anchor, alpha = _merge_anchor(m, tile_max, neg_inf)
                 p = [[(x - anchor).exp2(fastmath="afn") for x in frag] for frag in scores]
@@ -556,7 +590,7 @@ def build_sparse_mla_decode_fp8ds_module(
         )
 
     launch.compile_hints = {
-        "waves_per_eu": 3 if key_split else 1,
+        "waves_per_eu": 3 if key_split else 2,
         "fast_fp_math": False,
         "llvm_options": {"amdgpu-expert-scheduling-mode": True},
     }
