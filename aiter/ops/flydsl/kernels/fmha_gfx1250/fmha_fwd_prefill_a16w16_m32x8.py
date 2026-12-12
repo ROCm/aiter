@@ -35,6 +35,7 @@ Target: gfx1250, wave32, 8 waves per threadgroup (256 threads).
 """
 
 import functools
+import os
 from enum import IntEnum
 
 import flydsl.compiler as flyc
@@ -209,6 +210,21 @@ N_KV_PP = 3
 # logits of it and skip the full-width multiply. False (or threshold < 0) always rescales.
 ENABLE_DEFER_RESCALE = True
 RESCALE_THRESHOLD = 8.0
+
+# Softmax pass 2 and row sum in vector form (ported from the a8w8 kernel, ROCm/aiter#8906):
+# all rows' v8 subs, then one uninterrupted exp run, then a balanced v8 add tree across the
+# kv frags (v_pk_add_f32) and 8 -> 1. The sched_barriers keep the scheduler from pulling
+# the sums into the exp run, so no TRANS result feeds the next VALU (no v_nop padding).
+# Only the f32 summation order of the row sum changes. AITER_FMHA_A16W16_VEC_SOFTMAX=0
+# restores the scalar path.
+USE_VSM = os.environ.get("AITER_FMHA_A16W16_VEC_SOFTMAX", "0") != "0"
+_VSM_NO_REASSOC = (
+    arith.FastMathFlags.nnan
+    | arith.FastMathFlags.ninf
+    | arith.FastMathFlags.nsz
+    | arith.FastMathFlags.contract
+    | arith.FastMathFlags.afn
+)
 
 # Running-max seed: finite big-negative, not -inf, so a fully-masked row keeps m finite
 # and softmax's (m_prev - m_new) / fma(s, .., -m) never do -inf arithmetic (NaN).
@@ -433,29 +449,76 @@ def _softmax(
     # into v_dual_sub_f32 against their row's shared m_new, and the exp run stays pure
     # TRANS -- the coexecution hazard is TRANS followed by non-TRANS VALU, so an
     # uninterrupted run needs none of the v_nop padding an interleaved one does. ----
-    # Raw subf, no ninf fast-math: masked s is -inf and must stay -inf.
-    diff_list = [
-        [
-            fx.Float32(arith.subf(_raw(sv), _raw(m_new_list[r])))
-            for sv in s_masked_list[r]
-        ]
-        for r in range(num_q_tiles)
-    ]
-    p_flat_list = [[exp2_fastmath(d) for d in diff] for diff in diff_list]
-    p_list = [
-        [
-            fx.Vector.from_elements(
-                p_flat[kv_frag_idx * 8 : (kv_frag_idx + 1) * 8], fx.Float32
+    if USE_VSM:
+        # Vector form: one v8f32 per kv frag. Raw vector subf (no fast-math flags): masked
+        # s is -inf and must stay -inf.
+        d8_all = []
+        for r in range(num_q_tiles):
+            nm8 = fx.Vector.from_elements([m_new_list[r]], fx.Float32).broadcast_to(8)
+            d8_all.append(
+                [
+                    fx.Vector(
+                        arith.subf(
+                            _raw(
+                                fx.Vector.from_elements(
+                                    s_masked_list[r][f * 8 : (f + 1) * 8], fx.Float32
+                                )
+                            ),
+                            _raw(nm8),
+                        )
+                    )
+                    for f in range(num_kv_frags)
+                ]
             )
-            for kv_frag_idx in range(num_kv_frags)
+        rocdl.sched_barrier(0)
+        p_list = [
+            [
+                fx.Vector.from_elements(
+                    [exp2_fastmath(fx.Float32(d8[i])) for i in range(8)], fx.Float32
+                )
+                for d8 in d8_all[r]
+            ]
+            for r in range(num_q_tiles)
         ]
-        for p_flat in p_flat_list
-    ]
+        rocdl.sched_barrier(0)
+        # Row sum: balanced v8 add tree across the frags (v_pk_add_f32), then 8 -> 1.
+        local_sum_list = []
+        for r in range(num_q_tiles):
+            cur = list(p_list[r])
+            with arith.fastmath(_VSM_NO_REASSOC):
+                while len(cur) > 1:
+                    nxt = [cur[i] + cur[i + 1] for i in range(0, len(cur) - 1, 2)]
+                    if len(cur) % 2:
+                        nxt.append(cur[-1])
+                    cur = nxt
+                v = cur[0]
+                v4 = v.shuffle(v, [0, 1, 2, 3]) + v.shuffle(v, [4, 5, 6, 7])
+                v2 = v4.shuffle(v4, [0, 1]) + v4.shuffle(v4, [2, 3])
+            local_sum_list.append(fadd_no_reassoc(fx.Float32(v2[0]), fx.Float32(v2[1])))
+    else:
+        # Raw subf, no ninf fast-math: masked s is -inf and must stay -inf.
+        diff_list = [
+            [
+                fx.Float32(arith.subf(_raw(sv), _raw(m_new_list[r])))
+                for sv in s_masked_list[r]
+            ]
+            for r in range(num_q_tiles)
+        ]
+        p_flat_list = [[exp2_fastmath(d) for d in diff] for diff in diff_list]
+        p_list = [
+            [
+                fx.Vector.from_elements(
+                    p_flat[kv_frag_idx * 8 : (kv_frag_idx + 1) * 8], fx.Float32
+                )
+                for kv_frag_idx in range(num_kv_frags)
+            ]
+            for p_flat in p_flat_list
+        ]
 
-    # ---- Row sum: interleaved balanced sum-trees. fadd_t drops reassoc so LLVM's
-    # Reassociate does not re-linearize the tree into a serial chain. ----
-    add3 = lambda a, b, c: fadd_no_reassoc(fadd_no_reassoc(a, b), c)
-    local_sum_list = _tree_reduce_multi(p_flat_list, add3, fadd_no_reassoc)
+        # ---- Row sum: interleaved balanced sum-trees. fadd_t drops reassoc so LLVM's
+        # Reassociate does not re-linearize the tree into a serial chain. ----
+        add3 = lambda a, b, c: fadd_no_reassoc(fadd_no_reassoc(a, b), c)
+        local_sum_list = _tree_reduce_multi(p_flat_list, add3, fadd_no_reassoc)
 
     d_new_list = []
     for r in range(num_q_tiles):
