@@ -88,6 +88,8 @@ _kernel_unified_attention_2d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "SPLIT_UNMASKED_LOOP",
         "K_WIDTH",
+        "HEAD_SIZE_LO",
+        "HEAD_SIZE_HI",
     ],
 )
 
@@ -109,6 +111,8 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "HEAD_SIZE_LO",
+        "HEAD_SIZE_HI",
     ],
 )
 
@@ -149,6 +153,8 @@ class AttentionConfig:
     KV_CACHE_MODIFIER: tl.constexpr
     stride_k_cache_3: tl.constexpr
     stride_v_cache_3: tl.constexpr
+    HEAD_SIZE_LO: tl.constexpr
+    HEAD_SIZE_HI: tl.constexpr
 
     @triton.constexpr_function
     def __init__(
@@ -173,6 +179,8 @@ class AttentionConfig:
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        HEAD_SIZE_LO,
+        HEAD_SIZE_HI,
     ):
         self.NUM_QUERY_HEADS = tl.constexpr(NUM_QUERY_HEADS)
         self.NUM_QUERIES_PER_KV = tl.constexpr(NUM_QUERIES_PER_KV)
@@ -200,6 +208,10 @@ class AttentionConfig:
         self.KV_CACHE_MODIFIER = tl.constexpr(".cg" if ALL_DECODE else "")
         self.stride_k_cache_3 = tl.constexpr(stride_k_cache_3)
         self.stride_v_cache_3 = tl.constexpr(stride_v_cache_3)
+        # Q.K as two dots, over HEAD_SIZE_LO and HEAD_SIZE_HI columns, instead of
+        # one over HEAD_SIZE_PADDED; 0 = one dot (plain KV cache only)
+        self.HEAD_SIZE_LO = tl.constexpr(HEAD_SIZE_LO)
+        self.HEAD_SIZE_HI = tl.constexpr(HEAD_SIZE_HI)
 
 
 @triton.constexpr_function
@@ -409,6 +421,23 @@ class KVLoader:
         return TileLoad(offset, mask)
 
     @triton.jit
+    def prepare_k_hi_load(self, seq_offset, block_idx, tile_mask):
+        """Columns [HEAD_SIZE_LO, HEAD_SIZE) of a K tile; prepare_k_load covers
+        the first HEAD_SIZE_LO (offs_d). Plain cache only."""
+        cfg = self.cfg
+        offs_d_hi = cfg.HEAD_SIZE_LO + tl.arange(0, cfg.HEAD_SIZE_HI)
+        offset = (
+            block_idx[None, :] * self.stride_k_cache_0
+            + self.kv_head_idx * self.stride_k_cache_2
+            + offs_d_hi[:, None] * cfg.stride_k_cache_3
+            + (seq_offset % cfg.BLOCK_SIZE)[None, :] * self.stride_k_cache_1
+        )
+        mask = None
+        if tile_mask is not None:
+            mask = tile_mask[None, :]
+        return TileLoad(offset, mask)
+
+    @triton.jit
     def prepare_v_load(self, j, seq_offset, block_idx, tile_mask):
         cfg = self.cfg
         if not cfg.SHUFFLED_KV_CACHE:
@@ -517,6 +546,7 @@ class AttentionProgram:
     cfg: AttentionConfig
 
     q: tl.tensor
+    q_hi: tl.tensor | tl.constexpr  # Q[:, HEAD_SIZE_LO:], None without the split
     query_pos: tl.tensor
     query_offset_0: tl.tensor
     query_offset_1: tl.tensor
@@ -541,6 +571,7 @@ class AttentionProgram:
         self,
         cfg,
         q,
+        q_hi,
         query_pos,
         query_offset_0,
         query_offset_1,
@@ -562,6 +593,7 @@ class AttentionProgram:
     ):
         self.cfg = cfg
         self.q = q
+        self.q_hi = _as_field(q_hi)
         self.query_pos = query_pos
         self.query_offset_0 = query_offset_0
         self.query_offset_1 = query_offset_1
@@ -585,6 +617,7 @@ class AttentionProgram:
     def initialize(
         cfg,
         q,
+        q_hi,
         query_pos,
         query_offset_0,
         query_offset_1,
@@ -698,6 +731,7 @@ class AttentionProgram:
         return AttentionProgram(
             cfg,
             q,
+            q_hi,
             query_pos,
             query_offset_0,
             query_offset_1,
@@ -719,9 +753,12 @@ class AttentionProgram:
         )
 
     @triton.jit
-    def compute_qk(self, K):
+    def compute_qk(self, K, K_hi):
         # S : (BLOCK_M, TILE_SIZE)
-        S = self.qk_scale * tl.dot(self.q, K)
+        S = tl.dot(self.q, K)
+        if self.cfg.HEAD_SIZE_LO > 0:
+            S = tl.dot(self.q_hi, K_hi, acc=S)
+        S = self.qk_scale * S
 
         if self.cfg.USE_SOFTCAP:
             # softcap here uses exp2 and consumes RCP_LN2 conversion.
@@ -914,13 +951,19 @@ def attention_loop(
         block_idx = kv_loader.block_ids(j, seq_offset)
         tile_mask = kv_loader.tile_mask(seq_offset, MASKED)
         k_load = kv_loader.prepare_k_load(j, seq_offset, block_idx, tile_mask)
+        k_hi_load = None
+        if cfg.HEAD_SIZE_LO > 0:
+            k_hi_load = kv_loader.prepare_k_hi_load(seq_offset, block_idx, tile_mask)
         v_load = kv_loader.prepare_v_load(j, seq_offset, block_idx, tile_mask)
         K = kv_loader.load_k(k_load, pgm.q.dtype)
+        K_hi = None
+        if cfg.HEAD_SIZE_LO > 0:
+            K_hi = kv_loader.load_k(k_hi_load, pgm.q.dtype)
         V = kv_loader.load_v(v_load, pgm.q.dtype)
         # position-only, so it can overlap the QK dot
         if MASKED:
             seq_mask = pgm.causal_mask(seq_offset)
-        S = pgm.compute_qk(K)
+        S = pgm.compute_qk(K, K_hi)
         if MASKED:
             S = pgm.apply_mask_qk(S, seq_offset, seq_mask)
         S = pgm.apply_score_bias(S, seq_offset)
@@ -996,6 +1039,8 @@ def kernel_unified_attention(
     num_stages: tl.constexpr = 2,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    HEAD_SIZE_LO: tl.constexpr = 0,  # int, first QK head chunk; 0 = one padded chunk
+    HEAD_SIZE_HI: tl.constexpr = 0,  # int, HEAD_SIZE - HEAD_SIZE_LO
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
@@ -1020,6 +1065,14 @@ def kernel_unified_attention(
         not SHUFFLED_KV_CACHE
         or (TILE_SIZE % K_WIDTH == 0 and BLOCK_SIZE % K_WIDTH == 0),
         "SHUFFLED_KV_CACHE needs TILE_SIZE and BLOCK_SIZE to be multiples of K_WIDTH",
+    )
+    tl.static_assert(
+        not (HEAD_SIZE_LO > 0 and SHUFFLED_KV_CACHE),
+        "HEAD_SIZE_LO is incompatible with SHUFFLED_KV_CACHE",
+    )
+    tl.static_assert(
+        HEAD_SIZE_LO == 0 or HEAD_SIZE_LO + HEAD_SIZE_HI == HEAD_SIZE,
+        "HEAD_SIZE_LO + HEAD_SIZE_HI must equal HEAD_SIZE",
     )
 
     if GRID_3D:
@@ -1052,6 +1105,8 @@ def kernel_unified_attention(
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        HEAD_SIZE_LO,
+        HEAD_SIZE_HI,
     )
 
     if ALL_DECODE:
@@ -1102,7 +1157,11 @@ def kernel_unified_attention(
             return
 
     offs_m = tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
+    # with the head split, offs_d is the first chunk only
+    if HEAD_SIZE_LO > 0:
+        offs_d = tl.arange(0, HEAD_SIZE_LO)
+    else:
+        offs_d = tl.arange(0, HEAD_SIZE_PADDED)
     offs_vd = tl.arange(0, V_HEAD_SIZE_PADDED)
     offs_t = tl.arange(0, TILE_SIZE)
     query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
@@ -1119,7 +1178,7 @@ def kernel_unified_attention(
         + offs_d[None, :]
     )
 
-    if HEAD_SIZE_PADDED != HEAD_SIZE:
+    if HEAD_SIZE_PADDED != HEAD_SIZE and HEAD_SIZE_LO == 0:
         dim_mask = offs_d < HEAD_SIZE
     else:
         dim_mask = tl.full((1,), 1, dtype=tl.int1)
@@ -1138,13 +1197,26 @@ def kernel_unified_attention(
         Q_cache_modifier: tl.constexpr = ".cg"
     else:
         Q_cache_modifier: tl.constexpr = ""
-    # Q : (BLOCK_M, HEAD_SIZE_PADDED)
+    # Q : (BLOCK_M, HEAD_SIZE_PADDED), or (BLOCK_M, HEAD_SIZE_LO) with the split
     Q = tl.load(
         query_ptr + query_offset,
         mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
         other=0.0,
         cache_modifier=Q_cache_modifier,
     )
+    Q_hi = None
+    if HEAD_SIZE_LO > 0:
+        # Q_hi : (BLOCK_M, HEAD_SIZE_HI)
+        offs_d_hi = HEAD_SIZE_LO + tl.arange(0, HEAD_SIZE_HI)
+        Q_hi = tl.load(
+            query_ptr
+            + query_offset_0[:, None] * query_stride_0
+            + query_offset_1[:, None] * query_stride_1
+            + offs_d_hi[None, :],
+            mask=query_mask_0[:, None] & query_mask_1[:, None],
+            other=0.0,
+            cache_modifier=Q_cache_modifier,
+        )
 
     block_table_offset = seq_idx * block_table_stride
 
@@ -1159,6 +1231,7 @@ def kernel_unified_attention(
     pgm = AttentionProgram.initialize(
         cfg,
         Q,
+        Q_hi,
         query_pos,
         query_offset_0,
         query_offset_1,
