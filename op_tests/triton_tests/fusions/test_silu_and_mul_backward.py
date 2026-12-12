@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from aiter.ops.triton.fusions.activation import silu_and_mul_backward
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 _SUPPORTED_ARCHS = ("gfx950",)
@@ -89,3 +90,13 @@ def test_silu_and_mul_backward_non_current_device():
     )
     assert out.device == x.device
     assert torch.cuda.current_device() == current_device
+
+
+def test_silu_and_mul_backward_unsupported_arch(monkeypatch):
+    """An unsupported arch is rejected before the config lookup turns it into IO."""
+    x = torch.randn((2, 64), dtype=torch.bfloat16, device="cuda")
+    grad_output = torch.randn((2, 32), dtype=x.dtype, device=x.device)
+    monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx942")
+
+    with pytest.raises(RuntimeError, match="silu_and_mul_backward requires gfx950"):
+        silu_and_mul_backward(grad_output, x)

@@ -11,6 +11,7 @@ from aiter.ops.triton._triton_kernels.fusions.activation import (
     _silu_and_mul_backward_kernel,
     fused_silu_mul_kernel,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
@@ -390,6 +391,8 @@ def silu_and_mul_backward(
     ), f"grad_output shape must be {expected_shape}, got {tuple(grad_output.shape)}"
     assert grad_output.dtype == x.dtype, "grad_output dtype must match x dtype"
     assert grad_output.device == x.device, "grad_output device must match x device"
+    if arch_info.get_arch() != "gfx950":
+        raise RuntimeError("silu_and_mul_backward requires gfx950")
 
     if out is None:
         out = torch.empty_like(x)
