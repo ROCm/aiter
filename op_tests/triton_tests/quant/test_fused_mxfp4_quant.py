@@ -943,3 +943,21 @@ def test_fused_dynamic_mxfp4_quant_moe_sort(
         x_fp4_triton.view(torch.uint8), x_scales_ref_triton_not_sorted.view(torch.uint8)
     )
     torch.testing.assert_close(x_ref, x_triton, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("scaling_mode", ["ceil", "roundup", "nearest"])
+def test_fused_dynamic_mxfp4_quant_moe_sort_rejects_other_scaling_modes(scaling_mode):
+    # Its kernels (Triton, and Gluon on gfx1250) compute the "even" scale only.
+    x = torch.randn((4, 256), dtype=torch.bfloat16, device="cuda")
+    sorted_ids = torch.arange(4, dtype=torch.int32, device="cuda")
+    num_valid_ids = torch.tensor([4, 4], dtype=torch.int64, device="cuda")
+    with pytest.raises(ValueError, match="supports scaling_mode='even' only"):
+        fused_dynamic_mxfp4_quant_moe_sort(
+            x,
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=4,
+            topk=1,
+            block_size=128,
+            scaling_mode=scaling_mode,
+        )
