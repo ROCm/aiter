@@ -10,6 +10,7 @@ for both MI308X and MI300X CU counts, and checks the padded sorted reduction.
 """
 
 import argparse
+import contextlib
 import dataclasses
 import functools
 import inspect
@@ -26,6 +27,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
+    _FLYDSL_BLOCKSCALE_KERNEL_PREFIX,
     AUX_SORT_OPUS,
     _staged_2stage_cfgs,
     flydsl_fallback_tag,
@@ -41,7 +43,7 @@ from aiter.fused_moe_registry import (
     make_fused_moe_impl_kernel_name,
     resolve_fused_moe_impl,
 )
-from aiter.jit.core import AITER_CONFIGS
+from aiter.jit.core import AITER_CONFIGS, model_config_files
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
 from aiter.moev2.dispatch import tuned
 from aiter.moev2.problem import MoeProblem
@@ -303,7 +305,6 @@ def test_config_strings():
         "64_256_128_True:1x4_64x256:128:nt",
         "64_256_128_True:8x1_compact:128:nt",
         "64_128_256_True:1x4_64x256:0:nt",
-        "64_256_128_True:default",
         "64_256_128_True:default:0:0",
         "64_256_128_True:default:0:nt-nt",
         "64_256_128_True:default:0:s3",
@@ -316,7 +317,6 @@ def test_config_strings():
         "16_256_256_True:atomic:0:s0",
         "16_256_256_True:1x4_64x256:128:s4",
         "64_256_128_Maybe",
-        "64_256_True",
         "64_256_128_True:default:128",
         "64_256_128_True:8x2:128",
         "16_16_16_False:8x1_compact:128",
@@ -466,6 +466,48 @@ def test_config_strings():
     assert Config.from_string("16_16_16_False").unsupported_reason(b1_384) is None
 
 
+@contextlib.contextmanager
+def tuned_dispatch(cu_num=80, **env):
+    """get_2stage_cfgs over the tuned tables at ``cu_num`` CUs, with ``env``
+    set (None unsets a variable) and every cached table and decision dropped.
+    A resolved whole-MoE row returns its kernel name in place of its
+    implementation."""
+    environ = {k: v for k, v in os.environ.items() if k not in env}
+    environ.update((k, v) for k, v in env.items() if v is not None)
+    with patch.dict(os.environ, environ, clear=True), patch(
+        "aiter.fused_moe.cfg_2stages", None
+    ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
+        "aiter.fused_moe.get_cu_num", return_value=cu_num
+    ), patch(
+        "aiter.fused_moe.resolve_fused_moe_impl",
+        lambda name: name if name.startswith("impl__") else None,
+    ):
+        AITER_CONFIGS.get_config_file.cache_clear()
+        get_2stage_cfgs.cache_clear()
+        _staged_2stage_cfgs.cache_clear()
+        try:
+            yield
+        finally:
+            get_2stage_cfgs.cache_clear()
+            _staged_2stage_cfgs.cache_clear()
+            AITER_CONFIGS.get_config_file.cache_clear()
+
+
+def resolved(metadata):
+    """The FlyDSL config string of a whole-MoE row, or (stage-1 kernel,
+    stage-2 kernel, block_m)."""
+    if metadata.full_impl is not None:
+        return metadata.full_impl.rpartition("__")[2]
+    # A 1-stage kernel has no stage 2.
+    return (
+        *(
+            getattr(stage, "keywords", {}).get("kernelName")
+            for stage in (metadata.stage1, metadata.stage2)
+        ),
+        metadata.block_m,
+    )
+
+
 def test_num_local_tokens_dispatch():
     """A FlyDSL row keeps a call with num_local_tokens. A clamped SiLU whose
     inter_dim CK cannot clamp (not a multiple of 128) and no FlyDSL row in use
@@ -475,26 +517,15 @@ def test_num_local_tokens_dispatch():
     qwen, v41 = (2048, 512, 257, 9), (5120, 576, 385, 7)
 
     def kernel(shape, token, limit, has_num_local_tokens, is_ep=False, bypass="0"):
-        env = {"AITER_CONFIG_FMOE": str(qwen_csv), "AITER_BYPASS_TUNE_CONFIG": bypass}
-        with patch.dict(os.environ, env), patch(
-            "aiter.fused_moe.cfg_2stages", None
-        ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
-            # Returns the chosen kernel name in place of its implementation.
-            "aiter.fused_moe.resolve_fused_moe_impl",
-            lambda name: name if name.startswith("impl__") else None,
+        with tuned_dispatch(
+            AITER_CONFIG_FMOE=str(qwen_csv), AITER_BYPASS_TUNE_CONFIG=bypass
         ):
-            AITER_CONFIGS.get_config_file.cache_clear()
-            get_2stage_cfgs.cache_clear()
-            try:
-                return get_2stage_cfgs(
-                    token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
-                    QuantType.per_Token, True, ActivationType.Silu, False, 0, 0,
-                    is_ep=is_ep, swiglu_limit=limit,
-                    has_num_local_tokens=has_num_local_tokens,
-                ).full_impl  # fmt: skip
-            finally:
-                get_2stage_cfgs.cache_clear()
-                AITER_CONFIGS.get_config_file.cache_clear()
+            return get_2stage_cfgs(
+                token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+                QuantType.per_Token, True, ActivationType.Silu, False, 0, 0,
+                is_ep=is_ep, swiglu_limit=limit,
+                has_num_local_tokens=has_num_local_tokens,
+            ).full_impl  # fmt: skip
 
     def flydsl(config):
         return make_fused_moe_impl_kernel_name(IMPL, config)
@@ -528,44 +559,16 @@ def block_scale_dispatch(
     token, shape, activation, doweight_stage1, cu_num=80, **options
 ):
     """What get_2stage_cfgs resolves for a per_1x128 call of the shipped tuned
-    tables at ``cu_num`` CUs (80 by default): the FlyDSL config string, or (CK
-    stage-1 kernel, CK stage-2 kernel, block_m)."""
-    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
-    with patch.dict(os.environ, env, clear=True), patch(
-        "aiter.fused_moe.cfg_2stages", None
-    ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
-        "aiter.fused_moe.get_cu_num", return_value=cu_num
-    ), patch(
-        # Returns the chosen kernel name in place of its implementation.
-        "aiter.fused_moe.resolve_fused_moe_impl",
-        lambda name: name if name.startswith("impl__") else None,
-    ):
-        AITER_CONFIGS.get_config_file.cache_clear()
-        get_2stage_cfgs.cache_clear()
-        # "staged": the lookup of fused_moe_prepare_stage2 on a whole-MoE row.
-        options = dict(options)
-        resolve = (
-            _staged_2stage_cfgs if options.pop("staged", False) else get_2stage_cfgs
-        )
-        try:
-            metadata = resolve(
-                token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
-                QuantType.per_1x128, True, activation, doweight_stage1, 0, 0,
-                **options,
-            )  # fmt: skip
-        finally:
-            get_2stage_cfgs.cache_clear()
-            AITER_CONFIGS.get_config_file.cache_clear()
-    if metadata.full_impl is not None:
-        return metadata.full_impl.rpartition("__")[2]
-    # A 1-stage kernel has no stage 2.
-    return (
-        *(
-            getattr(stage, "keywords", {}).get("kernelName")
-            for stage in (metadata.stage1, metadata.stage2)
-        ),
-        metadata.block_m,
-    )
+    tables at ``cu_num`` CUs (80 by default), as ``resolved`` reads it."""
+    # "staged": the lookup of fused_moe_prepare_stage2 on a whole-MoE row.
+    resolve = _staged_2stage_cfgs if options.pop("staged", False) else get_2stage_cfgs
+    with tuned_dispatch(cu_num, AITER_CONFIG_FMOE=None):
+        metadata = resolve(
+            token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+            QuantType.per_1x128, True, activation, doweight_stage1, 0, 0,
+            **options,
+        )  # fmt: skip
+    return resolved(metadata)
 
 
 def ck_block_scale_pair(block_m, activation, doweight_stage1):
@@ -758,6 +761,48 @@ def test_replaced_row_dispatch_304():
             assert got == ck, (token, shape, limit, options, got)
 
 
+def test_fp8_blockscale_row_staged_dispatch():
+    """The FP8 block-scale backend (impl__flydsl_gfx942_fp8_blockscale__ rows)
+    has no separate stage 2 either: on every shipped row of it, a staged call
+    (fused_moe_prepare_stage2), with or without EP, takes the CK block-scale
+    pair, as on the flydsl_gfx942 rows (no table keeps a CK row these rows
+    replaced), and the plain call keeps the row."""
+    tables = [Path(aiter.__file__).parent / "configs/tuned_fmoe.csv"]
+    tables += model_config_files("tuned_fmoe")
+    rows = pd.concat(
+        table[table["kernelName1"].str.startswith(_FLYDSL_BLOCKSCALE_KERNEL_PREFIX)]
+        for table in (
+            pd.read_csv(path, dtype=str, keep_default_na=False) for path in tables
+        )
+        if "kernelName1" in table
+    )
+    assert len(rows), "no shipped FP8 block-scale rows"
+    for cu_num, group in rows.groupby("cu_num"):
+        with tuned_dispatch(int(cu_num), AITER_CONFIG_FMOE=None):
+            for _, row in group.iterrows():
+                token, model_dim, inter_dim, expert, topk = (
+                    int(row[c])
+                    for c in ("token", "model_dim", "inter_dim", "expert", "topk")
+                )
+                args = (
+                    token, model_dim, inter_dim, expert, topk, dtypes.bf16,
+                    dtypes.fp8, dtypes.fp8, QuantType.per_1x128, True,
+                    ActivationType.Silu, False, 0, 0,
+                )  # fmt: skip
+                config = row["kernelName1"].rpartition("__")[2]
+                ck = ck_block_scale_pair(
+                    16 if model_dim % 256 == inter_dim % 256 == 0 else 64,
+                    "silu",
+                    False,
+                )
+                for is_ep in (False, True):
+                    where = (cu_num, args[:5], is_ep)
+                    got = resolved(get_2stage_cfgs(*args, is_ep=is_ep))
+                    assert got == config, (where, got)
+                    got = resolved(_staged_2stage_cfgs(*args, is_ep=is_ep))
+                    assert got == ck, (where, got)
+
+
 def limit_table_dispatch(token, limit, rows):
     """What get_2stage_cfgs resolves at 304 CUs for a per_1x128 SiLU call of
     2048x768, 128 experts, topk 8 with swiglu_limit=limit, when the swiglu_limit
@@ -781,46 +826,20 @@ def limit_table_dispatch(token, limit, rows):
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "limit_rows_tuned_swiglu_limit_fmoe.csv")
         table.to_csv(path, index=False)
-        env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
-        env["AITER_CONFIG_FMOE_SWIGLU_LIMIT"] = path
-        with patch.dict(os.environ, env, clear=True), patch(
-            "aiter.fused_moe.cfg_2stages", None
-        ), patch.dict(
-            "aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True
-        ), patch(
-            "aiter.fused_moe.get_cu_num", return_value=304
-        ), patch(
-            "aiter.fused_moe.resolve_fused_moe_impl",
-            lambda name: name if name.startswith("impl__") else None,
+        with tuned_dispatch(
+            304, AITER_CONFIG_FMOE=None, AITER_CONFIG_FMOE_SWIGLU_LIMIT=path
         ):
-            AITER_CONFIGS.get_config_file.cache_clear()
-            get_2stage_cfgs.cache_clear()
-            try:
-                metadata = get_2stage_cfgs(
-                    token, 2048, 768, 128, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8,
-                    QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0,
-                    swiglu_limit=limit,
-                )  # fmt: skip
-            finally:
-                get_2stage_cfgs.cache_clear()
-                AITER_CONFIGS.get_config_file.cache_clear()
-    if metadata.full_impl is not None:
-        return metadata.full_impl.rpartition("__")[2]
-    return (
-        metadata.stage1.keywords["kernelName"],
-        metadata.stage2.keywords["kernelName"],
-        metadata.block_m,
-    )
+            metadata = get_2stage_cfgs(
+                token, 2048, 768, 128, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+                QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0,
+                swiglu_limit=limit,
+            )  # fmt: skip
+    return resolved(metadata)
 
 
 # The CK block-scale pair the swiglu_limit table named for 2048x768 before its
 # rows moved to FlyDSL.
-_LIMIT_CK_STEM = "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight"
-LIMIT_CK_PAIR = (
-    f"moe_ck2stages_gemm1_{_LIMIT_CK_STEM}0_silu_F8_F8_B16",
-    f"moe_ck2stages_gemm2_{_LIMIT_CK_STEM}1_F8_F8_B16",
-    16,
-)
+LIMIT_CK_PAIR = ck_block_scale_pair(16, "silu", False)
 
 
 def test_limit_table_dispatch():
@@ -885,31 +904,17 @@ def test_gelu_doweight_dispatch():
     with tempfile.TemporaryDirectory() as tmp:
         csv = Path(tmp) / "tuned_fmoe.csv"
         rows.to_csv(csv, index=False)
-        with patch.dict(os.environ, {"AITER_CONFIG_FMOE": str(csv)}), patch(
-            "aiter.fused_moe.cfg_2stages", None
-        ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
-            # Returns the chosen kernel name in place of its implementation.
-            "aiter.fused_moe.resolve_fused_moe_impl",
-            lambda name: name if name.startswith("impl__") else None,
-        ):
-            AITER_CONFIGS.get_config_file.cache_clear()
-            get_2stage_cfgs.cache_clear()
-            try:
-                batch1 = make_fused_moe_impl_kernel_name(
-                    IMPL, "16_16_16_False:default:0"
-                )
-                direct = make_fused_moe_impl_kernel_name(
-                    IMPL, "16_16_16_False_True:default:0"
-                )
-                assert kernel(1, ActivationType.Silu, False) == batch1
-                assert kernel(1, ActivationType.Gelu, False) is None
-                assert kernel(2, ActivationType.Gelu, False) == direct
-                assert kernel(4, ActivationType.Silu, True) == direct
-                assert kernel(4, ActivationType.Silu, True, True) == direct
-                assert kernel(1, ActivationType.Gelu, False, True) is None
-            finally:
-                get_2stage_cfgs.cache_clear()
-                AITER_CONFIGS.get_config_file.cache_clear()
+        with tuned_dispatch(AITER_CONFIG_FMOE=str(csv)):
+            batch1 = make_fused_moe_impl_kernel_name(IMPL, "16_16_16_False:default:0")
+            direct = make_fused_moe_impl_kernel_name(
+                IMPL, "16_16_16_False_True:default:0"
+            )
+            assert kernel(1, ActivationType.Silu, False) == batch1
+            assert kernel(1, ActivationType.Gelu, False) is None
+            assert kernel(2, ActivationType.Gelu, False) == direct
+            assert kernel(4, ActivationType.Silu, True) == direct
+            assert kernel(4, ActivationType.Silu, True, True) == direct
+            assert kernel(1, ActivationType.Gelu, False, True) is None
 
 
 def test_block_scale_block_size_m():

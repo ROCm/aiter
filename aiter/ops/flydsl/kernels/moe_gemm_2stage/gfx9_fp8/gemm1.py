@@ -67,7 +67,7 @@ def compile_moe_gemm1(
         or alg == "prefill_1x4"
         or (alg == "batch1" and weight_quant_type == "per_1x128")
     ), "weight_nt is a prefill or block-scaled batch-1 option"
-    w_cache_modifier = 2 if weight_nt else 0
+    w_cache_modifier = fxh.STREAM_LOAD_CACHE_MODIFIER if weight_nt else 0
 
     if alg == "splitk":
         assert (
@@ -219,6 +219,7 @@ def compile_moe_gemm1(
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
         K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK
     )
+    _route_expert = fxh.make_route_expert(has_num_local_tokens, E)
 
     def _clamp_gateup(gate, up):
         neg_limit = fx.Float32(-swiglu_limit)
@@ -1024,14 +1025,9 @@ def compile_moe_gemm1(
         if const_expr(weight_dtype != fx.BFloat16):
             p_weight = fx.recast_iter(fx.Uint8, fxh._as_ptr(p_weight))
         arg_p_expert_ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_topk_ids))
-        expert_id = arg_p_expert_ids[route_idx]
-        if const_expr(has_num_local_tokens):
-            # Rows at and past the count (CUDA-graph padding) run no route.
-            num_rows = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_local_tokens))[0]
-            expert_id = (fx.Int32(batch_idx) < num_rows).select(expert_id, fx.Int32(-1))
-        if const_expr(E is not None):
-            # An id at or past the expert count is no route, as sorting drops it.
-            expert_id = (expert_id < E).select(expert_id, fx.Int32(-1))
+        expert_id = _route_expert(
+            arg_p_expert_ids[route_idx], batch_idx, p_num_local_tokens
+        )
         if const_expr(weight_quant_type == "per_1x128"):
             lds = fx.SharedAllocator().allocate(SharedStorage)
             lds.c_reduce_lds = lds.c_reduce_lds.peek()
@@ -1060,8 +1056,7 @@ def compile_moe_gemm1(
                 block_scale = fxh.BlockScale(
                     lds.a.a_lds.ptr,
                     lds.a.a_scale_lds.ptr,
-                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-                    + expert_id * ((N // 128) * (K // 128)),
+                    fxh.expert_block_scales(p_w_scale, expert_id, N, K),
                     _gateup_scale_row,
                 )
 
@@ -1310,8 +1305,7 @@ def compile_moe_gemm1(
                 )
                 gate_blk = blk_n if const_expr(contiguous_n == 128) else blk_n >> 1
                 w_scale = fx.make_view(
-                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_w_scale))
-                    + expert_id * (n_blocks * k_blocks),
+                    fxh.expert_block_scales(p_w_scale, expert_id, N, K),
                     fx.make_layout(n_blocks * k_blocks, 1),
                 )
                 scale_tab_a = fx.make_view(
