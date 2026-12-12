@@ -897,3 +897,58 @@ def test_qsa_imports_without_a_gpu():
         check=False,
     )
     assert done.returncode == 0, done.stderr[-4000:]
+
+
+def _stable_topk_reference(logits, starts, ends, k):
+    out = torch.full((logits.shape[0], k), -1, dtype=torch.int32)
+    for row in range(logits.shape[0]):
+        lo, hi = int(starts[row]), int(ends[row])
+        if hi <= lo:
+            continue
+        span = logits[row, lo:hi].cpu()
+        # Descending value, smallest index first on ties.
+        order = sorted(range(hi - lo), key=lambda i: (-float(span[i]), i))[:k]
+        taken = sorted(lo + i for i in order)
+        out[row, : len(taken)] = torch.tensor(taken, dtype=torch.int32)
+    return out
+
+
+@pytest.mark.parametrize("k", [1, 7, 64])
+def test_qsa_triton_only_topk_matches_stable_reference(k):
+    """AITER_TRITON_ONLY selection: ragged ranges, ties, rows shorter than k."""
+    from aiter.ops.qsa import _stable_top_k_per_row
+
+    torch.manual_seed(11)
+    rows, cols = 11, 200
+    logits = torch.randn(rows, cols, device="cuda")
+    logits[1, 40:60] = 0.5  # ties
+    logits[9, 1:] = float("-inf")  # every column in range is -inf
+    logits[10, 120:140] = float("-inf")  # some of them are
+    starts = torch.tensor([0, 30, 5, 0, 100, 0, 7, 199, 50, 1, 110], dtype=torch.int32)
+    ends = torch.tensor([200, 90, 5, 3, 200, 64, 8, 200, 49, 3, 150], dtype=torch.int32)
+    got = torch.empty(rows, k, dtype=torch.int32, device="cuda")
+    _stable_top_k_per_row(logits, starts.cuda(), ends.cuda(), got)
+    ref = _stable_topk_reference(logits, starts, ends, k)
+    assert torch.equal(got.cpu(), ref)
+
+    import aiter
+
+    if aiter.AITER_TRITON_ONLY:
+        return
+    from aiter.ops.topk import top_k_per_row_prefill
+
+    kernel = torch.empty_like(got)
+    top_k_per_row_prefill(
+        logits,
+        starts.cuda(),
+        ends.cuda(),
+        kernel,
+        None,
+        rows,
+        logits.stride(0),
+        logits.stride(1),
+        k,
+        stable=True,
+    )
+    selected = ref.cuda() >= 0
+    assert torch.equal(got[selected], kernel[selected])
