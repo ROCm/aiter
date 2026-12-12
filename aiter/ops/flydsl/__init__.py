@@ -15,6 +15,10 @@ _record_sources()
 import flydsl as _flydsl
 from packaging.version import Version
 
+from .uniq_native import preload_sdma_cco
+
+preload_sdma_cco()
+
 from aiter.fused_moe_registry import register_fused_moe_impl
 
 from .moe_common import GateMode
