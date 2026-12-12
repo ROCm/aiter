@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import contextlib
 import itertools
 import os
 import random
@@ -61,6 +62,18 @@ SUPPORTED_GFX = ["gfx942", "gfx950"]
 # padding row; 7 decode tokens plus one is the Kimi-K3 TP8/DCP8 tail shape.
 DEFAULT_QO_LENS = [(1, 1, 1, 1, 1, 1, 1, 0), (2, 1, 3), (2, 2, 2, 0), (4, 4, 4, 0)]
 DEFAULT_QO_NHEADS = [16, 96]
+
+# Whole-row plans: every batch holds 1 to kv_granularity keys, as a DSA sparse
+# prefill chunk does when it plans one query token a batch over its top-k keys.
+# The parallel planner writes these plans in one pass. "empty" and "long" put one
+# batch of 0 or kv_granularity + 1 keys in, which the planner's scan must take.
+DEFAULT_WHOLE_ROW_BATCHES = [1, 7, 255, 256, 2049, 4097, 16384]
+DEFAULT_WHOLE_ROW_GRANS = [16, 2048]
+WHOLE_ROW_SPLITS = [-1, MAX_SPLIT_PER_BATCH]  # auto split count, and a fixed cap
+# "varlen" is whole rows planned with uni_seqlen_qo=-1 (qo ranges from qo_indptr).
+WHOLE_ROW_TAILS = ["none", "varlen", "empty", "long"]
+# =0 makes the parallel planner scan whole-row plans too.
+_WHOLE_ROWS_ENV = "AITER_MLA_META_WHOLE_ROWS"
 
 
 def kimi_nhead(tp: int) -> int:
@@ -158,22 +171,26 @@ def call_metadata(inputs, outs, dtype, kvtype):
         outs["reduce_final_map"],
         outs["reduce_partial_map"],
         page_size=PAGE_SIZE,
-        kv_granularity=KV_GRANULARITY,
+        kv_granularity=inputs.get("kv_granularity", KV_GRANULARITY),
         max_seqlen_qo=inputs["max_seqlen_qo"],
         uni_seqlen_qo=inputs["uni_seqlen_qo"],
         fast_mode=True,
-        max_split_per_batch=MAX_SPLIT_PER_BATCH,
+        max_split_per_batch=inputs.get("max_split_per_batch", MAX_SPLIT_PER_BATCH),
         dtype_q_nope=dtype,
         dtype_kv_nope=kvtype,
     )
 
 
-def run_path(inputs, out_meta, dtype, kvtype, use_parallel):
-    """Allocate fresh buffers, force a planner via env, and run it once."""
+def run_path(inputs, out_meta, dtype, kvtype, use_parallel, fill=None):
+    """Allocate fresh buffers (every byte ``fill`` if given), force a planner via
+    env, and run it once."""
     prev = os.environ.get(_PARALLEL_ENV)
     os.environ[_PARALLEL_ENV] = "1" if use_parallel else "0"
     try:
         outs = alloc_outputs(out_meta)
+        if fill is not None:
+            for buf in outs.values():
+                buf.view(torch.uint8).fill_(fill)
         call_metadata(inputs, outs, dtype, kvtype)
         torch.cuda.synchronize()
     finally:
@@ -469,6 +486,117 @@ def test_nonuniform_metadata(qo_lens, nhead, dtype, kvtype, num_iters):
     return ret
 
 
+def whole_row_nhead():
+    """fp8 head count that this card plans without folding (the parallel planner's)."""
+    return 96 if get_gfx() == "gfx950" else 128
+
+
+@contextlib.contextmanager
+def _env(name, value):
+    prev = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = prev
+
+
+def plan_writes_ok(outs, num_works, fill):
+    """work_metadata_ptrs point at this plan's buffers; for a plan without splits,
+    the reduce maps and the work_info_set rows past num_works keep ``fill``."""
+    ptrs = outs["work_meta_data"].view(torch.int64)[:2].tolist()
+    ok = ptrs == [outs["work_indptr"].data_ptr(), outs["work_info_set"].data_ptr()]
+    untouched = (
+        outs["work_info_set"][num_works:],
+        outs["reduce_final_map"],
+        outs["reduce_partial_map"],
+    )
+    return ok and all(bool((t.view(torch.uint8) == fill).all()) for t in untouched)
+
+
+@benchmark()
+def test_whole_row_metadata(
+    batch_size, kv_gran, max_split, tail, nhead, seed, num_iters
+):
+    rng = random.Random(seed)
+    kv_lens = [rng.randint(1, kv_gran) for _ in range(batch_size)]
+    if tail in ("empty", "long"):
+        kv_lens[rng.randrange(batch_size)] = 0 if tail == "empty" else kv_gran + 1
+    kv_indptr = torch.zeros(batch_size + 1, dtype=torch.int32, device="cuda")
+    kv_indptr[1:] = torch.tensor(kv_lens, dtype=torch.int32, device="cuda").cumsum(0)
+    inputs = {
+        "qo_indptr": torch.arange(batch_size + 1, dtype=torch.int32, device="cuda"),
+        "kv_indptr": kv_indptr,
+        "kv_last_page_lens": torch.ones(batch_size, dtype=torch.int32, device="cuda"),
+        "nhead": nhead,
+        "max_seqlen_qo": 1,
+        "uni_seqlen_qo": -1 if tail == "varlen" else 1,
+        "kv_granularity": kv_gran,
+        "max_split_per_batch": max_split,
+    }
+    names = ("work_meta_data", "work_indptr", "work_info_set")
+    names += ("reduce_indptr", "reduce_final_map", "reduce_partial_map")
+    info = aiter.get_mla_metadata_info_v1(
+        batch_size, 1, nhead, dtypes.fp8, dtypes.fp8, is_sparse=False, fast_mode=True
+    )
+    out_meta = dict(zip(names, info))
+    fp8 = dtypes.fp8
+
+    # Each run starts from its own byte, so a byte a planner does not write
+    # cannot match the golden plan by chance.
+    golden = run_path(inputs, out_meta, fp8, fp8, use_parallel=False, fill=0xA5)
+    parallel = run_path(inputs, out_meta, fp8, fp8, use_parallel=True, fill=0x5A)
+    with _env(_WHOLE_ROWS_ENV, "0"):
+        scan = run_path(inputs, out_meta, fp8, fp8, use_parallel=True, fill=0x3C)
+    # The pass must reproduce the parallel scan everywhere. The serial planner is
+    # a second reference for whole rows only: with a 0-key batch the parallel scan
+    # already differs from it on main.
+    ok, mism, num_works, num_groups, num_partial = compare_metadata(scan, parallel)
+    whole_input = tail in ("none", "varlen")
+    ok_serial, mism_serial, *_ = compare_metadata(golden, parallel)
+    if not (ok and (ok_serial or not whole_input)):
+        print(
+            f"  [MISMATCH] whole rows bs={batch_size} gran={kv_gran} tail={tail}: "
+            f"vs scan {mism}, vs serial {mism_serial}"
+        )
+    # Without a long or empty batch every batch must be one unsplit work, or the
+    # case does not exercise whole rows.
+    whole = num_works == batch_size and num_partial == 0
+    writes_ok = num_partial > 0 or (
+        plan_writes_ok(parallel, num_works, 0x5A)
+        and plan_writes_ok(scan, num_works, 0x3C)
+    )
+    ret = {"gfx": get_gfx(), "num_works": num_works, "whole": whole}
+    nbytes = planner_nbytes(golden, batch_size, num_works, num_groups, num_partial)
+    time_planners(inputs, out_meta, fp8, fp8, num_iters, nbytes, ret)
+    with _env(_WHOLE_ROWS_ENV, "0"):
+        _, scan_us = run_perftest(
+            call_metadata,
+            inputs,
+            alloc_outputs(out_meta),
+            fp8,
+            fp8,
+            num_iters=num_iters,
+        )
+    ret["scan us"] = round(scan_us, 3)
+    # The scan is 100x slower than the whole-row pass at 4097+ batches, so a
+    # pass that does not run cannot hide under 2x.
+    ret["fired"] = ret["parallel us"] * 2 < scan_us
+    must_fire = tail == "none" and batch_size >= 4097
+    ret["parallel err"] = max(mism.values())
+    ret["serial err"] = max(mism_serial.values())
+    ret["match"] = (
+        ok
+        and writes_ok
+        and (not whole_input or (ok_serial and whole))
+        and (ret["fired"] or not must_fire)
+    )
+    return ret
+
+
 def check_intra_batch_kv_coverage(
     nhead, dtype, kvtype, kv_lens=None, kv_granularity=None
 ):
@@ -713,6 +841,20 @@ def main():
         default=DEFAULT_QO_NHEADS,
         help="q-heads for the non-uniform bf16 sweep (96 folds on gfx942).",
     )
+    parser.add_argument(
+        "--whole-row-batch",
+        type=int,
+        nargs="*",
+        default=DEFAULT_WHOLE_ROW_BATCHES,
+        help="Batch counts for the whole-row sweep (1 to kv_granularity keys a batch).",
+    )
+    parser.add_argument(
+        "--whole-row-gran",
+        type=int,
+        nargs="*",
+        default=DEFAULT_WHOLE_ROW_GRANS,
+        help="kv_granularity values for the whole-row sweep (powers of 2).",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--num-iters", type=int, default=101)
     args = parser.parse_args()
@@ -767,6 +909,26 @@ def main():
             pd.DataFrame(nonuniform_rows).to_markdown(index=False),
         )
 
+    whole_row_rows = [
+        test_whole_row_metadata(
+            batch_size,
+            kv_gran,
+            max_split,
+            tail,
+            whole_row_nhead(),
+            args.seed,
+            args.num_iters,
+        )
+        for batch_size, kv_gran, max_split, tail in itertools.product(
+            args.whole_row_batch, args.whole_row_gran, WHOLE_ROW_SPLITS, WHOLE_ROW_TAILS
+        )
+    ]
+    if whole_row_rows:
+        aiter.logger.info(
+            "mla metadata whole-row summary (markdown):\n%s",
+            pd.DataFrame(whole_row_rows).to_markdown(index=False),
+        )
+
     assert rows, (
         "the sweep ran no shapes -- an empty axis would otherwise report a pass "
         "without comparing anything"
@@ -775,6 +937,9 @@ def main():
     assert all(
         row["match"] for row in nonuniform_rows
     ), "non-uniform MLA metadata left the folded Q layout or diverged across planners"
+    assert all(
+        row["match"] for row in whole_row_rows
+    ), "whole-row MLA metadata diverged from the serial planner or split a batch"
 
     test_intra_batch_kv_coverage()
     test_varlen_qo_matches_uniform()
