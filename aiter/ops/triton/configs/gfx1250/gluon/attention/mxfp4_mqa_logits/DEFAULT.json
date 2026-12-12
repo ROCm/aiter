@@ -1,0 +1,146 @@
+{
+    "prefill": {
+        "KV_LEQ_4096": {
+            "BM": 2,
+            "NUM_WARPS": 4,
+            "BLOCK_KV": 128,
+            "SUB_N": 16,
+            "NUM_BUFFERS": 2,
+            "waves_per_eu": 4,
+            "HEADSUM_MMA": 1,
+            "KEY_VEC": 4,
+            "K_EARLY": 1,
+            "K_WIDE": 1,
+            "MIN_TILES_PER_SPLIT": 4,
+            "TARGET_PROGRAMS": 1536,
+            "MIN_PROGRAMS": 256,
+            "SMALL_ROWS": 32,
+            "small": {
+                "BM": 1,
+                "NUM_WARPS": 4,
+                "BLOCK_KV": 128,
+                "SUB_N": 32,
+                "NUM_BUFFERS": 3,
+                "waves_per_eu": 0,
+                "MIN_TILES_PER_SPLIT": 2,
+                "HEADSUM_MMA": 0,
+                "KEY_VEC": 2,
+                "K_EARLY": 0,
+                "K_WIDE": 1
+            }
+        },
+        "KV_LEQ_8192": {
+            "BM": 2,
+            "NUM_WARPS": 4,
+            "BLOCK_KV": 128,
+            "SUB_N": 16,
+            "NUM_BUFFERS": 2,
+            "waves_per_eu": 4,
+            "HEADSUM_MMA": 1,
+            "KEY_VEC": 4,
+            "K_EARLY": 1,
+            "K_WIDE": 1,
+            "MIN_TILES_PER_SPLIT": 2,
+            "TARGET_PROGRAMS": 1024,
+            "MIN_PROGRAMS": 256,
+            "SMALL_ROWS": 32,
+            "small": {
+                "BM": 1,
+                "NUM_WARPS": 4,
+                "BLOCK_KV": 128,
+                "SUB_N": 32,
+                "NUM_BUFFERS": 3,
+                "waves_per_eu": 0,
+                "MIN_TILES_PER_SPLIT": 2,
+                "HEADSUM_MMA": 0,
+                "KEY_VEC": 2,
+                "K_EARLY": 0,
+                "K_WIDE": 1
+            }
+        },
+        "KV_LEQ_16384": {
+            "BM": 2,
+            "NUM_WARPS": 4,
+            "BLOCK_KV": 256,
+            "SUB_N": 16,
+            "NUM_BUFFERS": 2,
+            "waves_per_eu": 4,
+            "HEADSUM_MMA": 1,
+            "KEY_VEC": 4,
+            "K_EARLY": 0,
+            "K_WIDE": 1,
+            "MIN_TILES_PER_SPLIT": 2,
+            "TARGET_PROGRAMS": 1024,
+            "MIN_PROGRAMS": 256,
+            "SMALL_ROWS": 32,
+            "small": {
+                "BM": 1,
+                "NUM_WARPS": 4,
+                "BLOCK_KV": 128,
+                "SUB_N": 32,
+                "NUM_BUFFERS": 3,
+                "waves_per_eu": 0,
+                "MIN_TILES_PER_SPLIT": 2,
+                "HEADSUM_MMA": 0,
+                "KEY_VEC": 2,
+                "K_EARLY": 0,
+                "K_WIDE": 1
+            }
+        },
+        "any": {
+            "BM": 2,
+            "NUM_WARPS": 4,
+            "BLOCK_KV": 256,
+            "SUB_N": 16,
+            "NUM_BUFFERS": 2,
+            "waves_per_eu": 4,
+            "HEADSUM_MMA": 1,
+            "KEY_VEC": 4,
+            "K_EARLY": 0,
+            "K_WIDE": 1,
+            "MIN_TILES_PER_SPLIT": 8,
+            "TARGET_PROGRAMS": 4096,
+            "MIN_PROGRAMS": 512,
+            "SMALL_ROWS": 32,
+            "small": {
+                "BM": 1,
+                "NUM_WARPS": 4,
+                "BLOCK_KV": 128,
+                "SUB_N": 32,
+                "NUM_BUFFERS": 3,
+                "waves_per_eu": 0,
+                "MIN_TILES_PER_SPLIT": 2,
+                "HEADSUM_MMA": 0,
+                "KEY_VEC": 2,
+                "K_EARLY": 0,
+                "K_WIDE": 1
+            }
+        }
+    },
+    "paged": {
+        "NEXT_N_LEQ_1": {
+            "BM": 1,
+            "TARGET_PROGRAMS": 4096,
+            "NUM_BUFFERS": 3,
+            "SUB_N": 32
+        },
+        "NEXT_N_LEQ_2": {
+            "BM": 2,
+            "TARGET_PROGRAMS": 2048,
+            "NUM_BUFFERS": 3,
+            "SUB_N": 32
+        },
+        "NEXT_N_LEQ_4": {
+            "BM": 1,
+            "TARGET_PROGRAMS": 2048,
+            "NUM_BUFFERS": 3,
+            "SUB_N": 32
+        },
+        "any": {
+            "BM": 2,
+            "TARGET_PROGRAMS": 1024,
+            "NUM_BUFFERS": 4,
+            "SUB_N": 32
+        }
+    }
+}
