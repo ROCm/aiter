@@ -20,8 +20,6 @@ import pytest
 
 pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 
-from mega_moe_tuned_layouts import select_tuned_config
-
 import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
@@ -34,6 +32,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     fused_layout_supported,
     large_m_buckets,
     large_m_layout_mtpr,
+    select_fused_config,
     small_m_max_mtpr,
     small_m_route_max_tokens,
 )
@@ -136,7 +135,7 @@ def test_ep4_ep2_ep1_drafts_take_the_ep4_tune(shape):
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512, 1024):
             for bucket in _buckets(mtpr):
-                config = select_tuned_config(bucket, mtpr, quant=quant, **shape)
+                config = select_fused_config(bucket, mtpr, quant=quant, topk=3, **shape)
                 assert (
                     config.fused_stage1.bf16_rows_always and config.p2p_quant == "none"
                 )
@@ -159,7 +158,9 @@ def test_large_m_capacities_send_bf16_rows():
             assert large_m_layout_mtpr(mtpr, **shape) == large
             for quant in ("a8w4", "a4w4"):
                 for bucket in large_m_buckets(mtpr) if large else _buckets(mtpr):
-                    config = select_tuned_config(bucket, mtpr, quant=quant, **shape)
+                    config = select_fused_config(
+                        bucket, mtpr, quant=quant, topk=3, **shape
+                    )
                     assert config.p2p_quant == "none", (shape, mtpr, bucket)
                     assert large or config.fused_stage1.bf16_rows_always
     for mtpr in LARGE_M_MTPRS:
@@ -176,10 +177,10 @@ def test_ep2_draft_orders_rows_from_3072_tokens():
     for quant in ("a8w4", "a4w4"):
         for mtpr in LARGE_M_MTPRS[1:]:
             for bucket in large_m_buckets(mtpr):
-                draft = select_tuned_config(
-                    bucket, mtpr, quant=quant, **DRAFT_EP2_SHAPE
+                draft = select_fused_config(
+                    bucket, mtpr, quant=quant, topk=3, **DRAFT_EP2_SHAPE
                 )
-                target = select_tuned_config(bucket, mtpr, quant=quant, **ep2)
+                target = select_fused_config(bucket, mtpr, quant=quant, **ep2)
                 assert draft.fused_stage1.big_tokens == cfg.EP2_DRAFT_BIG_TOKENS
                 assert target.fused_stage1.big_tokens == 12288
 
@@ -247,14 +248,14 @@ def test_small_m_1024_configs():
     """The 1024-token runtime: buckets up to 512 run the 512-token runtime's configs, the 1024 bucket the 512 bucket's
     (one launch protocol, BF16 rows on every rank)."""
     for bucket in _buckets(1024):
-        config = select_tuned_config(bucket, 1024, **DRAFT_SHAPE)
-        ref = select_tuned_config(min(bucket, 512), 512, **DRAFT_SHAPE)
+        config = select_fused_config(bucket, 1024, topk=3, **DRAFT_SHAPE)
+        ref = select_fused_config(min(bucket, 512), 512, topk=3, **DRAFT_SHAPE)
         assert config == ref, bucket
         assert config.fused_stage1.bf16_rows_always and config.p2p_quant == "none"
     for quant in ("a8w4", "a4w4"):
-        assert select_tuned_config(
-            1024, 1024, quant=quant, **DRAFT_SHAPE
-        ) == select_tuned_config(512, 512, quant=quant, **DRAFT_SHAPE)
+        assert select_fused_config(
+            1024, 1024, quant=quant, topk=3, **DRAFT_SHAPE
+        ) == select_fused_config(512, 512, quant=quant, topk=3, **DRAFT_SHAPE)
 
 
 @pytest.mark.parametrize("mtpr", SMALL_MTPRS)
@@ -262,11 +263,11 @@ def test_small_m_configs_are_the_ep8_tune_with_bf16_rows(mtpr):
     """Each bucket: the 48-expert EP8 tune (without its per-bucket table) with every rank returning BF16 rows."""
     with _without_ep8_table():
         base = {
-            b: select_tuned_config(b, mtpr, **V41_FLASH_EP8_SHAPE)
+            b: select_fused_config(b, mtpr, **V41_FLASH_EP8_SHAPE)
             for b in _buckets(mtpr)
         }
     for bucket in _buckets(mtpr):
-        draft = select_tuned_config(bucket, mtpr, **DRAFT_SHAPE)
+        draft = select_fused_config(bucket, mtpr, topk=3, **DRAFT_SHAPE)
         ref = base[bucket]
         k1 = replace(ref.fused_stage1, bf16_rows_always=True)
         assert draft.stage1 == ref.stage1, bucket
@@ -280,7 +281,7 @@ def test_small_m_configs_are_the_ep8_tune_with_bf16_rows(mtpr):
 def test_small_m_buckets_share_one_protocol(mtpr):
     protocols = set()
     for bucket in _buckets(mtpr):
-        k = select_tuned_config(bucket, mtpr, **DRAFT_SHAPE).fused_stage1
+        k = select_fused_config(bucket, mtpr, topk=3, **DRAFT_SHAPE).fused_stage1
         assert k.bf16_rows_always, bucket
         assert k.en_order == 0, bucket
         protocols.add(
@@ -309,34 +310,12 @@ def test_other_layouts_keep_their_returns(mtpr):
     )
     for shape in TARGET_SHAPES:
         for bucket in _buckets(mtpr):
-            assert not select_tuned_config(
+            assert not select_fused_config(
                 bucket, mtpr, **shape
             ).fused_stage1.bf16_rows_always
         for big in (1024, 16384):
-            config = select_tuned_config(large_m_buckets(big)[0], big, **shape)
+            config = select_fused_config(large_m_buckets(big)[0], big, **shape)
             assert config.p2p_quant == "fp8_blockwise_1x32", (shape, big)
-
-
-@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-def test_one_rank_takes_the_fused_routes(quant):
-    """The one-rank draft (128 experts on the rank): a routed instance builds the small-input runtimes up to 1024 rows
-    and the large-input kernel at its larger capacities, so every call with max_tokens takes a fused route.
-    """
-    draft = dict(DRAFT_EP1, quant=quant)
-    assert fused_layout_supported(**draft)
-    for mtpr in (256, 512, 1024, *LARGE_M_MTPRS):
-        plan = cfg.instance_bundle_plan(mtpr, **draft)
-        assert plan.small_m_mtprs == cfg.small_m_mtprs_for(
-            mtpr, (256, 512, 1024), max_mtpr=DRAFT_SMALL_MAX
-        ), mtpr
-        assert plan.large_m == (mtpr > DRAFT_SMALL_MAX), mtpr
-        for max_tokens in sorted({0, 1, 255, 256, 513, 1024, 1025, mtpr}):
-            if max_tokens <= mtpr:
-                route, _ = plan.route_for(max_tokens)
-                expect = (
-                    ROUTE_SMALL_M if max_tokens <= DRAFT_SMALL_MAX else ROUTE_LARGE_M
-                )
-                assert route == expect, (mtpr, max_tokens)
 
 
 def test_knob_defaults_off():

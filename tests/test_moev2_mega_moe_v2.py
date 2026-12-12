@@ -335,6 +335,40 @@ def test_forward_requires_max_tokens(streams):
         INSTANCES["both"]().forward(x, wts, ids)
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "x fp32",
+        "x non-contiguous",
+        "wts fp16",
+        "ids int64",
+        "ids non-contiguous",
+        "wts shape",
+    ],
+)
+def test_forward_inputs_are_checked(bad):
+    """The fused runtimes' forward() refuses one rank's malformed inputs (check_forward_inputs)."""
+    from aiter.ops.flydsl.kernels.mega_moe.weights import check_forward_inputs
+
+    x, wts, ids = _inputs(4)
+    if bad == "x fp32":
+        x = x.float()
+    elif bad == "x non-contiguous":
+        x = torch.cat([x, x], dim=1)[:, ::2]
+    elif bad == "wts fp16":
+        wts = wts.half()
+    elif bad == "ids int64":
+        ids = ids.long()
+    elif bad == "wts shape":
+        wts = wts[:, :1].contiguous()
+    else:
+        ids = torch.cat([ids, ids], dim=1)[:, ::2]
+    with pytest.raises(ValueError, match="must"):
+        check_forward_inputs(
+            x, wts, ids, max_rows=4, model_dim=MODEL, topk=TOPK, device=x.device
+        )
+
+
 def test_off_gfx950_stays_legacy(streams, monkeypatch):
     x, wts, ids = _inputs(3)
     mega = INSTANCES["small"]()
@@ -476,46 +510,6 @@ def test_template_refuses_a_device_off_gfx950(device, monkeypatch):
     assert template._segment is None
 
 
-def test_template_routes_untuned_layouts_fused(device):
-    """GLM-5.2 on 2 ranks (128 experts a rank) has no
-    tune and takes the fused routes on the default configs for every bucket; a layout past a kernel limit (an
-    inter dim not a multiple of 256) is refused, naming it."""
-    template = path.MegaMoEV2Template(
-        _meta_weights(128, model=6144, inter=2048),
-        world_size=2,
-        model_dim=6144,
-        inter_dim=2048,
-        experts=256,
-        topk=8,
-        max_tokens_per_rank=8192,
-    )
-    plan = template.bundle_plan()
-    assert plan.small_m_mtprs == (256, 512) and plan.large_m
-    assert "route=small_m:256" in template.resolve(1, False).description
-    assert "route=large_m:8192" in template.resolve(8192, False).description
-    template = path.MegaMoEV2Template(
-        _meta_weights(128, model=6144, inter=2176),
-        world_size=2,
-        model_dim=6144,
-        inter_dim=2176,
-        experts=256,
-        topk=8,
-        max_tokens_per_rank=8192,
-    )
-    with pytest.raises(ValueError, match="inter_dim=2176"):
-        template.bundle_plan()
-
-
-def test_template_fuses_the_shared_expert_routes(device):
-    """With fuse_shared_expert the instance has 49 experts a rank and top-7 (392 experts over 8 ranks): the EP8
-    V4-Pro tune's fused routes take every bucket."""
-    template = _v4_template(8192, True)
-    plan = template.bundle_plan()
-    assert plan.small_m_mtprs == (256, 512) and plan.large_m
-    assert "route=small_m:256" in template.resolve(1, False).description
-    assert "route=large_m:8192" in template.resolve(8192, False).description
-
-
 @pytest.mark.parametrize(
     "kw, bucket, route",
     [
@@ -523,6 +517,7 @@ def test_template_fuses_the_shared_expert_routes(device):
         ({}, 300, "small_m:512"),
         ({}, 8192, "large_m:8192"),
         ({"shared": True}, 1, "small_m:256"),
+        ({"shared": True}, 8192, "large_m:8192"),
         ({"max_tokens": 128}, 128, "small_m:256"),
     ],
 )

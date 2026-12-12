@@ -702,7 +702,7 @@ def _file_routes(shape, rank, device):
 
 def make_inputs(tokens, rank, world, model_dim, experts, topk, route, hot_bias, device):
     """Activations and routes of one rank: ``route`` picks the generator (hot-rank0, rank-balanced-hot,
-    rank-balanced-last, rank-mixed-skew; any other: uniform top-k), ``hot_bias`` its skew.
+    rank-mixed-skew; any other: uniform top-k), ``hot_bias`` its skew.
     """
     import torch
 
@@ -717,14 +717,12 @@ def make_inputs(tokens, rank, world, model_dim, experts, topk, route, hot_bias, 
     if route == "hot-rank0":
         scores[:, :local_experts] += hot_bias
     values, ids = torch.topk(scores, topk, dim=-1)
-    if route in ("rank-balanced-hot", "rank-balanced-last", "rank-mixed-skew"):
+    if route in ("rank-balanced-hot", "rank-mixed-skew"):
         destination_scores = torch.rand(
             (tokens, world), device=device, generator=generator
         )
         destination = torch.topk(destination_scores, topk, dim=-1).indices
-        if route == "rank-balanced-last":
-            hot = torch.ones_like(destination, dtype=torch.bool)
-        elif route == "rank-mixed-skew":
+        if route == "rank-mixed-skew":
             hot = destination < world // 2
         else:
             hot = (
@@ -734,8 +732,7 @@ def make_inputs(tokens, rank, world, model_dim, experts, topk, route, hot_bias, 
         cold_expert = torch.randint(
             1, local_experts, (tokens, topk), device=device, generator=generator
         )
-        hot_expert = local_experts - 1 if route == "rank-balanced-last" else 0
-        ids = destination * local_experts + torch.where(hot, hot_expert, cold_expert)
+        ids = destination * local_experts + torch.where(hot, 0, cold_expert)
         values = torch.randn(
             (tokens, topk), dtype=torch.float32, device=device, generator=generator
         )

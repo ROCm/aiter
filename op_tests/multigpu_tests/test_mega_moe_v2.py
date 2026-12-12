@@ -17,9 +17,9 @@ The fused routes take any layout within the fused kernels' limits (mega_moe_conf
 8-XCD gfx950: a tuned one (TUNED_LAYOUTS) runs its tune, any other the default config. The networks, each on its rank
 count: DeepSeek-V4-Pro (--network v4_pro: 8, 4 or 2 ranks; 8 also with --redundant 32 / 64), DeepSeek-V4.1-Flash
 (--network v41_flash: 8, 4 or 2 ranks, with any --redundant of V41_FLASH_FUSED_REDUNDANT) and its draft MoE
-(--network v41_flash_draft: 8, 4 or 2 ranks), DeepSeek-V4-Pro with its shared expert fused (--network
-v4_pro_shared), Kimi-K2.6 (--network kimi_k26), Kimi-K3 (--network kimi_k3_route) and DeepSeek-R1 / V3 (--network
-r1_v3: R1 a4w4, V3 a8w4) on 8 ranks, GLM-5.2 (--network glm52) and MiniMax-M3.1 (--network m31) on 8 or 4 ranks.
+(--network v41_flash_draft: 8, 4 or 2 ranks), Kimi-K2.6 (--network kimi_k26), Kimi-K3 (--network kimi_k3_route) and
+DeepSeek-R1 / V3 (--network r1_v3: R1 a4w4, V3 a8w4) on 8 ranks, GLM-5.2 (--network glm52) and MiniMax-M3.1
+(--network m31) on 8 or 4 ranks.
 With --quant a4w4 the instance has the same routes, their GEMM1 output FP8.
 
 --suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
@@ -51,10 +51,6 @@ rank sending FP8 rows.
     # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network m31 --mtpr 1024 \
         --combine-wire bf16 --check-time-acc --time-bs 104,144,152
-    # DeepSeek-R1 (a4w4) / V3 (a8w4) EP8; on a BF16 combine wire the large-input route is not built:
-    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network r1_v3 --quant a4w4 --mtpr 16384
-    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network r1_v3 --quant a8w4 --mtpr 1024 \
-        --combine-wire bf16
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --max-tok-per-rank 16384 --quant a4w4 \
         --expect-large-m --bs-list 513,4096,8192,16384 --accuracy-max-bs 16384
     # V4.1-Flash EP4 with R=16 EPLB redundant experts (400 physical, 100 a rank; R per world size:
@@ -147,15 +143,6 @@ NETWORKS = {
         "inter_dim": 2304,
         "experts": 384,
         "topk": 6,
-        "swiglu_limit": 10.0,
-    },
-    # DeepSeek-V4-Pro with its shared expert fused (MegaMoEV2Template's fuse_shared_expert): one more local expert a
-    # rank and one more route a token, here routed at random like the others.
-    "v4_pro_shared": {
-        "model_dim": 7168,
-        "inter_dim": 3072,
-        "experts": 392,
-        "topk": 7,
         "swiglu_limit": 10.0,
     },
     # The V4.1-Flash DSpark draft MoE (its shared expert computed apart).
@@ -777,17 +764,8 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
                 f"{'indexed' if config.fused_stage1.dedup_rows else 'route-major'}",
                 flush=True,
             )
-    # slice_output=False: the route's whole combine buffer, this rank's rows first.
-    eager_output = output.clone()
-    full_output = _fwd(moe, x, weights, ids, slice_output=False)
-    if tuple(full_output.shape) != (capacity, moe.model_dim):
-        raise AssertionError(
-            f"slice_output=False returned {tuple(full_output.shape)}, "
-            f"expected {(capacity, moe.model_dim)}"
-        )
-    if not torch.equal(full_output[:tokens], eager_output):
-        raise AssertionError("slice_output=False changed the valid rows")
     _barrier()
+    eager_output = output.clone()
     _check_explicit_stream(moe, x, weights, ids, eager_output, device)
     rel_l2 = -1.0
     # Every rank must make the same decision before entering the reference

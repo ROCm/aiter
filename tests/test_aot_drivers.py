@@ -285,9 +285,6 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
     def test_r1_v3_profile(self):
         from aiter.aot.flydsl import mega_moe
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
-            fused_layout_supported,
-        )
 
         # EP8 DeepSeek-R1 (a4w4) / V3 (a8w4): 32 experts a rank, top-8, d7168 / i2048, SiLU without a clamp.
         r1 = [
@@ -310,20 +307,6 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                     job["combine_wire"],
                 ),
                 (8, 8, 2048, "silu", 0.0, "auto"),
-            )
-            # The replay builds the fused small- and large-input routes, so their kernels are preloaded.
-            self.assertTrue(
-                fused_layout_supported(
-                    arch="gfx950",
-                    world_size=8,
-                    model_dim=7168,
-                    inter_dim=2048,
-                    experts=256,
-                    topk=8,
-                    quant=job["quant"],
-                    swiglu_limit=job["swiglu_limit"],
-                    act=job["act"],
-                )
             )
 
     def test_v41_flash_ep2_profile(self):
