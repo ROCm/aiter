@@ -49,6 +49,7 @@ from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.common import (
     check_no_overlap,
     check_norm_weight,
     check_tensor,
+    is_skinny_only_arch,
     mfma_bf16,
     norm_weight_f32,
     require_supported_arch,
@@ -968,6 +969,8 @@ _SKINNY_TWO_KERNEL = os.environ.get("AITER_GR_SKINNY_TWO_KERNEL", "1") == "1"
 # Chunked partial stores keep the two-kernel path within its register budget
 # through M=8. The unchunked fallback is limited to M=4.
 DECODE_MAX_M = 8 if _SKINNY_TWO_KERNEL else 4
+# Rollback switch for the single-launch decode kernel (RDNA4 only).
+_SKINNY_FUSED = os.environ.get("AITER_GR_SKINNY_FUSED", "1") == "1"
 # Whether the skinny decode path takes `fold_w=False` and applies the norm
 # weight itself. Callers can check it to skip `fold_norm_weight`.
 SKINNY_DECODE_UNFOLDED = _SKINNY_TWO_KERNEL
@@ -992,6 +995,8 @@ def skinny_decode_supported(
         )
 
         return skinny_supported(hidden, n_pad, hc_count, lowrank, waves_per_block)
+    if is_skinny_only_arch():  # the single-kernel schedule is wave64 only
+        return False
     stream_dim = hidden // hc_count
     return (
         n_pad % waves_per_block == 0
@@ -1033,7 +1038,9 @@ def flydsl_k1k2_skinny_decode(
     Inputs must satisfy :func:`validate_k1_inputs`; the op checks them before
     dispatch. ``block_output=None`` normalizes ``residual`` without a combine.
     """
-    require_supported_arch()
+    require_supported_arch(skinny=True)
+    if is_skinny_only_arch() and not _SKINNY_TWO_KERNEL:
+        raise NotImplementedError("the single-kernel skinny schedule is wave64 only")
     ctx, stream = stream_scope(stream, residual.device)
     with ctx:
         return _skinny_decode(
@@ -1086,6 +1093,31 @@ def _skinny_decode(
         and norm_weight.is_contiguous()
     )
     w = norm_weight.reshape(-1) if skinny_reads_bf16 else norm_weight_f32(norm_weight)
+    if _SKINNY_FUSED and fold_w and is_skinny_only_arch():
+        from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.fused import (
+            fused_supported,
+            skinny_fused,
+        )
+
+        if fused_supported(
+            hidden, n_pad, hc_count, lowrank, tokens, need_inj, residual.device
+        ):
+            r2, x, packed = skinny_fused(
+                residual,
+                block_output,
+                injection,
+                inj_stride,
+                w,
+                w_up,
+                w_down_merged,
+                lowrank,
+                hc_count,
+                eps,
+                stream,
+                need_inj,
+            )
+            inj_next = packed[:, lowrank : lowrank + hc_count] if need_inj else None
+            return r2, x, inj_next
     if _SKINNY_TWO_KERNEL:
         from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.skinny import (
             skinny_chunked_two_kernel,

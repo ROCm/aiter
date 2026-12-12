@@ -49,6 +49,9 @@ _MFMA_BF16 = {
     "gfx942": MfmaConfig(16, 16, 16),
 }
 
+# RDNA4: wave32 and no MFMA, so only the skinny (GEMV) decode path runs.
+_SKINNY_ONLY_ARCHES = ("gfx1200", "gfx1201")
+
 
 def arch_name(device=None) -> str:
     """Normalized GCN arch string (e.g. ``"gfx942"``) used as the routing key.
@@ -59,16 +62,36 @@ def arch_name(device=None) -> str:
     return get_gfx_runtime()
 
 
-def require_supported_arch(device=None) -> str:
+def is_skinny_only_arch(arch: str | None = None) -> bool:
+    """Whether ``arch`` (default: the live device) runs only the skinny decode path."""
+    return (arch_name() if arch is None else arch) in _SKINNY_ONLY_ARCHES
+
+
+def wave_size(arch: str | None = None) -> int:
+    """Wavefront width of ``arch`` (default: the live device)."""
+    return 32 if is_skinny_only_arch(arch) else 64
+
+
+def require_supported_arch(device=None, *, skinny: bool = False) -> str:
     """Live arch, or ``NotImplementedError`` if no kernel path was validated on it.
 
     Every public entry point calls this before dispatch: the skinny decode relies
     on the gfx942/gfx950 cache policy and the tiled paths on their MFMA shapes.
+    ``skinny=True`` also admits the RDNA4 arches, whose skinny decode is the only
+    path (see :func:`is_skinny_only_arch`); the caller must reject other shapes.
     """
     arch = arch_name(device)
+    if arch in _SKINNY_ONLY_ARCHES:
+        if skinny:
+            return arch
+        raise NotImplementedError(
+            f"two-stage HC gated-residual on {arch!r} has only the skinny decode "
+            "path (tokens <= DECODE_MAX_M); use the Triton chain for other shapes"
+        )
     if arch not in _MFMA_BF16:
         raise NotImplementedError(
-            f"two-stage HC gated-residual supports {sorted(_MFMA_BF16)}, got {arch!r}"
+            f"two-stage HC gated-residual supports "
+            f"{sorted(_MFMA_BF16) + list(_SKINNY_ONLY_ARCHES)}, got {arch!r}"
         )
     return arch
 
