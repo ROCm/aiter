@@ -1354,7 +1354,7 @@ def test_mha_v4_sparse_rejects_ragged_key_length_on_a_padded_row():
 
 
 def test_mha_v4_sparse_rejects_per_batch_key_lengths():
-    """BF16 Q/V so the varlen capability gate cannot fire; only the sparse guard can raise."""
+    """BF16 Q/V so the key-length capability gate cannot fire; only the sparse guard can raise."""
     q = torch.zeros((1, 256, 2, 128), dtype=torch.bfloat16)
     # A literal tile count, not _default_kv_tile(): the guard runs before mask geometry is
     # checked, and the manifest read would raise here on an architecture with no sparse row.
@@ -1379,7 +1379,7 @@ def test_mha_v4_packed_sparse_rejects_per_batch_key_lengths():
     """mha_v4 guards this too, but the MX recipes return through launchers it never reaches.
 
     Matching "sorted-sparse" rather than the shared "per-batch key lengths" phrase is what keeps
-    this pinned to the sparse guard: FP8 is not varlen-capable, so _check_varlen_capable would
+    this pinned to the sparse guard: FP8 takes no key lengths, so _check_key_lengths_capable would
     otherwise raise NotImplementedError here too and the test would pass with the guard removed.
     """
     heads = 2
@@ -3020,6 +3020,36 @@ def test_mha_v4_sol_rejects_unsupported_head_dims(head_dim):
     dummy = torch.zeros((1, 256, 1, head_dim), device="cuda", dtype=torch.bfloat16)
     with expect_raises(ValueError, match="head dimension 64, 128 or 256"):
         mha_v4_sol(dummy, dummy, dummy, fp8, fp8, fp8)
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@_requires_sol_row(_SOL_ATTN_FP8)
+@parametrize("pooled", ["mean_k", "mean_v"])
+def test_mha_v4_sol_rejects_pooled_operands_past_4gib(pooled):
+    # Batches 2 GiB apart: the third starts at 4 GiB, where a 32-bit offset wraps onto the first.
+    heads, batch, kv_tiles = 2, 3, 4
+    kv_tile = _default_kv_tile(mode=MHA_V4_SOL_MODE)
+    q, k, v = _sparse_fp8_operands(
+        sequence_k=kv_tiles * kv_tile, heads=heads, batch=batch
+    )
+    plan = sol_prepare(
+        q.quantized,
+        k.quantized,
+        v.quantized,
+        beta=0.4,
+        num_heads=heads,
+        BLOCK_N=kv_tile,
+    )
+    compact = plan[pooled]
+    batch_stride = 1 << 31
+    strides = (batch_stride, *compact.stride()[1:])
+    extent = 1 + sum((n - 1) * s for n, s in zip(compact.shape, strides))
+    storage = torch.empty(extent, device=compact.device, dtype=torch.uint8)
+    wide = storage.view(compact.dtype).as_strided(compact.shape, strides)
+    wide.copy_(compact)
+    operand = "K" if pooled == "mean_k" else "V"
+    with expect_raises(RuntimeError, match=f"pooled {operand} spans .* past the 4 GiB"):
+        _sol_attn_launch(q, k, v, plan, **{pooled: wide})
 
 
 def _e8m0_operand(batch, seqlen, heads, head_dim, decades=12.0, seed=0):

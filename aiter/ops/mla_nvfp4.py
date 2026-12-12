@@ -267,9 +267,62 @@ def mla_nvfp4_decode_prep(
         )
 
 
+# In the decode prep's module: it shares that kernel's tile requantization.
+@compile_ops(
+    "module_mla_nvfp4_decode_prep",
+    fc_name="mla_nvfp4_prefill_update_cache",
+    develop=True,
+)
+def _mla_nvfp4_prefill_update_cache(
+    k_nope: torch.Tensor,
+    k_rope: torch.Tensor,
+    gather: torch.Tensor,
+    page_ids: torch.Tensor,
+    tile_ids: torch.Tensor,
+    valid_tokens: torch.Tensor,
+    kv_nope: torch.Tensor,
+    kv_aux: torch.Tensor,
+) -> None: ...
+
+
+def mla_nvfp4_prefill_update_cache(
+    k_nope: torch.Tensor,
+    k_rope: torch.Tensor,
+    gather: torch.Tensor,
+    page_ids: torch.Tensor,
+    tile_ids: torch.Tensor,
+    valid_tokens: torch.Tensor,
+    kv_nope: torch.Tensor,
+    kv_aux: torch.Tensor,
+) -> None:
+    """A prefill step's tiles into the page64 cache, one launch per layer.
+
+    Tile t is rows ``gather[t * 16 + r]`` (r < valid_tokens[t]) of BF16
+    k_nope[N,512] and k_rope[N,64] (after RoPE), requantized into page
+    page_ids[t], tile tile_ids[t] of kv_nope[P,16384] / kv_aux[P,8192] as
+    mla_nvfp4_update_cache writes the gathered [T,16,576] tiles (N16 AUX), for
+    finite values (a block holding an Inf or a NaN in a valid row may differ, as
+    in mla_nvfp4_decode_prep, whose requantization this shares). The tiles are
+    never built. Rows at or past valid_tokens[t], and rows whose gather index
+    is outside [0, N), are not read and get zero codes and 0x7F scales; a
+    tile of page -1 writes nothing.
+
+    k_nope and k_rope need a unit last stride and 16-byte aligned rows (a
+    [N,576] latent's two slices qualify). gather is int32 or int64 [T*16];
+    page_ids, tile_ids and valid_tokens are int32 [T]; the cache planes are
+    contiguous. Each (page, tile) occurs once, and the caller keeps the page
+    ids in the cache. gfx1250 only. Graph-safe; warm up before capture.
+    """
+    with torch.cuda.device(k_nope.device):
+        _mla_nvfp4_prefill_update_cache(
+            k_nope, k_rope, gather, page_ids, tile_ids, valid_tokens, kv_nope, kv_aux
+        )
+
+
 __all__ = [
     "mla_decode_nvfp4_fwd",
     "mla_nvfp4_decode_prep",
+    "mla_nvfp4_prefill_update_cache",
     "mla_nvfp4_quantize_q",
     "mla_nvfp4_update_cache",
     "prepare_mla_nvfp4_params",
