@@ -57,13 +57,19 @@ _DEFAULT_COMBINE_WARP_NUM = 8
 logger = logging.getLogger(__name__)
 
 
+def mori_shmem_create_tensor(shape, dtype):
+    """A tensor on mori's symmetric heap. A module-level name, so callers that
+    stand in for the heap (the MegaMoEV2 dry run) can patch it; mori itself is
+    imported only when it is called, so the op module does not need it."""
+    from mori.shmem import mori_shmem_create_tensor as create
+
+    return create(shape, dtype)
+
+
 def _zeroed_sym(shape, dtype):
     """A zeroed tensor on mori's symmetric heap (MegaMoE's shared buffers).
 
-    mori's heap is initialised first if an EP manager registered a group;
-    mori itself is imported only here, so the op module does not need it."""
-    from mori.shmem import mori_shmem_create_tensor
-
+    mori's heap is initialised first if an EP manager registered a group."""
     from aiter.dist.device_communicators.all2all import ensure_mori_shmem
 
     ensure_mori_shmem()
