@@ -7,9 +7,11 @@ import functools
 import torch
 
 from aiter.ops.flydsl import moe_kernels as _moe_kernels
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.mxfp4_kname import MXFP4_G1_VARIANTS
 
 
+@aot_factory("mxfp4_moe_gemm1")
 @functools.cache
 def _get_compiled_mxfp4_gemm1_port(
     BM,
@@ -33,6 +35,8 @@ def _get_compiled_mxfp4_gemm1_port(
     native_scale_layout=False,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
+    unsorted_topk=0,
 ):
     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
 
@@ -58,6 +62,8 @@ def _get_compiled_mxfp4_gemm1_port(
         native_scale_layout=native_scale_layout,
         num_waves=num_waves,
         k_wave=k_wave,
+        bf16_act_quant=bf16_act_quant,
+        unsorted_topk=unsorted_topk,
     )
 
 
@@ -113,6 +119,8 @@ def _assert_supported(
         raise NotImplementedError(
             "flydsl mxfp4 GEMM1 hidden prefetch requires inline quantization"
         )
+    if BK != 256:
+        raise NotImplementedError(f"flydsl mxfp4 GEMM1 requires BK==256, got BK={BK}")
     if D_HIDDEN % BK != 0:
         raise NotImplementedError(
             f"flydsl mxfp4 gemm1 requires D_HIDDEN (K) % {BK} == 0, got H={D_HIDDEN}"
@@ -137,10 +145,11 @@ def _assert_supported(
             f"flydsl mxfp4 gemm1 requires BN in (64, 128, 256), got {BN}"
         )
     if BN == 64 and not (
-        BM == 32 and a_dtype == "fp4" and out_dtype == "fp4" and not inline_quant
+        (BM == 32 and a_dtype == "fp4" and out_dtype == "fp4" and not inline_quant)
+        or (BM == 16 and inline_quant)
     ):
         raise NotImplementedError(
-            "flydsl mxfp4 GEMM1 BN64 is restricted to BM32 A4W4 non-inline"
+            "flydsl mxfp4 GEMM1 BN64 requires BM32 A4W4 non-inline or BM16 inline"
         )
     if num_waves not in (2, 4):
         raise NotImplementedError(
@@ -150,37 +159,50 @@ def _assert_supported(
         raise NotImplementedError(
             "flydsl mxfp4 GEMM1 two-wave specialization requires effective BN64"
         )
-    if native_scale_layout and not (BM == 16 and out_dtype == "fp4"):
+    if native_scale_layout and BM != 16:
         raise NotImplementedError(
-            "flydsl mxfp4 GEMM1 native scale layout requires BM16 FP4 output"
+            "flydsl mxfp4 GEMM1 native scale layout requires BM16 output"
         )
     if k_wave not in (1, 2, 4):
         raise NotImplementedError(
             f"flydsl mxfp4 GEMM1 requires k_wave in (1, 2, 4), got {k_wave}"
         )
     if k_wave > 1:
-        if BM != 32:
-            raise NotImplementedError("k_wave > 1 is currently restricted to BM32")
-        if inline_quant:
-            raise NotImplementedError("k_wave > 1 does not support inline quantization")
-        if num_waves * k_wave > 8:
+        if BM == 32 and not inline_quant:
+            max_waves = 8
+        elif BM == 16 and inline_quant:
+            max_waves = 16
+        else:
             raise NotImplementedError(
-                f"k_wave creates too many waves: {num_waves} * {k_wave} > 8"
+                "k_wave > 1 requires BM32 without inline quantization or BM16 inline"
+            )
+        if num_waves * k_wave > max_waves:
+            raise NotImplementedError(
+                f"k_wave creates too many waves: {num_waves} * {k_wave} > {max_waves}"
             )
         k_tiles = D_HIDDEN // BK
         if k_tiles % k_wave != 0:
             raise NotImplementedError(
                 f"D_HIDDEN/BK={k_tiles} must be divisible by k_wave={k_wave}"
             )
-        if k_tiles // k_wave < 2:
-            raise NotImplementedError(
-                f"k_wave leaves fewer than 2 K tiles per wave: {k_tiles // k_wave}"
-            )
-    if (BM, use_nt, inline_quant) not in MXFP4_G1_VARIANTS[a_dtype]:
+    if D_HIDDEN // BK // k_wave < 2:
+        raise NotImplementedError(
+            "flydsl mxfp4 GEMM1 requires at least 2 K tiles per wave, "
+            f"got D_HIDDEN/BK/k_wave={D_HIDDEN // BK // k_wave}"
+        )
+    # FP8 BM16 inline quant may also load B cached (no NT); kept out of
+    # MXFP4_G1_VARIANTS so the tuner's search space is unchanged.
+    variant = (BM, use_nt, inline_quant)
+    inline_cached = a_dtype == "fp8" and variant == (16, False, True)
+    if variant not in MXFP4_G1_VARIANTS[a_dtype] and not inline_cached:
         raise NotImplementedError(
             f"flydsl mxfp4 gemm1 unsupported variant "
             f"(a_dtype={a_dtype}, BM={BM}, use_nt={use_nt}, "
             f"inline_quant={inline_quant})"
+        )
+    if inline_quant and not use_nt and out_dtype != "fp8":
+        raise NotImplementedError(
+            "flydsl mxfp4 GEMM1 cached inline quantization requires FP8 output"
         )
 
 
@@ -205,6 +227,7 @@ def flydsl_mxfp4_gemm1(
     D_HIDDEN,
     D_INTER,
     topk,
+    hidden_row_stride_bytes=None,
     BN=256,
     BK=256,
     interleave=False,
@@ -220,8 +243,19 @@ def flydsl_mxfp4_gemm1(
     stream=None,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
+    topk_weights=None,
+    sorted_token_ids=None,
+    sorted_weights=None,
+    moe_buf=None,
 ):
-    """Launch GEMM1; v2 output keeps payload rows in expert-sorted order."""
+    """Launch GEMM1; v2 output keeps payload rows in expert-sorted order.
+
+    With ``topk_weights`` the routes are not sorted: ``sorted_expert_ids`` is
+    topk_ids, and GEMM1 writes ``sorted_token_ids``, ``sorted_weights`` and
+    ``cumsum_tensor`` (one BM block per route) and zeroes ``moe_buf``.
+    """
+    unsorted = topk_weights is not None
     _assert_supported(
         D_HIDDEN=D_HIDDEN,
         D_INTER=D_INTER,
@@ -242,6 +276,9 @@ def flydsl_mxfp4_gemm1(
         k_wave=k_wave,
     )
     from .kernels.mxfp4_gemm1 import gemm1_grid
+
+    if hidden_row_stride_bytes is None:
+        hidden_row_stride_bytes = hidden_states.stride(0) * hidden_states.element_size()
 
     launch = _get_compiled_mxfp4_gemm1_port(
         BM,
@@ -265,6 +302,8 @@ def flydsl_mxfp4_gemm1(
         native_scale_layout,
         num_waves,
         k_wave,
+        bf16_act_quant,
+        topk if unsorted else 0,
     )
     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
     _moe_kernels._run_compiled(
@@ -282,7 +321,12 @@ def flydsl_mxfp4_gemm1(
             inter_sorted_quant.data_ptr(),
             inter_sorted_shuffled_scale.data_ptr(),
             hidden_states.data_ptr(),
+            int(hidden_row_stride_bytes),
             0 if bias is None else bias.data_ptr(),
+            *(
+                t.data_ptr() if unsorted else 0
+                for t in (topk_weights, sorted_token_ids, sorted_weights, moe_buf)
+            ),
             torch.cuda.current_stream() if stream is None else stream,
         ),
     )

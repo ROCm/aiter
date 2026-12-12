@@ -309,15 +309,17 @@ if _HAVE_TRITON:
         SEPARATE_OUTPUT: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         blk = pid * BLOCK_N + tl.arange(0, BLOCK_N)  # [BN]
         m = blk < n_blocks
         # decode block id: blk = ((bh*nT + t)*128 + d_row)*4 + kvblk
         kvblk = blk % 4
         physical_d = (blk // 4) % 128
         d_row = physical_d
-        t = (blk // 512) % nT
-        bh = blk // (512 * nT)
+        # Divide twice: 512 * nT is int32 and wraps once nT reaches 2^22.
+        tile_row = blk // 512
+        t = tile_row % nT
+        bh = tile_row // nT
         bb = bh // h_kv
         hh = bh % h_kv
         n = physical_d // 32
@@ -370,7 +372,7 @@ if _HAVE_TRITON:
             tl.store(scale_ptr + scale_off, sb, mask=m)
             if pid == 0:
                 tail = tl.arange(0, 256)
-                tl.store(out_ptr + n_blocks * 24 + tail, 0)
+                tl.store(out_ptr + n_blocks.to(tl.int64) * 24 + tail, 0)
         else:
             scale_off = base + 12288 + physical_d * 4 + kvblk
             tl.store(out_ptr + scale_off, sb, mask=m)
@@ -616,6 +618,42 @@ def _k_lds_src_within(nt: int, total: int, h: int, device):
     return g
 
 
+def fill_fp6_k_scale_tails(buf: "torch.Tensor", scale: "torch.Tensor") -> None:
+    """Write every 128-token tile's 1024B K-scale tail of a flat MXFP6 K buffer, in place.
+
+    buf : contiguous 1D uint8 buffer of [b, h, n_tiles * FP6_K_TILE_BYTES] K tiles, laid out as
+          reorder_fp6_k_lds_order_triton lays them out; trailing slack may follow.
+    scale : contiguous uint8 E8M0 K scales [b, sk, h, 4], the plain image the tails gather from.
+    Each tail is Region A (unshifted) + Region B (pre-shifted +1 byte, so the kernel MFMA op_sel
+    picks dblk1/dblk3 with no runtime shift); rows past sk read as zero.
+    """
+    assert _HAVE_TRITON, "triton/torch unavailable"
+    b, sk, h, groups = scale.shape
+    assert groups == FP6_K_SCALE_VALUES_PER_TOKEN, scale.shape
+    assert scale.dtype == torch.uint8 and scale.is_contiguous(), (
+        scale.dtype,
+        scale.stride(),
+    )
+    assert buf.dim() == 1 and buf.dtype == torch.uint8 and buf.is_contiguous(), (
+        buf.shape,
+        buf.dtype,
+    )
+    assert buf.device == scale.device, (buf.device, scale.device)
+    nt = (sk + _K_TILE_TOKENS - 1) // _K_TILE_TOKENS
+    assert buf.numel() >= b * h * nt * _K_TILE_BYTES, (buf.numel(), b, h, nt)
+    _fill_k_scale_tail_kernel[(b * h * nt,)](
+        scale.view(-1),
+        buf,
+        sk,
+        h,
+        nt,
+        TILE_BYTES=_K_TILE_BYTES,
+        SCALE_TAIL_OFFSET=_K_SCALE_TAIL_OFFSET,
+        BLOCK=1024,
+        num_warps=4,
+    )
+
+
 def reorder_fp6_k_lds_order_triton(
     packed: "torch.Tensor",
     scale: "torch.Tensor",
@@ -684,20 +722,9 @@ def reorder_fp6_k_lds_order_triton(
         BLOCK=BLOCK,
         num_warps=4,
     )
-    # Fill the per-tile 1024B scale tail: Region A (unshifted) + Region B (pre-shifted +1 byte, so
-    # the kernel MFMA op_sel picks dblk1/dblk3 with no runtime shift). The B pre-shift reads 1 byte
-    # past the last token's scale on the final tile -> the +256 buf slack keeps it mapped.
-    _fill_k_scale_tail_kernel[(b * h * nt,)](
-        scale.reshape(-1),
-        buf,
-        sk,
-        h,
-        nt,
-        TILE_BYTES=_K_TILE_BYTES,
-        SCALE_TAIL_OFFSET=_K_SCALE_TAIL_OFFSET,
-        BLOCK=1024,
-        num_warps=4,
-    )
+    # Fill the per-tile 1024B scale tail. The B pre-shift reads 1 byte past the last token's scale
+    # on the final tile -> the +256 buf slack keeps it mapped.
+    fill_fp6_k_scale_tails(buf, scale)
     k_view = buf.as_strided(
         (b, sk, h, _K_PACKED_ROW_BYTES),
         (k_bs, _K_SEQ_STRIDE_BYTES, k_hs, 1),
