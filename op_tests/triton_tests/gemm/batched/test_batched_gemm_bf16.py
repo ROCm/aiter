@@ -119,6 +119,19 @@ def test_batched_gemm_bf16(dtype, b, m, n, k, output, backend, kernel_type):
     torch.testing.assert_close(a, b, atol=0.01, rtol=1e-2)
 
 
+# Kimi-K3.1's W_UV projection: one M per tile of its gfx950 config
+# (BATCHED_GEMM-A16W16-B=96-N=128-K=512.json), and one M on DEFAULT's tile.
+@pytest.mark.parametrize("m", [100, 200, 1000, 2048, 8200])
+def test_batched_gemm_bf16_wuv(m):
+    torch.cuda.empty_cache()
+    x, weight, bias, _ = generate_batched_gemm_a16w16_inputs(
+        96, m, 128, 512, "bf16", False
+    )
+    a = run_torch(x, weight, bias, torch.bfloat16)
+    b = run_triton(x, weight, bias, torch.bfloat16, backend="triton")
+    torch.testing.assert_close(a, b, atol=0.01, rtol=1e-2)
+
+
 @pytest.mark.parametrize(
     "dtype, b, m, n, k, layout, output",
     [
