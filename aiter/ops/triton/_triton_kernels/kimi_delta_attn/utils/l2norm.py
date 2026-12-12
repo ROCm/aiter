@@ -25,7 +25,8 @@ def l2norm_fwd_kernel1(
     STORE_RSTD: tl.constexpr,
 ):
     """L2 normalize per row, D > 512 (one row per program)."""
-    i_t = tl.program_id(0)
+    # int64 row index: T * D can pass 2**31 for long flattened inputs.
+    i_t = tl.program_id(0).to(tl.int64)
     X += i_t * D
     Y += i_t * D
     cols = tl.arange(0, BD)
@@ -91,7 +92,8 @@ def l2norm_fwd(
         ``(y, rstd)`` where ``rstd`` is ``None`` when ``need_rstd=False``.
     """
     x_shape_og = x.shape
-    x = x.view(-1, x.shape[-1])
+    # The kernels assume row stride D. Pack strided or expanded views.
+    x = x.reshape(-1, x.shape[-1]).contiguous()
     if output_dtype is None:
         y = torch.empty_like(x)
     else:

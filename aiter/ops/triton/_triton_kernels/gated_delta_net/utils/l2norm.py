@@ -53,7 +53,8 @@ def l2norm_fwd_kernel1(
     dead-code-eliminated and the caller may pass any placeholder tensor
     as ``Rstd``.
     """
-    i_t = tl.program_id(0)
+    # int64 row index: T * D can pass 2**31 for long flattened inputs.
+    i_t = tl.program_id(0).to(tl.int64)
     X += i_t * D
     Y += i_t * D
     cols = tl.arange(0, BD)
@@ -84,7 +85,7 @@ def l2norm_bwd_kernel1(
     D,
     BD: tl.constexpr,
 ):
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     y += i_t * D
     dx += i_t * D
     dy += i_t * D
@@ -123,7 +124,7 @@ def l2norm_fwd_kernel(
     autotuned: the autotune dispatch + per-NB specialization overhead
     outweighs any tile-size gains for this small kernel.
     """
-    xoffset = tl.program_id(0) * BT
+    xoffset = tl.program_id(0).to(tl.int64) * BT
     row_idx = xoffset + tl.arange(0, BT)[:, None]
     xmask = row_idx < T
     col_idx = tl.arange(0, BD)[None, :]
@@ -164,7 +165,7 @@ def l2norm_bwd_kernel(
     NB: tl.constexpr,
     BT: tl.constexpr,
 ):
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
 
     _p_y_0 = (i_t * BT) + tl.arange(0, BT)
     _p_y_1 = (0) + tl.arange(0, BD)
@@ -231,7 +232,8 @@ def l2norm_fwd(
         which already pass the right flag.
     """
     x_shape_og = x.shape
-    x = x.reshape(-1, x.shape[-1])
+    # The kernels assume row stride D. Pack strided or expanded views.
+    x = x.reshape(-1, x.shape[-1]).contiguous()
     if output_dtype is None:
         y = torch.empty_like(x)
     else:
@@ -300,8 +302,9 @@ def l2norm_bwd(
         torch.Tensor: Gradient w.r.t. input, same shape as y.
     """
     y_shape_og = y.shape
-    y = y.view(-1, dy.shape[-1])
-    dy = dy.view(-1, dy.shape[-1])
+    # The kernels assume row stride D. Pack strided or expanded views.
+    y = y.reshape(-1, dy.shape[-1]).contiguous()
+    dy = dy.reshape(-1, dy.shape[-1]).contiguous()
     assert dy.shape == y.shape
     # allocate output
     dx = torch.empty_like(y)
