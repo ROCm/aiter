@@ -871,6 +871,10 @@ def run_replay(
     env = replay_env(arch, workers)
     env.update(config or {})
     env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
+    # The warm-up is what builds the AOT cache that run-only mode loads from,
+    # so a caller under FLYDSL_RUNTIME_RUN_ONLY=1 must not hand that to it:
+    # every export in the replay would refuse to compile.
+    env.pop("FLYDSL_RUNTIME_RUN_ONLY", None)
     started = time.time()
     timeout = _timeout()
     logger.info(f"FlyDSL AOT warm-up: {shlex.join(command)}")
