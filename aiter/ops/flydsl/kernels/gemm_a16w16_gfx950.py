@@ -340,8 +340,7 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     a_layout = "t" if param.a_is_transposed else "n"
     b_layout = "t" if param.b_is_transposed else "n"
     name += f"_l{a_layout}{b_layout}"
-    # The suffix invalidates native FlyDSL artifacts of an older HTI body.
-    name += "_phti_lds3" if param.use_half_tile_interleaved else "_pft"
+    name += "_phti" if param.use_half_tile_interleaved else "_pft"
     return name
 
 
@@ -811,46 +810,23 @@ def gemm_a16w16_gfx950_kernel(
                 thr_sA_s2r[None, None, block_k_iter],
                 frag_A_retile[None, None, block_k_iter],
             )
-            if const_expr(
-                (block_m, block_n) in ((224, 192), (192, 224)) and not param.is_split_k
-            ):
-                fx.gemm(
-                    tiled_mma,
-                    frag_C,
-                    frag_A_chunk,
-                    frag_B[None, None, block_k_iter],
-                    frag_C,
-                    traversal_order=fx.GemmTraversalOrder.NMK,
-                )
-            elif const_expr((block_m, block_n) == (160, 192) and not param.is_split_k):
-                fx.gemm(
-                    tiled_mma,
-                    frag_C,
-                    frag_A_chunk,
-                    frag_B[None, None, block_k_iter],
-                    frag_C,
-                    traversal_order=fx.GemmTraversalOrder.NKM,
-                )
-            elif const_expr(
-                (block_n == 192 or block_n == 224) and not param.is_split_k
-            ):
-                fx.gemm(
-                    tiled_mma,
-                    frag_C,
-                    frag_A_chunk,
-                    frag_B[None, None, block_k_iter],
-                    frag_C,
-                    traversal_order=fx.GemmTraversalOrder.MKN,
-                )
-            else:
-                fx.gemm(
-                    tiled_mma,
-                    frag_C,
-                    frag_A_chunk,
-                    frag_B[None, None, block_k_iter],
-                    frag_C,
-                    traversal_order=fx.GemmTraversalOrder.KNM,
-                )
+            # Each call selects one K chunk. KNM is N-fast for these fragments.
+            m_fast = (
+                block_n in (192, 224)
+                and (block_m, block_n)
+                not in ((160, 192), (192, 192), (192, 224), (224, 192))
+                and not param.is_split_k
+            )
+            fx.gemm(
+                tiled_mma,
+                frag_C,
+                frag_A_chunk,
+                frag_B[None, None, block_k_iter],
+                frag_C,
+                traversal_order=(
+                    fx.GemmTraversalOrder.MKN if m_fast else fx.GemmTraversalOrder.KNM
+                ),
+            )
 
         for k_slice in range_constexpr(k_waves):
             if k_wave_idx == k_slice:
