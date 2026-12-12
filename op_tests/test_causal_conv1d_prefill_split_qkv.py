@@ -251,11 +251,13 @@ def _call_backend(
 @pytest.mark.parametrize("cu", SHAPES)
 @pytest.mark.parametrize("with_is", [False, True])
 @pytest.mark.parametrize("backend", ["hip", "flydsl", "triton2d", "triton"])
-def test_backend_matches_reference(cu, with_is, backend):
+def test_backend_matches_reference(cu, with_is, backend, channel_last=False):
     if not torch.cuda.is_available():
         pytest.skip("needs GPU")
 
-    x, w, b, cs, ci, hi, qsl = make_inputs(cu, with_initial_state=with_is)
+    x, w, b, cs, ci, hi, qsl = make_inputs(
+        cu, with_initial_state=with_is, channel_last=channel_last
+    )
     ref_q, ref_k, ref_v, ref_cs = torch_reference(
         x, w, b, cs.clone(), qsl, ci, hi, K_DIM, V_DIM
     )
@@ -703,6 +705,10 @@ def main():
         (False, True),
     ):
         test_backend_matches_reference(cu, with_initial_state, backend)
+    for cu, with_initial_state in itertools.product(SHAPES, (False, True)):
+        test_backend_matches_reference(
+            cu, with_initial_state, "flydsl", channel_last=True
+        )
 
 
 if __name__ == "__main__":
