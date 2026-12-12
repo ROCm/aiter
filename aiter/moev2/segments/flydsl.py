@@ -677,6 +677,9 @@ def _flydsl_v2_stage2_wrapper(
                 torch.uint8,
                 out.device,
             )
+        elif topk == 1 and expert_mask is None and out.is_contiguous():
+            # One route per token: GEMM2 writes out, the reduction is skipped.
+            target = out.view(token_num, 1, model_dim_runtime)
         else:
             target = _stage2_scratch(
                 "target", (token_num, topk, model_dim_runtime), out.dtype, out.device
@@ -762,7 +765,7 @@ def _flydsl_v2_stage2_wrapper(
             MB=bm,
         )
         return out
-    if epilog == "reduce":
+    if epilog == "reduce" and target.data_ptr() != out.data_ptr():
         from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
 
         _run_moe_reduction(
