@@ -56,7 +56,7 @@ THREADS = 128
 SYS_NT = (3 << 3) | 1
 
 
-def build_communication(*, rank, world, tokens, hidden, experts, route_k, offsets):
+def build_communication(*, rank, world, tokens, hidden, experts, route_k, offsets, dispatch_workers=128):
     if (
         (world, hidden, experts, route_k) != (4, 7168, 64, 8)
         or tokens < 4096
@@ -65,9 +65,10 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
         raise ValueError("Unique communication requires EP4/T>=4096/H7168/E64/topk8")
     stage_rows = 64
     chunk_rows = 512
-    dispatch_workers = 128
+    assert dispatch_workers > world - 1
     variant = "d268_readyreset_c512_m64"
-    queues = 4
+    # Keep the allocated Q4 bank and use its first two queues at small T.
+    queues = 2 if tokens in (4096, 6144) else 4
     metadata_parts, source_ht = 1, True
     scale_first = True
     ready_release, self_dev_ht = True, False
@@ -259,63 +260,66 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
             sdma = cco.DevComm(dev_comm).sdma()
             source_base = fx.Int64(window.lsa_ptr(fx.Int32(rank), 0))
             remote_base = fx.Int64(window.lsa_ptr(peer, 0))
-            if const_expr(tokens % (queues * chunk_rows) == 0):
-                lo, hi = tokens * wave // queues, tokens * (wave + 1) // queues
-            else:
-                # Queue boundaries follow complete ready chunks, including
-                # exactly one truncated final chunk; COPY ranges remain disjoint.
-                lo = chunks * wave // queues * chunk_rows
-                hi = fx.min(
-                    fx.Int32(tokens), chunks * (wave + 1) // queues * chunk_rows
-                )
-            position = fx.Int64(rank * tokens + lo)
-
-            # Cached pointers avoid repeated Window address calculations. COPY
-            # packets remain on the original Q4 queues and keep full row spans.
-            # Two active lanes target the same (peer, Q4 queue). MORI's
-            # documented THREAD grouping reserves two COPY packets and one
-            # terminal ATOMIC, then rings one doorbell after both writers have
-            # published. The signal remains one increment per peer/queue.
-            # Every pair preserves the full payload/scale spans and addresses.
-            if lane < 2:
-                scale_lane = 0 if const_expr(pair_scale_first) else 1
-                row_bytes = (lane == scale_lane).select(scale_bytes, payload_bytes)
-                field_offset = (lane == scale_lane).select(
-                    fx.Int64(offsets["scales"]), fx.Int64(offsets["payload"])
-                )
-                offset = field_offset + position * fx.Int64(row_bytes)
-                sdma.put_ptr(
-                    peer,
-                    remote_base + offset,
-                    source_base + offset,
-                    fx.Int64(hi - lo) * fx.Int64(row_bytes),
-                    wave,
-                    coop=cco.CoopScope.THREAD,
-                    local_signal=True,
-                    remote_signal=False,
-                    aggregate=False,
-                    signal_per_copy=False,
-                    same_queue=pair_same_queue,
-                )
-            if const_expr((chunks + queues - 1) // queues <= 32):
-                span_chunks = (hi + chunk_rows - 1) // chunk_rows - lo // chunk_rows
-                await_metadata(ready_base, lo // chunk_rows, span_chunks)
-            else:
-                # A ballot covers at most 32 chunks. Larger inputs keep Q4 and
-                # their terminal signal ABI while checking readiness in batches.
-                for first_chunk in range(
-                    lo // chunk_rows, (hi + chunk_rows - 1) // chunk_rows, 32
-                ):
-                    span_chunks = fx.min(
-                        fx.Int32(32), (hi + chunk_rows - 1) // chunk_rows - first_chunk
+            # Only active queue waves submit COPY packets or poll metadata.
+            # All four waves still join retire_sdma and its WG barrier.
+            if wave < queues if queues < THREADS // 32 else True:
+                if const_expr(tokens % (queues * chunk_rows) == 0):
+                    lo, hi = tokens * wave // queues, tokens * (wave + 1) // queues
+                else:
+                    # Queue boundaries follow complete ready chunks, including
+                    # exactly one truncated final chunk; COPY ranges remain disjoint.
+                    lo = chunks * wave // queues * chunk_rows
+                    hi = fx.min(
+                        fx.Int32(tokens), chunks * (wave + 1) // queues * chunk_rows
                     )
-                    await_metadata(ready_base, first_chunk, span_chunks)
-            comm.fence_agent_acquire()
-            # A terminal ATOMIC follows all COPY packets on each queue.
-            # The no-quiet variants retain a full rank rendezvous: every
-            # receiver has observed its terminal signals before any rank
-            # may overwrite source data in the next replay. Local signals
-            # use one terminal count per submitted metadata chunk and peer.
+                position = fx.Int64(rank * tokens + lo)
+
+                # Cached pointers avoid repeated Window address calculations. COPY
+                # packets remain on the original Q4 queues and keep full row spans.
+                # Two active lanes target the same (peer, Q4 queue). MORI's
+                # documented THREAD grouping reserves two COPY packets and one
+                # terminal ATOMIC, then rings one doorbell after both writers have
+                # published. The signal remains one increment per peer/queue.
+                # Every pair preserves the full payload/scale spans and addresses.
+                if lane < 2:
+                    scale_lane = 0 if const_expr(pair_scale_first) else 1
+                    row_bytes = (lane == scale_lane).select(scale_bytes, payload_bytes)
+                    field_offset = (lane == scale_lane).select(
+                        fx.Int64(offsets["scales"]), fx.Int64(offsets["payload"])
+                    )
+                    offset = field_offset + position * fx.Int64(row_bytes)
+                    sdma.put_ptr(
+                        peer,
+                        remote_base + offset,
+                        source_base + offset,
+                        fx.Int64(hi - lo) * fx.Int64(row_bytes),
+                        wave,
+                        coop=cco.CoopScope.THREAD,
+                        local_signal=True,
+                        remote_signal=False,
+                        aggregate=False,
+                        signal_per_copy=False,
+                        same_queue=pair_same_queue,
+                    )
+                if const_expr((chunks + queues - 1) // queues <= 32):
+                    span_chunks = (hi + chunk_rows - 1) // chunk_rows - lo // chunk_rows
+                    await_metadata(ready_base, lo // chunk_rows, span_chunks)
+                else:
+                    # A ballot covers at most 32 chunks. Larger inputs keep Q4 and
+                    # their terminal signal ABI while checking readiness in batches.
+                    for first_chunk in range(
+                        lo // chunk_rows, (hi + chunk_rows - 1) // chunk_rows, 32
+                    ):
+                        span_chunks = fx.min(
+                            fx.Int32(32), (hi + chunk_rows - 1) // chunk_rows - first_chunk
+                        )
+                        await_metadata(ready_base, first_chunk, span_chunks)
+                comm.fence_agent_acquire()
+                # A terminal ATOMIC follows all COPY packets on each queue.
+                # The no-quiet variants retain a full rank rendezvous: every
+                # receiver has observed its terminal signals before any rank
+                # may overwrite source data in the next replay. Local signals
+                # use one terminal count per submitted metadata chunk and peer.
             retire_sdma(arena, counters, state, epoch_lds, dev_comm, phase)
         else:
             _ib, _wb = view(ids), view(weights, fx.Float32)

@@ -20,8 +20,44 @@ from aiter.ops.flydsl.kernels.uniq_comm.bf16_reduce import (
 from aiter.ops.flydsl.kernels.uniq_comm.combine_routed import _mix_first_bf16
 from aiter.ops.flydsl.kernels.uniq_comm.rank_rendezvous import (
     completion_state_size,
+    publish_scatter_epoch_parallel,
     retire_scatter_grid_parallel,
 )
+
+
+@flyc.jit
+def retire_scatter_exact(
+    arena: fx.Int64,
+    counters: fx.Pointer,
+    rank: fx.Constexpr[int],
+    world: fx.Constexpr[int],
+    flag_offset: fx.Constexpr[int],
+    grid: fx.Constexpr[int],
+):
+    """The final completed WG resets arrivals before publishing real epochs.
+
+    Every other WG exits immediately. Serial eager/graph invocation and the
+    existing source-lifetime rendezvous prevent the next round entering early.
+    Resetting after all grid arrivals removes the uint32 wrap/power-of-two
+    restriction without introducing a resident grid barrier.
+    """
+    old = fx.Int32(0)
+    ptype = fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 8)
+    done = fx.inttoptr(ptype, fx.Int64(buf_base_i64(counters)) + 24)
+    if fx.thread_idx.x == 0:
+        old = fx.Int32(fx.atomic_add(
+            done, fx.Int32(1), ordering=fx.AtomicOrdering.Release,
+            syncscope=fx.rocdl.SyncScope.AgentOneAs,
+        ))
+    elected = fx.gpu.shuffle_idx(old, fx.Int32(0), 32)
+    if elected == grid - 1:
+        comm.fence_agent_acquire()
+        if fx.thread_idx.x == 0:
+            fx.atomic_add(
+                done, fx.Int32(-grid), ordering=fx.AtomicOrdering.Release,
+                syncscope=fx.rocdl.SyncScope.AgentOneAs,
+            )
+        publish_scatter_epoch_parallel(arena, counters, rank, world, flag_offset)
 
 
 @flyc.jit
@@ -66,10 +102,12 @@ def build_reduce_scatter_rendezvous(
         raise ValueError("Routed row indices must fit the signed int32 route ABI")
     tile_m, chunk_h, group_parts, ring_stages, h_waves = 1, hidden, 4, 1, 7
     wave_h = chunk_h // h_waves
-    # Keep the wrap-safe power-of-two arrival election. Tail WGs do no data
-    # work but retire normally; every real (origin, token) task remains unique.
+    small_tokens = tokens in (4096, 6144)
+    # Accepted small-token grids need no empty WG. Other token counts
+    # retain the original wrap-safe power-of-two arrival election.
     workers, task_buffers, cohort_size = (
-        1 << (world * tokens - 1).bit_length(),
+        (world * ((tokens + 127) // 128 * 128) if small_tokens
+         else 1 << (world * tokens - 1).bit_length()),
         1,
         128,
     )
@@ -88,7 +126,8 @@ def build_reduce_scatter_rendezvous(
         live: fx.Array[fx.Int32, tile_m]
 
     @flyc.kernel(
-        name="uniq_reduce_scatter_ready_m1hw7g4_readlane",
+        name=("uniq_reduce_scatter_exact_m1hw7g4_readlane" if small_tokens
+              else "uniq_reduce_scatter_ready_m1hw7g4_readlane"),
         known_block_size=(threads, 1, 1),
     )
     def kernel(
@@ -401,9 +440,14 @@ def build_reduce_scatter_rendezvous(
             # SYS retirement covers all WG output. The prior producer barrier
             # already carries all other waves' LDS writes to this issuer.
             fx.rocdl.s_wait_tensorcnt(0)
-            retire_scatter_grid_parallel(
-                arena, counters, rank, world, flag_offset, workers
-            )
+            if const_expr(small_tokens):
+                retire_scatter_exact(
+                    arena, counters, rank, world, flag_offset, workers
+                )
+            else:
+                retire_scatter_grid_parallel(
+                    arena, counters, rank, world, flag_offset, workers
+                )
 
     @flyc.jit
     def run(
@@ -425,6 +469,7 @@ def build_reduce_scatter_rendezvous(
     run.scatter_completion_grid = workers
     run.scatter_completion_group = completion_group
     run.scatter_arrival_bits = arrival_bits
+    run.scatter_completion_reset = small_tokens
     run.scatter_completion_index = 16 if padded_arrivals else 3
     run.scatter_group_start = 32 if padded_arrivals else 4
     run.scatter_group_stride = 16 if padded_arrivals else 1

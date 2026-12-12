@@ -267,7 +267,8 @@ def build_quant_preshuffle(*, tokens, hidden):
         raise ValueError("Unique communication requires T>=4096/H7168")
     shared_tokens = (tokens + 255) // 256 * 256
     threads = 512
-    tile_h = 3584
+    small_tokens = tokens in (4096, 6144)
+    tile_h = 1792 if small_tokens else 3584
     unroll = True
     swizzle_lds = True
     input_prefetch = 7
@@ -283,7 +284,7 @@ def build_quant_preshuffle(*, tokens, hidden):
     dispatch_system_stores = True
     apre_scale_cpol = 0
     dispatch_store_cpol = 24
-    reset_ready_chunks = (tokens + 511) // 512
+    reset_ready_chunks = max(16, (tokens + 511) // 512)
     dispatch_cpol = dispatch_store_cpol or (
         25 if dispatch_system_stores else 23 if data_cpol else 0
     )
@@ -295,7 +296,7 @@ def build_quant_preshuffle(*, tokens, hidden):
     defer_scale_output = (
         hidden == 7168
         and threads == 512
-        and tile_h == 3584
+        and tile_h == (1792 if small_tokens else 3584)
         and tile_rows == 16
         and input_prefetch == 7
         and unroll
@@ -314,7 +315,10 @@ def build_quant_preshuffle(*, tokens, hidden):
 
     ready_tag = f"_resetready{reset_ready_chunks}" if reset_ready_chunks else ""
     quant_profile = (
-        "uc374_typed_gvs_nt" if defer_scale_output else "uc368_constoffset_scalefirst"
+        "small_q512_h1792_typed_gvs_nt"
+        if small_tokens
+        else "uc374_typed_gvs_nt" if defer_scale_output
+        else "uc368_constoffset_scalefirst"
     )
 
     @flyc.kernel(
@@ -482,8 +486,7 @@ def build_quant_preshuffle(*, tokens, hidden):
             stream=stream,
         )
 
-    # uc116: three paired isolated rounds accepted direct VMEM input and
-    # max-ilp for this exact dual-layout profile. Historical TDM configurations
-    # and other shapes retain their existing compilation schedule.
+    # Keep the accepted algorithm's compiler strategy for the geometry sweep.
+    # Each new workgroup geometry still requires independent measured acceptance.
     run.compile_hints["llvm_options"] = {"amdgpu-sched-strategy": "max-ilp"}
     return run

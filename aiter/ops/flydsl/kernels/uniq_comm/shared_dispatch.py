@@ -6,7 +6,8 @@
 G1 uses the physical cluster's multicast geometry. G2 independently computes
 its N tiles with the optimized standalone CM1/CN1 output pipeline. Dense
 coordinates keep both stages on the same M rows and retain the original BF16
-output and activated MXFP4 intermediate. No extra GPU launch is introduced.
+output and activated MXFP4 intermediate. The default fused role introduces
+no extra GPU launch; single-role variants separate shared compute and dispatch.
 """
 
 import flydsl.compiler as flyc
@@ -31,8 +32,11 @@ BLOCK_THREADS = 128
 
 
 def build_shared128_fused(
-    *, rank, world, tokens, hidden, inter, experts, route_k, offsets
+    *, rank, world, tokens, hidden, inter, experts, route_k, offsets, role_mask=3
 ):
+    if role_mask not in (1, 2, 3):
+        raise ValueError("role_mask must select shared (1), dispatch (2), or both (3)")
+    selected_roles = role_mask
     if (
         (world, hidden, inter, experts, route_k) != (4, 7168, 2048, 64, 8)
         or tokens < 4096
@@ -56,7 +60,7 @@ def build_shared128_fused(
     a_hint, b_hint = -1, 2
     option = {
         "cm": 1,
-        "cn": 4,
+        "cn": 8 if tokens in (4096, 6144) else 4,
         "bm": 256,
         "bn": 256,
         "bk": 256,
@@ -69,9 +73,17 @@ def build_shared128_fused(
         "g2_next": False,
     }
     cm, cn, bm, bn = (option[key] for key in ("cm", "cn", "bm", "bn"))
+    # Three peer WGs plus one M64 producer per real metadata tile.
+    # Round to complete physical clusters; keep larger T unchanged.
+    dispatch_workers = (
+        ((tokens + 63) // 64 + (world - 1) + cn - 1) // cn * cn
+        if tokens in (4096, 6144)
+        else DISPATCH_WORKERS
+    )
     bk, mw, nw, buffers = (option[key] for key in ("bk", "mw", "nw", "buffers"))
-    shared_workers = min(SHARED_WORKERS, shared_tokens // bm * cn)
-    if shared_workers % (cm * cn) or DISPATCH_WORKERS % (cm * cn):
+    shared_worker_limit = 192 if tokens in (4096, 6144) else SHARED_WORKERS
+    shared_workers = min(shared_worker_limit, shared_tokens // bm * cn)
+    if shared_workers % (cm * cn) or dispatch_workers % (cm * cn):
         raise ValueError("Physical clusters must not straddle role boundaries")
     # At T8192 each CN4 cluster owns one M256 tile. Larger inputs revisit
     # M tiles after the complete G1/G2 handoff; smaller inputs use fewer clusters.
@@ -173,8 +185,16 @@ def build_shared128_fused(
         experts=experts,
         route_k=route_k,
         offsets=offsets,
+        dispatch_workers=dispatch_workers,
     )
-    name = f"uniq_fused_shared128_dispatch128_s292_d268_readyreset_c512_{mode}_h{hidden}_i{inter}"
+    name = f"uniq_c402_cn8_q2_exact_s{shared_workers}_d{dispatch_workers}_c512_{mode}_h{hidden}_i{inter}"
+    if role_mask != 3:
+        name += f"_roles{role_mask}"
+    grid_workers = (
+        shared_workers
+        if role_mask == 1
+        else dispatch_workers if role_mask == 2 else shared_workers + dispatch_workers
+    )
 
     @flyc.kernel(name=name, known_block_size=(BLOCK_THREADS, 1, 1))
     def kernel(
@@ -205,11 +225,9 @@ def build_shared128_fused(
             fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Shared, 16),
             fx.Int32(fx.ptrtoint(raw)),
         )
-        # Map compact dispatch-only launches back to the identical
-        # logical worker IDs. Whole CN4 clusters stay within one role.
-        # Keep D273's formally measured dispatch grid. S292 removed
-        # inactive WG only for shared-only; fused always uses 256 WG.
-        skip_shared = fx.Int32(0)
+        # Compact single-role grids retain the fused kernel's logical worker IDs.
+        # Whole physical clusters stay within one role.
+        skip_shared = fx.Int32(shared_workers // cm if selected_roles == 2 else 0)
         bx, by = fx.block_idx.x + skip_shared, fx.block_idx.y
         n_owner = bx % cn
         if bx < shared_workers // cm:
@@ -271,46 +289,49 @@ def build_shared128_fused(
                     # read uses DEV scope, including fresh input replays.
                     cluster.cluster_barrier()
                     if (role_mask & 9) != 0 if stage_masks else True:
-                        for panel in range(hidden // (bn * cn)):
-                            g2(
-                                output,
-                                a2,
-                                w2,
-                                s2,
-                                ws2,
-                                ends,
-                                ends,
-                                s2,
-                                ends,
-                                fx.Int32(shared_tokens),
-                                fx.Int32(hidden),
-                                fx.Float32(float("inf")),
-                                fx.Float32(1),
-                                fx.Float32(0),
-                                panel * cn + n_owner,
-                                fx.Int32(shared_tokens),
-                                fx.Int32(0),
-                                m_begin + by,
-                                (
+                        for panel in range((hidden + bn * cn - 1) // (bn * cn)):
+                            # G2 is CM1/CN1: inactive N owners skip only
+                            # their private tile, then join the outer handoff.
+                            if panel * cn + n_owner < (hidden + bn - 1) // bn:
+                                g2(
+                                    output,
+                                    a2,
+                                    w2,
+                                    s2,
+                                    ws2,
+                                    ends,
+                                    ends,
+                                    s2,
+                                    ends,
+                                    fx.Int32(shared_tokens),
+                                    fx.Int32(hidden),
+                                    fx.Float32(float("inf")),
+                                    fx.Float32(1),
+                                    fx.Float32(0),
+                                    panel * cn + n_owner,
+                                    fx.Int32(shared_tokens),
+                                    fx.Int32(0),
+                                    m_begin + by,
                                     (
-                                        fx.Int32(panel > 0)
+                                        (
+                                            fx.Int32(panel > 0)
+                                            if option["g2_next"]
+                                            else fx.Int32(0)
+                                        )
+                                        | 2
+                                    ),
+                                    (
+                                        fx.Int32(panel + 1 < hidden // (bn * cn))
                                         if option["g2_next"]
                                         else fx.Int32(0)
-                                    )
-                                    | 2
-                                ),
-                                (
-                                    fx.Int32(panel + 1 < hidden // (bn * cn))
-                                    if option["g2_next"]
-                                    else fx.Int32(0)
-                                ),
-                                m_begin,
-                                fx.Int32(0),
-                            )
-                            # CM1/CN1 G2 needs no inter-WG panel rendezvous.
-                            fx.rocdl.s_wait_dscnt(0)
-                            fx.rocdl.s_barrier_signal(-1)
-                            fx.rocdl.s_barrier_wait(-1)
+                                    ),
+                                    m_begin,
+                                    fx.Int32(0),
+                                )
+                                # CM1/CN1 G2 needs no inter-WG panel rendezvous.
+                                fx.rocdl.s_wait_dscnt(0)
+                                fx.rocdl.s_barrier_signal(-1)
+                                fx.rocdl.s_barrier_wait(-1)
                     fx.rocdl.s_wait_tensorcnt(0)
                     fx.rocdl.s_wait_storecnt(0)
                     fx.gpu.barrier()
@@ -354,16 +375,18 @@ def build_shared128_fused(
         # validated spill-free register allocation. Older LLVM lacks the option.
         compile_hints["llvm_options"]["amdgpu-strict-pin-tie-src-dst"] = False
     fused_info = {
-        "config": "s292_d268_readyreset_c512_m64",
+        "config": "c402_cn8_q2_exact_s292_d268_readyreset_c512_m64",
         "name": name,
-        "shared_wg": shared_workers,
-        "dispatch_wg": 128,
-        "grid_wg": shared_workers + DISPATCH_WORKERS,
-        "cluster": "4,1,1",
+        "shared_wg": shared_workers if role_mask & 1 else 0,
+        "dispatch_wg": dispatch_workers if role_mask & 2 else 0,
+        "grid_wg": grid_workers,
+        "role_mask": role_mask,
+        "cluster": f"{cn},{cm},1",
         "lds_bytes": arena_bytes,
         "ready_reset_entries": chunks,
         "metadata_ready_producers": 8,
         "sdma_queues": 4,
+        "sdma_active_queues": 2 if tokens in (4096, 6144) else 4,
         "local_sdma_completion": True,
         "full_rank_source_lifetime_rendezvous": True,
     }
@@ -413,10 +436,10 @@ def build_shared128_fused(
             ready,
             dev_comm,
             sdma_epoch,
-            fx.Int32(3),
+            fx.Int32(role_mask),
             value_attrs=attrs,
         ).launch(
-            grid=((shared_workers + DISPATCH_WORKERS) // cm, cm),
+            grid=(grid_workers // cm, cm),
             block=(BLOCK_THREADS,),
             stream=stream,
         )

@@ -55,7 +55,7 @@ def _supports_clustered_persistent(geometry, fp4, apre, act, quant, cn, cm):
         and apre
         and callable(sched_vgpr)
         and geometry == (256, 256, 256, 2, 2, 4)
-        and cn in (2, 4)
+        and cn in (2, 4, 8)
         and cm in (1, 2, 4)
         and act == bool(quant)
     )
@@ -530,7 +530,7 @@ def build_gemm_a8w4_tdm_task(
     native_scales = not (row_major_ascale or tdm_as_in_prologue)
     interleaved_rows = bool(
         ((zero_on_mma and not enable_ep_scatter) or (clustered and cluster_m == 1))
-        and cluster_n in (2, 4)
+        and cluster_n in (2, 4, 8)
         and native_scales
         and K % tile_k == 0
         and tile_m == 256

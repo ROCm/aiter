@@ -143,6 +143,19 @@ class UniqueCommMoE:
         self.shared_out = self._empty(
             (1, self.shared_tokens, self.hidden), torch.bfloat16
         )
+        self.shared_compute_type = "a4w4"
+        self.fuse_dispatch_shared = True
+        self._shared_weights = None
+        self._shared_kernel_config = {
+            "rank": g.rank,
+            "world": g.world_size,
+            "tokens": self.tokens,
+            "hidden": self.hidden,
+            "inter": self.inter,
+            "experts": self.experts,
+            "route_k": self.route_k,
+            "offsets": layout.offsets,
+        }
         self.shared_ends = torch.full(
             (1,), self.shared_tokens, dtype=torch.int32, device=self.device
         )
@@ -189,10 +202,10 @@ class UniqueCommMoE:
         self.fused_dispatch_state = torch.zeros(
             2, dtype=torch.int64, device=self.device
         )
-        # Quant resets one int64 counter per C512 chunk (16 at T8192). The following
-        # 64 reserved words and the independent, monotonic SDMA epoch are kept.
+        # Quant resets at least 16 int64 ready entries; larger T follows C512.
+        # Keep all 64 reserved words and the independent monotonic SDMA epoch.
         self.dispatch_ready_storage = torch.zeros(
-            (self.tokens + 511) // 512 + 64, dtype=torch.int64, device=self.device
+            max(16, (self.tokens + 511) // 512) + 64, dtype=torch.int64, device=self.device
         )
         self.quant_pack = build_quant_preshuffle(tokens=self.tokens, hidden=self.hidden)
         dimensions = {
@@ -235,6 +248,60 @@ class UniqueCommMoE:
 
     def _empty(self, shape, dtype):
         return torch.empty(shape, dtype=dtype, device=self.device)
+
+    def configure_shared_expert(
+        self, *, fuse_dispatch=True, compute_type="a4w4", weights=None
+    ):
+        """Select the shared schedule before eager warmup or graph capture."""
+        if compute_type not in ("a4w4", "a8w8"):
+            raise ValueError(f"Unsupported shared-expert compute type: {compute_type}")
+        if compute_type == "a8w8" and (weights is None or len(weights) != 4):
+            raise ValueError("a8w8 requires row-major FP8 w1/w2 and E8M0 scales")
+        unchanged_default = (
+            self.shared_compute_type == "a4w4" and self.fuse_dispatch_shared
+        )
+        self.shared_compute_type = compute_type
+        self.fuse_dispatch_shared = bool(fuse_dispatch)
+        self._shared_weights = weights
+        if compute_type == "a4w4" and fuse_dispatch:
+            if not unchanged_default:
+                self.kernels["shared_dispatch"] = build_shared128_fused(
+                    **self._shared_kernel_config
+                )
+            return
+        shared_builder = build_shared128_fused
+        if compute_type == "a8w8":
+            from aiter.ops.flydsl.kernels.uniq_comm.shared_mxfp8 import (
+                build_shared8_fused,
+                build_shared_fp8_quant,
+            )
+
+            for stage, k in ((1, self.hidden), (2, self.inter)):
+                setattr(
+                    self,
+                    f"shared_fp8_a{stage}",
+                    self._empty((1, self.shared_tokens, k), torch.uint8),
+                )
+                setattr(
+                    self,
+                    f"shared_fp8_s{stage}",
+                    self._empty((1, self.shared_tokens, k // 32), torch.uint8),
+                )
+            self.shared_fp8_quant = build_shared_fp8_quant(
+                tokens=self.tokens, hidden=self.hidden
+            )
+            shared_builder = build_shared8_fused
+        if fuse_dispatch:
+            self.kernels["shared_dispatch"] = shared_builder(
+                **self._shared_kernel_config
+            )
+        else:
+            self.kernels["dispatch"] = build_shared128_fused(
+                **self._shared_kernel_config, role_mask=2
+            )
+            self.kernels["shared"] = shared_builder(
+                **self._shared_kernel_config, role_mask=1
+            )
 
     def _view(self, region, shape, dtype):
         return _from_gpu_ptr(self.arena.local_ptr(region), shape, dtype)
@@ -285,6 +352,14 @@ class UniqueCommMoE:
             ptr_arg(self.dispatch_ready_storage),
             current_stream_arg(),
         )
+        if self.shared_compute_type == "a8w8":
+            _run_compiled(
+                self.shared_fp8_quant,
+                ptr_arg(x, fx.BFloat16),
+                ptr_arg(self.shared_fp8_a1),
+                ptr_arg(self.shared_fp8_s1),
+                current_stream_arg(),
+            )
 
     def forward(self, x, weights, ids, *, w1, w2, w1_scale, w2_scale):
         if x.shape != (self.tokens, self.hidden):
@@ -303,18 +378,28 @@ class UniqueCommMoE:
 
     def _shared_dispatch_inputs(self, ids, weights, w):
         """Quant and this complete fused stage share the caller's unmasked queue."""
+        a1, s1, a2, s2 = self.shared_a1, self.shared_s1, self.shared_a2, self.shared_s2
+        sw1, sw2, ss1, ss2 = (value[1] for value in w)
+        if self.shared_compute_type == "a8w8":
+            a1, s1, a2, s2 = (
+                self.shared_fp8_a1,
+                self.shared_fp8_s1,
+                self.shared_fp8_a2,
+                self.shared_fp8_s2,
+            )
+            sw1, sw2, ss1, ss2 = self._shared_weights
         arguments = (
             # Scale words are recast to Int32 inside the copied GEMM body.
             # Keep their natural alignment in PointerJitArg instead of erasing
             # it through the default byte-pointer ABI.
-            ptr_arg(self.shared_a1),
-            ptr_arg(self.shared_s1, fx.Int32),
-            ptr_arg(w[0][1]),
-            ptr_arg(w[2][1], fx.Int32),
-            ptr_arg(self.shared_a2),
-            ptr_arg(self.shared_s2, fx.Int32),
-            ptr_arg(w[1][1]),
-            ptr_arg(w[3][1], fx.Int32),
+            ptr_arg(a1),
+            ptr_arg(s1, fx.Int32),
+            ptr_arg(sw1),
+            ptr_arg(ss1, fx.Int32),
+            ptr_arg(a2),
+            ptr_arg(s2, fx.Int32),
+            ptr_arg(sw2),
+            ptr_arg(ss2, fx.Int32),
             ptr_arg(self.shared_out, fx.BFloat16),
             ptr_arg(self.shared_ends, fx.Int32),
             ptr_arg(self.q),
@@ -329,7 +414,11 @@ class UniqueCommMoE:
             ptr_arg(self._sdma.epoch, fx.Int64),
             current_stream_arg(),
         )
-        _run_compiled(self.kernels["shared_dispatch"], *arguments)
+        if self.fuse_dispatch_shared:
+            _run_compiled(self.kernels["shared_dispatch"], *arguments)
+        else:
+            _run_compiled(self.kernels["dispatch"], *arguments)
+            _run_compiled(self.kernels["shared"], *arguments)
 
     def _reduce_and_scatter(self):
         _run_compiled(
