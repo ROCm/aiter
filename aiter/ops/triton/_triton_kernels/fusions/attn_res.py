@@ -102,8 +102,9 @@ def attnres_fwd_kernel(
       tensor-of-pointers ``tl.where`` chain, but that fails to compile on the AMD
       backend (CanonicalizePointers), so we scan the padded slots with a scalar
       base pointer per slot and keep the matching row via a mask -- same result.
-    * ``IS_PACKED=True`` (packed): ``res_packed`` is one contiguous ``[N, L, D]``
-      tensor read with row strides. ``HAS_PREFIX`` makes the LAST candidate come
+    * ``IS_PACKED=True`` (packed): ``res_packed`` has unit hidden stride.
+      Rows are read using ``stride_res_n`` and ``stride_res_l``.
+      ``HAS_PREFIX`` makes the LAST candidate come
       from a separate ``prefix`` row (so ``res_packed`` holds only the first L-1),
       ``DO_ADD``/``DO_ADD2`` fold the caller's ``prefix += add_hidden [+ add_hidden2]``
       on-load (mirrors ATOM's two-addend fold for a routed + shared MoE expert
