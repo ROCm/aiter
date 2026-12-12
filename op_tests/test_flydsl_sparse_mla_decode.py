@@ -9,6 +9,7 @@ import math
 from unittest.mock import patch
 
 import pandas as pd
+import pytest
 import torch
 
 import aiter
@@ -414,6 +415,47 @@ def bench_decode(tokens, heads, topk, triton_decode=None):
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
     return ret
+
+
+def _require_gfx():
+    arch = get_gfx_runtime()
+    if arch not in _ARCHS:
+        pytest.skip(f"Sparse MLA decode unsupported on {arch}")
+
+
+def _gen():
+    return torch.Generator(device="cuda").manual_seed(42)
+
+
+@pytest.mark.parametrize("heads", _HEADS)
+def test_accuracy(heads):
+    _require_gfx()
+    _accuracy(heads, _gen())
+
+
+def test_high_scale_splitk():
+    _require_gfx()
+    _high_scale_splitk()
+
+
+def test_empty():
+    _require_gfx()
+    _empty(_gen())
+
+
+def test_strided_and_graph():
+    _require_gfx()
+    _strided_and_graph(_gen())
+
+
+def test_past_4gib():
+    _require_gfx()
+    _past_4gib(_gen())
+
+
+def test_negative_predicate():
+    _require_gfx()
+    _negative_predicate(_gen())
 
 
 def main():
