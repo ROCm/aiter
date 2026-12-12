@@ -245,3 +245,126 @@ def test_hstu_attention(
     out = triton_attn() * max_seq_len
     out_ref = torch_attn() * max_seq_len
     torch.testing.assert_close(out, out_ref, atol=1e-3, rtol=0)
+
+
+def _make_jagged(Z, N, H, DimQ, DimV, dtype, seed=0):
+    torch.manual_seed(seed)
+    dev = torch.device("cuda")
+    lengths = torch.randint(1, N + 1, (Z,), device=dev, dtype=torch.int32)
+    seq_offsets = torch.zeros(Z + 1, dtype=torch.int64, device=dev)
+    seq_offsets[1:] = torch.cumsum(lengths, 0)
+    L = int(seq_offsets[-1])
+    q = torch.empty(L, H, DimQ, dtype=dtype, device=dev).uniform_(-1, 1)
+    k = torch.empty(L, H, DimQ, dtype=dtype, device=dev).uniform_(-1, 1)
+    v = torch.empty(L, H, DimV, dtype=dtype, device=dev).uniform_(-1, 1)
+    return lengths, seq_offsets, q, k, v
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize(
+    "causal, has_targets, contextual_seq_len, max_attn_len",
+    [
+        (True, False, 0, 0),
+        (True, True, 0, 0),
+        (True, True, 5, 40),
+        (False, False, 0, 0),
+        (False, False, 0, 40),
+    ],
+)
+def test_hstu_attention_masks_and_dtypes(
+    dtype, head_dim, causal, has_targets, contextual_seq_len, max_attn_len
+):
+    Z, N, H = 5, 200, 2
+    alpha = 0.1
+    lengths, seq_offsets, q, k, v = _make_jagged(Z, N, H, head_dim, head_dim, dtype)
+    num_targets = None
+    if has_targets:
+        num_targets = torch.clamp(
+            torch.randint(1, 8, (Z,), device=lengths.device, dtype=torch.int32),
+            max=lengths,
+        )
+
+    out = _AttentionFunction.apply(
+        N,
+        alpha,
+        q,
+        k,
+        v,
+        seq_offsets,
+        causal,
+        num_targets,
+        max_attn_len,
+        contextual_seq_len,
+        True,
+    )
+    out_ref = torch_hstu_attention(
+        N,
+        alpha,
+        q.float(),
+        k.float(),
+        v.float(),
+        seq_offsets,
+        causal,
+        dropout_pr=0.0,
+        training=False,
+        num_targets=num_targets,
+        max_attn_len=max_attn_len,
+        contextual_seq_len=contextual_seq_len,
+        min_full_attn_seq_len=0,
+    )
+    scale = out_ref.abs().max().item()
+    err = (out.float() - out_ref).abs().max().item()
+    assert err <= 2e-2 * max(scale, 1.0)
+
+
+@pytest.fixture
+def gfx1250(monkeypatch):
+    from aiter.ops.triton.attention import hstu_attention as mod
+
+    monkeypatch.setattr(mod, "get_arch", lambda: "gfx1250")
+    monkeypatch.delenv("AITER_HSTU_FWD_GLUON", raising=False)
+    return mod
+
+
+def _qkv(dtype=torch.bfloat16, dq=128, dv=128):
+    _, _, q, k, v = _make_jagged(2, 16, 4, dq, dv, dtype)
+    return q, k, v
+
+
+def test_gluon_dispatch_supported(gfx1250):
+    q, k, v = _qkv()
+    assert gfx1250._use_gluon_fwd(q, k, v, None)
+
+
+def test_gluon_dispatch_other_arch(gfx1250, monkeypatch):
+    q, k, v = _qkv()
+    for arch in ("gfx942", "gfx950", "gfx1250-strict"):
+        monkeypatch.setattr(gfx1250, "get_arch", lambda arch=arch: arch)
+        assert not gfx1250._use_gluon_fwd(q, k, v, None)
+
+
+def test_gluon_dispatch_config_and_env_fallback(gfx1250, monkeypatch):
+    q, k, v = _qkv()
+    assert not gfx1250._use_gluon_fwd(q, k, v, {"BLOCK_M": 64, "BLOCK_N": 64})
+    monkeypatch.setenv("AITER_HSTU_FWD_GLUON", "0")
+    assert not gfx1250._use_gluon_fwd(q, k, v, None)
+
+
+def test_gluon_dispatch_unsupported_inputs(gfx1250):
+    q, k, v = _qkv(torch.float32)
+    assert not gfx1250._use_gluon_fwd(q, k, v, None)
+    q, k, v = _qkv(dq=48, dv=48)
+    assert not gfx1250._use_gluon_fwd(q, k, v, None)
+    q, k, v = _qkv(dq=1024, dv=1024)
+    assert not gfx1250._use_gluon_fwd(q, k, v, None)
+
+
+def test_gluon_dispatch_misaligned_kv(gfx1250):
+    # Odd row pitch, and a one-element base offset, both break 16B TDM alignment.
+    q, k, v = _qkv()
+    buf = torch.empty(q.shape[0], q.shape[1], 129, dtype=q.dtype, device=q.device)
+    assert not gfx1250._use_gluon_fwd(q, buf[..., :128], v, None)
+    flat = torch.empty(k.numel() + 1, dtype=k.dtype, device=k.device)
+    shifted = flat[1:].view_as(k)
+    assert not gfx1250._use_gluon_fwd(q, shifted, v, None)
