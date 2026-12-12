@@ -190,6 +190,14 @@ def get_GEMM_A16W16_tuned_config(
                         "recognized by the current catalog; falling back to next candidate."
                     )
                     config = None
+                elif (
+                    flydsl_config["policy"]
+                    in _get_flydsl_gemm_kernels().SMALL_M_POLICIES
+                    and padded_M != M
+                ):
+                    # Small-M kernels are compiled for an exact M; a padded-M
+                    # row of another M does not apply.
+                    config = None
                 elif not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
                     flydsl_config["policy"], runtime_gfx
                 ):
@@ -451,6 +459,38 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
+def _flydsl_kernel_bias(
+    bias: Tensor | None, inp_dtype: torch.dtype, otype: torch.dtype | None
+) -> Tensor | None:
+    """The bias that ``flydsl_gemm`` hands to a kernel that fuses one: a bias of
+    the input dtype at an output of the input dtype. Any other bias, None here,
+    is added after the GEMM."""
+    if (
+        bias is not None
+        and (otype is None or otype == inp_dtype)
+        and bias.dtype == inp_dtype
+    ):
+        return bias
+    return None
+
+
+@functools.cache
+def _is_small_m_kernel_name(name: str) -> bool:
+    """Whether a tuned FlyDSL kernel name is a small-M row; parsed once per name."""
+    kernels = _get_flydsl_gemm_kernels()
+    params = kernels.get_flydsl_hgemm_kernel_params(name)
+    return params is not None and params["policy"] in kernels.SMALL_M_POLICIES
+
+
+def _small_m_row_rejects_layout(config, a, b, bias, out) -> bool:
+    """Whether ``config`` is a small-M FlyDSL row whose kernels cannot read these operands."""
+    if not _is_small_m_kernel_name(str(config.get("kernelName", ""))):
+        return False
+    from aiter.ops.flydsl.kernels.gemm_a16w16_small_m import small_m_layout_supported
+
+    return not small_m_layout_supported(a, b, bias, out)
+
+
 def _opus_reads_layout(operand: Tensor, k: int) -> bool:
     """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
     with an optional padded leading dimension. It raises on any other layout."""
@@ -562,6 +602,12 @@ def _gemm_a16w16(
                 ),
                 "solidx": 0,
             }
+    if config["libtype"] == "flydsl" and _small_m_row_rejects_layout(
+        config, inp_view, B, _flydsl_kernel_bias(bias, inp_view.dtype, otype), out
+    ):
+        # A small-M row is chosen from shape and dtype alone, but its kernels
+        # read only packed B / out and a row-major A: fall back, as for OPUS.
+        config = {"libtype": "torch", "solidx": 0}
     libtype = config["libtype"]
     solution_idx = config["solidx"]
     solfunc = solMap[libtype]
@@ -807,15 +853,12 @@ def flydsl_gemm(
         flydsl_gemm_kernels.RING_POLICY,
         flydsl_gemm_kernels.RING_SPLITK_POLICY,
     )  # no bias fusion, input-dtype output
-    fused_bias = None
-    if (
-        not skinny
-        and bias is not None
-        and (otype is None or otype == inp.dtype)
-        and bias.dtype == inp.dtype
+    fused_bias = None if skinny else _flydsl_kernel_bias(bias, inp.dtype, otype)
+    if skinny or flydsl_config["policy"] in (
+        "bs",
+        *flydsl_gemm_kernels.SMALL_M_POLICIES,
+        *flydsl_gemm_kernels.TDM_POLICIES,
     ):
-        fused_bias = bias
-    if skinny or flydsl_config["policy"] in ("bs", *flydsl_gemm_kernels.TDM_POLICIES):
         policy = flydsl_config["policy"]
     else:
         policy = "ht" if flydsl_config["use_half_tile_interleaved"] else "ft"
@@ -838,6 +881,7 @@ def flydsl_gemm(
         policy=policy,
         out_dtype=None if skinny else otype,
         bpreshuffle=bpreshuffle,
+        **flydsl_gemm_kernels.small_m_hgemm_kwargs(flydsl_config),
     )
 
     if bias is not None and fused_bias is None:

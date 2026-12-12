@@ -155,6 +155,49 @@ class TestCSVValidation(unittest.TestCase):
             ],
         )
 
+    def test_bf16_small_m_rows_keep_padded_m_rows(self):
+        """A small-M (smw / smbm) row serves only its exact M, while the lookup pads
+        a smaller M up to the next power of two (3 -> 4). So a shape that a model's
+        untuned list runs at such a smaller M needs a row of its own next to the
+        small-M row, else it silently drops to the default path."""
+        small_m = re.compile(r"_psm(?:w|bm)_gfx")
+        tuned, untuned = {}, set()
+        for path in self._iter_all_config_csvs():
+            name = os.path.basename(path)
+            if not name.endswith("bf16_tuned_gemm.csv") and not name.endswith(
+                "bf16_untuned_gemm.csv"
+            ):
+                continue
+            with open(path, newline="") as f:
+                for row in csv.DictReader(f):
+                    shape = (
+                        int(row["M"]),
+                        int(row["N"]),
+                        int(row["K"]),
+                        row["bias"],
+                        row["dtype"],
+                        row["outdtype"],
+                    )
+                    if "untuned" in name:
+                        untuned.add(shape)
+                    else:
+                        key = (row["gfx"], row["cu_num"], *shape)
+                        tuned[key] = (os.path.relpath(path, AITER_ROOT), row)
+        missing = []
+        for key, (rel, row) in tuned.items():
+            m = key[2]
+            if not small_m.search(row.get("kernelName", "")):
+                continue
+            for smaller in range(1, m):
+                padded = 1 << (smaller - 1).bit_length()
+                below = (*key[:2], smaller, *key[3:])
+                if padded == m and below[2:] in untuned and below not in tuned:
+                    missing.append(f"{rel}: {below} pads to the small-M row of M={m}")
+        self.assertFalse(
+            missing,
+            "small-M rows that leave a smaller M without a row:\n" + "\n".join(missing),
+        )
+
     def test_bf16_batched_no_duplicates(self):
         self._check_no_duplicates("bf16_batched")
 

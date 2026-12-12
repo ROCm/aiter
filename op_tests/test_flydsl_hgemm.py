@@ -25,13 +25,16 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl import flydsl_hgemm
 from aiter.ops.flydsl.gemm_a16w16_band import band_stream_config
 from aiter.ops.flydsl.gemm_kernels import (
+    SMALL_M_POLICIES,
     flydsl_hgemm_kernel_name,
     get_flydsl_hgemm_kernel_params,
+    small_m_hgemm_kwargs,
 )
+from aiter.ops.flydsl.kernels.gemm_a16w16_small_m import SMALL_M_ARCHS
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import (
     benchmark,
@@ -319,6 +322,354 @@ def _atol_rtol(k, split_k, k_waves, dtype):
     if dtype is dtypes.bf16:
         return 2e-1 * k_scale, 2e-1
     return 5e-2 * k_scale, 5e-2
+
+
+# Small-M policies (smw: one wave per column group, smbm: a 4x4x4 MFMA block), compiled for an exact M = 1..5. The
+# kernels run on a compact set of synthetic cases that covers every kernel path (K and N tails, smw stages 2 and a
+# 4-column tile, smbm with A in LDS and persistent over N) with each operand variant; the shipped rows are
+# checked for their names and the dispatcher's choice without compiling them (--small-m-rows runs them too).
+def _small_m_rows():
+    import csv
+    import glob
+    import os
+
+    configs = os.path.join(os.path.dirname(aiter.__file__), "configs")
+    rows = []
+    for path in sorted(
+        glob.glob(os.path.join(configs, "**", "*bf16_tuned_gemm.csv"), recursive=True)
+    ):
+        with open(path) as f:
+            for r in csv.DictReader(f):
+                params = (
+                    get_flydsl_hgemm_kernel_params(r["kernelName"])
+                    if r["libtype"] == "flydsl"
+                    else None
+                )
+                if (
+                    params is not None
+                    and params["policy"] in SMALL_M_POLICIES
+                    and r["gfx"] == get_gfx_runtime()
+                    and int(r["cu_num"]) == get_cu_num()
+                ):
+                    rows.append(
+                        (int(r["M"]), int(r["N"]), int(r["K"]), r["kernelName"])
+                    )
+    return rows
+
+
+def _small_m_cases():
+    """(M, N, K, kernel name) of the synthetic small-M cases of this arch."""
+    gfx950 = get_gfx_runtime() == "gfx950"
+    smbm_stages = 2 if gfx950 else 1
+    common = {
+        "split_k": 1,
+        "m_waves": 1,
+        "k_stagger": 0,
+        "use_half_tile_interleaved": False,
+    }
+    smw = {**common, "policy": "smw", "n_waves": 1, "k_waves": 1, "group_m": 0}
+    smbm = {
+        **common,
+        "policy": "smbm",
+        "block_m": 4,
+        "stages": smbm_stages,
+        "group_m": 1,
+    }
+    cases = [
+        # one row, K a multiple of the K tile
+        (1, 512, 1024, dict(smw, block_m=1, block_n=1, block_k=8, stages=0)),
+        # a 2x2 register tile per wave, a K tail, non-temporal B
+        (4, 512, 1000, dict(smw, block_m=2, block_n=2, block_k=8, stages=0)),
+        # gfx950: two K tiles in flight; gfx942: a 4-column tile with 4-element K vectors
+        (
+            (3, 512, 1024, dict(smw, block_m=3, block_n=1, block_k=8, stages=2))
+            if gfx950
+            else (2, 512, 1024, dict(smw, block_m=2, block_n=4, block_k=4, stages=0))
+        ),
+        # A read directly
+        (2, 512, 1024, dict(smbm, block_n=1, block_k=8, n_waves=8, k_waves=2)),
+        # A in LDS, K and N tails (N is not a multiple of the 16 columns of a workgroup)
+        (5, 520, 1000, dict(smbm, block_n=2, block_k=4, n_waves=8, k_waves=1)),
+        # persistent over N: twice the workgroups of the CUs, so two turns
+        (
+            4,
+            8 * get_cu_num(),
+            512,
+            dict(smbm, block_n=1, block_k=8, n_waves=4, k_waves=2),
+        ),
+    ]
+    extra = [
+        {"waves_per_eu": 4},
+        {"waves_per_eu": 2, "b_non_temporal": True},
+        {"waves_per_eu": 2},
+        {"waves_per_eu": 2},
+        {"waves_per_eu": 0, "a_lds": True},
+        {"waves_per_eu": 0, "a_lds": True, "persistent_n": True},
+    ]
+    return [
+        (
+            m,
+            n,
+            k,
+            flydsl_hgemm_kernel_name(
+                dtype=dtypes.bf16,
+                out_dtype=dtypes.bf16,
+                config={**config, **more},
+                has_bias=False,
+            ),
+        )
+        for (m, n, k, config), more in zip(cases, extra)
+    ]
+
+
+def _small_m_call(name, a, w, **kwargs):
+    params = get_flydsl_hgemm_kernel_params(name)
+    assert params is not None, f"{name}: not a kernel name the parser reads"
+    fields = (
+        "block_m",
+        "block_n",
+        "block_k",
+        "stages",
+        "split_k",
+        "m_waves",
+        "n_waves",
+        "k_waves",
+        "group_m",
+        "k_stagger",
+        "b_non_temporal",
+    )
+    return flydsl_hgemm(
+        a,
+        w,
+        policy=params["policy"],
+        **{key: params[key] for key in fields},
+        **small_m_hgemm_kwargs(params),
+        **kwargs,
+    )
+
+
+@benchmark()
+def test_hgemm_small_m(m, n, k, name):
+    """One small-M kernel with a packed A, with bias, with a column slice of a wider A, and with both."""
+    params = get_flydsl_hgemm_kernel_params(name)
+    assert (
+        flydsl_hgemm_kernel_name(
+            dtype=dtypes.bf16, out_dtype=dtypes.bf16, config=params, has_bias=False
+        )
+        == name
+    ), f"name round trip of {name}"
+    torch.manual_seed(SEED)
+    wide = torch.empty((m, k + 128), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    # Large next to A @ W.T (about sqrt(K)), so a dropped or misplaced bias falls far outside the tolerance.
+    bias = torch.empty((n,), dtype=dtypes.bf16, device="cuda").uniform_(-1000, 1000)
+    atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+    us = None
+    for what, a, b in (
+        ("packed A", wide[:, :k].contiguous(), None),
+        ("bias", wide[:, :k].contiguous(), bias),
+        ("column-slice A", wide[:, 64 : 64 + k], None),
+        ("bias + column-slice A", wide[:, 64 : 64 + k], bias),
+    ):
+        # the kernels add the bias to the FP32 sum and round once, so the reference does too
+        ref = torch.mm(a.float(), w.float().t())
+        if b is not None:
+            ref = ref + b.float()
+        ref = ref.to(dtypes.bf16).float()
+        out = torch.randn((m, n), dtype=dtypes.bf16, device="cuda")  # dirty
+        if us is None:
+            y, us = run_perftest(
+                lambda a=a, out=out: _small_m_call(name, a, w, out=out)
+            )
+        else:
+            y = _small_m_call(name, a, w, out=out, bias=b)
+        err = checkAllclose(
+            ref,
+            y.float(),
+            rtol=rtol,
+            atol=atol,
+            msg=f"small-M {params['policy']} {what}",
+        )
+        assert err == 0, f"{name} with {what}: {err:.2%} of elements outside tolerance"
+    return {
+        "policy": params["policy"],
+        "us": us,
+        "TB/s": (m * k + n * k + m * n) * 2 / us / 1e6,
+    }
+
+
+def check_small_m_shipped_rows():
+    """Every shipped small-M row of this arch: its name parses and round-trips, and the dispatcher picks it for its
+    exact M. Its kernel is not compiled here."""
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+    rows = _small_m_rows()
+    for m, n, k, name in rows:
+        params = get_flydsl_hgemm_kernel_params(name)
+        assert (
+            flydsl_hgemm_kernel_name(
+                dtype=dtypes.bf16, out_dtype=dtypes.bf16, config=params, has_bias=False
+            )
+            == name
+        ), f"name round trip of {name}"
+        cfg = get_GEMM_A16W16_tuned_config(m, n, k, False, dtypes.bf16, dtypes.bf16)
+        assert (
+            cfg is not None and cfg.get("kernelName") == name
+        ), f"dispatcher did not pick {name}: {cfg}"
+    aiter.logger.info("small-M: %d shipped rows parse and are dispatched", len(rows))
+
+
+def check_small_m_rejects():
+    """The small-M wrapper raises, rather than writing out of bounds, on an output that overlaps an input and on a
+    tile that does not divide the shape."""
+    m, n, k, name = _small_m_cases()[0]
+    torch.manual_seed(SEED)
+    a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    rejected = []
+    for what, call in (
+        # out is the first row of B
+        (
+            "out overlapping B",
+            lambda: _small_m_call(name, a, w, out=w[0, :n].view(m, n)),
+        ),
+        (
+            "smw tile not dividing N",
+            lambda: _small_m_call(name.replace("t1x1x", "t1x4x"), a, w[: n - 2]),
+        ),
+        ("M above 5", lambda: _small_m_call(name, a.expand(6, k), w)),
+    ):
+        try:
+            call()
+        except ValueError:
+            rejected.append(what)
+    assert len(rejected) == 3, f"small-M rejected only: {rejected}"
+    aiter.logger.info("small-M rejects: %s", ", ".join(rejected))
+
+
+def check_small_m_layout_fallback():
+    """A small-M row met with a B its kernels cannot read (strided rows) must fall back, not raise."""
+    from aiter.tuned_gemm import tgemm
+
+    rows = _small_m_rows()
+    if not rows:
+        return
+    m, n, k, _ = rows[0]
+    torch.manual_seed(SEED)
+    a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    w = torch.empty((n, k + 64), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)[
+        :, :k
+    ]
+    atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+    err = checkAllclose(
+        run_torch(a, w, dtypes.bf16).float(),
+        tgemm.mm(a, w).float(),
+        rtol=rtol,
+        atol=atol,
+        msg="small-M row, strided B: fallback",
+    )
+    assert (
+        err == 0
+    ), f"strided B on the small-M row of {(m, n, k)}: {err:.2%} outside tolerance"
+
+
+def check_small_m_unfused_bias():
+    """A bias of another dtype than A is added after the GEMM, not by the kernel, so it must not move a small-M row to
+    torch. The shipped rows are all without bias, so a row with bias is made here from one of them.
+    """
+    from aiter import tuned_gemm
+
+    rows = _small_m_rows()
+    if not rows:
+        return
+    m, n, k, name = rows[0]
+    table = tuned_gemm.get_GEMM_A16W16_config_()
+    key = (get_gfx_runtime(), get_cu_num(), m, n, k, False)
+    base = next(
+        index
+        for index, row in table.items()
+        if index[:6] == key
+        and row["kernelName"] == name
+        and index[6] == index[7] == str(dtypes.bf16)
+    )
+    with_bias = (*base[:5], True, *base[6:])
+    table[with_bias] = table[base]
+    tuned_gemm.get_GEMM_A16W16_config.cache_clear()
+
+    def no_torch(*args, **kwargs):
+        raise AssertionError(f"{name} with an fp32 bias fell back to torch")
+
+    torch_entry = tuned_gemm.solMap["torch"]
+    tuned_gemm.solMap["torch"] = no_torch
+    try:
+        torch.manual_seed(SEED)
+        a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+        w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+        bias = torch.empty((n,), dtype=dtypes.fp32, device="cuda").uniform_(-1000, 1000)
+        y = tuned_gemm.tgemm.mm(a, w, bias=bias)
+    finally:
+        tuned_gemm.solMap["torch"] = torch_entry
+        del table[with_bias]
+        tuned_gemm.get_GEMM_A16W16_config.cache_clear()
+    # the output is bf16, so the sum is rounded to bf16 as the dispatcher returns it
+    ref = (run_torch(a, w, dtypes.bf16).float() + bias).to(dtypes.bf16).float()
+    atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+    err = checkAllclose(
+        ref,
+        y.float(),
+        rtol=rtol,
+        atol=atol,
+        msg="small-M row, fp32 bias after the GEMM",
+    )
+    assert err == 0, f"{name} with an fp32 bias: {err:.2%} outside tolerance"
+
+
+def check_small_m_aot_strided_a():
+    """The AOT prebuild replays a small-M row of M > 1 with a column-slice A as well, whose kernel is another one;
+    without it, a strided A misses the cache under FLYDSL_RUNTIME_RUN_ONLY=1."""
+    import glob
+    import os
+
+    from aiter.aot.flydsl import gemm as aot_gemm
+
+    configs = os.path.join(os.path.dirname(aiter.__file__), "configs")
+    strided = set()
+    for path in sorted(
+        glob.glob(os.path.join(configs, "**", "*bf16_tuned_gemm.csv"), recursive=True)
+    ):
+        strided.update(
+            (job["m"], job["n"], job["k"], job["kernel_name"])
+            for job in aot_gemm.parse_csv(path)
+            if job.get("strided_a")
+        )
+    for m, n, k, name in _small_m_rows():
+        replayed = (m, n, k, name) in strided
+        # one row of A has no row stride: the dispatcher serves it with the packed kernel
+        assert replayed == (
+            m > 1
+        ), f"{name} at M={m}: strided-A AOT replay {'present' if replayed else 'missing'}"
+
+
+def check_small_m_exact_m():
+    """A small-M row is compiled for its M: a smaller M that pads up to it must not get that row."""
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+    shipped = {(m, n, k) for m, n, k, _ in _small_m_rows()}
+    checked = 0
+    for m, n, k in sorted(shipped):
+        for smaller in range(1, m):
+            if (smaller, n, k) in shipped:
+                continue
+            cfg = get_GEMM_A16W16_tuned_config(
+                smaller, n, k, False, dtypes.bf16, dtypes.bf16
+            )
+            if cfg is not None and cfg.get("libtype") == "flydsl":
+                params = get_flydsl_hgemm_kernel_params(cfg["kernelName"])
+                assert (
+                    params is None or params["policy"] not in SMALL_M_POLICIES
+                ), f"M={smaller} ({n},{k}) got the small-M row of M={m}: {cfg['kernelName']}"
+            checked += 1
+    aiter.logger.info("small-M exact-M rule holds for %d padded lookups", checked)
 
 
 @benchmark()
@@ -1769,8 +2120,34 @@ def summarize(title, rows):
     aiter.logger.info("%s summary (markdown):\n%s", title, df.to_markdown(index=False))
 
 
+def _run_small_m_checks(all_rows=False):
+    summarize(
+        "small-M hgemm cases (smw / smbm)",
+        [test_hgemm_small_m(*case) for case in _small_m_cases()],
+    )
+    if all_rows:
+        summarize(
+            "small-M shipped rows (smw / smbm)",
+            [test_hgemm_small_m(*row) for row in _small_m_rows()],
+        )
+    check_small_m_shipped_rows()
+    check_small_m_rejects()
+    check_small_m_exact_m()
+    check_small_m_layout_fallback()
+    check_small_m_unfused_bias()
+    check_small_m_aot_strided_a()
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
+        if get_gfx_runtime() in SMALL_M_ARCHS:
+            # An arch with the small-M policies and no other hgemm tests here; one
+            # that gets them joins SUPPORTED_GFX and runs both below.
+            torch.set_default_device("cuda")
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--small-m-rows", action="store_true")
+            _run_small_m_checks(parser.parse_known_args()[0].small_m_rows)
+            return
         aiter.logger.warning(
             "flydsl hgemm unsupported on %s; skipping", get_gfx_runtime()
         )
@@ -1834,6 +2211,11 @@ def main():
     )
     parser.add_argument(
         "--stages", nargs="*", type=int, choices=range(2, 10), default=[2]
+    )
+    parser.add_argument(
+        "--small-m-rows",
+        action="store_true",
+        help="also run the kernel of every shipped small-M row of this arch",
     )
     args = parser.parse_args()
     if get_gfx_runtime() == "gfx1250":
@@ -1961,6 +2343,8 @@ def main():
             )
         ],
     )
+    if get_gfx_runtime() in SMALL_M_ARCHS and dtypes.bf16 in args.dtype:
+        _run_small_m_checks(args.small_m_rows)
     check_band_rejects()
     check_hgemm_memory_options()
     check_skinny_rejects()

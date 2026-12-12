@@ -8,7 +8,11 @@ from dataclasses import dataclass
 
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
+from aiter.jit.utils.chip_info import (
+    get_cu_num,
+    get_gfx_runtime,
+    get_lds_capacity_bytes,
+)
 
 from .gemm_a16w16_band import band_stream_config
 from .gemm_a16w16_cat_x_ring import ring_splitk_config, ring_splitk_tilings
@@ -21,6 +25,15 @@ from .kernels.gemm_a16w16_gfx950 import (
 )
 from .kernels.gemm_a16w16_kernel_gfx1250 import LDS_PAD_A, LDS_PAD_B
 from .kernels.gemm_a16w16_skinny_gfx950 import skinny_config_error
+from .kernels.gemm_a16w16_small_m import (
+    SMALL_M_ARCHS,
+    SMALL_M_BLOCK_MFMA_POLICY,
+    SMALL_M_FIELDS,
+    SMALL_M_MAX_M,
+    SMALL_M_STAGES,
+    SMALL_M_WAVE_POLICY,
+    small_m_config_error,
+)
 
 __all__ = ["GemmConfigPruner", "get_flydsl_a16w16_configs"]
 
@@ -349,12 +362,135 @@ def get_flydsl_a16w16_configs(
     out_dtype: torch.dtype,
     has_bias: bool,
 ):
-    """Generate and validate the shape-aware policy catalog used by tuning."""
+    """Generate and validate the shape-aware policy catalog used by tuning: the
+    hgemm policies of this arch, and the small-M policies (gfx942, gfx950) after
+    them, whatever else the arch has."""
 
     if dtype not in (torch.float16, torch.bfloat16):
         return []
     if out_dtype not in (dtype, torch.float32):
         return []
+    small_m_configs = (
+        get_flydsl_small_m_configs(m, n, k)
+        if dtype == out_dtype == torch.bfloat16
+        else []
+    )
+    return _hgemm_policy_configs(m, n, k, dtype, out_dtype, has_bias) + small_m_configs
+
+
+# B of at least this size is also tried with non-temporal loads (_bnt).
+_SMALL_M_NON_TEMPORAL_BYTES = 8 * 1024 * 1024
+# smbm (n_waves, block_n) tiles, from the measured 4/8/12/16-wave families.
+_SMBM_TILES = ((4, 1), (8, 1), (8, 2), (12, 1), (16, 1), (16, 2), (16, 4))
+
+
+def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
+    """The small-M (smw, smbm) catalog of an exact M of 1 to 5, bf16 in and out.
+
+    Every exact-M smw tile; smbm tiles with A read directly or staged in LDS,
+    and persistent over N where N needs more workgroups than there are CUs
+    (with fewer, _pn is the same kernel) and the last turn idles at most a
+    quarter of the CUs. smw stages 2 only on gfx950 at K >= 512; non-temporal
+    B only for a weight of at least 8 MiB.
+    """
+    arch = get_gfx_runtime()
+    if not 1 <= m <= SMALL_M_MAX_M or arch not in SMALL_M_ARCHS:
+        return []
+    configs = []
+
+    def add(**fields):
+        config = {
+            "split_k": 1,
+            "m_waves": 1,
+            "k_stagger": 0,
+            "use_half_tile_interleaved": False,
+            "a_lds": False,
+            "persistent_n": False,
+            **fields,
+        }
+        if small_m_config_error(m, n, k, arch, config) is None:
+            configs.append(config)
+
+    non_temporal = (
+        (False, True) if n * k * 2 >= _SMALL_M_NON_TEMPORAL_BYTES else (False,)
+    )
+    smw = SMALL_M_FIELDS[SMALL_M_WAVE_POLICY]
+    # two K tiles in flight only where K has at least two of the widest
+    wave_stages = [
+        s for s in SMALL_M_STAGES[SMALL_M_WAVE_POLICY, arch] if s < 2 or k >= 512
+    ]
+    for block_m, block_k, block_n, stages, eu, bnt in itertools.product(
+        [d for d in range(1, m + 1) if m % d == 0],
+        smw["block_k"],
+        [d for d in smw["block_n"] if n % d == 0],
+        wave_stages,
+        smw["waves_per_eu"],
+        non_temporal,
+    ):
+        add(
+            policy=SMALL_M_WAVE_POLICY,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+            stages=stages,
+            n_waves=1,
+            k_waves=1,
+            group_m=0,
+            waves_per_eu=eu,
+            b_non_temporal=bnt,
+        )
+
+    # (block_k, k_waves): B load width, K unroll; stages is fixed by the arch
+    pipelines = ((4, 1), (8, 1), (8, 2))
+    (stages,) = SMALL_M_STAGES[SMALL_M_BLOCK_MFMA_POLICY, arch]
+    smbm_eu = SMALL_M_FIELDS[SMALL_M_BLOCK_MFMA_POLICY]["waves_per_eu"]
+
+    def smbm(waves, block_n, pipeline, eu, **fields):
+        add(
+            policy=SMALL_M_BLOCK_MFMA_POLICY,
+            block_m=4,
+            block_n=block_n,
+            block_k=pipeline[0],
+            stages=stages,
+            n_waves=waves,
+            k_waves=pipeline[1],
+            group_m=1,
+            waves_per_eu=eu,
+            **fields,
+        )
+
+    for (waves, block_n), a_lds, pipeline, eu, bnt in itertools.product(
+        _SMBM_TILES, (False, True), pipelines, smbm_eu, non_temporal
+    ):
+        smbm(waves, block_n, pipeline, eu, b_non_temporal=bnt, a_lds=a_lds)
+    num_cus = get_cu_num()
+    for (waves, block_n), pipeline, eu in itertools.product(
+        _SMBM_TILES, (pipelines[0], pipelines[-1]), smbm_eu
+    ):
+        workgroups = -(-n // (waves * block_n))
+        turns = -(-workgroups // num_cus)
+        if turns > 1 and num_cus * turns - workgroups <= num_cus // 4:
+            smbm(
+                waves,
+                block_n,
+                pipeline,
+                eu,
+                b_non_temporal=False,
+                a_lds=True,
+                persistent_n=True,
+            )
+    return configs
+
+
+def _hgemm_policy_configs(
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    has_bias: bool,
+):
+    """The catalog of the hgemm policies of this arch, the small-M ones aside."""
     if get_gfx_runtime() == "gfx1250" and out_dtype == dtype:
         # Re-add the original gfx1250 FT/HT backend to the tuner race next to
         # TDM. Their split-K partials and K-tail handling differ, so each
