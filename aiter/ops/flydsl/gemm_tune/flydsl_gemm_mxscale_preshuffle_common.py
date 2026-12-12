@@ -657,13 +657,18 @@ kernels_list_4wave = {
 
 
 # ===========================================================================
-# K-wave mxfp8 (gemm_a8w8_mxfp8_kwave): decode tiles, K split over a workgroup's waves
+# decode mxfp8 (gemm_a8w8_mxfp8_decode), one tuning backend of two kernels: K-wave (K split
+# over a workgroup's waves) and decsk (K split over workgroups, MFMA + loader waves)
 # ===========================================================================
 
-from aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave import (
+from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
     fits_shape as fits_shape_kwave_raw,
 )
-from aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave import (
+from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
+    fits_shape_decsk as fits_shape_decsk_raw,
+)
+from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
+    make_mxfp8_decsk_kernel_name,
     make_mxfp8_kwave_kernel_name,
 )
 
@@ -704,7 +709,7 @@ def fits_shape_kwave(
     next to each other's LDS), no tile taller than M needs, 4 to 40 128-K steps a K-wave
     (the K loop is unrolled)."""
     from aiter.jit.utils.chip_info import get_cu_num
-    from aiter.ops.flydsl.kernels.mxfp8_gemm_kwave_decode import config_ok
+    from aiter.ops.flydsl.kernels.mxfp8_gemm_decode import config_ok
 
     if w_scale_block not in ("1x32", "32x32"):
         return False
@@ -721,11 +726,6 @@ def fits_shape_kwave(
     return 96 <= grid <= get_cu_num()
 
 
-def _fits_kwave_w32x32(ki: KWaveKernelInstance, M: int, N: int, K: int) -> bool:
-    # The kernel reads a 32x32 w_scale as is.
-    return fits_shape_kwave(ki, M, N, K, "32x32")
-
-
 kernels_list_kwave = {
     KERNEL_ID_BASE_KWAVE + i: KWaveKernelInstance(bm, bn, kw, d)
     for i, (bm, bn, kw, d) in enumerate(
@@ -736,6 +736,81 @@ kernels_list_kwave = {
         for d in (1, 2, 3)
     )
 }
+
+# decsk ids: past the K-wave ones (8M + 768), disjoint from every other range.
+KERNEL_ID_BASE_DECSK = 9_000_000
+# MFMA waves of a decsk workgroup (the rest of its 8 load A): every tuned dsv41 row is w1x4.
+DECSK_TUNE_MFMA_WAVES = 4
+# Below this K decsk never won a measured shape (5120x2304, K=1280, 5120x1024 / 2048):
+# too few 128-K steps per split to hide the A staging and the cross-workgroup sum.
+DECSK_TUNE_K_MIN = 2560
+
+
+@dataclass
+class DecskKernelInstance:
+    block_m: int
+    block_n: int
+    split_k_wg: int  # K splits over workgroups, summed inside the one launch
+    lookahead: int
+    mfma_waves: int = DECSK_TUNE_MFMA_WAVES
+    # the table's splitK column: no separate reduce launch
+    split_k: int = 1
+
+    @property
+    def name(self) -> str:
+        return make_mxfp8_decsk_kernel_name(
+            self.block_m, self.block_n, self.split_k_wg, self.mfma_waves, self.lookahead
+        )
+
+    @property
+    def cfg(self) -> dict:
+        return {
+            "block_m": self.block_m,
+            "block_n": self.block_n,
+            "split_k": self.split_k_wg,
+            "mfma_waves": self.mfma_waves,
+            "lookahead": self.lookahead,
+        }
+
+
+def fits_shape_decsk(
+    ki: DecskKernelInstance, M: int, N: int, K: int, w_scale_block: str = "1x32"
+) -> bool:
+    """A decsk candidate for this shape: it runs (``fits_shape_decsk``: static constraints,
+    every workgroup resident), K >= ``DECSK_TUNE_K_MIN`` and no tile taller than M needs.
+    """
+    if w_scale_block not in ("1x32", "32x32") or K < DECSK_TUNE_K_MIN:
+        return False
+    if ki.block_m > -(-M // 16) * 16:
+        return False
+    return fits_shape_decsk_raw(M, N, K, ki.cfg)
+
+
+kernels_list_decsk = {
+    KERNEL_ID_BASE_DECSK + i: DecskKernelInstance(bm, bn, ks, lw)
+    for i, (bm, bn, ks, lw) in enumerate(
+        (16 * rt, 16 * DECSK_TUNE_MFMA_WAVES * niw, ks, lw)
+        for rt in range(1, 18)
+        for niw in (1, 2, 3)
+        for ks in (2, 3, 4, 5, 6, 8)
+        for lw in (1, 2)
+    )
+}
+
+
+def fits_shape_decode(ki, M: int, N: int, K: int, w_scale_block: str = "1x32") -> bool:
+    """The decode backend's candidates: a K-wave or a decsk instance."""
+    if isinstance(ki, DecskKernelInstance):
+        return fits_shape_decsk(ki, M, N, K, w_scale_block)
+    return fits_shape_kwave(ki, M, N, K, w_scale_block)
+
+
+def _fits_decode_w32x32(ki, M: int, N: int, K: int) -> bool:
+    # Both kernels read a 32x32 w_scale as is.
+    return fits_shape_decode(ki, M, N, K, "32x32")
+
+
+kernels_list_decode = {**kernels_list_kwave, **kernels_list_decsk}
 
 
 # ===========================================================================
@@ -823,7 +898,7 @@ MXFP8_ROW_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row),
     Pipeline("8wave", kernels_list_8wave, fits_shape_8wave),
     Pipeline("4wave", kernels_list_4wave, fits_shape_4wave),
-    Pipeline("kwave", kernels_list_kwave, fits_shape_kwave),
+    Pipeline("decode", kernels_list_decode, fits_shape_decode),
 )
 # The same kernels (and kernelNames) on a 32x32 w_scale, and on the blockscale
 # pair (1x128 column-major x_scale, 128x128 w_scale).
@@ -831,7 +906,7 @@ MXFP8_ROW_W32X32_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row_w32x32),
     Pipeline("8wave", kernels_list_8wave, _fits_8wave_w32x32),
     Pipeline("4wave", kernels_list_4wave, _fits_4wave_w32x32),
-    Pipeline("kwave", kernels_list_kwave, _fits_kwave_w32x32),
+    Pipeline("decode", kernels_list_decode, _fits_decode_w32x32),
 )
 MXFP8_ROW_W128X128_PIPELINES: tuple[Pipeline, ...] = (
     Pipeline("mxpsh", kernels_list, _fits_mxpsh_row_w128x128),

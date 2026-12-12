@@ -599,12 +599,13 @@ def run_gemm_a8w8_mxfp8_gfx950(
     padding): the kernel stages them through LDS itself. w_scale is
     [N, K // 32] for a 1x32 ``w_scale_block`` or [N // 32, K // 32] for 32x32;
     None reads the block off its shape. ``kernel_name`` is a tuned
-    row's mxpsh, 8-wave, 4-wave or K-wave kernelName, else the heuristic picks an mxpsh tile.
+    row's mxpsh, 8-wave, 4-wave, K-wave or decsk kernelName, else the heuristic picks an mxpsh tile.
     """
     from ..gemm_op_common import mxscale_w_scale_block
     from .gemm_a8w8_mxfp8_4wave import NAME_PREFIX as MXFP8_4WAVE_PREFIX
     from .gemm_a8w8_mxfp8_8wave import NAME_PREFIX as MXFP8_8WAVE_PREFIX
-    from .gemm_a8w8_mxfp8_kwave import NAME_PREFIX as MXFP8_KWAVE_PREFIX
+    from .gemm_a8w8_mxfp8_decode import DECSK_PREFIX as MXFP8_DECSK_PREFIX
+    from .gemm_a8w8_mxfp8_decode import NAME_PREFIX as MXFP8_KWAVE_PREFIX
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import parse_kernel_name
 
     if w_scale_block is None:
@@ -619,8 +620,27 @@ def run_gemm_a8w8_mxfp8_gfx950(
         )
 
     warn_untuned = False
+    if kernel_name is not None and kernel_name.startswith(f"{MXFP8_DECSK_PREFIX}_"):
+        from .gemm_a8w8_mxfp8_decode import decsk_plan, run_gemm_a8w8_mxfp8_decsk
+
+        # The decode split-K kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M
+        # lookup can hand its row to an M it does not take: that call runs the heuristic tile.
+        cfg = decsk_plan(
+            kernel_name,
+            w_scale_block,
+            XQ.shape,
+            WQ.shape,
+            x_scale.shape,
+            w_scale.shape,
+            (XQ.dtype, WQ.dtype, x_scale.dtype, w_scale.dtype),
+        )
+        if cfg is not None and Out.dtype == torch.bfloat16:
+            return run_gemm_a8w8_mxfp8_decsk(
+                XQ, WQ, x_scale, w_scale, Out, cfg, w_scale_block
+            )
+        kernel_name = None
     if kernel_name is not None and kernel_name.startswith(f"{MXFP8_KWAVE_PREFIX}_"):
-        from .gemm_a8w8_mxfp8_kwave import kwave_plan, run_gemm_a8w8_mxfp8_kwave
+        from .gemm_a8w8_mxfp8_decode import kwave_plan, run_gemm_a8w8_mxfp8_kwave
 
         # The K-wave kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M lookup
         # can hand its row to an M it does not take: that call runs the heuristic tile.
