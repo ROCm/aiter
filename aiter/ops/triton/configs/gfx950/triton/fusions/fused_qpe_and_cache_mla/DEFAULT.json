@@ -1,0 +1,7 @@
+{
+    "any": {
+        "BLOCK_T": 4,
+        "BLOCK_H": 32,
+        "num_warps": 4
+    }
+}
