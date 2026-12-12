@@ -173,10 +173,9 @@ _ADAPTIVE_BANDS_BY_K_GROUP = {
     ("gfx950", 256): {
         True: {
             (512, 1024, 2048): (
-                # Admitted against the one-workgroup kernel; planes 8193..20000
-                # now take the faster one-block kernel instead, so this band's
-                # 1.05x rule is unverified until it is re-fitted.
-                (20_000, 20_000, 1, 128),
+                # Planes 8193..20000 are not admitted: re-fitted against the
+                # one-block kernel they now take, adaptive is 1.05x faster in no
+                # cell at k 512 / 1024 / 2048, 1-128 rows.
                 (524_288, 524_288, 1, 2),
             ),
             (4096,): (
