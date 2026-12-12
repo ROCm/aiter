@@ -45,10 +45,74 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: linux-aiter-do-mi350x-dpx-1
-            label: MI350X-DPX
           - runner: linux-aiter-oci-mi300x-1
             label: MI300X
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
+      credentials:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_PASSWORD }}
+      options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video --shm-size 16g --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          submodules: recursive
+
+      - name: Show environment
+        run: |
+          set -ex
+          hipcc --version | head -3
+
+      - name: Install build dependencies
+        run: |
+          set -ex
+          if ! ls /usr/lib/x86_64-linux-gnu/libgtest* >/dev/null 2>&1; then
+            apt-get update -qq && apt-get install -y -qq libgtest-dev libfmt-dev libssl-dev
+          fi
+          # The kernels are JIT-built on first call, and that path runs through
+          # aiter/jit/core.py -- so it needs aiter's own runtime requirements
+          # (psutil, ninja, pandas, ...), not just the template engine.
+          python3 -m pip install -q -r requirements.txt jinja2
+
+      - name: C++ interface tests
+        timeout-minutes: 45
+        run: |
+          set -ex
+          # The kernels are JIT-compiled from source on first call, so the first
+          # run pays a one-off build cost (~20s per kernel config).
+          set -o pipefail
+          ./csrc/cpp_itfs/run_cpp_tests.sh 2>&1 | tee cpp_itfs_test.log
+
+      - name: Upload test logs
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: cpp-itfs-test-log-${{ matrix.runner }}
+          path: cpp_itfs_test.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  cpp-itfs-docker:
+    if: >-
+      (!github.event.pull_request || github.event.pull_request.draft == false) &&
+      github.event.action != 'labeled'
+    name: C++ Interface Tests (${{ matrix.label }})
+    needs: [ci_config]
+    env:
+      DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: linux-aiter-do-mi350x-dpx-1
+            label: MI350X-DPX
     runs-on: ${{ matrix.runner }}
 
     steps:
