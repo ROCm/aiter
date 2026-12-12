@@ -106,6 +106,34 @@ def check_asm_decode_rejects_unsupported_widths():
         )
 
 
+def check_gfx942_asm_rejects_page_size():
+    """The gfx942 bf16 32-head non-persistent decode kernels read KV token i at
+    kv_indices[i] times the page stride and ignore the page size, so the launcher
+    refuses any page size but 1 for them."""
+    batch_size, nhead, pages, page_size = 4, 32, 8, 64
+    kv_indptr = torch.arange(batch_size + 1, dtype=torch.int) * pages
+    kv_indices = torch.arange(batch_size * pages, dtype=torch.int)
+    kv_last_page_lens = torch.full((batch_size,), page_size, dtype=torch.int)
+    kv_buffer = torch.randn((batch_size * pages, page_size, 1, 576)).to(torch.bfloat16)
+    # One query token selects the _Q1 kernel, more the 32mx1 kernel.
+    for qlen in (1, 2):
+        qo_indptr = torch.arange(batch_size + 1, dtype=torch.int) * qlen
+        q = torch.randn((batch_size * qlen, nhead, 576)).to(torch.bfloat16)
+        out = torch.empty((batch_size * qlen, nhead, 512), dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match="supports only page_size 1"):
+            aiter.mla.mla_decode_fwd(
+                q,
+                kv_buffer,
+                out,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                qlen,
+                page_size=page_size,
+            )
+
+
 def check_merges_only_written_splits(
     dtype, nhead: int, tile: int, qlen: int = 1, causal: bool = True
 ) -> None:
@@ -820,6 +848,8 @@ def test_mla(
         and nhead in [8, 16, 32, 64, 128]
         # ASM decode faults on nhead=64 with qlen>1; skip that combo.
         and not (nhead == 64 and decode_qlen > 1)
+        # gfx942's 32-head kernels take only page size 1; the launcher rejects the rest.
+        and not (get_gfx_runtime() == "gfx942" and nhead == 32 and page_size > 1)
     ):
         err, us_asm_decode = test_absorb_decode_bf16()
     elif kvtype == dtypes.fp8 and (
@@ -1522,6 +1552,10 @@ def main():
         aiter.logger.info("mla_decode_stage1_asm_fwd width checks: passed")
         check_merges_only_written_splits(torch.bfloat16, nhead=32, tile=32)
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
+    # The launcher, like the kernel pick, reads the live device.
+    if get_gfx_runtime() == "gfx942":
+        check_gfx942_asm_rejects_page_size()
+        aiter.logger.info("gfx942 bf16 gqa32 asm MLA page_size check: passed")
     # Stage 1 picks the gqa128 kernel from the live device, whatever GPU_ARCHS says.
     if get_gfx_runtime() == "gfx950":
         check_merges_only_written_splits(torch.bfloat16, nhead=128, tile=32)
