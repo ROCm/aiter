@@ -1551,6 +1551,7 @@ inline int quick_reduce_validate_quant_level(int64_t quant_level)
 } // namespace aiter
 
 #include "quick_all_reduce_gfx1250.cuh"
+#include "quick_all_reduce_mesh.cuh"
 
 namespace aiter {
 
@@ -1581,6 +1582,12 @@ struct DeviceComms
     // A PullQ4 communicator is bound to INT4 and sizes its data region for the
     // PullQ4 layout only, so it rejects every legacy two-shot route.
     bool use_pull_q4 = false;
+    // INT4 bf16 payloads cast to fp16 run the mesh schedule (quick_all_reduce_mesh.cuh), with
+    // one inbox and one colour array per configuration in a region after the data buffer.
+    // These members stay last: quick_reduce_scatter.cu reads this struct through this header.
+    bool use_mesh       = false;
+    int64_t mesh_offset = 0;
+    std::vector<qr_mesh::Config> mesh_cfgs;
 
     // Calls on one DeviceComms must be submitted in identical order on one
     // stream on every rank. Concurrent streams share epochs and payload slots.
@@ -1619,11 +1626,44 @@ struct DeviceComms
                                          : quick_reduce_data_buffer_size(this->kMaxProblemSize);
         int64_t total_buffer_size  = flags_buffer_size + data_buffer_size;
         data_offset                = flags_buffer_size;
+
+        // Every rank derives the same mesh grids: the persistent blocks pair by index.
+        use_mesh           = !use_pull_q4 && qr_mesh::enabled_for(prop, world_size);
+        int64_t mesh_bytes = 0;
+        if(use_mesh)
+        {
+            mesh_cfgs = qr_mesh::build_configs(world_size, prop.multiProcessorCount);
+            if(mesh_cfgs.empty())
+            {
+                std::fprintf(stderr,
+                             "QuickReduce: no usable INT4 mesh ladder, using the legacy kernel\n");
+                use_mesh = false;
+            }
+            else
+                mesh_bytes = mesh_cfgs.back().region_offset +
+                             divceil(mesh_cfgs.back().region_bytes, 256) * 256;
+        }
+        mesh_offset = divceil(total_buffer_size, 256) * 256;
+        if(use_mesh)
+            total_buffer_size = mesh_offset + mesh_bytes;
+
         HIP_CHECK(
             hipExtMallocWithFlags((void**)&dbuffer, total_buffer_size, hipDeviceMallocUncached));
 
         // Clear the flags buffer.
         HIP_CHECK(hipMemset(dbuffer, 0, flags_buffer_size));
+        if(use_mesh)
+        {
+            // Colours start at 1, so a zeroed colour sector reads as unpublished.
+            HIP_CHECK(hipMemset(dbuffer + mesh_offset, 0, mesh_bytes));
+            for(qr_mesh::Config& c : mesh_cfgs)
+            {
+                std::vector<uint32_t> const ones(c.grid, 1u);
+                HIP_CHECK(hipMalloc(&c.colors, c.grid * sizeof(uint32_t)));
+                HIP_CHECK(hipMemcpy(
+                    c.colors, ones.data(), c.grid * sizeof(uint32_t), hipMemcpyHostToDevice));
+            }
+        }
         if(use_pull_q4)
         {
             HIP_CHECK(hipMemset(dbuffer + data_offset +
@@ -1685,6 +1725,11 @@ struct DeviceComms
             cleanup_hip(hipFree(d_pull_q4_epoch), "hipFree(d_pull_q4_epoch)");
             d_pull_q4_epoch = nullptr;
         }
+        for(qr_mesh::Config& c : mesh_cfgs)
+            if(c.colors)
+                cleanup_hip(hipFree(c.colors), "hipFree(mesh colors)");
+        mesh_cfgs.clear();
+        use_mesh = false;
         if(initialized)
         {
             for(int i = 0; i < world_size; i++)
@@ -1782,6 +1827,16 @@ struct DeviceComms
                     "PullQ4 communicator requires BF16 input with BF16-to-FP16 casting");
             }
         }
+        if constexpr(std::is_same<T, half>::value && cast_bf2half)
+        {
+            if(use_mesh && quant_level_ == QuickReduceQuantLevel::INT4 &&
+               reinterpret_cast<uintptr_t>(A) % 16 == 0 && reinterpret_cast<uintptr_t>(B) % 16 == 0)
+            {
+                mesh_allreduce(A, B, msg_size, stream);
+                HIP_CHECK(hipGetLastError());
+                return;
+            }
+        }
         switch(quant_level_)
         {
         case QuickReduceQuantLevel::FP8: TWOSHOT_DISPATCH(CodecFP8) break;
@@ -1792,6 +1847,25 @@ struct DeviceComms
         }
         HIP_CHECK(hipGetLastError());
         // flag color advances on-device now (see kernel), no host rotation.
+    }
+
+    void mesh_allreduce(void const* A, void* B, uint32_t nbytes, hipStream_t stream)
+    {
+        qr_mesh::Config const& c = mesh_cfgs[qr_mesh::select_config(mesh_cfgs, nbytes)];
+        qr_mesh::KernelArgs a{};
+        a.inp       = A;
+        a.out       = B;
+        a.nbytes    = nbytes;
+        a.num_tiles = qr_mesh::units(c, nbytes);
+        a.grid      = c.grid;
+        a.colors    = c.colors;
+        for(int r = 0; r < world_size; r++)
+            a.inbox[r] = buffer_list[r] + mesh_offset + c.region_offset;
+#ifdef QR_MESH_TRACE
+        a.trace = qr_mesh::g_trace;
+#endif
+        uint32_t const grid_x = std::min<uint32_t>(a.num_tiles, c.grid);
+        qr_mesh::launch(world_size, rank, c, a, grid_x, stream);
     }
 
     template <typename T, typename CommT = T, bool cast_bf2half = false>
